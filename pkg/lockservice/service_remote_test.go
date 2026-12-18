@@ -154,6 +154,21 @@ func TestFetchWhoWaitingMeUsesActiveRemoteWaiterSnapshots(t *testing.T) {
 			lt, err := owner.getLockTable(context.Background(), 0, tableID)
 			require.NoError(t, err)
 			local := lt.(*localLockTable)
+			local.mu.RLock()
+			ownerLock, ownerLockFound := local.mu.store.Get(row)
+			var ownerGeneration uint64
+			if ownerLockFound {
+				ownerLock.waiters.iter(func(w *waiter) bool {
+					if bytes.Equal(w.txn.TxnID, activeWaiterTxn) {
+						ownerGeneration = w.waitTxn().WaitGeneration
+						return false
+					}
+					return true
+				})
+			}
+			local.mu.RUnlock()
+			require.True(t, ownerLockFound)
+			require.NotZero(t, ownerGeneration, "the owning CN assigns a wait generation")
 			logger := getLogger("")
 
 			completedWaiter := acquireWaiter(pb.WaitTxn{TxnID: []byte("completed")}, "test", logger)
@@ -186,12 +201,14 @@ func TestFetchWhoWaitingMeUsesActiveRemoteWaiterSnapshots(t *testing.T) {
 			txn := holderService.activeTxnHolder.getActiveTxn(holderTxn, false, "")
 			require.NotNil(t, txn)
 			var waitingTxnIDs [][]byte
+			var waitingTxnGenerations []uint64
 			ok, err = txn.fetchWhoWaitingMe(
 				context.Background(),
 				holderService.serviceID,
 				holderTxn,
 				func(waitTxn pb.WaitTxn, waiterAddress string) bool {
 					waitingTxnIDs = append(waitingTxnIDs, waitTxn.TxnID)
+					waitingTxnGenerations = append(waitingTxnGenerations, waitTxn.WaitGeneration)
 					require.Equal(t, owner.serviceID, waiterAddress)
 					return true
 				},
@@ -202,6 +219,7 @@ func TestFetchWhoWaitingMeUsesActiveRemoteWaiterSnapshots(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, ok)
 			require.Equal(t, [][]byte{activeWaiterTxn}, waitingTxnIDs)
+			require.NotZero(t, waitingTxnGenerations[0], "remote lock snapshots preserve wait generation")
 
 			releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer releaseCancel()
@@ -659,7 +677,9 @@ func TestHandleForwardLockRejectsWhenServiceCannotLock(t *testing.T) {
 			s.handleForwardLock(context.Background(), nil, req, resp, cs)
 			require.True(t, cs.writeCalled)
 			require.False(t, cs.closeCalled)
-			require.True(t, moerr.IsMoErrCode(resp.UnwrapError(), moerr.ErrRetryForCNRollingRestart))
+			err := resp.UnwrapError()
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrRetryForCNRollingRestart))
+			require.EqualError(t, err, moerr.NewRetryForCNRollingRestart().Error())
 		},
 	)
 }

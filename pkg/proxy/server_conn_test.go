@@ -907,30 +907,7 @@ func TestCNServerConnectClosesSessionOnInvalidSalt(t *testing.T) {
 }
 
 func TestServerConnExecStmtContextInterruptsSessionTimeout(t *testing.T) {
-	local, remote := net.Pipe()
-	defer remote.Close()
-	frontend.InitServerLevelVars("test")
-	fp := config.FrontendParameters{}
-	fp.SetDefaultValues()
-	pu := config.NewParameterUnit(&fp, nil, nil, nil)
-	allocator := frontend.NewLeakCheckAllocator()
-	ios, err := frontend.NewIOSessionWithOptions(
-		local,
-		pu,
-		"test",
-		frontend.WithIOSessionBufferSize(proxyIOSessionBufferSize),
-		frontend.WithIOSessionAllocator(allocator),
-	)
-	require.NoError(t, err)
-	sc := &serverConn{
-		conn:       local,
-		mysqlProto: frontend.NewMysqlClientProtocol("test", 1, ios, 0, &fp),
-	}
-	defer func() {
-		require.NoError(t, sc.Close())
-		require.True(t, allocator.CheckBalance())
-	}()
-
+	sc, remote := newCacheWireBackend(t, frontend.CLIENT_PROTOCOL_41)
 	deadline, stop := context.WithTimeout(t.Context(), 5*time.Second)
 	defer stop()
 	ctx, cancel := context.WithCancelCause(deadline)
@@ -948,7 +925,7 @@ func TestServerConnExecStmtContextInterruptsSessionTimeout(t *testing.T) {
 		requestRead <- err
 	}()
 
-	_, err = sc.ExecStmtContext(ctx, internalStmt{cmdType: cmdQuery, s: "set transferred=1"}, nil)
+	_, err := sc.ExecStmtContext(ctx, internalStmt{cmdType: cmdQuery, s: "set transferred=1"}, nil)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.NoError(t, <-requestRead)
 	require.NoError(t, deadline.Err(), "request receipt must trigger cancellation")
@@ -1130,11 +1107,11 @@ func TestServerConn_HandleHandshakeTimeoutStopsWorker(t *testing.T) {
 	sc := &serverConn{
 		cnServer: &CNServer{addr: "pipe"},
 		conn:     local,
-		connID:   1,
 		mysqlProto: frontend.NewMysqlClientProtocol(
 			"test", 1, ios, 0, &fp,
 		),
 	}
+	sc.connID.Store(1)
 	defer func() {
 		require.NoError(t, sc.Close())
 		require.True(t, allocator.CheckBalance())
@@ -1166,9 +1143,9 @@ func TestServerConn_HandleHandshakeReadyResultAndCancelLogsTimeoutOnce(t *testin
 	sc := &serverConn{
 		cnServer:         &CNServer{addr: "cn-a:6001"},
 		conn:             local,
-		connID:           42,
 		diagnosticLogger: logutil.NewRateLimitedLogger(zap.New(core)),
 	}
+	sc.connID.Store(42)
 
 	before := testutil.ToFloat64(
 		v2.ProxyBackendHandshakeEventCounter.WithLabelValues(
@@ -1206,9 +1183,9 @@ func TestServerConn_BackendHandshakeDiagnosticsAreRateLimited(t *testing.T) {
 	tracker.enter(backendHandshakeStageReadInitial)
 	sc := &serverConn{
 		cnServer:         &CNServer{addr: "cn-b:6001"},
-		connID:           7,
 		diagnosticLogger: logger,
 	}
+	sc.connID.Store(7)
 	counter := v2.ProxyBackendHandshakeEventCounter.WithLabelValues(
 		backendDiagnosticHandshakeFailure,
 		backendHandshakeStageReadInitial.String(),
@@ -1399,8 +1376,8 @@ func TestCachedServerConnRebindsManagerAcrossReuseGenerations(t *testing.T) {
 		)
 		sc := &serverConn{
 			cnServer: cn,
-			connID:   id,
 		}
+		sc.connID.Store(id)
 		sc.register(manager, origin)
 		return sc, cn
 	}

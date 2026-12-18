@@ -85,18 +85,21 @@ func (w *waiter) TypeName() string {
 
 // waiter is used to allow locking operations to wait for the previous
 // lock to be released if a conflict is encountered.
+var nextWaitGeneration atomic.Uint64
+
 type waiter struct {
 	// belong to which txn
-	txn           pb.WaitTxn
-	waitFor       [][]byte
-	conflictKey   *atomic.Pointer[[]byte]
-	lt            *atomic.Pointer[localLockTable]
-	status        *atomic.Int32
-	refCount      *atomic.Int32
-	c             chan notifyValue
-	event         event
-	waitAt        atomic.Value
-	enableChecker bool
+	txn            pb.WaitTxn
+	waitGeneration atomic.Uint64
+	waitFor        [][]byte
+	conflictKey    *atomic.Pointer[[]byte]
+	lt             *atomic.Pointer[localLockTable]
+	status         *atomic.Int32
+	refCount       *atomic.Int32
+	c              chan notifyValue
+	event          event
+	waitAt         atomic.Value
+	enableChecker  bool
 
 	// lockWaitTimeout is the session-level SET lock_wait_timeout value.
 	// A zero value means no caller timeout was attached at this raw lock-table
@@ -131,6 +134,14 @@ func (w *waiter) String() string {
 		hex.EncodeToString(w.txn.TxnID),
 		w,
 		w.refCount.Load())
+}
+
+func (w *waiter) waitTxn() pb.WaitTxn {
+	txn := w.txn
+	if generation := w.waitGeneration.Load(); generation != 0 {
+		txn.WaitGeneration = generation
+	}
+	return txn
 }
 
 func (w *waiter) isTxn(txnID []byte) bool {
@@ -265,7 +276,7 @@ func (w *waiter) wait(
 	// wait. Once a notifier has published notified, it owns completion and its
 	// channel value must be consumed even though ctx is already done.
 	if w.casStatus(blocking, completed, logger) {
-		return notifyValue{err: ctx.Err()}
+		return notifyValue{err: ctx.Err(), waitCanceled: true}
 	}
 	// Notification and cancellation raced; notification won the status claim.
 	w.beforeWaitNotificationReceiveFunc()
@@ -350,6 +361,7 @@ func (w *waiter) reset() {
 	}
 
 	w.txn = pb.WaitTxn{}
+	w.waitGeneration.Store(0)
 	w.event = event{}
 	w.waitFor = w.waitFor[:0]
 	w.conflictKey.Store(nil)
@@ -367,9 +379,10 @@ func (w *waiter) reset() {
 }
 
 type notifyValue struct {
-	err        error
-	ts         timestamp.Timestamp
-	defChanged bool
+	err          error
+	ts           timestamp.Timestamp
+	defChanged   bool
+	waitCanceled bool // local cancellation won the wait, no notification was consumed
 }
 
 func (v notifyValue) String() string {

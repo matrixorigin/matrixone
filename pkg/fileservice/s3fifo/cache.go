@@ -46,6 +46,7 @@ import (
 	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 )
 
 // Value is a value the cache holds a reference to while it is cached.
@@ -572,17 +573,28 @@ func (c *Cache[K, V]) EvictTo(ctx context.Context, target int64) int64 {
 func (c *Cache[K, V]) EvictToIfReachable(ctx context.Context, target int64) int64 {
 	var buf [evictBatch]removal[K, V]
 	target = max(target, 0)
+	reads := perfcounter.ScanReads(ctx)
 	for {
+		started := reads.Start()
 		c.evictor.Lock()
+		acquired := reads.Start()
 		used, reachable := c.evictionReachable(target, c.Used)
-		if used <= target || !reachable {
-			c.evictor.Unlock()
-			return used
+		var removed []removal[K, V]
+		done := true
+		if used > target && reachable {
+			removed, used, done = c.evictBatch(target, buf[:0])
 		}
-		removed, used, done := c.evictBatch(target, buf[:0])
+		finished := reads.Start()
 		c.evictor.Unlock()
-		c.finishAll(removed)
-		clear(removed)
+		if reads != nil {
+			reads.RecordEviction(acquired.Sub(started), finished.Sub(acquired))
+		}
+		if len(removed) > 0 {
+			released := reads.Start()
+			c.finishAll(removed)
+			reads.End(perfcounter.EvictionReleaseNS, released)
+			clear(removed)
+		}
 		if done || ctx.Err() != nil {
 			return used
 		}

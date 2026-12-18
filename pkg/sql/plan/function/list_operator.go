@@ -19,26 +19,98 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
+func multiplyNeedsWideDecimal(typ types.Type) bool {
+	return typ.Oid == types.T_int64 || typ.Oid == types.T_uint64 ||
+		(typ.Oid == types.T_bit && (typ.Width <= 0 || typ.Width > 59))
+}
+
 func comparisonTypeCastRule(left, right types.Type) (bool, types.Type, types.Type) {
 	if isDatetimeTimestampComparison(left, right) {
 		return false, left, right
 	}
-	return enumNumericComparisonCastRule(left, right)
-}
-
-func enumNumericComparisonCastRule(left, right types.Type) (bool, types.Type, types.Type) {
 	// MySQL compares an ENUM ordinal with DECIMAL through DOUBLE. This is
 	// separate from explicit integer casts and from arithmetic result typing.
 	if (left.Oid == types.T_enum && right.Oid.IsDecimal()) ||
 		(right.Oid == types.T_enum && left.Oid.IsDecimal()) {
 		return true, types.T_float64.ToType(), types.T_float64.ToType()
 	}
-	return fixedTypeCastRule1(left, right)
+	hasCast, castLeft, castRight := fixedTypeCastRule1(left, right)
+	if castLeft.Oid.IsDecimal() && castRight.Oid.IsDecimal() &&
+		(!integerDecimalTargetHoldsDomain(left, castLeft) || !integerDecimalTargetHoldsDomain(right, castRight)) {
+		// Integer -> DECIMAL casts enforce the target width (#30367, #34559).
+		// A synthesized comparison target that cannot hold an integer
+		// operand's domain (e.g. BIGINT/TIME as DECIMAL64(18,0)) is replaced
+		// by one common domain holding both operands. Sufficient targets keep
+		// their width and scale.
+		if target, ok := decimalComparisonTarget([]types.Type{castLeft, castRight}, []types.Type{left, right}); ok {
+			return true, target, target
+		}
+	}
+	return hasCast, castLeft, castRight
+}
+
+// integerDecimalTargetHoldsDomain reports whether a synthesized DECIMAL
+// target can represent every value of an integer-family source, including
+// BIT(n). Non-integer sources and zero-width (undeclared precision) targets
+// always qualify.
+func integerDecimalTargetHoldsDomain(source, target types.Type) bool {
+	digits, ok := IntegerDecimalDigits(source)
+	return !ok || target.Width <= 0 || digits <= target.Width-target.Scale
+}
+
+func hasDecimalComparisonIntegerSource(inputs []types.Type) bool {
+	for _, input := range inputs {
+		if _, ok := IntegerDecimalDigits(input); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func isDatetimeTimestampComparison(left, right types.Type) bool {
 	return left.Oid == types.T_datetime && right.Oid == types.T_timestamp ||
 		left.Oid == types.T_timestamp && right.Oid == types.T_datetime
+}
+
+// TemporalComparisonOverload is used for freshly bound mixed DATETIME/TIMESTAMP
+// and temporal/text comparisons. Released plans use slot 0. Main uses slot 1
+// for collation.
+const TemporalComparisonOverload = 2
+
+func temporalComparisonOverload(run executeLogicOfOverload) overload {
+	return overload{
+		overloadId: TemporalComparisonOverload,
+		retType:    func([]types.Type) types.Type { return types.T_bool.ToType() },
+		newOp:      func() executeLogicOfOverload { return run },
+	}
+}
+
+func isTemporalComparisonFunction(id int32) bool {
+	switch id {
+	case EQUAL, NULL_SAFE_EQUAL, NOT_EQUAL, GREAT_THAN, GREAT_EQUAL, LESS_THAN, LESS_EQUAL, BETWEEN:
+		return true
+	}
+	return false
+}
+
+func IsFullPrecisionTemporalComparison(id int64) bool {
+	fid, slot := DecodeOverloadID(id)
+	return slot == TemporalComparisonOverload && isTemporalComparisonFunction(fid)
+}
+
+func temporalComparisonTypes(inputs []types.Type) bool {
+	hasDatetime, hasTimestamp := false, false
+	for _, typ := range inputs {
+		switch typ.Oid {
+		case types.T_datetime:
+			hasDatetime = true
+		case types.T_timestamp:
+			hasTimestamp = true
+		default:
+			return false
+		}
+	}
+	return hasDatetime && hasTimestamp
 }
 
 // decimalComparisonTarget derives a physical domain that can hold every
@@ -50,7 +122,8 @@ func decimalComparisonTarget(targets, inputs []types.Type) (types.Type, bool) {
 		if targets[i].Oid.TypeLen() > target.Oid.TypeLen() {
 			target = targets[i]
 		}
-		if input.Oid.IsDecimal() || input.IsIntOrUint() {
+		_, integer := IntegerDecimalDigits(input)
+		if input.Oid.IsDecimal() || integer {
 			sources[i] = input
 			if input.Oid.IsDecimal() && input.Width <= 0 {
 				sources[i].Width = input.Oid.ToType().Width
@@ -66,18 +139,10 @@ func decimalComparisonTarget(targets, inputs []types.Type) (types.Type, bool) {
 // equalityTypeCheck keeps equality and null-safe equality in a common physical
 // domain. Raising only scale can overflow the old coefficient representation.
 func equalityTypeCheck(_ []overload, inputs []types.Type) checkResult {
-	return comparisonEqualityTypeCheck(inputs, comparisonTypeCastRule)
-}
-
-func nullSafeEqualityTypeCheck(_ []overload, inputs []types.Type) checkResult {
-	return comparisonEqualityTypeCheck(inputs, enumNumericComparisonCastRule)
-}
-
-func comparisonEqualityTypeCheck(inputs []types.Type, castRule func(types.Type, types.Type) (bool, types.Type, types.Type)) checkResult {
 	if len(inputs) != 2 {
 		return newCheckResultWithFailure(failedFunctionParametersWrong)
 	}
-	hasCast, left, right := castRule(inputs[0], inputs[1])
+	hasCast, left, right := comparisonTypeCastRule(inputs[0], inputs[1])
 	if !equalAndNotEqualOperatorSupports(left, right) {
 		return newCheckResultWithFailure(failedFunctionParametersWrong)
 	}
@@ -117,6 +182,8 @@ var supportedOperators = []FuncNew{
 					return equalFn
 				},
 			},
+			{}, // Slot 1 is reserved on main.
+			temporalComparisonOverload(fullPrecisionTemporalComparison(equalFn, func(a, b types.Timestamp) bool { return a == b })),
 		},
 	},
 
@@ -126,7 +193,7 @@ var supportedOperators = []FuncNew{
 		functionId: NULL_SAFE_EQUAL,
 		class:      plan.Function_PRODUCE_NO_NULL,
 		layout:     COMPARISON_OPERATOR,
-		checkFn:    nullSafeEqualityTypeCheck,
+		checkFn:    equalityTypeCheck,
 
 		Overloads: []overload{
 			{
@@ -138,6 +205,8 @@ var supportedOperators = []FuncNew{
 					return nullSafeEqualFn
 				},
 			},
+			{}, // Slot 1 is reserved on main.
+			temporalComparisonOverload(fullPrecisionTemporalNullSafeEqual),
 		},
 	},
 
@@ -176,6 +245,8 @@ var supportedOperators = []FuncNew{
 					return greatThanFn
 				},
 			},
+			{}, // Slot 1 is reserved on main.
+			temporalComparisonOverload(fullPrecisionTemporalComparison(greatThanFn, func(a, b types.Timestamp) bool { return a > b })),
 		},
 	},
 
@@ -214,6 +285,8 @@ var supportedOperators = []FuncNew{
 					return greatEqualFn
 				},
 			},
+			{}, // Slot 1 is reserved on main.
+			temporalComparisonOverload(fullPrecisionTemporalComparison(greatEqualFn, func(a, b types.Timestamp) bool { return a >= b })),
 		},
 	},
 
@@ -252,6 +325,8 @@ var supportedOperators = []FuncNew{
 					return lessThanFn
 				},
 			},
+			{}, // Slot 1 is reserved on main.
+			temporalComparisonOverload(fullPrecisionTemporalComparison(lessThanFn, func(a, b types.Timestamp) bool { return a < b })),
 		},
 	},
 
@@ -290,6 +365,8 @@ var supportedOperators = []FuncNew{
 					return lessEqualFn
 				},
 			},
+			{}, // Slot 1 is reserved on main.
+			temporalComparisonOverload(fullPrecisionTemporalComparison(lessEqualFn, func(a, b types.Timestamp) bool { return a <= b })),
 		},
 	},
 
@@ -317,6 +394,12 @@ var supportedOperators = []FuncNew{
 				if t01.Scale != t1.Scale || t02.Scale != t2.Scale {
 					return newCheckResultWithFailure(failedFunctionParametersWrong)
 				}
+				// betweenImpl compares raw coefficients. A widened integer
+				// comparison domain is derived per pair, so it must not leave
+				// the two pairs with different scales.
+				if t01.Scale != t02.Scale && hasDecimalComparisonIntegerSource(inputs) {
+					return newCheckResultWithFailure(failedFunctionParametersWrong)
+				}
 			}
 
 			if has0 || has1 {
@@ -342,6 +425,8 @@ var supportedOperators = []FuncNew{
 					return betweenImpl
 				},
 			},
+			{}, // Slot 1 is reserved on main.
+			temporalComparisonOverload(fullPrecisionTemporalBetween),
 		},
 	},
 
@@ -377,6 +462,8 @@ var supportedOperators = []FuncNew{
 					return notEqualFn
 				},
 			},
+			{}, // Slot 1 is reserved on main.
+			temporalComparisonOverload(fullPrecisionTemporalComparison(notEqualFn, func(a, b types.Timestamp) bool { return a != b })),
 		},
 	},
 
@@ -1722,7 +1809,10 @@ var supportedOperators = []FuncNew{
 		layout:     BINARY_ARITHMETIC_OPERATOR,
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
 			if len(inputs) == 2 {
-				has, t1, t2 := fixedTypeCastRule1(inputs[0], inputs[1])
+				if isMixedUnsignedInteger(inputs[0], inputs[1]) {
+					return newCheckResultWithCast(2, integerDomainOperands(inputs))
+				}
+				has, t1, t2 := arithmeticTypeCastRule1(inputs[0], inputs[1])
 				if has {
 					if plusOperatorSupportsVectorScalar(t1, t2) {
 						return newCheckResultWithCast(1, []types.Type{t1, t2})
@@ -1788,6 +1878,15 @@ var supportedOperators = []FuncNew{
 					return plusFnVectorScalar
 				},
 			},
+			{
+				overloadId: 2,
+				retType: func(parameters []types.Type) types.Type {
+					return types.New(types.T_uint64, 64, -1)
+				},
+				newOp: func() executeLogicOfOverload {
+					return mixedUnsignedPlusFn
+				},
+			},
 		},
 	},
 
@@ -1799,7 +1898,10 @@ var supportedOperators = []FuncNew{
 		layout:     BINARY_ARITHMETIC_OPERATOR,
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
 			if len(inputs) == 2 {
-				has, t1, t2 := fixedTypeCastRule1(inputs[0], inputs[1])
+				if isMixedUnsignedInteger(inputs[0], inputs[1]) {
+					return newCheckResultWithCast(2, integerDomainOperands(inputs))
+				}
+				has, t1, t2 := arithmeticTypeCastRule1(inputs[0], inputs[1])
 				if has {
 					if minusOperatorSupportsVectorScalar(t1, t2) {
 						return newCheckResultWithCast(1, []types.Type{t1, t2})
@@ -1863,6 +1965,24 @@ var supportedOperators = []FuncNew{
 					return minusFnVectorScalar
 				},
 			},
+			{
+				overloadId: 2,
+				retType: func(parameters []types.Type) types.Type {
+					return types.New(types.T_uint64, 64, -1)
+				},
+				newOp: func() executeLogicOfOverload {
+					return mixedUnsignedMinusFn
+				},
+			},
+			{
+				overloadId: 3,
+				retType: func(parameters []types.Type) types.Type {
+					return types.New(types.T_int64, 64, -1)
+				},
+				newOp: func() executeLogicOfOverload {
+					return signedUnsignedMinusFn
+				},
+			},
 		},
 	},
 
@@ -1874,19 +1994,23 @@ var supportedOperators = []FuncNew{
 		layout:     BINARY_ARITHMETIC_OPERATOR,
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
 			if len(inputs) == 2 {
-				has, t1, t2 := fixedTypeCastRule1(inputs[0], inputs[1])
+				if isMixedUnsignedInteger(inputs[0], inputs[1]) {
+					return newCheckResultWithCast(2, integerDomainOperands(inputs))
+				}
+				has, t1, t2 := arithmeticTypeCastRule1(inputs[0], inputs[1])
 				if has {
 					// Multiply-specific: when coercion promotes intN×D64 to
 					// D128×D128, downgrade to D64×D64. The d64Mul kernel produces
 					// D128 output so overflow is impossible, and it's ~4× faster
 					// than d128Mul (1 vs 4 hardware MUL instructions).
-					// Exclude uint64 (values > max_int64 can't fit in D64=int64).
+					// A signed/unsigned BIGINT or BIT(60..64) needs
+					// more than 18 decimal digits. BIT(59) still fits.
 					if t1.Oid == types.T_decimal128 && t2.Oid == types.T_decimal128 {
 						i0, i1 := inputs[0].Oid, inputs[1].Oid
 						hasD64 := i0 == types.T_decimal64 || i1 == types.T_decimal64
 						noD128 := i0 != types.T_decimal128 && i1 != types.T_decimal128
-						noU64 := i0 != types.T_uint64 && i1 != types.T_uint64
-						if hasD64 && noD128 && noU64 {
+						noWideInt := !multiplyNeedsWideDecimal(inputs[0]) && !multiplyNeedsWideDecimal(inputs[1])
+						if hasD64 && noD128 && noWideInt {
 							t1 = types.T_decimal64.ToType()
 							t2 = types.T_decimal64.ToType()
 							SetTargetScaleFromSource(&inputs[0], &t1)
@@ -1964,6 +2088,15 @@ var supportedOperators = []FuncNew{
 					return multiFnVectorScalar
 				},
 			},
+			{
+				overloadId: 2,
+				retType: func(parameters []types.Type) types.Type {
+					return types.New(types.T_uint64, 64, -1)
+				},
+				newOp: func() executeLogicOfOverload {
+					return mixedUnsignedMultiFn
+				},
+			},
 		},
 	},
 
@@ -1975,7 +2108,7 @@ var supportedOperators = []FuncNew{
 		layout:     BINARY_ARITHMETIC_OPERATOR,
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
 			if len(inputs) == 2 {
-				has, t1, t2 := fixedTypeCastRule2(inputs[0], inputs[1])
+				has, t1, t2 := arithmeticTypeCastRule2(inputs[0], inputs[1])
 				if has {
 					if divOperatorSupportsVectorScalar(t1, t2) {
 						return newCheckResultWithCast(1, []types.Type{t1, t2})
@@ -2037,6 +2170,11 @@ var supportedOperators = []FuncNew{
 
 				},
 			},
+			{
+				overloadId: QueryPublicationDivideOverload,
+				retType:    func(args []types.Type) types.Type { return args[0] },
+				newOp:      func() executeLogicOfOverload { return queryPublicationDivide },
+			},
 		},
 	},
 
@@ -2054,7 +2192,7 @@ var supportedOperators = []FuncNew{
 					return newCheckResultWithSuccess(0)
 				}
 				// Then check with type casting
-				has, t1, t2 := fixedTypeCastRule2(inputs[0], inputs[1])
+				has, t1, t2 := arithmeticTypeCastRule2(inputs[0], inputs[1])
 				if has && integerDivOperatorSupports(t1, t2) {
 					return newCheckResultWithCast(0, []types.Type{t1, t2})
 				}
@@ -2072,6 +2210,16 @@ var supportedOperators = []FuncNew{
 					return integerDivFn
 				},
 			},
+			{
+				overloadId: DecimalIntegerDivUnsignedOverload,
+				retType:    func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp:      func() executeLogicOfOverload { return decimalIntegerDivUnsignedFn },
+			},
+			{
+				overloadId: QueryPublicationIntegerDivideOverload,
+				retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
+				newOp:      func() executeLogicOfOverload { return queryPublicationIntegerDivide },
+			},
 		},
 	},
 
@@ -2082,7 +2230,7 @@ var supportedOperators = []FuncNew{
 		layout:     BINARY_ARITHMETIC_OPERATOR,
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
 			if len(inputs) == 2 {
-				has, t1, t2 := fixedTypeCastRule1(inputs[0], inputs[1])
+				has, t1, t2 := arithmeticTypeCastRule1(inputs[0], inputs[1])
 				if has {
 					if modOperatorSupports(t1, t2) {
 						return newCheckResultWithCast(0, []types.Type{t1, t2})
@@ -2113,6 +2261,18 @@ var supportedOperators = []FuncNew{
 				},
 			},
 		},
+	},
+
+	// SQL NULLIF is expanded by the binder. Frozen publisher arithmetic
+	// uses this single-input overload to replace a numeric zero with NULL.
+	{
+		functionId: NULLIF,
+		layout:     STANDARD_FUNCTION,
+		Overloads: []overload{{
+			overloadId: 0,
+			retType:    func(args []types.Type) types.Type { return args[0] },
+			newOp:      func() executeLogicOfOverload { return queryPublicationNullIfZero },
+		}},
 	},
 
 	// operator `unary_plus`

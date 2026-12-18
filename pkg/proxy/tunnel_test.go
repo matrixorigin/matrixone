@@ -679,7 +679,7 @@ func TestCacheQuitDoesNotLeakPostQuitCommandIntoReusedBackend(t *testing.T) {
 	require.NoError(t, <-clientWriteDone)
 	require.NoError(t, <-eventDone)
 
-	reused := cache.Pop("", 3, nil, nil, clientInfo{})
+	reused := cache.Pop(context.Background(), "", 3, nil, nil, clientInfo{})
 	require.Same(t, cached, reused)
 	_, err := backendProxy.Write(setConnectionID)
 	require.NoError(t, err)
@@ -1424,9 +1424,14 @@ func TestTunnelRequestBoundaryTracker(t *testing.T) {
 			packet[4] = byte(cmd)
 			tun.trackClientRequest(packet)
 		}
-		require.False(t, tun.hasInFlightClientRequest())
+		busy, pending := tun.requestStatus()
+		require.False(t, busy)
+		require.True(t, pending)
+		tun.trackClientRequest(makeSimplePacket("select 1"))
 		tun.trackServerResponse(makeOKPacket(8))
-		require.False(t, tun.hasInFlightClientRequest())
+		busy, pending = tun.requestStatus()
+		require.False(t, busy)
+		require.False(t, pending, "a later CN response confirms the silent commands")
 	})
 
 	t.Run("error response", func(t *testing.T) {

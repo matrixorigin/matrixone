@@ -191,8 +191,33 @@ func (c *compilerContext) GetStatsCache() *plan.StatsCache {
 	return c.statsCache
 }
 
+func (c *compilerContext) queryPublicationDelegate() plan.CompilerContext {
+	if session, ok := c.proc.GetSession().(interface{ QueryPublicationCompilerContext() plan.CompilerContext }); ok {
+		return session.QueryPublicationCompilerContext()
+	}
+	return nil
+}
+
 func (c *compilerContext) GetSubscriptionMeta(dbName string, snapshot *plan.Snapshot) (*plan.SubscriptionMeta, error) {
+	if delegate := c.queryPublicationDelegate(); delegate != nil {
+		return delegate.GetSubscriptionMeta(dbName, snapshot)
+	}
 	return nil, nil
+}
+
+func (c *compilerContext) ResolveQueryPublicationSource(meta *plan.SubscriptionMeta, name string, snapshot *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
+	delegate, ok := c.queryPublicationDelegate().(interface {
+		ResolveQueryPublicationSource(*plan.SubscriptionMeta, string, *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error)
+	})
+	if !ok {
+		return nil, nil, moerr.NewNotSupported(c.GetContext(), "query publication requires a frontend statement")
+	}
+	return delegate.ResolveQueryPublicationSource(meta, name, snapshot)
+}
+
+func (c *compilerContext) CanReadQueryPublicationMetadata() bool {
+	delegate, ok := c.queryPublicationDelegate().(interface{ CanReadQueryPublicationMetadata() bool })
+	return ok && delegate.CanReadQueryPublicationMetadata()
 }
 
 func (c *compilerContext) GetProcess() *process.Process {
@@ -245,6 +270,22 @@ func (c *compilerContext) GetDatabaseId(dbName string, snapshot *plan.Snapshot) 
 		return 0, moerr.NewInternalErrorf(ctx, "The databaseid of '%s' is not a valid number", dbName)
 	}
 	return databaseId, nil
+}
+
+func (c *compilerContext) GetDatabaseCreateSql(dbName string, snapshot *plan.Snapshot) (string, error) {
+	ctx := c.GetContext()
+	txnOpt := c.proc.GetTxnOperator()
+	if plan.IsSnapshotValid(snapshot) && snapshot.TS.Less(c.proc.GetTxnOperator().Txn().SnapshotTS) {
+		txnOpt = c.proc.GetTxnOperator().CloneSnapshotOp(*snapshot.TS)
+		if snapshot.Tenant != nil {
+			ctx = context.WithValue(ctx, defines.TenantIDKey{}, snapshot.Tenant.TenantID)
+		}
+	}
+	database, err := c.engine.Database(ctx, dbName, txnOpt)
+	if err != nil {
+		return "", err
+	}
+	return database.GetCreateSql(ctx), nil
 }
 
 func (c *compilerContext) GetConfig(varName, dbName, tblName string) (string, error) {
@@ -315,11 +356,27 @@ func (c *compilerContext) ResolveById(tableId uint64, snapshot *plan.Snapshot) (
 	return c.Resolve(dbName, tableName, snapshot)
 }
 
+func (c *compilerContext) ResolveInvisibleIndexNames(ref *plan.ObjectRef, snapshot *plan.Snapshot) ([]string, error) {
+	return ResolveInvisibleIndexNames(c.GetContext(), c.proc, ref, snapshot)
+}
+
 func (c *compilerContext) ResolveIndexTableByRef(ref *plan.ObjectRef, tblName string, snapshot *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
 	return c.Resolve(plan.DbNameOfObjRef(ref), tblName, snapshot)
 }
 
 func (c *compilerContext) Resolve(dbName string, tableName string, snapshot *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
+	return c.resolveTable(dbName, tableName, snapshot, true)
+}
+
+func (c *compilerContext) ResolveForAlterCopy(dbName, tableName string) (*plan.ObjectRef, *plan.TableDef, error) {
+	return c.ResolveUnnormalizedTable(dbName, tableName, nil)
+}
+
+func (c *compilerContext) ResolveUnnormalizedTable(dbName, tableName string, snapshot *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
+	return c.resolveTable(dbName, tableName, snapshot, false)
+}
+
+func (c *compilerContext) resolveTable(dbName, tableName string, snapshot *plan.Snapshot, normalize bool) (*plan.ObjectRef, *plan.TableDef, error) {
 	// In order to be compatible with various GUI clients and BI tools, lower case db and table name if it's a mysql system table
 	if slices.Contains(mysql.CaseInsensitiveDbs, sqlcompat.ToLower(dbName)) {
 		dbName = sqlcompat.ToLower(dbName)
@@ -353,6 +410,11 @@ func (c *compilerContext) Resolve(dbName string, tableName string, snapshot *pla
 	}
 
 	tableDef := plan.CloneTableDefForPlan(table.GetTableDef(ctx), true)
+	if normalize {
+		if err := plan.MigrateLegacyCatalogTableDef(ctx, tableDef); err != nil {
+			return nil, nil, err
+		}
+	}
 	if isTmpTable || tableDef.IsTemporary {
 		tableDef.IsTemporary = true
 		tableDef.Name = tableName
@@ -418,6 +480,10 @@ func (c *compilerContext) getRelation(
 	db, err := c.engine.Database(ctx, dbName, txnOpt)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	if db.IsSubscription(ctx) {
+		return nil, nil, moerr.NewNotSupported(ctx, "physical table access to subscription database")
 	}
 
 	table, err := db.Relation(ctx, tableName, nil)

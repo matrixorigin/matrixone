@@ -135,6 +135,8 @@ func buildAddColumnAndConstraint(ctx CompilerContext, alterPlan *plan.AlterTable
 	auto_incr := false
 	for _, attr := range specNewColumn.Attributes {
 		switch attribute := attr.(type) {
+		case *tree.AttributeCheckConstraint:
+			return nil, moerr.NewNotSupported(ctx.GetContext(), "ALTER TABLE ADD COLUMN with CHECK constraints")
 		case *tree.AttributePrimaryKey, *tree.AttributeKey:
 			err = checkPrimaryKeyPartType(ctx.GetContext(), colType, newColName)
 			if err != nil {
@@ -201,7 +203,7 @@ func buildAddColumnAndConstraint(ctx CompilerContext, alterPlan *plan.AlterTable
 			}
 			newCol.OnUpdate = onUpdateExpr
 		case *tree.AttributeGeneratedAlways:
-			generatedCol, err := buildGeneratedExpr(specNewColumn, colType, alterPlan.CopyTableDef.Cols, ctx.GetProcess())
+			generatedCol, err := prepareGeneratedColumn(ctx.GetContext(), specNewColumn, attribute)
 			if err != nil {
 				return nil, err
 			}
@@ -423,6 +425,7 @@ func DropColumn(
 	}
 
 	delete(alterCtx.alterColMap, colName)
+	alterCtx.forgetPendingGenerated(colName)
 	delete(alterCtx.changColDefMap, column.ColId)
 	return nil
 }
@@ -729,6 +732,29 @@ func remapGeneratedColExprsAfterDrop(tableDef *TableDef, dropPos int32) {
 	}
 }
 
+// A move preserves the identity of the moved column and shifts only the
+// intervening ordinals. Treating it as DROP plus ADD loses that identity.
+func remapGeneratedColExprsAfterMove(tableDef *TableDef, from, to int32) {
+	if from == to {
+		return
+	}
+	for _, col := range tableDef.Cols {
+		_ = visitPlanExprTree(col.GetGeneratedCol().GetExpr(), func(expr *plan.Expr) error {
+			if ref := expr.GetCol(); ref != nil && ref.RelPos == 0 {
+				switch {
+				case ref.ColPos == from:
+					ref.ColPos = to
+				case from < ref.ColPos && ref.ColPos <= to:
+					ref.ColPos--
+				case to <= ref.ColPos && ref.ColPos < from:
+					ref.ColPos++
+				}
+			}
+			return nil
+		})
+	}
+}
+
 // checkColumnWithGeneratedDependency checks if the column is referenced
 // by any generated column expression. If so, the operation is rejected.
 func checkColumnWithGeneratedDependency(ctx context.Context, tableDef *TableDef, colName string) error {
@@ -750,7 +776,7 @@ func exprReferencesColumn(expr *plan.Expr, colName string, cols []*ColDef) bool 
 	}
 	switch e := expr.Expr.(type) {
 	case *plan.Expr_Col:
-		if int(e.Col.ColPos) < len(cols) {
+		if e.Col != nil && e.Col.RelPos == 0 && e.Col.ColPos >= 0 && int(e.Col.ColPos) < len(cols) {
 			return sqlcompat.EqualFold(cols[e.Col.ColPos].Name, colName)
 		}
 	case *plan.Expr_F:
@@ -765,8 +791,8 @@ func exprReferencesColumn(expr *plan.Expr, colName string, cols []*ColDef) bool 
 				return true
 			}
 		}
-	case *plan.Expr_Lit, *plan.Expr_Max, *plan.Expr_Vec:
-		// Leaf nodes – nothing to recurse into.
+	case *plan.Expr_Lit:
+		return exprReferencesColumn(e.Lit.GetSrc(), colName, cols)
 	}
 	return false
 }

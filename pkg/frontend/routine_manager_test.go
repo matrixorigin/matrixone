@@ -435,6 +435,72 @@ func TestRoutineManagerRoutineMaps(t *testing.T) {
 	require.Nil(t, rm.deleteRoutine(conn))
 }
 
+func TestRoutineManagerSetRoutineRejectsDuplicateConnectionID(t *testing.T) {
+	rm := &RoutineManager{
+		ctx:              context.Background(),
+		clients:          make(map[*Conn]*Routine),
+		routinesByConnID: make(map[uint32]*Routine),
+	}
+	rt1, _ := newUnitTestRoutine(t, 1001)
+	rt2, _ := newUnitTestRoutine(t, 1002)
+	c1 := &Conn{conn: &testConn{}}
+	c2 := &Conn{conn: &testConn{}}
+	require.NoError(t, rm.setRoutine(c1, 1001, rt1))
+	require.Error(t, rm.setRoutine(c2, 1001, rt2))
+	require.Nil(t, rm.getRoutine(c2))
+	require.Same(t, rt1, rm.getRoutineByConnID(1001))
+}
+
+func TestRoutineManagerCreatedRejectsConnectionIDCollision(t *testing.T) {
+	nextID := nextConnectionID() + 1
+	existing, _ := newUnitTestRoutine(t, nextID)
+	t.Cleanup(existing.cancelRoutineFunc)
+
+	rm, err := NewRoutineManager(context.Background(), "")
+	require.NoError(t, err)
+	t.Cleanup(rm.cancelCtx)
+	rm.sessionManager = queryservice.NewSessionManager()
+
+	existingConn := &Conn{conn: &testConn{}, localAddr: "local", remoteAddr: "remote"}
+	require.NoError(t, rm.setRoutine(existingConn, nextID, existing))
+
+	incoming := &Conn{conn: &testConn{}, localAddr: "local", remoteAddr: "remote"}
+	err = rm.Created(incoming)
+	require.ErrorContains(t, err, "already belongs to another routine")
+	require.Nil(t, rm.getRoutine(incoming))
+	require.Same(t, existing, rm.getRoutineByConnID(nextID))
+}
+
+func TestRoutineManagerUpdateConnectionIDRekeys(t *testing.T) {
+	rm := &RoutineManager{
+		ctx:              context.Background(),
+		clients:          make(map[*Conn]*Routine),
+		routinesByConnID: make(map[uint32]*Routine),
+	}
+	rt1, proto1 := newUnitTestRoutine(t, 1001)
+	rt2, proto2 := newUnitTestRoutine(t, 1002)
+	c1 := &Conn{conn: &testConn{}}
+	c2 := &Conn{conn: &testConn{}}
+	rm.setRoutine(c1, 1001, rt1)
+	rm.setRoutine(c2, 1002, rt2)
+
+	require.Error(t, rm.updateRoutineConnID(rt1, 1002))
+	require.Equal(t, uint32(1001), proto1.GetU32(CONNID))
+	require.Same(t, rt1, rm.getRoutineByConnID(1001))
+	require.Same(t, rt2, rm.getRoutineByConnID(1002))
+
+	require.NoError(t, rm.updateRoutineConnID(rt1, 2001))
+	require.Equal(t, uint32(2001), proto1.GetU32(CONNID))
+	require.Nil(t, rm.getRoutineByConnID(1001))
+	require.Same(t, rt1, rm.getRoutineByConnID(2001))
+
+	require.NoError(t, rm.updateRoutineConnID(rt2, 1001))
+	require.Equal(t, uint32(1001), proto2.GetU32(CONNID))
+	require.Same(t, rt2, rm.getRoutineByConnID(1001))
+	require.Same(t, rt2, rm.deleteRoutine(c2))
+	require.Nil(t, rm.getRoutineByConnID(1001))
+}
+
 func TestAccountRoutineManagerRecordDeleteAndCopies(t *testing.T) {
 	ar := &AccountRoutineManager{
 		killIdQueue:       make(map[int64]KillRecord),
@@ -474,6 +540,38 @@ func TestAccountRoutineManagerRecordDeleteAndCopies(t *testing.T) {
 	require.Contains(t, ar.accountId2Routine, int64(10))
 	ar.deleteRoutine(10, rt)
 	require.NotContains(t, ar.accountId2Routine, int64(10))
+
+	ar.recordRoutine(10, rt, 7)
+	ar.recordRoutine(11, rt, 8)
+	require.NotContains(t, ar.accountId2Routine, int64(10))
+	require.Equal(t, uint64(8), ar.accountId2Routine[11][rt])
+	ar.recordRoutine(sysAccountID, rt, 9)
+	require.NotContains(t, ar.accountId2Routine, int64(11))
+}
+
+func TestAccountRoutineManagerRollbackRegistration(t *testing.T) {
+	ar := &AccountRoutineManager{
+		killIdQueue:       make(map[int64]KillRecord),
+		accountId2Routine: make(map[int64]map[*Routine]uint64),
+	}
+	rt, _ := newUnitTestRoutine(t, 1004)
+	ar.recordRoutine(10, rt, 7)
+	ar.recordRoutine(10, rt, 8)
+	ar.rollbackRoutineRegistration(rt, 10, 10, 7, true)
+	require.Equal(t, uint64(7), ar.accountId2Routine[10][rt])
+	require.Equal(t, int64(10), ar.routineAccount[rt])
+
+	ar.recordRoutine(11, rt, 9)
+	ar.rollbackRoutineRegistration(rt, 11, 10, 7, true)
+	require.NotContains(t, ar.accountId2Routine, int64(11))
+	require.Equal(t, uint64(7), ar.accountId2Routine[10][rt])
+	require.Equal(t, int64(10), ar.routineAccount[rt])
+
+	cancelled, _ := newUnitTestRoutine(t, 1005)
+	ar.recordRoutine(10, cancelled, 7)
+	cancelled.setCancelled(true)
+	ar.rollbackRoutineRegistration(cancelled, 10, 10, 7, true)
+	require.NotContains(t, ar.accountId2Routine[10], cancelled)
 }
 
 func TestRoutineManagerKillAndCleanKillQueue(t *testing.T) {
@@ -779,6 +877,11 @@ func TestRoutineMigrateConnectionFromRejectsUserLevelLocks(t *testing.T) {
 	rt.setSession(ses)
 
 	resp := &query.MigrateConnFromResponse{}
+	// An in-flight COM_STMT_CLOSE can still be rewriting SessionInfo.
+	// Refuse before inspecting the lock owner, even if locks are present.
+	require.True(t, rt.setInProcessRequest(true))
+	require.ErrorIs(t, rt.migrateConnectionFrom(resp), moerr.GetOkExpectedMigrationPreparedState())
+	require.True(t, rt.setInProcessRequest(false))
 	require.ErrorContains(t, rt.migrateConnectionFrom(resp), "cannot migrate connection while user-level locks are held")
 	require.Empty(t, resp.UserLevelLocks)
 	require.False(t, resp.UserLevelLockReleaseSupported)

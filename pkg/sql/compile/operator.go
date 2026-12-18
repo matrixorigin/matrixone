@@ -825,7 +825,8 @@ func constructPreInsert(nodes []*plan.Node, node *plan.Node, eng engine.Engine, 
 	op.CompPkeyExpr = preCtx.CompPkeyExpr
 	op.ClusterByExpr = preCtx.ClusterByExpr
 	op.ColOffset = preCtx.ColOffset
-	if opts := executor.InternalInsertFromContext(proc.Ctx); opts.IsCopyTarget(schemaName, preCtx.TableDef.Name) {
+	opts := executor.InternalInsertFromContext(proc.Ctx)
+	if opts.IsCopyTarget(schemaName, preCtx.TableDef.Name) || opts.IsRepartitionTarget(schemaName, preCtx.TableDef.Name) {
 		op.PreservedAutoCols = opts.PreservedAutoCols
 	}
 	op.RejectZeroTemporal, err = util.RejectZeroTemporalWritePolicy(proc)
@@ -2337,7 +2338,13 @@ func constructValueScan(proc *process.Process, node *plan.Node) (*value_scan.Val
 	op.ColCount = len(node.TableDef.Cols)
 	op.Batchs = make([]*batch.Batch, 2)
 	op.Batchs[0] = batch.NewWithSize(len(node.RowsetData.Cols))
-	op.Batchs[0].SetRowCount(len(node.RowsetData.Cols[0].Data))
+	// DEFAULT rows for an all-generated table have no inputs. The planner
+	// records their cardinality even when there is no column to count.
+	rows := int(node.RowsetData.RowCount)
+	if len(node.RowsetData.Cols) > 0 {
+		rows = len(node.RowsetData.Cols[0].Data)
+	}
+	op.Batchs[0].SetRowCount(rows)
 	rowsetData := &plan.RowsetData{
 		Cols: make([]*plan.ColData, op.ColCount),
 	}

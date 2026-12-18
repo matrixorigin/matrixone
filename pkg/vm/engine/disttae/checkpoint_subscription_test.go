@@ -233,15 +233,55 @@ func TestCheckpointSubscriptionTerminalPaths(t *testing.T) {
 					require.ErrorIs(t, result.err, context.Canceled)
 				}
 				f.client.subscribed.rw.RLock()
-				state := f.client.subscribed.m[100].state
+				ent := f.client.subscribed.m[100]
+				state := ent.state
+				retry := ent.retrySubscribe
 				f.client.subscribed.rw.RUnlock()
 				require.Equal(t, SubRspReceived, state)
+				require.Equal(t, terminal == "error" || terminal == "cancel", retry)
 			} else {
 				require.NoError(t, result.err)
 			}
 			require.Empty(t, f.client.checkpointReplay)
 		})
 	}
+}
+
+func TestCheckpointSubscriptionQueuedCancelDoesNotMarkReplacement(t *testing.T) {
+	f := newCheckpointFixture(t, "1")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	queued := &checkpointArrivalContext{Context: ctx, arrivals: make(chan struct{}, 8)}
+	f.client.subscribed.rw.Lock()
+	f.client.subscribed.m[102] = &subEntry{dbID: 10, state: SubRspReceived}
+	f.client.subscribed.rw.Unlock()
+	result := make(chan checkpointLoadResult, 1)
+	go func() {
+		state, err := f.client.loadAndConsumeLatestCkp(queued, 0, 102, "b", 10, "db")
+		result <- checkpointLoadResult{state, err}
+	}()
+	select {
+	case <-queued.arrivals:
+	case <-f.ctx.Context.Done():
+		t.Fatal(f.ctx.Err())
+	}
+	f.client.subscribed.rw.Lock()
+	replacement := &subEntry{dbID: 10, state: SubRspReceived}
+	f.client.subscribed.m[102] = replacement
+	f.client.subscribed.rw.Unlock()
+	cancel()
+	select {
+	case outcome := <-result:
+		require.ErrorIs(t, outcome.err, context.Canceled)
+	case <-time.After(10 * time.Second):
+		t.Fatal("queued replay did not cancel")
+	}
+	f.client.subscribed.rw.RLock()
+	current := f.client.subscribed.m[102]
+	retry := replacement.retrySubscribe
+	f.client.subscribed.rw.RUnlock()
+	require.Same(t, replacement, current)
+	require.False(t, retry)
 }
 
 func TestCheckpointSubscriptionReplayCapacity(t *testing.T) {

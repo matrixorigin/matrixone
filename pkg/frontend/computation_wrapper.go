@@ -239,34 +239,24 @@ func (cwft *TxnComputationWrapper) getColumnsWithResultColumns(ctx context.Conte
 	return columns, cols, err
 }
 
-func (cwft *TxnComputationWrapper) GetColumns(ctx context.Context) ([]interface{}, error) {
-	cols := plan2.GetResultColumnsFromPlan(cwft.plan)
-	switch cwft.GetAst().(type) {
-	case *tree.ShowColumns:
-		if len(cols) == 7 {
-			cols = []*plan2.ColDef{
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Field"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Type"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Null"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Key"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Default"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Extra"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Comment"},
-			}
-		} else {
-			cols = []*plan2.ColDef{
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Field"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Type"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Collation"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Null"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Key"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Default"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Extra"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Privileges"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Comment"},
-			}
-		}
+func statementResultColumns(stmt tree.Statement, p *plan.Plan) []*plan2.ColDef {
+	cols := plan2.GetResultColumnsFromPlan(p)
+	if _, ok := stmt.(*tree.ShowColumns); !ok {
+		return cols
 	}
+	names := []string{"Field", "Type", "Null", "Key", "Default", "Extra", "Comment"}
+	if len(cols) != len(names) {
+		names = []string{"Field", "Type", "Collation", "Null", "Key", "Default", "Extra", "Privileges", "Comment"}
+	}
+	cols = make([]*plan2.ColDef, len(names))
+	for i, name := range names {
+		cols[i] = &plan2.ColDef{Typ: plan2.Type{Id: int32(types.T_char)}, Name: name}
+	}
+	return cols
+}
+
+func (cwft *TxnComputationWrapper) GetColumns(ctx context.Context) ([]interface{}, error) {
+	cols := statementResultColumns(cwft.GetAst(), cwft.plan)
 	return columnsToMysqlColumns(ctx, cols, cwft.plan.GetQuery())
 }
 
@@ -764,15 +754,66 @@ func binaryProtocolPrepareParamKind(mysqlType defines.MysqlType) vector.PrepareP
 	case defines.MYSQL_TYPE_TINY, defines.MYSQL_TYPE_SHORT, defines.MYSQL_TYPE_INT24,
 		defines.MYSQL_TYPE_LONG, defines.MYSQL_TYPE_LONGLONG, defines.MYSQL_TYPE_YEAR, defines.MYSQL_TYPE_BIT:
 		return vector.PrepareParamInteger
+	case defines.MYSQL_TYPE_BLOB, defines.MYSQL_TYPE_TINY_BLOB,
+		defines.MYSQL_TYPE_MEDIUM_BLOB, defines.MYSQL_TYPE_LONG_BLOB:
+		return vector.PrepareParamBinaryString
 	case defines.MYSQL_TYPE_FLOAT:
 		return vector.PrepareParamFloat32
 	case defines.MYSQL_TYPE_DOUBLE:
 		return vector.PrepareParamFloat
 	case defines.MYSQL_TYPE_DECIMAL, defines.MYSQL_TYPE_NEWDECIMAL:
 		return vector.PrepareParamDecimal
+	case defines.MYSQL_TYPE_DATE, defines.MYSQL_TYPE_TIME, defines.MYSQL_TYPE_DATETIME, defines.MYSQL_TYPE_TIMESTAMP:
+		return vector.PrepareParamTemporal
 	default:
 		return vector.PrepareParamNone
 	}
+}
+
+func bindExecutePreparedParams(reqCtx context.Context, cwft *TxnComputationWrapper, prepareStmt *PrepareStmt, execPlan *plan.Execute, numParams int) error {
+	cwft.paramVals = nil
+	if prepareStmt.params != nil && prepareStmt.params.Length() > 0 { // use binary protocol
+		if prepareStmt.params.Length() != numParams {
+			return moerr.NewInvalidInput(reqCtx, "Incorrect arguments to EXECUTE")
+		}
+		paramCount := prepareStmt.params.Length()
+		var kinds []vector.PrepareParamKind
+		for i := 0; i < paramCount && i*2+1 < len(prepareStmt.ParamTypes); i++ {
+			mysqlType := defines.MysqlType(prepareStmt.ParamTypes[i*2])
+			kind := binaryProtocolPrepareParamKind(mysqlType)
+			if kind != vector.PrepareParamNone {
+				if kinds == nil {
+					kinds = make([]vector.PrepareParamKind, paramCount)
+				}
+				kinds[i] = kind
+			}
+		}
+		if kinds == nil {
+			cwft.proc.SetPrepareParams(prepareStmt.params)
+		} else {
+			cwft.proc.SetPrepareParamsWithMeta(prepareStmt.params, nil, kinds)
+		}
+		paramVals, err := preparedParamValues(cwft.proc)
+		if err != nil {
+			return err
+		}
+		cwft.paramVals = paramVals
+	} else if execPlan != nil && len(execPlan.Args) > 0 {
+		if len(execPlan.Args) != numParams {
+			return moerr.NewInvalidInput(reqCtx, "Incorrect arguments to EXECUTE")
+		}
+		params, paramVals, paramIsBin, paramKinds, err := buildExecuteUserParams(cwft.proc, execPlan.Args)
+		if err != nil {
+			return err
+		}
+		cwft.proc.SetOwnedPrepareParamsWithMeta(params, paramIsBin, paramKinds)
+		cwft.paramVals = paramVals
+	} else {
+		if numParams > 0 {
+			return moerr.NewInvalidInput(reqCtx, "Incorrect arguments to EXECUTE")
+		}
+	}
+	return nil
 }
 
 func initExecuteStmtParamWithResolverInSession(
@@ -814,6 +855,8 @@ func initExecuteStmtParamWithResolverInSession(
 		mode = sqlModeValue(owner.GetSessionSysVar("sql_mode"))
 	}
 	sqlMode := mysql.SessionSQLModeForParser(mode)
+	currentNoUnsignedSubtraction := mysql.HasSQLMode(sqlMode, mysql.SQLModeNoUnsignedSubtraction)
+	reqCtx = function.WithNoUnsignedSubtraction(reqCtx, currentNoUnsignedSubtraction)
 	if err := prepareStmt.checkRoleRulePolicy(reqCtx, owner, sqlMode); err != nil {
 		return nil, nil, nil, "", false, err
 	}
@@ -906,16 +949,29 @@ func initExecuteStmtParamWithResolverInSession(
 	// every EXECUTE so both enabled->disabled and disabled->enabled transitions
 	// observe the current setting.
 	fkSensitive := shouldRebuildPreparePlan(false, preparePlan.Plan)
-	modeMismatch := prepareStmt.NativeMode != currentNativeMode
+	modeMismatch := prepareStmt.NativeMode != currentNativeMode ||
+		prepareStmt.NoUnsignedSubtraction != currentNoUnsignedSubtraction
+	currentTimeZone := executionSes.GetTimeZone()
+	timeZoneChanged := prepareStmt.timeZone != nil && prepareStmt.timeZone != currentTimeZone
 	protocolVersion := currentProtocolVersion(cwft.proc)
 	protocolMismatch := prepareStmt.protocolVersion != 0 &&
 		prepareStmt.protocolVersion != protocolVersion
 	variableTypes, variableTypesChanged := preparedVariableTypes(executionSes, prepareStmt.userVariableTypes)
 	needRebuild := mustRebindPublishedView || prepareStmt.needsRebuild || preparePlanNeedsRebuild(change, modeMismatch, protocolMismatch) || fkSensitive ||
-		prepareStmt.optimizerHints != currentOptimizerHints || variableTypesChanged
+		prepareStmt.optimizerHints != currentOptimizerHints || variableTypesChanged || timeZoneChanged
 
-	// Rebuild the plan when catalog schema, session temporary-table name
-	// resolution, FK-check state, protocol, or compatibility mode changed.
+	// QUERY publications already rebind on every execute. Bound arguments
+	// allow the planner to prove a parameter conversion independently of rows.
+	publicationParamCount := len(preparePlan.ParamTypes)
+	bindPublicationParams := publicationParamCount > 0 && len(preparePlan.Plan.GetQuery().GetQueryPublicationReferences()) != 0
+	if bindPublicationParams {
+		if err := bindExecutePreparedParams(reqCtx, cwft, prepareStmt, execPlan, publicationParamCount); err != nil {
+			return nil, nil, nil, originSQL, false, err
+		}
+	}
+
+	// Rebuild the plan when its dependencies change. Folds and index probes
+	// may contain TIMESTAMP values interpreted in the prepare-time zone.
 	if needRebuild {
 		var manifestChanged bool
 		planningStmt := *prepareStmt
@@ -924,6 +980,11 @@ func initExecuteStmtParamWithResolverInSession(
 		}
 		newPlan, err := rebuildPreparePlan(execCtx, executionSes, &planningStmt,
 			func(ctx context.Context, ses FeSession, compiler plan2.CompilerContext, stmt tree.Statement) (*plan.Plan, error) {
+				if bindPublicationParams {
+					previous := compiler.GetContext()
+					compiler.SetContext(plan2.WithQueryPublicationPrepareParams(previous, cwft.proc))
+					defer compiler.SetContext(previous)
+				}
 				if allowPublishedViewRebind {
 					p, attempt, changed, err := tryBuildPublishedViewPrepare(execCtx, ses, stmt)
 					if err != nil || p != nil {
@@ -971,6 +1032,8 @@ func initExecuteStmtParamWithResolverInSession(
 			execCtx.prepareColDef = newColDefData
 		}
 		prepareStmt.NativeMode = currentNativeMode
+		prepareStmt.NoUnsignedSubtraction = currentNoUnsignedSubtraction
+		prepareStmt.timeZone = currentTimeZone
 		prepareStmt.Ts = prepareTs
 		prepareStmt.tempTableVersion = currentTempTableVersion
 		prepareStmt.ddlVersion = currentDDLVersion
@@ -1039,47 +1102,12 @@ func initExecuteStmtParamWithResolverInSession(
 			}
 		}
 	}
-	numParams := len(preparePlan.ParamTypes)
-	cwft.paramVals = nil
-	if prepareStmt.params != nil && prepareStmt.params.Length() > 0 { // use binary protocol
-		if prepareStmt.params.Length() != numParams {
+	if bindPublicationParams {
+		if len(preparePlan.ParamTypes) != publicationParamCount {
 			return nil, nil, nil, originSQL, false, moerr.NewInvalidInput(reqCtx, "Incorrect arguments to EXECUTE")
 		}
-		paramCount := prepareStmt.params.Length()
-		var kinds []vector.PrepareParamKind
-		for i := 0; i < paramCount && i*2+1 < len(prepareStmt.ParamTypes); i++ {
-			mysqlType := defines.MysqlType(prepareStmt.ParamTypes[i*2])
-			kind := binaryProtocolPrepareParamKind(mysqlType)
-			if kind != vector.PrepareParamNone {
-				if kinds == nil {
-					kinds = make([]vector.PrepareParamKind, paramCount)
-				}
-				kinds[i] = kind
-			}
-		}
-		if kinds == nil {
-			cwft.proc.SetPrepareParams(prepareStmt.params)
-		} else {
-			cwft.proc.SetPrepareParamsWithMeta(prepareStmt.params, nil, kinds)
-		}
-		cwft.paramVals, err = preparedParamValues(cwft.proc)
-		if err != nil {
-			return nil, nil, nil, originSQL, false, err
-		}
-	} else if execPlan != nil && len(execPlan.Args) > 0 {
-		if len(execPlan.Args) != numParams {
-			return nil, nil, nil, originSQL, false, moerr.NewInvalidInput(reqCtx, "Incorrect arguments to EXECUTE")
-		}
-		params, paramVals, paramIsBin, paramKinds, err := buildExecuteUserParams(cwft.proc, execPlan.Args)
-		if err != nil {
-			return nil, nil, nil, originSQL, false, err
-		}
-		cwft.proc.SetOwnedPrepareParamsWithMeta(params, paramIsBin, paramKinds)
-		cwft.paramVals = paramVals
-	} else {
-		if numParams > 0 {
-			return nil, nil, nil, originSQL, false, moerr.NewInvalidInput(reqCtx, "Incorrect arguments to EXECUTE")
-		}
+	} else if err := bindExecutePreparedParams(reqCtx, cwft, prepareStmt, execPlan, len(preparePlan.ParamTypes)); err != nil {
+		return nil, nil, nil, originSQL, false, err
 	}
 	// A cached prepared Compile already owns a materialized worker topology.
 	// Explicit scheduling intent must be evaluated for this execution, so it
@@ -1091,7 +1119,7 @@ func initExecuteStmtParamWithResolverInSession(
 	cwft.hasPreparedSchedulingSQLMode = true
 	cwft.preparedSchedulingSQL = originSQL
 	retComp := prepareStmt.compile
-	if executionSes.IsBackgroundSession() {
+	if executionSes.IsBackgroundSession() || queryPublicationPlanIsDynamic(preparePlan.Plan) {
 		// A cached compile owns pipelines tied to the client process used at
 		// PREPARE time. A procedure executes with a distinct background process.
 		retComp = nil
@@ -1301,6 +1329,9 @@ func buildExecuteUserParams(
 }
 
 func shouldCachePrepareCompile(p *plan.Plan) bool {
+	if queryPublicationPlanIsDynamic(p) {
+		return false
+	}
 	if p == nil {
 		return true
 	}
@@ -1326,6 +1357,9 @@ func shouldCachePrepareCompile(p *plan.Plan) bool {
 }
 
 func shouldRebuildPreparePlan(schemaChanged bool, p *plan.Plan) bool {
+	if queryPublicationPlanIsDynamic(p) {
+		return true
+	}
 	if schemaChanged || p == nil {
 		return schemaChanged
 	}
@@ -1421,6 +1455,11 @@ func createCompile(
 		retCompile.SetResourceAttemptOwnerEligible()
 	}
 	retCompile.SetSchedulingTraceRecorder(schedulingTrace)
+	if alter, ok := stmt.(*tree.AlterTable); ok {
+		retCompile.SetAlterCopyReplanner(func(_ *compile.Compile, names map[string]bool) (*plan2.Plan, error) {
+			return plan2.BuildAlterTableCopy(alter, ses.GetTxnCompileCtx(), names)
+		})
+	}
 	if published != nil {
 		if !published.authorized || published.bound.Plan != plan {
 			err = publishedViewDenied(execCtx.reqCtx)
@@ -1475,6 +1514,19 @@ func buildCurrentPlanForCompileRetry(ctx context.Context, ses FeSession, stmt tr
 	return buildPlanForCompileRetry(ctx, ses, compilerCtx, stmt, forcePrepare, prepared)
 }
 
+func withSessionNoUnsignedSubtraction(ctx context.Context, ses FeSession) context.Context {
+	if ses == nil {
+		return ctx
+	}
+	var mode string
+	if scope := activeProcedureScope(ses); scope != nil {
+		mode = scope.sqlMode
+	} else {
+		mode = sqlModeValue(ses.GetSessionSysVar("sql_mode"))
+	}
+	return function.WithNoUnsignedSubtraction(ctx, mysql.HasSQLMode(mode, mysql.SQLModeNoUnsignedSubtraction))
+}
+
 func buildPlanForCompileRetry(
 	ctx context.Context,
 	ses FeSession,
@@ -1483,6 +1535,7 @@ func buildPlanForCompileRetry(
 	forcePrepare bool,
 	prepared *PrepareStmt,
 ) (*plan2.Plan, error) {
+	ctx = withSessionNoUnsignedSubtraction(ctx, ses)
 	// No permission verification is required when retry execute buildPlan.
 	retryPlan, err := buildPlanWithPrepareOptions(
 		ctx, ses, compilerContext, stmt, forcePrepare || prepared != nil, forcePrepare)

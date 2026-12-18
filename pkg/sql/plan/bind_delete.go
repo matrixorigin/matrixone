@@ -518,7 +518,7 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 		for _, col := range tableDef.Cols {
 			if col.Name == tableDef.Pkey.PkeyColName {
 				lockTarget := &plan.LockTarget{
-					RequireExactRows:   builder.requiresExactAccountRows(dmlCtx.objRefs[i].GetSchemaName(), dmlCtx.objRefs[i].GetObjName()),
+					RequireExactRows:   builder.requiresExactCatalogRows(dmlCtx.objRefs[i].GetSchemaName(), dmlCtx.objRefs[i].GetObjName()),
 					TableId:            tableDef.TblId,
 					ObjRef:             DeepCopyObjectRef(dmlCtx.objRefs[i]),
 					PrimaryColIdxInBat: pkPos,

@@ -42,6 +42,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
@@ -54,6 +55,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/idxcron"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"go.uber.org/zap"
 )
 
@@ -1612,29 +1614,101 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 	}
 	// Visibility is stored in mo_indexes; IndexDef.Visible alone is not the
 	// authoritative value for indexes created before the current planner.
-	sql := fmt.Sprintf("select distinct name from mo_catalog.mo_indexes where table_id = %d and is_visible = 0", sourceID)
-	result, err := c.runSqlWithResultAndOptions(sql, NoAccountId, executor.StatementOption{}.WithDisableLog())
+	invisible, err := c.invisibleIndexNames(sourceID, nil, NoAccountId)
 	if err != nil {
 		return err
 	}
-	var invisible []string
-	result.ReadRows(func(rows int, cols []*vector.Vector) bool {
-		for i := 0; i < rows; i++ {
-			name := cols[0].GetStringAt(i)
-			if survivingNames[sqlcompat.ToLower(name)] {
-				invisible = append(invisible, name)
-			}
-		}
-		return true
+	invisible = slices.DeleteFunc(invisible, func(name string) bool {
+		return !survivingNames[sqlcompat.ToLower(name)]
 	})
-	result.Close()
-	for _, name := range invisible {
-		sql = fmt.Sprintf("update mo_catalog.mo_indexes set is_visible = 0 where table_id = %d and name = %s", targetID, sqlquote.String(name))
-		if err = c.runSqlWithOptions(sql, executor.StatementOption{}.WithDisableLog()); err != nil {
+	return c.setInvisibleIndexes(targetID, invisible)
+}
+
+func (c *Compile) invisibleIndexNames(tableID uint64, snapshot *plan.Snapshot, account int32) ([]string, error) {
+	var snapshotTS string
+	if plan2.IsSnapshotValid(snapshot) {
+		snapshotTS = snapshot.TS.DebugString()
+	}
+	return executor.ReadInvisibleIndexNames(tableID, snapshotTS, func(sql string) (executor.Result, error) {
+		return c.runSqlWithResultAndOptions(sql, account, executor.StatementOption{}.WithDisableLog())
+	})
+}
+
+func (c *Compile) setInvisibleIndexes(targetID uint64, names []string) error {
+	for _, name := range names {
+		sql := fmt.Sprintf("update mo_catalog.mo_indexes set is_visible = 0 where table_id = %d and name = %s", targetID, sqlquote.String(name))
+		if err := c.runSqlWithOptions(sql, executor.StatementOption{}.WithDisableLog()); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// ResolveInvisibleIndexNames reads visibility in the same account and snapshot
+// as the relation being rendered.
+func ResolveInvisibleIndexNames(ctx context.Context, proc *process.Process, ref *plan.ObjectRef, snapshot *plan.Snapshot) ([]string, error) {
+	txn := proc.GetTxnOperator()
+	if txn == nil {
+		return nil, moerr.NewInternalError(ctx, "missing transaction for index visibility")
+	}
+	if plan2.IsSnapshotValid(snapshot) && snapshot.TS.Less(txn.Txn().SnapshotTS) {
+		txn = txn.CloneSnapshotOp(*snapshot.TS)
+		if snapshot.Tenant != nil {
+			ctx = defines.AttachAccountId(ctx, snapshot.Tenant.TenantID)
+		}
+	}
+	if ref.PubInfo != nil {
+		ctx = defines.AttachAccountId(ctx, uint32(ref.PubInfo.TenantId))
+	}
+	rt := moruntime.ServiceRuntime(proc.GetService())
+	if rt == nil {
+		return nil, moerr.NewInternalError(ctx, "missing service runtime for index visibility")
+	}
+	v, ok := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
+	if !ok {
+		return nil, moerr.NewInternalError(ctx, "missing internal SQL executor for index visibility")
+	}
+	return executor.ReadInvisibleIndexNames(uint64(ref.Obj), "", func(sql string) (executor.Result, error) {
+		return v.(executor.SQLExecutor).Exec(ctx, sql, executor.Options{}.
+			WithTxn(txn).WithDisableIncrStatement().
+			WithStatementOption(executor.StatementOption{}.WithDisableLog()))
+	})
+}
+
+// checkGeneratedDecimalValues returns the columns with differing values. The
+// single aggregate scan has a bounded result and validates every selected
+// column, even when another one has already been found to differ.
+func (c *Compile) checkGeneratedDecimalValues(
+	db, table string, def *plan.TableDef, names []string, allowHistoricalRange bool, storedOnly map[string]bool,
+) (map[string]bool, error) {
+	predicates, err := plan2.GeneratedDecimalChecks(c.proc.Ctx, def, names, allowHistoricalRange, storedOnly)
+	if err != nil {
+		return nil, err
+	}
+	sql := "SELECT " + strings.Repeat("COUNT(CASE WHEN FALSE THEN 1 END), ", len(names)-1) +
+		"COUNT(CASE WHEN FALSE THEN 1 END) FROM " + sqlquote.QualifiedIdent(db, table)
+	lower := int64(0)
+	options := executor.StatementOption{}.WithLowerCaseTableNames(&lower).
+		WithGeneratedDecimalCheck(&executor.GeneratedDecimalCheck{Columns: def.Cols, Predicates: predicates})
+	result, err := c.runSqlWithResultAndOptions(sql, NoAccountId, options)
+	if err != nil {
+		c.proc.Error(c.proc.Ctx, "evaluate generated decimal assignments",
+			zap.String("database", db), zap.String("table", table), zap.Strings("columns", names), zap.Error(err))
+		return nil, err
+	}
+	defer result.Close()
+	diff := make(map[string]bool)
+	result.ReadRows(func(rows int, cols []*vector.Vector) bool {
+		for i, col := range cols {
+			for _, count := range executor.GetFixedRows[int64](col)[:rows] {
+				if count != 0 {
+					diff[names[i]] = true
+				}
+			}
+		}
+		return true
+	})
+	return diff, nil
 }
 
 func (s *Scope) AlterTableCopy(c *Compile) (err error) {
@@ -1682,6 +1756,12 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	lineageSnapshotAdvanced := false
 	lineageCloneTS := int64(0)
 	lineageTxnOp := c.proc.GetTxnOperator()
+
+	if queryPublicationDependencySource(dbName, tblName, qry.TableDef) {
+		if err = c.lockQueryPublicationSource(dbSource, originRel.GetTableDef(c.proc.Ctx)); err != nil {
+			return err
+		}
+	}
 
 	if lineageTxnOp.Txn().IsPessimistic() {
 		var retryErr error
@@ -1773,6 +1853,75 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		}
 	}
 
+	// Recompute only after establishing that the normalized assignment
+	// changes a materialized value in the locked source.
+	repairOnly := len(c.generatedDecimalReconcile) > 0
+	if repairOnly || slices.ContainsFunc(qry.TableDef.Cols, func(col *plan.ColDef) bool {
+		return col.GetGeneratedCol() != nil
+	}) {
+		candidates, checkErr := plan2.GeneratedDecimalCandidates(c.proc.Ctx,
+			originRel.GetTableDef(c.proc.Ctx), c.generatedDecimalReconcile)
+		if checkErr != nil {
+			return checkErr
+		}
+		preserved := plan2.AlterCopyPreservedGeneratedColumns(qry, nil)
+		// An ordinary destination copies the materialized value without
+		// evaluating or validating it against the former generation expression.
+		for _, col := range qry.CopyTableDef.Cols {
+			if col.GeneratedCol == nil {
+				delete(preserved, col.Name)
+			}
+		}
+		storedOnly := make(map[string]bool)
+		candidates = slices.DeleteFunc(candidates, func(name string) bool {
+			old := plan2.FindColumn(qry.TableDef.Cols, name)
+			return old == nil || !preserved[qry.ChangeTblColIdMap[old.ColId].GetName()]
+		})
+		if !repairOnly {
+			// A clone may have normalized the tree while retaining a historic
+			// coefficient. Validate those preserved values on every manual COPY.
+			for _, col := range qry.TableDef.Cols {
+				if col.GeneratedCol != nil && types.T(col.Typ.Id).IsDecimal() &&
+					preserved[qry.ChangeTblColIdMap[col.ColId].GetName()] && !slices.Contains(candidates, col.Name) {
+					candidates = append(candidates, col.Name)
+					storedOnly[col.Name] = true
+				}
+			}
+		}
+		if len(candidates) > 0 {
+			diff, err := c.checkGeneratedDecimalValues(dbName, tblName, qry.TableDef, candidates, repairOnly, storedOnly)
+			if err != nil {
+				return err
+			}
+			if len(diff) > 0 && repairOnly {
+				diff, err = c.checkGeneratedDecimalValues(dbName, tblName, qry.TableDef, candidates, false, nil)
+				if err != nil {
+					return err
+				}
+			}
+			if len(diff) > 0 {
+				if c.generatedDecimalRepairGuard != nil {
+					if err := c.generatedDecimalRepairGuard(qry, diff); err != nil {
+						return err
+					}
+				}
+				if c.alterCopyReplanner == nil {
+					return moerr.NewInternalError(c.proc.Ctx, "missing ALTER COPY planner for generated column repair")
+				}
+				replanned, err := c.alterCopyReplanner(c, diff)
+				if err != nil {
+					return err
+				}
+				s.Plan = replanned
+				qry = replanned.GetDdl().GetAlterTable()
+			} else if repairOnly {
+				return nil
+			}
+		} else if repairOnly {
+			return nil
+		}
+	}
+
 	if err = c.validateAlterEnumSetDomains(qry); err != nil {
 		return err
 	}
@@ -1829,12 +1978,27 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	}
 
 	// 3. Create the temporary replica; child references are transferred later.
+	// The final COPY schema has the remapped CHECKs and any newly bound generated expressions.
 	createTmpOpts := executor.StatementOption{}.
+		WithInheritedTableDefault(tree.NewInheritedTableDefault(qry.GetCopyTableDef())).
 		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(qry.GetCopyTableDef())).
 		WithInheritedDefaults(tree.InheritedDefaults(qry.GetCopyTableDef())).
+		WithInheritedChecks(tree.InheritedChecks(qry.GetCopyTableDef())).
+		WithInheritedGenerated(tree.InheritedGeneratedForReplay(qry.GetCopyTableDef())).
 		WithReplacementTable(originRel.GetTableIdentity()).
 		WithSkipIndexTaskRegistration()
+	originalCtx := c.proc.Ctx
+	oldDef := originRel.GetTableDef(originalCtx)
+	if queryPublicationDependencySource(dbName, tblName, oldDef) &&
+		oldDef.TblId == qry.TableDef.TblId && oldDef.Version == qry.TableDef.Version {
+		origins := queryPublicationCopyColumnOrigins(oldDef, qry.CopyTableDef, originRel.GetExtraInfo(), qry.ChangeTblColIdMap)
+		// A snapshot from before this transaction's read timestamp cannot
+		// contain columns born by the replacement that it will commit.
+		birthAfter := lineageTxnOp.SnapshotTS().PhysicalTime
+		c.proc.Ctx = api.WithCopyColumnOrigins(originalCtx, dbName, qry.CopyTableDef.Name, plan2.QueryPublicationLogicalID(oldDef), birthAfter, origins)
+	}
 	err = c.runSqlWithOptions(qry.CreateTmpTableSql, createTmpOpts)
+	c.proc.Ctx = originalCtx
 	if err != nil {
 		c.proc.Error(c.proc.Ctx, "Create copy table for alter table",
 			zap.String("databaseName", dbName),
@@ -1989,12 +2153,26 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		}
 	}
 
+	// get and update the change mapping information of table colIds
+	if err = updateNewTableColId(c, newRel, qry.ChangeTblColIdMap); err != nil {
+		c.proc.Error(c.proc.Ctx, "get and update the change mapping information of table colIds for alter table",
+			zap.String("origin tableName", qry.GetTableDef().Name),
+			zap.String("copy table name", qry.CopyTableDef.Name),
+			zap.Error(err))
+		return err
+	}
+
+	if err := c.updateQueryPublicationDependencies(dbName, tblName, originRel.GetTableDef(c.proc.Ctx), newRel.GetTableDef(c.proc.Ctx), qry.ChangeTblColIdMap, false); err != nil {
+		return err
+	}
+
 	// 7. drop original table.
 	// ISCP: That will also drop ISCP related jobs and pitr of the original table.
 	dropSql := "drop table " + sqlquote.QualifiedIdent(dbName, tblName)
 	// COPY's private drop retains table-level publications. A replacement
 	// with an already published successor only retires the old lineage row.
-	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish()
+	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().
+		WithReplacementTable(originRel.GetTableIdentity())
 	if lineagePlan.scopedReplacement {
 		dropOpts = dropOpts.WithAlterCopyLineageReplacement()
 	}
@@ -2148,15 +2326,6 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 				return err
 			}
 		}
-	}
-
-	// get and update the change mapping information of table colIds
-	if err = updateNewTableColId(c, newRel, qry.ChangeTblColIdMap); err != nil {
-		c.proc.Error(c.proc.Ctx, "get and update the change mapping information of table colIds for alter table",
-			zap.String("origin tableName", qry.GetTableDef().Name),
-			zap.String("copy table name", qry.CopyTableDef.Name),
-			zap.Error(err))
-		return err
 	}
 
 	if len(qry.CopyTableDef.RefChildTbls) > 0 {
@@ -2342,6 +2511,11 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 
 	// Check if target table is a CCPR shared table (from publication)
 	if c.shouldBlockCCPRReadOnly(qry.TableDef) {
+		if len(c.generatedDecimalReconcile) > 0 {
+			c.proc.Warn(c.proc.Ctx, "skip generated decimal repair on CCPR table",
+				zap.String("database", qry.Database), zap.String("table", qry.TableDef.Name))
+			return nil
+		}
 		return moerr.NewCCPRReadOnly(c.proc.Ctx)
 	}
 	ps := c.proc.GetPartitionService()

@@ -65,7 +65,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/stage"
 	"github.com/matrixorigin/matrixone/pkg/stage/stageutil"
-	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/util/metric/mometric"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
@@ -965,6 +964,7 @@ var (
 		catalog.MO_ISCP_LOG:           0,
 		catalog.MO_INDEX_UPDATE:       0,
 		catalog.MO_BRANCH_METADATA:    0,
+		catalog.MO_BRANCH_ORIGIN:      0,
 		catalog.MO_FEATURE_LIMIT:      0,
 		catalog.MO_FEATURE_REGISTRY:   0,
 	}
@@ -1014,6 +1014,7 @@ var (
 		catalog.MO_ISCP_LOG:             0,
 		catalog.MO_INDEX_UPDATE:         0,
 		catalog.MO_BRANCH_METADATA:      0,
+		catalog.MO_BRANCH_ORIGIN:        0,
 		catalog.MO_FEATURE_LIMIT:        0,
 		catalog.MO_FEATURE_REGISTRY:     0,
 		catalog.MO_ROLE_RULE:            0,
@@ -1070,6 +1071,7 @@ var (
 		MoCatalogMoISCPLogDDL,
 		MoCatalogMoIndexUpdateDDL,
 		MoCatalogBranchMetadataDDL,
+		MoCatalogBranchRestoreOriginDDL,
 		MoCatalogMoCcprLogDDL,
 		MoCatalogMoCcprTablesDDL,
 		MoCatalogMoCcprDbsDDL,
@@ -2446,6 +2448,7 @@ type privilegeItem struct {
 	tableName             string
 	isClusterTable        bool
 	clusterTableOperation clusterTableOperationType
+	queryPublication      bool
 }
 
 // compoundEntry is the entry has multi privilege items
@@ -3357,7 +3360,7 @@ type alterAccount struct {
 func doAlterAccount(ctx context.Context, ses *Session, aa *alterAccount) (err error) {
 	var sql string
 	var erArray []ExecResult
-	var targetAccountId uint64
+	var targetAccountId uint32
 	var version uint64
 	var accountExist bool
 	var accountStatus string
@@ -3455,10 +3458,16 @@ func doAlterAccount(ctx context.Context, ses *Session, aa *alterAccount) (err er
 
 		if execResultArrayHasData(erArray) {
 			for i := uint64(0); i < erArray[0].GetRowCount(); i++ {
-				targetAccountId, rtnErr = erArray[0].GetUint64(ctx, i, 0)
-				if rtnErr != nil {
-					return rtnErr
+				accountID, readErr := erArray[0].GetUint64(ctx, i, 0)
+				if readErr != nil {
+					return readErr
 				}
+				// Account IDs are used as uint32 by the frontend. Reject an
+				// invalid catalog value before modifying the account or its sessions.
+				if accountID > math.MaxUint32 {
+					return moerr.NewInternalErrorf(ctx, "account ID %d exceeds supported uint32 range", accountID)
+				}
+				targetAccountId = uint32(accountID)
 
 				accountStatus, rtnErr = erArray[0].GetString(ctx, 0, 2)
 				if rtnErr != nil {
@@ -3484,7 +3493,7 @@ func doAlterAccount(ctx context.Context, ses *Session, aa *alterAccount) (err er
 			// Option 1: alter the password of admin for the account
 			if aa.AuthExist {
 				// !!!NOTE!!!:switch into the target account's context, then update the table mo_user.
-				accountCtx := defines.AttachAccountId(ctx, uint32(targetAccountId))
+				accountCtx := defines.AttachAccountId(ctx, targetAccountId)
 
 				// 1, check the admin exists or not
 				sql, rtnErr = getSqlForPasswordOfUser(ctx, aa.AdminName)
@@ -3586,36 +3595,27 @@ func doAlterAccount(ctx context.Context, ses *Session, aa *alterAccount) (err er
 				ses.Errorf(ctx, "post alter account suspend error: %s", err.Error())
 			}
 
-			if err = postProcessCdc(ctx, ses, aa.Name, targetAccountId, tree.AccountStatusSuspend.String()); err != nil {
+			if err = postProcessCdc(ctx, ses, uint64(targetAccountId), tree.AccountStatusSuspend.String()); err != nil {
 				ses.Errorf(ctx, "post pause cdc of alter accound suspend error: %s", err.Error())
 			}
 		}
 
 		if aa.StatusOption.Exist && aa.StatusOption.Option == tree.AccountStatusRestricted {
-			accountId2RoutineMap := ses.getRoutineManager().accountRoutine.deepCopyRoutineMap()
-			if rtMap, ok := accountId2RoutineMap[int64(targetAccountId)]; ok {
-				for rt := range rtMap {
-					logutil.Infof("[set restricted] set account id %d, connection id %d restricted", targetAccountId, rt.getConnectionID())
-					rt.setResricted(true)
-				}
-			}
+			ses.getRoutineManager().accountRoutine.AlterRoutineStatue(
+				int64(targetAccountId), tree.AccountStatusRestricted.String())
 			err = postAlterSessionStatus(ctx, ses, aa.Name, int64(targetAccountId), tree.AccountStatusRestricted.String())
 			if err != nil {
 				ses.Errorf(ctx, "post alter account restricted error: %s", err.Error())
 			}
 
-			if err = postProcessCdc(ctx, ses, aa.Name, targetAccountId, tree.AccountStatusRestricted.String()); err != nil {
+			if err = postProcessCdc(ctx, ses, uint64(targetAccountId), tree.AccountStatusRestricted.String()); err != nil {
 				ses.Errorf(ctx, "post pause cdc of alter accound restricted error: %s", err.Error())
 			}
 		}
 
 		if aa.StatusOption.Exist && aa.StatusOption.Option == tree.AccountStatusOpen && accountStatus == tree.AccountStatusRestricted.String() {
-			accountId2RoutineMap := ses.getRoutineManager().accountRoutine.deepCopyRoutineMap()
-			if rtMap, ok := accountId2RoutineMap[int64(targetAccountId)]; ok {
-				for rt := range rtMap {
-					rt.setResricted(false)
-				}
-			}
+			ses.getRoutineManager().accountRoutine.AlterRoutineStatue(
+				int64(targetAccountId), tree.AccountStatusOpen.String())
 			err = postAlterSessionStatus(ctx, ses, aa.Name, int64(targetAccountId), tree.AccountStatusOpen.String())
 			if err != nil {
 				ses.Errorf(ctx, "post alter account not restricted error: %s", err.Error())
@@ -3627,7 +3627,7 @@ func doAlterAccount(ctx context.Context, ses *Session, aa *alterAccount) (err er
 			aa.StatusOption.Option == tree.AccountStatusOpen &&
 			(accountStatus == tree.AccountStatusRestricted.String() ||
 				accountStatus == tree.AccountStatusSuspend.String()) {
-			if err = postProcessCdc(ctx, ses, aa.Name, targetAccountId, tree.AccountStatusOpen.String()); err != nil {
+			if err = postProcessCdc(ctx, ses, uint64(targetAccountId), tree.AccountStatusOpen.String()); err != nil {
 				ses.Errorf(ctx, "post resume cdc of alter accound not restricted or not suspend error: %s", err.Error())
 			}
 		}
@@ -4457,7 +4457,7 @@ func doDropAccount(ctx context.Context, bh BackgroundExec, ses *Session, da *dro
 		ses.Errorf(ctx, "post drop account error: %s", err.Error())
 	}
 
-	if err = postProcessCdc(ctx, ses, da.Name, uint64(accountId), "drop"); err != nil {
+	if err = postProcessCdc(ctx, ses, uint64(accountId), "drop"); err != nil {
 		ses.Errorf(ctx, "post drop cdc of the accound error: %s", err.Error())
 	}
 
@@ -4507,51 +4507,23 @@ func postDropSuspendAccount(
 	return errors.Join(err, retErr)
 }
 
-func postProcessCdc(
-	ctx context.Context,
-	ses *Session,
-	targetAccountName string,
-	targetAccountID uint64,
-	targetAccountStatus string,
-) (err error) {
-	// drop or pause cdc
+func postProcessCdc(ctx context.Context, ses *Session, targetAccountID uint64, targetAccountStatus string) error {
+	// Account maintenance also runs on installations without a task service.
+	if getPu(ses.GetService()).TaskService == nil {
+		return nil
+	}
+	var status task.TaskStatus
 	switch targetAccountStatus {
 	case "drop":
-		return doUpdateCDCTask(
-			ctx,
-			task.TaskStatus_CancelRequested,
-			targetAccountID,
-			"",
-			false,
-			ses.GetService(),
-			taskservice.WithAccountID(taskservice.EQ, uint32(targetAccountID)),
-			taskservice.WithTaskType(taskservice.EQ, task.TaskType_CreateCdc.String()),
-		)
+		status = task.TaskStatus_CancelRequested
 	case tree.AccountStatusSuspend.String(), tree.AccountStatusRestricted.String():
-		return doUpdateCDCTask(
-			ctx,
-			task.TaskStatus_PauseRequested,
-			targetAccountID,
-			"",
-			false,
-			ses.GetService(),
-			taskservice.WithAccountID(taskservice.EQ, uint32(targetAccountID)),
-			taskservice.WithTaskType(taskservice.EQ, task.TaskType_CreateCdc.String()),
-		)
+		status = task.TaskStatus_PauseRequested
 	case tree.AccountStatusOpen.String():
-		return doUpdateCDCTask(
-			ctx,
-			task.TaskStatus_ResumeRequested,
-			targetAccountID,
-			"",
-			false,
-			ses.GetService(),
-			taskservice.WithAccountID(taskservice.EQ, uint32(targetAccountID)),
-			taskservice.WithTaskType(taskservice.EQ, task.TaskType_CreateCdc.String()),
-		)
+		status = task.TaskStatus_ResumeRequested
+	default:
+		return nil
 	}
-
-	return
+	return doUpdateCDCTask(ctx, status, targetAccountID, "", false, ses)
 }
 
 // doDropUser accomplishes the DropUser statement
@@ -6910,6 +6882,8 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 	case *tree.SetConnectionID:
 		objType = objectTypeNone
 		kind = privilegeKindNone
+		canExecInRestricted = true
+		canExecInPasswordExpired = true
 	case *tree.CreateStage, *tree.AlterStage, *tree.DropStage, *tree.RemoveStageFiles:
 		objType = objectTypeNone
 		kind = privilegeKindNone
@@ -7022,6 +6996,7 @@ type privilegeTips struct {
 	tableName             string
 	isClusterTable        bool
 	clusterTableOperation clusterTableOperationType
+	queryPublication      bool
 }
 
 type privilegeTipsArray []privilegeTips
@@ -7131,6 +7106,16 @@ func extractPrivilegeTips(p *plan2.Plan, requirements []plan2.PublishedViewBindi
 			}
 		}
 
+		for _, ref := range q.GetQueryPublicationReferences() {
+			if ref == nil {
+				continue
+			}
+			appendPt(privilegeTips{
+				typ: PrivilegeTypeSelect, objType: objectTypeTable, databaseName: ref.SubscriptionName,
+				tableName: ref.PublicationName, originViews: ref.OriginViews, queryPublication: true,
+				clusterTableOperation: clusterTableSelect,
+			})
+		}
 		var protected map[int32]plan2.PublishedViewBindingRequirement
 		if len(requirements) != 0 {
 			protected = make(map[int32]plan2.PublishedViewBindingRequirement)
@@ -7146,6 +7131,9 @@ func extractPrivilegeTips(p *plan2.Plan, requirements []plan2.PublishedViewBindi
 			}
 		}
 		for i, node := range q.Nodes {
+			if node == nil || node.QueryPublicationRef != 0 {
+				continue
+			}
 			if showPredicate && plan2.IsShowMetadataScan(node) {
 				continue
 			}
@@ -7728,6 +7716,7 @@ func convertPrivilegeTipsToPrivilege(priv *privilege, arr privilegeTipsArray) {
 			privilegeTyp:          tips.typ,
 			objType:               tips.objType,
 			viewOnly:              tips.viewOnly,
+			queryPublication:      tips.queryPublication,
 			originViews:           tips.originViews,
 			directView:            tips.directView,
 			scanSnapshot:          tips.scanSnapshot,
@@ -8069,6 +8058,9 @@ func determineRoleSetHasPrivilegeSet(ctx context.Context, bh BackgroundExec, ses
 						if err != nil {
 							return false, 0, err
 						}
+						if mi.queryPublication {
+							pls = []privilegeLevelType{privilegeLevelStarStar, privilegeLevelDatabaseStar, privilegeLevelStar}
+						}
 
 						yes = false
 						writeDirectly := priv.writeDatabaseAndTableDirectly
@@ -8132,10 +8124,10 @@ func determineRoleSetHasPrivilegeSet(ctx context.Context, bh BackgroundExec, ses
 									int64(tenant.GetDefaultRoleID()) == moAdminRoleID && checkRoleId == roleId
 							}
 							if viewAllowed {
-								if skipBaseCheck || mi.viewOnly {
+								if (skipBaseCheck && !mi.queryPublication) || mi.viewOnly {
 									yes = true
 								} else {
-									useCache := usePrivilegeCache && cache != nil && checkRoleId == roleId &&
+									useCache := !mi.queryPublication && usePrivilegeCache && cache != nil && checkRoleId == roleId &&
 										(mi.scanSnapshot == nil || mi.scanSnapshot.Tenant == nil ||
 											mi.scanSnapshot.Tenant.TenantID == ses.GetTenantInfo().GetTenantID())
 									cacheToUse := cache
@@ -9346,6 +9338,9 @@ func authenticateCreateTableAsSelectSourcePrivilege(
 	if err != nil {
 		return false, stats, err
 	}
+	if err := validateQueryPublicationPlan(sourcePlan); err != nil {
+		return false, stats, err
+	}
 	arr := extractPrivilegeTipsFromPlan(sourcePlan)
 	if len(arr) == 0 {
 		return true, stats, nil
@@ -10465,7 +10460,11 @@ type createAccount struct {
 }
 
 // InitGeneralTenant initializes the application level tenant
-func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca *createAccount) (err error) {
+func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca *createAccount) error {
+	return initGeneralTenant(ctx, bh, ses, ca, false)
+}
+
+func initGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca *createAccount, recreating bool) (err error) {
 	var exists bool
 	var newTenant *TenantInfo
 	var newTenantCtx context.Context
@@ -10513,12 +10512,14 @@ func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca 
 	defer mpool.DeleteMPool(mp)
 
 	createNewAccount := func() (rtnErr error) {
-		rtnErr = bh.Exec(ctx, "begin;")
-		defer func() {
-			rtnErr = finishTxn(ctx, bh, rtnErr)
-		}()
-		if rtnErr != nil {
-			return rtnErr
+		if !recreating {
+			rtnErr = bh.Exec(ctx, "begin;")
+			defer func() {
+				rtnErr = finishTxn(ctx, bh, rtnErr)
+			}()
+			if rtnErr != nil {
+				return rtnErr
+			}
 		}
 
 		// step 0: lock account name first
@@ -10547,15 +10548,24 @@ func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca 
 		}
 
 		if exists {
-			if !ca.IfNotExists { // do nothing
+			if recreating {
+				// Restore selected this name as missing. The account found
+				// after serializing on it belongs to a different transaction.
+				return moerr.NewTxnNeedRetry(ctx)
+			}
+			if !ca.IfNotExists {
 				return moerr.NewInternalErrorf(ctx, "the tenant %s exists", ca.Name)
 			}
-			return rtnErr
-		} else {
-			newTenant, newTenantCtx, rtnErr = createTablesInMoCatalogOfGeneralTenant(ctx, bh, finalVersion, ca)
-			if rtnErr != nil {
-				return rtnErr
+			return nil
+		}
+		newTenant, newTenantCtx, rtnErr = createTablesInMoCatalogOfGeneralTenant(ctx, bh, finalVersion, ca)
+		if rtnErr != nil {
+			// An optimistic restore may discover the concurrent name
+			// insertion only when checking the unique key.
+			if recreating && moerr.IsMoErrCode(rtnErr, moerr.ErrDuplicateEntry) {
+				return moerr.NewTxnNeedRetry(ctx)
 			}
+			return rtnErr
 		}
 
 		v2.Step1DurationHistogram.Observe(time.Since(start1).Seconds())
@@ -10778,7 +10788,8 @@ func createTablesInMoCatalogOfGeneralTenant2(bh BackgroundExec, ca *createAccoun
 		if strings.HasPrefix(sql, fmt.Sprintf("CREATE TABLE mo_catalog.%s", catalog.MO_INDEX_UPDATE)) {
 			return true
 		}
-		if strings.HasPrefix(sql, fmt.Sprintf("create table mo_catalog.%s", catalog.MO_BRANCH_METADATA)) {
+		if strings.HasPrefix(sql, fmt.Sprintf("create table mo_catalog.%s", catalog.MO_BRANCH_METADATA)) ||
+			strings.HasPrefix(sql, fmt.Sprintf("create table mo_catalog.%s", catalog.MO_BRANCH_ORIGIN)) {
 			return true
 		}
 

@@ -719,6 +719,7 @@ var predefinedFunids = map[int]int{
 	JSON_MERGE_PATCH:              547,
 	JSON_MERGE_PRESERVE:           548,
 	JSON_OVERLAPS:                 549,
+	JSON_DEPTH:                    584,
 	VECBF16_FROM_BASE64:           550,
 	VECF16_FROM_BASE64:            551,
 	VECINT8_FROM_BASE64:           552,
@@ -754,6 +755,7 @@ var predefinedFunids = map[int]int{
 	COLLATION_UTF8_BIN_KEY:      657,
 	COLLATION_UTF8_BIN_COMPARE:  658,
 	MO_LOGTAIL_APPLIED_TIME:     659,
+	MO_INDEX_SUB_PART:           623,
 	FUNCTION_END_NUMBER:         660,
 }
 

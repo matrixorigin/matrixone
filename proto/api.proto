@@ -407,6 +407,15 @@ message SchemaExtra {
     uint32 default_charset = 19;
     // Fields 20-22 are already used on main.
     plan.EnumUnsupportedDefault enum_unsupported_default = 23;
+    CopyColumnOrigins copy_column_origins = 24;
+    // The first unchanged generation reached through truncates or a verified table restore.
+    // Use a separate tag range from main's table attributes at 19-22.
+    uint64 truncate_origin_table_id = 200;
+    uint32 truncate_origin_schema_version = 201;
+    uint64 truncate_origin_logical_id = 202;
+    // First verified restore lineage's logical ID. This survives source DDL
+    // to guard legacy restores and does not prove physical schema identity.
+    uint64 restore_source_logical_id = 203;
 }
 
 // Int64Map mainly used in unit test
@@ -458,4 +467,27 @@ message MergeTaskEntry {
 message CheckpointResp {
     string Location = 1;
     uint64 truncateLsn = 2;
+}
+
+// Physical birth of the columns inherited by a replacement or table restore.
+message CopyColumnOrigins {
+    uint64 physical_id = 1;
+    repeated CopyColumnOrigin columns = 2;
+    // The creating COPY transaction's snapshot time bounds the birth of
+    // new columns that have no inherited entry.
+    int64 birth_after = 3;
+}
+
+message CopyColumnOrigin {
+    uint32 sequence = 1;
+    uint64 original_physical_id = 2;
+    uint32 original_sequence = 3;
+    // The earliest known slot belongs to an older rewrite without provenance.
+    bool unknown_ancestor = 4;
+    // A verified legacy truncate's source schema and the inherited column's name.
+    uint64 truncate_origin_table_id = 5;
+    uint32 truncate_origin_schema_version = 6;
+    string truncate_origin_column = 7;
+    // Snapshot time of the original COPY, carried through later rewrites.
+    int64 original_birth_after = 8;
 }

@@ -48,6 +48,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	commonutil "github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -505,6 +506,11 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 
 	dbName := stmt.DbName
 	if subMeta != nil {
+		if subMeta.QueryDefinition != "" {
+			// There are no source statistics or physical relations in this
+			// namespace. The planner's physical table-status query is empty.
+			return nil
+		}
 		dbName = subMeta.DbName
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(subMeta.AccountId))
 	}
@@ -539,8 +545,36 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 
 	needRowsAndSizeTableTypes := []string{catalog.SystemOrdinaryRel, catalog.SystemMaterializedRel}
 
+	// The stats cache in 4.2 interpolates names into its write SQL. Read the
+	// relation directly when its name needs SQL literal escaping.
+	directStats := func(name string) bool {
+		return strings.ContainsAny(dbName, "'\\") || strings.ContainsAny(name, "'\\")
+	}
+
 	getTableStats := func(tblNames []string) (rows, sizes map[string]int64, err error) {
-		if len(tblNames) == 0 {
+		rows = make(map[string]int64, len(tblNames))
+		sizes = make(map[string]int64, len(tblNames))
+		cachedNames := make([]string, 0, len(tblNames))
+		for _, name := range tblNames {
+			if !directStats(name) {
+				cachedNames = append(cachedNames, name)
+				continue
+			}
+			rel, readErr := db.Relation(ctx, name, nil)
+			if readErr != nil {
+				return nil, nil, readErr
+			}
+			rowCount, readErr := rel.Rows(ctx)
+			if readErr != nil {
+				return nil, nil, readErr
+			}
+			size, readErr := rel.Size(ctx, disttae.AllColumns)
+			if readErr != nil {
+				return nil, nil, readErr
+			}
+			rows[name], sizes[name] = int64(rowCount), int64(size)
+		}
+		if len(cachedNames) == 0 {
 			return
 		}
 
@@ -554,11 +588,11 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 
 		sqlBuilder := strings.Builder{}
 		sqlBuilder.WriteString("select tbl, mo_table_rows(db, tbl), mo_table_size(db, tbl) from (values ")
-		for i, tblName := range tblNames {
+		for i, tblName := range cachedNames {
 			if i != 0 {
 				sqlBuilder.WriteString(", ")
 			}
-			sqlBuilder.WriteString(fmt.Sprintf("row('%s', '%s')", dbName, tblName))
+			sqlBuilder.WriteString(fmt.Sprintf("row(%s, %s)", sqlquote.String(dbName), sqlquote.String(tblName)))
 		}
 		sqlBuilder.WriteString(") as tmp(db, tbl)")
 
@@ -569,8 +603,6 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 		}
 
 		var tblName string
-		rows = make(map[string]int64, len(tblNames))
-		sizes = make(map[string]int64, len(tblNames))
 		for _, result := range rets {
 			for i := uint64(0); i < result.GetRowCount(); i++ {
 				if tblName, err = result.GetString(ctx, i, 0); err != nil {
@@ -588,23 +620,39 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 	}
 
 	getIndexSizes := func(indexTableNames []string) (map[string]int64, error) {
-		if len(indexTableNames) == 0 {
-			return map[string]int64{}, nil
+		sizes := make(map[string]int64, len(indexTableNames))
+		cachedNames := make([]string, 0, len(indexTableNames))
+		for _, name := range indexTableNames {
+			if !directStats(name) {
+				cachedNames = append(cachedNames, name)
+				continue
+			}
+			rel, err := db.Relation(ctx, name, nil)
+			if err != nil {
+				return nil, err
+			}
+			size, err := rel.Size(ctx, disttae.AllColumns)
+			if err != nil {
+				return nil, err
+			}
+			sizes[name] = int64(size)
+		}
+		if len(cachedNames) == 0 {
+			return sizes, nil
 		}
 		sqlBuilder := strings.Builder{}
 		sqlBuilder.WriteString("select tbl, mo_table_size(db, tbl) from (values ")
-		for i, tblName := range indexTableNames {
+		for i, tblName := range cachedNames {
 			if i != 0 {
 				sqlBuilder.WriteString(", ")
 			}
-			sqlBuilder.WriteString(fmt.Sprintf("row('%s', '%s')", dbName, tblName))
+			sqlBuilder.WriteString(fmt.Sprintf("row(%s, %s)", sqlquote.String(dbName), sqlquote.String(tblName)))
 		}
 		sqlBuilder.WriteString(") as tmp(db, tbl)")
 		rets, err := ExeSqlInBgSes(ctx, bh, sqlBuilder.String())
 		if err != nil {
 			return nil, err
 		}
-		sizes := make(map[string]int64, len(indexTableNames))
 		var tblName string
 		for _, result := range rets {
 			for r := uint64(0); r < result.GetRowCount(); r++ {
@@ -695,6 +743,11 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 			mrs.AddRow(row)
 			continue
 		}
+		if !isView && len(row) > showTableStatusCollationIdx {
+			if col := showTableStatusCollation(ctx, tableDef); col != "" {
+				row[showTableStatusCollationIdx] = col
+			}
+		}
 		if slices.Contains(needRowsAndSizeTableTypes, tableDef.TableType) {
 			tblNames = append(tblNames, tableName)
 			tblIdxes = append(tblIdxes, i)
@@ -769,6 +822,91 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 		ses.data[idx][7] = indexLengths[tblName]
 	}
 	return nil
+}
+
+const showTableStatusCollationIdx = 13
+
+func showTableStatusCollation(ctx context.Context, tableDef *plan.TableDef) string {
+	if tableDef == nil {
+		return ""
+	}
+	if unsupported := tableDef.GetEnumUnsupportedDefault(); unsupported != nil {
+		if col := strings.TrimSpace(unsupported.GetCollation()); col != "" {
+			return strings.ToLower(col)
+		}
+		if cs := strings.TrimSpace(unsupported.GetCharset()); cs != "" {
+			return defaultCollationForCharset(cs)
+		}
+	}
+	if name := types.EnumCollationName(tableDef.GetDefaultCharset()); name != "" {
+		return name
+	}
+	if createSQL := tableDef.GetCreatesql(); createSQL != "" {
+		if col := collationFromCreateTableSQL(ctx, createSQL); col != "" {
+			return col
+		}
+	}
+	return ""
+}
+
+func defaultCollationForCharset(charset string) string {
+	cs := strings.ToLower(strings.TrimSpace(charset))
+	switch cs {
+	case "utf8mb4", "utf8":
+		return "utf8mb4_bin"
+	case "utf8mb3":
+		return "utf8mb3_general_ci"
+	case "binary":
+		return "binary"
+	case "latin1":
+		return "latin1_swedish_ci"
+	case "ascii":
+		return "ascii_general_ci"
+	case "ucs2":
+		return "ucs2_general_ci"
+	case "utf16":
+		return "utf16_general_ci"
+	case "utf32":
+		return "utf32_general_ci"
+	}
+	for _, c := range Collations {
+		if strings.EqualFold(c.charset, cs) && strings.EqualFold(c.isDefault, "YES") {
+			return c.collationName
+		}
+	}
+	return ""
+}
+
+func collationFromCreateTableSQL(ctx context.Context, createSQL string) string {
+	upper := strings.ToUpper(createSQL)
+	if !strings.Contains(upper, "COLLATE") && !strings.Contains(upper, "CHARSET") && !strings.Contains(upper, "CHARACTER") {
+		return ""
+	}
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, createSQL, 1)
+	if err != nil {
+		return ""
+	}
+	defer stmt.Free()
+	ct, ok := stmt.(*tree.CreateTable)
+	if !ok {
+		return ""
+	}
+	var charset, collate string
+	for _, option := range ct.Options {
+		switch opt := option.(type) {
+		case *tree.TableOptionCharset:
+			charset = strings.TrimSpace(opt.Charset)
+		case *tree.TableOptionCollate:
+			collate = strings.TrimSpace(opt.Collate)
+		}
+	}
+	if collate != "" {
+		return strings.ToLower(collate)
+	}
+	if charset != "" {
+		return defaultCollationForCharset(charset)
+	}
+	return ""
 }
 
 // getDataFromPipeline: extract the data from the pipeline.
@@ -1329,9 +1467,25 @@ func handleAnalyzeStmt(ses *Session, execCtx *ExecCtx, stmt *tree.AnalyzeStmt) e
 		return moerr.NewInternalError(execCtx.reqCtx, "ANALYZE TABLE requires at least one table")
 	}
 
-	results := make([]ExecResult, 0, len(stmt.Entries))
+	useMySQLStatus := true
+	for _, entry := range stmt.Entries {
+		if len(entry.Cols) > 0 {
+			useMySQLStatus = false
+			break
+		}
+	}
+
+	var results []ExecResult
+	var statusRows [][4]string
+	if useMySQLStatus {
+		statusRows = make([][4]string, 0, len(stmt.Entries))
+	} else {
+		results = make([]ExecResult, 0, len(stmt.Entries))
+	}
 	for _, entry := range stmt.Entries {
 		cols := entry.Cols
+		var obj *plan.ObjectRef
+		var def *plan.TableDef
 		var measurement analyzeIndexMeasurement
 		if len(cols) == 0 {
 			// Restore tcc.execCtx to the outer execCtx; the inner doComQuery
@@ -1340,7 +1494,8 @@ func handleAnalyzeStmt(ses *Session, execCtx *ExecCtx, stmt *tree.AnalyzeStmt) e
 			if tcc := ses.GetTxnCompileCtx(); tcc != nil {
 				tcc.SetExecCtx(execCtx)
 			}
-			obj, def, err := resolveAnalyzeTable(ses, execCtx.reqCtx, entry.Table)
+			var err error
+			obj, def, err = resolveAnalyzeTableFunc(ses, execCtx.reqCtx, entry.Table)
 			if err != nil {
 				return err
 			}
@@ -1366,10 +1521,56 @@ func handleAnalyzeStmt(ses *Session, execCtx *ExecCtx, stmt *tree.AnalyzeStmt) e
 		if err != nil {
 			return err
 		}
-		results = append(results, result)
+		if useMySQLStatus {
+			statusRows = append(statusRows, [4]string{
+				formatAnalyzeStatusTableName(ses, entry.Table, obj, def),
+				"analyze",
+				"status",
+				"OK",
+			})
+		} else {
+			results = append(results, result)
+		}
 	}
-	execCtx.results = results
+	if useMySQLStatus {
+		execCtx.results = []ExecResult{buildAnalyzeStatusResultSet(statusRows)}
+	} else {
+		execCtx.results = results
+	}
 	return nil
+}
+
+func formatAnalyzeStatusTableName(ses *Session, tbl *tree.TableName, obj *plan.ObjectRef, def *plan.TableDef) string {
+	dbName := ""
+	if obj != nil && obj.SchemaName != "" {
+		dbName = obj.SchemaName
+	} else if tcc := ses.GetTxnCompileCtx(); tcc != nil && tbl != nil {
+		dbName = resolveAnalyzeDatabase(tcc, tbl)
+	}
+	tblName := ""
+	if def != nil && def.Name != "" {
+		tblName = def.Name
+	} else if tbl != nil {
+		tblName = string(tbl.Name())
+	}
+	if dbName != "" {
+		return dbName + "." + tblName
+	}
+	return tblName
+}
+
+func buildAnalyzeStatusResultSet(rows [][4]string) *MysqlResultSet {
+	mrs := &MysqlResultSet{}
+	for _, colName := range []string{"Table", "Op", "Msg_type", "Msg_text"} {
+		col := new(MysqlColumn)
+		col.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+		col.SetName(colName)
+		mrs.AddColumn(col)
+	}
+	for _, r := range rows {
+		mrs.AddRow([]any{r[0], r[1], r[2], r[3]})
+	}
+	return mrs
 }
 
 func inheritAnalyzeRewriteHint(outerSQL, derivedSQL string) string {
@@ -1532,6 +1733,8 @@ func resolveAnalyzeDatabase(tcc *TxnCompilerContext, tbl *tree.TableName) string
 	return tcc.DefaultDatabase()
 }
 
+var resolveAnalyzeTableFunc = resolveAnalyzeTable
+
 func resolveAnalyzeTable(ses *Session, ctx context.Context, tbl *tree.TableName) (*plan.ObjectRef, *plan.TableDef, error) {
 	tcc := ses.GetTxnCompileCtx()
 	dbName := resolveAnalyzeDatabase(tcc, tbl)
@@ -1599,7 +1802,7 @@ func doExplainStmt(reqCtx context.Context, ses *Session, stmt *tree.ExplainStmt,
 		paramVals := ses.GetTxnCompileCtx().tcw.ParamVals()
 		if len(paramVals) > 0 {
 			//replace the param var in the plan by the param value
-			exPlan, err = plan2.FillValuesOfParamsInPlan(reqCtx, exPlan, paramVals)
+			exPlan, err = plan2.FillValuesOfParamsInPlan(withSessionNoUnsignedSubtraction(reqCtx, ses), exPlan, paramVals)
 			if err != nil {
 				return err
 			}
@@ -1627,6 +1830,10 @@ func writeExplainResult(
 	if exPlan.GetQuery() == nil {
 		return moerr.NewNotSupported(reqCtx, "the sql query plan does not support explain.")
 	}
+	if len(exPlan.GetQuery().GetQueryPublicationReferences()) != 0 {
+		return moerr.NewNotSupported(reqCtx, "EXPLAIN for a query publication")
+	}
+
 	txnHaveDDL := sessionTxnHaveDDL(ses)
 	// generator query explain
 	explainQuery := explain.NewExplainQueryImpl(exPlan.GetQuery())
@@ -1637,7 +1844,7 @@ func writeExplainResult(
 	if err != nil {
 		return err
 	}
-	if explainSchedulingEnabled(ses) {
+	if es.Format != explain.EXPLAIN_FORMAT_JSON && explainSchedulingEnabled(ses) {
 		if rawSQL == "" {
 			rawSQL = ses.GetSql()
 		}
@@ -1660,9 +1867,16 @@ func writeExplainResult(
 
 	//2. fill the result set
 	//column
+	explainColName := plan2.GetPlanTitle(explainQuery.QueryPlan, txnHaveDDL)
+	if es.Format == explain.EXPLAIN_FORMAT_JSON {
+		explainColName = "EXPLAIN"
+	}
 	col1 := new(MysqlColumn)
 	col1.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
-	col1.SetName(plan2.GetPlanTitle(explainQuery.QueryPlan, txnHaveDDL))
+	col1.SetName(explainColName)
+	if es.Format == explain.EXPLAIN_FORMAT_JSON {
+		col1.SetLength(math.MaxUint32)
+	}
 
 	mrs := ses.GetMysqlResultSet()
 	mrs.AddColumn(col1)
@@ -1765,7 +1979,7 @@ func handleExplainStmt(ses FeSession, execCtx *ExecCtx, stmt *tree.ExplainStmt) 
 		if err != nil {
 			return err
 		}
-		exPlan, err := preparedExplainPlan(execCtx.reqCtx, txnCW)
+		exPlan, err := preparedExplainPlan(withSessionNoUnsignedSubtraction(execCtx.reqCtx, ses), txnCW)
 		if err != nil {
 			return err
 		}
@@ -2128,24 +2342,26 @@ func createPrepareStmtInSession(
 	}
 
 	prepareStmt := &PrepareStmt{
-		Name:                 preparePlan.GetDcl().GetPrepare().GetName(),
-		Sql:                  originSQL,
-		compile:              comp,
-		PreparePlan:          preparePlan,
-		PrepareStmt:          saveStmt,
-		rebindPublishedView:  protected != nil,
-		recheckPublishedView: manifestChanged,
-		NativeMode:           mysql.HasMatrixOneNativeSQLMode(sqlMode),
-		remapDb:              maps.Clone(execCtx.remapDb),
-		defaultDatabase:      executionSes.GetTxnCompileCtx().GetDatabase(),
-		tempTableVersion:     owner.GetTempTableVersion(),
-		ddlVersion:           owner.getDDLVersion(),
-		cloneSQL:             cloneSQL,
-		protocolVersion:      protocolVersion,
-		getFromSendLongData:  make(map[int]struct{}),
-		schedulingSQLMode:    sqlMode,
-		roleRules:            roleRules,
-		optionalRewrites:     optionalRewrites,
+		Name:                  preparePlan.GetDcl().GetPrepare().GetName(),
+		Sql:                   originSQL,
+		compile:               comp,
+		PreparePlan:           preparePlan,
+		PrepareStmt:           saveStmt,
+		rebindPublishedView:   protected != nil,
+		recheckPublishedView:  manifestChanged,
+		NativeMode:            mysql.HasMatrixOneNativeSQLMode(sqlMode),
+		NoUnsignedSubtraction: mysql.HasSQLMode(sqlMode, mysql.SQLModeNoUnsignedSubtraction),
+		timeZone:              executionSes.GetTimeZone(),
+		remapDb:               maps.Clone(execCtx.remapDb),
+		defaultDatabase:       executionSes.GetTxnCompileCtx().GetDatabase(),
+		tempTableVersion:      owner.GetTempTableVersion(),
+		ddlVersion:            owner.getDDLVersion(),
+		cloneSQL:              cloneSQL,
+		protocolVersion:       protocolVersion,
+		getFromSendLongData:   make(map[int]struct{}),
+		schedulingSQLMode:     sqlMode,
+		roleRules:             roleRules,
+		optionalRewrites:      optionalRewrites,
 	}
 	if parsed, ok := stmt.(*tree.PrepareStmt); ok {
 		prepareStmt.parameters = parsed.Parameters
@@ -2977,44 +3193,83 @@ func getExplainOption(reqCtx context.Context, options []tree.OptionElem) (*expla
 	es := explain.NewExplainDefaultOptions()
 	if options == nil {
 		return es, nil
-	} else {
-		for _, v := range options {
-			if strings.EqualFold(v.Name, tree.VerboseOption) {
-				if strings.EqualFold(v.Value, "TRUE") || v.Value == "NULL" {
-					es.Verbose = true
-				} else if strings.EqualFold(v.Value, "FALSE") {
-					es.Verbose = false
-				} else {
-					return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s'", v.Name, v.Value)
-				}
-			} else if strings.EqualFold(v.Name, tree.AnalyzeOption) {
-				if strings.EqualFold(v.Value, "TRUE") || v.Value == "NULL" {
-					es.Analyze = true
-				} else if strings.EqualFold(v.Value, "FALSE") {
-					es.Analyze = false
-				} else {
-					return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s'", v.Name, v.Value)
-				}
-			} else if strings.EqualFold(v.Name, tree.FormatOption) {
-				if strings.EqualFold(v.Value, "TEXT") {
-					es.Format = explain.EXPLAIN_FORMAT_TEXT
-				} else if strings.EqualFold(v.Value, "JSON") {
-					return nil, moerr.NewNotSupportedf(reqCtx, "Unsupport explain format '%s'", v.Value)
-				} else if strings.EqualFold(v.Value, "DOT") {
-					return nil, moerr.NewNotSupportedf(reqCtx, "Unsupport explain format '%s'", v.Value)
-				} else {
-					return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s'", v.Name, v.Value)
-				}
-			} else if strings.EqualFold(v.Name, tree.CheckOption) {
-				if err := json.Unmarshal([]byte(v.Value), &es.CheckExpr); err != nil {
-					return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s': %s", v.Name, v.Value, err.Error())
-				}
-			} else {
+	}
+
+	seen := make(map[string]struct{}, len(options))
+	phyplan := false
+	check := false
+	for _, v := range options {
+		name := strings.ToLower(strings.TrimSpace(v.Name))
+		if _, ok := seen[name]; ok {
+			return nil, moerr.NewInvalidInputf(reqCtx, "duplicate explain option '%s'", v.Name)
+		}
+		seen[name] = struct{}{}
+
+		switch name {
+		case tree.VerboseOption:
+			value, ok := parseExplainBool(v.Value)
+			if !ok {
 				return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s'", v.Name, v.Value)
 			}
+			es.Verbose = value
+		case tree.AnalyzeOption:
+			value, ok := parseExplainBool(v.Value)
+			if !ok {
+				return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s'", v.Name, v.Value)
+			}
+			es.Analyze = value
+		case tree.PhyPlanOption:
+			value, ok := parseExplainBool(v.Value)
+			if !ok {
+				return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s'", v.Name, v.Value)
+			}
+			phyplan = value
+		case tree.FormatOption:
+			value := strings.Trim(strings.TrimSpace(v.Value), "'")
+			value = strings.Trim(value, string('"'))
+			value = strings.ToUpper(value)
+			switch value {
+			case "TEXT":
+				es.Format = explain.EXPLAIN_FORMAT_TEXT
+			case "JSON":
+				es.Format = explain.EXPLAIN_FORMAT_JSON
+			case "DOT":
+				return nil, moerr.NewNotSupportedf(reqCtx, "Unsupport explain format '%s'", v.Value)
+			default:
+				return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s'", v.Name, v.Value)
+			}
+		case tree.CheckOption:
+			check = true
+			if err := json.Unmarshal([]byte(v.Value), &es.CheckExpr); err != nil {
+				return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s': %s", v.Name, v.Value, err.Error())
+			}
+		default:
+			return nil, moerr.NewInvalidInputf(reqCtx, "invalid explain option '%s', valud '%s'", v.Name, v.Value)
 		}
-		return es, nil
 	}
+	if es.Format == explain.EXPLAIN_FORMAT_JSON {
+		if es.Analyze {
+			return nil, moerr.NewNotSupported(reqCtx, "EXPLAIN ANALYZE FORMAT=JSON is not supported")
+		}
+		if phyplan {
+			return nil, moerr.NewNotSupported(reqCtx, "EXPLAIN PHYPLAN FORMAT=JSON is not supported")
+		}
+		if check {
+			return nil, moerr.NewNotSupported(reqCtx, "EXPLAIN FORMAT=JSON does not support CHECK")
+		}
+	}
+	return es, nil
+}
+
+func parseExplainBool(raw string) (bool, bool) {
+	value := strings.Trim(strings.TrimSpace(raw), "'\"")
+	if strings.EqualFold(value, "TRUE") || strings.EqualFold(value, "NULL") {
+		return true, true
+	}
+	if strings.EqualFold(value, "FALSE") {
+		return false, true
+	}
+	return false, false
 }
 
 func buildMoExplainQuery(execCtx *ExecCtx, explainColName string, buffer *explain.ExplainDataBuffer, session *Session, fill outputCallBackFunc) error {
@@ -3628,6 +3883,7 @@ func refreshStatementScopedSessionInfo(ses FeSession, proc *process.Process) {
 	// session's TenantInfo, so refresh the trusted names at the same boundary
 	// as the other statement-scoped fields before planning or execution.
 	if ses != nil {
+		proc.Base.SessionInfo.TimeZone = ses.GetTimeZone()
 		if tenant := ses.GetTenantInfo(); tenant != nil {
 			// Read both names under one lock. Besides avoiding two lock
 			// acquisitions on every statement, this keeps the account/role pair
@@ -5482,6 +5738,9 @@ func schedulingSQLByStatementWithSQLMode(ctx context.Context, sql string, sqlMod
 }
 
 func checkNodeCanCache(p *plan2.Plan) bool {
+	if queryPublicationPlanIsDynamic(p) {
+		return false
+	}
 	if p == nil {
 		return false
 	}

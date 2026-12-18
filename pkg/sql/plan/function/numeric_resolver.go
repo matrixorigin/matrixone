@@ -282,14 +282,22 @@ func resolveNumericBinaryTypes(
 	if !ok {
 		return numericTypeResolution{}, false
 	}
+	if (op == numericOpAdd || op == numericOpSub || op == numericOpMul) &&
+		isMixedUnsignedInteger(left, right) {
+		return numericTypeResolution{
+			left:   left,
+			right:  right,
+			result: types.New(types.T_uint64, 64, -1),
+		}, true
+	}
 
 	var cast bool
 	var castLeft, castRight types.Type
 	switch op {
 	case numericOpDiv, numericOpIntegerDiv:
-		cast, castLeft, castRight = fixedTypeCastRule2(left, right)
+		cast, castLeft, castRight = arithmeticTypeCastRule2(left, right)
 	default:
-		cast, castLeft, castRight = fixedTypeCastRule1(left, right)
+		cast, castLeft, castRight = arithmeticTypeCastRule1(left, right)
 	}
 	if cast {
 		left, right = castLeft, castRight

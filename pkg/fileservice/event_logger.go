@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"go.uber.org/zap"
 )
 
@@ -125,6 +126,8 @@ func LogSlowEvent(ctx context.Context, threshold time.Duration) {
 		return
 	}
 
+	reads := perfcounter.ScanReads(ctx)
+	defer reads.End(perfcounter.SlowLogNS, reads.Start())
 	buf := stringsBuilderPool.Get().(*strings.Builder)
 	defer func() {
 		buf.Reset()

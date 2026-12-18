@@ -28,13 +28,13 @@ import (
 var Handler *versionHandle
 
 func init() {
-	// Refresh persisted information_schema views for accounts on the released offset.
+	// The release is at offset 5. Offset 10 adds the branch restore origin catalog.
 	Handler = &versionHandle{metadata: versions.Version{
 		Version:           "4.0.6",
 		MinUpgradeVersion: "4.0.5",
 		UpgradeCluster:    versions.Yes,
 		UpgradeTenant:     versions.Yes,
-		VersionOffset:     7,
+		VersionOffset:     10,
 	}}
 }
 
@@ -47,7 +47,7 @@ func (v *versionHandle) Prepare(_ context.Context, txn executor.TxnExecutor, _ b
 	return nil
 }
 
-func (v *versionHandle) HandleTenantUpgrade(_ context.Context, tenantID int32, txn executor.TxnExecutor) error {
+func (v *versionHandle) HandleTenantUpgrade(ctx context.Context, tenantID int32, txn executor.TxnExecutor) error {
 	for _, entry := range tenantUpgEntries {
 		start := time.Now()
 		if err := entry.Upgrade(txn, uint32(tenantID)); err != nil {
@@ -56,7 +56,7 @@ func (v *versionHandle) HandleTenantUpgrade(_ context.Context, tenantID int32, t
 		}
 		getLogger(txn.Txn().TxnOptions().CN).Info("tenant upgrade entry complete", zap.String("upgrade entry", entry.String()), zap.Int64("time cost(ms)", time.Since(start).Milliseconds()), zap.String("toVersion", v.metadata.Version))
 	}
-	return nil
+	return reconcileGeneratedDecimals(ctx, txn, uint32(tenantID))
 }
 
 func (v *versionHandle) HandleClusterUpgrade(_ context.Context, txn executor.TxnExecutor) error {
@@ -65,7 +65,10 @@ func (v *versionHandle) HandleClusterUpgrade(_ context.Context, txn executor.Txn
 			return err
 		}
 	}
-	return nil
+	if err := EnsureQueryPublicationCatalog(txn); err != nil {
+		return err
+	}
+	return EnsureQueryPublicationSources(txn)
 }
 
 func (v *versionHandle) HandleCreateFrameworkDeps(executor.TxnExecutor) error {

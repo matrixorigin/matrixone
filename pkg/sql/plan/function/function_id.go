@@ -771,6 +771,7 @@ const (
 	JSON_MERGE_PATCH             = 547
 	JSON_MERGE_PRESERVE          = 548
 	JSON_OVERLAPS                = 549
+	JSON_DEPTH                   = 584
 
 	// vec{bf16,f16,int8}_from_base64: decode a base64 payload of the narrow type's
 	// raw bytes into that narrow vector type — the narrow siblings of
@@ -829,6 +830,11 @@ const (
 	CHECK_ASYNC_DATALINK_SOURCE = 599
 
 	IVF_EXACT_PK_IN = 638
+
+	// Retained index prefix length of one index part, read from
+	// mo_catalog.mo_indexes.algo_params and reported by information_schema
+	// STATISTICS SUB_PART and SHOW INDEX Sub_part (#31489; matches main's 623).
+	MO_INDEX_SUB_PART = 623
 
 	// Persisted SQL identities shared by 4.2-dev and main (#33558).
 	COMPRESS_V2   = 639
@@ -1160,6 +1166,7 @@ var functionIdRegister = map[string]int32{
 	"json_merge_patch":               JSON_MERGE_PATCH,
 	"json_merge_preserve":            JSON_MERGE_PRESERVE,
 	"json_overlaps":                  JSON_OVERLAPS,
+	"json_depth":                     JSON_DEPTH,
 	"onnx_run":                       ONNX_RUN,
 	"json_keys":                      JSON_KEYS,
 	"json_pretty":                    JSON_PRETTY,
@@ -1280,6 +1287,7 @@ var functionIdRegister = map[string]int32{
 	"internal_char_size":             INTERNAL_CHAR_SIZE,
 	"internal_numeric_precision":     INTERNAL_NUMERIC_PRECISION,
 	"internal_numeric_scale":         INTERNAL_NUMERIC_SCALE,
+	"mo_index_sub_part":              MO_INDEX_SUB_PART,
 	"internal_datetime_scale":        INTERNAL_DATETIME_SCALE,
 	"internal_column_character_set":  INTERNAL_COLUMN_CHARACTER_SET,
 	"internal_auto_increment":        INTERNAL_AUTO_INCREMENT,

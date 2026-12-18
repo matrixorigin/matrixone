@@ -40,8 +40,13 @@ type FmtCtx struct {
 	// as hex-to-varchar casts so the SQL reparses identically with or without
 	// NO_BACKSLASH_ESCAPES.
 	modeIndependentStringLiterals bool
+	quoteSpecialIdentifiers       bool
+	identifierNeedsQuotes         func(string) bool
+	replayableComparisonOps       bool
 	byteExactBinaryLiterals       bool
 	paramExprOffset               bool
+	normalizeExprNames            bool
+	legacyCheckConstraintNames    bool
 	stringLiteralPositions        *[]StringLiteralPosition
 }
 
@@ -90,6 +95,22 @@ func WithQuoteIdentifier() FmtCtxOption {
 	})
 }
 
+// WithQuoteSpecialIdentifiers retains quotes around names that cannot be
+// represented as bare identifiers. A supplied classifier determines which
+// identifiers the SQL parser accepts bare.
+func WithQuoteSpecialIdentifiers(needsQuotes func(string) bool) FmtCtxOption {
+	return func(ctx *FmtCtx) {
+		ctx.quoteSpecialIdentifiers = true
+		ctx.identifierNeedsQuotes = needsQuotes
+	}
+}
+
+// WithReplayableComparisonOps emits SQL syntax for comparisons whose catalog
+// spelling is retained for compatibility.
+func WithReplayableComparisonOps() FmtCtxOption {
+	return func(ctx *FmtCtx) { ctx.replayableComparisonOps = true }
+}
+
 // WithNoBackslashEscape makes string-literal formatting match the
 // NO_BACKSLASH_ESCAPES sql_mode: a deparse-then-reparse under that mode stays
 // idempotent (a backslash is emitted literally, not doubled). Pass this when the
@@ -117,6 +138,18 @@ func WithModeIndependentStringLiterals() FmtCtxOption {
 
 func (ctx *FmtCtx) ModeIndependentStringLiterals() bool {
 	return ctx.modeIndependentStringLiterals
+}
+
+// WithLegacyCheckConstraintNames reproduces the unquoted names hashed by
+// released table DUMP archives.
+func WithLegacyCheckConstraintNames() FmtCtxOption {
+	return func(ctx *FmtCtx) { ctx.legacyCheckConstraintNames = true }
+}
+
+// WithNormalizedExprNames formats names as resolved by expression binding.
+// It is used for internal matching and leaves literal contents unchanged.
+func WithNormalizedExprNames() FmtCtxOption {
+	return func(ctx *FmtCtx) { ctx.normalizeExprNames = true }
 }
 
 // WithParamExprOffset includes a parameter's parser-assigned offset in its

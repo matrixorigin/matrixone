@@ -180,7 +180,7 @@ func CloneIndexCatalogCanBatch(stmt *tree.CreateTable) bool {
 
 func (c *Compile) stageCloneIndexCatalogInsert(query *plan.CreateTable, database engine.Database, relation engine.Relation) (bool, error) {
 	b, _ := c.proc.Ctx.Value(cloneIndexCatalogBatchKey{}).(*CloneIndexCatalogBatch)
-	if b == nil || len(query.GetTableDef().GetFkeys()) != 0 || len(query.GetTableDef().GetRefChildTbls()) != 0 {
+	if b == nil || c.replacementTable.LogicalID != 0 || len(query.GetTableDef().GetFkeys()) != 0 || len(query.GetTableDef().GetRefChildTbls()) != 0 {
 		return false, nil
 	}
 	for _, idx := range query.GetTableDef().GetIndexes() {

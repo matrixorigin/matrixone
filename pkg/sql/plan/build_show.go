@@ -78,11 +78,107 @@ func buildShowCreateDatabase(stmt *tree.ShowCreateDatabase,
 		return returnByRewriteSQL(ctx, sql, plan.DataDefinition_SHOW_CREATEDATABASE)
 	}
 
-	sqlStr := "SELECT \"%s\" AS `Database`, \"%s\" AS `Create Database`"
-	createSql := fmt.Sprintf("CREATE DATABASE `%s`", name)
-	sqlStr = fmt.Sprintf(sqlStr, name, createSql)
+	createSql := "CREATE DATABASE " + sqlquote.Ident(name)
+	if getter, ok := ctx.(databaseCreateSQLGetter); ok {
+		if rawCreateSQL, err := getter.GetDatabaseCreateSql(name, snapshot); err == nil && rawCreateSQL != "" {
+			if charset, collation, ok := extractDeclaredDatabaseCharsetCollation(ctx.GetContext(), rawCreateSQL); ok {
+				createSql = fmt.Sprintf("%s /*!40100 DEFAULT CHARACTER SET %s COLLATE %s */", createSql, charset, collation)
+			}
+		}
+	}
+	sqlStr := fmt.Sprintf("SELECT %s AS `Database`, %s AS `Create Database`",
+		sqlquote.String(name), sqlquote.String(createSql))
 
 	return returnByRewriteSQL(ctx, sqlStr, plan.DataDefinition_SHOW_CREATEDATABASE)
+}
+
+type databaseCreateSQLGetter interface {
+	GetDatabaseCreateSql(dbName string, snapshot *Snapshot) (string, error)
+}
+
+var supportedDatabaseCollationCharsets = map[string]string{
+	"utf8mb4_0900_ai_ci":       "utf8mb4",
+	"utf8mb4_general_ci":       "utf8mb4",
+	"utf8mb4_unicode_ci":       "utf8mb4",
+	"utf8mb4_bin":              "utf8mb4",
+	"utf8mb4_0900_bin":         "utf8mb4",
+	"utf8mb4_de_pb_0900_ai_ci": "utf8mb4",
+	"utf8mb4_is_0900_ai_ci":    "utf8mb4",
+	"utf8mb4_lv_0900_ai_ci":    "utf8mb4",
+	"utf8_general_ci":          "utf8",
+	"utf8_unicode_ci":          "utf8",
+	"utf8_bin":                 "utf8",
+	"binary":                   "binary",
+}
+
+var supportedDatabaseCharsetDefaultCollation = map[string]string{
+	"utf8mb4": "utf8mb4_0900_ai_ci",
+	"utf8":    "utf8_general_ci",
+	"binary":  "binary",
+}
+
+func extractDeclaredDatabaseCharsetCollation(ctx context.Context, createSQL string) (string, string, bool) {
+	if strings.TrimSpace(createSQL) == "" {
+		return "", "", false
+	}
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, createSQL, 1)
+	if err != nil {
+		return "", "", false
+	}
+	defer stmt.Free()
+	cd, ok := stmt.(*tree.CreateDatabase)
+	if !ok || len(cd.CreateOptions) == 0 {
+		return "", "", false
+	}
+
+	var rawCharset, rawCollation string
+	for _, opt := range cd.CreateOptions {
+		switch o := opt.(type) {
+		case *tree.CreateOptionCharset:
+			if v := strings.ToLower(strings.TrimSpace(o.Charset)); v != "" {
+				rawCharset = v
+			}
+		case *tree.CreateOptionCollate:
+			if v := strings.ToLower(strings.TrimSpace(o.Collate)); v != "" {
+				rawCollation = v
+			}
+		}
+	}
+	if rawCharset == "" && rawCollation == "" {
+		return "", "", false
+	}
+
+	if rawCharset == "utf8mb3" {
+		rawCharset = "utf8"
+	}
+	if strings.HasPrefix(rawCollation, "utf8mb3_") {
+		rawCollation = "utf8_" + strings.TrimPrefix(rawCollation, "utf8mb3_")
+	}
+
+	if rawCollation != "" {
+		collCharset, valid := supportedDatabaseCollationCharsets[rawCollation]
+		if !valid {
+			return "", "", false
+		}
+		if rawCharset != "" && rawCharset != collCharset {
+			return "", "", false
+		}
+		return collCharset, rawCollation, true
+	}
+
+	defaultCollation, valid := supportedDatabaseCharsetDefaultCollation[rawCharset]
+	if !valid {
+		return "", "", false
+	}
+	return rawCharset, defaultCollation, true
+}
+
+type restoreTableMetadataKey struct{}
+
+// WithRestoreTableMetadata requests a CREATE skeleton for dependency
+// discovery. The ensuing CLONE consumes the complete bound definition.
+func WithRestoreTableMetadata(ctx context.Context) context.Context {
+	return context.WithValue(ctx, restoreTableMetadataKey{}, true)
 }
 
 func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Plan, error) {
@@ -108,6 +204,9 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 		return nil, err
 	} else if sub != nil {
 		isSubscription = true
+		if sub.QueryDefinition != "" {
+			return nil, moerr.NewNotSupported(ctx.GetContext(), "SHOW CREATE TABLE for a query publication")
+		}
 		if !pubsub.InSubMetaTables(sub, tblName) {
 			return nil, moerr.NewInternalErrorNoCtxf("table %s not found in publication %s", tblName, sub.Name)
 		}
@@ -118,7 +217,7 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 		}()
 	}
 
-	_, tableDef, err := ctx.Resolve(dbName, tblName, snapshot)
+	ref, tableDef, err := ctx.Resolve(dbName, tblName, snapshot)
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +249,11 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 		tableDef = &newTableDef
 	}
 
-	ddlStr, _, err := ConstructCreateTableSQL(ctx, tableDef, snapshot, false, nil)
+	invisibleIndexes, err := invisibleIndexesForReplay(ctx, ref, tableDef, snapshot)
+	if err != nil {
+		return nil, err
+	}
+	ddlStr, _, err := constructShowCreateTableSQL(ctx, tableDef, snapshot, invisibleIndexes...)
 	if err != nil {
 		return nil, err
 	}
@@ -335,6 +438,9 @@ func buildShowTables(stmt *tree.ShowTables, ctx CompilerContext) (*Plan, error) 
 		return nil, err
 	}
 	if sub != nil {
+		if sub.QueryDefinition != "" {
+			return buildShowQueryPublicationTables(stmt, ctx, sub)
+		}
 		accountId = uint32(sub.AccountId)
 		dbName = sub.DbName
 	}
@@ -432,6 +538,9 @@ func buildShowTableNumber(stmt *tree.ShowTableNumber, ctx CompilerContext) (*Pla
 		return nil, err
 	}
 	if sub != nil {
+		if sub.QueryDefinition != "" {
+			return markQueryPublicationMetadata(returnByRewriteSQL(ctx, "SELECT CAST(1 AS BIGINT) AS "+sqlquote.Ident("Number of tables in "+dbName), plan.DataDefinition_SHOW_TABLES))
+		}
 		accountId = uint32(sub.AccountId)
 		dbName = sub.DbName
 		ctx.SetQueryingSubscription(sub)
@@ -464,6 +573,16 @@ func buildShowColumnNumber(stmt *tree.ShowColumnNumber, ctx CompilerContext) (*P
 	}
 
 	tblName := string(stmt.Table.ToTableName().ObjectName)
+	if sub, err := ctx.GetSubscriptionMeta(dbName, nil); err == nil && sub != nil && sub.QueryDefinition != "" {
+		if !queryPublicationExportMatches(sub.Name, tblName, ctx.GetLowerCaseTableNames()) {
+			return nil, moerr.NewNoSuchTable(ctx.GetContext(), dbName, tblName)
+		}
+		definition, err := pubsub.DecodeQueryPublication(sub.QueryDefinition)
+		if err != nil {
+			return nil, err
+		}
+		return markQueryPublicationMetadata(returnByRewriteSQL(ctx, fmt.Sprintf("SELECT CAST(%d AS BIGINT) AS %s", len(definition.Columns), sqlquote.Ident("Number of columns in "+tblName)), plan.DataDefinition_SHOW_COLUMNS))
+	}
 	obj, tableDef, err := ctx.Resolve(dbName, tblName, nil)
 	if err != nil {
 		return nil, err
@@ -575,12 +694,21 @@ func buildShowColumns(stmt *tree.ShowColumns, ctx CompilerContext) (*Plan, error
 	}
 
 	tblName := string(stmt.Table.ToTableName().ObjectName)
+	if sub, err := ctx.GetSubscriptionMeta(dbName, nil); err == nil && sub != nil && sub.QueryDefinition != "" {
+		return buildShowQueryPublicationColumns(stmt, ctx, sub, tblName)
+	}
+
 	obj, tableDef, err := ctx.Resolve(dbName, tblName, nil)
 	if err != nil {
 		return nil, err
 	}
 	if tableDef == nil {
 		return nil, moerr.NewNoSuchTable(ctx.GetContext(), dbName, tblName)
+	}
+
+	catalogTblName := tblName
+	if tableDef.IsTemporary {
+		catalogTblName = tableDef.Name
 	}
 
 	colIdToOriginName := make(map[uint64]string)
@@ -614,7 +742,7 @@ func buildShowColumns(stmt *tree.ShowColumns, ctx CompilerContext) (*Plan, error
 			for _, name := range tableDef.Pkey.Names {
 				name = colNameToOriginName[name]
 				keyStr += " when col.attname = "
-				keyStr += "'" + name + "'"
+				keyStr += sqlquote.String(name)
 				keyStr += " then 'PRI'"
 			}
 		}
@@ -623,7 +751,7 @@ func buildShowColumns(stmt *tree.ShowColumns, ctx CompilerContext) (*Plan, error
 			for _, fk := range tableDef.Fkeys {
 				for _, colId := range fk.Cols {
 					keyStr += " when col.attname = "
-					keyStr += "'" + colIdToOriginName[colId] + "'"
+					keyStr += sqlquote.String(colIdToOriginName[colId])
 					keyStr += " then 'MUL'"
 				}
 			}
@@ -636,21 +764,21 @@ func buildShowColumns(stmt *tree.ShowColumns, ctx CompilerContext) (*Plan, error
 						for _, name = range indexDef.Parts {
 							name = colNameToOriginName[name]
 							keyStr += " when col.attname = "
-							keyStr += "'" + name + "'"
+							keyStr += sqlquote.String(name)
 							keyStr += " then 'PRI'"
 						}
 					} else if isMultiplePriKey(indexDef) {
 						keyStr += " when col.attname = "
-						keyStr += "'" + name + "'"
+						keyStr += sqlquote.String(name)
 						keyStr += " then 'MUL'"
 					} else {
 						keyStr += " when col.attname = "
-						keyStr += "'" + name + "'"
+						keyStr += sqlquote.String(name)
 						keyStr += " then 'UNI'"
 					}
 				} else {
 					keyStr += " when col.attname = "
-					keyStr += "'" + name + "'"
+					keyStr += sqlquote.String(name)
 					keyStr += " then 'MUL'"
 				}
 			}
@@ -661,43 +789,112 @@ func buildShowColumns(stmt *tree.ShowColumns, ctx CompilerContext) (*Plan, error
 	}
 
 	ddlType := plan.DataDefinition_SHOW_COLUMNS
-
-	var sql string
-	if accountId == catalog.System_Account {
-		mustShowTable := "col.att_relname = 'mo_database' or col.att_relname = 'mo_tables' or col.att_relname = 'mo_columns'"
-		clusterTable := ""
-		if util.TableIsClusterTable(tableDef.GetTableType()) {
-			clusterTable = fmt.Sprintf(" or col.att_relname = '%s'", tblName)
+	columnType := "mo_show_visible_bin(col.atttyp, 3)"
+	if tableDef.IsTemporary {
+		// Temporary column metadata uses MySQL type names. ENUM labels are
+		// formatted by the separate branch.
+		var floatTypes strings.Builder
+		for _, col := range tableDef.Cols {
+			if col.Hidden || !types.T(col.Typ.Id).IsFloat() {
+				continue
+			}
+			rendered, err := FormatColType(col.Typ)
+			if err != nil {
+				return nil, err
+			}
+			fmt.Fprintf(&floatTypes, " when col.attname = %s then %s",
+				sqlquote.String(col.GetOriginCaseName()), sqlquote.String(strings.ToLower(rendered)))
 		}
-		accountClause := fmt.Sprintf("col.account_id = %v or (col.account_id = 0 and (%s))", accountId, mustShowTable+clusterTable)
-		sql = "SELECT col.attname `Field`, CASE WHEN LENGTH(col.attr_enum) > 0 THEN mo_show_visible_bin_enum(col.atttyp, col.attr_enum) ELSE mo_show_visible_bin(col.atttyp, 3) END AS `Type`, iff(col.attnotnull = 0, 'YES', 'NO') `Null`, %s, mo_show_visible_bin(col.att_default, 4) `Default`, CASE WHEN tbl.relkind = 'r' and col.att_is_auto_increment = 1 THEN 'auto_increment' WHEN col.attr_has_generated = 1 THEN mo_show_visible_bin(col.attr_generated, 6) ELSE '' END AS `Extra`,  col.att_comment `Comment` FROM %s.mo_columns col left join %s.mo_tables tbl ON col.att_relname_id = tbl.rel_id WHERE col.att_database = '%s' AND col.att_relname = '%s' AND (%s) AND col.att_is_hidden = 0 ORDER BY col.attnum"
-		if stmt.Full {
-			sql = "SELECT col.attname `Field`, CASE WHEN LENGTH(col.attr_enum) > 0 THEN mo_show_visible_bin_enum(col.atttyp, col.attr_enum) ELSE mo_show_visible_bin(col.atttyp, 3) END AS `Type`, case internal_column_character_set(col.atttyp) when 1 then 'utf8mb4_bin' when 2 then 'utf8mb4_bin' when 3 then 'utf8mb4_general_ci' else null end `Collation`, iff(col.attnotnull = 0, 'YES', 'NO') `Null`, %s, mo_show_visible_bin(col.att_default, 4) `Default`, CASE WHEN tbl.relkind = 'r' and col.att_is_auto_increment = 1 THEN 'auto_increment' WHEN col.attr_has_generated = 1 THEN mo_show_visible_bin(col.attr_generated, 6) ELSE '' END AS `Extra`,'select,insert,update,references' `Privileges`, col.att_comment `Comment` FROM %s.mo_columns col left join %s.mo_tables tbl ON col.att_relname_id = tbl.rel_id WHERE col.att_database = '%s' AND col.att_relname = '%s' AND (%s) AND col.att_is_hidden = 0 ORDER BY col.attnum"
-		}
-		sql = fmt.Sprintf(sql, keyStr, MO_CATALOG_DB_NAME, MO_CATALOG_DB_NAME, dbName, tblName, accountClause)
-	} else {
-		sql = "SELECT col.attname `Field`, CASE WHEN LENGTH(col.attr_enum) > 0 THEN mo_show_visible_bin_enum(col.atttyp, col.attr_enum) ELSE mo_show_visible_bin(col.atttyp, 3) END AS `Type`, iff(col.attnotnull = 0, 'YES', 'NO') `Null`, %s, mo_show_visible_bin(col.att_default, 4) `Default`, CASE WHEN col.att_is_auto_increment = 1 THEN 'auto_increment' WHEN col.attr_has_generated = 1 THEN mo_show_visible_bin(col.attr_generated, 6) ELSE '' END AS `Extra`,  col.att_comment `Comment` FROM %s.mo_columns col left join %s.mo_tables tbl ON col.att_relname_id = tbl.rel_id WHERE col.att_database = '%s' AND col.att_relname = '%s' AND col.att_is_hidden = 0 ORDER BY col.attnum"
-		if stmt.Full {
-			sql = "SELECT col.attname `Field`, CASE WHEN LENGTH(col.attr_enum) > 0 THEN mo_show_visible_bin_enum(col.atttyp, col.attr_enum) ELSE mo_show_visible_bin(col.atttyp, 3) END AS `Type`, case internal_column_character_set(col.atttyp) when 1 then 'utf8mb4_bin' when 2 then 'utf8mb4_bin' when 3 then 'utf8mb4_general_ci' else null end `Collation`, iff(col.attnotnull = 0, 'YES', 'NO') `Null`, %s, mo_show_visible_bin(col.att_default, 4) `Default`, CASE WHEN col.att_is_auto_increment = 1 THEN 'auto_increment' WHEN col.attr_has_generated = 1 THEN mo_show_visible_bin(col.attr_generated, 6) ELSE '' END AS `Extra`,'select,insert,update,references' `Privileges`, col.att_comment `Comment` FROM %s.mo_columns col left join %s.mo_tables tbl ON col.att_relname_id = tbl.rel_id WHERE col.att_database = '%s' AND col.att_relname = '%s' AND col.att_is_hidden = 0 ORDER BY col.attnum"
-		}
-		sql = fmt.Sprintf(sql, keyStr, MO_CATALOG_DB_NAME, MO_CATALOG_DB_NAME, dbName, tblName)
+		const baseType = "lower(mo_show_visible_bin(col.atttyp, 2))"
+		fullType := "lower(" + columnType + ")"
+		columnType = "case" + floatTypes.String() + " when " + baseType +
+			" in ('tinyint','smallint','mediumint','int','bigint'," +
+			"'tinyint unsigned','smallint unsigned','mediumint unsigned','int unsigned','bigint unsigned'," +
+			"'blob','text','date') then " + baseType +
+			" when " + fullType + " in ('datetime(0)','timestamp(0)','time(0)') then " + baseType +
+			" else " + fullType + " end"
 	}
 
+	var sql strings.Builder
+	fmt.Fprintf(&sql, "SELECT col.attname `Field`, CASE WHEN LENGTH(col.attr_enum) > 0 THEN mo_show_visible_bin_enum(col.atttyp, col.attr_enum) ELSE %s END AS `Type`, ", columnType)
+	if stmt.Full {
+		fmt.Fprintf(&sql, "%s `Collation`, ", showColumnCollationSQL(ctx.GetContext(), tableDef))
+	}
+	fmt.Fprintf(&sql, "iff(col.attnotnull = 0, 'YES', 'NO') `Null`, %s, mo_show_visible_bin(col.att_default, 4) `Default`, CASE WHEN ", keyStr)
+	if accountId == catalog.System_Account {
+		sql.WriteString("tbl.relkind = 'r' and ")
+	}
+	sql.WriteString("col.att_is_auto_increment = 1 THEN 'auto_increment' WHEN col.attr_has_generated = 1 THEN mo_show_visible_bin(col.attr_generated, 6) ELSE '' END AS `Extra`, ")
+	if stmt.Full {
+		sql.WriteString("'select,insert,update,references' `Privileges`, ")
+	}
+	fmt.Fprintf(&sql, "col.att_comment `Comment` FROM %s.mo_columns col left join %s.mo_tables tbl ON col.att_relname_id = tbl.rel_id WHERE col.att_database = %s AND col.att_relname = %s AND ",
+		MO_CATALOG_DB_NAME, MO_CATALOG_DB_NAME, sqlquote.String(dbName), sqlquote.String(catalogTblName))
+	// The catalog binder scopes tenant scans, including shared account-0 rows.
+	if accountId == catalog.System_Account {
+		fmt.Fprintf(&sql, "(col.account_id = %d", accountId)
+		sql.WriteString(" or (col.account_id = 0 and (col.att_relname = 'mo_database' or col.att_relname = 'mo_tables' or col.att_relname = 'mo_columns'")
+		if util.TableIsClusterTable(tableDef.GetTableType()) {
+			fmt.Fprintf(&sql, " or col.att_relname = %s", sqlquote.String(catalogTblName))
+		}
+		sql.WriteString("))) AND ")
+	}
+	sql.WriteString("col.att_is_hidden = 0 ORDER BY col.attnum")
+
 	if stmt.Where != nil {
-		return returnByWhereAndBaseSQL(ctx, sql, stmt.Where, ddlType)
+		return returnByWhereAndBaseSQL(ctx, sql.String(), stmt.Where, ddlType)
 	}
 
 	if stmt.Like != nil {
 		// append filter [AND ma.attname like stmt.Like] to WHERE clause
 		likeExpr := stmt.Like
 		likeExpr.Left = tree.NewUnresolvedColName("attname")
-		return returnByLikeAndSQL(ctx, sql, likeExpr, ddlType)
+		return returnByLikeAndSQL(ctx, sql.String(), likeExpr, ddlType)
 	}
 
-	return returnByRewriteSQL(ctx, sql, ddlType)
+	return returnByRewriteSQL(ctx, sql.String(), ddlType)
 }
 
-func buildShowTableStatus(stmt *tree.ShowTableStatus, ctx CompilerContext) (*Plan, error) {
+func showColumnCollationSQL(ctx context.Context, table *TableDef) string {
+	declared, tableDefault := declaredColumnCollations(ctx, table)
+	collation := tableDefault.collation
+	if collation == "utf8_general_ci" {
+		collation = "utf8mb4_general_ci"
+	}
+	var expr strings.Builder
+	for _, col := range table.Cols {
+		if col.Hidden || (!supportsColumnCharset(&col.Typ) && !isEnumOrSetPlanType(&col.Typ)) {
+			continue
+		}
+		var name string
+		if isEnumOrSetPlanType(&col.Typ) {
+			name = types.EnumCollationName(col.Typ.EnumCollation)
+		}
+		if name == "" {
+			name = declared[col.Name]
+		}
+		if name == "" {
+			name = collation
+		}
+		if name == "" && hasExplicitUTF8MB4Bin(&col.Typ) {
+			name = "utf8mb4_bin"
+		}
+		if name == "" {
+			name = "utf8_bin"
+		}
+		if expr.Len() == 0 {
+			expr.WriteString("case col.attname")
+		}
+		fmt.Fprintf(&expr, " when %s then %s", sqlquote.String(col.GetOriginCaseName()), sqlquote.String(name))
+	}
+	if expr.Len() == 0 {
+		return "cast(null as varchar)"
+	}
+	expr.WriteString(" else null end")
+	return expr.String()
+}
+
+func buildShowTableStatus(stmt *tree.ShowTableStatus, ctx CompilerContext) (p *Plan, err error) {
 	if stmt.Like != nil && stmt.Where != nil {
 		return nil, moerr.NewSyntaxError(ctx.GetContext(), "like clause and where clause cannot exist at the same time")
 	}
@@ -718,7 +915,12 @@ func buildShowTableStatus(stmt *tree.ShowTableStatus, ctx CompilerContext) (*Pla
 	if err != nil {
 		return nil, err
 	}
-	if sub != nil {
+	logical := sub.GetQueryDefinition() != ""
+	if logical {
+		defer func() { p, err = markQueryPublicationMetadata(p, err) }()
+	}
+
+	if sub != nil && !logical {
 		accountId = uint32(sub.AccountId)
 		dbName = sub.DbName
 	}
@@ -730,13 +932,18 @@ func buildShowTableStatus(stmt *tree.ShowTableStatus, ctx CompilerContext) (*Pla
 	if sub != nil {
 		autoIncrExpr = "0"
 	}
-	projection := showTableStatusProjection(autoIncrExpr, sub != nil && sub.Tables != pubsub.TableAll && sourceID != 0, owners)
+	projection := showTableStatusProjection(autoIncrExpr, !logical && sub != nil && sub.Tables != pubsub.TableAll && sourceID != 0, owners)
 	sql := fmt.Sprintf(`select %s from %s.mo_tables
 		where reldatabase = %s and relkind != '%s' and relname != '%s'
 		and relname not like '%s' and relname != '%s' and (%s)`,
 		projection, MO_CATALOG_DB_NAME, sqlquote.String(dbName), catalog.SystemPartitionRel, catalog.MOAutoIncrTable, catalog.IndexTableNamePrefix+"%", catalog.MO_ACCOUNT_LOCK, accountClause)
 
-	sql += showSubscriptionObjects(sub, sourceID, "")
+	if logical {
+		sql += " and 1=0"
+		sub = nil
+	} else {
+		sql += showSubscriptionObjects(sub, sourceID, "")
+	}
 	return buildShowMetadataQuery(ctx, sql, sub, stmt.Where, stmt.Like, "Name", false)
 }
 
@@ -800,7 +1007,7 @@ func buildShowMetadataQuery(ctx CompilerContext, sql string, sub *SubscriptionMe
 }
 
 func (scope *showMetadataRewrite) build(ctx CompilerContext, stmt *tree.Select) (*Plan, error) {
-	return buildSelectWithMetadata(plan.Query_SELECT, ctx, stmt, false, false, true, nil, nil, scope)
+	return buildSelectWithMetadata(plan.Query_SELECT, ctx, stmt, false, false, true, false, nil, nil, scope)
 }
 
 // The parser wraps a sole FROM relation in a join with no right child.
@@ -982,13 +1189,16 @@ func buildShowIndex(stmt *tree.ShowIndex, ctx CompilerContext) (*Plan, error) {
 	}
 
 	sql := "select " +
-		"'%s' as `Table`, " +
+		"%s as `Table`, " +
 		"if(`idx`.`type` IN ('PRIMARY', 'UNIQUE'), 0, 1) as `Non_unique`, " +
 		"`idx`.`name` as `Key_name`, " +
 		"`idx`.`ordinal_position` as `Seq_in_index`, " +
 		"`idx`.`column_name` as `Column_name`, " +
 		sysview.IndexCollationExpr + " as `Collation`, 0 as `Cardinality`, " +
-		"'NULL' as `Sub_part`, " +
+		// Retained prefix lengths come from the canonical index metadata:
+		// the number of indexed characters when the part carries a prefix,
+		// actual SQL NULL for whole-column index parts (#30935).
+		"mo_index_sub_part(`idx`.`algo_params`, `idx`.`column_name`) as `Sub_part`, " +
 		"'NULL' as `Packed`, " +
 		"if(`tcl`.`attnotnull` = 0, 'YES', '') as `Null`, " +
 		"`idx`.`algo` as 'Index_type', " +
@@ -999,9 +1209,9 @@ func buildShowIndex(stmt *tree.ShowIndex, ctx CompilerContext) (*Plan, error) {
 		"`idx`.`column_name` as `Expression` " +
 		"from `%s`.`mo_indexes` `idx` left join `%s`.`mo_columns` `tcl` " +
 		"on (`idx`.`table_id` = `tcl`.`att_relname_id` and `idx`.`column_name` = `tcl`.`attname`) " +
-		"where `tcl`.`att_database` = '%s' AND " +
-		"`tcl`.`att_relname` = '%s' AND " +
-		"`idx`.`column_name` NOT LIKE '%s' " +
+		"where `tcl`.`att_database` = %s AND " +
+		"`tcl`.`att_relname` = %s AND " +
+		"`idx`.`column_name` NOT LIKE %s " +
 		// Below `GROUP BY` is used instead of DISTINCT(`idx`.`name`) to handle IVF-FLAT or multi table indexes scenarios.
 		// NOTE: We need to add all the table column names to the GROUP BY clause
 		//
@@ -1033,7 +1243,7 @@ func buildShowIndex(stmt *tree.ShowIndex, ctx CompilerContext) (*Plan, error) {
 	if tableDef.IsTemporary {
 		tblName = tableDef.Name
 	}
-	showIndexSql := fmt.Sprintf(sql, displayTblName, MO_CATALOG_DB_NAME, MO_CATALOG_DB_NAME, dbName, tblName, catalog.AliasPrefix+"%")
+	showIndexSql := fmt.Sprintf(sql, sqlquote.String(displayTblName), MO_CATALOG_DB_NAME, MO_CATALOG_DB_NAME, sqlquote.String(dbName), sqlquote.String(tblName), sqlquote.String(catalog.AliasPrefix+"%"))
 
 	if stmt.Where != nil {
 		return returnByWhereAndBaseSQL(ctx, showIndexSql, stmt.Where, ddlType)
@@ -1213,14 +1423,24 @@ func buildShowProcessList(ctx CompilerContext) (*Plan, error) {
 }
 
 func buildShowCreatePublications(stmt *tree.ShowCreatePublications, ctx CompilerContext) (*Plan, error) {
+	if provider, ok := ctx.(queryPublicationCreateProvider); ok {
+		definition, err := provider.QueryPublicationCreate(stmt.Name)
+		if err != nil {
+			return nil, err
+		}
+		if definition != nil {
+			return buildShowQueryPublicationCreate(ctx, stmt.Name, definition)
+		}
+	}
 	ddlType := plan.DataDefinition_SHOW_TARGET
 	accountId, err := ctx.GetAccountId()
 	if err != nil {
 		return nil, err
 	}
-	sql := fmt.Sprintf("SELECT pub_name AS Publication, concat('CREATE PUBLICATION ', pub_name, ' DATABASE ', database_name, CASE table_list WHEN '*' THEN '' ELSE concat(' TABLE ', table_list) END, ' ACCOUNT ', account_list) AS 'Create Publication' FROM mo_catalog.mo_pubs WHERE account_id = %d AND pub_name='%s';", accountId, stmt.Name)
+	sql := fmt.Sprintf("SELECT pub_name AS Publication, concat('CREATE PUBLICATION ', pub_name, ' DATABASE ', database_name, CASE table_list WHEN '*' THEN '' ELSE concat(' TABLE ', table_list) END, ' ACCOUNT ', account_list) AS 'Create Publication' FROM mo_catalog.mo_pubs WHERE account_id = %d AND pub_name=%s;", accountId, sqlquote.String(stmt.Name))
 	ctx.SetContext(defines.AttachAccountId(ctx.GetContext(), catalog.System_Account))
-	return returnByRewriteSQL(ctx, sql, ddlType)
+	// A missing or TABLE publication can become a QUERY publication with a different result schema.
+	return markQueryPublicationMetadata(returnByRewriteSQL(ctx, sql, ddlType))
 }
 
 func buildShowPublicationCoverage(stmt *tree.ShowPublicationCoverage, ctx CompilerContext) (*Plan, error) {

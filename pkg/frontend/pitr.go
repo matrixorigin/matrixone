@@ -31,7 +31,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
@@ -70,7 +69,7 @@ var (
 
 	getSqlForCheckAccountFmt = `select account_id from mo_catalog.mo_account {MO_TS = %d} where account_name = '%s';`
 
-	getPubInfoWithPitrFormat = `select pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs {MO_TS = %d} where account_id = %d and database_name = '%s';`
+	getPubInfoWithPitrFormat = getAllPubInfoSql + ` {MO_TS = %d} where account_id = %d and database_name = '%s';`
 
 	// update mo_pitr object id
 	updateMoPitrAccountObjectIdFmt = `update mo_catalog.mo_pitr set pitr_status = 0, pitr_status_changed_time = %d where account_name = '%s' and pitr_status = 1 and obj_id = %d;`
@@ -923,6 +922,7 @@ func doAlterPitr(ctx context.Context, ses *Session, stmt *tree.AlterPitr) (err e
 }
 
 func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (stats statistic.StatsArray, err error) {
+	ctx = trackQueryPublicationRestore(ctx)
 	var bh BackgroundExec
 	if stmt.Level == tree.RESTORELEVELDATABASE || stmt.Level == tree.RESTORELEVELTABLE {
 		bh = ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true})
@@ -965,6 +965,9 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		return stats, err
 	}
 	defer func() {
+		if err == nil {
+			err = flushRestoredBranchOrigins(ctx, bh)
+		}
 		err = finishTxnAndRetireMongoDBAccounts(ctx, bh, ses.GetService(), retiredMongoDBAccountIDs, err)
 	}()
 
@@ -1016,6 +1019,10 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		}
 
 		if err = checkAccountPublicationRestoreGeneration(ctx, bh, fromAccount, accountName, uint32(accountRecord.accountId), ts); err != nil {
+			return stats, err
+		}
+		ctx, err = prepareRestoreBranchHistory(ctx, bh, ts, uint32(accountRecord.accountId), false, "", "")
+		if err != nil {
 			return stats, err
 		}
 
@@ -1088,7 +1095,21 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		return stats, moerr.NewInternalErrorf(ctx, "account `%s` does not exists at timestamp: %v", tenantInfo.GetTenant(), nanoTimeFormat(ts))
 	}
 
+	if restoreLevel == tree.RESTORELEVELDATABASE || restoreLevel == tree.RESTORELEVELCLUSTER {
+		var owner *uint32
+		if restoreLevel != tree.RESTORELEVELCLUSTER {
+			owner = &tenantInfo.TenantID
+		}
+		if err = loadPublicationRestoreDependencies(ctx, bh, ts, owner, dbName, restoreLevel != tree.RESTORELEVELCLUSTER); err != nil {
+			return stats, err
+		}
+	}
+
 	if restoreLevel == tree.RESTORELEVELCLUSTER {
+		ctx, err = prepareRestoreBranchHistory(ctx, bh, ts, sysAccountID, true, "", "")
+		if err != nil {
+			return stats, err
+		}
 		ctx = context.WithValue(ctx, tree.CloneLevelCtxKey{}, tree.RestoreCloneLevelCluster)
 		if err = restoreToCluster(ctx, ses, bh, pitrName, ts, &retiredMongoDBAccountIDs); err != nil {
 			return stats, err
@@ -1102,6 +1123,20 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 			return stats, missingPitrTable(ctx, dbName, tblName, ts)
 		}
 		return stats, err
+	}
+
+	if restoreLevel == tree.RESTORELEVELACCOUNT {
+		if ctx, err = prepareAccountPublicationRestore(ctx, bh, tenantInfo.TenantID, tenantInfo.TenantID, ts); err != nil {
+			return stats, err
+		}
+	} else if restoreLevel == tree.RESTORELEVELDATABASE {
+		if ctx, err = lockQueryPublicationRestoreTarget(ctx, bh, tenantInfo.TenantID); err != nil {
+			return stats, err
+		}
+	} else if restoreLevel == tree.RESTORELEVELTABLE {
+		if ctx, err = prepareTableQueryPublicationRestore(ctx, bh, tenantInfo.TenantID, dbName, tblName, ts); err != nil {
+			return stats, err
+		}
 	}
 
 	var partialPrivileges *partialRestorePrivileges
@@ -1132,12 +1167,9 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		}
 	}
 
-	var accountPubs []*pubsub.PubInfo
-	if restoreLevel == tree.RESTORELEVELACCOUNT {
-		accountPubs, err = prepareAccountPublicationRestore(ctx, bh, tenantInfo.TenantID, tenantInfo.TenantID, ts)
-		if err != nil {
-			return stats, err
-		}
+	ctx, err = prepareRestoreBranchHistory(ctx, bh, ts, tenantInfo.TenantID, false, dbName, tblName)
+	if err != nil {
+		return stats, err
 	}
 
 	//drop foreign key related tables first
@@ -1203,6 +1235,13 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		}
 	}
 
+	if err = rebindTableQueryPublicationsAfterRestore(ctx, bh); err != nil {
+		return stats, err
+	}
+	if err = replayScopedQueryPublications(ctx, bh, tenantInfo.TenantID); err != nil {
+		return stats, err
+	}
+
 	if len(viewMap) > 0 {
 		if err = restoreViewsWithPitr(ctx, ses, bh, pitrName, ts, viewMap, tenantInfo.GetTenant(), tenantInfo.GetTenantID()); err != nil {
 			return
@@ -1210,7 +1249,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 	}
 
 	if restoreLevel == tree.RESTORELEVELACCOUNT {
-		if err = replayAccountPublications(ctx, ses.GetService(), bh, accountPubs, ts); err != nil {
+		if err = replayAccountPublications(ctx, ses.GetService(), bh); err != nil {
 			return stats, err
 		}
 		// Account PITR recreates databases and relations just like snapshot
@@ -1452,17 +1491,13 @@ func restoreToDatabaseOrTableWithPitr(
 	getLogger(sid).Info(fmt.Sprintf("[%s] start to create database: '%v'", pitrName, dbName))
 	if isSubDb {
 
-		// check if the publication exists
-		// if the publication exists, create the db with the publication
-		// else skip restore the db
-
-		var isPubExist bool
-		isPubExist, err = checkPubExistOrNot(ctx, sid, bh, pitrName, dbName, ts)
+		var replayable bool
+		replayable, err = canReplaySubscription(ctx, sid, bh, pitrName, dbName, ts, curAccount)
 		if err != nil {
 			return err
 		}
-		if !isPubExist {
-			getLogger(sid).Info(fmt.Sprintf("[%s] skip restore db: %v, no publication", pitrName, dbName))
+		if !replayable {
+			getLogger(sid).Info(fmt.Sprintf("[%s] skip restore db: %v, publication unavailable to recipient", pitrName, dbName))
 			return
 		}
 
@@ -1580,47 +1615,24 @@ func reCreateTableWithPitr(
 	}
 
 	getLogger(sid).Info(fmt.Sprintf("[%s] start to drop table: '%v',", pitrName, tblInfo.tblName))
-	if err = bh.Exec(ctx, dropTableIfExistsSQL("", tblInfo.tblName)); err != nil {
+	if err = dropQueryPublicationRestoreTable(ctx, bh, tblInfo.dbName, tblInfo.tblName, dropTableIfExistsSQL("", tblInfo.tblName)); err != nil {
 		return
 	}
 
-	if !isRestoreByCloneSql.MatchString(restoreTableDataByTsFmt) {
-		// create table
-		getLogger(sid).Info(fmt.Sprintf("[%s]  start to create table: '%v', create table sql: %s", pitrName, tblInfo.tblName, tblInfo.createSql))
-		if err = bh.Exec(ctx, tblInfo.createSql); err != nil {
-			if strings.Contains(err.Error(), "no such table") {
-				getLogger(sid).Info(fmt.Sprintf("[%s] foreign key table %v referenced table not exists, skip restore", pitrName, tblInfo.tblName))
-				err = nil
-			}
-			return
-		}
-	}
-
-	// insert data
-	insertIntoSql := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, ts)
-	beginTime := time.Now()
-	getLogger(sid).Info(fmt.Sprintf("[%s] start to insert select table: '%v', insert sql: %s", pitrName, tblInfo.tblName, insertIntoSql))
-	if err = bh.Exec(ctx, insertIntoSql); err != nil {
-		return
-	}
-	getLogger(sid).Info(fmt.Sprintf("[%s] insert select table: %v, cost: %v", pitrName, tblInfo.tblName, time.Since(beginTime)))
-
-	if level != tree.RestoreCloneLevelTable && level != tree.RestoreCloneLevelDatabase {
-		return nil
-	}
 	accountID, err := defines.GetAccountId(ctx)
 	if err != nil {
 		return err
 	}
-	return restoreBranchLineage(ctx, bh, &cloneReceipt{
-		srcDb:      tblInfo.dbName,
-		srcTbl:     tblInfo.tblName,
-		dstDb:      tblInfo.dbName,
-		dstTbl:     tblInfo.tblName,
-		srcAccount: accountID,
-		toAccount:  accountID,
-		snapshotTS: ts,
-	})
+	cloneCtx := tableQueryPublicationRestoreCloneContext(ctx, tblInfo.dbName, tblInfo.tblName)
+	insertSQL := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, ts)
+	beginTime := time.Now()
+	if err = executeRestoreClone(cloneCtx, bh, accountID, tblInfo.dbName, tblInfo.tblName, func(execCtx context.Context) error {
+		return bh.Exec(execCtx, insertSQL)
+	}); err != nil {
+		return err
+	}
+	getLogger(sid).Info(fmt.Sprintf("[%s] restore table: %v, cost: %v", pitrName, tblInfo.tblName, time.Since(beginTime)))
+	return recordQueryPublicationRestoreTable(ctx, bh, accountID, accountID, tblInfo, nil)
 }
 
 func newRestoreTableForeignKeyError(ctx context.Context, dbName, tblName string) error {
@@ -1652,6 +1664,7 @@ func getTableInfoWithPitr(
 	}
 
 	return fillTableCreateSQLsForRestore(
+		ctx,
 		sid,
 		pitrName,
 		tableInfos,
@@ -1702,7 +1715,7 @@ func getCreateTableSqlWithTs(ctx context.Context, bh BackgroundExec, ts int64, d
 	}
 
 	// cols: table_name, create_sql
-	colsList, err := getStringColsList(ctx, bh, sql, 1)
+	colsList, err := getStringColsList(plan.WithRestoreTableMetadata(ctx), bh, sql, 1)
 	if err != nil {
 		return "", err
 	}
@@ -1777,7 +1790,7 @@ func deleteCurFkTableInPitrRestore(ctx context.Context,
 			}
 
 			getLogger(sid).Info(fmt.Sprintf("start to drop table: %v", tblInfo.tblName))
-			if err = bh.Exec(ctx, dropTableIfExistsSQL(tblInfo.dbName, tblInfo.tblName)); err != nil {
+			if err = dropQueryPublicationRestoreTable(ctx, bh, tblInfo.dbName, tblInfo.tblName, dropTableIfExistsSQL(tblInfo.dbName, tblInfo.tblName)); err != nil {
 				return
 			}
 		}
@@ -1834,63 +1847,14 @@ func restoreViewsWithPitr(
 	accountName string,
 	curAccount uint32) error {
 	getLogger(ses.GetService()).Info(fmt.Sprintf("[%s] start to restore views", pitrName))
-	var (
-		err         error
-		sortedViews []string
-		snapshot    *pbplan.Snapshot
-		oldSnapshot *pbplan.Snapshot
-	)
-	snapshot = &pbplan.Snapshot{
+	snapshot := &pbplan.Snapshot{
 		TS: &timestamp.Timestamp{PhysicalTime: ts},
 		Tenant: &pbplan.SnapshotTenant{
 			TenantName: accountName,
 			TenantID:   curAccount,
 		},
 	}
-
-	compCtx := ses.GetTxnCompileCtx()
-	oldSnapshot = compCtx.GetSnapshot()
-	compCtx.SetSnapshot(snapshot)
-	defer func() {
-		compCtx.SetSnapshot(oldSnapshot)
-	}()
-
-	g := toposort{next: make(map[string][]string)}
-	for key, viewEntry := range viewMap {
-		getLogger(ses.GetService()).Info(fmt.Sprintf("[%s] start to restore view: %v", pitrName, viewEntry.tblName))
-		stmts, err := parseViewCreateSQLForRestore(ctx, viewEntry, 1)
-		if err != nil {
-			return err
-		}
-
-		compCtx.SetDatabase(viewEntry.dbName)
-		// build create sql to find dependent views
-		_, err = plan.BuildPlan(compCtx, stmts[0], false)
-		freeStatements(stmts)
-		if err != nil {
-			stmts, err = parseViewCreateSQLForRestore(ctx, viewEntry, 0)
-			if err != nil {
-				return err
-			}
-			_, err = plan.BuildPlan(compCtx, stmts[0], false)
-			freeStatements(stmts)
-			if err != nil {
-				return err
-			}
-		}
-
-		g.addVertex(key)
-		for _, depView := range compCtx.GetViews() {
-			depView, err = normalizeViewDependencyKey(depView)
-			if err != nil {
-				return err
-			}
-			g.addEdge(depView, key)
-		}
-	}
-
-	// topsort
-	sortedViews, err = g.sort()
+	sortedViews, err := sortRestoreViewDependencies(ctx, ses, snapshot, viewMap)
 	if err != nil {
 		return err
 	}
@@ -2485,43 +2449,41 @@ func createPubByPitr(
 	dbName string,
 	toAccountId uint32,
 	ts int64) (err error) {
-	// read pub info from mo_pubs
-	sql := getPubInfoWithPitr(ts, toAccountId, dbName)
-	getLogger(sid).Info(fmt.Sprintf("[%s] create pub: get pub info sql: %s", pitrName, sql))
-
-	bh.ClearExecResultSet()
-	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
-		return
-	}
-
-	erArray, err := getResultSet(ctx, bh)
-	if err != nil {
-		return
-	}
-	pubInfos, err := extractPubInfosFromExecResult(ctx, erArray)
-	if err != nil {
-		return err
-	}
-
-	// restore pub to toAccount
-	var ast []tree.Statement
-	defer func() {
-		for _, s := range ast {
-			s.Free()
+	var pubInfos []*pubsub.PubInfo
+	if state := queryPublicationRestoreState(ctx); state != nil && state.physicalPITR != nil {
+		pubInfos = state.physicalPITR[dbName]
+	} else {
+		// Standalone callers have no restore state or preloaded grants.
+		sql, err := historicalPublicationProjection(ctx, bh, getPubInfoWithPitr(ts, toAccountId, dbName), ts)
+		if err != nil {
+			return err
 		}
-	}()
+		getLogger(sid).Info(fmt.Sprintf("[%s] create pub: get pub info sql: %s", pitrName, sql))
 
-	for _, pubInfo := range pubInfos {
-		toCtx := defines.AttachAccount(ctx, toAccountId, pubInfo.Owner, pubInfo.Creator)
-		if ast, err = mysql.Parse(toCtx, pubInfo.GetCreateSql(), 1); err != nil {
-			return
+		bh.ClearExecResultSet()
+		if err := bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
+			return err
 		}
-
-		getLogger(sid).Info(fmt.Sprintf("[%s] create pub: create pub sql: %s", pitrName, pubInfo.GetCreateSql()))
-		if err = createPublication(toCtx, bh, ast[0].(*tree.CreatePublication)); err != nil {
-			return
+		erArray, err := getResultSet(ctx, bh)
+		if err != nil {
+			return err
+		}
+		pubInfos, err = extractPubInfosFromExecResult(ctx, erArray)
+		if err != nil {
+			return err
 		}
 	}
+
+	for _, pub := range pubInfos {
+		if pub.IsQuery() {
+			continue
+		} // Replayed after FK restoration.
+		toCtx := defines.AttachAccount(ctx, toAccountId, pub.Creator, pub.Owner)
+		if err = createPublicationFromRestoreInfo(toCtx, bh, pub, ts); err != nil {
+			return err
+		}
+	}
+
 	return
 }
 

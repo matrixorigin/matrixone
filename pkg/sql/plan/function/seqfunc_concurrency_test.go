@@ -83,13 +83,6 @@ func (s *blockedSequenceSQL) ExecSqlWithCtx(ctx context.Context, query string) (
 	}
 	defer s.mu.Unlock()
 	s.writes++
-	if strings.HasSuffix(query, "set is_called = true") {
-		s.called = true
-		if s.afterWrite != nil {
-			s.afterWrite()
-		}
-		return nil, nil
-	}
 	const assignment = "set last_seq_num = "
 	if _, value, ok := strings.Cut(query, assignment); ok {
 		value, _, called := strings.Cut(value, ", is_called = true")
@@ -109,7 +102,7 @@ func (s *blockedSequenceSQL) ExecSqlWithCtx(ctx context.Context, query string) (
 	return nil, fmt.Errorf("unexpected SQL: %s", query)
 }
 
-func TestNextvalBatchesConsecutiveValues(t *testing.T) {
+func newNextvalProcess(t *testing.T, names ...string) *process.Process {
 	ctrl := gomock.NewController(t)
 	proc := testutil.NewProcess(t)
 	t.Cleanup(proc.Free)
@@ -118,16 +111,23 @@ func TestNextvalBatchesConsecutiveValues(t *testing.T) {
 	txn := mock_frontend.NewMockTxnOperator(ctrl)
 	eng := mock_frontend.NewMockEngine(ctrl)
 	db := mock_frontend.NewMockDatabase(ctrl)
-	rel := mock_frontend.NewMockRelation(ctrl)
 	proc.Base.TxnOperator = txn
 	proc.Ctx = context.WithValue(defines.AttachAccountId(context.Background(), 0), defines.EngineKey{}, eng)
 	installSequenceExecutor(t, proc)
 	eng.EXPECT().Database(gomock.Any(), "db", txn).Return(db, nil).AnyTimes()
-	db.EXPECT().Relation(gomock.Any(), "seq", nil).Return(rel, nil).AnyTimes()
-	rel.EXPECT().TableDefs(gomock.Any()).Return([]engine.TableDef{
-		&engine.PropertiesDef{Properties: []engine.Property{{Key: catalog.SystemRelAttr_Kind, Value: catalog.SystemSequenceRel}}},
-	}, nil).AnyTimes()
-	rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(7)).AnyTimes()
+	for i, name := range names {
+		rel := mock_frontend.NewMockRelation(ctrl)
+		db.EXPECT().Relation(gomock.Any(), name, nil).Return(rel, nil).AnyTimes()
+		rel.EXPECT().TableDefs(gomock.Any()).Return([]engine.TableDef{
+			&engine.PropertiesDef{Properties: []engine.Property{{Key: catalog.SystemRelAttr_Kind, Value: catalog.SystemSequenceRel}}},
+		}, nil).AnyTimes()
+		rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(7 + i)).AnyTimes()
+	}
+	return proc
+}
+
+func TestNextvalBatchesConsecutiveValues(t *testing.T) {
+	proc := newNextvalProcess(t, "seq")
 	helper := &blockedSequenceSQL{last: 1, selected: make(chan struct{}), unblock: make(chan struct{})}
 	close(helper.unblock)
 	proc.Base.SessionInfo.SqlHelper = helper
@@ -163,6 +163,67 @@ func TestNextvalBatchesConsecutiveValues(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "4", value)
 	require.Equal(t, "4", proc.Sequence().LastValue())
+}
+
+type twoSequenceSQL struct {
+	*blockedSequenceSQL
+	other *blockedSequenceSQL
+}
+
+func (s twoSequenceSQL) ExecSqlWithCtx(ctx context.Context, query string) ([][]interface{}, error) {
+	if strings.Contains(query, "`other`") {
+		return s.other.ExecSqlWithCtx(ctx, strings.ReplaceAll(query, "`other`", "`seq`"))
+	}
+	return s.blockedSequenceSQL.ExecSqlWithCtx(ctx, query)
+}
+
+func TestNextvalInterleaved(t *testing.T) {
+	proc := newNextvalProcess(t, "seq", "other")
+	ready := make(chan struct{})
+	close(ready)
+	a := &blockedSequenceSQL{last: 1, selected: make(chan struct{}), unblock: ready}
+	b := &blockedSequenceSQL{last: 99, selected: make(chan struct{}), unblock: ready}
+	proc.Base.SessionInfo.SqlHelper = twoSequenceSQL{a, b}
+	input := vector.NewVec(types.T_varchar.ToType())
+	defer input.Free(proc.Mp())
+	for _, name := range []string{"seq", "other", "", "seq", "other", "seq", ""} {
+		require.NoError(t, vector.AppendBytes(input, []byte(name), name == "", proc.Mp()))
+	}
+	out := vector.NewFunctionResultWrapper(types.T_varchar.ToType(), proc.Mp())
+	defer out.Free()
+	run := func() error {
+		require.NoError(t, out.PreExtendAndReset(input.Length()))
+		return Nextval([]*vector.Vector{input}, out, proc, input.Length(), nil)
+	}
+	require.NoError(t, run())
+	for i, want := range []string{"1", "99", "", "2", "100", "3", ""} {
+		require.Equal(t, want == "", out.GetResultVector().GetNulls().Contains(uint64(i)))
+		if want != "" {
+			require.Equal(t, want, string(out.GetResultVector().GetBytesAt(i)))
+		}
+	}
+	require.Equal(t, []int{1, 1, 1, 1}, []int{a.reads, a.writes, b.reads, b.writes})
+	require.Equal(t, "3", proc.Sequence().LastValue())
+	require.Equal(t, map[uint64]string{7: "3", 8: "100"}, proc.Sequence().AddedValues())
+
+	// The second sequence is now exhausted. Do not advance the first.
+	require.ErrorContains(t, run(), "Reached maximum value of sequence other")
+	require.Equal(t, 1, a.writes)
+	require.Equal(t, 1, b.writes)
+	require.Equal(t, "3", proc.Sequence().LastValue())
+	require.Equal(t, map[uint64]string{7: "3", 8: "100"}, proc.Sequence().AddedValues())
+
+	// Cancellation during the second write must not publish the first.
+	ctx, cancel := context.WithCancel(proc.Ctx)
+	defer cancel()
+	proc.Ctx = ctx
+	b.last = 90
+	b.afterWrite = cancel
+	require.ErrorIs(t, run(), context.Canceled)
+	require.Equal(t, 2, a.writes)
+	require.Equal(t, 2, b.writes)
+	require.Equal(t, "3", proc.Sequence().LastValue())
+	require.Equal(t, map[uint64]string{7: "3", 8: "100"}, proc.Sequence().AddedValues())
 }
 
 type sequenceTestExecutor struct {
@@ -218,6 +279,38 @@ func TestSequenceMetadataRejectsInvalidRows(t *testing.T) {
 	}
 }
 
+func TestSequenceMetadataKeepsTypeFromLockedRow(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+
+	b := batch.NewWithSize(7)
+	b.SetRowCount(1)
+	t.Cleanup(func() { b.Clean(proc.Mp()) })
+	values := []any{int16(7), int16(1), int16(99), int16(3), int64(2), true, true}
+	for i, value := range values {
+		var err error
+		switch v := value.(type) {
+		case int16:
+			b.Vecs[i], err = vector.NewConstFixed(types.T_int16.ToType(), v, 1, proc.Mp())
+		case int64:
+			b.Vecs[i], err = vector.NewConstFixed(types.T_int64.ToType(), v, 1, proc.Mp())
+		case bool:
+			b.Vecs[i], err = vector.NewConstFixed(types.T_bool.ToType(), v, 1, proc.Mp())
+		}
+		require.NoError(t, err)
+	}
+
+	metadata, err := sequenceMetadata(context.Background(), executor.Result{Mp: proc.Mp(), Batches: []*batch.Batch{b}})
+	require.NoError(t, err)
+	require.Equal(t, types.T_int16, metadata.ValueType.Oid)
+	require.Equal(t, int16(7), metadata.Last)
+	require.Equal(t, int16(1), metadata.Min)
+	require.Equal(t, int16(99), metadata.Max)
+	require.Equal(t, int64(2), metadata.Increment)
+	require.True(t, metadata.Cycle)
+	require.True(t, metadata.Called)
+}
+
 type sequenceAdmissionContext struct {
 	context.Context
 	once    sync.Once
@@ -260,7 +353,7 @@ func TestNextvalSerializesMetadataAndAllowsCanceledWaiter(t *testing.T) {
 	rel.EXPECT().TableDefs(gomock.Any()).Return([]engine.TableDef{
 		&engine.PropertiesDef{Properties: []engine.Property{{Key: catalog.SystemRelAttr_Kind, Value: catalog.SystemSequenceRel}}},
 	}, nil).Times(6)
-	rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(7)).Times(3)
+	rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(7)).Times(6)
 	helper := &blockedSequenceSQL{last: 1, selected: make(chan struct{}), unblock: make(chan struct{})}
 	parent.Base.SessionInfo.SqlHelper = helper
 	var unblockOnce sync.Once

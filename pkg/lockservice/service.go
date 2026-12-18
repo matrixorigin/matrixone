@@ -293,9 +293,10 @@ func (s *service) Lock(
 	bind := l.getBind()
 	current := s.tableGroups.get(bind.Group, bind.Table)
 	if !sameLockTableForTxn(current, l) {
+		err := s.bindChangeError(txn, bind, current)
 		txn.Unlock()
 		s.bindChangeMu.RUnlock()
-		return pb.Result{}, ErrLockTableBindChanged
+		return pb.Result{}, err
 	}
 	if txn.fenceReplacedLockTableLocked(bind, l, s.logger) {
 		txn.Unlock()
@@ -326,8 +327,32 @@ func (s *service) Lock(
 			result = pb.Result{}
 			err = e
 		}
+	} else if err == ErrLockTableBindChanged && bind.ServiceID != s.serviceID {
+		err = s.bindChangeError(txn, bind, s.tableGroups.get(bind.Group, bind.Table))
 	}
 	return result, err
+}
+
+// Allocator invalidation can bump the version without publishing a new owner.
+func hasNewLockOwner(old, next pb.LockTable) bool {
+	return next.Valid && next.ServiceID != "" && next.ServiceID != old.ServiceID
+}
+
+// A request that never started or was definitively rejected has no remaining
+// intent. Held locks, uncertain delivery and sibling attempts retain theirs.
+func (s *service) bindChangeError(txn *activeTxn, old pb.LockTable, current lockTable) error {
+	if txn.isFenced() {
+		return moerr.NewLockTableBindChangedForFencedTxnNoCtx()
+	}
+	if old.ServiceID == s.serviceID || current == nil || !hasNewLockOwner(old, current.getBind()) {
+		return ErrLockTableBindChanged
+	}
+	if h := txn.lockHolders[old.Group]; h != nil {
+		if _, pending := h.tableBindIntents[old.Table]; pending {
+			return ErrLockTableBindChanged
+		}
+	}
+	return ErrLockTableOwnerChanged
 }
 
 // applyLockWaitTimeoutCeiling bounds missing or oversized wait budgets and
@@ -1189,7 +1214,7 @@ func (s *service) abortDeadlockTxn(wait pb.WaitTxn, err error) {
 	if activeTxn == nil {
 		return
 	}
-	activeTxn.abort(wait, err, s.logger)
+	activeTxn.abort(wait, err, s.deadlockDetector)
 }
 
 func (s *service) getLockTable(
@@ -1504,6 +1529,12 @@ func (s *service) handleBindChangedFromAllocator(
 	allocator allocatorState,
 	requestAllocator allocatorState,
 ) error {
+	// The allocator epoch can stay constant across multiple owner changes.
+	// A delayed reply must not roll back the request's binding, even if its
+	// cached table was evicted while the request was in flight.
+	if oldBind.AllocatorID != "" && oldBind.AllocatorID == newBind.AllocatorID && newBind.Version < oldBind.Version {
+		return ErrLockTableBindChanged
+	}
 	if !s.beginLockTablePublication() {
 		return ErrLockTableBindChanged
 	}
@@ -1924,6 +1955,9 @@ type activeTxnShard struct {
 	// A backward wall clock change must not reopen a deadline already used
 	// to acknowledge cleanup. This watermark is shared by all IDs in the shard.
 	retiredAdmissionDeadline int64
+	// Only ambiguous remote Lock completions need an early fence. The shard
+	// mutex serializes installation with both admission and holder publication.
+	retiredTxns map[string]int64
 }
 
 type mapBasedTxnHolder struct {
@@ -2136,14 +2170,47 @@ func (h *mapBasedTxnHolder) publishHandoffTxns(targets map[string]*lockHandoffTa
 	return true
 }
 
+// Bound early retirements per shard. If all slots are live, cleanup retries
+// until a slot expires or the original admission deadline passes.
+const (
+	maxRetiredTxnsPerShard = 256
+	// The transaction client generates 16-byte IDs. Keep the deadline-only
+	// fallback for longer IDs rather than retaining arbitrary RPC payloads.
+	maxRetiredTxnIDBytes = 16
+)
+
 func (h *mapBasedTxnHolder) retireRemoteAdmission(txnID []byte, cutoff int64) bool {
 	shard := h.getActiveTxnShard(util.UnsafeBytesToString(txnID))
 	shard.Lock()
 	defer shard.Unlock()
-	if cutoff > shard.retiredAdmissionDeadline && cutoff > time.Now().UnixNano() {
+	now := time.Now().UnixNano()
+	if cutoff <= now {
+		shard.retiredAdmissionDeadline = max(shard.retiredAdmissionDeadline, cutoff)
+		return true
+	}
+	previous := shard.retiredTxns[string(txnID)]
+	if cutoff <= shard.retiredAdmissionDeadline || cutoff <= previous {
+		return true
+	}
+	if len(txnID) > maxRetiredTxnIDBytes {
 		return false
 	}
-	shard.retiredAdmissionDeadline = max(shard.retiredAdmissionDeadline, cutoff)
+	if previous == 0 && len(shard.retiredTxns) >= maxRetiredTxnsPerShard {
+		for key, deadline := range shard.retiredTxns {
+			if deadline <= now {
+				// Keep rejecting expired requests even if the wall clock moves back.
+				shard.retiredAdmissionDeadline = max(shard.retiredAdmissionDeadline, deadline)
+				delete(shard.retiredTxns, key)
+			}
+		}
+		if len(shard.retiredTxns) >= maxRetiredTxnsPerShard {
+			return false
+		}
+	}
+	if shard.retiredTxns == nil {
+		shard.retiredTxns = make(map[string]int64)
+	}
+	shard.retiredTxns[string(txnID)] = cutoff
 	return true
 }
 
@@ -2151,14 +2218,15 @@ func (h *mapBasedTxnHolder) remoteAdmissionExpired(txnID []byte, cutoff int64) b
 	if cutoff <= 0 {
 		return false
 	}
-	shard := h.getActiveTxnShard(util.UnsafeBytesToString(txnID))
+	key := util.UnsafeBytesToString(txnID)
+	shard := h.getActiveTxnShard(key)
 	shard.RLock()
 	defer shard.RUnlock()
-	return shard.admissionExpired(cutoff)
+	return shard.admissionExpired(key, cutoff)
 }
 
-func (s *activeTxnShard) admissionExpired(cutoff int64) bool {
-	return cutoff > 0 && cutoff <= max(s.retiredAdmissionDeadline, time.Now().UnixNano())
+func (s *activeTxnShard) admissionExpired(key string, cutoff int64) bool {
+	return cutoff > 0 && cutoff <= max(s.retiredAdmissionDeadline, time.Now().UnixNano(), s.retiredTxns[key])
 }
 
 func (h *mapBasedTxnHolder) findOrCreateTxn(
@@ -2167,7 +2235,7 @@ func (h *mapBasedTxnHolder) findOrCreateTxn(
 	txnKey := util.UnsafeBytesToString(txnID)
 	shard := h.getActiveTxnShard(txnKey)
 	shard.RLock()
-	if shard.admissionExpired(cutoff) || (live != nil && !live(txnID)) {
+	if shard.admissionExpired(txnKey, cutoff) || (live != nil && !live(txnID)) {
 		shard.RUnlock()
 		return activeTxnEntry{}
 	}
@@ -2182,7 +2250,7 @@ func (h *mapBasedTxnHolder) findOrCreateTxn(
 
 	shard.Lock()
 	defer shard.Unlock()
-	if shard.admissionExpired(cutoff) || (live != nil && !live(txnID)) {
+	if shard.admissionExpired(txnKey, cutoff) || (live != nil && !live(txnID)) {
 		return activeTxnEntry{}
 	}
 	entry = shard.txns[txnKey]

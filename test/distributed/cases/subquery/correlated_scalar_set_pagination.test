@@ -77,9 +77,7 @@ create table inner_order(k int,v int);
 insert into outer_order values (1),(2);
 insert into inner_order select result+100,result from generate_series(1,10000) g;
 insert into inner_order values (2,7);
--- @ignore:0
 analyze table outer_order;
--- @ignore:0,1
 analyze table inner_order;
 -- @metacmp(true)
 select o.k,(select distinct i.v from inner_order i where i.k=o.k) as value from outer_order o order by o.k limit 2;

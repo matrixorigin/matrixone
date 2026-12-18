@@ -18,7 +18,10 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
 
@@ -69,9 +72,11 @@ func TestAlterCopyChangeTracksGeneratedDependencies(t *testing.T) {
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
 			mock := NewMockOptimizer(false)
-			setMockGeneratedColumn(t, mock, "dept", "dname", "loc")
 			table := mock.ctxt.tables["dept"]
-			FindColumn(table.Cols, "dname").GeneratedCol.OriginString = "loc"
+			col := FindColumn(table.Cols, "dname")
+			generated, err := bindGeneratedColumnOrigin(t.Context(), "loc", col, table.Cols, true)
+			require.NoError(t, err)
+			col.GeneratedCol = generated
 			table.Indexes = []*plan.IndexDef{
 				{IndexName: "gen_idx", IndexTableName: "gen_hidden", Parts: []string{"dname"}},
 				{IndexName: "other_idx", IndexTableName: "other_hidden", Parts: []string{"deptno"}},
@@ -87,4 +92,53 @@ func TestAlterCopyChangeTracksGeneratedDependencies(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAlterCopyChangeGeneratedInputRebindsAfterMove(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	ddl := "create table t_move (id int primary key, x int, y int, g bigint as (x+1) stored)"
+	source, err := buildTestCreateTableStmt(mock, ddl)
+	require.NoError(t, err)
+	source.TblId = 781
+	mock.ctxt.objects[source.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: source.Name, Obj: int64(source.TblId)}
+	mock.ctxt.tables[source.Name] = source
+
+	for _, tc := range []struct {
+		clause string
+		pos    int32
+		typ    types.T
+	}{
+		{"change x x int after y", 2, types.T_int32},
+		{"change x x bigint after y", 2, types.T_int64},
+		{"change x x bigint first, add column extra int first", 1, types.T_int64},
+	} {
+		t.Run(tc.clause, func(t *testing.T) {
+			built, err := buildSingleStmt(mock, t, "alter table t_move algorithm=copy, "+tc.clause)
+			require.NoError(t, err)
+			alter := built.GetDdl().GetAlterTable()
+			check := func(def *TableDef) {
+				t.Helper()
+				expr := FindColumn(def.Cols, "g").GeneratedCol.Expr
+				require.Equal(t, []int32{tc.pos}, collectRefColPos(expr))
+				require.Equal(t, "x", def.Cols[tc.pos].Name)
+				require.NoError(t, visitPlanExprTree(expr, func(node *plan.Expr) error {
+					if node.GetCol() != nil {
+						require.Equal(t, int32(tc.typ), node.Typ.Id)
+					}
+					return nil
+				}))
+			}
+			check(alter.CopyTableDef)
+
+			stmt, err := mysql.ParseOne(t.Context(), alter.CreateTmpTableSql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			stmt.(*tree.CreateTable).InheritedGenerated = tree.InheritedGenerated(alter.CopyTableDef)
+			replayed, err := BuildPlan(mock.CurrentContext(), stmt, false)
+			require.NoError(t, err)
+			check(replayed.GetDdl().GetCreateTable().GetTableDef())
+		})
+	}
+	_, err = buildSingleStmt(mock, t, "alter table t_move algorithm=copy, change x x int after y, change x renamed int")
+	require.ErrorContains(t, err, "generated column 'g' depends on it")
 }

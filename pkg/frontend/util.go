@@ -1089,16 +1089,16 @@ func RewriteError(err error, username string) (uint16, string, string) {
 		sqlState = failed.SqlStates[0]
 	} else {
 		//Reference To : https://github.com/matrixorigin/matrixone/pull/12396/files#r1374443578
-		switch errImpl := err.(type) {
-		case *moerr.Error:
-			if errImpl.MySQLCode() != moerr.ER_UNKNOWN_ERROR {
-				errorCode = errImpl.MySQLCode()
+		var moErr *moerr.Error
+		if errors.As(err, &moErr) {
+			if moErr.MySQLCode() != moerr.ER_UNKNOWN_ERROR {
+				errorCode = moErr.MySQLCode()
 			} else {
-				errorCode = errImpl.ErrorCode()
+				errorCode = moErr.ErrorCode()
 			}
 			msg = err.Error()
-			sqlState = errImpl.SqlState()
-		default:
+			sqlState = moErr.SqlState()
+		} else {
 			failed := moerr.MysqlErrorMsgRefer[moerr.ER_INTERNAL_ERROR]
 			msg = err.Error()
 			errorCode = failed.ErrorCode
@@ -1865,6 +1865,7 @@ type UserInput struct {
 	stmt             tree.Statement
 	parserSQLMode    string
 	useParserSQLMode bool
+	restoreView      *restoreViewCreationSettings
 	rewritePolicy    *rewritePolicySnapshot
 	// rewritePolicyMaterialized means sql already carries the frozen policy as
 	// a leading hint. Nested ANALYZE queries use it to enable hint decoding
@@ -2326,7 +2327,7 @@ func resultMysqlColumn(ctx context.Context, col *plan.ColDef, query *plan.Query,
 		return nil, err
 	}
 	origins := query.GetResultOrigins()
-	if pos < 0 || pos >= len(origins) || origins[pos].Column == "" {
+	if col.QueryPublicationMetadata != nil || pos < 0 || pos >= len(origins) || origins[pos].Column == "" {
 		return c, nil
 	}
 	origin := &origins[pos]
@@ -2370,7 +2371,12 @@ func colDef2MysqlColumn(ctx context.Context, col *plan.ColDef) (*MysqlColumn, er
 	if err = setMysqlColumnTypeInfo(ctx, typ, c); err != nil {
 		return nil, err
 	}
-	setColFlag(c)
+	if col.QueryPublicationMetadata != nil {
+		if err := setQueryPublicationResultMetadata(ctx, col, c); err != nil {
+			return nil, err
+		}
+	}
+	setColFlag(c, col)
 
 	// For TIMESTAMPADD function compatibility with MySQL:
 	// GetResultColumnsFromPlan sets the return type based on input type and unit:

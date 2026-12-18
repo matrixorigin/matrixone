@@ -17,6 +17,7 @@ package frontend
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -25,7 +26,9 @@ import (
 	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
@@ -373,7 +376,7 @@ func TestTimestampDataBranchDatabaseRevalidatesEveryTableAfterAllLocks(t *testin
 			{dbName: "db", tblName: "v", typ: view},
 			{dbName: "db", tblName: "t2"},
 		}}
-		done <- forEachCloneDatabaseSourceTable(source, func(table *tableInfo) error {
+		done <- forEachCloneDatabaseSourceTable(source.srcTblInfos, func(table *tableInfo) error {
 			err := validateTimestampDataBranchSourceAfterLock(
 				timestampSource,
 				func(at *plan.Snapshot) (uint64, error) {
@@ -596,6 +599,100 @@ func Test_rewriteCloneViewInfos(t *testing.T) {
 	require.Equal(t, "create view `pub_db`.`legacy_v` as select 1", viewMap[fallbackKey].createSql)
 }
 
+func TestCloneViewCreationDatabase(t *testing.T) {
+	const sourceDB, targetDB, viewName = "pub_db", "clone_db", "v"
+	for _, tt := range []struct {
+		name, createSQL, viewDef, wantSQL, wantSourceDatabase, wantCloneDatabase, wantMode, wantSecurity string
+	}{
+		{
+			name:               "unqualified view uses cloned source",
+			createSQL:          "create view v as select id from t",
+			viewDef:            `{"Stmt":"create view v as select id from t","DefaultDatabase":"pub_db","sql_mode":"","future_field":{"version":2}}`,
+			wantSQL:            "create view v as select id from t",
+			wantSourceDatabase: sourceDB,
+			wantCloneDatabase:  targetDB,
+			wantMode:           "",
+		},
+		{
+			name:               "ANSI_QUOTES and external default survive qualified rewrite",
+			createSQL:          `create view pub_db.v as select "id" from t`,
+			viewDef:            `{"Stmt":"create view pub_db.v as select \"id\" from t","DefaultDatabase":"external_db","sql_mode":"ANSI_QUOTES","security_type":"INVOKER"}`,
+			wantSQL:            "create view `clone_db`.`v` as select `id` from `t`;",
+			wantSourceDatabase: "external_db",
+			wantCloneDatabase:  "external_db",
+			wantMode:           "ANSI_QUOTES",
+			wantSecurity:       viewSecurityInvoker,
+		},
+		{
+			name:               "PIPES_AS_CONCAT survives qualified rewrite",
+			createSQL:          "create view pub_db.v as select 'a'||'b' as c",
+			viewDef:            `{"Stmt":"create view pub_db.v as select 'a'||'b' as c","DefaultDatabase":"pub_db","sql_mode":"PIPES_AS_CONCAT"}`,
+			wantSQL:            "create view `clone_db`.`v` as select concat('a', 'b') as `c`;",
+			wantSourceDatabase: sourceDB,
+			wantCloneDatabase:  targetDB,
+			wantMode:           "PIPES_AS_CONCAT",
+		},
+		{
+			name:               "case-distinct default remains external",
+			createSQL:          "create view pub_db.v as select id from t",
+			viewDef:            `{"Stmt":"create view pub_db.v as select id from t","DefaultDatabase":"PUB_DB"}`,
+			wantSQL:            "create view `clone_db`.`v` as select `id` from `t`;",
+			wantSourceDatabase: "PUB_DB",
+			wantCloneDatabase:  "PUB_DB",
+			wantMode:           "PIPES_AS_CONCAT",
+		},
+		{
+			name:               "legacy metadata omits default",
+			createSQL:          "create view v as select id from t",
+			viewDef:            `{"Stmt":"create view v as select id from t"}`,
+			wantSQL:            "create view v as select id from t",
+			wantSourceDatabase: sourceDB,
+			wantCloneDatabase:  targetDB,
+			wantMode:           "PIPES_AS_CONCAT",
+		},
+		{
+			name:               "no metadata",
+			createSQL:          "create view v as select id from t",
+			wantSQL:            "create view v as select id from t",
+			wantSourceDatabase: sourceDB,
+			wantCloneDatabase:  targetDB,
+			wantMode:           "PIPES_AS_CONCAT",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			source := &tableInfo{dbName: sourceDB, tblName: viewName, typ: view, viewDef: tt.viewDef}
+			if tt.viewDef != "" {
+				require.NoError(t, source.loadViewCreation(t.Context()))
+				require.Equal(t, tt.createSQL, source.createSql)
+			} else {
+				source.createSql = tt.createSQL
+			}
+			original := *source
+			sourceKey, targetKey := genKey(sourceDB, viewName), genKey(targetDB, viewName)
+			views, order, err := rewriteCloneViewInfos(map[string]*tableInfo{sourceKey: source}, []string{sourceKey}, sourceDB, targetDB, 0)
+			require.NoError(t, err)
+			require.Equal(t, []string{targetKey}, order)
+			require.Contains(t, views, targetKey)
+			cloned := views[targetKey]
+			require.Equal(t, original, *source)
+			require.Equal(t, tt.wantSourceDatabase, source.viewCreationSettings().defaultDatabase)
+
+			bh := &restoreViewDatabaseTestExec{backgroundExecTest: &backgroundExecTest{}, compiler: InitTxnCompilerContext(targetDB)}
+			bh.init()
+			require.NoError(t, executeViewCreateSQLForRestore(t.Context(), bh, cloned))
+			require.Equal(t, tt.wantCloneDatabase, bh.actual)
+			require.Equal(t, tt.wantMode, bh.parserSQLMode)
+			wantSecurity := tt.wantSecurity
+			if wantSecurity == "" {
+				wantSecurity = viewSecurityDefiner
+			}
+			require.Equal(t, wantSecurity, bh.security)
+			require.Equal(t, []string{tt.wantSQL}, bh.executedSQLs)
+			require.Equal(t, targetDB, bh.compiler.GetDatabase())
+		})
+	}
+}
+
 func Test_rewriteCloneCreateSQL_RewritesOnlyTableNames(t *testing.T) {
 	got, err := rewriteCloneCreateSQL(
 		`create view pub_db.v as
@@ -612,6 +709,7 @@ func Test_rewriteCloneCreateSQL_RewritesOnlyTableNames(t *testing.T) {
 		"pub_db",
 		"clone_db",
 		1,
+		"",
 	)
 	require.NoError(t, err)
 	require.Contains(t, got, "create view `clone_db`.`v`")
@@ -641,6 +739,7 @@ func Test_rewriteCloneCreateSQL_RewritesQualifiedColumnsAndOrderingSubqueries(t 
 		"src",
 		"dst",
 		1,
+		"",
 	)
 	require.NoError(t, err)
 	require.Contains(t, got, "create view `dst`.`v`")
@@ -657,6 +756,7 @@ func Test_rewriteCloneCreateSQL_PreservesUnqualifiedViewFormat(t *testing.T) {
 		"pub_db",
 		"clone_db",
 		1,
+		"",
 	)
 	require.NoError(t, err)
 	require.Equal(t, "create view v1 as select * from t1;", got)
@@ -668,11 +768,12 @@ func Test_rewriteCloneCreateSQL_QuotesUserViewIdentifiers(t *testing.T) {
 		"quote'db",
 		"clone db",
 		1,
+		"",
 	)
 	require.NoError(t, err)
 	require.Equal(t, "create view `clone db`.`quote view` as select `quote col` from `clone db`.`quote table`;", got)
 
-	_, err = rewriteCloneCreateSQL(got, "clone db", "next db", 1)
+	_, err = rewriteCloneCreateSQL(got, "clone db", "next db", 1, "")
 	require.NoError(t, err)
 }
 
@@ -682,12 +783,13 @@ func Test_rewriteCloneCreateSQL_QuotesSystemViewIdentifiers(t *testing.T) {
 		"information_schema",
 		"information_schema_new",
 		1,
+		"",
 	)
 	require.NoError(t, err)
 	require.Contains(t, got, "`mt`.`constraint`")
 	require.NotContains(t, got, "mt.constraint")
 
-	_, err = rewriteCloneCreateSQL(got, "information_schema_new", "information_schema_next", 1)
+	_, err = rewriteCloneCreateSQL(got, "information_schema_new", "information_schema_next", 1, "")
 	require.NoError(t, err)
 }
 
@@ -697,12 +799,13 @@ func Test_rewriteCloneCreateSQL_RoundTripsInformationSchemaTables(t *testing.T) 
 		"information_schema",
 		"information_schema_new",
 		1,
+		"",
 	)
 	require.NoError(t, err)
 	require.NotContains(t, got, " reg_match ")
 	require.Contains(t, got, "regexp_like(")
 
-	_, err = rewriteCloneCreateSQL(got, "information_schema_new", "information_schema_next", 1)
+	_, err = rewriteCloneCreateSQL(got, "information_schema_new", "information_schema_next", 1, "")
 	require.NoError(t, err)
 }
 
@@ -712,6 +815,7 @@ func Test_rewriteCloneCreateSQL_PreservesCaseSensitiveIdentifiers(t *testing.T) 
 		"SrcDB",
 		"DstDB",
 		0,
+		"",
 	)
 	require.NoError(t, err)
 	require.Equal(t, "create view `DstDB`.`ViewName` as select `ID` from `DstDB`.`TableName`;", got)
@@ -749,6 +853,60 @@ func TestTryToIncreaseTxnPhysicalTSUsesWorkspace(t *testing.T) {
 			physical, err := tryToIncreaseTxnPhysicalTS(ctx, op)
 			require.NoError(t, err)
 			require.Equal(t, test.want, physical)
+		})
+	}
+}
+
+func TestTimestampDataBranchOriginsLoadedBeforeDAGLock(t *testing.T) {
+	snapshot := &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 42}}
+	at := types.TimestampToTS(*snapshot.TS)
+	for _, test := range []struct {
+		name   string
+		tables []*tableInfo
+		ids    string
+	}{
+		{"table", []*tableInfo{{tblName: "t1"}}, "1"},
+		{"database", []*tableInfo{{tblName: "t1"}, {tblName: "v", typ: view}, {tblName: "t2"}}, "1,2"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			bh := &backgroundExecTest{}
+			bh.init()
+			query := fmt.Sprintf("select logical_id,root_logical_id,boundary_logical_id from mo_catalog.%s {MO_TS = '%s'} where logical_id in (%s)", catalog.MO_BRANCH_ORIGIN, at.ToString(), test.ids)
+			bh.sql2result[query] = newMrsForRestoreStringRows(
+				[]string{"logical_id", "root_logical_id", "boundary_logical_id"}, [][]interface{}{{"1", "3", "4"}},
+			)
+			dag := databranchutils.NewDAG([]databranchutils.DataBranchMetadata{
+				{TableID: 11, PTableID: 1, LineageOnly: true},
+				{TableID: 12, PTableID: 2, LineageOnly: true},
+			})
+			var locked int
+			prepared, err := prepareTimestampDataBranchCloneSources(context.Background(), bh, snapshot, test.tables,
+				func(table *tableInfo, at *plan.Snapshot) (*plan.TableDef, error) {
+					id := uint64(1)
+					switch table.tblName {
+					case "t2":
+						id = 2
+					case "v":
+						t.Fatal("view was sent for branch metadata validation")
+					}
+					physical := id
+					if at == nil {
+						physical += 10
+					}
+					return &plan.TableDef{TblId: physical, LogicalId: id}, nil
+				},
+				func() (*databranchutils.DataBranchDAG, error) {
+					require.Equal(t, []string{query}, bh.executedSQLs)
+					locked++
+					return dag, nil
+				})
+			require.NoError(t, err)
+			require.Equal(t, len(prepared), locked)
+			require.Equal(t, pickRestoreOrigin{root: 3, boundary: 4, present: true}, prepared[restoreTableIdentity{1, 1}])
+			if test.name == "database" {
+				require.Contains(t, prepared, restoreTableIdentity{2, 2})
+			}
+			require.Equal(t, []string{query}, bh.executedSQLs)
 		})
 	}
 }

@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
@@ -249,6 +250,8 @@ func LoadColumnsDataInto(
 		}
 	}
 
+	reads := perfcounter.ScanReads(ctx)
+	defer reads.End(perfcounter.MaterializeNS, reads.Start())
 	for i := range columns {
 		if sels == nil {
 			err = objectio.CopyCachedVectorAll(
@@ -333,6 +336,8 @@ func LoadColumnsDataByUint64Key(
 	for i := range sels {
 		sels[i] = int64(start + i)
 	}
+	reads := perfcounter.ScanReads(ctx)
+	defer reads.End(perfcounter.MaterializeNS, reads.Start())
 	for i, dst := range destinations {
 		if err := ctx.Err(); err != nil {
 			return 0, err

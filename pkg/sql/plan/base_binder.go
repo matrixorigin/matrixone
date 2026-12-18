@@ -73,6 +73,22 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	}
 
 	switch exprImpl := astExpr.(type) {
+	case *tree.CatalogBoundExpr:
+		expr = DeepCopyExpr(exprImpl.Bound)
+		saved := b.bindRawMySQLSpecialType
+		b.bindRawMySQLSpecialType = true
+		defer func() { b.bindRawMySQLSpecialType = saved }()
+		err = visitGeneratedColumnRefs(expr, func(ref *plan.ColRef, target *Expr) error {
+			if ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(exprImpl.Columns) {
+				return moerr.NewInternalError(b.GetContext(), "invalid catalog check column position")
+			}
+			source, bindErr := b.baseBindColRef(tree.NewUnresolvedColName(exprImpl.Columns[ref.ColPos].Name), depth, false)
+			if bindErr != nil {
+				return bindErr
+			}
+			*target = *source
+			return nil
+		})
 	case *tree.NumVal:
 		expr, err = b.bindNumVal(exprImpl, b.defaultValueBindType())
 	case *tree.TimeUnitExpr:
@@ -177,6 +193,11 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		expr, err = b.bindFuncExprImplByAstExpr("serial_extract", []tree.Expr{astExpr}, depth)
 
 	case *tree.CastExpr:
+		if b.ctx != nil {
+			// Some explicit CAST targets use the same overload as an implicit
+			// comparison cast. Preserve the distinction for this rewrite.
+			b.ctx.deepExistenceInput = false
+		}
 		var typ Type
 		typ, err = getTypeFromAst(b.GetContext(), exprImpl.Type)
 		if err != nil {
@@ -594,6 +615,14 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 	}
 
 	if colPos != NotFound {
+		if b.builder != nil && b.builder.queryPublication != nil {
+			if err = b.builder.queryPublication.recordColumn(relPos, colPos, b.builder.compCtx); err != nil {
+				return nil, err
+			}
+			if typ != nil && b.builder.queryPublication.nullExtended[relPos] {
+				typ.NotNullable = false
+			}
+		}
 		rawSpecial := b.bindRawMySQLSpecialType
 		binding := b.ctx.bindingByTag[relPos]
 		if binding != nil && binding.indexBackfillRaw {
@@ -2756,7 +2785,30 @@ func (b *baseBinder) bindPreparedNumericAggregateFuncExpr(
 }
 
 func (b *baseBinder) bindFunction(name string, args []*plan.Expr) (*plan.Expr, error) {
-	return bindFuncExprAndConstFoldMode(b.GetContext(), b.builder.compCtx.GetProcess(), name, args, b.builder)
+	var expression *plan.Expr
+	var domain queryPublicationIntegerDomain
+	var err error
+	binding := b.builder.queryPublication
+	if binding != nil {
+		if !queryPublicationComparisonIsStable(name, args) {
+			return nil, moerr.NewNotSupported(b.GetContext(), "session-dependent timestamp comparison in a query publication")
+		}
+		expression, domain, err = b.bindQueryPublicationArithmetic(name, args)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if expression == nil {
+		expression, err = bindFuncExprAndConstFoldMode(b.GetContext(), b.builder.compCtx.GetProcess(), name, args, b.builder)
+	}
+	if err == nil && domain.ordinary.Oid != types.T_any && !isNullExpr(expression) {
+		if binding.integerArithmetic == nil {
+			binding.integerArithmetic = make(map[*Expr]queryPublicationIntegerDomain)
+		}
+		binding.integerArithmetic[expression] = domain
+	}
+	return expression, err
 }
 
 func (b *baseBinder) bindFullTextMatchExpr(astExpr *tree.FullTextMatchExpr, depth int32, isRoot bool) (*Expr, error) {
@@ -3003,6 +3055,17 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 			}
 		}
 	}
+	if b.builder != nil && b.builder.queryPublication != nil {
+		switch name {
+		case "and", "or", "xor", "not", "unary_mark":
+			for _, arg := range args {
+				if err := b.validateQueryPublicationTruthOperand(b.GetContext(), arg); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
 	requiredZeroScalarRoots = zeroScalarSubqueryRoots(b.builder, args)
 	// An all-NULL conditional has a string result in MySQL. Without a type
 	// witness overload resolution otherwise picks the first numeric overload.
@@ -3087,7 +3150,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 			builtinResult = true
 			return e, nil
 		}
-		if !strings.Contains(err.Error(), "not supported") {
+		if b.builder.queryPublication != nil || !strings.Contains(err.Error(), "not supported") {
 			return nil, err
 		}
 	} else {
@@ -3992,6 +4055,71 @@ func normalizePrefixInCandidateTypes(ctx context.Context, args []*Expr) error {
 	return nil
 }
 
+// Follow value-selection functions to distinguish widening caused by BIT
+// from a wide integer or decimal explicitly supplied by the user.
+func appendExactValueDomains(dst []types.Type, expr *Expr) ([]types.Type, bool) {
+	if source := catalogExactCastSource(expr); source != nil {
+		expr = source
+	}
+	typ := makeTypeByPlan2Expr(expr)
+	fn := expr.GetF()
+	if !typ.IsDecimal() || fn == nil || fn.Func == nil {
+		return append(dst, typ), typ.Oid == types.T_bit
+	}
+	name := fn.Func.ObjName
+	if name == "least" || name == "greatest" {
+		hasBit := false
+		for _, arg := range fn.Args {
+			var bit bool
+			dst, bit = appendExactValueDomains(dst, arg)
+			hasBit = hasBit || bit
+		}
+		return dst, hasBit
+	}
+	if indexes := exactConditionalValueIndexes(name, len(fn.Args)); len(indexes) != 0 {
+		hasBit := false
+		for _, i := range indexes {
+			var bit bool
+			dst, bit = appendExactValueDomains(dst, fn.Args[i])
+			hasBit = hasBit || bit
+		}
+		return dst, hasBit
+	}
+	return append(dst, typ), false
+}
+
+func exactConditionalValueIndexes(name string, count int) []int {
+	switch name {
+	case "coalesce", "if", "iff", "case":
+		return controlFlowValueIndexes(name, count)
+	default:
+		return nil
+	}
+}
+
+func checkedBitValueDomain(args []*Expr, indexes []int) (types.Type, bool) {
+	domains := make([]types.Type, 0, len(args))
+	nestedBit := false
+	add := func(arg *Expr) {
+		var bit bool
+		domains, bit = appendExactValueDomains(domains, arg)
+		nestedBit = nestedBit || (bit && types.T(arg.Typ.Id).IsDecimal())
+	}
+	if indexes == nil {
+		for _, arg := range args {
+			add(arg)
+		}
+	} else {
+		for _, i := range indexes {
+			add(args[i])
+		}
+	}
+	if nestedBit {
+		return function.LeastGreatestWideBitDecimalType(domains)
+	}
+	return types.Type{}, false
+}
+
 func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) (*plan.Expr, error) {
 	return bindFuncExprImplByPlanExpr(ctx, name, args, nil)
 }
@@ -4305,19 +4433,38 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 			return nil, moerr.NewInvalidArg(ctx, name+" function have invalid input args length", len(args))
 		}
 
-		if args[1].Typ.Id == int32(types.T_varchar) || args[1].Typ.Id == int32(types.T_char) {
-			var tp = types.T_date
-			var fsp int
-			if exprC := args[1].GetLit(); exprC != nil {
-				sval := exprC.Value.(*plan.Literal_Sval)
-				tp, fsp = ExtractToDateReturnType(sval.Sval)
-			}
-			args = append(args, makePlan2DateConstNullExprWithScale(tp, int32(fsp)))
+		formatType := types.T(args[1].Typ.Id)
+		if !formatType.IsMySQLString() && formatType != types.T_any {
+			return nil, moerr.NewInvalidArg(ctx, name+" format", args[1])
+		}
 
-		} else if args[1].Typ.Id == int32(types.T_any) {
-			args = append(args, makePlan2DateConstNullExpr(types.T_datetime))
+		legacy, _ := ctx.Value(legacyStrToDateBindingKey{}).(bool)
+		if !legacy && formatType == types.T_any && args[1].GetP() != nil {
+			// The protocol supplies format bytes. Give a prepared parameter
+			// a string carrier before a cast or the date evaluator reads it.
+			param := *args[1]
+			param.Typ = makeSimplePlan2Type(types.T_text)
+			args[1] = &param
+		}
+		// A runtime format can contain both date and time, including %f.
+		tp, fsp := types.T_datetime, MaxFsp
+		if legacy {
+			fsp = 0
+			if formatType != types.T_any {
+				tp = types.T_date
+			}
+		}
+		if literal := args[1].GetLit(); literal != nil && !literal.Isnull {
+			format, ok := literal.Value.(*plan.Literal_Sval)
+			if !ok {
+				return nil, moerr.NewInvalidArg(ctx, name+" format", args[1])
+			}
+			tp, fsp = extractToDateReturnType(format.Sval, legacy)
+		}
+		if legacy {
+			args = append(args, makePlan2DateConstNullExprWithScale(tp, int32(fsp)))
 		} else {
-			return nil, moerr.NewInvalidArg(ctx, name+" function have invalid input args length", len(args))
+			args = append(args, makeStrToDateResultMarker(tp, int32(fsp)))
 		}
 	case "unix_timestamp":
 		if len(args) == 1 {
@@ -4472,13 +4619,22 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		name = "power"
 	}
 
+	setBitmap := normalizeSetNumericComparison(name, args)
+
 	// get args(exprs) & types
 	argsLength := len(args)
 	argsType := make([]types.Type, argsLength)
 	for idx, expr := range args {
 		argsType[idx] = makeTypeByPlan2Expr(expr)
 	}
-	if err := normalizeNonConstantTemporalComparisonArgs(ctx, name, args, argsType); err != nil {
+	var normalizedTemporal bool
+	legacyTemporal, _ := ctx.Value(legacyTemporalComparisonBindingKey{}).(bool)
+	if legacyTemporal {
+		err = bindLegacyTemporalComparisonArgs(ctx, name, args, argsType)
+	} else {
+		normalizedTemporal, err = normalizeTemporalComparisonArgs(ctx, name, args, argsType)
+	}
+	if err != nil {
 		return nil, err
 	}
 
@@ -4487,7 +4643,33 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	var argsCastType []types.Type
 
 	// get function definition
-	fGet, err := function.GetFunctionByName(ctx, name, argsType)
+	var fGet function.FuncGetResult
+	if normalizedTemporal {
+		fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, function.TemporalComparisonOverload)
+	} else {
+		fGet, err = function.GetFunctionByName(ctx, name, argsType)
+		if err == nil && legacyTemporal && function.IsFullPrecisionTemporalComparison(fGet.GetEncodedOverloadID()) {
+			fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, 0)
+		}
+	}
+	var exactConditionalCasts []types.Type
+	if err != nil || fGet.GetReturnType().Oid == types.T_float64 {
+		if indexes := exactConditionalValueIndexes(name, len(args)); len(indexes) != 0 {
+			if target, ok := checkedBitValueDomain(args, indexes); ok {
+				casts := slices.Clone(argsType)
+				for _, i := range indexes {
+					casts[i] = target
+				}
+				if exact, exactErr := function.GetFunctionByName(ctx, name, casts); exactErr == nil {
+					fGet, err = exact, nil
+					exactConditionalCasts, _ = exact.ShouldDoImplicitTypeCast()
+					if len(exactConditionalCasts) == 0 {
+						exactConditionalCasts = casts
+					}
+				}
+			}
+		}
+	}
 	if err != nil {
 		if name == "between" {
 			leftFn, err := BindFuncExprImplByPlanExpr(ctx, ">=", []*plan.Expr{DeepCopyExpr(args[0]), args[1]})
@@ -4509,6 +4691,35 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	funcID = fGet.GetEncodedOverloadID()
 	returnType = fGet.GetReturnType()
 	argsCastType, _ = fGet.ShouldDoImplicitTypeCast()
+	if exactConditionalCasts != nil {
+		argsCastType = exactConditionalCasts
+	}
+	if (name == "least" || name == "greatest") && returnType.Oid == types.T_float64 {
+		if target, ok := checkedBitValueDomain(args, nil); ok {
+			returnType = target
+			argsCastType = make([]types.Type, len(args))
+			for i := range argsCastType {
+				argsCastType[i] = target
+			}
+		}
+	}
+	if name == "convert_tz" {
+		scale := argsType[0].Scale
+		if argsType[0].Oid.IsMySQLString() || argsType[0].Oid == types.T_any {
+			scale = MaxFsp
+			if literal := args[0].GetLit(); literal != nil {
+				scale = 0
+				if value, ok := literal.Value.(*plan.Literal_Sval); ok && !literal.Isnull {
+					if _, err := types.ParseDatetime(value.Sval, MaxFsp); err == nil {
+						scale = datetimeLiteralScale(value.Sval)
+					}
+				}
+			}
+			argsCastType[0].Scale = scale
+		}
+		returnType.Scale = scale
+		returnType.Width = scale
+	}
 	adjustControlFlowStringMetadata(name, args, argsType, &returnType)
 	resultStringType := Type{Id: int32(returnType.Oid)}
 	stringResultCollation(name, args, &resultStringType)
@@ -4538,6 +4749,11 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 						// Avoiding a column cast must not narrow their comparison domain.
 						if otherExpr != nil && (hasCorrCol(otherExpr) || evaluationCountMatters(otherExpr)) {
 							return integerDomainContains(colOid, otherOid)
+						}
+						// Keep the common numeric domain when a SET bitmap is
+						// compared with an expression that can produce negative values.
+						if colExpr == setBitmap && otherOid.IsSignedInt() {
+							return false
 						}
 						// If not a literal, conservatively allow (e.g., column vs column)
 						return true
@@ -4738,6 +4954,17 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 			returnType.Scale = fsp
 		}
 
+	case "current_timestamp", "now", "localtime", "localtimestamp":
+		// Explicit runtime precision retains the overload's conservative bound.
+		if len(args) == 1 {
+			if literal := args[0].GetLit(); literal != nil && !literal.Isnull {
+				if fsp, ok := literal.Value.(*plan.Literal_I64Val); ok && fsp.I64Val >= 0 && fsp.I64Val <= MaxFsp {
+					returnType.Scale = int32(fsp.I64Val)
+					returnType.Width = returnType.Scale
+				}
+			}
+		}
+
 	case "timestampadd":
 		switch argsType[2].Oid {
 		case types.T_date, types.T_datetime, types.T_timestamp:
@@ -4849,43 +5076,119 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	}, nil
 }
 
-// normalizeNonConstantTemporalComparisonArgs keeps both sides of equality and
-// ordering keys in one physical domain when neither side is a runtime
-// constant. Hash joins, shuffle keys, and runtime filters consume comparison
-// operands as keys instead of invoking the scalar comparison function, so raw
-// DATETIME and TIMESTAMP encodings cannot safely remain cross-typed there.
-// Column-versus-runtime-constant predicates stay cross-typed so storage can
-// see the raw column and apply the timezone-aware pruning path.
-func normalizeNonConstantTemporalComparisonArgs(
+// In a numeric comparison the bound SET column supplies only its uint64 bitmap.
+// Otherwise, the comparison binder can copy the SET collation to a numeric
+// cast target and turn an integer literal into a SET with an empty member.
+func normalizeSetNumericComparison(name string, args []*Expr) *Expr {
+	if len(args) != 2 {
+		return nil
+	}
+	switch name {
+	case "=", "!=", "<>", "<", "<=", ">", ">=", "<=>":
+	default:
+		return nil
+	}
+	for i, arg := range args {
+		other := args[1-i]
+		if arg.GetCol() == nil || !isSetPlanType(&arg.Typ) ||
+			isSetPlanType(&other.Typ) || !makeTypeByPlan2Type(other.Typ).IsNumeric() {
+			continue
+		}
+		bitmap := *arg
+		bitmap.Typ.Enumvalues = ""
+		bitmap.Typ.EnumEncoding = 0
+		bitmap.Typ.EnumCollation = 0
+		args[i] = &bitmap
+		return &bitmap
+	}
+	return nil
+}
+
+// normalizeTemporalComparisonArgs preserves fractional text bounds and selects
+// the physical TIMESTAMP domain for mixed scalar comparisons and join keys.
+func normalizeTemporalComparisonArgs(
 	ctx context.Context,
 	name string,
 	args []*Expr,
 	argsType []types.Type,
-) error {
+) (bool, error) {
 	switch name {
-	case "=", "<", "<=", ">", ">=", "<>":
+	case "=", "<", "<=", ">", ">=", "<>", "!=", "<=>":
+		if len(argsType) != 2 {
+			return false, nil
+		}
+	case "between":
+		if len(argsType) != 3 {
+			return false, nil
+		}
 	default:
-		return nil
+		return false, nil
 	}
-	if len(args) != 2 || len(argsType) != 2 ||
+	hasDatetime, hasTimestamp, hasText := false, false, false
+	for _, typ := range argsType {
+		switch {
+		case typ.Oid == types.T_datetime:
+			hasDatetime = true
+		case typ.Oid == types.T_timestamp:
+			hasTimestamp = true
+		case typ.Oid.IsMySQLString(), typ.Oid == types.T_any:
+			hasText = true
+		default:
+			return false, nil
+		}
+	}
+	if hasText && (hasDatetime || hasTimestamp) {
+		// Cast the text at full precision while leaving temporal columns
+		// available for index and zonemap predicates. A TIMESTAMP cast
+		// interprets the text in the session time zone.
+		domain := types.T_datetime
+		if !hasDatetime {
+			domain = types.T_timestamp
+		}
+		target := domain.ToTypeWithScale(MaxFsp)
+		target.Width = MaxFsp
+		for i, typ := range argsType {
+			if typ.Oid.IsMySQLString() || typ.Oid == types.T_any {
+				input := args[i]
+				if typ.Oid == types.T_any && input.GetP() != nil {
+					param := *input
+					param.Typ = makeSimplePlan2Type(types.T_text)
+					input = &param
+				}
+				expr, err := appendCastBeforeExpr(ctx, input, makePlan2Type(&target))
+				if err != nil {
+					return false, err
+				}
+				args[i], argsType[i] = expr, target
+			}
+		}
+		return true, nil
+	}
+	if len(argsType) != 2 ||
 		!((argsType[0].Oid == types.T_datetime && argsType[1].Oid == types.T_timestamp) ||
-			(argsType[0].Oid == types.T_timestamp && argsType[1].Oid == types.T_datetime)) ||
-		isRuntimeConstExpr(args[0]) || isRuntimeConstExpr(args[1]) {
-		return nil
+			(argsType[0].Oid == types.T_timestamp && argsType[1].Oid == types.T_datetime)) {
+		return false, nil
 	}
 
 	datetimeIndex, timestampIndex := 0, 1
 	if argsType[0].Oid == types.T_timestamp {
 		datetimeIndex, timestampIndex = 1, 0
 	}
-	targetType := argsType[timestampIndex]
+	// Keep a DATETIME column visible for timezone-aware zonemap pruning.
+	if args[datetimeIndex].GetCol() != nil && isRuntimeConstExpr(args[timestampIndex]) {
+		return false, nil
+	}
+	// DATETIME-to-TIMESTAMP uses the full signed timestamp carrier without
+	// assignment range checks. Scale 6 preserves every microsecond.
+	targetType := types.T_timestamp.ToTypeWithScale(6)
+	targetType.Width = 6
 	casted, err := appendCastBeforeExpr(ctx, args[datetimeIndex], makePlan2Type(&targetType))
 	if err != nil {
-		return err
+		return false, err
 	}
 	args[datetimeIndex] = casted
 	argsType[datetimeIndex] = targetType
-	return nil
+	return true, nil
 }
 
 func invalidUTCFunctionFSPError(ctx context.Context, name string) error {

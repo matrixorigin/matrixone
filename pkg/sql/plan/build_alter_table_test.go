@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -40,6 +41,35 @@ func TestAlterTable1(t *testing.T) {
 		t.Fatalf("%+v", err)
 	}
 	outPutPlan(logicPlan, true, t)
+}
+
+func TestInvisibleColumnClausesAreRejected(t *testing.T) {
+	tests := []string{
+		`CREATE TABLE visibility_create_invisible (id INT, secret INT INVISIBLE);`,
+		`ALTER TABLE t1 ADD COLUMN secret INT INVISIBLE;`,
+		`ALTER TABLE t1 MODIFY COLUMN b INT INVISIBLE;`,
+		`ALTER TABLE t1 CHANGE COLUMN b b INT INVISIBLE;`,
+		`ALTER TABLE t1 ALTER COLUMN b SET INVISIBLE;`,
+	}
+
+	for _, sql := range tests {
+		t.Run(sql, func(t *testing.T) {
+			_, err := buildSingleStmt(NewMockOptimizer(false), t, sql)
+			require.ErrorContains(t, err, "not supported: invisible columns")
+		})
+	}
+}
+
+func TestExplicitVisibleColumnClausesRemainSupported(t *testing.T) {
+	for _, sql := range []string{
+		`CREATE TABLE visibility_create_visible (id INT VISIBLE);`,
+		`ALTER TABLE t1 ALTER COLUMN b SET VISIBLE;`,
+	} {
+		t.Run(sql, func(t *testing.T) {
+			_, err := buildSingleStmt(NewMockOptimizer(false), t, sql)
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestAlterTableAddColumns(t *testing.T) {
@@ -724,6 +754,66 @@ func TestAlterTableVarcharLengthBumped(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAlterTableInplaceColumnCollation(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddl = "CREATE TABLE t (c1 VARCHAR(10) COLLATE utf8mb4_bin, u VARCHAR(10) COLLATE utf8mb4_unicode_ci)"
+	built, err := buildSingleStmt(mock, t, ddl)
+	require.NoError(t, err)
+	table := built.GetDdl().GetCreateTable().GetTableDef()
+	table.Createsql = ddl
+	mock.ctxt.objects["t"] = &ObjectRef{SchemaName: "tpch", ObjName: "t"}
+	mock.ctxt.tables["t"] = table
+
+	for _, step := range []struct {
+		sql   string
+		scale int32
+		want  map[string]string
+		show  string
+	}{
+		{
+			sql:   "ALTER TABLE t RENAME COLUMN c1 TO c2, ALGORITHM=INPLACE",
+			scale: types.UTF8MB4BinColumnScale,
+			want:  map[string]string{"c2": "utf8mb4_bin", "u": "utf8mb4_unicode_ci"},
+			show:  "when 'c2' then 'utf8mb4_bin'",
+		},
+		{
+			sql:  "ALTER TABLE t MODIFY COLUMN c2 VARCHAR(10), ALGORITHM=INPLACE",
+			want: map[string]string{"u": "utf8mb4_unicode_ci"},
+			show: "when 'c2' then 'utf8_bin'",
+		},
+	} {
+		built, err := buildSingleStmt(mock, t, step.sql)
+		require.NoError(t, err)
+		alter := built.GetDdl().GetAlterTable()
+		require.Equal(t, plan.AlterTable_INPLACE, alter.AlgorithmType)
+		require.Empty(t, alter.CreateTmpTableSql)
+		table = alter.CopyTableDef
+		require.NotNil(t, table)
+		require.Nil(t, FindColumn(table.Cols, "c1"))
+		require.Equal(t, step.scale, FindColumn(table.Cols, "c2").Typ.Scale)
+		declared, _ := declaredColumnCollations(t.Context(), table)
+		require.Equal(t, step.want, declared)
+		require.Contains(t, showColumnCollationSQL(t.Context(), table), step.show)
+		require.Contains(t, table.Defs[0].GetProperties().GetProperties(),
+			&plan.Property{Key: catalog.SystemRelAttr_CreateSQL, Value: table.Createsql})
+		mock.ctxt.tables["t"] = table
+	}
+}
+
+func TestAlterTableInplaceModifyGeneratedColumnDependency(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddl = "CREATE TABLE t (c VARCHAR(10) COLLATE utf8mb4_unicode_ci, g VARCHAR(10) AS (c) STORED)"
+	built, err := buildSingleStmt(mock, t, ddl)
+	require.NoError(t, err)
+	table := built.GetDdl().GetCreateTable().GetTableDef()
+	table.Createsql = ddl
+	mock.ctxt.objects["t"] = &ObjectRef{SchemaName: "tpch", ObjName: "t"}
+	mock.ctxt.tables["t"] = table
+
+	_, err = buildSingleStmt(mock, t, "ALTER TABLE t MODIFY c VARCHAR(12), ALGORITHM=INPLACE")
+	require.ErrorContains(t, err, "Cannot modify column 'c': generated column 'g' depends on it")
 }
 
 func TestAlterTableAlgorithmValidation(t *testing.T) {

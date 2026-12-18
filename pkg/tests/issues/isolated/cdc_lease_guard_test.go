@@ -76,10 +76,10 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, secondDB.Close()) })
 	const taskID = "00000000-0000-0000-0000-000000000777"
-	result, err := first.RawService().(cnservice.Service).GetSQLExecutor().Exec(ctx, "insert into mo_catalog.mo_cdc_task(account_id,task_id,task_name,source_uri,sink_uri,tables,state,err_msg) values(0,'"+taskID+"','owned-cdc-probe','','','{}','restarting','')", executor.Options{}.WithAccountID(0))
+	result, err := first.RawService().(cnservice.Service).GetSQLExecutor().Exec(ctx, "insert into mo_catalog.mo_cdc_task(account_id,task_id,task_name,source_uri,sink_uri,tables,state,err_msg) values(0,'"+taskID+"','owned_cdc_probe','','','{}','restarting','')", executor.Options{}.WithAccountID(0))
 	require.NoError(t, err)
 	result.Close()
-	details := &task.Details{AccountID: 0, Account: "sys", Username: "dump", Details: &task.Details_CreateCdc{CreateCdc: &task.CreateCdcDetails{TaskId: taskID, TaskName: "owned-cdc-probe", Accounts: []*task.Account{{Id: 0}}}}}
+	details := &task.Details{AccountID: 0, Account: "sys", Username: "dump", Details: &task.Details_CreateCdc{CreateCdc: &task.CreateCdcDetails{TaskId: taskID, TaskName: "owned_cdc_probe", Accounts: []*task.Account{{Id: 0}}}}}
 	require.NoError(t, ts.CreateDaemonTask(ctx, task.TaskMetadata{ID: taskID, Executor: task.TaskCode_InitCdc}, details))
 	rows, err := ts.QueryDaemonTask(ctx, taskservice.WithTaskType(taskservice.EQ, task.TaskType_CreateCdc.String()))
 	require.NoError(t, err)
@@ -595,4 +595,35 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 		waitCatalog("restarting")
 		rows[0] = waitTask(task.TaskStatus_Running, second.ServiceID())
 	}
+
+	// A SQL control can replay its own transaction after a confirmed abort.
+	// Commit a competing heartbeat after DROP has staged both catalog writes.
+	waitVisible(task.TaskStatus_Running, sql.NullString{String: second.ServiceID(), Valid: true})
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, fault.AddFaultPoint(ctx, taskservice.CDCLeaseGuardBeforeCommitFault, ":::", "wait", 0, "", false))
+	defer fault.RemoveFaultPoint(context.Background(), taskservice.CDCLeaseGuardBeforeCommitFault)
+	done := make(chan error, 1)
+	go func() {
+		_, err := conn.ExecContext(ctx, "DROP CDC owned_cdc_probe")
+		done <- err
+	}()
+	require.Eventually(t, func() bool {
+		n, _, ok := fault.TriggerFault(controlWaiters)
+		return ok && n == 1
+	}, 20*time.Second, 50*time.Millisecond)
+	withOptimisticTakeover(func() { require.NoError(t, ts.HeartbeatDaemonTask(ctx, rows[0])) })
+	_, err = fault.RemoveFaultPoint(ctx, taskservice.CDCLeaseGuardBeforeCommitFault)
+	require.NoError(t, err)
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("DROP did not finish after releasing the commit barrier")
+	}
+	var remaining int
+	require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_cdc_task where account_id=0 and task_id=?", taskID).Scan(&remaining))
+	require.Zero(t, remaining)
+	waitVisible(task.TaskStatus_CancelRequested, sql.NullString{String: second.ServiceID(), Valid: true})
 }

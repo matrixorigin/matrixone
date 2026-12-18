@@ -15,6 +15,8 @@
 package v4_0_6
 
 import (
+	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
@@ -22,18 +24,23 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/mongodb"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 	"github.com/stretchr/testify/require"
 )
 
 func TestUpgradeEntries(t *testing.T) {
-	require.Len(t, tenantUpgEntries, 7)
-	require.Len(t, clusterUpgEntries, 1)
+	require.Len(t, tenantUpgEntries, 9)
+	require.Len(t, clusterUpgEntries, 2)
 	require.Equal(t, retireKafkaSinkDaemonTasks.UpgSql, clusterUpgEntries[0].UpgSql)
+	require.Equal(t, catalog.MO_BRANCH_ORIGIN, clusterUpgEntries[1].TableName)
+	require.Equal(t, versions.CREATE_NEW_TABLE, clusterUpgEntries[1].UpgType)
 	require.Equal(t, mongodb.TableConnections, tenantUpgEntries[0].TableName)
 	require.Equal(t, mongodb.TableMappings, tenantUpgEntries[1].TableName)
 	for _, entry := range tenantUpgEntries[:2] {
@@ -71,11 +78,23 @@ func TestUpgradeEntries(t *testing.T) {
 	require.Equal(t, sysview.InformationSchemaProcesslistWithIDDDL, processlist.UpgSql)
 	require.NotContains(t, sysview.InformationSchemaProcesslistDDL, "conn_id AS ID")
 
+	declaredCols := tenantUpgEntries[7]
+	require.Equal(t, sysview.InformationDBConst, declaredCols.Schema)
+	require.Equal(t, "COLUMNS", declaredCols.TableName)
+	require.Equal(t, versions.MODIFY_VIEW, declaredCols.UpgType)
+	require.Equal(t, sysview.InformationSchemaColumnsDeclaredMetadataDDL(), declaredCols.UpgSql)
+
+	subPartStats := tenantUpgEntries[8]
+	require.Equal(t, sysview.InformationDBConst, subPartStats.Schema)
+	require.Equal(t, "STATISTICS", subPartStats.TableName)
+	require.Equal(t, versions.MODIFY_VIEW, subPartStats.UpgType)
+	require.Equal(t, sysview.InformationSchemaStatisticsPrefixSubPartDDL, subPartStats.UpgSql)
+
 	meta := Handler.Metadata()
 	require.Equal(t, "4.0.6", meta.Version)
 	require.Equal(t, "4.0.5", meta.MinUpgradeVersion)
 	require.Equal(t, versions.Yes, meta.UpgradeTenant)
-	require.Equal(t, uint32(7), meta.VersionOffset)
+	require.Equal(t, uint32(10), meta.VersionOffset)
 }
 
 func TestUpgradeColumnCharsetViewIsIdempotent(t *testing.T) {
@@ -232,4 +251,132 @@ func TestRetireKafkaSinkDaemonTasks(t *testing.T) {
 	require.NoError(t, retireKafkaSinkDaemonTasks.Upgrade(txn, catalog.System_Account))
 	require.Equal(t, []string{checkSQL}, executed,
 		"an already-retired cluster must not execute the update again")
+}
+
+func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
+	views := map[string]string{
+		"columns":     sysview.InformationSchemaColumnsUTF8MB4DDL(),
+		"statistics":  sysview.InformationSchemaStatisticsDDL,
+		"processlist": sysview.InformationSchemaProcesslistWithIDDDL,
+	}
+	var executedDDL []string
+	txn := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+		switch {
+		case strings.Contains(sql, "tbl.relname = 'columns'"):
+			res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
+			res.NewBatch()
+			executor.AppendStringRows(res, 0, []string{views["columns"]})
+			return res.GetResult(), nil
+		case strings.Contains(sql, "tbl.relname = 'statistics'"):
+			res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
+			res.NewBatch()
+			executor.AppendStringRows(res, 0, []string{views["statistics"]})
+			return res.GetResult(), nil
+		case strings.Contains(sql, "tbl.relname = 'processlist'"):
+			res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
+			res.NewBatch()
+			executor.AppendStringRows(res, 0, []string{views["processlist"]})
+			return res.GetResult(), nil
+		case strings.HasPrefix(sql, "DROP VIEW IF EXISTS"):
+			executedDDL = append(executedDDL, sql)
+		case sql == sysview.InformationSchemaColumnsDeclaredMetadataDDL():
+			executedDDL = append(executedDDL, sql)
+			views["columns"] = sql
+		case sql == sysview.InformationSchemaStatisticsPrefixSubPartDDL:
+			executedDDL = append(executedDDL, sql)
+			views["statistics"] = sql
+		default:
+			t.Fatalf("unexpected upgrade SQL %s", sql)
+		}
+		return executor.Result{}, nil
+	}, nil)
+
+	viewEntries := tenantUpgEntries[4:]
+	// First run upgrades from offset 7 -> offset 8 (only COLUMNS and STATISTICS mutate).
+	for _, entry := range viewEntries {
+		require.NoError(t, entry.Upgrade(txn, 42))
+	}
+	require.Equal(t, sysview.InformationSchemaColumnsDeclaredMetadataDDL(), views["columns"])
+	require.Equal(t, sysview.InformationSchemaStatisticsPrefixSubPartDDL, views["statistics"])
+	require.Equal(t, []string{
+		"DROP VIEW IF EXISTS information_schema.COLUMNS;",
+		sysview.InformationSchemaColumnsDeclaredMetadataDDL(),
+		"DROP VIEW IF EXISTS information_schema.STATISTICS;",
+		sysview.InformationSchemaStatisticsPrefixSubPartDDL,
+	}, executedDDL)
+
+	// Second full replay is a complete no-op (no historical downgrade or re-creation).
+	executedDDL = nil
+	for _, entry := range viewEntries {
+		require.NoError(t, entry.Upgrade(txn, 42))
+	}
+	require.Empty(t, executedDDL)
+}
+
+type generatedDecimalExec struct {
+	executor.TxnExecutor
+	exec func(string, executor.StatementOption) (executor.Result, error)
+}
+
+func (txn generatedDecimalExec) Exec(sql string, opts executor.StatementOption) (executor.Result, error) {
+	return txn.exec(sql, opts)
+}
+
+func TestReconcileGeneratedDecimals(t *testing.T) {
+	data, err := os.ReadFile("../../../sql/plan/testdata/legacy_decimal_catalog_bf93e48cd3.json")
+	require.NoError(t, err)
+	var fixtures map[string][]byte
+	require.NoError(t, json.Unmarshal(data, &fixtures))
+	var stored pbplan.TableDef
+	require.NoError(t, stored.Unmarshal(fixtures["old_greatest"]))
+	generated := stored.Cols[3].GeneratedCol
+	// This display spelling is ambiguous and cannot be used as executable SQL.
+	generated.OriginString = "greatest(a-z,key)"
+	raw, err := generated.Marshal()
+	require.NoError(t, err)
+	generated.IsStored = false
+	virtual, err := generated.Marshal()
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		// This mock covers catalog selection and hand-off. COPY's runtime
+		// decides whether the table ID and indexed keys need to change.
+		{name: "repair delegated"},
+		{name: "assignment range error", err: moerr.NewInvalidInput(t.Context(), "generated assignment overflows")},
+		{name: "duplicate key", err: moerr.NewDuplicateEntry(t.Context(), "184467440737095516.00", "uk_g")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			op, closeTxn := client.NewTestTxnOperator(t.Context())
+			t.Cleanup(closeTxn)
+			txn := generatedDecimalExec{TxnExecutor: executor.NewMemTxnExecutor(nil, op)}
+			calls := 0
+			txn.exec = func(sql string, opts executor.StatementOption) (executor.Result, error) {
+				calls++
+				require.True(t, opts.HasAccountID())
+				require.Equal(t, uint32(42), opts.AccountID())
+				if calls == 1 {
+					require.Contains(t, sql, "c.account_id = 42")
+					result := executor.NewMemResult([]types.Type{
+						types.T_varchar.ToType(), types.T_varchar.ToType(),
+						types.T_varchar.ToType(), types.T_varchar.ToType(),
+					}, mpool.MustNewZero())
+					result.NewBatchWithRowCount(2)
+					require.NoError(t, executor.AppendStringRows(result, 0, []string{"Shop", "Shop"}))
+					require.NoError(t, executor.AppendStringRows(result, 1, []string{"Orders", "Orders"}))
+					require.NoError(t, executor.AppendStringRows(result, 2, []string{"a-z", "key"}))
+					require.NoError(t, executor.AppendStringRows(result, 3, []string{string(raw), string(virtual)}))
+					return result.GetResult(), nil
+				}
+				require.Equal(t, "ALTER TABLE `Shop`.`Orders` ALGORITHM=COPY", sql)
+				require.Equal(t, []string{"a-z", "key"}, opts.GeneratedDecimalReconcile())
+				require.NotNil(t, opts.LowerCaseTableNames())
+				require.Zero(t, *opts.LowerCaseTableNames())
+				return executor.Result{}, tc.err
+			}
+			require.ErrorIs(t, reconcileGeneratedDecimals(t.Context(), txn, 42), tc.err)
+			require.Equal(t, 2, calls)
+		})
+	}
 }

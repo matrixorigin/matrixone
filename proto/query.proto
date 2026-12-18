@@ -111,6 +111,8 @@ enum CmdMethod {
   CountCachedObjectFiles = 47;
   // Old destinations must reject this command before replaying session SQL.
   MigrateConnToSnapshot = 49;
+  // RefreshSessionAuth reauthenticates a cached backend against the current catalog.
+  RefreshSessionAuth = 40;
 }
 
 // QueryRequest is the common query request. It contains the query
@@ -254,6 +256,7 @@ message Request {
   ISCPDrainConsumerRequest ISCPDrainConsumerRequest = 39;
   IcebergCacheInvalidateRequest IcebergCacheInvalidateRequest = 40 [ (gogoproto.nullable) = false ];
   MongoDBClientRetireRequest MongoDBClientRetireRequest = 41 [ (gogoproto.nullable) = false ];
+  RefreshSessionAuthRequest RefreshSessionAuthRequest = 42;
   CountCachedObjectFilesRequest CountCachedObjectFilesRequest = 49;
 }
 
@@ -323,6 +326,7 @@ message Response {
   ISCPDrainConsumerResponse ISCPDrainConsumerResponse = 40;
   IcebergCacheInvalidateResponse IcebergCacheInvalidateResponse = 41 [ (gogoproto.nullable) = false ];
   MongoDBClientRetireResponse MongoDBClientRetireResponse = 42 [ (gogoproto.nullable) = false ];
+  RefreshSessionAuthResponse RefreshSessionAuthResponse = 43;
   CountCachedObjectFilesResponse CountCachedObjectFilesResponse = 50;
 }
 
@@ -780,4 +784,31 @@ message CountCachedObjectFilesRequest {
 
 message CountCachedObjectFilesResponse {
   uint32 Hits = 1;
+}
+
+// RefreshSessionAuthRequest revalidates the client credentials and requested
+// database against the current catalog before a cached backend is reused.
+message RefreshSessionAuthRequest {
+  uint32 ConnID = 1;
+  string UserInput = 2;
+  string Database = 3;
+  bytes AuthResponse = 4;
+  bytes Salt = 5;
+  string ClientAddress = 6;
+  bool Interactive = 7;
+}
+
+// RefreshSessionAuthResponse reports whether the cached backend may be reused
+// for the new login.
+message RefreshSessionAuthResponse {
+  bool Success = 1;
+  bytes AuthString = 2;
+  // AuthenticationFailed means the request reached the canonical catalog
+  // authentication boundary and the client credentials were rejected. It is
+  // distinct from transport, protocol-version, and routine-lifecycle errors,
+  // which may be retried against another cached backend.
+  bool AuthenticationFailed = 3;
+  // RequestRejected means the login request hit a deterministic request-level
+  // validation failure, such as an unknown or inaccessible database.
+  bool RequestRejected = 4;
 }

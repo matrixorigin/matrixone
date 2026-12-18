@@ -184,6 +184,18 @@ func GetFunctionByName(ctx context.Context, name string, args []types.Type) (r F
 	}
 
 	check := f.checkFn(f.Overloads, args)
+	if r.fid == MINUS && signedUnsignedSubtraction(ctx, args) {
+		check = newCheckResultWithCast(3, integerDomainOperands(args))
+	}
+	if isTemporalComparisonFunction(r.fid) {
+		inputs := args
+		if check.status == succeedWithCast {
+			inputs = check.finalType
+		}
+		if temporalComparisonTypes(inputs) {
+			check.idx = TemporalComparisonOverload
+		}
+	}
 	switch check.status {
 	case succeedMatched:
 		r.overloadId = int32(check.idx)
@@ -312,6 +324,9 @@ func DeduceNotNullable(overloadID int64, args []*plan.Expr) bool {
 	case DIV, INTEGER_DIV, MOD:
 		// A zero divisor produces NULL even when both operands are NOT NULL.
 		// STRICT describes NULL-input propagation, not a non-NULL output proof.
+		return false
+	case CONVERT_TZ:
+		// Invalid offsets and zero datetimes produce NULL for non-NULL inputs.
 		return false
 	case CASE:
 		if caseHasTemporalPromotion(args) {

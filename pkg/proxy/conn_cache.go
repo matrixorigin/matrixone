@@ -36,6 +36,7 @@ const (
 	defaultMaxNumTotal       = 1024
 	defaultMaxNumPerTenant   = 128
 	defaultConnTimeout       = time.Hour * 12
+	defaultCacheResetTimeout = 3 * time.Second
 	cacheMaintenanceInterval = time.Minute
 	minColdReturnHistory     = 64
 	// At balanced capacity, remember a cold return through five maintenance
@@ -48,45 +49,38 @@ const (
 	setConnectionIDSQL = "/* cloud_nonuser */ SET CONNECTION ID TO %d"
 )
 
-// Authenticator is used to check if the connection is ok to use,
-// which is mainly password-check for now.
-type Authenticator interface {
-	// Authenticate does the authentication.
-	Authenticate(salt, authResp []byte) bool
+// cacheIdentity is the login principal and client address that authenticated a
+// cached backend. Tenant/labels still determine the shared capacity bucket.
+type cacheIdentity struct {
+	tenant   Tenant
+	username string
+	role     string
+	originIP string
 }
 
-type authenticatorConstructor func([]byte) Authenticator
-
-// pwdAuthenticator implements the Authenticator with password checking.
-type pwdAuthenticator struct {
-	authString []byte
-}
-
-func newPwdAuthenticator(authString []byte) Authenticator {
-	return &pwdAuthenticator{
-		authString: authString,
+func cacheIdentityFromClient(client clientInfo) (cacheIdentity, bool) {
+	origin := client.originKey()
+	if origin == "" {
+		return cacheIdentity{}, false
 	}
+	return cacheIdentity{
+		tenant:   client.Tenant,
+		username: client.username,
+		role:     client.role,
+		originIP: origin,
+	}, true
 }
 
-// Authenticate implements the Authenticator interface.
-func (a *pwdAuthenticator) Authenticate(salt, authResp []byte) bool {
-	return frontend.CheckPassword(a.authString, salt, authResp)
-}
-
-// serverConnAuth wraps the ServerConn and Authenticator.
+// serverConnAuth owns a cached backend until checkout or retirement.
 type serverConnAuth struct {
 	ServerConn
-	Authenticator
 	closeOnce sync.Once
 	queuedAt  uint64
 }
 
-// newServerConnAuth creates a new server connection entry with authenticator.
-func newServerConnAuth(sc ServerConn, auth Authenticator) *serverConnAuth {
-	return &serverConnAuth{
-		ServerConn:    sc,
-		Authenticator: auth,
-	}
+// newServerConnAuth creates a new server connection entry.
+func newServerConnAuth(sc ServerConn) *serverConnAuth {
+	return &serverConnAuth{ServerConn: sc}
 }
 
 func (s *serverConnAuth) close() error {
@@ -128,14 +122,16 @@ func (s *cacheStore) pop(profile cacheProfile) *serverConnAuth {
 	return sc
 }
 
+// checkout preserves FIFO across negotiated and unprofiled connections while
+// considering only queues belonging to the incoming login identity.
 func (s *cacheStore) checkout(profile cacheProfile) *serverConnAuth {
 	if s == nil {
 		return nil
 	}
-	queue, unprofiled := s.queues[profile], s.queues[cacheProfile{}]
-	// Preserve FIFO for ServerConn implementations without a negotiated profile.
-	if len(unprofiled) > 0 && (len(queue) == 0 || unprofiled[0].queuedAt < queue[0].queuedAt) {
-		return s.pop(cacheProfile{})
+	unprofiled := cacheProfile{identity: profile.identity}
+	queue, fallback := s.queues[profile], s.queues[unprofiled]
+	if len(fallback) > 0 && (len(queue) == 0 || fallback[0].queuedAt < queue[0].queuedAt) {
+		return s.pop(unprofiled)
 	}
 	if len(queue) > 0 {
 		return s.pop(profile)
@@ -166,8 +162,11 @@ func (d *cacheDonor) consider(key cacheKey, store *cacheStore, incoming int, sin
 	}
 }
 
-func (d *cacheDonor) considerOldest(key cacheKey, store *cacheStore) {
+func (d *cacheDonor) considerOldest(key cacheKey, store *cacheStore, demand cacheDemandKey) {
 	for profile, queue := range store.queues {
+		if key == demand.key && profile == demand.profile {
+			continue
+		}
 		if d.queue == nil || queue[0].queuedAt < d.queue[0].queuedAt {
 			*d = cacheDonor{key: key, profile: profile, queue: queue}
 		}
@@ -190,20 +189,17 @@ type coldReturn struct {
 
 // ConnCache is the interface which managed the server connections.
 type ConnCache interface {
-	// Push pushes a server connection by the key to the cache.
+	// Push resets and caches a server connection for the authenticated login.
 	// Returns if the connection is pushed into the cache.
-	Push(cacheKey, ServerConn) bool
-	// Pop pops a server connection from the cache.
-	Pop(cacheKey, uint32, []byte, []byte, clientInfo) ServerConn
+	Push(ctx context.Context, key cacheKey, sc ServerConn, silentPending bool, client clientInfo) bool
+	// Pop returns a cached connection whose identity matches client after
+	// revalidating authentication against the current catalog.
+	Pop(context.Context, cacheKey, uint32, []byte, []byte, clientInfo) ServerConn
 	// Count returns the total number of cached connections. It is
 	// mainly for testing.
 	Count() int
 	// Close closes connection cache instance.
 	Close() error
-}
-
-type contextConnCache interface {
-	PopContext(context.Context, cacheKey, uint32, []byte, []byte, clientInfo) ServerConn
 }
 
 // the main cache struct.
@@ -232,7 +228,7 @@ type connCache struct {
 	retiringWG sync.WaitGroup
 	closeDone  chan struct{}
 	// resetSessionFunc is the function used to reset session.
-	resetSessionFunc func(ServerConn) ([]byte, error)
+	resetSessionFunc func(context.Context, ServerConn) error
 	// connTimeout is the timeout for all connections in cache.
 	connTimeout time.Duration
 	// moCluster is the cluster service instance.
@@ -240,8 +236,9 @@ type connCache struct {
 	// queryClient is the client which could send RPC request to
 	// query service in cn node.
 	queryClient client.QueryClient
-	// authConstructor constructs the authenticator.
-	authConstructor authenticatorConstructor
+	// refreshSessionAuthFunc is a test seam for the production catalog auth
+	// freshness check. Production uses the CN RPC path.
+	refreshSessionAuthFunc func(context.Context, ServerConn, clientInfo, []byte, []byte) error
 	// canReuseCN decides whether a cached connection to the CN may be reused
 	// for a fresh client login. If it returns false, the cached connection is
 	// discarded before any SET CONNECTION ID or auth work is attempted.
@@ -258,15 +255,18 @@ func withConnTimeout(t time.Duration) connCacheOption {
 	}
 }
 
-// withAuthConstructor is the option to set authentication constructor of connCache.
-func withAuthConstructor(ac authenticatorConstructor) connCacheOption {
+// withRefreshSessionAuthFunc exercises the authentication freshness boundary
+// in focused cache tests without requiring a full CN query service.
+func withRefreshSessionAuthFunc(
+	f func(context.Context, ServerConn, clientInfo, []byte, []byte) error,
+) connCacheOption {
 	return func(c *connCache) {
-		c.authConstructor = ac
+		c.refreshSessionAuthFunc = f
 	}
 }
 
 // withResetSessionFunc is the option to set resetSessionFunc of connCache.
-func withResetSessionFunc(f func(ServerConn) ([]byte, error)) connCacheOption {
+func withResetSessionFunc(f func(context.Context, ServerConn) error) connCacheOption {
 	return func(c *connCache) {
 		c.resetSessionFunc = f
 	}
@@ -314,7 +314,6 @@ func newConnCache(
 		maxNumPerTenant: defaultMaxNumPerTenant,
 		connTimeout:     defaultConnTimeout,
 		moCluster:       mc,
-		authConstructor: newPwdAuthenticator,
 		closeDone:       make(chan struct{}),
 	}
 	// Set the default resetSession function.
@@ -328,17 +327,15 @@ func newConnCache(
 	return cc
 }
 
-func (c *connCache) resetSession(sc ServerConn) ([]byte, error) {
+func (c *connCache) resetSession(ctx context.Context, sc ServerConn) error {
 	// Clear the session in frontend.
 	req := c.queryClient.NewRequest(query.CmdMethod_ResetSession)
 	req.ResetSessionRequest = &query.ResetSessionRequest{
 		ConnID: sc.ConnID(),
 	}
-	ctx, cancel := context.WithTimeoutCause(c.ctx, time.Second*3, moerr.CauseResetSession)
-	defer cancel()
 	addr := getQueryAddress(c.moCluster, sc.RawConn().RemoteAddr().String())
 	if addr == "" {
-		return nil, moerr.NewInternalErrorf(ctx,
+		return moerr.NewInternalErrorf(ctx,
 			"failed to get query service address, conn ID: %d", sc.ConnID())
 	}
 	resp, err := c.queryClient.SendMessage(ctx, addr, req)
@@ -346,16 +343,70 @@ func (c *connCache) resetSession(sc ServerConn) ([]byte, error) {
 		err = moerr.AttachCause(ctx, err)
 		c.logger.Error("failed to send clear session request",
 			zap.Uint32("conn ID", sc.ConnID()), zap.Error(err))
-		return nil, err
+		return err
 	}
 	if resp != nil {
 		defer c.queryClient.Release(resp)
 	}
 	if resp == nil || resp.ResetSessionResponse == nil || !resp.ResetSessionResponse.Success {
-		return nil, moerr.NewInternalErrorf(ctx,
+		return moerr.NewInternalErrorf(ctx,
 			"failed to clear session, conn ID: %d", sc.ConnID())
 	}
-	return resp.ResetSessionResponse.AuthString, nil
+	return nil
+}
+
+// Either rejection is final for this login. Backend failures, in contrast,
+// allow Pop to try another candidate.
+var errCacheLoginRejected = moerr.NewInvalidInputNoCtx("cached login rejected")
+
+// refreshSessionAuth revalidates a cached backend against the current CN
+// catalog. A failed refresh makes this generation unusable and lets the caller
+// establish a fresh authenticated backend.
+func (c *connCache) refreshSessionAuth(
+	ctx context.Context,
+	sc ServerConn,
+	client clientInfo,
+	salt, authResp []byte,
+) error {
+	if c.refreshSessionAuthFunc != nil {
+		return c.refreshSessionAuthFunc(ctx, sc, client, salt, authResp)
+	}
+	if c.queryClient == nil {
+		return moerr.NewInternalError(ctx, "cached session authentication is unavailable")
+	}
+	addr := getQueryAddress(c.moCluster, sc.RawConn().RemoteAddr().String())
+	if addr == "" {
+		return moerr.NewInternalErrorf(ctx,
+			"failed to get query service address for cached auth, conn ID: %d", sc.ConnID())
+	}
+	req := c.queryClient.NewRequest(query.CmdMethod_RefreshSessionAuth)
+	req.RefreshSessionAuthRequest = &query.RefreshSessionAuthRequest{
+		ConnID:        sc.ConnID(),
+		UserInput:     client.authUserInput(),
+		Database:      client.database,
+		AuthResponse:  append([]byte(nil), authResp...),
+		Salt:          append([]byte(nil), salt...),
+		ClientAddress: client.clientAddress(),
+		Interactive:   client.capability&frontend.CLIENT_INTERACTIVE != 0,
+	}
+	resp, err := c.queryClient.SendMessage(ctx, addr, req)
+	if resp != nil {
+		defer c.queryClient.Release(resp)
+	}
+	if resp != nil && resp.RefreshSessionAuthResponse != nil {
+		result := resp.RefreshSessionAuthResponse
+		if result.AuthenticationFailed || result.RequestRejected {
+			return errCacheLoginRejected
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if resp == nil || resp.RefreshSessionAuthResponse == nil || !resp.RefreshSessionAuthResponse.Success {
+		return moerr.NewInternalErrorf(ctx,
+			"cached session authentication failed, conn ID: %d", sc.ConnID())
+	}
+	return nil
 }
 
 func (c *connCache) canPushLocked(sc ServerConn) bool {
@@ -406,20 +457,21 @@ func (c *connCache) turnoverDonorLocked(demand cacheDemandKey) cacheDonor {
 		return donor
 	}
 	store := c.mu.cache[demand.key]
-	if store != nil && len(store.queues[demand.profile]) != 0 {
-		return donor
-	}
 	if _, seen := c.mu.coldReturns[demand]; !seen {
 		c.rememberColdReturnLocked(demand)
 		return donor
 	}
 	if store.count() >= c.maxNumPerTenant {
-		donor.considerOldest(demand.key, store)
+		// Prefer evicting another identity so sustained demand from an
+		// identity that already has slots can replace an idle peer. Replacing
+		// our own queue head would only reset and churn a FIFO entry.
+		donor.considerOldest(demand.key, store, demand)
 		return donor
 	}
-	// At the global limit, even another profile in this bucket can donate.
+	// At the global limit, another profile or bucket can donate, but this
+	// profile's own entries are not useful victims.
 	for key, store := range c.mu.cache {
-		donor.considerOldest(key, store)
+		donor.considerOldest(key, store, demand)
 	}
 	return donor
 }
@@ -535,26 +587,41 @@ func (c *connCache) unusable(sc *serverConnAuth) bool {
 	return time.Since(sc.CreateTime()) >= c.connTimeout || serverConnCacheClosed(sc.ServerConn)
 }
 
-// Push implements the ConnCache interface.
-func (c *connCache) Push(key cacheKey, sc ServerConn) bool {
+// Push resets and caches a backend for the authenticated login.
+func (c *connCache) Push(
+	ctx context.Context, key cacheKey, sc ServerConn, silentPending bool, client clientInfo,
+) bool {
+	identity, ok := cacheIdentityFromClient(client)
+	if !ok {
+		return false
+	}
 	profile := serverConnCacheProfile(sc)
+	profile.identity = identity
 	if !c.admit(key, profile, sc, nil) {
 		return false
 	}
 
-	var authString []byte
+	// ResetSession uses a separate RPC and can overtake a silent command.
+	// Order it on the original stream and share one return budget with the RPC.
+	ctx, cancel := context.WithTimeoutCause(ctx, defaultCacheResetTimeout, moerr.CauseResetSession)
+	defer cancel()
+	if silentPending {
+		ok, err := execStmtWithContext(ctx, sc, internalStmt{cmdType: MySQLCmd(frontend.COM_PING)}, nil)
+		if err != nil || !ok || clearServerConnReadDeadline(sc) != nil {
+			return false
+		}
+	}
+	if operationContextCause(ctx) != nil {
+		return false
+	}
 	if c.resetSessionFunc != nil {
-		var err error
-		if authString, err = c.resetSessionFunc(sc); err != nil {
+		if err := c.resetSessionFunc(ctx, sc); err != nil || operationContextCause(ctx) != nil {
 			return false
 		}
 	}
 
-	var auth Authenticator
-	if c.authConstructor != nil {
-		auth = c.authConstructor(authString)
-	}
-	return c.admit(key, profile, sc, newServerConnAuth(sc, auth))
+	entry := newServerConnAuth(sc)
+	return c.admit(key, profile, sc, entry)
 }
 
 // closeCachedConnection terminates a connection without protocol I/O. The
@@ -696,16 +763,16 @@ func (c *connCache) unavailableCN(ctx context.Context, cn *CNServer) bool {
 	return err == nil && !working
 }
 
-// Pop implements the ConnCache interface.
-func (c *connCache) Pop(
-	key cacheKey, connID uint32, salt []byte, authResp []byte, client clientInfo,
-) ServerConn {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTransferTimeout)
-	defer cancel()
-	return c.PopContext(ctx, key, connID, salt, authResp, client)
+// eligibleForLogin checks the latest local routing snapshot outside the cache lock.
+// Check before sending login data and again after the blocking refresh and checkout.
+func (c *connCache) eligibleForLogin(sc *serverConnAuth, client clientInfo) bool {
+	return (c.canReuseCN == nil || c.canReuseCN(sc.GetCNServer(), client)) && !c.unusable(sc)
 }
 
-func (c *connCache) PopContext(
+// Pop returns a cached connection for client after revalidating the login
+// against the current CN catalog. Failure closes the unusable candidate and
+// falls through to a normal login.
+func (c *connCache) Pop(
 	ctx context.Context,
 	key cacheKey,
 	connID uint32,
@@ -716,10 +783,11 @@ func (c *connCache) PopContext(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	profile := cacheProfile{shape: cacheProtocolShape(client.capability), negotiated: true}
-	if operationContextCause(ctx) != nil {
+	identity, ok := cacheIdentityFromClient(client)
+	if !ok {
 		return nil
 	}
+	profile := cacheProfile{shape: cacheProtocolShape(client.capability), negotiated: true, identity: identity}
 	for {
 		if operationContextCause(ctx) != nil {
 			return nil
@@ -743,23 +811,20 @@ func (c *connCache) PopContext(
 			continue
 		}
 
-		// Recheck current routing eligibility before issuing SET CONNECTION ID.
-		if c.canReuseCN != nil && !c.canReuseCN(sc.GetCNServer(), client) {
-			cnUUID := ""
-			if cn := sc.GetCNServer(); cn != nil {
-				cnUUID = cn.uuid
-			}
-			c.logger.Warn("skip cached connection on ineligible cn",
-				zap.Uint32("conn ID", sc.ConnID()),
-				zap.String("cn", cnUUID),
-			)
+		if !c.eligibleForLogin(sc, client) {
 			c.closeCachedConnection(sc)
 			continue
 		}
-
-		// The entry could have expired while waiting for its origin to release it.
-		if time.Since(sc.CreateTime()) >= c.connTimeout {
+		// Reauthenticate against the current catalog before mutating the
+		// connection ID or handing the backend to the new client.
+		if err := c.refreshSessionAuth(ctx, sc.ServerConn, client, salt, authResp); err != nil {
 			c.closeCachedConnection(sc)
+			if err == errCacheLoginRejected {
+				// The credentials or request were rejected against the current
+				// catalog. Trying another cached backend cannot succeed and would
+				// amplify catalog load while draining the tenant's cache.
+				return nil
+			}
 			continue
 		}
 		payload, err := checkoutCachedConnection(ctx, sc.ServerConn, connID)
@@ -795,36 +860,21 @@ func (c *connCache) PopContext(
 			continue
 		}
 
-		// Before use the connection, we have to check the authentication.
-		if sc.Authenticator != nil && !sc.Authenticate(salt, authResp) {
-			c.logger.Error("authenticate failed",
-				zap.String("hash key", string(key)),
-				zap.Uint32("conn ID", connID),
-			)
-			// Preserve the existing behavior of keeping the connection reusable
-			// after an authentication mismatch. A concurrent Push may have filled
-			// the freed tenant slot; in that case discard this connection instead
-			// of exceeding the configured bound.
-			c.mu.Lock()
-			if c.mu.closed {
-				c.mu.Unlock()
-				return nil
-			}
-			if c.mu.cache[key].count() < c.maxNumPerTenant {
-				c.enqueueLocked(key, serverConnCacheProfile(sc.ServerConn), sc)
-				c.mu.Unlock()
-				return nil
-			}
-			c.mu.Unlock()
+		if !c.eligibleForLogin(sc, client) {
 			c.closeCachedConnection(sc)
-			return nil
+			continue
 		}
 
-		// Transfer ownership to the caller. If Close linearized first, it
-		// already owns and closes this in-flight connection, so do not return it.
+		// Close owns all in-flight backends once the cache is closed.
+		// Otherwise cancellation can still win during the final deadline clear.
 		c.mu.Lock()
 		if c.mu.closed {
 			c.mu.Unlock()
+			return nil
+		}
+		if operationContextCause(ctx) != nil {
+			c.mu.Unlock()
+			c.closeCachedConnection(sc)
 			return nil
 		}
 		delete(c.mu.allConns, sc.ServerConn)

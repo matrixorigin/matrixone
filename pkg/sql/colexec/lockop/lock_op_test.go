@@ -18,15 +18,18 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"testing"
 	"time"
 
 	"github.com/golang/mock/gomock"
 	"github.com/lni/goutils/leaktest"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -305,6 +308,132 @@ func TestHasNewVersionInRange(t *testing.T) {
 	changed, err = hasNewVersionInRange(proc, nil, analyzer, 3, eng, bat, 0, -1, timestamp.Timestamp{}, timestamp.Timestamp{}, nil)
 	require.NoError(t, err)
 	require.True(t, changed)
+}
+
+func TestQueryPublicationPublisherSnapshotAfterPointLock(t *testing.T) {
+	const account uint32 = 42
+	const tableID = uint64(73)
+	const serviceID = "query-publication-publisher-lock"
+	snapshot := timestamp.Timestamp{PhysicalTime: 10, LogicalTime: 2}
+	locked := snapshot.Next()
+	applied := timestamp.Timestamp{PhysicalTime: 20}
+	pkType := types.T_int32.ToType()
+	runtime.RunTest(serviceID, func(runtime.Runtime) {
+		for _, tc := range []struct {
+			name         string
+			result       lock.Result
+			unmarked     bool
+			badKey       bool
+			twoKeys      bool
+			missingBatch bool
+			wait         bool
+			applied      timestamp.Timestamp
+			inspect      bool
+			changed      bool
+			missingTable bool
+			wantError    uint16
+		}{
+			{name: "new lock detects post-snapshot registration", result: lock.Result{Timestamp: locked, NewLockAdd: true}, wait: true, applied: applied, inspect: true, changed: true, wantError: moerr.ErrTxnWWConflict},
+			{name: "reentrant lock checks the key", result: lock.Result{Timestamp: locked}, wait: true, applied: applied, inspect: true, changed: true, wantError: moerr.ErrTxnWWConflict},
+			{name: "waited registration changed the key", result: lock.Result{Timestamp: locked, HasConflict: true, HasPrevCommit: true}, wait: true, applied: applied, inspect: true, changed: true, wantError: moerr.ErrTxnWWConflict},
+			{name: "unrelated account changed", result: lock.Result{Timestamp: locked, NewLockAdd: true}, wait: true, applied: applied, inspect: true},
+			{name: "waited shared lock holder committed without changing key", result: lock.Result{Timestamp: locked, HasConflict: true, HasPrevCommit: true}, wait: true, applied: applied, inspect: true},
+			{name: "waiter with no reported commit still checks", result: lock.Result{Timestamp: locked, HasConflict: true}, wait: true, applied: applied, inspect: true, changed: true, wantError: moerr.ErrTxnWWConflict},
+			{name: "snapshot already includes watermark", result: lock.Result{Timestamp: snapshot, NewLockAdd: true}},
+			{name: "missing lock watermark", result: lock.Result{NewLockAdd: true}, wantError: moerr.ErrTxnWWConflict},
+			{name: "missing applied frontier", result: lock.Result{Timestamp: locked, NewLockAdd: true}, wait: true, wantError: moerr.ErrTxnWWConflict},
+			{name: "applied frontier below lock watermark", result: lock.Result{Timestamp: locked, NewLockAdd: true}, wait: true, applied: locked, wantError: moerr.ErrTxnWWConflict},
+			{name: "missing account relation", result: lock.Result{Timestamp: locked, NewLockAdd: true}, wait: true, applied: applied, inspect: true, missingTable: true, wantError: moerr.ErrInternal},
+			{name: "invalid key", badKey: true, wantError: moerr.ErrInternal},
+			{name: "duplicate rows cannot enter exact lock batching", twoKeys: true, wantError: moerr.ErrInternal},
+			{name: "missing batch", missingBatch: true, wantError: moerr.ErrInternal},
+			{name: "ordinary SI locking read still returns conflict", result: lock.Result{Timestamp: locked, HasConflict: true, HasPrevCommit: true}, unmarked: true, wantError: moerr.ErrTxnWWConflict},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				lockSvc := mock_lock.NewMockLockService(ctrl)
+				txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+				txnClient := mock_frontend.NewMockTxnClient(ctrl)
+				eng := mock_frontend.NewMockEngine(ctrl)
+				rel := mock_frontend.NewMockRelation(ctrl)
+				mp := mpool.MustNewZero()
+				ctx := defines.WithExactCatalogRows(t.Context())
+				if !tc.unmarked {
+					ctx = defines.WithQueryPublicationSourcePublisher(ctx, account)
+				}
+				lockSvc.EXPECT().GetConfig().Return(lockservice.Config{ServiceID: serviceID, MaxLockRowCount: 1024}).AnyTimes()
+				proc := process.NewTopProcess(ctx, mp, txnClient, txnOp, nil, lockSvc, nil, nil, nil, nil, nil)
+				key := int32(account)
+				if tc.badKey {
+					key++
+				}
+				var bat *batch.Batch
+				if !tc.missingBatch {
+					bat = batch.NewWithSize(1)
+					keys := []int32{key}
+					if tc.twoKeys {
+						keys = append(keys, key)
+					}
+					bat.Vecs[0] = testutil.MakeInt32Vector(keys, nil, mp)
+					bat.SetRowCount(len(keys))
+					defer bat.Clean(mp)
+				}
+
+				txnID := []byte("ddl")
+				txnOp.EXPECT().Txn().Return(txnpb.TxnMeta{
+					ID: txnID, Mode: txnpb.TxnMode_Pessimistic, Isolation: txnpb.TxnIsolation_SI,
+					SnapshotTS: snapshot, LockService: serviceID,
+				}).AnyTimes()
+				packer := types.NewPacker()
+				defer packer.Close()
+				packer.EncodeInt32(key)
+				rows := [][]byte{bytes.Clone(packer.Bytes())}
+				options := lock.LockOptions{
+					Mode: lock.LockMode_Shared, Granularity: lock.Granularity_Row, SnapShotTs: snapshot,
+				}.WithExactRows()
+				var addLock *gomock.Call
+				if !tc.badKey && !tc.missingBatch && !tc.twoKeys {
+					txnOp.EXPECT().NextSequence().Return(uint64(1))
+					txnOp.EXPECT().CreateTS().Return(snapshot)
+					txnOp.EXPECT().TxnOptions().Return(txnpb.TxnOptions{}).AnyTimes()
+					lockSvc.EXPECT().GetServiceID().Return(serviceID)
+					txnOp.EXPECT().AddWaitLock(tableID, rows, options).Return(uint64(1))
+					txnOp.EXPECT().RemoveWaitLock(uint64(1))
+					acquire := lockSvc.EXPECT().Lock(gomock.Any(), tableID, rows, txnID, options).Return(tc.result, nil)
+					addLock = txnOp.EXPECT().AddLockTable(tc.result.LockedOn).Return(nil).After(acquire)
+				}
+				if tc.wait {
+					wait := txnClient.EXPECT().WaitLogTailAppliedAt(gomock.Any(), locked).Return(tc.applied, nil).After(addLock)
+					if tc.inspect {
+						lookup := eng.EXPECT().GetRelationById(gomock.Any(), txnOp, tableID).After(wait)
+						if tc.missingTable {
+							lookup.Return("", "", nil, nil)
+						} else {
+							lookup.Return(catalog.MO_CATALOG, catalog.MOAccountTable, rel, nil)
+							start := types.TimestampToTS(snapshot.Next())
+							end := types.TimestampToTS(locked)
+							rel.EXPECT().PrimaryKeysMayBeModified(gomock.Any(), start, end, bat, int32(0), int32(-1)).
+								Return(tc.changed, nil).After(lookup)
+						}
+					}
+				}
+
+				opts := DefaultLockOptions(packer).WithLockMode(lock.LockMode_Shared)
+				opts.requireExactRows = true
+				opts.maxCountPerLock = 1
+				acquired, defChanged, refresh, err := doLock(ctx, eng, process.NewTempAnalyzer(), nil, tableID, proc, bat, 0, pkType, -1, opts)
+				if tc.wantError == 0 {
+					require.NoError(t, err)
+					require.True(t, acquired)
+				} else {
+					require.True(t, moerr.IsMoErrCode(err, tc.wantError), "%v", err)
+					require.False(t, acquired)
+				}
+				require.False(t, defChanged)
+				require.True(t, refresh.IsEmpty())
+			})
+		}
+	})
 }
 
 func TestExactCatalogRowsRejectLockUpgrade(t *testing.T) {
@@ -1099,26 +1228,98 @@ func TestLockRetryHighMemoryQueueHonorsBackendRetryDeadline(t *testing.T) {
 }
 
 func TestLockRetryStopsUnderCriticalMemoryPressure(t *testing.T) {
-	oldPressure := getLockRetryMemoryPressureLevel
-	oldBudget := defaultMaxWaitTimeOnRetryBackendLock
-	defer func() {
-		getLockRetryMemoryPressureLevel = oldPressure
-		defaultMaxWaitTimeOnRetryBackendLock = oldBudget
-	}()
-
-	getLockRetryMemoryPressureLevel = func() lockRetryMemoryPressureLevel {
-		return lockRetryMemoryPressureCritical
-	}
-	defaultMaxWaitTimeOnRetryBackendLock = time.Second
-
+	forceLockRetryMemoryPressure(t, lockRetryMemoryPressureCritical)
 	state := lockRetryState{}
 	_, ok := getRetryWaitDuration(moerr.NewLockTableBindChangedNoCtx(), &state)
+	require.False(t, ok)
 	require.Equal(t, lockRetryMemoryPressureCritical, state.pressure)
-	require.False(t, ok)
 	state.backendRetryDeadline = time.Now().Add(-time.Second)
-	_, ok = getRetryWaitDuration(moerr.NewLockTableBindChangedNoCtx(), &state)
-	require.Equal(t, lockRetryMemoryPressureNormal, state.pressure)
+	_, ok = getRetryWaitDuration(lockservice.ErrLockTableOwnerChanged, &state)
 	require.False(t, ok)
+	require.Equal(t, lockRetryMemoryPressureNormal, state.pressure)
+}
+
+func TestForwardedOwnerChangeUnderCriticalPressure(t *testing.T) {
+	forceLockRetryMemoryPressure(t, lockRetryMemoryPressureCritical)
+	runtime.RunTest("", func(runtime.Runtime) {
+		lockservice.RunLockServicesForTest(zap.WarnLevel, []string{"owner", "peer", "mirror"}, 10*time.Second, func(_ lockservice.LockTableAllocator, services []lockservice.LockService) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			owner, peer, mirror := services[0], services[1], services[2]
+			const fresh, stale = uint64(43), uint64(44)
+			tables := []uint64{fresh, stale}
+			rows := [][]byte{{1}}
+			opts := lock.LockOptions{Mode: lock.LockMode_Exclusive, Granularity: lock.Granularity_Row}
+			for _, table := range tables {
+				for _, svc := range services {
+					id := []byte(svc.GetServiceID())
+					result, err := svc.Lock(ctx, table, rows, id, opts)
+					require.NoError(t, err)
+					require.Equal(t, owner.GetServiceID(), result.LockedOn.ServiceID)
+					require.NoError(t, svc.Unlock(ctx, id, timestamp.Timestamp{}))
+				}
+			}
+			control, err := lockservice.NewClient("", morpc.Config{})
+			require.NoError(t, err)
+			defer control.Close()
+			resp, err := control.Send(ctx, &lock.Request{Method: lock.Method_SetRestartService, SetRestartService: lock.SetRestartServiceRequest{ServiceID: "owner"}})
+			require.NoError(t, err)
+			reuse.Free(resp, nil)
+			require.Eventually(t, func() bool {
+				resp, err := control.Send(ctx, &lock.Request{Method: lock.Method_CanRestartService, CanRestartService: lock.CanRestartServiceRequest{ServiceID: "owner"}})
+				if err != nil {
+					return false
+				}
+				defer reuse.Free(resp, nil)
+				return resp.CanRestartService.OK
+			}, 5*time.Second, 20*time.Millisecond)
+			// Exercise both discovery orders through the SQL retry gate.
+			for _, table := range tables {
+				t.Run(fmt.Sprintf("coordinatorFresh=%t", table == fresh), func(t *testing.T) {
+					opts := opts
+					id := []byte(t.Name())
+					if table == fresh {
+						_, err := peer.Lock(ctx, table, rows, []byte("refresh"), opts)
+						require.ErrorIs(t, err, lockservice.ErrLockTableOwnerChanged)
+						require.NoError(t, peer.Unlock(ctx, []byte("refresh"), timestamp.Timestamp{}))
+					}
+					opts.ForwardTo = peer.GetServiceID()
+					txn := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
+					txn.EXPECT().HasLockTable(table).Return(false)
+					txn.EXPECT().Txn().Return(txnpb.TxnMeta{ID: id}).AnyTimes()
+					result, err := lockWithRetry(ctx, mirror, table, rows, id, opts, txn, nil, nil, LockOptions{}, types.Type{})
+					require.NoError(t, err)
+					require.Equal(t, peer.GetServiceID(), result.LockedOn.ServiceID)
+					holder, held, err := peer.GetLockHolder(ctx, table, rows[0], opts)
+					require.NoError(t, err)
+					require.True(t, held)
+					require.Equal(t, id, holder.TxnID)
+					require.NoError(t, peer.Unlock(ctx, id, timestamp.Timestamp{}))
+					_, held, err = peer.GetLockHolder(ctx, table, rows[0], opts)
+					require.NoError(t, err)
+					require.False(t, held)
+				})
+			}
+		}, func(cfg *lockservice.Config) { cfg.KeepRemoteLockDuration.Duration = time.Minute })
+	})
+}
+
+func TestOwnerChangeRetriesOnlyOnceUnderCriticalPressure(t *testing.T) {
+	forceLockRetryMemoryPressure(t, lockRetryMemoryPressureCritical)
+	ctrl := gomock.NewController(t)
+	svc := mock_lock.NewMockLockService(ctrl)
+	txn := mock_frontend.NewMockTxnOperator(ctrl)
+	ctx, id := t.Context(), []byte("rebound")
+	rebound := lockservice.ErrLockTableOwnerChanged
+	gomock.InOrder(
+		svc.EXPECT().Lock(ctx, uint64(1), gomock.Nil(), id, lock.LockOptions{}).Return(lock.Result{}, rebound),
+		txn.EXPECT().HasLockTable(uint64(1)).Return(false),
+		svc.EXPECT().Lock(retryContextMatcher{ctx}, uint64(1), gomock.Nil(), id, lock.LockOptions{}).Return(lock.Result{}, rebound),
+		txn.EXPECT().HasLockTable(uint64(1)).Return(false),
+		txn.EXPECT().Txn().Return(txnpb.TxnMeta{ID: id}),
+	)
+	_, err := lockWithRetry(ctx, svc, 1, nil, id, lock.LockOptions{}, txn, nil, nil, LockOptions{}, types.Type{})
+	require.ErrorIs(t, err, rebound)
 }
 
 func TestLockWithRetryFailsFastWhenBackendRetryBudgetDisabled(t *testing.T) {
