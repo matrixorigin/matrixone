@@ -635,6 +635,14 @@ type cloneAccountResolution struct {
 	snapshot    *plan2.Snapshot
 }
 
+// Capture the user request before a clone adds any internal read fence.
+func withCloneHistoricalContext(ctx context.Context, at *tree.AtTimeStamp) context.Context {
+	if ctx.Value(tree.CloneHistoricalCtxKey{}) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, tree.CloneHistoricalCtxKey{}, at != nil)
+}
+
 // create table x.y clone r.s {MO_TS, SNAPSHOT}
 // create table x.y clone r.s {MO_TS, SNAPSHOT} to account t
 func handleCloneTable(
@@ -663,6 +671,7 @@ func handleCloneTable(
 	if reqCtx.Value(tree.CloneLevelCtxKey{}) == nil {
 		reqCtx = context.WithValue(reqCtx, tree.CloneLevelCtxKey{}, tree.NormalCloneLevelTable)
 	}
+	reqCtx = withCloneHistoricalContext(reqCtx, stmt.SrcTable.AtTsExpr)
 
 	if bh == nil {
 		// do not open another transaction,
@@ -909,6 +918,7 @@ func handleCloneDatabaseWithSource(
 	if reqCtx.Value(tree.CloneLevelCtxKey{}) == nil {
 		reqCtx = context.WithValue(reqCtx, tree.CloneLevelCtxKey{}, tree.NormalCloneLevelDatabase)
 	}
+	reqCtx = withCloneHistoricalContext(reqCtx, stmt.AtTsExpr)
 
 	if bh == nil {
 		if hook := cloneSourceSnapshotHook.Load(); hook != nil {
@@ -972,6 +982,13 @@ func handleCloneDatabaseWithSource(
 		if getErr != nil {
 			return nil, getErr
 		}
+		outerEnabled, resolveErr := plan.ResolveForeignKeyChecks(reqCtx, func(string, bool, bool) (any, error) {
+			return oldForeignKeyChecks, nil
+		})
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
+		reqCtx = context.WithValue(reqCtx, tree.CloneOuterForeignKeyChecksCtxKey{}, outerEnabled)
 		if err = ses.SetSessionSysVar(reqCtx, "foreign_key_checks", int64(0)); err != nil {
 			return nil, err
 		}
@@ -1276,11 +1293,13 @@ func rewriteCloneViewInfos(
 		} else if dbName == srcDBName {
 			key = genKey(dstDBName, tblName)
 		}
+		settings := info.viewCreationSettings()
 		createSQL, err := rewriteCloneCreateSQL(
 			info.createSql,
 			srcDBName,
 			dstDBName,
 			lowerCaseTableNames,
+			settings.parserSQLMode,
 		)
 		if err != nil {
 			return nil, nil, err
@@ -1289,27 +1308,34 @@ func rewriteCloneViewInfos(
 		clonedInfo := *info
 		clonedInfo.dbName = dstDBName
 		clonedInfo.createSql = createSQL
+		// Stored defaults and the resolved source are catalog names. Match
+		// exactly so that a separate case-sensitive database stays external.
+		if settings.defaultDatabase == srcDBName {
+			settings.defaultDatabase = dstDBName
+		}
+		clonedInfo.viewCreation = &settings
 		rewrittenViewMap[key] = &clonedInfo
 	}
 
 	return rewrittenViewMap, rewrittenViews, nil
 }
 
-func rewriteCloneCreateSQL(sql, srcDBName, dstDBName string, lowerCaseTableNames int64) (string, error) {
+func rewriteCloneCreateSQL(sql, srcDBName, dstDBName string, lowerCaseTableNames int64, parserSQLMode string) (string, error) {
 	if srcDBName == "" || srcDBName == dstDBName {
 		return sql, nil
 	}
 
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, lowerCaseTableNames)
+	stmt, err := parsers.ParseOneWithSQLMode(context.Background(), dialect.MYSQL, sql, lowerCaseTableNames, parserSQLMode)
 	if err != nil {
 		return "", err
 	}
+	defer stmt.Free()
 	createView, ok := stmt.(*tree.CreateView)
 	if !ok {
 		return "", moerr.NewInternalErrorNoCtxf("clone view SQL is %T, expected *tree.CreateView", stmt)
 	}
 
-	opts := []tree.FmtCtxOption{tree.WithSingleQuoteString(), tree.WithQuoteIdentifier()}
+	opts := sqlFormatOptions(parserSQLMode)
 	original := tree.StringWithOpts(createView, dialect.MYSQL, opts...)
 	applyRemapDb([]tree.Statement{createView}, map[string]string{srcDBName: dstDBName})
 	rewritten := tree.StringWithOpts(createView, dialect.MYSQL, opts...)

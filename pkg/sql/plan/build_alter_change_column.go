@@ -218,15 +218,8 @@ func buildColumnAndConstraint(
 			}
 			newCol.OnUpdate = onUpdateExpr
 		case *tree.AttributeGeneratedAlways:
-			generatedCol, err := buildGeneratedExpr(specNewColumn, colType, targetTableDef.Cols, ctx.GetProcess())
-			if err != nil {
-				return nil, err
-			}
-			// Check for circular dependency (includes self-reference)
-			if err := checkGeneratedColCycle(ctx.GetContext(), targetTableDef, oldCol.Name, generatedCol.Expr); err != nil {
-				return nil, err
-			}
-			newCol.GeneratedCol = generatedCol
+			// COPY binds the expression after all column changes.
+			newCol.GeneratedCol = &plan.GeneratedCol{IsStored: attribute.Stored}
 		case *tree.AttributeCharset, *tree.AttributeCollate:
 			// Already applied to the new column type.
 		default:

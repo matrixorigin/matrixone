@@ -1649,6 +1649,10 @@ func TestLeastGreatestCommonNumericType(t *testing.T) {
 		{"decimal256 source is kept", []types.Type{dec(types.T_decimal256, 50, 4), types.T_int64.ToType()}, true, types.T_decimal256},
 		{"decimal precision overflow falls back to double",
 			[]types.Type{dec(types.T_decimal128, 38, 38), dec(types.T_decimal256, 76, 0)}, true, types.T_float64},
+		{"wide bit keeps an exact decimal256",
+			[]types.Type{types.New(types.T_bit, 64, 0), dec(types.T_decimal256, 65, 60)}, true, types.T_decimal256},
+		{"uint64 beyond decimal256 falls back to double",
+			[]types.Type{types.T_uint64.ToType(), dec(types.T_decimal256, 65, 60)}, true, types.T_float64},
 		{"non-numeric rejected", []types.Type{types.T_int64.ToType(), types.T_date.ToType()}, false, types.T_any},
 	}
 
