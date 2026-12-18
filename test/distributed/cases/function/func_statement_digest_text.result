@@ -1,0 +1,347 @@
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1');
+➤ STATEMENT_DIGEST_TEXT(SELECT 1)[-1,16383,0]  𝄀
+SELECT ?
+SELECT STATEMENT_DIGEST_TEXT('select a, MyCol from myTbl where id = 123 and name = \'alice\';');
+➤ STATEMENT_DIGEST_TEXT(select a, MyCol from myTbl where id = 123 and name = 'alice';)[-1,16383,0]  𝄀
+SELECT `a` , `MyCol` FROM `myTbl` WHERE `id` = ? AND `name` = ?
+SELECT STATEMENT_DIGEST_TEXT('SELECT null, true, false, -1, +2.5, a - 1 FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT null, true, false, -1, +2.5, a - 1 FROM t)[-1,16383,0]  𝄀
+SELECT ? , TRUE , FALSE , ?, ... , `a` - ? FROM `t`
+SELECT STATEMENT_DIGEST_TEXT('SELECT NULL IS NULL, NULL IS NOT NULL, a = NULL, b IN (NULL, 1) FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT NULL IS NULL, NULL IS NOT NULL, a = NULL, b IN (NULL, 1) FROM t)[-1,16383,0]  𝄀
+SELECT ? IS NULL , ? IS NOT NULL , `a` = ? , `b` IN (...) FROM `t`
+SELECT STATEMENT_DIGEST_TEXT('SELECT * FROM t WHERE a IN (1, 2, 3, 4)');
+➤ STATEMENT_DIGEST_TEXT(SELECT * FROM t WHERE a IN (1, 2, 3, 4))[-1,16383,0]  𝄀
+SELECT * FROM `t` WHERE `a` IN (...)
+SELECT STATEMENT_DIGEST_TEXT('SELECT * FROM t WHERE a IN (1)');
+➤ STATEMENT_DIGEST_TEXT(SELECT * FROM t WHERE a IN (1))[-1,16383,0]  𝄀
+SELECT * FROM `t` WHERE `a` IN (...)
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1 IN (2)'), STATEMENT_DIGEST_TEXT('SELECT 1 IN (2, 3)');
+➤ STATEMENT_DIGEST_TEXT(SELECT 1 IN (2))[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT 1 IN (2, 3))[-1,16383,0]  𝄀
+SELECT ? IN (...)  ¦  SELECT ? IN (...)
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1, 2');
+➤ STATEMENT_DIGEST_TEXT(SELECT 1, 2)[-1,16383,0]  𝄀
+SELECT ?, ...
+SELECT STATEMENT_DIGEST_TEXT('INSERT INTO t (a, b) VALUES (1, ''x''), (2, ''y''), (3, ''z'')');
+➤ STATEMENT_DIGEST_TEXT(INSERT INTO t (a, b) VALUES (1, 'x'), (2, 'y'), (3, 'z'))[-1,16383,0]  𝄀
+INSERT INTO `t` ( `a` , `b` ) VALUES (...) /* , ... */
+SELECT STATEMENT_DIGEST_TEXT('CREATE TABLE t (a INT DEFAULT (NULL))');
+➤ STATEMENT_DIGEST_TEXT(CREATE TABLE t (a INT DEFAULT (NULL)))[-1,16383,0]  𝄀
+CREATE TABLE `t` ( `a` INT DEFAULT (?) )
+SELECT STATEMENT_DIGEST_TEXT(CONCAT('SELECT ', REPEAT(CONCAT(REPEAT('a', 64), ','), 14), REPEAT('a', 64)));
+➤ STATEMENT_DIGEST_TEXT(CONCAT(SELECT , REPEAT(CONCAT(REPEAT(a, 64), ,), 14), REPEAT(a, 64)))[-1,16383,0]  𝄀
+SELECT `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` ,
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ NO_RANGE_OPTIMIZATION(t) */ /* drop */ a -- line\nFROM t # hash');
+➤ STATEMENT_DIGEST_TEXT(SELECT /*+ NO_RANGE_OPTIMIZATION(t) */ /* drop */ a -- line
+FROM t # hash)[-1,16383,0]  𝄀
+SELECT /*+ NO_RANGE_OPTIMIZATION ( `t` ) */ `a` FROM `t`
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*!50001 DISTINCT */ a FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT /*!50001 DISTINCT */ a FROM t)[-1,16383,0]  𝄀
+SELECT DISTINCT `a` FROM `t`
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ max_execution_time(1000) */ 1');
+➤ STATEMENT_DIGEST_TEXT(SELECT /*+ max_execution_time(1000) */ 1)[-1,16383,0]  𝄀
+SELECT /*+ MAX_EXECUTION_TIME (?) */ ?
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ set_var(sort_buffer_size = 16M) */ 1');
+➤ STATEMENT_DIGEST_TEXT(SELECT /*+ set_var(sort_buffer_size = 16M) */ 1)[-1,16383,0]  𝄀
+SELECT /*+ SET_VAR ( `sort_buffer_size` = ? ) */ ?
+SELECT STATEMENT_DIGEST_TEXT('SELECT - - 1, + - + 2.5, a - - 1 FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT - - 1, + - + 2.5, a - - 1 FROM t)[-1,16383,0]  𝄀
+SELECT ?, ... , `a` - ? FROM `t`
+SELECT STATEMENT_DIGEST_TEXT(NULL);
+➤ STATEMENT_DIGEST_TEXT(null)[-1,16383,0]  𝄀
+null
+DROP TABLE IF EXISTS t_digest_text_cases;
+CREATE TABLE t_digest_text_cases (id INT PRIMARY KEY, sql_text TEXT);
+INSERT INTO t_digest_text_cases VALUES
+(1, 'SELECT a FROM t WHERE id = 1'),
+(2, 'select a from t where id = 2'),
+(3, NULL),
+(4, 'INSERT INTO t VALUES (1, 2), (3, 4)');
+SELECT id, STATEMENT_DIGEST_TEXT(sql_text) FROM t_digest_text_cases ORDER BY id;
+➤ id[4,32,0]  ¦  STATEMENT_DIGEST_TEXT(sql_text)[-1,16383,0]  𝄀
+1  ¦  SELECT `a` FROM `t` WHERE `id` = ?  𝄀
+2  ¦  SELECT `a` FROM `t` WHERE `id` = ?  𝄀
+3  ¦  null  𝄀
+4  ¦  INSERT INTO `t` VALUES (...) /* , ... */
+DROP TABLE t_digest_text_cases;
+SET @saved_sql_mode = @@sql_mode;
+SET sql_mode = 'ANSI_QUOTES';
+SELECT STATEMENT_DIGEST_TEXT('SELECT "ColA" FROM "TblB"');
+➤ STATEMENT_DIGEST_TEXT(SELECT "ColA" FROM "TblB")[-1,16383,0]  𝄀
+SELECT `ColA` FROM `TblB`
+DROP TABLE IF EXISTS t_digest_text_mode;
+CREATE TABLE t_digest_text_mode (id INT PRIMARY KEY, s VARCHAR(100));
+INSERT INTO t_digest_text_mode VALUES (1, 'SELECT "ColA" FROM "TblB"');
+SELECT STATEMENT_DIGEST_TEXT(s) FROM t_digest_text_mode;
+➤ STATEMENT_DIGEST_TEXT(s)[-1,16383,0]  𝄀
+SELECT `ColA` FROM `TblB`
+DROP TABLE t_digest_text_mode;
+SET sql_mode = @saved_sql_mode;
+SELECT STATEMENT_DIGEST_TEXT('SELECT ''?''');
+➤ STATEMENT_DIGEST_TEXT(SELECT '?')[-1,16383,0]  𝄀
+SELECT ?
+SELECT @@GLOBAL.max_digest_length;
+➤ @@global.max_digest_length[-5,64,0]  𝄀
+1024
+SELECT IF(FALSE, STATEMENT_DIGEST_TEXT('SELECT FROM'), 'ok');
+➤ IF(false, STATEMENT_DIGEST_TEXT(SELECT FROM), ok)[-1,16383,0]  𝄀
+ok
+SELECT STATEMENT_DIGEST_TEXT('');
+Could not parse argument to digest function: "SQL parser error: digest function requires a non-empty SQL statement".
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1; SELECT 2');
+Could not parse argument to digest function: "SQL parser error: digest function requires a single SQL statement".
+SELECT STATEMENT_DIGEST_TEXT('SELECT FROM');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 11 near " FROM";".
+SELECT STATEMENT_DIGEST_TEXT('SELECT ?');
+Could not parse argument to digest function: "SQL parser error: parameter markers are not supported in digest function".
+SELECT STATEMENT_DIGEST_TEXT('SELECT * FROM t WHERE a = ?');
+Could not parse argument to digest function: "SQL parser error: parameter markers are not supported in digest function".
+DROP TABLE IF EXISTS t_digest_text_bad;
+CREATE TABLE t_digest_text_bad (id INT PRIMARY KEY, s VARCHAR(100));
+INSERT INTO t_digest_text_bad VALUES (1, 'SELECT FROM');
+SELECT STATEMENT_DIGEST_TEXT(s) FROM t_digest_text_bad;
+Could not parse argument to digest function.
+DROP TABLE t_digest_text_bad;
+SELECT STATEMENT_DIGEST_TEXT('SELECT -0x10, +0b10, a - 0x10, a - 0b10 FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT -0x10, +0b10, a - 0x10, a - 0b10 FROM t)[-1,16383,0]  𝄀
+SELECT ?, ... , `a` - ? , `a` - ? FROM `t`
+SELECT STATEMENT_DIGEST_TEXT('SELECT @u, @@max_digest_length');
+➤ STATEMENT_DIGEST_TEXT(SELECT @u, @@max_digest_length)[-1,16383,0]  𝄀
+SELECT @? , @@`max_digest_length`
+SET @digest_sql = 'SELECT FROM';
+SELECT STATEMENT_DIGEST_TEXT(@digest_sql);
+Could not parse argument to digest function.
+SELECT STATEMENT_DIGEST_TEXT(CONCAT('SELECT ', 'FROM'));
+Could not parse argument to digest function.
+SELECT STATEMENT_DIGEST_TEXT('SELECT _utf8mb4 ''hi'', _utf8mb4 x''61'', _binary ''hi''');
+➤ STATEMENT_DIGEST_TEXT(SELECT _utf8mb4 'hi', _utf8mb4 x'61', _binary 'hi')[-1,16383,0]  𝄀
+SELECT (_charset) ? , (_charset) ? , (_charset) ?
+SELECT STATEMENT_DIGEST_TEXT('SELECT @u, @`u`, @@max_digest_length');
+➤ STATEMENT_DIGEST_TEXT(SELECT @u, @`u`, @@max_digest_length)[-1,16383,0]  𝄀
+SELECT @? , @`u` , @@`max_digest_length`
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ QB_NAME(qb) NO_RANGE_OPTIMIZATION(t@qb) */ a FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT /*+ QB_NAME(qb) NO_RANGE_OPTIMIZATION(t@qb) */ a FROM t)[-1,16383,0]  𝄀
+SELECT /*+ QB_NAME ( `qb` ) NO_RANGE_OPTIMIZATION ( `t`@`qb` ) */ `a` FROM `t`
+SELECT STATEMENT_DIGEST_TEXT('CREATE TABLE t (a INT DEFAULT -1, b INT DEFAULT +2)');
+➤ STATEMENT_DIGEST_TEXT(CREATE TABLE t (a INT DEFAULT -1, b INT DEFAULT +2))[-1,16383,0]  𝄀
+CREATE TABLE `t` ( `a` INT DEFAULT ? , `b` INT DEFAULT ? )
+SELECT STATEMENT_DIGEST_TEXT('SELECT NOT 1');
+➤ STATEMENT_DIGEST_TEXT(SELECT NOT 1)[-1,16383,0]  𝄀
+SELECT NOT ?
+SET @saved_sql_mode = @@sql_mode;
+SET sql_mode = 'HIGH_NOT_PRECEDENCE';
+SELECT STATEMENT_DIGEST_TEXT('SELECT NOT 1');
+➤ STATEMENT_DIGEST_TEXT(SELECT NOT 1)[-1,16383,0]  𝄀
+SELECT ! ?
+SELECT STATEMENT_DIGEST_TEXT('SELECT a IS NOT NULL, t.not FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT a IS NOT NULL, t.not FROM t)[-1,16383,0]  𝄀
+SELECT `a` IS ! NULL , `t` . `not` FROM `t`
+SET sql_mode = @saved_sql_mode;
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.max_digest_length, @@SESSION.autocommit, @@LOCAL.autocommit, @@PERSIST.max_connections, @@PERSIST_ONLY.max_connections');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.max_digest_length, @@SESSION.autocommit, @@LOCAL.autocommit, @@PERSIST.max_connections, @@PERSIST_ONLY.max_connections)[-1,16383,0]  𝄀
+SELECT @@GLOBAL . `max_digest_length` , @@SESSION . `autocommit` , @@LOCAL . `autocommit` , @@`PERSIST` . `max_connections` , @@`PERSIST_ONLY` . `max_connections`
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@global.`max_digest_length`, @@GLOBAL.`a.b`');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@global.`max_digest_length`, @@GLOBAL.`a.b`)[-1,16383,0]  𝄀
+SELECT @@GLOBAL . `max_digest_length` , @@GLOBAL . `a.b`
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@`GLOBAL.max_digest_length`');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@`GLOBAL.max_digest_length`)[-1,16383,0]  𝄀
+SELECT @@`GLOBAL.max_digest_length`
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1 /*+ MAX_EXECUTION_TIME(1000) */');
+➤ STATEMENT_DIGEST_TEXT(SELECT 1 /*+ MAX_EXECUTION_TIME(1000) */)[-1,16383,0]  𝄀
+SELECT ?
+SELECT STATEMENT_DIGEST_TEXT('/*+ MAX_EXECUTION_TIME(1000) */ SELECT 1');
+➤ STATEMENT_DIGEST_TEXT(/*+ MAX_EXECUTION_TIME(1000) */ SELECT 1)[-1,16383,0]  𝄀
+SELECT ?
+SELECT STATEMENT_DIGEST_TEXT('SELECT /* plain */ /*+ MAX_EXECUTION_TIME(1000) */ 1');
+➤ STATEMENT_DIGEST_TEXT(SELECT /* plain */ /*+ MAX_EXECUTION_TIME(1000) */ 1)[-1,16383,0]  𝄀
+SELECT ?
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1');
+➤ STATEMENT_DIGEST_TEXT(SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1)[-1,16383,0]  𝄀
+SELECT /*+ MAX_EXECUTION_TIME (?) */ ?
+SELECT STATEMENT_DIGEST_TEXT('SELECT count FROM t'), STATEMENT_DIGEST_TEXT('SELECT sum + 1 FROM t'), STATEMENT_DIGEST_TEXT('SELECT substr FROM t'), STATEMENT_DIGEST_TEXT('SELECT count(*) FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT count FROM t)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT sum + 1 FROM t)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT substr FROM t)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT count(*) FROM t)[-1,16383,0]  𝄀
+SELECT `count` FROM `t`  ¦  SELECT `sum` + ? FROM `t`  ¦  SELECT `substr` FROM `t`  ¦  SELECT COUNT ( * ) FROM `t`
+SELECT STATEMENT_DIGEST_TEXT('SELECT json_arrayagg FROM t'), STATEMENT_DIGEST_TEXT('SELECT json_objectagg FROM t'), STATEMENT_DIGEST_TEXT('SELECT json_arrayagg (a) FROM t'), STATEMENT_DIGEST_TEXT('SELECT json_objectagg (a, b) FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT json_arrayagg FROM t)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT json_objectagg FROM t)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT json_arrayagg (a) FROM t)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT json_objectagg (a, b) FROM t)[-1,16383,0]  𝄀
+SELECT `json_arrayagg` FROM `t`  ¦  SELECT `json_objectagg` FROM `t`  ¦  SELECT `json_arrayagg` ( `a` ) FROM `t`  ¦  SELECT `json_objectagg` ( `a` , `b` ) FROM `t`
+SET sql_mode = 'IGNORE_SPACE';
+SELECT STATEMENT_DIGEST_TEXT('SELECT count (*) FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT count (*) FROM t)[-1,16383,0]  𝄀
+SELECT COUNT ( * ) FROM `t`
+SET sql_mode = @saved_sql_mode;
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL. max_digest_length'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL . max_digest_length'), STATEMENT_DIGEST_TEXT('SET @@GLOBAL. max_digest_length = 1024');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL. max_digest_length)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL . max_digest_length)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SET @@GLOBAL. max_digest_length = 1024)[-1,16383,0]  𝄀
+SELECT @@GLOBAL . `max_digest_length`  ¦  SELECT @@GLOBAL . `max_digest_length`  ¦  SET @@GLOBAL . `max_digest_length` = ?
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL . ```a```');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL . ```a```)[-1,16383,0]  𝄀
+SELECT @@GLOBAL . ```a```
+SELECT STATEMENT_DIGEST_TEXT(CONCAT('SELECT ', REPEAT(CONCAT(REPEAT('a', 64), ', '), 14), REPEAT('+ ', 22), '1'));
+➤ STATEMENT_DIGEST_TEXT(CONCAT(SELECT , REPEAT(CONCAT(REPEAT(a, 64), , ), 14), REPEAT(+ , 22), 1))[-1,16383,0]  𝄀
+SELECT `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , + + + + + + + + + + + + + + + + + + + + +
+SELECT STATEMENT_DIGEST_TEXT(CONCAT('SELECT ', REPEAT(CONCAT(REPEAT('a', 64), ', '), 14), REPEAT('+ ', 21), '1'));
+➤ STATEMENT_DIGEST_TEXT(CONCAT(SELECT , REPEAT(CONCAT(REPEAT(a, 64), , ), 14), REPEAT(+ , 21), 1))[-1,16383,0]  𝄀
+SELECT `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , ?
+DROP TABLE IF EXISTS t_json_agg_space;
+CREATE TABLE t_json_agg_space (k VARCHAR(10), v INT);
+INSERT INTO t_json_agg_space VALUES ('a', 1), ('b', 2);
+SELECT JSON_ARRAYAGG (v) OVER () FROM t_json_agg_space;
+➤ JSON_ARRAYAGG(v) over ()[-1,2147483647,0]  𝄀
+[1, 2]  𝄀
+[1, 2]
+SELECT JSON_OBJECTAGG (k, v) OVER () FROM t_json_agg_space;
+➤ JSON_OBJECTAGG(k, v) over ()[-1,2147483647,0]  𝄀
+{"a": 1, "b": 2}  𝄀
+{"a": 1, "b": 2}
+DROP TABLE t_json_agg_space;
+SET sql_mode = 'IGNORE_SPACE';
+SELECT STATEMENT_DIGEST_TEXT('SELECT json_arrayagg (a) FROM t'), STATEMENT_DIGEST_TEXT('SELECT json_objectagg (a, b) FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT json_arrayagg (a) FROM t)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT json_objectagg (a, b) FROM t)[-1,16383,0]  𝄀
+SELECT JSON_ARRAYAGG ( `a` ) FROM `t`  ¦  SELECT JSON_OBJECTAGG ( `a` , `b` ) FROM `t`
+SET sql_mode = @saved_sql_mode;
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL /*!80000 + 1 */ . max_digest_length');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 33 near " . max_digest_length";".
+SET sql_mode = 'ANSI_QUOTES';
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL. "max_digest_length"'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL."max_digest_length"');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL. "max_digest_length")[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL."max_digest_length")[-1,16383,0]  𝄀
+SELECT @@GLOBAL . `max_digest_length`  ¦  SELECT @@GLOBAL . `max_digest_length`
+SET sql_mode = @saved_sql_mode;
+SELECT STATEMENT_DIGEST_TEXT('SELECT ~-1');
+➤ STATEMENT_DIGEST_TEXT(SELECT ~-1)[-1,16383,0]  𝄀
+SELECT ~ - ?
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1 FROM t WHERE -1');
+➤ STATEMENT_DIGEST_TEXT(SELECT 1 FROM t WHERE -1)[-1,16383,0]  𝄀
+SELECT ? FROM `t` WHERE - ?
+SELECT STATEMENT_DIGEST_TEXT('SELECT DISTINCT -1');
+➤ STATEMENT_DIGEST_TEXT(SELECT DISTINCT -1)[-1,16383,0]  𝄀
+SELECT DISTINCT - ?
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1 FROM t WHERE - -1'), STATEMENT_DIGEST_TEXT('SELECT 1 FROM t HAVING -1'), STATEMENT_DIGEST_TEXT('SELECT 1 FROM t JOIN t2 ON -1');
+➤ STATEMENT_DIGEST_TEXT(SELECT 1 FROM t WHERE - -1)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT 1 FROM t HAVING -1)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT 1 FROM t JOIN t2 ON -1)[-1,16383,0]  𝄀
+SELECT ? FROM `t` WHERE - ?  ¦  SELECT ? FROM `t` HAVING - ?  ¦  SELECT ? FROM `t` JOIN `t2` ON - ?
+SELECT STATEMENT_DIGEST_TEXT('SELECT a = -1, a != -1, a <> -1, a <= -1, a >= -1, a <=> -1, a < -1, a > -1');
+➤ STATEMENT_DIGEST_TEXT(SELECT a = -1, a != -1, a <> -1, a <= -1, a >= -1, a <=> -1, a < -1, a > -1)[-1,16383,0]  𝄀
+SELECT `a` = - ? , `a` != - ? , `a` != - ? , `a` <= - ? , `a` >= - ? , `a` <=> - ? , `a` < - ? , `a` > - ?
+SELECT STATEMENT_DIGEST_TEXT('SELECT CASE -1 WHEN -1 THEN -1 ELSE -1 END'), STATEMENT_DIGEST_TEXT('SELECT 1 FROM t ORDER BY -1, -2');
+➤ STATEMENT_DIGEST_TEXT(SELECT CASE -1 WHEN -1 THEN -1 ELSE -1 END)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT 1 FROM t ORDER BY -1, -2)[-1,16383,0]  𝄀
+SELECT CASE ? WHEN ? THEN - ? ELSE - ? END  ¦  SELECT ? FROM `t` ORDER BY - ?, ...
+SET sql_mode = 'PIPES_AS_CONCAT';
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1 || -1');
+➤ STATEMENT_DIGEST_TEXT(SELECT 1 || -1)[-1,16383,0]  𝄀
+SELECT ? || - ?
+SET sql_mode = @saved_sql_mode;
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password.policy'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL . validate_password.policy'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.`validate_password.policy`');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.validate_password.policy)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL . validate_password.policy)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.`validate_password.policy`)[-1,16383,0]  𝄀
+SELECT @@GLOBAL . `validate_password` . `policy`  ¦  SELECT @@GLOBAL . `validate_password` . `policy`  ¦  SELECT @@GLOBAL . `validate_password.policy`
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@validate_password.policy'), STATEMENT_DIGEST_TEXT('SELECT @@`validate_password.policy`');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@validate_password.policy)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT @@`validate_password.policy`)[-1,16383,0]  𝄀
+SELECT @@`validate_password` . `policy`  ¦  SELECT @@`validate_password.policy`
+SET sql_mode = 'ANSI_QUOTES';
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL."validate_password.policy"');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL."validate_password.policy")[-1,16383,0]  𝄀
+SELECT @@GLOBAL . `validate_password.policy`
+SET sql_mode = @saved_sql_mode;
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.`validate_password`.policy'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password.`policy`'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.`validate_password`.`policy`');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.`validate_password`.policy)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.validate_password.`policy`)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.`validate_password`.`policy`)[-1,16383,0]  𝄀
+SELECT @@GLOBAL . `validate_password` . `policy`  ¦  SELECT @@GLOBAL . `validate_password` . `policy`  ¦  SELECT @@GLOBAL . `validate_password` . `policy`
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@`validate_password`.policy'), STATEMENT_DIGEST_TEXT('SELECT @@validate_password.`policy`'), STATEMENT_DIGEST_TEXT('SELECT @@`validate_password`.`policy`');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@`validate_password`.policy)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT @@validate_password.`policy`)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT @@`validate_password`.`policy`)[-1,16383,0]  𝄀
+SELECT @@`validate_password` . `policy`  ¦  SELECT @@`validate_password` . `policy`  ¦  SELECT @@`validate_password` . `policy`
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.`a.b`.policy'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.`a``b`.policy');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.`a.b`.policy)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.`a``b`.policy)[-1,16383,0]  𝄀
+SELECT @@GLOBAL . `a.b` . `policy`  ¦  SELECT @@GLOBAL . `a``b` . `policy`
+SET sql_mode = 'ANSI_QUOTES';
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL."validate_password".policy'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password."policy"');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL."validate_password".policy)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.validate_password."policy")[-1,16383,0]  𝄀
+SELECT @@GLOBAL . `validate_password` . `policy`  ¦  SELECT @@GLOBAL . `validate_password` . `policy`
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@validate_password."policy"');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@validate_password."policy")[-1,16383,0]  𝄀
+SELECT @@`validate_password` . `policy`
+SET sql_mode = @saved_sql_mode;
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL./*!80000 sql_mode */');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL./*!80000 sql_mode */)[-1,16383,0]  𝄀
+SELECT @@GLOBAL . `sql_mode`
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL/*!99999 ignored */.sql_mode');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL/*!99999 ignored */.sql_mode)[-1,16383,0]  𝄀
+SELECT @@GLOBAL . `sql_mode`
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL./*!80000 validate_password */.policy');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL./*!80000 validate_password */.policy)[-1,16383,0]  𝄀
+SELECT @@GLOBAL . `validate_password` . `policy`
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password./*!80000 policy */');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.validate_password./*!80000 policy */)[-1,16383,0]  𝄀
+SELECT @@GLOBAL . `validate_password` . `policy`
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL./*! sql_mode */');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL./*! sql_mode */)[-1,16383,0]  𝄀
+SELECT @@GLOBAL . `sql_mode`
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password.1policy');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.validate_password.1policy)[-1,16383,0]  𝄀
+SELECT @@GLOBAL . `validate_password` . `1policy`
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password. 1policy');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.validate_password. 1policy)[-1,16383,0]  𝄀
+SELECT @@GLOBAL . `validate_password` . `1policy`
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password. 123');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 34 near ". 123";".
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password. 1e5');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 34 near ". 1e5";".
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@PERSIST.validate_password.policy');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. system variable syntax error at line 1 column 41 near " @@PERSIST.validate_password.policy";".
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@PERSIST_ONLY.validate_password.policy');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. system variable syntax error at line 1 column 46 near " @@PERSIST_ONLY.validate_password.policy";".
+SELECT STATEMENT_DIGEST_TEXT('SET @@GLOBAL.a = @@PERSIST.validate_password.policy');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. system variable syntax error at line 1 column 51 near " @@PERSIST.validate_password.policy";".
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@PERSIST.policy'), STATEMENT_DIGEST_TEXT('SET @@PERSIST.validate_password.policy = 1'), STATEMENT_DIGEST_TEXT('SET @@PERSIST_ONLY.validate_password.policy = 1');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@PERSIST.policy)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SET @@PERSIST.validate_password.policy = 1)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SET @@PERSIST_ONLY.validate_password.policy = 1)[-1,16383,0]  𝄀
+SELECT @@`PERSIST` . `policy`  ¦  SET @@PERSIST . `validate_password` . `policy` = ?  ¦  SET @@PERSIST_ONLY . `validate_password` . `policy` = ?
+SELECT STATEMENT_DIGEST_TEXT('SET a = 1, @@PERSIST.validate_password.policy = 2'), STATEMENT_DIGEST_TEXT('SET @@PERSIST.a = @@PERSIST.b');
+➤ STATEMENT_DIGEST_TEXT(SET a = 1, @@PERSIST.validate_password.policy = 2)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SET @@PERSIST.a = @@PERSIST.b)[-1,16383,0]  𝄀
+SET `a` = ? , @@PERSIST . `validate_password` . `policy` = ?  ¦  SET @@PERSIST . `a` = @@`PERSIST` . `b`
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@`PERSIST`.policy'), STATEMENT_DIGEST_TEXT('SET @@`PERSIST_ONLY`.policy = 1');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@`PERSIST`.policy)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SET @@`PERSIST_ONLY`.policy = 1)[-1,16383,0]  𝄀
+SELECT @@`PERSIST` . `policy`  ¦  SET @@`PERSIST_ONLY` . `policy` = ?
+SELECT STATEMENT_DIGEST_TEXT("SELECT _latin1 'x'"), STATEMENT_DIGEST_TEXT('SELECT _latin1 "x"'), STATEMENT_DIGEST_TEXT("SELECT _latin1 X'61'"), STATEMENT_DIGEST_TEXT('SELECT _latin1 0x61'), STATEMENT_DIGEST_TEXT("SELECT _latin1 b'1'");
+➤ STATEMENT_DIGEST_TEXT(SELECT _latin1 'x')[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT _latin1 "x")[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT _latin1 X'61')[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT _latin1 0x61)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT _latin1 b'1')[-1,16383,0]  𝄀
+SELECT (_charset) ?  ¦  SELECT (_charset) ?  ¦  SELECT (_charset) ?  ¦  SELECT (_charset) ?  ¦  SELECT (_charset) ?
+SELECT STATEMENT_DIGEST_TEXT('SELECT _latin1 FROM t'), STATEMENT_DIGEST_TEXT("SELECT t._latin1 'x' FROM t");
+➤ STATEMENT_DIGEST_TEXT(SELECT _latin1 FROM t)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT t._latin1 'x' FROM t)[-1,16383,0]  𝄀
+SELECT `_latin1` FROM `t`  ¦  SELECT `t` . `_latin1` ? FROM `t`
+SELECT STATEMENT_DIGEST_TEXT('SELECT _latin1 0b2');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 18 near " _latin1 0b2";".
+SET sql_mode = 'ANSI_QUOTES';
+SELECT STATEMENT_DIGEST_TEXT('SELECT _latin1 "x"');
+➤ STATEMENT_DIGEST_TEXT(SELECT _latin1 "x")[-1,16383,0]  𝄀
+SELECT `_latin1` `x`
+SET sql_mode = @saved_sql_mode;
+DROP TABLE IF EXISTS t_charset_col;
+CREATE TABLE t_charset_col (_latin1 INT);
+INSERT INTO t_charset_col VALUES (42);
+SELECT _latin1 'x' FROM t_charset_col;
+➤ x[4,32,0]  𝄀
+42
+DROP TABLE t_charset_col;
+SELECT STATEMENT_DIGEST_TEXT("SELECT _latin1 'x' FROM t");
+➤ STATEMENT_DIGEST_TEXT(SELECT _latin1 'x' FROM t)[-1,16383,0]  𝄀
+SELECT (_charset) ? FROM `t`
+SELECT STATEMENT_DIGEST_TEXT("SELECT _latin1 /*!80000 '!' */");
+➤ STATEMENT_DIGEST_TEXT(SELECT _latin1 /*!80000 '!' */)[-1,16383,0]  𝄀
+SELECT (_charset) ?
+SELECT STATEMENT_DIGEST_TEXT("SELECT /*!80000 '!' */");
+➤ STATEMENT_DIGEST_TEXT(SELECT /*!80000 '!' */)[-1,16383,0]  𝄀
+SELECT ?
+SELECT STATEMENT_DIGEST_TEXT('SELECT _latin1 /*!80000 "!" */');
+➤ STATEMENT_DIGEST_TEXT(SELECT _latin1 /*!80000 "!" */)[-1,16383,0]  𝄀
+SELECT (_charset) ?
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL./*!80000 validate_password.policy');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 49 near "";".
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*!80000 1');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 17 near "";".
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL./*!80000 sql_mode');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 33 near "";".
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.GLOBAL.sql_mode');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 31 near " @@GLOBAL.GLOBAL.sql_mode";".
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.`GLOBAL`.sql_mode');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 33 near " @@GLOBAL.`GLOBAL`.sql_mode";".
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.SESSION.sql_mode');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 32 near " @@GLOBAL.SESSION.sql_mode";".
+SELECT STATEMENT_DIGEST_TEXT('SET @@PERSIST.GLOBAL.sql_mode = 1');
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 29 near " @@PERSIST.GLOBAL.sql_mode = 1";".
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.GLOBAL'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.PERSIST.sql_mode'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password.GLOBAL');
+➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.GLOBAL)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.PERSIST.sql_mode)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.validate_password.GLOBAL)[-1,16383,0]  𝄀
+SELECT @@GLOBAL . `GLOBAL`  ¦  SELECT @@GLOBAL . `PERSIST` . `sql_mode`  ¦  SELECT @@GLOBAL . `validate_password` . `GLOBAL`

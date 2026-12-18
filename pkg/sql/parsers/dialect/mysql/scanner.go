@@ -56,11 +56,17 @@ type Scanner struct {
 	buf                  string
 	executableCommentEnd int
 
-	strBuilder             bytes.Buffer
-	parseControl           *parseControl
-	aliasFollowerLookahead bool
-	soundsPhraseLookahead  bool
-	identifierAfterDot     bool
+	strBuilder                      bytes.Buffer
+	parseControl                    *parseControl
+	aliasFollowerLookahead          bool
+	soundsPhraseLookahead           bool
+	identifierAfterDot              bool
+	digestMode                      bool
+	preserveCharsetIntroducer       bool
+	digestSQLModeSensitiveFunctions bool
+	lastAtQuoted                    bool
+	lastSysVarScope                 string
+	lastSysVarComponents            []string
 }
 
 func (s *Scanner) reset(clearLargeOnly bool, oversized bool) {
@@ -80,6 +86,13 @@ func (s *Scanner) reset(clearLargeOnly bool, oversized bool) {
 	s.aliasFollowerLookahead = false
 	s.soundsPhraseLookahead = false
 	s.identifierAfterDot = false
+	s.digestMode = false
+	s.preserveCharsetIntroducer = false
+	s.digestSQLModeSensitiveFunctions = false
+	s.lastAtQuoted = false
+	s.lastSysVarScope = ""
+	clear(s.lastSysVarComponents)
+	s.lastSysVarComponents = s.lastSysVarComponents[:0]
 
 	if clearLargeOnly {
 		if oversized {
@@ -166,6 +179,9 @@ func (s *Scanner) scanToken(comments bool) (int, string) {
 		msc := s.MysqlSpecialComment
 		tok, val := msc.scan(comments)
 		if tok != 0 {
+			s.lastAtQuoted = msc.lastAtQuoted
+			s.lastSysVarScope = msc.lastSysVarScope
+			s.lastSysVarComponents = append(s.lastSysVarComponents[:0], msc.lastSysVarComponents...)
 			return tok, val
 		}
 		s.MysqlSpecialComment = nil
@@ -179,6 +195,9 @@ func (s *Scanner) scanToken(comments bool) (int, string) {
 	}
 	switch ch := s.cur(); {
 	case ch == '@':
+		s.lastAtQuoted = false
+		s.lastSysVarScope = ""
+		s.lastSysVarComponents = s.lastSysVarComponents[:0]
 		tokenID := AT_ID
 		s.inc()
 		s.skipBlank()
@@ -193,15 +212,23 @@ func (s *Scanner) scanToken(comments bool) (int, string) {
 		var tID int
 		var tBytes string
 		if s.cur() == '`' {
+			s.lastAtQuoted = true
 			s.inc()
 			tID, tBytes = s.scanLiteralIdentifier()
 		} else if s.cur() == eofChar {
 			return LEX_ERROR, ""
 		} else {
-			tID, tBytes = s.scanIdentifier(true)
+			tID, tBytes = s.scanIdentifier(tokenID != AT_AT_ID)
 		}
 		if tID == LEX_ERROR {
 			return tID, ""
+		}
+		if tokenID == AT_AT_ID {
+			var ok bool
+			tBytes, ok = s.scanSystemVarTail(tBytes, s.lastAtQuoted)
+			if !ok {
+				return LEX_ERROR, ""
+			}
 		}
 		return tokenID, tBytes
 	case isUnquotedIdentifierLetterAt(s.buf, s.Pos):
@@ -242,41 +269,65 @@ func (s *Scanner) scanToken(comments bool) (int, string) {
 			// `t.`, `_utf8mb4` must stay a plain identifier even when an
 			// introducer-shaped literal follows, preserving the token stream
 			// qualified names had before introducer consumption (issue #22157).
-			if !s.identifierAfterDot && s.isCharsetIntroducer() {
-				s.incN(8)
-				s.skipBlank()
-				if s.cur() == '\'' {
-					s.inc()
-					return s.scanString('\'', STRING)
-				}
-				// A character-set-introduced hex literal is text, not a
-				// binary HEXNUM or a width-constrained CAST. Decode through
-				// STRING so binding infers the original character width.
-				if s.cur() == '0' && (s.peek(1) == 'x' || s.peek(1) == 'X') {
-					token, value := s.scanNumber()
+			if !s.identifierAfterDot {
+				if introducerLen, ok := s.matchCharsetIntroducer(); ok {
+					if s.preserveCharsetIntroducer {
+						val := s.buf[s.Pos : s.Pos+introducerLen]
+						s.incN(introducerLen)
+						return UNDERSCORE_BINARY, val
+					}
+					s.incN(introducerLen)
+					if !s.skipBlankAndCommentsInPlace() {
+						return LEX_ERROR, ""
+					}
+					if s.cur() == '\'' {
+						s.inc()
+						return s.scanString('\'', STRING)
+					}
+					if s.cur() == '"' && !s.sqlMode.Has(SQLModeANSIQuotes) {
+						s.inc()
+						return s.scanString('"', STRING)
+					}
+					if (s.cur() == 'b' || s.cur() == 'B') && s.peek(1) == '\'' {
+						s.incN(2)
+						return s.scanBitLiteral()
+					}
+					if s.cur() == '0' && (s.peek(1) == 'b' || s.peek(1) == 'B') {
+						token, value := s.scanNumber()
+						if token != BIT_LITERAL {
+							return LEX_ERROR, value
+						}
+						return token, value
+					}
+					// A character-set-introduced hex literal is text, not a
+					// binary HEXNUM or a width-constrained CAST. Decode through
+					// STRING so binding infers the original character width.
+					if s.cur() == '0' && (s.peek(1) == 'x' || s.peek(1) == 'X') {
+						token, value := s.scanNumber()
+						if token != HEXNUM {
+							return LEX_ERROR, value
+						}
+						digits := value[2:]
+						if len(digits)%2 == 1 {
+							digits = "0" + digits
+						}
+						decoded, err := hex.DecodeString(digits)
+						if err != nil {
+							return LEX_ERROR, value
+						}
+						return STRING, string(decoded)
+					}
+					s.incN(2) // X'
+					token, value := s.scanHex()
 					if token != HEXNUM {
-						return LEX_ERROR, value
+						return token, value
 					}
-					digits := value[2:]
-					if len(digits)%2 == 1 {
-						digits = "0" + digits
-					}
-					decoded, err := hex.DecodeString(digits)
+					decoded, err := hex.DecodeString(value[2:])
 					if err != nil {
 						return LEX_ERROR, value
 					}
 					return STRING, string(decoded)
 				}
-				s.incN(2) // X'
-				token, value := s.scanHex()
-				if token != HEXNUM {
-					return token, value
-				}
-				decoded, err := hex.DecodeString(value[2:])
-				if err != nil {
-					return LEX_ERROR, value
-				}
-				return STRING, string(decoded)
 			}
 			return s.scanIdentifier(false)
 		}
@@ -368,32 +419,19 @@ func (s *Scanner) scanToken(comments bool) (int, string) {
 			return s.stepBackOneChar(ch, comments)
 		}
 	case ch == '\'':
-		if !s.CommentFlag {
+		if !s.CommentFlag || s.digestMode {
 			return s.stepBackOneChar(ch, comments)
 		}
 		s.inc()
-		switch {
-		case s.cur() == '+':
+		if s.cur() == '+' {
 			s.inc()
-			switch s.cur() {
-			case '\'':
+			if s.cur() == '\'' {
+				s.inc()
 				return skippedScannerToken, ""
-			default:
-				return s.scanStringAddPlus(ch, STRING)
 			}
-		case isLetter(s.cur()):
-			return s.scanString(ch, STRING)
-		case s.cur() == '-':
-			return s.scanString(ch, STRING)
-		case s.cur() == '\'':
-			return s.scanString(ch, STRING)
-		case s.cur() == '|':
-			return s.scanString(ch, STRING)
-		case isDigit(s.cur()):
-			return s.scanString(ch, STRING)
-		default:
-			return skippedScannerToken, ""
+			return s.scanStringAddPlus(ch, STRING)
 		}
+		return s.scanString(ch, STRING)
 	case ch == '#':
 		s.inc()
 		id, str := s.scanCommentTypeLine(1)
@@ -412,6 +450,53 @@ func (s *Scanner) TakeExecutableCommentEnd() int {
 	end := s.executableCommentEnd
 	s.executableCommentEnd = 0
 	return end
+}
+
+// mysqlCharsetIntroducers lists all MySQL 8.4 character set introducers
+// (with leading '_', lowercased), excluding _binary which is handled as the
+// UNDERSCORE_BINARY keyword token.
+var mysqlCharsetIntroducers = map[string]struct{}{
+	"_armscii8": {},
+	"_ascii":    {},
+	"_big5":     {},
+	"_cp1250":   {},
+	"_cp1251":   {},
+	"_cp1256":   {},
+	"_cp1257":   {},
+	"_cp850":    {},
+	"_cp852":    {},
+	"_cp866":    {},
+	"_cp932":    {},
+	"_dec8":     {},
+	"_eucjpms":  {},
+	"_euckr":    {},
+	"_gb18030":  {},
+	"_gb2312":   {},
+	"_gbk":      {},
+	"_geostd8":  {},
+	"_greek":    {},
+	"_hebrew":   {},
+	"_hp8":      {},
+	"_keybcs2":  {},
+	"_koi8r":    {},
+	"_koi8u":    {},
+	"_latin1":   {},
+	"_latin2":   {},
+	"_latin5":   {},
+	"_latin7":   {},
+	"_macce":    {},
+	"_macroman": {},
+	"_sjis":     {},
+	"_swe7":     {},
+	"_tis620":   {},
+	"_ucs2":     {},
+	"_ujis":     {},
+	"_utf16":    {},
+	"_utf16le":  {},
+	"_utf32":    {},
+	"_utf8":     {},
+	"_utf8mb3":  {},
+	"_utf8mb4":  {},
 }
 
 func (s *Scanner) isCharsetIntroducer() bool {
@@ -434,6 +519,59 @@ func (s *Scanner) isCharsetIntroducer() bool {
 	return pos < len(s.buf) && (s.buf[pos] == '\'' ||
 		(pos > end && pos+1 < len(s.buf) && (s.buf[pos] == 'x' || s.buf[pos] == 'X') && s.buf[pos+1] == '\'') ||
 		(pos > end && pos+1 < len(s.buf) && s.buf[pos] == '0' && (s.buf[pos+1] == 'x' || s.buf[pos+1] == 'X')))
+}
+
+func (s *Scanner) matchCharsetIntroducer() (int, bool) {
+	if !s.digestMode && !s.preserveCharsetIntroducer {
+		if s.isCharsetIntroducer() {
+			return len("_utf8mb4"), true
+		}
+		return 0, false
+	}
+	if s.Pos >= len(s.buf) || s.buf[s.Pos] != '_' {
+		return 0, false
+	}
+	end := s.Pos + 1
+	for end < len(s.buf) {
+		ch := s.buf[end]
+		if ('a' <= ch && ch <= 'z') || ('A' <= ch && ch <= 'Z') || ('0' <= ch && ch <= '9') {
+			end++
+			continue
+		}
+		break
+	}
+	introducerLen := end - s.Pos
+	if introducerLen < 4 || introducerLen > 9 {
+		return 0, false
+	}
+	if end < len(s.buf) && isUnquotedIdentifierLetterAt(s.buf, end) {
+		return 0, false
+	}
+	if _, ok := mysqlCharsetIntroducers[toLowerASCII(s.buf[s.Pos:end])]; !ok {
+		return 0, false
+	}
+
+	lookahead := *s
+	lookahead.Pos = end
+	if !lookahead.skipBlankAndCommentsInPlace() {
+		return 0, false
+	}
+	pos := lookahead.Pos
+	if pos >= len(s.buf) {
+		return 0, false
+	}
+	if s.buf[pos] == '\'' || (s.buf[pos] == '"' && !s.sqlMode.Has(SQLModeANSIQuotes)) {
+		return introducerLen, true
+	}
+	if pos > end && pos+1 < len(s.buf) {
+		ch := s.buf[pos]
+		next := s.buf[pos+1]
+		if ((ch == 'x' || ch == 'X' || ch == 'b' || ch == 'B') && next == '\'') ||
+			(ch == '0' && (next == 'x' || next == 'X' || next == 'b' || next == 'B')) {
+			return introducerLen, true
+		}
+	}
+	return 0, false
 }
 
 // ScanComment finds all Comment (/*  */, //) until gets EOF or LEX_ERROR
@@ -489,6 +627,9 @@ func (s *Scanner) stepBackOneChar(ch uint16, comments bool) (int, string) {
 	s.inc()
 	switch ch {
 	case eofChar:
+		if s.CommentFlag {
+			return LEX_ERROR, ""
+		}
 		return 0, ""
 	case '=', ',', '(', ')', '+', '*', '%', '^', '~', '{', '}', '[', ']':
 		// '[' and ']' delimit SQL/PGQ edge patterns in GRAPH_TABLE.
@@ -1030,7 +1171,11 @@ func (s *Scanner) scanIdentifierToken(isVariable bool) (int, string) {
 	}
 	lower := strings.ToLower(keywordName)
 	if keywordID, found := keywords[lower]; found {
-		if isSQLModeSensitiveFunctionName(lower) && !s.sqlMode.Has(SQLModeIgnoreSpace) {
+		isSensitive := isSQLModeSensitiveFunctionName(lower)
+		if !isSensitive && s.digestSQLModeSensitiveFunctions {
+			isSensitive = isDigestSQLModeSensitiveFunctionName(lower)
+		}
+		if isSensitive && !s.sqlMode.Has(SQLModeIgnoreSpace) {
 			pos := s.skipBlankAndCommentsFrom(s.Pos)
 			if pos != s.Pos && pos < len(s.buf) && s.buf[pos] == '(' {
 				return ID, keywordName
@@ -1193,6 +1338,179 @@ func (s *Scanner) withinGroupPhraseAhead(pos int) bool {
 	pos += len("group")
 	pos = s.skipBlankAndCommentsFrom(pos)
 	return pos < len(s.buf) && s.buf[pos] == '('
+}
+
+func isSystemVarScopeName(name string) bool {
+	switch strings.ToLower(name) {
+	case "global", "session", "local", "persist", "persist_only":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Scanner) scanSystemVarIdent(adjacentToDot bool) (string, bool) {
+	if s.Pos >= len(s.buf) {
+		return "", false
+	}
+	if s.cur() == '`' {
+		s.inc()
+		varID, varName := s.scanLiteralIdentifier()
+		if varID == LEX_ERROR || varName == "" {
+			return "", false
+		}
+		return varName, true
+	}
+	if s.cur() == '"' && s.sqlMode.Has(SQLModeANSIQuotes) {
+		s.inc()
+		varID, varName := s.scanLiteralIdentifierWithDelim('"')
+		if varID == LEX_ERROR || varName == "" {
+			return "", false
+		}
+		return varName, true
+	}
+	if isUnquotedIdentifierLetterAt(s.buf, s.Pos) {
+		varID, varName := s.scanIdentifierToken(false)
+		if varID == LEX_ERROR || varName == "" {
+			return "", false
+		}
+		return varName, true
+	}
+	if isDigit(s.cur()) {
+		if adjacentToDot {
+			varID, varName := s.scanIdentifierToken(false)
+			if varID == LEX_ERROR || varName == "" {
+				return "", false
+			}
+			return varName, true
+		}
+		start := s.Pos
+		tok, _ := s.scanNumber()
+		if tok != ID {
+			return "", false
+		}
+		return s.buf[start:s.Pos], true
+	}
+	return "", false
+}
+
+func (s *Scanner) scanDottedSystemVarComponent() (string, bool) {
+	savedPos, savedLine, savedCol := s.Pos, s.Line, s.Col
+	savedCommentFlag, savedExecEnd := s.CommentFlag, s.executableCommentEnd
+	restore := func() (string, bool) {
+		s.Pos, s.Line, s.Col = savedPos, savedLine, savedCol
+		s.CommentFlag, s.executableCommentEnd = savedCommentFlag, savedExecEnd
+		return "", false
+	}
+	if !s.skipBlankAndCommentsInPlace() || s.Pos >= len(s.buf) || s.cur() != '.' {
+		return restore()
+	}
+	s.inc()
+	afterDotPos := s.Pos
+	if !s.skipBlankAndCommentsInPlace() || s.Pos >= len(s.buf) {
+		return restore()
+	}
+	if comp, ok := s.scanSystemVarIdent(s.Pos == afterDotPos); ok {
+		return comp, true
+	}
+	return restore()
+}
+
+func (s *Scanner) scanSystemVarTail(prefix string, firstQuoted bool) (string, bool) {
+	s.lastSysVarScope = ""
+	s.lastSysVarComponents = s.lastSysVarComponents[:0]
+	if firstQuoted && isExprAllowedSystemVarScope(prefix) {
+		s.lastSysVarComponents = append(s.lastSysVarComponents, prefix)
+		return prefix, true
+	}
+	if !firstQuoted && isSystemVarScopeName(prefix) {
+		if comp1, ok := s.scanDottedSystemVarComponent(); ok {
+			s.lastSysVarScope = prefix
+			s.lastSysVarComponents = append(s.lastSysVarComponents, comp1)
+			if comp2, ok2 := s.scanDottedSystemVarComponent(); ok2 {
+				if isExprAllowedSystemVarScope(comp1) {
+					return "", false
+				}
+				s.lastSysVarComponents = append(s.lastSysVarComponents, comp2)
+				return prefix + "." + comp1 + "." + comp2, true
+			}
+			return prefix + "." + comp1, true
+		}
+	}
+	s.lastSysVarComponents = append(s.lastSysVarComponents, prefix)
+	if comp2, ok2 := s.scanDottedSystemVarComponent(); ok2 {
+		s.lastSysVarComponents = append(s.lastSysVarComponents, comp2)
+		return prefix + "." + comp2, true
+	}
+	return prefix, true
+}
+
+// skipBlankAndCommentsInPlace advances the scanner past whitespace and comments,
+// preserving MySQL executable-comment version-guard semantics and CommentFlag.
+func (s *Scanner) skipBlankAndCommentsInPlace() bool {
+	for s.Pos < len(s.buf) {
+		s.skipBlank()
+		if s.Pos >= len(s.buf) {
+			return true
+		}
+		if s.CommentFlag && s.cur() == '*' && s.peek(1) == '/' {
+			s.CommentFlag = false
+			s.incN(2)
+			if s.executableCommentEnd == 0 {
+				s.executableCommentEnd = s.Pos
+			}
+			continue
+		}
+		if s.cur() == '/' {
+			switch s.peek(1) {
+			case '/':
+				s.incN(2)
+				if id, _ := s.scanCommentTypeLine(2); id == LEX_ERROR {
+					return false
+				}
+				continue
+			case '*':
+				start := s.Pos
+				s.incN(2)
+				if s.cur() == '!' {
+					s.inc()
+					commentVersion, valid := s.readVersion()
+					if !valid {
+						return false
+					}
+					if commentVersion > version.MySQLCompatibilityVersion {
+						if id, _ := s.scanCommentTypeBlock(start); id == LEX_ERROR {
+							return false
+						}
+						continue
+					}
+					s.CommentFlag = true
+					continue
+				}
+				if id, _ := s.scanCommentTypeBlock(start); id == LEX_ERROR {
+					return false
+				}
+				continue
+			}
+		}
+		if s.cur() == '#' {
+			s.inc()
+			if id, _ := s.scanCommentTypeLine(1); id == LEX_ERROR {
+				return false
+			}
+			continue
+		}
+		if s.cur() == '-' && s.peek(1) == '-' &&
+			(s.Pos+2 == len(s.buf) || isMySQLDashCommentBlank(s.buf[s.Pos+2])) {
+			s.incN(2)
+			if id, _ := s.scanCommentTypeLine(2); id == LEX_ERROR {
+				return false
+			}
+			continue
+		}
+		return true
+	}
+	return true
 }
 
 func (s *Scanner) skipBlankAndCommentsFrom(pos int) int {
