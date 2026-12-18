@@ -2080,6 +2080,9 @@ func executeDo(ses *Session, execCtx *ExecCtx, stmt *tree.Do) error {
 	if !prepared && doHasParameterMarkers(stmt) {
 		return moerr.NewParseError(execCtx.reqCtx, "parameter markers are only allowed in prepared statements")
 	}
+	prevReqCtx := execCtx.reqCtx
+	execCtx.reqCtx = withDoExplicitUserVarScope(prevReqCtx)
+	defer func() { execCtx.reqCtx = prevReqCtx }()
 	for _, item := range stmt.Exprs {
 		var domain types.RuntimeStringDomain
 		var isBin bool
@@ -3337,6 +3340,11 @@ func createPrepareStmtInSession(
 	}
 	sqlMode := prepareSQLMode(execCtx, owner)
 	_, isDoPrepared := saveStmt.(*tree.Do)
+	if isDoPrepared {
+		prevReqCtx := execCtx.reqCtx
+		execCtx.reqCtx = withDoExplicitUserVarScope(prevReqCtx)
+		defer func() { execCtx.reqCtx = prevReqCtx }()
+	}
 	storedSQLMode := isDoPrepared && execCtx.input.procedureStatement && execCtx.input.useParserSQLMode
 	if storedSQLMode {
 		defer execCtx.bindPreparedSQLMode(sqlMode)()

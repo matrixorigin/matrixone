@@ -2157,6 +2157,23 @@ func (tcc *TxnCompilerContext) ResolveVariablePrepareParamKind(
 	return udVar.prepareParamKind(), nil
 }
 
+type doExplicitUserVarScopeKey struct{}
+
+func withDoExplicitUserVarScope(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, doExplicitUserVarScopeKey{}, true)
+}
+
+func isDoExplicitUserVarScope(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	scoped, _ := ctx.Value(doExplicitUserVarScopeKey{}).(bool)
+	return scoped
+}
+
 func resolveStoredProcedureVariable(ctx context.Context, varName string) (interface{}, bool) {
 	value, _, _, ok := resolveStoredProcedureVariableWithType(ctx, varName)
 	return value, ok
@@ -2165,11 +2182,14 @@ func resolveStoredProcedureVariable(ctx context.Context, varName string) (interf
 // resolveStoredProcedureVariableWithType resolves the value and its declared
 // type from the same lexical scope. A missing type in an inner scope must not
 // fall through to an outer declaration with the same name.
+// Inside DO expressions, only planner-marked bare identifiers resolve to
+// procedure locals so explicit @user variables read the session namespace;
+// outside DO, unmarked names keep the existing procedure lookup.
 func resolveStoredProcedureVariableWithType(
 	ctx context.Context, varName string,
 ) (value interface{}, declaredType plan.Type, hasDeclaredType, ok bool) {
 	local, marked := strings.CutPrefix(varName, plan2.StoredProcedureVariablePrefix)
-	if !marked {
+	if !marked && isDoExplicitUserVarScope(ctx) {
 		return nil, plan.Type{}, false, false
 	}
 	inSp, _ := ctx.Value(defines.InSp{}).(bool)

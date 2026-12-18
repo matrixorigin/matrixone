@@ -15,16 +15,21 @@ a DO from its parsed body.
 The catalog write preserves the definition bytes through its internal SQL literal.
 The SQL procedure interpreter borrows each parsed `DO` and quoted `PREPARE`
 from the body parsed under its stored creation mode. The interpreter owns
-the body tree throughout the call. A quoted `PREPARE` captures the owning
-connection's rewrite policy and binds its decoded SQL under the creation
-mode, which also applies when the handle is rebound. An open handle bound
-to a procedure's mode keeps the connection on the source CN until deallocation.
+the body tree throughout the call. Any quoted `PREPARE` captures the owning
+connection's rewrite policy; creation-mode binding, rebind behavior, and the
+source-CN migration restriction apply specifically to procedure-prepared `DO`
+(including statements whose stored-mode parse fails or splits into multiple
+statements when caller mode would parse them as a single `DO`). Ordinary
+quoted non-`DO` `PREPARE` continues parsing its inner SQL in caller mode, as
+covered by the non-`DO` `SELECT` control in `pkg/tests/issues/isolated/do_test.go`.
 The procedure statement follows the background executor's ordinary
-authorization and transaction path. Bare names can bind to procedure locals.
-User and system variable references use the owning connection. The next
-statement sees a generated key from a successful procedure insert under the
-same duplicate-key rules as a client insert. Statements that fail or generate
-no key preserve the existing session ID.
+authorization and transaction path. Inside `DO` expressions, bare names bind
+to procedure locals while explicit `@user` variables read the owning session;
+other procedure statements preserve their existing variable bindings. System
+variable references use the owning connection. The next statement sees a
+generated key from a successful procedure insert under the same duplicate-key
+rules as a client insert. Statements that fail or generate no key preserve
+the existing session ID.
 
 ## Proxy and CN state
 

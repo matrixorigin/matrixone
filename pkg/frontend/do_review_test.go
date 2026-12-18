@@ -1067,12 +1067,14 @@ func TestProcedureStoredSQLModeMigrationGate(t *testing.T) {
 	t.Run("prepareStringUsesStoredSQLMode distinguishes DO and stored-mode DO parse errors from non-DO", func(t *testing.T) {
 		require.True(t, prepareStringUsesStoredSQLMode(ctx, &tree.PrepareString{Sql: `do @v := 'x\'`}, 1, "NO_BACKSLASH_ESCAPES", ""))
 		require.True(t, prepareStringUsesStoredSQLMode(ctx, &tree.PrepareString{Sql: `do @v := (select "a-1" from t)`}, 1, "ANSI_QUOTES", ""))
-		// Reverse-mode DO parse errors must stay on stored mode so caller rules cannot accept them.
+		// Reverse-mode DO parse errors and multi-statement splits must stay on stored mode so caller rules cannot accept them.
 		require.True(t, prepareStringUsesStoredSQLMode(ctx, &tree.PrepareString{Sql: `do @v := 'x\'`}, 1, "", "NO_BACKSLASH_ESCAPES"))
 		require.True(t, prepareStringUsesStoredSQLMode(ctx, &tree.PrepareString{Sql: `do @v := 'x\''`}, 1, "NO_BACKSLASH_ESCAPES", ""))
+		require.True(t, prepareStringUsesStoredSQLMode(ctx, &tree.PrepareString{Sql: `do @v := 'x\'; do 1 -- '`}, 1, "NO_BACKSLASH_ESCAPES", ""))
 		// Ordinary non-DO statements keep caller-mode behavior in both directions.
 		require.False(t, prepareStringUsesStoredSQLMode(ctx, &tree.PrepareString{Sql: `select id from t order by id`}, 1, "", ""))
 		require.False(t, prepareStringUsesStoredSQLMode(ctx, &tree.PrepareString{Sql: `select "a-1" from t`}, 1, "ANSI_QUOTES", ""))
 		require.False(t, prepareStringUsesStoredSQLMode(ctx, &tree.PrepareString{Sql: `select 'x\'`}, 1, "", "NO_BACKSLASH_ESCAPES"))
+		require.False(t, prepareStringUsesStoredSQLMode(ctx, &tree.PrepareString{Sql: `select 'x\'; do 1 -- '`}, 1, "NO_BACKSLASH_ESCAPES", ""))
 	})
 }

@@ -172,28 +172,29 @@ func prepareStringUsesStoredSQLMode(
 	if stmt == nil {
 		return false
 	}
-	parseSingleDo := func(mode string) (bool, error) {
+	parseSingleDo := func(mode string) (isDo bool, single bool, err error) {
 		stmts, err := parsers.ParseWithSQLMode(ctx, dialect.MYSQL, stmt.Sql, lowerCase, mode)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		defer freeStatements(stmts)
 		if len(stmts) != 1 {
-			return false, nil
+			return false, false, nil
 		}
 		_, ok := stmts[0].(*tree.Do)
-		return ok, nil
+		return ok, true, nil
 	}
-	isDo, err := parseSingleDo(storedSQLMode)
-	if err == nil {
+	isDo, single, err := parseSingleDo(storedSQLMode)
+	if err == nil && single {
 		return isDo
 	}
-	// Stored-mode parsing failed: if the statement would parse as DO under the
-	// caller's SQL mode, keep it on the stored-mode path so the owning
-	// routine's parse error is preserved instead of succeeding under caller
-	// rules. Ordinary non-DO handles keep their established caller-mode path.
+	// Stored-mode parsing either failed or did not yield a single statement:
+	// if caller mode would parse the text as a single DO, keep it on the
+	// stored-mode path so the owning routine's parse or single-statement check
+	// rejects it instead of succeeding under caller rules. Ordinary non-DO
+	// handles keep their established caller-mode path.
 	if callerSQLMode != storedSQLMode {
-		if callerDo, callerErr := parseSingleDo(callerSQLMode); callerErr == nil && callerDo {
+		if callerDo, callerSingle, callerErr := parseSingleDo(callerSQLMode); callerErr == nil && callerSingle && callerDo {
 			return true
 		}
 	}

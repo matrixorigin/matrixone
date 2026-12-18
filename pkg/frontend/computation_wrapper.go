@@ -1054,6 +1054,11 @@ func rebuildPreparePlan(
 		previousStmt := execCtx.stmt
 		execCtx.stmt = originPrepareStmt
 		defer func() { execCtx.stmt = previousStmt }()
+		if _, isDo := innerStmt.(*tree.Do); isDo {
+			prevReqCtx := execCtx.reqCtx
+			execCtx.reqCtx = withDoExplicitUserVarScope(prevReqCtx)
+			defer func() { execCtx.reqCtx = prevReqCtx }()
+		}
 		compilerCtx := executionSes.GetTxnCompileCtx()
 		currentDatabase := compilerCtx.GetDatabase()
 		currentContext := compilerCtx.GetContext()

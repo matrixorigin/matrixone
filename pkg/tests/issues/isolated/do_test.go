@@ -297,12 +297,41 @@ func TestDoExecutionScope(t *testing.T) {
 		require.NoError(t, conn.QueryRowContext(ctx, "SELECT @v").Scan(&untouched))
 		require.Equal(t, "untouched2", untouched)
 
+		// 2b) Stored mode NO_BACKSLASH_ESCAPES splits `do @v := 'x\'; do 1 -- '` into two statements;
+		// caller mode '' must not accept it as a single DO.
+		exec(t, "SET SESSION sql_mode='NO_BACKSLASH_ESCAPES'")
+		exec(t, `CREATE PROCEDURE p_rev_do_multi() 'begin prepare pd_rev_multi from ''do @v := ''''x\''''; do 1 -- ''''''; execute pd_rev_multi; deallocate prepare pd_rev_multi; end'`)
+		exec(t, "SET SESSION sql_mode=''")
+		exec(t, "SET @v = 'untouched3'")
+		_, err = conn.ExecContext(ctx, "CALL p_rev_do_multi()")
+		require.Error(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT @v").Scan(&untouched))
+		require.Equal(t, "untouched3", untouched)
+
 		// 3) Ordinary non-DO handle preserves established caller-mode behavior under NO_BACKSLASH_ESCAPES.
 		exec(t, "SET SESSION sql_mode=''")
 		exec(t, `CREATE PROCEDURE p_rev_select() 'begin prepare ps_rev from ''select hex(''''x\\\\'''')''; execute ps_rev; deallocate prepare ps_rev; end'`)
 		exec(t, "SET SESSION sql_mode='NO_BACKSLASH_ESCAPES'")
 		require.NoError(t, conn.QueryRowContext(ctx, "CALL p_rev_select()").Scan(&hex))
 		require.Equal(t, "785C", hex)
+
+		// 4) Outside DO, procedure statements preserve existing @var -> local lookup (both when the
+		// session variable is unset and when it is set); inside DO, explicit @var reads the session
+		// variable while bare names read procedure locals.
+		exec(t, "SET SESSION sql_mode=''")
+		exec(t, `CREATE PROCEDURE p_select_at_local() 'BEGIN DECLARE loc_only INT DEFAULT 2; SELECT @loc_only; END'`)
+		var localVal int
+		require.NoError(t, conn.QueryRowContext(ctx, "CALL p_select_at_local()").Scan(&localVal))
+		require.Equal(t, 2, localVal)
+		exec(t, "SET @loc_only = 7")
+		require.NoError(t, conn.QueryRowContext(ctx, "CALL p_select_at_local()").Scan(&localVal))
+		require.Equal(t, 2, localVal)
+		exec(t, `CREATE PROCEDURE p_do_local_vs_session() 'BEGIN DECLARE loc_only INT DEFAULT 2; DO @do_sess := @loc_only, @do_loc := loc_only; END'`)
+		exec(t, "CALL p_do_local_vs_session()")
+		var doSess, doLoc int
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT @do_sess, @do_loc").Scan(&doSess, &doLoc))
+		require.Equal(t, 7, doSess)
+		require.Equal(t, 2, doLoc)
 
 		exec(t, "CREATE TABLE mode_columns(`a-1` INT)")
 		exec(t, "INSERT INTO mode_columns VALUES (42)")
