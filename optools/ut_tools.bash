@@ -77,18 +77,26 @@ function run_plan_race_shards() (
         return 2
     fi
 
-    # Link once and run each shard in a fresh process, as on main. Repeated
-    # go test invocations otherwise pay for the same large race binary again.
-    local plan_dir binary_dir binary
+    local plan_dir binary_dir binary go_flags
     export MO_TEST_CLUSTER_ADMISSION_SLOTS=1 LD_LIBRARY_PATH CGO_CFLAGS CGO_LDFLAGS
-    plan_dir=$(go list ${GO_MODULE_MODE} -tags "${TAGS}" -race -f '{{.Dir}}' "${plan_package}") || return 1
-    [[ -d "${plan_dir}" ]] || return 1
-    binary_dir=$(mktemp -d "${G_WKSP}/plan-race.XXXXXXXX") || return 1
-    trap 'rm -rf -- "${binary_dir}"' EXIT
-    binary="${binary_dir}/plan.test"
-    go test ${GO_MODULE_MODE} -c -race -tags "${TAGS}" -o "${binary}" "${plan_package}" || return 1
-    # Match go test's package working directory, including for TestMain.
-    (cd "${plan_dir}" && "${binary}" -test.short -test.list '^(Test|Fuzz|Example)') > "${test_list}"
+    # Only go test translates GOFLAGS (including go env -w settings) into
+    # test binary arguments. Keep discovery and execution on the same path.
+    go_flags=$(go env GOFLAGS) || return 1
+    if [[ -n "${go_flags}" ]]; then
+        logger "INF" "Using go test for plan shards to preserve GOFLAGS"
+        go test ${GO_MODULE_MODE} -short -race -tags "${TAGS}" \
+            -list '^(Test|Fuzz|Example)' "${plan_package}" > "${test_list}"
+    else
+        # Link once and run each shard in a fresh process.
+        plan_dir=$(go list ${GO_MODULE_MODE} -tags "${TAGS}" -race -f '{{.Dir}}' "${plan_package}") || return 1
+        [[ -d "${plan_dir}" ]] || return 1
+        binary_dir=$(mktemp -d "${G_WKSP}/plan-race.XXXXXXXX") || return 1
+        trap 'rm -rf -- "${binary_dir}"' EXIT
+        binary="${binary_dir}/plan.test"
+        go test ${GO_MODULE_MODE} -c -race -tags "${TAGS}" -o "${binary}" "${plan_package}" || return 1
+        # Match go test's package working directory, including for TestMain.
+        (cd "${plan_dir}" && "${binary}" -test.short -test.list '^(Test|Fuzz|Example)') > "${test_list}"
+    fi
     list_status=$?
     if (( list_status != 0 )); then
         logger "ERR" "Failed to list tests for ${plan_package}"
@@ -127,7 +135,11 @@ function run_plan_race_shards() (
         fi
         shard_patterns[shard]+=')$'
         logger "INF" "Run ${plan_package} race shard $(( shard + 1 ))/${PLAN_RACE_SHARDS} (${shard_counts[shard]} tests)"
-        if ! (cd "${plan_dir}" && go tool test2json -t -p "${plan_package}" \
+        if [[ -n "${go_flags}" ]]; then
+            go test ${GO_MODULE_MODE} -short -v -json -tags "${TAGS}" \
+                -p 1 -count=1 -timeout "${UT_TIMEOUT}m" -race \
+                -run "${shard_patterns[shard]}" "${plan_package}" >> "${UT_REPORT}" || shard_status=1
+        elif ! (cd "${plan_dir}" && go tool test2json -t -p "${plan_package}" \
             "${binary}" -test.short -test.v=test2json -test.paniconexit0 -test.count=1 \
             -test.timeout="${UT_TIMEOUT}m" -test.run="${shard_patterns[shard]}") >> "${UT_REPORT}"; then
             shard_status=1
