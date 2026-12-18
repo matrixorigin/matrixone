@@ -987,6 +987,8 @@ const (
 	// Shared with the corresponding 4.2-dev prefix_in correction.
 	PREFIX_IN_ROW = 655
 
+	STATEMENT_DIGEST_TEXT = 657
+
 	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
 
 	MO_LOGTAIL_APPLIED_TIME = 659
@@ -1704,15 +1706,16 @@ var functionIdRegister = map[string]int32{
 	"date_trunc": DATE_TRUNC,
 
 	// technical-indicator window functions (issue #29949)
-	"sma":               SMA,
-	"wma":               WMA,
-	"trima":             TRIMA,
-	"ema":               EMA,
-	"wilder":            WILDER,
-	"kama":              KAMA,
-	"dema":              DEMA,
-	"tema":              TEMA,
-	"t3":                T3,
-	"mmaxdrawdown":      MMAXDRAWDOWN,
-	"cumpositivestreak": CUMPOSITIVESTREAK,
+	"sma":                   SMA,
+	"wma":                   WMA,
+	"trima":                 TRIMA,
+	"ema":                   EMA,
+	"wilder":                WILDER,
+	"kama":                  KAMA,
+	"dema":                  DEMA,
+	"tema":                  TEMA,
+	"t3":                    T3,
+	"mmaxdrawdown":          MMAXDRAWDOWN,
+	"cumpositivestreak":     CUMPOSITIVESTREAK,
+	"statement_digest_text": STATEMENT_DIGEST_TEXT,
 }

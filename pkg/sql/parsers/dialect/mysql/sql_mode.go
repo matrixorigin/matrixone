@@ -89,6 +89,14 @@ func isSQLModeSensitiveFunctionName(name string) bool {
 	return ok
 }
 
+func isDigestSQLModeSensitiveFunctionName(name string) bool {
+	lower := strings.ToLower(name)
+	if _, ok := sqlModeSensitiveFunctionNames[lower]; ok {
+		return true
+	}
+	return lower == "json_arrayagg" || lower == "json_objectagg"
+}
+
 // IsSQLModeSensitiveFunctionName reports whether MySQL's function-name
 // whitespace rule applies to name.
 func IsSQLModeSensitiveFunctionName(name string) bool {

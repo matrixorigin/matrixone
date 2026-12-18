@@ -2972,6 +2972,21 @@ var (
 		input:  "select json_arrayagg, json_objectagg from t1",
 		output: "select json_arrayagg, json_objectagg from t1",
 	}, {
+		input:  "SELECT JSON_ARRAYAGG (v) OVER () FROM t",
+		output: "select JSON_ARRAYAGG(v) over () from t",
+	}, {
+		input:  "SELECT JSON_OBJECTAGG (k, v) OVER () FROM t",
+		output: "select JSON_OBJECTAGG(k, v) over () from t",
+	}, {
+		input:  "SELECT @@global.validate_password.policy",
+		output: "select @@global.validate_password.policy",
+	}, {
+		input:  "SELECT @@validate_password.policy",
+		output: "select @@validate_password.policy",
+	}, {
+		input:  "SET @@global.validate_password.policy = 1",
+		output: "set global validate_password.policy = 1",
+	}, {
 		input:  "load data url s3option {\"bucket\"='dan-test1', \"filepath\"='ex_table_dan_gzip.gz',\"role_arn\"='arn:aws:iam::468413122987:role/dev-cross-s3', \"external_id\"='5404f91c_4e59_4898_85b3', \"compression\"='auto'} into table hx3.t2 fields terminated by ',' enclosed by '\\\"' lines terminated by '\\n';\n",
 		output: "load data url s3option {'bucket'='dan-test1', 'filepath'='ex_table_dan_gzip.gz', 'role_arn'='arn:aws:iam::468413122987:role/dev-cross-s3', 'external_id'='5404f91c_4e59_4898_85b3', 'compression'='auto'} into table hx3.t2 fields terminated by , enclosed by \" lines terminated by \n",
 	}, {
