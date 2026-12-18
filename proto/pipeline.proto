@@ -245,6 +245,8 @@ message LockTarget {
   plan.ObjectRef obj_ref = 11;
   int32 partition_col_idx_in_bat = 12;
   bool require_exact_rows = 13;
+  // SQL FOR SHARE readers can later promote to an exclusive lock.
+  bool for_share = 15;
 }
 
 message LockOp {

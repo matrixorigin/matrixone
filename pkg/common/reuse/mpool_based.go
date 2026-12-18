@@ -52,8 +52,7 @@ func (p *mpoolBased[T, P]) Alloc() P {
 		panic(err)
 	}
 	v := P(unsafe.Pointer(unsafe.SliceData(data)))
-	p.c.created(v)
-	p.c.got(v)
+	p.c.got(v, true)
 	return v
 }
 

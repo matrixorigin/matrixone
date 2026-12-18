@@ -63,7 +63,7 @@ var (
 		InformationSchemaTablePrivilegesDDL,
 		InformationSchemaColumnPrivilegesDDL,
 		InformationSchemaCollationsDDL,
-		InformationSchemaTableConstraintsDDL,
+		InformationSchemaTableConstraintsWithChecksDDL(),
 		InformationSchemaEventsDDL,
 		InformationSchemaFilesDDL,
 		informationSchemaKeywordsData,

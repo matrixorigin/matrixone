@@ -27,9 +27,10 @@ type FmtCtx struct {
 	*strings.Builder
 	dialectType dialect.DialectType
 	// quoteString string
-	quoteString       bool
-	singleQuoteString bool
-	quoteIdentifier   bool
+	quoteString                bool
+	singleQuoteString          bool
+	quoteIdentifier            bool
+	legacyCheckConstraintNames bool
 	// noBackslashEscape mirrors the NO_BACKSLASH_ESCAPES sql_mode: when set, string
 	// literals are emitted without backslash escaping (backslash is a literal char),
 	// so a value deparsed here re-parses to the same string under that mode. Nodes that
@@ -45,6 +46,7 @@ type FmtCtx struct {
 	replayableComparisonOps       bool
 	byteExactBinaryLiterals       bool
 	paramExprOffset               bool
+	normalizeExprNames            bool
 	stringLiteralPositions        *[]StringLiteralPosition
 }
 
@@ -93,6 +95,12 @@ func WithQuoteIdentifier() FmtCtxOption {
 	})
 }
 
+// WithLegacyCheckConstraintNames preserves the v4.2.9 AST spelling in DUMP
+// fingerprints. The resulting CHECK names may be invalid in executable SQL.
+func WithLegacyCheckConstraintNames() FmtCtxOption {
+	return func(ctx *FmtCtx) { ctx.legacyCheckConstraintNames = true }
+}
+
 // WithQuoteSpecialIdentifiers retains quotes around names that cannot be
 // represented as bare identifiers. A supplied classifier determines which
 // identifiers the SQL parser accepts bare.
@@ -136,6 +144,12 @@ func WithModeIndependentStringLiterals() FmtCtxOption {
 
 func (ctx *FmtCtx) ModeIndependentStringLiterals() bool {
 	return ctx.modeIndependentStringLiterals
+}
+
+// WithNormalizedExprNames formats names as resolved by expression binding.
+// It is used for internal matching and leaves literal contents unchanged.
+func WithNormalizedExprNames() FmtCtxOption {
+	return func(ctx *FmtCtx) { ctx.normalizeExprNames = true }
 }
 
 // WithParamExprOffset includes a parameter's parser-assigned offset in its

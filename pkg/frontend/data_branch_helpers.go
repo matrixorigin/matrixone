@@ -279,7 +279,9 @@ func runSqlWithMode(
 	streamChan chan executor.Result, errChan chan error, forceBackExec bool,
 ) (sqlRet executor.Result, err error) {
 
-	useBackExec := forceBackExec
+	// The internal executor needs the transaction owned by a backExec.
+	back, realBackExec := bh.(*backExec)
+	useBackExec := forceBackExec || !realBackExec
 	trimmedLower := strings.ToLower(strings.TrimSpace(sql))
 	if !useBackExec && strings.HasPrefix(trimmedLower, "drop database") {
 		// Internal executor does not support DROP DATABASE (IsPublishing panics).
@@ -310,7 +312,6 @@ func runSqlWithMode(
 	}
 
 	if useBackExec {
-		_, realBackExec := bh.(*backExec)
 		if forceBackExec && realBackExec {
 			bh.ClearExecResultBatches()
 		}
@@ -360,7 +361,7 @@ func runSqlWithMode(
 	// we do not use the bh.Exec here, it's too slow.
 	// use internal sql instead.
 
-	backSes := bh.(*backExec).backSes
+	backSes := back.backSes
 
 	opts := executor.Options{}.
 		WithDisableIncrStatement().

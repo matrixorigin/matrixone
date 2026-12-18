@@ -169,6 +169,17 @@ func InformationSchemaColumnsUTF8MB4DDL() string {
 	).Replace(InformationSchemaColumnsDDL)
 }
 
+// InformationSchemaTableConstraintsWithChecksDDL extends the historical
+// index-only view. Released upgrades still reference the original definition.
+func InformationSchemaTableConstraintsWithChecksDDL() string {
+	return InformationSchemaTableConstraintsDDL + fmt.Sprintf(
+		" UNION ALL SELECT 'def', tbl.reldatabase, ck.`key`, tbl.reldatabase, tbl.relname, "+
+			"'CHECK', json_extract_string(ck.value, '$') "+
+			"FROM mo_catalog.mo_tables tbl "+
+			"CROSS APPLY unnest(cast(ifnull(mo_show_visible_bin(tbl.extra_info, 8), '{}') as json), '$') ck "+
+			"WHERE tbl.account_id = current_account_id() and %s", catalog.NonTemporaryTableSQLPredicate("tbl"))
+}
+
 // InformationSchemaColumnCharacterSetSQL uses the same selectors as the 4.2 COLUMNS view.
 func InformationSchemaColumnCharacterSetSQL(encodedType string) string {
 	return "case internal_column_character_set(" + encodedType + ") WHEN 0 then 'utf8' " + columnUTF8MB4CharacterSetCases + " end"

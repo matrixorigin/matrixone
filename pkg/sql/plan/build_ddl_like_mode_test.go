@@ -15,14 +15,26 @@
 package plan
 
 import (
+	"context"
+	"strings"
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/stretchr/testify/require"
 )
 
@@ -87,7 +99,7 @@ func TestRecoverLegacyChecksSkipsViewDefinitions(t *testing.T) {
 		Name: "checkpoint", TableType: catalog.SystemViewRel,
 		Createsql: "create view checkpoint as select 1",
 	}
-	require.NoError(t, recoverLegacyChecksForCreateLike(mock.CurrentContext(), view))
+	require.NoError(t, RecoverLegacyChecks(mock.CurrentContext(), view))
 	require.Empty(t, view.Checks)
 }
 
@@ -181,10 +193,10 @@ func TestCreateTableLikeRequiresCheckProtocol(t *testing.T) {
 func TestRecoverLegacyChecksFailureDoesNotPublishPartialConstraints(t *testing.T) {
 	for _, legacySQL := range []string{
 		"create table source_t(a int, check (a > 0), check (missing > 0))",
-		"create table source_t(a int, check (a > 0), check (a < 10) not enforced)",
+		"create table source_t(a int, check (a > 0), check (missing < 10) not enforced)",
 		"create table source_t(a int check (a > 0), b int check (b > 0))",
-		"create table source_t(a int check (a > 0) not enforced)",
-		"create table source_t clone /* CHECK */",
+		"create table source_t(a int check (missing > 0) not enforced)",
+		"create table source_t(a int, check (a > 0), check ())",
 	} {
 		t.Run(legacySQL, func(t *testing.T) {
 			mock := NewMockOptimizer(false)
@@ -196,12 +208,12 @@ func TestRecoverLegacyChecksFailureDoesNotPublishPartialConstraints(t *testing.T
 			source := built.GetDdl().GetCreateTable().GetTableDef()
 			source.Createsql = legacySQL
 			before := proto.Clone(source)
-			require.Error(t, recoverLegacyChecksForCreateLike(mock.CurrentContext(), source))
+			require.Error(t, RecoverLegacyChecks(mock.CurrentContext(), source))
 			require.True(t, proto.Equal(before, source), "failed recovery mutated source metadata")
 
 			// A rejected attempt must not poison the next valid bind.
 			source.Createsql = "create table source_t(a int, constraint positive check (a > 0))"
-			require.NoError(t, recoverLegacyChecksForCreateLike(mock.CurrentContext(), source))
+			require.NoError(t, RecoverLegacyChecks(mock.CurrentContext(), source))
 			require.Len(t, source.Checks, 1)
 			require.Equal(t, "positive", source.Checks[0].Name)
 		})
@@ -224,7 +236,7 @@ func TestCreateTableLikePreservesLegacyCheck(t *testing.T) {
 			legacySQL:     "create table source_t(a int, constraint legacy_positive check (a > 0))",
 			checkName:     "legacy_positive",
 			checkOrigin:   "`a` > 0",
-			persistedText: "constraint legacy_positive check (`a` > 0) enforced",
+			persistedText: "constraint `legacy_positive` check (`a` > 0) enforced",
 		},
 		{
 			name:          "column level",
@@ -232,7 +244,7 @@ func TestCreateTableLikePreservesLegacyCheck(t *testing.T) {
 			legacySQL:     "create table source_t(a int check (a > 0))",
 			checkName:     "__mo_chk_1",
 			checkOrigin:   "`a` > 0",
-			persistedText: "constraint __mo_chk_1 check (`a` > 0) enforced",
+			persistedText: "constraint `__mo_chk_1` check (`a` > 0) enforced",
 		},
 		{
 			name:          "comment before top level",
@@ -240,7 +252,7 @@ func TestCreateTableLikePreservesLegacyCheck(t *testing.T) {
 			legacySQL:     "create table source_t(a int, /* retained */ constraint c check (a > 0))",
 			checkName:     "c",
 			checkOrigin:   "`a` > 0",
-			persistedText: "constraint c check (`a` > 0) enforced",
+			persistedText: "constraint `c` check (`a` > 0) enforced",
 		},
 		{
 			name:          "no backslash escapes source",
@@ -272,7 +284,7 @@ func TestCreateTableLikePreservesLegacyCheck(t *testing.T) {
 			legacySQL:     "create table source_t(r real, check (r > 0))",
 			checkName:     "__mo_chk_1",
 			checkOrigin:   "`r` > 0",
-			persistedText: "constraint __mo_chk_1 check (`r` > 0) enforced",
+			persistedText: "constraint `__mo_chk_1` check (`r` > 0) enforced",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -311,5 +323,119 @@ func TestCreateTableLikePreservesLegacyCheck(t *testing.T) {
 			}
 			require.Contains(t, createSQL, tc.persistedText)
 		})
+	}
+}
+
+type likePartitionService struct {
+	partitionservice.PartitionService
+	meta partition.PartitionMetadata
+}
+
+func (s likePartitionService) Enabled() bool { return true }
+
+func (s likePartitionService) GetPartitionMetadata(context.Context, uint64, client.TxnOperator) (partition.PartitionMetadata, error) {
+	return s.meta, nil
+}
+
+func TestCreateTableLikeRetainsReleaseBindingsAndPartitionReplay(t *testing.T) {
+	for _, method := range []string{"ordinary", "hash", "key"} {
+		t.Run(method, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			suffix := ""
+			if method != "ordinary" {
+				suffix = " partition by " + method + "(id) partitions 2"
+			}
+			source, err := buildTestCreateTableStmt(mock, "create table src (id int primary key, v varchar(64), "+
+				"g varchar(10) as (left(hex(compress(v)),10)) stored, constraint pos check (id>0) not enforced)"+suffix)
+			require.NoError(t, err)
+			mock.ctxt.tables["src"] = source
+			if method != "ordinary" {
+				source.Partition = &plan.Partition{}
+				meta := partition.PartitionMetadata{Description: method + "(id)", Partitions: make([]partition.Partition, 2)}
+				meta.Method = partition.PartitionMethod_Hash
+				if method == "key" {
+					meta.Method = partition.PartitionMethod_Key
+				}
+				mock.ctxt.GetProcess().Base.PartitionService = likePartitionService{meta: meta}
+			}
+			require.NoError(t, visitPlanExprTree(FindColumn(source.Cols, "g").GeneratedCol.Expr, func(node *plan.Expr) error {
+				if f := node.GetF().GetFunc(); f.GetObjName() == "compress" {
+					f.Obj = function.EncodeOverloadID(387, 0)
+				}
+				return nil
+			}))
+
+			p, err := buildSingleStmt(mock, t, "create table dst like src")
+			require.NoError(t, err)
+			cloned := p.GetDdl().GetCreateTable()
+			require.Len(t, cloned.TableDef.Checks, 1)
+			require.False(t, cloned.TableDef.CheckEnforced("pos"))
+			if method != "ordinary" {
+				require.Contains(t, strings.ToLower(cloned.RawSQL), "constraint `pos` check")
+				replay, err := mysql.ParseOne(t.Context(), cloned.RawSQL, 1)
+				require.NoError(t, err)
+				defer replay.Free()
+				require.NotNil(t, replay.(*tree.CreateTable).PartitionOption)
+				var catalogSQL string
+				for _, def := range cloned.TableDef.Defs {
+					for _, property := range def.GetProperties().GetProperties() {
+						if property.Key == catalog.SystemRelAttr_CreateSQL {
+							catalogSQL = property.Value
+						}
+					}
+				}
+				require.Equal(t, cloned.RawSQL, catalogSQL)
+			}
+
+			for _, def := range []*plan.TableDef{source, cloned.TableDef} {
+				func() {
+					proc := testutil.NewProcess(t)
+					defer proc.Free()
+					v, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte(strings.Repeat("A", 40)), 1, proc.Mp())
+					require.NoError(t, err)
+					defer v.Free(proc.Mp())
+					row := batch.NewWithSize(len(def.Cols))
+					row.Vecs[1] = v
+					row.SetRowCount(1)
+					eval, err := colexec.NewExpressionExecutor(proc, FindColumn(def.Cols, "g").GeneratedCol.Expr)
+					require.NoError(t, err)
+					defer eval.Free()
+					result, err := eval.Eval(proc, []*batch.Batch{row}, nil)
+					require.NoError(t, err)
+					require.Equal(t, "2800000072", result.GetStringAt(0))
+				}()
+			}
+		})
+	}
+}
+
+func TestGeneratedColumnQuotedIdentifierReplay(t *testing.T) {
+	for _, released := range []bool{false, true} {
+		mock := NewMockOptimizer(false)
+		const ddl = "create table quoted (`a b` int, g int as (`a b`+1) stored)"
+		source, err := buildTestCreateTableStmt(mock, ddl)
+		require.NoError(t, err)
+		origin := FindColumn(source.Cols, "g").GeneratedCol
+		require.Contains(t, origin.OriginString, "`a b`")
+		if released {
+			origin.OriginString = strings.ReplaceAll(origin.OriginString, "`", "")
+		}
+		source.Createsql = ddl
+		mock.ctxt.tables[source.Name] = source
+		mock.ctxt.objects[source.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: source.Name}
+
+		sql, ast, err := ConstructCreateTableSQL(mock.CurrentContext(), source, nil, false, nil)
+		require.NoError(t, err)
+		defer ast.Free()
+		require.Contains(t, sql, "(`a b` + 1)")
+		clone, err := buildSingleStmt(mock, t, "create table clone like quoted")
+		require.NoError(t, err)
+		require.Equal(t, origin.Expr, FindColumn(clone.GetDdl().GetCreateTable().TableDef.Cols, "g").GeneratedCol.Expr)
+		alter, err := buildSingleStmt(mock, t, "alter table quoted add column spare int, algorithm=copy")
+		require.NoError(t, err)
+		require.Contains(t, alter.GetDdl().GetAlterTable().CreateTmpTableSql, "(`a b` + 1)")
+		retyped, err := buildSingleStmt(mock, t, "alter table quoted change `a b` `a b` bigint, algorithm=copy")
+		require.NoError(t, err)
+		require.Contains(t, retyped.GetDdl().GetAlterTable().CreateTmpTableSql, "(`a b` + 1)")
 	}
 }

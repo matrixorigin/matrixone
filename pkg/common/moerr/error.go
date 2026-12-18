@@ -208,6 +208,8 @@ const (
 	ErrTableMustHaveAVisibleColumn              uint16 = 20474
 	ErrKeyDoesNotExist                          uint16 = 20475
 	ErrMaxPreparedStmtCountReached              uint16 = 20476
+	// 20477 through 20487 are assigned on main.
+	ErrCheckConstraintNotFound uint16 = 20488
 
 	// Group 5: rpc errors
 	//
@@ -357,6 +359,9 @@ const (
 	ErrTooManyPartitionFuncFields          uint16 = 20823
 	ErrTooManyParameter                    uint16 = 20824
 	ErrCteMemoryQuotaExceeded              uint16 = 20825
+
+	ErrOnlyOnRangeListPartition   uint16 = 20833
+	ErrAddPartitionNoNewPartition uint16 = 20834
 
 	// Group 9: streaming
 	ErrUnsupportedOption   uint16 = 20901
@@ -555,6 +560,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrBlobCantHaveDefault:                      {ER_BLOB_CANT_HAVE_DEFAULT, []string{"42000"}, "BLOB, TEXT, GEOMETRY or JSON column '%-.192s' can't have a default value"},
 	ErrTableMustHaveAVisibleColumn:              {ER_TABLE_MUST_HAVE_A_VISIBLE_COLUMN, []string{MySQLDefaultSqlState}, "A table must have at least one visible column."},
 	ErrMaxPreparedStmtCountReached:              {ER_MAX_PREPARED_STMT_COUNT_REACHED, []string{"42000"}, "Can't create more than max_prepared_stmt_count statements (current value: %d)"},
+	ErrCheckConstraintNotFound:                  {ER_CHECK_CONSTRAINT_NOT_FOUND, []string{MySQLDefaultSqlState}, "Check constraint '%-.192s' is not found in the table."},
 
 	// Group 5: rpc errors
 	ErrRPCTimeout:   {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "rpc timeout"},
@@ -661,6 +667,9 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrTooManyPartitionFuncFields:          {ER_TOO_MANY_PARTITION_FUNC_FIELDS_ERROR, []string{MySQLDefaultSqlState}, "Too many fields in '%-.192s'"},
 	ErrTooManyParameter:                    {ER_PS_MANY_PARAM, []string{MySQLDefaultSqlState}, "Prepared statement contains too many placeholders"},
 	ErrCteMemoryQuotaExceeded:              {ErrCteMemoryQuotaExceeded, []string{MySQLDefaultSqlState}, "recursive CTE memory quota exceeded on this CN: projected %d bytes, query limit %d bytes; increase @@cte_max_memory_bytes or rewrite the query to converge"},
+
+	ErrOnlyOnRangeListPartition:   {ER_ONLY_ON_RANGE_LIST_PARTITION, []string{MySQLDefaultSqlState}, "%s PARTITION can only be used on RANGE/LIST partitions"},
+	ErrAddPartitionNoNewPartition: {ER_ADD_PARTITION_NO_NEW_PARTITION, []string{MySQLDefaultSqlState}, "At least one partition must be added"},
 
 	// Group 9: streaming
 	ErrUnsupportedOption:   {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "unsupported option %s"},
@@ -1839,6 +1848,14 @@ func NewErrTooManyPartitionFuncFields(ctx context.Context, k any) *Error {
 	return newError(ctx, ErrTooManyPartitionFuncFields, k)
 }
 
+func NewErrOnlyOnRangeListPartition(ctx context.Context, operation string) *Error {
+	return newError(ctx, ErrOnlyOnRangeListPartition, operation)
+}
+
+func NewErrAddPartitionNoNewPartition(ctx context.Context) *Error {
+	return newError(ctx, ErrAddPartitionNoNewPartition)
+}
+
 func NewErrTooManyPartitions(ctx context.Context) *Error {
 	return newError(ctx, ErrTooManyPartitions)
 }
@@ -2028,6 +2045,10 @@ func NewCantCompileForPrepare(ctx context.Context) *Error {
 
 func NewTableMustHaveVisibleColumn(ctx context.Context) *Error {
 	return newError(ctx, ErrTableMustHaveAVisibleColumn)
+}
+
+func NewCheckConstraintNotFound(ctx context.Context, name string) *Error {
+	return newError(ctx, ErrCheckConstraintNotFound, name)
 }
 
 func NewMaxPreparedStmtCountReached(ctx context.Context, limit uint64) *Error {

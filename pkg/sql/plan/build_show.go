@@ -251,7 +251,7 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 
 	var ddlStr string
 	if ctx.GetContext().Value(restoreTableMetadataKey{}) != nil {
-		ddlStr, _, err = constructCreateTableSQL(ctx, tableDef, snapshot, false, nil, true)
+		ddlStr, _, err = constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, false, nil, true, false, "", generatedDDLSkeleton, true)
 	} else {
 		ddlStr, _, err = ConstructCreateTableSQL(ctx, tableDef, snapshot, false, nil)
 	}

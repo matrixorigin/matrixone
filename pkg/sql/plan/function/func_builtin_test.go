@@ -3127,7 +3127,8 @@ func Test_BuiltIn_MoShowVisibleBinInvalidInput(t *testing.T) {
 		want  string
 	}{
 		{"x", typWithLen, "short type encoding"},
-		{string(encoded), 255, "the second argument must be in [0, 6]"},
+		{string(encoded), 7, "the second argument must be in [0, 6] or 8, but got 7"},
+		{string(encoded), 255, "the second argument must be in [0, 6] or 8, but got 255"},
 	} {
 		t.Run(tc.want, func(t *testing.T) {
 			testCase := NewFunctionTestCase(proc, []FunctionTestInput{

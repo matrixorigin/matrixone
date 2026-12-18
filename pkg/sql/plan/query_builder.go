@@ -3358,6 +3358,15 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 
 	builder.applyEnumSetHashKeys()
 	builder.parseOptimizeHints()
+	if builder.sqlCalcFoundRows {
+		if builder.optimizerHints == nil {
+			builder.optimizerHints = &OptimizerHints{}
+		}
+		// Preserve the complete input stream for FOUND_ROWS(); this hint is
+		// internal and overrides global limit-pushdown settings for this query.
+		builder.optimizerHints.pushDownLimitToScan = 1
+		builder.optimizerHints.pushDownTopThroughLeftJoin = 1
+	}
 	for i, rootID := range builder.qry.Steps {
 		deferredPoints := make(map[int32]struct{})
 		builder.skipStats = builder.canSkipStats()
@@ -6977,7 +6986,9 @@ func (builder *QueryBuilder) bindSelectClause(
 		return
 	}
 
-	if len(clause.Exprs) == 1 {
+	// SQL_CALC_FOUND_ROWS needs a real table scan even for SELECT * LIMIT 0.
+	// A columns-only descriptor lacks the relation identity used by the reader.
+	if !builder.sqlCalcFoundRows && len(clause.Exprs) == 1 {
 		switch clause.Exprs[0].Expr.(type) {
 		case tree.UnqualifiedStar:
 			if astLimit != nil && astLimit.Count != nil {
@@ -10825,6 +10836,11 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 	if err != nil {
 		return 0, err
 	}
+	if ctx.bindingTree != nil {
+		_, hasUsingClause := tbl.Cond.(*tree.UsingJoinCond)
+		ctx.bindingTree.rightJoinUsingStar = joinType == plan.Node_RIGHT &&
+			(hasUsingClause || tbl.JoinType == tree.JOIN_TYPE_NATURAL_RIGHT)
+	}
 
 	node := &plan.Node{
 		NodeType:     plan.Node_JOIN,
@@ -10926,6 +10942,7 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 		}
 	}
 
+	ctx.bindingTree.orderJoinUsingColumns()
 	return nodeID, nil
 }
 
@@ -11482,6 +11499,7 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 			pkPos, pkTyp := getPkPos(tableDef, false)
 			if pkPos >= 0 {
 				lockTarget := &plan.LockTarget{
+					ForShare:           mode == lockpb.LockMode_Shared,
 					RequireExactRows:   builder.requiresExactLockingReadRows(node.ObjRef.GetSchemaName(), node.ObjRef.GetObjName(), mode),
 					Mode:               mode,
 					TableId:            tableDef.TblId,

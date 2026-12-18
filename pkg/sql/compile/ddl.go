@@ -780,7 +780,7 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 		}
 	}
 
-	var hasUpdateConstraints bool
+	var hasUpdateConstraints, disableChecks bool
 	var hasDefReplace bool
 
 	removeRefChildTbls := make(map[string]uint64)
@@ -1200,6 +1200,11 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 					return err
 				}
 			}
+		case *plan.AlterTable_Action_DisableCheck:
+			// oTableDef is private to this statement. Publish the exception
+			// list with the constraint update under the existing DDL locks.
+			oTableDef.SetCheckEnforced(act.DisableCheck, false)
+			hasUpdateConstraints, disableChecks = true, true
 		case *plan.AlterTable_Action_AlterComment:
 			reqs = append(reqs, api.NewUpdateCommentReq(
 				did, tid,
@@ -1301,7 +1306,11 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 		if err != nil {
 			return err
 		}
-		reqs = append(reqs, api.NewUpdateConstraintReq(did, tid, string(ct)))
+		req := api.NewUpdateConstraintReq(did, tid, string(ct))
+		if disableChecks {
+			req.GetUpdateCstr().NotEnforcedChecks = oTableDef.NotEnforcedChecks()
+		}
+		reqs = append(reqs, req)
 	}
 
 	renamed := false
@@ -3564,7 +3573,11 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 
 	// delete from tables => truncate, need keep increment value
-	tableDef := rel.GetTableDef(c.proc.Ctx)
+	tableDef := *rel.GetTableDef(c.proc.Ctx)
+	cctx := &compilerContext{ctx: c.proc.Ctx, defaultDB: db, engine: c.e, proc: c.proc, lower: c.getLower()}
+	if err := plan2.RecoverLegacyChecks(cctx, &tableDef); err != nil {
+		return err
+	}
 	if protectQueryPublication {
 		if err := c.refreshQueryPublicationDependencySnapshot(); err != nil {
 			return err
@@ -3573,14 +3586,17 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	identity := rel.GetTableIdentity()
 	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental()
 	createOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental().
-		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(tableDef)).
-		WithInheritedDefaults(tree.InheritedDefaults(tableDef)).
+		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(&tableDef)).
+		WithInheritedDefaults(tree.InheritedDefaults(&tableDef)).
+		WithInheritedTableDefault(tree.TableDefault{Charset: tableDef.DefaultCharset, Unsupported: tableDef.EnumUnsupportedDefault}).
+		WithInheritedChecks(tree.InheritedChecks(&tableDef)).
+		WithInheritedGenerated(tree.InheritedGenerated(&tableDef)).
 		WithReplacementTable(identity)
 	var createExecOpts executor.Options
 	var columnOrigins map[string]api.CopyColumnIdentity
 	if protectQueryPublication && identity.LogicalID != 0 {
 		extra := rel.GetExtraInfo()
-		columnOrigins = queryPublicationRecreatedColumnOrigins(tableDef, tableDef, extra)
+		columnOrigins = queryPublicationRecreatedColumnOrigins(&tableDef, &tableDef, extra)
 		originTableID, originVersion := extra.TableTruncateOrigin(
 			identity.LogicalID, rel.GetTableID(c.proc.Ctx), tableDef.Version,
 		)
@@ -3605,7 +3621,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 
 	r, err := c.runSqlWithResultAndOptions(
-		fmt.Sprintf("SHOW CREATE TABLE `%s`.`%s`", db, table),
+		fmt.Sprintf("SHOW CREATE TABLE %s.%s", sqlquote.Ident(db), sqlquote.Ident(table)),
 		int32(accountID),
 		executor.StatementOption{}.WithDisableLog(),
 	)
@@ -3624,7 +3640,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 
 	// drop table
 	if err = c.runSqlWithAccountIdAndOptions(
-		fmt.Sprintf("drop table `%s`.`%s`", db, table),
+		fmt.Sprintf("drop table %s.%s", sqlquote.Ident(db), sqlquote.Ident(table)),
 		int32(accountID),
 		dropOpts,
 	); err != nil {
@@ -3657,7 +3673,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 			mapping[old.ColId] = newCol
 		}
 	}
-	if err := c.updateQueryPublicationDependencies(db, table, tableDef, replacement, mapping, false); err != nil {
+	if err := c.updateQueryPublicationDependencies(db, table, &tableDef, replacement, mapping, false); err != nil {
 		return err
 	}
 

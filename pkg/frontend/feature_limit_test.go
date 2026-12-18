@@ -229,10 +229,16 @@ func TestRunSqlWithBackExecBypassesInternalExecutor(t *testing.T) {
 	result, err := runSqlWithBackExec(context.Background(), ses, bh, sql)
 	require.NoError(t, err)
 	defer result.Close()
-	require.False(t, internalCalled.Load())
-	require.Equal(t, []string{sql}, bh.executedSQLs)
 	require.Len(t, result.Batches, 1)
 	require.Equal(t, 1, result.Batches[0].RowCount())
+
+	resultViaInterface, err := runSql(context.Background(), ses, bh, sql, nil, nil)
+	require.NoError(t, err)
+	defer resultViaInterface.Close()
+	require.Len(t, resultViaInterface.Batches, 1)
+	require.Equal(t, 1, resultViaInterface.Batches[0].RowCount())
+	require.False(t, internalCalled.Load())
+	require.Equal(t, []string{sql, sql}, bh.executedSQLs)
 }
 
 func TestCopyAndClearBackExecResultOwnership(t *testing.T) {

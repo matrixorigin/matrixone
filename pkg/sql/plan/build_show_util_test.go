@@ -425,6 +425,21 @@ func TestConstructCreateTableSQLUsesStructuredColumnCheck(t *testing.T) {
 	)
 }
 
+func TestConstructCreateTableSQLRoundTripsCheckNameWithApostrophe(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	source, err := buildTestCreateTableStmt(mock, "create table t (a int, constraint `a'b` check (a > 0))")
+	require.NoError(t, err)
+	ddl, stmt, err := ConstructCreateTableSQL(mock.CurrentContext(), source, nil, false, nil)
+	require.NoError(t, err)
+	defer stmt.Free()
+	require.Contains(t, ddl, "CONSTRAINT `a'b` CHECK")
+	create := stmt.(*tree.CreateTable)
+	create.InheritedChecks = tree.InheritedChecks(source)
+	replayed, err := BuildPlan(mock.CurrentContext(), create, false)
+	require.NoError(t, err)
+	require.Equal(t, source.Checks, replayed.GetDdl().GetCreateTable().TableDef.Checks)
+}
+
 func TestConstructCreateTableSQLPreservesCheckAcrossSQLModes(t *testing.T) {
 	build := func(sql, sqlMode string) *plan.TableDef {
 		mock := NewMockOptimizer(false)

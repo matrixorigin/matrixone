@@ -23,7 +23,6 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -6297,48 +6296,6 @@ func Decode(parameters []*vector.Vector, result vector.FunctionResultWrapper, pr
 	return nil
 }
 
-// UncompressedLength: UNCOMPRESSED_LENGTH(compressed_string) - Returns the length that the compressed string had before being compressed
-// Reads the first 4 bytes (little-endian) from the compressed string
-func UncompressedLength(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	source := vector.GenerateFunctionStrParameter(parameters[0])
-	rs := vector.MustFunctionResult[int64](result)
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
-		if selectList != nil && selectList.Contains(i) {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		data, null := source.GetStrValue(i)
-		if null {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		// Check minimum length (at least 4 bytes for the length field)
-		if len(data) < 4 {
-			// Not a valid compressed string, return NULL
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		// Read 4-byte length (little-endian)
-		originalLen := binary.LittleEndian.Uint32(data[0:4])
-		if err := rs.Append(int64(originalLen), false); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
 // RandomBytes: RANDOM_BYTES(len) - Returns a binary string of len random bytes
 // Uses crypto/rand for cryptographically secure random bytes
 // Handles both int64 and uint64 parameter types
@@ -6956,7 +6913,7 @@ func DateStringToMonthName(ivecs []*vector.Vector, result vector.FunctionResultW
 
 func FoundRows(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	return opNoneParamToFixed[uint64](result, proc, length, func() uint64 {
-		return 0
+		return proc.GetFoundRows()
 	})
 }
 

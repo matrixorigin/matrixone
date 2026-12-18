@@ -110,10 +110,10 @@ func TestShowCreateTableStringDefaultRoundTrip(t *testing.T) {
 
 func TestShowCreateGeneratedAndSetReplayWithoutBackslashEscapes(t *testing.T) {
 	mock := NewMockOptimizer(false)
-	source, err := buildTestCreateTableStmt(mock, `create table show_mode_expression (
-		v varchar(32),
-		g varchar(64) generated always as (concat(v, 'a\\b')) stored,
-		s set('line\nbreak','slash\\value','plain'))`)
+	source, err := buildTestCreateTableStmt(mock, "create table show_mode_expression ("+
+		"`v space` varchar(32), "+
+		"g varchar(64) generated always as (concat(`v space`, 'a\\\\b')) stored, "+
+		"s set('line\\nbreak','slash\\\\value','plain'))")
 	require.NoError(t, err)
 	wantGenerated := FindColumn(source.Cols, "g").GeneratedCol
 	wantSet := FindColumn(source.Cols, "s").Typ.Enumvalues
@@ -127,6 +127,7 @@ func TestShowCreateGeneratedAndSetReplayWithoutBackslashEscapes(t *testing.T) {
 	for generation := 0; generation < 2; generation++ {
 		ddl, parsed, err := ConstructCreateTableSQL(&mock.ctxt, current, nil, false, nil)
 		require.NoError(t, err)
+		require.Contains(t, ddl, "concat(`v space`")
 		if parsed != nil {
 			parsed.Free()
 		}
@@ -314,7 +315,7 @@ func TestShowCreateKafkaSeparatorReplaysInSessionMode(t *testing.T) {
 func TestDefaultWithoutBackslashEscapesRejectsInvalidScalar(t *testing.T) {
 	for _, origin := range []string{"'unterminated", "'a\\b', 2", "'a\\b' as alias", "'a\\b' from t", "'a\\b' where true", "'a\\b' limit 1"} {
 		t.Run(origin, func(t *testing.T) {
-			_, err := formatDefaultWithoutBackslashEscapes(origin)
+			_, err := formatStoredExprWithoutBackslashEscapes(origin)
 			require.Error(t, err)
 		})
 	}

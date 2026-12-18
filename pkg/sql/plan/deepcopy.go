@@ -213,6 +213,7 @@ func DeepCopyLockTarget(target *plan.LockTarget) *plan.LockTarget {
 		LockRows:             DeepCopyExpr(target.LockRows),
 		LockTableAtTheEnd:    target.LockTableAtTheEnd,
 		RequireExactRows:     target.RequireExactRows,
+		ForShare:             target.ForShare,
 		PartitionColIdxInBat: target.PartitionColIdxInBat,
 		HasPartitionCol:      target.HasPartitionCol,
 	}
@@ -863,6 +864,10 @@ func DeepCopyDataDefinition(old *plan.DataDefinition) *plan.DataDefinition {
 							Name: act.Drop.Name,
 						},
 					},
+				}
+			case *plan.AlterTable_Action_DisableCheck:
+				AlterTable.Actions[i] = &plan.AlterTable_Action{
+					Action: &plan.AlterTable_Action_DisableCheck{DisableCheck: act.DisableCheck},
 				}
 			case *plan.AlterTable_Action_AddFk:
 				AddFk := &plan.AlterTable_Action_AddFk{

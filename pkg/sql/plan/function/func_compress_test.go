@@ -50,7 +50,7 @@ func TestSQLCompressionFrames(t *testing.T) {
 		encode executeLogicOfOverload
 		hashes []string
 	}{
-		{"COMPRESS", Compress, []string{
+		{"released COMPRESS", compressLegacy, []string{
 			"b34548a3e796e3b9a4a17c8d2cc680206d8a79573edfbfa5510e7c7ae3fedca8",
 			"aa7fc23ae6bd2c9a8a35056e4d0fd3929bf7c4a43b43037852244c486672af02",
 			"06565a0646efcc471e67cb6acbc77d5e804fb6adefc25adc187625468d956942",
@@ -82,7 +82,8 @@ func TestSQLCompressionFrames(t *testing.T) {
 				require.Equal(t, hash, fmt.Sprintf("%x", sha256.Sum256(encoded.GetBytesAt(row))), "row %d", row)
 			}
 			require.True(t, encoded.IsNull(uint64(len(corpus)-1)))
-			for name, want := range map[string]types.T{"uncompress": types.T_varchar, "uncompress_v2": types.T_blob} {
+			for _, name := range []string{"uncompress", "uncompress_v2"} {
+				const want = types.T_blob
 				arg := types.T_blob.ToType()
 				f, err := GetFunctionByName(t.Context(), name, []types.Type{arg})
 				require.NoError(t, err)
@@ -97,6 +98,15 @@ func TestSQLCompressionFrames(t *testing.T) {
 				}
 				require.True(t, decoded.IsNull(uint64(len(corpus)-1)))
 			}
+			legacy, err := GetFunctionById(t.Context(), encodeOverloadID(UNCOMPRESS, 0))
+			require.NoError(t, err)
+			decoded := compressionResult(t, proc, legacy.newOp(), encoded, legacy.retType(nil))
+			require.Equal(t, types.T_varchar, decoded.GetType().Oid)
+			for row := range tc.hashes {
+				require.False(t, decoded.IsNull(uint64(row)), "released UNCOMPRESS row %d", row)
+				require.True(t, bytes.Equal(corpus[row], decoded.GetBytesAt(row)), "released UNCOMPRESS row %d", row)
+			}
+			require.True(t, decoded.IsNull(uint64(len(corpus)-1)))
 		})
 	}
 }
@@ -117,7 +127,6 @@ func TestUncompressRejectsMalformedFramesAndResets(t *testing.T) {
 		return frame
 	}
 	for _, frame := range [][]byte{
-		{},
 		valid[:4],
 		valid[:len(valid)-1],
 		append(bytes.Clone(valid), 0),
@@ -131,14 +140,29 @@ func TestUncompressRejectsMalformedFramesAndResets(t *testing.T) {
 	} {
 		require.NoError(t, vector.AppendBytes(input, frame, false, proc.Mp()))
 	}
-	decoded := compressionResult(t, proc, Uncompress, input, types.T_varchar.ToType())
-	require.Equal(t, input.Length(), decoded.Length())
-	for row := 0; row < input.Length()-1; row++ {
-		require.True(t, decoded.IsNull(uint64(row)), "row %d", row)
+	malformed := []byte{}
+	require.NoError(t, vector.AppendBytes(input, malformed, false, proc.Mp()))
+	for _, tc := range []struct {
+		id          int64
+		emptyIsNull bool
+	}{
+		{encodeOverloadID(UNCOMPRESS, 0), true},
+		{encodeOverloadID(UNCOMPRESS, 4), false},
+		{encodeOverloadID(UNCOMPRESS_V2, 3), true},
+	} {
+		decoder, err := GetFunctionById(t.Context(), tc.id)
+		require.NoError(t, err)
+		decoded := compressionResult(t, proc, decoder.newOp(), input, decoder.retType(nil))
+		require.Equal(t, input.Length(), decoded.Length())
+		lastFrame := decoded.Length() - 2
+		for row := 0; row < lastFrame; row++ {
+			require.True(t, decoded.IsNull(uint64(row)), "overload %d, row %d", tc.id, row)
+		}
+		require.False(t, decoded.IsNull(uint64(lastFrame)))
+		require.Equal(t, bytes.Repeat([]byte("A"), 40), decoded.GetBytesAt(lastFrame))
+		require.Equal(t, tc.emptyIsNull, decoded.IsNull(uint64(lastFrame+1)))
+		require.Empty(t, decoded.GetBytesAt(lastFrame+1))
 	}
-	last := decoded.Length() - 1
-	require.False(t, decoded.IsNull(uint64(last)))
-	require.Equal(t, bytes.Repeat([]byte("A"), 40), decoded.GetBytesAt(last))
 }
 
 func TestUncompressConstantRows(t *testing.T) {
@@ -169,7 +193,7 @@ func TestUncompressConstantRows(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, result.PreExtendAndReset(rows))
-			require.NoError(t, Uncompress([]*vector.Vector{tc.input}, result, proc, rows, tc.mask))
+			require.NoError(t, uncompressLegacy([]*vector.Vector{tc.input}, result, proc, rows, tc.mask))
 			out := result.GetResultVector()
 			require.Equal(t, rows, out.Length())
 			for row, isNull := range tc.nulls {
@@ -192,17 +216,99 @@ func compressionResult(t *testing.T, proc *process.Process, fn executeLogicOfOve
 }
 
 func TestSQLCompressionOverloadContract(t *testing.T) {
+	standard := []types.T{types.T_varchar, types.T_char, types.T_text, types.T_blob}
 	for _, function := range []struct {
 		name string
 		id   int32
+		args []types.T
 	}{
-		{"compress", 387}, {"compress_v2", 639}, {"uncompress_v2", 640},
+		{"compress", 387, standard},
+		{"uncompress", 388, []types.T{types.T_blob, types.T_varchar, types.T_char, types.T_text}},
+		{"uncompressed_length", 389, []types.T{types.T_blob, types.T_varchar, types.T_char, types.T_text}},
+		{"compress_v2", 639, standard},
+		{"uncompress_v2", 640, standard},
 	} {
-		for i, oid := range []types.T{types.T_varchar, types.T_char, types.T_text, types.T_blob} {
+		offset := 0
+		if function.id == COMPRESS || function.id == UNCOMPRESS || function.id == UNCOMPRESSED_LENGTH {
+			offset = 4
+		}
+		want := types.T_blob
+		if function.id == UNCOMPRESSED_LENGTH {
+			want = types.T_int64
+		}
+		require.Len(t, allSupportedFunctions[function.id].Overloads, offset+4)
+		for i, oid := range function.args {
 			f, err := GetFunctionByName(t.Context(), function.name, []types.Type{oid.ToType()})
 			require.NoError(t, err)
-			require.Equal(t, encodeOverloadID(function.id, int32(i)), f.GetEncodedOverloadID())
-			require.Equal(t, types.T_blob.ToType(), f.GetReturnType())
+			id := encodeOverloadID(function.id, int32(i+offset))
+			require.Equal(t, id, f.GetEncodedOverloadID())
+			require.Equal(t, want.ToType(), f.GetReturnType())
+			registered, ok := GetFunctionByIdWithoutError(id)
+			require.True(t, ok)
+			require.Equal(t, []types.T{oid}, registered.args)
+			require.Equal(t, want, registered.retType(nil).Oid)
+			if offset != 0 {
+				legacy, ok := GetFunctionByIdWithoutError(encodeOverloadID(function.id, int32(i)))
+				require.True(t, ok)
+				require.Equal(t, registered.args, legacy.args)
+				legacyResult := want
+				if function.id == UNCOMPRESS {
+					legacyResult = types.T_varchar
+				}
+				require.Equal(t, legacyResult, legacy.retType(nil).Oid)
+			}
+		}
+	}
+}
+
+func TestReleasedCompressionOverloads(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	input, err := vector.NewConstBytes(types.T_blob.ToType(), bytes.Repeat([]byte("A"), 40), 1, proc.Mp())
+	require.NoError(t, err)
+	t.Cleanup(func() { input.Free(proc.Mp()) })
+	legacy, err := vector.NewConstBytes(types.T_blob.ToType(), []byte(releasedRepeatAFrame), 1, proc.Mp())
+	require.NoError(t, err)
+	t.Cleanup(func() { legacy.Free(proc.Mp()) })
+	empty, err := vector.NewConstBytes(types.T_blob.ToType(), nil, 1, proc.Mp())
+	require.NoError(t, err)
+	t.Cleanup(func() { empty.Free(proc.Mp()) })
+	for i := int32(0); i < 4; i++ {
+		encoder, ok := GetFunctionByIdWithoutError(encodeOverloadID(387, i))
+		require.True(t, ok)
+		encode, _, _, _ := encoder.GetExecuteMethod()
+		encoded := compressionResult(t, proc, encode, input, encoder.retType(nil))
+		require.Equal(t, []byte(releasedRepeatAFrame), encoded.GetBytesAt(0))
+		fresh, ok := GetFunctionByIdWithoutError(encodeOverloadID(387, i+4))
+		require.True(t, ok)
+		require.Equal(t, encoder.args, fresh.args)
+		writeZlib, _, _, _ := fresh.GetExecuteMethod()
+		encoded = compressionResult(t, proc, writeZlib, input, fresh.retType(nil))
+		require.Equal(t, []byte{40, 0, 0, 0, 0x78}, encoded.GetBytesAt(0)[:5])
+		raw := input.GetBytesAt(0)
+		for _, tc := range []struct {
+			id          int64
+			zlibIsNull  bool
+			emptyIsNull bool
+		}{
+			{encodeOverloadID(UNCOMPRESS, i), false, true},
+			{encodeOverloadID(UNCOMPRESS, i+4), false, false},
+			{encodeOverloadID(UNCOMPRESS_V2, i), true, true},
+		} {
+			decoder, ok := GetFunctionByIdWithoutError(tc.id)
+			require.True(t, ok)
+			decode, _, _, _ := decoder.GetExecuteMethod()
+			decoded := compressionResult(t, proc, decode, legacy, decoder.retType(nil))
+			require.False(t, decoded.IsNull(0), "overload %d, raw frame", tc.id)
+			require.Equal(t, raw, decoded.GetBytesAt(0))
+			decoded = compressionResult(t, proc, decode, encoded, decoder.retType(nil))
+			require.Equal(t, tc.zlibIsNull, decoded.IsNull(0), "overload %d, zlib frame", tc.id)
+			if !tc.zlibIsNull {
+				require.Equal(t, raw, decoded.GetBytesAt(0))
+			}
+			decoded = compressionResult(t, proc, decode, empty, decoder.retType(nil))
+			require.Equal(t, tc.emptyIsNull, decoded.IsNull(0), "overload %d, empty input", tc.id)
+			require.Empty(t, decoded.GetBytesAt(0))
 		}
 	}
 }
@@ -234,7 +340,7 @@ func BenchmarkUncompress(b *testing.B) {
 				if err := result.PreExtendAndReset(tc.rows); err != nil {
 					b.Fatal(err)
 				}
-				if err := Uncompress([]*vector.Vector{input}, result, proc, tc.rows, nil); err != nil {
+				if err := uncompressLegacy([]*vector.Vector{input}, result, proc, tc.rows, nil); err != nil {
 					b.Fatal(err)
 				}
 			}

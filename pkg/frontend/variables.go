@@ -751,18 +751,14 @@ func (svst SystemVariableSetType) bits2string(bits uint64) (string, error) {
 			if !ok {
 				return "", errorValueIsInvalid
 			}
-			bld.WriteString(v)
-			if i != 0 {
+			if bld.Len() != 0 {
 				bld.WriteByte(',')
 			}
+			bld.WriteString(v)
 		}
 	}
 
-	bldString := bld.String()
-	if len(bldString) == 0 {
-		return bldString, nil
-	}
-	return bldString[:len(bldString)-1], nil
+	return bld.String(), nil
 }
 
 func (svst SystemVariableSetType) string2bits(s string) (uint64, error) {
@@ -951,8 +947,6 @@ type SystemVariable struct {
 	Type SystemVariableType
 
 	Default interface{}
-
-	UpdateSessVar func(context.Context, *Session, *SystemVariables, string, interface{}) error
 }
 
 func (sv SystemVariable) GetName() string {
@@ -1111,14 +1105,14 @@ var charsetDefaultCollationIDs = []int{
 	33, 35, 36, 37, 38, 39, 40, 41, 51, 54, 56, 57, 59, 60, 63, 92, 95, 97, 248, 255,
 }
 
-func (ses *Session) setNames(ctx context.Context, charset, collation string, explicitCollation bool) error {
+func (ses *Session) resolveSetNames(ctx context.Context, charset, collation string, explicitCollation bool) (string, string, error) {
 	charset = strings.ToLower(charset)
 	if charset == "utf8mb3" {
 		charset = "utf8"
 	}
 	switch charset {
 	case "ucs2", "utf16", "utf16le", "utf32":
-		return moerr.NewWrongValueForVar(ctx, "character_set_client", charset)
+		return "", "", moerr.NewWrongValueForVar(ctx, "character_set_client", charset)
 	}
 	defaultCollation := ""
 	for _, id := range charsetDefaultCollationIDs {
@@ -1129,14 +1123,14 @@ func (ses *Session) setNames(ctx context.Context, charset, collation string, exp
 		}
 	}
 	if defaultCollation == "" {
-		return moerr.NewUnknownCharacterSet(ctx, charset)
+		return "", "", moerr.NewUnknownCharacterSet(ctx, charset)
 	}
 	if !explicitCollation {
 		collation = defaultCollation
 		if charset == "utf8mb4" {
 			value, err := ses.GetSessionSysVar("default_collation_for_utf8mb4")
 			if err != nil {
-				return err
+				return "", "", err
 			}
 			collation = value.(string)
 		}
@@ -1153,13 +1147,17 @@ func (ses *Session) setNames(ctx context.Context, charset, collation string, exp
 			}
 		}
 		if owner == "" {
-			return moerr.NewUnknownCollation(ctx, collation)
+			return "", "", moerr.NewUnknownCollation(ctx, collation)
 		}
 		if owner != charset {
-			return moerr.NewCollationCharsetMismatch(ctx, collation, charset)
+			return "", "", moerr.NewCollationCharsetMismatch(ctx, collation, charset)
 		}
 	}
 
+	return charset, collation, nil
+}
+
+func (ses *Session) applySetNames(charset, collation string) {
 	vars := ses.sessionVariablesForWrite()
 	vars.mu.Lock()
 	defer vars.mu.Unlock()
@@ -1168,7 +1166,6 @@ func (ses *Session) setNames(ctx context.Context, charset, collation string, exp
 	vars.mp["character_set_results"] = charset
 	vars.mp["collation_connection"] = collation
 	vars.mutationGeneration++
-	return nil
 }
 
 func canonicalSystemVariableName(name string) string {
@@ -1411,7 +1408,6 @@ var gSysVarsDefs = map[string]SystemVariable{
 		SetVarHintApplies: true,
 		Type:              InitSystemVariableStringType("time_zone"),
 		Default:           "SYSTEM",
-		UpdateSessVar:     updateTimeZone,
 	},
 	"auto_increment_increment": {
 		Name:              "auto_increment_increment",
@@ -4304,89 +4300,68 @@ var gSysVarsDefs = map[string]SystemVariable{
 	},
 }
 
-func updateTimeZone(ctx context.Context, sess *Session, sv *SystemVariables, name string, val interface{}) error {
+func resolveTimeZone(ctx context.Context, val any) (string, *time.Location, error) {
 	originalTzStr := val.(string)
 	originalTzStr = strings.TrimSpace(originalTzStr)
 	tzStr := strings.ToLower(originalTzStr)
 	if tzStr == "system" {
-		sv.Set(name, "SYSTEM")
-		sess.SetTimeZone(time.Local)
-	} else if len(tzStr) > 0 && (tzStr[0] == '-' || tzStr[0] == '+') {
+		return "SYSTEM", time.Local, nil
+	}
+	if len(tzStr) > 0 && (tzStr[0] == '-' || tzStr[0] == '+') {
 		if len(tzStr) != 5 && len(tzStr) != 6 {
-			return moerr.NewWrongDatetimeSpec(ctx, tzStr)
+			return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
 		}
 
 		minIdx := 3
 		if tzStr[1] < '0' || tzStr[1] > '9' {
-			return moerr.NewWrongDatetimeSpec(ctx, tzStr)
+			return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
 		}
 		hour := int(tzStr[1] - '0')
 		if tzStr[2] != ':' {
 			if tzStr[2] < '0' || tzStr[2] > '9' {
-				return moerr.NewWrongDatetimeSpec(ctx, tzStr)
+				return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
 			}
 			hour = hour*10 + int(tzStr[2]-'0')
 			minIdx = 4
 			if tzStr[3] != ':' {
-				return moerr.NewWrongDatetimeSpec(ctx, tzStr)
+				return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
 			}
 		}
 
 		if minIdx != len(tzStr)-2 {
-			return moerr.NewWrongDatetimeSpec(ctx, tzStr)
+			return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
 		}
 		if tzStr[minIdx] < '0' || tzStr[minIdx] > '9' {
-			return moerr.NewWrongDatetimeSpec(ctx, tzStr)
+			return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
 		}
 		minute := int(tzStr[minIdx]-'0') * 10
 		if tzStr[minIdx+1] < '0' || tzStr[minIdx+1] > '9' {
-			return moerr.NewWrongDatetimeSpec(ctx, tzStr)
+			return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
 		}
 		minute += int(tzStr[minIdx+1] - '0')
 		if minute >= 60 {
-			return moerr.NewWrongDatetimeSpec(ctx, tzStr)
+			return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
 		}
 
 		minute += hour * 60
 
 		if tzStr[0] == '-' {
 			if minute >= 14*60 {
-				return moerr.NewWrongDatetimeSpec(ctx, tzStr)
+				return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
 			}
-			sess.SetTimeZone(time.FixedZone("FixedZone", -minute*60))
-		} else {
-			if minute > 14*60 {
-				return moerr.NewWrongDatetimeSpec(ctx, tzStr)
-			}
-			sess.SetTimeZone(time.FixedZone("FixedZone", minute*60))
+			minute = -minute
+		} else if minute > 14*60 {
+			return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
 		}
-
-		sv.Set(name, tzStr)
-	} else {
-		// Handle common timezone aliases first
-		// These work even when timezone database is not available
-		var loc *time.Location
-		switch tzStr {
-		case "utc":
-			// UTC is a special case - Go's time.LoadLocation("UTC") works without timezone database
-			// but time.LoadLocation("utc") requires it. Use time.UTC directly to avoid dependency.
-			loc = time.UTC
-			sv.Set(name, "UTC")
-		default:
-			// Try to load from system timezone database
-			// IANA timezone names are case-sensitive (e.g., "Asia/Shanghai", "America/New_York")
-			// We use the original case as provided by the user
-			var err error
-			loc, err = time.LoadLocation(originalTzStr)
-			if err != nil {
-				return err
-			}
-			sv.Set(name, originalTzStr)
-		}
-		sess.SetTimeZone(loc)
+		return tzStr, time.FixedZone("FixedZone", minute*60), nil
 	}
 
-	return nil
+	if tzStr == "utc" {
+		return "UTC", time.UTC, nil
+	}
+	// IANA timezone names are case-sensitive.
+	loc, err := time.LoadLocation(originalTzStr)
+	return originalTzStr, loc, err
 }
 
 func getSystemTimeZone() string {

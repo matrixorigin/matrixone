@@ -44,6 +44,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -68,13 +69,14 @@ const (
 )
 
 type tableDumpManifest struct {
-	Version        int                 `json:"version"`
-	SourceDatabase string              `json:"source_database"`
-	SourceTable    string              `json:"source_table"`
-	CreateSQL      string              `json:"create_sql,omitempty"`
-	SchemaHash     string              `json:"schema_hash"`
-	MetadataOnly   bool                `json:"metadata_only"`
-	Relations      []tableDumpRelation `json:"relations"`
+	Version             int                 `json:"version"`
+	SourceDatabase      string              `json:"source_database"`
+	SourceTable         string              `json:"source_table"`
+	CreateSQL           string              `json:"create_sql,omitempty"`
+	SchemaHash          string              `json:"schema_hash"`
+	ExpressionSemantics string              `json:"expression_semantics,omitempty"`
+	MetadataOnly        bool                `json:"metadata_only"`
+	Relations           []tableDumpRelation `json:"relations"`
 }
 
 type tableDumpRelation struct {
@@ -291,6 +293,147 @@ func tableDumpVersion(def *plan.TableDef) int {
 	return tableDumpFormatVersion
 }
 
+func tableDumpUsesVersionedOverload(id int64) bool {
+	fid, slot := function.DecodeOverloadID(id)
+	switch fid {
+	case function.COMPRESS, function.UNCOMPRESS, function.UNCOMPRESSED_LENGTH:
+		return slot >= 4
+	case function.PERIOD_ADD, function.PERIOD_DIFF:
+		return slot >= 7
+	default:
+		return false
+	}
+}
+
+// The historical text hash is independent of this profile. The profile records
+// executable CHECK and generated expression bindings (including exact function
+// overload IDs) in argument order without catalog or query-local IDs.
+func tableDumpExpressionSemantics(def *plan.TableDef) (signature string, legacyCompatible bool, err error) {
+	ordinals := make([]int32, len(def.Cols))
+	var visible int32
+	for i, col := range def.Cols {
+		ordinals[i] = -1
+		if col != nil && !col.Hidden && col.Name != catalog.Row_ID {
+			ordinals[i] = visible
+			visible++
+		}
+	}
+	legacyCompatible = true
+	hash := sha256.New()
+	hasExpressions := false
+	var normalize func(*plan.Expr) (*plan.Expr, error)
+	normalize = func(expr *plan.Expr) (*plan.Expr, error) {
+		if expr == nil {
+			return nil, moerr.NewInvalidInputNoCtx("missing table dump expression binding")
+		}
+		typ := expr.Typ
+		out := &plan.Expr{Typ: plan.Type{
+			Id: typ.Id, Width: typ.Width, Scale: typ.Scale,
+			Enumvalues: typ.Enumvalues, EnumEncoding: typ.EnumEncoding, EnumCollation: typ.EnumCollation,
+			CollationCoercibility: typ.CollationCoercibility, CollationCoercibilitySet: typ.CollationCoercibilitySet,
+		}}
+		switch node := expr.Expr.(type) {
+		case *plan.Expr_Col:
+			pos := node.Col.GetColPos()
+			if node.Col == nil || node.Col.RelPos != 0 || pos < 0 || int(pos) >= len(ordinals) || ordinals[pos] < 0 {
+				return nil, moerr.NewInvalidInputNoCtx("invalid column in table dump expression binding")
+			}
+			out.Expr = &plan.Expr_Col{Col: &plan.ColRef{ColPos: ordinals[pos]}}
+		case *plan.Expr_Lit:
+			lit := node.Lit
+			if lit == nil {
+				return nil, moerr.NewInvalidInputNoCtx("missing literal in table dump expression binding")
+			}
+			out.Expr = &plan.Expr_Lit{Lit: &plan.Literal{
+				Isnull: lit.Isnull, Value: lit.Value, IsBin: lit.IsBin, RuntimeParameterKind: lit.RuntimeParameterKind,
+			}}
+		case *plan.Expr_F:
+			if node.F.GetFunc() == nil {
+				return nil, moerr.NewInvalidInputNoCtx("missing function in table dump expression binding")
+			}
+			id := node.F.Func.Obj
+			if tableDumpUsesVersionedOverload(id) {
+				legacyCompatible = false
+			}
+			fn := &plan.Function{Func: &plan.ObjectRef{Obj: id}, Args: make([]*plan.Expr, len(node.F.Args))}
+			for i, arg := range node.F.Args {
+				bound, err := normalize(arg)
+				if err != nil {
+					return nil, err
+				}
+				fn.Args[i] = bound
+			}
+			out.Expr = &plan.Expr_F{F: fn}
+		case *plan.Expr_List:
+			items := make([]*plan.Expr, len(node.List.List))
+			for i, item := range node.List.List {
+				bound, err := normalize(item)
+				if err != nil {
+					return nil, err
+				}
+				items[i] = bound
+			}
+			out.Expr = &plan.Expr_List{List: &plan.ExprList{List: items}}
+		case *plan.Expr_T:
+			out.Expr = &plan.Expr_T{T: &plan.TargetType{}}
+		case *plan.Expr_Vec, *plan.Expr_Max:
+			out.Expr = expr.Expr
+		default:
+			return nil, moerr.NewInvalidInputNoCtx("unsupported table dump expression binding")
+		}
+		return out, nil
+	}
+	writeExpr := func(kind byte, ordinal int32, expr *plan.Expr) error {
+		bound, err := normalize(expr)
+		if err != nil {
+			return err
+		}
+		data, err := bound.Marshal()
+		if err != nil {
+			return err
+		}
+		var frame [13]byte
+		frame[0] = kind
+		binary.BigEndian.PutUint32(frame[1:5], uint32(ordinal))
+		binary.BigEndian.PutUint64(frame[5:], uint64(len(data)))
+		_, _ = hash.Write(frame[:])
+		_, _ = hash.Write(data)
+		hasExpressions = true
+		return nil
+	}
+	for i, col := range def.Cols {
+		if gen := col.GetGeneratedCol(); gen != nil && ordinals[i] >= 0 {
+			if err := writeExpr('g', ordinals[i], gen.Expr); err != nil {
+				return "", false, err
+			}
+		}
+	}
+	for i, check := range def.Checks {
+		kind := byte('c')
+		if !def.CheckEnforced(check.GetName()) {
+			kind = 'n'
+		}
+		if err := writeExpr(kind, int32(i), check.GetCheck()); err != nil {
+			return "", false, err
+		}
+	}
+	if !hasExpressions {
+		return "", true, nil
+	}
+	return "v2:" + hex.EncodeToString(hash.Sum(nil)), legacyCompatible, nil
+}
+
+func validateTableDumpExpressionBindings(def *plan.TableDef, manifestProfile string) error {
+	profile, legacyCompatible, err := tableDumpExpressionSemantics(def)
+	if err != nil {
+		return err
+	}
+	if manifestProfile == "" && legacyCompatible || manifestProfile != "" && manifestProfile == profile {
+		return nil
+	}
+	return moerr.NewInvalidInputNoCtx("target table expression bindings do not match table dump")
+}
+
 func tableSchemaHash(def *plan.TableDef) (string, error) {
 	if def == nil {
 		return "", moerr.NewInternalErrorNoCtx("table definition is unavailable")
@@ -331,7 +474,7 @@ func tableSchemaHash(def *plan.TableDef) (string, error) {
 		create.Table.ExplicitSchema = false
 		create.Table.SchemaName = ""
 		create.Table.ObjectName = "__table_dump_target__"
-		normalized := tree.String(create, dialect.MYSQL)
+		normalized := tree.StringWithOpts(create, dialect.MYSQL, tree.WithLegacyCheckConstraintNames())
 		sum := sha256.Sum256([]byte(normalized))
 		return hex.EncodeToString(sum[:]), nil
 	}
@@ -659,6 +802,8 @@ func decodeTableDumpManifest(data []byte) (*tableDumpManifest, error) {
 			err = decoder.Decode(&manifest.CreateSQL)
 		case "schema_hash":
 			err = decoder.Decode(&manifest.SchemaHash)
+		case "expression_semantics":
+			err = decoder.Decode(&manifest.ExpressionSemantics)
 		case "metadata_only":
 			err = decoder.Decode(&manifest.MetadataOnly)
 		case "relations":
@@ -924,9 +1069,13 @@ func handleDumpTable(ctx context.Context, ses *Session, stmt *tree.DumpTable) er
 		return err
 	}
 
+	profile, _, err := tableDumpExpressionSemantics(def)
+	if err != nil {
+		return err
+	}
 	manifest := &tableDumpManifest{
 		Version: version, SourceDatabase: dbName, SourceTable: tableName,
-		CreateSQL: def.Createsql, SchemaHash: refs[0].SchemaHash, MetadataOnly: stmt.MetadataOnly,
+		CreateSQL: def.Createsql, SchemaHash: refs[0].SchemaHash, ExpressionSemantics: profile, MetadataOnly: stmt.MetadataOnly,
 		Relations: make([]tableDumpRelation, 0, len(refs)),
 	}
 	dumpFS, closeDumpFS, err := openTableDumpFS(ctx, ses, stmt.Path)
@@ -1225,6 +1374,9 @@ func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (e
 	}
 	if targetHash != manifest.SchemaHash {
 		return moerr.NewInvalidInputNoCtx("target table schema does not match table dump")
+	}
+	if err := validateTableDumpExpressionBindings(targetDef, manifest.ExpressionSemantics); err != nil {
+		return err
 	}
 	targetRefs, err := getTableDumpRelations(ctx, ses, dbName, rel, manifest.Version)
 	if err != nil {

@@ -55,7 +55,7 @@ func ConstructCreateTableSQL(
 	if ctx != nil {
 		sqlMode = *parserSQLModeFromContext(ctx)
 	}
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode, false, true)
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode, generatedDDLDisplay, true)
 }
 
 func constructCreateTableSQL(
@@ -69,16 +69,23 @@ func constructCreateTableSQL(
 	// CREATE LIKE and ALTER COPY reconstruct catalog metadata, not display
 	// text. Keep their SQL and parser in ordinary mode independently of
 	// the caller so ordinary-mode spellings keep their original meaning.
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks, false, "", true, true)
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks, false, "", generatedDDLReconstruct, true)
 }
 
 // ConstructCreateTableSQLForSchemaHash preserves the 4.2 persisted DUMP
-// fingerprint. This is hash input, not executable DDL: its legacy default
-// escaping must not change when SHOW CREATE becomes replayable (#31066).
+// fingerprint, including the historical escaping of defaults and CHECK names.
 func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, error) {
-	sql, _, err := constructCreateTableSQLWithFormat(nil, tableDef, nil, false, nil, true, true, "", false, false)
+	sql, _, err := constructCreateTableSQLWithFormat(nil, tableDef, nil, false, nil, true, true, "", generatedDDLDisplay, false)
 	return sql, err
 }
+
+type generatedDDLMode uint8
+
+const (
+	generatedDDLDisplay generatedDDLMode = iota
+	generatedDDLReconstruct
+	generatedDDLSkeleton
+)
 
 func constructCreateTableSQLWithFormat(
 	ctx CompilerContext,
@@ -89,7 +96,7 @@ func constructCreateTableSQLWithFormat(
 	includeChecks bool,
 	legacySchemaHash bool,
 	sqlMode string,
-	inheritGenerated bool,
+	generatedMode generatedDDLMode,
 	parse bool,
 ) (string, tree.Statement, error) {
 	var err error
@@ -107,7 +114,14 @@ func constructCreateTableSQLWithFormat(
 	}, 0)
 	var checkDefs []string
 	if includeChecks {
-		checkDefs = constructCheckDefs(tableDef)
+		if ctx != nil && len(tableDef.Checks) == 0 {
+			source := *tableDef
+			if err := RecoverLegacyChecks(ctx, &source); err != nil {
+				return "", nil, err
+			}
+			tableDef = &source
+		}
+		checkDefs = constructCheckDefs(tableDef, legacySchemaHash)
 	}
 	var mongoEnvelope sqlmongodb.CreateSQLEnvelope
 	mongoColumns := make(map[string]sqlmongodb.ColumnMapping)
@@ -218,10 +232,23 @@ func constructCreateTableSQLWithFormat(
 			}
 			generatedSQL := col.GeneratedCol.OriginString
 			verified := true
-			if inheritGenerated {
+			if generatedMode == generatedDDLSkeleton {
 				generatedSQL = "NULL"
 			} else if !legacySchemaHash {
 				generatedSQL, verified = generatedColumnOrigin(catalogCtx, col, tableDef.Cols)
+				if !verified && ctx != nil {
+					// Original CREATE text can still supply a spelling for names
+					// that the legacy formatter emitted as multiple tokens.
+					recovered := recoverGeneratedColumnOrigin(ctx, tableDef, col)
+					if recovered != col.GeneratedCol.OriginString {
+						generatedSQL, verified = recovered, true
+					}
+				}
+				if generatedMode == generatedDDLReconstruct && (!verified || !generatedColumnOriginRoundTrips(catalogCtx, generatedSQL, nil)) {
+					// The replacement can use the bound catalog even when
+					// its display expression cannot be parsed.
+					generatedSQL, verified = "NULL", true
+				}
 				unrecoveredGenerated = unrecoveredGenerated || !verified
 			}
 			if !legacySchemaHash && noBackslashEscapes && strings.Contains(generatedSQL, "\\") {
@@ -261,7 +288,7 @@ func constructCreateTableSQLWithFormat(
 				if legacySchemaHash {
 					defaultSQL = formatDefaultExpr(col.Default.OriginString)
 				} else if noBackslashEscapes && strings.Contains(defaultSQL, "\\") {
-					defaultSQL, err = formatDefaultWithoutBackslashEscapes(defaultSQL)
+					defaultSQL, err = formatStoredExprWithoutBackslashEscapes(defaultSQL)
 					if err != nil {
 						return "", nil, err
 					}
@@ -945,6 +972,61 @@ func constructCreateTableSQLWithFormat(
 	return createStr, stmt, err
 }
 
+func formatLegacyGeneratedColumnExpr(expr tree.Expr, options ...tree.FmtCtxOption) string {
+	ctx := tree.NewFmtCtx(dialect.MYSQL, append([]tree.FmtCtxOption{tree.WithSingleQuoteString()}, options...)...)
+	ctx.PrintExpr(expr, expr, false)
+	return ctx.String()
+}
+
+func generatedColumnOriginRoundTrips(ctx context.Context, sql string, expected tree.Expr) bool {
+	// Parentheses prevent an unquoted name with spaces from being parsed
+	// as a shorter name followed by an implicit SELECT alias.
+	stmt, err := mysql.ParseOne(ctx, "select ("+sql+")", 1)
+	if err != nil {
+		return false
+	}
+	defer stmt.Free()
+	if expected == nil {
+		return true
+	}
+	reparsed := unwrapParenExpr(schemaSelectExpr(stmt))
+	return reparsed != nil && formatCheckConstraintExpr(reparsed, tree.WithNormalizedExprNames()) ==
+		formatCheckConstraintExpr(unwrapParenExpr(expected), tree.WithNormalizedExprNames())
+}
+
+// Recover quoting for released origins that cannot be parsed as expressions.
+// The bound expression is inherited independently.
+func recoverGeneratedColumnOrigin(ctx CompilerContext, tableDef *plan.TableDef, col *plan.ColDef) string {
+	origin := col.GeneratedCol.OriginString
+	if generatedColumnOriginRoundTrips(ctx.GetContext(), origin, nil) {
+		return origin
+	}
+	for _, mode := range mysql.ParserSQLModeCombinations() {
+		stmt, err := mysql.ParseOneWithSQLMode(ctx.GetContext(), tableDef.Createsql, ctx.GetLowerCaseTableNames(), mode)
+		if err != nil {
+			continue
+		}
+		create, ok := stmt.(*tree.CreateTable)
+		if ok {
+			for _, d := range create.Defs {
+				column, ok := d.(*tree.ColumnTableDef)
+				if !ok || column.Name.ColName() != col.Name {
+					continue
+				}
+				for _, attr := range column.Attributes {
+					if gen, ok := attr.(*tree.AttributeGeneratedAlways); ok && formatLegacyGeneratedColumnExpr(gen.Expr) == origin {
+						quoted := formatLegacyGeneratedColumnExpr(gen.Expr, tree.WithQuoteIdentifier())
+						stmt.Free()
+						return quoted
+					}
+				}
+			}
+		}
+		stmt.Free()
+	}
+	return origin
+}
+
 func indexIncludeColumnsToString(includedColumns []string, colNameToOriginName map[string]string) string {
 	if len(includedColumns) == 0 {
 		return ""
@@ -985,7 +1067,7 @@ func extractTopLevelCheckDefs(tableDef *plan.TableDef) []string {
 	return checks
 }
 
-func constructCheckDefs(tableDef *plan.TableDef) []string {
+func constructCheckDefs(tableDef *plan.TableDef, legacySchemaHash bool) []string {
 	if tableDef == nil || tableDef.TableType == catalog.SystemExternalRel {
 		return nil
 	}
@@ -998,14 +1080,15 @@ func constructCheckDefs(tableDef *plan.TableDef) []string {
 		if check == nil || check.OriginSql == "" {
 			continue
 		}
-		checks = append(
-			checks,
-			fmt.Sprintf(
-				"CONSTRAINT `%s` CHECK (%s)",
-				formatStr(check.Name),
-				check.OriginSql,
-			),
-		)
+		name := sqlquote.Ident(check.Name)
+		if legacySchemaHash {
+			name = "`" + formatStr(check.Name) + "`"
+		}
+		clause := fmt.Sprintf("CONSTRAINT %s CHECK (%s)", name, check.OriginSql)
+		if !tableDef.CheckEnforced(check.Name) {
+			clause += " NOT ENFORCED"
+		}
+		checks = append(checks, clause)
 	}
 	if len(checks) == 0 {
 		return extractTopLevelCheckDefs(tableDef)
@@ -1742,8 +1825,8 @@ func formatDefaultExpr(expr string) string {
 }
 
 // Catalog origins use ordinary backslash escaping regardless of the reader's
-// mode. Reformat the scalar AST without evaluating or rebinding its default.
-func formatDefaultWithoutBackslashEscapes(origin string) (string, error) {
+// mode. Reformat the scalar AST without evaluating or rebinding the expression.
+func formatStoredExprWithoutBackslashEscapes(origin string, options ...tree.FmtCtxOption) (string, error) {
 	stmt, err := mysql.ParseOne(context.Background(), "select "+origin, 1)
 	if err != nil {
 		return "", err
@@ -1751,27 +1834,28 @@ func formatDefaultWithoutBackslashEscapes(origin string) (string, error) {
 	defer stmt.Free()
 	selectStmt, ok := stmt.(*tree.Select)
 	if !ok {
-		return "", moerr.NewInternalErrorNoCtx("invalid stored default expression")
+		return "", moerr.NewInternalErrorNoCtx("invalid stored DDL expression")
 	}
 	clause, ok := selectStmt.Select.(*tree.SelectClause)
 	if !ok || len(clause.Exprs) != 1 || (clause.Exprs[0].As != nil && !clause.Exprs[0].As.Empty()) ||
 		clause.Where != nil || clause.GroupBy != nil || clause.Having != nil ||
 		selectStmt.With != nil || len(selectStmt.OrderBy) != 0 || selectStmt.Limit != nil {
-		return "", moerr.NewInternalErrorNoCtx("invalid stored default expression")
+		return "", moerr.NewInternalErrorNoCtx("invalid stored DDL expression")
 	}
 	// A SELECT without FROM has a single implicit empty table name in this AST.
 	if clause.From == nil || len(clause.From.Tables) != 1 {
-		return "", moerr.NewInternalErrorNoCtx("invalid stored default expression")
+		return "", moerr.NewInternalErrorNoCtx("invalid stored DDL expression")
 	}
 	table, ok := clause.From.Tables[0].(*tree.AliasedTableExpr)
 	if !ok {
-		return "", moerr.NewInternalErrorNoCtx("invalid stored default expression")
+		return "", moerr.NewInternalErrorNoCtx("invalid stored DDL expression")
 	}
 	name, ok := table.Expr.(*tree.TableName)
 	if !ok || name.ObjectName != "" {
-		return "", moerr.NewInternalErrorNoCtx("invalid stored default expression")
+		return "", moerr.NewInternalErrorNoCtx("invalid stored DDL expression")
 	}
-	return tree.StringWithOpts(clause.Exprs[0].Expr, dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithNoBackslashEscape()), nil
+	options = append(options, tree.WithSingleQuoteString(), tree.WithNoBackslashEscape())
+	return tree.StringWithOpts(clause.Exprs[0].Expr, dialect.MYSQL, options...), nil
 }
 
 func getTimeStampByTsHint(ctx CompilerContext, AtTsExpr *tree.AtTimeStamp) (snapshot *plan.Snapshot, err error) {

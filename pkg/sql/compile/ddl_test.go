@@ -45,6 +45,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	mock_lock "github.com/matrixorigin/matrixone/pkg/frontend/test/mock_lock"
@@ -54,15 +55,101 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	sqlmongodb "github.com/matrixorigin/matrixone/pkg/sql/mongodb"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	mock_executor "github.com/matrixorigin/matrixone/pkg/util/executor/test"
 	hnswruntime "github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw/plugin/runtime"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
+
+func TestTruncatePreservesPersistedTableDefault(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		charset     uint32
+		unsupported *plan2.EnumUnsupportedDefault
+	}{
+		{name: "legacy"},
+		{name: "supported", charset: types.EnumCollationUTF8Bin},
+		{name: "unsupported", unsupported: &plan2.EnumUnsupportedDefault{Charset: "latin1", Collation: "latin1_bin"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			eng := mock_frontend.NewMockEngine(ctrl)
+			db := mock_frontend.NewMockDatabase(ctrl)
+			source := mock_frontend.NewMockRelation(ctrl)
+			replacement := mock_frontend.NewMockRelation(ctrl)
+			txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+			txnOp.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Optimistic})
+			eng.EXPECT().Database(gomock.Any(), "tpch", txnOp).Return(db, nil)
+			gomock.InOrder(
+				db.EXPECT().Relation(gomock.Any(), "t", nil).Return(source, nil),
+				db.EXPECT().Relation(gomock.Any(), "t", nil).Return(replacement, nil),
+			)
+			source.EXPECT().GetTableDef(gomock.Any()).Return(&plan2.TableDef{
+				DefaultCharset: tc.charset, EnumUnsupportedDefault: tc.unsupported,
+			}).Times(4)
+			source.EXPECT().GetTableIdentity().Return(defines.TableIdentity{})
+			replacement.EXPECT().GetTableDef(gomock.Any()).Return(&plan2.TableDef{})
+			replacement.EXPECT().GetTableID(gomock.Any()).Return(uint64(2))
+
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			proc.Base.TxnOperator = txnOp
+			internal := mock_executor.NewMockSQLExecutor(ctrl)
+			rt := moruntime.ServiceRuntime(proc.GetService())
+			previous, existed := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
+			rt.SetGlobalVariables(moruntime.InternalSQLExecutor, internal)
+			t.Cleanup(func() {
+				if existed {
+					rt.SetGlobalVariables(moruntime.InternalSQLExecutor, previous)
+				} else {
+					rt.CompareAndDeleteGlobalVariables(moruntime.InternalSQLExecutor, internal)
+				}
+			})
+
+			const ddl = "create table t (a int)"
+			gomock.InOrder(
+				internal.EXPECT().Exec(gomock.Any(), "SHOW CREATE TABLE `tpch`.`t`", gomock.Any()).
+					DoAndReturn(func(context.Context, string, executor.Options) (executor.Result, error) {
+						rows := batch.NewWithSize(2)
+						rows.SetRowCount(1)
+						col, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte(ddl), 1, proc.Mp())
+						require.NoError(t, err)
+						rows.Vecs[1] = col
+						return executor.Result{Batches: []*batch.Batch{rows}, Mp: proc.Mp()}, nil
+					}),
+				internal.EXPECT().Exec(gomock.Any(), "drop table `tpch`.`t`", gomock.Any()).Return(executor.Result{}, nil),
+				internal.EXPECT().Exec(gomock.Any(), ddl, gomock.Any()).
+					DoAndReturn(func(ctx context.Context, sql string, opts executor.Options) (executor.Result, error) {
+						stmt, err := mysql.ParseOne(ctx, sql, 1)
+						require.NoError(t, err)
+						defer stmt.Free()
+						require.NoError(t, attachInheritedSchema(ctx, []tree.Statement{stmt}, opts.StatementOption()))
+						built, err := plan.BuildPlan(plan.NewMockOptimizer(false).CurrentContext(), stmt, false)
+						require.NoError(t, err)
+						def := built.GetDdl().GetCreateTable().TableDef
+						require.Equal(t, tc.charset, def.DefaultCharset)
+						require.Equal(t, tc.unsupported, def.EnumUnsupportedDefault)
+						if tc.unsupported != nil {
+							require.NotSame(t, tc.unsupported, def.EnumUnsupportedDefault)
+						}
+						return executor.Result{}, nil
+					}),
+			)
+			truncate := &plan2.TruncateTable{Database: "tpch", Table: "t", TableId: 1}
+			pn := &plan2.Plan{Plan: &plan2.Plan_Ddl{Ddl: &plan2.DataDefinition{
+				Definition: &plan2.DataDefinition_TruncateTable{TruncateTable: truncate},
+			}}}
+			s := &Scope{Plan: pn}
+			require.NoError(t, s.TruncateTable(&Compile{e: eng, proc: proc, pn: pn}))
+		})
+	}
+}
 
 func TestCreateDatabaseChecksExistingBeforeSerializingAbsence(t *testing.T) {
 	lookupFailure := errors.New("catalog lookup failed")

@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 // finalizeAlterCopyGenerated binds user-supplied expressions in the final
@@ -78,7 +79,7 @@ func finalizeAlterCopyGenerated(
 		}
 		if retyped {
 			var err error
-			gen, err = rebindAlterCopyGeneratedColumn(ctx, src, col, old.Cols, target.Cols)
+			gen, err = rebindAlterCopyGeneratedColumn(cctx, src, col, old, target)
 			if err != nil {
 				return err
 			}
@@ -128,10 +129,20 @@ func alterCopyGeneratedPositions(old, target *TableDef, ids map[uint64]*ColDef) 
 
 // Rebind from SQL because the stored plan already contains type-dependent
 // lowerings, including folded ENUM ordinals and implicit temporal casts.
-func rebindAlterCopyGeneratedColumn(ctx context.Context, src, dst *ColDef, old, target []*ColDef) (*plan.GeneratedCol, error) {
-	origin, verified := resolveGeneratedColumnOrigin(ctx, src, old, true)
+func rebindAlterCopyGeneratedColumn(cctx CompilerContext, src, dst *ColDef, old, target *TableDef) (*plan.GeneratedCol, error) {
+	ctx := cctx.GetContext()
+	origin, verified := resolveGeneratedColumnOrigin(ctx, src, old.Cols, true)
+	if !verified && old.Createsql != "" {
+		recovered := recoverGeneratedColumnOrigin(cctx, old, src)
+		if recovered != src.GeneratedCol.OriginString {
+			bound, err := bindGeneratedColumnOrigin(ctx, recovered, src, old.Cols, src.GeneratedCol.IsStored)
+			if err == nil && generatedOriginExprEqual(ctx, src.GeneratedCol.Expr, bound.Expr) {
+				origin, verified = recovered, true
+			}
+		}
+	}
 	if verified {
-		bound, err := bindGeneratedColumnOrigin(ctx, origin, dst, target, src.GeneratedCol.IsStored)
+		bound, err := bindGeneratedColumnOrigin(ctx, origin, dst, target.Cols, src.GeneratedCol.IsStored)
 		if err == nil {
 			return bound, nil
 		}
@@ -255,7 +266,7 @@ func alterCopyPreservedGeneratedColumns(old, target *TableDef, alterCtx *AlterTa
 		// An ordinary destination reads the materialized source value. Only a
 		// generated destination depends on the expression and its inputs.
 		if gen := dst.GeneratedCol; gen != nil && (src.GeneratedCol == nil ||
-			src.GeneratedCol.IsStored != gen.IsStored || src.GeneratedCol.OriginString != gen.OriginString ||
+			alterCtx.redefinedGenerated[src.ColId] || src.GeneratedCol.IsStored != gen.IsStored || src.GeneratedCol.OriginString != gen.OriginString ||
 			alterCtx.recomputeGenerated[src.Name] ||
 			!expressionUnchanged(src.GeneratedCol.Expr) ||
 			!alterCopyGeneratedExprEqual(src.GeneratedCol.Expr, gen.Expr, positions)) {
@@ -703,6 +714,22 @@ func generatedOriginExprEqual(ctx context.Context, stored, bound *Expr) bool {
 			if ref := node.GetCol(); ref != nil {
 				ref.Name = ""
 			}
+			// This comparison verifies the SQL spelling. The paired PHP
+			// compatibility overloads have the same syntax and signature;
+			// actual rebuilds retain the bound IDs or rebind on a type change.
+			if ref := node.GetF().GetFunc(); ref != nil {
+				id, slot := function.DecodeOverloadID(ref.Obj)
+				switch id {
+				case function.COMPRESS, function.UNCOMPRESS, function.UNCOMPRESSED_LENGTH:
+					if slot >= 4 && slot < 8 {
+						ref.Obj = function.EncodeOverloadID(id, slot-4)
+					}
+				case function.PERIOD_ADD, function.PERIOD_DIFF:
+					if slot >= 7 && slot < 14 {
+						ref.Obj = function.EncodeOverloadID(id, slot-7)
+					}
+				}
+			}
 			return nil
 		})
 		return expr
@@ -718,28 +745,62 @@ func generatedOriginExprEqual(ctx context.Context, stored, bound *Expr) bool {
 	return err == nil && proto.Equal(normalize(expected), normalize(actual))
 }
 
+// buildInheritedGeneratedExpr uses the bound catalog expression for a CREATE
+// skeleton. When CREATE supplies an expression, its spelling and column types
+// must still match the inherited definition before reusing the bound overloads.
+func buildInheritedGeneratedExpr(ctx context.Context, source tree.InheritedSchemaExpr, def *tree.ColumnTableDef, typ plan.Type, target []*ColDef) (*plan.GeneratedCol, error) {
+	previous := source.ResultColumn
+	attr := extractGeneratedAttr(def)
+	if source.Expr == nil || attr == nil || previous.GetGeneratedCol() == nil || previous.GeneratedCol.IsStored != attr.Stored {
+		return nil, nil
+	}
+	if literal, ok := attr.Expr.(*tree.NumVal); ok && literal.ValType == tree.P_null {
+		return inheritGeneratedColumn(ctx, source, target)
+	}
+	if !sameInheritedColumnType(previous.Typ, typ) {
+		return nil, nil
+	}
+	origin := formatGeneratedColumnExpr(attr.Expr)
+	if source.SQL != origin {
+		// The source spelling may predate quoting of identifiers.
+		if source.SQL == formatLegacyGeneratedColumnExpr(attr.Expr) {
+			source.SQL = origin
+		} else {
+			source.SQL, _ = generatedColumnOrigin(ctx, previous, source.Columns)
+		}
+	}
+	expr := inheritBoundSchemaExpr(ctx, source, attr.Expr, origin, target)
+	if expr == nil {
+		return nil, nil
+	}
+	if hasLegacyGeneratedComparison(previous.GeneratedCol.OriginString) {
+		origin = previous.GeneratedCol.OriginString
+	}
+	return &plan.GeneratedCol{Expr: expr, OriginString: origin, IsStored: attr.Stored}, nil
+}
+
 // inheritGeneratedColumn remaps catalog positions to the CREATE skeleton's
 // column order and retains comparison spellings used by archive fingerprints.
-func inheritGeneratedColumn(ctx context.Context, source, target []*ColDef, name string) (*plan.GeneratedCol, error) {
-	col := FindColumn(source, name)
+func inheritGeneratedColumn(ctx context.Context, source tree.InheritedSchemaExpr, target []*ColDef) (*plan.GeneratedCol, error) {
+	col := source.ResultColumn
 	if col.GetGeneratedCol() == nil {
 		return nil, nil
 	}
 	gen := DeepCopyGeneratedCol(col.GeneratedCol)
 	if !hasLegacyGeneratedComparison(gen.OriginString) {
-		gen.OriginString, _ = generatedColumnOrigin(ctx, col, source)
+		gen.OriginString, _ = generatedColumnOrigin(ctx, col, source.Columns)
 	}
 	positions := make(map[string]int32, len(target))
 	for pos, col := range target {
 		positions[col.Name] = int32(pos)
 	}
 	if err := visitGeneratedColumnRefs(gen.Expr, func(ref *plan.ColRef, _ *Expr) error {
-		if ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(source) {
+		if ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(source.Columns) {
 			return moerr.NewInternalError(ctx, "invalid generated column reference")
 		}
-		pos, ok := positions[source[ref.ColPos].Name]
+		pos, ok := positions[source.Columns[ref.ColPos].Name]
 		if !ok {
-			return moerr.NewInternalErrorf(ctx, "missing inherited generated column dependency %s", source[ref.ColPos].Name)
+			return moerr.NewInternalErrorf(ctx, "missing inherited generated column dependency %s", source.Columns[ref.ColPos].Name)
 		}
 		ref.ColPos = pos
 		return nil

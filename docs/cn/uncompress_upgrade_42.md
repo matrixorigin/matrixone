@@ -1,8 +1,33 @@
 # 4.2.9 升级前后核对 UNCOMPRESS 派生数据
 
-修复版从第一次执行开始读取完整的 DEFLATE 流。旧版可能把合法输入算成 NULL，
-例如解压 40000 个 A。尾随字节、截断、长度不符或解压长度超过 64 MiB 的输入
-会返回 NULL。函数编号和压缩格式不变，已有压缩数据无需重新编码。
+修复版读取完整的压缩流。旧版可能把合法输入算成 NULL，例如解压 40000 个 A。
+新绑定的 SQL `COMPRESS`（387/4–7）生成 MySQL zlib 格式。已持久化的
+`COMPRESS`（387/0–3）继续生成 4.2.9 的带长度前缀的原始 DEFLATE。已有压缩数据
+无需重新编码。已持久化的 `UNCOMPRESS`（388/0–3）和新绑定的 `UNCOMPRESS`
+（388/4–7）均可读取这两种格式，升级后的生成列和索引因此可以处理旧数据及
+使用新 `COMPRESS` 写入的数据。空字符串在旧绑定中仍返回 NULL，在新绑定中返回空字符串。
+
+| 函数 | 已持久化的 4.2.9 绑定 | 升级后新解析的绑定 |
+| --- | --- | --- |
+| COMPRESS | 387/0–3，带长度前缀的原始 DEFLATE | 387/4–7，MySQL zlib |
+| UNCOMPRESS | 388/0–3，读取两种格式，空输入返回 NULL | 388/4–7，读取两种格式，空输入返回空 BLOB |
+| UNCOMPRESSED_LENGTH | 389/0–3，少于四字节返回 NULL，否则读取完整 32 位长度 | 389/4–7，不超过四字节返回 0，否则读取低 30 位长度 |
+| COMPRESS_V2 | — | 639/0–3，带长度前缀的原始 DEFLATE |
+| UNCOMPRESS_V2 | — | 640/0–3，原始 DEFLATE |
+| PERIOD_ADD | 375/0–6，沿用旧周期解析和日期运算 | 375/7–13，MySQL 数值周期运算 |
+| PERIOD_DIFF | 376/0–6，沿用旧周期解析 | 376/7–13，MySQL 数值周期运算 |
+
+用空 BLOB 计算 `UNCOMPRESSED_LENGTH` 时，升级前定义的生成列在升级后写入的
+新行仍得到 NULL，直接查询同一输入得到 0。旧绑定的 `PERIOD_ADD(1,0)` 仍为
+NULL，新绑定返回 200001。CREATE LIKE 继承原表的绑定。
+
+升级后应确认 `mo_catalog.mo_upgrade` 的最终版本为 `4.0.6/10` 且处于 READY，
+并逐租户检查 CHECK 约束及其 ENFORCED 状态。4.2.9 的 `4.0.6/5` 和开发版
+的 `4.0.6/8` 或 `4.0.6/9` 均可在完整停机后升到 /10。
+
+两种格式均要求实际解压长度与声明一致、完整读到流结束且解压长度不超过 64 MiB。
+zlib 格式还校验 Adler-32。两种格式均拒绝多余的尾随字节。MySQL 在 zlib 流
+末字节为空格时追加的单个句点属于格式的一部分。
 
 **恢复业务前必须核对持久化结果。** 旧行的 STORED 生成列和索引仍可同时保存旧值，
 所以仅比较索引和全表扫描会漏报。只在查询时解压且未保存计算结果的表无需迁移。
@@ -26,17 +51,25 @@ WHERE LOWER(generation_expression) LIKE '%uncompress%';
 
 以下示例针对普通表 `frames(id, payload, n)`，其中 `n` 是
 `OCTET_LENGTH(UNCOMPRESS(payload))` 的 STORED 生成列，`ix_n` 是其普通索引。
-按实际表达式从基础列重算，使用 NULL 安全比较。对于 UNIQUE，先按完整新键检查冲突，
+按实际表达式从基础列重算，使用 NULL 安全比较；由于升级前已持久化的 `UNCOMPRESS`
+（388/0–3）对空输入 `''` 仍返回 `NULL`（新绑定 388/4–7 返回 `''`，字节长度 0），
+核对和唯一键冲突预检需用 `CASE WHEN OCTET_LENGTH(payload) = 0 THEN NULL ELSE OCTET_LENGTH(UNCOMPRESS(payload)) END`
+对齐旧绑定语义，避免将空输入误报为差异或唯一键冲突。对于 UNIQUE，先按完整新键检查冲突，
 例如单列唯一键可执行第二条查询。检查新值是否违反 CHECK 或非空约束。
 
 ```sql
-SELECT id, n, OCTET_LENGTH(UNCOMPRESS(payload)) AS actual
+SELECT id, n,
+       CASE WHEN OCTET_LENGTH(payload) = 0 THEN NULL
+            ELSE OCTET_LENGTH(UNCOMPRESS(payload)) END AS actual
 FROM frames IGNORE INDEX (ix_n)
-WHERE NOT (n <=> OCTET_LENGTH(UNCOMPRESS(payload)));
+WHERE NOT (n <=> CASE WHEN OCTET_LENGTH(payload) = 0 THEN NULL
+                      ELSE OCTET_LENGTH(UNCOMPRESS(payload)) END);
 
-SELECT OCTET_LENGTH(UNCOMPRESS(payload)) AS new_n, COUNT(*)
+SELECT CASE WHEN OCTET_LENGTH(payload) = 0 THEN NULL
+            ELSE OCTET_LENGTH(UNCOMPRESS(payload)) END AS new_n,
+       COUNT(*)
 FROM frames IGNORE INDEX (ix_n)
-GROUP BY OCTET_LENGTH(UNCOMPRESS(payload))
+GROUP BY new_n
 HAVING new_n IS NOT NULL AND COUNT(*) > 1;
 ```
 
@@ -79,5 +112,9 @@ test/upgrade/uncompress.sh upgrade -h127.0.0.1 -P6001 -uroot -p
 test/upgrade/uncompress.sh verify -h127.0.0.1 -P6001 -uroot -p
 ```
 
-升级阶段先验证旧行 1 仍为 NULL、同输入的新行 5 为 40000，再执行维护。
-完成后两种访问路径都必须返回 1 和 5，短输入、NULL 和损坏帧对照值也必须符合预期。
+升级阶段先验证旧行 1 的生成值仍为 NULL。新写入的 zlib 行 5 和 6 分别为 40000
+和 40，重放原始 DEFLATE 的行 7 为 40000，新写入空载荷 `COMPRESS('')` 的行 8 在旧
+持久化绑定（388/0–3）中仍保留 NULL（新绑定 `UNCOMPRESS(payload)` 长度为 0）。
+重算和重建后，两种访问路径对 40000 都必须返回行 1、5、7，对 40 都必须返回行 6，
+差异查询按旧绑定空输入规则（`OCTET_LENGTH(payload) = 0` 对应 `NULL`）结果必须为 0。
+短输入、NULL 和损坏帧的对照值也必须符合预期。

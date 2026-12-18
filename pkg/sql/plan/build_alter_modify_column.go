@@ -147,23 +147,7 @@ func modifyColPosition(
 		}
 		tableDef.Cols = slices.Insert(remaining, targetPos, nCol)
 		// Later clauses still run dependency guards against the scratch schema.
-		positions := make(map[*ColDef]int32, len(oldCols))
-		for i, col := range tableDef.Cols {
-			positions[col] = int32(i)
-		}
-		positions[oldCols[oldPos]] = int32(targetPos)
-		for _, col := range tableDef.Cols {
-			if expr := col.GetGeneratedCol().GetExpr(); expr != nil {
-				if err := visitGeneratedColumnRefs(expr, func(ref *plan.ColRef, _ *Expr) error {
-					if ref.RelPos == 0 && ref.ColPos >= 0 && int(ref.ColPos) < len(oldCols) {
-						ref.ColPos = positions[oldCols[ref.ColPos]]
-					}
-					return nil
-				}); err != nil {
-					return err
-				}
-			}
-		}
+		remapGeneratedColExprsAfterMove(tableDef, int32(oldPos), int32(targetPos))
 	} else {
 		tableDef.Cols[oldPos] = nCol
 	}

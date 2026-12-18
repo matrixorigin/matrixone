@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -328,6 +329,16 @@ func (s *storage) Redefine(
 				return err
 			}
 			def := source.GetTableDef(ctx)
+			columns := make([]string, 0, len(def.Cols))
+			for _, col := range def.Cols {
+				if !col.Hidden && col.GeneratedCol == nil {
+					columns = append(columns, sqlquote.Ident(col.GetOriginCaseName()))
+				}
+			}
+			if len(columns) == 0 {
+				return moerr.NewNotSupported(ctx, "repartitioning a table without writable columns")
+			}
+			columnList := strings.Join(columns, ", ")
 			replacement := executor.StatementOption{}.WithReplacementTable(source.GetTableIdentity())
 			stmt, err := parsePartitionCreate(ctx, def)
 			if err != nil {
@@ -358,6 +369,7 @@ func (s *storage) Redefine(
 				sql,
 				replacement.WithInheritedEnumSetTypes(stmt.InheritedEnumSetTypes).
 					WithInheritedDefaults(stmt.InheritedDefaults).
+					WithInheritedChecks(stmt.InheritedChecks).
 					WithInheritedGenerated(stmt.InheritedGenerated),
 			)
 			if err != nil {
@@ -365,11 +377,9 @@ func (s *storage) Redefine(
 			}
 			rs.Close()
 
-			// 2. select data into new temporary table
-			sql = fmt.Sprintf("insert into `%s` select * from `%s`",
-				tmp,
-				def.Name,
-			)
+			// 2. Copy writable columns. The target computes its generated columns.
+			sql = fmt.Sprintf("insert into %s (%s) select %s from %s",
+				sqlquote.Ident(tmp), columnList, columnList, sqlquote.Ident(def.Name))
 			rs, err = txn.Exec(
 				sql,
 				executor.StatementOption{},
@@ -380,7 +390,7 @@ func (s *storage) Redefine(
 			rs.Close()
 
 			// 3. drop old table
-			sql = fmt.Sprintf("drop table `%s`", def.Name)
+			sql = "drop table " + sqlquote.Ident(def.Name)
 			rs, err = txn.Exec(
 				sql,
 				executor.StatementOption{},
@@ -391,7 +401,7 @@ func (s *storage) Redefine(
 			rs.Close()
 
 			// 4. rename tmp to old table name
-			sql = fmt.Sprintf("rename table `%s` to `%s`", tmp, def.Name)
+			sql = "rename table " + sqlquote.Ident(tmp) + " to " + sqlquote.Ident(def.Name)
 			rs, err = txn.Exec(
 				sql,
 				executor.StatementOption{},
@@ -834,6 +844,7 @@ func (s *storage) createPartitionTable(
 				WithIgnorePublish().
 				WithInheritedEnumSetTypes(stmt.InheritedEnumSetTypes).
 				WithInheritedDefaults(stmt.InheritedDefaults).
+				WithInheritedChecks(stmt.InheritedChecks).
 				WithInheritedGenerated(stmt.InheritedGenerated),
 		)
 		if err != nil {
@@ -1013,11 +1024,55 @@ func parsePartitionCreate(ctx context.Context, def *plan.TableDef) (*tree.Create
 		parsed.Free()
 		return nil, moerr.NewInternalError(ctx, "invalid partition table CREATE metadata")
 	}
+	if err := inheritPartitionChecks(ctx, stmt, def); err != nil {
+		stmt.Free()
+		return nil, err
+	}
 	if err := inheritPartitionColumns(ctx, stmt, def); err != nil {
 		stmt.Free()
 		return nil, err
 	}
 	return stmt, nil
+}
+
+// INPLACE ALTER CHECK changes the catalog without rewriting CREATE text.
+// Walk inline and table checks in binder order so anonymous names survive.
+func inheritPartitionChecks(ctx context.Context, stmt *tree.CreateTable, def *plan.TableDef) error {
+	if len(def.Checks) == 0 {
+		return nil
+	}
+	index := 0
+	inherit := func(name string, enforced *bool) error {
+		if name == "" {
+			name = fmt.Sprintf("__mo_chk_%d", index+1)
+		}
+		if index >= len(def.Checks) || def.Checks[index] == nil || !sqlcompat.EqualFold(name, def.Checks[index].Name) {
+			return moerr.NewInternalErrorf(ctx, "partition CHECK metadata mismatch for %q", name)
+		}
+		*enforced = def.CheckEnforced(def.Checks[index].Name)
+		index++
+		return nil
+	}
+	for _, item := range stmt.Defs {
+		switch node := item.(type) {
+		case *tree.CheckIndex:
+			if err := inherit(node.ConstraintSymbol, &node.Enforced); err != nil {
+				return err
+			}
+		case *tree.ColumnTableDef:
+			for _, attr := range node.Attributes {
+				if check, ok := attr.(*tree.AttributeCheckConstraint); ok {
+					if err := inherit(check.Name, &check.Enforced); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	if index != len(def.Checks) {
+		return moerr.NewInternalError(ctx, "incomplete partition CHECK metadata")
+	}
+	return nil
 }
 
 // Old rel_createsql can contain an unquoted keyword in a generated column.
@@ -1058,7 +1113,8 @@ func partitionCreateGeneratedSkeleton(sql string) string {
 
 func inheritPartitionColumns(ctx context.Context, stmt *tree.CreateTable, def *plan.TableDef) error {
 	stmt.InheritedDefaults = tree.InheritedDefaults(def)
-	stmt.InheritedGenerated = def.Cols
+	stmt.InheritedChecks = tree.InheritedChecks(def)
+	stmt.InheritedGenerated = tree.InheritedGenerated(def)
 	stmt.InheritedEnumSetTypes = tree.InheritedEnumSetTypes(def)
 	if len(stmt.InheritedEnumSetTypes) == 0 {
 		return nil

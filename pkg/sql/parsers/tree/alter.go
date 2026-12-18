@@ -16,6 +16,7 @@ package tree
 
 import (
 	"fmt"
+	"strconv"
 
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 )
@@ -1089,6 +1090,7 @@ func (node *AlterOptionAlterAutoUpdate) reset() {
 
 type AlterOptionAlterCheck struct {
 	alterOptionImpl
+	Name    Identifier
 	Type    string
 	Enforce bool
 }
@@ -1105,11 +1107,11 @@ func (node *AlterOptionAlterCheck) Free() { reuse.Free[AlterOptionAlterCheck](no
 func (node *AlterOptionAlterCheck) Format(ctx *FmtCtx) {
 	ctx.WriteString("alter ")
 	ctx.WriteString(node.Type + " ")
-	if node.Enforce {
-		ctx.WriteString("enforce")
-	} else {
-		ctx.WriteString("not enforce")
+	ctx.WriteIdentifier(node.Name)
+	if !node.Enforce {
+		ctx.WriteString(" not")
 	}
+	ctx.WriteString(" enforced")
 }
 
 func (node AlterOptionAlterCheck) TypeName() string { return "tree.AlterOptionAlterCheck" }
@@ -1858,8 +1860,9 @@ func (node *AlterPartitionRedefinePartitionClause) reset() {
 
 type AlterPartitionAddPartitionClause struct {
 	alterPartitionOptionImpl
-	Typ        AlterPartitionOptionType
-	Partitions []*Partition
+	Typ            AlterPartitionOptionType
+	Partitions     []*Partition
+	PartitionCount *uint64 // nil for the partition-definition form
 }
 
 func NewAlterPartitionAddPartitionClause(typ AlterPartitionOptionType, partitions []*Partition) *AlterPartitionAddPartitionClause {
@@ -1874,7 +1877,13 @@ func (node *AlterPartitionAddPartitionClause) Free() {
 }
 
 func (node *AlterPartitionAddPartitionClause) Format(ctx *FmtCtx) {
-	ctx.WriteString(" add partition (")
+	ctx.WriteString(" add partition")
+	if node.PartitionCount != nil {
+		ctx.WriteString(" partitions ")
+		ctx.WriteString(strconv.FormatUint(*node.PartitionCount, 10))
+		return
+	}
+	ctx.WriteString(" (")
 	isFirst := true
 	for _, partition := range node.Partitions {
 		if isFirst {

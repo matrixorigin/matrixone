@@ -1009,15 +1009,15 @@ stmt_type:
 stmt_list:
     stmt
     {
-        if $1 != nil {
-            yylex.(*Lexer).AppendStmt($1)
+        if $1 != nil && !yylex.(*Lexer).AppendStmt($1) {
+            goto ret1
         }
     }
 |   stmt_list ';' stmt
     {
         yylex.(*Lexer).AppendTopLevelSemicolon($<pos>2)
-        if $3 != nil {
-            yylex.(*Lexer).AppendStmt($3)
+        if $3 != nil && !yylex.(*Lexer).AppendStmt($3) {
+            goto ret1
         }
     }
 
@@ -2958,6 +2958,7 @@ var_assignment:
     {
         $$ = &tree.VarAssignmentExpr{
             System: true,
+            ExplicitSystem: true,
             Name: $2,
             Value: $4,
         }
@@ -2966,6 +2967,7 @@ var_assignment:
     {
         $$ = &tree.VarAssignmentExpr{
             System: true,
+            ExplicitSystem: true,
             Name: $2,
             Value: $4,
         }
@@ -3008,6 +3010,7 @@ var_assignment:
         $$ = &tree.VarAssignmentExpr{
             System: true,
             Global: isGlobal,
+            ExplicitSystem: true,
             Name: v,
             Value: $3,
         }
@@ -3918,11 +3921,11 @@ rename_option:
 alter_option_list:
     alter_option
     {
-        $$ = []tree.AlterTableOption{$1}
+        $$ = []tree.AlterTableOption{yylex.(*Lexer).finishAlterOption($1)}
     }
 |   alter_option_list ',' alter_option
     {
-        $$ = append($1, $3)
+        $$ = append($1, yylex.(*Lexer).finishAlterOption($3))
     }
 
 alter_partition_option:
@@ -4051,6 +4054,13 @@ partition_option:
             typ,
 	        partitions,
 	    )
+        $$ = tree.AlterPartitionOption(opt)
+    }
+|   ADD PARTITION PARTITIONS INTEGRAL
+    {
+        count := integralToUint64($4)
+        opt := tree.NewAlterPartitionAddPartitionClause(tree.AlterPartitionAddPartition, nil)
+        opt.PartitionCount = &count
         $$ = tree.AlterPartitionOption(opt)
     }
 |    DROP PARTITION AllOrPartitionNameList
@@ -7010,14 +7020,22 @@ union_op:
 simple_select_clause:
     SELECT select_options_opt select_expression_list from_opt where_expression_opt group_by_opt having_opt
     {
+        distinct := $2 & (tree.QuerySpecOptionDistinct | tree.QuerySpecOptionDistinctRow) != 0
+        if distinct && $2 & tree.QuerySpecOptionAll != 0 {
+            yylex.Error("ALL and DISTINCT cannot be combined")
+            goto ret1
+        }
         $$ = &tree.SelectClause{
-            Distinct: tree.QuerySpecOptionDistinct & $2 != 0,
+            Distinct: distinct,
             Exprs: $3,
             From: $4,
             Where: $5,
             GroupBy: $6,
             Having: $7,
             Option: $2,
+        }
+        if $2 & tree.QuerySpecOptionSqlCalcFoundRows != 0 {
+            yylex.(*Lexer).recordCalcFoundRows($$)
         }
     }
 
@@ -11390,7 +11408,7 @@ constaint_def:
                 v.ConstraintSymbol = $1
             case *tree.UniqueIndex:
                 v.ConstraintSymbol = $1
-            case *tree.CheckIndex: v.ConstraintSymbol = $1
+            case *tree.CheckIndex: v.ConstraintSymbol, v.BareConstraintSymbol = $1, bareCheckName($1)
             }
         }
         $$ = $2
@@ -11691,11 +11709,11 @@ column_attribute_elem:
     }
 |   constraint_keyword_opt CHECK '(' expression ')'
     {
-        $$ = tree.NewAttributeCheckConstraint($4, true, $1)
+        $$ = newAttributeCheckConstraint($4, true, $1)
     }
 |   constraint_keyword_opt CHECK '(' expression ')' enforce
     {
-        $$ = tree.NewAttributeCheckConstraint($4, $6, $1)
+        $$ = newAttributeCheckConstraint($4, $6, $1)
     }
 |   ON UPDATE name_datetime_scale datetime_scale_opt
     {

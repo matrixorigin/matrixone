@@ -976,7 +976,7 @@ func getTableDef(tblItem *TableItem, coldefs []engine.TableDef) (*plan.TableDef,
 
 	// IsTemporary is session state, not a projection of the durable marker.
 	// The compiler sets it only after resolving a session's temporary alias.
-	return &plan.TableDef{
+	def := &plan.TableDef{
 		TblId:                  tblItem.Id,
 		Name:                   tblItem.Name,
 		DbName:                 tblItem.DatabaseName,
@@ -1001,5 +1001,9 @@ func getTableDef(tblItem *TableItem, coldefs []engine.TableDef) (*plan.TableDef,
 		EnumUnsupportedDefault: tblItem.ExtraInfo.GetEnumUnsupportedDefault(),
 		Checks:                 tblItem.ExtraInfo.GetChecks(),
 		LogicalId:              tblItem.LogicalId,
-	}, tableDef
+	}
+	for _, name := range tblItem.ExtraInfo.GetNotEnforcedChecks() {
+		def.SetCheckEnforced(name, false)
+	}
+	return def, tableDef
 }

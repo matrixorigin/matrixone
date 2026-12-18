@@ -125,6 +125,54 @@ func unpackLockMetaKeys(t *testing.T, vec *vector.Vector) [][]interface{} {
 	return keys
 }
 
+func TestLockMetaProxyBatching(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		proxy, maintenance bool
+		batches            []int
+	}{
+		{"ordinary", false, false, []int{2}},
+		{"proxy", true, false, []int{1, 1}},
+		{"owner", true, true, []int{2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta, proc, eng, _, _ := newLockMetaTestOwner(t, 7)
+			for _, table := range []string{"a", "b"} {
+				meta.appendMetaTables(&plan.ObjectRef{SchemaName: "db", ObjName: table})
+			}
+			require.NoError(t, meta.doLock(eng, proc))
+			ctrl := gomock.NewController(t)
+			op := mock_frontend.NewMockTxnOperator(ctrl)
+			id := []byte{1}
+			op.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Pessimistic, ID: id, SnapshotTS: timestamp.Timestamp{PhysicalTime: 1}}).AnyTimes()
+			op.EXPECT().TxnOptions().Return(txn.TxnOptions{}.WithCatalogMaintenance(tc.maintenance)).AnyTimes()
+			op.EXPECT().NextSequence().Return(uint64(1)).AnyTimes()
+			op.EXPECT().CreateTS().Return(timestamp.Timestamp{}).AnyTimes()
+			op.EXPECT().AddWaitLock(gomock.Any(), gomock.Any(), gomock.Any()).Return(uint64(1)).AnyTimes()
+			op.EXPECT().RemoveWaitLock(uint64(1)).AnyTimes()
+			op.EXPECT().AddLockTable(gomock.Any()).Return(nil).AnyTimes()
+			proc.Base.TxnOperator = op
+			service := mock_lock.NewMockLockService(ctrl)
+			service.EXPECT().GetConfig().Return(lockservice.Config{MaxLockRowCount: 16, EnableRemoteLocalProxy: tc.proxy}).AnyTimes()
+			service.EXPECT().GetServiceID().Return("").AnyTimes()
+			var batches []int
+			service.EXPECT().Lock(gomock.Any(), uint64(2), gomock.Any(), id, gomock.Any()).DoAndReturn(
+				func(_ context.Context, _ uint64, keys [][]byte, _ []byte, opts lock.LockOptions) (lock.Result, error) {
+					require.Equal(t, lock.LockMode_Shared, opts.Mode)
+					require.Equal(t, tc.maintenance, opts.BypassLocalProxy)
+					batches = append(batches, len(keys))
+					return lock.Result{NewLockAdd: true}, nil
+				}).Times(len(tc.batches))
+			proc.Base.LockService = service
+			bat := &batch.Batch{Vecs: []*vector.Vector{meta.lockTableVec}}
+			// Exercise bypass independently of the exact-row fast path.
+			require.NoError(t, meta.lockMetaRows(eng, proc, meta.table_rel, bat, 7, 2, false))
+			require.Same(t, meta.lockTableVec, bat.GetVector(0))
+			require.Equal(t, tc.batches, batches)
+		})
+	}
+}
+
 func TestLockReadPrePipelineCatalogTimeout(t *testing.T) {
 	for _, tc := range []struct {
 		name string

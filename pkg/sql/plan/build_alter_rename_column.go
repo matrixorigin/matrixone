@@ -45,6 +45,12 @@ func RenameColumn(
 		)
 	}
 
+	if oldCol.Name != spec.NewColumnName.ColName() {
+		if err := alterCtx.checkInlineCheckDependency(ctx.GetContext(), oldCol); err != nil {
+			return err
+		}
+	}
+
 	if err := addRenameContextToAlterCtx(
 		ctx.GetContext(),
 		alterCtx,

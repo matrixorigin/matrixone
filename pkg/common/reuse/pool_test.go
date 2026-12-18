@@ -17,9 +17,11 @@ package reuse
 import (
 	"reflect"
 	"runtime/debug"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 var (
@@ -93,6 +95,61 @@ func TestCheckDoubleFree(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestSyncPoolCheckoutAcrossCheckerScopes(t *testing.T) {
+	if checkerScopes.Load() != 0 {
+		t.Skip("requires checking to start disabled")
+	}
+	p := newSyncPoolBased(
+		func() *person { return &person{} },
+		func(p *person) { *p = person{} },
+		DefaultOptions[person]().WithEnableChecker(),
+	).(*syncPoolBased[person, *person])
+	v := p.Alloc()
+	p.Free(v)
+	// sync.Pool may drop an entry under -race. In that case still hand the
+	// same, initially unchecked object to the next checkout.
+	p.pool.New = func() any { return v }
+	RunReuseTests(func() {
+		require.Same(t, v, p.Alloc())
+	})
+	p.Free(v)
+	RunReuseTests(func() {
+		require.Same(t, v, p.Alloc())
+		p.Free(v)
+		require.Panics(t, func() { p.Free(v) })
+	})
+	require.Same(t, v, p.Alloc())
+	p.Free(v)
+
+	// An unchecked checkout dropped without Free must not trigger a false
+	// leak panic when a later RunReuseTests scope runs GC.
+	var leaked atomic.Bool
+	p2 := newSyncPoolBased(
+		func() *person { return &person{} },
+		func(p *person) { *p = person{} },
+		DefaultOptions[person]().WithEnableChecker().withGCRecover(func() {
+			if recover() != nil {
+				leaked.Store(true)
+			}
+		}),
+	).(*syncPoolBased[person, *person])
+	func() {
+		var u *person
+		RunReuseTests(func() {
+			u = p2.Alloc()
+			p2.Free(u)
+		})
+		p2.pool.New = func() any { return u }
+		got := p2.Alloc()
+		require.Same(t, u, got)
+		p2.pool.New = func() any { return &person{} }
+	}()
+	RunReuseTests(func() {
+		debug.FreeOSMemory()
+	})
+	require.False(t, leaked.Load())
 }
 
 func TestCheckLeakFree(t *testing.T) {

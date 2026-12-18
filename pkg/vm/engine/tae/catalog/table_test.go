@@ -39,6 +39,23 @@ func (*nilReplayDataFactory) MakeObjectFactory() ObjectDataFactory {
 	return func(*ObjectEntry) data.Object { return nil }
 }
 
+func TestAlterCheckEnforcementMetadata(t *testing.T) {
+	schema := NewEmptySchema("t")
+	schema.Extra.AutoIncrOffset, schema.Extra.AutoIncrEpoch = 123, 5
+	req := apipb.NewUpdateConstraintReq(1, 2, "constraints")
+	req.GetUpdateCstr().NotEnforcedChecks = []string{"qty", "cap"}
+	payload, err := req.Marshal()
+	require.NoError(t, err)
+	var decoded apipb.AlterTableReq
+	require.NoError(t, decoded.Unmarshal(payload))
+	require.NoError(t, schema.ApplyAlterTable(&decoded))
+	decoded.GetUpdateCstr().NotEnforcedChecks[0] = "mutated"
+	require.NoError(t, schema.ApplyAlterTable(apipb.NewUpdateConstraintReq(1, 2, "updated")))
+	require.Equal(t, []string{"qty", "cap"}, schema.Extra.NotEnforcedChecks)
+	require.EqualValues(t, 123, schema.Extra.AutoIncrOffset)
+	require.EqualValues(t, 5, schema.Extra.AutoIncrEpoch)
+}
+
 func TestTableObjectStats(t *testing.T) {
 	db := MockDBEntryWithAccInfo(0, 0)
 	tbl := MockTableEntryWithDB(db, 1)

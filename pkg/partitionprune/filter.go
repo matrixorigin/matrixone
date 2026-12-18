@@ -50,7 +50,9 @@ func Filter(
 	case partition.PartitionMethod_Range:
 		return rangeFilter(proc, filters, metadata)
 	case partition.PartitionMethod_Hash,
-		partition.PartitionMethod_Key:
+		partition.PartitionMethod_Key,
+		partition.PartitionMethod_LinearHash,
+		partition.PartitionMethod_LinearKey:
 		return hashFilter(proc, filters, metadata)
 	case partition.PartitionMethod_List:
 		return listFilter(proc, filters, metadata)

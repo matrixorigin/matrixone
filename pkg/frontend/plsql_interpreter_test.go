@@ -237,6 +237,58 @@ func TestInterpreterSetUserVariable(t *testing.T) {
 	require.Zero(t, interpreter.lastAffectedRows)
 }
 
+func TestInterpreterMultiAssignmentSet(t *testing.T) {
+	for _, tc := range []struct {
+		name, sql string
+		a, b      int64
+		wantError bool
+	}{
+		{name: "prior value", sql: "set @a=1, @b=@a", a: 1, b: 5},
+		{name: "swap", sql: "set @a=@b, @b=@a", a: 7, b: 5},
+		{name: "later expression fails", sql: "set @a=99, @b=(select 1 union all select 2)", a: 5, b: 7, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			ses := newTestSession(t, gomock.NewController(t))
+			defer ses.Close()
+			proc := testutil.NewProcess(t)
+			compiler := ses.GetTxnCompileCtx()
+			compiler.execCtx = &ExecCtx{reqCtx: ctx, proc: proc, ses: ses}
+			proc.SetResolveVariableFunc(compiler.ResolveVariable)
+			proc.SetResolveVariableIsBinFunc(compiler.ResolveVariableIsBin)
+			require.NoError(t, ses.SetUserDefinedVar("a", int64(5), ""))
+			require.NoError(t, ses.SetUserDefinedVar("b", int64(7), ""))
+
+			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "begin "+tc.sql+"; end", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			back := &backgroundExecTest{}
+			back.init()
+			interpreter := &Interpreter{
+				ctx:    ctx,
+				ses:    ses,
+				bh:     back,
+				fmtctx: tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true)),
+			}
+
+			status, err := interpreter.interpret(stmt)
+			if tc.wantError {
+				require.Error(t, err)
+				require.Equal(t, SpNotOk, status)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, SpOk, status)
+			}
+			a, err := ses.GetUserDefinedVar("a")
+			require.NoError(t, err)
+			b, err := ses.GetUserDefinedVar("b")
+			require.NoError(t, err)
+			require.Equal(t, tc.a, a.Value)
+			require.Equal(t, tc.b, b.Value)
+		})
+	}
+}
+
 func TestBackgroundPreparedStatementUsesClientRegistry(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -299,4 +351,36 @@ func TestProcedurePreparedTransactionAdmissionUsesSavedMode(t *testing.T) {
 	allowed, err = statementCanBeExecutedInUncommittedTransaction(ctx, back, blocked)
 	require.NoError(t, err)
 	require.False(t, allowed)
+}
+
+func TestProcedureExplicitSessionAndBackgroundDo(t *testing.T) {
+	owner, wire := newScalarSQLTestSession(t, 65)
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	scalarSQL(t, owner, wire, "set session lock_wait_timeout=17")
+	scalarSQL(t, owner, wire, "set autocommit=0")
+	requireScalarText(t, scalarSQL(t, owner, wire, "select 1"), "1")
+	txn := owner.GetTxnHandler().GetTxn()
+	require.NotNil(t, txn)
+	back := owner.InitBackExec(txn, "", fakeDataSetFetcher2)
+	defer back.Close()
+	owner.GetTxnCompileCtx().SetExecCtx(&ExecCtx{reqCtx: ctx, ses: owner, proc: owner.GetProc()})
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL,
+		"begin declare lock_wait_timeout int default 3; set session lock_wait_timeout=19; "+
+			"set @local_copy=lock_wait_timeout; do @effect:=7; end", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	interpreter := &Interpreter{ctx: ctx, ses: owner, bh: back, fmtctx: tree.NewFmtCtx(dialect.MYSQL)}
+	status, err := interpreter.interpret(stmt)
+	require.NoError(t, err)
+	require.Equal(t, SpOk, status)
+	timeout, err := owner.GetSessionSysVar("lock_wait_timeout")
+	require.NoError(t, err)
+	require.Equal(t, int64(19), timeout)
+	local, err := owner.GetUserDefinedVar("local_copy")
+	require.NoError(t, err)
+	require.EqualValues(t, 3, local.Value)
+	effect, err := owner.GetUserDefinedVar("effect")
+	require.NoError(t, err)
+	require.EqualValues(t, 7, effect.Value)
+	require.Same(t, txn, owner.GetTxnHandler().GetTxn())
 }

@@ -173,7 +173,7 @@ func TestAlterCopyGeneratedFinalSchema(t *testing.T) {
 			require.NoError(t, err)
 			defer stmt.Free()
 			create := stmt.(*tree.CreateTable)
-			create.InheritedGenerated = alter.CopyTableDef.Cols
+			create.InheritedGenerated = tree.InheritedGenerated(alter.CopyTableDef)
 			bound, err := BuildPlan(cc, create, false)
 			require.NoError(t, err)
 			dst := bound.GetDdl().GetCreateTable().GetTableDef()
@@ -241,7 +241,7 @@ func TestAlterCopyAddGeneratedCharsetMatchesCreate(t *testing.T) {
 			require.NoError(t, err)
 			defer stmt.Free()
 			create := stmt.(*tree.CreateTable)
-			create.InheritedGenerated = alter.CopyTableDef.Cols
+			create.InheritedGenerated = tree.InheritedGenerated(alter.CopyTableDef)
 			replacement, err := BuildPlan(cc, create, false)
 			require.NoError(t, err)
 			direct, err := runOneStmt(opt, t, baseDDL+", "+strings.Join(generated, ", ")+")")
@@ -307,7 +307,7 @@ func TestAlterCopyGeneratedRebindDetachesCatalogType(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 	create := stmt.(*tree.CreateTable)
-	create.InheritedGenerated = alter.CopyTableDef.Cols
+	create.InheritedGenerated = tree.InheritedGenerated(alter.CopyTableDef)
 	replacement, err := BuildPlan(cc, create, false)
 	require.NoError(t, err)
 
@@ -450,7 +450,7 @@ func TestGeneratedKeywordOriginRecovery(t *testing.T) {
 				expr.Typ.CollationCoercibilitySet = false
 				return nil
 			}))
-			gen, err := inheritGeneratedColumn(t.Context(), def.Cols, def.Cols, "g")
+			gen, err := inheritGeneratedColumn(t.Context(), tree.InheritedGenerated(def)["g"], def.Cols)
 			require.NoError(t, err)
 			inheritedOrigin := want
 			if tc.expression == "`TRUE` NOT REGEXP '^x'" {
@@ -579,7 +579,7 @@ func TestGeneratedKeywordOriginKeepsContextualColumn(t *testing.T) {
 			require.Equal(t, origin, col.GeneratedCol.OriginString)
 			// The stored typing can differ from the current binding.
 			col.GeneratedCol.Expr.Typ.NotNullable = !col.GeneratedCol.Expr.Typ.NotNullable
-			gen, err := inheritGeneratedColumn(t.Context(), def.Cols, def.Cols, "g")
+			gen, err := inheritGeneratedColumn(t.Context(), tree.InheritedGenerated(def)["g"], def.Cols)
 			require.NoError(t, err)
 			require.Equal(t, origin, gen.OriginString)
 			require.Equal(t, col.GeneratedCol.Expr, gen.Expr)
@@ -671,7 +671,7 @@ func TestGeneratedColumnShowReplayAndCopy(t *testing.T) {
 			require.NoError(t, err)
 			defer tmpStmt.Free()
 			tmpCreate := tmpStmt.(*tree.CreateTable)
-			tmpCreate.InheritedGenerated = copied.Cols
+			tmpCreate.InheritedGenerated = tree.InheritedGenerated(copied)
 			createdCopy, err := BuildPlan(cc, tmpCreate, false)
 			require.NoError(t, err)
 			materialized := createdCopy.GetDdl().GetCreateTable().GetTableDef()

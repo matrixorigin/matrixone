@@ -28,13 +28,13 @@ import (
 var Handler *versionHandle
 
 func init() {
-	// The release is at offset 5. Offset 9 also reconciles generated decimal values.
+	// Both offset 9 histories converge on CHECK metadata and generated decimal repair at offset 10.
 	Handler = &versionHandle{metadata: versions.Version{
 		Version:           "4.0.6",
 		MinUpgradeVersion: "4.0.5",
 		UpgradeCluster:    versions.Yes,
 		UpgradeTenant:     versions.Yes,
-		VersionOffset:     9,
+		VersionOffset:     10,
 	}}
 }
 

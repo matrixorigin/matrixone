@@ -31,6 +31,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -459,6 +461,18 @@ func doComQueryInBack(
 		pu.UdfService,
 		getAicm(service),
 		getPu(backSes.GetService()).GetTaskService())
+	if source := input.scalarParamSource; source != nil {
+		params := source.GetPrepareParams()
+		if params != nil {
+			binary := make([]bool, params.Length())
+			kinds := make([]vector.PrepareParamKind, params.Length())
+			for i := range binary {
+				binary[i] = source.GetPrepareParamIsBin(i)
+				kinds[i] = source.GetPrepareParamKind(i)
+			}
+			proc.SetPrepareParamsWithMeta(params, binary, kinds)
+		}
+	}
 	proc.Base.Id = backSes.getNextProcessId()
 	proc.Base.Lim.Size = pu.SV.ProcessLimitationSize
 	proc.Base.Lim.SpillSize = pu.SV.ProcessLimitationSpillSize
@@ -473,6 +487,9 @@ func doComQueryInBack(
 		TimeZone:      backSes.GetTimeZone(),
 		StorageEngine: pu.StorageEngine,
 		Buf:           backSes.buf,
+	}
+	if input.isSetExpression {
+		proc.Base.SessionInfo.Database = backSes.GetTxnCompileCtx().GetDatabase()
 	}
 	// Seed the child process before planning. Internal SQL can be generated
 	// while the first back-session compile is being built, before
@@ -1008,6 +1025,61 @@ func executeStmtInSameSession(
 		isSetExpression:      true,
 		isPreparedExpression: preparedExpression,
 	})
+}
+
+// Evaluate procedure DO/SET expressions in the procedure's own transaction and
+// database. The child owns its result batches and borrows any prepared markers.
+func evalScalarExpressionInBack(
+	back *backSession, parent *ExecCtx, stmt *tree.Select, expr tree.Expr,
+	prepared, discard bool, valueType *types.Type, isBin ...*bool,
+) (any, error) {
+	output := discardExpressionResult
+	if !discard {
+		output = appendScalarResultBatch
+	}
+	db := back.GetTxnCompileCtx().GetDatabase()
+	if prepared && parent.prepareStmt != nil {
+		db = parent.prepareStmt.defaultDatabase
+	}
+	child := back.InitBackExec(back.GetTxnHandler().GetTxn(), db, output).(*backExec)
+	defer child.Close()
+	ses := child.backSes
+	ses.ReplaceDerivedStmt(true)
+	ses.procedure = back.procedure
+	ses.protectedPolicy = back.protectedPolicy
+	ses.lastAffectedRows = back.lastAffectedRows
+	execCtx := &ExecCtx{reqCtx: parent.reqCtx, ses: ses, remapDb: parent.remapDb, setVariables: parent.setVariables}
+	if prepared && parent.prepareStmt != nil {
+		execCtx.remapDb = parent.prepareStmt.remapDb
+		execCtx.boundUserVariableTypes = parent.prepareStmt.userVariableTypes
+		if types, changed := preparedVariableTypes(back.upstream, execCtx.boundUserVariableTypes); changed {
+			execCtx.boundUserVariableTypes = types
+		}
+	}
+	execCtx.inheritAuthorizationSnapshot(parent)
+	defer execCtx.Close()
+	input := &UserInput{
+		sql:                  tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString()),
+		stmt:                 stmt,
+		isInternalInput:      true,
+		isSetExpression:      true,
+		isPreparedExpression: prepared,
+		remapDb:              execCtx.remapDb,
+	}
+	if prepared {
+		input.scalarParamSource = parent.proc
+	}
+	if err := doComQueryInBack(ses, nil, execCtx, input); err != nil || discard {
+		return nil, err
+	}
+	return scalarExpressionResult(ses, execCtx.reqCtx, ses.GetResultBatches(), expr, prepared, valueType, isBin...)
+}
+
+func appendScalarResultBatch(handle FeSession, _ *ExecCtx, dataSet *batch.Batch, _ *perfcounter.CounterSet) error {
+	if dataSet == nil {
+		return nil
+	}
+	return handle.(*backSession).AppendResultBatch(dataSet)
 }
 
 // scalarExpressionResponder suppresses wire output while retaining the

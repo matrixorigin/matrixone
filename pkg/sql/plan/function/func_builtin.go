@@ -16,6 +16,7 @@ package function
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"math/rand"
@@ -41,6 +42,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/geo"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -272,6 +274,8 @@ const (
 	defExprInShowColumns       = 4 //default expr in the show columns.
 	generatedExprOrigin  uint8 = 5 // generated column expression origin string
 	generatedExprExtra   uint8 = 6 // generated column Extra: "STORED GENERATED" or "VIRTUAL GENERATED"
+	// Mode 7 is reserved for generatedDefaultExtra on main.
+	checkConstraints uint8 = 8 // name to enforcement state for TABLE_CONSTRAINTS
 )
 
 // Geometry subtype and SRID live in the column type's Scale and Width (see
@@ -357,10 +361,10 @@ func builtInMoShowVisibleBin(parameters []*vector.Vector, result vector.Function
 
 	tp, null := p2.GetValue(0)
 	if null {
-		return moerr.NewNotSupported(proc.Ctx, "show visible bin, the second argument must be in [0, 6], but got NULL")
+		return moerr.NewNotSupported(proc.Ctx, "show visible bin, the second argument must be in [0, 6] or 8, but got NULL")
 	}
-	if tp > generatedExprExtra {
-		return moerr.NewNotSupported(proc.Ctx, fmt.Sprintf("show visible bin, the second argument must be in [0, 6], but got %d", tp))
+	if tp > generatedExprExtra && tp != checkConstraints {
+		return moerr.NewNotSupported(proc.Ctx, fmt.Sprintf("show visible bin, the second argument must be in [0, 6] or 8, but got %d", tp))
 	}
 
 	var f func(s []byte) ([]byte, error)
@@ -470,6 +474,8 @@ func builtInMoShowVisibleBin(parameters []*vector.Vector, result vector.Function
 			}
 			return functionUtil.QuickStrToBytes(gen.OriginString), nil
 		}
+	case checkConstraints:
+		f = checkEnforcementJSON
 	case generatedExprExtra:
 		f = func(s []byte) ([]byte, error) {
 			gen := new(plan.GeneratedCol)
@@ -508,6 +514,30 @@ func builtInMoShowVisibleBin(parameters []*vector.Vector, result vector.Function
 	}
 
 	return nil
+}
+
+// checkEnforcementJSON expands catalog metadata without reparsing CREATE
+// text, which may be absent or describe a different source SQL mode.
+func checkEnforcementJSON(data []byte) ([]byte, error) {
+	var extra api.SchemaExtra
+	if err := extra.Unmarshal(data); err != nil {
+		return nil, err
+	}
+	if len(extra.Checks) == 0 {
+		return []byte("{}"), nil
+	}
+	states := make(map[string]string, len(extra.Checks))
+	for _, check := range extra.Checks {
+		if check != nil {
+			states[check.Name] = "YES"
+		}
+	}
+	for _, name := range extra.NotEnforcedChecks {
+		if _, ok := states[name]; ok {
+			states[name] = "NO"
+		}
+	}
+	return json.Marshal(states)
 }
 
 func sessionNoBackslashEscapes(proc *process.Process) bool {

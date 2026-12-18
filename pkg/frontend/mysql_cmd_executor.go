@@ -48,6 +48,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	commonutil "github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -1027,6 +1028,13 @@ func handleCmdFieldList(ses FeSession, execCtx *ExecCtx, icfl *InternalCmdFieldL
 	return err
 }
 
+// Scalar SELECTs in prepared SET can read earlier staged assignments.
+type setVariableOverlay struct {
+	user    map[string]*UserDefinedVar
+	session map[string]any
+	global  map[string]any
+}
+
 func doSetVar(
 	ses *Session,
 	execCtx *ExecCtx,
@@ -1042,96 +1050,226 @@ func doSetVar(
 			return err
 		}
 	}
-	for _, assign := range assignments {
-		_, useDefault := assign.Value.(*tree.DefaultVal)
-		if assign.SetNames {
-			var charset string
-			if useDefault {
-				value, err := ses.sessionSysVarDefault(execCtx.reqCtx, "character_set_client")
-				if err != nil {
-					return err
-				}
-				charset, _ = value.(string)
-			} else {
-				charset = assign.Value.String()
-			}
-			var collation string
-			_, defaultCollation := assign.Reserved.(*tree.DefaultVal)
-			explicitCollation := assign.Reserved != nil && !defaultCollation
-			if explicitCollation {
-				collation = assign.Reserved.String()
-			}
-			if err := ses.setNames(execCtx.reqCtx, charset, collation, explicitCollation); err != nil {
-				return err
-			}
-			if useDefault || defaultCollation {
-				ses.hasSessionDefault.Store(true)
-			}
-			continue
+	type setValue struct {
+		value              any
+		session            sessionSysVarValue
+		userType           types.Type
+		charset, collation string
+		useDefault         bool
+	}
+	// Validate every assignment before publishing values. Direct text SET reads
+	// pre-statement values to match MySQL 8.0 (#34587), whereas prepared
+	// multi-assignment SET intentionally exposes earlier assignments through a
+	// statement-local overlay to preserve #26685 / PR #26705 compatibility.
+	values := make([]setValue, len(assignments))
+	var staged *setVariableOverlay
+	var stagedGlobals map[string]any
+	if len(assignments) > 1 {
+		stagedGlobals = make(map[string]any)
+	}
+	if preparedExpression && stagedGlobals != nil {
+		staged = &setVariableOverlay{
+			user:    make(map[string]*UserDefinedVar),
+			session: make(map[string]any),
+			global:  stagedGlobals,
 		}
-		name := assign.Name
-		var value interface{}
-		var userVarValueType types.Type
-		var err error
-
-		if assign.System && useDefault {
-			def, exists := gSysVarsDefs[canonicalSystemVariableName(name)]
-			if !exists {
-				return moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
-			}
-			value = def.Default
-			if !assign.Global && def.Scope == ScopeBoth {
-				value, err = ses.sessionSysVarDefault(execCtx.reqCtx, name)
-				if err != nil {
-					return err
-				}
-			}
-		} else {
-			value, err = getExprValueWithPrepareMeta(
-				assign.Value, ses, execCtx, preparedExpression,
-				&userVarValueType)
+		previous := execCtx.setVariables
+		execCtx.setVariables = staged
+		defer func() { execCtx.setVariables = previous }()
+	}
+	evaluate := func(assign *tree.VarAssignmentExpr, pending *setValue) error {
+		_, useDefault := assign.Value.(*tree.DefaultVal)
+		pending.useDefault = useDefault
+		if assign.SetNames {
+			charset, collation, useDefault, err := resolveSetNamesAssignment(ses, execCtx.reqCtx, assign, useDefault, stagedGlobals)
 			if err != nil {
 				return err
 			}
+			pending.charset, pending.collation, pending.useDefault = charset, collation, useDefault
+			return nil
 		}
 
-		if !assign.System {
-			if err := ses.setUserDefinedVarWithType(name, value, sql, userVarValueType); err != nil {
+		var err error
+		if assign.System && useDefault {
+			name := canonicalSystemVariableName(assign.Name)
+			def, exists := gSysVarsDefs[name]
+			if !exists {
+				return moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
+			}
+			pending.value = def.Default
+			if !assign.Global && def.Scope == ScopeBoth {
+				var found bool
+				pending.value, found = stagedGlobals[name]
+				if !found {
+					pending.value, err = ses.sessionSysVarDefault(execCtx.reqCtx, name)
+				}
+			}
+		} else {
+			pending.value, err = getExprValueWithPrepareMeta(assign.Value, ses, execCtx, preparedExpression, &pending.userType)
+		}
+		if err != nil {
+			return err
+		}
+		if assign.System {
+			name := canonicalSystemVariableName(assign.Name)
+			if assign.Global {
+				if err := doCheckRole(execCtx.reqCtx, ses); err != nil {
+					return err
+				}
+				pending.value, err = ses.prepareGlobalSysVar(execCtx.reqCtx, name, pending.value)
+			} else {
+				pending.session, err = ses.prepareSessionSysVar(execCtx.reqCtx, name, pending.value)
+			}
+		}
+		return err
+	}
+	var globals []globalSysVarAssignment
+	for i, assign := range assignments {
+		pending := &values[i]
+		if err := evaluate(assign, pending); err != nil {
+			return err
+		}
+		if assign.System && assign.Global {
+			name := canonicalSystemVariableName(assign.Name)
+			globals = append(globals, globalSysVarAssignment{name: name, value: pending.value})
+			if stagedGlobals != nil {
+				stagedGlobals[name] = pending.value
+			}
+			continue
+		}
+		if staged == nil {
+			continue
+		}
+		switch {
+		case assign.SetNames:
+			for _, name := range []string{"character_set_client", "character_set_connection", "character_set_results"} {
+				staged.session[name] = pending.charset
+			}
+			staged.session["collation_connection"] = pending.collation
+		case assign.System:
+			name := canonicalSystemVariableName(assign.Name)
+			staged.session[name] = pending.session.value
+		default:
+			name := sqlcompat.ToLower(assign.Name)
+			previous := staged.user[name]
+			if previous == nil && pending.userType.Oid == types.T_any {
+				var err error
+				previous, err = ses.lookupUserDefinedVar(name)
+				if err != nil {
+					return err
+				}
+			}
+			staged.user[name] = newUserDefinedVar(pending.value, sql, pending.userType, previous)
+		}
+	}
+	// Plan the first autocommit transition before making either transaction
+	// durable. A catalog commit cannot be atomic with a separate active txn.
+	var autocommit, autocommitSeen, autocommitChanged, enableAutocommit, commit bool
+	var pkCheckByDN, commitPKCheck *int8
+	for i, assign := range assignments {
+		if !assign.System || assign.Global || assign.SetNames {
+			continue
+		}
+		name := canonicalSystemVariableName(assign.Name)
+		if name == "mo_pk_check_by_dn" {
+			value := values[i].session.value.(int8)
+			pkCheckByDN = &value
+			continue
+		}
+		if name != "autocommit" {
+			continue
+		}
+		if !autocommitSeen {
+			var err error
+			autocommit, err = autocommitValue(ses)
+			if err != nil {
+				return err
+			}
+			autocommitSeen = true
+		}
+		next := SystemVariableBoolType{}.IsTrue(values[i].session.value)
+		enableAutocommit = enableAutocommit || next
+		if !autocommit && next && !commit {
+			commit = true
+			commitPKCheck = pkCheckByDN
+		}
+		autocommitChanged = autocommitChanged || autocommit != next
+		autocommit = next
+	}
+
+	handler := ses.GetTxnHandler()
+	if len(globals) > 0 && enableAutocommit && handler.InActiveTxn() {
+		if handler.InMultiStmtTransactionMode() {
+			return moerr.NewInvalidInput(execCtx.reqCtx, "SET GLOBAL cannot be combined with enabling autocommit in an active transaction")
+		}
+		// Complete the statement's own transaction before publishing GLOBALs.
+		// Its commit can fail even when autocommit was already on.
+		commit = true
+	}
+	if commit {
+		if err := handler.commitForSetAutocommit(execCtx, commitPKCheck); err != nil {
+			return err
+		}
+	}
+	if err := ses.applyGlobalSysVars(execCtx.reqCtx, globals); err != nil {
+		return err
+	}
+	for _, assignment := range globals {
+		applySetSystemVariableEffects(ses, execCtx, assignment.name, ses.GetGlobalSysVars())
+	}
+	if autocommitChanged {
+		ses.GetTxnHandler().initAutocommit(autocommit)
+	}
+	for i, assign := range assignments {
+		pending := values[i]
+		switch {
+		case assign.SetNames:
+			ses.applySetNames(pending.charset, pending.collation)
+		case assign.Global && assign.System:
+			continue
+		case assign.System:
+			name := canonicalSystemVariableName(assign.Name)
+			ses.applySessionSysVar(name, pending.session)
+			applySetSystemVariableEffects(ses, execCtx, name, ses.GetSessionSysVars())
+		default:
+			if err := ses.setUserDefinedVarWithType(assign.Name, pending.value, sql, pending.userType); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := setSystemVariable(ses, execCtx, name, value, assign.Global); err != nil {
-			return err
-		}
-		if useDefault && !assign.Global {
+		if pending.useDefault {
 			ses.hasSessionDefault.Store(true)
 		}
 	}
 	return nil
 }
 
-func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, global bool) error {
-	name = canonicalSystemVariableName(name)
-	var vars *SystemVariables
-	if global {
-		if name == "clear_privilege_cache" {
-			return nil
+func resolveSetNamesAssignment(ses *Session, ctx context.Context, assign *tree.VarAssignmentExpr, useDefault bool, stagedGlobals map[string]any) (string, string, bool, error) {
+	var charset string
+	if useDefault {
+		value, staged := stagedGlobals["character_set_client"]
+		if !staged {
+			var err error
+			value, err = ses.sessionSysVarDefault(ctx, "character_set_client")
+			if err != nil {
+				return "", "", false, err
+			}
 		}
-		if err := doCheckRole(execCtx.reqCtx, ses); err != nil {
-			return err
-		}
-		if err := ses.SetGlobalSysVar(execCtx.reqCtx, name, value); err != nil {
-			return err
-		}
-		vars = ses.GetGlobalSysVars()
+		charset, _ = value.(string)
 	} else {
-		if err := ses.setSessionSysVar(execCtx.reqCtx, name, value, execCtx); err != nil {
-			return err
-		}
-		vars = ses.GetSessionSysVars()
+		charset = assign.Value.String()
 	}
+	var collation string
+	_, defaultCollation := assign.Reserved.(*tree.DefaultVal)
+	explicitCollation := assign.Reserved != nil && !defaultCollation
+	if explicitCollation {
+		collation = assign.Reserved.String()
+	}
+	charset, collation, err := ses.resolveSetNames(ctx, charset, collation, explicitCollation)
+	return charset, collation, useDefault || defaultCollation, err
+}
 
+func applySetSystemVariableEffects(ses *Session, execCtx *ExecCtx, name string, vars *SystemVariables) {
 	// Side effects must observe the value accepted by the variable's setter.
 	// A scalar expression (e.g. TRUE) can have a different Go type.
 	switch name {
@@ -1151,7 +1289,6 @@ func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, g
 	case "disable_agg_statement":
 		ses.disableAgg = SystemVariableBoolType{}.IsTrue(vars.Get(name))
 	}
-	return nil
 }
 
 /*
@@ -4555,6 +4692,7 @@ func executeStmtWithResponse(ses *Session,
 	if err != nil {
 		return err
 	}
+	recordLastFoundRows(ses, execCtx)
 
 	return
 }
@@ -5238,6 +5376,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		TimeZone:      ses.GetTimeZone(),
 		StorageEngine: pu.StorageEngine,
 		LastInsertID:  ses.GetLastInsertID(),
+		FoundRows:     ses.GetLastFoundRows(),
 		SqlHelper:     ses.GetSqlHelper(),
 		Buf:           ses.GetBuffer(),
 		LogLevel:      zapcore.InfoLevel, //TODO: need set by session level config
@@ -5861,9 +6000,17 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		}
 		ses.addSqlCount(1)
 
-		// rewrite to "Prepare stmt_name from 'xxx'"
 		newLastStmtID := ses.GenNewStmtId()
 		newStmtName := getPrepareStmtName(newLastStmtID)
+		mode := mysql.ParseSQLModeFlags(sessionSQLModeForParser(ses))
+		scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mode)
+		token, _ := scanner.Scan()
+		mysql.PutScanner(scanner)
+		if token == mysql.SET {
+			// SET already supports SQL PREPARE from a string. Use that path
+			// for COM_STMT_PREPARE so it has the same binding and execution.
+			sql = sqlquote.StringWithMode(sql, mode.Has(mysql.SQLModeNoBackslashEscapes))
+		}
 		sql = fmt.Sprintf("prepare %s from %s", newStmtName, sql)
 		ses.Debug(execCtx.reqCtx, "query trace", logutil.QueryField(sql))
 

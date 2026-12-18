@@ -31,6 +31,7 @@ var tenantUpgEntries = []versions.UpgradeEntry{
 	upgradeProcesslistView(),
 	upgradeColumnsDeclaredMetadataView(),
 	upgradeStatisticsPrefixSubPartView(),
+	upgradeCheckConstraintsView(),
 }
 
 func upgradeStatisticsPrefixSubPartView() versions.UpgradeEntry {
@@ -105,6 +106,22 @@ func upgradeColumnCharsetView() versions.UpgradeEntry {
 			// The catalog stores the lowercase name of the system view.
 			exists, definition, err := versions.CheckViewDefinition(txn, accountID, sysview.InformationDBConst, "columns")
 			return exists && (definition == ddl || definition == sysview.InformationSchemaColumnsDeclaredMetadataDDL()), err
+		},
+	}
+}
+
+func upgradeCheckConstraintsView() versions.UpgradeEntry {
+	ddl := sysview.InformationSchemaTableConstraintsWithChecksDDL()
+	return versions.UpgradeEntry{
+		Schema:    sysview.InformationDBConst,
+		TableName: "TABLE_CONSTRAINTS",
+		UpgType:   versions.MODIFY_VIEW,
+		PreSql:    "DROP VIEW IF EXISTS information_schema.TABLE_CONSTRAINTS;",
+		UpgSql:    ddl,
+		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
+			// The catalog stores the lowercase name of the system view.
+			exists, definition, err := versions.CheckViewDefinition(txn, accountID, sysview.InformationDBConst, "table_constraints")
+			return exists && definition == ddl, err
 		},
 	}
 }

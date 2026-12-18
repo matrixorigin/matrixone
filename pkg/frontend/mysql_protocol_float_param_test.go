@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -112,6 +113,7 @@ func TestBinaryValuesNonFiniteFloatParams(t *testing.T) {
 		}},
 	}
 	compiler.SetContext(ctx)
+	compiler.GetProcessFunc = func() *process.Process { return proc }
 	for _, tc := range []struct {
 		name, sql             string
 		floatFirst, wantError bool

@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -296,6 +297,32 @@ func TestBuildCreateTableCheckConstraints(t *testing.T) {
 		return p.GetDdl().GetCreateTable().GetTableDef(), nil
 	}
 
+	t.Run("serialized compression checks bind current overloads", func(t *testing.T) {
+		def, err := build("create table t(a varchar(30), check (uncompressed_length(compress(a)) >= 0), check (uncompress(compress(a)) is not null))", false)
+		require.NoError(t, err)
+		data, err := def.Marshal()
+		require.NoError(t, err)
+		var restored plan.TableDef
+		require.NoError(t, restored.Unmarshal(data))
+		require.Len(t, restored.Checks, 2)
+		// Fresh VARCHAR expressions bind the zlib writer at slot 4. The
+		// released raw writer still owns slot 0 for persisted expressions.
+		seen := make(map[string]int64)
+		for _, check := range restored.Checks {
+			require.NoError(t, visitPlanExprTree(check.Check, func(expr *plan.Expr) error {
+				fn := expr.GetF().GetFunc()
+				switch fn.GetObjName() {
+				case "compress", "uncompress", "uncompressed_length":
+					seen[fn.ObjName] = fn.Obj
+				}
+				return nil
+			}))
+		}
+		require.Equal(t, map[string]int64{
+			"compress": 387<<32 | 4, "uncompress": 388<<32 | 4, "uncompressed_length": 389<<32 | 4,
+		}, seen)
+	})
+
 	t.Run("table check binds after all columns", func(t *testing.T) {
 		tableDef, err := build("create table t(a int, check (b > a), b int)", false)
 		require.NoError(t, err)
@@ -366,9 +393,15 @@ func TestBuildCreateTableCheckConstraints(t *testing.T) {
 		require.ErrorContains(t, err, "session-dependent function")
 	})
 
-	t.Run("not enforced is explicit and unsupported", func(t *testing.T) {
-		_, err := build("create table t(a int check (a > 0) not enforced)", false)
-		require.ErrorContains(t, err, "NOT ENFORCED CHECK constraints")
+	t.Run("not enforced retains the bound expression", func(t *testing.T) {
+		def, err := build("create table t(a int check (a > 0) not enforced)", false)
+		require.NoError(t, err)
+		require.Len(t, def.Checks, 1)
+		require.NotNil(t, def.Checks[0].Check)
+		require.Empty(t, def.EnforcedChecks())
+		require.Contains(t, constructCheckDefs(def, false)[0], " NOT ENFORCED")
+		_, err = build("create table t(a int, check (missing > 0) not enforced)", false)
+		require.Error(t, err)
 	})
 
 	t.Run("external table column check is unsupported", func(t *testing.T) {
@@ -2054,6 +2087,58 @@ func TestBuildCreatePitr(t *testing.T) {
 		assert.Error(t, err)
 		assert.Nil(t, plan)
 	})
+}
+
+func TestBuildPartitionGrowthSQL(t *testing.T) {
+	ctx := NewEmptyCompilerContext()
+	ctx.SetContext(context.Background())
+	for _, tc := range []struct {
+		name, method string
+		add, count   uint64
+		errno        uint16
+	}{
+		{"hash", "hash (a) partitions 4", 2, 6, 0},
+		{"implicit default", "hash (a)", 2, 3, 0},
+		{"explicit hash list", "hash (a) (partition custom, partition p0)", 2, 4, 0},
+		{"explicit key list", "key (a) (partition alpha, partition beta)", 2, 4, 0},
+		{"explicit hash list collision", "hash (a) (partition custom, partition p2)", 2, 0, moerr.ER_SAME_NAME_PARTITION},
+		{"explicit key list case-insensitive collision", "key (a) (partition custom, partition P3)", 2, 0, moerr.ER_SAME_NAME_PARTITION},
+		{"key", "key (a) partitions 2", 1, 3, 0},
+		{"linear hash", "linear hash (a) partitions 3", 2, 5, 0},
+		{"linear key", "linear key (a) partitions 3", 2, 5, 0},
+		{"zero", "hash (a) partitions 4", 0, 0, moerr.ER_ADD_PARTITION_NO_NEW_PARTITION},
+		{"overflow", "hash (a) partitions 4", ^uint64(0), 0, moerr.ER_TOO_MANY_PARTITIONS_ERROR},
+		{"limit", "hash (a) partitions 4", 8189, 0, moerr.ER_TOO_MANY_PARTITIONS_ERROR},
+		{"range", "range (a) (partition p0 values less than (10))", 2, 0, moerr.ER_PARTITIONS_MUST_BE_DEFINED_ERROR},
+		{"list", "list (a) (partition p0 values in (1))", 2, 0, moerr.ER_PARTITIONS_MUST_BE_DEFINED_ERROR},
+		{"unpartitioned", "", 2, 0, moerr.ER_PARTITION_MGMT_ON_NONPARTITIONED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			create := "create table t1 (a int)"
+			if tc.method != "" {
+				create += " partition by " + tc.method
+			}
+			alter, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, "alter table t1 add partition partitions 2", 1)
+			require.NoError(t, err)
+			defer alter.Free()
+			table := alter.(*tree.AlterTable).Table
+			sql, err := buildPartitionGrowthSQL(ctx, &plan.TableDef{Createsql: create}, table, tc.add)
+			if tc.errno != 0 {
+				var sqlErr *moerr.Error
+				require.ErrorAs(t, err, &sqlErr)
+				require.Equal(t, tc.errno, sqlErr.MySQLCode())
+				return
+			}
+			require.NoError(t, err)
+			repartition, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			defer repartition.Free()
+			opt := repartition.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionRedefinePartitionClause)
+			require.Equal(t, tc.count, opt.PartitionOption.PartBy.Num)
+			text := tree.String(opt, dialect.MYSQL)
+			require.Contains(t, text, strings.Split(tc.method, " (")[0])
+		})
+	}
 }
 
 func TestConstructAddedPartitionDefsErrors(t *testing.T) {

@@ -237,6 +237,7 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 	// clean up the process for a new query.
 	proc.ResetQueryContext()
 	proc.ResetCloneTxnOperator()
+	proc.BeginFoundRowsStatement(statementHasSQLCalcFoundRows(c.stmt))
 	c.warningMu.Lock()
 	c.proc = proc
 	c.warningClosed = false
@@ -1095,14 +1096,7 @@ func (c *Compile) lockTable() error {
 	slices.Sort(tableIDs)
 	for _, tableID := range tableIDs {
 		tbl := c.lockTables[tableID]
-		typ := plan2.MakeTypeByPlan2Type(tbl.PrimaryColTyp)
-		if err := lockop.LockTableWithMode(
-			c.e,
-			c.proc,
-			tbl.TableId,
-			typ,
-			tbl.Mode,
-			false); err != nil {
+		if err := lockop.LockTableForTarget(c.e, c.proc, tbl); err != nil {
 			return err
 		}
 	}
@@ -1147,6 +1141,8 @@ func (c *Compile) shouldPrePipelineLockTable(target *plan.LockTarget) bool {
 // }
 
 func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
+	c.foundRowsOwnerNode = c.selectFoundRowsOwnerNode(qry)
+	defer func() { c.foundRowsOwnerNode = nil }()
 	var err error
 	c.compiledRightSingleNodes = nil
 	var streams plan2.PublishedViewStreams
@@ -1345,7 +1341,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 	}()
 	node := nodes[curNodeIdx]
 
-	if plan2.HasLiteralZeroLimit(node) {
+	if c.canUseLiteralLimitZeroFastPath(node) {
 		rs := c.newEmptyMergeScope()
 		rs.Proc = c.proc.NewNoContextChildProc(0)
 		return c.compileLimit(node, []*Scope{rs}), nil
@@ -4336,7 +4332,8 @@ func nodeHasCoordinatorOnlyFunction(node *plan.Node) bool {
 		// Sequence writes need the frontend SQL helper for privilege checks.
 		// Readers must observe the same session's allocations.
 		switch id {
-		case function.NEXTVAL, function.SETVAL, function.CURRVAL, function.LASTVAL, function.MO_LOGTAIL_APPLIED_TIME:
+		case function.NEXTVAL, function.SETVAL, function.CURRVAL, function.LASTVAL,
+			function.FOUND_ROWS, function.MO_LOGTAIL_APPLIED_TIME:
 			return true
 		}
 		return function.IsUserLevelLockFunctionID(id)
@@ -5307,6 +5304,21 @@ func (c *Compile) compilePartition(node *plan.Node, ss []*Scope) []*Scope {
 }
 
 func (c *Compile) compileSort(node *plan.Node, ss []*Scope) []*Scope {
+	if c.ownsFoundRows(node) {
+		// SQL_CALC_FOUND_ROWS must not use the Top-N shortcut: Top-N is
+		// intentionally allowed to stop upstream work. Build the complete
+		// ordered stream first, then apply OFFSET and LIMIT on the final scope.
+		if len(node.OrderBy) > 0 {
+			ss = c.compileOrder(node, ss)
+		}
+		if node.Offset != nil {
+			ss = c.compileOffset(node, ss)
+		}
+		if node.Limit != nil {
+			ss = c.compileLimit(node, ss)
+		}
+		return ss
+	}
 	switch {
 	case node.Limit != nil && node.Offset == nil && len(node.OrderBy) > 0: // top
 		return c.compileTop(node, node.Limit, ss)
@@ -5466,6 +5478,19 @@ func (c *Compile) compileFill(node *plan.Node, ss []*Scope) []*Scope {
 }
 
 func (c *Compile) compileOffset(node *plan.Node, ss []*Scope) []*Scope {
+	if c.ownsFoundRows(node) {
+		// OFFSET owns the pre-offset count for SQL_CALC_FOUND_ROWS, so it must
+		// run on the coordinator as well. This keeps remote workers stateless and
+		// lets the following coordinator Limit preserve this complete count.
+		rs := c.newMergeScope(ss)
+		arg := constructOffset(node)
+		arg.WithFoundRows(true)
+		arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+		rs.setRootOperator(arg)
+		c.anal.isFirst = false
+		return []*Scope{rs}
+	}
+
 	if c.IsSingleScope(ss) {
 		currentFirstFlag := c.anal.isFirst
 		op := constructOffset(node)
@@ -5487,6 +5512,19 @@ func (c *Compile) compileOffset(node *plan.Node, ss []*Scope) []*Scope {
 }
 
 func (c *Compile) compileLimit(node *plan.Node, ss []*Scope) []*Scope {
+	if c.ownsFoundRows(node) {
+		// Merge before counting. Per-worker limits could discard rows.
+		// With OFFSET, drain until it has published the pre-offset count.
+		ss = c.mergeShuffleScopesIfNeeded(ss, false)
+		rs := c.newMergeScope(ss)
+		arg := constructLimit(node)
+		arg.WithFoundRows(node.Offset == nil).WithFoundRowsDrain(true)
+		arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+		rs.setRootOperator(arg)
+		c.anal.isFirst = false
+		return []*Scope{rs}
+	}
+
 	if c.IsSingleScope(ss) {
 		currentFirstFlag := c.anal.isFirst
 		op := constructLimit(node)
