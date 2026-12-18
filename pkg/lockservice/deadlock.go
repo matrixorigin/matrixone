@@ -167,7 +167,7 @@ func (d *detector) doCheck(ctx context.Context) {
 			v2.TxnDeadlockDetectorQueueDepthGauge.Set(float64(len(d.c)))
 			w.reset(txn)
 			hasDeadlock, deadlockTxn, err := d.checkDeadlock(ctx, w)
-			if hasDeadlock && txn.stillWaiting() {
+			if hasDeadlock && d.cycleStillWaiting(ctx, txn, w.deadlockNode()) {
 				logDeadLockFound(d.logger, deadlockTxn, printPathFromRoot(w.deadlockNode()))
 				if err == nil {
 					err = ErrDeadLockDetected
@@ -179,6 +179,31 @@ func (d *detector) doCheck(ctx context.Context) {
 			d.mu.Unlock()
 		}
 	}
+}
+
+// setDeadlock trims the traversal prefix. Only a cycle closing on the
+// original holder uses the queued seed. A departed reader in the prefix
+// must not veto a cycle among the other holders.
+func (d *detector) cycleStillWaiting(ctx context.Context, seed deadlockTxn, closing *lockNode) bool {
+	usesSeed := bytes.Equal(closing.txn.TxnID, seed.holdTxnID)
+	// The closing edge was just fetched. Recheck cached edges using their
+	// actual predecessors, not merely whether each txn is blocked somewhere.
+	// The common two-party cycle only needs the local seed check.
+	for child := closing.parent; child.parent != nil; child = child.parent {
+		if usesSeed && child.parent.parent == nil {
+			break
+		}
+		probe := &waiters{target: &child.txn}
+		_, err := d.waitTxnsFetchFunc(ctx, child.parent.txn, probe)
+		if err != nil {
+			logCheckDeadLockFailed(d.logger, child.parent.txn, seed.waitTxn, err)
+			return false
+		}
+		if !probe.matched {
+			return false
+		}
+	}
+	return !usesSeed || seed.stillWaiting()
 }
 
 func (d *detector) checkDeadlock(ctx context.Context, w *waiters) (bool, pb.WaitTxn, error) {
@@ -257,6 +282,8 @@ const (
 )
 
 type waiters struct {
+	target     *pb.WaitTxn // non-nil for a single-edge probe, without building a DFS tree
+	matched    bool
 	ignoreTxns *sync.Map
 	root       *lockNode
 	stack      []*lockNode
@@ -281,6 +308,10 @@ func (w *waiters) String() string {
 }
 
 func (w *waiters) add(txn pb.WaitTxn, waiterAddress string) bool {
+	if w.target != nil {
+		w.matched = bytes.Equal(w.target.TxnID, txn.TxnID) && w.target.WaiterAddress == waiterAddress
+		return !w.matched
+	}
 	txn.WaiterAddress = waiterAddress
 	state := w.state(txn)
 	if state == txnGray {

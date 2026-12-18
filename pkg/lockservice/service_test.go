@@ -8572,3 +8572,129 @@ func TestDeadlockLateAbortPreservesWaitError(t *testing.T) {
 		require.ErrorIs(t, <-result, context.Canceled)
 	})
 }
+
+func TestDeadlockDepartedReaderPrefix(t *testing.T) {
+	getRunner(false)(t, 1, func(ctx context.Context, s *service, lt *localLockTable) {
+		r, a, b := []byte("reader"), []byte("t1"), []byte("t2")
+		d := s.deadlockDetector
+		var ready atomic.Bool
+		d.mu.Lock()
+		d.mu.preCheckFunc = func(holder []byte, _ pb.WaitTxn) error {
+			// Model deduplication keeping only the first holder on each scan.
+			if !ready.Load() || !bytes.Equal(holder, r) {
+				return ErrDeadlockCheckBusy
+			}
+			return nil
+		}
+		d.mu.Unlock()
+		for _, id := range [][]byte{r, a, b} {
+			defer s.Unlock(ctx, id, timestamp.Timestamp{})
+		}
+		for i, id := range [][]byte{a, b} {
+			for _, reader := range [][]byte{r, id} {
+				_, err := s.Lock(ctx, 1, newTestRows(byte(i+1)), reader, newTestRowSharedOptions())
+				require.NoError(t, err)
+			}
+		}
+		waitA := deadlockWaitLock(ctx, s, a, 2)
+		waitB := deadlockWaitLock(ctx, s, b, 1)
+		for _, row := range []byte{1, 2} {
+			waitWaiters(t, s, 1, newTestRows(row)[0], 1)
+		}
+		func() {
+			lt.events.mu.Lock()
+			defer lt.events.mu.Unlock()
+			require.Len(t, lt.events.mu.blockedWaiters, 2)
+			for _, w := range lt.events.mu.blockedWaiters {
+				require.Len(t, w.waitFor, 2)
+				if bytes.Equal(w.waitFor[1], r) {
+					w.waitFor[0], w.waitFor[1] = w.waitFor[1], w.waitFor[0]
+				}
+				require.Equal(t, r, w.waitFor[0])
+			}
+		}()
+		require.NoError(t, s.Unlock(ctx, r, timestamp.Timestamp{}))
+		ready.Store(true)
+		select {
+		case err := <-waitA:
+			require.ErrorIs(t, err, ErrDeadLockDetected)
+		case err := <-waitB:
+			t.Fatalf("wrong victim: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("departed reader masked the live cycle")
+		}
+		require.NoError(t, s.Unlock(ctx, a, timestamp.Timestamp{}))
+		require.NoError(t, <-waitB)
+	})
+}
+
+func TestDeadlockExpiredIntermediateWait(t *testing.T) {
+	getRunner(false)(t, 1, func(ctx context.Context, s *service, lt *localLockTable) {
+		a, b, c := []byte("t2"), []byte("t3"), []byte("t1")
+		for i, id := range [][]byte{a, b, c} {
+			mustAddTestLock(t, ctx, s, 1, id, newTestRows(byte(i+1)), pb.Granularity_Row)
+			defer s.Unlock(ctx, id, timestamp.Timestamp{})
+		}
+		d := s.deadlockDetector
+		var checked atomic.Bool
+		d.mu.Lock()
+		d.mu.preCheckFunc = func(_ []byte, txn pb.WaitTxn) error {
+			if !bytes.Equal(txn.TxnID, a) || !checked.CompareAndSwap(false, true) {
+				return ErrDeadlockCheckBusy
+			}
+			return nil
+		}
+		d.mu.Unlock()
+		fetch := d.waitTxnsFetchFunc
+		seen, resume := make(chan struct{}), make(chan struct{})
+		release := sync.OnceFunc(func() { close(resume) })
+		defer release()
+		pause := sync.OnceFunc(func() { close(seen); <-resume })
+		d.waitTxnsFetchFunc = func(ctx context.Context, txn pb.WaitTxn, w *waiters) (bool, error) {
+			ok, err := fetch(ctx, txn, w)
+			if bytes.Equal(txn.TxnID, a) {
+				pause()
+			}
+			return ok, err
+		}
+		ctxC, cancel := context.WithCancel(ctx)
+		defer cancel()
+		waitC := deadlockWaitLock(ctxC, s, c, 1)
+		waitWaiters(t, s, 1, newTestRows(1)[0], 1)
+		waitA := deadlockWaitLock(ctx, s, a, 2)
+		select {
+		case <-seen:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		// The B -> A seed stays live. A -> C ends before C -> B starts.
+		cancel()
+		require.ErrorIs(t, <-waitC, context.Canceled)
+		waitWaiters(t, s, 1, newTestRows(1)[0], 0)
+		mustAddTestLock(t, ctx, s, 1, c, newTestRows(5), pb.Granularity_Row)
+		// C is blocked again, but on an unrelated holder. Checking just its
+		// blocked list would kill this new operation.
+		other := []byte("other")
+		mustAddTestLock(t, ctx, s, 1, other, newTestRows(6), pb.Granularity_Row)
+		defer s.Unlock(ctx, other, timestamp.Timestamp{})
+		nextC := deadlockWaitLock(ctx, s, c, 6)
+		waitWaiters(t, s, 1, newTestRows(6)[0], 1)
+		waitB := deadlockWaitLock(ctx, s, b, 3)
+		waitWaiters(t, s, 1, newTestRows(3)[0], 1)
+		release()
+		require.Eventually(t, func() bool {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			_, active := d.mu.activeCheckTxn[string(a)]
+			return !active
+		}, 5*time.Second, time.Millisecond)
+		require.NoError(t, s.Unlock(ctx, other, timestamp.Timestamp{}))
+		require.NoError(t, <-nextC)
+		_, err := s.Lock(ctx, 1, newTestRows(4), c, newTestRowExclusiveOptions())
+		require.NoError(t, s.Unlock(ctx, c, timestamp.Timestamp{}))
+		require.NoError(t, <-waitB)
+		require.NoError(t, s.Unlock(ctx, b, timestamp.Timestamp{}))
+		require.NoError(t, <-waitA)
+		require.NoError(t, err)
+	})
+}

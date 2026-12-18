@@ -618,3 +618,40 @@ func TestDeadlockSeedTracksExactWaitAndHolder(t *testing.T) {
 	q.waiters = nil
 	require.False(t, seed.stillWaiting(), "no longer queued")
 }
+
+func TestDeadlockCycleRechecksCachedEdges(t *testing.T) {
+	// The prefix is outside A -> B -> C -> A. C -> A was just fetched.
+	a := pb.WaitTxn{TxnID: []byte("a")}
+	b := pb.WaitTxn{TxnID: []byte("b"), WaiterAddress: "owner-b"}
+	c := pb.WaitTxn{TxnID: []byte("c"), WaiterAddress: "owner-c"}
+	closing := newLockNode(a).addChild(b).addChild(c).addChild(a)
+	seed := deadlockTxn{holdTxnID: []byte("prefix"), waitTxn: a}
+	for _, tc := range []struct {
+		name    string
+		address string
+		err     error
+		want    bool
+	}{
+		{"live", b.WaiterAddress, nil, true},
+		{"moved", "other-owner", nil, false},
+		{"fetch failed", b.WaiterAddress, context.DeadlineExceeded, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var holders []string
+			d := detector{logger: runtime.DefaultRuntime().Logger()}
+			d.waitTxnsFetchFunc = func(_ context.Context, holder pb.WaitTxn, w *waiters) (bool, error) {
+				holders = append(holders, string(holder.TxnID))
+				if string(holder.TxnID) == "b" {
+					return w.add(c, c.WaiterAddress), nil
+				}
+				if tc.err != nil {
+					return false, tc.err
+				}
+				require.True(t, w.add(c, c.WaiterAddress))
+				return w.add(b, tc.address), nil
+			}
+			require.Equal(t, tc.want, d.cycleStillWaiting(t.Context(), seed, closing))
+			require.Equal(t, []string{"b", "a"}, holders)
+		})
+	}
+}
