@@ -388,42 +388,40 @@ func splitAndBindCondition(builder *QueryBuilder, astExpr tree.Expr, expandAlias
 	conds := splitAstConjunction(astExpr)
 	exprs := make([]*plan.Expr, len(conds))
 	for i, cond := range conds {
-		cond, err := ctx.qualifyColumnNames(cond, expandAlias)
+		expr, err := bindCondition(builder, cond, expandAlias, ctx, ctx.binder)
 		if err != nil {
 			return nil, err
-		}
-
-		expr, err := ctx.binder.BindExpr(cond, 0, true)
-		if err != nil {
-			return nil, err
-		}
-		expr, err = bindMySQLSpecialTruthOperand(ctx.binder.GetContext(), builder, ctx, cond, expr)
-		if err != nil {
-			return nil, err
-		}
-		needCast := true
-		fn := expr.GetF()
-		if fn != nil {
-			// fulltext_match / bm25_match are rewritten to an index-scan join by the
-			// optimizer; leave them un-cast so the rewrite can find them by name in the
-			// filter list (a wrapping cast(... AS BOOL) would hide the function).
-			needCast = fn.Func.ObjName != "fulltext_match"
-		}
-		// expr must be bool type, if not, try to do type convert
-		// but just ignore the subQuery. It will be solved at optimizer.
-		if expr.GetSub() == nil && needCast {
-			if ctx.queryPublication && !queryPublicationTruthType(expr.Typ) {
-				return nil, moerr.NewNotSupported(ctx.binder.GetContext(), "session-dependent predicate in a query publication")
-			}
-			expr, err = makePlan2CastExpr(ctx.binder.GetContext(), expr, plan.Type{Id: int32(types.T_bool)})
-			if err != nil {
-				return nil, err
-			}
 		}
 		exprs[i] = expr
 	}
 
 	return exprs, nil
+}
+
+func bindCondition(builder *QueryBuilder, cond tree.Expr, expandAlias ExpandAliasMode, ctx *BindContext, binder Binder) (*plan.Expr, error) {
+	cond, err := ctx.qualifyColumnNames(cond, expandAlias)
+	if err != nil {
+		return nil, err
+	}
+
+	expr, err := binder.BindExpr(cond, 0, true)
+	if err != nil {
+		return nil, err
+	}
+	expr, err = bindMySQLSpecialTruthOperand(binder.GetContext(), builder, ctx, cond, expr)
+	if err != nil {
+		return nil, err
+	}
+	fn := expr.GetF()
+	// The optimizer needs fulltext_match to remain visible in the filter
+	// list. Subquery predicates get their type when they are lowered.
+	if expr.GetSub() == nil && (fn == nil || fn.Func.ObjName != "fulltext_match") {
+		if ctx.queryPublication && !queryPublicationTruthType(expr.Typ) {
+			return nil, moerr.NewNotSupported(binder.GetContext(), "session-dependent predicate in a query publication")
+		}
+		return makePlan2CastExpr(binder.GetContext(), expr, plan.Type{Id: int32(types.T_bool)})
+	}
+	return expr, nil
 }
 
 // splitAstConjunction split a expression to a list of AND conditions.

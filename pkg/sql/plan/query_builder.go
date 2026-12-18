@@ -10833,7 +10833,13 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 		ExtraOptions: tbl.Option,
 		SpillMem:     builder.joinSpillMem,
 	}
-	nodeID := builder.appendNode(node, ctx)
+	_, hasOn := tbl.Cond.(*tree.OnJoinCond)
+	leftScalarOn := tbl.JoinType == tree.JOIN_TYPE_LEFT && hasOn &&
+		builder.qry.StmtType == plan.Query_SELECT && !builder.isForUpdate
+	nodeID := int32(-1)
+	if !leftScalarOn {
+		nodeID = builder.appendNode(node, ctx)
+	}
 
 	if joinType == plan.Node_INNER {
 		ctx.binder = NewJoinOnBinder(builder, ctx)
@@ -10843,6 +10849,14 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 
 	switch cond := tbl.Cond.(type) {
 	case *tree.OnJoinCond:
+		if leftScalarOn {
+			node.Children[0], node.OnList, err = builder.bindLeftJoinOn(cond.Expr, leftChildID, ctx, leftCtx, rightCtx)
+			if err != nil {
+				return 0, err
+			}
+			return builder.appendNode(node, ctx), nil
+		}
+
 		joinConds, err := splitAndBindCondition(builder, cond.Expr, NoAlias, ctx)
 		if err != nil {
 			return 0, err
