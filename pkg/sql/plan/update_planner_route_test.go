@@ -533,6 +533,14 @@ func TestBindUpdateForeignKeyRoutingByAffectedColumns(t *testing.T) {
 		))
 	})
 
+	t.Run("delete restricted parent carries typed fk assert", func(t *testing.T) {
+		mock := NewMockOptimizer(true)
+		prepareEmpDept(mock)
+		logicPlan, err := runOneStmt(mock, t, "DELETE FROM dept WHERE deptno = 2")
+		require.NoError(t, err)
+		require.True(t, updateFkPlanContainsTypedAssert(logicPlan.GetQuery(), foreignKeyRowIsReferencedAssert))
+	})
+
 	t.Run("set default preserves restrict compatibility on modern path", func(t *testing.T) {
 		mock := NewMockOptimizer(true)
 		prepareEmpDept(mock)
