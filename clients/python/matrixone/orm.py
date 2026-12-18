@@ -940,6 +940,10 @@ class BaseMatrixOneQuery:
     def _check_mutation_source(self):
         from sqlalchemy.sql.selectable import AliasedReturnsRows, TableClause
 
+        # These builders omit WITH, so a CTE name could resolve to a physical table.
+        if self._ctes:
+            raise ValueError('UPDATE/DELETE with CTEs is not supported; use explicit SQL')
+
         source = self._source_selectable
         while isinstance(source, AliasedReturnsRows):
             source = source.element

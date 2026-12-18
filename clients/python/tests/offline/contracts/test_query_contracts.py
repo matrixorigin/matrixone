@@ -555,6 +555,34 @@ async def test_cte_default_wildcard_materializes_every_result_column(query_clien
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ['update', 'delete'])
+async def test_cte_mutations_never_target_the_same_named_table(query_client, operation):
+    from matrixone.orm import CTE
+
+    query = query_client.query(CTE('items', 'SELECT 7 AS id, 42 AS value'))
+    assert [(r.id, r.value) for r in await resolve(query.all())] == [(7, 42)]
+    with pytest.raises(ValueError, match='CTE'):
+        if operation == 'update':
+            await resolve(query.update(value=99).execute())
+        else:
+            await resolve(query.delete())
+    rows = await resolve(query_client.query(Item).order_by(Item.id).all())
+    assert [(r.id, r.value) for r in rows] == [(1, 2), (2, 1), (3, None)]
+
+
+@pytest.mark.parametrize('query_client', ['sync'], indirect=True)
+def test_mutation_cannot_drop_a_cte_used_in_a_predicate(query_client):
+    from matrixone.orm import CTE
+
+    # The CTE selects item 2; the physical table "other" would select item 1.
+    query = query_client.query(Item).with_cte(CTE('other', 'SELECT 2 AS ref')).filter('id IN (SELECT ref FROM other)')
+    assert [r.id for r in query.all()] == [2]
+    with pytest.raises(ValueError, match='CTE'):
+        query.delete()
+    assert [r.id for r in query_client.query(Item).order_by(Item.id).all()] == [1, 2, 3]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('projection', ['*', 'items.*', sa.literal_column('*')])
 async def test_mapped_wildcard_preserves_names_types_and_nulls(query_client, projection):
     class Tagged(sa.TypeDecorator):
