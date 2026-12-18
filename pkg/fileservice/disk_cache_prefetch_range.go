@@ -1257,13 +1257,23 @@ type coverPiece struct {
 
 // coverLocked splits [lo, hi) into pieces in order: each run of bytes a fill of diskPath
 // that joinsLocked allows holds, taking at each byte the one that holds the most bytes from
-// it, and each run of bytes none holds. With whole set, the fills are the running ones
-// other than whole.
+// it, and each run of bytes none holds. A whole download joins only running fills.
 func (f *prefetchObjects) coverLocked(diskPath string, index bool, lo, hi int64, cached bool, whole *cacheFill) []coverPiece {
 	var held []*cacheFill
+	pastSelf := false
 	for _, o := range f.m[diskPath] {
-		if whole != nil && (o == whole || !o.running) {
-			continue
+		if whole != nil {
+			// Whole downloads can overlap while the object size is being
+			// learned. Only join earlier ones in registration order so two
+			// downloads cannot wait for each other's unwritten bytes.
+			// Range fills fetch their own bytes and can be joined in either order.
+			if o == whole {
+				pastSelf = true
+				continue
+			}
+			if !o.running || (pastSelf && o.whole) {
+				continue
+			}
 		}
 		if o.start < hi && lo < o.end && joinsLocked(o, index, max(o.start, lo), min(o.end, hi), cached) {
 			held = append(held, o)
