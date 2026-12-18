@@ -91,10 +91,12 @@ func TestCompileExactScanFilterAdmission(t *testing.T) {
 		fn, err := function.GetFunctionByName(t.Context(), "in", []types.Type{colType, listType})
 		require.NoError(t, err)
 		boolType := types.T_bool.ToType()
+		// The planner types a constant list as a tuple; its vector carries
+		// the string type.
 		return &pb.Expr{Typ: plan.MakePlan2Type(&boolType), Expr: &pb.Expr_F{F: &pb.Function{
 			Func: &pb.ObjectRef{ObjName: "in", Obj: fn.GetEncodedOverloadID()},
 			Args: []*pb.Expr{lateTestCol(0, colType), {
-				Typ:  plan.MakePlan2Type(&listType),
+				Typ:  pb.Type{Id: int32(types.T_tuple)},
 				Expr: &pb.Expr_Vec{Vec: &pb.LiteralVec{Len: int32(list.Length()), Data: data}},
 			}},
 		}}}
@@ -105,6 +107,12 @@ func TestCompileExactScanFilterAdmission(t *testing.T) {
 	unicode.Charset = types.CharsetUTF8MB4UnicodeCI
 	require.Nil(t, compileExactScanFilter([]*pb.Expr{inList(t, unicode, unicode, []string{"MAIL"}, false)},
 		[]pb.Type{{Id: int32(types.T_varchar), Charset: uint32(types.CharsetUTF8MB4UnicodeCI)}}), "a Unicode collation")
+	require.Nil(t, compileExactScanFilter([]*pb.Expr{inList(t, varchar, unicode, []string{"MAIL"}, false)}, strColumns),
+		"a Unicode collation on the list only")
+	char := types.New(types.T_char, 10, 0)
+	charIn := compileExactScanFilter([]*pb.Expr{inList(t, char, char, []string{"MAIL", "SHIP"}, false)},
+		[]pb.Type{{Id: int32(types.T_char), Width: 10}})
+	require.NotNil(t, charIn, "CHAR column IN a CHAR list, as TPC-H Q12 l_shipmode")
 	proc := testutil.NewProc(t)
 	nativeScan := &TableScan{Attrs: []string{"v"}, Types: columns, FilterExprs: []*pb.Expr{between}}
 	t.Cleanup(func() { nativeScan.Free(proc, false, nil) })

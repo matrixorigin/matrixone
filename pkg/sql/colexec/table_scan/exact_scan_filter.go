@@ -113,7 +113,9 @@ func compileExactScanFilter(exprs []*pb.Expr, columns []pb.Type) *objectio.Exact
 // addStringIn admits column IN (constant list) on a CHAR or VARCHAR column
 // whose comparison is by bytes: no Unicode collation on either side, and
 // trailing spaces removed when either side is CHAR, as the IN operator
-// compares (opOperatorStrIn). Lists with a NULL keep the generic path.
+// compares (opOperatorStrIn). The planner types the list expression as a
+// tuple, so the list's string type is the one its vector carries, the type
+// the IN operator reads. Lists with a NULL keep the generic path.
 func addStringIn(column, list *pb.Expr, columns []pb.Type, out *[]objectio.ExactScanPredicate) bool {
 	col := column.GetCol()
 	vec := list.GetVec()
@@ -121,17 +123,20 @@ func addStringIn(column, list *pb.Expr, columns []pb.Type, out *[]objectio.Exact
 		return false
 	}
 	typ := columns[col.ColPos]
-	stringType := func(t pb.Type) bool {
-		oid := types.T(t.Id)
+	byteString := func(oid types.T, charset uint32) bool {
 		return (oid == types.T_char || oid == types.T_varchar) &&
-			t.Charset <= 255 && !types.IsUnicodeCollation(uint8(t.Charset))
+			charset <= 255 && !types.IsUnicodeCollation(uint8(charset))
 	}
-	if !stringType(typ) || !stringType(column.Typ) || !stringType(list.Typ) || column.Typ.Id != typ.Id {
+	if !byteString(types.T(typ.Id), typ.Charset) || !byteString(types.T(column.Typ.Id), column.Typ.Charset) ||
+		column.Typ.Id != typ.Id {
 		return false
 	}
 	var values vector.Vector
-	if err := values.UnmarshalBinary(vec.Data); err != nil || values.Length() == 0 ||
-		!values.GetType().Oid.IsMySQLString() || values.IsConst() {
+	if err := values.UnmarshalBinary(vec.Data); err != nil || values.Length() == 0 || values.IsConst() {
+		return false
+	}
+	listType := values.GetType()
+	if !byteString(listType.Oid, uint32(listType.Charset)) {
 		return false
 	}
 	members := make([][]byte, 0, values.Length())
@@ -144,7 +149,7 @@ func addStringIn(column, list *pb.Expr, columns []pb.Type, out *[]objectio.Exact
 	*out = append(*out, objectio.ExactScanPredicate{
 		Column: int(col.ColPos), Type: types.New(types.T(typ.Id), typ.Width, typ.Scale),
 		Op: objectio.ExactScanIn, Values: members,
-		PadSpace: types.T(typ.Id) == types.T_char || types.T(list.Typ.Id) == types.T_char,
+		PadSpace: types.T(typ.Id) == types.T_char || listType.Oid == types.T_char,
 	})
 	return true
 }
