@@ -526,14 +526,14 @@ func TestISCPQueryAddressRefreshOnlyOnMissingRunner(t *testing.T) {
 	require.Len(t, cluster.refreshes, 1)
 }
 
-func TestDrainIndexCdcTaskConsumerRetriesNotReadyWithFreshRunner(t *testing.T) {
+func TestDrainIndexCdcTaskConsumerDrainsPendingRunnerBeforeHandoff(t *testing.T) {
 	oldTimeout, oldInterval := iscpDrainReadyTimeout, iscpDrainRetryInterval
 	iscpDrainReadyTimeout, iscpDrainRetryInterval = time.Second, time.Millisecond
 	defer func() {
 		iscpDrainReadyTimeout, iscpDrainRetryInterval = oldTimeout, oldInterval
 	}()
 
-	var runnerCalls int
+	var runnerCalls, addressCalls int
 	ctrl := gomock.NewController(t)
 	ddlTxn := mock_frontend.NewMockTxnOperator(ctrl)
 	var commitStart client.TxnEventCallback
@@ -553,9 +553,6 @@ func TestDrainIndexCdcTaskConsumerRetriesNotReadyWithFreshRunner(t *testing.T) {
 		require.True(t, hasDeadline, "runner discovery must use the readiness context")
 		runnerCalls++
 		if runnerCalls == 1 {
-			return "not-published", nil
-		}
-		if runnerCalls == 2 {
 			return "runner-a", nil
 		}
 		return "runner-b", nil
@@ -567,7 +564,9 @@ func TestDrainIndexCdcTaskConsumerRetriesNotReadyWithFreshRunner(t *testing.T) {
 	iscpGetCNQueryAddress = func(ctx context.Context, _ string, runnerCN string) (string, error) {
 		_, hasDeadline := ctx.Deadline()
 		require.True(t, hasDeadline, "address discovery must use the readiness context")
-		if runnerCN == "not-published" {
+		addressCalls++
+		if addressCalls == 1 {
+			require.Equal(t, "runner-a", runnerCN)
 			return "", nil
 		}
 		return runnerCN + ":18101", nil
@@ -582,9 +581,34 @@ func TestDrainIndexCdcTaskConsumerRetriesNotReadyWithFreshRunner(t *testing.T) {
 	c := &Compile{}
 	c.proc = testutil.NewProcess(t)
 	c.proc.Base.TxnOperator = ddlTxn
+	// The task row has moved to B by the second lookup. A still has a live
+	// consumer, even after its address appears and the first RPC asks to retry.
+	exec := &iscp.ISCPTaskExecutor{}
+	key := iscp.NewJobRuntimeKey(0, 42, "index_idx1", 7)
+	consumer, cancel := context.WithCancel(t.Context())
+	handle, ok := exec.RegisterRunningConsumer(key, 7, 1, cancel, nil)
+	require.True(t, ok)
+	exited := make(chan struct{})
+	go func() {
+		<-consumer.Done()
+		exec.UnregisterRunningConsumer(handle)
+		close(exited)
+	}()
+	defer func() { cancel(); <-exited }()
+	attempts := 0
 	qc := &iscpDrainTestQueryClient{
-		serviceID:   "ddl-cn",
-		errSequence: []error{moerr.NewRetryForCNRollingRestart(), nil},
+		serviceID: "ddl-cn",
+		sendFunc: func(ctx context.Context, address string, req *query.Request) error {
+			r := req.ISCPDrainConsumerRequest
+			if address != "runner-a:18101" || r.RenewFenceOnly || r.RemoveFenceOnly {
+				return nil
+			}
+			attempts++
+			if attempts == 1 {
+				return moerr.NewRetryForCNRollingRestart()
+			}
+			return exec.CancelAndDrainJobConsumer(ctx, r.AccountID, r.TableID, r.JobName, r.JobID)
+		},
 	}
 	c.proc.Base.QueryClient = qc
 	tbldef := &plan.TableDef{
@@ -598,9 +622,11 @@ func TestDrainIndexCdcTaskConsumerRetriesNotReadyWithFreshRunner(t *testing.T) {
 	}
 
 	require.NoError(t, DrainIndexCdcTaskConsumer(c, tbldef, "db", "tbl", "idx1"))
-	require.Equal(t, 4, runnerCalls)
-	require.Equal(t, []string{"runner-a:18101", "runner-b:18101"}, qc.addresses)
-	require.Len(t, qc.requests, 2)
+	require.ErrorIs(t, consumer.Err(), context.Canceled)
+	require.True(t, exec.IsJobFenced(key))
+	require.Equal(t, 3, runnerCalls)
+	require.Equal(t, []string{"runner-a:18101", "runner-a:18101", "runner-b:18101"}, qc.addresses)
+	require.Len(t, qc.requests, 3)
 	require.NotNil(t, commitStart.Func)
 	require.NoError(t, commitStart.Func(context.Background(), ddlTxn, client.TxnEvent{}, nil))
 }
@@ -1109,7 +1135,7 @@ func testPersistentNotReady(t *testing.T, missingAddress bool) {
 			iscpDrainReadyTimeout, iscpDrainRetryInterval = oldTimeout, oldInterval
 		}()
 
-		var runnerCalls int
+		var runnerCalls, addressCalls int
 		iscpGetExecutorFunc = func(string) (*iscp.ISCPTaskExecutor, bool) {
 			return nil, false
 		}
@@ -1118,12 +1144,19 @@ func testPersistentNotReady(t *testing.T, missingAddress bool) {
 			_, hasDeadline := ctx.Deadline()
 			require.True(t, hasDeadline)
 			runnerCalls++
+			if runnerCalls > 1 {
+				return "successor", nil
+			}
 			return "runner-cn", nil
 		}
 		iscpLookupJobLogFunc = func(context.Context, string, client.TxnOperator, *iscp.JobID) (uint32, uint64, uint64, bool, bool, error) {
 			return 0, 42, 7, true, true, nil
 		}
-		iscpGetCNQueryAddress = func(ctx context.Context, _ string, _ string) (string, error) {
+		iscpGetCNQueryAddress = func(ctx context.Context, _ string, runner string) (string, error) {
+			addressCalls++
+			if runner == "successor" {
+				return "successor:18101", nil
+			}
 			_, hasDeadline := ctx.Deadline()
 			require.True(t, hasDeadline)
 			if missingAddress {
@@ -1145,7 +1178,12 @@ func testPersistentNotReady(t *testing.T, missingAddress bool) {
 		c.proc.Ctx = outerCtx
 		qc := &iscpDrainTestQueryClient{
 			serviceID: "ddl-cn",
-			err:       moerr.NewRetryForCNRollingRestart(),
+			sendFunc: func(_ context.Context, address string, req *query.Request) error {
+				if address == "runner-cn:18101" && !req.ISCPDrainConsumerRequest.RemoveFenceOnly {
+					return moerr.NewRetryForCNRollingRestart()
+				}
+				return nil
+			},
 		}
 		c.proc.Base.QueryClient = qc
 		tbldef := &plan.TableDef{
@@ -1161,9 +1199,9 @@ func testPersistentNotReady(t *testing.T, missingAddress bool) {
 		err := DrainIndexCdcTaskConsumer(c, tbldef, "db", "tbl", "idx1")
 		require.ErrorContains(t, err, "ISCP executor on task runner runner-cn did not become ready")
 		require.NoError(t, outerCtx.Err(), "readiness deadline must fire before the statement deadline")
-		require.Positive(t, runnerCalls)
+		require.Equal(t, 1, runnerCalls)
+		require.Greater(t, addressCalls, 1)
 		if missingAddress {
-			require.Greater(t, runnerCalls, 1)
 			require.Empty(t, qc.requests)
 			return
 		}
@@ -1175,7 +1213,8 @@ func testPersistentNotReady(t *testing.T, missingAddress bool) {
 				drainRequests++
 			}
 		}
-		require.GreaterOrEqual(t, runnerCalls, drainRequests)
+		require.Equal(t, addressCalls, drainRequests)
+		require.True(t, qc.requests[len(qc.requests)-1].ISCPDrainConsumerRequest.RemoveFenceOnly)
 		require.Len(t, qc.addresses, len(qc.requests))
 	})
 }
