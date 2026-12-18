@@ -15,8 +15,10 @@
 package optools
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -533,4 +535,123 @@ diff <(printf '%s' "$WANT_RUNS") "$CASE_DIR/runs.sorted" >&2 || exit 94
 			})
 		}
 	}
+}
+
+// touchedRepos builds an upstream repository whose main moved on after a PR
+// branched off, and a depth-1 clone of the PR head, like the CI checkout.
+// It returns the clone, the upstream URL and main's tip.
+func touchedRepos(t *testing.T) (string, string, string) {
+	t.Helper()
+	root := t.TempDir()
+	upstream := filepath.Join(root, "upstream")
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	write := func(name, content string) {
+		t.Helper()
+		path := filepath.Join(upstream, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(upstream, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git(upstream, "init", "-q", "-b", "main")
+	write("pkg/m/m_test.go", "package m\n")
+	write("pkg/p/p_test.go", "package p\n")
+	git(upstream, "add", ".")
+	git(upstream, "commit", "-q", "-m", "fork point")
+	git(upstream, "checkout", "-q", "-b", "pr")
+	for i := 0; i < 3; i++ {
+		write("pkg/p/p_test.go", fmt.Sprintf("package p\n\n// %d\n", i))
+		write("pkg/p/p.go", fmt.Sprintf("package p\n\n// %d\n", i))
+		git(upstream, "commit", "-q", "-am", "pr")
+	}
+	git(upstream, "checkout", "-q", "main")
+	// Main changes another test file after the fork: not the PR's change.
+	write("pkg/m/m_test.go", "package m\n\n// main\n")
+	git(upstream, "commit", "-q", "-am", "main")
+	base := git(upstream, "rev-parse", "HEAD")
+	clone := filepath.Join(root, "clone")
+	url := "file://" + upstream
+	if out, err := exec.Command("git", "clone", "-q", "--depth=1", "--branch", "pr", url, clone).CombinedOutput(); err != nil {
+		t.Fatalf("clone: %v\n%s", err, out)
+	}
+	return clone, url, base
+}
+
+// The PR's touched test files are diffed from the merge base with its base
+// commit, deepening a shallow checkout as needed; any doubt leaves only the
+// rotation bucket.
+func TestPrepareRaceTouchedDiff(t *testing.T) {
+	t.Parallel()
+	clone, url, base := touchedRepos(t)
+	script := `source ./run_ut.sh UT
+function logger() { printf '%s %s\n' "$1" "$2" >> "$CASE_DIR/messages"; }
+BUILD_WKSP=$CLONE
+UT_RACE_SCOPE=$SCOPE UT_RACE_TOUCHED=$TOUCHED UT_RACE_TOUCHED_BASE=$TOUCHED_BASE UT_RACE_TOUCHED_DIFF=$TOUCHED_DIFF
+UT_RACE_ROTATION=16 UT_RACE_ROTATION_SEED=s
+if [[ -n "$EVENT" ]]; then
+ printf '%s' "$EVENT" > "$CASE_DIR/event.json"
+ GITHUB_EVENT_PATH="$CASE_DIR/event.json"
+fi
+prepare_race_touched_diff
+if [[ -z "$RACE_TOUCHED_DIFF_FILE" ]]; then
+ files=none
+else
+ files=$(sed -n 's#^+++ b/##p' "$RACE_TOUCHED_DIFF_FILE" | tr '\n' ' ')
+fi
+[[ "$files" == "$WANT_FILES" ]] || { printf 'files %q want %q\n' "$files" "$WANT_FILES" >&2; exit 90; }
+args=$(race_rotation_args | tr '\n' ' ')
+if [[ "$WANT_FILES" == none ]]; then
+ [[ "$args" != *-touched* ]] || exit 91
+else
+ [[ "$args" == "-touched $RACE_TOUCHED_DIFF_FILE -rotate 16 -seed s "* ]] || { printf 'args %s\n' "$args" >&2; exit 92; }
+fi
+[[ -z "$WARN" ]] || grep -q "$WARN" "$CASE_DIR/messages" || { cat "$CASE_DIR/messages" >&2; exit 93; }
+`
+	event := fmt.Sprintf(`{"pull_request":{"number":7,"base":{"sha":%q,"repo":{"clone_url":%q}}}}`, base, url)
+	diff := filepath.Join(t.TempDir(), "ready.diff")
+	if err := os.WriteFile(diff, []byte("+++ b/pkg/z/z_test.go\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		env  []string
+	}{
+		{"pull-request", []string{"EVENT=" + event, "WANT_FILES=pkg/p/p_test.go "}},
+		{"off", []string{"EVENT=" + event, "TOUCHED=0", "WANT_FILES=none"}},
+		{"scope-all", []string{"EVENT=" + event, "SCOPE=all", "WANT_FILES=none"}},
+		{"no-pull-request", []string{"WANT_FILES=none"}},
+		{"unknown-base", []string{"EVENT=" + strings.Replace(event, base, strings.Repeat("0", 40), 1), "WANT_FILES=none", "WARN=cannot find the merge base"}},
+		{"bad-event", []string{"EVENT=" + strings.Replace(event, url, "ssh://x", 1), "WANT_FILES=none"}},
+		{"ready-diff", []string{"TOUCHED_DIFF=" + diff, "WANT_FILES=pkg/z/z_test.go "}},
+		{"missing-diff", []string{"TOUCHED_DIFF=" + diff + ".missing", "WANT_FILES=none", "WARN=is not readable"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The cases share the clone and fetch into it: run them in order.
+			env := append([]string{"CLONE=" + clone, "SCOPE=rotate", "TOUCHED=1", "TOUCHED_BASE=", "TOUCHED_DIFF=", "EVENT=", "WARN="}, tc.env...)
+			if out, err := scheduleHarnessWithMock(t, script, scheduleHarnessMock(), env...); err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+		})
+	}
+	// After the fetches the clone knows main: a local base ref works without
+	// an event.
+	t.Run("local-base", func(t *testing.T) {
+		env := []string{"CLONE=" + clone, "SCOPE=rotate", "TOUCHED=1", "TOUCHED_BASE=" + base, "TOUCHED_DIFF=", "EVENT=", "WARN=", "WANT_FILES=pkg/p/p_test.go "}
+		if out, err := scheduleHarnessWithMock(t, script, scheduleHarnessMock(), env...); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+	})
 }
