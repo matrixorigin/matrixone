@@ -940,6 +940,20 @@ func buildCreateTable(
 			return nil, moerr.NewInternalErrorf(ctx.GetContext(), "%s.%s is not BASE TABLE", dbName, tblName)
 		}
 
+		// MySQL assigns new names to copied CHECKs. Never rename a
+		// shared source constraint when rendering the clone's CREATE SQL.
+		if len(tableDef.Checks) > 0 {
+			cloned := *tableDef
+			cloned.Checks = make([]*plan.CheckDef, len(tableDef.Checks))
+			for i, check := range tableDef.Checks {
+				if check != nil {
+					copyCheck := *check
+					copyCheck.Name = fmt.Sprintf("%s_chk_%d", newTable.ObjectName, i+1)
+					cloned.Checks[i] = &copyCheck
+				}
+			}
+			tableDef = &cloned
+		}
 		tableDef.Name = string(newTable.ObjectName)
 		tableDef.DbName = string(newTable.SchemaName)
 		if len(tableDef.DbName) == 0 {
@@ -2471,7 +2485,9 @@ func getRefAction(typ tree.ReferenceOptionType) plan.ForeignKeyDef_RefAction {
 	switch typ {
 	case tree.REFERENCE_OPTION_CASCADE:
 		return plan.ForeignKeyDef_CASCADE
-	case tree.REFERENCE_OPTION_NO_ACTION:
+		// An omitted rule has NO ACTION metadata in MySQL. Keep
+	// explicit RESTRICT distinct even though both reject the same writes.
+	case tree.REFERENCE_OPTION_INVALID, tree.REFERENCE_OPTION_NO_ACTION:
 		return plan.ForeignKeyDef_NO_ACTION
 	case tree.REFERENCE_OPTION_RESTRICT:
 		return plan.ForeignKeyDef_RESTRICT
