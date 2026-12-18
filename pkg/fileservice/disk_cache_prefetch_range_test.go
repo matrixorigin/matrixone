@@ -2090,6 +2090,10 @@ func TestFillProbeFlightBytesWithinBudget(t *testing.T) {
 // first part at the block the read needs.
 func TestFillProbeSplitStartsAtJoinedReadBlock(t *testing.T) {
 	fs, _, data := newObjectSplitFS(t, objectSplitConfig{parts: 2, min: 128 << 10}, 300<<10)
+	// The busy fill takes the background slot. Leave one foreground slot so
+	// storage observes admission order even if the lead goroutine is preempted
+	// between acquiring room and calling Read.
+	limitRoom(t, fs.server, 2, 1)
 	probeBusy(t, fs)
 	starts := &startRecorder{ObjectStorage: fs.server.raw}
 	fs.server.raw = starts
