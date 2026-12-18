@@ -16319,7 +16319,7 @@ yydefault:
 //line mysql_sql.y:2752
 		{
 			yyLOCAL = &tree.SetTransaction{
-				Global:        false,
+				Session:       true,
 				CharacterList: yyDollar[4].transactionCharacteristicListUnion(),
 			}
 		}
@@ -16637,9 +16637,8 @@ yydefault:
 //line mysql_sql.y:2997
 		{
 			v := strings.ToLower(yyDollar[1].str)
-			var isGlobal bool
-			if strings.HasPrefix(v, "global.") {
-				isGlobal = true
+			isGlobal := strings.HasPrefix(v, "global.")
+			if isGlobal {
 				v = strings.TrimPrefix(v, "global.")
 			} else if strings.HasPrefix(v, "session.") {
 				v = strings.TrimPrefix(v, "session.")
@@ -16647,10 +16646,11 @@ yydefault:
 				v = strings.TrimPrefix(v, "local.")
 			}
 			yyLOCAL = &tree.VarAssignmentExpr{
-				System: true,
-				Global: isGlobal,
-				Name:   v,
-				Value:  yyDollar[3].exprUnion(),
+				System:      true,
+				Unqualified: !strings.Contains(yyDollar[1].str, "."),
+				Global:      isGlobal,
+				Name:        v,
+				Value:       yyDollar[3].exprUnion(),
 			}
 		}
 		yyVAL.union = yyLOCAL

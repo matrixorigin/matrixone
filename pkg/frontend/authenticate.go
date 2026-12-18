@@ -12125,6 +12125,7 @@ func doInterpretCall(
 	interpreter.varTypeScope = &varTypeScope
 	interpreter.bh = bh
 	if back, ok := bh.(*backExec); ok {
+		back.backSes.procedureReadOnly = readOnlyTxn(ses)
 		if caller, ok := ses.(*backSession); ok && caller.protectedPolicy != nil {
 			back.backSes.protectedPolicy = caller.protectedPolicy
 		} else if owner := upstreamUserSession(ses); owner != nil && owner.GetFromRealUser() {

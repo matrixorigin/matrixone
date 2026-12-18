@@ -158,7 +158,18 @@ func NeedToBeCommittedInActiveTransaction(stmt tree.Statement) bool {
 		return false
 	}
 	if set, ok := stmt.(*tree.SetVar); ok {
-		return !setsLockWaitTimeoutWithoutAutocommit(set)
+		if len(set.Assignments) == 0 {
+			return true
+		}
+		if setsLockWaitTimeoutWithoutAutocommit(set) {
+			return false
+		}
+		for _, assignment := range set.Assignments {
+			if assignment.SetNames || assignment.System && !assignment.IsTransactionReadOnly() {
+				return true
+			}
+		}
+		return false
 	}
 	return IsCreateDropSequence(stmt) || IsAdministrativeStatement(stmt) || isLockTableStatement(stmt)
 }
@@ -236,10 +247,10 @@ func statementCanBeExecutedInUncommittedTransaction(
 	case *tree.CreateSequence: //Case1, Case3 above
 		return ses.IsBackgroundSession() || !ses.GetTxnHandler().OptionBitsIsSet(OPTION_BEGIN), nil
 		//dml statement
-	case *tree.Insert, *tree.Update, *tree.Delete, *tree.Select, *tree.Load, *tree.MoDump, *tree.DumpTable, *tree.LoadTable, *tree.ValuesStatement, *tree.Replace:
+	case *tree.Insert, *tree.Update, *tree.Delete, *tree.Select, *tree.ParenSelect, *tree.Load, *tree.MoDump, *tree.DumpTable, *tree.LoadTable, *tree.ValuesStatement, *tree.Replace, *tree.Merge:
 		return true, nil
 		//transaction
-	case *tree.BeginTransaction, *tree.CommitTransaction, *tree.RollbackTransaction, *tree.SavePoint, *tree.ReleaseSavePoint, *tree.RollbackToSavePoint:
+	case *tree.SetTransaction, *tree.BeginTransaction, *tree.CommitTransaction, *tree.RollbackTransaction, *tree.SavePoint, *tree.ReleaseSavePoint, *tree.RollbackToSavePoint:
 		return true, nil
 		//show
 	case *tree.ShowCreateTable,
