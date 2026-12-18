@@ -217,14 +217,11 @@ func (a *compositePointAnalysis) equality(expr *plan.Expr) (int32, *plan.Expr, b
 	}
 	col := colExpr.GetCol()
 	if col == nil || col.RelPos != a.tag || !compositePointType(colExpr.Typ) ||
-		colExpr.Typ.Id != value.Typ.Id || colExpr.Typ.Scale != value.Typ.Scale || !compositePointScalar(value) {
+		!ColumnStorageScalesEqual(&colExpr.Typ, &value.Typ) || !compositePointScalar(value) {
 		return 0, nil, false
 	}
-	if part, ok := a.parts[col.ColPos]; ok {
-		actual := a.types[part]
-		if actual.Id != colExpr.Typ.Id || actual.Scale != colExpr.Typ.Scale {
-			return 0, nil, false
-		}
+	if part, ok := a.parts[col.ColPos]; ok && !ColumnStorageScalesEqual(&a.types[part], &colExpr.Typ) {
+		return 0, nil, false
 	}
 	return col.ColPos, value, true
 }

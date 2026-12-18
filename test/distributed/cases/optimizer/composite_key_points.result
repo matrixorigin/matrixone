@@ -81,6 +81,24 @@ select session_id,request_id,payload from t force index(idx_payload) where paylo
 ➤ session_id[12,-1,0]  ¦  request_id[12,-1,0]  ¦  payload[4,32,0]  𝄀
 s  ¦  r1  ¦  11  𝄀
 other  ¦  r1  ¦  22
+create table explicit_keys (
+tenant varchar(16) character set utf8mb4 collate utf8mb4_bin,
+b int, c int, primary key(tenant,b,c)
+);
+insert into explicit_keys values ('u',2,3),('u',4,5),('u',2,5),('u',4,3),('v',2,3);
+explain select b,c from explicit_keys
+where tenant=cast('u' as varchar(32)) and ((b=2 and c=3) or (b=4 and c=5));
+-- @regex("Block Filter Cond: .*__mo_cpkey_col in", true)
+➤ TP QUERY PLAN[12,0,0]  𝄀
+Project  𝄀
+  ->  Table Scan on composite_key_points.explicit_keys  𝄀
+        Filter Cond: (explicit_keys.tenant = 'u'), (((explicit_keys.b = 2) and (explicit_keys.c = 3)) or ((explicit_keys.b = 4) and (explicit_keys.c = 5))), explicit_keys.__mo_cpkey_col in ()  𝄀
+        Block Filter Cond: (explicit_keys.tenant = 'u'), explicit_keys.__mo_cpkey_col in ()
+select b,c from explicit_keys
+where tenant=cast('u' as varchar(32)) and ((b=2 and c=3) or (b=4 and c=5)) order by b,c;
+➤ b[4,32,0]  ¦  c[4,32,0]  𝄀
+2  ¦  3  𝄀
+4  ¦  5
 create table float_keys (x double not null, g int not null, id int not null, primary key(x,g,id));
 insert into float_keys values (cast('-0' as double),1,1), (cast('0' as double),2,2);
 select count(distinct hex(serial(x))) as encodings from float_keys;
