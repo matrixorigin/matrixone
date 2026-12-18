@@ -258,6 +258,13 @@ func drainIndexCdcTaskConsumer(
 	key := iscp.NewJobRuntimeKey(accountID, tableID, jobName, jobID)
 	logutil.Infof("drain index cdc task consumer: accountID=%d tableID=%d jobName=%s jobID=%d", accountID, tableID, jobName, jobID)
 	readyCtx, cancel := context.WithTimeout(c.proc.Ctx, iscpDrainReadyTimeout)
+	// The retry timer and readiness deadline can fire on the same tick.
+	// The context timer may not have published Err yet. Check the current
+	// window's absolute deadline before another lookup or drain admission.
+	readinessExpired := func() bool {
+		deadline, ok := readyCtx.Deadline()
+		return readyCtx.Err() != nil || (ok && !time.Now().Before(deadline))
+	}
 	defer cancel()
 	var runnerCN string
 	var pendingRunner bool
@@ -344,7 +351,7 @@ func drainIndexCdcTaskConsumer(
 		return cause
 	}
 	for {
-		if readyCtx.Err() != nil {
+		if readinessExpired() {
 			return cleanupAfterFailure(notReadyErr(), nil)
 		}
 		// A task handoff does not stop the previous owner's consumers. Keep
@@ -354,12 +361,12 @@ func drainIndexCdcTaskConsumer(
 			// Read the assignment in a fresh transaction after each successful drain.
 			runnerCN, err = iscpGetTaskRunnerFunc(readyCtx, c.proc.GetService(), nil)
 			if err != nil {
-				if readyCtx.Err() != nil {
+				if readinessExpired() {
 					return cleanupAfterFailure(notReadyErr(), nil)
 				}
 				return cleanupAfterFailure(err, nil)
 			}
-			if readyCtx.Err() != nil {
+			if readinessExpired() {
 				return cleanupAfterFailure(notReadyErr(), nil)
 			}
 			if runnerCN == "" {
@@ -400,12 +407,12 @@ func drainIndexCdcTaskConsumer(
 			}
 			queryAddress, addressErr := iscpGetCNQueryAddress(readyCtx, c.proc.GetService(), runnerCN)
 			if addressErr != nil {
-				if readyCtx.Err() != nil {
+				if readinessExpired() {
 					return cleanupAfterFailure(notReadyErr(), nil)
 				}
 				return cleanupAfterFailure(addressErr, nil)
 			}
-			if readyCtx.Err() != nil {
+			if readinessExpired() {
 				return cleanupAfterFailure(notReadyErr(), nil)
 			}
 			if queryAddress == "" {
@@ -433,7 +440,7 @@ func drainIndexCdcTaskConsumer(
 				// retryable not-ready error. Track and renew that pending fence
 				// while waiting for the executor generation to publish.
 				addFencedTarget(target)
-				if readyCtx.Err() != nil {
+				if readinessExpired() {
 					return cleanupAfterFailure(notReadyErr(), nil)
 				}
 				waitForISCPReadiness(readyCtx)
@@ -683,7 +690,7 @@ func waitForISCPReadiness(ctx context.Context) {
 }
 
 // An empty address with no error means the cluster snapshot has not published
-// the runner yet. The caller must rediscover ownership before trying again.
+// the runner yet. Retry the same owner until it drains or readiness expires.
 func getCNQueryAddress(ctx context.Context, service string, cnUUID string) (string, error) {
 	cluster, err := clusterservice.GetMOClusterWithContext(ctx, service)
 	if err != nil {

@@ -1149,12 +1149,13 @@ func testPersistentNotReady(t *testing.T, missingAddress bool) {
 			return 0, 42, 7, true, true, nil
 		}
 		iscpGetCNQueryAddress = func(ctx context.Context, _ string, runner string) (string, error) {
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok)
+			require.True(t, time.Now().Before(deadline), "no new lookup at the readiness deadline")
 			addressCalls++
 			if runner == "successor" {
 				return "successor:18101", nil
 			}
-			_, hasDeadline := ctx.Deadline()
-			require.True(t, hasDeadline)
 			if missingAddress {
 				return "", nil
 			}
