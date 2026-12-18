@@ -174,6 +174,29 @@ func (s *SqlProcess) BuildSnapshotTS() int64 {
 	return op.Txn().SnapshotTS.PhysicalTime
 }
 
+// ReadSnapshotTS returns the full timestamp used by index-table reads. Keep the
+// logical component when comparing a load with a committed cache invalidation.
+func (s *SqlProcess) ReadSnapshotTS() (timestamp.Timestamp, bool) {
+	if s == nil {
+		return timestamp.Timestamp{}, false
+	}
+	var op client.TxnOperator
+	switch {
+	case s.Proc != nil:
+		op = s.Proc.GetTxnOperator()
+	case s.SqlCtx != nil:
+		op = s.SqlCtx.TxnOperator
+	}
+	if op == nil {
+		return timestamp.Timestamp{}, false
+	}
+	if ts := s.EffectiveSnapshotTS(); ts != nil {
+		return *ts, true
+	}
+	ts := op.Txn().SnapshotTS
+	return ts, !ts.IsEmpty()
+}
+
 // ApplyScanSnapshot threads a planner-resolved named snapshot onto this SqlProcess and returns
 // the effective historical read timestamp, or nil when the snapshot is not historical relative
 // to the current txn -- in which case nothing is bound and the read proceeds as an ordinary

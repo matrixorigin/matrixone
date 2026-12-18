@@ -17,6 +17,7 @@ package cache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/signal"
 	"runtime"
@@ -30,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 )
@@ -711,6 +713,8 @@ func (s *VectorIndexSearch) SearchInto(sqlproc *sqlexec.SqlProcess, query any, r
 // implementation of VectorIndexCache
 type VectorIndexCache struct {
 	IndexMap       sync.Map
+	committedMu    sync.Mutex
+	committedAt    map[string]timestamp.Timestamp // latest local generation commit, by live key
 	TickerInterval time.Duration
 	ticker         *time.Ticker
 	done           chan bool
@@ -1232,6 +1236,9 @@ func (c *VectorIndexCache) checkStale() {
 
 // destroy the cache
 func (c *VectorIndexCache) Destroy() {
+	c.committedMu.Lock()
+	clear(c.committedAt)
+	c.committedMu.Unlock()
 	if c.started.Load() {
 		//c.ticker.Stop()
 		if !c.exited.Load() {
@@ -1297,6 +1304,16 @@ func (c *VectorIndexCache) use(sqlproc *sqlexec.SqlProcess, key string, newalgo 
 		value, loaded := c.IndexMap.LoadOrStore(key, s)
 		algo := value.(*VectorIndexSearch)
 		if !loaded {
+			// A transaction that started before a committed generation must be able
+			// to read its old model, but must not publish it under the live key.
+			// Check only on a miss; a warm search pays no extra map lookup.
+			if c.loadPredatesCommit(sqlproc, key) {
+				c.discardFailedLoad(key, algo)
+				if werr := algo.awaitDestroyed(searchCtx(sqlproc)); werr != nil {
+					return nil, nil, werr
+				}
+				return c.useUncached(sqlproc, key, newalgo, rt, use)
+			}
 			// Measure first, reclaim room for what it will cost, then load. The reclaim
 			// runs in the gap between the two locked sections -- see Preload.
 			if perr := algo.Preload(sqlproc); perr != nil {
@@ -1404,6 +1421,32 @@ func (c *VectorIndexCache) use(sqlproc *sqlexec.SqlProcess, key string, newalgo 
 		c.retireEmptyGeneration(key, algo, loaded, emptyGen)
 		return keys, distances, nil
 	}
+}
+
+// useUncached serves a pre-commit snapshot without making its model visible to
+// another query. Keep the governor's load reservation until the private model is
+// destroyed, since it is never counted as a resident in IndexMap.
+func (c *VectorIndexCache) useUncached(sqlproc *sqlexec.SqlProcess, key string, newalgo VectorIndexSearchIf,
+	rt vectorindex.RuntimeConfig, use func(*VectorIndexSearch, vectorindex.RuntimeConfig) (any, []float64, error)) (any, []float64, error) {
+	entry := newVectorIndexSearch(newalgo)
+	if err := entry.Preload(sqlproc); err != nil {
+		entry.Destroy()
+		return nil, nil, err
+	}
+	privateKey := fmt.Sprintf("%s@uncached-%p", key, entry)
+	release, err := c.gov().makeRoom(sqlproc, privateKey, entry)
+	if err != nil {
+		entry.Destroy()
+		return nil, nil, err
+	}
+	defer func() {
+		entry.Destroy()
+		release()
+	}()
+	if err := entry.Load(sqlproc); err != nil {
+		return nil, nil, err
+	}
+	return use(entry, rt)
 }
 
 // SearchInto is the box-free twin of Search: it fills the caller-owned out SearchResult
@@ -1547,6 +1590,34 @@ func (c *VectorIndexCache) RemoveWithReason(key, reason string) {
 	c.evictEntry(key, nil, reason)
 }
 
+// InvalidateCommitted records the newest locally committed generation before
+// evicting the old one. A load under an earlier transaction snapshot may still
+// serve that snapshot, but cannot install its old model as the live cache entry.
+func (c *VectorIndexCache) InvalidateCommitted(key string, commitTS timestamp.Timestamp) {
+	if !commitTS.IsEmpty() {
+		c.committedMu.Lock()
+		if c.committedAt == nil {
+			c.committedAt = make(map[string]timestamp.Timestamp)
+		}
+		if prior, ok := c.committedAt[key]; !ok || prior.Less(commitTS) {
+			c.committedAt[key] = commitTS
+		}
+		c.committedMu.Unlock()
+	}
+	c.RemoveWithReason(key, ReasonGenerationChanged)
+}
+
+func (c *VectorIndexCache) loadPredatesCommit(sqlproc *sqlexec.SqlProcess, key string) bool {
+	snapshot, ok := sqlproc.ReadSnapshotTS()
+	if !ok {
+		return false
+	}
+	c.committedMu.Lock()
+	committed, found := c.committedAt[key]
+	c.committedMu.Unlock()
+	return found && snapshot.Less(committed)
+}
+
 // RemoveIdle drops the cached entry for key ONLY if no search is in flight on it,
 // so the next Search reloads the post-append generation. Unlike Remove it never
 // evicts a busy entry: a concurrent reader keeps the warm object and RemoveIdle
@@ -1582,6 +1653,9 @@ func (c *VectorIndexCache) RemoveIdle(key, reason string) bool {
 // from the append path threw away every snapshot generation on every flush, so a workload that
 // both writes and reads snapshots reloaded them continuously.
 func (c *VectorIndexCache) RemoveAllGenerations(key, reason string) {
+	c.committedMu.Lock()
+	delete(c.committedAt, key)
+	c.committedMu.Unlock()
 	c.RemoveWithReason(key, reason)
 	if !IsSnapshotKey(key) {
 		c.removeSnapshotGenerations(key, reason)
