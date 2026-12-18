@@ -1161,6 +1161,11 @@ def _value_selection(payload: Dict[str, Any]):
     return returns, value_index
 
 
+def _check_scalar_row(value, count):
+    if not isinstance(value, (tuple, list)) or len(value) != count:
+        raise ValueError(f"TYPE_CONTRACT: handler must return a tuple of {count} values")
+
+
 def _value_arrays(output: Any, returns: list, rows: int, vector: bool) -> list:
     """Every value of the result of a routine that returns several values,
     each checked against its descriptor.
@@ -1185,8 +1190,7 @@ def _value_arrays(output: Any, returns: list, rows: int, vector: bool) -> list:
                 for column in columns:
                     column.append(None)
                 continue
-            if not isinstance(value, (tuple, list)) or len(value) != count:
-                raise ValueError(f"TYPE_CONTRACT: handler must return a tuple of {count} values")
+            _check_scalar_row(value, count)
             for column, item in zip(columns, value):
                 column.append(item)
     return [
@@ -2052,6 +2056,52 @@ def _timedelta_micros(value: _datetime.timedelta) -> int:
     return (value.days * 24 * 60 * 60 + value.seconds) * _MICROS_PER_SECOND + value.microseconds
 
 
+def _scalar_vector_view(value, descriptor):
+    if not isinstance(value, memoryview) or not value.readonly:
+        raise ValueError("TYPE_CONTRACT: vector scalar result must be a read-only memoryview")
+    fmt = "f" if descriptor["type_id"] == VECF32 else "d"
+    try:
+        view = value.cast(fmt)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("TYPE_CONTRACT: invalid vector memoryview") from exc
+    if len(view) != descriptor.get("width"):
+        raise ValueError("TYPE_CONTRACT: vector dimension mismatch")
+    return view
+
+
+def _keep_scalar_vector(value, descriptor):
+    if value is None:
+        return None
+    # A read-only view may still point at the handler's mutable scratch space.
+    # Bound the copy by the declared width and share immutable byte storage.
+    view = _scalar_vector_view(value, descriptor)
+    return memoryview(value) if isinstance(value.obj, bytes) else memoryview(view.tobytes())
+
+
+def _scalar_result_appender(values, returns):
+    """Capture a SCALAR result before the handler runs for the next row."""
+    vectors = [i for i, d in enumerate(returns) if d["type_id"] in (VECF32, VECF64)]
+    if len(returns) == 1:
+        if not vectors:
+            return values.append
+        return lambda value: values.append(_keep_scalar_vector(value, returns[0]))
+
+    def append_row(row):
+        # The handler may reuse the same list. Keep immutable tuples as-is
+        # unless one of their fields is a view that needs its own lifetime.
+        if row is not None:
+            _check_scalar_row(row, len(returns))
+            if vectors:
+                row = list(row)
+                for i in vectors:
+                    row[i] = _keep_scalar_vector(row[i], returns[i])
+            elif isinstance(row, list):
+                row = tuple(row)
+        values.append(row)
+
+    return append_row
+
+
 def _check_scalar(value: Any, descriptor: Dict[str, Any]):
     if value is None:
         return None
@@ -2095,17 +2145,7 @@ def _check_scalar(value: Any, descriptor: Dict[str, Any]):
             return SqlTimestamp(False, value.value.astimezone(_datetime.timezone.utc))
         return value
     if type_id in (VECF32, VECF64):
-        if not isinstance(value, memoryview) or not value.readonly:
-            raise ValueError("TYPE_CONTRACT: vector scalar result must be a read-only memoryview")
-        width = int(descriptor.get("width") or 0)
-        fmt = "f" if type_id == VECF32 else "d"
-        try:
-            values = list(value.cast(fmt))
-        except (TypeError, ValueError) as exc:
-            raise ValueError("TYPE_CONTRACT: invalid vector memoryview") from exc
-        if len(values) != width:
-            raise ValueError("TYPE_CONTRACT: vector dimension mismatch")
-        return values
+        return list(_scalar_vector_view(value, descriptor))
     if type_id in (DECIMAL64, DECIMAL128):
         if not isinstance(value, _decimal.Decimal): raise ValueError("TYPE_CONTRACT: expected decimal.Decimal")
         if not value.is_finite(): raise ValueError("TYPE_CONTRACT: decimal must be finite")
@@ -2365,6 +2405,7 @@ def _call_user_handler(
     else:
         call_context = ScalarContext(sdk_version, _CallLogger(), statement_context)
         values = []
+        append_result = _scalar_result_appender(values, returns)
         if batch.num_rows < SCALAR_MATERIALIZATION_MIN_ROWS:
             for row in range(batch.num_rows):
                 params = [
@@ -2374,7 +2415,7 @@ def _call_user_handler(
                 if null_policy == NULL_RETURN and any(value is None for value in params):
                     values.append(None)
                 else:
-                    values.append(handler(call_context, *params))
+                    append_result(handler(call_context, *params))
         else:
             columns = [batch.column(index) for index in range(batch.num_columns)]
             scalar_columns = [
@@ -2389,7 +2430,7 @@ def _call_user_handler(
                     if null_policy == NULL_RETURN and any(value is None for value in params):
                         values.append(None)
                     else:
-                        values.append(handler(call_context, *params))
+                        append_result(handler(call_context, *params))
             else:
                 for row in range(batch.num_rows):
                     params = [
@@ -2404,7 +2445,7 @@ def _call_user_handler(
                     if null_policy == NULL_RETURN and any(value is None for value in params):
                         values.append(None)
                     else:
-                        values.append(handler(call_context, *params))
+                        append_result(handler(call_context, *params))
         output = values
     if len(returns) == 1:
         arrays = [_output_array(output, returns[0], batch.num_rows)]
