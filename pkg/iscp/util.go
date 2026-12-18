@@ -449,6 +449,7 @@ func getTxn(
 	cnEngine engine.Engine,
 	cnTxnClient client.TxnClient,
 	info string,
+	options ...client.TxnOption,
 ) (client.TxnOperator, error) {
 	nowTs := cnEngine.LatestLogtailAppliedTime()
 	createByOpt := client.WithTxnCreateBy(
@@ -456,7 +457,7 @@ func getTxn(
 		"",
 		info,
 		0)
-	op, err := cnTxnClient.New(ctx, nowTs, createByOpt)
+	op, err := cnTxnClient.New(ctx, nowTs, append(options, createByOpt)...)
 	if err != nil {
 		return nil, err
 	}

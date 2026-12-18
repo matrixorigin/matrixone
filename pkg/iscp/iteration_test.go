@@ -16,12 +16,15 @@ package iscp
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -33,6 +36,109 @@ type iscpLogBatch struct {
 	jobIDs     []uint64
 	jobSpecs   []string
 	jobStatuss []string
+}
+
+type catalogWriteTestEngine struct{ engine.Engine }
+
+func (catalogWriteTestEngine) LatestLogtailAppliedTime() timestamp.Timestamp {
+	return timestamp.Timestamp{}
+}
+func (catalogWriteTestEngine) New(context.Context, client.TxnOperator) error { return nil }
+
+type catalogWriteTestClient struct {
+	client.TxnClient
+	newTxn func() client.TxnOperator
+}
+
+func (c catalogWriteTestClient) New(context.Context, timestamp.Timestamp, ...client.TxnOption) (client.TxnOperator, error) {
+	return c.newTxn(), nil
+}
+
+type catalogWriteTestTxn struct {
+	client.TxnOperator
+	commit        func() error
+	rollbackCount int
+}
+
+func (txn *catalogWriteTestTxn) Commit(context.Context) error {
+	return txn.commit()
+}
+
+func (txn *catalogWriteTestTxn) Rollback(context.Context) error {
+	txn.rollbackCount++
+	return nil
+}
+
+func TestExecuteIterationStopsAfterRejectingSharedInit(t *testing.T) {
+	oldGet, oldExec := GetJobSpecs, ExecWithResult
+	t.Cleanup(func() { GetJobSpecs, ExecWithResult = oldGet, oldExec })
+	iter := testIterationContext("running_index", "init_index")
+	GetJobSpecs = func(context.Context, string, client.TxnClient, engine.Engine, client.TxnOperator, uint32, uint64, []string, []uint64, types.TS, []*JobStatus, []uint64) ([]*JobSpec, []*JobStatus, error) {
+		return []*JobSpec{{}, {ConsumerInfo: ConsumerInfo{InitSQL: "should not be executed"}}},
+			[]*JobStatus{{Stage: JobStage_Running}, {Stage: JobStage_Init}}, nil
+	}
+
+	commitErr := errors.New("status commit failed")
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "error status is committed"},
+		{name: "error status commit fails", err: commitErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writes, txns := 0, 0
+			txnClient := catalogWriteTestClient{newTxn: func() client.TxnOperator {
+				txns++
+				require.LessOrEqual(t, txns, 2, "shared Init must never select the first job")
+				if txns == 1 {
+					return &catalogWriteTestTxn{commit: func() error { return nil }}
+				}
+				return &catalogWriteTestTxn{commit: func() error { return tc.err }}
+			}}
+			ExecWithResult = func(_ context.Context, sql, _ string, _ client.TxnOperator) (executor.Result, error) {
+				require.Contains(t, sql, "job_state = 4,")
+				require.Contains(t, sql, "job_name = '"+iter.jobNames[writes]+"'")
+				writes++
+				return executor.Result{AffectedRows: 1}, nil
+			}
+			require.ErrorIs(t, ExecuteIteration(t.Context(), "cn", catalogWriteTestEngine{}, txnClient, iter, nil), tc.err)
+			require.Equal(t, 2, txns)
+			require.Equal(t, 2, writes)
+		})
+	}
+}
+
+func TestInitStatusCommitFailureKeepsPreviousStage(t *testing.T) {
+	oldGet, oldExec := GetJobSpecs, ExecWithResult
+	t.Cleanup(func() { GetJobSpecs, ExecWithResult = oldGet, oldExec })
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	previous := JobStatus{LSN: 9, Stage: JobStage_Init}
+	GetJobSpecs = func(context.Context, string, client.TxnClient, engine.Engine, client.TxnOperator, uint32, uint64, []string, []uint64, types.TS, []*JobStatus, []uint64) ([]*JobSpec, []*JobStatus, error) {
+		return []*JobSpec{{ConsumerInfo: ConsumerInfo{InitSQL: base64.StdEncoding.EncodeToString([]byte("[]"))}}}, []*JobStatus{&previous}, nil
+	}
+	write := &catalogWriteTestTxn{commit: func() error {
+		require.Equal(t, JobStatus{LSN: 9, Stage: JobStage_Init}, previous)
+		cancel() // Stop the iteration retry after the failed commit.
+		return errors.New("status commit failed")
+	}}
+	txns := 0
+	txnClient := catalogWriteTestClient{newTxn: func() client.TxnOperator {
+		txns++
+		if txns == 3 {
+			return write
+		}
+		return &catalogWriteTestTxn{commit: func() error { return nil }}
+	}}
+	ExecWithResult = func(_ context.Context, sql, _ string, txn client.TxnOperator) (executor.Result, error) {
+		require.Same(t, write, txn)
+		require.Contains(t, sql, `"Stage":1`)
+		return executor.Result{AffectedRows: 1}, nil
+	}
+	require.ErrorIs(t, ExecuteIteration(ctx, "cn", catalogWriteTestEngine{}, txnClient, testIterationContext("init_index"), nil), context.Canceled)
+	require.Equal(t, 3, txns)
+	require.Equal(t, JobStatus{LSN: 9, Stage: JobStage_Init}, previous)
 }
 
 func TestGetJobSpecsReadsAcrossBatchesAndMatchesJobsByKey(t *testing.T) {
