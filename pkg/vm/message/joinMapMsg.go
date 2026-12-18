@@ -276,7 +276,7 @@ func (p *SpillBuildPayload) Close() error {
 	var firstErr error
 	pending := false
 	for i, file := range p.Files {
-		retry, err := file.closeAndReportPending()
+		retry, err := file.CloseAndReportPending()
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -295,7 +295,7 @@ func (p *SpillBuildPayload) Close() error {
 
 // SpillFile binds one spill payload to the accounting ownership that made the
 // file admissible. Ownership is transferred by moving the SpillFile pointer;
-// Close is the only terminal operation and is idempotent.
+// Close retires the descriptor once and can retry a failed unlink.
 //
 // Queued partitions retain a local path and disk ownership but no descriptor.
 // Open acquires the descriptor only when the
@@ -430,7 +430,7 @@ func validateSpillFileDescriptor(fd *os.File, rows int64, bytes uint64) error {
 	return nil
 }
 
-// RemoveSpillFile retries once for transient storage failures. Callers retain
+// RemoveSpillFile retries a failed unlink once. Callers retain
 // the name and disk reservation on failure so a later teardown can retry.
 func RemoveSpillFile(remove func() error) error {
 	var err error
@@ -444,11 +444,13 @@ func RemoveSpillFile(remove func() error) error {
 }
 
 func (f *SpillFile) Close() error {
-	_, err := f.closeAndReportPending()
+	_, err := f.CloseAndReportPending()
 	return err
 }
 
-func (f *SpillFile) closeAndReportPending() (bool, error) {
+// CloseAndReportPending closes the descriptor and attempts removal. The caller
+// must keep the file if removal remains pending; no read state survives Close.
+func (f *SpillFile) CloseAndReportPending() (bool, error) {
 	if f == nil {
 		return false, nil
 	}

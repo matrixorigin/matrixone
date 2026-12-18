@@ -455,12 +455,12 @@ func (dedupJoin *DedupJoin) build(analyzer process.Analyzer, proc *process.Proce
 	if ctr.mp != nil {
 		ctr.maxAllocSize = max(ctr.maxAllocSize, ctr.mp.Size())
 		if ctr.mp.IsSpilled() {
-			payload, budget, takeErr := spillutil.TakeSpillBuildPayload(proc, ctr.mp)
+			payload, budget, takeErr := ctr.spillCleanup.TakeSpillBuildPayload(proc, ctr.mp)
 			if takeErr != nil {
 				return takeErr
 			}
 			if dedupJoin.allocationAccount == nil {
-				_ = payload.Close()
+				ctr.spillCleanup.CleanupPayload(payload)
 				ctr.mp.Free()
 				ctr.mp = nil
 				return mpool.ErrAllocationAccountInvalid
@@ -486,7 +486,7 @@ func (dedupJoin *DedupJoin) build(analyzer process.Analyzer, proc *process.Proce
 				Budget:                    budget,
 			}, dedupJoin.allocationAccount, mpool.AllocationOwnerHashBuild)
 			if engineErr != nil {
-				_ = payload.Close()
+				ctr.spillCleanup.CleanupPayload(payload)
 				ctr.mp.Free()
 				ctr.mp = nil
 				ctr.cleanEvalVectors()
@@ -509,8 +509,7 @@ func (dedupJoin *DedupJoin) build(analyzer process.Analyzer, proc *process.Proce
 			); err != nil {
 				ctr.mp.Free()
 				ctr.mp = nil
-				engine.Cleanup(proc)
-				ctr.spillEngine = nil
+				ctr.spillCleanup.CleanupEngine(proc, &ctr.spillEngine)
 				return err
 			}
 			ctr.mp.Free()

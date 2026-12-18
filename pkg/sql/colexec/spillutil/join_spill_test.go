@@ -82,6 +82,49 @@ func TestBucketWriterRemovalAccounting(t *testing.T) {
 	}
 }
 
+func TestJoinPendingCleanupAdoptsDiscardedWriterAndRejectedPayload(t *testing.T) {
+	budget := process.MustNewExecutionResourceBudget(1<<20, 1<<20)
+	gen, err := budget.OpenGeneration(1)
+	require.NoError(t, err)
+	token, err := gen.ReserveSpillDisk(8)
+	require.NoError(t, err)
+	fs := &spillRemovalFS{err: os.ErrPermission}
+	e := &SpillEngine{}
+	writer := BucketWriter{created: true, fileFS: fs, Name: "bucket", diskReservation: token, spillFS: &e.spillFS}
+	e.cleanup.closeWriter(&writer)
+	require.Equal(t, 2, fs.calls)
+	require.False(t, writer.Created())
+	require.Nil(t, writer.diskReservation)
+	require.Equal(t, uint64(8), budget.SpillDiskUsed())
+
+	unlinks, refunds := 0, 0
+	file := message.NewReopenableSpillFile(nil, func() error {
+		unlinks++
+		if unlinks <= 2 {
+			return os.ErrPermission
+		}
+		return os.ErrNotExist
+	}, 0, 0, func() { refunds++ })
+	e.cleanup.CleanupPayload(message.SpillBuildPayload{Files: []*message.SpillFile{file}})
+	require.Equal(t, 2, unlinks)
+	require.Zero(t, refunds)
+
+	var operator PendingSpillCleanup
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	operator.CleanupEngine(proc, &e)
+	require.Nil(t, e)
+	require.Equal(t, 2, fs.calls)
+	require.Equal(t, 2, unlinks)
+	fs.err = nil
+	operator.CleanupEngine(proc, &e)
+	operator.CleanupEngine(proc, &e)
+	require.Equal(t, 3, fs.calls)
+	require.Equal(t, 3, unlinks)
+	require.Equal(t, 1, refunds)
+	require.Zero(t, gen.SpillDiskUsed())
+	require.Zero(t, budget.SpillDiskUsed())
+}
+
 func makeTestKeyExpr() []*plan.Expr {
 	return []*plan.Expr{{
 		Typ:  plan.Type{Id: int32(types.T_int32), Width: 32},

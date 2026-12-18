@@ -23,6 +23,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -36,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -66,10 +68,10 @@ func TestSpillBundleRemovalAccounting(t *testing.T) {
 		token, err := gen.ReserveSpillDisk(8)
 		require.NoError(t, err)
 		fs := &spillRemovalFS{err: tc.err}
-		bundle := &spillFileBundle{entries: map[int]*spillFileEntry{
+		ctr := container{spillBundle: &spillFileBundle{entries: map[int]*spillFileEntry{
 			0: {created: true, fs: fs, name: "bucket", diskToken: token},
-		}}
-		bundle.release()
+		}}}
+		ctr.retireSpillBundle()
 		require.Equal(t, tc.used, gen.SpillDiskUsed())
 		require.Equal(t, tc.used, budget.SpillDiskUsed())
 		wantCalls := 1
@@ -79,11 +81,112 @@ func TestSpillBundleRemovalAccounting(t *testing.T) {
 			wantCalls = 3
 		}
 		for range 2 {
-			bundle.release()
+			ctr.retryPendingSpillDeletes()
 			require.Equal(t, wantCalls, fs.calls)
 			require.Zero(t, gen.SpillDiskUsed())
 			require.Zero(t, budget.SpillDiskUsed())
 		}
+	}
+}
+
+type temporarilyBlockedSpillFS struct {
+	fileservice.MutableFileService
+	failures, calls int
+}
+
+func (fs *temporarilyBlockedSpillFS) RemoveFile(ctx context.Context, name string) error {
+	fs.calls++
+	if fs.calls <= fs.failures {
+		return os.ErrPermission
+	}
+	return fs.MutableFileService.RemoveFile(ctx, name)
+}
+
+func TestHashBuildResetFreeRetriesOnlyPendingSpillDeletion(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("already-removed=%t", missing), func(t *testing.T) {
+			h := newSpillTestHarness(t, 1<<30)
+			t.Cleanup(func() { h.close(t); h.generation.Close(); h.budget.Close() })
+			fs, err := h.op.ctr.getSpillFS(h.proc)
+			require.NoError(t, err)
+			fault := &temporarilyBlockedSpillFS{MutableFileService: fs, failures: 2}
+			h.op.ctr.spillFS = fault
+			payload := make([]byte, (256<<10)+1)
+			require.NoError(t, h.op.ctr.writeSpillPayload(h.proc, h.files, 0, payload, 1, nil))
+			bundle := h.op.ctr.spillBundle
+			entry := bundle.entries[0]
+			require.NotNil(t, entry.cacheToken)
+			fd, err := bundle.openFile(h.proc.Ctx, h.generation, 0, fault, entry.name)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, h.generation.SpillFDUsed())
+			h.op.ctr.terminalPublished = 1
+			h.op.Reset(h.proc, true, context.Canceled)
+			require.Equal(t, 2, fault.calls)
+			require.Nil(t, h.op.ctr.spillBundle)
+			require.Nil(t, h.op.ctr.spillFS)
+			require.Empty(t, bundle.entries)
+			require.Equal(t, []spillFileDelete{{fs: fault, name: entry.name, diskToken: entry.diskToken}}, h.op.ctr.pendingSpillDeletes)
+			_, err = fd.Stat()
+			require.ErrorIs(t, err, os.ErrClosed)
+			require.Zero(t, h.generation.SpillFDUsed())
+			require.Zero(t, h.generation.Used())
+			require.EqualValues(t, len(payload), h.generation.SpillDiskUsed())
+			require.FileExists(t, filepath.Clean(fd.Name()))
+			if missing {
+				require.NoError(t, fs.RemoveFile(h.proc.Ctx, entry.name))
+			}
+			h.generation.Close() // SpillDisk remains outstanding after generation shutdown.
+			h.op.Free(h.proc, true, context.Canceled)
+			require.Equal(t, 3, fault.calls)
+			require.Nil(t, h.op.ctr.pendingSpillDeletes)
+			require.NoFileExists(t, filepath.Clean(fd.Name()))
+			require.Zero(t, h.generation.SpillDiskUsed())
+			require.Zero(t, h.budget.SpillDiskUsed())
+			h.op.Free(h.proc, true, context.Canceled)
+			require.Equal(t, 3, fault.calls, "successful cleanup must not repeat")
+		})
+	}
+}
+
+func TestHashBuildUnpublishedSpillRetainsFailedRemoval(t *testing.T) {
+	for _, shared := range []bool{true, false} {
+		t.Run(fmt.Sprintf("shared-map=%t", shared), func(t *testing.T) {
+			h := newSpillTestHarness(t, 1<<30)
+			t.Cleanup(func() { h.close(t); h.generation.Close(); h.budget.Close() })
+			fs, err := h.op.ctr.getSpillFS(h.proc)
+			require.NoError(t, err)
+			fault := &temporarilyBlockedSpillFS{MutableFileService: fs, failures: 4}
+			h.op.ctr.spillFS = fault
+			h.op.JoinMapTag = 42
+			h.op.JoinMapRefCnt = 1
+			if shared {
+				// The payload cannot be installed on a map with two recipients.
+				h.op.JoinMapRefCnt = 2
+			} else {
+				// Installation succeeds, but there is no board to accept the map.
+				h.proc.SetMessageBoard(nil)
+			}
+			h.op.ctr.hashmapBuilder.InputBatchRowCount = 1
+			require.NoError(t, h.op.ctr.writeSpillPayload(h.proc, h.files, 0, []byte("value"), 1, nil))
+			entry := h.op.ctr.spillBundle.entries[0]
+			require.Error(t, h.op.sendJoinMap(h.proc))
+			require.Nil(t, h.op.ctr.spillBundle)
+			require.Nil(t, entry.diskToken)
+			require.Len(t, h.op.ctr.pendingSpillDeletes, 1)
+			require.NotNil(t, h.op.ctr.pendingSpillDeletes[0].handoff)
+			require.Equal(t, 2, fault.calls)
+			require.EqualValues(t, 5, h.generation.SpillDiskUsed())
+			h.proc.SetMessageBoard(message.NewMessageBoard())
+			h.op.Reset(h.proc, true, context.Canceled)
+			require.Equal(t, 4, fault.calls)
+			require.EqualValues(t, 5, h.generation.SpillDiskUsed())
+			h.op.Free(h.proc, true, context.Canceled)
+			require.Equal(t, 5, fault.calls)
+			require.Nil(t, h.op.ctr.pendingSpillDeletes)
+			require.Zero(t, h.budget.SpillDiskUsed())
+			_, err = fs.OpenFile(h.proc.Ctx, entry.name)
+			require.ErrorIs(t, err, os.ErrNotExist)
+		})
 	}
 }
 

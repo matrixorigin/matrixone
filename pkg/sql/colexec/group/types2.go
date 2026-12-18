@@ -122,16 +122,17 @@ type Group struct {
 }
 
 type spillBucket struct {
-	lv        int                            // spill level
-	name      string                         // spill bucket name
-	cnt       int64                          // number of rows in this spill bucket
-	file      *os.File                       // spill file
-	writer    io.Writer                      // file writer; tests may inject a failing writer
-	fileFS    fileservice.MutableFileService // owns the named file until free
-	fdToken   *process.ExecutionSpillFDReservation
-	diskToken *process.ExecutionSpillDiskReservation
-	path      [spillMaxPass]uint8
-	pathLen   int
+	lv             int                            // spill level
+	name           string                         // spill bucket name
+	cnt            int64                          // number of rows in this spill bucket
+	file           *os.File                       // spill file
+	writer         io.Writer                      // file writer; tests may inject a failing writer
+	fileFS         fileservice.MutableFileService // owns the named file until free
+	fdToken        *process.ExecutionSpillFDReservation
+	diskToken      *process.ExecutionSpillDiskReservation
+	path           [spillMaxPass]uint8
+	pathLen        int
+	pendingDeletes *[]groupSpillDelete
 }
 
 type reusableSpillBuffer interface {
@@ -235,6 +236,23 @@ func (bkt *spillBucket) openReader(ctx context.Context, budget *process.Executio
 	return err
 }
 
+// groupSpillDelete owns only the unlink and disk refund after a bucket closes.
+type groupSpillDelete struct {
+	fs        fileservice.MutableFileService
+	name      string
+	diskToken *process.ExecutionSpillDiskReservation
+}
+
+func (d groupSpillDelete) remove() error {
+	err := message.RemoveSpillFile(func() error { return d.fs.RemoveFile(context.Background(), d.name) })
+	if err != nil {
+		logutil.Errorf("remove GROUP spill file %q: %v; retaining disk charge", d.name, err)
+		return err
+	}
+	d.diskToken.Release()
+	return nil
+}
+
 func (bkt *spillBucket) free() error {
 	if bkt == nil {
 		return nil
@@ -244,15 +262,19 @@ func (bkt *spillBucket) free() error {
 		err = closeErr
 	}
 	if bkt.fileFS != nil {
-		removeErr := message.RemoveSpillFile(func() error { return bkt.fileFS.RemoveFile(context.Background(), bkt.name) })
-		if removeErr != nil {
-			logutil.Errorf("remove GROUP spill file %q: %v; retaining disk charge", bkt.name, removeErr)
+		d := groupSpillDelete{fs: bkt.fileFS, name: bkt.name, diskToken: bkt.diskToken}
+		if removeErr := d.remove(); removeErr != nil {
+			if bkt.pendingDeletes != nil {
+				*bkt.pendingDeletes = append(*bkt.pendingDeletes, d)
+				bkt.fileFS, bkt.diskToken, bkt.pendingDeletes = nil, nil, nil
+			}
 			return errors.Join(err, removeErr)
 		}
-		bkt.fileFS = nil
+		bkt.fileFS, bkt.diskToken, bkt.pendingDeletes = nil, nil, nil
+	} else {
+		bkt.diskToken.Release()
+		bkt.diskToken, bkt.pendingDeletes = nil, nil
 	}
-	bkt.diskToken.Release()
-	bkt.diskToken = nil
 	return err
 }
 
@@ -261,6 +283,9 @@ type container struct {
 	state  vm.CtrState
 	mp     *mpool.MPool
 	budget *process.ExecutionResourceGeneration
+
+	// Failed named unlinks survive Reset without retaining the buckets.
+	pendingSpillDeletes []groupSpillDelete
 
 	allocationAccount *mpool.AllocationAccount
 	hashAllocation    *hashtable.AllocationAccountSelection
@@ -878,7 +903,24 @@ func (ctr *container) freeGroupingRollups() {
 	ctr.groupingRollup = nil
 }
 
+// Retry only deletions from earlier work. Newly failed removals are kept by
+// the container for its next Reset or Free, including in prepared pipelines.
+func (ctr *container) retryPendingSpillDeletes() {
+	keep := ctr.pendingSpillDeletes[:0]
+	for _, d := range ctr.pendingSpillDeletes {
+		if d.remove() != nil {
+			keep = append(keep, d)
+		}
+	}
+	clear(ctr.pendingSpillDeletes[len(keep):])
+	if len(keep) == 0 {
+		keep = nil
+	}
+	ctr.pendingSpillDeletes = keep
+}
+
 func (ctr *container) free(expressionMP *mpool.MPool) {
+	ctr.retryPendingSpillDeletes()
 	ctr.portableStringGroups = false
 	// free container stuff, WTH is the Free0?
 	ctr.releaseMemoryGrowthParticipant()

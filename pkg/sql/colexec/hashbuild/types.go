@@ -120,7 +120,11 @@ type container struct {
 	joinMembership docfilter.MembershipFilter
 	// Build owns the dormant named-file bundle until JoinMap publication wins;
 	// after that JoinMap/SpillEngine owns it and invokes release exactly once.
-	spillBundle    *spillFileBundle
+	spillBundle *spillFileBundle
+
+	// Failed unlinks outlive the execution, never an active writer bundle.
+	pendingSpillDeletes []spillFileDelete
+
 	spillFS        fileservice.MutableFileService
 	spillUUID      string // unique prefix for named spill paths
 	spillThreshold int64
@@ -190,40 +194,54 @@ type spillFileEntry struct {
 	writeCache spillio.SequentialWriteCache
 }
 
-func (b *spillFileBundle) release() {
+type spillFileDelete struct {
+	// An unpublished handoff has already closed its opener and has only
+	// the failed remove/refund callbacks left.
+	handoff   *message.SpillFile
+	fs        fileservice.MutableFileService
+	name      string
+	diskToken *process.ExecutionSpillDiskReservation
+}
+
+func (d spillFileDelete) release() bool {
+	if d.handoff != nil {
+		pending, _ := d.handoff.CloseAndReportPending()
+		return !pending
+	}
+	if d.fs != nil && d.name != "" {
+		err := message.RemoveSpillFile(func() error { return d.fs.RemoveFile(context.Background(), d.name) })
+		if err != nil {
+			logutil.Errorf("remove HashBuild spill file %q: %v; retaining disk charge", d.name, err)
+			return false
+		}
+	}
+	d.diskToken.Release()
+	return true
+}
+
+func (b *spillFileBundle) release() (pending []spillFileDelete) {
 	if b == nil {
-		return
+		return nil
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.released = true
-	for id, entry := range b.entries {
+	for _, entry := range b.entries {
 		if entry == nil {
-			delete(b.entries, id)
 			continue
 		}
 		if entry.file != nil {
 			_ = entry.file.Close()
 		}
-		if entry.fdToken != nil {
-			entry.fdToken.Release()
-		}
+		entry.fdToken.Release()
 		entry.cacheToken.Release()
-		if entry.fs != nil && entry.name != "" {
-			err := message.RemoveSpillFile(func() error { return entry.fs.RemoveFile(context.Background(), entry.name) })
-			if err != nil {
-				// Keep only deletion ownership; the descriptor and cache are closed.
-				b.entries[id] = &spillFileEntry{fs: entry.fs, name: entry.name, diskToken: entry.diskToken}
-				logutil.Errorf("remove HashBuild spill file %q: %v; retaining disk charge", entry.name, err)
-				continue
-			}
+		deletion := spillFileDelete{fs: entry.fs, name: entry.name, diskToken: entry.diskToken}
+		if !deletion.release() {
+			pending = append(pending, deletion)
 		}
-		entry.diskToken.Release()
-		delete(b.entries, id)
 	}
-	if len(b.entries) == 0 {
-		b.entries = nil
-	}
+	b.entries = nil
+	return pending
 }
 
 func (b *spillFileBundle) openFile(
@@ -441,9 +459,7 @@ func (b *spillFileBundle) accountedFiles(
 			return nil, err
 		}
 		fdToken.Release()
-		e := entry
-		fs := entry.fs
-		name := entry.name
+		fs, name, disk := entry.fs, entry.name, entry.diskToken
 		accounted := message.NewReopenableSpillFile(
 			func(ctx context.Context) (*os.File, error) {
 				return fs.OpenFile(ctx, name)
@@ -451,16 +467,14 @@ func (b *spillFileBundle) accountedFiles(
 			func() error {
 				return fs.RemoveFile(context.Background(), name)
 			},
-			e.rows,
-			e.bytes,
-			func() {
-				if e.diskToken != nil {
-					e.diskToken.Release()
-					e.diskToken = nil
-				}
-			},
+			entry.rows,
+			entry.bytes,
+			func() { disk.Release() },
 		)
 		files[bucket] = accounted
+	}
+	for _, entry := range b.entries {
+		entry.diskToken = nil
 	}
 	b.entries = nil
 	b.released = true
@@ -837,8 +851,9 @@ func (hashBuild *HashBuild) Reset(proc *process.Process, pipelineFailed bool, er
 	hashBuild.ctr.dropSpillScratchBuffers()
 	// Only clean up build files when the join map was NOT successfully sent.
 	// When mapSucceed=true, hashjoin owns the files and deletes them after reading.
+	hashBuild.ctr.retryPendingSpillDeletes()
 	if !mapSucceed {
-		hashBuild.cleanupSpillFiles(proc)
+		hashBuild.ctr.retireSpillBundle()
 	}
 	hashBuild.ctr.spillFS = nil
 	hashBuild.ctr.state = BuildHashMap
@@ -874,7 +889,8 @@ func (hashBuild *HashBuild) Free(proc *process.Process, pipelineFailed bool, err
 	}
 	hashBuild.completeLocalDomain(true)
 	hashBuild.LocalDomain = nil
-	hashBuild.cleanupSpillFiles(proc)
+	hashBuild.ctr.retryPendingSpillDeletes()
+	hashBuild.ctr.retireSpillBundle()
 	hashBuild.ctr.spillFS = nil
 	hashBuild.ctr.membership.release()
 	hashBuild.ctr.releaseJoinMembership()
@@ -953,12 +969,36 @@ func (hashBuild *HashBuild) publishBuildError(proc *process.Process, err error) 
 	return true
 }
 
-func (hashBuild *HashBuild) cleanupSpillFiles(proc *process.Process) {
-	// Release physical descriptors before their FD tokens, then remove durable
-	// names and return disk ownership.
-	if hashBuild.ctr.spillBundle != nil {
-		hashBuild.ctr.spillBundle.release()
-		hashBuild.ctr.spillBundle = nil
+// retireUnpublishedSpillPayload drops the producer budget and healthy files.
+// A real publication moves ownership to the message board instead.
+func (ctr *container) retireUnpublishedSpillPayload(payload message.SpillBuildPayload) {
+	_ = payload.Close()
+	for _, file := range payload.Files {
+		if file != nil {
+			ctr.pendingSpillDeletes = append(ctr.pendingSpillDeletes, spillFileDelete{handoff: file})
+		}
+	}
+}
+
+func (ctr *container) retryPendingSpillDeletes() {
+	pending := ctr.pendingSpillDeletes
+	remaining := pending[:0]
+	for _, deletion := range pending {
+		if !deletion.release() {
+			remaining = append(remaining, deletion)
+		}
+	}
+	clear(pending[len(remaining):])
+	if len(remaining) == 0 {
+		remaining = nil
+	}
+	ctr.pendingSpillDeletes = remaining
+}
+
+func (ctr *container) retireSpillBundle() {
+	if ctr.spillBundle != nil {
+		ctr.pendingSpillDeletes = append(ctr.pendingSpillDeletes, ctr.spillBundle.release()...)
+		ctr.spillBundle = nil
 	}
 }
 

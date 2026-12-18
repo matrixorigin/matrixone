@@ -16,7 +16,10 @@ package rightdedupjoin
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -642,4 +645,65 @@ func newExpr(pos int32, typ types.Type) *plan.Expr {
 			},
 		},
 	}
+}
+
+func TestRightDedupResetThenFreeRetriesSpillUnlink(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	budget := process.MustNewExecutionResourceBudget(64<<20, 64<<20)
+	require.NoError(t, budget.SetSpillCaps(1<<20, 2))
+	generation, err := budget.OpenGeneration(1)
+	require.NoError(t, err)
+	registry, err := mpool.NewAllocationAccountRegistry(1, 1<<20)
+	require.NoError(t, err)
+	account, err := registry.OpenWithController(64<<20, generation)
+	require.NoError(t, err)
+	engine, err := spillutil.NewSpillEngine(
+		spillutil.SpillEngineConfig{Budget: generation}, account, mpool.AllocationOwnerHashBuild,
+	)
+	require.NoError(t, err)
+
+	name := filepath.Join(t.TempDir(), "partition.spill")
+	data := []byte("test spill")
+	token, err := generation.ReserveSpillDisk(uint64(len(data)))
+	require.NoError(t, err)
+	t.Cleanup(func() { token.Release() })
+	require.NoError(t, os.WriteFile(name, data, 0600))
+	attempts, refunds := 0, 0
+	file := message.NewReopenableSpillFile(
+		func(context.Context) (*os.File, error) { return os.Open(name) },
+		func() error {
+			attempts++
+			if attempts <= 2 {
+				return os.ErrPermission
+			}
+			return os.Remove(name)
+		},
+		1, uint64(len(data)),
+		func() {
+			refunds++
+			token.Release()
+		},
+	)
+	engine.InitFromSpilledFiles([]*message.SpillFile{file})
+
+	arg := &RightDedupJoin{}
+	arg.ctr.spillEngine = engine
+	arg.Reset(proc, true, nil)
+	require.Nil(t, arg.ctr.spillEngine)
+	require.Equal(t, 2, attempts)
+	require.FileExists(t, name)
+	require.Zero(t, refunds)
+	require.Equal(t, uint64(len(data)), generation.SpillDiskUsed())
+
+	arg.Free(proc, true, nil)
+	require.Equal(t, 3, attempts)
+	require.NoFileExists(t, name)
+	require.Equal(t, 1, refunds)
+	require.Zero(t, generation.SpillDiskUsed())
+
+	arg.Free(proc, true, nil)
+	require.Equal(t, 3, attempts)
+	require.Equal(t, 1, refunds)
+	_, _, err = registry.CompleteTerminal(account)
+	require.NoError(t, err)
 }
