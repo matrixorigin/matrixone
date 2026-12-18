@@ -45,6 +45,8 @@ type FmtCtx struct {
 	replayableComparisonOps       bool
 	byteExactBinaryLiterals       bool
 	paramExprOffset               bool
+	normalizeExprNames            bool
+	legacyCheckConstraintNames    bool
 	stringLiteralPositions        *[]StringLiteralPosition
 }
 
@@ -136,6 +138,18 @@ func WithModeIndependentStringLiterals() FmtCtxOption {
 
 func (ctx *FmtCtx) ModeIndependentStringLiterals() bool {
 	return ctx.modeIndependentStringLiterals
+}
+
+// WithLegacyCheckConstraintNames reproduces the unquoted names hashed by
+// released table DUMP archives.
+func WithLegacyCheckConstraintNames() FmtCtxOption {
+	return func(ctx *FmtCtx) { ctx.legacyCheckConstraintNames = true }
+}
+
+// WithNormalizedExprNames formats names as resolved by expression binding.
+// It is used for internal matching and leaves literal contents unchanged.
+func WithNormalizedExprNames() FmtCtxOption {
+	return func(ctx *FmtCtx) { ctx.normalizeExprNames = true }
 }
 
 // WithParamExprOffset includes a parameter's parser-assigned offset in its

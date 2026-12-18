@@ -1,0 +1,351 @@
+// Copyright 2021-2024 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package partitionservice_test
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/gogo/protobuf/proto"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/partition"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/stretchr/testify/require"
+)
+
+type repartitionPlanner struct {
+	sqlplan.CompilerContext
+	ctx    context.Context
+	tables map[string]*plan.TableDef
+}
+
+func (p repartitionPlanner) GetContext() context.Context { return p.ctx }
+
+func (p repartitionPlanner) Resolve(db, name string, snapshot *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
+	if table := p.tables[name]; table != nil {
+		return &plan.ObjectRef{SchemaName: db, ObjName: name, Obj: int64(table.TblId)}, sqlplan.DeepCopyTableDef(table, true), nil
+	}
+	return p.CompilerContext.Resolve(db, name, snapshot)
+}
+
+func TestRepartitionReleasedGeneratedRows(t *testing.T) {
+	for _, partitionBy := range []string{"hash", "key"} {
+		t.Run(partitionBy, func(t *testing.T) {
+			ctx := repartitionPlanner{
+				CompilerContext: sqlplan.NewMockOptimizer(false).CurrentContext(),
+				ctx:             t.Context(), tables: make(map[string]*plan.TableDef),
+			}
+			build := func(text string, opts executor.StatementOption) *plan.TableDef {
+				t.Helper()
+				stmt, err := mysql.ParseOne(t.Context(), text, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				create := stmt.(*tree.CreateTable)
+				create.InheritedTableDefault = opts.InheritedTableDefault()
+				create.InheritedGenerated = opts.InheritedGenerated()
+				create.InheritedDefaults = opts.InheritedDefaults()
+				create.InheritedChecks = opts.InheritedChecks()
+				built, err := sqlplan.BuildPlan(ctx, create, false)
+				require.NoError(t, err)
+				def := built.GetDdl().GetCreateTable().GetTableDef()
+				def.Createsql = text
+				return def
+			}
+			const columns = " (id int primary key, g date as (str_to_date(`raw value`, '%Y-%m-%d %j')) stored, `raw value` varchar(64))"
+			suffix := " partition by " + partitionBy + "(id) partitions "
+			source := build("create table src"+columns+suffix+"2", executor.StatementOption{})
+			source.DbName, source.TblId = "tpch", 41
+			source.DefaultCharset = types.EnumCollationGeneralCI
+			freshReplay, err := partitionservice.ParsePartitionCreateForTest(t.Context(), source, sqlplan.ValidatePartitionGeneratedDeclarations)
+			require.NoError(t, err)
+			freshReplay.Free()
+			generated := source.Cols[1].GeneratedCol
+			generated.OriginString = "str_to_date(raw value, '%Y-%m-%d %j')"
+			call := generated.Expr.GetF()
+			for fid, _ := function.DecodeOverloadID(call.GetFunc().GetObj()); fid != function.STR_TO_DATE; fid, _ = function.DecodeOverloadID(call.GetFunc().GetObj()) {
+				require.NotNil(t, call)
+				call = call.Args[0].GetF()
+			}
+			call.Args[2].Expr = &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}
+			sourcePlan := source.Cols[1].GeneratedCol.Expr
+
+			// Plan the replacement and child using the same statement options as storage.
+			replay, err := partitionservice.ParsePartitionCreateForTest(t.Context(), source, sqlplan.ValidatePartitionGeneratedDeclarations)
+			require.NoError(t, err)
+			defer replay.Free()
+			require.Contains(t, replay.InheritedGenerated["g"].SQL, "`raw value`")
+			opts := partitionservice.PartitionCreateOptionsForTest(replay, executor.StatementOption{})
+			replacementSQL := tree.StringWithOpts(replay, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString())
+			replacementSQL = strings.Replace(replacementSQL, "`src`", "`dst`", 1)
+			replacementSQL = strings.Replace(replacementSQL, "partitions 2", "partitions 4", 1)
+			childSQL := partitionservice.PartitionTableCreateSQLForTest(replay, partition.Partition{PartitionTableName: "child"})
+			replacement := build(replacementSQL, opts)
+			child := build(childSQL, opts)
+			replacement.DbName, replacement.TblId = "tpch", 42
+			for _, target := range []*plan.TableDef{replacement, child} {
+				require.Equal(t, source.DefaultCharset, target.DefaultCharset)
+				require.True(t, proto.Equal(sourcePlan, target.Cols[1].GeneratedCol.Expr))
+			}
+			fresh := build("create table fresh"+columns, executor.StatementOption{})
+
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			row := batch.NewWithSize(3)
+			defer row.Clean(proc.Mp())
+			row.SetRowCount(1)
+			row.Vecs[0], err = vector.NewConstFixed(types.T_int32.ToType(), int32(1), 1, proc.Mp())
+			require.NoError(t, err)
+			row.Vecs[2], err = vector.NewConstBytes(types.T_varchar.ToType(), []byte("2024-02-20 060"), 1, proc.Mp())
+			require.NoError(t, err)
+			stored := types.DateFromCalendar(2024, 2, 20)
+			row.Vecs[1], err = vector.NewConstFixed(types.T_date.ToType(), stored, 1, proc.Mp())
+			require.NoError(t, err)
+			for _, tc := range []struct {
+				expr *plan.Expr
+				want string
+			}{
+				{sourcePlan, "2024-02-20"},
+				{replacement.Cols[1].GeneratedCol.Expr, "2024-02-20"},
+				{fresh.Cols[1].GeneratedCol.Expr, "2024-02-29"},
+			} {
+				eval, err := colexec.NewExpressionExecutor(proc, tc.expr)
+				require.NoError(t, err)
+				defer eval.Free()
+				out, err := eval.Eval(proc, []*batch.Batch{row}, nil)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, vector.GetFixedAtWithTypeCheck[types.Date](out, 0).String())
+			}
+
+			ctx.tables["src"], ctx.tables["dst"] = source, replacement
+			sql, copyOpts := partitionservice.RepartitionCopyStatementForTest(source, "dst")
+			require.Equal(t, "insert into `dst` (`id`, `g`, `raw value`) select `id`, `g`, `raw value` from `src`", sql)
+			ctx.ctx = context.WithValue(t.Context(), defines.InternalInsertOptionsKey{}, copyOpts.InternalInsertOptions())
+			stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			copyPlan, err := sqlplan.BuildPlan(ctx, stmt, false)
+			require.NoError(t, err)
+			// The optimized copy reads the generated image from the source scan.
+			found := false
+			for _, node := range copyPlan.GetQuery().Nodes {
+				for _, expr := range node.ProjectList {
+					require.NotContains(t, expr.String(), "str_to_date")
+				}
+				if node.NodeType != plan.Node_TABLE_SCAN || node.ObjRef.GetObjName() != "src" {
+					continue
+				}
+				for _, col := range node.TableDef.Cols {
+					found = found || col.Name == "g"
+				}
+			}
+			require.True(t, found)
+
+			bad := sqlplan.DeepCopyTableDef(source, true)
+			bad.Cols[1].GeneratedCol.Expr = &plan.Expr{Typ: plan.Type{Id: int32(types.T_date)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}
+			_, err = partitionservice.ParsePartitionCreateForTest(t.Context(), bad, sqlplan.ValidatePartitionGeneratedDeclarations)
+			require.ErrorContains(t, err, "cannot prove the saved declaration")
+		})
+	}
+}
+
+type visibilityReplayTxn struct{ client.TxnOperator }
+
+func (*visibilityReplayTxn) Delete(string) {}
+
+type visibilityReplayRelation struct {
+	engine.Relation
+	def *plan.TableDef
+}
+
+func (r visibilityReplayRelation) GetTableDef(context.Context) *plan.TableDef { return r.def }
+func (r visibilityReplayRelation) GetTableIdentity() defines.TableIdentity {
+	return defines.TableIdentity{}
+}
+
+type visibilityReplayEngine struct {
+	engine.Engine
+	t   *testing.T
+	txn client.TxnOperator
+	def *plan.TableDef
+}
+
+func (e visibilityReplayEngine) GetRelationById(ctx context.Context, txn client.TxnOperator, id uint64) (string, string, engine.Relation, error) {
+	require.Same(e.t, e.txn, txn)
+	require.Equal(e.t, e.def.TblId, id)
+	account, err := defines.GetAccountId(ctx)
+	require.NoError(e.t, err)
+	require.EqualValues(e.t, 7, account)
+	return e.def.DbName, e.def.Name, visibilityReplayRelation{def: e.def}, nil
+}
+
+type visibilityReplayExecutor struct {
+	executor.SQLExecutor
+	t   *testing.T
+	txn *visibilityReplayTxnExecutor
+}
+
+func (e visibilityReplayExecutor) ExecTxn(_ context.Context, fn func(executor.TxnExecutor) error, opts executor.Options) error {
+	require.True(e.t, opts.HasAccountID())
+	require.EqualValues(e.t, 7, opts.AccountID())
+	require.Same(e.t, e.txn.txn, opts.Txn())
+	return fn(e.txn)
+}
+
+type visibilityReplayTxnExecutor struct {
+	executor.TxnExecutor
+	t          *testing.T
+	txn        client.TxnOperator
+	tableID    uint64
+	invisible  []string
+	statements []string
+}
+
+func (e *visibilityReplayTxnExecutor) Txn() client.TxnOperator { return e.txn }
+func (e *visibilityReplayTxnExecutor) Use(string)              {}
+
+func (e *visibilityReplayTxnExecutor) Exec(sql string, _ executor.StatementOption) (executor.Result, error) {
+	e.statements = append(e.statements, sql)
+	query := fmt.Sprintf("select distinct name from mo_catalog.mo_indexes where table_id = %d and is_visible = 0", e.tableID)
+	if sql != query {
+		return executor.Result{}, nil
+	}
+	require.Len(e.t, e.statements, 1)
+	mp := mpool.MustNewZero()
+	rows := batch.NewWithSize(1)
+	rows.Vecs[0] = vector.NewVec(types.T_varchar.ToType())
+	for _, name := range e.invisible {
+		if err := vector.AppendBytes(rows.Vecs[0], []byte(name), false, mp); err != nil {
+			rows.Clean(mp)
+			return executor.Result{}, err
+		}
+	}
+	rows.SetRowCount(len(e.invisible))
+	return executor.Result{Batches: []*batch.Batch{rows}, Mp: mp}, nil
+}
+
+func TestRepartitionReconcilesCatalogIndexes(t *testing.T) {
+	for _, method := range []string{"hash", "key"} {
+		t.Run(method, func(t *testing.T) {
+			for _, tc := range []struct {
+				name, saved, live string
+				invisible         []string
+				corrupt           bool
+			}{
+				{"post-create unique", "", ", unique key ux(id,v)", []string{"ux"}, false},
+				{"post-create secondary", "", ", index ix(v)", nil, false},
+				{"drop one", ", index ix(v), index iy(n)", ", index iy(n)", nil, false},
+				{"drop sole", ", index ix(v)", "", nil, false},
+				{"drop inline unique", " unique", "", nil, false},
+				{"reused name", ", index ix(n, id)", ", unique key ix(id,v)", nil, false},
+				{"reused secondary name", ", index ix(n, id)", ", index ix(v, n)", nil, false},
+				{"visibility both ways", ", unique key ux(id,v) invisible, index ix(v)", ", unique key ux(id,v), index ix(v)", []string{"IX"}, false},
+				{"prefix and order", "", ", index `ix name`(s(3) desc, v) comment 'it''s an index'", nil, false},
+				{"master index", ", index ix using master(s)", ", index ix using master(s)", nil, false},
+				{"fulltext index", "", ", fulltext ix(s) with parser ngram", []string{"ix"}, false},
+				{"invalid parts fail closed", "", ", unique key ux(id,v)", nil, true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					ctx := defines.AttachAccountId(t.Context(), 7)
+					planner := sqlplan.NewMockOptimizer(false).CurrentContext()
+					parse := func(ddl string) *tree.CreateTable {
+						t.Helper()
+						stmt, err := mysql.ParseOne(ctx, ddl, 1)
+						require.NoError(t, err)
+						t.Cleanup(stmt.Free)
+						return stmt.(*tree.CreateTable)
+					}
+					build := func(stmt *tree.CreateTable) *plan.TableDef {
+						t.Helper()
+						built, err := sqlplan.BuildPlan(planner, stmt, false)
+						require.NoError(t, err)
+						return built.GetDdl().GetCreateTable().GetTableDef()
+					}
+					const base = "create table src (id int primary key, v int, s varchar(8), n int"
+					suffix := ") partition by " + method + "(id) partitions "
+					source := build(parse(base + tc.live + suffix + "2"))
+					source.Createsql, source.DbName, source.TblId = base+tc.saved+suffix+"2", "tpch", 41
+					for _, index := range source.Indexes {
+						index.Visible = false // Released protobuf fields can be unset.
+					}
+					if tc.corrupt {
+						source.Indexes[0].Parts[1] = "missing"
+					}
+					txn := &visibilityReplayTxn{}
+					txExec := &visibilityReplayTxnExecutor{t: t, txn: txn, tableID: source.TblId, invisible: tc.invisible}
+					storage := partitionservice.NewStorage("test", visibilityReplayExecutor{t: t, txn: txExec},
+						visibilityReplayEngine{t: t, txn: txn, def: source}, nil)
+					options := parse(base + tc.live + suffix + "4").PartitionOption
+					err := storage.Redefine(ctx, source.TblId, options, txn)
+					if tc.corrupt {
+						require.ErrorContains(t, err, "cannot reconstruct partition index 'ux'")
+						require.Len(t, txExec.statements, 1) // No CREATE, data copy or replacement.
+						return
+					}
+					require.NoError(t, err)
+					createPos := 0
+					if len(source.Indexes) > 0 {
+						createPos = 1
+						require.Contains(t, txExec.statements[0], "mo_catalog.mo_indexes")
+					}
+					require.Len(t, txExec.statements, createPos+4)
+					parent := parse(txExec.statements[createPos])
+					require.EqualValues(t, 4, parent.PartitionOption.PartBy.Num)
+					child := partitionservice.PartitionTableCreateSQLForTest(parent, partition.Partition{PartitionTableName: "child"})
+					for _, stmt := range []*tree.CreateTable{parent, parse(child)} {
+						def := build(stmt)
+						require.Len(t, def.Indexes, len(source.Indexes))
+						for _, index := range def.Indexes {
+							var original *plan.IndexDef
+							for _, current := range source.Indexes {
+								if current.IndexName == index.IndexName {
+									original = current
+									break
+								}
+							}
+							require.NotNil(t, original, index.IndexName)
+							require.Equal(t, original.Unique, index.Unique)
+							require.Equal(t, original.IndexAlgo, index.IndexAlgo)
+							require.Equal(t, original.Parts, index.Parts)
+							require.Equal(t, original.Comment, index.Comment)
+							require.Equal(t, original.IndexAlgoParams, index.IndexAlgoParams)
+							visible := true
+							for _, name := range tc.invisible {
+								visible = visible && !strings.EqualFold(name, index.IndexName)
+							}
+							require.Equal(t, visible, index.Visible, index.IndexName)
+						}
+					}
+				})
+			}
+		})
+	}
+}

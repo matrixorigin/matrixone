@@ -2128,6 +2128,17 @@ func (builder *QueryBuilder) bindCompositeKeyPredicate(name string, args ...*pla
 	return expr, err == nil && expr != nil
 }
 
+func isLosslessTemporalInValue(leftType, valueType plan.Type, value *plan.Expr) bool {
+	if leftType.Id != valueType.Id {
+		return false
+	}
+	oid := types.T(leftType.Id)
+	if oid != types.T_timestamp && oid != types.T_datetime {
+		return false
+	}
+	return checkNoNeedCast(makeTypeByPlan2Type(valueType), makeTypeByPlan2Type(leftType), value)
+}
+
 func (builder *QueryBuilder) doMergeFiltersOnCompositeKey(lowerCompoundKey bool, tableDef *plan.TableDef, tableTag int32, filters ...*plan.Expr) []*plan.Expr {
 	sortkeyIdx := tableDef.Name2ColIndex[tableDef.Pkey.PkeyColName]
 	var col2filter map[int32]int
@@ -2315,7 +2326,8 @@ func (builder *QueryBuilder) doMergeFiltersOnCompositeKey(lowerCompoundKey bool,
 					// different declared width or varchar/varbinary identity.
 					// Keep that existing byte-valued IN representation valid.
 					sameStorage := leftType.Id == valueType.Id && leftType.Scale == valueType.Scale ||
-						types.T(leftType.Id).IsMySQLString() && types.T(valueType.Id).IsMySQLString()
+						types.T(leftType.Id).IsMySQLString() && types.T(valueType.Id).IsMySQLString() ||
+						isLosslessTemporalInValue(leftType, valueType, value)
 					if !sameStorage {
 						compatible = false
 						break
@@ -2377,7 +2389,8 @@ func (builder *QueryBuilder) doMergeFiltersOnCompositeKey(lowerCompoundKey bool,
 					// Text and binary strings share the existing collation-aware
 					// IN kernel. Preserve that path, including serialized bytes.
 					if !valueType.Eq(leftType) &&
-						!(leftType.Oid.IsMySQLString() && valueType.Oid.IsMySQLString()) {
+						!(leftType.Oid.IsMySQLString() && valueType.Oid.IsMySQLString()) &&
+						!isLosslessTemporalInValue(firstEquiExpr.GetF().Args[0].Typ, value.Typ, value) {
 						canMerge = false
 						break
 					}
@@ -2407,13 +2420,25 @@ func (builder *QueryBuilder) doMergeFiltersOnCompositeKey(lowerCompoundKey bool,
 					funcID := fGet.GetEncodedOverloadID()
 					returnType := fGet.GetReturnType()
 					exprType := makePlan2Type(&returnType)
+					mergedInArgs := make([]*plan.Expr, len(inArgs))
+					for idx, arg := range inArgs {
+						if arg != nil && arg.Typ.Scale != rightPlanType.Scale &&
+							isLosslessTemporalInValue(rightPlanType, arg.Typ, arg) {
+							narrowed := *arg
+							narrowed.Typ.Scale = rightPlanType.Scale
+							narrowed.Typ.Width = rightPlanType.Width
+							mergedInArgs[idx] = &narrowed
+						} else {
+							mergedInArgs[idx] = arg
+						}
+					}
 					args := []*plan.Expr{
 						leftExpr,
 						{
 							Typ: rightPlanType,
 							Expr: &plan.Expr_List{
 								List: &plan.ExprList{
-									List: inArgs,
+									List: mergedInArgs,
 								},
 							},
 						},

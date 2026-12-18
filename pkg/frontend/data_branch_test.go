@@ -39,7 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
-	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/stage"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -1662,6 +1662,69 @@ func TestCheckSchemaCompatibility_GeneratedDefinitionsUseLogicalColumnIdentity(t
 	})
 }
 
+type dataBranchGeneratedDDLContext struct {
+	plan2.CompilerContext
+	table *plan.TableDef
+}
+
+func (ctx *dataBranchGeneratedDDLContext) Resolve(db, name string, snapshot *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
+	if ctx.table == nil || ctx.table.Name != name {
+		return ctx.CompilerContext.Resolve(db, name, snapshot)
+	}
+	return &plan.ObjectRef{SchemaName: db, ObjName: name, Obj: int64(ctx.table.TblId)},
+		plan2.DeepCopyTableDef(ctx.table, true), nil
+}
+
+func TestCheckSchemaCompatibility_AlterAddedGeneratedCharset(t *testing.T) {
+	build := func(name, charset, copied string) *plan.TableDef {
+		t.Helper()
+		ctx := &dataBranchGeneratedDDLContext{CompilerContext: plan2.NewMockOptimizer(false).CurrentContext()}
+		planSQL := func(sql string, inherited *plan.TableDef) *plan.Plan {
+			t.Helper()
+			stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			if inherited != nil {
+				stmt.(*tree.CreateTable).InheritedGenerated = tree.InheritedGenerated(inherited)
+			}
+			p, err := plan2.BuildPlan(ctx, stmt, false)
+			require.NoError(t, err)
+			return p
+		}
+		ctx.table = planSQL("create table "+name+"(id int primary key, payload varchar(20))", nil).
+			GetDdl().GetCreateTable().GetTableDef()
+		ctx.table.TblId = 812
+		for _, col := range ctx.table.Cols {
+			col.Typ.Table = name // catalog-resolved type provenance
+		}
+
+		alter := planSQL("alter table "+name+" algorithm=copy, add column copied varchar(20)"+charset+
+			" generated always as ("+copied+") stored, add column fixed varchar(20)"+charset+
+			" generated always as ('a') stored", nil).GetDdl().GetAlterTable()
+		return planSQL(alter.CreateTmpTableSql, alter.CopyTableDef).GetDdl().GetCreateTable().GetTableDef()
+	}
+	const explicit = " character set utf8mb4 collate utf8mb4_bin"
+	plain := build("charset_generated_plain", "", "payload")
+	declared := build("charset_generated_explicit", explicit, "payload")
+	plainExpr := plan2.FindColumn(plain.Cols, "copied").GeneratedCol.Expr
+	declaredExpr := generatedTextCastSource(plan2.FindColumn(declared.Cols, "copied").GeneratedCol.Expr)
+	require.NotNil(t, declaredExpr)
+	require.Empty(t, plainExpr.Typ.Table)
+	require.Empty(t, declaredExpr.Typ.Table)
+	_, _, _, err := checkSchemaCompatibility(declared, plain)
+	require.NoError(t, err)
+
+	// Released COPY bindings could retain the source table name.
+	plainExpr.Typ.Table = "charset_generated_plain"
+	declaredExpr.Typ.Table = "charset_generated_explicit"
+	_, _, _, err = checkSchemaCompatibility(declared, plain)
+	require.NoError(t, err)
+
+	different := build("charset_generated_different", explicit, "upper(payload)")
+	_, _, _, err = checkSchemaCompatibility(different, plain)
+	require.ErrorContains(t, err, "column 'copied' has different generated definitions")
+}
+
 func TestCanonicalizeDataBranchGeneratedExpr(t *testing.T) {
 	intType := plan.Type{Id: int32(types.T_int64)}
 	expr := &plan.Expr{Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{
@@ -1751,7 +1814,7 @@ func TestDataBranchGeneratedColumnsLogicallyEqualBoundaries(t *testing.T) {
 }
 
 type dataBranchGeneratedCopyContext struct {
-	*sqlplan.MockCompilerContext
+	*plan2.MockCompilerContext
 	source *plan.TableDef
 }
 
@@ -1764,12 +1827,12 @@ func (c *dataBranchGeneratedCopyContext) Resolve(db, name string, snapshot *plan
 
 func TestDataBranchGeneratedCharsetAfterAlterCopy(t *testing.T) {
 	buildReplacement := func(name, charset string) *plan.TableDef {
-		cc := &dataBranchGeneratedCopyContext{MockCompilerContext: sqlplan.NewMockCompilerContext(true)}
+		cc := &dataBranchGeneratedCopyContext{MockCompilerContext: plan2.NewMockCompilerContext(true)}
 		build := func(query string) *plan.Plan {
 			stmt, err := mysql.ParseOne(t.Context(), query, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			p, err := sqlplan.BuildPlan(cc, stmt, false)
+			p, err := plan2.BuildPlan(cc, stmt, false)
 			require.NoError(t, err)
 			return p
 		}
@@ -1788,8 +1851,8 @@ func TestDataBranchGeneratedCharsetAfterAlterCopy(t *testing.T) {
 		require.NoError(t, err)
 		defer stmt.Free()
 		create := stmt.(*tree.CreateTable)
-		create.InheritedGenerated = alter.CopyTableDef.Cols
-		replacement, err := sqlplan.BuildPlan(cc, create, false)
+		create.InheritedGenerated = tree.InheritedGeneratedForReplay(alter.CopyTableDef)
+		replacement, err := plan2.BuildPlan(cc, create, false)
 		require.NoError(t, err)
 		return replacement.GetDdl().GetCreateTable().TableDef
 	}
@@ -1801,7 +1864,7 @@ func TestDataBranchGeneratedCharsetAfterAlterCopy(t *testing.T) {
 	}
 	for _, name := range []string{"copied", "fixed"} {
 		require.True(t, dataBranchGeneratedColumnsLogicallyEqual(
-			sqlplan.FindColumn(target.Cols, name), sqlplan.FindColumn(base.Cols, name), target, base, resolveBase,
+			plan2.FindColumn(target.Cols, name), plan2.FindColumn(base.Cols, name), target, base, resolveBase,
 		), name)
 	}
 	_, _, _, err := checkSchemaCompatibilityWithResolver(target, base, resolveBase)
@@ -1810,18 +1873,18 @@ func TestDataBranchGeneratedCharsetAfterAlterCopy(t *testing.T) {
 
 func TestDataBranchGeneratedNotNullReferenceCreateVsAlterCopy(t *testing.T) {
 	const generated = "g int generated always as (id + 1) stored, h int generated always as (n) stored"
-	cc := &dataBranchGeneratedCopyContext{MockCompilerContext: sqlplan.NewMockCompilerContext(true)}
+	cc := &dataBranchGeneratedCopyContext{MockCompilerContext: plan2.NewMockCompilerContext(true)}
 	// ALTER COPY plans are followed by their replacement CREATE.
 	var build func(tree.Statement) *plan.TableDef
 	build = func(stmt tree.Statement) *plan.TableDef {
-		p, err := sqlplan.BuildPlan(cc, stmt, false)
+		p, err := plan2.BuildPlan(cc, stmt, false)
 		require.NoError(t, err)
 		if alter := p.GetDdl().GetAlterTable(); alter != nil {
 			require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
 			replay, err := mysql.ParseOne(t.Context(), alter.CreateTmpTableSql, 1)
 			require.NoError(t, err)
 			defer replay.Free()
-			replay.(*tree.CreateTable).InheritedGenerated = alter.CopyTableDef.Cols
+			replay.(*tree.CreateTable).InheritedGenerated = tree.InheritedGeneratedForReplay(alter.CopyTableDef)
 			return build(replay)
 		}
 		return p.GetDdl().GetCreateTable().TableDef
@@ -1844,8 +1907,8 @@ func TestDataBranchGeneratedNotNullReferenceCreateVsAlterCopy(t *testing.T) {
 
 	created := load("generated_nn_created", "create table generated_nn_created (id int primary key, n int not null, "+generated+")")
 	cc.source = load("generated_nn_copied", "create table generated_nn_copied (id int primary key, n int not null)")
-	require.True(t, sqlplan.FindColumn(cc.source.Cols, "id").Typ.NotNullable)
-	require.True(t, sqlplan.FindColumn(cc.source.Cols, "n").Typ.NotNullable)
+	require.True(t, plan2.FindColumn(cc.source.Cols, "id").Typ.NotNullable)
+	require.True(t, plan2.FindColumn(cc.source.Cols, "n").Typ.NotNullable)
 	copied := load("generated_nn_copied", "alter table generated_nn_copied add column "+
 		strings.ReplaceAll(generated, ", ", ", add column ")+", algorithm=copy")
 
@@ -1856,7 +1919,7 @@ func TestDataBranchGeneratedNotNullReferenceCreateVsAlterCopy(t *testing.T) {
 		}
 		for _, name := range []string{"g", "h"} {
 			require.True(t, dataBranchGeneratedColumnsLogicallyEqual(
-				sqlplan.FindColumn(tar.Cols, name), sqlplan.FindColumn(base.Cols, name), tar, base, resolveBase,
+				plan2.FindColumn(tar.Cols, name), plan2.FindColumn(base.Cols, name), tar, base, resolveBase,
 			), "%s: %s against %s", name, tar.Name, base.Name)
 		}
 		_, _, _, err := checkSchemaCompatibilityWithResolver(tar, base, resolveBase)

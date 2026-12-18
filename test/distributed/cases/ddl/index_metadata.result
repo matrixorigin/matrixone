@@ -677,4 +677,50 @@ ftidx    c    fulltext
 idx_b    b    <empty>
 uk_d    d    <empty>
 drop table t13;
+create table t_visibility (id int primary key, v int, index ix(v) invisible);
+show index from t_visibility where Key_name = 'ix';
+Table    Non_unique    Key_name    Seq_in_index    Column_name    Collation    Cardinality    Sub_part    Packed    Null    Index_type    Comment    Index_comment    Index_params    Visible    Expression
+t_visibility    1    ix    1    v    A    0    NULL    NULL    YES                    NO    v
+select is_visible from information_schema.statistics where table_schema = 'db6' and table_name = 't_visibility' and index_name = 'ix';
+is_visible
+NO
+show create table t_visibility;
+Table    Create Table
+t_visibility    CREATE TABLE `t_visibility` (\n  `id` int NOT NULL,\n  `v` int DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `ix` (`v`) INVISIBLE\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+create table t_visibility_copy like t_visibility;
+select is_visible from information_schema.statistics where table_schema = 'db6' and table_name = 't_visibility_copy' and index_name = 'ix';
+is_visible
+NO
+drop table t_visibility_copy;
+alter table t_visibility alter index ix visible;
+show index from t_visibility where Key_name = 'ix';
+Table    Non_unique    Key_name    Seq_in_index    Column_name    Collation    Cardinality    Sub_part    Packed    Null    Index_type    Comment    Index_comment    Index_params    Visible    Expression
+t_visibility    1    ix    1    v    A    0    NULL    NULL    YES                    YES    v
+select is_visible from information_schema.statistics where table_schema = 'db6' and table_name = 't_visibility' and index_name = 'ix';
+is_visible
+YES
+show create table t_visibility;
+Table    Create Table
+t_visibility    CREATE TABLE `t_visibility` (\n  `id` int NOT NULL,\n  `v` int DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `ix` (`v`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+create table t_visibility_copy like t_visibility;
+select is_visible from information_schema.statistics where table_schema = 'db6' and table_name = 't_visibility_copy' and index_name = 'ix';
+is_visible
+YES
+drop table t_visibility_copy;
+alter table t_visibility alter index ix invisible;
+show index from t_visibility where Key_name = 'ix';
+Table    Non_unique    Key_name    Seq_in_index    Column_name    Collation    Cardinality    Sub_part    Packed    Null    Index_type    Comment    Index_comment    Index_params    Visible    Expression
+t_visibility    1    ix    1    v    A    0    NULL    NULL    YES                    NO    v
+select is_visible from information_schema.statistics where table_schema = 'db6' and table_name = 't_visibility' and index_name = 'ix';
+is_visible
+NO
+truncate table t_visibility;
+show index from t_visibility where Key_name = 'ix';
+Table    Non_unique    Key_name    Seq_in_index    Column_name    Collation    Cardinality    Sub_part    Packed    Null    Index_type    Comment    Index_comment    Index_params    Visible    Expression
+t_visibility    1    ix    1    v    A    0    NULL    NULL    YES                    NO    v
+select is_visible from information_schema.statistics where table_schema = 'db6' and table_name = 't_visibility' and index_name = 'ix';
+is_visible
+NO
+drop table t_visibility;
+
 drop database db6;

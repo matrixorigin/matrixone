@@ -47,7 +47,7 @@ select cast('2026-08-10 12:00:00.123456' as datetime(6))
 between cast('2026-08-10 12:00:00.123456' as timestamp(3))
 and cast('2026-08-10 12:00:00.123100' as timestamp(6)) as between_scale_result;
 between_scale_result
-1
+0
 set optimizer_hints = '';
 set time_zone = '+00:00';
 drop database temporal_cross_type_regression;

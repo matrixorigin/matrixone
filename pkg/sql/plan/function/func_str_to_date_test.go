@@ -17,6 +17,10 @@ package function
 import (
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,11 +40,56 @@ func TestStrToDateOrdinal(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.input+" "+tc.format, func(t *testing.T) {
 			got := NewGeneralTime()
-			require.True(t, coreStrToDate(t.Context(), got, tc.input, tc.format))
+			require.True(t, coreStrToDateWithCalendar(t.Context(), got, tc.input, tc.format, true))
 			require.Equal(t, tc.want, *got)
 		})
 	}
 	for _, input := range []string{"2024 -32", "9999 366"} {
-		require.False(t, coreStrToDate(t.Context(), NewGeneralTime(), input, "%Y %j"), input)
+		require.False(t, coreStrToDateWithCalendar(t.Context(), NewGeneralTime(), input, "%Y %j", true), input)
+	}
+}
+
+func TestStrToDatePersistedOrdinalOverload(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for _, tc := range []struct {
+		input, format string
+		legacy, fresh string
+	}{
+		{"2024-02-20 060", "%Y-%m-%d %j", "2024-02-20", "2024-02-29"},
+		{"2024-02-20 000", "%Y-%m-%d %j", "", "2024-02-20"},
+		{"2024-02-20 +60", "%Y-%m-%d %j", "", "2024-02-29"},
+		{"2024 060", "%Y %j", "", "2024-02-29"},
+		{"200442", "%X%V", "", ""},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			input, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte(tc.input), 1, proc.Mp())
+			require.NoError(t, err)
+			defer input.Free(proc.Mp())
+			format, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte(tc.format), 1, proc.Mp())
+			require.NoError(t, err)
+			defer format.Free(proc.Mp())
+			legacy := vector.NewConstNull(types.T_date.ToType(), 1, proc.Mp())
+			defer legacy.Free(proc.Mp())
+			fresh, err := vector.NewConstFixed(types.T_date.ToType(), types.Date(0), 1, proc.Mp())
+			require.NoError(t, err)
+			defer fresh.Free(proc.Mp())
+
+			// Both serialized calls use the released DATE overload (188, 1).
+			for _, call := range []struct {
+				marker *vector.Vector
+				want   string
+			}{{legacy, tc.legacy}, {fresh, tc.fresh}} {
+				result, err := RunFunctionDirectly(proc, EncodeOverloadID(STR_TO_DATE, 1),
+					[]*vector.Vector{input, format, call.marker}, 1)
+				require.NoError(t, err)
+				defer result.Free(proc.Mp())
+				if call.want == "" {
+					require.True(t, result.IsNull(0))
+				} else {
+					require.False(t, result.IsNull(0))
+					require.Equal(t, call.want, vector.GetFixedAtNoTypeCheck[types.Date](result, 0).String())
+				}
+			}
+		})
 	}
 }
