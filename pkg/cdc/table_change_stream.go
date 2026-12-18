@@ -581,6 +581,9 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 		s.retryCount = 0
 		s.lastErrorType = ""
 		s.nextRetryDelay = 0
+		// cleanup persists lastError. A recovered attempt must not be
+		// reported again when a later pause stops an otherwise healthy stream.
+		s.lastError = nil
 		s.originalError = nil  // Clear original error on success
 		s.originalErrType = "" // Clear original error type on success
 		s.stateMu.Unlock()
@@ -1291,8 +1294,14 @@ func (s *TableChangeStream) processWithTxn(
 	s.dataProcessor.SetTransactionRange(fromTs, toTs)
 	defer s.dataProcessor.Cleanup()
 
-	// Ensure cleanup on any error
+	// One split batch can contain several autocommitted statements. After
+	// handoff even a pause or a rejected later statement cannot prove that
+	// the target is empty. Do not recollect a newer snapshot from zero.
+	var splitSnapshotSent bool
 	defer func() {
+		if err != nil && splitSnapshotSent {
+			err = &snapshotCommitError{cause: err, end: toTs}
+		}
 		if err != nil || ctx.Err() != nil {
 			if err != nil && IsPauseOrCancelError(err.Error()) {
 				return // Skip cleanup for control signals; caller handles shutdown
@@ -1411,6 +1420,10 @@ func (s *TableChangeStream) processWithTxn(
 		if err = s.dataProcessor.ProcessChange(ctx, changeData); err != nil {
 			s.progressTracker.EndRound(false, err)
 			return err
+		}
+
+		if changeData.Type == ChangeTypeSnapshot && rows > 0 && fromTs.IsEmpty() && s.dataProcessor.initSnapshotSplitTxn {
+			splitSnapshotSent = true
 		}
 
 		// Track batch processing

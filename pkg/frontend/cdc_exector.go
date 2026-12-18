@@ -159,15 +159,15 @@ type CDCTaskExecutor struct {
 	watermarkUpdater *cdc.CDCWatermarkUpdater
 	// runningReaders store the running execute pipelines, map key pattern: db.table
 	runningReaders *sync.Map
-	// readerRuns includes readers that have been scheduled but have not yet
-	// published themselves in runningReaders, as well as readers in cleanup.
-	readerRuns sync.WaitGroup
-	// removedReaderShutdowns stores in-progress shutdowns for readers that disappeared from scan results.
-	removedReaderShutdowns sync.Map
+	// Completion channels let a timed-out restart rejoin the same work without
+	// leaving a goroutine waiting on a WaitGroup. Run can precede publication
+	// in runningReaders; Close can outlive Run and removal from that map.
+	readerRuns      sync.Map // cdc.ChangeReader -> chan struct{}
+	readerShutdowns sync.Map // cdc.ChangeReader -> chan struct{}
 
 	// stateMachine manages executor state transitions
 	stateMachine *ExecutorStateMachine
-	holdCh       chan int
+	holdCh       chan int // initial factory Start and legacy callers without an attempt
 
 	callbackMu                sync.RWMutex
 	callbackGeneration        atomic.Uint64
@@ -184,8 +184,11 @@ type CDCTaskExecutor struct {
 	lifecycleCancel           context.CancelFunc
 	lifecycleRootStop         func() bool
 	lifecycleTaskScheduler    taskservice.TaskExecutorTaskScheduler
-	cancelCleanupMu           sync.Mutex
-	cancelCleanup             *cdcCancelCleanup
+	// pauseMu serializes admission and publication, never the drain itself.
+	pauseMu         sync.Mutex
+	pauseCleanup    *cdcTaskCleanup
+	cancelCleanupMu sync.Mutex
+	cancelCleanup   *cdcCancelCleanup
 	// restartStartupTimeout is test-only when non-zero. Production keeps the
 	// historical four-second admission bound.
 	restartStartupTimeout time.Duration
@@ -205,6 +208,7 @@ type CDCTaskExecutor struct {
 type cdcStartAttempt struct {
 	resume       bool
 	generation   uint64
+	holdCh       chan int
 	cancel       context.CancelFunc
 	done         chan struct{}
 	doneOnce     sync.Once
@@ -214,6 +218,13 @@ type cdcStartAttempt struct {
 }
 
 type cdcCancelCleanup struct {
+	// Direct Cancel joins the stop request, not the old Start attempt:
+	// its caller may itself be responsible for releasing that attempt.
+	request cdcTaskCleanup
+	cdcTaskCleanup
+}
+
+type cdcTaskCleanup struct {
 	done chan struct{}
 	err  error
 }
@@ -254,6 +265,7 @@ func newCDCStartAttempt(ctx context.Context, generation uint64) (context.Context
 	ctx, cancel := context.WithCancel(ctx)
 	attempt := &cdcStartAttempt{
 		generation: generation,
+		holdCh:     make(chan int, 1),
 		cancel:     cancel,
 		done:       make(chan struct{}),
 	}
@@ -360,11 +372,27 @@ func (exec *CDCTaskExecutor) installReplacementStartAttempt(attempt *cdcStartAtt
 
 func (exec *CDCTaskExecutor) beginImplicitStartAttempt(ctx context.Context) (context.Context, *cdcStartAttempt, error) {
 	ctx, attempt := newCDCStartAttempt(ctx, exec.callbackGeneration.Load())
+	// Only the initial factory Start can be signalled before installation.
+	// A replacement never inherits an unconsumed signal from a fenced startup.
+	if attempt.generation == 0 && exec.holdCh != nil {
+		attempt.holdCh = exec.holdCh
+	}
 	if !exec.installStartAttempt(attempt) {
 		attempt.cancel()
 		return nil, nil, moerr.NewInternalErrorNoCtx("CDC start already has an active generation")
 	}
 	return ctx, attempt, nil
+}
+
+func (exec *CDCTaskExecutor) releaseStart(attempt *cdcStartAttempt) {
+	ch := exec.holdCh
+	if attempt != nil {
+		ch = attempt.holdCh
+	}
+	select {
+	case ch <- 1:
+	default:
+	}
 }
 
 func (exec *CDCTaskExecutor) activeStart() *cdcStartAttempt {
@@ -590,8 +618,9 @@ func NewCDCTaskExecutor(
 				packer.Close()
 			},
 		),
-		stateMachine: NewExecutorStateMachine(), // Initialize state machine
-		holdCh:       make(chan int, 1),         // Initialize holdCh to prevent race condition
+		runningReaders: &sync.Map{},
+		stateMachine:   NewExecutorStateMachine(), // Initialize state machine
+		holdCh:         make(chan int, 1),         // Initialize holdCh to prevent race condition
 		initialSnapshotLimiter: semaphore.NewWeighted(
 			cdc.CDCDefaultInitialSnapshotConcurrency,
 		),
@@ -735,31 +764,23 @@ func (exec *CDCTaskExecutor) Start(rootCtx context.Context) (err error) {
 		tables = append(tables, pt.Source.Table)
 	}
 
-	// Clean up old readers instead of replacing the map
-	// This ensures old readers are properly stopped and prevents goroutine leaks
-	if exec.runningReaders != nil {
-		exec.runningReaders.Range(func(key, value interface{}) bool {
-			reader := value.(cdc.ChangeReader)
-			reader.Close()
-			return true
-		})
-
-		exec.runningReaders.Range(func(key, value interface{}) bool {
-			reader := value.(cdc.ChangeReader)
-			reader.Wait()
-			return true
-		})
-
-		exec.runningReaders.Range(func(key, value interface{}) bool {
-			exec.runningReaders.Delete(key)
-			return true
-		})
-	} else {
+	// Direct Start callers may still have readers from a previous run. Join
+	// the same shutdowns as Restart instead of independently closing them.
+	if exec.runningReaders == nil {
 		exec.runningReaders = &sync.Map{}
+	}
+	if err = exec.drainReaders(rootCtx); err != nil {
+		return err
 	}
 
 	// start watermarkUpdater
+	exec.pauseMu.Lock()
+	if !exec.isCurrentCallbackGeneration(restartGeneration) {
+		exec.pauseMu.Unlock()
+		return moerr.NewInternalErrorNoCtx("CDC startup superseded before detector registration")
+	}
 	exec.watermarkUpdater = cdc.GetCDCWatermarkUpdater(exec.cnUUID, exec.ie)
+	exec.pauseMu.Unlock()
 
 	// register to table scanner
 	callbackGeneration := restartGeneration
@@ -864,14 +885,15 @@ func (exec *CDCTaskExecutor) Start(rootCtx context.Context) (err error) {
 		)
 	}
 
-	// hold - wait for Pause/Cancel/Restart signal
+	attempt.waitForRelease(ctx)
+	return
+}
+
+func (attempt *cdcStartAttempt) waitForRelease(ctx context.Context) {
 	select {
 	case <-ctx.Done():
-		break
-	case <-exec.holdCh:
-		break
+	case <-attempt.holdCh:
 	}
-	return
 }
 
 // Resume cdc task from last recorded watermark
@@ -879,11 +901,18 @@ func (exec *CDCTaskExecutor) Resume() error {
 	exec.callbackMu.Lock()
 	defer exec.callbackMu.Unlock()
 
-	// Transition to Starting state (via Resume transition)
+	// Publish Starting and its generation together. Otherwise a Pause between
+	// the transition and Add could fence the wrong generation.
+	exec.pauseMu.Lock()
 	if err := exec.stateMachine.Transition(TransitionResume); err != nil {
+		exec.pauseMu.Unlock()
 		return moerr.NewInternalErrorf(context.Background(), "cannot resume: %v", err)
 	}
 	generation := exec.callbackGeneration.Add(1)
+	if exec.watermarkUpdater != nil {
+		exec.watermarkUpdater.UnmarkTaskPaused(exec.spec.TaskId)
+	}
+	exec.pauseMu.Unlock()
 
 	// Log watermark states before resume
 	exec.logCurrentWatermarks("before_resume")
@@ -910,21 +939,15 @@ func (exec *CDCTaskExecutor) Resume() error {
 		)
 	}()
 
-	// Clear all table errors before resuming
-	// This allows tables with non-retryable errors to be retried after user fixes the issues
+	// An ordinary resume is not confirmation of a disputed snapshot commit.
 	ctx := defines.AttachAccountId(context.Background(), uint32(exec.spec.Accounts[0].GetId()))
-	if err := exec.clearAllTableErrors(ctx); err != nil {
+	if err := exec.clearTableErrors(ctx, false); err != nil {
 		logutil.Warn(
 			"cdc.frontend.task.resume_clear_errors_failed",
 			zap.String("task-id", exec.spec.TaskId),
 			zap.Error(err),
 		)
 		// Don't fail Resume if clearing errors fails - continue anyway
-	}
-
-	// FIX: Unmark task as paused to allow watermark updates
-	if exec.watermarkUpdater != nil {
-		exec.watermarkUpdater.UnmarkTaskPaused(exec.spec.TaskId)
 	}
 
 	if err := exec.runLifecycleTask("cdc-resume-replacement", func() {
@@ -1002,6 +1025,11 @@ func (exec *CDCTaskExecutor) Restart() error {
 		return errors.Join(moerr.NewInternalErrorNoCtx("CDC restart timed out waiting for the previous timeout record"), waitErr)
 	}
 
+	// A timed-out Pause can still own the readers or need another flush.
+	// Join or retry it before taking callbackMu, which the drain also needs.
+	if err := exec.waitPause(restartCtx, true); err != nil {
+		return err
+	}
 	if err := lockCDCCallbacks(restartCtx, &exec.callbackMu); err != nil {
 		return err
 	}
@@ -1010,17 +1038,20 @@ func (exec *CDCTaskExecutor) Restart() error {
 		return moerr.AttachCause(restartCtx, err)
 	}
 
+	exec.pauseMu.Lock()
 	stateBeforeRestart := exec.stateMachine.State()
 	shouldStopOldExecution := stateBeforeRestart == StateRunning || stateBeforeRestart == StateStarting
 	shouldClearTableErrors := stateBeforeRestart == StateFailed || stateBeforeRestart == StatePaused
 
 	// Transition to Restarting state
 	if err := exec.stateMachine.Transition(TransitionRestart); err != nil {
+		exec.pauseMu.Unlock()
 		exec.callbackMu.Unlock()
 		return moerr.NewInternalErrorf(context.Background(), "cannot restart: %v", err)
 	}
 	recordLeavingFailedTransition(stateBeforeRestart, StateRestarting)
 	generation := exec.callbackGeneration.Add(1)
+	exec.pauseMu.Unlock()
 	// Complete the lifecycle/generation critical section before performing
 	// potentially slow cleanup or waiting for the replacement. Existing table
 	// detector callbacks captured the previous generation and will reject
@@ -1033,6 +1064,9 @@ func (exec *CDCTaskExecutor) Restart() error {
 	// marker. Requiring it at ready/failure publication prevents a concurrent
 	// PAUSE that reaches paused from being changed back to running.
 	ready := exec.beginRestartWaiter(generation, cdc.CDCState_Restarting)
+	// Signal only this generation's readers. Never join under callbackMu;
+	// Pause and Cancel may supersede us while the drain is outstanding.
+	exec.closeReaders()
 	exec.callbackMu.Unlock()
 	defer exec.removeRestartWaiter(generation)
 
@@ -1045,29 +1079,10 @@ func (exec *CDCTaskExecutor) Restart() error {
 		oldAttempt.cancel()
 		cdc.GetTableDetector(exec.cnUUID).UnRegister(exec.spec.TaskId)
 		exec.closeActiveRoutineCancel()
-		select {
-		case <-exec.holdCh:
-		default:
-		}
-		select {
-		case exec.holdCh <- 1:
-		default:
-		}
+		exec.releaseStart(oldAttempt)
 
 		if _, waitErr := waitForCDCCompletion(restartCtx, oldAttempt.done, nil); waitErr != nil {
-			drainErr := waitErr
-			if !errors.Is(waitErr, context.Canceled) {
-				drainErr = errors.Join(moerr.NewInternalErrorNoCtx("CDC restart startup timed out while waiting for previous start to exit"), waitErr)
-			}
-			// The replacement has not been launched, so the stale attempt is
-			// the only owner of the shared resources. Fence its later failure
-			// publication and persist this terminal admission result.
-			exec.callbackGeneration.Add(1)
-			_ = exec.stateMachine.SetFailed(drainErr.Error())
-			if !errors.Is(waitErr, context.Canceled) {
-				exec.recordRestartTimeoutAsync(nil, drainErr)
-			}
-			return drainErr
+			return exec.failRestartDrain(generation, "previous start to exit", waitErr)
 		}
 	} else if shouldStopOldExecution {
 		// Some callers created the old run before start-attempt ownership was
@@ -1075,14 +1090,7 @@ func (exec *CDCTaskExecutor) Restart() error {
 		// forms in flight.
 		cdc.GetTableDetector(exec.cnUUID).UnRegister(exec.spec.TaskId)
 		exec.closeActiveRoutineCancel()
-		select {
-		case <-exec.holdCh:
-		default:
-		}
-		select {
-		case exec.holdCh <- 1:
-		default:
-		}
+		exec.releaseStart(nil)
 	}
 
 	// The first restart request normally changed the catalog to restarting
@@ -1095,6 +1103,16 @@ func (exec *CDCTaskExecutor) Restart() error {
 		}
 	}
 
+	// A failed detector callback releases Start before its readers finish.
+	// Their cleanup can still persist table errors. Join outside callbackMu
+	// and before unpausing the updater or clearing those errors.
+	if err := exec.waitReaders(restartCtx); err != nil {
+		return exec.failRestartDrain(generation, "previous readers to exit", err)
+	}
+	if !exec.isCurrentCallbackGeneration(generation) {
+		return moerr.NewInternalErrorNoCtx("CDC restart was superseded during reader drain")
+	}
+
 	// FIX: Unmark task as paused to allow watermark updates after restart
 	// Without this, if task was paused before restart, it would remain in pausedTasks
 	// and all watermark updates would be blocked, causing CDC to stop working
@@ -1104,7 +1122,7 @@ func (exec *CDCTaskExecutor) Restart() error {
 
 	if shouldClearTableErrors {
 		ctx := defines.AttachAccountId(restartCtx, uint32(exec.spec.Accounts[0].GetId()))
-		if err := exec.clearAllTableErrors(ctx); err != nil {
+		if err := exec.clearTableErrors(ctx, true); err != nil {
 			eventCDCExecutorRestartClearErr.WarnLazy(func() []zap.Field {
 				return exec.restartFields(logutil.ErrorFingerprintFields("error", err)...)
 			})
@@ -1168,10 +1186,7 @@ func (exec *CDCTaskExecutor) Restart() error {
 	}
 	attempt.cancel()
 	exec.closeActiveRoutineCancel()
-	select {
-	case exec.holdCh <- 1:
-	default:
-	}
+	exec.releaseStart(attempt)
 	// Fence the late Start before it can publish Running. The active attempt
 	// remains installed until its goroutine exits, so the next restart will
 	// drain it instead of reusing its resources.
@@ -1189,136 +1204,165 @@ func (exec *CDCTaskExecutor) Restart() error {
 	return startupErr
 }
 
-// Pause cdc task
+// No replacement has been launched. Keep the previous cleanup owned and
+// make this restart retryable, unless Pause or Cancel already superseded it.
+func (exec *CDCTaskExecutor) failRestartDrain(generation uint64, waitingFor string, err error) error {
+	if !errors.Is(err, context.Canceled) {
+		err = errors.Join(moerr.NewInternalErrorNoCtx("CDC restart startup timed out while waiting for "+waitingFor), err)
+	}
+	if exec.callbackGeneration.CompareAndSwap(generation, generation+1) &&
+		exec.stateMachine.SetFailed(err.Error()) == nil && !errors.Is(err, context.Canceled) {
+		exec.recordRestartTimeoutAsync(nil, err)
+	}
+	return err
+}
+
+// Pause bounds the caller, not the lifetime of a reader. The task runner
+// retries PauseRequested; retries join the same drain even after a timeout.
 func (exec *CDCTaskExecutor) Pause() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return exec.pause(ctx)
+}
+
+func (exec *CDCTaskExecutor) pause(ctx context.Context) error {
+	return exec.waitPause(ctx, false)
+}
+
+func (exec *CDCTaskExecutor) waitPause(ctx context.Context, pendingOnly bool) error {
+	exec.pauseMu.Lock()
 	state := exec.stateMachine.State()
-	if state == StatePaused {
-		logutil.Info(
-			"cdc.frontend.task.pause_skip_already_paused",
-			zap.String("task-id", exec.spec.TaskId),
-			zap.String("task-name", exec.spec.TaskName),
-		)
+	if state == StatePaused || (pendingOnly && state != StatePausing) {
+		exec.pauseMu.Unlock()
 		return nil
 	}
-
-	// Check if running before state transition
-	wasRunning := state == StateRunning || state == StateStarting
-
-	// Transition to Pausing state
 	if state != StatePausing {
 		if err := exec.stateMachine.Transition(TransitionPause); err != nil {
-			return moerr.NewInternalErrorf(context.Background(), "cannot pause: %v", err)
+			exec.pauseMu.Unlock()
+			return moerr.NewInternalErrorf(ctx, "cannot pause: %v", err)
 		}
 		v2.CdcTaskStateChangeCounter.WithLabelValues(cdcTaskMetricStateLabel(state), "pausing").Inc()
 		// A Resume goroutine may still be waiting for the previous Start to
 		// unwind. Fence it before pause completion so it cannot revive the task
 		// after this pause wins the lifecycle transition.
 		exec.callbackGeneration.Add(1)
+		if exec.watermarkUpdater != nil {
+			exec.watermarkUpdater.MarkTaskPausing(exec.spec.TaskId)
+		}
 	}
+	cleanup := exec.pauseCleanup
+	if cleanup == nil {
+		cleanup = &cdcTaskCleanup{done: make(chan struct{})}
+		if err := exec.runLifecycleTask("cdc-pause-cleanup", func() {
+			exec.runPauseCleanup(cleanup)
+		}); err != nil {
+			exec.pauseMu.Unlock()
+			return err
+		}
+		exec.pauseCleanup = cleanup
+	}
+	exec.pauseMu.Unlock()
 
-	// FIX: Mark task as paused ASAP to maximize blocking window
-	// This prevents watermark updates from commits that start after pause signal
-	// Trade-off: May block legitimate commits during stopAllReaders (causing data duplication)
-	// but prevents data loss which is more severe
-	// CDC design: duplication is acceptable (handled by downstream), loss is not
-	if exec.watermarkUpdater != nil {
+	if _, err := waitForCDCCompletion(ctx, cleanup.done, nil); err != nil {
+		logutil.Warn("cdc.frontend.task.pause_cleanup_pending",
+			zap.String("task-id", exec.spec.TaskId), zap.Error(err))
+		return errors.Join(moerr.NewInternalErrorNoCtx("waiting for CDC pause cleanup"), err)
+	}
+	return cleanup.err
+}
+
+// The worker publishes one result for all waiters, even if none remain.
+func (exec *CDCTaskExecutor) runPauseCleanup(cleanup *cdcTaskCleanup) {
+	cleanup.err = exec.drainForPause()
+	exec.pauseMu.Lock()
+	defer exec.pauseMu.Unlock()
+	defer close(cleanup.done)
+	if exec.pauseCleanup != cleanup || !exec.stateMachine.IsState(StatePausing) {
+		cleanup.err = moerr.NewInternalErrorNoCtx("CDC pause superseded")
+		return
+	}
+	exec.pauseCleanup = nil
+	if cleanup.err != nil {
+		return // Leave Pausing retryable without releasing Start.
+	}
+	// Release Start exactly once, before a replacement can be admitted.
+	exec.releaseStart(exec.activeStart())
+	if err := exec.stateMachine.Transition(TransitionPauseComplete); err != nil {
+		cleanup.err = moerr.NewInternalErrorf(context.Background(), "cannot complete pause: %v", err)
+		return
+	}
+	v2.CdcTaskTotalGauge.WithLabelValues("running").Dec()
+	v2.CdcTaskTotalGauge.WithLabelValues("paused").Inc()
+	v2.CdcTaskStateChangeCounter.WithLabelValues("pausing", "paused").Inc()
+	logutil.Info("cdc.frontend.task.pause_success", zap.String("task-id", exec.spec.TaskId),
+		zap.String("task-name", exec.spec.TaskName), zap.String("state", StatePaused.String()))
+}
+
+func (exec *CDCTaskExecutor) drainForPause() error {
+	cdc.GetTableDetector(exec.cnUUID).UnRegister(exec.spec.TaskId)
+	// A callback holding RLock can be waiting for a reader whose sinker
+	// stopped consuming on Pause. Close unblocks its command send. Keep
+	// ownership across the callback fence and also close late publications.
+	exec.closeActiveRoutinePause()
+	exec.closeReaders()
+	// Fence callbacks that passed the generation check. After this barrier
+	// no more readers can be scheduled for this generation.
+	exec.callbackMu.Lock()
+	exec.closeActiveRoutinePause()
+	if !exec.stateMachine.IsState(StatePausing) {
+		exec.closeActiveRoutineCancel()
+	}
+	exec.callbackMu.Unlock()
+	_ = exec.drainReaders(context.Background())
+	exec.pauseMu.Lock()
+	shouldFlush := exec.watermarkUpdater != nil && exec.stateMachine.IsState(StatePausing)
+	if shouldFlush {
+		// All readers are joined: no committed in-flight transaction can still
+		// need to publish a checkpoint. Serialize with Cancel's unmark.
 		exec.watermarkUpdater.MarkTaskPaused(exec.spec.TaskId)
 	}
-
-	// Log watermark states for all running tables before pause
-	exec.logCurrentWatermarks("before_pause")
-
-	pauseStartTime := time.Now()
-	logutil.Info(
-		"cdc.frontend.task.pause_start",
-		zap.String("task-id", exec.spec.TaskId),
-		zap.String("task-name", exec.spec.TaskName),
-		zap.String("state", exec.stateMachine.State().String()),
-		zap.Bool("was-running", wasRunning),
-	)
-
-	if wasRunning {
-		cdc.GetTableDetector(exec.cnUUID).UnRegister(exec.spec.TaskId)
-		exec.closeActiveRoutinePause()
-
-		// Synchronously wait for all readers to stop before proceeding
-		// This ensures no goroutine leaks and clean pause state
-		exec.stopAllReaders()
-
-		// Note: task was marked as paused earlier (before ClosePause) to maximize blocking window
-		// This may cause some watermark updates during stopAllReaders to be blocked,
-		// leading to minor data duplication on resume, but prevents data loss
-	}
-
-	// FIX: Force flush watermarks with timeout
-	// This ensures all legitimate watermarks (from commits completed before pause)
-	// are persisted to database before marking pause as complete
-	// Without this, watermarks in cacheUncommitted would be lost, causing data duplication on resume
-	if exec.watermarkUpdater != nil {
-		flushCtx, cancel := context.WithTimeout(
-			defines.AttachAccountId(context.Background(), uint32(exec.spec.Accounts[0].GetId())),
-			30*time.Second, // 30s timeout to prevent hanging
-		)
+	exec.pauseMu.Unlock()
+	if shouldFlush {
+		ctx, cancel := context.WithTimeout(defines.AttachAccountId(context.Background(),
+			uint32(exec.spec.Accounts[0].GetId())), 30*time.Second)
 		defer cancel()
-
-		if err := exec.watermarkUpdater.ForceFlush(flushCtx); err != nil {
-			logutil.Error(
-				"cdc.frontend.task.pause_force_flush_failed",
-				zap.String("task-id", exec.spec.TaskId),
-				zap.Error(err),
-			)
-			// Return error to ensure data consistency
-			// Pause failure is acceptable, data inconsistency is not
-			return moerr.NewInternalErrorf(context.Background(),
-				"pause failed: unable to flush watermarks: %v", err)
+		if err := exec.watermarkUpdater.ForceFlushTask(ctx, exec.spec.TaskId); err != nil {
+			logutil.Error("cdc.frontend.task.pause_force_flush_failed",
+				zap.String("task-id", exec.spec.TaskId), zap.Error(err))
+			return moerr.NewInternalErrorf(ctx, "pause failed: unable to flush watermarks: %v", err)
 		}
-
-		logutil.Info(
-			"cdc.frontend.task.pause_watermark_flushed",
-			zap.String("task-id", exec.spec.TaskId),
-		)
 	}
-
-	// Log watermark states after all readers stopped and watermarks flushed
-	exec.logCurrentWatermarks("after_pause")
-	// let Start() go after the critical pause work has completed successfully
-	select {
-	case exec.holdCh <- 1:
-		// Signal sent successfully
-	default:
-		// Channel full or Start() already exited, ignore
-	}
-	if err := exec.stateMachine.Transition(TransitionPauseComplete); err != nil {
-		return moerr.NewInternalErrorf(context.Background(), "cannot complete pause: %v", err)
-	}
-
-	v2.CdcTaskStateChangeCounter.WithLabelValues("pausing", "paused").Inc()
-
-	logutil.Info(
-		"cdc.frontend.task.pause_success",
-		zap.String("task-id", exec.spec.TaskId),
-		zap.String("task-name", exec.spec.TaskName),
-		zap.String("state", exec.stateMachine.State().String()),
-		zap.Duration("pause-duration", time.Since(pauseStartTime)),
-	)
 	return nil
 }
 
 // Cancel cdc task
 func (exec *CDCTaskExecutor) Cancel() error {
-	// Check if running before state transition
+	if exec.stateMachine.IsState(StateCancelled) {
+		return moerr.NewInternalErrorNoCtx("cannot cancel: invalid transition from cancelled")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return exec.waitCancel(ctx, false)
+}
+
+func (exec *CDCTaskExecutor) cancel() error {
+	exec.pauseMu.Lock()
 	stateBeforeCancel := exec.stateMachine.State()
 	wasRunning := stateBeforeCancel == StateRunning
-	wasActive := wasRunning || stateBeforeCancel == StateStarting
+	wasActive := wasRunning || stateBeforeCancel == StateStarting || stateBeforeCancel == StatePausing
 
 	// Transition to Cancelling state
 	if err := exec.stateMachine.Transition(TransitionCancel); err != nil {
+		exec.pauseMu.Unlock()
 		return moerr.NewInternalErrorf(context.Background(), "cannot cancel: %v", err)
 	}
+	pause := exec.pauseCleanup
+	exec.pauseCleanup = nil
 	// A Resume goroutine may be waiting for a paused Start to unwind. Fence it
 	// before cancellation completes so it cannot install a new routine after we
 	// have reached Cancelled.
 	exec.callbackGeneration.Add(1)
+	exec.pauseMu.Unlock()
 	exec.cancelLifecycleContext()
 	recordLeavingFailedTransition(stateBeforeCancel, StateCancelling)
 	if stateBeforeCancel == StatePausing {
@@ -1367,17 +1411,15 @@ func (exec *CDCTaskExecutor) Cancel() error {
 		cdc.GetTableDetector(exec.cnUUID).UnRegister(exec.spec.TaskId)
 		exec.closeActiveRoutineCancel()
 
-		// Synchronously wait for all readers to stop before proceeding
-		// This ensures no goroutine leaks and no interference with new tasks
-		exec.stopAllReaders()
+		if pause != nil {
+			// The pausing worker still owns Close/Wait, including on timeout.
+			<-pause.done
+		} else {
+			exec.stopAllReaders()
+		}
 
 		// let Start() go
-		select {
-		case exec.holdCh <- 1:
-			// Signal sent successfully
-		default:
-			// Channel full or Start() already exited, ignore
-		}
+		exec.releaseStart(exec.activeStart())
 	}
 	return nil
 }
@@ -1385,33 +1427,40 @@ func (exec *CDCTaskExecutor) Cancel() error {
 // CancelAndWait retains cleanup ownership across timeouts. Taskservice must not
 // reuse the local task ID until the returned cleanup has completed.
 func (exec *CDCTaskExecutor) CancelAndWait(ctx context.Context) error {
+	return exec.waitCancel(ctx, true)
+}
+
+func (exec *CDCTaskExecutor) waitCancel(ctx context.Context, join bool) error {
 	exec.cancelCleanupMu.Lock()
 	cleanup := exec.cancelCleanup
 	if cleanup == nil {
-		cleanup = &cdcCancelCleanup{done: make(chan struct{})}
+		cleanup = &cdcCancelCleanup{
+			request:        cdcTaskCleanup{done: make(chan struct{})},
+			cdcTaskCleanup: cdcTaskCleanup{done: make(chan struct{})},
+		}
 		exec.cancelCleanup = cleanup
 		finish := func() {
-			cleanup.err = exec.cancelAndDrain()
+			cleanup.err = exec.cancelAndDrain(&cleanup.request)
 			close(cleanup.done)
 		}
 		if err := exec.runLifecycleTask("cdc-cancel-cleanup", finish); err != nil {
-			// The runner is already stopping and cannot accept a new task.
-			// Its current caller retains ownership until cleanup finishes.
-			exec.cancelCleanupMu.Unlock()
-			finish()
-			return cleanup.err
+			// A stopping runner cannot own the drain. Keep the same published
+			// cleanup for all retries, but never run a blocking Close/Wait on
+			// the caller: its deadline may expire or it may own Start itself.
+			go finish()
 		}
 	}
 	exec.cancelCleanupMu.Unlock()
 
-	select {
-	case <-cleanup.done:
-	case <-ctx.Done():
-		select {
-		case <-cleanup.done:
-		default:
-			return ctx.Err()
-		}
+	wait := &cleanup.cdcTaskCleanup
+	if !join {
+		wait = &cleanup.request
+	}
+	if _, err := waitForCDCCompletion(ctx, wait.done, nil); err != nil {
+		return err
+	}
+	if !join {
+		return wait.err
 	}
 	if cleanup.err != nil {
 		exec.cancelCleanupMu.Lock()
@@ -1423,10 +1472,10 @@ func (exec *CDCTaskExecutor) CancelAndWait(ctx context.Context) error {
 	return cleanup.err
 }
 
-func (exec *CDCTaskExecutor) cancelAndDrain() error {
+func (exec *CDCTaskExecutor) cancelAndDrain(request *cdcTaskCleanup) error {
 	var cancelErr error
 	if exec.stateMachine.State() != StateCancelled {
-		cancelErr = exec.Cancel()
+		cancelErr = exec.cancel()
 		if cancelErr != nil {
 			// A concurrent state transition can reject Cancel before it has
 			// fenced callbacks or signaled the active start. Keep owning the
@@ -1438,6 +1487,8 @@ func (exec *CDCTaskExecutor) cancelAndDrain() error {
 			}
 		}
 	}
+	request.err = cancelErr
+	close(request.done)
 	// The generation fence in Cancel prevents new callbacks from doing work.
 	// Wait for callbacks already in progress before waiting for their readers;
 	// each reader is counted before its goroutine is started.
@@ -1446,7 +1497,7 @@ func (exec *CDCTaskExecutor) cancelAndDrain() error {
 	// installed concurrently with Cancel. Stop it before joining its readers.
 	exec.closeActiveRoutineCancel()
 	exec.callbackMu.Unlock()
-	exec.readerRuns.Wait()
+	_ = exec.drainReaders(context.Background())
 	if attempt := exec.activeStart(); attempt != nil {
 		<-attempt.done
 	}
@@ -1523,90 +1574,43 @@ func (exec *CDCTaskExecutor) logCurrentWatermarks(phase string) {
 	}
 }
 
-// stopAllReaders stops all running readers and waits for them to exit
-// This method ensures complete cleanup before Cancel/Pause returns
+// stopAllReaders joins published readers only. Cancel calls it before the
+// callback fence; cancelAndDrain joins late and unpublished runs afterwards.
 func (exec *CDCTaskExecutor) stopAllReaders() {
+	exec.closeReaders()
+	_ = waitReaderJobs(context.Background(), &exec.readerShutdowns)
+}
+
+// drainReaders runs after callback admission has been fenced. Signal all
+// readers before waiting on any of them, including already-owned shutdowns.
+func (exec *CDCTaskExecutor) drainReaders(ctx context.Context) error {
+	exec.closeReaders()
+	return exec.waitReaders(ctx)
+}
+
+func (exec *CDCTaskExecutor) waitReaders(ctx context.Context) error {
+	if err := waitReaderJobs(ctx, &exec.readerShutdowns); err != nil {
+		return err
+	}
+	return waitReaderJobs(ctx, &exec.readerRuns)
+}
+
+func waitReaderJobs(ctx context.Context, jobs *sync.Map) (err error) {
+	jobs.Range(func(_, done any) bool {
+		_, err = waitForCDCCompletion(ctx, done.(chan struct{}), nil)
+		return err == nil
+	})
+	return err
+}
+
+func (exec *CDCTaskExecutor) closeReaders() {
 	if exec.runningReaders == nil {
 		return
 	}
-
-	logutil.Info(
-		"cdc.frontend.task.stop_all_readers_start",
-		zap.String("task-id", exec.spec.TaskId),
-	)
-
-	// Step 1: Send stop signal to all readers
-	readerCount := 0
-	exec.runningReaders.Range(func(key, value interface{}) bool {
-		reader := value.(cdc.ChangeReader)
-		tableKey, _ := key.(string)
-		closeStart := time.Now()
-		logutil.Debug(
-			"cdc.frontend.task.stop_reader_close_start",
-			zap.String("task-id", exec.spec.TaskId),
-			zap.String("table", tableKey),
-		)
-		reader.Close()
-		logutil.Debug(
-			"cdc.frontend.task.stop_reader_close_done",
-			zap.String("task-id", exec.spec.TaskId),
-			zap.String("table", tableKey),
-			zap.Duration("cost", time.Since(closeStart)),
-		)
-		readerCount++
+	exec.runningReaders.Range(func(key, value any) bool {
+		exec.stopReader(key, value.(cdc.ChangeReader))
 		return true
 	})
-
-	// Step 2: Wait for all readers to completely exit
-	exec.runningReaders.Range(func(key, value interface{}) bool {
-		reader := value.(cdc.ChangeReader)
-		tableKey, _ := key.(string)
-		waitStart := time.Now()
-		logutil.Debug(
-			"cdc.frontend.task.stop_reader_wait_start",
-			zap.String("task-id", exec.spec.TaskId),
-			zap.String("table", tableKey),
-		)
-		done := make(chan struct{})
-		go func() {
-			reader.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-			logutil.Debug(
-				"cdc.frontend.task.stop_reader_wait_done",
-				zap.String("task-id", exec.spec.TaskId),
-				zap.String("table", tableKey),
-				zap.Duration("cost", time.Since(waitStart)),
-			)
-		case <-time.After(10 * time.Second):
-			logutil.Warn(
-				"cdc.frontend.task.stop_reader_wait_timeout",
-				zap.String("task-id", exec.spec.TaskId),
-				zap.String("table", tableKey),
-				zap.Duration("waited", time.Since(waitStart)),
-			)
-		}
-		return true
-	})
-
-	// Step 3: Clear the map
-	exec.runningReaders.Range(func(key, value interface{}) bool {
-		exec.runningReaders.Delete(key)
-		return true
-	})
-
-	logutil.Debug(
-		"cdc.frontend.task.stop_all_readers_complete",
-		zap.String("task-id", exec.spec.TaskId),
-		zap.Int("reader-count", readerCount),
-	)
-}
-
-type removedReaderShutdown struct {
-	reader cdc.ChangeReader
-	done   chan struct{}
 }
 
 func (exec *CDCTaskExecutor) stopReadersMissingFromScan(accountTbls cdc.TblMap) {
@@ -1633,67 +1637,37 @@ func (exec *CDCTaskExecutor) stopReadersMissingFromScan(accountTbls cdc.TblMap) 
 			return true
 		}
 
-		exec.stopRemovedReader(tableKey, key, reader)
+		if exec.stopReader(key, reader) {
+			logutil.Info("cdc.frontend.task.stop_reader_removed_from_scan",
+				zap.String("task-id", exec.spec.TaskId),
+				zap.String("task-name", exec.spec.TaskName),
+				zap.String("table", tableKey))
+		}
 		return true
 	})
 }
 
-func (exec *CDCTaskExecutor) stopRemovedReader(tableKey string, mapKey interface{}, reader cdc.ChangeReader) {
-	shutdown := &removedReaderShutdown{
-		reader: reader,
-		done:   make(chan struct{}),
+// A scan removal, permanent failure and lifecycle drains can all observe the
+// same reader. Only its first observer owns Close/Wait, even across retries.
+func (exec *CDCTaskExecutor) stopReader(key any, reader cdc.ChangeReader) bool {
+	done := make(chan struct{})
+	if _, loaded := exec.readerShutdowns.LoadOrStore(reader, done); loaded {
+		return false
 	}
-
-	actual, loaded := exec.removedReaderShutdowns.LoadOrStore(tableKey, shutdown)
-	if loaded {
-		existing, ok := actual.(*removedReaderShutdown)
-		if ok && existing.reader == reader {
-			select {
-			case <-existing.done:
-				exec.removedReaderShutdowns.CompareAndDelete(tableKey, existing)
-			default:
-				return
-			}
-		} else {
-			exec.removedReaderShutdowns.CompareAndDelete(tableKey, actual)
-		}
-		_, loaded = exec.removedReaderShutdowns.LoadOrStore(tableKey, shutdown)
-		if loaded {
-			return
-		}
+	// A previous worker may have retired this entry since Range observed it.
+	if current, _ := exec.runningReaders.Load(key); current != reader {
+		close(done)
+		exec.readerShutdowns.Delete(reader)
+		return false
 	}
-
-	logutil.Info(
-		"cdc.frontend.task.stop_reader_removed_from_scan",
-		zap.String("task-id", exec.spec.TaskId),
-		zap.String("task-name", exec.spec.TaskName),
-		zap.String("table", tableKey),
-	)
-
 	go func() {
 		reader.Close()
 		reader.Wait()
-		exec.runningReaders.CompareAndDelete(mapKey, reader)
-		close(shutdown.done)
-		exec.removedReaderShutdowns.CompareAndDelete(tableKey, shutdown)
+		exec.runningReaders.CompareAndDelete(key, reader)
+		close(done)
+		exec.readerShutdowns.Delete(reader)
 	}()
-}
-
-func (exec *CDCTaskExecutor) removedReaderShutdownInProgress(tableKey string, reader cdc.ChangeReader) bool {
-	actual, ok := exec.removedReaderShutdowns.Load(tableKey)
-	if !ok {
-		return false
-	}
-	shutdown, ok := actual.(*removedReaderShutdown)
-	if !ok || shutdown.reader != reader {
-		return false
-	}
-	select {
-	case <-shutdown.done:
-		return false
-	default:
-		return true
-	}
+	return true
 }
 
 func (exec *CDCTaskExecutor) initAesKeyByInternalExecutor(ctx context.Context, accountId uint32) (err error) {
@@ -2112,10 +2086,7 @@ func updateCDCTaskState(
 	return nil
 }
 
-// clearAllTableErrors clears error messages for all tables in this task
-// This is called during Resume/Restart to allow retrying tables that had non-retryable errors
-// after user has fixed the underlying issues
-func (exec *CDCTaskExecutor) clearAllTableErrors(ctx context.Context) error {
+func (exec *CDCTaskExecutor) clearTableErrors(ctx context.Context, restart bool) error {
 	if exec.ie == nil {
 		return moerr.NewInternalErrorNoCtx("cannot clear CDC table errors: internal executor is not initialized")
 	}
@@ -2123,8 +2094,10 @@ func (exec *CDCTaskExecutor) clearAllTableErrors(ctx context.Context) error {
 	accountId := uint64(exec.spec.Accounts[0].GetId())
 	taskId := exec.spec.TaskId
 
-	// Use SQL builder to construct safe SQL
-	sql := cdc.CDCSQLBuilder.ClearTaskTableErrorsSQL(accountId, taskId)
+	clearSQL := cdc.CDCSQLBuilder.ClearResumableTableErrorsSQL
+	if restart {
+		clearSQL = cdc.CDCSQLBuilder.ClearTaskTableErrorsSQL
+	}
 
 	logutil.Info(
 		"cdc.frontend.task.clear_table_errors",
@@ -2132,11 +2105,12 @@ func (exec *CDCTaskExecutor) clearAllTableErrors(ctx context.Context) error {
 		zap.Uint64("account-id", accountId),
 	)
 
-	return exec.ie.Exec(
-		defines.AttachAccountId(ctx, catalog.System_Account),
-		sql,
-		ie.SessionOverrideOptions{},
-	)
+	err := exec.ie.Exec(defines.AttachAccountId(ctx, catalog.System_Account),
+		clearSQL(accountId, taskId), ie.SessionOverrideOptions{})
+	if err == nil && restart && exec.watermarkUpdater != nil {
+		exec.watermarkUpdater.ForgetTaskErrors(accountId, taskId)
+	}
+	return err
 }
 
 func (exec *CDCTaskExecutor) handleNewTables(allAccountTbls map[uint32]cdc.TblMap) error {
@@ -2214,7 +2188,7 @@ func (exec *CDCTaskExecutor) handleNewTablesForGeneration(
 				readerInfo := reader.GetTableInfo()
 				// wait the old reader to stop
 				if info.OnlyDiffinTblId(readerInfo) {
-					if exec.removedReaderShutdownInProgress(key, reader) {
+					if _, stopping := exec.readerShutdowns.Load(reader); stopping {
 						logutil.Info(
 							"cdc.frontend.task.skip_wait_removed_reader_shutdown",
 							zap.String("table", key),
@@ -2229,12 +2203,15 @@ func (exec *CDCTaskExecutor) handleNewTablesForGeneration(
 						zap.Uint64("old-table-id", readerInfo.SourceTblId),
 						zap.Uint64("new-table-id", info.SourceTblId),
 					)
-					waitChan := make(chan struct{})
-					go func() {
-						defer close(waitChan)
-						reader.Wait()
-					}()
-					<-waitChan
+					// A reader published after Pause's first Close pass must not
+					// make this callback block the second pass.
+					if !exec.isCurrentCallbackGeneration(callbackGeneration) {
+						return nil
+					}
+					reader.Wait()
+					if !exec.isCurrentCallbackGeneration(callbackGeneration) {
+						return nil
+					}
 				} else {
 					continue
 				}
@@ -2249,6 +2226,12 @@ func (exec *CDCTaskExecutor) handleNewTablesForGeneration(
 		if !exec.matchAnyPattern(key, newTableInfo) {
 			continue
 		}
+		watermarkKey := cdc.WatermarkKey{
+			AccountId: uint64(exec.spec.Accounts[0].GetId()),
+			TaskId:    exec.spec.TaskId,
+			DBName:    newTableInfo.SourceDbName,
+			TableName: newTableInfo.SourceTblName,
+		}
 		hasError, err := GetTableErrMsg(ctx, accountId, exec.ie, exec.spec.TaskId, newTableInfo)
 		if err != nil {
 			logutil.Error(
@@ -2261,7 +2244,7 @@ func (exec *CDCTaskExecutor) handleNewTablesForGeneration(
 			failedTables[key] = err
 			continue
 		}
-		if hasError {
+		if hasError || (exec.watermarkUpdater != nil && exec.watermarkUpdater.HasUnresolvedSnapshot(watermarkKey)) {
 			if !exec.isCurrentCallbackGeneration(callbackGeneration) {
 				return nil
 			}
@@ -2285,12 +2268,6 @@ func (exec *CDCTaskExecutor) handleNewTablesForGeneration(
 			)
 			// Persist error to database for this table
 			if exec.watermarkUpdater != nil {
-				watermarkKey := cdc.WatermarkKey{
-					AccountId: uint64(exec.spec.Accounts[0].GetId()),
-					TaskId:    exec.spec.TaskId,
-					DBName:    newTableInfo.SourceDbName,
-					TableName: newTableInfo.SourceTblName,
-				}
 				retryable, _ := cdc.ClassifyRetryableError(err)
 				errorCtx := &cdc.ErrorContext{
 					IsRetryable: retryable,
@@ -2379,15 +2356,13 @@ func (exec *CDCTaskExecutor) failTaskForPermanentTableError(ctx context.Context,
 		)
 	}
 
+	// Fence callbacks queued behind this one. Signal the readers but never
+	// join under callbackMu.RLock; Restart and Cancel join the same work.
+	exec.callbackGeneration.Add(1)
 	cdc.GetTableDetector(exec.cnUUID).UnRegister(exec.spec.TaskId)
 	exec.closeActiveRoutineCancel()
-	exec.stopAllReaders()
-	if exec.holdCh != nil {
-		select {
-		case exec.holdCh <- 1:
-		default:
-		}
-	}
+	exec.closeReaders()
+	exec.releaseStart(exec.activeStart())
 
 	if wasRunning {
 		v2.CdcTaskStateChangeCounter.WithLabelValues("running", "failed").Inc()
@@ -2637,12 +2612,14 @@ func (exec *CDCTaskExecutor) addExecPipelineForTable(
 	return
 }
 
-// Called under callbackMu by handleNewTablesForGeneration. Counting before
-// scheduling closes the gap before the reader registers in runningReaders.
+// Register under callbackMu before scheduling: Run may not have published
+// itself in runningReaders when a lifecycle operation fences the callback.
 func (exec *CDCTaskExecutor) startReader(ctx context.Context, routine *cdc.ActiveRoutine, reader cdc.ChangeReader) {
-	exec.readerRuns.Add(1)
+	done := make(chan struct{})
+	exec.readerRuns.Store(reader, done)
 	go func() {
-		defer exec.readerRuns.Done()
+		defer exec.readerRuns.Delete(reader)
+		defer close(done)
 		reader.Run(ctx, routine)
 	}()
 }

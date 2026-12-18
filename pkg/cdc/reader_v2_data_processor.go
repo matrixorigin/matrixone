@@ -181,20 +181,17 @@ func (dp *DataProcessor) processSnapshot(ctx context.Context, data *ChangeData) 
 	}
 
 	// Begin transaction if needed (unless initSnapshotSplitTxn is set)
-	tracker := dp.txnManager.GetTracker()
-	if tracker == nil || !tracker.hasBegin || tracker.IsCompleted() {
-		if !dp.initSnapshotSplitTxn {
-			if err := dp.txnManager.BeginTransaction(ctx, dp.fromTs, dp.toTs); err != nil {
-				logutil.Error(
-					"cdc.data_processor.begin_transaction_failed",
-					zap.String("task-id", dp.taskId),
-					zap.String("db", dp.dbName),
-					zap.String("table", dp.tableName),
-					zap.Error(err),
-				)
-				data.Clean(dp.mp)
-				return err
-			}
+	if !dp.initSnapshotSplitTxn && !dp.txnManager.GetTracker().isActive() {
+		if err := dp.txnManager.BeginTransaction(ctx, dp.fromTs, dp.toTs); err != nil {
+			logutil.Error(
+				"cdc.data_processor.begin_transaction_failed",
+				zap.String("task-id", dp.taskId),
+				zap.String("db", dp.dbName),
+				zap.String("table", dp.tableName),
+				zap.Error(err),
+			)
+			data.Clean(dp.mp)
+			return err
 		}
 	}
 
@@ -299,7 +296,7 @@ func (dp *DataProcessor) processTailDone(ctx context.Context, data *ChangeData) 
 
 	// Begin transaction if not already begun
 	tracker := dp.txnManager.GetTracker()
-	if tracker == nil || !tracker.hasBegin || tracker.IsCompleted() {
+	if !tracker.isActive() {
 		if err := dp.txnManager.BeginTransaction(ctx, dp.fromTs, dp.toTs); err != nil {
 			return err
 		}
@@ -378,7 +375,7 @@ func (dp *DataProcessor) processNoMoreData(ctx context.Context) error {
 
 	// Commit transaction if one is active
 	tracker := dp.txnManager.GetTracker()
-	if tracker != nil && tracker.hasBegin {
+	if tracker.isActive() {
 		tracker.UpdateToTs(dp.toTs)
 		logutil.Debug(
 			"cdc.data_processor.no_more_data_committing",

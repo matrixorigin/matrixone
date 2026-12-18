@@ -16,6 +16,7 @@ package taskservice
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"slices"
 	"sync"
@@ -152,6 +153,7 @@ type taskRunner struct {
 	doneC        chan runningTask
 
 	started atomic.Bool
+	stopMu  sync.Mutex
 
 	executors struct {
 		sync.RWMutex
@@ -301,15 +303,43 @@ func (r *taskRunner) startAsyncTaskWorker() error {
 }
 
 func (r *taskRunner) Stop() error {
+	// Concurrent callers must also wait for the final reader joins.
+	r.stopMu.Lock()
+	defer r.stopMu.Unlock()
 	if !r.started.CompareAndSwap(true, false) {
 		return nil
 	}
 
 	r.stopper.Stop()
+	err := r.joinDaemonRoutines()
 	close(r.waitTasksC)
 	close(r.parallelismC)
 	close(r.doneC)
-	return nil
+	return err
+}
+
+// Once the stopper has canceled and joined all Start generations and control
+// handlers, no new routine can attach. A paused CDC factory may have returned
+// long ago, and a rejected cleanup task can still be draining outside the
+// stopper. Join those routines without a control deadline or the registry lock.
+func (r *taskRunner) joinDaemonRoutines() error {
+	var err error
+	for _, dt := range r.snapshotDaemonTasks() {
+		waiter := taskDrainingRoutine(dt)
+		if waiter == nil {
+			continue
+		}
+		dt.joinOnce.Do(func() {
+			dt.joinErr = waiter.CancelAndWait(context.Background())
+		})
+		if dt.joinErr != nil {
+			r.logger.Error("failed to join daemon task on shutdown", zap.Uint64("task ID", dt.task.ID), zap.Error(dt.joinErr))
+			err = errors.Join(err, dt.joinErr)
+			continue
+		}
+		r.removeDaemonTask(dt)
+	}
+	return err
 }
 
 func (r *taskRunner) Parallelism() int {
