@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/stretchr/testify/require"
@@ -57,8 +58,98 @@ func TestDataCacheEvictAndReserveClampsCapacity(t *testing.T) {
 	require.False(t, d.EvictAndReserve(t.Context(), 1, 2), "honor the smaller capacity")
 	require.Equal(t, int64(1), d.Used())
 	d.Unreserve(1)
-	require.False(t, d.EvictAndReserve(t.Context(), 1, 0), "honor the smaller limit")
+	ctx, stats := perfcounter.WithScanReadStats(t.Context())
+	require.False(t, d.EvictAndReserve(ctx, 2, 2), "reject an oversized request before locking")
+	require.False(t, d.EvictAndReserve(ctx, 1, 0), "honor the smaller limit")
+	require.True(t, d.EvictAndReserve(ctx, 0, -1), "non-positive requests are no-ops")
+	require.Zero(t, stats.Load(perfcounter.EvictionLockCount))
 	require.Zero(t, d.Used())
+}
+
+func TestEvictAndReserveCapacityShrink(t *testing.T) {
+	t.Run("between precheck and lock acquisition", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		ctx, stats := perfcounter.WithScanReadStats(ctx)
+		var capacity atomic.Int64
+		capacity.Store(2)
+		sampled := make(chan struct{})
+		var firstSample atomic.Bool
+		d := NewDataCache(DataOptions{Capacity: func() int64 {
+			limit := capacity.Load()
+			if firstSample.CompareAndSwap(false, true) {
+				close(sampled)
+			}
+			return limit
+		}})
+
+		d.c.evictor.Lock()
+		result := make(chan bool, 1)
+		go func() { result <- d.EvictAndReserve(ctx, 2, 2) }()
+		select {
+		case <-sampled:
+			capacity.Store(1)
+		case <-ctx.Done():
+			d.c.evictor.Unlock()
+			t.Fatal("capacity precheck did not run")
+		}
+		d.c.evictor.Unlock()
+		select {
+		case reserved := <-result:
+			require.False(t, reserved)
+		case <-ctx.Done():
+			t.Fatal("reservation did not return")
+		}
+		require.Zero(t, d.Used())
+		require.Equal(t, int64(1), stats.Load(perfcounter.EvictionLockCount))
+		require.Zero(t, stats.Load(perfcounter.EvictionRetryCount))
+	})
+
+	const capacity, want = evictBatch + 3, evictBatch + 1
+	for _, tc := range []struct {
+		name       string
+		shrunk     int64
+		wantEvicts int
+		success    bool
+	}{
+		{name: "lower target on the next batch", shrunk: want + 1, wantEvicts: evictBatch + 2, success: true},
+		{name: "reject oversized request on the next batch", shrunk: want - 1, wantEvicts: evictBatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, stats := perfcounter.WithScanReadStats(t.Context())
+			limit := int64(capacity)
+			var misuse atomic.Int32
+			var removed int
+			c := newCache(capacity, func(o *Options[int, *value]) {
+				o.Capacity = func() int64 { return limit }
+				o.OnRemove = func(_ int, _ *value, _ int64, _ uint64, _ Reason) {
+					removed++
+					if removed == 1 {
+						limit = tc.shrunk
+					}
+				}
+			})
+			t.Cleanup(func() { c.EvictTo(context.Background(), 0) })
+			for i := range capacity {
+				v := newValue(i, &misuse)
+				inserted, _ := c.Set(i, v, 1)
+				v.Release()
+				require.True(t, inserted)
+			}
+
+			require.Equal(t, tc.success, c.EvictAndReserve(ctx, want, capacity))
+			require.Equal(t, tc.wantEvicts, removed)
+			require.Equal(t, int64(2), stats.Load(perfcounter.EvictionLockCount))
+			require.Zero(t, stats.Load(perfcounter.EvictionRetryCount))
+			if tc.success {
+				require.Equal(t, tc.shrunk, c.Used())
+				c.Unreserve(want)
+			}
+			require.Equal(t, int64(capacity-tc.wantEvicts), c.Used())
+			require.Zero(t, c.EvictTo(ctx, 0), "only the remaining residents were charged")
+			require.Zero(t, misuse.Load())
+		})
+	}
 }
 
 func TestEvictAndReserveUnreachable(t *testing.T) {
@@ -179,7 +270,7 @@ func TestEvictAndReserveBatches(t *testing.T) {
 			require.Equal(t, tc.success, c.EvictAndReserve(ctx, capacity-1, capacity))
 			require.Equal(t, tc.wantEvicts, notified)
 			require.Equal(t, tc.wantLocks, stats.Load(perfcounter.EvictionLockCount))
-			require.Equal(t, max(tc.wantLocks-1, 0), stats.Load(perfcounter.EvictionRetryCount))
+			require.Zero(t, stats.Load(perfcounter.EvictionRetryCount))
 			for i, v := range values {
 				require.Equal(t, i < tc.wantEvicts, v.freed.Load(), "value %d", i)
 			}

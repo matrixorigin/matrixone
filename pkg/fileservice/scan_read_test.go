@@ -30,20 +30,37 @@ func TestScanReadEvictionRetry(t *testing.T) {
 	// A one-byte resident takes one FIFO slot. Reserving the whole cache
 	// requires 65 slots, crossing the 64-removal batch boundary.
 	const capacity = 65
-	cache := NewMemCache(fscache.ConstCapacity(capacity), nil, nil, "")
-	defer cache.Close(ctx)
-	for i := range capacity {
+	var cache *MemCache
+	insert := func(offset int64) {
 		data := NewBytes([]byte{1})
-		ok, err := cache.cache.Set(ctx, fscache.CacheKey{Path: "resident", Offset: int64(i), Sz: 1}, data, fscache.ReadVersion{})
+		ok, err := cache.cache.Set(ctx, fscache.CacheKey{Path: "resident", Offset: offset, Sz: 1}, data, fscache.ReadVersion{})
 		data.Release()
 		require.NoError(t, err)
 		require.True(t, ok)
+	}
+	stoleRoom := false
+	cache = NewMemCache(fscache.ConstCapacity(capacity), &CacheCallbacks{PostEvict: []CacheCallbackFunc{
+		func(key fscache.CacheKey, _ fscache.Data) {
+			if key.Offset == 0 {
+				// The first batch freed only 64 bytes, so the caller has
+				// no reservation yet. A new resident consumes one byte.
+				require.Equal(t, int64(1), cache.cache.Used())
+				insert(capacity)
+				require.Equal(t, int64(2), cache.cache.Used())
+				stoleRoom = true
+			}
+		},
+	}}, nil, "")
+	defer cache.Close(ctx)
+	for i := range capacity {
+		insert(int64(i))
 	}
 	require.Equal(t, int64(capacity), cache.cache.Used())
 
 	r := cache.reserveCacheData(ctx, capacity)
 	require.NotNil(t, r)
 	defer r.release()
+	require.True(t, stoleRoom)
 	require.Equal(t, int64(capacity), cache.cache.Used())
 	require.Equal(t, int64(capacity), cache.reservedBytes.Load())
 	r.release()
