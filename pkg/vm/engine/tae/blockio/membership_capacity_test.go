@@ -288,8 +288,14 @@ func TestMembershipScratchDoesNotStarveOutput(t *testing.T) {
 				if tc.tombstone {
 					ds.deleted = []uint64{6}
 				}
+				early := []int{0}
+				if tc.exact {
+					// The exact loader takes only a schedule that loads
+					// every column up front, as the table scan sends it.
+					early = []int{0, 1}
+				}
 				_, err = BlockDataReadWithFilter(ctx, &info, ds, []uint16{0, 1}, typs, -1,
-					timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "membership-output-capacity", output, cache, mp, fs, []int{0}, request)
+					timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "membership-output-capacity", output, cache, mp, fs, early, request)
 				require.Equal(t, 1, ds.lookups, "ordinary visibility must be reused by membership admission")
 				if tc.sourceError {
 					require.ErrorIs(t, err, context.Canceled)
