@@ -167,12 +167,14 @@ func TestCDCTransactionAbortReplaysAllRowsOnMO(t *testing.T) {
 	})
 }
 
+// The CDC detector and watermark updater keep the first CN's executors for
+// the lifetime of the process. Both CDC task tests must keep that CN alive.
+var cdcClusterState SharedTestCluster
+
 func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 	// The hotfix shared fixture replaces the CN ParameterUnit. Start a cluster
 	// that keeps the CN's own task service and wait for its publication.
-	var fixture SharedTestCluster
-	t.Cleanup(func() { require.NoError(t, fixture.Close()) })
-	fixture.Run(t, startBasicCluster, func(cluster Cluster) {
+	cdcClusterState.Run(t, startBasicCluster, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		rt := mruntime.ServiceRuntime(cn.ServiceID())
@@ -397,9 +399,7 @@ func startCDCBeginFaultProxy(t *testing.T, ctx context.Context, targetPort int, 
 // when PAUSE suppresses publication of the corresponding checkpoint.
 func TestCDCReplayPendingWatermark(t *testing.T) {
 	// Use the CN's own task service so the pause gate controls the real CDC task.
-	var fixture SharedTestCluster
-	t.Cleanup(func() { require.NoError(t, fixture.Close()) })
-	fixture.Run(t, startBasicCluster, func(cluster Cluster) {
+	cdcClusterState.Run(t, startBasicCluster, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		rt := mruntime.ServiceRuntime(cn.ServiceID())

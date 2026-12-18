@@ -829,6 +829,10 @@ func TestSQLFileAccessPeerPersistence(t *testing.T) {
 
 func TestMain(m *testing.M) {
 	code := m.Run()
+	if err := cdcClusterState.Close(); err != nil {
+		fmt.Fprintln(os.Stderr, "close embedded CDC fixture:", err)
+		code = 1
+	}
 	if err := basicClusterState.Close(); err != nil {
 		fmt.Fprintln(os.Stderr, "close embedded SQL fixture:", err)
 		code = 1
