@@ -231,9 +231,16 @@ func Test_service_handleISCPDrainConsumerRuntimeStopsDuringWait(t *testing.T) {
 				AccountID: 1, TableID: 42, JobName: "index_idx1", JobID: 7,
 			},
 		}, resp, nil))
+		require.True(t, resp.ISCPDrainConsumerResponse.Success)
+		require.GreaterOrEqual(t, lookups, 2)
+
+		_, present := iscp.GetExecutorRuntime(runnerCN)
+		require.False(t, present, "the stopped executor must be absent at acknowledgement")
+		replacement := &iscp.ISCPTaskExecutor{}
+		iscp.RegisterExecutorRuntime(runnerCN, replacement)
+		defer iscp.UnregisterExecutorRuntime(runnerCN, replacement)
+		require.True(t, replacement.IsJobFenced(key), "the replacement executor must inherit the drain fence")
 	})
-	require.True(t, resp.ISCPDrainConsumerResponse.Success)
-	require.GreaterOrEqual(t, lookups, 2)
 }
 
 func Test_service_handleISCPDrainConsumerWaitsForActiveConsumer(t *testing.T) {
