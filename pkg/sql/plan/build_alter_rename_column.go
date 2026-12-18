@@ -45,6 +45,12 @@ func RenameColumn(
 		)
 	}
 
+	if oldCol.OriginName != spec.NewColumnName.ColNameOrigin() {
+		if err := checkColumnWithCheckDependency(ctx.GetContext(), alterPlan.TableDef, oldCol); err != nil {
+			return err
+		}
+	}
+
 	if err := addRenameContextToAlterCtx(
 		ctx.GetContext(),
 		alterCtx,
@@ -65,6 +71,29 @@ func RenameColumn(
 		return err
 	}
 
+	return nil
+}
+
+// CHECK predicates retain their original SQL for reconstruction. Reject a
+// dependency rename before that SQL can refer to a different column.
+func checkColumnWithCheckDependency(ctx context.Context, source *TableDef, col *ColDef) error {
+	if col.ColId == UnKnownColId {
+		return nil
+	}
+	for _, check := range source.Checks {
+		err := visitPlanExprTree(check.Check, func(expr *Expr) error {
+			ref := expr.GetCol()
+			if ref != nil && ref.RelPos == 0 && ref.ColPos >= 0 && int(ref.ColPos) < len(source.Cols) &&
+				source.Cols[ref.ColPos].ColId == col.ColId {
+				return moerr.NewInvalidInputf(ctx, "Cannot rename column '%s': CHECK constraint '%s' depends on it",
+					col.GetOriginCaseName(), check.Name)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

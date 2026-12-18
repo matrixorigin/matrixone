@@ -954,12 +954,14 @@ func initExecuteStmtParamWithResolverInSession(
 	fkSensitive := shouldRebuildPreparePlan(false, preparePlan.Plan)
 	modeMismatch := prepareStmt.NativeMode != currentNativeMode ||
 		prepareStmt.NoUnsignedSubtraction != currentNoUnsignedSubtraction
+	currentTimeZone := executionSes.GetTimeZone()
+	timeZoneChanged := prepareStmt.timeZone != nil && prepareStmt.timeZone != currentTimeZone
 	protocolVersion := currentProtocolVersion(cwft.proc)
 	protocolMismatch := prepareStmt.protocolVersion != 0 &&
 		prepareStmt.protocolVersion != protocolVersion
 	variableTypes, variableTypesChanged := preparedVariableTypes(executionSes, prepareStmt.userVariableTypes)
 	needRebuild := mustRebindPublishedView || prepareStmt.needsRebuild || preparePlanNeedsRebuild(change, modeMismatch, protocolMismatch) || fkSensitive ||
-		prepareStmt.optimizerHints != currentOptimizerHints || variableTypesChanged
+		prepareStmt.optimizerHints != currentOptimizerHints || variableTypesChanged || timeZoneChanged
 
 	// QUERY publications already rebind on every execute. Bound arguments
 	// allow the planner to prove a parameter conversion independently of rows.
@@ -971,8 +973,8 @@ func initExecuteStmtParamWithResolverInSession(
 		}
 	}
 
-	// Rebuild the plan when catalog schema, session temporary-table name
-	// resolution, FK-check state, protocol, or compatibility mode changed.
+	// Rebuild the plan when its dependencies change. Folds and index probes
+	// may contain TIMESTAMP values interpreted in the prepare-time zone.
 	if needRebuild {
 		var manifestChanged bool
 		planningStmt := *prepareStmt
@@ -1034,6 +1036,7 @@ func initExecuteStmtParamWithResolverInSession(
 		}
 		prepareStmt.NativeMode = currentNativeMode
 		prepareStmt.NoUnsignedSubtraction = currentNoUnsignedSubtraction
+		prepareStmt.timeZone = currentTimeZone
 		prepareStmt.Ts = prepareTs
 		prepareStmt.tempTableVersion = currentTempTableVersion
 		prepareStmt.ddlVersion = currentDDLVersion

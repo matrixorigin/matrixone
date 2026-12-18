@@ -66,6 +66,7 @@ func buildInsert(stmt *tree.Insert, ctx CompilerContext, isPrepareStmt bool) (p 
 	}
 	tableDef := tblInfo.tableDefs[0]
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, isPrepareStmt, false)
+	repartitionUnchanged := builder.isUnchangedRepartitionInsert(stmt, tableDef)
 	if stmt.IsRestore {
 		builder.isRestore = true
 		if stmt.IsRestoreByTs {
@@ -148,7 +149,8 @@ func buildInsert(stmt *tree.Insert, ctx CompilerContext, isPrepareStmt bool) (p 
 		}
 		query.StmtType = plan.Query_INSERT
 	} else {
-		err = buildInsertPlans(ctx, builder, bindCtx, stmt, objRef, tableDef, rewriteInfo.rootId, ifExistAutoPkCol, insertWithoutUniqueKeyMap, ifInsertFromUniqueColMap)
+		err = buildInsertPlans(ctx, builder, bindCtx, stmt, objRef, tableDef, rewriteInfo.rootId, ifExistAutoPkCol,
+			insertWithoutUniqueKeyMap, ifInsertFromUniqueColMap, repartitionUnchanged)
 		if err != nil {
 			return nil, err
 		}
