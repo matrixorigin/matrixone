@@ -39,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	sqlmongodb "github.com/matrixorigin/matrixone/pkg/sql/mongodb"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -820,6 +821,100 @@ func restoreTestExecutedSQLContains(bh *backgroundExecTest, needle string) bool 
 		}
 	}
 	return false
+}
+
+type restoreGeneratedMetadataContext struct {
+	*plan.MockCompilerContext
+	def *plan.TableDef
+}
+
+func (c *restoreGeneratedMetadataContext) Resolve(db, table string, _ *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
+	if db == c.def.DbName && table == c.def.Name {
+		return &plan.ObjectRef{}, c.def, nil
+	}
+	return nil, nil, nil
+}
+
+type restoreGeneratedMetadataExec struct {
+	*backgroundExecTest
+	t        *testing.T
+	compiler *restoreGeneratedMetadataContext
+}
+
+func (b *restoreGeneratedMetadataExec) Exec(ctx context.Context, sql string) error {
+	stmt, err := mysql.ParseOne(ctx, sql, 0)
+	require.NoError(b.t, err)
+	defer stmt.Free()
+	b.compiler.SetContext(ctx)
+	built, err := plan.BuildPlan(b.compiler, stmt, false)
+	if err != nil {
+		return err
+	}
+	query := built.GetQuery()
+	if query == nil {
+		query = built.GetDdl().GetQuery()
+	}
+	require.NotNil(b.t, query)
+	last := query.Nodes[query.Steps[len(query.Steps)-1]]
+	ddl := last.ProjectList[1].GetLit().GetSval()
+	rows := &MysqlResultSet{}
+	for _, name := range []string{"Table", "Create Table"} {
+		col := &MysqlColumn{}
+		col.SetName(name)
+		col.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+		rows.AddColumn(col)
+	}
+	rows.AddRow([]interface{}{b.compiler.def.Name, ddl})
+	b.sql2result[sql] = rows
+	return b.backgroundExecTest.Exec(ctx, sql)
+}
+
+func (b *restoreGeneratedMetadataExec) ExecRestore(ctx context.Context, sql string, _, _ uint32) error {
+	return b.Exec(ctx, sql)
+}
+
+func TestRestoreGeneratedMetadataKeepsQuotedNames(t *testing.T) {
+	for _, attribute := range []string{"a b", "a`b", "MiXeD"} {
+		t.Run(attribute, func(t *testing.T) {
+			const db, table = "SourceDB", "Order` Detail"
+			compiler := &restoreGeneratedMetadataContext{MockCompilerContext: plan.NewMockCompilerContext(false)}
+			compiler.DatabaseExistsFunc = func(name string, _ *plan.Snapshot) bool { return name == db }
+			ctx := defines.AttachAccountId(t.Context(), 0)
+			compiler.SetContext(ctx)
+			input := fmt.Sprintf("CREATE TABLE %s (%s INT PRIMARY KEY, g INT AS (%s+1) STORED)",
+				quoteIdentifierForSQL(table), quoteIdentifierForSQL(attribute), quoteIdentifierForSQL(attribute))
+			stmt, err := mysql.ParseOne(ctx, input, 0)
+			require.NoError(t, err)
+			defer stmt.Free()
+			built, err := plan.BuildPlan(compiler.MockCompilerContext, stmt, false)
+			require.NoError(t, err)
+			compiler.def = built.GetDdl().GetCreateTable().GetTableDef()
+			compiler.def.Name, compiler.def.DbName = table, db
+			// Simulate the display spelling persisted by the released binder.
+			compiler.def.Cols[1].GeneratedCol.OriginString = attribute + " + 1"
+			bh := &restoreGeneratedMetadataExec{backgroundExecTest: &backgroundExecTest{}, t: t, compiler: compiler}
+			bh.init()
+			const ts = 123
+			for _, tc := range []struct {
+				name string
+				read func() (string, error)
+			}{
+				{"snapshot", func() (string, error) {
+					return getCreateTableSql(ctx, bh, &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: ts}}, db, table)
+				}},
+				{"PITR", func() (string, error) { return getCreateTableSqlWithTs(ctx, bh, ts, db, table) }},
+				{"timestamp", func() (string, error) { return getCreateTableSqlFromTS(ctx, bh, db, table, ts, 0, 0) }},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					ddl, err := tc.read()
+					require.NoError(t, err)
+					require.Contains(t, ddl, quoteIdentifierForSQL(table))
+					require.Contains(t, ddl, quoteIdentifierForSQL(attribute))
+					require.Contains(t, ddl, "GENERATED ALWAYS AS (NULL)")
+				})
+			}
+		})
+	}
 }
 
 func TestRestoreSQLQuotesEmbeddedBackticks(t *testing.T) {

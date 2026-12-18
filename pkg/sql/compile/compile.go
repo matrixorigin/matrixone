@@ -381,6 +381,10 @@ func (c *Compile) clear() {
 	c.ignorePublish = false
 	c.alterCopyLineageReplacement = false
 	c.adjustTableExtraFunc = nil
+	c.lowerCaseTableNames = nil
+	c.generatedDecimalReconcile = nil
+	c.generatedDecimalRepairGuard = nil
+	c.alterCopyReplanner = nil
 	c.disableDropAutoIncrement = false
 	c.keepAutoIncrement = 0
 	c.replacementTable = defines.TableIdentity{}
@@ -7909,6 +7913,10 @@ func (c *Compile) SetResourceAttemptOwnerEligible() {
 	c.resourceAttemptOwnerEligible = true
 }
 
+func (c *Compile) SetAlterCopyReplanner(replan func(*Compile, map[string]bool) (*plan.Plan, error)) {
+	c.alterCopyReplanner = replan
+}
+
 func (c *Compile) SetBuildPlanFunc(buildPlanFunc func(ctx context.Context) (*plan2.Plan, error)) {
 	c.buildPlanFunc = buildPlanFunc
 }
@@ -7999,6 +8007,9 @@ func (c *Compile) getHaveDDL() bool {
 }
 
 func (c *Compile) getLower() int64 {
+	if c.lowerCaseTableNames != nil {
+		return *c.lowerCaseTableNames
+	}
 	// default 1
 	var lower int64 = 1
 	if resolveVariableFunc := c.proc.GetResolveVariableFunc(); resolveVariableFunc != nil {

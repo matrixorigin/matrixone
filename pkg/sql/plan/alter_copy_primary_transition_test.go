@@ -69,9 +69,11 @@ func TestAlterCopyChangeTracksGeneratedDependencies(t *testing.T) {
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
 			mock := NewMockOptimizer(false)
-			setMockGeneratedColumn(t, mock, "dept", "dname", "loc")
 			table := mock.ctxt.tables["dept"]
-			FindColumn(table.Cols, "dname").GeneratedCol.OriginString = "loc"
+			col := FindColumn(table.Cols, "dname")
+			generated, err := bindGeneratedColumnOrigin(t.Context(), "loc", col, table.Cols, true)
+			require.NoError(t, err)
+			col.GeneratedCol = generated
 			table.Indexes = []*plan.IndexDef{
 				{IndexName: "gen_idx", IndexTableName: "gen_hidden", Parts: []string{"dname"}},
 				{IndexName: "other_idx", IndexTableName: "other_hidden", Parts: []string{"deptno"}},

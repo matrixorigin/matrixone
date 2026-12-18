@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -308,11 +309,12 @@ func replayScopedQueryPublications(ctx context.Context, bh BackgroundExec, targe
 }
 
 type tableQueryPublicationRestore struct {
-	target        queryPublicationRestoreTarget
-	publications  []tableQueryPublicationRestoreCandidate
-	sourceVersion *uint32
-	cloneProof    defines.QueryPublicationRestoreClone
-	dropped       bool
+	target          queryPublicationRestoreTarget
+	publications    []tableQueryPublicationRestoreCandidate
+	sourceVersion   *uint32
+	cloneProof      defines.QueryPublicationRestoreClone
+	repairedTableID atomic.Uint64
+	dropped         bool
 }
 
 type tableQueryPublicationRestoreCandidate struct {
@@ -473,6 +475,7 @@ func prepareTableQueryPublicationRestore(
 			OriginTableID:          historicalIdentity.origin.PhysicalID,
 			OriginVersion:          historicalIdentity.origin.SchemaVersion,
 			RestoreSourceLogicalID: restoreSourceLogicalID,
+			RepairedTableID:        &pending.repairedTableID,
 		}
 		pending.publications = append(pending.publications, tableQueryPublicationRestoreCandidate{pub, definition, index})
 	}
@@ -852,8 +855,10 @@ func rebindTableQueryPublicationsAfterRestore(ctx context.Context, bh Background
 			return err
 		}
 		definition := remapRestoredTableQueryPublication(candidate.definition, bound, candidate.sourceIndex, recreated)
-		if definition == nil || restoredIdentity.restoreSourceLogicalID != proof.RestoreSourceLogicalID || (proof.OriginTableID != 0 &&
-			(restoredIdentity.origin.PhysicalID != proof.OriginTableID || restoredIdentity.origin.SchemaVersion != proof.OriginVersion)) {
+		originMatches := proof.OriginTableID == 0 ||
+			(restoredIdentity.origin.PhysicalID == proof.OriginTableID && restoredIdentity.origin.SchemaVersion == proof.OriginVersion)
+		if definition == nil || restoredIdentity.restoreSourceLogicalID != proof.RestoreSourceLogicalID ||
+			(!originMatches && pending.repairedTableID.Load() != recreated) {
 			return defines.NewQueryPublicationRestoreGenerationError(ctx)
 		}
 		raw, err := pubsub.EncodeQueryPublication(definition)

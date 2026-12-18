@@ -357,45 +357,48 @@ func (x Decimal256) Right(n int) (y Decimal256) {
 }
 
 func (x Decimal64) Scale(n int32) (Decimal64, error) {
-	signx := x.Sign()
-	x1 := x
-	if signx {
-		x1 = x1.Minus()
+	if n == 0 || x == 0 {
+		return x, nil
 	}
-	err := error(nil)
-	m := int32(0)
-	for n-m > 19 || n-m < -19 {
-		if n > 0 {
-			m += 19
-			x1, err = x1.Mul64(Decimal64(Pow10[19]))
-		} else {
-			m -= 19
-			x1, err = x1.Div64(Decimal64(Pow10[19]))
+	negative := x.Sign()
+	magnitude := x
+	limit := Decimal64(math.MaxInt64)
+	if negative {
+		magnitude = x.Minus()
+		limit++ // The magnitude of MinInt64 is representable with a negative sign.
+	}
+
+	scaled, overflow := magnitude.scaleMagnitude(n)
+	if overflow || scaled > limit {
+		if n >= int32(len(Pow10)) {
+			return x, moerr.NewInvalidInputNoCtxf("Decimal64 scale overflow: %s * 10^%d", x.Format(0), n)
 		}
-		if err != nil {
-			err = moerr.NewInvalidInputNoCtxf("Decimal64 scale overflow: %s", x.Format(n))
-			return x, err
+		return x, moerr.NewInvalidInputNoCtxf("Decimal64 scale overflow: %s", x.Format(n))
+	}
+	if negative {
+		scaled = scaled.Minus()
+	}
+	return scaled, nil
+}
+
+// scaleMagnitude scales an unsigned coefficient and reports uint64 overflow.
+// Division and modulo can use the full magnitude before reducing it.
+func (x Decimal64) scaleMagnitude(n int32) (Decimal64, bool) {
+	if n > 0 {
+		if n >= int32(len(Pow10)) {
+			return 0, x != 0
 		}
+		hi, lo := bits.Mul64(uint64(x), Pow10[n])
+		return Decimal64(lo), hi != 0
 	}
-	if n == m {
-		if signx {
-			x1 = x1.Minus()
-		}
-		return x1, nil
+	for n < -19 && x != 0 {
+		x, _ = x.Div64(Decimal64(Pow10[19]))
+		n += 19
 	}
-	if n-m > 0 {
-		x1, err = x1.Mul64(Decimal64(Pow10[n-m]))
-	} else {
-		x1, err = x1.Div64(Decimal64(Pow10[m-n]))
+	if n < 0 && x != 0 {
+		x, _ = x.Div64(Decimal64(Pow10[-n]))
 	}
-	if err != nil {
-		err = moerr.NewInvalidInputNoCtxf("Decimal64 scale overflow: %s", x.Format(n))
-		return x, err
-	}
-	if signx {
-		x1 = x1.Minus()
-	}
-	return x1, err
+	return x, false
 }
 
 func (x *Decimal128) ScaleInplace(n int32) error {
@@ -798,6 +801,8 @@ func (x Decimal256) Mod(y Decimal256, scale1, scale2 int32) (z Decimal256, scale
 	return
 }
 
+// Mul64 multiplies unsigned magnitudes. Callers that produce signed decimals
+// must enforce the signed coefficient bounds before returning a value.
 func (x Decimal64) Mul64(y Decimal64) (Decimal64, error) {
 	err := error(nil)
 	if x == 0 || y == 0 {
@@ -1402,8 +1407,9 @@ func (x Decimal64) Div(y Decimal64, scale1, scale2 int32) (z Decimal64, scale in
 	if signy {
 		y1 = y1.Minus()
 	}
-	z, err = x1.Scale(scale - scale1 + scale2)
-	if err != nil {
+	var overflow bool
+	z, overflow = x1.scaleMagnitude(scale - scale1 + scale2)
+	if overflow {
 		x2 := Decimal128{uint64(x1), 0}
 		y2 := Decimal128{uint64(y1), 0}
 		x2, err = x2.Scale(scale - scale1 + scale2)
@@ -1481,14 +1487,22 @@ func (x Decimal64) Mod(y Decimal64, scale1, scale2 int32) (z Decimal64, scale in
 	if signy {
 		y1 = y1.Minus()
 	}
+	var overflow bool
+	var scaled Decimal64
 	if scale1 > scale2 {
 		scale = scale1
-		y1, err = y1.Scale(scale - scale2)
+		scaled, overflow = y1.scaleMagnitude(scale - scale2)
+		if !overflow {
+			y1 = scaled
+		}
 	} else {
 		scale = scale2
-		x1, err = x1.Scale(scale - scale1)
+		scaled, overflow = x1.scaleMagnitude(scale - scale1)
+		if !overflow {
+			x1 = scaled
+		}
 	}
-	if err != nil {
+	if overflow {
 		x2 := Decimal128{uint64(x1), 0}
 		y2 := Decimal128{uint64(y1), 0}
 		if scale1 > scale2 {
@@ -1811,14 +1825,11 @@ func Parse64(x string) (y Decimal64, scale int32, err error) {
 					xx = uint64(x[i]-'A') + 10
 				}
 				flag = true
-				z, err = y.Mul64(Decimal64(16))
-				if err == nil {
-					y, err = z.Add64(Decimal64(xx))
-				}
-				if err != nil {
+				if y > math.MaxInt64/16 {
 					err = moerr.NewInvalidInputNoCtxf("%s beyond the range, can't be converted to Decimal64.", x)
 					return
 				}
+				y = y*16 + Decimal64(xx)
 			} else {
 				err = moerr.NewInvalidInputNoCtxf("%s is illegal string, can't be converted to Decimal64.", x)
 				return
@@ -1920,17 +1931,15 @@ func ParseDecimal64(x string, width, scale int32) (y Decimal64, err error) {
 		err = moerr.NewInvalidInputNoCtxf("%s beyond the range, can't be converted to Decimal64(%d,%d).", x, width, scale)
 		return
 	}
-	if n > scale {
-		y, _ = y.Scale(scale - n)
-	} else {
-		y, err = y.Scale(scale - n)
-		if err != nil {
-			err = moerr.NewInvalidInputNoCtxf("%s beyond the range, can't be converted to Decimal64(%d,%d).", x, width, scale)
-			return
-		}
+	y, err = y.Scale(scale - n)
+	if err != nil {
+		err = moerr.NewInvalidInputNoCtxf("%s beyond the range, can't be converted to Decimal64(%d,%d).", x, width, scale)
+		return
 	}
 	if y.Sign() {
-		if y.Less(Decimal64(Pow10[width]).Minus()) {
+		// DECIMAL(p,s) is bounded by -10^p < value < 10^p. The
+		// negative endpoint itself is out of range, just like +10^p.
+		if !Decimal64(Pow10[width]).Minus().Less(y) {
 			err = moerr.NewInvalidInputNoCtxf("%s beyond the range, can't be converted to Decimal64(%d,%d).", x, width, scale)
 			return
 		}
@@ -1943,24 +1952,11 @@ func ParseDecimal64(x string, width, scale int32) (y Decimal64, err error) {
 	return
 }
 
-func ParseDecimal64FromByte(x string, width, scale int32) (y Decimal64, err error) {
-	if x == "" {
-		return 0, moerr.NewInvalidInputNoCtx("can't cast empty string to Decimal64")
-	}
-	y = 0
-	err = nil
-	n := len(x)
-	for i := 0; i < n; i++ {
-		y, err = y.Mul64(256)
-		if err != nil {
-			return
-		}
-		y, err = y.Add64(Decimal64(x[i]))
-		if err != nil {
-			return
-		}
-	}
-	return
+// ParseDecimal64FromByte decodes a raw unsigned coefficient. SQL numeric
+// conversion applies its declared precision and scale separately.
+func ParseDecimal64FromByte(x string, _, _ int32) (Decimal64, error) {
+	value, err := decodeDecimalCoefficient(x, 8)
+	return Decimal64(value.B0_63), err
 }
 
 func Parse128(x string) (y Decimal128, scale int32, err error) {
@@ -2273,7 +2269,7 @@ func ParseDecimal128(x string, width, scale int32) (y Decimal128, err error) {
 		z, _ = Decimal128{Pow10[19], 0}.Mul128(Decimal128{Pow10[width-19], 0})
 	}
 	if y.Sign() {
-		if y.Less(z.Minus()) {
+		if !z.Minus().Less(y) {
 			err = moerr.NewInvalidInputNoCtxf("%s beyond the range, can't be converted to Decimal128(%d,%d).", x, width, scale)
 			return
 		}
@@ -2334,7 +2330,7 @@ func ParseDecimal256(x string, width, scale int32) (y Decimal256, err error) {
 		return
 	}
 	if y.Sign() {
-		if y.Less(z.Minus()) {
+		if !z.Minus().Less(y) {
 			err = moerr.NewInvalidInputNoCtxf("%s beyond the range, can't be converted to Decimal256(%d,%d).", x, width, scale)
 			return
 		}
@@ -2345,43 +2341,33 @@ func ParseDecimal256(x string, width, scale int32) (y Decimal256, err error) {
 	return
 }
 
-func ParseDecimal128FromByte(x string, width, scale int32) (y Decimal128, err error) {
-	if x == "" {
-		return Decimal128{0, 0}, moerr.NewInvalidInputNoCtx("can't cast empty string to Decimal128")
-	}
-	y = Decimal128{0, 0}
-	err = nil
-	n := len(x)
-	for i := 0; i < n; i++ {
-		y, err = y.Mul128(Decimal128{256, 0})
-		if err != nil {
-			return
-		}
-		y, err = y.Add128(Decimal128{uint64(x[i]), 0})
-		if err != nil {
-			return
-		}
-	}
-	return
+// ParseDecimal128FromByte decodes a raw unsigned coefficient.
+func ParseDecimal128FromByte(x string, _, _ int32) (Decimal128, error) {
+	value, err := decodeDecimalCoefficient(x, 16)
+	return Decimal128{value.B0_63, value.B64_127}, err
 }
 
-func ParseDecimal256FromByte(x string, width, scale int32) (y Decimal256, err error) {
+// ParseDecimal256FromByte decodes a raw unsigned coefficient.
+func ParseDecimal256FromByte(x string, _, _ int32) (Decimal256, error) {
+	return decodeDecimalCoefficient(x, 32)
+}
+
+func decodeDecimalCoefficient(x string, size int) (Decimal256, error) {
 	if x == "" {
-		return Decimal256{}, moerr.NewInvalidInputNoCtx("can't cast empty string to Decimal256")
+		return Decimal256{}, moerr.NewInvalidInputNoCtx("can't cast empty binary value to DECIMAL")
 	}
-	y = Decimal256{}
-	n := len(x)
-	for i := 0; i < n; i++ {
-		y, err = y.Mul256(Decimal256{256, 0, 0, 0})
-		if err != nil {
-			return
-		}
-		y, err = y.Add256(Decimal256{uint64(x[i]), 0, 0, 0})
-		if err != nil {
-			return
-		}
+	for len(x) > 0 && x[0] == 0 {
+		x = x[1:]
 	}
-	return
+	if len(x) > size || (len(x) == size && x[0] >= 0x80) {
+		return Decimal256{}, moerr.NewInvalidInputNoCtx("binary value beyond the range of the DECIMAL carrier")
+	}
+	var value Decimal256
+	for i := range len(x) {
+		value = value.Left(8)
+		value.B0_63 |= uint64(x[i])
+	}
+	return value, nil
 }
 
 func (x Decimal64) Format(scale int32) string {
