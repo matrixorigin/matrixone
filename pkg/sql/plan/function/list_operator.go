@@ -106,6 +106,23 @@ func equalityTypeCheck(_ []overload, inputs []types.Type) checkResult {
 }
 
 func nullSafeEqualityTypeCheck(_ []overload, inputs []types.Type) checkResult {
+	// UPDATE compares the stored WKB, so both operands must use the same
+	// coordinate width. Ordinary spatial comparisons have separate semantics.
+	if len(inputs) == 2 {
+		g, other := inputs[0], inputs[1]
+		if g.Oid == types.T_any {
+			g, other = other, g
+		}
+		if g.Oid == types.T_geometry || g.Oid == types.T_geometry32 {
+			if other.Oid == types.T_any {
+				// Give a literal NULL its peer's WKB width and SRID metadata.
+				return newCheckResultWithCast(0, []types.Type{g, g})
+			}
+			if other.Oid == g.Oid {
+				return newCheckResultWithSuccess(0)
+			}
+		}
+	}
 	return comparisonEqualityTypeCheck(inputs, enumNumericComparisonCastRule)
 }
 
@@ -2959,7 +2976,7 @@ var supportedOperators = []FuncNew{
 					return parameters[1]
 				},
 				newOp: func() executeLogicOfOverload {
-					return NewExplicitCast
+					return newLegacyExplicitCast
 				},
 			},
 			// IDs 2 and 3 are comparison and set-operation casts on main.
@@ -2973,6 +2990,11 @@ var supportedOperators = []FuncNew{
 				overloadId: int(ExactDecimalCastOverload),
 				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
 				newOp:      func() executeLogicOfOverload { return exactDecimal256To128 },
+			},
+			DiagnosticExplicitCastOverload: {
+				overloadId: int(DiagnosticExplicitCastOverload),
+				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
+				newOp:      func() executeLogicOfOverload { return NewExplicitCast },
 			},
 		},
 	},

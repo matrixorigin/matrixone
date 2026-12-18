@@ -510,12 +510,23 @@ func (opts StatementOption) WithDisableDropIncrStatement() StatementOption {
 	return opts
 }
 
-func (opts StatementOption) KeepAutoIncrement() uint64 {
-	return opts.keepAutoIncrement
+func (opts StatementOption) KeepAutoIncrement() (uint64, uint32) {
+	return opts.keepAutoIncrement, opts.keepAutoIncrementEpoch
 }
 
-func (opts StatementOption) WithKeepAutoIncrement(keep uint64) StatementOption {
-	opts.keepAutoIncrement = keep
+// The original catalog row is gone by the time the replacement is created.
+func (opts StatementOption) WithKeepAutoIncrement(tableID uint64, epoch uint32) StatementOption {
+	opts.keepAutoIncrement = tableID
+	opts.keepAutoIncrementEpoch = epoch
+	return opts
+}
+
+func (opts StatementOption) InheritedExpressions() *plan.TableDef {
+	return opts.inheritedExpressions
+}
+
+func (opts StatementOption) WithInheritedExpressions(table *plan.TableDef) StatementOption {
+	opts.inheritedExpressions = table
 	return opts
 }
 
@@ -605,16 +616,6 @@ func (opts StatementOption) WithSkipIndexTaskRegistration() StatementOption {
 
 func (opts StatementOption) SkipIndexTaskRegistration() bool {
 	return opts.skipIndexTaskRegistration
-}
-
-// WithInheritedGenerated supplies bound expressions for internal CREATE skeletons.
-func (opts StatementOption) WithInheritedGenerated(cols []*plan.ColDef) StatementOption {
-	opts.inheritedGenerated = cols
-	return opts
-}
-
-func (opts StatementOption) InheritedGenerated() []*plan.ColDef {
-	return opts.inheritedGenerated
 }
 
 // WithGeneratedDecimalReconcile requests a repair-only COPY of a catalog table.

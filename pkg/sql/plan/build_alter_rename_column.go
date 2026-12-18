@@ -179,6 +179,25 @@ func updateRenameColumnInTableDef(
 	return
 }
 
+// INPLACE keeps the bound positions but must update the SQL used by SHOW
+// CREATE and by a later COPY with a retyped input.
+func renameInplaceChecks(ctx context.Context, table *TableDef, col *ColDef, newName string) error {
+	for _, check := range table.Checks {
+		if check == nil || !exprReferencesColumn(check.Check, col.Name, table.Cols) {
+			continue
+		}
+		if err := verifyCheckSQLDependencies(ctx, table, check); err != nil {
+			return err
+		}
+		sql, err := renameCheckSQL(ctx, check, map[string]string{col.Name: newName})
+		if err != nil {
+			return err
+		}
+		check.OriginSql = sql
+	}
+	return nil
+}
+
 func addRenameContextToAlterCtx(
 	_ context.Context,
 	alterCtx *AlterTableContext,

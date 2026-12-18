@@ -22,6 +22,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestTimestampUnixToDecimal128Signed(t *testing.T) {
+	for _, tc := range []struct {
+		micros int64
+		want   string
+	}{
+		{-1000001, "-1.000001"}, {-1, "-0.000001"}, {0, "0.000000"},
+		{1, "0.000001"}, {32536771199999999, "32536771199.999999"},
+	} {
+		got, err := UnixMicroToTimestamp(tc.micros).UnixToDecimal128()
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got.Format(6))
+	}
+}
+
 func TestTimestamp_String(t *testing.T) {
 	a, err := ParseTimestamp(time.UTC, "2012-01-01 11:11:11", 6)
 	require.NoError(t, err)

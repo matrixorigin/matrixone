@@ -153,10 +153,11 @@ type StatementOption struct {
 	internalInsertOptions     *InternalInsertOptions
 	disableDropAutoIncrement  bool
 	keepAutoIncrement         uint64
+	keepAutoIncrementEpoch    uint32
 	replacementTable          defines.TableIdentity
 	inheritedEnumSetTypes     map[string]plan.Type
 	inheritedDefaults         map[string]*plan.Default
-	inheritedGenerated        []*plan.ColDef
+	inheritedExpressions      *plan.TableDef
 	generatedDecimalReconcile []string
 	generatedDecimalCheck     *GeneratedDecimalCheck
 	lowerCaseTableNames       *int64

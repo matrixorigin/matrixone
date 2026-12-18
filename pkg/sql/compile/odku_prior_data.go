@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/preinsertunique"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -47,6 +48,10 @@ func (c *Compile) bindODKUPriorData(owner *preinsertunique.PreInsertUnique) erro
 	c.odkuResult = result
 	owner.PublishAffectedRows = result.publish
 	owner.CountMatchedNoops = c.clientFoundRows
+	owner.CountMatchedNoopsAsDuplicates = false
+	if insert, ok := c.stmt.(*tree.Insert); c.clientFoundRows && ok && insert.Rows != nil {
+		_, owner.CountMatchedNoopsAsDuplicates = insert.Rows.Select.(*tree.ValuesClause)
+	}
 	if owner.PreInsertCtx.GetOdkuActions().GetPriorData() == nil {
 		return nil
 	}
@@ -121,6 +126,7 @@ func (c *Compile) closeODKUPriorData() error {
 					owner.LockKeys = nil
 					owner.PublishAffectedRows = nil
 					owner.CountMatchedNoops = false
+					owner.CountMatchedNoopsAsDuplicates = false
 				}
 				return nil
 			})

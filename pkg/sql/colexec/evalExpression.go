@@ -223,7 +223,8 @@ func NewExpressionExecutorWithAllocation(
 		{
 			// init function information for evaluation.
 			executor.overloadID = overloadID
-			executor.volatile, executor.timeDependent = overload.CannotFold(), overload.IsRealTimeRelated()
+			executor.volatile = overload.CannotFold() || function.MayWarnOnIntegerCast(t.F)
+			executor.timeDependent = overload.IsRealTimeRelated()
 			executor.fid, _ = function.DecodeOverloadID(overloadID)
 			executor.evalFn, executor.resetFn, executor.freeFn, executor.retainedBytesFn = overload.GetExecuteMethod()
 		}
@@ -1037,6 +1038,11 @@ func (expr *FunctionExpressionExecutor) evalSelectedRows(
 	expr.resetResultType(expr.selectedResult)
 	if err := expr.selectedResult.PreExtendAndReset(selectedCount); err != nil {
 		return nil, err
+	}
+	if proc.InsertWarningRowBase != 0 {
+		previous := proc.InsertWarningRowSelection
+		proc.InsertWarningRowSelection = expr.selectedRows
+		defer func() { proc.InsertWarningRowSelection = previous }()
 	}
 	if err := expr.evalFn(
 		expr.selectedParameterResults, expr.selectedResult, proc, selectedCount, nil); err != nil {

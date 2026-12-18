@@ -582,7 +582,13 @@ func reindexSpecifiedParams(stmt tree.Statement, indexName string) map[string]st
 	return m
 }
 
-func (s *Scope) AlterTableInplace(c *Compile) error {
+func (s *Scope) AlterTableInplace(c *Compile) (err error) {
+	cleanup := newAlterCopyAutoIncrementCleanup(c)
+	defer cleanup.finish(&err)
+	return s.alterTableInplace(c, cleanup)
+}
+
+func (s *Scope) alterTableInplace(c *Compile, cleanup *alterCopyAutoIncrementCleanup) error {
 	qry := s.Plan.GetDdl().GetAlterTable()
 	dbName := qry.Database
 	if dbName == "" {
@@ -600,6 +606,10 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 	rel, err := dbSource.Relation(c.proc.Ctx, tblName, nil)
 	if err != nil {
 		return err
+	}
+	// An ignored option still requires the target relation to exist.
+	if len(qry.Actions) == 0 && qry.AlterPartition == nil {
+		return nil
 	}
 	tblId := rel.GetTableID(c.proc.Ctx)
 	extra := rel.GetExtraInfo()
@@ -1205,6 +1215,23 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 				did, tid,
 				act.AlterComment.NewComment,
 			))
+		case *plan.AlterTable_Action_AlterAutoIncrement:
+			targetTableDef := qry.GetCopyTableDef()
+			if targetTableDef == nil {
+				targetTableDef = qry.GetTableDef()
+			}
+			if err := c.appendAlterAutoIncrementReqs(
+				dbName,
+				qry.GetTableDef(),
+				targetTableDef,
+				did,
+				tid,
+				act.AlterAutoIncrement.NewOffset,
+				cleanup,
+				&reqs,
+			); err != nil {
+				return err
+			}
 		case *plan.AlterTable_Action_AlterName:
 			reqs = append(reqs, api.NewRenameTableReq(
 				did, tid,
@@ -2122,7 +2149,7 @@ func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx, restor
 		)
 	} else {
 		err = maybeResetAutoIncrement(
-			c.proc.Ctx,
+			incrservice.WithAutoIncrementEpoch(c.proc.Ctx, c.keepAutoIncrementEpoch, c.proc.GetTxnOperator()),
 			c.proc.GetService(),
 			dbSource,
 			qry.GetTableDef().GetName(),
@@ -3575,6 +3602,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	createOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental().
 		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(tableDef)).
 		WithInheritedDefaults(tree.InheritedDefaults(tableDef)).
+		WithInheritedExpressions(tableDef).
 		WithReplacementTable(identity)
 	var createExecOpts executor.Options
 	var columnOrigins map[string]api.CopyColumnIdentity
@@ -3601,7 +3629,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 
 		c.addAffectedRows(rows)
 		dropOpts = dropOpts.WithDisableDropIncrStatement()
-		createOpts = createOpts.WithKeepAutoIncrement(oldID)
+		createOpts = createOpts.WithKeepAutoIncrement(oldID, tableDef.AutoIncrEpoch)
 	}
 
 	r, err := c.runSqlWithResultAndOptions(
@@ -5121,6 +5149,121 @@ func maybeResetAutoIncrement(
 		}
 	}
 
+	return nil
+}
+
+func (c *Compile) getAlterAutoIncrementOffset(
+	dbName string,
+	tblName string,
+	colName string,
+	requestedOffset uint64,
+) (uint64, error) {
+	colIdent := quoteAlterCopyIdentifier(colName)
+	sql := fmt.Sprintf(
+		"select cast(coalesce(max(case when %s > 0 then %s else 0 end), 0) as unsigned) from %s",
+		colIdent,
+		colIdent,
+		quoteAlterCopyTableName(dbName, tblName),
+	)
+	res, err := c.runSqlWithResultAndOptions(
+		sql,
+		NoAccountId,
+		executor.StatementOption{}.WithDisableLog(),
+	)
+	if err != nil {
+		res.Close()
+		return 0, err
+	}
+	defer res.Close()
+
+	maxStored := uint64(0)
+	res.ReadRows(func(rows int, cols []*vector.Vector) bool {
+		if rows == 0 || len(cols) == 0 || cols[0].IsNull(0) {
+			return false
+		}
+		maxStored = executor.GetFixedRows[uint64](cols[0])[0]
+		return false
+	})
+	return max(requestedOffset, maxStored), nil
+}
+
+func (c *Compile) appendAlterAutoIncrementReqs(
+	dbName string,
+	tableDef *plan.TableDef,
+	targetTableDef *plan.TableDef,
+	did uint64,
+	tid uint64,
+	requestedOffset uint64,
+	cleanup *alterCopyAutoIncrementCleanup,
+	reqs *[]*api.AlterTableReq,
+) error {
+	if c.proc.Ctx != nil {
+		if err := c.proc.Ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if !engine.TxnSupportsAutoIncrEpochFence(c.proc.GetTxnOperator()) {
+		return moerr.NewNotSupported(
+			c.proc.Ctx,
+			"AUTO_INCREMENT allocator reset requires epoch fencing on every TN service",
+		)
+	}
+
+	svc := incrservice.GetAutoIncrementService(c.proc.GetService())
+	epoch := tableDef.AutoIncrEpoch
+	for _, req := range *reqs {
+		if req.GetUpdateAutoIncrement() != nil {
+			epoch++
+		}
+	}
+	for _, col := range incrservice.GetUserAutoColumnFromDef(tableDef) {
+		targetCol := plan2.FindColumnByColId(
+			targetTableDef.Cols,
+			tableDef.Cols[col.ColIndex].ColId,
+		)
+		if targetCol == nil || !targetCol.Typ.AutoIncr {
+			return moerr.NewInternalErrorNoCtxf(
+				"AUTO_INCREMENT column %q is missing from final table definition",
+				col.ColName,
+			)
+		}
+		offset, err := c.getAlterAutoIncrementOffset(
+			dbName,
+			tableDef.Name,
+			col.ColName,
+			requestedOffset,
+		)
+		if err != nil {
+			return err
+		}
+		if err := incrservice.ValidateAutoColumnOffset(
+			c.proc.Ctx,
+			types.T(targetCol.Typ.Id),
+			offset,
+		); err != nil {
+			return err
+		}
+		epoch++
+		if err = svc.SetOffset(
+			incrservice.WithAutoIncrementEpoch(c.proc.Ctx, epoch, c.proc.GetTxnOperator()),
+			tid,
+			targetCol.Name,
+			offset,
+			c.proc.GetTxnOperator(),
+		); err != nil {
+			return err
+		}
+		cleanup.track(tid)
+		if c.proc.Ctx != nil {
+			if err := c.proc.Ctx.Err(); err != nil {
+				return err
+			}
+		}
+		// disttae assigns the next catalog epoch when applying this request.
+		// Do not refresh relation metadata after allocation and substitute a
+		// different allocator generation.
+		*reqs = append(*reqs, api.NewUpdateAutoIncrementReq(did, tid, offset, 0))
+	}
 	return nil
 }
 

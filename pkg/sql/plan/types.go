@@ -361,6 +361,10 @@ type QueryBuilder struct {
 	skipStats             bool
 	isInsertIgnore        bool // INSERT IGNORE: over-length CHAR/VARCHAR writes are truncated instead of rejected
 
+	// Only a SELECT can request expression warnings independently of the
+	// write policy. Legacy DML also starts with a Query_SELECT plan.
+	collectSelectWarnings bool
+
 	deleteNode map[uint64]int32 //delete node in this query. key is tableId, value is the nodeId of sinkScan node in the delete plan
 
 	// spill memory for aggregate function
@@ -516,9 +520,10 @@ type aliasItem struct {
 }
 
 type BindContext struct {
-	queryPublication bool
-	binder           Binder
-	publishedView    *publishedViewScope
+	queryPublication   bool
+	insertIgnoreSource bool
+	binder             Binder
+	publishedView      *publishedViewScope
 	// The stored SQL of a subscribed view uses the publisher's table qualifiers.
 	viewSubscription *ObjectRef
 	// repeatedUpdateRole is set only while binding one repeated-target UPDATE
@@ -599,6 +604,9 @@ type BindContext struct {
 	windowByAst     map[string]int32
 	projectByExpr   map[string]int32
 	timeByAst       map[string]int32
+
+	// Track independent GROUP_CONCAT invocations, including references through aliases.
+	groupConcatByExpr map[*tree.FuncExpr]int32
 
 	projectColByAst map[string]int32
 

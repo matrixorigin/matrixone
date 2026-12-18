@@ -288,5 +288,5 @@ func TestPartitionCreateUsesBoundLegacyGeneratedExpression(t *testing.T) {
 	defer stmt.Free()
 	require.NotNil(t, stmt.PartitionOption)
 	require.Len(t, stmt.Defs, 4)
-	require.Same(t, expr, stmt.InheritedGenerated[2].GeneratedCol.Expr)
+	require.Same(t, expr, stmt.InheritedExpressions.Cols[2].GeneratedCol.Expr)
 }

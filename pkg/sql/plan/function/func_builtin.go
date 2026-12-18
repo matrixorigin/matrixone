@@ -2222,30 +2222,53 @@ func unswapUUIDTimeParts(u types.Uuid) types.Uuid {
 }
 
 func builtInUnixTimestamp(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
-	rs := vector.MustFunctionResult[int64](result)
 	if len(parameters) == 0 {
+		rs := vector.MustFunctionResult[int64](result)
 		val := types.CurrentTimestamp().Unix()
 		for i := uint64(0); i < uint64(length); i++ {
 			if err := rs.Append(val, false); err != nil {
-				return nil
+				return err
 			}
 		}
 		return nil
 	}
 
 	p1 := vector.GenerateFunctionFixedTypeParameter[types.Timestamp](parameters[0])
+	if result.GetResultVector().GetType().Oid == types.T_decimal128 {
+		rs := vector.MustFunctionResult[types.Decimal128](result)
+		// Timestamp stores microseconds. Scale the coefficient as well as
+		// the result type, and clamp before converting to unsigned.
+		unit := types.Pow10[6-rs.GetType().Scale]
+		epoch := types.UnixToTimestamp(0)
+		for i := uint64(0); i < uint64(length); i++ {
+			ts, null := p1.GetValue(i)
+			micros := max(ts, epoch) - epoch
+			val := types.Decimal128{B0_63: uint64(micros) / unit}
+			if err := rs.Append(val, null || ts == types.ZeroTimestamp); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	rs := vector.MustFunctionResult[int64](result)
 	for i := uint64(0); i < uint64(length); i++ {
 		v1, null1 := p1.GetValue(i)
-		val := v1.Unix()
-		if v1 == types.ZeroTimestamp || val < 0 || null1 {
-			// XXX v1 < 0 need to raise error here.
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-		} else {
-			if err := rs.Append(val, false); err != nil {
-				return err
-			}
+		if err := rs.Append(max(v1.Unix(), 0), null1 || v1 == types.ZeroTimestamp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func builtInUnixTimestampLegacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, _ *FunctionSelectList) error {
+	p1 := vector.GenerateFunctionFixedTypeParameter[types.Timestamp](parameters[0])
+	rs := vector.MustFunctionResult[int64](result)
+	for i := uint64(0); i < uint64(length); i++ {
+		ts, null := p1.GetValue(i)
+		seconds := ts.Unix()
+		if err := rs.Append(seconds, null || ts == types.ZeroTimestamp || seconds < 0); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -2260,6 +2283,14 @@ func mustTimestamp(loc *time.Location, s string) types.Timestamp {
 }
 
 func builtInUnixTimestampVarcharToInt64(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return executeUnixTimestampVarcharToInt64(parameters, result, proc, length, false)
+}
+
+func builtInUnixTimestampVarcharToInt64Legacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+	return executeUnixTimestampVarcharToInt64(parameters, result, proc, length, true)
+}
+
+func executeUnixTimestampVarcharToInt64(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, legacy bool) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	rs := vector.MustFunctionResult[int64](result)
 
@@ -2272,13 +2303,13 @@ func builtInUnixTimestampVarcharToInt64(parameters []*vector.Vector, result vect
 		} else {
 			timestamp := mustTimestamp(proc.GetSessionInfo().TimeZone, string(v1))
 			val := timestamp.Unix()
-			if timestamp == types.ZeroTimestamp || val < 0 {
+			if timestamp == types.ZeroTimestamp || (legacy && val < 0) {
 				if err := rs.Append(0, true); err != nil {
 					return err
 				}
 				continue
 			}
-			if err := rs.Append(val, false); err != nil {
+			if err := rs.Append(max(val, 0), false); err != nil {
 				return err
 			}
 		}
@@ -2301,13 +2332,13 @@ func builtInUnixTimestampVarcharToFloat64(parameters []*vector.Vector, result ve
 		} else {
 			val := mustTimestamp(proc.GetSessionInfo().TimeZone, string(v1))
 			unix := val.UnixToFloat()
-			if val == types.ZeroTimestamp || unix < 0 {
+			if val == types.ZeroTimestamp {
 				if err := rs.Append(0, true); err != nil {
 					return err
 				}
 				continue
 			}
-			if err := rs.Append(unix, false); err != nil {
+			if err := rs.Append(max(unix, 0), false); err != nil {
 				return err
 			}
 		}
@@ -2319,34 +2350,54 @@ func builtInUnixTimestampVarcharToDecimal128(parameters []*vector.Vector, result
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	rs := vector.MustFunctionResult[types.Decimal128](result)
 
-	var d types.Decimal128
+	epoch := types.UnixToTimestamp(0)
+	loc := proc.GetSessionInfo().TimeZone
 	for i := uint64(0); i < uint64(length); i++ {
-		v1, null1 := p1.GetStrValue(i)
-		if null1 {
-			if err := rs.Append(d, true); err != nil {
+		v, null := p1.GetStrValue(i)
+		ts := types.ZeroTimestamp
+		if !null {
+			ts = mustTimestamp(loc, string(v))
+		}
+		val, err := max(ts, epoch).UnixToDecimal128()
+		if err != nil {
+			return err
+		}
+		if err := rs.Append(val, ts == types.ZeroTimestamp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func builtInUnixTimestampVarcharToDecimal128Legacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+	p1 := vector.GenerateFunctionStrParameter(parameters[0])
+	rs := vector.MustFunctionResult[types.Decimal128](result)
+
+	epoch := types.UnixToTimestamp(0)
+	loc := proc.GetSessionInfo().TimeZone
+	var zero types.Decimal128
+	for i := uint64(0); i < uint64(length); i++ {
+		v, null := p1.GetStrValue(i)
+		if null {
+			if err := rs.Append(zero, true); err != nil {
 				return err
 			}
-		} else {
-			timestamp := mustTimestamp(proc.GetSessionInfo().TimeZone, string(v1))
-			if timestamp == types.ZeroTimestamp {
-				if err := rs.Append(d, true); err != nil {
-					return err
-				}
-				continue
-			}
-			val, err := timestamp.UnixToDecimal128()
-			if err != nil {
+			continue
+		}
+		ts := mustTimestamp(loc, string(v))
+		if ts == types.ZeroTimestamp || ts == epoch {
+			if err := rs.Append(zero, true); err != nil {
 				return err
 			}
-			if val.Compare(types.Decimal128{B0_63: 0, B64_127: 0}) <= 0 {
-				if err := rs.Append(d, true); err != nil {
-					return err
-				}
-				continue
-			}
-			if err = rs.Append(val, false); err != nil {
-				return err
-			}
+			continue
+		}
+		// Preserve v4.2.9's released slot-3 unsigned low-word conversion for
+		// already-persisted DEFAULT/CHECK/generated expressions so existing
+		// tables keep identical write and constraint behavior after upgrade.
+		// Fresh SQL binds overload slot 7 instead.
+		val := types.Decimal128{B0_63: uint64(int64(ts) - int64(epoch))}
+		if err := rs.Append(val, false); err != nil {
+			return err
 		}
 	}
 	return nil

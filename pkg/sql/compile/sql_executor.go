@@ -405,8 +405,8 @@ func (exec *txnExecutor) Exec(
 	}
 
 	domains, defaults := statementOption.InheritedEnumSetTypes(), statementOption.InheritedDefaults()
-	generated := statementOption.InheritedGenerated()
-	if len(domains) > 0 || len(defaults) > 0 || len(generated) > 0 {
+	expressions := statementOption.InheritedExpressions()
+	if len(domains) > 0 || len(defaults) > 0 || expressions != nil {
 		if len(stmts) != 1 {
 			return executor.Result{}, moerr.NewInternalError(exec.ctx, "inherited column definitions require one CREATE TABLE")
 		}
@@ -416,7 +416,7 @@ func (exec *txnExecutor) Exec(
 		}
 		create.InheritedEnumSetTypes = domains
 		create.InheritedDefaults = defaults
-		create.InheritedGenerated = generated
+		create.InheritedExpressions = expressions
 	}
 	if check := statementOption.GeneratedDecimalCheck(); check != nil {
 		if err := attachGeneratedDecimalCheck(exec.ctx, stmts, check); err != nil {
@@ -563,12 +563,7 @@ func (exec *txnExecutor) Exec(
 		exec.opts.CNLabels(),
 		receiveAt,
 	)
-	c.SetQuerySchedulingIntent(exec.opts.QuerySchedulingIntent())
-	c.SetOriginSQL(sql)
-	c.adjustTableExtraFunc = exec.opts.AdjustTableExtraFunc()
-	c.lowerCaseTableNames = statementOption.LowerCaseTableNames()
-	c.generatedDecimalReconcile = statementOption.GeneratedDecimalReconcile()
-	c.generatedDecimalRepairGuard = statementOption.GeneratedDecimalRepairGuard()
+	exec.configureCompile(c, sql, statementOption)
 	if alter, ok := stmts[0].(*tree.AlterTable); ok {
 		c.SetAlterCopyReplanner(func(attempt *Compile, names map[string]bool) (*plan.Plan, error) {
 			proc := attempt.proc
@@ -576,15 +571,6 @@ func (exec *txnExecutor) Exec(
 			return plan.BuildAlterTableCopy(alter, replanCtx, names)
 		})
 	}
-	c.disableDropAutoIncrement = statementOption.DisableDropIncrStatement()
-	c.keepAutoIncrement = statementOption.KeepAutoIncrement()
-	c.replacementTable = statementOption.ReplacementTable()
-	c.disableRetry = exec.opts.DisableIncrStatement()
-	c.ignorePublish = statementOption.IgnorePublish()
-	c.alterCopyLineageReplacement = statementOption.AlterCopyLineageReplacement()
-	c.ignoreCheckExperimental = statementOption.IgnoreCheckExperimental()
-	c.disableLock = statementOption.DisableLock()
-	c.skipIndexTaskRegistration = statementOption.SkipIndexTaskRegistration()
 
 	defer c.Release()
 
@@ -811,6 +797,27 @@ func (exec *txnExecutor) getDatabase() string {
 		return exec.database
 	}
 	return exec.opts.Database()
+}
+
+func (exec *txnExecutor) configureCompile(c *Compile, sql string, statementOption executor.StatementOption) {
+	// Catalog and lease guards check ownership with no-op UPDATEs.
+	// Keep client row accounting independent of scheduler classification.
+	c.SetClientFoundRows(true)
+	c.SetQuerySchedulingIntent(exec.opts.QuerySchedulingIntent())
+	c.SetOriginSQL(sql)
+	c.adjustTableExtraFunc = exec.opts.AdjustTableExtraFunc()
+	c.lowerCaseTableNames = statementOption.LowerCaseTableNames()
+	c.generatedDecimalReconcile = statementOption.GeneratedDecimalReconcile()
+	c.generatedDecimalRepairGuard = statementOption.GeneratedDecimalRepairGuard()
+	c.disableDropAutoIncrement = statementOption.DisableDropIncrStatement()
+	c.keepAutoIncrement, c.keepAutoIncrementEpoch = statementOption.KeepAutoIncrement()
+	c.replacementTable = statementOption.ReplacementTable()
+	c.disableRetry = exec.opts.DisableIncrStatement()
+	c.ignorePublish = statementOption.IgnorePublish()
+	c.alterCopyLineageReplacement = statementOption.AlterCopyLineageReplacement()
+	c.ignoreCheckExperimental = statementOption.IgnoreCheckExperimental()
+	c.disableLock = statementOption.DisableLock()
+	c.skipIndexTaskRegistration = statementOption.SkipIndexTaskRegistration()
 }
 
 // attachGeneratedDecimalCheck replaces only the predicate placeholders in

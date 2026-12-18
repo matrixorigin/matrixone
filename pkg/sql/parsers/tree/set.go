@@ -14,7 +14,10 @@
 
 package tree
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 type SetVar struct {
 	statementImpl
@@ -48,20 +51,36 @@ func NewSetVar(a []*VarAssignmentExpr) *SetVar {
 	}
 }
 
+type TransactionScope int
+
+const (
+	TransactionScopeSession TransactionScope = iota
+	TransactionScopeGlobal
+	TransactionScopeNext
+)
+
 // for variable = expr
 type VarAssignmentExpr struct {
 	NodeFormatter
-	System   bool
-	Global   bool
-	SetNames bool
-	Name     string
-	Value    Expr
-	Reserved Expr
+	System bool
+	Global bool
+	// TxnScope preserves the distinction between an unqualified @@ assignment
+	// and a session assignment for transaction characteristics.
+	TxnScope        TransactionScope
+	ExplicitSession bool
+	SetNames        bool
+	Name            string
+	Value           Expr
+	Reserved        Expr
 }
 
 func (node *VarAssignmentExpr) Format(ctx *FmtCtx) {
 	if node.Global {
 		ctx.WriteString("global ")
+	} else if node.SetsNextTransactionReadOnly() {
+		ctx.WriteString("@@")
+	} else if node.ExplicitSession && node.IsTransactionReadOnly() {
+		ctx.WriteString("@@session.")
 	}
 	ctx.WriteString(node.Name)
 	ctx.WriteString(" =")
@@ -76,13 +95,27 @@ func (node *VarAssignmentExpr) Format(ctx *FmtCtx) {
 }
 
 func NewVarAssignmentExpr(s bool, g bool, n string, v Expr, r Expr) *VarAssignmentExpr {
+	scope := TransactionScopeSession
+	if g {
+		scope = TransactionScopeGlobal
+	}
 	return &VarAssignmentExpr{
 		System:   s,
 		Global:   g,
+		TxnScope: scope,
 		Name:     n,
 		Value:    v,
 		Reserved: r,
 	}
+}
+
+func (node *VarAssignmentExpr) SetsNextTransactionReadOnly() bool {
+	return node.TxnScope == TransactionScopeNext && node.IsTransactionReadOnly()
+}
+
+func (node *VarAssignmentExpr) IsTransactionReadOnly() bool {
+	return node.System && !node.Global &&
+		(strings.EqualFold(node.Name, "transaction_read_only") || strings.EqualFold(node.Name, "tx_read_only"))
 }
 
 type SetDefaultRoleType int
@@ -264,6 +297,7 @@ func (tc *TransactionCharacteristic) Format(ctx *FmtCtx) {
 type SetTransaction struct {
 	statementImpl
 	Global        bool
+	Session       bool
 	CharacterList []*TransactionCharacteristic
 }
 
@@ -271,6 +305,8 @@ func (node *SetTransaction) Format(ctx *FmtCtx) {
 	ctx.WriteString("set")
 	if node.Global {
 		ctx.WriteString(" global")
+	} else if node.Session {
+		ctx.WriteString(" session")
 	}
 	ctx.WriteString(" transaction ")
 

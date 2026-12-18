@@ -227,7 +227,7 @@ func runAllocatorTests(
 		sid,
 		func(rt runtime.Runtime) {
 			defer leaktest.AfterTest(t)()
-			a := newValueAllocator(sid, nil)
+			a := newValueAllocator(t.Context(), sid, nil)
 			defer a.close()
 			fn(a)
 		},

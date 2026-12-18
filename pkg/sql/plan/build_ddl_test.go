@@ -38,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 )
 
@@ -2341,4 +2342,165 @@ func TestReconstructionKeepsBoundColumnDefault(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReconstructionKeepsBoundSchemaExpressions(t *testing.T) {
+	const createSQL = "create table legacy (pad int, d double, v varchar(10), " +
+		"dt datetime(6) generated always as (from_unixtime(d)) stored, " +
+		"n bigint generated always as (cast(v as signed)) stored, " +
+		"constraint t_chk check (from_unixtime(d) is null), constraint c_chk check (cast(v as signed) = 5))"
+	const inputs = "32536771199.5, '5x'"
+	for _, tc := range []struct {
+		clause, dateCol, intCol                 string
+		newDate, newDateCheck, newInt, newCheck bool
+		wantErr                                 string
+	}{
+		{clause: "truncate", dateCol: "dt", intCol: "n"},
+		{clause: "like", dateCol: "dt", intCol: "n"},
+		{clause: "add column extra int", dateCol: "dt", intCol: "n"},
+		{clause: "rename column dt to renamed", dateCol: "renamed", intCol: "n"},
+		{clause: "modify column pad int after n", dateCol: "dt", intCol: "n"},
+		{clause: "drop column n, add column n bigint generated always as (cast(v as signed)) stored", dateCol: "dt", intCol: "n", newInt: true},
+		{clause: "drop column n, drop column v, add column v varchar(10), add column n bigint generated always as (cast(v as signed)) stored", wantErr: `CHECK constraint "c_chk" references a dropped column`},
+		{clause: "drop column n, modify column v varchar(20), add column n bigint generated always as (cast(v as signed)) stored", dateCol: "dt", intCol: "n", newInt: true, newCheck: true},
+		{clause: "change column d d bigint", dateCol: "dt", intCol: "n", newDate: true, newDateCheck: true},
+		{clause: "rename column dt to stamp, change column d d bigint", dateCol: "stamp", intCol: "n", newDate: true, newDateCheck: true},
+		{clause: "modify column n bigint generated always as (cast(concat(v, '') as signed)) stored first", dateCol: "dt", intCol: "n", newInt: true},
+		{clause: "change column dt renamed datetime(6) generated always as (from_unixtime(d+0e0)) stored first", dateCol: "renamed", intCol: "n", newDate: true},
+	} {
+		t.Run(tc.clause, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			source, err := buildTestCreateTableStmt(mock, createSQL)
+			require.NoError(t, err)
+			for i, col := range source.Cols {
+				col.ColId, col.Seqnum = uint64(i+1), uint32(i)
+			}
+			mock.ctxt.tables[source.Name] = source
+			mock.ctxt.objects[source.Name] = &ObjectRef{SchemaName: mock.ctxt.DefaultDatabase(), ObjName: source.Name}
+
+			// Model a v4.2.9 catalog. Legacy FROM_UNIXTIME takes DOUBLE and
+			// CAST uses overload 1. The origin SQL intentionally remains identical.
+			setOverload := func(expr *plan.Expr, id, overload int32) {
+				var visit func(*plan.Expr) bool
+				visit = func(expr *plan.Expr) bool {
+					if f := expr.GetF(); f != nil {
+						fid, _ := function.DecodeOverloadID(f.Func.Obj)
+						if fid == id {
+							f.Func.Obj = function.EncodeOverloadID(id, overload)
+							if id == function.FROM_UNIXTIME && overload == 2 {
+								expr.Typ.Scale = 0
+							}
+							return true
+						}
+						for _, arg := range f.Args {
+							if visit(arg) {
+								return true
+							}
+						}
+					}
+					return false
+				}
+				require.True(t, visit(expr))
+			}
+			dt := FindColumn(source.Cols, "dt")
+			setOverload(dt.GeneratedCol.Expr, function.FROM_UNIXTIME, 2)
+			dt.GeneratedCol.Expr, err = makePlan2AssignmentCastExpr(t.Context(), dt.GeneratedCol.Expr, dt.Typ)
+			require.NoError(t, err)
+			setOverload(FindColumn(source.Cols, "n").GeneratedCol.Expr, function.CAST, 1)
+			for _, check := range source.Checks {
+				if check.Name == "t_chk" {
+					setOverload(check.Check, function.FROM_UNIXTIME, 2)
+				} else {
+					setOverload(check.Check, function.CAST, 1)
+				}
+			}
+			var result *Plan
+			if tc.clause == "like" {
+				result, err = buildSingleStmt(mock, t, "create table copy_t like legacy")
+			} else {
+				template := source
+				sql := createSQL
+				if tc.clause != "truncate" {
+					alter, e := buildSingleStmt(mock, t, "alter table legacy algorithm=copy, "+tc.clause)
+					if tc.wantErr != "" {
+						require.ErrorContains(t, e, tc.wantErr)
+						return
+					}
+					require.NoError(t, e)
+					copy := alter.GetDdl().GetAlterTable()
+					template, sql = copy.CopyTableDef, copy.CreateTmpTableSql
+				}
+				stmt, e := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+				require.NoError(t, e)
+				defer stmt.Free()
+				stmt.(*tree.CreateTable).InheritedExpressions = template
+				result, err = BuildPlan(mock.CurrentContext(), stmt, false)
+			}
+			require.NoError(t, err)
+			table := result.GetDdl().GetCreateTable().GetTableDef()
+			// The same input (32536771199.5, '5x') goes through these bound trees on INSERT.
+			// Assert both the overload and the destination input position.
+			checkBound := func(expr *plan.Expr, id, legacy int32, dep string, fresh bool) {
+				t.Helper()
+				found := false
+				require.True(t, remapSchemaExprColumns(DeepCopyExpr(expr), func(pos int32) (int32, bool) {
+					require.Equal(t, dep, table.Cols[pos].Name, inputs)
+					return pos, true
+				}))
+				var visit func(*plan.Expr)
+				visit = func(expr *plan.Expr) {
+					if f := expr.GetF(); f != nil {
+						fid, overload := function.DecodeOverloadID(f.Func.Obj)
+						if !found && fid == id {
+							found = true
+							if fresh {
+								require.NotEqual(t, legacy, overload, inputs)
+							} else {
+								require.Equal(t, legacy, overload, inputs)
+							}
+						}
+						for _, arg := range f.Args {
+							visit(arg)
+						}
+					}
+				}
+				visit(expr)
+				require.True(t, found, inputs)
+			}
+			checkBound(FindColumn(table.Cols, tc.dateCol).GeneratedCol.Expr, function.FROM_UNIXTIME, 2, "d", tc.newDate)
+			checkBound(FindColumn(table.Cols, tc.intCol).GeneratedCol.Expr, function.CAST, 1, "v", tc.newInt)
+			require.Len(t, table.Checks, 2)
+			for _, check := range table.Checks {
+				if check.Name == "t_chk" {
+					checkBound(check.Check, function.FROM_UNIXTIME, 2, "d", tc.newDateCheck)
+				} else {
+					require.Equal(t, "c_chk", check.Name)
+					checkBound(check.Check, function.CAST, 1, "v", tc.newCheck)
+				}
+			}
+		})
+	}
+}
+
+func TestRecoverLegacyChecksIgnoresForeignKeysAndUnrelatedColumns(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddl = "create table fk_foreign_key_checks4.child (b int, other int, " +
+		"constraint fk_check foreign key (b) references fk_foreign_key_checks4.parent (a))"
+	source := &plan.TableDef{
+		Name:      "child",
+		Createsql: ddl,
+		Cols:      []*plan.ColDef{{Name: "bcopy"}, {Name: "other", Typ: plan.Type{Id: int32(types.T_int32)}}},
+	}
+	for _, sql := range []string{ddl, "create table child clone /* CHECK (b > 0) */"} {
+		source.Createsql = sql
+		require.NoError(t, recoverLegacyChecksForCreateLike(mock.CurrentContext(), source))
+		require.Empty(t, source.Checks)
+	}
+
+	source.Createsql = "create table child (b int, other int check (other > 0))"
+	require.NoError(t, recoverLegacyChecksForCreateLike(mock.CurrentContext(), source))
+	require.Len(t, source.Checks, 1)
+	source.Checks = nil
+	source.Createsql = "create table child (b int check (b > 0), other int)"
+	require.ErrorContains(t, recoverLegacyChecksForCreateLike(mock.CurrentContext(), source), "legacy CHECK column 'b' does not exist")
 }

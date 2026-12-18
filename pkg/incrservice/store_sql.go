@@ -16,6 +16,7 @@ package incrservice
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/trace"
@@ -53,6 +55,30 @@ type sqlStore struct {
 	ls          lockservice.LockService
 	exec        executor.SQLExecutor
 	waitLogtail func(context.Context, timestamp.Timestamp) (timestamp.Timestamp, error)
+}
+
+// A failed visibility wait cannot roll back an independent allocation.
+// Keep the grant and its waiter, never the transaction or caller context.
+type pendingAllocation struct {
+	*executor.CommitVisibilityError
+	from, to uint64
+	wait     func(context.Context, timestamp.Timestamp) (timestamp.Timestamp, error)
+}
+
+func (g *pendingAllocation) Unwrap() error { return g.CommitVisibilityError }
+
+func (g pendingAllocation) await(ctx context.Context) error {
+	if g.wait == nil {
+		return &g
+	}
+	ctx, cancel := context.WithTimeoutCause(ctx, 30*time.Second, moerr.CauseAllocate)
+	defer cancel()
+	if _, err := g.wait(ctx, g.CommitTS); err != nil {
+		// The previous error may still be held by another waiter.
+		g.CommitVisibilityError = &executor.CommitVisibilityError{CommitTS: g.CommitTS, Err: moerr.AttachCause(ctx, err)}
+		return &g
+	}
+	return nil
 }
 
 func NewSQLStore(
@@ -105,8 +131,8 @@ func (s *sqlStore) Allocate(
 	txnOp client.TxnOperator,
 ) (uint64, uint64, timestamp.Timestamp, error) {
 	var current, next, step uint64
-	ok := false
-
+	view, fenced := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch)
+	fenced = fenced && txnOp == nil
 	fetchSQL := fmt.Sprintf(`select offset, step from %s where table_id = %d and col_name = '%s' for update`,
 		incrTableName,
 		tableID,
@@ -130,10 +156,10 @@ func (s *sqlStore) Allocate(
 			return false
 		}
 	}
-	retry := false
 	retryCnt := 3
 	for {
-		retry = false
+		retry := false
+		ok := false
 		err := s.exec.ExecTxn(
 			ctx,
 			func(te executor.TxnExecutor) error {
@@ -175,6 +201,14 @@ func (s *sqlStore) Allocate(
 					}
 				}
 
+				// ALTER updates both the allocator row and mo_tables. Check after
+				// FOR UPDATE (including any snapshot refresh), in this transaction
+				// and on every retry, before consuming even one successor ID.
+				if fenced {
+					if err := checkAllocationEpoch(ctx, te, tableID, view.epoch); err != nil {
+						return err
+					}
+				}
 				next = getNext(current, count, int(step))
 				sql := fmt.Sprintf(`update %s set offset = %d
 				where table_id = %d and col_name = '%s' and offset = %d`,
@@ -223,6 +257,17 @@ func (s *sqlStore) Allocate(
 			},
 			opts)
 		if err != nil {
+			committed, durable := errors.AsType[*executor.CommitVisibilityError](err)
+			if ok && !opts.HasExistsTxn() && durable && !committed.CommitTS.IsEmpty() {
+				from, to := getNextRange(current, next, int(step))
+				grant := pendingAllocation{CommitVisibilityError: committed, from: from, to: to, wait: s.waitLogtail}
+				// The caller may have canceled during the executor's wait.
+				// Retry only visibility, even if the original error is retryable.
+				if err := grant.await(context.WithoutCancel(ctx)); err != nil {
+					return 0, 0, timestamp.Timestamp{}, err
+				}
+				return from, to, committed.CommitTS, nil
+			}
 			// retry ww conflict if the txn is not pessimistic
 			if retry ||
 				(txnOp != nil && !txnOp.Txn().IsPessimistic() &&
@@ -253,6 +298,36 @@ func (s *sqlStore) Allocate(
 		commitTs = snapshotTs
 	}
 	return from, to, commitTs, nil
+}
+
+func checkAllocationEpoch(ctx context.Context, te executor.TxnExecutor, tableID uint64, expected uint32) error {
+	res, err := te.Exec(fmt.Sprintf("select extra_info from mo_tables where rel_id = %d", tableID),
+		executor.StatementOption{}.WithDisableLog())
+	if err != nil {
+		return err
+	}
+	defer res.Close()
+	var extra api.SchemaExtra
+	var found bool
+	res.ReadRows(func(n int, cols []*vector.Vector) bool {
+		if n == 0 {
+			return true
+		}
+		if found || n != 1 || cols[0].IsNull(0) {
+			err = moerr.NewTxnNeedRetryWithDefChanged(ctx)
+			return false
+		}
+		found = true
+		err = extra.Unmarshal(cols[0].GetBytesAt(0))
+		return err == nil
+	})
+	if err != nil {
+		return err
+	}
+	if !found || extra.AutoIncrEpoch != expected {
+		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	return nil
 }
 
 func readSingleOffsetStep(res executor.Result) (current, step uint64, rows int) {
@@ -294,15 +369,30 @@ func (s *sqlStore) UpdateMinValue(
 	} else {
 		opts = opts.WithDisableIncrStatement()
 	}
-	res, err := s.exec.Exec(
-		ctx,
-		fmt.Sprintf("update %s set offset = %d where table_id = %d and col_name = '%s' and offset < %d",
-			incrTableName,
-			minValue,
-			tableID,
-			sqlquote.EscapeString(col),
-			minValue),
-		opts)
+	updateSQL := fmt.Sprintf("update %s set offset = %d where table_id = %d and col_name = '%s' and offset < %d",
+		incrTableName, minValue, tableID, sqlquote.EscapeString(col), minValue)
+	if view, fenced := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch); fenced && txnOp == nil {
+		return s.exec.ExecTxn(ctx, func(te executor.TxnExecutor) error {
+			// The reset holds this same row lock until its catalog epoch is
+			// committed. Read the epoch after locking, including refreshes.
+			lockSQL := fmt.Sprintf("select offset from %s where table_id = %d and col_name = '%s' for update",
+				incrTableName, tableID, sqlquote.EscapeString(col))
+			res, err := te.Exec(lockSQL, executor.StatementOption{}.WithDisableLog())
+			if err != nil {
+				return err
+			}
+			res.Close()
+			if err := checkAllocationEpoch(ctx, te, tableID, view.epoch); err != nil {
+				return err
+			}
+			res, err = te.Exec(updateSQL, executor.StatementOption{}.WithDisableLog())
+			if err == nil {
+				res.Close()
+			}
+			return err
+		}, opts)
+	}
+	res, err := s.exec.Exec(ctx, updateSQL, opts)
 	if err != nil {
 		return err
 	}

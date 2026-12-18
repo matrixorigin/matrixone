@@ -296,6 +296,38 @@ func TestMigrationPreservesReadMinimumWithoutUserVariables(t *testing.T) {
 	require.ErrorIs(t, Migrate(t.Context(), dst, req), moerr.GetOkExpectedNotSafeToStartTransfer())
 }
 
+func TestMigrationPreservesInheritedTransactionDefault(t *testing.T) {
+	source, _ := newScalarSQLTestSession(t, 55)
+	dst, wire := newScalarSQLTestSession(t, 56)
+	source.SetTenantInfo(getDefaultAccount())
+	dst.SetTenantInfo(getDefaultAccount())
+	// Both sessions clone the same GLOBAL map at connection time, with
+	// a GLOBAL change between the two connections.
+	globals := source.sessionVariablesForWrite().Clone()
+	globals.Set("transaction_read_only", int64(1))
+	source.gSysVars, source.sesSysVars = globals, globals.Clone()
+	globals.Set("transaction_read_only", int64(0))
+	dst.gSysVars, dst.sesSysVars = globals, globals.Clone()
+	rt := &Routine{mc: newMigrateController()}
+	rt.setSession(source)
+	exported := &query.MigrateConnFromResponse{}
+	require.NoError(t, rt.migrateConnectionFromWithContext(t.Context(), &query.MigrateConnFromRequest{UserDefinedVarsSupported: true}, exported))
+	var previousSnapshot struct {
+		LastCommitTS timestamp.Timestamp
+		UserVars     map[string]*UserDefinedVar
+	}
+	require.Error(t, gob.NewDecoder(bytes.NewReader(exported.UserDefinedVars)).Decode(&previousSnapshot))
+	request := &query.MigrateConnToRequest{ConnID: 56, RoleState: exported.RoleState, UserDefinedVars: exported.UserDefinedVars}
+	require.NoError(t, Migrate(t.Context(), dst, request))
+	dst.SetTenantInfo(nil)
+	requireScalarText(t, scalarSQL(t, dst, wire, "select @@session.transaction_read_only"), "1")
+	scalarSQL(t, dst, wire, "begin")
+	active, readOnly := dst.GetTxnHandler().readOnlyMode()
+	require.True(t, active)
+	require.True(t, readOnly)
+	scalarSQL(t, dst, wire, "rollback")
+}
+
 func TestDoUserVariablesSurviveConnectionMigration(t *testing.T) {
 	source, wire := newScalarSQLTestSession(t, 47)
 	scalarSQL(t, source, wire, "do @x := 7, @source_id := connection_id(), @bin := x'ff00', @n := cast(null as decimal(10,2))")
@@ -426,6 +458,44 @@ func TestMigrationReplaysSafeSystemVariableSet(t *testing.T) {
 			ConnID: 52, RoleState: exported.RoleState, UserDefinedVars: exported.UserDefinedVars,
 			SetVarStmts: []string{"set session time_zone = " + value},
 		}), moerr.GetOkExpectedNotSafeToStartTransfer(), value)
+	}
+}
+
+func TestMigrationRefusesUnprovenTransactionReadOnlyInput(t *testing.T) {
+	stubSeededRoleRuleCache(t)
+	for _, tc := range []struct {
+		expr               string
+		diagnostic         bool
+		destinationDefault int64
+	}{
+		{"@@warning_count", true, 0},
+		{"1-@@session.transaction_read_only", false, 1},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			src, wire := newScalarSQLTestSession(t, 57)
+			scalarSQL(t, src, wire, "set session transaction_read_only=0")
+			if tc.diagnostic {
+				src.appendErrorDiagnostic(1062, "duplicate entry")
+			}
+			statement := "SET SESSION transaction_read_only=" + tc.expr
+			scalarSQL(t, src, wire, statement)
+			requireScalarText(t, scalarSQL(t, src, wire, "select @@session.transaction_read_only"), "1")
+			src.SetTenantInfo(getDefaultAccount())
+			_, err := exportMigrationSnapshot(src, true)
+			require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+
+			dst, _ := newScalarSQLTestSession(t, 58)
+			dst.SetTenantInfo(getDefaultAccount())
+			dst.ruleCache = &roleRuleCache{}
+			dst.GetSessionSysVars().Set("transaction_read_only", tc.destinationDefault)
+			err = Migrate(t.Context(), dst, &query.MigrateConnToRequest{
+				ConnID: 58, RoleState: migrationRoleState(src), SetVarStmts: []string{statement},
+			})
+			require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+			value, err := dst.GetSessionSysVar("transaction_read_only")
+			require.NoError(t, err)
+			require.Equal(t, tc.destinationDefault, value)
+		})
 	}
 }
 

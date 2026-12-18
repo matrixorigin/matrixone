@@ -165,7 +165,13 @@ func dynamicTemporalScale(exec ExpressionExecutor) bool {
 }
 
 func (p *SequenceProjection) evalRows(proc *process.Process, input *batch.Batch, execs []ExpressionExecutor) error {
+	rowBase := proc.InsertWarningRowBase
+	defer func() { proc.InsertWarningRowBase = rowBase }()
 	for row := 0; row < input.RowCount(); row++ {
+		if rowBase != 0 {
+			// Each one-row window reports conversions at local row zero.
+			proc.InsertWarningRowBase = rowBase + uint64(row)
+		}
 		window, err := input.Window(row, row+1)
 		if err != nil {
 			return err

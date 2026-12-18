@@ -4202,11 +4202,11 @@ var (
 		},
 		{
 			input:  "set session transaction isolation level read committed , read write , isolation level read committed , read only;",
-			output: "set transaction isolation level read committed , read write , isolation level read committed , read only",
+			output: "set session transaction isolation level read committed , read write , isolation level read committed , read only",
 		},
 		{
 			input:  "set session transaction isolation level read committed , isolation level read uncommitted , isolation level repeatable read , isolation level serializable;",
-			output: "set transaction isolation level read committed , isolation level read uncommitted , isolation level repeatable read , isolation level serializable",
+			output: "set session transaction isolation level read committed , isolation level read uncommitted , isolation level repeatable read , isolation level serializable",
 		},
 		{
 			input:  "create table t1(a int) STORAGE DISK;",
@@ -5636,6 +5636,44 @@ func TestLimitByRankOptionStructure(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 	require.Equal(t, "2", stmt.(*tree.Select).RankOption.Option["nprobe"])
+}
+
+func TestTxnReadOnlyAssignmentScope(t *testing.T) {
+	for _, tc := range []struct {
+		lhs   string
+		scope tree.TransactionScope
+	}{
+		{"@@transaction_read_only", tree.TransactionScopeNext},
+		{"@@TX_READ_ONLY", tree.TransactionScopeNext},
+		{"transaction_read_only", tree.TransactionScopeSession},
+		{"session transaction_read_only", tree.TransactionScopeSession},
+		{"local transaction_read_only", tree.TransactionScopeSession},
+		{"@@session.transaction_read_only", tree.TransactionScopeSession},
+		{"@@local.transaction_read_only", tree.TransactionScopeSession},
+		{"global transaction_read_only", tree.TransactionScopeGlobal},
+		{"persist transaction_read_only", tree.TransactionScopeGlobal},
+		{"@@global.transaction_read_only", tree.TransactionScopeGlobal},
+	} {
+		t.Run(tc.lhs, func(t *testing.T) {
+			stmt, err := ParseOne(t.Context(), "set "+tc.lhs+" = 1", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			a := stmt.(*tree.SetVar).Assignments[0]
+			require.Equal(t, tc.scope, a.TxnScope)
+			require.Equal(t, tc.scope == tree.TransactionScopeNext, a.SetsNextTransactionReadOnly())
+			explicitSession := tc.scope == tree.TransactionScopeSession && tc.lhs != "transaction_read_only"
+			require.Equal(t, explicitSession, a.ExplicitSession)
+			if a.SetsNextTransactionReadOnly() || explicitSession {
+				reparsed, err := ParseOne(t.Context(), tree.String(stmt, dialect.MYSQL), 1)
+				require.NoError(t, err)
+				defer reparsed.Free()
+				assignment := reparsed.(*tree.SetVar).Assignments[0]
+				require.Equal(t, a.SetsNextTransactionReadOnly(), assignment.SetsNextTransactionReadOnly())
+				require.Equal(t, explicitSession, assignment.ExplicitSession)
+			}
+		})
+	}
+
 }
 
 func TestSetNamesCollateDefault(t *testing.T) {

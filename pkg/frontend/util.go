@@ -219,9 +219,8 @@ func getExprValueWithPrepareMeta(
 
 			tree.UnresolvedName{'utf8'} can not be resolved as the column of some table.
 	*/
-	switch v := e.(type) {
-	case *tree.UnresolvedName:
-		// set @a = on, type of a is bool.
+	if v, ok := e.(*tree.UnresolvedName); ok && !storedProcedureVariableExists(execCtx.reqCtx, v.ColName()) {
+		// SET accepts a bare name as text unless it resolves to a local.
 		if len(isBin) > 0 {
 			*isBin[0] = false
 		}
@@ -246,6 +245,10 @@ func evalScalarExpression(
 	isBin ...*bool,
 ) (interface{}, error) {
 	var err error
+	var source FeSession = ses
+	if back, ok := execCtx.ses.(*backSession); ok {
+		source = back
+	}
 
 	table := &tree.TableName{}
 	table.ObjectName = "dual"
@@ -273,26 +276,33 @@ func evalScalarExpression(
 
 	// SET expressions can read tables through scalar subqueries. Apply the
 	// active role rules to the generated SELECT before executing it.
-	if err := applyRoleRulesToSetExpression(execCtx, ses, compositedSelect, e, preparedExpression); err != nil {
+	if err := applyRoleRulesToSetExpression(execCtx, source, compositedSelect, e, preparedExpression); err != nil {
 		return nil, err
 	}
 
 	output := discardExpressionResult
+	batchSource := &ses.feSessionImpl
+	if back, ok := source.(*backSession); ok {
+		batchSource = &back.feSessionImpl
+	}
 	if !discard {
-		ses.ClearResultBatches()
-		defer ses.ClearResultBatches()
+		batchSource.ClearResultBatches()
+		defer batchSource.ClearResultBatches()
 		output = batchFetcher
 	}
 
 	tempExecCtx := ExecCtx{
-		reqCtx:  execCtx.reqCtx,
-		ses:     ses,
-		remapDb: execCtx.remapDb,
+		reqCtx:         execCtx.reqCtx,
+		ses:            source,
+		proc:           execCtx.proc,
+		remapDb:        execCtx.remapDb,
+		setAssignments: execCtx.setAssignments,
 	}
+	compiler := source.GetTxnCompileCtx()
+
 	if preparedExpression && execCtx.prepareStmt != nil {
 		// An unqualified table in this derived SELECT belongs to the
 		// database in effect at PREPARE, even after USE.
-		compiler := ses.GetTxnCompileCtx()
 		defer compiler.SetDatabase(compiler.GetDatabase())
 		compiler.SetDatabase(execCtx.prepareStmt.defaultDatabase)
 		tempExecCtx.remapDb = execCtx.prepareStmt.remapDb
@@ -304,15 +314,19 @@ func evalScalarExpression(
 	tempExecCtx.inheritAuthorizationSnapshot(execCtx)
 	defer func() {
 		tempExecCtx.Close()
-		ses.GetTxnCompileCtx().SetExecCtx(execCtx)
+		compiler.SetExecCtx(execCtx)
 	}()
-	err = executeStmtInSameSession(
-		tempExecCtx.reqCtx, ses, &tempExecCtx, compositedSelect, preparedExpression, output)
+	if back, ok := source.(*backSession); ok {
+		err = executeProcedureScalarExpression(back, &tempExecCtx, compositedSelect, preparedExpression, output)
+	} else {
+		err = executeStmtInSameSession(
+			tempExecCtx.reqCtx, ses, &tempExecCtx, compositedSelect, preparedExpression, output)
+	}
 	if err != nil || discard {
 		return nil, err
 	}
 
-	batches := ses.GetResultBatches()
+	batches := batchSource.GetResultBatches()
 	if len(batches) == 0 {
 		return nil, moerr.NewInternalErrorf(execCtx.reqCtx, "the expr %s does not generate a value", e.String())
 	}
@@ -346,7 +360,7 @@ func evalScalarExpression(
 	oid := resultVec.GetType().Oid
 	if valueType != nil && (resultVec.IsConstNull() || resultVec.GetNulls().Contains(0)) {
 		planExpr, err = plan2.BindSetVariableResultType(
-			e, ses.GetTxnCompileCtx(), preparedExpression)
+			e, compiler, preparedExpression)
 		if err != nil {
 			return nil, err
 		}
@@ -355,7 +369,7 @@ func evalScalarExpression(
 	if len(isBin) > 0 {
 		*isBin[0] = resultVec.GetIsBin()
 	}
-	value, err := getValueFromVector(execCtx.reqCtx, resultVec, ses)
+	value, err := getValueFromVectorInTimeZone(execCtx.reqCtx, resultVec, expressionTimeZone(source, execCtx.setAssignments))
 
 	if err == nil && valueType != nil {
 		kind := resultVec.GetPrepareParamKind()
@@ -456,6 +470,10 @@ func storedProcedureVariableExists(ctx context.Context, name string) bool {
 }
 
 func getValueFromVector(ctx context.Context, vec *vector.Vector, feSes FeSession) (interface{}, error) {
+	return getValueFromVectorInTimeZone(ctx, vec, feSes.GetTimeZone())
+}
+
+func getValueFromVectorInTimeZone(ctx context.Context, vec *vector.Vector, zone *time.Location) (interface{}, error) {
 	if vec.IsConstNull() || vec.GetNulls().Contains(0) {
 		return nil, nil
 	}
@@ -525,7 +543,7 @@ func getValueFromVector(ctx context.Context, vec *vector.Vector, feSes FeSession
 		return val.String(), nil
 	case types.T_timestamp:
 		val := vector.MustFixedColNoTypeCheck[types.Timestamp](vec)[0]
-		return val.String2(feSes.GetTimeZone(), vec.GetType().Scale), nil
+		return val.String2(zone, vec.GetType().Scale), nil
 	case types.T_year:
 		val := vector.MustFixedColNoTypeCheck[types.MoYear](vec)[0]
 		return val.String(), nil

@@ -16,6 +16,7 @@ package incrservice
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -26,7 +27,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"go.uber.org/zap"
@@ -44,8 +44,8 @@ type columnCache struct {
 	cfg           Config
 	ranges        *ranges
 	allocator     valueAllocator
-	allocating    bool
-	allocatingC   chan error
+	allocation    *allocationAttempt
+	pending       *pendingAllocation
 	overflow      bool
 	terminal      bool
 	terminalValue uint64
@@ -63,17 +63,24 @@ type columnCache struct {
 	retired          bool
 }
 
+// Closing done publishes an immutable result to every waiter on this attempt.
+type allocationAttempt struct {
+	done chan struct{}
+	err  error
+}
+
+func newAllocationAttempt() *allocationAttempt {
+	return &allocationAttempt{done: make(chan struct{})}
+}
+
 func newColumnCache(
-	ctx context.Context,
 	sid string,
-	tableID uint64,
 	col AutoColumn,
 	cfg Config,
 	committed bool,
 	allocator valueAllocator,
-	txnOp client.TxnOperator,
-) (*columnCache, error) {
-	item := &columnCache{
+) *columnCache {
+	return &columnCache{
 		logger:    getLogger(sid).Named("incrservice"),
 		col:       col,
 		cfg:       cfg,
@@ -82,13 +89,33 @@ func newColumnCache(
 		ranges:    &ranges{step: col.Step, values: make([]uint64, 0, 1)},
 		committed: committed,
 	}
-	item.preAllocate(ctx, tableID, cfg.CountPerAllocate, txnOp)
-	item.Lock()
-	defer item.Unlock()
-	if err := item.waitPrevAllocatingLocked(ctx); err != nil {
-		return nil, err
+}
+
+func (col *columnCache) reserve(ctx context.Context, tableID uint64, txnOp client.TxnOperator) error {
+	col.Lock()
+	if col.pending != nil {
+		defer col.Unlock()
+		return col.waitPrevAllocatingLocked(ctx)
 	}
-	return item, nil
+	attempt := col.preAllocateLocked(ctx, tableID, col.cfg.CountPerAllocate, txnOp)
+	col.Unlock()
+	// No DML can use this column yet. Consume its first completion even if the
+	// worker already cleared allocating, or a fast epoch rejection is lost.
+	if attempt != nil {
+		// The cold-cache builder owns the public grant. Always collect the
+		// result for publication, even if all statement waiters have left.
+		var canceled <-chan struct{}
+		if txnOp != nil {
+			canceled = ctx.Done()
+		}
+		select {
+		case <-attempt.done:
+			return attempt.err
+		case <-canceled:
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 func (col *columnCache) current(ctx context.Context) (uint64, error) {
@@ -266,46 +293,34 @@ func (col *columnCache) insertAutoValues(
 	}
 }
 
-func (col *columnCache) lockDo(fn func()) {
+func (col *columnCache) excludeManualValues(ctx context.Context, manuals *roaring64.Bitmap, skipped *ranges) (bool, error) {
 	col.Lock()
 	defer col.Unlock()
-	fn()
+	if err := col.waitPrevAllocatingLocked(ctx); err != nil {
+		return false, err
+	}
+
+	it := manuals.Iterator()
+	var maxValue uint64
+	for it.HasNext() {
+		maxValue = it.Next()
+		col.ranges.setManual(maxValue, skipped)
+	}
+	// Publish the exclusive floor before another refill can start. The store
+	// may still grant a block covering maxValue before UpdateMinValue runs.
+	col.ranges.manualFloor = max(col.ranges.manualFloor, maxValue)
+	covered := !col.ranges.empty() || col.terminal && col.terminalValue >= maxValue
+	if col.terminal && maxValue >= col.terminalValue || maxValue == math.MaxUint64 {
+		col.terminal = false
+		col.terminalValue = 0
+		col.terminalTS = timestamp.Timestamp{}
+		col.overflow = true
+	}
+	return !covered, nil
 }
 
-func (col *columnCache) updateTo(
-	ctx context.Context,
-	tableID uint64,
-	manualValue uint64,
-	txnOp client.TxnOperator) error {
-	col.Lock()
-
-	contains := col.ranges.updateTo(manualValue)
-	if col.terminal && manualValue >= col.terminalValue {
-		col.terminal = false
-		col.terminalValue = 0
-		col.terminalTS = timestamp.Timestamp{}
-		col.overflow = true
-		contains = true
-	}
-	// mark col next() is overflow
-	if manualValue == math.MaxUint64 {
-		col.terminal = false
-		col.terminalValue = 0
-		col.terminalTS = timestamp.Timestamp{}
-		col.overflow = true
-	}
-	col.Unlock()
-
-	if contains {
-		return nil
-	}
-
-	return col.allocator.updateMinValue(
-		ctx,
-		tableID,
-		col.col.ColName,
-		manualValue,
-		txnOp)
+func (col *columnCache) persistManualValue(ctx context.Context, tableID, value uint64, txnOp client.TxnOperator) error {
+	return col.allocator.updateMinValue(col.allocationContext(ctx, txnOp), tableID, col.col.ColName, value, txnOp)
 }
 
 func (col *columnCache) applyAutoValues(
@@ -334,8 +349,12 @@ func (col *columnCache) applyAutoValues(
 			if err := col.allocateLocked(ctx, tableID, rows, cul, txnOp); err != nil {
 				return false, err
 			}
+			if col.ranges.empty() && !col.terminal && !col.overflow {
+				// This block was fully covered by a concurrent manual floor.
+				return false, moerr.NewTxnNeedRetry(ctx)
+			}
 		}
-		return false, nil
+		return col.overflow, nil
 	}
 	for i := 0; i < rows; i++ {
 		if filter(i) {
@@ -370,6 +389,15 @@ func (col *columnCache) applyAutoValues(
 	return nil
 }
 
+// Public allocations run in independent transactions, including background
+// refills whose context no longer carries the caller's catalog snapshot.
+func (col *columnCache) allocationContext(ctx context.Context, txnOp client.TxnOperator) context.Context {
+	if txnOp != nil {
+		return ctx
+	}
+	return WithAutoIncrementEpoch(ctx, col.col.epoch, nil)
+}
+
 func (col *columnCache) preAllocate(
 	ctx context.Context,
 	tableID uint64,
@@ -377,25 +405,24 @@ func (col *columnCache) preAllocate(
 	txnOp client.TxnOperator) {
 	col.Lock()
 	defer col.Unlock()
-	if col.retired {
-		return
-	}
+	col.preAllocateLocked(ctx, tableID, count, txnOp)
+}
 
-	if col.ranges.left() >= count || col.terminal {
-		return
+func (col *columnCache) preAllocateLocked(ctx context.Context, tableID uint64, count int, txnOp client.TxnOperator) *allocationAttempt {
+	if col.allocation != nil {
+		return col.allocation
 	}
-
-	if col.allocating ||
-		col.overflow {
-		return
+	if col.retired || col.pending != nil || col.overflow || col.terminal || col.ranges.left() >= count {
+		return nil
 	}
-	col.allocating = true
-	col.allocatingC = make(chan error, 1)
+	attempt := newAllocationAttempt()
+	col.allocation = attempt
 	if col.cfg.CountPerAllocate > count {
 		count = col.cfg.CountPerAllocate
 	}
+	col.Unlock()
 	err := col.allocator.asyncAllocate(
-		ctx,
+		col.allocationContext(ctx, txnOp),
 		tableID,
 		col.col.ColName,
 		count,
@@ -407,9 +434,16 @@ func (col *columnCache) preAllocate(
 				col.applyAllocate(0, 0, timestamp.Timestamp{}, err)
 			}
 		})
+	col.Lock()
 	if err != nil {
+		if txnOp == nil && ctx.Err() != nil && errors.Is(err, context.Cause(ctx)) {
+			// Admission failed before any range could commit. Wake live
+			// waiters so one can submit again on its own context.
+			err = nil
+		}
 		col.applyAllocateLocked(0, 0, timestamp.Timestamp{}, err)
 	}
+	return attempt
 }
 
 func (col *columnCache) allocateLocked(
@@ -425,8 +459,7 @@ func (col *columnCache) allocateLocked(
 		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
 
-	col.allocating = true
-	col.allocatingC = make(chan error, 1)
+	col.allocation = newAllocationAttempt()
 	if col.cfg.CountPerAllocate > count {
 		count = col.cfg.CountPerAllocate
 	}
@@ -438,15 +471,42 @@ func (col *columnCache) allocateLocked(
 	var from, to uint64
 	var allocateAt timestamp.Timestamp
 	var err error
+	ctx = col.allocationContext(ctx, txnOp)
 	for i := 0; i < maxRetryTimes; i++ {
+		col.Unlock()
 		from, to, allocateAt, err = col.allocator.allocate(
 			ctx,
 			tableID,
 			col.col.ColName,
 			count*n,
 			txnOp)
+		col.Lock()
 		col.allocateCount.Add(1)
-		if err == nil {
+		if col.retired {
+			err = moerr.NewTxnNeedRetryWithDefChanged(ctx)
+			break
+		}
+		if err == nil && to > from && to <= col.ranges.manualFloor {
+			// The manual writer may still be persisting the floor, or may
+			// have canceled before reaching the store. Advance it before
+			// requesting another block. The attempt excludes other refills
+			// and manual range mutations while this SQL runs.
+			floor := col.ranges.manualFloor
+			col.Unlock()
+			err = col.persistManualValue(ctx, tableID, floor, txnOp)
+			col.Lock()
+			if err != nil && txnOp == nil && ctx.Err() != nil {
+				// The floor remains installed. A live waiter can retry
+				// persistence without inheriting this caller's cancellation.
+				col.applyAllocateLocked(0, 0, timestamp.Timestamp{}, nil)
+				return context.Cause(ctx)
+			}
+			if err == nil {
+				continue
+			}
+		}
+		_, pending := errors.AsType[*pendingAllocation](err)
+		if err == nil || pending || moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged) || ctx.Err() != nil {
 			break
 		}
 
@@ -455,7 +515,17 @@ func (col *columnCache) allocateLocked(
 			zap.Uint64("table", col.col.TableID),
 			zap.String("col", col.col.ColName))
 	}
+	if err != nil {
+		from, to, allocateAt = 0, 0, timestamp.Timestamp{}
+		if txnOp == nil && ctx.Err() != nil && errors.Is(err, context.Cause(ctx)) {
+			col.applyAllocateLocked(0, 0, timestamp.Timestamp{}, nil)
+			return err
+		}
+	}
 	col.applyAllocateLocked(from, to, allocateAt, err)
+	if err == nil && ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
 	return err
 }
 
@@ -466,11 +536,7 @@ func (col *columnCache) maybeAllocate(ctx context.Context, tableID uint64, txnOp
 	retired := col.retired
 	col.Unlock()
 	if low && committed && !retired {
-		accountId, err := defines.GetAccountId(ctx)
-		if err != nil {
-			return err
-		}
-		col.preAllocate(defines.AttachAccountId(context.Background(), accountId),
+		col.preAllocate(ctx,
 			tableID,
 			col.cfg.CountPerAllocate,
 			txnOp)
@@ -501,9 +567,8 @@ func (col *columnCache) applyAllocateLocked(
 	allocateAt timestamp.Timestamp,
 	err error) {
 	if err != nil {
-		select {
-		case col.allocatingC <- err:
-		default:
+		if grant, ok := errors.AsType[*pendingAllocation](err); ok {
+			col.pending = grant
 		}
 	}
 
@@ -514,14 +579,19 @@ func (col *columnCache) applyAllocateLocked(
 		if from < terminalValue {
 			col.ranges.addWithTimestamp(from, terminalValue, allocateAt)
 		}
-		col.terminal = true
-		col.terminalValue = terminalValue
-		col.terminalTS = allocateAt
+		if terminalValue > col.ranges.manualFloor {
+			col.terminal = true
+			col.terminalValue = terminalValue
+			col.terminalTS = allocateAt
+		} else {
+			col.overflow = true
+		}
 	} else if to > from {
 		col.ranges.addWithTimestamp(from, to, allocateAt)
 	}
-	close(col.allocatingC)
-	col.allocating = false
+	col.allocation.err = err
+	close(col.allocation.done)
+	col.allocation = nil
 }
 
 func (col *columnCache) oldestAllocateAtLocked() timestamp.Timestamp {
@@ -533,25 +603,40 @@ func (col *columnCache) oldestAllocateAtLocked() timestamp.Timestamp {
 
 func (col *columnCache) waitPrevAllocatingLocked(ctx context.Context) error {
 	for {
-		if !col.allocating {
-			return nil
-		}
-		c := col.allocatingC
-		// we must unlock here, because we may wait for a long time. And Lock will added
-		// before return, because the caller holds the lock and call this method and use
-		// defer to unlock.
-		col.Unlock()
-		select {
-		case <-ctx.Done():
-			col.Lock()
-			return ctx.Err()
-		case err := <-c:
-			if err != nil {
+		if attempt := col.allocation; attempt != nil {
+			col.Unlock()
+			select {
+			case <-ctx.Done():
 				col.Lock()
-				return err
+				return ctx.Err()
+			case <-attempt.done:
+				col.Lock()
+				if attempt.err != nil {
+					return attempt.err
+				}
 			}
+			continue
 		}
+		grant := col.pending
+		if grant == nil {
+			return ctx.Err()
+		}
+		// Retry only visibility. The reservation is already durable, so
+		// a canceled waiter leaves it for another live caller to reconcile.
+		col.allocation = newAllocationAttempt()
+		col.Unlock()
+		err := grant.await(ctx)
 		col.Lock()
+		if ctx.Err() != nil && err != nil {
+			col.applyAllocateLocked(0, 0, timestamp.Timestamp{}, nil)
+			return ctx.Err()
+		}
+		if err != nil {
+			col.applyAllocateLocked(0, 0, timestamp.Timestamp{}, err)
+			return err
+		}
+		col.pending = nil
+		col.applyAllocateLocked(grant.from, grant.to, grant.CommitTS, nil)
 	}
 }
 
@@ -583,34 +668,21 @@ func insertAutoValues[T constraints.Integer](
 	if autoCount < rows {
 		skipped = &ranges{step: col.col.Step}
 		manuals := roaring64.NewBitmap()
-		maxValue := uint64(0)
-		col.lockDo(func() {
-			for i, v := range vs {
-				// vector maybe has some invalid value, must use null bitmap to check the manual value
-				if !nulls.Contains(vec.GetNulls(), uint64(i)) && v > 0 {
-					manuals.Add(uint64(v))
-				}
+		for i, v := range vs {
+			// A NULL slot can still contain a stale value in the backing vector.
+			if !nulls.Contains(vec.GetNulls(), uint64(i)) && v > 0 {
+				manuals.Add(uint64(v))
 			}
-			if manuals.GetCardinality() > 0 {
-				// use a bitmap to store the manually inserted values and iterate through these manual
-				// values in order to skip the automatic values.
-				iter := manuals.Iterator()
-				for {
-					if !iter.HasNext() {
-						break
-					}
-					maxValue = iter.Next()
-					col.ranges.setManual(maxValue, skipped)
-				}
-			}
-		})
-		if maxValue > 0 {
-			if err := col.updateTo(
-				ctx,
-				tableID,
-				maxValue,
-				txnOp); err != nil {
+		}
+		if !manuals.IsEmpty() {
+			persist, err := col.excludeManualValues(ctx, manuals, skipped)
+			if err != nil {
 				return 0, err
+			}
+			if persist {
+				if err := col.persistManualValue(ctx, tableID, manuals.Maximum(), txnOp); err != nil {
+					return 0, err
+				}
 			}
 		}
 	}

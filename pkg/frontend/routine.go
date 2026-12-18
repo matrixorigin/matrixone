@@ -55,6 +55,8 @@ type Routine struct {
 	cancelRoutineCtx  context.Context
 	cancelRoutineFunc context.CancelFunc
 	cancelRequestFunc context.CancelFunc
+	// Only KILL QUERY can wake a standalone SLEEP without canceling the request.
+	sleepInterrupt chan struct{}
 
 	parameters *config.FrontendParameters
 
@@ -540,8 +542,18 @@ func requestFinalizationContext(execCtx *ExecCtx, fallback context.Context) cont
 // killQuery if there is a running query, just cancel it.
 func (rt *Routine) killQuery(killMyself bool, statementId string) {
 	if !killMyself {
-		//1,cancel request ctx
-		rt.cancelRequestCtx()
+		rt.mu.Lock()
+		interrupt, cancel := rt.sleepInterrupt, rt.cancelRequestFunc
+		if interrupt != nil {
+			select {
+			case interrupt <- struct{}{}:
+			default: // repeated kill of this statement
+			}
+		}
+		rt.mu.Unlock()
+		if interrupt == nil && cancel != nil {
+			cancel()
+		}
 		//2.update execute state
 		ses := rt.getSession()
 		if ses != nil {
@@ -693,7 +705,11 @@ func (rt *Routine) migrateConnectionTo(ctx context.Context, req *query.MigrateCo
 }
 
 func (rt *Routine) migrateConnectionFrom(resp *query.MigrateConnFromResponse) error {
-	return rt.migrateConnectionFromWithContext(rt.getCancelRoutineCtx(), &query.MigrateConnFromRequest{}, resp)
+	return rt.migrateConnectionFromWithContext(
+		rt.getCancelRoutineCtx(),
+		&query.MigrateConnFromRequest{UserDefinedVarsSupported: true},
+		resp,
+	)
 }
 
 func (rt *Routine) migrateConnectionFromWithContext(
@@ -727,8 +743,14 @@ func (rt *Routine) migrateConnectionFromWithContext(
 		return moerr.NewInternalErrorNoCtx("cannot migrate connection while user-level locks are held")
 	}
 	if req.Action == query.MigrateConnFromAction_MigrateConnFromSkipUserLevelLockRelease {
-		if _, err := exportMigrationSnapshot(ses, false); err != nil {
-			return err
+		if ses.hasUnreplayableSessionSet.Load() {
+			return moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
+		ses.mu.Lock()
+		hasUserVars := len(ses.userDefinedVars) != 0
+		ses.mu.Unlock()
+		if hasUserVars || !ses.getLastCommitTS().IsEmpty() {
+			return moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
 		ses.userLevelLocksMigrated = true
 		return nil
@@ -738,7 +760,7 @@ func (rt *Routine) migrateConnectionFromWithContext(
 	// migrate, so a transferred client would keep handle strings that resolve
 	// to nothing on the target. Fail closed like pending long-data below;
 	// the client can disconnect its handles and retry.
-	if ses.hasForeignConns() {
+	if ses.hasForeignConns() || ses.hasPendingTxnAccessMode() {
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 	roleState := migrationRoleState(ses)

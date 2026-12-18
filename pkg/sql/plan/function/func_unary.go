@@ -6095,6 +6095,38 @@ func strLengthBinary(xs []byte) uint64 {
 	return uint64(len(xs))
 }
 
+// LengthBit evaluates the length family over a native BIT vector. MySQL
+// converts a BIT(M) value to its fixed-width binary string form
+// (Field_bit::val_str): ceil(M/8) big-endian bytes with leading zero bytes
+// preserved, in the single-byte binary charset, so LENGTH, OCTET_LENGTH and
+// CHAR_LENGTH all return the declared byte width for every non-NULL value.
+// The width M arrives on the input vector's type; a BIT type without a valid
+// declared width falls back to the value's minimal big-endian byte count.
+func LengthBit(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return bitStorageLength(ivecs, result, proc, length, selectList, 1)
+}
+
+func bitLengthBit(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return bitStorageLength(ivecs, result, proc, length, selectList, 8)
+}
+
+func bitStorageLength(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList, unitsPerByte int64) error {
+	width := ivecs[0].GetType().Width
+	if width >= 1 && width <= 64 {
+		size := int64((width+7)/8) * unitsPerByte
+		return opUnaryFixedToFixed[uint64, int64](ivecs, result, proc, length, func(uint64) int64 {
+			return size
+		}, selectList)
+	}
+	return opUnaryFixedToFixed[uint64, int64](ivecs, result, proc, length, func(v uint64) int64 {
+		n := int64(1)
+		for rest := v; rest >= 0x100; rest >>= 8 {
+			n++
+		}
+		return n * unitsPerByte
+	}, selectList)
+}
+
 func Ltrim(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	return opUnaryStrToStr(ivecs, result, proc, length, ltrim, selectList)
 }
@@ -7191,14 +7223,46 @@ func sleepSeconds(proc *process.Process, sec float64) (uint8, error) {
 	if sec < 0 {
 		return 0, moerr.NewInvalidArg(proc.Ctx, "sleep", "input contains negative")
 	}
-
-	sleepNano := time.Nanosecond * time.Duration(sec*1e9)
-	select {
-	case <-time.After(sleepNano):
-		return 0, nil
-	case <-proc.Ctx.Done(): //query aborted
-		return 1, nil
+	if math.IsNaN(sec) {
+		return 0, moerr.NewInvalidArg(proc.Ctx, "sleep", "input is NaN")
 	}
+	const maxSleepChunk = time.Hour
+	chunkSeconds := maxSleepChunk.Seconds()
+	timer := time.NewTimer(time.Duration(min(sec, chunkSeconds) * float64(time.Second)))
+	defer timer.Stop()
+	var wake <-chan struct{}
+	var end func()
+	if begin := proc.GetSessionInfo().BeginSleep; begin != nil {
+		wake, end = begin()
+	}
+	// Let integration tests synchronize with the point at which KILL QUERY
+	// can wake SLEEP. Cancellation also releases the fault point.
+	_, _, _ = fault.TriggerFaultWithContext(proc.Ctx, "sleepSeconds_wait")
+	var interrupted uint8
+wait:
+	for {
+		select {
+		case <-timer.C:
+			if sec <= chunkSeconds {
+				break wait
+			}
+			sec -= chunkSeconds
+			timer.Reset(time.Duration(min(sec, chunkSeconds) * float64(time.Second)))
+		case <-wake:
+			interrupted = 1
+			break wait
+		case <-proc.Ctx.Done():
+			break wait
+		}
+	}
+	if end != nil {
+		end()
+		// A kill serialized just before unregistering wins a timer tie.
+		if len(wake) != 0 {
+			interrupted = 1
+		}
+	}
+	return interrupted, proc.Ctx.Err()
 }
 
 func Sleep[T uint64 | float64](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
@@ -7623,7 +7687,7 @@ func userLevelLockCleanupAttemptContext(ctx context.Context) (context.Context, c
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithTimeout(ctx, userLevelLockDetachedCleanupAttemptTimeout)
+	return context.WithTimeoutCause(ctx, userLevelLockDetachedCleanupAttemptTimeout, nil)
 }
 
 func detachedUserLevelLockOverflowCleanupKey(key detachedUserLevelLockCleanupKey, shard uint64) detachedUserLevelLockCleanupKey {
@@ -8232,7 +8296,7 @@ func runRetainedUserLevelLockCleanupPassForGeneration(generation *uint64) (bool,
 		if generation != nil && !retainedUserLevelLockCleanupGenerationActive(*generation) {
 			return progress, false
 		}
-		attemptCtx, cancel := context.WithTimeout(context.Background(), userLevelLockDetachedCleanupAttemptTimeout)
+		attemptCtx, cancel := context.WithTimeoutCause(context.Background(), userLevelLockDetachedCleanupAttemptTimeout, nil)
 		err := unlockUserLevelLockTxnIDs(attemptCtx, req.ls, req.txnIDs)
 		cancel()
 		if err == nil {
@@ -8242,7 +8306,7 @@ func runRetainedUserLevelLockCleanupPassForGeneration(generation *uint64) (bool,
 			progress = true
 			continue
 		}
-		handoffCtx, handoffCancel := context.WithTimeout(context.Background(), userLevelLockDetachedCleanupAttemptTimeout)
+		handoffCtx, handoffCancel := context.WithTimeoutCause(context.Background(), userLevelLockDetachedCleanupAttemptTimeout, nil)
 		handoffOK := handoffDetachedUserLevelLockTxnCleanup(handoffCtx, req.ls, req.key, req.txnIDs)
 		handoffCancel()
 		if handoffOK {
@@ -8267,7 +8331,7 @@ func runRetainedUserLevelLockCleanupPassForGeneration(generation *uint64) (bool,
 			progress = true
 			continue
 		}
-		handoffCtx, handoffCancel := context.WithTimeout(context.Background(), userLevelLockDetachedCleanupAttemptTimeout)
+		handoffCtx, handoffCancel := context.WithTimeoutCause(context.Background(), userLevelLockDetachedCleanupAttemptTimeout, nil)
 		handoffOK := handoffDetachedUserLevelLockCleanups(handoffCtx, retained.ls, retained.owners, retained.connID, states)
 		handoffCancel()
 		if handoffOK {
@@ -8366,7 +8430,7 @@ func runDetachedUserLevelLockCleanupAttempt(key detachedUserLevelLockCleanupKey)
 	txnIDs := append([][]byte(nil), entry.txnIDs...)
 	detachedUserLevelLockCleanups.Unlock()
 
-	attemptCtx, cancel := context.WithTimeout(context.Background(), userLevelLockDetachedCleanupAttemptTimeout)
+	attemptCtx, cancel := context.WithTimeoutCause(context.Background(), userLevelLockDetachedCleanupAttemptTimeout, nil)
 	processed := make([][]byte, 0, len(txnIDs))
 	var err error
 	for _, txnID := range txnIDs {
@@ -8475,7 +8539,7 @@ func userLevelLockContext(proc *process.Process, timeout float64) (context.Conte
 		return ctx, func() {}, lockpb.WaitPolicy_FastFail
 	}
 	if timeout > 0 {
-		ctx, cancel := context.WithTimeout(ctx, time.Duration(timeout*float64(time.Second)))
+		ctx, cancel := context.WithTimeoutCause(ctx, time.Duration(timeout*float64(time.Second)), nil)
 		return ctx, cancel, lockpb.WaitPolicy_Wait
 	}
 	return ctx, func() {}, lockpb.WaitPolicy_Wait
@@ -8938,7 +9002,7 @@ func ReleaseUserLevelLocksOnSessionClose(proc *process.Process) {
 func releaseUserLevelLocksOnSessionCloseWithTimeout(proc *process.Process, timeout time.Duration) {
 	backoff := userLevelLockDetachedCleanupInitialBackoff
 	for {
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		ctx, cancel := context.WithTimeoutCause(context.Background(), timeout, nil)
 		_, err := releaseAllUserLevelLocksWithContext(ctx, proc)
 		cancel()
 		if err == nil {
@@ -8951,7 +9015,7 @@ func releaseUserLevelLocksOnSessionCloseWithTimeout(proc *process.Process, timeo
 			return
 		}
 		connID := userLevelLockConnectionID(proc)
-		handoffCtx, handoffCancel := context.WithTimeout(context.Background(), timeout)
+		handoffCtx, handoffCancel := context.WithTimeoutCause(context.Background(), timeout, nil)
 		handoffOK := handoffDetachedUserLevelLockCleanups(handoffCtx, proc.GetLockService(), userLevelLockOwnerCandidates(proc), connID, states)
 		handoffCancel()
 		if handoffOK {

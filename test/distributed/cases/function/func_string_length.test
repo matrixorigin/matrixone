@@ -85,3 +85,8 @@ INSERT INTO t2 VALUES ('1234589002');
 SELECT LENGTH(s) FROM t2;
 drop table t1;
 drop table t2;
+drop table if exists length_bit;
+create table length_bit (id int, b bit(8), c bit(9), d bit(64));
+insert into length_bit values (1,b'11111111',b'1',b'0'),(2,null,null,null);
+select length(b) as len, octet_length(c) as octets, char_length(d) as chars, character_length(c) as characters_n, bit_length(c) as bits_n from length_bit order by id;
+drop table length_bit;

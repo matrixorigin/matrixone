@@ -2736,9 +2736,12 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		keepKeys := builder.groupingProjections[node]
 		var neededProj []int32
 
+		// INSERT IGNORE admission reads the full positional suffix
+		// of its projector, including columns not needed by the writer.
+		admission := node.UpdateCountCtx != nil && node.UpdateCountCtx.Column >= 0
 		for i, expr := range node.ProjectList {
 			globalRef := [2]int32{projectTag, int32(i)}
-			if !keepKeys && colRefCnt[globalRef] == 0 {
+			if !admission && !keepKeys && colRefCnt[globalRef] == 0 {
 				continue
 			}
 
@@ -3336,7 +3339,7 @@ func (builder *QueryBuilder) removeUnnecessaryProjections(nodeID int32) int32 {
 		node.Children[i] = builder.removeUnnecessaryProjections(childID)
 	}
 
-	if node.NodeType != plan.Node_PROJECT {
+	if node.NodeType != plan.Node_PROJECT || node.UpdateCountCtx != nil {
 		return nodeID
 	}
 	childNodeID := node.Children[0]
@@ -5177,7 +5180,13 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		ctx, nodeID, resultLen, len(boundHavingList) != 0, notCacheable, boundOrderBys,
 		boundCountExpr, boundOffsetExpr, rankOption,
 	)
-	if deferScalarProjection {
+	insertOrder, deferInsertProjection := builder.insertIgnoreOutputOrder(ctx, nodeID, boundOrderBys, boundCountExpr, boundOffsetExpr, rankOption)
+	if deferInsertProjection {
+		nodeID = builder.appendSortNode(ctx, nodeID, insertOrder)
+		node := builder.qry.Nodes[nodeID]
+		node.Limit, node.Offset = boundCountExpr, boundOffsetExpr
+		nodeID, err = builder.appendProjectionNode(ctx, nodeID, notCacheable, allowDemand)
+	} else if deferScalarProjection {
 		// ORDER BY is proven to use only the current input. Select the output
 		// rows first, then evaluate scalar-set projections for those rows.
 		// Keep pagination on its own node even without ORDER BY. The domain
@@ -5252,7 +5261,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	}
 
 	// append result PROJECT node
-	if builder.qry.Nodes[nodeID].NodeType != plan.Node_PROJECT {
+	if deferInsertProjection || builder.qry.Nodes[nodeID].NodeType != plan.Node_PROJECT {
 		nodeID = builder.appendResultProjectionNode(ctx, nodeID, resultLen, resultSourceTag, !isRoot)
 	} else {
 		ctx.results = ctx.projects

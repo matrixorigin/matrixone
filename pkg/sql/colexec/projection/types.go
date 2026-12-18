@@ -26,8 +26,10 @@ import (
 var _ vm.Operator = new(Projection)
 
 type Projection struct {
-	ctr         container
-	ProjectList []*plan.Expr
+	OrderWarnings bool
+	warningRows   uint64
+	ctr           container
+	ProjectList   []*plan.Expr
 	vm.OperatorBase
 
 	maxAllocSize int
@@ -71,6 +73,7 @@ type container struct {
 }
 
 func (projection *Projection) Reset(proc *process.Process, pipelineFailed bool, err error) {
+	projection.warningRows = 0
 	for i := range projection.ctr.projExecutors {
 		if projection.ctr.projExecutors[i] != nil {
 			projection.ctr.projExecutors[i].ResetForNextQuery()

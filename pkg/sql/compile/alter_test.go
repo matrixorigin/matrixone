@@ -609,6 +609,145 @@ func (w alterCopyAutoIncrEpochWorkspace) SupportsAutoIncrEpochFence() bool {
 	return w.supported
 }
 
+func TestAppendAlterAutoIncrementReqsRespectsMax(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	resultMP := mpool.MustNewZero()
+	maxSQL := "select cast(coalesce(max(case when `id` > 0 then `id` else 0 end), 0) as unsigned) from `resolved_db`.`dept`"
+	spyExec := &alterCopyInsertSpyExecutor{results: map[string]executor.Result{
+		maxSQL: newAlterCopyFixedResult(t, resultMP, types.T_uint64.ToType(), []uint64{140}),
+	}}
+	c := newAlterCopyPrecheckCompile(t, ctrl, spyExec)
+	tableDef := &plan.TableDef{
+		TblId: 7,
+		Name:  "dept",
+		Cols: []*plan.ColDef{{
+			Name: "id",
+			Typ:  plan.Type{Id: int32(types.T_uint64), AutoIncr: true},
+		}},
+	}
+	autoSvc := mock_frontend.NewMockAutoIncrementService(ctrl)
+	autoSvc.EXPECT().SetOffset(
+		incrservice.WithAutoIncrementEpoch(c.proc.Ctx, 1, c.proc.GetTxnOperator()),
+		tableDef.TblId,
+		"id",
+		uint64(140),
+		c.proc.GetTxnOperator(),
+	).Return(nil)
+	autoSvc.EXPECT().DiscardOffsetReset(
+		gomock.Any(),
+		tableDef.TblId,
+		c.proc.GetTxnOperator(),
+	).Return(nil)
+	setTestAutoIncrementService(t, c.proc.GetService(), autoSvc)
+
+	cleanup := newAlterCopyAutoIncrementCleanup(c)
+	var reqs []*api.AlterTableReq
+	require.NoError(t, c.appendAlterAutoIncrementReqs(
+		"resolved_db", tableDef, tableDef, 6, tableDef.TblId, 99, cleanup, &reqs,
+	))
+	require.Equal(t, []string{maxSQL}, spyExec.executedSQLs)
+	require.Len(t, reqs, 1)
+	require.Equal(t, uint64(6), reqs[0].GetDbId())
+	require.Equal(t, tableDef.TblId, reqs[0].GetTableId())
+	require.Equal(t, uint64(140), reqs[0].GetUpdateAutoIncrement().GetOffset())
+	require.Zero(t, reqs[0].GetUpdateAutoIncrement().GetEpoch(),
+		"disttae must assign the actual next catalog epoch when applying the request")
+	require.Zero(t, resultMP.CurrNB(), "the internal MAX result must be closed")
+
+	statementErr := errors.New("later ALTER step failed")
+	cleanup.finish(&statementErr)
+	require.ErrorContains(t, statementErr, "later ALTER step failed")
+}
+
+func TestAppendAlterAutoIncrementReqsRejectsLegacyTNBeforeQuery(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	spyExec := &alterCopyInsertSpyExecutor{}
+	c := newAlterCopyPrecheckCompile(t, ctrl, spyExec)
+	legacyTxn := mock_frontend.NewMockTxnOperator(ctrl)
+	legacyTxn.EXPECT().GetWorkspace().Return(alterCopyAutoIncrEpochWorkspace{})
+	c.proc.Base.TxnOperator = legacyTxn
+	tableDef := &plan.TableDef{Name: "dept", Cols: []*plan.ColDef{{
+		Name: "id",
+		Typ:  plan.Type{Id: int32(types.T_uint64), AutoIncr: true},
+	}}}
+
+	var reqs []*api.AlterTableReq
+	err := c.appendAlterAutoIncrementReqs(
+		"test", tableDef, tableDef, 6, 7, 99, newAlterCopyAutoIncrementCleanup(c), &reqs,
+	)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), err)
+	require.Empty(t, spyExec.executedSQLs)
+	require.Empty(t, reqs)
+}
+
+func TestAppendAlterAutoIncrementReqsDiscardsResetAfterCancellation(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	resultMP := mpool.MustNewZero()
+	maxSQL := "select cast(coalesce(max(case when `id` > 0 then `id` else 0 end), 0) as unsigned) from `test`.`dept`"
+	spyExec := &alterCopyInsertSpyExecutor{results: map[string]executor.Result{
+		maxSQL: newAlterCopyFixedResult(t, resultMP, types.T_uint64.ToType(), []uint64{40}),
+	}}
+	c := newAlterCopyPrecheckCompile(t, ctrl, spyExec)
+	ctx, cancel := context.WithCancel(c.proc.Ctx)
+	defer cancel()
+	c.proc.Ctx = ctx
+	c.proc.ReplaceTopCtx(ctx)
+	tableDef := &plan.TableDef{TblId: 7, Name: "dept", Cols: []*plan.ColDef{{
+		Name: "id",
+		Typ:  plan.Type{Id: int32(types.T_uint64), AutoIncr: true},
+	}}}
+	autoSvc := mock_frontend.NewMockAutoIncrementService(ctrl)
+	autoSvc.EXPECT().SetOffset(
+		incrservice.WithAutoIncrementEpoch(ctx, 1, c.proc.GetTxnOperator()), tableDef.TblId, "id", uint64(99), c.proc.GetTxnOperator(),
+	).DoAndReturn(func(context.Context, uint64, string, uint64, client.TxnOperator) error {
+		cancel()
+		return nil
+	})
+	autoSvc.EXPECT().DiscardOffsetReset(
+		gomock.Any(), tableDef.TblId, c.proc.GetTxnOperator(),
+	).Return(nil)
+	setTestAutoIncrementService(t, c.proc.GetService(), autoSvc)
+
+	cleanup := newAlterCopyAutoIncrementCleanup(c)
+	var reqs []*api.AlterTableReq
+	err := c.appendAlterAutoIncrementReqs(
+		"test", tableDef, tableDef, 6, tableDef.TblId, 99, cleanup, &reqs,
+	)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, reqs)
+	cleanup.finish(&err)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, resultMP.CurrNB())
+}
+
+func TestAppendAlterAutoIncrementReqsRejectsNarrowedOverflow(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	resultMP := mpool.MustNewZero()
+	maxSQL := "select cast(coalesce(max(case when `id` > 0 then `id` else 0 end), 0) as unsigned) from `test`.`dept`"
+	spyExec := &alterCopyInsertSpyExecutor{results: map[string]executor.Result{
+		maxSQL: newAlterCopyFixedResult(t, resultMP, types.T_uint64.ToType(), []uint64{0}),
+	}}
+	c := newAlterCopyPrecheckCompile(t, ctrl, spyExec)
+	tableDef := &plan.TableDef{TblId: 7, Name: "dept", Cols: []*plan.ColDef{{
+		Name: "id",
+		Typ:  plan.Type{Id: int32(types.T_uint8), AutoIncr: true},
+	}}}
+	autoSvc := mock_frontend.NewMockAutoIncrementService(ctrl)
+	autoSvc.EXPECT().SetOffset(
+		gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(),
+	).Times(0)
+	setTestAutoIncrementService(t, c.proc.GetService(), autoSvc)
+
+	var reqs []*api.AlterTableReq
+	err := c.appendAlterAutoIncrementReqs(
+		"test", tableDef, tableDef, 6, tableDef.TblId, 300,
+		newAlterCopyAutoIncrementCleanup(c), &reqs,
+	)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), err)
+	require.Empty(t, reqs)
+	require.Zero(t, resultMP.CurrNB())
+}
+
 func TestReconcileAlterCopyAutoIncrementUsesStableIdentityAndSafeBounds(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	resultMP := mpool.MustNewZero()
@@ -652,7 +791,7 @@ func TestReconcileAlterCopyAutoIncrementUsesStableIdentityAndSafeBounds(t *testi
 
 	cleanup := newAlterCopyAutoIncrementCleanup(c)
 	require.NoError(t, c.reconcileAlterCopyAutoIncrement(
-		"test", srcDef.TblId, mapCloneAutoIncrColumns(srcDef, copyDef, true), copyDef, copyRel, cleanup,
+		"test", srcDef, mapCloneAutoIncrColumns(srcDef, copyDef, true), copyDef, copyRel, cleanup,
 	))
 	require.Equal(t, []string{sourceOffsetSQL, reusedMaxSQL, renamedMaxSQL}, spyExec.executedSQLs)
 	require.Zero(t, resultMP.CurrNB(), "all internal SQL results must be closed")
@@ -678,7 +817,7 @@ func TestReconcileAlterCopyAutoIncrementRejectsLegacyTN(t *testing.T) {
 	}}}
 
 	err := c.reconcileAlterCopyAutoIncrement(
-		"test", 0, nil, copyDef,
+		"test", nil, nil, copyDef,
 		mock_frontend.NewMockRelation(ctrl),
 		newAlterCopyAutoIncrementCleanup(c),
 	)
@@ -705,7 +844,7 @@ func TestReconcileAlterCopyAutoIncrementSkipsHiddenAndRejectsNarrowedOverflow(t 
 		setTestAutoIncrementService(t, c.proc.GetService(), autoSvc)
 
 		require.NoError(t, c.reconcileAlterCopyAutoIncrement(
-			"test", 0, nil, copyDef, copyRel, newAlterCopyAutoIncrementCleanup(c),
+			"test", nil, nil, copyDef, copyRel, newAlterCopyAutoIncrementCleanup(c),
 		))
 		require.Empty(t, spyExec.executedSQLs)
 	})
@@ -733,7 +872,7 @@ func TestReconcileAlterCopyAutoIncrementSkipsHiddenAndRejectsNarrowedOverflow(t 
 		setTestAutoIncrementService(t, c.proc.GetService(), autoSvc)
 
 		err := c.reconcileAlterCopyAutoIncrement(
-			"test", srcDef.TblId, mapCloneAutoIncrColumns(srcDef, copyDef, true), copyDef, copyRel, newAlterCopyAutoIncrementCleanup(c),
+			"test", srcDef, mapCloneAutoIncrColumns(srcDef, copyDef, true), copyDef, copyRel, newAlterCopyAutoIncrementCleanup(c),
 		)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), err)
 		require.Zero(t, resultMP.CurrNB(), "all internal SQL results must be closed")
@@ -773,7 +912,7 @@ func TestReconcileAlterCopyAutoIncrementStopsAfterCancellation(t *testing.T) {
 	setTestAutoIncrementService(t, c.proc.GetService(), autoSvc)
 
 	err := c.reconcileAlterCopyAutoIncrement(
-		"test", 0, nil, copyDef, copyRel, newAlterCopyAutoIncrementCleanup(c),
+		"test", nil, nil, copyDef, copyRel, newAlterCopyAutoIncrementCleanup(c),
 	)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, []string{firstMaxSQL}, spyExec.executedSQLs)

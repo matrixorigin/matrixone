@@ -180,7 +180,12 @@ func executeResultRowStmt(ses *Session, execCtx *ExecCtx) (err error) {
 	}
 	switch statement := execCtx.stmt.(type) {
 	case *tree.Select:
-
+		// Binary/text EXECUTE resolves its underlying statement during compile.
+		if isStandaloneSleep(statement) && execCtx.proc.GetSessionInfo().BeginSleep == nil {
+			if rt := ses.getRoutine(); rt != nil {
+				defer rt.armSleep(execCtx.proc.GetSessionInfo())()
+			}
+		}
 		columns, colDefs, err = getSelectColumnsAndResultColumns(execCtx.reqCtx, execCtx.cw)
 		if err != nil {
 			ses.Error(execCtx.reqCtx,
@@ -377,7 +382,7 @@ func (resper *MysqlResp) respStreamResultRow(ses *Session,
 	case *tree.Select:
 		ses.AddSeqValues(execCtx.proc)
 		ses.SetSeqLastValue(execCtx.proc)
-		err2 := resper.mysqlRrWr.WriteEOFOrOK(0, checkMoreResultSet(ses.getStatusAfterTxnIsEnded(), execCtx.isLastStmt))
+		err2 := resper.mysqlRrWr.WriteEOFOrOK(ses.statementWarningCount(), checkMoreResultSet(ses.getStatusAfterTxnIsEnded(), execCtx.isLastStmt))
 		if err2 != nil {
 			err = moerr.NewInternalErrorf(execCtx.reqCtx, "routine send response failed. error:%v ", err2)
 			logStatementStatus(execCtx.reqCtx, ses, execCtx.stmt, fail, err)

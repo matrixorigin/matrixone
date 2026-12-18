@@ -34,7 +34,8 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 		defer cancel()
 		cn, err := c.GetCNService(0)
 		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port)
+		db, err := sql.Open("mysql", dsn)
 		require.NoError(t, err)
 		defer db.Close()
 		conn, err := db.Conn(ctx)
@@ -133,6 +134,34 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.NoError(t, e)
 			require.EqualValues(t, 4, n)
 			require.Equal(t, []string{"2"}, read(t, "select count(*) from no_pk where v=3", 1))
+		})
+		t.Run("repeated_role_counts", func(t *testing.T) {
+			resetT(t)
+			found, err := sql.Open("mysql", dsn+name+"?clientFoundRows=true")
+			require.NoError(t, err)
+			defer found.Close()
+
+			// Count each transition against the preceding image, even when
+			// the last alias restores the original value. CLIENT_FOUND_ROWS
+			// counts each (alias, RowID) once, including ignored conflicts.
+			for _, tc := range []struct {
+				exec  func(context.Context, string, ...any) (sql.Result, error)
+				query string
+				want  int64
+			}{
+				{conn.ExecContext, "update t x join t y on x.id=1 and y.id=1 set x.v=111,y.v=1000", 2},
+				{conn.ExecContext, "update t x join t y on x.id=1 and y.id=1 set x.v=111,y.v=111", 1},
+				{conn.ExecContext, "update t x join t y on x.id=1 and y.id=1 set x.v=111,y.v=111", 0},
+				{found.ExecContext, "update t x join t y on x.id=1 set x.v=x.v,y.v=y.v", 4},
+				{found.ExecContext, "update ignore t x join t y on x.id=1 and y.id=1 set x.k=20,y.k=30", 2},
+			} {
+				res, err := tc.exec(ctx, tc.query)
+				require.NoError(t, err, tc.query)
+				n, err := res.RowsAffected()
+				require.NoError(t, err)
+				require.Equal(t, tc.want, n, tc.query)
+			}
+			require.Equal(t, []string{"1,10,111", "2,20,2000", "3,30,3000"}, read(t, "select id,k,v from t order by id", 3))
 		})
 		t.Run("absent_repeated_role", func(t *testing.T) {
 			resetT(t)

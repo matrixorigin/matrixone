@@ -306,10 +306,54 @@ set session group_concat_max_len = 1024;
 prepare group_concat_max_len_stmt from 'select group_concat(s order by s separator "") from group_concat_max_len_01';
 set session group_concat_max_len = 5;
 execute group_concat_max_len_stmt;
+show warnings;
 set session group_concat_max_len = 1024;
 execute group_concat_max_len_stmt;
+show warnings;
 deallocate prepare group_concat_max_len_stmt;
 set session group_concat_max_len = 5;
 select group_concat(s order by s separator '') from group_concat_max_len_01;
 set session group_concat_max_len = 1024;
 drop table group_concat_max_len_01;
+
+-- Independent calls report each cut, including a cut inside a multibyte value.
+drop table if exists group_concat_warning_01;
+create table group_concat_warning_01 (id int primary key, s varchar(16));
+insert into group_concat_warning_01 values (1, 'éé'), (2, '中中'), (3, 'abcd');
+set session group_concat_max_len = 8;
+select group_concat(s order by id separator '|') as val, hex(group_concat(s order by id separator '|')) as bytes_hex
+from group_concat_warning_01;
+show warnings;
+
+-- A cut in the SELECT must not relax strict assignment of an invalid ENUM.
+set @group_concat_saved_mode = @@sql_mode;
+set session sql_mode = 'STRICT_TRANS_TABLES';
+drop table if exists group_concat_warning_dst;
+create table group_concat_warning_dst (e enum('A','B'), val varchar(16));
+insert into group_concat_warning_dst select 'C', group_concat(s order by id separator '|') from group_concat_warning_01;
+select count(*) as rows_written from group_concat_warning_dst;
+
+-- ORDER BY reuses the selected call. Strict writes fail even without retained warnings.
+set session group_concat_max_len = 4;
+update group_concat_warning_01 set s = 'abcde' where id = 1;
+select group_concat(s order by id) as g from group_concat_warning_01 order by group_concat(s order by id);
+show warnings;
+select group_concat(s order by id) as g from group_concat_warning_01 order by g;
+show warnings;
+insert into group_concat_warning_dst select 'A', group_concat(s) from group_concat_warning_01 where id = 1;
+show warnings;
+set session max_error_count = 0;
+set session sql_mode = 'STRICT_ALL_TABLES';
+insert into group_concat_warning_dst select 'A', group_concat(s order by id) from group_concat_warning_01;
+select count(*) as rows_written from group_concat_warning_dst;
+set session max_error_count = default;
+insert ignore into group_concat_warning_dst select 'A', group_concat(s order by id) from group_concat_warning_01;
+show warnings;
+set session sql_mode = '';
+insert into group_concat_warning_dst select 'B', group_concat(s order by id) from group_concat_warning_01;
+show warnings;
+select e, val from group_concat_warning_dst order by e;
+drop table group_concat_warning_dst;
+set session sql_mode = @group_concat_saved_mode;
+set session group_concat_max_len = 1024;
+drop table group_concat_warning_01;

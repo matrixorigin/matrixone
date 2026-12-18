@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -145,6 +146,7 @@ func NewCompile(
 	c.stmt = stmt
 	c.addr = addr
 	c.isInternal = isInternal
+	c.clientFoundRows = isInternal
 	c.cnLabel = cloneCNLabels(cnLabel)
 	// SessionInfo is shared by local child processes and serialized for remote
 	// scopes. Keep a separate snapshot because Compile.Release clears cnLabel.
@@ -244,7 +246,12 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 
 	c.fill = fill
 	c.sql = sql
+	c.clientFoundRows = c.isInternal
 	c.affectRows.Store(0)
+	if c.updateChanged != nil {
+		c.updateChanged.Store(0)
+	}
+	c.insertCounts.reset()
 	c.executionGeneration = 0
 	c.retryTimes = 0
 	c.anal.Reset(c.isPrepare, c.IsTpQuery())
@@ -327,6 +334,7 @@ func (c *Compile) clear() {
 	c.MessageBoard = c.MessageBoard.Reset()
 	c.fuzzys = c.fuzzys[:0]
 	c.scopes = c.scopes[:0]
+	c.deferredPercentiles = nil
 	c.pn = nil
 	c.publishedView = nil
 	c.disableRetry = false
@@ -335,6 +343,8 @@ func (c *Compile) clear() {
 	c.executionGeneration = 0
 	c.retryTimes = 0
 	c.affectRows.Store(0)
+	c.updateChanged = nil
+	c.insertCounts = insertRowCounts{}
 	c.addr = ""
 	c.db = ""
 	c.tenant = ""
@@ -365,6 +375,7 @@ func (c *Compile) clear() {
 	c.startAt = time.Time{}
 	c.needLockMeta = false
 	c.isInternal = false
+	c.clientFoundRows = false
 	c.resourceAttemptOwnerEligible = false
 	c.allocationAccountRegistry = nil
 	c.allocationAccountLimit = 0
@@ -387,6 +398,7 @@ func (c *Compile) clear() {
 	c.alterCopyReplanner = nil
 	c.disableDropAutoIncrement = false
 	c.keepAutoIncrement = 0
+	c.keepAutoIncrementEpoch = 0
 	c.replacementTable = defines.TableIdentity{}
 	c.lastInsertIDBaseline = 0
 	c.disableLock = false
@@ -631,7 +643,7 @@ func (c *Compile) IsSingleScope(ss []*Scope) bool {
 	return len(ss) == 1 && ss[0].NodeInfo.Mcpu == 1
 }
 
-// SetClientFoundRows supplies the negotiated MySQL counting mode for ODKU.
+// SetClientFoundRows supplies the negotiated MySQL counting mode for UPDATE and ODKU.
 func (c *Compile) SetClientFoundRows(found bool) {
 	c.clientFoundRows = found
 }
@@ -663,6 +675,9 @@ func (c *Compile) printPipeline() {
 // 1. lock table.
 // 2. init data source.
 func (c *Compile) prePipelineInitializer() (err error) {
+	if err = c.resolveDeferredPercentiles(); err != nil {
+		return err
+	}
 	if err = c.beginImportMemory(); err != nil {
 		return err
 	}
@@ -1149,6 +1164,24 @@ func (c *Compile) shouldPrePipelineLockTable(target *plan.LockTarget) bool {
 func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	var err error
 	c.compiledRightSingleNodes = nil
+	for index, node := range qry.Nodes {
+		if node == nil || node.UpdateCountCtx == nil || node.UpdateCountCtx.Column != plan2.CountIgnoreSourceRows {
+			continue
+		}
+		projects, values := plan2.InsertWarningSources(qry.Nodes, int32(index))
+		c.insertWarningProjects = make(map[*plan.Node]bool, len(projects))
+		for _, project := range projects {
+			c.insertWarningProjects[project] = true
+		}
+		c.insertWarningValues = make(map[*plan.Node]bool, len(values))
+		for _, value := range values {
+			c.insertWarningValues[value] = true
+		}
+		break
+	}
+	defer func() {
+		c.insertWarningProjects, c.insertWarningValues = nil, nil
+	}()
 	var streams plan2.PublishedViewStreams
 	if c.publishedView != nil {
 		streams = c.publishedView.streams
@@ -1408,6 +1441,19 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
 		ss = c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, ss)))
+		if node.UpdateCountCtx != nil {
+			if node.UpdateCountCtx.Column >= 0 {
+				return c.compileOrderedIgnore(ss, node)
+			}
+			ordinal := -1
+			if node.UpdateCountCtx.Column == plan2.CountOrderedChecks {
+				ordinal = len(node.ProjectList) - 1
+			}
+			ss, err = c.compileInsertCount(ss, node.UpdateCountCtx.Column, ordinal)
+			if err != nil {
+				return nil, err
+			}
+		}
 		return ss, nil
 	case plan.Node_AGG:
 		ss, err = c.compilePlanScope(step, node.Children[0], nodes)
@@ -1497,7 +1543,17 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
 		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
-		ss = c.compileProjection(node, c.compileRestrict(node, c.compileSort(node, ss)))
+		ss = c.compileSort(node, ss)
+		if node.UpdateCountCtx != nil {
+			if len(node.OrderBy) != 1 || node.OrderBy[0].Expr.GetCol() == nil {
+				return nil, moerr.NewInternalErrorNoCtx("missing INSERT IGNORE source ordinal")
+			}
+			ss, err = c.compileInsertCount(ss, node.UpdateCountCtx.Column, int(node.OrderBy[0].Expr.GetCol().ColPos))
+			if err != nil {
+				return nil, err
+			}
+		}
+		ss = c.compileProjection(node, c.compileRestrict(node, ss))
 		return ss, nil
 	case plan.Node_PARTITION:
 		ss, err = c.compilePlanScope(step, node.Children[0], nodes)
@@ -1684,6 +1740,15 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 			return nil, err
 		}
 		ss = c.compileProjection(node, ss)
+		if node.UpdateCountCtx != nil && !c.isInternal {
+			if c.updateChanged == nil {
+				c.updateChanged = &atomic.Uint64{}
+			}
+			// Legacy joined UPDATE has one producer for each distinct target.
+			changed := c.updateChanged
+			count := &updateunique.Count{Column: int(node.UpdateCountCtx.Column), Publish: func(n uint64) { changed.Add(n) }}
+			ss = c.compileDMLCount(ss, count)
+		}
 		return ss, nil
 	case plan.Node_VECTOR_QUERY_TOP:
 		return c.compileVectorQueryTop(step, node, nodes, curNodeIdx)
@@ -4006,6 +4071,7 @@ func (c *Compile) compileValueScan(node *plan.Node) ([]*Scope, error) {
 	if err != nil {
 		return nil, err
 	}
+	op.OrderWarnings = c.insertWarningValues[node]
 	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	ds.setRootOperator(op)
 	c.anal.isFirst = false
@@ -4257,6 +4323,19 @@ func (c *Compile) compileProjection(node *plan.Node, ss []*Scope) []*Scope {
 	}
 
 	ss = c.ensureCoordinatorOnlyFunctions(node, ss)
+
+	if c.insertWarningProjects[node] {
+		// Row offsets must count the same merged stream as the INSERT.
+		if !c.scopesRunOnCoordinator(ss) || ss[0].IsRemote {
+			ss = []*Scope{c.newMergeScope(c.groupShuffleBucketsByCNIfNeeded(ss))}
+		}
+		op := constructProjection(node)
+		op.OrderWarnings = true
+		op.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+		ss[0].setRootOperator(op)
+		c.anal.isFirst = false
+		return ss
+	}
 
 	for i := range ss {
 		rootOp := ss[i].RootOp
@@ -4545,7 +4624,7 @@ func (c *Compile) compileUnion(node *plan.Node, left []*Scope, right []*Scope) (
 	left = append(left, right...)
 	rs := c.newMergeScope(left)
 	currentFirstFlag := c.anal.isFirst
-	op := constructGroup(gn, true, c.proc)
+	op := c.constructGroup(gn, true)
 	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(op)
 	if len(gn.GroupBy) != len(node.ProjectList) {
@@ -5434,7 +5513,7 @@ func (c *Compile) compileWin(node *plan.Node, ss []*Scope) []*Scope {
 	// Keep the window on one coordinator pipeline. An already serial local
 	// input needs neither a connector nor another merge receiver.
 	ss = c.singleCoordinatorInput(ss)
-	arg := constructWindow(c.proc.Ctx, node, c.proc)
+	arg := c.constructWindow(node)
 	arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
 	ss[0].setRootOperator(arg)
 	c.anal.isFirst = false
@@ -5445,7 +5524,7 @@ func (c *Compile) compileTimeWin(node *plan.Node, ss []*Scope) []*Scope {
 	rs := c.newMergeScope(ss)
 
 	currentFirstFlag := c.anal.isFirst
-	arg := constructTimeWindow(c.proc.Ctx, node, c.proc)
+	arg := c.constructTimeWindow(node)
 	arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(arg)
 	c.anal.isFirst = false
@@ -5593,14 +5672,14 @@ func (c *Compile) compileSample(node *plan.Node, ss []*Scope) []*Scope {
 func (c *Compile) compileTPGroup(node *plan.Node, ss []*Scope, ns []*plan.Node) []*Scope {
 	currentFirstFlag := c.anal.isFirst
 	if ss[0].HasPartialResults {
-		op := constructGroup(node, false, c.proc)
+		op := c.constructGroup(node, false)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
 		arg := constructMergeGroup(node, op.Aggs)
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(arg)
 	} else {
-		op := constructGroup(node, true, c.proc)
+		op := c.constructGroup(node, true)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
 	}
@@ -5633,7 +5712,7 @@ func (c *Compile) compileMergeGroup(node *plan.Node, ss []*Scope, ns []*plan.Nod
 		mergeToGroup := c.newMergeScope(ss)
 
 		currentFirstFlag := c.anal.isFirst
-		op := constructGroup(node, false, c.proc)
+		op := c.constructGroup(node, false)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		mergeToGroup.setRootOperator(op)
 		c.anal.isFirst = false
@@ -5652,7 +5731,7 @@ func (c *Compile) compileMergeGroup(node *plan.Node, ss []*Scope, ns []*plan.Nod
 
 		currentFirstFlag := c.anal.isFirst
 		for i := range ss {
-			op := constructGroup(node, false, c.proc)
+			op := c.constructGroup(node, false)
 			op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			ss[i].setRootOperator(op)
 
@@ -5683,7 +5762,7 @@ func (c *Compile) compileOrderedGroupConcat(
 	ss = c.mergeShuffleScopesIfNeeded(ss, false)
 	rs := c.newMergeScope(ss)
 	currentFirstFlag := c.anal.isFirst
-	op := constructGroup(node, true, c.proc)
+	op := c.constructGroup(node, true)
 	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(op)
 	c.anal.isFirst = false
@@ -5734,7 +5813,7 @@ func (c *Compile) compileLocalShuffleGroup(node *plan.Node, inputSS []*Scope, no
 	shuffleArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	inputSS[0].setRootOperator(shuffleArg)
 
-	groupOp := constructGroup(node, true, c.proc)
+	groupOp := c.constructGroup(node, true)
 	groupOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	inputSS[0].setRootOperator(groupOp)
 
@@ -5746,7 +5825,7 @@ func (c *Compile) compileShuffleGroup(node *plan.Node, inputSS []*Scope, nodes [
 	if node.Stats.HashmapStats.ShuffleMethod == plan.ShuffleMethod_Reuse {
 		currentFirstFlag := c.anal.isFirst
 		for i := range inputSS {
-			op := constructGroup(node, true, c.proc)
+			op := c.constructGroup(node, true)
 			op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			inputSS[i].setRootOperator(op)
 		}
@@ -5801,7 +5880,7 @@ func (c *Compile) compileShuffleGroup(node *plan.Node, inputSS []*Scope, nodes [
 
 	currentIsFirst := c.anal.isFirst
 	for i := range shuffleGroups {
-		groupOp := constructGroup(node, true, c.proc)
+		groupOp := c.constructGroup(node, true)
 		groupOp.SetAnalyzeControl(c.anal.curNodeIdx, currentIsFirst)
 		shuffleGroups[i].setRootOperator(groupOp)
 	}
@@ -6070,6 +6149,33 @@ func icebergInsertNeedsSingleWriterMerge(ss []*Scope, currentCN engine.Node) boo
 
 func (c *Compile) compileMultiUpdate(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 	ss = c.fenceODKUWriterInput(ss)
+	if len(node.UpdateCtxList) > 0 && node.UpdateCtxList[0].SkipInsertOnNullPk &&
+		plan2.ReplaceReportsRowCounts(node.UpdateCtxList[0].TableDef) {
+		// REPLACE can also emit delete-only rows for conflicting unique keys.
+		// Count only rows the main writer inserts, before writer fan-out.
+		// Hidden index targets publish no affected rows and get no counters.
+		main := node.UpdateCtxList[0]
+		if main.InsertPkColIdx < 0 || int(main.InsertPkColIdx) >= len(main.InsertCols) {
+			return nil, moerr.NewInternalErrorNoCtx("invalid REPLACE primary key column")
+		}
+		c.insertCounts.replaceInserts = &atomic.Uint64{}
+		ss = c.compileDMLCount(ss, &updateunique.Count{
+			Mode:    updateunique.CountNonNull,
+			Column:  int(main.InsertCols[main.InsertPkColIdx].ColPos),
+			Publish: c.insertCounts.replaceInserts.Store,
+		})
+		if node.UpdateCountCtx != nil && node.UpdateCountCtx.Column == plan2.CountDistinctReplaceDeletes {
+			if len(main.DeleteCols) == 0 {
+				return nil, moerr.NewInternalErrorNoCtx("missing REPLACE old row ID")
+			}
+			c.insertCounts.replaceDeletes = &atomic.Uint64{}
+			ss = c.compileDMLCount(ss, &updateunique.Count{
+				Mode:    updateunique.CountDistinctRowIDs,
+				Column:  int(main.DeleteCols[0].ColPos),
+				Publish: c.insertCounts.replaceDeletes.Store,
+			})
+		}
+	}
 	// Determine whether to Write S3
 	toWriteS3 := node.Stats.GetOutcnt()*float64(SingleLineSizeEstimate) >
 		float64(DistributedThreshold) || c.anal.qry.LoadWriteS3
@@ -6443,6 +6549,18 @@ func (c *Compile) compileSinkScanNode(node *plan.Node, curNodeIdx int32) ([]*Sco
 	return []*Scope{rs}, nil
 }
 
+// Count once at a coordinator-local boundary. The operator publishes only
+// on successful EOF, into a counter owned by this compilation attempt.
+func (c *Compile) compileDMLCount(ss []*Scope, count *updateunique.Count) []*Scope {
+	if len(ss) != 1 || ss[0].NodeInfo.Mcpu != 1 || ss[0].IsRemote || !sameExecutionAddr(ss[0].NodeInfo.Addr, c.addr) {
+		ss = []*Scope{c.newMergeScope(c.groupShuffleBucketsByCNIfNeeded(ss))}
+	}
+	count.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+	ss[0].setRootOperator(count)
+	c.anal.isFirst = false
+	return ss
+}
+
 func (c *Compile) compileSinkNode(node *plan.Node, ss []*Scope, step int32) ([]*Scope, error) {
 	receivers := c.getStepRegs(step)
 	if len(receivers) == 0 {
@@ -6467,6 +6585,9 @@ func (c *Compile) compileSinkNode(node *plan.Node, ss []*Scope, step int32) ([]*
 			return nil, moerr.NewInternalErrorNoCtx("recursive repeated UPDATE count source")
 		}
 		count := &updateunique.Count{Column: int(node.UpdateCountCtx.Column), Publish: c.addAffectedRows}
+		if node.UpdateCountCtx.Column == plan2.CountSourceRows {
+			count.Mode, count.Column = updateunique.CountRows, 0
+		}
 		count.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
 		rs.setRootOperator(count)
 		c.anal.isFirst = false

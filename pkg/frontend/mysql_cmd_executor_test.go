@@ -132,7 +132,7 @@ func TestDoComQueryPrepareMultiReplacesPreviousDiagnostics(t *testing.T) {
 }
 
 func TestResetDiagnosticsForStatementLifecycle(t *testing.T) {
-	ses := &Session{errInfo: &errInfo{maxCnt: MoDefaultErrorCount}}
+	ses := &Session{errInfo: &errInfo{maxCnt: MoDefaultErrorCount, total: 65536}}
 	execCtx := &ExecCtx{}
 	input := &UserInput{}
 
@@ -144,6 +144,9 @@ func TestResetDiagnosticsForStatementLifecycle(t *testing.T) {
 
 	resetDiagnosticsForStatement(ses, execCtx, input, &tree.Select{})
 	require.Zero(t, ses.diagnosticsSnapshot().length())
+	count, err := ses.GetSessionSysVar("warning_count")
+	require.NoError(t, err)
+	require.Equal(t, uint64(65537), count)
 
 	ses.appendErrorDiagnostic(1001, "internal error")
 	input.isInternalInput = true
@@ -180,7 +183,7 @@ func TestDiagnosticBudgetRetainsAnOrderedPrefix(t *testing.T) {
 	// would no longer be a prefix of the statement's diagnostics.
 	ses.appendErrorDiagnostic(1062, "")
 	require.Equal(t, []process.WarningDiagnostic{{Level: "Note", Code: 1291, Message: "a"}}, ses.diagnosticsSnapshot().records)
-	require.EqualValues(t, 2, ses.SetNewResponse(OkResponse, 0, int(COM_QUERY), nil, true).warnings)
+	require.EqualValues(t, 3, ses.SetNewResponse(OkResponse, 0, int(COM_QUERY), nil, true).warnings)
 	ses.errInfo.total = 1 << 16
 	require.Equal(t, uint16(math.MaxUint16), ses.SetNewResponse(OkResponse, 0, int(COM_QUERY), nil, true).warnings)
 	require.Zero(t, ses.SetNewResponse(ErrorResponse, 0, int(COM_QUERY), nil, true).warnings)

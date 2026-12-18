@@ -116,9 +116,15 @@ type ClientConn interface {
 	Close() error
 }
 
+// Match main's replay budget. Once exceeded, transfer cannot reconstruct
+// the session, so keep the client on the current CN.
+const maxSetJournalBytes = 64 << 10
+
 type migration struct {
-	setVarStmtMap map[string]struct{}
-	setVarStmts   []string
+	setVarStmtMap       map[string]struct{}
+	setVarStmts         []string
+	setVarIntervalStart int
+	setVarJournalBytes  int
 }
 
 type clientConnOption func(*clientConn)
@@ -474,7 +480,7 @@ func (c *clientConn) BuildConnWithServer(ctx context.Context, prevAddr string) (
 	}
 	if prevAddr != "" {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, defaultTransferTimeout)
+		ctx, cancel = context.WithTimeoutCause(ctx, defaultTransferTimeout, nil)
 		defer cancel()
 	}
 	var transientLease *protocolMemoryLease
@@ -726,7 +732,7 @@ func (c *clientConn) KillCurrentBackendConn(sc ServerConn) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(ctx, defaultTransferTimeout)
+	ctx, cancel := context.WithTimeoutCause(ctx, defaultTransferTimeout, nil)
 	defer cancel()
 	return c.connAndExec(
 		ctx,
@@ -769,27 +775,55 @@ func (c *clientConn) handleKill(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(ctx, defaultTransferTimeout)
+	ctx, cancel := context.WithTimeoutCause(ctx, defaultTransferTimeout, nil)
 	defer cancel()
 	return c.connAndExec(ctx, cn, e.stmt, resp, protocolMemoryCritical)
 }
 
-// handleSetVar handles the set variable event.
+// Event acknowledgement only releases the client pipe to send the query.
+// The server pipe owns publication after a successful terminal response.
 func (c *clientConn) handleSetVar(e *setVarEvent) error {
 	defer e.notify()
-	_, ok := c.migration.setVarStmtMap[e.stmt]
-	if ok {
-		for i := 0; i < len(c.migration.setVarStmts); i++ {
-			if c.migration.setVarStmts[i] == e.stmt {
-				c.migration.setVarStmts = append(c.migration.setVarStmts[:i], c.migration.setVarStmts[i+1:]...)
-				i--
+	if c.tun == nil {
+		return moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
+	s := &c.tun.requestBoundary
+	s.Lock()
+	defer s.Unlock()
+	if !s.inFlight || s.command != frontend.COM_QUERY || s.ambiguous || e.unsupported {
+		s.replayUnsafe = true
+	}
+	if !s.replayUnsafe {
+		s.pendingSet = pendingSet{journal: &c.migration, stmt: e.stmt, remaining: e.statements, orderingBarrier: e.orderingBarrier}
+	}
+	return nil
+}
+
+func (m *migration) recordSetVar(stmt string, orderingBarrier bool) bool {
+	if !orderingBarrier {
+		if _, ok := m.setVarStmtMap[stmt]; ok {
+			for i := m.setVarIntervalStart; i < len(m.setVarStmts); i++ {
+				if m.setVarStmts[i] == stmt {
+					copy(m.setVarStmts[i:], m.setVarStmts[i+1:])
+					m.setVarStmts[len(m.setVarStmts)-1] = stmt
+					return true
+				}
 			}
 		}
-	} else {
-		c.migration.setVarStmtMap[e.stmt] = struct{}{}
 	}
-	c.migration.setVarStmts = append(c.migration.setVarStmts, e.stmt)
-	return nil
+	if len(stmt) > maxSetJournalBytes-m.setVarJournalBytes {
+		m.setVarStmtMap, m.setVarStmts = nil, nil
+		return false
+	}
+	m.setVarJournalBytes += len(stmt)
+	m.setVarStmts = append(m.setVarStmts, stmt)
+	if orderingBarrier {
+		clear(m.setVarStmtMap)
+		m.setVarIntervalStart = len(m.setVarStmts)
+	} else {
+		m.setVarStmtMap[stmt] = struct{}{}
+	}
+	return true
 }
 
 func (c *clientConn) handleQuitEvent(ctx context.Context) error {
@@ -828,7 +862,7 @@ func (c *clientConn) handleQuitEventInternal(ctx context.Context, waitClientPipe
 		if pauseCtx == nil {
 			pauseCtx = context.Background()
 		}
-		pauseCtx, cancel := context.WithTimeout(pauseCtx, defaultTransferTimeout)
+		pauseCtx, cancel := context.WithTimeoutCause(pauseCtx, defaultTransferTimeout, nil)
 		defer cancel()
 		if csp != nil {
 			if err := csp.seal(); err != nil {
@@ -851,10 +885,11 @@ func (c *clientConn) handleQuitEventInternal(ctx context.Context, waitClientPipe
 		// COM_QUIT is cacheable only at a clean request/response boundary. A
 		// client can pipeline QUIT behind an outstanding query; pausing s2c then
 		// publishing that backend would leave the old response in the socket for
-		// the next generation's SET CONNECTION ID to consume. With c2s sealed and
-		// s2c stopped this state can no longer change, so discard conservatively.
-		busy, silentPending := c.tun.requestStatus()
-		if busy {
+		// the next generation's SET CONNECTION ID to consume. Once both pipes
+		// are quiescent, discard an uncertain stream. The cache can establish
+		// ordering with a PING when only silent commands are pending.
+		blocked, silentPending := c.tun.cacheReuseStatus()
+		if blocked {
 			discardBackend()
 			return
 		}

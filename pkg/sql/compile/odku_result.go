@@ -18,21 +18,24 @@ import (
 	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/util"
 )
 
 // odkuAttemptResult outlives operator Reset, but is never reused by a retry.
 // Only the coordinator action owner publishes, after its terminal EOF. Compile
 // consumes it after all statement consumers succeed, including writer sinks.
 type odkuAttemptResult struct {
-	state atomic.Uint32
-	rows  uint64
+	state  atomic.Uint32
+	rows   uint64
+	insert util.InsertRows
 }
 
-func (r *odkuAttemptResult) publish(rows uint64) error {
+func (r *odkuAttemptResult) publish(rows, records, duplicates uint64) error {
 	if !r.state.CompareAndSwap(0, 1) {
 		return moerr.NewInternalErrorNoCtx("ODKU affected rows published more than once")
 	}
 	r.rows = rows
+	r.insert = util.InsertRows{Records: records, Duplicates: duplicates}
 	r.state.Store(2)
 	return nil
 }

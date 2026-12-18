@@ -412,6 +412,7 @@ func runStringTemporalCast(
 
 func TestUnixTimestampZeroValueReturnsNull(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	proc.GetSessionInfo().TimeZone = time.UTC
 	varcharInput := []FunctionTestInput{
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{"0000-00-00 00:00:00"}, nil),
@@ -429,6 +430,14 @@ func TestUnixTimestampZeroValueReturnsNull(t *testing.T) {
 				NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{types.ZeroTimestamp}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, []bool{true}),
+			fn:     builtInUnixTimestamp,
+		},
+		{
+			name: "typed timestamp decimal",
+			inputs: []FunctionTestInput{
+				NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{types.ZeroTimestamp}, nil),
+			},
+			expect: NewFunctionTestResult(types.New(types.T_decimal128, 38, 6), false, []types.Decimal128{{}}, []bool{true}),
 			fn:     builtInUnixTimestamp,
 		},
 		{
@@ -452,10 +461,159 @@ func TestUnixTimestampZeroValueReturnsNull(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, tc.fn)
-			succeed, info := fcTC.Run()
+			succeed, info := fcTC.RunAndFree()
 			require.True(t, succeed, info)
 		})
 	}
+}
+
+func TestUnixTimestampTypedTimestampPreservesFraction(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.GetSessionInfo().TimeZone = time.UTC
+	ts, err := types.ParseTimestamp(time.UTC, "2024-02-29 23:59:59.999999", 6)
+	require.NoError(t, err)
+	ts0, err := types.ParseTimestamp(time.UTC, "2024-02-29 23:59:59", 0)
+	require.NoError(t, err)
+
+	fcTC := NewFunctionTestCase(
+		proc,
+		[]FunctionTestInput{
+			NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{ts}, nil),
+		},
+		NewFunctionTestResult(
+			types.New(types.T_decimal128, 38, 6),
+			false,
+			[]types.Decimal128{mustDecimal128(t, "1709251199.999999", 38, 6)},
+			[]bool{false},
+		),
+		builtInUnixTimestamp,
+	)
+	succeed, info := fcTC.RunAndFree()
+	require.True(t, succeed, info)
+
+	fcTC = NewFunctionTestCase(
+		proc,
+		[]FunctionTestInput{
+			NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{ts0, types.UnixToTimestamp(-1)}, nil),
+		},
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1709251199, 0}, []bool{false, false}),
+		builtInUnixTimestamp,
+	)
+	succeed, info = fcTC.RunAndFree()
+	require.True(t, succeed, info)
+}
+
+func TestUnixTimestampTypedTimestampDecimalNulls(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.GetSessionInfo().TimeZone = time.UTC
+	ts, err := types.ParseTimestamp(time.UTC, "2024-02-29 23:59:59.999999", 6)
+	require.NoError(t, err)
+	preEpoch := types.Timestamp(types.UnixToTimestamp(0) - 1)
+
+	fcTC := NewFunctionTestCase(
+		proc,
+		[]FunctionTestInput{
+			NewFunctionTestInput(
+				types.T_timestamp.ToTypeWithScale(6),
+				[]types.Timestamp{preEpoch, types.UnixToTimestamp(0), types.UnixMicroToTimestamp(1), ts},
+				[]bool{false, false, false, true},
+			),
+		},
+		NewFunctionTestResult(
+			types.New(types.T_decimal128, 38, 6),
+			false,
+			[]types.Decimal128{{}, {}, {B0_63: 1}, {}},
+			[]bool{false, false, false, true},
+		),
+		builtInUnixTimestamp,
+	)
+	succeed, info := fcTC.RunAndFree()
+	require.True(t, succeed, info)
+}
+
+func TestUnixTimestampDecimalEpochBoundary(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.GetSessionInfo().TimeZone = time.UTC
+	check := NewFunctionTestCase(proc, []FunctionTestInput{
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{
+			"1969-12-31 23:59:58.999999", "1969-12-31 23:59:59.999999",
+			"1970-01-01 00:00:00.000000", "1970-01-01 00:00:00.000001", "invalid",
+		}, nil),
+	}, NewFunctionTestResult(types.New(types.T_decimal128, 38, 6), false,
+		[]types.Decimal128{{}, {}, {}, {B0_63: 1}, {}},
+		[]bool{false, false, false, false, true}), builtInUnixTimestampVarcharToDecimal128)
+	ok, info := check.RunAndFree()
+	require.True(t, ok, info)
+}
+
+func TestUnixTimestampDecimalLegacyBoundary(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.GetSessionInfo().TimeZone = time.UTC
+	preEpochMinusHalf := int64(-500000)
+	check := NewFunctionTestCase(proc, []FunctionTestInput{
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{
+			"1969-12-31 23:59:59.500000",
+			"1970-01-01 00:00:00.000000",
+			"1970-01-01 00:00:00.000001",
+			"invalid",
+			"",
+		}, []bool{false, false, false, false, true}),
+	}, NewFunctionTestResult(types.New(types.T_decimal128, 38, 6), false,
+		[]types.Decimal128{
+			{B0_63: uint64(preEpochMinusHalf)},
+			{},
+			{B0_63: 1},
+			{},
+			{},
+		},
+		[]bool{false, true, false, true, true}), builtInUnixTimestampVarcharToDecimal128Legacy)
+	ok, info := check.RunAndFree()
+	require.True(t, ok, info)
+}
+
+func TestUnixTimestampWholeSecondEpochBoundary(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.GetSessionInfo().TimeZone = time.UTC
+	for _, tc := range []struct {
+		name string
+		run  fEvalFn
+		want FunctionTestResult
+	}{
+		{"integer", builtInUnixTimestampVarcharToInt64, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 0, 1, 0, 0}, []bool{false, false, false, true, true})},
+		{"decimal", builtInUnixTimestampVarcharToDecimal128, NewFunctionTestResult(types.New(types.T_decimal128, 38, 6), false, []types.Decimal128{{}, {}, {B0_63: 1000000}, {}, {}}, []bool{false, false, false, true, true})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := NewFunctionTestInput(types.T_varchar.ToType(), []string{
+				"1969-12-31 23:59:59", "1970-01-01 00:00:00", "1970-01-01 00:00:01", "invalid", "",
+			}, []bool{false, false, false, false, true})
+			check := NewFunctionTestCase(proc, []FunctionTestInput{input}, tc.want, tc.run)
+			ok, info := check.RunAndFree()
+			require.True(t, ok, info)
+		})
+	}
+}
+
+func TestUnixTimestampNoArgReturnsCurrentSecond(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	result := vector.NewFunctionResultWrapper(types.T_int64.ToType(), proc.Mp())
+	defer result.Free()
+	require.NoError(t, result.PreExtendAndReset(1))
+
+	before := time.Now().Unix()
+	require.NoError(t, builtInUnixTimestamp(nil, result, proc, 1, nil))
+	after := time.Now().Unix()
+
+	vec := result.GetResultVector()
+	require.False(t, vec.IsNull(0))
+	got := vector.MustFixedColNoTypeCheck[int64](vec)[0]
+	require.GreaterOrEqual(t, got, before)
+	require.LessOrEqual(t, got, after)
 }
 
 func TestZeroTemporalIntervalAndDayNumberFunctionsReturnNull(t *testing.T) {
@@ -757,5 +915,31 @@ func TestTimestampDiffZeroTemporalReturnsNull(t *testing.T) {
 			succeed, info := fcTC.Run()
 			require.True(t, succeed, info)
 		})
+	}
+}
+
+func TestUnixTimestampOverloadCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		args []types.Type
+		want int32
+	}{
+		{nil, 0},
+		{[]types.Type{types.T_timestamp.ToType()}, 5},
+		{[]types.Type{types.T_varchar.ToType(), types.T_int64.ToType()}, 6},
+		{[]types.Type{types.T_varchar.ToType(), types.T_decimal128.ToType()}, 7},
+		{[]types.Type{types.T_datetime.ToType()}, 5},
+	} {
+		bound, err := GetFunctionByName(t.Context(), "unix_timestamp", tc.args)
+		require.NoError(t, err)
+		require.Equal(t, encodeOverloadID(UNIX_TIMESTAMP, tc.want), bound.GetEncodedOverloadID())
+	}
+	_, ok := GetFunctionByIdWithoutError(encodeOverloadID(UNIX_TIMESTAMP, 4))
+	require.False(t, ok)
+	_, err := GetFunctionById(t.Context(), encodeOverloadID(UNIX_TIMESTAMP, 4))
+	require.Error(t, err)
+	for id, oid := range map[int32]types.T{1: types.T_int64, 2: types.T_int64, 3: types.T_decimal128} {
+		legacy, err := GetFunctionById(t.Context(), encodeOverloadID(UNIX_TIMESTAMP, id))
+		require.NoError(t, err)
+		require.Equal(t, oid, legacy.GetReturnTypeMethod()(nil).Oid)
 	}
 }

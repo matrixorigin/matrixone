@@ -874,7 +874,7 @@ func extractGeneratedAttr(col *tree.ColumnTableDef) *tree.AttributeGeneratedAlwa
 	return nil
 }
 
-func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []*ColDef, ctx context.Context) (*plan.GeneratedCol, error) {
+func generatedColumnDefinition(ctx context.Context, col *tree.ColumnTableDef) (*tree.AttributeGeneratedAlways, error) {
 	genAttr := extractGeneratedAttr(col)
 	if genAttr == nil {
 		return nil, nil
@@ -900,6 +900,16 @@ func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []
 			return nil, moerr.NewInvalidInputf(ctx, "generated column '%s' cannot have AUTO_INCREMENT", colNameOrigin)
 		}
 	}
+
+	return genAttr, nil
+}
+
+func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []*ColDef, ctx context.Context) (*plan.GeneratedCol, error) {
+	genAttr, err := generatedColumnDefinition(ctx, col)
+	if err != nil || genAttr == nil {
+		return nil, err
+	}
+	colNameOrigin := col.Name.ColNameOrigin()
 
 	// Generated expressions are bound by column position. Keep catalog-derived
 	// table names and nullability out of the persisted expression, including

@@ -123,7 +123,9 @@ type dmlPlanCtx struct {
 	// Recursive child actions still build their normal delete/update branches.
 	skipTargetDelete               bool
 	preserveUpdateSourceProjection bool
-	logicalAffectedRows            bool
+	repeatedUpdate                 bool
+	countChanges                   bool
+	automaticAssignments           int
 	asyncDatalinkAdmitted          bool
 	skipForeignKeyChecks           bool
 }
@@ -783,7 +785,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 
 		// delete origin table
 		pkPos, pkTyp := getPkPos(delCtx.tableDef, false)
-		delNodeInfo := makeDeleteNodeInfo(ctx, delCtx.objRef, delCtx.tableDef, delCtx.rowIdPos, !delCtx.logicalAffectedRows, pkPos, pkTyp, delCtx.lockTable)
+		delNodeInfo := makeDeleteNodeInfo(ctx, delCtx.objRef, delCtx.tableDef, delCtx.rowIdPos, !delCtx.repeatedUpdate, pkPos, pkTyp, delCtx.lockTable)
 		delNodeInfo.preserveProjection = delCtx.sourceTag != 0
 		lastNodeId, err = makeOneDeletePlan(builder, bindCtx, lastNodeId, delNodeInfo, false, false, canTruncate)
 		putDeleteNodeInfo(delNodeInfo)
@@ -1474,7 +1476,9 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						if err != nil {
 							return err
 						}
-						assertExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", []*Expr{isEmptyExpr, errExpr})
+						assertExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", []*Expr{
+							isEmptyExpr, errExpr, makePlan2StringConstExprWithType(foreignKeyRowIsReferencedAssert),
+						})
 						if err != nil {
 							return err
 						}
@@ -4162,7 +4166,12 @@ func makePreUpdateDeletePlan(
 
 	// append project Node to fetch the columns of this table
 	// in front of this projectList are update cols
-	projectProjection := make([]*Expr, len(delCtx.tableDef.Cols)+delCtx.updateColLength)
+	width := len(delCtx.tableDef.Cols) + delCtx.updateColLength
+	if delCtx.repeatedUpdate {
+		// The role projections already compared each accepted row image.
+		width++
+	}
+	projectProjection := make([]*Expr, width)
 	for i, col := range delCtx.tableDef.Cols {
 		projectProjection[i] = &plan.Expr{
 			Typ: col.Typ,
@@ -4176,13 +4185,13 @@ func makePreUpdateDeletePlan(
 		}
 	}
 	offset := len(delCtx.tableDef.Cols)
-	for i := 0; i < delCtx.updateColLength; i++ {
-		idx := delCtx.beginIdx + offset + i
+	for i := offset; i < width; i++ {
+		idx := delCtx.beginIdx + i
 		name := ""
 		if col, ok := lastNode.ProjectList[idx].Expr.(*plan.Expr_Col); ok {
 			name = col.Col.Name
 		}
-		projectProjection[offset+i] = &plan.Expr{
+		projectProjection[i] = &plan.Expr{
 			Typ: lastNode.ProjectList[idx].Typ,
 			Expr: &plan.Expr_Col{
 				Col: &plan.ColRef{
@@ -4370,7 +4379,6 @@ func makePreUpdateDeletePlan(
 
 	// lock old pk for delete statement
 	lastProjectList := getProjectionByLastNode(builder, lastNodeId)
-	originProjectListLen := len(lastProjectList)
 	pkPos, pkTyp := getPkPos(delCtx.tableDef, false)
 
 	lockTarget := &plan.LockTarget{
@@ -4386,6 +4394,24 @@ func makePreUpdateDeletePlan(
 		Children:    []int32{lastNodeId},
 		LockTargets: []*plan.LockTarget{lockTarget},
 	}
+	if delCtx.repeatedUpdate {
+		lockNode.ProjectList = lastProjectList
+	} else if delCtx.countChanges {
+		// Only top-level targets own counts, after per-target deduplication,
+		// outer-join null removal and CHECK filtering, before writer fan-out.
+		weight, err := builder.updateChangeWeight(delCtx.tableDef, lastProjectList, rowTag, delCtx.updatePositions(0))
+		if err != nil {
+			return -1, err
+		}
+		if weight != nil {
+			lockNode.ProjectList = append(lastProjectList, weight)
+		}
+	}
+	if len(lockNode.ProjectList) > 0 {
+		col := len(lockNode.ProjectList) - 1
+		lockNode.UpdateCountCtx = &plan.UpdateCountCtx{Column: int32(col)}
+		lastProjectList = lockNode.ProjectList[:col:col]
+	}
 	if rowTag != 0 {
 		lockNode.BindingTags = []int32{rowTag}
 	}
@@ -4397,6 +4423,16 @@ func makePreUpdateDeletePlan(
 		}
 		builder.preserveLockProjection[lastNodeId] = struct{}{}
 	}
+	if lockNode.UpdateCountCtx != nil {
+		// The count operator consumes the weight but forwards the whole batch.
+		// Index joins append RowID and key immediately after the OLD and SET slots.
+		lastNodeId = builder.appendNode(&Node{
+			NodeType:    plan.Node_PROJECT,
+			Children:    []int32{lastNodeId},
+			ProjectList: lastProjectList,
+		}, bindCtx)
+	}
+	originProjectListLen := len(lastProjectList)
 
 	//lock new pk for update statement (if update pk)
 	updatesPrimaryKey := false

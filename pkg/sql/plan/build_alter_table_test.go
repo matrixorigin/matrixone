@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -29,6 +30,118 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
+
+func newAutoIncrementAlterOptimizer() *MockOptimizer {
+	mock := NewMockOptimizer(false)
+	mock.ctxt.objects["auto_incr_t"] = &ObjectRef{
+		SchemaName: "constraint_test",
+		ObjName:    "auto_incr_t",
+	}
+	mock.ctxt.tables["auto_incr_t"] = &TableDef{
+		TableType: catalog.SystemOrdinaryRel,
+		TblId:     24532,
+		Name:      "auto_incr_t",
+		Cols: []*ColDef{
+			{
+				ColId:   0,
+				Name:    "id",
+				Primary: true,
+				Typ: plan.Type{
+					Id:       int32(types.T_uint64),
+					AutoIncr: true,
+				},
+				Default: &plan.Default{},
+			},
+			{
+				ColId:   1,
+				Name:    "v",
+				Typ:     plan.Type{Id: int32(types.T_int32)},
+				Default: &plan.Default{},
+			},
+		},
+		Pkey: &plan.PrimaryKeyDef{
+			PkeyColName: "id",
+			Cols:        []uint64{0},
+			Names:       []string{"id"},
+		},
+	}
+	return mock
+}
+
+func TestAlterTableAutoIncrementPlan(t *testing.T) {
+	for _, tc := range []struct {
+		sql        string
+		wantOffset uint64
+		wantCopy   bool
+	}{
+		{sql: `ALTER TABLE constraint_test.auto_incr_t AUTO_INCREMENT = 100;`, wantOffset: 99},
+		{sql: `ALTER TABLE constraint_test.auto_incr_t AUTO_INCREMENT = 0;`, wantOffset: 0},
+		{sql: `ALTER TABLE constraint_test.auto_incr_t AUTO_INCREMENT = 100, ALGORITHM = COPY;`, wantOffset: 99, wantCopy: true},
+		{sql: `ALTER TABLE constraint_test.auto_incr_t ADD COLUMN c int, AUTO_INCREMENT = 100;`, wantOffset: 99, wantCopy: true},
+		{sql: `ALTER TABLE constraint_test.auto_incr_t MODIFY COLUMN v BIGINT FIRST, AUTO_INCREMENT = 500;`, wantOffset: 499, wantCopy: true},
+		{sql: `ALTER TABLE constraint_test.auto_incr_t CHANGE COLUMN v payload BIGINT, AUTO_INCREMENT = 500;`, wantOffset: 499, wantCopy: true},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			p, err := buildSingleStmt(newAutoIncrementAlterOptimizer(), t, tc.sql)
+			require.NoError(t, err)
+			alter := p.GetDdl().GetAlterTable()
+			if tc.wantCopy {
+				require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
+				require.Equal(t, tc.wantOffset, alter.CopyTableDef.AutoIncrOffset)
+				require.Len(t, alter.Actions, 1)
+				require.Equal(t, tc.wantOffset, alter.Actions[0].GetAlterAutoIncrement().NewOffset)
+				copied := DeepCopyPlan(p)
+				require.Equal(t, tc.wantOffset,
+					copied.GetDdl().GetAlterTable().Actions[0].GetAlterAutoIncrement().NewOffset)
+				return
+			}
+			require.Equal(t, plan.AlterTable_INPLACE, alter.AlgorithmType)
+			require.Len(t, alter.Actions, 1)
+			require.Equal(t, tc.wantOffset, alter.Actions[0].GetAlterAutoIncrement().NewOffset)
+			copied := DeepCopyPlan(p)
+			require.Equal(t, tc.wantOffset,
+				copied.GetDdl().GetAlterTable().Actions[0].GetAlterAutoIncrement().NewOffset)
+		})
+	}
+}
+
+func TestReviewAutoIncrementNoUserColumn(t *testing.T) {
+	for _, suffix := range []string{"", ", algorithm=copy", ", comment='keep'", ", add column extra int"} {
+		mock := newAutoIncrementAlterOptimizer()
+		mock.ctxt.tables["auto_incr_t"].Cols[0].Typ.AutoIncr = false
+		p, err := buildSingleStmt(mock, t, "alter table constraint_test.auto_incr_t auto_increment=10"+suffix)
+		require.NoError(t, err)
+		alter := p.GetDdl().GetAlterTable()
+		for _, a := range alter.Actions {
+			require.Nil(t, a.GetAlterAutoIncrement())
+		}
+		switch suffix {
+		case ", add column extra int":
+			require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
+			require.NotNil(t, FindColumn(alter.CopyTableDef.Cols, "extra"))
+		case ", comment='keep'":
+			require.Len(t, alter.Actions, 1)
+			require.Equal(t, "keep", alter.Actions[0].GetAlterComment().NewComment)
+		default:
+			require.Equal(t, plan.AlterTable_INPLACE, alter.AlgorithmType)
+			require.Empty(t, alter.Actions)
+		}
+	}
+}
+
+func TestReviewRenameAutoIncrementCopy(t *testing.T) {
+	for _, options := range []string{"rename column id to k, auto_increment=500", "auto_increment=500, rename column id to k"} {
+		mock := newAutoIncrementAlterOptimizer()
+		mock.ctxt.tables["auto_incr_t"].Cols[0].OriginName = "id"
+		p, err := buildSingleStmt(mock, t, "alter table constraint_test.auto_incr_t "+options)
+		require.NoError(t, err)
+		alter := p.GetDdl().GetAlterTable()
+		require.Equal(t, plan.AlterTable_COPY, alter.AlgorithmType)
+		require.True(t, FindColumn(alter.CopyTableDef.Cols, "k").Typ.AutoIncr)
+		require.Equal(t, uint64(499), alter.CopyTableDef.AutoIncrOffset)
+		require.Contains(t, alter.InsertTmpDataSql, "`id`")
+	}
+}
 
 func TestAlterTable1(t *testing.T) {
 	//sql := "ALTER TABLE t1 ADD (d TIMESTAMP, e INT not null);"

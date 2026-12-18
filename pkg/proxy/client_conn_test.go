@@ -2531,40 +2531,15 @@ func Test_connectToBackend_UsesRouteSelectedOnlyForFirstLogin(t *testing.T) {
 
 func TestHandleSetVar(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	var cc clientConn
+	cc := &clientConn{tun: &tunnel{}}
 	cc.migration.setVarStmtMap = make(map[string]struct{})
-	e0 := &setVarEvent{
-		baseEvent: baseEvent{waitC: make(chan struct{}, 5)},
-		stmt:      "set autocommit=0",
+	const off, on = "set autocommit=0", "set autocommit=1"
+	for _, want := range [][]string{{off}, {off}, {off, on}, {on, off}, {off, on}} {
+		stageSetPacket(t, cc, want[len(want)-1])
+		cc.tun.trackServerResponse(makeOKPacket(8))
+		require.Len(t, cc.migration.setVarStmtMap, len(want))
+		require.Equal(t, want, cc.migration.setVarStmts)
 	}
-	require.NoError(t, cc.handleSetVar(e0))
-	require.Equal(t, 1, len(cc.migration.setVarStmtMap))
-	require.Equal(t, 1, len(cc.migration.setVarStmts))
-	require.Equal(t, e0.stmt, cc.migration.setVarStmts[len(cc.migration.setVarStmts)-1])
-
-	require.NoError(t, cc.handleSetVar(e0))
-	require.Equal(t, 1, len(cc.migration.setVarStmtMap))
-	require.Equal(t, 1, len(cc.migration.setVarStmts))
-	require.Equal(t, e0.stmt, cc.migration.setVarStmts[len(cc.migration.setVarStmts)-1])
-
-	e1 := &setVarEvent{
-		baseEvent: baseEvent{waitC: make(chan struct{}, 5)},
-		stmt:      "set autocommit=1",
-	}
-	require.NoError(t, cc.handleSetVar(e1))
-	require.Equal(t, 2, len(cc.migration.setVarStmtMap))
-	require.Equal(t, 2, len(cc.migration.setVarStmts))
-	require.Equal(t, e1.stmt, cc.migration.setVarStmts[len(cc.migration.setVarStmts)-1])
-
-	require.NoError(t, cc.handleSetVar(e0))
-	require.Equal(t, 2, len(cc.migration.setVarStmtMap))
-	require.Equal(t, 2, len(cc.migration.setVarStmts))
-	require.Equal(t, e0.stmt, cc.migration.setVarStmts[len(cc.migration.setVarStmts)-1])
-
-	require.NoError(t, cc.handleSetVar(e1))
-	require.Equal(t, 2, len(cc.migration.setVarStmtMap))
-	require.Equal(t, 2, len(cc.migration.setVarStmts))
-	require.Equal(t, e1.stmt, cc.migration.setVarStmts[len(cc.migration.setVarStmts)-1])
 }
 
 // testTimeoutRouter is a router that simulates timeout errors for all CN servers.
@@ -2762,6 +2737,25 @@ func handshakeCacheWireBackend(t *testing.T, capability uint32) (*serverConn, ne
 func TestClientConnCachePreservesHandshakeCapabilities(t *testing.T) {
 	const standard = frontend.CLIENT_PROTOCOL_41 | frontend.CLIENT_SECURE_CONNECTION
 	const deprecateEOF = standard | frontend.CLIENT_DEPRECATE_EOF
+	const foundRows = standard | frontend.CLIENT_FOUND_ROWS
+	for _, tc := range []struct {
+		name             string
+		cached, incoming uint32
+	}{
+		{"deprecated EOF then default", deprecateEOF, standard},
+		{"default then deprecated EOF", standard, deprecateEOF},
+		{"found rows then default", foundRows, standard},
+		{"default then found rows", standard, foundRows},
+		{"found rows with deprecated EOF", deprecateEOF | frontend.CLIENT_FOUND_ROWS, deprecateEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkCacheHandshakeProfiles(t, tc.cached, tc.incoming)
+		})
+	}
+}
+
+func checkCacheHandshakeProfiles(t *testing.T, cached, incoming uint32) {
+	t.Helper()
 	runTestWithNewConnCacheWithMaxNum(t, 2, 2, func(cache ConnCache) {
 		label := newLabelInfo(Tenant(frontend.GetDefaultTenant()), nil)
 		key, err := label.getHash()
@@ -2770,8 +2764,8 @@ func TestClientConnCachePreservesHandshakeCapabilities(t *testing.T) {
 			labelInfo: label,
 			username:  "u",
 		}
-		first, firstPeer := handshakeCacheWireBackend(t, deprecateEOF)
-		oldest, oldestPeer := handshakeCacheWireBackend(t, deprecateEOF)
+		first, firstPeer := handshakeCacheWireBackend(t, cached)
+		oldest, oldestPeer := handshakeCacheWireBackend(t, cached)
 		wrapped := &protocolMemoryServerConn{ServerConn: first}
 		require.True(t, cache.Push(t.Context(), "other-tenant", oldest, false, loginInfo))
 		require.True(t, cache.Push(t.Context(), key, wrapped, false, loginInfo))
@@ -2851,28 +2845,28 @@ func TestClientConnCachePreservesHandshakeCapabilities(t *testing.T) {
 			}
 		}
 
-		login(standard, fresh, nil, 0x0a10)
+		login(incoming, fresh, nil, 0x0a10)
 		require.Equal(t, 1, router.connectCalls)
 		require.Equal(t, 2, cache.Count())
 		require.Zero(t, checks)
 
-		probe, _ := handshakeCacheWireBackend(t, standard)
+		probe, _ := handshakeCacheWireBackend(t, incoming)
 		require.False(t, cache.Push(t.Context(), key, probe, false, loginInfo))
 		require.False(t, oldest.cacheClosed())
-		second, secondPeer := handshakeCacheWireBackend(t, standard)
+		second, secondPeer := handshakeCacheWireBackend(t, incoming)
 		require.True(t, cache.Push(t.Context(), key, second, false, loginInfo))
 		require.Equal(t, 2, cache.Count())
 		_, err = oldestPeer.Read(make([]byte, 1))
 		require.ErrorIs(t, err, io.EOF)
 		expectedCN = second.cnServer
-		login(standard, second, secondPeer, 0x0812)
+		login(incoming, second, secondPeer, 0x0812)
 		require.Equal(t, 1, cache.Count())
 		require.Equal(t, 1, router.connectCalls)
 		require.Positive(t, checks)
 
 		checks = 0
 		expectedCN = first.cnServer
-		login(deprecateEOF, wrapped, firstPeer, 0x0812)
+		login(cached, wrapped, firstPeer, 0x0812)
 		require.Zero(t, cache.Count())
 		require.Equal(t, 1, router.connectCalls)
 		require.Positive(t, checks)

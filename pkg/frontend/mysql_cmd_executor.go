@@ -1035,6 +1035,7 @@ func doSetVar(
 	preparedExpression bool,
 ) error {
 	assignments := sv.Assignments
+	indirect := execCtx.ses != nil && execCtx.ses.IsBackgroundSession()
 	if execCtx.migrationRuntimeVars != nil {
 		var err error
 		assignments, err = migrationSetAssignments(sv)
@@ -1042,6 +1043,26 @@ func doSetVar(
 			return err
 		}
 	}
+	// Mixed SETs containing a one-shot mode validate the whole list before
+	// publishing any assignment. The overlay exposes earlier values to RHS
+	// expressions without changing the live session.
+	var staged *setAssignmentValues
+	var publish []func() error
+	if setsNextTransactionReadOnly(sv) {
+		staged = &setAssignmentValues{
+			users:   make(map[string]*UserDefinedVar),
+			session: make(map[string]any),
+			global:  make(map[string]any),
+		}
+	}
+	apply := func(publishValue func() error) error {
+		if staged == nil {
+			return publishValue()
+		}
+		publish = append(publish, publishValue)
+		return nil
+	}
+	var nextMode tree.AccessModeType
 	for _, assign := range assignments {
 		_, useDefault := assign.Value.(*tree.DefaultVal)
 		if assign.SetNames {
@@ -1061,57 +1082,153 @@ func doSetVar(
 			if explicitCollation {
 				collation = assign.Reserved.String()
 			}
-			if err := ses.setNames(execCtx.reqCtx, charset, collation, explicitCollation); err != nil {
+			lookup := ses.GetSessionSysVar
+			if staged != nil {
+				lookup = func(name string) (any, error) {
+					if v, ok := staged.session[name]; ok {
+						return v, nil
+					}
+					return ses.GetSessionSysVar(name)
+				}
+			}
+			charset, collation, err := resolveSetNames(execCtx.reqCtx, charset, collation, explicitCollation, lookup)
+			if err != nil {
 				return err
 			}
-			if useDefault || defaultCollation {
-				ses.hasSessionDefault.Store(true)
+			if staged != nil {
+				staged.session["character_set_client"] = charset
+				staged.session["character_set_connection"] = charset
+				staged.session["character_set_results"] = charset
+				staged.session["collation_connection"] = collation
+			}
+			if err := apply(func() error {
+				ses.applySetNames(charset, collation)
+				if indirect || !canReplayMigrationAssignment(assign) {
+					ses.hasUnreplayableSessionSet.Store(true)
+				}
+				return nil
+			}); err != nil {
+				return err
 			}
 			continue
 		}
-		name := assign.Name
-		var value interface{}
+		name := canonicalSystemVariableName(assign.Name)
+		var value any
 		var userVarValueType types.Type
 		var err error
-
 		if assign.System && useDefault {
-			def, exists := gSysVarsDefs[canonicalSystemVariableName(name)]
+			def, exists := gSysVarsDefs[name]
 			if !exists {
 				return moerr.NewInternalErrorNoCtx(errorSystemVariableDoesNotExist())
 			}
 			value = def.Default
 			if !assign.Global && def.Scope == ScopeBoth {
 				value, err = ses.sessionSysVarDefault(execCtx.reqCtx, name)
-				if err != nil {
-					return err
+				if staged != nil {
+					if v, ok := staged.global[name]; ok {
+						value = v
+					}
 				}
 			}
 		} else {
-			value, err = getExprValueWithPrepareMeta(
-				assign.Value, ses, execCtx, preparedExpression,
-				&userVarValueType)
-			if err != nil {
-				return err
-			}
+			// Derived expression evaluation receives the same staging overlay.
+			execCtx.setAssignments = staged
+			value, err = getExprValueWithPrepareMeta(assign.Value, ses, execCtx, preparedExpression, &userVarValueType)
+			execCtx.setAssignments = nil
+		}
+		if err != nil {
+			return err
 		}
 
-		if !assign.System {
-			if err := ses.setUserDefinedVarWithType(name, value, sql, userVarValueType); err != nil {
+		if assign.SetsNextTransactionReadOnly() {
+			nextMode, err = nextTransactionReadOnlyMode(execCtx.reqCtx, assign.Name, value)
+			if err != nil {
 				return err
 			}
 			continue
 		}
-		if err := setSystemVariable(ses, execCtx, name, value, assign.Global); err != nil {
+		if !assign.System {
+			if staged != nil {
+				key := sqlcompat.ToLower(assign.Name)
+				previous := staged.users[key]
+				if previous == nil {
+					previous, _ = ses.lookupUserDefinedVar(key)
+				}
+				staged.users[key] = newUserDefinedVar(value, sql, userVarValueType, previous)
+			}
+			if err := apply(func() error {
+				return ses.setUserDefinedVarWithType(assign.Name, value, sql, userVarValueType)
+			}); err != nil {
+				return err
+			}
+			continue
+		}
+		if staged != nil {
+			if assign.Global {
+				if name != "clear_privilege_cache" {
+					if err := doCheckRole(execCtx.reqCtx, ses); err != nil {
+						return err
+					}
+					v, err := ses.validateGlobalSysVar(execCtx.reqCtx, assign.Name, value)
+					if err != nil {
+						return err
+					}
+					staged.global[name] = v
+				}
+			} else {
+				v, _, err := ses.validateSessionSysVar(execCtx.reqCtx, assign.Name, value)
+				if err != nil {
+					return err
+				}
+				if name == "time_zone" {
+					v, staged.timeZone, err = parseSessionTimeZone(execCtx.reqCtx, v.(string))
+					if err != nil {
+						return err
+					}
+				}
+				staged.session[name] = v
+				if name == "transaction_read_only" {
+					nextMode = tree.ACCESS_MODE_NONE
+				}
+			}
+		}
+		if err := apply(func() error {
+			if err := setSystemVariable(ses, execCtx, assign.Name, value, assign.Global); err != nil {
+				return err
+			}
+			if !assign.Global && (indirect || !canReplayMigrationAssignment(assign)) {
+				ses.hasUnreplayableSessionSet.Store(true)
+			}
+			return nil
+		}); err != nil {
 			return err
 		}
-		if useDefault && !assign.Global {
-			ses.hasSessionDefault.Store(true)
+	}
+	for _, publishValue := range publish {
+		if err := publishValue(); err != nil {
+			return err
 		}
 	}
+	execCtx.txnOpt.nextAccessMode = nextMode
 	return nil
 }
 
+type setAssignmentValues struct {
+	users    map[string]*UserDefinedVar
+	session  map[string]any
+	global   map[string]any
+	timeZone *time.Location
+}
+
+func expressionTimeZone(ses FeSession, staged *setAssignmentValues) *time.Location {
+	if staged != nil && staged.timeZone != nil {
+		return staged.timeZone
+	}
+	return ses.GetTimeZone()
+}
+
 func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, global bool) error {
+	originalName := name
 	name = canonicalSystemVariableName(name)
 	var vars *SystemVariables
 	if global {
@@ -1121,12 +1238,12 @@ func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, g
 		if err := doCheckRole(execCtx.reqCtx, ses); err != nil {
 			return err
 		}
-		if err := ses.SetGlobalSysVar(execCtx.reqCtx, name, value); err != nil {
+		if err := ses.SetGlobalSysVar(execCtx.reqCtx, originalName, value); err != nil {
 			return err
 		}
 		vars = ses.GetGlobalSysVars()
 	} else {
-		if err := ses.setSessionSysVar(execCtx.reqCtx, name, value, execCtx); err != nil {
+		if err := ses.setSessionSysVar(execCtx.reqCtx, originalName, value, execCtx); err != nil {
 			return err
 		}
 		vars = ses.GetSessionSysVars()
@@ -1873,7 +1990,7 @@ func previewQuerySchedulingWithSQLMode(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	previewCtx, cancel := context.WithTimeout(ctx, schedulingPreviewTimeout)
+	previewCtx, cancel := context.WithTimeoutCause(ctx, schedulingPreviewTimeout, nil)
 	defer cancel()
 	if ses == nil {
 		return compile.PreviewQueryScheduling(compile.SchedulingPreviewRequest{
@@ -3829,8 +3946,14 @@ func effectivePreparedSQLMode(owner FeSession, executionSes FeSession) string {
 	return sessionSQLModeForParser(owner)
 }
 
-func refreshStatementScopedSessionInfo(ses FeSession, proc *process.Process) {
-	refreshStatementScopedSessionInfoWithSQLMode(sessionSQLMode(ses), proc)
+func refreshStatementScopedSessionInfo(ses FeSession, proc *process.Process, assignments ...*setAssignmentValues) {
+	sqlMode := sessionSQLMode(ses)
+	if len(assignments) != 0 && assignments[0] != nil {
+		if mode, ok := assignments[0].session["sql_mode"].(string); ok {
+			sqlMode = mode
+		}
+	}
+	refreshStatementScopedSessionInfoWithSQLMode(sqlMode, proc)
 	if proc == nil || proc.Base == nil {
 		return
 	}
@@ -4526,6 +4649,11 @@ func executeStmtWithResponse(ses *Session,
 		}
 	}()
 
+	if isStandaloneSleep(execCtx.stmt) {
+		if rt := ses.getRoutine(); rt != nil {
+			defer rt.armSleep(execCtx.proc.GetSessionInfo())()
+		}
+	}
 	ses.SetQueryInProgress(true)
 	ses.SetQueryStart(time.Now())
 	ses.SetQueryInExecute(true)
@@ -4595,6 +4723,29 @@ func executeStmtWithWorkspace(ses FeSession,
 	if ses.IsDerivedStmt() {
 		return
 	}
+	// SET TRANSACTION configures a future transaction. Opening a workspace
+	// here would consume the previous setting or start an implicit txn.
+	if _, ok := execCtx.stmt.(*tree.SetTransaction); ok {
+		if client, ok := ses.(*Session); ok {
+			_, err = execInFrontend(client, execCtx)
+			return err
+		}
+	}
+	th := ses.GetTxnHandler()
+	var setsNextMode bool
+	txnStmt := execCtx.stmt
+	if client, ok := ses.(*Session); ok {
+		txnStmt, err = transactionStatement(client, execCtx)
+		if err != nil {
+			return err
+		}
+		setsNextMode = setsNextTransactionReadOnly(txnStmt)
+		if setsNextMode {
+			if err = th.checkNextTransactionAccessMode(execCtx.reqCtx); err != nil {
+				return err
+			}
+		}
+	}
 	var autocommit bool
 	var finishMaxExecutionTimer func(error) error
 	finishTxn := true
@@ -4619,6 +4770,9 @@ func executeStmtWithWorkspace(ses FeSession,
 		}
 		if finishTxn {
 			err = finishTxnFunc(ses, err, execCtx)
+		}
+		if mode := execCtx.txnOpt.nextAccessMode; setsNextMode && err == nil && mode != tree.ACCESS_MODE_NONE {
+			th.setNextTransactionAccessMode(mode)
 		}
 	}()
 
@@ -4668,7 +4822,7 @@ func executeStmtWithWorkspace(ses FeSession,
 	}
 
 	execCtx.txnOpt.autoCommit = autocommit
-	err = ses.GetTxnHandler().Create(execCtx)
+	err = th.create(execCtx, txnStmt, nil)
 	if err != nil {
 		return err
 	}
@@ -5235,7 +5389,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		ConnectionID:  uint64(resper.GetU32(CONNID)),
 		Database:      ses.GetDatabaseName(),
 		Version:       makeServerVersion(pu, version),
-		TimeZone:      ses.GetTimeZone(),
+		TimeZone:      expressionTimeZone(ses, execCtx.setAssignments),
 		StorageEngine: pu.StorageEngine,
 		LastInsertID:  ses.GetLastInsertID(),
 		SqlHelper:     ses.GetSqlHelper(),
@@ -5257,7 +5411,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 	proc.SetResolveVariableFunc(ses.txnCompileCtx.ResolveVariable)
 	proc.SetResolveVariableIsBinFunc(ses.txnCompileCtx.ResolveVariableIsBin)
 	proc.SetResolveVariablePrepareParamKindFunc(ses.txnCompileCtx.ResolveVariablePrepareParamKind)
-	refreshStatementScopedSessionInfo(ses, proc)
+	refreshStatementScopedSessionInfo(ses, proc, execCtx.setAssignments)
 	// Frontend client SQL — session-bound resolver. Procs constructed
 	// via pkg/sql/compile/sql_executor.go's NewTopProcess inherit
 	// IsFrontend from opts.IsFrontend() (default false → background);
@@ -5472,7 +5626,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 
 		// Authorization can run background SQL before executeStmtWithResponse.
 		// Refresh here for every statement, including multi-statement requests.
-		refreshStatementScopedSessionInfo(ses, proc)
+		refreshStatementScopedSessionInfo(ses, proc, execCtx.setAssignments)
 		tenant := ses.GetTenantNameWithStmt(stmt)
 		//skip PREPARE statement here
 		if ses.GetTenantInfo() != nil && !IsPrepareStatement(stmt) {
@@ -5498,6 +5652,12 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 			drop table test1;    <- has active transaction, error
 			                     <- has active transaction
 		*/
+		// Admit each client statement before opening a workspace. A rejected
+		// write must not roll back the previous statement in an explicit txn.
+		if err = enforceReadOnlyTxnAccessMode(ses, execCtx, currentInput, stmt); err != nil {
+			logStatementStatus(execCtx.reqCtx, ses, stmt, fail, err)
+			return err
+		}
 		if ses.GetTxnHandler().InActiveTxn() {
 			err = canExecuteStatementInUncommittedTransaction(execCtx.reqCtx, ses, stmt)
 			if err != nil {
@@ -5539,7 +5699,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		proc.Base.SessionInfo.CNLabels = maps.Clone(ses.getCNLabels())
 		proc.Base.SessionInfo.QuerySchedulingIntent = querySchedulingIntentForStatement(ses, schedulingSQL)
 
-		refreshStatementScopedSessionInfo(ses, proc)
+		refreshStatementScopedSessionInfo(ses, proc, execCtx.setAssignments)
 		_, createView := stmt.(*tree.CreateView)
 		_, alterView := stmt.(*tree.AlterView)
 		if !singleStatement && (createView || alterView) {
@@ -5582,7 +5742,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 				return recordParseError(nextInput, nextErr)
 			}
 			execCtx.input = nextInput
-			refreshStatementScopedSessionInfo(ses, proc)
+			refreshStatementScopedSessionInfo(ses, proc, execCtx.setAssignments)
 			nextCWs, nextErr := GetComputationWrapper(execCtx, ses.GetDatabaseName(),
 				ses.GetUserName(),
 				pu.StorageEngine,

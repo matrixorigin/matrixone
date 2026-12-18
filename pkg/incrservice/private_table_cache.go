@@ -41,14 +41,8 @@ type lazyPrivateTableCache struct {
 	mu struct {
 		sync.Mutex
 		cache incrTableCache
-		build *privateCacheBuild
+		build *tableCacheBuild
 	}
-}
-
-type privateCacheBuild struct {
-	ready chan struct{}
-	cache incrTableCache
-	err   error
 }
 
 func newLazyPrivateTableCache(
@@ -62,14 +56,14 @@ func newLazyPrivateTableCache(
 }
 
 func (c *lazyPrivateTableCache) load(ctx context.Context) (incrTableCache, error) {
+	c.mu.Lock()
 	c.lifecycle.Lock()
 	retired := c.lifecycle.retired
 	c.lifecycle.Unlock()
 	if retired {
+		c.mu.Unlock()
 		return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
-
-	c.mu.Lock()
 	if c.mu.cache != nil {
 		cache := c.mu.cache
 		cache.acquire()
@@ -79,27 +73,15 @@ func (c *lazyPrivateTableCache) load(ctx context.Context) (incrTableCache, error
 	if c.mu.build != nil {
 		build := c.mu.build
 		c.mu.Unlock()
-		select {
-		case <-build.ready:
-			if build.err != nil {
-				return nil, build.err
-			}
-			// Serialize the acquire with retire. A completed generation can
-			// be retired before this waiter is scheduled after ready closes.
-			c.mu.Lock()
-			if c.mu.cache != build.cache {
-				c.mu.Unlock()
-				return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
-			}
-			cache := build.cache
-			cache.acquire()
-			c.mu.Unlock()
-			return cache, nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		if err := build.wait(ctx); err != nil {
+			return nil, err
 		}
+		// A reset can retire this cache after ready closes.
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return build.acquireLocked(ctx, c.mu.cache)
 	}
-	build := &privateCacheBuild{ready: make(chan struct{})}
+	build := &tableCacheBuild{ready: make(chan struct{})}
 	c.mu.build = build
 	c.mu.Unlock()
 
@@ -146,20 +128,23 @@ func (c *lazyPrivateTableCache) release() {
 	c.lifecycle.users--
 	c.lifecycle.Unlock()
 }
-func (c *lazyPrivateTableCache) retire() {
+
+// detach seals the lazy wrapper and transfers ownership of the built
+// cache to the caller. It never starts a build or waits for one to finish.
+func (c *lazyPrivateTableCache) detach() incrTableCache {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.lifecycle.Lock()
-	if c.lifecycle.retired {
-		c.lifecycle.Unlock()
-		return
-	}
 	c.lifecycle.retired = true
 	c.lifecycle.closed = true
 	c.lifecycle.Unlock()
-	c.mu.Lock()
 	cache := c.mu.cache
 	c.mu.cache = nil
-	c.mu.Unlock()
-	if cache != nil {
+	return cache
+}
+
+func (c *lazyPrivateTableCache) retire() {
+	if cache := c.detach(); cache != nil {
 		cache.retire()
 	}
 }
@@ -172,10 +157,19 @@ func (c *lazyPrivateTableCache) insertAutoValues(ctx context.Context, tableID ui
 	defer cache.release()
 	return cache.insertAutoValues(ctx, tableID, vecs, rows, estimate)
 }
+func (c *lazyPrivateTableCache) acquireBuiltCache() incrTableCache {
+	c.mu.Lock()
+	cache := c.mu.cache
+	if cache != nil {
+		cache.acquire()
+	}
+	c.mu.Unlock()
+	return cache
+}
 func (c *lazyPrivateTableCache) currentValue(ctx context.Context, tableID uint64, col string) (uint64, error) {
-	cache, err := c.load(ctx)
-	if err != nil {
-		return 0, err
+	cache := c.acquireBuiltCache()
+	if cache == nil {
+		return nextColumnValue(c.cols, col), nil
 	}
 	defer cache.release()
 	return cache.currentValue(ctx, tableID, col)
@@ -189,9 +183,11 @@ func (c *lazyPrivateTableCache) getLastAllocateTS(ctx context.Context, colName s
 	return cache.getLastAllocateTS(ctx, colName)
 }
 func (c *lazyPrivateTableCache) adjust(ctx context.Context, cols []AutoColumn) error {
-	cache, err := c.load(ctx)
-	if err != nil {
-		return err
+	cache := c.acquireBuiltCache()
+	if cache == nil {
+		// GetColumns already read the reset offset in this transaction.
+		// Building the old table's cache would reserve an unused block.
+		return nil
 	}
 	defer cache.release()
 	return cache.adjust(ctx, cols)

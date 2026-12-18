@@ -58,6 +58,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -317,7 +319,9 @@ func TestKill(t *testing.T) {
 		isSleepSql: false,
 	}
 
-	sql5 := "select sleep(30);"
+	// This mock runner waits on request cancellation. Exercise a compound
+	// expression here: a standalone SLEEP must instead finish with scalar 1.
+	sql5 := "select sleep(30) + 0;"
 	resultSet[sql5] = &result{
 		gen: func(ses *Session) *MysqlResultSet {
 			return newMrsForSleep([][]interface{}{
@@ -447,7 +451,7 @@ func TestKill(t *testing.T) {
 	wgSleep.Add(1)
 
 	//===================================
-	//connection 1 exec : select sleep(30);
+	// Connection 1 runs a compound query that KILL QUERY must cancel.
 	go func() {
 		defer wgSleep.Done()
 		var resultId int
@@ -2474,6 +2478,101 @@ func splitProtocolPackets(t *testing.T, data []byte) [][]byte {
 		pos = end
 	}
 	return packets
+}
+
+func TestStatementClosePreservesExecutionWarnings(t *testing.T) {
+	ses := &Session{errInfo: &errInfo{total: 1}}
+	ses.SetCmd(COM_STMT_CLOSE)
+	resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.Deallocate{})
+	require.EqualValues(t, 1, ses.statementWarningCount())
+
+	// An explicit SQL DEALLOCATE is a new client statement.
+	ses.SetCmd(COM_QUERY)
+	resetDiagnosticsForStatement(ses, &ExecCtx{}, &UserInput{}, &tree.Deallocate{})
+	require.Zero(t, ses.statementWarningCount())
+}
+
+func TestSelectResultTerminatorWarningCount(t *testing.T) {
+	ses := newSes(gomock.NewController(t))
+	defer ses.Close()
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	for _, total := range []uint64{0, 0x102, 65536} {
+		ses.errInfo = &errInfo{total: total}
+		requireSelectTerminatorWarnings(t, ses, proc, uint16(min(total, 65535)))
+	}
+}
+
+func TestGroupConcatOrderByWireWarningCount(t *testing.T) {
+	ses := newSes(gomock.NewController(t))
+	defer ses.Close()
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	ctx := plan.NewMockOptimizer(true).CurrentContext()
+	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL,
+		"select group_concat(n_name order by n_nationkey) as g from nation order by group_concat(n_name order by n_nationkey)", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	p, err := plan.BuildPlan(ctx, stmt, false)
+	require.NoError(t, err)
+
+	// Finalize each planned call over one oversized row. A hidden aggregate
+	// for ORDER BY would add a second cut, even at zero retention.
+	budget := process.NewWarningDiagnosticBudget(4096)
+	ses.errInfo = &errInfo{budget: budget}
+	warnings := process.NewWarningDiagnosticBatch(0, true, budget)
+	defer warnings.Discard()
+	proc.SetWarningDiagnosticBatch(warnings)
+	value := testutil.MakeVarcharVector([]string{"abcde"}, nil, proc.Mp())
+	defer value.Free(proc.Mp())
+	id := testutil.MakeInt32Vector([]int32{1}, nil, proc.Mp())
+	defer id.Free(proc.Mp())
+	for _, node := range p.GetQuery().Nodes {
+		for _, expr := range node.AggList {
+			fn := expr.GetF()
+			agg, err := aggexec.MakeAgg(proc.Mp(), fn.Func.Obj, false, *value.GetType(), *id.GetType())
+			require.NoError(t, err)
+			defer agg.Free()
+			require.NoError(t, agg.SetExtraInformation(aggexec.AggregateConfig{
+				Type: fn.AggConfigType, Data: aggexec.EncodeGroupConcatOrderedConfig(fn.AggConfig, 4),
+			}, 0))
+			require.NoError(t, agg.GroupGrow(1))
+			require.NoError(t, agg.BulkFill(0, []*vector.Vector{value, id}))
+			vecs, err := colexec.FlushAggregate(proc, agg)
+			require.NoError(t, err)
+			for _, vec := range vecs {
+				vec.Free(proc.Mp())
+			}
+		}
+	}
+	ses.PublishWarningDiagnosticBatch(warnings)
+	require.Empty(t, ses.errInfo.records)
+	requireSelectTerminatorWarnings(t, ses, proc, 1)
+}
+
+func requireSelectTerminatorWarnings(t *testing.T, ses *Session, proc *process.Process, expected uint16) {
+	t.Helper()
+	wire := &prepareResponseCaptureConn{}
+	ioSession, err := NewIOSession(wire, getPu(""), "")
+	require.NoError(t, err)
+	defer ioSession.Close()
+	proto := NewMysqlClientProtocol("", 42, ioSession, 1024, getPu("").SV)
+	proto.SetSession(ses)
+	exec := &ExecCtx{reqCtx: proc.Ctx, stmt: &tree.Select{}, proc: proc, isLastStmt: true}
+	resp := NewMysqlResp(proto)
+	for _, cap := range []uint32{CLIENT_PROTOCOL_41, CLIENT_PROTOCOL_41 | CLIENT_DEPRECATE_EOF} {
+		proto.capability = cap
+		offset := 1
+		if cap&CLIENT_DEPRECATE_EOF != 0 {
+			offset = 5
+		}
+		wire.writes = nil
+		require.NoError(t, resp.respStreamResultRow(ses, exec))
+		packets := splitProtocolPackets(t, wire.writes)
+		require.Len(t, packets, 1)
+		require.Equal(t, byte(0xfe), packets[0][0])
+		require.Equal(t, expected, binary.LittleEndian.Uint16(packets[0][offset:]))
+	}
 }
 
 func readPrepareLenEncString(t *testing.T, data []byte, pos *int) string {

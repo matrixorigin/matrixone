@@ -113,6 +113,10 @@ func buildTableUpdate(stmt *tree.Update, ctx CompilerContext, isPrepareStmt bool
 	if err != nil {
 		return nil, err
 	}
+	lastNodeId, err = appendLegacyAutoUpdates(builder, queryBindCtx, updatePlanCtxs, lastNodeId)
+	if err != nil {
+		return nil, err
+	}
 	lastNodeId = appendGeneratedColumnsForUpdate(builder, queryBindCtx, updatePlanCtxs, lastNodeId, stmt.Ignore)
 	if stmt.From != nil && len(stmt.From.Tables) > 0 && tblInfo.needAggFilter {
 		partitionCols := fallbackUpdateFromDedupPartitionCols(updatePlanCtxs)
@@ -159,6 +163,7 @@ func buildTableUpdate(stmt *tree.Update, ctx CompilerContext, isPrepareStmt bool
 		upPlanCtx.beginIdx = beginIdx
 		upPlanCtx.sourceStep = sourceStep
 		upPlanCtx.checkMode = checkMode
+		upPlanCtx.countChanges = true
 
 		updateBindCtx := NewBindContext(builder, nil)
 		beginIdx = beginIdx + upPlanCtx.updateColLength + len(tableDef.Cols)
@@ -254,15 +259,6 @@ func rewriteUpdateQueryLastNode(builder *QueryBuilder, planCtxs []*dmlPlanCtx, l
 
 			} else {
 				pos := idx + colIdx
-				if col.OnUpdate != nil && col.OnUpdate.Expr != nil {
-					newDefExpr := DeepCopyExpr(col.OnUpdate.Expr)
-					err = replaceFuncId(builder.GetContext(), newDefExpr)
-					if err != nil {
-						return err
-					}
-					lastNode.ProjectList[pos] = newDefExpr
-				}
-
 				lastNode.ProjectList[pos], err = builder.forceProjectedAssignmentCastExpr(
 					lastNode.ProjectList[pos], lastNode.ProjectList[pos], col.Typ, isIgnore)
 				if err != nil {
@@ -986,3 +982,52 @@ func selectUpdateTables(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.
 // 	}
 // 	return filterExpr
 // }
+
+func (up *dmlPlanCtx) updatePositions(base int32) func(int, string) (int32, int32, bool) {
+	return func(i int, name string) (int32, int32, bool) {
+		pos, ok := up.updateColPosMap[name]
+		return base + int32(i), base + int32(pos), ok
+	}
+}
+
+// Legacy targets use adjacent OLD and SET slots. Extend each block without
+// shifting references to the child, which still has the original layout.
+func appendLegacyAutoUpdates(builder *QueryBuilder, ctx *BindContext, plans []*dmlPlanCtx, last int32) (int32, error) {
+	source := builder.qry.Nodes[last]
+	tag := source.BindingTags[0]
+	var project []*Expr
+	base, added := 0, 0
+	for _, up := range plans {
+		width := len(up.tableDef.Cols) + up.updateColLength
+		var same *Expr
+		for i, col := range up.tableDef.Cols {
+			if _, assigned := up.updateColPosMap[col.Name]; assigned || col.OnUpdate == nil || col.OnUpdate.Expr == nil {
+				continue
+			}
+			if project == nil {
+				project = getProjectionByLastNodeWithTag(builder, last, tag)
+			}
+			if same == nil {
+				var err error
+				same, err = builder.updateRowsEqual(up.tableDef, source.ProjectList, tag, up.updatePositions(int32(base)))
+				if err != nil {
+					return 0, err
+				}
+			}
+			old := GetColExpr(col.Typ, tag, int32(base+i))
+			value, err := builder.autoUpdateValue(col, old, same)
+			if err != nil {
+				return 0, err
+			}
+			project = slices.Insert(project, base+width+added, value)
+			up.updateColPosMap[col.Name] = len(up.tableDef.Cols) + up.updateColLength
+			up.updateColLength++
+			added++
+		}
+		base += width
+	}
+	if project == nil {
+		return last, nil
+	}
+	return builder.appendNode(&plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{last}, BindingTags: []int32{builder.genNewBindTag()}, ProjectList: project}, ctx), nil
+}

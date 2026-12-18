@@ -191,7 +191,7 @@ func DeepCopyUpdateCountCtx(ctx *plan.UpdateCountCtx) *plan.UpdateCountCtx {
 	if ctx == nil {
 		return nil
 	}
-	return &plan.UpdateCountCtx{Column: ctx.Column}
+	return proto.Clone(ctx).(*plan.UpdateCountCtx)
 }
 
 func DeepCopyLockTarget(target *plan.LockTarget) *plan.LockTarget {
@@ -875,6 +875,14 @@ func DeepCopyDataDefinition(old *plan.DataDefinition) *plan.DataDefinition {
 				}
 				AlterTable.Actions[i] = &plan.AlterTable_Action{
 					Action: AddFk,
+				}
+			case *plan.AlterTable_Action_AlterAutoIncrement:
+				AlterTable.Actions[i] = &plan.AlterTable_Action{
+					Action: &plan.AlterTable_Action_AlterAutoIncrement{
+						AlterAutoIncrement: &plan.AlterTableAutoIncrement{
+							NewOffset: act.AlterAutoIncrement.NewOffset,
+						},
+					},
 				}
 			}
 		}

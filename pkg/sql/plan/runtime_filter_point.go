@@ -337,11 +337,11 @@ func pointScalar(expr *plan.Expr) bool {
 	}
 	functionID, overload := function.DecodeOverloadID(fn.Func.Obj)
 	sourceType := types.T(fn.Args[0].Typ.Id)
-	// CAST has the ordinary and explicit scalar overloads. Restricting the
+	// Restrict this to the ordinary and explicit scalar overloads. Checking the
 	// index also keeps the existing index classifier safe on malformed plans.
 	// For example, timestamp-to-integer casts depend on the session timezone,
 	// whose interpretation need not be identical on all scan workers.
-	return functionID == function.CAST && (overload == 0 || overload == 1) &&
+	return functionID == function.CAST && (overload == 0 || overload == 1 || overload == function.DiagnosticExplicitCastOverload) &&
 		(sourceType.IsInteger() || sourceType.IsMySQLString()) &&
 		function.IfTypeCastSupported(sourceType, types.T(expr.Typ.Id))
 }

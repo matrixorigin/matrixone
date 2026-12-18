@@ -1576,24 +1576,16 @@ func constructFill(node *plan.Node) *fill.Fill {
 	return arg
 }
 
-func constructTimeWindow(_ context.Context, node *plan.Node, proc *process.Process) *timewin.TimeWin {
+func (c *Compile) constructTimeWindow(node *plan.Node) *timewin.TimeWin {
 	// The planner addresses this operator's output through the same layout,
 	// so derive both from BuildTimeWindowLayout rather than re-deriving here.
 	layout := plan2.BuildTimeWindowLayout(node)
-	aggregationExpressions := make([]aggexec.AggFuncExecExpression, 0, len(layout.AggIdx))
-	typs := make([]types.Type, 0, len(layout.AggIdx))
-	for _, aggIdx := range layout.AggIdx {
+	aggregationExpressions := make([]aggexec.AggFuncExecExpression, len(layout.AggIdx))
+	typs := make([]types.Type, len(layout.AggIdx))
+	for i, aggIdx := range layout.AggIdx {
 		f := node.AggList[aggIdx].Expr.(*plan.Expr_F)
-		isDistinct := (uint64(f.F.Func.Obj) & function.Distinct) != 0
-		functionID := int64(uint64(f.F.Func.Obj) & function.DistinctMask)
-		// Every slot the layout hands out must get an aggregate, or the
-		// operator's columns stop matching the positions the planner projects.
-		e := f.F.Args[0]
-		args, cfg := constructAggregateConfig(f.F, proc)
-		aggregationExpressions = append(
-			aggregationExpressions,
-			aggexec.MakeAggFunctionExpression(functionID, isDistinct, args, cfg))
-		typs = append(typs, vector.ProtoTypeToType(e.Typ))
+		c.initAggregate(&aggregationExpressions[i], f.F)
+		typs[i] = vector.ProtoTypeToType(f.F.Args[0].Typ)
 	}
 	wStart := layout.WStartSlot != plan2.TimeWindowSlotNone
 	wEnd := layout.WEndSlot != plan2.TimeWindowSlotNone
@@ -1652,18 +1644,12 @@ func resetTimeWindowTsColRef(expr *plan.Expr) {
 	}
 }
 
-func constructWindow(_ context.Context, node *plan.Node, proc *process.Process) *window.Window {
+func (c *Compile) constructWindow(node *plan.Node) *window.Window {
 	aggregationExpressions := make([]aggexec.AggFuncExecExpression, len(node.WinSpecList))
 
 	for i, expr := range node.WinSpecList {
 		f := expr.Expr.(*plan.Expr_W).W.WindowFunc.Expr.(*plan.Expr_F)
-		isDistinct := (uint64(f.F.Func.Obj) & function.Distinct) != 0
-		functionID := int64(uint64(f.F.Func.Obj) & function.DistinctMask)
-
-		configType := f.F.AggConfigType
-		args, cfg := constructAggregateConfig(f.F, proc)
-		aggregationExpressions[i] = aggexec.MakeAggFunctionExpression(
-			functionID, isDistinct, args, cfg, configType)
+		c.initAggregate(&aggregationExpressions[i], f.F, f.F.AggConfigType)
 	}
 	arg := window.NewArgument()
 	arg.Aggs = aggregationExpressions
@@ -1691,18 +1677,11 @@ func constructSample(node *plan.Node, outputRowCount bool) *sample.Sample {
 	panic("only support sample by rows / percent now.")
 }
 
-func constructGroup(node *plan.Node, needEval bool, proc *process.Process) *group.Group {
+func (c *Compile) constructGroup(node *plan.Node, needEval bool) *group.Group {
 	aggregationExpressions := make([]aggexec.AggFuncExecExpression, len(node.AggList))
 	for i, expr := range node.AggList {
 		if f, ok := expr.Expr.(*plan.Expr_F); ok {
-			isDistinct := (uint64(f.F.Func.Obj) & function.Distinct) != 0
-			functionID := int64(uint64(f.F.Func.Obj) & function.DistinctMask)
-
-			configType := f.F.AggConfigType
-			args, cfg := constructAggregateConfig(f.F, proc)
-
-			aggregationExpressions[i] = aggexec.MakeAggFunctionExpression(
-				functionID, isDistinct, args, cfg, configType)
+			c.initAggregate(&aggregationExpressions[i], f.F, f.F.AggConfigType)
 		}
 	}
 
@@ -1716,7 +1695,20 @@ func constructGroup(node *plan.Node, needEval bool, proc *process.Process) *grou
 	return arg
 }
 
-func constructAggregateConfig(f *plan.Function, proc *process.Process) ([]*plan.Expr, []byte) {
+type deferredPercentile struct {
+	expr *plan.Expr
+	agg  *aggexec.AggFuncExecExpression
+}
+
+func (c *Compile) initAggregate(dst *aggexec.AggFuncExecExpression, f *plan.Function, configType ...plan.AggregateConfigType) {
+	distinct := uint64(f.Func.Obj)&function.Distinct != 0
+	id := int64(uint64(f.Func.Obj) & function.DistinctMask)
+	args, cfg := c.constructAggregateConfig(f, dst)
+	*dst = aggexec.MakeAggFunctionExpression(id, distinct, args, cfg, configType...)
+}
+
+func (c *Compile) constructAggregateConfig(f *plan.Function, dst *aggexec.AggFuncExecExpression) ([]*plan.Expr, []byte) {
+	proc := c.proc
 	args := f.Args
 	switch f.Func.ObjName {
 	case plan2.NameGroupConcat:
@@ -1751,12 +1743,13 @@ func constructAggregateConfig(f *plan.Function, proc *process.Process) ([]*plan.
 			if err := validateApproxPercentileExpr(configExpr); err != nil {
 				panic(err)
 			}
-			vec, free, err := colexec.GetReadonlyResultFromNoColumnExpression(proc, configExpr)
-			if err != nil {
-				panic(err)
+			if !rule.IsConstant(configExpr, false) {
+				// A constant can still warn. Wait for the execution attempt's
+				// diagnostics and SQL mode, including on prepared reuse.
+				c.deferredPercentiles = append(c.deferredPercentiles, deferredPercentile{configExpr, dst})
+				return args[:len(args)-1], nil
 			}
-			defer free()
-			config, err := getPercentileConfig(vec)
+			config, err := evaluatePercentileConfig(proc, configExpr)
 			if err != nil {
 				panic(err)
 			}
@@ -2600,11 +2593,47 @@ func constructTableClone(
 }
 
 func validateApproxPercentileExpr(expr *plan.Expr) error {
-	if expr == nil || !rule.IsConstant(expr, false) {
+	if expr == nil || !rule.IsConstantArgument(expr) {
 		return moerr.NewInvalidInputNoCtx(
 			"percentile argument of approx_percentile must be a constant")
 	}
 	return nil
+}
+
+// Each physical copy of an aggregate uses the same logical argument. Evaluate
+// it once per attempt before starting any local or remote pipeline.
+func (c *Compile) resolveDeferredPercentiles() error {
+	if len(c.deferredPercentiles) == 0 {
+		return nil
+	}
+	configs := make(map[*plan.Expr][]byte)
+	for _, pending := range c.deferredPercentiles {
+		cfg, ok := configs[pending.expr]
+		if !ok {
+			var err error
+			cfg, err = evaluatePercentileConfig(c.proc, pending.expr)
+			if err != nil {
+				return err
+			}
+			configs[pending.expr] = cfg
+		}
+		pending.agg.SetExtraConfig(cfg)
+	}
+	return nil
+}
+
+func evaluatePercentileConfig(proc *process.Process, expr *plan.Expr) ([]byte, error) {
+	vec, free, err := colexec.GetReadonlyResultFromNoColumnExpression(proc, expr)
+	if err != nil {
+		return nil, err
+	}
+	defer free()
+	// A diagnostic-producing function materializes a flat vector even for
+	// the single row of a validated, column-free argument.
+	if !vec.IsConst() && vec.Length() == 1 {
+		return percentileScalar(vec)
+	}
+	return getPercentileConfig(vec)
 }
 
 // getPercentileConfig extracts the percentile value from a vector for approx_percentile.
@@ -2613,7 +2642,11 @@ func getPercentileConfig(vec *vector.Vector) ([]byte, error) {
 		return nil, moerr.NewInvalidInputNoCtx(
 			"percentile argument of approx_percentile must be a constant")
 	}
-	if vec.Length() == 0 || vec.IsConstNull() {
+	return percentileScalar(vec)
+}
+
+func percentileScalar(vec *vector.Vector) ([]byte, error) {
+	if vec.Length() == 0 || vec.IsNull(0) {
 		return nil, moerr.NewInvalidInputNoCtx(
 			"percentile argument of approx_percentile cannot be NULL")
 	}

@@ -752,13 +752,15 @@ func serverConnCacheClosed(sc ServerConn) bool {
 	return false
 }
 
+// ResetSession preserves both the wire format and affected-row semantics
+// negotiated at login. Keep incompatible backends in separate label queues.
 func cacheProtocolShape(capability uint32) uint32 {
 	if capability&frontend.CLIENT_PROTOCOL_41 != 0 {
 		// Protocol 4.1 carries status and warnings regardless of CLIENT_TRANSACTIONS.
 		capability &^= frontend.CLIENT_TRANSACTIONS
 	}
 	return capability & (frontend.CLIENT_PROTOCOL_41 | frontend.CLIENT_TRANSACTIONS |
-		frontend.CLIENT_SESSION_TRACK | frontend.CLIENT_DEPRECATE_EOF)
+		frontend.CLIENT_SESSION_TRACK | frontend.CLIENT_DEPRECATE_EOF | frontend.CLIENT_FOUND_ROWS)
 }
 
 func (s *serverConn) cacheProfile() cacheProfile {
@@ -990,7 +992,7 @@ func (s *CNServer) connectContext(
 	ctx := parent
 	cancel := func() {}
 	if timeout > 0 {
-		ctx, cancel = context.WithTimeout(parent, timeout)
+		ctx, cancel = context.WithTimeoutCause(parent, timeout, nil)
 	}
 	defer cancel()
 

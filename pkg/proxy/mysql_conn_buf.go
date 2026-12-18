@@ -237,6 +237,11 @@ func (b *msgBuf) debugLogs(data []byte, dataLeft int) {
 	}
 }
 
+// A streamed tail bypasses consumeClient and cannot be parsed for SETs.
+func (b *msgBuf) canInspectPacket(dataLeft int) bool {
+	return dataLeft <= 0 || dataLeft < b.extraLen
+}
+
 // flushBufDst flushes any buffered write data. Must be called under writeMu
 // or when no concurrent sendTo/writeDataDirectly calls are possible.
 func (b *msgBuf) flushBufDst() error {
@@ -268,7 +273,7 @@ func (b *msgBuf) sendTo(dst io.Writer) (bool, error) {
 
 	// Try to consume the message synchronously.
 	extraLen := 0
-	if dataLeft > 0 && dataLeft < b.extraLen {
+	if dataLeft > 0 && b.canInspectPacket(dataLeft) {
 		// If the available part can hold the left data, receive it and save
 		// the data at the position of writePos.
 		extraLen, err = io.ReadFull(b.src, b.buf[writePos:writePos+dataLeft])

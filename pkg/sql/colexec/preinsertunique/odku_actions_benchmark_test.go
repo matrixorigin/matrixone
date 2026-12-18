@@ -129,7 +129,7 @@ func BenchmarkODKUBulkActions(b *testing.B) {
 			}
 			input.SetRowCount(tc.rows)
 			var affected uint64
-			arg.PublishAffectedRows = func(n uint64) error { affected = n; return nil }
+			arg.PublishAffectedRows = func(n, _, _ uint64) error { affected = n; return nil }
 			b.ReportAllocs()
 			for b.Loop() {
 				child.WithBatchs([]*batch.Batch{input})

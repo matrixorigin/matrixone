@@ -72,6 +72,7 @@ func buildSelectWithMetadata(
 		bindCtx.snapshot = ctx.GetSnapshot()
 	}
 
+	builder.collectSelectWarnings = stmtType == plan.Query_SELECT
 	rootId, err := builder.bindSelect(stmt, bindCtx, true)
 	if err != nil {
 		return nil, err
@@ -158,13 +159,13 @@ func bindAndOptimizeInsertQuery(ctx CompilerContext, stmt *tree.Insert, isPrepar
 	// parent-existence check is row-scoped and in-plan for every conflict action:
 	// plain INSERT / ON DUPLICATE KEY UPDATE assert over the materialized image (see
 	// modernInsertFkCheckEnabled / appendForeignConstrantPlan), and INSERT IGNORE
-	// drops the offending rows (see buildInsertIgnoreFkFilter). Only self-referencing
-	// FKs still need a post-execution DetectSql, generated here for all of them.
+	// drops offending rows, including self-references, before the writer.
+	// Plain INSERT and ODKU still check self-references after execution.
 	tblInfo, err := getDmlTableInfo(ctx, tree.TableExprs{stmt.Table}, stmt.With, nil, "insert")
 	if err != nil {
 		return nil, err
 	}
-	if len(tblInfo.tableDefs) == 1 && len(tblInfo.tableDefs[0].Fkeys) > 0 {
+	if !builder.isInsertIgnore && len(tblInfo.tableDefs) == 1 && len(tblInfo.tableDefs[0].Fkeys) > 0 {
 		enabled, err := IsForeignKeyChecksEnabled(ctx)
 		if err != nil {
 			return nil, err

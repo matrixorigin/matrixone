@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"golang.org/x/exp/constraints"
@@ -896,13 +897,23 @@ type castMode uint8
 // 10 are already assigned on main and must retain their cross-branch identity.
 const ExactDecimalCastOverload int32 = 11
 
+// DiagnosticExplicitCastOverload is for fresh SQL. Stored expressions keep
+// CAST 1's v4.2.9 text-to-integer behavior. CAST IDs 2 through 11 are
+// assigned on main.
+const DiagnosticExplicitCastOverload int32 = 12
+
 const (
 	castModeNormal castMode = iota
 	castModeStrictStringWidth
 	castModeExplicit
+	castModeLegacyExplicit
 	castModeAssignment
 	castModeAssignmentIgnore
 )
+
+func (m castMode) explicit() bool {
+	return m == castModeExplicit || m == castModeLegacyExplicit
+}
 
 func (m castMode) strictStringWidth() bool {
 	return m == castModeStrictStringWidth
@@ -970,6 +981,10 @@ func NewExplicitCast(parameters []*vector.Vector, result vector.FunctionResultWr
 	return newCast(parameters, result, proc, length, selectList, castModeExplicit, false)
 }
 
+func newLegacyExplicitCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return newCast(parameters, result, proc, length, selectList, castModeLegacyExplicit, false)
+}
+
 func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList, mode castMode, allowTrailingSpaceTrim bool) error {
 	var err error
 	execProc := proc
@@ -1000,7 +1015,7 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 			}
 		}
 	}
-	if mode == castModeExplicit && toType.IsDecimal() && fromType.IsNumeric() {
+	if mode.explicit() && toType.IsDecimal() && fromType.IsNumeric() {
 		if handled, err := explicitNumericToDecimal(from, *toType, result, length); handled {
 			return err
 		}
@@ -1014,7 +1029,7 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 			return castNarrowDecimal(from, *toType, result, length, selectList, digits, delta)
 		}
 	}
-	if mode == castModeExplicit && toType.Oid == types.T_uint64 {
+	if mode.explicit() && toType.Oid == types.T_uint64 {
 		switch fromType.Oid {
 		case types.T_int8:
 			return signedToUint64Explicit(vector.GenerateFunctionFixedTypeParameter[int8](from), result, length, selectList)
@@ -1039,7 +1054,7 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 				func(v types.Decimal256) string { return decimal256RoundedIntegerString(v, fromType.Scale) })
 		}
 	}
-	if mode == castModeExplicit && toType.Oid == types.T_int64 {
+	if mode.explicit() && toType.Oid == types.T_int64 {
 		switch fromType.Oid {
 		case types.T_uint8:
 			return unsignedToInt64Explicit(vector.GenerateFunctionFixedTypeParameter[uint8](from), result, length, selectList)
@@ -1231,7 +1246,7 @@ func castToDecimal256(proc *process.Process, from *vector.Vector, toType types.T
 		return decimal256ToDecimal256(s, rs, length, selectList)
 	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_blob, types.T_text, types.T_datalink:
 		s := vector.GenerateFunctionStrParameter(from)
-		return strToDecimal256(s, rs, length, selectList, mode == castModeExplicit)
+		return strToDecimal256(s, rs, length, selectList, mode.explicit())
 	default:
 		return moerr.NewInternalError(proc.Ctx, fmt.Sprintf("unsupported cast from %s to %s", from.GetType(), toType))
 	}
@@ -1262,7 +1277,8 @@ func scalarNullToOthers(ctx context.Context,
 		return appendNulls[uint64](result, length, selectList)
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_varbinary, types.T_text, types.T_json,
-		types.T_array_float32, types.T_array_float64, types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8, types.T_datalink, types.T_geometry:
+		types.T_array_float32, types.T_array_float64, types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8,
+		types.T_datalink, types.T_geometry, types.T_geometry32:
 		return appendNulls[types.Varlena](result, length, selectList)
 	case types.T_float32:
 		return appendNulls[float32](result, length, selectList)
@@ -2550,7 +2566,7 @@ func strTypeToOthers(proc *process.Process,
 	mode castMode, allowTrailingSpaceTrim bool, reportDataTooLong bool) error {
 	ctx := proc.Ctx
 	strictStringWidth := mode.strictStringWidth()
-	explicit := mode == castModeExplicit
+	explicit := mode.explicit()
 	assignmentCast := mode == castModeStrictStringWidth
 
 	fromType := source.GetType()
@@ -2609,28 +2625,28 @@ func strTypeToOthers(proc *process.Process,
 		return strToBit(ctx, proc, source, rs, int(toType.Width), length, selectList)
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
-		return strToSigned(ctx, source, rs, 8, length, selectList, explicit)
+		return strToSigned(proc, source, rs, 8, length, selectList, mode)
 	case types.T_int16:
 		rs := vector.MustFunctionResult[int16](result)
-		return strToSigned(ctx, source, rs, 16, length, selectList, explicit)
+		return strToSigned(proc, source, rs, 16, length, selectList, mode)
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return strToSigned(ctx, source, rs, 32, length, selectList, explicit)
+		return strToSigned(proc, source, rs, 32, length, selectList, mode)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return strToSigned(ctx, source, rs, 64, length, selectList, explicit)
+		return strToSigned(proc, source, rs, 64, length, selectList, mode)
 	case types.T_uint8:
 		rs := vector.MustFunctionResult[uint8](result)
-		return strToUnsigned(ctx, source, rs, 8, length, selectList, explicit)
+		return strToUnsigned(proc, source, rs, 8, length, selectList, mode)
 	case types.T_uint16:
 		rs := vector.MustFunctionResult[uint16](result)
-		return strToUnsigned(ctx, source, rs, 16, length, selectList, explicit)
+		return strToUnsigned(proc, source, rs, 16, length, selectList, mode)
 	case types.T_uint32:
 		rs := vector.MustFunctionResult[uint32](result)
-		return strToUnsigned(ctx, source, rs, 32, length, selectList, explicit)
+		return strToUnsigned(proc, source, rs, 32, length, selectList, mode)
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
-		return strToUnsigned(ctx, source, rs, 64, length, selectList, explicit)
+		return strToUnsigned(proc, source, rs, 64, length, selectList, mode)
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
 		return strToFloat(ctx, CompatibilityModeFromProcess(proc), source, rs, 32, length, selectList)
@@ -6051,10 +6067,13 @@ func decimalStringToBit(ctx context.Context, proc *process.Process, value string
 }
 
 func strToSigned[T constraints.Signed](
-	ctx context.Context,
+	proc *process.Process,
 	from vector.FunctionParameterWrapper[types.Varlena],
 	to *vector.FunctionResult[T], bitSize int,
-	length int, selectList *FunctionSelectList, explicit ...bool) error {
+	length int, selectList *FunctionSelectList, mode castMode) error {
+	ctx := proc.Ctx
+	explicit := mode.explicit()
+	diagnostics := integerCastDiagnostics{proc: proc, enabled: mode == castModeExplicit}
 	var i uint64
 	var l = uint64(length)
 	isBinary := from.GetSourceVector().GetIsBin()
@@ -6062,7 +6081,7 @@ func strToSigned[T constraints.Signed](
 	var result T
 	for i = 0; i < l; i++ {
 		v, null := from.GetStrValue(i)
-		if null {
+		if null || (explicit && functionRowSkipped(selectList, i)) {
 			if err := to.Append(0, true); err != nil {
 				return err
 			}
@@ -6090,12 +6109,16 @@ func strToSigned[T constraints.Signed](
 				s := strings.TrimSpace(convertByteSliceToString(v))
 				var r int64
 				var err error
-				if len(explicit) > 0 && explicit[0] {
-					r, err = parseSignedExplicitCastString(s, bitSize)
+				if explicit {
+					diagnostics.row = i
+					r, err = parseSignedExplicitCastString(s, bitSize, &diagnostics)
 				} else {
 					r, err = parseSignedCastString(s, bitSize)
 				}
 				if err != nil {
+					if moerr.IsMoErrCode(err, moerr.ErrTruncatedWrongValue) {
+						return err
+					}
 					// XXX I'm not sure if we should return the int8 / int16 / int64 info. or
 					// just return the int. the old code just return the int. too much bvt result needs to update.
 					if strings.Contains(err.Error(), "value out of range") {
@@ -6418,19 +6441,72 @@ func leadingDecimalIntegerPrefix(s string) string {
 	return s[:end]
 }
 
-func explicitIntegerCastInput(s string) string {
+func explicitIntegerCastInput(s string) (prefix string, truncated bool) {
 	_, body, _, _ := splitCastNumericSign(s)
 	if len(body) >= 2 && body[0] == '0' {
 		switch body[1] {
 		case 'b', 'B', 'o', 'O', 'x', 'X':
-			return s
+			return s, false
 		}
 	}
-	return leadingDecimalIntegerPrefix(s)
+	prefix = leadingDecimalIntegerPrefix(s)
+	return prefix, prefix != "" && prefix != s
 }
 
-func parseSignedExplicitCastString(s string, bitSize int) (int64, error) {
-	parseInput := explicitIntegerCastInput(s)
+// MayWarnOnIntegerCast keeps a potentially lossy explicit cast in the
+// execution attempt that owns its diagnostics. Lossless literals can still fold.
+func MayWarnOnIntegerCast(fn *plan.Function) bool {
+	if fn.GetFunc().GetObj() != encodeOverloadID(CAST, DiagnosticExplicitCastOverload) || len(fn.Args) != 2 ||
+		!types.T(fn.Args[0].Typ.Id).IsMySQLString() || !types.T(fn.Args[1].Typ.Id).IsInteger() {
+		return false
+	}
+	lit := fn.Args[0].GetLit()
+	if lit == nil {
+		return true
+	}
+	if lit.Isnull || lit.IsBin {
+		return false
+	}
+	_, truncated := explicitIntegerCastInput(strings.TrimSpace(lit.GetSval()))
+	return truncated
+}
+
+// Resolve the statement policy only for the first truncated value of a
+// vector. Prepared executions can change both sql_mode and warning retention.
+type integerCastDiagnostics struct {
+	enabled  bool
+	row      uint64
+	proc     *process.Process
+	warnings *process.WarningDiagnosticBatch
+	resolved bool
+}
+
+func (d *integerCastDiagnostics) input(s string) (string, error) {
+	prefix, truncated := explicitIntegerCastInput(s)
+	// A missing prefix still follows the existing conversion error path.
+	if !truncated || d == nil || !d.enabled {
+		return prefix, nil
+	}
+	if !d.resolved {
+		if d.proc.StrictDataWrite() {
+			return "", moerr.NewTruncatedWrongValue(d.proc.Ctx, "INTEGER", s)
+		}
+		d.warnings = d.proc.GetWarningDiagnosticBatch()
+		d.resolved = true
+	}
+	if d.warnings != nil {
+		d.proc.WarnOnInputRow(d.warnings, d.row, moerr.ER_TRUNCATED_WRONG_VALUE, func() string {
+			return fmt.Sprintf("Truncated incorrect INTEGER value: '%.128s'", s)
+		})
+	}
+	return prefix, nil
+}
+
+func parseSignedExplicitCastString(s string, bitSize int, diagnostics *integerCastDiagnostics) (int64, error) {
+	parseInput, err := diagnostics.input(s)
+	if err != nil {
+		return 0, err
+	}
 	value, err := parseSignedCastString(parseInput, bitSize)
 	if err == nil || !errors.Is(err, strconv.ErrRange) {
 		return value, err
@@ -6464,8 +6540,11 @@ func parseSignedExplicitCastString(s string, bitSize int) (int64, error) {
 	return int64(unsigned), nil
 }
 
-func parseUnsignedExplicitCastString(s string, bitSize int) (uint64, error) {
-	parseInput := explicitIntegerCastInput(s)
+func parseUnsignedExplicitCastString(s string, bitSize int, diagnostics *integerCastDiagnostics) (uint64, error) {
+	parseInput, err := diagnostics.input(s)
+	if err != nil {
+		return 0, err
+	}
 	value, err := parseUnsignedCastString(parseInput, bitSize)
 	if err == nil {
 		return value, nil
@@ -6491,10 +6570,13 @@ func parseUnsignedExplicitCastString(s string, bitSize int) (uint64, error) {
 }
 
 func strToUnsigned[T constraints.Unsigned](
-	ctx context.Context,
+	proc *process.Process,
 	from vector.FunctionParameterWrapper[types.Varlena],
 	to *vector.FunctionResult[T], bitSize int,
-	length int, selectList *FunctionSelectList, explicit ...bool) error {
+	length int, selectList *FunctionSelectList, mode castMode) error {
+	ctx := proc.Ctx
+	explicit := mode.explicit()
+	diagnostics := integerCastDiagnostics{proc: proc, enabled: mode == castModeExplicit}
 	var i uint64
 	var l = uint64(length)
 	isBinary := from.GetSourceVector().GetIsBin()
@@ -6503,7 +6585,7 @@ func strToUnsigned[T constraints.Unsigned](
 	var tErr error
 	for i = 0; i < l; i++ {
 		v, null := from.GetStrValue(i)
-		if null {
+		if null || (explicit && functionRowSkipped(selectList, i)) {
 			if err := to.Append(0, true); err != nil {
 				return err
 			}
@@ -6516,13 +6598,17 @@ func strToUnsigned[T constraints.Unsigned](
 			} else {
 				s := strings.TrimSpace(convertByteSliceToString(v))
 				res = &s
-				if len(explicit) > 0 && explicit[0] {
-					val, tErr = parseUnsignedExplicitCastString(s, bitSize)
+				if explicit {
+					diagnostics.row = i
+					val, tErr = parseUnsignedExplicitCastString(s, bitSize, &diagnostics)
 				} else {
 					val, tErr = parseUnsignedCastString(s, bitSize)
 				}
 			}
 			if tErr != nil {
+				if moerr.IsMoErrCode(tErr, moerr.ErrTruncatedWrongValue) {
+					return tErr
+				}
 				if strings.Contains(tErr.Error(), "value out of range") {
 					return moerr.NewOutOfRangef(ctx, fmt.Sprintf("uint%d", bitSize), "value '%s'", *res)
 				}
@@ -8873,12 +8959,12 @@ func castToYear(proc *process.Process, from *vector.Vector, result vector.Functi
 // appendInvalidYear distinguishes an ordinary expression CAST from a write.
 // The warning batch is attempt-owned and formats details only if retained.
 func appendInvalidYear(proc *process.Process, rs *vector.FunctionResult[types.MoYear],
-	mode castMode, value any, warningCode uint16) error {
+	mode castMode, row uint64, value any, warningCode uint16) error {
 	switch mode {
 	case castModeAssignment, castModeAssignmentIgnore:
 		if proc != nil {
 			if warnings := proc.GetWarningDiagnosticBatch(); warnings != nil {
-				warnings.AddWarning(warningCode, func() string {
+				proc.WarnOnInputRow(warnings, row, warningCode, func() string {
 					return fmt.Sprintf("Invalid YEAR value %q", process.BoundWarningMessage(fmt.Sprint(value)))
 				})
 			}
@@ -8908,7 +8994,7 @@ func integerToYear[T constraints.Integer](proc *process.Process, source vector.F
 		}
 		year, err := types.ParseMoYearFromInt(int64(value))
 		if err != nil {
-			if err = appendInvalidYear(proc, rs, mode, value, moerr.ER_WARN_DATA_OUT_OF_RANGE); err != nil {
+			if err = appendInvalidYear(proc, rs, mode, i, value, moerr.ER_WARN_DATA_OUT_OF_RANGE); err != nil {
 				return err
 			}
 		} else if err = rs.Append(year, false); err != nil {
@@ -8937,14 +9023,14 @@ func floatToYear[T constraints.Float](proc *process.Process, source vector.Funct
 		}
 		n := float64(value)
 		if !yearFloatInRange(n) {
-			if err := appendInvalidYear(proc, rs, mode, value, moerr.ER_WARN_DATA_OUT_OF_RANGE); err != nil {
+			if err := appendInvalidYear(proc, rs, mode, i, value, moerr.ER_WARN_DATA_OUT_OF_RANGE); err != nil {
 				return err
 			}
 			continue
 		}
 		year, err := types.ParseMoYearFromInt(int64(math.Round(n)))
 		if err != nil {
-			if err = appendInvalidYear(proc, rs, mode, value, moerr.ER_WARN_DATA_OUT_OF_RANGE); err != nil {
+			if err = appendInvalidYear(proc, rs, mode, i, value, moerr.ER_WARN_DATA_OUT_OF_RANGE); err != nil {
 				return err
 			}
 		} else if err = rs.Append(year, false); err != nil {
@@ -8987,7 +9073,7 @@ func decimalToYear[T yearDecimal[T]](proc *process.Process, source vector.Functi
 				continue
 			}
 		}
-		if err = appendInvalidYear(proc, rs, mode, value.Format(scale), moerr.ER_WARN_DATA_OUT_OF_RANGE); err != nil {
+		if err = appendInvalidYear(proc, rs, mode, i, value.Format(scale), moerr.ER_WARN_DATA_OUT_OF_RANGE); err != nil {
 			return err
 		}
 	}
@@ -9023,7 +9109,7 @@ func strToYear(proc *process.Process, source vector.FunctionParameterWrapper[typ
 			if _, parseErr := strconv.ParseInt(text, 10, 64); kind.IsString() && parseErr != nil && !errors.Is(parseErr, strconv.ErrRange) {
 				code = moerr.ER_TRUNCATED_WRONG_VALUE_FOR_FIELD
 			}
-			if err = appendInvalidYear(proc, rs, mode, text, code); err != nil {
+			if err = appendInvalidYear(proc, rs, mode, i, text, code); err != nil {
 				return err
 			}
 		} else if err = rs.Append(year, false); err != nil {

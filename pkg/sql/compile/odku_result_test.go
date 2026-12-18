@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/preinsertunique"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
@@ -30,7 +31,7 @@ func TestODKUAttemptResultPublication(t *testing.T) {
 		_, err := result.result()
 		require.Error(t, err, "absence of EOF cannot masquerade as zero affected rows")
 		start, done := make(chan struct{}), make(chan error, 1)
-		go func() { <-start; done <- result.publish(rows) }()
+		go func() { <-start; done <- result.publish(rows, rows, 0) }()
 		close(start)
 		// Publication and reads can overlap. An incomplete result stays an error.
 		if got, err := result.result(); err == nil {
@@ -40,7 +41,7 @@ func TestODKUAttemptResultPublication(t *testing.T) {
 		got, err := result.result()
 		require.NoError(t, err)
 		require.Equal(t, rows, got)
-		require.Error(t, result.publish(rows+1))
+		require.Error(t, result.publish(rows+1, rows+1, 0))
 		got, err = result.result()
 		require.NoError(t, err)
 		require.Equal(t, rows, got, "duplicate publication cannot replace the result")
@@ -56,6 +57,7 @@ func TestODKUAttemptResultBindingAndRetry(t *testing.T) {
 	defer scope.release()
 	owner.PreInsertCtx = odkuProtocolLayout()
 	c := &Compile{proc: proc, addr: "local", scopes: []*Scope{scope}}
+	c.stmt = &tree.Insert{Rows: &tree.Select{Select: &tree.ValuesClause{}}}
 	c.SetClientFoundRows(true)
 	boundOwner, err := c.preflightODKU()
 	require.NoError(t, err)
@@ -64,20 +66,25 @@ func TestODKUAttemptResultBindingAndRetry(t *testing.T) {
 	first, delayed := c.odkuResult, owner.PublishAffectedRows
 	require.NotNil(t, first)
 	require.True(t, owner.CountMatchedNoops)
+	require.True(t, owner.CountMatchedNoopsAsDuplicates)
 	require.NoError(t, c.closeODKUPriorData())
 	require.Nil(t, owner.PublishAffectedRows)
 	require.False(t, owner.CountMatchedNoops)
+	require.False(t, owner.CountMatchedNoopsAsDuplicates)
 	require.NoError(t, c.bindODKUPriorData(boundOwner))
 	require.NotSame(t, first, c.odkuResult)
 	require.True(t, owner.CountMatchedNoops)
+	require.True(t, owner.CountMatchedNoopsAsDuplicates)
 	// Even an old callback cannot publish into a prepared/retried generation.
-	require.NoError(t, delayed(11))
+	require.NoError(t, delayed(11, 11, 0))
 	_, err = c.odkuResult.result()
 	require.Error(t, err)
-	require.NoError(t, owner.PublishAffectedRows(3))
+	require.NoError(t, owner.PublishAffectedRows(3, 2, 2))
 	got, err := c.odkuResult.result()
 	require.NoError(t, err)
 	require.Equal(t, uint64(3), got)
+	require.EqualValues(t, 2, c.odkuResult.insert.Records)
+	require.EqualValues(t, 2, c.odkuResult.insert.Duplicates)
 	require.NoError(t, c.closeODKUPriorData())
 	scope.NodeInfo.Mcpu = 2
 	_, err = c.preflightODKU()

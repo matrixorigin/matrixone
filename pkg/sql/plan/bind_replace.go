@@ -54,7 +54,85 @@ func (builder *QueryBuilder) bindReplace(stmt *tree.Replace, bindCtx *BindContex
 		return 0, err
 	}
 
+	if ReplaceReportsRowCounts(tableDef) {
+		// KeepLast can collapse several logical replacements into one write.
+		builder.qry.Nodes[lastNodeID].UpdateCountCtx = &plan.UpdateCountCtx{Column: CountSourceRows}
+	}
 	return builder.appendDedupAndMultiUpdateNodesForBindReplace(bindCtx, dmlCtx, lastNodeID, colName2Idx, skipUniqueIdx, irregularIndexes)
+}
+
+// ReplaceReportsRowCounts reports whether REPLACE into table publishes MySQL
+// row counts. MULTI_UPDATE adds affected rows only for a target it does not
+// classify as a unique or secondary index table. Hidden index tables, including
+// the ISCP-maintained vector and fulltext tables, publish none, so their source
+// and insert counters would contradict the zero physical count. The plan and
+// the compiler must therefore request REPLACE counters for the same targets.
+func ReplaceReportsRowCounts(table *plan.TableDef) bool {
+	name := table.GetName()
+	return !catalog.IsUniqueIndexTable(name) && !catalog.IsSecondaryIndexTable(name)
+}
+
+// Every REPLACE input takes effect, including one replaced again later. It
+// survives iff no later input shares ANY of its non-NULL keys. Compute the last
+// ordinal for each key against the same complete input. Independent KeepLast
+// passes would forget conflicts caused by rows discarded by an earlier pass.
+func (builder *QueryBuilder) markReplaceSurvivors(
+	ctx *BindContext, input, tag int32, table *plan.TableDef, positions map[string]int32, skip []bool,
+) (int32, int32, int32, error) {
+	keys := make([]int32, 0, 1+len(table.Indexes))
+	if table.Pkey.PkeyColName != catalog.FakePrimaryKeyColName {
+		keys = append(keys, positions[table.Name+"."+table.Pkey.PkeyColName])
+	}
+	for i, idx := range table.Indexes {
+		if idx.Unique && !skip[i] {
+			keys = append(keys, positions[idx.IndexTableName+"."+catalog.IndexTableIndexColName])
+		}
+	}
+	if len(keys) < 2 || builder.odkuSourceAtMostOne(input) {
+		return input, tag, -1, nil
+	}
+
+	source := builder.qry.Nodes[input].ProjectList
+	input, ordinal, err := builder.appendDMLSourceOrdinal(ctx, input)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	conditions := make([]*plan.Expr, 0, len(keys))
+	for _, pos := range keys {
+		key := GetColExpr(source[pos].Typ, tag, pos)
+		var last *plan.Expr
+		input, last, err = builder.appendPaginationWindow(input, ctx, []*plan.Expr{key}, nil, "max", []*plan.Expr{DeepCopyExpr(ordinal)})
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		isLast, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{DeepCopyExpr(ordinal), last})
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		isNull, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnull", []*plan.Expr{key})
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		ok, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "or", []*plan.Expr{isNull, isLast})
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		conditions = append(conditions, ok)
+	}
+	keep, err := combinePlanConjunction(builder.GetContext(), conditions)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	project := make([]*plan.Expr, len(source), len(source)+1)
+	for i, col := range source {
+		project[i] = GetColExpr(col.Typ, tag, int32(i))
+	}
+	output := builder.genNewBindTag()
+	id := builder.appendNode(&plan.Node{
+		NodeType: plan.Node_PROJECT, Children: []int32{input},
+		ProjectList: append(project, keep), BindingTags: []int32{output},
+	}, ctx)
+	return id, output, int32(len(source)), nil
 }
 
 func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
@@ -88,6 +166,10 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		colName2Idx,
 		false,
 	)
+	if err != nil {
+		return 0, err
+	}
+	lastNodeID, selectTag, survivorPos, err := builder.markReplaceSurvivors(bindCtx, lastNodeID, selectTag, tableDef, colName2Idx, skipUniqueIdx)
 	if err != nil {
 		return 0, err
 	}
@@ -497,6 +579,38 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			JoinType: plan.Node_LEFT,
 			OnList:   joinOnList,
 		}, bindCtx)
+
+		if survivorPos >= 0 {
+			// The LEFT JOIN must see even an intermediate input: it may be the
+			// only one that deletes a stored row. Keep that old image, converting
+			// its discarded input to the same delete-only form as KeepLast.
+			keep := fullProjList[survivorPos]
+			oldID := fullProjList[oldColName2Idx[tableDef.Name+"."+catalog.Row_ID][1]]
+			matched, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*plan.Expr{DeepCopyExpr(oldID)})
+			if err != nil {
+				return 0, err
+			}
+			needed, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "or", []*plan.Expr{DeepCopyExpr(keep), matched})
+			if err != nil {
+				return 0, err
+			}
+			lastNodeID = builder.appendRowBoundFilter(bindCtx, lastNodeID, []*plan.Expr{needed}, nil)
+			// Both the main and index writers skip a NULL insert key.
+			insertKeys := map[int32]bool{colName2Idx[tableDef.Name+"."+pkName]: true}
+			for _, idx := range tableDef.Indexes {
+				insertKeys[colName2Idx[idx.IndexTableName+"."+catalog.IndexTableIndexColName]] = true
+			}
+			for pos := range insertKeys {
+				col := fullProjList[pos]
+				null := makePlan2NullConstExprWithType()
+				null.Typ = col.Typ
+				null.Typ.NotNullable = false
+				fullProjList[pos], err = BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*plan.Expr{DeepCopyExpr(keep), col, null})
+				if err != nil {
+					return 0, err
+				}
+			}
+		}
 
 		lastNodeID = builder.appendNode(&plan.Node{
 			NodeType:    plan.Node_PROJECT,
@@ -1189,6 +1303,11 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		BindingTags:   []int32{builder.genNewBindTag()},
 		UpdateCtxList: updateCtxList,
 	}, bindCtx)
+	if !useMergedMainScan && needsOldIndexMaintenance && ReplaceReportsRowCounts(tableDef) {
+		// A LEFT JOIN can match one old row to several incoming rows. The
+		// merged PK scan probes after KeepLast, so it never needs this set.
+		builder.qry.Nodes[lastNodeID].UpdateCountCtx = &plan.UpdateCountCtx{Column: CountDistinctReplaceDeletes}
+	}
 
 	return lastNodeID, nil
 }

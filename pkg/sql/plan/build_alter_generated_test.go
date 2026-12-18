@@ -23,8 +23,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
@@ -40,7 +43,7 @@ func TestAlterCopyPreservedGeneratedSourceProof(t *testing.T) {
 			old.Cols[1].GeneratedCol.Expr = &pb.Expr{Expr: &pb.Expr_F{F: &pb.Function{Args: []*pb.Expr{
 				old.Cols[1].GeneratedCol.Expr, {Expr: &pb.Expr_T{T: &pb.TargetType{}}},
 			}}}}
-			target.Cols[1].GeneratedCol.Expr = DeepCopyExpr(old.Cols[1].GeneratedCol.Expr)
+			target.Cols[1].GeneratedCol = DeepCopyGeneratedCol(old.Cols[1].GeneratedCol)
 		}, map[string]bool{"g": true, "h": true}},
 		{"materialized g becomes ordinary while its old input changes", func(_, target *TableDef, _ *AlterTableContext) {
 			target.Cols[0].Typ.Scale++
@@ -60,6 +63,11 @@ func TestAlterCopyPreservedGeneratedSourceProof(t *testing.T) {
 			delete(ctx.changColDefMap, 1)
 		}, map[string]bool{}},
 		{"expression changed", func(_, target *TableDef, _ *AlterTableContext) { target.Cols[1].GeneratedCol.OriginString = "a+1" }, map[string]bool{}},
+		{"bound expression changed under the same origin SQL", func(_, target *TableDef, _ *AlterTableContext) {
+			target.Cols[1].GeneratedCol.Expr = &pb.Expr{Expr: &pb.Expr_F{F: &pb.Function{Args: []*pb.Expr{
+				target.Cols[1].GeneratedCol.Expr, {Expr: &pb.Expr_T{T: &pb.TargetType{}}},
+			}}}}
+		}, map[string]bool{}},
 		{"different binding with identical display", func(old, target *TableDef, _ *AlterTableContext) {
 			old.Cols[1].GeneratedCol.OriginString = "1"
 			old.Cols[1].GeneratedCol.Expr = MakePlan2Int64ConstExprWithType(1)
@@ -99,6 +107,24 @@ func TestAlterCopyPreservedGeneratedSourceProof(t *testing.T) {
 }
 
 func TestAlterCopyGeneratedFinalSchema(t *testing.T) {
+	t.Run("reject invalid attributes on superseded clauses", func(t *testing.T) {
+		opt := NewMockOptimizer(true)
+		created, err := runOneStmt(opt, t, "create table t (id int primary key, a int, g int as (a) stored)")
+		require.NoError(t, err)
+		src := created.GetDdl().GetCreateTable().GetTableDef()
+		for i, col := range src.Cols {
+			col.ColId, col.Seqnum = uint64(i+1), uint32(i+1)
+		}
+		cc := opt.CurrentContext().(*MockCompilerContext)
+		cc.tables["t"], cc.objects["t"] = src, &ObjectRef{ObjName: "t"}
+		for _, clauses := range []string{
+			"add h int as (a) stored default 0, drop column h",
+			"modify g int as (a) stored default 0, modify g int as (a) stored",
+		} {
+			_, err := runOneStmt(opt, t, "alter table t "+clauses+", algorithm=copy")
+			require.ErrorContains(t, err, "cannot have a default value")
+		}
+	})
 	for _, tc := range []struct {
 		name, definition, alter, generated, want string
 		row                                      map[string]string
@@ -173,7 +199,7 @@ func TestAlterCopyGeneratedFinalSchema(t *testing.T) {
 			require.NoError(t, err)
 			defer stmt.Free()
 			create := stmt.(*tree.CreateTable)
-			create.InheritedGenerated = alter.CopyTableDef.Cols
+			create.InheritedExpressions = alter.CopyTableDef
 			bound, err := BuildPlan(cc, create, false)
 			require.NoError(t, err)
 			dst := bound.GetDdl().GetCreateTable().GetTableDef()
@@ -241,7 +267,7 @@ func TestAlterCopyAddGeneratedCharsetMatchesCreate(t *testing.T) {
 			require.NoError(t, err)
 			defer stmt.Free()
 			create := stmt.(*tree.CreateTable)
-			create.InheritedGenerated = alter.CopyTableDef.Cols
+			create.InheritedExpressions = alter.CopyTableDef
 			replacement, err := BuildPlan(cc, create, false)
 			require.NoError(t, err)
 			direct, err := runOneStmt(opt, t, baseDDL+", "+strings.Join(generated, ", ")+")")
@@ -307,7 +333,7 @@ func TestAlterCopyGeneratedRebindDetachesCatalogType(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 	create := stmt.(*tree.CreateTable)
-	create.InheritedGenerated = alter.CopyTableDef.Cols
+	create.InheritedExpressions = alter.CopyTableDef
 	replacement, err := BuildPlan(cc, create, false)
 	require.NoError(t, err)
 
@@ -450,7 +476,7 @@ func TestGeneratedKeywordOriginRecovery(t *testing.T) {
 				expr.Typ.CollationCoercibilitySet = false
 				return nil
 			}))
-			gen, err := inheritGeneratedColumn(t.Context(), def.Cols, def.Cols, "g")
+			gen, err := newRebuiltSchemaExpressions(def, def.Cols).generated(t.Context(), "g")
 			require.NoError(t, err)
 			inheritedOrigin := want
 			if tc.expression == "`TRUE` NOT REGEXP '^x'" {
@@ -579,7 +605,7 @@ func TestGeneratedKeywordOriginKeepsContextualColumn(t *testing.T) {
 			require.Equal(t, origin, col.GeneratedCol.OriginString)
 			// The stored typing can differ from the current binding.
 			col.GeneratedCol.Expr.Typ.NotNullable = !col.GeneratedCol.Expr.Typ.NotNullable
-			gen, err := inheritGeneratedColumn(t.Context(), def.Cols, def.Cols, "g")
+			gen, err := newRebuiltSchemaExpressions(def, def.Cols).generated(t.Context(), "g")
 			require.NoError(t, err)
 			require.Equal(t, origin, gen.OriginString)
 			require.Equal(t, col.GeneratedCol.Expr, gen.Expr)
@@ -671,7 +697,7 @@ func TestGeneratedColumnShowReplayAndCopy(t *testing.T) {
 			require.NoError(t, err)
 			defer tmpStmt.Free()
 			tmpCreate := tmpStmt.(*tree.CreateTable)
-			tmpCreate.InheritedGenerated = copied.Cols
+			tmpCreate.InheritedExpressions = copied
 			createdCopy, err := BuildPlan(cc, tmpCreate, false)
 			require.NoError(t, err)
 			materialized := createdCopy.GetDdl().GetCreateTable().GetTableDef()
@@ -824,4 +850,60 @@ func TestCopyGeneratedColumnAdmission(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAlterCopyCheckRenameKeepsIdentifierAndLiteral(t *testing.T) {
+	mock := newAutoIncrementAlterOptimizer()
+	table := mock.ctxt.tables["auto_incr_t"]
+	table.Cols[1].OriginName = "v"
+	stmt := "case when `v` is null then false else `v` > 0 and concat('v', `v`) <> 'v' end"
+	check, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select "+stmt, 1)
+	require.NoError(t, err)
+	defer check.Free()
+	expr := check.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
+	require.NoError(t, appendCheckDef(mock.CurrentContext(), table, "ck", expr, -1))
+	alter, err := buildSingleStmt(mock, t, "alter table constraint_test.auto_incr_t algorithm=copy, rename column v to b, add column v int first")
+	require.NoError(t, err)
+	rebound := alter.GetDdl().GetAlterTable().CopyTableDef
+	require.Equal(t, "v", rebound.Cols[0].Name)
+	require.Equal(t, "b", rebound.Cols[2].Name)
+	require.Len(t, rebound.Checks, 1)
+	require.Contains(t, rebound.Checks[0].OriginSql, "`b` > 0")
+	require.Contains(t, rebound.Checks[0].OriginSql, "'v'")
+	references := 0
+	require.True(t, remapSchemaExprColumns(rebound.Checks[0].Check, func(pos int32) (int32, bool) {
+		require.EqualValues(t, 2, pos)
+		references++
+		return pos, true
+	}))
+	require.Positive(t, references)
+}
+
+func TestAlterCopyRejectsStaleCheckSQL(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	source, err := buildTestCreateTableStmt(mock, "create table t(a int, b int, constraint ck check(a>0))")
+	require.NoError(t, err)
+	for i, col := range source.Cols {
+		col.ColId, col.Seqnum = uint64(i+1), uint32(i)
+	}
+	mock.ctxt.tables[source.Name] = source
+	mock.ctxt.objects[source.Name] = &ObjectRef{SchemaName: mock.ctxt.DefaultDatabase(), ObjName: source.Name}
+	for _, oldSQL := range []string{"`b` > 0", "`dropped_name` > 0"} {
+		t.Run(oldSQL, func(t *testing.T) {
+			source.Checks[0].OriginSql = oldSQL
+			_, err := buildSingleStmt(mock, t, "alter table t algorithm=copy, change column a a bigint")
+			require.ErrorContains(t, err, "stored SQL")
+		})
+	}
+}
+
+func TestBindUnixTimestampKeepsCatalogResultScale(t *testing.T) {
+	ts := makePlan2TimestampConstExprWithType(int64(types.UnixToTimestamp(1)))
+	ts.Typ.Scale = 3
+	expr, err := BindFuncExprImplByPlanExpr(t.Context(), "unix_timestamp", []*Expr{ts})
+	require.NoError(t, err)
+	require.EqualValues(t, 3, expr.Typ.Scale)
+	inner := expr.GetF().GetArgs()[0]
+	require.EqualValues(t, 6, inner.Typ.Scale)
+	require.Equal(t, function.EncodeOverloadID(function.UNIX_TIMESTAMP, 5), inner.GetF().GetFunc().GetObj())
 }

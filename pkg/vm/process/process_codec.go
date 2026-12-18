@@ -66,9 +66,8 @@ func (proc *Process) BuildProcessInfo(
 		// Carry ROW_COUNT() state so it is correct when an expression that reads
 		// it (e.g. row_count() in a projection) is pushed down to a remote CN.
 		procInfo.AffectedRows = proc.GetAffectedRows()
-		// Assignment casts can run in a remote scan scope. Carry INSERT IGNORE
-		// semantics with the process so those casts take the same adjustment
-		// path as they do on the coordinating CN.
+		// Casts and aggregates can run in a remote scan scope.
+		procInfo.StatementRuntimeDml = proc.IsDataWrite()
 		procInfo.StatementRuntimeIgnore = proc.GetStmtProfile().GetStatementIgnore()
 		procInfo.MaxExecutionTimeActive = StatementTimeoutFromContext(proc.Ctx) == StatementTimeoutExecution
 		if warnings := proc.GetWarningDiagnosticBatch(); warnings != nil {
@@ -253,7 +252,7 @@ func (c *codecService) Decode(
 	proc.Base.SessionInfo.StorageEngine = c.engine
 	proc.SetAffectedRows(value.AffectedRows)
 	stmtProfile := NewStmtProfile(uuid.Nil, uuid.Nil)
-	stmtProfile.SetStatementRuntimeProfile("", "", value.StatementRuntimeIgnore)
+	stmtProfile.SetRemoteStatementProfile(value.StatementRuntimeDml, value.StatementRuntimeIgnore)
 	proc.Base.StmtProfile = stmtProfile
 	if value.PrepareParams.Length > 0 {
 		prepareParams, err := vector.NewVecWithDataCopy(

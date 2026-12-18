@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -459,6 +460,19 @@ func doComQueryInBack(
 		pu.UdfService,
 		getAicm(service),
 		getPu(backSes.GetService()).GetTaskService())
+	defer proc.Free()
+	if input.isPreparedExpression {
+		parent := execCtx.proc
+		if params := parent.GetPrepareParams(); params != nil {
+			binary := make([]bool, params.Length())
+			kinds := make([]vector.PrepareParamKind, params.Length())
+			for i := range binary {
+				binary[i] = parent.GetPrepareParamIsBin(i)
+				kinds[i] = parent.GetPrepareParamKind(i)
+			}
+			proc.SetPrepareParamsWithMeta(params, binary, kinds)
+		}
+	}
 	proc.Base.Id = backSes.getNextProcessId()
 	proc.Base.Lim.Size = pu.SV.ProcessLimitationSize
 	proc.Base.Lim.SpillSize = pu.SV.ProcessLimitationSpillSize
@@ -470,7 +484,7 @@ func doComQueryInBack(
 		Host:          pu.SV.Host,
 		Database:      backSes.respr.GetStr(DBNAME),
 		Version:       makeServerVersion(pu, serverVersion.Load().(string)),
-		TimeZone:      backSes.GetTimeZone(),
+		TimeZone:      expressionTimeZone(backSes, execCtx.setAssignments),
 		StorageEngine: pu.StorageEngine,
 		Buf:           backSes.buf,
 	}
@@ -482,6 +496,11 @@ func doComQueryInBack(
 	proc.Base.SessionInfo.QuerySchedulingIntent = querySchedulingIntent(backSes)
 	proc.SetAffectedRows(backSes.lastAffectedRows)
 	bindBackExecSession(proc, backSes)
+	if backSes.procedure != nil || backSes.procedureReadOnly {
+		if owner := upstreamUserSession(backSes); owner != nil {
+			proc.Base.SessionInfo.SqlHelper = owner.GetSqlHelper()
+		}
+	}
 	proc.SetStmtProfile(&backSes.stmtProfile)
 	proc.SetResolveVariableFunc(backSes.txnCompileCtx.ResolveVariable)
 	proc.SetResolveVariableIsBinFunc(backSes.txnCompileCtx.ResolveVariableIsBin)
@@ -613,6 +632,7 @@ func doComQueryInBack(
 				return err
 			}
 		}
+		installStatementRemap(execCtx, cw)
 		execCtx.txnOpt.Close()
 		execCtx.stmt = stmt
 		execCtx.isLastStmt = i >= len(cws)-1
@@ -678,6 +698,16 @@ func affectedRowsForStatement(execCtx *ExecCtx) int64 {
 	return 0
 }
 
+// Only the procedure executor inherits user constraints. Background catalog
+// work has its own transaction and does not execute the caller's statements.
+func (backSes *backSession) inheritProcedureAccess(caller FeSession) {
+	if parent, ok := caller.(*backSession); ok {
+		backSes.procedureReadOnly = parent.procedureReadOnly
+	} else if th := caller.GetTxnHandler(); th != nil {
+		_, backSes.procedureReadOnly = th.readOnlyMode()
+	}
+}
+
 // bindBackExecSession preserves the caller's session scope for SQL executed by
 // a frontend background executor. The back session forwards temporary-table
 // aliases to its upstream session, while the upstream ID keeps physical table
@@ -699,6 +729,11 @@ func executeStmtInBack(backSes *backSession,
 	var cmpBegin time.Time
 	var ret interface{}
 
+	if backSes.procedureReadOnly {
+		if err = checkReadOnlyStatement(backSes, execCtx, nil, execCtx.stmt); err != nil {
+			return err
+		}
+	}
 	if err = checkProcedureProtectedWrites(execCtx.reqCtx, backSes, execCtx.stmt, nil); err != nil {
 		return err
 	}
@@ -884,6 +919,7 @@ var GetComputationWrapperInBack = func(execCtx *ExecCtx, db string, input *UserI
 	for _, stmt := range stmts {
 		wrapper := InitTxnComputationWrapper(ses, stmt, proc)
 		wrapper.stmtBorrowed = input.getStmt() != nil
+		wrapper.SetRemapDb(input.remapDb)
 		cw = append(cw, wrapper)
 	}
 	return cw, nil
@@ -983,6 +1019,13 @@ func executeStmtInSameSession(
 	// The derived query uses the session process. Both compile release and
 	// the cleanup below may clear its bindings.
 	proc := ses.GetProc()
+	if execCtx.setAssignments != nil {
+		info := proc.GetSessionInfo()
+		zone, nativeMode := info.TimeZone, info.MatrixOneNativeMode
+		defer func() {
+			info.TimeZone, info.MatrixOneNativeMode = zone, nativeMode
+		}()
+	}
 	defer proc.BorrowPrepareParams()()
 	defer proc.Free()
 
@@ -1007,6 +1050,30 @@ func executeStmtInSameSession(
 		isInternalInput:      true,
 		isSetExpression:      true,
 		isPreparedExpression: preparedExpression,
+	})
+}
+
+// Evaluate inside the procedure transaction and database, using a separate
+// process for the derived query and borrowing the outer EXECUTE parameters.
+func executeProcedureScalarExpression(
+	back *backSession, execCtx *ExecCtx, stmt *tree.Select, prepared bool, output outputCallBackFunc,
+) error {
+	prevOutput, prevResult, prevRows := back.outputCallback, back.mrs, back.lastAffectedRows
+	prevSQL := back.GetSql()
+	prevDerived := back.ReplaceDerivedStmt(true)
+	back.outputCallback = output
+	defer func() {
+		back.outputCallback, back.mrs, back.lastAffectedRows = prevOutput, prevResult, prevRows
+		back.SetSql(prevSQL)
+		back.ReplaceDerivedStmt(prevDerived)
+	}()
+	return doComQueryInBack(back, nil, execCtx, &UserInput{
+		sql:                  tree.String(stmt, dialect.MYSQL),
+		stmt:                 stmt,
+		remapDb:              execCtx.remapDb,
+		isSetExpression:      true,
+		isPreparedExpression: prepared,
+		isInternalInput:      true,
 	})
 }
 
@@ -1087,11 +1154,16 @@ func batchFetcher(handle FeSession, execCtx *ExecCtx, dataSet *batch.Batch, _ *p
 	if execCtx != nil && isPerformStatement(execCtx.stmt) {
 		return nil
 	}
-	ses := handle.(*Session)
 	if dataSet == nil {
 		return nil
 	}
-	return ses.AppendResultBatch(dataSet)
+	switch ses := handle.(type) {
+	case *Session:
+		return ses.AppendResultBatch(dataSet)
+	case *backSession:
+		return ses.AppendResultBatch(dataSet)
+	}
+	return nil
 }
 
 // getResultSet extracts the result set
@@ -1113,6 +1185,7 @@ type backSession struct {
 	feSessionImpl
 	parentBackSession *backSession
 	protectedPolicy   *derivedProtectedPolicy
+	procedureReadOnly bool
 	// Internal background work does not share a client's procedure scope.
 	procedure *procedureExecutionScope
 	// routingIntent is the immutable statement-owned scheduling snapshot. A
@@ -1369,6 +1442,15 @@ func (backSes *backSession) getQueryId(internal bool) []string {
 
 func (backSes *backSession) GetSqlHelper() *SqlHelper {
 	return nil
+}
+
+func (backSes *backSession) GetTimeZone() *time.Location {
+	if backSes.procedure != nil {
+		if owner := upstreamUserSession(backSes); owner != nil {
+			return owner.GetTimeZone()
+		}
+	}
+	return backSes.feSessionImpl.GetTimeZone()
 }
 
 func (backSes *backSession) GetProc() *process.Process {
@@ -1653,6 +1735,12 @@ type SqlHelper struct {
 }
 
 func (sh *SqlHelper) CheckDatabaseWrite(ctx context.Context, db string) error {
+	// Both nextval and setval pass this gate before touching sequence data.
+	if th := sh.ses.GetTxnHandler(); th != nil {
+		if active, ro := th.readOnlyMode(); active && ro {
+			return moerr.NewCantExecuteInReadOnlyTransaction(ctx)
+		}
+	}
 	allowed, err := checkProtectedDatabaseWrite(ctx, sh.ses, db)
 	if err != nil {
 		return err

@@ -23,17 +23,23 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/golang/mock/gomock"
 	"github.com/lni/goutils/leaktest"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	mock_executor "github.com/matrixorigin/matrixone/pkg/util/executor/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -123,7 +129,9 @@ func (s *blockingAllocateStore) Allocate(
 		select {
 		case <-release:
 		case <-ctx.Done():
-			return 0, 0, timestamp.Timestamp{}, context.Cause(ctx)
+		}
+		if err := context.Cause(ctx); err != nil {
+			return 0, 0, timestamp.Timestamp{}, err
 		}
 	}
 	return s.IncrValueStore.Allocate(ctx, tableID, col, count, txnOp)
@@ -227,7 +235,9 @@ func (s *blockingGetColumnsStore) GetColumns(
 		select {
 		case <-release:
 		case <-ctx.Done():
-			return nil, context.Cause(ctx)
+		}
+		if err := context.Cause(ctx); err != nil {
+			return nil, err
 		}
 	}
 	return s.IncrValueStore.GetColumns(ctx, tableID, txnOp)
@@ -323,9 +333,10 @@ func TestCreateOnOtherService(t *testing.T) {
 			require.NoError(t, s.Create(ctx, 0, def, op))
 			require.NoError(t, op.Commit(ctx))
 
-			s2 := ss[0]
-			_, err := s2.getCommittedTableCache(ctx, 0)
+			s2 := ss[1]
+			tc, err := s2.acquireTableCacheForEpoch(ctx, 0, 0, nil)
 			require.NoError(t, err)
+			tc.release()
 			s2.mu.Lock()
 			assert.Equal(t, 1, len(s2.mu.tables))
 			assert.Equal(t, 0, len(s2.mu.creates))
@@ -350,8 +361,9 @@ func TestReloadIncrCache(t *testing.T) {
 			require.NoError(t, op.Commit(ctx))
 
 			s2 := ss[1]
-			_, err := s2.getCommittedTableCache(ctx, 0)
+			tc, err := s2.acquireTableCacheForEpoch(ctx, 0, 0, nil)
 			require.NoError(t, err)
+			tc.release()
 
 			v := uint64(100000000)
 			s.mu.Lock()
@@ -361,20 +373,13 @@ func TestReloadIncrCache(t *testing.T) {
 			c.mu.Lock()
 			cc := c.mu.cols[def[0].ColName]
 			c.mu.Unlock()
-			err = cc.updateTo(
-				ctx,
-				0,
-				v,
-				nil,
-			)
+			err = cc.persistManualValue(ctx, 0, v, nil)
 			require.NoError(t, err)
 
 			require.NoError(t, s2.Reload(ctx, 0))
-			tc, err := s2.getCommittedTableCache(
-				ctx,
-				0,
-			)
+			tc, err = s2.acquireTableCacheForEpoch(ctx, 0, 0, nil)
 			require.NoError(t, err)
+			defer tc.release()
 
 			c = tc.(*tableCache)
 			c.mu.Lock()
@@ -397,6 +402,16 @@ func TestReloadDoesNotRetainGenerationWithoutActiveBuilder(t *testing.T) {
 	s.mu.Unlock()
 	require.Zero(t, generations)
 	require.Zero(t, builds)
+}
+
+func TestVerifyResetOffset(t *testing.T) {
+	ctx := context.Background()
+	id := AutoColumn{ColName: "id", Offset: 499}
+	other := AutoColumn{ColName: "other", Offset: 499}
+	require.NoError(t, verifyResetOffset(ctx, 7, []AutoColumn{other, id}, "id", 499))
+	require.Error(t, verifyResetOffset(ctx, 7, []AutoColumn{other}, "id", 499))
+	require.Error(t, verifyResetOffset(ctx, 7, []AutoColumn{id, id}, "id", 499))
+	require.Error(t, verifyResetOffset(ctx, 7, []AutoColumn{id}, "id", 99))
 }
 
 func TestSetOffset(t *testing.T) {
@@ -455,7 +470,7 @@ func TestSetOffsetPreservesMaxUint64TerminalValue(t *testing.T) {
 func TestSetOffsetDoesNotReadCommittedColumns(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
 	store := &setOffsetStore{t: t}
-	allocator := newValueAllocator("", store)
+	allocator := newValueAllocator(t.Context(), "", store)
 	defer allocator.close()
 	s := &service{store: store, allocator: allocator}
 
@@ -781,8 +796,8 @@ func TestSetOffsetRollbackKeepsCommittedOffsetAndSafelyRebuildsCache(t *testing.
 		input = newTestVector[uint64](1, types.New(types.T_uint64, 0, 0), nil, nil)
 		lastAfterRollback, err := s.InsertValues(ctx, 0, autoIncrEpoch, nil, []*vector.Vector{input}, 1, 0)
 		require.NoError(t, err)
-		require.Greater(t, lastAfterRollback, committedOffset)
-		require.Greater(t, lastAfterRollback, lastBeforeAlter)
+		require.Equal(t, lastBeforeAlter+1, lastAfterRollback)
+		require.LessOrEqual(t, lastAfterRollback, committedOffset)
 	})
 }
 
@@ -1543,35 +1558,29 @@ func TestInsertValuesRejectsOlderEpoch(t *testing.T) {
 	})
 }
 
-func TestInsertValuesRollbackDiscardsTxnInstalledNewerEpoch(t *testing.T) {
+func TestInsertValuesRollbackDiscardsPrivateEpoch(t *testing.T) {
 	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
-		ctx, cancel := context.WithTimeout(defines.AttachAccountId(context.Background(), catalog.System_Account), 10*time.Second)
+		ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
 		defer cancel()
-		s := NewIncrService("", NewMemStore(), Config{CountPerAllocate: 10}).(*service)
+		store := NewMemStore()
+		s := NewIncrService("", store, Config{CountPerAllocate: 10}).(*service)
 		defer s.Close()
+		def := newTestTableDef(1)
+		require.NoError(t, store.Create(ctx, 0, def, nil))
+		require.Equal(t, uint64(1), reviewInsertID[int64](t, ctx, s, nil, 7, types.T_int64))
+		original := s.getTableCache(0)
 
-		createTxn, err := tc.New(ctx, timestamp.Timestamp{})
+		// Only an actual uncommitted reset belongs to the caller. Merely
+		// observing a newer catalog epoch in a DML txn is a public lookup.
+		alter, err := tc.New(ctx, timestamp.Timestamp{})
 		require.NoError(t, err)
-		require.NoError(t, s.Create(ctx, 0, newTestTableDef(1), createTxn))
-		require.NoError(t, createTxn.Commit(ctx))
-
-		vecType := types.New(types.T_uint64, 0, 0)
-		input := newTestVector[uint64](1, vecType, nil, nil)
-		_, err = s.InsertValues(ctx, 0, 7, nil, []*vector.Vector{input}, 1, 0)
-		require.NoError(t, err)
-
-		alterTxn, err := tc.New(ctx, timestamp.Timestamp{})
-		require.NoError(t, err)
-		input = newTestVector[uint64](1, vecType, nil, nil)
-		_, err = s.InsertValues(ctx, 0, 8, alterTxn, []*vector.Vector{input}, 1, 0)
-		require.NoError(t, err)
-		require.Equal(t, uint32(8), s.getTableCache(0).epoch())
-		require.NoError(t, alterTxn.Rollback(ctx))
-
-		input = newTestVector[uint64](1, vecType, nil, nil)
-		_, err = s.InsertValues(ctx, 0, 7, nil, []*vector.Vector{input}, 1, 0)
-		require.NoError(t, err)
-		require.Equal(t, uint32(7), s.getTableCache(0).epoch())
+		defer alter.Rollback(ctx)
+		require.NoError(t, s.SetOffset(WithAutoIncrementEpoch(ctx, 8, alter), 0, def[0].ColName, 49, alter))
+		require.Equal(t, uint64(50), reviewInsertID[int64](t, ctx, s, alter, 8, types.T_int64))
+		require.Same(t, original, s.getTableCache(0))
+		require.NoError(t, alter.Rollback(ctx))
+		require.Same(t, original, s.getTableCache(0))
+		require.Equal(t, uint64(2), reviewInsertID[int64](t, ctx, s, nil, 7, types.T_int64))
 	})
 }
 
@@ -1743,7 +1752,7 @@ func TestForceSetOffsetUsesBoundedContext(t *testing.T) {
 		deadline:       make(chan time.Time, 1),
 	}
 	require.NoError(t, store.Create(ctx, 0, newTestTableDef(1), nil))
-	allocator := newValueAllocator("", store).(*allocator)
+	allocator := newValueAllocator(t.Context(), "", store).(*allocator)
 	defer allocator.close()
 
 	require.NoError(t, allocator.forceSetOffset(ctx, 0, "auto_0", 99, nil))
@@ -1780,7 +1789,7 @@ func TestPreAllocateClearsStateWhenEnqueueFails(t *testing.T) {
 	}
 	col.preAllocate(context.Background(), 1, 2, nil)
 	col.Lock()
-	allocating := col.allocating
+	allocating := col.allocation != nil
 	col.Unlock()
 	require.False(t, allocating)
 }
@@ -2153,4 +2162,1056 @@ func TestInsertValuesReportsFirstGeneratedUserColumn(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, uint64(22), last, "first explicit: the later generated column")
 		})
+}
+
+func reviewInsertID[T int8 | int64](t *testing.T, ctx context.Context, s *service, op client.TxnOperator, epoch uint32, typ types.T) uint64 {
+	t.Helper()
+	id, err := insertOneAutoValue[T](ctx, s, op, epoch, typ)
+	require.NoError(t, err)
+	return id
+}
+
+// Keep the worker path free of testing.T.Fatal so concurrent inserts report
+// their errors to the parent before it checks the pair of generated IDs.
+func insertOneAutoValue[T int8 | int64](ctx context.Context, s *service, op client.TxnOperator, epoch uint32, typ types.T) (uint64, error) {
+	mp := mpool.MustNewZero()
+	v := vector.NewVec(typ.ToType())
+	defer v.Free(mp)
+	if err := vector.AppendFixed[T](v, 0, true, mp); err != nil {
+		return 0, err
+	}
+	id, err := s.InsertValues(ctx, 0, epoch, op, []*vector.Vector{v}, 1, 0)
+	if err == nil {
+		if got := vector.MustFixedColWithTypeCheck[T](v)[0]; uint64(got) != id {
+			return 0, fmt.Errorf("stored auto value %d differs from insert ID %d", got, id)
+		}
+	}
+	return id, err
+}
+
+func TestReviewAutoIncrementMetadata(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+		defer cancel()
+		store := NewMemStore()
+		warm := NewIncrService("", store, Config{CountPerAllocate: 10000}).(*service)
+		defer warm.Close()
+		cold := NewIncrService("", store, Config{CountPerAllocate: 10000}).(*service)
+		defer cold.Close()
+		def := newTestTableDef(1)
+		require.NoError(t, store.Create(ctx, 0, def, nil))
+		require.Equal(t, uint64(1), reviewInsertID[int64](t, ctx, warm, nil, 0, types.T_int64))
+		op, err := tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		defer op.Rollback(ctx)
+		require.NoError(t, cold.SetOffset(ctx, 0, def[0].ColName, 499, op))
+		v, err := cold.CurrentValue(WithAutoIncrementEpoch(ctx, 1, op), 0, def[0].ColName)
+		require.NoError(t, err)
+		require.Equal(t, uint64(500), v)
+		require.NoError(t, op.Commit(ctx))
+		for _, s := range []*service{cold, warm, cold} {
+			v, err = s.CurrentValue(WithAutoIncrementEpoch(ctx, 1, nil), 0, def[0].ColName)
+			require.NoError(t, err)
+			require.Equal(t, uint64(500), v)
+		}
+		require.Nil(t, cold.getTableCache(0))
+		require.Equal(t, uint64(500), reviewInsertID[int64](t, ctx, cold, nil, 1, types.T_int64))
+		v, err = cold.CurrentValue(WithAutoIncrementEpoch(ctx, 1, nil), 0, def[0].ColName)
+		require.NoError(t, err)
+		require.Equal(t, uint64(501), v)
+	})
+}
+
+func TestReviewTinyIntRollback(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+		defer cancel()
+		store := NewMemStore()
+		s := NewIncrService("", store, Config{CountPerAllocate: 10000}).(*service)
+		defer s.Close()
+		def := newTestTableDef(1)
+		require.NoError(t, store.Create(ctx, 0, def, nil))
+		require.Equal(t, uint64(1), reviewInsertID[int8](t, ctx, s, nil, 0, types.T_int8))
+		original := s.getTableCache(0)
+		op, err := tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		defer op.Rollback(ctx)
+		require.NoError(t, s.SetOffset(ctx, 0, def[0].ColName, 49, op))
+		require.NoError(t, op.Rollback(ctx))
+		require.Same(t, original, s.getTableCache(0))
+		require.Equal(t, uint64(2), reviewInsertID[int8](t, ctx, s, nil, 0, types.T_int8))
+		op, err = tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		defer op.Rollback(ctx)
+		require.NoError(t, s.SetOffset(ctx, 0, def[0].ColName, 49, op))
+		require.NoError(t, op.Commit(ctx))
+		require.Nil(t, s.getTableCache(0))
+		require.Equal(t, uint64(50), reviewInsertID[int8](t, ctx, s, nil, 1, types.T_int8))
+	})
+}
+
+func TestReviewCreatorResetEpoch(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+		defer cancel()
+		store := NewMemStore()
+		s := NewIncrService("", store, Config{CountPerAllocate: 10000}).(*service)
+		defer s.Close()
+		def := newTestTableDef(1)
+		op, err := tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		defer op.Rollback(ctx)
+		require.NoError(t, s.Create(ctx, 0, def, op))
+		require.NoError(t, s.SetOffset(WithAutoIncrementEpoch(ctx, 1, op), 0, def[0].ColName, 499, op))
+		_, err = s.CurrentValue(WithAutoIncrementEpoch(ctx, 1, nil), 0, def[0].ColName)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable))
+		require.Equal(t, uint64(500), reviewInsertID[int64](t, ctx, s, op, 1, types.T_int64))
+		require.NoError(t, op.Commit(ctx))
+		require.Equal(t, uint32(1), s.getTableCache(0).epoch())
+
+		// A subsequent COPY can reclaim only the unissued suffix of the reset epoch.
+		cols, err := store.GetColumns(ctx, 0, nil)
+		require.NoError(t, err)
+		require.Len(t, cols, 1)
+		require.Greater(t, cols[0].Offset, uint64(500))
+		require.Equal(t, cols[0].Offset, AlterCopyOffset(s, 0, 0, 0, cols[0].Offset))
+		require.Equal(t, uint64(500), AlterCopyOffset(s, 0, 1, 0, cols[0].Offset))
+		require.Equal(t, uint64(501), reviewInsertID[int64](t, ctx, s, nil, 1, types.T_int64))
+	})
+}
+
+func TestResetAfterTransactionalAlter(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		for _, tt := range []struct {
+			name         string
+			insert, keep bool
+			want         uint64
+		}{
+			{"delete after alter", false, true, 500},
+			{"delete after private allocation", true, true, 501},
+			{"explicit truncate", true, false, 1},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+				defer cancel()
+				store := NewMemStore()
+				s := NewIncrService("", store, Config{CountPerAllocate: 10000}).(*service)
+				defer s.Close()
+				def := newTestTableDef(1)
+				require.NoError(t, store.Create(ctx, 0, def, nil))
+				require.Equal(t, uint64(1), reviewInsertID[int64](t, ctx, s, nil, 0, types.T_int64))
+				op, err := tc.New(ctx, timestamp.Timestamp{})
+				require.NoError(t, err)
+				defer op.Rollback(ctx)
+				require.NoError(t, s.SetOffset(WithAutoIncrementEpoch(ctx, 1, op), 0, def[0].ColName, 499, op))
+				if tt.insert {
+					require.Equal(t, uint64(500), reviewInsertID[int64](t, ctx, s, op, 1, types.T_int64))
+				}
+				require.NoError(t, s.Reset(ctx, 0, 1, tt.keep, op))
+				if !tt.insert {
+					cols, err := store.GetColumns(ctx, 0, op)
+					require.NoError(t, err)
+					require.Equal(t, uint64(499), cols[0].Offset)
+				}
+				require.NoError(t, op.Commit(ctx))
+				mp := mpool.MustNewZero()
+				v := vector.NewVec(types.T_int64.ToType())
+				defer v.Free(mp)
+				require.NoError(t, vector.AppendFixed[int64](v, 0, true, mp))
+				id, err := s.InsertValues(ctx, 1, 0, nil, []*vector.Vector{v}, 1, 0)
+				require.NoError(t, err)
+				require.Equal(t, tt.want, id)
+			})
+		}
+	})
+}
+
+// The memStore publishes its writes in a ClosedEvent callback. Pause the
+// next callback, after publication but before the service's reset callback,
+// to model the real unlock-to-close window without relying on scheduling.
+type delayedResetStore struct {
+	IncrValueStore
+	published chan struct{}
+	resume    chan struct{}
+}
+
+func (s *delayedResetStore) ForceSetOffset(ctx context.Context, id uint64, col string, offset uint64, op client.TxnOperator) error {
+	if err := s.IncrValueStore.ForceSetOffset(ctx, id, col, offset, op); err != nil {
+		return err
+	}
+	op.AppendEventCallback(client.ClosedEvent, client.NewTxnEventCallback(
+		func(ctx context.Context, _ client.TxnOperator, event client.TxnEvent, _ any) error {
+			if event.Committed() {
+				close(s.published)
+				select {
+				case <-s.resume:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		}))
+	return nil
+}
+
+func TestResetClosePreservesSuccessorEpoch(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		for _, tt := range []struct {
+			name           string
+			epoch          uint32
+			block, private bool
+		}{
+			{"published successor", 1, false, false},
+			{"published newer", 2, false, false},
+			{"private block cannot replace newer", 2, false, true},
+			{"private block awaiting publication", 1, false, true},
+			{"successor building", 1, true, false},
+			{"stale builder", 0, true, false},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+				defer cancel()
+				blocker := &blockingGetColumnsStore{IncrValueStore: NewMemStore()}
+				store := &delayedResetStore{IncrValueStore: blocker, published: make(chan struct{}), resume: make(chan struct{})}
+				s := NewIncrService("", store, Config{CountPerAllocate: 10000}).(*service)
+				defer s.Close()
+				def := newTestTableDef(1)
+				require.NoError(t, store.Create(ctx, 0, def, nil))
+				require.Equal(t, uint64(1), reviewInsertID[int8](t, ctx, s, nil, 0, types.T_int8))
+				op, err := tc.New(ctx, timestamp.Timestamp{})
+				require.NoError(t, err)
+				defer op.Rollback(ctx)
+				require.NoError(t, s.SetOffset(WithAutoIncrementEpoch(ctx, 1, op), 0, def[0].ColName, 49, op))
+				if tt.private {
+					require.Equal(t, uint64(50), reviewInsertID[int8](t, ctx, s, op, 1, types.T_int8))
+				}
+				resume := sync.OnceFunc(func() { close(store.resume) })
+				defer resume()
+				committed := make(chan error, 1)
+				go func() { committed <- op.Commit(ctx) }()
+				select {
+				case <-store.published:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+
+				if tt.private && tt.epoch == 1 {
+					// The epoch is visible, but the callback still owns 51..10049.
+					// A public builder must wait instead of reserving 10050.
+					done := waitForEpochPublication(t, ctx, s, def[0].ColName)
+					// SHOW TABLE STATUS must see the same suffix as the waiting
+					// allocator, without reserving an additional block.
+					meta := &observedDoneContext{Context: ctx, observed: make(chan struct{})}
+					type metadata struct {
+						value uint64
+						err   error
+					}
+					value := make(chan metadata, 1)
+					go func() {
+						v, err := s.CurrentValue(WithAutoIncrementEpoch(meta, 1, nil), 0, def[0].ColName)
+						value <- metadata{v, err}
+					}()
+					select {
+					case <-meta.observed:
+					case v := <-value:
+						t.Fatalf("metadata returned before publication: %+v", v)
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+					}
+					resume()
+					require.NoError(t, <-committed)
+					require.NoError(t, <-done)
+					got := <-value
+					require.NoError(t, got.err)
+					require.Equal(t, uint64(51), got.value)
+					require.Equal(t, uint64(51), reviewInsertID[int8](t, ctx, s, nil, 1, types.T_int8))
+					cols, err := store.GetColumns(ctx, 0, nil)
+					require.NoError(t, err)
+					require.Equal(t, uint64(10049), cols[0].Offset)
+					return
+				}
+
+				first := uint64(50)
+				if tt.epoch > 1 {
+					// Model the newer committed catalog row as well as its caller.
+					first = 70
+					require.NoError(t, blocker.ForceSetOffset(WithAutoIncrementEpoch(ctx, tt.epoch, nil), 0, def[0].ColName, first-1, nil))
+				}
+				if tt.block {
+					require.NoError(t, s.Reload(ctx, 0))
+					started, release := blocker.blockNext()
+					unblock := sync.OnceFunc(func() { close(release) })
+					defer unblock()
+					done := make(chan error, 1)
+					go func() {
+						cache, err := s.acquireTableCacheForEpoch(ctx, 0, tt.epoch, nil)
+						if err == nil {
+							cache.release()
+						}
+						done <- err
+					}()
+					select {
+					case <-started:
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+					}
+					resume()
+					require.NoError(t, <-committed)
+					unblock()
+					err = <-done
+					if tt.epoch == 0 {
+						require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+					} else {
+						require.NoError(t, err)
+					}
+					require.Equal(t, uint64(50), reviewInsertID[int8](t, ctx, s, nil, 1, types.T_int8))
+					return
+				}
+
+				require.Equal(t, first, reviewInsertID[int8](t, ctx, s, nil, tt.epoch, types.T_int8))
+				successor := s.getTableCache(0)
+				resume()
+				require.NoError(t, <-committed)
+				require.Same(t, successor, s.getTableCache(0))
+				require.Equal(t, first+1, reviewInsertID[int8](t, ctx, s, nil, tt.epoch, types.T_int8))
+			})
+		}
+	})
+}
+
+func TestDeleteAfterPeerAlter(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		for _, tt := range []struct {
+			name  string
+			epoch uint32
+			want  uint64
+		}{
+			{"same epoch", 0, 2},
+			{"peer reset", 1, 500},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+				defer cancel()
+				store := NewMemStore()
+				a := NewIncrService("", store, Config{}).(*service)
+				defer a.Close()
+				b := NewIncrService("", store, Config{}).(*service)
+				defer b.Close()
+				def := newTestTableDef(1)
+				require.NoError(t, store.Create(ctx, 0, def, nil))
+				require.Equal(t, uint64(1), reviewInsertID[int64](t, ctx, a, nil, 0, types.T_int64))
+				if tt.epoch != 0 {
+					alter, err := tc.New(ctx, timestamp.Timestamp{})
+					require.NoError(t, err)
+					defer alter.Rollback(ctx)
+					require.NoError(t, b.SetOffset(WithAutoIncrementEpoch(ctx, tt.epoch, alter), 0, def[0].ColName, 499, alter))
+					require.NoError(t, alter.Commit(ctx))
+				}
+				// The old cache on A still holds 2, even after B commits.
+				next, err := a.CurrentValue(ctx, 0, def[0].ColName)
+				require.NoError(t, err)
+				require.Equal(t, uint64(2), next)
+				del, err := tc.New(ctx, timestamp.Timestamp{})
+				require.NoError(t, err)
+				defer del.Rollback(ctx)
+				require.NoError(t, a.Reset(WithAutoIncrementEpoch(ctx, tt.epoch, del), 0, 1, true, del))
+				require.NoError(t, del.Commit(ctx))
+				mp := mpool.MustNewZero()
+				v := vector.NewVec(types.T_int64.ToType())
+				defer v.Free(mp)
+				require.NoError(t, vector.AppendFixed[int64](v, 0, true, mp))
+				id, err := a.InsertValues(ctx, 1, 0, nil, []*vector.Vector{v}, 1, 0)
+				require.NoError(t, err)
+				require.Equal(t, tt.want, id)
+			})
+		}
+	})
+}
+
+func TestReservationAcrossEpochChange(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		for _, tt := range []struct {
+			name       string
+			buildEpoch uint32
+		}{
+			{"old builder after peer ALTER", 0},
+			{"successor during late rollback", 1},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+				defer cancel()
+				store := &blockingAllocateStore{IncrValueStore: NewMemStore()}
+				a := NewIncrService("", store, Config{CountPerAllocate: 10000}).(*service)
+				defer a.Close()
+				peer := NewIncrService("", store.IncrValueStore, Config{}).(*service)
+				defer peer.Close()
+				def := newTestTableDef(1)
+				require.NoError(t, store.Create(ctx, 0, def, nil))
+				alter, err := tc.New(ctx, timestamp.Timestamp{})
+				require.NoError(t, err)
+				defer alter.Rollback(ctx)
+				old, err := tc.New(ctx, timestamp.Timestamp{})
+				require.NoError(t, err)
+				defer old.Rollback(ctx)
+				if tt.buildEpoch == 1 {
+					require.Equal(t, uint64(1), reviewInsertID[int8](t, ctx, a, old, 0, types.T_int8))
+				}
+				require.NoError(t, peer.SetOffset(WithAutoIncrementEpoch(ctx, 1, alter), 0, def[0].ColName, 49, alter))
+				if tt.buildEpoch == 1 {
+					require.NoError(t, alter.Commit(ctx))
+				}
+
+				// Pause after the service check, at the store's Allocate entry.
+				started, release := store.blockNext()
+				defer release()
+				done := make(chan error, 1)
+				go func() {
+					cache, err := a.acquireTableCacheForEpoch(ctx, 0, tt.buildEpoch, nil)
+					if err == nil {
+						cache.release()
+					}
+					done <- err
+				}()
+				select {
+				case <-started:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				if tt.buildEpoch == 0 {
+					require.NoError(t, alter.Commit(ctx))
+				} else {
+					original := a.getTableCache(0)
+					require.NoError(t, old.Rollback(ctx))
+					require.Same(t, original, a.getTableCache(0), "public range survives DML rollback")
+				}
+				release()
+				err = <-done
+				cols, readErr := store.GetColumns(ctx, 0, nil)
+				require.NoError(t, readErr)
+				if tt.buildEpoch == 0 {
+					require.Equal(t, uint64(49), cols[0].Offset, "stale allocation consumed the reset range")
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, uint64(10049), cols[0].Offset)
+				}
+				require.Equal(t, uint64(50), reviewInsertID[int8](t, ctx, a, nil, 1, types.T_int8))
+				require.Equal(t, uint64(51), reviewInsertID[int8](t, ctx, a, nil, 1, types.T_int8))
+			})
+		}
+	})
+}
+
+// Both inserts see the newly committed epoch before a public cache exists.
+// Hold the first reservation until the second insert has reached its wait.
+func TestColdEpochSharesTinyIntReservation(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+		defer cancel()
+		store := &blockingAllocateStore{IncrValueStore: NewMemStore()}
+		s := NewIncrService("", store, Config{CountPerAllocate: 10000}).(*service)
+		defer s.Close()
+		def := newTestTableDef(1)
+		require.NoError(t, store.Create(ctx, 0, def, nil))
+		alter, err := tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		defer alter.Rollback(ctx)
+		require.NoError(t, s.SetOffset(WithAutoIncrementEpoch(ctx, 1, alter), 0, def[0].ColName, 49, alter))
+		require.NoError(t, alter.Commit(ctx))
+
+		type result struct {
+			id  uint64
+			err error
+		}
+		results := make(chan result, 2)
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		started, release := store.blockNext()
+		defer release()
+		insert := func(ctx context.Context) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				id, err := insertOneAutoValue[int8](ctx, s, nil, 1, types.T_int8)
+				results <- result{id, err}
+			}()
+		}
+		insert(ctx)
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		waiter := &observedDoneContext{Context: ctx, observed: make(chan struct{})}
+		insert(waiter)
+		select {
+		case <-waiter.observed:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		release()
+		a, b := <-results, <-results
+		require.NoError(t, a.err)
+		require.NoError(t, b.err)
+		require.ElementsMatch(t, []uint64{50, 51}, []uint64{a.id, b.id})
+		cols, err := store.GetColumns(ctx, 0, nil)
+		require.NoError(t, err)
+		require.Equal(t, uint64(10049), cols[0].Offset, "only one block may be reserved")
+	})
+}
+
+func TestTinyIntReservationAtTransactionClose(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		for _, tt := range []struct {
+			name              string
+			private, rollback bool
+			want              uint64
+		}{
+			{"public DML rollback", false, true, 51},
+			{"private ALTER and INSERT commit", true, false, 51},
+			{"private ALTER and INSERT rollback", true, true, 2},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+				defer cancel()
+				store := NewMemStore()
+				s := NewIncrService("", store, Config{CountPerAllocate: 10000}).(*service)
+				defer s.Close()
+				def := newTestTableDef(1)
+				require.NoError(t, store.Create(ctx, 0, def, nil))
+				require.Equal(t, uint64(1), reviewInsertID[int8](t, ctx, s, nil, 0, types.T_int8))
+				op, err := tc.New(ctx, timestamp.Timestamp{})
+				require.NoError(t, err)
+				defer op.Rollback(ctx)
+				require.NoError(t, s.SetOffset(WithAutoIncrementEpoch(ctx, 1, op), 0, def[0].ColName, 49, op))
+				if !tt.private {
+					require.NoError(t, op.Commit(ctx))
+					op, err = tc.New(ctx, timestamp.Timestamp{})
+					require.NoError(t, err)
+					defer op.Rollback(ctx)
+				}
+				require.Equal(t, uint64(50), reviewInsertID[int8](t, ctx, s, op, 1, types.T_int8))
+				if tt.rollback {
+					require.NoError(t, op.Rollback(ctx))
+				} else {
+					require.NoError(t, op.Commit(ctx))
+				}
+				epoch := uint32(1)
+				if tt.private && tt.rollback {
+					epoch = 0
+				}
+				next, err := s.CurrentValue(WithAutoIncrementEpoch(ctx, epoch, nil), 0, def[0].ColName)
+				require.NoError(t, err)
+				require.Equal(t, tt.want, next)
+				require.Equal(t, tt.want, reviewInsertID[int8](t, ctx, s, nil, epoch, types.T_int8))
+				public := s.getTableCache(0).(*tableCache)
+				require.Nil(t, public.getTxn())
+				require.Equal(t, epoch, public.epoch())
+				require.Equal(t, epoch, public.getColumnCache(def[0].ColName).col.epoch)
+			})
+		}
+	})
+}
+
+func TestColdEpochWaiterLifecycle(t *testing.T) {
+	for _, test := range []struct {
+		scenario, phase string
+	}{
+		{scenario: "waiter canceled"},
+		{scenario: "leader canceled"},
+		{scenario: "leader canceled", phase: "allocation"},
+		{scenario: "leader canceled", phase: "resume"},
+		{scenario: "store error"},
+		{scenario: "reload"},
+		{scenario: "service close"},
+		{scenario: "service close", phase: "allocation"},
+		{scenario: "service close", phase: "resume"},
+	} {
+		name := test.scenario
+		if test.phase != "" {
+			name += "/" + test.phase
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+			defer cancel()
+			base := &failingGetColumnsStore{IncrValueStore: NewMemStore()}
+			columns := &blockingGetColumnsStore{IncrValueStore: base}
+			failure := &failHiddenKeyStore{IncrValueStore: columns}
+			store := &blockingAllocateStore{IncrValueStore: failure}
+			s := NewIncrService("", store, Config{}).(*service)
+			defer s.Close()
+			def := newTestTableDef(1)
+			if test.phase == "resume" {
+				def = append(def, AutoColumn{ColName: catalog.FakePrimaryKeyColName, ColIndex: 1, Step: 1, isInternal: true})
+			}
+			require.NoError(t, store.Create(ctx, 0, def, nil))
+			if test.phase == "resume" {
+				// Leave the first grant installed so the next build resumes at the hidden key.
+				failed := errors.New("hidden key allocation failed")
+				failure.failure = failed
+				_, err := s.GetLastAllocateTS(ctx, 0, 1, nil, def[0].ColName)
+				require.ErrorIs(t, err, failed)
+				partial := s.getTableCache(0).(*tableCache)
+				require.Equal(t, 1, partial.reserved)
+			}
+			var started <-chan struct{}
+			var release func()
+			if test.phase == "" {
+				var gate chan<- struct{}
+				started, gate = columns.blockNext()
+				release = sync.OnceFunc(func() { close(gate) })
+			} else {
+				started, release = store.blockNext()
+			}
+			defer release()
+			acquire := func(ctx context.Context) <-chan error {
+				done := make(chan error, 1)
+				go func() {
+					c, err := s.acquireTableCacheForEpoch(ctx, 0, 1, nil)
+					if err == nil {
+						c.release()
+					}
+					done <- err
+				}()
+				return done
+			}
+			leaderCtx, stopLeader := context.WithCancel(ctx)
+			defer stopLeader()
+			leader := acquire(leaderCtx)
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			waitCtx, stopWaiter := context.WithCancel(ctx)
+			defer stopWaiter()
+			waiting := &observedDoneContext{Context: waitCtx, observed: make(chan struct{})}
+			waiter := acquire(waiting)
+			select {
+			case <-waiting.observed:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			switch test.scenario {
+			case "waiter canceled":
+				stopWaiter()
+				require.ErrorIs(t, <-waiter, context.Canceled)
+				release()
+				require.NoError(t, <-leader)
+			case "leader canceled":
+				stopLeader()
+				require.ErrorIs(t, <-leader, context.Canceled)
+				release()
+				require.NoError(t, <-waiter)
+			case "store error":
+				failed := errors.New("failed to load columns")
+				base.failWith(failed)
+				release()
+				require.ErrorIs(t, <-leader, failed)
+				require.ErrorIs(t, <-waiter, failed)
+				base.failWith(nil)
+			case "reload":
+				require.NoError(t, s.Reload(ctx, 0))
+				// The new generation must progress before the old one exits.
+				require.NoError(t, <-acquire(ctx))
+				release()
+				require.True(t, moerr.IsMoErrCode(<-leader, moerr.ErrTxnNeedRetryWithDefChanged))
+				require.True(t, moerr.IsMoErrCode(<-waiter, moerr.ErrTxnNeedRetryWithDefChanged))
+			case "service close":
+				closed := make(chan struct{})
+				go func() {
+					s.Close()
+					close(closed)
+				}()
+				defer func() {
+					release()
+					<-closed
+				}()
+				closeCtx, cancelClose := context.WithTimeout(ctx, 2*time.Second)
+				defer cancelClose()
+				select {
+				case <-closed:
+				case <-closeCtx.Done():
+					t.Fatalf("Close did not interrupt the blocked build: %v", closeCtx.Err())
+				}
+				for _, caller := range []<-chan error{leader, waiter} {
+					err := <-caller
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+				}
+			}
+			if test.scenario != "service close" {
+				if test.phase == "resume" {
+					next, err := s.CurrentValue(WithAutoIncrementEpoch(ctx, 1, nil), 0, def[0].ColName)
+					require.NoError(t, err)
+					require.Equal(t, uint64(1), next)
+				} else {
+					require.Equal(t, uint64(1), reviewInsertID[int8](t, ctx, s, nil, 1, types.T_int8))
+				}
+			}
+			s.mu.Lock()
+			active := len(s.mu.coldBuilds)
+			s.mu.Unlock()
+			require.Zero(t, active)
+		})
+	}
+}
+
+func TestPrivateReservationReleasesWaiters(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		for _, action := range []string{"rollback", "discard", "replace", "close"} {
+			t.Run(action, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+				defer cancel()
+				store := NewMemStore()
+				s := NewIncrService("", store, Config{CountPerAllocate: 10000}).(*service)
+				defer s.Close()
+				def := newTestTableDef(1)
+				require.NoError(t, store.Create(ctx, 0, def, nil))
+				op, err := tc.New(ctx, timestamp.Timestamp{})
+				require.NoError(t, err)
+				defer op.Rollback(ctx)
+				require.NoError(t, s.SetOffset(WithAutoIncrementEpoch(ctx, 1, op), 0, def[0].ColName, 49, op))
+				require.Equal(t, uint64(50), reviewInsertID[int8](t, ctx, s, op, 1, types.T_int8))
+
+				// Simulate a reader joining a publication that will be withdrawn.
+				done := waitForEpochPublication(t, ctx, s, def[0].ColName)
+				switch action {
+				case "rollback":
+					require.NoError(t, op.Rollback(ctx))
+				case "discard":
+					require.NoError(t, s.DiscardOffsetReset(ctx, 0, op))
+				case "replace":
+					require.NoError(t, s.SetOffset(WithAutoIncrementEpoch(ctx, 2, op), 0, def[0].ColName, 69, op))
+					require.Equal(t, uint64(70), reviewInsertID[int8](t, ctx, s, op, 2, types.T_int8))
+					require.NoError(t, op.Commit(ctx))
+					require.Equal(t, uint64(71), reviewInsertID[int8](t, ctx, s, nil, 2, types.T_int8))
+				case "close":
+					s.Close()
+				}
+				err = <-done
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+				s.mu.Lock()
+				active, generations := len(s.mu.coldBuilds), len(s.mu.generationBuilds)
+				s.mu.Unlock()
+				require.Zero(t, active)
+				require.Zero(t, generations)
+			})
+		}
+	})
+}
+
+func waitForEpochPublication(t *testing.T, ctx context.Context, s *service, col string) <-chan error {
+	t.Helper()
+	waiting := &observedDoneContext{Context: ctx, observed: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.GetLastAllocateTS(waiting, 0, 1, nil, col)
+		done <- err
+	}()
+	select {
+	case <-waiting.observed:
+	case err := <-done:
+		t.Fatalf("reader returned before publication: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	return done
+}
+
+// The store transaction has committed, but its reply has not reached the
+// allocator yet. Canceling the requesting statement cannot undo the grant.
+type delayedReservationStore struct {
+	IncrValueStore
+	once             sync.Once
+	reserved, resume chan struct{}
+}
+
+func (s *delayedReservationStore) Allocate(ctx context.Context, tableID uint64, col string, count int, op client.TxnOperator) (uint64, uint64, timestamp.Timestamp, error) {
+	from, to, ts, err := s.IncrValueStore.Allocate(ctx, tableID, col, count, op)
+	if op == nil && err == nil {
+		s.once.Do(func() {
+			close(s.reserved)
+			<-s.resume
+		})
+	}
+	return from, to, ts, err
+}
+
+func TestColdReservationSurvivesLeaderCancellation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+	defer cancel()
+	store := &delayedReservationStore{IncrValueStore: NewMemStore(), reserved: make(chan struct{}), resume: make(chan struct{})}
+	s := NewIncrService("", store, Config{CountPerAllocate: 10000}).(*service)
+	defer s.Close()
+	release := sync.OnceFunc(func() { close(store.resume) })
+	defer release()
+	def := newTestTableDef(1)
+	require.NoError(t, store.Create(ctx, 0, def, nil))
+	require.NoError(t, store.ForceSetOffset(WithAutoIncrementEpoch(ctx, 1, nil), 0, def[0].ColName, 49, nil))
+	first, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.GetLastAllocateTS(first, 0, 1, nil, def[0].ColName)
+		done <- err
+	}()
+	select {
+	case <-store.reserved:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	waiter := waitForEpochPublication(t, ctx, s, def[0].ColName)
+	stop()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	release()
+	require.NoError(t, <-waiter)
+	require.Equal(t, uint64(50), reviewInsertID[int8](t, ctx, s, nil, 1, types.T_int8))
+	require.Equal(t, uint64(51), reviewInsertID[int8](t, ctx, s, nil, 1, types.T_int8))
+}
+
+type manualIDSQLStore struct {
+	IncrValueStore
+	sql *sqlStore
+}
+
+func (s *manualIDSQLStore) UpdateMinValue(ctx context.Context, tableID uint64, column string, value uint64, op client.TxnOperator) error {
+	return s.sql.UpdateMinValue(ctx, tableID, column, value, op)
+}
+
+func TestUpdateMinValueRejectsStaleEpoch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+	defer cancel()
+	ctrl := gomock.NewController(t)
+	exec := mock_executor.NewMockSQLExecutor(ctrl)
+	sqlTxn := mock_executor.NewMockTxnExecutor(ctrl)
+	store := &manualIDSQLStore{IncrValueStore: NewMemStore(), sql: &sqlStore{exec: exec}}
+	cfg := Config{CountPerAllocate: 10, LowCapacity: 1}
+	a := NewIncrService("", store, cfg).(*service)
+	defer a.Close()
+	b := NewIncrService("", store, cfg)
+	defer b.Close()
+	entered, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	cols := newTestTableDef(1)
+	require.NoError(t, store.Create(ctx, 0, cols, nil))
+	require.EqualValues(t, 1, reviewInsertID[int64](t, ctx, a, nil, 0, types.T_int64))
+	require.EqualValues(t, 0, a.getTableCache(0).epoch())
+
+	exec.EXPECT().ExecTxn(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(callCtx context.Context, fn func(executor.TxnExecutor) error, _ executor.Options) error {
+			close(entered)
+			select {
+			case <-resume:
+				return fn(sqlTxn)
+			case <-callCtx.Done():
+				return callCtx.Err()
+			}
+		})
+	mp := mpool.MustNewZero()
+	readEpoch := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mp)
+	readEpoch.NewBatchWithRowCount(1)
+	require.NoError(t, executor.AppendBytesRows(readEpoch, 0, [][]byte{api.MustMarshalTblExtra(&api.SchemaExtra{AutoIncrEpoch: 1})}))
+	gomock.InOrder(
+		sqlTxn.EXPECT().Exec("select offset from mo_increment_columns where table_id = 0 and col_name = 'auto_0' for update", gomock.Any()).
+			Return(executor.Result{}, nil),
+		sqlTxn.EXPECT().Exec("select extra_info from mo_tables where rel_id = 0", gomock.Any()).
+			Return(readEpoch.GetResult(), nil),
+	)
+
+	input, err := vector.NewConstFixed(types.T_int64.ToType(), int64(1000), 1, mp)
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() {
+		defer input.Free(mp)
+		// InsertValues mutates the input vector, so this goroutine owns it
+		// until the result has been received.
+		_, err := a.InsertValues(ctx, 0, 0, nil, []*vector.Vector{input}, 1, 0)
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("stale CN did not enter manual allocation: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.NoError(t, b.SetOffset(WithAutoIncrementEpoch(ctx, 1, nil), 0, cols[0].ColName, 5, nil))
+	release()
+	select {
+	case err := <-done:
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	stored, err := store.GetColumns(ctx, 0, nil)
+	require.NoError(t, err)
+	require.Len(t, stored, 1)
+	require.EqualValues(t, 1, stored[0].epoch)
+	require.EqualValues(t, 5, stored[0].Offset)
+}
+
+type failHiddenKeyStore struct {
+	IncrValueStore
+	failure error
+}
+
+func (s *failHiddenKeyStore) Allocate(ctx context.Context, id uint64, col string, count int, op client.TxnOperator) (uint64, uint64, timestamp.Timestamp, error) {
+	if col == catalog.FakePrimaryKeyColName && s.failure != nil {
+		err := s.failure
+		s.failure = nil
+		return 0, 0, timestamp.Timestamp{}, err
+	}
+	return s.IncrValueStore.Allocate(ctx, id, col, count, op)
+}
+
+func TestColdReservationSurvivesHiddenKeyFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+	defer cancel()
+	failure := errors.New("hidden key allocation failed")
+	store := &failHiddenKeyStore{IncrValueStore: NewMemStore(), failure: failure}
+	s := NewIncrService("", store, Config{CountPerAllocate: 10000}).(*service)
+	defer s.Close()
+	require.NoError(t, store.Create(ctx, 0, []AutoColumn{
+		{ColName: "id", ColIndex: 0, Step: 1, Offset: 49},
+		{ColName: catalog.FakePrimaryKeyColName, ColIndex: 1, Step: 1, isInternal: true},
+	}, nil))
+
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	id := vector.NewVec(types.T_int8.ToType())
+	defer id.Free(mp)
+	hidden := vector.NewVec(types.T_uint64.ToType())
+	defer hidden.Free(mp)
+	require.NoError(t, vector.AppendFixed[int8](id, 0, true, mp))
+	require.NoError(t, vector.AppendFixed[uint64](hidden, 0, true, mp))
+	insert := func() (uint64, error) {
+		return s.InsertValues(ctx, 0, 1, nil, []*vector.Vector{id, hidden}, 1, 0)
+	}
+	_, err := insert()
+	require.ErrorIs(t, err, failure)
+	require.True(t, id.IsNull(0), "a partial reservation must not consume a row")
+	cols, err := store.GetColumns(ctx, 0, nil)
+	require.NoError(t, err)
+	require.Equal(t, uint64(10049), cols[0].Offset)
+	require.Zero(t, cols[1].Offset)
+	next, err := s.CurrentValue(WithAutoIncrementEpoch(ctx, 1, nil), 0, "id")
+	require.NoError(t, err)
+
+	last, err := insert()
+	require.NoError(t, err)
+	require.Equal(t, uint64(50), next)
+	require.Equal(t, uint64(50), last)
+	require.Equal(t, int8(50), vector.MustFixedColWithTypeCheck[int8](id)[0])
+	require.Equal(t, uint64(1), vector.MustFixedColWithTypeCheck[uint64](hidden)[0])
+	cols, err = store.GetColumns(ctx, 0, nil)
+	require.NoError(t, err)
+	require.Equal(t, uint64(10049), cols[0].Offset)
+	require.Equal(t, uint64(10000), cols[1].Offset)
+}
+
+func TestCurrentValueMissInterruptedByClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+		_, hasDeadline := ctx.Deadline()
+		require.False(t, hasDeadline)
+		store := &blockingGetColumnsStore{IncrValueStore: NewMemStore()}
+		s := NewIncrService("", store, Config{}).(*service)
+		defer s.Close()
+		started, release := store.blockNext()
+		done := make(chan error, 1)
+		go func() {
+			_, err := s.CurrentValue(ctx, 0, "id")
+			done <- err
+		}()
+		<-started
+
+		closed := make(chan struct{})
+		go func() {
+			s.Close()
+			close(closed)
+		}()
+		defer func() {
+			close(release)
+			<-closed
+		}()
+		// Let the stopper's polling timers run on the fake clock.
+		select {
+		case <-closed:
+		case <-time.After(time.Second):
+			t.Fatal("Close did not interrupt the blocked CurrentValue read")
+		}
+		err := <-done
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+	})
+}
+
+func TestCurrentValueRechecksColdReservation(t *testing.T) {
+	for _, scenario := range []string{"installed", "pending", "newer epoch", "reload"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+				defer cancel()
+				store := &blockingGetColumnsStore{IncrValueStore: NewMemStore()}
+				reservation := &delayedReservationStore{IncrValueStore: store, reserved: make(chan struct{}), resume: make(chan struct{})}
+				s := NewIncrService("", reservation, Config{CountPerAllocate: 10000}).(*service)
+				defer s.Close()
+				resume := sync.OnceFunc(func() { close(reservation.resume) })
+				defer resume()
+				require.NoError(t, store.Create(ctx, 0, []AutoColumn{{ColName: "id", Step: 1, Offset: 49}}, nil))
+				started, gate := store.blockNext()
+				release := sync.OnceFunc(func() { close(gate) })
+				defer release()
+				type result struct {
+					value uint64
+					err   error
+				}
+				done := make(chan result, 1)
+				go func() {
+					next, err := s.CurrentValue(WithAutoIncrementEpoch(ctx, 1, nil), 0, "id")
+					done <- result{next, err}
+				}()
+				<-started
+				want := uint64(51)
+				switch scenario {
+				case "installed":
+					resume()
+					require.Equal(t, uint64(50), reviewInsertID[int8](t, ctx, s, nil, 1, types.T_int8))
+				case "pending":
+					// Storage has advanced, but publication is still in progress.
+					reserved := make(chan error, 1)
+					go func() {
+						_, err := s.GetLastAllocateTS(ctx, 0, 1, nil, "id")
+						reserved <- err
+					}()
+					<-reservation.reserved
+					release()
+					synctest.Wait()
+					require.Empty(t, done, "SHOW must join the in-flight reservation")
+					resume()
+					require.NoError(t, <-reserved)
+					want = 50
+				case "newer epoch":
+					resume()
+					require.Equal(t, uint64(50), reviewInsertID[int8](t, ctx, s, nil, 2, types.T_int8))
+				case "reload":
+					require.NoError(t, s.Reload(ctx, 0))
+				}
+				release()
+				got := <-done
+				if scenario == "newer epoch" || scenario == "reload" {
+					require.True(t, moerr.IsMoErrCode(got.err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", got.err)
+					return
+				}
+				require.NoError(t, got.err)
+				require.Equal(t, want, got.value)
+				require.Equal(t, want, reviewInsertID[int8](t, ctx, s, nil, 1, types.T_int8))
+			})
+		})
+	}
 }

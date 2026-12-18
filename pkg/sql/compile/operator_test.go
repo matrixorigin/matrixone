@@ -47,6 +47,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -217,10 +218,10 @@ func TestConstructAggregateConfigIncludesGroupConcatMaxLen(t *testing.T) {
 
 	valueArg := &plan.Expr{Typ: plan.Type{Id: int32(types.T_varchar)}}
 	separatorArg := plan2.MakePlan2StringConstExprWithType("")
-	args, config := constructAggregateConfig(&plan.Function{
+	args, config := (&Compile{proc: proc}).constructAggregateConfig(&plan.Function{
 		Func: &plan.ObjectRef{ObjName: plan2.NameGroupConcat},
 		Args: []*plan.Expr{valueArg, separatorArg},
-	}, proc)
+	}, nil)
 
 	require.Equal(t, []*plan.Expr{valueArg}, args)
 	require.Equal(t, aggexec.EncodeGroupConcatConfig("", 5), config)
@@ -238,12 +239,12 @@ func TestConstructAggregateConfigPreservesOrderedGroupConcatArgs(t *testing.T) {
 	valueArg := &plan.Expr{Typ: plan.Type{Id: int32(types.T_varchar)}}
 	orderArg := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}}
 	planConfig := []byte{1, 2, 3}
-	args, config := constructAggregateConfig(&plan.Function{
+	args, config := (&Compile{proc: proc}).constructAggregateConfig(&plan.Function{
 		Func:          &plan.ObjectRef{ObjName: plan2.NameGroupConcat},
 		Args:          []*plan.Expr{valueArg, orderArg},
 		AggConfigType: plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
 		AggConfig:     planConfig,
-	}, proc)
+	}, nil)
 
 	require.Equal(t, []*plan.Expr{valueArg, orderArg}, args)
 	require.Equal(t, aggexec.EncodeGroupConcatOrderedConfig(planConfig, 5), config)
@@ -430,7 +431,7 @@ func TestConstructTimeWindowUsesRegularSumForCountCache(t *testing.T) {
 		Interval:  makeTimeWindowIntervalExpr(1, "second"),
 	}
 
-	timeWin := constructTimeWindow(context.Background(), node, nil)
+	timeWin := (&Compile{}).constructTimeWindow(node)
 	require.Len(t, timeWin.Aggs, 1)
 	require.Equal(t, int64(function.AggSumOverloadID), timeWin.Aggs[0].GetAggID())
 	require.Equal(t, types.T_int64, timeWin.Types[0].Oid)
@@ -469,7 +470,7 @@ func TestConstructTimeWindowUsesRegularSumForPartialSum(t *testing.T) {
 		Interval:  makeTimeWindowIntervalExpr(1, "second"),
 	}
 
-	timeWin := constructTimeWindow(context.Background(), node, nil)
+	timeWin := (&Compile{}).constructTimeWindow(node)
 	require.Len(t, timeWin.Aggs, 1)
 	require.Equal(t, int64(function.AggSumOverloadID), timeWin.Aggs[0].GetAggID())
 	require.Equal(t, types.T_decimal128, timeWin.Types[0].Oid)
@@ -494,12 +495,62 @@ func TestConstructTimeWindowApproxPercentileConfig(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			node := makeTimeWindowAggNode(fn.GetEncodedOverloadID(), plan2.NameApproxPercentile, tc.percentile)
-			arg := constructTimeWindow(context.Background(), node, proc)
+			arg := (&Compile{proc: proc}).constructTimeWindow(node)
 			require.Len(t, arg.Aggs, 1)
 			require.Len(t, arg.Aggs[0].GetArgExpressions(), 1)
 			require.Equal(t, tc.want, string(arg.Aggs[0].GetExtraConfig()))
 		})
 	}
+}
+
+func TestPercentileCastDiagnosticsPerAttempt(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	fn, err := function.GetFunctionByNameWithOverload(proc.Ctx, "cast",
+		[]types.Type{types.T_varchar.ToType(), types.T_int64.ToType()}, function.DiagnosticExplicitCastOverload)
+	require.NoError(t, err)
+	typ := plan.Type{Id: int32(types.T_int64)}
+	percentile := &plan.Expr{
+		Typ: typ,
+		Expr: &plan.Expr_F{F: &plan.Function{
+			Func: &plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: "cast"},
+			Args: []*plan.Expr{
+				plan2.MakePlan2StringConstExprWithType("1x"),
+				{Typ: typ, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
+			},
+		}},
+	}
+	agg, err := function.GetFunctionByName(proc.Ctx, plan2.NameApproxPercentile,
+		[]types.Type{types.T_int32.ToType(), types.T_float64.ToType()})
+	require.NoError(t, err)
+	node := makeTimeWindowAggNode(agg.GetEncodedOverloadID(), plan2.NameApproxPercentile, percentile)
+	c := &Compile{proc: proc}
+	first := c.constructGroup(node, false)
+	defer first.Release()
+	second := c.constructGroup(node, false)
+	defer second.Release()
+	require.Empty(t, first.Aggs[0].GetExtraConfig())
+	require.Len(t, first.Aggs[0].GetArgExpressions(), 1)
+	for _, limit := range []int{1, 0, 1} {
+		warnings := process.NewWarningDiagnosticBatch(limit, true, process.NewWarningDiagnosticBudget(4096))
+		defer warnings.Discard()
+		proc.SetWarningDiagnosticBatch(warnings)
+		require.NoError(t, c.resolveDeferredPercentiles())
+		require.Equal(t, "1", string(first.Aggs[0].GetExtraConfig()))
+		require.Equal(t, "1", string(second.Aggs[0].GetExtraConfig()))
+		count, records, budget, charge, _ := warnings.Take()
+		budget.Release(charge)
+		require.EqualValues(t, 1, count)
+		require.Len(t, records, limit)
+		if limit > 0 {
+			require.EqualValues(t, 1292, records[0].Code)
+		}
+	}
+	proc.SetWarningDiagnosticBatch(nil)
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", false)
+	proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return "STRICT_ALL_TABLES", nil })
+	require.ErrorContains(t, c.resolveDeferredPercentiles(), "Truncated incorrect INTEGER")
 }
 
 func TestConstructTimeWindowApproxPercentileRejectsInvalidConfig(t *testing.T) {
@@ -539,7 +590,7 @@ func TestConstructTimeWindowApproxPercentileRejectsInvalidConfig(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			node := makeTimeWindowAggNode(fn.GetEncodedOverloadID(), plan2.NameApproxPercentile, tc.percentile)
 			require.PanicsWithError(t, tc.want, func() {
-				constructTimeWindow(context.Background(), node, proc)
+				(&Compile{proc: proc}).constructTimeWindow(node)
 			})
 		})
 	}
@@ -572,7 +623,7 @@ func TestConstructAggregateConfigPreservesOtherSpecialConfigs(t *testing.T) {
 				Func: &plan.ObjectRef{ObjName: tc.name},
 				Args: []*plan.Expr{value, plan2.MakePlan2StringConstExprWithType(tc.config)},
 			}
-			args, config := constructAggregateConfig(f, proc)
+			args, config := (&Compile{proc: proc}).constructAggregateConfig(f, nil)
 			require.Len(t, args, 1)
 			require.Equal(t, tc.wantConfig, config)
 		})
@@ -614,7 +665,7 @@ func TestConstructGapFillDisablesTumblingFastPath(t *testing.T) {
 		BindingTags: []int32{},
 		AggList:     []*plan.Expr{},
 	}
-	arg := constructTimeWindow(context.Background(), node, nil)
+	arg := (&Compile{}).constructTimeWindow(node)
 	require.True(t, arg.GapFill)
 	require.Equal(t, arg.Interval, arg.Sliding)
 	require.Nil(t, arg.EndExpr, "GAPFILL must not use the existing-window-only interval fast path")

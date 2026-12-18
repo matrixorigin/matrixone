@@ -216,33 +216,39 @@ func init() {
 	gob.Register([]types.Float16{})
 }
 
-// The proxy forwards UserDefinedVars as opaque bytes. Keep the read
-// minimum and evaluated values in one snapshot so a map-only decoder
-// rejects the transfer instead of silently dropping the read minimum.
+// The proxy forwards UserDefinedVars as opaque bytes. The envelope makes
+// older CNs refuse a snapshot whose effective transaction default they
+// cannot restore, including peers that understood the previous struct.
 type migrationSnapshot struct {
-	LastCommitTS timestamp.Timestamp
-	UserVars     map[string]*UserDefinedVar
+	SessionState migrationSessionState
+}
+
+type migrationSessionState struct {
+	LastCommitTS      timestamp.Timestamp
+	UserVars          map[string]*UserDefinedVar
+	SessionAccessMode tree.AccessModeType
 }
 
 func exportMigrationSnapshot(ses *Session, supported bool) ([]byte, error) {
 	// Check after the routine's in-flight gate, including multi-statement SET.
-	if ses.hasSessionDefault.Load() {
+	if ses.hasUnreplayableSessionSet.Load() {
 		return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
-	snapshot := migrationSnapshot{LastCommitTS: ses.getLastCommitTS()}
-	ses.mu.Lock()
 	if !supported {
-		hasUserVars := len(ses.userDefinedVars) != 0
-		ses.mu.Unlock()
-		if hasUserVars || !snapshot.LastCommitTS.IsEmpty() {
-			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
-		}
-		return nil, nil
+		return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
-	snapshot.UserVars = maps.Clone(ses.userDefinedVars)
+	state := migrationSessionState{
+		LastCommitTS:      ses.getLastCommitTS(),
+		SessionAccessMode: tree.ACCESS_MODE_READ_WRITE,
+	}
+	if txnAccessMode(ses, nil, tree.ACCESS_MODE_NONE) {
+		state.SessionAccessMode = tree.ACCESS_MODE_READ_ONLY
+	}
+	ses.mu.Lock()
+	state.UserVars = maps.Clone(ses.userDefinedVars)
 	ses.mu.Unlock()
 	var data bytes.Buffer
-	if err := gob.NewEncoder(&data).Encode(snapshot); err != nil {
+	if err := gob.NewEncoder(&data).Encode(migrationSnapshot{SessionState: state}); err != nil {
 		return nil, err
 	}
 	return data.Bytes(), nil
@@ -253,11 +259,10 @@ func exportMigrationSnapshot(ses *Session, supported bool) ([]byte, error) {
 func migrationSetAssignments(sv *tree.SetVar) ([]*tree.VarAssignmentExpr, error) {
 	assignments := make([]*tree.VarAssignmentExpr, 0, len(sv.Assignments))
 	for _, assign := range sv.Assignments {
-		if !assign.SetNames && (!assign.System || assign.Global) {
+		if !isMigrationSessionAssignment(assign) {
 			continue
 		}
-		if !migrationReplayableSetValue(assign.Value) ||
-			(assign.Reserved != nil && !migrationReplayableSetValue(assign.Reserved)) {
+		if !canReplayMigrationAssignment(assign) {
 			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
 		assignments = append(assignments, assign)
@@ -265,8 +270,26 @@ func migrationSetAssignments(sv *tree.SetVar) ([]*tree.VarAssignmentExpr, error)
 	return assignments, nil
 }
 
-// Replay expressions computed from literals and session system variables.
-// Builtins must be known to compute their results from their arguments.
+func isMigrationSessionAssignment(assign *tree.VarAssignmentExpr) bool {
+	return assign.SetNames || assign.System && !assign.Global
+}
+
+func canReplayMigrationAssignment(assign *tree.VarAssignmentExpr) bool {
+	return !assign.SetsNextTransactionReadOnly() && migrationReplayableSetValue(assign.Value) &&
+		(assign.Reserved == nil || migrationReplayableSetValue(assign.Reserved))
+}
+
+// CanReplayMigrationSet is the proxy's fail-closed check for a raw SET journal.
+func CanReplayMigrationSet(stmt *tree.SetVar) bool {
+	for _, assign := range stmt.Assignments {
+		if isMigrationSessionAssignment(assign) && !canReplayMigrationAssignment(assign) {
+			return false
+		}
+	}
+	return true
+}
+
+// Replay uses literal inputs and builtins that compute from their arguments.
 func migrationReplayableSetValue(expr tree.Expr) bool {
 	switch e := expr.(type) {
 	case *tree.DefaultVal:
@@ -276,7 +299,10 @@ func migrationReplayableSetValue(expr tree.Expr) bool {
 	case *tree.NumVal, *tree.StrVal, *tree.UnresolvedName:
 		return true
 	case *tree.VarExpr:
-		return e.System && !e.Global
+		// V21 proves neither the initial system-variable values nor the
+		// previous statement's diagnostics. The user-variable snapshot is
+		// the final state, so it cannot prove an earlier read either.
+		return false
 	case *tree.ParenExpr:
 		return migrationReplayableSetValue(e.Expr)
 	case *tree.UnaryExpr:

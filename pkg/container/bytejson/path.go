@@ -330,35 +330,41 @@ func (pg *pathGenerator) generateKey(legs []subPath) ([]subPath, bool) {
 		var quoted bool
 		var key string
 		if pg.front() == '"' {
+			start := pg.pos
 			pg.next()
-			str, isEnd := pg.nextUtil(func(b byte) bool {
-				if b == '\\' {
-					pg.next()
-					return true
+			for pg.hasNext() && pg.front() != '"' {
+				if pg.next() == '\\' {
+					if !pg.hasNext() {
+						return nil, false
+					}
+					pg.next() // escaped byte, including an escaped quote
 				}
-				return b != '"'
-			})
-			if isEnd {
+			}
+			if !pg.hasNext() {
 				return nil, false
 			}
 			pg.next()
-			key = str
+			key = pg.pathStr[start:pg.pos]
 			quoted = true
 		} else {
 			key, _ = pg.nextUtil(func(b byte) bool {
 				return !(unicode.IsSpace(rune(b)) || b == '.' || b == '[' || b == '*')
 			})
 		}
-		key = "\"" + key + "\""
-		if !json.Valid(util.UnsafeStringToBytes(key)) {
-			return nil, false
-		}
-		key, err := strconv.Unquote(key)
-		if err != nil {
-			return nil, false
-		}
-		if !quoted && !isIdentifier(key) {
-			return nil, false
+		if quoted {
+			if err := json.Unmarshal(util.UnsafeStringToBytes(key), &key); err != nil {
+				return nil, false
+			}
+		} else {
+			key = "\"" + key + "\""
+			if !json.Valid(util.UnsafeStringToBytes(key)) {
+				return nil, false
+			}
+			var err error
+			key, err = strconv.Unquote(key)
+			if err != nil || !isIdentifier(key) {
+				return nil, false
+			}
 		}
 		legs = append(legs, subPath{
 			tp:  subPathKey,

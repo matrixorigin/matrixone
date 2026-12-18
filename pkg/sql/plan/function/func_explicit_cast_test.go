@@ -20,8 +20,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -98,10 +101,111 @@ func TestExplicitCastStringIntegerPrefix(t *testing.T) {
 		})
 	}
 
-	_, err := parseSignedExplicitCastString("0x", 64)
+	_, err := parseSignedExplicitCastString("0x", 64, nil)
 	require.Error(t, err)
-	_, err = parseUnsignedExplicitCastString("-0b", 64)
+	_, err = parseUnsignedExplicitCastString("-0b", 64, nil)
 	require.Error(t, err)
+}
+
+func TestExplicitIntegerCastWarnings(t *testing.T) {
+	for _, tc := range []struct {
+		target      types.T
+		empty, want any
+	}{
+		{types.T_int64, []int64{}, []int64{5, 8, 42, 0, 0, 7}},
+		{types.T_uint64, []uint64{}, []uint64{5, 8, 42, 0, 0, 7}},
+	} {
+		t.Run(tc.target.String(), func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			budget := process.NewWarningDiagnosticBudget(4096)
+			warnings := process.NewWarningDiagnosticBatch(1, true, budget)
+			proc.SetWarningDiagnosticBatch(warnings)
+			defer warnings.Discard()
+			typ := tc.target.ToType()
+			check := NewFunctionTestCase(proc, []FunctionTestInput{
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"5x", "  +8  ", "0x2a", "4x", "bad", "7.3"},
+					[]bool{false, false, false, true, false, false}),
+				NewFunctionTestInput(typ, tc.empty, nil),
+			}, NewFunctionTestResult(typ, false, tc.want, []bool{false, false, false, true, true, false}), NewExplicitCast).
+				WithSelectList(&FunctionSelectList{AnyNull: true, SelectList: []bool{true, true, true, true, false, true}})
+			ok, info := check.RunAndFree()
+			require.True(t, ok, info)
+			total, records, owner, charge, _ := warnings.Take()
+			owner.Release(charge)
+			require.Zero(t, budget.Used())
+			require.EqualValues(t, 2, total)
+			require.Equal(t, []process.WarningDiagnostic{{
+				Level: "Warning", Code: moerr.ER_TRUNCATED_WRONG_VALUE,
+				Message: "Truncated incorrect INTEGER value: '5x'",
+			}}, records)
+		})
+	}
+}
+
+func TestExplicitIntegerCastStatementDiagnostics(t *testing.T) {
+	for _, target := range []types.T{types.T_int64, types.T_uint64} {
+		for _, tc := range []struct {
+			stmt, mode string
+			ignore     bool
+			limit      int
+			wantError  bool
+		}{
+			{"Insert", "STRICT_TRANS_TABLES", false, -1, true},
+			{"Update", "STRICT_ALL_TABLES", false, 0, true},
+			{"Insert", "STRICT_ALL_TABLES", false, 2, true},
+			{"Insert", "STRICT_TRANS_TABLES", true, 1, false},
+			{"Update", "STRICT_ALL_TABLES", true, 0, false},
+			{"Update", "", false, 1, false},
+			{"Select", "STRICT_TRANS_TABLES", false, 1, false},
+		} {
+			t.Run(target.String()+"/"+tc.stmt+"/"+tc.mode, func(t *testing.T) {
+				proc := testutil.NewProcess(t)
+				defer proc.Free()
+				proc.SetStmtProfile(&process.StmtProfile{})
+				query := "DML"
+				if tc.stmt == "Select" {
+					query = "DQL"
+				}
+				proc.GetStmtProfile().SetStatementRuntimeProfile(tc.stmt, query, tc.ignore)
+				proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return tc.mode, nil })
+				if tc.limit >= 0 {
+					warnings := process.NewWarningDiagnosticBatch(tc.limit, true, process.NewWarningDiagnosticBudget(4096))
+					proc.SetWarningDiagnosticBatch(warnings)
+					defer warnings.Discard()
+				}
+				typ := target.ToType()
+				var empty, want any = []int64{}, []int64{5}
+				if target == types.T_uint64 {
+					empty, want = []uint64{}, []uint64{5}
+				}
+				check := NewFunctionTestCase(proc, []FunctionTestInput{
+					NewFunctionTestInput(types.T_varchar.ToType(), []string{"5x"}, nil),
+					NewFunctionTestInput(typ, empty, nil),
+				}, NewFunctionTestResult(typ, tc.wantError, want, nil), NewExplicitCast)
+				defer check.Free()
+				if tc.wantError {
+					require.NoError(t, check.result.PreExtendAndReset(check.fnLength))
+					_, err := check.DebugRun()
+					var sqlErr *moerr.Error
+					require.ErrorAs(t, err, &sqlErr)
+					require.EqualValues(t, 1292, sqlErr.MySQLCode())
+					require.Equal(t, "22007", sqlErr.SqlState())
+					require.EqualError(t, err, "Truncated incorrect INTEGER value: '5x'")
+					return
+				}
+				ok, info := check.Run()
+				require.True(t, ok, info)
+				count, records, budget, charge, _ := proc.GetWarningDiagnosticBatch().Take()
+				budget.Release(charge)
+				require.EqualValues(t, 1, count)
+				require.Len(t, records, tc.limit)
+				if tc.limit > 0 {
+					require.EqualValues(t, 1292, records[0].Code)
+				}
+			})
+		}
+	}
 }
 
 func TestExplicitCastFloatToUnsigned(t *testing.T) {
@@ -601,13 +705,13 @@ func TestExplicitCastOverflowHelperBoundaries(t *testing.T) {
 	_, err = decimalInt64Explicit("not-a-number")
 	require.Error(t, err)
 
-	value, err := parseSignedExplicitCastString("255", 8)
+	value, err := parseSignedExplicitCastString("255", 8, nil)
 	require.NoError(t, err)
 	require.Equal(t, int64(-1), value)
-	value, err = parseSignedExplicitCastString("129", 8)
+	value, err = parseSignedExplicitCastString("129", 8, nil)
 	require.NoError(t, err)
 	require.Equal(t, int64(-127), value)
-	value, err = parseSignedExplicitCastString("-129", 8)
+	value, err = parseSignedExplicitCastString("-129", 8, nil)
 	require.NoError(t, err)
 	require.Equal(t, int64(-128), value)
 
@@ -649,9 +753,9 @@ func TestOrdinaryCastOverflowRemainsStrict(t *testing.T) {
 	_, err = parseDecimal64CastString("9999999.99", 6, 2)
 	require.Error(t, err)
 
-	_, err = parseSignedExplicitCastString("not-a-number", 64)
+	_, err = parseSignedExplicitCastString("not-a-number", 64, nil)
 	require.Error(t, err)
-	_, err = parseUnsignedExplicitCastString("not-a-number", 64)
+	_, err = parseUnsignedExplicitCastString("not-a-number", 64, nil)
 	require.Error(t, err)
 	_, err = clampDecimal64CastString("not-a-number", 6, 2)
 	require.Error(t, err)
@@ -682,4 +786,29 @@ func TestMatrixOneExtendedIntegerTargetsRemainStrict(t *testing.T) {
 			require.True(t, succeed, info)
 		})
 	}
+}
+
+func TestStoredAndFreshExplicitIntegerCast(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", false)
+	proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return "STRICT_TRANS_TABLES", nil })
+	source, target := types.T_varchar.ToType(), types.T_int64.ToType()
+	arg, err := vector.NewConstBytes(source, []byte("5x"), 1, proc.Mp())
+	require.NoError(t, err)
+	defer arg.Free(proc.Mp())
+	targetArg := vector.NewConstNull(target, 1, proc.Mp())
+	defer targetArg.Free(proc.Mp())
+	args := []*vector.Vector{arg, targetArg}
+	legacy, err := RunFunctionDirectly(proc, EncodeOverloadID(CAST, 1), args, 1)
+	require.NoError(t, err)
+	defer legacy.Free(proc.Mp())
+	require.EqualValues(t, 5, vector.GetFixedAtNoTypeCheck[int64](legacy, 0))
+	fresh, err := GetFunctionByNameWithOverload(proc.Ctx, "cast", []types.Type{source, target}, DiagnosticExplicitCastOverload)
+	require.NoError(t, err)
+	_, err = RunFunctionDirectly(proc, fresh.GetEncodedOverloadID(), args, 1)
+	var sqlErr *moerr.Error
+	require.ErrorAs(t, err, &sqlErr)
+	require.EqualValues(t, 1292, sqlErr.MySQLCode())
 }

@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 
@@ -25,14 +26,26 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
-// finalizeAlterCopyGenerated binds user-supplied expressions in the final
-// schema. Untouched definitions use their original catalog coordinates.
-func finalizeAlterCopyGenerated(
+// Validate each COPY clause before recording its generated column. Bind
+// its expression once the final positions and types are known.
+func deferAlterCopyGeneratedCol(ctx context.Context, def *tree.ColumnTableDef) (*plan.GeneratedCol, error) {
+	attr, err := generatedColumnDefinition(ctx, def)
+	if err != nil {
+		return nil, err
+	}
+	return &plan.GeneratedCol{IsStored: attr.Stored}, nil
+}
+
+// remapAlterCopyExpressions binds new generated expressions in the final schema
+// and maps retained generated expressions and CHECKs by catalog column identity.
+func remapAlterCopyExpressions(
 	cctx CompilerContext, old, target *TableDef, ids map[uint64]*ColDef,
 	fresh map[string]*tree.ColumnTableDef,
 ) error {
@@ -106,19 +119,72 @@ func finalizeAlterCopyGenerated(
 			}
 		}
 	}
+	for _, check := range target.Checks {
+		if check == nil {
+			continue
+		}
+		if check.Check == nil {
+			return moerr.NewInvalidInputf(ctx, "cannot resolve CHECK constraint %q in the original schema", check.Name)
+		}
+		var renamed map[string]string
+		rebind := false
+		remapped := DeepCopyExpr(check.Check)
+		if !remapSchemaExprColumns(remapped, func(pos int32) (int32, bool) {
+			if pos < 0 || int(pos) >= len(positions) || positions[pos] < 0 {
+				return 0, false
+			}
+			p := positions[pos]
+			src, dst := old.Cols[pos], target.Cols[p]
+			if src.Name != dst.Name || src.OriginName != dst.OriginName {
+				if renamed == nil {
+					renamed = make(map[string]string)
+				}
+				name := dst.OriginName
+				if name == "" {
+					name = dst.Name
+				}
+				renamed[src.Name] = name
+			}
+			rebind = rebind || !alterCopyTypeValueUnchanged(src, dst, false)
+			return p, true
+		}) {
+			return moerr.NewInvalidInputf(ctx, "CHECK constraint %q references a dropped column", check.Name)
+		}
+		if rebind || len(renamed) != 0 {
+			if err := verifyCheckSQLDependencies(ctx, old, check); err != nil {
+				return err
+			}
+		}
+		if len(renamed) != 0 {
+			sql, err := renameCheckSQL(ctx, check, renamed)
+			if err != nil {
+				return err
+			}
+			check.OriginSql = sql
+		}
+		if rebind {
+			// The CREATE binder will resolve changed types using the rewritten names.
+			check.Check = nil
+		} else {
+			check.Check = remapped
+		}
+	}
 	return nil
 }
 
 func alterCopyGeneratedPositions(old, target *TableDef, ids map[uint64]*ColDef) []int32 {
 	byName := make(map[string]int32, len(target.Cols))
 	for i, col := range target.Cols {
-		byName[col.Name] = int32(i)
+		if !col.Hidden && col.ColId != UnKnownColId {
+			byName[col.Name] = int32(i)
+		}
 	}
 	positions := make([]int32, len(old.Cols))
 	for i, col := range old.Cols {
 		positions[i] = -1
-		if mapped := ids[col.ColId]; mapped != nil {
-			if pos, ok := byName[mapped.Name]; ok && target.Cols[pos].ColId == col.ColId {
+		if mapped := ids[col.ColId]; !col.Hidden && mapped != nil {
+			if pos, ok := byName[mapped.Name]; ok &&
+				target.Cols[pos].ColId == col.ColId && target.Cols[pos].Seqnum == col.Seqnum {
 				positions[i] = pos
 			}
 		}
@@ -174,6 +240,79 @@ func AlterCopyPreservedGeneratedColumns(qry *plan.AlterTable, recompute map[stri
 	ctx.changColDefMap = qry.ChangeTblColIdMap
 	ctx.recomputeGenerated = recompute
 	return alterCopyPreservedGeneratedColumns(old, target, ctx)
+}
+
+// A rebind may use fresh overloads, but every reference must still name
+// the same catalog column as the persisted expression in the original schema.
+func verifyCheckSQLDependencies(ctx context.Context, table *TableDef, check *plan.CheckDef) error {
+	rebound, err := bindCheckConstraintSQL(ctx, table, check.OriginSql, -1)
+	if err != nil {
+		return moerr.NewInvalidInputf(ctx, "cannot resolve stored SQL for CHECK constraint %q: %v", check.Name, err)
+	}
+	positions := func(expr *Expr) ([]int32, bool) {
+		var refs []int32
+		valid := remapSchemaExprColumns(DeepCopyExpr(expr), func(pos int32) (int32, bool) {
+			refs = append(refs, pos)
+			return pos, pos >= 0 && int(pos) < len(table.Cols)
+		})
+		return refs, valid
+	}
+	boundRefs, boundOK := positions(check.Check)
+	sqlRefs, sqlOK := positions(rebound)
+	if !boundOK || !sqlOK || !slices.Equal(boundRefs, sqlRefs) {
+		return moerr.NewInvalidInputf(ctx, "stored SQL disagrees with bound columns for CHECK constraint %q", check.Name)
+	}
+	return nil
+}
+
+func renameCheckSQL(ctx context.Context, check *plan.CheckDef, renamed map[string]string) (string, error) {
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select "+check.OriginSql, 1)
+	if err != nil {
+		return "", err
+	}
+	defer stmt.Free()
+	selectStmt, ok := stmt.(*tree.Select)
+	if !ok {
+		return "", moerr.NewInvalidInputf(ctx, "invalid SQL for CHECK constraint %q", check.Name)
+	}
+	clause, ok := selectStmt.Select.(*tree.SelectClause)
+	if !ok || len(clause.Exprs) != 1 {
+		return "", moerr.NewInvalidInputf(ctx, "invalid expression for CHECK constraint %q", check.Name)
+	}
+
+	// The canonical formatter quotes column references, including in CASE,
+	// ESCAPE and INTERVAL expressions. Scan whole tokens so literals, parser
+	// keywords and quoted function names cannot be mistaken for a column.
+	sql := formatCheckConstraintExpr(clause.Exprs[0].Expr)
+	scanner := mysql.NewScanner(dialect.MYSQL, sql)
+	defer mysql.PutScanner(scanner)
+	var rewritten strings.Builder
+	matched := make(map[string]bool, len(renamed))
+	end := 0
+	for token, name := scanner.Scan(); token != 0 && token != mysql.EofChar(); token, name = scanner.Scan() {
+		if token == mysql.LEX_ERROR {
+			return "", moerr.NewInvalidInputf(ctx, "invalid SQL for CHECK constraint %q", check.Name)
+		}
+		if token != mysql.QUOTE_ID {
+			continue
+		}
+		name = sqlcompat.ToLower(name)
+		replacement, ok := renamed[name]
+		if !ok || strings.HasPrefix(strings.TrimSpace(sql[scanner.Pos:]), "(") {
+			continue
+		}
+		ident := strings.TrimLeft(sql[scanner.PrePos:scanner.Pos], " \t\n\r")
+		start := scanner.Pos - len(ident)
+		rewritten.WriteString(sql[end:start])
+		rewritten.WriteString(sqlquote.Ident(replacement))
+		end = scanner.Pos
+		matched[name] = true
+	}
+	if len(matched) != len(renamed) {
+		return "", moerr.NewInvalidInputf(ctx, "cannot rewrite CHECK constraint %q", check.Name)
+	}
+	rewritten.WriteString(sql[end:])
+	return rewritten.String(), nil
 }
 
 // alterCopyPreservedGeneratedColumns identifies materialized values that can be
@@ -254,13 +393,14 @@ func alterCopyPreservedGeneratedColumns(old, target *TableDef, alterCtx *AlterTa
 		}
 		// An ordinary destination reads the materialized source value. Only a
 		// generated destination depends on the expression and its inputs.
-		if gen := dst.GeneratedCol; gen != nil && (src.GeneratedCol == nil ||
+		if gen := dst.GeneratedCol; gen != nil && (alterCtx.replacedGenerated[src.ColId] || src.GeneratedCol == nil ||
 			src.GeneratedCol.IsStored != gen.IsStored || src.GeneratedCol.OriginString != gen.OriginString ||
 			alterCtx.recomputeGenerated[src.Name] ||
 			!expressionUnchanged(src.GeneratedCol.Expr) ||
 			!alterCopyGeneratedExprEqual(src.GeneratedCol.Expr, gen.Expr, positions)) {
 			return false
 		}
+
 		state[pos] = 2
 		return true
 	}
@@ -703,6 +843,26 @@ func generatedOriginExprEqual(ctx context.Context, stored, bound *Expr) bool {
 			if ref := node.GetCol(); ref != nil {
 				ref.Name = ""
 			}
+			// The released FROM_UNIXTIME slots and their fractional successors
+			// have the same SQL spelling and parameter carriers. Match the
+			// spelling without changing the stored executable plan.
+			if fn := node.GetF(); fn.GetFunc() != nil {
+				id, slot := function.DecodeOverloadID(fn.Func.Obj)
+				if id == function.FROM_UNIXTIME {
+					switch slot {
+					case 2, 8:
+						fn.Func.Obj = function.EncodeOverloadID(id, 8)
+						node.Typ.Scale = 0
+					case 3, 9:
+						fn.Func.Obj = function.EncodeOverloadID(id, 9)
+						node.Typ.Scale = 0
+					case 6, 10:
+						fn.Func.Obj = function.EncodeOverloadID(id, 10)
+					case 7, 11:
+						fn.Func.Obj = function.EncodeOverloadID(id, 11)
+					}
+				}
+			}
 			return nil
 		})
 		return expr
@@ -715,38 +875,41 @@ func generatedOriginExprEqual(ctx context.Context, stored, bound *Expr) bool {
 		return false
 	}
 	actual, _, err := normalizeCatalogColumnExpr(ctx, bound)
-	return err == nil && proto.Equal(normalize(expected), normalize(actual))
+	if err != nil {
+		return false
+	}
+	if proto.Equal(normalize(expected), normalize(actual)) {
+		return true
+	}
+	// An older binder inserted the DATETIME assignment cast when the call
+	// returned whole seconds. The fresh call can already have the column scale.
+	if expected != nil && actual != nil && isSameColumnType(expected.Typ, actual.Typ) {
+		if call := legacyGeneratedFromUnixTimeAssignment(expected); call != nil {
+			return proto.Equal(normalize(call), normalize(actual))
+		}
+	}
+	return false
 }
 
-// inheritGeneratedColumn remaps catalog positions to the CREATE skeleton's
-// column order and retains comparison spellings used by archive fingerprints.
-func inheritGeneratedColumn(ctx context.Context, source, target []*ColDef, name string) (*plan.GeneratedCol, error) {
-	col := FindColumn(source, name)
-	if col.GetGeneratedCol() == nil {
-		return nil, nil
-	}
-	gen := DeepCopyGeneratedCol(col.GeneratedCol)
-	if !hasLegacyGeneratedComparison(gen.OriginString) {
-		gen.OriginString, _ = generatedColumnOrigin(ctx, col, source)
-	}
-	positions := make(map[string]int32, len(target))
-	for pos, col := range target {
-		positions[col.Name] = int32(pos)
-	}
-	if err := visitGeneratedColumnRefs(gen.Expr, func(ref *plan.ColRef, _ *Expr) error {
-		if ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(source) {
-			return moerr.NewInternalError(ctx, "invalid generated column reference")
-		}
-		pos, ok := positions[source[ref.ColPos].Name]
-		if !ok {
-			return moerr.NewInternalErrorf(ctx, "missing inherited generated column dependency %s", source[ref.ColPos].Name)
-		}
-		ref.ColPos = pos
+func legacyGeneratedFromUnixTimeAssignment(expr *Expr) *Expr {
+	cast := expr.GetF()
+	if cast.GetFunc() == nil || len(cast.Args) != 2 || cast.Args[1].GetT() == nil ||
+		expr.Typ.Id != int32(types.T_datetime) {
 		return nil
-	}); err != nil {
-		return nil, err
 	}
-	return gen, nil
+	id, slot := function.DecodeOverloadID(cast.Func.Obj)
+	if slot != 0 || (id != function.CAST && id != function.CAST_STRICT) {
+		return nil
+	}
+	call := cast.Args[0]
+	if call.GetF().GetFunc() == nil || call.Typ.Id != int32(types.T_datetime) || call.Typ.Scale != 0 {
+		return nil
+	}
+	id, slot = function.DecodeOverloadID(call.GetF().Func.Obj)
+	if id == function.FROM_UNIXTIME && (slot == 2 || slot == 3) {
+		return call
+	}
+	return nil
 }
 
 func hasLegacyGeneratedComparison(origin string) bool {

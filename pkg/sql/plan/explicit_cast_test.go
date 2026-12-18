@@ -43,7 +43,7 @@ func TestExplicitCastUsesDedicatedOverload(t *testing.T) {
 	_, ordinaryOverload := function.DecodeOverloadID(ordinaryFunction.GetObj())
 	_, explicitOverload := function.DecodeOverloadID(explicitFunction.GetObj())
 	require.Equal(t, int32(0), ordinaryOverload)
-	require.Equal(t, int32(1), explicitOverload)
+	require.Equal(t, function.DiagnosticExplicitCastOverload, explicitOverload)
 }
 
 func TestUseExplicitCastOverload(t *testing.T) {

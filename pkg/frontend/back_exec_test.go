@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/schedule"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	ivfflatplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/plan"
@@ -643,4 +644,44 @@ func TestBackExecExplicitRoleIdentityBeforeExecution(t *testing.T) {
 	require.Equal(t, identity, be.backSes.currentRoleContext)
 	identity.Mode = 2
 	require.Equal(t, uint32(1), be.backSes.currentRoleContext.Mode)
+}
+
+func TestBackSessionCallFoundRows(t *testing.T) {
+	ses := newFeatureLimitTestSession(t)
+	proto := &MysqlProtocolImpl{}
+	ses.respr = &MysqlResp{mysqlRrWr: proto}
+	noopRowCount := func(back *backSession) int64 {
+		var result util.RunResult
+		result.SetUpdateRows(1, 0, sessionFoundRows(back))
+		return affectedRowsForStatement(&ExecCtx{stmt: &tree.Update{}, runResult: &result})
+	}
+	activate := func(caller FeSession, back *backExec) {
+		interpreter := Interpreter{ses: caller, bh: back, procedure: &procedureExecutionScope{diagnostics: ses}}
+		interpreter.activateProcedure()
+	}
+	for _, tc := range []struct {
+		name string
+		caps uint32
+		want int64
+	}{
+		{"found", CLIENT_PROTOCOL_41 | CLIENT_FOUND_ROWS, 1},
+		{"default", CLIENT_PROTOCOL_41, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proto.capability = tc.caps
+			be := ses.GetBackgroundExec(t.Context()).(*backExec)
+			defer be.Close()
+			require.EqualValues(t, 1, noopRowCount(be.backSes), "internal UPDATE")
+			activate(ses, be)
+			proto.capability ^= CLIENT_FOUND_ROWS
+			require.Equal(t, tc.want, noopRowCount(be.backSes), "CALL keeps its snapshot")
+
+			nested := be.backSes.GetBackgroundExec(t.Context()).(*backExec)
+			defer nested.Close()
+			require.EqualValues(t, 1, noopRowCount(nested.backSes), "internal work inside CALL")
+			activate(be.backSes, nested)
+			require.Equal(t, tc.want, noopRowCount(nested.backSes), "nested CALL keeps the outer snapshot")
+		})
+	}
+	require.Equal(t, CLIENT_FOUND_ROWS, (&internalProtocol{}).GetU32(CAPABILITY))
 }

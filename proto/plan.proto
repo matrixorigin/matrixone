@@ -1911,6 +1911,7 @@ message AlterTable {
       AlterReplaceDef alter_replace_def = 11;
       AlterRenameColumn alter_rename_column = 12;
       AlterTableAlterAutoUpdate alter_auto_update = 13;
+      AlterTableAutoIncrement alter_auto_increment = 14;
     }
   }
   string database = 1;
@@ -2197,6 +2198,12 @@ message UpdateUniqueCtx {
 
 message UpdateCountCtx {
   int32 column = 1;
+  repeated IgnoreUniqueKey ignore_unique_keys = 2;
+}
+
+message IgnoreUniqueKey {
+  string name = 1;
+  repeated Type types = 2 [(gogoproto.nullable) = false];
 }
 
 message UpdateUniqueValue {
@@ -2228,4 +2235,8 @@ message ResultColumnOrigin {
   int32 type_id = 5;
   uint32 enum_collation = 6;
   bool multiple_key = 7;
+}
+
+message AlterTableAutoIncrement {
+  uint64 new_offset = 1;
 }

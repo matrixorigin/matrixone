@@ -308,11 +308,15 @@ type mysqlTaskStorage struct {
 	fencedDB *sql.DB
 }
 
-func taskLeaseFencedDSN(dsn string) (string, error) {
+func taskStorageDSNs(dsn string) (string, string, error) {
 	config, err := mysql.ParseDSN(dsn)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
+	// Both pools use RowsAffected to prove ownership. A CDC restart can
+	// deliberately reassert the current daemon status without changing it.
+	config.ClientFoundRows = true
+	ordinary := config.FormatDSN()
 	if config.Params == nil {
 		config.Params = make(map[string]string)
 	}
@@ -320,11 +324,11 @@ func taskLeaseFencedDSN(dsn string) (string, error) {
 	// connect time. An older CN rejects the unknown variable; never fall back to
 	// an unfenced connection for catalog/lease transactions.
 	config.Params[defines.TaskLeaseSnapshotSysVar] = "1"
-	return config.FormatDSN(), nil
+	return ordinary, config.FormatDSN(), nil
 }
 
 func newMysqlTaskStorage(dsn string) (TaskStorage, error) {
-	fencedDSN, err := taskLeaseFencedDSN(dsn)
+	dsn, fencedDSN, err := taskStorageDSNs(dsn)
 	if err != nil {
 		return nil, err
 	}

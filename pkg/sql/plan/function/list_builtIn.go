@@ -303,6 +303,12 @@ var supportedStringBuiltIns = []FuncNew{
 					return BitLengthFunc
 				},
 			},
+			{
+				overloadId: 1,
+				args:       []types.T{types.T_bit},
+				retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
+				newOp:      func() executeLogicOfOverload { return bitLengthBit },
+			},
 		},
 	},
 
@@ -2126,6 +2132,26 @@ var supportedStringBuiltIns = []FuncNew{
 		},
 	},
 
+	// function `json_array_append`
+	{
+		functionId: JSON_ARRAY_APPEND,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    jsonSetCheckFn,
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				args:       []types.T{types.T_json, types.T_varchar, types.T_any},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_json.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpBuiltInJsonSet().buildJsonArrayAppend
+				},
+			},
+		},
+	},
+
 	// function `json_remove`
 	{
 		functionId: JSON_REMOVE,
@@ -2363,6 +2389,16 @@ var supportedStringBuiltIns = []FuncNew{
 					return Length
 				},
 			},
+			{
+				overloadId: 4,
+				args:       []types.T{types.T_bit},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_int64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return LengthBit
+				},
+			},
 		},
 	},
 
@@ -2432,6 +2468,16 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 				newOp: func() executeLogicOfOverload {
 					return LengthBinary
+				},
+			},
+			{
+				overloadId: 6,
+				args:       []types.T{types.T_bit},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_int64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return LengthBit
 				},
 			},
 		},
@@ -6262,7 +6308,7 @@ var supportedStringBuiltIns = []FuncNew{
 		functionId: SHA2,
 		class:      plan.Function_STRICT,
 		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
+		checkFn:    sha2TypeMatch,
 
 		Overloads: []overload{
 			{
@@ -9411,7 +9457,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 		functionId: FROM_UNIXTIME,
 		class:      plan.Function_STRICT | plan.Function_ZONEMAPPABLE,
 		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
+		checkFn:    fromUnixTimeTypeCheck,
 
 		Overloads: []overload{
 			{
@@ -9441,7 +9487,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					return types.T_datetime.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return FromUnixTimeFloat64
+					return legacyFromUnixTimeFloat64
 				},
 			},
 			{
@@ -9451,7 +9497,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					return types.T_datetime.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return FromUnixTimeDecimal256
+					return legacyFromUnixTimeDecimal256
 				},
 			},
 			{
@@ -9481,11 +9527,57 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					return types.T_varchar.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return FromUnixTimeFloat64Format
+					return legacyFromUnixTimeFloat64Format
 				},
 			},
 			{
 				overloadId: 7,
+				args:       []types.T{types.T_decimal256, types.T_varchar},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_varchar.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return legacyFromUnixTimeDecimal256Format
+				},
+			},
+			// 0 through 7 retain their persisted v4.2.9 semantics.
+			// Main currently uses the same 0 through 7 overload IDs.
+			{
+				overloadId: 8,
+				args:       []types.T{types.T_float64},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_datetime.ToTypeWithScale(6)
+				},
+				newOp: func() executeLogicOfOverload {
+					return FromUnixTimeFloat64
+				},
+			},
+			{
+				overloadId: 9,
+				args:       []types.T{types.T_decimal256},
+				retType: func(parameters []types.Type) types.Type {
+					// Native clients use the declared scale for the round trip.
+					if exactUnixTimeFraction(parameters) {
+						return types.New(types.T_datetime, 0, parameters[0].Scale)
+					}
+					return types.T_datetime.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return FromUnixTimeDecimal256
+				},
+			},
+			{
+				overloadId: 10,
+				args:       []types.T{types.T_float64, types.T_varchar},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_varchar.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return FromUnixTimeFloat64Format
+				},
+			},
+			{
+				overloadId: 11,
 				args:       []types.T{types.T_decimal256, types.T_varchar},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_varchar.ToType()
@@ -10734,7 +10826,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 		functionId: UNIX_TIMESTAMP,
 		class:      plan.Function_STRICT,
 		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
+		checkFn:    unixTimestampTypeMatch,
 
 		Overloads: []overload{
 			{
@@ -10748,6 +10840,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					return builtInUnixTimestamp
 				},
 			},
+			// Persisted v4.2 overloads retain their released NULL and result contracts.
 			{
 				overloadId: 1,
 				volatile:   true,
@@ -10756,7 +10849,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					return types.T_int64.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return builtInUnixTimestamp
+					return builtInUnixTimestampLegacy
 				},
 			},
 			{
@@ -10767,11 +10860,48 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 					return types.T_int64.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return builtInUnixTimestampVarcharToInt64
+					return builtInUnixTimestampVarcharToInt64Legacy
 				},
 			},
 			{
 				overloadId: 3,
+				volatile:   true,
+				args:       []types.T{types.T_varchar, types.T_decimal128},
+				retType: func(parameters []types.Type) types.Type {
+					return types.New(types.T_decimal128, 38, 6)
+				},
+				newOp: func() executeLogicOfOverload {
+					return builtInUnixTimestampVarcharToDecimal128Legacy
+				},
+			},
+			{}, // Slot 4 is reserved for main's legacy DATETIME overload.
+			{
+				overloadId: 5,
+				volatile:   true,
+				args:       []types.T{types.T_timestamp},
+				retType: func(parameters []types.Type) types.Type {
+					if len(parameters) > 0 && parameters[0].Scale > 0 {
+						return types.New(types.T_decimal128, 38, 6)
+					}
+					return types.T_int64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return builtInUnixTimestamp
+				},
+			},
+			{
+				overloadId: 6,
+				volatile:   true,
+				args:       []types.T{types.T_varchar, types.T_int64},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_int64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return builtInUnixTimestampVarcharToInt64
+				},
+			},
+			{
+				overloadId: 7,
 				volatile:   true,
 				args:       []types.T{types.T_varchar, types.T_decimal128},
 				retType: func(parameters []types.Type) types.Type {
@@ -11210,6 +11340,56 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 			},
 		},
 	},
+}
+
+// UNIX_TIMESTAMP emits elapsed microseconds. Prefer exact arithmetic for
+// fractions that fit in DATETIME, retaining the existing rounding policy for
+// higher precision decimals.
+func exactUnixTimeFraction(inputs []types.Type) bool {
+	return len(inputs) > 0 && inputs[0].Oid.IsDecimal() && inputs[0].Scale > 0 && inputs[0].Scale <= 6
+}
+
+func fromUnixTimeTypeCheck(overloads []overload, inputs []types.Type) checkResult {
+	const legacyCount = 8
+	// Quoted values and prepared parameters can carry all six fractional
+	// digits. An integer cast rejects them and a double loses precision at
+	// the last representable second.
+	if len(inputs) > 0 {
+		switch inputs[0].Oid {
+		case types.T_char, types.T_varchar, types.T_text:
+			targets := append([]types.Type(nil), inputs...)
+			targets[0] = types.T_decimal256.ToTypeWithScale(6)
+			match := fromUnixTimeTypeCheck(overloads, targets)
+			if match.status == succeedMatched {
+				return newCheckResultWithCast(match.idx, targets)
+			}
+			return match
+		}
+	}
+	if exactUnixTimeFraction(inputs) {
+		for i := legacyCount; i < len(overloads); i++ {
+			candidate := overloads[i]
+			if len(candidate.args) == len(inputs) && candidate.args[0] == types.T_decimal256 {
+				matched := fixedTypeMatch(overloads[i:i+1], inputs)
+				matched.idx = i
+				return matched
+			}
+		}
+	}
+	match := fixedTypeMatch(overloads[:legacyCount], inputs)
+	if match.status == succeedMatched || match.status == succeedWithCast {
+		switch match.idx {
+		case 2:
+			match.idx = 8
+		case 3:
+			match.idx = 9
+		case 6:
+			match.idx = 10
+		case 7:
+			match.idx = 11
+		}
+	}
+	return match
 }
 
 func makeTimeReturnType(parameters []types.Type) types.Type {

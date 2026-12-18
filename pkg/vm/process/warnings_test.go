@@ -158,3 +158,41 @@ func TestExpressionWarningsMergeByOccurrenceWithoutRetainedMessages(t *testing.T
 	require.Empty(t, records)
 	require.Zero(t, budget.Used())
 }
+
+func TestInsertWarningRetentionByRow(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		limit  int
+		budget uint64
+		codes  []uint16
+		sealed bool
+	}{
+		{"count", 2, 4096, []uint16{1292, 1062}, false},
+		{"bytes", 64, 2 * (WarningDiagnosticRecordOverhead + 1), []uint16{1292, 1062}, true},
+		{"zero", 0, 4096, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			budget := NewWarningDiagnosticBudget(tc.budget)
+			batch := NewWarningDiagnosticBatch(tc.limit, true, budget)
+			defer batch.Discard()
+			batch.OrderByInsertRow()
+			message := func() string { return "x" }
+			batch.AddInsertWarning(4097, false, 1292, message)
+			batch.AddInsertWarning(4098, false, 1292, message)
+			batch.AddInsertWarning(1, true, 1062, message)
+			batch.AddInsertWarning(1, false, 1292, message)
+			batch.AppendBatch(100000, nil)
+			total, records, owner, charge, sealed := batch.Take()
+			defer owner.Release(charge)
+			require.EqualValues(t, 100004, total)
+			require.Equal(t, tc.sealed, sealed)
+			var got []uint16
+			for _, record := range records {
+				got = append(got, record.Code)
+			}
+			require.Equal(t, tc.codes, got)
+			require.Equal(t, charge, budget.Used())
+			require.LessOrEqual(t, charge, tc.budget)
+		})
+	}
+}

@@ -951,6 +951,15 @@ func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGl
 	}
 
 	if isSystemVar {
+		if tcc.execCtx != nil && tcc.execCtx.setAssignments != nil {
+			values := tcc.execCtx.setAssignments.session
+			if isGlobalVar {
+				values = tcc.execCtx.setAssignments.global
+			}
+			if v, ok := values[canonicalSystemVariableName(varName)]; ok {
+				return v, nil
+			}
+		}
 		if strings.EqualFold(varName, ProtectedDatabases) {
 			switch ses := tcc.GetSession().(type) {
 			case *Session:
@@ -974,7 +983,7 @@ func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGl
 		}
 	} else {
 		var udVar *UserDefinedVar
-		if udVar, err = tcc.GetSession().lookupUserDefinedVar(varName); err != nil {
+		if udVar, err = tcc.lookupSetUserVariable(varName); err != nil {
 			return nil, err
 		}
 
@@ -986,6 +995,17 @@ func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGl
 	return
 }
 
+// lookupSetUserVariable reads the explicit @variable namespace, including
+// staged values from SET. Callers resolve bare procedure locals separately.
+func (tcc *TxnCompilerContext) lookupSetUserVariable(name string) (*UserDefinedVar, error) {
+	if tcc.execCtx != nil && tcc.execCtx.setAssignments != nil {
+		if v := tcc.execCtx.setAssignments.users[sqlcompat.ToLower(name)]; v != nil {
+			return v, nil
+		}
+	}
+	return tcc.GetSession().lookupUserDefinedVar(name)
+}
+
 func (tcc *TxnCompilerContext) ResolveVariableIsBin(varName string, isSystemVar, _ bool) (bool, error) {
 	if _, ok := resolveStoredProcedureVariable(tcc.execCtx.reqCtx, varName); ok {
 		return false, nil
@@ -993,7 +1013,7 @@ func (tcc *TxnCompilerContext) ResolveVariableIsBin(varName string, isSystemVar,
 	if isSystemVar {
 		return false, nil
 	}
-	udVar, err := tcc.GetSession().lookupUserDefinedVar(varName)
+	udVar, err := tcc.lookupSetUserVariable(varName)
 	return udVar != nil && udVar.Type.Oid == types.T_varbinary, err
 }
 
@@ -1012,6 +1032,12 @@ func (tcc *TxnCompilerContext) resolveUserVariableBinding(name string) (vector.P
 		return kind, 0, userVariableValueType(value, kind, false, types.Type{}), false, false, nil
 	}
 	if tcc.execCtx != nil {
+		if staged := tcc.execCtx.setAssignments; staged != nil {
+			if variable := staged.users[sqlcompat.ToLower(name)]; variable != nil {
+				typ := variable.Type
+				return prepareParamKindFromType(typ.Oid), typ.Charset, typ, true, false, nil
+			}
+		}
 		for _, binding := range tcc.execCtx.boundUserVariableTypes {
 			if strings.EqualFold(binding.name, name) {
 				if !binding.exists {
@@ -1092,7 +1118,7 @@ func (tcc *TxnCompilerContext) ResolveVariablePrepareParamKind(
 		}
 		return prepareParamKindFromValue(value), nil
 	}
-	udVar, err := tcc.GetSession().lookupUserDefinedVar(varName)
+	udVar, err := tcc.lookupSetUserVariable(varName)
 	if udVar == nil {
 		return vector.PrepareParamNone, err
 	}

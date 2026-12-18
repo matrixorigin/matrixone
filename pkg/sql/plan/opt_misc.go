@@ -276,7 +276,7 @@ func (builder *QueryBuilder) canRemoveProject(parentType plan.Node_NodeType, nod
 		(!boundary.total || boundary.keepForJoinRewrite && !builder.queryPublicationJoinRewritesDone) {
 		return false
 	}
-	if node.NodeType != plan.Node_PROJECT || node.Limit != nil || node.Offset != nil || builder.groupingProjections[node] {
+	if node.NodeType != plan.Node_PROJECT || node.UpdateCountCtx != nil || node.Limit != nil || node.Offset != nil || builder.groupingProjections[node] {
 		return false
 	}
 

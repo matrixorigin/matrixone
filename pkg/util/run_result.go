@@ -16,4 +16,27 @@ package util
 
 type RunResult struct {
 	AffectRows uint64
+	// Update counts are independent of the client's CLIENT_FOUND_ROWS mode.
+	Update *UpdateRows
+	Insert *InsertRows
+}
+
+// InsertRows describes source actions, independent of writer fan-out and
+// the weighted affected-row count returned by ON DUPLICATE KEY UPDATE.
+type InsertRows struct {
+	Records, Duplicates uint64
+}
+
+type UpdateRows struct {
+	Matched, Changed uint64
+}
+
+// SetUpdateRows selects the wire and ROW_COUNT() value while retaining both
+// counts for the OK packet. The writer reports matches, including no-ops.
+func (r *RunResult) SetUpdateRows(matched, changed uint64, foundRows bool) {
+	r.Update = &UpdateRows{Matched: matched, Changed: changed}
+	r.AffectRows = changed
+	if foundRows {
+		r.AffectRows = matched
+	}
 }

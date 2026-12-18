@@ -119,7 +119,7 @@ func (ts Timestamp) UnixToDecimal128() (Decimal128, error) {
 	if ts == ZeroTimestamp {
 		return Decimal128{B0_63: ^uint64(0), B64_127: ^uint64(0)}, nil
 	}
-	return Decimal128{uint64(int64(ts) - unixEpochMicroSecs), 0}, nil
+	return Decimal128FromInt64(int64(ts) - unixEpochMicroSecs), nil
 }
 
 // this scaleTable stores the corresponding microseconds value for a scale

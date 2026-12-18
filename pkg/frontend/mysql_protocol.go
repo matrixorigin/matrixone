@@ -2082,12 +2082,10 @@ func (mp *MysqlProtocolImpl) makeOKPayload(affectedRows, lastInsertId uint64, st
 		pos = mp.io.WriteUint16(data, pos, statusFlags)
 	}
 
-	if mp.capability&CLIENT_SESSION_TRACK != 0 {
-		//TODO:implement it
-	} else {
-		//string<lenenc> instead of string<EOF> in the manual of mysql
+	// MySQL net_send_ok length-encodes nonempty info in both modes.
+	// Retain the existing empty-packet layout for negotiated capabilities.
+	if message != "" || mp.capability&CLIENT_SESSION_TRACK == 0 {
 		pos = mp.writeStringLenEnc(data, pos, message)
-		return data[:pos]
 	}
 	return data[:pos]
 }
@@ -2213,7 +2211,7 @@ func (mp *MysqlProtocolImpl) SendEOFPacketIf(warnings, status uint16) error {
 func (mp *MysqlProtocolImpl) sendEOFOrOkPacket(warnings, status uint16) error {
 	//If the CLIENT_DEPRECATE_EOF client capabilities flag is set, OK_Packet; else EOF_Packet.
 	if mp.capability&CLIENT_DEPRECATE_EOF != 0 {
-		return mp.sendOKPacketWithEof(0, 0, status, 0, "")
+		return mp.sendOKPacketWithEof(0, 0, status, warnings, "")
 	} else {
 		return mp.sendEOFPacket(warnings, status)
 	}
@@ -3902,7 +3900,7 @@ func (mp *MysqlProtocolImpl) sendResultSet(ctx context.Context, set ResultSet, c
 
 	//If the CLIENT_DEPRECATE_EOF client capabilities flag is set, OK_Packet; else EOF_Packet.
 	if mp.capability&CLIENT_DEPRECATE_EOF != 0 {
-		err := mp.sendOKPacketWithEof(0, 0, extendStatus(status), 0, "")
+		err := mp.sendOKPacketWithEof(0, 0, extendStatus(status), warnings, "")
 		if err != nil {
 			return err
 		}

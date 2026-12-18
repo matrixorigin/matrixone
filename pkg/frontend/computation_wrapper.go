@@ -353,6 +353,9 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 	_, isTextProtExecute := cwft.stmt.(*tree.Execute)
 	isPreparedExecution := isTextProtExecute || execCtx.input.isBinaryProtExecute
 	if !isPreparedExecution {
+		if err = execCtx.checkReadOnlyPlan(cwft.plan); err != nil {
+			return nil, err
+		}
 		if err = startMaxExecutionForPlan(execCtx, cwft.plan); err != nil {
 			return nil, err
 		}
@@ -454,6 +457,9 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 			}
 			stats.PermissionAuth.Add(&authStats)
 		}
+		if err = execCtx.checkReadOnlyPlan(cwft.plan); err != nil {
+			return nil, err
+		}
 		refreshProcessStmtProfileForPreparedStmt(cwft.proc, stmt)
 		originSQL = sql
 		cwft.ifIsExeccute = true
@@ -501,6 +507,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 			if err = retComp.Reset(cwft.proc, getStatementStartAt(execCtx.reqCtx), compileOutputCallback(cwft.stmt, fill), cwft.ses.GetSql()); err != nil {
 				return nil, err
 			}
+			retComp.SetClientFoundRows(sessionFoundRows(cwft.ses))
 			cwft.compile = retComp
 		}
 
@@ -672,11 +679,14 @@ func preparedVariableTypes(ses FeSession, bindings []userVariableTypeDependency)
 func withPreparedPlanningContext(execCtx *ExecCtx, compilerCtx *TxnCompilerContext, prepared *PrepareStmt, fn func() error) error {
 	return execCtx.withRootSQL(prepared.Sql, prepared.schedulingSQLMode, func() error {
 		previousDB := compilerCtx.GetDatabase()
+		previousRemap := execCtx.remapDb
+		execCtx.remapDb = prepared.remapDb
 		previousVariables := execCtx.boundUserVariableTypes
 		execCtx.boundUserVariableTypes = prepared.userVariableTypes
 		compilerCtx.SetDatabase(prepared.defaultDatabase)
 		defer func() {
 			execCtx.boundUserVariableTypes = previousVariables
+			execCtx.remapDb = previousRemap
 			compilerCtx.SetDatabase(previousDB)
 		}()
 		return fn()
@@ -775,7 +785,7 @@ func binaryProtocolPrepareParamKind(mysqlType defines.MysqlType) vector.PrepareP
 	}
 }
 
-func bindExecutePreparedParams(reqCtx context.Context, cwft *TxnComputationWrapper, prepareStmt *PrepareStmt, execPlan *plan.Execute, numParams int) error {
+func bindExecutePreparedParams(reqCtx context.Context, executionSes FeSession, cwft *TxnComputationWrapper, prepareStmt *PrepareStmt, execPlan *plan.Execute, numParams int) error {
 	cwft.paramVals = nil
 	if prepareStmt.params != nil && prepareStmt.params.Length() > 0 { // use binary protocol
 		if prepareStmt.params.Length() != numParams {
@@ -807,7 +817,7 @@ func bindExecutePreparedParams(reqCtx context.Context, cwft *TxnComputationWrapp
 		if len(execPlan.Args) != numParams {
 			return moerr.NewInvalidInput(reqCtx, "Incorrect arguments to EXECUTE")
 		}
-		params, paramVals, paramIsBin, paramKinds, err := buildExecuteUserParams(cwft.proc, execPlan.Args)
+		params, paramVals, paramIsBin, paramKinds, err := buildExecuteUserParams(cwft.proc, execPlan.Args, executionSes.GetTxnCompileCtx().lookupSetUserVariable)
 		if err != nil {
 			return err
 		}
@@ -968,7 +978,7 @@ func initExecuteStmtParamWithResolverInSession(
 	publicationParamCount := len(preparePlan.ParamTypes)
 	bindPublicationParams := publicationParamCount > 0 && len(preparePlan.Plan.GetQuery().GetQueryPublicationReferences()) != 0
 	if bindPublicationParams {
-		if err := bindExecutePreparedParams(reqCtx, cwft, prepareStmt, execPlan, publicationParamCount); err != nil {
+		if err := bindExecutePreparedParams(reqCtx, executionSes, cwft, prepareStmt, execPlan, publicationParamCount); err != nil {
 			return nil, nil, nil, originSQL, false, err
 		}
 	}
@@ -1108,7 +1118,7 @@ func initExecuteStmtParamWithResolverInSession(
 		if len(preparePlan.ParamTypes) != publicationParamCount {
 			return nil, nil, nil, originSQL, false, moerr.NewInvalidInput(reqCtx, "Incorrect arguments to EXECUTE")
 		}
-	} else if err := bindExecutePreparedParams(reqCtx, cwft, prepareStmt, execPlan, len(preparePlan.ParamTypes)); err != nil {
+	} else if err := bindExecutePreparedParams(reqCtx, executionSes, cwft, prepareStmt, execPlan, len(preparePlan.ParamTypes)); err != nil {
 		return nil, nil, nil, originSQL, false, err
 	}
 	// A cached prepared Compile already owns a materialized worker topology.
@@ -1277,6 +1287,7 @@ func preparedParamValues(proc *process.Process) ([]any, error) {
 func buildExecuteUserParams(
 	proc *process.Process,
 	args []*plan.Expr,
+	lookup func(string) (*UserDefinedVar, error),
 ) (
 	params *vector.Vector,
 	paramVals []any,
@@ -1294,32 +1305,30 @@ func buildExecuteUserParams(
 	paramIsBin = make([]bool, len(args))
 	paramKinds = make([]vector.PrepareParamKind, len(args))
 	for i, arg := range args {
-		exprImpl := arg.Expr.(*plan.Expr_V)
+		ref := arg.GetV()
 		var param any
-		param, err = proc.GetResolveVariableFunc()(exprImpl.V.Name, exprImpl.V.System, exprImpl.V.Global)
-		if err != nil {
-			return
-		}
-		resolveIsBin := proc.GetResolveVariableIsBinFunc()
-		if resolveIsBin != nil {
-			paramIsBin[i], err = resolveIsBin(exprImpl.V.Name, exprImpl.V.System, exprImpl.V.Global)
+		if ref.GetSystem() {
+			param, err = proc.GetResolveVariableFunc()(ref.GetName(), true, ref.GetGlobal())
 			if err != nil {
 				return
 			}
-		}
-		resolveKind := proc.GetResolveVariablePrepareParamKindFunc()
-		if resolveKind != nil {
-			paramKinds[i], err = resolveKind(exprImpl.V.Name, exprImpl.V.System, exprImpl.V.Global)
-			if err != nil {
-				return
-			}
-			// SQL EXECUTE markers use their resolved string type, even when
-			// the supplying user variable is a binary string.
-			if paramKinds[i] == vector.PrepareParamBinaryString {
-				paramKinds[i] = vector.PrepareParamNone
-			}
-		} else {
 			paramKinds[i] = prepareParamKindFromValue(param)
+		} else {
+			var variable *UserDefinedVar
+			variable, err = lookup(ref.GetName())
+			if err != nil {
+				return
+			}
+			if variable != nil {
+				param = variable.Value
+				paramIsBin[i] = variable.Type.Oid == types.T_varbinary
+				paramKinds[i] = prepareParamKindFromType(variable.Type.Oid)
+			}
+		}
+		// Keep SQL EXECUTE's string parameter coercion and carry binary
+		// provenance separately for byte-oriented consumers.
+		if paramKinds[i] == vector.PrepareParamBinaryString {
+			paramKinds[i] = vector.PrepareParamNone
 		}
 		err = util.AppendAnyToStringVector(proc, param, params)
 		if err != nil {
@@ -1439,10 +1448,7 @@ func createCompile(
 		deepcopy.Copy(ses.getCNLabels()).(map[string]string),
 		getStatementStartAt(execCtx.reqCtx),
 	)
-	if responder := ses.GetResponser(); responder != nil {
-		capability := responder.GetU32(CAPABILITY)
-		retCompile.SetClientFoundRows(capability != math.MaxUint32 && capability&CLIENT_FOUND_ROWS != 0)
-	}
+	retCompile.SetClientFoundRows(sessionFoundRows(ses))
 	retCompile.SetIsPrepare(isPrepare)
 	if schedulingSQL == "" {
 		schedulingSQL = originSQL
@@ -1502,18 +1508,25 @@ func buildCurrentPlanForCompileRetry(ctx context.Context, ses FeSession, stmt tr
 	execCtx := compilerCtx.execCtx
 	compilerCtx.mu.Unlock()
 	var prepared *PrepareStmt
+	var retryPlan *plan2.Plan
+	build := func() error {
+		var err error
+		retryPlan, err = buildPlanForCompileRetry(ctx, ses, compilerCtx, stmt, forcePrepare, prepared)
+		if err == nil && execCtx != nil {
+			err = execCtx.checkReadOnlyPlan(retryPlan)
+		}
+		return err
+	}
+	var err error
 	if execCtx != nil {
 		prepared = execCtx.prepareStmt
 		if cw, ok := execCtx.cw.(*TxnComputationWrapper); ok && cw.hasPreparedSchedulingSQLMode && prepared != nil {
-			var retryPlan *plan2.Plan
-			err := withPreparedPlanningContext(execCtx, compilerCtx, prepared, func() (err error) {
-				retryPlan, err = buildPlanForCompileRetry(ctx, ses, compilerCtx, stmt, forcePrepare, prepared)
-				return err
-			})
+			err = withPreparedPlanningContext(execCtx, compilerCtx, prepared, build)
 			return retryPlan, err
 		}
 	}
-	return buildPlanForCompileRetry(ctx, ses, compilerCtx, stmt, forcePrepare, prepared)
+	err = build()
+	return retryPlan, err
 }
 
 func withSessionNoUnsignedSubtraction(ctx context.Context, ses FeSession) context.Context {
@@ -1617,4 +1630,19 @@ func currentCNPipelineAddress(ses FeSession) string {
 		return ""
 	}
 	return pu.ClusterNodes[0].Addr
+}
+
+func sessionFoundRows(ses FeSession) bool {
+	if back, ok := ses.(*backSession); ok {
+		return back.procedure == nil || back.procedure.clientFoundRows
+	}
+	if ses.GetIsInternal() {
+		return true
+	}
+	responder := ses.GetResponser()
+	if responder == nil {
+		return false
+	}
+	capability := responder.GetU32(CAPABILITY)
+	return capability != math.MaxUint32 && capability&CLIENT_FOUND_ROWS != 0
 }

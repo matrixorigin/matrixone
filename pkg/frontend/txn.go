@@ -116,6 +116,18 @@ func finishTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) (err error) {
 		ses.Error(execCtx.reqCtx, "recover from panic", zap.Error(recoverErr), zap.Error(execErr))
 	}
 
+	var chain, inherited bool
+	if execErr == nil && (execCtx.txnOpt.byCommit || execCtx.txnOpt.byRollback) {
+		switch st := execCtx.stmt.(type) {
+		case *tree.CommitTransaction:
+			chain = execCtx.txnOpt.byCommit && st.Type == tree.COMPLETION_TYPE_CHAIN
+		case *tree.RollbackTransaction:
+			chain = execCtx.txnOpt.byRollback && st.Type == tree.COMPLETION_TYPE_CHAIN
+		}
+		if chain {
+			chain, inherited = ses.GetTxnHandler().readOnlyMode()
+		}
+	}
 	if execCtx.txnOpt.byCommit {
 		//commit the txn by the COMMIT statement
 		err = ses.GetTxnHandler().Commit(execCtx)
@@ -143,6 +155,16 @@ func finishTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) (err error) {
 		}
 		return rollbackTxnFunc(ses, execErr, execCtx)
 	}
+	if err == nil && chain {
+		auto, e := autocommitValue(ses)
+		if e != nil {
+			return e
+		}
+		saved := execCtx.txnOpt
+		defer func() { execCtx.txnOpt = saved }()
+		execCtx.txnOpt = FeTxnOption{byBegin: true, autoCommit: auto}
+		return ses.GetTxnHandler().create(execCtx, execCtx.stmt, &inherited)
+	}
 	return
 }
 
@@ -156,6 +178,10 @@ type FeTxnOption struct {
 	//byRollback denotes the txn rolled back by the ROLLBACK.
 	//or error types that need to roll back the whole txn.
 	byRollback bool
+	// A workspace opened for a session-only statement ends with that statement
+	// even with autocommit disabled and leaves the pending access mode intact.
+	sessionWorkspace bool
+	nextAccessMode   tree.AccessModeType
 }
 
 func (opt *FeTxnOption) Close() {
@@ -163,6 +189,8 @@ func (opt *FeTxnOption) Close() {
 	opt.autoCommit = true
 	opt.byCommit = false
 	opt.byRollback = false
+	opt.sessionWorkspace = false
+	opt.nextAccessMode = tree.ACCESS_MODE_NONE
 }
 
 const (
@@ -178,6 +206,10 @@ type TxnHandler struct {
 
 	txnOp       TxnOperator
 	sequenceDDL []process.SequenceDDL
+
+	// Declared access mode, independent of writes already in the workspace.
+	txnReadOnly    bool
+	nextAccessMode tree.AccessModeType
 
 	//connCtx is the ancestor of the txnCtx.
 	//it is initialized at the TxnHandler object created and
@@ -259,6 +291,7 @@ func (th *TxnHandler) GetTxnCtx() context.Context {
 func (th *TxnHandler) invalidateTxnUnsafe() {
 	th.txnOp = nil
 	th.sequenceDDL = nil
+	th.txnReadOnly = false
 	// Preserve SERVER_STATUS_AUTOCOMMIT flag, only clear SERVER_STATUS_IN_TRANS
 	clearBits(&th.serverStatus, uint32(SERVER_STATUS_IN_TRANS))
 	// Preserve autocommit option bits (OPTION_AUTOCOMMIT or OPTION_NOT_AUTOCOMMIT), only clear OPTION_BEGIN
@@ -283,16 +316,35 @@ func (th *TxnHandler) inActiveTxnUnsafe() bool {
 // Create starts a new txn.
 // option bits decide the actual behaviour
 func (th *TxnHandler) Create(execCtx *ExecCtx) error {
+	return th.create(execCtx, execCtx.stmt, nil)
+}
+
+func (th *TxnHandler) create(execCtx *ExecCtx, stmt tree.Statement, inherited *bool) error {
 	var err error
 	th.mu.Lock()
 	defer th.mu.Unlock()
 
-	// check BEGIN stmt
+	execCtx.txnOpt.sessionWorkspace = false
+	access := execCtx.statementAccess
+	execCtx.statementAccess = statementTxnAccess{}
+	// BEGIN replaces the previous transaction. Session statements only own
+	// a temporary workspace when there is no existing application transaction.
 	if execCtx.txnOpt.byBegin || !th.inActiveTxnUnsafe() {
-		//commit existed txn anyway
+		if access.stmt == nil || access.stmt != stmt {
+			access = th.statementAccessMode(execCtx.ses, stmt)
+		}
+		execCtx.txnOpt.sessionWorkspace = access.workspace
+		readOnly := access.readOnly
+		if inherited != nil {
+			readOnly = *inherited
+		}
 		err = th.createUnsafe(execCtx)
 		if err != nil {
 			return err
+		}
+		th.txnReadOnly = readOnly
+		if !execCtx.txnOpt.sessionWorkspace {
+			th.nextAccessMode = tree.ACCESS_MODE_NONE
 		}
 		resetBits(&th.serverStatus, defaultServerStatus)
 		resetBits(&th.optionBits, defaultOptionBits)
@@ -569,7 +621,7 @@ func (th *TxnHandler) Commit(execCtx *ExecCtx) error {
 	*/
 	if !bitsIsSet(th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT) ||
 		th.inActiveTxnUnsafe() && NeedToBeCommittedInActiveTransaction(execCtx.stmt) ||
-		execCtx.txnOpt.byCommit {
+		execCtx.txnOpt.sessionWorkspace || execCtx.txnOpt.byCommit {
 		execCtx.ses.EnterFPrint(FPCommitBeforeCommitUnsafe)
 		defer execCtx.ses.ExitFPrint(FPCommitBeforeCommitUnsafe)
 		err = th.commitUnsafe(execCtx)
@@ -739,7 +791,7 @@ func (th *TxnHandler) rollback(
 	// implicit-commit statement, or when the error policy requires it.
 	if !bitsIsSet(th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT) ||
 		th.inActiveTxnUnsafe() && NeedToBeCommittedInActiveTransaction(execCtx.stmt) ||
-		execCtx.txnOpt.byRollback {
+		execCtx.txnOpt.sessionWorkspace || execCtx.txnOpt.byRollback {
 		execCtx.ses.EnterFPrint(FPRollbackUnsafe1)
 		defer execCtx.ses.ExitFPrint(FPRollbackUnsafe1)
 		//Case1.1: autocommit && not_begin

@@ -169,6 +169,30 @@ func AlterCopyColumnNotNull(col *ColDef) bool {
 	return col.NotNull || col.Typ.NotNullable
 }
 
+func tableHasAutoIncrementColumn(tableDef *TableDef) bool {
+	for _, col := range tableDef.Cols {
+		if col.Typ.AutoIncr && !col.Hidden {
+			return true
+		}
+	}
+	return false
+}
+
+func autoIncrementValueToOffset(value uint64) uint64 {
+	if value > 0 {
+		return value - 1
+	}
+	return 0
+}
+
+func alterAutoIncrementAction(value uint64) *plan.AlterTable_Action {
+	return &plan.AlterTable_Action{
+		Action: &plan.AlterTable_Action_AlterAutoIncrement{
+			AlterAutoIncrement: &plan.AlterTableAutoIncrement{NewOffset: autoIncrementValueToOffset(value)},
+		},
+	}
+}
+
 func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, error) {
 	return BuildAlterTableCopy(stmt, cctx, nil)
 }
@@ -219,6 +243,10 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 	if err != nil {
 		return nil, err
 	}
+	// Resolve legacy names while they still describe the original schema.
+	if err := recoverLegacyChecksForCreateLike(cctx, copyTableDef); err != nil {
+		return nil, err
+	}
 	alterTableCtx := initAlterTableContext(tableDef, copyTableDef, schemaName)
 	alterTableCtx.recomputeGenerated = recompute
 
@@ -243,6 +271,7 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 		AlgorithmType:  plan.AlterTable_COPY,
 	}
 
+	var autoIncrement *plan.AlterTable_Action
 	const unsupportedErrorFmt = "unsupported alter option in copy mode: %s"
 
 	freshGenerated := make(map[string]*tree.ColumnTableDef)
@@ -275,7 +304,7 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 			err = AddColumn(cctx, alterTablePlan, option, alterTableCtx)
 			columnSpec = option.Column
 		case *tree.AlterTableModifyColumnClause:
-			err = ModifyColumn(cctx, alterTablePlan, option)
+			err = ModifyColumn(cctx, alterTablePlan, option, alterTableCtx)
 			columnSpec = option.NewColumn
 		case *tree.AlterTableChangeColumnClause:
 			err = ChangeColumn(cctx, alterTablePlan, option, alterTableCtx)
@@ -291,6 +320,8 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 		case *tree.AlterTableAlterColumnClause:
 			// Changing a default does not change values already stored in the table.
 			err = alterColumn(cctx, alterTablePlan, option)
+		case *tree.TableOptionAutoIncrement:
+			autoIncrement = alterAutoIncrementAction(option.Value)
 		case *tree.AlterTableOrderByColumnClause:
 			err = OrderByColumn(cctx, alterTablePlan, option, alterTableCtx)
 		case *tree.AlterOptionAlgorithm:
@@ -314,10 +345,13 @@ func BuildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, recompute 
 			}
 		}
 	}
-	if err = finalizeAlterCopyGenerated(cctx, tableDef, copyTableDef, alterTableCtx.changColDefMap, freshGenerated); err != nil {
+	if autoIncrement != nil && tableHasAutoIncrementColumn(copyTableDef) {
+		copyTableDef.AutoIncrOffset = autoIncrement.GetAlterAutoIncrement().NewOffset
+		alterTablePlan.Actions = append(alterTablePlan.Actions, autoIncrement)
+	}
+	if err := remapAlterCopyExpressions(cctx, tableDef, copyTableDef, alterTableCtx.changColDefMap, freshGenerated); err != nil {
 		return nil, err
 	}
-
 	preservedGenerated := alterCopyPreservedGeneratedColumns(tableDef, copyTableDef, alterTableCtx)
 	if err = checkAlterCopyReferencedColumns(cctx, tableDef, copyTableDef, alterTableCtx, preservedGenerated); err != nil {
 		return nil, err
@@ -444,8 +478,9 @@ type AlterTableContext struct {
 	originTableName string
 	copyTableName   string
 	// key oldColId -> new ColDef
-	changColDefMap map[uint64]*ColDef
-	UpdateSqls     []string
+	changColDefMap    map[uint64]*ColDef
+	replacedGenerated map[uint64]bool
+	UpdateSqls        []string
 }
 
 func (ctx *AlterTableContext) renameColumnSource(oldName, newName string) {
@@ -488,11 +523,12 @@ func initAlterTableContext(originTableDef *TableDef, copyTableDef *TableDef, sch
 		}
 	}
 	return &AlterTableContext{
-		alterColMap:     alterTblColMap,
-		schemaName:      schemaName,
-		originTableName: originTableDef.Name,
-		copyTableName:   copyTableDef.Name,
-		changColDefMap:  changTblColIdMap,
+		alterColMap:       alterTblColMap,
+		schemaName:        schemaName,
+		originTableName:   originTableDef.Name,
+		copyTableName:     copyTableDef.Name,
+		changColDefMap:    changTblColIdMap,
+		replacedGenerated: make(map[uint64]bool),
 	}
 }
 
@@ -593,10 +629,28 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	}
 
 	if algorithm == plan.AlterTable_COPY {
+		// A lone ignored option must not rebuild the table, even with a COPY hint.
+		if !tableHasAutoIncrementColumn(tableDef) && onlyAutoIncrementOptions(stmt.Options) {
+			return buildAlterTableInplace(stmt, ctx)
+		}
 		return buildAlterTableCopy(stmt, ctx)
 	} else {
 		return buildAlterTableInplace(stmt, ctx)
 	}
+}
+
+func onlyAutoIncrementOptions(options []tree.AlterTableOption) bool {
+	reset := false
+	for _, opt := range options {
+		switch opt.(type) {
+		case *tree.TableOptionAutoIncrement:
+			reset = true
+		case *tree.AlterOptionAlgorithm, *tree.AlterOptionLock:
+		default:
+			return false
+		}
+	}
+	return reset
 }
 
 // allowTempTableAlterForIndex returns true if the alter table statement
@@ -638,6 +692,12 @@ func ResolveAlterTableAlgorithm(
 ) (algorithm plan.AlterTable_AlgorithmType, err error) {
 	algorithm = plan.AlterTable_COPY
 
+	// INPLACE still addresses allocator rows by the old column name.
+	// COPY seeds a replacement row under the final name after copying data.
+	reset := slices.ContainsFunc(validAlterSpecs, func(opt tree.AlterTableOption) bool {
+		_, ok := opt.(*tree.TableOptionAutoIncrement)
+		return ok
+	})
 	// First pass: resolve algorithm based on operations, skipping ALGORITHM/LOCK hints.
 Loop:
 	for _, spec := range validAlterSpecs {
@@ -700,6 +760,12 @@ Loop:
 			algorithm = plan.AlterTable_INPLACE
 			if option.OldColumnName.ColName() == option.NewColumnName.ColName() {
 				break
+			}
+			if reset && tableDef != nil {
+				if col := FindColumn(tableDef.Cols, option.OldColumnName.ColName()); col != nil && col.Typ.AutoIncr && !col.Hidden {
+					algorithm = plan.AlterTable_COPY
+					break Loop
+				}
 			}
 			requiresRebuild, err := renameColumnRequiresPluginIndexRebuild(tableDef, option.OldColumnName.ColName())
 			if err != nil {

@@ -74,10 +74,13 @@ func TestSequenceProjectionBatchAndReset(t *testing.T) {
 				}
 				return nil
 			}
+			proc.InsertWarningRowBase = uint64(value + 17)
+			rowBase := proc.InsertWarningRowBase
 			if before {
 				reader := p.ProjectExecutors[read].(*FunctionExpressionExecutor)
-				reader.evalFn = func(_ []*vector.Vector, res vector.FunctionResultWrapper, _ *process.Process, n int, _ *function.FunctionSelectList) error {
+				reader.evalFn = func(_ []*vector.Vector, res vector.FunctionResultWrapper, child *process.Process, n int, _ *function.FunctionSelectList) error {
 					require.Equal(t, 1, n)
+					require.Equal(t, uint64(value+17), child.InsertWarningRowBase)
 					return vector.MustFunctionResult[types.Varlena](res).AppendBytes([]byte(strconv.Itoa(value)), false)
 				}
 			}
@@ -86,6 +89,7 @@ func TestSequenceProjectionBatchAndReset(t *testing.T) {
 			start := value
 			out, err := p.EvalProjection(in, proc)
 			require.NoError(t, err)
+			require.Equal(t, rowBase, proc.InsertWarningRowBase)
 			for i := 0; i < size; i++ {
 				require.Equal(t, strconv.Itoa(start+i+1), string(out.Vecs[write].GetBytesAt(i)))
 				want := start + i + 1

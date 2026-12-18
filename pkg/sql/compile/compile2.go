@@ -422,10 +422,13 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	resetStatsInfoPreRun(stats, isInExecutor)
 	for {
 		expressionCount := runC.pn.GetQuery().GetWarningExpressionCount()
-		if expressionCount > 0 || runC.needsWriteWarnings() {
+		if expressionCount > 0 || runC.insertCounts.orderWarnings || runC.needsWriteWarnings() {
 			batch := runC.ensureWarningBatch()
 			if batch != nil {
 				batch.SetExpressionCount(expressionCount)
+				if runC.insertCounts.orderWarnings {
+					batch.OrderByInsertRow()
+				}
 				runC.bindWarningBatch(batch)
 			}
 		}
@@ -477,6 +480,9 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 
 			if err = runC.runOnce(); err == nil {
 				err = runC.proc.GetQueryContextError()
+			}
+			if err == nil {
+				err = runC.proc.GroupConcatCutError()
 			}
 			if err == nil {
 				if runC.anal != nil {
@@ -662,14 +668,20 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		coordinatorPhaseBase = 0
 	}
 	queryResult.AffectRows = runC.getAffectedRows()
-	if runC.odkuResult != nil {
+	if runC.updateChanged != nil {
+		queryResult.SetUpdateRows(queryResult.AffectRows, runC.updateChanged.Load(), runC.clientFoundRows)
+	}
+	if runC.insertCounts.source != nil {
+		err = runC.finishInsertRows(queryResult)
+	} else if runC.odkuResult != nil {
 		queryResult.AffectRows, err = runC.odkuResult.result()
-		if err != nil {
-			err = joinAllocationLifecycleErrors(err, finishAllocationAttempt())
-			err = abortSinkAttempt(err)
-			finishCurrentAttempt(false)
-			return nil, err
-		}
+		queryResult.Insert = &runC.odkuResult.insert
+	}
+	if err != nil {
+		err = joinAllocationLifecycleErrors(err, finishAllocationAttempt())
+		err = abortSinkAttempt(err)
+		finishCurrentAttempt(false)
+		return nil, err
 	}
 	if c.uid != "mo_logger" &&
 		strings.Contains(strings.ToLower(c.sql), "insert") &&

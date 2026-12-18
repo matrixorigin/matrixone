@@ -5762,7 +5762,7 @@ func decimal256ToInt64ForUnix(v types.Decimal256) (int64, error) {
 	return int64(v.B0_63), nil
 }
 
-func decimal256UnixTimeParts(v types.Decimal256, scale int32) (sec int64, nsec int64, ok bool, err error) {
+func decimal256UnixTimeParts(v types.Decimal256, scale int32, lastSecondNsec int64) (sec int64, nsec int64, ok bool, err error) {
 	if v.Sign() {
 		return 0, 0, false, nil
 	}
@@ -5807,13 +5807,38 @@ func decimal256UnixTimeParts(v types.Decimal256, scale int32) (sec int64, nsec i
 	if err != nil {
 		return 0, 0, false, err
 	}
-	if sec == maxUnixTimestampInt && nsec > 0 {
+	if sec == maxUnixTimestampInt && nsec > lastSecondNsec {
 		return 0, 0, false, nil
 	}
 	return sec, nsec, true, nil
 }
 
-func FromUnixTimeFloat64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
+func validFloatUnixTime(value float64, scale int32) bool {
+	// Wider decimals retain their existing limit on the floating-point
+	// fallback path. The implicit cast preserves their original scale.
+	if scale > 6 {
+		return value >= 0 && value <= maxUnixTimestampInt
+	}
+	// The final microsecond rounds up to the next second in float64.
+	return value >= 0 && value < maxUnixTimestampInt+1
+}
+
+func FromUnixTimeFloat64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return fromUnixTimeFloat64(ivecs, result, proc, length, false)
+}
+
+func legacyFromUnixTimeFloat64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return fromUnixTimeFloat64(ivecs, result, proc, length, true)
+}
+
+func fromUnixTimeFloat64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, legacy bool) (err error) {
+	scale := ivecs[0].GetType().Scale
+	outOfRange := func(v float64) bool {
+		if legacy {
+			return v < 0 || v > maxUnixTimestampInt
+		}
+		return !validFloatUnixTime(v, scale)
+	}
 	rs := vector.MustFunctionResult[types.Datetime](result)
 	vs := vector.GenerateFunctionFixedTypeParameter[float64](ivecs[0])
 	rs.TempSetType(types.New(types.T_datetime, 0, 6))
@@ -5821,7 +5846,7 @@ func FromUnixTimeFloat64(ivecs []*vector.Vector, result vector.FunctionResultWra
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := vs.GetValue(i)
 
-		if null || (v < 0 || v > maxUnixTimestampInt) {
+		if null || outOfRange(v) {
 			if err = rs.Append(d, true); err != nil {
 				return err
 			}
@@ -5835,15 +5860,31 @@ func FromUnixTimeFloat64(ivecs []*vector.Vector, result vector.FunctionResultWra
 	return nil
 }
 
-func FromUnixTimeDecimal256(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
+func FromUnixTimeDecimal256(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return fromUnixTimeDecimal256(ivecs, result, proc, length, false)
+}
+
+func legacyFromUnixTimeDecimal256(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return fromUnixTimeDecimal256(ivecs, result, proc, length, true)
+}
+
+func fromUnixTimeDecimal256(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, legacy bool) (err error) {
 	rs := vector.MustFunctionResult[types.Datetime](result)
 	vs := vector.GenerateFunctionFixedTypeParameter[types.Decimal256](ivecs[0])
 	scale := ivecs[0].GetType().Scale
-	rs.TempSetType(types.New(types.T_datetime, 0, 6))
+	lastSecondNsec := int64(999_999_000)
+	if legacy {
+		lastSecondNsec = 0
+	}
+	resultScale := int32(6)
+	if !legacy {
+		resultScale = min(scale, resultScale)
+	}
+	rs.TempSetType(types.New(types.T_datetime, 0, resultScale))
 	var d types.Datetime
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := vs.GetValue(i)
-		sec, nsec, ok, convErr := decimal256UnixTimeParts(v, scale)
+		sec, nsec, ok, convErr := decimal256UnixTimeParts(v, scale, lastSecondNsec)
 		if convErr != nil {
 			return convErr
 		}
@@ -5925,11 +5966,26 @@ func FromUnixTimeUint64Format(ivecs []*vector.Vector, result vector.FunctionResu
 	return nil
 }
 
-func FromUnixTimeFloat64Format(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
+func FromUnixTimeFloat64Format(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return fromUnixTimeFloat64Format(ivecs, result, proc, length, false)
+}
+
+func legacyFromUnixTimeFloat64Format(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return fromUnixTimeFloat64Format(ivecs, result, proc, length, true)
+}
+
+func fromUnixTimeFloat64Format(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, legacy bool) (err error) {
 	if !ivecs[1].IsConst() {
 		return moerr.NewInvalidArg(proc.Ctx, "from_unixtime format", "not constant")
 	}
 
+	scale := ivecs[0].GetType().Scale
+	outOfRange := func(v float64) bool {
+		if legacy {
+			return v < 0 || v > maxUnixTimestampInt
+		}
+		return !validFloatUnixTime(v, scale)
+	}
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	vs := vector.GenerateFunctionFixedTypeParameter[float64](ivecs[0])
 	formatMask, null1 := vector.GenerateFunctionStrParameter(ivecs[1]).GetStrValue(0)
@@ -5939,7 +5995,7 @@ func FromUnixTimeFloat64Format(ivecs []*vector.Vector, result vector.FunctionRes
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := vs.GetValue(i)
 
-		if null || (v < 0 || v > maxUnixTimestampInt) || null1 {
+		if null || outOfRange(v) || null1 {
 			if err = rs.AppendBytes(nil, true); err != nil {
 				return err
 			}
@@ -5958,7 +6014,15 @@ func FromUnixTimeFloat64Format(ivecs []*vector.Vector, result vector.FunctionRes
 	return nil
 }
 
-func FromUnixTimeDecimal256Format(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
+func FromUnixTimeDecimal256Format(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return fromUnixTimeDecimal256Format(ivecs, result, proc, length, false)
+}
+
+func legacyFromUnixTimeDecimal256Format(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return fromUnixTimeDecimal256Format(ivecs, result, proc, length, true)
+}
+
+func fromUnixTimeDecimal256Format(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, legacy bool) (err error) {
 	if !ivecs[1].IsConst() {
 		return moerr.NewInvalidArg(proc.Ctx, "from_unixtime format", "not constant")
 	}
@@ -5966,13 +6030,17 @@ func FromUnixTimeDecimal256Format(ivecs []*vector.Vector, result vector.Function
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	vs := vector.GenerateFunctionFixedTypeParameter[types.Decimal256](ivecs[0])
 	scale := ivecs[0].GetType().Scale
+	lastSecondNsec := int64(999_999_000)
+	if legacy {
+		lastSecondNsec = 0
+	}
 	formatMask, null1 := vector.GenerateFunctionStrParameter(ivecs[1]).GetStrValue(0)
 	f := string(formatMask)
 
 	var buf bytes.Buffer
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := vs.GetValue(i)
-		sec, nsec, ok, convErr := decimal256UnixTimeParts(v, scale)
+		sec, nsec, ok, convErr := decimal256UnixTimeParts(v, scale, lastSecondNsec)
 		if convErr != nil {
 			return convErr
 		}

@@ -39,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 var _ client.Workspace = (*testWorkspace)(nil)
@@ -1110,7 +1111,6 @@ func TestSessionLockWaitTimeoutPreservesExplicitTxn(t *testing.T) {
 	}
 
 	for _, sql := range []string{
-		"SET @innodb_lock_wait_timeout=1",
 		"SET @@autocommit=1",
 		"SET lock_wait_timeout=1, @@autocommit=1",
 		"SET @@autocommit=1, lock_wait_timeout=1",
@@ -1122,6 +1122,14 @@ func TestSessionLockWaitTimeoutPreservesExplicitTxn(t *testing.T) {
 			require.True(t, NeedToBeCommittedInActiveTransaction(stmt))
 		})
 	}
+
+	// A user variable is not the system alias. It keeps the transaction
+	// open because user variables never commit (#30909).
+	stmt, err := mysql.ParseOne(context.Background(), "SET @innodb_lock_wait_timeout=1", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	require.False(t, setsLockWaitTimeoutWithoutAutocommit(stmt.(*tree.SetVar)))
+	require.False(t, NeedToBeCommittedInActiveTransaction(stmt))
 }
 
 func TestMixedLockWaitTimeoutSetErrorPreservesExplicitTxn(t *testing.T) {
@@ -1881,4 +1889,34 @@ func TestSetAutocommitStatusInResponse(t *testing.T) {
 			convey.So(serverStatus&SERVER_STATUS_AUTOCOMMIT, convey.ShouldEqual, SERVER_STATUS_AUTOCOMMIT)
 		})
 	})
+}
+
+func TestStandaloneSleepKillDuringAdmission(t *testing.T) {
+	// Block admission at TxnClient.New. Its input is the actual deadline
+	// context derived from the statement, before the evaluator can run.
+	request, cancel := context.WithCancel(defines.AttachAccountId(t.Context(), sysAccountID))
+	defer cancel()
+	rt := &Routine{cancelRequestFunc: cancel}
+	ctrl := gomock.NewController(t)
+	entered := false
+	ses := newMockErrSession4(t, request, ctrl, func(admission context.Context, _ timestamp.Timestamp, _ ...TxnOption) (client.TxnOperator, error) {
+		entered = true
+		require.NoError(t, admission.Err())
+		_, timed := admission.Deadline()
+		require.True(t, timed)
+		rt.killQuery(false, "")
+		// No scheduling delay or timeout can produce a passing result.
+		require.ErrorIs(t, admission.Err(), context.Canceled)
+		return nil, admission.Err()
+	})
+	defer ses.Close()
+	ec := newTestExecCtx(request, ctrl)
+	ec.ses = ses
+	ec.reqCtx = request
+	ec.txnOpt = FeTxnOption{autoCommit: true}
+	ec.selectExecutionLimit = &selectExecutionLimit{deadline: time.Now().Add(time.Minute), timeoutErr: moerr.NewQueryTimeout(request)}
+	defer rt.armSleep(&process.SessionInfo{})()
+	err := ses.GetTxnHandler().Create(ec)
+	require.True(t, entered)
+	require.ErrorIs(t, err, context.Canceled)
 }

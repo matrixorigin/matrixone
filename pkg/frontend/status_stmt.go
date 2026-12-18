@@ -318,6 +318,7 @@ func (resper *MysqlResp) respStatus(ses *Session,
 		}
 	default:
 		res := setResponse(ses, execCtx.isLastStmt, rspLen)
+		res.SetData(dmlOKInfo(execCtx.stmt, execCtx.runResult, ses.statementWarningTotal()))
 
 		ses.AddSeqValues(execCtx.proc)
 		ses.SetSeqLastValue(execCtx.proc)

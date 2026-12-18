@@ -1738,9 +1738,7 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 	oldPartInfo := tbl.partition
 	oldComment := tbl.comment
 	oldConstraint := tbl.constraint
-	oldAutoIncrOffset := tbl.extraInfo.AutoIncrOffset
-	oldAutoIncrEpoch := tbl.extraInfo.AutoIncrEpoch
-	oldTruncateOriginTableID := tbl.extraInfo.TruncateOriginTableId
+	oldExtra := tbl.extraInfo
 	// The fact that the tableDef brought by alter requests can appended to the tail of original defs presupposes:
 	// 1. late arriving tableDef will overwrite the existing tableDef
 	// 2. any TableDef about columns, like AttritebuteDef, PrimaryKeyDef, or CluterbyDef do not change, ensuring genColumnsFromDefs works well
@@ -1749,6 +1747,7 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 	txn := tbl.getTxn()
 	restore := func() {
 		tbl.owner = oldOwner
+		tbl.extraInfo = oldExtra
 		for _, req := range reqs {
 			switch req.GetKind() {
 			case api.AlterKind_AddPartition:
@@ -1764,12 +1763,8 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 				// Rollback for ReplaceDef is handled by restoring defs
 			case api.AlterKind_RenameColumn:
 				// RenameColumn takes effect in form of ReplaceDef
-			case api.AlterKind_UpdateAutoIncrement:
-				tbl.extraInfo.AutoIncrOffset = oldAutoIncrOffset
-				tbl.extraInfo.AutoIncrEpoch = oldAutoIncrEpoch
 			}
 		}
-		tbl.extraInfo.TruncateOriginTableId = oldTruncateOriginTableID
 		tbl.defs = olddefs
 		tbl.tableDef = nil
 		tbl.GetTableDef(ctx)
@@ -1777,6 +1772,11 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 	txn.Lock()
 	txn.restoreTxnTableFunc = append(txn.restoreTxnTableFunc, restore)
 	txn.Unlock()
+
+	// The transaction table can borrow schema metadata from the catalog
+	// cache. Replace altered fields on a transaction-owned copy.
+	extra := *oldExtra
+	tbl.extraInfo = &extra
 
 	// update tbl properties and reconstruct supplement TableDef
 	var hasReplaceDef, hasRenameTable bool
@@ -1830,7 +1830,12 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 	if hasReplaceDef {
 		// When ReplaceDef exists, replace the entire table definition
 		replaceDef := replaceDefReq.GetReplaceDef()
-		baseDefs, _, _ = engine.PlanDefsToExeDefs(replaceDef.Def)
+		var replacementExtra *api.SchemaExtra
+		baseDefs, replacementExtra, err = engine.PlanDefsToExeDefs(replaceDef.Def)
+		if err != nil {
+			return err
+		}
+		tbl.extraInfo.Checks = replacementExtra.Checks
 		baseDefs = append(baseDefs, engine.PlanColsToExeCols(replaceDef.Def.Cols)...)
 	} else {
 		baseDefs = append([]engine.TableDef{}, tbl.defs...)

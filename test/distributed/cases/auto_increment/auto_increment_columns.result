@@ -838,12 +838,22 @@ select count(*) = 1 as deleted_value_removed, min(id) = 1000 as requested_start_
 deleted_value_removed    requested_start_used
 1    1
 alter table issue_23143_copy_auto_increment add column copied_payload varchar(20) default 'copied';
-insert into issue_23143_copy_auto_increment(payload, copied_payload) values (3, 'after-copy');
-select count(*) = 2 as copied_rows_preserved, max(id) > 1001 as source_allocator_preserved from issue_23143_copy_auto_increment;
+alter table issue_23143_copy_auto_increment modify column id bigint unsigned not null auto_increment after payload;
+alter table issue_23143_copy_auto_increment change column copied_payload label varchar(30) default 'copied' first;
+insert into issue_23143_copy_auto_increment(payload, label) values (3, 'after-copy');
+select count(*) = 2 as copied_rows_preserved, max(id) = 1002 as source_allocator_preserved from issue_23143_copy_auto_increment;
 copied_rows_preserved    source_allocator_preserved
 1    1
-select payload, copied_payload from issue_23143_copy_auto_increment order by payload;
-payload    copied_payload
+select payload, label from issue_23143_copy_auto_increment order by payload;
+payload    label
 1    copied
 3    after-copy
+insert into issue_23143_copy_auto_increment(id, payload) values (7, 4);
+delete from issue_23143_copy_auto_increment where id >= 1000;
+alter table issue_23143_copy_auto_increment change column id new_id bigint unsigned not null auto_increment, auto_increment = 500;
+insert into issue_23143_copy_auto_increment(payload) values (5);
+select new_id from issue_23143_copy_auto_increment order by new_id;
+new_id
+7
+500
 drop table issue_23143_copy_auto_increment;

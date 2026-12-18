@@ -61,4 +61,10 @@ select id,
 from t_null_pred
 order by id;
 
+create table t_null_geom(id int, g geometry, g32 geometry32);
+insert into t_null_geom values (1,st_point(1,2),st_point32(1,2)),(2,null,null);
+select id, g <=> null as g_right, null <=> g as g_left,
+       g32 <=> null as g32_right, null <=> g32 as g32_left
+from t_null_geom order by id;
+
 drop database mysql_compat_null_predicate_matrix;

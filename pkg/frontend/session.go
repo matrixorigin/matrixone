@@ -21,6 +21,7 @@ import (
 	"encoding/gob"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"runtime"
 	"strconv"
@@ -156,9 +157,9 @@ type Session struct {
 	ep              *ExportConfig
 	showStmtType    ShowStatementType
 	userDefinedVars map[string]*UserDefinedVar
-	// The proxy journals only standalone SETs and cannot reproduce a
-	// DEFAULT resolved on this session. A session reset clears the pin.
-	hasSessionDefault atomic.Bool
+	// Pin migration after a session SET that depends on unproven inputs.
+	// A session reset clears the pin.
+	hasUnreplayableSessionSet atomic.Bool
 	// tempTables records the relationship between the temporary table created by the session and the actual table.
 	// Key: database and alias, Value: realName
 	tempTables map[tempTableEntry]string
@@ -424,8 +425,13 @@ func (ses *Session) setUserDefinedVarWithType(
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
 	name = sqlcompat.ToLower(name)
+	ses.userDefinedVars[name] = newUserDefinedVar(value, sql, typ, ses.userDefinedVars[name])
+	return nil
+}
+
+func newUserDefinedVar(value any, sql string, typ types.Type, previous *UserDefinedVar) *UserDefinedVar {
 	if typ.Oid == types.T_any {
-		if previous := ses.userDefinedVars[name]; previous != nil {
+		if previous != nil {
 			typ = previous.Type
 		} else {
 			typ = types.T_text.ToType()
@@ -436,8 +442,7 @@ func (ses *Session) setUserDefinedVarWithType(
 	}
 	// A later assignment can make the variable NULL without changing its type.
 	typ.SetNotNull(false)
-	ses.userDefinedVars[name] = &UserDefinedVar{Value: value, Sql: sql, Type: typ}
-	return nil
+	return &UserDefinedVar{Value: value, Sql: sql, Type: typ}
 }
 
 // GetUserDefinedVar gets value of the user defined variable
@@ -794,12 +799,13 @@ func parseNoAutoValueOnZero(val interface{}) (bool, bool) {
 }
 
 type errInfo struct {
-	records []process.WarningDiagnostic
-	maxCnt  int
-	budget  *process.WarningDiagnosticBudget
-	charge  uint64
-	total   uint64
-	sealed  bool
+	records       []process.WarningDiagnostic
+	maxCnt        int
+	budget        *process.WarningDiagnosticBudget
+	charge        uint64
+	total         uint64
+	previousTotal uint64 // Count visible to @@warning_count after diagnostics reset.
+	sealed        bool
 }
 
 func (e *errInfo) reset() {
@@ -830,11 +836,12 @@ func (e errInfo) length() int {
 	return len(e.records)
 }
 
+func (e *errInfo) addConditions(total uint64) {
+	e.total += min(total, math.MaxUint64-e.total)
+}
+
 func (e *errInfo) warningCount() uint16 {
-	if e.total >= uint64(^uint16(0)) {
-		return ^uint16(0)
-	}
-	return uint16(e.total)
+	return uint16(min(e.total, math.MaxUint16))
 }
 
 func NewSession(
@@ -952,7 +959,7 @@ func (ses *Session) dropTemporaryTables(ctx context.Context) error {
 		return nil
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	ctx, cancel := context.WithTimeoutCause(ctx, time.Minute, nil)
 	defer cancel()
 	if cause := context.Cause(ctx); cause != nil {
 		return cause
@@ -1338,7 +1345,14 @@ func (ses *Session) GetOutputCallback(execCtx *ExecCtx) func(*batch.Batch, *perf
 func (ses *Session) resetDiagnostics() {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
+	// Native drivers close the statement after fetching its result. The
+	// protocol-only close has no result of its own, even though it runs as
+	// a DEALLOCATE internally. Keep the execution's diagnostics available.
+	if ses.cmd == COM_STMT_CLOSE {
+		return
+	}
 	if ses.errInfo != nil {
+		ses.errInfo.previousTotal = ses.errInfo.total
 		ses.errInfo.reset()
 	}
 }
@@ -1351,6 +1365,7 @@ func (ses *Session) appendErrorDiagnostic(code uint16, msg string) {
 	if info == nil {
 		return
 	}
+	info.addConditions(1)
 	info.maxCnt = limit
 	if info.sealed || len(info.records) >= limit {
 		return
@@ -1431,11 +1446,7 @@ func (ses *Session) PublishWarningDiagnosticBatch(batch *process.WarningDiagnost
 	info := ses.errInfo
 	previouslySealed := info.sealed
 	info.sealed = info.sealed || sealed
-	if ^uint64(0)-info.total < total {
-		info.total = ^uint64(0)
-	} else {
-		info.total += total
-	}
+	info.addConditions(total)
 	for _, record := range records {
 		recordCharge := process.WarningDiagnosticRecordBytes(record.Message)
 		if !previouslySealed && len(info.records) < info.maxCnt {
@@ -1455,6 +1466,26 @@ func (ses *Session) capProcedureWarningCount() {
 	if ses.errInfo != nil && ses.errInfo.total > uint64(ses.errInfo.maxCnt) {
 		ses.errInfo.total = uint64(ses.errInfo.maxCnt)
 	}
+}
+
+// statementWarningCount includes conditions beyond max_error_count without
+// copying the retained messages into each result terminator.
+func (ses *Session) statementWarningCount() uint16 {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if ses.errInfo == nil {
+		return 0
+	}
+	return ses.errInfo.warningCount()
+}
+
+func (ses *Session) statementWarningTotal() uint64 {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if ses.errInfo == nil {
+		return 0
+	}
+	return ses.errInfo.total
 }
 
 func (ses *Session) diagnosticsSnapshot() errInfo {
@@ -2261,6 +2292,8 @@ func (ses *Session) getGlobalSysVars(ctx context.Context, bh BackgroundExec) (gS
 		gSysVars[name] = sysVar.Default
 	}
 
+	var legacyReadOnly any
+	var hasCanonicalReadOnly bool
 	for _, execResult := range execResults {
 		for i := uint64(0); i < execResult.GetRowCount(); i++ {
 			var varName, varValue string
@@ -2277,9 +2310,18 @@ func (ses *Session) getGlobalSysVars(ctx context.Context, bh BackgroundExec) (gS
 				if val, err = sv.GetType().ConvertFromString(varValue); err != nil {
 					return
 				}
+				switch varName {
+				case "tx_read_only":
+					legacyReadOnly = val
+				case "transaction_read_only":
+					hasCanonicalReadOnly = true
+				}
 				gSysVars[varName] = val
 			}
 		}
+	}
+	if !hasCanonicalReadOnly && legacyReadOnly != nil {
+		gSysVars["transaction_read_only"] = legacyReadOnly
 	}
 
 	return
@@ -2707,12 +2749,19 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 	}
 	// Replayed statements must observe at least the source session's commits.
 	var snapshot migrationSnapshot
+	var readOnly int64
 	if len(req.UserDefinedVars) != 0 {
-		snapshot.UserVars = make(map[string]*UserDefinedVar)
 		if err := gob.NewDecoder(bytes.NewReader(req.UserDefinedVars)).Decode(&snapshot); err != nil {
 			return moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
-		ses.updateLastCommitTS(snapshot.LastCommitTS)
+		switch snapshot.SessionState.SessionAccessMode {
+		case tree.ACCESS_MODE_READ_ONLY:
+			readOnly = 1
+		case tree.ACCESS_MODE_READ_WRITE:
+		default:
+			return moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
+		ses.updateLastCommitTS(snapshot.SessionState.LastCommitTS)
 	}
 	pending, err := replayMigrationVariables(migrationCtx, ses, req.SetVarStmts)
 	if err != nil {
@@ -2734,10 +2783,16 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 	}
 	// Restore final values after the SET journal and before preparing statements
 	// that may bind user-variable type metadata.
-	if snapshot.UserVars != nil {
-		ses.mu.Lock()
-		ses.userDefinedVars = snapshot.UserVars
-		ses.mu.Unlock()
+	if len(req.UserDefinedVars) != 0 {
+		if err := ses.SetSessionSysVar(migrationCtx, "transaction_read_only", readOnly); err != nil {
+			return err
+		}
+		state := snapshot.SessionState
+		if state.UserVars != nil {
+			ses.mu.Lock()
+			ses.userDefinedVars = state.UserVars
+			ses.mu.Unlock()
+		}
 	}
 	if err := replayMigrationPrepares(migrationCtx, ses, req.PrepareStmts); err != nil {
 		return err

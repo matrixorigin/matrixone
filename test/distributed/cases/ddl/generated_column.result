@@ -247,14 +247,22 @@ c2  ¦  INT(32)  ¦  YES  ¦    ¦  null  ¦  STORED GENERATED  ¦
 create table t21 (a int, b int, c int generated always as (a + b) stored);
 alter table t21 change column a a2 int;
 invalid input: Cannot modify column 'a': generated column 'c' depends on it
+insert into t21(a,b) values(1,2);
+select c from t21 order by a;
+➤ c[4,32,0]  𝄀
+3
 alter table t21 change column a a bigint;
+insert into t21(a,b) values(3,4);
+select c from t21 order by a;
+➤ c[4,32,0]  𝄀
+3  𝄀
+7
 desc t21;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 a  ¦  BIGINT(64)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
 b  ¦  INT(32)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
 c  ¦  INT(32)  ¦  YES  ¦    ¦  null  ¦  STORED GENERATED  ¦  
-insert into t21(a,b) values (1,2);
-select a,b,c from t21;
+select a,b,c from t21 where a=1;
 ➤ a[-5,64,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  𝄀
 1  ¦  2  ¦  3
 create table t22 (a int, b int generated always as (a + 1) stored);

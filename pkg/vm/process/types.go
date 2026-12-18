@@ -121,6 +121,9 @@ type CurrentRoleContext struct {
 }
 
 type SessionInfo struct {
+	// BeginSleep registers a wake-only KILL QUERY target for the duration
+	// of a standalone SLEEP wait. Other statements leave this nil.
+	BeginSleep          func() (wakeup <-chan struct{}, end func())
 	CurrentRoleContext  CurrentRoleContext
 	Account             string
 	User                string
@@ -517,6 +520,9 @@ type Process struct {
 	// warningBatch is borrowed from the current execution generation. The
 	// Compile owns its publication and closes it before a retry can begin.
 	warningBatch atomic.Pointer[WarningDiagnosticBatch]
+	// InsertWarningRowBase is set only during row-preserving INSERT IGNORE evaluation.
+	InsertWarningRowBase      uint64
+	InsertWarningRowSelection []int64
 
 	// Set only on a synchronous child evaluating a mixed sequence projection.
 	holdsSequenceGate bool
@@ -527,6 +533,18 @@ func (proc *Process) GetWarningDiagnosticBatch() *WarningDiagnosticBatch {
 		return nil
 	}
 	return proc.warningBatch.Load()
+}
+
+// WarnOnInputRow tags a conversion warning with its row in the write stream.
+func (proc *Process) WarnOnInputRow(batch *WarningDiagnosticBatch, row uint64, code uint16, message func() string) {
+	if proc != nil && proc.InsertWarningRowBase != 0 {
+		if proc.InsertWarningRowSelection != nil {
+			row = uint64(proc.InsertWarningRowSelection[row])
+		}
+		batch.AddInsertWarning(proc.InsertWarningRowBase+row, false, code, message)
+	} else {
+		batch.AddWarning(code, message)
+	}
 }
 
 func (proc *Process) SetWarningDiagnosticBatch(batch *WarningDiagnosticBatch) {

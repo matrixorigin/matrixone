@@ -292,14 +292,18 @@ type scopeContext struct {
 
 // Compile contains all the information needed for compilation.
 type Compile struct {
-	currentRolesCache  *table_function.CurrentRolesExecutionCache
-	scopes             []*Scope
-	warningMu          sync.Mutex
-	warningBatch       atomic.Pointer[process.WarningDiagnosticBatch]
-	warningDestination process.WarningDiagnosticSink
-	warningBindings    map[*process.Process]*process.WarningDiagnosticBatch
-	warningGeneration  uint64
-	warningClosed      bool
+	currentRolesCache     *table_function.CurrentRolesExecutionCache
+	scopes                []*Scope
+	warningMu             sync.Mutex
+	warningBatch          atomic.Pointer[process.WarningDiagnosticBatch]
+	warningDestination    process.WarningDiagnosticSink
+	warningBindings       map[*process.Process]*process.WarningDiagnosticBatch
+	warningGeneration     uint64
+	warningClosed         bool
+	insertWarningProjects map[*plan.Node]bool
+	insertWarningValues   map[*plan.Node]bool
+
+	deferredPercentiles []deferredPercentile
 
 	pn *plan.Plan
 
@@ -312,6 +316,8 @@ type Compile struct {
 	executionGeneration uint64
 	// affectRows stores the number of rows affected while insert / update / delete
 	affectRows      *atomic.Uint64
+	updateChanged   *atomic.Uint64
+	insertCounts    insertRowCounts
 	odkuResult      *odkuAttemptResult
 	clientFoundRows bool
 	// cn address
@@ -413,6 +419,7 @@ type Compile struct {
 	alterCopyReplanner        func(*Compile, map[string]bool) (*plan.Plan, error)
 	disableDropAutoIncrement  bool
 	keepAutoIncrement         uint64
+	keepAutoIncrementEpoch    uint32
 	replacementTable          defines.TableIdentity
 
 	generatedDecimalRepairGuard func(*plan.AlterTable, map[string]bool) error

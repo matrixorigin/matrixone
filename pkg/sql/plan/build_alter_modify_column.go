@@ -32,6 +32,7 @@ func updateNewColumnInTableDef(
 	oCol *ColDef,
 	nColSpec *tree.ColumnTableDef,
 	nPos *tree.ColumnPosition,
+	alterCtx *AlterTableContext,
 ) error {
 	ctx := cctx.GetContext()
 
@@ -56,7 +57,7 @@ func updateNewColumnInTableDef(
 		return err
 	}
 
-	nCol, err := buildColumnAndConstraint(cctx, tableDef, oCol, nColSpec, nTy)
+	nCol, err := buildColumnAndConstraint(cctx, tableDef, oCol, nColSpec, nTy, alterCtx != nil)
 	if err != nil {
 		return err
 	}
@@ -70,8 +71,10 @@ func updateNewColumnInTableDef(
 		return err
 	}
 
+	if alterCtx != nil && oCol.ColId != UnKnownColId && nCol.GeneratedCol != nil {
+		alterCtx.replacedGenerated[oCol.ColId] = true
+	}
 	return nil
-
 }
 
 // ModifyColumn Can change a column definition but not its name.
@@ -81,6 +84,7 @@ func ModifyColumn(
 	cctx CompilerContext,
 	alterPlan *plan.AlterTable,
 	spec *tree.AlterTableModifyColumnClause,
+	alterCtx *AlterTableContext,
 ) error {
 	tableDef := alterPlan.CopyTableDef
 	nColSpec := spec.NewColumn
@@ -107,7 +111,7 @@ func ModifyColumn(
 		}
 	}
 
-	err := updateNewColumnInTableDef(cctx, tableDef, oCol, nColSpec, nPos)
+	err := updateNewColumnInTableDef(cctx, tableDef, oCol, nColSpec, nPos, alterCtx)
 	if err != nil {
 		return err
 	}

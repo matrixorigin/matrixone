@@ -426,7 +426,10 @@ func TestIssue29208CopyPublication(t *testing.T) {
 					execSQLRequire(t, ctx, db1, fmt.Sprintf("kill query %d", connectionID))
 					err := <-done
 					finished = true
-					require.ErrorContains(t, err, "context canceled")
+					var interrupted *mysql.MySQLError
+					require.ErrorAs(t, err, &interrupted)
+					require.Equal(t, moerr.ER_QUERY_INTERRUPTED, interrupted.Number)
+					require.Equal(t, "70100", string(interrupted.SQLState[:]))
 					// A successful write proves rollback released the source locks.
 					execSQLRequire(t, ctx, db0, "update "+table+" set v=8 where id=1")
 					assertSourceKept()

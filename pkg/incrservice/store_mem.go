@@ -70,6 +70,7 @@ func (s *memStore) Create(
 			}
 		}
 		if !has {
+			col.epoch = 0
 			caches = append(caches, col)
 		}
 	}
@@ -129,9 +130,12 @@ func (s *memStore) GetColumns(
 	defer s.Unlock()
 	m := s.caches
 	if txnOp != nil {
-		m = s.uncommitted[string(txnOp.Txn().ID)]
+		if private := s.uncommitted[string(txnOp.Txn().ID)]; private[tableID] != nil {
+			m = private
+		}
 	}
-	return m[tableID], nil
+	// As in the SQL store, callers can adjust their snapshot independently.
+	return append([]AutoColumn(nil), m[tableID]...), nil
 }
 
 func (s *memStore) Allocate(
@@ -162,6 +166,11 @@ func (s *memStore) Allocate(
 		panic("missing incr column record")
 	}
 
+	// ForceSetOffset publishes the reset epoch and offset under this lock.
+	if view, ok := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch); ok && txnOp == nil &&
+		c.epoch != 0 && c.epoch != view.epoch {
+		return 0, 0, timestamp.Timestamp{}, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
 	curr := c.Offset
 	next := getNext(curr, count, int(c.Step))
 	c.Offset = next
@@ -198,6 +207,10 @@ func (s *memStore) UpdateMinValue(
 		panic("missing incr column record")
 	}
 
+	if view, ok := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch); ok && txnOp == nil &&
+		c.epoch != 0 && c.epoch != view.epoch {
+		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
 	if c.Offset < minValue {
 		c.Offset = minValue
 	}
@@ -263,6 +276,11 @@ func (s *memStore) ForceSetOffset(
 	for i := range cols {
 		if cols[i].ColName == colName {
 			cols[i].Offset = offset
+			if view, ok := ctx.Value(autoIncrementEpochKey{}).(autoIncrementEpoch); ok {
+				for j := range cols {
+					cols[j].epoch = view.epoch
+				}
+			}
 			return nil
 		}
 	}
