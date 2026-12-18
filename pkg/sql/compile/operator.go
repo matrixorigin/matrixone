@@ -406,6 +406,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 	case vm.Intersect:
 		t := sourceOp.(*intersect.Intersect)
 		op := intersect.NewArgument()
+		op.SharedProbe = t.SharedProbe
 		op.KeyExprs = t.KeyExprs
 		op.SetInfo(&info)
 		return op

@@ -37,6 +37,8 @@ type Intersect struct {
 	colexec.SetOperationAllocation
 	ctr      container
 	KeyExprs []*plan.Expr
+	// SharedProbe prevents one owner from cancelling a producer used by its peers.
+	SharedProbe bool
 
 	vm.OperatorBase
 }

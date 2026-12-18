@@ -322,6 +322,35 @@ func TestCompileParallelDistinctSetMergesWorkerResults(t *testing.T) {
 	}
 }
 
+func TestIntersectProbeOwnershipRoundTrip(t *testing.T) {
+	local := engine.Node{Id: "local", Addr: "local:6001", Mcpu: 1}
+	c := newCompileForShuffleJoinTest(t, engine.Nodes{local})
+	t.Cleanup(c.proc.Free)
+	leaf := func() *Scope { return newRemoteMergeInputForTest(c, local, 0) }
+	for _, shared := range []bool{false, true} {
+		node := newParallelDistinctSetTestNode(plan.Node_INTERSECT)
+		node.Stats.HashmapStats.Shuffle = shared
+		root := c.compileMinusAndIntersect(node, []*Scope{leaf(), leaf()}, []*Scope{leaf(), leaf()}, node.NodeType)[0]
+		t.Cleanup(func() { root.FreeOperator(c); root.release() })
+		data, err := encodeScope(root)
+		require.NoError(t, err)
+		remote, err := decodeScope(data, c.proc, true, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { remote.FreeOperator(c); remote.release() })
+		for _, s := range []*Scope{root, remote} {
+			if !shared {
+				require.False(t, s.RootOp.(*intersect.Intersect).SharedProbe)
+				continue
+			}
+			require.Len(t, s.PreScopes, 2)
+			for _, owner := range s.PreScopes {
+				arg := owner.RootOp.GetOperatorBase().GetChildren(0).(*intersect.Intersect)
+				require.True(t, arg.SharedProbe)
+			}
+		}
+	}
+}
+
 func TestCompileSingleScopeMultisetAvoidsConsolidation(t *testing.T) {
 	for _, execution := range []struct {
 		name   string
