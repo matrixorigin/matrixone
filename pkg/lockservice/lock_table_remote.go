@@ -198,11 +198,20 @@ func (l *remoteLockTable) lock(
 		req.Lock.Options.Mode = pb.LockMode_Exclusive
 		req.Lock.Options.WriterFair = false
 		if discovery != nil && submitted {
-			// The rejected method acquired nothing. Give the fallback its
-			// own discovery phase unless publication already pinned a restart.
+			// Rejection proves no grant. Recheck publication before permitting
+			// a second dispatch, in the same lock order as first admission.
+			s := opts.firstRemoteBind
+			s.bindChangeMu.RLock()
 			txn.Lock()
-			if _, pinned := txn.restartFences[makeRemoteBindKey(l.bind)]; !pinned && !txn.bindChanged {
-				txn.setBindPhaseLocked(l.bind, bindDiscovering)
+			if txnGeneration != txn.generation || !bytes.Equal(req.Lock.TxnID, txn.txnID) {
+				err = ErrTxnNotFound
+			} else {
+				err = s.prepareWriterFairFallbackLocked(txn, l.bind)
+			}
+			s.bindChangeMu.RUnlock()
+			if err != nil {
+				cb(pb.Result{}, err)
+				return
 			}
 			txn.Unlock()
 		}

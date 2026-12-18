@@ -1627,14 +1627,41 @@ func (s *service) finishUnsentRefreshLocked(txn *activeTxn, bind pb.LockTable, e
 	return err
 }
 
+// The caller holds bindChangeMu for reading and txn's mutex. A restart
+// published during the rejected RPC rules out fallback to the old owner.
+func (s *service) prepareWriterFairFallbackLocked(txn *activeTxn, bind pb.LockTable) error {
+	if txn.bindChanged {
+		return ErrLockTableBindChanged
+	}
+	next, pinned := txn.restartFences[makeRemoteBindKey(bind)]
+	if !pinned {
+		txn.setBindPhaseLocked(bind, bindDiscovering)
+		return nil
+	}
+	if !s.currentBindMatches(bind, next) || !txn.privateBindIntentLocked(bind) || !txn.matchesRestartLocked(bind, next) {
+		txn.markBindChangedLocked(s.logger)
+		return ErrLockTableBindChanged
+	}
+	s.releaseBindIntent(txn, bind)
+	return ErrLockRouteRefreshed
+}
+
+func (s *service) currentBindMatches(bind pb.LockTable, next remoteBindKey) bool {
+	current := s.tableGroups.get(bind.Group, bind.Table)
+	if current == nil {
+		return false
+	}
+	b := current.getBind()
+	return b.Valid && makeRemoteBindKey(b) == next
+}
+
 // A NewBind response rejects the request before admission. Only retire a
 // freshly published intent while it is still exclusive to that request.
 // The caller holds bindChangeMu for reading and txn's mutex.
 func (s *service) releaseRedirectedBind(txn *activeTxn, bind, successor pb.LockTable) {
 	// Check the refreshed route under the same publication barrier as admission.
-	current := s.tableGroups.get(bind.Group, bind.Table)
 	next := makeRemoteBindKey(successor)
-	if !successor.Valid || current == nil || makeRemoteBindKey(current.getBind()) != next {
+	if !successor.Valid || !s.currentBindMatches(bind, next) {
 		txn.markBindChangedLocked(s.logger)
 		return
 	}

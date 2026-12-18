@@ -3636,7 +3636,16 @@ func TestFirstLockAfterOwnerRestart(t *testing.T) {
 }
 
 func TestRedirectRetainsSharedOrUncertainIntent(t *testing.T) {
-	for _, scenario := range []string{"overlap", "grant", "unknown", "closing", "other table"} {
+	testRejectedBindIntent(t, false)
+}
+
+func TestWriterFairRejectionRetainsSharedOrUncertainIntent(t *testing.T) {
+	testRejectedBindIntent(t, true)
+}
+
+func testRejectedBindIntent(t *testing.T, writerFair bool) {
+	t.Helper()
+	for _, scenario := range []string{"overlap", "grant", "unknown", "closing", "other table", "stale dependency", "route replaced"} {
 		t.Run(scenario, func(t *testing.T) {
 			s := &service{}
 			bind := pb.LockTable{ServiceID: getServiceIdentifier("owner", 1699999999999999999), Table: 1, Version: 1, Valid: true}
@@ -3657,6 +3666,19 @@ func TestRedirectRetainsSharedOrUncertainIntent(t *testing.T) {
 			txn.setBindPhaseLocked(bind, bindAwaitingReply)
 			require.False(t, txn.fenceByBindChangedLocked(successor, s.logger))
 
+			settle := func() {
+				if writerFair {
+					err := s.prepareWriterFairFallbackLocked(txn, bind)
+					if scenario == "other table" {
+						require.Same(t, ErrLockRouteRefreshed, err)
+					} else {
+						require.Same(t, ErrLockTableBindChanged, err)
+						require.True(t, txn.bindChanged)
+					}
+					return
+				}
+				s.releaseRedirectedBind(txn, bind, successor)
+			}
 			h := txn.lockHolders[bind.Group]
 			switch scenario {
 			case "other table":
@@ -3664,12 +3686,20 @@ func TestRedirectRetainsSharedOrUncertainIntent(t *testing.T) {
 				other.Table++
 				other.ServiceID = "healthy-owner"
 				require.True(t, s.acquireRemoteTxnBindRef(txn, other, &lockAdmission{}))
-				s.releaseRedirectedBind(txn, bind, successor)
+				settle()
 				require.NotContains(t, h.tableBindIntents, bind.Table)
 				require.NotContains(t, s.mu.remoteBindRefs, makeRemoteBindKey(bind))
 				require.Equal(t, other, h.tableBindIntents[other.Table].LockTable)
 				require.Contains(t, s.mu.remoteBindRefs, makeRemoteBindKey(other))
 				return
+			case "stale dependency":
+				other := bind
+				other.Table++
+				require.True(t, s.acquireRemoteTxnBindRef(txn, other, &lockAdmission{}))
+			case "route replaced":
+				newer := successor
+				newer.Version++
+				s.tableGroups.set(bind.Group, bind.Table, &remoteLockTable{bind: newer})
 			case "overlap":
 				var next lockAdmission
 				require.True(t, s.acquireRemoteTxnBindRef(txn, bind, &next))
@@ -3681,8 +3711,10 @@ func TestRedirectRetainsSharedOrUncertainIntent(t *testing.T) {
 			case "closing":
 				txn.closing.Store(true)
 			}
-			require.False(t, s.releaseUnsentBind(txn, bind))
-			s.releaseRedirectedBind(txn, bind, successor)
+			if scenario != "route replaced" {
+				require.False(t, s.releaseUnsentBind(txn, bind))
+			}
+			settle()
 			require.Equal(t, bind, h.tableBindIntents[bind.Table].LockTable)
 			require.Contains(t, s.mu.remoteBindRefs, makeRemoteBindKey(bind))
 		})
@@ -3988,5 +4020,71 @@ func TestRemoteOwnerFenceStopsOriginAndPreservesUnlock(t *testing.T) {
 		_, err = owner.Lock(ctx, table, rows, []byte("fresh"), opts)
 		require.NoError(t, err)
 		require.NoError(t, owner.Unlock(ctx, []byte("fresh"), timestamp.Timestamp{}))
+	})
+}
+
+// Publish the restart after dispatch but before the caller can consume the
+// old owner's capability rejection.
+type restartOnWriterFairSend struct {
+	morpc.RPCClient
+	downgrade func()
+	publish   func()
+	methods   []pb.Method
+}
+
+func (c *restartOnWriterFairSend) Send(ctx context.Context, addr string, msg morpc.Message) (*morpc.Future, error) {
+	method := msg.(*pb.Request).Method
+	c.methods = append(c.methods, method)
+	if method == pb.Method_LockWriterFair {
+		c.downgrade()
+	}
+	f, err := c.RPCClient.Send(ctx, addr, msg)
+	if err == nil && method == pb.Method_LockWriterFair {
+		c.publish()
+	}
+	return f, err
+}
+
+func TestWriterFairRejectionDuringOwnerRestart(t *testing.T) {
+	runLockServiceTests(t, []string{"origin", "owner"}, func(alloc *lockTableAllocator, services []*service) {
+		s, owner := services[0], services[1]
+		rt := moruntime.ServiceRuntime(owner.cfg.ServiceID)
+		version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
+		require.True(t, ok)
+		rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion123)
+		defer rt.SetGlobalVariables(moruntime.MOProtocolVersion, version)
+		ts, uuid := parseServiceID(owner.serviceID)
+		old := alloc.Get(getServiceIdentifier(uuid, ts-1), 0, 1, 1, pb.Sharding_None)
+		remote := s.createLockTableByBind(old).(*remoteLockTable)
+		c := remote.client.(*client)
+		transport := &restartOnWriterFairSend{
+			RPCClient: c.client,
+			// Both services use the fixture's runtime. Downgrade only after
+			// the origin has passed its local capability check.
+			downgrade: func() { rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion98) },
+			publish: func() {
+				alloc.disableTableBinds(alloc.getServiceBinds(old.ServiceID))
+				s.handleBindChanged(alloc.Get(owner.serviceID, 0, 1, 1, pb.Sharding_None))
+			},
+		}
+		remote.client = &client{service: c.service, logger: c.logger, cluster: c.cluster, client: transport}
+		s.tableGroups.set(0, 1, remote)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		id := []byte("writer-fair-restart")
+		defer func() { assert.NoError(t, s.Unlock(ctx, id, timestamp.Timestamp{})) }()
+		opts := newTestRowSharedOptions()
+		opts.WriterFair = true
+		_, err := s.Lock(ctx, 1, newTestRows(1), id, opts)
+		require.Equal(t, []pb.Method{pb.Method_LockWriterFair}, transport.methods)
+		require.Same(t, ErrLockRouteRefreshed, err)
+		s.mu.RLock()
+		_, retained := s.mu.remoteBindRefs[makeRemoteBindKey(old)]
+		s.mu.RUnlock()
+		require.False(t, retained)
+		result, err := s.Lock(ctx, 1, newTestRows(1), id, opts)
+		require.NoError(t, err)
+		require.Equal(t, owner.serviceID, result.LockedOn.ServiceID)
+		require.True(t, owner.activeTxnHolder.hasActiveTxn(id))
 	})
 }
