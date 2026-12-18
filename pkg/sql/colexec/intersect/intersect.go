@@ -161,7 +161,7 @@ func (intersect *Intersect) buildHashTable(proc *process.Process, analyzer proce
 
 func (intersect *Intersect) probeHashTable(proc *process.Process, analyzer process.Analyzer, idx int, result *vm.CallResult) (bool, error) {
 	ctr := &intersect.ctr
-	if ctr.unmatchedCount == 0 {
+	if ctr.unmatchedCount == 0 && !intersect.SharedProbe {
 		return true, nil
 	}
 	child, err := vm.GetChild(intersect, idx)
@@ -183,8 +183,9 @@ func (intersect *Intersect) probeHashTable(proc *process.Process, analyzer proce
 			return true, nil
 		}
 
-		// empty batch
-		if input.Batch.IsEmpty() {
+		// A shared producer serves other owners. Drain to EOF without any
+		// further hashing, preserving yield, error and cancellation handling.
+		if ctr.unmatchedCount == 0 || input.Batch.IsEmpty() {
 			continue
 		}
 
@@ -257,6 +258,6 @@ func (intersect *Intersect) probeHashTable(proc *process.Process, analyzer proce
 
 		analyzer.Alloc(int64(ctr.buf.Size()))
 		result.Batch = ctr.buf
-		return ctr.unmatchedCount == 0, nil
+		return ctr.unmatchedCount == 0 && !intersect.SharedProbe, nil
 	}
 }
