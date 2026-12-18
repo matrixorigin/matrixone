@@ -28,13 +28,13 @@ import (
 var Handler *versionHandle
 
 func init() {
-	// The release is at offset 5. Offset 9 also reconciles generated decimal values.
+	// The release is at offset 5. Offset 10 adds the branch restore origin catalog.
 	Handler = &versionHandle{metadata: versions.Version{
 		Version:           "4.0.6",
 		MinUpgradeVersion: "4.0.5",
 		UpgradeCluster:    versions.Yes,
 		UpgradeTenant:     versions.Yes,
-		VersionOffset:     9,
+		VersionOffset:     10,
 	}}
 }
 

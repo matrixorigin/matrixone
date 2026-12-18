@@ -88,6 +88,31 @@ type collectRange struct {
 	startBoundaryRel []engine.Relation
 }
 
+type branchCollectPath struct {
+	ids         []uint64
+	times       []types.TS
+	lineageOnly []bool
+	startAtFork bool
+}
+
+func (p branchCollectPath) from(i int) branchCollectPath {
+	p.ids, p.times, p.lineageOnly = p.ids[i:], p.times[i:], p.lineageOnly[i:]
+	return p
+}
+
+// A restored endpoint can retain a schema lineage edge even when the
+// pre-restore data on that edge cannot be used for conflict detection.
+type restoredPickCollection struct {
+	source, destination branchCollectPath
+	applySourceDelta    bool
+}
+
+type pickSourceBefore struct {
+	relation engine.Relation
+	at, end  types.TS
+	path     branchCollectPath
+}
+
 func (r collectRange) startBoundary(i int) engine.Relation {
 	if i < 0 || i >= len(r.startBoundaryRel) {
 		return nil
@@ -139,7 +164,9 @@ func (r collectRange) startBoundary(i int) engine.Relation {
 //	pathFromLCAToTar  = [t0, t1, t4, t9]
 //	pathFromLCAToBase = [t0, t2, t6, t13]
 type branchMetaInfo struct {
-	lcaTableId uint64
+	tarPathStartsAtFork bool
+	lcaTableId          uint64
+	restoredPick        *restoredPickCollection
 
 	pathFromLCAToTar   []uint64
 	pathFromLCAToTarTS []types.TS
@@ -150,6 +177,10 @@ type branchMetaInfo struct {
 	pathFromLCAToBase            []uint64
 	pathFromLCAToBaseTS          []types.TS
 	pathFromLCAToBaseLineageOnly []bool
+}
+
+func (m *branchMetaInfo) hasSharedCollectionHistory() bool {
+	return m.hasLCA() && m.restoredPick == nil
 }
 
 // hasLCA reports whether tar and base share a common ancestor in the
@@ -256,6 +287,7 @@ type tableStuff struct {
 	// that proves the same physical table existed before collection begins.
 	lcaStart          types.TS
 	lcaHasZeroHistory bool
+	pickSourceBefore  pickSourceBefore
 
 	def struct {
 		colNames      []string     // all columns
