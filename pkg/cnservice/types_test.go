@@ -224,3 +224,84 @@ func TestValidatePythonUdfClientContract(t *testing.T) {
 	valid.PythonUdfClient.ServerAddress = "127.0.0.1:50051"
 	require.NoError(t, valid.Validate())
 }
+
+func TestXCallRemoteEndpointsMapOntoThePythonClient(t *testing.T) {
+	service := "xcall-remote-config-" + t.Name()
+	rt := moruntime.NewRuntime(metadata.ServiceType_CN, service, nil)
+	moruntime.SetupServiceBasedRuntime(service, rt)
+	parse := func(t *testing.T, input string) Config {
+		var cfg Config
+		metadata, err := toml.Decode(input, &cfg)
+		require.NoError(t, err)
+		require.Empty(t, metadata.Undecoded())
+		cfg.UUID = service
+		return cfg
+	}
+	const gates = `
+[python-udf-client]
+enabled = true
+allow-unisolated = true
+`
+
+	cfg := parse(t, gates+`
+[[xcall-remote.endpoints]]
+language = "python"
+address = "127.0.0.1:50051"
+`)
+	require.NoError(t, cfg.Validate())
+	require.Equal(t, "127.0.0.1:50051", cfg.PythonUdfClient.ServerAddress, "the endpoint is the Python address")
+
+	cfg = parse(t, gates+`server-address = "127.0.0.1:50051"
+[[xcall-remote.endpoints]]
+language = "python"
+address = "127.0.0.1:50051"
+`)
+	require.NoError(t, cfg.Validate(), "both sections may set the address when they agree")
+
+	for _, tc := range []struct {
+		name, input, want string
+	}{
+		{"disagreeing addresses", gates + `server-address = "127.0.0.1:50052"
+[[xcall-remote.endpoints]]
+language = "python"
+address = "127.0.0.1:50051"
+`, "disagree"},
+		{"language no runtime serves", `
+[[xcall-remote.endpoints]]
+language = "java"
+address = "127.0.0.1:50051"
+`, `language "java": no remote runtime serves it`},
+		{"two endpoints of a language", `
+[[xcall-remote.endpoints]]
+language = "python"
+address = "127.0.0.1:50051"
+[[xcall-remote.endpoints]]
+language = "python"
+address = "127.0.0.1:50051"
+`, "two endpoints"},
+		{"endpoint without an address", `
+[[xcall-remote.endpoints]]
+language = "python"
+`, "needs a language and an address"},
+		{"the gates stay explicit", `
+[[xcall-remote.endpoints]]
+language = "python"
+address = "127.0.0.1:50051"
+[python-udf-client]
+enabled = true
+`, "allow-unisolated"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := parse(t, tc.input)
+			require.ErrorContains(t, cfg.Validate(), tc.want)
+		})
+	}
+
+	disabled := parse(t, `
+[[xcall-remote.endpoints]]
+language = "python"
+address = "127.0.0.1:50051"
+`)
+	require.NoError(t, disabled.Validate(), "an endpoint does not enable the Python runtime")
+	require.False(t, disabled.PythonUdfClient.Enabled)
+}

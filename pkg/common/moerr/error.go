@@ -1962,6 +1962,10 @@ func NewPartitionNoTemporary(ctx context.Context) *Error {
 	return newError(ctx, ErrPartitionNoTemporary)
 }
 
+func NewPartitionFunctionIsNotAllowed(ctx context.Context) *Error {
+	return newError(ctx, ErrPartitionFunctionIsNotAllowed)
+}
+
 func NewErrForeignKeyOnPartitioned(ctx context.Context) *Error {
 	return newError(ctx, ErrForeignKeyOnPartitioned)
 }
