@@ -275,6 +275,20 @@ func (s *Fulltext2Search) BuildTS() int64 {
 	return s.buildTS
 }
 
+// InvalidateOnStorageChange opts live Fulltext2 searches into immediate
+// invalidation when this CN applies CDC rows to the storage table.
+func (*Fulltext2Search) InvalidateOnStorageChange() {}
+
+// SnapshotStaleCheck captures the loaded generation without retaining the
+// search object or its native resources during the background metadata query.
+func (s *Fulltext2Search) SnapshotStaleCheck() func() (bool, error) {
+	generation := &Fulltext2Search{
+		genValid: s.genValid, cnUUID: s.cnUUID, accountID: s.accountID,
+		cfg: s.cfg, loadedTs: s.loadedTs, loadedTail: s.loadedTail,
+	}
+	return generation.IsStale
+}
+
 // IsStale reports whether the underlying index has changed since this entry was loaded, by
 // comparing the load-time generation to the current one (a REBUILD/MERGE bumps the metadata
 // timestamp; a CDC append bumps the tag=1 tail chunk_id). Run on the cache housekeeping

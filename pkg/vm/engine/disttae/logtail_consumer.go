@@ -43,6 +43,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
@@ -3206,7 +3207,22 @@ func updatePartitionOfPush(
 
 	doneMutate()
 
+	if !isSub && catalog.IsSecondaryIndexTable(tl.Table.GetTbName()) && hasIndexRowChanges(tl) {
+		veccache.Cache.InvalidateOnLogtail(tl.Table.GetTbName())
+	}
 	return nil
+}
+
+// Object-list changes alone can be compaction of unchanged rows. Leave
+// object-only writes to the regular generation check.
+func hasIndexRowChanges(tl *logtail.TableLogtail) bool {
+	for _, entry := range tl.Commands {
+		if (entry.EntryType == api.Entry_Insert || entry.EntryType == api.Entry_Delete) &&
+			entry.Bat.Len() > 0 && !logtailreplay.IsMetaEntry(entry.TableName) {
+			return true
+		}
+	}
+	return false
 }
 
 func consumeLogTail(
