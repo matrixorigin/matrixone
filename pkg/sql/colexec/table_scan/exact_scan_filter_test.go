@@ -128,4 +128,22 @@ func TestCompileExactScanFilterAdmission(t *testing.T) {
 	require.Nil(t, scan.ctr.readerFilter)
 	require.NoError(t, scan.Prepare(proc))
 	require.NotNil(t, scan.ctr.readerFilter.Exact)
+
+	// A deferred wide payload keeps the deferred schedule and no exact
+	// program; a narrow string column is read with the filter column.
+	payloadScan := func(payload pb.Type) *TableScan {
+		s := &TableScan{Attrs: []string{"v", "payload"}, Types: []pb.Type{columns[0], payload}, FilterExprs: []*pb.Expr{expr}}
+		t.Cleanup(func() { s.Free(proc, false, nil) })
+		require.NoError(t, s.Prepare(proc))
+		return s
+	}
+	wide := payloadScan(pb.Type{Id: int32(types.T_text)})
+	require.Equal(t, []int{1}, wide.ctr.lateColumns)
+	require.Equal(t, []int{0}, wide.ctr.earlyColumns)
+	require.NotNil(t, wide.ctr.readerFilter)
+	require.Nil(t, wide.ctr.readerFilter.Exact, "a deferred TEXT payload must not take the exact loader")
+	narrow := payloadScan(pb.Type{Id: int32(types.T_varchar), Width: 10})
+	require.Empty(t, narrow.ctr.lateColumns)
+	require.Equal(t, []int{0, 1}, narrow.ctr.earlyColumns)
+	require.NotNil(t, narrow.ctr.readerFilter.Exact)
 }

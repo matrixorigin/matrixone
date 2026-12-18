@@ -271,7 +271,11 @@ func (tableScan *TableScan) prepareReaderFilter(proc *process.Process) {
 	tableScan.ctr.membershipPrepared, tableScan.ctr.membershipApplied = false, false
 	tableScan.closeExactScan()
 	var program *objectio.ExactScanFilter
-	if len(tableScan.RuntimeFilterExprs) == 0 && !tableScan.ctr.padCharToFullLength {
+	// The exact loader reads every column before it filters; a scan that
+	// defers wide columns (TEXT, BLOB, JSON, wide VARCHAR) keeps its deferred
+	// schedule, which reads them only for blocks with surviving rows.
+	if len(tableScan.RuntimeFilterExprs) == 0 && !tableScan.ctr.padCharToFullLength &&
+		len(tableScan.ctr.lateColumns) == 0 {
 		program = compileExactScanFilter(tableScan.FilterExprs, tableScan.Types)
 	}
 	if program != nil && len(tableScan.ctr.earlyColumns) == 0 {
