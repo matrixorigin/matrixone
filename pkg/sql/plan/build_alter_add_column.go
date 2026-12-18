@@ -203,8 +203,11 @@ func buildAddColumnAndConstraint(ctx CompilerContext, alterPlan *plan.AlterTable
 			}
 			newCol.OnUpdate = onUpdateExpr
 		case *tree.AttributeGeneratedAlways:
-			// COPY binds the expression after all column changes.
-			newCol.GeneratedCol = &plan.GeneratedCol{IsStored: attribute.Stored}
+			generatedCol, err := prepareGeneratedColumn(ctx.GetContext(), specNewColumn, attribute)
+			if err != nil {
+				return nil, err
+			}
+			newCol.GeneratedCol = generatedCol
 			//default:
 			//	return nil, moerr.NewNotSupported(ctx.GetContext(), "unsupport column definition %v", attribute)
 		}
@@ -422,6 +425,7 @@ func DropColumn(
 	}
 
 	delete(alterCtx.alterColMap, colName)
+	alterCtx.forgetPendingGenerated(colName)
 	delete(alterCtx.changColDefMap, column.ColId)
 	return nil
 }

@@ -325,6 +325,9 @@ func DeduceNotNullable(overloadID int64, args []*plan.Expr) bool {
 		// A zero divisor produces NULL even when both operands are NOT NULL.
 		// STRICT describes NULL-input propagation, not a non-NULL output proof.
 		return false
+	case CONVERT_TZ:
+		// Invalid offsets and zero datetimes produce NULL for non-NULL inputs.
+		return false
 	case CASE:
 		if caseHasTemporalPromotion(args) {
 			return false

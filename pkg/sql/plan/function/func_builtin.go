@@ -88,7 +88,7 @@ func builtInCurrentTimestamp(ivecs []*vector.Vector, result vector.FunctionResul
 			return moerr.NewErrTooBigPrecision(proc.Ctx, int64(scale), "now", 6)
 		}
 	}
-	rs.TempSetType(types.New(types.T_timestamp, 0, scale))
+	rs.TempSetType(types.New(types.T_timestamp, scale, scale))
 
 	resultValue := types.UnixNanoToTimestamp(proc.GetUnixTime()).TruncateToScaleWithoutRounding(scale)
 	for i := uint64(0); i < uint64(length); i++ {

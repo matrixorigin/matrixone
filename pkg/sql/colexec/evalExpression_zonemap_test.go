@@ -222,9 +222,51 @@ func TestEvaluateFilterByZoneMapTimestampDifferentScales(t *testing.T) {
 					Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: value}}},
 				}
 			}
-			bound, err := plan2.BindFuncExprImplByPlanExpr(t.Context(), "str_to_date", []*plan.Expr{
-				stringLiteral(tc.value), stringLiteral("%Y-%m-%d %H:%i:%s.%f"),
-			})
+			zone := stringLiteral("+00:00")
+			bound, err := plan2.BindFuncExprImplByPlanExpr(t.Context(), "convert_tz", []*plan.Expr{stringLiteral(tc.value), zone, zone})
+			require.NoError(t, err)
+			expr, err := plan2.BindFuncExprImplByPlanExpr(t.Context(), tc.op, []*plan.Expr{column, bound})
+			require.NoError(t, err)
+			require.Same(t, column, expr.GetF().Args[0])
+			require.Equal(t, int32(6), expr.GetF().Args[1].Typ.Scale)
+			zms, vecs := makeZoneMapEvalScratch(expr)
+			defer freeZoneMapEvalVectors(proc, vecs)
+			require.Equal(t, tc.keep, colexec.EvaluateFilterByZoneMap(proc.Ctx, proc, expr, meta, map[int]int{0: 0}, zms, vecs))
+		})
+	}
+}
+
+func TestEvaluateFilterByZoneMapTimestampDifferentScalesWithStrToDate(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.GetSessionInfo().TimeZone = time.UTC
+	column := plan2.GetColExpr(plan.Type{Id: int32(types.T_timestamp)}, 0, 0)
+	whole, err := types.ParseTimestamp(time.UTC, "2024-01-02 03:04:05", 0)
+	require.NoError(t, err)
+	zm := index.NewZM(types.T_timestamp, 0)
+	encoded := int64(whole)
+	index.UpdateZM(zm, types.EncodeInt64(&encoded))
+	meta := objectio.BuildMetaData(1, 1).GetBlockMeta(0)
+	meta.MustGetColumn(0).SetZoneMap(zm)
+
+	for _, tc := range []struct {
+		name  string
+		value string
+		op    string
+		keep  bool
+	}{
+		{"fractional equality prunes", "2024-01-02 03:04:05.123456", "=", false},
+		{"equal instant remains", "2024-01-02 03:04:05.000000", "=", true},
+		{"fractional upper bound remains", "2024-01-02 03:04:05.123456", "<", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stringLiteral := func(value string) *plan.Expr {
+				return &plan.Expr{
+					Typ:  plan.Type{Id: int32(types.T_varchar), Width: int32(len(value))},
+					Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: value}}},
+				}
+			}
+			bound, err := plan2.BindFuncExprImplByPlanExpr(t.Context(), "str_to_date", []*plan.Expr{stringLiteral(tc.value), stringLiteral("%Y-%m-%d %H:%i:%s.%f")})
 			require.NoError(t, err)
 			expr, err := plan2.BindFuncExprImplByPlanExpr(t.Context(), tc.op, []*plan.Expr{column, bound})
 			require.NoError(t, err)
