@@ -208,6 +208,7 @@ def run_scenario(scenario, report_dir, profile, timeout):
     case_dir.mkdir(parents=True, exist_ok=True)
 
     engine_reports = []
+    comparable = []
     status = "success"
     failure_category = ""
     sample_mismatch = []
@@ -254,12 +255,14 @@ def run_scenario(scenario, report_dir, profile, timeout):
             "expected_error": bool(expected_error),
             "rows": rows,
         })
+        # Setup-only engines produce artifacts, not a query result to compare.
+        if sql and not expected_error:
+            comparable.append(engine_reports[-1])
 
-    if status == "success" and len(engine_reports) > 1:
-        comparable = [report for report in engine_reports if not report.get("expected_error")]
-        baseline = comparable[0] if comparable else None
+    if status == "success" and len(comparable) > 1:
+        baseline = comparable[0]
         for other in comparable[1:]:
-            if baseline and other["checksum"] != baseline["checksum"]:
+            if other["checksum"] != baseline["checksum"]:
                 status = "failed"
                 failure_category = "data_mismatch"
                 sample_mismatch.append(f"{baseline['engine']} checksum {baseline['checksum']} != {other['engine']} checksum {other['checksum']}")

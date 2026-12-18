@@ -602,6 +602,11 @@ selftest_external_runner() {
     "comparison_mode": "ordered",
     "engines": [
       {
+        "name": "setup",
+        "command_template": "printf 'setup complete\\n' # {sql}",
+        "actions": ["prepare fixture"]
+      },
+      {
         "name": "mo",
         "command_template": "printf 'warning: noisy line\\n1 ksa\\ns3://bucket/raw-token/path\\n' # {sql}",
         "sql": "select 1"
