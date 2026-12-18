@@ -1602,6 +1602,11 @@ func (builder *QueryBuilder) rewriteEffectlessAggToProjectImpl(
 		}
 	}
 
+	replaceEffectlessAggWithProject(node, projectList)
+	rewritten[nodeID] = struct{}{}
+}
+
+func replaceEffectlessAggWithProject(node *plan.Node, projectList []*plan.Expr) {
 	node.NodeType = plan.Node_PROJECT
 	node.BindingTags = node.BindingTags[:1]
 	node.ProjectList = projectList
@@ -1611,7 +1616,6 @@ func (builder *QueryBuilder) rewriteEffectlessAggToProjectImpl(
 	node.GroupingFlag = nil
 	node.GroupByHashKey = nil
 	node.SpillMem = 0
-	rewritten[nodeID] = struct{}{}
 }
 
 // A ROLLUP detail group proven unique below has exactly one input row. Its

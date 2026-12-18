@@ -4693,9 +4693,6 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		}
 		builder.collapseBoundedDerivedCount(rootID, i)
 		builder.removeUnobservedCountSorts(rootID)
-		if err = builder.distributeTextDomainInQuery(); err != nil {
-			return nil, err
-		}
 		// Safe derived aliases now expose the existing singleton proof shape.
 		if err = builder.rewriteNumericDomainFilters(rootID, plan.Node_JOIN); err != nil {
 			return nil, err
@@ -4746,6 +4743,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		if err = builder.checkPlanningCanceled(); err != nil {
 			return nil, err
 		}
+		builder.foldContradictedScanFilters(rootID)
 		colMap := make(map[[2]int32]int)
 		colGroup := make([]int, 0)
 		builder.removeRedundantJoinCond(rootID, colMap, colGroup)
@@ -4957,6 +4955,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 	markThresholdMembershipGroups(builder.qry, thresholdCatalog)
 	if err := builder.validateZeroScalarLiveNodes(); err != nil {
 		return nil, err
+	}
+	if builder.binarySelectors {
+		bindProjectedTextRows(builder.qry)
 	}
 	builder.appendValidationPrivilegeCarriers()
 	// Empty BlockFilterList can mean either a stats choice or an explicit
@@ -18742,6 +18743,9 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 	} else {
 		// Subquery
 		subCtx := builder.ctxByNode[nodeID]
+		if err := builder.preserveMaterializedStringOutputs(node, subCtx); err != nil {
+			return err
+		}
 		tag := subCtx.rootTag()
 		headings := subCtx.headings
 		projects := subCtx.projects
