@@ -123,6 +123,28 @@ async def test_failed_first_preserves_original_page(make_query, kind, terminal):
     assert [row.id for row in await resolve(query.all())] == [20, 30, 40]
 
 
+@pytest.mark.parametrize(
+    "columns, expected",
+    [
+        (("category",), "b"),
+        (("category", "id"), "b"),
+        (("id + 1 AS value", "id AS value"), 31),
+        (("NULL AS category", "id"), None),
+    ],
+)
+def test_legacy_scalar_uses_first_projection(make_query, columns, expected):
+    query = make_query("legacy").select(*columns).filter("id > ?", 10).order_by("id").limit(2).offset(1)
+    original = query._build_select_sql()
+    assert query.scalar() == expected
+    assert query._build_select_sql() == original
+
+
+def test_legacy_scalar_handles_aggregate_and_empty_result(make_query):
+    query = make_query("legacy").filter("id > ?", 40)
+    assert query.select("category").scalar() is None
+    assert query.select("COUNT(*)").scalar() == 0
+
+
 @pytest.mark.asyncio
 async def test_async_database_prefix_restored_after_build_failure(make_query):
     class InvalidProjection:
