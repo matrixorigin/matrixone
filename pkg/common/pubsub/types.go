@@ -16,6 +16,9 @@ package pubsub
 
 import (
 	"strings"
+
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 )
 
 const (
@@ -59,6 +62,23 @@ type PubInfo struct {
 	Owner          uint32
 	Creator        uint32
 	Comment        string
+	ScopeKind      uint8
+	// ScopePersisted is false for catalog schemas that precede scope_kind.
+	ScopePersisted  bool
+	QueryDefinition string
+	// Invalid scope remains addressable for revoke and DROP.
+	InvalidScope bool
+}
+
+func (pubInfo *PubInfo) IsQuery() bool {
+	return pubInfo.ScopeKind == PublicationScopeQuery
+}
+
+func (pubInfo *PubInfo) DisplayTables() string {
+	if pubInfo.IsQuery() && !pubInfo.InvalidScope {
+		return pubInfo.PubName
+	}
+	return pubInfo.TablesStr
 }
 
 func (pubInfo *PubInfo) GetSubAccountNames() (names []string) {
@@ -79,6 +99,17 @@ func (pubInfo *PubInfo) InSubAccounts(accountName string) bool {
 }
 
 func (pubInfo *PubInfo) GetCreateSql() string {
+	if pubInfo.InvalidScope {
+		return ""
+	}
+	if pubInfo.IsQuery() {
+		definition, err := DecodeQueryPublication(pubInfo.QueryDefinition)
+		if err != nil {
+			return ""
+		}
+		return pubInfo.QueryCreateSQL(definition)
+	}
+
 	sql := "CREATE PUBLICATION " + pubInfo.PubName + " DATABASE " + pubInfo.DbName
 	if pubInfo.TablesStr != TableAll {
 		sql += " TABLE " + pubInfo.TablesStr
@@ -86,6 +117,29 @@ func (pubInfo *PubInfo) GetCreateSql() string {
 	sql += " ACCOUNT " + pubInfo.SubAccountsStr
 	if len(pubInfo.Comment) > 0 {
 		sql += " COMMENT '" + pubInfo.Comment + "'"
+	}
+	return sql
+}
+
+// QueryCreateSQL renders a query publication using its validated definition.
+func (pubInfo *PubInfo) QueryCreateSQL(definition *QueryPublicationDefinition) string {
+	sql := "CREATE PUBLICATION " + sqlquote.Ident(pubInfo.PubName) + " DATABASE " + sqlquote.Ident(pubInfo.DbName) +
+		" QUERY (" + definition.SQL + ")"
+	accounts := pubInfo.GetSubAccountNames()
+	switch {
+	case strings.EqualFold(pubInfo.SubAccountsStr, AccountAll):
+		sql += " ACCOUNT ALL"
+	case len(accounts) == 0:
+		sql += " ACCOUNT ()"
+	default:
+		for i := range accounts {
+			accounts[i] = sqlquote.Ident(accounts[i])
+		}
+		sql += " ACCOUNT " + strings.Join(accounts, ",")
+	}
+	if len(pubInfo.Comment) > 0 {
+		mode := mysql.ParseSQLModeFlags(definition.SQLMode)
+		sql += " COMMENT " + sqlquote.StringWithMode(pubInfo.Comment, mode.Has(mysql.SQLModeNoBackslashEscapes))
 	}
 	return sql
 }

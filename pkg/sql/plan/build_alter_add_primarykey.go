@@ -100,9 +100,11 @@ func DropPrimaryKey(ctx CompilerContext, alterPlan *plan.AlterTable, alterCtx *A
 			}
 		}
 	} else {
-		tableDef.Cols = RemoveIf[*ColDef](tableDef.Cols, func(coldef *ColDef) bool {
-			return coldef.Hidden && pkey.PkeyColName == coldef.Name
-		})
+		if col := FindColumn(tableDef.Cols, pkey.PkeyColName); col != nil && col.Hidden {
+			if err := handleDropColumnPosition(ctx.GetContext(), tableDef, col); err != nil {
+				return err
+			}
+		}
 	}
 	tableDef.Pkey = nil
 	return nil

@@ -38,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
@@ -87,6 +88,37 @@ func newTxnTableForTest() *txnTable {
 	return table
 }
 
+func TestPhysicalCopyColumnOrigins(t *testing.T) {
+	columns := []catalog.Column{
+		{Name: "new", Seqnum: 0},
+		{Name: "last", Seqnum: 3},
+		{Name: "FIRST", Seqnum: 1},
+		{Name: "hidden", Seqnum: 2, IsHidden: 1},
+	}
+	origins := map[string]api.CopyColumnIdentity{
+		"first":  {PhysicalID: 10, Sequence: 3, BirthAfter: 99},
+		"last":   {PhysicalID: 10, Sequence: 4, UnknownAncestor: true, TruncateOrigin: api.TruncateColumnIdentity{PhysicalID: 5, SchemaVersion: 2, Name: "original"}},
+		"hidden": {PhysicalID: 10, Sequence: 5},
+	}
+	ctx := api.WithCopyColumnOrigins(t.Context(), "db", "copy", 10, 123, origins)
+	for _, tc := range []struct {
+		database, table string
+		logicalID       uint64
+	}{{"other", "copy", 10}, {"db", "index", 10}, {"db", "copy", 9}} {
+		proof, ts := api.CopyColumnOriginsForTable(ctx, tc.database, tc.table, tc.logicalID)
+		require.Nil(t, proof)
+		require.Zero(t, ts)
+	}
+	require.Nil(t, physicalCopyColumnOrigins(20, columns, nil, 123))
+	require.Equal(t, &api.CopyColumnOrigins{PhysicalId: 20, BirthAfter: 123}, physicalCopyColumnOrigins(20, columns, map[string]api.CopyColumnIdentity{}, 123))
+	proof, ts := api.CopyColumnOriginsForTable(ctx, "db", "copy", 10)
+	require.Equal(t, &api.CopyColumnOrigins{PhysicalId: 20, BirthAfter: 123, Columns: []*api.CopyColumnOrigin{
+		{Sequence: 1, OriginalPhysicalId: 10, OriginalSequence: 3, OriginalBirthAfter: 99},
+		{Sequence: 3, OriginalPhysicalId: 10, OriginalSequence: 4, UnknownAncestor: true,
+			TruncateOriginTableId: 5, TruncateOriginSchemaVersion: 2, TruncateOriginColumn: "original"},
+	}}, physicalCopyColumnOrigins(20, columns, proof, ts))
+}
+
 func TestTxnTableGetTableDefKeepsTemporarySessionStateContextual(t *testing.T) {
 	table := &txnTable{
 		db:      &txnDatabase{},
@@ -117,6 +149,15 @@ func TestTableIdentityForLegacyCatalogRow(t *testing.T) {
 	id := tbl.GetTableIdentity()
 	require.Equal(t, uint64(42), id.LogicalID)
 	require.Equal(t, uint32(7), id.OwnerRoleID)
+	require.Zero(t, id.RestoreSourceLogicalID)
+
+	// ALTER COPY and TRUNCATE inherit this identity into the new physical
+	// table. The retained original ID differs from the allocated logical ID.
+	tbl.logicalId = 35
+	tbl.extraInfo = &api.SchemaExtra{RestoreSourceLogicalId: 18}
+	id = tbl.GetTableIdentity()
+	require.Equal(t, uint64(35), id.LogicalID)
+	require.Equal(t, uint64(18), id.RestoreSourceLogicalID)
 }
 
 func TestRenameAsReplacementRejectsUnrelatedSource(t *testing.T) {
@@ -632,6 +673,54 @@ func TestPrimaryKeysMayBeModifiedHonorsPendingTableApply(t *testing.T) {
 				require.False(t, snapshot.Qualifies(0, time.Second))
 			}
 		})
+	}
+}
+
+func TestRelationCreatedInCurrentTxn(t *testing.T) {
+	ctx := t.Context()
+	op, closeOp := client.NewTestTxnOperator(ctx)
+	t.Cleanup(closeOp)
+	ws := &Transaction{tableOps: newTableOps()}
+	op.AddWorkspace(ws)
+	db := &txnDatabase{op: op}
+	primary := &txnTable{db: db, tableId: 42}
+	committed := &txnTable{db: db, tableId: 43}
+	combined := &combinedTxnTable{primary: primary}
+	direct := &txnTableDelegate{origin: primary}
+	delegate := &txnTableDelegate{origin: committed}
+	delegate.combined.is = true
+	delegate.combined.tbl = combined
+
+	for _, rel := range []engine.RelationCreatedInCurrentTxn{primary, combined, direct, delegate, committed} {
+		created, err := rel.CreatedInCurrentTxn(ctx)
+		require.NoError(t, err)
+		require.False(t, created, "%T", rel)
+	}
+	ws.tableOps.addCreatedInTxn(primary.tableId, 0)
+	for _, rel := range []engine.RelationCreatedInCurrentTxn{primary, combined, direct, delegate} {
+		created, err := rel.CreatedInCurrentTxn(ctx)
+		require.NoError(t, err)
+		require.True(t, created, "%T", rel)
+	}
+	created, err := committed.CreatedInCurrentTxn(ctx)
+	require.NoError(t, err)
+	require.False(t, created)
+}
+
+func TestRelationCreatedInCurrentTxnNilHandles(t *testing.T) {
+	missingCombined := &txnTableDelegate{}
+	missingCombined.combined.is = true
+	for _, rel := range []engine.RelationCreatedInCurrentTxn{
+		(*txnTable)(nil),
+		(*combinedTxnTable)(nil),
+		(*txnTableDelegate)(nil),
+		&combinedTxnTable{},
+		&txnTableDelegate{},
+		missingCombined,
+	} {
+		created, err := rel.CreatedInCurrentTxn(t.Context())
+		require.NoError(t, err)
+		require.False(t, created, "%T", rel)
 	}
 }
 

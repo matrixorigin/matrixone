@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -110,7 +111,15 @@ func dataBranchGeneratedColumnsLogicallyEqual(
 		}
 		return sqlcompat.ToLower(col.Name), true
 	})
-	return leftOK && rightOK && proto.Equal(leftExpr, rightExpr)
+	if !leftOK || !rightOK {
+		return false
+	}
+	if proto.Equal(leftExpr, rightExpr) {
+		return true
+	}
+	canonicalizeDataBranchLiteralMembership(leftExpr)
+	canonicalizeDataBranchLiteralMembership(rightExpr)
+	return proto.Equal(leftExpr, rightExpr)
 }
 
 func dataBranchGeneratedExprColumn(tblDef *plan.TableDef, pos int32) *plan.ColDef {
@@ -193,6 +202,168 @@ func canonicalizeDataBranchGeneratedExpr(
 		return false
 	}
 	return true
+}
+
+// A decimal IN of literals may be stored as one typed list plus comparisons,
+// or as a different partition of the same comparisons. Compare the typed
+// predicates as a multiset only for these generated-column definitions.
+func canonicalizeDataBranchLiteralMembership(expr *plan.Expr) {
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil {
+		return
+	}
+	id, _ := function.DecodeOverloadID(fn.Func.Obj)
+	switch id {
+	case function.OR, function.IN:
+		if canonicalizeDataBranchMembershipTerms(expr, function.OR, function.IN, function.EQUAL, "=") {
+			return
+		}
+	case function.AND, function.NOT_IN:
+		if canonicalizeDataBranchMembershipTerms(expr, function.AND, function.NOT_IN, function.NOT_EQUAL, "<>") {
+			return
+		}
+	}
+	for _, arg := range fn.Args {
+		canonicalizeDataBranchLiteralMembership(arg)
+	}
+}
+
+func canonicalizeDataBranchMembershipTerms(expr *plan.Expr, connective, membership, comparison int32, op string) bool {
+	type term struct {
+		expr *plan.Expr
+		key  []byte
+	}
+	var terms []term
+	var operand *plan.Expr
+	add := func(left, right, predicate *plan.Expr) bool {
+		source := dataBranchMembershipOperand(left)
+		if source == nil || !dataBranchMembershipLiteral(right) {
+			return false
+		}
+		if operand == nil {
+			operand = source
+		} else if !proto.Equal(operand, source) {
+			return false
+		}
+		if predicate == nil {
+			var err error
+			predicate, err = plan2.BindFuncExprImplByPlanExpr(context.Background(), op,
+				[]*plan.Expr{plan2.DeepCopyExpr(left), plan2.DeepCopyExpr(right)})
+			if err != nil {
+				return false
+			}
+		}
+		fn := *predicate.GetF()
+		ref := *fn.Func
+		ref.ObjName = op
+		fn.Func = &ref
+		typed := &plan.Expr{Typ: predicate.Typ, Expr: &plan.Expr_F{F: &fn}}
+		key, err := typed.Marshal()
+		if err != nil {
+			return false
+		}
+		terms = append(terms, term{expr: typed, key: key})
+		return true
+	}
+	var collect func(*plan.Expr) bool
+	collect = func(part *plan.Expr) bool {
+		fn := part.GetF()
+		if fn == nil || fn.Func == nil || len(fn.Args) != 2 {
+			return false
+		}
+		id, _ := function.DecodeOverloadID(fn.Func.Obj)
+		switch id {
+		case connective:
+			return collect(fn.Args[0]) && collect(fn.Args[1])
+		case comparison:
+			return add(fn.Args[0], fn.Args[1], part)
+		case membership:
+			list := fn.Args[1].GetList()
+			if list == nil || len(list.List) == 0 {
+				return false
+			}
+			for _, item := range list.List {
+				if !add(fn.Args[0], item, nil) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	}
+	if !collect(expr) || len(terms) < 2 {
+		return false
+	}
+	slices.SortFunc(terms, func(a, b term) int { return bytes.Compare(a.key, b.key) })
+	args := make([]*plan.Expr, len(terms))
+	for i, term := range terms {
+		args[i] = term.expr
+	}
+	// This expression is used only for schema equality.
+	expr.Expr = &plan.Expr_F{F: &plan.Function{
+		Func: &plan.ObjectRef{ObjName: op}, Args: args,
+	}}
+	return true
+}
+
+func dataBranchMembershipOperand(expr *plan.Expr) *plan.Expr {
+	for expr != nil && types.T(expr.Typ.Id).IsDecimal() {
+		fn := expr.GetF()
+		if fn != nil && fn.Func != nil && len(fn.Args) == 2 && fn.Args[1].GetT() != nil {
+			id, overload := function.DecodeOverloadID(fn.Func.Obj)
+			source := fn.Args[0]
+			if id == function.CAST && overload == 0 && types.T(source.Typ.Id).IsDecimal() &&
+				source.Typ.Width > 0 && source.Typ.Scale <= expr.Typ.Scale &&
+				source.Typ.Width-source.Typ.Scale <= expr.Typ.Width-expr.Typ.Scale {
+				expr = source
+				continue
+			}
+		}
+		if dataBranchDeterministicOperand(expr) {
+			return expr
+		}
+		break
+	}
+	return nil
+}
+
+func dataBranchDeterministicOperand(expr *plan.Expr) bool {
+	switch e := expr.GetExpr().(type) {
+	case *plan.Expr_Col, *plan.Expr_T:
+		return true
+	case *plan.Expr_Lit:
+		return e.Lit != nil && (e.Lit.Src == nil || dataBranchDeterministicOperand(e.Lit.Src))
+	case *plan.Expr_F:
+		if e.F == nil || e.F.Func == nil {
+			return false
+		}
+		overload, ok := function.GetFunctionByIdWithoutError(e.F.Func.Obj)
+		if !ok || overload.IsAgg() || overload.CannotFold() || overload.IsRealTimeRelated() ||
+			function.EvaluationCountMatters(e.F.Func.Obj) {
+			return false
+		}
+		for _, arg := range e.F.Args {
+			if !dataBranchDeterministicOperand(arg) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func dataBranchMembershipLiteral(expr *plan.Expr) bool {
+	if expr.GetLit() != nil {
+		return true
+	}
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil || len(fn.Args) != 2 || fn.Args[1].GetT() == nil {
+		return false
+	}
+	id, _ := function.DecodeOverloadID(fn.Func.Obj)
+	return id == function.CAST && dataBranchMembershipLiteral(fn.Args[0])
 }
 
 func dataBranchFakePKColIdxes(tblDef *plan.TableDef) []int {
@@ -829,10 +1000,11 @@ func dataBranchDeleteDatabase(
 		return
 	}
 
-	if err = lockDataBranchDeleteDatabaseTarget(execCtx.reqCtx, ses, bh, dbName.String()); err != nil {
-		return
+	ctx, err := lockDataBranchDeleteDatabaseTarget(execCtx.reqCtx, ses, bh, accId, dbName.String())
+	if err != nil {
+		return err
 	}
-	if tableIDs, err = validateDataBranchDeleteDatabaseTarget(execCtx.reqCtx, ses, bh, dbName.String()); err != nil {
+	if tableIDs, err = validateDataBranchDeleteDatabaseTarget(ctx, ses, bh, dbName.String()); err != nil {
 		return
 	}
 
@@ -843,7 +1015,7 @@ func dataBranchDeleteDatabase(
 		}()
 
 		dropSQL := fmt.Sprintf("drop database %s", quoteIdentifierForSQL(dbName.String()))
-		if dropRet, err = runSql(execCtx.reqCtx, ses, bh, dropSQL, nil, nil); err != nil {
+		if dropRet, err = runSql(ctx, ses, bh, dropSQL, nil, nil); err != nil {
 			return
 		}
 	}
@@ -1307,6 +1479,18 @@ func getTableStuff(
 
 }
 
+// dataBranchPlannerTableDef returns a planner-owned copy of an endpoint's
+// TableDef with legacy DECIMAL coercions repaired the way the resolvers and
+// ALTER ... COPY repair them. The engine's TableDef is shared and is not
+// modified.
+func dataBranchPlannerTableDef(ctx context.Context, def *plan.TableDef) (*plan.TableDef, error) {
+	owned := plan2.CloneTableDefForPlan(def, true)
+	if err := plan2.MigrateLegacyCatalogTableDef(ctx, owned); err != nil {
+		return nil, err
+	}
+	return owned, nil
+}
+
 func reconcileDataBranchEndpointSchema(
 	ctx context.Context,
 	ses *Session,
@@ -1314,8 +1498,18 @@ func reconcileDataBranchEndpointSchema(
 	tables *tableStuff,
 	dagInfo *branchMetaInfo,
 ) error {
-	tarDef := tables.tarRel.GetTableDef(ctx)
-	baseDef := tables.baseRel.GetTableDef(ctx)
+	// Compare the definitions the planner uses. ALTER ... COPY persists the
+	// migrated form of legacy DECIMAL coercions (#34559), while an endpoint
+	// that was not rewritten still stores the original form. Both sides are
+	// normalized on planner-owned copies, leaving engine metadata untouched.
+	tarDef, err := dataBranchPlannerTableDef(ctx, tables.tarRel.GetTableDef(ctx))
+	if err != nil {
+		return err
+	}
+	baseDef, err := dataBranchPlannerTableDef(ctx, tables.baseRel.GetTableDef(ctx))
+	if err != nil {
+		return err
+	}
 	resolveBaseColumn := dataBranchEndpointColumnResolver(func(tarCol *plan.ColDef) *plan.ColDef {
 		return catalog.FindLineageColumnByName(baseDef, tarCol)
 	})
@@ -1327,14 +1521,14 @@ func reconcileDataBranchEndpointSchema(
 	} else if dagInfo.hasLCA() {
 		tarSP, baseSP := tables.resolvedSnapshots(ses)
 		tarDefs, tarLCAVisibleAt, err := dataBranchPathTableDefs(
-			ctx, ses, bh, tables.tarRel, tarSP,
+			ctx, ses, bh, tables.tarRel, tarDef, tarSP,
 			dagInfo.pathFromLCAToTar, dagInfo.pathFromLCAToTarTS,
 		)
 		if err != nil {
 			return err
 		}
 		baseDefs, baseLCAVisibleAt, err := dataBranchPathTableDefs(
-			ctx, ses, bh, tables.baseRel, baseSP,
+			ctx, ses, bh, tables.baseRel, baseDef, baseSP,
 			dagInfo.pathFromLCAToBase, dagInfo.pathFromLCAToBaseTS,
 		)
 		if err != nil {
@@ -2209,6 +2403,7 @@ func dataBranchPathTableDefs(
 	ses *Session,
 	bh BackgroundExec,
 	endpointRel engine.Relation,
+	endpointDef *plan.TableDef,
 	endpointSP types.TS,
 	path []uint64,
 	pathTS []types.TS,
@@ -2222,7 +2417,7 @@ func dataBranchPathTableDefs(
 	for i := len(path) - 1; i >= 0; i-- {
 		nodeID := path[i]
 		if i == len(path)-1 {
-			defs[i] = endpointRel.GetTableDef(ctx)
+			defs[i] = endpointDef
 			continue
 		}
 		snapshotTS := dataBranchCollectRelationSnapshot(endpointSP, pathTS[i+1], false)
@@ -2714,13 +2909,13 @@ func decideCollectRange(
 		return
 	}
 	tarDefs, _, err := dataBranchPathTableDefs(
-		ctx, ses, bh, tables.tarRel, tarSp, tarPath, tarPathTS,
+		ctx, ses, bh, tables.tarRel, tables.tarRel.GetTableDef(ctx), tarSp, tarPath, tarPathTS,
 	)
 	if err != nil {
 		return tarCollectRange, baseCollectRange, err
 	}
 	baseDefs, _, err := dataBranchPathTableDefs(
-		ctx, ses, bh, tables.baseRel, baseSp, basePath, basePathTS,
+		ctx, ses, bh, tables.baseRel, tables.baseRel.GetTableDef(ctx), baseSp, basePath, basePathTS,
 	)
 	if err != nil {
 		return tarCollectRange, baseCollectRange, err

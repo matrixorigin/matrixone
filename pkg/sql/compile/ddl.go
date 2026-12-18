@@ -159,12 +159,12 @@ func (s *Scope) DropDatabase(c *Compile) error {
 		return moerr.NewErrDropNonExistsDB(c.proc.Ctx, dbName)
 	}
 
-	// Check if the database is a CCPR shared database
+	var sourceDatabaseID uint64
+	// Check if the database is a CCPR shared database.
 	if !db.IsSubscription(c.proc.Ctx) {
-		dbIDStr := db.GetDatabaseId(c.proc.Ctx)
-		dbID, err := strconv.ParseUint(dbIDStr, 10, 64)
-		if err == nil {
-			canDrop, err := checkCCPRDbBeforeDrop(c, dbID)
+		if id, parseErr := strconv.ParseUint(db.GetDatabaseId(c.proc.Ctx), 10, 64); parseErr == nil {
+			sourceDatabaseID = id
+			canDrop, err := checkCCPRDbBeforeDrop(c, id)
 			if err != nil {
 				return err
 			}
@@ -174,14 +174,19 @@ func (s *Scope) DropDatabase(c *Compile) error {
 		}
 	}
 
+	protectQueryPublication := sourceDatabaseID != 0 && !slices.Contains(sysDatabases, dbName)
+	if protectQueryPublication {
+		if err = c.lockQueryPublicationPublisher(accountId); err != nil {
+			return err
+		}
+	}
 	if err = lockMoDatabase(c, dbName, lock.LockMode_Exclusive); err != nil {
 		return err
 	}
 
-	// After acquiring the exclusive lock on mo_database, advance
-	// the transaction's snapshot so that Relations() can see all tables
-	// committed by other CNs (e.g. concurrent CLONE) before the lock was
-	// granted.
+	// Refresh after acquiring the database lock and publication barrier.
+	// See newly registered publications and tables committed by other CNs
+	// (e.g. concurrent CLONE) before locking completed.
 	//
 	// AdvanceSnapshot also transfers workspace tombstones to objects visible at
 	// the new snapshot. SnapshotTS must remain advanced afterwards because
@@ -190,6 +195,19 @@ func (s *Scope) DropDatabase(c *Compile) error {
 	if txnOp.Txn().IsPessimistic() && txnOp.Txn().IsRCIsolation() {
 		now, _ := moruntime.ServiceRuntime(c.proc.GetService()).Clock().Now()
 		if err = txnOp.GetWorkspace().AdvanceSnapshot(c.proc.Ctx, now); err != nil {
+			return err
+		}
+	}
+
+	if protectQueryPublication {
+		current, err := c.e.Database(c.proc.Ctx, dbName, txnOp)
+		if err != nil {
+			return err
+		}
+		if current.GetDatabaseId(c.proc.Ctx) != strconv.FormatUint(sourceDatabaseID, 10) {
+			return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
+		}
+		if err = c.checkQueryPublicationBeforeDropDatabase(accountId, sourceDatabaseID, dbName); err != nil {
 			return err
 		}
 	}
@@ -620,6 +638,14 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 	}
 	//added fk in this alter table statement
 	newAddedFkNames := make(map[string]bool)
+
+	protectQueryPublication := changesQueryPublicationSourceIdentity(qry.Actions) &&
+		queryPublicationDependencySource(dbName, tblName, qry.TableDef)
+	if protectQueryPublication {
+		if err := c.lockQueryPublicationSource(dbSource, rel.GetTableDef(c.proc.Ctx)); err != nil {
+			return err
+		}
+	}
 
 	if c.proc.GetTxnOperator().Txn().IsPessimistic() {
 		var retryErr error
@@ -1278,6 +1304,25 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 		reqs = append(reqs, api.NewUpdateConstraintReq(did, tid, string(ct)))
 	}
 
+	renamed := false
+	for _, req := range reqs {
+		if req.Kind == api.AlterKind_RenameTable {
+			renamed = true
+			break
+		}
+	}
+	if hasDefReplace || renamed {
+		oldDefinition := rel.GetTableDef(c.proc.Ctx)
+		if protectQueryPublication {
+			if err := c.refreshQueryPublicationDependencySnapshot(); err != nil {
+				return err
+			}
+		}
+		if err := c.updateQueryPublicationDependencies(dbName, tblName, oldDefinition, qry.GetCopyTableDef(), nil, renamed); err != nil {
+			return err
+		}
+	}
+
 	err = rel.AlterTable(c.proc.Ctx, newCt, reqs)
 	if err != nil {
 		return err
@@ -1368,10 +1413,10 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 }
 
 func (s *Scope) CreateTable(c *Compile) error {
-	return s.createTable(c, nil)
+	return s.createTable(c, nil, nil)
 }
 
-func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx) error {
+func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx, restored *defines.QueryPublicationRestoreClone) error {
 	if s.ScopeAnalyzer == nil {
 		s.ScopeAnalyzer = NewScopeAnalyzer()
 	}
@@ -1562,9 +1607,38 @@ func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx) error 
 	}
 
 	createCtx := context.WithValue(c.proc.Ctx, defines.SqlKey{}, c.sql)
-	// Only the table being replaced inherits its identity. Its new partition
-	// and index tables are created independently below.
-	if id := c.replacementTable; id.LogicalID != 0 {
+	var restoreSource tableRestoreSourceInfo
+	if clone != nil {
+		restoreSource, err = c.queryPublicationTableRestoreSource(clone, dbSource, qry.TableDef)
+		if err != nil {
+			return err
+		}
+	}
+	if restored != nil && (restoreSource.originTableID != restored.OriginTableID || restoreSource.originVersion != restored.OriginVersion) {
+		return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
+	}
+	if restored != nil || restoreSource.logicalID != 0 {
+		dstID, err := c.e.AllocateIDByKey(c.proc.Ctx, "")
+		if err != nil {
+			return err
+		}
+		if restoreSource.originTableID != 0 {
+			extra.TruncateOriginTableId = restoreSource.originTableID
+			extra.TruncateOriginSchemaVersion = restoreSource.originVersion
+			extra.TruncateOriginLogicalId = dstID
+		}
+		extra.RestoreSourceLogicalId = restoreSource.logicalID
+		if restored != nil {
+			extra.RestoreSourceLogicalId = restored.RestoreSourceLogicalID
+		}
+		createCtx = context.WithValue(createCtx, defines.TableIDKey{}, dstID)
+		if restoreSource.columnOrigins != nil {
+			createCtx = api.WithCopyColumnOrigins(createCtx, dbName, tblName, dstID, 0, restoreSource.columnOrigins)
+		}
+	} else if id := c.replacementTable; id.LogicalID != 0 {
+		// Only the table being replaced inherits its identity. Its new partition
+		// and index tables are created independently below.
+		extra.RestoreSourceLogicalId = id.RestoreSourceLogicalID
 		createCtx = context.WithValue(createCtx, defines.LogicalIdKey{}, id.LogicalID)
 		createCtx = defines.AttachDDLOwnerRoleId(createCtx, id.OwnerRoleID)
 	}
@@ -3456,7 +3530,18 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		return nil
 	}
 
+	protectQueryPublication := queryPublicationDependencySource(db, table, rel.GetTableDef(c.proc.Ctx))
+	if protectQueryPublication {
+		if err := c.lockQueryPublicationSource(dbSource, rel.GetTableDef(c.proc.Ctx)); err != nil {
+			return err
+		}
+	}
+
 	if c.proc.GetTxnOperator().Txn().IsPessimistic() {
+		if err := lockMoDatabase(c, db, lock.LockMode_Shared); err != nil {
+			return err
+		}
+
 		var err error
 		if e := lockMoTable(c, db, table, lock.LockMode_Exclusive); e != nil {
 			if !moerr.IsMoErrCode(e, moerr.ErrTxnNeedRetry) &&
@@ -3480,11 +3565,34 @@ func (s *Scope) TruncateTable(c *Compile) error {
 
 	// delete from tables => truncate, need keep increment value
 	tableDef := rel.GetTableDef(c.proc.Ctx)
+	if protectQueryPublication {
+		if err := c.refreshQueryPublicationDependencySnapshot(); err != nil {
+			return err
+		}
+	}
+	identity := rel.GetTableIdentity()
 	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental()
 	createOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental().
 		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(tableDef)).
-		WithInheritedDefaults(tree.InheritedDefaults(tableDef))
-	createOpts = createOpts.WithReplacementTable(rel.GetTableIdentity())
+		WithInheritedDefaults(tree.InheritedDefaults(tableDef)).
+		WithReplacementTable(identity)
+	var createExecOpts executor.Options
+	var columnOrigins map[string]api.CopyColumnIdentity
+	if protectQueryPublication && identity.LogicalID != 0 {
+		extra := rel.GetExtraInfo()
+		columnOrigins = queryPublicationRecreatedColumnOrigins(tableDef, tableDef, extra)
+		originTableID, originVersion := extra.TableTruncateOrigin(
+			identity.LogicalID, rel.GetTableID(c.proc.Ctx), tableDef.Version,
+		)
+		// TRUNCATE and the equivalent DELETE fast path both re-create the
+		// same column set from SHOW CREATE. Other CREATE paths start fresh.
+		createExecOpts = createExecOpts.WithAdjustTableExtraFunc(func(extra *api.SchemaExtra) error {
+			extra.TruncateOriginTableId = originTableID
+			extra.TruncateOriginSchemaVersion = originVersion
+			extra.TruncateOriginLogicalId = identity.LogicalID
+			return nil
+		})
+	}
 	if truncate.IsDelete {
 		rows, err := rel.Rows(c.proc.Ctx)
 		if err != nil {
@@ -3524,18 +3632,35 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 
 	// create table
-	if err = c.runSqlWithAccountIdAndOptions(
-		createSQL,
-		int32(accountID),
-		createOpts,
-	); err != nil {
+	originalCtx := c.proc.Ctx
+	if columnOrigins != nil {
+		c.proc.Ctx = api.WithCopyColumnOrigins(originalCtx, db, table, identity.LogicalID, 0, columnOrigins)
+	}
+	created, err := c.runInternalSQL(createSQL, int32(accountID), createOpts, db, createExecOpts)
+	c.proc.Ctx = originalCtx
+	if err != nil {
 		return err
 	}
+	created.Close()
 
 	rel, err = dbSource.Relation(c.proc.Ctx, table, nil)
 	if err != nil {
 		return err
 	}
+	replacement := rel.GetTableDef(c.proc.Ctx)
+	mapping := make(map[uint64]*plan.ColDef)
+	for _, old := range tableDef.Cols {
+		if old.Hidden {
+			continue
+		}
+		if newCol := plan2.FindColumn(replacement.Cols, old.Name); newCol != nil {
+			mapping[old.ColId] = newCol
+		}
+	}
+	if err := c.updateQueryPublicationDependencies(db, table, tableDef, replacement, mapping, false); err != nil {
+		return err
+	}
+
 	newID := rel.GetTableID(c.proc.Ctx)
 
 	for _, ftblId := range truncate.ForeignTbl {
@@ -3629,6 +3754,10 @@ func (s *Scope) DropTable(c *Compile) error {
 	s.ScopeAnalyzer.Start()
 	defer s.ScopeAnalyzer.Stop()
 
+	if drop := defines.QueryPublicationRestoreDropState(c.proc.Ctx); drop != nil {
+		// An internal RC retry must prove the deletion in its new attempt.
+		drop.Deleted.Store(false)
+	}
 	qry := s.Plan.GetDdl().GetDropTable()
 	if len(qry.GetTables()) > 0 {
 		for _, entry := range qry.GetTables() {
@@ -3661,6 +3790,7 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 	var err error
 	var isTemp bool
 	var originTableName string
+	expectedRestoreID := defines.QueryPublicationRestoreDropID(c.proc.Ctx, dbName, tblName)
 
 	if session := c.proc.GetSession(); session != nil {
 		if real, ok := session.GetTempTable(dbName, tblName); ok {
@@ -3669,6 +3799,11 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 			qry.Table = real
 			isTemp = true
 		}
+	}
+
+	if expectedRestoreID != 0 && (qry.GetTableId() != expectedRestoreID || qry.TableDef == nil ||
+		qry.TableDef.GetIsTemporary() || isTemp || isView || isSource) {
+		return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
 	}
 
 	// A plan built for a temporary table must not delete a same-named
@@ -3686,6 +3821,11 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 		}
 	}
 
+	if !c.ignorePublish && !isTemp && expectedRestoreID == 0 {
+		if err := c.lockMissingQueryPublicationSourceIndex(dbName, tblName, qry.TableDef); err != nil {
+			return err
+		}
+	}
 	if !c.disableLock {
 		if err := lockMoDatabase(c, dbName, lock.LockMode_Shared); err != nil {
 			return err
@@ -3695,6 +3835,12 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 	tblID := qry.GetTableId()
 	dbSource, err = c.e.Database(c.proc.Ctx, dbName, c.proc.GetTxnOperator())
 	if err != nil {
+		if expectedRestoreID != 0 {
+			if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+				return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
+			}
+			return err
+		}
 		if qry.GetIfExists() {
 			return nil
 		}
@@ -3702,10 +3848,27 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 	}
 
 	if rel, err = dbSource.Relation(c.proc.Ctx, tblName, nil); err != nil {
+		if expectedRestoreID != 0 {
+			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) && err.Error() == moerr.NewNoSuchTableNoCtx(dbName, tblName).Error() {
+				return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
+			}
+			return err
+		}
 		if qry.GetIfExists() {
 			return nil
 		}
 		return err
+	}
+
+	if expectedRestoreID != 0 {
+		if rel.GetTableID(c.proc.Ctx) != expectedRestoreID {
+			return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
+		}
+		if version := defines.QueryPublicationRestoreDropState(c.proc.Ctx).SchemaVersion; version != nil {
+			if def := rel.GetTableDef(c.proc.Ctx); def == nil || def.Version != *version {
+				return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
+			}
+		}
 	}
 
 	// Check if the table is a CCPR shared table
@@ -3867,6 +4030,9 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 
 	if err := dbSource.Delete(c.proc.Ctx, tblName); err != nil {
 		return err
+	}
+	if expectedRestoreID != 0 {
+		defines.QueryPublicationRestoreDropState(c.proc.Ctx).Deleted.Store(true)
 	}
 	// Try to remove temp table alias from session if it exists.
 	// tblName is the real name here (because Binder resolved it using the temp name from session if it was an alias).
@@ -4127,6 +4293,77 @@ func (c *Compile) createSequence(dbName string, def *plan.TableDef) error {
 	return nil
 }
 
+type tableRestoreSourceInfo struct {
+	logicalID     uint64
+	originTableID uint64
+	originVersion uint32
+	columnOrigins map[string]api.CopyColumnIdentity
+}
+
+// A table-level restore carries the historical columns' identity even before
+// its table has a QUERY publication. An ordinary clone starts fresh.
+func (c *Compile) queryPublicationTableRestoreSource(clone *table_clone.TableCloneCtx, target engine.Database, destination *plan.TableDef) (tableRestoreSourceInfo, error) {
+	ctx := c.proc.Ctx
+	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
+	source := clone.SrcTblDef
+	snapshot := clone.ScanSnapshot
+	if level != tree.RestoreCloneLevelTable || clone.SrcObjDef.GetPubInfo() != nil ||
+		snapshot.GetTS().GetPhysicalTime() <= 0 || !queryPublicationDependencySource(clone.DstDatabaseName, clone.DstTblName, source) ||
+		source.DbName != clone.DstDatabaseName || source.Name != clone.DstTblName || source.DbId == 0 {
+		return tableRestoreSourceInfo{}, nil
+	}
+	if tenant := snapshot.GetTenant(); tenant != nil {
+		account, err := defines.GetAccountId(ctx)
+		if err != nil {
+			return tableRestoreSourceInfo{}, err
+		}
+		if tenant.TenantID != account {
+			return tableRestoreSourceInfo{}, nil
+		}
+	}
+	sourceDBID := strconv.FormatUint(source.DbId, 10)
+	if target.GetDatabaseId(ctx) != sourceDBID {
+		return tableRestoreSourceInfo{}, nil
+	}
+	txn := c.proc.GetTxnOperator().CloneSnapshotOp(*snapshot.TS)
+	db, err := c.e.Database(ctx, source.DbName, txn)
+	if err != nil {
+		return tableRestoreSourceInfo{}, err
+	}
+	rel, err := db.Relation(ctx, source.Name, nil)
+	if err != nil {
+		return tableRestoreSourceInfo{}, err
+	}
+	if db.GetDatabaseId(ctx) != sourceDBID || rel.GetTableID(ctx) != source.TblId {
+		return tableRestoreSourceInfo{}, moerr.NewInvalidInputf(ctx, "historical source table %q.%q changed during restore. Retry the entire restore", source.DbName, source.Name)
+	}
+	actual := rel.GetTableDef(ctx)
+	if actual == nil || actual.TblId != source.TblId || actual.Version != source.Version {
+		return tableRestoreSourceInfo{}, moerr.NewInvalidInputf(ctx, "historical source table %q.%q changed during restore. Retry the entire restore", source.DbName, source.Name)
+	}
+	identity := rel.GetTableIdentity()
+	logicalID := identity.LogicalID
+	if identity.RestoreSourceLogicalID != 0 {
+		logicalID = identity.RestoreSourceLogicalID
+	}
+	extra := rel.GetExtraInfo()
+	originTableID, originVersion := extra.TableTruncateOrigin(plan2.QueryPublicationLogicalID(actual), actual.TblId, actual.Version)
+	columnOrigins := queryPublicationRecreatedColumnOrigins(actual, destination, extra)
+	// A verified restore selects the whole historical schema. Keep its exact
+	// identity and the selected column name even if subsequent DDL expires
+	// the new table's whole-schema proof. An opaque source still anchors to
+	// its own physical schema unless it has a verified earlier schema root.
+	for name, column := range columnOrigins {
+		if column.TruncateOrigin.PhysicalID == 0 {
+			column.TruncateOrigin = api.TruncateColumnIdentity{PhysicalID: originTableID, SchemaVersion: originVersion, Name: name}
+			columnOrigins[name] = column
+		}
+	}
+	return tableRestoreSourceInfo{
+		logicalID: logicalID, originTableID: originTableID, originVersion: originVersion, columnOrigins: columnOrigins,
+	}, nil
+}
+
 func (s *Scope) TableClone(c *Compile) error {
 	var (
 		err error
@@ -4140,13 +4377,210 @@ func (s *Scope) TableClone(c *Compile) error {
 			clone = s.RootOp.(*table_clone.TableClone).Ctx
 			clone.MainAutoIncrementSeeded = false
 		}
+		var restored *defines.QueryPublicationRestoreClone
+		if proof, ok := defines.QueryPublicationRestoreCloneProof(c.proc.Ctx, clonePlan.GetDstDatabaseName(), clonePlan.GetDstTableName()); ok {
+			if clone == nil || clonePlan.GetSrcTableDef().GetTblId() != proof.SourceTableID ||
+				clonePlan.GetSrcTableDef().GetVersion() != proof.SourceVersion ||
+				clonePlan.GetScanSnapshot().GetTS().GetPhysicalTime() != proof.Snapshot {
+				return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
+			}
+			if proof.RepairedTableID != nil {
+				proof.RepairedTableID.Store(0)
+			}
+			restored = &proof
+		}
 		s.Plan = clonePlan.CreateTable
-		if err = s.createTable(c, clone); err != nil {
+		if err = s.createTable(c, clone, restored); err != nil {
 			return err
 		}
 	}
 
 	return s.RestoreTable(c, clonePlan)
+}
+
+// A child restored after its parent still carries the key from the snapshot.
+func (c *Compile) checkRestoreGeneratedForeignKeys(clone *plan.CloneTable, alter *plan.AlterTable, changed map[string]bool) error {
+	ctx := c.proc.Ctx
+	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
+	switch level {
+	case tree.NormalCloneLevelDatabase, tree.NormalCloneLevelAccount, tree.NormalCloneLevelCluster,
+		tree.RestoreCloneLevelDatabase, tree.RestoreCloneLevelAccount, tree.RestoreCloneLevelCluster:
+	default:
+		// A standalone clone has no incoming edges. A table-only restore
+		// uses ALTER COPY's ordinary check for children in the live catalog.
+		return nil
+	}
+	source := clone.GetSrcTableDef()
+	snapshot := clone.GetScanSnapshot()
+	if len(source.GetRefChildTbls()) == 0 {
+		return nil
+	}
+	preserved := plan2.AlterCopyPreservedGeneratedColumns(alter, changed)
+	affected := make(map[uint64]string)
+	for _, col := range source.Cols {
+		if col.GeneratedCol != nil && !preserved[col.Name] {
+			affected[col.ColId] = col.Name
+		}
+	}
+	txn := c.proc.GetTxnOperator()
+	if plan2.IsSnapshotValid(snapshot) {
+		txn = txn.CloneSnapshotOp(*snapshot.TS)
+	}
+	if account := cloneSourceCatalogAccount(clone); account != NoAccountId {
+		ctx = defines.AttachAccountId(ctx, uint32(account))
+	}
+	databaseOnly := level == tree.NormalCloneLevelDatabase || level == tree.RestoreCloneLevelDatabase
+	for _, childID := range source.RefChildTbls {
+		if childID == 0 || childID == source.TblId {
+			continue
+		}
+		db, name, child, err := c.e.GetRelationById(ctx, txn, childID)
+		if err != nil {
+			return err
+		}
+		if databaseOnly && db != source.DbName {
+			continue
+		}
+		for _, fk := range child.GetTableDef(ctx).Fkeys {
+			if fk.ForeignTbl != source.TblId {
+				continue
+			}
+			for _, id := range fk.ForeignCols {
+				if col, ok := affected[id]; ok {
+					return moerr.NewErrForeignKeyColumnCannotChangeChild(ctx, col, fk.Name, db+"."+name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func cloneSourceCatalogAccount(clone *plan.CloneTable) int32 {
+	if pub := clone.GetSrcObjDef().GetPubInfo(); pub != nil {
+		return pub.TenantId
+	}
+	if tenant := clone.GetScanSnapshot().GetTenant(); tenant != nil {
+		return int32(tenant.TenantID)
+	}
+	return NoAccountId
+}
+
+// Validate outgoing edges to live parents in the clone transaction. Cloning
+// data objects bypasses INSERT's FK checks.
+func (c *Compile) checkRestoredTableForeignKeys(db, table string, id uint64, snapshot *plan.Snapshot) error {
+	ctx := c.proc.Ctx
+	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
+	switch level {
+	case tree.RestoreCloneLevelTable, tree.RestoreCloneLevelDatabase:
+	case tree.NormalCloneLevelTable, tree.NormalCloneLevelDatabase:
+		historical, ok := ctx.Value(tree.CloneHistoricalCtxKey{}).(bool)
+		if !ok {
+			historical = plan2.IsSnapshotValid(snapshot)
+		}
+		if !historical {
+			return nil
+		}
+	default:
+		return nil
+	}
+	databaseOnly := level == tree.RestoreCloneLevelDatabase || level == tree.NormalCloneLevelDatabase
+	// Explicit FK context flags still take precedence over the saved session value.
+	if outer, ok := ctx.Value(tree.CloneOuterForeignKeyChecksCtxKey{}).(bool); ok &&
+		ctx.Value(defines.IgnoreForeignKey{}) == nil && ctx.Value(defines.DisableFkCheck{}) == nil {
+		if !outer {
+			return nil
+		}
+	} else {
+		enabled, err := plan2.ResolveForeignKeyChecks(ctx, c.proc.GetResolveVariableFunc())
+		if err != nil || !enabled {
+			return err
+		}
+	}
+	txn := c.proc.GetTxnOperator()
+	_, _, child, err := c.e.GetRelationById(ctx, txn, id)
+	if err != nil {
+		return err
+	}
+	childDef := child.GetTableDef(ctx)
+	for _, fk := range childDef.Fkeys {
+		if fk.ForeignTbl == 0 || fk.ForeignTbl == id {
+			continue
+		}
+		parentDB, parentName, parent, err := c.e.GetRelationById(ctx, txn, fk.ForeignTbl)
+		if err != nil {
+			return err
+		}
+		if databaseOnly && parentDB == db {
+			continue
+		}
+		if err := lockTable(ctx, c.e, c.proc, parent, parentDB, false); err != nil {
+			return err
+		}
+		sql, err := restoredTableForeignKeyCheckSQL(ctx, db, table, parentDB, parentName, childDef, parent.GetTableDef(ctx), fk)
+		if err != nil {
+			return err
+		}
+		lower := int64(0)
+		result, err := c.runSqlWithResultAndOptions(sql, NoAccountId, executor.StatementOption{}.WithLowerCaseTableNames(&lower))
+		if err != nil {
+			return err
+		}
+		hasOrphan := false
+		result.ReadRows(func(rows int, _ []*vector.Vector) bool {
+			hasOrphan = rows != 0
+			return !hasOrphan
+		})
+		result.Close()
+		if hasOrphan {
+			return moerr.NewErrFKNoReferencedRow2(ctx)
+		}
+	}
+	return nil
+}
+
+func restoredTableForeignKeyCheckSQL(
+	ctx context.Context, db, table, parentDB, parentName string,
+	childDef, parentDef *plan.TableDef, fk *plan.ForeignKeyDef,
+) (string, error) {
+	if len(fk.Cols) == 0 || len(fk.Cols) != len(fk.ForeignCols) {
+		return "", moerr.NewInternalErrorf(ctx, "invalid columns for foreign key %s", fk.Name)
+	}
+	childCols := make(map[uint64]*plan.ColDef, len(childDef.Cols))
+	parentCols := make(map[uint64]*plan.ColDef, len(parentDef.Cols))
+	for _, col := range childDef.Cols {
+		childCols[col.ColId] = col
+	}
+	for _, col := range parentDef.Cols {
+		parentCols[col.ColId] = col
+	}
+	match := make([]string, len(fk.Cols))
+	nonNull := make([]string, len(fk.Cols))
+	for i, id := range fk.Cols {
+		childCol, parentCol := childCols[id], parentCols[fk.ForeignCols[i]]
+		if childCol == nil || parentCol == nil || childCol.GetOriginCaseName() == "" || parentCol.GetOriginCaseName() == "" {
+			return "", moerr.NewInternalErrorf(ctx, "missing column for foreign key %s", fk.Name)
+		}
+		childRef := "c." + sqlquote.Ident(childCol.GetOriginCaseName())
+		parentRef := "p." + sqlquote.Ident(parentCol.GetOriginCaseName())
+		nonNull[i] = childRef + " IS NOT NULL"
+		match[i] = restoredForeignKeyOperand(parentRef, parentCol.Typ) + " = " +
+			restoredForeignKeyOperand(childRef, childCol.Typ)
+	}
+	// A NULL in any child column exempts the tuple (MATCH SIMPLE).
+	return "SELECT 1 FROM " + sqlquote.QualifiedIdent(db, table) + " AS c WHERE " +
+		strings.Join(nonNull, " AND ") + " AND NOT EXISTS (SELECT 1 FROM " +
+		sqlquote.QualifiedIdent(parentDB, parentName) + " AS p WHERE " +
+		strings.Join(match, " AND ") + ") LIMIT 1", nil
+}
+
+func restoredForeignKeyOperand(ref string, typ plan.Type) string {
+	id := types.T(typ.Id)
+	if id == types.T_enum || types.IsSetType(id, typ.Enumvalues, typ.EnumCollation) {
+		// Numeric casts unwrap ENUM/SET display conversion, matching the
+		// stored ordinal or bitmap used directly by the INSERT FK join.
+		return "CAST(" + ref + " AS UNSIGNED)"
+	}
+	return ref
 }
 
 // RestoreTable is the clone/restore-path twin of cloneUnaffectedIndexes
@@ -4196,6 +4630,69 @@ func (s *Scope) RestoreTable(c *Compile, clonePlan *plan.CloneTable) error {
 	// 3. clone main table + index hidden tables (append onto empty).
 	logutil.Infof("[RestoreTable] clone (s.Run): %s.%s", dbName, tblName)
 	if err := s.Run(c); err != nil {
+		return err
+	}
+
+	candidates, err := plan2.GeneratedDecimalCandidates(c.proc.Ctx, clonePlan.SrcTableDef, nil)
+	if err != nil {
+		return err
+	}
+	var invisible []string
+	if source := clonePlan.GetSrcTableDef(); len(source.GetIndexes()) != 0 {
+		invisible, err = c.invisibleIndexNames(source.TblId, clonePlan.ScanSnapshot, cloneSourceCatalogAccount(clonePlan))
+		if err != nil {
+			return err
+		}
+	}
+	// Visibility updates and COPY both need to see any staged index rows.
+	if batch, _ := c.proc.Ctx.Value(cloneIndexCatalogBatchKey{}).(*CloneIndexCatalogBatch); batch != nil &&
+		(len(invisible) > 0 || len(candidates) > 0) {
+		if err := batch.FinishTable(); err != nil {
+			return err
+		}
+		if err := batch.Flush(); err != nil {
+			return err
+		}
+	}
+	if err := c.setInvisibleIndexes(tableDef.TblId, invisible); err != nil {
+		return err
+	}
+	if len(candidates) > 0 {
+		lower := int64(0)
+		opts := executor.StatementOption{}.WithLowerCaseTableNames(&lower).WithGeneratedDecimalReconcile(candidates).
+			WithGeneratedDecimalRepairGuard(func(alter *plan.AlterTable, changed map[string]bool) error {
+				return c.checkRestoreGeneratedForeignKeys(clonePlan, alter, changed)
+			})
+		if err := c.runSqlWithOptions("ALTER TABLE "+sqlquote.QualifiedIdent(dbName, tblName)+" ALGORITHM=COPY", opts); err != nil {
+			return err
+		}
+		db, err := c.e.Database(c.proc.Ctx, dbName, c.proc.GetTxnOperator())
+		if err != nil {
+			return err
+		}
+		rel, err := db.Relation(c.proc.Ctx, tblName, nil)
+		if err != nil {
+			return err
+		}
+		if id := rel.GetTableID(c.proc.Ctx); id != tableDef.TblId {
+			// COPY owns CDC task creation for the replacement.
+			if err := c.checkRestoredTableForeignKeys(dbName, tblName, id, clonePlan.ScanSnapshot); err != nil {
+				return err
+			}
+			if proof, ok := defines.QueryPublicationRestoreCloneProof(c.proc.Ctx, dbName, tblName); ok && proof.RepairedTableID != nil {
+				// A private COPY replaces the physical table and ends the
+				// whole-schema origin. Attest the exact replacement of the
+				// verified clone before the frontend rebinds publications.
+				if rel.GetTableIdentity().LogicalID != tableDef.TblId {
+					return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
+				}
+				proof.RepairedTableID.Store(id)
+			}
+			return nil
+		}
+	}
+
+	if err := c.checkRestoredTableForeignKeys(dbName, tblName, tableDef.TblId, clonePlan.ScanSnapshot); err != nil {
 		return err
 	}
 
@@ -4679,6 +5176,12 @@ func getLockBatch(proc *process.Process, accountId uint32, names []string) (*bat
 
 var lockMoDatabase = func(c *Compile, dbName string, lockMode lock.LockMode) error {
 	return lockCatalogRow(c, catalog.MO_DATABASE, []string{dbName}, lockMode)
+}
+
+// LockSubscriptionDatabaseName protects the target name of a subscription
+// during restore, including when the database does not exist yet.
+func LockSubscriptionDatabaseName(storage engine.Engine, proc *process.Process, database string) error {
+	return lockMoDatabase(&Compile{e: storage, proc: proc}, database, lock.LockMode_Exclusive)
 }
 
 var lockMoTable = func(c *Compile, dbName, tblName string, lockMode lock.LockMode) error {

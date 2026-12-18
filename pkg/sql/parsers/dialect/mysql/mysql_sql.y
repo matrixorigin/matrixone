@@ -682,7 +682,7 @@ func sqlTaskInt64(v any) int64 {
 %type <str> comment_opt view_list_opt view_opt security_opt view_tail check_type
 %type <str> iceberg_namespace_value iceberg_option_key iceberg_option_value iceberg_ref_name
 %type <subscriptionOption> subscription_opt
-%type <accountsSetOption> alter_publication_accounts_opt create_publication_accounts
+%type <accountsSetOption> alter_publication_accounts_opt create_publication_accounts query_publication_accounts
 %type <str> alter_publication_db_name_opt
 %type <statement> branch_stmt
 %type <toAccountOpt> to_account_opt
@@ -1338,27 +1338,27 @@ snapshot_object_opt:
         }
         $$ = tree.ObjectInfo{
             SLevel: spLevel,
-            ObjName: tree.Identifier($2.Compare()),
+            ObjName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($2.Origin()).Compare()),
         }
     }
 |   TABLE ident ident
     {
-        spLevel := tree.SnapshotLevelType{
-            Level: tree.SNAPSHOTLEVELTABLE,
-        }
+        dbName := yylex.(*Lexer).GetDbOrTblNameCStr($2.Origin()).Compare()
+        tableName := yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin()).Compare()
+        spLevel := tree.SnapshotLevelType{Level: tree.SNAPSHOTLEVELTABLE}
         $$ = tree.ObjectInfo{
             SLevel: spLevel,
-            ObjName: tree.Identifier($2.Compare() + "." + $3.Compare()),
+            ObjName: tree.Identifier(dbName + "." + tableName),
         }
     }
 |   TABLE ident ident FROM ident PUBLICATION ident
     {
-        spLevel := tree.SnapshotLevelType{
-            Level: tree.SNAPSHOTLEVELTABLE,
-        }
+        dbName := yylex.(*Lexer).GetDbOrTblNameCStr($2.Origin()).Compare()
+        tableName := yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin()).Compare()
+        spLevel := tree.SnapshotLevelType{Level: tree.SNAPSHOTLEVELTABLE}
         $$ = tree.ObjectInfo{
             SLevel: spLevel,
-            ObjName: tree.Identifier($2.Compare() + "." + $3.Compare()),
+            ObjName: tree.Identifier(dbName + "." + tableName),
             AccountName: tree.Identifier($5.Compare()),
             PubName: tree.Identifier($7.Compare()),
         }
@@ -1370,7 +1370,7 @@ snapshot_object_opt:
         }
         $$ = tree.ObjectInfo{
             SLevel: spLevel,
-            ObjName: tree.Identifier($2.Compare()),
+            ObjName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($2.Origin()).Compare()),
             AccountName: tree.Identifier($4.Compare()),
             PubName: tree.Identifier($6.Compare()),
         }
@@ -1428,7 +1428,7 @@ create_pitr_stmt:
             IfNotExists: $3,
             Name: tree.Identifier($4.Compare()),
             Level: tree.PITRLEVELDATABASE,
-            DatabaseName: tree.Identifier($7.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($7.Origin()).Compare()),
             PitrValue: $9,
             PitrUnit: $10,
             Internal: $11,
@@ -1440,8 +1440,8 @@ create_pitr_stmt:
             IfNotExists: $3,
             Name: tree.Identifier($4.Compare()),
             Level: tree.PITRLEVELTABLE,
-            DatabaseName: tree.Identifier($7.Compare()),
-            TableName: tree.Identifier($8.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($7.Origin()).Compare()),
+            TableName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($8.Origin()).Compare()),
             PitrValue: $10,
             PitrUnit: $11,
             Internal: $12,
@@ -1464,8 +1464,8 @@ create_pitr_stmt:
             IfNotExists: $3,
             Name: tree.Identifier($4.Compare()),
             Level: tree.PITRLEVELTABLE,
-            DatabaseName: tree.Identifier($7.Compare()),
-            TableName: tree.Identifier($9.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($7.Origin()).Compare()),
+            TableName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($9.Origin()).Compare()),
             PitrValue: $11,
             PitrUnit: $12,
             Internal: $13,
@@ -1574,13 +1574,13 @@ snapshot_restore_stmt:
 restore_db_scope:
     ident
     {
-        $$ = tree.IdentifierList{tree.Identifier($1.Compare())}
+        $$ = tree.IdentifierList{tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($1.Origin()).Compare())}
     }
 |   ident '.' ident
     {
         $$ = tree.IdentifierList{
             tree.Identifier($1.Compare()),
-            tree.Identifier($3.Compare()),
+            tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin()).Compare()),
         }
     }
 
@@ -1588,16 +1588,16 @@ restore_table_scope:
     ident '.' ident
     {
         $$ = tree.IdentifierList{
-            tree.Identifier($1.Compare()),
-            tree.Identifier($3.Compare()),
+            tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($1.Origin()).Compare()),
+            tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin()).Compare()),
         }
     }
 |   ident '.' ident '.' ident
     {
         $$ = tree.IdentifierList{
             tree.Identifier($1.Compare()),
-            tree.Identifier($3.Compare()),
-            tree.Identifier($5.Compare()),
+            tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin()).Compare()),
+            tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($5.Origin()).Compare()),
         }
     }
 
@@ -1633,7 +1633,7 @@ restore_pitr_stmt:
    {
        $$ = &tree.RestorePitr{
             Level: tree.RESTORELEVELDATABASE,
-            DatabaseName: tree.Identifier($3.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin()).Compare()),
             Name: tree.Identifier($6.Compare()),
             TimeStamp: $7,
        }
@@ -1643,7 +1643,7 @@ restore_pitr_stmt:
        $$ = &tree.RestorePitr{
             Level: tree.RESTORELEVELDATABASE,
             AccountName: tree.Identifier($3.Compare()),
-            DatabaseName: tree.Identifier($5.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($5.Origin()).Compare()),
             Name: tree.Identifier($8.Compare()),
             TimeStamp: $9,
        }
@@ -1652,8 +1652,8 @@ restore_pitr_stmt:
    {
       $$ = &tree.RestorePitr{
             Level: tree.RESTORELEVELTABLE,
-            DatabaseName: tree.Identifier($3.Compare()),
-            TableName: tree.Identifier($5.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin()).Compare()),
+            TableName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($5.Origin()).Compare()),
             Name: tree.Identifier($8.Compare()),
             TimeStamp: $9,
        }
@@ -1663,8 +1663,8 @@ restore_pitr_stmt:
       $$ = &tree.RestorePitr{
             Level: tree.RESTORELEVELTABLE,
             AccountName: tree.Identifier($3.Compare()),
-            DatabaseName: tree.Identifier($5.Compare()),
-            TableName: tree.Identifier($7.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($5.Origin()).Compare()),
+            TableName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($7.Origin()).Compare()),
             Name: tree.Identifier($10.Compare()),
             TimeStamp: $11,
        }
@@ -5021,15 +5021,15 @@ show_recovery_window_stmt:
     {
         $$ = &tree.ShowRecoveryWindow{
             Level: tree.RECOVERYWINDOWLEVELDATABASE,
-            DatabaseName: tree.Identifier($5.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($5.Origin()).Compare()),
         }
     }
 |   SHOW RECOVERY_WINDOW FOR TABLE ident ident
     {
         $$ = &tree.ShowRecoveryWindow{
             Level: tree.RECOVERYWINDOWLEVELTABLE,
-            DatabaseName: tree.Identifier($5.Compare()),
-            TableName:tree.Identifier($6.Compare()),
+            DatabaseName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($5.Origin()).Compare()),
+            TableName: tree.Identifier(yylex.(*Lexer).GetDbOrTblNameCStr($6.Origin()).Compare()),
         }
     }
 |   SHOW RECOVERY_WINDOW FOR ACCOUNT ident
@@ -8346,6 +8346,12 @@ create_publication_stmt:
             Comment,
         )
     }
+|   CREATE PUBLICATION not_exists_opt ident DATABASE db_name QUERY '(' select_stmt ')' query_publication_accounts comment_opt
+    {
+        cp := tree.NewCreatePublication($3, tree.Identifier($4.Compare()), tree.Identifier($6), nil, $11, $12)
+        cp.Query = $9
+        $$ = cp
+    }
 |   CREATE PUBLICATION not_exists_opt ident DATABASE '*' create_publication_accounts comment_opt
     {
         var IfNotExists = $3
@@ -8361,6 +8367,16 @@ create_publication_stmt:
             AccountsSet,
             Comment,
         )
+    }
+
+query_publication_accounts:
+    create_publication_accounts
+    {
+        $$ = $1
+    }
+|   ACCOUNT '(' ')'
+    {
+        $$ = &tree.AccountsSetOption{}
     }
 
 create_publication_accounts:

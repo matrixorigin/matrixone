@@ -414,6 +414,14 @@ func (a *publishedViewAuth) checkPublicDependency(ctx context.Context, relation 
 		return err
 	}
 	m := a.source.mapping
+	if meta.GetQueryDefinition() != "" {
+		// The QUERY resolver already matched this logical subscription on D
+		// and A. Its plan keeps the subscriber's own SELECT requirement.
+		if a.bh == nil || schema == m.alias || meta.SubName != schema || snapshot != nil || ref != nil || def != nil || relation.Local {
+			return publishedViewDenied(ctx)
+		}
+		return nil
+	}
 	if relation.Local && schema != m.alias && meta == nil && ref != nil && ref.PubInfo == nil && ref.SubscriptionName == "" {
 		// An independent local relation retains ordinary subscriber authorization.
 		return nil
@@ -831,5 +839,9 @@ func (a *publishedViewAuth) resolveDependency(ctx context.Context, parent *publi
 		return nil, nil, nil, false, err
 	}
 	ref := &plan.ObjectRef{SchemaName: object.database, ObjName: object.name, Obj: int64(object.tableID), SubscriptionName: s.mapping.alias, PubInfo: &plan.PubInfo{TenantId: int32(object.account)}}
-	return ref, plan2.CloneTableDefForPlan(def, true), checked, named, nil
+	owned := plan2.CloneTableDefForPlan(def, true)
+	if err := plan2.MigrateLegacyCatalogTableDef(ctx, owned); err != nil {
+		return nil, nil, nil, false, err
+	}
+	return ref, owned, checked, named, nil
 }
