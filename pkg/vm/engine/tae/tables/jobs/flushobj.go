@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 	"go.uber.org/zap"
 )
@@ -169,6 +170,9 @@ func (task *flushObjTask) Execute(ctx context.Context) (err error) {
 		return err
 	}
 	task.attempted = true
+	if tables.ClaimFirstSnapshot(task.meta.GetObjectData()) {
+		ctx = fileservice.WithSnapshotWrite(ctx, name.String())
+	}
 	task.blocks, _, err = writer.Sync(ctx)
 	if err != nil {
 		return err

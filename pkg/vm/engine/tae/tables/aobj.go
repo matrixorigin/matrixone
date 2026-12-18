@@ -39,8 +39,29 @@ import (
 
 type aobject struct {
 	*baseObject
-	frozen     atomic.Bool
-	freezelock sync.Mutex
+	frozen        atomic.Bool
+	freezelock    sync.Mutex
+	firstSnapshot atomic.Bool
+}
+
+// ForNewAppendableID is only for IDs allocated by this TN, never supplied
+// IDs or replay. Initialize before catalog publication. MVCC versions share
+// the same aobject; rebuilding it after restart deliberately loses the grant.
+func ForNewAppendableID(factory catalog.ObjectDataFactory) catalog.ObjectDataFactory {
+	return func(meta *catalog.ObjectEntry) data.Object {
+		obj := factory(meta)
+		if a, ok := obj.(*aobject); ok {
+			a.firstSnapshot.Store(true)
+		}
+		return obj
+	}
+}
+
+// ClaimFirstSnapshot never re-arms on failure: an older PUT may still arrive
+// even when a subsequent existence check reports that the key is absent.
+func ClaimFirstSnapshot(obj data.Object) bool {
+	a, ok := obj.(*aobject)
+	return ok && a.firstSnapshot.CompareAndSwap(true, false)
 }
 
 func newAObject(

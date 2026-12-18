@@ -75,10 +75,19 @@ func WithSmallExtentReads(ctx context.Context) context.Context {
 	return context.WithValue(ctx, smallExtentReadsKey{}, struct{}{})
 }
 
-type freshObjectWriteKey struct{}
+type objectWriteKey struct{}
 
-type freshObjectWrite struct {
+type objectWriteMode uint8
+
+const (
+	ordinaryWrite objectWriteMode = iota
+	confirmSnapshot
+	freshOutput
+)
+
+type objectWriteGrant struct {
 	file string
+	mode objectWriteMode
 	used atomic.Bool
 }
 
@@ -87,12 +96,22 @@ type freshObjectWrite struct {
 // publish references only after a successful Write, and abandon the name on
 // failure, even across task retries and restarts.
 func WithFreshObjectWrite(ctx context.Context, file string) context.Context {
-	return context.WithValue(ctx, freshObjectWriteKey{}, &freshObjectWrite{file: file})
+	return context.WithValue(ctx, objectWriteKey{}, &objectWriteGrant{file: file, mode: freshOutput})
 }
 
-func claimFreshObjectWrite(ctx context.Context, file string) bool {
-	w, _ := ctx.Value(freshObjectWriteKey{}).(*freshObjectWrite)
-	return w != nil && w.file == file && w.used.CompareAndSwap(false, true)
+// WithSnapshotWrite permits confirmation of the first PUT to an appendable
+// snapshot. Its name can be reused: an ambiguous PUT must never be abandoned
+// or retried as if this were a fresh output.
+func WithSnapshotWrite(ctx context.Context, file string) context.Context {
+	return context.WithValue(ctx, objectWriteKey{}, &objectWriteGrant{file: file, mode: confirmSnapshot})
+}
+
+func claimObjectWrite(ctx context.Context, file string) objectWriteMode {
+	w, _ := ctx.Value(objectWriteKey{}).(*objectWriteGrant)
+	if w != nil && w.file == file && w.used.CompareAndSwap(false, true) {
+		return w.mode
+	}
+	return ordinaryWrite
 }
 
 // WithFileServicePolicy attaches a read/write cache policy to ctx.
