@@ -15,6 +15,8 @@
 package plan
 
 import (
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -74,6 +76,14 @@ func TestColumnEqualityContradicted(t *testing.T) {
 	}
 	eq := func(l, r int32) *planpb.Expr { return compare("=", int32(function.EQUAL), bigint, bigint, l, r) }
 	ne := func(l, r int32) *planpb.Expr { return compare("<>", int32(function.NOT_EQUAL), bigint, bigint, l, r) }
+	logical := func(name string, id int32) func(a, b *planpb.Expr) *planpb.Expr {
+		return func(a, b *planpb.Expr) *planpb.Expr {
+			return &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_bool)}, Expr: &planpb.Expr_F{F: &planpb.Function{
+				Func: getFunctionObjRef(function.EncodeOverloadID(id, 0), name), Args: []*planpb.Expr{a, b},
+			}}}
+		}
+	}
+	and, or := logical("and", int32(function.AND)), logical("or", int32(function.OR))
 	scaled := func(scale int32) planpb.Type {
 		return planpb.Type{Id: int32(types.T_decimal64), Width: 18, Scale: scale}
 	}
@@ -96,9 +106,55 @@ func TestColumnEqualityContradicted(t *testing.T) {
 		{"one scale", []*planpb.Expr{
 			compare("=", int32(function.EQUAL), scaled(2), scaled(2), 1, 2),
 			compare("<>", int32(function.NOT_EQUAL), scaled(2), scaled(2), 1, 2)}, true},
+		{"inside one AND", []*planpb.Expr{and(eq(1, 2), and(eq(3, 4), ne(2, 1)))}, true},
+		{"under OR", []*planpb.Expr{eq(1, 2), or(ne(1, 2), eq(3, 4))}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, columnEqualityContradicted(tc.conjuncts))
+		})
+	}
+}
+
+// BenchmarkFoldContradictedScanFilters costs the pass on plans it leaves
+// alone: TPC-H Q9 (six scans, filters without a column pair), Q12 (a scan
+// with two column-vs-column comparisons) and the self-loop query it folds,
+// next to planning the same statement.
+func BenchmarkFoldContradictedScanFilters(b *testing.B) {
+	selfLoop := `select n.n_name from nation n join supplier s on n.n_nationkey = s.s_nationkey and n.n_nationkey = s.s_suppkey
+		union all
+		select n.n_name from nation n join supplier s on n.n_nationkey = s.s_suppkey and n.n_nationkey = s.s_nationkey
+		where s.s_suppkey <> s.s_nationkey`
+	for _, tc := range []struct{ name, sql string }{
+		{"q9", "tpch/q9.sql"},
+		{"q12", "tpch/q12.sql"},
+		{"self-loop", selfLoop},
+	} {
+		sql := tc.sql
+		if strings.HasSuffix(sql, ".sql") {
+			text, err := os.ReadFile(sql)
+			require.NoError(b, err)
+			sql = string(text)
+		}
+		b.Run(tc.name+"/pass", func(b *testing.B) {
+			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(b)), b, sql)
+			require.NoError(b, err)
+			builder := &QueryBuilder{qry: p.GetQuery()}
+			root := p.GetQuery().Steps[0]
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				builder.foldContradictedScanFilters(root)
+			}
+		})
+		b.Run(tc.name+"/plan", func(b *testing.B) {
+			opt := NewMockOptimizer(false, newPlanTestProcess(b))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if _, err := runOneStmt(opt, b, sql); err != nil {
+					b.Fatal(err)
+				}
+			}
 		})
 	}
 }

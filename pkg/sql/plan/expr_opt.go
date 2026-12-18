@@ -1757,14 +1757,10 @@ func (builder *QueryBuilder) foldContradictedScanFilters(nodeID int32) {
 	for _, child := range node.Children {
 		builder.foldContradictedScanFilters(child)
 	}
-	if node.NodeType != plan.Node_TABLE_SCAN || len(node.FilterList) < 2 {
+	if node.NodeType != plan.Node_TABLE_SCAN || len(node.FilterList) == 0 {
 		return
 	}
-	var conjuncts []*plan.Expr
-	for _, filter := range node.FilterList {
-		flattenLogicalExpressions(filter, "and", &conjuncts)
-	}
-	if columnEqualityContradicted(conjuncts) {
+	if columnEqualityContradicted(node.FilterList) {
 		node.FilterList = []*plan.Expr{MakeFalseExpr()}
 	}
 }
@@ -1774,40 +1770,59 @@ func (builder *QueryBuilder) foldContradictedScanFilters(nodeID int32) {
 // that equates two columns of one table with a third, such as v.id = e.src
 // and v.id = e.dst, gives that table's scan e.src = e.dst; a predicate
 // e.src <> e.dst beside it then keeps no row, and the scan reads nothing.
-func columnEqualityContradicted(conjuncts []*plan.Expr) bool {
-	type columnPair [4]int32
-	var equal, unequal map[columnPair]bool
-	for _, conjunct := range conjuncts {
-		fn := conjunct.GetF()
-		if fn == nil || fn.Func == nil || len(fn.Args) != 2 {
-			continue
+// Filters are walked through AND in place; only column-vs-column (in)equalities
+// are recorded, so a scan without one allocates nothing.
+func columnEqualityContradicted(filters []*plan.Expr) bool {
+	var seen columnEqualities
+	for _, filter := range filters {
+		if seen.contradicted(filter) {
+			return true
 		}
-		left, right := fn.Args[0].GetCol(), fn.Args[1].GetCol()
-		if left == nil || right == nil || fn.Args[0].Typ.Id != fn.Args[1].Typ.Id || fn.Args[0].Typ.Scale != fn.Args[1].Typ.Scale {
-			continue
-		}
-		pair := columnPair{left.RelPos, left.ColPos, right.RelPos, right.ColPos}
-		if pair[0] > pair[2] || pair[0] == pair[2] && pair[1] > pair[3] {
-			pair = columnPair{right.RelPos, right.ColPos, left.RelPos, left.ColPos}
-		}
-		switch fn.Func.ObjName {
-		case "=":
-			if unequal[pair] {
+	}
+	return false
+}
+
+type columnPair [4]int32
+
+type columnEqualities struct {
+	equal, unequal []columnPair
+}
+
+func (s *columnEqualities) contradicted(expr *plan.Expr) bool {
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil {
+		return false
+	}
+	if fn.Func.ObjName == "and" {
+		for _, arg := range fn.Args {
+			if s.contradicted(arg) {
 				return true
 			}
-			if equal == nil {
-				equal = make(map[columnPair]bool)
-			}
-			equal[pair] = true
-		case "<>", "!=":
-			if equal[pair] {
-				return true
-			}
-			if unequal == nil {
-				unequal = make(map[columnPair]bool)
-			}
-			unequal[pair] = true
 		}
+		return false
+	}
+	if len(fn.Args) != 2 {
+		return false
+	}
+	left, right := fn.Args[0].GetCol(), fn.Args[1].GetCol()
+	if left == nil || right == nil || fn.Args[0].Typ.Id != fn.Args[1].Typ.Id || fn.Args[0].Typ.Scale != fn.Args[1].Typ.Scale {
+		return false
+	}
+	pair := columnPair{left.RelPos, left.ColPos, right.RelPos, right.ColPos}
+	if pair[0] > pair[2] || pair[0] == pair[2] && pair[1] > pair[3] {
+		pair = columnPair{right.RelPos, right.ColPos, left.RelPos, left.ColPos}
+	}
+	switch fn.Func.ObjName {
+	case "=":
+		if slices.Contains(s.unequal, pair) {
+			return true
+		}
+		s.equal = append(s.equal, pair)
+	case "<>", "!=":
+		if slices.Contains(s.equal, pair) {
+			return true
+		}
+		s.unequal = append(s.unequal, pair)
 	}
 	return false
 }
