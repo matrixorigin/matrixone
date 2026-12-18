@@ -2338,10 +2338,19 @@ func preserveRetypedSchemaSubtree(old, rebound *Expr, changed []bool) (*Expr, bo
 	switch {
 	case oldFn != nil && newFn != nil:
 		id := oldFn.GetFunc().GetObj()
+		newID := newFn.GetFunc().GetObj()
 		fid, _ := function.DecodeOverloadID(id)
-		if unchanged || id != newFn.GetFunc().GetObj() || len(oldFn.Args) != len(newFn.Args) ||
+		newFID, _ := function.DecodeOverloadID(newID)
+		if unchanged || fid != newFID || len(oldFn.Args) != len(newFn.Args) ||
 			(fid == function.CONVERT_TZ || fid == function.CAST) && oldCore.Typ.Id != (*newCore).Typ.Id {
 			return nil, false
+		}
+		if id != newID {
+			if fid == function.CONVERT_TZ || fid == function.CAST || fid == function.STR_TO_DATE ||
+				function.IsFullPrecisionTemporalComparison(id) || function.IsFullPrecisionTemporalComparison(newID) ||
+				!schemaExprColumnTypeIDChanged(oldCore, *newCore) {
+				return nil, false
+			}
 		}
 		if !preserveRetypedSchemaArgs(oldFn.Args, newFn.Args, changed) {
 			return nil, false
@@ -2361,6 +2370,23 @@ func preserveRetypedSchemaSubtree(old, rebound *Expr, changed []bool) (*Expr, bo
 		}
 	}
 	return rebound, true
+}
+
+func schemaExprColumnTypeIDChanged(old, rebound *Expr) bool {
+	var oldIDs, newIDs []int32
+	_ = visitPlanExprTree(old, func(node *Expr) error {
+		if node.GetCol() != nil {
+			oldIDs = append(oldIDs, node.Typ.Id)
+		}
+		return nil
+	})
+	_ = visitPlanExprTree(rebound, func(node *Expr) error {
+		if node.GetCol() != nil {
+			newIDs = append(newIDs, node.Typ.Id)
+		}
+		return nil
+	})
+	return !slices.Equal(oldIDs, newIDs)
 }
 
 func preserveRetypedSchemaArgs(old, rebound []*Expr, changed []bool) bool {

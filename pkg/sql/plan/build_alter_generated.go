@@ -15,6 +15,8 @@
 package plan
 
 import (
+	"slices"
+
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -141,7 +143,8 @@ func (ctx *AlterTableContext) recordGeneratedInputChange(table *TableDef, previo
 }
 
 // Bind affected expressions from the same SQL and final schema that COPY
-// will use. Unchanged inputs retain their bound overloads.
+// will use. Unchanged generated declarations preserve their inherited bindings
+// (such as legacy STR_TO_DATE calendar mode) while updating changed input types.
 func (ctx *AlterTableContext) rebindGeneratedInputs(cctx CompilerContext, table *TableDef, create *tree.CreateTable) error {
 	for _, def := range create.Defs {
 		column, ok := def.(*tree.ColumnTableDef)
@@ -149,18 +152,45 @@ func (ctx *AlterTableContext) rebindGeneratedInputs(cctx CompilerContext, table 
 			continue
 		}
 		col := FindColumn(table.Cols, column.Name.ColName())
-		for name, boundType := range ctx.generatedInputTypes[col.GeneratedCol] {
-			input := FindColumn(table.Cols, name)
-			if sameInheritedColumnType(boundType, input.Typ) {
-				continue
-			}
-			gen, err := buildGeneratedExpr(column, col.Typ, table.Cols, cctx.GetProcess(), nil)
-			if err != nil {
-				return err
-			}
-			col.GeneratedCol.Expr = gen.Expr
-			break
+		inputs := ctx.generatedInputTypes[col.GeneratedCol]
+		if len(inputs) == 0 {
+			continue
 		}
+		changed := false
+		for name, boundType := range inputs {
+			input := FindColumn(table.Cols, name)
+			if input != nil && !sameInheritedColumnType(boundType, input.Typ) {
+				changed = true
+				break
+			}
+		}
+		if !changed {
+			continue
+		}
+		var inherited map[string]tree.InheritedSchemaExpr
+		if !ctx.redefinedGenerated[col.ColId] && col.GeneratedCol.GetExpr() != nil {
+			sourceCols := slices.Clone(table.Cols)
+			for i, existing := range sourceCols {
+				if boundType, ok := inputs[existing.Name]; ok {
+					prev := *existing
+					prev.Typ = boundType
+					sourceCols[i] = &prev
+				}
+			}
+			inherited = map[string]tree.InheritedSchemaExpr{
+				sqlcompat.ToLower(col.Name): {
+					Expr:         col.GeneratedCol.Expr,
+					SQL:          col.GeneratedCol.OriginString,
+					Columns:      sourceCols,
+					ResultColumn: col,
+				},
+			}
+		}
+		gen, err := buildGeneratedExpr(column, col.Typ, table.Cols, cctx.GetProcess(), inherited)
+		if err != nil {
+			return err
+		}
+		col.GeneratedCol.Expr = gen.Expr
 	}
 	return nil
 }

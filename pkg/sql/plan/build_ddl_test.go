@@ -2421,6 +2421,71 @@ func TestReconstructedSchemaPreservesLegacyStrToDate(t *testing.T) {
 		require.EqualValues(t, 64, bound.Args[0].Typ.Width)
 		require.EqualValues(t, 32, dateCall(t, checked.Checks[0].Check, 0).Args[0].Typ.Width)
 	})
+	t.Run("alter copy widens generated input", func(t *testing.T) {
+		makeFixture := func(name string) *TableDef {
+			tbl := build(t, parse(t, "CREATE TABLE "+name+" (id INT PRIMARY KEY, Raw VARCHAR(32), g DATE GENERATED ALWAYS AS ("+expr+") STORED)"))
+			tbl.TblId = 819
+			for i, col := range tbl.Cols {
+				col.ColId = uint64(i + 1)
+			}
+			// Simulate a persisted v4.2.9 STR_TO_DATE binding (typed NULL marker).
+			dateCall(t, tbl.Cols[2].GeneratedCol.Expr, 1).Args[2] = makePlan2DateConstNullExpr(types.T_date)
+			mock.ctxt.objects[tbl.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: tbl.Name, Obj: int64(tbl.TblId)}
+			mock.ctxt.tables[tbl.Name] = tbl
+			return tbl
+		}
+
+		// Same-name COPY CHANGE widens VARCHAR(32) -> VARCHAR(64) without redefining g:
+		// must preserve the legacy calendar binding (Args[2] == NULL) and update width to 64.
+		widened := makeFixture("gen_widen")
+		p, err := runOneStmt(mock, t, "ALTER TABLE gen_widen CHANGE COLUMN raw raw VARCHAR(64), ALGORITHM=COPY")
+		require.NoError(t, err)
+		alter := p.GetDdl().GetAlterTable()
+		copyCall := dateCall(t, alter.CopyTableDef.Cols[2].GeneratedCol.Expr, 1)
+		require.True(t, copyCall.Args[2].GetLit().GetIsnull())
+		require.EqualValues(t, 64, copyCall.Args[0].Typ.Width)
+		stmt := parse(t, alter.CreateTmpTableSql)
+		stmt.InheritedGenerated = tree.InheritedGenerated(alter.CopyTableDef)
+		rebound := build(t, stmt)
+		replayedCall := dateCall(t, rebound.Cols[2].GeneratedCol.Expr, 1)
+		require.True(t, replayedCall.Args[2].GetLit().GetIsnull())
+		require.EqualValues(t, 64, replayedCall.Args[0].Typ.Width)
+		require.EqualValues(t, 32, dateCall(t, widened.Cols[2].GeneratedCol.Expr, 1).Args[0].Typ.Width)
+
+		// Fresh-definition controls: explicit redefinition of g in either clause order binds fresh (Args[2] != NULL).
+		for _, tc := range []struct {
+			name, sql string
+		}{
+			{"widen then modify g", "ALTER TABLE gen_redef1 CHANGE COLUMN raw raw VARCHAR(64), MODIFY COLUMN g DATE GENERATED ALWAYS AS (" + expr + ") STORED, ALGORITHM=COPY"},
+			{"modify g then widen", "ALTER TABLE gen_redef2 MODIFY COLUMN g DATE GENERATED ALWAYS AS (" + expr + ") STORED, CHANGE COLUMN raw raw VARCHAR(64), ALGORITHM=COPY"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tblName := "gen_redef1"
+				if strings.Contains(tc.sql, "gen_redef2") {
+					tblName = "gen_redef2"
+				}
+				makeFixture(tblName)
+				p, err := runOneStmt(mock, t, tc.sql)
+				require.NoError(t, err)
+				alter := p.GetDdl().GetAlterTable()
+				freshCall := dateCall(t, alter.CopyTableDef.Cols[2].GeneratedCol.Expr, 1)
+				require.False(t, freshCall.Args[2].GetLit().GetIsnull())
+				require.EqualValues(t, 64, freshCall.Args[0].Typ.Width)
+			})
+		}
+
+		// Ordinary type promotion control (e.g. INT -> BIGINT in a + b) must still succeed.
+		arith := build(t, parse(t, "CREATE TABLE gen_arith (a INT, b INT, c INT GENERATED ALWAYS AS (a + b) STORED)"))
+		arith.TblId = 820
+		for i, col := range arith.Cols {
+			col.ColId = uint64(i + 1)
+		}
+		mock.ctxt.objects[arith.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: arith.Name, Obj: int64(arith.TblId)}
+		mock.ctxt.tables[arith.Name] = arith
+		p, err = runOneStmt(mock, t, "ALTER TABLE gen_arith CHANGE COLUMN a a BIGINT, ALGORITHM=COPY")
+		require.NoError(t, err)
+		require.EqualValues(t, int32(types.T_int64), p.GetDdl().GetAlterTable().CopyTableDef.Cols[0].Typ.Id)
+	})
 
 	t.Run("alter copy remaps source and renamed generated column", func(t *testing.T) {
 		source.TblId = 817
