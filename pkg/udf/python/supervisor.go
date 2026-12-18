@@ -70,7 +70,7 @@ func (s *Supervisor) Start() error {
 	if executable == "" {
 		executable = "python"
 	}
-	cmd := exec.Command(executable, "-u", workerPath, "--address="+s.cfg.Address)
+	cmd := exec.Command(executable, append([]string{"-u", workerPath, "--address=" + s.cfg.Address}, s.cfg.workerArgs()...)...)
 	prepareSupervisorCommand(cmd)
 	// The MatrixOne service owns process logging. Inheriting stderr keeps
 	// worker diagnostics in the service log and avoids an unbounded, per-start

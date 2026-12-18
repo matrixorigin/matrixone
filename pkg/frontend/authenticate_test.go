@@ -789,6 +789,9 @@ func TestSQLUdfCatalogPowerBody(t *testing.T) {
 					[]string{"function_id", "args", "body", "language", "rettype", "db", "modified_time", "sql_mode"},
 					[]interface{}{int64(42), "[]", record.raw, "sql", "double", db, modified, tc.sqlMode},
 				)
+				bh.sql2result[catalogSQLOf(t, compiler, name, db)] = routineCatalogReadResult(catalogTestRoutine{
+					id: 42, args: "[]", body: record.raw, language: "sql", rettype: "double", db: db, modified: modified, sqlMode: tc.sqlMode,
+				})
 				udf, err := compiler.ResolveUdf(name, nil)
 				require.NoError(t, err)
 				require.NotNil(t, udf)

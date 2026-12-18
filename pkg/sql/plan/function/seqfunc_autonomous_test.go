@@ -200,6 +200,7 @@ type seqRouteExec struct {
 	blockOnCtx       bool
 	probeLockHeld    bool
 	allocLockBlocked bool
+	lockWait         time.Duration
 	attempts         int
 	probeAttempts    int
 	execs            int
@@ -215,7 +216,7 @@ func (e *seqRouteExec) Exec(_ context.Context, sql string, opts executor.Options
 	return e.state.execSQL(e.mp, sql)
 }
 
-func (e *seqRouteExec) ExecTxn(ctx context.Context, fn func(executor.TxnExecutor) error, _ executor.Options) error {
+func (e *seqRouteExec) ExecTxn(ctx context.Context, fn func(executor.TxnExecutor) error, opts executor.Options) error {
 	if ctx.Value(seqProbeCtxMarkKey{}) != nil {
 		e.probeAttempts++
 		te := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
@@ -226,6 +227,7 @@ func (e *seqRouteExec) ExecTxn(ctx context.Context, fn func(executor.TxnExecutor
 		}, e.autoTxn)
 		return fn(te)
 	}
+	e.lockWait = opts.LockWaitTimeout()
 	e.attempts++
 	if e.inspectTxnCtx != nil {
 		e.inspectTxnCtx(ctx)

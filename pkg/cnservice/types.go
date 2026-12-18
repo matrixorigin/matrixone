@@ -58,6 +58,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
+	"github.com/matrixorigin/matrixone/pkg/xcall/remote"
 	"go.uber.org/zap"
 )
 
@@ -318,6 +319,11 @@ type Config struct {
 
 	PythonUdfClient python.ClientConfig `toml:"python-udf-client"`
 
+	// XCallRemote maps a language to the address of its remote UDF server.
+	// For Python it is another way to set python-udf-client.server-address;
+	// the feature gates stay in python-udf-client.
+	XCallRemote remote.Endpoints `toml:"xcall-remote"`
+
 	// LogtailUpdateWorkerFactor is the times of CPU number of this node
 	// to start update workers.
 	LogtailUpdateWorkerFactor int `toml:"logtail-update-worker-factor"`
@@ -327,6 +333,26 @@ type Config struct {
 	UpgradeTenantBatchSize int  `toml:"upgrade-tenant-batch"`
 	// UpgradeCatalogObjectLimit bounds one indivisible catalog input in bytes.
 	UpgradeCatalogObjectLimit uint64 `toml:"upgrade-catalog-object-limit"`
+}
+
+// resolveRemoteEndpoints applies [cn.xcall-remote] to the runtimes that
+// read it. Python is the only remote language. Its address may be set in
+// either section; set in both, the two must agree.
+func (c *Config) resolveRemoteEndpoints() error {
+	if err := c.XCallRemote.Validate(udf.LanguagePython); err != nil {
+		return err
+	}
+	address := c.XCallRemote.Address(udf.LanguagePython)
+	switch {
+	case address == "":
+	case c.PythonUdfClient.ServerAddress == "":
+		c.PythonUdfClient.ServerAddress = address
+	case c.PythonUdfClient.ServerAddress != address:
+		return moerr.NewInternalErrorNoCtxf(
+			"cn.python-udf-client server-address %q and the cn.xcall-remote endpoint %q of language python disagree",
+			c.PythonUdfClient.ServerAddress, address)
+	}
+	return nil
 }
 
 func (c *Config) Validate() error {
@@ -426,6 +452,9 @@ func (c *Config) Validate() error {
 		c.LogtailUpdateWorkerFactor = 4
 	}
 	if err := c.Sirius.validate(); err != nil {
+		return err
+	}
+	if err := c.resolveRemoteEndpoints(); err != nil {
 		return err
 	}
 	if err := c.PythonUdfClient.Validate(); err != nil {

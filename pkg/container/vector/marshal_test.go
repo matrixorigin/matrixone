@@ -451,6 +451,78 @@ func TestUnmarshalBinaryAcceptsStaleVarlenaInNullRow(t *testing.T) {
 	require.Equal(t, int64(0), mp.CurrNB())
 }
 
+func TestUnmarshalBinaryV1RejectsTruncatedPrefixes(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() {
+		defer mpool.DeleteMPool(mp)
+		require.Zero(t, mp.CurrNB())
+	})
+	fixed := NewVec(types.T_int64.ToType(), mp)
+	defer fixed.Free(mp)
+	require.NoError(t, AppendFixed(fixed, int64(42), false, mp))
+
+	strings := NewVec(types.T_varchar.ToType(), mp)
+	defer strings.Free(mp)
+	require.NoError(t, AppendBytes(strings, []byte("long enough to require an area"), false, mp))
+	require.NoError(t, AppendBytes(strings, nil, true, mp))
+
+	for _, source := range []*Vector{fixed, strings} {
+		source.SetSorted(true)
+		var wire bytes.Buffer
+		require.NoError(t, source.MarshalBinaryWithBufferV1(&wire))
+		for _, pool := range []*mpool.MPool{nil, mp} {
+			target := NewVec(types.T_any.ToType(), pool)
+			t.Cleanup(func() { target.Free(pool) })
+			for end := 0; end < wire.Len(); end++ {
+				// Spare capacity must not make bytes beyond the prefix readable.
+				require.Error(t, target.UnmarshalBinaryV1(wire.Bytes()[:end]), "prefix %d", end)
+				require.Error(t, target.UnmarshalBinaryV1(wire.Bytes()[:end:end]), "clamped prefix %d", end)
+			}
+			require.Zero(t, target.Length())
+			require.False(t, target.hasBackingStorage())
+			require.NoError(t, target.UnmarshalBinaryV1(wire.Bytes()))
+			require.True(t, target.GetSorted())
+			require.Equal(t, source.Length(), target.Length())
+			if source == fixed {
+				require.Equal(t, int64(42), GetFixedAtNoTypeCheck[int64](target, 0))
+			} else {
+				require.Equal(t, source.GetBytesAt(0), target.GetBytesAt(0))
+				require.True(t, target.IsNull(1))
+			}
+		}
+	}
+}
+
+func TestUnmarshalBinaryV1RejectsInvalidBitmapLengths(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	source := NewVec(types.T_int64.ToType(), mp)
+	defer source.Free(mp)
+	require.NoError(t, AppendFixed(source, int64(0), true, mp))
+	var wire bytes.Buffer
+	require.NoError(t, source.MarshalBinaryWithBufferV1(&wire))
+
+	// Keep the outer length and sorted flag intact while truncating the bitmap.
+	lengthOffset := 1 + types.TSize + 4 + 4 + types.T_int64.TypeLen() + 4
+	start := lengthOffset + 4
+	data := wire.Bytes()
+	target := new(Vector)
+	defer target.Free(nil)
+	for size := uint32(1); size < types.DecodeUint32(data[lengthOffset:start]); size++ {
+		short := bytes.Clone(data[:start+int(size)])
+		copy(short[lengthOffset:start], types.EncodeUint32(&size))
+		short = append(short, data[len(data)-1])
+		require.ErrorIs(t, target.UnmarshalBinaryV1(short), io.ErrUnexpectedEOF, "bitmap size %d", size)
+	}
+	for _, size := range []uint64{0, 1, ^uint64(0)} {
+		invalid := bytes.Clone(data)
+		copy(invalid[start+12:], types.EncodeUint64(&size))
+		require.Error(t, target.UnmarshalBinaryV1(invalid), "word bytes %d", size)
+	}
+	require.NoError(t, target.UnmarshalBinaryV1(data))
+	require.True(t, target.IsNull(0))
+}
+
 func TestUnmarshalBinaryRejectsOverflowingNullBitmapLength(t *testing.T) {
 	mp := mpool.MustNewZero()
 	source := NewVec(types.T_int64.ToType(), mp)

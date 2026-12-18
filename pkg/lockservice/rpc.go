@@ -78,11 +78,12 @@ func releaseResponse(v morpc.Message) {
 }
 
 type client struct {
-	service string
-	logger  *log.MOLogger
-	cfg     *morpc.Config
-	cluster clusterservice.MOCluster
-	client  morpc.RPCClient
+	service          string
+	logger           *log.MOLogger
+	cfg              *morpc.Config
+	cluster          clusterservice.MOCluster
+	client           morpc.RPCClient
+	retryInitialDial bool
 	// Control traffic is ping/pong only and uses a separate MORPC client. A
 	// data read timeout can therefore verify peer liveness without queueing
 	// behind the data TCP, writer, Flush, or reconnect lifecycle it diagnoses.
@@ -116,6 +117,23 @@ type recoveryBackend struct {
 }
 
 type ClientOption func(c *client)
+
+func withInitialDialRetry(c *client) {
+	c.retryInitialDial = true
+}
+
+func (c *client) normalClientConfig() morpc.Config {
+	cfg := *c.cfg
+	if c.retryInitialDial {
+		// Leave ~2.8s of the default 5s budget for a second dial after
+		// the 200ms backoff. Keep all other transports on their own policy.
+		cfg.BackendOptions = append(
+			append([]morpc.BackendOption(nil), cfg.BackendOptions...),
+			morpc.WithBackendInitialDialTimeout(2*time.Second),
+		)
+	}
+	return cfg
+}
 
 func WithMOCluster(cluster clusterservice.MOCluster) ClientOption {
 	return func(c *client) {
@@ -176,7 +194,7 @@ func NewClient(
 	)
 	recoveryConfig := withBackendCreateWaitTimeout(*c.cfg)
 
-	client, err := c.cfg.NewClient(
+	client, err := c.normalClientConfig().NewClient(
 		service,
 		"lock-client",
 		func() morpc.Message { return acquireResponse() })

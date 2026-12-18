@@ -625,7 +625,13 @@ func (s *sharedOps) done(
 	s.remoteInFlight = false
 	if err != nil {
 		for idx := range s.pending {
-			s.pending[idx].complete(r, err, logger)
+			// Only the leader and its reentrant callers share the owner's
+			// transaction fence. Followers must check their own binding.
+			reply := err
+			if idx > 0 && moerr.IsLockTableBindChangedForFencedTxn(err) {
+				reply = ErrLockTableBindChanged
+			}
+			s.pending[idx].complete(r, reply, logger)
 		}
 		clear(s.pending)
 		s.pending = nil
