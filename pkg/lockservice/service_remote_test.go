@@ -3348,7 +3348,7 @@ func TestFirstLockAfterOwnerRemoval(t *testing.T) {
 		rows := [][]byte{[]byte("catalog")}
 		opts := pb.LockOptions{Granularity: pb.Granularity_Row, Mode: pb.LockMode_Shared, Policy: pb.WaitPolicy_Wait}
 		_, err := s.Lock(ctx, table, rows, txn, opts)
-		require.ErrorIs(t, err, ErrLockRouteRefreshed)
+		require.Same(t, ErrLockRouteRefreshed, err)
 		s.mu.RLock()
 		_, retained := s.mu.remoteBindRefs[makeRemoteBindKey(old)]
 		s.mu.RUnlock()
@@ -3357,6 +3357,40 @@ func TestFirstLockAfterOwnerRemoval(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, s.serviceID, result.LockedOn.ServiceID)
 		require.Greater(t, result.LockedOn.Version, old.Version)
+	})
+}
+
+// TN rebinds tables independently. A stale route to T0 can coexist with
+// a grant on T1 even after T2 has taken over the first table.
+func TestUnsentLockFencesIntermediateOwnerGrant(t *testing.T) {
+	runLockServiceTests(t, []string{"survivor"}, func(alloc *lockTableAllocator, services []*service) {
+		s := services[0]
+		ts := time.Now().UnixNano()
+		old := alloc.Get(getServiceIdentifier("removed", ts-2), 0, 1, 1, pb.Sharding_None)
+		held := alloc.Get(getServiceIdentifier("removed", ts-1), 1, 2, 2, pb.Sharding_None)
+		next := alloc.Get(getServiceIdentifier("removed", ts), 0, 1, 1, pb.Sharding_None)
+		require.NotEqual(t, old.ServiceID, next.ServiceID)
+		s.tableGroups.set(0, 1, s.createLockTableByBind(old))
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		id := []byte("intermediate-grant")
+		defer func() { assert.NoError(t, s.Unlock(ctx, id, timestamp.Timestamp{})) }()
+		txn := s.activeTxnHolder.getActiveTxn(id, true, "")
+		s.bindChangeMu.RLock()
+		txn.Lock()
+		ok := s.acquireRemoteTxnBindRef(txn, held, &lockAdmission{})
+		if ok {
+			txn.lockHolders[held.Group].tableBinds[held.Table] = held
+		}
+		txn.Unlock()
+		s.bindChangeMu.RUnlock()
+		require.True(t, ok)
+
+		// Discovery cannot resolve the removed CN. The unsubmitted request
+		// must not discard the evidence needed to fence the T1 grant.
+		_, err := s.Lock(ctx, 1, [][]byte{[]byte("row")}, id, newTestRowExclusiveOptions())
+		require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err), "expected terminal fence, got %v", err)
 	})
 }
 

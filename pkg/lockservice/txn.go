@@ -1435,6 +1435,9 @@ func (txn *activeTxn) hasStaleOwnerDependencyLocked(bind pb.LockTable, restartTS
 		if getUUIDFromServiceIdentifier(serviceID) != uuid {
 			return false
 		}
+		if restartTS == 0 { // Unknown successor: no generation of this CN is proven safe.
+			return true
+		}
 		ts, _ := parseServiceID(serviceID)
 		return ts < restartTS
 	}

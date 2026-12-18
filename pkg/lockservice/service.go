@@ -1611,8 +1611,9 @@ func (s *service) releaseUnsentBind(txn *activeTxn, bind pb.LockTable) bool {
 	if _, held := h.tableBinds[bind.Table]; held || txn.isRemoteUnlockRequiredLocked(bind.Group, bind.Table) {
 		return false
 	}
-	ts, _ := parseServiceID(bind.ServiceID)
-	if txn.hasStaleOwnerDependencyLocked(bind, ts) {
+	// Discovery failed before we learned the replacement generation.
+	// Even a newer grant on this CN may already have been lost.
+	if txn.hasStaleOwnerDependencyLocked(bind, 0) {
 		return false
 	}
 	s.releaseBindIntent(txn, bind)
