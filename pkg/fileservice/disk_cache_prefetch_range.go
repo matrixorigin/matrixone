@@ -1309,12 +1309,19 @@ func (f *prefetchObjects) holdingLocked(p *cacheFill) *cacheFill {
 		if o == p || o.index != p.index || !o.live() {
 			continue
 		}
-		// A whole download can learn its end before the shared size hint is
-		// published. For an unsized whole request, that end covers the object.
-		// Never infer EOF from a range, a write, or a queued request.
 		end := p.end
-		if p.whole && end == math.MaxInt64 && o.whole && o.running && !o.content {
-			end = o.end
+		if p.whole && o.whole && o.running && !o.content {
+			// A queue worker runs before acquiring the prefetch merge key.
+			// It can still yield to PrefetchFile, even if it published the size.
+			// Until it starts a download, neither delegate the merge leader's
+			// work to it nor use its size to satisfy an unsized request.
+			if o.queued && (p.prefetched || end == math.MaxInt64) && o.joinableDownload() == nil {
+				continue
+			}
+			// A whole download can learn its end before publishing the size hint.
+			if end == math.MaxInt64 {
+				end = o.end
+			}
 		}
 		if joinsLocked(o, p.index, p.start, end, !p.skipCache || p.joinsCaching) ||
 			o.start <= p.start && end <= o.end && !o.skipCache && o.hasBytes(p.start, end) {

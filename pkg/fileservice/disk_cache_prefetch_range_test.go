@@ -4309,3 +4309,50 @@ func TestFirstPartUnsizedPrefetchReusesWholeDownload(t *testing.T) {
 	require.Equal(t, data, got)
 	require.Len(t, storage.requests(), len(reqs), "read must be served from disk cache")
 }
+
+// A queued worker is marked running before it competes for the same merge
+// key as PrefetchFile. The merge leader must not delegate back to that worker.
+func TestPrefetchFileWhileWholeWorkerWaitingToMerge(t *testing.T) {
+	for _, known := range []bool{false, true} {
+		t.Run(fmt.Sprintf("knownSize=%t", known), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const size = 300 << 10
+				ctx := t.Context()
+				storage := &firstPartStorage{header: make(chan struct{})}
+				fs, data := newFirstPartFS(t, size, storage)
+				if known {
+					fs.diskCache.prefetched.store(fs.diskCache.objectKey("object"), size)
+				}
+				f := &fs.diskCache.prefetchObjects
+				started, resume := make(chan struct{}), make(chan struct{})
+				run := f.runWhole
+				f.runWhole = func(ctx context.Context, p *cacheFill) {
+					close(started)
+					<-resume
+					run(ctx, p)
+				}
+				require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: size}))
+				waitClosed(t, started, "queued worker")
+				done := make(chan error, 1)
+				go func() { done <- fs.PrefetchFile(ctx, "object") }()
+				synctest.Wait()
+				// With a known size the leader can wait for the worker before
+				// issuing its first GET. In either case it must keep the key.
+				leading := fs.ioMerger.IsMerging(fs.fullObjectMergeKey("object", 0, true))
+				close(resume)
+				synctest.Wait()
+				close(storage.header)
+				require.NoError(t, <-done)
+				waitPrefetcherIdle(t, fs)
+				fs.diskCache.Flush(ctx)
+				require.True(t, leading, "PrefetchFile gave up the merge key before the worker ran")
+				before := storage.requests()
+				require.NotEmpty(t, before)
+				got, err := readOf(ctx, fs, 0, size)
+				require.NoError(t, err)
+				require.Equal(t, data, got)
+				require.Equal(t, before, storage.requests(), "the complete object must be cached")
+			})
+		})
+	}
+}
