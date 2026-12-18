@@ -2590,7 +2590,7 @@ func TestSendPrepareResponse(t *testing.T) {
 		require.Equal(t, "result", resultColumn.name)
 		require.Equal(t, uint16(charsetBinary), resultColumn.charset)
 		require.Equal(t, uint32(31), resultColumn.length)
-		require.Equal(t, defines.MYSQL_TYPE_DECIMAL, resultColumn.typ)
+		require.Equal(t, defines.MYSQL_TYPE_NEWDECIMAL, resultColumn.typ)
 		require.Equal(t, uint16(0), resultColumn.flags)
 		require.Equal(t, uint8(0), resultColumn.decimals)
 		require.Equal(t, byte(defines.EOFHeader), packets[5][0])
