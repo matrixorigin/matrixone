@@ -818,6 +818,7 @@ func TestSequenceGenerationChangeRequestsStatementRetry(t *testing.T) {
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), "%v", err)
 			require.Len(t, items, 1)
 			require.Equal(t, tier2WatchIdentity(f), items[0].Identity)
+			require.ErrorContains(t, items[0].Pending.Original, "generation changed on allocation attempt 1:")
 			require.Equal(t, start.Add(time.Minute).UnixNano(), items[0].Pending.LockDeadline)
 			require.True(t, seqHasMoErrCode(items[0].Pending.Cause, moerr.ErrLockTableBindChanged))
 		})

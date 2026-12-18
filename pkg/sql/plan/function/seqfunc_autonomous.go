@@ -383,7 +383,7 @@ func execSeqAutonomous(proc *process.Process, env *seqExecEnv, db, tblname strin
 		}
 		return moerr.NewLockWaitTimeout(proc.Ctx)
 	}
-	var lastErr error
+	var lastErr, namedErr error
 	// Each iteration binds its own attempt context and cancels exactly that
 	// binding on every path out of the iteration: the tier-2 renewal cannot
 	// rebind a scope-spanning cancel (the deferred call would capture the
@@ -467,6 +467,8 @@ func execSeqAutonomous(proc *process.Process, env *seqExecEnv, db, tblname strin
 		// the remaining lock wait. Keep the common timeout and admission gates
 		// below, including the original deadline and publication check.
 		if _, stale := errors.AsType[*seqStaleGenerationError](err); stale && env.tier2Eligible && seqCanRetryStatement(proc) {
+			namedErr = moerr.NewInternalErrorf(proc.Ctx,
+				"sequence %s.%s: generation changed on allocation attempt %d: %v", db, tblname, attempt+1, err)
 			cancel()
 			break
 		}
@@ -509,7 +511,9 @@ func execSeqAutonomous(proc *process.Process, env *seqExecEnv, db, tblname strin
 	if err := checkLockWait(); err != nil {
 		return err
 	}
-	namedErr := seqAllocationExhaustedError(proc, db, tblname, seqUnwrapDerived(lastErr))
+	if namedErr == nil {
+		namedErr = seqAllocationExhaustedError(proc, db, tblname, seqUnwrapDerived(lastErr))
+	}
 	if env.tier2Eligible && (retryableSeqTxnErr(lastErr) || isSeqDerivedBudgetErr(lastErr)) {
 		if signal := seqConvertExhaustionToRetry(proc, env, db, tblname, wantRel, namedErr, lastErr, lockDeadline); signal != nil {
 			return signal

@@ -180,6 +180,9 @@ func (c *Compile) arbitrateSequenceRetryAdmission(retryState *process.SequenceRe
 // the statement snapshot/restore machinery (see SessionInfo.SeqObligations),
 // so nothing here clones, restores, or clears it.
 type internalSequenceState struct {
+	// A committed SETVAL survives a failed child. Only this replay barrier
+	// crosses the boundary, not the child's watches or publication state.
+	parentRetry *process.SequenceRetryState
 	input       sequenceStatementState
 	output      *sequenceStatementState
 	obligations *process.SequenceObligationSet
@@ -189,6 +192,7 @@ type internalSequenceStateKey struct{}
 
 func attachInternalSequenceState(ctx context.Context, proc *process.Process) (context.Context, *internalSequenceState) {
 	state := &internalSequenceState{
+		parentRetry: proc.GetSequenceRetryState(),
 		input:       captureSequenceStatementState(proc),
 		obligations: proc.GetSequenceObligationSet(),
 	}

@@ -774,6 +774,13 @@ func (exec *txnExecutor) exec(
 	c.prePipelineLockTableID = statementOption.PrePipelineLockTable()
 
 	defer c.Release()
+	if sequenceState != nil && sequenceState.parentRetry != nil {
+		defer func() {
+			if proc.GetSequenceRetryState().SetvalCommitted() {
+				sequenceState.parentRetry.MarkSetvalCommitted()
+			}
+		}()
+	}
 
 	if prepared {
 		c.SetBuildPlanFunc(func(ctx context.Context) (*plan.Plan, error) {
