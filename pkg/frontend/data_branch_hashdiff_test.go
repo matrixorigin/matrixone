@@ -1456,6 +1456,79 @@ func TestHandleDelsOnLCA_EarlyPaths(t *testing.T) {
 	})
 }
 
+type serialShardBranchHashmap struct {
+	databranchutils.BranchHashmap
+}
+
+func (m serialShardBranchHashmap) ForEachShardParallel(fn func(databranchutils.ShardCursor) error, _ int) error {
+	return m.BranchHashmap.ForEachShardParallel(fn, 1)
+}
+
+func TestFindDeleteAndUpdateBatReleasesFullHitTombstones(t *testing.T) {
+	ses := newValidateSession(t)
+	mp := ses.proc.Mp()
+	ctrl := gomock.NewController(t)
+	tables := newTestBranchTableStuff(ctrl)
+	defer tables.retPool.freeAllRetBatches(mp)
+	lca := mock_frontend.NewMockRelation(ctrl)
+	lca.EXPECT().GetTableDef(gomock.Any()).Return(newTestBranchTableDef("lca_tbl", "name")).AnyTimes()
+	lca.EXPECT().GetTableID(gomock.Any()).Return(uint64(77)).AnyTimes()
+	tables.lcaRel = lca
+	tables.maxTombstoneBatchCnt = 1
+
+	data, err := databranchutils.NewBranchHashmap()
+	require.NoError(t, err)
+	defer data.Close()
+	tombstones, err := databranchutils.NewBranchHashmap()
+	require.NoError(t, err)
+	defer tombstones.Close()
+	rowIDs := vector.NewVec(types.T_Rowid.ToType())
+	defer rowIDs.Free(mp)
+	keys := vector.NewVec(types.T_int64.ToType())
+	defer keys.Free(mp)
+	const batchCount = 32
+	for key := 1; key <= batchCount; key++ {
+		require.NoError(t, vector.AppendFixed(rowIDs, types.Rowid{}, false, mp))
+		require.NoError(t, vector.AppendFixed(keys, int64(key), false, mp))
+	}
+	require.NoError(t, tombstones.PutByVectorsWithContext(t.Context(), []*vector.Vector{rowIDs, keys}, []int{1}))
+
+	var maxPinned int
+	var key int64
+	bh := mock_frontend.NewMockBackgroundExec(ctrl)
+	bh.EXPECT().Exec(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, query string) error {
+		tables.retPool.mu.Lock()
+		maxPinned = max(maxPinned, len(tables.retPool.pinned))
+		tables.retPool.mu.Unlock()
+		start := strings.Index(query, "(values row(0,")
+		if start < 0 {
+			return fmt.Errorf("missing probe key in %q", query)
+		}
+		_, err := fmt.Sscanf(query[start:], "(values row(0,%d)", &key)
+		return err
+	}).Times(batchCount)
+	bh.EXPECT().GetExecResultSet().DoAndReturn(func() []interface{} {
+		return []interface{}{buildLCAProbeResultSetWithRows([]interface{}{int64(0), key, "old", "hidden"})}
+	}).Times(batchCount)
+	bh.EXPECT().ClearExecResultSet().Times(batchCount)
+
+	var deletes []int64
+	err = findDeleteAndUpdateBat(t.Context(), ses, bh, tables, "src", diffSideTarget,
+		func(wrapped batchWithKind) error {
+			defer tables.retPool.releaseRetBatch(wrapped.batch, false)
+			if wrapped.kind != diffDelete || wrapped.batch.RowCount() != 1 {
+				return fmt.Errorf("unexpected output %s with %d rows", wrapped.kind, wrapped.batch.RowCount())
+			}
+			deletes = append(deletes, vector.GetFixedAtNoTypeCheck[int64](wrapped.batch.Vecs[0], 0))
+			return nil
+		}, types.BuildTS(10, 0), false, true, data, serialShardBranchHashmap{tombstones}, nil)
+	require.NoError(t, err)
+	require.ElementsMatch(t, vector.MustFixedColNoTypeCheck[int64](keys), deletes)
+	require.LessOrEqual(t, maxPinned, 1, "only the active tombstone batch should be pinned at each serial probe")
+	require.Empty(t, tables.retPool.pinned)
+	require.Len(t, tables.retPool.tList, 1, "all tombstone batches should reuse one allocation")
+}
+
 func newTestBranchTableStuff(ctrl *gomock.Controller) tableStuff {
 	tarRel := mock_frontend.NewMockRelation(ctrl)
 	baseRel := mock_frontend.NewMockRelation(ctrl)

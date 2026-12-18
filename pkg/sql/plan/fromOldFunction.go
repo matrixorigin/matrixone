@@ -49,20 +49,26 @@ func extractToDateReturnType(format string, legacy bool) (tp types.T, fsp int) {
 }
 
 type legacyStrToDateBindingKey struct{}
+type legacyPeriodBindingKey struct{}
 
 // Rebinding the original schema SQL must keep the calendar mode of its
-// persisted STR_TO_DATE calls. The released binder used the same mode for
-// every call in an expression.
+// persisted STR_TO_DATE calls and the overload family of persisted PERIOD calls.
+// The released binder used the same mode for every call in an expression.
 func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
-	var legacy bool
+	var legacyStrToDate, legacyPeriod bool
 	_ = visitPlanExprTree(expr, func(node *Expr) error {
 		call := node.GetF()
-		id, _ := function.DecodeOverloadID(call.GetFunc().GetObj())
-		legacy = legacy || (id == function.STR_TO_DATE && len(call.Args) == 3 && call.Args[2].GetLit().GetIsnull())
+		obj := call.GetFunc().GetObj()
+		id, _ := function.DecodeOverloadID(obj)
+		legacyStrToDate = legacyStrToDate || (id == function.STR_TO_DATE && len(call.Args) == 3 && call.Args[2].GetLit().GetIsnull())
+		legacyPeriod = legacyPeriod || function.IsLegacyPeriodOverload(obj)
 		return nil
 	})
-	if legacy {
-		return context.WithValue(ctx, legacyStrToDateBindingKey{}, true)
+	if legacyStrToDate {
+		ctx = context.WithValue(ctx, legacyStrToDateBindingKey{}, true)
+	}
+	if legacyPeriod {
+		ctx = context.WithValue(ctx, legacyPeriodBindingKey{}, true)
 	}
 	return ctx
 }

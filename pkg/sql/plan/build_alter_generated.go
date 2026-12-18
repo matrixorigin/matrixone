@@ -30,90 +30,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
-// finalizeAlterCopyGenerated binds user-supplied expressions in the final
-// schema. Untouched definitions use their original catalog coordinates.
-func finalizeAlterCopyGenerated(
-	cctx CompilerContext, old, target *TableDef, ids map[uint64]*ColDef,
-	fresh map[string]*tree.ColumnTableDef,
-) error {
-	ctx := cctx.GetContext()
-	positions := alterCopyGeneratedPositions(old, target, ids)
-	sources := make(map[int]*ColDef, len(positions))
-	for i, dst := range positions {
-		if dst >= 0 {
-			sources[int(dst)] = old.Cols[i]
-		}
-	}
-	for i, col := range target.Cols {
-		if col.GeneratedCol == nil {
-			continue
-		}
-		if spec := fresh[col.Name]; spec != nil {
-			bound, err := buildGeneratedExpr(spec, col.Typ, target.Cols, ctx, nil)
-			if err != nil {
-				return err
-			}
-			col.GeneratedCol = bound
-			continue
-		}
-		if col.GeneratedCol.Expr == nil {
-			return moerr.NewInternalErrorf(ctx, "missing fresh generated column specification for %s", col.Name)
-		}
-		src := sources[i]
-		if src.GetGeneratedCol().GetExpr() == nil {
-			return moerr.NewInternalErrorf(ctx, "missing original generated column %s", col.Name)
-		}
-		gen := DeepCopyGeneratedCol(src.GeneratedCol)
-		var changed []bool
-		if err := visitGeneratedColumnRefs(gen.Expr, func(ref *plan.ColRef, _ *Expr) error {
-			pos := ref.ColPos
-			if ref.RelPos != 0 || pos < 0 || int(pos) >= len(positions) || positions[pos] < 0 {
-				return moerr.NewInvalidInputf(ctx, "missing dependency of generated column '%s'", col.Name)
-			}
-			ref.ColPos = positions[pos]
-			if !alterCopyTypeValueUnchanged(old.Cols[pos], target.Cols[ref.ColPos], false) {
-				if changed == nil {
-					changed = make([]bool, len(target.Cols))
-				}
-				changed[ref.ColPos] = true
-			}
-			return nil
-		}); err != nil {
-			return err
-		}
-		if changed != nil {
-			var err error
-			gen, err = rebindGeneratedInputs(ctx, src, col, old.Cols, target.Cols, gen.Expr, changed)
-			if err != nil {
-				return err
-			}
-		}
-		col.GeneratedCol = gen
-	}
-	// Inspect the completed graph, including chains of freshly bound columns.
-	generated := make([]bool, len(target.Cols))
-	for i, col := range target.Cols {
-		generated[i] = col.GeneratedCol != nil
-	}
-	for i, col := range target.Cols {
-		if gen := col.GeneratedCol; gen != nil {
-			if exprReferencesColumn(gen.Expr, col.Name, target.Cols) {
-				return moerr.NewInvalidInputf(ctx, "generated column '%s' has a circular dependency", col.Name)
-			}
-			if err := validateNoForwardGenRef(ctx, gen.Expr, i, target.Cols, generated); err != nil {
-				if cycle := checkGeneratedColCycle(ctx, target, col.Name, gen.Expr); cycle != nil {
-					return cycle
-				}
-				return err
-			}
-			if err := checkGeneratedExprReferences(ctx, gen.Expr, col.Name, target.Cols, make(map[int32]bool)); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
 func alterCopyGeneratedPositions(old, target *TableDef, ids map[uint64]*ColDef) []int32 {
 	byName := make(map[string]int32, len(target.Cols))
 	for i, col := range target.Cols {
@@ -129,34 +45,6 @@ func alterCopyGeneratedPositions(old, target *TableDef, ids map[uint64]*ColDef) 
 		}
 	}
 	return positions
-}
-
-// Rebind from SQL because the stored plan already contains type-dependent
-// lowerings, including folded ENUM ordinals and implicit temporal casts.
-func rebindGeneratedInputs(ctx context.Context, src, dst *ColDef, old, target []*ColDef, remapped *Expr, changed []bool) (*plan.GeneratedCol, error) {
-	bindCtx := schemaExprRebindContext(ctx, src.GeneratedCol.Expr)
-	legacyCalendar := bindCtx.Value(legacyStrToDateBindingKey{}) != nil
-	origin, verified := resolveGeneratedColumnOrigin(bindCtx, src, old, true)
-	// Released catalog bindings can carry annotations that a fresh bind cannot
-	// reproduce. For the legacy calendar path, prove the rebound expression
-	// against the remapped stored tree instead.
-	if verified || legacyCalendar {
-		bound, err := bindGeneratedColumnOrigin(bindCtx, origin, dst, target, src.GeneratedCol.IsStored)
-		if err == nil {
-			if legacyCalendar {
-				var ok bool
-				bound.Expr, ok = preserveRetypedSchemaSubtree(remapped, bound.Expr, changed)
-				if !ok {
-					return nil, moerr.NewInvalidInputf(ctx, "cannot preserve binding of generated column '%s' after changing a column type", dst.Name)
-				}
-			}
-			return bound, nil
-		}
-		return nil, moerr.NewNotSupportedf(ctx,
-			"cannot rebind generated column '%s' after a dependency type change (%v); redefine it with MODIFY COLUMN", dst.Name, err)
-	}
-	return nil, moerr.NewNotSupportedf(ctx,
-		"cannot rebind generated column '%s' after a dependency type change; redefine it with MODIFY COLUMN", dst.Name)
 }
 
 func alterCopyGeneratedExprEqual(src, dst *Expr, positions []int32) bool {
@@ -270,9 +158,10 @@ func alterCopyPreservedGeneratedColumns(old, target *TableDef, alterCtx *AlterTa
 			return false
 		}
 		// An ordinary destination reads the materialized source value. Only a
-		// generated destination depends on the expression and its inputs.
+		// generated destination requires proof that its final binding and
+		// every input preserve the source value, even after a redefinition.
 		if gen := dst.GeneratedCol; gen != nil && (src.GeneratedCol == nil ||
-			alterCtx.redefinedGenerated[src.ColId] || src.GeneratedCol.IsStored != gen.IsStored ||
+			src.GeneratedCol.IsStored != gen.IsStored ||
 			src.GeneratedCol.OriginString != gen.OriginString ||
 			alterCtx.recomputeGenerated[src.Name] ||
 			!expressionUnchanged(src.GeneratedCol.Expr) ||
@@ -737,28 +626,28 @@ func generatedOriginExprEqual(ctx context.Context, stored, bound *Expr) bool {
 	return err == nil && proto.Equal(normalize(expected), normalize(actual))
 }
 
-// inheritGeneratedColumn remaps catalog positions to the CREATE skeleton's
-// column order and retains comparison spellings used by archive fingerprints.
-func inheritGeneratedColumn(ctx context.Context, source, target []*ColDef, name string) (*plan.GeneratedCol, error) {
-	col := FindColumn(source, name)
+// inheritGeneratedColumn translates the bound expression into the CREATE
+// skeleton's positions and retains legacy comparison spellings for archives.
+func inheritGeneratedColumn(ctx context.Context, source tree.InheritedSchemaExpr, target []*ColDef) (*plan.GeneratedCol, error) {
+	col := source.ResultColumn
 	if col.GetGeneratedCol() == nil {
 		return nil, nil
 	}
 	gen := DeepCopyGeneratedCol(col.GeneratedCol)
 	if !hasLegacyGeneratedComparison(gen.OriginString) {
-		gen.OriginString, _ = generatedColumnOrigin(ctx, col, source)
+		gen.OriginString, _ = generatedColumnOrigin(ctx, col, source.Columns)
 	}
 	positions := make(map[string]int32, len(target))
 	for pos, col := range target {
 		positions[col.Name] = int32(pos)
 	}
 	if err := visitGeneratedColumnRefs(gen.Expr, func(ref *plan.ColRef, _ *Expr) error {
-		if ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(source) {
+		if ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(source.Columns) {
 			return moerr.NewInternalError(ctx, "invalid generated column reference")
 		}
-		pos, ok := positions[source[ref.ColPos].Name]
+		pos, ok := positions[source.Columns[ref.ColPos].Name]
 		if !ok {
-			return moerr.NewInternalErrorf(ctx, "missing inherited generated column dependency %s", source[ref.ColPos].Name)
+			return moerr.NewInternalErrorf(ctx, "missing inherited generated column dependency %s", source.Columns[ref.ColPos].Name)
 		}
 		ref.ColPos = pos
 		return nil

@@ -1104,6 +1104,39 @@ func TestSamplingForceAtLeastOneObject(t *testing.T) {
 		})
 	}
 
+	t.Run("selected read errors invalidate the collection", func(t *testing.T) {
+		// Change only the name prefix so the missing object still passes the hash.
+		missing := *segment
+		missing[0] ^= 1
+		bad := objects[1]
+		require.NoError(t, objectio.SetObjectStatsObjectName(&bad, objectio.BuildObjectName(&missing, 1)))
+		for _, tc := range []struct {
+			name    string
+			mode    string
+			objects []objectio.ObjectStats
+		}{
+			{"auto partial", "auto", []objectio.ObjectStats{objects[1], bad}},
+			{"full partial", "full", []objectio.ObjectStats{objects[0], bad}},
+			{"full all failed", "full", []objectio.ObjectStats{bad}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				state := logtailreplay.NewPartitionState("", true, 1, false)
+				for _, obj := range tc.objects {
+					require.NoError(t, state.HandleObjectEntry(ctx, fs, objectio.ObjectEntry{ObjectStats: obj, CreateTime: ts}, false))
+				}
+				req.partitionState = state
+				req.samplingMode = tc.mode
+				for _, executor := range []ConcurrentExecutor{nil, exec} {
+					req.statsInfo = plan2.NewStatsInfo()
+					_, err := CollectAndCalculateStats(ctx, req, executor)
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+					require.Empty(t, req.statsInfo.NdvMap)
+					require.Zero(t, req.statsInfo.TableCnt)
+				}
+			})
+		}
+	})
+
 	t.Run("empty snapshot and missing metadata", func(t *testing.T) {
 		req.samplingMode = "auto"
 		req.partitionState = logtailreplay.NewPartitionState("", true, 1, false)

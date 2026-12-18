@@ -825,7 +825,8 @@ func constructPreInsert(nodes []*plan.Node, node *plan.Node, eng engine.Engine, 
 	op.CompPkeyExpr = preCtx.CompPkeyExpr
 	op.ClusterByExpr = preCtx.ClusterByExpr
 	op.ColOffset = preCtx.ColOffset
-	if opts := executor.InternalInsertFromContext(proc.Ctx); opts.IsCopyTarget(schemaName, preCtx.TableDef.Name) {
+	opts := executor.InternalInsertFromContext(proc.Ctx)
+	if opts.IsCopyTarget(schemaName, preCtx.TableDef.Name) || opts.IsRepartitionTarget(schemaName, preCtx.TableDef.Name) {
 		op.PreservedAutoCols = opts.PreservedAutoCols
 	}
 	op.RejectZeroTemporal, err = util.RejectZeroTemporalWritePolicy(proc)
