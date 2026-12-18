@@ -85,18 +85,21 @@ func (w *waiter) TypeName() string {
 
 // waiter is used to allow locking operations to wait for the previous
 // lock to be released if a conflict is encountered.
+var nextWaitGeneration atomic.Uint64
+
 type waiter struct {
 	// belong to which txn
-	txn           pb.WaitTxn
-	waitFor       [][]byte
-	conflictKey   *atomic.Pointer[[]byte]
-	lt            *atomic.Pointer[localLockTable]
-	status        *atomic.Int32
-	refCount      *atomic.Int32
-	c             chan notifyValue
-	event         event
-	waitAt        atomic.Value
-	enableChecker bool
+	txn            pb.WaitTxn
+	waitGeneration atomic.Uint64
+	waitFor        [][]byte
+	conflictKey    *atomic.Pointer[[]byte]
+	lt             *atomic.Pointer[localLockTable]
+	status         *atomic.Int32
+	refCount       *atomic.Int32
+	c              chan notifyValue
+	event          event
+	waitAt         atomic.Value
+	enableChecker  bool
 
 	// lockWaitTimeout is the session-level SET lock_wait_timeout value.
 	// A zero value means no caller timeout was attached at this raw lock-table
@@ -131,6 +134,14 @@ func (w *waiter) String() string {
 		hex.EncodeToString(w.txn.TxnID),
 		w,
 		w.refCount.Load())
+}
+
+func (w *waiter) waitTxn() pb.WaitTxn {
+	txn := w.txn
+	if generation := w.waitGeneration.Load(); generation != 0 {
+		txn.WaitGeneration = generation
+	}
+	return txn
 }
 
 func (w *waiter) isTxn(txnID []byte) bool {
@@ -350,6 +361,7 @@ func (w *waiter) reset() {
 	}
 
 	w.txn = pb.WaitTxn{}
+	w.waitGeneration.Store(0)
 	w.event = event{}
 	w.waitFor = w.waitFor[:0]
 	w.conflictKey.Store(nil)

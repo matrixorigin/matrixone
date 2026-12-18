@@ -811,13 +811,12 @@ func (txn *activeTxn) reset() {
 func (txn *activeTxn) abort(
 	waitTxn pb.WaitTxn,
 	err error,
-	logger *log.MOLogger,
+	d *detector,
 ) {
-	// abort is called by deadlock detection, so it is not necessary to lock
 	txn.Lock()
 	defer txn.Unlock()
 
-	logAbortDeadLock(logger, waitTxn, txn)
+	logAbortDeadLock(d.logger, waitTxn, txn)
 
 	// txn already closed
 	if !bytes.Equal(txn.txnID, waitTxn.TxnID) {
@@ -825,11 +824,12 @@ func (txn *activeTxn) abort(
 	}
 
 	txn.deadlockFound = true
+	d.txnAborted(txn.txnID)
 	if len(txn.blockedWaiters) == 0 {
 		return
 	}
 	for _, w := range txn.blockedWaiters {
-		w.notify(notifyValue{err: err}, logger)
+		w.notify(notifyValue{err: err}, d.logger)
 	}
 }
 
@@ -1053,7 +1053,7 @@ func (txn *activeTxn) fetchWhoWaitingMe(
 						if !w.isBlocking() || w.isTxn(txnID) {
 							return true
 						}
-						hasDeadLock = !waiters(w.txn, waiterAddress)
+						hasDeadLock = !waiters(w.waitTxn(), waiterAddress)
 						return !hasDeadLock
 					})
 				}); err != nil {

@@ -39,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/mergeutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -286,7 +287,7 @@ func handleDelsOnLCA(
 		// created for the corresponding account/db/table, catalog lookup at that
 		// timestamp may fail with unknown db/table even though the caller already
 		// knows the stable table ID.
-		mots := fmt.Sprintf("{MO_TS=%d} ", snapshot.PhysicalTime)
+		mots := fmt.Sprintf("{MO_TS='%s'} ", snapshotTS.ToString())
 		var pkNames []string
 		if tblStuff.def.pkKind == fakeKind {
 			// The synthetic hash column is internal and cannot be renamed.
@@ -996,9 +997,12 @@ func hashDiff(
 		sourceKeys = dataBranchKeySet{pickKeyHashmap}
 		destinationKeys = sourceKeys
 	}
-	// MERGE writes only keys affected on the source. Fake primary keys
-	// represent row versions and still require full destination comparison.
-	buildSourceFirst := copt.merge && dagInfo.hasLCA() && !tblStuff.lcaHasZeroHistory && tblStuff.def.pkKind != fakeKind
+	// MERGE and restored ACCEPT write only keys affected on the source.
+	// Reuse that key scope so restored ACCEPT does not index every
+	// materialized destination row when the bounded source window is small.
+	restoredDelta := dagInfo.restoredPick != nil && dagInfo.restoredPick.applySourceDelta
+	mergeDelta := copt.merge && dagInfo.hasLCA() && !tblStuff.lcaHasZeroHistory
+	buildSourceFirst := (mergeDelta || restoredDelta) && tblStuff.def.pkKind != fakeKind
 	var mergeHashmapOptions []databranchutils.BranchHashmapOption
 	if copt.merge && dagInfo.hasLCA() {
 		// Reconciliation and insert matching probe keys in batches. Use the
@@ -1095,7 +1099,12 @@ func hashDiff(
 	}
 
 	diffStart := time.Now()
-	if !dagInfo.hasLCA() || tblStuff.lcaHasZeroHistory {
+	if !dagInfo.hasSharedCollectionHistory() || tblStuff.lcaHasZeroHistory {
+		if tblStuff.pickSourceBefore.relation != nil && tarTombstoneHashmap.ItemCount() > 0 {
+			if err = resolveRestoredPickSourceDelta(ctx, ses, bh, tblStuff, emit, tarDataHashmap, tarTombstoneHashmap); err != nil {
+				return
+			}
+		}
 		if err = hashDiffIfNoLCA(
 			ctx, ses, tblStuff, copt, emit,
 			tarDataHashmap, tarTombstoneHashmap,
@@ -1554,7 +1563,16 @@ func hashDiffIfHasLCA(
 					}
 					return diffSideTarget
 				}(),
-				tmpCh, branchTS, copt.expandUpdate, hashmap1, hashmap2, skippedConflicts,
+				func(wrapped batchWithKind) error {
+					select {
+					case <-newCtx.Done():
+						tblStuff.retPool.releaseRetBatch(wrapped.batch, false)
+						return newCtx.Err()
+					case tmpCh <- wrapped:
+						return nil
+					}
+				},
+				branchTS, copt.expandUpdate, false, hashmap1, hashmap2, skippedConflicts,
 			); err3 != nil {
 				atomicErr.Store(err3)
 			}
@@ -1770,10 +1788,152 @@ func compareTupleWithBatchRow(
 	return 0, nil
 }
 
+// ACCEPT can apply a source patch when no common data baseline can be
+// replayed. Probe the source before the first collected change, then match
+// surviving inserts and updates against the destination's current rows.
+func resolveRestoredPickSourceDelta(
+	ctx context.Context, ses *Session, bh BackgroundExec,
+	tables tableStuff, emit emitFunc,
+	data, tombstones databranchutils.BranchHashmap,
+) error {
+	before := tables.pickSourceBefore
+	id := before.relation.GetTableID(ctx)
+	ts := before.at.ToTimestamp()
+	rel, err := getRelationById(ctx, ses, bh, id, &plan.Snapshot{
+		Tenant: &plan.SnapshotTenant{TenantID: ses.GetAccountId()},
+		TS:     &ts,
+	})
+	if isMissingDataBranchRelationByID(err) {
+		// A root created after the lower bound has no old rows. Require
+		// creation evidence before treating a missing catalog row as empty.
+		creation, creationErr := getTablesCreationCommitTS(ctx, ses, before.relation, before.relation, []types.TS{before.end, before.end})
+		if creationErr == nil && len(creation) != 0 && creation[0].GT(&before.at) {
+			return nil
+		}
+	}
+	if err != nil {
+		return err
+	}
+	probe, err := restoredPickBeforeProbe(ctx, ses, bh, tables, rel)
+	if err != nil {
+		return err
+	}
+	return findDeleteAndUpdateBat(
+		ctx, ses, bh, probe, tables.tarRel.GetTableName(), diffSideTarget,
+		func(wrapped batchWithKind) error {
+			_, err := emitBatch(emit, wrapped, false, tables.retPool)
+			return err
+		},
+		before.at, false, true, data, tombstones, nil,
+	)
+}
+
+// Follow the source's schema lineage to the exact generation and snapshot
+// being probed. A COPY rename can change both recorded names while keeping
+// the column identity across the edge.
+func restoredPickBeforeProbe(
+	ctx context.Context, ses *Session, bh BackgroundExec, tables tableStuff, before engine.Relation,
+) (tableStuff, error) {
+	path := tables.pickSourceBefore.path
+	start := slices.Index(path.ids, before.GetTableID(ctx))
+	if start < 0 {
+		return tableStuff{}, moerr.NewInternalError(ctx, "data branch: before-state relation is absent from the source lineage")
+	}
+	path = path.from(start)
+	tarSP, _ := tables.resolvedSnapshots(ses)
+	targetDef := tables.tarRel.GetTableDef(ctx)
+	defs, _, err := dataBranchPathTableDefs(ctx, ses, bh, tables.tarRel, targetDef, tarSP, path.ids, path.times)
+	if err != nil {
+		return tableStuff{}, err
+	}
+	// The lower bound can also precede an in-place rename in the first
+	// physical generation. Include both observations of that generation.
+	defs = append([]*plan2.TableDef{before.GetTableDef(ctx)}, defs...)
+	lineageOnly := append([]bool{false, false}, path.lineageOnly[1:]...)
+	probe := tables
+	probe.lcaRel = before
+	probe.def.lcaColNames = make([]string, len(tables.def.colNames))
+	probe.def.tarOnlyIdxes = slices.Clone(tables.def.tarOnlyIdxes)
+	for idx, name := range tables.def.colNames {
+		if slices.Contains(tables.def.tarOnlyIdxes, idx) {
+			continue
+		}
+		col := catalog.FindColumnByName(targetDef, name)
+		reaches, old, _ := dataBranchColumnReachesLCA(defs, lineageOnly, col)
+		if !reaches {
+			// An unproven historical column must not fall back to a name
+			// match, which may pick an older DROP/ADD generation.
+			probe.def.tarOnlyIdxes = append(probe.def.tarOnlyIdxes, idx)
+			continue
+		}
+		probe.def.lcaColNames[idx] = old.Name
+	}
+	return probe, nil
+}
+
+func classifyRestoredPickSourceRows(
+	ctx context.Context, ses *Session, tables tableStuff, name string,
+	send func(batchWithKind) error, data databranchutils.BranchHashmap, before *batch.Batch,
+) error {
+	defer func() {
+		if before != nil {
+			tables.retPool.releaseRetBatch(before, false)
+		}
+	}()
+	if before.RowCount() == 0 {
+		return nil
+	}
+	pk := before.Vecs[tables.def.pkColIdx]
+	current, err := data.GetByVectorsWithContext(ctx, []*vector.Vector{pk})
+	if err != nil {
+		return err
+	}
+	var deletes, unchanged []int64
+	for i, match := range current {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !match.Exists {
+			deletes = append(deletes, int64(i))
+			continue
+		}
+		if len(match.Rows) == 1 {
+			row, _, err := data.DecodeRow(match.Rows[0])
+			if err != nil {
+				return err
+			}
+			cmp, err := compareTupleWithBatchRow(tables, row, before, i, tables.def.pkKind != fakeKind)
+			if err != nil {
+				return err
+			}
+			if cmp == 0 {
+				unchanged = append(unchanged, int64(i))
+			}
+		}
+	}
+	if len(unchanged) > 0 {
+		keys := vector.NewVec(*pk.GetType())
+		defer keys.Free(ses.proc.Mp())
+		if err = keys.Union(pk, unchanged, ses.proc.Mp()); err != nil {
+			return err
+		}
+		if _, err = data.PopByVectorsStream(ctx, []*vector.Vector{keys}, false, nil); err != nil {
+			return err
+		}
+	}
+	if len(deletes) == 0 {
+		return nil
+	}
+	before.Shrink(deletes, false)
+	wrapped := batchWithKind{batch: before, name: name, kind: diffDelete, side: diffSideTarget}
+	before = nil
+	return send(wrapped)
+}
+
 func findDeleteAndUpdateBat(
 	ctx context.Context, ses *Session, bh BackgroundExec,
-	tblStuff tableStuff, tblName string, side int, tmpCh chan batchWithKind, branchTS types.TS,
-	expandUpdate bool,
+	tblStuff tableStuff, tblName string, side int, send func(batchWithKind) error, branchTS types.TS,
+	expandUpdate, retainChangedRows bool,
 	dataHashmap, tombstoneHashmap databranchutils.BranchHashmap,
 	skippedConflicts dataBranchKeySet,
 ) (err error) {
@@ -1790,25 +1950,14 @@ func findDeleteAndUpdateBat(
 			tBat1 = tblStuff.retPool.acquireRetBatch(tblStuff, true)
 		)
 
-		send := func(bwk batchWithKind) error {
-			select {
-			case <-ctx.Done():
-				tblStuff.retPool.releaseRetBatch(bwk.batch, false)
-				return ctx.Err()
-			case tmpCh <- bwk:
-				return nil
-			}
-		}
-
 		processBatch := func(tombBat *batch.Batch) error {
+			defer tblStuff.retPool.releaseRetBatch(tombBat, true)
 			if len(skippedConflicts) != 0 {
 				if err := skippedConflicts.discardSkippedUpdates(ctx, tombBat, dataHashmap, ses.proc.Mp()); err != nil {
-					tblStuff.retPool.releaseRetBatch(tombBat, true)
 					return err
 				}
 			}
 			if tombBat.RowCount() == 0 {
-				tblStuff.retPool.releaseRetBatch(tombBat, true)
 				return nil
 			}
 
@@ -1816,7 +1965,6 @@ func findDeleteAndUpdateBat(
 				ctx, ses, bh, tombBat, tblStuff, branchTS.ToTimestamp(),
 			)
 			if err2 != nil {
-				tblStuff.retPool.releaseRetBatch(tombBat, true)
 				return err2
 			}
 
@@ -1829,7 +1977,6 @@ func findDeleteAndUpdateBat(
 					keyBytes := tombBat.Vecs[2].GetBytesAt(i)
 					var dataRet databranchutils.GetResult
 					if dataRet, err2 = dataHashmap.GetByEncodedKey(ctx, keyBytes); err2 != nil {
-						tblStuff.retPool.releaseRetBatch(tombBat, true)
 						tblStuff.retPool.releaseRetBatch(dBat, false)
 						return err2
 					}
@@ -1840,7 +1987,6 @@ func findDeleteAndUpdateBat(
 					for _, row := range dataRet.Rows {
 						var liveTuple types.Tuple
 						if liveTuple, _, err2 = dataHashmap.DecodeRow(row); err2 != nil {
-							tblStuff.retPool.releaseRetBatch(tombBat, true)
 							tblStuff.retPool.releaseRetBatch(dBat, false)
 							return err2
 						}
@@ -1860,13 +2006,15 @@ func findDeleteAndUpdateBat(
 					}
 					var removed int
 					if removed, err2 = dataHashmap.PopByEncodedKeyValue(ctx, keyBytes, matchedRow, false); err2 != nil {
-						tblStuff.retPool.releaseRetBatch(tombBat, true)
 						tblStuff.retPool.releaseRetBatch(dBat, false)
 						return err2
 					}
 					removedLiveRows += removed
 				}
-				tblStuff.retPool.releaseRetBatch(tombBat, true)
+			}
+
+			if retainChangedRows {
+				return classifyRestoredPickSourceRows(ctx, ses, tblStuff, tblName, send, dataHashmap, dBat)
 			}
 
 			// find update
