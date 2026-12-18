@@ -185,6 +185,30 @@ life: neither a rerun nor a new push (an empty commit, an amend, a rebase)
 changes which tests run under `-race`, so a race cannot be dodged by
 retrying. `0` runs no rotated test under `-race`; `1` runs all of them.
 
+**Touched tests always race.** On top of the bucket, the tests a pull
+request touches run under `-race` on every run of that PR
+(`UT_RACE_TOUCHED=1`, the default). run_ut.sh diffs `*_test.go` from the
+merge base with the PR's base commit (from the GitHub event; a shallow
+checkout fetches the base and deepens until the merge base resolves) and
+passes the diff to `racyroots -touched`:
+
+- a root is touched when its own lines changed, or when it reaches a changed
+  declaration of the same package's test files (a helper, a helper's helper,
+  a test table, a type, a method) through the names it mentions; names are
+  matched without types, which can only add tests;
+- a changed `TestMain` or `init` touches every root of the package; a new
+  (or renamed) test file touches all its roots; deleted files and import-only
+  edits touch nothing;
+- a package run by `go test` (light, HNSW, resource-heavy) is touched when
+  any of its test files changed, and races whole.
+
+Helpers in other packages (shared test utilities) and production code are
+not followed. Editing a test can only add race coverage, so this cannot be
+used to dodge the bucket. Outside a PR, `UT_RACE_TOUCHED_BASE` (a local ref
+such as `upstream/main`) or `UT_RACE_TOUCHED_DIFF` (a ready unified diff)
+supplies the change; without one, or when the merge base cannot be found,
+only the bucket races.
+
 **Units per stage (`UT_RACE_SCOPE=rotate`).**
 
 | Stage | Unit | Without `-race` |
