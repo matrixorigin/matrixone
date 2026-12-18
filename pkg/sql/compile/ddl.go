@@ -2557,6 +2557,28 @@ func (c *Compile) reclaimBranchProtectSnapshots(deadTIDs []uint64) (bool, error)
 	)
 }
 
+// Probe before mutating so ordinary DROP does not write to the origins table.
+func (c *Compile) reclaimDroppedBranchOrigin(logicalID uint64) error {
+	predicate := fmt.Sprintf(" from mo_catalog.%s where logical_id=%d", catalog.MO_BRANCH_ORIGIN, logicalID)
+	result, err := c.runSqlWithResult("select logical_id"+predicate, int32(catalog.System_Account))
+	if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
+		return nil // A rolling upgrade may still be creating this catalog.
+	}
+	if err != nil {
+		return err
+	}
+	present := false
+	result.ReadRows(func(n int, _ []*vector.Vector) bool {
+		present = present || n > 0
+		return !present
+	})
+	result.Close()
+	if !present {
+		return nil
+	}
+	return c.runSqlWithSystemTenant("delete" + predicate)
+}
+
 func (c *Compile) markBranchTablesDeleted(ids string) error {
 	return c.runSqlWithSystemTenant(fmt.Sprintf(
 		"update %s.%s set table_deleted = true where table_id in (%s)",
@@ -3591,6 +3613,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		WithInheritedChecks(tree.InheritedChecks(tableDef)).
 		WithInheritedGenerated(tree.InheritedGeneratedForReplay(tableDef)).
 		WithReplacementTable(identity)
+	dropOpts = dropOpts.WithReplacementTable(identity)
 	var createExecOpts executor.Options
 	var columnOrigins map[string]api.CopyColumnIdentity
 	if protectQueryPublication && identity.LogicalID != 0 {
@@ -4129,6 +4152,15 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 		}
 	}
 
+	if !isTemp && !isView && !needSkipDbs[dbName] {
+		logicalID := rel.GetTableIdentity().LogicalID
+		if logicalID != 0 && c.replacementTable.LogicalID != logicalID {
+			if err := c.reclaimDroppedBranchOrigin(logicalID); err != nil {
+				return err
+			}
+		}
+	}
+
 	if c.alterCopyLineageReplacement {
 		// Scoped COPY retires its exact source row. An active historical
 		// component already has its successor, and ordinary compaction
@@ -4361,6 +4393,19 @@ func (c *Compile) queryPublicationTableRestoreSource(clone *table_clone.TableClo
 	}, nil
 }
 
+// RestoreCloneReceipt identifies the physical and logical source actually bound
+// by a successful restore CLONE.
+type RestoreCloneReceipt struct {
+	SourcePhysicalID uint64
+	SourceLogicalID  uint64
+}
+
+type restoreCloneReceiptKey struct{}
+
+func WithRestoreCloneReceipt(ctx context.Context, receipt *RestoreCloneReceipt) context.Context {
+	return context.WithValue(ctx, restoreCloneReceiptKey{}, receipt)
+}
+
 func (s *Scope) TableClone(c *Compile) error {
 	var (
 		err error
@@ -4392,7 +4437,18 @@ func (s *Scope) TableClone(c *Compile) error {
 		}
 	}
 
-	return s.RestoreTable(c, clonePlan)
+	if err := s.RestoreTable(c, clonePlan); err != nil {
+		return err
+	}
+	if receipt, ok := c.proc.Ctx.Value(restoreCloneReceiptKey{}).(*RestoreCloneReceipt); ok {
+		source := clonePlan.GetSrcTableDef()
+		receipt.SourcePhysicalID = source.GetTblId()
+		receipt.SourceLogicalID = source.GetLogicalId()
+		if receipt.SourceLogicalID == 0 {
+			receipt.SourceLogicalID = receipt.SourcePhysicalID
+		}
+	}
+	return nil
 }
 
 // A child restored after its parent still carries the key from the snapshot.
