@@ -476,9 +476,6 @@ func runSql(sqlproc *SqlProcess, sql string, optimizerHints string) (executor.Re
 		// SqlCtx is the background entry point (no frontend session) —
 		// inherits the default IsFrontend=false (i.e. background).
 		opts := executor.Options{}.
-			// All runSql and runSqlWithResult is a part of input sql, can not incr statement.
-			// All these sub-sql's need to be rolled back and retried en masse when they conflict in pessimistic mode
-			WithDisableIncrStatement().
 			WithTxn(sqlctx.Txn()).
 			WithDatabase(sqlproc.executionDatabase("")).
 			WithAccountID(accountId).
@@ -487,6 +484,11 @@ func runSql(sqlproc *SqlProcess, sql string, optimizerHints string) (executor.Re
 			WithIndexRelationPolicy(sqlproc.IndexRelationPolicy).
 			WithIndexMaintenanceSpec(sqlproc.IndexMaintenanceSpec).
 			WithIndexMaintenanceValidator(sqlproc.IndexMaintenanceValidator)
+		// Borrowed transactions must retry with their enclosing statement.
+		// Standalone catalog commands own their statement and need normal RC retries.
+		if opts.HasExistsTxn() {
+			opts = opts.WithDisableIncrStatement()
+		}
 		return exec.Exec(execCtx, sql, opts)
 
 	}
