@@ -148,6 +148,11 @@ var (
 		"end_at=? where task_id=?"
 
 	heartbeatDaemonTask = "update sys_daemon_task set last_heartbeat=? where task_id=?"
+	heartbeatISCPTask   = heartbeatDaemonTask + " and task_runner=?"
+	// An admitted FT2 writer publishes against the exact Running job and LSN.
+	// Revoke that admission with the daemon transition, leaving its retry
+	// cursor and initialization stage intact.
+	revokeISCPAdmissions = "update mo_catalog.mo_iscp_log set job_state=3 where drop_at is null and job_state=2 and json_extract(job_status, '$.TaskID')=?"
 
 	deleteDaemonTask = "delete from sys_daemon_task where 1=1"
 
@@ -1607,6 +1612,11 @@ func (m *mysqlTaskStorage) RunUpdateDaemonTask(ctx context.Context, tasks []task
 			if err != nil {
 				return err
 			}
+			if affected == 1 && t.Metadata.Executor == task.TaskCode_ISCPExecutor {
+				if _, err := db.ExecContext(ctx, revokeISCPAdmissions, t.ID); err != nil {
+					return err
+				}
+			}
 			n += int(affected)
 			return nil
 		}()
@@ -1628,15 +1638,40 @@ func (m *mysqlTaskStorage) UpdateDaemonTaskStatus(
 	if taskFrameworkDisabled() {
 		return 0, nil
 	}
-	return m.RunUpdateDaemonTaskStatus(
-		ctx,
-		taskID,
-		status,
-		updateAt,
-		endAt,
-		m.db,
-		conditions...,
-	)
+	switch status {
+	case task.TaskStatus_Canceled, task.TaskStatus_Error, task.TaskStatus_Completed:
+		// A terminal ISCP transition can be executed by a foreign runner
+		// that cannot drain the old worker. Revoke its durable claims in
+		// the same transaction and lock order as a takeover.
+	default:
+		return m.RunUpdateDaemonTaskStatus(ctx, taskID, status, updateAt, endAt, m.db, conditions...)
+	}
+
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	n, err := m.RunUpdateDaemonTaskStatus(ctx, taskID, status, updateAt, endAt, tx, conditions...)
+	if err != nil {
+		return 0, err
+	}
+	if n == 1 {
+		var code task.TaskCode
+		if err := tx.QueryRowContext(ctx, "select task_metadata_executor from sys_daemon_task where task_id=?", taskID).Scan(&code); err != nil {
+			return 0, err
+		}
+		if code == task.TaskCode_ISCPExecutor {
+			if _, err := tx.ExecContext(ctx, revokeISCPAdmissions, taskID); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 func (m *mysqlTaskStorage) RunUpdateDaemonTaskStatus(
@@ -1817,10 +1852,13 @@ func (m *mysqlTaskStorage) HeartbeatDaemonTask(ctx context.Context, tasks []task
 				lastHeartbeat = t.LastHeartbeat
 			}
 
-			exec, err := tx.ExecContext(ctx, heartbeatDaemonTask,
-				lastHeartbeat,
-				t.ID,
-			)
+			query := heartbeatDaemonTask
+			args := []any{lastHeartbeat, t.ID}
+			if t.Metadata.Executor == task.TaskCode_ISCPExecutor {
+				query = heartbeatISCPTask
+				args = append(args, t.TaskRunner)
+			}
+			exec, err := tx.ExecContext(ctx, query, args...)
 			if err != nil {
 				return err
 			}

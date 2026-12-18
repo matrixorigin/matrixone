@@ -29,6 +29,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -75,7 +77,7 @@ func ExecuteIterationWithRuntime(
 	iterCtx *IterationContext,
 	mp *mpool.MPool,
 ) (err error) {
-	iterCtx = runtime.filterFencedIteration(iterCtx)
+	iterCtx = runtime.skipFencedJobs(iterCtx)
 	if iterCtx == nil {
 		return nil
 	}
@@ -83,27 +85,19 @@ func ExecuteIterationWithRuntime(
 	defer packer.Close()
 
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, catalog.System_Account)
+	ctx = runtime.withIterationLease(ctx)
 	ctxWithoutTimeout := ctx
 	ctx, cancel := context.WithTimeoutCause(ctx, time.Hour, moerr.NewInternalErrorNoCtx("iscp iteration timeout"))
 	defer cancel()
 
-	nowTs := cnEngine.LatestLogtailAppliedTime()
-	createByOpt := client.WithTxnCreateBy(
-		0,
-		"",
-		"iscp iteration",
-		0)
-	txnOp, err := cnTxnClient.New(ctx, nowTs, createByOpt)
-	if txnOp != nil {
-		defer txnOp.Commit(ctx)
-	}
+	txnOp, err := getTxn(ctx, cnEngine, cnTxnClient, "iscp iteration")
 	if err != nil {
-		return
+		return err
 	}
-	err = cnEngine.New(ctx, txnOp)
-	if err != nil {
-		return
-	}
+	defer func() {
+		// This transaction owns only the source/catalog view.
+		err = finishISCPTransaction(ctx, txnOp, err)
+	}()
 
 	statuses := make([]*JobStatus, len(iterCtx.jobNames))
 	jobSpecs, prevStatus, err := GetJobSpecs(
@@ -126,6 +120,11 @@ func ExecuteIterationWithRuntime(
 		}
 		return
 	}
+	iterCtx, jobSpecs, prevStatus, err = skipPublishedJobs(ctx, cnUUID, txnOp, iterCtx, jobSpecs, prevStatus)
+	if err != nil || iterCtx == nil {
+		return err
+	}
+	statuses = statuses[:len(iterCtx.jobNames)]
 	preLSN := make([]uint64, len(iterCtx.jobNames))
 	for i := range iterCtx.jobNames {
 		preLSN[i] = iterCtx.lsn[i] - 1
@@ -135,8 +134,7 @@ func ExecuteIterationWithRuntime(
 	for i := range prevStatus {
 		if prevStatus[i].Stage == JobStage_Init && jobSpecs[i].ConsumerInfo.InitSQL != "" {
 			if len(iterCtx.jobNames) != 1 {
-				errMsg := "init sql is not supported for multiple jobs"
-				FlushPermanentErrorMessage(
+				return FlushPermanentErrorMessage(
 					ctx,
 					cnUUID,
 					cnEngine,
@@ -148,7 +146,7 @@ func ExecuteIterationWithRuntime(
 					iterCtx.lsn,
 					statuses,
 					types.MaxTs(),
-					errMsg,
+					"init sql is not supported for multiple jobs",
 					preLSN,
 				)
 			}
@@ -157,6 +155,32 @@ func ExecuteIterationWithRuntime(
 		}
 	}
 	if needInit {
+		info := &jobSpecs[0].ConsumerInfo
+		if info.ConsumerType == int8(ConsumerType_IndexSync) && info.IndexName != "" && info.SrcTable.DBName != "" {
+			srcCtx := defines.AttachAccountId(ctx, iterCtx.accountID)
+			db, e := cnEngine.Database(srcCtx, info.SrcTable.DBName, txnOp)
+			if e != nil {
+				return e
+			}
+			rel, e := db.Relation(srcCtx, info.SrcTable.TableName, nil)
+			if e != nil {
+				return e
+			}
+			if rel.GetTableID(srcCtx) != iterCtx.tableID {
+				return moerr.NewInternalError(ctx, "iscp source relation changed")
+			}
+			tableDef := rel.CopyTableDef(srcCtx)
+			for _, idx := range tableDef.Indexes {
+				if idx.IndexName == info.IndexName && idx.IndexAlgo == catalog.MoIndexFullText2Algo.ToString() {
+					err := executeFulltext2Init(ctx, runtime, cnUUID, cnEngine, cnTxnClient, iterCtx, db, tableDef, info)
+					if errors.Is(err, errInitSQLJobFenced) {
+						runtime.deferFencedJobRepair(iterCtx, 0)
+						return nil
+					}
+					return err
+				}
+			}
+		}
 		err = runInitSQLWithRuntime(
 			ctx,
 			runtime,
@@ -174,12 +198,14 @@ func ExecuteIterationWithRuntime(
 		)
 		if err != nil {
 			if errors.Is(err, errInitSQLJobFenced) {
+				runtime.deferFencedJobRepair(iterCtx, 0)
 				return nil
 			}
 			return
 		}
-		statuses[0] = prevStatus[0]
-		statuses[0].Stage = JobStage_Running
+		completedStatus := *prevStatus[0]
+		completedStatus.Stage = JobStage_Running
+		statuses[0] = &completedStatus
 		err = retry(
 			ctx,
 			func() error {
@@ -194,7 +220,7 @@ func ExecuteIterationWithRuntime(
 					iterCtx.jobIDs,
 					iterCtx.lsn,
 					statuses,
-					iterCtx.fromTS,
+					previousWatermark(iterCtx.fromTS),
 					ISCPJobState_Completed,
 					preLSN,
 				)
@@ -269,9 +295,14 @@ func ExecuteIterationWithRuntime(
 			DBName:    dbName,
 			TableName: tableName,
 		}
-		consumers[i], err = NewConsumer(cnUUID, cnEngine, cnTxnClient, rel.CopyTableDef(ctx), jobID, &jobSpecs[i].ConsumerInfo)
+		consumers[i], err = NewConsumer(cnUUID, cnEngine, cnTxnClient, tableDef, jobID, &jobSpecs[i].ConsumerInfo)
 		if err != nil {
 			return
+		}
+		if consumer, ok := consumers[i].(*IndexConsumer); ok && consumer.ownsSnapshotPublication() {
+			if err = consumer.captureFulltext2Output(ctxWithAccount, db); err != nil {
+				return
+			}
 		}
 	}
 
@@ -288,26 +319,18 @@ func ExecuteIterationWithRuntime(
 		typ = ISCPDataType_Snapshot
 	}
 
-	err = FlushJobStatusOnIterationState(
-		ctx,
-		cnUUID,
-		cnEngine,
-		cnTxnClient,
-		iterCtx.accountID,
-		iterCtx.tableID,
-		iterCtx.jobNames,
-		iterCtx.jobIDs,
-		iterCtx.lsn,
-		statuses,
-		iterCtx.fromTS,
-		ISCPJobState_Running,
-		preLSN,
-	)
+	err = admitIteration(ctx, cnUUID, cnEngine, cnTxnClient, iterCtx, statuses, preLSN)
 	if err != nil {
-		return
+		if runtime != nil {
+			for i := range iterCtx.jobNames {
+				runtime.deferFencedJobRepair(iterCtx, i)
+			}
+			return nil
+		}
+		return err
 	}
 
-	runISCPTaskIterationConsumers(
+	needsRecovery := runISCPTaskIterationConsumers(
 		ctxWithoutTimeout,
 		runtime,
 		iterCtx,
@@ -322,16 +345,20 @@ func ExecuteIterationWithRuntime(
 		delTSColIdx,
 		delCompositedPkColIdx,
 	)
+	var publicationErr error
 	for i, status := range statuses {
-		if runtime != nil && runtime.IsJobFenced(NewJobRuntimeKey(iterCtx.accountID, iterCtx.tableID, iterCtx.jobNames[i], iterCtx.jobIDs[i])) {
+		if needsRecovery[i] || (runtime != nil && runtime.IsJobFenced(NewJobRuntimeKey(iterCtx.accountID, iterCtx.tableID, iterCtx.jobNames[i], iterCtx.jobIDs[i]))) {
+			runtime.deferFencedJobRepair(iterCtx, i)
 			continue
 		}
-		if status.ErrorCode != 0 || typ == ISCPDataType_Snapshot {
+		consumer, indexConsumer := consumers[i].(*IndexConsumer)
+		ownsSnapshot := indexConsumer && consumer.ownsSnapshotPublication()
+		if status.ErrorCode != 0 || (typ == ISCPDataType_Snapshot && !ownsSnapshot) {
 			state := ISCPJobState_Completed
 			if status.PermanentlyFailed() {
 				state = ISCPJobState_Error
 			}
-			watermark := status.From
+			watermark := previousWatermark(status.From)
 			if status.ErrorCode == 0 {
 				watermark = status.To
 			}
@@ -351,11 +378,12 @@ func ExecuteIterationWithRuntime(
 					"ISCP-Task iteration flush job status failed",
 					zap.Error(err),
 				)
+				publicationErr = errors.Join(publicationErr, errIterationNeedsRecovery, err)
 			}
 		}
 	}
 
-	return nil
+	return publicationErr
 }
 
 func runISCPTaskIterationConsumers(
@@ -372,7 +400,7 @@ func runISCPTaskIterationConsumers(
 	insCompositedPkColIdx int,
 	delTSColIdx int,
 	delCompositedPkColIdx int,
-) {
+) []bool {
 	ctxWithCancel, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -381,7 +409,7 @@ func runISCPTaskIterationConsumers(
 		if consumers[i] == nil {
 			continue
 		}
-		dataRetrievers[i] = NewDataRetriever(
+		retriever := NewDataRetriever(
 			ctxWithCancel,
 			iterCtx.accountID,
 			iterCtx.tableID,
@@ -391,7 +419,11 @@ func runISCPTaskIterationConsumers(
 			iterCtx.lsn[i],
 			typ,
 		)
-		defer dataRetrievers[i].Close()
+		if consumer, ok := consumers[i].(*IndexConsumer); ok {
+			retriever.atomicOutput = consumer.ownsSnapshotPublication()
+		}
+		dataRetrievers[i] = retriever
+		defer retriever.Close()
 	}
 
 	allocateAtomicBatchIfNeed := func(atomicBatch *AtomicBatch) *AtomicBatch {
@@ -416,7 +448,12 @@ func runISCPTaskIterationConsumers(
 			default:
 			}
 			var data *ISCPData
-			insertData, deleteData, currentHint, err := changes.Next(ctxWithCancel, mp)
+			var insertData, deleteData *batch.Batch
+			var currentHint engine.ChangesHandle_Hint
+			var err error
+			if changes != nil {
+				insertData, deleteData, currentHint, err = changes.Next(ctxWithCancel, mp)
+			}
 			if insertData != nil {
 				dataLength += insertData.RowCount()
 			}
@@ -426,6 +463,12 @@ func runISCPTaskIterationConsumers(
 				objectio.WaitForISCPExecutorFault(ctxWithCancel, msg)
 			}
 			if err != nil {
+				if insertData != nil {
+					insertData.Clean(mp)
+				}
+				if deleteData != nil {
+					deleteData.Clean(mp)
+				}
 				jobNames := ""
 				for _, jobName := range iterCtx.jobNames {
 					jobNames = fmt.Sprintf("%s%s, ", jobNames, jobName)
@@ -505,6 +548,7 @@ func runISCPTaskIterationConsumers(
 		}
 	}()
 
+	needsRecovery := make([]bool, len(consumers))
 	waitGroups := make([]sync.WaitGroup, len(consumers))
 	for i, consumerEntry := range consumers {
 		if dataRetrievers[i] == nil {
@@ -513,8 +557,8 @@ func runISCPTaskIterationConsumers(
 		waitGroups[i].Add(1)
 		go func(i int) {
 			defer waitGroups[i].Done()
-			consumerCtx, consumerCancel := context.WithCancel(ctx)
-			defer consumerCancel()
+			consumerCtx, consumerCancel := context.WithCancelCause(ctx)
+			defer consumerCancel(nil)
 			consumerCtx = context.WithValue(consumerCtx, defines.TenantIDKey{}, catalog.System_Account)
 			var handle *RunningJobConsumer
 			key := NewJobRuntimeKey(iterCtx.accountID, iterCtx.tableID, iterCtx.jobNames[i], iterCtx.jobIDs[i])
@@ -524,10 +568,11 @@ func runISCPTaskIterationConsumers(
 					key,
 					iterCtx.jobIDs[i],
 					iterCtx.lsn[i],
-					consumerCancel,
+					func() { consumerCancel(errInitSQLJobFenced) },
 					dataRetrievers[i].Cancel,
 				)
 				if !ok {
+					needsRecovery[i] = true
 					dataRetrievers[i].Cancel(moerr.NewInternalErrorNoCtx("iscp job consumer canceled"))
 					return
 				}
@@ -537,11 +582,16 @@ func runISCPTaskIterationConsumers(
 				if msg, injected := objectio.ISCPExecutorInjected(); injected && msg == "iscp:after-register-consumer:"+iterCtx.jobNames[i] {
 					logutil.Infof("ISCP-Task injected hook %s", msg)
 				}
-				defer runtime.UnregisterRunningConsumer(handle)
+				defer func() {
+					runtime.UnregisterRunningConsumer(handle)
+					// A DDL rollback may have removed the fence by now.
+					needsRecovery[i] = errors.Is(context.Cause(consumerCtx), errInitSQLJobFenced)
+				}()
 			}
 			err := consumerEntry.Consume(consumerCtx, dataRetrievers[i])
 			if err != nil {
-				if runtime != nil && runtime.IsJobFenced(key) {
+				dataRetrievers[i].SetError(err)
+				if errors.Is(context.Cause(consumerCtx), errInitSQLJobFenced) {
 					return
 				}
 				logutil.Error(
@@ -553,7 +603,6 @@ func runISCPTaskIterationConsumers(
 					zap.String("from", iterCtx.fromTS.ToString()),
 					zap.String("to", iterCtx.toTS.ToString()),
 				)
-				dataRetrievers[i].SetError(err)
 				statuses[i].SetError(err)
 			}
 		}(i)
@@ -564,6 +613,7 @@ func runISCPTaskIterationConsumers(
 
 	cancel()
 	changeHandelWg.Wait()
+	return needsRecovery
 }
 
 func flushFinalJobStatusOnIterationState(
@@ -596,9 +646,9 @@ func flushFinalJobStatusOnIterationState(
 				[]uint64{iterCtx.lsn[jobIdx]},
 			)
 		},
-		SubmitRetryTimes,
+		DefaultRetryTimes,
 		DefaultRetryInterval,
-		SubmitRetryDuration,
+		DefaultRetryDuration,
 	)
 }
 
@@ -618,88 +668,73 @@ var FlushJobStatusOnIterationState = func(
 	prevLSN []uint64,
 ) (err error) {
 	jobStatuses = normalizeJobStatuses(jobStatuses, lsns)
+	if state == ISCPJobState_Running {
+		if exec, ok := ctx.Value(iterationLeaseKey{}).(*ISCPTaskExecutor); ok {
+			for _, status := range jobStatuses {
+				status.TaskID = exec.daemonTaskID
+			}
+		}
+	}
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, catalog.System_Account)
 	ctx, cancel := context.WithTimeoutCause(ctx, time.Minute*5, moerr.NewInternalErrorNoCtx("iscp flush job status timeout"))
 	defer cancel()
-	txnWriter, err := getTxn(ctx, cnEngine, cnTxnClient, "iscp iteration")
-	if err != nil {
-		return
-	}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, txnWriter.Rollback(ctx))
-		} else {
-			err = txnWriter.Commit(ctx)
+	err = runIterationWrite(ctx, cnEngine, cnTxnClient, "iscp iteration status", state == ISCPJobState_Running, func(txnWriter client.TxnOperator) error {
+		for i := range jobNames {
+			if err := FlushStatus(ctx, cnUUID, txnWriter, accountID, tableID, jobNames[i], jobIDs[i],
+				jobStatuses[i], watermark, state, prevLSN[i]); err != nil {
+				return err
+			}
 		}
-		if err != nil {
-			logutil.Error(
-				"ISCP-Task flush job status failed",
-				zap.Uint32("tenantID", accountID),
-				zap.Uint64("tableID", tableID),
-				zap.Strings("jobNames", jobNames),
-				zap.Int8("state", state),
-				zap.Error(err),
-			)
-		}
-	}()
-	for i := range jobNames {
-		err = FlushStatus(
-			ctx,
-			cnUUID,
-			txnWriter,
-			accountID,
-			tableID,
-			jobNames[i],
-			jobIDs[i],
-			jobStatuses[i],
-			watermark,
-			state,
-			prevLSN[i],
-		)
-		if err != nil {
-			return
+		return nil
+	})
+	if err != nil && ctx.Err() == nil {
+		if _, managed := ctx.Value(iterationLeaseKey{}).(*ISCPTaskExecutor); managed {
+			resolved, readErr := reconcileIterationPublication(ctx, cnUUID, cnEngine, cnTxnClient,
+				accountID, tableID, jobNames, jobIDs, jobStatuses, state)
+			if resolved {
+				return nil
+			}
+			err = errors.Join(err, readErr)
 		}
 	}
-	return
+	return err
 }
 
 func FlushStatus(
-	ctx context.Context,
-	cnUUID string,
-	txn client.TxnOperator,
-	tenantId uint32,
-	tableID uint64,
-	jobName string,
-	jobID uint64,
-	jobStatus *JobStatus,
-	watermark types.TS,
-	state int8,
-	prevLSN uint64,
-) (err error) {
-	statusJson, err := MarshalJobStatus(jobStatus)
+	ctx context.Context, cnUUID string, txn client.TxnOperator,
+	tenantID uint32, tableID uint64, jobName string, jobID uint64,
+	jobStatus *JobStatus, watermark types.TS, state int8, prevLSN uint64,
+) error {
+	return updateJobStatus(ctx, cnUUID, txn, tenantID, tableID, jobName, jobID, jobStatus, watermark, state, prevLSN, true)
+}
+
+func updateJobStatus(
+	ctx context.Context, cnUUID string, txn client.TxnOperator,
+	tenantID uint32, tableID uint64, jobName string, jobID uint64,
+	jobStatus *JobStatus, watermark types.TS, state int8, prevLSN uint64, strict bool,
+) error {
+	statusJSON, err := MarshalJobStatus(jobStatus)
 	if err != nil {
-		return
+		return err
 	}
-	sql := cdc.CDCSQLBuilder.ISCPLogUpdateResultSQL(
-		tenantId,
-		tableID,
-		jobName,
-		jobID,
-		watermark,
-		statusJson,
-		state,
-		prevLSN,
-	)
+	sql := cdc.CDCSQLBuilder.ISCPLogUpdateResultSQL(tenantID, tableID, jobName, jobID, watermark, statusJSON, state, prevLSN)
+	if strict {
+		expectedState := ISCPJobState_Completed
+		if jobStatus.LSN == prevLSN {
+			expectedState = ISCPJobState_Running
+		}
+		sql += fmt.Sprintf(" AND job_state = %d", expectedState)
+	}
 	result, err := ExecWithResult(ctx, sql, cnUUID, txn)
 	if err != nil {
-		return
+		return err
 	}
 	defer result.Close()
-	if result.AffectedRows != 1 {
+	if strict && result.AffectedRows != 1 {
 		return moerr.NewInternalErrorNoCtxf("iscp flush status: update affected %d rows for job %s (id=%d), expected 1",
 			result.AffectedRows, jobName, jobID)
 	}
-	return
+	return nil
 }
 
 func normalizeJobStatuses(jobStatuses []*JobStatus, lsns []uint64) []*JobStatus {
@@ -737,8 +772,8 @@ var GetJobSpecs = func(
 		if i > 0 {
 			buf.WriteString(" OR")
 		}
-		buf.WriteString(fmt.Sprintf(" (account_id = %d AND table_id = %d AND job_name = '%s' AND job_id = %d)",
-			tenantId, tableID, jobName, jobIDs[i]))
+		buf.WriteString(fmt.Sprintf(" (account_id = %d AND table_id = %d AND job_name = %s AND job_id = %d AND drop_at IS NULL)",
+			tenantId, tableID, sqlquote.String(jobName), jobIDs[i]))
 	}
 	sql := buf.String()
 	execResult, err := ExecWithResult(ctx, sql, cnUUID, txn)
@@ -756,7 +791,6 @@ var GetJobSpecs = func(
 	}
 	jobSpec = make([]*JobSpec, len(jobName))
 	prevStatus = make([]*JobStatus, len(jobName))
-	var foundRows int
 	var permanentErrMsg string
 	execResult.ReadRows(func(rows int, cols []*vector.Vector) bool {
 		currentJobNames := executor.GetStringRows(cols[0])
@@ -781,13 +815,9 @@ var GetJobSpecs = func(
 				permanentErrMsg = err.Error()
 				return false
 			}
-			foundRows++
 		}
 		return true
 	})
-	if permanentErrMsg == "" && foundRows != len(jobName) {
-		permanentErrMsg = fmt.Sprintf("invalid rows %d, expected %d", foundRows, len(jobName))
-	}
 	if permanentErrMsg != "" {
 		err = FlushPermanentErrorMessage(
 			ctx,
@@ -992,7 +1022,7 @@ func runInitSQLWithRuntime(
 	runtime *ISCPTaskExecutor,
 	iterCtx *IterationContext,
 	run func(context.Context) error,
-) error {
+) (err error) {
 	if run == nil {
 		return nil
 	}
@@ -1000,19 +1030,24 @@ func runInitSQLWithRuntime(
 		return run(ctx)
 	}
 	key := NewJobRuntimeKey(iterCtx.accountID, iterCtx.tableID, iterCtx.jobNames[0], iterCtx.jobIDs[0])
-	initCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	initCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	handle, ok := runtime.RegisterRunningConsumer(
 		key,
 		iterCtx.jobIDs[0],
 		iterCtx.lsn[0],
-		cancel,
+		func() { cancel(errInitSQLJobFenced) },
 		nil,
 	)
 	if !ok {
 		return errInitSQLJobFenced
 	}
-	defer runtime.UnregisterRunningConsumer(handle)
+	defer func() {
+		runtime.UnregisterRunningConsumer(handle)
+		if errors.Is(context.Cause(initCtx), errInitSQLJobFenced) {
+			err = errInitSQLJobFenced
+		}
+	}()
 	return run(initCtx)
 }
 
@@ -1026,39 +1061,26 @@ func ProcessInitSQL(
 	tableName string,
 	indexName string,
 ) (err error) {
+	txnOp, err := getTxn(ctx, cnEngine, cnTxnClient, "iscp process init sql")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		err = finishISCPTransaction(ctx, txnOp, err)
+	}()
+	return processInitSQLInTxn(ctx, cnUUID, cnEngine, txnOp, sql, dbName, tableName, indexName)
+}
+
+func processInitSQLInTxn(ctx context.Context, cnUUID string, cnEngine engine.Engine, txnOp client.TxnOperator,
+	sql, dbName, tableName, indexName string,
+) (err error) {
 	decoded, err := base64.StdEncoding.DecodeString(sql)
 	if err != nil {
-		return
+		return err
 	}
 	sql = string(decoded)
-	nowTs := cnEngine.LatestLogtailAppliedTime()
-	createByOpt := client.WithTxnCreateBy(
-		0,
-		"",
-		"iscp process init sql",
-		0)
-	txnOp, err := cnTxnClient.New(ctx, nowTs, createByOpt)
-	if txnOp != nil {
-		// Commit only when every InitSQL statement succeeded; roll back on any
-		// error so a multi-statement InitSQL (postings-populate + WAND build) is
-		// atomic — a mid-sequence failure must not leave the earlier statements
-		// committed (which an ISCP retry would then re-apply). finishISCPTransaction
-		// runs that commit/rollback under a detached 5-minute timeout context.
-		defer func() {
-			err = finishISCPTransaction(ctx, txnOp, err)
-		}()
-	}
-	// injection is for ut
-
 	if msg, injected := objectio.ISCPExecutorInjected(); injected && msg == "processInitSQLNewTxn" {
-		err = moerr.NewInternalErrorNoCtx(msg)
-	}
-	if err != nil {
-		return
-	}
-	err = cnEngine.New(ctx, txnOp)
-	if err != nil {
-		return
+		return moerr.NewInternalErrorNoCtx(msg)
 	}
 
 	// Fetch the target index's captured build-time session vars from

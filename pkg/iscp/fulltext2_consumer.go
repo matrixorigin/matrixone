@@ -16,13 +16,21 @@ package iscp
 
 import (
 	"context"
+	"errors"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
 // RunFulltext2 is the ISCP consumer loop for the fulltext2 positional index — the
@@ -32,10 +40,6 @@ import (
 // memory is one open segment, not the whole stream. On channel close it appends
 // the spilled segments (+ one delete batch, delete-first) as tag=1 CdcTail frames
 // at the next chunk_id, in one txn, advancing the watermark.
-//
-// CDC/txn-coupled: not exercised by package unit tests (needs a live mo_ctl + CDC
-// pipeline); the engine primitives it calls (Cdc, TailBuilder, NextTailChunkId,
-// TailFileInsertSqls) are unit-tested in pkg/fulltext2.
 func RunFulltext2(c *IndexConsumer, ctx context.Context, errch chan error, r DataRetriever) {
 	w, ok := c.sqlWriter.(*Fulltext2SqlWriter)
 	if !ok {
@@ -87,48 +91,26 @@ func RunFulltext2(c *IndexConsumer, ctx context.Context, errch chan error, r Dat
 					reportIndexConsumerErr(errch, ferr)
 					return
 				}
-				err = sqlexec.RunTxnWithSqlContext(ctx, c.cnEngine, c.cnTxnClient, c.cnUUID, r.GetAccountID(), time.Hour, nil, nil,
-					func(sqlproc *sqlexec.SqlProcess, cbdata any) (err error) {
-						startChunk, err := fulltext2.NextTailChunkId(sqlproc, w.cfg)
-						if err != nil {
-							return err
-						}
-						// The frames are already on disk (TailBuilder spilled them into packed spool
-						// files): persist their bytes, batched at maxInsertTuples rows per
-						// statement ACROSS frames — so a burst of tiny frames costs ~totalChunks/maxInsertTuples
-						// RunSql round-trips in this one txn, not one INSERT per frame. chunk_ids stay
-						// contiguous in frame order, so recency is unchanged.
-						chunkID, err := tb.PersistFinished(sqlproc, w.cfg, startChunk)
-						if err != nil {
-							return err
-						}
-
-						// Per-flush-cycle sink summary: Debug, not Info — a continuously-ingesting index
-						// flushes often, so this would flood production logs at Info (see the 46 GB
-						// stdout incident). Available at Debug when diagnosing CDC ingest.
-						logutil.Debugf("[ftv2-sink] db=%s index=%s type=%d events=%d frames=%d chunk_id=%d..%d",
-							w.cfg.DbName, w.cfg.IndexTable, datatype, nevents, len(segs), startChunk, chunkID)
-						if datatype == ISCPDataType_Tail {
-							sqlctx := sqlproc.SqlCtx
-							return r.UpdateWatermark(sqlproc.GetContext(), sqlctx.GetService(), sqlctx.Txn())
-						}
-						return nil
-					})
+				writeCtx, cancel := context.WithTimeout(defines.AttachAccountId(ctx, r.GetAccountID()), time.Hour)
+				err = runIterationTxn(writeCtx, c.cnEngine, c.cnTxnClient, "iscp fulltext2 output", func(txn client.TxnOperator) error {
+					if err := c.validateFulltext2Output(writeCtx, txn); err != nil {
+						return err
+					}
+					proc := sqlexec.NewSqlProcessWithContext(sqlexec.NewSqlContext(writeCtx, c.cnUUID, txn, r.GetAccountID(), nil))
+					return persistFulltext2Output(proc, w, tb, r)
+				})
+				cancel()
+				// Even on a failed acknowledgement, a new load must see any
+				// generation that actually committed.
+				if len(segs) > 0 || datatype == ISCPDataType_Snapshot {
+					w.invalidateOutputCache()
+				}
 				if err != nil {
 					reportIndexConsumerErr(errch, err)
 					return
 				}
-				// Evict the cached search index so the next query reloads tag=0 + the
-				// freshly-appended tag=1 frames, instead of serving the warm (stale)
-				// cache until its idle TTL. Only when frames were actually written.
-				// NOTE: this eviction is LOCAL to this CN — cross-CN cache coherence is
-				// a known cache-layer gap deferred to a follow-up PR (see the Decision
-				// block on veccache.VectorIndexCache.Remove).
-				if len(segs) > 0 {
-					fulltext2.NewFulltext2Search(w.cfg).OnCacheInvalidated(string(fulltext2.LoadMissCDCFlush))
-					veccache.Cache.Remove(w.cfg.IndexTable)
-					logutil.Debugf("[ftv2-sink] evicted search cache for index=%s", w.cfg.IndexTable) // per-flush: Debug, not Info
-				}
+				logutil.Debugf("[ftv2-sink] db=%s index=%s type=%d events=%d frames=%d",
+					w.cfg.DbName, w.cfg.IndexTable, datatype, nevents, len(segs))
 				return
 			}
 
@@ -144,4 +126,147 @@ func RunFulltext2(c *IndexConsumer, ctx context.Context, errch chan error, r Dat
 			}
 		}
 	}
+}
+
+func persistFulltext2Output(proc *sqlexec.SqlProcess, w *Fulltext2SqlWriter, tb *fulltext2.TailBuilder, r DataRetriever) error {
+	snapshot := r.GetDataType() == ISCPDataType_Snapshot
+	var start int64
+	var err error
+	if snapshot {
+		start, err = w.ResetSnapshot(proc)
+	} else {
+		start, err = fulltext2.NextTailChunkId(proc, w.cfg)
+	}
+	if err != nil {
+		return err
+	}
+	next, err := tb.PersistFinished(proc, w.cfg, start)
+	if err != nil {
+		return err
+	}
+	if snapshot && next == start {
+		if err := fulltext2.PersistEmptyTail(proc, w.cfg, start); err != nil {
+			return err
+		}
+	}
+	if objectio.ISCPIndexWatermarkErrInjected() {
+		return injectedISCPIndexErr("watermark")
+	}
+	return r.UpdateWatermark(proc.GetContext(), proc.SqlCtx.GetService(), proc.SqlCtx.Txn())
+}
+
+func (w *Fulltext2SqlWriter) invalidateOutputCache() {
+	fulltext2.NewFulltext2Search(w.cfg).OnCacheInvalidated(string(fulltext2.LoadMissCDCFlush))
+	veccache.Cache.Remove(w.cfg.IndexTable)
+}
+
+func (c *IndexConsumer) ownsSnapshotPublication() bool {
+	_, ok := c.sqlWriter.(*Fulltext2SqlWriter)
+	return ok
+}
+
+func (c *IndexConsumer) captureFulltext2Output(ctx context.Context, db engine.Database) error {
+	w := c.sqlWriter.(*Fulltext2SqlWriter)
+	for i, name := range [2]string{w.cfg.IndexTable, w.cfg.MetadataTable} {
+		rel, err := db.Relation(ctx, name, nil)
+		if err != nil {
+			return err
+		}
+		c.fulltext2OutputIDs[i] = rel.GetTableID(ctx)
+	}
+	return nil
+}
+
+func (c *IndexConsumer) validateFulltext2Output(ctx context.Context, txn client.TxnOperator) error {
+	db, err := c.cnEngine.Database(ctx, c.jobID.DBName, txn)
+	if err != nil {
+		return err
+	}
+	rel, err := db.Relation(ctx, c.jobID.TableName, nil)
+	if err != nil {
+		return err
+	}
+	if rel.GetTableID(ctx) != c.tableDef.TblId {
+		return moerr.NewInternalError(ctx, "iscp fulltext2 source relation changed")
+	}
+	w := c.sqlWriter.(*Fulltext2SqlWriter)
+	for i, name := range [2]string{w.cfg.IndexTable, w.cfg.MetadataTable} {
+		rel, err := db.Relation(ctx, name, nil)
+		if err != nil {
+			return err
+		}
+		if c.fulltext2OutputIDs[i] == 0 || rel.GetTableID(ctx) != c.fulltext2OutputIDs[i] {
+			return moerr.NewInternalErrorf(ctx, "iscp fulltext2 output table %s changed", name)
+		}
+	}
+	return nil
+}
+
+func executeFulltext2Init(ctx context.Context, runtime *ISCPTaskExecutor, cnUUID string,
+	eng engine.Engine, tc client.TxnClient, iter *IterationContext, db engine.Database,
+	tableDef *plan.TableDef, info *ConsumerInfo,
+) error {
+	sourceCtx := defines.AttachAccountId(ctx, iter.accountID)
+	consumer, err := NewIndexConsumer(cnUUID, eng, tc, tableDef,
+		JobID{DBName: info.SrcTable.DBName, TableName: info.SrcTable.TableName, JobName: iter.jobNames[0]}, info)
+	if err != nil {
+		return err
+	}
+	c := consumer.(*IndexConsumer)
+	w := c.sqlWriter.(*Fulltext2SqlWriter)
+	if err := c.captureFulltext2Output(sourceCtx, db); err != nil {
+		return err
+	}
+
+	cursor := previousWatermark(iter.fromTS)
+	status := &JobStatus{LSN: iter.lsn[0], Stage: JobStage_Init, From: iter.fromTS, To: cursor,
+		StartAt: types.BuildTS(time.Now().UnixNano(), 0)}
+	return runInitSQLWithRuntime(ctx, runtime, iter, func(initCtx context.Context) error {
+		if err := admitIteration(initCtx, cnUUID, eng, tc, iter, []*JobStatus{status}, []uint64{iter.lsn[0] - 1}); err != nil {
+			if runtime != nil {
+				runtime.deferFencedJobRepair(iter, 0)
+				return nil
+			}
+			return err
+		}
+		completed := *status
+		completed.Stage = JobStage_Running
+		initCtx = defines.AttachAccountId(initCtx, iter.accountID)
+		err := runIterationTxn(initCtx, eng, tc, "iscp fulltext2 init", func(txn client.TxnOperator) error {
+			if err := c.validateFulltext2Output(initCtx, txn); err != nil {
+				return err
+			}
+			// A zero cursor starts an initial snapshot. The start-from-now
+			// restore initializer instead keeps the already-cloned output.
+			if iter.fromTS.IsEmpty() {
+				proc := sqlexec.NewSqlProcessWithContext(sqlexec.NewSqlContext(initCtx, cnUUID, txn, iter.accountID, nil))
+				start, err := w.ResetSnapshot(proc)
+				if err != nil {
+					return err
+				}
+				if err := fulltext2.PersistEmptyTail(proc, w.cfg, start); err != nil {
+					return err
+				}
+			}
+			if err := processInitSQLInTxn(initCtx, cnUUID, eng, txn, info.InitSQL, info.SrcTable.DBName, info.SrcTable.TableName, info.IndexName); err != nil {
+				return err
+			}
+			if objectio.ISCPIndexWatermarkErrInjected() {
+				return injectedISCPIndexErr("watermark")
+			}
+			sysCtx := defines.AttachAccountId(initCtx, catalog.System_Account)
+			return FlushStatus(sysCtx, cnUUID, txn, iter.accountID, iter.tableID, iter.jobNames[0], iter.jobIDs[0],
+				&completed, cursor, ISCPJobState_Completed, iter.lsn[0])
+		})
+		w.invalidateOutputCache()
+		if err == nil {
+			return nil
+		}
+		status.SetError(err)
+		sysCtx := defines.AttachAccountId(initCtx, catalog.System_Account)
+		if publicationErr := flushFinalJobStatusOnIterationState(sysCtx, cnUUID, eng, tc, iter, 0, status, cursor, ISCPJobState_Completed); publicationErr != nil {
+			return errors.Join(errIterationNeedsRecovery, err, publicationErr)
+		}
+		return nil
+	})
 }

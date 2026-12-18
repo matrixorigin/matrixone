@@ -250,43 +250,14 @@ func TestCancelAndDrainJobConsumerOnlyCancelsMatchingJob(t *testing.T) {
 	require.True(t, stillRunning)
 }
 
-func TestFilterFencedIterationRemovesOnlyFencedJobs(t *testing.T) {
+func TestQueuedFenceKeepsHealthyMembers(t *testing.T) {
 	exec := newRuntimeTestExecutor()
-	iter := NewIterationContext(
-		1,
-		2,
-		[]string{"index_idx01", "index_idx02"},
-		[]uint64{10, 20},
-		[]uint64{100, 200},
-		types.BuildTS(1, 0),
-		types.BuildTS(2, 0),
-	)
-	require.NoError(t, exec.CancelAndDrainJobConsumer(context.Background(), 1, 2, "index_idx01", 10))
-
-	filtered := exec.filterFencedIteration(iter)
-
-	require.NotNil(t, filtered)
-	require.Equal(t, []string{"index_idx02"}, filtered.jobNames)
-	require.Equal(t, []uint64{20}, filtered.jobIDs)
-	require.Equal(t, []uint64{200}, filtered.lsn)
-	require.True(t, filtered.fromTS.EQ(&iter.fromTS))
-	require.True(t, filtered.toTS.EQ(&iter.toTS))
-}
-
-func TestFilterFencedIterationDropsAllJobs(t *testing.T) {
-	exec := newRuntimeTestExecutor()
-	iter := NewIterationContext(
-		1,
-		2,
-		[]string{"index_idx01"},
-		[]uint64{10},
-		[]uint64{100},
-		types.BuildTS(1, 0),
-		types.BuildTS(2, 0),
-	)
-	require.NoError(t, exec.CancelAndDrainJobConsumer(context.Background(), 1, 2, "index_idx01", 10))
-
-	require.Nil(t, exec.filterFencedIteration(iter))
+	iter := testIterationContext("fenced", "healthy")
+	key := NewJobRuntimeKey(iter.accountID, iter.tableID, iter.jobNames[0], iter.jobIDs[0])
+	exec.InstallJobFence(key, time.Minute)
+	kept := exec.skipFencedJobs(iter)
+	require.Equal(t, []string{"healthy"}, kept.jobNames)
+	require.Equal(t, map[JobRuntimeKey]uint64{key: iter.lsn[0]}, exec.fencedRepairs)
 }
 
 func TestTableEntryGetCandidateSkipsFencedJob(t *testing.T) {

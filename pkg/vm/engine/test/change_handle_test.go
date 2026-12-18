@@ -186,7 +186,9 @@ func TestFlushErrorMsg(t *testing.T) {
 	status := iscp.JobStatus{}
 	statusStr, err := iscp.MarshalJobStatus(&status)
 	require.NoError(t, err)
-	sql := cdc.CDCSQLBuilder.ISCPLogInsertSQL(uint32(accountId), 1, "test", 1, specStr, 2, types.TS{}, statusStr)
+	sql := cdc.CDCSQLBuilder.ISCPLogInsertSQL(
+		uint32(accountId), 1, "test", 1, specStr, iscp.ISCPJobState_Completed, types.TS{}, statusStr,
+	)
 	err = exec_sql(disttaeEngine, ctxWithTimeout, sql)
 	require.NoError(t, err)
 	err = iscp.FlushPermanentErrorMessage(
@@ -205,6 +207,26 @@ func TestFlushErrorMsg(t *testing.T) {
 		[]uint64{0},
 	)
 	require.NoError(t, err)
+
+	txn, err := disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
+	require.NoError(t, err)
+	defer txn.Rollback(ctx)
+	result, err := iscp.ExecWithResult(ctxWithTimeout,
+		"SELECT job_state, job_status FROM mo_catalog.mo_iscp_log WHERE table_id = 1 AND job_name = 'test' AND job_id = 1",
+		"", txn)
+	require.NoError(t, err)
+	defer result.Close()
+	var rowCount int
+	result.ReadRows(func(rows int, cols []*vector.Vector) bool {
+		rowCount += rows
+		require.Equal(t, 1, rows)
+		require.Equal(t, iscp.ISCPJobState_Error, vector.MustFixedColWithTypeCheck[int8](cols[0])[0])
+		persisted, err := iscp.UnmarshalJobStatus(cols[1].GetBytesAt(0))
+		require.NoError(t, err)
+		require.EqualValues(t, 1, persisted.LSN)
+		return true
+	})
+	require.Equal(t, 1, rowCount)
 }
 
 func TestChangesHandle1(t *testing.T) {
@@ -4493,6 +4515,7 @@ func TestCancelIteration2(t *testing.T) {
 	defer cancel()
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, accountId)
 	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
+	defer cancel()
 
 	disttaeEngine, taeHandler, rpcAgent, _ := testutil.CreateEngines(ctx, testutil.TestOptions{}, t)
 	defer func() {
@@ -4501,7 +4524,7 @@ func TestCancelIteration2(t *testing.T) {
 		rpcAgent.Close()
 	}()
 
-	cancelCh := make(chan struct{})
+	admitted := make(chan struct{})
 
 	checkLeaseStub := gostub.Stub(
 		&iscp.CheckLeaseWithRetry,
@@ -4550,30 +4573,29 @@ func TestCancelIteration2(t *testing.T) {
 	)
 	defer stub.Reset()
 
-	var flushCount int
+	var flushedStates []int8
 	stub2 := gostub.Stub(
 		&iscp.FlushJobStatusOnIterationState,
 		func(
-			context.Context,
-			string,
-			engine.Engine,
-			client.TxnClient,
-			uint32,
-			uint64,
-			[]string,
-			[]uint64,
-			[]uint64,
-			[]*iscp.JobStatus,
-			types.TS,
-			int8,
-			[]uint64,
+			_ context.Context,
+			_ string,
+			_ engine.Engine,
+			_ client.TxnClient,
+			_ uint32,
+			_ uint64,
+			_ []string,
+			_ []uint64,
+			_ []uint64,
+			_ []*iscp.JobStatus,
+			_ types.TS,
+			state int8,
+			_ []uint64,
 		) error {
-			if flushCount == 0 {
-				cancelCh <- struct{}{}
-				<-cancelCh
-				return nil
+			flushedStates = append(flushedStates, state)
+			if len(flushedStates) == 1 {
+				close(admitted)
+				<-ctxWithTimeout.Done()
 			}
-			flushCount++
 			return nil
 		},
 	)
@@ -4607,12 +4629,17 @@ func TestCancelIteration2(t *testing.T) {
 			iscp.NewIterationContext(accountId, tableID, []string{"job1"}, []uint64{1}, []uint64{1}, types.TS{}, types.TS{}),
 			common.DebugAllocator,
 		)
-		assert.NoError(t, err)
 	}()
-	<-cancelCh
-	cancel()
-	close(cancelCh)
+	select {
+	case <-admitted:
+		cancel()
+	case <-ctxWithTimeout.Done():
+		wg.Wait()
+		t.Fatal("iteration did not reach Running before cancellation")
+	}
 	wg.Wait()
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, []int8{iscp.ISCPJobState_Running}, flushedStates)
 
 }
 

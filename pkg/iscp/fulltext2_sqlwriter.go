@@ -408,3 +408,23 @@ func ftCopyPk(v any) any {
 	}
 	return v
 }
+
+// ResetSnapshot replaces the FT2 storage generation in the caller's transaction.
+// Reserve recency before removing the old rows so readers can detect the replacement.
+func (w *Fulltext2SqlWriter) ResetSnapshot(proc *sqlexec.SqlProcess) (int64, error) {
+	start, err := fulltext2.NextTailChunkId(proc, w.cfg)
+	if err != nil {
+		return 0, err
+	}
+	if start <= 0 {
+		return 0, moerr.NewInternalError(proc.GetContext(), "fulltext2 snapshot has no next tail chunk ID")
+	}
+	for _, sql := range append(fulltext2.DeleteTailSqls(w.cfg), fulltext2.DeleteAllBasesSqls(w.cfg)...) {
+		result, err := sqlexec.RunSql(proc, sql)
+		result.Close()
+		if err != nil {
+			return 0, err
+		}
+	}
+	return start, nil
+}

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 )
 
@@ -292,12 +293,13 @@ const (
 	CDCUpdateMOISCPLogSqlTemplate = `UPDATE mo_catalog.mo_iscp_log SET ` +
 		`job_state = %d,` +
 		`watermark = '%s',` +
-		`job_status = '%s'` +
+		`job_status = %s ` +
 		`WHERE` +
 		` account_id = %d ` +
 		`AND table_id = %d ` +
-		`AND job_name = '%s'` +
+		`AND job_name = %s ` +
 		`AND job_id = %d ` +
+		`AND drop_at IS NULL ` +
 		`AND job_state != 4 ` +
 		`AND  JSON_EXTRACT(job_status, '$.LSN') = '%d'`
 	CDCUpdateMOISCPLogJobSpecSqlTemplate = `UPDATE mo_catalog.mo_iscp_log SET ` +
@@ -1001,13 +1003,27 @@ func (b cdcSQLBuilder) ISCPLogUpdateResultSQL(
 		CDCSQLTemplates[CDCUpdateMOISCPLogSqlTemplate_Idx].SQL,
 		jobState,
 		newWatermark.ToString(),
-		jobStatus,
+		sqlquote.String(jobStatus),
 		accountID,
 		tableID,
-		jobName,
+		sqlquote.String(jobName),
 		jobID,
 		expectPrevLSN,
 	)
+}
+
+// ISCPLogAdvanceWatermarkSQL updates idle progress while preserving Stage and
+// any other fields in the durable job status.
+func (b cdcSQLBuilder) ISCPLogAdvanceWatermarkSQL(accountID uint32, tableID uint64, jobName string, jobID uint64, watermark types.TS, prevLSN uint64) string {
+	const lsn = "JSON_EXTRACT(job_status, '$.LSN')"
+	lsnMatches := fmt.Sprintf("%s = '%d'", lsn, prevLSN)
+	// Older JSON objects can omit LSN. Decoding them into JobStatus yields zero.
+	if prevLSN == 0 {
+		lsnMatches = "(" + lsnMatches + " OR " + lsn + " IS NULL)"
+	}
+	return fmt.Sprintf("UPDATE mo_catalog.mo_iscp_log SET watermark = '%s', job_status = JSON_SET(job_status, '$.LSN', %d) "+
+		"WHERE account_id = %d AND table_id = %d AND job_name = %s AND job_id = %d AND job_state = 3 AND drop_at IS NULL AND %s",
+		watermark.ToString(), prevLSN+1, accountID, tableID, sqlquote.String(jobName), jobID, lsnMatches)
 }
 
 func (b cdcSQLBuilder) ISCPLogUpdateDropAtSQL(
