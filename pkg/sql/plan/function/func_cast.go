@@ -878,6 +878,7 @@ var supportedTypeCast = map[types.T][]types.T{
 	},
 
 	types.T_uuid: {
+		types.T_uuid,
 		types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_varbinary, types.T_text,
 	},
@@ -3288,6 +3289,9 @@ func uuidToOthers(ctx context.Context,
 	source vector.FunctionParameterWrapper[types.Uuid],
 	toType types.Type, result vector.FunctionResultWrapper, length int, strictStringWidth ...bool) error {
 	switch toType.Oid {
+	case types.T_uuid:
+		rs := vector.MustFunctionResult[types.Uuid](result)
+		return rs.DupFromParameter(source, length)
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_varbinary, types.T_text, types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
