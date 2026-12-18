@@ -4313,6 +4313,9 @@ func TestFirstPartUnsizedPrefetchReusesWholeDownload(t *testing.T) {
 // A queued worker is marked running before it competes for the same merge
 // key as PrefetchFile. The merge leader must not delegate back to that worker.
 func TestPrefetchFileWhileWholeWorkerWaitingToMerge(t *testing.T) {
+	// On Linux stagedFile starts a process-wide page-cache advice worker.
+	// Its lifetime must not be tied to the first synctest bubble.
+	_ = stagedFile("")
 	for _, known := range []bool{false, true} {
 		t.Run(fmt.Sprintf("knownSize=%t", known), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -4354,5 +4357,20 @@ func TestPrefetchFileWhileWholeWorkerWaitingToMerge(t *testing.T) {
 				require.Equal(t, before, storage.requests(), "the complete object must be cached")
 			})
 		})
+	}
+}
+
+// A queued whole worker uses the service-relative name. Until its download
+// is registered, the merge key alone prevents another staging writer.
+func TestPrefetchFileAliasesShareWholeMerge(t *testing.T) {
+	fs, storage, _ := newPrefetchRangeFS(t, 0, 300<<10)
+	key := fs.fullObjectMergeKey("object", 0, true)
+	done, _ := fs.ioMerger.Merge(key, maxIOWaitDuration)
+	require.NotNil(t, done)
+	defer done()
+	for _, alias := range []string{"object", "/object", "s3:object", "s3:/object", "dir/../object"} {
+		require.Equal(t, key, fs.fullObjectMergeKey(alias, 0, true), "whole read of %q", alias)
+		require.NoError(t, fs.PrefetchFile(t.Context(), alias))
+		require.Zero(t, storage.reads.Load(), "duplicate download for %q", alias)
 	}
 }

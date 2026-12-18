@@ -586,7 +586,7 @@ func (s *S3FS) prefetchFile(ctx context.Context, filePath string, splitAt int64)
 		statistic.StatsInfoFromContext(ctx).AddS3FSPrefetchFileIOMergerTimeConsumption(time.Since(startLock))
 	}()
 
-	done, _ := s.ioMerger.Merge(s.fullObjectMergeKey(filePath, GetFileServicePolicy(ctx), true), maxIOWaitDuration)
+	done, _ := s.ioMerger.Merge(s.fullObjectMergeKey(path.File, GetFileServicePolicy(ctx), true), maxIOWaitDuration)
 	if done != nil {
 		defer done()
 	} else {
@@ -2099,7 +2099,14 @@ func (s *S3FS) readMergeKey(vector *IOVector) IOMergeKey {
 // under policy: a full-object read and a prefetch of the object download the same bytes
 // into the same tier, and a fill of each tier has its own key.
 func (s *S3FS) fullObjectMergeKey(filePath string, policy Policy, cacheFill bool) IOMergeKey {
-	key := IOMergeKey{Path: filePath, FullObject: true, CacheFill: cacheFill}
+	// Read vectors may still carry a service prefix or leading slash. Use
+	// the same object identity as the disk cache before a download exists.
+	if strings.HasPrefix(filePath, "/") || strings.Contains(filePath, ServiceNameSeparator) {
+		if path, err := parseFilePathAtService(filePath, s.name); err == nil {
+			filePath = path.File
+		}
+	}
+	key := IOMergeKey{Path: cleanObjectPath(filePath), FullObject: true, CacheFill: cacheFill}
 	if s.tierOf(policy) == indexTier {
 		key.Policy = IndexFileObject
 	}
