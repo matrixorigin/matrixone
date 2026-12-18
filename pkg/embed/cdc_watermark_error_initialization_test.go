@@ -1,0 +1,270 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package embed
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/cdc"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/frontend"
+	ie "github.com/matrixorigin/matrixone/pkg/util/internalExecutor"
+	"github.com/stretchr/testify/require"
+)
+
+// Route the unmodified updater statements to private tables with the same
+// schema; do not alter the shared cluster's CDC catalog.
+type privateCDCWatermarkExecutor struct {
+	ie.InternalExecutor
+	schema string
+}
+
+func (e *privateCDCWatermarkExecutor) rewrite(query string) string {
+	query = strings.ReplaceAll(query, "`mo_catalog`.`mo_cdc_watermark`", e.schema+".watermark")
+	return strings.ReplaceAll(query, "`mo_catalog`.`mo_cdc_task`", e.schema+".task")
+}
+
+func (e *privateCDCWatermarkExecutor) Exec(ctx context.Context, query string, opts ie.SessionOverrideOptions) error {
+	return e.InternalExecutor.Exec(ctx, e.rewrite(query), opts)
+}
+
+func (e *privateCDCWatermarkExecutor) Query(ctx context.Context, query string, opts ie.SessionOverrideOptions) ie.InternalExecResult {
+	return e.InternalExecutor.Query(ctx, e.rewrite(query), opts)
+}
+
+func TestCDCErrorOnlyWatermarkInitialization(t *testing.T) {
+	RunBaseClusterTests(t, func(cluster Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db := openIcebergRootTestDB(t, cluster)
+		defer db.Close()
+		schema := fmt.Sprintf("cdc_error_only_%d", time.Now().UnixNano())
+		_, err = db.ExecContext(ctx, "create database "+schema)
+		require.NoError(t, err)
+		defer func() {
+			cleanupCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stop()
+			_, cleanupErr := db.ExecContext(cleanupCtx, "drop database "+schema)
+			require.NoError(t, cleanupErr)
+		}()
+		for _, statement := range []string{
+			"create table " + schema + ".task (account_id bigint unsigned, task_id uuid, primary key(account_id,task_id))",
+			"create table " + schema + ".watermark (account_id bigint unsigned, task_id uuid, db_name varchar(256), table_name varchar(256), watermark varchar(128), err_msg varchar(256), primary key(account_id,task_id,db_name,table_name))",
+		} {
+			_, err = db.ExecContext(ctx, statement)
+			require.NoError(t, err, statement)
+		}
+		taskID := uuid.NewString()
+		_, err = db.ExecContext(ctx, "insert into "+schema+".task values (0, ?)", taskID)
+		require.NoError(t, err)
+
+		exec := &privateCDCWatermarkExecutor{InternalExecutor: frontend.NewInternalExecutor(cn.ServiceID()), schema: schema}
+		updater := cdc.NewCDCWatermarkUpdater(t.Name(), exec, cdc.WithCronJobInterval(time.Hour))
+		updater.Start()
+		defer updater.Stop()
+		key := cdc.WatermarkKey{AccountId: 0, TaskId: taskID, DBName: "source_db", TableName: "source_table"}
+		require.NoError(t, updater.UpdateWatermarkErrMsg(ctx, &key, "temporary failure", &cdc.ErrorContext{IsRetryable: true}))
+		selectRow := "select watermark, err_msg from " + schema + ".watermark where account_id=0 and task_id=? and db_name='source_db' and table_name='source_table'"
+		var stored sql.NullString
+		var message string
+		require.NoError(t, db.QueryRowContext(ctx, selectRow, taskID).Scan(&stored, &message))
+		require.False(t, stored.Valid)
+		require.Contains(t, message, "temporary failure")
+
+		initial := types.BuildTS(123, 4)
+		got, err := updater.GetOrAddCommitted(ctx, &key, &initial)
+		require.NoError(t, err)
+		require.Equal(t, initial, got)
+		require.NoError(t, db.QueryRowContext(ctx, selectRow, taskID).Scan(&stored, &message))
+		require.True(t, stored.Valid)
+		require.Equal(t, initial.ToString(), stored.String)
+		require.Contains(t, message, "temporary failure")
+		require.NoError(t, updater.RemoveCachedWM(ctx, &key))
+		newCandidate := types.BuildTS(999, 0)
+		got, err = updater.GetOrAddCommitted(ctx, &key, &newCandidate)
+		require.NoError(t, err)
+		require.Equal(t, initial, got, "a later candidate must not replace the persisted checkpoint")
+
+		// A pause may race the COMMIT response. Resume must preserve this
+		// error even on a fresh CN, while clearing unrelated table errors.
+		systemCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+		unknown := key
+		unknown.TableName = "uncertain"
+		require.NoError(t, updater.UpdateWatermarkErrMsg(ctx, &unknown,
+			"initial snapshot commit outcome unknown at 100-0; reconcile the target before restarting CDC", &cdc.ErrorContext{}))
+		require.NoError(t, exec.Exec(systemCtx, cdc.CDCSQLBuilder.ClearResumableTableErrorsSQL(0, taskID), ie.SessionOverrideOptions{}))
+		require.NoError(t, db.QueryRowContext(ctx, selectRow, taskID).Scan(&stored, &message))
+		require.Empty(t, message)
+		table := &cdc.DbTableInfo{SourceDbName: unknown.DBName, SourceTblName: unknown.TableName}
+		blocked, err := frontend.GetTableErrMsg(ctx, 0, exec, taskID, table)
+		require.NoError(t, err)
+		require.True(t, blocked)
+		require.NoError(t, exec.Exec(systemCtx, cdc.CDCSQLBuilder.ClearTaskTableErrorsSQL(0, taskID), ie.SessionOverrideOptions{}))
+		blocked, err = frontend.GetTableErrMsg(ctx, 0, exec, taskID, table)
+		require.NoError(t, err)
+		require.False(t, blocked)
+	})
+}
+
+func TestCDCWatermarkDropDoesNotRestoreProgress(t *testing.T) {
+	RunBaseClusterTests(t, func(cluster Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db := openIcebergRootTestDB(t, cluster)
+		defer db.Close()
+		schema := fmt.Sprintf("cdc_progress_drop_%d", time.Now().UnixNano())
+		_, err = db.ExecContext(ctx, "create database "+schema)
+		require.NoError(t, err)
+		defer func() {
+			cleanupCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stop()
+			_, cleanupErr := db.ExecContext(cleanupCtx, "drop database "+schema)
+			require.NoError(t, cleanupErr)
+		}()
+		for _, statement := range []string{
+			"create table " + schema + ".task (account_id bigint unsigned, task_id uuid, primary key(account_id,task_id))",
+			"create table " + schema + ".watermark (account_id bigint unsigned, task_id uuid, db_name varchar(256), table_name varchar(256), watermark varchar(128), err_msg varchar(256), primary key(account_id,task_id,db_name,table_name))",
+		} {
+			_, err = db.ExecContext(ctx, statement)
+			require.NoError(t, err, statement)
+		}
+		liveID, droppedID := uuid.NewString(), uuid.NewString()
+		_, err = db.ExecContext(ctx, "insert into "+schema+".task values (0, ?), (0, ?)", liveID, droppedID)
+		require.NoError(t, err)
+		exec := &privateCDCWatermarkExecutor{InternalExecutor: frontend.NewInternalExecutor(cn.ServiceID()), schema: schema}
+		updater := cdc.NewCDCWatermarkUpdater(t.Name(), exec, cdc.WithCronJobInterval(time.Hour))
+		updater.Start()
+		defer updater.Stop()
+		live := cdc.WatermarkKey{AccountId: 0, TaskId: liveID, DBName: "db", TableName: "table"}
+		dropped := cdc.WatermarkKey{AccountId: 0, TaskId: droppedID, DBName: "db", TableName: "table"}
+		initial, progress := types.BuildTS(123, 4), types.BuildTS(456, 7)
+		for _, key := range []*cdc.WatermarkKey{&live, &dropped} {
+			got, getErr := updater.GetOrAddCommitted(ctx, key, &initial)
+			require.NoError(t, getErr)
+			require.Equal(t, initial, got)
+			require.NoError(t, updater.UpdateWatermarkOnly(ctx, key, &progress))
+		}
+
+		// DROP commits before the buffered checkpoint is flushed.
+		tx, err := db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer tx.Rollback()
+		_, err = tx.ExecContext(ctx, "delete from "+schema+".task where account_id=0 and task_id=?", droppedID)
+		require.NoError(t, err)
+		_, err = tx.ExecContext(ctx, "delete from "+schema+".watermark where account_id=0 and task_id=?", droppedID)
+		require.NoError(t, err)
+		require.NoError(t, tx.Commit())
+		require.NoError(t, updater.ForceFlush(ctx))
+		var watermark string
+		require.NoError(t, db.QueryRowContext(ctx, "select watermark from "+schema+".watermark where task_id=?", liveID).Scan(&watermark))
+		require.Equal(t, progress.ToString(), watermark)
+		var count int
+		require.NoError(t, db.QueryRowContext(ctx, "select count(*) from "+schema+".watermark where task_id=?", droppedID).Scan(&count))
+		require.Zero(t, count, "late progress must not recreate a deleted task's watermark")
+		_, err = updater.GetFromCache(ctx, &dropped)
+		require.ErrorIs(t, err, cdc.ErrNoWatermarkFound)
+		newTable := dropped
+		newTable.TableName = "late_table"
+		_, err = updater.GetOrAddCommitted(ctx, &newTable, &initial)
+		require.ErrorIs(t, err, cdc.ErrNoWatermarkFound)
+		require.NoError(t, db.QueryRowContext(ctx, "select count(*) from "+schema+".watermark where task_id=?", droppedID).Scan(&count))
+		require.Zero(t, count, "late initialization must not recreate a deleted task's watermark")
+	})
+}
+
+type watermarkPageEvent struct {
+	rows uint64
+	err  error
+}
+
+type watermarkPageExecutor struct {
+	ie.InternalExecutor
+	pages chan watermarkPageEvent
+}
+
+func (e *watermarkPageExecutor) Query(ctx context.Context, query string, opts ie.SessionOverrideOptions) ie.InternalExecResult {
+	result := e.InternalExecutor.Query(ctx, query, opts)
+	if strings.Contains(query, "INNER JOIN `mo_catalog`.`mo_cdc_task`") && strings.Contains(query, "ORDER BY w.account_id") {
+		event := watermarkPageEvent{rows: result.RowCount(), err: result.Error()}
+		select {
+		case e.pages <- event:
+		default:
+		}
+	}
+	return result
+}
+
+func TestCDCWatermarkMetricScanPaginatesOnMO(t *testing.T) {
+	RunBaseClusterTests(t, func(cluster Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db := openIcebergRootTestDB(t, cluster)
+		defer db.Close()
+		schema := fmt.Sprintf("cdc_metric_pages_%d", time.Now().UnixNano())
+		_, err = db.ExecContext(ctx, "create database "+schema)
+		require.NoError(t, err)
+		defer func() {
+			cleanupCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stop()
+			_, cleanupErr := db.ExecContext(cleanupCtx, "drop database "+schema)
+			require.NoError(t, cleanupErr)
+		}()
+		for _, statement := range []string{
+			"create table " + schema + ".task (account_id bigint unsigned, task_id uuid, primary key(account_id,task_id))",
+			"create table " + schema + ".watermark (account_id bigint unsigned, task_id uuid, db_name varchar(256), table_name varchar(256), watermark varchar(128), err_msg varchar(256), primary key(account_id,task_id,db_name,table_name))",
+		} {
+			_, err = db.ExecContext(ctx, statement)
+			require.NoError(t, err, statement)
+		}
+		taskID := uuid.NewString()
+		_, err = db.ExecContext(ctx, "insert into "+schema+".task values (0, ?)", taskID)
+		require.NoError(t, err)
+		rows := make([]string, 101)
+		for i := range rows {
+			rows[i] = fmt.Sprintf("(0,'%s','db','t_%03d','123-1','')", taskID, i)
+		}
+		_, err = db.ExecContext(ctx, "insert into "+schema+".watermark values "+strings.Join(rows, ","))
+		require.NoError(t, err)
+		private := &privateCDCWatermarkExecutor{InternalExecutor: frontend.NewInternalExecutor(cn.ServiceID()), schema: schema}
+		recorder := &watermarkPageExecutor{InternalExecutor: private, pages: make(chan watermarkPageEvent, 8)}
+		updater := cdc.NewCDCWatermarkUpdater(t.Name(), recorder,
+			cdc.WithCronJobInterval(50*time.Millisecond), cdc.WithExportStatsInterval(time.Nanosecond))
+		updater.Start()
+		defer updater.Stop()
+		for _, want := range []uint64{100, 1} {
+			select {
+			case page := <-recorder.pages:
+				require.NoError(t, page.err)
+				require.Equal(t, want, page.rows)
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for the watermark metric page")
+			}
+		}
+	})
+}

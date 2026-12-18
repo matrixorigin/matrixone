@@ -115,14 +115,17 @@ func (t *TransactionTracker) MarkWatermarkUpdated() {
 	t.watermarkUpdated = true
 }
 
-// NeedsRollback returns true if transaction needs to be rolled back
-// This is the key improvement: explicit check instead of relying on watermark
-func (t *TransactionTracker) NeedsRollback() bool {
+// A rolled-back tracker is retained for idempotent cleanup, not for reuse.
+func (t *TransactionTracker) isActive() bool {
+	if t == nil {
+		return false
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	// If BEGIN was sent but not committed and not rolled back, need rollback
 	return t.hasBegin && !t.hasCommitted && !t.hasRolledBack
 }
+
+func (t *TransactionTracker) NeedsRollback() bool { return t.isActive() }
 
 // IsCompleted returns true if transaction is fully completed (committed or rolled back)
 func (t *TransactionTracker) IsCompleted() bool {

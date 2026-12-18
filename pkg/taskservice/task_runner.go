@@ -17,7 +17,6 @@ package taskservice
 import (
 	"context"
 	"errors"
-	"maps"
 	"runtime"
 	"slices"
 	"sync"
@@ -154,6 +153,7 @@ type taskRunner struct {
 	doneC        chan runningTask
 
 	started atomic.Bool
+	stopMu  sync.Mutex
 
 	executors struct {
 		sync.RWMutex
@@ -303,35 +303,43 @@ func (r *taskRunner) startAsyncTaskWorker() error {
 }
 
 func (r *taskRunner) Stop() error {
+	// Concurrent callers must also wait for the final reader joins.
+	r.stopMu.Lock()
+	defer r.stopMu.Unlock()
 	if !r.started.CompareAndSwap(true, false) {
 		return nil
 	}
 
 	r.stopper.Stop()
-	// A paused CDC invocation returns but retains its attached routine for
-	// Resume. Its replacement Start can exit before the readers finish rollback.
-	r.daemonTasks.Lock()
-	retained := slices.Collect(maps.Values(r.daemonTasks.m))
-	r.daemonTasks.Unlock()
-	var drainErr error
-	for _, dt := range retained {
-		if dt.task.TaskType != task.TaskType_CreateCdc {
-			continue
-		}
+	err := r.joinDaemonRoutines()
+	close(r.waitTasksC)
+	close(r.parallelismC)
+	close(r.doneC)
+	return err
+}
+
+// Once the stopper has canceled and joined all Start generations and control
+// handlers, no new routine can attach. A paused CDC factory may have returned
+// long ago, and a rejected cleanup task can still be draining outside the
+// stopper. Join those routines without a control deadline or the registry lock.
+func (r *taskRunner) joinDaemonRoutines() error {
+	var err error
+	for _, dt := range r.snapshotDaemonTasks() {
 		waiter := taskDrainingRoutine(dt)
 		if waiter == nil {
 			continue
 		}
-		if err := waiter.CancelAndWait(context.Background()); err != nil {
-			drainErr = errors.Join(drainErr, err)
+		dt.joinOnce.Do(func() {
+			dt.joinErr = waiter.CancelAndWait(context.Background())
+		})
+		if dt.joinErr != nil {
+			r.logger.Error("failed to join daemon task on shutdown", zap.Uint64("task ID", dt.task.ID), zap.Error(dt.joinErr))
+			err = errors.Join(err, dt.joinErr)
 			continue
 		}
 		r.removeDaemonTask(dt)
 	}
-	close(r.waitTasksC)
-	close(r.parallelismC)
-	close(r.doneC)
-	return drainErr
+	return err
 }
 
 func (r *taskRunner) Parallelism() int {

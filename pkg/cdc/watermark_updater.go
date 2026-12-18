@@ -45,9 +45,8 @@
 //   - Result: Duplicate data processing (acceptable, handled by idempotency)
 //
 // 2. CronJob SQL Execution Fails:
-//   - Watermarks in cacheCommitting are cleared (lost)
-//   - Next run reads from cacheCommitted (old value) or database
-//   - Result: Duplicate data processing (acceptable)
+//   - Failed watermarks return to cacheUncommitted unless a newer value exists.
+//   - Repeated failures open a per-key circuit to back off retries.
 //
 // 3. Race Between Update and Read:
 //   - Reads may get stale watermark if CronJob hasn't persisted yet
@@ -61,6 +60,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -143,8 +144,16 @@ func (k *WatermarkKey) String() string {
 }
 
 type WatermarkResult struct {
-	Watermark types.TS
-	Ok        bool
+	Watermark     types.TS
+	Ok            bool
+	uninitialized bool  // row exists, but it contains only an error and no watermark
+	pageComplete  bool  // a complete page is usable even if a subsequent page fails
+	err           error // a known key failed to decode or initialize; never treat it as absent
+}
+
+type watermarkPauseState struct {
+	markedAt     time.Time
+	blockUpdates bool
 }
 
 type UpdaterJob struct {
@@ -152,6 +161,31 @@ type UpdaterJob struct {
 	Key       *WatermarkKey
 	Watermark types.TS
 	ErrMsg    string
+	barrier   *taskFlushBarrier
+}
+
+// Only a task barrier has a cancellable waiter. Once admitted, the queue
+// owns the job and publishes its result even if the waiter has left.
+type taskFlushBarrier struct {
+	taskID string
+	ctx    context.Context
+	done   chan struct{}
+}
+
+func (job *UpdaterJob) DoneWithErr(err error) {
+	job.Job.DoneWithErr(err)
+	job.notifyBarrier()
+}
+
+func (job *UpdaterJob) DoneWithResult(result any) {
+	job.Job.DoneWithResult(result)
+	job.notifyBarrier()
+}
+
+func (job *UpdaterJob) notifyBarrier() {
+	if job.barrier != nil {
+		close(job.barrier.done)
+	}
 }
 
 type UpdateOption func(*CDCWatermarkUpdater)
@@ -263,7 +297,7 @@ func NewRemoveCachedWMJob(
 // Update Flow:
 //
 //	UpdateWatermarkOnly() -> cacheUncommitted (instant, always succeeds)
-//	                      -> cacheCommitting (moved by CronJob every 3s)
+//	                      -> cacheCommitting (moved by the flush worker)
 //	                      -> cacheCommitted + DB (after batch UPDATE succeeds)
 //
 // Crash Recovery:
@@ -299,12 +333,15 @@ type CDCWatermarkUpdater struct {
 	// Used for diff-based cleanup: (previous - current) labels get their metrics deleted
 	previousErrorLabels map[string]bool
 
-	// Pause registry: tracks which tasks are currently paused
-	// Used to prevent watermark updates during pause operations
-	// Key: taskId (string), Value: pause timestamp (time.Time)
+	// Pausing tasks retain shortfalls while readers drain; only fully drained
+	// tasks block further updates. Key: task ID, value: watermarkPauseState.
 	pausedTasks sync.Map
 
-	queue        sm.Queue
+	// A reset cannot be retried from cacheUncommitted. Preserve its error
+	// across reader cleanup until the owning task's pause barrier reports it.
+	pauseShortfalls map[string]error
+
+	queue        sm.ContextQueue
 	cronExecutor *tasks.CancelableJob
 
 	customized struct {
@@ -342,6 +379,7 @@ func NewCDCWatermarkUpdater(
 		commitFailureCount:  make(map[WatermarkKey]uint32),
 		commitCircuitOpen:   make(map[WatermarkKey]time.Time),
 		previousErrorLabels: make(map[string]bool),
+		pauseShortfalls:     make(map[string]error),
 
 		getOrAddCommittedBuffer: make([]*UpdaterJob, 0, 100),
 		addCommittedBuffer:      make([]*UpdaterJob, 0, 100),
@@ -382,56 +420,7 @@ func (u *CDCWatermarkUpdater) fillDefaults() {
 	}
 }
 
-func (u *CDCWatermarkUpdater) resetJobs(err error) {
-	for i := range u.addCommittedBuffer {
-		if err != nil && u.addCommittedBuffer[i] != nil {
-			u.addCommittedBuffer[i].DoneWithErr(err)
-		}
-		u.addCommittedBuffer[i] = nil
-	}
-	u.addCommittedBuffer = u.addCommittedBuffer[:0]
-	for i := range u.getOrAddCommittedBuffer {
-		if err != nil && u.getOrAddCommittedBuffer[i] != nil {
-			u.getOrAddCommittedBuffer[i].DoneWithErr(err)
-		}
-		u.getOrAddCommittedBuffer[i] = nil
-	}
-	u.getOrAddCommittedBuffer = u.getOrAddCommittedBuffer[:0]
-	for i := range u.committingBuffer {
-		if err != nil && u.committingBuffer[i] != nil {
-			u.committingBuffer[i].DoneWithErr(err)
-		}
-		u.committingBuffer[i] = nil
-	}
-	u.committingBuffer = u.committingBuffer[:0]
-	for i := range u.committingErrMsgBuffer {
-		if err != nil && u.committingErrMsgBuffer[i] != nil {
-			u.committingErrMsgBuffer[i].DoneWithErr(err)
-		}
-		u.committingErrMsgBuffer[i] = nil
-	}
-	u.committingErrMsgBuffer = u.committingErrMsgBuffer[:0]
-	for key := range u.readKeysBuffer {
-		delete(u.readKeysBuffer, key)
-	}
-}
-
 func (u *CDCWatermarkUpdater) onJobs(jobs ...any) {
-	var (
-		err    error
-		errMsg string
-	)
-	defer func() {
-		u.resetJobs(err)
-		if err != nil {
-			logutil.Error(
-				"cdc.watermark.read_error",
-				zap.Error(err),
-				zap.String("err-msg", errMsg),
-			)
-		}
-	}()
-
 	for _, j := range jobs {
 		job := j.(*UpdaterJob)
 		switch job.Type() {
@@ -444,15 +433,7 @@ func (u *CDCWatermarkUpdater) onJobs(jobs ...any) {
 		case JT_CDC_CommittingWM:
 			u.committingBuffer = append(u.committingBuffer, job)
 		case JT_CDC_UpdateWMErrMsg:
-			if _, err := u.GetFromCache(context.Background(), job.Key); err != nil {
-				if !errors.Is(err, ErrNoWatermarkFound) {
-					job.DoneWithErr(err)
-					continue
-				}
-				if _, exists := u.readKeysBuffer[*job.Key]; !exists {
-					u.readKeysBuffer[*job.Key] = WatermarkResult{}
-				}
-			}
+			// The guarded UPSERT changes only err_msg, even on a cache miss.
 			u.committingErrMsgBuffer = append(u.committingErrMsgBuffer, job)
 		case JT_CDC_RemoveCachedWM:
 			var inCommitted bool
@@ -485,11 +466,8 @@ func (u *CDCWatermarkUpdater) onJobs(jobs ...any) {
 			v2.CdcWatermarkUpdateCounter.DeleteLabelValues(tableLabel, "heartbeat")
 			v2.CdcHeartbeatCounter.DeleteLabelValues(tableLabel)
 			v2.CdcTableNoProgressCounter.DeleteLabelValues(tableLabel)
-			// Clean up non-retryable error metrics for all error types
-			errorTypes := []string{"network", "commit", "table_relation", "sinker", "max_retry_exceeded", "unknown"}
-			for _, et := range errorTypes {
-				v2.CdcTableNonRetryableErrorGauge.DeleteLabelValues(tableLabel, et)
-			}
+
+			deleteTableErrorMetrics(tableLabel)
 
 			job.DoneWithErr(nil)
 
@@ -506,37 +484,54 @@ func (u *CDCWatermarkUpdater) onJobs(jobs ...any) {
 		}
 	}
 
-	// read watermarks from the `mo_cdc_watermark` table
-	// it collect all keys in the `getOrAddCommittedBuffer` and
-	// read the watermarks from the `mo_cdc_watermark` table. if
-	// the watermark is found, notify the job with the watermark, otherwise,
-	// add the job to the `addCommittedBuffer`.
-	if errMsg, err = u.execReadWM(); err != nil {
-		return
+	// Finish checkpoint jobs before the independent metadata UPSERT. Neither
+	// a failed preflight nor an ambiguous readback may swallow a table error.
+	errMsg, err := u.execReadWM()
+	if err == nil {
+		errMsg, err = u.execAddWM()
 	}
-
-	// it collect all keys in the `addCommittedBuffer` and
-	// add the watermarks records to the `mo_cdc_watermark` table.
-	if errMsg, err = u.execAddWM(); err != nil {
-		return
+	if err != nil {
+		u.failPreflight(err)
+	} else {
+		errMsg, err = u.execBatchUpdateWM()
 	}
-
-	// batch update watermarks records in the `mo_cdc_watermark` table
-	if errMsg, err = u.execBatchUpdateWM(); err != nil {
-		return
+	clear(u.readKeysBuffer)
+	if err != nil {
+		logutil.Error("cdc.watermark.checkpoint_failed", zap.Error(err), zap.String("err-msg", errMsg))
 	}
-	errMsg, err = u.execBatchUpdateWMErrMsg()
+	if err := u.execBatchUpdateWMErrMsg(); err != nil {
+		logutil.Error("cdc.watermark.update_errmsg_failed", zap.Error(err))
+	}
 }
 
-func (u *CDCWatermarkUpdater) execReadWM() (errMsg string, err error) {
-	if len(u.readKeysBuffer) == 0 {
-		return "", nil
+// Bound result sets: the internal executor can drop rows after 100.
+func (u *CDCWatermarkUpdater) readWatermarks(ctx context.Context, keys map[WatermarkKey]WatermarkResult) (string, error) {
+	const limit = 100
+	if len(keys) <= limit {
+		return u.readWatermarkBatch(ctx, keys)
 	}
-	ctx, cancel := context.WithTimeoutCause(context.Background(), 20*time.Second, moerr.CauseWatermarkRead)
-	defer cancel()
+	batch := make(map[WatermarkKey]WatermarkResult, limit)
+	remaining := len(keys)
+	for key := range keys {
+		batch[key] = WatermarkResult{}
+		remaining--
+		if len(batch) < limit && remaining > 0 {
+			continue
+		}
+		if msg, err := u.readWatermarkBatch(ctx, batch); err != nil {
+			return msg, err
+		}
+		for k, result := range batch {
+			result.pageComplete = true
+			keys[k] = result
+		}
+		clear(batch)
+	}
+	return "", nil
+}
 
-	readSql := u.constructReadWMSQL(u.readKeysBuffer)
-	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
+func (u *CDCWatermarkUpdater) readWatermarkBatch(ctx context.Context, keys map[WatermarkKey]WatermarkResult) (errMsg string, err error) {
+	readSql := u.constructReadWMSQL(keys)
 	res := u.ie.Query(ctx, readSql, ie.SessionOverrideOptions{})
 	if res.Error() != nil {
 		err = res.Error()
@@ -544,11 +539,7 @@ func (u *CDCWatermarkUpdater) execReadWM() (errMsg string, err error) {
 		return
 	}
 
-	var (
-		key          WatermarkKey
-		watermarkStr string
-		watermark    types.TS
-	)
+	var key WatermarkKey
 	for i, rows := uint64(0), res.RowCount(); i < rows; i++ {
 		if key.AccountId, err = res.GetUint64(ctx, i, 0); err != nil {
 			errMsg = fmt.Sprintf("read sql \"%s\" bad account_id", readSql)
@@ -566,35 +557,56 @@ func (u *CDCWatermarkUpdater) execReadWM() (errMsg string, err error) {
 			errMsg = fmt.Sprintf("read sql \"%s\" bad tbl_name", readSql)
 			return
 		}
-		if watermarkStr, err = res.GetString(ctx, i, 4); err != nil {
-			errMsg = fmt.Sprintf("read sql \"%s\" bad watermark", readSql)
-			return
-		}
-		watermark = types.StringToTS(watermarkStr)
-
-		// update the readKeysBuffer
-		u.readKeysBuffer[key] = WatermarkResult{
-			Watermark: watermark,
-			Ok:        true,
+		// After the key has been decoded, even a malformed checkpoint is
+		// local to that row. Only an empty value permits initialization.
+		value, readErr := res.GetString(ctx, i, 4)
+		switch {
+		case readErr != nil:
+			keys[key] = WatermarkResult{err: readErr}
+		case value == "":
+			keys[key] = WatermarkResult{uninitialized: true}
+		default:
+			wm, parseErr := parseWatermark(ctx, value)
+			keys[key] = WatermarkResult{Watermark: wm, Ok: parseErr == nil, err: parseErr}
 		}
 	}
 
-	// for each job in the getOrAddCommittedBuffer, if the watermark is found,
-	// notify the job with the watermark, otherwise, add the job to the addCommittedBuffer
-	// and clear the getOrAddCommittedBuffer
-	// the jobs in the addCommittedBuffer will be processed in the `execAddWM`
+	return
+}
+
+func (u *CDCWatermarkUpdater) execReadWM() (errMsg string, err error) {
+	if len(u.readKeysBuffer) == 0 {
+		return "", nil
+	}
+	ctx, cancel := context.WithTimeoutCause(context.Background(), 20*time.Second, moerr.CauseWatermarkRead)
+	defer cancel()
+
+	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
+	if errMsg, err = u.readWatermarks(ctx, u.readKeysBuffer); err != nil {
+		return
+	}
+	// Initialization is a separate conditional UPDATE per key. Share its
+	// result with duplicate readers, never with other keys or a flush job.
+	for _, job := range u.getOrAddCommittedBuffer {
+		key := *job.Key
+		if !u.readKeysBuffer[key].uninitialized {
+			continue
+		}
+		wm, initErr := u.initializeErrorOnlyWatermark(ctx, job)
+		u.readKeysBuffer[key] = WatermarkResult{Watermark: wm, Ok: initErr == nil, err: initErr}
+	}
 	u.Lock()
 	defer u.Unlock()
-	for key, result := range u.readKeysBuffer {
-		if result.Ok {
-			u.cacheCommitted[key] = result.Watermark
-		}
-	}
 	for i, job := range u.getOrAddCommittedBuffer {
-		if u.readKeysBuffer[*job.Key].Ok {
-			u.cacheCommitted[*job.Key] = u.readKeysBuffer[*job.Key].Watermark
-			job.DoneWithResult(u.readKeysBuffer[*job.Key].Watermark)
-		} else {
+		key := *job.Key
+		result := u.readKeysBuffer[key]
+		switch {
+		case result.Ok:
+			u.cacheCommitted[key] = result.Watermark
+			job.DoneWithResult(result.Watermark)
+		case result.err != nil:
+			job.DoneWithErr(result.err)
+		default:
 			u.addCommittedBuffer = append(u.addCommittedBuffer, job)
 		}
 		u.getOrAddCommittedBuffer[i] = nil
@@ -603,27 +615,123 @@ func (u *CDCWatermarkUpdater) execReadWM() (errMsg string, err error) {
 	return
 }
 
-// execBatchUpdateWM persists buffered watermarks to database in a single batch operation.
-//
-// Process Flow:
-// 1. Move watermarks: cacheUncommitted -> cacheCommitting
-// 2. Clear cacheUncommitted (make room for new updates)
-// 3. Execute batch UPDATE SQL to persist cacheCommitting to database
-// 4. On success: Move cacheCommitting -> cacheCommitted
-// 5. On failure: Return watermarks to cacheUncommitted for retry (with circuit breaker)
-func (u *CDCWatermarkUpdater) execBatchUpdateWM() (errMsg string, err error) {
+func (u *CDCWatermarkUpdater) initializeErrorOnlyWatermark(ctx context.Context, job *UpdaterJob) (types.TS, error) {
+	key := job.Key
+	updateSQL := CDCSQLBuilder.UpdateWatermarkSQL(
+		key.AccountId, escapeSQLString(key.TaskId), escapeSQLString(key.DBName),
+		escapeSQLString(key.TableName), job.Watermark.ToString(),
+	) + " AND (watermark IS NULL OR watermark = '')"
+	if err := u.ie.Exec(ctx, updateSQL, ie.SessionOverrideOptions{}); err != nil {
+		return types.TS{}, err
+	}
+
+	// Another executor may have initialized the row first. Read its actual
+	// value instead of caching our candidate; never advance beyond persistence.
+	readSQL := u.constructReadWMSQL(map[WatermarkKey]WatermarkResult{*key: {}})
+	res := u.ie.Query(ctx, readSQL, ie.SessionOverrideOptions{})
+	if err := res.Error(); err != nil {
+		return types.TS{}, err
+	}
+	if res.RowCount() != 1 {
+		return types.TS{}, ErrNoWatermarkFound
+	}
+	value, err := res.GetString(ctx, 0, 4)
+	if err != nil {
+		return types.TS{}, err
+	}
+	return parseWatermark(ctx, value)
+}
+
+func parseWatermark(ctx context.Context, value string) (types.TS, error) {
+	parts := strings.Split(value, "-")
+	if len(parts) != 2 {
+		return types.TS{}, moerr.NewInternalErrorf(ctx, "invalid CDC watermark %q", value)
+	}
+	physical, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil {
+		return types.TS{}, moerr.NewInternalErrorf(ctx, "invalid CDC watermark %q", value)
+	}
+	logical, err := strconv.ParseUint(parts[1], 10, 32)
+	if err != nil {
+		return types.TS{}, moerr.NewInternalErrorf(ctx, "invalid CDC watermark %q", value)
+	}
+	return types.BuildTS(physical, uint32(logical)), nil
+}
+
+// Only the unfinished read or insert jobs participated in the failed SQL.
+// Fail barriers that cover those keys; independent keyed removals and task
+// barriers still need a real write and readback before they can succeed.
+func (u *CDCWatermarkUpdater) failPreflight(err error) {
+	blocked := make(map[WatermarkKey]bool)
+	blockedTasks := make(map[string]bool)
+	for _, jobs := range [][]*UpdaterJob{u.getOrAddCommittedBuffer, u.addCommittedBuffer} {
+		for _, job := range jobs {
+			blocked[*job.Key] = true
+			blockedTasks[job.Key.TaskId] = true
+			job.DoneWithErr(err)
+		}
+		clear(jobs)
+	}
+	u.getOrAddCommittedBuffer = u.getOrAddCommittedBuffer[:0]
+	u.addCommittedBuffer = u.addCommittedBuffer[:0]
+
+	keys := make(map[WatermarkKey]bool)
+	tasks := make(map[string]bool)
+	ready := u.committingBuffer[:0]
+	for _, job := range u.committingBuffer {
+		switch {
+		case job.Key != nil && !blocked[*job.Key]:
+			keys[*job.Key] = true
+		case job.barrier != nil && !blockedTasks[job.barrier.taskID]:
+			tasks[job.barrier.taskID] = true
+		default:
+			job.DoneWithErr(err)
+			continue
+		}
+		ready = append(ready, job)
+	}
+	clear(u.committingBuffer[len(ready):])
+	u.committingBuffer = ready
+	_, _ = u.flushCheckpoints(func(key WatermarkKey) bool { return keys[key] || tasks[key.TaskId] })
+}
+
+func (u *CDCWatermarkUpdater) execBatchUpdateWM() (string, error) {
+	return u.flushCheckpoints(nil)
+}
+
+// Only the queue worker moves checkpoints into cacheCommitting. Entries left
+// there between batches have already been written and need only a SELECT.
+func (u *CDCWatermarkUpdater) flushCheckpoints(include func(WatermarkKey) bool) (errMsg string, err error) {
 	if len(u.committingBuffer) == 0 {
 		return "", nil
 	}
+	failed := make(map[WatermarkKey]error)
 	u.Lock()
-	// no committing jobs and no uncommitted watermarks, skip
-	if len(u.committingBuffer)+len(u.cacheUncommitted) == 0 {
+	// A later update (including a backwards reset) stays in the write buffer
+	// until the previous write for its key has been reconciled.
+	if len(u.cacheCommitting) != 0 {
+		pending := make(map[WatermarkKey]WatermarkResult, len(u.cacheCommitting))
+		for key := range u.cacheCommitting {
+			if include == nil || include(key) {
+				pending[key] = WatermarkResult{}
+			}
+		}
 		u.Unlock()
-		return "", nil
+		if len(pending) != 0 {
+			ctx, cancel := context.WithTimeoutCause(context.Background(), 20*time.Second, moerr.CauseWatermarkUpdate)
+			errMsg, err = u.confirmWatermarks(defines.AttachAccountId(ctx, catalog.System_Account), pending, failed)
+			cancel()
+		}
+		u.Lock()
 	}
-	skippedDueToCircuit := false
-	// move uncommitted watermarks to committing
+	// Snapshot only fresh writes. Build SQL outside the cache lock and reuse
+	// this batch for the readback (Ok stays false for filtered rows).
+	batch := make(map[WatermarkKey]WatermarkResult, len(u.cacheUncommitted))
+	var circuitErr error
 	for key, watermark := range u.cacheUncommitted {
+		if (include != nil && !include(key)) || failed[key] != nil {
+			continue
+		}
 		if openedAt, ok := u.commitCircuitOpen[key]; ok {
 			if time.Since(openedAt) < watermarkCircuitBreakPeriod {
 				logutil.Debug(
@@ -632,7 +740,11 @@ func (u *CDCWatermarkUpdater) execBatchUpdateWM() (errMsg string, err error) {
 					zap.Time("opened-at", openedAt),
 				)
 				v2.CdcWatermarkCircuitEventCounter.WithLabelValues("skip").Inc()
-				skippedDueToCircuit = true
+				if circuitErr == nil {
+					circuitErr = moerr.NewInternalErrorNoCtx("watermark commit skipped due to circuit breaker")
+					v2.CdcWatermarkCommitErrorCounter.WithLabelValues("circuit_skip").Inc()
+				}
+				failed[key] = circuitErr
 				continue
 			}
 			if _, existed := u.commitCircuitOpen[key]; existed {
@@ -647,150 +759,180 @@ func (u *CDCWatermarkUpdater) execBatchUpdateWM() (errMsg string, err error) {
 			)
 		}
 		u.cacheCommitting[key] = watermark
+		batch[key] = WatermarkResult{Watermark: watermark}
 		delete(u.cacheUncommitted, key)
 	}
-	committingCount := len(u.cacheCommitting)
-	commitSql := u.constructBatchUpdateWMSQL(u.cacheCommitting)
 	u.Unlock()
 
-	if committingCount == 0 {
-		if skippedDueToCircuit {
-			err = moerr.NewInternalErrorNoCtx("watermark commit skipped due to circuit breaker")
-		}
-	} else if commitSql != "" {
+	if commitSQL := u.constructBatchUpdateWMSQL(batch); commitSQL != "" {
 		ctx, cancel := context.WithTimeoutCause(context.Background(), 20*time.Second, moerr.CauseWatermarkUpdate)
-		defer cancel()
 		ctx = defines.AttachAccountId(ctx, catalog.System_Account)
-		startTime := time.Now()
-		err = u.ie.Exec(ctx, commitSql, ie.SessionOverrideOptions{})
-		duration := time.Since(startTime)
-		v2.CdcWatermarkCommitDuration.Observe(duration.Seconds())
+		start := time.Now()
+		if writeErr := u.ie.Exec(ctx, commitSQL, ie.SessionOverrideOptions{}); writeErr != nil {
+			errMsg, err = "watermark commit sql failed", writeErr
+			u.restoreFailedWrites(batch, failed, writeErr)
+		} else if msg, readErr := u.confirmWatermarks(ctx, batch, failed); readErr != nil {
+			errMsg, err = msg, readErr
+		}
+		cancel()
+		v2.CdcWatermarkCommitDuration.Observe(time.Since(start).Seconds())
+	} else if err == nil && circuitErr != nil {
+		errMsg, err = circuitErr.Error(), circuitErr
 	}
 
-	u.Lock()
-	defer u.Unlock()
-
-	if err != nil {
-		reason := "sql"
-		if commitSql != "" {
-			errMsg = fmt.Sprintf("commit sql \"%s\" failed", commitSql)
-		} else {
-			errMsg = err.Error()
-			reason = "circuit_skip"
+	// Missing rows from filtered writes matter only to the keyed caller.
+	globalErr := err
+	byTask := make(map[string]error)
+	for key, keyErr := range failed {
+		if keyErr == ErrNoWatermarkFound {
+			continue
 		}
-		v2.CdcWatermarkCommitErrorCounter.WithLabelValues(reason).Inc()
-		now := time.Now()
-		for key, watermark := range u.cacheCommitting {
-			if existing, ok := u.cacheUncommitted[key]; ok && existing.GT(&watermark) {
-				// keep newer watermark
-			} else {
-				u.cacheUncommitted[key] = watermark
-			}
-			retry := u.commitFailureCount[key] + 1
-			u.commitFailureCount[key] = retry
-			if retry >= watermarkCommitMaxRetries {
-				if _, opened := u.commitCircuitOpen[key]; !opened {
-					u.commitCircuitOpen[key] = now
-					v2.CdcWatermarkCircuitEventCounter.WithLabelValues("opened").Inc()
-					v2.CdcWatermarkCircuitOpenGauge.Inc()
-					logutil.Error(
-						"cdc.watermark.commit.circuit_open",
-						zap.String("key", key.String()),
-						zap.Uint32("retry-count", retry),
-					)
-				}
-			}
+		if globalErr == nil {
+			globalErr = keyErr
 		}
-	} else {
-		// commit watermarks from committing to committed
-		// Record successful batch commit
-		if committingCount > 0 {
-			v2.CdcWatermarkCommitBatchCounter.Inc()
-		}
-		for key, watermark := range u.cacheCommitting {
-			u.cacheCommitted[key] = watermark
-			if _, existed := u.commitCircuitOpen[key]; existed {
-				v2.CdcWatermarkCircuitEventCounter.WithLabelValues("reset").Inc()
-				v2.CdcWatermarkCircuitOpenGauge.Dec()
-			}
-			delete(u.commitFailureCount, key)
-			delete(u.commitCircuitOpen, key)
+		if byTask[key.TaskId] == nil {
+			byTask[key.TaskId] = keyErr
 		}
 	}
-
-	// notify committing jobs that the watermarks are committed and
-	// clear the committing buffer
 	for i, job := range u.committingBuffer {
-		job.DoneWithErr(err)
+		jobErr := globalErr
+		if job.barrier != nil {
+			jobErr = byTask[job.barrier.taskID]
+		} else if job.Key != nil {
+			jobErr = failed[*job.Key]
+		}
+		job.DoneWithErr(jobErr)
 		u.committingBuffer[i] = nil
 	}
 	u.committingBuffer = u.committingBuffer[:0]
-
-	// clear the committing cache
-	for key := range u.cacheCommitting {
-		delete(u.cacheCommitting, key)
-	}
 	return
 }
 
-func (u *CDCWatermarkUpdater) execBatchUpdateWMErrMsg() (errMsg string, err error) {
-	if len(u.committingErrMsgBuffer) == 0 {
-		return "", nil
+func (u *CDCWatermarkUpdater) restoreFailedWrites(batch map[WatermarkKey]WatermarkResult, failed map[WatermarkKey]error, err error) {
+	u.Lock()
+	defer u.Unlock()
+	v2.CdcWatermarkCommitErrorCounter.WithLabelValues("sql").Inc()
+	now := time.Now()
+	for key := range batch {
+		failed[key] = err
+		watermark, ok := u.cacheCommitting[key]
+		if !ok {
+			continue
+		}
+		delete(u.cacheCommitting, key)
+		// Any entry added after the batch moved out of cacheUncommitted is
+		// newer, even when it deliberately resets the checkpoint backwards.
+		if _, ok := u.cacheUncommitted[key]; !ok {
+			u.cacheUncommitted[key] = watermark
+		}
+		retry := u.commitFailureCount[key] + 1
+		u.commitFailureCount[key] = retry
+		if retry >= watermarkCommitMaxRetries {
+			if _, opened := u.commitCircuitOpen[key]; !opened {
+				u.commitCircuitOpen[key] = now
+				v2.CdcWatermarkCircuitEventCounter.WithLabelValues("opened").Inc()
+				v2.CdcWatermarkCircuitOpenGauge.Inc()
+				logutil.Error(
+					"cdc.watermark.commit.circuit_open",
+					zap.String("key", key.String()),
+					zap.Uint32("retry-count", retry),
+				)
+			}
+		}
 	}
-	ctx, cancel := context.WithTimeoutCause(context.Background(), 20*time.Second, moerr.CauseWatermarkUpdateErrMsg)
-	defer cancel()
-	errMsgSql := u.constructBatchUpdateWMErrMsgSQL(u.committingErrMsgBuffer)
-	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
-	err = u.ie.Exec(ctx, errMsgSql, ie.SessionOverrideOptions{})
+}
+
+// A read failure is not a write failure. Settle complete pages (including
+// filtered keys) and leave the rest in cacheCommitting for read-only retry.
+func (u *CDCWatermarkUpdater) confirmWatermarks(ctx context.Context, batch map[WatermarkKey]WatermarkResult, failed map[WatermarkKey]error) (string, error) {
+	msg, err := u.readWatermarks(ctx, batch)
 	if err != nil {
-		errMsg = fmt.Sprintf("update err_msg sql \"%s\" failed", errMsgSql)
+		v2.CdcWatermarkCommitErrorCounter.WithLabelValues("readback").Inc()
 	}
 	u.Lock()
 	defer u.Unlock()
+	committed := false
+	for key, result := range batch {
+		requested, ok := u.cacheCommitting[key]
+		if !ok {
+			continue
+		}
+		delete(u.commitFailureCount, key)
+		if err != nil && !result.pageComplete {
+			result.err = err
+		}
+		if result.err != nil {
+			// The write may already be durable. Retry SELECT, never the write.
+			delete(u.cacheCommitted, key)
+			failed[key] = result.err
+			continue
+		}
+		delete(u.cacheCommitting, key)
+		if !result.Ok {
+			delete(u.cacheCommitted, key)
+			failed[key] = ErrNoWatermarkFound
+			continue
+		}
+		u.cacheCommitted[key] = result.Watermark
+		if result.Watermark.LT(&requested) {
+			shortfall := moerr.NewInternalErrorNoCtxf("watermark for %s read back %s below requested %s", key.String(), result.Watermark.ToString(), requested.ToString())
+			failed[key] = shortfall
+			if _, paused := u.pausedTasks.Load(key.TaskId); paused {
+				u.pauseShortfalls[key.TaskId] = shortfall
+			}
+		} else {
+			committed = true
+		}
+	}
+	if committed {
+		v2.CdcWatermarkCommitBatchCounter.Inc()
+	}
+	return msg, err
+}
+
+func (u *CDCWatermarkUpdater) execBatchUpdateWMErrMsg() error {
+	if len(u.committingErrMsgBuffer) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeoutCause(context.Background(), 20*time.Second, moerr.CauseWatermarkUpdateErrMsg)
+	defer cancel()
+	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
+	sql := u.constructBatchUpdateWMErrMsgSQL(u.committingErrMsgBuffer)
+	err := u.ie.Exec(ctx, sql, ie.SessionOverrideOptions{})
 	for i, job := range u.committingErrMsgBuffer {
 		job.DoneWithErr(err)
 		u.committingErrMsgBuffer[i] = nil
 	}
 	u.committingErrMsgBuffer = u.committingErrMsgBuffer[:0]
-	return
+	return err
 }
 
-func (u *CDCWatermarkUpdater) constructBatchUpdateWMSQL(
-	keys map[WatermarkKey]types.TS,
-) (commitSql string) {
-	var values string
-	i := 0
-	for key, wm := range keys {
-		if i > 0 {
-			values += ","
-		}
-		values += fmt.Sprintf(
-			"(%d, '%s', '%s', '%s', '%s')",
-			key.AccountId,
-			escapeSQLString(key.TaskId),
-			escapeSQLString(key.DBName),
-			escapeSQLString(key.TableName),
-			escapeSQLString(wm.ToString()),
-		)
-		i++
-	}
-	if i == 0 {
+func (u *CDCWatermarkUpdater) constructBatchUpdateWMSQL(keys map[WatermarkKey]WatermarkResult) string {
+	if len(keys) == 0 {
 		return ""
 	}
-	commitSql = CDCSQLBuilder.OnDuplicateUpdateWatermarkSQL(values)
-	return
+	var rows strings.Builder
+	for key, wm := range keys {
+		if rows.Len() > 0 {
+			rows.WriteByte(',')
+		}
+		fmt.Fprintf(&rows, "ROW(%d, '%s', '%s', '%s', '%s')",
+			key.AccountId, escapeSQLString(key.TaskId), escapeSQLString(key.DBName),
+			escapeSQLString(key.TableName), escapeSQLString(wm.Watermark.ToString()))
+	}
+	return CDCSQLBuilder.upsertLiveWatermarksSQL(rows.String())
 }
 
 func (u *CDCWatermarkUpdater) constructBatchUpdateWMErrMsgSQL(
 	jobs []*UpdaterJob,
 ) (commitSql string) {
-	var values string
+	var rows strings.Builder
 	for i, job := range jobs {
 		if i > 0 {
-			values += ","
+			rows.WriteByte(',')
 		}
-		values += fmt.Sprintf(
-			"(%d, '%s', '%s', '%s', '%s')",
+		fmt.Fprintf(&rows,
+			"ROW(%d, '%s', '%s', '%s', '%s')",
 			job.Key.AccountId,
 			escapeSQLString(job.Key.TaskId),
 			escapeSQLString(job.Key.DBName),
@@ -798,7 +940,7 @@ func (u *CDCWatermarkUpdater) constructBatchUpdateWMErrMsgSQL(
 			escapeSQLString(job.ErrMsg), // only update the err_msg
 		)
 	}
-	commitSql = CDCSQLBuilder.OnDuplicateUpdateWatermarkErrMsgSQL(values)
+	commitSql = CDCSQLBuilder.UpsertLiveWatermarkErrorsSQL(rows.String())
 	return
 }
 
@@ -815,13 +957,26 @@ func (u *CDCWatermarkUpdater) execAddWM() (errMsg string, err error) {
 		errMsg = fmt.Sprintf("add sql \"%s\" failed", addSql)
 		return
 	}
+	persisted := make(map[WatermarkKey]WatermarkResult, len(u.addCommittedBuffer))
+	for _, job := range u.addCommittedBuffer {
+		persisted[*job.Key] = WatermarkResult{}
+	}
+	if errMsg, err = u.readWatermarks(ctx, persisted); err != nil {
+		return
+	}
 	u.Lock()
 	defer u.Unlock()
 	for i, job := range u.addCommittedBuffer {
-		// add the watermark to the cacheCommitted
-		u.cacheCommitted[*job.Key] = job.Watermark
-		// notify the job with the watermark
-		job.DoneWithResult(job.Watermark)
+		if result := persisted[*job.Key]; result.Ok {
+			u.cacheCommitted[*job.Key] = result.Watermark
+			job.DoneWithResult(result.Watermark)
+		} else {
+			delete(u.cacheCommitted, *job.Key)
+			if result.err == nil {
+				result.err = ErrNoWatermarkFound
+			}
+			job.DoneWithErr(result.err)
+		}
 		// clear the addCommittedBuffer
 		u.addCommittedBuffer[i] = nil
 	}
@@ -839,7 +994,7 @@ func (u *CDCWatermarkUpdater) constructAddWMSQL(
 			values += ","
 		}
 		values += fmt.Sprintf(
-			"(%d, '%s', '%s', '%s', '%s', '%s')",
+			"ROW(%d, '%s', '%s', '%s', '%s', '%s')",
 			job.Key.AccountId,
 			escapeSQLString(job.Key.TaskId),
 			escapeSQLString(job.Key.DBName),
@@ -848,33 +1003,20 @@ func (u *CDCWatermarkUpdater) constructAddWMSQL(
 			"",
 		)
 	}
-	addSql = CDCSQLBuilder.InsertWatermarkWithValuesSQL(values)
+	addSql = CDCSQLBuilder.insertLiveWatermarksSQL("watermark, err_msg", values)
 	return
 }
 
-func (u *CDCWatermarkUpdater) constructReadWMSQL(
-	keys map[WatermarkKey]WatermarkResult,
-) (readSql string) {
-	var (
-		idx       int
-		filterStr string
-	)
-	// "(xxx AND yyy) OR (xxx AND yyy)"
+func (u *CDCWatermarkUpdater) constructReadWMSQL(keys map[WatermarkKey]WatermarkResult) string {
+	var filter strings.Builder
 	for key := range keys {
-		if idx > 0 {
-			filterStr += " OR "
+		if filter.Len() > 0 {
+			filter.WriteString(" OR ")
 		}
-		filterStr += fmt.Sprintf(
-			"(account_id = %d AND task_id = '%s' AND db_name = '%s' AND table_name = '%s')",
-			key.AccountId,
-			escapeSQLString(key.TaskId),
-			escapeSQLString(key.DBName),
-			escapeSQLString(key.TableName),
-		)
-		idx++
+		fmt.Fprintf(&filter, "(account_id = %d AND task_id = '%s' AND db_name = '%s' AND table_name = '%s')",
+			key.AccountId, escapeSQLString(key.TaskId), escapeSQLString(key.DBName), escapeSQLString(key.TableName))
 	}
-	readSql = CDCSQLBuilder.GetWatermarkWhereSQL(ReadWatermarkProjectionList, filterStr)
-	return
+	return CDCSQLBuilder.GetWatermarkWhereSQL(ReadWatermarkProjectionList, filter.String())
 }
 
 func (u *CDCWatermarkUpdater) Start() {
@@ -925,6 +1067,27 @@ func (u *CDCWatermarkUpdater) GetFromCache(
 	return
 }
 
+// HasUnresolvedSnapshot also covers a failed catalog write. Cleanup publishes
+// metadata before the reader releases its slot to the next detector callback.
+func (u *CDCWatermarkUpdater) HasUnresolvedSnapshot(key WatermarkKey) bool {
+	u.RLock()
+	defer u.RUnlock()
+	meta := u.errorMetadataCache[key]
+	return meta != nil && !meta.IsRetryable && strings.Contains(meta.Message, snapshotCommitUnknown)
+}
+
+// ForgetTaskErrors is called only after joining the old readers and successfully
+// clearing this task's persisted errors on an explicit restart.
+func (u *CDCWatermarkUpdater) ForgetTaskErrors(accountID uint64, taskID string) {
+	u.Lock()
+	defer u.Unlock()
+	for key := range u.errorMetadataCache {
+		if key.AccountId == accountID && key.TaskId == taskID {
+			delete(u.errorMetadataCache, key)
+		}
+	}
+}
+
 // UpdateWatermarkErrMsg updates error message with automatic intelligent handling:
 // - Control signal filtering (pause/cancel)
 // - Retry count tracking and auto-increment
@@ -960,8 +1123,7 @@ func (u *CDCWatermarkUpdater) UpdateWatermarkErrMsg(
 
 		// Clear metric when error is cleared
 		tableLabel := key.String()
-		errorTypes := []string{"network", "commit", "table_relation", "sinker", "max_retry_exceeded", "unknown"}
-		for _, et := range errorTypes {
+		for _, et := range watermarkErrorTypes {
 			v2.CdcTableNonRetryableErrorGauge.WithLabelValues(tableLabel, et).Set(0)
 		}
 
@@ -1061,8 +1223,7 @@ func (u *CDCWatermarkUpdater) UpdateWatermarkErrMsg(
 		// Clear metric for retryable errors (they may become non-retryable later)
 		// Reset all possible error_type labels for this table
 		tableLabel := key.String()
-		errorTypes := []string{"network", "commit", "table_relation", "sinker", "max_retry_exceeded", "unknown"}
-		for _, et := range errorTypes {
+		for _, et := range watermarkErrorTypes {
 			v2.CdcTableNonRetryableErrorGauge.WithLabelValues(tableLabel, et).Set(0)
 		}
 	}
@@ -1135,23 +1296,24 @@ func (u *CDCWatermarkUpdater) UpdateWatermarkOnly(
 	key *WatermarkKey,
 	watermark *types.TS,
 ) (err error) {
-	// FIX: Check if this task is paused
-	// If paused, reject watermark updates to prevent data loss on resume
-	if pauseTime, paused := u.pausedTasks.Load(key.TaskId); paused {
+	u.Lock()
+	defer u.Unlock()
+
+	// Check under the cache lock shared with MarkTaskPaused, so an update
+	// already waiting for the lock cannot be admitted after the pause marker.
+	if pauseValue, found := u.pausedTasks.Load(key.TaskId); found && pauseValue.(watermarkPauseState).blockUpdates {
+		pause := pauseValue.(watermarkPauseState)
 		logutil.Debug(
 			"cdc.watermark.update_blocked_by_pause",
 			zap.String("task-id", key.TaskId),
 			zap.String("key", key.String()),
 			zap.String("watermark", watermark.ToString()),
-			zap.Time("pause-time", pauseTime.(time.Time)),
+			zap.Time("pause-time", pause.markedAt),
 		)
 		// Return nil to maintain eventual consistency contract
 		// But don't actually update the watermark
 		return nil
 	}
-
-	u.Lock()
-	defer u.Unlock()
 
 	oldWatermark, hasOld := u.cacheUncommitted[*key]
 	u.cacheUncommitted[*key] = *watermark
@@ -1180,13 +1342,18 @@ func (u *CDCWatermarkUpdater) RemoveCachedWM(
 	ctx context.Context,
 	key *WatermarkKey,
 ) (err error) {
-	if err = u.ForceFlush(ctx); err != nil {
+	if err = u.forceFlush(ctx, key); err != nil && !errors.Is(err, ErrNoWatermarkFound) {
+		if errors.Is(err, sm.ErrClose) {
+			u.removeCachedWMSynchronously(key, true)
+			return nil
+		}
 		logutil.Warn(
 			"cdc.watermark.remove.force_flush_failed",
 			zap.String("key", key.String()),
 			zap.Error(err),
 		)
-		// Continue even if flush fails
+		// Leave pending work for the pause barrier or a later retry.
+		return err
 	}
 	job := NewRemoveCachedWMJob(ctx, key)
 	if _, err = u.queue.Enqueue(job); err != nil {
@@ -1233,11 +1400,8 @@ func (u *CDCWatermarkUpdater) removeCachedWMSynchronously(key *WatermarkKey, log
 	v2.CdcWatermarkUpdateCounter.DeleteLabelValues(tableLabel, "heartbeat")
 	v2.CdcHeartbeatCounter.DeleteLabelValues(tableLabel)
 	v2.CdcTableNoProgressCounter.DeleteLabelValues(tableLabel)
-	// Clean up non-retryable error metrics for all error types
-	errorTypes := []string{"network", "commit", "table_relation", "sinker", "max_retry_exceeded", "unknown"}
-	for _, et := range errorTypes {
-		v2.CdcTableNonRetryableErrorGauge.DeleteLabelValues(tableLabel, et)
-	}
+
+	deleteTableErrorMetrics(tableLabel)
 
 	if !u.shouldLogFallback(key) {
 		return
@@ -1269,20 +1433,67 @@ func (u *CDCWatermarkUpdater) shouldLogFallback(key *WatermarkKey) bool {
 	return true
 }
 
-func (u *CDCWatermarkUpdater) ForceFlush(ctx context.Context) (err error) {
-	job := NewCommittingWMJob(ctx)
-	if err = u.customized.scheduleJob(job); err != nil {
-		return
+// ForceFlush is a global barrier. It reports pending pause shortfalls without
+// consuming them: only the corresponding task's barrier may acknowledge one.
+func (u *CDCWatermarkUpdater) ForceFlush(ctx context.Context) error {
+	if err := u.forceFlush(ctx, nil); err != nil {
+		return err
 	}
-	job.WaitDone()
-	err = job.GetResult().Err
-	return
+	u.RLock()
+	defer u.RUnlock()
+	var shortfall error
+	for _, err := range u.pauseShortfalls {
+		shortfall = errors.Join(shortfall, err)
+	}
+	return shortfall
 }
 
-// MarkTaskPaused marks a task as paused to block watermark updates
-// This is called when a task is being paused to prevent race conditions
+// ForceFlushTask reports and consumes only this paused task's shortfall. A
+// concurrent pause or a global flush must not acknowledge another task's work.
+func (u *CDCWatermarkUpdater) ForceFlushTask(ctx context.Context, taskID string) error {
+	job := NewCommittingWMJob(ctx)
+	job.barrier = &taskFlushBarrier{taskID: taskID, ctx: ctx, done: make(chan struct{})}
+	if err := u.customized.scheduleJob(job); err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case <-job.barrier.done:
+	}
+	u.Lock()
+	defer u.Unlock()
+	if err := context.Cause(ctx); err != nil {
+		return err // Cancellation raced completion. Leave the shortfall for retry.
+	}
+	shortfall := u.pauseShortfalls[taskID]
+	delete(u.pauseShortfalls, taskID)
+	return errors.Join(job.GetResult().Err, shortfall)
+}
+
+// Cleanup knows the key and can distinguish a filtered write from a live one.
+func (u *CDCWatermarkUpdater) forceFlush(ctx context.Context, key *WatermarkKey) error {
+	job := NewCommittingWMJob(ctx)
+	job.Key = key
+	if err := u.customized.scheduleJob(job); err != nil {
+		return err
+	}
+	return job.WaitDone().Err
+}
+
+// MarkTaskPausing retains cleanup shortfalls while allowing readers already
+// committing to publish their checkpoints before the drain completes.
+func (u *CDCWatermarkUpdater) MarkTaskPausing(taskId string) {
+	u.Lock()
+	u.pausedTasks.Store(taskId, watermarkPauseState{markedAt: time.Now()})
+	u.Unlock()
+}
+
+// MarkTaskPaused blocks updates only after the task's readers have drained.
 func (u *CDCWatermarkUpdater) MarkTaskPaused(taskId string) {
-	u.pausedTasks.Store(taskId, time.Now())
+	u.Lock()
+	u.pausedTasks.Store(taskId, watermarkPauseState{markedAt: time.Now(), blockUpdates: true})
+	u.Unlock()
 	logutil.Info(
 		"cdc.watermark.task_marked_paused",
 		zap.String("task-id", taskId),
@@ -1292,7 +1503,10 @@ func (u *CDCWatermarkUpdater) MarkTaskPaused(taskId string) {
 // UnmarkTaskPaused removes the pause mark from a task
 // This is called when a task resumes or is cancelled
 func (u *CDCWatermarkUpdater) UnmarkTaskPaused(taskId string) {
+	u.Lock()
 	u.pausedTasks.Delete(taskId)
+	delete(u.pauseShortfalls, taskId)
+	u.Unlock()
 	logutil.Info(
 		"cdc.watermark.task_unmarked_paused",
 		zap.String("task-id", taskId),
@@ -1389,8 +1603,62 @@ func (u *CDCWatermarkUpdater) GetOrAddCommitted(
 	return
 }
 
-// cron job to move the watermark from uncommitted to
-// committing
+// The internal executor can discard subsequent result batches after 100
+// rows. Seek by the watermark primary key instead of using OFFSET: a DROP
+// between pages must not make us skip the next live key.
+func (u *CDCWatermarkUpdater) scanMetricWatermarks(ctx context.Context, errorsOnly bool, visit func(WatermarkKey, string)) error {
+	const pageSize = 100
+	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
+	base := "SELECT w.account_id, w.task_id, w.db_name, w.table_name "
+	if errorsOnly {
+		base += ", w.err_msg FROM `mo_catalog`.`mo_cdc_watermark` AS w WHERE w.err_msg != ''"
+	} else {
+		base += "FROM `mo_catalog`.`mo_cdc_watermark` AS w " +
+			"INNER JOIN `mo_catalog`.`mo_cdc_task` AS t " +
+			"ON t.account_id = w.account_id AND t.task_id = w.task_id WHERE 1=1"
+	}
+	var after string
+	for {
+		sql := base + after + fmt.Sprintf(" ORDER BY w.account_id, w.task_id, w.db_name, w.table_name LIMIT %d", pageSize)
+		res := u.ie.Query(ctx, sql, ie.SessionOverrideOptions{})
+		if err := res.Error(); err != nil {
+			return err
+		}
+		var key WatermarkKey
+		for i := uint64(0); i < res.RowCount(); i++ {
+			var err error
+			if key.AccountId, err = res.GetUint64(ctx, i, 0); err != nil {
+				return err
+			}
+			if key.TaskId, err = res.GetString(ctx, i, 1); err != nil {
+				return err
+			}
+			if key.DBName, err = res.GetString(ctx, i, 2); err != nil {
+				return err
+			}
+			if key.TableName, err = res.GetString(ctx, i, 3); err != nil {
+				return err
+			}
+			var msg string
+			if errorsOnly {
+				if msg, err = res.GetString(ctx, i, 4); err != nil {
+					return err
+				}
+			}
+			visit(key, msg)
+		}
+		if res.RowCount() < pageSize {
+			return nil
+		}
+		next := fmt.Sprintf(" AND (w.account_id > %[1]d OR (w.account_id = %[1]d AND (w.task_id > '%[2]s' OR (w.task_id = '%[2]s' AND (w.db_name > '%[3]s' OR (w.db_name = '%[3]s' AND w.table_name > '%[4]s'))))))",
+			key.AccountId, escapeSQLString(key.TaskId), escapeSQLString(key.DBName), escapeSQLString(key.TableName))
+		if next == after {
+			return moerr.NewInternalErrorNoCtx("watermark metric scan did not advance")
+		}
+		after = next
+	}
+}
+
 func (u *CDCWatermarkUpdater) wrapCronJob(job func(ctx context.Context)) func(ctx context.Context) {
 	return func(ctx context.Context) {
 		if time.Since(u.stats.lastExportTime) > u.opts.exportStatsInterval {
@@ -1415,51 +1683,32 @@ func (u *CDCWatermarkUpdater) wrapCronJob(job func(ctx context.Context)) func(ct
 			defaultExpectedLagSeconds := 3.0
 
 			// Collect keys to check BEFORE releasing lock (to avoid iterating during query)
-			cachedKeys := make([]WatermarkKey, 0, len(u.cacheCommitted))
 			cachedWatermarks := make(map[WatermarkKey]types.TS, len(u.cacheCommitted))
 			for key, watermark := range u.cacheCommitted {
 				if !watermark.IsEmpty() {
-					cachedKeys = append(cachedKeys, key)
 					cachedWatermarks[key] = watermark
 				}
 			}
+			// A reader may record an error after evicting its checkpoint.
+			// Snapshot immutable metadata pointers to preserve concurrent updates.
+			cachedErrors := maps.Clone(u.errorMetadataCache)
 			u.RUnlock()
 
 			// Query database OUTSIDE of lock to avoid holding lock during slow query
 			// This fixes the potential deadlock issue where RLock is held during DB query
-			queryCtx := defines.AttachAccountId(ctx, catalog.System_Account)
-			// Query watermarks that have valid tasks (JOIN with mo_cdc_task)
-			sql := "SELECT w.account_id, w.task_id, w.db_name, w.table_name " +
-				"FROM `mo_catalog`.`mo_cdc_watermark` AS w " +
-				"INNER JOIN `mo_catalog`.`mo_cdc_task` AS t " +
-				"ON t.account_id = w.account_id AND t.task_id = w.task_id"
-
-			validWatermarks := make(map[string]bool) // key: "accountId.taskId.dbName.tableName"
-			queryFailed := false
-			res := u.ie.Query(queryCtx, sql, ie.SessionOverrideOptions{})
-			if res.Error() == nil {
-				for i := uint64(0); i < res.RowCount(); i++ {
-					accountId, _ := res.GetUint64(queryCtx, i, 0)
-					taskId, _ := res.GetString(queryCtx, i, 1)
-					dbName, _ := res.GetString(queryCtx, i, 2)
-					tableName, _ := res.GetString(queryCtx, i, 3)
-					key := fmt.Sprintf("%d.%s.%s.%s", accountId, taskId, dbName, tableName)
-					validWatermarks[key] = true
-				}
-			} else {
-				logutil.Warn(
-					"cdc.watermark.query_valid_watermarks_failed",
-					zap.Error(res.Error()),
-				)
-				// On query failure, skip cleanup to avoid false removal
-				queryFailed = true
+			validWatermarks := make(map[string]bool)
+			err := u.scanMetricWatermarks(ctx, false, func(key WatermarkKey, _ string) {
+				validWatermarks[key.String()] = true
+			})
+			queryFailed := err != nil
+			if queryFailed {
+				logutil.Warn("cdc.watermark.query_valid_watermarks_failed", zap.Error(err))
 			}
 
 			// Process cached keys - update metrics for valid ones, cleanup orphans
 			keysToRemove := make([]WatermarkKey, 0)
-			for _, key := range cachedKeys {
+			for key, watermark := range cachedWatermarks {
 				tableLabel := key.String()
-				watermark := cachedWatermarks[key]
 
 				if !queryFailed && !validWatermarks[tableLabel] {
 					// Watermark not in database (orphan)
@@ -1469,11 +1718,8 @@ func (u *CDCWatermarkUpdater) wrapCronJob(job func(ctx context.Context)) func(ct
 					v2.CdcWatermarkLagRatio.DeleteLabelValues(tableLabel)
 					v2.CdcTableLastActivityTimestamp.DeleteLabelValues(tableLabel)
 					v2.CdcTableStuckGauge.DeleteLabelValues(tableLabel)
-					// Clean up non-retryable error metrics for all error types
-					errorTypes := []string{"network", "commit", "table_relation", "sinker", "max_retry_exceeded", "unknown"}
-					for _, et := range errorTypes {
-						v2.CdcTableNonRetryableErrorGauge.DeleteLabelValues(tableLabel, et)
-					}
+
+					deleteTableErrorMetrics(tableLabel)
 					continue
 				}
 
@@ -1491,20 +1737,29 @@ func (u *CDCWatermarkUpdater) wrapCronJob(job func(ctx context.Context)) func(ct
 				}
 			}
 
-			// Remove orphan keys from cache with double-check to handle race condition
-			if len(keysToRemove) > 0 {
-				u.Lock()
-				for _, key := range keysToRemove {
-					// Double-check: Verify key still exists and wasn't re-added
-					// This handles TOCTOU race where a new task with same key was created
-					if _, stillExists := u.cacheCommitted[key]; !stillExists {
-						continue // Already removed or never existed
+			if !queryFailed && len(cachedErrors) > 0 {
+				for key := range cachedErrors {
+					if validWatermarks[key.String()] {
+						delete(cachedErrors, key)
 					}
-
+				}
+			}
+			if !queryFailed && (len(keysToRemove) > 0 || len(cachedErrors) > 0) {
+				u.Lock()
+				for key, metadata := range cachedErrors {
+					if u.errorMetadataCache[key] != metadata {
+						delete(cachedErrors, key)
+						continue
+					}
+					delete(u.errorMetadataCache, key)
+				}
+				for _, key := range keysToRemove {
+					if current, ok := u.cacheCommitted[key]; !ok || current != cachedWatermarks[key] {
+						continue
+					}
 					delete(u.cacheCommitted, key)
 					delete(u.cacheUncommitted, key)
 					delete(u.cacheCommitting, key)
-					delete(u.errorMetadataCache, key)
 
 					// Clean up circuit breaker related caches
 					// Always decrement gauge when circuit exists (fixes gauge leak for old circuits)
@@ -1516,8 +1771,12 @@ func (u *CDCWatermarkUpdater) wrapCronJob(job func(ctx context.Context)) func(ct
 					delete(u.commitFailureCount, key)
 				}
 				u.Unlock()
+				for key := range cachedErrors {
+					deleteTableErrorMetrics(key.String())
+				}
 				logutil.Debug(
 					"cdc.watermark.cleanup_orphan_cache",
+					zap.Int("removed-errors", len(cachedErrors)),
 					zap.Int("removed-count", len(keysToRemove)),
 				)
 			}
@@ -1543,11 +1802,23 @@ func (u *CDCWatermarkUpdater) wrapCronJob(job func(ctx context.Context)) func(ct
 }
 
 func (u *CDCWatermarkUpdater) scheduleJob(job *UpdaterJob) (err error) {
-	if _, err = u.queue.Enqueue(job); err != nil {
-		job.DoneWithErr(err)
-		return
+	if job.barrier != nil {
+		_, err = u.queue.EnqueueWithContext(job.barrier.ctx, job)
+	} else {
+		_, err = u.queue.Enqueue(job)
 	}
-	return
+	if err != nil {
+		job.DoneWithErr(err)
+	}
+	return err
+}
+
+var watermarkErrorTypes = [...]string{"network", "commit", "table_relation", "sinker", "max_retry_exceeded", "unknown"}
+
+func deleteTableErrorMetrics(label string) {
+	for _, kind := range watermarkErrorTypes {
+		v2.CdcTableNonRetryableErrorGauge.DeleteLabelValues(label, kind)
+	}
 }
 
 // extractErrorType extracts error type from error message for metric labels
@@ -1605,63 +1876,29 @@ func (u *CDCWatermarkUpdater) scanAndUpdateNonRetryableErrorMetrics(
 	validWatermarks map[string]bool,
 	queryFailed bool,
 ) {
-	// Query all watermarks with err_msg != ''
-	// Use System_Account context for querying
-	queryCtx := defines.AttachAccountId(ctx, catalog.System_Account)
-	projection := "account_id, task_id, db_name, table_name, err_msg"
-	whereClause := "err_msg != ''"
-	sql := CDCSQLBuilder.GetWatermarkWhereSQL(projection, whereClause)
-
-	res := u.ie.Query(queryCtx, sql, ie.SessionOverrideOptions{})
-	if res.Error() != nil {
-		logutil.Warn(
-			"cdc.watermark.scan_errors_failed",
-			zap.Error(res.Error()),
-		)
-		return
-	}
-
 	// Track tables with non-retryable errors in THIS scan
 	// Used for diff-based cleanup: (previous - current) labels get deleted
 	currentErrorLabels := make(map[string]bool)
 	nonRetryableCount := 0
 
-	// Common error types for metric cleanup
-	errorTypes := []string{"network", "commit", "table_relation", "sinker", "max_retry_exceeded", "unknown"}
-
-	// Process each row
-	for i := uint64(0); i < res.RowCount(); i++ {
-		accountId, err := res.GetUint64(queryCtx, i, 0)
-		if err != nil {
-			logutil.Warn(
-				"cdc.watermark.scan_errors_get_account_id_failed",
-				zap.Error(err),
-				zap.Uint64("row", i),
-			)
-			continue
-		}
-		taskId, _ := res.GetString(queryCtx, i, 1)
-		dbName, _ := res.GetString(queryCtx, i, 2)
-		tableName, _ := res.GetString(queryCtx, i, 3)
-		errMsg, _ := res.GetString(queryCtx, i, 4)
-
+	total := 0
+	err := u.scanMetricWatermarks(ctx, true, func(key WatermarkKey, errMsg string) {
+		total++
 		if errMsg == "" {
-			continue
+			return
 		}
-
-		// Build table label: account_id.task_id.db_name.table_name
-		tableLabel := fmt.Sprintf("%d.%s.%s.%s", accountId, taskId, dbName, tableName)
+		tableLabel := key.String()
 
 		// Skip orphan tables (not in validWatermarks)
 		// These will be cleaned up by the orphan cleanup in wrapCronJob
 		if !queryFailed && !validWatermarks[tableLabel] {
-			continue
+			return
 		}
 
 		// Parse error metadata
 		metadata := ParseErrorMetadata(errMsg)
 		if metadata == nil {
-			continue
+			return
 		}
 
 		// Check if non-retryable (ShouldRetry returns false)
@@ -1676,6 +1913,15 @@ func (u *CDCWatermarkUpdater) scanAndUpdateNonRetryableErrorMetrics(
 		}
 		// Note: For retryable errors, we don't set metrics here.
 		// The cleanup below handles labels that were previously non-retryable but now aren't.
+	})
+	if err != nil || queryFailed {
+		// Earlier pages already published these gauges. A partial scan can
+		// add cleanup candidates, but cannot prove a previous label is gone.
+		maps.Copy(u.previousErrorLabels, currentErrorLabels)
+	}
+	if err != nil {
+		logutil.Warn("cdc.watermark.scan_errors_failed", zap.Error(err))
+		return
 	}
 
 	// Diff-based cleanup: Delete metrics for labels that were in previous but not in current
@@ -1689,9 +1935,7 @@ func (u *CDCWatermarkUpdater) scanAndUpdateNonRetryableErrorMetrics(
 			if !currentErrorLabels[label] {
 				// This label no longer has non-retryable error
 				// Delete all error type metrics for this label
-				for _, et := range errorTypes {
-					v2.CdcTableNonRetryableErrorGauge.DeleteLabelValues(label, et)
-				}
+				deleteTableErrorMetrics(label)
 				cleanedCount++
 			}
 		}
@@ -1710,45 +1954,24 @@ func (u *CDCWatermarkUpdater) scanAndUpdateNonRetryableErrorMetrics(
 
 	logutil.Debug(
 		"cdc.watermark.scan_errors_complete",
-		zap.Int("total-tables-with-errors", int(res.RowCount())),
+		zap.Int("total-tables-with-errors", total),
 		zap.Int("non-retryable-count", nonRetryableCount),
 		zap.Int("current-error-labels", len(currentErrorLabels)),
 		zap.Int("previous-error-labels", len(u.previousErrorLabels)),
 	)
 }
 
-// cronRun is the periodic job that moves watermarks from cacheUncommitted to database.
-//
-// Execution Interval: Every 3 seconds (configurable via cronJobInterval)
-//
-// Process:
-// 1. Check if previous commit is still in progress (cacheCommitting not empty)
-//   - If yes: Skip this run to avoid concurrent commits
-//
-// 2. Move all watermarks: cacheUncommitted -> cacheCommitting
-// 3. Call ForceFlush to persist cacheCommitting to database
-//
-// Concurrency Control:
-// - Only one CronJob execution at a time (skips if cacheCommitting is not empty)
-// - This prevents concurrent database updates for the same watermarks
-//
-// Error Handling:
-// - Errors are logged but suppressed (only log every N times to avoid spam)
-// - Failed watermarks are lost (acceptable: causes watermark lag, not advance)
+// cronRun only schedules a barrier. The queue worker owns the transition
+// into cacheCommitting, after preflight reads and inserts have succeeded,
+// so enqueue and preflight failures cannot strand a batch or bypass a circuit.
 func (u *CDCWatermarkUpdater) cronRun(ctx context.Context) {
-	u.Lock()
-	// if there is any watermark in committing, skip the current run
-	if len(u.cacheCommitting) > 0 || len(u.cacheUncommitted) == 0 {
+	u.RLock()
+	skip := len(u.cacheCommitting) == 0 && len(u.cacheUncommitted) == 0
+	u.RUnlock()
+	if skip {
 		u.stats.skipTimes.Add(1)
-		u.Unlock()
 		return
 	}
-	// move all watermarks from uncommitted to committing
-	for key, watermark := range u.cacheUncommitted {
-		u.cacheCommitting[key] = watermark
-		delete(u.cacheUncommitted, key)
-	}
-	u.Unlock()
 
 	var err error
 	defer func() {
@@ -1765,5 +1988,6 @@ func (u *CDCWatermarkUpdater) cronRun(ctx context.Context) {
 		}
 	}()
 
-	err = u.ForceFlush(ctx)
+	// A periodic flush must not acknowledge a pause-time reset.
+	err = u.forceFlush(ctx, nil)
 }

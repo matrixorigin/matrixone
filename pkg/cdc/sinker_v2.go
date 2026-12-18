@@ -320,6 +320,7 @@ func (s *mysqlSinker2) Run(ctx context.Context, ar *ActiveRoutine) {
 	s.wg.Add(1)
 	s.closeMutex.RUnlock()
 	defer s.wg.Done()
+	defer s.stopSending()
 
 	defer func() {
 		logutil.Info("cdc.mysql_sinker2.run_end",
@@ -356,8 +357,7 @@ func (s *mysqlSinker2) processCommand(ctx context.Context, cmd *Command) {
 			zap.String("table", s.dbTblInfo.String()),
 			zap.String("command", cmd.String()),
 			zap.Error(err))
-		// Clean up batch data in skipped commands to prevent memory leaks
-		cmd.Close()
+		cmd.finish(commitResult{err: err})
 		return
 	}
 
@@ -373,6 +373,7 @@ func (s *mysqlSinker2) processCommand(ctx context.Context, cmd *Command) {
 	}
 
 	// Dispatch to appropriate handler
+	var commitAttempted bool
 	var err error
 	switch cmd.Type {
 	case CmdBegin:
@@ -381,7 +382,13 @@ func (s *mysqlSinker2) processCommand(ctx context.Context, cmd *Command) {
 			zap.Int32("current-state", s.txnState.Load()))
 		err = s.handleBegin(ctx)
 	case CmdCommit:
-		err = s.handleCommit(ctx)
+		// A skipped, idempotent COMMIT is not evidence of persistence.
+		if cmd.commitResult != nil && (s.txnState.Load() != v2TxnStateActive || !s.executor.HasActiveTx()) {
+			err = moerr.NewInternalError(ctx, "CDC commit without an active transaction")
+		} else {
+			commitAttempted = true
+			err = s.handleCommit(ctx)
+		}
 	case CmdRollback:
 		err = s.handleRollback(ctx)
 	case CmdInsertBatch:
@@ -404,6 +411,9 @@ func (s *mysqlSinker2) processCommand(ctx context.Context, cmd *Command) {
 			zap.String("command", cmd.String()),
 			zap.Error(err))
 		s.SetError(err)
+	}
+	if cmd.commitResult != nil {
+		cmd.finish(commitResult{attempted: commitAttempted, err: err})
 	}
 }
 
@@ -472,8 +482,9 @@ func (s *mysqlSinker2) handleCommit(ctx context.Context) error {
 	// Commit transaction with timing
 	start := time.Now()
 	if err := s.executor.CommitTx(ctx); err != nil {
-		// Even on error, transition to ROLLED_BACK (tx is cleaned up in executor)
-		s.txnState.Store(v2TxnStateRolledBack)
+		// database/sql has consumed the Tx. Losing the reply does not prove
+		// that the target rolled back; the reader owns the recovery decision.
+		s.txnState.Store(v2TxnStateIdle)
 
 		// Record metrics
 		v2.CdcSinkerTransactionCounter.WithLabelValues("commit", "error").Inc()
@@ -882,11 +893,14 @@ func (s *mysqlSinker2) Sink(ctx context.Context, data *DecoderOutput) {
 
 // sendCommand sends a command to the consumer goroutine
 func (s *mysqlSinker2) sendCommand(cmd *Command) {
+	s.sendCommandContext(context.Background(), cmd)
+}
+
+func (s *mysqlSinker2) sendCommandContext(ctx context.Context, cmd *Command) {
 	s.closeMutex.RLock()
 	if s.closed {
 		s.closeMutex.RUnlock()
-		// Clean up batch data in dropped commands
-		cmd.Close()
+		cmd.finish(commitResult{err: s.Error()})
 		return
 	}
 	cmdCh := s.cmdCh
@@ -896,18 +910,48 @@ func (s *mysqlSinker2) sendCommand(cmd *Command) {
 
 	defer s.senderWG.Done()
 
+	if cmd.commitResult == nil {
+		select {
+		case cmdCh <- cmd:
+		case <-closeCh:
+			cmd.Close()
+		}
+		return
+	}
+	var pause, cancel <-chan struct{}
+	if s.ar != nil {
+		pause, cancel = s.ar.Pause, s.ar.Cancel
+	}
 	select {
 	case cmdCh <- cmd:
+		// Only the consumer can now complete this command.
 	case <-closeCh:
-		// Clean up batch data in dropped commands
+		cmd.finish(commitResult{err: s.Error()})
+	case <-ctx.Done():
+		cmd.finish(commitResult{err: ctx.Err()})
+	case <-pause:
 		cmd.Close()
-		return
+	case <-cancel:
+		cmd.Close()
 	}
 }
 
 // SendBegin queues a BEGIN transaction command
 func (s *mysqlSinker2) SendBegin() {
 	s.sendCommand(NewBeginCommand())
+}
+
+// commitAndWait waits for the accepted command even if Pause closes the sink
+// while the driver is returning. Only admission can be canceled by the caller.
+func (s *mysqlSinker2) commitAndWait(ctx context.Context) commitResult {
+	if err := ctx.Err(); err != nil {
+		return commitResult{err: err}
+	}
+	result := make(chan commitResult, 1)
+	cmd := NewCommitCommand()
+	cmd.commitResult = result
+	s.sendCommandContext(ctx, cmd)
+	return <-result
 }
 
 // SendCommit queues a COMMIT transaction command
@@ -997,20 +1041,22 @@ func (s *mysqlSinker2) Reset() {
 		zap.String("table", s.dbTblInfo.String()))
 }
 
-// Close stops the consumer goroutine and releases resources
-//
-// Safe to call multiple times (idempotent)
-func (s *mysqlSinker2) Close() {
-	s.closeOnce.Do(func() {
-		s.closeMutex.Lock()
-		if s.closed {
-			s.closeMutex.Unlock()
-			return
-		}
+// The consumer can exit on its own before the reader reaches Close. Seal
+// admission and wake blocked senders on either path. Only Close joins the
+// consumer and releases the executor; Run must never wait for itself.
+func (s *mysqlSinker2) stopSending() {
+	s.closeMutex.Lock()
+	defer s.closeMutex.Unlock()
+	if !s.closed {
 		s.closed = true
 		close(s.closeCh)
-		s.closeMutex.Unlock()
+	}
+}
 
+// Close stops the consumer goroutine and releases resources.
+func (s *mysqlSinker2) Close() {
+	s.closeOnce.Do(func() {
+		s.stopSending()
 		s.senderWG.Wait()
 
 		// Close command channel (stops consumer goroutine)

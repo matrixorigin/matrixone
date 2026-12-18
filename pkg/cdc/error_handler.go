@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cdc/retry"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 )
 
 var cdcBackendRetryClassifier = retry.MultiClassifier{
@@ -36,6 +37,10 @@ var cdcBackendRetryClassifier = retry.MultiClassifier{
 // have context-specific runtime handling, but are not retryable at admission.
 func ClassifyRetryableError(err error) (retryable, classified bool) {
 	if err == nil {
+		return false, true
+	}
+	var unknown *snapshotCommitError
+	if errors.As(err, &unknown) {
 		return false, true
 	}
 	if errors.Is(err, context.Canceled) {
@@ -73,6 +78,34 @@ func cdcBackendErrorCode(err error) uint16 {
 	}
 	code, _ := retry.MySQLErrorCode(err)
 	return code
+}
+
+// Only explicit transaction aborts prove that the target did not commit.
+// Transport errors and timeouts are not evidence of rollback.
+func commitRejected(err error) bool {
+	switch cdcBackendErrorCode(err) {
+	case 1213, moerr.ErrDeadLockDetected, moerr.ErrTxnWriteConflict,
+		moerr.ErrTxnRWConflict, moerr.ErrTxnWWConflict, moerr.ErrTxnNeedRetry,
+		moerr.ErrTxnNeedRetryWithDefChanged:
+		return true
+	}
+	return false
+}
+
+// Stable identifier in the existing non-retryable error message. A regular
+// RESUME must not discard this diagnostic before the target is reconciled.
+const snapshotCommitUnknown = "initial snapshot commit outcome unknown at "
+
+// A newer full snapshot omits intervening deletes. Keep this outcome terminal
+// even if the underlying driver error is retryable or resembles a control signal.
+type snapshotCommitError struct {
+	cause error
+	end   types.TS
+}
+
+func (e *snapshotCommitError) Unwrap() error { return e.cause }
+func (e *snapshotCommitError) Error() string {
+	return snapshotCommitUnknown + e.end.ToString() + "; reconcile the target before restarting CDC"
 }
 
 func classifyStreamRetryableError(err error) (retryable, classified bool) {
