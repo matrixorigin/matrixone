@@ -1701,7 +1701,10 @@ func (gs *GlobalStats) refreshStatsWithMode(
 	}
 
 	// Get table definition
-	tableDef := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(key.AccId, key.DatabaseID, key.TableID)
+	tableDef, err := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(refreshCtx, key.AccId, key.DatabaseID, key.TableID)
+	if err != nil {
+		return nil, err
+	}
 	if tableDef == nil {
 		return nil, moerr.NewInternalErrorNoCtx("table not found")
 	}
@@ -1827,7 +1830,10 @@ func (gs *GlobalStats) publishAnalyzedStats(
 			"manual statistics publication crossed subscription boundary for table %d", key.TableID)
 	}
 
-	tableDef := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(key.AccId, key.DatabaseID, key.TableID)
+	tableDef, err := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(refreshCtx, key.AccId, key.DatabaseID, key.TableID)
+	if err != nil {
+		return nil, err
+	}
 	if tableDef == nil {
 		return nil, moerr.NewInternalErrorNoCtx("table not found")
 	}
@@ -2175,7 +2181,11 @@ func (gs *GlobalStats) publishStatsForGenerationAtTableVersion(
 }
 
 func (gs *GlobalStats) executeStatsUpdate(ctx context.Context, ps *logtailreplay.PartitionState, key pb.StatsInfoKey, stats *pb.StatsInfo) (bool, float64) {
-	tableDef := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(key.AccId, key.DatabaseID, key.TableID)
+	tableDef, err := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(ctx, key.AccId, key.DatabaseID, key.TableID)
+	if err != nil {
+		logutil.Errorf("cannot read catalog schema for table %d: %v", key.TableID, err)
+		return false, 0
+	}
 	if tableDef == nil {
 		logutil.Errorf("cannot get table by ID %v", key)
 		return false, 0

@@ -754,9 +754,12 @@ func (db *txnDatabase) getTableItem(
 		AccountId:  accountID,
 		Ts:         db.op.SnapshotTS(),
 	}
-	var err error
 	c := engine.GetLatestCatalogCache()
-	if ok := c.GetTable(&item); !ok {
+	ok, err := c.GetTableWithSchema(ctx, &item)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
 		// A session-owned definition may have committed after this data snapshot.
 		// Only the schema is made visible; txn row/object timestamps stay unchanged.
 		if defines.IsTempTableName(name) {
@@ -764,7 +767,11 @@ func (db *txnDatabase) getTableItem(
 				Name: name, DatabaseId: db.databaseId, DatabaseName: db.databaseName,
 				AccountId: accountID, Ts: types.MaxTs().ToTimestamp(),
 			}
-			if c.GetTable(&latest) && isSessionTemporaryCatalogItem(
+			found, err := c.GetTableWithSchema(ctx, &latest)
+			if err != nil {
+				return nil, err
+			}
+			if found && isSessionTemporaryCatalogItem(
 				c, &latest, accountID, db.databaseId, db.databaseName,
 			) {
 				return &latest, nil
