@@ -3,7 +3,7 @@ SELECT STATEMENT_DIGEST_TEXT('SELECT 1');
 SELECT ?
 SELECT STATEMENT_DIGEST_TEXT('select a, MyCol from myTbl where id = 123 and name = \'alice\';');
 ➤ STATEMENT_DIGEST_TEXT(select a, MyCol from myTbl where id = 123 and name = 'alice';)[-1,16383,0]  𝄀
-SELECT `a` , `MyCol` FROM `myTbl` WHERE `id` = ? AND `name` = ?
+SELECT `a` , `MyCol` FROM `myTbl` WHERE `id` = ? AND NAME = ?
 SELECT STATEMENT_DIGEST_TEXT('SELECT null, true, false, -1, +2.5, a - 1 FROM t');
 ➤ STATEMENT_DIGEST_TEXT(SELECT null, true, false, -1, +2.5, a - 1 FROM t)[-1,16383,0]  𝄀
 SELECT ? , TRUE , FALSE , ?, ... , `a` - ? FROM `t`
@@ -345,3 +345,30 @@ Could not parse argument to digest function: "You have an error in your SQL synt
 SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.GLOBAL'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.PERSIST.sql_mode'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password.GLOBAL');
 ➤ STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.GLOBAL)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.PERSIST.sql_mode)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT @@GLOBAL.validate_password.GLOBAL)[-1,16383,0]  𝄀
 SELECT @@GLOBAL . `GLOBAL`  ¦  SELECT @@GLOBAL . `PERSIST` . `sql_mode`  ¦  SELECT @@GLOBAL . `validate_password` . `GLOBAL`
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1 FROM DUAL'), STATEMENT_DIGEST_TEXT('SELECT 1 FROM dual');
+➤ STATEMENT_DIGEST_TEXT(SELECT 1 FROM DUAL)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT 1 FROM dual)[-1,16383,0]  𝄀
+SELECT ? FROM DUAL  ¦  SELECT ? FROM DUAL
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1 FROM `DUAL`'), STATEMENT_DIGEST_TEXT('SELECT t.dual FROM t'), STATEMENT_DIGEST_TEXT('SELECT 1 FROM db.dual');
+➤ STATEMENT_DIGEST_TEXT(SELECT 1 FROM `DUAL`)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT t.dual FROM t)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT 1 FROM db.dual)[-1,16383,0]  𝄀
+SELECT ? FROM `DUAL`  ¦  SELECT `t` . `dual` FROM `t`  ¦  SELECT ? FROM `db` . `dual`
+SET sql_mode = 'ANSI_QUOTES';
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1 FROM "DUAL"');
+➤ STATEMENT_DIGEST_TEXT(SELECT 1 FROM "DUAL")[-1,16383,0]  𝄀
+SELECT ? FROM `DUAL`
+SET sql_mode = @saved_sql_mode;
+SELECT STATEMENT_DIGEST_TEXT("SELECT N'hello'"), STATEMENT_DIGEST_TEXT("SELECT n'hello'"), STATEMENT_DIGEST_TEXT("SELECT a FROM t WHERE b IN (N'x', n'y', 'z')");
+➤ STATEMENT_DIGEST_TEXT(SELECT N'hello')[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT n'hello')[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT a FROM t WHERE b IN (N'x', n'y', 'z'))[-1,16383,0]  𝄀
+SELECT ?  ¦  SELECT ?  ¦  SELECT `a` FROM `t` WHERE `b` IN (...)
+SELECT STATEMENT_DIGEST_TEXT("SELECT N 'hello' FROM t"), STATEMENT_DIGEST_TEXT("SELECT n 'hello' FROM t"), STATEMENT_DIGEST_TEXT("SELECT t.N'hello' FROM t");
+➤ STATEMENT_DIGEST_TEXT(SELECT N 'hello' FROM t)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT n 'hello' FROM t)[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT t.N'hello' FROM t)[-1,16383,0]  𝄀
+SELECT `N` ? FROM `t`  ¦  SELECT `n` ? FROM `t`  ¦  SELECT `t` . `N` ? FROM `t`
+SELECT STATEMENT_DIGEST_TEXT('SELECT N"hello" FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT N"hello" FROM t)[-1,16383,0]  𝄀
+SELECT `N` ? FROM `t`
+SET sql_mode = 'ANSI_QUOTES';
+SELECT STATEMENT_DIGEST_TEXT('SELECT N"hello" FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT N"hello" FROM t)[-1,16383,0]  𝄀
+SELECT `N` `hello` FROM `t`
+SET sql_mode = @saved_sql_mode;
+SELECT STATEMENT_DIGEST_TEXT("SELECT N'unterminated");
+Could not parse argument to digest function: "You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 21 near " N'unterminated";".

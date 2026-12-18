@@ -48,7 +48,7 @@ func TestComputeStatementDigestText(t *testing.T) {
 			name:     "basic select with literals and mixed case ident",
 			sql:      "select a, MyCol from myTbl where id = 123 and name = 'alice'",
 			maxLen:   1024,
-			wantText: "SELECT `a` , `MyCol` FROM `myTbl` WHERE `id` = ? AND `name` = ?",
+			wantText: "SELECT `a` , `MyCol` FROM `myTbl` WHERE `id` = ? AND NAME = ?",
 		},
 		{
 			name:     "trailing single semicolon stripped",
@@ -1478,4 +1478,129 @@ func TestDigestRound14ReviewFixes(t *testing.T) {
 		require.NoError(t, err, tc.sql)
 		require.Equal(t, tc.wantText, gotText, tc.sql)
 	}
+}
+
+func TestDigestUnquotedKeywordsAndNationalStrings(t *testing.T) {
+	ctx := context.Background()
+
+	// Unquoted MySQL keywords that MatrixOne lexes as ID must emit as uppercase
+	// MySQL keyword tokens, while explicitly quoted and dot-qualified forms stay
+	// quoted identifiers.
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		sqlMode  string
+		wantText string
+	}{
+		{
+			name:     "unquoted DUAL uppercase",
+			sql:      "SELECT 1 FROM DUAL",
+			wantText: "SELECT ? FROM DUAL",
+		},
+		{
+			name:     "unquoted dual lowercase",
+			sql:      "SELECT 1 FROM dual",
+			wantText: "SELECT ? FROM DUAL",
+		},
+		{
+			name:     "backtick-quoted DUAL stays identifier",
+			sql:      "SELECT 1 FROM `DUAL`",
+			wantText: "SELECT ? FROM `DUAL`",
+		},
+		{
+			name:     "ANSI_QUOTES double-quoted DUAL stays identifier",
+			sql:      `SELECT 1 FROM "DUAL"`,
+			sqlMode:  "ANSI_QUOTES",
+			wantText: "SELECT ? FROM `DUAL`",
+		},
+		{
+			name:     "dot-qualified dual stays identifier",
+			sql:      "SELECT t.dual FROM t",
+			wantText: "SELECT `t` . `dual` FROM `t`",
+		},
+		{
+			name:     "schema-qualified table dual stays identifier",
+			sql:      "SELECT 1 FROM db.dual",
+			wantText: "SELECT ? FROM `db` . `dual`",
+		},
+		{
+			name:     "SQL-mode sensitive function without paren stays identifier",
+			sql:      "SELECT count FROM t",
+			wantText: "SELECT `count` FROM `t`",
+		},
+		{
+			name:     "adjacent uppercase national string literal",
+			sql:      "SELECT N'hello'",
+			wantText: "SELECT ?",
+		},
+		{
+			name:     "adjacent lowercase national string literal",
+			sql:      "SELECT n'hello'",
+			wantText: "SELECT ?",
+		},
+		{
+			name:     "adjacent national string with escaped quote",
+			sql:      "SELECT N'it\\'s ok'",
+			wantText: "SELECT ?",
+		},
+		{
+			name:     "national string inside IN list collapses",
+			sql:      "SELECT a FROM t WHERE b IN (N'x', n'y', 'z')",
+			wantText: "SELECT `a` FROM `t` WHERE `b` IN (...)",
+		},
+		{
+			name:     "whitespace-separated N alias stays identifier plus string",
+			sql:      "SELECT N 'hello' FROM t",
+			wantText: "SELECT `N` ? FROM `t`",
+		},
+		{
+			name:     "whitespace-separated n alias stays identifier plus string",
+			sql:      "SELECT n 'hello' FROM t",
+			wantText: "SELECT `n` ? FROM `t`",
+		},
+		{
+			name:     "dot-qualified N followed by string alias stays identifier",
+			sql:      "SELECT t.N'hello' FROM t",
+			wantText: "SELECT `t` . `N` ? FROM `t`",
+		},
+		{
+			name:     "double-quoted string after N is not national string",
+			sql:      `SELECT N"hello" FROM t`,
+			wantText: "SELECT `N` ? FROM `t`",
+		},
+		{
+			name:     "double-quoted alias after N under ANSI_QUOTES",
+			sql:      `SELECT N"hello" FROM t`,
+			sqlMode:  "ANSI_QUOTES",
+			wantText: "SELECT `N` `hello` FROM `t`",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, isNull, err := ComputeStatementDigestText(ctx, tc.sql, tc.sqlMode, 1024)
+			require.NoError(t, err)
+			require.False(t, isNull)
+			require.Equal(t, tc.wantText, got)
+		})
+	}
+
+	// Token-stream equivalence: N'hello', n'hello', and 'hello' produce the same digest tokens.
+	hNatUpper, _, err := testDigestTokens(ctx, "SELECT N'hello'", "", 1024)
+	require.NoError(t, err)
+	hNatLower, _, err := testDigestTokens(ctx, "SELECT n'hello'", "", 1024)
+	require.NoError(t, err)
+	hPlain, _, err := testDigestTokens(ctx, "SELECT 'hello'", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, hPlain, hNatUpper)
+	require.Equal(t, hPlain, hNatLower)
+
+	// Unquoted DUAL and quoted `DUAL` must produce distinct token streams.
+	hDualKw, _, err := testDigestTokens(ctx, "SELECT 1 FROM DUAL", "", 1024)
+	require.NoError(t, err)
+	hDualQuoted, _, err := testDigestTokens(ctx, "SELECT 1 FROM `DUAL`", "", 1024)
+	require.NoError(t, err)
+	require.NotEqual(t, hDualKw, hDualQuoted)
+
+	// Unterminated national string literal fails with parse error.
+	_, _, err = ComputeStatementDigestText(ctx, "SELECT N'unterminated", "", 1024)
+	require.Error(t, err)
 }

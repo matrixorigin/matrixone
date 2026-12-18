@@ -772,8 +772,20 @@ func appendRawDigestTokens(s *digestStorage, raw []digestToken, flags SQLModeFla
 			unaryRun = 0
 			appendNormalizedDigestToken(s, digestToken{id: FALSE, text: "FALSE"})
 
-		case ID, QUOTE_ID:
+		case QUOTE_ID:
 			unaryRun = 0
+			appendNormalizedDigestToken(s, digestToken{id: ID, text: quoteDigestIdent(tok.text), rawText: tok.text, isIdentAt: tok.isIdentAt})
+
+		case ID:
+			unaryRun = 0
+			if !inHint && prevLogicTok != '.' && !tok.isIdentAt && !isDigestSQLModeSensitiveFunctionName(tok.text) {
+				upper := strings.ToUpper(tok.text)
+				if kwTokID, ok := mysqlDigestKeywordTokens[upper]; ok {
+					appendNormalizedDigestToken(s, digestToken{hintTokID: kwTokID, text: upper})
+					logicalTokID = int(kwTokID)
+					break
+				}
+			}
 			appendNormalizedDigestToken(s, digestToken{id: ID, text: quoteDigestIdent(tok.text), rawText: tok.text, isIdentAt: tok.isIdentAt})
 
 		case AT_ID:
