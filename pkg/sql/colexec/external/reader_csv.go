@@ -22,6 +22,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync"
 
 	"encoding/base64"
 
@@ -33,6 +34,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/crt"
@@ -133,7 +135,26 @@ func (r *CsvReader) Open(param *ExternalParam, proc *process.Process) (fileEmpty
 			defer stop()
 		}
 	}
-	r.reader, err = crt.GetUnCompressReader(proc, param.Extern.CompressType, param.Fileparam.Filepath, baseReader)
+	if param.Extern.ExternType == int32(pbplan.ExternType_LOAD) && codec == tree.ZSTD {
+		var interrupt func()
+		switch {
+		case parallel != nil:
+			interrupt = sync.OnceFunc(parallel.interrupt)
+			parallel.interrupt = interrupt
+		case param.Extern.Local && param.Extern.ScanType != tree.INLINE:
+			pipe := proc.GetLoadLocalReader()
+			interrupt = func() { _ = pipe.CloseWithError(context.Canceled) }
+		case param.Extern.ScanType == tree.INFILE:
+			// The unqualified disk path owns a concurrently closeable file.
+			path, parseErr := fileservice.ParsePath(param.Fileparam.Filepath)
+			if parseErr == nil && path.Service == "" {
+				interrupt = func() { _ = baseReader.Close() }
+			}
+		}
+		r.reader = crt.NewZstdLoadReader(baseReader, interrupt)
+	} else {
+		r.reader, err = crt.GetUnCompressReader(proc, param.Extern.CompressType, param.Fileparam.Filepath, baseReader)
+	}
 	if err != nil {
 		baseReader.Close()
 		return false, err
@@ -181,6 +202,13 @@ func (r *CsvReader) ReadBatch(
 		return fileFinished, err
 	}
 
+	// Open has validated the parser, and External.Call checks statement locks
+	// before reaching this first read. Admit the decoder before optional workers.
+	if zstd, ok := r.reader.(*crt.ZstdLoadReader); ok {
+		if err = zstd.Start(proc); err != nil {
+			return false, err
+		}
+	}
 	if r.parallel != nil {
 		finished, admitted, err := r.parallel.readBatch(ctx, buf, proc)
 		if admitted || err != nil {
