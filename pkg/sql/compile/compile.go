@@ -7095,6 +7095,9 @@ func (c *Compile) compileLocalShuffleJoinWithBuildLeft(
 
 	for i := range probeScopes {
 		buildOp := constructShuffleHashBuild(node, probeScopes[i].RootOp, c.proc)
+		if join, ok := probeScopes[i].RootOp.(*hashjoin.HashJoin); ok {
+			buildOp.LocalSpillKeyFilter = join.CanPruneSpillMisses()
+		}
 		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, firstFlag)
 		buildScopes[i].setRootOperator(buildOp)
 	}
