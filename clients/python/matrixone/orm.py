@@ -58,8 +58,8 @@ __all__ = ["declarative_base", "Query", "MatrixOneQuery"]
 
 
 def _first_query(query):
-    """Limit a private copy without changing the caller's reusable query."""
-    return copy(query).limit(1)
+    """Cap a private copy at one row without widening an explicit LIMIT 0."""
+    return copy(query).limit(0 if query._limit_count == 0 else 1)
 
 
 def _count_sql(sql):

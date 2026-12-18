@@ -105,6 +105,15 @@ async def test_count_preserves_filter_parameters(make_query, kind):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["sync", "async", "legacy"])
 @pytest.mark.parametrize("terminal", ["first", "scalar"])
+async def test_first_and_scalar_respect_zero_limit(make_query, kind, terminal):
+    query = make_query(kind).order_by("id").limit(0).offset(1)
+    assert await resolve(getattr(query, terminal)()) is None
+    assert await resolve(query.all()) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["sync", "async", "legacy"])
+@pytest.mark.parametrize("terminal", ["first", "scalar"])
 async def test_first_preserves_original_page(make_query, kind, terminal):
     query = make_query(kind).order_by("id").limit(3).offset(1)
     result = await resolve(getattr(query, terminal)())
