@@ -227,7 +227,7 @@ func buildColumnAndConstraint(
 				return nil, err
 			}
 			if !deferGenerated {
-				generatedCol.Expr, err = bindGeneratedExpr(attribute.Expr, colType, targetTableDef.Cols, ctx.GetProcess())
+				generatedCol.Expr, err = bindGeneratedExpr(attribute.Expr, colType, targetTableDef.Cols, ctx.GetContext())
 				if err != nil {
 					return nil, err
 				}

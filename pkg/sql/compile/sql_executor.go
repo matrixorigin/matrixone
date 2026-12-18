@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/buffer"
@@ -390,6 +391,9 @@ func (exec *txnExecutor) Exec(
 
 	receiveAt := time.Now()
 	lower := exec.opts.LowerCaseTableNames()
+	if override := statementOption.LowerCaseTableNames(); override != nil {
+		lower = *override
+	}
 	stmts, err := parsers.Parse(exec.ctx, dialect.MYSQL, sql, lower)
 	defer func() {
 		for _, stmt := range stmts {
@@ -414,6 +418,11 @@ func (exec *txnExecutor) Exec(
 		create.InheritedDefaults = defaults
 		create.InheritedChecks = checks
 		create.InheritedGenerated = generated
+	}
+	if check := statementOption.GeneratedDecimalCheck(); check != nil {
+		if err := attachGeneratedDecimalCheck(exec.ctx, stmts, check); err != nil {
+			return executor.Result{}, err
+		}
 	}
 	if err := markIndexBackfillSource(exec.ctx, stmts, statementOption.IndexBackfillSourceID()); err != nil {
 		return executor.Result{}, err
@@ -558,6 +567,16 @@ func (exec *txnExecutor) Exec(
 	c.SetQuerySchedulingIntent(exec.opts.QuerySchedulingIntent())
 	c.SetOriginSQL(sql)
 	c.adjustTableExtraFunc = exec.opts.AdjustTableExtraFunc()
+	c.lowerCaseTableNames = statementOption.LowerCaseTableNames()
+	c.generatedDecimalReconcile = statementOption.GeneratedDecimalReconcile()
+	c.generatedDecimalRepairGuard = statementOption.GeneratedDecimalRepairGuard()
+	if alter, ok := stmts[0].(*tree.AlterTable); ok {
+		c.SetAlterCopyReplanner(func(attempt *Compile, names map[string]bool) (*plan.Plan, error) {
+			proc := attempt.proc
+			replanCtx := exec.s.getCompileContext(proc.GetTopContext(), proc, attempt.db, lower)
+			return plan.BuildAlterTableCopy(alter, replanCtx, names)
+		})
+	}
 	c.disableDropAutoIncrement = statementOption.DisableDropIncrStatement()
 	c.keepAutoIncrement = statementOption.KeepAutoIncrement()
 	c.replacementTable = statementOption.ReplacementTable()
@@ -793,4 +812,34 @@ func (exec *txnExecutor) getDatabase() string {
 		return exec.database
 	}
 	return exec.opts.Database()
+}
+
+// attachGeneratedDecimalCheck replaces only the predicate placeholders in
+// the internal COUNT(CASE WHEN ... THEN 1 END) projection.
+func attachGeneratedDecimalCheck(ctx context.Context, stmts []tree.Statement, check *executor.GeneratedDecimalCheck) error {
+	if len(stmts) != 1 {
+		return moerr.NewInternalError(ctx, "generated column check requires one SELECT")
+	}
+	stmt, ok := stmts[0].(*tree.Select)
+	if !ok {
+		return moerr.NewInternalError(ctx, "generated column check requires SELECT")
+	}
+	selectClause, ok := stmt.Select.(*tree.SelectClause)
+	if !ok || len(selectClause.Exprs) != len(check.Predicates) {
+		return moerr.NewInternalError(ctx, "invalid generated column check projection")
+	}
+	for i, projection := range selectClause.Exprs {
+		count, ok := projection.Expr.(*tree.FuncExpr)
+		if !ok || len(count.Exprs) != 1 {
+			return moerr.NewInternalError(ctx, "invalid generated column check count")
+		}
+		condition, ok := count.Exprs[0].(*tree.CaseExpr)
+		if !ok || len(condition.Whens) != 1 {
+			return moerr.NewInternalError(ctx, "invalid generated column check condition")
+		}
+		condition.Whens[0].Cond = &tree.CatalogBoundExpr{
+			Bound: check.Predicates[i], Columns: check.Columns, Label: fmt.Sprintf("catalog_bound_check_%d", i),
+		}
+	}
+	return nil
 }

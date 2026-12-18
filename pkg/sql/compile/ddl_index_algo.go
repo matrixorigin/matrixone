@@ -213,15 +213,13 @@ func (s *Scope) IsTableClone() bool {
 }
 
 func (s *Scope) isExperimentalEnabled(c *Compile, flag string) (bool, error) {
-	if s.IsTableClone() && isPluginExperimentalFlag(flag) {
-		// A table-clone scope inherits the source table's index set,
-		// which was already created (and gated) when the source went
-		// in. Re-checking the experimental gate at clone time would
-		// reject existing tables every time the operator demotes the
-		// flag back to off — surprising, and not what the legacy
-		// behaviour did. Allow any plugin-declared experimental flag
-		// to skip the gate at clone; non-plugin flags fall through to
-		// the normal resolve.
+	// Only the private ALTER COPY replica is created with index-task
+	// registration suppressed. On this branch COPY cannot add secondary
+	// indexes, so both the replica and the subsequent rebuild inherit only
+	// previously admitted indexes, just as a table clone does.
+	copyReplica := s.Magic == CreateTable && c != nil && c.skipIndexTaskRegistration
+	copyRebuild := s.Magic == AlterTable && s.Plan.GetDdl().GetAlterTable().GetAlgorithmType() == plan.AlterTable_COPY
+	if (s.IsTableClone() || copyReplica || copyRebuild) && isPluginExperimentalFlag(flag) {
 		return true, nil
 	}
 

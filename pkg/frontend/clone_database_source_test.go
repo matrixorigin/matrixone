@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
@@ -205,4 +206,17 @@ func TestDataBranchCloneLockProcessUsesOwningBackgroundTxn(t *testing.T) {
 	defer lockProc.Free()
 	require.Same(t, branchTxn, lockProc.GetTxnOperator())
 	require.Same(t, outerTxn, ses.proc.GetTxnOperator())
+}
+
+func TestCloneHistoricalContextKeepsUserSourceAcrossReadFence(t *testing.T) {
+	ctx := t.Context()
+	fence := newMoTimestampHint(timestamp.Timestamp{PhysicalTime: 42})
+	live := withCloneHistoricalContext(ctx, nil)
+	require.Equal(t, false, live.Value(tree.CloneHistoricalCtxKey{}))
+	require.Same(t, live, withCloneHistoricalContext(live, fence))
+
+	historical := withCloneHistoricalContext(ctx, fence)
+	require.Equal(t, true, historical.Value(tree.CloneHistoricalCtxKey{}))
+	require.Same(t, historical, withCloneHistoricalContext(historical, nil))
+	require.Nil(t, ctx.Value(tree.CloneHistoricalCtxKey{}))
 }

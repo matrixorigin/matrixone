@@ -1360,9 +1360,21 @@ func TestTableDumpExpressionBindingStructure(t *testing.T) {
 	require.NoError(t, err)
 	literalHash, err := tableSchemaHashForVersion(literal, 1)
 	require.NoError(t, err)
-	require.Equal(t, schemaHash, literalHash)
+	// Minimal identifier quoting now keeps newly created numeric column names
+	// distinct from literals in schema hashes; released v4.2.9 catalogs stored
+	// both unquoted and rely on the v2 bound-expression profile.
+	require.NotEqual(t, schemaHash, literalHash)
+	legacySource := sqlplan.DeepCopyTableDef(source, true)
+	sqlplan.FindColumn(legacySource.Cols, "g").GeneratedCol.OriginString =
+		sqlplan.FindColumn(literal.Cols, "g").GeneratedCol.OriginString
+	legacyHash, err := tableSchemaHashForVersion(legacySource, 1)
+	require.NoError(t, err)
+	require.Equal(t, legacyHash, literalHash)
 	profile, _, err := tableDumpExpressionSemantics(source)
 	require.NoError(t, err)
+	legacyProfile, _, err := tableDumpExpressionSemantics(legacySource)
+	require.NoError(t, err)
+	require.Equal(t, profile, legacyProfile)
 	require.ErrorContains(t, validateTableDumpExpressionBindings(literal, profile), "expression bindings")
 
 	for _, condition := range []string{"2", "cast(1 as decimal(8,2))", "cast(1 as char(8))"} {

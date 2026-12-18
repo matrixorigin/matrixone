@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -1014,6 +1015,13 @@ func repartitionCopyStatement(def *plan.TableDef, target string) (string, execut
 // metadata owns CHECK expressions and the member boundaries of ENUM/SET.
 func parsePartitionCreate(ctx context.Context, def *plan.TableDef) (*tree.CreateTable, error) {
 	parsed, err := parsers.ParseOne(ctx, dialect.MYSQL, def.Createsql, 1)
+	if err != nil && slices.ContainsFunc(def.Cols, func(col *plan.ColDef) bool {
+		return col.GetGeneratedCol().GetExpr() != nil
+	}) {
+		if skeleton := partitionCreateGeneratedSkeleton(def.Createsql); skeleton != "" {
+			parsed, err = parsers.ParseOne(ctx, dialect.MYSQL, skeleton, 1)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1069,6 +1077,42 @@ func restorePartitionChecks(ctx context.Context, stmt *tree.CreateTable, checks 
 	stmt.Defs = append(stmt.Defs, replay.Defs[1:]...)
 	replay.Defs = replay.Defs[:1]
 	return nil
+}
+
+// Old rel_createsql can contain an unquoted keyword in a generated column.
+// Parse a skeleton with the same partition and constraint clauses. CREATE
+// obtains each generated expression from InheritedGenerated (the bound catalog).
+func partitionCreateGeneratedSkeleton(sql string) string {
+	scanner := mysql.NewScanner(dialect.MYSQL, sql)
+	defer mysql.PutScanner(scanner)
+	var skeleton strings.Builder
+	depth, last, copied, start := 0, 0, 0, 0
+	for {
+		token, _ := scanner.Scan()
+		switch token {
+		case int('('):
+			if depth == 1 && last == mysql.AS {
+				start = scanner.Pos
+			}
+			depth++
+		case int(')'):
+			depth--
+			if depth == 1 && start != 0 {
+				skeleton.WriteString(sql[copied:start])
+				skeleton.WriteString("NULL")
+				copied, start = scanner.Pos-1, 0
+			}
+			if depth == 0 && copied != 0 {
+				skeleton.WriteString(sql[copied:])
+				return skeleton.String()
+			}
+		default:
+			if token <= 0 || token == mysql.LEX_ERROR {
+				return ""
+			}
+		}
+		last = token
+	}
 }
 
 func inheritPartitionColumns(ctx context.Context, stmt *tree.CreateTable, def *plan.TableDef) error {

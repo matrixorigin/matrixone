@@ -38,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
@@ -672,6 +673,54 @@ func TestPrimaryKeysMayBeModifiedHonorsPendingTableApply(t *testing.T) {
 				require.False(t, snapshot.Qualifies(0, time.Second))
 			}
 		})
+	}
+}
+
+func TestRelationCreatedInCurrentTxn(t *testing.T) {
+	ctx := t.Context()
+	op, closeOp := client.NewTestTxnOperator(ctx)
+	t.Cleanup(closeOp)
+	ws := &Transaction{tableOps: newTableOps()}
+	op.AddWorkspace(ws)
+	db := &txnDatabase{op: op}
+	primary := &txnTable{db: db, tableId: 42}
+	committed := &txnTable{db: db, tableId: 43}
+	combined := &combinedTxnTable{primary: primary}
+	direct := &txnTableDelegate{origin: primary}
+	delegate := &txnTableDelegate{origin: committed}
+	delegate.combined.is = true
+	delegate.combined.tbl = combined
+
+	for _, rel := range []engine.RelationCreatedInCurrentTxn{primary, combined, direct, delegate, committed} {
+		created, err := rel.CreatedInCurrentTxn(ctx)
+		require.NoError(t, err)
+		require.False(t, created, "%T", rel)
+	}
+	ws.tableOps.addCreatedInTxn(primary.tableId, 0)
+	for _, rel := range []engine.RelationCreatedInCurrentTxn{primary, combined, direct, delegate} {
+		created, err := rel.CreatedInCurrentTxn(ctx)
+		require.NoError(t, err)
+		require.True(t, created, "%T", rel)
+	}
+	created, err := committed.CreatedInCurrentTxn(ctx)
+	require.NoError(t, err)
+	require.False(t, created)
+}
+
+func TestRelationCreatedInCurrentTxnNilHandles(t *testing.T) {
+	missingCombined := &txnTableDelegate{}
+	missingCombined.combined.is = true
+	for _, rel := range []engine.RelationCreatedInCurrentTxn{
+		(*txnTable)(nil),
+		(*combinedTxnTable)(nil),
+		(*txnTableDelegate)(nil),
+		&combinedTxnTable{},
+		&txnTableDelegate{},
+		missingCombined,
+	} {
+		created, err := rel.CreatedInCurrentTxn(t.Context())
+		require.NoError(t, err)
+		require.False(t, created, "%T", rel)
 	}
 }
 

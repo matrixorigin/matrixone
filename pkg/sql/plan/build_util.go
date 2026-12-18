@@ -865,24 +865,32 @@ func getColumnNullAbility(col *tree.ColumnTableDef) bool {
 	return true
 }
 
-func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, cols []*ColDef, proc *process.Process) (*plan.GeneratedCol, error) {
+func extractGeneratedAttr(col *tree.ColumnTableDef) *tree.AttributeGeneratedAlways {
 	for _, attr := range col.Attributes {
-		if ga, ok := attr.(*tree.AttributeGeneratedAlways); ok {
-			gen, err := prepareGeneratedColumn(proc.Ctx, col, ga)
-			if err != nil {
-				return nil, err
-			}
-			gen.Expr, err = bindGeneratedExpr(ga.Expr, typ, cols, proc)
-			if err != nil {
-				return nil, err
-			}
-			if err := checkGeneratedExprReferences(proc.Ctx, gen.Expr, col.Name.ColNameOrigin(), cols, make(map[int32]bool)); err != nil {
-				return nil, err
-			}
-			return gen, nil
+		if generated, ok := attr.(*tree.AttributeGeneratedAlways); ok {
+			return generated
 		}
 	}
-	return nil, nil
+	return nil
+}
+
+func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, cols []*ColDef, ctx context.Context) (*plan.GeneratedCol, error) {
+	attr := extractGeneratedAttr(col)
+	if attr == nil {
+		return nil, nil
+	}
+	gen, err := prepareGeneratedColumn(ctx, col, attr)
+	if err != nil {
+		return nil, err
+	}
+	gen.Expr, err = bindGeneratedExpr(attr.Expr, typ, cols, ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkGeneratedExprReferences(ctx, gen.Expr, col.Name.ColNameOrigin(), cols, make(map[int32]bool)); err != nil {
+		return nil, err
+	}
+	return gen, nil
 }
 
 func prepareGeneratedColumn(ctx context.Context, col *tree.ColumnTableDef, genAttr *tree.AttributeGeneratedAlways) (*plan.GeneratedCol, error) {
@@ -906,35 +914,32 @@ func prepareGeneratedColumn(ctx context.Context, col *tree.ColumnTableDef, genAt
 		}
 	}
 
-	return &plan.GeneratedCol{OriginString: formatGeneratedOrigin(genAttr.Expr, true), IsStored: genAttr.Stored}, nil
+	return &plan.GeneratedCol{OriginString: formatGeneratedColumnExpr(genAttr.Expr), IsStored: genAttr.Stored}, nil
 }
 
-func formatGeneratedOrigin(expr tree.Expr, quoteIdentifiers bool) string {
-	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
-	if quoteIdentifiers {
-		tree.WithQuoteIdentifier()(fmtCtx)
-	}
-	fmtCtx.PrintExpr(expr, expr, false)
-	return fmtCtx.String()
-}
-
-func bindGeneratedExpr(astExpr tree.Expr, typ plan.Type, existingCols []*ColDef, proc *process.Process) (*plan.Expr, error) {
-	// Collect column names and types from existing (non-generated or already-defined generated) columns
+func bindGeneratedExpr(astExpr tree.Expr, typ plan.Type, existingCols []*ColDef, ctx context.Context) (*plan.Expr, error) {
+	// Generated expressions are bound by column position. Keep catalog-derived
+	// table names and nullability out of the persisted expression, including
+	// its assignment cast, so it matches the CREATE TABLE binding.
+	typ.Table = ""
+	typ.NotNullable = false
 	colNames := make([]string, len(existingCols))
 	colTypes := make([]plan.Type, len(existingCols))
 	for i, c := range existingCols {
 		colNames[i] = c.Name
 		colTypes[i] = c.Typ
+		colTypes[i].Table = ""
+		colTypes[i].NotNullable = false
 	}
 
-	binder := NewGeneratedColBinder(proc.Ctx, colNames, colTypes)
+	binder := NewGeneratedColBinder(ctx, colNames, colTypes)
 	planExpr, err := binder.BindExpr(astExpr, 0, false)
 	if err != nil {
 		return nil, err
 	}
 
 	// Validate functions according to the schema's admission policy.
-	if err := checkSchemaExprFunctions(proc.Ctx, planExpr); err != nil {
+	if err := checkSchemaExprFunctions(ctx, planExpr); err != nil {
 		return nil, err
 	}
 	if _, direct := unwrapParenExpr(astExpr).(*tree.UnresolvedName); direct {
@@ -942,7 +947,7 @@ func bindGeneratedExpr(astExpr tree.Expr, typ plan.Type, existingCols []*ColDef,
 			if makeTypeByPlan2Type(typ).IsNumeric() {
 				planExpr, _ = storedMySQLSpecialTypeExpr(planExpr)
 			} else if typ.Id == int32(types.T_bool) {
-				planExpr, err = bindMySQLSpecialTruthOperand(proc.Ctx, nil, nil, astExpr, planExpr)
+				planExpr, err = bindMySQLSpecialTruthOperand(ctx, nil, nil, astExpr, planExpr)
 				if err != nil {
 					return nil, err
 				}
@@ -953,7 +958,7 @@ func bindGeneratedExpr(astExpr tree.Expr, typ plan.Type, existingCols []*ColDef,
 	// Persist only stable function IDs in generated-column catalog metadata.
 	// DML plan construction rewrites this wrapper to cast_assign/cast_ignore
 	// when the active protocol supports those functions.
-	return makePlan2AssignmentCastExpr(proc.Ctx, planExpr, typ)
+	return makePlan2AssignmentCastExpr(ctx, planExpr, typ)
 }
 
 func mapDDLAssignmentCastError(ctx context.Context, typ plan.Type, colName string, err error) error {
@@ -1343,8 +1348,84 @@ func getDefaultExpr(ctx context.Context, d *plan.ColDef) (*Expr, error) {
 		}, nil
 	}
 	newDefExpr := DeepCopyExpr(d.Default.Expr)
+	if err := checkFoldedDecimalDefault(ctx, d, newDefExpr); err != nil {
+		return nil, err
+	}
 	err := replaceFuncId(ctx, newDefExpr)
 	return newDefExpr, err
+}
+
+// checkFoldedDecimalDefault validates a constant DECIMAL default against its
+// column's declared precision when a write applies it. CREATE TABLE folds a
+// constant DEFAULT into a typed literal. Catalogs written before integer ->
+// DECIMAL casts enforced their target width (#34559) can hold a literal outside
+// the column's domain, e.g. DEFAULT 10 for DECIMAL(1,0). Existing rows, SELECT,
+// SHOW CREATE TABLE and ALTER keep the stored definition, and a write that
+// supplies the column is unaffected. Only DECIMAL64 and DECIMAL128 fold into
+// literals; a DECIMAL256 default keeps its cast, which checks the width when
+// it runs.
+//
+// The stored binary coefficient is checked directly. Formatting it and
+// parsing the text again is not exact: DECIMAL(38,38) .99999999999999999999999999999999999999
+// formats as "0.999...", whose leading zero costs the parser a digit, so the
+// parser rounds the valid value up to the out-of-range 1.
+func checkFoldedDecimalDefault(ctx context.Context, col *plan.ColDef, expr *Expr) error {
+	lit := expr.GetLit()
+	if lit == nil || lit.Isnull || col.Typ.Width <= 0 {
+		return nil
+	}
+	var coefficient types.Decimal256
+	var text string
+	switch v := lit.Value.(type) {
+	case *plan.Literal_Decimal64Val:
+		value := types.Decimal64(v.Decimal64Val.GetA())
+		coefficient = types.Decimal256FromInt64(int64(value))
+		text = value.Format(expr.Typ.Scale)
+	case *plan.Literal_Decimal128Val:
+		value := types.Decimal128{
+			B0_63:   uint64(v.Decimal128Val.GetA()),
+			B64_127: uint64(v.Decimal128Val.GetB()),
+		}
+		coefficient = types.Decimal256FromDecimal128(value)
+		text = value.Format(expr.Typ.Scale)
+	default:
+		return nil
+	}
+	var target string
+	switch types.T(col.Typ.Id) {
+	case types.T_decimal64:
+		target = "Decimal64"
+	case types.T_decimal128:
+		target = "Decimal128"
+	case types.T_decimal256:
+		target = "Decimal256"
+	default:
+		return nil
+	}
+	if decimalCoefficientFitsColumn(coefficient, expr.Typ.Scale, col.Typ.Width, col.Typ.Scale) {
+		return nil
+	}
+	return moerr.NewInvalidInputf(ctx, "%s beyond the range, can't be converted to %s(%d,%d).",
+		text, target, col.Typ.Width, col.Typ.Scale)
+}
+
+// decimalCoefficientFitsColumn reports whether the value coefficient*10^-scale
+// fits DECIMAL(width, targetScale) after the rescaling a DECIMAL cast applies:
+// exact when targetScale is larger, rounded half away from zero when it is
+// smaller. A DECIMAL(w,s) value v satisfies -10^w < v*10^s < 10^w; the
+// magnitude check cannot overflow because coefficients come from 64- or
+// 128-bit literals and are widened to 256 bits first.
+func decimalCoefficientFitsColumn(coefficient types.Decimal256, scale, width, targetScale int32) bool {
+	if scale < 0 || targetScale < 0 {
+		return true
+	}
+	if scale != targetScale {
+		var err error
+		if coefficient, err = coefficient.Scale(targetScale - scale); err != nil {
+			return false
+		}
+	}
+	return decimal256FitsPrecision(coefficient, width)
 }
 
 func replaceFuncId(ctx context.Context, expr *Expr) error {

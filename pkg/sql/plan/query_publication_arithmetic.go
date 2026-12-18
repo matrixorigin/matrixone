@@ -78,11 +78,14 @@ func queryPublicationBitMultiplyWidens(operands []types.Type, ordinary function.
 		return false
 	}
 	for i, operand := range operands {
-		// The ordinary Decimal64 cast treats the high bit as a sign bit.
-		// BIT expressions can set that bit even when stored in a column
-		// with a narrower declared width.
-		if operand.Oid == types.T_bit && casts[i].Oid == types.T_decimal64 &&
-			types.T(frozen.GetF().Args[i].Typ.Id) != types.T_decimal64 {
+		if operand.Oid != types.T_bit || types.T(frozen.GetF().Args[i].Typ.Id) == types.T_decimal64 {
+			continue
+		}
+		// A Decimal64 cast treats BIT's high bit as a sign bit. Preserve the
+		// registration guard for frozen narrow products when ordinary
+		// multiplication now widens the BIT cast to Decimal128.
+		if casts[i].Oid == types.T_decimal64 ||
+			(operands[1-i].Oid == types.T_decimal64 && frozen.Typ.Width < ordinary.GetReturnType().Width) {
 			return true
 		}
 	}
