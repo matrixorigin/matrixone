@@ -999,6 +999,19 @@ func isSameColumnType(t1 Type, t2 Type) bool {
 	return false
 }
 
+// sameReplayColumnType allows replay to record the utf8mb4_bin selector on
+// a released string declaration that had scale zero in the catalog.
+func sameReplayColumnType(source, target Type) bool {
+	if source.Scale == 0 && hasExplicitUTF8MB4Bin(&target) && ColumnStorageScalesEqual(&source, &target) {
+		target.Scale = source.Scale
+	}
+	return sameInheritedColumnType(source, target)
+}
+
+func sameInheritedColumnType(source, target Type) bool {
+	return source.AutoIncr == target.AutoIncr && isSameColumnType(source, target)
+}
+
 // GetColDefFromTable Find the target column definition from the predefined
 // table columns and return its deep copy
 func GetColDefFromTable(Cols []*ColDef, hidenColName string) *ColDef {

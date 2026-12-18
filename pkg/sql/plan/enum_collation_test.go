@@ -198,3 +198,52 @@ func TestEnumAssignmentBindsSourceOnce(t *testing.T) {
 	require.Equal(t, src.Enumvalues, fn.Args[4].GetLit().GetSval())
 	require.EqualValues(t, src.EnumEncoding, fn.Args[5].GetLit().GetI64Val())
 }
+
+func TestTruncatePreservesDefaultsForFutureEnumSet(t *testing.T) {
+	for _, server := range []string{"utf8mb4_bin", "utf8mb4_0900_ai_ci"} {
+		t.Run(server, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			globalCollation := server
+			mock.ctxt.ResolveVariableFunc = func(name string, _, _ bool) (any, error) {
+				if name == "collation_server" {
+					return globalCollation, nil
+				}
+				return (&MockCompilerContext{}).ResolveVariable(name, true, false)
+			}
+			source, err := buildTestCreateTableStmt(mock, "CREATE TABLE t(id INT)")
+			require.NoError(t, err)
+			source.Createsql = "CREATE TABLE t(id INT)"
+			globalCollation = "utf8mb4_general_ci"
+
+			ddl, replay, err := ConstructCreateTableSQLForTruncate(&mock.ctxt, source)
+			require.NoError(t, err)
+			require.NotContains(t, ddl, " COLLATE ")
+			stmt, err := mysql.ParseOne(t.Context(), ddl, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			create := stmt.(*tree.CreateTable)
+			create.InheritedTableDefault = tree.NewInheritedTableDefault(replay)
+			built, err := BuildPlan(mock.CurrentContext(), create, false)
+			require.NoError(t, err)
+			replacement := built.GetDdl().GetCreateTable().GetTableDef()
+			require.Equal(t, source.DefaultCharset, replacement.DefaultCharset)
+			require.Equal(t, source.EnumUnsupportedDefault, replacement.EnumUnsupportedDefault)
+			if source.EnumUnsupportedDefault != nil {
+				require.NotSame(t, source.EnumUnsupportedDefault, replacement.EnumUnsupportedDefault)
+			}
+
+			declarations, err := mysql.ParseOne(t.Context(), "CREATE TABLE future (e ENUM('x'), s SET('x'))", 1)
+			require.NoError(t, err)
+			defer declarations.Free()
+			for _, col := range declarations.(*tree.CreateTable).Defs {
+				typ, err := getTableDDLColumnType(&mock.ctxt, col.(*tree.ColumnTableDef), replacement)
+				if server == "utf8mb4_bin" {
+					require.NoError(t, err)
+					require.EqualValues(t, types.EnumCollationUTF8Bin, typ.EnumCollation)
+				} else {
+					require.ErrorContains(t, err, server)
+				}
+			}
+		})
+	}
+}

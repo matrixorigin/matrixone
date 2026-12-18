@@ -137,7 +137,7 @@ SELECT COUNT(*) AS match_with_rounded
 FROM t_timestamp_where
 WHERE ts3 = '2024-01-15 12:34:56.789';
 
--- Expected: 1 (will be converted to TIMESTAMP(3) for comparison)
+-- Expected: 0 (text literal retains full fractional precision for comparison)
 SELECT COUNT(*) AS match_with_original
 FROM t_timestamp_where
 WHERE ts3 = '2024-01-15 12:34:56.789456';

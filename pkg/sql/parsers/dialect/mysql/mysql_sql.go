@@ -28259,7 +28259,7 @@ yydefault:
 				case *tree.UniqueIndex:
 					v.ConstraintSymbol = yyDollar[1].str
 				case *tree.CheckIndex:
-					v.ConstraintSymbol = yyDollar[1].str
+					v.ConstraintSymbol, v.BareConstraintSymbol = yyDollar[1].str, bareCheckName(yyDollar[1].str)
 				}
 			}
 			yyLOCAL = yyDollar[2].tableDefUnion()
@@ -28695,7 +28695,7 @@ yydefault:
 		var yyLOCAL tree.ColumnAttribute
 //line mysql_sql.y:11693
 		{
-			yyLOCAL = tree.NewAttributeCheckConstraint(yyDollar[4].exprUnion(), true, yyDollar[1].str)
+			yyLOCAL = newAttributeCheckConstraint(yyDollar[4].exprUnion(), true, yyDollar[1].str)
 		}
 		yyVAL.union = yyLOCAL
 	case 1758:
@@ -28703,7 +28703,7 @@ yydefault:
 		var yyLOCAL tree.ColumnAttribute
 //line mysql_sql.y:11697
 		{
-			yyLOCAL = tree.NewAttributeCheckConstraint(yyDollar[4].exprUnion(), yyDollar[6].boolValUnion(), yyDollar[1].str)
+			yyLOCAL = newAttributeCheckConstraint(yyDollar[4].exprUnion(), yyDollar[6].boolValUnion(), yyDollar[1].str)
 		}
 		yyVAL.union = yyLOCAL
 	case 1759:

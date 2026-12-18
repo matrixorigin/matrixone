@@ -145,7 +145,7 @@ func TestFoldVarExprsInScope(t *testing.T) {
 
 func TestFoldVarExprPreservesRuntimeKindAcrossRemotePlan(t *testing.T) {
 	for _, kind := range []vector.PrepareParamKind{
-		vector.PrepareParamNone, vector.PrepareParamInteger, vector.PrepareParamBinaryString,
+		vector.PrepareParamNone, vector.PrepareParamInteger, vector.PrepareParamBinaryString, vector.PrepareParamTemporal,
 	} {
 		t.Run(fmt.Sprint(kind), func(t *testing.T) {
 			proc := newResolveVariableProcess(t, "1")

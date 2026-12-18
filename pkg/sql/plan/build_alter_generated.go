@@ -49,7 +49,7 @@ func finalizeAlterCopyGenerated(
 			continue
 		}
 		if spec := fresh[col.Name]; spec != nil {
-			bound, err := buildGeneratedExpr(spec, col.Typ, target.Cols, ctx)
+			bound, err := buildGeneratedExpr(spec, col.Typ, target.Cols, ctx, nil)
 			if err != nil {
 				return err
 			}
@@ -64,21 +64,26 @@ func finalizeAlterCopyGenerated(
 			return moerr.NewInternalErrorf(ctx, "missing original generated column %s", col.Name)
 		}
 		gen := DeepCopyGeneratedCol(src.GeneratedCol)
-		retyped := false
+		var changed []bool
 		if err := visitGeneratedColumnRefs(gen.Expr, func(ref *plan.ColRef, _ *Expr) error {
 			pos := ref.ColPos
 			if ref.RelPos != 0 || pos < 0 || int(pos) >= len(positions) || positions[pos] < 0 {
 				return moerr.NewInvalidInputf(ctx, "missing dependency of generated column '%s'", col.Name)
 			}
 			ref.ColPos = positions[pos]
-			retyped = retyped || !alterCopyTypeValueUnchanged(old.Cols[pos], target.Cols[ref.ColPos], false)
+			if !alterCopyTypeValueUnchanged(old.Cols[pos], target.Cols[ref.ColPos], false) {
+				if changed == nil {
+					changed = make([]bool, len(target.Cols))
+				}
+				changed[ref.ColPos] = true
+			}
 			return nil
 		}); err != nil {
 			return err
 		}
-		if retyped {
+		if changed != nil {
 			var err error
-			gen, err = rebindAlterCopyGeneratedColumn(ctx, src, col, old.Cols, target.Cols)
+			gen, err = rebindGeneratedInputs(ctx, src, col, old.Cols, target.Cols, gen.Expr, changed)
 			if err != nil {
 				return err
 			}
@@ -128,11 +133,23 @@ func alterCopyGeneratedPositions(old, target *TableDef, ids map[uint64]*ColDef) 
 
 // Rebind from SQL because the stored plan already contains type-dependent
 // lowerings, including folded ENUM ordinals and implicit temporal casts.
-func rebindAlterCopyGeneratedColumn(ctx context.Context, src, dst *ColDef, old, target []*ColDef) (*plan.GeneratedCol, error) {
-	origin, verified := resolveGeneratedColumnOrigin(ctx, src, old, true)
-	if verified {
-		bound, err := bindGeneratedColumnOrigin(ctx, origin, dst, target, src.GeneratedCol.IsStored)
+func rebindGeneratedInputs(ctx context.Context, src, dst *ColDef, old, target []*ColDef, remapped *Expr, changed []bool) (*plan.GeneratedCol, error) {
+	bindCtx := schemaExprRebindContext(ctx, src.GeneratedCol.Expr)
+	legacyCalendar := bindCtx.Value(legacyStrToDateBindingKey{}) != nil
+	origin, verified := resolveGeneratedColumnOrigin(bindCtx, src, old, true)
+	// Released catalog bindings can carry annotations that a fresh bind cannot
+	// reproduce. For the legacy calendar path, prove the rebound expression
+	// against the remapped stored tree instead.
+	if verified || legacyCalendar {
+		bound, err := bindGeneratedColumnOrigin(bindCtx, origin, dst, target, src.GeneratedCol.IsStored)
 		if err == nil {
+			if legacyCalendar {
+				var ok bool
+				bound.Expr, ok = preserveRetypedSchemaSubtree(remapped, bound.Expr, changed)
+				if !ok {
+					return nil, moerr.NewInvalidInputf(ctx, "cannot preserve binding of generated column '%s' after changing a column type", dst.Name)
+				}
+			}
 			return bound, nil
 		}
 		return nil, moerr.NewNotSupportedf(ctx,
@@ -255,7 +272,8 @@ func alterCopyPreservedGeneratedColumns(old, target *TableDef, alterCtx *AlterTa
 		// An ordinary destination reads the materialized source value. Only a
 		// generated destination depends on the expression and its inputs.
 		if gen := dst.GeneratedCol; gen != nil && (src.GeneratedCol == nil ||
-			src.GeneratedCol.IsStored != gen.IsStored || src.GeneratedCol.OriginString != gen.OriginString ||
+			alterCtx.redefinedGenerated[src.ColId] || src.GeneratedCol.IsStored != gen.IsStored ||
+			src.GeneratedCol.OriginString != gen.OriginString ||
 			alterCtx.recomputeGenerated[src.Name] ||
 			!expressionUnchanged(src.GeneratedCol.Expr) ||
 			!alterCopyGeneratedExprEqual(src.GeneratedCol.Expr, gen.Expr, positions)) {
@@ -368,7 +386,7 @@ func bindGeneratedColumnOrigin(ctx context.Context, origin string, col *ColDef, 
 	}
 	defer stmt.Free()
 	spec.Name = tree.NewUnresolvedColName(col.Name)
-	return buildGeneratedExpr(spec, col.Typ, cols, ctx)
+	return buildGeneratedExpr(spec, col.Typ, cols, ctx, nil)
 }
 
 // generatedColumnOrigin returns display SQL and verifies any spelling that
@@ -380,6 +398,7 @@ func generatedColumnOrigin(ctx context.Context, col *ColDef, cols []*ColDef) (st
 func resolveGeneratedColumnOrigin(ctx context.Context, col *ColDef, cols []*ColDef, verifySource bool) (string, bool) {
 	gen := col.GeneratedCol
 	origin := gen.OriginString
+	ctx = schemaExprRebindContext(ctx, gen.Expr)
 	names := make(map[string]string)
 	if err := visitGeneratedColumnRefs(gen.Expr, func(ref *plan.ColRef, _ *Expr) error {
 		if ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(cols) {
@@ -759,20 +778,12 @@ func hasLegacyGeneratedComparison(origin string) bool {
 }
 
 func visitGeneratedColumnRefs(expr *Expr, visit func(*plan.ColRef, *Expr) error) error {
-	if ref := expr.GetCol(); ref != nil {
-		return visit(ref, expr)
-	}
-	for _, arg := range expr.GetF().GetArgs() {
-		if err := visitGeneratedColumnRefs(arg, visit); err != nil {
-			return err
+	return visitPlanExprTree(expr, func(node *Expr) error {
+		if ref := node.GetCol(); ref != nil {
+			return visit(ref, node)
 		}
-	}
-	for _, arg := range expr.GetList().GetList() {
-		if err := visitGeneratedColumnRefs(arg, visit); err != nil {
-			return err
-		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // GeneratedDecimalCandidates reads the unnormalized table definition. Extra
