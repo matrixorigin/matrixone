@@ -29,6 +29,10 @@ func TestGenerateSeriesDatetimeLiteralScale(t *testing.T) {
 		want  int32
 	}{
 		{value: "2020-02-29 23:59:59", want: 0},
+		{value: "2020.02.29", want: 0},
+		{value: "2020.02.29 23:59:59", want: 0},
+		{value: " 2020.02.29 23:59:59.123 ", want: 3},
+		{value: "20200229235959.1234", want: 4},
 		{value: "2020-02-29 23:59:59.1", want: 1},
 		{value: "2020-02-29 23:59:59.123", want: 3},
 		{value: "2020-02-29 23:59:59.123456", want: 6},

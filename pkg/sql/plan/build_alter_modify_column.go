@@ -32,6 +32,7 @@ func updateNewColumnInTableDef(
 	oCol *ColDef,
 	nColSpec *tree.ColumnTableDef,
 	nPos *tree.ColumnPosition,
+	deferGenerated bool,
 ) error {
 	ctx := cctx.GetContext()
 
@@ -56,7 +57,7 @@ func updateNewColumnInTableDef(
 		return err
 	}
 
-	nCol, err := buildColumnAndConstraint(cctx, tableDef, oCol, nColSpec, nTy)
+	nCol, err := buildColumnAndConstraint(cctx, tableDef, oCol, nColSpec, nTy, deferGenerated)
 	if err != nil {
 		return err
 	}
@@ -107,7 +108,7 @@ func ModifyColumn(
 		}
 	}
 
-	return updateNewColumnInTableDef(cctx, tableDef, oCol, nColSpec, nPos)
+	return updateNewColumnInTableDef(cctx, tableDef, oCol, nColSpec, nPos, alterPlan.AlgorithmType == plan.AlterTable_COPY)
 }
 
 // modifyColPosition Check the position information of the newly formed column
