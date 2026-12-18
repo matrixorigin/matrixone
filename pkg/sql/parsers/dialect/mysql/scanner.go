@@ -244,6 +244,12 @@ func (s *Scanner) scanToken(comments bool) (int, string) {
 				return s.scanBitLiteral()
 			}
 		}
+		if (ch == 'N' || ch == 'n') && s.digestMode && !s.identifierAfterDot {
+			if s.peek(1) == '\'' {
+				s.incN(2)
+				return s.scanString('\'', STRING)
+			}
+		}
 		if ch == '$' {
 			typ, str := s.scanIdentifier(false)
 			if s.cur() != '$' {
