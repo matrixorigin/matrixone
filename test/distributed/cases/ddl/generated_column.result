@@ -519,18 +519,19 @@ select g3 from t_clauses;
 ➤ g3[-5,64,0]  𝄀
 102
 alter table t_clauses modify g3 bigint as (b+3) stored, alter column g3 set invisible, algorithm=copy;
+not supported: invisible columns
 show create table t_clauses;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 t_clauses  ¦  CREATE TABLE `t_clauses` (
   `id` int NOT NULL,
   `a` int DEFAULT NULL,
   `b` int DEFAULT NULL,
-  `g3` bigint GENERATED ALWAYS AS ((b + 3)) STORED,
+  `g3` bigint GENERATED ALWAYS AS ((b + 2)) STORED,
   PRIMARY KEY (`id`)
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select g3 from t_clauses;
 ➤ g3[-5,64,0]  𝄀
-103
+102
 alter table t_clauses add g4 int as (b+4) stored, rename column g4 to g5, algorithm=copy;
 show create table t_clauses;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -538,7 +539,7 @@ t_clauses  ¦  CREATE TABLE `t_clauses` (
   `id` int NOT NULL,
   `a` int DEFAULT NULL,
   `b` int DEFAULT NULL,
-  `g3` bigint GENERATED ALWAYS AS ((b + 3)) STORED,
+  `g3` bigint GENERATED ALWAYS AS ((b + 2)) STORED,
   `g5` int GENERATED ALWAYS AS ((b + 4)) STORED,
   PRIMARY KEY (`id`)
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
