@@ -260,6 +260,7 @@ func drainIndexCdcTaskConsumer(
 	readyCtx, cancel := context.WithTimeout(c.proc.Ctx, iscpDrainReadyTimeout)
 	defer cancel()
 	var runnerCN string
+	var pendingRunner bool
 	fencedRunners := make(map[string]struct{})
 	fencedTargets := newISCPDrainTargetSet()
 	txnOp := c.proc.GetTxnOperator()
@@ -346,27 +347,31 @@ func drainIndexCdcTaskConsumer(
 		if readyCtx.Err() != nil {
 			return cleanupAfterFailure(notReadyErr(), nil)
 		}
-		// The daemon-task assignment is independent of the DDL transaction.
-		// Use a fresh internal transaction on every attempt so a runner handoff
-		// after the DDL snapshot can be observed.
-		runnerCN, err = iscpGetTaskRunnerFunc(readyCtx, c.proc.GetService(), nil)
-		if err != nil {
+		// A task handoff does not stop the previous owner's consumers. Keep
+		// retrying the observed owner until it drains, even if its address is
+		// missing or the RPC installed a fence but could not confirm quiescence.
+		if !pendingRunner {
+			// Read the assignment in a fresh transaction after each successful drain.
+			runnerCN, err = iscpGetTaskRunnerFunc(readyCtx, c.proc.GetService(), nil)
+			if err != nil {
+				if readyCtx.Err() != nil {
+					return cleanupAfterFailure(notReadyErr(), nil)
+				}
+				return cleanupAfterFailure(err, nil)
+			}
 			if readyCtx.Err() != nil {
 				return cleanupAfterFailure(notReadyErr(), nil)
 			}
-			return cleanupAfterFailure(err, nil)
-		}
-		if readyCtx.Err() != nil {
-			return cleanupAfterFailure(notReadyErr(), nil)
-		}
-		if runnerCN == "" {
-			runnerCN = c.proc.GetService()
-		}
-		// A successful drain is not the ownership linearization point: the daemon
-		// task can move while the request is in flight. Converge only after a
-		// fresh runner read observes an owner this DDL already fenced.
-		if _, ok := fencedRunners[runnerCN]; ok {
-			break
+			if runnerCN == "" {
+				runnerCN = c.proc.GetService()
+			}
+			// A successful drain is not the ownership linearization point: the daemon
+			// task can move while the request is in flight. Converge only after a
+			// fresh runner read observes an owner this DDL already fenced.
+			if _, ok := fencedRunners[runnerCN]; ok {
+				break
+			}
+			pendingRunner = true
 		}
 
 		var target iscpDrainTarget
@@ -404,8 +409,7 @@ func drainIndexCdcTaskConsumer(
 				return cleanupAfterFailure(notReadyErr(), nil)
 			}
 			if queryAddress == "" {
-				// Task assignment can precede CN discovery. No request was sent,
-				// so there is no fence to track on this runner yet.
+				// No RPC was sent on this attempt. Preserve any earlier fences.
 				waitForISCPReadiness(readyCtx)
 				continue
 			}
@@ -438,6 +442,7 @@ func drainIndexCdcTaskConsumer(
 		}
 
 		fencedRunners[runnerCN] = struct{}{}
+		pendingRunner = false
 		addFencedTarget(target)
 
 		// Start a new bounded readiness generation after every successful drain.
