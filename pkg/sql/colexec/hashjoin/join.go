@@ -390,6 +390,11 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 			}
 
 			if hashJoin.IsRightSemi() || hashJoin.IsRightAnti() {
+				if hashJoin.rightSemiProbeExhausted() {
+					ctr.leftBat = nil
+					ctr.sels = nil
+					ctr.state = SyncBitmap
+				}
 				continue
 			}
 
@@ -743,6 +748,23 @@ func (hashJoin *HashJoin) getSpilledInputBatch(proc *process.Process, analyzer p
 	}
 }
 
+// rightSemiProbeExhausted reports whether the complete, worker-local build
+// match bitmap makes every later probe row unable to change the result.
+func (hashJoin *HashJoin) rightSemiProbeExhausted() bool {
+	ctr := &hashJoin.ctr
+	return hashJoin.IsRightSemi() &&
+		hashJoin.NumCPU == 1 &&
+		!hashJoin.IsShuffle &&
+		hashJoin.NonEqCond == nil &&
+		!hashJoin.recursiveProbe &&
+		ctr.spillEngine == nil &&
+		ctr.mp != nil &&
+		ctr.probeTrackBuildMatches &&
+		ctr.rightRowsMatched != nil &&
+		ctr.rightRowCnt > 0 &&
+		int64(ctr.rightRowsMatched.Count()) == ctr.rightRowCnt
+}
+
 func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *vm.CallResult) error {
 	resMP, err := hashJoin.resultMP(proc)
 	if err != nil {
@@ -809,6 +831,9 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 	for !full && resRowCnt < outputLimit {
 		switch ctr.probeState {
 		case psNextBatch:
+			if hashJoin.rightSemiProbeExhausted() {
+				return nil
+			}
 			if ctr.lastIdx < leftRowCnt {
 				hashBatch := min(leftRowCnt-ctr.lastIdx, hashmap.UnitLimit)
 				var err error
