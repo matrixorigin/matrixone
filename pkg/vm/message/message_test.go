@@ -272,9 +272,17 @@ func TestAccountedSpillFileOwnership(t *testing.T) {
 		file := newFile(t)
 		fd, err := file.Open(context.Background())
 		require.NoError(t, err)
+		registry, err := mpool.NewAllocationAccountRegistry(1, 2)
+		require.NoError(t, err)
+		account, err := registry.Open(128 << 10)
+		require.NoError(t, err)
+		filter := NewSpillKeyFilter(mp, account, 1, 1<<20)
+		require.NotNil(t, filter)
+		require.Positive(t, account.Snapshot().Used)
 		jm := NewJoinMap(GroupSels{}, nil, nil, nil, nil, mp)
 		jm.IncRef(1)
 		require.NoError(t, jm.SetSpillBuildPayload(SpillBuildPayload{
+			KeyFilter: filter,
 			Files:     []*SpillFile{file},
 			BudgetRef: struct{}{},
 		}))
@@ -284,6 +292,7 @@ func TestAccountedSpillFileOwnership(t *testing.T) {
 
 		jm.FreeMemory()
 		jm.FreeMemory()
+		require.Zero(t, account.Snapshot().Used)
 		require.Equal(t, int32(1), releases.Load())
 		_, err = fd.Stat()
 		require.Error(t, err)
