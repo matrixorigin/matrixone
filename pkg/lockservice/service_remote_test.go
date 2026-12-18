@@ -1824,25 +1824,21 @@ func TestLockWithBindNotFound(t *testing.T) {
 				OriginTable: table,
 			})
 
+			// txn2 already holds a lock under s1. Changing the cached bind
+			// fences it locally, without repairing the stale route to s3.
+			rows := newTestRows(3)
+			opts := newTestRowExclusiveOptions()
 			txnID2 := []byte("txn2")
-			_, err := l2.Lock(ctx, table, [][]byte{{3}}, txnID2, pb.LockOptions{
-				Granularity: pb.Granularity_Row,
-				Mode:        pb.LockMode_Exclusive,
-				Policy:      pb.WaitPolicy_Wait,
-			})
-			// After bind changed, handleError updates the bind and returns ErrLockTableBindChanged
-			// to signal that the caller should retry with the new bind
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged))
+			_, err := l2.Lock(ctx, table, rows, txnID2, opts)
+			require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err), "%v", err)
+			require.Equal(t, l3.serviceID, l2.tableGroups.get(0, table).getBind().ServiceID)
 
+			// Only a fresh transaction reaches s3 and refreshes from the allocator.
+			// Use the fixture deadline for real RPCs. TestRemoteBindNotFoundDeadline
+			// checks the 200ms boundary independently of scheduling and dial time.
 			txnID3 := []byte("txn3")
-			lockCtx, cancel := context.WithTimeout(ctx, time.Millisecond*200)
-			defer cancel()
-			_, err = l2.Lock(lockCtx, table, [][]byte{{3}}, txnID3, pb.LockOptions{
-				Granularity: pb.Granularity_Row,
-				Mode:        pb.LockMode_Exclusive,
-				Policy:      pb.WaitPolicy_Wait,
-			})
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged))
+			_, err = l2.Lock(ctx, table, rows, txnID3, opts)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged), "%v", err)
 
 			checkBind(
 				t,

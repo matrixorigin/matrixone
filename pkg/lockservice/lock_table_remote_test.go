@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -1399,6 +1400,74 @@ func TestUnlockRemoteWithRetry(t *testing.T) {
 		},
 		func(lt pb.LockTable) {},
 	)
+}
+
+type bindNotFoundClient struct {
+	Client
+	owner, requested pb.LockTable
+	waitForDeadline  bool
+	lookups          int
+}
+
+func (c *bindNotFoundClient) Send(ctx context.Context, req *pb.Request) (*pb.Response, error) {
+	switch req.Method {
+	case pb.Method_Lock:
+		c.requested = req.LockTable
+		if c.waitForDeadline {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		time.Sleep(100 * time.Millisecond)
+		return nil, ErrLockTableNotFound
+	case pb.Method_GetBind:
+		c.lookups++
+		resp := acquireResponse()
+		resp.GetBind.LockTable = c.owner
+		return resp, nil
+	default:
+		panic("unexpected RPC: " + req.Method.String())
+	}
+}
+
+func TestRemoteBindNotFoundDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		waitForDeadline bool
+	}{{"refresh", false}, {"expired", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				owner := pb.LockTable{ServiceID: "s1", Table: 10, OriginTable: 10, Version: 1, Valid: true}
+				stale := owner
+				stale.ServiceID = "s3"
+				stale.Version++
+				client := &bindNotFoundClient{owner: owner, waitForDeadline: tc.waitForDeadline}
+				var published pb.LockTable
+				remote := newRemoteLockTable("s2", time.Second, stale, client, func(b pb.LockTable) { published = b }, getLogger(""))
+				txn := newActiveTxn([]byte("txn3"), "txn3", newFixedSlicePool(32), "")
+				defer reuse.Free(txn, nil)
+				txn.Lock()
+				defer txn.Unlock()
+				ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+				defer cancel()
+				var lockErr error
+				remote.lock(ctx, txn, newTestRows(3), LockOptions{LockOptions: newTestRowExclusiveOptions()}, func(_ pb.Result, err error) {
+					lockErr = err
+				})
+				require.Equal(t, stale, client.requested)
+				if tc.waitForDeadline {
+					require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+					require.ErrorIs(t, lockErr, context.DeadlineExceeded)
+					require.Zero(t, client.lookups)
+					require.Zero(t, published)
+					return
+				}
+				require.NoError(t, ctx.Err())
+				require.ErrorIs(t, lockErr, ErrLockTableBindChanged)
+				require.Equal(t, 1, client.lookups)
+				require.Equal(t, owner, published)
+			})
+		})
+	}
 }
 
 func TestRemoteBindRefreshHonorsBackendRetryBudget(t *testing.T) {
