@@ -149,6 +149,7 @@ const (
 	// dropped token (stopword) never breaks a query for it. Recorded only when set.
 	IndexAlgoParamTokenFilter = "token_filter"
 
+	IndexAlgoParamKeyPartOrder = "key_part_order"
 	// IndexAlgoParamPrefixLengths is the legacy, delimiter-separated encoding.
 	// It remains readable for metadata written by older versions.
 	IndexAlgoParamPrefixLengths = "prefix_lengths"
@@ -389,6 +390,41 @@ func IndexParamsMapToJsonString(res map[string]string) (string, error) {
 		return "", err
 	}
 	return string(str), nil
+}
+
+// AddIndexKeyPartOrderToParams persists the declared order of the logical
+// key parts. The hidden primary-key suffix has no declared order.
+func AddIndexKeyPartOrderToParams(indexParams string, keyParts []*tree.KeyPart) (string, error) {
+	descending := false
+	order := make([]byte, len(keyParts))
+	for i, part := range keyParts {
+		order[i] = 'A'
+		if part != nil && part.Direction == tree.Descending {
+			order[i] = 'D'
+			descending = true
+		}
+	}
+	if !descending {
+		return indexParams, nil
+	}
+
+	params := make(map[string]string)
+	if indexParams != "" {
+		var err error
+		params, err = IndexParamsStringToMap(indexParams)
+		if err != nil {
+			return "", err
+		}
+	}
+	params[IndexAlgoParamKeyPartOrder] = string(order)
+	if indexParams == "" {
+		return IndexParamsMapToJsonString(params)
+	}
+	sessionVars, err := IndexParamsSessionVars(indexParams)
+	if err != nil {
+		return "", err
+	}
+	return IndexParamsMapToJsonStringWithSessionVars(params, sessionVars)
 }
 
 func AddIndexPrefixLengthsToParams(indexParams string, keyParts []*tree.KeyPart) (string, error) {
