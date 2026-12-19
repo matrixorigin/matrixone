@@ -210,7 +210,8 @@ test('file counts beyond the API cap use full CI without paginating', async () =
 
 function results() {
   const needs = Object.fromEntries(['docs-check', 'python-sdk', 'matrixone-ci',
-    'matrixone-ut-coverage', 'matrixone-compose-ci', 'matrixone-standalone-ci',
+    'matrixone-ut-coverage', 'matrixone-ci-shared-sca', 'matrixone-shared-ut',
+    'matrixone-compose-ci', 'matrixone-standalone-ci',
     'matrixone-coverage-merge'].map(job => [job, { result: 'success' }]));
   needs.preflight = { result: 'success', outputs: {
     pr_valid: 'true', sdk_required: 'false', compose_group: '0', launch_group: '1', generation: '123-1',
@@ -267,7 +268,7 @@ test('Coverage workers and the final collector use the dispatcher revision', () 
     return call[2];
   });
   assert.equal(new Set(pins).size, 1, 'update the Coverage workflow pins together');
-  assert.match(collector, /^      ut_group_runs: \$\{\{ needs\.matrixone-ut-coverage\.outputs\.ut_group_runs \}\}$/m);
+  assert.match(collector, /^      ut_group_runs: \$\{\{ .*needs\.matrixone-shared-ut\.outputs\.ut_group_runs \|\| needs\.matrixone-ut-coverage\.outputs\.ut_group_runs \}\}$/m);
   assert.match(collector, /^      actions: read$/m);
   const artifactSelection = collector.match(/^      coverage_artifact_ids: >-\n[\s\S]+?\}\}/m)[0];
   const producers = [...artifactSelection.matchAll(/needs\.([\w-]+)\.outputs\.coverage_artifact_id/g)]
@@ -277,7 +278,7 @@ test('Coverage workers and the final collector use the dispatcher revision', () 
 
 test('actual preflight applies main-only SDK policy to routing and the required check', async () => {
   const block = entrypointJobs().preflight;
-  const script = block.match(/          script: \|\n([\s\S]*?)(?=      - id: plan)/)[1]
+  const script = block.match(/          script: \|\n([\s\S]*?)(?=      - id: shared_ut)/)[1]
     .split('\n').map(line => line.slice(12)).join('\n');
   const sdkCondition = entrypointJobs()['python-sdk'].match(/^    if: \$\{\{ (.*) \}\}$/m)[1];
   for (const [paths, expected, options = {}] of [
@@ -412,6 +413,30 @@ test('gates accept intentional omissions but reject failed, cancelled, skipped o
   assert.throws(() => verifyResults('docs', needs));
 });
 
+test('opt-in shared route requires both Coverage groups, Race, and standalone SCA', () => {
+  const needs = results();
+  needs.preflight.outputs.scope = 'full';
+  needs.preflight.outputs.shared_ut = 'true';
+  needs['matrixone-ci'].result = 'skipped';
+  needs['matrixone-ut-coverage'].result = 'skipped';
+  needs['matrixone-shared-ut'].outputs = {
+    coverage_ready: 'true', ut_group_runs: '["123","456"]',
+  };
+  assert.match(verifyResults('full', needs), /all required jobs passed/);
+  for (const job of ['matrixone-ci-shared-sca', 'matrixone-shared-ut']) {
+    assert.throws(() => verifyResults('full', {
+      ...needs, [job]: { ...needs[job], result: 'skipped' },
+    }));
+  }
+  for (const ut_group_runs of ['', '["123","123"]', '["123"]']) {
+    assert.throws(() => verifyResults('full', {
+      ...needs, 'matrixone-shared-ut': {
+        ...needs['matrixone-shared-ut'], outputs: { coverage_ready: 'true', ut_group_runs },
+      },
+    }));
+  }
+});
+
 test('a successful eligibility job cannot hide skipped UT coverage', () => {
   for (const scope of ['full']) {
     for (const ready of ['false', '', undefined]) {
@@ -494,15 +519,16 @@ test('trusted control jobs share the configurable runner while PR diff and test 
 test('entrypoint routes each scope through one required check', () => {
   const blocks = entrypointJobs();
   const routed = ['docs-check', 'matrixone-shared-build', 'matrixone-ci',
-    'matrixone-ut-coverage', 'matrixone-upgrade-ci', 'matrixone-compose-ci',
+    'matrixone-ut-coverage', 'matrixone-ci-shared-sca', 'matrixone-shared-ut',
+    'matrixone-upgrade-ci', 'matrixone-compose-ci',
     'matrixone-standalone-ci', 'matrixone-coverage-merge', 'matrixone-utils-ci', 'python-sdk'];
   const cases = [
     ['docs', false, ['docs-check', 'matrixone-utils-ci']],
     ['ut', false, ['matrixone-ci', 'matrixone-utils-ci']],
     ['bvt', false, ['matrixone-shared-build', 'matrixone-compose-ci', 'matrixone-standalone-ci', 'matrixone-utils-ci']],
     ['sdk', true, ['python-sdk']],
-    ['full', false, routed.filter(job => !['docs-check', 'python-sdk'].includes(job))],
-    ['full', true, routed.filter(job => job !== 'docs-check')],
+    ['full', false, routed.filter(job => !['docs-check', 'python-sdk', 'matrixone-ci-shared-sca', 'matrixone-shared-ut'].includes(job))],
+    ['full', true, routed.filter(job => !['docs-check', 'matrixone-ci-shared-sca', 'matrixone-shared-ut'].includes(job))],
   ];
   for (const [scope, sdkRequired, wanted] of cases) {
     const needs = results();

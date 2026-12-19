@@ -142,12 +142,17 @@ function verifyResults(scope, needs) {
       (['docs', 'ut', 'bvt'].includes(scope) && sdkRequired !== 'false')) {
     throw new Error('Missing or inconsistent SDK requirement');
   }
+  const sharedUT = needs.preflight.outputs.shared_ut === 'true';
+  if (sharedUT && scope !== 'full') {
+    throw new Error('Shared Coverage and Race is only eligible for the full PR scope');
+  }
   const required = {
     docs: ['docs-check'],
     sdk: ['python-sdk'],
     ut: ['matrixone-ci'],
     bvt: ['matrixone-compose-ci', 'matrixone-standalone-ci'],
-    full: ['matrixone-ci', 'matrixone-ut-coverage',
+    full: [...(sharedUT ? ['matrixone-ci-shared-sca', 'matrixone-shared-ut'] :
+      ['matrixone-ci', 'matrixone-ut-coverage']),
       'matrixone-compose-ci', 'matrixone-standalone-ci', 'matrixone-coverage-merge'],
   }[scope];
   if (sdkRequired === 'true' && scope === 'full') required.push('python-sdk');
@@ -165,6 +170,14 @@ function verifyResults(scope, needs) {
   if (required.includes('matrixone-ut-coverage') &&
       needs['matrixone-ut-coverage']?.outputs?.coverage_ready !== 'true') {
     throw new Error('UT coverage was not eligible to execute');
+  }
+  if (sharedUT) {
+    const published = needs['matrixone-shared-ut']?.outputs?.ut_group_runs || '';
+    if (needs['matrixone-shared-ut']?.outputs?.coverage_ready !== 'true' ||
+        !/^\["[1-9][0-9]*","[1-9][0-9]*"\]$/.test(published) ||
+        new Set(JSON.parse(published)).size !== 2) {
+      throw new Error('Shared Coverage workers did not publish two distinct run IDs');
+    }
   }
   return `CI scope ${scope}: all required jobs passed; other suites intentionally omitted.` +
     (scope === 'full' ? '' : scope === 'sdk' ?
