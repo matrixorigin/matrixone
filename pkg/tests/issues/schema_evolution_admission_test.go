@@ -78,7 +78,7 @@ func (f *remoteUnlockFault) complete(err error) {
 	f.events <- remoteUnlockEvent{at: time.Now(), completed: true, err: err}
 }
 
-func (f *remoteUnlockFault) wait(t *testing.T, ctx context.Context, limit time.Duration) error {
+func (f *remoteUnlockFault) wait(t *testing.T, ctx context.Context, limit time.Duration) remoteUnlockEvent {
 	t.Helper()
 	var start remoteUnlockEvent
 	select {
@@ -105,7 +105,7 @@ func (f *remoteUnlockFault) wait(t *testing.T, ctx context.Context, limit time.D
 	}
 	require.False(t, result.at.Before(start.at), "operation returned before remote unlock")
 	require.LessOrEqual(t, result.at.Sub(start.at), limit, "operation waited for an unresponsive lock owner")
-	return result.err
+	return result
 }
 
 func startSchemaEvolutionUnlockTestCluster(t *testing.T, fault *atomic.Pointer[remoteUnlockFault]) embed.Cluster {
@@ -196,12 +196,14 @@ func TestCDCRegistrationRemoteUnlockCancellation(t *testing.T) {
 			defer stopRegister()
 			defer fault.Store(nil)
 			f := newRemoteUnlockFault(stopRegister)
+			var registrationDeadline time.Time
 			go func() {
 				_, err := ts.AddCDCTask(registerCtx, task.TaskMetadata{ID: taskID},
 					&task.Details{Account: "sys", Details: &task.Details_CreateCdc{
 						CreateCdc: &task.CreateCdcDetails{TaskId: taskID, TaskName: taskID},
 					}},
-					func(_ context.Context, tx executor.TxnExecutor) (int, error) {
+					func(registration context.Context, tx executor.TxnExecutor) (int, error) {
+						registrationDeadline, _ = registration.Deadline()
 						result, err := tx.Exec(fmt.Sprintf("insert into mo_catalog.mo_cdc_task (account_id,task_id,task_name,source_uri,sink_uri,tables,state) values (0,'%s','%s','source','sink','db.table','paused')", taskID, taskID), executor.StatementOption{})
 						if err != nil {
 							return 0, err
@@ -215,7 +217,12 @@ func TestCDCRegistrationRemoteUnlockCancellation(t *testing.T) {
 					})
 				f.complete(err)
 			}()
-			require.ErrorContains(t, f.wait(t, ctx, 2*time.Second), "add cdc task status failed")
+			result := f.wait(t, ctx, 2*time.Second)
+			// A late unlock can leave less than two seconds before the
+			// registration times out on its own. Check completion at source.
+			require.True(t, result.at.Before(registrationDeadline), "CDC registration reached its own deadline before returning")
+			require.ErrorIs(t, registerCtx.Err(), context.Canceled)
+			require.ErrorContains(t, result.err, "add cdc task status failed")
 			var covered, registered int
 			require.NoError(t, db.QueryRowContext(ctx, "select "+
 				"(select count(*) from mo_catalog.mo_cdc_task where task_id = ?), "+
@@ -345,7 +352,7 @@ func TestPublicationReturnsDuringRemoteUnlock(t *testing.T) {
 			f.blocked.Store(true)
 			fault.Store(f)
 			require.NoError(t, holder.Commit())
-			err = f.wait(t, ctx, 4*time.Second)
+			err = f.wait(t, ctx, 4*time.Second).err
 			if step.duplicate {
 				require.ErrorContains(t, err, "Duplicate entry")
 			} else {
