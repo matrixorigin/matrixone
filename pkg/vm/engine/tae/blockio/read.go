@@ -1312,6 +1312,14 @@ func blockDataReadWithFilter(
 		return nil
 	}
 
+	lateColumns := columnPositionsComplement(earlyColumns, len(columns))
+	selectedRowsHook := applyFilter.SelectedRows != nil && orderByLimit == nil && !selectedOutput
+	if len(lateColumns) == 0 && orderByLimit == nil && !selectedRowsHook {
+		// Every column is read and nothing else needs the physical rows, so
+		// do not allocate their bitmaps.
+		return nil
+	}
+
 	// Map the filter's kept live rows back to physical block rows: deposit
 	// them into the live rows' positions. The live rows are the storage
 	// selection, the rows the delete mask leaves, or (with neither) the
@@ -1357,9 +1365,7 @@ func blockDataReadWithFilter(
 		selectedRows = &physicalBuf
 	}
 
-	lateColumns := columnPositionsComplement(earlyColumns, len(columns))
 	materializeRows := selectedRows
-	selectedRowsHook := applyFilter.SelectedRows != nil && orderByLimit == nil && !selectedOutput
 	if selectedRowsHook {
 		lateColumns = slices.DeleteFunc(lateColumns, func(pos int) bool { return pos == phyAddrColumnPos })
 	}

@@ -331,6 +331,7 @@ func TestDomainOnlyReaderKeepsPlainReadCapacity(t *testing.T) {
 		{name: "room to spare", capacity: 64 << 20, inReader: 4},
 		{name: "room for the plain read only", capacity: 5 << 20, inReader: 2, plain: 2},
 		{name: "a declined block inherits no gathered rows", capacity: 5 << 20, deleted: map[int][]uint64{1: {7}}, inReader: 2, plain: 1},
+		{name: "every block has deleted rows", capacity: 64 << 20, deleted: map[int][]uint64{0: {0}, 1: {7}, 2: {1, 2}, 3: {8191}}},
 		{name: "plain reads after a domain that keeps half the rows", capacity: 64 << 20, members: 500, inReader: 1, plain: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -343,7 +344,7 @@ func TestDomainOnlyReaderKeepsPlainReadCapacity(t *testing.T) {
 					return int32(key), int32(block*rows + i), bytes.Repeat([]byte{byte('a' + block)}, payload(block, key))
 				})
 			}
-			run := func(plain bool) (out []string, held map[int]int64, reader *storedBlocksReader) {
+			run := func(plain bool) (out []string, held map[int]int64, peak int64, reader *storedBlocksReader) {
 				held = make(map[int]int64)
 				mp, err := mpool.NewMPool("domain_only_capacity", tc.capacity, mpool.NoFixed)
 				require.NoError(t, err)
@@ -365,6 +366,7 @@ func TestDomainOnlyReaderKeepsPlainReadCapacity(t *testing.T) {
 						break
 					}
 					held[reader.next-1] = scan.ctr.scanMP.CurrNB()
+					peak = max(peak, scan.ctr.scanMP.Stats().HighWaterMark.Load())
 					for row := range result.Batch.RowCount() {
 						out = append(out, fmt.Sprint(
 							vector.GetFixedAtNoTypeCheck[int32](result.Batch.Vecs[0], row),
@@ -377,14 +379,21 @@ func TestDomainOnlyReaderKeepsPlainReadCapacity(t *testing.T) {
 					deleted += len(d)
 				}
 				require.EqualValues(t, len(infos)*rows-deleted, scan.OpAnalyzer.GetOpStats().InputRows, "every live row is read once")
-				return out, held, reader
+				return out, held, peak, reader
 			}
-			want, wantHeld, _ := run(true)
-			got, held, reader := run(false)
+			want, wantHeld, wantPeak, _ := run(true)
+			got, held, peak, reader := run(false)
 			require.NotEmpty(t, want)
 			require.Equal(t, want, got)
 			require.Equal(t, tc.inReader, reader.members)
 			require.Equal(t, tc.plain, reader.plain)
+			if tc.inReader == 0 {
+				// Memory held only during a read counts too. A block tested in
+				// the reader may use more while there is room, and is read
+				// plainly when there is not.
+				require.Positive(t, wantPeak)
+				require.LessOrEqual(t, peak, wantPeak)
+			}
 			for block, bytes := range held {
 				if !reader.tested[block] {
 					require.LessOrEqual(t, bytes, wantHeld[block], "block %d was read plainly", block)

@@ -460,3 +460,84 @@ func TestMembershipOnlyDeclineKeepsPlainReadCapacity(t *testing.T) {
 	}
 	require.Zero(t, setup.CurrNB())
 }
+
+// A block with deleted rows is read plainly. With every column already read,
+// the reader must not allocate anything after the deleted rows are removed:
+// the scan gets exactly the plain read's peak and must finish in it.
+func TestMembershipOnlyDeletedRowsKeepPlainReadPeak(t *testing.T) {
+	const rows, size = 8192, 256
+	ctx := context.Background()
+	fs := testutil.NewSharedFS()
+	setup := mpool.MustNewZero()
+	typs := []types.Type{types.T_int32.ToType(), types.T_text.ToType()}
+	seqnums := []uint16{0, 1}
+	input := batch.NewWithTypes(typs, setup)
+	for row := range rows {
+		require.NoError(t, vector.AppendFixed(input.Vecs[0], int32(row), false, setup))
+		require.NoError(t, vector.AppendBytes(input.Vecs[1], []byte(strings.Repeat(string(rune('a'+row%26)), size)), false, setup))
+	}
+	input.SetRowCount(rows)
+	writer := ioutil.ConstructWriter(0, seqnums, -1, false, false, fs)
+	_, err := writer.WriteBatch(input)
+	require.NoError(t, err)
+	_, _, err = writer.Sync(ctx)
+	require.NoError(t, err)
+	stats := writer.GetObjectStats()
+	info := stats.ConstructBlockInfo(0)
+	input.Clean(setup)
+	require.Zero(t, setup.CurrNB())
+
+	source := &blockReadTestDataSource{deleted: []uint64{0, 7, rows - 1}}
+	read := func(plain bool, capacity int64) (keys []int32, texts []string, peak int64) {
+		mp, err := mpool.NewMPool("membership_only_deletes", capacity, mpool.NoFixed)
+		require.NoError(t, err)
+		defer mpool.DeleteMPool(mp)
+		output, cache := batch.NewWithTypes(typs, mp), batch.NewWithVectors(len(typs)+1)
+		request := &engine.ReaderFilterRequest{
+			OutputAllocation: mp,
+			ColumnUses:       []engine.ReaderColumnUse{engine.ReaderColumnOwned, engine.ReaderColumnOwned},
+			Apply: func(*batch.Batch, []int) (engine.ReaderFilterResult, error) {
+				t.Fatal("a scan without filters has nothing to apply")
+				return engine.ReaderFilterResult{}, nil
+			},
+			Select: func(*batch.Batch, []int) (engine.ReaderFilterResult, error) {
+				return engine.ReaderFilterResult{All: true}, nil
+			},
+			Membership: &engine.ReaderMembershipFilter{
+				Columns: []int{0}, PredicateColumns: []int{}, PredicatesTotal: true,
+				Select: func(*batch.Batch, []int) (engine.ReaderFilterResult, error) {
+					t.Fatal("a block with deleted rows is read plainly")
+					return engine.ReaderFilterResult{}, nil
+				},
+			},
+		}
+		if plain {
+			err = BlockDataRead(ctx, &info, source, seqnums, typs, -1, timestamp.Timestamp{}, nil, nil,
+				objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "membership-only", output, cache, mp, fs)
+		} else {
+			var live int
+			live, err = BlockDataReadWithFilter(ctx, &info, source, seqnums, typs, -1, timestamp.Timestamp{}, nil, nil,
+				objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "membership-only", output, cache, mp, fs, []int{0, 1}, request)
+			require.Equal(t, rows-3, live)
+		}
+		require.NoError(t, err, "plain=%v capacity %d", plain, capacity)
+		require.Equal(t, rows-3, output.Vecs[0].Length())
+		for row := range rows - 3 {
+			keys = append(keys, vector.GetFixedAtNoTypeCheck[int32](output.Vecs[0], row))
+			texts = append(texts, output.Vecs[1].GetStringAt(row))
+		}
+		peak = mp.Stats().HighWaterMark.Load()
+		request.FreeMembership(mp)
+		output.Clean(mp)
+		cache.FreeColumns(mp)
+		require.Zero(t, mp.CurrNB())
+		return keys, texts, peak
+	}
+	_, _, peak := read(true, 64<<20)
+	require.Greater(t, peak, int64(1<<20))
+	wantKeys, wantTexts, _ := read(true, peak)
+	keys, texts, got := read(false, peak)
+	require.Equal(t, wantKeys, keys)
+	require.Equal(t, wantTexts, texts)
+	require.Equal(t, peak, got)
+}
