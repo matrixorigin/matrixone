@@ -142,14 +142,16 @@ func (l Lock) tryHold(
 	}
 
 	if l.holders.contains(c.txn.txnID) {
-		if c.opts.ExactRows && l.isShared() && c.opts.Mode == pb.LockMode_Exclusive {
+		// A shared grant satisfies another read, but an UPDATE must wait for
+		// all other readers even when it did not request exact catalog rows.
+		if l.isShared() && c.opts.Mode == pb.LockMode_Exclusive {
 			if l.holders.size() == 1 {
 				if c.w != nil {
 					l.waiters.removeByTxnID(c.txn.txnID)
 				}
 				return true, false, nil
 			}
-			if !l.isLockRow() || c.opts.Policy == pb.WaitPolicy_FastFail {
+			if (c.opts.ExactRows && !l.isLockRow()) || c.opts.Policy == pb.WaitPolicy_FastFail {
 				return false, false, moerr.NewLockConflict(c.ctx)
 			}
 			// A point owner can wait for the other readers without giving up
@@ -157,6 +159,12 @@ func (l Lock) tryHold(
 			if pending := l.waitingPromotion(); pending != nil && !pending.isTxn(c.txn.txnID) {
 				c.txn.deadlockFound = true
 				return false, false, ErrDeadLockDetected
+			}
+			if c.w != nil {
+				// A new reader joined between notification and retry. Drop
+				// the old queue and txn references before blocking again.
+				l.waiters.remove(c.w)
+				c.txn.clearBlocked(c.w, logger)
 			}
 			return false, false, nil
 		}
@@ -260,7 +268,7 @@ func (l Lock) closeTxn(
 	// transaction's commit timestamp even if nobody is waiting yet.
 	if l.holders.size() > 0 {
 		l.waiters.resetCommittedAt(notify.ts)
-		if l.isLockRow() && l.isShared() && l.holders.size() == 1 {
+		if l.isShared() && l.holders.size() == 1 {
 			// A waiting promoter is the last shared holder. An earlier
 			// publisher cannot go first while that holder is still active.
 			if pending := l.waitingPromotion(); pending != nil {

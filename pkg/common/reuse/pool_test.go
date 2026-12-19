@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 var (
@@ -92,6 +93,50 @@ func TestCheckDoubleFree(t *testing.T) {
 				Free(p, nil)
 			})
 		}
+	})
+}
+
+func TestSyncPoolCheckoutAcrossCheckerScopes(t *testing.T) {
+	if checkerScopes.Load() != 0 {
+		t.Skip("requires checking to start disabled")
+	}
+	p := newSyncPoolBased(
+		func() *person { return &person{} },
+		func(p *person) { *p = person{} },
+		DefaultOptions[person]().WithEnableChecker(),
+	).(*syncPoolBased[person, *person])
+	v := p.Alloc()
+	p.Free(v)
+	// sync.Pool may drop an entry under -race. In that case still hand the
+	// same, initially unchecked object to the next checkout.
+	p.pool.New = func() any { return v }
+	RunReuseTests(func() {
+		require.Same(t, v, p.Alloc())
+	})
+	p.Free(v)
+	RunReuseTests(func() {
+		require.Same(t, v, p.Alloc())
+		p.Free(v)
+		require.Panics(t, func() { p.Free(v) })
+	})
+	require.Same(t, v, p.Alloc())
+	p.Free(v)
+
+	// An unchecked checkout dropped without Free must not trigger a false
+	// leak panic when a later RunReuseTests scope runs GC.
+	// Call the checker directly so the test observes cleanup even when
+	// sync.Pool retains an entry or finalizer execution is delayed.
+	c := newChecker[person](true)
+	u := &person{}
+	RunReuseTests(func() {
+		require.True(t, c.got(u, false))
+		c.free(u)
+	})
+	require.False(t, c.got(u, false))
+	RunReuseTests(func() {
+		require.NotPanics(t, func() { c.gc(u) })
+		require.True(t, c.got(u, false))
+		c.free(u)
 	})
 }
 
