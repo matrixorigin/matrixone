@@ -2474,12 +2474,6 @@ variable:
 system_variable:
     AT_AT_ID
     {
-        if l, ok := yylex.(*Lexer); ok && l.scanner != nil {
-            if scope := strings.ToLower(l.scanner.lastSysVarScope); (scope == "persist" || scope == "persist_only") && len(l.scanner.lastSysVarComponents) > 1 {
-                yylex.Error("system variable syntax error")
-                goto ret1
-            }
-        }
         v := strings.ToLower($1)
         var isGlobal bool
         if strings.HasPrefix(v, "global.") {
@@ -16905,10 +16899,6 @@ literal:
 |   VALUE_ARG
     {
         $$ = tree.NewParamExpr(yylex.(*Lexer).GetParamIndex())
-    }
-|   UNDERSCORE_BINARY BIT_LITERAL
-    {
-        $$ = tree.NewNumVal($2, $2, false, tree.P_bit)
     }
 |   UNDERSCORE_BINARY STRING
     {

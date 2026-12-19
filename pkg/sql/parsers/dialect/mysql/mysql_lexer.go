@@ -209,17 +209,8 @@ func Parse(ctx context.Context, sql string, lower int64) ([]tree.Statement, erro
 	return ParseWithSQLMode(ctx, sql, lower, "")
 }
 
-type digestModeKey struct{}
-
-func parseWithSQLModeForDigest(ctx context.Context, sql string, lower int64, sqlMode string) ([]tree.Statement, error) {
-	return ParseWithSQLMode(context.WithValue(ctx, digestModeKey{}, true), sql, lower, sqlMode)
-}
-
 func ParseWithSQLMode(ctx context.Context, sql string, lower int64, sqlMode string) (statements []tree.Statement, err error) {
 	lexer := NewLexerWithSQLMode(dialect.MYSQL, sql, lower, ParseSQLModeFlags(sqlMode))
-	if digestMode, _ := ctx.Value(digestModeKey{}).(bool); digestMode {
-		lexer.scanner.digestMode = true
-	}
 	defer PutScanner(lexer.scanner)
 	if limits, ok := ctx.Value(parseLimitsKey{}).(ParseLimits); ok {
 		if cause := context.Cause(ctx); cause != nil {

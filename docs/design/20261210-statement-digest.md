@@ -1,27 +1,37 @@
-# `STATEMENT_DIGEST_TEXT` Design and Provenance Contract
+# `STATEMENT_DIGEST_TEXT` Design and Compatibility Contract
 
 ## 1. Overview
 
-This document records the design contracts and boundary invariants for **`STATEMENT_DIGEST_TEXT`** normalization, MySQL 8.4 compatibility boundaries, and AST-provenance-based parse-error disclosure (`ER_PARSE_ERROR_IN_DIGEST_FN` 3676 vs `ER_UNDISCLOSED_PARSE_ERROR_IN_DIGEST_FN` 3677).
+`STATEMENT_DIGEST_TEXT(statement)` validates a single SQL statement under the current session `sql_mode`, normalizes MatrixOne's own token stream in MySQL digest style, and enforces `max_digest_length` and MySQL-compatible parse-error disclosure (`3676` vs `3677`).
+
+It reuses MatrixOne's existing `ParseWithSQLMode` and `NewScannerWithSQLMode` without altering how ordinary SQL statements parse or tokenize.
 
 ---
 
-## 2. `STATEMENT_DIGEST_TEXT` Contract
+## 2. Compatibility Contract (Property-Based)
 
-### 2.1 MySQL 8.4 Normalization Rules
+MatrixOne's grammar and keyword set differ from MySQL's (and MySQL's own digest output varies across versions). Accordingly, `STATEMENT_DIGEST_TEXT` defines its contract by the following properties rather than byte-for-byte equality with any specific MySQL version:
 
-Implemented in `pkg/sql/parsers/dialect/mysql/digest.go`:
+1. **Equivalence**: Statements that differ only in literal values (including unary signs on numeric literals), `IN (...)` / `VALUES (...)` list lengths, whitespace, ordinary comments, keyword letter case, trailing single semicolon, or identifier quoting style (e.g., unquoted vs backticked vs `ANSI_QUOTES` double-quoted) produce the **same** digest text.
+2. **Structural Distinction**: Statements that differ in SQL structure (clauses, tables/columns, operators, expression shapes, or `SELECT` projection arity) produce **different** digest text.
+3. **Readable MySQL-Style Normalization**:
+   - Literals normalize to `?` (`TRUE` / `FALSE` and syntactic `NULL` such as `IS [NOT] NULL`, `ON DELETE/UPDATE SET NULL`, and DDL `NULL`/`NOT NULL` column attributes remain keywords).
+   - Identifiers are backtick-quoted; keywords are uppercased; user variables normalize to `@?`; system variables normalize scope prefixes (`@@GLOBAL . \`var\``).
+   - `IN (...)` value lists collapse to `IN (...)`; repeated `VALUES` tuples collapse to `( ? ) , ...` or `( ? , ... ) , ...`.
+   - Ordinary comments are stripped; leading optimizer hints (`/*+ ... */` after `SELECT`/`UPDATE`/`INSERT`/`REPLACE`/`DELETE`) are preserved with normalized contents.
+   - Differences from MySQL's exact text arising from MatrixOne's own keyword table or lexer rules are expected and acceptable.
+4. **`max_digest_length` & `sql_mode`**:
+   - When `max_digest_length == 0`, `STATEMENT_DIGEST_TEXT` returns `NULL`.
+   - When the rendered digest exceeds `max_digest_length`, output is truncated at a token boundary with a trailing `...` indicator.
+   - Validation and tokenization honor the active session `sql_mode` (e.g. `ANSI_QUOTES`, `PIPES_AS_CONCAT`, `NO_BACKSLASH_ESCAPES`).
+5. **Input Validation & Parse-Error Disclosure (`3676` vs `3677`)**:
+   - Empty inputs, multi-statement inputs, syntax errors, and parameter markers (`?`) are rejected.
+   - **3676 (`ER_PARSE_ERROR_IN_DIGEST_FN`)**: Disclosed parse error when the AST argument is a plain string/numeric literal (including parenthesized literals).
+   - **3677 (`ER_UNDISCLOSED_PARSE_ERROR_IN_DIGEST_FN`)**: Undisclosed parse error when the argument originates from a user variable (`@v`), prepared parameter (`?`), column, or non-literal expression (even if constant-folded or materialized as a const vector at execution time).
 
-- Identifiers (including optimizer hint arguments and query-block qualifiers `` `t`@`qb` ``) are backtick-quoted.
-- Unary `+` / `-` before numeric, hexadecimal (`0x...`), and bit (`0b...`) literals are reduced to `?` when preceded by a unary-sign prefix token (including `DEFAULT`, operators, `(`, `,`, etc.), while binary subtraction (`a - 0x10`) is preserved.
-- System variable prefix `@@` has no trailing space before the quoted variable name (`` @@`max_digest_length` ``); unquoted user variables normalize as `@?`.
-- Character-set introducers (e.g. `_utf8mb4 'hi'`) retain the `(_charset) ?` token sequence.
+---
 
-### 2.2 Parse-Error Disclosure Policy (3676 vs 3677)
-
-MySQL 8.4 distinguishes between:
-- **3676 (`ER_PARSE_ERROR_IN_DIGEST_FN`)**: disclosed parse error when the argument is a literal string in the SQL statement.
-- **3677 (`ER_UNDISCLOSED_PARSE_ERROR_IN_DIGEST_FN`)**: undisclosed parse error when the argument comes from a user variable (`@v`), prepared parameter (`?`), column, or expression (even if constant-folded or materialized as a const vector at execution time).
+## 3. Provenance Mechanism for 3676 vs 3677
 
 To prevent constant folding, parameter substitution (`PREPARE`/`EXECUTE`), or synthetic plan rebinding from upgrading a non-literal argument into a disclosed 3676 error:
 
