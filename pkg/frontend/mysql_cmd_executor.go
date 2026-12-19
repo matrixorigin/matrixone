@@ -522,6 +522,11 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 
 	dbName := stmt.DbName
 	if subMeta != nil {
+		if subMeta.QueryDefinition != "" {
+			// There are no source statistics or physical relations in this
+			// namespace. The planner's physical table-status query is empty.
+			return nil
+		}
 		dbName = subMeta.DbName
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(subMeta.AccountId))
 	}
@@ -933,10 +938,11 @@ func estimatePreparedCursorBatchBytes(bat *batch.Batch) (uint64, error) {
 	if bat == nil || bat.RowCount() == 0 {
 		return 0, nil
 	}
+	// The cursor retains values copied out of the current batch, not the
+	// batch's backing storage. Prepared expression vectors can retain spare
+	// capacity from an earlier execution, so Allocated would charge historical
+	// memory that this cursor does not own. Size describes the live payload.
 	dataBytes := bat.Size()
-	if allocated := bat.Allocated(); allocated > dataBytes {
-		dataBytes = allocated
-	}
 	if dataBytes < 0 {
 		return 0, moerr.NewInternalErrorNoCtx("prepared cursor result size overflow")
 	}
@@ -988,6 +994,39 @@ func estimatePreparedCursorMaterializedBytes(bat *batch.Batch) (uint64, error) {
 		}
 		rows := bat.RowCount()
 		switch vec.GetType().Oid {
+		case types.T_json, types.T_char, types.T_varchar, types.T_blob, types.T_text,
+			types.T_binary, types.T_varbinary, types.T_datalink:
+			if vec.IsConst() && rows > 1 {
+				// Size includes one physical copy of a constant payload, while
+				// fillResultSet clones it once per logical row. Charge the extra
+				// copies without charging any unused vector capacity.
+				copies := uint64(rows - 1)
+				payloadBytes := uint64(len(vec.GetBytesAt(0)))
+				if payloadBytes > math.MaxUint64/copies {
+					return 0, moerr.NewInternalErrorNoCtx("prepared cursor result size overflow")
+				}
+				if err := add(copies * payloadBytes); err != nil {
+					return 0, err
+				}
+			} else if vec.IsDict() {
+				// Size includes each dictionary entry once. Only second and later
+				// uses of a code add a retained clone; NULL rows produce no copy.
+				var seen [256]bool
+				codes := vec.DictCodes()
+				for row := 0; row < rows; row++ {
+					code := codes[row]
+					if code == vector.DictNullCode || vec.GetNulls().Contains(uint64(row)) {
+						continue
+					}
+					if seen[code] {
+						if err := add(uint64(len(vec.GetBytesAt(row)))); err != nil {
+							return 0, err
+						}
+					} else {
+						seen[code] = true
+					}
+				}
+			}
 		case types.T_array_uint8:
 			for row := 0; row < rows; row++ {
 				if vec.GetNulls().Contains(uint64(row)) {
@@ -2681,14 +2720,14 @@ func doExplainStmtWithExecutionInput(reqCtx context.Context, ses *Session, stmt 
 	input, intent, eligible := planningInputForStatement(ses, proc, schedulingSQL, sessionSQLModeForScheduling(ses), stmt)
 	if eligible {
 		compiler := ses.GetTxnCompileCtx()
-		exPlan, err = buildPlanWithAuthorization(reqCtx, ses, compiler, stmt.Statement, input)
+		exPlan, err = buildPlanWithAuthorization(reqCtx, ses, compiler, stmt.Statement, input, nil)
 		if err == nil {
 			exPlan, _, err = validateCapturedExecutionBeforeCompile(exPlan, &intent, ses, proc, schedulingSQL, sessionSQLModeForScheduling(ses), stmt, func() (*plan.Plan, error) {
-				return buildPlanWithAuthorization(reqCtx, ses, ses.GetTxnCompileCtx(), stmt.Statement, nil)
+				return buildPlanWithAuthorization(reqCtx, ses, ses.GetTxnCompileCtx(), stmt.Statement, nil, nil)
 			})
 		}
 	} else {
-		exPlan, err = buildPlanWithAuthorization(reqCtx, ses, ses.GetTxnCompileCtx(), stmt.Statement, nil)
+		exPlan, err = buildPlanWithAuthorization(reqCtx, ses, ses.GetTxnCompileCtx(), stmt.Statement, nil, nil)
 	}
 	if err != nil {
 		return err
@@ -2729,6 +2768,9 @@ func writeExplainResult(
 	query := exPlan.GetQuery()
 	if query == nil {
 		return moerr.NewNotSupported(reqCtx, "the sql query plan does not support explain.")
+	}
+	if len(query.GetQueryPublicationReferences()) != 0 {
+		return moerr.NewNotSupported(reqCtx, "EXPLAIN for a query publication")
 	}
 	if err := plan2.CheckDMLRewriteExplain(reqCtx, query); err != nil {
 		return err
@@ -3238,6 +3280,9 @@ func createPrepareStmtInSession(
 		executionSes.GetTxnCompileCtx().SetExecCtx(execCtx)
 	}
 
+	// Capture the PREPARE request's policy before binding. The compiler uses
+	// this same request when installed above, but need not be initialized yet.
+	legacyRadixBinding := planfunction.LegacyPersistedRadixBinding(execCtx.reqCtx)
 	cloneSQL := preparedCloneSQL(saveStmt, executionSes.GetTxnCompileCtx().DefaultDatabase())
 	executionProc := owner.proc
 	if executionSes.IsBackgroundSession() {
@@ -3252,7 +3297,7 @@ func createPrepareStmtInSession(
 		previousStmt := execCtx.stmt
 		execCtx.stmt = stmt
 		defer func() { execCtx.stmt = previousStmt }()
-		preparePlan, err = buildPlanWithAuthorization(execCtx.reqCtx, executionSes, executionSes.GetTxnCompileCtx(), stmt, nil)
+		preparePlan, err = buildPlanWithAuthorization(execCtx.reqCtx, executionSes, executionSes.GetTxnCompileCtx(), stmt, nil, executionOwnerOf(stmt))
 		return err
 	})
 	if err != nil {
@@ -3300,6 +3345,7 @@ func createPrepareStmtInSession(
 			nil,
 			groupConcatFloor,
 			nil,
+			&legacyRadixBinding,
 		)
 		if err != nil {
 			if !moerr.IsMoErrCode(err, moerr.ErrCantCompileForPrepare) {
@@ -3332,6 +3378,7 @@ func createPrepareStmtInSession(
 		divPrecisionIncrementSet: true,
 		remapDb:                  maps.Clone(execCtx.remapDb),
 		defaultDatabase:          executionSes.GetTxnCompileCtx().GetDatabase(),
+		legacyRadixBinding:       legacyRadixBinding,
 		directIndexReadAdmitted:  execCtx.directIndexReadAdmitted,
 		tempTableVersion:         owner.GetTempTableVersion(),
 		ddlVersion:               owner.getDDLVersion(),
@@ -3439,7 +3486,7 @@ func doDeallocate(ses *Session, execCtx *ExecCtx, st *tree.Deallocate) error {
 }
 
 func doDeallocateInSession(owner *Session, executionSes FeSession, execCtx *ExecCtx, st *tree.Deallocate) error {
-	deallocatePlan, err := buildPlanWithAuthorization(execCtx.reqCtx, executionSes, executionSes.GetTxnCompileCtx(), st, nil)
+	deallocatePlan, err := buildPlanWithAuthorization(execCtx.reqCtx, executionSes, executionSes.GetTxnCompileCtx(), st, nil, executionOwnerOf(st))
 	if err != nil {
 		return err
 	}
@@ -4331,7 +4378,10 @@ func buildPlan(
 	ctx plan2.CompilerContext,
 	stmt tree.Statement,
 ) (*plan2.Plan, error) {
-	return buildPlanWithPrepareMode(reqCtx, ses, ctx, stmt, false, nil)
+	// This convenience entry serves the privilege-only CTAS and DATA BRANCH
+	// classification callers: no route through it owns an executable export
+	// statement, so its preliminary plans stay ownership-neutral.
+	return buildPlanWithPrepareMode(reqCtx, ses, ctx, stmt, false, nil, nil)
 }
 
 func buildPlanWithPrepareMode(
@@ -4341,7 +4391,12 @@ func buildPlanWithPrepareMode(
 	stmt tree.Statement,
 	forcePrepare bool,
 	planningInput *plan2.PlanningInput,
+	execOwner *tree.Select,
 ) (*plan2.Plan, error) {
+	if tcc, ok := ctx.(*TxnCompilerContext); ok {
+		// A statement reads each routine it calls once while it is planned.
+		defer tcc.beginRoutineCatalogMemo()()
+	}
 	return buildPlanWithStats(reqCtx, ses, ctx, func() (*plan2.Plan, error) {
 		// LOAD planning may inspect an external source before producing a plan.
 		// Authorize its target table at this common planning boundary so direct
@@ -4371,7 +4426,7 @@ func buildPlanWithPrepareMode(
 		// Handle specific statement types
 		if s, ok := stmt.(*tree.Insert); ok {
 			if _, ok := s.Rows.Select.(*tree.ValuesClause); ok {
-				ret, err = plan2.BuildPlan(ctx, stmt, isPrepareStmt, nil)
+				ret, err = plan2.BuildPlanWithExecutionOwner(ctx, stmt, isPrepareStmt, nil, execOwner)
 				if err != nil {
 					return nil, err
 				}
@@ -4399,7 +4454,7 @@ func buildPlanWithPrepareMode(
 				*tree.ShowTableNumber, *tree.ShowCreateDatabase, *tree.ShowCreateTable, *tree.ShowIndex, *tree.ShowIndexIgnored, *tree.ShowIndexStatus,
 				*tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
 				opt := plan2.NewBaseOptimizer(ctx)
-				optimized, err := opt.Optimize(stmt, isPrepareStmt, planningInput)
+				optimized, err := opt.OptimizeWithExecutionOwner(stmt, isPrepareStmt, planningInput, execOwner)
 				if err != nil {
 					return nil, err
 				}
@@ -4410,7 +4465,7 @@ func buildPlanWithPrepareMode(
 					},
 				}
 			default:
-				ret, err = plan2.BuildPlan(ctx, stmt, isPrepareStmt, planningInput)
+				ret, err = plan2.BuildPlanWithExecutionOwner(ctx, stmt, isPrepareStmt, planningInput, execOwner)
 			}
 		}
 
@@ -4500,12 +4555,12 @@ func buildPlanWithStats(reqCtx context.Context, ses FeSession, ctx plan2.Compile
 // buildPlanWithAuthorization wraps buildPlan with the plan-level permission
 // check. LOAD's pre-plan target check is performed inside buildPlanWithPrepareMode,
 // the common planning boundary shared by this and direct compile paths.
-var buildPlanWithAuthorization = func(reqCtx context.Context, ses FeSession, ctx plan2.CompilerContext, stmt tree.Statement, scope *plan2.PlanningInput) (*plan2.Plan, error) {
+var buildPlanWithAuthorization = func(reqCtx context.Context, ses FeSession, ctx plan2.CompilerContext, stmt tree.Statement, scope *plan2.PlanningInput, execOwner *tree.Select) (*plan2.Plan, error) {
 	planContext := ctx.GetContext()
 	stats := statistic.StatsInfoFromContext(planContext)
 
 	// Step 1: Call buildPlan to construct the execution plan
-	plan, err := buildPlanWithPrepareMode(reqCtx, ses, ctx, stmt, false, scope)
+	plan, err := buildPlanWithPrepareMode(reqCtx, ses, ctx, stmt, false, scope, execOwner)
 	if err != nil {
 		return nil, err
 	}
@@ -4640,6 +4695,8 @@ func checkModify(plan0 *plan.Plan, resolveFn func(string, string, *plan2.Snapsho
 }
 
 func cachedPlanForInput(ses *Session, input *UserInput) *cachedPlan {
+	// A check of an earlier input never stands for this one.
+	ses.routineCheckedPlan = nil
 	if !input.canUsePlanCache() {
 		return nil
 	}
@@ -5347,6 +5404,9 @@ func authenticateUserCanExecuteStatement(reqCtx context.Context, ses *Session, s
 			ses.InvalidatePrivilegeCache()
 		}
 		ses.SetPrivilege(determinePrivilegeSetOfStatement(stmt))
+		if s, ok := stmt.(*tree.CreateTable); ok && s.Param != nil && s.Param.HiveTable != nil && !ses.GetTenantInfo().IsAdminRole() {
+			return stats, moerr.NewInvalidInput(reqCtx, "creating Hive external table aliases requires the account admin role")
+		}
 		if !canCreateMongoDBTableMapping(stmt, ses.GetTenantInfo()) {
 			// The privilege model has no external-connection USAGE object yet.
 			// Fail closed instead of letting any ordinary CREATE TABLE holder use
@@ -6075,6 +6135,11 @@ func executeStmtWithTxn(ses FeSession,
 		err = dispatchStmt(ses, statsArr, execCtx)
 		recordSessionDDL(ses, execCtx, err)
 	}
+	// Compile resolves EXECUTE to its actual statement. Keep the current
+	// database on a failed DROP, including a rejected commit.
+	if drop, ok := execCtx.stmt.(*tree.DropDatabase); err == nil && ok && string(drop.Name) == ses.GetDatabaseName() {
+		ses.SetDatabaseName("")
+	}
 	return
 }
 
@@ -6151,8 +6216,10 @@ func executeStmtWithWorkspace(ses FeSession,
 	//special BEGIN,COMMIT,ROLLBACK
 	beginStmt := false
 	implicitCommitBefore := execCtx.implicitCommitBefore
+	txnUnlockWait := execCtx.txnUnlockWait
 	execCtx.txnOpt.Close()
 	execCtx.txnOpt.implicitCommitBefore = implicitCommitBefore
+	execCtx.txnOpt.txnUnlockWait = txnUnlockWait
 	effectiveStmt := execCtx.effectiveTxnStatement
 	effectiveDefaultDatabase := execCtx.effectiveTxnDefaultDatabase
 	if effectiveStmt == nil {
@@ -6390,13 +6457,14 @@ func executeStmtWithIncrStmt(ses FeSession,
 }
 
 func rebuildStaleCachedStatements(ses FeSession, execCtx *ExecCtx) (err error) {
-	// Evict this stale entry before rebuilding so a successful replan replaces
-	// it instead of paying the validation/rebuild cost forever.
+	// Retire the generation without freeing ASTs borrowed by the active
+	// request. A successful replan replaces it; the next lookup removes it
+	// after an aborted reparse.
 	if cause := context.Cause(execCtx.reqCtx); cause != nil {
 		return cause
 	}
 	if session, ok := ses.(*Session); ok {
-		session.removeCachedPlan(execCtx.input.getHash())
+		session.retireCachedPlan(execCtx.input.getHash())
 	}
 
 	stmts, err := parseSql(execCtx, ses.GetMySQLParser())
@@ -6441,7 +6509,18 @@ func checkCachedStatementPlan(ses FeSession, execCtx *ExecCtx) error {
 	ses.GetTxnCompileCtx().tcw = execCtx.cw
 	//5. check plan within txn
 	if !execCtx.input.isBinaryProtExecute && execCtx.cw.Plan() != nil {
-		flag, err := checkModify(execCtx.cw.Plan(), ses.GetTxnCompileCtx().resolveForCatalogValidation)
+		// GRAPH_TABLE names its graph in the effective default database. A
+		// catalog lookup by the old qualified name alone cannot detect USE.
+		compiler := ses.GetTxnCompileCtx()
+		if accesses := execCtx.cw.Plan().GetQuery().GetGraphAccesses(); len(accesses) > 0 {
+			database := compiler.DefaultDatabase()
+			for _, access := range accesses {
+				if access.GetDatabaseName() != database {
+					return rebuildStaleCachedStatements(ses, execCtx)
+				}
+			}
+		}
+		flag, err := checkModify(execCtx.cw.Plan(), compiler.resolveForCatalogValidation)
 		if err != nil {
 			return err
 		}
@@ -6451,9 +6530,11 @@ func checkCachedStatementPlan(ses FeSession, execCtx *ExecCtx) error {
 				return err
 			}
 		}
-		routineChanged, err := validateRoutinePlanDependencies(execCtx.reqCtx, ses, execCtx.cw.Plan())
-		if err != nil {
-			return err
+		var routineChanged bool
+		if !takeRoutineCheckedPlan(ses, execCtx.cw.Plan()) {
+			if routineChanged, err = validateRoutinePlanDependencies(execCtx.reqCtx, ses, execCtx.cw.Plan()); err != nil {
+				return err
+			}
 		}
 		if cause := context.Cause(execCtx.reqCtx); cause != nil {
 			return cause
@@ -6487,6 +6568,42 @@ func dispatchStmt(ses FeSession,
 	}
 }
 
+func statementExportParam(stmt tree.Statement) *tree.ExportParam {
+	switch st := stmt.(type) {
+	case *tree.Select:
+		return st.Ep
+	case *tree.ExplainAnalyze:
+		if selectStmt, ok := st.Statement.(*tree.Select); ok {
+			return selectStmt.Ep
+		}
+	}
+	return nil
+}
+
+// initStatementExport admits and initializes the statement-scoped export owner.
+// The caller defers the returned cleanup for the rest of statement execution.
+func initStatementExport(ses *Session, execCtx *ExecCtx) (cleanup func(), err error) {
+	ep := statementExportParam(execCtx.stmt)
+	if ep == nil {
+		return nil, nil
+	}
+	if getPu(ses.GetService()).SV.DisableSelectInto {
+		return nil, moerr.NewSyntaxError(execCtx.reqCtx, "Unsupport select statement")
+	}
+	ses.InitExportConfig(ep)
+	initialized := false
+	defer func() {
+		if !initialized {
+			ses.ClearExportParam()
+		}
+	}()
+	if err = doCheckFilePath(execCtx.reqCtx, ses, ep); err != nil {
+		return nil, err
+	}
+	initialized = true
+	return ses.ClearExportParam, nil
+}
+
 func executeStmt(ses *Session,
 	execCtx *ExecCtx,
 ) (err error) {
@@ -6511,22 +6628,15 @@ func executeStmt(ses *Session,
 		//in the computation engine
 	}
 
+	clearExport, err := initStatementExport(ses, execCtx)
+	if err != nil {
+		return err
+	}
+	if clearExport != nil {
+		defer clearExport()
+	}
+
 	switch st := execCtx.stmt.(type) {
-	case *tree.Select:
-		if st.Ep != nil {
-			if getPu(ses.GetService()).SV.DisableSelectInto {
-				err = moerr.NewSyntaxError(execCtx.reqCtx, "Unsupport select statement")
-				return
-			}
-			ses.InitExportConfig(st.Ep)
-			defer func() {
-				ses.ClearExportParam()
-			}()
-			err = doCheckFilePath(execCtx.reqCtx, ses, st.Ep)
-			if err != nil {
-				return
-			}
-		}
 	case *tree.CreateDatabase:
 		err = inputNameIsInvalid(execCtx.reqCtx, string(st.Name))
 		if err != nil {
@@ -6543,10 +6653,6 @@ func executeStmt(ses *Session,
 			return
 		}
 		ses.InvalidatePrivilegeCache()
-		// if the droped database is the same as the one in use, database must be reseted to empty.
-		if string(st.Name) == ses.GetDatabaseName() {
-			ses.SetDatabaseName("")
-		}
 	case *tree.ExplainAnalyze:
 		if err = executableExplainLocalLoadReject(execCtx.reqCtx, st); err != nil {
 			return
@@ -6612,6 +6718,17 @@ func executeStmt(ses *Session,
 	// cw.Compile may rewrite the stmt in the EXECUTE statement, we fetch the latest version
 	//need to check again.
 	execCtx.stmt = execCtx.cw.GetAst()
+	if ses.GetExportConfig() == nil {
+		// A prepared EXECUTE exposes its wrapped statement only after Compile.
+		// Admit and initialize its export owner before any pipeline can run.
+		clearExport, err = initStatementExport(ses, execCtx)
+		if err != nil {
+			return err
+		}
+		if clearExport != nil {
+			defer clearExport()
+		}
+	}
 	switch execCtx.stmt.StmtKind().ExecLocation() {
 	case tree.EXEC_IN_FRONTEND:
 		_, err = execInFrontend(ses, execCtx)
@@ -7592,6 +7709,13 @@ func checkNodeCanCache(p *plan2.Plan) bool {
 	if q, ok := p.Plan.(*plan2.Plan_Query); ok {
 		if q.Query.GetHasForeignKeyAction() || !planReuse(false, p, ordinaryPlanGeneration).reusable {
 			return false
+		}
+		for _, dep := range q.Query.GetCatalogDependencies() {
+			// These bind-time mappings may change independently of the
+			// table version, including when view expansion removes the scan.
+			if dep.GetSubscriptionName() != "" || dep.GetSnapshot().GetExtraInfo().GetName() != "" {
+				return false
+			}
 		}
 		for _, node := range q.Query.Nodes {
 			if node.NotCacheable {

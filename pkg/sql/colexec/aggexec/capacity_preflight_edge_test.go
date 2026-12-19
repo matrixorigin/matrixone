@@ -623,7 +623,7 @@ func TestConcreteAggregatePreflightsRejectOversizedWorkUnits(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mp := mpool.MustNewZero()
 			registry, account, allocation := newTestAggregateAllocation(t)
-			var extra any
+			var extra []byte
 			if tc.id == AggIdOfPercentileCont || tc.id == AggIdOfPercentileDisc ||
 				tc.id == AggIdOfApproxPercentile {
 				extra = []byte("0.5")
@@ -637,13 +637,13 @@ func TestConcreteAggregatePreflightsRejectOversizedWorkUnits(t *testing.T) {
 			require.NoError(t, exec.GroupGrow(1))
 			invalidVectors := make([]*vector.Vector, len(tc.params))
 			fillErr := preflight.PreflightBatchFill(-1, []uint64{1}, invalidVectors)
-			if tc.name == "bit-fixed" || tc.name == "count-column" {
+			if tc.name == "bit-fixed" || tc.name == "count-column" || tc.name == "min-fixed" {
 				require.NoError(t, fillErr)
 			} else {
 				require.Error(t, fillErr)
 			}
 			mergeErr := preflight.PreflightBatchMerge(exec, -1, []uint64{1})
-			if tc.name == "bit-fixed" || tc.name == "count-column" {
+			if tc.name == "bit-fixed" || tc.name == "count-column" || tc.name == "min-fixed" {
 				require.NoError(t, mergeErr)
 			} else {
 				require.Error(t, mergeErr)
@@ -652,15 +652,13 @@ func TestConcreteAggregatePreflightsRejectOversizedWorkUnits(t *testing.T) {
 			invalidGroup := uint64(AggBatchSize + 1)
 			invalidTargetFill := preflight.PreflightBatchFill(0, []uint64{invalidGroup}, vectors)
 			invalidTargetMerge := preflight.PreflightBatchMerge(exec, 0, []uint64{invalidGroup})
-			if tc.name == "bit-fixed" || tc.name == "count-column" {
+			if tc.name == "bit-fixed" || tc.name == "count-column" || tc.name == "min-fixed" {
 				require.NoError(t, invalidTargetFill)
 			} else {
 				require.Error(t, invalidTargetFill)
 			}
 			if tc.name == "bit-fixed" || tc.name == "count-column" ||
-				tc.name == "min-fixed" || tc.name == "max-by" ||
-				tc.name == "bitmap-construct" || tc.name == "bitmap-or" ||
-				tc.name == "approx-percentile" {
+				tc.name == "min-fixed" {
 				require.NoError(t, invalidTargetMerge)
 			} else {
 				require.Error(t, invalidTargetMerge)
@@ -691,7 +689,7 @@ func TestConcreteAggregatePreflightWinnerAndMergePaths(t *testing.T) {
 		name     string
 		id       int64
 		distinct bool
-		extra    any
+		extra    []byte
 		params   []types.Type
 		build    func(*testing.T, *mpool.MPool) []*vector.Vector
 	}{
@@ -991,12 +989,9 @@ func TestAccountedOrderedGroupConcatPreflightAndResult(t *testing.T) {
 				retType:   types.T_text.ToType(),
 				emptyNull: true,
 			}
-			exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+			exec := newGroupConcatExec(mp, info, ",")
 			require.NoError(t, exec.SetAllocationAccount(allocation))
-			require.NoError(t, exec.SetExtraInformation(
-				testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc | groupConcatOrderNullsLast}, "|"),
-				0,
-			))
+			require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc | groupConcatOrderNullsLast}, "|")))
 			SyncAggregatorsToChunkSize([]AggFuncExec{exec}, AggBatchSize)
 			require.NoError(t, exec.GroupGrow(2))
 

@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"go.uber.org/zap"
 )
 
@@ -132,44 +133,31 @@ func (t *CDCDao) CreateTask(
 	}
 	ts = t.ts
 
-	creatTaskJob := func(
-		ctx context.Context,
-		tx taskservice.SqlExecutor,
-	) (ret int, err error) {
-		// The protocol version can advance before this catalog upgrade commits.
-		// Check the exact columns in the task-creation transaction.
-		columns, queryErr := tx.QueryContext(ctx,
-			"SELECT pending_source_table_id, target_identity FROM mo_catalog.mo_cdc_watermark LIMIT 0")
-		if queryErr != nil {
-			return 0, moerr.NewNotSupportedf(ctx,
-				"CDC target identity catalog columns are not available: %v", queryErr)
-		}
-		defer columns.Close()
-		for columns.Next() {
-			return 0, moerr.NewInternalError(ctx, "CDC target identity catalog probe unexpectedly returned a row")
-		}
-		if err = columns.Err(); err != nil {
+	_, err = ts.AddCDCTask(ctx, opts.BuildTaskMetadata(), details, func(ctx context.Context, tx executor.TxnExecutor) (int, error) {
+		if err := cdc.ValidateTaskCreationCatalog(ctx, tx); err != nil {
 			return 0, err
 		}
-		if err = columns.Close(); err != nil {
+		if err := cdc.ValidateTaskSourceEligibility(
+			ctx, tx, opts.UserInfo.AccountId, opts.PitrTables, opts.ExcludePattern, opts.ExtraOpts,
+		); err != nil {
+			if retention, ok := err.(*cdc.InsufficientPITRRetentionError); ok {
+				return 0, moerr.NewInternalErrorf(ctx,
+					"no valid PITR configuration found for pattern: %s, minimum required length: %d hours",
+					opts.sourcePatterns.Pts[retention.PatternIndex].OriginString, retention.MinHours)
+			}
 			return 0, err
 		}
-		var (
-			insertSql    string
-			rowsAffected int64
-		)
-		if insertSql, err = opts.ToInsertTaskSQL(ctx, tx, t.ses.GetService()); err != nil {
-			return
+		insert, err := opts.ToInsertTaskSQL(ctx, tx, t.ses.GetService())
+		if err != nil {
+			return 0, err
 		}
-		if rowsAffected, err = ExecuteAndGetRowsAffected(ctx, tx, insertSql); err != nil {
-			return
+		result, err := tx.Exec(insert, executor.StatementOption{})
+		if err != nil {
+			return 0, err
 		}
-		return int(rowsAffected), nil
-	}
-
-	_, err = ts.AddCDCTask(
-		ctx, opts.BuildTaskMetadata(), details, creatTaskJob,
-	)
+		defer result.Close()
+		return int(result.AffectedRows), nil
+	})
 	return
 }
 

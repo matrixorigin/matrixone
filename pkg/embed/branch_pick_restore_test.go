@@ -352,6 +352,22 @@ func testBoundedPickRestoreWithMixedCatalogHistory(t *testing.T, faultPoint, mod
 	})
 }
 
+// Two IDs must be read successfully before the final, partial batch fails.
+// Scope both fault points to RESTORE so PICK uses the ordinary catalog path.
+func restoreWithHistoryGap(t *testing.T, exec func(string), statement, point string, id int64, at string) {
+	t.Helper()
+	ctx := t.Context()
+	if fault.Enable() {
+		defer fault.Disable()
+	}
+	const batch = "restore-history-batch-size"
+	require.NoError(t, fault.AddFaultPoint(ctx, batch, ":::", "echo", 2, "", false))
+	defer fault.RemoveFaultPoint(ctx, batch)
+	require.NoError(t, fault.AddFaultPoint(ctx, point, ":::", "echo", id, at, false))
+	defer fault.RemoveFaultPoint(ctx, point)
+	exec(statement)
+}
+
 func TestBoundedPickRestoreOriginBatchGap(t *testing.T) {
 	RunSingleCNBaseClusterTests(t, func(c Cluster) {
 		cn, err := c.GetCNService(0)
@@ -377,24 +393,15 @@ func TestBoundedPickRestoreOriginBatchGap(t *testing.T) {
 		exec("restore database pick_batch_gap {snapshot=pick_batch_first}")
 		firstID := logicalID("src")
 		require.NotEqual(t, root, firstID)
-		for i := 0; i < 255; i++ {
-			exec(fmt.Sprintf("create table pick_batch_gap.pad_%03d(k int primary key)", i))
-		}
+		exec("create table pick_batch_gap.middle(k int primary key)")
 		exec("create table pick_batch_gap.missing(k int primary key,v int)")
 		lastID := logicalID("missing")
-		require.Equal(t, [][]string{{"257", fmt.Sprint(firstID), fmt.Sprint(lastID)}}, query(
+		require.Equal(t, [][]string{{"3", fmt.Sprint(firstID), fmt.Sprint(lastID)}}, query(
 			"select count(*),min(coalesce(nullif(rel_logical_id,0),rel_id)),max(coalesce(nullif(rel_logical_id,0),rel_id)) from mo_catalog.mo_tables where account_id=0 and reldatabase='pick_batch_gap'", 3))
 		exec("create snapshot pick_batch_second for database pick_batch_gap")
 		exec("drop database pick_batch_gap")
-		func() {
-			if fault.Enable() {
-				defer fault.Disable()
-			}
-			const point = "restore-origin-history-gap"
-			require.NoError(t, fault.AddFaultPoint(ctx, point, ":::", "echo", int64(lastID), "", false))
-			defer fault.RemoveFaultPoint(ctx, point)
-			exec("restore database pick_batch_gap {snapshot=pick_batch_second}")
-		}()
+		restoreWithHistoryGap(t, exec, "restore database pick_batch_gap {snapshot=pick_batch_second}",
+			"restore-origin-history-gap", int64(lastID), "")
 		require.Equal(t, [][]string{{"missing", "0"}, {"src", fmt.Sprint(root)}}, query(
 			"select t.relname,o.root_logical_id from mo_catalog.mo_tables t join mo_catalog."+catalog.MO_BRANCH_ORIGIN+
 				" o on o.logical_id=coalesce(nullif(t.rel_logical_id,0),t.rel_id) where t.account_id=0 and t.reldatabase='pick_batch_gap' and t.relname in ('missing','src') order by t.relname", 2))
@@ -424,22 +431,22 @@ func TestBoundedPickRestoreParentBatchGap(t *testing.T) {
 		exec, query := branchClearSQL(t, db)
 
 		exec("create database pick_parent_roots")
-		exec("create database pick_parent_restore")
-		var firstID, lateID int64
-		for i := 0; i <= 256; i++ {
-			root, child := fmt.Sprintf("root_%03d", i), fmt.Sprintf("src_%03d", i)
-			exec("create table pick_parent_roots." + root + "(k int primary key,v int)")
-			if i == 0 || i == 256 {
-				exec("insert into pick_parent_roots." + root + " values(2,20)")
-				id := &firstID
-				if i == 256 {
-					id = &lateID
-				}
-				require.NoError(t, db.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where account_id=0 and reldatabase='pick_parent_roots' and relname=?", root).Scan(id))
-			}
-			exec("data branch create table pick_parent_restore." + child + " from pick_parent_roots." + root)
+		createRoot := func(name string) int64 {
+			t.Helper()
+			exec("create table pick_parent_roots." + name + "(k int primary key,v int)")
+			exec("insert into pick_parent_roots." + name + " values(2,20)")
+			var id int64
+			require.NoError(t, db.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where account_id=0 and reldatabase='pick_parent_roots' and relname=?", name).Scan(&id))
+			return id
 		}
-		require.Equal(t, [][]string{{"257", fmt.Sprint(firstID), fmt.Sprint(lateID)}}, query(
+		firstID := createRoot("root_first")
+		exec("create database pick_parent_pad")
+		exec("create table pick_parent_pad.middle(k int primary key)")
+		exec("data branch create database pick_parent_restore from pick_parent_pad")
+		exec("data branch create table pick_parent_restore.src_first from pick_parent_roots.root_first")
+		lateID := createRoot("root_last")
+		exec("data branch create table pick_parent_restore.src_last from pick_parent_roots.root_last")
+		require.Equal(t, [][]string{{"3", fmt.Sprint(firstID), fmt.Sprint(lateID)}}, query(
 			"select count(distinct b.p_table_id),min(b.p_table_id),max(b.p_table_id) from mo_catalog.mo_tables t join mo_catalog.mo_branch_metadata b on t.rel_id=b.table_id where t.account_id=0 and t.reldatabase='pick_parent_restore'", 3))
 
 		exec("create snapshot pick_parent_state for database pick_parent_restore")
@@ -449,28 +456,22 @@ func TestBoundedPickRestoreParentBatchGap(t *testing.T) {
 		require.NoError(t, db.QueryRowContext(ctx, "select ts from mo_catalog.mo_snapshots where sname='pick_parent_state'").Scan(&snapshotTS))
 		inject := func(at string) {
 			t.Helper()
-			if fault.Enable() {
-				defer fault.Disable()
-			}
-			const point = "restore-fork-parent-history-gap"
-			require.NoError(t, fault.AddFaultPoint(ctx, point, ":::", "echo", lateID, at, false))
-			defer fault.RemoveFaultPoint(ctx, point)
-			exec(restore)
+			restoreWithHistoryGap(t, exec, restore, "restore-fork-parent-history-gap", lateID, at)
 		}
 		origins := "select t.relname,o.root_logical_id from mo_catalog.mo_tables t join mo_catalog." + catalog.MO_BRANCH_ORIGIN +
-			" o on o.logical_id=coalesce(nullif(t.rel_logical_id,0),t.rel_id) where t.account_id=0 and t.reldatabase='pick_parent_restore' and t.relname in ('src_000','src_256') order by t.relname"
+			" o on o.logical_id=coalesce(nullif(t.rel_logical_id,0),t.rel_id) where t.account_id=0 and t.reldatabase='pick_parent_restore' and t.relname in ('src_first','src_last') order by t.relname"
 		// A gap at the restore snapshot leaves the late parent readable at
 		// the fork timestamp. A gap at every timestamp leaves it unknown.
 		inject(types.BuildTS(snapshotTS, 0).ToString())
-		require.Equal(t, [][]string{{"src_000", fmt.Sprint(firstID)}, {"src_256", fmt.Sprint(lateID)}}, query(origins, 2))
+		require.Equal(t, [][]string{{"src_first", fmt.Sprint(firstID)}, {"src_last", fmt.Sprint(lateID)}}, query(origins, 2))
 		exec("drop database pick_parent_restore")
 		inject("")
-		require.Equal(t, [][]string{{"src_000", fmt.Sprint(firstID)}, {"src_256", "0"}}, query(origins, 2))
+		require.Equal(t, [][]string{{"src_first", fmt.Sprint(firstID)}, {"src_last", "0"}}, query(origins, 2))
 
 		exec("create table pick_parent_restore.dst(k int primary key,v int)")
 		exec("insert into pick_parent_restore.dst values(9,90)")
 		exec("create snapshot pick_parent_lo for account sys")
-		for _, src := range []string{"src_000", "src_256"} {
+		for _, src := range []string{"src_first", "src_last"} {
 			exec("update pick_parent_restore." + src + " set v=52 where k=2")
 			exec("insert into pick_parent_restore." + src + " values(3,80)")
 		}
@@ -478,10 +479,10 @@ func TestBoundedPickRestoreParentBatchGap(t *testing.T) {
 		const window = " into pick_parent_restore.dst between snapshot pick_parent_lo and pick_parent_hi when conflict "
 		const dstRows = "select k,v from pick_parent_restore.dst order by k"
 		for _, mode := range []string{"fail", "skip"} {
-			exec("data branch pick pick_parent_restore.src_256" + window + mode)
+			exec("data branch pick pick_parent_restore.src_last" + window + mode)
 			require.Equal(t, [][]string{{"2", "52"}, {"3", "80"}, {"9", "90"}}, query(dstRows, 2))
 			exec("delete from pick_parent_restore.dst where k in (2,3)")
-			exec("data branch pick pick_parent_restore.src_000" + window + mode)
+			exec("data branch pick pick_parent_restore.src_first" + window + mode)
 			require.Equal(t, [][]string{{"2", "52"}, {"3", "80"}, {"9", "90"}}, query(dstRows, 2))
 			exec("delete from pick_parent_restore.dst where k in (2,3)")
 		}
@@ -490,6 +491,7 @@ func TestBoundedPickRestoreParentBatchGap(t *testing.T) {
 		exec("drop snapshot pick_parent_state")
 		exec("drop database pick_parent_restore")
 		exec("drop database pick_parent_roots")
+		exec("drop database pick_parent_pad")
 	})
 }
 

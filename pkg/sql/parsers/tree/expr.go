@@ -21,6 +21,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 )
 
 // AST for the expression
@@ -1077,6 +1078,7 @@ func (node *FuncExpr) Format(ctx *FmtCtx) {
 		formatFuncExprs(ctx, node)
 
 		if node.OrderBy != nil && !node.WithinGroup {
+			ctx.WriteByte(' ')
 			node.OrderBy.Format(ctx)
 		}
 	}
@@ -1484,10 +1486,36 @@ type CastExpr struct {
 }
 
 func (node *CastExpr) Format(ctx *FmtCtx) {
-	ctx.WriteString("cast(")
-	node.Expr.Format(ctx)
-	ctx.WriteString(" as ")
 	typ := node.Type.(*T).InternalType
+	ctx.WriteString("cast(")
+	emptyRadix := ""
+	if typ.Oid == uint32(defines.MYSQL_TYPE_DECIMAL) {
+		// Bare 0x/0b is an identifier when reparsed, not the scanner's
+		// empty quoted literal. Preserve the DECIMAL cast's operand through
+		// catalog SQL, including transparent parentheses. Other cast
+		// targets retain their existing formatting and result headings.
+		operand := node.Expr
+		for {
+			wrapper, ok := operand.(*ParenExpr)
+			if !ok {
+				break
+			}
+			operand = wrapper.Expr
+		}
+		if num, ok := operand.(*NumVal); ok {
+			if num.ValType == P_hexnum && num.origString == "0x" {
+				emptyRadix = "X''"
+			} else if num.ValType == P_bit && num.origString == "0b" {
+				emptyRadix = "B''"
+			}
+		}
+	}
+	if emptyRadix != "" {
+		ctx.WriteString(emptyRadix)
+	} else {
+		node.Expr.Format(ctx)
+	}
+	ctx.WriteString(" as ")
 	if !typ.CastCharsetSpecified {
 		typ.Format(ctx)
 	} else {
@@ -2471,4 +2499,81 @@ func CollectOuterSubqueries(expr Expr, subqueries *[]*Subquery) {
 			CollectOuterSubqueries(item, subqueries)
 		}
 	}
+}
+
+// ValueOf is f(x).k or f(x).name: one value of a function that returns
+// several; or f(x).*, all of them. Exactly one of Index (1-based), Name and
+// All is set.
+type ValueOf struct {
+	exprImpl
+	Call  *FuncExpr
+	Index int64
+	Name  Identifier
+	All   bool
+}
+
+func NewValueOfIndex(call *FuncExpr, index int64) *ValueOf {
+	return &ValueOf{Call: call, Index: index}
+}
+
+func NewValueOfName(call *FuncExpr, name Identifier) *ValueOf {
+	return &ValueOf{Call: call, Name: name}
+}
+
+func NewValueOfAll(call *FuncExpr) *ValueOf {
+	return &ValueOf{Call: call, All: true}
+}
+
+func (node *ValueOf) Format(ctx *FmtCtx) {
+	node.Call.Format(ctx)
+	ctx.WriteByte('.')
+	if node.All {
+		ctx.WriteByte('*')
+		return
+	}
+	if node.Name != "" {
+		// A name that is not a plain identifier is quoted, so that `1`
+		// stays a name and never reads as position 1: in the text a view
+		// stores and in the keys GROUP BY matches expressions by.
+		if ctx.quoteIdentifier || !isPlainValueName(string(node.Name)) {
+			ctx.WriteByte('`')
+			ctx.WriteString(strings.ReplaceAll(string(node.Name), "`", "``"))
+			ctx.WriteByte('`')
+			return
+		}
+		ctx.WriteString(string(node.Name))
+		return
+	}
+	ctx.WriteString(strconv.FormatInt(node.Index, 10))
+}
+
+// isPlainValueName reports whether name reads back as the same name after
+// f(x).: a letter, '_' or '$', then letters, digits, '_' or '$'.
+func isPlainValueName(name string) bool {
+	for i, c := range name {
+		switch {
+		case c == '_' || c == '$' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+		case c >= '0' && c <= '9' && i > 0:
+		default:
+			return false
+		}
+	}
+	return name != ""
+}
+
+// Accept implements NodeChecker interface
+func (node *ValueOf) Accept(v Visitor) (Expr, bool) {
+	newNode, skipChildren := v.Enter(node)
+	if skipChildren {
+		return v.Exit(newNode)
+	}
+	node = newNode.(*ValueOf)
+	call, ok := node.Call.Accept(v)
+	if !ok {
+		return node, false
+	}
+	if fn, isCall := call.(*FuncExpr); isCall {
+		node.Call = fn
+	}
+	return v.Exit(node)
 }

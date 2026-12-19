@@ -21,7 +21,7 @@ GO_UT_ANALYSIS_VERSION="v0.0.0-20250711025253-f31acb12d3b1"
 # Direct script calls, archives, and stale artifacts keep the build fallback.
 function prepare_ut_native() {
     local accelerator optimization simsimd extra platform
-    local goos goarch hostos hostarch library
+    local goos goarch hostos hostarch
     local expected_accelerator=cpu expected_simsimd=0
     [[ "${MO_CL_CUDA:-0}" == 1 ]] && expected_accelerator=gpu
     [[ "${MO_CL_SIMSIMD:-0}" == 1 ]] && expected_simsimd=1
@@ -31,13 +31,9 @@ function prepare_ut_native() {
           "${simsimd}" == "${expected_simsimd}" ]]; then
         if platform=$(go env GOOS GOARCH GOHOSTOS GOHOSTARCH); then
             read -r goos goarch hostos hostarch <<< "$(printf '%s' "${platform}" | tr '\n' ' ')"
-            library=""
-            case "${goos}" in
-                darwin) library=libmo.dylib ;;
-                linux) library=libmo.so ;;
-            esac
-            if [[ -n "${library}" && "${goos}" == "${hostos}" && "${goarch}" == "${hostarch}" ]] &&
-                ./cgo/mo-native-provenance verify "$PWD" "$PWD/cgo/${library}" \
+            if [[ ( "${goos}" == darwin || "${goos}" == linux ) &&
+                  "${goos}" == "${hostos}" && "${goarch}" == "${hostarch}" ]] &&
+                ./cgo/mo-native-provenance verify "$PWD" \
                     "${goos}" "${goarch}" "${accelerator}" "${optimization}" "${simsimd}"; then
                 printf '%s\n' '[ut_native] verified Makefile-prepared artifacts; reuse native preparation'
                 return 0
@@ -120,16 +116,20 @@ function install_go_ut_analysis() {
 # Partition roots from the exact race binary. Keep each root indivisible so
 # subtests, fuzz seeds and internal stress loops retain their ordinary selection.
 # Callers own shard_patterns, shard_counts and test_count in their local scope;
-# cost-lpt also returns profiled_count.
+# cost-lpt also returns profiled_count, and shard_costs/shard_unknown (profiled
+# milliseconds and unprofiled roots per shard) for cross-package ordering.
 # Bash dynamic scoping keeps this compatible with Bash 3.2.
 function partition_race_test_inventory() {
     local inventory=$1 groups=$2 layout=$3 package=${4:-} profile=${5:-}
     local name escaped meta index=0 group width duplicates priority hint alternatives
-    local cost
+    local cost first limit
+    local -a starts=() limits=()
     local -a names=() ranked_names=() costs=() ranked_costs=() group_costs=() group_unknown=()
 
     shard_patterns=()
     shard_counts=()
+    shard_costs=()
+    shard_unknown=()
     test_count=0
     if ! [[ "${groups}" =~ ^[1-9][0-9]*$ ]] || (( groups > 64 )) ||
         [[ "${layout}" != roundrobin && "${layout}" != contiguous && "${layout}" != cost-roundrobin && "${layout}" != cost-lpt ]] ||
@@ -181,27 +181,64 @@ function partition_race_test_inventory() {
         local ranked_rows
         ranked_rows=$(
             set -o pipefail
-            printf '%s\n' "${names[@]}" | LC_ALL=C awk -F '\t' -v package="${package}" '
+            printf '%s\n' "${names[@]}" | LC_ALL=C awk -F '\t' -v package="${package}" -v groups="${groups}" '
                 FILENAME == "-" { roots[++count] = $0; wanted[$0] = 1; next }
                 $1 == package && ($2 in wanted) {
-                    if (NF != 3 || $3 !~ /^[1-9][0-9]*$/ || length($3) > 10 || ($2 in recorded)) {
+                    if ((NF != 3 && !(NF == 4 && $4 ~ /^(single-cn|dual-cn)$/)) ||
+                        $3 !~ /^[1-9][0-9]*$/ || length($3) > 10 || ($2 in recorded)) {
                         failed = 1
                         exit 2
                     }
                     recorded[$2] = $3
+                    fixture[$2] = $4
+                    weight[$4] += $3
+                    size[$4]++
+                    total += $3
                 }
                 END {
                     if (failed) exit 2
+                    # A topology change retires a cluster. Start with one batch
+                    # per pool, then split the heaviest average batch. Rounding
+                    # the three shares independently can lose isolation for
+                    # every batch when the profile changes by just one root.
+                    single = dual = other = 1
+                    usePools = groups >= 3 && weight["single-cn"] && weight["dual-cn"] && weight[""]
+                    for (n = 3; usePools && n < groups; n++) {
+                        singleCost = single < size["single-cn"] ? weight["single-cn"] / single : 0
+                        dualCost = dual < size["dual-cn"] ? weight["dual-cn"] / dual : 0
+                        privateCost = other < size[""] ? weight[""] / other : 0
+                        if (!(singleCost || dualCost || privateCost)) usePools = 0
+                        else if (singleCost >= dualCost && singleCost >= privateCost) single++
+                        else if (dualCost >= privateCost) dual++
+                        else other++
+                    }
+                    # Preserve the worst-case load of nearest rounding: a pool
+                    # just below 1.5 ideal batches used to receive one batch.
+                    # Fall back to ordinary LPT for more extreme skew.
+                    maxAverage = 1.5 * total / groups
+                    usePools = usePools && weight["single-cn"] <= single * maxAverage &&
+                               weight["dual-cn"] <= dual * maxAverage && weight[""] <= other * maxAverage
                     for (i = 1; i <= count; i++) {
                         name = roots[i]
-                        printf "%s\t%d\t%s\n", (name in recorded) ? recorded[name] : "0", i-1, name
+                        first = 0
+                        limit = groups
+                        if (usePools && (name in recorded)) {
+                            if (fixture[name] == "single-cn") limit = single
+                            else if (fixture[name] == "dual-cn") {
+                                first = single
+                                limit = single + dual
+                            } else first = single + dual
+                        }
+                        printf "%s\t%d\t%s\t%d\t%d\n", (name in recorded) ? recorded[name] : "0", i-1, name, first, limit
                     }
                 }
             ' - "${profile}" | LC_ALL=C sort -t $'\t' -k1,1nr -k2,2n
         ) || return 2
         ranked_names=()
         ranked_costs=()
-        while IFS=$'\t' read -r cost index name; do
+        while IFS=$'\t' read -r cost index name first limit; do
+            starts+=("${first}")
+            limits+=("${limit}")
             ranked_names+=("${name}")
             ranked_costs+=("${cost}")
             if [[ "${cost}" != 0 ]]; then profiled_count=$((profiled_count + 1)); fi
@@ -221,8 +258,8 @@ function partition_race_test_inventory() {
     done
     for name in "${names[@]}"; do
         if [[ "${layout}" == cost-lpt ]]; then
-            group=0
-            for (( priority=group+1; priority<groups; priority++ )); do
+            group=${starts[index]}
+            for (( priority=group+1; priority<limits[index]; priority++ )); do
                 if (( costs[index] == 0 )); then
                     # A partial profile says nothing about the cost of new
                     # roots. Spread them first by count so an old profile
@@ -254,6 +291,10 @@ function partition_race_test_inventory() {
             fi
         fi
         index=$((index + 1))
+    done
+    for (( group=0; group<groups; group++ )); do
+        shard_costs[group]=${group_costs[group]}
+        shard_unknown[group]=${group_unknown[group]}
     done
     for (( group=0; group<groups; group++ )); do
         # Factor the leading word of sorted literal roots. Large packages

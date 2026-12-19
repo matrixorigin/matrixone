@@ -46,6 +46,7 @@ internal error: there is no publication pubname1
 restore account sys{snapshot="snapshot2"};
 show publications;
 publication    database    tables    sub_account    subscribed_accounts    create_time    update_time    comments
+pubname1    db1    *    test_tenant_1    test_tenant_1    2025-07-18 22:51:54    null    publish db1 database
 show databases like 'db1';
 Database
 db1
@@ -53,9 +54,9 @@ show databases like 'sub_db1';
 Database
 sub_db1
 use sub_db1;
-internal error: there is no publication pubname1
 show tables;
-internal error: there is no publication pubname1
+Tables_in_sub_db1
+t1
 drop snapshot snapshot2;
 drop account test_tenant_1;
 drop publication if exists pubname1;
@@ -161,6 +162,8 @@ pubname2    sys    null    null    null    null    sub_db2    2025-07-18 22:51:5
 restore account sys{snapshot="snapshot3"};
 show publications;
 publication    database    tables    sub_account    subscribed_accounts    create_time    update_time    comments
+pubname1    db1    *    test_tenant_1    test_tenant_1    2025-07-18 22:51:54    null    publish db1 database
+pubname2    db2    *    *    test_tenant_1,test_tenant_2    2025-07-18 22:51:54    null    publish db2 database
 show databases like 'db%';
 Database
 db1
@@ -169,30 +172,30 @@ show databases like 'sub_db1';
 Database
 sub_db1
 use sub_db1;
-internal error: there is no publication pubname1
 show tables;
-internal error: there is no publication pubname2
+Tables_in_sub_db1
+t1
 show databases like 'sub_db2';
 Database
 sub_db2
 use sub_db2;
-internal error: there is no publication pubname2
 show tables;
-internal error: there is no publication pubname2
+Tables_in_sub_db2
+t2
 show subscriptions;
 pub_name    pub_account    pub_database    pub_tables    pub_comment    pub_time    sub_name    sub_time    status
-pubname2    sys    null    null    null    null    sub_db2    2025-07-18 22:51:54    2
-pubname1    sys    null    null    null    null    sub_db1    2025-07-18 22:51:54    2
+pubname2    sys    db2    *    publish db2 database    2025-07-18 22:51:54    sub_db2    2025-07-18 22:51:54    0
+pubname1    sys    db1    *    publish db1 database    2025-07-18 22:51:54    sub_db1    2025-07-18 22:51:54    0
 show databases like 'sub_db2';
 Database
 sub_db2
 use sub_db2;
-internal error: there is no publication pubname2
 show tables;
-internal error: there is no publication pubname2
+Tables_in_sub_db2
+t2
 show subscriptions;
 pub_name    pub_account    pub_database    pub_tables    pub_comment    pub_time    sub_name    sub_time    status
-pubname2    sys    null    null    null    null    sub_db2    2025-07-18 22:51:55    2
+pubname2    sys    db2    *    publish db2 database    2025-07-18 22:51:54    sub_db2    2025-07-18 22:51:55    0
 drop snapshot snapshot3;
 drop account test_tenant_1;
 drop account test_tenant_2;
@@ -373,6 +376,7 @@ pubname2    sys    db2    *    publish db2 database    2025-07-18 22:51:57    su
 restore account sys{snapshot="snapshot6"};
 show publications;
 publication    database    tables    sub_account    subscribed_accounts    create_time    update_time    comments
+pubname1    db1    *    test_tenant_1    test_tenant_1    2025-07-18 22:51:57    null    publish db1 database
 show databases like 'db%';
 Database
 db1
@@ -380,20 +384,21 @@ show databases like 'sub_db1';
 Database
 sub_db1
 use sub_db1;
-internal error: there is no publication pubname1
 show tables;
-internal error: there is no publication pubname2
+Tables_in_sub_db1
+t1
 show databases like 'sub_db2';
 Database
 sub_db2
 use sub_db2;
 internal error: there is no publication pubname2
 show tables;
-internal error: there is no publication pubname2
+Tables_in_sub_db1
+t1
 show subscriptions;
 pub_name    pub_account    pub_database    pub_tables    pub_comment    pub_time    sub_name    sub_time    status
 pubname2    sys    null    null    null    null    sub_db2    2025-07-18 22:51:57    2
-pubname1    sys    null    null    null    null    sub_db1    2025-07-18 22:51:57    2
+pubname1    sys    db1    *    publish db1 database    2025-07-18 22:51:57    sub_db1    2025-07-18 22:51:57    0
 show databases like 'sub_db2';
 Database
 sub_db2
@@ -411,14 +416,14 @@ sub_db1
 use sub_db1;
 internal error: there is no publication pubname1
 show tables;
-internal error: there is no publication pubname2
+internal error: there is no publication pubname1
 show databases like 'sub_db2';
 Database
 sub_db2
 use sub_db2;
 internal error: there is no publication pubname2
 show tables;
-internal error: there is no publication pubname2
+internal error: there is no publication pubname1
 show subscriptions;
 pub_name    pub_account    pub_database    pub_tables    pub_comment    pub_time    sub_name    sub_time    status
 pubname2    sys    null    null    null    null    sub_db2    2025-07-18 22:51:57    2

@@ -145,6 +145,15 @@ func TestMoIndexStatsPlannerDispatchAndSourceDependency(t *testing.T) {
 	defer stmt.Free()
 	p, err := BuildPlan(mock, stmt, false, nil)
 	require.NoError(t, err)
+	// Ordinary cached queries must validate the source behind the function scan.
+	require.Len(t, p.GetQuery().CatalogDependencies, 1)
+	ref := p.GetQuery().CatalogDependencies[0]
+	require.Equal(t, "db", ref.SchemaName)
+	require.Equal(t, "stats_source", ref.ObjName)
+	require.Equal(t, int64(10), ref.Db)
+	require.Equal(t, int64(20), ref.Obj)
+	require.Equal(t, int64(7), ref.Server)
+	require.Nil(t, ref.Snapshot)
 	var scan *pbplan.Node
 	for _, node := range p.GetQuery().Nodes {
 		if node.NodeType == pbplan.Node_FUNCTION_SCAN {

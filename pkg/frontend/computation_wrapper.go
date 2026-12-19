@@ -422,6 +422,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 			cwft.stmt,
 			execCtx.input.isPreparedExpr(),
 			planningInput,
+			executionOwnerOf(cwft.stmt),
 		)
 		if err != nil {
 			return nil, err
@@ -613,6 +614,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 				preparedRetry,
 				cwft.preparedStmt.groupConcatMaxLenFloor,
 				nil,
+				&cwft.preparedStmt.legacyRadixBinding,
 			)
 
 			if err != nil {
@@ -638,6 +640,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 				cwft.preparedStmt.defaultDatabase,
 				true,
 				nil,
+				&cwft.preparedStmt.legacyRadixBinding,
 			))
 			retComp.SetPlanGenerationReused(cwft.planGenerationReused)
 			// originSQL is the prepared statement text here; the wrapper carries
@@ -689,7 +692,9 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 			}
 		}
 		var planSnapshotTS *timestamp.Timestamp
+		var preparedRadixBinding *bool
 		if cwft.preparedStmt != nil {
+			preparedRadixBinding = &cwft.preparedStmt.legacyRadixBinding
 			// Executable EXPLAIN uses the already bound prepared plan. Carry the
 			// binding's diagnostic proof and snapshot into Compile as EXECUTE does.
 			preparedExprRetry = cwft.preparedExecutionRetry()
@@ -721,6 +726,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 				preparedExprRetry,
 				0,
 				cwft.validatedExecutionIntent(),
+				preparedRadixBinding,
 			)
 		}
 		cwft.compile, err = compileCurrentPlan()
@@ -1051,12 +1057,14 @@ func rebuildPreparePlan(
 		if warningContext == nil {
 			warningContext = execCtx.reqCtx
 		}
+		warningContext = function.WithPersistedRadixBinding(warningContext, prepareStmt.legacyRadixBinding)
 		compilerCtx.SetContext(plan2.WithJSONMergeWarningOrigin(
 			warningContext, plan2.JSONMergeWarningInternalReprepare))
 		defer compilerCtx.SetContext(currentContext)
 		compilerCtx.SetDatabase(prepareStmt.defaultDatabase)
 		defer compilerCtx.SetDatabase(currentDatabase)
-		newPlan, err = buildFn(execCtx.reqCtx, executionSes, compilerCtx, originPrepareStmt)
+		bindingContext := function.WithPersistedRadixBinding(execCtx.reqCtx, prepareStmt.legacyRadixBinding)
+		newPlan, err = buildFn(bindingContext, executionSes, compilerCtx, originPrepareStmt)
 		return err
 	})
 	return newPlan, err
@@ -1768,6 +1776,7 @@ func initExecuteStmtParamWithResolverInSession(
 					nil,
 					groupConcatMaxLenFloor,
 					nil,
+					&prepareStmt.legacyRadixBinding,
 				)
 				if err != nil {
 					if !moerr.IsMoErrCode(err, moerr.ErrCantCompileForPrepare) {
@@ -1917,6 +1926,7 @@ func initExecuteStmtParamWithResolverInSession(
 			proof = func(expr *plan.Expr) bool { return preparedBinaryIntegerCastDiagnosticFree(prepareStmt, expr, true) }
 		}
 		if key == prepareStmt.runtimeSpecializationKey && prepareStmt.runtimePlan != nil &&
+			planReuse(false, prepareStmt.runtimePlan, preparedLogicalPlan).reusable &&
 			!fieldTypes.NeedsReprepare(cwft.paramBindings, cwft.paramVals) &&
 			plan2.MatchPreparedDecimalFloatProofs(prepareStmt.runtimeDecimalFloatProofs, cwft.paramBindings, cwft.paramVals) {
 			safe, probeErr := plan2.ProbePreparedDiagnosticCandidatesWithProof(cwft.proc, prepareStmt.runtimeDiagnosticCandidates, proof)
@@ -1941,9 +1951,9 @@ func initExecuteStmtParamWithResolverInSession(
 				compiler.SetDatabase(prepareStmt.defaultDatabase)
 				defer compiler.SetDatabase(database)
 				var buildErr error
-				planningCtx := reqCtx
+				planningCtx := function.WithPersistedRadixBinding(reqCtx, prepareStmt.legacyRadixBinding)
 				if strings.IndexByte(originSQL, '@') >= 0 {
-					planningCtx = plan2.WithPreparedUserVariableBindings(reqCtx, preparePlan.Plan)
+					planningCtx = plan2.WithPreparedUserVariableBindings(planningCtx, preparePlan.Plan)
 				}
 				build := func(history *plan2.PreparedFieldTypes) (*plan2.PreparedExecutionPlan, error) {
 					ctx := plan2.WithPreparedFieldTypes(planningCtx, history, preparePlan.Plan)
@@ -1976,7 +1986,12 @@ func initExecuteStmtParamWithResolverInSession(
 			key = preparedTemporalBindingKey(preparedFieldBindingKey(bindingKey, fieldTypes), temporalTypes)
 			runtimePlanApplied = true
 			cwft.preparedJoinDiagnosticFree = bound.DiagnosticFree
-			cacheable := bound.DiagnosticFree && !bound.ValueDependent && planReuse(false, bound.Plan, ordinaryPlanGeneration).reusable &&
+			// The retained handle can outlive a procedure's background session.
+			// A physical specialization built there retains its process and
+			// compiler callbacks; never publish that topology on the caller's
+			// handle. The caller can cache a fresh specialization itself.
+			cacheable := !executionSes.IsBackgroundSession() && bound.DiagnosticFree && !bound.ValueDependent &&
+				!planDependsOnPropertyGraph(bound.Plan.GetQuery()) && planReuse(false, bound.Plan, ordinaryPlanGeneration).reusable &&
 				!prepareStmt.hasPaginationParams && !prepareStmt.hasPercentileParams && !prepareStmt.hasEwmParams
 			switch prepareStmt.PrepareStmt.(type) {
 			case *tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
@@ -3070,7 +3085,7 @@ func (cwft *TxnComputationWrapper) validatedExecutionIntent() *plan2.ExecutionIn
 }
 
 func (cwft *TxnComputationWrapper) rebuildWithoutCapturedAccess(execCtx *ExecCtx) (*plan2.Plan, error) {
-	rebuilt, err := buildPlanWithPrepareMode(execCtx.reqCtx, cwft.ses, cwft.ses.GetTxnCompileCtx(), cwft.stmt, execCtx.input.isPreparedExpr(), nil)
+	rebuilt, err := buildPlanWithPrepareMode(execCtx.reqCtx, cwft.ses, cwft.ses.GetTxnCompileCtx(), cwft.stmt, execCtx.input.isPreparedExpr(), nil, executionOwnerOf(cwft.stmt))
 	if err != nil {
 		return nil, err
 	}
@@ -3113,6 +3128,7 @@ func createCompile(
 	preparedRetry *preparedExecutionRetry,
 	groupConcatMaxLenFloor uint64,
 	executionIntent *plan2.ExecutionIntent,
+	preparedRadixBinding *bool,
 ) (retCompile *compile.Compile, err error) {
 
 	if executionIntent != nil {
@@ -3227,9 +3243,9 @@ func createCompile(
 	}
 	forcePrepare := execCtx.input.isPreparedExpr()
 	retCompile.SetBuildPlanFunc(preparedExecutionBuildPlanFunc(
-		ses, stmt, forcePrepare, preparedRetry, databaseName, usePreparedDatabase, executionIntent))
+		ses, stmt, forcePrepare, preparedRetry, databaseName, usePreparedDatabase, executionIntent, preparedRadixBinding))
 	if executionIntent != nil {
-		buildSafe := preparedExecutionBuildPlanFunc(ses, stmt, forcePrepare, preparedRetry, databaseName, usePreparedDatabase, nil)
+		buildSafe := preparedExecutionBuildPlanFunc(ses, stmt, forcePrepare, preparedRetry, databaseName, usePreparedDatabase, nil, preparedRadixBinding)
 		retCompile.SetBuildFallbackPlanFunc(func(ctx context.Context) (*plan2.Plan, error) {
 			var safe *plan2.Plan
 			if err := execCtx.withRootSQL(schedulingSQL, func() (err error) {
@@ -3290,8 +3306,9 @@ func siriusStatementSelected(sql string, stmt tree.Statement) bool {
 // EXPLAIN ANALYZE and EXPLAIN PHYPLAN execute the inner query only to collect
 // runtime data. Their result rows are constructed by the frontend after the
 // pipeline finishes, so inner-query batches must never reach the client output
-// callback. Apply the same rule both when compiling a fresh pipeline and when
-// resetting a cached prepared pipeline for another execution.
+// callback. EXPLAIN ANALYZE SELECT INTO OUTFILE diverts those batches to its
+// statement-scoped export owner instead. Apply the same rule both when compiling
+// a fresh pipeline and when resetting a cached prepared pipeline for another execution.
 func compileOutputCallback(
 	execCtx *ExecCtx,
 	ses FeSession,
@@ -3299,7 +3316,22 @@ func compileOutputCallback(
 	fill func(*batch.Batch, *perfcounter.CounterSet) error,
 ) func(*batch.Batch, *perfcounter.CounterSet) error {
 	switch stmt.(type) {
-	case *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
+	case *tree.ExplainAnalyze:
+		return func(bat *batch.Batch, crs *perfcounter.CounterSet) error {
+			if bat == nil {
+				return nil
+			}
+			if session, ok := ses.(*Session); ok {
+				if ep := session.GetExportConfig(); ep.needExportToFile() {
+					// The export file is an externally visible result prefix. Publish
+					// before writing so sequence retry cannot replay partial output.
+					markSequenceRetryPublished(execCtx)
+					return ep.Write(execCtx, crs, bat)
+				}
+			}
+			return nil
+		}
+	case *tree.ExplainPhyPlan:
 		return func(*batch.Batch, *perfcounter.CounterSet) error { return nil }
 	default:
 		return selectIntoUserVariablesOutputCallback(execCtx, ses, stmt, fill)
@@ -3387,7 +3419,7 @@ func buildPlanForCompileRetry(
 		input = plan2.NewPlanningInput(planningInputRoot(stmt), *intent, planningCompiler(compilerContext))
 	}
 	retryPlan, err := buildPlanWithPrepareMode(
-		ctx, ses, compilerContext, stmt, forcePrepare, input)
+		ctx, ses, compilerContext, stmt, forcePrepare, input, executionOwnerOf(stmt))
 	if err != nil {
 		return nil, err
 	}
@@ -3424,7 +3456,12 @@ func preparedExecutionBuildPlanFunc(
 	bindingDatabase string,
 	useBindingDatabase bool,
 	executionIntent *plan2.ExecutionIntent,
+	preparedRadixBinding *bool,
 ) func(context.Context) (*plan2.Plan, error) {
+	// Retain only the authored policy value, never a mutable prepared handle
+	// or a previous EXECUTE request context.
+	hasRadixBinding := preparedRadixBinding != nil
+	legacyRadixBinding := hasRadixBinding && *preparedRadixBinding
 	var intent *plan2.ExecutionIntent
 	if executionIntent != nil {
 		copy := *executionIntent
@@ -3432,6 +3469,16 @@ func preparedExecutionBuildPlanFunc(
 	}
 	return func(ctx context.Context) (*plan2.Plan, error) {
 		compilerCtx := ses.GetTxnCompileCtx()
+		if hasRadixBinding {
+			previous := compilerCtx.GetContext()
+			base := previous
+			if base == nil {
+				base = ctx
+			}
+			ctx = function.WithPersistedRadixBinding(ctx, legacyRadixBinding)
+			compilerCtx.SetContext(function.WithPersistedRadixBinding(base, legacyRadixBinding))
+			defer compilerCtx.SetContext(previous)
+		}
 		if useBindingDatabase {
 			// Compile retries rebuild through the session compiler context. Do not
 			// let an EXECUTE-time USE leak into that retry, and always restore the

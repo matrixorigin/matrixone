@@ -192,13 +192,15 @@ func TestResolveUdfBindsExactPythonRevisionAndNamespace(t *testing.T) {
 	logicalArgs := `[{"name":"value","type":"bigint"}]`
 	compiler := &TxnCompilerContext{execCtx: &ExecCtx{reqCtx: ctx, ses: ses}}
 	compiler.SetDatabase("app")
+	// The separate reads of a catalog that predates the one read.
+	readRoutinesLegacy(t, background, compiler, "f", "app")
 	_, candidateSQL := udfCatalogLookup(ctx, nil, "f", "app")
 	background.sql2result[candidateSQL] = resolveUdfCatalogResult(
 		[]string{"function_id", "args", "body", "language", "rettype", "db", "modified_time", "sql_mode"},
 		[]interface{}{int64(44), logicalArgs, body, "python", "bigint", "app", "2026-09-20 00:00:00", ""},
 	)
 
-	inputDescriptor, returnDescriptor, signatureFingerprint, err := function.PythonSignatureMetadata(decoded.ArgTypes, decoded.ReturnType)
+	inputDescriptor, returnDescriptor, signatureFingerprint, err := function.PythonSignatureMetadata(decoded.ArgTypes, decoded.ReturnDescriptors())
 	require.NoError(t, err)
 	definitionFingerprint, err := function.PythonRoutineFingerprint(body)
 	require.NoError(t, err)
@@ -250,6 +252,7 @@ func TestResolveUdfKeepsLegacySQLRoutineReadableWithoutRevisionCatalog(t *testin
 
 	compiler := &TxnCompilerContext{execCtx: &ExecCtx{reqCtx: ctx, ses: ses}}
 	compiler.SetDatabase("app")
+	background.sql2err[catalogSQLOf(t, compiler, "legacy_f", "app")] = errors.New("no such table: mo_function_revisions")
 	_, candidateSQL := udfCatalogLookup(ctx, nil, "legacy_f", "app")
 	background.sql2result[candidateSQL] = resolveUdfCatalogResult(
 		[]string{"function_id", "args", "body", "language", "rettype", "db", "modified_time", "sql_mode"},
@@ -287,6 +290,7 @@ func TestResolveUdfDecodesActiveSQLPowerRevision(t *testing.T) {
 	)
 	compiler := &TxnCompilerContext{execCtx: &ExecCtx{reqCtx: ctx, ses: ses}}
 	compiler.SetDatabase("app")
+	catalogSQL := catalogSQLOf(t, compiler, "f", "app")
 	_, candidateSQL := udfCatalogLookup(ctx, nil, "f", "app")
 	headSQL := fmt.Sprintf("select active_revision, namespace_version, security_type from mo_catalog.mo_user_defined_function where function_id = %d;", functionID)
 	background.sql2result[headSQL] = resolveUdfCatalogResult(
@@ -298,10 +302,12 @@ func TestResolveUdfDecodesActiveSQLPowerRevision(t *testing.T) {
 
 	for _, tc := range []struct {
 		name, baseBody, revisionBody string
-		legacy                       bool
+		legacy, radix                bool
 	}{
-		{"released revision", function.EncodeSQLUdfBody(sql), sql, true},
-		{"current revision", sql, function.EncodeSQLUdfBody(sql), false},
+		{"released revision", function.EncodeSQLUdfBody(sql), sql, true, false},
+		{"current revision", sql, function.EncodeSQLUdfBody(sql), false, false},
+		{"current radix and power revision", sql, function.EncodeSQLRadixBody(function.EncodeSQLUdfBody(sql), true), false, true},
+		{"radix only revision", function.EncodeSQLUdfBody(sql), function.EncodeSQLRadixBody(sql, true), true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			background.sql2result[candidateSQL] = resolveUdfCatalogResult(
@@ -314,13 +320,29 @@ func TestResolveUdfDecodesActiveSQLPowerRevision(t *testing.T) {
 				[]string{"revision", "args", "arg_types", "body", "rettype", "language", "definition_schema_version", "definition_fingerprint", "volatility", "null_policy", "security_type"},
 				[]interface{}{int64(1), args, argTypes, tc.revisionBody, retType, "sql", int64(udf.SQLDefinitionSchemaVersion), fingerprint, "VOLATILE", udf.NullCallHandler, "DEFINER"},
 			)
+			// The one read, and the separate reads of an older catalog.
+			background.sql2result[catalogSQL] = routineCatalogReadResult(catalogTestRoutine{
+				id: functionID, args: args, body: tc.baseBody, language: "sql", rettype: retType, db: "app",
+				modified: "2026-09-20 00:00:00", sqlMode: "ANSI_QUOTES", datID: int64(88),
+				revision: []interface{}{int64(1), int64(1), int64(1), "", "", int64(0), "",
+					args, argTypes, tc.revisionBody, "sql", retType, int64(udf.SQLDefinitionSchemaVersion),
+					nil, nil, nil, udf.NullCallHandler, "VOLATILE", fingerprint, nil, nil, "DEFINER", "DEFINER"},
+			})
 			argType := types.T_float64.ToType()
 			resolved, err := compiler.ResolveUdf("f", []*pbplan.Expr{{Typ: plan2.MakePlan2Type(&argType)}})
 			require.NoError(t, err)
+			delete(background.sql2result, catalogSQL)
+			readRoutinesLegacy(t, background, compiler, "f", "app")
+			separate, err := compiler.ResolveUdf("f", []*pbplan.Expr{{Typ: plan2.MakePlan2Type(&argType)}})
+			require.NoError(t, err)
+			separate.NamespaceFingerprint = resolved.NamespaceFingerprint // the mocks' namespaces differ
+			require.Equal(t, resolved, separate)
+			delete(background.sql2err, catalogSQL)
 			require.Equal(t, functionID, resolved.FunctionID)
 			require.Equal(t, uint64(1), resolved.Revision)
 			require.Equal(t, sql, resolved.Body)
 			require.Equal(t, tc.legacy, resolved.LegacyPower)
+			require.Equal(t, tc.radix, resolved.RadixMagnitude)
 			require.Equal(t, fingerprint, resolved.DefinitionFingerprint)
 			require.NotNil(t, resolved.SQLMode)
 			require.Equal(t, "ANSI_QUOTES", *resolved.SQLMode)

@@ -16,7 +16,6 @@ package plan
 
 import (
 	"math"
-	"strings"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -56,21 +55,22 @@ func fusionWindowSpec(expr *plan.Expr) bool {
 	}
 	// Only admit arguments that cannot introduce a new data-dependent error
 	// when evaluated alongside the other window slots.
-	switch strings.ToLower(w.Name) {
-	case "min", "max":
+	fid, _ := BuiltinFunctionID(f)
+	switch fid {
+	case function.MIN, function.MAX:
 		if len(f.Args) != 1 || f.Args[0].GetF() != nil || !comparisonEvaluationIsTotal(function.LESS_THAN, f.Args[0].Typ, f.Args[0].Typ) {
 			return false
 		}
-	case "first_value", "last_value":
+	case function.FIRST_VALUE, function.LAST_VALUE:
 		if len(f.Args) != 1 || len(w.OrderBy) == 0 {
 			return false
 		}
-	case "lag", "lead":
+	case function.LAG, function.LEAD:
 		if len(w.OrderBy) == 0 || len(f.Args) > 3 || (len(f.Args) >= 2 && !fusionInteger(f.Args[1], 0)) ||
 			(len(f.Args) == 3 && f.Args[2].GetLit() == nil) {
 			return false
 		}
-	case "nth_value":
+	case function.NTH_VALUE:
 		if len(w.OrderBy) == 0 || len(f.Args) != 2 || !fusionInteger(f.Args[1], 1) {
 			return false
 		}

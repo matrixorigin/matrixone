@@ -253,6 +253,20 @@ func informationSchemaSubscriptionTableAuthorizationPredicate() string {
 		"OR (rp.privilege_level = 'd' AND rp.obj_id = tbl.reldatabase_id)))))"
 }
 
+func informationSchemaQueryPublicationTables(ddl string) string {
+	// Keep the private kind outside the physical VIEW APPLY branch. Only the
+	// subscription projection labels a row without a catalog ID as a VIEW.
+	const branch = " UNION ALL SELECT 'def' AS TABLE_CATALOG,"
+	local, subscription, found := strings.Cut(ddl, branch)
+	if !found {
+		return ddl
+	}
+	subscription = strings.ReplaceAll(subscription, "relkind = 'v'", "relkind IN ('v','q')")
+	indexFilter := catalog.NonIndexRelationSQLPredicate("tbl")
+	subscription = strings.Replace(subscription, indexFilter,
+		"((tbl.relkind = 'q' and tbl.rel_id is null) or "+indexFilter+")", 1)
+	return local + branch + subscription
+}
 func informationSchemaSubscriptionTablesDDL() string {
 	prefix := "CREATE VIEW information_schema.TABLES AS " + informationSchemaMetadataVisibilityCTE()
 	localSelect := strings.TrimPrefix(InformationSchemaTablesV41DDL, prefix)
@@ -482,6 +496,31 @@ func informationSchemaColumnsPhysicalIndexDDL() string {
 	return strings.Replace(ddl, subscriptionView, subscriptionView+" AND "+catalog.NonIndexRelationSQLPredicate("mt"), 1)
 }
 
+const (
+	queryPublicationLabelPredicate   = "length(mc.attr_enum) > 0 OR (mc.relkind = 'q' AND upper(mo_show_visible_bin(mc.atttyp,2)) = 'ENUM')"
+	queryPublicationColumnPrivileges = "case when mc.relkind <=> 'q' then 'select' else 'select,insert,update,references' end"
+)
+
+func informationSchemaQueryPublicationColumns(ddl string) string {
+	subscription := informationSchemaSubscriptionColumnAuthorizationPredicate()
+	indexFilter := catalog.NonIndexRelationSQLPredicateForColumns("mc.att_relname", "mc.relkind", "mc.extra_info")
+	branches := strings.Split(ddl, " UNION ALL ")
+	for i, branch := range branches {
+		if !strings.Contains(branch, "from mo_subscription_columns() mc ") {
+			continue
+		}
+		branch = strings.Replace(branch, subscription+" AND "+indexFilter,
+			subscription+" AND ((mc.relkind = 'q' AND mc.rel_id IS NULL) OR "+indexFilter+")", 1)
+		// An empty ENUM label is a declaration even when attr_enum has no bytes.
+		branches[i] = strings.NewReplacer(
+			"length(mc.attr_enum) > 0", queryPublicationLabelPredicate,
+			"'select,insert,update,references' as `PRIVILEGES`", queryPublicationColumnPrivileges+" as `PRIVILEGES`",
+		).Replace(branch)
+		break
+	}
+	return strings.Join(branches, " UNION ALL ")
+}
+
 // informationSchemaColumnsBoolTinyIntOneColumnsTypeOver renders the
 // physical-BOOL COLUMN_TYPE as MySQL's tinyint(1) (issue #31749) on every one
 // of the four current branches: local mo_columns, derived mo_view_columns,
@@ -506,9 +545,8 @@ func informationSchemaColumnsBoolTinyIntOneColumnsTypeOver(base string) string {
 			enumOrVisibleColumnType+" end")
 }
 
-// informationSchemaColumnsWithBoolTinyIntOneDDL is the current identity
-// derivation: the physical-BOOL tinyint(1) COLUMN_TYPE left arm over the
-// merged physical-index-filtered template.
+// informationSchemaColumnsWithBoolTinyIntOneDDL independently derives the
+// frozen COLUMNS identity immediately before query publications.
 func informationSchemaColumnsWithBoolTinyIntOneDDL() string {
 	return informationSchemaColumnsBoolTinyIntOneColumnsTypeOver(
 		informationSchemaColumnsPhysicalIndexDDL())
@@ -632,7 +670,7 @@ func AdaptLegacyInformationSchemaColumnsDDL(definition string) (string, bool) {
 	// derived and already carries current column authority and projections,
 	// so it passes through byte-stable under the same rule as its 4.0.18
 	// predecessor.
-	if definition == InformationSchemaColumnsPreDefaultGeneratedDDL() {
+	if definition == InformationSchemaColumnsPreDefaultGeneratedDDL() || definition == InformationSchemaColumnsPreQueryPublicationDDL {
 		return definition, true
 	}
 	for _, legacy := range []string{InformationSchemaColumnsV41DDL, InformationSchemaColumnsV46DDL, InformationSchemaColumnsV46UpgradeDDL, InformationSchemaColumnsV58DDL()} {
@@ -654,7 +692,7 @@ func ViewMetadataColumnsDDL(definition string) (string, bool) {
 		isPreAttributesColumnsDDL(definition) ||
 		definition == InformationSchemaColumnsV110DDL() || definition == InformationSchemaColumnsBinaryFamilyNullDDL() ||
 		definition == InformationSchemaColumns4018DDL() ||
-		definition == InformationSchemaColumnsPreDefaultGeneratedDDL()
+		definition == InformationSchemaColumnsPreDefaultGeneratedDDL() || definition == InformationSchemaColumnsPreQueryPublicationDDL
 	if !known {
 		for _, legacy := range []string{InformationSchemaColumnsV41DDL, InformationSchemaColumnsV46DDL, InformationSchemaColumnsV46UpgradeDDL, InformationSchemaColumnsV58DDL()} {
 			derived := informationSchemaDerivedColumnsDDL(legacy)
@@ -946,8 +984,9 @@ var (
 	InformationSchemaColumnsV46UpgradeDDL = strings.NewReplacer(
 		" WHEN 3 then 'utf8'", "", " WHEN 3 then 'utf8_bin'", "",
 	).Replace(InformationSchemaColumnsV46DDL)
-	InformationSchemaColumnsDDL             = informationSchemaColumnsWithBoolTinyIntOneDDL()
-	InformationSchemaColumnsLocalCurrentDDL = informationSchemaColumnsWithLocalPhysicalIndexFilter(InformationSchemaColumnsV41DDL)
+	InformationSchemaColumnsPreQueryPublicationDDL = informationSchemaColumnsWithBoolTinyIntOneDDL()
+	InformationSchemaColumnsDDL                    = informationSchemaQueryPublicationColumns(InformationSchemaColumnsPreQueryPublicationDDL)
+	InformationSchemaColumnsLocalCurrentDDL        = informationSchemaColumnsWithLocalPhysicalIndexFilter(InformationSchemaColumnsV41DDL)
 
 	InformationSchemaProfilingDDL = "CREATE TABLE information_schema.PROFILING (" +
 		"QUERY_ID int NOT NULL DEFAULT '0'," +
@@ -1083,9 +1122,10 @@ var (
 
 	// The released definitions above remain stable. Only current listings add
 	// the physical-index classifier, independently in each SELECT branch.
-	InformationSchemaTablesCurrentDDL = strings.ReplaceAll(InformationSchemaTablesV118DDL,
+	InformationSchemaTablesPreQueryPublicationDDL = strings.ReplaceAll(InformationSchemaTablesV118DDL,
 		catalog.NonTemporaryTableSQLPredicate("tbl"),
 		catalog.NonTemporaryTableSQLPredicate("tbl")+" and "+catalog.NonIndexRelationSQLPredicate("tbl"))
+	InformationSchemaTablesCurrentDDL      = informationSchemaQueryPublicationTables(InformationSchemaTablesPreQueryPublicationDDL)
 	InformationSchemaTablesLocalCurrentDDL = strings.Replace(InformationSchemaTablesV41DDL,
 		catalog.NonTemporaryTableSQLPredicate("tbl"),
 		catalog.NonTemporaryTableSQLPredicate("tbl")+" and "+catalog.NonIndexRelationSQLPredicate("tbl"), 1)
@@ -1179,7 +1219,16 @@ var (
 		"`idx`.`ordinal_position`, `idx`.`column_name`, `tcl`.`attnotnull`, `idx`.`algo`, "+
 		"`idx`.`comment`, `idx`.`is_visible`, `tcl`.`att_is_hidden`, `tcl`.`attr_has_generated`, `tcl`.`attr_generated`",
 		catalog.IndexTableNamePrefix, catalog.NonTemporaryTableSQLPredicate("tbl"))
-	// The current definition reports the retained prefix length of each
+	// IndexCollationExpr is shared with SHOW INDEX. Old index definitions
+	// have no key_part_order and retain the default ascending report.
+	// Read the text value and test the suffix starting at the 1-based ordinal.
+	// Use the exact BIGINT argument type for SUBSTRING. Implicit integer
+	// coercion, typed JSON rendering and bounded substring metadata require
+	// admission protocols that are unavailable during fresh bootstrap.
+	IndexCollationExpr = "case when startswith(substring(json_extract_string(nullif(`idx`.`algo_params`, ''), '$." + catalog.IndexAlgoParamKeyPartOrder +
+		"'), cast(`idx`.`ordinal_position` as signed)), 'D') then 'D' else 'A' end"
+
+	// The v4.0.7 definition reports the retained prefix length of each
 	// index part from the canonical mo_indexes.algo_params metadata and
 	// remains SQL NULL when the whole column is indexed (#30935).
 	InformationSchemaStatisticsPrefixSubPartDDL = strings.NewReplacer(
@@ -1188,6 +1237,14 @@ var (
 		"`idx`.`ordinal_position`, `idx`.`column_name`, `tcl`.`attnotnull`,",
 		"`idx`.`ordinal_position`, `idx`.`column_name`, `idx`.`algo_params`, `tcl`.`attnotnull`,",
 	).Replace(InformationSchemaStatisticsDDL)
+
+	// The current definition also reports the declared key part order.
+	InformationSchemaStatisticsIndexOrderDDL = strings.Replace(
+		InformationSchemaStatisticsPrefixSubPartDDL,
+		"'A' AS `COLLATION`,",
+		IndexCollationExpr+" AS `COLLATION`,",
+		1,
+	)
 
 	InformationSchemaReferentialConstraintsDDL = "CREATE VIEW information_schema.REFERENTIAL_CONSTRAINTS AS " +
 		informationSchemaMetadataVisibilityCTE() + "SELECT " +

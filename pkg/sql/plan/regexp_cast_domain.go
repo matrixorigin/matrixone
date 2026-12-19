@@ -32,14 +32,16 @@ func regexpDeclaredStringType(expr *Expr) types.Type {
 	if expr == nil {
 		return types.T_any.ToType()
 	}
-	typ := makeTypeByPlan2Expr(expr)
+	// RuneX is a storage representation of short CHAR and VARCHAR columns.
+	// Compatibility uses the SQL declaration and its finite character width.
+	typ := makeTypeByPlan2Expr(expr).DeclaredType()
 	if isExplicitPreparedCast(expr) && typ.Oid == types.T_binary {
 		if typ.Width >= 0 {
 			return regexpBinaryTypeForBound(uint64(typ.Width), true)
 		}
 		// An unassigned variable is propagated as a zero-bound VARCHAR by
 		// MySQL. Its binder TEXT envelope must not become a BLOB declaration.
-		if source := expr.GetPreparedNumeric().GetStringDomainSource(); source != nil &&
+		if source := stringDomainWitness(expr); source != nil &&
 			source.GetLit() != nil && source.GetLit().Isnull && types.T(source.Typ.Id) == types.T_binary {
 			return regexpBinaryTypeForBound(0, true)
 		}
@@ -56,7 +58,7 @@ func regexpDeclaredStringType(expr *Expr) types.Type {
 	if lit := expr.GetLit(); lit != nil && lit.Src != nil {
 		return regexpDeclaredStringType(lit.Src)
 	}
-	if source := expr.GetPreparedNumeric().GetStringDomainSource(); source != nil {
+	if source := stringDomainWitness(expr); source != nil {
 		return regexpDeclaredStringType(source)
 	}
 	userVariable := expr.GetV() != nil && !expr.GetV().System
@@ -88,6 +90,14 @@ func regexpDeclaredStringType(expr *Expr) types.Type {
 		return typ
 	}
 	name := strings.ToLower(fn.Func.ObjName)
+	if name == "regexp_replace" {
+		// MySQL declares REGEXP_REPLACE with MAX_BLOB_WIDTH. The execution
+		// type still carries the finite bound computed for replacement expansion.
+		if types.StaticStringDomain(typ) == types.StringDomainBinary {
+			return types.T_blob.ToType()
+		}
+		return types.NewWithCharset(types.T_text, 0, 0, typ.Charset)
+	}
 	parameters := make([]types.Type, len(fn.Args))
 	for i, arg := range fn.Args {
 		parameters[i] = regexpDeclaredStringType(arg)
@@ -120,6 +130,9 @@ func regexpDeclaredStringType(expr *Expr) types.Type {
 				parameters[i] = types.NewWithCharset(types.T_varchar, 0, 0, types.CharsetUTF8)
 			}
 		}
+	}
+	if name == "least" || name == "greatest" {
+		return regexpExtremumDeclaredStringType(typ, parameters)
 	}
 	if indexes := controlFlowValueIndexes(name, len(fn.Args)); len(indexes) > 0 {
 		binary, varchar, unbounded := false, false, false
@@ -304,6 +317,61 @@ func regexpDeclaredStringType(expr *Expr) types.Type {
 	return typ
 }
 
+// Keep the large-object family through nested extrema. Its width is in bytes,
+// including when every operand of an inner extremum is textual.
+func regexpExtremumDeclaredStringType(typ types.Type, parameters []types.Type) types.Type {
+	binary := types.StaticStringDomain(typ) == types.StringDomainBinary
+	fixedBinary := typ.Oid == types.T_binary
+	lob := typ.Oid == types.T_text || typ.Oid == types.T_blob
+	if !lob {
+		for _, parameter := range parameters {
+			if parameter.Oid == types.T_text || parameter.Oid == types.T_blob {
+				lob = true
+				break
+			}
+		}
+	}
+	var width uint64
+	known := true
+	for _, parameter := range parameters {
+		if parameter.Oid == types.T_any {
+			continue
+		}
+		// Short CHAR/VARCHAR columns can use a physical RUNE representation.
+		parameter = parameter.DeclaredType()
+		var bound uint64
+		if binary || lob {
+			fixedBinary = fixedBinary && parameter.Oid == types.T_binary
+			bound, known = function.StringResultByteBound(parameter)
+		} else {
+			bound, known = regexpDeclaredCharacterBound(parameter)
+		}
+		if !known {
+			break
+		}
+		width = max(width, bound)
+	}
+	if binary {
+		if !known || width > math.MaxInt32 {
+			return types.T_blob.ToType()
+		}
+		if lob || width > uint64(types.MaxVarBinaryLen) {
+			return types.NewWithCharset(types.T_blob, int32(width), 0, types.CharsetBinary)
+		}
+		if fixedBinary && width <= uint64(types.MaxBinaryLen) {
+			return types.NewWithCharset(types.T_binary, int32(width), 0, types.CharsetBinary)
+		}
+		return regexpBinaryTypeForBound(width, true)
+	}
+	if lob && known && width <= math.MaxInt32 {
+		return types.NewWithCharset(types.T_text, int32(width), 0, typ.Charset)
+	}
+	if !lob && known && width <= uint64(types.MaxVarcharLen) {
+		return types.NewWithCharset(types.T_varchar, int32(width), 0, typ.Charset)
+	}
+	return types.NewWithCharset(types.T_text, 0, 0, typ.Charset)
+}
+
 // regexpBareNull ignores only alignment casts, never explicit typed NULLs.
 func regexpBareNull(expr *Expr) bool {
 	if expr == nil {
@@ -327,7 +395,7 @@ func regexpBareNull(expr *Expr) bool {
 // decimal rounding; unsupported conversions remain unknown.
 func regexpConstantInteger(expr *Expr) (value uint64, signed, known bool) {
 	if expr == nil || expr.GetP() != nil || expr.GetV() != nil ||
-		expr.GetPreparedNumeric().GetStringDomainSource() != nil {
+		stringDomainWitness(expr) != nil {
 		return 0, false, false
 	}
 	if lit := expr.GetLit(); lit != nil {
@@ -429,7 +497,7 @@ func regexpExpressionByteBound(expr *Expr) (uint64, bool) {
 	if expr == nil {
 		return 0, true
 	}
-	if expr.GetV() == nil && expr.GetP() == nil && expr.GetPreparedNumeric().GetStringDomainSource() == nil {
+	if expr.GetV() == nil && expr.GetP() == nil && stringDomainWitness(expr) == nil {
 		if lit := expr.GetLit(); lit != nil && lit.Src == nil {
 			if types.T(expr.Typ.Id) == types.T_any {
 				return 0, true
@@ -483,7 +551,7 @@ func regexpOwnsBinaryCast(expr *Expr) bool {
 		return types.T(expr.Typ.Id) == types.T_binary &&
 			(source == types.StringSourceExpression || source == types.StringSourceLiteral)
 	}
-	if source := expr.GetPreparedNumeric().GetStringDomainSource(); source != nil {
+	if source := stringDomainWitness(expr); source != nil {
 		return regexpOwnsBinaryCast(source)
 	}
 	if fn := expr.GetF(); fn != nil {

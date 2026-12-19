@@ -170,7 +170,7 @@ func resolveOrderOutputName(sysCtx context.Context, ctx *BindContext, name strin
 		if isDirectOrderColumn(alias.astExpr) {
 			for i := range ctx.projectByAst {
 				field := &ctx.projectByAst[i]
-				if field.aliasName != "" || !isNaturalOrderOutput(field.ast, name) {
+				if !ctx.isNaturalOrderOutput(field, name) {
 					continue
 				}
 				same, keyErr := sameOrderProject(sysCtx, ctx, alias.idx, field.pos)
@@ -188,7 +188,7 @@ func resolveOrderOutputName(sysCtx context.Context, ctx *BindContext, name strin
 	var first *SelectField
 	for i := range ctx.projectByAst {
 		field := &ctx.projectByAst[i]
-		if field.aliasName != "" || !isNaturalOrderOutput(field.ast, name) {
+		if !ctx.isNaturalOrderOutput(field, name) {
 			continue
 		}
 		if first == nil {
@@ -214,9 +214,16 @@ func isDirectOrderColumn(astExpr tree.Expr) bool {
 	return ok && !name.Star
 }
 
-func isNaturalOrderOutput(astExpr tree.Expr, name string) bool {
-	column, ok := unwrapParenExpr(astExpr).(*tree.UnresolvedName)
-	return ok && !column.Star && column.ColName() == name
+func (bc *BindContext) isNaturalOrderOutput(field *SelectField, name string) bool {
+	if field.aliasName != "" {
+		return false
+	}
+	column, ok := unwrapParenExpr(field.ast).(*tree.UnresolvedName)
+	if !ok || column.Star {
+		return false
+	}
+	natural, ok := bc.naturalColumnName(field.pos, column)
+	return ok && natural == name
 }
 
 func sameOrderProject(sysCtx context.Context, ctx *BindContext, left, right int32) (bool, error) {
@@ -355,6 +362,14 @@ func NewOrderBinder(projectionBinder *ProjectionBinder, selectList tree.SelectEx
 }
 
 func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
+	// The synthetic page's qualified subject lookups are also available
+	// to direct sort references. Limit their depth-zero use to ORDER BY;
+	// other bindings retain their authored scope.
+	if len(b.ctx.paginationCarryLookup) != 0 {
+		previous := b.ctx.bindingPageOrder
+		b.ctx.bindingPageOrder = true
+		defer func() { b.ctx.bindingPageOrder = previous }()
+	}
 	// DML's generated storage projection is outside the user's ORDER BY scope.
 	useOutput := b.ctx.dmlPhysicalRefs == nil
 	// Parentheses do not turn a top-level ORDER BY name into a nested
@@ -379,7 +394,14 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 		if numVal.Negative() {
 			colPos = -colPos
 		}
-		if colPos < 1 || int(colPos) > len(b.ctx.projects) {
+		visibleArity := b.ctx.ordinaryVisibleArity
+		if visibleArity == 0 && len(b.selectList) > 0 {
+			// The expanded select list is the ordinary authored visible width.
+			// Hidden sort expressions appended below must never extend it.
+			visibleArity = len(b.selectList) - b.ctx.groupingSetOrderHiddenCount
+		}
+		if colPos < 1 || int(colPos) > len(b.ctx.projects) ||
+			(visibleArity > 0 && int(colPos) > visibleArity) {
 			return nil, moerr.NewSyntaxErrorf(b.GetContext(), "ORDER BY position %v is not in select list", colPos)
 		}
 

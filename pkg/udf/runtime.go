@@ -35,12 +35,24 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/udf/protocol"
+	"github.com/matrixorigin/matrixone/pkg/xcall/remote/protocol"
 )
 
 const (
-	LanguageSQL          = "sql"
-	LanguagePython       = "python"
+	LanguageSQL      = "sql"
+	LanguagePython   = "python"
+	LanguageStarlark = "starlark"
+	// LanguageAggregate is the language of a user-defined aggregate's row.
+	LanguageAggregate = "aggregate"
+	// LanguageCallback is the language of a callback table function's row,
+	// RETURNS TABLE (...) (NEXTFUNC = ...).
+	LanguageCallback = "callback"
+	LanguageJq       = "jq"
+	// LanguageC is C source the CN compiles (libtcc); LanguageLib a function
+	// of a shared library under [xcall] c-lib-dir. Both run on the native
+	// runtime (pkg/udf/native).
+	LanguageC            = "c"
+	LanguageLib          = "lib"
 	PythonABIContract    = "PYTHON_ARROW"
 	PythonAdapterVersion = "2026-09"
 	PythonSDKVersion     = "1.0"
@@ -54,9 +66,15 @@ const (
 	// are intentionally separate from the human-facing adapter/SDK names:
 	// changing a wire or persistent shape must fail closed before user code is
 	// entered, even when the runtime happens to use the same language ABI name.
-	SQLDefinitionSchemaVersion    = 1
-	RoutinePlanContractVersion    = 1
-	PythonDefinitionSchemaVersion = 1
+	SQLDefinitionSchemaVersion       = 1
+	StarlarkDefinitionSchemaVersion  = 1
+	AggregateDefinitionSchemaVersion = 1
+	CallbackDefinitionSchemaVersion  = 1
+	JqDefinitionSchemaVersion        = 1
+	CDefinitionSchemaVersion         = 1
+	LibDefinitionSchemaVersion       = 1
+	RoutinePlanContractVersion       = 1
+	PythonDefinitionSchemaVersion    = 1
 	// Kept as a source-compatible alias for the Python adapter while the
 	// plan field is shared by SQL and Python routine calls.
 	PythonPlanContractVersion = RoutinePlanContractVersion
@@ -72,11 +90,38 @@ const (
 	SecurityFrameContractVersion    = 1
 )
 
+// InProcessDefinitionSchemaVersion reports whether a language runs inside
+// the CN and publishes its revisions under the in-process contract: no
+// artifact, ABI or environment digest, DEFINER security, VOLATILE and
+// CALLED_ON_NULL_INPUT unless its body says RETURNS_NULL_ON_NULL_INPUT. SQL,
+// Starlark, jq, C and LIB share that contract; each has its own definition
+// schema and fingerprint. ok is false for every other
+// language, including Python, which has an external-runtime contract.
+func InProcessDefinitionSchemaVersion(language string) (version int, ok bool) {
+	switch language {
+	case LanguageSQL:
+		return SQLDefinitionSchemaVersion, true
+	case LanguageStarlark:
+		return StarlarkDefinitionSchemaVersion, true
+	case LanguageJq:
+		return JqDefinitionSchemaVersion, true
+	case LanguageC:
+		return CDefinitionSchemaVersion, true
+	case LanguageLib:
+		return LibDefinitionSchemaVersion, true
+	case LanguageAggregate:
+		return AggregateDefinitionSchemaVersion, true
+	case LanguageCallback:
+		return CallbackDefinitionSchemaVersion, true
+	}
+	return 0, false
+}
+
 // StatementContext is the typed execution-time snapshot visible to a Python
 // handler. It is intentionally separate from plan metadata: a prepared plan
 // may be reused by many statements, while these values are frozen once per
 // execution. The JSON form is also the cross-process contract used by the
-// Gateway and worker.
+// remote client and worker.
 type StatementContext struct {
 	ContractVersion         int      `json:"contract_version"`
 	StatementTimestampUTC   int64    `json:"statement_timestamp_utc"`
@@ -230,12 +275,17 @@ type Invocation struct {
 	// Function identity and revision are copied from the typed plan. They are
 	// part of the execution grant sent to the worker; the runtime never
 	// resolves a function name or latest revision.
-	FunctionRef    FunctionRef
-	Language       string
-	Handler        string
-	Source         string
-	Args           []types.Type
-	ReturnType     types.Type
+	FunctionRef FunctionRef
+	Language    string
+	Handler     string
+	Source      string
+	Args        []types.Type
+	ReturnType  types.Type
+	// ReturnTypes is every value of a function that returns several, nil
+	// otherwise. The invocation yields value ValueIndex (1-based), whose type
+	// is ReturnType.
+	ReturnTypes    []types.Type
+	ValueIndex     int
 	Inputs         []*vector.Vector
 	Length         int
 	Mode           string
@@ -294,6 +344,14 @@ type RuntimeCloser interface {
 	Close() error
 }
 
+// GroupCloser is an optional contract of a runtime whose server keeps state
+// per execution group (one evaluator in one statement). CloseGroup tells it
+// the group has ended; it never blocks and never fails, and the server's
+// group lease ends a group whose close is lost.
+type GroupCloser interface {
+	CloseGroup(language string, accountID uint64, groupID string)
+}
+
 // RuntimeReadiness is an optional feature-level gate. A caller uses it before
 // publishing a routine so a node never persists a new external definition
 // that its current runtime cannot execute. It does not affect ordinary SQL
@@ -332,6 +390,26 @@ type RuntimeStatusSnapshot struct {
 	LeaseEpoch                 uint64
 	Modes                      []string
 	NullPolicies               []string
+	// The CN's calls: those running, K, and those waiting for the CN's
+	// in-flight result byte budget.
+	ActiveInvocations     int32
+	MaxActiveInvocations  int32
+	WaitingForResultBytes int32
+	// Pool is the worker's handler pool, when the worker reported it.
+	Pool RuntimePoolStatus
+}
+
+// RuntimePoolStatus is a worker's pool of warm handlers.
+type RuntimePoolStatus struct {
+	ChildrenSpawned int64
+	ReusedCalls     int64
+	IdleChildren    int64
+	ActiveChildren  int64
+	PinnedChildren  int64
+	ResidentBytes   int64
+	// Retirements counts children retired by reason: idle, age, budget,
+	// memory, error, eviction.
+	Retirements map[string]int64
 }
 
 const (
@@ -373,12 +451,15 @@ type RuntimeStatusProvider interface {
 // source; a runtime with an ArtifactResolver must resolve the same immutable
 // artifact digest before sending source to the worker.
 type RoutineDefinition struct {
-	Language                string
-	AccountID               uint64
-	Handler                 string
-	Source                  string
-	Args                    []types.Type
-	ReturnType              types.Type
+	Language   string
+	AccountID  uint64
+	Handler    string
+	Source     string
+	Args       []types.Type
+	ReturnType types.Type
+	// ReturnTypes replaces ReturnType for a function that returns several
+	// values.
+	ReturnTypes             []types.Type
 	Mode                    string
 	NullPolicy              string
 	ABIContract             string
@@ -439,6 +520,12 @@ func (r *runtimeRegistry) Execute(
 		return moerr.NewInternalError(ctx, "missing "+invocation.Language+" udf runtime")
 	}
 	return runtime.Execute(ctx, invocation, result, mp)
+}
+
+func (r *runtimeRegistry) CloseGroup(language string, accountID uint64, groupID string) {
+	if closer, ok := r.byLanguage[language].(GroupCloser); ok {
+		closer.CloseGroup(language, accountID, groupID)
+	}
 }
 
 func (r *runtimeRegistry) CheckLanguageReady(ctx context.Context, language string) error {

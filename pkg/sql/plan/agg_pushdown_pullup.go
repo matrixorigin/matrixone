@@ -27,7 +27,7 @@ func sumPushdownInput(expr *plan.Expr) *plan.Expr {
 		return nil
 	}
 	fn := expr.GetF()
-	if fn == nil || fn.Func == nil || fn.Func.ObjName != "sum" ||
+	if !IsBuiltinFunction(fn, function.SUM) ||
 		uint64(fn.Func.Obj)&function.Distinct != 0 || len(fn.Args) != 1 || fn.Args[0] == nil {
 		return nil
 	}
@@ -413,7 +413,7 @@ func addAnyValue(expr *plan.Expr, agg *plan.Node, builder *QueryBuilder) {
 	idx := -1
 	for i := range agg.AggList {
 		fun, _ := agg.AggList[i].Expr.(*plan.Expr_F)
-		if fun.F.Func.ObjName != "any_value" {
+		if !IsBuiltinFunction(fun.F, function.ANY_VALUE) {
 			continue
 		}
 		colAgg := fun.F.Args[0].Expr.(*plan.Expr_Col)
@@ -525,6 +525,25 @@ func fullTextMatchReferencesTag(expr *plan.Expr, tag int32) bool {
 	return false
 }
 
+// Aggregate pullup can remove every input row of a group before the aggregate
+// evaluates. Admit only inputs whose evaluation is total across that boundary.
+// Function metadata does not cover every execution-time error, so do not try to
+// whitelist individual scalar functions here.
+func aggPullupHasOnlyTotalInputs(agg *plan.Node) bool {
+	for _, aggregate := range agg.AggList {
+		fn := aggregate.GetF()
+		if fn == nil {
+			return false
+		}
+		for _, input := range fn.Args {
+			if input.GetCol() == nil && input.GetLit() == nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func applyAggPullup(rootID int32, join, agg, leftScan, rightScan *plan.Node, builder *QueryBuilder) bool {
 	//rightcol must be primary key of right table
 	// or we  add rowid in group by, implement this in the future
@@ -590,6 +609,10 @@ func applyAggPullup(rootID int32, join, agg, leftScan, rightScan *plan.Node, bui
 	}
 
 	if agg.Stats.Outcnt/leftScan.Stats.Outcnt < join.Stats.Outcnt/agg.Stats.Outcnt || join.Stats.Selectivity > 0.95 {
+		return false
+	}
+
+	if !aggPullupHasOnlyTotalInputs(agg) {
 		return false
 	}
 

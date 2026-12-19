@@ -20,7 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestGetEmptyResultKind(t *testing.T) {
+func TestTraitsEmptyResult(t *testing.T) {
 	for _, tt := range []struct {
 		name string
 		ids  []int64
@@ -51,17 +51,20 @@ func TestGetEmptyResultKind(t *testing.T) {
 			name: "unsupported",
 			ids: []int64{
 				AggIdOfAvgTwCache, AggIdOfAvgTwResult, AggIdOfBitmapConstruct,
-				AggIdOfBitmapOr, AggIdOfHllAdd, AggIdOfHllMerge,
+				AggIdOfBitmapOr, AggIdOfHllAdd, AggIdOfHllMerge, AggIdOfVectorMatmul,
 			},
 			want: EmptyResultUnsupported,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			for _, id := range tt.ids {
-				require.Equal(t, tt.want, GetEmptyResultKind(id), "aggregate ID %d", id)
+				require.Equal(t, tt.want, TraitsOf(id).EmptyResult, "aggregate ID %d", id)
 			}
 		})
 	}
 
-	require.Equal(t, EmptyResultUnsupported, GetEmptyResultKind(-1))
+	// An id without an entry, such as a UDA's or an internal aggregate's,
+	// never has its empty result synthesized.
+	require.Equal(t, EmptyResultUnsupported, TraitsOf(-1).EmptyResult)
+	require.Equal(t, EmptyResultUnsupported, TraitsOf(AggIdOfCountNullRows).EmptyResult)
 }

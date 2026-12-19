@@ -69,8 +69,11 @@ func (builder *QueryBuilder) pushDownGroupedMeasures(rootID int32) int32 {
 		}
 		join := builder.qry.Nodes[n.Children[0]]
 		if parents[join.NodeId] != 1 || join.NodeType != plan.Node_JOIN ||
-			join.JoinType != plan.Node_INNER || len(join.Children) != 2 ||
+			(join.JoinType != plan.Node_INNER && join.JoinType != plan.Node_LEFT) || len(join.Children) != 2 ||
 			joinNodeHasLocalSemantics(join) || join.FilterIsBarrier || builder.joinOwnsConstantDiagnostic(join) {
+			return id
+		}
+		if builder.pushRangeCount(n, join, parents, outputs) || join.JoinType != plan.Node_INNER {
 			return id
 		}
 		for side := range join.Children {
@@ -298,20 +301,20 @@ func (builder *QueryBuilder) pushGroupedMeasureSide(
 func (builder *QueryBuilder) canPreaggregateMeasure(measure *plan.Expr, factTags map[int32]bool) bool {
 	fn := measure.GetF()
 	if fn == nil || fn.Func == nil || len(fn.Args) != 1 || fn.Args[0] == nil ||
-		uint64(fn.Func.Obj)&function.Distinct != 0 || len(fn.AggConfig) != 0 ||
-		fn.AggConfigType != plan.AggregateConfigType_AGG_CONFIG_NONE {
+		uint64(fn.Func.Obj)&function.Distinct != 0 || fn.AggConfig != nil {
 		return false
 	}
 	arg := fn.Args[0]
-	switch fn.Func.ObjName {
-	case "sum":
+	fid, _ := BuiltinFunctionID(fn)
+	switch fid {
+	case function.SUM:
 		if !types.T(arg.Typ.Id).IsDecimal() || arg.Typ.Width > 38 || measure.Typ.Width < arg.Typ.Width+20 {
 			return false
 		}
 		if _, total := builder.groupedSumIntegerDigits(arg, factTags); !total {
 			return false
 		}
-	case "min", "max":
+	case function.MIN, function.MAX:
 		// Extrema of exact values combine without widening or reordering errors.
 		// A direct column cannot introduce a new error on an unmatched fact row.
 		col := arg.GetCol()
@@ -330,11 +333,12 @@ func (builder *QueryBuilder) groupedSumKeyIsConstant(id int32, key *plan.Expr) b
 	if n.NodeType == plan.Node_TABLE_SCAN {
 		for _, pred := range n.FilterList {
 			fn := pred.GetF()
-			if fn == nil || fn.Func == nil || fn.Func.ObjName != "=" || len(fn.Args) != 2 {
+			if fn == nil || fn.Func == nil || !IsEqualFunc(fn.Func.Obj) || len(fn.Args) != 2 ||
+				fn.Args[0] == nil || fn.Args[1] == nil || !sqlEqualityJoinUsesOneIdentityDomain(fn.Args[0].Typ, fn.Args[1].Typ) {
 				continue
 			}
 			for i, arg := range fn.Args {
-				if col := arg.GetCol(); col != nil && col.RelPos == key.GetCol().RelPos && col.ColPos == key.GetCol().ColPos {
+				if col := arg.GetCol(); col != nil && sqlEqualityJoinUsesOneIdentityDomain(arg.Typ, key.Typ) && col.RelPos == key.GetCol().RelPos && col.ColPos == key.GetCol().ColPos {
 					if lit := fn.Args[1-i].GetLit(); lit != nil && !lit.Isnull && lit.Src == nil {
 						return true
 					}

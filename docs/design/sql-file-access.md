@@ -88,6 +88,23 @@ session owner, propagated into child SQL and the existing process wire fields,
 and rechecked at resource acquisition. No user expression can set the storage
 owner's authority. A Datalink cannot retain a role grant across statements.
 
+A Datalink reading an external file through a configured named service
+bypasses shared caches. Another instance can delete the object or reuse its
+name without invalidating this reader's cached ranges or whole file. A warm
+range may therefore cost an additional GET. A cancelable read on a named
+HDFS service opens a separate client for the stream. This adds a NameNode
+connection and handshake, but lets a canceled query interrupt its own
+metadata and data sockets without closing the borrowed service. Retrying
+another replica preserves the query's cancellation or deadline error.
+Ordinary FileService reads still reuse connections and cache immutable objects.
+
+Concurrent HDFS writes use separate clients so cancellation can interrupt
+one write's metadata and data connections without disrupting another write.
+The service keeps at most one idle write client for reuse. Closing the service
+interrupts reads and stops new writes. An admitted write can still publish
+or clean up its temporary file after service close. If cancellation interrupts
+cleanup, removal gets one more attempt with a five-second timeout.
+
 SQL statement identity remains the caller's identity, including target DEFAULT
 expressions, source Datalinks, metadata views, provenance probes and deletes.
 Index maintenance cannot change that identity. Fulltext2 CREATE, compaction and

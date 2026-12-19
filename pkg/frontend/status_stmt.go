@@ -44,21 +44,67 @@ func databaseWasCreated(runResult *util.RunResult) bool {
 func grantDatabaseOwnershipAfterCreate(
 	ctx context.Context,
 	ses *Session,
-	stmt tree.Statement,
+	stmt *tree.CreateDatabase,
 	runResult *util.RunResult,
 ) error {
 	if !databaseWasCreated(runResult) {
 		return nil
 	}
-	return doGrantPrivilegeImplicitly(ctx, ses, stmt)
+	return grantImplicitOwnership(ctx, ses, tree.OBJECT_TYPE_DATABASE, &tree.PrivilegeLevel{
+		Level: tree.PRIVILEGE_LEVEL_TYPE_DATABASE, DbName: string(stmt.Name),
+	})
+}
+
+// openStatementExport initializes the export owner with the wrapped query's
+// schema. The caller supplies mrs because EXPLAIN has a distinct client schema.
+func openStatementExport(ses *Session, execCtx *ExecCtx, mrs *MysqlResultSet) (err error) {
+	ep := ses.GetExportConfig()
+	columns, err := execCtx.cw.GetColumns(execCtx.reqCtx)
+	if err != nil {
+		ses.Error(execCtx.reqCtx,
+			"Failed to get columns from computation handler",
+			zap.Error(err))
+		return err
+	}
+	for _, c := range columns {
+		mysqlc := c.(Column)
+		mrs.AddColumn(mysqlc)
+	}
+	freezeResultMetadata(execCtx.runner)
+
+	ep.DefaultBufSize = getPu(ses.GetService()).SV.ExportDataDefaultFlushSize
+	initExportFileParam(ep, mrs)
+	ep.mrs = mrs
+	ep.ctx = execCtx.reqCtx
+	ep.init()
+	ep.service = ses.GetService()
+	return openNewFile(ep.ctx, ep, mrs)
+}
+
+// finishStatementExport is the sole terminal owner for a statement export.
+func finishStatementExport(ses *Session, ep *ExportConfig, completed bool, err error) error {
+	// A producer panic skips the ordered drain. Abort before joining abandoned
+	// publishers; the panic continues to the outer recovery boundary.
+	cause := err
+	if !completed && cause == nil {
+		cause = context.Canceled
+	}
+	err = ep.finish(cause)
+	if ep.auditEnabled && ses.tStmt != nil {
+		ses.tStmt.UpdateOutfileReceipt(
+			outfileFormat(ep.userConfig),
+			ep.auditBytesWritten,
+			ep.auditRowsWritten,
+			completed && err == nil,
+		)
+	}
+	return err
 }
 
 // executeStatusStmt run the statement that responses status t
 func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 	var loadLocalErrGroup *errgroup.Group
 	var loadLocalWaited bool
-	var columns []interface{}
-	execCtx.persistentDropTableTargets = nil
 
 	mrs := ses.GetMysqlResultSet()
 	ep := ses.GetExportConfig()
@@ -136,44 +182,9 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 		if ep.needExportToFile() {
 			exportCompleted := false
 			defer func() {
-				// A producer panic skips the ordered drain. Abort before joining
-				// abandoned publishers; the panic continues to the existing outer
-				// recovery boundary without changing its payload.
-				cause := err
-				if !exportCompleted && cause == nil {
-					cause = context.Canceled
-				}
-				err = ep.finish(cause)
-				if ep.auditEnabled && ses.tStmt != nil {
-					ses.tStmt.UpdateOutfileReceipt(
-						outfileFormat(ep.userConfig),
-						ep.auditBytesWritten,
-						ep.auditRowsWritten,
-						exportCompleted && err == nil,
-					)
-				}
+				err = finishStatementExport(ses, ep, exportCompleted, err)
 			}()
-			columns, err = execCtx.cw.GetColumns(execCtx.reqCtx)
-			if err != nil {
-				ses.Error(execCtx.reqCtx,
-					"Failed to get columns from computation handler",
-					zap.Error(err))
-				return
-			}
-			for _, c := range columns {
-				mysqlc := c.(Column)
-				mrs.AddColumn(mysqlc)
-			}
-			freezeResultMetadata(execCtx.runner)
-
-			// open new file
-			ep.DefaultBufSize = getPu(ses.GetService()).SV.ExportDataDefaultFlushSize
-			initExportFileParam(ep, mrs)
-			ep.mrs = mrs
-			ep.ctx = execCtx.reqCtx
-			ep.init()
-			ep.service = ses.GetService()
-			if err = openNewFile(ep.ctx, ep, mrs); err != nil {
+			if err = openStatementExport(ses, execCtx, mrs); err != nil {
 				return
 			}
 
@@ -202,47 +213,11 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 		} else {
 			return moerr.NewInternalError(execCtx.reqCtx, "select without it generates the result rows")
 		}
-	case *tree.CreateTable:
-		runBegin := time.Now()
-		if execCtx.runResult, err = execCtx.runner.Run(0); err != nil {
-			return
-		}
-		// only log if run time is longer than 1s
-		if time.Since(runBegin) > time.Second {
-			ses.Infof(execCtx.reqCtx, "time of Exec.Run : %s", time.Since(runBegin).String())
-		}
-
-		// grant privilege implicitly
-		// must execute after run to get table id
-		err = doGrantPrivilegeImplicitly(execCtx.reqCtx, ses, st)
-		if err != nil {
-			return
-		}
-
 	default:
-		//change privilege
-		switch st := execCtx.stmt.(type) {
-		case *tree.DropTable:
-			execCtx.persistentDropTableTargets = capturePersistentDropTableTargets(
-				ses, st, execCtx.effectiveTxnDefaultDatabase,
-			)
-			ses.InvalidatePrivilegeCache()
-			// must execute before run to get database id or table id
-			if err = doRevokePrivilegeImplicitly(
-				execCtx.reqCtx, ses, st, execCtx.persistentDropTableTargets,
-				execCtx.effectiveTxnDefaultDatabase,
-			); err != nil {
-				return
-			}
-
-		case *tree.DropDatabase:
-			ses.InvalidatePrivilegeCache()
-			// must execute before run to get database id or table id
-			if err = doRevokePrivilegeImplicitly(execCtx.reqCtx, ses, st, nil, ""); err != nil {
-				return
-			}
-
-		case *tree.DropIndex, *tree.DropView, *tree.DropPropertyGraph, *tree.DropSequence,
+		// DROP removes privileges by the logical object ID in its transaction.
+		// The frontend only invalidates the cached authorization decision.
+		switch execCtx.stmt.(type) {
+		case *tree.DropTable, *tree.DropDatabase, *tree.DropIndex, *tree.DropView, *tree.DropPropertyGraph, *tree.DropSequence,
 			*tree.CreateUser, *tree.DropUser, *tree.AlterUser, *tree.RenameUser,
 			*tree.CreateRole, *tree.DropRole,
 			*tree.Revoke, *tree.Grant,
@@ -310,12 +285,16 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 		if time.Since(runBegin) > time.Second {
 			ses.Infof(execCtx.reqCtx, "time of Exec.Run : %s", time.Since(runBegin).String())
 		}
-		switch execCtx.stmt.(type) {
+		switch st := execCtx.stmt.(type) {
 		case *tree.CreateDatabase:
-			// must execute after run to get database id
-			err = grantDatabaseOwnershipAfterCreate(execCtx.reqCtx, ses, st, execCtx.runResult)
-			if err != nil {
-				return
+			return grantDatabaseOwnershipAfterCreate(execCtx.reqCtx, ses, st, execCtx.runResult)
+		case *tree.CreateTable:
+			// Temporary tables and IF NOT EXISTS no-ops have no persistent target.
+			if execCtx.runResult != nil && execCtx.runResult.CreatedTable != nil {
+				target := execCtx.runResult.CreatedTable
+				return grantImplicitOwnership(execCtx.reqCtx, ses, tree.OBJECT_TYPE_TABLE, &tree.PrivilegeLevel{
+					Level: tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE, DbName: target.Database, TabName: target.Name,
+				})
 			}
 		}
 	}
@@ -323,33 +302,18 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 	return
 }
 
-// capturePersistentDropTableTargets classifies every DROP TABLE target while
-// the session's temporary aliases still exist. Both the pre-execution
-// ownership revoke and the post-execution dynamic-table cleanup must consume
-// this same snapshot: dropTableSingle removes temporary aliases as it runs.
-func capturePersistentDropTableTargets(
-	ses FeSession,
-	st *tree.DropTable,
-	defaultDatabase string,
-) tree.TableNames {
+// A mixed DROP needs persistent DDL admission even when a temporary alias
+// shadows one of its targets. Resolve aliases before execution removes them.
+func dropsPersistentTable(ses FeSession, st *tree.DropTable, defaultDatabase string) bool {
 	if st == nil || st.Temporary {
-		return nil
+		return false
 	}
-	if ses == nil {
-		return st.Names
-	}
-
-	targets := make(tree.TableNames, 0, len(st.Names))
 	for _, name := range st.Names {
-		if name == nil {
-			continue
+		if name != nil && !isSessionTemporaryTable(ses, name, defaultDatabase) {
+			return true
 		}
-		if isSessionTemporaryTable(ses, name, defaultDatabase) {
-			continue
-		}
-		targets = append(targets, name)
 	}
-	return targets
+	return false
 }
 
 func isSessionTemporaryTable(ses FeSession, name *tree.TableName, defaultDatabase string) bool {

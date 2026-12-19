@@ -169,12 +169,10 @@ func (m *MockCompilerContext) ResolveVariable(varName string, isSystemVar, isGlo
 		return "SORT", nil
 	case "probe_limit":
 		return int64(20), nil
-	case "hnsw_prefilter_exact_threshold":
-		return int64(5000), nil
 	case "ivf_candidate_factor":
 		return int64(4), nil
-	case "vector_auto_exact_rows":
-		return int64(10000), nil
+	case "vector_membership_ratio":
+		return float64(0.01), nil
 	case "vector_auto_exact_blocks":
 		return int64(0), nil
 	case "div_precision_increment":
@@ -530,6 +528,38 @@ func NewMockCompilerContext(isDml bool, proc *process.Process) *MockCompilerCont
 		viewCfg: ViewCfg{
 			sql: "select n_name from nation where n_nationkey > ?",
 			db:  "tpch",
+		},
+	}
+
+	// TPC-H Q15's view, a copy of it under another name, and a view whose
+	// rows are not deterministic: the cases of view expansion reuse.
+	revenueCols := []col{
+		{"supplier_no", types.T_int32, false, 0, 0},
+		{"total_revenue", types.T_decimal128, false, 38, 4},
+	}
+	for _, name := range []string{"revenue0", "revenue1"} {
+		tpchSchema[name] = &Schema{
+			cols:   revenueCols,
+			isView: true,
+			viewCfg: ViewCfg{
+				sql: "create view " + name + " (supplier_no, total_revenue) as " +
+					"select l_suppkey, sum(l_extendedprice * (1 - l_discount)) from lineitem " +
+					"where l_shipdate >= date '1995-12-01' and l_shipdate < date '1995-12-01' + interval '3' month " +
+					"group by l_suppkey",
+				db: "tpch",
+			},
+		}
+	}
+	tpchSchema["random_revenue"] = &Schema{
+		cols: []col{
+			{"supplier_no", types.T_int32, false, 0, 0},
+			{"r", types.T_float64, false, 0, 0},
+		},
+		isView: true,
+		viewCfg: ViewCfg{
+			sql: "create view random_revenue (supplier_no, r) as " +
+				"select l_suppkey, sum(l_extendedprice) * rand() from lineitem group by l_suppkey",
+			db: "tpch",
 		},
 	}
 

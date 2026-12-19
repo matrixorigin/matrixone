@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/spillio"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/udaexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -683,9 +684,6 @@ func (ctr *container) writeSpillRecord(
 		fullFlags[nthBatch] = bktFlags
 	}
 	for _, ag := range ctr.aggList {
-		// Generic spill is local state, so retain GROUP_CONCAT source rows even
-		// when this operator is currently connected to a legacy partial peer.
-		aggexec.SetGroupConcatSourceRowWire(ag, true)
 		if fullFlags != nil {
 			// The stable intermediate format predates the bounded spill codec and
 			// accepts one flag slice per aggregate chunk. Legacy callers do not
@@ -719,6 +717,9 @@ func (ctr *container) spillDataToDisk(proc *process.Process, opAnalyzer process.
 // retainInput is used only when retrying a partially consumed input batch.
 func (ctr *container) spillDataToDiskWithInput(proc *process.Process, opAnalyzer process.Analyzer, parentBkt *spillBucket, retainInput bool) (int64, int64, error) {
 	if err, canceled := vm.CancelCheck(proc); canceled {
+		return 0, 0, err
+	}
+	if err := ctr.spillError(); err != nil {
 		return 0, 0, err
 	}
 	// Once exact-key spill owns any COUNT(DISTINCT) state, no generic group
@@ -1129,7 +1130,7 @@ func (ctr *container) retrySpillReloadRecord(
 	// A capacity rejection, unlike the local spill threshold, proves that the
 	// current terminal work set cannot grow safely. Preserve the original
 	// requested/used/limit error once no further partition can release it.
-	if !canRepartitionGroupSpill(bkt) {
+	if !canRepartitionGroupSpill(bkt) || !ctr.canSpill() {
 		return false, cause
 	}
 
@@ -1291,9 +1292,7 @@ reloadLoop:
 		hashBytesBefore := ctr.hr.Hash.Size()
 		hashKeyVecs := ctr.hashKeyVectors(gbBatch.Vecs)
 		var preview groupInsertPreview
-		err := ctr.hr.TxnItr.PreviewInsert(
-			0, rowCount, hashKeyVecs,
-			ctr.hr.Hash.GroupCount(), &ctr.hr.insertPlan)
+		err := ctr.previewGroups(0, rowCount, hashKeyVecs, nil)
 		if err == nil {
 			preview.values = ctr.hr.insertPlan.Values()
 			preview.inserted = ctr.hr.insertPlan.Inserted()
@@ -1420,6 +1419,12 @@ func (ctr *container) getNextFinalResult(
 	ctr.currBatchIdx += 1
 
 	if curr == 0 {
+		// Once input is exhausted each bucket owns independent result
+		// vectors. Drop its lookup table before Flush and downstream work;
+		// any subsequent spill bucket builds a new table in loadSpilledData.
+		if ctr.inputDone {
+			ctr.hr.Free0()
+		}
 		// flush aggs final result to vectors, all aggs follow groupby columns.
 		if !ctr.aggPlan.Derived() {
 			for _, ag := range ctr.aggList {
@@ -1589,8 +1594,8 @@ func (ctr *container) needAdaptiveSpill(
 
 // needAdaptiveSpillForChunk is the check made for every input chunk which adds
 // groups. A chunk well below the last advisory limit keeps it: the limit is
-// advisory, the allocation ledger stays the hard boundary, and the per-batch
-// check refreshes the limit. Asking the CN budget for every chunk made all
+// advisory, the allocation ledger stays the hard boundary, and a full batch's
+// worth of rows refreshes the limit. Asking the CN budget for every chunk made all
 // group workers of a statement queue on its locks.
 func (ctr *container) needAdaptiveSpillForChunk(
 	opAnalyzer process.Analyzer,
@@ -1650,15 +1655,69 @@ func (ctr *container) needAdaptiveSpillForGrowth(
 	return spill, nil
 }
 
-func (ctr *container) shouldSpill(
-	opAnalyzer process.Analyzer,
-) (bool, error) {
+func (ctr *container) shouldSpill(opAnalyzer process.Analyzer) (bool, error) {
+	return ctr.shouldSpillAtBoundary(opAnalyzer, true)
+}
+
+func (ctr *container) shouldSpillAtBoundary(opAnalyzer process.Analyzer, refresh bool) (bool, error) {
+	if !ctr.canSpill() {
+		return false, nil
+	}
 	staticSpill := ctr.needSpill(opAnalyzer)
+	if !refresh {
+		adaptiveSpill, err := ctr.needAdaptiveSpillForChunk(opAnalyzer, 0)
+		return staticSpill || adaptiveSpill, err
+	}
 	adaptiveSpill, err := ctr.needAdaptiveSpill(opAnalyzer)
 	if err != nil {
 		return false, err
 	}
 	return staticSpill || adaptiveSpill, nil
+}
+
+// prepareUdas makes the program of each user-defined aggregate of
+// ctr.aggExprs, in proc.
+func (ctr *container) prepareUdas(proc *process.Process) error {
+	ctr.freeUdas()
+	for i, ag := range ctr.aggExprs {
+		if ag.GetAggID() != aggexec.AggIdOfUda {
+			continue
+		}
+		if ctr.udas == nil {
+			ctr.udas = make([]*udaexec.Program, len(ctr.aggExprs))
+		}
+		p, err := udaexec.New(proc, ag.GetExtraConfig(), ctr.expressionAllocation)
+		if err != nil {
+			return err
+		}
+		ctr.udas[i] = p
+	}
+	return nil
+}
+
+func (ctr *container) freeUdas() {
+	for _, p := range ctr.udas {
+		if p != nil {
+			p.Free()
+		}
+	}
+	ctr.udas = nil
+}
+
+// spillError: a spill merges the partial states it reloads, so an aggregate
+// whose states do not merge (a user-defined aggregate without COMBINEFUNC)
+// keeps the operator from spilling; the memory budget then fails the query.
+func (ctr *container) spillError() error {
+	for _, agg := range ctr.aggList {
+		if err := aggexec.MergeError(agg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (ctr *container) canSpill() bool {
+	return ctr.spillError() == nil
 }
 
 func (ctr *container) makeAggList(aggExprs []aggexec.AggFuncExecExpression) ([]aggexec.GroupAggFuncExec, error) {
@@ -1748,14 +1807,18 @@ func (ctr *container) makeAggListWithAllocationMode(
 		for j, arg := range agExpr.GetArgExpressions() {
 			typs[j] = types.MustTypeFromPlan(arg.Typ)
 		}
-		if singleGroup {
+		if i < len(ctr.udas) && ctr.udas[i] != nil {
+			aggList[i], err = aggexec.MakeDefinedGroupAgg(
+				ctr.mp, ctr.udas[i].Definition, agExpr.GetAggID(), agExpr.IsDistinct(),
+				singleGroup, allocation, agExpr.GetExtraConfig(), typs...)
+		} else if singleGroup {
 			aggList[i], err = aggexec.MakeSingleGroupAgg(
 				ctr.mp, agExpr.GetAggID(), agExpr.IsDistinct(), allocation,
-				agExpr.GetExtraInformation(), typs...)
+				agExpr.GetExtraConfig(), typs...)
 		} else {
 			aggList[i], err = aggexec.MakeGroupAgg(
 				ctr.mp, agExpr.GetAggID(), agExpr.IsDistinct(), allocation,
-				agExpr.GetExtraInformation(), typs...)
+				agExpr.GetExtraConfig(), typs...)
 		}
 		if err != nil {
 			freeAggListPartial(aggList, i)
@@ -1799,10 +1862,4 @@ func freeAggListPartial(aggList []aggexec.GroupAggFuncExec, n int) {
 // freeAggList frees all aggregators in the list.
 func freeAggList(aggList []aggexec.GroupAggFuncExec) {
 	freeAggListPartial(aggList, len(aggList))
-}
-
-// groupConcatSourceRowWireEnabled reports whether GROUP_CONCAT partials carry
-// their source rows: only when the statement trusts row provenance.
-func groupConcatSourceRowWireEnabled(proc *process.Process) bool {
-	return proc != nil && proc.GroupConcatSourceRowProvenanceTrusted()
 }

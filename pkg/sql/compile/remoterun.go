@@ -614,6 +614,17 @@ func (s *Scope) restoreBinarySetChildren(op vm.Operator) error {
 	if left == nil || left.OpType() != vm.Merge || left.GetOperatorBase().NumChildren() != 0 {
 		return moerr.NewInternalErrorNoCtxf("invalid remote binary set operator %v left input", op.OpType())
 	}
+	if arg, ok := op.(*intersect.Intersect); ok {
+		// A direct connector to the single probe input proves that this
+		// owner can stop it. Shared dispatchers are not private inputs.
+		arg.SharedProbe = true
+		probe := left.(*merge.Merge)
+		if probe.Partial && probe.StartIDX == 0 && probe.EndIDX == 1 &&
+			len(s.PreScopes) > 0 && len(s.Proc.Reg.MergeReceivers) > 0 {
+			conn, ok := s.PreScopes[0].RootOp.(*connector.Connector)
+			arg.SharedProbe = !ok || conn.Reg != s.Proc.Reg.MergeReceivers[0]
+		}
+	}
 	right.GetOperatorBase().SetChild(nil, 0)
 	right.GetOperatorBase().ResetChildren()
 	op.AppendChild(left)
@@ -627,6 +638,9 @@ func (s *Scope) restoreBinarySetChildren(op vm.Operator) error {
 func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *scopeContext, ctxId int32) (int32, *pipeline.Instruction, error) {
 	if op.OpType() == vm.Dependent {
 		return -1, nil, moerr.NewNotSupportedNoCtx("dependent programs require the coordinator execution owner")
+	}
+	if op.OpType() == vm.MembershipCollect {
+		return -1, nil, moerr.NewNotSupportedNoCtx("membership collectors run with their local hash build")
 	}
 	opBase := op.GetOperatorBase()
 	in := &pipeline.Instruction{
@@ -933,6 +947,8 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			Types:               convertToPlanTypes(t.GroupByTypes),
 			EmptyGroupingSetIds: t.EmptyGroupingSetIDs,
 			EmptyGroupingSet:    t.EmptyGroupingSet,
+			PartialHashMode:     t.PartialHashMode,
+			PartialKeyNullable:  t.PartialKeyNullable,
 		}
 		in.ProjectList = t.ProjectList
 		EncodeMergeGroup(t, in.Agg)
@@ -1046,6 +1062,7 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			DedupColTypes:             t.DedupColTypes,
 			DedupKeyExprs:             t.DedupKeyExprs,
 			AuxiliaryRowIdColIdx:      t.AuxiliaryRowIdColIdx,
+			MembershipProbe:           t.MembershipProbe,
 			DelColIdx:                 t.DelColIdx,
 			DedupDeleteMarkerColIdx:   t.DedupDeleteMarkerColIdx,
 			DedupDeleteKeepColIdxList: t.DedupDeleteKeepColIdxList,
@@ -1129,6 +1146,9 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 	case *apply.Apply:
 		if len(t.Conditions) != 0 {
 			return ctxId, nil, moerr.NewInternalErrorNoCtx("APPLY with ON predicates must execute on the coordinator")
+		}
+		if t.MembershipSpec != nil {
+			return ctxId, nil, moerr.NewInternalErrorNoCtx("APPLY with a membership runtime filter must execute on the CN that builds it")
 		}
 		relList, colList := getRelColList(t.Result)
 		applySpec, err := remoteIndexSearchScan(t.IndexSearchScan, proc)
@@ -1601,6 +1621,8 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.GroupByTypes = convertToTypes(t.Types)
 		arg.EmptyGroupingSetIDs = t.EmptyGroupingSetIds
 		arg.EmptyGroupingSet = t.EmptyGroupingSet
+		arg.PartialHashMode = t.PartialHashMode
+		arg.PartialKeyNullable = t.PartialKeyNullable
 		arg.ProjectList = opr.ProjectList
 		op = arg
 		DecodeMergeGroup(op.(*group.MergeGroup), opr.Agg)
@@ -1703,6 +1725,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg := hashbuild.NewArgument()
 		t := opr.GetHashBuild()
 		arg.NeedHashMap = t.NeedHashMap
+		arg.MembershipProbe = t.MembershipProbe
 		arg.HashOnPK = t.HashOnPk
 		arg.NeedBatches = t.NeedBatches
 		arg.NeedAllocateSels = t.NeedAllocateSels
@@ -1972,7 +1995,7 @@ func collectAggregateDescriptorFeatures(p *pipeline.Pipeline, features *plan.Rem
 			if wire == nil {
 				continue
 			}
-			agg := aggexec.MakeAggFunctionExpression(wire.Op, wire.Dist, wire.Expr, wire.Config, wire.ConfigType)
+			agg := aggexec.MakeAggFunctionExpression(wire.Op, wire.Dist, wire.Expr, wire.Config)
 			features.JSONOpaqueTextContracts = features.JSONOpaqueTextContracts || isJSONOpaqueGroupConcatAggregate(agg)
 			if isDecimalStatisticalAggregate(agg) {
 				features.DecimalStatisticalResultContracts = true
@@ -2117,11 +2140,10 @@ func convertToPipelineAggregates(ags []aggexec.AggFuncExecExpression) []*pipelin
 	result := make([]*pipeline.Aggregate, len(ags))
 	for i, a := range ags {
 		result[i] = &pipeline.Aggregate{
-			Op:         a.GetAggID(),
-			Dist:       a.IsDistinct(),
-			Expr:       a.GetArgExpressions(),
-			Config:     a.GetExtraConfig(),
-			ConfigType: a.GetConfigType(),
+			Op:     a.GetAggID(),
+			Dist:   a.IsDistinct(),
+			Expr:   a.GetArgExpressions(),
+			Config: a.GetExtraConfig(),
 		}
 		if isDecimalStatisticalAggregate(a) {
 			typ := types.T_float64.ToType().PlanType()
@@ -2135,7 +2157,7 @@ func convertToPipelineAggregates(ags []aggexec.AggFuncExecExpression) []*pipelin
 func convertToAggregates(ags []*pipeline.Aggregate) []aggexec.AggFuncExecExpression {
 	result := make([]aggexec.AggFuncExecExpression, len(ags))
 	for i, a := range ags {
-		result[i] = aggexec.MakeAggFunctionExpression(a.Op, a.Dist, a.Expr, a.Config, a.ConfigType)
+		result[i] = aggexec.MakeAggFunctionExpression(a.Op, a.Dist, a.Expr, a.Config)
 	}
 	return result
 }

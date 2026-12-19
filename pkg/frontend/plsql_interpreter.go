@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 type SpStatus int
@@ -59,6 +60,7 @@ type Interpreter struct {
 	argsType     map[string]plan.Type         // declared SQL type for every parameter
 	outParamMap  map[string]interface{}       // used for storing and updating OUT type arg
 
+	radixMagnitude      bool
 	lastAffectedRows    int64
 	initialAffectedRows int64
 }
@@ -103,9 +105,18 @@ func (interpreter *Interpreter) storedProcedureContext() context.Context {
 }
 
 func (interpreter *Interpreter) evaluateStoredProcedureExpr(e tree.Expr, targetType *plan.Type) (interface{}, error) {
-	ctx := interpreter.storedProcedureContext()
-	interpreter.ctx = ctx
-	return interpreter.evaluateExprInContext(ctx, e, targetType)
+	// Bound ownership: keep only the base procedure-scoped context on the
+	// interpreter. storedProcedureContext returns interpreter.ctx while the
+	// variable-scope pointers are unchanged, so persisting a wrapped context
+	// here would retain one more wrapper on every repeated SET in a loop;
+	// the marker rides a temporary context handed to the evaluation alone
+	// (the same statement-local shape EvalCond uses), and the compile
+	// context is still restored by evaluateExprInContext's deferred
+	// cleanup.
+	interpreter.ctx = interpreter.storedProcedureContext()
+	savedBodyCtx := function.WithPersistedRadixBinding(interpreter.ctx, !interpreter.radixMagnitude)
+	// Only the saved body owns this policy, not the initial CALL arguments.
+	return interpreter.evaluateExprInContext(savedBodyCtx, e, targetType)
 }
 
 func (interpreter *Interpreter) evaluateExprInContext(ctx context.Context, e tree.Expr, targetType *plan.Type) (interface{}, error) {
@@ -151,11 +162,13 @@ func (interpreter *Interpreter) GetStatementString(input tree.Statement) string 
 func (interpreter *Interpreter) executeSQL(sql string) (spResult, error) {
 	interpreter.bh.ClearExecResultSet()
 	interpreter.ctx = interpreter.storedProcedureContext()
-	if err := interpreter.bh.Exec(interpreter.ctx, sql); err != nil {
+	// executeSQL compiles persisted procedure body text, not CALL-site arguments.
+	savedBodyCtx := function.WithPersistedRadixBinding(interpreter.ctx, !interpreter.radixMagnitude)
+	if err := interpreter.bh.Exec(savedBodyCtx, sql); err != nil {
 		return spResult{status: SpNotOk}, err
 	}
 	interpreter.recordAffectedRows()
-	erArray, err := getResultSet(interpreter.ctx, interpreter.bh)
+	erArray, err := getResultSet(savedBodyCtx, interpreter.bh)
 	if err != nil {
 		return spResult{status: SpNotOk}, err
 	}
@@ -303,16 +316,44 @@ func (interpreter *Interpreter) EvalCond(cond string) (int, error) {
 
 	interpreter.bh.ClearExecResultSet()
 	interpreter.ctx = interpreter.storedProcedureContext()
-	err := interpreter.bh.Exec(interpreter.ctx, "select "+cond)
+	// Conditions bind under the saved body's own authoring policy.
+	savedBodyCtx := function.WithPersistedRadixBinding(interpreter.ctx, !interpreter.radixMagnitude)
+	err := interpreter.bh.Exec(savedBodyCtx, "select "+cond)
 	if err != nil {
 		return 0, err
 	}
-	erArray, err := getResultSet(interpreter.ctx, interpreter.bh)
+	erArray, err := getResultSet(savedBodyCtx, interpreter.bh)
 	if err != nil {
 		return 0, err
 	}
 
 	if execResultArrayHasData(erArray) {
+		isNull, err := erArray[0].ColumnIsNull(interpreter.ctx, 0, 0)
+		if err != nil {
+			return 0, err
+		}
+		if isNull {
+			// SQL NULL is not true for procedure loop and branch conditions.
+			return 0, nil
+		}
+		if mrs, ok := erArray[0].(*MysqlResultSet); ok {
+			column, err := mrs.GetColumn(interpreter.ctx, 0)
+			if err != nil {
+				return 0, err
+			}
+			switch column.ColumnType() {
+			case defines.MYSQL_TYPE_FLOAT, defines.MYSQL_TYPE_DOUBLE,
+				defines.MYSQL_TYPE_DECIMAL, defines.MYSQL_TYPE_NEWDECIMAL:
+				cond, err := mrs.GetFloat64(interpreter.ctx, 0, 0)
+				if err != nil {
+					return 0, err
+				}
+				if cond != 0 {
+					return 1, nil
+				}
+				return 0, nil
+			}
+		}
 		cond, err := erArray[0].GetInt64(interpreter.ctx, 0, 0)
 		if err != nil {
 			return 0, err
@@ -333,10 +374,11 @@ func (interpreter *Interpreter) EvalCaseWhenCond(cond string) (int, bool, error)
 
 	interpreter.bh.ClearExecResultSet()
 	interpreter.ctx = interpreter.storedProcedureContext()
-	if err := interpreter.bh.Exec(interpreter.ctx, "select "+cond); err != nil {
+	savedBodyCtx := function.WithPersistedRadixBinding(interpreter.ctx, !interpreter.radixMagnitude)
+	if err := interpreter.bh.Exec(savedBodyCtx, "select "+cond); err != nil {
 		return 0, false, err
 	}
-	erArray, err := getResultSet(interpreter.ctx, interpreter.bh)
+	erArray, err := getResultSet(savedBodyCtx, interpreter.bh)
 	if err != nil {
 		return 0, false, err
 	}
@@ -547,7 +589,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (spResult, error)
 			if err != nil {
 				return spResult{status: SpNotOk}, err
 			}
-			if condVal == 1 {
+			if condVal != 0 {
 				return spResult{}, nil
 			}
 		}
@@ -605,7 +647,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (spResult, error)
 		if err != nil {
 			return spResult{status: SpNotOk}, err
 		}
-		if condVal != 1 {
+		if condVal == 0 {
 			return spResult{}, nil
 		}
 		result, err := interpreter.interpretStatements(st.Body)
@@ -619,7 +661,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (spResult, error)
 		if err != nil {
 			return spResult{status: SpNotOk}, err
 		}
-		if condVal == 1 {
+		if condVal != 0 {
 			return interpreter.interpretStatements(st.Body)
 		}
 		for _, elifStmt := range st.Elifs {

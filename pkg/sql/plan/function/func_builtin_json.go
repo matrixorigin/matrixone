@@ -272,6 +272,9 @@ func (op *opBuiltInJsonContains) jsonContains(parameters []*vector.Vector, resul
 	if hasPath {
 		pathWrapper = vector.GenerateFunctionStrParameter(parameters[2])
 	}
+	constantPath := hasPath && parameters[2].IsConst()
+	var cachedPath bytejson.Path
+	pathCached := false
 
 	for i := uint64(0); i < uint64(length); i++ {
 		targetBytes, targetNull := targetWrapper.GetStrValue(i)
@@ -300,9 +303,18 @@ func (op *opBuiltInJsonContains) jsonContains(parameters []*vector.Vector, resul
 				}
 				continue
 			}
-			path, err := types.ParseStringToPath(string(pathBytes))
-			if err != nil || !path.IsSimple() {
-				return moerr.NewInvalidArg(proc.Ctx, "json_contains", "invalid path expression")
+			var path bytejson.Path
+			if constantPath && pathCached {
+				path = cachedPath
+			} else {
+				path, err = types.ParseStringToPath(string(pathBytes))
+				if err != nil || !path.IsSimple() {
+					return moerr.NewInvalidArg(proc.Ctx, "json_contains", "invalid path expression")
+				}
+				if constantPath {
+					cachedPath = path
+					pathCached = true
+				}
 			}
 			var exists bool
 			target, exists = target.QuerySimpleContainPath(&path)
@@ -2001,6 +2013,16 @@ func newOpBuiltInJsonType() *opBuiltInJsonType {
 
 func (op *opBuiltInJsonType) jsonType(params []*vector.Vector, result vector.FunctionResultWrapper,
 	proc *process.Process, length int) error {
+	return op.jsonTypeWithUint64Label(params, result, proc, length, "UNSIGNED INTEGER")
+}
+
+func (op *opBuiltInJsonType) jsonTypeLegacy(params []*vector.Vector, result vector.FunctionResultWrapper,
+	proc *process.Process, length int) error {
+	return op.jsonTypeWithUint64Label(params, result, proc, length, "INTEGER")
+}
+
+func (op *opBuiltInJsonType) jsonTypeWithUint64Label(params []*vector.Vector, result vector.FunctionResultWrapper,
+	proc *process.Process, length int, uint64Label string) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	jsonVec := params[0]
 	isBinary := jsonVec.GetType().Oid == types.T_json
@@ -2025,6 +2047,10 @@ func (op *opBuiltInJsonType) jsonType(params []*vector.Vector, result vector.Fun
 			}
 		}
 		tn := bj.TYPE()
+		if bj.Type == bytejson.TpCodeUint64 {
+			// Select the SQL label at the registered overload, outside the row loop.
+			tn = uint64Label
+		}
 		if tn == "LITERAL" {
 			if bj.Data[0] == bytejson.LiteralNull {
 				tn = "NULL"

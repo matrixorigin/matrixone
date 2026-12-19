@@ -20,7 +20,6 @@ import (
 	"hash/crc32"
 
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/common/system"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -320,13 +319,12 @@ type IndexConfig struct {
 // pushed-down filters once, before the first round, and to search that selection in every
 // round. With ExtendLists, each round's lists are extended until they hold
 // CandidateFactor × the round's row limit passing entries. With DecideExact, the first
-// round searches every list exactly when at most ExactRows entries pass, or when that
-// reads no more blocks than its lists, or than ExactBlocks.
+// round searches every list exactly when that reads no more blocks than its lists, or
+// than ExactBlocks.
 type IvfFilterSelection struct {
 	ExtendLists     bool
 	CandidateFactor uint64
 	DecideExact     bool
-	ExactRows       uint64
 	ExactBlocks     int64
 	// MaxLists bounds the lists the rounds probe in total; 0 for no bound.
 	MaxLists uint64
@@ -401,11 +399,11 @@ type RuntimeConfig struct {
 	// segment order) or empty when the caller requested no include columns — so a
 	// million-row stream boxes nothing.
 	Emit func(out *SearchOutput) error
+	// EmitDone, when non-nil with Emit, is closed once the Emit consumer stops: the stream
+	// then stops without waiting for its next batch.
+	EmitDone <-chan struct{}
 
-	// Optional raw runtime-filter payload from the build side. IVF search turns
-	// this into either an exact-pk filter or a membership filter for entries.
-	RuntimeFilterData *keycodec.KeyPayload
-	NThreads          uint // Brute Force Index
+	NThreads uint // worker threads: brute-force index; fulltext2 per-query fulltext2_threads_search (0 = GOMAXPROCS)
 
 	// Query-scoped IVF search state. These fields must not be cached on the
 	// shared index object because every query can ask for different output

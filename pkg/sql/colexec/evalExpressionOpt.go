@@ -60,6 +60,12 @@ func GetReadonlyResultFromExpression(
 func getReadonlyResultFromExpression(
 	proc *process.Process,
 	planExpr *plan.Expr, data []*batch.Batch) (vec *vector.Vector, freeMethod func(), err error) {
+	return EvaluateWithTextRows(proc, planExpr, data, nil)
+}
+
+// EvaluateWithTextRows lets constant folding capture the scalar domain before
+// the executor (and the borrowed mask) is released.
+func EvaluateWithTextRows(proc *process.Process, planExpr *plan.Expr, data []*batch.Batch, text *bool) (vec *vector.Vector, freeMethod func(), err error) {
 	var executor ExpressionExecutor
 	if executor, err = NewExpressionExecutor(proc, planExpr); err != nil {
 		return nil, nil, err
@@ -73,6 +79,10 @@ func getReadonlyResultFromExpression(
 		return nil, nil, err
 	}
 
+	if text != nil {
+		r, _ := executorTextRows(executor)
+		*text = r.contains(0)
+	}
 	return vec, executor.Free, nil
 }
 

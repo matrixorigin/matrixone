@@ -43,6 +43,7 @@ func TestRecoverConfiguredReplicaDespiteStaleStartupView(t *testing.T) {
 
 func testRecoverExistingReplicaWithoutRetiredStore(t *testing.T, staleStartupView bool) {
 	t.Helper()
+	acquireRecoveryCluster(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
 	defer cancel()
 	var configs [3]Config
@@ -51,7 +52,7 @@ func testRecoverExistingReplicaWithoutRetiredStore(t *testing.T, staleStartupVie
 	seeds := make([]string, 0, len(configs))
 	for i := range configs {
 		configs[i] = getServiceTestConfig()
-		configs[i].RTTMillisecond = 100
+		configs[i].RTTMillisecond = recoveryRTTMillis
 		configs[i].DataDir = t.TempDir()
 		configs[i].SnapshotExportDir = filepath.Join(configs[i].DataDir, "exported-snapshot")
 		configs[i].FS = vfs.Default
@@ -155,6 +156,7 @@ func testRecoverExistingReplicaWithoutRetiredStore(t *testing.T, staleStartupVie
 	c = services[2]
 	require.True(t, c.store.nh.HasNodeInfo(1, 13))
 	if staleStartupView {
+		waitForRecoveryPeers(t, ctx, []*Service{a, c})
 		// Gossip can omit a newly committed voter. A quorum-backed check
 		// prevents that stale view from permanently skipping its local files.
 		require.False(t, c.store.isSkippedZombie(1, 13))
@@ -185,19 +187,26 @@ func testRecoverExistingReplicaWithoutRetiredStore(t *testing.T, staleStartupVie
 	require.NoError(t, err)
 	wrong := pb.ScheduleCommand{UUID: c.ID(), ServiceType: pb.LogService,
 		ConfigChange: &pb.ConfigChange{ChangeType: pb.StartReplica, Replica: pb.Replica{ShardID: 1, ReplicaID: 12, UUID: c.ID()}}}
-	var term uint64
-	waitForRecovery(t, ctx, "HAKeeper leader", 10*time.Second, time.Second, func(context.Context) bool {
-		for _, service := range []*Service{a, c} {
-			leader, current, err := service.store.isLeaderHAKeeper()
-			if err == nil && leader {
-				term = current
-				return true
+	// C can become the HAKeeper leader after reopening while A still has
+	// a stale connection to it. Submit each batch on the current leader
+	// through the same bounded proposal path as the scheduler.
+	submit := func(commands ...pb.ScheduleCommand) {
+		t.Helper()
+		var leader *store
+		var term uint64
+		waitForRecovery(t, ctx, "HAKeeper leader", 10*time.Second, time.Second, func(context.Context) bool {
+			for _, service := range []*Service{a, c} {
+				isLeader, current, err := service.store.isLeaderHAKeeper()
+				if err == nil && isLeader {
+					leader, term = service.store, current
+					return true
+				}
 			}
-		}
-		return false
-	})
-	_, err = a.store.nh.SyncPropose(ctx, a.store.nh.GetNoOPSession(0), hakeeper.GetUpdateCommandsCmd(term, []pb.ScheduleCommand{wrong}))
-	require.NoError(t, err)
+			return false
+		})
+		require.NoError(t, leader.addScheduleCommands(ctx, term, commands))
+	}
+	submit(wrong)
 	delivered, err := c.haClient.SendLogHeartbeat(ctx, c.store.getHeartbeatMessage())
 	require.NoError(t, err)
 	require.Empty(t, delivered.Commands, "a different store's identity must be rejected at delivery")
@@ -207,8 +216,7 @@ func testRecoverExistingReplicaWithoutRetiredStore(t *testing.T, staleStartupVie
 	start := wrong
 	start.ConfigChange = &pb.ConfigChange{ChangeType: pb.StartReplica, Replica: pb.Replica{ShardID: 1, ReplicaID: 13, UUID: c.ID()}}
 	shutdown := pb.ScheduleCommand{UUID: c.ID(), ServiceType: pb.LogService, ShutdownStore: &pb.ShutdownStore{StoreID: c.ID()}}
-	_, err = a.store.nh.SyncPropose(ctx, a.store.nh.GetNoOPSession(0), hakeeper.GetUpdateCommandsCmd(term, []pb.ScheduleCommand{shutdown, start}))
-	require.NoError(t, err)
+	submit(shutdown, start)
 	delivered, err = c.haClient.SendLogHeartbeat(ctx, c.store.getHeartbeatMessage())
 	require.NoError(t, err)
 	require.Len(t, delivered.Commands, 2)

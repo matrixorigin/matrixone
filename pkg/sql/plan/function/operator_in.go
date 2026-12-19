@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -275,13 +276,27 @@ func (op *opOperatorStrIn) operatorNotIn(parameters []*vector.Vector, result vec
 	return nil
 }
 
-// A sorted integer list can use a bounded exact bitmap. The embedded operator
-// remains the owner of readiness and fallback map construction.
+// An integer list is a bounded exact bitmap when it is sorted and dense, a
+// short slice compared in turn, or otherwise an integerSet. hasNull records a
+// NULL in the list. Each IN expression allocates one operator; keep its fields
+// within the 64-byte size class so short lists do not pay for the set.
 type opOperatorIntegerIn[T constraints.Integer] struct {
-	opOperatorFixedIn[T]
-	lower uint64
-	bits  *bitmap.Bitmap
+	ready   bool
+	hasNull bool
+	// linear marks a short list kept in small; a few comparisons per row cost
+	// less than a hash lookup. small may be empty (an empty or all-NULL list).
+	linear bool
+	lower  uint64
+	bits   *bitmap.Bitmap
+	small  []T
+	set    *integerSet[T]
 }
+
+// maxLinearIntegerIn is the longest list probed by comparison. Longer lists
+// use the bitmap when it fits, otherwise the set. On arm64 (Neoverse X925)
+// eight comparisons beat a Go map lookup clearly; at 16 a probe that misses
+// is already slower than the map.
+const maxLinearIntegerIn = 8
 
 func newOpOperatorIntegerIn[T constraints.Integer]() *opOperatorIntegerIn[T] {
 	return new(opOperatorIntegerIn[T])
@@ -336,6 +351,69 @@ func (op *opOperatorIntegerIn[T]) initBitmap(tuple *vector.Vector, mp *mpool.MPo
 	return true
 }
 
+// initLinear keeps a short list's non-NULL values, or reports false to use
+// the set. It copies them: the list vector may be reused after this call.
+func (op *opOperatorIntegerIn[T]) initLinear(tuple *vector.Vector) bool {
+	if !tuple.IsConstNull() && !tuple.IsConst() && tuple.Length() > maxLinearIntegerIn {
+		return false
+	}
+	op.ready, op.linear, op.hasNull = true, true, false
+	if tuple.IsConstNull() {
+		op.hasNull = true
+		return true
+	}
+	values := vector.MustFixedColWithTypeCheck[T](tuple)
+	if tuple.IsConst() {
+		values = values[:1]
+	}
+	nulls := tuple.GetNulls()
+	op.small = make([]T, 0, len(values))
+	for i, v := range values {
+		if !tuple.IsConst() && nulls.Contains(uint64(i)) {
+			op.hasNull = true
+			continue
+		}
+		op.small = append(op.small, v)
+	}
+	return true
+}
+
+// initSet builds the set from a flat list's non-NULL values; initLinear has
+// taken constant lists. The set owns its copy of the values.
+func (op *opOperatorIntegerIn[T]) initSet(tuple *vector.Vector) {
+	op.ready, op.hasNull = true, false
+	values := vector.MustFixedColWithTypeCheck[T](tuple)
+	nulls := tuple.GetNulls()
+	op.set = newIntegerSet[T](len(values))
+	for i, v := range values {
+		if nulls.Contains(uint64(i)) {
+			op.hasNull = true
+			continue
+		}
+		op.set.add(v)
+	}
+}
+
+func (op *opOperatorIntegerIn[T]) containsLinear(v T) bool {
+	for _, member := range op.small {
+		if member == v {
+			return true
+		}
+	}
+	return false
+}
+
+// contains is the per-row lookup for the paths outside the flat loops.
+func (op *opOperatorIntegerIn[T]) contains(v T) bool {
+	if op.bits != nil {
+		return op.bits.Contains(uint64(v) - op.lower)
+	}
+	if op.linear {
+		return op.containsLinear(v)
+	}
+	return op.set.contains(v)
+}
+
 func (op *opOperatorIntegerIn[T]) operatorIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return op.eval(parameters, result, proc, length, false)
 }
@@ -345,8 +423,8 @@ func (op *opOperatorIntegerIn[T]) operatorNotIn(parameters []*vector.Vector, res
 }
 
 func (op *opOperatorIntegerIn[T]) eval(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, negate bool) error {
-	if !op.ready && !op.initBitmap(parameters[1], proc.Mp()) {
-		op.init(parameters[1])
+	if !op.ready && !op.initBitmap(parameters[1], proc.Mp()) && !op.initLinear(parameters[1]) {
+		op.initSet(parameters[1])
 	}
 	probe := parameters[0]
 	rs := result.GetResultVector()
@@ -358,12 +436,7 @@ func (op *opOperatorIntegerIn[T]) eval(parameters []*vector.Vector, result vecto
 	values := vector.MustFixedColWithTypeCheck[T](probe)
 	output := vector.MustFixedColWithTypeCheck[bool](rs)[:length]
 	if probe.IsConst() {
-		var found bool
-		if op.bits != nil {
-			found = op.bits.Contains(uint64(values[0]) - op.lower)
-		} else {
-			_, found = op.mp[values[0]]
-		}
+		found := op.contains(values[0])
 		if !found && op.hasNull {
 			resultNulls.AddRange(0, uint64(length))
 		} else {
@@ -377,17 +450,21 @@ func (op *opOperatorIntegerIn[T]) eval(parameters []*vector.Vector, result vecto
 	// lookup can cost more than the entire NULL-result path.
 	probeNulls := probe.GetNulls()
 	if probeNulls.Any() {
+		// A NULL probe row is a NULL result. Set them all at once: a call per
+		// row to add each one cost more than the rest of the loop. Copy only
+		// the rows of this batch: a LIMIT shortens a vector without clearing
+		// its NULL bits past the new length, and copying those would grow
+		// the result's bitmap to the probe's full size and count NULLs past
+		// its rows.
+		if err := nulls.TryExpand(resultNulls, length); err != nil {
+			return err
+		}
+		resultNulls.GetBitmap().OrBounded(probeNulls.GetBitmap(), int64(length))
 		for i, v := range values[:length] {
 			if probeNulls.Contains(uint64(i)) {
-				resultNulls.Add(uint64(i))
 				continue
 			}
-			var found bool
-			if op.bits != nil {
-				found = op.bits.Contains(uint64(v) - op.lower)
-			} else {
-				_, found = op.mp[v]
-			}
+			found := op.contains(v)
 			output[i] = found != negate
 			if !found && op.hasNull {
 				resultNulls.Add(uint64(i))
@@ -401,9 +478,18 @@ func (op *opOperatorIntegerIn[T]) eval(parameters []*vector.Vector, result vecto
 		for i, v := range values[:length] {
 			output[i] = op.bits.Contains(uint64(v)-op.lower) != negate
 		}
-	} else {
+	} else if op.linear {
 		for i, v := range values[:length] {
-			_, found := op.mp[v]
+			found := op.containsLinear(v)
+			output[i] = found != negate
+			if !found && op.hasNull {
+				resultNulls.Add(uint64(i))
+			}
+		}
+	} else {
+		set := op.set
+		for i, v := range values[:length] {
+			found := set.contains(v)
 			output[i] = found != negate
 			if !found && op.hasNull {
 				resultNulls.Add(uint64(i))

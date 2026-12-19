@@ -91,15 +91,20 @@ func enumTextStringOperand(ctx context.Context, expr *Expr) (*Expr, error) {
 		}
 		return expr, nil
 	}
-	if types.T(expr.Typ.Id).IsRune() {
+	if !types.T(expr.Typ.Id).IsRune() {
+		return expr, nil
+	}
+	typ := makeTypeByPlan2Expr(expr)
+	if typ.IsRuneVarchar() {
 		return runeAsString(ctx, expr)
 	}
-	return expr, nil
+	// CHAR comparison does not depend on PAD_CHAR_TO_FULL_LENGTH.
+	str := typ.RuneStringType()
+	return appendComparisonCastBeforeExpr(ctx, expr, makePlan2Type(&str))
 }
 
-// Mixed IN lists compare each numeric candidate to the ENUM ordinal and each
-// string candidate to its label. Leave them to the existing mixed-IN binder.
-func isMixedEnumInList(name string, args []*Expr) bool {
+// Mixed numeric lists need both the stored ENUM/SET value and the label.
+func isMixedNumericInList(name string, args []*Expr) bool {
 	if (name != "in" && name != "not_in") || len(args) != 2 || args[0] == nil || args[1] == nil || args[1].GetList() == nil {
 		return false
 	}
@@ -108,12 +113,16 @@ func isMixedEnumInList(name string, args []*Expr) bool {
 		if item == nil {
 			return false
 		}
-		typ := makeTypeByPlan2Expr(item)
-		isNumeric := typ.IsNumeric() || typ.Oid == types.T_bool
+		isNumeric := isNumericInCandidate(item)
 		numeric = numeric || isNumeric
 		other = other || !isNumeric
 	}
 	return numeric && other
+}
+
+func isNumericInCandidate(expr *Expr) bool {
+	typ := makeTypeByPlan2Expr(expr)
+	return typ.IsNumeric() || typ.Oid == types.T_bool
 }
 
 func hasEnumComparisonSource(args []*Expr, source *BindContext) bool {

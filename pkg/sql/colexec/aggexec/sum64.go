@@ -20,7 +20,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
@@ -65,10 +64,8 @@ type sum64Value interface {
 // UINT64 values may, so BIT, whose SUM is a uint64, stays with the executor
 // makeAgg builds, as do sliding windows and DISTINCT.
 type sum64Exec[A sum64Arg, T sum64Value] struct {
-	aggExec
+	*aggExec
 }
-
-func (*sum64Exec[A, T]) sourcePreservingMerge() {}
 
 // groupSum64 reports whether the group operator's SUM over param runs on
 // sum64Exec.
@@ -86,41 +83,56 @@ func groupSum64(aggID int64, isDistinct bool, param []types.Type) bool {
 	return false
 }
 
-// newGroupSum64Exec returns the sum64Exec for param, which groupSum64
+// groupSum64Def returns the definition for param, which groupSum64
 // accepts.
-func newGroupSum64Exec(mp *mpool.MPool, aggID int64, param types.Type) AggFuncExec {
+func groupSum64Def(param types.Type) *AggregateDef {
 	// typeswitch:partial the arguments of sum64Arg
 	switch param.Oid {
 	case types.T_int8:
-		return newSum64Exec[int8, int64](mp, aggID, param)
+		return sum64Def[int8, int64](param)
 	case types.T_int16:
-		return newSum64Exec[int16, int64](mp, aggID, param)
+		return sum64Def[int16, int64](param)
 	case types.T_year:
-		return newSum64Exec[types.MoYear, int64](mp, aggID, param)
+		return sum64Def[types.MoYear, int64](param)
 	case types.T_uint8:
-		return newSum64Exec[uint8, uint64](mp, aggID, param)
+		return sum64Def[uint8, uint64](param)
 	case types.T_uint16:
-		return newSum64Exec[uint16, uint64](mp, aggID, param)
+		return sum64Def[uint16, uint64](param)
 	case types.T_uint32:
-		return newSum64Exec[uint32, uint64](mp, aggID, param)
+		return sum64Def[uint32, uint64](param)
 	case types.T_float32:
-		return newSum64Exec[float32, float64](mp, aggID, param)
+		return sum64Def[float32, float64](param)
 	}
-	return newSum64Exec[float64, float64](mp, aggID, param)
+	return sum64Def[float64, float64](param)
 }
 
-func newSum64Exec[A sum64Arg, T sum64Value](mp *mpool.MPool, aggID int64, param types.Type) *sum64Exec[A, T] {
-	var exec sum64Exec[A, T]
-	exec.mp = mp
+func sum64Def[A sum64Arg, T sum64Value](param types.Type) *AggregateDef {
 	sumType := SumReturnType([]types.Type{param})
-	exec.aggInfo = aggInfo{
-		aggId:      aggID,
-		argTypes:   []types.Type{param},
-		retType:    sumType,
-		stateTypes: []types.Type{sumType},
-		emptyNull:  true,
+	return &AggregateDef{
+		Name:   "sum64",
+		Args:   []types.Type{param},
+		Result: sumType,
+		State:  []StateColumn{{Type: sumType, Init: InitNull}},
+		Step: func(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+			exec := sum64Exec[A, T]{s.ae}
+			// A float sum adds a row as a fill of rows does (floatFill), so
+			// that a NaN keeps the same payload.
+			if len(groups) == 1 && !isFloat[T]() {
+				return exec.Fill(int(groups[0])-1, offset, args)
+			}
+			return exec.BatchFill(offset, groups, args)
+		},
+		Combine: func(dst *States, groups []uint64, src *States, srcOffset int) error {
+			exec := sum64Exec[A, T]{dst.ae}
+			return exec.BatchMerge(src.ae, srcOffset, groups)
+		},
+		Kernels: AggregateKernels{
+			StepGroup: func(s *States, group uint64, offset, n int, args []*vector.Vector) error {
+				exec := sum64Exec[A, T]{s.ae}
+				return exec.bulkFillRange(int(group), offset, n, args)
+			},
+		},
 	}
-	return &exec
 }
 
 // addSum returns sum + v, and whether that leaves T. An integer sum leaves it
@@ -171,10 +183,6 @@ func (exec *sum64Exec[A, T]) Fill(groupIndex int, row int, vectors []*vector.Vec
 		return nil
 	}
 	return exec.add(uint64(groupIndex), T(vector.GetFixedAtNoTypeCheck[A](vec, row)))
-}
-
-func (exec *sum64Exec[A, T]) BulkFill(groupIndex int, vectors []*vector.Vector) error {
-	return exec.bulkFillRange(groupIndex, 0, vectors[0].Length(), vectors)
 }
 
 // bulkFillRange adds the n rows of vectors[0] from offset to the zero-based
@@ -531,13 +539,7 @@ func (exec *sum64Exec[A, T]) addWrapping(group uint64, v T) bool {
 	}
 	return out
 }
-
-func (exec *sum64Exec[A, T]) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
-func (exec *sum64Exec[A, T]) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
-	other := next.(*sum64Exec[A, T])
+func (exec *sum64Exec[A, T]) BatchMerge(other *aggExec, offset int, groups []uint64) error {
 	for i, group := range groups {
 		if group == GroupNotMatched {
 			continue
@@ -552,19 +554,4 @@ func (exec *sum64Exec[A, T]) BatchMerge(next AggFuncExec, offset int, groups []u
 		}
 	}
 	return nil
-}
-
-func (exec *sum64Exec[A, T]) SetExtraInformation(any, int) error {
-	return nil
-}
-
-func (exec *sum64Exec[A, T]) Flush() ([]*vector.Vector, error) {
-	vecs := make([]*vector.Vector, len(exec.state))
-	for i := range vecs {
-		vecs[i] = resultRows(exec.state[i].vecs[0])
-		exec.state[i].vecs[0] = nil
-		exec.state[i].length = 0
-		exec.state[i].capacity = 0
-	}
-	return vecs, nil
 }

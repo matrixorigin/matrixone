@@ -34,6 +34,16 @@ func (v *legacyCollationVisitor) visited(p any) bool {
 }
 func (v *legacyCollationVisitor) typed(owner any) (bool, error) {
 	switch p := owner.(type) {
+	case *AggregateConfig:
+		return true, v.walkAggregateConfig(p)
+	case *AggregateConfig_Ewm:
+		return true, v.walkAggregateConfig_Ewm(p)
+	case *AggregateConfig_Percentile:
+		return true, v.walkAggregateConfig_Percentile(p)
+	case *AggregateConfig_QuantileExactWeighted:
+		return true, v.walkAggregateConfig_QuantileExactWeighted(p)
+	case *AggregateConfig_VectorMatmul:
+		return true, v.walkAggregateConfig_VectorMatmul(p)
 	case *AlterAddColumn:
 		return true, v.walkAlterAddColumn(p)
 	case *AlterPartitionOption:
@@ -122,6 +132,8 @@ func (v *legacyCollationVisitor) typed(owner any) (bool, error) {
 		return true, v.walkDistRange(p)
 	case *DropTable:
 		return true, v.walkDropTable(p)
+	case *EwmConfig:
+		return true, v.walkEwmConfig(p)
 	case *Execute:
 		return true, v.walkExecute(p)
 	case *Expr:
@@ -184,6 +196,8 @@ func (v *legacyCollationVisitor) typed(owner any) (bool, error) {
 		return true, v.walkPartition(p)
 	case *PartitionDef:
 		return true, v.walkPartitionDef(p)
+	case *PercentileConfig:
+		return true, v.walkPercentileConfig(p)
 	case *Plan:
 		return true, v.walkPlan(p)
 	case *Plan_Dcl:
@@ -202,6 +216,8 @@ func (v *legacyCollationVisitor) typed(owner any) (bool, error) {
 		return true, v.walkPreparedNumericMetadata(p)
 	case *PrimaryKeyDef:
 		return true, v.walkPrimaryKeyDef(p)
+	case *QuantileExactWeightedConfig:
+		return true, v.walkQuantileExactWeightedConfig(p)
 	case *Query:
 		return true, v.walkQuery(p)
 	case *RenameTable:
@@ -230,8 +246,14 @@ func (v *legacyCollationVisitor) typed(owner any) (bool, error) {
 		return true, v.walkTableLockInfo(p)
 	case *Type:
 		return true, v.walkType(p)
+	case *UdaDefinition:
+		return true, v.walkUdaDefinition(p)
+	case *UdtfDefinition:
+		return true, v.walkUdtfDefinition(p)
 	case *UpdateCtx:
 		return true, v.walkUpdateCtx(p)
+	case *VectorMatmulConfig:
+		return true, v.walkVectorMatmulConfig(p)
 	case *WindowSpec:
 		return true, v.walkWindowSpec(p)
 	case Type:
@@ -256,6 +278,66 @@ func (v *legacyCollationVisitor) typed(owner any) (bool, error) {
 		return true, nil
 	}
 	return false, nil
+}
+func (v *legacyCollationVisitor) walkAggregateConfig(p *AggregateConfig) error {
+	if p == nil {
+		return nil
+	}
+	switch x := p.Kind.(type) {
+	case *AggregateConfig_Ewm:
+		if err := v.walkAggregateConfig_Ewm(x); err != nil {
+			return err
+		}
+	case *AggregateConfig_Percentile:
+		if err := v.walkAggregateConfig_Percentile(x); err != nil {
+			return err
+		}
+	case *AggregateConfig_QuantileExactWeighted:
+		if err := v.walkAggregateConfig_QuantileExactWeighted(x); err != nil {
+			return err
+		}
+	case *AggregateConfig_VectorMatmul:
+		if err := v.walkAggregateConfig_VectorMatmul(x); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (v *legacyCollationVisitor) walkAggregateConfig_Ewm(p *AggregateConfig_Ewm) error {
+	if p == nil {
+		return nil
+	}
+	if err := v.walkEwmConfig(p.Ewm); err != nil {
+		return err
+	}
+	return nil
+}
+func (v *legacyCollationVisitor) walkAggregateConfig_Percentile(p *AggregateConfig_Percentile) error {
+	if p == nil {
+		return nil
+	}
+	if err := v.walkPercentileConfig(p.Percentile); err != nil {
+		return err
+	}
+	return nil
+}
+func (v *legacyCollationVisitor) walkAggregateConfig_QuantileExactWeighted(p *AggregateConfig_QuantileExactWeighted) error {
+	if p == nil {
+		return nil
+	}
+	if err := v.walkQuantileExactWeightedConfig(p.QuantileExactWeighted); err != nil {
+		return err
+	}
+	return nil
+}
+func (v *legacyCollationVisitor) walkAggregateConfig_VectorMatmul(p *AggregateConfig_VectorMatmul) error {
+	if p == nil {
+		return nil
+	}
+	if err := v.walkVectorMatmulConfig(p.VectorMatmul); err != nil {
+		return err
+	}
+	return nil
 }
 func (v *legacyCollationVisitor) walkAlterAddColumn(p *AlterAddColumn) error {
 	if p == nil {
@@ -811,6 +893,17 @@ func (v *legacyCollationVisitor) walkDropTable(p *DropTable) error {
 	}
 	return nil
 }
+func (v *legacyCollationVisitor) walkEwmConfig(p *EwmConfig) error {
+	if p == nil {
+		return nil
+	}
+	for _, item0 := range p.Args {
+		if err := v.walkExpr(item0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 func (v *legacyCollationVisitor) walkExecute(p *Execute) error {
 	if p == nil {
 		return nil
@@ -967,8 +1060,16 @@ func (v *legacyCollationVisitor) walkFunction(p *Function) error {
 			return err
 		}
 	}
+	if err := v.walkAggregateConfig(p.AggConfig); err != nil {
+		return err
+	}
 	if err := v.walkRoutineCall(p.RoutineCall); err != nil {
 		return err
+	}
+	for _, item0 := range p.ReturnTypes {
+		if err := v.walkType(item0); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1348,6 +1449,15 @@ func (v *legacyCollationVisitor) walkPartitionDef(p *PartitionDef) error {
 	}
 	return nil
 }
+func (v *legacyCollationVisitor) walkPercentileConfig(p *PercentileConfig) error {
+	if p == nil {
+		return nil
+	}
+	if err := v.walkExpr(p.Fraction); err != nil {
+		return err
+	}
+	return nil
+}
 func (v *legacyCollationVisitor) walkPlan(p *Plan) error {
 	if p == nil {
 		return nil
@@ -1466,6 +1576,15 @@ func (v *legacyCollationVisitor) walkPrimaryKeyDef(p *PrimaryKeyDef) error {
 		return nil
 	}
 	if err := v.walkColDef(p.CompPkeyCol); err != nil {
+		return err
+	}
+	return nil
+}
+func (v *legacyCollationVisitor) walkQuantileExactWeightedConfig(p *QuantileExactWeightedConfig) error {
+	if p == nil {
+		return nil
+	}
+	if err := v.walkExpr(p.Level); err != nil {
 		return err
 	}
 	return nil
@@ -1672,11 +1791,87 @@ func (v *legacyCollationVisitor) walkType(p *Type) error {
 	}
 	return requireLegacyType(*p)
 }
+func (v *legacyCollationVisitor) walkUdaDefinition(p *UdaDefinition) error {
+	if p == nil {
+		return nil
+	}
+	if v.visited(p) {
+		return nil
+	}
+	for _, item0 := range p.StateTypes {
+		if err := v.walkType(item0); err != nil {
+			return err
+		}
+	}
+	for _, item0 := range p.Initcond {
+		if err := v.walkExpr(item0); err != nil {
+			return err
+		}
+	}
+	for _, item0 := range p.Sfunc {
+		if err := v.walkExpr(item0); err != nil {
+			return err
+		}
+	}
+	for _, item0 := range p.Combinefunc {
+		if err := v.walkExpr(item0); err != nil {
+			return err
+		}
+	}
+	if err := v.walkExpr(p.Finalfunc); err != nil {
+		return err
+	}
+	if err := v.walkUdaDefinition(p.Moving); err != nil {
+		return err
+	}
+	for _, item0 := range p.Invfunc {
+		if err := v.walkExpr(item0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (v *legacyCollationVisitor) walkUdtfDefinition(p *UdtfDefinition) error {
+	if p == nil {
+		return nil
+	}
+	for _, item0 := range p.StateTypes {
+		if err := v.walkType(item0); err != nil {
+			return err
+		}
+	}
+	for _, item0 := range p.Initfunc {
+		if err := v.walkExpr(item0); err != nil {
+			return err
+		}
+	}
+	for _, item0 := range p.Nextfunc {
+		if err := v.walkExpr(item0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 func (v *legacyCollationVisitor) walkUpdateCtx(p *UpdateCtx) error {
 	if p == nil {
 		return nil
 	}
 	if err := v.walkTableDef(p.TableDef); err != nil {
+		return err
+	}
+	return nil
+}
+func (v *legacyCollationVisitor) walkVectorMatmulConfig(p *VectorMatmulConfig) error {
+	if p == nil {
+		return nil
+	}
+	if err := v.walkExpr(p.Topk); err != nil {
+		return err
+	}
+	if err := v.walkExpr(p.Queries); err != nil {
+		return err
+	}
+	if err := v.walkExpr(p.Options); err != nil {
 		return err
 	}
 	return nil

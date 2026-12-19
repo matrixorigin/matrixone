@@ -1171,6 +1171,45 @@ func TestH0CountDistinctCompletesThroughBoundedSpill(t *testing.T) {
 	require.Zero(t, proc.Mp().CurrNB())
 }
 
+// The spill leaf counts only the COUNT(DISTINCT) aggregates; any other
+// aggregate beside them keeps its own result.
+func TestH0CountDistinctSpillBesideOtherAggregate(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	input := batch.NewWithSize(1)
+	input.Vecs[0] = testutil.MakeInt32Vector(
+		[]int32{1, 1, 2, 3, 3}, nil, proc.Mp())
+	input.SetRowCount(5)
+
+	g := newGroupOp(proc, nil, []aggexec.AggFuncExecExpression{
+		countDistinctAgg(0),
+		aggexec.MakeAggFunctionExpression(
+			aggexec.AggIdOfBitAnd, false,
+			[]*plan.Expr{colExpr(0, types.T_int32)}, nil),
+	})
+	g.SpillMem = 2
+	g.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{input}))
+	allocation := installGroupTestAllocation(t, g, proc, 64<<20)
+	require.NoError(t, g.Prepare(proc))
+
+	result, err := vm.Exec(g, proc)
+	require.NoError(t, err)
+	require.NotNil(t, result.Batch)
+	require.Len(t, result.Batch.Vecs, 2)
+	require.Equal(t, []int64{3},
+		vector.MustFixedColNoTypeCheck[int64](result.Batch.Vecs[0]))
+	require.Equal(t, []uint64{0},
+		vector.MustFixedColNoTypeCheck[uint64](result.Batch.Vecs[1]))
+	require.Positive(t,
+		g.OpAnalyzer.GetOpStats().ExtraStats["GroupDistinctSpillKeys"])
+
+	g.Free(proc, false, nil)
+	require.Zero(t, allocation.account.Snapshot().Used)
+	finalizeGroupTestAllocation(t, g, allocation)
+	input.Clean(proc.Mp())
+	proc.Free()
+	require.Zero(t, proc.Mp().CurrNB())
+}
+
 func TestH0CountDistinctForcedCollisionUsesExternalSort(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	values := make([]int32, 0, 150)
@@ -1902,7 +1941,7 @@ func buildGroupedDistinctPartial(
 	start int,
 	groups int,
 	argument int32,
-) *batch.Batch {
+) (*batch.Batch, *Group) {
 	t.Helper()
 	input := groupedDistinctHardAccountInputRange(
 		proc, start, groups, argument)
@@ -1919,7 +1958,7 @@ func buildGroupedDistinctPartial(
 	require.NoError(t, partial.Prepare(proc))
 	outputs := collectBatches(t, partial, proc)
 	require.Len(t, outputs, 1)
-	return cloneBatch(t, proc, outputs[0])
+	return cloneBatch(t, proc, outputs[0]), partial
 }
 
 func assertGroupedDistinctHardAccountResult(
@@ -1997,13 +2036,16 @@ func TestMergeGroupedDistinctSpillFinalizationCompletesWithinHardAccount(t *test
 	const partialGroups = 512
 	partials := make([]*batch.Batch, 0,
 		2*aggexec.AggBatchSize/partialGroups)
+	var producer *Group
 	for _, argument := range []int32{1, 2} {
 		for start := 0; start < aggexec.AggBatchSize; start += partialGroups {
-			partials = append(partials, buildGroupedDistinctPartial(
-				t, proc, start, partialGroups, argument))
+			var partial *batch.Batch
+			partial, producer = buildGroupedDistinctPartial(
+				t, proc, start, partialGroups, argument)
+			partials = append(partials, partial)
 		}
 	}
-	merge := newMergeGroupOp(
+	merge := newMergeGroupOf(producer,
 		[]aggexec.AggFuncExecExpression{countDistinctAgg(1)})
 	merge.SpillMem = 64 << 20
 	merge.AppendChild(colexec.NewMockOperator().WithBatchs(partials))
@@ -2079,16 +2121,19 @@ func TestMergeGroupedDistinctSpillMultiChunkDrainCompletesWithinHardAccount(t *t
 	const chunks = 3
 	const groups = 2*aggexec.AggBatchSize + 1
 	partials := make([]*batch.Batch, 0, chunks)
+	var producer *Group
 	for chunk := range chunks {
-		partials = append(partials, buildGroupedDistinctPartial(
+		var partial *batch.Batch
+		partial, producer = buildGroupedDistinctPartial(
 			t,
 			proc,
 			chunk*aggexec.AggBatchSize,
 			min(aggexec.AggBatchSize, groups-chunk*aggexec.AggBatchSize),
 			1,
-		))
+		)
+		partials = append(partials, partial)
 	}
-	merge := newMergeGroupOp(
+	merge := newMergeGroupOf(producer,
 		[]aggexec.AggFuncExecExpression{countDistinctAgg(1)})
 	merge.SpillMem = 64 << 20
 	merge.AppendChild(colexec.NewMockOperator().WithBatchs(partials))

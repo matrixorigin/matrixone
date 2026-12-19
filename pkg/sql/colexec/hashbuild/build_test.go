@@ -161,6 +161,7 @@ func TestHashBuildRepeatedResetFinalizesRuntimeFilterOnce(t *testing.T) {
 
 func TestBroadcastBudgetFailurePublishesTerminalAndCleansBudget(t *testing.T) {
 	tc := newTestCase(t, []types.Type{types.T_int32.ToType()}, []*plan.Expr{newExpr(0, types.T_int32.ToType())})
+	tc.arg.RuntimeFilterSpec = &plan.RuntimeFilterSpec{Tag: 110, UseMembershipFilter: true, Expr: tc.arg.Conditions[0]}
 	budget := installTestProcessExecutionResourceBudget(t, tc.arg, tc.proc)
 	account := tc.arg.ctr.hashmapBuilder.mapAllocationAccount
 	require.NotNil(t, account)
@@ -190,6 +191,15 @@ func TestBroadcastBudgetFailurePublishesTerminalAndCleansBudget(t *testing.T) {
 	require.NoError(t, receiveErr)
 	require.True(t, terminal.IsBuildError())
 	require.Equal(t, buildErr.Error(), terminal.BuildError().AsMoErr().Error())
+	receiver := message.NewMessageReceiver([]int32{110}, message.AddrBroadCastOnCurrentCN(), tc.proc.GetMessageBoard())
+	msgs, _, err := receiver.ReceiveMessage(false, tc.proc.Ctx)
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	filter := msgs[0].(message.RuntimeFilterMessage)
+	require.EqualValues(t, message.RuntimeFilter_PASS, filter.Typ)
+	require.NotNil(t, filter.BuildError)
+	require.Equal(t, moerr.ErrOOM, filter.BuildError.ErrorCode())
+	require.EqualError(t, filter.BuildError.AsError(), buildErr.Error())
 	tc.arg.Reset(tc.proc, true, buildErr)
 	require.Zero(t, account.Snapshot().Used)
 	require.Zero(t, budget.Used())
@@ -1546,6 +1556,10 @@ func TestRuntimeFilterPayloadStateContract(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			tc := newTestCase(t, []types.Type{types.T_int32.ToType()},
 				[]*plan.Expr{newExpr(0, types.T_int32.ToType())})
+			if test.membership {
+				// A non-integer key publishes the collected unique keys.
+				tc.arg.Conditions = []*plan.Expr{newExpr(0, types.T_varchar.ToType())}
+			}
 			spec := &plan.RuntimeFilterSpec{
 				Tag:                 102,
 				Expr:                newExpr(0, types.T_int32.ToType()),
@@ -2453,6 +2467,10 @@ func TestRuntimeFilterMarshalBudgetAdmissionFallsBackToPass(t *testing.T) {
 				typ = types.T_varchar.ToType()
 			}
 			tc := newTestCase(t, []types.Type{typ}, []*plan.Expr{newExpr(0, typ)})
+			if test.membership {
+				// A non-integer key publishes the collected unique keys.
+				tc.arg.Conditions = []*plan.Expr{newExpr(0, types.T_varchar.ToType())}
+			}
 			var generation *process.ExecutionResourceGeneration
 			t.Cleanup(func() {
 				tc.arg.Free(tc.proc, false, nil)
@@ -3048,11 +3066,27 @@ func TestHashBuildRejectsNonPositiveJoinMapRefCountBeforeTransfer(t *testing.T) 
 }
 
 func TestShuffleHashBuildAccountedSpillLifecycle(t *testing.T) {
+	testAccountedSpillLifecycle(t, true)
+}
+
+func TestLocalDedupAccountedSpillLifecycle(t *testing.T) {
+	testAccountedSpillLifecycle(t, false)
+}
+
+func testAccountedSpillLifecycle(t *testing.T, shuffle bool) {
+	t.Helper()
 	tc := newTestCase(
 		t, []types.Type{types.T_int64.ToType()},
 		[]*plan.Expr{newExpr(0, types.T_int64.ToType())},
 	)
-	tc.arg.IsShuffle = true
+	tc.arg.IsShuffle = shuffle
+	if !shuffle {
+		tc.arg.LocalDedupSpill = true
+		tc.arg.IsDedup = true
+		tc.arg.NeedBatches = true
+		tc.arg.DelColIdx = -1
+		tc.arg.OnDuplicateAction = plan.Node_FAIL
+	}
 	tc.arg.ShuffleIdx = 0
 	tc.arg.SpillThreshold = 1
 	tc.arg.RuntimeFilterSpec = &plan.RuntimeFilterSpec{
@@ -3089,7 +3123,7 @@ func TestShuffleHashBuildAccountedSpillLifecycle(t *testing.T) {
 		"queued initial-spill buckets must not retain file descriptors")
 	result, err := message.ReceiveJoinMapResult(
 		tc.arg.JoinMapTag,
-		true,
+		shuffle,
 		tc.arg.ShuffleIdx,
 		tc.proc.GetMessageBoard(),
 		tc.proc.Ctx,
@@ -3116,6 +3150,98 @@ func TestShuffleHashBuildAccountedSpillLifecycle(t *testing.T) {
 	tc.arg.Free(tc.proc, false, nil)
 	tc.proc.Free()
 	require.Zero(t, tc.proc.Mp().CurrNB())
+}
+
+// TestHashBuildEndsReservationAfterLastInput leaves a partial tail that was
+// reserved for a whole batch. The map must be published with the tail sized for
+// its rows. A spill must return the headroom before it drains the batches.
+func TestHashBuildEndsReservationAfterLastInput(t *testing.T) {
+	const tailRows = 100
+	for _, mode := range []string{"build", "direct", "spill"} {
+		t.Run(mode, func(t *testing.T) {
+			typ := types.T_int64.ToType()
+			tc := newTestCase(t, []types.Type{typ}, []*plan.Expr{newExpr(0, typ)})
+			tc.arg.NeedBatches = true
+			tc.arg.DirectInput = mode == "direct"
+			tc.arg.IsShuffle = !tc.arg.DirectInput
+			tc.arg.ShuffleIdx = 0
+			tc.arg.SpillThreshold = math.MaxInt64
+			rows := []int{colexec.DefaultBatchSize, tailRows}
+			if mode == "spill" {
+				// A row count, crossed by the third input after the tail is
+				// reserved.
+				tc.arg.SpillThreshold = 2 * colexec.DefaultBatchSize
+				rows = append(rows, colexec.DefaultBatchSize)
+			}
+			tc.arg.RuntimeFilterSpec = nil
+			if tc.arg.IsShuffle {
+				tc.arg.RuntimeFilterSpec = &plan.RuntimeFilterSpec{Tag: tc.arg.JoinMapTag + 4_503}
+			}
+			inputs := make([]*batch.Batch, 0, len(rows))
+			for _, n := range rows {
+				inputs = append(inputs, newBatch(tc.types, tc.proc, int64(n)))
+			}
+			var account *mpool.AllocationAccount
+			var registry *mpool.AllocationAccountRegistry
+			var headroom []uint64 // charged without memory, before each input
+			observe := func() {
+				headroom = append(headroom, account.Snapshot().Used-registry.CommittedCapacity())
+			}
+			child := colexec.NewMockOperator().WithBatchs(inputs).
+				WithBatchCallback(func(int) { observe() }).WithEndOfDataCallback(observe)
+			tc.arg.SetChildren([]vm.Operator{child})
+
+			const limit = uint64(8 << 20)
+			budget := process.MustNewExecutionResourceBudget(limit, limit)
+			generation, err := budget.OpenGeneration(1)
+			require.NoError(t, err)
+			registry, err = mpool.NewAllocationAccountRegistry(1, 256)
+			require.NoError(t, err)
+			account, err = registry.OpenWithController(limit, generation)
+			require.NoError(t, err)
+			replaceTestHashBuildAllocation(t, tc.arg, account)
+			require.NoError(t, child.Prepare(tc.proc))
+			require.NoError(t, tc.arg.Prepare(tc.proc))
+			tc.arg.ctr.hashmapBuilder.setBudget(generation)
+
+			_, err = vm.Exec(tc.arg, tc.proc)
+			require.NoError(t, err)
+			want := []uint64{0, 0, uint64(colexec.DefaultBatchSize * typ.TypeSize())}
+			if mode == "spill" {
+				want = append(want, 0)
+			}
+			require.Equal(t, want, headroom)
+			result, err := message.ReceiveJoinMapResult(
+				tc.arg.JoinMapTag, tc.arg.IsShuffle, tc.arg.ShuffleIdx, tc.proc.GetMessageBoard(), tc.proc.Ctx)
+			require.NoError(t, err)
+			require.True(t, result.IsSuccess())
+			jm := result.JoinMap()
+			require.Equal(t, mode == "spill", jm.IsSpilled())
+			if mode == "spill" {
+				payload, err := jm.TakeSpillBuildPayload()
+				require.NoError(t, err)
+				require.NoError(t, payload.Close())
+			} else {
+				batches := jm.GetBatches()
+				require.Len(t, batches, 2)
+				require.Equal(t, tailRows, batches[1].RowCount())
+				require.Less(t, batches[1].Vecs[0].Capacity(), 2*tailRows)
+				jm.Free()
+			}
+			require.Zero(t, account.Snapshot().Used)
+
+			tc.arg.Reset(tc.proc, false, nil)
+			require.NoError(t, tc.arg.ClearAllocationAccount(account))
+			_, _, err = registry.CompleteTerminal(account)
+			require.NoError(t, err)
+			tc.arg.Free(tc.proc, false, nil)
+			for _, in := range inputs {
+				in.Clean(tc.proc.Mp())
+			}
+			tc.proc.Free()
+			require.Zero(t, tc.proc.Mp().CurrNB())
+		})
+	}
 }
 
 func TestShuffleHashBuildRetainsBroadcastConstNull(t *testing.T) {

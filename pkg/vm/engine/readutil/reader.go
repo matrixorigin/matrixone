@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
@@ -59,6 +60,9 @@ func (mixin *withFilterMixin) reset() {
 	}
 	mixin.filterState.filter = objectio.BlockReadFilter{}
 	mixin.filterState.memFilter = MemPKFilter{}
+	mixin.filterState.seqnums = nil
+	mixin.filterState.colTypes = nil
+	mixin.columns.sparseProjection = nil
 	mixin.columns.indexOfFirstSortedColumn = -1
 	mixin.columns.seqnums = nil
 	mixin.columns.colTypes = nil
@@ -190,6 +194,7 @@ func (mixin *withFilterMixin) tryUpdateColumns(cols []string) {
 		colDef := mixin.tableDef.Cols[colIdx]
 		mixin.filterState.pkSeqNum = int32(colDef.Seqnum)
 	}
+	mixin.columns.sparseProjection = mixin.bindSparseProjection()
 }
 
 // -----------------------------------------------------------------
@@ -262,9 +267,10 @@ type withFilterMixin struct {
 
 	// columns used for reading
 	columns struct {
-		seqnums    []uint16
-		colTypes   []types.Type
-		phyAddrPos int
+		sparseProjection *objectio.SparseDataProjection
+		seqnums          []uint16
+		colTypes         []types.Type
+		phyAddrPos       int
 
 		indexOfFirstSortedColumn int
 	}
@@ -517,6 +523,24 @@ func NewReader(
 	source engine.DataSource,
 	filterHint engine.FilterHint,
 ) (r *reader, err error) {
+	return NewReaderWithSharedFilter(
+		ctx, mp, packerPool, fs, tableDef, ts, expr, source, filterHint, nil)
+}
+
+// NewReaderWithSharedFilter is NewReader for one of several readers of a scan:
+// they pass the same shared filter, and must have the same tableDef, ts and expr.
+func NewReaderWithSharedFilter(
+	ctx context.Context,
+	mp *mpool.MPool,
+	packerPool *fileservice.Pool[*types.Packer],
+	fs fileservice.FileService,
+	tableDef *plan.TableDef,
+	ts timestamp.Timestamp,
+	expr *plan.Expr,
+	source engine.DataSource,
+	filterHint engine.FilterHint,
+	shared *SharedMemPKFilter,
+) (r *reader, err error) {
 	defer func() {
 		if r != nil {
 			return
@@ -538,7 +562,7 @@ func NewReader(
 		return nil, err
 	}
 
-	memFilter, err := NewMemPKFilter(
+	memFilter, err := shared.reader(
 		tableDef,
 		ts,
 		packerPool,
@@ -575,6 +599,14 @@ func NewReader(
 	)
 	if err != nil {
 		return nil, err
+	}
+
+	if filterHint.AllowReplayFilter && !memFilter.Valid() && !clusterFilter.Valid() && filterHint.BF == nil {
+		if dst, ok := source.(replayFilterSource); ok && dst.HasReplayRows() && ctx.Value(defines.ReaderSummaryKey{}) == nil {
+			if pred, ok := bindReplayInt32(expr, tableDef); ok {
+				dst.SetReplayPredicate(pred)
+			}
+		}
 	}
 
 	r = &reader{
@@ -859,8 +891,16 @@ func (r *reader) read(
 		}
 	}()
 
+	projection := r.columns.sparseProjection
+	if r.orderByLimit != nil {
+		projection = nil
+	}
+	nextCtx := ctx
+	if projection != nil {
+		nextCtx = sparsePrefetch{Context: ctx, projection: projection}
+	}
 	blkInfo, state, err := r.source.Next(
-		ctx,
+		nextCtx,
 		cols,
 		r.columns.colTypes,
 		r.columns.seqnums,
@@ -930,6 +970,9 @@ func (r *reader) read(
 		statsCtx = perfcounter.WithCounterSet(ctx, objectio.BlkReadStats.CounterSet)
 	}
 	statsCtx = r.counters.Bind(objectio.WithColumnReadSpec(statsCtx, r.readSpec))
+	if projection.EligibleBlock(blkInfo) {
+		statsCtx = ioutil.WithSparseBlockRead(statsCtx, projection, blkInfo.MetaLocation())
+	}
 	if filter.Valid {
 		numRead, numHit = r.blockCacheCounts()
 	}

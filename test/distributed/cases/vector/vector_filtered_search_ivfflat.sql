@@ -18,10 +18,18 @@ create table t(id bigint primary key, category int not null, tag int, v vecf32(2
 insert into t select result, if(result <= 500, 0, 1), if(result % 3 = 0, null, result % 10), cast(concat('[', result, ',0]') as vecf32(2)) from generate_series(1, 1000, 1) g;
 create index i using ivfflat on t(v) lists = 10 op_type 'vector_l2_ops';
 
--- the issue fixture: the nearest lists hold no qualifying row; the search widens
+-- the issue fixture: the nearest lists hold no qualifying row; the search selects the
+-- entries whose key is in the membership set and extends its lists to them
+set vector_membership_ratio = 1;
 -- @separator:table
 -- @regex("Join Type: SEMI", true)
--- @regex("round_count=[2-9]", true)
+-- @regex("selection_rows=500 ", true)
+explain analyze select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative';
+set vector_membership_ratio = 0.01;
+-- a membership of 500 of 1000 rows is above the ratio: no selection, the membership rounds
+-- @separator:table
+-- @regex("Join Type: SEMI", true)
+-- @regex("selection_rows=0 ", true)
 explain analyze select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative';
 select count(*) from (select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10) x;
 select group_concat(id order by id) from (select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative') x;
@@ -131,7 +139,8 @@ explain select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]')
 -- @regex("Adaptive Top", false)
 explain analyze select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=auto', 'nprobe=1';
 select group_concat(id order by id) as auto_ids from (select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=auto', 'nprobe=1') a;
--- auto may return a short page only at an explicit max_nprobe below the number of lists
+-- auto may return a short page only at an explicit max_nprobe below the number of lists; here
+-- step 1 counts the 129 members, so auto runs the exact search and the page is full
 select count(*) as auto_capped_rows from (select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=auto', 'nprobe=1', 'max_nprobe=1') a;
 -- without a filter auto widens past a list that holds fewer rows than LIMIT; post does not
 select count(*) as unfiltered_post_rows from (select id from t_auto order by l2_distance(v, '[0,0]') limit 300 by rank with option 'mode=post', 'nprobe=1') p;
@@ -233,6 +242,47 @@ select group_concat(id order by id) from (select id from t_sel where category = 
 select group_concat(id order by id) from (select id from t_sel where category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=force') x;
 rollback;
 
+-- A filter outside the INCLUDE columns reaches the selection as the exact membership set of
+-- the PRE join: the selection keeps the entries that pass the INCLUDE filter and whose key
+-- is in the set, over flushed blocks, rows not yet flushed and deleted rows. Each mode
+-- matches force.
+create table t_mem(id bigint primary key, category int not null, tag int not null, v vecf32(2));
+insert into t_mem select result, result % 20, result % 150, concat('[', result % 97, ',', result % 89, ']') from generate_series(1, 4000) g;
+create index i_mem using ivfflat on t_mem(v) lists = 8 op_type 'vector_l2_ops' include(category);
+-- @ignore:0
+select mo_ctl('dn', 'checkpoint', '');
+insert into t_mem select result, result % 20, result % 150, concat('[', result % 97, ',', result % 89, ']') from generate_series(4001, 4400) g;
+delete from t_mem where id % 7 = 0;
+select count(*) from t_mem where tag < 50;
+select count(*) from t_mem where tag < 50 and category = 3;
+set vector_membership_ratio = 1;
+-- @separator:table
+-- @regex("Join Type: SEMI", true)
+-- @regex("Vector Index Auto Decision: counted_rows=1285 decision=exact", true)
+explain analyze select id from t_mem where tag < 50 order by l2_distance(v, '[0.3,0.7]') limit 10;
+set vector_membership_ratio = 0.01;
+select group_concat(id order by id) from (select id from t_mem where tag < 50 order by l2_distance(v, '[0.3,0.7]') limit 10) x;
+select group_concat(id order by id) from (select id from t_mem where tag < 50 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=auto') x;
+select group_concat(id order by id) from (select id from t_mem where tag < 50 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=pre', 'nprobe=8') x;
+select group_concat(id order by id) from (select id from t_mem where tag < 50 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=iterative') x;
+select group_concat(id order by id) from (select id from t_mem where tag < 50 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=force') x;
+-- @separator:table
+-- @regex("Join Type: SEMI", true)
+-- @regex("Index Filter: [^\n]*category", true)
+-- @regex("Vector Index Auto Decision: counted_rows=65 decision=exact", true)
+explain analyze select id from t_mem where tag < 50 and category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10;
+select group_concat(id order by id) from (select id from t_mem where tag < 50 and category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10) x;
+select group_concat(id order by id) from (select id from t_mem where tag < 50 and category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=auto') x;
+select group_concat(id order by id) from (select id from t_mem where tag < 50 and category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=pre', 'nprobe=8') x;
+select group_concat(id order by id) from (select id from t_mem where tag < 50 and category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=iterative') x;
+select group_concat(id order by id) from (select id from t_mem where tag < 50 and category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=force') x;
+-- 25 rows pass: iterative extends its lists to all of them
+select group_concat(id order by id) from (select id from t_mem where tag = 7 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=iterative') x;
+select group_concat(id order by id) from (select id from t_mem where tag = 7 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=pre') x;
+select group_concat(id order by id) from (select id from t_mem where tag = 7 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=force') x;
+-- no row passes both
+select count(*) from (select id from t_mem where tag = 7 and category = 8 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=iterative') x;
+
 -- A sequence filter in pre and iterative is evaluated once per row: the query runs the
 -- exact sort. Each mode uses its own sequence; force is the control.
 create table t_seq(id bigint primary key, v vecf32(2));
@@ -247,6 +297,35 @@ select currval('s_iterative');
 create sequence s_force start with 1;
 select id from t_seq where nextval('s_force') = '1' order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=force';
 select currval('s_force');
+
+-- a query vector from a provider row: APPLY searches per row with the membership of the
+-- filtered rows (#34376), so every mode but post fills the page from qualifying rows
+create table t_prov(id bigint primary key, category int not null, v vecf32(2));
+insert into t_prov select result, result % 50, cast(concat('[', result, ',0]') as vecf32(2)) from generate_series(1, 5000, 1) g;
+create index i_prov using ivfflat on t_prov(v) lists = 8 op_type 'vector_l2_ops';
+create table qv(name varchar(10) primary key, v vecf32(2) not null);
+insert into qv values ('lo', '[0,0]'), ('hi', '[4001,0]');
+-- @separator:table
+-- @regex("CROSS APPLY", true)
+-- @regex("Join Type: SEMI", true)
+-- @regex("Vector Index Scan on", true)
+explain select d.id from t_prov d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre', 'nprobe=8';
+select d.id from t_prov d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre', 'nprobe=8';
+select d.id from t_prov d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=iterative', 'nprobe=8';
+select d.id from t_prov d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=auto', 'nprobe=8';
+select d.id from t_prov d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5;
+select d.id from t_prov d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=force';
+-- post filters the unfiltered candidates after the search: a short page
+select d.id from t_prov d join qv on qv.name = 'lo' where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=post', 'nprobe=8';
+-- a provider of several rows keeps the exact sort: only a provider of at most one row
+-- runs the search per row (#29702)
+-- @separator:table
+-- @regex("CROSS APPLY", false)
+explain select d.id from t_prov d join qv where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre', 'nprobe=8';
+select d.id from t_prov d join qv where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre', 'nprobe=8';
+select d.id from t_prov d join qv where d.category = 49 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=force';
+-- no qualifying row
+select d.id from t_prov d join qv on qv.name = 'lo' where d.category = 99 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre', 'nprobe=8';
 
 set probe_limit = @saved_probe_limit;
 drop database vector_filtered_search_ivfflat;

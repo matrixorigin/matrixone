@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -429,6 +430,27 @@ type tableCatalogOwnership struct {
 	createdTime types.Timestamp
 }
 
+// physicalCopyColumnOrigins binds the COPY proof to the actual catalog sequence
+// numbers after GenColumnsFromDefs has finished allocating them.
+func physicalCopyColumnOrigins(tableID uint64, columns []catalog.Column, origins map[string]api.CopyColumnIdentity) *api.CopyColumnOrigins {
+	result := &api.CopyColumnOrigins{PhysicalId: tableID}
+	for _, column := range columns {
+		origin, inherited := origins[strings.ToLower(column.Name)]
+		if inherited && column.IsHidden == 0 {
+			result.Columns = append(result.Columns, &api.CopyColumnOrigin{
+				Sequence: uint32(column.Seqnum), OriginalPhysicalId: origin.PhysicalID, OriginalSequence: origin.Sequence,
+			})
+		}
+	}
+	if len(result.Columns) == 0 {
+		return nil
+	}
+	slices.SortFunc(result.Columns, func(a, b *api.CopyColumnOrigin) int {
+		return int(a.Sequence) - int(b.Sequence)
+	})
+	return result
+}
+
 func (db *txnDatabase) createWithID(
 	ctx context.Context,
 	name string,
@@ -524,6 +546,16 @@ func (db *txnDatabase) createWithID(
 			}
 		}
 		tbl.extraInfo.NextColSeqnum = max(tbl.extraInfo.NextColSeqnum, uint32(len(cols)-1))
+		// The explicit extra belongs to an internal same-ID catalog rewrite.
+		// A private COPY is renamed this way before its first commit too.
+		if extra == nil {
+			tbl.extraInfo.CopyColumnOrigins = nil
+			if origins := api.CopyColumnOriginsForTable(ctx, db.databaseName, name, tableId, logicalId); len(origins) != 0 {
+				tbl.extraInfo.CopyColumnOrigins = physicalCopyColumnOrigins(tableId, cols, origins)
+			}
+		} else if extra.GetCopyColumnOrigins().GetPhysicalId() != tableId {
+			tbl.extraInfo.CopyColumnOrigins = nil
+		}
 		if tbl.extraInfo.BlockMaxRows == 0 {
 			tbl.extraInfo.BlockMaxRows = options.DefaultBlockMaxRows
 		}
@@ -722,9 +754,12 @@ func (db *txnDatabase) getTableItem(
 		AccountId:  accountID,
 		Ts:         db.op.SnapshotTS(),
 	}
-	var err error
 	c := engine.GetLatestCatalogCache()
-	if ok := c.GetTable(&item); !ok {
+	ok, err := c.GetTableWithSchema(ctx, &item)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
 		// A session-owned definition may have committed after this data snapshot.
 		// Only the schema is made visible; txn row/object timestamps stay unchanged.
 		if defines.IsTempTableName(name) {
@@ -732,7 +767,11 @@ func (db *txnDatabase) getTableItem(
 				Name: name, DatabaseId: db.databaseId, DatabaseName: db.databaseName,
 				AccountId: accountID, Ts: types.MaxTs().ToTimestamp(),
 			}
-			if c.GetTable(&latest) && isSessionTemporaryCatalogItem(
+			found, err := c.GetTableWithSchema(ctx, &latest)
+			if err != nil {
+				return nil, err
+			}
+			if found && isSessionTemporaryCatalogItem(
 				c, &latest, accountID, db.databaseId, db.databaseName,
 			) {
 				return &latest, nil

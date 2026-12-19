@@ -102,8 +102,8 @@ func (m *MemCache) admitDecodes(v *IOVector) {
 		if size <= 0 {
 			size = entry.Size
 		}
-		key := fscache.CacheKey{Path: path.File, Offset: entry.Offset, Sz: entry.Size}
-		if size > 0 && !admitter.Admits(key, int64(m.BackingSize(int(size)))) {
+		key, eligible := v.cacheKey(path.File, idx, true)
+		if !eligible || size > 0 && !admitter.Admits(key, int64(m.BackingSize(int(size)))) {
 			entry.cacheAdmissionOwner = m
 			entry.cacheAllocationMode = cacheAllocationTransient
 		}
@@ -112,14 +112,17 @@ func (m *MemCache) admitDecodes(v *IOVector) {
 
 // setDecodeAllocation makes the entries of v not done allocate their decoded data under mode.
 func (m *MemCache) setDecodeAllocation(v *IOVector, mode cacheAllocationMode) {
-	if mode == cacheAllocationNormal {
-		return
-	}
 	for idx := range v.Entries {
 		entry := &v.Entries[idx]
 		if !entry.done {
-			entry.cacheAdmissionOwner = m
-			entry.cacheAllocationMode = mode
+			entryMode := mode
+			if entry.ToCacheData.Decode != nil && !cacheableFormat(entry.ToCacheData.Format) {
+				entryMode = cacheAllocationTransient
+			}
+			if entryMode != cacheAllocationNormal {
+				entry.cacheAdmissionOwner = m
+				entry.cacheAllocationMode = entryMode
+			}
 		}
 	}
 }

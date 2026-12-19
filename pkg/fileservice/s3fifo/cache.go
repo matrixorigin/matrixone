@@ -386,7 +386,11 @@ func (c *Cache[K, V]) CurrentSeq(key K) (uint64, bool) {
 // Set caches value under key with size, retaining it; the caller keeps its own reference.
 // It returns whether the value was cached, and whether Admission rejected it. A key already
 // cached keeps its value.
-func (c *Cache[K, V]) Set(key K, value V, size int64) (inserted bool, rejected bool) {
+func (c *Cache[K, V]) Set(key K, value V, size int64, versions ...fscache.ReadVersion) (inserted bool, rejected bool) {
+	version := fscache.FirstReadVersion(versions)
+	if !version.Current() {
+		return false, false
+	}
 	capacity := c.capacity()
 	if size > capacity {
 		return false, false
@@ -423,9 +427,9 @@ func (c *Cache[K, V]) Set(key K, value V, size int64) (inserted bool, rejected b
 	var seq uint64
 	var result insertResult
 	if hot {
-		seq, result = c.evictAndPublish(ix, e, limit)
+		seq, result = c.evictAndPublish(ix, e, limit, version)
 	} else {
-		seq, result = c.publish(ix, e, limit)
+		seq, result = c.publish(ix, e, limit, version)
 	}
 	if result != insertOK {
 		return false, result == insertRejected
@@ -446,15 +450,15 @@ const (
 
 // evictAndPublish evicts until e fits within limit and publishes it, each batch under one hold
 // of the evictor, so that the room a batch makes is e's; the evicted values are released after.
-func (c *Cache[K, V]) evictAndPublish(ix *indexShard[K, V], e *entry[K, V], limit int64) (uint64, insertResult) {
+func (c *Cache[K, V]) evictAndPublish(ix *indexShard[K, V], e *entry[K, V], limit int64, version fscache.ReadVersion) (uint64, insertResult) {
 	var buf [evictBatch]removal[K, V]
 	for {
 		c.evictor.Lock()
-		seq, result := c.publish(ix, e, limit)
+		seq, result := c.publish(ix, e, limit, version)
 		removed, done := buf[:0], false
 		if result == insertRejected {
 			removed, _, done = c.evictBatch(c.capacity(), limit-max(e.size-c.reserved(e.value), 0), removed)
-			seq, result = c.publish(ix, e, limit)
+			seq, result = c.publish(ix, e, limit, version)
 		}
 		c.evictor.Unlock()
 		c.finishAll(removed)
@@ -467,10 +471,10 @@ func (c *Cache[K, V]) evictAndPublish(ix *indexShard[K, V], e *entry[K, V], limi
 
 // publish charges e within limit and indexes it, unless its key is already cached, and returns
 // its sequence number. e is not queued yet.
-func (c *Cache[K, V]) publish(ix *indexShard[K, V], e *entry[K, V], limit int64) (uint64, insertResult) {
+func (c *Cache[K, V]) publish(ix *indexShard[K, V], e *entry[K, V], limit int64, version fscache.ReadVersion) (uint64, insertResult) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	if _, cached := ix.index[e.key]; cached {
+	if _, cached := ix.index[e.key]; cached || !version.Current() {
 		return 0, insertCached
 	}
 	if !c.charge(e.value, e.size, 0, limit) {
@@ -692,6 +696,55 @@ func (c *Cache[K, V]) evictTo(ctx context.Context, target int64, pressure bool) 
 		clear(removed)
 		if done || ctx.Err() != nil {
 			return used, removedAny
+		}
+	}
+}
+
+// EvictAndReserve charges n bytes before releasing the evictor, then finishes
+// releasing the removed values before handing the charge to the caller.
+func (c *Cache[K, V]) EvictAndReserve(ctx context.Context, n int64) (reserved bool) {
+	if n <= 0 {
+		panic("cache eviction reservation requires positive bytes")
+	}
+
+	var buf [evictBatch]removal[K, V]
+	charged := false
+	defer func() {
+		if charged && !reserved {
+			c.Unreserve(n)
+		}
+	}()
+	for {
+		// An oversized reservation cannot benefit from waiting for eviction.
+		if n > c.capacity() {
+			return false
+		}
+		c.evictor.Lock()
+		capacity := c.capacity()
+		if n > capacity || fscache.PressureEvictionCanceled(ctx) {
+			c.evictor.Unlock()
+			return false
+		}
+		if c.Reserve(n, capacity) {
+			charged = true
+			c.evictor.Unlock()
+			return !fscache.PressureEvictionCanceled(ctx)
+		}
+
+		target := capacity - n
+		removed, used, done := c.evictBatch(capacity, target, buf[:0])
+		charged = c.Reserve(n, c.capacity())
+		c.evictor.Unlock()
+		c.finishAll(removed)
+		clear(removed)
+
+		if charged {
+			return !fscache.PressureEvictionCanceled(ctx)
+		}
+		// A batch can reach target but lose that room to a lock-free
+		// reservation. Retry in that case, or when another batch is needed.
+		if (done && used > target) || fscache.PressureEvictionCanceled(ctx) {
+			return false
 		}
 	}
 }

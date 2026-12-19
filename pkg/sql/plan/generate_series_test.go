@@ -20,6 +20,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
 
@@ -396,19 +397,21 @@ func TestTableFunctionInputDependency(t *testing.T) {
 			tableScans:     1,
 		},
 		{
-			name:           "JOIN right function with left expression is row dependent",
+			name:           "JOIN right function with left expression is APPLY",
 			sql:            "select * from nation n join generate_series(n.n_nationkey, n.n_nationkey + 1) g on n.n_nationkey = g.result",
 			functionName:   "generate_series",
-			dependsOnInput: true,
-			tableScans:     2,
+			dependsOnInput: false,
+			apply:          true,
+			tableScans:     1,
 		},
 		{
 			name: "JOIN chain discovers dependencies in the complete left subtree",
 			sql: "select * from nation n join region r on n.n_regionkey = r.r_regionkey " +
 				"join generate_series(r.r_regionkey, r.r_regionkey) g on r.r_regionkey = g.result",
 			functionName:   "generate_series",
-			dependsOnInput: true,
-			tableScans:     4,
+			dependsOnInput: false,
+			apply:          true,
+			tableScans:     2,
 		},
 		{
 			name:           "generic table function shares the source rule",
@@ -473,4 +476,47 @@ func TestFullTextIndexTokenizeRequiresInputRelation(t *testing.T) {
 		"select * from fulltext_index_tokenize('', 1, 'body') f",
 	)
 	require.ErrorContains(t, err, "fulltext_index_tokenize requires a left input relation")
+}
+
+// FUNCTION_SCAN aliases can rename a prefix. Even when the parser doesn't
+// currently expose that syntax for a function, the AST ownership proof must
+// match the binder rather than declaring the unrenamed suffix absent.
+func TestPageTableFunctionAliasNames(t *testing.T) {
+	tf := &tree.TableFunction{Func: &tree.FuncExpr{Func: tree.ResolvableFunctionReference{
+		FunctionReference: tree.NewUnresolvedName(tree.NewCStr("generate_random_int64", 1)),
+	}}}
+	require.Equal(t, []string{"nth", "i64"}, (*QueryBuilder)(nil).pageTableFunctionAliasNames(tf, nil))
+	require.Equal(t, []string{"first", "i64"}, (*QueryBuilder)(nil).pageTableFunctionAliasNames(tf, tree.IdentifierList{"first"}))
+	require.Nil(t, (*QueryBuilder)(nil).pageTableFunctionAliasNames(tf, tree.IdentifierList{"a", "b", "c"}))
+	tf.Func.Func.FunctionReference = tree.NewUnresolvedName(tree.NewCStr("result_scan", 1))
+	require.Nil(t, (*QueryBuilder)(nil).pageTableFunctionAliasNames(tf, tree.IdentifierList{"first"}))
+}
+
+func TestGenerateSeriesArgumentCount(t *testing.T) {
+	tests := []struct {
+		name    string
+		sql     string
+		wantErr string
+	}{
+		{name: "zero", sql: "select result from generate_series() g", wantErr: "generate_series requires at least one argument"},
+		{name: "four", sql: "select result from generate_series(1,3,1,999) g", wantErr: "generate_series accepts at most three arguments"},
+		{name: "five", sql: "select result from generate_series(1,3,1,999,1000) g", wantErr: "generate_series accepts at most three arguments"},
+		{name: "prepared four", sql: "prepare series_four from 'select result from generate_series(?,?,?,?) g'", wantErr: "generate_series accepts at most three arguments"},
+		{name: "one numeric", sql: "select result from generate_series(3) g"},
+		{name: "two numeric", sql: "select result from generate_series(1,3) g"},
+		{name: "three numeric", sql: "select result from generate_series(1,3,1) g"},
+		{name: "three temporal", sql: "select result from generate_series('2020-01-01','2020-01-03','1 day') g"},
+		{name: "prepared three", sql: "prepare series_three from 'select result from generate_series(?,?,?) g'"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
+			if test.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, test.wantErr)
+			}
+		})
+	}
 }

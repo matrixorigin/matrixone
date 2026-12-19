@@ -21,16 +21,19 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	moerr "github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/remaplist"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	routing "github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
@@ -164,6 +167,9 @@ func (shuffle *Shuffle) Call(proc *process.Process) (vm.CallResult, error) {
 
 func (shuffle *Shuffle) callSynchronous(proc *process.Process) (vm.CallResult, error) {
 	analyzer := shuffle.OpAnalyzer
+	defer func() {
+		process.StopAnalyzerWaitDuration(analyzer, shuffle.takeLockWait(), resource.WaitOther)
+	}()
 
 	// Put old buf back to pool after cleaning data
 	if shuffle.ctr.buf != nil {
@@ -172,9 +178,12 @@ func (shuffle *Shuffle) callSynchronous(proc *process.Process) (vm.CallResult, e
 		shuffle.ctr.buf = nil
 	}
 
-	getFull := shuffle.ctr.shufflePool.getAnyFullBatch
-	getLast := shuffle.ctr.shufflePool.getAnyStoppedBatch
-	wait := func() { shuffle.ctr.shufflePool.waitAnyBatchOrEnd(proc) }
+	getFull := func() *batch.Batch { return shuffle.ctr.shufflePool.getAnyFullBatch(&shuffle.ctr.lockWait) }
+	getLast := func() *batch.Batch { return shuffle.ctr.shufflePool.getAnyStoppedBatch(&shuffle.ctr.lockWait) }
+	wait := func() {
+		defer analyzer.WaitStop(time.Now())
+		shuffle.ctr.shufflePool.waitAnyBatchOrEnd(proc)
+	}
 
 	for {
 		result := vm.NewCallResult()
@@ -205,10 +214,7 @@ func (shuffle *Shuffle) callSynchronous(proc *process.Process) (vm.CallResult, e
 				result.Batch = tmpBat
 				return result, nil
 			}
-			select {
-			case <-spaceWaiter:
-			case <-shuffle.ctr.shufflePool.endingWaiter:
-			case <-proc.Ctx.Done():
+			if !shuffle.waitSpace(proc, spaceWaiter) {
 				return vm.CancelResult, nil
 			}
 			continue
@@ -274,15 +280,33 @@ func (shuffle *Shuffle) callSynchronous(proc *process.Process) (vm.CallResult, e
 	}
 }
 
+// waitSpace blocks until the pool has room for the pending batch or is ending.
+// It returns false when the pipeline is canceled.
+func (shuffle *Shuffle) waitSpace(proc *process.Process, spaceWaiter <-chan struct{}) bool {
+	defer shuffle.OpAnalyzer.WaitStop(time.Now())
+	select {
+	case <-spaceWaiter:
+	case <-shuffle.ctr.shufflePool.endingWaiter:
+	case <-proc.Ctx.Done():
+		return false
+	}
+	return true
+}
+
 // callLocal is the consumer half of the fixed-bucket local exchange. Its
 // producer runs independently, so bounded pool writes cannot prevent this
 // goroutine from draining its bucket, including when local shuffles nest.
 func (shuffle *Shuffle) callLocal(proc *process.Process) (vm.CallResult, error) {
+	// ctr.lockWait belongs to the producer goroutine.
+	var lockWait time.Duration
+	defer func() {
+		process.StopAnalyzerWaitDuration(shuffle.OpAnalyzer, lockWait, resource.WaitOther)
+	}()
 	shuffle.releasePreviousLocalBatch(proc)
 	shuffle.startLocalProducer(proc)
 
 	for {
-		if bat := shuffle.ctr.shufflePool.getFullBatch(shuffle.CurrentShuffleIdx); bat != nil {
+		if bat := shuffle.ctr.shufflePool.getFullBatch(shuffle.CurrentShuffleIdx, &lockWait); bat != nil {
 			return shuffle.returnLocalBatch(proc, bat, true)
 		}
 
@@ -290,24 +314,38 @@ func (shuffle *Shuffle) callLocal(proc *process.Process) (vm.CallResult, error) 
 			if err := shuffle.ctr.shufflePool.terminalError(); err != nil {
 				return vm.CancelResult, err
 			}
-			if bat := shuffle.ctr.shufflePool.getStoppedBatch(shuffle.CurrentShuffleIdx); bat != nil {
+			if bat := shuffle.ctr.shufflePool.getStoppedBatch(shuffle.CurrentShuffleIdx, &lockWait); bat != nil {
 				return shuffle.returnLocalBatch(proc, bat, true)
 			}
 			return vm.CancelResult, nil
 		}
 
-		select {
-		case handoff := <-shuffle.ctr.directBatches:
+		handoff, stopped, err := shuffle.waitLocalBatch(proc)
+		if stopped {
+			return vm.CancelResult, err
+		}
+		if handoff.bat != nil {
 			shuffle.ctr.directAck = handoff.ack
 			return shuffle.returnLocalBatch(proc, handoff.bat, false)
-		case <-shuffle.ctr.shufflePool.batchWaiters[shuffle.CurrentShuffleIdx]:
-		case <-shuffle.ctr.shufflePool.endingWaiters[shuffle.CurrentShuffleIdx]:
-		case <-shuffle.ctr.consumerDone:
-			return vm.CancelResult, nil
-		case <-proc.Ctx.Done():
-			return vm.CancelResult, context.Cause(proc.Ctx)
 		}
 	}
+}
+
+// waitLocalBatch blocks until this bucket has a batch or the pool is ending.
+// The producer runs concurrently, so the time spent here is wait time, not
+// work of this operator. handoff is empty when the batch is in the pool.
+func (shuffle *Shuffle) waitLocalBatch(proc *process.Process) (handoff directHandoff, stopped bool, err error) {
+	defer shuffle.OpAnalyzer.WaitStop(time.Now())
+	select {
+	case handoff = <-shuffle.ctr.directBatches:
+	case <-shuffle.ctr.shufflePool.batchWaiters[shuffle.CurrentShuffleIdx]:
+	case <-shuffle.ctr.shufflePool.endingWaiters[shuffle.CurrentShuffleIdx]:
+	case <-shuffle.ctr.consumerDone:
+		return handoff, true, nil
+	case <-proc.Ctx.Done():
+		return handoff, true, context.Cause(proc.Ctx)
+	}
+	return handoff, false, nil
 }
 
 func (shuffle *Shuffle) returnLocalBatch(proc *process.Process, bat *batch.Batch, fromPool bool) (vm.CallResult, error) {
@@ -357,7 +395,7 @@ func (shuffle *Shuffle) startLocalProducer(proc *process.Process) {
 func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			err := moerr.ConvertPanicError(proc.Ctx, recovered)
+			err := moerr.ConvertPanic(proc.Ctx, recovered)
 			shuffle.ctr.shufflePool.abortWithError(proc.Mp(), err)
 		}
 		shuffle.stopWritingOnce()
@@ -366,7 +404,9 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 
 	for {
 		if shuffle.ctr.pendingBat != nil {
+			start := time.Now()
 			done, waiter, err := shuffle.flushPending(proc)
+			shuffle.ctr.producerActive += time.Since(start) - shuffle.takeLockWait()
 			if err != nil {
 				shuffle.failLocalProducer(proc, err)
 				return
@@ -406,6 +446,7 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 			continue
 		}
 
+		start := time.Now()
 		if shuffle.ctr.exprExec != nil {
 			bat, err = shuffle.evalAndShuffle(bat, proc)
 		} else if shuffle.ShuffleType == int32(plan.ShuffleType_Hash) {
@@ -413,6 +454,7 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 		} else if shuffle.ShuffleType == int32(plan.ShuffleType_Range) {
 			bat, err = rangeShuffle(shuffle, bat, proc)
 		}
+		shuffle.ctr.producerActive += time.Since(start) - shuffle.takeLockWait()
 		if err != nil {
 			shuffle.failLocalProducer(proc, err)
 			return
@@ -469,6 +511,7 @@ func (shuffle *Shuffle) flushPending(proc *process.Process) (bool, <-chan struct
 		shuffle.ctr.pendingPosition,
 		shuffle.ctr.pendingOffset,
 		shuffle.ctr.pendingWholeBucket,
+		&shuffle.ctr.lockWait,
 		proc,
 	)
 	shuffle.ctr.pendingPosition = nextBucket
@@ -480,6 +523,13 @@ func (shuffle *Shuffle) flushPending(proc *process.Process) (bool, <-chan struct
 		shuffle.ctr.pendingWholeBucket = false
 	}
 	return done, waiter, err
+}
+
+// takeLockWait returns the time added to ctr.lockWait since the last call.
+func (shuffle *Shuffle) takeLockWait() time.Duration {
+	wait := shuffle.ctr.lockWait
+	shuffle.ctr.lockWait = 0
+	return wait
 }
 
 func (shuffle *Shuffle) enqueueBySels(bat *batch.Batch, proc *process.Process) error {
@@ -526,6 +576,18 @@ func (shuffle *Shuffle) shuffleCompleteKey(bat *batch.Batch, proc *process.Proce
 		}
 		shuffle.ctr.keyVectors[i] = bat.Vecs[col]
 	}
+	hashes, err := shuffle.hashScratch(bat.RowCount(), proc)
+	if err != nil {
+		return nil, err
+	}
+	keycodec.ComputeXXHash(shuffle.ctr.keyVectors, hashes, 0)
+	if shuffle.OwnedOutput {
+		return nil, shuffle.enqueueOwnedKey(bat, hashes, proc)
+	}
+	return shuffle.routeHashes(bat, hashes, proc)
+}
+
+func (shuffle *Shuffle) hashScratch(rows int, proc *process.Process) ([]uint64, error) {
 	hashMP := proc.Mp()
 	if shuffle.OwnedOutput {
 		var err error
@@ -541,54 +603,79 @@ func (shuffle *Shuffle) shuffleCompleteKey(bat *batch.Batch, proc *process.Proce
 		shuffle.ctr.keyHashes = vector.NewVec(types.T_uint64.ToType(), hashMP)
 		shuffle.ctr.keyHashesMP = hashMP
 	}
-	if err := shuffle.ctr.keyHashes.PreExtend(bat.RowCount(), hashMP); err != nil {
+	shuffle.ctr.keyHashes.SetLength(0)
+	if err := shuffle.ctr.keyHashes.PreExtend(rows, hashMP); err != nil {
 		return nil, err
 	}
-	shuffle.ctr.keyHashes.SetLength(bat.RowCount())
-	hashes := vector.MustFixedColNoTypeCheck[uint64](shuffle.ctr.keyHashes)
-	keycodec.ComputeXXHash(shuffle.ctr.keyVectors, hashes, 0)
-	if shuffle.OwnedOutput {
-		return nil, shuffle.enqueueOwnedKey(bat, hashes, proc)
+	shuffle.ctr.keyHashes.SetLength(rows)
+	return vector.MustFixedColNoTypeCheck[uint64](shuffle.ctr.keyHashes), nil
+}
+
+// Limit the extra 8 bytes to 10% of the variable payload.
+const minGroupKeyBytes = 80
+
+// GroupHashes reports the hash domain even when this batch has no hashes.
+// The first producer to route data fixes the domain for the entire exchange.
+// A receiver can see a different first batch, including an uncarried one.
+func (shuffle *Shuffle) GroupHashes(bat *batch.Batch) ([]uint64, bool) {
+	if shuffle.GroupInputCols == 0 || shuffle.ctr.shufflePool.groupHashMode.Load() != groupHashPortable {
+		return nil, false
 	}
+	if len(bat.Vecs) != shuffle.GroupInputCols+1 {
+		return nil, true
+	}
+	return vector.MustFixedColNoTypeCheck[uint64](bat.Vecs[shuffle.GroupInputCols]), true
+}
+
+// Use a private view so the child retains its original schema. Pending writes
+// and direct handoff both finish before the producer reads its next batch.
+func (shuffle *Shuffle) shuffleGroupKey(bat *batch.Batch, key *vector.Vector, proc *process.Process) (*batch.Batch, error) {
+	hashes, err := shuffle.hashScratch(bat.RowCount(), proc)
+	if err != nil {
+		return nil, err
+	}
+	values, area := vector.MustVarlenaRawData(key)
+	payload := 0
+	hasNull := key.HasNull()
+	for i := range hashes {
+		hashes[i] = 0
+		if !hasNull || !key.IsNull(uint64(i)) {
+			value := values[i].GetByteSlice(area)
+			payload += len(value)
+			hashes[i] = hashtable.StableBytesHash(value)
+		}
+	}
+	// A sliced vector can retain a much larger backing area.
+	if !shuffle.ctr.shufflePool.useGroupHash(payload >= minGroupKeyBytes*bat.RowCount()) {
+		return shuffle.routeHashes(bat, hashes, proc)
+	}
+	if shuffle.ctr.groupInput == nil {
+		shuffle.ctr.groupInput = batch.NewWithSize(len(bat.Vecs) + 1)
+	}
+	view := shuffle.ctr.groupInput
+	copy(view.Vecs, bat.Vecs)
+	view.Vecs[len(bat.Vecs)] = shuffle.ctr.keyHashes
+	view.SetRowCount(bat.RowCount())
+	return shuffle.routeHashes(view, hashes, proc)
+}
+
+func (shuffle *Shuffle) routeHashes(bat *batch.Batch, hashes []uint64, proc *process.Process) (*batch.Batch, error) {
 	partition := bucketSelections{sels: shuffle.clearSels()}
-	{
-		routingRows := len(hashes)
-		if routingRows > 0 {
-			var routedBucket uint64
-			{
-				row := 0
-				hash := hashes[row]
-
-				idx := hash % uint64(shuffle.BucketNum)
-				routedBucket = idx
-
+	if len(hashes) > 0 {
+		buckets := uint64(shuffle.BucketNum)
+		partition.first = hashes[0] % buckets
+		for row := 1; row < len(hashes); row++ {
+			bucket := hashes[row] % buckets
+			if bucket == partition.first {
+				continue
 			}
-			firstBucket := routedBucket
-			partition.first = firstBucket
-			row := 1
-			for ; row < routingRows; row++ {
-				hash := hashes[row]
-
-				idx := hash % uint64(shuffle.BucketNum)
-				routedBucket = idx
-
-				if routedBucket != firstBucket {
-					break
-				}
+			partition.startMixed(row)
+			partition.sels[bucket] = append(partition.sels[bucket], int64(row))
+			for row++; row < len(hashes); row++ {
+				bucket = hashes[row] % buckets
+				partition.sels[bucket] = append(partition.sels[bucket], int64(row))
 			}
-			if row < routingRows {
-				partition.startMixed(row)
-				sels := partition.sels
-				sels[routedBucket] = append(sels[routedBucket], int64(row))
-				for row++; row < routingRows; row++ {
-					hash := hashes[row]
-
-					idx := hash % uint64(shuffle.BucketNum)
-					routedBucket = idx
-
-					sels[routedBucket] = append(sels[routedBucket], int64(row))
-				}
-			}
+			break
 		}
 	}
 	if !partition.mixed && bat.RowCount() > 0 {
@@ -1103,7 +1190,20 @@ func partitionIntegerHash[T shuffleInteger](values []T, buckets uint64, partitio
 }
 
 func hashShuffle(ap *Shuffle, bat *batch.Batch, proc *process.Process) (*batch.Batch, error) {
+	if ap.GroupInputCols > 0 && len(bat.Vecs) != ap.GroupInputCols {
+		return nil, moerr.NewInternalError(proc.Ctx, "unexpected local group shuffle input width")
+	}
 	groupByVec := bat.Vecs[ap.ShuffleColIdx]
+	if ap.GroupInputCols > 0 && ap.ctr.stableStringHash && !ap.DrainAllBuckets &&
+		ap.ctr.shufflePool.groupHashMode.Load() != groupHashOrdinary {
+		if !groupByVec.IsConst() && !groupByVec.IsDict() && bat.ExtraBuf() == nil &&
+			bat.Recursive == 0 && !bat.HasSelection() && groupByVec.GetType().Oid == types.T_varchar &&
+			!types.IsUnicodeCollation(groupByVec.GetType().Charset) &&
+			len(groupByVec.GetArea()) >= minGroupKeyBytes*bat.RowCount() {
+			return ap.shuffleGroupKey(bat, groupByVec, proc)
+		}
+		ap.ctr.shufflePool.useGroupHash(false)
+	}
 	if groupByVec.IsConstNull() {
 		return ap.routeSingleBucket(bat, 0, proc)
 	}

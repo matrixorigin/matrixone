@@ -774,6 +774,7 @@ func (c *Compile) UpdatePreparePhyPlan(runC *Compile) bool {
 			}
 		}
 	}
+	c.anal.refreshRemoteScopes(runC.anal.remotePhyPlans)
 	return true
 }
 
@@ -796,11 +797,18 @@ func (c *Compile) GenPhyPlan(runC *Compile) {
 		}
 	}
 
-	// record the number of remote cn s3 requests
-	for _, remotePhy := range runC.anal.remotePhyPlans {
-		c.anal.phyPlan.RemoteScope = append(c.anal.phyPlan.RemoteScope, remotePhy.LocalScope[0])
-	}
+	c.anal.refreshRemoteScopes(runC.anal.remotePhyPlans)
 	c.attachResourceSummary(c.anal.phyPlan)
+}
+
+// Remote scopes come from terminal reports for this execution. Rebuilding a
+// cached local topology still needs to replace the previous execution's reports.
+func (anal *AnalyzeModule) refreshRemoteScopes(reports []models.PhyPlan) {
+	clear(anal.phyPlan.RemoteScope)
+	anal.phyPlan.RemoteScope = anal.phyPlan.RemoteScope[:0]
+	for _, report := range reports {
+		anal.phyPlan.RemoteScope = append(anal.phyPlan.RemoteScope, report.LocalScope...)
+	}
 }
 
 func (c *Compile) attachResourceSummary(plan *models.PhyPlan) {
@@ -911,6 +919,7 @@ func explainResourceOverview(
 			)
 		}
 
+		gblStats.WriteParquetPruningSummary(buffer)
 		if statsInfo != nil {
 			buffer.WriteString("\n")
 			// Calculate the total sum of S3 requests for each stage

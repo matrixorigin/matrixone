@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"math"
 	"os"
 	"sort"
@@ -218,9 +219,12 @@ type JoinMap struct {
 	batchesMP *mpool.MPool
 	// ownedPool is the build operator's own pool, handed over with the
 	// batches; FreeMemory deletes it once the batches are freed.
-	ownedPool         *mpool.MPool
-	shm               *hashmap.StrHashMap
-	ihm               *hashmap.IntHashMap
+	ownedPool *mpool.MPool
+	shm       *hashmap.StrHashMap
+	ihm       *hashmap.IntHashMap
+	// membership is the exact set of the build keys a key-only probe tests instead
+	// of a hash map.
+	membership        docfilter.MembershipFilter
 	sels              GroupSels
 	delRows           *bitmap.Bitmap
 	batches           []*batch.Batch
@@ -252,11 +256,63 @@ var (
 	ErrSpillBuildShared       = moerr.NewInternalErrorNoCtx("spill build payload requires exactly one consumer")
 )
 
+// SpillKeyFilter is a local, move-only summary of every key written by a
+// spilling build. It shares the spill hash, not the partition bits. A match
+// only allows a row through to the regular exact join.
+type SpillKeyFilter struct {
+	mp    *mpool.MPool
+	words []uint64
+}
+
+// NewSpillKeyFilter takes at most 1/16 of the spilling lane's last grant.
+// Optional memory never borrows recovery capacity.
+func NewSpillKeyFilter(mp *mpool.MPool, account *mpool.AllocationAccount, site mpool.AllocationSite, limit uint64) *SpillKeyFilter {
+	n := 2 << 20
+	for uint64(n) > limit/16 {
+		n /= 2
+	}
+	if n < 4096 {
+		return nil
+	}
+	words, err := mpool.MakeSliceAccounted[uint64](n/8, mp, account, mpool.AllocationOwnerHashBuild, site)
+	if err != nil {
+		return nil
+	}
+	clear(words)
+	return &SpillKeyFilter{mp: mp, words: words}
+}
+
+func (f *SpillKeyFilter) Free() {
+	if f != nil && f.words != nil {
+		mpool.FreeSlice(f.mp, f.words)
+		f.words = nil
+	}
+}
+
+// Both bits share a word, so a probe incurs one random load. Neither bit
+// nor the word address uses the low bits used for the spill buckets.
+func spillKeyMask(h uint64) uint64 {
+	return uint64(1)<<(h>>58) | uint64(1)<<((h>>52)&63)
+}
+
+func (f *SpillKeyFilter) Add(hashes []uint64) {
+	mask := uint64(len(f.words) - 1)
+	for _, h := range hashes {
+		f.words[(h>>16)&mask] |= spillKeyMask(h)
+	}
+}
+
+func (f *SpillKeyFilter) MayContain(h uint64) bool {
+	bits := spillKeyMask(h)
+	return f.words[(h>>16)&uint64(len(f.words)-1)]&bits == bits
+}
+
 // SpillBuildPayload is the complete move-only build-side spill dependency.
 // BudgetRef is deliberately opaque because message cannot import process; the
 // receiving join type-checks this borrowed generation reference before
 // transferring the files to SpillEngine.
 type SpillBuildPayload struct {
+	KeyFilter *SpillKeyFilter
 	Files     []*SpillFile
 	BudgetRef any
 }
@@ -268,6 +324,8 @@ func (p *SpillBuildPayload) Close() error {
 	if p == nil {
 		return nil
 	}
+	p.KeyFilter.Free()
+	p.KeyFilter = nil
 	var firstErr error
 	for i, file := range p.Files {
 		if file != nil {
@@ -555,6 +613,20 @@ func (jm *JoinMap) GetRowCount() int64 {
 	return jm.rowCnt
 }
 
+// SetMembership hands the join map the key set a key-only probe tests: exact, or a
+// bloom filter whose false positives the join's consumer removes. The join map frees it.
+func (jm *JoinMap) SetMembership(f docfilter.MembershipFilter) {
+	jm.membership = f
+}
+
+// Membership returns the key set of a join map built without a hash map.
+func (jm *JoinMap) Membership() docfilter.MembershipFilter {
+	if jm == nil {
+		return nil
+	}
+	return jm.membership
+}
+
 // SetHasNullKey records whether at least one build row had NULL in any hash
 // key column. Hash tables intentionally exclude NULL keys, but null-aware MARK
 // joins still need this global fact to distinguish FALSE from UNKNOWN.
@@ -706,6 +778,10 @@ func (jm *JoinMap) FreeMemory() {
 	} else if jm.shm != nil {
 		jm.shm.Free()
 		jm.shm = nil
+	}
+	if jm.membership != nil {
+		jm.membership.Free()
+		jm.membership = nil
 	}
 	batchesMP := jm.batchesMP
 	if batchesMP == nil {

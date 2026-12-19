@@ -28,7 +28,7 @@ func TestGroupConcatTimeZoneFenceFindsForwardedAggregates(t *testing.T) {
 	ts := &plan.Expr{Typ: plan.Type{Id: int32(types.T_timestamp)}}
 	for _, distinct := range []bool{false, true} {
 		agg := convertToPipelineAggregates([]aggexec.AggFuncExecExpression{
-			aggexec.MakeAggFunctionExpression(aggexec.AggIdOfGroupConcat, distinct, []*plan.Expr{ts}, nil, 0),
+			aggexec.MakeAggFunctionExpression(aggexec.AggIdOfGroupConcat, distinct, []*plan.Expr{ts}, nil),
 		})
 		child := &pipeline.Pipeline{InstructionList: []*pipeline.Instruction{
 			nil, {}, {Agg: &pipeline.Group{Aggs: append([]*pipeline.Aggregate{nil}, agg...)}},

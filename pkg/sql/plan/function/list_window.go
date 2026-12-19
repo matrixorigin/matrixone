@@ -671,7 +671,7 @@ func ewmNumericArgDomain(oid types.T) bool {
 }
 
 func ewmTypeCheck(inputs []types.Type, valueArgs int) checkResult {
-	if len(inputs) <= valueArgs {
+	if len(inputs) < valueArgs {
 		return newCheckResultWithFailure(failedFunctionParametersWrong)
 	}
 	finalTypes := append([]types.Type(nil), inputs...)
@@ -691,6 +691,14 @@ func ewmTypeCheck(inputs []types.Type, valueArgs int) checkResult {
 		}
 		finalTypes[i] = types.T_float64.ToType()
 		needCast = true
+	}
+	if len(inputs) == valueArgs {
+		// The value arguments: the binder took the decay and policies into
+		// the aggregate's configuration.
+		if needCast {
+			return newCheckResultWithCast(0, finalTypes)
+		}
+		return newCheckResultWithSuccess(0)
 	}
 	// decay position: numeric alpha, the 'halflife' tag, or a prepare-time
 	// marker (T_text/T_any) whose resolved kind — alpha, tag, or the

@@ -16,8 +16,14 @@ package iceberg
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
@@ -380,16 +386,120 @@ func (d *DAO) RefreshRefCache(ctx context.Context, refs []model.RefCache) error 
 }
 
 func (d *DAO) InsertPublishJob(ctx context.Context, job model.PublishJob) error {
+	_, err := d.insertPublishJob(ctx, job, "")
+	return err
+}
+
+// AdmitPublishJob returns the identity of this registration attempt. The token
+// is stored separately from the external commit ID and survives finalization.
+func (d *DAO) AdmitPublishJob(ctx context.Context, job model.PublishJob) (string, error) {
+	if job.Status != "running" || defaultVersion(job.Version) != 1 {
+		return "", moerr.NewInvalidInput(ctx, "Iceberg publish admission requires a new running job")
+	}
+	token := uuid.NewString()
+	inserted, err := d.insertPublishJob(ctx, job, token)
+	if err == nil {
+		return token, nil
+	}
+	if !inserted {
+		return "", err
+	}
+	// Resolve uncertain admission under the catalog lock. Only the row from
+	// this attempt can be removed, even if the same job ID was readmitted.
+	cleanupErr := retryPublishJobFinalization(ctx, func(ctx context.Context) error {
+		return d.publishCatalogDependency(ctx, job.AccountID, job.TargetCatalogID, func(exec SQLExecutor) error {
+			_, err := exec.Exec(ctx, deleteRunningPublishJobSQL(job, token))
+			return err
+		})
+	})
+	if cleanupErr != nil {
+		return "", errors.Join(err, moerr.NewInternalError(ctx, "clean up unacknowledged Iceberg publish admission"), cleanupErr)
+	}
+	return "", err
+}
+
+func (d *DAO) insertPublishJob(ctx context.Context, job model.PublishJob, token string) (bool, error) {
+	if d.exec == nil {
+		return false, moerr.NewInvalidInput(ctx, "iceberg DAO executor is nil")
+	}
+	if err := ValidatePublishJob(ctx, job); err != nil {
+		return false, err
+	}
+	inserted := false
+	err := d.publishCatalogDependency(ctx, job.AccountID, job.TargetCatalogID, func(exec SQLExecutor) error {
+		affected, err := exec.Exec(ctx, insertPublishJobSQL(job, token))
+		inserted = err == nil && affected == 1
+		if err == nil && token != "" && !inserted {
+			return moerr.NewInternalError(ctx, "Iceberg publish admission did not insert one job")
+		}
+		return err
+	})
+	return inserted, err
+}
+
+func (d *DAO) FinishPublishJob(ctx context.Context, job model.PublishJob, token string) error {
+	if token == "" {
+		return moerr.NewInvalidInput(ctx, "Iceberg publish job requires an admission token")
+	}
 	if d.exec == nil {
 		return moerr.NewInvalidInput(ctx, "iceberg DAO executor is nil")
 	}
 	if err := ValidatePublishJob(ctx, job); err != nil {
 		return err
 	}
-	return d.publishCatalogDependency(ctx, job.AccountID, job.TargetCatalogID, func(exec SQLExecutor) error {
-		_, err := exec.Exec(ctx, InsertPublishJobSQL(job))
+	if job.Status != "committed" && job.Status != "failed" && job.Status != "unknown" {
+		return moerr.NewInvalidInput(ctx, "iceberg publish job requires a terminal status")
+	}
+	snapshot := nullOrSQLString(job.SnapshotID)
+	commit := publishCommitIDSQL(job.CommitID)
+	status := quoteSQLString(job.Status)
+	category := nullOrSQLString(job.ErrorCategory)
+	affected, err := d.exec.Exec(ctx, fmt.Sprintf(
+		"update mo_catalog.%s set snapshot_id = %s, commit_id = %s, row_count = %d, file_count = %d, status = %s, error_category = %s, status_updated_at = utc_timestamp, updated_at = utc_timestamp, version = version + 1 where %s",
+		TablePublishJobs, snapshot, commit, job.RowCount, job.FileCount, status, category, runningPublishJobPredicate(job, token)))
+	if err != nil || affected == 1 {
 		return err
-	})
+	}
+	if affected != 0 {
+		return moerr.NewInternalError(ctx, "iceberg publish completion matched multiple jobs")
+	}
+	// A successful commit with a lost response also affects zero rows on
+	// retry. Check the exact terminal payload before accepting that outcome.
+	var count uint64
+	err = d.exec.QueryRow(ctx, fmt.Sprintf(
+		"select count(*) from mo_catalog.%s where %s and version = 2 and snapshot_id <=> %s and commit_id <=> %s and row_count = %d and file_count = %d and status = %s and error_category <=> %s",
+		TablePublishJobs, publishJobAdmissionPredicate(job, token), snapshot, commit, job.RowCount, job.FileCount, status, category)).Scan(&count)
+	if err != nil || count == 1 {
+		return err
+	}
+	return api.ToMOErr(ctx, api.NewError(api.ErrCommitConflict, "Iceberg publish job did not match the expected state", nil))
+}
+
+func (d *DAO) RemoveRunningPublishJob(ctx context.Context, job model.PublishJob, token string) error {
+	if token == "" {
+		return moerr.NewInvalidInput(ctx, "Iceberg publish job requires an admission token")
+	}
+	if err := ValidatePublishJob(ctx, job); err != nil {
+		return err
+	}
+	if d.exec == nil {
+		return moerr.NewInvalidInput(ctx, "iceberg DAO executor is nil")
+	}
+	// Zero rows means that this registration is already gone or terminal.
+	return d.execSQL(ctx, deleteRunningPublishJobSQL(job, token))
+}
+
+func deleteRunningPublishJobSQL(job model.PublishJob, token string) string {
+	return fmt.Sprintf("delete from mo_catalog.%s where %s", TablePublishJobs, runningPublishJobPredicate(job, token))
+}
+
+func runningPublishJobPredicate(job model.PublishJob, token string) string {
+	return publishJobAdmissionPredicate(job, token) + " and status = 'running' and version = 1"
+}
+
+func publishJobAdmissionPredicate(job model.PublishJob, token string) string {
+	return fmt.Sprintf("account_id = %d and target_catalog_id = %d and job_id = %s and admission_token = %s",
+		job.AccountID, job.TargetCatalogID, quoteSQLString(job.JobID), quoteSQLString(token))
 }
 
 func (d *DAO) UpdatePublishJobStatus(ctx context.Context, accountID uint32, jobID, status, errorCategory string, expectedVersion uint64) error {
@@ -750,9 +860,20 @@ func InsertTableMappingSQL(m model.TableMapping) string {
 	)
 }
 
-func InsertPublishJobSQL(j model.PublishJob) string {
+// publishCommitIDSQL keeps opaque external IDs within the audit column's
+// varchar(128) limit. Reserve the digest prefix so a raw ID cannot alias an
+// encoded ID. Both the write and its idempotency check use this representation.
+func publishCommitIDSQL(id string) string {
+	const digestPrefix = "sha256:"
+	if !utf8.ValidString(id) || utf8.RuneCountInString(id) > 128 || strings.HasPrefix(id, digestPrefix) {
+		id = fmt.Sprintf("%s%x", digestPrefix, sha256.Sum256([]byte(id)))
+	}
+	return nullOrSQLString(id)
+}
+
+func insertPublishJobSQL(j model.PublishJob, token string) string {
 	return fmt.Sprintf(
-		"insert into mo_catalog.%s(job_id,account_id,source_db,source_table,target_catalog_id,target_namespace,target_table,source_batch,watermark_start,watermark_end,business_window,snapshot_id,commit_id,row_count,file_count,status,error_category,version) values (%s,%d,%s,%s,%d,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%s,%s,%d)",
+		"insert into mo_catalog.%s(job_id,account_id,source_db,source_table,target_catalog_id,target_namespace,target_table,source_batch,watermark_start,watermark_end,business_window,snapshot_id,commit_id,row_count,file_count,status,error_category,version,admission_token) values (%s,%d,%s,%s,%d,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%s,%s,%d,%s)",
 		TablePublishJobs,
 		quoteSQLString(j.JobID),
 		j.AccountID,
@@ -766,18 +887,19 @@ func InsertPublishJobSQL(j model.PublishJob) string {
 		nullOrSQLString(j.WatermarkEnd),
 		nullOrSQLString(j.BusinessWindow),
 		nullOrSQLString(j.SnapshotID),
-		nullOrSQLString(j.CommitID),
+		publishCommitIDSQL(j.CommitID),
 		j.RowCount,
 		j.FileCount,
 		quoteSQLString(j.Status),
 		nullOrSQLString(j.ErrorCategory),
 		defaultVersion(j.Version),
+		nullOrSQLString(token),
 	)
 }
 
 func UpdatePublishJobStatusSQL(accountID uint32, jobID, status, errorCategory string, expectedVersion uint64) string {
 	return fmt.Sprintf(
-		"update mo_catalog.%s set status = %s, error_category = %s, status_updated_at = utc_timestamp, updated_at = utc_timestamp, version = version + 1 where account_id = %d and job_id = %s and version = %d",
+		"update mo_catalog.%s set status = %s, error_category = %s, status_updated_at = utc_timestamp, updated_at = utc_timestamp, version = version + 1 where account_id = %d and job_id = %s and version = %d and admission_token is null",
 		TablePublishJobs,
 		quoteSQLString(status),
 		nullOrSQLString(errorCategory),

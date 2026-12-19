@@ -302,7 +302,12 @@ func genIndexOrKey(pathStr string) ([]byte, []byte) {
 		idx := strings.LastIndex(pathStr, "[")
 		return util.UnsafeStringToBytes(pathStr[idx : len(pathStr)-1]), nil
 	}
-	// find last '.'
+	if path, err := ParseJsonPath(pathStr); err == nil {
+		if key, ok := path.TerminalKey(); ok {
+			return nil, util.UnsafeStringToBytes(key)
+		}
+	}
+	// Preserve the legacy fallback for paths outside the parsed member grammar.
 	idx := strings.LastIndex(pathStr, ".")
 	return nil, util.UnsafeStringToBytes(pathStr[idx+1:])
 }

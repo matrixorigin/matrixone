@@ -778,16 +778,18 @@ func (c *PushClient) TryToSubscribeTable(
 	return
 }
 
-// this method will ignore lock check, subscribe a table and block until subscribe succeed.
-// developer should use this method carefully.
-// in most time, developer should use TryToSubscribeTable instead.
+// forcedSubscribeTable subscribes system tables before the subscriber is ready.
 func (c *PushClient) forcedSubscribeTable(
 	ctx context.Context,
 	dbId, tblId uint64) error {
-	s := c.subscriber
-
-	if err := s.sendSubscribe(ctx, api.TableID{DbId: dbId, TbId: tblId}); err != nil {
-		return err
+	// Subscribe only enqueues the request. Watch the same stream for an
+	// asynchronous send failure without consuming the connector's retry signal.
+	peer := c.subscriber.client()
+	if peer == nil {
+		return moerr.NewStreamClosedNoCtx()
+	}
+	if err := peer.Subscribe(ctx, api.TableID{DbId: dbId, TbId: tblId}); err != nil {
+		return moerr.AttachCause(ctx, err)
 	}
 	ticker := time.NewTicker(periodToCheckTableSubscribeSucceed)
 	defer ticker.Stop()
@@ -796,10 +798,26 @@ func (c *PushClient) forcedSubscribeTable(
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-peer.Done():
+			return moerr.NewStreamClosedNoCtx()
+		case <-peer.Broken():
+			return moerr.NewStreamClosedNoCtx()
 		case <-ticker.C:
-			if ok := c.subscribed.isSubscribed(dbId, tblId); ok {
-				return nil
-			}
+		}
+		if !c.subscribed.isSubscribed(dbId, tblId) {
+			continue
+		}
+		// A tick can win the select concurrently with stream failure.
+		if c.subscriber.client() != peer {
+			return moerr.NewStreamClosedNoCtx()
+		}
+		select {
+		case <-peer.Done():
+			return moerr.NewStreamClosedNoCtx()
+		case <-peer.Broken():
+			return moerr.NewStreamClosedNoCtx()
+		default:
+			return ctx.Err()
 		}
 	}
 	return moerr.NewInternalError(ctx, "forced subscribe table timeout")
@@ -1214,6 +1232,7 @@ func (c *PushClient) replayCatalogCache(ctx context.Context, e *Engine) (err err
 
 	ccache.UpdateDuration(typeTs, types.MaxTs())
 	c.dcaConfirmAndApply()
+	ccache.CompleteReplay()
 	return nil
 
 }
@@ -1379,7 +1398,11 @@ func (c *PushClient) UnsubscribeTable(ctx context.Context, accId, dbID, tbID uin
 		}
 		dbID = ent.dbID
 		ent.state = Unsubscribing
-		return true, c.subscriber.sendUnSubscribe(ctx, api.TableID{DbId: dbID, TbId: tbID})
+		err := c.subscriber.sendUnSubscribe(ctx, api.TableID{DbId: dbID, TbId: tbID})
+		if err != nil && ent.state == Unsubscribing {
+			ent.state = Subscribed
+		}
+		return true, err
 	}()
 	if !attempted {
 		logutil.Infof("%s table %d-%d is not subscribed yet", logTag, dbID, tbID)

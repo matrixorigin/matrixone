@@ -96,7 +96,12 @@ type container struct {
 	vsIdx int
 	zvs   []int64
 	vs    []uint64
-	sels  []int32
+	// memberHits tests the probe batch against a membership build map; memberVs and
+	// memberZvs are its chunk in the vs and zvs form.
+	memberHits []uint8
+	memberVs   []uint64
+	memberZvs  []int64
+	sels       []int32
 
 	leftRowMatched bool
 
@@ -623,6 +628,23 @@ func (ctr *container) cleanEqCondExecutors() {
 	}
 	ctr.eqCondExecs = nil
 	ctr.eqCondVecs = nil
+}
+
+// CanPruneSpillMisses requires the same hash representation on both sides
+// and no observable work for a row that has no matching build key.
+func (hashJoin *HashJoin) CanPruneSpillMisses() bool {
+	if hashJoin.IsRightJoin || hashJoin.ExistenceOnly || (!hashJoin.IsInner() && !hashJoin.IsLeftSemi()) || hashJoin.AsofBuildLeft ||
+		hashJoin.NonEqCond != nil || hashJoin.JoinDiagnostic != nil || hashJoin.OwnsConstantFilterDiagnostics ||
+		len(hashJoin.EqConds) != 2 || len(hashJoin.EqConds[0]) == 0 || len(hashJoin.EqConds[0]) != len(hashJoin.EqConds[1]) {
+		return false
+	}
+	for i, l := range hashJoin.EqConds[0] {
+		r := hashJoin.EqConds[1][i]
+		if l == nil || r == nil || l.GetCol() == nil || r.GetCol() == nil || l.Typ.Id != r.Typ.Id || !types.T(l.Typ.Id).IsInteger() {
+			return false
+		}
+	}
+	return true
 }
 
 func (hashJoin *HashJoin) IsInner() bool {

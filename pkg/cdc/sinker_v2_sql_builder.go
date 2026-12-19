@@ -54,10 +54,12 @@ type CDCStatementBuilder struct {
 	enumZeroDonor        string
 
 	// insertColSrcIdx maps each replicated column slot to its vector position
-	// within the user-defined prefix of a source batch. Rows are extracted
-	// through this projection, so generated columns occupy a batch position
-	// but are never decoded: some admissible generated payloads (geometry)
-	// have no extractor case, and their values never reach the SQL anyway.
+	// in a source ChangesHandle data batch (where non-__mo_rowid hidden columns
+	// such as __mo_cpkey_col remain in tableDef.Cols order and __mo_rowid is
+	// stripped). Rows are extracted through this projection, so hidden and
+	// omitted generated columns occupy batch positions without being decoded:
+	// some admissible generated payloads (geometry) have no extractor case, and
+	// their values never reach the SQL anyway.
 	insertColSrcIdx []int
 
 	// Primary key information
@@ -123,14 +125,18 @@ func NewCDCStatementBuilder(
 	qualifiedTable := quoteSQLIdentifier(dbName) + "." + quoteSQLIdentifier(tableName)
 	insertColNames := make([]string, 0, len(tableDef.Cols))
 	visibleCols := 0
+	batchIdx := 0
 
-	// Extract column types (excluding internal columns). The admission-captured
-	// generation contract owns the per-column fate: a contract-copied column
-	// is replicated with its source materialized value (an ordinary writable
-	// target, including a source-generated slot whose value the sinker must
-	// keep), while a contract-omitted column is a proven compatible generated
-	// target column computed by the target and never named in INSERT or the
-	// upsert assignments, and its batch vector is never decoded either.
+	// Extract column types (excluding internal/hidden columns). The admission-
+	// captured generation contract owns the per-visible-column fate: a
+	// contract-copied column is replicated with its source materialized value
+	// (an ordinary writable target, including a source-generated slot whose
+	// value the sinker must keep), while a contract-omitted column is a proven
+	// compatible generated target column computed by the target and never named
+	// in INSERT or the upsert assignments, and its batch vector is never
+	// decoded either. Track batchIdx separately from visibleCols because
+	// ChangesHandle strips __mo_rowid while keeping non-rowid hidden columns
+	// (e.g. __mo_cpkey_col before newly added tail columns) in batch.Vecs.
 	for i, col := range tableDef.Cols {
 		if col == nil {
 			return nil, moerr.NewInternalErrorNoCtx(fmt.Sprintf("column %d is nil", i))
@@ -138,17 +144,22 @@ func NewCDCStatementBuilder(
 		if col.Name == "" {
 			return nil, moerr.NewInternalErrorNoCtx(fmt.Sprintf("column %d has an empty name", i))
 		}
+		if isRowIDCol(col) {
+			continue
+		}
+		srcBatchIdx := batchIdx
+		batchIdx++
 		if _, ok := catalog.InternalColumns[col.Name]; ok || col.Hidden {
 			continue
 		}
-		srcIdx := visibleCols
-		if srcIdx >= len(contract.Copy) {
+		visibleIdx := visibleCols
+		if visibleIdx >= len(contract.Copy) {
 			return nil, moerr.NewInternalErrorNoCtx(fmt.Sprintf(
 				"generation contract has %d columns for table %q; expected at least %d",
-				len(contract.Copy), tableName, srcIdx+1))
+				len(contract.Copy), tableName, visibleIdx+1))
 		}
 		visibleCols++
-		if !contract.Copy[srcIdx] {
+		if !contract.Copy[visibleIdx] {
 			continue
 		}
 		if types.T(col.Typ.Id) == types.T_enum {
@@ -166,7 +177,7 @@ func NewCDCStatementBuilder(
 			Width: col.Typ.Width,
 			Scale: col.Typ.Scale,
 		})
-		b.insertColSrcIdx = append(b.insertColSrcIdx, srcIdx)
+		b.insertColSrcIdx = append(b.insertColSrcIdx, srcBatchIdx)
 		insertColNames = append(insertColNames, col.Name)
 	}
 	if visibleCols == 0 {

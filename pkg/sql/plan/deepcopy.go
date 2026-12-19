@@ -139,10 +139,11 @@ func DeepCopyInsertCtx(ctx *plan.InsertCtx) *plan.InsertCtx {
 		return nil
 	}
 	newCtx := &plan.InsertCtx{
-		Ref:             DeepCopyObjectRef(ctx.Ref),
-		AddAffectedRows: ctx.AddAffectedRows,
-		IsClusterTable:  ctx.IsClusterTable,
-		TableDef:        DeepCopyTableDef(ctx.TableDef, true),
+		PartitionIndexRouting: ctx.PartitionIndexRouting,
+		Ref:                   DeepCopyObjectRef(ctx.Ref),
+		AddAffectedRows:       ctx.AddAffectedRows,
+		IsClusterTable:        ctx.IsClusterTable,
+		TableDef:              DeepCopyTableDef(ctx.TableDef, true),
 	}
 
 	return newCtx
@@ -360,24 +361,26 @@ func DeepCopyRankOption(opt *plan.RankOption) *plan.RankOption {
 
 func DeepCopyNode(node *plan.Node) *plan.Node {
 	newNode := &Node{
-		NodeType:          node.NodeType,
-		NodeId:            node.NodeId,
-		ExtraOptions:      node.ExtraOptions,
-		Children:          slices.Clone(node.Children),
-		JoinType:          node.JoinType,
-		MarkExistenceOnly: node.MarkExistenceOnly,
-		IsRightJoin:       node.IsRightJoin,
-		AsofRightCol:      node.AsofRightCol,
-		BindingTags:       slices.Clone(node.BindingTags),
-		Limit:             DeepCopyExpr(node.Limit),
-		Offset:            DeepCopyExpr(node.Offset),
-		ProjectList:       DeepCopyExprList(node.ProjectList),
-		OnList:            DeepCopyExprList(node.OnList),
-		FilterList:        DeepCopyExprList(node.FilterList),
-		BlockFilterList:   DeepCopyExprList(node.BlockFilterList),
-		GroupBy:           DeepCopyExprList(node.GroupBy),
-		GroupingFlag:      slices.Clone(node.GroupingFlag),
-		GroupByHashKey:    slices.Clone(node.GroupByHashKey),
+		NodeType:            node.NodeType,
+		NodeId:              node.NodeId,
+		ExtraOptions:        node.ExtraOptions,
+		Children:            slices.Clone(node.Children),
+		JoinType:            node.JoinType,
+		MarkExistenceOnly:   node.MarkExistenceOnly,
+		StatementSharedCte:  node.StatementSharedCte,
+		InvocationSharedCte: node.InvocationSharedCte,
+		IsRightJoin:         node.IsRightJoin,
+		AsofRightCol:        node.AsofRightCol,
+		BindingTags:         slices.Clone(node.BindingTags),
+		Limit:               DeepCopyExpr(node.Limit),
+		Offset:              DeepCopyExpr(node.Offset),
+		ProjectList:         DeepCopyExprList(node.ProjectList),
+		OnList:              DeepCopyExprList(node.OnList),
+		FilterList:          DeepCopyExprList(node.FilterList),
+		BlockFilterList:     DeepCopyExprList(node.BlockFilterList),
+		GroupBy:             DeepCopyExprList(node.GroupBy),
+		GroupingFlag:        slices.Clone(node.GroupingFlag),
+		GroupByHashKey:      slices.Clone(node.GroupByHashKey),
 		PhysicalEqualityKeyList: DeepCopyExprList(
 			node.PhysicalEqualityKeyList),
 		AggList:      DeepCopyExprList(node.AggList),
@@ -430,6 +433,7 @@ func DeepCopyNode(node *plan.Node) *plan.Node {
 		RollupFilter:           node.RollupFilter,
 		RecursiveUnionDistinct: node.RecursiveUnionDistinct,
 		FilterIsBarrier:        node.FilterIsBarrier,
+		QueryPublicationRef:    node.QueryPublicationRef,
 		PartitionByCount:       node.PartitionByCount,
 		PartitionAlgorithm:     node.PartitionAlgorithm,
 		PartitionTopNWithTies:  node.PartitionTopNWithTies,
@@ -610,6 +614,17 @@ func DeepCopyType(typ *plan.Type) *plan.Type {
 	result := *typ
 	result.XXX_unrecognized = slices.Clone(typ.XXX_unrecognized)
 	return &result
+}
+
+func DeepCopyTypeList(list []*plan.Type) []*plan.Type {
+	if list == nil {
+		return nil
+	}
+	result := make([]*plan.Type, len(list))
+	for i, typ := range list {
+		result[i] = DeepCopyType(typ)
+	}
+	return result
 }
 
 func DeepCopyColDef(col *plan.ColDef) *plan.ColDef {
@@ -939,29 +954,31 @@ func DeepCopyQuery(qry *plan.Query) *plan.Query {
 		domains[i] = copy
 	}
 	newQry := &plan.Query{
-		LocalRuntimeFilterDomains: domains,
-		IntegerPrecision:          cloneIntegerPrecisionGraph(qry.IntegerPrecision),
-		ExecutionDependentAccess:  qry.ExecutionDependentAccess,
-		HasTableRewrite:           qry.HasTableRewrite,
-		StmtType:                  qry.StmtType,
-		Steps:                     slices.Clone(qry.Steps),
-		Nodes:                     make([]*plan.Node, len(qry.Nodes)),
-		Params:                    DeepCopyExprList(qry.Params),
-		Headings:                  slices.Clone(qry.Headings),
-		LoadTag:                   qry.LoadTag,
-		LoadWriteS3:               qry.LoadWriteS3,
-		BackgroundQueries:         backgroundQueries,
-		MaxDop:                    qry.MaxDop,
-		HasForeignKeyAction:       qry.HasForeignKeyAction,
-		HasReturning:              qry.HasReturning,
-		ReturningStep:             qry.ReturningStep,
-		ApplySqlSelectLimit:       qry.ApplySqlSelectLimit,
-		DetectSqls:                slices.Clone(qry.DetectSqls),
-		CatalogDependencies:       make([]*plan.ObjectRef, len(qry.CatalogDependencies)),
-		ViewMetadataDependsOnUdf:  qry.ViewMetadataDependsOnUdf,
-		Correlation:               DeepCopyCorrelation(qry.Correlation),
-		RoutineDependencies:       make([]*plan.RoutinePlanDependency, len(qry.RoutineDependencies)),
+		LocalRuntimeFilterDomains:   domains,
+		IntegerPrecision:            cloneIntegerPrecisionGraph(qry.IntegerPrecision),
+		ExecutionDependentAccess:    qry.ExecutionDependentAccess,
+		HasTableRewrite:             qry.HasTableRewrite,
+		HasQueryPublicationMetadata: qry.HasQueryPublicationMetadata,
+		StmtType:                    qry.StmtType,
+		Steps:                       slices.Clone(qry.Steps),
+		Nodes:                       make([]*plan.Node, len(qry.Nodes)),
+		Params:                      DeepCopyExprList(qry.Params),
+		Headings:                    slices.Clone(qry.Headings),
+		LoadTag:                     qry.LoadTag,
+		LoadWriteS3:                 qry.LoadWriteS3,
+		BackgroundQueries:           backgroundQueries,
+		MaxDop:                      qry.MaxDop,
+		HasForeignKeyAction:         qry.HasForeignKeyAction,
+		HasReturning:                qry.HasReturning,
+		ReturningStep:               qry.ReturningStep,
+		ApplySqlSelectLimit:         qry.ApplySqlSelectLimit,
+		DetectSqls:                  slices.Clone(qry.DetectSqls),
+		CatalogDependencies:         make([]*plan.ObjectRef, len(qry.CatalogDependencies)),
+		ViewMetadataDependsOnUdf:    qry.ViewMetadataDependsOnUdf,
+		Correlation:                 DeepCopyCorrelation(qry.Correlation),
+		RoutineDependencies:         make([]*plan.RoutinePlanDependency, len(qry.RoutineDependencies)),
 	}
+	newQry.QueryPublicationResultColumns = slices.Clone(qry.QueryPublicationResultColumns)
 	if qry.EnumSetResultTypes != nil {
 		newQry.EnumSetResultTypes = make([]plan.Type, len(qry.EnumSetResultTypes))
 		for i := range qry.EnumSetResultTypes {
@@ -983,6 +1000,14 @@ func DeepCopyQuery(qry *plan.Query) *plan.Query {
 					ObjectRef:      DeepCopyObjectRef(reference.ObjectRef),
 					ViewPath:       DeepCopyViewPath(reference.ViewPath),
 				}
+			}
+		}
+	}
+	if qry.QueryPublicationReferences != nil {
+		newQry.QueryPublicationReferences = make([]*plan.QueryPublicationReference, len(qry.QueryPublicationReferences))
+		for i, ref := range qry.QueryPublicationReferences {
+			if ref != nil {
+				newQry.QueryPublicationReferences[i] = proto.Clone(ref).(*plan.QueryPublicationReference)
 			}
 		}
 	}
@@ -1265,17 +1290,19 @@ func DeepCopyRuntimeFilterSpec(rf *plan.RuntimeFilterSpec) *plan.RuntimeFilterSp
 		return nil
 	}
 	return &plan.RuntimeFilterSpec{
-		Tag:                 rf.Tag,
-		MatchPrefix:         rf.MatchPrefix,
-		UpperLimit:          rf.UpperLimit,
-		Expr:                DeepCopyExpr(rf.Expr),
-		BuildExpr:           DeepCopyExpr(rf.BuildExpr),
-		NotOnPk:             rf.NotOnPk,
-		UseMembershipFilter: rf.UseMembershipFilter,
-		KeyEncoding:         rf.KeyEncoding,
-		ProbeType:           DeepCopyType(rf.ProbeType),
-		ScalarPredicate:     rf.ScalarPredicate,
-		MustApply:           rf.MustApply,
+		Tag:                  rf.Tag,
+		MatchPrefix:          rf.MatchPrefix,
+		UpperLimit:           rf.UpperLimit,
+		Expr:                 DeepCopyExpr(rf.Expr),
+		BuildExpr:            DeepCopyExpr(rf.BuildExpr),
+		NotOnPk:              rf.NotOnPk,
+		UseMembershipFilter:  rf.UseMembershipFilter,
+		KeyEncoding:          rf.KeyEncoding,
+		ProbeType:            DeepCopyType(rf.ProbeType),
+		ScalarPredicate:      rf.ScalarPredicate,
+		MustApply:            rf.MustApply,
+		ApproximateProbeKeys: rf.ApproximateProbeKeys,
+		BloomProbeRows:       rf.BloomProbeRows,
 		KeyComponentProbeTypes: slices.Clone(
 			rf.KeyComponentProbeTypes,
 		),
@@ -1419,10 +1446,11 @@ func DeepCopyExpr(expr *Expr) *Expr {
 			F: &plan.Function{
 				Func:               DeepCopyObjectRef(item.F.Func),
 				Args:               newArgs,
-				AggConfig:          bytes.Clone(item.F.AggConfig),
-				AggConfigType:      item.F.AggConfigType,
+				AggConfig:          DeepCopyAggregateConfig(item.F.AggConfig),
 				SyntaxExplicitCast: item.F.SyntaxExplicitCast,
 				RoutineCall:        routineCall,
+				ReturnTypes:        DeepCopyTypeList(item.F.ReturnTypes),
+				ValueIndex:         item.F.ValueIndex,
 			},
 		}
 

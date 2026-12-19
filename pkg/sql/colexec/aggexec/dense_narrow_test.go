@@ -15,7 +15,6 @@
 package aggexec
 
 import (
-	"bytes"
 	"fmt"
 	"math"
 	"math/big"
@@ -32,6 +31,30 @@ import (
 // small state tries before its general loop.
 type narrowFiller interface {
 	batchFillNarrow(offset int, groups []uint64, vec *vector.Vector) (bool, error)
+}
+
+// narrowFillerOf returns the kernel that runs exec's decimal SUM or AVG.
+func narrowFillerOf(t *testing.T, exec AggFuncExec, isSum bool) narrowFiller {
+	g, ok := exec.(*groupAggExec)
+	require.True(t, ok, "%T runs no definition", exec)
+	ae := &g.aggExec
+	fast := g.def.Name != "sum_avg_decimal"
+	switch g.argTypes[0].Oid {
+	case types.T_decimal64:
+		if fast {
+			return &sumDecimal64FastExec{aggExec: ae, isSum: isSum}
+		}
+		return &sumAvgDecExec[types.Decimal64, types.Decimal256]{aggExec: ae, isSum: isSum}
+	case types.T_decimal128:
+		if fast {
+			return &sumDecimal128FastExec{aggExec: ae, isSum: isSum, overflowCheck: g.argTypes[0].Width > 28}
+		}
+		return &sumAvgDecExec[types.Decimal128, types.Decimal256]{aggExec: ae, isSum: isSum}
+	case types.T_decimal256:
+		return &sumAvgDecExec[types.Decimal256, types.Decimal256]{aggExec: ae, isSum: isSum}
+	}
+	t.Fatalf("no narrow path for %s", g.argTypes[0])
+	return nil
 }
 
 func int128Big(lo, hi uint64) *big.Int {
@@ -266,8 +289,7 @@ func testNarrowDenseMatchesFill(
 		return exec
 	}
 	probe := newExec()
-	narrow, ok := probe.(narrowFiller)
-	require.True(t, ok, "%T has no narrow path", probe)
+	narrow := narrowFillerOf(t, probe, isSum)
 	taken, _ := narrow.batchFillNarrow(offset, groups, vec)
 	require.Equal(t, wantNarrow, taken)
 
@@ -316,9 +338,9 @@ func testNarrowDenseMatchesFill(
 			errs = append(errs, countedExec.(Int64DecimalFiller).BatchFillInt64(offset, groups, vals, &counts))
 		}
 	}
-	var want bytes.Buffer
+	var want [][]byte
 	if scalarErr == nil {
-		require.NoError(t, scalar.SaveIntermediateResultOfChunk(0, &want))
+		want = partialBytes(t, scalar, 0, mp)
 	}
 	for i, exec := range execs {
 		if scalarErr != nil {
@@ -326,9 +348,7 @@ func testNarrowDenseMatchesFill(
 			continue
 		}
 		require.NoError(t, errs[i])
-		var got bytes.Buffer
-		require.NoError(t, exec.SaveIntermediateResultOfChunk(0, &got))
-		require.Equal(t, want.Bytes(), got.Bytes(), "exec %d", i)
+		require.Equal(t, want, partialBytes(t, exec, 0, mp), "exec %d", i)
 	}
 }
 
@@ -358,12 +378,9 @@ func TestNarrowDenseCountStar(t *testing.T) {
 		var counts [RowCountSlots]int64
 		require.True(t, CountGroupRows(&counts, groups))
 		require.NoError(t, counted.(RowCountFiller).BatchFillCounted(0, groups, nil, &counts))
-		var want bytes.Buffer
-		require.NoError(t, scalar.SaveIntermediateResultOfChunk(0, &want))
+		want := partialBytes(t, scalar, 0, mp)
 		for _, exec := range []AggFuncExec{batch, counted} {
-			var got bytes.Buffer
-			require.NoError(t, exec.SaveIntermediateResultOfChunk(0, &got))
-			require.Equal(t, want.Bytes(), got.Bytes(), "groups=%d %p", groupCount, exec)
+			require.Equal(t, want, partialBytes(t, exec, 0, mp), "groups=%d %p", groupCount, exec)
 		}
 		scalar.Free()
 		batch.Free()
@@ -422,10 +439,8 @@ func TestCountColumnCounted(t *testing.T) {
 				var counts [RowCountSlots]int64
 				require.True(t, CountGroupRows(&counts, groups))
 				require.NoError(t, counted.(RowCountFiller).BatchFillCounted(0, groups, vecs, &counts))
-				var want, got bytes.Buffer
-				require.NoError(t, batch.SaveIntermediateResultOfChunk(0, &want))
-				require.NoError(t, counted.SaveIntermediateResultOfChunk(0, &got))
-				require.Equal(t, want.Bytes(), got.Bytes(), "agg=%d groups=%d %s", aggID, groupCount, mode)
+				require.Equal(t, partialBytes(t, batch, 0, mp), partialBytes(t, counted, 0, mp),
+					"agg=%d groups=%d %s", aggID, groupCount, mode)
 				batch.Free()
 				counted.Free()
 				vec.Free(mp)

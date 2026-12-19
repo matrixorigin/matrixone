@@ -37,7 +37,9 @@ func TestSetOperationFunctionColumnPruning(t *testing.T) {
 		{"filter-demand", `select path from (select n.path,n.value from unnest('[1,2]') n where cast(n.value as varchar)='1' union all select n.path,n.value from unnest('[3,4]') n where cast(n.value as varchar)='3') u`, []string{"path", "value"}},
 		{"count-carrier", `select count(*) from (select n.path,n.value from unnest('[1,2]') n union all select n.path,n.value from unnest('[3,4]') n) u`, []string{"path"}},
 		{"membership-tuple", `select path from (select n.path,n.value from unnest('[1]') n union select n.path,n.value from unnest('[2]') n) u`, []string{"path", "value"}},
-		{"lateral-input", `select path from (select n.path,n.value from (select '[1,2]' j) t,unnest(t.j) n union all select n.path,n.value from (select '[3,4]' j) t,unnest(t.j) n) u`, []string{"path"}},
+		// A correlated function runs under APPLY, which hands it its whole
+		// schema: some table functions write their columns by position.
+		{"lateral-input", `select path from (select n.path,n.value from (select '[1,2]' j) t,unnest(t.j) n union all select n.path,n.value from (select '[3,4]' j) t,unnest(t.j) n) u`, []string{"col", "seq", "key", "path", "index", "value", "this"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := NewMockOptimizer(false, newPlanTestProcess(t))
@@ -218,6 +220,28 @@ func TestAlignSetOperationInput(t *testing.T) {
 			require.Len(t, builder.qry.Nodes, 1)
 		}
 	})
+}
+
+func TestSetOperationAutoIncrementPruning(t *testing.T) {
+	builder := &QueryBuilder{}
+	name := makePlan2StringConstExprWithType("t")
+	lookup, err := BindFuncExprImplByPlanExpr(t.Context(), "internal_auto_increment", []*planpb.Expr{name, name})
+	require.NoError(t, err)
+	db, err := BindFuncExprImplByPlanExpr(t.Context(), "database", nil)
+	require.NoError(t, err)
+
+	owner := &planpb.ViewStep{DatabaseName: INFORMATION_SCHEMA, ViewName: "TABLES"}
+	node := &planpb.Node{NodeType: planpb.Node_PROJECT, ProjectList: []*planpb.Expr{lookup, db}}
+	canPrune := func(pos int) bool {
+		return builder.setOperationOutputCanPrune(node, pos, make(map[[2]int32]bool))
+	}
+	require.False(t, canPrune(0), "direct calls retain their evaluation")
+	node.ViewPath = []*planpb.ViewStep{owner}
+	require.True(t, canPrune(0))
+	require.False(t, canPrune(1), "other volatile functions remain protected")
+	require.False(t, exprCanRemoveProject(lookup), "the lookup cannot be folded or moved")
+	node.ViewPath = append(node.ViewPath, &planpb.ViewStep{DatabaseName: "app", ViewName: "tables"})
+	require.False(t, canPrune(0))
 }
 
 func TestSetOperationAliasPruningIsBounded(t *testing.T) {

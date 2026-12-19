@@ -318,8 +318,7 @@ func TestRewriteAffineSumFamilies(t *testing.T) {
 			},
 			mutate: func(aggregates []*planpb.Expr) {
 				for _, aggregate := range aggregates {
-					aggregate.GetF().AggConfigType =
-						planpb.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER
+					aggregate.GetF().AggConfig = testOrderedGroupConcatConfig()
 				}
 			},
 		},

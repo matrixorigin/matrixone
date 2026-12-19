@@ -990,7 +990,15 @@ const (
 	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
 
 	MO_LOGTAIL_APPLIED_TIME = 659
-	FUNCTION_END_NUMBER     = 660
+	// STARLARK_UDF evaluates a CREATE FUNCTION ... LANGUAGE starlark call.
+	STARLARK_UDF = 660
+	// JQ_UDF evaluates a CREATE FUNCTION ... LANGUAGE jq call.
+	JQ_UDF = 661
+	// UDA runs a CREATE AGGREGATE aggregate; see UdaFunctionName.
+	UDA = 662
+	// NATIVE_UDF evaluates a CREATE FUNCTION ... LANGUAGE C or LIB call.
+	NATIVE_UDF          = 663
+	FUNCTION_END_NUMBER = 664
 )
 
 // functionIdRegister is what function we have registered already.
@@ -1668,6 +1676,14 @@ var functionIdRegister = map[string]int32{
 	// starlark function
 	"starlark":     STARLARK,
 	"try_starlark": TRY_STARLARK,
+	// Bound only from a Starlark function call; see StarlarkUdfFunctionName.
+	StarlarkUdfFunctionName: STARLARK_UDF,
+	// Bound only from a jq function call; see JqUdfFunctionName.
+	JqUdfFunctionName: JQ_UDF,
+	// Bound only from a C or LIB function call; see NativeUdfFunctionName.
+	NativeUdfFunctionName: NATIVE_UDF,
+	// Bound only from a user-defined aggregate call; see UdaFunctionName.
+	UdaFunctionName: UDA,
 
 	// llm function
 	"llm_chat":      LLM_CHAT,

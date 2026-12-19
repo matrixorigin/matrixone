@@ -35,7 +35,7 @@ func TestDefinitionFingerprintCanonicalContractExcludesSource(t *testing.T) {
 		"add", ModeScalar, NullCallHandler,
 		udf.PythonABIContract, udf.PythonAdapterVersion,
 		artifactDigest, strings.Repeat("e", 64), udf.PythonSDKVersion,
-		[]TypeDescriptor{argument}, returnType,
+		[]TypeDescriptor{argument}, []TypeDescriptor{returnType},
 	)
 	require.NoError(t, err)
 	require.Equal(t, "d0348f99deac2a1518fdf0f32d37a4e7924acbce450c7328d1e83d67d5f7e635", first)

@@ -37,9 +37,30 @@ type cuvsSearchScan struct {
 	pkType       plan.Type
 	// colRefCnt counts the column references of the query; nil when the caller has none.
 	colRefCnt map[[2]int32]int
+	// autoPost is set when auto resolved to one search (resolveCuvsAutoMode): the search
+	// keeps the INCLUDE filters.
+	autoPost bool
 	// algoOptions returns the algo_options bytes carrying filterJSON and the
 	// iterative flag.
 	algoOptions func(filterJSON string, iterative bool) ([]byte, error)
+}
+
+// resolveCuvsAutoMode resolves mode=auto, and a query without a mode while
+// enable_vector_auto_mode_by_default is on, for a cagra or ivfpq search: iterative, with or
+// without a filter. A filter the PRE scans cannot both evaluate runs one search instead, and
+// autoPost is set.
+// auto never runs force: the index is maintained asynchronously, and only mode=force reads
+// the table (#29889).
+func (builder *QueryBuilder) resolveCuvsAutoMode(vecCtx *vectorSortContext) (autoPost bool) {
+	if !builder.ivfAutoRequested(vecCtx) {
+		return false
+	}
+	if !builder.vectorPreFilterReplaySafe(vecCtx) {
+		builder.setVectorRankMode(vecCtx, "post")
+		return true
+	}
+	builder.setVectorRankMode(vecCtx, "iterative")
+	return false
 }
 
 // applyCuvsIndexSearchScan rewrites the vector sort of vecCtx into
@@ -51,10 +72,6 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 	projNode := vecCtx.projNode
 	scanNode := vecCtx.scanNode
 	childNode := vecCtx.childNode
-
-	// Any scan filter prunes candidates after the search, so execution
-	// over-fetches the candidate budget from k (#26869).
-	hasScanFilters := hasFilterBesidesNotNull(scanNode, s.partPos)
 
 	// Filters that reference only INCLUDE columns or the primary key are
 	// serialized to JSON and applied by the search on the device; the rest
@@ -68,8 +85,8 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 		pkColName = scanNode.TableDef.Pkey.PkeyColName
 	}
 	// mode=post does not use INCLUDE columns: only primary-key predicates run in the
-	// search, as for ivfflat.
-	if vectorRankMode(vecCtx) == "post" {
+	// search, as for ivfflat. auto resolved to one search keeps them.
+	if vectorRankMode(vecCtx) == "post" && !s.autoPost {
 		includeCols = nil
 	}
 	predsJSON, peeled, residualFilters, err := buildFilterPredicateJSON(
@@ -84,15 +101,12 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 	// membership producer.
 	usePreFilter := builder.cuvsUsesPreFilter(vecCtx,
 		hasNonDistFnFilter(residualFilters, scanNode.BindingTags[0], s.partPos, s.origFuncName, s.vecLitArg))
-	if usePreFilter && (vecCtx.providerNodeID >= 0 || vecCtx.hasMembership && !builder.membershipJoinBuildable(vecCtx) ||
+	if usePreFilter && (vecCtx.hasMembership && !builder.membershipJoinBuildable(vecCtx) ||
 		!builder.vectorPreFilterReplaySafe(vecCtx)) {
-		// A per-row query vector receives no membership runtime filter, a membership
-		// join of another shape cannot be copied, and a sequence or volatile filter
-		// cannot run in both PRE scans: leave the query to the exact sort.
+		// A membership join of another shape cannot be copied, and a sequence or volatile
+		// filter cannot run in both PRE scans: leave the query to the exact sort.
 		return nodeID, nil
 	}
-	// Under PRE every filter is in the search, so nothing over-fetches.
-	postFilterOverFetch := hasScanFilters && !usePreFilter
 	if predsJSON != "" {
 		logutil.Debugf("%s pushdown: peeled %d filter(s), %d residual, preds_json = %s",
 			s.algo, len(peeled), len(residualFilters), predsJSON)
@@ -120,19 +134,19 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 			Cols:      DeepCopyColDefList(s.cols),
 		},
 		BindingTags: []int32{searchTag},
+		Children:    vectorSearchProviderChildren(vecCtx),
 		// Named-snapshot read TS; DeepCopySnapshot(nil) is nil (#27927).
 		ScanSnapshot: DeepCopySnapshot(scanNode.ScanSnapshot),
 		IndexSearchScan: &plan.IndexSearchScan{
-			SourceTable:         DeepCopyObjectRef(scanNode.ObjRef),
-			SourceTableDef:      DeepCopyTableDef(scanNode.TableDef, true),
-			ScanSnapshot:        DeepCopySnapshot(scanNode.ScanSnapshot),
-			Index:               DeepCopyIndexDef(s.idxDef),
-			QueryPayload:        DeepCopyExpr(s.vecLitArg),
-			DistanceFunction:    s.origFuncName,
-			Direction:           vecCtx.sortDirection,
-			CandidateLimit:      DeepCopyExpr(vecCtx.limit),
-			PostFilterOverFetch: postFilterOverFetch,
-			AlgoOptions:         algoOptions,
+			SourceTable:      DeepCopyObjectRef(scanNode.ObjRef),
+			SourceTableDef:   DeepCopyTableDef(scanNode.TableDef, true),
+			ScanSnapshot:     DeepCopySnapshot(scanNode.ScanSnapshot),
+			Index:            DeepCopyIndexDef(s.idxDef),
+			QueryPayload:     DeepCopyExpr(s.vecLitArg),
+			DistanceFunction: s.origFuncName,
+			Direction:        vecCtx.sortDirection,
+			CandidateLimit:   DeepCopyExpr(vecCtx.limit),
+			AlgoOptions:      algoOptions,
 			HiddenTables: []*plan.IndexHiddenTableRef{
 				{Role: s.metaRole, Object: &plan.ObjectRef{SchemaName: scanNode.ObjRef.SchemaName, ObjName: s.metaDef.IndexTableName}},
 				{Role: s.storageRole, Object: &plan.ObjectRef{SchemaName: scanNode.ObjRef.SchemaName, ObjName: s.idxDef.IndexTableName}},
@@ -145,6 +159,18 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 	err = builder.addBinding(searchNodeID, tree.AliasClause{Alias: tree.Identifier(indexSearchAlias(ctx, s.alias))}, ctx, "")
 	if err != nil {
 		return 0, err
+	}
+	// A provider row supplies the query vector: run the search per row.
+	candidateNodeID := searchNodeID
+	if len(searchNode.Children) == 1 {
+		providerNodeID := searchNode.Children[0]
+		searchNode.Children = nil
+		candidateNodeID = builder.appendNode(&plan.Node{
+			NodeType:  plan.Node_APPLY,
+			Children:  []int32{providerNodeID, searchNodeID},
+			ApplyType: plan.Node_CROSSAPPLY,
+			Stats:     DeepCopyStats(searchNode.Stats),
+		}, ctx)
 	}
 
 	// `distfn(col, vec) <op> K` predicates move from the scan to the search
@@ -202,7 +228,7 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 			producerFilters: peeled,
 			tableFuncTag:    searchTag,
 			tableFuncNodeID: searchNodeID,
-			candidateNodeID: searchNodeID,
+			candidateNodeID: candidateNodeID,
 		})
 		if err != nil {
 			return nodeID, err
@@ -214,11 +240,10 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 		}
 		if !ok {
 			// The PRE shape could not be built: the filters left on the scan run after
-			// the search, which then over-fetches and does not widen.
+			// the search, which does not widen.
 			usePreFilter = false
 			searchNode.RuntimeFilterProbeList = nil
 			searchNode.Stats.ForceOneCN = false
-			searchNode.IndexSearchScan.PostFilterOverFetch = hasScanFilters
 			if iterative && hasFilterBesidesNotNull(scanNode, s.partPos) {
 				if searchNode.IndexSearchScan.AlgoOptions, err = s.algoOptions(predsJSON, false); err != nil {
 					return 0, err
@@ -229,9 +254,10 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 	if !usePreFilter {
 		// The join reads only the candidate rows of the base table.
 		readColumnRanges(scanNode)
+		builder.markVectorRowFetchScan(scanNode.NodeId)
 		joinNodeID = builder.appendNode(&plan.Node{
 			NodeType: plan.Node_JOIN,
-			Children: []int32{scanNode.NodeId, searchNodeID},
+			Children: []int32{scanNode.NodeId, candidateNodeID},
 			JoinType: plan.Node_INNER,
 			OnList:   []*Expr{wherePkEqPk},
 		}, ctx)

@@ -72,8 +72,11 @@ func dictCacheData(t *testing.T, src *vector.Vector, algo uint8) fscache.Data {
 		input = compressTestColumn(t, encoded)
 	}
 	size := int64(len(encoded))
-	construct := dictColumnConstructor(columnCacheConstructorFactory(size, algo), size, algo)
-	data, err := construct(t.Context(), nil, input, fileservice.DefaultCacheDataAllocator())
+	fallback := columnCacheConstructorFactory(size, algo)
+	construct := dictColumnConstructor(fallback, size, algo)
+	require.NotEqual(t, fallback.Format, construct.Format)
+	require.NotNil(t, construct.Validate)
+	data, err := construct.Decode(t.Context(), nil, input, fileservice.DefaultCacheDataAllocator())
 	require.NoError(t, err)
 	t.Cleanup(data.Release)
 	return data
@@ -163,6 +166,47 @@ func TestDictColumnBindersChargeTheirPool(t *testing.T) {
 	require.True(t, bound.IsDict())
 	bound.Free(mp)
 	require.Equal(t, inUse, mp.CurrNB())
+}
+
+// The readonly copy for consumers of DICT vectors keeps a coded entry coded,
+// owned by the destination's pool and reusing its buffers, and copies any
+// other entry as the plain readonly copy does.
+func TestDictColumnReadonlyCopyKeepsCodes(t *testing.T) {
+	mp := newDictTestPool(t)
+	for _, oid := range []types.T{types.T_char, types.T_int64} {
+		t.Run(oid.String(), func(t *testing.T) {
+			src := newDictTestColumn(t, mp, oid, 9)
+			data := dictCacheData(t, src, compress.Lz4)
+			dst := vector.NewVec(*src.GetType(), mp)
+			defer dst.Free(mp)
+			for range 2 { // the second copy reuses the first one's buffers
+				dst.CleanOnlyData()
+				require.NoError(t, CopyCachedVectorAllReadonlyDict(dst, data, mp))
+				require.True(t, dst.IsDict())
+				require.False(t, dst.IsReadOnly())
+				require.Equal(t, 9, dst.DictLen())
+				requireSameDictColumn(t, src, dst)
+			}
+			require.Error(t, CopyCachedVectorAllReadonlyDict(dst, data, mp), "the destination holds rows")
+
+			// The copy is the destination's own: flattening it leaves the
+			// cache entry coded.
+			require.NoError(t, dst.Flatten())
+			requireSameDictColumn(t, src, dst)
+			var bound vector.Vector
+			require.NoError(t, bindCachedVectorForScope(&bound, data))
+			defer bound.Free(nil)
+			require.True(t, bound.IsDict())
+		})
+	}
+	// An entry with too many values is FLAT and copied flat.
+	src := newDictTestColumn(t, mp, types.T_char, 0)
+	data := dictCacheData(t, src, compress.None)
+	dst := vector.NewVec(*src.GetType(), mp)
+	defer dst.Free(mp)
+	require.NoError(t, CopyCachedVectorAllReadonlyDict(dst, data, mp))
+	require.False(t, dst.IsDict())
+	requireSameDictColumn(t, src, dst)
 }
 
 func TestDictColumnCopiesExpand(t *testing.T) {

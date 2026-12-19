@@ -70,10 +70,7 @@ func TestFixedMinMaxScalarFill(t *testing.T) {
 					require.NoError(t, scalar.Fill(step.group, step.row, []*vector.Vector{step.vec}))
 					require.NoError(t, batch.BatchFill(step.row, []uint64{uint64(step.group + 1)}, []*vector.Vector{step.vec}))
 					for chunk := range 2 {
-						var got, want bytes.Buffer
-						require.NoError(t, scalar.SaveIntermediateResultOfChunk(chunk, &got))
-						require.NoError(t, batch.SaveIntermediateResultOfChunk(chunk, &want))
-						require.Equal(t, want.Bytes(), got.Bytes())
+						require.Equal(t, partialBytes(t, batch, chunk, mp), partialBytes(t, scalar, chunk, mp))
 					}
 				}
 				results, err := scalar.Flush()
@@ -169,12 +166,12 @@ func TestFixedMinMaxScalarMerge(t *testing.T) {
 					require.NoError(t, source.Fill(row, row, []*vector.Vector{input}))
 				}
 				require.NoError(t, source.Fill(AggBatchSize, 1, []*vector.Vector{input}))
-				snapshot := func(exec AggFuncExec, chunks int) []byte {
-					var buf bytes.Buffer
+				snapshot := func(exec AggFuncExec, chunks int) [][][]byte {
+					out := make([][][]byte, chunks)
 					for chunk := range chunks {
-						require.NoError(t, exec.SaveIntermediateResultOfChunk(chunk, &buf))
+						out[chunk] = partialBytes(t, exec, chunk, mp)
 					}
-					return buf.Bytes()
+					return out
 				}
 				sourceBefore := snapshot(source, 2)
 				for _, step := range []struct {
@@ -191,7 +188,7 @@ func TestFixedMinMaxScalarMerge(t *testing.T) {
 					if step.self {
 						scalarSource, batchSource = scalar, batched
 					}
-					require.NoError(t, scalar.Merge(scalarSource, step.target, step.source))
+					require.NoError(t, scalar.BatchMerge(scalarSource, step.source, []uint64{uint64(step.target) + 1}))
 					require.NoError(t, batched.BatchMerge(batchSource, step.source, []uint64{uint64(step.target + 1)}))
 					require.Equal(t, snapshot(batched, 2), snapshot(scalar, 2))
 				}
@@ -204,7 +201,7 @@ func TestFixedMinMaxScalarMerge(t *testing.T) {
 				compact := makeState()
 				require.NoError(t, compact.(SpillStateCodec).UnmarshalSpillFromReader(&encoded, mp))
 				compactBefore := snapshot(compact, 1)
-				require.NoError(t, scalar.Merge(compact, 4, 2))
+				require.NoError(t, scalar.BatchMerge(compact, 2, []uint64{5}))
 				require.NoError(t, batched.BatchMerge(compact, 2, []uint64{5}))
 				require.Equal(t, snapshot(batched, 2), snapshot(scalar, 2))
 				require.Equal(t, compactBefore, snapshot(compact, 1))
