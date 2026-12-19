@@ -21,7 +21,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -46,6 +48,19 @@ type mockExtWriter struct {
 	writeBytes int64
 	closeBytes int64
 }
+
+type cancellationAwareExtWriter struct {
+	started chan context.Context
+}
+
+func (w *cancellationAwareExtWriter) WriteBatch(ctx context.Context, _ *batch.Batch, _ process.Analyzer) error {
+	w.started <- ctx
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (w *cancellationAwareExtWriter) Close(context.Context) (uint64, error) { return 0, nil }
+func (w *cancellationAwareExtWriter) Abort(context.Context)                 {}
 
 func (m *mockExtWriter) WriteBatch(ctx context.Context, bat *batch.Batch, analyzer process.Analyzer) error {
 	m.writes++
@@ -224,6 +239,79 @@ func TestExternalWriterOwnsAsyncCountersAndWait(t *testing.T) {
 	require.Positive(t, delta.Usage.WaitNS[resource.WaitFilesystem])
 	require.Nil(t, ins.ctr.extWriter)
 	require.Nil(t, ins.ctr.extCounter)
+}
+
+func TestExternalWriterStagedCountersHarvestBeforeFinish(t *testing.T) {
+	proc := testutil.NewProc(t)
+	defer proc.Free()
+	proc.BuildPipelineContext(t.Context())
+	proc.Base.GetContextBase().BuildQueryCtx(proc.Ctx)
+	proc.Base.SessionInfo.SqlMode = "STRICT_TRANS_TABLES"
+	proc.BeginGroupConcatAttempt()
+
+	ins := NewArgument()
+	defer ins.Release()
+	ins.ToExternal = true
+	ins.InsertCtx = &InsertCtx{AddAffectedRows: true}
+	ins.OpAnalyzer = process.NewAnalyzer(0, false, false, "external-insert")
+	ins.ctr.extCounter = new(perfcounter.CounterSet)
+	ins.ctr.extLifetime = newExternalWriterLifetime(proc)
+	ins.ctr.extWriter = &mockExtWriter{writeBytes: 10, closeBytes: 5}
+	bat := batch.NewWithSize(0)
+	bat.SetRowCount(1)
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat, nil})
+	ins.AppendChild(child)
+	defer child.Free(proc, false, nil)
+
+	for range 2 {
+		ins.OpAnalyzer.Start()
+		_, err := ins.Call(proc)
+		ins.OpAnalyzer.Stop()
+		require.NoError(t, err)
+	}
+	require.NoError(t, proc.GroupConcatAttempt().FinishWrites(proc.QueryContext(), nil))
+
+	delta := ins.OpAnalyzer.GetOpStats().ResourceDelta()
+	require.Equal(t, uint64(2), delta.Usage.S3Requests[resource.S3Put])
+	require.Equal(t, uint64(15), delta.Usage.S3WriteBytes)
+	require.Positive(t, delta.Usage.WaitNS[resource.WaitFilesystem])
+}
+
+func TestExternalWriterLifetimePropagatesPipelineCancellation(t *testing.T) {
+	proc := testutil.NewProc(t)
+	defer proc.Free()
+	proc.Base.GetContextBase().BuildQueryCtx(proc.Ctx)
+	worker := proc.NewContextChildProc(0)
+	defer worker.Cancel(nil)
+
+	ins := NewArgument()
+	defer ins.Release()
+	ins.ctr.extCounter = new(perfcounter.CounterSet)
+	ins.ctr.extLifetime = newExternalWriterLifetime(worker)
+	writer := &cancellationAwareExtWriter{started: make(chan context.Context, 1)}
+	ins.ctr.extWriter = writer
+
+	callDone := make(chan error, 1)
+	go func() {
+		callDone <- writer.WriteBatch(ins.externalWriterContext(worker.Ctx), batch.NewWithSize(0), nil)
+	}()
+	select {
+	case <-writer.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("writer did not start")
+	}
+
+	// A sibling pipeline stop must release the active writer while the query
+	// context remains live for the coordinator's teardown.
+	worker.Cancel(moerr.NewBackendClosedNoCtx())
+	select {
+	case err := <-callDone:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("writer remained blocked after pipeline cancellation")
+	}
+	require.NoError(t, proc.QueryContext().Err())
+	ins.abortExternalWriter(worker)
 }
 
 func TestGroupConcatExternalWritePublication(t *testing.T) {

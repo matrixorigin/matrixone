@@ -689,6 +689,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	if runC.odkuResult != nil {
 		queryResult.AffectRows, err = runC.odkuResult.result()
 		if err != nil {
+			err = writes.FinishWrites(execTopContext, err)
 			err = joinAllocationLifecycleErrors(err, finishAllocationAttempt())
 			err = abortSinkAttempt(err)
 			finishCurrentAttempt(false)
@@ -708,6 +709,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	if txnOperator != nil {
 		err = txnOperator.GetWorkspace().Adjust(writeOffset)
 		if err != nil {
+			err = writes.FinishWrites(execTopContext, err)
 			err = joinAllocationLifecycleErrors(err, finishAllocationAttempt())
 			err = abortSinkAttempt(err)
 			finishCurrentAttempt(false)
@@ -720,8 +722,31 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	// outcome. The panic defer above remains the single terminal owner until
 	// this call returns.
 	c.AnalyzeExecPlan(runC, queryResult, stats, isExplainPhyPlan, option)
+	// Validate and close the allocation account before irreversible writer
+	// publication. Staged writers are joined immediately afterward, while their
+	// counters and terminal wait are still merged into the live analyzers before
+	// resourceRecorder.finishAttempt takes its final snapshot.
+	if err = runC.proc.GetQueryContextError(); err != nil {
+		err = writes.FinishWrites(execTopContext, err)
+		err = joinAllocationLifecycleErrors(err, finishAllocationAttempt())
+		err = abortSinkAttempt(err)
+		finishCurrentAttempt(false)
+		return nil, err
+	}
 	if terminalErr := finishAllocationAttempt(); terminalErr != nil {
-		err = joinAllocationLifecycleErrors(err, terminalErr)
+		err = writes.FinishWrites(execTopContext, terminalErr)
+		err = joinAllocationLifecycleErrors(terminalErr, err)
+		err = abortSinkAttempt(err)
+		finishCurrentAttempt(false)
+		return nil, err
+	}
+	if err = runC.proc.GetQueryContextError(); err != nil {
+		err = writes.FinishWrites(execTopContext, err)
+		err = abortSinkAttempt(err)
+		finishCurrentAttempt(false)
+		return nil, err
+	}
+	if err = writes.FinishWrites(execTopContext, nil); err != nil {
 		err = abortSinkAttempt(err)
 		finishCurrentAttempt(false)
 		return nil, err
@@ -757,9 +782,6 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	}
 
 	if err = runC.proc.GetQueryContextError(); err != nil {
-		return nil, err
-	}
-	if err = writes.FinishWrites(execTopContext, nil); err != nil {
 		return nil, err
 	}
 	succeeded = true

@@ -2682,6 +2682,7 @@ func TestGroupConcatWarningIdentity(t *testing.T) {
 		{"select group_concat(n_name order by n_nationkey) as g from nation order by group_concat(n_name order by n_nationkey)", 1},
 		{"select group_concat(n_name order by n_nationkey) from nation order by (group_concat(n_name order by n_nationkey))", 1},
 		{"select group_concat(n_name order by n_nationkey) from nation order by group_concat(n_name order by n_nationkey desc)", 2},
+		{"select group_concat((n_regionkey <=> 0) or (n_regionkey = 1)) from nation order by hex(group_concat(n_regionkey <=> (0 or (n_regionkey = 1))))", 2},
 		{"select GROUP_CONCAT(n_name) from nation order by group_concat(n_name)", 1},
 		{"select group_concat(n_name) from nation order by group_concat('n_name')", 2},
 		{"select group_concat(n_name) from nation order by group_concat(distinct n_name)", 2},
@@ -5982,4 +5983,21 @@ func TestGroupConcatOrderByDistinctParameters(t *testing.T) {
 	p, err := BuildPlan(ctx, stmt, true)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, p.GetQuery().WarningExpressionCount)
+}
+
+func TestGroupConcatOrderByDoesNotReuseStructurallyDifferentExpression(t *testing.T) {
+	logicPlan, err := runOneStmt(
+		NewMockOptimizer(true),
+		t,
+		"select n_regionkey, group_concat(n_name), (n_regionkey <=> 0) or (n_regionkey = 1) as projected_flag "+
+			"from nation group by n_regionkey order by n_regionkey <=> (0 or (n_regionkey = 1)), n_regionkey desc limit 1",
+	)
+	require.NoError(t, err)
+
+	sortNodes := collectReachableSortNodes(logicPlan.GetQuery())
+	require.Len(t, sortNodes, 1)
+	require.NotNil(t, sortNodes[0].OrderBy[0].Expr.GetF())
+	// The Boolean projection is select slot 2. The distinct ORDER BY tree must
+	// remain a bound expression instead of reusing that projection slot, so the
+	// second key cannot decide a tied first key under LIMIT.
 }

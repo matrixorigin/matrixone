@@ -49,6 +49,9 @@ func groupConcatCall(expr tree.Expr) (*tree.FuncExpr, bool) {
 
 func (bc *BindContext) aggregatePosition(expr tree.Expr, key string) (int32, bool) {
 	if fn, ok := groupConcatCall(expr); ok {
+		// Projection binding preserves independent SELECT calls by pointer. The
+		// ORDER BY binder supplies a separate structural match only after it has
+		// narrowed the candidate set to selected projections.
 		pos, found := bc.groupConcatByExpr[fn]
 		return pos, found
 	}

@@ -69,11 +69,25 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 		return nil, newNonReversibleMySQLSpecialOrderError(b.GetContext())
 	}
 
-	colPos, found := b.ctx.aggregatePosition(astExpr, astStr)
-	if !found && b.orderAggregates != nil {
-		if _, ok := groupConcatCall(astExpr); ok {
-			colPos, found = b.orderAggregates[groupConcatProjectionKey(astExpr)]
+	var colPos int32
+	var found bool
+	if fn, isGroupConcat := groupConcatCall(astExpr); isGroupConcat {
+		// Independent SELECT calls intentionally remain separate warning slots.
+		// Structural reuse is enabled only for an ORDER BY wrapper after the
+		// order binder has selected visible aggregate candidates.
+		if b.orderAggregates != nil {
+			for selected, pos := range b.orderAggregates {
+				if groupConcatExprEqual(fn, selected) {
+					colPos, found = pos, true
+					break
+				}
+			}
 		}
+		if !found {
+			colPos, found = b.ctx.groupConcatByExpr[fn]
+		}
+	} else {
+		colPos, found = b.ctx.aggregatePosition(astExpr, astStr)
 	}
 	if found {
 		return &plan.Expr{
