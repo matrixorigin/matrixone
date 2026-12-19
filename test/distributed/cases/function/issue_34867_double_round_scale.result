@@ -1,0 +1,103 @@
+select cast(x <> 0 as signed) as input_nonzero, cast(round(x, 307) = 0 and truncate(x, 307) = 0 as signed) as scale_307, cast(round(x, 308) = 0 and truncate(x, 308) = 0 as signed) as scale_308, cast(round(x, 309) = x and truncate(x, 309) = x as signed) as scale_309 from (select cast('4.9406564584124654e-324' as double) as x) as tiny;
+➤ input_nonzero[-5,64,0]  ¦  scale_307[-5,64,0]  ¦  scale_308[-5,64,0]  ¦  scale_309[-5,64,0]  𝄀
+1  ¦  1  ¦  1  ¦  1
+drop database if exists math_issue_34867;
+create database math_issue_34867;
+use math_issue_34867;
+create table scale_rows(id bigint primary key, x double, d bigint, expected_round double, expected_trunc double);
+insert into scale_rows values (1, cast('4.9406564584124654e-324' as double), 308, 0, 0), (2, cast('-4.9406564584124654e-324' as double), 308, 0, 0), (3, cast('7e-309' as double), 308, cast('1e-308' as double), 0), (4, cast('-7e-309' as double), 308, cast('-1e-308' as double), 0), (5, cast('7e-309' as double), 309, cast('7e-309' as double), cast('7e-309' as double)), (6, 0.0071, 308, 0.0071, 0.0071), (7, 1.7e308, 308, 1.7e308, 1.7e308), (8, null, 308, null, null), (9, 1.25, null, null, null), (10, 0, 309, 0, 0), (11, cast('2.3e-308' as double), 308, cast('2e-308' as double), cast('2e-308' as double));
+insert into scale_rows values (12, cast('5.0104209000224314e-293' as double), 308, cast('5.010420900022431e-293' as double), cast('5.010420900022431e-293' as double)), (13, cast('-2.3e-308' as double), 308, cast('-2e-308' as double), cast('-2e-308' as double)), (14, cast('2e-308' as double), 308, cast('2e-308' as double), cast('2e-308' as double)), (15, cast('-2e-308' as double), 308, cast('-2e-308' as double), cast('-2e-308' as double)), (16, cast('1.9999999999999993e-308' as double), 308, cast('2e-308' as double), cast('1e-308' as double)), (17, cast('-1.9999999999999993e-308' as double), 308, cast('-2e-308' as double), cast('-1e-308' as double)), (18, cast('2.0000000000000003e-308' as double), 308, cast('2e-308' as double), cast('2e-308' as double)), (19, cast('-2.0000000000000003e-308' as double), 308, cast('-2e-308' as double), cast('-2e-308' as double)), (20, cast('1.0020841800044857e-292' as double), 308, cast('1.0020841800044857e-292' as double), cast('1.0020841800044857e-292' as double)), (21, cast('-1.0020841800044857e-292' as double), 308, cast('-1.0020841800044857e-292' as double), cast('-1.0020841800044857e-292' as double)), (22, cast('1.0020841800044863e-292' as double), 308, cast('1.0020841800044863e-292' as double), cast('1.0020841800044863e-292' as double)), (23, cast('-1.0020841800044863e-292' as double), 308, cast('-1.0020841800044863e-292' as double), cast('-1.0020841800044863e-292' as double)), (24, cast('1.0020841800044864e-292' as double), 308, cast('1.0020841800044864e-292' as double), cast('1.0020841800044864e-292' as double)), (25, cast('-1.0020841800044864e-292' as double), 308, cast('-1.0020841800044864e-292' as double), cast('-1.0020841800044864e-292' as double)), (26, cast('1.0020841800044866e-292' as double), 308, cast('1.0020841800044866e-292' as double), cast('1.0020841800044866e-292' as double)), (27, cast('-1.0020841800044866e-292' as double), 308, cast('-1.0020841800044866e-292' as double), cast('-1.0020841800044866e-292' as double)), (28, cast('5e-309' as double), 308, 0, 0), (29, cast('-5e-309' as double), 308, 0, 0), (30, cast('5.000000000000004e-309' as double), 308, cast('1e-308' as double), 0), (31, cast('-5.000000000000004e-309' as double), 308, cast('-1e-308' as double), 0);
+select id, cast(round(x, d) <=> expected_round as signed) as round_ok, cast(truncate(x, d) <=> expected_trunc as signed) as truncate_ok from scale_rows order by id;
+➤ id[-5,64,0]  ¦  round_ok[-5,64,0]  ¦  truncate_ok[-5,64,0]  𝄀
+1  ¦  1  ¦  1  𝄀
+2  ¦  1  ¦  1  𝄀
+3  ¦  1  ¦  1  𝄀
+4  ¦  1  ¦  1  𝄀
+5  ¦  1  ¦  1  𝄀
+6  ¦  1  ¦  1  𝄀
+7  ¦  1  ¦  1  𝄀
+8  ¦  1  ¦  1  𝄀
+9  ¦  1  ¦  1  𝄀
+10  ¦  1  ¦  1  𝄀
+11  ¦  1  ¦  1  𝄀
+12  ¦  1  ¦  1  𝄀
+13  ¦  1  ¦  1  𝄀
+14  ¦  1  ¦  1  𝄀
+15  ¦  1  ¦  1  𝄀
+16  ¦  1  ¦  1  𝄀
+17  ¦  1  ¦  1  𝄀
+18  ¦  1  ¦  1  𝄀
+19  ¦  1  ¦  1  𝄀
+20  ¦  1  ¦  1  𝄀
+21  ¦  1  ¦  1  𝄀
+22  ¦  1  ¦  1  𝄀
+23  ¦  1  ¦  1  𝄀
+24  ¦  1  ¦  1  𝄀
+25  ¦  1  ¦  1  𝄀
+26  ¦  1  ¦  1  𝄀
+27  ¦  1  ¦  1  𝄀
+28  ¦  1  ¦  1  𝄀
+29  ¦  1  ¦  1  𝄀
+30  ¦  1  ¦  1  𝄀
+31  ¦  1  ¦  1
+select id, cast(round(round(x, d), d) <=> expected_round as signed) as round_ok, cast(truncate(truncate(x, d), d) <=> expected_trunc as signed) as truncate_ok from scale_rows where d = 308 order by id;
+➤ id[-5,64,0]  ¦  round_ok[-5,64,0]  ¦  truncate_ok[-5,64,0]  𝄀
+1  ¦  1  ¦  1  𝄀
+2  ¦  1  ¦  1  𝄀
+3  ¦  1  ¦  1  𝄀
+4  ¦  1  ¦  1  𝄀
+6  ¦  1  ¦  1  𝄀
+7  ¦  1  ¦  1  𝄀
+8  ¦  1  ¦  1  𝄀
+11  ¦  1  ¦  1  𝄀
+12  ¦  1  ¦  1  𝄀
+13  ¦  1  ¦  1  𝄀
+14  ¦  1  ¦  1  𝄀
+15  ¦  1  ¦  1  𝄀
+16  ¦  1  ¦  1  𝄀
+17  ¦  1  ¦  1  𝄀
+18  ¦  1  ¦  1  𝄀
+19  ¦  1  ¦  1  𝄀
+20  ¦  1  ¦  1  𝄀
+21  ¦  1  ¦  1  𝄀
+22  ¦  1  ¦  1  𝄀
+23  ¦  1  ¦  1  𝄀
+24  ¦  1  ¦  1  𝄀
+25  ¦  1  ¦  1  𝄀
+26  ¦  1  ¦  1  𝄀
+27  ¦  1  ¦  1  𝄀
+28  ¦  1  ¦  1  𝄀
+29  ¦  1  ¦  1  𝄀
+30  ¦  1  ¦  1  𝄀
+31  ¦  1  ¦  1
+select id, cast(round(round(x, 308), 308) <=> expected_round as signed) as round_ok, cast(truncate(truncate(x, 308), 308) <=> expected_trunc as signed) as truncate_ok from scale_rows where d = 308 order by id;
+➤ id[-5,64,0]  ¦  round_ok[-5,64,0]  ¦  truncate_ok[-5,64,0]  𝄀
+1  ¦  1  ¦  1  𝄀
+2  ¦  1  ¦  1  𝄀
+3  ¦  1  ¦  1  𝄀
+4  ¦  1  ¦  1  𝄀
+6  ¦  1  ¦  1  𝄀
+7  ¦  1  ¦  1  𝄀
+8  ¦  1  ¦  1  𝄀
+11  ¦  1  ¦  1  𝄀
+12  ¦  1  ¦  1  𝄀
+13  ¦  1  ¦  1  𝄀
+14  ¦  1  ¦  1  𝄀
+15  ¦  1  ¦  1  𝄀
+16  ¦  1  ¦  1  𝄀
+17  ¦  1  ¦  1  𝄀
+18  ¦  1  ¦  1  𝄀
+19  ¦  1  ¦  1  𝄀
+20  ¦  1  ¦  1  𝄀
+21  ¦  1  ¦  1  𝄀
+22  ¦  1  ¦  1  𝄀
+23  ¦  1  ¦  1  𝄀
+24  ¦  1  ¦  1  𝄀
+25  ¦  1  ¦  1  𝄀
+26  ¦  1  ¦  1  𝄀
+27  ¦  1  ¦  1  𝄀
+28  ¦  1  ¦  1  𝄀
+29  ¦  1  ¦  1  𝄀
+30  ¦  1  ¦  1  𝄀
+31  ¦  1  ¦  1
+drop database math_issue_34867;

@@ -372,7 +372,11 @@ func blockDataRead(
 		}
 	}
 
-	if applyFilter != nil && applyFilter.Exact != nil &&
+	// The exact loader reads every projected column before it filters, so it
+	// runs only when the schedule loads every column up front. A schedule
+	// that defers columns keeps the filtered read below, which reads deferred
+	// columns only for blocks with surviving rows.
+	if applyFilter != nil && applyFilter.Exact != nil && len(earlyColumns) == len(columns) &&
 		orderByLimit == nil && !info.IsAppendable() && phyAddrColumnPos < 0 {
 		cacheBat.FreeColumns(mp)
 		applyFilter.FreeMembership(mp)

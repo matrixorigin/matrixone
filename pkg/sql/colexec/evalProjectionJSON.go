@@ -44,10 +44,12 @@ type jsonProjectionDemand struct {
 	guard    string
 }
 
-// ProjectionJSONFrame owns this invocation's extraction metadata and values.
+// ProjectionJSONFrame owns this invocation's extraction metadata and values,
+// and starts the list's shared value-pick evaluations on each batch.
 // Executable bindings are immutable between invocations.
 type ProjectionJSONFrame struct {
 	groups []*jsonProjectionGroup
+	picks  *ValuePicks
 	pages  [][]byte
 	input  *batch.Batch
 	mp     *mpool.MPool
@@ -70,22 +72,31 @@ type jsonProjectionBinding struct {
 }
 
 // NewProjectionExecutors binds repeated text JSON_EXTRACT leaves in the final
-// physical project list. Other callers of the expression builder stay local
-// to a single expression.
+// physical project list, and makes the list's value picks f(x).k of one call
+// share its evaluation. Other callers of the expression builder stay local
+// to a single expression. The caller begins the frame on each batch.
 func NewProjectionExecutors(proc *process.Process, exprs []*plan.Expr, allocation *mpool.MPool) ([]ExpressionExecutor, *ProjectionJSONFrame, error) {
 	mp := expressionAllocationMP(proc.Mp(), allocation)
-	if mp.IsView() {
-		// An execution account or physical admission must leave its capacity
-		// available for required expression results throughout the projection.
-		executors, err := NewExpressionExecutorsFromPlanExpressionsWithAllocation(proc, exprs, allocation)
-		return executors, nil, err
+	var bindings map[*plan.Function]*jsonProjectionBinding
+	var frame *ProjectionJSONFrame
+	// An execution account or physical admission must leave its capacity
+	// available for required expression results throughout the projection.
+	if !mp.IsView() {
+		bindings, frame = bindProjectionJSON(exprs)
 	}
-	bindings, frame := bindProjectionJSON(exprs)
+	picks := BindValuePicks(exprs...)
+	executors, err := newExpressionExecutorsWithBindings(proc, exprs, allocation, expressionDiagnosticScope{}, bindings, picks)
+	if err != nil {
+		return nil, nil, err
+	}
+	if picks != nil && frame == nil {
+		frame = &ProjectionJSONFrame{}
+	}
 	if frame != nil {
 		frame.mp = mp
+		frame.picks = picks
 	}
-	executors, err := newExpressionExecutorsWithBindings(proc, exprs, allocation, expressionDiagnosticScope{}, bindings)
-	return executors, frame, err
+	return executors, frame, nil
 }
 
 func bindProjectionJSON(exprs []*plan.Expr) (map[*plan.Function]*jsonProjectionBinding, *ProjectionJSONFrame) {
@@ -211,6 +222,13 @@ func isJSONProjectionGuard(expr *plan.Expr) bool {
 
 func (f *ProjectionJSONFrame) Begin(input *batch.Batch) {
 	f.input = input
+	f.NewBatch()
+}
+
+// NewBatch starts the shared value-pick evaluations on a new batch, which
+// Begin does too.
+func (f *ProjectionJSONFrame) NewBatch() {
+	f.picks.NewBatch()
 }
 
 func (f *ProjectionJSONFrame) End() {

@@ -67,11 +67,15 @@ func (tc *TableClone) Free(proc *process.Process, pipelineFailed bool, err error
 	}
 
 	for _, r := range tc.srcReader {
-		r.Close()
+		if r != nil {
+			r.Close()
+		}
 	}
 
 	for _, r := range tc.srcIdxReader {
-		r.Close()
+		if r != nil {
+			r.Close()
+		}
 	}
 
 	tc.srcRel = nil
@@ -91,11 +95,15 @@ func (tc *TableClone) Reset(proc *process.Process, pipelineFailed bool, err erro
 	}
 
 	for _, r := range tc.srcReader {
-		r.Close()
+		if r != nil {
+			r.Close()
+		}
 	}
 
 	for _, r := range tc.srcIdxReader {
-		r.Close()
+		if r != nil {
+			r.Close()
+		}
 	}
 
 	tc.srcRel = nil
@@ -211,9 +219,10 @@ func initRelAndReader(
 			key := idx.IndexName + "." + idx.IndexAlgoTableType
 
 			if idxReaderMap != nil {
-				if idxReaderMap[key], err = disttae.NewTableMetaReader(ctx, tmpRel, sinkerOption); err != nil {
+				if tmpReader, err = disttae.NewTableMetaReader(ctx, tmpRel, sinkerOption); err != nil {
 					return err
 				}
+				idxReaderMap[key] = tmpReader
 			}
 
 			if idxRelMap != nil {

@@ -41,7 +41,7 @@ func regexpDeclaredStringType(expr *Expr) types.Type {
 		}
 		// An unassigned variable is propagated as a zero-bound VARCHAR by
 		// MySQL. Its binder TEXT envelope must not become a BLOB declaration.
-		if source := expr.GetPreparedNumeric().GetStringDomainSource(); source != nil &&
+		if source := stringDomainWitness(expr); source != nil &&
 			source.GetLit() != nil && source.GetLit().Isnull && types.T(source.Typ.Id) == types.T_binary {
 			return regexpBinaryTypeForBound(0, true)
 		}
@@ -58,7 +58,7 @@ func regexpDeclaredStringType(expr *Expr) types.Type {
 	if lit := expr.GetLit(); lit != nil && lit.Src != nil {
 		return regexpDeclaredStringType(lit.Src)
 	}
-	if source := expr.GetPreparedNumeric().GetStringDomainSource(); source != nil {
+	if source := stringDomainWitness(expr); source != nil {
 		return regexpDeclaredStringType(source)
 	}
 	userVariable := expr.GetV() != nil && !expr.GetV().System
@@ -395,7 +395,7 @@ func regexpBareNull(expr *Expr) bool {
 // decimal rounding; unsupported conversions remain unknown.
 func regexpConstantInteger(expr *Expr) (value uint64, signed, known bool) {
 	if expr == nil || expr.GetP() != nil || expr.GetV() != nil ||
-		expr.GetPreparedNumeric().GetStringDomainSource() != nil {
+		stringDomainWitness(expr) != nil {
 		return 0, false, false
 	}
 	if lit := expr.GetLit(); lit != nil {
@@ -497,7 +497,7 @@ func regexpExpressionByteBound(expr *Expr) (uint64, bool) {
 	if expr == nil {
 		return 0, true
 	}
-	if expr.GetV() == nil && expr.GetP() == nil && expr.GetPreparedNumeric().GetStringDomainSource() == nil {
+	if expr.GetV() == nil && expr.GetP() == nil && stringDomainWitness(expr) == nil {
 		if lit := expr.GetLit(); lit != nil && lit.Src == nil {
 			if types.T(expr.Typ.Id) == types.T_any {
 				return 0, true
@@ -551,7 +551,7 @@ func regexpOwnsBinaryCast(expr *Expr) bool {
 		return types.T(expr.Typ.Id) == types.T_binary &&
 			(source == types.StringSourceExpression || source == types.StringSourceLiteral)
 	}
-	if source := expr.GetPreparedNumeric().GetStringDomainSource(); source != nil {
+	if source := stringDomainWitness(expr); source != nil {
 		return regexpOwnsBinaryCast(source)
 	}
 	if fn := expr.GetF(); fn != nil {

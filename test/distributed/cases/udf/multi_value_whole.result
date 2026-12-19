@@ -1,0 +1,104 @@
+drop database if exists udf_multi_value_whole;
+create database udf_multi_value_whole;
+use udf_multi_value_whole;
+create table t (a int, b varchar(10));
+insert into t values (1, 'x'), (2, 'yy'), (null, 'zzz'), (4, null);
+create function pair(x int, s varchar(10)) returns (total bigint, label varchar(20)) language starlark as 'def pair(x, s): return None if x == None else [x * 2, (s or "") + "!"]' handler 'pair';
+create function unnamed(x int) returns (int, int) language starlark as 'def main(x): return None if x == None else (x, x * x)' handler 'main';
+create function sqlpair(x int) returns (lo int, hi int) language sql as 'select $1 - 1, $1 + 1';
+create function combine(t bigint, l varchar(20), k int) returns varchar(40) language starlark as 'def main(t, l, k): return None if t == None else "%d:%s:%d" % (t, l, k)' handler 'main';
+select a from t where pair(a, b) = (4, 'yy!') order by a;
+➤ a[4,32,0]  𝄀
+2
+select a from t where pair(a, b) <> (4, 'yy!') order by a;
+➤ a[4,32,0]  𝄀
+1  𝄀
+4
+select a, pair(a, b) <=> (null, null) as nullsafe from t order by a;
+➤ a[4,32,0]  ¦  nullsafe[-6,8,0]  𝄀
+null  ¦  1  𝄀
+1  ¦  0  𝄀
+2  ¦  0  𝄀
+4  ¦  0
+select a from t where unnamed(a) < (2, 0) order by a;
+➤ a[4,32,0]  𝄀
+1
+select a from t where unnamed(a) >= (2, 4) order by a;
+➤ a[4,32,0]  𝄀
+2  𝄀
+4
+select a from t where unnamed(a) = unnamed(a) order by a;
+➤ a[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+4
+select a from t where sqlpair(a) = (0, 2) order by a;
+➤ a[4,32,0]  𝄀
+1
+select a from t where unnamed(a) in ((1, 1), (4, 16)) order by a;
+➤ a[4,32,0]  𝄀
+1  𝄀
+4
+select a from t where pair(a, b) in (select a * 2, concat(b, '!') from t where a > 1) order by a;
+➤ a[4,32,0]  𝄀
+2
+select (1, null) = unnamed(1) as cmp;
+➤ cmp[-6,8,0]  𝄀
+null
+select a, pair(a, b).* from t order by a;
+➤ a[4,32,0]  ¦  total[-5,64,0]  ¦  label[12,20,0]  𝄀
+null  ¦  null  ¦  null  𝄀
+1  ¦  2  ¦  x!  𝄀
+2  ¦  4  ¦  yy!  𝄀
+4  ¦  8  ¦  !
+select a, unnamed(a).* from t order by a;
+➤ a[4,32,0]  ¦  unnamed.1[4,32,0]  ¦  unnamed.2[4,32,0]  𝄀
+null  ¦  null  ¦  null  𝄀
+1  ¦  1  ¦  1  𝄀
+2  ¦  2  ¦  4  𝄀
+4  ¦  4  ¦  16
+select a, sqlpair(a).* from t order by a;
+➤ a[4,32,0]  ¦  lo[4,32,0]  ¦  hi[4,32,0]  𝄀
+null  ¦  null  ¦  null  𝄀
+1  ¦  0  ¦  2  𝄀
+2  ¦  1  ¦  3  𝄀
+4  ¦  3  ¦  5
+select a, combine(pair(a, b).*, a) as c from t order by a;
+➤ a[4,32,0]  ¦  c[12,65535,0]  𝄀
+null  ¦  null  𝄀
+1  ¦  2:x!:1  𝄀
+2  ¦  4:yy!:2  𝄀
+4  ¦  8:!:4
+select a from t where (unnamed(a).*, a) = (2, 4, 2) order by a;
+➤ a[4,32,0]  𝄀
+2
+create view v as select a, pair(a, b).* from t;
+select * from v order by a;
+➤ a[4,32,0]  ¦  total[-5,64,0]  ¦  label[12,20,0]  𝄀
+null  ¦  null  ¦  null  𝄀
+1  ¦  2  ¦  x!  𝄀
+2  ¦  4  ¦  yy!  𝄀
+4  ¦  8  ¦  !
+show create view v;
+➤ View[12,1,0]  ¦  Create View[12,47,0]  ¦  character_set_client[12,7,0]  ¦  collation_connection[12,18,0]  𝄀
+v  ¦  create view v as select a, pair(a, b).* from t;  ¦  utf8mb4  ¦  utf8mb4_general_ci
+drop view v;
+select x.total, x.label from (select pair(a, b).* from t) x order by x.total;
+➤ total[-5,64,0]  ¦  label[12,20,0]  𝄀
+null  ¦  null  𝄀
+2  ¦  x!  𝄀
+4  ¦  yy!  𝄀
+8  ¦  !
+select a from t where unnamed(a) = (1, 1, 1);
+invalid input: two tuples have different length(2,3)
+select pair(a, b) from t;
+invalid input: pair returns 2 values; use pair(...).k to pick one or pair(...).* to spread them
+select unnamed(a) + 1 from t;
+invalid input: unnamed returns 2 values; use unnamed(...).k to pick one or unnamed(...).* to spread them
+select unnamed(a).* + 1 from t;
+invalid input: unnamed(t.a).* spreads 2 values; it can only appear in a select list, an argument list or a row
+select a from t order by unnamed(a).*;
+invalid input: unnamed(t.a).* spreads 2 values; it can only appear in a select list, an argument list or a row
+select abs(1).* from t;
+invalid input: abs(1) returns one value; abs(1).* spreads several
+drop database udf_multi_value_whole;

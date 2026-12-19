@@ -32,8 +32,11 @@ import (
 // while A still exists. A stale ALTER must not re-grant A after DROP commits.
 func TestDropAccountConcurrentPublicationGrant(t *testing.T) {
 	RunBaseClusterTests(t, func(c Cluster) {
-		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
-		defer cancel()
+		// Account provisioning and re-creation each perform independent DDL.
+		// Neither should consume the lock race's timeout under -race.
+		const phaseTimeout = 90 * time.Second
+		setup, cancelSetup := context.WithTimeout(t.Context(), phaseTimeout)
+		defer cancelSetup()
 		open := func(n int, user string) *sql.DB {
 			t.Helper()
 			cn, err := c.GetCNService(n)
@@ -44,12 +47,12 @@ func TestDropAccountConcurrentPublicationGrant(t *testing.T) {
 			return db
 		}
 		left, right := open(0, "dump"), open(1, "dump")
-		exec := func(db *sql.DB, q string) {
+		exec := func(ctx context.Context, db *sql.DB, q string) {
 			t.Helper()
 			_, err := db.ExecContext(ctx, q)
 			require.NoError(t, err, q)
 		}
-		number := func(db *sql.DB, q string) int {
+		number := func(ctx context.Context, db *sql.DB, q string) int {
 			t.Helper()
 			var n int
 			require.NoError(t, db.QueryRowContext(ctx, q).Scan(&n), q)
@@ -66,17 +69,20 @@ func TestDropAccountConcurrentPublicationGrant(t *testing.T) {
 			}
 		}()
 		for _, a := range []string{"race32900a", "race32900b", "race32900keep"} {
-			exec(left, "create account "+a+" admin_name 'admin' identified by '111'")
+			exec(setup, left, "create account "+a+" admin_name 'admin' identified by '111'")
 		}
-		exec(left, "create database race32900src")
-		exec(left, "create table race32900src.t (id int primary key)")
-		exec(left, "insert into race32900src.t values (7)")
-		exec(left, "create publication race32900p database race32900src account race32900a,race32900keep")
+		exec(setup, left, "create database race32900src")
+		exec(setup, left, "create table race32900src.t (id int primary key)")
+		exec(setup, left, "insert into race32900src.t values (7)")
+		exec(setup, left, "create publication race32900p database race32900src account race32900a,race32900keep")
 		keep := open(1, "race32900keep#admin#accountadmin")
-		exec(keep, "create database race32900sub from sys publication race32900p")
-		exec(open(0, "race32900a#admin#accountadmin"), "create database race32900sub from sys publication race32900p")
+		exec(setup, keep, "create database race32900sub from sys publication race32900p")
+		exec(setup, open(0, "race32900a#admin#accountadmin"), "create database race32900sub from sys publication race32900p")
 		const findA = "select account_id from mo_catalog.mo_account where account_name='race32900a'"
-		id := number(left, findA)
+		id := number(setup, left, findA)
+		cancelSetup()
+		ctx, cancel := context.WithTimeout(t.Context(), phaseTimeout)
+		defer cancel()
 		gate, err := left.BeginTx(ctx, nil)
 		require.NoError(t, err)
 		var ddl sync.WaitGroup
@@ -118,20 +124,25 @@ func TestDropAccountConcurrentPublicationGrant(t *testing.T) {
 			var sqlErr *mysql.MySQLError
 			require.ErrorAs(t, err, &sqlErr)
 			require.EqualValues(t, moerr.ErrTxnNeedRetry, sqlErr.Number)
-			require.Zero(t, number(left, "select count(*) from mo_catalog.mo_subs where pub_name='race32900p' and sub_account_name='race32900b'"))
-			exec(right, addB)
+			require.Zero(t, number(ctx, left, "select count(*) from mo_catalog.mo_subs where pub_name='race32900p' and sub_account_name='race32900b'"))
+			exec(ctx, right, addB)
 		}
 		where := fmt.Sprintf(" from mo_catalog.mo_subs where pub_name='race32900p' and sub_account_id=%d", id)
-		require.Zero(t, number(left, "select count(*)"+where))
-		require.Zero(t, number(left, "select count(*) from mo_catalog.mo_account where account_name='race32900a'"))
-		require.Equal(t, 1, number(left, "select count(*) from mo_catalog.mo_subs where pub_name='race32900p' and sub_account_name='race32900b' and status=0"))
-		require.Equal(t, 7, number(keep, "select id from race32900sub.t"))
-		exec(left, "create account race32900a admin_name 'admin' identified by '111'")
-		newID := number(left, findA)
+		require.Zero(t, number(ctx, left, "select count(*)"+where))
+		require.Zero(t, number(ctx, left, "select count(*) from mo_catalog.mo_account where account_name='race32900a'"))
+		require.Equal(t, 1, number(ctx, left, "select count(*) from mo_catalog.mo_subs where pub_name='race32900p' and sub_account_name='race32900b' and status=0"))
+		require.Equal(t, 7, number(ctx, keep, "select id from race32900sub.t"))
+		// Both DDL results have been received. Give the independent reuse
+		// check its own deadline without extending either concurrent DDL.
+		cancel()
+		reuse, cancelReuse := context.WithTimeout(t.Context(), phaseTimeout)
+		defer cancelReuse()
+		exec(reuse, left, "create account race32900a admin_name 'admin' identified by '111'")
+		newID := number(reuse, left, findA)
 		require.NotEqual(t, id, newID)
-		require.Zero(t, number(left, fmt.Sprintf("select count(*) from mo_catalog.mo_subs where pub_name='race32900p' and sub_account_id in (%d,%d)", id, newID)))
+		require.Zero(t, number(reuse, left, fmt.Sprintf("select count(*) from mo_catalog.mo_subs where pub_name='race32900p' and sub_account_id in (%d,%d)", id, newID)))
 		var auth string
-		require.NoError(t, left.QueryRowContext(ctx, "select account_list from mo_catalog.mo_pubs where account_id=0 and pub_name='race32900p'").Scan(&auth))
+		require.NoError(t, left.QueryRowContext(reuse, "select account_list from mo_catalog.mo_pubs where account_id=0 and pub_name='race32900p'").Scan(&auth))
 		require.Equal(t, "race32900b,race32900keep", auth)
 	})
 }

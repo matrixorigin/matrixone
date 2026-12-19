@@ -614,6 +614,17 @@ func (s *Scope) restoreBinarySetChildren(op vm.Operator) error {
 	if left == nil || left.OpType() != vm.Merge || left.GetOperatorBase().NumChildren() != 0 {
 		return moerr.NewInternalErrorNoCtxf("invalid remote binary set operator %v left input", op.OpType())
 	}
+	if arg, ok := op.(*intersect.Intersect); ok {
+		// A direct connector to the single probe input proves that this
+		// owner can stop it. Shared dispatchers are not private inputs.
+		arg.SharedProbe = true
+		probe := left.(*merge.Merge)
+		if probe.Partial && probe.StartIDX == 0 && probe.EndIDX == 1 &&
+			len(s.PreScopes) > 0 && len(s.Proc.Reg.MergeReceivers) > 0 {
+			conn, ok := s.PreScopes[0].RootOp.(*connector.Connector)
+			arg.SharedProbe = !ok || conn.Reg != s.Proc.Reg.MergeReceivers[0]
+		}
+	}
 	right.GetOperatorBase().SetChild(nil, 0)
 	right.GetOperatorBase().ResetChildren()
 	op.AppendChild(left)
@@ -936,6 +947,8 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			Types:               convertToPlanTypes(t.GroupByTypes),
 			EmptyGroupingSetIds: t.EmptyGroupingSetIDs,
 			EmptyGroupingSet:    t.EmptyGroupingSet,
+			PartialHashMode:     t.PartialHashMode,
+			PartialKeyNullable:  t.PartialKeyNullable,
 		}
 		in.ProjectList = t.ProjectList
 		EncodeMergeGroup(t, in.Agg)
@@ -1133,6 +1146,9 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 	case *apply.Apply:
 		if len(t.Conditions) != 0 {
 			return ctxId, nil, moerr.NewInternalErrorNoCtx("APPLY with ON predicates must execute on the coordinator")
+		}
+		if t.MembershipSpec != nil {
+			return ctxId, nil, moerr.NewInternalErrorNoCtx("APPLY with a membership runtime filter must execute on the CN that builds it")
 		}
 		relList, colList := getRelColList(t.Result)
 		applySpec, err := remoteIndexSearchScan(t.IndexSearchScan, proc)
@@ -1605,6 +1621,8 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.GroupByTypes = convertToTypes(t.Types)
 		arg.EmptyGroupingSetIDs = t.EmptyGroupingSetIds
 		arg.EmptyGroupingSet = t.EmptyGroupingSet
+		arg.PartialHashMode = t.PartialHashMode
+		arg.PartialKeyNullable = t.PartialKeyNullable
 		arg.ProjectList = opr.ProjectList
 		op = arg
 		DecodeMergeGroup(op.(*group.MergeGroup), opr.Agg)

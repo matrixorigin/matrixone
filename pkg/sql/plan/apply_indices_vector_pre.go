@@ -224,8 +224,8 @@ func (builder *QueryBuilder) buildVectorPreFilterJoin(vecCtx *vectorSortContext,
 	buildSpec := MakeRuntimeFilter(rfTag, false, 0, producerKey, false)
 	buildSpec.UseMembershipFilter = true
 	// A non-integer key gets a bloom membership, which the join completes, so it is optional.
-	requiredDomain := (vecCtx.hasMembership || in.candidateNodeID == in.tableFuncNodeID) &&
-		types.T(in.pkType.Id).IsInteger()
+	// A per-row search in APPLY receives it as the scalar search does.
+	requiredDomain := types.T(in.pkType.Id).IsInteger()
 	buildSpec.MustApply = requiredDomain
 	buildSpec.BloomProbeRows = bloomProbeRows(in, scanNode)
 	// The row fetch re-checks the copied scan's filters, but not a copied membership join.

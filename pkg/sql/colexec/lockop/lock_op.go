@@ -265,6 +265,11 @@ func callSkipLocked(
 			accepted.Add(uint64(rowIdx))
 		}
 
+		if accepted.IsEmpty() && !input.Last() && result.Status != vm.ExecStop {
+			// An all-skipped batch must not look like EOF to LIMIT or any other
+			// downstream operator. Pull another candidate batch instead.
+			continue
+		}
 		output, err := input.Dup(proc.Mp())
 		if err != nil {
 			return result, err
@@ -274,12 +279,6 @@ func callSkipLocked(
 			return result, err
 		}
 		result.Batch = output
-		if accepted.IsEmpty() && !input.Last() && result.Status != vm.ExecStop {
-			output.Clean(proc.Mp())
-			// An all-skipped batch must not look like EOF to LIMIT or any other
-			// downstream operator. Pull another candidate batch instead.
-			continue
-		}
 		lockOp.ctr.skipLockedOutput = output
 		return result, nil
 	}
@@ -1029,6 +1028,7 @@ func doLock(
 	lockTimeout := lockWaitTimeout(proc, txnOp)
 	if lockWaitDeadline > 0 || lockTimeout > 0 {
 		options, err = applyLockWaitDeadline(
+			ctx,
 			options,
 			lockWaitDeadline,
 			lockTimeout,
@@ -1442,11 +1442,15 @@ func refreshLockWaitOptions(options lock.LockOptions) (lock.LockOptions, error) 
 }
 
 func applyLockWaitDeadline(
+	ctx context.Context,
 	options lock.LockOptions,
 	absoluteDeadline int64,
 	lockWaitTimeout time.Duration,
 	now time.Time,
 ) (lock.LockOptions, error) {
+	if shared := process.SequenceLockDeadline(ctx, now, lockWaitTimeout); shared > 0 && (absoluteDeadline <= 0 || shared < absoluteDeadline) {
+		absoluteDeadline = shared
+	}
 	options.LockWaitDeadline = absoluteDeadline
 	if lockWaitTimeout > 0 {
 		sessionDeadline := now.Add(lockWaitTimeout).UnixNano()
@@ -1493,7 +1497,9 @@ func canRetryLock(
 	err error,
 	retryState *lockRetryState,
 ) bool {
-	if ctx.Err() != nil || !isRetryLockError(err) {
+	// A fence is terminal even when the first lock never reached the
+	// transaction client's confirmed lock table list.
+	if ctx.Err() != nil || !isRetryLockError(err) || moerr.IsLockTableBindChangedForFencedTxn(err) {
 		return false
 	}
 	if !shouldBypassHeldLockTableCheck(err) &&
@@ -1568,7 +1574,8 @@ func getRetryWaitDuration(err error, retryState *lockRetryState) (time.Duration,
 	}
 
 	now := time.Now()
-	if isBoundedRetryLockError(err) && retryState.backendRetryDeadline.IsZero() {
+	first := retryState.backendRetryDeadline.IsZero()
+	if isBoundedRetryLockError(err) && first {
 		retryState.backendRetryDeadline = now.Add(defaultMaxWaitTimeOnRetryBackendLock)
 	}
 	if retryState.backendRetryDeadline.IsZero() {
@@ -1589,6 +1596,11 @@ func getRetryWaitDuration(err error, retryState *lockRetryState) (time.Duration,
 			return remaining, true
 		}
 		return lockRetryMemoryBackoff, true
+	}
+	// One immediate attempt on a known replacement. Further changes use
+	// the original deadline and backoff, even if the route keeps moving.
+	if first && err == lockservice.ErrLockRouteRefreshed {
+		return 0, true
 	}
 	if remaining < defaultWaitTimeOnRetryLock {
 		return remaining, true

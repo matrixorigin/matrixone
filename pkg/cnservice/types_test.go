@@ -28,6 +28,46 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestCatalogSchemaCacheConfig(t *testing.T) {
+	const serviceID = "catalog-schema-cache-config"
+	rt := moruntime.DefaultRuntime()
+	moruntime.SetupServiceBasedRuntime(serviceID, rt)
+	t.Cleanup(func() { moruntime.CompareAndDeleteServiceBasedRuntime(serviceID, rt) })
+	for _, tc := range []struct {
+		name, config string
+		want         uint64
+		bad          bool
+	}{
+		{"omitted", "", 640 << 20, false},
+		{"empty section", "[cn.Engine.catalog-schema-cache]", 640 << 20, false},
+		{"disabled", "[cn.Engine.catalog-schema-cache]\nmemory-budget = 0", 0, false},
+		{"zero bytes", `[cn.Engine.catalog-schema-cache]
+memory-budget = "0MB"`, 0, false},
+		{"override", `[cn.Engine.catalog-schema-cache]
+memory-budget = "512MB"`, 512 << 20, false},
+		{"too small", `[cn.Engine.catalog-schema-cache]
+memory-budget = "512KB"`, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg struct{ CN Config }
+			meta, err := toml.Decode(tc.config, &cfg)
+			require.NoError(t, err)
+			require.Empty(t, meta.Undecoded())
+			cfg.CN.UUID = serviceID
+			defaults := cfg.CN
+			defaults.SetDefaultValue()
+			err = cfg.CN.Validate()
+			if tc.bad {
+				require.ErrorContains(t, err, "memory-budget")
+				return
+			}
+			require.NoError(t, err)
+			require.EqualValues(t, tc.want, cfg.CN.schemaCacheConfig().MemoryBudget)
+			require.Equal(t, defaults.schemaCacheConfig(), cfg.CN.schemaCacheConfig())
+		})
+	}
+}
+
 func TestCatalogUpgradeObjectLimitConfig(t *testing.T) {
 	const serviceID = "catalog-upgrade-limit-config"
 	rt := moruntime.DefaultRuntime()
@@ -223,4 +263,85 @@ func TestValidatePythonUdfClientContract(t *testing.T) {
 	valid.PythonUdfClient.AllowUnisolated = true
 	valid.PythonUdfClient.ServerAddress = "127.0.0.1:50051"
 	require.NoError(t, valid.Validate())
+}
+
+func TestXCallRemoteEndpointsMapOntoThePythonClient(t *testing.T) {
+	service := "xcall-remote-config-" + t.Name()
+	rt := moruntime.NewRuntime(metadata.ServiceType_CN, service, nil)
+	moruntime.SetupServiceBasedRuntime(service, rt)
+	parse := func(t *testing.T, input string) Config {
+		var cfg Config
+		metadata, err := toml.Decode(input, &cfg)
+		require.NoError(t, err)
+		require.Empty(t, metadata.Undecoded())
+		cfg.UUID = service
+		return cfg
+	}
+	const gates = `
+[python-udf-client]
+enabled = true
+allow-unisolated = true
+`
+
+	cfg := parse(t, gates+`
+[[xcall-remote.endpoints]]
+language = "python"
+address = "127.0.0.1:50051"
+`)
+	require.NoError(t, cfg.Validate())
+	require.Equal(t, "127.0.0.1:50051", cfg.PythonUdfClient.ServerAddress, "the endpoint is the Python address")
+
+	cfg = parse(t, gates+`server-address = "127.0.0.1:50051"
+[[xcall-remote.endpoints]]
+language = "python"
+address = "127.0.0.1:50051"
+`)
+	require.NoError(t, cfg.Validate(), "both sections may set the address when they agree")
+
+	for _, tc := range []struct {
+		name, input, want string
+	}{
+		{"disagreeing addresses", gates + `server-address = "127.0.0.1:50052"
+[[xcall-remote.endpoints]]
+language = "python"
+address = "127.0.0.1:50051"
+`, "disagree"},
+		{"language no runtime serves", `
+[[xcall-remote.endpoints]]
+language = "java"
+address = "127.0.0.1:50051"
+`, `language "java": no remote runtime serves it`},
+		{"two endpoints of a language", `
+[[xcall-remote.endpoints]]
+language = "python"
+address = "127.0.0.1:50051"
+[[xcall-remote.endpoints]]
+language = "python"
+address = "127.0.0.1:50051"
+`, "two endpoints"},
+		{"endpoint without an address", `
+[[xcall-remote.endpoints]]
+language = "python"
+`, "needs a language and an address"},
+		{"the gates stay explicit", `
+[[xcall-remote.endpoints]]
+language = "python"
+address = "127.0.0.1:50051"
+[python-udf-client]
+enabled = true
+`, "allow-unisolated"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := parse(t, tc.input)
+			require.ErrorContains(t, cfg.Validate(), tc.want)
+		})
+	}
+
+	disabled := parse(t, `
+[[xcall-remote.endpoints]]
+language = "python"
+address = "127.0.0.1:50051"
+`)
+	require.NoError(t, disabled.Validate(), "an endpoint does not enable the Python runtime")
+	require.False(t, disabled.PythonUdfClient.Enabled)
 }

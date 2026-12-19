@@ -222,6 +222,28 @@ func TestAlignSetOperationInput(t *testing.T) {
 	})
 }
 
+func TestSetOperationAutoIncrementPruning(t *testing.T) {
+	builder := &QueryBuilder{}
+	name := makePlan2StringConstExprWithType("t")
+	lookup, err := BindFuncExprImplByPlanExpr(t.Context(), "internal_auto_increment", []*planpb.Expr{name, name})
+	require.NoError(t, err)
+	db, err := BindFuncExprImplByPlanExpr(t.Context(), "database", nil)
+	require.NoError(t, err)
+
+	owner := &planpb.ViewStep{DatabaseName: INFORMATION_SCHEMA, ViewName: "TABLES"}
+	node := &planpb.Node{NodeType: planpb.Node_PROJECT, ProjectList: []*planpb.Expr{lookup, db}}
+	canPrune := func(pos int) bool {
+		return builder.setOperationOutputCanPrune(node, pos, make(map[[2]int32]bool))
+	}
+	require.False(t, canPrune(0), "direct calls retain their evaluation")
+	node.ViewPath = []*planpb.ViewStep{owner}
+	require.True(t, canPrune(0))
+	require.False(t, canPrune(1), "other volatile functions remain protected")
+	require.False(t, exprCanRemoveProject(lookup), "the lookup cannot be folded or moved")
+	node.ViewPath = append(node.ViewPath, &planpb.ViewStep{DatabaseName: "app", ViewName: "tables"})
+	require.False(t, canPrune(0))
+}
+
 func TestSetOperationAliasPruningIsBounded(t *testing.T) {
 	add, err := function.GetFunctionByName(t.Context(), "+", []types.Type{types.T_int64.ToType(), types.T_int64.ToType()})
 	require.NoError(t, err)

@@ -65,6 +65,7 @@ const (
 	HashBuildSpillAllocationSiteRowIDs
 	HashBuildSpillAllocationSiteMarshalBuffer
 	HashBuildSpillAllocationSiteCoalesceBuffer
+	HashBuildSpillAllocationSiteKeyFilter
 )
 
 const (
@@ -169,9 +170,11 @@ type container struct {
 // handoff. Keeping all tokens together prevents a file from becoming an
 // unaccounted orphan on partial failures.
 type spillFileBundle struct {
-	mu       sync.Mutex
-	entries  map[int]*spillFileEntry
-	released bool
+	keyFilter   *message.SpillKeyFilter
+	mu          sync.Mutex
+	entries     map[int]*spillFileEntry
+	released    bool
+	writeWindow uint64
 }
 
 type spillFileEntry struct {
@@ -188,6 +191,13 @@ type spillFileEntry struct {
 	writeCache spillio.SequentialWriteCache
 }
 
+func (b *spillFileBundle) dropKeyFilter() {
+	if b != nil {
+		b.keyFilter.Free()
+		b.keyFilter = nil
+	}
+}
+
 func (b *spillFileBundle) release() {
 	if b == nil {
 		return
@@ -198,6 +208,7 @@ func (b *spillFileBundle) release() {
 		return
 	}
 	b.released = true
+	b.dropKeyFilter()
 	entries := b.entries
 	b.entries = nil
 	b.mu.Unlock()
@@ -330,11 +341,10 @@ func (b *spillFileBundle) admitWrite(bucket int, budget *process.ExecutionResour
 	// Only the append crossing the default window can benefit from a larger
 	// grant. If admission fails, continue with the bounded default.
 	const small = spillio.DefaultWriteCacheBytes
-	const large = 4 << 20
-	if entry.bytes <= small && size > small-entry.bytes && budget.Cap()/128 >= large {
-		entry.cacheToken, _ = budget.ReserveTransientMemory(large)
+	if entry.bytes <= small && size > small-entry.bytes && b.writeWindow > small {
+		entry.cacheToken, _ = budget.ReserveTransientMemory(b.writeWindow)
 		if entry.cacheToken != nil {
-			entry.writeCache.GrowWindow(large)
+			entry.writeCache.GrowWindow(int64(b.writeWindow))
 		}
 	}
 	return nil
@@ -483,6 +493,8 @@ func validateSpillFileSize(file *os.File, expected uint64) error {
 }
 
 type HashBuild struct {
+	// Local proof that the only consumer discards unmatched probe rows.
+	LocalSpillKeyFilter bool
 	// LocalDedupSpill is a coordinator-only proof. It does not change
 	// JoinMap routing and is deliberately absent from remote pipelines.
 	LocalDedupSpill bool
@@ -841,14 +853,11 @@ func (hashBuild *HashBuild) Reset(proc *process.Process, pipelineFailed bool, er
 	hashBuild.ctr.runtimeFilterIn = false
 	if !hashBuild.ctr.runtimeFilterDone {
 		if pipelineFailed || err != nil {
-			// A failed build must complete the runtime-filter dependency with
-			// PASS.  DROP would incorrectly filter all probe rows because no
-			// unique keys were published.
-			message.FinalizeRuntimeFilterOnBuildError(hashBuild.RuntimeFilterSpec, proc.GetMessageBoard())
+			hashBuild.finalizeFailedRuntimeFilter(proc, err)
 		} else {
 			message.FinalizeRuntimeFilter(hashBuild.RuntimeFilterSpec, runtimeSucceed, proc.GetMessageBoard())
+			hashBuild.ctr.runtimeFilterDone = hashBuild.RuntimeFilterSpec != nil
 		}
-		hashBuild.ctr.runtimeFilterDone = hashBuild.RuntimeFilterSpec != nil
 	}
 	// The domain belongs to this execution; compile binds a new one per run.
 	hashBuild.completeLocalDomain(true)
