@@ -541,3 +541,47 @@ func TestMembershipOnlyDeletedRowsKeepPlainReadPeak(t *testing.T) {
 	require.Equal(t, wantTexts, texts)
 	require.Equal(t, peak, got)
 }
+
+// The rows gathered from earlier blocks are freed with the pool the reader
+// resolved, so that a column of another owner is detected.
+func TestDeclineMembershipChecksOutputOwner(t *testing.T) {
+	typs := []types.Type{types.T_int32.ToType(), types.T_text.ToType()}
+	gather := func(t *testing.T, mp *mpool.MPool, pools ...*mpool.MPool) (*engine.ReaderFilterRequest, *batch.Batch) {
+		request := &engine.ReaderFilterRequest{Membership: &engine.ReaderMembershipFilter{Columns: []int{0}, PredicateColumns: []int{}}}
+		_, err := request.MembershipScratch(len(typs), mp)
+		require.NoError(t, err)
+		output := batch.NewWithVectors(len(typs))
+		for i, typ := range typs {
+			output.Vecs[i] = vector.NewVec(typ, pools[i])
+			if typ.IsVarlen() {
+				err = vector.AppendBytes(output.Vecs[i], []byte(strings.Repeat("x", 100)), false, pools[i])
+			} else {
+				err = vector.AppendFixed(output.Vecs[i], int32(1), false, pools[i])
+			}
+			require.NoError(t, err)
+		}
+		output.SetRowCount(1)
+		return request, output
+	}
+
+	t.Run("reader pool", func(t *testing.T) {
+		mp := mpool.MustNewZero()
+		request, output := gather(t, mp, mp, mp)
+		require.Positive(t, mp.CurrNB())
+		declineMembership(request, output, mp)
+		require.Zero(t, mp.CurrNB())
+		require.Zero(t, output.RowCount())
+		require.False(t, request.HoldsMembershipScratch())
+	})
+	t.Run("foreign pool", func(t *testing.T) {
+		mp, foreign := mpool.MustNewZero(), mpool.MustNewZero()
+		request, output := gather(t, mp, mp, foreign)
+		held := foreign.CurrNB()
+		require.Panics(t, func() { declineMembership(request, output, mp) })
+		require.Equal(t, held, foreign.CurrNB(), "the foreign column must not be freed")
+		output.Vecs[1].Free(foreign)
+		request.FreeMembership(mp)
+		require.Zero(t, mp.CurrNB())
+		require.Zero(t, foreign.CurrNB())
+	})
+}

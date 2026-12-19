@@ -73,9 +73,7 @@ func canReadMembership(ctx context.Context, info *objectio.BlockInfo,
 // than a scan without the stage: the rows gathered from earlier blocks go too.
 func declineMembership(request *engine.ReaderFilterRequest, output *batch.Batch, mp *mpool.MPool) {
 	if request.MembershipOnly() && request.HoldsMembershipScratch() {
-		for _, v := range output.Vecs {
-			v.Free(v.MPool())
-		}
+		output.FreeColumns(mp)
 	}
 	request.FreeMembership(mp)
 }
