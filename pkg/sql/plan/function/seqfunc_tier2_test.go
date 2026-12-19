@@ -825,6 +825,32 @@ func TestSequenceGenerationChangeRequestsStatementRetry(t *testing.T) {
 	}
 }
 
+func TestSequenceGenerationChangeRetryWindowExpires(t *testing.T) {
+	f := newSeqRouteFixture(t, 7, newSeqMetadataState(3, 1, 100, 3, 1, false, true))
+	f.expectDifferentRelation(0)
+	expectTier2Envelope(f, true, false, txn.TxnIsolation_RC)
+	state := process.NewSequenceRetryState()
+	f.proc.GetSessionInfo().SeqRetry = state
+	_, err := nextvalRow(f.proc)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), "%v", err)
+	items := state.ConsumePendings()
+	require.Len(t, items, 1)
+
+	// After admission only the watch cause survives. A stalled replacement
+	// must not turn the single generation mismatch into eight attempts.
+	id := items[0].Identity
+	state.RecordBaseline(id, fixtureBaseline(t, f, id), time.Now().Add(-2*seqAutonomousBudgetDur))
+	state.AdmitRetry(time.Now().Add(-time.Second))
+	f.exec.probeLockHeld = true
+	for range 2 { // Initial expiry and subsequent reads of the stamped verdict.
+		_, err = nextvalRow(f.proc)
+		require.ErrorContains(t, err, "sequence db.seq: retry window expired after generation change")
+		require.ErrorContains(t, err, "lock table bind changed")
+		require.NotContains(t, err.Error(), "8 attempts")
+	}
+	require.Equal(t, 1, f.exec.attempts)
+}
+
 func TestSequenceCallerLockBudgetAcrossStatementRetry(t *testing.T) {
 	f := newSeqRouteFixture(t, 7, newSeqMetadataState(1, 1, 100, 1, 1, false, false))
 	f.expectCommittedRoute()

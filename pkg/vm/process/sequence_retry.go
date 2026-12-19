@@ -280,7 +280,8 @@ func (st *SequenceRetryState) Published() bool {
 }
 
 // InheritLockWaits links a fresh population process to the statement that
-// owns retries. Only per-name wait budgets are shared. Install before use.
+// owns retries. The child inherits per-name lock budgets and resolves the
+// owner's watches on success, but does not arbitrate retries. Install before use.
 func (st *SequenceRetryState) InheritLockWaits(parent *SequenceRetryState) {
 	st.lockWaitOwner = parent.lockWaitState()
 }
@@ -469,6 +470,7 @@ func (st *SequenceRetryState) RemoveWatchByName(db, tbl string) {
 	if st == nil {
 		return
 	}
+	st = st.lockWaitState()
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	for _, key := range append([]string(nil), st.order...) {

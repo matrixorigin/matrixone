@@ -1408,6 +1408,31 @@ func TestCompileRunRetryDiscardOutputErrorPreventsReplay(t *testing.T) {
 	require.Zero(t, writes, "no client output is emitted after the abandoned retry")
 }
 
+func TestPopulationRetryResolvesPriorWatchOnChildFailure(t *testing.T) {
+	f := newCrFixtureWindow(t, "select nextval('seqa'), nextval('seqb')", time.Second)
+	parent := process.NewSequenceRetryState()
+	parent.EnsureWatching(crWatchA)
+	parent.AdmitRetry(time.Now().Add(-time.Second))
+
+	// The replacement population serves A, then delegates B's conflict to
+	// the outer statement. The failed child cannot publish its session state.
+	f.state.InheritLockWaits(parent)
+	f.proc.SetIncrStatementDisabled(true)
+	f.compile.SetResultSink(nil)
+	f.exec.failAlloc(crSeqB, 0)
+	err := f.runInBubble(t)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), "%v", err)
+	require.Equal(t, int64(2), f.store.last[crSeqA])
+	state := &internalSequenceState{parentRetry: parent}
+	state.finishRetry(f.state, err)
+	items := parent.ConsumePendings()
+	require.Len(t, items, 1)
+	require.Equal(t, crWatchB, items[0].Identity)
+	require.False(t, parent.HasWatch(crWatchA))
+	_, live := parent.RetryDeadline()
+	require.False(t, live, "B must not inherit A's expired retry window")
+}
+
 func TestCompileRunSequenceRetryCommittedSetval(t *testing.T) {
 	t.Run("contended sibling", func(t *testing.T) {
 		f := newCrFixture(t, "select setval('seqa', '60'), nextval('seqb')")

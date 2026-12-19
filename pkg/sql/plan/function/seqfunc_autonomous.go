@@ -293,7 +293,7 @@ func seqLiveWindowExpiryDecision(proc *process.Process, env *seqExecEnv, db, tbl
 		if err := env.ctx.Err(); err != nil {
 			return time.Time{}, true, err
 		}
-		return time.Time{}, true, seqAllocationExhaustedError(proc, target.DBName, target.TblName, retryState.TerminalCause())
+		return time.Time{}, true, SequenceRetryTerminalError(proc, process.DecideOutcome{Target: target}, process.WatchIdentity{})
 	}
 	window, ok := retryState.RetryDeadline()
 	if !ok || window.After(seqAutonomousNow()) {
@@ -543,6 +543,12 @@ func SequenceRetryTerminalError(proc *process.Process, outcome process.DecideOut
 	cause := proc.GetSequenceRetryState().TerminalCause()
 	if cause == nil {
 		cause = outcome.Terminal
+	}
+	// A generation change can skip the remaining local attempts. The
+	// statement window, not the per-allocation attempt limit, expired.
+	if _, stale := errors.AsType[*seqStaleGenerationError](cause); stale {
+		return moerr.NewInternalErrorf(proc.Ctx,
+			"sequence %s.%s: retry window expired after generation change: %v", target.DBName, target.TblName, cause)
 	}
 	return seqAllocationExhaustedError(proc, target.DBName, target.TblName, cause)
 }
