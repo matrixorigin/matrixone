@@ -1,0 +1,266 @@
+drop database if exists issue_32464_unary_binary_width;
+create database issue_32464_unary_binary_width;
+use issue_32464_unary_binary_width;
+create table width_values (
+id int primary key,
+expected_bytes int,
+vc varchar(600),
+tx text,
+bl blob
+);
+insert into width_values values
+(0, 0, '', '', ''),
+(1, 1, repeat('x', 1), repeat('x', 1), repeat('x', 1)),
+(2, 254, repeat('x', 254), repeat('x', 254), repeat('x', 254)),
+(3, 255, repeat('x', 255), repeat('x', 255), repeat('x', 255)),
+(4, 256, repeat('x', 256), repeat('x', 256), repeat('x', 256)),
+(5, 300, repeat('x', 300), repeat('x', 300), repeat('x', 300)),
+(6, 512, repeat('x', 512), repeat('x', 512), repeat('x', 512)),
+(7, 258, repeat('中', 86), repeat('中', 86), repeat('中', 86)),
+(8, 258, unhex(concat(repeat('61', 255), '006263')),
+unhex(concat(repeat('61', 255), '006263')),
+unhex(concat(repeat('61', 255), '006263'))),
+(9, null, null, null, null);
+select id, expected_bytes, length(vc) as source_len,
+length(binary vc) as unary_len, length(binary(vc)) as function_len,
+length(cast(vc as binary)) as cast_len,
+length(convert(vc using binary)) as convert_len,
+hex(binary vc) = hex(vc) as unary_bytes,
+hex(binary(vc)) = hex(cast(vc as binary)) as function_cast_bytes,
+hex(convert(vc using binary)) = hex(vc) as convert_bytes
+from width_values order by id;
+➤ id[4,32,0]  ¦  expected_bytes[4,32,0]  ¦  source_len[-5,64,0]  ¦  unary_len[-5,64,0]  ¦  function_len[-5,64,0]  ¦  cast_len[-5,64,0]  ¦  convert_len[-5,64,0]  ¦  unary_bytes[-6,8,0]  ¦  function_cast_bytes[-6,8,0]  ¦  convert_bytes[-6,8,0]  𝄀
+0  ¦  0  ¦  0  ¦  0  ¦  0  ¦  0  ¦  0  ¦  1  ¦  1  ¦  1  𝄀
+1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1  𝄀
+2  ¦  254  ¦  254  ¦  254  ¦  254  ¦  254  ¦  254  ¦  1  ¦  1  ¦  1  𝄀
+3  ¦  255  ¦  255  ¦  255  ¦  255  ¦  255  ¦  255  ¦  1  ¦  1  ¦  1  𝄀
+4  ¦  256  ¦  256  ¦  256  ¦  256  ¦  256  ¦  256  ¦  1  ¦  1  ¦  1  𝄀
+5  ¦  300  ¦  300  ¦  300  ¦  300  ¦  300  ¦  300  ¦  1  ¦  1  ¦  1  𝄀
+6  ¦  512  ¦  512  ¦  512  ¦  512  ¦  512  ¦  512  ¦  1  ¦  1  ¦  1  𝄀
+7  ¦  258  ¦  258  ¦  258  ¦  258  ¦  258  ¦  258  ¦  1  ¦  1  ¦  1  𝄀
+8  ¦  258  ¦  258  ¦  258  ¦  258  ¦  258  ¦  258  ¦  1  ¦  1  ¦  1  𝄀
+9  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null
+select id, expected_bytes, length(tx) as source_len,
+length(binary tx) as unary_len, length(binary(tx)) as function_len,
+length(cast(tx as binary)) as cast_len,
+length(convert(tx using binary)) as convert_len,
+hex(binary tx) = hex(tx) as unary_bytes,
+hex(binary(tx)) = hex(cast(tx as binary)) as function_cast_bytes,
+hex(convert(tx using binary)) = hex(tx) as convert_bytes
+from width_values order by id;
+➤ id[4,32,0]  ¦  expected_bytes[4,32,0]  ¦  source_len[-5,64,0]  ¦  unary_len[-5,64,0]  ¦  function_len[-5,64,0]  ¦  cast_len[-5,64,0]  ¦  convert_len[-5,64,0]  ¦  unary_bytes[-6,8,0]  ¦  function_cast_bytes[-6,8,0]  ¦  convert_bytes[-6,8,0]  𝄀
+0  ¦  0  ¦  0  ¦  0  ¦  0  ¦  0  ¦  0  ¦  1  ¦  1  ¦  1  𝄀
+1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1  𝄀
+2  ¦  254  ¦  254  ¦  254  ¦  254  ¦  254  ¦  254  ¦  1  ¦  1  ¦  1  𝄀
+3  ¦  255  ¦  255  ¦  255  ¦  255  ¦  255  ¦  255  ¦  1  ¦  1  ¦  1  𝄀
+4  ¦  256  ¦  256  ¦  256  ¦  256  ¦  256  ¦  256  ¦  1  ¦  1  ¦  1  𝄀
+5  ¦  300  ¦  300  ¦  300  ¦  300  ¦  300  ¦  300  ¦  1  ¦  1  ¦  1  𝄀
+6  ¦  512  ¦  512  ¦  512  ¦  512  ¦  512  ¦  512  ¦  1  ¦  1  ¦  1  𝄀
+7  ¦  258  ¦  258  ¦  258  ¦  258  ¦  258  ¦  258  ¦  1  ¦  1  ¦  1  𝄀
+8  ¦  258  ¦  258  ¦  258  ¦  258  ¦  258  ¦  258  ¦  1  ¦  1  ¦  1  𝄀
+9  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null
+select id, expected_bytes, length(bl) as source_len,
+length(binary bl) as unary_len, length(binary(bl)) as function_len,
+length(cast(bl as binary)) as cast_len,
+length(convert(bl using binary)) as convert_len,
+hex(binary bl) = hex(bl) as unary_bytes,
+hex(binary(bl)) = hex(cast(bl as binary)) as function_cast_bytes,
+hex(convert(bl using binary)) = hex(bl) as convert_bytes
+from width_values order by id;
+➤ id[4,32,0]  ¦  expected_bytes[4,32,0]  ¦  source_len[-5,64,0]  ¦  unary_len[-5,64,0]  ¦  function_len[-5,64,0]  ¦  cast_len[-5,64,0]  ¦  convert_len[-5,64,0]  ¦  unary_bytes[-6,8,0]  ¦  function_cast_bytes[-6,8,0]  ¦  convert_bytes[-6,8,0]  𝄀
+0  ¦  0  ¦  0  ¦  0  ¦  0  ¦  0  ¦  0  ¦  1  ¦  1  ¦  1  𝄀
+1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1  ¦  1  𝄀
+2  ¦  254  ¦  254  ¦  254  ¦  254  ¦  254  ¦  254  ¦  1  ¦  1  ¦  1  𝄀
+3  ¦  255  ¦  255  ¦  255  ¦  255  ¦  255  ¦  255  ¦  1  ¦  1  ¦  1  𝄀
+4  ¦  256  ¦  256  ¦  256  ¦  256  ¦  256  ¦  256  ¦  1  ¦  1  ¦  1  𝄀
+5  ¦  300  ¦  300  ¦  300  ¦  300  ¦  300  ¦  300  ¦  1  ¦  1  ¦  1  𝄀
+6  ¦  512  ¦  512  ¦  512  ¦  512  ¦  512  ¦  512  ¦  1  ¦  1  ¦  1  𝄀
+7  ¦  258  ¦  258  ¦  258  ¦  258  ¦  258  ¦  258  ¦  1  ¦  1  ¦  1  𝄀
+8  ¦  258  ¦  258  ¦  258  ¦  258  ¦  258  ¦  258  ¦  1  ¦  1  ¦  1  𝄀
+9  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null
+select length(binary repeat('x', 512)) as unary_len,
+length(binary(repeat('x', 512))) as function_len,
+hex(binary repeat('x', 512)) = hex(repeat('x', 512)) as unary_bytes,
+hex(binary(repeat('x', 512))) = hex(cast(repeat('x', 512) as binary)) as function_cast_bytes;
+➤ unary_len[-5,64,0]  ¦  function_len[-5,64,0]  ¦  unary_bytes[-6,8,0]  ¦  function_cast_bytes[-6,8,0]  𝄀
+512  ¦  512  ¦  1  ¦  1
+select binary null is null as unary_null,
+binary(null) is null as function_null,
+cast(null as binary) is null as cast_null;
+➤ unary_null[-6,8,0]  ¦  function_null[-6,8,0]  ¦  cast_null[-6,8,0]  𝄀
+1  ¦  1  ¦  1
+prepare repeated_binary from 'select length(binary ?), length(binary(?)), length(cast(? as binary)), length(convert(? using binary)), hex(binary ?) = hex(cast(? as binary))';
+set @p1 = '', @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
+execute repeated_binary using @p1, @p2, @p3, @p4, @p5, @p6;
+➤ length(binary(?))[-5,64,0]  ¦  length(binary(?))[-5,64,0]  ¦  length(cast(? as binary))[-5,64,0]  ¦  length(convert(? using binary))[-5,64,0]  ¦  hex(binary(?)) = hex(cast(? as binary))[-6,8,0]  𝄀
+0  ¦  0  ¦  0  ¦  0  ¦  1
+set @p1 = repeat('x', 255), @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
+execute repeated_binary using @p1, @p2, @p3, @p4, @p5, @p6;
+➤ length(binary(?))[-5,64,0]  ¦  length(binary(?))[-5,64,0]  ¦  length(cast(? as binary))[-5,64,0]  ¦  length(convert(? using binary))[-5,64,0]  ¦  hex(binary(?)) = hex(cast(? as binary))[-6,8,0]  𝄀
+255  ¦  255  ¦  255  ¦  255  ¦  1
+set @p1 = repeat('x', 256), @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
+execute repeated_binary using @p1, @p2, @p3, @p4, @p5, @p6;
+➤ length(binary(?))[-5,64,0]  ¦  length(binary(?))[-5,64,0]  ¦  length(cast(? as binary))[-5,64,0]  ¦  length(convert(? using binary))[-5,64,0]  ¦  hex(binary(?)) = hex(cast(? as binary))[-6,8,0]  𝄀
+256  ¦  256  ¦  256  ¦  256  ¦  1
+set @p1 = repeat('中', 86), @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
+execute repeated_binary using @p1, @p2, @p3, @p4, @p5, @p6;
+➤ length(binary(?))[-5,64,0]  ¦  length(binary(?))[-5,64,0]  ¦  length(cast(? as binary))[-5,64,0]  ¦  length(convert(? using binary))[-5,64,0]  ¦  hex(binary(?)) = hex(cast(? as binary))[-6,8,0]  𝄀
+258  ¦  258  ¦  258  ¦  258  ¦  1
+set @p1 = unhex(concat(repeat('61', 255), '006263')), @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
+execute repeated_binary using @p1, @p2, @p3, @p4, @p5, @p6;
+➤ length(binary(?))[-5,64,0]  ¦  length(binary(?))[-5,64,0]  ¦  length(cast(? as binary))[-5,64,0]  ¦  length(convert(? using binary))[-5,64,0]  ¦  hex(binary(?)) = hex(cast(? as binary))[-6,8,0]  𝄀
+258  ¦  258  ¦  258  ¦  258  ¦  1
+set @p1 = null, @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
+execute repeated_binary using @p1, @p2, @p3, @p4, @p5, @p6;
+➤ length(binary(?))[-5,64,0]  ¦  length(binary(?))[-5,64,0]  ¦  length(cast(? as binary))[-5,64,0]  ¦  length(convert(? using binary))[-5,64,0]  ¦  hex(binary(?)) = hex(cast(? as binary))[-6,8,0]  𝄀
+null  ¦  null  ¦  null  ¦  null  ¦  null
+deallocate prepare repeated_binary;
+create table distinct_keys (id int primary key, k text, amount decimal(12,2));
+insert into distinct_keys values
+(1, concat(repeat('x', 255), 'a'), 10),
+(2, concat(repeat('x', 255), 'b'), 20);
+select right(hex(binary k), 8) as key_tail, count(*), sum(amount)
+from distinct_keys group by binary k order by key_tail;
+➤ key_tail[-1,16383,0]  ¦  count(*)[-5,64,0]  ¦  sum(amount)[3,34,2]  𝄀
+78787861  ¦  1  ¦  10.00  𝄀
+78787862  ¦  1  ¦  20.00
+select right(hex(cast(k as binary)), 8) as key_tail, count(*), sum(amount)
+from distinct_keys group by cast(k as binary) order by key_tail;
+➤ key_tail[-1,16383,0]  ¦  count(*)[-5,64,0]  ¦  sum(amount)[3,34,2]  𝄀
+78787861  ¦  1  ¦  10.00  𝄀
+78787862  ¦  1  ¦  20.00
+select count(distinct binary k) as unary_distinct,
+count(distinct cast(k as binary)) as cast_distinct
+from distinct_keys;
+➤ unary_distinct[-5,64,0]  ¦  cast_distinct[-5,64,0]  𝄀
+2  ¦  2
+select a.id as left_id, b.id as right_id
+from distinct_keys a join distinct_keys b on binary a.k = binary b.k
+order by a.id, b.id;
+➤ left_id[4,32,0]  ¦  right_id[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2
+select id, count(*) over (partition by binary k) as partition_count
+from distinct_keys order by id;
+➤ id[4,32,0]  ¦  partition_count[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  1
+create table saved as
+select id, binary k as bk from distinct_keys;
+select column_name, column_type, is_nullable
+from information_schema.columns
+where table_schema = 'issue_32464_unary_binary_width' and table_name = 'saved'
+order by ordinal_position;
+➤ column_name[12,256,0]  ¦  column_type[12,65535,0]  ¦  is_nullable[12,3,0]  𝄀
+id  ¦  int  ¦  NO  𝄀
+bk  ¦  longblob  ¦  YES
+show create table saved;
+➤ Table[12,5,0]  ¦  Create Table[12,74,0]  𝄀
+saved  ¦  CREATE TABLE `saved` (
+  `id` int NOT NULL,
+  `bk` longblob DEFAULT NULL
+)
+create table saved_replay (
+`id` int NOT NULL,
+`bk` longblob DEFAULT NULL
+);
+insert into saved_replay select id, bk from saved;
+select count(*) as copied_rows from saved_replay;
+➤ copied_rows[-5,64,0]  𝄀
+2
+select s.id, hex(s.bk) = hex(r.bk) as copied_bytes_equal,
+length(s.bk) = length(r.bk) as copied_lengths_equal
+from saved s join saved_replay r on s.id = r.id order by s.id;
+➤ id[4,32,0]  ¦  copied_bytes_equal[-6,8,0]  ¦  copied_lengths_equal[-6,8,0]  𝄀
+1  ¦  1  ¦  1  𝄀
+2  ¦  1  ¦  1
+select id, length(bk), right(hex(bk), 8) as bk_tail from saved order by id;
+➤ id[4,32,0]  ¦  length(bk)[-5,64,0]  ¦  bk_tail[-1,16383,0]  𝄀
+1  ¦  256  ¦  78787861  𝄀
+2  ¦  256  ¦  78787862
+select id, length(k), right(hex(k), 8) as source_tail
+from distinct_keys order by id;
+➤ id[4,32,0]  ¦  length(k)[-5,64,0]  ¦  source_tail[-1,16383,0]  𝄀
+1  ¦  256  ¦  78787861  𝄀
+2  ¦  256  ¦  78787862
+insert into saved_replay values
+(3, repeat('y', 512)),
+(4, 'z'),
+(5, unhex(concat(repeat('61', 255), '006263'))),
+(6, null);
+show create table saved_replay;
+➤ Table[12,12,0]  ¦  Create Table[12,81,0]  𝄀
+saved_replay  ¦  CREATE TABLE `saved_replay` (
+  `id` int NOT NULL,
+  `bk` longblob DEFAULT NULL
+)
+select length(bk), hex(bk) = hex(repeat('y', 512)) as long_bytes_equal
+from saved_replay where id = 3;
+➤ length(bk)[-5,64,0]  ¦  long_bytes_equal[-6,8,0]  𝄀
+512  ¦  1
+select length(bk), hex(bk) = hex('z') as short_bytes_equal
+from saved_replay where id = 4;
+➤ length(bk)[-5,64,0]  ¦  short_bytes_equal[-6,8,0]  𝄀
+1  ¦  1
+select length(bk), hex(bk) = hex(unhex(concat(repeat('61', 255), '006263'))) as nul_bytes_equal
+from saved_replay where id = 5;
+➤ length(bk)[-5,64,0]  ¦  nul_bytes_equal[-6,8,0]  𝄀
+258  ¦  1
+select bk is null as null_inserted from saved_replay where id = 6;
+➤ null_inserted[-6,8,0]  𝄀
+1
+create table wide_blob (id int primary key, b mediumblob);
+insert into wide_blob values
+(1, repeat('x', 65535)),
+(2, repeat('x', 65536)),
+(3, concat(repeat('x', 65536), 'a')),
+(4, unhex(concat(repeat('61', 65535), '00'))),
+(5, null);
+select id, length(b) as source_len,
+length(binary b) as unary_len, length(binary(b)) as function_len,
+length(cast(b as binary)) as cast_len,
+right(hex(binary b), 8) as unary_tail,
+hex(binary b) = hex(b) as unary_bytes,
+hex(binary(b)) = hex(cast(b as binary)) as function_cast_bytes
+from wide_blob order by id;
+➤ id[4,32,0]  ¦  source_len[-5,64,0]  ¦  unary_len[-5,64,0]  ¦  function_len[-5,64,0]  ¦  cast_len[-5,64,0]  ¦  unary_tail[-1,16383,0]  ¦  unary_bytes[-6,8,0]  ¦  function_cast_bytes[-6,8,0]  𝄀
+1  ¦  65535  ¦  65535  ¦  65535  ¦  65535  ¦  78787878  ¦  1  ¦  1  𝄀
+2  ¦  65536  ¦  65536  ¦  65536  ¦  65536  ¦  78787878  ¦  1  ¦  1  𝄀
+3  ¦  65537  ¦  65537  ¦  65537  ¦  65537  ¦  78787861  ¦  1  ¦  1  𝄀
+4  ¦  65536  ¦  65536  ¦  65536  ¦  65536  ¦  61616100  ¦  1  ¦  1  𝄀
+5  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null
+create table wide_saved as select id, binary b as bk from wide_blob;
+select column_name, column_type, is_nullable
+from information_schema.columns
+where table_schema = 'issue_32464_unary_binary_width' and table_name = 'wide_saved'
+order by ordinal_position;
+➤ column_name[12,256,0]  ¦  column_type[12,65535,0]  ¦  is_nullable[12,3,0]  𝄀
+id  ¦  int  ¦  NO  𝄀
+bk  ¦  longblob  ¦  YES
+select s.id, length(s.bk), right(hex(s.bk), 8) as saved_tail,
+hex(s.bk) = hex(w.b) as saved_bytes
+from wide_saved s join wide_blob w on s.id = w.id order by s.id;
+➤ id[4,32,0]  ¦  length(s.bk)[-5,64,0]  ¦  saved_tail[-1,16383,0]  ¦  saved_bytes[-6,8,0]  𝄀
+1  ¦  65535  ¦  78787878  ¦  1  𝄀
+2  ¦  65536  ¦  78787878  ¦  1  𝄀
+3  ¦  65537  ¦  78787861  ¦  1  𝄀
+4  ¦  65536  ¦  61616100  ¦  1  𝄀
+5  ¦  null  ¦  null  ¦  null
+select id, length(b), right(hex(b), 8) as source_tail
+from wide_blob order by id;
+➤ id[4,32,0]  ¦  length(b)[-5,64,0]  ¦  source_tail[-1,16383,0]  𝄀
+1  ¦  65535  ¦  78787878  𝄀
+2  ¦  65536  ¦  78787878  𝄀
+3  ¦  65537  ¦  78787861  𝄀
+4  ¦  65536  ¦  61616100  𝄀
+5  ¦  null  ¦  null
+select hex(cast('AZ' as binary(4))) as cast_fixed_hex,
+length(cast('AZ' as binary(4))) as cast_fixed_len,
+hex(convert('AZ', binary(4))) as convert_fixed_hex,
+length(convert('AZ', binary(4))) as convert_fixed_len;
+➤ cast_fixed_hex[12,8,0]  ¦  cast_fixed_len[-5,64,0]  ¦  convert_fixed_hex[12,8,0]  ¦  convert_fixed_len[-5,64,0]  𝄀
+415A0000  ¦  4  ¦  415A0000  ¦  4
+select 1;
+➤ 1[-5,64,0]  𝄀
+1
+drop database issue_32464_unary_binary_width;

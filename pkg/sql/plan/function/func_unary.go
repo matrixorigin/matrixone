@@ -8140,12 +8140,18 @@ func StringToMicrosecond(ivecs []*vector.Vector, result vector.FunctionResultWra
 	return nil
 }
 
-func doBinary(orig []byte) []byte {
-	if len(orig) > types.MaxBinaryLen {
-		return orig[:types.MaxBinaryLen]
-	} else {
+// BinaryLegacy preserves encoded overload 0 for persisted release expressions.
+func BinaryLegacy(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return opUnaryBytesToBytes(ivecs, result, proc, length, func(orig []byte) []byte {
+		if len(orig) > types.MaxBinaryLen {
+			return orig[:types.MaxBinaryLen]
+		}
 		return orig
-	}
+	})
+}
+
+func doBinary(orig []byte) []byte {
+	return orig
 }
 
 func Binary(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
