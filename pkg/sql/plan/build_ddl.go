@@ -4012,6 +4012,17 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	// a copied expression stays bound to the source's column types
 	typeChanges := replay.typeChanges(allColDefs)
 
+	type pendingGenColDef struct {
+		idx           int
+		def           *tree.ColumnTableDef
+		colType       plan.Type
+		colName       string
+		colNameOrigin string
+		preserved     *replayedColumnExpressions
+		changedResult *plan.Type
+	}
+	var pendingGenCols []pendingGenColDef
+
 	genColIdx := 0 // tracks the current column's position in allColDefs
 	// The legacy implicit-TIMESTAMP exception belongs to the first TIMESTAMP
 	// definition, even when that column has an explicit NULL, DEFAULT, or
@@ -4143,36 +4154,26 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			}
 
 			if isGenerated {
-				// Build generated column expression using the full column list
-				// so that base columns defined later can be referenced (forward reference).
-				if preserved != nil && preserved.generated != nil {
-					generatedCol = proto.Clone(preserved.generated).(*plan.GeneratedCol)
-					if generatedCol.Expr, err = adaptReplayedExpr(ctx.GetContext(), generatedCol.Expr, typeChanges, changedResult); err != nil {
-						return err
-					}
-				} else {
-					if replay != nil && replay.target != nil &&
-						retainedGeneratedPower(FindColumn(replay.target.Cols, colName)) {
-						return retainedGeneratedPowerReplayError(ctx.GetContext(), colNameOrigin)
-					}
-					bindCtx := ddlExpressionContext(ctx, ctx.GetProcess().Ctx)
-					source := crc32CopyColumn(replay, colName)
-					generatedCol, err = buildGeneratedExpr(bindCtx, def, colType, allColDefs, ctx.GetProcess(), source)
-					if err == nil {
-						err = preserveLegacyTemporalGeneratedAssignment(bindCtx, source.GetGeneratedCol(), generatedCol)
+				var isStored bool
+				for _, attr := range def.Attributes {
+					if ga, ok := attr.(*tree.AttributeGeneratedAlways); ok {
+						isStored = ga.Stored
+						break
 					}
 				}
-				if err != nil {
-					return err
-				}
-				// Self-reference is still invalid even though base-column forward references are allowed.
-				if exprReferencesColumn(generatedCol.Expr, colName, allColDefs) {
-					return moerr.NewInvalidInputf(ctx.GetContext(), "generated column '%s' cannot refer to itself", colNameOrigin)
-				}
-				// Validate: no forward reference to generated columns defined later
-				if err := validateNoForwardGenRef(ctx.GetContext(), generatedCol.Expr, genColIdx, allColDefs, isGeneratedCol); err != nil {
-					return err
-				}
+				// Placeholder keeps GeneratedCol != nil and IsStored accurate while
+				// deferring expression binding until every non-generated column's
+				// Default has been populated in allColDefs (for forward DEFAULT(col)).
+				generatedCol = &plan.GeneratedCol{IsStored: isStored}
+				pendingGenCols = append(pendingGenCols, pendingGenColDef{
+					idx:           genColIdx,
+					def:           def,
+					colType:       colType,
+					colName:       colName,
+					colNameOrigin: colNameOrigin,
+					preserved:     preserved,
+					changedResult: changedResult,
+				})
 				// Generated columns preserve declared nullability but use no default expr for storage layer compatibility
 				defaultValue = &plan.Default{
 					NullAbility:  getColumnNullAbility(def),
@@ -4507,6 +4508,38 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 
 	if err := validateDefaultColumnDependencies(ctx.GetContext(), allColDefs); err != nil {
 		return err
+	}
+
+	for _, pg := range pendingGenCols {
+		var boundGenCol *plan.GeneratedCol
+		var err error
+		if pg.preserved != nil && pg.preserved.generated != nil {
+			boundGenCol = proto.Clone(pg.preserved.generated).(*plan.GeneratedCol)
+			if boundGenCol.Expr, err = adaptReplayedExpr(ctx.GetContext(), boundGenCol.Expr, typeChanges, pg.changedResult); err != nil {
+				return err
+			}
+		} else {
+			if replay != nil && replay.target != nil &&
+				retainedGeneratedPower(FindColumn(replay.target.Cols, pg.colName)) {
+				return retainedGeneratedPowerReplayError(ctx.GetContext(), pg.colNameOrigin)
+			}
+			bindCtx := ddlExpressionContext(ctx, ctx.GetProcess().Ctx)
+			source := crc32CopyColumn(replay, pg.colName)
+			boundGenCol, err = buildGeneratedExpr(bindCtx, pg.def, pg.colType, allColDefs, ctx.GetProcess(), source)
+			if err == nil {
+				err = preserveLegacyTemporalGeneratedAssignment(bindCtx, source.GetGeneratedCol(), boundGenCol)
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if exprReferencesColumn(boundGenCol.Expr, pg.colName, allColDefs) {
+			return moerr.NewInvalidInputf(ctx.GetContext(), "generated column '%s' cannot refer to itself", pg.colNameOrigin)
+		}
+		if err := validateNoForwardGenRef(ctx.GetContext(), boundGenCol.Expr, pg.idx, allColDefs, isGeneratedCol); err != nil {
+			return err
+		}
+		allColDefs[pg.idx].GeneratedCol = boundGenCol
 	}
 
 	if stmt.IsAsSelect {
@@ -5328,8 +5361,18 @@ func bareColumnDisplayRootToStorageRef(astRoot tree.Expr, bound *plan.Expr, colN
 		}
 		name = paren.Expr
 	}
-	col, ok := name.(*tree.UnresolvedName)
-	if !ok || col.NumParts > 1 {
+	var col *tree.UnresolvedName
+	isDefaultFunc := false
+	switch n := name.(type) {
+	case *tree.UnresolvedName:
+		col = n
+	case *tree.DefaultFunc:
+		col = n.Col
+		isDefaultFunc = true
+	default:
+		return bound, false
+	}
+	if col == nil || col.NumParts > 1 {
 		return bound, false
 	}
 	index := -1
@@ -5350,9 +5393,15 @@ func bareColumnDisplayRootToStorageRef(astRoot tree.Expr, bound *plan.Expr, colN
 		fn.Args[1].Typ.Charset != colTypes[index].Charset || fn.Args[1].Typ.EnumCollation != colTypes[index].EnumCollation {
 		return bound, false
 	}
-	colRef := fn.Args[1].GetCol()
-	if colRef == nil || colRef.RelPos != 0 || int(colRef.ColPos) != index {
-		return bound, false
+	if isDefaultFunc {
+		if fn.Args[1].GetLit() == nil {
+			return bound, false
+		}
+	} else {
+		colRef := fn.Args[1].GetCol()
+		if colRef == nil || colRef.RelPos != 0 || int(colRef.ColPos) != index {
+			return bound, false
+		}
 	}
 	return DeepCopyExpr(fn.Args[1]), true
 }
@@ -5375,8 +5424,16 @@ func bareEnumSetSourceSharesDeclaration(astRoot tree.Expr, target plan.Type, col
 		}
 		name = paren.Expr
 	}
-	col, ok := name.(*tree.UnresolvedName)
-	if !ok || col.NumParts > 1 {
+	var col *tree.UnresolvedName
+	switch n := name.(type) {
+	case *tree.UnresolvedName:
+		col = n
+	case *tree.DefaultFunc:
+		col = n.Col
+	default:
+		return false
+	}
+	if col == nil || col.NumParts > 1 {
 		return false
 	}
 	colMatch := col.ColName()
@@ -8656,6 +8713,18 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 				},
 			)
 
+		case *tree.AlterTableAlterColumnClause:
+			if err := checkTableType(ctx.GetContext(), tableDef, ""); err != nil {
+				return nil, err
+			}
+			if alterTable.CopyTableDef == nil {
+				alterTable.CopyTableDef = currentTableDef
+			}
+			if _, err := AlterColumn(ctx, alterTable, opt, &AlterTableContext{}); err != nil {
+				return nil, err
+			}
+			alterTable.Actions[i] = nil
+
 		default:
 			return nil, moerr.NewInvalidInputf(
 				ctx.GetContext(),
@@ -8714,6 +8783,12 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 	}
 
 	if alterTable.CopyTableDef != nil {
+		if err := validateDefaultColumnDependencies(ctx.GetContext(), alterTable.CopyTableDef.Cols); err != nil {
+			return nil, err
+		}
+		if _, err := rebindGeneratedColumnsWithDefaultFunc(ctx, alterTable.CopyTableDef, databaseName); err != nil {
+			return nil, err
+		}
 		alterTable.Actions = append(alterTable.Actions, &plan.AlterTable_Action{
 			Action: &plan.AlterTable_Action_AlterReplaceDef{
 				AlterReplaceDef: &plan.AlterReplaceDef{},

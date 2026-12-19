@@ -1358,6 +1358,8 @@ func exprHasUserVariableInto(expr Expr) bool {
 		return exprHasUserVariableInto(node.Expr)
 	case *DefaultVal:
 		return exprHasUserVariableInto(node.Expr)
+	case *DefaultFunc:
+		return false
 	case *UpdateVal:
 		return false
 	case *SampleExpr:
@@ -1450,6 +1452,8 @@ func exprHasNestedInto(expr Expr) bool {
 		return exprHasNestedInto(node.Expr)
 	case *DefaultVal:
 		return exprHasNestedInto(node.Expr)
+	case *DefaultFunc:
+		return false
 	case *UpdateVal:
 		return false
 	case *SampleExpr:

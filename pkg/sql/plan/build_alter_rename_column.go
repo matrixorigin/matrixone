@@ -99,6 +99,9 @@ func updateRenameColumnInTableDef(
 	if err := checkColumnWithDefaultDependency(ctx.GetContext(), tableDef, oldColName); err != nil {
 		return nil, err
 	}
+	if err := checkColumnWithGeneratedDefaultDependency(ctx.GetContext(), tableDef, oldColName); err != nil {
+		return nil, err
+	}
 
 	// Check if the new column name is valid and conflicts with internal hidden columns
 	if err := checkColumnNameValid(ctx.GetContext(), newColName); err != nil {
