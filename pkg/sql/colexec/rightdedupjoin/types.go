@@ -67,6 +67,7 @@ type container struct {
 	buildGroupCount uint64
 
 	spillEngine    *spillutil.SpillEngine
+	spillCleanup   spillutil.PendingSpillCleanup
 	spillThreshold int64
 	autoSpill      bool
 	resultBatch    *batch.Batch
@@ -198,10 +199,7 @@ func (rightDedupJoin *RightDedupJoin) Reset(proc *process.Process, pipelineFaile
 	ctr.cleanHashMap()
 	ctr.cleanResultBatch(proc)
 	ctr.cleanExprExecutor()
-	if ctr.spillEngine != nil {
-		ctr.spillEngine.Cleanup(proc)
-		ctr.spillEngine = nil
-	}
+	ctr.spillCleanup.CleanupEngine(proc, &ctr.spillEngine)
 	ctr.cleanEvalVectors()
 	ctr.state = Build
 }
@@ -212,10 +210,7 @@ func (rightDedupJoin *RightDedupJoin) Free(proc *process.Process, pipelineFailed
 	ctr.cleanHashMap()
 	ctr.cleanResultBatch(proc)
 	ctr.cleanExprExecutor()
-	if ctr.spillEngine != nil {
-		ctr.spillEngine.Cleanup(proc)
-		ctr.spillEngine = nil
-	}
+	ctr.spillCleanup.CleanupEngine(proc, &ctr.spillEngine)
 	ctr.cleanEvalVectors()
 }
 
