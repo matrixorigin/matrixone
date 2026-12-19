@@ -190,6 +190,7 @@ type SequenceRetryState struct {
 	published       atomic.Bool
 	setvalCommitted atomic.Bool
 	localSetval     atomic.Bool
+	delegatesRetry  bool // Set before execution, local to the child, not the shared episode.
 	*sequenceRetryEpisode
 
 	// Pending payloads stay local until the population returns an error.
@@ -302,6 +303,12 @@ func (st *SequenceRetryState) Published() bool {
 // Publication and pending handoff remain local to the population.
 func (st *SequenceRetryState) InheritRetryEpisode(parent *SequenceRetryState) {
 	st.sequenceRetryEpisode = parent.sequenceRetryEpisode
+	st.delegatesRetry = true
+}
+
+// DelegatesRetry reports whether a parent will consume this child's pending errors.
+func (st *SequenceRetryState) DelegatesRetry() bool {
+	return st.delegatesRetry
 }
 
 // CarryLockDeadline preserves the earliest wait across generation changes.

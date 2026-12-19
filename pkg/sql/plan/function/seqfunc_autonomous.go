@@ -605,10 +605,9 @@ func seqCanRetryStatement(proc *process.Process) bool {
 //     episode closure admit, the terminal verdict keeps the named surface.
 //
 // A derived-budget expiry (A2) with NO live episode keeps its unchanged
-// named surface — there is nothing to renew. Generic acceptance
-// (disableRetry / IncrStatementDisabled) is left to the authoritative
-// arbitration at the retry quiescence boundary, which re-verifies every
-// term. On conversion the pending payload — original named error, observed
+// named surface — there is nothing to renew. A borrowed workspace needs
+// an explicit parent to arbitrate retries; otherwise keep the named error.
+// On conversion the pending payload — original named error, observed
 // statement deadline, unwrapped conflict residue — is recorded per identity
 // (B3) and the compiler's RC retry signal class is returned. New contended
 // identities take their creation-time baseline through the conversion
@@ -619,6 +618,11 @@ func seqConvertExhaustionToRetry(proc *process.Process, env *seqExecEnv, db, tbl
 		return nil
 	}
 	retryState := proc.GetSequenceRetryState()
+	// A derived SELECT for SET cannot retry its borrowed statement. Unlike
+	// CTAS and ALTER COPY, it has no outer retry loop to consume the signal.
+	if proc.IncrStatementDisabled() && !retryState.DelegatesRetry() {
+		return nil
+	}
 	budgetExpired := isSeqDerivedBudgetErr(cause)
 	residue := seqUnwrapDerived(cause)
 	id := process.WatchIdentity{DBName: db, TblName: tblname, WantRel: wantRel}

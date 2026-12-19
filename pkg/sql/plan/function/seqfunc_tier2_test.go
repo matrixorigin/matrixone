@@ -784,7 +784,7 @@ func TestSequenceGenerationChangeAfterCommittedSetval(t *testing.T) {
 }
 
 func TestSequenceGenerationChangeRequestsStatementRetry(t *testing.T) {
-	for _, route := range []string{"nextval", "setval", "expired"} {
+	for _, route := range []string{"nextval", "setval", "expired", "derived", "population"} {
 		t.Run(route, func(t *testing.T) {
 			f := newSeqRouteFixture(t, 7, newSeqMetadataState(3, 1, 100, 3, 1, false, true))
 			f.expectDifferentRelation(0)
@@ -792,6 +792,12 @@ func TestSequenceGenerationChangeRequestsStatementRetry(t *testing.T) {
 			state := process.NewSequenceRetryState()
 			f.proc.GetSessionInfo().SeqRetry = state
 			f.proc.Base.IsFrontend = true
+			if route == "derived" || route == "population" {
+				f.proc.SetIncrStatementDisabled(true)
+			}
+			if route == "population" {
+				state.InheritRetryEpisode(process.NewSequenceRetryState())
+			}
 			start := time.Now()
 			if route == "expired" {
 				start = start.Add(-2 * time.Minute)
@@ -810,6 +816,12 @@ func TestSequenceGenerationChangeRequestsStatementRetry(t *testing.T) {
 			require.Zero(t, f.exec.execs)
 			require.Empty(t, f.proc.GetSessionInfo().SeqAddValues)
 			items := state.ConsumePendings()
+			if route == "derived" {
+				require.ErrorContains(t, err, "sequence db.seq: generation changed on allocation attempt 1:")
+				require.False(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry))
+				require.Empty(t, items)
+				return
+			}
 			if route == "expired" {
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockWaitTimeout), "%v", err)
 				require.Empty(t, items)
