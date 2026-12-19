@@ -28,13 +28,14 @@ import (
 var Handler *versionHandle
 
 func init() {
-	// The release is at offset 5. Offset 10 adds the branch restore origin catalog.
+	// Offset 10 can already be ready without the tenant collation and
+	// column statistics metadata. Run those checks for existing accounts.
 	Handler = &versionHandle{metadata: versions.Version{
 		Version:           "4.0.6",
 		MinUpgradeVersion: "4.0.5",
 		UpgradeCluster:    versions.Yes,
 		UpgradeTenant:     versions.Yes,
-		VersionOffset:     10,
+		VersionOffset:     11,
 	}}
 }
 
