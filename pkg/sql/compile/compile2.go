@@ -744,6 +744,9 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		warnings.sealFailure(canRetry)
 		c.fatalLog(retryTimes, err)
 		if !canRetry {
+			// A plan-level veto bypasses arbitration. Resolve the sequence
+			// signal before joining cleanup errors or notifying the sink.
+			err = c.declinedSequenceRetryError(err)
 			// runOnce may return after a local or coordinator branch fails while a
 			// remote branch is still unwinding. Quiesce every producer before the
 			// attempt-owned sink releases its file and reservations; a generation
@@ -827,6 +830,10 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 					err = abortSinkAttempt(cause)
 					return nil, err
 				}
+			} else if retryState.SetvalCommitted() {
+				// A generic retry can also replay an autonomous assignment.
+				finishCurrentAttempt(false)
+				return nil, abortSinkAttempt(moerr.NewInternalErrorf(c.proc.Ctx, "cannot retry statement after committed SETVAL: %v", err))
 			}
 		}
 		if c.resultSink != nil {

@@ -18,7 +18,9 @@ import (
 	"sort"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 )
 
@@ -102,11 +104,26 @@ func newRuntimeFilterTree(query *planpb.Query, root int32, allowed func(*planpb.
 // deepRuntimeFilterTreeNode admits UNION ALL besides the ordinary nodes. Its
 // branches are disjoint subtrees, and a filter never crosses it: a join above
 // it finds no scan below it, so every wait stays inside one branch.
+//
+// It also admits RIGHT joins. They build their right input completely before
+// they probe the left one, like INNER joins.
 func deepRuntimeFilterTreeNode(node *planpb.Node) bool {
+	if node.NodeType == planpb.Node_JOIN && node.JoinType == planpb.Node_RIGHT {
+		inner := *node
+		inner.JoinType, inner.IsRightJoin = planpb.Node_INNER, false
+		return deepRuntimeFilterOrdinaryNode(&inner)
+	}
 	if node.NodeType != planpb.Node_UNION_ALL {
 		return deepRuntimeFilterOrdinaryNode(node)
 	}
 	return len(node.Children) == 2 && len(node.SendMsgList) == 0 && deepRuntimeFilterPlainNode(node)
+}
+
+// deepRuntimeFilterJoin reports whether a join drops every row of its left
+// input without a match, so that a filter on its build keys may reject them
+// anywhere below that input.
+func deepRuntimeFilterJoin(join *planpb.Node) bool {
+	return join.JoinType == planpb.Node_RIGHT || join.JoinType == planpb.Node_INNER && !join.IsRightJoin
 }
 
 func deepRuntimeFilterOrdinaryNode(node *planpb.Node) bool {
@@ -220,51 +237,114 @@ func (tree *deepRuntimeFilterTree) runtimeFilterEdgesAreAcyclic() bool {
 	return true
 }
 
-func (builder *QueryBuilder) deepRuntimeFilterScan(tree *deepRuntimeFilterTree, root int32, col *planpb.ColRef) *planpb.Node {
-	if tree == nil || col == nil {
-		return nil
+// deepRuntimeFilterScan follows a join key from the join's left input down to
+// the scan column that holds the same value in every contributing row. It
+// returns the scan and that column, or nil.
+func (builder *QueryBuilder) deepRuntimeFilterScan(tree *deepRuntimeFilterTree, root int32, key *planpb.Expr) (*planpb.Node, *planpb.Expr) {
+	if tree == nil || key == nil || key.GetCol() == nil {
+		return nil, nil
 	}
+	for {
+		col := key.GetCol()
+		target := tree.bindingNode(col.RelPos)
+		if target < 0 || !tree.contains(root, target) {
+			return nil, nil
+		}
+		for root != target {
+			node := tree.query.Nodes[root]
+			if node.Limit != nil || node.Offset != nil || !areTruncationSafePredicates(node.FilterList) ||
+				!areTruncationSafePredicates(node.BlockFilterList) || !areTruncationSafePredicates(node.OnList) {
+				return nil, nil
+			}
+			switch node.NodeType {
+			case planpb.Node_FILTER:
+				root = node.Children[0]
+			case planpb.Node_JOIN:
+				child := 0
+				if tree.contains(node.Children[1], target) {
+					child = 1
+					if !builder.scalarRuntimeFilterSiblingIsSafeToSkip(node.Children[0]) {
+						return nil, nil
+					}
+				} else if node.JoinType != planpb.Node_INNER {
+					return nil, nil // A rejected row would come back NULL-extended.
+				}
+				root = node.Children[child]
+			default:
+				return nil, nil
+			}
+		}
+		node := tree.query.Nodes[target]
+		if node.NodeType == planpb.Node_AGG {
+			if key = builder.deepRuntimeFilterGroupKey(node, col); key == nil {
+				return nil, nil
+			}
+			root = node.Children[0]
+			continue
+		}
+		if node.NodeType != planpb.Node_TABLE_SCAN || node.Limit != nil || node.Offset != nil ||
+			col.ColPos < 0 || int(col.ColPos) >= len(node.TableDef.Cols) ||
+			!areTruncationSafePredicates(node.FilterList) || !areTruncationSafePredicates(node.BlockFilterList) {
+			return nil, nil
+		}
+		return node, key
+	}
+}
+
+// bindingNode returns the only node that binds tag, or -1.
+func (tree *deepRuntimeFilterTree) bindingNode(tag int32) int32 {
 	target := int32(-1)
 	for _, id := range tree.order {
-		node := tree.query.Nodes[id]
-		if node.NodeType == planpb.Node_TABLE_SCAN && len(node.BindingTags) == 1 && node.BindingTags[0] == col.RelPos {
+		for _, bound := range tree.query.Nodes[id].BindingTags {
+			if bound != tag {
+				continue
+			}
 			if target >= 0 {
-				return nil
+				return -1
 			}
 			target = id
 		}
 	}
-	if target < 0 || !tree.contains(root, target) {
+	return target
+}
+
+// deepRuntimeFilterGroupKey maps a group column of agg to its input column. The
+// join drops a group whose key the filter rejects, and all rows of that group
+// hold the same integer key, so the filter may drop the rows instead. The other
+// groups keep all their rows. Skipping a group must not hide an error.
+func (builder *QueryBuilder) deepRuntimeFilterGroupKey(agg *planpb.Node, col *planpb.ColRef) *planpb.Expr {
+	if len(agg.BindingTags) == 0 || col.RelPos != agg.BindingTags[0] || col.ColPos < 0 || int(col.ColPos) >= len(agg.GroupBy) ||
+		agg.Limit != nil || agg.Offset != nil || !areTruncationSafePredicates(agg.FilterList) ||
+		len(agg.BlockFilterList) != 0 || hasInactiveGroupingColumn(agg.GroupingFlag) {
 		return nil
 	}
-	for root != target {
-		node := tree.query.Nodes[root]
-		if node.Limit != nil || node.Offset != nil || !areTruncationSafePredicates(node.FilterList) ||
-			!areTruncationSafePredicates(node.BlockFilterList) || !areTruncationSafePredicates(node.OnList) {
+	for _, expr := range agg.AggList {
+		fn := expr.GetF()
+		if fn == nil || fn.Func == nil {
 			return nil
 		}
-		switch node.NodeType {
-		case planpb.Node_FILTER:
-			root = node.Children[0]
-		case planpb.Node_JOIN:
-			child := 0
-			if tree.contains(node.Children[1], target) {
-				child = 1
-				if !builder.scalarRuntimeFilterSiblingIsSafeToSkip(node.Children[0]) {
-					return nil
-				}
+		// GROUP_CONCAT only warns about a cut value, which is noise for a
+		// group that the query does not return.
+		id, _ := function.DecodeOverloadID(fn.Func.Obj & function.DistinctMask)
+		if id != function.GROUP_CONCAT && !aggregateOperationIsTotal(fn.Func.Obj&function.DistinctMask, fn.Args) {
+			return nil
+		}
+		for _, arg := range fn.Args {
+			if arg.GetCol() == nil && arg.GetLit() == nil {
+				return nil
 			}
-			root = node.Children[child]
-		default:
+		}
+	}
+	for _, expr := range agg.GroupBy {
+		if expr.GetCol() == nil {
 			return nil
 		}
 	}
-	scan := tree.query.Nodes[target]
-	if scan.Limit != nil || scan.Offset != nil || col.ColPos < 0 || int(col.ColPos) >= len(scan.TableDef.Cols) ||
-		!areTruncationSafePredicates(scan.FilterList) || !areTruncationSafePredicates(scan.BlockFilterList) {
+	key := agg.GroupBy[col.ColPos]
+	if !types.T(key.Typ.Id).IsInteger() {
 		return nil
 	}
-	return scan
+	return key
 }
 
 // DeepOrdinaryRuntimeFilterTags identifies optional deep pairs in a finalized
@@ -278,8 +358,7 @@ func DeepOrdinaryRuntimeFilterTags(query *planpb.Query) ([]int32, bool) {
 	var tags []int32
 	var owners []int32
 	for id, node := range query.Nodes {
-		if node == nil || node.NodeType != planpb.Node_JOIN || node.JoinType != planpb.Node_INNER ||
-			node.IsRightJoin || len(node.Children) != 2 || node.GetStats().GetHashmapStats().GetShuffle() ||
+		if node == nil || node.NodeType != planpb.Node_JOIN || !deepRuntimeFilterJoin(node) || len(node.Children) != 2 || node.GetStats().GetHashmapStats().GetShuffle() ||
 			node.Children[0] < 0 || int(node.Children[0]) >= len(query.Nodes) || query.Nodes[node.Children[0]] == nil ||
 			(query.Nodes[node.Children[0]].NodeType == planpb.Node_TABLE_SCAN || query.Nodes[node.Children[0]].NodeType == planpb.Node_EXTERNAL_SCAN) {
 			continue

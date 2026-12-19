@@ -449,10 +449,9 @@ type QueryBuilder struct {
 	// user-written reference to the same name keeps its typed ambiguity.
 	syntheticStarOrdinals map[*tree.UnresolvedName]syntheticStarOrdinal
 
-	// mixedDomainCoalesce is set when the statement binds a binary-typed
-	// COALESCE that can return a text value; see coalesce_text_domain.go.
-	mixedDomainCoalesce bool
-	updateTargetScope   *updateTargetScope
+	// Only binary string selectors can require projected text masks.
+	binarySelectors   bool
+	updateTargetScope *updateTargetScope
 
 	// DELETE owns these generated scan identities. Optimizer consumers must
 	// revalidate the binding and table after join rewrites.
@@ -549,6 +548,9 @@ type QueryBuilder struct {
 	preserveInsertProjection    map[int32]struct{}
 	preserveScanProjection      map[int32]struct{}
 	positionalSinkScans         map[int32]struct{}
+	logicalDeleteSteps          map[uint64][]replaceDeleteSource
+	recursiveUpdateSteps        map[uint64][]recursiveUpdateSource
+	deferredGeneratedFkGuards   []func(replaceTarget *replaceTargetInfo) error
 	// fullTableUpdateLockTargets contains only the exclusive targets admitted for
 	// an unrestricted, single-target UPDATE after complete-keyspace and lock-order
 	// checks. Planner-local metadata lets the final cardinality pass choose table

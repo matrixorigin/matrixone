@@ -938,10 +938,11 @@ func estimatePreparedCursorBatchBytes(bat *batch.Batch) (uint64, error) {
 	if bat == nil || bat.RowCount() == 0 {
 		return 0, nil
 	}
+	// The cursor retains values copied out of the current batch, not the
+	// batch's backing storage. Prepared expression vectors can retain spare
+	// capacity from an earlier execution, so Allocated would charge historical
+	// memory that this cursor does not own. Size describes the live payload.
 	dataBytes := bat.Size()
-	if allocated := bat.Allocated(); allocated > dataBytes {
-		dataBytes = allocated
-	}
 	if dataBytes < 0 {
 		return 0, moerr.NewInternalErrorNoCtx("prepared cursor result size overflow")
 	}
@@ -993,6 +994,39 @@ func estimatePreparedCursorMaterializedBytes(bat *batch.Batch) (uint64, error) {
 		}
 		rows := bat.RowCount()
 		switch vec.GetType().Oid {
+		case types.T_json, types.T_char, types.T_varchar, types.T_blob, types.T_text,
+			types.T_binary, types.T_varbinary, types.T_datalink:
+			if vec.IsConst() && rows > 1 {
+				// Size includes one physical copy of a constant payload, while
+				// fillResultSet clones it once per logical row. Charge the extra
+				// copies without charging any unused vector capacity.
+				copies := uint64(rows - 1)
+				payloadBytes := uint64(len(vec.GetBytesAt(0)))
+				if payloadBytes > math.MaxUint64/copies {
+					return 0, moerr.NewInternalErrorNoCtx("prepared cursor result size overflow")
+				}
+				if err := add(copies * payloadBytes); err != nil {
+					return 0, err
+				}
+			} else if vec.IsDict() {
+				// Size includes each dictionary entry once. Only second and later
+				// uses of a code add a retained clone; NULL rows produce no copy.
+				var seen [256]bool
+				codes := vec.DictCodes()
+				for row := 0; row < rows; row++ {
+					code := codes[row]
+					if code == vector.DictNullCode || vec.GetNulls().Contains(uint64(row)) {
+						continue
+					}
+					if seen[code] {
+						if err := add(uint64(len(vec.GetBytesAt(row)))); err != nil {
+							return 0, err
+						}
+					} else {
+						seen[code] = true
+					}
+				}
+			}
 		case types.T_array_uint8:
 			for row := 0; row < rows; row++ {
 				if vec.GetNulls().Contains(uint64(row)) {
@@ -6537,6 +6571,42 @@ func dispatchStmt(ses FeSession,
 	}
 }
 
+func statementExportParam(stmt tree.Statement) *tree.ExportParam {
+	switch st := stmt.(type) {
+	case *tree.Select:
+		return st.Ep
+	case *tree.ExplainAnalyze:
+		if selectStmt, ok := st.Statement.(*tree.Select); ok {
+			return selectStmt.Ep
+		}
+	}
+	return nil
+}
+
+// initStatementExport admits and initializes the statement-scoped export owner.
+// The caller defers the returned cleanup for the rest of statement execution.
+func initStatementExport(ses *Session, execCtx *ExecCtx) (cleanup func(), err error) {
+	ep := statementExportParam(execCtx.stmt)
+	if ep == nil {
+		return nil, nil
+	}
+	if getPu(ses.GetService()).SV.DisableSelectInto {
+		return nil, moerr.NewSyntaxError(execCtx.reqCtx, "Unsupport select statement")
+	}
+	ses.InitExportConfig(ep)
+	initialized := false
+	defer func() {
+		if !initialized {
+			ses.ClearExportParam()
+		}
+	}()
+	if err = doCheckFilePath(execCtx.reqCtx, ses, ep); err != nil {
+		return nil, err
+	}
+	initialized = true
+	return ses.ClearExportParam, nil
+}
+
 func executeStmt(ses *Session,
 	execCtx *ExecCtx,
 ) (err error) {
@@ -6561,22 +6631,15 @@ func executeStmt(ses *Session,
 		//in the computation engine
 	}
 
+	clearExport, err := initStatementExport(ses, execCtx)
+	if err != nil {
+		return err
+	}
+	if clearExport != nil {
+		defer clearExport()
+	}
+
 	switch st := execCtx.stmt.(type) {
-	case *tree.Select:
-		if st.Ep != nil {
-			if getPu(ses.GetService()).SV.DisableSelectInto {
-				err = moerr.NewSyntaxError(execCtx.reqCtx, "Unsupport select statement")
-				return
-			}
-			ses.InitExportConfig(st.Ep)
-			defer func() {
-				ses.ClearExportParam()
-			}()
-			err = doCheckFilePath(execCtx.reqCtx, ses, st.Ep)
-			if err != nil {
-				return
-			}
-		}
 	case *tree.CreateDatabase:
 		err = inputNameIsInvalid(execCtx.reqCtx, string(st.Name))
 		if err != nil {
@@ -6658,6 +6721,17 @@ func executeStmt(ses *Session,
 	// cw.Compile may rewrite the stmt in the EXECUTE statement, we fetch the latest version
 	//need to check again.
 	execCtx.stmt = execCtx.cw.GetAst()
+	if ses.GetExportConfig() == nil {
+		// A prepared EXECUTE exposes its wrapped statement only after Compile.
+		// Admit and initialize its export owner before any pipeline can run.
+		clearExport, err = initStatementExport(ses, execCtx)
+		if err != nil {
+			return err
+		}
+		if clearExport != nil {
+			defer clearExport()
+		}
+	}
 	switch execCtx.stmt.StmtKind().ExecLocation() {
 	case tree.EXEC_IN_FRONTEND:
 		_, err = execInFrontend(ses, execCtx)

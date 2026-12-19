@@ -2953,23 +2953,23 @@ except Exception:
 
             try:
                 deadline = time.monotonic() + 3
-                while time.monotonic() < deadline and not marker.exists():
+                # The handler publishes the child first. Only the live relay can
+                # complete the marker with the watchdog PID before we kill it.
+                while time.monotonic() < deadline:
+                    if marker.exists():
+                        observed = json.loads(marker.read_text())
+                        if "watchdog_pid" in observed:
+                            break
                     if relay.poll() is not None:
                         break
                     time.sleep(0.01)
-                self.assertTrue(marker.exists(), "handler did not exit after creating its descendant")
-                observed = json.loads(marker.read_text())
+                self.assertIsNotNone(observed, "handler did not publish its descendant")
+                self.assertIn("watchdog_pid", observed, "relay did not publish the watchdog PID")
                 self.assertTrue(process_is_running(observed["child_pid"]))
                 relay.kill()
                 relay.wait(timeout=2)
 
                 deadline = time.monotonic() + 3
-                while time.monotonic() < deadline and "watchdog_pid" not in observed:
-                    if marker.exists():
-                        observed = json.loads(marker.read_text())
-                    if "watchdog_pid" not in observed:
-                        time.sleep(0.01)
-                self.assertIn("watchdog_pid", observed, "watchdog did not register before leader exit")
                 while time.monotonic() < deadline and any(
                     process_is_running(observed[key])
                     for key in ("child_pid", "watchdog_pid")
