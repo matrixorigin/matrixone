@@ -937,9 +937,15 @@ func TestPublishEventDoesNotWaitForSlowSessionQueue(t *testing.T) {
 	// back into the global publisher.
 	server.errChan <- struct{}{}
 
+	released := 0
 	done := make(chan struct{})
 	go func() {
 		server.publishEvent(server.rootCtx, event{
+			closeCB: func() {
+				// Cleanup may inspect the session or retire another table.
+				slow.TableCount()
+				released++
+			},
 			to:       timestamp.Timestamp{PhysicalTime: 1},
 			logtails: []logtail.TableLogtail{mockLogtail(table, timestamp.Timestamp{PhysicalTime: 1})},
 		})
@@ -952,9 +958,9 @@ func TestPublishEventDoesNotWaitForSlowSessionQueue(t *testing.T) {
 		// This is only a slow-CI deadlock guard. The operation itself has no
 		// scheduler-dependent ordering: its input queue is already full.
 		cancel()
-		<-done
 		t.Fatal("one slow session blocked the global logtail publisher")
 	}
+	require.Equal(t, 1, released)
 	server.pendingSessionErrors.Lock()
 	_, cleanupRetained := server.pendingSessionErrors.items[slow]
 	server.pendingSessionErrors.Unlock()
