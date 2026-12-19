@@ -16,6 +16,7 @@ package lockservice
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,7 +24,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/stretchr/testify/require"
@@ -87,7 +87,7 @@ func TestAbsentActiveTxnOwnerQuiescesUntilMembershipReturns(t *testing.T) {
 		require.False(t, a.HasInvalidService(sid), "membership absence is not retirement evidence")
 		_, absent := a.ownerAbsentSince.Load(sid)
 		require.True(t, absent, "absence still needs a bounded cleanup lifecycle")
-		_, exists := ctl.getCommitState("orphan")
+		_, exists := ctl.getCtlState("orphan")
 		require.True(t, exists, "absence must not stand in for a negative GetActiveTxn response")
 		_, err := a.Valid(sid, []byte("late"), nil)
 		require.NoError(t, err, "unknown membership must not fence a new owner")
@@ -102,7 +102,7 @@ func TestAbsentActiveTxnOwnerQuiescesUntilMembershipReturns(t *testing.T) {
 		require.Equal(t, 1, tracking.sends, "membership restoration must allow the next sweep to probe")
 		_, absent = a.ownerAbsentSince.Load(sid)
 		require.False(t, absent, "a successful owner probe clears cleanup-only absence")
-		_, exists = ctl.getCommitState("orphan")
+		_, exists = ctl.getCtlState("orphan")
 		require.True(t, exists)
 		a.resumeService(sid)
 		_, err = a.Valid(sid, []byte("new"), nil)
@@ -133,7 +133,7 @@ func TestAbsentActiveTxnObservationCannotRefenceAfterResume(t *testing.T) {
 			return false, nil, errActiveTxnOwnerAbsent
 		}, time.Hour)
 		require.False(t, a.HasInvalidService("s1"))
-		_, exists := ctl.getCommitState("orphan")
+		_, exists := ctl.getCtlState("orphan")
 		require.True(t, exists)
 	})
 }
@@ -161,7 +161,7 @@ func TestCleanCommitStateRetriesTransientBackendClose(t *testing.T) {
 		require.Equal(t, int32(2), calls.Load())
 		require.Equal(t, int32(1), client.resets.Load())
 		require.False(t, a.HasInvalidService("s1"))
-		_, ok := c.getCommitState("active")
+		_, ok := c.getCtlState("active")
 		require.True(t, ok)
 	})
 }
@@ -189,7 +189,7 @@ func TestCleanCommitStateConfirmsInvalidAfterEndpointReset(t *testing.T) {
 
 		require.Equal(t, int32(2), calls.Load())
 		require.Equal(t, int32(1), client.resets.Load())
-		_, ok := ctl.getCommitState("active")
+		_, ok := ctl.getCtlState("active")
 		require.True(t, ok, "a response from the stale endpoint deleted live state")
 	})
 }
@@ -214,7 +214,7 @@ func TestCleanCommitStateAcceptsConfirmedInvalidService(t *testing.T) {
 
 		require.Equal(t, int32(2), calls.Load())
 		require.Equal(t, int32(1), client.resets.Load())
-		_, ok := ctl.getCommitState("old")
+		_, ok := ctl.getCtlState("old")
 		require.False(t, ok)
 	})
 }
@@ -240,7 +240,7 @@ func TestCleanCommitStatePreservesStateWhenNegativeConfirmationResetFails(t *tes
 		require.Equal(t, int32(1), calls.Load())
 		require.Equal(t, int32(1), client.resets.Load())
 		require.False(t, a.HasInvalidService("s1"))
-		_, ok := ctl.getCommitState("live")
+		_, ok := ctl.getCtlState("live")
 		require.True(t, ok, "failed reset must leave control state unknown")
 	})
 }
@@ -262,7 +262,7 @@ func TestCleanCommitStateFencesAfterBoundedConnectionFailures(t *testing.T) {
 
 		require.Equal(t, int32(getActiveTxnMaxAttempts), calls.Load())
 		require.True(t, a.HasInvalidService("s1"))
-		_, ok := c.getCommitState("orphan")
+		_, ok := c.getCtlState("orphan")
 		require.True(t, ok, "unknown service must retain cannot-commit tombstones")
 	})
 }
@@ -575,7 +575,7 @@ func TestCleanCommitStateExpiryPreservesFreshRecoveryEpoch(t *testing.T) {
 					return true, nil, tc.err
 				}, time.Hour)
 				require.True(t, a.HasInvalidService("s1"))
-				_, exists := c.getCommitState("orphan")
+				_, exists := c.getCtlState("orphan")
 				require.True(t, exists, "old sweep deleted a fresh epoch's fence")
 				a.resumeService("s1")
 				_, err := a.Valid("s1", []byte("orphan"), nil)
@@ -602,11 +602,11 @@ func TestCleanCommitStateExpiryPreservesNewStateAndCommitSafety(t *testing.T) {
 			return false, nil, moerr.NewInternalErrorNoCtx("unknown owner state")
 		}, time.Hour)
 		require.False(t, a.HasInvalidService("s1"))
-		_, exists := c.getCommitState("old")
+		_, exists := c.getCtlState("old")
 		require.False(t, exists)
-		state, exists := c.getCommitState("inflight")
+		state, exists := c.getCtlState("inflight")
 		require.True(t, exists)
-		require.Equal(t, refs.LockedCount(1), state.inflight)
+		require.Equal(t, committingState, state)
 		_, err := a.Valid("s1", []byte("new"), nil, CommitRequestMeta{Sequence: 11})
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCannotCommitOrphan))
 		_, err = a.Valid("s1", []byte("late-unknown"), nil, CommitRequestMeta{Sequence: 10})
@@ -683,7 +683,7 @@ func TestCleanCommitStateDoesNotLoopOnUnknownError(t *testing.T) {
 
 		require.Equal(t, int32(1), calls.Load())
 		require.False(t, a.HasInvalidService("s1"))
-		_, ok := c.getCommitState("orphan")
+		_, ok := c.getCtlState("orphan")
 		require.True(t, ok)
 	})
 }
@@ -888,14 +888,16 @@ func BenchmarkValidDuringRecoveryChanges(b *testing.B) {
 	a := &lockTableAllocator{}
 	a.mu.services = make(map[string]*serviceBinds)
 	a.mu.lockTables = make(map[uint32]map[uint64]pb.LockTable)
-	txnID := []byte("txn")
+	var next atomic.Uint64
 	b.ReportAllocs()
 	b.RunParallel(func(pb *testing.PB) {
+		txnID := []byte(fmt.Sprint(next.Add(1)))
 		for pb.Next() {
 			_, err := a.Valid("s1", txnID, nil)
 			if err != nil {
 				b.Fatal(err)
 			}
+			a.FinishCommit("s1", txnID, nil)
 		}
 	})
 }

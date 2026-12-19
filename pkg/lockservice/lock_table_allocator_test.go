@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	goruntime "runtime"
 	"sync"
 	"sync/atomic"
@@ -29,19 +30,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
-	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
-	"github.com/matrixorigin/matrixone/pkg/logutil"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
-	"github.com/matrixorigin/matrixone/pkg/txn/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
-	"golang.org/x/exp/rand"
 )
 
 func TestLockTableAllocatorCloseJoinsErrorsAndIsIdempotent(t *testing.T) {
@@ -504,10 +500,9 @@ func TestValid(t *testing.T) {
 			assert.Empty(t, valid)
 
 			c := a.getCtl("s1")
-			state, ok := c.getCommitState(string([]byte{}))
+			state, ok := c.getCtlState(string([]byte{}))
 			require.True(t, ok)
-			require.Equal(t, committingState, state.state)
-			require.Equal(t, refs.LockedCount(1), state.inflight)
+			require.Equal(t, committingState, state)
 		})
 }
 
@@ -533,8 +528,9 @@ func TestRebindWaitsForAdmittedCommit(t *testing.T) {
 					if tc.omitAllocatorID {
 						commitBind.AllocatorID = ""
 					}
+					bindings := []pb.LockTable{commitBind}
 					for range 2 {
-						invalid, err := a.Valid(tc.oldService, []byte("txn"), []pb.LockTable{commitBind})
+						invalid, err := a.Valid(tc.oldService, []byte("txn"), bindings)
 						require.NoError(t, err)
 						require.Empty(t, invalid)
 					}
@@ -551,30 +547,22 @@ func TestRebindWaitsForAdmittedCommit(t *testing.T) {
 						ctl := a.getCtl(oldBind.ServiceID)
 						ctl.mu.Lock()
 						defer ctl.mu.Unlock()
-						return ctl.bindInflight[makeLockTableBindKey(oldBind)].done != nil
+						return ctl.committing["txn"].done != nil
 					}, time.Second, time.Millisecond)
-					ctl := a.getCtl(oldBind.ServiceID)
-					ctl.mu.Lock()
-					pending := ctl.bindInflight[makeLockTableBindKey(oldBind)].done
-					ctl.mu.Unlock()
 					select {
 					case bind := <-newBind:
 						t.Fatalf("rebound before admitted commit finished: %+v", bind)
 					default:
 					}
 
-					a.FinishCommit(tc.oldService, []byte("txn"), []pb.LockTable{commitBind})
-					select {
-					case <-pending:
-						t.Fatal("rebind wait ended while a commit attempt was still active")
-					default:
-					}
+					a.FinishCommit(tc.oldService, []byte("txn"), bindings)
+					require.NotNil(t, a.waitForBindCommit(oldBind))
 					select {
 					case bind := <-newBind:
 						t.Fatalf("rebound before all admitted commits finished: %+v", bind)
 					default:
 					}
-					a.FinishCommit(tc.oldService, []byte("txn"), []pb.LockTable{commitBind})
+					a.FinishCommit(tc.oldService, []byte("txn"), bindings)
 					select {
 					case bind := <-newBind:
 						require.True(t, bind.Valid)
@@ -592,11 +580,45 @@ func TestRebindWaitsForAdmittedCommit(t *testing.T) {
 	}
 }
 
+func TestRebindOverlappingCommitRequests(t *testing.T) {
+	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
+		first := a.Get("owner", 1, 4, 4, pb.Sharding_None)
+		other := a.Get("owner", 2, 4, 4, pb.Sharding_None)
+		attempts := [][]pb.LockTable{{first}, {first}, {other}}
+		ids := [][]byte{[]byte("txn"), []byte("txn"), []byte("txn")}
+		for i, binds := range attempts {
+			invalid, err := a.Valid("source", ids[i], binds)
+			require.NoError(t, err)
+			require.Empty(t, invalid)
+		}
+		a.disableTableBinds(a.getServiceBinds("owner"))
+		// Finish the middle request first. The transport can reuse its storage
+		// immediately, even though another request has identical contents.
+		finish := func(i int) {
+			a.FinishCommit("source", ids[i], attempts[i])
+			clear(attempts[i])
+			clear(ids[i])
+		}
+		finish(1)
+		require.NotNil(t, a.waitForBindCommit(first))
+		pending := a.waitForBindCommit(other)
+		require.NotNil(t, pending)
+		finish(0)
+		require.Nil(t, a.waitForBindCommit(first))
+		require.Equal(t, "new", a.Get("new", 1, 4, 4, pb.Sharding_None).ServiceID)
+		require.Equal(t, pending, a.waitForBindCommit(other))
+		finish(2)
+		require.Nil(t, a.waitForBindCommit(other))
+		require.Equal(t, "new", a.Get("new", 2, 4, 4, pb.Sharding_None).ServiceID)
+	})
+}
+
 func TestDeferredRebindCancellationAndCapacity(t *testing.T) {
 	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
 		a.rebindSlots = make(chan struct{}, 1)
 		old := a.Get("owner", 0, 4, 0, pb.Sharding_None)
-		invalid, err := a.Valid("owner", []byte("txn"), []pb.LockTable{old})
+		bindings := []pb.LockTable{old}
+		invalid, err := a.Valid("owner", []byte("txn"), bindings)
 		require.NoError(t, err)
 		require.Empty(t, invalid)
 		a.disableTableBindsWithoutDelete(a.getServiceBinds("owner"))
@@ -623,7 +645,7 @@ func TestDeferredRebindCancellationAndCapacity(t *testing.T) {
 		a.handleGetBind(context.Background(), func() { close(returned) }, req, retry, &testClientSession{ctx: context.Background()})
 		require.Len(t, a.rebindSlots, 1)
 		a.disableTableBinds(a.getServiceBinds("s2"))
-		a.FinishCommit("owner", []byte("txn"), []pb.LockTable{old})
+		a.FinishCommit("owner", []byte("txn"), bindings)
 		select {
 		case <-returned:
 			require.True(t, moerr.IsMoErrCode(retry.UnwrapError(), moerr.ErrLockTableBindChanged))
@@ -637,7 +659,7 @@ func TestDeferredRebindCancellationAndCapacity(t *testing.T) {
 
 func TestPendingRebindsLeaveAllocatorRPCsAvailable(t *testing.T) {
 	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
-		// Use distinct tables so each RPC has its own observable wait point.
+		// Block one request per worker on distinct tables in the same commit.
 		binds := make([]pb.LockTable, defaultHandleWorkers)
 		for i := range binds {
 			binds[i] = a.Get("owner", 0, uint64(i+1), 0, pb.Sharding_None)
@@ -662,16 +684,8 @@ func TestPendingRebindsLeaveAllocatorRPCsAvailable(t *testing.T) {
 				results <- err
 			}()
 		}
-		ctl := a.getCtl("source")
 		require.Eventually(t, func() bool {
-			ctl.mu.Lock()
-			defer ctl.mu.Unlock()
-			for _, old := range binds {
-				if ctl.bindInflight[makeLockTableBindKey(old)].done == nil {
-					return false
-				}
-			}
-			return true
+			return len(a.rebindSlots) == len(binds)
 		}, 3*time.Second, time.Millisecond)
 
 		probe, stop := context.WithTimeout(ctx, 2*time.Second)
@@ -716,20 +730,21 @@ func TestCannotCommitWaitsForAllCommitAttempts(t *testing.T) {
 		func(a *lockTableAllocator) {
 			txnID := []byte("txn1")
 			bind := a.Get("s1", 0, 4, 0, pb.Sharding_None)
+			bindings := []pb.LockTable{bind}
 			for i := 0; i < 2; i++ {
-				invalid, err := a.Valid("s1", txnID, []pb.LockTable{bind})
+				invalid, err := a.Valid("s1", txnID, bindings)
 				require.NoError(t, err)
 				require.Empty(t, invalid)
 			}
 
 			orphan := []pb.OrphanTxn{{Service: "s1", Txn: [][]byte{txnID}}}
 			require.Equal(t, [][]byte{txnID}, a.AddCannotCommit(orphan))
-			a.FinishCommit("s1", txnID, []pb.LockTable{bind})
+			a.FinishCommit("s1", txnID, bindings)
 			require.Equal(t, [][]byte{txnID}, a.AddCannotCommit(orphan))
-			a.FinishCommit("s1", txnID, []pb.LockTable{bind})
+			a.FinishCommit("s1", txnID, bindings)
 			require.Empty(t, a.AddCannotCommit(orphan))
 
-			_, err := a.Valid("s1", txnID, []pb.LockTable{bind})
+			_, err := a.Valid("s1", txnID, bindings)
 			require.Error(t, err)
 		})
 }
@@ -748,9 +763,9 @@ func TestCleanCommitStateKeepsInflightCommit(t *testing.T) {
 			a.cleanCtlLocked("s1", nil, false, a.getCtl("s1").currentGeneration())
 			a.ctlMu.Unlock()
 
-			state, ok := a.getCtl("s1").getCommitState(string(txnID))
+			state, ok := a.getCtl("s1").getCtlState(string(txnID))
 			require.True(t, ok)
-			require.Equal(t, refs.LockedCount(1), state.inflight)
+			require.Equal(t, committingState, state)
 			require.Equal(t, [][]byte{txnID}, a.AddCannotCommit([]pb.OrphanTxn{{
 				Service: "s1",
 				Txn:     [][]byte{txnID},
@@ -769,14 +784,14 @@ func TestCleanCommitStatePreservesCannotCommitWhenServiceStateUnknown(t *testing
 			a.ctlMu.Lock()
 			a.cleanCtlLocked("s1", nil, true, c.currentGeneration())
 			a.ctlMu.Unlock()
-			state, ok := c.getCommitState("txn1")
+			state, ok := c.getCtlState("txn1")
 			require.True(t, ok)
-			require.Equal(t, cannotCommitState, state.state)
+			require.Equal(t, cannotCommitState, state)
 
 			a.ctlMu.Lock()
 			a.cleanCtlLocked("s1", nil, false, c.currentGeneration())
 			a.ctlMu.Unlock()
-			_, ok = c.getCommitState("txn1")
+			_, ok = c.getCtlState("txn1")
 			require.False(t, ok)
 		})
 }
@@ -795,9 +810,9 @@ func TestCleanerPreservesCannotCommitOnActiveTxnQueryError(t *testing.T) {
 			require.Eventually(t, func() bool {
 				return a.HasInvalidService("s1")
 			}, time.Second*3, time.Millisecond*10)
-			state, exists := c.getCommitState("cannot")
+			state, exists := c.getCtlState("cannot")
 			require.True(t, exists)
-			require.Equal(t, cannotCommitState, state.state)
+			require.Equal(t, cannotCommitState, state)
 			require.Equal(t, [][]byte{[]byte("inflight")}, a.AddCannotCommit([]pb.OrphanTxn{{
 				Service: "s1",
 				Txn:     [][]byte{[]byte("inflight")},
@@ -813,6 +828,19 @@ func TestCleanerPreservesCannotCommitOnActiveTxnQueryError(t *testing.T) {
 		})
 }
 
+func TestCannotCommitOutlivesRequestBuffers(t *testing.T) {
+	a := &lockTableAllocator{}
+	id := []byte("txn")
+	require.Empty(t, a.AddCannotCommit([]pb.OrphanTxn{{Service: "source", Txn: [][]byte{id}}}))
+	clear(id)
+	for range 2 {
+		retry := []byte("txn")
+		_, err := a.Valid("source", retry, nil)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCannotCommitOrphan))
+		clear(retry)
+	}
+}
+
 func TestCannotCommitGenerationRefresh(t *testing.T) {
 	c := &commitCtl{}
 	require.Equal(t, cannotCommitState, c.tryCannotCommit("refreshed"))
@@ -823,9 +851,9 @@ func TestCannotCommitGenerationRefresh(t *testing.T) {
 	require.Equal(t, cannotCommitState, c.beginCommit("rejected"))
 	c.clean(nil, false, watermark, getLogger(""))
 
-	_, ok := c.getCommitState("refreshed")
+	_, ok := c.getCtlState("refreshed")
 	require.True(t, ok)
-	_, ok = c.getCommitState("rejected")
+	_, ok = c.getCtlState("rejected")
 	require.True(t, ok)
 }
 
@@ -835,7 +863,7 @@ func TestCommitCtlGenerationOverflowFailsClosed(t *testing.T) {
 	require.Equal(t, uint64(math.MaxUint64), c.currentGeneration())
 
 	c.clean(nil, false, math.MaxUint64, getLogger(""))
-	_, ok := c.getCommitState("txn1")
+	_, ok := c.getCtlState("txn1")
 	require.True(t, ok)
 	require.Equal(t, uint64(math.MaxUint64), c.currentGeneration())
 }
@@ -1024,60 +1052,40 @@ func TestTryRebindLocked(t *testing.T) {
 // BenchmarkValidCommitLifecycle measures successful admission and its required
 // finish, keeping in-flight state bounded during the benchmark.
 func BenchmarkValidCommitLifecycle(b *testing.B) {
-	runValidCommitLifecycleBenchmark(b, "1-table", 1)
-	runValidCommitLifecycleBenchmark(b, "10-table", 10)
-	runValidCommitLifecycleBenchmark(b, "100-table", 100)
-	runValidCommitLifecycleBenchmark(b, "1000-table", 1000)
-	runValidCommitLifecycleBenchmark(b, "10000-table", 10000)
-	runValidCommitLifecycleBenchmark(b, "100000-table", 100000)
-}
-
-func runValidCommitLifecycleBenchmark(b *testing.B, name string, tables int) {
-	b.Run(name, func(b *testing.B) {
-		runtime.SetupServiceBasedRuntime(
-			"",
-			runtime.NewRuntime(
-				metadata.ServiceType_CN,
-				"",
-				logutil.GetPanicLoggerWithLevel(zap.InfoLevel),
-				runtime.WithClock(clock.NewHLCClock(func() int64 {
-					return time.Now().UTC().UnixNano()
-				}, 0))),
-		)
-		testSocketDir, err := createTestSocketDir()
-		require.NoError(b, err)
-		defer func() {
-			require.NoError(b, removeTestSocketDir(testSocketDir))
-		}()
-		testSockets := testSocketAddress(testSocketDir, "allocator.sock")
-		var a LockTableAllocator
-		defer func() {
-			if a != nil {
-				assert.NoError(b, a.Close())
+	for _, tc := range []struct{ tables, width int }{
+		{1, 1}, {10, 1}, {100, 1}, {1000, 1}, {10000, 1}, {100000, 1},
+		{8, 8}, {64, 64}, {512, 512},
+	} {
+		b.Run(fmt.Sprintf("tables-%d/binds-%d", tc.tables, tc.width), func(b *testing.B) {
+			a := &lockTableAllocator{}
+			tables := make(map[uint64]pb.LockTable, tc.tables)
+			a.mu.lockTables = map[uint32]map[uint64]pb.LockTable{1: tables}
+			binds := make([]pb.LockTable, tc.tables)
+			for i := range binds {
+				bind := pb.LockTable{Group: 1, Table: uint64(i + 1), ServiceID: "owner", Version: 1, Valid: true}
+				binds[i] = bind
+				tables[bind.Table] = bind
 			}
-		}()
-		NewLockTableAllocator("", testSockets, time.Hour, morpc.Config{}, func(owner LockTableAllocator) { a = owner })
-		var binds []pb.LockTable
-		for i := 0; i < tables; i++ {
-			binds = append(binds, a.Get(fmt.Sprintf("s-%d", i), 0, uint64(i), 0, pb.Sharding_None))
-		}
-		b.ReportAllocs()
-		b.ResetTimer()
-
-		b.RunParallel(func(p *testing.PB) {
-			values := []pb.LockTable{{}}
-			rand := rand.New(rand.NewSource(uint64(time.Now().UnixNano())))
-			for p.Next() {
-				v := rand.Intn(tables)
-				values[0] = binds[v]
-				invalid, err := a.Valid("", []byte{}, values)
-				if err != nil || len(invalid) > 0 {
-					b.Fatalf("validating benchmark bind failed: invalid=%v err=%v", invalid, err)
+			var next atomic.Uint64
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(p *testing.PB) {
+				txnID := []byte(fmt.Sprint(next.Add(1)))
+				for p.Next() {
+					start := 0
+					if tc.tables > tc.width {
+						start = rand.IntN(tc.tables)
+					}
+					request := binds[start : start+tc.width]
+					invalid, err := a.Valid("source", txnID, request)
+					if err != nil || len(invalid) > 0 {
+						b.Fatalf("invalid=%v err=%v", invalid, err)
+					}
+					a.FinishCommit("source", txnID, request)
 				}
-				a.FinishCommit("", []byte{}, values)
-			}
+			})
 		})
-	})
+	}
 }
 
 func runLockTableAllocatorTest(

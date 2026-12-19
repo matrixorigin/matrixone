@@ -19,6 +19,7 @@ import (
 	"errors"
 	"math"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,7 +27,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
-	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
@@ -102,27 +102,6 @@ type lockTableAllocator struct {
 		removeDisconnectDuration time.Duration
 		// Installed before serving requests; nil outside deterministic tests.
 		afterGetBindAdmission func()
-	}
-}
-
-type lockTableBindKey struct {
-	group     uint32
-	table     uint64
-	serviceID string
-	version   uint64
-}
-
-type commitBindState struct {
-	inflight uint64
-	done     chan struct{}
-}
-
-func makeLockTableBindKey(bind pb.LockTable) lockTableBindKey {
-	// AllocatorID is optional in LockTable.Changed, so it is not part of the
-	// admission identity used to pair Valid with a later rebind.
-	return lockTableBindKey{
-		group: bind.Group, table: bind.Table, serviceID: bind.ServiceID,
-		version: bind.Version,
 	}
 }
 
@@ -906,10 +885,9 @@ func (l *lockTableAllocator) registerBind(binds *serviceBinds, req pb.GetBindReq
 // The committing CN may differ from the owner. Valid holds l.mu through
 // registration, so no admission can slip between this scan and publication.
 func (l *lockTableAllocator) waitForBindCommit(bind pb.LockTable) <-chan struct{} {
-	key := makeLockTableBindKey(bind)
 	var pending <-chan struct{}
 	l.ctl.Range(func(_, value any) bool {
-		pending = value.(*commitCtl).waitForBind(key)
+		pending = value.(*commitCtl).waitForBind(bind)
 		return pending == nil
 	})
 	return pending
@@ -1982,14 +1960,18 @@ type commitCtl struct {
 	generation       uint64
 	recoveryEpoch    uint64
 	persistentFences []persistentCommitFence
-	states           map[string]commitState
-	bindInflight     map[lockTableBindKey]commitBindState
+	// Disjoint under mu. Rebinding only visits live requests. Cleanup only
+	// visits cannot-commit tombstones, ordered by their observation generation.
+	committing map[string]commitAttempt
+	rejected   map[string]uint64
 }
 
-type commitState struct {
-	state      ctlState
-	inflight   refs.LockedCount
-	generation uint64
+// The first attempt lives inline. Only overlapping requests for the same
+// transaction need another entry. Each request owns its binds until FinishCommit.
+type commitAttempt struct {
+	binds []pb.LockTable
+	done  chan struct{}
+	next  *commitAttempt
 }
 
 type commitFence struct {
@@ -2015,31 +1997,25 @@ func (c *commitCtl) beginCommitWithBinds(
 ) ctlState {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.ensureStatesLocked()
 
 	if c.hasPersistentFenceLocked(time.Now().UnixNano(), commitMeta.Sequence) {
 		return cannotCommitState
 	}
 
-	state, ok := c.states[txnID]
-	if ok && state.state == cannotCommitState {
-		state.generation = c.nextGenerationLocked()
-		c.states[txnID] = state
+	if _, rejected := c.rejected[txnID]; rejected {
+		c.rejectLocked(txnID)
 		return cannotCommitState
 	}
-	state.state = committingState
-	state.inflight.Retain()
-	state.generation = c.nextGenerationLocked()
-	c.states[txnID] = state
-	if len(binds) > 0 && c.bindInflight == nil {
-		c.bindInflight = make(map[lockTableBindKey]commitBindState)
+	if c.committing == nil {
+		c.committing = make(map[string]commitAttempt)
 	}
-	for _, bind := range binds {
-		key := makeLockTableBindKey(bind)
-		ref := c.bindInflight[key]
-		ref.inflight++
-		c.bindInflight[key] = ref
+	attempt, ok := c.committing[txnID]
+	if ok {
+		attempt.next = &commitAttempt{binds: binds, next: attempt.next}
+	} else {
+		attempt.binds = binds
 	}
+	c.committing[txnID] = attempt
 	return committingState
 }
 
@@ -2047,47 +2023,58 @@ func (c *commitCtl) finishCommit(txnID string, binds []pb.LockTable) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	state, ok := c.states[txnID]
-	if !ok || state.state != committingState || state.inflight == 0 {
+	head, ok := c.committing[txnID]
+	if !ok {
 		return false
 	}
-	for _, bind := range binds {
-		key := makeLockTableBindKey(bind)
-		ref, ok := c.bindInflight[key]
-		if !ok || ref.inflight == 0 {
-			continue
-		}
-		ref.inflight--
-		if ref.inflight == 0 {
-			if ref.done != nil {
-				close(ref.done)
-			}
-			delete(c.bindInflight, key)
-		} else {
-			c.bindInflight[key] = ref
+	// A retry may finish out of order. Remove exactly its borrowed slice,
+	// even if another request supplied identical bindings.
+	var prev *commitAttempt
+	attempt := &head
+	for len(attempt.binds) != len(binds) || (len(binds) > 0 && &attempt.binds[0] != &binds[0]) {
+		prev, attempt = attempt, attempt.next
+		if attempt == nil {
+			return false
 		}
 	}
-	if state.inflight.Release() {
-		delete(c.states, txnID)
+	if attempt.done != nil {
+		close(attempt.done)
+	}
+	if head.next == nil {
+		delete(c.committing, txnID)
 		return true
 	}
-	state.generation = c.nextGenerationLocked()
-	c.states[txnID] = state
+	if prev == nil {
+		head = *attempt.next
+	} else {
+		prev.next = attempt.next
+	}
+	// The finishing request can recycle its txn ID before the last retry ends.
+	c.committing[strings.Clone(txnID)] = head
 	return true
 }
 
-func (c *commitCtl) waitForBind(key lockTableBindKey) <-chan struct{} {
+// Only replacement needs a reverse lookup. Compare against the actual
+// admitted bindings, including Changed's optional allocator ID semantics.
+func (c *commitCtl) waitForBind(old pb.LockTable) <-chan struct{} {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	ref, ok := c.bindInflight[key]
-	if !ok || ref.inflight == 0 {
-		return nil
+	for id, head := range c.committing {
+		for attempt := &head; attempt != nil; attempt = attempt.next {
+			for i := range attempt.binds {
+				b := &attempt.binds[i]
+				if b.Table != old.Table || b.Group != old.Group || old.Changed(*b) {
+					continue
+				}
+				if attempt.done == nil {
+					attempt.done = make(chan struct{})
+					c.committing[id] = head
+				}
+				return attempt.done
+			}
+		}
 	}
-	if ref.done == nil {
-		ref.done = make(chan struct{})
-		c.bindInflight[key] = ref
-	}
-	return ref.done
+	return nil
 }
 
 func (c *commitCtl) tryCannotCommit(txnID string, fences ...commitFence) ctlState {
@@ -2097,45 +2084,37 @@ func (c *commitCtl) tryCannotCommit(txnID string, fences ...commitFence) ctlStat
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.ensureStatesLocked()
 
-	state, ok := c.states[txnID]
-	if ok && state.state == committingState && state.inflight > 0 {
+	if _, ok := c.committing[txnID]; ok {
 		return committingState
 	}
 	if fence.persist {
 		c.addPersistentFenceLocked(time.Now().UnixNano(), fence)
 		return cannotCommitState
 	}
-	if ok && state.state == cannotCommitState {
-		state.generation = c.nextGenerationLocked()
-		c.states[txnID] = state
-		return cannotCommitState
-	}
-	state.state = cannotCommitState
-	state.inflight = 0
-	state.generation = c.nextGenerationLocked()
-	c.states[txnID] = state
+	c.rejectLocked(txnID)
 	return cannotCommitState
 }
 
-func (c *commitCtl) getCtlState(
-	txnID string,
-) (ctlState, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	state, ok := c.states[txnID]
-	if ok {
-		return state.state, true
+// The ID aliases RPC storage. A map assignment can replace the stored key
+// even on refresh, and a tombstone must outlive both kinds of request.
+func (c *commitCtl) rejectLocked(txnID string) {
+	if c.rejected == nil {
+		c.rejected = make(map[string]uint64)
 	}
-	return ctlState(0), false
+	c.rejected[strings.Clone(txnID)] = c.nextGenerationLocked()
 }
 
-func (c *commitCtl) getCommitState(txnID string) (commitState, bool) {
+func (c *commitCtl) getCtlState(txnID string) (ctlState, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	state, ok := c.states[txnID]
-	return state, ok
+	if _, ok := c.committing[txnID]; ok {
+		return committingState, true
+	}
+	if _, ok := c.rejected[txnID]; ok {
+		return cannotCommitState, true
+	}
+	return 0, false
 }
 
 func (c *commitCtl) clean(
@@ -2148,21 +2127,19 @@ func (c *commitCtl) clean(
 	defer c.mu.Unlock()
 	now := time.Now().UnixNano()
 	c.removeExpiredPersistentFencesLocked(now)
-	for txnID, state := range c.states {
-		// A newer state was created or refreshed while GetActiveTxn was in
-		// flight, so the response cannot be used to remove it.
-		if state.generation == math.MaxUint64 || state.generation > maxGeneration {
+	if preserveCannotCommit {
+		return
+	}
+	for txnID, generation := range c.rejected {
+		// A newer tombstone was created or refreshed while GetActiveTxn was in flight.
+		if generation == math.MaxUint64 || generation > maxGeneration {
 			continue
 		}
-		_, active := activeTxns[txnID]
-		if active || state.inflight > 0 ||
-			(preserveCannotCommit && state.state == cannotCommitState) {
+		if _, active := activeTxns[txnID]; active {
 			continue
 		}
-		if state.state == cannotCommitState {
-			logCleanCannotCommitTxn(logger, txnID, int(state.state))
-		}
-		delete(c.states, txnID)
+		logCleanCannotCommitTxn(logger, txnID, int(cannotCommitState))
+		delete(c.rejected, txnID)
 	}
 }
 
@@ -2170,13 +2147,13 @@ func (c *commitCtl) empty() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.removeExpiredPersistentFencesLocked(time.Now().UnixNano())
-	return len(c.states) == 0 && len(c.bindInflight) == 0 && len(c.persistentFences) == 0
+	return len(c.committing)+len(c.rejected) == 0 && len(c.persistentFences) == 0
 }
 
 func (c *commitCtl) size() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.states)
+	return len(c.committing) + len(c.rejected)
 }
 
 func (c *commitCtl) hasPersistentFenceLocked(now int64, commitSequence uint64) bool {
@@ -2271,12 +2248,6 @@ func (c *commitCtl) removeExpiredPersistentFencesLocked(now int64) {
 		}
 	}
 	c.persistentFences = values
-}
-
-func (c *commitCtl) ensureStatesLocked() {
-	if c.states == nil {
-		c.states = make(map[string]commitState)
-	}
 }
 
 func (c *commitCtl) nextGenerationLocked() uint64 {
