@@ -606,6 +606,24 @@ func (mp *MysqlProtocolImpl) ResetStatistics() {
 	mp.resetStats()
 }
 
+func resolveSessionPacketSize(ctx context.Context, ses *Session) (int, error) {
+	value, err := ses.GetSessionSysVar("max_allowed_packet")
+	if err != nil {
+		return 0, err
+	}
+	size, ok := value.(int64)
+	if !ok {
+		return 0, moerr.NewInternalErrorf(ctx, "invalid max_allowed_packet value %T", value)
+	}
+	return int(size), nil
+}
+
+func (mp *MysqlProtocolImpl) applySessionPacketSize(size int) {
+	if mp.tcpConn != nil {
+		mp.tcpConn.allowedPacketSize = size
+	}
+}
+
 // Reset implements the MysqlWriter interface.
 func (mp *MysqlProtocolImpl) Reset(ses *Session) {
 	mp.ResetStatistics()
@@ -1679,11 +1697,11 @@ func (mp *MysqlProtocolImpl) Authenticate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	allowedPacketSize, err := ses.GetSessionSysVar("max_allowed_packet")
+	packetSize, err := resolveSessionPacketSize(ctx, ses)
 	if err != nil {
 		return err
 	}
-	mp.tcpConn.allowedPacketSize = int(allowedPacketSize.(int64))
+	mp.applySessionPacketSize(packetSize)
 	return nil
 }
 

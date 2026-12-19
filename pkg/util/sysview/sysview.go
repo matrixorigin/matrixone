@@ -54,6 +54,7 @@ var (
 		InformationSchemaPartitionsDDL,
 		InformationSchemaViewsDDL,
 		InformationSchemaStatisticsPrefixSubPartDDL,
+		InformationSchemaCheckConstraintsDDL,
 		InformationSchemaReferentialConstraintsDDL,
 		InformationSchemaEnginesDDL,
 		InformationSchemaRoutinesDDL,
