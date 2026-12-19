@@ -2544,12 +2544,31 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 }
 
 func (c *Compile) firstStepToCompile(qry *plan.Query) int {
-	if qry == nil || len(qry.Steps) == 0 {
+	if qry == nil || len(qry.Steps) <= 1 {
 		return 0
 	}
 	finalStep := qry.Steps[qry.MainOutputStep()]
-	if finalStep >= 0 && int(finalStep) < len(qry.Nodes) && c.canUseLiteralLimitZeroFastPath(qry.Nodes[finalStep]) {
+	if finalStep < 0 || int(finalStep) >= len(qry.Nodes) {
+		return 0
+	}
+	root := qry.Nodes[finalStep]
+	if c.canUseLiteralLimitZeroFastPath(root) {
 		return len(qry.Steps) - 1
+	}
+
+	// ORDER BY puts the explicit result limit on the sort below the output
+	// projection. The same shortcut stops at that sort, so there is no
+	// consumer for earlier producer steps.
+	if !statementHasExplicitTopLevelLimit(c.stmt) ||
+		root.GetNodeType() != plan.Node_PROJECT || root.Limit != nil || root.Offset != nil || len(root.Children) != 1 {
+		return 0
+	}
+	childID := root.Children[0]
+	if childID >= 0 && int(childID) < len(qry.Nodes) {
+		child := qry.Nodes[childID]
+		if child.GetNodeType() == plan.Node_SORT && c.canUseLiteralLimitZeroFastPath(child) {
+			return len(qry.Steps) - 1
+		}
 	}
 	return 0
 }

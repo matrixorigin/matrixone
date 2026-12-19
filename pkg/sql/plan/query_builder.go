@@ -4737,6 +4737,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		if builder.pushDownOuterCounts(rootID) {
 			ReCalcNodeStats(rootID, builder, true, false, true)
 		}
+		rootID = builder.pushDownJoinCounts(rootID)
 		rootID = builder.aggPushDown(rootID)
 		ReCalcNodeStats(rootID, builder, true, false, true)
 		rootID = builder.determineJoinOrder(rootID)
