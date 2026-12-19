@@ -497,6 +497,9 @@ func logMetadataProvenance(metatbl string, count int, rows, buildTS int64) {
 	logutil.Infof("%s: loaded %d generation(s), rows=%d, build_ts=%d", metatbl, count, rows, buildTS)
 }
 
+// UsesCommitFloor opts live HNSW reads into the local ISCP commit fence.
+func (*HnswSearch[T]) UsesCommitFloor() {}
+
 // GetIndexSize charges usearch's native bookkeeping PLUS the mapped model file.
 //
 // The mmap is reclaimable page cache rather than allocation, so usearch's own figure omits it:
