@@ -7515,6 +7515,25 @@ func TestRowCount(t *testing.T) {
 	}
 }
 
+func TestFoundRows(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	fn, err := GetFunctionByName(proc.Ctx, "found_rows", nil)
+	require.NoError(t, err)
+	require.Equal(t, EncodeOverloadID(FOUND_ROWS, 0), fn.GetEncodedOverloadID())
+	require.Equal(t, types.T_uint64.ToType(), fn.GetReturnType())
+
+	for _, want := range []uint64{0, 1, 3, 100} {
+		func() {
+			proc.SetFoundRows(want)
+			out, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), nil, 1)
+			require.NoError(t, err)
+			defer out.Free(proc.Mp())
+			require.Equal(t, []uint64{want}, vector.MustFixedColWithTypeCheck[uint64](out))
+		}()
+	}
+}
+
 func TestUTCTimestamp(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	fn, err := GetFunctionByName(proc.Ctx, "utc_timestamp", nil)

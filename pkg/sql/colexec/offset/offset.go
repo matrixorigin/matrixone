@@ -69,16 +69,22 @@ func (offset *Offset) Call(proc *process.Process) (vm.CallResult, error) {
 			return vm.CancelResult, err
 		}
 		if input.Batch == nil || input.Batch.Last() {
+			if offset.calcFoundRows && proc.IsSqlCalcFoundRows() && !proc.FoundRowsRecorded() {
+				proc.SetFoundRows(offset.ctr.seen)
+			}
 			return input, nil
 		}
 		if input.Batch.IsEmpty() {
 			continue
 		}
+		length := input.Batch.RowCount()
 		if offset.ctr.seen > offset.ctr.offset {
+			if offset.calcFoundRows {
+				offset.ctr.seen += uint64(length)
+			}
 			return input, nil
 		}
 
-		length := input.Batch.RowCount()
 		if offset.ctr.buf != nil {
 			offset.ctr.buf.CleanOnlyData()
 		}

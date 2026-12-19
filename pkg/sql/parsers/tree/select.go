@@ -408,6 +408,33 @@ var (
 	}
 )
 
+// LeftmostSelectClause follows the outer SELECT and its first set operation arm.
+func LeftmostSelectClause(stmt SelectStatement) *SelectClause {
+	for {
+		switch query := stmt.(type) {
+		case *SelectClause:
+			return query
+		case *Select:
+			if query == nil {
+				return nil
+			}
+			stmt = query.Select
+		case *ParenSelect:
+			if query == nil {
+				return nil
+			}
+			stmt = query.Select
+		case *UnionClause:
+			if query == nil {
+				return nil
+			}
+			stmt = query.Left
+		default:
+			return nil
+		}
+	}
+}
+
 // SelectClause represents a SELECT statement.
 type SelectClause struct {
 	SelectStatement

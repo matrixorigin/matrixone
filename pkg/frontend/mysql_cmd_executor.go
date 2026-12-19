@@ -4635,6 +4635,7 @@ func executeStmtWithResponse(ses *Session,
 	if err != nil {
 		return err
 	}
+	recordLastFoundRows(ses, execCtx)
 
 	return
 }
@@ -5338,6 +5339,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		TimeZone:      ses.GetTimeZone(),
 		StorageEngine: pu.StorageEngine,
 		LastInsertID:  ses.GetLastInsertID(),
+		FoundRows:     ses.GetLastFoundRows(),
 		SqlHelper:     ses.GetSqlHelper(),
 		Buf:           ses.GetBuffer(),
 		LogLevel:      zapcore.InfoLevel, //TODO: need set by session level config

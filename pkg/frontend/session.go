@@ -221,6 +221,8 @@ type Session struct {
 	// consumed by the ROW_COUNT() builtin. MySQL semantics: -1 after a
 	// result-set statement (SELECT/SHOW...), 0 after DDL, affected rows after DML.
 	lastAffectedRows int64
+	// Result-set count for FOUND_ROWS(), independent of DML affected rows.
+	lastFoundRows uint64
 
 	// tStmt is used only to record the StatementInfo
 	// QueryResult please use feSessionImpl.stmtProfile instead.
@@ -1507,6 +1509,18 @@ func (ses *Session) GetLastAffectedRows() int64 {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
 	return ses.lastAffectedRows
+}
+
+func (ses *Session) SetLastFoundRows(num uint64) {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	ses.lastFoundRows = num
+}
+
+func (ses *Session) GetLastFoundRows() uint64 {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	return ses.lastFoundRows
 }
 
 func (ses *Session) SetCmd(cmd CommandType) {

@@ -181,6 +181,68 @@ func TestOffsetResetReleasesCopiedAllocationAccountData(t *testing.T) {
 	require.Zero(t, proc.Mp().CurrNB())
 }
 
+func TestSQLCalcFoundRowsRecordsInputAtEnd(t *testing.T) {
+	for _, terminal := range []string{"nil", "last"} {
+		t.Run(terminal, func(t *testing.T) {
+			proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+			defer proc.Free()
+			proc.BeginFoundRowsStatement(true)
+
+			first := colexec.MakeMockBatchs(proc.Mp())
+			second := colexec.MakeMockBatchs(proc.Mp())
+			batches := []*batch.Batch{first, batch.EmptyBatch, second}
+			if terminal == "last" {
+				last := batch.NewWithSize(0)
+				last.SetLast()
+				batches = append(batches, last)
+			}
+			child := colexec.NewMockOperator().WithBatchs(batches)
+			defer child.Free(proc, false, nil)
+			arg := NewArgument().WithOffset(plan2.MakePlan2Uint64ConstExprWithType(1)).WithFoundRows(true)
+			defer arg.Release()
+			defer arg.Free(proc, false, nil)
+			arg.AppendChild(child)
+			require.NoError(t, arg.Prepare(proc))
+
+			for _, rows := range []int{first.RowCount() - 1, second.RowCount()} {
+				result, err := arg.Call(proc)
+				require.NoError(t, err)
+				require.NotNil(t, result.Batch)
+				require.Equal(t, rows, result.Batch.RowCount())
+				require.False(t, proc.FoundRowsRecorded())
+			}
+			_, err := arg.Call(proc)
+			require.NoError(t, err)
+			require.Equal(t, uint64(first.RowCount()+second.RowCount()), proc.GetFoundRows())
+			require.True(t, proc.FoundRowsRecorded())
+		})
+	}
+}
+
+func TestNestedOffsetDoesNotPublishFoundRows(t *testing.T) {
+	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+	proc.BeginFoundRowsStatement(true)
+
+	input := colexec.MakeMockBatchs(proc.Mp())
+	arg := NewArgument().WithOffset(plan2.MakePlan2Uint64ConstExprWithType(0))
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
+	arg.AppendChild(child)
+	require.NoError(t, arg.Prepare(proc))
+
+	result, err := arg.Call(proc)
+	require.NoError(t, err)
+	require.NotNil(t, result.Batch)
+	result, err = arg.Call(proc)
+	require.NoError(t, err)
+	require.Nil(t, result.Batch)
+	require.False(t, proc.FoundRowsRecorded())
+
+	arg.Free(proc, false, nil)
+	child.Free(proc, false, nil)
+	arg.Release()
+}
+
 func BenchmarkOffset(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		tcs := []offsetTestCase{
