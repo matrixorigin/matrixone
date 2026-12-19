@@ -177,7 +177,9 @@ func TestRoutineRefreshSessionAuthRevalidatesCurrentCatalog(t *testing.T) {
 		}
 		return []ExecResult{newMrsForGlobalSystemVariables([][]interface{}{
 			{ValidnodeChecking, "0"},
-			{"autocommit", autocommit}, {"time_zone", zone},
+			{"autocommit", autocommit},
+			{"time_zone", zone},
+			{"max_allowed_packet", "8192"},
 			{DefaultPasswordLifetime, "0"},
 		})}, nil
 	})
@@ -242,6 +244,7 @@ func TestRoutineRefreshSessionAuthRevalidatesCurrentCatalog(t *testing.T) {
 	require.NotSame(t, oldSession, aliceSession)
 	assertSession(aliceSession, alice, "analyst")
 	require.Equal(t, 1, variableReads)
+	require.Equal(t, int64(8192), protocol.tcpConn.allowedPacketSize.Load())
 	require.Equal(t, int8(0), aliceSession.GetSessionSysVars().Get("autocommit"))
 	require.Equal(t, "+08:00", aliceSession.GetSessionSysVars().Get("time_zone"))
 	require.True(t, aliceSession.GetTxnHandler().InMultiStmtTransactionMode())

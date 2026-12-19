@@ -15,8 +15,6 @@
 package util
 
 import (
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-
 	"errors"
 	"math"
 	"strconv"

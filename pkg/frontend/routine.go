@@ -1005,11 +1005,8 @@ func (rt *Routine) refreshSessionAuthWithContext(
 			metric.ConnectionCounter(newTenant.GetTenant(), newTenant.GetTenantID()).Inc()
 		}
 	}
-	if protocol.tcpConn != nil {
-		protocol.tcpConn.allowedPacketSize.Store(maxPacketSize)
-	}
 	candidate.applyAuthenticatedRestrictedStatus()
-	protocol.Reset(candidate)
+	protocol.resetWithPacketLimit(candidate, maxPacketSize)
 	rt.setSession(candidate)
 	candidate.getRoutineManager().sessionManager.AddSession(candidate)
 	rt.allowProxyCheckout()

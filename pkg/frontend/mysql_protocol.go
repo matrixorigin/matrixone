@@ -617,13 +617,20 @@ func (mp *MysqlProtocolImpl) ResetStatistics() {
 
 // Reset implements the MysqlWriter interface.
 func (mp *MysqlProtocolImpl) Reset(ses *Session) {
-	mp.ResetStatistics()
-	mp.SetSession(ses)
-	// A cached connection must use the packet limit visible to its new session.
+	var limit int64
 	if ses != nil {
-		limit, _ := ses.GetSessionSysVar("max_allowed_packet")
-		mp.tcpConn.allowedPacketSize.Store(limit.(int64))
+		value, _ := ses.GetSessionSysVar("max_allowed_packet")
+		limit, _ = value.(int64)
 	}
+	mp.resetWithPacketLimit(ses, limit)
+}
+
+func (mp *MysqlProtocolImpl) resetWithPacketLimit(ses *Session, limit int64) {
+	mp.ResetStatistics()
+	if mp.tcpConn != nil && limit > 0 {
+		mp.tcpConn.allowedPacketSize.Store(limit)
+	}
+	mp.SetSession(ses)
 }
 
 type mysqlProtocolSessionState struct {
