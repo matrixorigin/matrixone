@@ -337,7 +337,7 @@ func (l *remoteLockTable) lock(
 			if first {
 				s := opts.firstRemoteBind
 				if sameTxn && !txn.bindChanged {
-					s.releaseRedirectedBind(txn, l.bind, successor)
+					err = s.settleRedirectedBindLocked(txn, l.bind, successor)
 				}
 				s.bindChangeMu.RUnlock()
 			}
@@ -520,8 +520,9 @@ func (l *remoteLockTable) lock(
 	// cleanup; remote unlock releases the owner's complete table ownership by
 	// transaction ID. Unconfirmed rows are excluded from wait-for traversal, so
 	// an ambiguous failed Lock cannot invent holder edges.
-	// ErrNotSupported is an application response proving that the owner published
-	// no ownership.
+	// Preserve the application's cleanup convention for ErrNotSupported.
+	// Only the capability-specific rejection above permits a fallback. A generic
+	// error cannot undo a fence set while a submitted request was in flight.
 	if !unsent && !moerr.IsMoErrCode(err, moerr.ErrNotSupported) {
 		txn.markRemoteUnlockRequiredLocked(l.bind.Group, l.bind.Table)
 		if trackingErr := txn.ensureRemoteLockTableTracked(

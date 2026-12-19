@@ -1691,12 +1691,12 @@ func (s *service) prepareWriterFairFallbackLocked(txn *activeTxn, bind pb.LockTa
 // A NewBind response rejects the request before admission. Only retire a
 // freshly published intent while it is still exclusive to that request.
 // The caller holds bindChangeMu for reading and txn's mutex.
-func (s *service) releaseRedirectedBind(txn *activeTxn, bind, successor pb.LockTable) {
-	next, pinned := txn.bindReplacements[makeRemoteBindKey(bind)]
-	if !pinned || !successor.Valid || next != makeRemoteBindKey(successor) ||
-		!s.tryRetireBindIntentLocked(txn, bind) {
+func (s *service) settleRedirectedBindLocked(txn *activeTxn, bind, successor pb.LockTable) error {
+	if !successor.Valid || txn.bindReplacements[makeRemoteBindKey(bind)] != makeRemoteBindKey(successor) {
 		txn.markBindChangedLocked(s.logger)
+		return ErrLockTableBindChanged
 	}
+	return s.settleUnacquiredBindLocked(txn, bind, nil)
 }
 
 func (s *service) acquireRemoteBindRef(bind pb.LockTable) bool {

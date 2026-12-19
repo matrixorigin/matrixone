@@ -3931,17 +3931,18 @@ func testRejectedBindIntent(t *testing.T, writerFair bool) {
 			require.False(t, txn.fenceByBindChangedLocked(successor, s.logger))
 
 			settle := func() {
+				var err error
 				if writerFair {
-					err := s.prepareWriterFairFallbackLocked(txn, bind)
-					if scenario == "other table" {
-						require.Same(t, ErrLockRouteRefreshed, err)
-					} else {
-						require.Same(t, ErrLockTableBindChanged, err)
-						require.True(t, txn.bindChanged)
-					}
-					return
+					err = s.prepareWriterFairFallbackLocked(txn, bind)
+				} else {
+					err = s.settleRedirectedBindLocked(txn, bind, successor)
 				}
-				s.releaseRedirectedBind(txn, bind, successor)
+				if scenario == "other table" {
+					require.Same(t, ErrLockRouteRefreshed, err)
+				} else {
+					require.Same(t, ErrLockTableBindChanged, err)
+					require.True(t, txn.bindChanged)
+				}
 			}
 			h := txn.lockHolders[bind.Group]
 			switch scenario {
@@ -4030,6 +4031,16 @@ func (c *delayedRestartClient) Send(ctx context.Context, req *pb.Request) (*pb.R
 	return resp, nil
 }
 
+// A retry hint and a terminal fence have the same wire error code.
+func requireFirstLockOutcome(t *testing.T, err error, fenced bool) {
+	t.Helper()
+	if fenced {
+		require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err), "%v", err)
+	} else {
+		require.Same(t, ErrLockRouteRefreshed, err)
+	}
+}
+
 func TestConcurrentFirstLocksAfterOwnerRestart(t *testing.T) {
 	for _, outcome := range []string{"redirect", "keeper", "lost", "grant", "prior grant", "prior intent", "different owner"} {
 		t.Run(outcome, func(t *testing.T) {
@@ -4094,7 +4105,7 @@ func TestConcurrentFirstLocksAfterOwnerRestart(t *testing.T) {
 					current := origin.tableGroups.get(old.Group, old.Table)
 					heartbeats := origin.collectRemoteLockBinds(nil)
 					close(client.resume)
-					require.ErrorIs(t, <-done, ErrLockTableBindChanged)
+					require.Same(t, ErrLockRouteRefreshed, <-done)
 					require.NotNil(t, current)
 					require.Equal(t, owner.serviceID, current.getBind().ServiceID)
 					require.Empty(t, heartbeats, "stop heartbeating the old generation before the reply")
@@ -4108,10 +4119,8 @@ func TestConcurrentFirstLocksAfterOwnerRestart(t *testing.T) {
 				fast := lock("fast")
 				close(client.resume)
 				slowErr := <-done
-				require.ErrorIs(t, slowErr, ErrLockTableBindChanged)
-				require.Equal(t, prior || outcome == "lost" || outcome == "grant", moerr.IsLockTableBindChangedForFencedTxn(slowErr))
-				require.ErrorIs(t, fast, ErrLockTableBindChanged)
-				require.Equal(t, outcome == "prior grant", moerr.IsLockTableBindChangedForFencedTxn(fast))
+				requireFirstLockOutcome(t, slowErr, prior || outcome == "lost" || outcome == "grant")
+				requireFirstLockOutcome(t, fast, outcome == "prior grant")
 				if prior {
 					if outcome == "prior grant" {
 						require.ErrorIs(t, lock("fast"), ErrLockTableBindChanged)
@@ -4207,6 +4216,7 @@ func TestRestartRedirectWithPriorOwnerDependency(t *testing.T) {
 						_, err := origin.Lock(ctx, 1, [][]byte{txnID}, txnID, opts)
 						return err
 					}
+					retryable := prior == "healthy" || prior == "current"
 					expectedOwner := owner.serviceID
 					if delayed {
 						done := make(chan error, 1)
@@ -4232,14 +4242,14 @@ func TestRestartRedirectWithPriorOwnerDependency(t *testing.T) {
 							}
 						}
 						close(client.resume)
-						require.ErrorIs(t, <-done, ErrLockTableBindChanged)
-						require.ErrorIs(t, err, ErrLockTableBindChanged)
+						requireFirstLockOutcome(t, <-done, !retryable)
+						require.Same(t, ErrLockRouteRefreshed, err)
 					} else {
-						require.ErrorIs(t, lock(id), ErrLockTableBindChanged)
+						requireFirstLockOutcome(t, lock(id), !retryable)
 					}
 					require.Equal(t, previous, alloc.GetLatest(group, table))
 					require.Equal(t, expectedOwner, alloc.GetLatest(0, 1).ServiceID)
-					if prior == "healthy" || prior == "current" {
+					if retryable {
 						require.NoError(t, lock(id))
 						return
 					}
@@ -4290,10 +4300,10 @@ func TestRemoteOwnerFenceStopsOriginAndPreservesUnlock(t *testing.T) {
 	})
 }
 
-// Publish the restart after dispatch but before the caller can consume the
-// old owner's capability rejection.
+// Publish the restart after dispatch but before the caller consumes the reply.
 type restartOnLockSend struct {
 	morpc.RPCClient
+	unsent    bool
 	downgrade func()
 	publish   func()
 	methods   []pb.Method
@@ -4301,31 +4311,36 @@ type restartOnLockSend struct {
 
 func (c *restartOnLockSend) Send(ctx context.Context, addr string, msg morpc.Message) (*morpc.Future, error) {
 	method := msg.(*pb.Request).Method
+	if method != pb.Method_Lock && method != pb.Method_LockWriterFair {
+		return c.RPCClient.Send(ctx, addr, msg)
+	}
 	c.methods = append(c.methods, method)
-	if method == pb.Method_Lock {
+	if c.unsent {
 		// Backend creation failed before MORPC accepted the request.
 		c.publish()
 		return nil, syscall.ECONNRESET
 	}
-	if method == pb.Method_LockWriterFair {
-		c.downgrade()
-	}
+	c.downgrade()
 	f, err := c.RPCClient.Send(ctx, addr, msg)
-	if err == nil && method == pb.Method_LockWriterFair {
+	if err == nil {
 		c.publish()
 	}
 	return f, err
 }
 
 func TestWriterFairRejectionDuringOwnerRestart(t *testing.T) {
-	testFirstLockDuringRestart(t, true)
+	testFirstLockDuringRestart(t, pb.Method_LockWriterFair, false)
 }
 
 func TestUnsubmittedLockDuringOwnerRestart(t *testing.T) {
-	testFirstLockDuringRestart(t, false)
+	testFirstLockDuringRestart(t, pb.Method_Lock, true)
 }
 
-func testFirstLockDuringRestart(t *testing.T, writerFair bool) {
+func TestOrdinaryLockDuringOwnerDowngrade(t *testing.T) {
+	testFirstLockDuringRestart(t, pb.Method_Lock, false)
+}
+
+func testFirstLockDuringRestart(t *testing.T, method pb.Method, unsent bool) {
 	t.Helper()
 	runLockServiceTests(t, []string{"origin", "owner"}, func(alloc *lockTableAllocator, services []*service) {
 		s, owner := services[0], services[1]
@@ -4340,6 +4355,7 @@ func testFirstLockDuringRestart(t *testing.T, writerFair bool) {
 		c := remote.client.(*client)
 		transport := &restartOnLockSend{
 			RPCClient: c.client,
+			unsent:    unsent,
 			// Both services use the fixture's runtime. Downgrade only after
 			// the origin has passed its local capability check.
 			downgrade: func() { rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion98) },
@@ -4354,15 +4370,15 @@ func testFirstLockDuringRestart(t *testing.T, writerFair bool) {
 		defer cancel()
 		id := []byte("first-lock-restart")
 		defer func() { assert.NoError(t, s.Unlock(ctx, id, timestamp.Timestamp{})) }()
-		opts := newTestRowSharedOptions()
-		opts.WriterFair = writerFair
-		method := pb.Method_Lock
-		if writerFair {
-			method = pb.Method_LockWriterFair
+		opts := newTestRowExclusiveOptions()
+		if method == pb.Method_LockWriterFair {
+			opts = newTestRowSharedOptions()
+			opts.WriterFair = true
 		}
 		_, err := s.Lock(ctx, 1, newTestRows(1), id, opts)
 		require.Equal(t, []pb.Method{method}, transport.methods)
 		require.Same(t, ErrLockRouteRefreshed, err)
+		require.False(t, owner.activeTxnHolder.hasActiveTxn(id))
 		s.mu.RLock()
 		_, retained := s.mu.remoteBindRefs[makeRemoteBindKey(old)]
 		s.mu.RUnlock()
