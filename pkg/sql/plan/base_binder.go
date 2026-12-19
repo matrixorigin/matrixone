@@ -2634,8 +2634,13 @@ func numericScalarQualifiedStarOutputs(
 	if source < 0 || source >= len(sources) || len(sources[source].cols) != len(sources[source].types) {
 		return nil, nil, false
 	}
-	return append([]string(nil), sources[source].cols...),
-		append([]numericAstTypeScan(nil), sources[source].types...), true
+	cols := make([]string, 0, len(sources[source].cols))
+	scans := make([]numericAstTypeScan, 0, len(sources[source].types))
+	for pos, name := range visibleStarColumns(sources[source].cols) {
+		cols = append(cols, name)
+		scans = append(scans, sources[source].types[pos])
+	}
+	return cols, scans, true
 }
 
 func numericScalarScansFromStarOutputs(

@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -190,6 +191,12 @@ func TestSetOperationMaterializesBinaryCharacterResults(t *testing.T) {
 
 func TestParenthesizedPaginationOrderSubqueryKeepsPhysicalScan(t *testing.T) {
 	const inner = "(with sort_direction as (select 1 as dir) select i from (select 1 as i, 10 as k, 0 as column_0 union all select 2, 20, 0) src)"
+	const pick = "insert into constraint_test.emp (empno) " + inner + " order by i * (with pick as ("
+	const finish = ") select column_0 from pick) limit 1"
+	const values = "values row(-1), row(1)"
+	const byDirection = " order by column_0 * (select max(dir) from sort_direction) desc limit 1"
+	const byColumn = " order by column_0 limit 1"
+	const local = "with sort_direction as (select -1 as dir) (" + values + ")"
 	for _, tc := range []struct {
 		name, sql string
 		wantScans int
@@ -206,6 +213,11 @@ func TestParenthesizedPaginationOrderSubqueryKeepsPhysicalScan(t *testing.T) {
 		{"values_order_with_local_cte", inner + " order by i * (with pick as " +
 			"((with sort_direction as (select -1 as dir) (values row(-1), row(1))) order by column_0 * " +
 			"(select max(dir) from sort_direction) * k desc limit 1) select column_0 from pick) limit 1", 0},
+		{"two_pages", pick + "(" + values + byDirection + ")" + byColumn + finish, 1},
+		{"three_pages", pick + "((" + values + byDirection + ")" + byColumn + ")" + byColumn + finish, 1},
+		{"middle_page", pick + "((" + values + byColumn + ")" + byDirection + ")" + byColumn + finish, 1},
+		{"inner_with_shields_inner", pick + "(" + local + byDirection + ")" + byColumn + finish, 0},
+		{"inner_with_leaves_outer", pick + "(" + local + byColumn + ")" + byDirection + finish, 1},
 		{"derived_alias_carry", "with src as (select * from (select 10 as old_key, 1 as i union all select 20, 2) as d(k, i)) " +
 			"insert into constraint_test.emp (empno) (with sort_direction as (select 1 as dir) select i from src) " +
 			"order by k * (select max(dir) from sort_direction) limit 1", 1},
@@ -256,6 +268,10 @@ func TestPageScalarValuesFreeNames(t *testing.T) {
 		{"wrapped_statement", &tree.Select{
 			Select: &tree.ValuesStatement{Rows: rows}, OrderBy: orders, Limit: &tree.Limit{Count: limitKey},
 		}, []*tree.UnresolvedName{rowColumn, qualifiedColumn, sortKey, limitKey}, nil},
+		{"statement_two_pages", &tree.Select{
+			Select:  &tree.ValuesStatement{Rows: rows, OrderBy: orders, Limit: &tree.Limit{Count: limitKey}},
+			OrderBy: tree.OrderBy{{Expr: localColumn}, {Expr: sortKey}}, Limit: &tree.Limit{Offset: qualifiedColumn},
+		}, []*tree.UnresolvedName{rowColumn, qualifiedColumn, sortKey, limitKey, sortKey, qualifiedColumn}, nil},
 		{"uneven_width", &tree.ValuesStatement{Rows: []tree.Exprs{{rowColumn}, {}}, OrderBy: orders},
 			[]*tree.UnresolvedName{rowColumn}, []*tree.UnresolvedName{localColumn, qualifiedColumn, sortKey}},
 	} {
@@ -282,6 +298,18 @@ func TestPageScalarWrappedFreeNames(t *testing.T) {
 			[]string{"row_key", "k", "lim"}, nil},
 		{"values_with", "(with q as (select cte_key as v) (values row(row_key))) order by column_0, k, (select v from q)",
 			[]string{"row_key", "k", "cte_key"}, nil},
+		{"values_two_pages", "(values row(1) order by column_0, k limit inner_lim) order by column_0, k limit outer_lim",
+			[]string{"k", "inner_lim", "k", "outer_lim"}, nil},
+		{"values_scoped_pages", "(with q as (select cte_key as v) (values row(1)) order by column_0, (select v from q) limit 1) " +
+			"order by column_0, (select v from q) limit 1", []string{"cte_key", "v"}, nil},
+		{"select_two_pages", "(select 1 as a order by a, k limit 1) order by a, k limit outer_lim",
+			[]string{"k"}, []string{"a", "k", "outer_lim"}},
+		{"select_two_wrappers", "((select 1 as a from owned) order by k limit inner_lim) order by k limit outer_lim",
+			nil, []string{"k", "inner_lim", "k", "outer_lim"}},
+		{"select_owned_inner", "(select 1 as a from owned order by k limit 1) order by k limit 1",
+			nil, []string{"k"}},
+		{"union_two_pages", "(select 1 as a union all select 2 order by k limit inner_lim) order by k limit outer_lim",
+			nil, []string{"k", "inner_lim", "k", "outer_lim"}},
 		{"wrapped_select", "(select 1 as a from owned) order by a * k limit lim",
 			nil, []string{"a", "k", "lim"}},
 		{"wrapped_union", "(select 1 as a from owned union all select 2 as a) order by a * k limit lim",
@@ -300,6 +328,11 @@ func TestPageScalarWrappedFreeNames(t *testing.T) {
 					return []string{"k"}
 				}
 				require.Equal(t, tree.Identifier("q"), table.ObjectName)
+				if tc.name == "values_scoped_pages" && ctes == 1 {
+					require.Empty(t, withs)
+					ctes++
+					return []string{"other"}
+				}
 				require.Len(t, withs, 1)
 				require.Equal(t, tree.Identifier("q"), withs[0].CTEs[0].Name.Alias)
 				ctes++
@@ -311,11 +344,13 @@ func TestPageScalarWrappedFreeNames(t *testing.T) {
 			})
 			require.Equal(t, tc.free, free)
 			require.Equal(t, tc.uncertain, uncertain)
-			if tc.free != nil {
+			if strings.Contains(tc.sql, "column_0") {
 				require.Contains(t, reserved, "column_0")
 			}
 			if tc.name == "values_with" {
 				require.Equal(t, 1, ctes)
+			} else if tc.name == "values_scoped_pages" {
+				require.Equal(t, 2, ctes)
 			}
 		})
 	}

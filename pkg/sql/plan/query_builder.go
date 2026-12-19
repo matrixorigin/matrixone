@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"math"
 	"reflect"
@@ -6953,6 +6954,22 @@ func applyDerivedAliasColumns(names []string, aliasCols tree.IdentifierList, low
 	return renamed
 }
 
+// visibleStarColumns mirrors appendBindingStar's name filter after alias
+// renaming. Keep the original positions for target and type lookups, and
+// keep the full input headings available to explicit column references.
+func visibleStarColumns(names []string) iter.Seq2[int, string] {
+	return func(yield func(int, string) bool) {
+		for pos, name := range names {
+			if catalog.ContainExternalHidenCol(strings.ToLower(name)) {
+				continue
+			}
+			if !yield(pos, name) {
+				return
+			}
+		}
+	}
+}
+
 func (builder *QueryBuilder) cteScopedOutputNames(ref *CTERef, useCtx *BindContext, visiting map[*tree.CTE]bool) []string {
 	if ref == nil || ref.ast == nil || ref.ast.Name == nil {
 		return nil
@@ -7086,7 +7103,9 @@ func (builder *QueryBuilder) cteScopedOutputNames(ref *CTERef, useCtx *BindConte
 							if len(names) == 0 {
 								return false
 							}
-							starHead = append(starHead, names...)
+							for _, name := range visibleStarColumns(names) {
+								starHead = append(starHead, name)
+							}
 							return true
 						}) {
 							return nil
@@ -7113,7 +7132,9 @@ func (builder *QueryBuilder) cteScopedOutputNames(ref *CTERef, useCtx *BindConte
 					if len(names) == 0 {
 						return nil
 					}
-					out = append(out, names...)
+					for _, name := range visibleStarColumns(names) {
+						out = append(out, name)
+					}
 					continue
 				}
 				return nil
@@ -7668,47 +7689,45 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 				case *tree.ValuesClause:
 					return scanRows(sel.Rows, inherited)
 				case *tree.Select:
-					shields := inherited
-					var orders tree.OrderBy
-					var limit *tree.Limit
-					for {
-						if sel.With != nil {
-							// Definitions see earlier siblings and their own
-							// recursive declaration. The main body sees all.
-							local := make(map[string]struct{}, len(shields)+len(sel.With.CTEs))
-							maps.Copy(local, shields)
-							shields = local
-							for _, cte := range sel.With.CTEs {
-								if cte == nil || cte.Name == nil {
-									continue
-								}
-								name := string(cte.Name.Alias)
-								if sel.With.IsRecursive && hit(name) {
-									shields[name] = struct{}{}
-								}
-								if scanSelect(cte.Stmt, shields) {
-									return true
-								}
-								if hit(name) {
-									shields[name] = struct{}{}
-								}
+					inner, shields, pages := peelPageSuffixes(sel, inherited, func(w *tree.With, shields map[string]struct{}) (map[string]struct{}, bool) {
+						// Definitions see earlier siblings and their own
+						// recursive declaration. The main body sees all.
+						local := make(map[string]struct{}, len(shields)+len(w.CTEs))
+						maps.Copy(local, shields)
+						shields = local
+						for _, cte := range w.CTEs {
+							if cte == nil || cte.Name == nil {
+								continue
+							}
+							name := string(cte.Name.Alias)
+							if w.IsRecursive && hit(name) {
+								shields[name] = struct{}{}
+							}
+							if scanSelect(cte.Stmt, shields) {
+								return nil, false
+							}
+							if hit(name) {
+								shields[name] = struct{}{}
 							}
 						}
-						if orders == nil {
-							orders = sel.OrderBy
-						}
-						if limit == nil {
-							limit = sel.Limit
-						}
-						paren, ok := sel.Select.(*tree.ParenSelect)
-						if !ok || paren.Select == nil {
-							break
-						}
-						sel = paren.Select
+						return shields, true
+					})
+					if inner == nil {
+						return true
 					}
-					// The suffix binds after WITH declarations from all
-					// parenthesis layers have entered scope.
-					return scanSelect(sel.Select, shields) || scanPage(orders, limit, shields)
+					if values, ok := inner.Select.(*tree.ValuesStatement); ok {
+						// Its suffix is already in pages.
+						if scanRows(values.Rows, shields) {
+							return true
+						}
+					} else if scanSelect(inner.Select, shields) {
+						return true
+					}
+					for _, page := range pages {
+						if scanPage(page.orders, page.limit, page.scope) {
+							return true
+						}
+					}
 				}
 				return false
 			}
@@ -8633,7 +8652,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 				// Qualifying an ambiguous heading within a single binding
 				// cannot identify an individual original slot.
 				seenNames := map[string]struct{}{}
-				for _, name := range names {
+				for _, name := range visibleStarColumns(names) {
 					if name == "" {
 						return false
 					}
@@ -8688,11 +8707,14 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 						return nil, nil, nil, nil, false
 					}
 					starCols = make([]starColumn, 0, len(names))
-					for _, name := range names {
+					for _, name := range visibleStarColumns(names) {
 						if name == "" {
 							return nil, nil, nil, nil, false
 						}
 						starCols = append(starCols, starColumn{qual: qual, name: name})
+					}
+					if len(starCols) == 0 {
+						return nil, nil, nil, nil, false
 					}
 				} else {
 					nm = expr.ColName()
@@ -11121,6 +11143,11 @@ func numericProjectionStarOutputs(
 		if !ok {
 			return nil, false
 		}
+		// Match doUnfoldStar even when the only USING key is hidden.
+		_, explicitUsing := expr.Cond.(*tree.UsingJoinCond)
+		if expr.JoinType == tree.JOIN_TYPE_NATURAL_RIGHT || expr.JoinType == tree.JOIN_TYPE_RIGHT && explicitUsing {
+			left, right = right, left
+		}
 		using, ok := numericProjectionUsingColumns(expr, left, right)
 		if !ok {
 			return nil, false
@@ -11138,10 +11165,7 @@ func numericProjectionStarOutputs(
 			}
 			usingSet[name] = true
 			refs := left[leftPos].refs
-			switch expr.JoinType {
-			case tree.JOIN_TYPE_RIGHT, tree.JOIN_TYPE_NATURAL_RIGHT:
-				refs = right[rightPos].refs
-			case tree.JOIN_TYPE_FULL, tree.JOIN_TYPE_NATURAL_FULL:
+			if expr.JoinType == tree.JOIN_TYPE_FULL || expr.JoinType == tree.JOIN_TYPE_NATURAL_FULL {
 				refs = append(append([]numericProjectionStarRef(nil), refs...), right[rightPos].refs...)
 			}
 			merged = append(merged, numericProjectionStarOutput{name: name, refs: refs})
@@ -11162,12 +11186,12 @@ func numericProjectionStarOutputs(
 		}
 		source := *cursor
 		*cursor++
-		outputs := make([]numericProjectionStarOutput, len(sources[source].outputNames))
-		for pos, name := range sources[source].outputNames {
-			outputs[pos] = numericProjectionStarOutput{
+		outputs := make([]numericProjectionStarOutput, 0, len(sources[source].outputNames))
+		for pos, name := range visibleStarColumns(sources[source].outputNames) {
+			outputs = append(outputs, numericProjectionStarOutput{
 				name: name,
 				refs: []numericProjectionStarRef{{source: source, pos: pos}},
-			}
+			})
 		}
 		return outputs, true
 	}
@@ -11179,9 +11203,12 @@ func numericProjectionUsingColumns(
 	right []numericProjectionStarOutput,
 ) ([]string, bool) {
 	if cond, ok := join.Cond.(*tree.UsingJoinCond); ok {
-		columns := make([]string, len(cond.Cols))
-		for i, col := range cond.Cols {
-			columns[i] = strings.ToLower(string(col))
+		columns := make([]string, 0, len(cond.Cols))
+		for _, col := range cond.Cols {
+			name := strings.ToLower(string(col))
+			if !catalog.ContainExternalHidenCol(name) {
+				columns = append(columns, name)
+			}
 		}
 		return columns, true
 	}
@@ -11191,11 +11218,11 @@ func numericProjectionUsingColumns(
 	}
 	columns := make([]string, 0)
 	seen := make(map[string]bool)
-	for _, output := range right {
+	for _, output := range left {
 		if output.name == "" || seen[output.name] {
 			continue
 		}
-		if _, ok := uniqueNumericStarOutput(left, output.name); ok {
+		if _, ok := uniqueNumericStarOutput(right, output.name); ok {
 			columns = append(columns, output.name)
 			seen[output.name] = true
 		}
@@ -11532,7 +11559,9 @@ func numericProjectionStatementOutputNames(
 					if sourceIdx < 0 {
 						return nil
 					}
-					names = append(names, sources[sourceIdx].outputNames...)
+					for _, name := range visibleStarColumns(sources[sourceIdx].outputNames) {
+						names = append(names, name)
+					}
 				} else {
 					names = append(names, strings.ToLower(item.ColName()))
 				}
@@ -11682,7 +11711,7 @@ func uniqueNumericStarSource(sources []numericProjectionSourceInfo, qualifier st
 }
 
 func seedNumericStarTargets(source *numericProjectionSourceInfo, targets []Type, targetPos int) int {
-	for pos := range source.outputNames {
+	for pos := range visibleStarColumns(source.outputNames) {
 		if targetPos >= len(targets) {
 			return targetPos
 		}

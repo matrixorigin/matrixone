@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -210,6 +211,48 @@ func (builder *QueryBuilder) pageTableFunctionAliasNames(tf *tree.TableFunction,
 	return names
 }
 
+type pageSuffix[S any] struct {
+	orders tree.OrderBy
+	limit  *tree.Limit
+	scope  S
+}
+
+// peelPageSuffixes shares the binding boundary between the capture and
+// correlation walks. Each WITH extends the previous scope without mutating
+// it. Returning false from enter stops the walk on an already proven capture.
+func peelPageSuffixes[S any](sel *tree.Select, scope S, enter func(*tree.With, S) (S, bool)) (*tree.Select, S, []pageSuffix[S]) {
+	var pages []pageSuffix[S]
+	add := func(orders tree.OrderBy, limit *tree.Limit) {
+		if len(orders) != 0 || limit != nil {
+			pages = append(pages, pageSuffix[S]{orders, limit, scope})
+		}
+	}
+	for {
+		if sel.With != nil {
+			var ok bool
+			if scope, ok = enter(sel.With, scope); !ok {
+				return nil, scope, nil
+			}
+		}
+		add(sel.OrderBy, sel.Limit)
+		paren, ok := sel.Select.(*tree.ParenSelect)
+		if !ok || paren.Select == nil {
+			break
+		}
+		sel = paren.Select
+	}
+	if values, ok := sel.Select.(*tree.ValuesStatement); ok {
+		add(values.OrderBy, values.Limit)
+	}
+	// bindSelect flattens one suffix into the innermost scope. Composed
+	// pages retain their authored scopes and bind from the inside out.
+	if len(pages) == 1 {
+		pages[0].scope = scope
+	}
+	slices.Reverse(pages)
+	return sel, scope, pages
+}
+
 // visitPageScalarFreeNames finds scalar references that are not owned by any
 // intervening SELECT. The caller must still prove ownership in the page's
 // subject. Unknown local output contracts are deliberately not negative
@@ -237,7 +280,7 @@ func visitPageScalarFreeNames(
 	// for output lookup but its authored body is not a scalar dependency.
 	declarations := make(map[*tree.CTE]declaration)
 	scanned := make(map[*tree.CTE]bool)
-	var scan func(tree.SelectStatement, []*tree.With, []scope, tree.OrderBy, bool)
+	var scan func(tree.SelectStatement, []*tree.With, []scope, *tree.Select, bool)
 	scanDefinition := func(table *tree.TableName, withs []*tree.With) {
 		if table.SchemaName != "" {
 			return
@@ -324,15 +367,16 @@ func visitPageScalarFreeNames(
 		}
 	}
 
-	scanValues := func(rows []tree.Exprs, withs []*tree.With, frames []scope, orders tree.OrderBy, limit *tree.Limit, collect bool) {
-		// Only the suffix can resolve the VALUES output headings. Each row
+	type suffix = pageSuffix[[]*tree.With]
+	scanValues := func(rows []tree.Exprs, withs []*tree.With, frames []scope, pages []suffix, collect bool) {
+		// Only suffixes can resolve the VALUES output headings. Each row
 		// expression binds before the value scan introduces its columns.
 		for _, row := range rows {
 			for _, expr := range row {
 				scanExpr(expr, withs, frames, collect)
 			}
 		}
-		if len(orders) == 0 && limit == nil {
+		if len(pages) == 0 {
 			return
 		}
 		names := valuesOutputNames(rows)
@@ -341,80 +385,70 @@ func visitPageScalarFreeNames(
 			local.cols[name] = struct{}{}
 			reserved[name] = struct{}{}
 		}
-		scanPage(orders, limit, withs, append([]scope{local}, frames...), collect)
+		inner := append([]scope{local}, frames...)
+		for _, page := range pages {
+			scanPage(page.orders, page.limit, page.scope, inner, collect)
+		}
 	}
 
-	scan = func(stmt tree.SelectStatement, withs []*tree.With, frames []scope, orders tree.OrderBy, collect bool) {
+	scan = func(stmt tree.SelectStatement, withs []*tree.With, frames []scope, owner *tree.Select, collect bool) {
 		switch sel := stmt.(type) {
 		case *tree.Select:
-			var pageOrder tree.OrderBy
-			var pageLimit *tree.Limit
-			addSuffix := func(orders tree.OrderBy, limit *tree.Limit) {
-				// bindSelect rejects duplicate ORDER BY or LIMIT clauses.
-				if pageOrder == nil {
-					pageOrder = orders
-				}
-				if pageLimit == nil {
-					pageLimit = limit
-				}
-			}
-			for {
-				if sel.With != nil {
-					// A lazy definition binds at its declaration site, not
-					// inside the FROM of whichever consumer first reads it.
-					// Later siblings are not visible; recursive definitions
-					// additionally see their own name. Keep the outer frames.
-					for i, cte := range sel.With.CTEs {
-						if cte == nil {
-							continue
-						}
-						visible := i
-						if sel.With.IsRecursive {
-							visible++
-						}
-						prefix := *sel.With
-						prefix.CTEs = prefix.CTEs[:visible]
-						declarations[cte] = declaration{
-							withs:  append([]*tree.With{&prefix}, withs...),
-							frames: frames,
-						}
+			inner, withs, pages := peelPageSuffixes(sel, withs, func(w *tree.With, outer []*tree.With) ([]*tree.With, bool) {
+				// A lazy definition binds at its declaration site, not
+				// inside the FROM of whichever consumer first reads it.
+				// Later siblings are not visible; recursive definitions
+				// additionally see their own name. Keep the outer frames.
+				for i, cte := range w.CTEs {
+					if cte == nil {
+						continue
 					}
-					withs = append([]*tree.With{sel.With}, withs...)
+					visible := i
+					if w.IsRecursive {
+						visible++
+					}
+					prefix := *w
+					prefix.CTEs = prefix.CTEs[:visible]
+					declarations[cte] = declaration{
+						withs:  append([]*tree.With{&prefix}, outer...),
+						frames: frames,
+					}
 				}
-				paren, ok := sel.Select.(*tree.ParenSelect)
-				if !ok || paren.Select == nil {
-					break
-				}
-				addSuffix(sel.OrderBy, sel.Limit)
-				sel = paren.Select
-			}
-			switch body := sel.Select.(type) {
+				return append([]*tree.With{w}, outer...), true
+			})
+			switch body := inner.Select.(type) {
 			case *tree.SelectClause:
-				scan(body, withs, frames, sel.OrderBy, collect)
+				// The terminal SELECT's own ORDER BY can use its FROM.
+				scan(body, withs, frames, inner, collect)
+				if len(inner.OrderBy) > 0 || inner.Limit != nil {
+					pages = pages[1:]
+				}
 			case *tree.ValuesClause:
-				addSuffix(sel.OrderBy, sel.Limit)
-				scanValues(body.Rows, withs, frames, pageOrder, pageLimit, collect)
+				scanValues(body.Rows, withs, frames, pages, collect)
 				return
 			case *tree.ValuesStatement:
-				addSuffix(sel.OrderBy, sel.Limit)
-				addSuffix(body.OrderBy, body.Limit)
-				scanValues(body.Rows, withs, frames, pageOrder, pageLimit, collect)
+				scanValues(body.Rows, withs, frames, pages, collect)
 				return
 			default:
-				addSuffix(sel.OrderBy, sel.Limit)
 				scan(body, withs, frames, nil, collect)
 			}
-			// For an ORDER BY or LIMIT over a parenthesized SELECT or set
-			// expression, defer ownership to its output binder. The inner
-			// SELECT's FROM cannot establish ownership here.
-			if len(pageOrder) > 0 || pageLimit != nil {
-				scanPage(pageOrder, pageLimit, withs, append([]scope{{incomplete: true}}, frames...), collect)
+			// A wrapper or set expression sees output headings only. Defer
+			// ownership to the binder instead of using an arm's FROM.
+			if len(pages) != 0 {
+				output := append([]scope{{incomplete: true}}, frames...)
+				for _, page := range pages {
+					scanPage(page.orders, page.limit, page.scope, output, collect)
+				}
 			}
 
 		case *tree.ValuesStatement:
-			scanValues(sel.Rows, withs, frames, sel.OrderBy, sel.Limit, collect)
+			var pages []suffix
+			if len(sel.OrderBy) > 0 || sel.Limit != nil {
+				pages = []suffix{{sel.OrderBy, sel.Limit, withs}}
+			}
+			scanValues(sel.Rows, withs, frames, pages, collect)
 		case *tree.ValuesClause:
-			scanValues(sel.Rows, withs, frames, orders, nil, collect)
+			scanValues(sel.Rows, withs, frames, nil, collect)
 		case *tree.ParenSelect:
 			if sel.Select != nil {
 				scan(sel.Select, withs, frames, nil, collect)
@@ -593,10 +627,8 @@ func visitPageScalarFreeNames(
 			if sel.Having != nil {
 				scanExpr(sel.Having.Expr, withs, inner, collect)
 			}
-			for _, order := range orders {
-				if order != nil {
-					scanExpr(order.Expr, withs, inner, collect)
-				}
+			if owner != nil {
+				scanPage(owner.OrderBy, owner.Limit, withs, inner, collect)
 			}
 		}
 	}

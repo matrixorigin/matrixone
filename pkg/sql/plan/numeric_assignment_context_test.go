@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -1018,6 +1019,50 @@ func TestPreparedNumericContextUsesPaginatedTableFunctionProjection(t *testing.T
 	}
 }
 
+func TestPreparedNumericContextUsesStarVisibleColumns(t *testing.T) {
+	const jsonTable = "json_table('[1]', '$[*]' columns (__mo_filepath int path '$', i int path '$')) as j"
+	const joined = " from " + jsonTable + " cross join (select ? + ? as sal) as d"
+	for _, tc := range []struct{ name, source string }{
+		{"json_qualified", "(select j.*, d.sal, 0" + joined + ")"},
+		{"json_bare", "(select *, 0" + joined + ")"},
+		{"json_explicit", "(select j.i, d.sal, 0" + joined + ")"},
+		{"json_outer_limit", "(select j.*, d.sal, 0" + joined + ") limit 1"},
+		{"json_bare_outer_limit", "(select *, 0" + joined + ") limit 1"},
+		{"json_qualified_page", "(with v as (select 1) select j.*, d.sal, 0" + joined + " limit 2) limit 1"},
+		{"json_bare_page", "(with v as (select 1) select *, 0" + joined + " limit 2) limit 1"},
+		{"derived_alias", "(select j.*, d.sal, 0 from (select 0, 1) as j(__mo_filepath, i) cross join (select ? + ? as sal) as d)"},
+		{"derived_position", "(select j.*, 0 from (select 0, 1, ? + ?) as j(__mo_filepath, i, sal))"},
+		{"derived_position_bare", "(select *, 0 from (select 0 as __mo_filepath, 1 as i, ? + ? as sal) as j)"},
+		{"explicit_hidden", "(select j.__mo_filepath, d.sal, 0" + joined + ")"},
+		{"derived_renamed_visible", "(select j.*, 0 from (select 1 as __mo_filepath, ? + ? as sal) as j(i, sal))"},
+		{"derived_nested_star", "(select q.*, 0 from (select j.*, d.sal" + joined + ") as q(i, sal))"},
+		{"natural_hidden", "(select *, 0 from (select 1 as __mo_filepath, 1 as i) j natural join (select 1 as __mo_filepath, ? + ? as sal) d)"},
+		{"using_hidden", "(select *, 0 from (select 1 as __mo_filepath, 1 as i) j join (select 1 as __mo_filepath, ? + ? as sal) d using (__mo_filepath))"},
+		{"right_using_hidden", "(select *, 0 from (select 1 as __mo_filepath, ? + ? as sal) d right join (select 1 as __mo_filepath, 1 as i) j using (__mo_filepath))"},
+		{"natural_right_hidden", "(select *, 0 from (select 1 as __mo_filepath, ? + ? as sal) d natural right join (select 1 as __mo_filepath, 1 as i) j)"},
+		{"natural_multiple", "(select * from (select 0 as __mo_filepath, 1 as i, ? + ? as sal) j natural join (select 0 as __mo_filepath, 1 as sal, 1 as i, 0 as n) d)"},
+		{"cte_position", "(with c(__mo_filepath, i, sal) as (select 0, 1, ? + ?) select c.*, 0 from c)"},
+		{"values_cte", "(with c(__mo_filepath, i) as (values row(0, 1)) select c.*, d.sal, 0 from c cross join (select ? + ? as sal) as d)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
+			ddl, err := runOneStmt(optimizer, t, "create table dst_num (i int, wide_value decimal(20,4), narrow_value decimal(7,2))")
+			require.NoError(t, err)
+			optimizer.ctxt.tables["dst_num"] = ddl.GetDdl().GetCreateTable().GetTableDef()
+			optimizer.ctxt.objects["dst_num"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "dst_num"}
+
+			sql := "insert into dst_num (i, wide_value, narrow_value) " + tc.source
+			p, err := runOneStmt(optimizer, t, "prepare p from '"+strings.ReplaceAll(sql, "'", "''")+"'")
+			require.NoError(t, err)
+			prepared := p.GetDcl().GetPrepare()
+			require.Len(t, prepared.GetParamTypes(), 2)
+			got := collectUniquePlanParamTypes(t, prepared.GetPlan())
+			require.Len(t, got, 2)
+			require.Equal(t, []int32{33, 33}, []int32{got[0].Id, got[1].Id})
+		})
+	}
+}
+
 func TestPreparedNumericContextUsesPaginationWithDeferredHeadings(t *testing.T) {
 	const inner = `(select h.*, ? + ? as sal from historical {snapshot="daily"} as h limit 2)`
 	const generated = `(with v(i) as (values row(1)) select h.*, ? + ? as sal from historical {snapshot="daily"} as h limit 2) limit 1`
@@ -1068,6 +1113,9 @@ func TestNumericProjectionUsesResolvedCTEOutputNames(t *testing.T) {
 		{"unequal_rows", "v as (values row(1), row(2, 3))", "v", nil},
 		{"cte_alias_arity", "v(x, y) as (values row(1))", "v", nil},
 		{"derived_short_alias", "v as (values row(1, 2))", "(select * from v) as z(p)", []string{"p", "column_1"}},
+		{"cte_hidden_bare", "v as (select * from (select 0, 1) as j(__mo_filepath, i))", "v", []string{"i"}},
+		{"cte_hidden_qualified", "v as (select j.* from (select 0, 1) as j(__MO_FILEPATH, i))", "v", []string{"i"}},
+		{"cte_named_hidden", "v as (select j.__mo_filepath, j.i from (select 0, 1) as j(__mo_filepath, i))", "v", []string{"__mo_filepath", "i"}},
 		{"cte_star_over_partial_alias", "v as (select * from (select 10 as old_key, 1 as i) as d(k))", "v", []string{"k", "i"}},
 		{"cte_star_over_overlong_alias", "v as (select * from (select 1 as i) as d(k, extra))", "v", nil},
 		{"derived_overlong_alias", "v as (values row(1, 2))", "(select * from v) as z(p, q, r)", nil},

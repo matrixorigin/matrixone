@@ -59,6 +59,12 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 			const valuesOrder = " order by i * (with pick as (values row(-1), row(1) " +
 				"order by column_0 * (select max(dir) from sort_direction) * %s desc limit 1) select column_0 from pick) limit 1"
 			parenthesizedValuesOrder := strings.Replace(valuesOrder, "(values row(-1), row(1)", "((values row(-1), row(1))", 1)
+			const twoPages = " order by i * (with pick as ((values row(-1), row(1) " +
+				"order by column_0 * (select max(dir) from sort_direction)"
+			const finishPages = " desc limit 1) order by column_0 limit 1) select column_0 from pick) limit 1"
+			const layered = "(with sort_direction as (select 1 as dir) select i from (select 1 as i union all select 2) as src)" +
+				twoPages + finishPages
+			const layeredCarry = inner + twoPages + " * k" + finishPages
 			const aliasedCTE = "with src as (select * from (select 10 as old_key, 1 as i union all select 20, 2) as d(%s)) "
 			const aliasSource = "(with sort_direction as (select 1 as dir) select i from src) " +
 				"order by k * (select max(dir) from sort_direction) limit 1"
@@ -78,6 +84,14 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 				{"parenthesized_values_replace", replace + inner + fmt.Sprintf(parenthesizedValuesOrder, "k"), "2"},
 				{"parenthesized_values_legacy", insert + inner + fmt.Sprintf(parenthesizedValuesOrder, "k") + legacy, "2"},
 				{"parenthesized_values_select", inner + fmt.Sprintf(parenthesizedValuesOrder, "k"), "2"},
+				{"two_pages_insert", insert + layered, "2"},
+				{"two_pages_replace", replace + layered, "2"},
+				{"two_pages_legacy", insert + layered + legacy, "2"},
+				{"two_pages_select", layered, "2"},
+				{"two_pages_carry_insert", insert + layeredCarry, "2"},
+				{"two_pages_carry_replace", replace + layeredCarry, "2"},
+				{"two_pages_carry_legacy", insert + layeredCarry + legacy, "2"},
+				{"two_pages_carry_select", layeredCarry, "2"},
 				{"outer_with_insert", insert + outerWith + innerNegative + order, "1"},
 				{"outer_with_legacy", insert + outerWith + innerNegative + order + legacy, "1"},
 				{"outer_with_replace", replace + outerWith + innerNegative + order, "1"},
