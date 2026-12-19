@@ -397,6 +397,7 @@ type crSink struct {
 	// retained-output discard test (N1) models the frontend cursor's
 	// retained row set with it.
 	writeHook func()
+	writeErr  error
 	begins    int
 	writes    int
 	deadlines []time.Time
@@ -431,7 +432,7 @@ func (s *crSink) Write(_ uint64, bat *batch.Batch, _ *perfcounter.CounterSet) er
 	if hook != nil {
 		hook()
 	}
-	return nil
+	return s.writeErr
 }
 
 func (s *crSink) SealAttempt(uint64) error { return nil }
@@ -1405,4 +1406,102 @@ func TestCompileRunRetryDiscardOutputErrorPreventsReplay(t *testing.T) {
 	require.Equal(t, 1, hookCalls, "the transition invokes the discard exactly once")
 	require.False(t, genRebuilt, "no retried generation is built over surviving retained output")
 	require.Zero(t, writes, "no client output is emitted after the abandoned retry")
+}
+
+func TestCompileRunSequenceRetryVeto(t *testing.T) {
+	f := newCrFixtureWindow(t, "select nextval('seqa')", time.Second)
+	// Model an unselected Python branch: the physical projection only runs
+	// NEXTVAL, but the bound plan forbids replay even if Python never ran.
+	q := f.compile.pn.GetQuery()
+	root := q.Nodes[q.Steps[len(q.Steps)-1]]
+	root.ProjectList = append(root.ProjectList, &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
+		RoutineCall: &plan.RoutineCall{Implementation: &plan.RoutineCall_Python{
+			Python: &plan.PythonRoutineImplementation{},
+		}},
+	}}})
+	require.True(t, planMayReplayPython(f.compile.pn))
+	f.exec.failAlloc(crSeqA, 0)
+	err := f.runInBubble(t)
+	require.ErrorContains(t, err, "sequence testdb.seqa: allocation could not acquire")
+	require.NotContains(t, err.Error(), moerr.MessageOf(moerr.ErrTxnNeedRetry))
+	require.Equal(t, 1, f.sink.begins)
+	require.Equal(t, 1, f.namedTerminalAborts())
+	require.Zero(t, f.sink.writes)
+}
+
+func TestPopulationRetryUsesParentWindow(t *testing.T) {
+	f := newCrFixtureWindow(t, "select nextval('seqa')", time.Second)
+	parent := process.NewSequenceRetryState()
+	f.state.InheritRetryEpisode(parent)
+	f.proc.SetIncrStatementDisabled(true)
+	f.compile.SetResultSink(nil)
+	f.exec.blockArmed = true
+	f.exec.onBlock = func() { f.store.advance(crSeqA, 5) }
+
+	synctest.Test(t, func(t *testing.T) {
+		defer f.proc.ResetQueryContext()
+		f.compile.startAt = time.Now()
+		parent.RecordBaseline(crWatchA, process.SeqTuple{RelID: crRelA, LastSeq: 1, IsCalled: true}, time.Now().Add(-time.Second))
+		deadline := parent.AdmitRetry(time.Now().Add(time.Second / 2))
+		err := f.run()
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), "%v", err)
+		require.Equal(t, deadline, time.Now(), "the child must use only the remaining window")
+		window, live := parent.RetryDeadline()
+		require.True(t, live && window.After(deadline), "peer progress renews the parent window")
+		require.Empty(t, parent.ConsumePendings())
+		state := internalSequenceState{parentRetry: parent}
+		state.finishRetry(f.state, err)
+		items := parent.ConsumePendings()
+		require.Len(t, items, 1)
+		require.Equal(t, crWatchA, items[0].Identity)
+	})
+}
+
+func TestPopulationRetryResolvesPriorWatchOnChildFailure(t *testing.T) {
+	f := newCrFixtureWindow(t, "select nextval('seqa'), nextval('seqb')", time.Second)
+	parent := process.NewSequenceRetryState()
+	parent.EnsureWatching(crWatchA)
+	parent.AdmitRetry(time.Now().Add(-time.Second))
+
+	// The replacement population serves A, then delegates B's conflict to
+	// the outer statement. The failed child cannot publish its session state.
+	f.state.InheritRetryEpisode(parent)
+	f.proc.SetIncrStatementDisabled(true)
+	f.compile.SetResultSink(nil)
+	f.exec.failAlloc(crSeqB, 0)
+	err := f.runInBubble(t)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), "%v", err)
+	require.Equal(t, int64(2), f.store.last[crSeqA])
+	state := &internalSequenceState{parentRetry: parent}
+	state.finishRetry(f.state, err)
+	items := parent.ConsumePendings()
+	require.Len(t, items, 1)
+	require.Equal(t, crWatchB, items[0].Identity)
+	require.False(t, parent.HasWatch(crWatchA))
+	_, live := parent.RetryDeadline()
+	require.False(t, live, "B must not inherit A's expired retry window")
+}
+
+func TestCompileRunSequenceRetryCommittedSetval(t *testing.T) {
+	t.Run("contended sibling", func(t *testing.T) {
+		f := newCrFixture(t, "select setval('seqa', '60'), nextval('seqb')")
+		f.exec.failAlloc(crSeqB, 0)
+		require.ErrorContains(t, f.run(), "sequence testdb.seqb: allocation could not acquire")
+		require.Equal(t, int64(60), f.store.last[crSeqA])
+		require.Equal(t, 1, f.sink.begins)
+	})
+	t.Run("generic retry after concurrent advance", func(t *testing.T) {
+		f := newCrFixture(t, "select setval('seqa', '60')")
+		f.sink.writeHook = func() { f.store.advance(crSeqA, 61) }
+		f.sink.writeErr = moerr.NewTxnNeedRetryNoCtx()
+		// Inject the advance and retry only once so a replay would expose 60.
+		f.sink.beforeGen[1] = func() {
+			f.sink.writeHook = nil
+			f.sink.writeErr = nil
+		}
+		err := f.run()
+		require.Equal(t, int64(61), f.store.last[crSeqA])
+		require.ErrorContains(t, err, "cannot retry statement after committed SETVAL")
+		require.Equal(t, 1, f.sink.begins)
+	})
 }

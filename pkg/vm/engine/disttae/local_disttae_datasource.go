@@ -2023,7 +2023,11 @@ func (ls *LocalDisttaeDataSource) prefetchBlocks(
 
 		// prefetch blk data
 		var err error
-		if isPrefetcher && size > 0 {
+		if skip, needMeta := readutil.SparseDataPrefetch(ctx, blk); needMeta {
+			err = ioutil.PrefetchMeta(ls.table.proc.Load().GetService(), ls.fs, blk.MetaLocation())
+		} else if skip {
+			continue
+		} else if isPrefetcher && size > 0 {
 			err = prefetcher.PrefetchObject(ctx, fileservice.ObjectPrefetch{
 				FilePath: blk.MetaLocation().Name().String(),
 				Size:     size, Due: due, Reads: idx - first, Blocks: blocks, Scan: ls.rc.prefetch.Scan(),

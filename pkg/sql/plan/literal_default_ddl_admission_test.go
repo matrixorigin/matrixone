@@ -702,3 +702,123 @@ func TestDDLMaximumVarcharBareNumericLiteralAdmission(t *testing.T) {
 	require.Error(t, err, "the nearest narrower VARCHAR boundary keeps rejecting the wider value")
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidDefault), "want ER_INVALID_DEFAULT, got %v", err)
 }
+
+func requireDDLIntegerDefault(t testing.TB, value *plan.Default, want string) {
+	t.Helper()
+	require.NotNil(t, value)
+	lit := value.Expr.GetLit()
+	require.NotNil(t, lit)
+	switch v := lit.Value.(type) {
+	case *plan.Literal_I8Val:
+		require.Equal(t, want, fmt.Sprint(v.I8Val))
+	case *plan.Literal_I16Val:
+		require.Equal(t, want, fmt.Sprint(v.I16Val))
+	case *plan.Literal_I32Val:
+		require.Equal(t, want, fmt.Sprint(v.I32Val))
+	case *plan.Literal_I64Val:
+		require.Equal(t, want, fmt.Sprint(v.I64Val))
+	case *plan.Literal_U8Val:
+		require.Equal(t, want, fmt.Sprint(v.U8Val))
+	case *plan.Literal_U16Val:
+		require.Equal(t, want, fmt.Sprint(v.U16Val))
+	case *plan.Literal_U32Val:
+		require.Equal(t, want, fmt.Sprint(v.U32Val))
+	case *plan.Literal_U64Val:
+		require.Equal(t, want, fmt.Sprint(v.U64Val))
+	default:
+		require.FailNowf(t, "not an integer literal", "default folded to %T (%s)", lit.Value, lit.String())
+	}
+}
+
+// #33594: a bare plain decimal whose fractional digits are all zero is an
+// exact integer literal at the DDL boundary. The source must stay in the exact
+// decimal domain until the ordinary destination range check; binding it through
+// the integer target first rejects it as nonintegral text. Adjacent literal
+// policies, including the already-admitted exponent form, stay unchanged.
+func TestDDLExactPlainDecimalIntegerDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		decl string
+		want string
+	}{
+		{name: "integer control", decl: "c int default 2", want: "2"},
+		{name: "positive", decl: "c int default 2.0", want: "2"},
+		{name: "negative", decl: "c int default -2.000", want: "-2"},
+		{name: "unary plus", decl: "c int default +2.00", want: "2"},
+		{name: "tinyint minimum", decl: "c tinyint default -128.0", want: "-128"},
+		{name: "tinyint unsigned maximum", decl: "c tinyint unsigned default 255.0", want: "255"},
+		{name: "smallint minimum", decl: "c smallint default -32768.0", want: "-32768"},
+		{name: "smallint unsigned maximum", decl: "c smallint unsigned default 65535.0", want: "65535"},
+		{name: "int minimum", decl: "c int default -2147483648.0", want: "-2147483648"},
+		{name: "int unsigned maximum", decl: "c int unsigned default 4294967295.0", want: "4294967295"},
+		{name: "bigint minimum", decl: "c bigint default -9223372036854775808.0", want: "-9223372036854775808"},
+		{name: "bigint maximum", decl: "c bigint default 9223372036854775807.0", want: "9223372036854775807"},
+		{name: "bigint unsigned maximum", decl: "c bigint unsigned default 18446744073709551615.0", want: "18446744073709551615"},
+		{name: "beyond float exact precision", decl: "c bigint default 9007199254740993.0", want: "9007199254740993"},
+		{name: "spelling zeros do not consume precision", decl: "c bigint default 0000000000000000000000000000000000000000000000000000000000000002.0", want: "2"},
+		{name: "exponent keeps existing admission", decl: "c int default 2e0", want: "2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			value, err := buildDDLColumnDefault(t, testutil.NewProcess(t), tc.decl)
+			require.NoError(t, err)
+			requireDDLIntegerDefault(t, value, tc.want)
+		})
+	}
+}
+
+func TestDDLExactPlainDecimalIntegerDefaultRejections(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		decl string
+	}{
+		{name: "positive nonintegral", decl: "c int default 2.5"},
+		{name: "negative nonintegral", decl: "c int default -2.5"},
+		{name: "tinyint overflow", decl: "c tinyint default 128.0"},
+		{name: "tinyint underflow", decl: "c tinyint default -129.0"},
+		{name: "unsigned tinyint overflow", decl: "c tinyint unsigned default 256.0"},
+		{name: "unsigned negative", decl: "c int unsigned default -1.0"},
+		{name: "bigint overflow", decl: "c bigint default 9223372036854775808.0"},
+		{name: "bigint underflow", decl: "c bigint default -9223372036854775809.0"},
+		{name: "bigint unsigned overflow", decl: "c bigint unsigned default 18446744073709551616.0"},
+		{name: "string stays unexpanded", decl: "c int default '2.0'"},
+		{name: "invalid string stays rejected", decl: "c int default 'abc'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := buildDDLColumnDefault(t, testutil.NewProcess(t), tc.decl)
+			require.Error(t, err)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidDefault), "want ER_INVALID_DEFAULT, got %v", err)
+		})
+	}
+}
+
+func TestDDLExactPlainDecimalIntegerDefaultPersistedReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		decl   string
+		origin string
+		want   string
+	}{
+		{name: "positive", decl: "c int default 2.0", origin: "2.0", want: "2"},
+		{name: "negative", decl: "c bigint default -9223372036854775808.0", origin: "-9223372036854775808.0", want: "-9223372036854775808"},
+		{name: "unary plus", decl: "c int default +2.00", origin: "+2.00", want: "2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			column := parseDDLDefaultColumn(t, tc.decl)
+			typ, err := getTypeFromAst(proc.Ctx, column.Type)
+			require.NoError(t, err)
+			authored, err := buildDefaultExprWithColumnsObserved(proc.Ctx, column, typ, proc, nil, defaultExprForDDL, nil)
+			require.NoError(t, err)
+			requireDDLIntegerDefault(t, authored, tc.want)
+			require.Equal(t, tc.origin, authored.OriginString)
+
+			verified, err := buildDefaultExprWithColumnsObserved(proc.Ctx, column, typ, proc, nil, defaultExprForPersistedVerification, nil)
+			require.NoError(t, err, "the persisted origin must rebind without the authoring-only context")
+			requireDDLIntegerDefault(t, verified, tc.want)
+
+			restored, err := getDefaultExpr(proc.Ctx, &ColDef{Name: "c", Typ: typ, Default: authored}, "")
+			require.NoError(t, err, "DML must restore the folded persisted integer expression")
+			requireDDLIntegerDefault(t, &plan.Default{Expr: restored}, tc.want)
+		})
+	}
+}
