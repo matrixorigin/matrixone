@@ -200,6 +200,7 @@ type seqRouteExec struct {
 	blockOnCtx       bool
 	probeLockHeld    bool
 	allocLockBlocked bool
+	lockWait         time.Duration
 	attempts         int
 	probeAttempts    int
 	execs            int
@@ -215,7 +216,7 @@ func (e *seqRouteExec) Exec(_ context.Context, sql string, opts executor.Options
 	return e.state.execSQL(e.mp, sql)
 }
 
-func (e *seqRouteExec) ExecTxn(ctx context.Context, fn func(executor.TxnExecutor) error, _ executor.Options) error {
+func (e *seqRouteExec) ExecTxn(ctx context.Context, fn func(executor.TxnExecutor) error, opts executor.Options) error {
 	if ctx.Value(seqProbeCtxMarkKey{}) != nil {
 		e.probeAttempts++
 		te := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
@@ -226,6 +227,7 @@ func (e *seqRouteExec) ExecTxn(ctx context.Context, fn func(executor.TxnExecutor
 		}, e.autoTxn)
 		return fn(te)
 	}
+	e.lockWait = opts.LockWaitTimeout()
 	e.attempts++
 	if e.inspectTxnCtx != nil {
 		e.inspectTxnCtx(ctx)
@@ -412,12 +414,19 @@ func (f *seqRouteFixture) expectWorkspaceShadowedDatabase() {
 	f.autoDB.EXPECT().GetDatabaseId(gomock.Any()).Return("dbid-old-committed").AnyTimes()
 }
 
-// expectStaleCommittedRelation resolves the same committed database but a
-// DIFFERENT committed relation id: the generation changed underneath the
-// caller's resolution (a committed drop+recreate between resolution and the
-// attempt). Routing must retry bounded with re-resolution and must never
-// send this committed-generation shape to the in-caller route.
-func (f *seqRouteFixture) expectStaleCommittedRelation() {
+type sequenceWorkspace struct {
+	client.Workspace
+	created uint64
+}
+
+func (w sequenceWorkspace) IsTableCreatedInTxn(id uint64) bool {
+	return w.created == id
+}
+
+// The committed name still resolves, but its physical ID differs from
+// the caller's. Only a creation in the caller's workspace permits local use.
+func (f *seqRouteFixture) expectDifferentRelation(created uint64) {
+	f.callerTxn.EXPECT().GetWorkspace().Return(sequenceWorkspace{created: created}).AnyTimes()
 	f.eng.EXPECT().Database(gomock.Any(), "db", txnIdentity{f.autoTxn}).Return(f.autoDB, nil).AnyTimes()
 	f.autoDB.EXPECT().GetDatabaseId(gomock.Any()).Return(f.dbID).AnyTimes()
 	f.autoDB.EXPECT().Relation(gomock.Any(), "seq", nil).Return(f.autoRel, nil).AnyTimes()
@@ -846,6 +855,11 @@ func TestNextvalTransactionLocalProbeMissRaisesObligation(t *testing.T) {
 		require.Equal(t, []string{"update `db`.`seq` set is_called = true"}, f.state.recordedUpdates())
 	}
 
+	t.Run("own replacement shadows a committed relation", func(t *testing.T) {
+		f := newSeqRouteFixture(t, 7, newSeqMetadataState(10, 1, 100, 10, 3, false, false))
+		f.expectDifferentRelation(f.relID)
+		run(t, f)
+	})
 	t.Run("database probe miss ErrNoSuchTable", func(t *testing.T) {
 		f := newSeqRouteFixture(t, 7, newSeqMetadataState(10, 1, 100, 10, 3, false, false))
 		f.expectLocalDatabaseMiss(moerr.NewNoSuchTableNoCtx("db", "seq"))
@@ -962,7 +976,7 @@ func TestSetvalAutonomousIsCalledNormalization(t *testing.T) {
 		f.expectCommittedRoute()
 
 		_, err := setvalRow(f.proc, "200", true)
-		require.ErrorContains(t, err, "Set value is not in range")
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
 		require.Equal(t, 1, f.exec.attempts)
 		require.Empty(t, f.state.recordedUpdates())
 		require.Empty(t, f.proc.GetSessionInfo().SeqAddValues)
@@ -1052,7 +1066,7 @@ func TestSetvalLocalFailedBoundaryLeavesObligation(t *testing.T) {
 	}))
 
 	_, err := setvalRow(f.proc, "200", true)
-	require.ErrorContains(t, err, "Set value is not in range")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
 	requireObligation(t, f.proc, 7, 10, 10, false)
 
 	value, err := nextvalRow(f.proc)
@@ -1218,7 +1232,7 @@ func TestStaleCommittedRelationRetriesBoundedNeverLocal(t *testing.T) {
 
 	t.Run("nextval", func(t *testing.T) {
 		f := newSeqRouteFixture(t, 7, newSeqMetadataState(1, 1, 100, 1, 1, false, false))
-		f.expectStaleCommittedRelation()
+		f.expectDifferentRelation(f.relID + 5000)
 
 		_, err := nextvalRow(f.proc)
 		require.ErrorContains(t, err, "sequence db.seq: allocation could not acquire")
@@ -1230,7 +1244,7 @@ func TestStaleCommittedRelationRetriesBoundedNeverLocal(t *testing.T) {
 	})
 	t.Run("setval", func(t *testing.T) {
 		f := newSeqRouteFixture(t, 7, newSeqMetadataState(1, 1, 100, 1, 1, false, true))
-		f.expectStaleCommittedRelation()
+		f.expectDifferentRelation(f.relID + 5000)
 
 		_, err := setvalRow(f.proc, "60", true)
 		require.ErrorContains(t, err, "sequence db.seq: allocation could not acquire")
@@ -1428,6 +1442,112 @@ func TestSeqAutonomousAttemptCtxBoundsEngineResolution(t *testing.T) {
 		require.Less(t, elapsed, 3*time.Second,
 			"caller cancellation unblocked the resolution at once")
 	})
+}
+
+func TestEmitFromRowExhaustionDiagnostic(t *testing.T) {
+	row := func(domain SequenceDomain, last, minv, maxv uint64, incr int64, cycle bool) seqRowData {
+		return seqRowData{
+			domain: domain, last: last, minv: minv, maxv: maxv,
+			incr: incr, cycle: cycle, isCalled: true,
+		}
+	}
+	tests := []struct {
+		name    string
+		row     seqRowData
+		want    seqEmission
+		wantErr string
+	}{
+		{
+			name:    "int16 descending ordinary exhaustion",
+			row:     row(SeqDomainInt16, seqBits(int16(1)), seqBits(int16(1)), seqBits(int16(3)), -1, false),
+			wantErr: "Reached minimum value of sequence s",
+		},
+		{
+			name:    "int32 descending large step",
+			row:     row(SeqDomainInt32, seqBits(int32(0)), seqBits(int32(-10)), seqBits(int32(10)), -11, false),
+			wantErr: "Reached minimum value of sequence s",
+		},
+		{
+			name:    "int64 descending arithmetic underflow",
+			row:     row(SeqDomainInt64, seqBits(int64(math.MinInt64+1)), seqBits(int64(math.MinInt64)), seqBits(int64(10)), -2, false),
+			wantErr: "Reached minimum value of sequence s",
+		},
+		{
+			name:    "uint16 descending oversized step",
+			row:     row(SeqDomainUint16, seqBits(uint16(10)), seqBits(uint16(1)), seqBits(uint16(20)), -65536, false),
+			wantErr: "Reached minimum value of sequence s",
+		},
+		{
+			name:    "uint32 descending oversized step",
+			row:     row(SeqDomainUint32, seqBits(uint32(10)), seqBits(uint32(1)), seqBits(uint32(20)), -4294967296, false),
+			wantErr: "Reached minimum value of sequence s",
+		},
+		{
+			name:    "uint64 descending arithmetic underflow",
+			row:     row(SeqDomainUint64, seqBits(uint64(10)), seqBits(uint64(1)), seqBits(uint64(20)), -11, false),
+			wantErr: "Reached minimum value of sequence s",
+		},
+		{
+			name:    "int32 ascending maximum is unchanged",
+			row:     row(SeqDomainInt32, seqBits(int32(3)), seqBits(int32(1)), seqBits(int32(3)), 1, false),
+			wantErr: "Reached maximum value of sequence s",
+		},
+		{
+			name:    "uint16 ascending oversized step is unchanged",
+			row:     row(SeqDomainUint16, seqBits(uint16(10)), seqBits(uint16(1)), seqBits(uint16(20)), 65536, false),
+			wantErr: "Reached maximum value of sequence s",
+		},
+		{
+			name:    "uint64 ascending arithmetic overflow is unchanged",
+			row:     row(SeqDomainUint64, seqBits(uint64(math.MaxUint64)), seqBits(uint64(0)), seqBits(uint64(math.MaxUint64)), 1, false),
+			wantErr: "Reached maximum value of sequence s",
+		},
+		{
+			name: "int16 descending large step cycles to maximum",
+			row:  row(SeqDomainInt16, seqBits(int16(0)), seqBits(int16(-10)), seqBits(int16(10)), -11, true),
+			want: seqEmission{bits: seqBits(int16(10)), wrapped: true},
+		},
+		{
+			name: "uint16 descending oversized step cycles to maximum",
+			row:  row(SeqDomainUint16, seqBits(uint16(10)), seqBits(uint16(1)), seqBits(uint16(20)), -65536, true),
+			want: seqEmission{bits: seqBits(uint16(20)), wrapped: true},
+		},
+		{
+			name: "int64 descending underflow cycles to maximum",
+			row:  row(SeqDomainInt64, seqBits(int64(math.MinInt64+1)), seqBits(int64(math.MinInt64)), seqBits(int64(10)), -2, true),
+			want: seqEmission{bits: seqBits(int64(10)), wrapped: true},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			original := tt.row
+			got, err := emitFromRow(context.Background(), tt.row, "s")
+			require.Equal(t, original, tt.row, "the metadata row is unchanged")
+			if tt.wantErr != "" {
+				require.EqualError(t, err, "internal error: "+tt.wantErr)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal))
+				require.Equal(t, seqEmission{}, got)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestNextvalCommittedMinExhaustionIsAtomic(t *testing.T) {
+	f := newSeqRouteFixture(t, 7, newSeqMetadataState(1, 1, 10, 1, -1, false, true))
+	f.expectCommittedRoute()
+
+	_, err := nextvalRow(f.proc)
+	require.EqualError(t, err, "internal error: Reached minimum value of sequence seq")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal))
+	require.Equal(t, 1, f.exec.attempts, "range exhaustion is not retryable")
+	require.Empty(t, f.state.recordedUpdates())
+	require.Equal(t, int64(1), f.state.last)
+	require.True(t, f.state.called)
+	require.Empty(t, f.proc.GetSessionInfo().SeqAddValues)
+	require.Empty(t, f.proc.GetSessionInfo().SeqLastValue[0])
 }
 
 // Burst oracles (design §6 bulk gate): the vector's rows share one identity,

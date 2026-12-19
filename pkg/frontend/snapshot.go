@@ -160,6 +160,7 @@ var (
 		icebergsql.TablePublishJobs:     systemCatalogRestoreCopy,
 		icebergsql.TableOrphanFiles:     systemCatalogRestoreCopy,
 		icebergsql.TableMaintenanceJobs: systemCatalogRestoreCopy,
+		catalog.HiveCatalogs:            systemCatalogRestoreCopy,
 		sqlmongodb.TableConnections:     systemCatalogRestoreCopy,
 
 		"mo_sessions":       systemCatalogRestoreSkip,
@@ -306,6 +307,26 @@ func snapshotTableIdentifiers(ctx context.Context, object tree.ObjectInfo) (stri
 		return "", "", moerr.NewInternalErrorf(ctx, "invalid table name %s", object.ObjName)
 	}
 	return objects[0], objects[1], nil
+}
+
+// Use the effective account after publication routing. A sys catalog scan
+// can see other accounts' databases with the same name.
+func resolveSnapshotDatabaseID(ctx context.Context, bh BackgroundExec, dbName string) (uint64, error) {
+	sql, err := getSqlForCheckDatabaseByAccount(ctx, dbName)
+	if err != nil {
+		return 0, err
+	}
+	results, err := executeSQLInBackgroundSession(ctx, bh, sql)
+	if err != nil {
+		return 0, err
+	}
+	if !execResultArrayHasData(results) {
+		return 0, moerr.NewInternalErrorf(ctx, "database %s does not exist", dbName)
+	}
+	if len(results) != 1 || results[0].GetRowCount() != 1 {
+		return 0, moerr.NewInternalErrorf(ctx, "ambiguous snapshot database %s", dbName)
+	}
+	return results[0].GetUint64(ctx, 0, 0)
 }
 
 func doCreateSnapshot(ctx context.Context, ses *Session, stmt *tree.CreateSnapShot) (err error) {
@@ -604,37 +625,7 @@ func doCreateSnapshot(ctx context.Context, ses *Session, stmt *tree.CreateSnapSh
 			return moerr.NewInternalError(ctx, fmt.Sprintf("can not create snapshot for system database %s", databaseName))
 		}
 
-		// Original logic for non-publication snapshot
-		getDatabaseIdFunc := func(dbName string) (dbId uint64, rtnErr error) {
-			var erArray []ExecResult
-			sql, rtnErr = getSqlForCheckDatabase(ctx, dbName)
-			if rtnErr != nil {
-				return 0, rtnErr
-			}
-			bh.ClearExecResultSet()
-			rtnErr = bh.Exec(ctx, sql)
-			if rtnErr != nil {
-				return 0, rtnErr
-			}
-
-			erArray, rtnErr = getResultSet(ctx, bh)
-			if rtnErr != nil {
-				return 0, rtnErr
-			}
-
-			if execResultArrayHasData(erArray) {
-				for i := uint64(0); i < erArray[0].GetRowCount(); i++ {
-					dbId, rtnErr = erArray[0].GetUint64(ctx, i, 0)
-					if rtnErr != nil {
-						return 0, rtnErr
-					}
-				}
-			} else {
-				return 0, moerr.NewInternalErrorf(ctx, "database %s does not exist", dbName)
-			}
-			return dbId, rtnErr
-		}
-		objId, err = getDatabaseIdFunc(databaseName)
+		objId, err = resolveSnapshotDatabaseID(ctx, bh, databaseName)
 		if err != nil {
 			return err
 		}

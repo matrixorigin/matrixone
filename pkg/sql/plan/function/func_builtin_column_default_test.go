@@ -56,6 +56,12 @@ func Test_BuiltIn_MoShowVisibleBinColumnDefault(t *testing.T) {
 		{origin: "9", want: "9"},
 		{origin: "current_timestamp()", want: "current_timestamp()"},
 		{origin: "(json_array())", want: "(json_array())"},
+		{origin: "('draft') collate utf8mb4_general_ci", want: "draft"},
+		{origin: "'draft' COLLATE binary", want: "draft"},
+		{origin: "('it''s') COLLATE `utf8mb4_bin`", want: "it's"},
+		{origin: "('draft' + 'x') collate utf8mb4_bin", want: "('draft' + 'x') collate utf8mb4_bin"},
+		{origin: "('draft') collate utf8mb4_bin + 1", want: "('draft') collate utf8mb4_bin + 1"},
+		{origin: "'x' collate", want: "'x' collate"},
 		{origin: "('x')", want: "('x')"},
 		{origin: "'a' 'b'", want: "'a' 'b'"},
 	} {

@@ -279,7 +279,7 @@ func TestFrontendExpressionContextAcrossRequests(t *testing.T) {
 // tenant. Planning must preserve that read scope through compilation without
 // carrying it into the next frontend request.
 func TestShowPitrPreservesTenantRouting(t *testing.T) {
-	RunBaseClusterTests(t, func(c Cluster) {
+	RunSingleCNBaseClusterTests(t, func(c Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
 		cn, err := c.GetCNService(0)

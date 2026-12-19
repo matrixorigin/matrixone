@@ -16,9 +16,10 @@ package vector
 
 import (
 	"bytes"
+	"io"
+	"math"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 )
 
@@ -141,48 +142,67 @@ func (v *Vector) unmarshalBinaryV1(data []byte) error {
 	if data[0] > CONSTANT {
 		return moerr.NewInvalidInputNoCtx("invalid legacy vector class")
 	}
+	cursor := vectorBinaryCursor{data: data, offset: 1 + types.TSize}
+	length, err := cursor.readUint32()
+	if err != nil {
+		return err
+	}
+	if uint64(length) > uint64(math.MaxInt) {
+		return moerr.NewInvalidInputNoCtx("vector length exceeds platform limit")
+	}
+	vectorData, err := cursor.readSized()
+	if err != nil {
+		return err
+	}
+	area, err := cursor.readSized()
+	if err != nil {
+		return err
+	}
+	nullData, err := cursor.readSized()
+	if err != nil {
+		return err
+	}
+	sorted, err := cursor.read(1)
+	if err != nil {
+		return err
+	}
+
 	v.class = int(data[0])
-	data = data[1:]
-
-	// read typ
 	v.typ = typ
-	data = data[types.TSize:]
-
-	// read length
-	v.length = int(types.DecodeUint32(data[:4]))
-	// capacity is lenght, as this is a nocopy unmarshal.
-	data = data[4:]
-
-	// read data
-	dataLen := types.DecodeUint32(data[:4])
-	data = data[4:]
-	if dataLen > 0 {
-		v.data = data[:dataLen]
-		data = data[dataLen:]
+	v.length = int(length)
+	if len(vectorData) > 0 {
+		v.data = vectorData
 	}
-
-	// read area
-	areaLen := types.DecodeUint32(data[:4])
-	data = data[4:]
-	if areaLen > 0 {
-		v.area = data[:areaLen]
-		data = data[areaLen:]
+	if len(area) > 0 {
+		v.area = area
 	}
-
-	// read nsp
-	nspLen := types.DecodeUint32(data[:4])
-	data = data[4:]
-	if nspLen > 0 {
-		// The null bitmap is private even for a read-only vector.
-		if err := v.nsp.ReadNoCopyV1(bytes.Clone(data[:nspLen])); err != nil {
+	if len(nullData) > 0 {
+		if err := validateVectorNullBitmapV1(nullData); err != nil {
 			return err
 		}
-		data = data[nspLen:]
-	} else {
-		v.nsp.Reset()
+		// The null bitmap is private even for a read-only vector.
+		if err := v.nsp.ReadNoCopyV1(bytes.Clone(nullData)); err != nil {
+			return err
+		}
 	}
+	v.sorted = types.DecodeBool(sorted)
+	return nil
+}
 
-	v.sorted = types.DecodeBool(data[:1])
-
+// V1 stores a reserved uint32 followed by the bit and byte lengths as uint64s.
+// The bitmap decoder assumes the header and all declared words are present.
+func validateVectorNullBitmapV1(data []byte) error {
+	const headerSize = 4 + 8 + 8
+	if len(data) < headerSize {
+		return io.ErrUnexpectedEOF
+	}
+	bitLen := types.DecodeUint64(data[4:12])
+	byteLen := types.DecodeUint64(data[12:headerSize])
+	if byteLen > uint64(len(data)-headerSize) {
+		return io.ErrUnexpectedEOF
+	}
+	if byteLen%8 != 0 || bitLen > byteLen*8 {
+		return moerr.NewInvalidInputNoCtx("invalid legacy vector null bitmap")
+	}
 	return nil
 }

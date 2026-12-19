@@ -163,28 +163,74 @@ upgrade and multi-CN packages are selected and every package is classified as
 ordinary. Unsupported flags, unknown packages or preparation failures keep the
 complete ordinary execution path before tests start.
 
-### Race detector scope in the pooled wave
+### Race detector scope: rotation
 
-Most embedded-cluster roots drive a cluster through SQL one statement at a
-time. Under `-race` such a root costs several times the CPU (about 7x for
-`pkg/tests/dml`) without detecting more than a root whose own code runs work
-concurrently. With `UT_EMBEDDED_RACE_SCOPE=racy` (the default) the prebuild also
-compiles each package without `-race`. Before dispatch,
-[racyroots](../../optools/racyroots/main.go) classifies the roots from source: a
-root is racy when its body, closures or test helpers (the package's test files
-and `pkg/tests` packages) start a goroutine, use `errgroup` or `sync.WaitGroup`,
-call a `Go` method, `time.AfterFunc` or `context.AfterFunc`, or call
-`Parallel`. A `// ut:race` line in the root's doc comment marks a root whose
-concurrency is inside the server, such as parallel operators or interleaved
-sessions. Files with a `race` build constraint stay under `-race`.
+Every test is treated alike. Whether a test's own code starts goroutines says
+nothing about whether the code it drives can race, so no test runs under
+`-race` on every PR. A PR runs a rotating, cost-balanced 1/16 of the race
+work; the nightly run puts everything under `-race`.
 
-Every pooled job then runs its roots from the binary without `-race` and skips
-its package's racy roots; one extra job per package runs exactly those roots
-from the race binary. The cost profile stays measured under `-race`; jobs
-without it are ordered at `1/UT_NORACE_COST_DIVISOR` of their profiled cost.
-A failed build without `-race`, a classifier failure or
-`UT_EMBEDDED_RACE_SCOPE=all` keeps every root under `-race`. Packages outside
-the embedded-cluster wave always run under `-race`.
+**Buckets.** [racyroots](../../optools/racyroots/main.go) splits a stage's
+units into `UT_RACE_ROTATION` (default 16) fixed buckets. Profiled units
+(`UT_RACE_COST_PROFILE` per root, `UT_LIGHT_COST_PROFILE` per package) are
+spread longest-first, each into the bucket with the least cost so far, so
+every bucket carries about 1/16 of the stage's profiled race cost and no
+bucket collects the few very expensive units. An unprofiled unit goes to the
+bucket an FNV-1a hash of its key picks. The partition depends only on
+checked-in sources and profiles, never on the seed; `UT_RACE_ROTATION_SEED`
+only picks the bucket, the same bucket index in every stage. The seed
+defaults to `pr-<number>` from the GitHub event that started the run, else
+the commit under test, else the UTC date. A PR keeps its bucket for its whole
+life: neither a rerun nor a new push (an empty commit, an amend, a rebase)
+changes which tests run under `-race`, so a race cannot be dodged by
+retrying. `0` runs no rotated test under `-race`; `1` runs all of them.
+
+**Touched tests always race.** On top of the bucket, the tests a pull
+request touches run under `-race` on every run of that PR
+(`UT_RACE_TOUCHED=1`, the default). run_ut.sh diffs `*_test.go` from the
+merge base with the PR's base commit (from the GitHub event; a shallow
+checkout fetches the base and deepens until the merge base resolves) and
+passes the diff to `racyroots -touched`:
+
+- a root is touched when its own lines changed, or when it reaches a changed
+  declaration of the same package's test files (a helper, a helper's helper,
+  a test table, a type, a method) through the names it mentions; names are
+  matched without types, which can only add tests;
+- a changed `TestMain` or `init` touches every root of the package; a new
+  (or renamed) test file touches all its roots; deleted files and import-only
+  edits touch nothing;
+- a package run by `go test` (light, HNSW, resource-heavy) is touched when
+  any of its test files changed, and races whole.
+
+Helpers in other packages (shared test utilities) and production code are
+not followed. Editing a test can only add race coverage, so this cannot be
+used to dodge the bucket. Outside a PR, `UT_RACE_TOUCHED_BASE` (a local ref
+such as `upstream/main`) or `UT_RACE_TOUCHED_DIFF` (a ready unified diff)
+supplies the change; without one, or when the merge base cannot be found,
+only the bucket races.
+
+**Units per stage (`UT_RACE_SCOPE=rotate`).**
+
+| Stage | Unit | Without `-race` |
+| --- | --- | --- |
+| light, HNSW, resource-heavy (`go test` over packages) | package | a second `go test` over the other packages (`go_test_race_rotated`) |
+| engine, plan (prebuilt binary, sharded) | root | shards run a binary built without `-race` and skip the bucket; one more job/shard runs the bucket from the race binary |
+| embedded-cluster pool, issues included | root | every pooled job runs the binary built without `-race` and skips the bucket; one more job per package runs it |
+
+Packages rotate whole where `go test` runs them, so each is still compiled
+once. Engine and plan rotate per root because each is too large to be one
+unit of a balanced bucket. A failed build without `-race`, a racyroots
+failure, unexpected racyroots output, `UT_RACE_SCOPE=all` and the unpooled
+fallback layouts (issues outside the pool, batched embedded fallback) keep
+everything under `-race`. The pool's cost profile stays measured under
+`-race`; its jobs without it are ordered at `1/UT_NORACE_COST_DIVISOR` of
+their profiled cost.
+
+**Nightly (`UT_NIGHTLY=1`).** [ut-race-nightly](../../.github/workflows/ut-race-nightly.yaml)
+runs the UT suite on main every day. A `schedule` or `workflow_dispatch`
+event sets `UT_NIGHTLY=1`: `UT_RACE_SCOPE` defaults to `all`,
+run_ut.sh doubles the per-package `UT_TIMEOUT` and Make doubles
+`UT_HARD_TIMEOUT` to 240 minutes.
 
 ## Native preparation and temporary linking
 
@@ -295,7 +341,7 @@ evidence, not approval to change current defaults.
 | --- | --- |
 | Make/CI budgets, group precedence and stage scheduling | [Scheduler tests](../../optools/ut_schedule_test.go) |
 | Prebuilt execution, high-footprint admission, fallback and deadlines | [Embedded scheduler tests](../../optools/ut_embedded_schedule_test.go) |
-| Race detector scope: classification, job split and fallbacks | [Race scope tests](../../optools/ut_race_scope_test.go) and [classifier tests](../../optools/racyroots/main_test.go) |
+| Race detector scope: rotation, nightly mode, job split and fallbacks | [Race scope tests](../../optools/ut_race_scope_test.go) and [racyroots tests](../../optools/racyroots/main_test.go) |
 | Inventory, batch partition, remaining-budget fallback and helper ownership | [Inventory tests](../../optools/ut_inventory_test.go) |
 | Forced cleanup, status 125 and stale process identity | [Cleanup tests](../../optools/ut_schedule_cleanup_test.go) |
 | Atomic report transfer, native preparation and diagnostic summaries | [Tool tests](../../optools/ut_tools_test.go) and [native owner](../../optools/ut_native_test.go) |

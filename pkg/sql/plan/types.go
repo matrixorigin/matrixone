@@ -449,10 +449,9 @@ type QueryBuilder struct {
 	// user-written reference to the same name keeps its typed ambiguity.
 	syntheticStarOrdinals map[*tree.UnresolvedName]syntheticStarOrdinal
 
-	// mixedDomainCoalesce is set when the statement binds a binary-typed
-	// COALESCE that can return a text value; see coalesce_text_domain.go.
-	mixedDomainCoalesce bool
-	updateTargetScope   *updateTargetScope
+	// Only binary string selectors can require projected text masks.
+	binarySelectors   bool
+	updateTargetScope *updateTargetScope
 
 	// DELETE owns these generated scan identities. Optimizer consumers must
 	// revalidate the binding and table after join rewrites.
@@ -549,6 +548,9 @@ type QueryBuilder struct {
 	preserveInsertProjection    map[int32]struct{}
 	preserveScanProjection      map[int32]struct{}
 	positionalSinkScans         map[int32]struct{}
+	logicalDeleteSteps          map[uint64][]replaceDeleteSource
+	recursiveUpdateSteps        map[uint64][]recursiveUpdateSource
+	deferredGeneratedFkGuards   []func(replaceTarget *replaceTargetInfo) error
 	// fullTableUpdateLockTargets contains only the exclusive targets admitted for
 	// an unrestricted, single-target UPDATE after complete-keyspace and lock-order
 	// checks. Planner-local metadata lets the final cardinality pass choose table
@@ -1118,6 +1120,9 @@ type BindContext struct {
 	// The generated plan consumes the provenance by materializing an ordinary
 	// numeric sort expression, so this metadata never crosses the plan wire.
 	mysqlSpecialOrderTypes map[int32]*plan.Type
+	// compoundOrderInputTag identifies the set output while binding its ORDER BY.
+	// Reversible display values from this input can supply scalar numeric keys.
+	compoundOrderInputTag int32
 	// mysqlSpecialCanonicalTypes records outputs whose SQL-visible value has
 	// already passed through GROUP BY or DISTINCT and must be canonically
 	// re-encoded when a persisted View exposes an ENUM/SET catalog type.
@@ -1600,6 +1605,11 @@ type LimitBinder struct {
 
 type PartitionBinder struct {
 	baseBinder
+	// stored is set when the binder re-binds a table's stored partition
+	// definition (ADD PARTITION, and a CREATE that replays a table: LIKE,
+	// CLONE, TRUNCATE, a copying ALTER), which may call a user-defined
+	// function created before new definitions refused them.
+	stored bool
 }
 
 // SetBinder for 'set @var = expr'

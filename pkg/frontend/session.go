@@ -364,6 +364,11 @@ type Session struct {
 	expiredTime time.Time
 
 	planCache *planCache
+	// routineCheckedPlan is the plan of a one-statement cached input whose
+	// routine dependencies the cache lookup has just validated; the
+	// statement's own check of them takes it, and so does not read the
+	// catalog again.
+	routineCheckedPlan *plan.Plan
 
 	statsCacheMu       sync.Mutex
 	statsCache         *plan2.StatsCache

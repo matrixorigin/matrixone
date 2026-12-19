@@ -87,6 +87,9 @@ func TestWindowReusesGroupBucketOwnership(t *testing.T) {
 		lostPhysicalOwner bool
 	}{
 		{name: "same grouping key", eligible: true},
+		{name: "auto shares the stage across physical lanes", eligible: true, mcpu: 4, edit: func(_ *Compile, ns []*plan.Node) {
+			ns[3].SpillMem = 0
+		}},
 		{name: "parallel scope retains its owners", eligible: true, mcpu: 4},
 		{name: "logical shuffle but physical owner lost", eligible: true, lostPhysicalOwner: true},
 		{name: "different key", edit: func(_ *Compile, ns []*plan.Node) { ns[1].Stats.HashmapStats.ShuffleColIdx = 1 }},
@@ -111,9 +114,12 @@ func TestWindowReusesGroupBucketOwnership(t *testing.T) {
 				{NodeId: 3, NodeType: plan.Node_WINDOW, Children: []int32{2}, SpillMem: 512 << 20,
 					WinSpecList: []*plan.Expr{{Expr: &plan.Expr_W{W: &plan.WindowSpec{Name: "sum", WindowFunc: fn, PartitionBy: []*plan.Expr{col}}}}}},
 			}
-			c.pn = &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{Nodes: nodes, Steps: []int32{3}}}}
+			c.pn = &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{StmtType: plan.Query_SELECT, Nodes: nodes, Steps: []int32{3}}}}
 			if tc.edit != nil {
 				tc.edit(c, nodes)
+			}
+			if nodes[3].SpillMem == 0 {
+				setOwnedSetMembershipTestBudget(t, c, 4<<30)
 			}
 			part := c.windowGroupPartition(nodes[3], nodes)
 			if !tc.eligible {
@@ -167,8 +173,13 @@ func TestWindowReusesGroupBucketOwnership(t *testing.T) {
 				}
 				require.IsType(t, &partition.Partition{}, op)
 			}
-			require.LessOrEqual(t, spill, nodes[3].SpillMem)
-			require.Greater(t, spill, nodes[3].SpillMem-8)
+			if nodes[3].SpillMem == 0 {
+				require.Positive(t, spill)
+				require.LessOrEqual(t, spill, int64(512<<20))
+			} else {
+				require.LessOrEqual(t, spill, nodes[3].SpillMem)
+				require.Greater(t, spill, nodes[3].SpillMem-8)
+			}
 			require.True(t, proto.Equal(before, c.pn))
 		})
 	}

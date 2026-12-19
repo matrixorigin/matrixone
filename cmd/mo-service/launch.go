@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/backup"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
+	"github.com/matrixorigin/matrixone/pkg/common/xcall"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -236,8 +237,19 @@ func validateLaunchManifest(cfg *LaunchConfig) error {
 		{cfg.PythonUdfServiceConfigsFiles, metadata.ServiceType_PYTHON_UDF},
 	}
 	for _, manifest := range manifests {
-		if _, err := loadLaunchServiceConfigs(manifest.files, manifest.expected); err != nil {
+		configs, err := loadLaunchServiceConfigs(manifest.files, manifest.expected)
+		if err != nil {
 			return err
+		}
+		if manifest.expected == metadata.ServiceType_CN {
+			// The CNs of the process share the C UDF settings.
+			xcallConfigs := make([]xcall.Config, len(configs))
+			for i, cfg := range configs {
+				xcallConfigs[i] = cfg.XCall
+			}
+			if err := xcall.CheckUDFSettings(xcallConfigs...); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

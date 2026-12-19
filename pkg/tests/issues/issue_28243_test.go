@@ -21,7 +21,8 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
@@ -82,10 +83,6 @@ func TestIssue28243SetvalRejectsNarrowIntegerOverflow(t *testing.T) {
 			value    string
 			expected int64
 		}
-		type invalidSetvalValue struct {
-			value     string
-			errorText string
-		}
 		tests := []struct {
 			name        string
 			typ         string
@@ -94,7 +91,7 @@ func TestIssue28243SetvalRejectsNarrowIntegerOverflow(t *testing.T) {
 			startValue  string
 			validValue  string
 			validValues []validSetvalValue
-			invalid     []invalidSetvalValue
+			invalid     []string
 		}{
 			{
 				name:        "signed_smallint_configured_range",
@@ -104,7 +101,7 @@ func TestIssue28243SetvalRejectsNarrowIntegerOverflow(t *testing.T) {
 				startValue:  "10",
 				validValue:  "20",
 				validValues: []validSetvalValue{{"1", 1}, {"100", 100}},
-				invalid:     []invalidSetvalValue{{"65537", "Set value is not in range"}, {"-65535", "Set value is not in range"}},
+				invalid:     []string{"65537", "-65535"},
 			},
 			{
 				name:        "unsigned_smallint_type_range",
@@ -114,7 +111,7 @@ func TestIssue28243SetvalRejectsNarrowIntegerOverflow(t *testing.T) {
 				startValue:  "10",
 				validValue:  "20",
 				validValues: []validSetvalValue{{"0", 0}, {"65535", 65535}},
-				invalid:     []invalidSetvalValue{{"65536", "Set value is not in range"}, {"65537", "Set value is not in range"}, {"-1", "invalid syntax"}},
+				invalid:     []string{"65536", "65537", "-1"},
 			},
 			{
 				name:        "signed_int_configured_range",
@@ -124,7 +121,7 @@ func TestIssue28243SetvalRejectsNarrowIntegerOverflow(t *testing.T) {
 				startValue:  "10",
 				validValue:  "20",
 				validValues: []validSetvalValue{{"1", 1}, {"100", 100}},
-				invalid:     []invalidSetvalValue{{"4294967297", "Set value is not in range"}, {"-4294967295", "Set value is not in range"}},
+				invalid:     []string{"4294967297", "-4294967295"},
 			},
 			{
 				name:        "unsigned_int_type_range",
@@ -134,7 +131,7 @@ func TestIssue28243SetvalRejectsNarrowIntegerOverflow(t *testing.T) {
 				startValue:  "10",
 				validValue:  "20",
 				validValues: []validSetvalValue{{"0", 0}, {"4294967295", 4294967295}},
-				invalid:     []invalidSetvalValue{{"4294967296", "Set value is not in range"}, {"4294967297", "Set value is not in range"}, {"-1", "invalid syntax"}},
+				invalid:     []string{"4294967296", "4294967297", "-1"},
 			},
 			{
 				name:        "signed_smallint_type_range",
@@ -144,7 +141,7 @@ func TestIssue28243SetvalRejectsNarrowIntegerOverflow(t *testing.T) {
 				startValue:  "10",
 				validValue:  "20",
 				validValues: []validSetvalValue{{"-32768", -32768}, {"32767", 32767}},
-				invalid:     []invalidSetvalValue{{"32768", "Set value is not in range"}, {"-32769", "Set value is not in range"}},
+				invalid:     []string{"32768", "-32769"},
 			},
 		}
 
@@ -171,12 +168,12 @@ func TestIssue28243SetvalRejectsNarrowIntegerOverflow(t *testing.T) {
 
 				for _, invalid := range tc.invalid {
 					for _, isCalled := range []string{"true", "false"} {
-						statement := fmt.Sprintf("select setval('%s', %s, %s)", sequence, invalid.value, isCalled)
+						statement := fmt.Sprintf("select setval('%s', %s, %s)", sequence, invalid, isCalled)
 						_, err := conn.ExecContext(ctx, statement)
-						require.Error(t, err, "out-of-range SETVAL must fail: %s", statement)
-						if invalid.errorText != "" {
-							require.ErrorContains(t, err, invalid.errorText, "unexpected SETVAL error: %s", statement)
-						}
+						var sqlErr *mysql.MySQLError
+						require.ErrorAs(t, err, &sqlErr, "out-of-range SETVAL must fail: %s", statement)
+						require.Equal(t, moerr.ErrInvalidInput, sqlErr.Number, statement)
+						require.Contains(t, sqlErr.Message, fmt.Sprintf("between %s and %s", tc.minValue, tc.maxValue), statement)
 						last, called = queryState(t, fmt.Sprintf(
 							"select last_seq_num, is_called from `%s`.`%s`", dbName, sequence))
 						require.Equal(t, int64(10), last)

@@ -18,6 +18,8 @@ import (
 	"slices"
 	"testing"
 
+	starlarkudf "github.com/matrixorigin/matrixone/pkg/udf/starlark"
+
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -26,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/udf"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -35,22 +38,24 @@ import (
 // evaluation of a NULL row.
 func valueCallTestPick(t *testing.T, k int32) *plan.Expr {
 	t.Helper()
-	body := function.NewStarlarkRoutineBody("", "def main(a): return (a * 10, a + 1)")
+	body := starlarkudf.NewBody("", "def main(a): return (a * 10, a + 1)")
 	body.Returns = []function.ReturnValue{
 		function.NewReturnValue("", types.T_int64.ToType()),
 		function.NewReturnValue("", types.T_int64.ToType()),
 	}
-	raw, err := function.EncodeStarlarkRoutineBody(body)
+	raw, err := starlarkudf.EncodeBody(body)
 	require.NoError(t, err)
 	i64 := types.T_int64.ToType().PlanType()
 	return &plan.Expr{
 		Typ: i64,
 		Expr: &plan.Expr_F{F: &plan.Function{
 			Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.STARLARK_UDF, 0), ObjName: "__mo_starlark_udf"},
-			Args: []*plan.Expr{
-				{Typ: plan.Type{Id: int32(types.T_varchar), Width: 65535}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: raw}}}},
-				{Typ: i64, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}},
-				{Typ: i64, Expr: &plan.Expr_Col{Col: &plan.ColRef{}}},
+			Args: []*plan.Expr{{Typ: i64, Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}},
+			RoutineCall: &plan.RoutineCall{
+				Language:       udf.LanguageStarlark,
+				ArgumentTypes:  []*plan.Type{&i64},
+				ReturnType:     i64,
+				Implementation: &plan.RoutineCall_Sql{Sql: &plan.SqlRoutineImplementation{Body: raw}},
 			},
 			ReturnTypes: []*plan.Type{&i64, &i64},
 			ValueIndex:  k,
@@ -115,11 +120,11 @@ func countValueCalls(t *testing.T, arguments bool, executors ...ExpressionExecut
 		state.leader.evalFn = func(params []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 			counter.evals++
 			counter.rows = append(counter.rows, length)
-			counter.inputs = append(counter.inputs, vector.MustFixedColNoTypeCheck[int64](params[2])[:length]...)
+			counter.inputs = append(counter.inputs, vector.MustFixedColNoTypeCheck[int64](params[0])[:length]...)
 			return eval(params, result, proc, length)
 		}
 		if arguments {
-			state.leader.parameterExecutor[2] = &countingArgumentExecutor{ExpressionExecutor: state.leader.parameterExecutor[2], counter: counter}
+			state.leader.parameterExecutor[0] = &countingArgumentExecutor{ExpressionExecutor: state.leader.parameterExecutor[0], counter: counter}
 		}
 	}
 	return counter
@@ -602,7 +607,7 @@ func TestValueCallVolatileArguments(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	withArg := func(k int32, arg *plan.Expr) *plan.Expr {
 		e := valueCallTestPick(t, k)
-		e.GetF().Args[2] = arg
+		e.GetF().Args[0] = arg
 		return e
 	}
 	rand := dependentFunction(t, proc, "rand")
@@ -642,12 +647,12 @@ func TestValueCallAllocation(t *testing.T) {
 func TestValueCallGrouping(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	other := valueCallTestPick(t, 2)
-	other.GetF().Args[2] = dependentInt(5)
+	other.GetF().Args[0] = dependentInt(5)
 	groups := bindValueCalls(nil, dependentFunction(t, proc, "+", valueCallTestPick(t, 1), other))
 	require.Nil(t, groups)
-	// the NULL carrying the picked type is not compared
+	// the picked value's type is not compared
 	second := valueCallTestPick(t, 2)
-	second.GetF().Args[1].Typ = types.T_varchar.ToType().PlanType()
+	second.GetF().RoutineCall.ReturnType = types.T_varchar.ToType().PlanType()
 	groups = bindValueCalls(nil, valueCallTestPick(t, 1), second)
 	require.Len(t, groups, 2)
 

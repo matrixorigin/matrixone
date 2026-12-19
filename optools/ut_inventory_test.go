@@ -227,26 +227,55 @@ for ((i=0;i<${#shard_patterns[@]};i++)); do printf '%s\t%s\n' "${shard_patterns[
 
 func TestRaceInventorySharedFixtures(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	inventory, profile := filepath.Join(dir, "inventory"), filepath.Join(dir, "profile")
-	if err := os.WriteFile(inventory, []byte("TestA\nTestB\nTestC\nTestD\nTestE\nTestF\nTestNew"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	const names = "TestA\nTestB\nTestC\nTestD\nTestE\nTestF\nTestNew"
 	const costs = "pkg\tTestA\t60\tsingle-cn\npkg\tTestB\t60\tdual-cn\npkg\tTestC\t60\n" +
 		"pkg\tTestD\t40\tsingle-cn\npkg\tTestE\t40\tdual-cn\npkg\tTestF\t40\npkg\tTestGone\t900\tdual-cn"
+	// Three batches can separate both fixtures and private clusters. With
+	// only two, ordinary LPT must still schedule every root, including TestNew.
+	const want = "TestA,TestD,TestNew\nTestB,TestE\nTestC,TestF\nTestA,TestC,TestF\nTestB,TestD,TestE,TestNew\n"
+	checkFixtureBatches(t, names, costs, want, "3", "2")
+}
+
+func TestRaceInventoryFixtureRounding(t *testing.T) {
+	t.Parallel()
+	// Each pool has equal weight. Three independently rounded shares
+	// leave one batch unassigned for seven batches.
+	var names, costs strings.Builder
+	for i := range 9 {
+		fmt.Fprintf(&names, "Test%d\n", i)
+		tag := []string{"\tsingle-cn", "\tdual-cn", ""}[i%3]
+		fmt.Fprintf(&costs, "pkg\tTest%d\t10%s\n", i, tag)
+	}
+	// Both layouts must keep the three fixtures apart.
+	const want = "Test0\nTest3\nTest6\nTest1,Test7\nTest4\nTest2,Test8\nTest5\n" +
+		"Test0,Test6\nTest3\nTest1,Test4,Test7\nTest2,Test5,Test8\n"
+	checkFixtureBatches(t, names.String(), costs.String(), want, "7", "4")
+
+	// Forcing the two small pools into their own batches would leave
+	// three equal expensive roots together in the last batch.
+	const skew = "pkg\tTestA\t60\tsingle-cn\npkg\tTestB\t60\tsingle-cn\npkg\tTestC\t60\tsingle-cn\n" +
+		"pkg\tTestD\t1\tdual-cn\npkg\tTestE\t1\n"
+	checkFixtureBatches(t, "TestA\nTestB\nTestC\nTestD\nTestE", skew, "TestA,TestD\nTestB,TestE\nTestC\n", "3")
+}
+
+func checkFixtureBatches(t *testing.T, names, costs, want string, groups ...string) {
+	t.Helper()
+	dir := t.TempDir()
+	inventory, profile := filepath.Join(dir, "inventory"), filepath.Join(dir, "profile")
+	if err := os.WriteFile(inventory, []byte(names), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(profile, []byte(costs), 0600); err != nil {
 		t.Fatal(err)
 	}
-	out, err := exec.Command("bash", "-uc", `source ./ut_tools.bash
-for groups in 3 2; do
+	args := []string{"-uc", `source ./ut_tools.bash
+for groups in "${@:3}"; do
     partition_race_test_inventory "$1" "$groups" cost-lpt pkg "$2" || exit $?
     for pattern in "${shard_patterns[@]}"; do
         grep -E "$pattern" "$1" | paste -sd, -
     done
-done`, "bash", inventory, profile).CombinedOutput()
-	// Three batches can separate both fixtures and private clusters. With
-	// only two, ordinary LPT must still schedule every root, including TestNew.
-	const want = "TestA,TestD,TestNew\nTestB,TestE\nTestC,TestF\nTestA,TestC,TestF\nTestB,TestD,TestE,TestNew\n"
+done`, "bash", inventory, profile}
+	out, err := exec.Command("bash", append(args, groups...)...).CombinedOutput()
 	if err != nil || string(out) != want {
 		t.Fatalf("fixture partition: %v\n%s", err, out)
 	}
@@ -638,7 +667,9 @@ else
  finish_light_race || status=$?
  [[ -z "$LIGHT_RACE_JOB_PID" && "$LIGHT_RACE_DRAIN_FAILED" == 0 ]] || exit 91
 fi
-[[ "$(<"$CASE_DIR/killed-helper.pid")" == "$owner_pid" ]] || exit 99
+# The light owner is the race-rotation wrapper; go test is its child.
+read -r killed_pid killed_parent < "$CASE_DIR/killed-helper.pid"
+[[ "$killed_pid" == "$owner_pid" || ( "$OWNER" == light && "$killed_parent" == "$owner_pid" ) ]] || exit 99
 [[ "$status" == 137 ]] || exit 92
 ! ut_drain_failed || exit 93
 start_ut_command serial later true || exit 94
@@ -649,7 +680,7 @@ if [[ "$PID_MODE" == fallback ]]; then unset BASHPID; fi
 if [[ "$1" == version ]]; then exit 0; fi
 [[ "$1" == test ]] || exit 96
 fixture_self_pid fixture_pid
-printf '%s\n' "$fixture_pid" > "$CASE_DIR/killed-helper.pid"
+printf '%s %s\n' "$fixture_pid" "$PPID" > "$CASE_DIR/killed-helper.pid"
 kill -KILL "$fixture_pid"
 `
 				out, err := scheduleHarnessWithMock(t, script, mock, "OWNER="+owner, "PID_MODE="+pidMode)

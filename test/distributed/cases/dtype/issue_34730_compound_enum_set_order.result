@@ -1,0 +1,129 @@
+drop database if exists compound_enum_set_order;
+create database compound_enum_set_order;
+use compound_enum_set_order;
+create table enum_values (x enum('10','2'));
+insert into enum_values values ('2'),('10');
+create table set_values (x set('10','2'));
+insert into set_values values ('2'),('10'),('10,2');
+create table destination (v varchar(10));
+select x from enum_values union all select null order by x+0;
+-- @metacmp(true)
+➤ x[12,65535,0]  𝄀
+null  𝄀
+10  𝄀
+2
+select x from enum_values union all select null order by x+0 limit 1;
+➤ x[12,65535,0]  𝄀
+null
+select x from enum_values union all select null order by x+0 limit 1 offset 1;
+➤ x[12,65535,0]  𝄀
+10
+select x from enum_values union all select null order by x+0 limit 1 offset 2;
+➤ x[12,65535,0]  𝄀
+2
+explain verbose select x from enum_values union all select null order by x+0;
+-- @regex("Output: .*_enum_display_to_index", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Output: _enum_display_to_index
+select x from (select x from enum_values union all select null) d order by x+0;
+➤ x[12,65535,0]  𝄀
+null  𝄀
+10  𝄀
+2
+select x from enum_values union all select null order by x;
+➤ x[12,65535,0]  𝄀
+null  𝄀
+10  𝄀
+2
+select x as label from enum_values union all select null order by label+0 desc limit 1;
+➤ label[12,65535,0]  𝄀
+2
+insert into destination select x from enum_values union all select null order by x+0 desc limit 1;
+select v from destination;
+➤ v[12,10,0]  𝄀
+2
+select (select x from enum_values union all select null order by x+0 desc limit 1) as v;
+➤ v[12,65535,0]  𝄀
+2
+select x from enum_values union all select x from enum_values union all select null union all select null order by x+0;
+➤ x[12,65535,0]  𝄀
+null  𝄀
+null  𝄀
+10  𝄀
+10  𝄀
+2  𝄀
+2
+select x from enum_values union all select x from enum_values union distinct select null order by x+0;
+➤ x[12,65535,0]  𝄀
+null  𝄀
+10  𝄀
+2
+select x from enum_values union all select x from enum_values union distinct select null order by x+0 limit 1 offset 1;
+➤ x[12,65535,0]  𝄀
+10
+select x from (select x from enum_values union all select null) d except select null order by x+0;
+➤ x[12,65535,0]  𝄀
+10  𝄀
+2
+select x from (select x from enum_values union all select null) d except select null order by x+0 limit 1;
+➤ x[12,65535,0]  𝄀
+10
+select x from set_values union all select null order by x+0, x;
+➤ x[12,65535,0]  𝄀
+null  𝄀
+10  𝄀
+2  𝄀
+10,2
+select x from set_values union distinct select null order by x+0 desc limit 1;
+➤ x[12,65535,0]  𝄀
+10,2
+select cast(x as char(10)) as x from enum_values union all select null order by x+0;
+➤ x[1,10,0]  𝄀
+null  𝄀
+2  𝄀
+10
+select cast(x as char(10)) as x from enum_values union all select null order by x+0 desc limit 1;
+➤ x[1,10,0]  𝄀
+10
+select x from enum_values union all select '3' order by x+0;
+➤ x[12,65535,0]  𝄀
+2  𝄀
+3  𝄀
+10
+create table other_values (x enum('10','2','3'));
+insert into other_values values ('3');
+select x from enum_values union all select x from other_values union all select null order by x+0;
+➤ x[12,65535,0]  𝄀
+null  𝄀
+2  𝄀
+3  𝄀
+10
+create table empty_set_values (id int primary key, s set('', 'a'), c char(2));
+insert into empty_set_values values (1,0,'k'),(2,1,'k'),(3,0,'k'),(4,2,'m');
+select s from empty_set_values where id in (1,4) union distinct select s from empty_set_values where id = 2 order by length(s), find_in_set('',s);
+➤ s[12,65535,0]  𝄀
+  𝄀
+a
+select s,c from empty_set_values where id in (1,4) union distinct select s,c from empty_set_values where id = 2 order by c, find_in_set('',s);
+➤ s[12,65535,0]  ¦  c[1,2,0]  𝄀
+  ¦  k  𝄀
+a  ¦  m
+select s,c from empty_set_values where id in (1,4) union all select s,c from empty_set_values where id = 2 order by c, find_in_set('',s);
+➤ s[12,65535,0]  ¦  c[1,2,0]  𝄀
+  ¦  k  𝄀
+  ¦  k  𝄀
+a  ¦  m
+select s,c from empty_set_values where id in (1,4) except select s,c from empty_set_values where id = 2 order by c, find_in_set('',s);
+➤ s[12,65535,0]  ¦  c[1,2,0]  𝄀
+a  ¦  m
+select s,c from empty_set_values where id in (1,3,4) except all select s,c from empty_set_values where id = 2 order by c, find_in_set('',s);
+➤ s[12,65535,0]  ¦  c[1,2,0]  𝄀
+  ¦  k  𝄀
+a  ¦  m
+select s,c from empty_set_values where id in (1,4) intersect select s,c from empty_set_values where id = 2 order by c, find_in_set('',s);
+➤ s[12,65535,0]  ¦  c[1,2,0]  𝄀
+  ¦  k
+select s,c from empty_set_values where id in (1,3,4) intersect all select s,c from empty_set_values where id = 2 order by c, find_in_set('',s);
+➤ s[12,65535,0]  ¦  c[1,2,0]  𝄀
+  ¦  k
+drop database compound_enum_set_order;

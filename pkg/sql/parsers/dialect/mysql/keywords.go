@@ -266,6 +266,7 @@ func init() {
 		"hour":                       HOUR,
 		"id":                         ID,
 		"identified":                 IDENTIFIED,
+		"hive":                       HIVE,
 		"iceberg":                    ICEBERG,
 		"mongodb":                    MONGODB,
 		"datastream":                 DATASTREAM,
