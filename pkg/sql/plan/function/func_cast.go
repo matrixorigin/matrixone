@@ -6916,6 +6916,65 @@ func clampDecimal128CastString(s string, width, scale int32) (types.Decimal128, 
 	return clampDecimal128Value(negative, width, scale)
 }
 
+// parseStrictDecimal256CastString validates the whole epoch token. Parse256
+// accepts embedded signs and stops at the 77th mantissa digit, potentially
+// before the exponent. Normalize long or scientific inputs before that limit.
+func parseStrictDecimal256CastString(s string, width, scale int32) (types.Decimal256, error) {
+	s = strings.TrimSpace(s)
+	prefix, negative, ok := scanDecimalFloatPrefix(s)
+	if !ok || len(prefix) != len(s) {
+		return types.Decimal256{}, moerr.NewInvalidInputNoCtxf("%q is invalid numeric string", s)
+	}
+	i := strings.IndexAny(s, "eE")
+	if i < 0 && len(s) <= 19 {
+		return types.ParseDecimal256(s, width, scale)
+	}
+	var exponent int64
+	if i >= 0 {
+		var err error
+		exponent, err = strconv.ParseInt(s[i+1:], 10, 32)
+		if err != nil {
+			return types.Decimal256{}, moerr.NewOutOfRangeNoCtxf("Decimal256", "invalid exponent")
+		}
+		s = s[:i]
+	}
+	whole, fraction, _ := strings.Cut(strings.TrimLeft(s, "+-"), ".")
+	whole = strings.TrimLeft(whole, "0")
+	fraction = strings.TrimRight(fraction, "0")
+	exponent -= int64(len(fraction))
+	if whole == "" {
+		fraction = strings.TrimLeft(fraction, "0")
+	}
+	if whole == "" && fraction == "" {
+		return types.Decimal256{}, nil
+	}
+	// Only the first discarded digit determines half-up rounding. Keep
+	// that digit so Decimal256 scales down once, even for very long tails.
+	keep := int64(len(whole)+len(fraction)) + exponent + int64(scale) + 1
+	if keep <= 0 {
+		return types.Decimal256{}, nil
+	}
+	if keep > int64(width)+1 {
+		return types.Decimal256{}, moerr.NewOutOfRangeNoCtxf("Decimal256", "epoch exceeds precision")
+	}
+	if keep < int64(len(whole)+len(fraction)) {
+		exponent = -int64(scale) - 1
+		if keep <= int64(len(whole)) {
+			whole, fraction = whole[:keep], ""
+		} else {
+			fraction = fraction[:keep-int64(len(whole))]
+		}
+	}
+	if len(whole)+len(fraction) > 76 {
+		return types.Decimal256{}, moerr.NewOutOfRangeNoCtxf("Decimal256", "epoch exceeds precision")
+	}
+	sign := ""
+	if negative {
+		sign = "-"
+	}
+	return types.ParseDecimal256(sign+whole+fraction+"e"+strconv.FormatInt(exponent, 10), width, scale)
+}
+
 func strToDecimal256(
 	from vector.FunctionParameterWrapper[types.Varlena],
 	to *vector.FunctionResult[types.Decimal256], length int, selectList *FunctionSelectList,
@@ -6942,13 +7001,7 @@ func strToDecimal256(
 			case castModeExplicit:
 				result, err = parseExplicitDecimal256CastString(s, totype.Width, totype.Scale)
 			case castModeStrictDecimal:
-				// Parse256 skips '+' within a number. Require one complete
-				// token before accumulating digits for FROM_UNIXTIME.
-				s = strings.TrimSpace(s)
-				if prefix, _, ok := scanDecimalFloatPrefix(s); !ok || len(prefix) != len(s) {
-					return moerr.NewInvalidInputNoCtxf("%q is invalid numeric string", s)
-				}
-				result, err = types.ParseDecimal256(strings.Replace(s, "E", "e", 1), totype.Width, totype.Scale)
+				result, err = parseStrictDecimal256CastString(s, totype.Width, totype.Scale)
 			default:
 				result, err = parseDecimal256CastString(s, totype.Width, totype.Scale)
 			}

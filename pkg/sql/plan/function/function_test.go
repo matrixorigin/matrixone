@@ -397,7 +397,7 @@ func Test_GetFunctionByName(t *testing.T) {
 			shouldErr:  false,
 			requireFid: FROM_UNIXTIME, requireOid: 3,
 			shouldCast: false,
-			requireRet: types.New(types.T_datetime, 19, 0),
+			requireRet: types.New(types.T_datetime, 0, 0),
 		},
 
 		{

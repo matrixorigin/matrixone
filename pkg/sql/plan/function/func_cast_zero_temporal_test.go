@@ -16,6 +16,7 @@ package function
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -862,4 +863,29 @@ func TestUnixTimestampOverloadCompatibility(t *testing.T) {
 	require.False(t, ok)
 	_, err := GetFunctionById(t.Context(), encodeOverloadID(UNIX_TIMESTAMP, 4))
 	require.Error(t, err)
+}
+
+func TestUnixTimestampStrictDecimalExponent(t *testing.T) {
+	for _, n := range []int{75, 76, 77} {
+		zeros := strings.Repeat("0", n)
+		for _, tc := range []struct{ input, want string }{
+			{zeros + "1.0e+1", "10.000000"},
+			{" +" + zeros + "125E-2 ", "1.250000"},
+			{"-" + zeros + "1e+1", "-10.000000"},
+			{"1." + zeros + "E1", "10.000000"},
+			{"." + zeros + "125e" + fmt.Sprint(n+1), "1.250000"},
+			{"125" + zeros + "E-" + fmt.Sprint(n+2), "1.250000"},
+			{"1.0000004" + strings.Repeat("9", n) + "e0", "1.000000"},
+			{"1.0000005" + zeros + "e0", "1.000001"},
+			{zeros + ".0e-1", "0.000000"},
+		} {
+			got, err := parseStrictDecimal256CastString(tc.input, 76, 6)
+			require.NoError(t, err, tc.input)
+			require.Equal(t, tc.want, got.Format(6), tc.input)
+		}
+		for _, suffix := range []string{"1.0e+", "1.0e1junk", "1+2", "1.0e2147483648", "1.0e+100"} {
+			_, err := parseStrictDecimal256CastString(zeros+suffix, 76, 6)
+			require.Error(t, err, suffix)
+		}
+	}
 }

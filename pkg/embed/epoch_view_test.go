@@ -19,6 +19,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -135,6 +136,83 @@ func TestUnixTimestampViewUpgrade(t *testing.T) {
 		for _, query := range []string{integral, "select * from integral_v"} {
 			check(query, []string{"DATETIME", "DATETIME", "DATETIME", "BIGINT"}, []string{one, one, one, "1"}, []int64{0, 0, 0, -1})
 		}
+		exec("create table integral_t as " + integral)
+		exec("create table derived_t as select x,y,z,u from (" + integral + ") as derived")
+		exec("create table like_t like integral_t")
+		for _, name := range []string{"integral_v", "integral_t", "derived_t", "like_t"} {
+			checkIntegralEpochColumns(t, ctx, conn, name)
+			if name == "integral_v" {
+				continue
+			}
+			var table, ddl string
+			require.NoError(t, conn.QueryRowContext(ctx, "show create table "+name).Scan(&table, &ddl))
+			require.Equal(t, 3, strings.Count(strings.ToLower(ddl), "datetime"), ddl)
+			require.NotContains(t, strings.ToLower(ddl), "datetime(19)")
+			if name != "like_t" {
+				check("select * from "+name, []string{"DATETIME", "DATETIME", "DATETIME", "BIGINT"}, []string{one, one, one, "1"}, []int64{0, 0, 0, -1})
+			}
+			exec("truncate table " + name)
+			checkIntegralEpochColumns(t, ctx, conn, name)
+			var count int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from "+name).Scan(&count))
+			require.Zero(t, count)
+		}
+
+		exec("create table t(s double, d decimal(20,6), i int, v varchar(100), fmt varchar(20))")
+		exec("insert into t values (1.25,1.25,1,concat(repeat('0',75),'1.0e+1'),'%s.%f')")
+		for _, tc := range []struct{ col, want string }{
+			{"s", "01.250000"}, {"d", "01.250000"}, {"i", "01.000000"}, {"v", "10.000000"},
+		} {
+			col, want := tc.col, tc.want
+			exec("prepare st from 'select from_unixtime(" + col + ", ?) from t'")
+			for _, mask := range []string{"'%s.%f'", "''", "null", "'%s.%f'"} {
+				exec("set @fmt = " + mask)
+				var got sql.NullString
+				require.NoError(t, conn.QueryRowContext(ctx, "execute st using @fmt").Scan(&got), col, mask)
+				require.Equal(t, mask != "null", got.Valid)
+				if mask == "'%s.%f'" {
+					require.Equal(t, want, got.String, col)
+				} else {
+					require.Empty(t, got.String)
+				}
+			}
+			exec("deallocate prepare st")
+			func() {
+				stmt, err := conn.PrepareContext(ctx, "select from_unixtime("+col+",fmt),from_unixtime("+col+",concat('%s.', '%f')) from t")
+				require.NoError(t, err)
+				defer stmt.Close()
+				var rowMask, folded string
+				require.NoError(t, stmt.QueryRowContext(ctx).Scan(&rowMask, &folded))
+				require.Equal(t, want, rowMask, col)
+				require.Equal(t, want, folded, col)
+			}()
+		}
+		exec("insert into t values (1.25,1.25,1,'1.0e+1',''), (1.25,1.25,1,'1.0e+1',null)")
+		func() {
+			rows, err := conn.QueryContext(ctx, "select from_unixtime(s,fmt),from_unixtime(v) from t")
+			require.NoError(t, err)
+			defer rows.Close()
+			var results []sql.NullString
+			for rows.Next() {
+				var formatted sql.NullString
+				var dt string
+				require.NoError(t, rows.Scan(&formatted, &dt))
+				require.Equal(t, "1970-01-01 00:00:10.000000", dt)
+				results = append(results, formatted)
+			}
+			require.NoError(t, rows.Err())
+			require.ElementsMatch(t, []sql.NullString{{String: "01.250000", Valid: true}, {Valid: true}, {}}, results)
+		}()
+		for _, n := range []int{75, 76, 77} {
+			zeros := strings.Repeat("0", n)
+			for _, val := range []string{zeros + "1.0e+1", "+" + zeros + "100E-1", "1." + zeros + "E1"} {
+				var dt, ss string
+				require.NoError(t, conn.QueryRowContext(ctx, "select from_unixtime('"+val+"'),from_unixtime('"+val+"','%s.%f')").Scan(&dt, &ss))
+				require.Equal(t, "1970-01-01 00:00:10.000000", dt)
+				require.Equal(t, "10.000000", ss)
+			}
+		}
+
 		exec("create table tx(a char(20),b varchar(20), c text)")
 		exec("insert into tx values ('1+2','1-2','12junk')")
 		for _, suffix := range []string{"", ",'%s.%f'"} {
@@ -150,7 +228,7 @@ func TestUnixTimestampViewUpgrade(t *testing.T) {
 				for _, bad := range []string{"1+2", "1-2", "1e+", "1e-2junk", "1e2+3"} {
 					require.ErrorContains(t, stmt.QueryRowContext(ctx, bad).Scan(&value), "invalid numeric string")
 				}
-				for _, valid := range []string{"+1.25", "+1.25e+0", "125E-2"} {
+				for _, valid := range []string{"+1.25", "+1.25e+0", "125E-2", strings.Repeat("0", 76) + "125E-2", "1.25" + strings.Repeat("0", 77) + "e0"} {
 					require.NoError(t, stmt.QueryRowContext(ctx, valid).Scan(&value))
 					if suffix == "" {
 						require.Equal(t, one+".250000", value)
@@ -161,4 +239,25 @@ func TestUnixTimestampViewUpgrade(t *testing.T) {
 			}()
 		}
 	})
+}
+
+func checkIntegralEpochColumns(t *testing.T, ctx context.Context, conn *sql.Conn, name string) {
+	t.Helper()
+	rows, err := conn.QueryContext(ctx, "show columns from "+name)
+	require.NoError(t, err)
+	defer rows.Close()
+	for _, want := range []string{"x", "y", "z", "u"} {
+		var field, typ string
+		var nullable, key, def, extra, comment any
+		require.True(t, rows.Next(), name)
+		require.NoError(t, rows.Scan(&field, &typ, &nullable, &key, &def, &extra, &comment))
+		require.Equal(t, want, field)
+		if field == "u" {
+			require.Contains(t, typ, "BIGINT")
+		} else {
+			require.Equal(t, "DATETIME(0)", typ, name)
+		}
+	}
+	require.False(t, rows.Next())
+	require.NoError(t, rows.Err())
 }

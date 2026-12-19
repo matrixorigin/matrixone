@@ -646,23 +646,55 @@ func TestUnixTimestampIntegralDecimalRoundTrip(t *testing.T) {
 			require.NoError(t, err)
 			dt, err := BindFuncExprImplByPlanExpr(t.Context(), "from_unixtime", []*Expr{GetColExpr(makePlan2Type(&typ), 0, 0)})
 			require.NoError(t, err)
-			require.Equal(t, function.EncodeOverloadID(function.FROM_UNIXTIME, 3), dt.GetF().Func.Obj)
-			require.EqualValues(t, types.T_decimal256, dt.GetF().Args[0].Typ.Id)
+			require.Zero(t, dt.Typ.Width)
+			require.Equal(t, "cast", dt.GetF().GetFunc().GetObjName())
+			call := dt.GetF().Args[0]
+			require.Equal(t, function.EncodeOverloadID(function.FROM_UNIXTIME, 3), call.GetF().Func.Obj)
+			require.EqualValues(t, types.T_decimal256, call.GetF().Args[0].Typ.Id)
+			require.Zero(t, call.GetF().Args[0].Typ.Scale)
+			require.Nil(t, schemaExprRebindContext(t.Context(), dt).Value(legacyEpochBindingKey{}))
 			nested, err := BindFuncExprImplByPlanExpr(t.Context(), "unix_timestamp", []*Expr{dt})
 			require.NoError(t, err)
 			require.EqualValues(t, types.T_int64, nested.Typ.Id)
 			for _, expr := range []*Expr{dt, nested} {
 				require.Zero(t, expr.Typ.Scale)
-				out, free, err := colexec.GetReadonlyResultFromExpression(proc, expr, []*batch.Batch{row})
+				exec, err := colexec.NewExpressionExecutor(proc, expr)
 				require.NoError(t, err)
-				defer free()
-				require.Zero(t, out.GetType().Scale)
-				require.False(t, out.IsNull(0))
-				if expr == dt {
-					require.Equal(t, "1970-01-01 00:00:01", vector.GetFixedAtWithTypeCheck[types.Datetime](out, 0).String2(0))
-				} else {
-					require.EqualValues(t, 1, vector.GetFixedAtWithTypeCheck[int64](out, 0))
+				defer exec.Free()
+				for range 2 {
+					out, err := exec.Eval(proc, []*batch.Batch{row}, nil)
+					require.NoError(t, err)
+					require.Zero(t, out.GetType().Scale)
+					require.False(t, out.IsNull(0))
+					if expr == dt {
+						require.Zero(t, out.GetType().Width)
+						require.Equal(t, "1970-01-01 00:00:01", vector.GetFixedAtWithTypeCheck[types.Datetime](out, 0).String2(0))
+					} else {
+						require.EqualValues(t, 1, vector.GetFixedAtWithTypeCheck[int64](out, 0))
+					}
 				}
+			}
+		})
+	}
+}
+
+func TestUnixTimestampFormatRemap(t *testing.T) {
+	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockOptimizer(false).CurrentContext(), true, false)
+	for _, typ := range []types.Type{
+		types.T_float64.ToType(), types.New(types.T_decimal128, 20, 6), types.T_int32.ToType(), types.T_varchar.ToType(),
+	} {
+		t.Run(typ.Oid.String(), func(t *testing.T) {
+			param, err := (&baseBinder{}).baseBindParam(&tree.ParamExpr{Offset: 0}, 0, false)
+			require.NoError(t, err)
+			col := GetColExpr(Type{Id: int32(types.T_varchar), Width: 20}, 7, 1)
+			for _, mask := range []*Expr{param, col} {
+				epoch := GetColExpr(makePlan2Type(&typ), 7, 0)
+				expr, err := BindFuncExprImplByPlanExpr(t.Context(), "from_unixtime", []*Expr{epoch, mask})
+				require.NoError(t, err)
+				// The outgoing map of a scan contains only its original tag.
+				require.NoError(t, builder.remapColRefForExpr(expr, map[[2]int32][2]int32{
+					{7, 0}: {0, 0}, {7, 1}: {0, 1},
+				}, nil))
 			}
 		})
 	}

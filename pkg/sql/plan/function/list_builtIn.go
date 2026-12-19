@@ -11410,11 +11410,6 @@ func fromUnixTimeReturnType(parameters []types.Type) types.Type {
 			}
 		}
 	}
-	// Width zero identifies released slot 3 even after its vector is reused.
-	// Give integral decimals the DATETIME display width and retain FSP zero.
-	if len(parameters) > 0 && parameters[0].Oid.IsDecimal() && scale == 0 {
-		return types.New(types.T_datetime, 19, 0)
-	}
 	return types.New(types.T_datetime, scale, scale)
 }
 

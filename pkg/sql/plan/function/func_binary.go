@@ -3658,14 +3658,30 @@ func subTimeFromString(ivecs []*vector.Vector, result vector.FunctionResultWrapp
 }
 
 func DateFormat(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
-	if !ivecs[1].IsConst() {
-		return moerr.NewInvalidArg(proc.Ctx, "date format format", "not constant")
-	}
-
 	rs := vector.MustFunctionResult[types.Varlena](result)
 
 	dates := vector.GenerateFunctionFixedTypeParameter[types.Datetime](ivecs[0])
 	formats := vector.GenerateFunctionStrParameter(ivecs[1])
+	if !ivecs[1].IsConst() {
+		// A format column can select a different pattern on each row.
+		var buf bytes.Buffer
+		for i := uint64(0); i < uint64(length); i++ {
+			d, null := dates.GetValue(i)
+			mask, maskNull := formats.GetStrValue(i)
+			buf.Reset()
+			null = null || maskNull || len(mask) == 0
+			if !null {
+				null, err = datetimeFormat(proc.Ctx, d, string(mask), &buf)
+				if err != nil {
+					return err
+				}
+			}
+			if err = rs.AppendBytes(buf.Bytes(), null); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	fmt, null2 := formats.GetStrValue(0)
 	null2 = null2 || len(fmt) == 0
 

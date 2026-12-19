@@ -5081,7 +5081,7 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		// second. Share the new unformatted conversion and its range checks
 		// without publishing any new FROM_UNIXTIME overloads.
 		_, slot := function.DecodeOverloadID(funcID)
-		if slot == 6 || slot == 7 {
+		if slot == 6 || slot == 7 || args[1].GetLit() == nil {
 			return bindFormattedUnixTime(ctx, args)
 		}
 	}
@@ -5103,6 +5103,15 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		},
 		Typ: Typ,
 	}
+	if !legacyEpoch && name == "from_unixtime" && len(args) == 1 &&
+		types.T(args[0].Typ.Id) == types.T_decimal256 && Typ.Scale == 0 {
+		// A saved width-zero slot 3 exposes microseconds on every batch.
+		// Bind the fresh conversion at that native precision and project
+		// DATETIME(0), so the call stays distinguishable during schema replay
+		// and every consumer sees the declared FSP, including nested calls.
+		expr.Typ.Width, expr.Typ.Scale = MaxFsp, MaxFsp
+		return makePlan2CastExpr(ctx, expr, Typ)
+	}
 	if name == "unix_timestamp" && len(args) == 1 && Typ.Id == int32(types.T_decimal128) && args[0].Typ.Scale < Typ.Scale {
 		// The saved overload produces microseconds at scale 6 on both
 		// branches. Keep SQL's declared TIMESTAMP precision on the result.
@@ -5119,21 +5128,39 @@ func bindFormattedUnixTime(ctx context.Context, args []*Expr) (*Expr, error) {
 		return nil, err
 	}
 	format := args[1]
+	// DATE_FORMAT treats an empty mask as NULL. FROM_UNIXTIME returns
+	// the empty string for a valid datetime, and NULL for an invalid one.
+	if lit := format.GetLit(); lit != nil {
+		if !lit.Isnull && lit.GetSval() == "" {
+			return BindFuncExprImplByPlanExpr(ctx, "left", []*Expr{dt, makePlan2Int64ConstExprWithType(0)})
+		}
+		return BindFuncExprImplByPlanExpr(ctx, "date_format", []*Expr{dt, format})
+	}
+	if format.GetP() == nil {
+		// A row-dependent or volatile mask must be evaluated exactly once.
+		// Prefix one literal character so even an empty mask is nonempty,
+		// then remove that character from the formatted result.
+		mask, err := BindFuncExprImplByPlanExpr(ctx, "concat", []*Expr{makePlan2StringConstExprWithType(" "), format})
+		if err != nil {
+			return nil, err
+		}
+		value, err := BindFuncExprImplByPlanExpr(ctx, "date_format", []*Expr{dt, mask})
+		if err != nil {
+			return nil, err
+		}
+		return BindFuncExprImplByPlanExpr(ctx, "substring", []*Expr{value, makePlan2Int64ConstExprWithType(2)})
+	}
+	// A parameter is constant across the batch, so IF evaluates only one
+	// arm. Remapping mutates both arms in place before execution.
 	formatted, err := BindFuncExprImplByPlanExpr(ctx, "date_format", []*Expr{dt, format})
 	if err != nil {
 		return nil, err
 	}
-	lit := format.GetLit()
-	if lit != nil && (lit.Isnull || lit.GetSval() != "") {
-		return formatted, nil
+	empty, err := BindFuncExprImplByPlanExpr(ctx, "left", []*Expr{DeepCopyExpr(dt), makePlan2Int64ConstExprWithType(0)})
+	if err != nil {
+		return nil, err
 	}
-	// DATE_FORMAT returns NULL for an empty mask. FROM_UNIXTIME returns
-	// the empty string for a valid datetime, and NULL for an invalid one.
-	empty, err := BindFuncExprImplByPlanExpr(ctx, "left", []*Expr{dt, makePlan2Int64ConstExprWithType(0)})
-	if err != nil || lit != nil {
-		return empty, err
-	}
-	length, err := BindFuncExprImplByPlanExpr(ctx, "length", []*Expr{format})
+	length, err := BindFuncExprImplByPlanExpr(ctx, "length", []*Expr{DeepCopyExpr(format)})
 	if err != nil {
 		return nil, err
 	}

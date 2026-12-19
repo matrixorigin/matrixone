@@ -1034,7 +1034,7 @@ func TestAlterInplaceRefreshUsesFinalIndexDefinitions(t *testing.T) {
 
 func TestPartitionProvesReleasedUnixTime(t *testing.T) {
 	for _, method := range []string{"hash", "key"} {
-		for _, input := range []string{"double", "decimal(20,6)", "varchar(20)"} {
+		for _, input := range []string{"double", "decimal(20,6)", "decimal(12,0)", "decimal(20,0)", "decimal(45,0)", "varchar(20)"} {
 			t.Run(method+"_"+input, func(t *testing.T) {
 				mock := NewMockOptimizer(false)
 				kind := partition.PartitionMethod_Hash
@@ -1067,7 +1067,10 @@ func TestPartitionProvesReleasedUnixTime(t *testing.T) {
 				call := saved.GetF().Args[0]
 				require.Zero(t, call.Typ.Scale)
 				require.Zero(t, call.Typ.Width)
-				if input != "varchar(20)" {
+				if input == "decimal(45,0)" {
+					require.Equal(t, function.EncodeOverloadID(function.FROM_UNIXTIME, 3), call.GetF().Func.Obj)
+					require.EqualValues(t, types.T_decimal256, call.GetF().Args[0].Typ.Id)
+				} else if input != "varchar(20)" {
 					require.Equal(t, function.EncodeOverloadID(function.FROM_UNIXTIME, 2), call.GetF().Func.Obj)
 					require.EqualValues(t, types.T_float64, call.GetF().Args[0].Typ.Id)
 				}
