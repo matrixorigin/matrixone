@@ -50,11 +50,16 @@ type regexpReplacementTemplateCache struct {
 }
 
 func regexpReplacementCacheKey(pat, matchType string, binary bool) regexpCacheKey {
+	return regexpReplacementCacheKeyForDomain(pat, matchType, binary, false)
+}
+
+func regexpReplacementCacheKeyForDomain(pat, matchType string, binary, largeSubjectRE2 bool) regexpCacheKey {
 	return regexpCacheKey{
-		pattern:        pat,
-		matchType:      matchType,
-		binary:         binary,
-		binaryCaseFold: binary && strings.ContainsRune(matchType, 'i'),
+		pattern:         pat,
+		matchType:       matchType,
+		binary:          binary,
+		binaryCaseFold:  binary && strings.ContainsRune(matchType, 'i'),
+		largeSubjectRE2: largeSubjectRE2,
 	}
 }
 
@@ -617,6 +622,21 @@ func (rs *regexpSet) regularReplaceWithTemplate(
 	pureMatchType string,
 	maxBytes int64,
 ) (string, error) {
+	return rs.regularReplaceWithTemplateForDomain(
+		reg, pat, str, replacement, startByte, occurrence, subjectIsBinary,
+		pureMatchType, maxBytes, false)
+}
+
+func (rs *regexpSet) regularReplaceWithTemplateForDomain(
+	reg *regexp.Regexp,
+	pat, str, replacement string,
+	startByte int,
+	occurrence int64,
+	subjectIsBinary bool,
+	pureMatchType string,
+	maxBytes int64,
+	largeSubjectRE2 bool,
+) (string, error) {
 	if maxBytes < 0 {
 		return "", regexpReplacementSizeError(maxBytes)
 	}
@@ -630,7 +650,7 @@ func (rs *regexpSet) regularReplaceWithTemplate(
 			return str, nil
 		}
 		template, err := rs.getRegexpReplacementTemplate(
-			replacement, reg, regexpReplacementCacheKey(pat, pureMatchType, subjectIsBinary))
+			replacement, reg, regexpReplacementCacheKeyForDomain(pat, pureMatchType, subjectIsBinary, largeSubjectRE2))
 		if err != nil {
 			return "", err
 		}
@@ -654,7 +674,7 @@ func (rs *regexpSet) regularReplaceWithTemplate(
 				if !parsed {
 					var parseErr error
 					template, parseErr = rs.getRegexpReplacementTemplate(
-						replacement, reg, regexpReplacementCacheKey(pat, pureMatchType, subjectIsBinary))
+						replacement, reg, regexpReplacementCacheKeyForDomain(pat, pureMatchType, subjectIsBinary, largeSubjectRE2))
 					if parseErr != nil {
 						return parseErr
 					}
@@ -684,7 +704,7 @@ func (rs *regexpSet) regularReplaceWithTemplate(
 	}
 
 	template, size, found, err := rs.regexpMeasureAllTemplateOutput(
-		reg, pat, str, replacement, startByte, subjectIsBinary, pureMatchType, maxBytes)
+		reg, pat, str, replacement, startByte, subjectIsBinary, pureMatchType, maxBytes, largeSubjectRE2)
 	if err != nil {
 		return "", err
 	}
@@ -730,6 +750,7 @@ func (rs *regexpSet) regexpMeasureAllTemplateOutput(
 	subjectIsBinary bool,
 	pureMatchType string,
 	maxBytes int64,
+	largeSubjectRE2 bool,
 ) (regexpReplacementTemplate, uint64, bool, error) {
 	var template regexpReplacementTemplate
 	var size uint64
@@ -742,7 +763,7 @@ func (rs *regexpSet) regexpMeasureAllTemplateOutput(
 			if !parsed {
 				var parseErr error
 				template, parseErr = rs.getRegexpReplacementTemplate(
-					replacement, reg, regexpReplacementCacheKey(pat, pureMatchType, subjectIsBinary))
+					replacement, reg, regexpReplacementCacheKeyForDomain(pat, pureMatchType, subjectIsBinary, largeSubjectRE2))
 				if parseErr != nil {
 					return parseErr
 				}

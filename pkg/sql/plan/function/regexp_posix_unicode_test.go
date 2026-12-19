@@ -15,6 +15,7 @@
 package function
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -532,5 +533,91 @@ func TestRegexpPosixUnicodeUngreedyOptional(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+	require.Equal(t, beforeActiveBytes, regexp2ActiveSubjectBytes.Load())
+}
+
+func TestRegexpPosixUnicodeLargeSubject(t *testing.T) {
+	beforeActiveBytes := regexp2ActiveSubjectBytes.Load()
+	rs := newOpBuiltInRegexp().regMap
+	largeDigit := strings.Repeat("x", regexp2MaxSubjectBytes) + "1"
+	largeAlpha := strings.Repeat("x", regexp2MaxSubjectBytes) + "é"
+	largeNonmatch := strings.Repeat("x", regexp2MaxSubjectBytes+1)
+
+	for _, tc := range []struct {
+		name    string
+		pattern string
+		subject string
+		binary  bool
+		want    bool
+	}{
+		{name: "digit_at_end", pattern: `[[:digit:]]$`, subject: largeDigit, want: true},
+		{name: "alpha_multibyte_at_end", pattern: `[[:alpha:]]$`, subject: largeAlpha, want: true},
+		{name: "digit_nonmatch", pattern: `[[:digit:]]$`, subject: largeNonmatch, want: false},
+		{name: "outer_negated_digit", pattern: `^[^[:digit:]]+$`, subject: largeNonmatch, want: true},
+		{name: "outer_negated_digit_nonmatch", pattern: `^[^[:digit:]]+$`, subject: largeDigit, want: false},
+		{name: "mixed_inner_negated_alpha", pattern: `[x[:^alpha:]]$`, subject: largeDigit, want: true},
+		{name: "mixed_inner_negated_alpha_nonmatch", pattern: `[x[:^alpha:]]$`, subject: largeAlpha, want: false},
+		{name: "outer_negated_mixed_inner_alpha", pattern: `^[^x[:^alpha:]]+$`, subject: strings.Repeat("é", regexp2MaxSubjectBytes/2) + "é", want: true},
+		{name: "literal_bracket", pattern: `[][:digit:]]$`, subject: strings.Repeat("x", regexp2MaxSubjectBytes) + "]", want: true},
+		{name: "case_insensitive", pattern: `(?i)[[:alpha:]]$`, subject: strings.Repeat("x", regexp2MaxSubjectBytes) + "É", want: true},
+		{name: "case_insensitive_inner_negation", pattern: `(?i)[x[:^alpha:]]$`, subject: largeDigit, want: true},
+		{name: "case_insensitive_inner_negation_reject", pattern: `(?i)[x[:^alpha:]]$`, subject: largeAlpha, want: false},
+		{name: "case_insensitive_outer_mixed", pattern: `(?i)[^x[:^alpha:]]$`, subject: largeAlpha, want: true},
+		{name: "other_alphabetic_at_end", pattern: `[[:alpha:]]$`, subject: strings.Repeat("x", regexp2MaxSubjectBytes) + "\u0345", want: true},
+		{name: "other_alphabetic_inner_negation", pattern: `[[:^alpha:]]$`, subject: strings.Repeat("x", regexp2MaxSubjectBytes) + "\u0345", want: false},
+		{name: "non_alphabetic_mark_inner_negation", pattern: `[[:^alpha:]]$`, subject: strings.Repeat("x", regexp2MaxSubjectBytes) + "\u0300", want: true},
+		{name: "escaped_bracket", pattern: `[\][:digit:]]$`, subject: strings.Repeat("x", regexp2MaxSubjectBytes) + "]", want: true},
+		{name: "binary_control", pattern: `[[:digit:]]$`, subject: largeDigit, binary: true, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := rs.regularMatchWithPureMatchType(tc.pattern, tc.subject, tc.binary, "")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	matched, got, err := rs.regularSubstrWithMatchType(`[[:alpha:]]$`, largeAlpha, 1, 1, false, "")
+	require.NoError(t, err)
+	require.True(t, matched)
+	require.Equal(t, "é", got)
+	at, err := rs.regularInstrWithMatchType(`[[:digit:]]$`, largeDigit, 1, 1, 0, false, "")
+	require.NoError(t, err)
+	require.Equal(t, int64(regexp2MaxSubjectBytes+1), at)
+	at, err = rs.regularInstrWithMatchType(`[[:digit:]]$`, largeDigit, int64(regexp2MaxSubjectBytes+1), 1, 0, false, "")
+	require.NoError(t, err)
+	require.Equal(t, int64(regexp2MaxSubjectBytes+1), at)
+	at, err = rs.regularInstrWithMatchType(`[[:alpha:]]$`, largeAlpha, 1, 1, 0, false, "")
+	require.NoError(t, err)
+	require.Equal(t, int64(regexp2MaxSubjectBytes+1), at)
+	replaced, err := rs.regularReplaceWithMatchType(`[[:digit:]]$`, largeDigit, "X", 1, 1, false, "")
+	require.NoError(t, err)
+	require.Len(t, replaced, len(largeDigit))
+	require.Equal(t, "X", replaced[len(replaced)-1:])
+	replaced, err = rs.regularReplaceWithMatchType(`[[:digit:]]$`, largeDigit, "<$0>", 1, 1, false, "")
+	require.NoError(t, err)
+	require.Equal(t, "<1>", replaced[len(replaced)-3:])
+
+	matched, got, err = rs.regularSubstrWithMatchType(`(?U)[[:digit:]]+`, strings.Repeat("1", regexp2MaxSubjectBytes+1), 1, 1, false, "")
+	require.NoError(t, err)
+	require.True(t, matched)
+	require.Equal(t, "1", got)
+
+	// A small subject still uses the regexp2 cache entry after the large
+	// subject used its separate RE2 entry, and vice versa.
+	matched, err = rs.regularMatchWithPureMatchType(`[[:alpha:]]$`, "é", false, "")
+	require.NoError(t, err)
+	require.True(t, matched)
+	require.Contains(t, rs.icu, regexpCacheKey{pattern: `[[:alpha:]]$`})
+	require.Contains(t, rs.mp, regexpCacheKey{pattern: `[[:alpha:]]$`, largeSubjectRE2: true})
+	matched, err = rs.regularMatchWithPureMatchType(`[[:alpha:]]$`, largeAlpha, false, "")
+	require.NoError(t, err)
+	require.True(t, matched)
+
+	// POSIX translation must not admit a large subject to a pattern that
+	// independently requires the bounded compatibility engine.
+	_, err = rs.regularMatchWithPureMatchType(`(?=[[:digit:]])[[:digit:]]`, largeDigit, false, "")
+	require.ErrorContains(t, err, "regular expression subject exceeds the maximum supported size")
+	_, err = rs.regularMatchWithPureMatchType(`[[:alpha:]`, largeAlpha, false, "")
+	require.Error(t, err)
 	require.Equal(t, beforeActiveBytes, regexp2ActiveSubjectBytes.Load())
 }

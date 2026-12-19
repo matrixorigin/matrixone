@@ -16,12 +16,14 @@ package function
 
 import (
 	"fmt"
+	stdregexpsyntax "regexp/syntax"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/clipperhouse/uax29/v2/graphemes"
@@ -149,6 +151,17 @@ func requiresRegexp2Pattern(pattern string) bool {
 // requiresRegexp2PatternForDomain also keeps binary POSIX classes on their
 // existing byte-oriented path; Unicode POSIX classes apply only to text.
 func requiresRegexp2PatternForDomain(pattern string, binary bool) bool {
+	return requiresRegexp2PatternForDomainExceptPOSIX(pattern, binary, false)
+}
+
+// requiresRegexp2PatternExceptUnicodePOSIX reports whether pattern needs the
+// compatibility engine for anything other than the Unicode POSIX translation.
+// The optional U flag remains RE2-compatible and needs no special exception.
+func requiresRegexp2PatternExceptUnicodePOSIX(pattern string, binary bool) bool {
+	return requiresRegexp2PatternForDomainExceptPOSIX(pattern, binary, true)
+}
+
+func requiresRegexp2PatternForDomainExceptPOSIX(pattern string, binary, ignoreUnicodePOSIX bool) bool {
 	quoted := false
 	class := false
 	classFirst := false
@@ -179,8 +192,13 @@ func requiresRegexp2PatternForDomain(pattern string, binary bool) bool {
 			}
 			if pattern[i] == '[' {
 				if !binary {
-					if _, _, ok := regexp2UnicodePosixToken(pattern, i); ok {
-						return true
+					if _, tokenEnd, ok := regexp2UnicodePosixToken(pattern, i); ok {
+						if !ignoreUnicodePOSIX {
+							return true
+						}
+						classFirst = false
+						i = tokenEnd
+						continue
 					}
 				}
 				if tokenEnd, ok := regexp2ClassTokenEnd(pattern, i); ok {
@@ -903,10 +921,32 @@ func translateRegexp2Pattern(pattern string, binary bool) (string, error) {
 	return translateRegexp2PatternWithGrapheme(pattern, binary, "")
 }
 
+// translateUnicodePOSIXPatternForRE2 is the large-text-subject counterpart of
+// the regexp2 translation. It expands Other_Alphabetic (which Go RE2 does not
+// name) and resolves the inner-negated-alpha subtraction into bounded rune
+// ranges. The caller has already rejected every non-POSIX regexp2-only feature.
+func translateUnicodePOSIXPatternForRE2(pattern string, ambientCaseInsensitive bool) (string, error) {
+	return translateRegexp2PatternForRE2(pattern, ambientCaseInsensitive)
+}
+
 func translateRegexp2PatternWithGrapheme(
 	pattern string,
 	binary bool,
 	graphemePattern string,
+) (string, error) {
+	return translateRegexp2PatternWithGraphemeAndRE2(pattern, binary, graphemePattern, false, false)
+}
+
+func translateRegexp2PatternForRE2(pattern string, ambientCaseInsensitive bool) (string, error) {
+	return translateRegexp2PatternWithGraphemeAndRE2(pattern, false, "", true, ambientCaseInsensitive)
+}
+
+func translateRegexp2PatternWithGraphemeAndRE2(
+	pattern string,
+	binary bool,
+	graphemePattern string,
+	largeSubjectRE2 bool,
+	ambientCaseInsensitive bool,
 ) (string, error) {
 	// The translated-size bound is enforced exactly: every potentially
 	// large write goes through appendRegexp2TranslatedPart, and the loop
@@ -922,6 +962,8 @@ func translateRegexp2PatternWithGrapheme(
 	freeSpacingStack := make([]bool, 0, 8)
 	ungreedy := false
 	ungreedyStack := make([]bool, 0, 8)
+	caseInsensitive := ambientCaseInsensitive
+	caseInsensitiveStack := make([]bool, 0, 8)
 	lastAtomStart := -1
 	groupIntroducer := false
 
@@ -958,24 +1000,32 @@ func translateRegexp2PatternWithGrapheme(
 						nextUngreedy = next
 					}
 				}
+				nextCaseInsensitive := caseInsensitive
+				if largeSubjectRE2 {
+					_, nextCaseInsensitive, _, _ = regexpInlineOption(pattern, i, caseInsensitive, 'i')
+				}
 				start := out.Len()
 				out.WriteString(header)
 				if scoped {
 					groupStarts = append(groupStarts, start)
 					freeSpacingStack = append(freeSpacingStack, freeSpacing)
 					ungreedyStack = append(ungreedyStack, ungreedy)
+					caseInsensitiveStack = append(caseInsensitiveStack, caseInsensitive)
 					freeSpacing = enabled
 					ungreedy = nextUngreedy
+					caseInsensitive = nextCaseInsensitive
 					lastAtomStart = start
 				} else {
 					freeSpacing = enabled
 					ungreedy = nextUngreedy
+					caseInsensitive = nextCaseInsensitive
 				}
 				i = end
 				continue
 			}
 			freeSpacingStack = append(freeSpacingStack, freeSpacing)
 			ungreedyStack = append(ungreedyStack, ungreedy)
+			caseInsensitiveStack = append(caseInsensitiveStack, caseInsensitive)
 		}
 		if pattern[i] == ')' {
 			start := out.Len()
@@ -993,6 +1043,10 @@ func translateRegexp2PatternWithGrapheme(
 			if n := len(ungreedyStack); n > 0 {
 				ungreedy = ungreedyStack[n-1]
 				ungreedyStack = ungreedyStack[:n-1]
+			}
+			if n := len(caseInsensitiveStack); n > 0 {
+				caseInsensitive = caseInsensitiveStack[n-1]
+				caseInsensitiveStack = caseInsensitiveStack[:n-1]
 			}
 			i++
 			continue
@@ -1076,7 +1130,8 @@ func translateRegexp2PatternWithGrapheme(
 		if pattern[i] == '[' {
 			start := out.Len()
 			end, closed := regexpCharClassEndWithStatus(pattern, i)
-			classPattern, err := translateRegexp2CharClass(pattern, i, end, binary, closed)
+			classPattern, err := translateRegexp2CharClassForRE2(
+				pattern, i, end, binary, closed, largeSubjectRE2, caseInsensitive)
 			if err != nil {
 				return "", err
 			}
@@ -1209,7 +1264,13 @@ func regexp2ClassTokenEnd(pattern string, start int) (int, bool) {
 	return len(pattern), true
 }
 
-func translateRegexp2CharClass(pattern string, start, end int, binary, closed bool) (string, error) {
+func translateRegexp2CharClassForRE2(
+	pattern string,
+	start, end int,
+	binary, closed bool,
+	largeSubjectRE2 bool,
+	caseInsensitive bool,
+) (string, error) {
 	bodyStart := start + 1
 	outerNegated := false
 	if bodyStart < end && pattern[bodyStart] == '^' {
@@ -1225,11 +1286,18 @@ func translateRegexp2CharClass(pattern string, start, end int, binary, closed bo
 	body.Grow(end - start + 64)
 	hasNegatedAlphabetic := false
 	for i := bodyStart; i < bodyEnd; {
+		if largeSubjectRE2 && body.Len() > regexp2MaxTranslatedPatternBytes {
+			return "", regexp2InvalidInputf("translated regular expression pattern exceeds the maximum supported size of %d bytes", regexp2MaxTranslatedPatternBytes)
+		}
 		if !binary && pattern[i] == '[' {
 			if kind, tokenEnd, ok := regexp2UnicodePosixToken(pattern, i); ok && tokenEnd <= bodyEnd {
 				switch kind {
 				case regexp2UnicodePosixAlpha:
-					body.WriteString(regexp2AlphabeticProperty)
+					if largeSubjectRE2 {
+						body.WriteString(regexpRE2AlphabeticProperty)
+					} else {
+						body.WriteString(regexp2AlphabeticProperty)
+					}
 				case regexp2UnicodePosixDigit:
 					body.WriteString(`\p{Nd}`)
 				case regexp2UnicodePosixNotDigit:
@@ -1274,6 +1342,9 @@ func translateRegexp2CharClass(pattern string, start, end int, binary, closed bo
 		i += length
 	}
 
+	if largeSubjectRE2 && hasNegatedAlphabetic {
+		return translateRegexp2NegatedAlphaClassForRE2(body.String(), outerNegated, caseInsensitive)
+	}
 	if !hasNegatedAlphabetic {
 		var out strings.Builder
 		out.Grow(body.Len() + 3)
@@ -1305,6 +1376,125 @@ func translateRegexp2CharClass(pattern string, start, end int, binary, closed bo
 		return complement, nil
 	}
 	return `[\s\S-[` + regexp2AlphabeticProperty + `-[` + body.String() + `]]]`, nil
+}
+
+// regexpRE2AlphabeticProperty is Unicode Alphabetic expressed with the
+// categories RE2 supports plus an explicit, fixed-size Other_Alphabetic table.
+// The Unicode table contains 243 ranges, so this cannot grow with user input.
+var regexpRE2AlphabeticProperty = buildRegexpRE2AlphabeticProperty()
+
+func buildRegexpRE2AlphabeticProperty() string {
+	var out strings.Builder
+	out.WriteString(`\p{L}\p{Nl}`)
+	appendRegexpRE2UnicodeTable(&out, unicode.Properties["Other_Alphabetic"])
+	return out.String()
+}
+
+func appendRegexpRE2UnicodeTable(out *strings.Builder, table *unicode.RangeTable) {
+	if table == nil {
+		return
+	}
+	appendRange := func(lo, hi, stride uint32) {
+		if stride == 1 {
+			fmt.Fprintf(out, `\x{%X}`, lo)
+			if lo != hi {
+				fmt.Fprintf(out, `-\x{%X}`, hi)
+			}
+			return
+		}
+		for value := lo; value <= hi; value += stride {
+			fmt.Fprintf(out, `\x{%X}`, value)
+		}
+	}
+	for _, r := range table.R16 {
+		appendRange(uint32(r.Lo), uint32(r.Hi), uint32(r.Stride))
+	}
+	for _, r := range table.R32 {
+		appendRange(r.Lo, r.Hi, r.Stride)
+	}
+}
+
+func translateRegexp2NegatedAlphaClassForRE2(body string, outerNegated, caseInsensitive bool) (string, error) {
+	flags := stdregexpsyntax.Perl
+	if caseInsensitive {
+		flags |= stdregexpsyntax.FoldCase
+	}
+	alpha, err := stdregexpsyntax.Parse(`[`+regexpRE2AlphabeticProperty+`]`, flags)
+	if err != nil {
+		return "", err
+	}
+	others, err := stdregexpsyntax.Parse(`[`+body+`]`, flags)
+	if err != nil {
+		return "", err
+	}
+	difference := subtractRegexpRE2Ranges(
+		regexpRE2ClassRanges(alpha), regexpRE2ClassRanges(others))
+	var out strings.Builder
+	if len(difference) == 0 {
+		if outerNegated {
+			return `[^\s\S]`, nil
+		}
+		return `[\s\S]`, nil
+	}
+	out.WriteByte('[')
+	if !outerNegated {
+		out.WriteByte('^')
+	}
+	for i := 0; i < len(difference); i += 2 {
+		fmt.Fprintf(&out, `\x{%X}`, difference[i])
+		if difference[i] != difference[i+1] {
+			fmt.Fprintf(&out, `-\x{%X}`, difference[i+1])
+		}
+	}
+	out.WriteByte(']')
+	return out.String(), nil
+}
+
+func regexpRE2ClassRanges(expr *stdregexpsyntax.Regexp) []rune {
+	switch expr.Op {
+	case stdregexpsyntax.OpCharClass:
+		return expr.Rune
+	case stdregexpsyntax.OpLiteral:
+		ranges := make([]rune, 0, len(expr.Rune)*2)
+		for _, r := range expr.Rune {
+			ranges = append(ranges, r, r)
+		}
+		return ranges
+	case stdregexpsyntax.OpAnyChar:
+		return []rune{0, utf8.MaxRune}
+	case stdregexpsyntax.OpAnyCharNotNL:
+		return []rune{0, '\n' - 1, '\n' + 1, utf8.MaxRune}
+	default:
+		return nil
+	}
+}
+
+// subtractRegexpRE2Ranges computes A-B over syntax's sorted, disjoint rune
+// pairs. Both inputs are bounded by the fixed Unicode tables and the admitted
+// class body, and the output remains a canonical RE2 class without subtraction.
+func subtractRegexpRE2Ranges(a, b []rune) []rune {
+	result := make([]rune, 0, len(a))
+	for i, j := 0, 0; i < len(a); i += 2 {
+		lo, hi := a[i], a[i+1]
+		for j < len(b) && b[j+1] < lo {
+			j += 2
+		}
+		for j < len(b) && b[j] <= hi {
+			if b[j] > lo {
+				result = append(result, lo, b[j]-1)
+			}
+			if b[j+1] >= hi {
+				lo = hi + 1
+				break
+			}
+			lo = b[j+1] + 1
+			j += 2
+		}
+		if lo <= hi {
+			result = append(result, lo, hi)
+		}
+	}
+	return result
 }
 
 func regexpNamedBackreferenceEnd(pattern string, start int) (int, bool) {

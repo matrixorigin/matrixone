@@ -1398,10 +1398,21 @@ func (op *opBuiltInRegexp) builtInRegexpPredicate(
 				}
 				continue
 			}
-			match, err := op.regMap.regexp2MatchWithMatchType(
-				matcher, functionUtil.QuickBytesToStr(subject), binary, pureMatchType)
-			if err != nil {
-				return err
+			subjectString := functionUtil.QuickBytesToStr(subject)
+			var match bool
+			if useLargeSubjectRE2ForUnicodePOSIX(patternString, subjectString, binary) {
+				reg, err := op.regMap.getCompiledRegexpWithMatchTypeAndDomain(
+					patternString, pureMatchType, binary, true, "")
+				if err != nil {
+					return err
+				}
+				match = regexpMatchCompiled(reg, subjectString, binary, false)
+			} else {
+				match, err = op.regMap.regexp2MatchWithMatchType(
+					matcher, subjectString, binary, pureMatchType)
+				if err != nil {
+					return err
+				}
 			}
 			if negate {
 				match = !match
@@ -2203,6 +2214,9 @@ type regexpCacheKey struct {
 	pattern        string
 	binary         bool
 	binaryCaseFold bool
+	// largeSubjectRE2 keeps the translated large-text POSIX matcher separate
+	// from the ordinary RE2 and regexp2 entries for the same source pattern.
+	largeSubjectRE2 bool
 }
 
 func (rs *regexpSet) getRegularMatcherWithMode(pat string, binary bool) (*regexp.Regexp, error) {
@@ -2218,6 +2232,16 @@ func (rs *regexpSet) getRegularMatcherInfoWithBinaryCaseFold(
 	pat string, binary bool, binaryCaseFold bool,
 ) (*regexp.Regexp, bool, error) {
 	return rs.getRegularMatcherInfoForKey(regexpCacheKey{pattern: pat, binary: binary, binaryCaseFold: binaryCaseFold})
+}
+
+// useLargeSubjectRE2ForUnicodePOSIX restores the pre-regression large-subject
+// range only for patterns whose sole compatibility requirement is Unicode
+// POSIX class translation. All other compatibility patterns retain regexp2's
+// subject, evaluation, and cache limits.
+func useLargeSubjectRE2ForUnicodePOSIX(pat, str string, binary bool) bool {
+	return !binary && len(str) > regexp2MaxSubjectBytes &&
+		requiresRegexp2PatternForDomain(pat, false) &&
+		!requiresRegexp2PatternExceptUnicodePOSIX(pat, false)
 }
 
 func (rs *regexpSet) getRegularMatcherInfoForKey(key regexpCacheKey) (*regexp.Regexp, bool, error) {
@@ -2300,6 +2324,14 @@ func buildRE2MatcherForKey(key regexpCacheKey, expand bool) (*regexp.Regexp, *sy
 		}
 		expanded = rewritten != pattern
 		pattern = rewritten
+	}
+	if key.largeSubjectRE2 {
+		translated, err := translateUnicodePOSIXPatternForRE2(
+			pattern, strings.ContainsRune(key.matchType, 'i'))
+		if err != nil {
+			return nil, nil, expanded, err
+		}
+		pattern = translated
 	}
 	expression := regexpPatternWithPureMatchTypeRE2(pattern, key.matchType)
 	if key.binary {
@@ -2455,7 +2487,8 @@ func (rs *regexpSet) regularMatchWithMode(pat, str string, binary bool) (bool, e
 }
 
 func (rs *regexpSet) regularMatchWithPureMatchType(pat, str string, binary bool, pureMatchType string) (bool, error) {
-	if rs.requiresRegexp2(pat, pureMatchType, binary) {
+	largeSubjectRE2 := useLargeSubjectRE2ForUnicodePOSIX(pat, str, binary)
+	if rs.requiresRegexp2(pat, pureMatchType, binary) && !largeSubjectRE2 {
 		if err := validateRegexpPattern(pat); err != nil {
 			return false, err
 		}
@@ -2465,7 +2498,8 @@ func (rs *regexpSet) regularMatchWithPureMatchType(pat, str string, binary bool,
 		}
 		return rs.regexp2MatchWithMatchType(matcher, str, binary, pureMatchType)
 	}
-	reg, err := rs.getCompiledRegexpWithMatchType(pat, pureMatchType, binary, "")
+	reg, err := rs.getCompiledRegexpWithMatchTypeAndDomain(
+		pat, pureMatchType, binary, largeSubjectRE2, "")
 	if err != nil {
 		return false, err
 	}
@@ -2602,12 +2636,13 @@ func (rs *regexpSet) regularSubstrWithMatchType(
 	subjectIsBinary bool,
 	pureMatchType string,
 ) (match bool, substr string, err error) {
-	if rs.requiresRegexp2(pat, pureMatchType, subjectIsBinary) {
+	largeSubjectRE2 := useLargeSubjectRE2ForUnicodePOSIX(pat, str, subjectIsBinary)
+	if rs.requiresRegexp2(pat, pureMatchType, subjectIsBinary) && !largeSubjectRE2 {
 		return rs.regexp2SubstrWithMatchType(
 			pat, str, pos, occurrence, subjectIsBinary, pureMatchType)
 	}
-	reg, err := rs.getCompiledRegexpWithMatchType(
-		pat, pureMatchType, subjectIsBinary, "regexp_substr")
+	reg, err := rs.getCompiledRegexpWithMatchTypeAndDomain(
+		pat, pureMatchType, subjectIsBinary, largeSubjectRE2, "regexp_substr")
 	if err != nil {
 		return false, "", err
 	}
@@ -2650,12 +2685,13 @@ func (rs *regexpSet) regularReplaceWithMatchType(
 	if err = validateRegexpPattern(pat); err != nil {
 		return "", err
 	}
-	if rs.requiresRegexp2(pat, pureMatchType, subjectIsBinary) {
+	largeSubjectRE2 := useLargeSubjectRE2ForUnicodePOSIX(pat, str, subjectIsBinary)
+	if rs.requiresRegexp2(pat, pureMatchType, subjectIsBinary) && !largeSubjectRE2 {
 		return rs.regexp2ReplaceWithMatchType(
 			pat, str, repl, pos, occurrence, subjectIsBinary, pureMatchType)
 	}
-	reg, mayMatchEmpty, err := rs.getRegularMatcherInfoWithMatchType(
-		pat, pureMatchType, subjectIsBinary)
+	reg, mayMatchEmpty, err := rs.getRegularMatcherInfoWithMatchTypeAndDomain(
+		pat, pureMatchType, subjectIsBinary, largeSubjectRE2)
 	if err != nil {
 		return "", regexpCompileError("regexp_replace", pat, err)
 	}
@@ -2676,9 +2712,9 @@ func (rs *regexpSet) regularReplaceWithMatchType(
 		return str, nil
 	}
 	if regexpReplacementNeedsExpansion(repl) {
-		return rs.regularReplaceWithTemplate(
+		return rs.regularReplaceWithTemplateForDomain(
 			reg, pat, str, repl, startByte, occurrence, subjectIsBinary, pureMatchType,
-			regexpReplaceMaxResultBytes,
+			regexpReplaceMaxResultBytes, largeSubjectRE2,
 		)
 	}
 	if len(repl) > 0 {
@@ -2752,12 +2788,13 @@ func (rs *regexpSet) regularInstrWithMatchType(
 	subjectIsBinary bool,
 	pureMatchType string,
 ) (index int64, err error) {
-	if rs.requiresRegexp2(pat, pureMatchType, subjectIsBinary) {
+	largeSubjectRE2 := useLargeSubjectRE2ForUnicodePOSIX(pat, str, subjectIsBinary)
+	if rs.requiresRegexp2(pat, pureMatchType, subjectIsBinary) && !largeSubjectRE2 {
 		return rs.regexp2InstrWithMatchType(
 			pat, str, pos, occurrence, retOption, subjectIsBinary, pureMatchType)
 	}
-	reg, err := rs.getCompiledRegexpWithMatchType(
-		pat, pureMatchType, subjectIsBinary, "regexp_instr")
+	reg, err := rs.getCompiledRegexpWithMatchTypeAndDomain(
+		pat, pureMatchType, subjectIsBinary, largeSubjectRE2, "regexp_instr")
 	if err != nil {
 		return 0, err
 	}
@@ -3408,9 +3445,17 @@ func (rs *regexpSet) getRegularMatcherInfoWithMatchType(
 	pat, pureMatchType string,
 	binary bool,
 ) (*regexp.Regexp, bool, error) {
+	return rs.getRegularMatcherInfoWithMatchTypeAndDomain(pat, pureMatchType, binary, false)
+}
+
+func (rs *regexpSet) getRegularMatcherInfoWithMatchTypeAndDomain(
+	pat, pureMatchType string,
+	binary, largeSubjectRE2 bool,
+) (*regexp.Regexp, bool, error) {
 	return rs.getRegularMatcherInfoForKey(regexpCacheKey{
 		pattern: pat, matchType: pureMatchType, binary: binary,
-		binaryCaseFold: binary && strings.ContainsRune(pureMatchType, 'i'),
+		binaryCaseFold:  binary && strings.ContainsRune(pureMatchType, 'i'),
+		largeSubjectRE2: largeSubjectRE2,
 	})
 }
 
@@ -3427,10 +3472,19 @@ func (rs *regexpSet) getCompiledRegexpWithMatchType(
 	binary bool,
 	functionName string,
 ) (*regexp.Regexp, error) {
+	return rs.getCompiledRegexpWithMatchTypeAndDomain(pat, pureMatchType, binary, false, functionName)
+}
+
+func (rs *regexpSet) getCompiledRegexpWithMatchTypeAndDomain(
+	pat, pureMatchType string,
+	binary, largeSubjectRE2 bool,
+	functionName string,
+) (*regexp.Regexp, error) {
 	if err := validateRegexpPattern(pat); err != nil {
 		return nil, err
 	}
-	reg, err := rs.getRegularMatcherWithMatchType(pat, pureMatchType, binary)
+	reg, _, err := rs.getRegularMatcherInfoWithMatchTypeAndDomain(
+		pat, pureMatchType, binary, largeSubjectRE2)
 	if err == nil {
 		return reg, nil
 	}
@@ -3453,7 +3507,8 @@ func (rs *regexpSet) regularLikeWithMode(pat string, str string, matchType strin
 	if err != nil {
 		return false, err
 	}
-	if rs.requiresRegexp2(pat, pureMatchType, binary) {
+	largeSubjectRE2 := useLargeSubjectRE2ForUnicodePOSIX(pat, str, binary)
+	if rs.requiresRegexp2(pat, pureMatchType, binary) && !largeSubjectRE2 {
 		if err := validateRegexpPattern(pat); err != nil {
 			return false, err
 		}
@@ -3463,7 +3518,8 @@ func (rs *regexpSet) regularLikeWithMode(pat string, str string, matchType strin
 		}
 		return rs.regexp2MatchWithMatchType(matcher, str, binary, pureMatchType)
 	}
-	reg, err := rs.getRegularLikeMatcherForPureMatchTypeWithMode(pat, pureMatchType, binary)
+	reg, err := rs.getCompiledRegexpWithMatchTypeAndDomain(
+		pat, pureMatchType, binary, largeSubjectRE2, "")
 	if err != nil {
 		return false, err
 	}
