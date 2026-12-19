@@ -93,7 +93,7 @@ func TestAbsentActiveTxnOwnerQuiescesUntilMembershipReturns(t *testing.T) {
 		require.NoError(t, err, "unknown membership must not fence a new owner")
 		_, absent = a.ownerAbsentSince.Load(sid)
 		require.False(t, absent, "admission itself is positive owner evidence")
-		a.FinishCommit(sid, []byte("late"))
+		a.FinishCommit(sid, []byte("late"), nil)
 
 		tracking.inventory.cluster.AddCN(metadata.CNService{
 			ServiceID: "departed", LockServiceAddress: "restored:1234",
@@ -107,7 +107,7 @@ func TestAbsentActiveTxnOwnerQuiescesUntilMembershipReturns(t *testing.T) {
 		a.resumeService(sid)
 		_, err = a.Valid(sid, []byte("new"), nil)
 		require.NoError(t, err)
-		a.FinishCommit(sid, []byte("new"))
+		a.FinishCommit(sid, []byte("new"), nil)
 
 		tracking.inventory.cluster.RemoveCN("departed")
 		a.inactiveService.Store(sid, time.Now().Add(-2*time.Hour))
@@ -353,7 +353,7 @@ func TestAbsentActiveTxnOwnerKeepsPendingBindUnknown(t *testing.T) {
 				"absence must not erase the orphan tombstone")
 			_, err = a.Valid(serviceID, []byte("new"), nil)
 			require.NoError(t, err)
-			a.FinishCommit(serviceID, []byte("new"))
+			a.FinishCommit(serviceID, []byte("new"), nil)
 		}
 	})
 }
@@ -547,7 +547,7 @@ func TestDisableTableBindsAtGenerationFencesRetiredOwner(t *testing.T) {
 			a.resumeService(serviceID)
 			_, err = a.Valid(serviceID, []byte("new"), nil)
 			require.NoError(t, err)
-			a.FinishCommit(serviceID, []byte("new"))
+			a.FinishCommit(serviceID, []byte("new"), nil)
 		}
 	})
 }
@@ -582,7 +582,7 @@ func TestCleanCommitStateExpiryPreservesFreshRecoveryEpoch(t *testing.T) {
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrCannotCommitOrphan))
 				_, err = a.Valid("s1", []byte("new"), nil)
 				require.NoError(t, err)
-				a.FinishCommit("s1", []byte("new"))
+				a.FinishCommit("s1", []byte("new"), nil)
 			})
 		})
 	}
@@ -613,8 +613,8 @@ func TestCleanCommitStateExpiryPreservesNewStateAndCommitSafety(t *testing.T) {
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCannotCommitOrphan))
 		_, err = a.Valid("s1", []byte("fresh"), nil, CommitRequestMeta{Sequence: 11})
 		require.NoError(t, err)
-		a.FinishCommit("s1", []byte("fresh"))
-		a.FinishCommit("s1", []byte("inflight"))
+		a.FinishCommit("s1", []byte("fresh"), nil)
+		a.FinishCommit("s1", []byte("inflight"), nil)
 	})
 }
 
@@ -880,7 +880,7 @@ func TestFenceCannotInterleaveCommitAdmission(t *testing.T) {
 			t.Fatal("fence did not finish")
 		}
 		require.True(t, a.HasInvalidService("s1"))
-		require.True(t, ctl.finishCommit("txn"))
+		require.True(t, ctl.finishCommit("txn", nil))
 	})
 }
 

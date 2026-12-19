@@ -510,6 +510,200 @@ func TestValid(t *testing.T) {
 		})
 }
 
+func TestRebindWaitsForAdmittedCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		oldService      string
+		newService      string
+		retireOld       bool
+		omitAllocatorID bool
+	}{
+		{name: "retired owner", oldService: "s1", newService: "s2", retireOld: true},
+		{name: "restarted owner", oldService: "0000000000000000001-uuid", newService: "0000000000000000002-uuid"},
+		{name: "retired owner with legacy bind", oldService: "s1", newService: "s2", retireOld: true, omitAllocatorID: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runLockTableAllocatorTest(
+				t,
+				time.Hour,
+				func(a *lockTableAllocator) {
+					oldBind := a.Get(tc.oldService, 0, 4, 0, pb.Sharding_None)
+					commitBind := oldBind
+					if tc.omitAllocatorID {
+						commitBind.AllocatorID = ""
+					}
+					for range 2 {
+						invalid, err := a.Valid(tc.oldService, []byte("txn"), []pb.LockTable{commitBind})
+						require.NoError(t, err)
+						require.Empty(t, invalid)
+					}
+
+					if tc.retireOld {
+						a.disableTableBindsWithoutDelete(a.getServiceBinds(tc.oldService))
+					}
+					newBind := make(chan pb.LockTable, 1)
+					go func() {
+						newBind <- a.Get(tc.newService, 0, 4, 0, pb.Sharding_None)
+					}()
+
+					require.Eventually(t, func() bool {
+						ctl := a.getCtl(oldBind.ServiceID)
+						ctl.mu.Lock()
+						defer ctl.mu.Unlock()
+						return ctl.bindInflight[makeLockTableBindKey(oldBind)].done != nil
+					}, time.Second, time.Millisecond)
+					ctl := a.getCtl(oldBind.ServiceID)
+					ctl.mu.Lock()
+					pending := ctl.bindInflight[makeLockTableBindKey(oldBind)].done
+					ctl.mu.Unlock()
+					select {
+					case bind := <-newBind:
+						t.Fatalf("rebound before admitted commit finished: %+v", bind)
+					default:
+					}
+
+					a.FinishCommit(tc.oldService, []byte("txn"), []pb.LockTable{commitBind})
+					select {
+					case <-pending:
+						t.Fatal("rebind wait ended while a commit attempt was still active")
+					default:
+					}
+					select {
+					case bind := <-newBind:
+						t.Fatalf("rebound before all admitted commits finished: %+v", bind)
+					default:
+					}
+					a.FinishCommit(tc.oldService, []byte("txn"), []pb.LockTable{commitBind})
+					select {
+					case bind := <-newBind:
+						require.True(t, bind.Valid)
+						require.Equal(t, tc.newService, bind.ServiceID)
+						require.True(t, bind.Changed(oldBind))
+					case <-time.After(time.Second):
+						t.Fatal("rebind did not continue after admitted commit finished")
+					}
+					invalid, err := a.Valid(tc.oldService, []byte("late"), []pb.LockTable{oldBind})
+					require.NoError(t, err)
+					require.Equal(t, []uint64{oldBind.Table}, invalid)
+				},
+			)
+		})
+	}
+}
+
+func TestRebindWaitCanBeCanceled(t *testing.T) {
+	runLockTableAllocatorTest(
+		t,
+		time.Hour,
+		func(a *lockTableAllocator) {
+			oldBind := a.Get("s1", 0, 4, 0, pb.Sharding_None)
+			_, err := a.Valid("s1", []byte("txn"), []pb.LockTable{oldBind})
+			require.NoError(t, err)
+			a.disableTableBindsWithoutDelete(a.getServiceBinds("s1"))
+
+			ctx, cancel := context.WithCancel(context.Background())
+			result := make(chan error, 1)
+			go func() {
+				_, err := a.getWithContext(ctx, "s2", 0, 4, 0, pb.Sharding_None)
+				result <- err
+			}()
+			require.Eventually(t, func() bool {
+				ctl := a.getCtl(oldBind.ServiceID)
+				ctl.mu.Lock()
+				defer ctl.mu.Unlock()
+				return ctl.bindInflight[makeLockTableBindKey(oldBind)].done != nil
+			}, time.Second, time.Millisecond)
+
+			cancel()
+			select {
+			case err := <-result:
+				require.ErrorIs(t, err, context.Canceled)
+			case <-time.After(time.Second):
+				t.Fatal("canceled GetBind did not return")
+			}
+
+			ctl := a.getCtl("s1")
+			ctl.mu.Lock()
+			ref := ctl.bindInflight[makeLockTableBindKey(oldBind)]
+			ctl.mu.Unlock()
+			require.Equal(t, uint64(1), ref.inflight, "canceling a waiter must not release the admitted commit")
+
+			a.FinishCommit("s1", []byte("txn"), []pb.LockTable{oldBind})
+			bind, err := a.getWithContext(context.Background(), "s2", 0, 4, 0, pb.Sharding_None)
+			require.NoError(t, err)
+			require.True(t, bind.Valid)
+			require.Equal(t, "s2", bind.ServiceID)
+		},
+	)
+}
+
+func TestRebindDoesNotWaitForUnrelatedCommit(t *testing.T) {
+	runLockTableAllocatorTest(
+		t,
+		time.Hour,
+		func(a *lockTableAllocator) {
+			a.Get("s1", 0, 4, 0, pb.Sharding_None)
+			unrelated := a.Get("s1", 0, 5, 0, pb.Sharding_None)
+			_, err := a.Valid("s1", []byte("txn"), []pb.LockTable{unrelated})
+			require.NoError(t, err)
+			a.disableTableBindsWithoutDelete(a.getServiceBinds("s1"))
+
+			result := make(chan pb.LockTable, 1)
+			go func() {
+				bind, _ := a.getWithContext(context.Background(), "s2", 0, 4, 0, pb.Sharding_None)
+				result <- bind
+			}()
+			select {
+			case bind := <-result:
+				require.True(t, bind.Valid)
+				require.Equal(t, "s2", bind.ServiceID)
+			case <-time.After(time.Second):
+				t.Fatal("an unrelated table commit blocked rebind")
+			}
+
+			a.FinishCommit("s1", []byte("txn"), []pb.LockTable{unrelated})
+		},
+	)
+}
+
+func TestRebindWaitsForCommitFromAnotherService(t *testing.T) {
+	runLockTableAllocatorTest(
+		t,
+		time.Hour,
+		func(a *lockTableAllocator) {
+			oldBind := a.Get("owner", 0, 4, 0, pb.Sharding_None)
+			_, err := a.Valid("source", []byte("txn"), []pb.LockTable{oldBind})
+			require.NoError(t, err)
+			a.disableTableBindsWithoutDelete(a.getServiceBinds("owner"))
+
+			newBind := make(chan pb.LockTable, 1)
+			go func() {
+				newBind <- a.Get("replacement", 0, 4, 0, pb.Sharding_None)
+			}()
+			require.Eventually(t, func() bool {
+				source := a.getCtl("source")
+				source.mu.Lock()
+				defer source.mu.Unlock()
+				return source.bindInflight[makeLockTableBindKey(oldBind)].done != nil
+			}, time.Second, time.Millisecond)
+			select {
+			case bind := <-newBind:
+				t.Fatalf("rebound before remote transaction finished: %+v", bind)
+			default:
+			}
+
+			a.FinishCommit("source", []byte("txn"), []pb.LockTable{oldBind})
+			select {
+			case bind := <-newBind:
+				require.True(t, bind.Valid)
+				require.Equal(t, "replacement", bind.ServiceID)
+			case <-time.After(time.Second):
+				t.Fatal("rebind did not continue after remote transaction finished")
+			}
+		},
+	)
+}
+
 func TestCannotCommitWaitsForAllCommitAttempts(t *testing.T) {
 	runLockTableAllocatorTest(
 		t,
@@ -525,9 +719,9 @@ func TestCannotCommitWaitsForAllCommitAttempts(t *testing.T) {
 
 			orphan := []pb.OrphanTxn{{Service: "s1", Txn: [][]byte{txnID}}}
 			require.Equal(t, [][]byte{txnID}, a.AddCannotCommit(orphan))
-			a.FinishCommit("s1", txnID)
+			a.FinishCommit("s1", txnID, []pb.LockTable{bind})
 			require.Equal(t, [][]byte{txnID}, a.AddCannotCommit(orphan))
-			a.FinishCommit("s1", txnID)
+			a.FinishCommit("s1", txnID, []pb.LockTable{bind})
 			require.Empty(t, a.AddCannotCommit(orphan))
 
 			_, err := a.Valid("s1", txnID, []pb.LockTable{bind})
@@ -603,7 +797,7 @@ func TestCleanerPreservesCannotCommitOnActiveTxnQueryError(t *testing.T) {
 				Service: "s1",
 				Txn:     [][]byte{[]byte("inflight")},
 			}}))
-			a.FinishCommit("s1", []byte("inflight"))
+			a.FinishCommit("s1", []byte("inflight"), nil)
 		},
 		func(lta *lockTableAllocator) {
 			lta.keepBindTimeout = time.Millisecond * 20
@@ -713,7 +907,7 @@ func TestCtlCanRemovedByInvalidService(t *testing.T) {
 		func(a *lockTableAllocator) {
 			c := a.getCtl("s1")
 			c.beginCommit("t1")
-			require.True(t, c.finishCommit("t1"))
+			require.True(t, c.finishCommit("t1", nil))
 			close(ch)
 			for {
 				n := 0
@@ -822,16 +1016,18 @@ func TestTryRebindLocked(t *testing.T) {
 		})
 }
 
-func BenchmarkValid(b *testing.B) {
-	runValidBenchmark(b, "1-table", 1)
-	runValidBenchmark(b, "10-table", 10)
-	runValidBenchmark(b, "100-table", 100)
-	runValidBenchmark(b, "1000-table", 1000)
-	runValidBenchmark(b, "10000-table", 10000)
-	runValidBenchmark(b, "100000-table", 100000)
+// BenchmarkValidCommitLifecycle measures successful admission and its required
+// finish, keeping in-flight state bounded during the benchmark.
+func BenchmarkValidCommitLifecycle(b *testing.B) {
+	runValidCommitLifecycleBenchmark(b, "1-table", 1)
+	runValidCommitLifecycleBenchmark(b, "10-table", 10)
+	runValidCommitLifecycleBenchmark(b, "100-table", 100)
+	runValidCommitLifecycleBenchmark(b, "1000-table", 1000)
+	runValidCommitLifecycleBenchmark(b, "10000-table", 10000)
+	runValidCommitLifecycleBenchmark(b, "100000-table", 100000)
 }
 
-func runValidBenchmark(b *testing.B, name string, tables int) {
+func runValidCommitLifecycleBenchmark(b *testing.B, name string, tables int) {
 	b.Run(name, func(b *testing.B) {
 		runtime.SetupServiceBasedRuntime(
 			"",
@@ -869,7 +1065,11 @@ func runValidBenchmark(b *testing.B, name string, tables int) {
 			for p.Next() {
 				v := rand.Intn(tables)
 				values[0] = binds[v]
-				a.Valid("", []byte{}, values)
+				invalid, err := a.Valid("", []byte{}, values)
+				if err != nil || len(invalid) > 0 {
+					b.Fatalf("validating benchmark bind failed: invalid=%v err=%v", invalid, err)
+				}
+				a.FinishCommit("", []byte{}, []pb.LockTable{values[0]})
 			}
 		})
 	})
