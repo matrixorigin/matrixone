@@ -59,6 +59,13 @@ drop table if exists t7;
 create table t7 (a json default '{"t1":"a"}');
 drop table if exists t8;
 create table t8 (a json default null);
+drop table if exists json_expr_default;
+create table json_expr_default (id int primary key, doc json default (json_object('k', 1)));
+insert into json_expr_default (id) values (1), (2);
+truncate table json_expr_default;
+insert into json_expr_default (id) values (3);
+select id, json_extract(doc, '$.k') as k from json_expr_default;
+drop table json_expr_default;
 
 #Test cases of typed array column
 drop table if exists typed_array_json;

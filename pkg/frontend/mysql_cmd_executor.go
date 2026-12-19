@@ -5570,6 +5570,31 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		statsInfo.ParseStage.ParseStartTime = beginInstant
 		statsInfo.ParseStage.ParseDuration = time.Duration(ParseDuration.Nanoseconds() / int64(len(cws)))
 
+		// A client TRUNCATE commits even if planning later fails. PREPARE
+		// itself must leave the transaction alone.
+		effective := stmt
+		if execute, ok := stmt.(*tree.Execute); ok {
+			if prepared, e := ses.GetPrepareStmt(execCtx.reqCtx, string(execute.Name)); e == nil && prepared != nil {
+				effective = prepared.PrepareStmt
+			}
+		}
+		_, truncate := effective.(*tree.TruncateTable)
+		execCtx.implicitCommit = truncate && isTopLevelClientStatement(ses, execCtx, currentInput) && !ses.GetIsInternal()
+		th := ses.GetTxnHandler()
+		explicit := execCtx.implicitCommit && th != nil && th.InMultiStmtTransactionMode()
+		// A multi-statement request reuses the process and context.
+		if previous, _ := execCtx.reqCtx.Value(defines.ImplicitCommitFromExplicitTxn{}).(bool); previous != explicit {
+			execCtx.reqCtx = context.WithValue(execCtx.reqCtx, defines.ImplicitCommitFromExplicitTxn{}, explicit)
+			proc.ReplaceTopCtx(execCtx.reqCtx)
+		}
+		if execCtx.implicitCommit && th != nil && th.InActiveTxn() {
+			execCtx.ses, execCtx.stmt, execCtx.proc, execCtx.resper = ses, stmt, proc, resper
+			if err = th.Commit(execCtx); err != nil {
+				logStatementStatus(execCtx.reqCtx, ses, stmt, fail, err)
+				return err
+			}
+		}
+
 		// Authorization can run background SQL before executeStmtWithResponse.
 		// Refresh here for every statement, including multi-statement requests.
 		refreshStatementScopedSessionInfo(ses, proc)
