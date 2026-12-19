@@ -23,7 +23,6 @@ import (
 	"iter"
 	"math"
 	"net/http"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -767,6 +766,7 @@ func makeRequest(ctx context.Context, raw ObjectStorage, req request) (res resul
 	case putRequest:
 		err = raw.Write(ctx, q.key, io.NewSectionReader(q.body, 0, q.size), &q.size, q.expire)
 	case publishRequest:
+		res.ok = true // publish takes ownership of the staged name even on failure.
 		err = raw.(*diskObjectStorage).publish(ctx, q.key, q.tempPath)
 	case createMultipartRequest:
 		res.id, err = raw.(multipartStorage).createMultipart(ctx, q.key, q.expire)
@@ -831,7 +831,7 @@ type rangeRead struct {
 	// that read all its bytes.
 	rest     bool
 	buf      []byte
-	file     *os.File
+	file     io.WriterAt
 	offset   int64
 	progress fillProgress
 	idle     *idleReader

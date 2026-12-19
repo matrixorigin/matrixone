@@ -35,6 +35,7 @@ import (
 	"github.com/parquet-go/parquet-go"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -57,7 +58,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec/adaptivetop"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/apply"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
@@ -69,9 +69,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/filter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/group"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/intersect"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/intersectall"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/membershipcollect"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergeblock"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergecte"
@@ -93,6 +95,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/window"
 	"github.com/matrixorigin/matrixone/pkg/sql/crt"
 	sqldatastream "github.com/matrixorigin/matrixone/pkg/sql/datastream"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/foreignext"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
 	sqlmongodb "github.com/matrixorigin/matrixone/pkg/sql/mongodb"
@@ -242,6 +245,7 @@ func (c *Compile) Release() {
 	if c == nil {
 		return
 	}
+	c.discardLoadPromotionRanges()
 	if c.preflightPending {
 		c.DiscardPreflight()
 		return
@@ -337,6 +341,7 @@ func (c *Compile) FreezeResultMetadata() {
 }
 
 func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*batch.Batch, *perfcounter.CounterSet) error, sql string, diagnosticProof ...bool) error {
+	c.discardLoadPromotionRanges()
 	// A cached Compile must never expose the previous execution's CTAS values.
 	c.preparedParamValues = nil
 	c.executionIntent = nil
@@ -1135,7 +1140,7 @@ func (c *Compile) runOnce() (quiesced bool, err error) {
 			errSubmit := ants.Submit(func() {
 				defer func() {
 					if e := recover(); e != nil {
-						err := moerr.ConvertPanicError(c.proc.Ctx, e)
+						err := moerr.ConvertPanic(c.proc.Ctx, e)
 						c.proc.Error(c.proc.Ctx, "panic in run",
 							zap.String("sql", commonutil.Abbreviate(c.sql, 500)),
 							zap.String("error", err.Error()))
@@ -1473,11 +1478,13 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	c.auxiliaryProductScopes = nil
 	c.compiledLocalRuntimeFilterNodes = nil
 	deepTags, deepLogicalSafe := plan2.DeepOrdinaryRuntimeFilterTags(qry)
+	hiveTags := plan2.HivePartitionRuntimeFilterTags(qry)
+	trackedTags := append(append([]int32(nil), deepTags...), hiveTags...)
 	c.deepRuntimeFilterTags = nil
 	c.completeDeepRuntimeFilterBuilds = nil
-	if len(deepTags) > 0 {
-		c.deepRuntimeFilterTags = make(map[int32]bool, len(deepTags))
-		for _, tag := range deepTags {
+	if len(trackedTags) > 0 {
+		c.deepRuntimeFilterTags = make(map[int32]bool, len(trackedTags))
+		for _, tag := range trackedTags {
 			c.deepRuntimeFilterTags[tag] = true
 		}
 	}
@@ -1563,6 +1570,7 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	if c.execType == plan2.ExecTypeAP_MULTICN {
 		pruneUnreachableOptionalScanRuntimeFilters(qry, steps)
 	}
+	c.enableLocalHiveRuntimeFilters(hiveTags, steps)
 	c.bindLocalRuntimeFilterDomains(qry, steps)
 
 	c.installMarkScanGuard(qry, steps)
@@ -1733,10 +1741,8 @@ func (c *Compile) compileSteps(qry *plan.Query, ss []*Scope, step int32) ([]*Sco
 			}
 		}
 
-		// IVF AUTO fallback is owned by the local ADAPTIVE_TOP region. Unmatched
-		// AUTO shapes execute their exact plan once; enabling Output retry here
-		// would replay the whole statement and can loop when AST rewriting cannot
-		// reach a nested SELECT.
+		// A vector AUTO plan runs once; enabling Output retry here would replay the
+		// whole statement and can loop when AST rewriting cannot reach a nested SELECT.
 		rs.setRootOperator(
 			output.NewArgument().
 				WithFunc(c.resultWriter()).
@@ -2325,22 +2331,6 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 		return c.compileVectorQueryTop(step, node, nodes, curNodeIdx)
 	case plan.Node_VECTOR_QUERY_SOURCE:
 		return c.compileVectorQuerySource(node)
-	case plan.Node_ADAPTIVE_TOP:
-		if len(node.Children) < 2 || len(node.Children) > 3 || node.Limit == nil {
-			return nil, moerr.NewInternalErrorNoCtx("invalid adaptive top plan")
-		}
-		branches := make([][]*Scope, len(node.Children))
-		for i, childID := range node.Children {
-			branches[i], err = c.compileProductRegion(step, childID, nodes, false, nil)
-			if err != nil {
-				for j := 0; j < i; j++ {
-					ReleaseScopes(branches[j])
-				}
-				return nil, err
-			}
-		}
-		c.setAnalyzeCurrent(nil, int(curNodeIdx))
-		return c.compileAdaptiveTop(node, branches), nil
 	case plan.Node_UNION_ALL:
 		lazy := streamingUnionAllDemand(node, outerUnionAllDemand)
 		if !lazy && c.pn != nil {
@@ -2768,6 +2758,9 @@ func (c *Compile) getExternParam(proc *process.Process, externScan *plan.ExternS
 		}
 		param.Tail.Fields.EscapedBy.Value = externScan.EscapedBy[0]
 	}
+	if param.HiveTable != nil || param.HiveFiles != nil {
+		return nil, moerr.NewInvalidInput(proc.Ctx, "Hive catalog metadata requires a Hive table binding")
+	}
 	param.ExternType = externScan.Type
 	param.FileService = c.proc.Base.FileService
 	param.Ctx = process.SQLFileAccessContext(c.proc.Ctx, c.proc)
@@ -2858,6 +2851,9 @@ func arrowParamForRollout(
 func (c *Compile) getExternalFileListAndSize(node *plan.Node, param *tree.ExternParam) (fileList []string, fileSize []int64, err error) {
 	// Hive partition tables use recursive list-and-filter discovery, not ReadDir.
 	// ReadDir requires glob patterns in filepath; Hive base paths are opaque directories.
+	if param.HiveTable != nil {
+		return c.listHiveCatalogFiles(node, param)
+	}
 	if param.HivePartitioning {
 		return c.getHivePartitionFileList(node, param)
 	}
@@ -3175,7 +3171,12 @@ func (c *Compile) compileExternScanSource(node *plan.Node, planNodeID int32, iso
 		return c.compileIcebergScanWithAccessForPlanNode(planNodeID, node, strictSqlMode, access)
 	}
 
-	param, err := c.getExternParam(c.proc, node.ExternScan, node.TableDef.Createsql)
+	var param *tree.ExternParam
+	if node.ExternScan.Type == int32(plan.ExternType_EXTERNAL_TB) && node.TableDef.FeatureFlag&features.HiveExternal != 0 {
+		param, err = c.bindHiveCatalogScan(node)
+	} else {
+		param, err = c.getExternParam(c.proc, node.ExternScan, node.TableDef.Createsql)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -3289,7 +3290,7 @@ func (c *Compile) compileExternScanSource(node *plan.Node, planNodeID int32, iso
 			param.FileSize = statParam.FileSize
 			fileSize[0] = statParam.FileSize
 		}
-		return c.compileExternScanParallelReadWrite(node, param, fileList, fileSize, strictSqlMode)
+		return c.compileExternScanParallelReadWrite(node, param, fileList, fileSize, strictSqlMode, planNodeID)
 	} else if writeParallel {
 		return c.compileExternScanParallelWrite(node, param, fileList, fileSize, strictSqlMode, arrowRuntime)
 	} else {
@@ -4215,6 +4216,9 @@ type icebergExternalScanRuntime struct {
 }
 
 func (c *Compile) compileExternScanHiveFileFanout(node *plan.Node, param *tree.ExternParam, fileList []string, fileSize []int64, strictSqlMode bool) ([]*Scope, error) {
+	if param.HiveTable != nil {
+		return c.compileHiveCatalogBatches(node, param, fileList, fileSize, strictSqlMode)
+	}
 	return c.compileExternScanWholeFileFanout(node, param, fileList, fileSize, strictSqlMode, false)
 }
 
@@ -4321,30 +4325,35 @@ func (c *Compile) compileExternScanWholeFileFanout(node *plan.Node, param *tree.
 				return nil, err
 			}
 		}
-		scope := c.constructScopeForExternalNode(shard.node, remote)
-		scope.NodeInfo.Mcpu = 1
-		scope.IsLoad = true
-		op := constructExternal(
-			node, shardParam, c.proc.Ctx,
-			shard.fileList, shard.fileSize,
-			makeWholeFileOffsets(len(shard.fileList)),
-			strictSqlMode,
-			c.arrowExecutionScope(node, shardParam),
-			arrowRuntime...,
-		)
-		if remote {
-			op.Es.CreateSql = remoteCreateSql
-		}
-		op.Es.ParquetWholeFileFanout = parquetWholeFileFanout
-		// Whole-file Arrow fanout also clears Extern.Parallel above. Keep the
-		// execution-side authorization signal independent of that user request.
-		op.Es.ArrowDistributedExecution = len(arrowRuntime) > 0
-		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-		scope.setRootOperator(op)
+		scope := c.wholeFileReaderScope(node, shardParam, shard, remote, remoteCreateSql, strictSqlMode, parquetWholeFileFanout, currentFirstFlag, arrowRuntime...)
 		ss = append(ss, scope)
 	}
 	c.anal.isFirst = false
 	return ss, nil
+}
+
+func (c *Compile) wholeFileReaderScope(node *plan.Node, shardParam *tree.ExternParam, shard hiveFileShard, remote bool, remoteCreateSql string, strictSqlMode, parquetWholeFileFanout, currentFirstFlag bool, arrowRuntime ...*arrowCompileRuntime) *Scope {
+	scope := c.constructScopeForExternalNode(shard.node, remote)
+	scope.NodeInfo.Mcpu = 1
+	scope.IsLoad = true
+	op := constructExternal(
+		node, shardParam, c.proc.Ctx,
+		shard.fileList, shard.fileSize,
+		makeWholeFileOffsets(len(shard.fileList)),
+		strictSqlMode,
+		c.arrowExecutionScope(node, shardParam),
+		arrowRuntime...,
+	)
+	if remote {
+		op.Es.CreateSql = remoteCreateSql
+	}
+	op.Es.ParquetWholeFileFanout = parquetWholeFileFanout
+	// Whole-file Arrow fanout also clears Extern.Parallel above. Keep the
+	// execution-side authorization signal independent of that user request.
+	op.Es.ArrowDistributedExecution = len(arrowRuntime) > 0
+	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
+	scope.setRootOperator(op)
+	return scope
 }
 
 // resolvedExternParamJSON serializes a compile-time normalized external param
@@ -4371,6 +4380,11 @@ func resolvedExternParamJSON(param *tree.ExternParam) (string, error) {
 	}
 	if resolved.ScanType == tree.S3 && resolved.S3Param != nil {
 		resolved.Option = s3ParamOptions(resolved.Option, resolved.S3Param)
+	}
+	if resolved.HiveTable != nil {
+		// An older receiver rejects this format instead of reinterpreting the
+		// catalog as a path-based scan and silently reconstructing wrong values.
+		resolved.Format = tree.HiveCatalogWireFormat
 	}
 	b, err := json.Marshal(&resolved)
 	if err != nil {
@@ -5196,7 +5210,7 @@ func makeWholeFileOffsets(count int) []*pipeline.FileOffset {
 	return offsets
 }
 
-func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tree.ExternParam, fileList []string, fileSize []int64, strictSqlMode bool) ([]*Scope, error) {
+func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tree.ExternParam, fileList []string, fileSize []int64, strictSqlMode bool, planNodeID int32) ([]*Scope, error) {
 	if param.Format == tree.PARQUET {
 		return nil, moerr.NewInternalError(c.proc.Ctx, "parquet load cannot use byte-offset parallel read")
 	}
@@ -5288,7 +5302,7 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 	var fileOffset [][]int64
 	for i := 0; i < len(fileList); i++ {
 		param.Filepath = fileList[i]
-		arr, err := external.ReadFileOffset(param, parallelSize, fileSize[i], visibleCols)
+		arr, err := c.readLoadFileOffsets(planNodeID, node, param, parallelSize, fileSize[i], visibleCols, strictSqlMode)
 		fileOffset = append(fileOffset, arr)
 		if err != nil {
 			return nil, err
@@ -5921,6 +5935,7 @@ func (c *Compile) compileTableScanDataSource(s *Scope) error {
 	storageFilters := filterScanStorageExprs(c.proc, node.FilterList, c.preparedJoinDiagnosticFree)
 	blockFilters := filterScanStorageExprs(c.proc, node.BlockFilterList, c.preparedJoinDiagnosticFree)
 	storageFilters = appendCandidateStorageHints(storageFilters, blockFilters)
+	s.DataSource.allowReplayFilter = allowReplayFilter(node, storageFilters)
 	filters, executors, rebuilt, err := prepareFoldedFilterExprs(
 		c.proc, storageFilters, s.DataSource.FilterList, c.filterExprExes, true)
 	if err != nil {
@@ -5963,6 +5978,25 @@ func (c *Compile) compileTableScanDataSource(s *Scope) error {
 	s.DataSource.RecvMsgList = node.RecvMsgList
 
 	return nil
+}
+
+// Check the original residual before folding. A storage-only subset can omit
+// volatile or diagnostic siblings. Never allow it to change their input rows.
+func allowReplayFilter(node *plan.Node, storage []*plan.Expr) bool {
+	if len(node.FilterList) != 1 || len(storage) != 1 || node.FilterList[0] != storage[0] ||
+		node.IndexReaderParam != nil || len(node.OrderBy) != 0 || len(node.RuntimeFilterProbeList) != 0 ||
+		len(node.RecvMsgList) != 0 || storage[0].GetCandidateFilter() {
+		return false
+	}
+	f := storage[0].GetF()
+	if f == nil || f.Func.GetObjName() != "=" || len(f.Args) != 2 {
+		return false
+	}
+	col, val := f.Args[0], f.Args[1]
+	if val.GetCol() != nil {
+		col, val = val, col
+	}
+	return col.GetCol() != nil && (val.GetP() != nil || val.GetLit() != nil)
 }
 
 // appendCandidateStorageHints gives memtable/PK readers the same proved hints
@@ -6592,6 +6626,7 @@ func (c *Compile) compileMinusAndIntersect(node *plan.Node, left []*Scope, right
 			merge0.WithPartial(0, 1)
 			merge1 := merge.NewArgument().WithPartial(1, 2)
 			arg := intersect.NewArgument()
+			arg.SharedProbe = len(rs) > 1
 			arg.KeyExprs = node.PhysicalEqualityKeyList
 			arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			rs[i].setRootOperator(arg)
@@ -6599,37 +6634,6 @@ func (c *Compile) compileMinusAndIntersect(node *plan.Node, left []*Scope, right
 		}
 	}
 	return c.mergeDistinctSetScopes(node, rs, currentFirstFlag)
-}
-
-func (c *Compile) compileAdaptiveTop(node *plan.Node, candidates [][]*Scope) []*Scope {
-	branches := make([]*Scope, len(candidates))
-	for i := range candidates {
-		branches[i] = c.newMergeScope(candidates[i])
-	}
-	rs := c.newMergeScope(branches)
-	rs.LazyPreScopes = true
-	mergeOp, ok := rs.RootOp.(*merge.Merge)
-	if !ok {
-		panic("adaptive top scope has no merge input")
-	}
-	mergeOp.WithPartial(0, 0)
-	op := adaptivetop.NewArgument()
-	op.LimitExpr = plan2.DeepCopyExpr(node.Limit)
-	op.Branches = len(branches)
-	op.SpillConfig = materialized.SpillConfig{
-		FileFactory: func(name string) (*os.File, error) {
-			spillFS, err := c.proc.GetSpillFileService()
-			if err != nil {
-				return nil, err
-			}
-			return spillFS.CreateAndRemoveFile(c.proc.Ctx, name)
-		},
-		Budget: newMaterializedSpillBudget(c.proc),
-	}
-	op.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
-	rs.setRootOperator(op)
-	c.anal.isFirst = false
-	return []*Scope{rs}
 }
 
 func (c *Compile) compileUnionAll(
@@ -6687,8 +6691,7 @@ func canPreserveParallelUnionAllBranches(node *plan.Node) bool {
 }
 
 func (c *Compile) canCompileParallelUnionAllAggregate(node *plan.Node) bool {
-	return !hasOrderedGroupConcat(node) && !hasOrderedSetPercentile(node) &&
-		!hasQuantileExactWeighted(node) &&
+	return !hasSingleStageAggregate(node) &&
 		!plan2.RequiresSingleStageDistinctAgg(node)
 }
 
@@ -6946,6 +6949,7 @@ func (c *Compile) compileBroadcastAsofBuildLeft(
 	if len(rightScopes) != 1 || rightScopes[0].NodeInfo.Mcpu != 1 {
 		rightScopes = []*Scope{c.newMergeScope(rightScopes)}
 	}
+	rightScopes = c.wrapLazyBroadcastProbeOwner(rightScopes)
 	rightScopes, leftScopes = c.colocateBroadcastJoinInputs(rightScopes, leftScopes)
 
 	leftTypes := make([]types.Type, len(left.ProjectList))
@@ -7092,6 +7096,9 @@ func (c *Compile) compileLocalShuffleJoinWithBuildLeft(
 
 	for i := range probeScopes {
 		buildOp := constructShuffleHashBuild(node, probeScopes[i].RootOp, c.proc)
+		if join, ok := probeScopes[i].RootOp.(*hashjoin.HashJoin); ok {
+			buildOp.LocalSpillKeyFilter = join.CanPruneSpillMisses()
+		}
 		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, firstFlag)
 		buildScopes[i].setRootOperator(buildOp)
 	}
@@ -7216,6 +7223,25 @@ func (c *Compile) newProbeScopeListForBroadcastJoin(probeScopes []*Scope, forceO
 		}
 	}
 	// don't need to break pipelines for probe side of broadcast join
+	return c.wrapLazyBroadcastProbeOwner(probeScopes)
+}
+
+// wrapLazyBroadcastProbeOwner is the single ordinary probe-owner boundary
+// shared by every broadcast join family. A lazily admitted UNION pagination
+// stream must not own the join build: compileBuildSideForBroadcastJoin
+// attaches the required HashBuild to the returned probe scope's
+// PreScopes, and the union starter's sequential-branch admission space
+// never schedules anything appended there, so an unadmitted build would
+// leave the join probe waiting forever regardless of join type or hashing
+// choice. Before any caller installs its join operator, wrap a lone lazy
+// coordinator probe in one ordinary local merge scope instead - keeping the
+// lazy child intact (starter, branch order, count, receivers) and the build
+// attached beside the stream as an ordinary sibling outside the lazy
+// admission space.
+func (c *Compile) wrapLazyBroadcastProbeOwner(probeScopes []*Scope) []*Scope {
+	if len(probeScopes) == 1 && probeScopes[0].LazyPreScopes && c.scopesRunOnCoordinator(probeScopes) {
+		return []*Scope{c.newMergeScope(probeScopes)}
+	}
 	return probeScopes
 }
 
@@ -7466,14 +7492,35 @@ func (c *Compile) compileProbeSideForBroadcastJoin(node, left, right *plan.Node,
 }
 
 func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildScopes []*Scope) []*Scope {
+	// broadcast join on single cn: the build is constructed first, so collectors are
+	// installed only for a build that takes their keys
+	var build vm.Operator
+	if len(rs) == 1 {
+		build = constructJoinBuildOperator(c, rs[0].RootOp, int32(rs[0].NodeInfo.Mcpu), node.RuntimeFilterBuildList)
+	}
 	if !c.IsSingleScope(buildScopes) { // first merge scopes of build side, will optimize this in the future
 		buildScopes = c.mergeShuffleScopesIfNeeded(buildScopes, false)
+		if hb, ok := build.(*hashbuild.HashBuild); ok && hb.CollectsMembershipKeys() {
+			hb.MembershipGroup = addMembershipCollectors(node, rs[0], buildScopes, toEngineNode(c.currentCNWorker()), hb.ConsumesMembershipBatches())
+		}
 		buildScopes = []*Scope{c.newMergeScope(buildScopes)}
+		// The build reads its whole input before any probe, so merging delays no
+		// rows. A key filter leaves a scan a few rows per block: sent one by one,
+		// those batches make every scan worker wait on this one receiver.
+		mergeSmallInputBatches(buildScopes[0])
 	}
 
-	if len(rs) == 1 { // broadcast join on single cn
-		buildScopes[0].setRootOperator(c.noteCompleteBroadcastRuntimeFilterBuild(constructJoinBuildOperator(
-			c, rs[0].RootOp, int32(rs[0].NodeInfo.Mcpu), node.RuntimeFilterBuildList)))
+	if len(rs) == 1 {
+		// Only the ordinary FAIL consumer can replay local partitions without
+		// preserving update order, delete markers or captured old values.
+		if hb, ok := build.(*hashbuild.HashBuild); ok && hb.IsDedup &&
+			hb.OnDuplicateAction == plan.Node_FAIL && node.DedupJoinCtx == nil &&
+			hb.JoinMapRefCnt == 1 && c.joinInputsOnCoordinator(rs, buildScopes) &&
+			(hb.RuntimeFilterSpec == nil || !hb.RuntimeFilterSpec.MustApply && !hb.RuntimeFilterSpec.ScalarPredicate) {
+			hb.LocalDedupSpill = true
+			hb.SpillThreshold = node.SpillMem
+		}
+		buildScopes[0].setRootOperator(c.noteCompleteBroadcastRuntimeFilterBuild(build))
 		rs[0].PreScopes = append(rs[0].PreScopes, buildScopes[0])
 		return rs
 	}
@@ -7557,6 +7604,43 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 	dispatchArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	buildScopes[0].setRootOperator(dispatchArg)
 	return rs
+}
+
+// addMembershipCollectors adds a MembershipCollect to each build pipeline of a
+// broadcast hash join on one CN whose hash build publishes a membership of a key column,
+// an integer or another key a bloom filter holds (ApproximateProbeKeys), and returns
+// their group; nil when the join does not qualify or a build pipeline runs on another
+// node than the hash build (the merge scope on buildNode). With consume the collectors
+// keep their batches: the hash build needs only the keys.
+func addMembershipCollectors(node *plan.Node, probe *Scope, buildScopes []*Scope, buildNode engine.Node, consume bool) *membershipcollect.Group {
+	join, ok := probe.RootOp.(*hashjoin.HashJoin)
+	if !ok || join.AsofBuildLeft || len(node.RuntimeFilterBuildList) == 0 || len(join.EqConds) != 2 || len(join.EqConds[1]) != 1 {
+		return nil
+	}
+	spec := node.RuntimeFilterBuildList[0]
+	key := join.EqConds[1][0]
+	col := key.GetCol()
+	if spec == nil || !spec.UseMembershipFilter || col == nil || col.ColPos < 0 {
+		return nil
+	}
+	integer := docfilter.SupportsBitset(types.T(key.Typ.Id).ToType())
+	if !integer && (spec.ApproximateProbeKeys <= 0 || types.T(key.Typ.Id).IsFloat()) {
+		return nil
+	}
+	for _, s := range buildScopes {
+		if s.RootOp == nil || !sameExecutionNode(s.NodeInfo, buildNode) {
+			return nil
+		}
+	}
+	group := membershipcollect.NewGroup(uint64(max(spec.ApproximateProbeKeys, 0)), consume)
+	// A bloom filter that replaces the hash map must be built: the build keeps no batches.
+	required := spec.MustApply || !integer && join.ProbesBuildKeyOnly()
+	for _, s := range buildScopes {
+		op := membershipcollect.NewArgument(col.ColPos, types.T(key.Typ.Id), required, group)
+		op.SetIdx(s.RootOp.GetOperatorBase().GetIdx())
+		s.setRootOperator(op)
+	}
+	return group
 }
 
 // pendingProductBuild owns detached shared HashBuild producers only during compilation.
@@ -8422,6 +8506,7 @@ func (c *Compile) compileTPGroup(node *plan.Node, ss []*Scope, ns []*plan.Node) 
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
 		arg := constructMergeGroup(node, ns[node.Children[0]], op.Aggs, op.ProducesGroupingSets())
+		arg.PartialHashMode, arg.PartialKeyNullable = op.PartialHashMode()
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(arg)
 	} else {
@@ -8440,8 +8525,7 @@ func (c *Compile) compileGroupWithoutShuffle(
 	ns []*plan.Node,
 	distinctRequiresSingleStage bool,
 ) []*Scope {
-	if hasOrderedGroupConcat(node) || hasOrderedSetPercentile(node) ||
-		hasQuantileExactWeighted(node) {
+	if hasSingleStageAggregate(node) {
 		return c.compileOrderedAggregateSingleStage(node, ss, ns)
 	}
 	if c.IsSingleScope(ss) {
@@ -8645,6 +8729,7 @@ func (c *Compile) compileMergeGroup(
 
 		currentFirstFlag = c.anal.isFirst
 		arg := constructMergeGroup(node, ns[node.Children[0]], op.Aggs, op.ProducesGroupingSets())
+		arg.PartialHashMode, arg.PartialKeyNullable = op.PartialHashMode()
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		rs.setRootOperator(arg)
 		c.anal.isFirst = false
@@ -8653,6 +8738,8 @@ func (c *Compile) compileMergeGroup(
 	} else {
 		var aggs []aggexec.AggFuncExecExpression
 		groupingAware := false
+		var hashMode int32
+		keyNullable := false
 
 		currentFirstFlag := c.anal.isFirst
 		for i := range ss {
@@ -8663,6 +8750,7 @@ func (c *Compile) compileMergeGroup(
 			if i == 0 {
 				aggs = op.Aggs
 				groupingAware = op.ProducesGroupingSets()
+				hashMode, keyNullable = op.PartialHashMode()
 			}
 		}
 		c.anal.isFirst = false
@@ -8675,6 +8763,7 @@ func (c *Compile) compileMergeGroup(
 
 		currentFirstFlag = c.anal.isFirst
 		arg := constructMergeGroup(node, ns[node.Children[0]], aggs, groupingAware)
+		arg.PartialHashMode, arg.PartialKeyNullable = hashMode, keyNullable
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		rs.setRootOperator(arg)
 		c.anal.isFirst = false
@@ -8698,38 +8787,20 @@ func (c *Compile) compileOrderedAggregateSingleStage(
 	return []*Scope{rs}
 }
 
-func hasOrderedGroupConcat(node *plan.Node) bool {
-	for _, agg := range node.AggList {
-		if fn := agg.GetF(); fn != nil &&
-			fn.Func.ObjName == plan2.NameGroupConcat &&
-			fn.AggConfigType == plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER {
-			return true
-		}
-	}
-	return false
-}
-
-func hasOrderedSetPercentile(node *plan.Node) bool {
-	for _, agg := range node.AggList {
-		if fn := agg.GetF(); fn != nil {
-			switch fn.Func.ObjName {
-			case plan2.NamePercentileCont, plan2.NamePercentileDisc:
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// hasQuantileExactWeighted reports whether this aggregate node evaluates the
-// exact weighted percentile aggregate anywhere in its list.
-func hasQuantileExactWeighted(node *plan.Node) bool {
+// hasSingleStageAggregate reports whether an aggregate of node runs in one
+// stage: its traits say so, or it has an ORDER BY (an ordered GROUP_CONCAT),
+// whose partial states cannot be merged in order.
+func hasSingleStageAggregate(node *plan.Node) bool {
 	if node == nil {
 		return false
 	}
 	for _, agg := range node.AggList {
-		if fn := agg.GetF(); fn != nil &&
-			strings.EqualFold(fn.Func.ObjName, plan2.NameQuantileExactWeighted) {
+		fn := agg.GetF()
+		if fn == nil || fn.Func == nil {
+			continue
+		}
+		if fn.GetAggConfig().GetGroupConcat().GetConcatArgCount() > 0 ||
+			aggexec.TraitsOfCall(int64(uint64(fn.Func.Obj)&function.DistinctMask), fn.AggConfig).SingleStage {
 			return true
 		}
 	}
@@ -8752,6 +8823,17 @@ func (c *Compile) compileLocalShuffleGroup(node *plan.Node, inputSS []*Scope, no
 	// The group consumes every shuffled row: it counts the node's input.
 	groupOp := constructGroup(c.proc.Ctx, node, nodes[node.Children[0]], true, inputSS[0].NodeInfo.Mcpu, c.proc)
 	groupOp.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+	child := nodes[node.Children[0]]
+	if child.Stats != nil && child.Stats.Outcnt > 0 && node.Stats.Outcnt >= child.Stats.Outcnt/2 &&
+		shuffleArg.ShuffleType == int32(plan.ShuffleType_Hash) && len(groupOp.GroupBy) == 1 &&
+		!groupOp.ProducesGroupingSets() && !groupOp.SortRollup && !groupOp.AnyDistinctAgg() &&
+		groupOp.MembershipThreshold == 0 && len(groupOp.GroupByHashKey) == 0 {
+		key := groupOp.GroupBy[0]
+		if col := key.GetCol(); col != nil && col.ColPos == shuffleArg.ShuffleColIdx && types.T(key.Typ.Id) == types.T_varchar &&
+			!key.Typ.PadSpace && key.Typ.Charset <= 255 && !types.IsUnicodeCollation(uint8(key.Typ.Charset)) {
+			shuffleArg.GroupInputCols = len(child.ProjectList)
+		}
+	}
 	inputSS[0].setRootOperator(groupOp)
 	c.anal.isFirst = false
 
@@ -8951,6 +9033,12 @@ func (c *Compile) compileInsert(nodes []*plan.Node, node *plan.Node, ss []*Scope
 	// Determine whether to Write S3
 	toWriteS3 := node.Stats.GetOutcnt()*float64(SingleLineSizeEstimate) >
 		float64(DistributedThreshold) || c.anal.qry.LoadWriteS3
+
+	// PartitionInsert writes to a different physical index relation for each
+	// partition. A shared S3 writer and MergeBlock target the logical table.
+	if isPartitionIndexInsert(node) {
+		toWriteS3 = false
+	}
 
 	if !toWriteS3 {
 		// A non-S3 INSERT can still drive a cross-CN shuffle join: toWriteS3 is decided by the
@@ -9255,6 +9343,30 @@ func (c *Compile) compileDelete(node *plan.Node, ss []*Scope) ([]*Scope, error) 
 	}
 }
 
+func (c *Compile) recordPrePipelineTableLock(tbl *plan.LockTarget) {
+	if existing, ok := c.lockTables[tbl.TableId]; ok && existing.Mode == lock.LockMode_Exclusive {
+		return
+	}
+	c.lockTables[tbl.TableId] = tbl
+}
+
+func (c *Compile) prePipelineTableLockCovers(tbl *plan.LockTarget) bool {
+	existing, ok := c.lockTables[tbl.TableId]
+	if !ok {
+		return false
+	}
+	return existing.Mode == lock.LockMode_Exclusive || tbl.Mode == lock.LockMode_Shared
+}
+
+func (c *Compile) hasSharedPrePipelineTableLock() bool {
+	for _, tbl := range c.lockTables {
+		if tbl != nil && tbl.Mode == lock.LockMode_Shared {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 	// Build the physical lock pipeline before any Scope.Run, RemoteRun, or
 	// MergeRun can start a source. Waiting until LockOp.Prepare is too late for
@@ -9270,7 +9382,23 @@ func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 
 	lockRows := make([]*plan.LockTarget, 0, len(node.LockTargets))
 	coordinatorLock := false
-	localizeLockPlan := c.loadUniqueIndexPromotion != nil || c.prePipelineLockTableID != 0
+	hasSharedTableLock := false
+	for _, target := range node.LockTargets {
+		if target != nil && target.Mode == lock.LockMode_Shared && (target.LockTable || target.LockTableAtTheEnd) {
+			hasSharedTableLock = true
+			break
+		}
+	}
+	// FK-action plans and shared table-lock nodes must not mutate canonical
+	// LockTargets in place: an ordinary RC retry constructs a fresh Compile
+	// with an empty lockTables map and recompiles the same logical plan, so
+	// stripping table locks during attempt 1 would drop any unacquired table
+	// lock after a conflict retry.
+	localizeLockPlan := c.loadUniqueIndexPromotion != nil ||
+		c.prePipelineLockTableID != 0 ||
+		c.pn.GetQuery().GetHasForeignKeyAction() ||
+		hasSharedTableLock ||
+		c.hasSharedPrePipelineTableLock()
 	promotedNewTable := false
 	filterPromotedRows := false
 	if state := c.loadUniqueIndexPromotion; state != nil &&
@@ -9298,7 +9426,7 @@ func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 			tableTarget := *canonicalTarget
 			tableTarget.LockTable = true
 			tableTarget.LockTableAtTheEnd = false
-			c.lockTables[tableTarget.TableId] = &tableTarget
+			c.recordPrePipelineTableLock(&tableTarget)
 			promotedNewTable = true
 			continue
 		}
@@ -9311,9 +9439,9 @@ func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 			tbl = &localTarget
 		}
 		if c.shouldPrePipelineLockTable(tbl) {
-			c.lockTables[tbl.TableId] = tbl
+			c.recordPrePipelineTableLock(tbl)
 		} else {
-			if _, ok := c.lockTables[tbl.TableId]; !ok {
+			if !c.prePipelineTableLockCovers(tbl) {
 				lockRows = append(lockRows, tbl)
 			}
 		}
@@ -9534,11 +9662,7 @@ func (c *Compile) compileSinkNode(node *plan.Node, ss []*Scope, step int32) ([]*
 		rs = c.newMergeScope(ss)
 		// The source stores plain rows only: merge small batches in each
 		// producer pipeline, so all of them do not wait on this one scope.
-		for _, pre := range rs.PreScopes {
-			if conn, ok := pre.RootOp.(*connector.Connector); ok {
-				conn.MergeSmallBatches = true
-			}
-		}
+		mergeSmallInputBatches(rs)
 	} else if c.IsSingleScope(ss) {
 		rs = ss[0]
 	} else {
@@ -9639,6 +9763,17 @@ func (c *Compile) newMergeScope(ss []*Scope) *Scope {
 		j++
 	}
 	return rs
+}
+
+// mergeSmallInputBatches makes every pipeline that feeds the merge scope rs merge
+// its small batches before it sends them. The batches must be plain rows, and
+// rs must need its whole input before it produces anything.
+func mergeSmallInputBatches(rs *Scope) {
+	for _, pre := range rs.PreScopes {
+		if conn, ok := pre.RootOp.(*connector.Connector); ok {
+			conn.MergeSmallBatches = true
+		}
+	}
 }
 
 // newMergeTopScope connects one ordered stream from every input scope to a
@@ -10480,13 +10615,13 @@ func checkAggOptimize(node *plan.Node) ([]any, []types.T, map[int]int) {
 	columnMap := make(map[int]int)
 	for i := range node.AggList {
 		agg := node.AggList[i].Expr.(*plan.Expr_F)
-		name := agg.F.Func.ObjName
+		fid, _ := plan2.BuiltinFunctionID(agg.F)
 		args := agg.F.Args[0]
-		switch name {
-		case "starcount":
+		switch fid {
+		case function.STARCOUNT:
 			partialResults[i] = int64(0)
 			partialResultTypes[i] = types.T_int64
-		case "count":
+		case function.COUNT:
 			if (uint64(agg.F.Func.Obj) & function.Distinct) != 0 {
 				return nil, nil, nil
 			} else {
@@ -10525,7 +10660,7 @@ func checkAggOptimize(node *plan.Node) ([]any, []types.T, map[int]int) {
 					columnMap[colPos] = int(node.TableDef.Cols[colPos].Seqnum)
 				}
 			}
-		case "min", "max":
+		case function.MIN, function.MAX:
 			partialResults[i] = nil
 			col, ok := args.Expr.(*plan.Expr_Col)
 			if !ok {
@@ -10550,7 +10685,7 @@ func checkAggOptimize(node *plan.Node) ([]any, []types.T, map[int]int) {
 }
 
 func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, partialResults []any, partialResultTypes []types.T, columnMap map[int]int, readSpec *objectio.ColumnReadSpec) error {
-	if len(node.AggList) == 1 && node.AggList[0].Expr.(*plan.Expr_F).F.Func.ObjName == "starcount" {
+	if len(node.AggList) == 1 && plan2.IsBuiltinFunction(node.AggList[0].GetF(), function.STARCOUNT) {
 		partialResults[0] = partialResults[0].(int64) + int64(blk.MetaLocation().Rows())
 		return nil
 	}
@@ -10566,34 +10701,34 @@ func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, part
 	blkMeta := objMeta.MustDataMeta().GetBlockMeta(uint32(location.ID()))
 	for i := range node.AggList {
 		agg := node.AggList[i].Expr.(*plan.Expr_F)
-		name := agg.F.Func.ObjName
+		fid, _ := plan2.BuiltinFunctionID(agg.F)
 		var colMeta objectio.ColumnMeta
 		var zm objectio.ZoneMap
-		if name != "starcount" {
+		if fid != function.STARCOUNT {
 			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
 			colMeta, err = objectio.ResolveColumnMeta(readSpec, blkMeta, uint16(columnMap[int(col.Col.ColPos)]))
 			if err != nil {
 				return err
 			}
-			if name != "count" {
+			if fid != function.COUNT {
 				zm = colMeta.ZoneMap()
 				if !zm.IsInited() && colMeta.NullCnt() == blkMeta.GetRows() {
 					continue
 				}
-				if !zm.IsInited() || name == "max" && !colMeta.HasExactZoneMapMax() {
+				if !zm.IsInited() || fid == function.MAX && !colMeta.HasExactZoneMapMax() {
 					return moerr.NewInternalErrorNoCtx("aggregate requires exact zone map bounds")
 				}
 			}
 		}
-		switch name {
-		case "starcount":
+		switch fid {
+		case function.STARCOUNT:
 			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
-		case "count":
+		case function.COUNT:
 			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
 			nullCnt := colMeta.NullCnt()
 			partialResults[i] = partialResults[i].(int64) - int64(nullCnt)
-		case "min", "max":
-			if err := mergeZoneMapPartial(name == "min", zm, blkMeta.GetRows(), colMeta.NullCnt(), &partialResults[i], &partialResultTypes[i]); err != nil {
+		case function.MIN, function.MAX:
+			if err := mergeZoneMapPartial(fid == function.MIN, zm, blkMeta.GetRows(), colMeta.NullCnt(), &partialResults[i], &partialResultTypes[i]); err != nil {
 				return err
 			}
 		}

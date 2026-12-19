@@ -103,37 +103,121 @@ func (d Domain) Key(scratch, value []byte) ([]byte, error) {
 	if d == UTF8MB40900Bin {
 		return value, nil
 	}
-	out := scratch[:0]
+	return d.appendPadKey(scratch[:0], value, -1), nil
+}
+
+// KeyPrefix appends to dst the first limit bytes of value's UTF8MB4Bin or
+// UTF8MB4GeneralCI comparison key, or the whole key when it is shorter. It does
+// not validate value: an invalid byte keeps the synthetic weight that
+// CompareGeneralCI orders it by. dst needs capacity limit+3 to never grow.
+func (d Domain) KeyPrefix(dst, value []byte, limit int) ([]byte, error) {
+	if d != UTF8MB4Bin && d != UTF8MB4GeneralCI || limit < 0 {
+		return nil, ErrDomain
+	}
+	return d.appendPadKey(dst, value, limit), nil
+}
+
+// padTerminator ends a PAD SPACE key. Trailing spaces are implicit; the
+// terminator is in the middle of the weight order, unlike a zero terminator or
+// a shorter byte slice.
+const padTerminator = 0x22
+
+// padSpaceByte encodes an interior space followed by a character of weight next:
+// it sorts on the side of the implicit PAD SPACE terminator determined by that
+// weight, which also orders unequal runs of spaces without full-width padding.
+func padSpaceByte(next uint32) byte {
+	if next < 0x20 {
+		return 0x21
+	}
+	return 0x23
+}
+
+// padWeightByte encodes a weight below 128 as one key byte.
+func padWeightByte(w uint32) byte {
+	if w < 32 {
+		return byte(w + 1)
+	}
+	return byte(w + 3)
+}
+
+// GeneralCIKeyBytesASCII writes bytes [off, off+8) of value's UTF8MB4GeneralCI
+// key into dst, zero past the key's end, when value's first off+8 bytes are
+// ASCII (each then gives one key byte), and reports whether it did and whether
+// the key reaches past off. It agrees with KeyPrefix.
+func GeneralCIKeyBytesASCII(dst *[8]byte, value []byte, off int) (ok, more bool) {
+	limit := min(len(value), off+8)
+	for _, c := range value[:limit] {
+		if c >= utf8.RuneSelf {
+			return false, false
+		}
+	}
+	*dst = [8]byte{}
+	for p := off; p < off+8; p++ {
+		if p >= len(value) {
+			// the key ends at the value's end, or earlier where trailing spaces start
+			if p == len(value) && (p == 0 || value[p-1] != ' ') {
+				dst[p-off] = padTerminator
+				more = true
+			}
+			return true, more
+		}
+		w := uint32(plane00[value[p]])
+		if w == generalCISpaceWeight {
+			q := p + 1
+			for q < len(value) {
+				if nw, size := NextGeneralCIWeight(value[q:]); nw != generalCISpaceWeight {
+					w = nw
+					break
+				} else {
+					q += size
+				}
+			}
+			if q == len(value) {
+				// trailing spaces: the key ends where they start
+				if p == off && p > 0 && value[p-1] == ' ' {
+					return true, false
+				}
+				dst[p-off] = padTerminator
+				return true, true
+			}
+			dst[p-off] = padSpaceByte(w)
+		} else {
+			dst[p-off] = padWeightByte(w)
+		}
+		more = true
+	}
+	return true, more
+}
+
+// appendPadKey appends the PAD SPACE key of value to out, stopping once out has
+// limit bytes when limit >= 0.
+func (d Domain) appendPadKey(out, value []byte, limit int) []byte {
 	spaces := 0
 	for len(value) != 0 {
+		if limit >= 0 && len(out) >= limit {
+			return out[:limit]
+		}
 		w, n := d.next(value)
 		value = value[n:]
 		if w == 0x20 {
 			spaces++
 			continue
 		}
-		// An interior space sorts on the side of the implicit PAD SPACE
-		// terminator determined by the next non-space weight. This also
-		// orders unequal runs of spaces correctly without full-width padding.
-		space := byte(0x23)
-		if w < 0x20 {
-			space = 0x21
-		}
-		for ; spaces > 0; spaces-- {
+		space := padSpaceByte(w)
+		for ; spaces > 0 && (limit < 0 || len(out) < limit); spaces-- {
 			out = append(out, space)
 		}
-		switch {
-		case w < 32:
-			out = append(out, byte(w+1))
-		case w < 128:
-			out = append(out, byte(w+3))
-		default:
+		if w < 128 {
+			out = append(out, padWeightByte(w))
+		} else {
 			out = utf8.AppendRune(out, rune(w))
 		}
 	}
-	// Trailing spaces are implicit. The terminator is in the middle of
-	// the weight order, unlike a zero terminator or a shorter byte slice.
-	return append(out, 0x22), nil
+	out = append(out, padTerminator)
+	if limit >= 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
 }
 
 // ValidateValue checks whether value can be encoded in this collation domain

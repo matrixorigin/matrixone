@@ -24,6 +24,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/stretchr/testify/require"
@@ -1749,6 +1750,80 @@ func TestStrHashMapVecBlockKeysStayInReservedBuffer(t *testing.T) {
 				}
 				m.Free()
 				vec.Free(mp)
+			})
+		}
+	}
+}
+
+func TestStringGroupHashCollisions(t *testing.T) {
+	mp := mpool.MustNewZero()
+	m, err := NewStrHashMap(true, mp)
+	require.NoError(t, err)
+	it := m.NewTransactionalIterator()
+	v := vector.NewVec(types.T_varchar.ToType(), mp)
+	// Every hash is zero, including NULL and empty. Collisions occur both
+	// within a preview and against groups committed in previous units.
+	input := []string{"aa", "bb", "aa", "", "", "cc", "bb", "dd", "cc", "aa", "", "", "dd"}
+	for i, key := range input {
+		require.NoError(t, vector.AppendBytes(v, []byte(key), i == 3 || i == 10, mp))
+	}
+	hashes := make([]uint64, len(input))
+	var plan InsertPlan
+	stored := []string{"aa", "bb", "", "", "cc", "dd"}
+	lookup := func(id uint64) ([]byte, bool) { return []byte(stored[id]), true }
+	var got []uint64
+	for i := 0; i < len(input); i += 5 {
+		require.NoError(t, PreviewStringGroups(it, v, i, min(5, len(input)-i), hashes, m.GroupCount(), lookup, &plan))
+		ids, _, err := it.CommitPreview(&plan)
+		require.NoError(t, err)
+		got = append(got, ids...)
+	}
+	require.Equal(t, []uint64{1, 2, 1, 3, 4, 5, 2, 6, 5, 1, 3, 4, 6}, got)
+	require.NoError(t, PreviewStringGroups(it, v, 0, 1, hashes, m.GroupCount(), lookup, &plan))
+	require.Error(t, PreviewStringGroups(it, v, 0, 2, hashes[:1], m.GroupCount(), lookup, &plan))
+	_, _, err = it.CommitPreview(&plan)
+	require.Error(t, err)
+	v.Free(mp)
+	IteratorClearOwner(it)
+	m.Free()
+	require.Zero(t, mp.CurrNB())
+}
+
+// Isolate receiver admission. Routing already computed the hashes in both
+// cases. The SQL benchmark also pays for copying them across worker queues.
+func BenchmarkStringGroupAdmission(b *testing.B) {
+	for _, width := range []int{32, 94, 256, 512} {
+		for _, mode := range []string{"generic", "reuse"} {
+			b.Run(fmt.Sprintf("%d/%s", width, mode), func(b *testing.B) {
+				mp := mpool.MustNewZero()
+				m, err := NewStrHashMap(true, mp)
+				require.NoError(b, err)
+				defer m.Free()
+				it := m.NewTransactionalIterator()
+				defer IteratorClearOwner(it)
+				v := vector.NewVec(types.T_varchar.ToType(), mp)
+				defer v.Free(mp)
+				var hashes [UnitLimit]uint64
+				for i := range hashes {
+					key := []byte(fmt.Sprintf("%0*d", width, i))
+					require.NoError(b, vector.AppendBytes(v, key, false, mp))
+					hashes[i] = hashtable.StableBytesHash(key)
+				}
+				lookup := func(uint64) ([]byte, bool) { return nil, false }
+				var plan InsertPlan
+				vecs := []*vector.Vector{v}
+				b.ReportAllocs()
+				b.SetBytes(int64(width * UnitLimit))
+				for b.Loop() {
+					if mode == "reuse" {
+						err = PreviewStringGroups(it, v, 0, UnitLimit, hashes[:], 0, lookup, &plan)
+					} else {
+						err = it.PreviewInsert(0, UnitLimit, vecs, 0, &plan)
+					}
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
 			})
 		}
 	}

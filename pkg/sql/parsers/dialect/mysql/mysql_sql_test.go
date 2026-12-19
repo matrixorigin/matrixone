@@ -189,6 +189,45 @@ func TestPythonFunctionOptions(t *testing.T) {
 	require.ErrorContains(t, sqlOptions.(*tree.CreateFunction).Valid(), "require LANGUAGE PYTHON")
 }
 
+func TestCreateFunctionReturnsTable(t *testing.T) {
+	sql := "create function db1.f (n int) returns table(a int, b varchar(10), c decimal(12,2)) language sql as 'select 1, 2, 3'"
+	stmt, err := ParseOne(context.Background(), sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	create := stmt.(*tree.CreateFunction)
+	require.True(t, create.ReturnType.IsTable())
+	require.Len(t, create.ReturnType.Columns, 3)
+	require.Equal(t, tree.Identifier("b"), create.ReturnType.Columns[1].Name)
+	require.NoError(t, create.Valid())
+	formatted := tree.String(stmt, dialect.MYSQL)
+	require.Equal(t, "create function db1.f (n int) returns table (a int, b varchar(10), c decimal(12, 2)) language sql as 'select 1, 2, 3'", formatted)
+	reparsed, err := ParseOne(context.Background(), formatted, 1)
+	require.NoError(t, err)
+	defer reparsed.Free()
+	require.Equal(t, formatted, tree.String(reparsed, dialect.MYSQL))
+
+	for _, tc := range []struct{ sql, err string }{
+		{"create function f () returns table(a int, A int) language sql as 'select 1, 2'", "duplicate column name"},
+		{"create function f () returns table(a int) language starlark as 'def main(): return 1'", "RETURNS TABLE with LANGUAGE starlark"},
+	} {
+		stmt, err := ParseOne(context.Background(), tc.sql, 1)
+		require.NoError(t, err, tc.sql)
+		require.ErrorContains(t, stmt.(*tree.CreateFunction).Valid(), tc.err, tc.sql)
+		stmt.Free()
+	}
+	_, err = ParseOne(context.Background(), "create function f () returns table() language sql as 'select 1'", 1)
+	require.Error(t, err)
+
+	// A table function call may name its database.
+	call, err := ParseOne(context.Background(), "select * from db1.f(1, 2) t", 1)
+	require.NoError(t, err)
+	defer call.Free()
+	tf := call.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr).Left.(*tree.AliasedTableExpr).Expr.(*tree.TableFunction)
+	require.Equal(t, "db1", tf.Database())
+	require.Equal(t, "f", tf.Id())
+	require.Equal(t, "select * from db1.f(1, 2) as t", tree.String(call, dialect.MYSQL))
+}
+
 func TestStarlarkFunctionLanguage(t *testing.T) {
 	// LANGUAGE takes an identifier or a string, in any case.
 	for _, lang := range []string{"starlark", "'starlark'", "'StarLark'", "STARLARK"} {
@@ -217,11 +256,23 @@ func TestStarlarkFunctionLanguage(t *testing.T) {
 	defer imported.Free()
 	require.Error(t, imported.(*tree.CreateFunction).Valid())
 
+	// MODE VECTOR calls the handler once per batch; RETURNS NULL ON NULL
+	// INPUT skips the rows with a NULL argument.
+	vectorMode, err := ParseOne(context.Background(),
+		"create function sl (x int) returns int language starlark as 'def main(n, x): return x' mode vector", 1)
+	require.NoError(t, err)
+	defer vectorMode.Free()
+	require.NoError(t, vectorMode.(*tree.CreateFunction).Valid())
+	require.Equal(t, "VECTOR", vectorMode.(*tree.CreateFunction).Mode)
+	require.Equal(t,
+		"create function sl (x int) returns int language starlark as 'def main(n, x): return x' mode vector",
+		tree.String(vectorMode, dialect.MYSQL))
 	options, err := ParseOne(context.Background(),
-		"create function sl (x int) returns int language starlark as 'def main(x): return x' mode vector", 1)
+		"create function sl (x int) returns int language starlark as 'def main(x): return x' returns null on null input", 1)
 	require.NoError(t, err)
 	defer options.Free()
-	require.ErrorContains(t, options.(*tree.CreateFunction).Valid(), "require LANGUAGE PYTHON")
+	require.NoError(t, options.(*tree.CreateFunction).Valid())
+	require.Equal(t, "RETURNS_NULL_ON_NULL_INPUT", options.(*tree.CreateFunction).NullPolicy)
 
 	// A quoted language other than starlark still reaches Valid's check.
 	other, err := ParseOne(context.Background(),
@@ -248,7 +299,43 @@ func TestJqFunctionLanguage(t *testing.T) {
 	for _, bad := range []string{
 		"create function jf (x int) returns int language jq as '.' handler 'main'",
 		"create function jf (x int) returns int language jq import 'lib.jq'",
-		"create function jf (x int) returns int language jq as '.' mode vector",
+	} {
+		stmt, err := ParseOne(context.Background(), bad, 1)
+		require.NoError(t, err, bad)
+		require.Error(t, stmt.(*tree.CreateFunction).Valid(), bad)
+		stmt.Free()
+	}
+
+	vectorMode, err := ParseOne(context.Background(),
+		"create function jf (x int) returns int language jq as '$x' mode vector", 1)
+	require.NoError(t, err)
+	defer vectorMode.Free()
+	require.NoError(t, vectorMode.(*tree.CreateFunction).Valid())
+	require.Equal(t, "VECTOR", vectorMode.(*tree.CreateFunction).Mode)
+
+	strict, err := ParseOne(context.Background(),
+		"create function jf (x int) returns int language jq as '.' returns null on null input", 1)
+	require.NoError(t, err)
+	defer strict.Free()
+	require.NoError(t, strict.(*tree.CreateFunction).Valid())
+}
+
+// TestNativeFunctionLanguage: LANGUAGE C and LIB take AS and a HANDLER, a
+// MODE and a NULL policy, in MO's form.
+func TestNativeFunctionLanguage(t *testing.T) {
+	for _, sql := range []string{
+		"create function f (a bigint, b bigint) returns bigint language lib as 'udf/add.so' handler 'add_two_ints' returns null on null input",
+		"create function f (a bigint, b bigint) returns bigint language c as 'int64_t f(int64_t a, int64_t b) { return a + b; }' handler 'f' mode vector",
+		"create function f (a bigint) returns bigint language 'C' as 'x' handler 'f' mode scalar called on null input",
+	} {
+		stmt, err := ParseOne(context.Background(), sql, 1)
+		require.NoError(t, err, sql)
+		require.NoError(t, stmt.(*tree.CreateFunction).Valid(), sql)
+		stmt.Free()
+	}
+	for _, bad := range []string{
+		"create function f (a bigint) returns bigint language c as 'x'",
+		"create function f (a bigint) returns bigint language lib import 'x.so' handler 'f'",
 	} {
 		stmt, err := ParseOne(context.Background(), bad, 1)
 		require.NoError(t, err, bad)
@@ -3514,10 +3601,10 @@ var (
 			output: "replace into t1 values (18446744073709551615), (0xfffffffffffffffe), (18446744073709551613), (18446744073709551612)",
 		}, {
 			input:  "create table t (a int) properties(\"host\" = \"127.0.0.1\", \"port\" = \"8239\", \"user\" = \"mysql_user\", \"password\" = \"mysql_passwd\")",
-			output: "create table t (a int) properties(host = 127.0.0.1, port = 8239, user = mysql_user, password = mysql_passwd)",
+			output: "create table t (a int) properties('host' = '127.0.0.1', 'port' = '8239', 'user' = 'mysql_user', 'password' = 'mysql_passwd')",
 		}, {
 			input:  "create table t (a int) properties('a' = 'b')",
-			output: "create table t (a int) properties(a = b)",
+			output: "create table t (a int) properties('a' = 'b')",
 		}, {
 			input: "create table t (a int, b char, check (1 + 1) enforced)",
 		}, {
@@ -3868,7 +3955,7 @@ var (
 			output: "create table a (a int) partition by key algorithm = 2 (a, b, db.t.c) (partition xx row_format = dynamic max_rows = 1000 min_rows = 100)",
 		}, {
 			input:  "create table a (a int) engine = 'innodb' row_format = dynamic comment = 'table A' compression = 'lz4' data directory = '/data' index directory = '/index' max_rows = 1000 min_rows = 100",
-			output: "create table a (a int) engine = innodb row_format = dynamic comment = 'table A' compression = lz4 data directory = /data index directory = /index max_rows = 1000 min_rows = 100",
+			output: "create table a (a int) engine = innodb row_format = dynamic comment = 'table A' compression = 'lz4' data directory = '/data' index directory = '/index' max_rows = 1000 min_rows = 100",
 		}, {
 			input:  "create table a (a int) partition by linear key algorithm = 3221 (a, b, db.t.c) (partition xx values less than (1, 2, 323), partition yy)",
 			output: "create table a (a int) partition by linear key algorithm = 3221 (a, b, db.t.c) (partition xx values less than (1, 2, 323), partition yy)",
@@ -5394,8 +5481,7 @@ var (
 			input: "create snapshot snapshot_01 for database db1",
 		},
 		{
-			input:  "create snapshot snapshot_01 for table db1 t1",
-			output: "create snapshot snapshot_01 for table db1.t1",
+			input: "create snapshot snapshot_01 for table db1 t1",
 		},
 		{
 			input:  "select * from t1 {as of timestamp '2019-01-01 00:00:00'}",
@@ -5498,6 +5584,16 @@ var (
 			input: "show create publication pub1",
 		},
 		{
+			input: "show create function f1",
+		},
+		{
+			input:  "SHOW CREATE FUNCTION db1.F1",
+			output: "show create function db1.f1",
+		},
+		{
+			input: "show create procedure db1.p1",
+		},
+		{
 			input: "show publications",
 		},
 		{
@@ -5584,10 +5680,10 @@ var (
 		},
 		{
 			input:  "create table t1(a int) STORAGE DISK;",
-			output: "create table t1 (a int) tablespace =  STORAGE DISK",
+			output: "create table t1 (a int) STORAGE DISK",
 		}, {
 			input:  "create table t1 (a int) STORAGE DISK;",
-			output: "create table t1 (a int) tablespace =  STORAGE DISK",
+			output: "create table t1 (a int) STORAGE DISK",
 		}, {
 			input: "create table t1 (a numeric(10, 2))",
 		}, {
@@ -5611,7 +5707,7 @@ var (
 			input: "create table t1 (a int) AUTOEXTEND_SIZE = 10",
 		}, {
 			input:  "create table t1 (a int) ENGINE_ATTRIBUTE = 'abc'",
-			output: "create table t1 (a int) ENGINE_ATTRIBUTE = abc",
+			output: "create table t1 (a int) ENGINE_ATTRIBUTE = 'abc'",
 		}, {
 			input: "create table t1 (a int) INSERT_METHOD = NO",
 		}, {
@@ -5622,7 +5718,7 @@ var (
 			input: "create table t1 (a int) START TRANSACTION",
 		}, {
 			input:  "create table t1 (a int) SECONDARY_ENGINE_ATTRIBUTE = 'abc'",
-			output: "create table t1 (a int) SECONDARY_ENGINE_ATTRIBUTE = abc",
+			output: "create table t1 (a int) SECONDARY_ENGINE_ATTRIBUTE = 'abc'",
 		}, {
 			input:  "create table /*! if not exists */ t1 (a int)",
 			output: "create table if not exists t1 (a int)",
@@ -7573,7 +7669,7 @@ func TestParenthesizedTimeWindowPagination(t *testing.T) {
 		{
 			name:       "offset with order",
 			input:      "(SELECT 1) INTERVAL(ts, 1, day) ORDER BY 1 OFFSET 1",
-			output:     "(select 1) order by 1 interval(ts, 1, day) offset 1",
+			output:     "(select 1) interval(ts, 1, day) order by 1 offset 1",
 			wantOffset: true,
 			wantOrder:  true,
 		},
@@ -7917,6 +8013,47 @@ func TestFlushKeywordPreservesIdentifierUses(t *testing.T) {
 			stmt, err := ParseOne(context.Background(), sql, 1)
 			require.NoError(t, err, sql)
 			stmt.Free()
+		})
+	}
+}
+
+func TestEmptyRadixLiteralDeparseRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		sql, quoted string
+		valType     tree.P_TYPE
+	}{
+		{"select cast(X'' as decimal(6,4))", "X''", tree.P_hexnum},
+		{"select cast(B'' as decimal(6,4))", "B''", tree.P_bit},
+		{"select cast((X'') as decimal(6,4))", "X''", tree.P_hexnum},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			stmt, err := ParseOne(t.Context(), tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			text := tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString())
+			require.Contains(t, text, tc.quoted)
+			reparsed, err := ParseOne(t.Context(), text, 1)
+			require.NoError(t, err)
+			defer reparsed.Free()
+			cast := reparsed.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr.(*tree.CastExpr)
+			num := cast.Expr.(*tree.NumVal)
+			require.Equal(t, tc.valType, num.ValType)
+			require.Equal(t, text, tree.StringWithOpts(reparsed, dialect.MYSQL, tree.WithSingleQuoteString()))
+		})
+	}
+}
+
+func TestUnpivotKeywordPreservesIdentifierUses(t *testing.T) {
+	for _, sql := range []string{
+		"select unpivot from unpivot",
+		"select unpivot.c from t unpivot",
+		"select unpivot(1)",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := ParseOne(t.Context(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			require.IsType(t, &tree.Select{}, stmt)
 		})
 	}
 }

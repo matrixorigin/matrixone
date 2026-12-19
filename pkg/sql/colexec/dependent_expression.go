@@ -138,7 +138,8 @@ func CompileDependentExpressions(ctx context.Context, roots []*plan.Expr) (*Depe
 					}
 				}
 				overloadID := f.Func.Obj
-				stringToNumericCast := !overload.CannotFold() && isStringToNumericCast(top.expr, false)
+				expression := top.expr
+				stringToNumericCast := !overload.CannotFold() && isStringToNumericCast(expression, false)
 				instruction.native = func(proc *process.Process, allocation *mpool.MPool, args []ExpressionExecutor) (ExpressionExecutor, error) {
 					executor := NewFunctionExpressionExecutor()
 					executor.overloadID = overloadID
@@ -147,13 +148,18 @@ func CompileDependentExpressions(ctx context.Context, roots []*plan.Expr) (*Depe
 					executor.timeDependent = overload.IsRealTimeRelated()
 					executor.volatile = true // Frame demand already owns memoization.
 					executor.folded.needFoldingCheck = false
-					executor.evalFn, executor.resetFn, executor.freeFn, _ = overload.GetExecuteMethod()
+					err := executor.bindExecution(overload.GetPlanExecution(f))
+					if err != nil {
+						executor.Free()
+						return nil, err
+					}
 					if err := executor.init(proc, len(args), typ, allocation); err != nil {
 						executor.Free()
 						return nil, err
 					}
 					executor.parameterTypes = parameterTypes
 					copy(executor.parameterExecutor, args)
+					executor.bindTextRows(expression)
 					return executor, nil
 				}
 			} else if top.expr.GetDependent() == nil && top.expr.GetCol() == nil {
@@ -211,10 +217,11 @@ type DependentInput struct {
 }
 
 type dependentExprCell struct {
-	value    *vector.Vector
-	owned    bool
-	ready    bool
-	executor ExpressionExecutor
+	value     *vector.Vector
+	owned     bool
+	ready     bool
+	textInput bool
+	executor  ExpressionExecutor
 }
 
 type DependentExpressionFrame struct {
@@ -253,15 +260,38 @@ func (p *DependentExpressionProgram) NewFrame(proc *process.Process, inputs []De
 	return &DependentExpressionFrame{program: p, proc: proc, factory: factory, allocation: allocation, budget: budget, inputs: append([]DependentInput(nil), inputs...), cells: make([]dependentExprCell, len(p.instructions)), charged: size}, nil
 }
 
-func (f *DependentExpressionFrame) Task(root int) (vm.Continuation, error) {
+func (f *DependentExpressionFrame) rootIndex(root int) (int, error) {
 	if f.closed || root < 0 || root >= len(f.program.roots) {
-		return nil, moerr.NewInternalErrorNoCtx("invalid dependent root")
+		return 0, moerr.NewInternalErrorNoCtx("invalid dependent root")
 	}
 	if f.failure != nil {
-		return nil, f.failure
+		return 0, f.failure
 	}
-	return f.task(f.program.roots[root])
+	return f.program.roots[root], nil
 }
+
+func (f *DependentExpressionFrame) Task(root int) (vm.Continuation, error) {
+	index, err := f.rootIndex(root)
+	if err != nil {
+		return nil, err
+	}
+	return f.task(index)
+}
+
+// ValueOrTask returns a memoized result or the continuation needed to
+// compute it. A first demand is normal and must not create a diagnostic.
+func (f *DependentExpressionFrame) ValueOrTask(root int) (*vector.Vector, vm.Continuation, error) {
+	index, err := f.rootIndex(root)
+	if err != nil {
+		return nil, nil, err
+	}
+	if cell := &f.cells[index]; cell.ready {
+		return cell.value, nil, nil
+	}
+	task, err := f.task(index)
+	return nil, task, err
+}
+
 func (f *DependentExpressionFrame) task(index int) (vm.Continuation, error) {
 	size := uint64(unsafe.Sizeof(dependentExpressionTask{}))
 	if err := f.budget.AcquireAllocationCapacity(size); err != nil {
@@ -270,10 +300,11 @@ func (f *DependentExpressionFrame) task(index int) (vm.Continuation, error) {
 	return &dependentExpressionTask{frame: f, index: index, charged: size}, nil
 }
 func (f *DependentExpressionFrame) Value(root int) (*vector.Vector, error) {
-	if f.closed || f.failure != nil || root < 0 || root >= len(f.program.roots) {
-		return nil, moerr.NewInternalErrorNoCtx("dependent frame has no successful result")
+	index, err := f.rootIndex(root)
+	if err != nil {
+		return nil, err
 	}
-	cell := &f.cells[f.program.roots[root]]
+	cell := &f.cells[index]
 	if !cell.ready {
 		return nil, moerr.NewInternalErrorNoCtx("dependent result not ready")
 	}
@@ -400,6 +431,13 @@ func (t *dependentExpressionTask) Step(ctx context.Context) (vm.ContinuationStep
 			return vm.ContinuationStep{}, moerr.NewInternalError(ctx, "dependent input row or column")
 		}
 		typ := instruction.typ
+		if src := projectedTextColumn(instruction.expr, typ); src != nil {
+			mask, err := textMaskVector(input.Batch, int(src.ColPos))
+			if err != nil {
+				return vm.ContinuationStep{}, err
+			}
+			cell.textInput = !mask.IsNull(uint64(input.Row)) && vector.GetFixedAtNoTypeCheck[bool](mask, input.Row)
+		}
 		if err := f.reserve(uint64(unsafe.Sizeof(vector.Vector{}))); err != nil {
 			return vm.ContinuationStep{}, err
 		}

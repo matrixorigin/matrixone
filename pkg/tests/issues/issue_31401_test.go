@@ -545,6 +545,112 @@ func issue31401Rows(t *testing.T, ctx context.Context, db *sql.DB, q string) [][
 	return got
 }
 
+func TestIssue31401AlterCopyPreservesCommittedUpdates(t *testing.T) {
+	runID := time.Now().UnixNano()
+	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		for _, tc := range []struct {
+			name, index, alter, projection string
+			updatesDuringCopy              bool
+			want                           [][3]int
+		}{
+			{
+				name: "add", alter: "add column d int default 7", projection: "id,pad,d",
+				updatesDuringCopy: true, want: [][3]int{{1, 13, 7}, {2, 20, 7}},
+			},
+			{
+				name: "quiet_add", alter: "add column d int default 7", projection: "id,pad,d",
+				want: [][3]int{{1, 13, 7}, {2, 20, 7}},
+			},
+			{
+				name: "quiet_modify_indexed", index: ", key idx_pad(pad)",
+				alter: "modify column pad bigint", projection: "id,pad,0",
+				want: [][3]int{{1, 13, 0}, {2, 20, 0}},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+				defer cancel()
+				db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
+				t.Cleanup(func() { require.NoError(t, db.Close()) })
+				db.SetMaxOpenConns(2)
+				name := fmt.Sprintf("issue31401_updates_%d_%s", runID, tc.name)
+				table := name + ".t"
+				// Clean up even if the client cannot tell whether CREATE committed.
+				t.Cleanup(func() { require.NoError(t, cleanupIssue31401Databases(context.Background(), db, name)) })
+				execSQLRequire(t, ctx, db, "create database "+name)
+				execSQLRequire(t, ctx, db, "create table "+table+"(id int primary key, pad int"+tc.index+")")
+				execSQLRequire(t, ctx, db, "insert into "+table+" values (1,10),(2,20)")
+				// Keep the writer's TCP session checked out while the pool runs ALTER.
+				writer, err := db.Conn(ctx)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, writer.Close()) })
+				update := func(phase string, sequence int) error {
+					result, err := writer.ExecContext(ctx, "update "+table+" set pad=pad+1 where id=1")
+					if err != nil {
+						return fmt.Errorf("UPDATE %d %s: %w", sequence, phase, err)
+					}
+					rows, err := result.RowsAffected()
+					if err != nil {
+						return fmt.Errorf("UPDATE %d %s affected rows: %w", sequence, phase, err)
+					}
+					if rows != 1 {
+						return fmt.Errorf("UPDATE %d %s affected %d rows, want 1", sequence, phase, rows)
+					}
+					return nil
+				}
+				const totalUpdates = 3
+				beforeAlter := totalUpdates
+				if tc.updatesDuringCopy {
+					beforeAlter = 1
+				}
+				for sequence := 1; sequence <= beforeAlter; sequence++ {
+					require.NoError(t, update("before ALTER", sequence))
+				}
+				observer := issue31401Observe(t, cn.ServiceID())
+				var updatesAfterCopy atomic.Int32
+				if tc.updatesDuringCopy {
+					observer.hooksMu.Lock()
+					observer.afterCopy = func(_ context.Context, generation int32) error {
+						if generation != 1 {
+							return nil
+						}
+						// Each autocommit UPDATE finishes before COPY can publish.
+						for sequence := beforeAlter + 1; sequence <= totalUpdates; sequence++ {
+							if err := update("after first COPY", sequence); err != nil {
+								return err
+							}
+							updatesAfterCopy.Add(1)
+						}
+						return nil
+					}
+					observer.hooksMu.Unlock()
+				}
+				_, err = db.ExecContext(ctx, "alter table "+table+" "+tc.alter)
+				copies, retired := observer.copies.Load(), observer.retired.Load()
+				require.NoError(t, err, "first ALTER, copies=%d retired=%d", copies, retired)
+				if tc.updatesDuringCopy {
+					require.EqualValues(t, 2, updatesAfterCopy.Load(), "committed UPDATEs after first COPY, copies=%d retired=%d", copies, retired)
+				} else {
+					require.EqualValues(t, 1, copies, "quiet table COPY count")
+					require.Zero(t, retired, "quiet table retired COPY count")
+				}
+				read := "select " + tc.projection + " from " + table
+				require.Equal(t, tc.want, issue31401Rows(t, ctx, db, read+" order by id"),
+					"published rows, copies=%d retired=%d", copies, retired)
+				if tc.index != "" {
+					var dataType string
+					require.NoError(t, db.QueryRowContext(ctx, "select data_type from information_schema.columns "+
+						"where table_schema=? and table_name='t' and column_name='pad'", name).Scan(&dataType))
+					require.Equal(t, "bigint", dataType)
+					require.Equal(t, tc.want, issue31401Rows(t, ctx, db, read+" force index (idx_pad) where pad between 10 and 20 order by id"))
+				}
+			})
+		}
+	})
+}
+
 func TestIssue31401AlterCopyWaitsForLoad(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		cn, err := cluster.GetCNService(0)
@@ -947,5 +1053,43 @@ func TestIssue32120AlterCopyPreservesLateBranchDiff(t *testing.T) {
 		require.Equal(t, 3, queryIssue277xxInt(t, ctx, ddl, "select count(*) from "+source))
 		require.Equal(t, 2, queryIssue277xxInt(t, ctx, ddl, "select count(*) from "+branch))
 		require.Equal(t, 1, queryIssue277xxInt(t, ctx, ddl, "data branch diff "+source+" against "+branch+" output count"))
+	})
+}
+
+// An explicit reset keeps the previous allocator reservation from masking a
+// wrong maximum computed from the COPY replica.
+func TestIssue34727AlterCopyAutoIncrementMaximum(t *testing.T) {
+	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		name := fmt.Sprintf("issue34727_%d", time.Now().UnixNano())
+		t.Cleanup(func() { require.NoError(t, cleanupIssue31401Databases(context.Background(), db, name)) })
+		execSQLRequire(t, ctx, db, "create database "+name)
+		for _, tc := range []struct {
+			name, typ, seed string
+			next            uint64
+		}{
+			{"empty", "bigint", "", 1},
+			{"negative", "bigint", "(-9,1),(-3,2)", 1},
+			{"mixed", "int", "(-1,1),(42,2),(5,3)", 43},
+			{"unsigned", "bigint unsigned", "(9223372036854775811,1),(2,2)", 9223372036854775812},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				table := name + ".t_" + tc.name
+				execSQLRequire(t, ctx, db, "create table "+table+" (id "+tc.typ+" primary key auto_increment, v int) auto_id_cache=1")
+				if tc.seed != "" {
+					execSQLRequire(t, ctx, db, "insert into "+table+" values "+tc.seed)
+				}
+				execSQLRequire(t, ctx, db, "alter table "+table+" add column d int default 7, auto_increment=1, algorithm=copy")
+				execSQLRequire(t, ctx, db, "insert into "+table+"(v) values(10)")
+				var next uint64
+				require.NoError(t, db.QueryRowContext(ctx, "select id from "+table+" where v=10").Scan(&next))
+				require.Equal(t, tc.next, next)
+			})
+		}
 	})
 }

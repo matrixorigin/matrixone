@@ -17,6 +17,7 @@ package ivfflat
 import (
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -102,10 +103,9 @@ func TestIterativeSearchNextRound(t *testing.T) {
 }
 
 func TestExactMembershipCount(t *testing.T) {
-	n, err := exactMembershipCount(nil, false)
+	n, err := exactMembershipCount(nil, 0, false)
 	require.NoError(t, err)
 	require.Zero(t, n)
-	testutil.AssertInvalidRuntimeKeys(t, []byte{1})
 
 	mp := mpool.MustNewZero()
 	payload := func(typ types.Type, appendKeys func(*vector.Vector)) []byte {
@@ -123,14 +123,24 @@ func TestExactMembershipCount(t *testing.T) {
 		require.NoError(t, vector.AppendBytes(v, []byte("a"), false, mp))
 		require.NoError(t, vector.AppendBytes(v, []byte("b"), false, mp))
 	})
-	// integer keys are an exact set; other keys build a bloom filter unless required
-	n, err = exactMembershipCount(testutil.RuntimeKeyPayload(t, ints), false)
+	// exact sets count their keys; a bloom filter, as for string keys, counts none unless required
+	exact, count := testutil.RuntimeMembership(t, ints)
+	n, err = exactMembershipCount(exact, count, false)
 	require.NoError(t, err)
 	require.Equal(t, uint64(3), n)
-	n, err = exactMembershipCount(testutil.RuntimeKeyPayload(t, strs), false)
+	strBloom, count := testutil.RuntimeMembership(t, strs)
+	n, err = exactMembershipCount(strBloom, count, false)
 	require.NoError(t, err)
 	require.Zero(t, n)
-	n, err = exactMembershipCount(testutil.RuntimeKeyPayload(t, strs), true)
+	v := vector.NewVec(types.T_int64.ToType(), mp)
+	defer v.Free(mp)
+	bloom, err := docfilter.NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, 2, 0, nil)
+	require.NoError(t, err)
+	defer bloom.Free()
+	n, err = exactMembershipCount(bloom, 2, false)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	n, err = exactMembershipCount(bloom, 2, true)
 	require.NoError(t, err)
 	require.Equal(t, uint64(2), n)
 }
@@ -157,6 +167,32 @@ func TestPlanReaderWidensMembership(t *testing.T) {
 			r.req.HasMembershipFilter = tc.member
 			r.req.Identity.PartitionCount = tc.partitions
 			require.Equal(t, tc.widens, r.widensMembership())
+		})
+	}
+}
+
+func TestPlanReaderSelectsMembership(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		filters int
+		maxKeys int64
+		count   uint64
+		selects bool
+	}{
+		{"no key bound", 0, 0, 1 << 20, true},
+		{"at the key bound", 0, 100, 100, true},
+		{"above the key bound", 0, 100, 101, false},
+		{"filters in the search", 1, 100, 101, true},
+		{"never", 0, -1, 1, false},
+		{"filters in the search, never", 1, -1, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &planReader{}
+			r.opts.MembershipSelectKeys = tc.maxKeys
+			r.req.HasMembershipFilter = true
+			r.req.MembershipCount = tc.count
+			r.req.PreFilters = make([]*plan.Expr, tc.filters)
+			require.Equal(t, tc.selects, r.selectsMembership())
 		})
 	}
 }

@@ -364,6 +364,11 @@ type Session struct {
 	expiredTime time.Time
 
 	planCache *planCache
+	// routineCheckedPlan is the plan of a one-statement cached input whose
+	// routine dependencies the cache lookup has just validated; the
+	// statement's own check of them takes it, and so does not read the
+	// catalog again.
+	routineCheckedPlan *plan.Plan
 
 	statsCacheMu       sync.Mutex
 	statsCache         *plan2.StatsCache
@@ -2460,6 +2465,21 @@ func (ses *Session) isCached(sql string) bool {
 	return true
 }
 
+// retireCachedPlan prevents reuse without releasing ASTs still borrowed by the
+// executing request. Insertion or the next lookup owns the eventual release.
+func (ses *Session) retireCachedPlan(sql string) {
+	if sql == "" {
+		return
+	}
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if pc := ses.planCache; pc != nil {
+		if elem := pc.cachePool[sql]; elem != nil {
+			elem.Value.(*cachedPlan).invalid = true
+		}
+	}
+}
+
 func (ses *Session) removeCachedPlan(sql string) {
 	if len(sql) == 0 {
 		return
@@ -2780,6 +2800,7 @@ func (ses *Session) InitBackExec(txnOp TxnOperator, db string, callBack outputCa
 	if len(opts) > 0 && opts[0] != nil {
 		be.backSes.fromRealUser = opts[0].fromRealUser
 		be.backSes.forcePessimisticRC = opts[0].forcePessimisticRC
+		be.backSes.txnUnlockWait = opts[0].txnUnlockWait
 		be.backSes.cloneSnapshotUsesBackgroundTxn = opts[0].cloneSnapshotUsesBackgroundTxn
 		be.backSes.cancelTxnCreateWithRequest = opts[0].cancelTxnCreateWithRequest
 		be.backSes.authorizationSnapshot = opts[0].authorizationSnapshot
@@ -3270,6 +3291,12 @@ func (ses *Session) getPrepareStmtsForMigration() ([]*PrepareStmt, bool) {
 	ret := make([]*PrepareStmt, 0, len(ses.prepareStmts))
 	for _, stmt := range ses.prepareStmts {
 		if stmt != nil {
+			// SQL replay lacks the stored procedure's radix policy. Keep a
+			// historical handle locally only when its retained SQL could bind
+			// a syntax-owned radix DECIMAL cast differently on the target.
+			if stmt.legacyRadixBinding && plan2.SQLMayReplayDifferentRadixCast(stmt.Sql, stmt.schedulingSQLMode) {
+				return nil, true
+			}
 			// Migration replays only SQL and cannot prove the policy of an
 			// untagged handle. Fail closed rather than exporting a handle that
 			// would bypass later generation checks.

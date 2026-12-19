@@ -19,10 +19,8 @@ import (
 	"io"
 	"math"
 	"math/bits"
-	"slices"
 
 	metro "github.com/dgryski/go-metro"
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -65,18 +63,9 @@ type hllSketch struct {
 	hasValue    bool
 }
 
-func makeHllSketch(
-	mp *mpool.MPool,
-	allocation *AllocationAccount,
-) (MarshalerUnmarshaler, error) {
-	return makeHllSketchWithVersion(mp, allocation, hllVersion)
-}
-
-func makeHllSketchWithVersion(
-	mp *mpool.MPool,
-	allocation *AllocationAccount,
-	version byte,
-) (MarshalerUnmarshaler, error) {
+// newHLLSketch returns an empty sketch of hash version version, its
+// registers allocated from mp and charged to allocation.
+func newHLLSketch(mp *mpool.MPool, allocation *AllocationAccount, version byte) (*hllSketch, error) {
 	if mp == nil {
 		return nil, mpool.ErrAllocationAccountInvalid
 	}
@@ -85,20 +74,6 @@ func makeHllSketchWithVersion(
 		return nil, err
 	}
 	return &hllSketch{mp: mp, regs: regs, wireVersion: version}, nil
-}
-
-func makeLegacyHllSketch(
-	mp *mpool.MPool,
-	allocation *AllocationAccount,
-) (MarshalerUnmarshaler, error) {
-	return makeHllSketchWithVersion(mp, allocation, hllLegacyVersion)
-}
-
-func makeFloatZeroHllSketch(
-	mp *mpool.MPool,
-	allocation *AllocationAccount,
-) (MarshalerUnmarshaler, error) {
-	return makeHllSketchWithVersion(mp, allocation, hllFloatZeroVersion)
 }
 
 func (s *hllSketch) effectiveWireVersion() byte {
@@ -153,10 +128,13 @@ func (s *hllSketch) ensureRegisters() error {
 }
 
 func (s *hllSketch) Insert(value []byte) {
+	s.insertHash(metro.Hash64(value, 1337))
+}
+
+func (s *hllSketch) insertHash(hash uint64) {
 	if s == nil || len(s.regs) != hllRegisterCnt {
 		panic(mpool.ErrAllocationAccountInvariant)
 	}
-	hash := metro.Hash64(value, 1337)
 	index := hash >> (64 - hllPrecision)
 	word := hash<<hllPrecision | 1<<(hllPrecision-1)
 	rank := byte(bits.LeadingZeros64(word) + 1)
@@ -267,13 +245,22 @@ func (s *hllSketch) Estimate() uint64 {
 		if value == 0 {
 			zeros++
 		}
-		sum += 1.0 / math.Pow(2.0, float64(value))
+		sum += hllInversePowers[value]
 	}
 	m := float64(hllRegisterCnt)
 	alpha := 0.7213 / (1 + 1.079/m)
 	estimate := alpha * m * (m - zeros) / (sum + hllBeta14(zeros))
 	return uint64(estimate + 0.5)
 }
+
+// hllInversePowers[v] is 2^-v, exactly: a register holds at most
+// 64-hllPrecision+1.
+var hllInversePowers = func() (powers [256]float64) {
+	for v := range powers {
+		powers[v] = math.Ldexp(1, -v)
+	}
+	return powers
+}()
 
 func hllBeta14(zeros float64) float64 {
 	logZeros := math.Log(zeros + 1)
@@ -549,6 +536,9 @@ func (s *hllSketch) mergeSparseHash(encoded uint32) {
 	}
 }
 
+// Size is the bytes of the registers.
+func (s *hllSketch) Size() int64 { return int64(cap(s.regs)) }
+
 func (s *hllSketch) Free() {
 	if s == nil {
 		return
@@ -561,265 +551,6 @@ func (s *hllSketch) Free() {
 	s.hasValue = false
 }
 
-type hllStateExec struct {
-	aggExec
-	family             hllStateFamily
-	legacyWireState    bool
-	floatZeroWireState bool
-}
-
-type hllStateFamily uint8
-
-const (
-	hllStateFamilyApproxCount hllStateFamily = iota + 1
-	hllStateFamilyAdd
-	hllStateFamilyMerge
-)
-
-func (exec *hllStateExec) PreflightBatchFill(
-	offset int,
-	groups []uint64,
-	vectors []*vector.Vector,
-) error {
-	if exec == nil || exec.allocation == nil {
-		return nil
-	}
-	if len(vectors) != 1 || vectors[0] == nil ||
-		len(groups) > hashmap.UnitLimit || offset < 0 {
-		return mpool.ErrAllocationAccountInvalid
-	}
-	if !vectors[0].CoversLogicalRows(offset, len(groups)) {
-		return mpool.ErrAllocationAccountInvalid
-	}
-	var active [hashmap.UnitLimit]bool
-	var scratchSizes [hashmap.UnitLimit]int
-	for i, group := range groups {
-		if group == GroupNotMatched {
-			continue
-		}
-		row := offset + i
-		if vectors[0].IsConst() {
-			row = 0
-		}
-		active[i] = !vectors[0].IsNull(uint64(row))
-		if active[i] {
-			scratchSizes[i] = exec.canonicalScratchSize(
-				vectors[0], row)
-		}
-	}
-	return exec.preallocateMappedGroups(groups, &active, &scratchSizes)
-}
-
-func (exec *hllStateExec) PreflightBatchMerge(
-	next AggFuncExec,
-	offset int,
-	groups []uint64,
-) error {
-	other, family, ok := hllAggregateBase(next)
-	if !ok || other == nil || family != exec.family ||
-		len(groups) > hashmap.UnitLimit || offset < 0 ||
-		offset > other.GetNumGroups()-len(groups) {
-		return mpool.ErrAllocationAccountInvalid
-	}
-	var active [hashmap.UnitLimit]bool
-	for i, group := range groups {
-		if group == GroupNotMatched {
-			continue
-		}
-		_, _, destination, err := exec.validatePreflightTarget(group)
-		if err != nil || destination == nil {
-			return mpool.ErrAllocationAccountInvariant
-		}
-		sx, sy := other.getXY(uint64(offset + i))
-		if sx >= len(other.state) || int(sy) >= len(other.state[sx].mobs) {
-			return mpool.ErrAllocationAccountInvariant
-		}
-		active[i] = other.state[sx].mobs[sy] != nil
-	}
-	return exec.preallocateMappedGroups(groups, &active, nil)
-}
-
-func (exec *hllStateExec) preallocateMappedGroups(
-	groups []uint64,
-	active *[hashmap.UnitLimit]bool,
-	scratchSizes *[hashmap.UnitLimit]int,
-) error {
-	type allocatedSketch struct {
-		state *aggState
-		row   uint16
-	}
-	var allocated [hashmap.UnitLimit]allocatedSketch
-	allocatedCount := 0
-	committed := false
-	defer func() {
-		if committed {
-			return
-		}
-		for i := allocatedCount - 1; i >= 0; i-- {
-			entry := allocated[i]
-			if entry.state != nil && entry.state.mobs[entry.row] != nil {
-				entry.state.mobs[entry.row].(*hllSketch).Free()
-				entry.state.mobs[entry.row] = nil
-			}
-		}
-	}()
-	for index, group := range groups {
-		if group == GroupNotMatched || active == nil || !active[index] {
-			continue
-		}
-		_, y, state, err := exec.validatePreflightTarget(group)
-		if err != nil || state == nil || int(y) >= len(state.mobs) {
-			return mpool.ErrAllocationAccountInvariant
-		}
-		if scratchSizes != nil && scratchSizes[index] > 0 {
-			if _, err := state.resizeArgScratch(
-				exec.mp, scratchSizes[index]); err != nil {
-				return err
-			}
-		}
-		if state.mobs[y] != nil {
-			continue
-		}
-		mob, err := exec.makeHLLSketch(exec.mp, exec.allocation)
-		if err != nil {
-			return err
-		}
-		state.mobs[y] = mob
-		allocated[allocatedCount] = allocatedSketch{state: state, row: y}
-		allocatedCount++
-	}
-	committed = true
-	return nil
-}
-
-func (exec *hllStateExec) sketchForPublication(
-	x int, y uint16,
-) (*hllSketch, error) {
-	if x < 0 || x >= len(exec.state) || int(y) >= len(exec.state[x].mobs) {
-		return nil, mpool.ErrAllocationAccountInvariant
-	}
-	if sketch, ok := exec.state[x].mobs[y].(*hllSketch); ok && sketch != nil {
-		return sketch, nil
-	}
-	// Accounted Group must have created this state in preflight. Direct legacy
-	// callers do not run that protocol, so retain lazy allocation for them.
-	if exec.allocation != nil {
-		return nil, mpool.ErrAllocationAccountInvariant
-	}
-	mob, err := exec.makeHLLSketch(exec.mp, nil)
-	if err != nil {
-		return nil, err
-	}
-	sketch := mob.(*hllSketch)
-	exec.state[x].mobs[y] = sketch
-	return sketch, nil
-}
-
-func hllAggregateBase(exec AggFuncExec) (*aggExec, hllStateFamily, bool) {
-	switch value := exec.(type) {
-	case *approxCountExec:
-		return &value.aggExec, hllStateFamilyApproxCount, true
-	case *hllAddExec:
-		return &value.aggExec, hllStateFamilyAdd, true
-	case *hllMergeExec:
-		return &value.aggExec, hllStateFamilyMerge, true
-	default:
-		return nil, 0, false
-	}
-}
-
-func makeHLLStateInfo(id int64, arg, ret types.Type) aggInfo {
-	return makeHLLStateInfoWithVersion(id, arg, ret, hllVersion)
-}
-
-func makeLegacyHLLStateInfo(id int64, arg, ret types.Type) aggInfo {
-	return makeHLLStateInfoWithVersion(id, arg, ret, hllLegacyVersion)
-}
-
-func makeHLLStateInfoWithVersion(id int64, arg, ret types.Type, version byte) aggInfo {
-	makeSketch := makeHllSketch
-	if version == hllLegacyVersion {
-		makeSketch = makeLegacyHllSketch
-	}
-	return aggInfo{
-		aggId:                    id,
-		argTypes:                 []types.Type{arg},
-		retType:                  ret,
-		makeMarshalerUnmarshaler: makeSketch,
-		boundedOpaqueState:       true,
-		stableEmptyOpaqueState:   stableEmptyHLLState(version),
-	}
-}
-
-func stableEmptyHLLState(version byte) func(io.Writer) error {
-	return func(writer io.Writer) error {
-		empty := canonicalEmptyHLL
-		empty[0] = version
-		if err := types.WriteInt32(writer, hllEncodedSize); err != nil {
-			return err
-		}
-		written, err := writer.Write(empty[:])
-		if err == nil && written != len(canonicalEmptyHLL) {
-			return io.ErrShortWrite
-		}
-		return err
-	}
-}
-
-// ConfigureHLLLegacyState makes a newly constructed remote executor emit the
-// version-2 raw-value hash semantics required by a compatibility peer. It is
-// applied before GroupGrow so lazy and preflight allocations use the same
-// version.
-func ConfigureHLLLegacyState(aggregate AggFuncExec) {
-	if configurable, ok := aggregate.(interface{ setLegacyHLLState() }); ok {
-		configurable.setLegacyHLLState()
-	}
-}
-
-// ConfigureHLLFloatZeroState makes an APPROX_COUNT_DISTINCT executor emit the
-// version-3 hash semantics used by protocol v76: only scalar floating-point
-// signed zero is canonicalized. Non-canonical HLL_ADD_AGG and HLL_MERGE_AGG
-// remain persisted v2 states and are not changed by this remote knob.
-func ConfigureHLLFloatZeroState(aggregate AggFuncExec) {
-	if configurable, ok := aggregate.(interface{ setFloatZeroHLLState() }); ok {
-		configurable.setFloatZeroHLLState()
-	}
-}
-
-type approxCountExec struct {
-	hllStateExec
-}
-
-func (exec *hllStateExec) setLegacyHLLState() {
-	exec.legacyWireState = true
-	exec.floatZeroWireState = false
-	exec.aggInfo.makeMarshalerUnmarshaler = makeLegacyHllSketch
-	exec.aggInfo.stableEmptyOpaqueState = stableEmptyHLLState(hllLegacyVersion)
-}
-
-func (exec *hllStateExec) setFloatZeroHLLState() {
-	if exec.family != hllStateFamilyApproxCount {
-		return
-	}
-	exec.legacyWireState = true
-	exec.floatZeroWireState = true
-	exec.aggInfo.makeMarshalerUnmarshaler = makeFloatZeroHllSketch
-	exec.aggInfo.stableEmptyOpaqueState = stableEmptyHLLState(hllFloatZeroVersion)
-}
-
-func (exec *hllStateExec) makeHLLSketch(
-	mp *mpool.MPool,
-	allocation *AllocationAccount,
-) (MarshalerUnmarshaler, error) {
-	if exec.legacyWireState {
-		if exec.floatZeroWireState {
-			return makeFloatZeroHllSketch(mp, allocation)
-		}
-		return makeLegacyHllSketch(mp, allocation)
-	}
-	return makeHllSketch(mp, allocation)
-}
-
 func canonicalValueNeedsScratch(typ types.Type) bool {
 	switch typ.Oid {
 	case types.T_json, types.T_array_float32, types.T_array_float64,
@@ -830,141 +561,16 @@ func canonicalValueNeedsScratch(typ types.Type) bool {
 	}
 }
 
-func (exec *hllStateExec) canonicalScratchSize(
-	vec *vector.Vector,
-	row int,
-) int {
-	if exec == nil || len(exec.argTypes) == 0 ||
-		exec.legacyWireState ||
-		vec == nil || !canonicalValueNeedsScratch(exec.argTypes[0]) {
-		return 0
-	}
-	return keycodec.CanonicalValueSize(exec.argTypes[0], vec.GetRawBytesAt(row))
+func hllInsertUsesRawValue(typ types.Type) bool {
+	return !hllAddUsesCanonicalTypedKey(typ)
 }
 
-func (exec *hllStateExec) prepareCanonicalScratch(
-	x int,
-	value []byte,
-) ([]byte, error) {
-	if exec == nil || len(exec.argTypes) == 0 ||
-		exec.legacyWireState ||
-		!canonicalValueNeedsScratch(exec.argTypes[0]) {
-		return nil, nil
-	}
-	if x < 0 || x >= len(exec.state) {
-		return nil, mpool.ErrAllocationAccountInvariant
-	}
-	size := keycodec.CanonicalValueSize(exec.argTypes[0], value)
-	return exec.state[x].resizeArgScratch(exec.mp, size)
-}
-
-func makeApproxCount(mp *mpool.MPool, id int64, arg types.Type) AggFuncExec {
-	return &approxCountExec{hllStateExec: hllStateExec{family: hllStateFamilyApproxCount, aggExec: aggExec{
-		mp:      mp,
-		aggInfo: makeHLLStateInfo(id, arg, types.T_uint64.ToType()),
-	}}}
-}
-
-func (exec *hllStateExec) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
-	return exec.BatchFill(row, []uint64{uint64(groupIndex + 1)}, vectors)
-}
-
-func (exec *hllStateExec) BulkFill(groupIndex int, vectors []*vector.Vector) error {
-	return exec.BatchFill(0, slices.Repeat([]uint64{uint64(groupIndex + 1)}, vectors[0].Length()), vectors)
-}
-
-func (exec *hllStateExec) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	for i, group := range groups {
-		if group == GroupNotMatched {
-			continue
-		}
-		row := offset + i
-		if vectors[0].IsConst() {
-			row = 0
-		}
-		if vectors[0].IsNull(uint64(row)) {
-			continue
-		}
-		x, y := exec.getXY(group - 1)
-		sketch, err := exec.sketchForPublication(x, y)
-		if err != nil {
-			return err
-		}
-		scratch, err := exec.prepareCanonicalScratch(
-			x, vectors[0].GetRawBytesAt(row))
-		if err != nil {
-			return err
-		}
-		insertHLLValueWithScratch(
-			sketch, exec.argTypes[0], vectors[0].GetRawBytesAt(row), scratch)
-	}
-	return nil
-}
-
-func (exec *approxCountExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
-func (exec *approxCountExec) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
-	other := next.(*approxCountExec)
-	return mergeHLLStates(&exec.hllStateExec, &other.hllStateExec, offset, groups)
-}
-
-func (exec *hllStateExec) SetExtraInformation(any, int) error { return nil }
-
-func (exec *approxCountExec) Flush() (_ []*vector.Vector, retErr error) {
-	vecs := make([]*vector.Vector, len(exec.state))
-	defer freeAggregateResultsOnError(exec.mp, vecs, &retErr)
-	for chunk, state := range exec.state {
-		vecs[chunk], retErr = exec.allocation.newVector(types.T_uint64.ToType(), exec.mp)
-		if retErr != nil {
-			return nil, retErr
-		}
-		if retErr = vecs[chunk].PreExtend(int(state.length), exec.mp); retErr != nil {
-			return nil, retErr
-		}
-		vecs[chunk].SetLength(int(state.length))
-		values := vector.MustFixedColNoTypeCheck[uint64](vecs[chunk])
-		for row := range int(state.length) {
-			if state.mobs[row] != nil {
-				values[row] = state.mobs[row].(*hllSketch).Estimate()
-			}
-		}
-	}
-	return vecs, nil
-}
-
-func (exec *hllStateExec) Size() int64 { return hllStateSize(exec.state) }
-
-type hllAddExec struct {
-	hllStateExec
-}
-
-func makeHllAdd(mp *mpool.MPool, id int64, arg types.Type) AggFuncExec {
-	// HLL_ADD_AGG output is persisted and consumed by HLL_MERGE_AGG. New vector,
-	// JSON, CHAR, FLOAT, and DOUBLE states use the typed v4 equivalence domain;
-	// other scalar inputs retain the historical v2 state. Restored v2 states
-	// keep their serialized version and therefore continue hashing appended
-	// values in the old domain.
-	if hllAddUsesCanonicalTypedKey(arg) {
-		return &hllAddExec{hllStateExec: hllStateExec{
-			family: hllStateFamilyAdd,
-			aggExec: aggExec{
-				mp:      mp,
-				aggInfo: makeHLLStateInfo(id, arg, types.T_varbinary.ToType()),
-			},
-		}}
-	}
-	return &hllAddExec{hllStateExec: hllStateExec{
-		family:          hllStateFamilyAdd,
-		legacyWireState: true,
-		aggExec: aggExec{
-			mp:      mp,
-			aggInfo: makeLegacyHLLStateInfo(id, arg, types.T_varbinary.ToType()),
-		},
-	}}
-}
-
+// hllAddUsesCanonicalTypedKey reports whether HLL_ADD_AGG over arg hashes
+// the typed SQL equivalence key (hash version 4). HLL_ADD_AGG output is
+// persisted and consumed by HLL_MERGE_AGG. Vector, JSON, CHAR, FLOAT and
+// DOUBLE states use version 4; other scalar inputs keep the historical
+// version 2 state, and a restored version 2 state keeps hashing appended
+// values in the old domain.
 func hllAddUsesCanonicalTypedKey(arg types.Type) bool {
 	switch arg.Oid {
 	case types.T_char, types.T_json, types.T_float32, types.T_float64,
@@ -976,148 +582,213 @@ func hllAddUsesCanonicalTypedKey(arg types.Type) bool {
 	}
 }
 
-func (exec *hllAddExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
-func (exec *hllAddExec) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
-	other := next.(*hllAddExec)
-	return mergeHLLStates(&exec.hllStateExec, &other.hllStateExec, offset, groups)
-}
-
-func (exec *hllStateExec) Flush() ([]*vector.Vector, error) {
-	return flushHLLSketches(exec)
-}
-
-type hllMergeExec struct {
-	hllStateExec
-}
-
-func makeHllMerge(mp *mpool.MPool, id int64, arg types.Type) AggFuncExec {
-	// HLL_MERGE_AGG starts with a v2 empty state for compatibility, then adopts
-	// the version of its first non-empty HLL_ADD_AGG input. This lets it merge
-	// new v4 scalar FLOAT/DOUBLE states without reinterpreting old registers.
-	return &hllMergeExec{hllStateExec: hllStateExec{family: hllStateFamilyMerge, legacyWireState: true, aggExec: aggExec{
-		mp:      mp,
-		aggInfo: makeLegacyHLLStateInfo(id, arg, types.T_varbinary.ToType()),
-	}}}
-}
-
-func (exec *hllMergeExec) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
-	return exec.BatchFill(row, []uint64{uint64(groupIndex + 1)}, vectors)
-}
-
-func (exec *hllMergeExec) BulkFill(groupIndex int, vectors []*vector.Vector) error {
-	return exec.BatchFill(0, slices.Repeat([]uint64{uint64(groupIndex + 1)}, vectors[0].Length()), vectors)
-}
-
-func (exec *hllMergeExec) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	for i, group := range groups {
-		if group == GroupNotMatched {
-			continue
+func init() {
+	approxCount := ignoresDistinct(func(args []types.Type) (*AggregateDef, error) {
+		return hllDef("approx_count", args, hllVersion, types.T_uint64.ToType(), hllEstimateFinal)
+	})
+	RegisterAggregate(AggIdOfApproxCount, approxCount)
+	RegisterAggregate(AggIdOfApproxCountDistinct, approxCount)
+	RegisterAggregate(AggIdOfHllAdd, ignoresDistinct(func(args []types.Type) (*AggregateDef, error) {
+		version := hllLegacyVersion
+		if len(args) == 1 && hllAddUsesCanonicalTypedKey(args[0]) {
+			version = hllVersion
 		}
-		row := offset + i
-		if vectors[0].IsConst() {
-			row = 0
+		return hllDef("hll_add_agg", args, version, types.T_varbinary.ToType(), hllEncodeFinal(version))
+	}))
+	RegisterAggregate(AggIdOfHllMerge, ignoresDistinct(func(args []types.Type) (*AggregateDef, error) {
+		// HLL_MERGE_AGG starts with a version 2 state for compatibility, then
+		// takes the version of its first non-empty input, so it can merge
+		// version 4 states without reinterpreting old registers.
+		def, err := hllDef("hll_merge_agg", args, hllLegacyVersion, types.T_varbinary.ToType(), hllEncodeFinal(hllLegacyVersion))
+		if err == nil {
+			def.Step = hllMergeStep
+			def.State[0].Object.ReserveFill = nil
 		}
-		if vectors[0].IsNull(uint64(row)) {
-			continue
-		}
-		x, y := exec.getXY(group - 1)
-		sketch, err := exec.sketchForPublication(x, y)
-		if err != nil {
-			return err
-		}
-		if err := sketch.mergeBytes(vectors[0].GetBytesAt(row)); err != nil {
-			return err
-		}
+		return def, err
+	}))
+}
+
+// hllDef is an aggregate whose state is an HLL sketch per group, of hash
+// version version, that Step adds the argument's values to.
+func hllDef(name string, args []types.Type, version byte, result types.Type, final FinalFunc) (*AggregateDef, error) {
+	if len(args) != 1 {
+		return nil, moerr.NewInternalErrorNoCtxf("%s takes one argument", name)
 	}
-	return nil
+	arg := args[0]
+	return &AggregateDef{
+		Name:   name,
+		Args:   args,
+		Result: result,
+		State: []StateColumn{{
+			Kind: StateObject,
+			Init: InitZero,
+			Object: &ObjectSpec{
+				New: func(mp *mpool.MPool, allocation *AllocationAccount) (AggObject, error) {
+					return newHLLSketch(mp, allocation, version)
+				},
+				Strict:      true,
+				ReserveFill: hllReserveFill(arg),
+			},
+		}},
+		Step:    hllInsertStep(arg),
+		Combine: hllCombine,
+		Final:   final,
+	}, nil
 }
 
-func (exec *hllMergeExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
-}
-
-func (exec *hllMergeExec) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
-	other := next.(*hllMergeExec)
-	return mergeHLLStates(&exec.hllStateExec, &other.hllStateExec, offset, groups)
-}
-
-func mergeHLLStates(destination, source *hllStateExec, offset int, groups []uint64) error {
-	for i, group := range groups {
-		if group == GroupNotMatched {
-			continue
-		}
-		x1, y1 := destination.getXY(group - 1)
-		x2, y2 := source.getXY(uint64(offset + i))
-		if source.state[x2].mobs[y2] == nil {
-			continue
-		}
-		destinationSketch, ok := destination.state[x1].mobs[y1].(*hllSketch)
-		if !ok || destinationSketch == nil {
-			if destination.allocation != nil {
-				return mpool.ErrAllocationAccountInvariant
+// hllReserveFill grows the scratch buffer to the largest canonical value of
+// the rows, for the argument types whose canonical value is not their bytes.
+func hllReserveFill(arg types.Type) func(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+	if !canonicalValueNeedsScratch(arg) {
+		return nil
+	}
+	return func(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+		size := 0
+		for i, group := range groups {
+			row := offset + i
+			if group == GroupNotMatched || args[0].IsNull(uint64(row)) {
+				continue
 			}
-			mob, err := destination.makeHLLSketch(destination.mp, nil)
+			size = max(size, keycodec.CanonicalValueSize(arg, args[0].GetRawBytesAt(row)))
+		}
+		_, err := s.Scratch(size)
+		return err
+	}
+}
+
+func hllInsertStep(arg types.Type) StepFunc {
+	return hllInsertStepWithHash(arg, metro.Hash64)
+}
+
+func hllInsertStepWithHash(
+	arg types.Type,
+	hashBytes func([]byte, uint64) uint64,
+) StepFunc {
+	scratched := canonicalValueNeedsScratch(arg)
+	raw := hllInsertUsesRawValue(arg)
+	return func(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+		vec := args[0]
+		if raw && vec.IsConst() {
+			var hash uint64
+			hashed := false
+			for i, group := range groups {
+				row := offset + i
+				if group == GroupNotMatched || vec.IsNull(uint64(row)) {
+					continue
+				}
+				chunk, y := s.Pos(group - 1)
+				obj, err := s.Object(chunk, y)
+				if err != nil {
+					return err
+				}
+				if !hashed {
+					hash = hashBytes(vec.GetRawBytesAt(row), 1337)
+					hashed = true
+				}
+				obj.(*hllSketch).insertHash(hash)
+			}
+			return nil
+		}
+		for i, group := range groups {
+			row := offset + i
+			if group == GroupNotMatched || vec.IsNull(uint64(row)) {
+				continue
+			}
+			chunk, y := s.Pos(group - 1)
+			obj, err := s.Object(chunk, y)
 			if err != nil {
 				return err
 			}
-			destinationSketch = mob.(*hllSketch)
-			destination.state[x1].mobs[y1] = destinationSketch
+			sketch := obj.(*hllSketch)
+			value := vec.GetRawBytesAt(row)
+			var scratch []byte
+			if scratched && sketch.effectiveWireVersion() == hllVersion {
+				if scratch, err = s.Scratch(keycodec.CanonicalValueSize(arg, value)); err != nil {
+					return err
+				}
+			}
+			insertHLLValueWithScratch(sketch, arg, value, scratch)
 		}
-		if err := destinationSketch.Merge(
-			source.state[x2].mobs[y2].(*hllSketch)); err != nil {
+		return nil
+	}
+}
+
+// hllMergeStep merges the encoded sketches of the rows (HLL_MERGE_AGG).
+func hllMergeStep(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+	vec := args[0]
+	for i, group := range groups {
+		row := offset + i
+		if group == GroupNotMatched || vec.IsNull(uint64(row)) {
+			continue
+		}
+		chunk, y := s.Pos(group - 1)
+		obj, err := s.Object(chunk, y)
+		if err != nil {
+			return err
+		}
+		if err = obj.(*hllSketch).mergeBytes(vec.GetBytesAt(row)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func flushHLLSketches(exec *hllStateExec) (_ []*vector.Vector, retErr error) {
-	vecs := make([]*vector.Vector, len(exec.state))
-	defer freeAggregateResultsOnError(exec.mp, vecs, &retErr)
-	for chunk, state := range exec.state {
-		vecs[chunk], retErr = exec.allocation.newVector(types.T_varbinary.ToType(), exec.mp)
-		if retErr != nil {
-			return nil, retErr
+func hllCombine(dst *States, groups []uint64, src *States, srcOffset int) error {
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
 		}
-		areaBytes := int(state.length) * hllEncodedSize
-		if retErr = vecs[chunk].PreExtendWithArea(int(state.length), areaBytes, exec.mp); retErr != nil {
-			return nil, retErr
+		sx, sy := src.Pos(uint64(srcOffset + i))
+		from := src.PeekObject(sx, sy)
+		if from == nil {
+			continue
+		}
+		dx, dy := dst.Pos(group - 1)
+		to, err := dst.Object(dx, dy)
+		if err != nil {
+			return err
+		}
+		if err = to.(*hllSketch).Merge(from.(*hllSketch)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// hllEstimateFinal is APPROX_COUNT's result: the sketch's estimate, 0 for a
+// group without one.
+func hllEstimateFinal(s *States, chunk int, out *vector.Vector) error {
+	return appendFinal(out, s.Rows(chunk), func(row int) (uint64, bool, error) {
+		if obj := s.PeekObject(chunk, row); obj != nil {
+			return obj.(*hllSketch).Estimate(), true, nil
+		}
+		return 0, true, nil
+	})
+}
+
+// hllEncodeFinal is HLL_ADD_AGG's and HLL_MERGE_AGG's result: the encoded
+// sketch, an empty one of hash version version for a group without one.
+func hllEncodeFinal(version byte) FinalFunc {
+	return func(s *States, chunk int, out *vector.Vector) error {
+		rows := s.Rows(chunk)
+		base := out.Length()
+		mp := out.MPool()
+		if err := out.PreExtendWithArea(rows, rows*hllEncodedSize, mp); err != nil {
+			return err
 		}
 		empty := canonicalEmptyHLL
-		if exec.legacyWireState {
-			empty[0] = hllLegacyVersion
-			if exec.floatZeroWireState {
-				empty[0] = hllFloatZeroVersion
+		empty[0] = version
+		for row := range rows {
+			if err := vector.AppendBytes(out, empty[:], false, mp); err != nil {
+				return err
 			}
-		}
-		for row := range int(state.length) {
-			if retErr = vector.AppendBytes(vecs[chunk], empty[:], false, exec.mp); retErr != nil {
-				return nil, retErr
-			}
-			if state.mobs[row] != nil {
-				sketch := state.mobs[row].(*hllSketch)
-				stored := vecs[chunk].GetBytesAt(row)
+			if obj := s.PeekObject(chunk, row); obj != nil {
+				sketch := obj.(*hllSketch)
+				stored := out.GetBytesAt(base + row)
 				stored[0] = sketch.effectiveWireVersion()
 				copy(stored[hllHeaderSize:], sketch.regs)
 			}
 		}
+		return nil
 	}
-	return vecs, nil
-}
-
-func hllStateSize(states []aggState) int64 {
-	var size int64
-	for _, state := range states {
-		size += int64(cap(state.mobs)) * 8
-		for _, mob := range state.mobs {
-			if mob != nil {
-				size += hllRegisterCnt
-			}
-		}
-		size += int64(cap(state.argScratch))
-	}
-	return size
 }

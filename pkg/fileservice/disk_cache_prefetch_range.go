@@ -728,8 +728,8 @@ type cacheFill struct {
 	splitAt int64
 	joined  []*cacheFill
 	// queued is set on a fill a prefetch made; running once it started; background while
-	// the server counts it among its background fills; counted while it is counted among
-	// the runs the closing of the cache waits for.
+	// the server counts it among its background fills. When counted is set, endLocked
+	// calls reads.Done. A queued whole fill tracks its worker separately instead.
 	queued, running, background, counted bool
 	// prefetched is set on a whole fill PrefetchFile made.
 	prefetched bool
@@ -765,7 +765,7 @@ func (d *DiskCache) newFill(filePath string, start, end int64, src objectSource)
 }
 
 func (p *cacheFill) setContext(ctx context.Context) {
-	ctx, p.cancel = context.WithCancel(withoutReadWaitTracking(ctx))
+	ctx, p.cancel = context.WithCancel(WithoutReadWaitTracking(ctx))
 	p.ctx = context.WithValue(ctx, fillCtxKey{}, p)
 }
 
@@ -1257,13 +1257,23 @@ type coverPiece struct {
 
 // coverLocked splits [lo, hi) into pieces in order: each run of bytes a fill of diskPath
 // that joinsLocked allows holds, taking at each byte the one that holds the most bytes from
-// it, and each run of bytes none holds. With whole set, the fills are the running ones
-// other than whole.
+// it, and each run of bytes none holds. A whole download joins only running fills.
 func (f *prefetchObjects) coverLocked(diskPath string, index bool, lo, hi int64, cached bool, whole *cacheFill) []coverPiece {
 	var held []*cacheFill
+	pastSelf := false
 	for _, o := range f.m[diskPath] {
-		if whole != nil && (o == whole || !o.running) {
-			continue
+		if whole != nil {
+			// Whole downloads can overlap while the object size is being
+			// learned. Only join earlier ones in registration order so two
+			// downloads cannot wait for each other's unwritten bytes.
+			// Range fills fetch their own bytes and can be joined in either order.
+			if o == whole {
+				pastSelf = true
+				continue
+			}
+			if !o.running || (pastSelf && o.whole) {
+				continue
+			}
 		}
 		if o.start < hi && lo < o.end && joinsLocked(o, index, max(o.start, lo), min(o.end, hi), cached) {
 			held = append(held, o)
@@ -1299,8 +1309,21 @@ func (f *prefetchObjects) holdingLocked(p *cacheFill) *cacheFill {
 		if o == p || o.index != p.index || !o.live() {
 			continue
 		}
-		if joinsLocked(o, p.index, p.start, p.end, !p.skipCache || p.joinsCaching) ||
-			o.start <= p.start && p.end <= o.end && !o.skipCache && o.hasBytes(p.start, p.end) {
+		end := p.end
+		if p.whole && o.whole && !o.content {
+			// A queued fill may still be waiting for a slot or the merge key.
+			// It can yield to PrefetchFile, so the leader cannot delegate to
+			// it or infer EOF from it until its download exists.
+			if o.queued && (p.prefetched || end == math.MaxInt64) && o.joinableDownload() == nil {
+				continue
+			}
+			// A whole download can learn its end before publishing the size hint.
+			if o.running && end == math.MaxInt64 {
+				end = o.end
+			}
+		}
+		if joinsLocked(o, p.index, p.start, end, !p.skipCache || p.joinsCaching) ||
+			o.start <= p.start && end <= o.end && !o.skipCache && o.hasBytes(p.start, end) {
 			return o
 		}
 	}

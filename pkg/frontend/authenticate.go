@@ -63,7 +63,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/mongodb"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -73,6 +72,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/udf"
+	nativeudf "github.com/matrixorigin/matrixone/pkg/udf/native"
 	pythonudf "github.com/matrixorigin/matrixone/pkg/udf/python"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/util/metric/mometric"
@@ -1028,6 +1028,7 @@ var (
 		icebergsql.TablePublishJobs:     0,
 		icebergsql.TableOrphanFiles:     0,
 		icebergsql.TableMaintenanceJobs: 0,
+		catalog.HiveCatalogs:            0,
 		mongodb.TableConnections:        0,
 		mongodb.TableMappings:           0,
 	}
@@ -1094,6 +1095,7 @@ var (
 		icebergsql.PublishJobsDDL,
 		icebergsql.OrphanFilesDDL,
 		icebergsql.MaintenanceJobsDDL,
+		catalog.HiveCatalogsDDL,
 		mongodb.ConnectionsDDL,
 		mongodb.MappingsDDL,
 	}
@@ -1129,6 +1131,7 @@ var (
 		"mo_iceberg_principal_map",
 		"mo_iceberg_catalogs",
 		"mo_mongodb_tables",
+		catalog.HiveCatalogs,
 		"mo_mongodb_connections",
 	}
 	dropIntegrationCatalogSQL       = dropTenantCatalogTables(dropIntegrationTables...)
@@ -1611,7 +1614,7 @@ const (
 					and rp.privilege_id in (%s)
 					and rp.privilege_level = "%s";`
 
-	checkUdfArgs = `select args,function_id,body from mo_catalog.mo_user_defined_function where name = "%s" and db = "%s" order by function_id;`
+	checkUdfArgs = `select args,function_id,body,type from mo_catalog.mo_user_defined_function where name = "%s" and db = "%s" order by function_id;`
 
 	checkUdfWithDb = `select function_id,body from mo_catalog.mo_user_defined_function where db = "%s" order by function_id;`
 
@@ -1649,23 +1652,11 @@ const (
 
 	deleteRoleFromMoRoleRuleFormat = `delete from mo_catalog.mo_role_rule where role_id = %d;`
 
-	// grant ownership on database
-	grantOwnershipOnDatabaseFormat = "grant ownership on database `%s` to `%s`;"
-
-	// grant ownership on table
-	grantOwnershipOnTableFormat = "grant ownership on table `%s`.`%s` to `%s`;"
-
-	// revoke ownership on database owner
-	revokeOwnershipFromDatabaseFormat = "revoke ownership on database `%s` from `%s`;"
-
-	// revoke ownership on table owner
-	revokeOwnershipFromTableFormat = "revoke ownership on table `%s`.`%s` from `%s`;"
-
 	// get the owner of the database
-	getOwnerOfDatabaseFormat = `select owner from mo_catalog.mo_database where datname = '%s';`
+	getOwnerOfDatabaseFormat = `select owner from mo_catalog.mo_database where account_id = %d and datname = %s;`
 
 	// get the owner of the table
-	getOwnerOfTableFormat = `select owner from mo_catalog.mo_tables where reldatabase = '%s' and relname = '%s';`
+	getOwnerOfTableFormat = `select owner from mo_catalog.mo_tables where account_id = %d and reldatabase = %s and relname = %s;`
 
 	// get the roles of the current user
 	getRolesOfCurrentUserFormat = `select role_id from mo_catalog.mo_user_grant where user_id = %d;`
@@ -2438,34 +2429,14 @@ func isSystemViewDatabase(dbName string) bool {
 	return false
 }
 
-// getSqlForGrantOwnershipOnDatabase get the sql for grant ownership on database
-func getSqlForGrantOwnershipOnDatabase(dbName, roleName string) string {
-	return fmt.Sprintf(grantOwnershipOnDatabaseFormat, dbName, roleName)
-}
-
-// getSqlForGrantOwnershipOnTable get the sql for grant ownership on database
-func getSqlForGrantOwnershipOnTable(dbName, tbName, roleName string) string {
-	return fmt.Sprintf(grantOwnershipOnTableFormat, dbName, tbName, roleName)
-}
-
-// getSqlForRevokeOwnershipFromDatabase get the sql for revoke ownership on database
-func getSqlForRevokeOwnershipFromDatabase(dbName, roleName string) string {
-	return fmt.Sprintf(revokeOwnershipFromDatabaseFormat, dbName, roleName)
-}
-
-// getSqlForGrantOwnershipOnTable get the sql for grant ownership on database
-func getSqlForRevokeOwnershipFromTable(dbName, tbName, roleName string) string {
-	return fmt.Sprintf(revokeOwnershipFromTableFormat, dbName, tbName, roleName)
-}
-
 // getSqlForGetOwnerOfDatabase get the sql for get the owner of the database
-func getSqlForGetOwnerOfDatabase(dbName string) string {
-	return fmt.Sprintf(getOwnerOfDatabaseFormat, dbName)
+func getSqlForGetOwnerOfDatabase(accountID uint32, dbName string) string {
+	return fmt.Sprintf(getOwnerOfDatabaseFormat, accountID, escapeSQLString(dbName))
 }
 
 // getSqlForGetOwnerOfTable get the sql for get the owner of the table
-func getSqlForGetOwnerOfTable(dbName, tbName string) string {
-	return fmt.Sprintf(getOwnerOfTableFormat, dbName, tbName)
+func getSqlForGetOwnerOfTable(accountID uint32, dbName, tbName string) string {
+	return fmt.Sprintf(getOwnerOfTableFormat, accountID, escapeSQLString(dbName), escapeSQLString(tbName))
 }
 
 // getSqlForGetRolesOfCurrentUser get the sql for get the roles of the user
@@ -2570,6 +2541,7 @@ type privilegeItem struct {
 	tableName             string
 	isClusterTable        bool
 	clusterTableOperation clusterTableOperationType
+	queryPublication      bool
 }
 
 // compoundEntry is the entry has multi privilege items
@@ -5193,8 +5165,19 @@ func doDropFunction(ctx context.Context, ses *Session, df *tree.DropFunction, rm
 			if err != nil {
 				return err
 			}
+			routineType, err := erArray[0].GetString(ctx, i, 3)
+			if err != nil {
+				return err
+			}
+			isAggregate := strings.EqualFold(routineType, plan2.UdaRoutineType)
 			argList := make([]*function.Arg, 0)
 			json.Unmarshal([]byte(argstr), &argList)
+			if len(argList) == len(df.Args) && isAggregate != df.Aggregate {
+				if isAggregate {
+					return moerr.NewInvalidInputNoCtxf("%s is an aggregate; use DROP AGGREGATE", df.Name.Name.ObjectName)
+				}
+				return moerr.NewInvalidInputNoCtxf("%s is not an aggregate; use DROP FUNCTION", df.Name.Name.ObjectName)
+			}
 			if len(argList) == len(df.Args) {
 				match := true
 				for j, arg := range argList {
@@ -5220,6 +5203,15 @@ func doDropFunction(ctx context.Context, ses *Session, df *tree.DropFunction, rm
 				}
 				if !pythonDropSignatureMatches(df.Args, body) {
 					continue
+				}
+				if !isAggregate {
+					signature := make([]string, len(argList))
+					for j, arg := range argList {
+						signature[j] = arg.Type
+					}
+					if err = checkUdaDependentsOnDrop(ctx, bh, dbName, string(df.Name.Name.ObjectName), signature); err != nil {
+						return err
+					}
 				}
 				handleArgMatch := func() (rtnErr error) {
 					sql = fmt.Sprintf(deleteUserDefinedFunctionFormat, funcId)
@@ -6974,7 +6966,7 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		dbName = string(st.Name)
 		writeDatabaseTargets = append(writeDatabaseTargets, string(st.Name))
 	case *tree.CreateIcebergCatalog, *tree.AlterIcebergCatalog, *tree.DropIcebergCatalog,
-		*tree.CreateMongoDBConnection, *tree.AlterMongoDBConnection, *tree.DropMongoDBConnection:
+		*tree.CreateHiveCatalog, *tree.DropHiveCatalog, *tree.CreateMongoDBConnection, *tree.AlterMongoDBConnection, *tree.DropMongoDBConnection:
 		objType = objectTypeNone
 		kind = privilegeKindSpecial
 		special = specialTagAdmin
@@ -7254,7 +7246,7 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		*tree.ShowGrants, *tree.ShowCollation, *tree.ShowIndex,
 		*tree.ShowTableNumber, *tree.ShowColumnNumber,
 		*tree.ShowTableValues, *tree.ShowNodeList, *tree.ShowRolesStmt,
-		*tree.ShowLocks, *tree.ShowFunctionOrProcedureStatus, *tree.ShowPublications, *tree.ShowSubscriptions, *tree.ShowCcprSubscriptions, *tree.ShowPublicationCoverage,
+		*tree.ShowLocks, *tree.ShowFunctionOrProcedureStatus, *tree.ShowCreateRoutine, *tree.ShowPublications, *tree.ShowSubscriptions, *tree.ShowCcprSubscriptions, *tree.ShowPublicationCoverage,
 		*tree.ShowBackendServers, *tree.ShowStages,
 		*tree.ShowRecoveryWindow,
 		*tree.ShowSQLTasks, *tree.ShowSQLTaskRuns,
@@ -7265,7 +7257,7 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		kind = privilegeKindNone
 		canExecInRestricted = true
 	case *tree.ShowIcebergCatalogs, *tree.ShowIcebergNamespaces, *tree.ShowIcebergTables,
-		*tree.ShowMongoDBConnections:
+		*tree.ShowHiveMetadata, *tree.ShowMongoDBConnections:
 		objType = objectTypeNone
 		kind = privilegeKindSpecial
 		special = specialTagAdmin
@@ -7516,6 +7508,7 @@ type privilegeTips struct {
 	tableName             string
 	isClusterTable        bool
 	clusterTableOperation clusterTableOperationType
+	queryPublication      bool
 }
 
 type privilegeTipsArray []privilegeTips
@@ -7727,7 +7720,25 @@ func extractPrivilegeTipsAndInsertTarget(p *plan2.Plan) (privilegeTipsArray, *pl
 			}
 		}
 
+		for _, reference := range q.QueryPublicationReferences {
+			if reference == nil || reference.SubscriptionName == "" || reference.SubscriptionId == 0 ||
+				reference.PublicationName == "" || reference.DefinitionId == "" {
+				return nil, nil, moerr.NewInternalErrorNoCtx("invalid query publication authorization reference")
+			}
+			appendPt(privilegeTips{
+				typ: PrivilegeTypeSelect, objType: objectTypeTable, databaseName: reference.SubscriptionName,
+				tableName: reference.PublicationName, viewPath: reference.ViewPath, queryPublication: true,
+				clusterTableOperation: clusterTableSelect,
+			})
+		}
 		for nodeID, node := range q.Nodes {
+			if index := node.GetQueryPublicationRef(); index != 0 {
+				if node.GetNodeType() != plan.Node_TABLE_SCAN || uint64(index) > uint64(len(q.QueryPublicationReferences)) ||
+					node.GetObjRef().GetPubInfo() == nil || uint32(node.GetObjRef().GetPubInfo().GetTenantId()) != q.QueryPublicationReferences[index-1].PublisherId {
+					return nil, nil, moerr.NewInternalErrorNoCtx("invalid query publication scan authorization reference")
+				}
+				continue
+			}
 			if _, ok := icebergDMLScans[int32(nodeID)]; ok {
 				continue
 			}
@@ -8533,6 +8544,7 @@ func convertPrivilegeTipsToPrivilege(priv *privilege, arr privilegeTipsArray) {
 			privilegeTyp:          tips.typ,
 			objType:               tips.objType,
 			viewPath:              tips.viewPath,
+			queryPublication:      tips.queryPublication,
 			objectRef:             tips.objectRef,
 			dbName:                tips.databaseName,
 			tableName:             tips.tableName,
@@ -8901,6 +8913,9 @@ func determineRoleSetHasPrivilegeSet(ctx context.Context, bh BackgroundExec, ses
 						if err != nil {
 							return false, 0, err
 						}
+						if mi.queryPublication {
+							pls = []privilegeLevelType{privilegeLevelStarStar, privilegeLevelDatabaseStar, privilegeLevelStar}
+						}
 
 						yes = false
 						writeDirectly := priv.writeDatabaseAndTableDirectly
@@ -8960,7 +8975,7 @@ func determineRoleSetHasPrivilegeSet(ctx context.Context, bh BackgroundExec, ses
 							}
 
 							if viewAllowed {
-								if skipBaseCheck || (tempEntry.objType == objectTypeView && len(viewPath) > 0) {
+								if skipBaseCheck && !mi.queryPublication || (tempEntry.objType == objectTypeView && len(viewPath) > 0) {
 									yes = true
 								} else {
 									cacheToUse := cache
@@ -9855,13 +9870,7 @@ func setDDLOwnerRoleFromPrivilege(ses *Session, stmt tree.Statement, priv *privi
 	}
 }
 
-func getRoleNameByID(ctx context.Context, ses *Session, roleID uint32) (string, error) {
-	bh := ses.GetBackgroundExec(ctx)
-	defer bh.Close()
-	return getRoleNameByIDWithBackgroundExec(ctx, bh, roleID)
-}
-
-func getRoleNameByIDWithBackgroundExec(ctx context.Context, bh BackgroundExec, roleID uint32) (string, error) {
+func getRoleNameByID(ctx context.Context, bh BackgroundExec, roleID uint32) (string, error) {
 	bh.ClearExecResultSet()
 	if err := bh.Exec(ctx, getSqlForRoleNameOfRoleId(int64(roleID))); err != nil {
 		return "", err
@@ -9874,58 +9883,6 @@ func getRoleNameByIDWithBackgroundExec(ctx context.Context, bh BackgroundExec, r
 		return "", moerr.NewInternalErrorf(ctx, "there is no role id %d", roleID)
 	}
 	return erArray[0].GetString(ctx, 0, 0)
-}
-
-func getRoleNameByIDIfExistsWithBackgroundExec(ctx context.Context, bh BackgroundExec, roleID uint32) (string, error) {
-	bh.ClearExecResultSet()
-	if err := bh.Exec(ctx, getSqlForRoleNameOfRoleId(int64(roleID))); err != nil {
-		return "", err
-	}
-	erArray, err := getResultSet(ctx, bh)
-	if err != nil {
-		return "", err
-	}
-	if !execResultArrayHasData(erArray) {
-		return "", nil
-	}
-	return erArray[0].GetString(ctx, 0, 0)
-}
-
-func getObjectOwnerRoleName(ctx context.Context, bh BackgroundExec, sql string) (string, error) {
-	bh.ClearExecResultSet()
-	if err := bh.Exec(ctx, sql); err != nil {
-		return "", err
-	}
-	erArray, err := getResultSet(ctx, bh)
-	if err != nil {
-		return "", err
-	}
-	if !execResultArrayHasData(erArray) {
-		return "", nil
-	}
-	owner, err := erArray[0].GetInt64(ctx, 0, 0)
-	if err != nil {
-		return "", err
-	}
-	if owner < 0 {
-		return "", moerr.NewInternalErrorf(ctx, "invalid owner role id %d", owner)
-	}
-	return getRoleNameByIDIfExistsWithBackgroundExec(ctx, bh, uint32(owner))
-}
-
-func getDatabaseOwnerRoleName(ctx context.Context, bh BackgroundExec, dbName string) (string, error) {
-	return getObjectOwnerRoleName(ctx, bh, getSqlForGetOwnerOfDatabase(dbName))
-}
-
-func getTableOwnerRoleName(ctx context.Context, bh BackgroundExec, dbName, tableName string) (string, error) {
-	return getObjectOwnerRoleName(ctx, bh, getSqlForGetOwnerOfTable(dbName, tableName))
-}
-
-func shouldSkipImplicitOwnershipRevoke(ses *Session, roleName string) bool {
-	if ses == nil || len(roleName) == 0 {
-		return true
-	}
-	return ses.GetTenantInfo().IsNameOfAdminRoles(roleName)
 }
 
 func authenticateMultiDropTableTargets(ctx context.Context, ses *Session, st *tree.DropTable) (bool, statistic.StatsArray, error) {
@@ -9998,7 +9955,7 @@ func checkRoleWhetherTableOwner(ctx context.Context, ses *Session, dbName, tbNam
 	}()
 
 	// getOwner of the table
-	sql = getSqlForGetOwnerOfTable(dbName, tbName)
+	sql = getSqlForGetOwnerOfTable(tenantInfo.GetTenantID(), dbName, tbName)
 	bh.ClearExecResultSet()
 	err = bh.Exec(ctx, sql)
 	if err != nil {
@@ -10079,7 +10036,7 @@ func checkRoleWhetherDatabaseOwner(ctx context.Context, ses *Session, dbName str
 	}()
 
 	// getOwner of the database
-	sql = getSqlForGetOwnerOfDatabase(dbName)
+	sql = getSqlForGetOwnerOfDatabase(tenantInfo.GetTenantID(), dbName)
 	bh.ClearExecResultSet()
 	err = bh.Exec(ctx, sql)
 	if err != nil {
@@ -10487,8 +10444,7 @@ func authenticateCreateTableAsSelectSourcePrivilege(
 		return true, stats, nil
 	}
 
-	// Rebuild source-select plan and reuse normal table-scan privilege extraction,
-	// instead of manually parsing AST table references.
+	// Check the same source query that CTAS binds for the write.
 	compilerContext := ses.GetTxnCompileCtx()
 	originalContext := compilerContext.GetContext()
 	planningContext := originalContext
@@ -10497,7 +10453,8 @@ func authenticateCreateTableAsSelectSourcePrivilege(
 	}
 	compilerContext.SetContext(plan2.WithJSONMergeWarningOrigin(planningContext, plan2.JSONMergeWarningInternalReprepare))
 	defer compilerContext.SetContext(originalContext)
-	sourcePlan, err := buildPlan(ctx, ses, compilerContext, plan2.DeepCopySelect(st.AsSource))
+	source, _ := plan2.DeepCopyCTASSource(st.AsSource)
+	sourcePlan, err := buildPlan(ctx, ses, compilerContext, source)
 	if err != nil {
 		return false, stats, err
 	}
@@ -11499,8 +11456,8 @@ func authenticateUserCanExecuteStatementWithObjectTypeNone(ctx context.Context, 
 			*tree.ShowIcebergCatalogs, *tree.ShowIcebergNamespaces, *tree.ShowIcebergTables:
 			yes, err := checkIcebergCatalogPrivilege()
 			return yes, stats, err
-		case *tree.CreateMongoDBConnection, *tree.AlterMongoDBConnection, *tree.DropMongoDBConnection,
-			*tree.ShowMongoDBConnections:
+		case *tree.CreateHiveCatalog, *tree.DropHiveCatalog, *tree.CreateMongoDBConnection, *tree.AlterMongoDBConnection, *tree.DropMongoDBConnection,
+			*tree.ShowHiveMetadata, *tree.ShowMongoDBConnections:
 			return tenant.IsAdminRole(), stats, nil
 		}
 	}
@@ -12786,7 +12743,8 @@ func validatePythonUdfDefinitionAtCreate(
 		Handler:                 body.Handler,
 		Source:                  body.Source,
 		Args:                    args,
-		ReturnType:              body.ReturnType.Type(),
+		ReturnType:              body.ReturnDescriptors()[0].Type(),
+		ReturnTypes:             pythonReturnTypes(body),
 		Mode:                    body.Mode,
 		NullPolicy:              body.NullPolicy,
 		ABIContract:             body.ABIContract,
@@ -12805,9 +12763,9 @@ func validatePythonUdfDefinitionAtCreate(
 // accidentally being used to match width/scale-sensitive Python signatures.
 func canonicalPythonInputDescriptor(
 	args []function.PythonTypeDescriptor,
-	returnType *function.PythonTypeDescriptor,
+	returns []function.PythonTypeDescriptor,
 ) (string, error) {
-	inputDescriptor, _, _, err := function.PythonSignatureMetadata(args, returnType)
+	inputDescriptor, _, _, err := function.PythonSignatureMetadata(args, returns)
 	return inputDescriptor, err
 }
 
@@ -12832,17 +12790,67 @@ func newScriptFunctionBody(ctx context.Context, cf *tree.CreateFunction, languag
 			argNames[i] = decl.Name.ColNameOrigin()
 		}
 	}
-	retType, err := plan2.GetFunctionTypeFromAst(cf.ReturnType.Type)
+	returns, err := multiReturnValues(cf)
 	if err != nil {
 		return "", err
 	}
-	if err := function.CheckScriptSignature(language, argTypes, retType); err != nil {
-		return "", err
+	var retType types.Type
+	if returns == nil {
+		if retType, err = plan2.GetFunctionTypeFromAst(cf.ReturnType.SingleType()); err != nil {
+			return "", err
+		}
+		if err := function.CheckScriptSignature(language, argTypes, retType); err != nil {
+			return "", err
+		}
+	} else {
+		for _, v := range returns {
+			if err := function.CheckScriptSignature(language, argTypes, v.Type()); err != nil {
+				return "", err
+			}
+		}
 	}
-	return function.NewScriptRoutineBody(ctx, language, cf.Handler, cf.Body, argNames, argTypes)
+	return function.NewScriptRoutineBody(ctx, language, cf.Handler, cf.Body, cf.Mode, cf.NullPolicy, argNames, argTypes, retType, returns)
+}
+
+// checkNativeFunctionCreator refuses a C or LIB function to anyone but the
+// sys account's root or a user acting as its moadmin: native code runs in the
+// CN's address space, with access to every account's data.
+func checkNativeFunctionCreator(tenant *TenantInfo, language string) error {
+	if err := nativeudf.Enabled(); err != nil {
+		return err
+	}
+	if tenant == nil || !tenant.IsSysTenant() || (tenant.GetUser() != rootName && !tenant.IsMoAdminRole()) {
+		return moerr.NewInternalErrorNoCtxf("do not have privilege to execute the statement: LANGUAGE %s functions are created by the sys account's root or moadmin only",
+			function.ScriptLanguageLabel(language))
+	}
+	return nil
+}
+
+// multiReturnValues is the values of a RETURNS (t1, ..., tN) declaration, nil
+// for a function that returns one value.
+func multiReturnValues(cf *tree.CreateFunction) ([]function.ReturnValue, error) {
+	if !cf.ReturnType.Multi() {
+		return nil, nil
+	}
+	values := make([]function.ReturnValue, len(cf.ReturnType.Values))
+	for i, v := range cf.ReturnType.Values {
+		typ, err := plan2.GetFunctionTypeFromAst(v.Type)
+		if err != nil {
+			return nil, err
+		}
+		values[i] = function.NewReturnValue(string(v.Name), typ)
+	}
+	return values, nil
 }
 
 func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.CreateFunction) (err error) {
+	if cf.Aggregate != nil {
+		return initAggregate(ses, execCtx, tenant, cf)
+	}
+	if cf.Callbacks != nil {
+		// RETURNS TABLE (...) (NEXTFUNC = ...): a callback table function.
+		cf.Language = udf.LanguageCallback
+	}
 	isPython := strings.EqualFold(cf.Language, string(tree.PYTHON))
 	scriptLanguage := strings.ToLower(cf.Language)
 	isScript := function.IsScriptLanguage(scriptLanguage)
@@ -12858,9 +12866,15 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 	var typeList []string
 	var erArray []ExecResult
 	var pythonArgTypes []function.PythonTypeDescriptor
-	var pythonReturnType *function.PythonTypeDescriptor
+	// pythonReturns holds the return descriptors of a Python function.
+	var pythonReturns function.PythonRoutineBody
 	if isPython {
 		if err := ensurePythonUdfRuntimeReady(execCtx.reqCtx, ses); err != nil {
+			return err
+		}
+	}
+	if function.IsNativeLanguage(scriptLanguage) {
+		if err := checkNativeFunctionCreator(tenant, scriptLanguage); err != nil {
 			return err
 		}
 	}
@@ -12881,20 +12895,43 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 	// unavailable worker block unrelated DDL. The later transaction still
 	// locks and rechecks the exact identity before publication.
 	fmtctx = tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true))
-	retTypeStr, err = plan2.GetFunctionTypeStrFromAst(cf.ReturnType.Type)
-	if err != nil {
+	isTable := cf.ReturnType.IsTable()
+	var returnDescriptor string
+	if isTable {
+		// RETURNS TABLE: the marker TABLE(K) and the columns in
+		// return_descriptor (docs/rfcs/20261214_user_defined_table_functions.md).
+		if plan2.IsBuiltinTableFunctionName(string(cf.Name.Name.ObjectName)) {
+			return moerr.NewInvalidInputNoCtxf("%s is a builtin table function", cf.Name.Name.ObjectName)
+		}
+		retTypeStr = plan2.TableUdfRetType(len(cf.ReturnType.Columns))
+		if returnDescriptor, err = plan2.EncodeTableUdfReturnDescriptor(execCtx.reqCtx, cf.Args, cf.ReturnType.Columns); err != nil {
+			return err
+		}
+		if cf.Callbacks == nil {
+			if err = plan2.ValidateSQLTableUdfBody(execCtx.reqCtx, cf.Body, sessionSQLModeForParser(ses)); err != nil {
+				return err
+			}
+		}
+	} else if cf.ReturnType.Multi() {
+		retTypeStr = function.MultiReturnTypeName(len(cf.ReturnType.Values))
+	} else if retTypeStr, err = plan2.GetFunctionTypeStrFromAst(cf.ReturnType.SingleType()); err != nil {
 		return err
 	}
 	if isPython {
-		returnType, typeErr := plan2.GetFunctionTypeFromAst(cf.ReturnType.Type)
+		values, typeErr := multiReturnValues(cf)
 		if typeErr != nil {
 			return typeErr
 		}
-		descriptor, typeErr := function.NewPythonTypeDescriptor(returnType)
-		if typeErr != nil {
+		if values == nil {
+			returnType, typeErr := plan2.GetFunctionTypeFromAst(cf.ReturnType.SingleType())
+			if typeErr != nil {
+				return typeErr
+			}
+			values = []function.ReturnValue{function.NewReturnValue("", returnType)}
+		}
+		if typeErr = pythonReturns.SetReturnValues(values); typeErr != nil {
 			return typeErr
 		}
-		pythonReturnType = &descriptor
 		pythonArgTypes = make([]function.PythonTypeDescriptor, len(cf.Args))
 	}
 
@@ -12934,7 +12971,7 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 	}
 	logicalArgTypes = argTypes
 	if isPython {
-		exactArgTypes, err = canonicalPythonInputDescriptor(pythonArgTypes, pythonReturnType)
+		exactArgTypes, err = canonicalPythonInputDescriptor(pythonArgTypes, pythonReturns.ReturnDescriptors())
 		if err != nil {
 			return err
 		}
@@ -12942,7 +12979,11 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 
 	sqlMode := sessionSQLModeForParser(ses)
 	var body string
-	if isScript {
+	if cf.Callbacks != nil {
+		if body, err = newUdtfCatalogBody(execCtx.reqCtx, ses, dbName, cf.Callbacks, returnDescriptor); err != nil {
+			return err
+		}
+	} else if isScript {
 		// Check the whole definition before the catalog transaction: the
 		// types must map to the language, and the body must compile (a
 		// Starlark body must also run and define a handler that takes every
@@ -12953,6 +12994,15 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 		}
 	} else if !isPython {
 		body = encodeSQLUdfDefinitionBody(cf.Body, sqlMode)
+		returns, returnsErr := multiReturnValues(cf)
+		if returnsErr != nil {
+			return returnsErr
+		}
+		if returns != nil {
+			if body, err = function.EncodeSQLReturnsBody(body, returns); err != nil {
+				return err
+			}
+		}
 	} else {
 		if cf.Import {
 			return moerr.NewNotSupportedNoCtx("Python artifact import requires the immutable artifact catalog")
@@ -12982,7 +13032,12 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 			EnvironmentDigest:       environmentDigest,
 			SDKVersion:              udf.PythonSDKVersion,
 			ArgTypes:                pythonArgTypes,
-			ReturnType:              pythonReturnType,
+			ReturnType:              pythonReturns.ReturnType,
+			ReturnTypes:             pythonReturns.ReturnTypes,
+			ReturnNames:             pythonReturns.ReturnNames,
+		}
+		if err = nb.Validate(); err != nil {
+			return err
 		}
 		var byt []byte
 		byt, err = json.Marshal(nb)
@@ -13023,14 +13078,15 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 		}
 	}
 	definition := userDefinedFunctionDefinition{
-		name:     string(cf.Name.Name.ObjectName),
-		args:     string(argsJson),
-		argTypes: argTypes,
-		retType:  retTypeStr,
-		body:     body,
-		lang:     cf.Language,
-		sqlMode:  sqlMode,
-		dbName:   dbName,
+		name:             string(cf.Name.Name.ObjectName),
+		args:             string(argsJson),
+		argTypes:         argTypes,
+		returnDescriptor: returnDescriptor,
+		retType:          retTypeStr,
+		body:             body,
+		lang:             cf.Language,
+		sqlMode:          sqlMode,
+		dbName:           dbName,
 	}
 
 	// Exact function signatures need an exclusion boundary in every deployment
@@ -13063,6 +13119,13 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 	if !dbExists {
 		return moerr.NewBadDB(execCtx.reqCtx, dbName)
 	}
+	kind := udfKindScalar
+	if isTable {
+		kind = udfKindTable
+	}
+	if err = checkUdfNameKind(execCtx.reqCtx, bh, string(cf.Name.Name.ObjectName), dbName, kind); err != nil {
+		return err
+	}
 
 	// Validate duplicate function declaration under the same lock used for
 	// persistence. Python source validation above is intentionally outside this
@@ -13093,6 +13156,15 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 	}
 	if len(matchedIDs) == 1 { // replace
 		id := matchedIDs[0]
+		if !isTable {
+			returns, err := createFunctionReturnTypes(cf)
+			if err != nil {
+				return err
+			}
+			if err = checkUdaDependentsOnReplace(execCtx.reqCtx, bh, dbName, string(cf.Name.Name.ObjectName), typeList, returns); err != nil {
+				return err
+			}
+		}
 		return persistUserDefinedFunction(
 			execCtx.reqCtx, bh, tenant, ses.GetTenantInfo().GetDefaultRoleID(), definition, &id,
 		)
@@ -13102,13 +13174,13 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 	)
 }
 
-// Store definition metadata only when the body binds POW itself. Calls to
-// other SQL functions are bound with the callee's own persisted policy.
+// Calls to other SQL functions bind with the callee's own persisted policy.
 func encodeSQLUdfDefinitionBody(body, sqlMode string) string {
+	radix := plan2.SQLBodyReferencesRadix(body, sqlMode)
 	if plan2.SQLUdfBodyReferencesPower(body, sqlMode) {
-		return function.EncodeSQLUdfBody(body)
+		body = function.EncodeSQLUdfBody(body)
 	}
-	return body
+	return function.EncodeSQLRadixBody(body, radix)
 }
 
 func escapeSQLStringForDoubleQuotes(s string) string {
@@ -13296,7 +13368,7 @@ func normalizePythonFunctionDefinition(definition userDefinedFunctionDefinition)
 			"UNSUPPORTED_ROUTINE_VERSION: Python definition rejected before publication: %v", err,
 		)
 	}
-	canonicalInput, returnDescriptor, signatureFingerprint, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnType)
+	canonicalInput, returnDescriptor, signatureFingerprint, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnDescriptors())
 	if err != nil {
 		return userDefinedFunctionDefinition{}, moerr.NewInvalidInputNoCtxf(
 			"UNSUPPORTED_ROUTINE_VERSION: Python signature rejected before publication: %v", err,
@@ -13348,10 +13420,10 @@ func normalizePythonFunctionDefinition(definition userDefinedFunctionDefinition)
 			logicalArgTypes, expectedLogicalArgTypes,
 		)
 	}
-	if !routineRevisionReturnTypeMatches(definition.retType, body.ReturnType.Type().Oid) {
+	if !pythonRevisionReturnTypeMatches(definition.retType, body) {
 		return userDefinedFunctionDefinition{}, moerr.NewInvalidInputNoCtxf(
-			"UNSUPPORTED_ROUTINE_VERSION: Python catalog return type %q does not match the typed body %q",
-			definition.retType, body.ReturnType.Type().Oid.String(),
+			"UNSUPPORTED_ROUTINE_VERSION: Python catalog return type %q does not match the typed body",
+			definition.retType,
 		)
 	}
 	// Keep arg_types canonicalized from the typed body. The exact Python
@@ -13373,6 +13445,12 @@ func persistUserDefinedFunction(
 	functionID *int64,
 ) error {
 	sqlMode := plan2.EscapeFormat(definition.sqlMode)
+	// The row's type follows from its language, so every path that writes a
+	// definition (CREATE, clone) writes the same type.
+	routineType := "FUNCTION"
+	if strings.EqualFold(definition.lang, plan2.UdaLanguage) {
+		routineType = plan2.UdaRoutineType
+	}
 	securityType := "DEFINER"
 	if strings.EqualFold(definition.lang, string(tree.PYTHON)) {
 		// Python handlers run with the caller's execution frame in the current
@@ -13387,6 +13465,12 @@ func persistUserDefinedFunction(
 		revisionCatalogReady, err = functionRevisionCatalogAvailable(ctx, bh)
 		if err != nil {
 			return err
+		}
+		if !revisionCatalogReady && plan2.IsTableUdfRetType(definition.retType) {
+			return moerr.NewNotSupportedNoCtx("RETURNS TABLE before the function revision catalog upgrade")
+		}
+		if !revisionCatalogReady && strings.EqualFold(definition.lang, plan2.UdaLanguage) {
+			return moerr.NewNotSupportedNoCtx("CREATE AGGREGATE before the function revision catalog upgrade")
 		}
 		if !revisionCatalogReady && function.IsScriptLanguage(strings.ToLower(definition.lang)) {
 			// Only SQL keeps a revision-less legacy path. A Starlark function
@@ -13468,7 +13552,7 @@ func persistUserDefinedFunction(
 			ownerRoleID,
 			definition.args,
 			definition.argTypes, definition.retType, body, definition.lang,
-			quoteSQLStringLiteral(definer), types.CurrentTimestamp().String2(time.UTC, 0), "FUNCTION", securityType, "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci", sqlMode,
+			quoteSQLStringLiteral(definer), types.CurrentTimestamp().String2(time.UTC, 0), routineType, securityType, "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci", sqlMode,
 			int32(*functionID))); err != nil {
 			return err
 		}
@@ -13482,6 +13566,11 @@ func persistUserDefinedFunction(
 		}
 		if !revisionCatalogReady {
 			return nil
+		}
+		if plan2.IsTableUdfRetType(definition.retType) {
+			if err := setTableUdfReturnDescriptor(ctx, bh, *functionID, definition.returnDescriptor); err != nil {
+				return err
+			}
 		}
 		nextRevision := previousRevision + 1
 		nextNamespace := previousNamespace + 1
@@ -13530,7 +13619,7 @@ func persistUserDefinedFunction(
 			ownerRoleID,
 			definition.args,
 			definition.argTypes, definition.retType, body, definition.lang, definition.dbName,
-			quoteSQLStringLiteral(definer), created, created, "FUNCTION", "DEFINER", "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci", sqlMode)
+			quoteSQLStringLiteral(definer), created, created, routineType, "DEFINER", "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci", sqlMode)
 	}
 	if err := bh.Exec(ctx, insertSQL); err != nil {
 		return err
@@ -13552,10 +13641,90 @@ func persistUserDefinedFunction(
 	if err != nil {
 		return err
 	}
+	if plan2.IsTableUdfRetType(definition.retType) {
+		if err := setTableUdfReturnDescriptor(ctx, bh, functionIDValue, definition.returnDescriptor); err != nil {
+			return err
+		}
+	}
 	if err := insertSQLRevision(ctx, bh, definition, functionIDValue, 1, 1); err != nil {
 		return err
 	}
 	return activateFunctionRevision(ctx, bh, functionIDValue, 1, 1)
+}
+
+// udfKind is the kind of routine a name of a database holds.
+type udfKind uint8
+
+const (
+	udfKindScalar udfKind = iota
+	udfKindTable
+	udfKindAggregate
+)
+
+func (k udfKind) String() string {
+	switch k {
+	case udfKindTable:
+		return "a table function"
+	case udfKindAggregate:
+		return "an aggregate"
+	}
+	return "a scalar function"
+}
+
+// checkUdfNameKind keeps a name within a database one kind of routine,
+// scalar functions, table functions or aggregates, whatever their arguments:
+// a call site decides which kind it wants before overloads are ranked.
+func checkUdfNameKind(ctx context.Context, bh BackgroundExec, name, dbName string, kind udfKind) error {
+	bh.ClearExecResultSet()
+	if err := bh.Exec(ctx, udfNameKindSQL(name, dbName)); err != nil {
+		return err
+	}
+	rows, err := getResultSet(ctx, bh)
+	if err != nil {
+		return err
+	}
+	for _, rs := range rows {
+		if rs == nil {
+			continue
+		}
+		for i := uint64(0); i < rs.GetRowCount(); i++ {
+			retType, err := rs.GetString(ctx, i, 0)
+			if err != nil {
+				return err
+			}
+			routineType, err := rs.GetString(ctx, i, 1)
+			if err != nil {
+				return err
+			}
+			existing := udfKindScalar
+			if strings.EqualFold(routineType, plan2.UdaRoutineType) {
+				existing = udfKindAggregate
+			} else if plan2.IsTableUdfRetType(retType) {
+				existing = udfKindTable
+			}
+			if existing == kind {
+				continue
+			}
+			return moerr.NewInvalidInputNoCtxf("%s.%s is %s; %s cannot share its name", dbName, name, existing, kind)
+		}
+	}
+	return nil
+}
+
+func udfNameKindSQL(name, dbName string) string {
+	return fmt.Sprintf("select rettype, type from mo_catalog.mo_user_defined_function where name = %s and db = %s;",
+		quoteSQLStringLiteral(name), quoteSQLStringLiteral(dbName))
+}
+
+// setTableUdfReturnDescriptor stores a table function's columns. The SQL
+// insert and update leave return_descriptor alone, because tenants that
+// predate the revision catalog lack it; a table function requires that
+// catalog.
+func setTableUdfReturnDescriptor(ctx context.Context, bh BackgroundExec, functionID int64, descriptor string) error {
+	return bh.Exec(ctx, fmt.Sprintf(
+		`update mo_catalog.mo_user_defined_function set return_descriptor = "%s" where function_id = %d;`,
+		escapeSQLStringForDoubleQuotes(descriptor), functionID,
+	))
 }
 
 func readUserDefinedFunctionLanguage(ctx context.Context, bh BackgroundExec, functionID int64) (string, error) {
@@ -13613,7 +13782,8 @@ func samePythonRoutineSignature(left, right function.PythonRoutineBody) bool {
 			return false
 		}
 	}
-	return left.ReturnType != nil && right.ReturnType != nil && *left.ReturnType == *right.ReturnType
+	return slices.Equal(left.ReturnDescriptors(), right.ReturnDescriptors()) &&
+		len(left.ReturnDescriptors()) > 0
 }
 
 func readPythonRevisionHead(ctx context.Context, bh BackgroundExec, functionID int64) (uint64, uint64, error) {
@@ -13701,7 +13871,7 @@ func insertPythonRevision(ctx context.Context, bh BackgroundExec, definition use
 	if err != nil {
 		return err
 	}
-	canonicalInput, _, _, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnType)
+	canonicalInput, _, _, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnDescriptors())
 	if err != nil {
 		return moerr.NewInvalidInputNoCtxf("UNSUPPORTED_ROUTINE_VERSION: Python signature rejected before publication: %v", err)
 	}
@@ -13746,7 +13916,7 @@ func insertSQLRevision(ctx context.Context, bh BackgroundExec, definition userDe
 		%d, %d, %d, "%s", "%s", "%s", "%s", "%s", "%s", %d, "", "", "", "", "", "%s", "VOLATILE", "%s", "%s", "DEFINER");`,
 		functionID, revision, namespace, quote(definition.name), quote(definition.args),
 		quote(definition.argTypes), quote(definition.retType), quote(definition.body), quote(definition.lang),
-		schemaVersion, quote(udf.NullCallHandler), quote(fingerprint), created,
+		schemaVersion, quote(function.InProcessNullPolicy(language, definition.body)), quote(fingerprint), created,
 	)
 	return bh.Exec(ctx, sql)
 }
@@ -13843,6 +14013,9 @@ func newStoredProcedureDefinition(ctx context.Context, ses *Session, cp *tree.Cr
 		return storedProcedureDefinition{}, err
 	}
 	definition.args = string(argsJSON)
+	if definition.lang == string(tree.SQL) {
+		definition.body = function.EncodeSQLRadixBody(definition.body, plan2.SQLProcedureBodyReferencesRadix(definition.body, definition.sqlMode))
+	}
 	return definition, nil
 }
 
@@ -14356,6 +14529,7 @@ func doInterpretCall(
 
 	switch spLang {
 	case "sql":
+		spBody, interpreter.radixMagnitude = function.DecodeSQLRadixBody(spBody)
 		stmt, err := parseStoredProcedureBody(ctx, ses, spBody, spSQLMode)
 		if err != nil {
 			return nil, err
@@ -14420,148 +14594,40 @@ func parseStoredProcedureBody(ctx context.Context, ses FeSession, sql string, sq
 	)
 }
 
-func doGrantPrivilegeImplicitly(ctx context.Context, ses *Session, stmt tree.Statement) error {
-	var err error
-	var sql string
-	var curRole string
-	if createTable, ok := stmt.(*tree.CreateTable); ok && createTable.Temporary {
-		// Temporary tables have no persistent ownership metadata. Granting the
-		// logical alias could otherwise target a same-named permanent table.
+// The DDL already selected the physical spelling. Build the privilege directly
+// so an internal SQL round trip cannot fold the database or table a second time.
+func grantImplicitOwnership(ctx context.Context, ses *Session, object tree.ObjectType, level *tree.PrivilegeLevel) error {
+	tenant := ses.GetTenantInfo()
+	if tenant == nil || tenant.IsAdminRole() {
 		return nil
 	}
-	tenantInfo := ses.GetTenantInfo()
-	if tenantInfo == nil || tenantInfo.IsAdminRole() {
-		return err
+	role := tenant.GetDefaultRole()
+	roleID := ses.GetDDLOwnerRoleID()
+	if roleID == 0 && role == "" {
+		return nil
 	}
-	curRole = tenantInfo.GetDefaultRole()
-	if roleID := ses.GetDDLOwnerRoleID(); roleID != 0 {
-		curRole, err = getRoleNameByID(ctx, ses, roleID)
+	bh := ses.GetShareTxnBackgroundExec(ctx, false)
+	defer bh.Close()
+	if roleID != 0 {
+		var err error
+		role, err = getRoleNameByID(ctx, bh, roleID)
 		if err != nil {
 			return err
 		}
 	}
-	if len(curRole) == 0 {
-		return err
-	}
-
-	// 1.first change to moadmin/accountAdmin
-	var tenantCtx context.Context
-	tenantInfo = ses.GetTenantInfo()
-	// if is system account
-	if tenantInfo.IsSysTenant() {
-		tenantCtx = defines.AttachAccount(ctx, uint32(sysAccountID), uint32(rootID), uint32(moAdminRoleID))
-	} else {
-		tenantCtx = defines.AttachAccount(ctx, tenantInfo.GetTenantID(), tenantInfo.GetUserID(), uint32(accountAdminRoleID))
-	}
-
-	// 2.grant database privilege
-	switch st := stmt.(type) {
-	case *tree.CreateDatabase:
-		sql = getSqlForGrantOwnershipOnDatabase(string(st.Name), curRole)
-	case *tree.CreateTable:
-		// get database name
-		var dbName string
-		if len(st.Table.SchemaName) == 0 {
-			dbName = ses.GetDatabaseName()
-		} else {
-			dbName = string(st.Table.SchemaName)
-		}
-		// get table name
-		tableName := string(st.Table.ObjectName)
-		sql = getSqlForGrantOwnershipOnTable(dbName, tableName, curRole)
-	}
-
-	rp, err := mysql.Parse(tenantCtx, sql, 1)
-	if err != nil {
-		return err
-	}
-
-	bh := ses.GetShareTxnBackgroundExec(ctx, false)
-	defer bh.Close()
-
-	err = doGrantPrivilege(tenantCtx, ses, &rp[0].(*tree.Grant).GrantPrivilege, bh)
-	if err != nil {
-		return err
-	}
-
-	return err
+	return doGrantPrivilege(ownershipAdminContext(ctx, tenant), ses, &tree.GrantPrivilege{
+		Privileges: []*tree.Privilege{{Type: tree.PRIVILEGE_TYPE_STATIC_OWNERSHIP}},
+		ObjType:    object,
+		Level:      level,
+		Roles:      []*tree.Role{tree.NewRole(role)},
+	}, bh)
 }
 
-func doRevokePrivilegeImplicitly(
-	ctx context.Context,
-	ses *Session,
-	stmt tree.Statement,
-	persistentDropTableTargets tree.TableNames,
-	defaultDatabase string,
-) error {
-	var err error
-	if _, ok := stmt.(*tree.DropTable); ok && len(persistentDropTableTargets) == 0 {
-		return nil
+func ownershipAdminContext(ctx context.Context, tenant *TenantInfo) context.Context {
+	if tenant.IsSysTenant() {
+		return defines.AttachAccount(ctx, uint32(sysAccountID), uint32(rootID), uint32(moAdminRoleID))
 	}
-	tenantInfo := ses.GetTenantInfo()
-	if tenantInfo == nil || tenantInfo.IsAdminRole() {
-		return err
-	}
-
-	// 1.first change to moadmin/accountAdmin
-	var tenantCtx context.Context
-	tenantInfo = ses.GetTenantInfo()
-	// if is system account
-	if tenantInfo.IsSysTenant() {
-		tenantCtx = defines.AttachAccount(ctx, uint32(sysAccountID), uint32(rootID), uint32(moAdminRoleID))
-	} else {
-		tenantCtx = defines.AttachAccount(ctx, tenantInfo.GetTenantID(), tenantInfo.GetUserID(), uint32(accountAdminRoleID))
-	}
-
-	bh := ses.GetShareTxnBackgroundExec(ctx, false)
-	defer bh.Close()
-
-	// 2.grant database privilege
-	switch st := stmt.(type) {
-	case *tree.DropDatabase:
-		curRole, err := getDatabaseOwnerRoleName(tenantCtx, bh, string(st.Name))
-		if err != nil || shouldSkipImplicitOwnershipRevoke(ses, curRole) {
-			return err
-		}
-		sql := getSqlForRevokeOwnershipFromDatabase(string(st.Name), curRole)
-		rp, err := mysql.Parse(tenantCtx, sql, 1)
-		if err != nil {
-			return err
-		}
-		return doRevokePrivilege(tenantCtx, ses, &rp[0].(*tree.Revoke).RevokePrivilege, bh)
-	case *tree.DropTable:
-		sqls := make([]string, 0, len(persistentDropTableTargets))
-		for _, name := range persistentDropTableTargets {
-			dbName := string(name.SchemaName)
-			if len(dbName) == 0 {
-				dbName = defaultDatabase
-				if dbName == "" {
-					dbName = ses.GetDatabaseName()
-				}
-			}
-			curRole, err := getTableOwnerRoleName(tenantCtx, bh, dbName, string(name.ObjectName))
-			if err != nil {
-				return err
-			}
-			if shouldSkipImplicitOwnershipRevoke(ses, curRole) {
-				continue
-			}
-			sqls = append(sqls, getSqlForRevokeOwnershipFromTable(dbName, string(name.ObjectName), curRole))
-		}
-
-		for _, sql := range sqls {
-			rp, err := mysql.Parse(tenantCtx, sql, 1)
-			if err != nil {
-				return err
-			}
-
-			if err = doRevokePrivilege(tenantCtx, ses, &rp[0].(*tree.Revoke).RevokePrivilege, bh); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	return nil
+	return defines.AttachAccount(ctx, tenant.GetTenantID(), tenant.GetUserID(), uint32(accountAdminRoleID))
 }
 
 // doSetGlobalSystemVariables persists equivalent compatibility names in one
@@ -14725,4 +14791,17 @@ func checkTimeStampValid(ctx context.Context, ses FeSession, snapshotTs int64) (
 	}
 
 	return true, nil
+}
+
+// pythonReturnTypes is the types of the values a multi-value Python function
+// returns, nil for a single-value one.
+func pythonReturnTypes(body function.PythonRoutineBody) []types.Type {
+	if body.ReturnTypes == nil {
+		return nil
+	}
+	returnTypes := make([]types.Type, len(body.ReturnTypes))
+	for i, descriptor := range body.ReturnTypes {
+		returnTypes[i] = descriptor.Type()
+	}
+	return returnTypes
 }

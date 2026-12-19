@@ -211,7 +211,7 @@ func TestJSONNumericAggExecUsesExistingCastDomain(t *testing.T) {
 			defer rightRestored.Free()
 			require.NoError(t, leftRestored.UnmarshalFromReader(bytes.NewReader(leftWire.Bytes()), proc.Mp()))
 			require.NoError(t, rightRestored.UnmarshalFromReader(bytes.NewReader(rightWire.Bytes()), proc.Mp()))
-			require.NoError(t, leftRestored.Merge(rightRestored, 0, 0))
+			require.NoError(t, leftRestored.BatchMerge(rightRestored, 0, []uint64{1}))
 
 			results, err := leftRestored.Flush()
 			require.NoError(t, err)

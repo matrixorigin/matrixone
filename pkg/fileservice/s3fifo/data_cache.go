@@ -119,12 +119,12 @@ func (d *DataCache) GetWithPinAdmission(_ context.Context, key fscache.CacheKey,
 }
 
 // Set caches data, retaining it; the caller keeps its own reference.
-func (d *DataCache) Set(_ context.Context, key fscache.CacheKey, data fscache.Data) (bool, error) {
+func (d *DataCache) Set(_ context.Context, key fscache.CacheKey, data fscache.Data, versions ...fscache.ReadVersion) (bool, error) {
 	logicalSize, size := data.Size(), data.Capacity()
 	if logicalSize < 0 || size < logicalSize {
 		panic("cache data reports an invalid logical size or backing capacity")
 	}
-	inserted, rejected := d.c.Set(key, DataValue{Data: data, LogicalSize: logicalSize}, size)
+	inserted, rejected := d.c.Set(key, DataValue{Data: data, LogicalSize: logicalSize}, size, versions...)
 	if rejected {
 		return false, fscache.ErrCacheAdmissionRejected
 	}
@@ -154,6 +154,11 @@ func (d *DataCache) Evict(ctx context.Context, done chan int64) {
 
 func (d *DataCache) EvictToTargetWithWait(ctx context.Context, target int64) int64 {
 	return d.c.EvictTo(ctx, min(target, d.c.Capacity()))
+}
+
+// EvictAndReserve evicts cached data and charges bytes for a caller's allocation.
+func (d *DataCache) EvictAndReserve(ctx context.Context, n int64) bool {
+	return d.c.EvictAndReserve(ctx, n)
 }
 
 // EvictForPressure admits new batches only while the pressure walk is live.

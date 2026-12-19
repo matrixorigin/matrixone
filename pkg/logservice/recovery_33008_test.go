@@ -43,6 +43,7 @@ func TestRecoverConfiguredReplicaDespiteStaleStartupView(t *testing.T) {
 
 func testRecoverExistingReplicaWithoutRetiredStore(t *testing.T, staleStartupView bool) {
 	t.Helper()
+	acquireRecoveryCluster(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
 	defer cancel()
 	var configs [3]Config
@@ -51,7 +52,7 @@ func testRecoverExistingReplicaWithoutRetiredStore(t *testing.T, staleStartupVie
 	seeds := make([]string, 0, len(configs))
 	for i := range configs {
 		configs[i] = getServiceTestConfig()
-		configs[i].RTTMillisecond = 100
+		configs[i].RTTMillisecond = recoveryRTTMillis
 		configs[i].DataDir = t.TempDir()
 		configs[i].SnapshotExportDir = filepath.Join(configs[i].DataDir, "exported-snapshot")
 		configs[i].FS = vfs.Default
@@ -155,6 +156,7 @@ func testRecoverExistingReplicaWithoutRetiredStore(t *testing.T, staleStartupVie
 	c = services[2]
 	require.True(t, c.store.nh.HasNodeInfo(1, 13))
 	if staleStartupView {
+		waitForRecoveryPeers(t, ctx, []*Service{a, c})
 		// Gossip can omit a newly committed voter. A quorum-backed check
 		// prevents that stale view from permanently skipping its local files.
 		require.False(t, c.store.isSkippedZombie(1, 13))

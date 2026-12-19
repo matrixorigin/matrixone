@@ -65,6 +65,7 @@ type graphExprRewriter struct {
 	inTableFn bool              // inside the arguments of a table function
 	shadow    []map[string]bool // table names of the enclosing subquery blocks
 	aliases   map[string]bool   // every table name any subquery block declares
+	reserved  map[string]bool   // column names the probe keeps free for SQL references
 
 	// Constructs outside any subquery, which need the union of branches.
 	sawAggregate, sawWindow, sawMatchNumber bool
@@ -82,16 +83,28 @@ func (r *graphExprRewriter) hide(scope map[string]bool, name string) {
 	r.aliases[name] = true
 }
 
-func cloneGraphExpr(e tree.Expr) tree.Expr {
-	if e == nil {
-		return nil
-	}
-	return cloneTreeValue(reflect.ValueOf(&e).Elem(), make(map[treeClonePointer]reflect.Value)).Interface().(tree.Expr)
-}
-
 // rewriteGraphExpr rewrites a copy of e and leaves e unchanged.
 func (r *graphExprRewriter) rewriteGraphExpr(e tree.Expr) (tree.Expr, error) {
-	return r.expr(cloneGraphExpr(e))
+	if e == nil {
+		return nil, nil
+	}
+	visited := make(map[treeClonePointer]reflect.Value)
+	cloned := cloneTreeValue(reflect.ValueOf(e), visited).Interface().(tree.Expr)
+	rewritten, err := r.expr(cloned)
+	if err == nil && r.reserved != nil && r.sawSubquery {
+		// SQL references can reach through multiple generated SELECTs. The
+		// clone includes nested GRAPH_TABLEs, whose own variable scopes the
+		// rewriter deliberately skips. Reserve their quoted names too.
+		for key, node := range visited {
+			if key.typ == reflect.TypeFor[*tree.UnresolvedName]() {
+				name := node.Interface().(*tree.UnresolvedName)
+				if !name.Star {
+					r.reserved[strings.ToLower(name.ColName())] = true
+				}
+			}
+		}
+	}
+	return rewritten, err
 }
 
 // graphFunctions are the SQL/PGQ and vendor functions over graph elements,
@@ -157,7 +170,7 @@ func (r *graphExprRewriter) expr(e tree.Expr) (tree.Expr, error) {
 		return nil, nil
 	case *tree.UnresolvedName:
 		return r.name(v)
-	case *tree.NumVal, *tree.StrVal, *tree.ParamExpr, *tree.VarExpr, *tree.IntervalExpr:
+	case *tree.NumVal, *tree.StrVal, *tree.ParamExpr, *tree.VarExpr, *tree.TimeUnitExpr, *tree.IntervalExpr:
 		if iv, ok := v.(*tree.IntervalExpr); ok {
 			iv.Expr, err = r.expr(iv.Expr)
 		}

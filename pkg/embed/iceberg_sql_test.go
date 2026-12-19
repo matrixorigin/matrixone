@@ -23,6 +23,9 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	"github.com/matrixorigin/matrixone/pkg/iceberg/model"
+	sqliceberg "github.com/matrixorigin/matrixone/pkg/sql/iceberg"
 	"github.com/stretchr/testify/require"
 )
 
@@ -116,6 +119,117 @@ func TestIcebergSQLEngineEmbeddedDDLAndRedaction(t *testing.T) {
 		mustExec(t, db, fmt.Sprintf("drop table %s.%s", databaseName, tableName))
 		mustExec(t, db, fmt.Sprintf("drop iceberg catalog %s", catalogName))
 	})
+}
+
+func TestIcebergSQLEngineEmbeddedDropCatalogPublishJobs(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(c Cluster) {
+		db := openIcebergTestDB(t, c)
+		defer db.Close()
+
+		const catalogName = "iceberg_drop_publish_jobs"
+		const dropCatalog = "drop iceberg catalog " + catalogName
+		mustExec(t, db, "create iceberg catalog "+catalogName+" with ('uri'='https://catalog.example/v1')")
+		defer func() {
+			_, err := db.Exec("drop iceberg catalog if exists " + catalogName)
+			require.NoError(t, err)
+		}()
+
+		const catalogQuery = "select catalog_id from mo_catalog.mo_iceberg_catalogs where account_id = 0 and name = '" + catalogName + "'"
+		var catalogID uint64
+		require.NoError(t, db.QueryRow(catalogQuery).Scan(&catalogID))
+		require.NotZero(t, catalogID)
+		// Only fixture setup uses the embedded internal executor. DROP and
+		// all assertions use the ordinary MySQL connection.
+		fixture := &embeddedIcebergFixture{}
+		jobs := fmt.Sprintf(" from mo_catalog.mo_iceberg_publish_jobs where account_id = 0 and target_catalog_id = %d", catalogID)
+		defer execEmbeddedIcebergSystemSQL(t, c, fixture, "delete"+jobs)
+		execEmbeddedIcebergSystemSQL(t, c, fixture, fmt.Sprintf(
+			"insert into mo_catalog.mo_iceberg_publish_jobs (job_id, account_id, target_catalog_id, target_namespace, target_table, status) values ('drop-catalog-committed', 0, %d, 'sales', 'orders', 'committed')",
+			catalogID))
+
+		for _, status := range []string{"running", "unknown"} {
+			execEmbeddedIcebergSystemSQL(t, c, fixture, fmt.Sprintf(
+				"insert into mo_catalog.mo_iceberg_publish_jobs (job_id, account_id, target_catalog_id, target_namespace, target_table, status) values ('drop-catalog-active', 0, %d, 'sales', 'orders', '%s')",
+				catalogID, status))
+			_, err := db.Exec(dropCatalog)
+			require.ErrorContains(t, err, "still has dependent metadata: publish jobs")
+			var keptID uint64
+			require.NoError(t, db.QueryRow(catalogQuery).Scan(&keptID))
+			require.Equal(t, catalogID, keptID)
+			var keptStatus string
+			require.NoError(t, db.QueryRow("select status"+jobs+" and job_id = 'drop-catalog-active'").Scan(&keptStatus))
+			require.Equal(t, status, keptStatus)
+			execEmbeddedIcebergSystemSQL(t, c, fixture, "delete"+jobs+" and job_id = 'drop-catalog-active'")
+		}
+
+		mustExec(t, db, dropCatalog)
+		var droppedID uint64
+		require.ErrorIs(t, db.QueryRow(catalogQuery).Scan(&droppedID), sql.ErrNoRows)
+		var keptStatus string
+		require.NoError(t, db.QueryRow("select status"+jobs).Scan(&keptStatus))
+		require.Equal(t, "committed", keptStatus)
+	})
+}
+
+func TestIcebergSQLEngineEmbeddedRestoresLegacyPublishJobs(t *testing.T) {
+	// Restoring sys requires a clean catalog and must not affect the shared
+	// fixture used by the other Iceberg SQL cases.
+	require.NoError(t, CloseBaseClusterTests())
+	require.NoError(t, CloseSingleCNBaseClusterTests())
+	c, err := startBasicCluster(1, basicClusterSetupTracer(t, 1))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, c.Close()) })
+	db := openIcebergRootTestDB(t, c)
+	defer db.Close()
+
+	const jobs = "mo_catalog.mo_iceberg_publish_jobs"
+	const catalogName = "restored_publish_catalog"
+	const snapshotName = "before_publish_admission"
+	fixture := &embeddedIcebergFixture{}
+	execEmbeddedIcebergSystemSQL(t, c, fixture, "alter table "+jobs+" drop column admission_token")
+	mustExec(t, db, "create snapshot "+snapshotName+" for account")
+	defer db.Exec("drop snapshot if exists " + snapshotName)
+	execEmbeddedIcebergSystemSQL(t, c, fixture, "alter table "+jobs+" add column admission_token varchar(36)")
+
+	cn, err := c.GetCNService(0)
+	require.NoError(t, err)
+	dao := sqliceberg.NewDAO(sqliceberg.InternalSQLExecutorAdapter{
+		Executor: cn.(*operator).reset.svc.(cnservice.Service).GetSQLExecutor(),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	for attempt := 0; attempt < 2; attempt++ {
+		mustExec(t, db, `restore account sys{snapshot="`+snapshotName+`"}`)
+		mustExec(t, db, "create iceberg catalog "+catalogName+" with ('uri'='https://catalog.example/v1')")
+		job := model.PublishJob{JobID: "reused-publish-id", TargetNamespace: "sales", TargetTable: "orders", Status: "running"}
+		require.NoError(t, db.QueryRow("select catalog_id from mo_catalog.mo_iceberg_catalogs where account_id = 0 and name = ?", catalogName).Scan(&job.TargetCatalogID))
+
+		previousToken, err := dao.AdmitPublishJob(ctx, job)
+		require.NoError(t, err)
+		require.NoError(t, dao.RemoveRunningPublishJob(ctx, job, previousToken))
+		token, err := dao.AdmitPublishJob(ctx, job)
+		require.NoError(t, err)
+		require.NotEqual(t, previousToken, token)
+
+		terminal := job
+		terminal.Status = "committed"
+		terminal.CommitID = "restored-commit"
+		require.Error(t, dao.FinishPublishJob(ctx, terminal, previousToken))
+		require.NoError(t, dao.RemoveRunningPublishJob(ctx, job, previousToken))
+		_, err = db.Exec("drop iceberg catalog " + catalogName)
+		require.ErrorContains(t, err, "still has dependent metadata: publish jobs")
+
+		require.NoError(t, dao.FinishPublishJob(ctx, terminal, token))
+		require.NoError(t, dao.FinishPublishJob(ctx, terminal, token))
+		var status, commitID, storedToken string
+		var version uint64
+		require.NoError(t, db.QueryRow("select status, commit_id, admission_token, version from "+jobs+" where account_id = 0 and job_id = ?", job.JobID).Scan(&status, &commitID, &storedToken, &version))
+		require.Equal(t, terminal.Status, status)
+		require.Equal(t, terminal.CommitID, commitID)
+		require.Equal(t, token, storedToken)
+		require.EqualValues(t, 2, version)
+		mustExec(t, db, "drop iceberg catalog "+catalogName)
+	}
 }
 
 func TestIcebergSQLEngineEmbeddedRejectsInlineCatalogSecret(t *testing.T) {

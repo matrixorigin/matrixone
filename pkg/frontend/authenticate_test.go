@@ -70,13 +70,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-func TestTemporaryTableSkipsPersistentOwnershipChanges(t *testing.T) {
-	require.NoError(t, doGrantPrivilegeImplicitly(
-		context.Background(), nil, &tree.CreateTable{Temporary: true},
-	))
-	require.NoError(t, doRevokePrivilegeImplicitly(
-		context.Background(), nil, &tree.DropTable{}, nil, "",
-	))
+func TestOwnerQueriesScopePhysicalNamesToTenant(t *testing.T) {
+	require.Equal(t, `select owner from mo_catalog.mo_database where account_id = 37 and datname = 'MixedDb';`,
+		getSqlForGetOwnerOfDatabase(37, "MixedDb"))
+	require.Equal(t, `select owner from mo_catalog.mo_tables where account_id = 37 and reldatabase = 'MixedDb' and relname = 'MixedTable';`,
+		getSqlForGetOwnerOfTable(37, "MixedDb", "MixedTable"))
 }
 
 func TestUserDefinedFunctionArgumentTypes(t *testing.T) {
@@ -637,7 +635,7 @@ func TestCreateTablesInformationSchemaPublishesDeclaredMetadataUnconditionally(t
 
 	require.NoError(t, createTablesInInformationSchemaOfGeneralTenant(ctx, bh))
 	require.Contains(t, executed, sysview.InformationSchemaColumnsDDL)
-	require.Contains(t, executed, sysview.InformationSchemaStatisticsPrefixSubPartDDL)
+	require.Contains(t, executed, sysview.InformationSchemaStatisticsIndexOrderDDL)
 	// A fresh publication never installs the predecessor templates; they are
 	// recognized only for reading state older binaries persisted (historical
 	// snapshots), never authored here.
@@ -791,6 +789,9 @@ func TestSQLUdfCatalogPowerBody(t *testing.T) {
 					[]string{"function_id", "args", "body", "language", "rettype", "db", "modified_time", "sql_mode"},
 					[]interface{}{int64(42), "[]", record.raw, "sql", "double", db, modified, tc.sqlMode},
 				)
+				bh.sql2result[catalogSQLOf(t, compiler, name, db)] = routineCatalogReadResult(catalogTestRoutine{
+					id: 42, args: "[]", body: record.raw, language: "sql", rettype: "double", db: db, modified: modified, sqlMode: tc.sqlMode,
+				})
 				udf, err := compiler.ResolveUdf(name, nil)
 				require.NoError(t, err)
 				require.NotNil(t, udf)
@@ -13324,75 +13325,6 @@ func Test_genRevokeCases(t *testing.T) {
 	}
 }
 
-func Test_shouldSkipImplicitOwnershipRevoke(t *testing.T) {
-	convey.Convey("skip implicit ownership revoke for admin owner roles", t, func() {
-		sysSes := &Session{}
-		sysSes.SetTenantInfo(&TenantInfo{
-			Tenant:      sysAccountName,
-			DefaultRole: "r1",
-			TenantID:    sysAccountID,
-		})
-		convey.So(shouldSkipImplicitOwnershipRevoke(sysSes, moAdminRoleName), convey.ShouldBeTrue)
-		convey.So(shouldSkipImplicitOwnershipRevoke(sysSes, "r1"), convey.ShouldBeFalse)
-
-		accountSes := &Session{}
-		accountSes.SetTenantInfo(&TenantInfo{
-			Tenant:      "acc1",
-			DefaultRole: "r1",
-			TenantID:    1,
-		})
-		convey.So(shouldSkipImplicitOwnershipRevoke(accountSes, accountAdminRoleName), convey.ShouldBeTrue)
-		convey.So(shouldSkipImplicitOwnershipRevoke(accountSes, "r1"), convey.ShouldBeFalse)
-
-		convey.So(shouldSkipImplicitOwnershipRevoke(nil, "r1"), convey.ShouldBeTrue)
-		convey.So(shouldSkipImplicitOwnershipRevoke(sysSes, ""), convey.ShouldBeTrue)
-	})
-}
-
-func TestGetObjectOwnerRoleNameSkipsDeletedOwnerRole(t *testing.T) {
-	ctx := context.TODO()
-
-	for _, tc := range []struct {
-		name     string
-		ownerSQL string
-	}{
-		{
-			name:     "database",
-			ownerSQL: getSqlForGetOwnerOfDatabase("db1"),
-		},
-		{
-			name:     "table",
-			ownerSQL: getSqlForGetOwnerOfTable("db1", "t1"),
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
-
-			bh.sql2result[tc.ownerSQL] = newMrsForOwner([][]interface{}{{int64(100)}})
-			bh.sql2result[getSqlForRoleNameOfRoleId(100)] = newMrsForRoleName([][]interface{}{})
-
-			roleName, err := getObjectOwnerRoleName(ctx, bh, tc.ownerSQL)
-			require.NoError(t, err)
-			require.Empty(t, roleName)
-		})
-	}
-}
-
-func TestGetObjectOwnerRoleNameReturnsExistingOwnerRole(t *testing.T) {
-	ctx := context.TODO()
-	bh := &backgroundExecTest{}
-	bh.init()
-
-	ownerSQL := getSqlForGetOwnerOfTable("db1", "t1")
-	bh.sql2result[ownerSQL] = newMrsForOwner([][]interface{}{{int64(100)}})
-	bh.sql2result[getSqlForRoleNameOfRoleId(100)] = newMrsForRoleName([][]interface{}{{"r1"}})
-
-	roleName, err := getObjectOwnerRoleName(ctx, bh, ownerSQL)
-	require.NoError(t, err)
-	require.Equal(t, "r1", roleName)
-}
-
 func newSes(priv *privilege, ctrl *gomock.Controller) *Session {
 	pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
 	pu.SV.SetDefaultValues()
@@ -13680,6 +13612,9 @@ func (bt *backgroundExecTest) GetExecResultSet() []interface{} {
 		return bt.resultSets
 	}
 	result, ok := bt.sql2result[bt.currentSql]
+	if !ok && bt.currentSql == catalog.SchemaEvolutionAdmissionSQL {
+		return []interface{}{newMrsForRestoreStringRows([]string{"rel_id"}, [][]interface{}{{uint64(1)}})}
+	}
 	// Legacy fixture databases have no persisted charset/collation row.
 	// Tests of the new metadata contract provide explicit results/errors.
 	if !ok && strings.HasPrefix(bt.currentSql, "select cast(dd.collation_id as varchar(10)), cast(dd.collation_revision as varchar(10)), cast(dd.version as varchar(20)) from mo_catalog.mo_database") {
@@ -14143,13 +14078,16 @@ func newMrsForCheckDatabase(rows [][]interface{}) *MysqlResultSet {
 func newMrsForCheckUdfArgs(rows [][]interface{}) *MysqlResultSet {
 	mrs := &MysqlResultSet{}
 
-	for _, name := range []string{"args", "function_id", "body"} {
+	for _, name := range []string{"args", "function_id", "body", "type"} {
 		col := &MysqlColumn{}
 		col.SetName(name)
 		mrs.AddColumn(col)
 	}
 
 	for _, row := range rows {
+		if len(row) == 3 {
+			row = append(row, "FUNCTION")
+		}
 		mrs.AddRow(row)
 	}
 
@@ -15024,7 +14962,7 @@ func TestRevokedActiveRoleCannotUseAuthorizationFallbacks(t *testing.T) {
 		bh := &backgroundExecTest{}
 		bh.init()
 		bh.sql2result[getSqlForCheckUserGrantForAuthorization(3, 2)] = newMrsForCheckUserGrant(nil)
-		bh.sql2result[getSqlForGetOwnerOfDatabase("owned_db")] = newMrsForOwner(
+		bh.sql2result[getSqlForGetOwnerOfDatabase(1, "owned_db")] = newMrsForOwner(
 			[][]interface{}{{int64(3)}})
 		backgroundExecStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer backgroundExecStub.Reset()
@@ -15251,7 +15189,7 @@ func TestCheckRoleWhetherTableOwner(t *testing.T) {
 		}
 		ses.SetTenantInfo(tenant)
 
-		sql := getSqlForGetOwnerOfTable("db1", "t1")
+		sql := getSqlForGetOwnerOfTable(sysAccountID, "db1", "t1")
 		mrs := newMrsForPasswordOfUser([][]interface{}{
 			{0},
 		})
@@ -15293,7 +15231,7 @@ func TestCheckRoleWhetherTableOwner(t *testing.T) {
 		}
 		ses.SetTenantInfo(tenant)
 
-		sql := getSqlForGetOwnerOfTable("db1", "t1")
+		sql := getSqlForGetOwnerOfTable(sysAccountID, "db1", "t1")
 		mrs := newMrsForPasswordOfUser([][]interface{}{
 			{0},
 		})
@@ -15341,7 +15279,7 @@ func TestCheckRoleWhetherTableOwner(t *testing.T) {
 		}
 		ses.SetTenantInfo(tenant)
 
-		sql := getSqlForGetOwnerOfTable("db1", "t1")
+		sql := getSqlForGetOwnerOfTable(sysAccountID, "db1", "t1")
 		mrs := newMrsForPasswordOfUser([][]interface{}{
 			{1},
 		})
@@ -15385,7 +15323,7 @@ func TestCheckRoleWhetherDatabaseOwner(t *testing.T) {
 		}
 		ses.SetTenantInfo(tenant)
 
-		sql := getSqlForGetOwnerOfDatabase("db1")
+		sql := getSqlForGetOwnerOfDatabase(sysAccountID, "db1")
 		mrs := newMrsForPasswordOfUser([][]interface{}{
 			{0},
 		})
@@ -15428,7 +15366,7 @@ func TestCheckRoleWhetherDatabaseOwner(t *testing.T) {
 		}
 		ses.SetTenantInfo(tenant)
 
-		sql := getSqlForGetOwnerOfDatabase("db1")
+		sql := getSqlForGetOwnerOfDatabase(sysAccountID, "db1")
 		mrs := newMrsForPasswordOfUser([][]interface{}{
 			{0},
 		})
@@ -15476,7 +15414,7 @@ func TestCheckRoleWhetherDatabaseOwner(t *testing.T) {
 		}
 		ses.SetTenantInfo(tenant)
 
-		sql := getSqlForGetOwnerOfDatabase("db1")
+		sql := getSqlForGetOwnerOfDatabase(sysAccountID, "db1")
 		mrs := newMrsForPasswordOfUser([][]interface{}{
 			{1},
 		})
@@ -19999,5 +19937,67 @@ func TestUnusedTableChangesWindowDiagnosticsAndCatalogValidation(t *testing.T) {
 			require.True(t, validatedSource)
 			require.Equal(t, bump != 0, changed)
 		}
+	}
+}
+
+func TestStoredSQLRadixDefinitionPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		body, mode   string
+		radix, power bool
+	}{
+		{"cast(X'41' as decimal(6,4))", "", true, false},
+		{"select power(cast(b'1000001' as decimal(6,4)), 1)", "", true, true},
+		{"select cast(0x0041 as decimal(6,4))", "", true, false},
+		{"select CAST(0b1000001 AS DECIMAL(6,4))", "", true, false},
+		{"select \"cast(X'41' as decimal(6,4))\"", "", false, false},
+		{"select `a`.`x` from t as a", "", false, false},
+		{"/* X'41' */ select $1", "", false, false},
+		{"select 1; select cast(X'41' as decimal(6,4))", "", true, false},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			raw := encodeSQLUdfDefinitionBody(tc.body, tc.mode)
+			sql, power, radix := function.DecodeSQLUdfBodyWithRadix(raw)
+			require.Equal(t, tc.body, sql)
+			require.Equal(t, tc.power, power)
+			require.Equal(t, tc.radix, radix)
+			if !tc.power && !tc.radix {
+				require.Equal(t, tc.body, raw)
+			}
+			sql, legacyPower, magnitude := function.DecodeUdfCatalogBodyWithRadix("sql", raw)
+			require.Equal(t, tc.body, sql)
+			require.Equal(t, !tc.power, legacyPower)
+			require.Equal(t, tc.radix, magnitude)
+			sql, legacyPower, magnitude = function.DecodeUdfCatalogBodyWithRadix("sql", tc.body)
+			require.Equal(t, tc.body, sql)
+			require.True(t, legacyPower)
+			require.False(t, magnitude)
+		})
+	}
+}
+
+func TestStoredProcedureRadixDefinitionPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		body, mode string
+		magnitude  bool
+	}{
+		{"begin prepare s from 'select cast(0x41 as decimal(6,4))'; execute s; end", "", true},
+		{"begin prepare s from @runtime_sql; execute s; end", "", true},
+		{"begin select cast(x'41' as decimal(6,4)); end", "", true},
+		{"begin select 'prepare s from @sql'; end", "", false},
+		{"/* prepare */ begin select 1; end", "", false},
+		// BEGIN followed by a comment yields a scanner error; keep the
+		// existing conservative marker instead of risking a false negative.
+		{"begin /* prepare */ select 1; end", "", true},
+		{"begin execute retained; end", "", false},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			encoded := function.EncodeSQLRadixBody(tc.body, plan2.SQLProcedureBodyReferencesRadix(tc.body, tc.mode))
+			body, magnitude := function.DecodeSQLRadixBody(encoded)
+			require.Equal(t, tc.body, body)
+			require.Equal(t, tc.magnitude, magnitude)
+			// Released catalog text remains marker-free.
+			_, historicalMagnitude := function.DecodeSQLRadixBody(tc.body)
+			require.False(t, historicalMagnitude)
+		})
 	}
 }

@@ -116,7 +116,7 @@ func (group *Group) observeMembership(offset int, ids []uint64) {
 	if len(group.ctr.aggList) != 1 || group.ctr.aggList[0].IsDistinct() {
 		return
 	}
-	counter, ok := group.ctr.aggList[0].(interface{ CommittedStarCount(uint64) int64 })
+	committed, ok := aggexec.StarCounter(group.ctr.aggList[0])
 	if !ok {
 		return
 	}
@@ -130,7 +130,7 @@ func (group *Group) observeMembership(offset int, ids []uint64) {
 	}
 	at := func(i int) (uint64, bool) {
 		if ids[i] == 0 || ids[i] == aggexec.GroupNotMatched || v.IsNull(uint64(offset+i)) ||
-			counter.CommittedStarCount(ids[i]) < group.MembershipThreshold {
+			committed(ids[i]) < group.MembershipThreshold {
 			return 0, false
 		}
 		return witnessKey(x[offset+i]), true

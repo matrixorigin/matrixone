@@ -106,6 +106,12 @@ func TestApplyRemapDb(t *testing.T) {
 		require.NotContains(t, out, "dbxxx")
 	})
 
+	t.Run("unpivot source", func(t *testing.T) {
+		out := applyRemapDbToSQL(t, "select u.v from dbxxx.t unpivot (v for k in (a)) u", remap)
+		require.Contains(t, out, "`dbyyy`.`t` unpivot (`v` for `k` in (`a`)) as `u`")
+		require.NotContains(t, out, "dbxxx")
+	})
+
 	t.Run("union", func(t *testing.T) {
 		out := applyRemapDbToSQL(t, "select id from dbxxx.a union select id from dbxxx.b", remap)
 		require.Contains(t, out, "dbyyy.a")
@@ -404,6 +410,12 @@ func TestApplyRemapDbExpressionContainers(t *testing.T) {
 			sql:      "create view src.v as with c as (select src.cte_t.a from src.cte_t) select a from c union select x.a from (select src.nested_t.a from src.nested_t) x join src.join_t j on x.a = j.a",
 			contains: []string{"dst.cte_t.a", "from dst.cte_t", "dst.nested_t.a", "from dst.nested_t", "join dst.join_t"},
 			absent:   []string{"src.cte_t.a", "from src.cte_t", "src.nested_t.a", "from src.nested_t", "join src.join_t"},
+		},
+		{
+			name:     "value of a multi-value function",
+			sql:      "create view src.v as select f(src.t.a).1, f((select max(b) from src.u)).name from src.t",
+			contains: []string{"f(dst.t.a).1", "from dst.u", "from dst.t"},
+			absent:   []string{"src.t.a", "from src.u", "from src.t"},
 		},
 		{
 			name:     "aliases and string literals are unchanged",

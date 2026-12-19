@@ -17,56 +17,89 @@ package dependent
 import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
 
-// EXISTS observes row presence, including OFFSET and LIMIT, but neither the
-// output tuple nor its ordering. Propagate this demand through the final unary
-// projection chain. Filters retain their input columns; cardinality-changing
-// operators retain their complete inputs. In particular DISTINCT with OFFSET
-// must not collapse different tuples to the same placeholder.
-//
-// Only template-local copies change: a prepared plan and other program owners
-// continue to observe their original expressions and column positions.
+// EXISTS observes whether the final relation has a row. An input's values
+// and order can still matter to operators producing that final result.
+// Only template-local copies change; prepared plans retain their original
+// expressions and column positions.
 func existenceProjectionNodes(q *plan.Query, root int32) map[int32]*plan.Node {
 	result := make(map[int32]*plan.Node)
 	type demand struct {
-		node    int32
-		columns map[int32]bool
+		node          int32
+		columns       map[int32]bool
+		observesRows  bool
+		observesOrder bool
+		original      bool
 	}
-	pending := []demand{{node: root, columns: map[int32]bool{}}}
-	seen := make(map[int32]map[int32]bool)
+	pending := []demand{{node: root}}
+	seen := make(map[int32]demand)
+	keepInputs := func(n *plan.Node) {
+		for _, child := range n.Children {
+			pending = append(pending, demand{node: child, original: true})
+		}
+		for _, step := range n.SourceStep {
+			pending = append(pending, demand{node: q.Steps[step], original: true})
+		}
+	}
 	for len(pending) > 0 {
 		d := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
 		required, visited := seen[d.node]
-		changed := !visited
+		if required.original {
+			continue
+		}
+		n := q.Nodes[d.node]
+		if d.original {
+			// An opaque consumer may share this input with a pruned path.
+			// Its complete input takes precedence over column or order pruning.
+			seen[d.node] = d
+			delete(result, d.node)
+			keepInputs(n)
+			continue
+		}
+		changed := !visited || d.observesRows && !required.observesRows ||
+			d.observesOrder && !required.observesOrder
+		required.observesRows = required.observesRows || d.observesRows
+		required.observesOrder = required.observesOrder || d.observesOrder
 		if !visited {
-			required = make(map[int32]bool)
-			seen[d.node] = required
+			required.columns = make(map[int32]bool)
 		}
 		for col := range d.columns {
-			if !required[col] {
-				required[col] = true
+			if !required.columns[col] {
+				required.columns[col] = true
 				changed = true
 			}
 		}
 		if !changed {
 			continue
 		}
-		n := q.Nodes[d.node]
+		seen[d.node] = required
 		switch n.NodeType {
 		case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_SORT, plan.Node_AGG, plan.Node_WINDOW, plan.Node_UNION_ALL:
 		default:
+			pending = append(pending, demand{node: d.node, original: true})
 			continue
+		}
+		setCount, expand := plan2.DecodeGroupingSetExpandOption(n.ExtraOptions)
+		groupCount := 0
+		if expand {
+			groupCount = len(n.GroupingFlag) / setCount
 		}
 		copy := proto.Clone(n).(*plan.Node)
 		for i, expr := range copy.ProjectList {
-			if !required[int32(i)] {
+			// Expansion consumes the grouping keys and the two synthetic
+			// columns even when its caller does not project them.
+			if expand && (i < groupCount || i >= len(copy.ProjectList)-2) {
+				continue
+			}
+			if !required.columns[int32(i)] {
 				copy.ProjectList[i] = &plan.Expr{Typ: expr.Typ, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}
 				copy.ProjectList[i].Typ.NotNullable = false
 			}
 		}
-		if n.NodeType == plan.Node_AGG && len(n.GroupBy) == 0 && len(n.FilterList) == 0 && len(required) == 0 {
+		if n.NodeType == plan.Node_AGG && len(n.GroupBy) == 0 && len(n.FilterList) == 0 && len(required.columns) == 0 {
 			// The aggregate itself supplies a row, even when its input is empty.
 			copy.NodeType = plan.Node_VALUE_SCAN
 			copy.Children, copy.AggList = nil, nil
@@ -83,13 +116,40 @@ func existenceProjectionNodes(q *plan.Query, root int32) map[int32]*plan.Node {
 			})
 		}
 		outputs := append(append([]*plan.Expr(nil), copy.FilterList...), copy.ProjectList...)
+		paginated := n.Limit != nil || n.Offset != nil
+		// A page's order matters once a consumer can distinguish its rows.
+		// This node's own filter sees the input before its LIMIT or OFFSET.
+		childDemand := demand{
+			columns:       childRequired,
+			observesRows:  required.observesRows || paginated || len(n.FilterList) != 0 || expand,
+			observesOrder: required.observesOrder || required.observesRows && paginated,
+		}
+		for _, expr := range outputs {
+			if childDemand.observesOrder {
+				break
+			}
+			childDemand.observesOrder = plan2.ContainsVolatileFunction(expr)
+			if childDemand.observesOrder {
+				break
+			}
+			_ = plan.VisitExprTree(expr, func(e *plan.Expr) error {
+				childDemand.observesOrder = childDemand.observesOrder || e.GetDependent() != nil
+				return nil
+			})
+		}
 		switch n.NodeType {
 		case plan.Node_SORT:
-			copy.OrderBy = nil
-			copy.NodeType = plan.Node_FILTER
+			if childDemand.observesOrder || n.RankOption != nil {
+				for _, key := range copy.OrderBy {
+					collect(key.Expr)
+				}
+			} else {
+				copy.OrderBy = nil
+				copy.NodeType = plan.Node_FILTER
+			}
 		case plan.Node_WINDOW:
 			width := int32(len(q.Nodes[n.Children[0]].ProjectList))
-			needsWindow := false
+			needsWindow := childDemand.observesOrder
 			for _, expr := range outputs {
 				_ = visitInputColumns(expr, func(col *plan.ColRef) error {
 					needsWindow = needsWindow || col.ColPos >= width
@@ -97,6 +157,7 @@ func existenceProjectionNodes(q *plan.Query, root int32) map[int32]*plan.Node {
 				})
 			}
 			if needsWindow {
+				pending = append(pending, demand{node: d.node, original: true})
 				continue
 			}
 			copy.NodeType = plan.Node_FILTER
@@ -105,6 +166,8 @@ func existenceProjectionNodes(q *plan.Query, root int32) map[int32]*plan.Node {
 				_ = visitInputColumns(expr, func(col *plan.ColRef) error { col.RelPos = 0; return nil })
 			}
 		case plan.Node_AGG:
+			// Aggregation observes membership and may consume rows in order.
+			childDemand.observesRows, childDemand.observesOrder = true, true
 			groupWidth := int32(len(n.GroupBy))
 			needed := make(map[int32]bool)
 			for _, expr := range outputs {
@@ -141,13 +204,21 @@ func existenceProjectionNodes(q *plan.Query, root int32) map[int32]*plan.Node {
 				collect(expr)
 			}
 			outputs = nil
+		case plan.Node_UNION_ALL:
+			childDemand.observesRows = true
 		}
 		for _, expr := range outputs {
 			collect(expr)
 		}
 		result[d.node] = copy
+		if plan2.IsSortRollupOption(n.ExtraOptions) {
+			// Preserve the rollup kernel's ordered input and its complete layout.
+			keepInputs(n)
+			continue
+		}
 		for _, child := range n.Children {
-			pending = append(pending, demand{node: child, columns: childRequired})
+			childDemand.node = child
+			pending = append(pending, childDemand)
 		}
 	}
 	return result

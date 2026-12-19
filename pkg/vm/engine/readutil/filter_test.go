@@ -1511,15 +1511,10 @@ func TestConstructBlockPKFilter(t *testing.T) {
 	}()
 
 	ops := []int{
-		function.LESS_EQUAL, function.LESS_THAN,
-		function.GREAT_EQUAL, function.GREAT_THAN,
-		function.EQUAL, function.BETWEEN, RangeBothOpen, RangeLeftOpen, RangeRightOpen,
-		function.PREFIX_EQ,
-		function.PREFIX_IN,
-		function.PREFIX_BETWEEN,
-		function.IN,
+		function.LESS_EQUAL, function.LESS_THAN, function.GREAT_EQUAL, function.GREAT_THAN,
+		function.EQUAL, function.BETWEEN, RangeBothOpen, RangeLeftOpen, RangeRightOpen, function.IN,
 	}
-
+	prefixOps := []int{function.PREFIX_EQ, function.PREFIX_IN, function.PREFIX_BETWEEN}
 	tys := []types.T{
 		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
 		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
@@ -1529,499 +1524,129 @@ func TestConstructBlockPKFilter(t *testing.T) {
 		types.T_char, types.T_json, types.T_binary,
 	}
 
-	needVec := func(op int) bool {
-		if op == function.PREFIX_IN || op == function.IN {
-			return true
-		}
-
-		return false
-	}
-
-	opOnBinary := func(op int) bool {
-		return op == function.PREFIX_IN ||
-			op == function.PREFIX_EQ ||
-			op == function.PREFIX_BETWEEN
-	}
-
 	for range 200 {
-		rnd := rand.New(rand.NewSource(time.Now().UnixNano()))
-		lb := float64(rnd.Intn(100) + 2)
-		ub := float64(rnd.Intn(100) + 2)
-
-		if lb > ub {
-			lb, ub = ub, lb
+		a, b := rand.Intn(100)+2, rand.Intn(100)+2
+		for _, ty := range tys {
+			// Prefix filters operate on the binary encoding of the same keys.
+			checkBlockPKRange(t, mp, ty, min(a, b), max(a, b), false, ops)
+			checkBlockPKRange(t, mp, ty, min(a, b), max(a, b), true, prefixOps)
 		}
+	}
+}
 
-		var (
-			llb, uub []byte
-		)
-
-		for _, op := range ops {
-			for _, ty := range tys {
-				func() {
-					vec := vector.NewVec(ty.ToType(), mp)
-					defer vec.Free(mp)
-
-					if opOnBinary(op) {
-						vec.SetType(types.T_binary.ToType())
-					}
-
-					switch ty {
-
-					case types.T_int8:
-						if needVec(op) {
-							//vec = vector.NewVec(ty.ToType(), mp)
-							for x := lb; x <= ub; x++ {
-								xx := int8(x)
-								if opOnBinary(op) {
-									vector.AppendBytes(vec, types.EncodeInt8(&xx), false, mp)
-								} else {
-									vector.AppendFixed(vec, xx, false, mp)
-								}
-							}
-						}
-						llb = types.EncodeValue(int8(lb), ty)
-						uub = types.EncodeValue(int8(ub), ty)
-					case types.T_int16:
-						if needVec(op) {
-							//vec = vector.NewVec(ty.ToType(), mp)
-							for x := lb; x <= ub; x++ {
-								xx := int16(x)
-								if opOnBinary(op) {
-									vector.AppendBytes(vec, types.EncodeInt16(&xx), false, mp)
-								} else {
-									vector.AppendFixed(vec, xx, false, mp)
-								}
-							}
-						}
-						llb = types.EncodeValue(int16(lb), ty)
-						uub = types.EncodeValue(int16(ub), ty)
-					case types.T_int32:
-						if needVec(op) {
-							//vec = vector.NewVec(ty.ToType(), mp)
-							for x := lb; x <= ub; x++ {
-								xx := int32(x)
-								if opOnBinary(op) {
-									vector.AppendBytes(vec, types.EncodeInt32(&xx), false, mp)
-								} else {
-									vector.AppendFixed(vec, xx, false, mp)
-								}
-							}
-						}
-						llb = types.EncodeValue(int32(lb), ty)
-						uub = types.EncodeValue(int32(ub), ty)
-					case types.T_int64:
-						if needVec(op) {
-							//vec = vector.NewVec(ty.ToType(), mp)
-							for x := lb; x <= ub; x++ {
-								xx := int64(x)
-								if opOnBinary(op) {
-									vector.AppendBytes(vec, types.EncodeInt64(&xx), false, mp)
-								} else {
-									vector.AppendFixed(vec, xx, false, mp)
-								}
-							}
-						}
-						llb = types.EncodeValue(int64(lb), ty)
-						uub = types.EncodeValue(int64(ub), ty)
-					case types.T_uint8:
-						if needVec(op) {
-							//vec = vector.NewVec(ty.ToType(), mp)
-							for x := lb; x <= ub; x++ {
-								xx := uint8(x)
-								if opOnBinary(op) {
-									vector.AppendBytes(vec, types.EncodeUint8(&xx), false, mp)
-								} else {
-									vector.AppendFixed(vec, xx, false, mp)
-								}
-							}
-						}
-						llb = types.EncodeValue(uint8(lb), ty)
-						uub = types.EncodeValue(uint8(ub), ty)
-					case types.T_uint16:
-						if needVec(op) {
-							//vec = vector.NewVec(ty.ToType(), mp)
-							for x := lb; x <= ub; x++ {
-								xx := uint16(x)
-								if opOnBinary(op) {
-									vector.AppendBytes(vec, types.EncodeUint16(&xx), false, mp)
-								} else {
-									vector.AppendFixed(vec, xx, false, mp)
-								}
-							}
-						}
-						llb = types.EncodeValue(uint16(lb), ty)
-						uub = types.EncodeValue(uint16(ub), ty)
-					case types.T_uint32:
-						if needVec(op) {
-							//vec = vector.NewVec(ty.ToType(), mp)
-							for x := lb; x <= ub; x++ {
-								xx := uint32(x)
-								if opOnBinary(op) {
-									vector.AppendBytes(vec, types.EncodeUint32(&xx), false, mp)
-								} else {
-									vector.AppendFixed(vec, xx, false, mp)
-								}
-							}
-						}
-						llb = types.EncodeValue(uint32(lb), ty)
-						uub = types.EncodeValue(uint32(ub), ty)
-					case types.T_uint64:
-						if needVec(op) {
-							//vec = vector.NewVec(ty.ToType(), mp)
-							for x := lb; x <= ub; x++ {
-								xx := int64(x)
-								if opOnBinary(op) {
-									vector.AppendBytes(vec, types.EncodeInt64(&xx), false, mp)
-								} else {
-									vector.AppendFixed(vec, xx, false, mp)
-								}
-							}
-						}
-						llb = types.EncodeValue(uint64(lb), ty)
-						uub = types.EncodeValue(uint64(ub), ty)
-					case types.T_float32:
-						if needVec(op) {
-							//vec = vector.NewVec(ty.ToType(), mp)
-							for x := lb; x <= ub; x++ {
-								xx := float32(x)
-								if opOnBinary(op) {
-									vector.AppendBytes(vec, types.EncodeFloat32(&xx), false, mp)
-								} else {
-									vector.AppendFixed(vec, xx, false, mp)
-								}
-							}
-						}
-						llb = types.EncodeValue(float32(lb), ty)
-						uub = types.EncodeValue(float32(ub), ty)
-					case types.T_float64:
-						if needVec(op) {
-							//vec = vector.NewVec(ty.ToType(), mp)
-							for x := lb; x <= ub; x++ {
-								xx := x
-								if opOnBinary(op) {
-									vector.AppendBytes(vec, types.EncodeFloat64(&xx), false, mp)
-								} else {
-									vector.AppendFixed(vec, xx, false, mp)
-								}
-							}
-						}
-						llb = types.EncodeValue(lb, ty)
-						uub = types.EncodeValue(ub, ty)
-					case types.T_varchar, types.T_binary, types.T_char, types.T_json:
-						if needVec(op) {
-							for x := lb; x <= ub; x++ {
-								vector.AppendBytes(vec, []byte(strconv.Itoa(int(x))), false, mp)
-							}
-							require.NoError(t, vec.InplaceSort(mp))
-						}
-
-						str1 := strconv.Itoa(int(lb))
-						str2 := strconv.Itoa(int(ub))
-						if str1 > str2 {
-							// string and integer have different sort type.
-							str1, str2 = str2, str1
-						}
-						llb = []byte(str1)
-						uub = []byte(str2)
-
-					case types.T_date:
-						if needVec(op) {
-							//vec = vector.NewVec(ty.ToType(), mp)
-							for x := lb; x <= ub; x++ {
-								xx := types.Date(x)
-								if opOnBinary(op) {
-									vector.AppendBytes(vec, types.EncodeDate(&xx), false, mp)
-								} else {
-									vector.AppendFixed(vec, xx, false, mp)
-								}
-							}
-						}
-						llb = types.EncodeValue(types.Date(lb), ty)
-						uub = types.EncodeValue(types.Date(ub), ty)
-
-					case types.T_timestamp:
-						if needVec(op) {
-							//vec = vector.NewVec(ty.ToType(), mp)
-							for x := lb; x <= ub; x++ {
-								xx := types.Timestamp(x)
-								if opOnBinary(op) {
-									vector.AppendBytes(vec, types.EncodeTimestamp(&xx), false, mp)
-								} else {
-									vector.AppendFixed(vec, xx, false, mp)
-								}
-							}
-						}
-						llb = types.EncodeValue(types.Timestamp(lb), ty)
-						uub = types.EncodeValue(types.Timestamp(ub), ty)
-
-					case types.T_decimal128:
-						if needVec(op) {
-							for x := lb; x <= ub; x++ {
-								xx := types.Decimal128{B0_63: uint64(x)}
-								if opOnBinary(op) {
-									vector.AppendBytes(vec, types.EncodeDecimal128(&xx), false, mp)
-								} else {
-									vector.AppendFixed(vec, xx, false, mp)
-								}
-							}
-						}
-						llb = types.EncodeDecimal128(&types.Decimal128{B0_63: uint64(lb), B64_127: uint64(lb)})
-						uub = types.EncodeDecimal128(&types.Decimal128{B0_63: uint64(ub), B64_127: uint64(ub)})
-
-					case types.T_decimal256:
-						if needVec(op) {
-							for x := lb; x <= ub; x++ {
-								xx := types.Decimal256{B0_63: uint64(x)}
-								if opOnBinary(op) {
-									vector.AppendBytes(vec, types.EncodeDecimal256(&xx), false, mp)
-								} else {
-									vector.AppendFixed(vec, xx, false, mp)
-								}
-							}
-						}
-						llb = types.EncodeDecimal256(&types.Decimal256{B0_63: uint64(lb), B64_127: uint64(lb)})
-						uub = types.EncodeDecimal256(&types.Decimal256{B0_63: uint64(ub), B64_127: uint64(ub)})
-
-					case types.T_uuid:
-						if needVec(op) {
-							for x := lb; x <= ub; x++ {
-								u := encodeIntToUUID(int32(x))
-								if opOnBinary(op) {
-									vector.AppendBytes(vec, types.EncodeUuid(&u), false, mp)
-								} else {
-									vector.AppendFixed[types.Uuid](vec, u, false, mp)
-								}
-							}
-							require.NoError(t, vec.InplaceSort(mp))
-						}
-
-						u := encodeIntToUUID(int32(lb))
-						llb = make([]byte, len(u))
-						copy(llb[:], u[:])
-
-						u = encodeIntToUUID(int32(ub))
-						uub = make([]byte, len(u))
-						copy(uub[:], u[:])
-					}
-
-					filterOID := ty
-					if opOnBinary(op) {
-						filterOID = types.T_binary
-					}
-					basePKFilter := BasePKFilter{
-						Valid: true,
-						Op:    op,
-						LB:    llb,
-						UB:    uub,
-						Vec:   vec,
-						Oid:   filterOID,
-					}
-
-					blkPKFilter, err := ConstructBlockPKFilter(
-						false,
-						basePKFilter,
-						nil,
-					)
-					require.NoError(t, err)
-
-					if !blkPKFilter.Valid {
-						require.True(t, blkPKFilter.Valid, basePKFilter.String())
-					}
-					require.NotNil(t, blkPKFilter.SortedSearchFunc)
-					require.NotNil(t, blkPKFilter.UnSortedSearchFunc)
-
-					inputVec := vector.NewVec(ty.ToType(), mp)
-					defer inputVec.Free(mp)
-
-					if opOnBinary(op) {
-						inputVec.SetType(types.T_binary.ToType())
-					}
-
-					switch ty {
-					case types.T_int8:
-						for x := lb - 1; x <= ub+1; x++ {
-							xx := int8(x)
-							if opOnBinary(op) {
-								vector.AppendBytes(inputVec, types.EncodeInt8(&xx), false, mp)
-							} else {
-								vector.AppendFixed(inputVec, xx, false, mp)
-							}
-						}
-
-					case types.T_int16:
-						for x := lb - 1; x <= ub+1; x++ {
-							xx := int16(x)
-							if opOnBinary(op) {
-								vector.AppendBytes(inputVec, types.EncodeInt16(&xx), false, mp)
-							} else {
-								vector.AppendFixed(inputVec, xx, false, mp)
-							}
-						}
-
-					case types.T_int32:
-						for x := lb - 1; x <= ub+1; x++ {
-							xx := int32(x)
-							if opOnBinary(op) {
-								vector.AppendBytes(inputVec, types.EncodeInt32(&xx), false, mp)
-							} else {
-								vector.AppendFixed(inputVec, xx, false, mp)
-							}
-						}
-					case types.T_int64:
-						for x := lb - 1; x <= ub+1; x++ {
-							xx := int64(x)
-							if opOnBinary(op) {
-								vector.AppendBytes(inputVec, types.EncodeInt64(&xx), false, mp)
-							} else {
-								vector.AppendFixed(inputVec, xx, false, mp)
-							}
-						}
-					case types.T_uint8:
-						for x := lb - 1; x <= ub+1; x++ {
-							xx := uint8(x)
-							if opOnBinary(op) {
-								vector.AppendBytes(inputVec, types.EncodeUint8(&xx), false, mp)
-							} else {
-								vector.AppendFixed(inputVec, xx, false, mp)
-							}
-						}
-					case types.T_uint16:
-						for x := lb - 1; x <= ub+1; x++ {
-							xx := uint16(x)
-							if opOnBinary(op) {
-								vector.AppendBytes(inputVec, types.EncodeUint16(&xx), false, mp)
-							} else {
-								vector.AppendFixed(inputVec, xx, false, mp)
-							}
-						}
-					case types.T_uint32:
-						for x := lb - 1; x <= ub+1; x++ {
-							xx := uint32(x)
-							if opOnBinary(op) {
-								vector.AppendBytes(inputVec, types.EncodeUint32(&xx), false, mp)
-							} else {
-								vector.AppendFixed(inputVec, xx, false, mp)
-							}
-						}
-					case types.T_uint64:
-						for x := lb - 1; x <= ub+1; x++ {
-							xx := uint64(x)
-							if opOnBinary(op) {
-								vector.AppendBytes(inputVec, types.EncodeUint64(&xx), false, mp)
-							} else {
-								vector.AppendFixed(inputVec, xx, false, mp)
-							}
-						}
-					case types.T_float32:
-						for x := lb - 1; x <= ub+1; x++ {
-							xx := float32(x)
-							if opOnBinary(op) {
-								vector.AppendBytes(inputVec, types.EncodeFloat32(&xx), false, mp)
-							} else {
-								vector.AppendFixed(inputVec, xx, false, mp)
-							}
-						}
-					case types.T_float64:
-						for x := lb - 1; x <= ub+1; x++ {
-							xx := float64(x)
-							if opOnBinary(op) {
-								vector.AppendBytes(inputVec, types.EncodeFloat64(&xx), false, mp)
-							} else {
-								vector.AppendFixed(inputVec, xx, false, mp)
-							}
-						}
-					case types.T_varchar, types.T_binary, types.T_char, types.T_json:
-						for x := lb - 1; x <= ub+1; x++ {
-							xx := strconv.Itoa(int(x))
-							vector.AppendBytes(inputVec, []byte(xx), false, mp)
-						}
-						require.NoError(t, inputVec.InplaceSort(mp))
-
-					case types.T_date:
-						for x := lb - 1; x <= ub+1; x++ {
-							xx := types.Date(x)
-							if opOnBinary(op) {
-								vector.AppendBytes(inputVec, types.EncodeDate(&xx), false, mp)
-							} else {
-								vector.AppendFixed(inputVec, xx, false, mp)
-							}
-						}
-
-					case types.T_timestamp:
-						for x := lb - 1; x <= ub+1; x++ {
-							xx := types.Timestamp(x)
-							if opOnBinary(op) {
-								vector.AppendBytes(inputVec, types.EncodeTimestamp(&xx), false, mp)
-							} else {
-								vector.AppendFixed(inputVec, xx, false, mp)
-							}
-						}
-
-					case types.T_decimal128:
-						for x := lb - 1; x <= ub+1; x++ {
-							xx := types.Decimal128{B0_63: uint64(x)}
-
-							if opOnBinary(op) {
-								vector.AppendBytes(inputVec, types.EncodeDecimal128(&xx), false, mp)
-							} else {
-								vector.AppendFixed(inputVec, xx, false, mp)
-							}
-						}
-
-						require.NoError(t, inputVec.InplaceSort(mp))
-
-					case types.T_decimal256:
-						for x := lb - 1; x <= ub+1; x++ {
-							xx := types.Decimal256{B0_63: uint64(x)}
-
-							if opOnBinary(op) {
-								vector.AppendBytes(inputVec, types.EncodeDecimal256(&xx), false, mp)
-							} else {
-								vector.AppendFixed(inputVec, xx, false, mp)
-							}
-						}
-
-						require.NoError(t, inputVec.InplaceSort(mp))
-
-					case types.T_uuid:
-						for x := lb - 1; x <= ub+1; x++ {
-							xx := encodeIntToUUID(int32(x))
-							if opOnBinary(op) {
-								vector.AppendBytes(inputVec, types.EncodeUuid(&xx), false, mp)
-							} else {
-								vector.AppendFixed[types.Uuid](inputVec, xx, false, mp)
-							}
-						}
-						require.NoError(t, inputVec.InplaceSort(mp))
-					}
-
-					if opOnBinary(op) && (ty == types.T_float32 || ty == types.T_float64) {
-						// can the Prefix apply on a float/double ???
-						return
-					}
-
-					describe := func() string {
-						return fmt.Sprintf("lb: %v, ub: %v\nbaseFilter: %v\ninputVec: %v",
-							lb, ub, basePKFilter.String(), vector.MoVectorToString(inputVec, 100))
-					}
-					defer func() {
-						if r := recover(); r != nil {
-							fmt.Println(describe())
-							panic(r)
-						}
-					}()
-
-					cacheVectors := []*vector.Vector{inputVec}
-					sel1 := readSearchRows(blkPKFilter.SortedSearchFunc, cacheVectors)
-					sel2 := readSearchRows(blkPKFilter.UnSortedSearchFunc, cacheVectors)
-
-					if (sel1 == nil) != (sel2 == nil) || !slices.Equal(sel1, sel2) {
-						require.Equal(t, sel1, sel2, describe())
-					}
-				}()
+func checkBlockPKRange(t *testing.T, mp *mpool.MPool, ty types.T, lo, hi int, prefix bool, ops []int) {
+	t.Helper()
+	oid := ty
+	if prefix {
+		oid = types.T_binary
+	}
+	input := vector.NewVec(oid.ToType(), mp)
+	defer input.Free(mp)
+	keys := vector.NewVec(oid.ToType(), mp)
+	defer keys.Free(mp)
+	// Include one key on either side of the IN list. All operations in
+	// this group search the same immutable input.
+	for i := lo - 1; i <= hi+1; i++ {
+		v := blockPKTestValue(ty, i)
+		if prefix {
+			v = types.EncodeValue(v, ty)
+		}
+		if err := vector.AppendAny(input, v, false, mp); err != nil {
+			t.Fatal(err)
+		}
+		if i >= lo && i <= hi {
+			if err := vector.AppendAny(keys, v, false, mp); err != nil {
+				t.Fatal(err)
 			}
 		}
+	}
+	require.Equal(t, hi-lo+3, input.Length())
+	require.Equal(t, hi-lo+1, keys.Length())
+	require.NoError(t, input.InplaceSort(mp))
+	require.NoError(t, keys.InplaceSort(mp))
+
+	lb, ub := blockPKTestValue(ty, lo), blockPKTestValue(ty, hi)
+	switch ty {
+	case types.T_decimal128:
+		lb = types.Decimal128{B0_63: uint64(lo), B64_127: uint64(lo)}
+		ub = types.Decimal128{B0_63: uint64(hi), B64_127: uint64(hi)}
+	case types.T_decimal256:
+		lb = types.Decimal256{B0_63: uint64(lo), B64_127: uint64(lo)}
+		ub = types.Decimal256{B0_63: uint64(hi), B64_127: uint64(hi)}
+	}
+	base := BasePKFilter{Valid: true, Oid: oid, LB: types.EncodeValue(lb, ty), UB: types.EncodeValue(ub, ty)}
+	// Lexical order can differ from numeric order, including for encoded floats.
+	if oid.ToType().IsVarlen() && bytes.Compare(base.LB, base.UB) > 0 {
+		base.LB, base.UB = base.UB, base.LB
+	}
+	// Each search writes a bitmap over exactly this input. Reuse the
+	// storage, never the result of a previous predicate.
+	vecs := []*vector.Vector{input}
+	var sorted, unsorted bitmap.Bitmap
+	require.NoError(t, sorted.InitWithSize(int64(input.Length()), mp))
+	defer sorted.Free()
+	require.NoError(t, unsorted.InitWithSize(int64(input.Length()), mp))
+	defer unsorted.Free()
+	for _, op := range ops {
+		filter := base
+		filter.Op = op
+		if op == function.IN || op == function.PREFIX_IN {
+			filter.Vec = keys
+		}
+		block, err := ConstructBlockPKFilter(false, filter, nil)
+		require.NoError(t, err)
+		if block.Cleanup != nil {
+			defer block.Cleanup()
+		}
+		if !block.Valid || block.SortedSearchFunc == nil || block.UnSortedSearchFunc == nil {
+			t.Fatalf("missing search function for type=%v op=%d range=[%d,%d]", ty, op, lo, hi)
+		}
+		sorted.Clear()
+		unsorted.Clear()
+		block.SortedSearchFunc(vecs, &sorted)
+		block.UnSortedSearchFunc(vecs, &unsorted)
+		if sorted.Count() != unsorted.Count() || !sorted.IsSame(&unsorted) {
+			t.Fatalf("type=%v op=%d range=[%d,%d]: sorted=%v unsorted=%v", ty, op, lo, hi, rowsOf(&sorted), rowsOf(&unsorted))
+		}
+	}
+}
+
+func blockPKTestValue(ty types.T, i int) any {
+	switch ty {
+	case types.T_int8:
+		return int8(i)
+	case types.T_int16:
+		return int16(i)
+	case types.T_int32:
+		return int32(i)
+	case types.T_int64:
+		return int64(i)
+	case types.T_uint8:
+		return uint8(i)
+	case types.T_uint16:
+		return uint16(i)
+	case types.T_uint32:
+		return uint32(i)
+	case types.T_uint64:
+		return uint64(i)
+	case types.T_float32:
+		return float32(i)
+	case types.T_float64:
+		return float64(i)
+	case types.T_date:
+		return types.Date(i)
+	case types.T_timestamp:
+		return types.Timestamp(i)
+	case types.T_decimal128:
+		return types.Decimal128{B0_63: uint64(i)}
+	case types.T_decimal256:
+		return types.Decimal256{B0_63: uint64(i)}
+	case types.T_uuid:
+		return encodeIntToUUID(int32(i))
+	case types.T_varchar, types.T_binary, types.T_char, types.T_json:
+		return []byte(strconv.Itoa(i))
+	default:
+		panic(fmt.Sprintf("unsupported test key type %v", ty))
 	}
 }
 
@@ -2029,126 +1654,30 @@ func TestConstructBlockPKFilterWithOr(t *testing.T) {
 	mp, err := mpool.NewMPool("", mpool.GB*2, mpool.NoFixed)
 	require.NoError(t, err)
 
-	buildConst := func(ty types.T, v float64) []byte {
-		switch ty {
-		case types.T_int8:
-			val := int8(v)
-			return types.EncodeInt8(&val)
-		case types.T_int16:
-			val := int16(v)
-			return types.EncodeInt16(&val)
-		case types.T_int32:
-			val := int32(v)
-			return types.EncodeInt32(&val)
-		case types.T_int64:
-			val := int64(v)
-			return types.EncodeInt64(&val)
-		case types.T_uint8:
-			val := uint8(v)
-			return types.EncodeUint8(&val)
-		case types.T_uint16:
-			val := uint16(v)
-			return types.EncodeUint16(&val)
-		case types.T_uint32:
-			val := uint32(v)
-			return types.EncodeUint32(&val)
-		case types.T_uint64:
-			val := uint64(v)
-			return types.EncodeUint64(&val)
-		case types.T_float32:
-			val := float32(v)
-			return types.EncodeFloat32(&val)
-		case types.T_float64:
-			val := float64(v)
-			return types.EncodeFloat64(&val)
-		case types.T_date:
-			val := types.Date(v)
-			return types.EncodeDate(&val)
-		case types.T_timestamp:
-			val := types.Timestamp(v)
-			return types.EncodeTimestamp(&val)
-		case types.T_decimal128:
-			return types.EncodeDecimal128(&types.Decimal128{B0_63: uint64(v), B64_127: 0})
-		case types.T_uuid:
-			u := encodeIntToUUID(int32(v))
-			b := make([]byte, len(u))
-			copy(b, u[:])
-			return b
-		default:
-			return []byte(strconv.Itoa(int(v)))
-		}
+	t.Cleanup(func() {
+		defer mpool.DeleteMPool(mp)
+		require.Zero(t, mp.CurrNB())
+	})
+	buildConst := func(ty types.T, v int) []byte {
+		return types.EncodeValue(blockPKTestValue(ty, v), ty)
 	}
-
-	appendVal := func(vec *vector.Vector, ty types.T, v int, useBinary bool) {
-		switch ty {
-		case types.T_int8:
-			vector.AppendFixed(vec, int8(v), false, mp)
-		case types.T_int16:
-			vector.AppendFixed(vec, int16(v), false, mp)
-		case types.T_int32:
-			vector.AppendFixed(vec, int32(v), false, mp)
-		case types.T_int64:
-			vector.AppendFixed(vec, int64(v), false, mp)
-		case types.T_uint8:
-			vector.AppendFixed(vec, uint8(v), false, mp)
-		case types.T_uint16:
-			vector.AppendFixed(vec, uint16(v), false, mp)
-		case types.T_uint32:
-			vector.AppendFixed(vec, uint32(v), false, mp)
-		case types.T_uint64:
-			vector.AppendFixed(vec, uint64(v), false, mp)
-		case types.T_float32:
-			vector.AppendFixed(vec, float32(v), false, mp)
-		case types.T_float64:
-			vector.AppendFixed(vec, float64(v), false, mp)
-		case types.T_date:
-			vector.AppendFixed(vec, types.Date(v), false, mp)
-		case types.T_timestamp:
-			vector.AppendFixed(vec, types.Timestamp(v), false, mp)
-		case types.T_decimal128:
-			vector.AppendFixed(vec, types.Decimal128{B0_63: uint64(v)}, false, mp)
-		case types.T_uuid:
-			vector.AppendFixed[types.Uuid](vec, encodeIntToUUID(int32(v)), false, mp)
-		default:
-			vector.AppendBytes(vec, []byte(strconv.Itoa(v)), false, mp)
-		}
-	}
-
-	buildVecs := func(ty types.T, count int, useBinary bool) (sorted, unsorted *vector.Vector) {
-		sorted = vector.NewVec(ty.ToType(), mp)
-		if useBinary {
-			sorted.SetType(types.T_binary.ToType())
-		}
-		for i := 0; i < count; i++ {
-			appendVal(sorted, ty, i, useBinary)
-		}
-		if ty.ToType().IsVarlen() || useBinary {
-			require.NoError(t, sorted.InplaceSort(mp))
-		}
-
-		unsorted = vector.NewVec(ty.ToType(), mp)
-		if useBinary {
-			unsorted.SetType(types.T_binary.ToType())
-		}
-		order := rand.New(rand.NewSource(1)).Perm(count)
-		for i := range order {
-			appendVal(unsorted, ty, order[i], useBinary)
-		}
-		return
-	}
-
-	buildInVec := func(ty types.T, vals []int, useBinary bool) *vector.Vector {
+	const count = 1024
+	order := rand.New(rand.NewSource(1)).Perm(count)
+	buildVec := func(ty types.T, values []int, sorted bool) *vector.Vector {
 		vec := vector.NewVec(ty.ToType(), mp)
-		if useBinary {
-			vec.SetType(types.T_binary.ToType())
+		t.Cleanup(func() { vec.Free(mp) })
+		for _, v := range values {
+			if err := vector.AppendAny(vec, blockPKTestValue(ty, v), false, mp); err != nil {
+				t.Fatal(err)
+			}
 		}
-		for _, v := range vals {
-			appendVal(vec, ty, v, useBinary)
+		require.Equal(t, len(values), vec.Length())
+		if sorted {
+			// Narrow integer keys wrap before the end of this fixture.
+			require.NoError(t, vec.InplaceSort(mp))
 		}
-		require.NoError(t, vec.InplaceSort(mp))
 		return vec
 	}
-
 	unionOffsets := func(inputs [][]int64) []int64 {
 		seen := make(map[int64]struct{})
 		var res []int64
@@ -2169,8 +1698,8 @@ func TestConstructBlockPKFilterWithOr(t *testing.T) {
 		t *testing.T,
 		ty types.T,
 		disjuncts []BasePKFilter,
-		sortedVec, unsortedVec *vector.Vector,
 	) {
+		sortedVec, unsortedVec := buildVec(ty, order, true), buildVec(ty, order, false)
 		var (
 			singleSorted = make([]objectio.ReadFilterSearchFuncType, 0, len(disjuncts))
 			singleUnsort = make([]objectio.ReadFilterSearchFuncType, 0, len(disjuncts))
@@ -2179,6 +1708,9 @@ func TestConstructBlockPKFilterWithOr(t *testing.T) {
 			disjuncts[i].Valid = true
 			blk, err := ConstructBlockPKFilter(false, disjuncts[i], nil)
 			require.NoError(t, err, ty.String())
+			if blk.Cleanup != nil {
+				defer blk.Cleanup()
+			}
 			require.True(t, blk.Valid, ty.String())
 			require.NotNil(t, blk.SortedSearchFunc, ty.String())
 			require.NotNil(t, blk.UnSortedSearchFunc, ty.String())
@@ -2193,6 +1725,9 @@ func TestConstructBlockPKFilterWithOr(t *testing.T) {
 		}
 		combined, err := ConstructBlockPKFilter(false, bf, nil)
 		require.NoError(t, err, ty.String())
+		if combined.Cleanup != nil {
+			defer combined.Cleanup()
+		}
 		require.True(t, combined.Valid, ty.String())
 		require.NotNil(t, combined.SortedSearchFunc, ty.String())
 		require.NotNil(t, combined.UnSortedSearchFunc, ty.String())
@@ -2223,15 +1758,7 @@ func TestConstructBlockPKFilterWithOr(t *testing.T) {
 		types.T_char, types.T_binary, types.T_json,
 	}
 
-	needFreeVecs := make([]*vector.Vector, 0, len(tys))
-	defer func() {
-		for i := range needFreeVecs {
-			needFreeVecs[i].Free(mp)
-		}
-	}()
-
 	for _, ty := range tys {
-		sortedVec, unsortedVec := buildVecs(ty, 1024, false)
 		disjuncts := []BasePKFilter{
 			{Op: function.LESS_EQUAL, LB: buildConst(ty, 5), Oid: ty},
 			{Op: function.BETWEEN, LB: buildConst(ty, 100), UB: buildConst(ty, 110), Oid: ty},
@@ -2242,40 +1769,29 @@ func TestConstructBlockPKFilterWithOr(t *testing.T) {
 			{Op: function.EQUAL, LB: buildConst(ty, 700), Oid: ty},
 			{
 				Op:  function.IN,
-				Vec: buildInVec(ty, []int{0, 16, 255, 1023}, false),
+				Vec: buildVec(ty, []int{0, 16, 255, 1023}, true),
 				Oid: ty,
 			},
 		}
-		needFreeVecs = append(needFreeVecs, disjuncts[len(disjuncts)-1].Vec)
-		checkCombined(t, ty, disjuncts, sortedVec, unsortedVec)
-		sortedVec.Free(mp)
-		unsortedVec.Free(mp)
+		checkCombined(t, ty, disjuncts)
 	}
 
 	for _, ty := range []types.T{types.T_varchar, types.T_char, types.T_binary} {
-		useBinary := false
-		sortedVec, unsortedVec := buildVecs(ty, 1024, useBinary)
 		disjuncts := []BasePKFilter{
 			{Op: function.PREFIX_EQ, LB: []byte("10"), Oid: ty},
 			{Op: function.PREFIX_BETWEEN, LB: []byte("20"), UB: []byte("30"), Oid: ty},
 			{
 				Op:  function.PREFIX_IN,
-				Vec: buildInVec(ty, []int{1, 10, 999}, useBinary),
+				Vec: buildVec(ty, []int{1, 10, 999}, true),
 				Oid: ty,
 			},
 			{
 				Op:  function.IN,
-				Vec: buildInVec(ty, []int{5, 15, 25}, useBinary),
+				Vec: buildVec(ty, []int{5, 15, 25}, true),
 				Oid: ty,
 			},
 		}
-		needFreeVecs = append(needFreeVecs,
-			disjuncts[2].Vec,
-			disjuncts[3].Vec,
-		)
-		checkCombined(t, ty, disjuncts, sortedVec, unsortedVec)
-		sortedVec.Free(mp)
-		unsortedVec.Free(mp)
+		checkCombined(t, ty, disjuncts)
 	}
 }
 
@@ -3054,7 +2570,7 @@ func TestMergeBaseFilterInKind(t *testing.T) {
 	mp, err := mpool.NewMPool("", mpool.GB, mpool.NoFixed)
 	require.NoError(t, err)
 
-	proc := testutil.NewProc(t)
+	defer mpool.DeleteMPool(mp)
 
 	tys := []types.T{
 		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
@@ -3066,311 +2582,86 @@ func TestMergeBaseFilterInKind(t *testing.T) {
 		types.T_decimal128, types.T_decimal256,
 	}
 
-	checkFunc := func(mm map[float64]struct{}, ty types.T, retV *vector.Vector, msg string) {
-		require.Equal(t, len(mm), retV.Length(), msg)
-
-		switch ty {
-		case types.T_int8:
-			cols := vector.MustFixedColWithTypeCheck[int8](retV)
-			for i := range cols {
-				_, ok := mm[float64(cols[i])]
-				require.True(t, ok, msg)
-			}
-		case types.T_int16:
-			cols := vector.MustFixedColWithTypeCheck[int16](retV)
-			for i := range cols {
-				_, ok := mm[float64(cols[i])]
-				require.True(t, ok, msg)
-			}
-		case types.T_int32:
-			cols := vector.MustFixedColWithTypeCheck[int32](retV)
-			for i := range cols {
-				_, ok := mm[float64(cols[i])]
-				require.True(t, ok, msg)
-			}
-		case types.T_int64:
-			cols := vector.MustFixedColWithTypeCheck[int64](retV)
-			for i := range cols {
-				_, ok := mm[float64(cols[i])]
-				require.True(t, ok, msg)
-			}
-		case types.T_uint8:
-			cols := vector.MustFixedColWithTypeCheck[uint8](retV)
-			for i := range cols {
-				_, ok := mm[float64(cols[i])]
-				require.True(t, ok, msg)
-			}
-		case types.T_uint16:
-			cols := vector.MustFixedColWithTypeCheck[uint16](retV)
-			for i := range cols {
-				_, ok := mm[float64(cols[i])]
-				require.True(t, ok, msg)
-			}
-		case types.T_uint32:
-			cols := vector.MustFixedColWithTypeCheck[uint32](retV)
-			for i := range cols {
-				_, ok := mm[float64(cols[i])]
-				require.True(t, ok, msg)
-			}
-		case types.T_uint64:
-			cols := vector.MustFixedColWithTypeCheck[uint64](retV)
-			for i := range cols {
-				_, ok := mm[float64(cols[i])]
-				require.True(t, ok, msg)
-			}
-		case types.T_float32:
-			cols := vector.MustFixedColWithTypeCheck[float32](retV)
-			for i := range cols {
-				_, ok := mm[float64(cols[i])]
-				require.True(t, ok, msg)
-			}
-		case types.T_float64:
-			cols := vector.MustFixedColWithTypeCheck[float64](retV)
-			for i := range cols {
-				_, ok := mm[float64(cols[i])]
-				require.True(t, ok, msg)
-			}
-
-		case types.T_varchar, types.T_json, types.T_binary:
-			cols, area := vector.MustVarlenaRawData(retV)
-			for i := range cols {
-				str := string(cols[i].GetByteSlice(area))
-				if ty == types.T_json {
-					str = types.DecodeJson(cols[i].GetByteSlice(area)).String()
-				}
-				val, err := strconv.Atoi(str)
-				require.NoError(t, err)
-				_, ok := mm[float64(val)]
-				require.True(t, ok)
-			}
-
-		case types.T_decimal128:
-			cols := vector.MustFixedColWithTypeCheck[types.Decimal128](retV)
-			for i := range cols {
-				_, ok := mm[float64(cols[i].B0_63)]
-				require.True(t, ok, msg)
-			}
-		case types.T_decimal256:
-			cols := vector.MustFixedColWithTypeCheck[types.Decimal256](retV)
-			for i := range cols {
-				_, ok := mm[float64(cols[i].B0_63)]
-				require.True(t, ok, msg)
-			}
+	// Generate duplicates independently on each side. The same multiplicities
+	// drive every encoding, and give us an oracle independent of the merge.
+	const keyCount = 120
+	type counts [keyCount]int
+	generate := func() (freq counts) {
+		n := rand.Intn(2*keyCount) + 2
+		for range n {
+			freq[rand.Intn(n/2)]++
 		}
+		return
+	}
+	var cases [50]struct{ left, right counts }
+	for i := range cases {
+		cases[i].left, cases[i].right = generate(), generate()
 	}
 
-	var lvec, rvec *vector.Vector
-
-	for s := 0; s < 50; s++ {
-		var (
-			lstrs, rstrs []string
-			lvals, rvals []float64
-			left, right  = BasePKFilter{}, BasePKFilter{}
-		)
-
-		if lvec != nil {
-			lvec.CleanOnlyData()
-		}
-
-		if rvec != nil {
-			rvec.CleanOnlyData()
-		}
-
-		lcnt := rand.Intn(240) + 2
-		rcnt := rand.Intn(240) + 2
-
-		lvals = make([]float64, 0, lcnt)
-		rvals = make([]float64, 0, rcnt)
-
-		unionMap := make(map[float64]struct{})
-		interMap := make(map[float64]struct{})
-
-		for range lcnt {
-			val := float64(rand.Intn(lcnt / 2))
-			lvals = append(lvals, val)
-			unionMap[val] = struct{}{}
-		}
-
-		for range rcnt {
-			val := float64(rand.Intn(rcnt / 2))
-			rvals = append(rvals, val)
-			if _, ok := unionMap[val]; ok {
-				interMap[val] = struct{}{}
+	for _, ty := range tys {
+		order := make([]int, keyCount)
+		values := make([]any, len(order))
+		for i := range order {
+			order[i] = i
+			if ty != types.T_json {
+				values[i] = blockPKTestValue(ty, i)
+				continue
 			}
+			v, err := types.ParseStringToByteJson(strconv.Itoa(i))
+			require.NoError(t, err)
+			values[i], err = types.EncodeJson(v)
+			require.NoError(t, err)
 		}
-
-		for r := range rcnt {
-			unionMap[rvals[r]] = struct{}{}
+		// Varlen IN lists are ordered by stored bytes, including encoded JSON.
+		if ty.ToType().IsVarlen() {
+			slices.SortFunc(order, func(a, b int) int {
+				return bytes.Compare(values[a].([]byte), values[b].([]byte))
+			})
 		}
-
-		slices.Sort(rvals)
-		slices.Sort(lvals)
-
-		for _, ty := range tys {
-			lvec = vector.NewVec(ty.ToType(), mp)
-			rvec = vector.NewVec(ty.ToType(), mp)
-			switch ty {
-			case types.T_int8:
-				for i := range rvals {
-					vector.AppendFixed(rvec, int8(rvals[i]), false, mp)
-				}
-
-				for i := range lvals {
-					vector.AppendFixed(lvec, int8(lvals[i]), false, mp)
-				}
-			case types.T_int16:
-				for i := range rvals {
-					vector.AppendFixed(rvec, int16(rvals[i]), false, mp)
-				}
-
-				for i := range lvals {
-					vector.AppendFixed(lvec, int16(lvals[i]), false, mp)
-				}
-			case types.T_int32:
-				for i := range rvals {
-					vector.AppendFixed(rvec, int32(rvals[i]), false, mp)
-				}
-
-				for i := range lvals {
-					vector.AppendFixed(lvec, int32(lvals[i]), false, mp)
-				}
-			case types.T_int64:
-				for i := range rvals {
-					vector.AppendFixed(rvec, int64(rvals[i]), false, mp)
-				}
-
-				for i := range lvals {
-					vector.AppendFixed(lvec, int64(lvals[i]), false, mp)
-				}
-			case types.T_uint8:
-				for i := range rvals {
-					vector.AppendFixed(rvec, uint8(rvals[i]), false, mp)
-				}
-
-				for i := range lvals {
-					vector.AppendFixed(lvec, uint8(lvals[i]), false, mp)
-				}
-			case types.T_uint16:
-				for i := range rvals {
-					vector.AppendFixed(rvec, uint16(rvals[i]), false, mp)
-				}
-
-				for i := range lvals {
-					vector.AppendFixed(lvec, uint16(lvals[i]), false, mp)
-				}
-			case types.T_uint32:
-				for i := range rvals {
-					vector.AppendFixed(rvec, uint32(rvals[i]), false, mp)
-				}
-				for i := range lvals {
-					vector.AppendFixed(lvec, uint32(lvals[i]), false, mp)
-				}
-			case types.T_uint64:
-				for i := range rvals {
-					vector.AppendFixed(rvec, uint64(rvals[i]), false, mp)
-				}
-				for i := range lvals {
-					vector.AppendFixed(lvec, uint64(lvals[i]), false, mp)
-				}
-			case types.T_float32:
-				for i := range rvals {
-					vector.AppendFixed(rvec, float32(rvals[i]), false, mp)
-				}
-
-				for i := range lvals {
-					vector.AppendFixed(lvec, float32(lvals[i]), false, mp)
-				}
-			case types.T_float64:
-				for i := range rvals {
-					vector.AppendFixed(rvec, float64(rvals[i]), false, mp)
-				}
-
-				for i := range lvals {
-					vector.AppendFixed(lvec, float64(lvals[i]), false, mp)
-				}
-
-			case types.T_decimal128:
-				for i := range rvals {
-					vector.AppendFixed(rvec, types.Decimal128{B0_63: uint64(rvals[i])}, false, mp)
-				}
-
-				for i := range lvals {
-					vector.AppendFixed(lvec, types.Decimal128{B0_63: uint64(lvals[i])}, false, mp)
-				}
-
-			case types.T_decimal256:
-				for i := range rvals {
-					vector.AppendFixed(rvec, types.Decimal256{B0_63: uint64(rvals[i])}, false, mp)
-				}
-
-				for i := range lvals {
-					vector.AppendFixed(lvec, types.Decimal256{B0_63: uint64(lvals[i])}, false, mp)
-				}
-
-			case types.T_varchar, types.T_json, types.T_binary:
-				rstrs = make([]string, 0, len(rvals))
-				for i := range rvals {
-					str := strconv.Itoa(int(rvals[i]))
-					if ty == types.T_json {
-						value, err := types.ParseStringToByteJson(str)
-						require.NoError(t, err)
-						encoded, err := types.EncodeJson(value)
-						require.NoError(t, err)
-						str = string(encoded)
+		build := func(vec *vector.Vector, freq *counts) {
+			for _, i := range order {
+				for range freq[i] {
+					if err := vector.AppendAny(vec, values[i], false, mp); err != nil {
+						t.Fatal(err)
 					}
-					rstrs = append(rstrs, str)
 				}
-				slices.Sort(rstrs)
-				for i := range rstrs {
-					require.NoError(t, vector.AppendBytes(rvec, []byte(rstrs[i]), false, mp))
-				}
-
-				lstrs = make([]string, 0, len(lvals))
-				for i := range lvals {
-					str := strconv.Itoa(int(lvals[i]))
-					if ty == types.T_json {
-						value, err := types.ParseStringToByteJson(str)
-						require.NoError(t, err)
-						encoded, err := types.EncodeJson(value)
-						require.NoError(t, err)
-						str = string(encoded)
+			}
+		}
+		for idx := range cases {
+			tc := &cases[idx]
+			func() {
+				left := vector.NewVec(ty.ToType(), mp)
+				defer left.Free(mp)
+				right := vector.NewVec(ty.ToType(), mp)
+				defer right.Free(mp)
+				build(left, &tc.left)
+				build(right, &tc.right)
+				for _, union := range []bool{false, true} {
+					ret, err := mergeBaseFilterInKind(
+						BasePKFilter{Oid: ty, Op: function.IN, Vec: left},
+						BasePKFilter{Oid: ty, Op: function.IN, Vec: right}, union, mp)
+					require.NoError(t, err)
+					defer ret.Cleanup()
+					require.True(t, ret.Valid && ret.Vec != nil && ret.Vec.GetSorted())
+					require.Equal(t, ty, ret.Vec.GetType().Oid)
+					require.False(t, ret.Vec.HasNull())
+					row := 0
+					for _, i := range order {
+						inLeft, inRight := tc.left[i] > 0, tc.right[i] > 0
+						if !(inLeft && inRight || union && (inLeft || inRight)) {
+							continue
+						}
+						if row >= ret.Vec.Length() || !bytes.Equal(ret.Vec.GetRawBytesAt(row), types.EncodeValue(values[i], ty)) {
+							t.Fatalf("type=%v union=%t row=%d want key %d: left=%v right=%v result=%v", ty, union, row, i, left, right, ret.Vec)
+						}
+						row++
 					}
-					lstrs = append(lstrs, str)
+					require.Equal(t, row, ret.Vec.Length(), "type=%v union=%t", ty, union)
 				}
-				slices.Sort(lstrs)
-				for i := range lstrs {
-					require.NoError(t, vector.AppendBytes(lvec, []byte(lstrs[i]), false, mp))
-				}
-			}
-
-			left.Vec = lvec
-			right.Vec = rvec
-			left.Oid = ty
-			right.Oid = ty
-
-			{
-				ret, err := mergeBaseFilterInKind(left, right, false, proc.Mp())
-				require.NoError(t, err)
-
-				extrInterMsg := fmt.Sprintf("\ntyp: %v\nlvals: %v\nrvals: %v\nlvec: %v\nrvec: %v\ninterMap: %v\nret.Vec: %v",
-					ty.String(), lvals, rvals, lvec.String(), rvec.String(),
-					interMap, ret.Vec.String())
-
-				checkFunc(interMap, ty, ret.Vec, extrInterMsg)
-			}
-
-			{
-				ret, err := mergeBaseFilterInKind(left, right, true, proc.Mp())
-				require.NoError(t, err)
-
-				extrUnionMsg := fmt.Sprintf("\ntyp: %v\nlvals: %v\nrvals: %v\nlvec: %v\nrvec: %v\nunionMap: %v\nret.Vec: %v",
-					ty.String(), lvals, rvals, lvec.String(), rvec.String(),
-					unionMap, ret.Vec.String())
-
-				checkFunc(unionMap, ty, ret.Vec, extrUnionMsg)
-			}
+			}()
 		}
 	}
+	require.Zero(t, mp.CurrNB())
 }
 
 // TestConstructBlockPKFilterWithBloomFilter tests the BloomFilter integration

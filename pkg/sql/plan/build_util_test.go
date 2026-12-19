@@ -423,7 +423,7 @@ func TestRewriteCountNotNullColToStarcount(t *testing.T) {
 			{
 				Expr: &plan.Expr_F{
 					F: &plan.Function{
-						Func: &plan.ObjectRef{ObjName: "count"},
+						Func: aggObjectRef("count"),
 						Args: []*plan.Expr{
 							{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}},
 						},
@@ -1968,8 +1968,7 @@ func TestSubstituteColRefsInExprPreservesAggregateConfig(t *testing.T) {
 			Args: []*plan.Expr{{
 				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}},
 			}},
-			AggConfig:     []byte{1, 2, 3},
-			AggConfigType: plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
+			AggConfig: testOrderedGroupConcatConfig(),
 		}},
 	}
 
@@ -1980,10 +1979,7 @@ func TestSubstituteColRefsInExprPreservesAggregateConfig(t *testing.T) {
 	)
 	require.Equal(t, int64(7), rewritten.GetF().Args[0].GetLit().GetI64Val())
 	require.Equal(t, source.GetF().AggConfig, rewritten.GetF().AggConfig)
-	require.Equal(t, source.GetF().AggConfigType, rewritten.GetF().AggConfigType)
-
-	rewritten.GetF().AggConfig[0] = 9
-	require.Equal(t, byte(1), source.GetF().AggConfig[0])
+	require.NotSame(t, source.GetF().AggConfig, rewritten.GetF().AggConfig)
 }
 
 func TestDefaultBlobTextAssignmentPolicy(t *testing.T) {
@@ -2105,7 +2101,7 @@ func TestExternalRoutineTypeRejectsUnrepresentableDecimalAttributes(t *testing.T
 			require.NoError(t, err)
 			defer stmt.Free()
 			cf := stmt.(*tree.CreateFunction)
-			for _, ref := range []tree.ResolvableTypeReference{cf.Args[0].(*tree.FunctionArgDecl).Type, cf.ReturnType.Type} {
+			for _, ref := range []tree.ResolvableTypeReference{cf.Args[0].(*tree.FunctionArgDecl).Type, cf.ReturnType.SingleType()} {
 				typ, err := GetFunctionTypeFromAst(ref)
 				if suffix == "" {
 					require.NoError(t, err)

@@ -105,9 +105,12 @@ func TestQuantileExactWeightedCheckFnVerifiesTypedAdmission(t *testing.T) {
 		types.T_int64.ToType(), types.T_uint64.ToType(),
 		types.New(types.T_decimal256, 40, 0)}).status)
 
-	// The plan arity is exactly three.
-	require.Equal(t, failedAggParametersWrong, check(nil, []types.Type{
+	// The call is three arguments, or the value and the weight once the
+	// binder took the level into the configuration.
+	require.Equal(t, succeedMatched, check(nil, []types.Type{
 		types.T_int64.ToType(), types.T_uint64.ToType()}).status)
+	require.Equal(t, failedAggParametersWrong, check(nil, []types.Type{
+		types.T_int64.ToType()}).status)
 	require.Equal(t, failedAggParametersWrong, check(nil, []types.Type{
 		types.T_int64.ToType(), types.T_uint64.ToType(), level, level}).status)
 

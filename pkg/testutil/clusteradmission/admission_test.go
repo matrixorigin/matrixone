@@ -16,9 +16,11 @@ package clusteradmission
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -207,7 +209,12 @@ func TestAdmissionSubprocessHelper(t *testing.T) {
 		return
 	}
 	manager := NewManager(os.Getenv(helperPathEnv), time.Millisecond)
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	// Only the negative probe expects the acquisition deadline to expire.
+	timeout := 5 * time.Second
+	if mode == "blocked" {
+		timeout = 100 * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	modeValue := Exclusive
 	if mode == "pooled-acquired" {
@@ -224,10 +231,7 @@ func TestAdmissionSubprocessHelper(t *testing.T) {
 		var buffer [1]byte
 		_, _ = os.Stdin.Read(buffer[:])
 		require.NoError(t, lease.Release())
-	case "acquired":
-		require.NoError(t, err)
-		require.NoError(t, lease.Release())
-	case "pooled-acquired":
+	case "acquired", "pooled-acquired":
 		require.NoError(t, err)
 		require.NoError(t, lease.Release())
 	default:
@@ -237,13 +241,39 @@ func TestAdmissionSubprocessHelper(t *testing.T) {
 
 func runAdmissionHelper(t *testing.T, path, mode string) {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], "-test.run=^TestAdmissionSubprocessHelper$")
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAdmissionSubprocessHelper$")
 	cmd.Env = append(os.Environ(),
 		helperModeEnv+"="+mode,
 		helperPathEnv+"="+path,
 	)
 	output, err := cmd.CombinedOutput()
-	require.NoError(t, err, string(output))
+	require.NoErrorf(t, err, "admission helper %s: %s", mode, output)
+}
+
+// The test binary may print a failure header before the acquisition error.
+// Keep reading until readiness, exit or the pipe deadline, retaining bounded diagnostics.
+func waitForAdmissionReady(r io.Reader) error {
+	var output bytes.Buffer
+	reader := bufio.NewReader(io.TeeReader(io.LimitReader(r, 64<<10), &output))
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return fmt.Errorf("admission helper did not signal readiness: %w\n%s", err, output.String())
+		}
+		if line == "ready\n" {
+			return nil
+		}
+	}
+}
+
+func TestAdmissionReadinessDiagnostics(t *testing.T) {
+	output := "--- FAIL: TestAdmissionSubprocessHelper\n    acquire: context deadline exceeded\n"
+	err := waitForAdmissionReady(bytes.NewBufferString(output))
+	require.ErrorIs(t, err, io.EOF)
+	require.ErrorContains(t, err, output)
+	require.Error(t, waitForAdmissionReady(bytes.NewBufferString("not ready\n")))
 }
 
 func TestProcessDeathReleasesAdmission(t *testing.T) {
@@ -258,16 +288,15 @@ func TestProcessDeathReleasesAdmission(t *testing.T) {
 	defer inputWrite.Close()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestAdmissionSubprocessHelper$")
 	cmd.Env = append(os.Environ(), helperModeEnv+"=hold", helperPathEnv+"="+path)
-	cmd.Stdin, cmd.Stdout = inputRead, readyWrite
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = inputRead, readyWrite, readyWrite
 	require.NoError(t, cmd.Start())
 	var stopped sync.Once
 	stop := func() { stopped.Do(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }) }
 	t.Cleanup(stop)
 	require.NoError(t, readyWrite.Close())
-	require.NoError(t, readyRead.SetReadDeadline(time.Now().Add(5*time.Second)))
-	message, err := bufio.NewReader(readyRead).ReadString('\n')
-	require.NoError(t, err)
-	require.Equal(t, "ready\n", message)
+	// Allow time for process startup and failure reporting around Acquire.
+	require.NoError(t, readyRead.SetReadDeadline(time.Now().Add(10*time.Second)))
+	require.NoError(t, waitForAdmissionReady(readyRead))
 	runAdmissionHelper(t, path, "blocked")
 	stop()
 	runAdmissionHelper(t, path, "acquired")
@@ -277,8 +306,18 @@ func TestAdmissionProcessPoolEnvironment(t *testing.T) {
 	for _, value := range []string{"", "0", "1", "invalid", "2"} {
 		t.Run(value, func(t *testing.T) {
 			t.Setenv(ProcessPoolSizeEnv, value)
-			m := NewManager(filepath.Join(t.TempDir(), "cluster.lock"), time.Millisecond)
-			lease, err := m.Acquire(t.Context(), AllowConcurrentProcesses)
+			path := filepath.Join(t.TempDir(), "cluster.lock")
+			m := NewManager(path, time.Millisecond)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if value != "2" {
+				// Invalid configuration must be reported even while another
+				// cluster owns the namespace, rather than waiting for capacity.
+				owner, err := NewManager(path, time.Millisecond).Acquire(ctx, Exclusive)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, owner.Release()) })
+			}
+			lease, err := m.Acquire(ctx, AllowConcurrentProcesses)
 			if value != "2" {
 				require.ErrorContains(t, err, ProcessPoolSizeEnv)
 				require.Nil(t, lease)
@@ -313,4 +352,91 @@ func TestAdmissionProcessPoolBlockedByExclusive(t *testing.T) {
 	next, err := contender.Acquire(t.Context(), AllowConcurrentProcesses)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, next.Release()) })
+}
+
+// admissionWaitContext exposes the first retry wait, after an unsuccessful
+// lock attempt. It lets tests order contenders without scheduling sleeps.
+type admissionWaitContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *admissionWaitContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
+func TestWaitingExclusiveAdmissionStopsNewPoolMembers(t *testing.T) {
+	t.Setenv(ProcessPoolSizeEnv, "2")
+	for _, cancelExclusive := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel=%v", cancelExclusive), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			path := filepath.Join(t.TempDir(), "cluster.lock")
+			first, err := NewManager(path, time.Millisecond).Acquire(ctx, AllowConcurrentProcesses)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, first.Release()) })
+
+			type acquisition struct {
+				waiting chan struct{}
+				done    chan struct{}
+				cancel  context.CancelFunc
+				lease   *Lease
+				err     error
+			}
+			start := func(mode Mode) *acquisition {
+				child, stop := context.WithCancel(ctx)
+				a := &acquisition{waiting: make(chan struct{}), done: make(chan struct{}), cancel: stop}
+				observed := &admissionWaitContext{Context: child, waiting: a.waiting}
+				go func() {
+					a.lease, a.err = NewManager(path, time.Millisecond).Acquire(observed, mode)
+					close(a.done)
+				}()
+				t.Cleanup(func() {
+					stop()
+					<-a.done
+					if a.lease != nil {
+						require.NoError(t, a.lease.Release())
+					}
+				})
+				return a
+			}
+			waitForRetry := func(a *acquisition) {
+				select {
+				case <-a.waiting:
+				case <-a.done:
+					t.Fatalf("contender bypassed admission wait: %v", a.err)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			finish := func(a *acquisition) {
+				select {
+				case <-a.done:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+
+			exclusive := start(Exclusive)
+			waitForRetry(exclusive) // The existing pool member still holds the gate.
+			late := start(AllowConcurrentProcesses)
+			waitForRetry(late) // Slot 1 is free, but the exclusive waiter owns admission.
+			if cancelExclusive {
+				exclusive.cancel()
+				finish(exclusive)
+				require.ErrorIs(t, exclusive.err, context.Canceled)
+				require.Nil(t, exclusive.lease)
+			} else {
+				require.NoError(t, first.Release())
+				finish(exclusive)
+				require.NoError(t, exclusive.err)
+				require.NoError(t, exclusive.lease.Release())
+			}
+			finish(late)
+			require.NoError(t, late.err)
+			require.NotNil(t, late.lease)
+		})
+	}
 }

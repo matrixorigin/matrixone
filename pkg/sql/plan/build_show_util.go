@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/csv"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -31,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	sqldatastream "github.com/matrixorigin/matrixone/pkg/sql/datastream"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/foreignext"
 	sqliceberg "github.com/matrixorigin/matrixone/pkg/sql/iceberg"
 	sqlkafka "github.com/matrixorigin/matrixone/pkg/sql/kafka"
@@ -145,6 +147,16 @@ func ConstructCreateTableSQLForReleasedV1DumpHash(tableDef *plan.TableDef) (stri
 	return constructCreateTableSQLForDumpHash(tableDef, true)
 }
 
+// ConstructCreateTableSQLForReleasedDumpShow reconstructs the historical
+// SHOW declaration used to verify a released archive's composite key schema.
+func ConstructCreateTableSQLForReleasedDumpShow(tableDef *plan.TableDef) (string, error) {
+	var replay string
+	display, _, err := constructCreateTableSQL(
+		nil, tableDef, nil, false, nil, true, nil, false, "", &replay, nil, nil,
+	)
+	return display, err
+}
+
 func constructCreateTableSQLForDumpHash(tableDef *plan.TableDef, releasedV1Fingerprint bool) (string, error) {
 	sql, _, err := constructCreateTableSQLWithCommentFormat(
 		nil, tableDef, nil, false, nil, true, nil, true, true, false, releasedV1Fingerprint, "", nil, nil, nil,
@@ -222,6 +234,19 @@ func constructCreateTableSQLWithCommentFormat(
 		dbTblName = sqlquote.QualifiedIdent(schemaName, tblName)
 	}
 
+	if tableDef.FeatureFlag&features.HiveExternal != 0 {
+		p := getExternParamFromTableDef(tableDef)
+		ref := p.HiveTable
+		if ref == nil {
+			return "", nil, moerr.NewInternalErrorNoCtx("missing Hive table mapping")
+		}
+		createStr = fmt.Sprintf("CREATE EXTERNAL TABLE %s FROM HIVE CATALOG %s DATABASE %s TABLE %s", dbTblName, sqlquote.Ident(ref.Catalog), sqlquote.Ident(ref.Database), sqlquote.Ident(ref.Table))
+		var stmt tree.Statement
+		if ctx != nil {
+			stmt, err = getRewriteSQLStmtWithSQLMode(ctx, createStr, sqlMode)
+		}
+		return createStr, stmt, err
+	}
 	if tableDef.TableType == catalog.SystemExternalRel {
 		createStr = fmt.Sprintf("CREATE EXTERNAL TABLE %s (", dbTblName)
 	} else if tableDef.TableType == catalog.SystemClusterRel {
@@ -319,6 +344,8 @@ func constructCreateTableSQLWithCommentFormat(
 		} else if col.Typ.AutoIncr {
 			buf.WriteString(" NOT NULL AUTO_INCREMENT")
 		} else {
+			// Archive and ALTER COPY replay verify the stored origins directly.
+			renderPublicDefault := !legacyDumpDefaults && replayOut == nil
 			if !col.Default.NullAbility {
 				buf.WriteString(" NOT NULL")
 			}
@@ -335,6 +362,12 @@ func constructCreateTableSQLWithCommentFormat(
 				}
 			} else if len(col.Default.OriginString) > 0 {
 				defaultSQL := strings.TrimSpace(col.Default.OriginString)
+				if renderPublicDefault {
+					defaultSQL, err = formatTemporalDefaultForReplay(defaultSQL, col.Default.Expr, col.Typ)
+					if err != nil {
+						return "", nil, err
+					}
+				}
 				if legacyDumpDefaults {
 					defaultSQL = formatTableDumpHashDefault(col.Default.OriginString, col.Default.Expr)
 				} else if noBackslashEscapes && strings.Contains(defaultSQL, "\\") {
@@ -347,7 +380,15 @@ func constructCreateTableSQLWithCommentFormat(
 			}
 
 			if col.OnUpdate != nil && col.OnUpdate.Expr != nil {
-				buf.WriteString(" ON UPDATE " + col.OnUpdate.OriginString)
+				onUpdateSQL := col.OnUpdate.OriginString
+				if renderPublicDefault {
+					if fn := legacyNoArgCurrentTimestamp(temporalDefaultSource(col.OnUpdate.Expr)); fn != nil {
+						onUpdateSQL = strings.ToUpper(fn.Func.ObjName) + "(6)"
+					} else if col.Typ.Id == int32(types.T_timestamp) && col.Typ.Scale > 0 {
+						onUpdateSQL = formatImplicitTimestampPrecision(onUpdateSQL, col.OnUpdate.Expr, col.Typ.Scale)
+					}
+				}
+				buf.WriteString(" ON UPDATE " + onUpdateSQL)
 			}
 		}
 
@@ -522,6 +563,13 @@ func constructCreateTableSQLWithCommentFormat(
 				if err != nil {
 					return "", nil, err
 				}
+				order := ""
+				if value, err := json.Get([]byte(indexdef.IndexAlgoParams), catalog.IndexAlgoParamKeyPartOrder); err == nil {
+					order, err = value.StrictString()
+					if err != nil {
+						return "", nil, err
+					}
+				}
 				indexStr += "("
 				rewriteIndexStr += "("
 				i := 0
@@ -541,16 +589,19 @@ func constructCreateTableSQLWithCommentFormat(
 						expressionPart := "(" + col.GeneratedCol.OriginString + ")"
 						indexStr += expressionPart
 						rewriteIndexStr += expressionPart
-						i++
-						continue
+					} else {
+						originPart := colNameToOriginName[part]
+						indexStr += sqlquote.Ident(originPart)
+						rewriteIndexStr += sqlquote.Ident(originPart)
+						if length, ok := prefixLengths[part]; ok {
+							prefixLength := fmt.Sprintf("(%d)", length)
+							indexStr += prefixLength
+							rewriteIndexStr += prefixLength
+						}
 					}
-					originPart := colNameToOriginName[part]
-					indexStr += sqlquote.Ident(originPart)
-					rewriteIndexStr += sqlquote.Ident(originPart)
-					if length, ok := prefixLengths[part]; ok {
-						prefixLength := fmt.Sprintf("(%d)", length)
-						indexStr += prefixLength
-						rewriteIndexStr += prefixLength
+					if i < len(order) && order[i] == 'D' {
+						indexStr += " DESC"
+						rewriteIndexStr += " DESC"
 					}
 					i++
 				}
@@ -2106,6 +2157,139 @@ func formatTableDumpHashDefault(origin string, expr *plan.Expr) string {
 		return origin
 	}
 	return formatStr(origin)
+}
+
+func temporalDefaultSource(expr *plan.Expr) *plan.Expr {
+	fn := expr.GetF()
+	switch fn.GetFunc().GetObjName() {
+	case "cast", "cast_strict":
+		if len(fn.Args) == 2 && !fn.SyntaxExplicitCast {
+			return fn.Args[0]
+		}
+	}
+	return expr
+}
+
+// The legacy implicit TIMESTAMP builder stores CURRENT_TIMESTAMP() as the
+// origin of both clauses, but binds the column scale as an argument. Recover
+// that precision for executable CREATE SQL without changing catalog origins.
+func formatImplicitTimestampPrecision(origin string, expr *plan.Expr, scale int32) string {
+	if origin != "CURRENT_TIMESTAMP()" {
+		return origin
+	}
+	fn := temporalDefaultSource(expr).GetF()
+	if fn.GetFunc().GetObjName() == "current_timestamp" && len(fn.Args) == 1 {
+		if boundScale, ok := temporalFunctionFSPFromPlanExpr(fn.Args[0]); ok && boundScale == scale {
+			return fmt.Sprintf("CURRENT_TIMESTAMP(%d)", boundScale)
+		}
+	}
+	return origin
+}
+
+func formatTemporalDefaultForReplay(origin string, expr *plan.Expr, typ plan.Type) (string, error) {
+	if strings.HasPrefix(origin, "(") || !acceptsCurrentTimestampDefault(typ) {
+		return formatLegacyClockDefault(origin, expr)
+	}
+	if fn := legacyNoArgCurrentTimestamp(temporalDefaultSource(expr)); fn != nil {
+		sql := strings.ToUpper(fn.Func.ObjName) + "(6)"
+		if typ.Scale != 6 {
+			return "(" + sql + ")", nil
+		}
+		return sql, nil
+	}
+	if typ.Id == int32(types.T_timestamp) && typ.Scale > 0 {
+		origin = formatImplicitTimestampPrecision(origin, expr, typ.Scale)
+	}
+	// Use the existing expression DEFAULT syntax so the function keeps its
+	// stored precision and the normal assignment cast still owns rounding.
+	if scale, ok := currentTimestampDefaultFSP(temporalDefaultSource(expr).GetF()); ok && scale != typ.Scale {
+		return "(" + origin + ")", nil
+	}
+	return formatLegacyClockDefault(origin, expr)
+}
+
+// Rewrite only authored no-argument clock calls whose bound nodes prove the
+// legacy precision. Keep explicit precision and the surrounding AST intact.
+func formatLegacyClockDefault(origin string, expr *plan.Expr) (string, error) {
+	var legacy, current int
+	_ = plan.VisitExprTree(expr, func(node *plan.Expr) error {
+		fn := node.GetF()
+		if _, ok := currentTimestampDefaultFSP(fn); ok && len(fn.Args) == 0 {
+			if legacyNoArgCurrentTimestamp(node) != nil {
+				legacy++
+			} else {
+				current++
+			}
+		}
+		return nil
+	})
+	if legacy == 0 {
+		return origin, nil
+	}
+	ctx := context.Background()
+	stmt, ast, _, err := parseTableDumpExpression(ctx, origin, "")
+	if err != nil {
+		return "", err
+	}
+	defer stmt.Free()
+	rewrite := &legacyClockReplayVisitor{}
+	if _, ok := ast.Accept(rewrite); !ok || current != 0 || rewrite.calls == 0 {
+		return "", moerr.NewInvalidInput(ctx, "cannot verify nested legacy timestamp default for replay")
+	}
+	sql := tree.StringWithOpts(ast, dialect.MYSQL, tree.WithSingleQuoteString())
+	if rewrite.calls != legacy {
+		// NULLIF, IFNULL, simple CASE and BETWEEN can bind the same AST
+		// operand more than once. Verify the rewritten AST at bound cardinality.
+		binder := NewDefaultBinder(ctx, nil, nil, expr.Typ, nil)
+		bound, err := binder.bindPersistedExpr(ast, 0, false)
+		if err != nil {
+			return "", err
+		}
+		if !slices.Equal(replayClockBindings(expr, true), replayClockBindings(bound, false)) {
+			return "", moerr.NewInvalidInput(ctx, "cannot verify nested legacy timestamp default for replay")
+		}
+	}
+	return sql, nil
+}
+
+type replayClockBinding struct {
+	name  string
+	scale int32
+}
+
+func replayClockBindings(expr *plan.Expr, restoreLegacy bool) (clocks []replayClockBinding) {
+	_ = plan.VisitExprTree(expr, func(node *plan.Expr) error {
+		fn := node.GetF()
+		if scale, ok := currentTimestampDefaultFSP(fn); ok {
+			if restoreLegacy && legacyNoArgCurrentTimestamp(node) != nil {
+				scale = 6
+			} else if len(fn.Args) == 0 {
+				scale = -1 // Distinguish an unrewritten call from explicit FSP 0.
+			}
+			clocks = append(clocks, replayClockBinding{fn.Func.ObjName, scale})
+		}
+		return nil
+	})
+	return clocks
+}
+
+type legacyClockReplayVisitor struct {
+	calls int
+}
+
+func (v *legacyClockReplayVisitor) Enter(expr tree.Expr) (tree.Expr, bool) {
+	if fn, ok := expr.(*tree.FuncExpr); ok && len(fn.Exprs) == 0 {
+		switch numericAstFunctionName(fn) {
+		case "current_timestamp", "now", "localtime", "localtimestamp":
+			v.calls++
+			fn.Exprs = tree.Exprs{tree.NewNumVal(int64(6), "6", false, tree.P_int64)}
+		}
+	}
+	return expr, false
+}
+
+func (*legacyClockReplayVisitor) Exit(expr tree.Expr) (tree.Expr, bool) {
+	return expr, true
 }
 
 // Catalog origins use ordinary backslash escaping regardless of the reader's

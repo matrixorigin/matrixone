@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -101,6 +102,50 @@ func TestEmbeddedSiriusAdmissionNeverSilentlyFallsBack(t *testing.T) {
 	offloaded, err := c.tryCompileSiriusRead(context.Background(), nil)
 	require.False(t, offloaded)
 	require.NoError(t, err)
+}
+
+// Under PAD_CHAR_TO_FULL_LENGTH the scan and the output pad CHAR values,
+// which Sirius would compare and return unpadded: the statement stays on the
+// CPU before any Sirius work starts.
+func TestSiriusDeclinesPadCharToFullLength(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	runtime := moruntime.ServiceRuntime(proc.GetService())
+	previous, existed := runtime.GetGlobalVariables(SiriusRuntimeKey)
+	configured := &SiriusRuntime{Engine: &siriusAdmissionBackend{accepting: true}, CleanupTimeout: time.Second}
+	runtime.SetGlobalVariables(SiriusRuntimeKey, configured)
+	t.Cleanup(func() {
+		if existed {
+			runtime.SetGlobalVariables(SiriusRuntimeKey, previous)
+		} else {
+			runtime.CompareAndDeleteGlobalVariables(SiriusRuntimeKey, configured)
+		}
+	})
+	mode, resolveErr := "", error(nil)
+	proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
+		if name == "sql_mode" {
+			return mode, resolveErr
+		}
+		return nil, nil
+	})
+	c := &Compile{proc: proc, stmt: &tree.Select{}}
+	ctx := WithSiriusOffload(context.Background())
+	query := &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{}}}
+
+	// Control: without the mode the statement reaches the export, which
+	// rejects the empty query.
+	offloaded, err := c.tryCompileSiriusRead(ctx, query)
+	require.False(t, offloaded)
+	require.Error(t, err)
+
+	mode = "STRICT_TRANS_TABLES,PAD_CHAR_TO_FULL_LENGTH"
+	offloaded, err = c.tryCompileSiriusRead(ctx, query)
+	require.False(t, offloaded)
+	require.NoError(t, err)
+
+	resolveErr = moerr.NewInternalErrorNoCtx("sql_mode unavailable")
+	offloaded, err = c.tryCompileSiriusRead(ctx, query)
+	require.False(t, offloaded)
+	require.ErrorContains(t, err, "sql_mode unavailable")
 }
 
 func TestSQLSelectLimitIsMaterializedBeforeSiriusExport(t *testing.T) {

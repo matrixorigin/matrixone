@@ -40,9 +40,18 @@ func newTestAggregateAllocation(
 	t testing.TB,
 ) (*mpool.AllocationAccountRegistry, *mpool.AllocationAccount, *AllocationAccount) {
 	t.Helper()
-	registry, err := mpool.NewAllocationAccountRegistry(1, 512)
+	return newSizedTestAggregateAllocation(t, 512, 128<<20)
+}
+
+// newSizedTestAggregateAllocation is newTestAggregateAllocation with room for
+// slots live allocations of capBytes in all.
+func newSizedTestAggregateAllocation(
+	t testing.TB, slots uint64, capBytes uint64,
+) (*mpool.AllocationAccountRegistry, *mpool.AllocationAccount, *AllocationAccount) {
+	t.Helper()
+	registry, err := mpool.NewAllocationAccountRegistry(1, slots)
 	require.NoError(t, err)
-	account, err := registry.Open(128 << 20)
+	account, err := registry.Open(capBytes)
 	require.NoError(t, err)
 	allocation, err := NewAllocationAccount(account, mpool.AllocationOwnerGroup, AllocationAccountSites{
 		VectorData:    1,
@@ -139,7 +148,7 @@ func TestAllocationAccountSupportedAggregateFamilies(t *testing.T) {
 			require.NoError(t, err)
 			if tc.id == AggIdOfApproxPercentile ||
 				tc.id == AggIdOfPercentileCont || tc.id == AggIdOfPercentileDisc {
-				require.NoError(t, exec.SetExtraInformation([]byte("0.5"), 0))
+				require.NoError(t, exec.Configure([]byte("0.5")))
 			}
 
 			require.NoError(t, exec.GroupGrow(1))
@@ -258,7 +267,7 @@ func TestAccountedDistinctGroupConcatDeduplicatesAndMerges(t *testing.T) {
 			emptyNull: true,
 		}, "|")
 		require.NoError(t,
-			exec.(AllocationAccountOwner).SetAllocationAccount(allocation))
+			exec.SetAllocationAccount(allocation))
 		require.NoError(t, exec.GroupGrow(1))
 		return exec
 	}
@@ -309,20 +318,20 @@ func TestAccountedGroupConcatUnmarshalPreservesOrderAcrossArenaGrowth(t *testing
 
 	mp := mpool.MustNewZero()
 	registry, account, allocation := newTestAggregateAllocation(t)
-	makeExec := func() *groupConcatExec {
+	makeExec := func() *groupAggExec {
 		exec := newGroupConcatExec(mp, multiAggInfo{
 			aggID:     AggIdOfGroupConcat,
 			argTypes:  []types.Type{types.T_varchar.ToType()},
 			retType:   types.T_text.ToType(),
 			emptyNull: true,
-		}, "|").(*groupConcatExec)
+		}, "|")
 		require.NoError(t, exec.SetAllocationAccount(allocation))
 		return exec
 	}
 
 	source, target := makeExec(), makeExec()
 	defer func() {
-		for _, exec := range []*groupConcatExec{source, target} {
+		for _, exec := range []*groupAggExec{source, target} {
 			exec.Free()
 			require.NoError(t, exec.ClearAllocationAccount(allocation))
 		}
@@ -390,7 +399,7 @@ func TestAccountedOrderedGroupConcatSortsDeduplicatesAndMerges(t *testing.T) {
 		t.Run(fmt.Sprintf("distinct=%t", distinct), func(t *testing.T) {
 			mp := mpool.MustNewZero()
 			registry, account, allocation := newTestAggregateAllocation(t)
-			makeExec := func() *groupConcatExec {
+			makeExec := func() *groupAggExec {
 				info := multiAggInfo{
 					aggID:     AggIdOfGroupConcat,
 					distinct:  distinct,
@@ -398,9 +407,8 @@ func TestAccountedOrderedGroupConcatSortsDeduplicatesAndMerges(t *testing.T) {
 					retType:   types.T_text.ToType(),
 					emptyNull: true,
 				}
-				exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
-				require.NoError(t, exec.SetExtraInformation(
-					testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, "|"), 0))
+				exec := newGroupConcatExec(mp, info, ",")
+				require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, "|")))
 				require.NoError(t, exec.SetAllocationAccount(allocation))
 				require.NoError(t, exec.GroupGrow(1))
 				return exec
@@ -438,7 +446,7 @@ func TestAccountedOrderedGroupConcatSortsDeduplicatesAndMerges(t *testing.T) {
 			leftOrder.Free(mp)
 			rightValues.Free(mp)
 			rightOrder.Free(mp)
-			for _, exec := range []*groupConcatExec{left, right} {
+			for _, exec := range []*groupAggExec{left, right} {
 				exec.Free()
 				require.NoError(t, exec.ClearAllocationAccount(allocation))
 			}
@@ -458,9 +466,8 @@ func TestAccountedOrderedGroupConcatPreflightsNullOrderStorage(t *testing.T) {
 		},
 		retType:   types.T_text.ToType(),
 		emptyNull: true,
-	}, ",").(*groupConcatExec)
-	require.NoError(t, exec.SetExtraInformation(
-		testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, "|"), 0))
+	}, ",")
+	require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, "|")))
 	require.NoError(t, exec.SetAllocationAccount(allocation))
 	require.NoError(t, exec.GroupGrow(1))
 
@@ -519,9 +526,8 @@ func TestAccountedOrderedGroupConcatFinalizationExactCap(t *testing.T) {
 			},
 			retType:   types.T_text.ToType(),
 			emptyNull: true,
-		}, ",").(*groupConcatExec)
-		require.NoError(t, exec.SetExtraInformation(
-			testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, "|"), 0))
+		}, ",")
+		require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, "|")))
 		require.NoError(t, exec.SetAllocationAccount(allocation))
 
 		valueVector := buildVarlenVec(
@@ -720,7 +726,7 @@ func TestAccountedOpaqueSpillStateReplacementReleasesPreviousState(t *testing.T)
 					mp, tc.id, false, allocation, nil, tc.param)
 				require.NoError(t, err)
 				if tc.extra != nil {
-					require.NoError(t, exec.SetExtraInformation(tc.extra, 0))
+					require.NoError(t, exec.Configure(tc.extra))
 				}
 				require.NoError(t, exec.GroupGrow(rows))
 				if populated {
@@ -762,7 +768,7 @@ func TestAccountedOpaqueSpillStateReplacementReleasesPreviousState(t *testing.T)
 				mp, tc.id, false, allocation, nil, tc.param)
 			require.NoError(t, err)
 			if tc.extra != nil {
-				require.NoError(t, target.SetExtraInformation(tc.extra, 0))
+				require.NoError(t, target.Configure(tc.extra))
 			}
 			codec := target.(SpillStateCodec)
 			require.NoError(t, codec.UnmarshalSpillFromReader(
@@ -784,7 +790,7 @@ func TestAccountedOpaqueSpillStateReplacementReleasesPreviousState(t *testing.T)
 
 			// A smaller populated record must release the tail state as well as
 			// replace the first row. This covers the multiple-to-fewer transition
-			// that otherwise leaves an unreachable opaque object in ag.mobs.
+			// that otherwise leaves an unreachable opaque object in ag.objects.
 			require.NoError(t, codec.UnmarshalSpillFromReader(
 				bytes.NewReader(smaller), mp))
 			oneUsed := account.Snapshot().Used
@@ -894,7 +900,7 @@ func TestAccountedApproxPercentilePreflightAndSpillRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	owner := exec.(AllocationAccountOwner)
 	require.NoError(t, owner.SetAllocationAccount(allocation))
-	require.NoError(t, exec.SetExtraInformation([]byte("0.5"), 0))
+	require.NoError(t, exec.Configure([]byte("0.5")))
 	require.NoError(t, exec.PreAllocateGroups(1))
 	require.NoError(t, exec.(BatchCapacityPreflight).PreflightBatchFill(
 		0, groups, []*vector.Vector{input}))
@@ -912,7 +918,7 @@ func TestAccountedApproxPercentilePreflightAndSpillRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	restoredOwner := restored.(AllocationAccountOwner)
 	require.NoError(t, restoredOwner.SetAllocationAccount(allocation))
-	require.NoError(t, restored.SetExtraInformation([]byte("0.5"), 0))
+	require.NoError(t, restored.Configure([]byte("0.5")))
 	require.NoError(t, restored.(SpillStateCodec).UnmarshalSpillFromReader(
 		bytes.NewReader(encoded.Bytes()), mp))
 	resident, err := exec.Flush()
@@ -944,13 +950,13 @@ func TestAggregatePreflightRejectsConcreteMergeMismatch(t *testing.T) {
 		require.NoError(t, target.PreAllocateGroups(1))
 		before := account.Snapshot().Used
 		for _, source := range []AggFuncExec{
-			makeHllAdd(mp, AggIdOfHllAdd, types.T_int64.ToType()),
-			makeHllMerge(mp, AggIdOfHllMerge, types.T_varbinary.ToType()),
+			testHLLExec(t, mp, AggIdOfHllAdd, types.T_int64.ToType()),
+			testHLLExec(t, mp, AggIdOfHllMerge, types.T_varbinary.ToType()),
 		} {
-			require.ErrorIs(t,
+			require.ErrorContains(t,
 				target.(BatchCapacityPreflight).PreflightBatchMerge(
 					source, 0, []uint64{1}),
-				mpool.ErrAllocationAccountInvalid)
+				"cannot merge incompatible aggregate states")
 			require.Equal(t, before, account.Snapshot().Used)
 			source.Free()
 		}
@@ -977,10 +983,10 @@ func TestAggregatePreflightRejectsConcreteMergeMismatch(t *testing.T) {
 		require.NoError(t, target.PreAllocateGroups(1))
 		require.NoError(t, source.PreAllocateGroups(1))
 		before := account.Snapshot().Used
-		require.ErrorIs(t,
+		require.ErrorContains(t,
 			target.(BatchCapacityPreflight).PreflightBatchMerge(
 				source, 0, []uint64{1}),
-			mpool.ErrAllocationAccountMismatch)
+			"cannot merge incompatible aggregate states")
 		require.Equal(t, before, account.Snapshot().Used)
 		target.Free()
 		source.Free()
@@ -1047,7 +1053,7 @@ func TestAccountedApproxPercentileDuplicateTargetMergePreflight(t *testing.T) {
 		require.NoError(t, owner.SetAllocationAccount(allocation))
 	}
 	for _, exec := range []AggFuncExec{target, source} {
-		require.NoError(t, exec.SetExtraInformation([]byte("0.5"), 0))
+		require.NoError(t, exec.Configure([]byte("0.5")))
 	}
 	require.NoError(t, target.PreAllocateGroups(1))
 	require.NoError(t, source.PreAllocateGroups(2))
@@ -1190,7 +1196,7 @@ func TestDistinctFillPreflightUsesPublishedNodeFootprints(t *testing.T) {
 				input, int64(i), false, mp))
 		}
 		require.NoError(t, exec.GroupGrow(1))
-		state := &exec.(*countColumnExec).state[0]
+		state := &exec.(*groupAggExec).state[0]
 		initialArenaCapacity := state.argSkl.Arena().Capacity()
 		err = exec.(BatchCapacityPreflight).PreflightBatchFill(
 			0, groups, []*vector.Vector{input})

@@ -21,7 +21,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
 
-const retainedWriteCacheBytes = int64(256 << 10)
+// DefaultWriteCacheBytes is the writeback window before optional memory admission.
+const DefaultWriteCacheBytes = 256 << 10
 
 var errInvalidSequentialWrite = moerr.NewInternalErrorNoCtx("invalid sequential spill write")
 
@@ -36,19 +37,16 @@ type SequentialWriteCache struct {
 	retained  int64
 }
 
-// NewSequentialWriteCache uses a larger window only when its caller has
-// admitted the full capacity. The zero value keeps the conservative default.
-func NewSequentialWriteCache(retained int64) SequentialWriteCache {
-	pageSize := int64(os.Getpagesize())
-	if retained < retainedWriteCacheBytes || retained%(2*pageSize) != 0 {
-		return SequentialWriteCache{}
+// GrowWindow widens an admitted window without losing earlier writeback progress.
+func (c *SequentialWriteCache) GrowWindow(retained int64) {
+	if retained > c.window() && retained%(2*int64(os.Getpagesize())) == 0 {
+		c.retained = retained
 	}
-	return SequentialWriteCache{retained: retained}
 }
 
 func (c *SequentialWriteCache) window() int64 {
 	if c.retained == 0 {
-		return retainedWriteCacheBytes
+		return DefaultWriteCacheBytes
 	}
 	return c.retained
 }
@@ -93,11 +91,16 @@ func (c *SequentialWriteCache) RecordWrite(file *os.File, size int) error {
 	return nil
 }
 
+// HasPendingTail reports whether handing off the file needs another writeback submission.
+func (c *SequentialWriteCache) HasPendingTail() bool {
+	return c != nil && c.submitted < c.written
+}
+
 // SubmitTail starts the remaining writeback after the final append. A caller
 // with several files can submit all tails before waiting in Finish, allowing
 // their I/O to overlap instead of serializing one small file at a time.
 func (c *SequentialWriteCache) SubmitTail(file *os.File) {
-	if c == nil || file == nil || c.submitted >= c.written {
+	if file == nil || !c.HasPendingTail() {
 		return
 	}
 	startWriteback(file, c.submitted, c.written-c.submitted)

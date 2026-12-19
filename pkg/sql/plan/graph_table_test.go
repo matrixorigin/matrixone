@@ -167,6 +167,38 @@ func TestGraphDeclarationBinding(t *testing.T) {
 	}
 }
 
+func TestGraphTableCatalogDependencies(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphPersonDDL, graphCompanyDDL, graphOwnsDDL, graphHoldsDDL)
+	registerGraph(t, compiler, graphOwnershipDecl)
+	names := []string{"ownership", "pgq_person", "pgq_company", "pgq_owns", "pgq_holds"}
+	for i, name := range names {
+		def := compiler.tables[name]
+		def.DbId, def.TblId, def.Version = 7, uint64(i+10), uint32(i)
+	}
+	// Only people match this label. The whole declaration must still bind,
+	// including unused vertices and edges, even if no scan survives.
+	p, err := buildGraphPlan(t, compiler,
+		"select * from graph_table(ownership match (p is human) columns (p.name)) where false")
+	require.NoError(t, err)
+	q := DeepCopyQuery(p.GetQuery())
+	got := make([]string, 0, len(q.CatalogDependencies))
+	for _, ref := range q.CatalogDependencies {
+		got = append(got, ref.ObjName)
+		def := compiler.tables[ref.ObjName]
+		require.NotNil(t, def)
+		require.Equal(t, "tpch", ref.SchemaName)
+		require.EqualValues(t, def.DbId, ref.Db)
+		require.EqualValues(t, def.TblId, ref.Obj)
+		require.EqualValues(t, def.Version, ref.Server)
+	}
+	require.ElementsMatch(t, names, got)
+	accesses := make([]string, 0, len(q.GraphAccesses))
+	for _, access := range q.GraphAccesses {
+		accesses = append(accesses, access.RelationName)
+	}
+	require.ElementsMatch(t, []string{"ownership", "pgq_person"}, accesses)
+}
+
 func TestGraphTableOneHopPlan(t *testing.T) {
 	compiler := newGraphTestCompiler(t, graphEmployeeDDL, graphReportsDDL)
 	registerGraph(t, compiler, graphOrgDecl)
@@ -189,6 +221,38 @@ func TestGraphTableOneHopPlan(t *testing.T) {
 	p, err = buildGraphPlan(t, compiler, fmt.Sprintf(oneHop, "split_graph"))
 	require.NoError(t, err)
 	require.Equal(t, 3, countNodes(p.GetQuery(), pb.Node_TABLE_SCAN))
+}
+
+func TestGraphTableSelfLoopPlan(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL, graphReportsDDL)
+	registerGraph(t, compiler, graphOrgDecl)
+	registerGraph(t, compiler, graphSplitDecl)
+	for _, tc := range []struct {
+		graph, pattern       string
+		scans, joins, unions int
+	}{
+		{"split_graph", "(a)-[r is reports_to]-(a)", 2, 1, 0},
+		{"split_graph", "(a)-[is reports_to]->(a)", 2, 1, 0},
+		// The edge shares the source row, including when traversed backwards.
+		{"org_graph", "(a)-[is reports_to]-(a)", 1, 0, 0},
+		{"org_graph", "(a)<-[is reports_to]-(a)", 1, 0, 0},
+		// Only the second hop is forced to be a loop.
+		{"split_graph", "(a)-[is reports_to]->(b)-[is reports_to]-(b)", 4, 3, 0},
+		// Returning to an earlier vertex does not force the last hop to be a loop.
+		{"split_graph", "(a)-[is reports_to]->(b)-[is reports_to]-(a)", 10, 8, 1},
+		// Two different variables and two anonymous vertices need both directions.
+		{"split_graph", "(a)-[is reports_to]-(b)", 6, 4, 1},
+		{"split_graph", "()-[is reports_to]-()", 6, 4, 1},
+	} {
+		t.Run(tc.graph+tc.pattern, func(t *testing.T) {
+			sql := "select * from graph_table(" + tc.graph + " match " + tc.pattern + " columns (1 as n))"
+			p, err := buildGraphPlan(t, compiler, sql)
+			require.NoError(t, err)
+			require.Equal(t, tc.unions, countNodes(p.GetQuery(), pb.Node_UNION_ALL))
+			require.Equal(t, tc.scans, countNodes(p.GetQuery(), pb.Node_TABLE_SCAN))
+			require.Equal(t, tc.joins, countNodes(p.GetQuery(), pb.Node_JOIN))
+		})
+	}
 }
 
 func TestGraphTableChainScanShapes(t *testing.T) {

@@ -68,18 +68,6 @@ GO_MODULE_MODE := -mod=readonly
 GO_MODULE=$(shell go list $(GO_MODULE_MODE) -m)
 PROTO_VENDOR_DIR := $(ROOT_DIR)/.proto-vendor
 
-# check the MUSL_TARGET from https://musl.cc
-# make MUSL_TARGET=aarch64-linux musl to cross make the aarch64 linux executable
-ifeq ($(MUSL_TARGET),)
-	MUSL_TARGET=$(UNAME_M)-$(UNAME_S)
-	#MUSL_TARGET=x86_64-linux
-endif
-MUSL_NAME=$(MUSL_TARGET)-musl-cross
-MUSL_DIR=$(ROOT_DIR)/$(MUSL_NAME)
-MUSL_TAR=$(MUSL_NAME).tgz
-MUSL_CC=$(MUSL_DIR)/bin/$(MUSL_TARGET)-musl-gcc
-MUSL_CXX=$(MUSL_DIR)/bin/$(MUSL_TARGET)-musl-g++
-
 # cross compilation has been disabled for now
 ifneq ($(GOARCH)$(TARGET_ARCH)$(GOOS)$(TARGET_OS),)
 $(error cross compilation has been disabled)
@@ -105,7 +93,6 @@ help:
 	@echo "  make build-typecheck    - Build with typecheck enabled (enables type checking)"
 	@echo "  make build TYPECHECK=1  - Build with typecheck enabled (alternative)"
 	@echo "  make debug              - Build with race detector and debug symbols"
-	@echo "  make musl               - Build static binary with musl"
 	@echo "  make mo-tool            - Build mo-tool utility"
 	@echo "  make clean              - Clean build artifacts"
 	@echo ""
@@ -219,12 +206,9 @@ pb: generate-pb
 VERSION_INFO :=-X '$(GO_MODULE)/pkg/version.GoVersion=$(GO_VERSION)' -X '$(GO_MODULE)/pkg/version.BranchName=$(BRANCH_NAME)' -X '$(GO_MODULE)/pkg/version.CommitID=$(LAST_COMMIT_ID)' -X '$(GO_MODULE)/pkg/version.BuildTime=$(BUILD_TIME)' -X '$(GO_MODULE)/pkg/version.Version=$(MO_VERSION)'
 THIRDPARTIES_INSTALL_DIR=$(ROOT_DIR)/thirdparties/install
 CGO_DIR=$(ROOT_DIR)/cgo
-# mo-service links libmo dynamically (-L$(CGO_DIR) -lmo picks the shared
-# library over libmo.a), so libmo is a runtime dependency resolved through
-# the binary's rpath -- $ORIGIN/lib on Linux, @executable_path/lib on macOS.
-# cgo/ is not on that rpath, so libmo must be published into lib/ beside the
-# thirdparty libraries or the built binary cannot start.
-LIBMO_NAME := $(if $(filter darwin,$(UNAME_S)),libmo.dylib,libmo.so)
+# Native libraries mo-service links (libusearch_c, and libmocuvs on a GPU
+# build) resolve through the binary's rpath -- $ORIGIN/lib on Linux,
+# @executable_path/lib on macOS -- so they are published into lib/.
 # The XCall SDK is not linked: mo-service loads lib/$(XCALL_SDK_NAME) with
 # purego at startup (pkg/xcall). See docs/sql/xcall-sdk.md.
 XCALL_SDK_NAME := $(if $(filter darwin,$(UNAME_S)),xcall_sdk.dylib,xcall_sdk.so)
@@ -294,7 +278,11 @@ endif
 ifeq ($(MO_CL_CUDA),1)
 	include $(ROOT_DIR)/cgo/gpu-toolchain.mk
 	CUDA_CFLAGS := $(MO_GPU_CFLAGS)
-	CUDA_LDFLAGS := $(MO_GPU_LDFLAGS)
+	# mo-service links libmocuvs.so, whose RMM, rapids_logger and CUDA math
+	# dependencies conda's cross ld does not find through RPATH; -rpath-link
+	# names their directories for this link only. (nvcc rejects -Wl, so this
+	# stays out of MO_GPU_LDFLAGS, which the native sub-makes pass to nvcc.)
+	CUDA_LDFLAGS := $(MO_GPU_LDFLAGS) -Wl,-rpath-link,$(MO_GPU_PREFIX)/lib -Wl,-rpath-link,$(MO_GPU_CUDA_LIBRARY_DIRS)
 	BUILD_TAGS += gpu
 endif
 
@@ -346,11 +334,11 @@ endif
 	SIRIUS_EXTLD := -extld=$(SIRIUS_CXX)
 endif
 
-CGO_OPTS :=$(SIRIUS_CGO_ENV) CGO_CFLAGS="-I$(CGO_DIR) -I$(THIRDPARTIES_INSTALL_DIR)/include $(CUDA_CFLAGS) $(SIRIUS_CFLAGS)"
-GOLDFLAGS=-ldflags="$(MO_GO_FUNCTION_ALIGNMENT_FLAG) $(SIRIUS_EXTLD) -extldflags '$(CUDA_LDFLAGS) -L$(CGO_DIR) -lmo -L$(THIRDPARTIES_INSTALL_DIR)/lib $(SIRIUS_LDFLAGS) -Wl,-rpath,\$${ORIGIN}/lib -fopenmp' $(VERSION_INFO)"
+CGO_OPTS :=$(SIRIUS_CGO_ENV) CGO_CFLAGS="-I$(THIRDPARTIES_INSTALL_DIR)/include $(CUDA_CFLAGS) $(SIRIUS_CFLAGS)"
+GOLDFLAGS=-ldflags="$(MO_GO_FUNCTION_ALIGNMENT_FLAG) $(SIRIUS_EXTLD) -extldflags '$(CUDA_LDFLAGS) -L$(THIRDPARTIES_INSTALL_DIR)/lib $(SIRIUS_LDFLAGS) -Wl,-rpath,\$${ORIGIN}/lib -fopenmp' $(VERSION_INFO)"
 
 ifeq ("$(UNAME_S)","darwin")
-GOLDFLAGS:=-ldflags="$(MO_GO_FUNCTION_ALIGNMENT_FLAG) -extldflags '-L$(CGO_DIR) -lmo -L$(THIRDPARTIES_INSTALL_DIR)/lib -Wl,-rpath,@executable_path/lib' $(VERSION_INFO)"
+GOLDFLAGS:=-ldflags="$(MO_GO_FUNCTION_ALIGNMENT_FLAG) -extldflags '-L$(THIRDPARTIES_INSTALL_DIR)/lib -Wl,-rpath,@executable_path/lib' $(VERSION_INFO)"
 endif
 
 # Keep all mo-service build variants on one compiler/feature contract. Targets
@@ -383,10 +371,11 @@ endef
 cgo: cgo-native-thirdparties-internal
 	@(cd cgo; ${MAKE} $(if $(NATIVE_BUILD_JOBS),-j$(NATIVE_BUILD_JOBS)) ${CGO_DEBUG_OPT})
 	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
-		"$(CGO_DIR)/$(LIBMO_NAME)" "$(ROOT_DIR)/lib/$(LIBMO_NAME)"
-	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
 		"$(CGO_DIR)/xcall/$(XCALL_SDK_NAME)" "$(ROOT_DIR)/lib/$(XCALL_SDK_NAME)"
+	@rm -rf "$(ROOT_DIR)/lib/xcall_include" && cp -R "$(CGO_DIR)/xcall/xcall_include" "$(ROOT_DIR)/lib/xcall_include"
 ifeq ($(MO_CL_CUDA),1)
+	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
+		"$(CGO_DIR)/cuvs/libmocuvs.so" "$(ROOT_DIR)/lib/libmocuvs.so"
 	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
 		"$(ROOT_DIR)/cgo/cuda/mocl_kernel64.fatbin" \
 		"$(ROOT_DIR)/mocl_kernel64.fatbin"
@@ -479,15 +468,18 @@ build: config cgo jieba-dict
 # after the source tree has been copied into the builder.
 .PHONY: build-with-prebuilt-native
 build-with-prebuilt-native: config jieba-dict
-	@test -f "$(CGO_DIR)/libmo.so" || test -f "$(CGO_DIR)/libmo.dylib"
 	@test -f "$(CGO_DIR)/xcall/xcall_sdk.so" || test -f "$(CGO_DIR)/xcall/xcall_sdk.dylib"
 	@test -f "$(THIRDPARTIES_INSTALL_DIR)/lib/libusearch_c.so" || test -f "$(THIRDPARTIES_INSTALL_DIR)/lib/libusearch_c.dylib"
+ifeq ($(MO_CL_CUDA),1)
+	@test -f "$(CGO_DIR)/cuvs/libmocuvs.so"
+endif
 	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" "$(THIRDPARTIES_INSTALL_DIR)/lib" "$(ROOT_DIR)/lib"
 	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
-		"$(CGO_DIR)/$(LIBMO_NAME)" "$(ROOT_DIR)/lib/$(LIBMO_NAME)"
-	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
 		"$(CGO_DIR)/xcall/$(XCALL_SDK_NAME)" "$(ROOT_DIR)/lib/$(XCALL_SDK_NAME)"
+	@rm -rf "$(ROOT_DIR)/lib/xcall_include" && cp -R "$(CGO_DIR)/xcall/xcall_include" "$(ROOT_DIR)/lib/xcall_include"
 ifeq ($(MO_CL_CUDA),1)
+	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
+		"$(CGO_DIR)/cuvs/libmocuvs.so" "$(ROOT_DIR)/lib/libmocuvs.so"
 	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
 		"$(ROOT_DIR)/cgo/cuda/mocl_kernel64.fatbin" \
 		"$(ROOT_DIR)/mocl_kernel64.fatbin"
@@ -496,36 +488,6 @@ endif
 	$(info [Build binary with prebuilt native libraries])
 	$(MO_SERVICE_BUILD)
 	$(SIRIUS_PACKAGE)
-
-# https://wiki.musl-libc.org/getting-started.html
-# https://musl.cc/
-.PHONY: musl-install
-musl-install:
-ifeq ("$(UNAME_S)","linux")
- ifeq ("$(wildcard $(MUSL_CC))","")
-	@rm -rf /tmp/$(MUSL_TAR)
-	@echo "https://musl.cc/${MUSL_TAR}"
-	@curl -SfL "https://musl.cc/$(MUSL_TAR)" -o /tmp/$(MUSL_TAR)
-	@tar -zxf /tmp/$(MUSL_TAR) -C $(ROOT_DIR)
- endif
-endif
-
-.PHONY: musl-cgo
-musl-cgo: musl-install
-	@(cd $(ROOT_DIR)/cgo; CC=$(MUSL_CC) ${MAKE} ${CGO_DEBUG_OPT})
-
-
-musl-thirdparties: musl-install
-	@(cd $(ROOT_DIR)/thirdparties; MUSL=ON CC=$(MUSL_CC) CXX=$(MUSL_CXX) ${MAKE} ${CGO_DEBUG_OPT})
-	
-.PHONY: musl
-musl: override CGO_OPTS += CC=$(MUSL_CC)
-musl: override GOLDFLAGS:=-ldflags="$(MO_GO_FUNCTION_ALIGNMENT_FLAG) --linkmode 'external' --extldflags '-static -L$(THIRDPARTIES_INSTALL_DIR)/lib -lstdc++ -Wl,-rpath,\$${ORIGIN}/lib' $(VERSION_INFO)"
-musl: override TAGS := -tags musl
-musl: musl-install musl-cgo config musl-thirdparties jieba-dict
-musl:
-	$(info [Build binary(musl)])
-	$(GOEXPERIMENT_OPT) $(CGO_OPTS) $(GO) build $(GO_MODULE_MODE) $(TAGS) $(RACE_OPT) $(GOLDFLAGS) $(DEBUG_OPT) $(GOBUILD_OPT) -o $(BIN_NAME) ./cmd/mo-service
 
 # build mo-tool
 .PHONY: mo-tool
@@ -610,15 +572,26 @@ UT_PARALLEL ?= 1
 # back to three tasks if kernel link admission is unavailable.
 UT_LIGHT_PARALLEL ?= 8
 UT_LINK_PARALLEL ?= 3
+# 0 keeps the toolchain default linker instead of gold.
+UT_GOLD_LINKER ?= 1
+# 1 runs pkg/vectorindex/hnsw inside the light race wave.
+UT_HNSW_IN_LIGHT ?= 1
 UT_SHARD ?= all
 # Optional root-cost profile for deterministic batching. Missing files keep
 # the existing round-robin layouts; unprofiled roots are distributed evenly.
 UT_RACE_COST_PROFILE ?= $(ROOT_DIR)/optools/testdata/ut_race_cost_profile.tsv
+# Light-wave start order: package<TAB>milliseconds, longest first. Unlisted
+# packages keep their order after the listed ones.
+UT_LIGHT_COST_PROFILE ?= $(ROOT_DIR)/optools/testdata/ut_light_cost_profile.tsv
 # The outer lifecycle budget covers every sequential UT stage, not one package.
 # A cold race run can spend over an hour in light/issues/embedded before the
 # heavy/engine/plan stages start. Keep per-package UT_TIMEOUT unchanged and
 # leave enough time after TERM for checkpoint flushing and artifact upload.
-UT_HARD_TIMEOUT ?= 120m
+# The nightly full-race run (a scheduled or manually dispatched GitHub Actions
+# run, .github/workflows/ut-race-nightly.yaml) runs every UT test under
+# -race, so it gets twice the budget; run_ut.sh also doubles its UT_TIMEOUT.
+UT_NIGHTLY ?= $(if $(filter schedule workflow_dispatch,$(GITHUB_EVENT_NAME)),1,0)
+UT_HARD_TIMEOUT ?= $(if $(filter 1,$(UT_NIGHTLY)),240m,120m)
 # Emit one bounded progress heartbeat per interval while UT is running.
 UT_HEARTBEAT_INTERVAL ?= 60
 # Optional: build embedded race binaries with one compiler while the issues
@@ -648,11 +621,11 @@ UT_PREBUILD_EMBEDDED ?= $(if $(filter 8:2 8:3 8:4,$(UT_ISSUES_BATCHES):$(UT_ISSU
 # Reuse released engine slots for plan while resource-heavy work finishes.
 # The heavy process budget is unchanged; set 0 for a sequential A/B baseline.
 UT_OVERLAP_PLAN ?= 1
-# Two independent plan processes shorten the long planner tail within the
+# Four independent plan processes shorten the long planner tail within the
 # existing heavy-wave budget. Limit the default to the measured Linux 8-task
 # runner; other budgets, a one-slot heavy cap, and a single requested shard
 # stay serial. An explicit PLAN_RACE_PARALLEL remains an override.
-PLAN_RACE_PARALLEL ?= $(if $(filter 1,$(HEAVY_RACE_PARALLEL) $(PLAN_RACE_SHARDS)),1,$(if $(and $(filter linux,$(UNAME_S)),$(filter 8,$(UT_PARALLEL))),2,1))
+PLAN_RACE_PARALLEL ?= $(if $(filter 1,$(HEAVY_RACE_PARALLEL) $(PLAN_RACE_SHARDS)),1,$(if $(and $(filter linux,$(UNAME_S)),$(filter 8,$(UT_PARALLEL))),4,1))
 # The table-dump plan cases marked independent may run three at a time inside
 # each fresh plan race process. Keep 1 or 2 as explicit rollbacks for
 # constrained or diagnostic runs.
@@ -666,7 +639,7 @@ UT_OVERLAP_LIGHT_PARALLEL ?= 2
 # to receive TERM and bounded KILL cleanup in sequence.
 UT_HELPER_TERM_GRACE_TICKS ?= 60
 export UT_EMBEDDED_BATCHES
-export UT_SHARD UT_HARD_TIMEOUT UT_HEARTBEAT_INTERVAL UT_PREBUILD_EMBEDDED UT_PREBUILD_MIN_FREE_KB UT_EMBEDDED_HARD_TIMEOUT_SECONDS UT_ISSUES_BATCHES UT_ISSUES_BATCH_PARALLEL UT_EMBEDDED_PACKAGE_PARALLEL UT_OVERLAP_PLAN PLAN_RACE_PARALLEL PLAN_TEST_PARALLEL UT_OVERLAP_LIGHT UT_OVERLAP_LIGHT_PARALLEL UT_LIGHT_PARALLEL UT_LINK_PARALLEL UT_HELPER_TERM_GRACE_TICKS UT_RACE_COST_PROFILE
+export UT_SHARD UT_NIGHTLY UT_HARD_TIMEOUT UT_HEARTBEAT_INTERVAL UT_PREBUILD_EMBEDDED UT_PREBUILD_MIN_FREE_KB UT_EMBEDDED_HARD_TIMEOUT_SECONDS UT_ISSUES_BATCHES UT_ISSUES_BATCH_PARALLEL UT_EMBEDDED_PACKAGE_PARALLEL UT_OVERLAP_PLAN PLAN_RACE_PARALLEL PLAN_TEST_PARALLEL UT_OVERLAP_LIGHT UT_OVERLAP_LIGHT_PARALLEL UT_LIGHT_PARALLEL UT_LINK_PARALLEL UT_GOLD_LINKER UT_HNSW_IN_LIGHT UT_HELPER_TERM_GRACE_TICKS UT_RACE_COST_PROFILE UT_LIGHT_COST_PROFILE
 # Native compilation runs before Go tests, so it can use an explicit UT CPU
 # budget without increasing peak race-test memory. With the default UT value,
 # omit -j and preserve recursive make's jobserver contract: a plain make stays
@@ -1544,8 +1517,6 @@ clean:
 	rm -f $(BIN_NAME)
 	rm -rf $(ROOT_DIR)/vendor
 	rm -rf "$(PROTO_VENDOR_DIR)"
-	rm -rf $(MUSL_DIR)
-	rm -rf /tmp/$(MUSL_TAR)
 	$(MAKE) -C cgo clean
 	$(MAKE) -C thirdparties clean
 	rm -rf $(ROOT_DIR)/lib
@@ -1590,10 +1561,10 @@ install-static-check-tools:
 	  echo 'Prebuilt golangci-lint unavailable; installing the pinned version from source' >&2; \
 	fi; \
 	GOBIN="$(GOPATH)/bin" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0
-	@GOBIN="$(GOPATH)/bin" go install github.com/matrixorigin/linter/cmd/molint@v0.0.0-20261210100828-691ad5e4849a
+	@GOBIN="$(GOPATH)/bin" go install github.com/matrixorigin/linter/cmd/molint@v0.0.0-20261212232327-10ebc51cf209
 	@GOBIN="$(GOPATH)/bin" go install github.com/apache/skywalking-eyes/cmd/license-eye@v0.4.0
 
-FRONTEND_MOCKGEN = $(CGO_OPTS) CGO_LDFLAGS="-L$(THIRDPARTIES_INSTALL_DIR)/lib -L$(CGO_DIR) -Wl,-rpath,$(CGO_DIR) -Wl,-rpath,$(THIRDPARTIES_INSTALL_DIR)/lib" GOWORK=off $(GOPATH)/bin/mockgen -build_flags="$(GO_MODULE_MODE)"
+FRONTEND_MOCKGEN = $(CGO_OPTS) CGO_LDFLAGS="-L$(THIRDPARTIES_INSTALL_DIR)/lib -Wl,-rpath,$(THIRDPARTIES_INSTALL_DIR)/lib" GOWORK=off $(GOPATH)/bin/mockgen -build_flags="$(GO_MODULE_MODE)"
 
 .PHONY: generate-frontend-mocks
 # Reflection mode selects the interfaces actually used by these shared mocks.

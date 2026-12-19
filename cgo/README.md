@@ -1,15 +1,20 @@
-MatrixOne CGO Kernel
-===============================
+MatrixOne native code
+=====================
 
-This directory contains CGO source code for MatrixOne. Running `make` produces the core library files used by Go code.
+This directory holds MatrixOne's C, C++ and CUDA code. Running the top-level `make cgo`
+(or `make` here) builds:
 
-On the Go side, the integration typically uses `mo.h` and links against the generated libraries:
-```
-mo.h
-libmo.a / libmo.so
-```
+- `xcall/xcall_sdk.so` (`.dylib` on macOS): the XCall SDK. mo-service loads it with
+  purego at startup; it is never linked into Go. Besides the XCall kernels it carries
+  the usearch filtered search (`xcall/usearch_search.c`). See `docs/sql/xcall-sdk.md`.
+- With `MO_CL_CUDA=1`, also `cuvs/libmocuvs.so`, the cuVS indexes `pkg/cuvs` links, and
+  `cuda/`, the XCall CUDA launcher and kernels.
 
-`mo.h` should remain pristine, containing only C function prototypes for Go to consume. Data passed between Go and C should be limited to standard types (int, float, double, pointers). Always specify explicit integer sizes (e.g., `int32_t`, `uint64_t`) and avoid platform-dependent types like `int` or `long`.
+`membership.h` is the doc_id membership layout both the usearch search and cuVS read.
+
+Functions Go calls take only standard types (integers, floats, pointers). Always specify
+explicit integer sizes (e.g., `int32_t`, `uint64_t`) and avoid platform-dependent types like
+`int` or `long`.
 
 GPU Support (CUDA & cuVS)
 -------------------------
@@ -24,5 +29,5 @@ Implementation Notes
 
 1. **Language:** Core kernel is Pure C. GPU extensions use C++ and CUDA, wrapped in a C-compatible interface.
 2. **Memory Management:** Prefer using memory allocated and passed from Go. Minimize internal allocations in C/C++ code.
-3. **Dependencies:** The base kernel depends only on `libc`, `libm`, and `libusearch`. GPU builds introduce dependencies on CUDA, `cuvs`, and `rmm`.
+3. **Dependencies:** The XCall SDK depends only on `libc`, `libm`, and `libusearch_c`. GPU builds introduce dependencies on CUDA, `cuvs`, and `rmm`.
 4. **Third-party Libraries:** If a third-party library is necessary, it should be built from source (see `thirdparties/` directory). C++ libraries must be fully wrapped in C before being exposed to Go.

@@ -1,8 +1,9 @@
+drop snapshot if exists sp01;
+drop database if exists test02;
 drop database if exists test03;
 create database test03;
 use test03;
 
-drop snapshot if exists sp01;
 create snapshot sp01 for account;
 
 drop table if exists pri01;
@@ -34,7 +35,29 @@ constraint c1 foreign key (deptno) references test03.pri01(deptno));
 
 insert into aff01 values (7369,'SMITH','CLERK',7902,'1980-12-17',800,NULL,10);
 
+-- The parent does not exist at this restore point. Reject the operation and
+-- keep the live foreign key and both tables intact.
 restore database test03{snapshot="sp01"};
+select deptno from test03.pri01 order by deptno;
+select empno, deptno from test02.aff01 order by empno;
+delete from test03.pri01 where deptno = 10;
+insert into test02.aff01 (empno, deptno) values (7370, 99);
+
+-- A historical parent with different data must also be rejected, even when
+-- dropping its post-snapshot key would strand a row in the other database.
+drop snapshot sp01;
+create table test03.audit_w (v varchar(20));
+insert into test03.audit_w values ('before');
+create snapshot sp01 for database test03;
+update test03.pri01 set dname = 'changed' where deptno = 10;
+update test03.audit_w set v = 'changed';
+insert into test03.pri01 values (30, 'post_point', 'BOSTON');
+insert into test02.aff01 (empno, deptno) values (7370, 30);
+restore database test03{snapshot="sp01"};
+select deptno, dname from test03.pri01 order by deptno;
+select v from test03.audit_w;
+select empno, deptno from test02.aff01 order by empno;
+select count(*) as orphans from test02.aff01 c left join test03.pri01 p on c.deptno = p.deptno where c.deptno is not null and p.deptno is null;
 
 drop snapshot sp01;
 drop database if exists test02;

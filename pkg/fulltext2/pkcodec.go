@@ -16,6 +16,7 @@ package fulltext2
 
 import (
 	"encoding/binary"
+	"reflect"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -59,6 +60,56 @@ func fixedPkByteWidth(pkType int32) (int, bool) {
 	default:
 		return 0, false
 	}
+}
+
+// pkGoType is the Go type decodePk returns for a fixed-width pk type; nil for a
+// variable-width type.
+func pkGoType(pkType int32) reflect.Type {
+	w, fixed := fixedPkByteWidth(pkType)
+	if !fixed {
+		return nil
+	}
+	v, err := decodePk(pkType, make([]byte, w))
+	if err != nil {
+		return nil
+	}
+	return reflect.TypeOf(v)
+}
+
+// pkValueFits reports whether v has a Go type encodePk accepts for pkType; want is
+// pkGoType(pkType).
+func pkValueFits(pkType int32, want reflect.Type, v any) bool {
+	if want != nil {
+		return reflect.TypeOf(v) == want
+	}
+	switch v.(type) {
+	case string, []byte:
+		return true
+	case types.Uuid:
+		return types.T(pkType) == types.T_uuid
+	}
+	return false
+}
+
+// canonicalPk returns a uuid given as text as its parsed value, so equal uuids
+// encode alike; any other value is returned unchanged.
+func canonicalPk(pkType int32, v any) any {
+	if types.T(pkType) != types.T_uuid {
+		return v
+	}
+	var s string
+	switch x := v.(type) {
+	case string:
+		s = x
+	case []byte:
+		s = string(x)
+	default:
+		return v
+	}
+	if u, err := types.ParseUuid(s); err == nil {
+		return u
+	}
+	return v
 }
 
 func encodePk(pkType int32, v any) ([]byte, error) {

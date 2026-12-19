@@ -25,7 +25,7 @@ usage() {
     echo "usage: $0 prepare <repository-root> <cpu|gpu> <release|debug> <simsimd:0|1>" >&2
     echo "       $0 begin   <repository-root> <cpu|gpu> <release|debug> <simsimd:0|1>" >&2
     echo "       $0 record  <repository-root> <cpu|gpu> <release|debug> <simsimd:0|1>" >&2
-    echo "       $0 verify  <artifact-root> <libmo-path> <goos> <goarch> <cpu|gpu> <release|debug> <simsimd:0|1>" >&2
+    echo "       $0 verify  <artifact-root> <goos> <goarch> <cpu|gpu> <release|debug> <simsimd:0|1>" >&2
 }
 
 # Sirius SDK inputs are validated separately by optools/sirius_sdk.py.
@@ -64,8 +64,8 @@ host_platform() {
     goos=$("$go_command" env GOHOSTOS)
     goarch=$("$go_command" env GOHOSTARCH)
     case "$goos" in
-        darwin) libmo_name=libmo.dylib ;;
-        linux) libmo_name=libmo.so ;;
+        darwin) xcall_sdk_name=xcall_sdk.dylib ;;
+        linux) xcall_sdk_name=xcall_sdk.so ;;
         *)
             echo "unsupported MatrixOne native build host: $goos/$goarch" >&2
             return 1
@@ -96,7 +96,6 @@ native_common_environment_hash() {
         printf 'USEARCH_CMAKE_FLAG=%s\n' "${USEARCH_CMAKE_FLAG-}"
         printf 'SIMSIMD_TARGET=%s\n' "${SIMSIMD_TARGET-}"
         printf 'JEMALLOC_CONFIGURE_FLAGS=%s\n' "${JEMALLOC_CONFIGURE_FLAGS-}"
-        printf 'MUSL=%s\n' "${MUSL-}"
         printf 'SDKROOT=%s\n' "${SDKROOT-}"
         printf 'MACOSX_DEPLOYMENT_TARGET=%s\n' "${MACOSX_DEPLOYMENT_TARGET-}"
         printf 'UNAME_S=%s\n' "${UNAME_S-}"
@@ -181,7 +180,7 @@ emit_provenance() {
     accelerator_environment_hash=$(native_accelerator_environment_hash \
         "$accelerator") || return 1
 
-    printf 'format=7\n'
+    printf 'format=8\n'
     printf 'makefile=%s\n' "$makefile_hash"
     printf 'cgo=%s\n' "$cgo_hash"
     printf 'thirdparties=%s\n' "$thirdparties_hash"
@@ -204,7 +203,7 @@ stamp_is_well_formed() {
     candidate_stamp=$1
     [ -f "$candidate_stamp" ] || return 1
     [ "$(wc -l <"$candidate_stamp" | tr -d ' ')" -eq 14 ] || return 1
-    [ "$(file_value format "$candidate_stamp")" = 7 ] || return 1
+    [ "$(file_value format "$candidate_stamp")" = 8 ] || return 1
     [ -n "$(file_value makefile "$candidate_stamp")" ] || return 1
     [ -n "$(file_value cgo "$candidate_stamp")" ] || return 1
     [ -n "$(file_value thirdparties "$candidate_stamp")" ] || return 1
@@ -224,7 +223,7 @@ stamp_is_well_formed() {
     esac
     [ -n "$(file_value common-environment "$candidate_stamp")" ] || return 1
     [ -n "$(file_value accelerator-environment "$candidate_stamp")" ] || return 1
-    [ -n "$(file_value libmo-hash "$candidate_stamp")" ] || return 1
+    [ -n "$(file_value native-libs-hash "$candidate_stamp")" ] || return 1
     [ -n "$(file_value thirdparty-hash "$candidate_stamp")" ] || return 1
     case "$(file_value accelerator "$candidate_stamp"):$(file_value cuda-fatbin-hash "$candidate_stamp")" in
         cpu:none) ;;
@@ -241,12 +240,41 @@ stamp_matches() {
     [ "$(sed -n '1,11p' "$candidate_stamp")" = "$expected" ]
 }
 
-libmo_matches_stamp() {
+# The native libraries a build produces: the XCall SDK, and on GPU the cuVS
+# library pkg/cuvs links. Each helper takes the root and the accelerator.
+xcall_sdk_path() {
+    printf '%s\n' "$1/cgo/xcall/$xcall_sdk_name"
+}
+
+cuvs_lib_path() {
+    printf '%s\n' "$1/cgo/cuvs/libmocuvs.so"
+}
+
+native_libs_present() {
+    [ -f "$(xcall_sdk_path "$1")" ] || return 1
+    [ "$2" != gpu ] || [ -f "$(cuvs_lib_path "$1")" ]
+}
+
+# native_libs_hash binds each library's name and content in one hash.
+native_libs_hash() {
+    native_libs_present "$1" "$2" || return 1
+    sdk_hash=$(git hash-object --no-filters "$(xcall_sdk_path "$1")") || return 1
+    cuvs_hash=none
+    if [ "$2" = gpu ]; then
+        cuvs_hash=$(git hash-object --no-filters "$(cuvs_lib_path "$1")") || return 1
+    fi
+    printf 'xcall-sdk %s\ncuvs %s\n' "$sdk_hash" "$cuvs_hash" | git hash-object --stdin
+}
+
+native_libs_match_stamp() {
     candidate_stamp=$1
-    libmo=$2
-    [ -f "$libmo" ] || return 1
-    [ "$(git hash-object --no-filters "$libmo")" = \
-        "$(file_value libmo-hash "$candidate_stamp")" ]
+    [ "$(native_libs_hash "$2" "$3")" = \
+        "$(file_value native-libs-hash "$candidate_stamp")" ]
+}
+
+native_libs_are_newer() {
+    [ "$(xcall_sdk_path "$1")" -nt "$3" ] && return 0
+    [ "$2" = gpu ] && [ "$(cuvs_lib_path "$1")" -nt "$3" ]
 }
 
 thirdparty_hash() {
@@ -310,15 +338,14 @@ cuda_fatbin_is_newer() {
 
 emit_artifact_metadata() {
     root=$1
-    libmo=$2
-    accelerator=$3
-    libmo_hash=$(git hash-object --no-filters "$libmo") || return 1
+    accelerator=$2
+    libs_hash=$(native_libs_hash "$root" "$accelerator") || return 1
     installed_thirdparty_hash=$(thirdparty_hash "$root") || return 1
     cuda_fatbin_hash_value=none
     if [ "$accelerator" = gpu ]; then
         cuda_fatbin_hash_value=$(cuda_fatbin_hash "$root") || return 1
     fi
-    printf 'libmo-hash=%s\n' "$libmo_hash"
+    printf 'native-libs-hash=%s\n' "$libs_hash"
     printf 'thirdparty-hash=%s\n' "$installed_thirdparty_hash"
     printf 'cuda-fatbin-hash=%s\n' "$cuda_fatbin_hash_value"
 }
@@ -442,9 +469,9 @@ case "$operation" in
                         action=rebuild-all
                     elif [ -n "$newer_thirdparty" ]; then
                         action=rebuild-all
-                    elif ! libmo_matches_stamp "$stamp" "$root/cgo/$libmo_name" ||
+                    elif ! native_libs_match_stamp "$stamp" "$root" "$accelerator" ||
                          ! cuda_fatbin_matches_stamp "$stamp" "$root" ||
-                         [ "$root/cgo/$libmo_name" -nt "$stamp" ] ||
+                         native_libs_are_newer "$root" "$accelerator" "$stamp" ||
                          cuda_fatbin_is_newer "$root" "$stamp"; then
                         action=rebuild-cgo
                     else
@@ -567,11 +594,11 @@ case "$operation" in
                     echo "reusable native generation changed after preparation" >&2
                     exit 1
                 }
-                if [ ! -f "$root/cgo/$libmo_name" ] ||
+                if ! native_libs_present "$root" "$accelerator" ||
                    [ ! -d "$root/thirdparties/install/include" ] ||
                    [ ! -d "$root/thirdparties/install/lib" ] ||
-                   [ "$root/cgo/$libmo_name" -nt "$stamp" ] ||
-                   ! libmo_matches_stamp "$stamp" "$root/cgo/$libmo_name" ||
+                   native_libs_are_newer "$root" "$accelerator" "$stamp" ||
+                   ! native_libs_match_stamp "$stamp" "$root" "$accelerator" ||
                    ! thirdparty_matches_stamp "$stamp" "$root" ||
                    ! cuda_fatbin_matches_stamp "$stamp" "$root" ||
                    cuda_fatbin_is_newer "$root" "$stamp"; then
@@ -593,12 +620,12 @@ case "$operation" in
                         exit 1
                     fi
                 done
-                leftover_gpu_output=$(find "$root/cgo/cuda" "$root/cgo/cuvs" \
+                leftover_gpu_output=$(find "$root/cgo/xcall" "$root/cgo/cuda" "$root/cgo/cuvs" \
                     -type f \( -name '*.o' -o -name '*.a' -o -name '*.so' \
                     -o -name '*.dylib' -o -name '*.fatbin' \) \
                     -print -quit 2>/dev/null || true)
                 if [ -n "$leftover_gpu_output" ]; then
-                    echo "native GPU cleanup did not remove $leftover_gpu_output" >&2
+                    echo "native CGo cleanup did not remove $leftover_gpu_output" >&2
                     exit 1
                 fi
                 if [ "$marker_action" = rebuild-all ] &&
@@ -637,8 +664,8 @@ case "$operation" in
             echo "native build completion marker is missing or invalid" >&2
             exit 1
         }
-        [ -f "$root/cgo/$libmo_name" ] || {
-            echo "native build did not produce cgo/$libmo_name" >&2
+        native_libs_present "$root" "$accelerator" || {
+            echo "native build did not produce cgo/xcall/$xcall_sdk_name (and cgo/cuvs/libmocuvs.so on GPU)" >&2
             exit 1
         }
         [ -d "$root/thirdparties/install/include" ] &&
@@ -678,10 +705,10 @@ case "$operation" in
         # made within one filesystem clock tick or with a restored mtime.
         if [ "$marker_action" = reuse ]; then
             if ! stamp_matches "$stamp" "$marker_provenance" ||
-               ! libmo_matches_stamp "$stamp" "$root/cgo/$libmo_name" ||
+               ! native_libs_match_stamp "$stamp" "$root" "$accelerator" ||
                ! thirdparty_matches_stamp "$stamp" "$root" ||
                ! cuda_fatbin_matches_stamp "$stamp" "$root" ||
-               [ "$root/cgo/$libmo_name" -nt "$stamp" ] ||
+               native_libs_are_newer "$root" "$accelerator" "$stamp" ||
                cuda_fatbin_is_newer "$root" "$stamp"; then
                 echo "reusable native artifacts changed while the build was running" >&2
                 exit 1
@@ -697,25 +724,23 @@ case "$operation" in
         fi
 
         printf '%s\n' "$current" >"$temporary_stamp"
-        emit_artifact_metadata "$root" "$root/cgo/$libmo_name" \
-            "$accelerator" >>"$temporary_stamp"
+        emit_artifact_metadata "$root" "$accelerator" >>"$temporary_stamp"
         mv "$temporary_stamp" "$stamp"
         rm -f "$building"
         trap - EXIT HUP INT TERM
         ;;
 
     verify)
-        if [ "$#" -ne 7 ]; then
+        if [ "$#" -ne 6 ]; then
             usage
             exit 2
         fi
         root=$1
-        libmo=$2
-        provenance_goos=$3
-        provenance_goarch=$4
-        accelerator=$5
-        optimization=$6
-        simsimd=$7
+        provenance_goos=$2
+        provenance_goarch=$3
+        accelerator=$4
+        optimization=$5
+        simsimd=$6
         validate_build_key "$accelerator" "$optimization" "$simsimd"
         stamp="$root/cgo/.mo-native-provenance"
         pending="$stamp.pending"
@@ -745,13 +770,17 @@ case "$operation" in
             echo "native artifact provenance does not match source, platform, or build key" >&2
             exit 1
         fi
-        if [ ! -f "$libmo" ] ||
+        case "$provenance_goos" in
+            darwin) xcall_sdk_name=xcall_sdk.dylib ;;
+            *) xcall_sdk_name=xcall_sdk.so ;;
+        esac
+        if ! native_libs_present "$root" "$accelerator" ||
            [ ! -d "$root/thirdparties/install/include" ] ||
            [ ! -d "$root/thirdparties/install/lib" ]; then
             echo "native artifact set is incomplete" >&2
             exit 1
         fi
-        if ! libmo_matches_stamp "$stamp" "$libmo" ||
+        if ! native_libs_match_stamp "$stamp" "$root" "$accelerator" ||
            ! thirdparty_matches_stamp "$stamp" "$root" ||
            ! cuda_fatbin_matches_stamp "$stamp" "$root"; then
             echo "native artifact contents do not match provenance" >&2
@@ -765,7 +794,7 @@ case "$operation" in
             echo "cannot inspect native artifact freshness" >&2
             exit 1
         fi
-        if [ "$libmo" -nt "$stamp" ] || [ -n "$newer_thirdparty" ] ||
+        if native_libs_are_newer "$root" "$accelerator" "$stamp" || [ -n "$newer_thirdparty" ] ||
            cuda_fatbin_is_newer "$root" "$stamp"; then
             echo "native artifacts changed after provenance was recorded" >&2
             exit 1

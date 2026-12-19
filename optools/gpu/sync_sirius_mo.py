@@ -23,14 +23,10 @@ import sys
 
 
 MO_MANIFEST = Path(__file__).resolve().with_name("pixi.toml")
-SHARED = (
-    "cuda-version",
-    "libcuvs",
-    "librmm",
-    "gcc_linux-64",
-    "gxx_linux-64",
-    "patchelf",
-)
+# Both profiles cover these platforms; each has its own native compilers.
+PLATFORMS = ("linux-64", "linux-aarch64")
+SHARED = ("cuda-version", "libcuvs", "librmm", "patchelf")
+COMPILERS = ("gcc", "gxx")
 ASSIGNMENT = re.compile(r'^([A-Za-z0-9_-]+)\s*=\s*"([^"\n]+)"\s*(?:#.*)?$')
 SECTION = re.compile(r"^\[([^]]+)\]$")
 CUDA_VIRTUAL = re.compile(r'\bcuda\s*=\s*"([0-9]+(?:\.[0-9]+)?)"')
@@ -62,34 +58,59 @@ def read_dependencies(manifest: Path, section: str) -> dict[str, str]:
     return values
 
 
-def desired_constraints(sirius_manifest: Path) -> dict[str, str]:
+def target_section(platform: str) -> str:
+    return f"target.{platform}.dependencies"
+
+
+def desired_constraints(sirius_manifest: Path) -> dict[str, dict[str, str]]:
+    """Map each MO manifest section to the constraints it takes from Sirius."""
     sirius = read_dependencies(sirius_manifest, "feature.mo.dependencies")
-    # The standalone MO profile is linux-64. Sirius's combined profile also
-    # supports ARM and scopes its compiler packages to their native platform.
-    if "[feature.mo.target.linux-64.dependencies]" in sirius_manifest.read_text():
-        sirius.update(read_dependencies(sirius_manifest, "feature.mo.target.linux-64.dependencies"))
     missing = [name for name in SHARED if name not in sirius]
     if missing:
         raise ValueError(f"{sirius_manifest}: missing shared MO dependencies: {missing}")
-    desired = {name: sirius[name] for name in SHARED}
-    desired["cuda-nvcc"] = sirius["cuda-version"]
+    common = {name: sirius[name] for name in SHARED}
+    common["cuda-nvcc"] = sirius["cuda-version"]
     cuvs = re.fullmatch(r"==([0-9]+)\.([0-9]+)\.[0-9]+", sirius["libcuvs"])
     if not cuvs:
         raise ValueError("Sirius's MO libcuvs version must be an exact major.minor.patch")
-    desired["libraft"] = f"{cuvs.group(1)}.{cuvs.group(2)}.*"
+    common["libraft"] = f"{cuvs.group(1)}.{cuvs.group(2)}.*"
+    desired = {"dependencies": common}
+    for platform in PLATFORMS:
+        native = read_dependencies(sirius_manifest, "feature.mo." + target_section(platform))
+        names = [f"{compiler}_{platform}" for compiler in COMPILERS]
+        missing = [name for name in names if name not in native]
+        if missing:
+            raise ValueError(f"{sirius_manifest}: missing {platform} MO compilers: {missing}")
+        desired[target_section(platform)] = {name: native[name] for name in names}
     return desired
-
-
-def pixi_spec(name: str, constraint: str) -> str:
-    return name + (constraint if constraint[0] in "=<>~!" else "=" + constraint)
 
 
 def declared_cuda(manifest: Path) -> str:
     workspace = manifest.read_text().split("[dependencies]", 1)[0]
-    versions = CUDA_VIRTUAL.findall(workspace)
+    versions = set(CUDA_VIRTUAL.findall(workspace))
     if len(versions) != 1:
-        raise ValueError(f"{manifest}: expected one MO GPU __cuda virtual package")
-    return versions[0]
+        raise ValueError(f"{manifest}: expected one __cuda version for every MO GPU platform")
+    return versions.pop()
+
+
+def set_constraints(manifest: Path, section: str, changes: dict[str, str]) -> None:
+    """Rewrite existing `name = "constraint"` lines of one manifest section."""
+    lines = manifest.read_text().splitlines(keepends=True)
+    in_section = False
+    pending = dict(changes)
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        header = SECTION.fullmatch(stripped)
+        if header:
+            in_section = header.group(1) == section
+            continue
+        assignment = ASSIGNMENT.fullmatch(stripped) if in_section else None
+        if assignment and assignment.group(1) in pending:
+            name = assignment.group(1)
+            lines[index] = f'{name} = "{pending.pop(name)}"\n'
+    if pending:
+        raise ValueError(f"{manifest}: [{section}] lacks {sorted(pending)}")
+    manifest.write_text("".join(lines))
 
 
 def main(argv=None, mo_manifest: Path = MO_MANIFEST) -> int:
@@ -105,38 +126,40 @@ def main(argv=None, mo_manifest: Path = MO_MANIFEST) -> int:
         check=True,
     )
     desired = desired_constraints(args.sirius_manifest)
-    cuda = re.fullmatch(r"([0-9]+\.[0-9]+)\.\*", desired["cuda-version"])
+    cuda = re.fullmatch(r"([0-9]+\.[0-9]+)\.\*", desired["dependencies"]["cuda-version"])
     if not cuda:
         raise ValueError("Sirius's MO cuda-version must pin a major.minor series")
     desired_cuda = cuda.group(1)
     current_cuda = declared_cuda(mo_manifest)
-    current = read_dependencies(mo_manifest, "dependencies")
-    missing = [name for name in desired if name not in current]
-    if missing:
-        raise ValueError(f"{mo_manifest}: missing MO GPU dependencies: {missing}")
-    changes = {name: value for name, value in desired.items() if current[name] != value}
+    changes = {}
+    for section, wanted in desired.items():
+        current = read_dependencies(mo_manifest, section)
+        missing = [name for name in wanted if name not in current]
+        if missing:
+            raise ValueError(f"{mo_manifest}: [{section}] lacks MO GPU dependencies: {missing}")
+        changed = {name: value for name, value in wanted.items() if current[name] != value}
+        for name, value in changed.items():
+            print(f"[{section}] {name}: {current[name]} -> {value}")
+        if changed:
+            changes[section] = changed
     if not changes and current_cuda == desired_cuda:
         print("MO GPU constraints already match Sirius's mo profile")
         return 0
     if current_cuda != desired_cuda:
         print(f"MO platform __cuda: {current_cuda} -> {desired_cuda}")
-    for name, value in changes.items():
-        print(f"{name}: {current[name]} -> {value}")
     if args.check:
         return 1
     if current_cuda != desired_cuda:
-        print(
-            "Update MO's virtual CUDA version first with: pixi workspace platform "
-            f"edit --no-install --manifest-path {mo_manifest} "
-            f"--cuda {desired_cuda} linux-64-cuda13",
-            file=sys.stderr,
+        edits = " && ".join(
+            f"pixi workspace platform edit --no-install --manifest-path {mo_manifest} "
+            f"--cuda {desired_cuda} {platform}-cuda13"
+            for platform in PLATFORMS
         )
+        print(f"Update MO's virtual CUDA version first with: {edits}", file=sys.stderr)
         return 2
-    subprocess.run(
-        ["pixi", "add", "--no-install", "--manifest-path", str(mo_manifest),
-         *(pixi_spec(name, value) for name, value in changes.items())],
-        check=True,
-    )
+    for section, changed in changes.items():
+        set_constraints(mo_manifest, section, changed)
+    subprocess.run(["pixi", "lock", "--manifest-path", str(mo_manifest)], check=True)
     print("MO pixi.toml and pixi.lock updated; verify the GPU-only and combined builds")
     return 0
 

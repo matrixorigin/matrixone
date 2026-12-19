@@ -74,9 +74,22 @@ func TestBootstrapLeaderRetakeStartsNewTermBudget(t *testing.T) {
 		}
 		checkTerm(termA)
 		require.Equal(t, initialDeadline, a.bootstrapCheckDeadline)
+		waitReplicaMembership := func(s *store) {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			membership, err := s.nh.SyncGetShardMembership(ctx, hakeeper.DefaultHAKeeperShardID)
+			require.NoError(t, err)
+			require.Len(t, membership.Nodes, len(stores))
+		}
 
 		transfer := func(from *store, target int, previousTerm uint64) uint64 {
 			t.Helper()
+			// Dragonboat skips an election while the target still has a
+			// committed membership change waiting to be applied. A successful
+			// linearizable membership read on that replica establishes the
+			// applied-state barrier before requesting the transfer.
+			waitReplicaMembership(stores[target])
 			require.NoError(t, from.requestLeaderTransfer(hakeeper.DefaultHAKeeperShardID, uint64(target+1)))
 			var term uint64
 			require.Eventually(t, func() bool {

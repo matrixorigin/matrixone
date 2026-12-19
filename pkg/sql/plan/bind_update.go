@@ -502,6 +502,7 @@ func (builder *QueryBuilder) newSequentialUpdateProjectionBinder(
 func (builder *QueryBuilder) bindUpdateAutomaticValue(col *plan.ColDef, ignore bool) (*plan.Expr, error) {
 	ctx := builder.GetContext()
 	expr := DeepCopyExpr(col.OnUpdate.Expr)
+	restoreStoredTemporalPrecision(expr)
 	if err := replaceFuncId(ctx, expr); err != nil {
 		return nil, err
 	}
@@ -547,6 +548,12 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			return 0, err
 		}
 	}
+	// Mirror the INSERT forward path: record the statement's own IGNORE bit so
+	// shared radix-cast binding routes the write policy correctly (the builder
+	// outlives every RHS bind of this UPDATE). Record the write-statement kind
+	// itself too, so PREPARE-time binding selects the same conversions.
+	builder.isUpdateIgnore = stmt.Ignore
+	builder.isBindingDMLWrite = true
 	onDuplicateAction := plan.Node_FAIL
 	if stmt.Ignore {
 		onDuplicateAction = plan.Node_IGNORE
@@ -2658,36 +2665,32 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			finalProjList = append(finalProjList, changedRowsExpr)
 			updateCtx.ChangedRowsCol = &plan.ColRef{RelPos: finalProjTag, ColPos: changedRowsPos}
 		}
-		if tableDef.Partition != nil && len(tableDef.Partition.PartitionDefs) > 0 {
-			partitionColName := getPartitionColName(tableDef.Partition.PartitionDefs[0].Def)
-			if partitionColPos, ok := finalColName2Idx[alias+"."+partitionColName]; ok {
-				oldPartitionColPos := partitionColPos
-				if _, updated := newColName2Idx[alias+"."+partitionColName]; updated {
-					if partitionColName == tableDef.Pkey.PkeyColName {
-						oldPartitionColPos = oldPkPos
-					} else {
-						oldPartitionColPos = int32(len(finalProjList))
-						oldSelectPos := oldColName2Idx[alias+"."+partitionColName]
-						finalProjList = append(finalProjList, &plan.Expr{
-							Typ: selectNode.ProjectList[oldSelectPos].Typ,
-							Expr: &plan.Expr_Col{Col: &plan.ColRef{
-								RelPos: selectNodeTag,
-								ColPos: oldSelectPos,
-							}},
-						})
-					}
-				}
-				updateCtx.PartitionCols = []plan.ColRef{{
-					RelPos: finalProjTag,
-					ColPos: oldPartitionColPos,
-				}}
-				if oldPartitionColPos != partitionColPos {
-					updateCtx.PartitionCols = append(updateCtx.PartitionCols, plan.ColRef{
-						RelPos: finalProjTag,
-						ColPos: partitionColPos,
+		routingCols := PartitionRoutingColumns(tableDef)
+		var newRouting []plan.ColRef
+		for _, pos := range routingCols {
+			name := tableDef.Cols[pos].Name
+			key := alias + "." + name
+			newPos := finalColName2Idx[key]
+			oldPos := newPos
+			if _, updated := newColName2Idx[key]; updated {
+				if name == tableDef.Pkey.PkeyColName {
+					oldPos = oldPkPos
+				} else {
+					oldPos = int32(len(finalProjList))
+					selectPos := oldColName2Idx[key]
+					finalProjList = append(finalProjList, &plan.Expr{
+						Typ:  selectNode.ProjectList[selectPos].Typ,
+						Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectNodeTag, ColPos: selectPos}},
 					})
 				}
 			}
+			updateCtx.PartitionCols = append(updateCtx.PartitionCols, plan.ColRef{RelPos: finalProjTag, ColPos: oldPos})
+			newRouting = append(newRouting, plan.ColRef{RelPos: finalProjTag, ColPos: newPos})
+		}
+		// Composite layouts carry the complete old and final projection in
+		// schema order. Retain the compact single-column layout for old plans.
+		if len(routingCols) > 1 || len(routingCols) == 1 && updateCtx.PartitionCols[0].ColPos != newRouting[0].ColPos {
+			updateCtx.PartitionCols = append(updateCtx.PartitionCols, newRouting...)
 		}
 		appendMainContext := !isMultiTargetUpdate || physicalTargetOwner[i] == i
 		if isMultiTargetUpdate && appendMainContext {
@@ -6278,6 +6281,14 @@ func irregularIndexAffectedByUpdatedColumnNames(
 			}
 		}
 		return false
+	}
+
+	// A partition move changes the physical posting table even when the
+	// indexed value and source primary key are unchanged.
+	for _, pos := range PartitionRoutingColumns(tableDef) {
+		if columnUpdated(tableDef.Cols[pos].Name) {
+			return true, nil
+		}
 	}
 
 	for _, part := range idxDef.Parts {

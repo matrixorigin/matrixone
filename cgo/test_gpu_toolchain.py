@@ -101,7 +101,7 @@ class GPUContractTest(unittest.TestCase):
 
     def test_all_gpu_make_consumers_use_one_pixi_prefix(self):
         for directory, target in (
-            ("cgo", "usearchex.o"), ("cgo/cuda", "cuda.o"),
+            ("cgo/xcall", "usearch_search.o"), ("cgo/cuda", "cuda.o"),
             ("cgo/cuvs", "helper.o"),
         ):
             with self.subTest(directory=directory):
@@ -114,7 +114,7 @@ class GPUContractTest(unittest.TestCase):
                     isa = "armv8-a" if self.target_arch == "aarch64" else "haswell"
                     self.assertIn(f"-march={isa}", result.stdout)
 
-    def test_incremental_gpu_archive_uses_objects_from_submakes(self):
+    def test_incremental_gpu_build_reruns_submakes(self):
         root = self.project / "cgo"
         root.mkdir()
         for name in ("Makefile", "gpu-toolchain.mk"):
@@ -122,6 +122,9 @@ class GPUContractTest(unittest.TestCase):
         cuda = root / "cuda"
         cuda.mkdir()
         (cuda / "Makefile").write_text("cuda.o:\n\techo cuda > $@\n")
+        xcall = root / "xcall"
+        xcall.mkdir()
+        (xcall / "Makefile").write_text("xcall_sdk.so: ../cuda/cuda.o\n\tcp $< $@\n")
         cuvs = root / "cuvs"
         cuvs.mkdir()
         (cuvs / "Makefile").write_text(
@@ -132,23 +135,21 @@ class GPUContractTest(unittest.TestCase):
 
         def build():
             result = subprocess.run(
-                ["make", "-j4", "OBJS=", "libmo.a"], cwd=root, env=self.env,
+                ["make", "-j4"], cwd=root, env=self.env,
                 text=True, capture_output=True, timeout=30,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return result.stdout
 
-        # Use even-sized members so BSD ar and GNU ar return identical bytes.
         source.write_bytes(b"initial\n")
         build()
+        self.assertEqual((xcall / "xcall_sdk.so").read_bytes(), b"cuda\n")
         # Leave a definite timestamp gap even on a coarse-resolution filesystem.
-        for product in (cuda / "cuda.o", cuvs / "helper.o", cuvs / "libmocuvs.so", root / "libmo.a"):
+        for product in (cuda / "cuda.o", cuvs / "helper.o", cuvs / "libmocuvs.so"):
             os.utime(product, (1, 1))
         source.write_bytes(b"updated\n")
         build()
-        member = subprocess.check_output(["ar", "p", "libmo.a", "helper.o"], cwd=root)
-        self.assertEqual(member, b"updated\n")
-        self.assertNotIn("ar -rcs libmo.a", build())
+        self.assertEqual((cuvs / "libmocuvs.so").read_bytes(), b"updated\n")
 
     def test_shell_consumer_uses_link_only_stubs(self):
         result = self.shell()
@@ -186,7 +187,7 @@ class GPUContractTest(unittest.TestCase):
         for changes in cases:
             with self.subTest(changes=changes):
                 env = dict(self.env, **changes)
-                make = self.make("cgo", "usearchex.o", env=env)
+                make = self.make("cgo/xcall", "usearch_search.o", env=env)
                 self.assertNotEqual(make.returncode, 0)
                 self.assertNotIn("/usr/local/cuda", make.stdout)
                 shell = self.shell(env)
@@ -220,7 +221,7 @@ class GPUContractTest(unittest.TestCase):
         env = dict(self.env, MO_CL_CUDA="0")
         for name in ("PIXI_PROJECT_ROOT", "PIXI_ENVIRONMENT_NAME", "CONDA_PREFIX"):
             env.pop(name)
-        cpu = self.make("cgo", "-B", "usearchex.o", env=env)
+        cpu = self.make("cgo/xcall", "-B", "usearch_search.o", env=env)
         self.assertEqual(cpu.returncode, 0, cpu.stderr)
         self.assertNotIn("nvcc", cpu.stdout)
         env["MO_CL_CUDA"] = "1"

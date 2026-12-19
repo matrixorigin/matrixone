@@ -28,6 +28,18 @@ import (
 // TestGroupSumDecimal64Selection: the group operator's SUM over a Decimal64
 // whose result is a Decimal128 runs on the count-free executor; DISTINCT, a
 // result that needs Decimal256, AVG, and every other caller keep theirs.
+// sumDecimal64Exec is the executor of the definition the group operator
+// uses for SUM over DECIMAL64 and INT64 (groupSum128Def).
+type sumDecimal64Exec = groupAggExec
+
+func newSumDecimal64Exec(mp *mpool.MPool, aggID int64, param types.Type) *sumDecimal64Exec {
+	exec, err := newGroupAggExec(mp, aggID, sum128Def[int64](param), false)
+	if err != nil {
+		panic(err)
+	}
+	return exec
+}
+
 func TestGroupSumDecimal64Selection(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
@@ -46,14 +58,13 @@ func TestGroupSumDecimal64Selection(t *testing.T) {
 	} {
 		exec, err := MakeGroupAgg(mp, tc.aggID, tc.distinct, nil, nil, tc.typ)
 		require.NoError(t, err, tc.name)
-		_, countFree := exec.(*sumDecimal64Exec)
-		require.Equal(t, tc.want, countFree, tc.name)
+		require.Equal(t, tc.want, defName(exec) == "sum128", tc.name)
 		exec.Free()
 	}
 	// A window takes rows back out of its frame and keeps a count for that.
 	exec, err := MakeAgg(mp, AggIdOfSum, false, narrow)
 	require.NoError(t, err)
-	require.IsType(t, &sumDecimal64FastExec{}, exec)
+	requireKernel(t, exec, "sum_decimal64_fast", types.T_decimal128)
 	exec.Free()
 	require.Zero(t, mp.CurrNB())
 }
@@ -179,7 +190,7 @@ func checkSumDecimal64(t *testing.T, mode string, groupCount, rows int, order st
 		require.NoError(t, exec.BatchMerge(partial, 0, all))
 		// Its upper half again, into the lower groups.
 		require.NoError(t, exec.BatchMerge(partial, groupCount/2, all[:groupCount-groupCount/2]))
-		require.NoError(t, exec.Merge(partial, groupCount-1, 0))
+		require.NoError(t, exec.BatchMerge(partial, 0, []uint64{uint64(groupCount-1) + 1}))
 		partial.Free()
 
 		// Save every group and reload it into a fresh executor.
@@ -374,24 +385,20 @@ func TestSumDecimal64PublishesItsRowsOnly(t *testing.T) {
 func TestSumDecimal64PartialCarriesItsRowsOnly(t *testing.T) {
 	mp := mpool.MustNewZero()
 
-	partialOf := func(values ...int64) []byte {
-		exec := sumDecimal64Of(t, mp, values...)
-		defer exec.Free()
-		var partial bytes.Buffer
-		require.NoError(t, exec.SaveIntermediateResultOfChunk(0, &partial))
-		return partial.Bytes()
-	}
 	// Without a NULL group the partial has no NULLs at all, and with one it
-	// grows by the few bytes that mark three rows, not by a chunk's worth.
-	populated := partialOf(5, 6, 7)
-	withNull := partialOf(5, 0, 7)
-	require.Less(t, len(populated), 160)
-	require.Greater(t, len(withNull), len(populated))
-	require.Less(t, len(withNull), len(populated)+64)
+	// marks that row only, not the rest of the chunk.
+	populated := sumDecimal64Of(t, mp, 5, 6, 7)
+	cols := partialColumns(t, populated, 0, mp)
+	require.Equal(t, 3, cols[0].Length())
+	require.False(t, cols[0].HasNull())
+	freeVecs(cols, mp)
+	populated.Free()
 
 	source := sumDecimal64Of(t, mp, 5, 0, 7)
-	var partial bytes.Buffer
-	require.NoError(t, source.SaveIntermediateResultOfChunk(0, &partial))
+	partial := partialColumns(t, source, 0, mp)
+	require.Equal(t, 3, partial[0].Length())
+	require.Equal(t, 1, partial[0].GetNulls().Count())
+	require.LessOrEqual(t, partial[0].GetNulls().Len(), int64(3))
 	// The source is unchanged by the save: its next groups start NULL.
 	require.NoError(t, source.GroupGrow(2))
 	requireSumDecimal64Result(t, mp, source, 5, 0, 7, 0, 0)
@@ -399,7 +406,8 @@ func TestSumDecimal64PartialCarriesItsRowsOnly(t *testing.T) {
 
 	typ := types.New(types.T_decimal64, 15, 2)
 	restored := newSumDecimal64Exec(mp, AggIdOfSum, typ)
-	require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(partial.Bytes()), mp))
+	require.NoError(t, restored.LoadPartial(partial, mp))
+	freeVecs(partial, mp)
 	require.Equal(t, 3, restored.GetNumGroups())
 
 	// A value onto a value, a NULL onto a NULL, a value onto a NULL, and a

@@ -1298,11 +1298,12 @@ func (c *client) createBackendForClaimedState(
 	// to factory I/O. Queue residence before this transition must not consume a
 	// peer-health timeout.
 	state.markStarted()
+	fullDial := state.generation.connectTimedOut
 	c.mu.Unlock()
 	defer c.backendCreate.Done()
 
-	// Create backend using factory with metrics (same as doCreate) without holding the lock.
-	b, err := c.doCreate(state.ctx, backend)
+	// Perform factory I/O outside the client lock.
+	b, err := c.doCreate(state.ctx, backend, fullDial)
 	state.markCompleted(time.Now())
 
 	// Re-acquire lock to add to pool, validating limits again.
@@ -1314,6 +1315,11 @@ func (c *client) createBackendForClaimedState(
 			// waiters without recording a factory or peer failure.
 			c.releaseBackendCreateLocked(backend, state)
 		} else {
+			// A later operation (including remote unlock) must get a chance
+			// to reach a slow peer. Still return this failure to its waiters.
+			if claimActive && moerr.IsMoErrCode(err, moerr.ErrRPCTimeout) {
+				state.generation.connectTimedOut = true
+			}
 			c.failBackendCreateLocked(backend, state, err)
 		}
 		c.mu.Unlock()
@@ -1351,6 +1357,7 @@ func (c *client) createBackendForClaimedState(
 
 	// Add to pool with proper bookkeeping (same as existing creation path)
 	c.mu.backends[backend] = append(c.mu.backends[backend], b)
+	state.generation.connectTimedOut = false
 
 	// Initialize ops if needed (same as existing creation path)
 	if c.mu.ops[backend] == nil {
@@ -1377,9 +1384,9 @@ func (c *client) releaseBackendCreate(backend string, state *backendCreateState)
 const maxBackendGenerationEntries = 4096
 
 type backendGeneration struct {
-	// Keep the allocation non-zero-sized so distinct generations always have
-	// distinct pointer identities.
-	_ byte
+	// Protected by c.mu. Suppress the optional first-dial split for this
+	// remote after budget exhaustion until a backend is published or reset.
+	connectTimedOut bool
 }
 
 type backendCreateState struct {
@@ -1839,7 +1846,7 @@ func (c *client) createBackendLocked(ctx context.Context, backend string) (Backe
 		return nil, moerr.NewBackendClosedNoCtx()
 	}
 
-	b, err := c.doCreate(ctx, backend)
+	b, err := c.doCreate(ctx, backend, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1854,17 +1861,19 @@ func (c *client) createBackendLocked(ctx context.Context, backend string) (Backe
 	return b, nil
 }
 
-func (c *client) doCreate(ctx context.Context, backend string) (Backend, error) {
+func (c *client) doCreate(ctx context.Context, backend string, fullDial bool) (Backend, error) {
 	var b Backend
 	var err error
+	opts := []BackendOption{WithBackendMetrics(c.metrics)}
+	if fullDial {
+		// Override only the first-dial cap. Explicit per-attempt and total
+		// timeouts still apply, including any shorter caller configuration.
+		opts = append(opts, WithBackendInitialDialTimeout(0))
+	}
 	if factory, ok := c.factory.(ContextBackendFactory); ok {
-		b, err = factory.CreateWithContext(
-			ctx,
-			backend,
-			WithBackendMetrics(c.metrics),
-		)
+		b, err = factory.CreateWithContext(ctx, backend, opts...)
 	} else {
-		b, err = c.factory.Create(backend, WithBackendMetrics(c.metrics))
+		b, err = c.factory.Create(backend, opts...)
 	}
 	if err != nil {
 		// Generation and lifecycle cancellation is local scheduler evidence, not

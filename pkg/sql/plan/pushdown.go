@@ -122,7 +122,7 @@ func (builder *QueryBuilder) tryRewriteLeftJoinNullFilter(
 			found = true
 			continue
 		}
-		if exprRefsAnyTag(filter, rightTags) {
+		if exprRefsAnyTag(filter, rightTags) || ContainsVolatileFunction(filter) {
 			return nodeID, false
 		}
 		kept = append(kept, filter)
@@ -319,11 +319,7 @@ func (builder *QueryBuilder) canPushTablesDatabaseFilter(node *plan.Node, filter
 		}
 	}
 	if node.NodeType != plan.Node_UNION_ALL || len(node.BindingTags) != 1 || col.RelPos != node.BindingTags[0] ||
-		len(node.ViewPath) == 0 || len(node.Children) != 2 {
-		return false
-	}
-	owner := node.ViewPath[len(node.ViewPath)-1]
-	if !strings.EqualFold(owner.GetDatabaseName(), INFORMATION_SCHEMA) || !strings.EqualFold(owner.GetViewName(), "tables") {
+		len(node.Children) != 2 || !inInformationSchemaTables(node) {
 		return false
 	}
 	for _, child := range node.Children {
@@ -332,6 +328,14 @@ func (builder *QueryBuilder) canPushTablesDatabaseFilter(node *plan.Node, filter
 		}
 	}
 	return true
+}
+
+func inInformationSchemaTables(node *plan.Node) bool {
+	if len(node.ViewPath) == 0 {
+		return false
+	}
+	owner := node.ViewPath[len(node.ViewPath)-1]
+	return strings.EqualFold(owner.GetDatabaseName(), INFORMATION_SCHEMA) && strings.EqualFold(owner.GetViewName(), "tables")
 }
 
 func passesTablesColumn(node *plan.Node, column *plan.Expr) bool {
@@ -1410,7 +1414,7 @@ func (builder *QueryBuilder) rewriteOneFilteringOrOfExists(
 
 	branchKeys := make([][]existenceJoinKey, len(markNodes))
 	for i, markNode := range markNodes {
-		if builder.planSubtreeContainsVolatile(markNode.Children[1]) {
+		if builder.planSubtreeContainsVolatile(markNode.Children[1], nil) {
 			return nodeID, false
 		}
 		keys, ok := builder.extractExistenceJoinKeys(markNode)
@@ -1446,60 +1450,135 @@ func collectPositiveExistenceMarkTags(expr *plan.Expr, tags *[]int32) bool {
 	return true
 }
 
-func (builder *QueryBuilder) planSubtreeContainsVolatile(nodeID int32) bool {
+// Before remapAllColRefs, aggregate result len(GroupBy)+i is still identified
+// by (aggregateTag, i). Track these global references through the unary path
+// from EXISTS to its first aggregate. A nil demand means keep every output.
+type existenceDemand struct {
+	owner     *BindContext
+	refs      map[[2]int32]bool
+	discarded [][2]int32
+}
+
+func (d *existenceDemand) observe(expr *plan.Expr) bool {
+	if ContainsVolatileFunction(expr) {
+		return true
+	}
+	_ = plan.VisitExprTree(expr, func(e *plan.Expr) error {
+		if col := e.GetCol(); col != nil {
+			d.refs[[2]int32{col.RelPos, col.ColPos}] = true
+		}
+		return nil
+	})
+	return false
+}
+
+func (d *existenceDemand) volatile(node *plan.Node) (bool, *existenceDemand) {
+	if d == nil || len(node.Children) != 1 || len(node.SourceStep) != 0 ||
+		node.RankOption != nil || node.ExtraOptions != "" || node.SampleFunc != nil {
+		return nodeHasExecutionExpr(node, ContainsVolatileFunction), nil
+	}
+
+	local := *node
+	var outputs []*plan.Expr
+	var tag int32
+	switch {
+	case node.NodeType == plan.Node_PROJECT && len(node.BindingTags) == 1:
+		outputs, tag = node.ProjectList, node.BindingTags[0]
+		local.ProjectList = nil
+	case node.NodeType == plan.Node_AGG && len(node.BindingTags) == 2:
+		outputs, tag = node.AggList, node.BindingTags[1]
+		local.AggList = nil
+	case node.NodeType == plan.Node_WINDOW && len(node.BindingTags) == 1:
+		// Check the window result after local filters have registered their references.
+		local.WinSpecList = nil
+	case node.NodeType == plan.Node_FILTER || node.NodeType == plan.Node_SORT || node.NodeType == plan.Node_PARTITION:
+	default:
+		// DISTINCT and other opaque consumers may need the complete row.
+		return nodeHasExecutionExpr(node, ContainsVolatileFunction), nil
+	}
+
+	// Local expressions (including HAVING, sort keys and page bounds) can
+	// demand outputs even when the parent discards the entire SELECT list.
+	if nodeHasExecutionExpr(&local, d.observe) {
+		return true, nil
+	}
+	for i, expr := range outputs {
+		ref := [2]int32{tag, int32(i)}
+		if !d.refs[ref] {
+			if node.NodeType == plan.Node_AGG {
+				d.discarded = append(d.discarded, ref)
+			}
+			continue
+		}
+		if d.observe(expr) {
+			return true, nil
+		}
+	}
+	if node.NodeType == plan.Node_AGG {
+		return false, nil // Check all inputs below the aggregate.
+	}
+	return false, d
+}
+
+// For aggregate pull-up under EXISTS or NOT EXISTS, only local CTE producers
+// contribute per-invocation volatility. The enclosing block owns publication
+// of its CTEs on the join path.
+func (builder *QueryBuilder) planSubtreeContainsVolatile(nodeID int32, demand *existenceDemand) bool {
+	var uses map[int32]int
+	if demand != nil {
+		demand.refs = make(map[[2]int32]bool)
+		demand.discarded = nil
+		// This subquery has not yet been attached to a statement step.
+		uses = builder.nodeUseCounts(append([]int32{nodeID}, builder.qry.Steps...))
+	}
 	visited := make(map[int32]bool)
-	var visit func(int32) bool
-	visit = func(currentID int32) bool {
+	var visit func(int32, *existenceDemand) bool
+	visit = func(currentID int32, required *existenceDemand) bool {
 		if currentID < 0 || int(currentID) >= len(builder.qry.Nodes) || visited[currentID] {
 			return false
 		}
 		visited[currentID] = true
 		node := builder.qry.Nodes[currentID]
-		expressions := [][]*plan.Expr{
-			node.OnList,
-			node.FilterList,
-			node.ProjectList,
-			node.GroupBy,
-			node.AggList,
-			node.WinSpecList,
-			node.TblFuncExprList,
-			node.BlockFilterList,
-			node.FillVal,
-			node.OnUpdateExprs,
-			node.TimeWindowPartitionBy,
+		if node == nil {
+			return false
 		}
-		for _, list := range expressions {
-			for _, expr := range list {
-				if ContainsVolatileFunction(expr) {
-					return true
-				}
+		if uses[currentID] > 1 {
+			required = nil
+		}
+		volatile, childDemand := required.volatile(node)
+		if volatile {
+			return true
+		}
+		if childDemand != nil && node.NodeType == plan.Node_WINDOW {
+			ref := [2]int32{node.BindingTags[0], node.WindowIdx}
+			if input, ok := builder.prunedWindowInput(node, childDemand.refs[ref]); ok {
+				return visit(input, childDemand)
 			}
-		}
-		for _, expr := range []*plan.Expr{
-			node.Limit,
-			node.Offset,
-			node.Interval,
-			node.Sliding,
-			node.Timestamp,
-			node.WEnd,
-		} {
-			if expr != nil && ContainsVolatileFunction(expr) {
-				return true
-			}
-		}
-		for _, orderBy := range node.OrderBy {
-			if ContainsVolatileFunction(orderBy.Expr) {
+			if anyExecutionExpr(childDemand.observe, node.WinSpecList...) {
 				return true
 			}
 		}
 		for _, childID := range node.Children {
-			if visit(childID) {
+			if visit(childID, childDemand) {
+				return true
+			}
+		}
+		for _, step := range node.SourceStep {
+			if step < 0 || int(step) >= len(builder.qry.Steps) {
+				continue
+			}
+			producer := builder.qry.Steps[step]
+			if bound := builder.semanticCTESinks[producer]; demand != nil &&
+				bound != nil && !bound.ref.declaredIn(demand.owner) {
+				continue
+			}
+			if visit(producer, nil) {
 				return true
 			}
 		}
 		return false
 	}
-	return visit(nodeID)
+	return visit(nodeID, demand)
 }
 
 func (builder *QueryBuilder) extractExistenceJoinKeys(markNode *plan.Node) ([]existenceJoinKey, bool) {
@@ -1660,7 +1739,10 @@ func (builder *QueryBuilder) pushdownTopThroughLeftJoin(nodeID int32) {
 	}
 
 	//before join order, only left join
-	if joinnode.JoinType != plan.Node_LEFT || builder.joinOwnsConstantDiagnostic(joinnode) {
+	// TopN can cut off ON evaluation for later left rows. Keep any predicate
+	// whose errors or side effects belong to that evaluation domain.
+	if joinnode.JoinType != plan.Node_LEFT || builder.joinOwnsConstantDiagnostic(joinnode) ||
+		!areTruncationSafePredicates(joinnode.OnList) {
 		goto END
 	}
 
@@ -1827,6 +1909,13 @@ func (builder *QueryBuilder) pushdownLimitToTableScan(nodeID int32) {
 	}
 	if node.NodeType == plan.Node_PROJECT && len(node.Children) > 0 &&
 		(node.Limit != nil || node.Offset != nil) {
+		for _, expr := range node.ProjectList {
+			if ContainsVolatileFunction(expr) {
+				// Moving pagination below the projection would skip volatile
+				// evaluations for rows beyond the requested window.
+				return
+			}
+		}
 		child := builder.qry.Nodes[node.Children[0]]
 		if (child.NodeType == plan.Node_TABLE_SCAN && !scanHasFullTextBooleanComposition(child)) ||
 			builder.canPushLimitToSort(node, child) {
@@ -1840,6 +1929,16 @@ func (builder *QueryBuilder) pushdownLimitToTableScan(nodeID int32) {
 			// Compilation retains the global LIMIT at the function scan.
 			// Only a serial numeric producer also uses it to cap generation.
 			child.Limit, node.Limit = node.Limit, nil
+		} else if canPushLimitToCallbackUdtf(node, child) {
+			// A callback table function stops calling NEXTFUNC once it
+			// has made the rows LIMIT and OFFSET read. The LIMIT stays
+			// above it as well: compilation keeps a pushed LIMIT at the
+			// function scan, and the project keeps an OFFSET.
+			if node.Offset == nil {
+				child.Limit, node.Limit = node.Limit, nil
+			} else if limit, ok := buildCandidateLimit(node.Limit, node.Offset); ok {
+				child.Limit = limit
+			}
 		} else if node.Offset == nil &&
 			child.NodeType == plan.Node_FUNCTION_SCAN &&
 			child.TableDef != nil && child.TableDef.TblFunc != nil &&
@@ -1856,6 +1955,30 @@ func (builder *QueryBuilder) pushdownLimitToTableScan(nodeID int32) {
 			}
 		}
 	}
+}
+
+// canPushLimitToCallbackUdtf says whether the LIMIT of project can cap a
+// callback table function's rows: the function is called once, from
+// constant arguments (not per row of another FROM item), and the project
+// passes its rows through in order.
+func canPushLimitToCallbackUdtf(project, scan *plan.Node) bool {
+	if scan.NodeType != plan.Node_FUNCTION_SCAN ||
+		scan.GetTableDef().GetTblFunc().GetName() != UdtfFunctionName ||
+		len(scan.Children) != 0 || !plainUnboundedInputNode(scan) ||
+		project.Limit == nil || len(project.Children) != 1 || project.RankOption != nil ||
+		len(project.OrderBy) != 0 || len(project.FilterList) != 0 || project.ExtraOptions != "" {
+		return false
+	}
+	// A literal LIMIT 0 on the project lets compilation skip the producer.
+	if limit, ok := getLiteralUint64(project.Limit); ok && limit == 0 {
+		return false
+	}
+	for _, arg := range scan.TblFuncExprList {
+		if exprHasColRef(arg) || hasCorrCol(arg) {
+			return false
+		}
+	}
+	return true
 }
 
 func canPushLimitToGenerateSeries(project, scan *plan.Node) bool {

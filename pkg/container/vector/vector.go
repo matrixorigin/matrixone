@@ -1627,6 +1627,17 @@ func (c *vectorBinaryCursor) readUint32() (uint32, error) {
 	return types.DecodeUint32(value), nil
 }
 
+func (c *vectorBinaryCursor) readSized() ([]byte, error) {
+	size, err := c.readUint32()
+	if err != nil {
+		return nil, err
+	}
+	if uint64(size) > uint64(math.MaxInt) {
+		return nil, moerr.NewInvalidInputNoCtx("vector buffer exceeds platform limit")
+	}
+	return c.read(int(size))
+}
+
 func decodeVectorBinaryLayout(
 	data []byte,
 	validateValues bool,
@@ -1647,25 +1658,15 @@ func decodeVectorBinaryLayout(
 		}
 		return vectorBinaryLayout{}, moerr.NewInvalidInputNoCtx("vector length exceeds platform limit")
 	}
-	readSized := func() ([]byte, error) {
-		size, err := cursor.readUint32()
-		if err != nil {
-			return nil, err
-		}
-		if uint64(size) > uint64(math.MaxInt) {
-			return nil, moerr.NewInvalidInputNoCtx("vector buffer exceeds platform limit")
-		}
-		return cursor.read(int(size))
-	}
-	vectorData, err := readSized()
+	vectorData, err := cursor.readSized()
 	if err != nil {
 		return vectorBinaryLayout{}, err
 	}
-	area, err := readSized()
+	area, err := cursor.readSized()
 	if err != nil {
 		return vectorBinaryLayout{}, err
 	}
-	nullData, err := readSized()
+	nullData, err := cursor.readSized()
 	if err != nil {
 		return vectorBinaryLayout{}, err
 	}
@@ -1730,21 +1731,11 @@ func decodeVectorBinarySplitLayout(
 		return vectorBinaryLayout{}, moerr.NewInvalidInputNoCtx("invalid split vector data section")
 	}
 	cursor = vectorBinaryCursor{data: tail}
-	readSized := func() ([]byte, error) {
-		size, err := cursor.readUint32()
-		if err != nil {
-			return nil, err
-		}
-		if uint64(size) > uint64(math.MaxInt) {
-			return nil, moerr.NewInvalidInputNoCtx("vector buffer exceeds platform limit")
-		}
-		return cursor.read(int(size))
-	}
-	area, err := readSized()
+	area, err := cursor.readSized()
 	if err != nil {
 		return vectorBinaryLayout{}, err
 	}
-	nullData, err := readSized()
+	nullData, err := cursor.readSized()
 	if err != nil {
 		return vectorBinaryLayout{}, err
 	}
@@ -2129,7 +2120,7 @@ func (v *Vector) UnmarshalWithReader(r io.Reader, mp *mpool.MPool) (retErr error
 
 // readNullsWithReader reads the null bitmap straight into words allocated
 // from the vector's pool: one copy, from the reader into the bitmap.
-func (v *Vector) readNullsWithReader(r io.Reader, _ *mpool.MPool) error {
+func (v *Vector) readNullsWithReader(r io.Reader, mp *mpool.MPool) error {
 	size, err := types.ReadInt32(r)
 	if err != nil {
 		return err
@@ -2141,6 +2132,12 @@ func (v *Vector) readNullsWithReader(r io.Reader, _ *mpool.MPool) error {
 		return err
 	}
 	if size == 0 {
+		// A stream can alternate nullable and non-null batches. Keep at
+		// most one page of owned bitmap storage, with no visible bits.
+		b := v.nsp.GetBitmap()
+		if b.MPool() == mp && mp != nil && b.CapWords() <= 4*mpool.KB/8 {
+			return v.nsp.InitWithSize(0, mp)
+		}
 		v.nsp.Reset()
 		return nil
 	}
@@ -5224,6 +5221,35 @@ func (v *Vector) WindowInto(w *Vector, start, end int) error {
 	return v.readOnlyWindowInto(w, start, end)
 }
 
+// ReferenceInto makes w a read-only FLAT reference to memory it does not own,
+// such as a native function's output: length rows of typ whose values are
+// in data (varlena headers for a varlena type, with their payloads in area),
+// and whose rows set in nullWords, which covers nullBits rows, are NULL. It
+// allocates nothing, so one w can be reused for every batch. w must be
+// read-only and must not own its nulls bitmap; whatever it referenced before
+// is dropped. The memory must stay alive and unchanged while w is in use.
+func ReferenceInto(w *Vector, typ types.Type, length int, data, area []byte, nullWords []uint64, nullBits int) error {
+	if !w.IsReadOnly() || !w.nsp.IsReadOnly() {
+		return moerr.NewInternalErrorNoCtx("vector reference target owns memory")
+	}
+	if length < 0 || len(data) < length*typ.TypeSize() || nullBits < 0 || nullBits > length ||
+		len(nullWords) < (nullBits+63)/64 || (!typ.IsVarlen() && len(area) != 0) {
+		return moerr.NewInvalidInputNoCtxf("invalid vector reference: %d rows of %s over %d data bytes, %d area bytes, %d null bits in %d words",
+			length, typ.String(), len(data), len(area), nullBits, len(nullWords))
+	}
+	*w = Vector{typ: typ, class: FLAT, length: length}
+	if length != 0 {
+		w.data = data[: length*typ.TypeSize() : length*typ.TypeSize()]
+	}
+	if typ.IsVarlen() {
+		w.area = area
+	}
+	if nullBits != 0 {
+		w.nsp.InitReadOnlyWords(nullWords, nullBits)
+	}
+	return nil
+}
+
 // readOnlyWindowInto makes w a read-only reference to [start, end) of v's
 // memory. Row metadata is copied. A DICT vector with a pool is flattened
 // first: a later flatten would free the codes the window reads. A DICT vector
@@ -6538,6 +6564,26 @@ func (v *Vector) alloc(mp *mpool.MPool, size int) ([]byte, error) {
 		return nil, err
 	}
 	return v.mp.Alloc(size, true)
+}
+
+// ShrinkData cuts the fixed-width buffer of a flat vector down to size bytes
+// and returns the rest to mp, the vector's own pool. headroom covers the copy
+// this may need (see MPool.Shrink). size is raised to what the vector's rows
+// take. The area and the null bitmap are not changed, and neither is a vector
+// of another class. On error the vector is unchanged.
+func (v *Vector) ShrinkData(size int, mp *mpool.MPool, headroom *mpool.Headroom) error {
+	if err := v.checkPool(mp); err != nil {
+		return err
+	}
+	if v.class != FLAT {
+		return nil
+	}
+	data, err := v.mp.Shrink(v.data, max(size, v.length*v.typ.TypeSize()), headroom)
+	if err != nil {
+		return err
+	}
+	v.data = data
+	return nil
 }
 
 func (v *Vector) growData(mp *mpool.MPool, size int) ([]byte, error) {

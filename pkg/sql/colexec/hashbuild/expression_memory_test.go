@@ -30,7 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestRecoveryProjectionPreservesLogicalVarlenaMultiplicity(t *testing.T) {
+func TestRecoveryProjectionCountsBroadcastValueOnce(t *testing.T) {
 	mp := mpool.MustNewZero()
 	const rows = 4
 	payload := strings.Repeat("x", 64)
@@ -43,13 +43,10 @@ func TestRecoveryProjectionPreservesLogicalVarlenaMultiplicity(t *testing.T) {
 	bat.Vecs[0] = constant
 	bat.SetRowCount(rows)
 
-	selected, err := projectedSelectedRange(bat, 0, rows)
+	projection, err := (&HashmapBuilder{}).projectRetainedRecovery(bat)
 	require.NoError(t, err)
-	require.Equal(t, uint64(rows*(types.VarlenaSize+len(payload))), selected)
-
-	selected, err = projectedSelectedRange(bat, 2, 2)
-	require.NoError(t, err)
-	require.Equal(t, uint64(2*(types.VarlenaSize+len(payload))), selected)
+	require.Equal(t, rows, projection.maxRows)
+	require.Equal(t, uint64(types.VarlenaSize+len(payload)), projection.rowBytes)
 }
 
 func TestRecoveryProjectionTreatsBroadcastConstNullAsZeroPayload(t *testing.T) {
@@ -71,8 +68,7 @@ func TestRecoveryProjectionTreatsBroadcastConstNullAsZeroPayload(t *testing.T) {
 	projection, err := (&HashmapBuilder{}).projectRetainedRecovery(window)
 	require.NoError(t, err)
 	require.Equal(t, 2, projection.maxRows)
-	require.Equal(t, uint64(2*types.VarlenaSize), projection.maxSelected)
-	require.Equal(t, projection.maxSelected, projection.nextTailSelected)
+	require.Equal(t, uint64(types.VarlenaSize), projection.rowBytes)
 
 	window.FreeWindow()
 	source.Clean(mp)
@@ -93,16 +89,10 @@ func TestRecoveryProjectionIgnoresReusableConstNullArea(t *testing.T) {
 	source.Vecs[0] = constant
 	source.SetRowCount(4)
 
-	physical, selected, err := unionBatchAreaProjection(constant, 0, 4)
-	require.NoError(t, err)
-	require.Zero(t, physical)
-	require.Zero(t, selected)
-
 	projection, err := (&HashmapBuilder{}).projectRetainedRecovery(source)
 	require.NoError(t, err)
 	require.Equal(t, 4, projection.maxRows)
-	require.Equal(t, uint64(4*types.VarlenaSize), projection.maxSelected)
-	require.Equal(t, projection.maxSelected, projection.nextTailSelected)
+	require.Equal(t, uint64(types.VarlenaSize), projection.rowBytes)
 
 	source.Clean(mp)
 	require.Zero(t, mp.CurrNB())
@@ -138,7 +128,7 @@ func TestRecoveryProjectionRejectsMissingPhysicalRows(t *testing.T) {
 			source.Vecs[0] = test.vec(t, mp)
 			source.SetRowCount(test.rows)
 
-			_, err := projectedSelectedRange(source, 0, test.rows)
+			_, err := (&HashmapBuilder{}).projectRetainedRecovery(source)
 			require.ErrorIs(t, err, process.ErrExecutionResourceInvalid)
 
 			source.Clean(mp)
@@ -160,12 +150,10 @@ func TestRecoveryProjectionUsesIncrementalPartialTail(t *testing.T) {
 
 	builder := HashmapBuilder{}
 	builder.Batches.Buf = []*batch.Batch{tail}
-	builder.retainedSpillTailSelected = 3 * 8
 	projection, err := builder.projectRetainedRecovery(source)
 	require.NoError(t, err)
 	require.Equal(t, 7, projection.maxRows)
-	require.Equal(t, uint64(7*8), projection.maxSelected)
-	require.Equal(t, uint64(7*8), projection.nextTailSelected)
+	require.Equal(t, uint64(8), projection.rowBytes)
 }
 
 func TestExpressionRecoveryIncludesReplacementOverlap(t *testing.T) {

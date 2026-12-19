@@ -188,7 +188,7 @@ func TestDirectGroupingSetCountFilter(t *testing.T) {
 		}, false},
 		{"nullable count", func(filter *planpb.Node, branches []groupingSetBranch) {
 			pos := filter.FilterList[0].GetF().Args[0].GetCol().ColPos
-			branches[1].agg.AggList[pos].GetF().Func.ObjName = "count"
+			branches[1].agg.AggList[pos].GetF().Func = aggObjectRef("count")
 		}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {

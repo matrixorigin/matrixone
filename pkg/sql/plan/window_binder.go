@@ -46,6 +46,8 @@ type windowFuncExprBinder interface {
 	mysqlSpecialOrderKey(*plan.Expr, *plan.Type) (*plan.Expr, error)
 	GetContext() context.Context
 	GetProcess() *process.Process
+	isUdaCall(string) (bool, error)
+	bindUdaCall(string, *tree.FuncExpr, int32) (*plan.Expr, error)
 }
 
 const maxWindowsPerQueryBlock = 127
@@ -185,6 +187,8 @@ func findNestedWindowFuncName(expr tree.Expr) (string, bool) {
 	switch e := expr.(type) {
 	case nil:
 		return "", false
+	case *tree.ValueOf:
+		return findNestedWindowFuncName(e.Call)
 	case *tree.FuncExpr:
 		if e.WindowSpec != nil {
 			return windowFuncAstName(e), true
@@ -1300,7 +1304,7 @@ func yearWindowFrameIntegerDistance(ctx context.Context, proc *process.Process, 
 		// Floor maps every negative offset to a negative distance, so the
 		// executor's non-negative RANGE validation already rejects the
 		// original value.
-		return bindFuncExprImplByPlanExpr(ctx, proc, "floor", []*plan.Expr{e}, true, nil, nil, false)
+		return bindFuncExprImplByPlanExpr(ctx, proc, "floor", []*plan.Expr{e}, true, nil, nil, false, nil)
 	}
 	// Ceiling is the directional reduction for valid offsets, but it lifts
 	// every negative offset in (-1, 0) to zero, which slips past the
@@ -1311,16 +1315,16 @@ func yearWindowFrameIntegerDistance(ctx context.Context, proc *process.Process, 
 	// numeric value" rejection, while valid offsets keep their exact
 	// ceiling.
 	negative, err := bindFuncExprImplByPlanExpr(ctx, proc, "<",
-		[]*plan.Expr{e, makeYearFrameGuardLiteral(0)}, true, nil, nil, false)
+		[]*plan.Expr{e, makeYearFrameGuardLiteral(0)}, true, nil, nil, false, nil)
 	if err != nil {
 		return nil, err
 	}
-	ceiling, err := bindFuncExprImplByPlanExpr(ctx, proc, "ceiling", []*plan.Expr{e}, true, nil, nil, false)
+	ceiling, err := bindFuncExprImplByPlanExpr(ctx, proc, "ceiling", []*plan.Expr{e}, true, nil, nil, false, nil)
 	if err != nil {
 		return nil, err
 	}
 	return bindFuncExprImplByPlanExpr(ctx, proc, "if",
-		[]*plan.Expr{negative, makeYearFrameGuardLiteral(-1), ceiling}, true, nil, nil, false)
+		[]*plan.Expr{negative, makeYearFrameGuardLiteral(-1), ceiling}, true, nil, nil, false, nil)
 }
 
 // makeYearFrameGuardLiteral builds the signed guard literal for the
@@ -1442,7 +1446,16 @@ func bindWindowFuncExpr(b windowFuncExprBinder, ctx *BindContext, funcName strin
 	}
 
 	// window function
-	windowFunc, err := b.bindPreparedNumericFuncExpr(funcName, windowArgs, depth)
+	isUda, err := b.isUdaCall(funcName)
+	if err != nil {
+		return nil, err
+	}
+	var windowFunc *plan.Expr
+	if isUda {
+		windowFunc, err = b.bindUdaCall(funcName, astExpr, depth)
+	} else {
+		windowFunc, err = b.bindPreparedNumericFuncExpr(funcName, windowArgs, depth)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1494,6 +1507,11 @@ func bindWindowFuncExpr(b windowFuncExprBinder, ctx *BindContext, funcName strin
 	// typed decay shape and the event-time ORDER BY rules (§7).
 	if function.GetFunctionIsWinEwmFunByName(strings.ToLower(funcName)) {
 		if err := validateEwmWindowCallSignatures(b.GetContext(), funcName, windowFunc, w); err != nil {
+			return nil, err
+		}
+	}
+	if !isUda {
+		if err := SplitAggregateConfig(b.GetContext(), windowFunc.GetF()); err != nil {
 			return nil, err
 		}
 	}
@@ -1690,6 +1708,8 @@ func hasWindowFrameParam(expr tree.Expr) bool {
 	case *tree.Subquery:
 		// A frame bound cannot be folded through a subquery safely.
 		return true
+	case *tree.ValueOf:
+		return hasWindowFrameParam(expr.Call)
 	case *tree.FuncExpr:
 		return hasWindowFrameParamInExprs(expr.Exprs) || hasWindowFrameParamInOrderBy(expr.OrderBy)
 	case *tree.ExprList:

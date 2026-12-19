@@ -21,6 +21,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -116,6 +117,12 @@ func (external *External) Prepare(proc *process.Process) error {
 			param.Extern = &tree.ExternParam{}
 			if err := json.Unmarshal([]byte(param.CreateSql), param.Extern); err != nil {
 				return err
+			}
+			if param.Extern.HiveTable != nil {
+				if param.Extern.Format != tree.HiveCatalogWireFormat || param.Extern.HiveFiles == nil {
+					return moerr.NewInvalidInput(proc.Ctx, "incomplete Hive catalog scan descriptor")
+				}
+				param.Extern.Format = tree.PARQUET
 			}
 			if err := plan2.InitS3Param(param.Extern); err != nil {
 				return err
@@ -365,6 +372,13 @@ func (external *External) Call(proc *process.Process) (vm.CallResult, error) {
 			param.Fileparam.FileIndex++
 		}
 
+		if external.HiveRuntimeEnabled && external.skipHiveFile(proc) {
+			external.finishCurrentFile(param)
+			if param.Fileparam.End {
+				break
+			}
+			continue
+		}
 		fileEmpty, err := external.reader.Open(param, proc)
 		if err != nil {
 			external.reader.Close()
@@ -574,19 +588,31 @@ func readFile(param *ExternalParam, proc *process.Process) (io.ReadCloser, error
 }
 
 func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCols []*plan.ColDef) ([]int64, error) {
+	offsets, _, err := readFileOffset(param, mcpu, fileSize, visibleCols, false, nil)
+	return offsets, err
+}
+
+// ReadFileOffsetWithProof serves the same logical LOAD source across a lock
+// promotion retry. The caller must match the source and its authorization. A
+// nil previous proof requests capture. A supplied proof is only tried once.
+func ReadFileOffsetWithProof(param *tree.ExternParam, mcpu int, fileSize int64, visibleCols []*plan.ColDef, previous *StrictCSVRangeProof) ([]int64, *StrictCSVRangeProof, error) {
+	return readFileOffset(param, mcpu, fileSize, visibleCols, previous == nil, previous)
+}
+
+func readFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCols []*plan.ColDef, capture bool, previous *StrictCSVRangeProof) ([]int64, *StrictCSVRangeProof, error) {
 	ctx := param.Ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if crt.GetCompressType(param.CompressType, param.Filepath) != tree.NOCOMPRESS {
-		return nil, moerr.NewInvalidInputf(ctx, "parallel read is not supported for compressed file %s", param.Filepath)
+		return nil, nil, moerr.NewInvalidInputf(ctx, "parallel read is not supported for compressed file %s", param.Filepath)
 	}
 	fs, readPath, err := plan2.GetForETLWithType(param, param.Filepath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer plan2.CloseETLWithType(param, param.Filepath, fs)
 	// A field token can hide a physical line terminator, including one
@@ -595,36 +621,78 @@ func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCo
 	if !param.Strict && nonStrictFieldTerminatorConflict(param) {
 		if param.Ctx != nil {
 			if err := param.Ctx.Err(); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
-		return []int64{param.FileStartOff, -1}, nil
+		return []int64{param.FileStartOff, -1}, nil, nil
 	}
 	source := strictOffsetSource{fs: fs, path: readPath}
 	if err := source.bind(ctx, param, mcpu, fileSize); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	arr, err := readFileOffsets(ctx, param, mcpu, fileSize, visibleCols, source)
+	var arr []int64
+	reused := source.bound != nil && previous.matches(source, param, mcpu, visibleCols)
+	if reused && param.FileStartOff == 0 {
+		// For IGNORE, bind has already checked the start with a current
+		// conditional read. Otherwise exercise If-Match before trusting HEAD.
+		trial := source.scan(ctx, 0, 1, func(r io.Reader) error {
+			var first [1]byte
+			_, err := io.ReadFull(r, first[:])
+			return err
+		})
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, nil, ctxErr
+		}
+		if err := trial.objectChanged(); err != nil {
+			return nil, nil, err
+		}
+		if trial.unsupported() {
+			source.bound = nil
+		}
+		reused = !trial.failed()
+	}
+
+	var provedCuts int
+	var count *int
+	if capture {
+		count = &provedCuts
+	}
+	if reused {
+		arr = slices.Clone(previous.offsets)
+	} else {
+		arr, err = readFileOffsets(ctx, param, mcpu, fileSize, visibleCols, source, count)
+	}
 	if source.bound == nil || (err != nil && err != errStrictConditionalUnsupported) {
-		return arr, err
+		return arr, nil, err
 	}
 	if err == nil {
-		current, err := source.checkCurrent(ctx)
+		current, sameVersion, err := source.checkCurrent(ctx)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if current {
-			return arr, nil
+			if reused && !sameVersion {
+				return nil, nil, fileservice.ErrObjectChanged
+			}
+			if capture && sameVersion && provedCuts == mcpu-1 {
+				proof := newStrictCSVRangeProof(source, param, mcpu, visibleCols, arr)
+				if err := ctx.Err(); err != nil {
+					return nil, nil, err
+				}
+				return arr, proof, nil
+			}
+			return arr, nil, nil
 		}
 	}
 
 	// A lost conditional capability or an inconclusive final HEAD invalidates
 	// the entire trial. Start at FileStartOff with fresh probe state.
 	source.bound = nil
-	return readFileOffsets(ctx, param, mcpu, fileSize, visibleCols, source)
+	arr, err = readFileOffsets(ctx, param, mcpu, fileSize, visibleCols, source, nil)
+	return arr, nil, err
 }
 
-func readFileOffsets(ctx context.Context, param *tree.ExternParam, mcpu int, fileSize int64, visibleCols []*plan.ColDef, source strictOffsetSource) ([]int64, error) {
+func readFileOffsets(ctx context.Context, param *tree.ExternParam, mcpu int, fileSize int64, visibleCols []*plan.ColDef, source strictOffsetSource, provedCuts *int) ([]int64, error) {
 	fs, readPath := source.fs, source.path
 	offsets := []int64{param.FileStartOff}
 	batchSize := (fileSize - param.FileStartOff) / int64(mcpu)
@@ -633,6 +701,8 @@ func readFileOffsets(ctx context.Context, param *tree.ExternParam, mcpu int, fil
 	legacyBoundary := param.Format != tree.CSV
 	requiresVerifiedBoundaries := false
 	tryParallelProof := source.bound != nil
+	tryWindow := param.CSVRecordLimit > 0 && param.CSVRecordLimit == source.config.MaxRecordSize &&
+		param.CSVRecordLimit <= batchSize/2
 	var err error
 
 	for i := 1; i < mcpu; i++ {
@@ -734,11 +804,25 @@ func readFileOffsets(ctx context.Context, param *tree.ExternParam, mcpu int, fil
 				break
 			}
 			if tryParallelProof && framingPrefix > 0 && strictProofFits(guess, next, fileSize, *attempt) {
-				verified, err := source.prove(ctx, param, cfg, start, guess, next, *attempt)
+				var verified bool
+				if tryWindow {
+					verified, err = source.proveWindow(ctx, next)
+					if err != nil {
+						return nil, err
+					}
+					// Pay at most one inconclusive window per file.
+					tryWindow = verified
+				}
+				if !verified {
+					verified, err = source.prove(ctx, param, cfg, start, guess, next, *attempt)
+				}
 				if err != nil {
 					return nil, err
 				}
 				if verified {
+					if provedCuts != nil && !suffix.failed() && cfg.MaxRecordSize == source.config.MaxRecordSize {
+						(*provedCuts)++
+					}
 					offsets = append(offsets, next)
 					continue
 				}

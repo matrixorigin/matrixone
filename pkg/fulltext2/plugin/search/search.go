@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
@@ -43,7 +44,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
-	"github.com/matrixorigin/matrixone/pkg/vectorindex/overfetch"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -61,26 +61,20 @@ var tailSpansSchema = func(u *reader, searched int64) bool {
 	return u.probeTailSpansSchema(searched)
 }
 
-// Hooks is the fulltext2 IndexSearchScan reader factory.
+// Hooks is the fulltext2 IndexSearchScan reader factory. A search asks for its result limit,
+// and for 2 more candidates with a bloom membership (2026-12-11).
+//
+// WARNING: TOXIC. Do not widen the search when the index lags the source.
+// Decision (PR #30618 review P2, @cpegeric, 2026-10-24): the search reads only the index.
+// Accepted consequence, for uncommitted writes of the reading transaction and for commits
+// ISCP has not applied: rows not in the index are not matched, changed text is matched and
+// scored as indexed, and when the join drops candidates the page has fewer than LIMIT rows.
+// Index freshness is tracked by #30853.
 type Hooks struct{}
 
 var _ searchplugin.Hooks = Hooks{}
 var _ searchplugin.EmptyScanHooks = Hooks{}
 var _ searchplugin.ExplainHooks = Hooks{}
-var _ searchplugin.CandidateBudgetHooks = Hooks{}
-
-// PostFilterCandidateBudget is the fulltext2 over-fetch of resultLimit for a search whose
-// candidates the base-table join may drop.
-//
-// WARNING: TOXIC. Do not widen or drop this bound when the index lags the source.
-// Decision (PR #30618 review P2, @cpegeric, 2026-10-24): the search reads only the index.
-// Accepted consequence, for uncommitted writes of the reading transaction and for commits
-// ISCP has not applied: rows not in the index are not matched, changed text is matched and
-// scored as indexed, and when the join drops more candidates than this over-fetch adds the
-// page has fewer than LIMIT rows. Index freshness is tracked by #30853.
-func (Hooks) PostFilterCandidateBudget(resultLimit uint64) uint64 {
-	return overfetch.PostFilterLimit(resultLimit)
-}
 
 // ExplainSettings describes the static semantics using the same options as the reader.
 func (Hooks) ExplainSettings(spec *plan.IndexSearchScan, _ bool) ([]string, error) {
@@ -158,7 +152,7 @@ type reader struct {
 	limit        uint64
 	plannedLimit uint64
 	offset       int
-	filterBytes  []byte // serialized docfilter membership (WHERE-clause prefilter), if any
+	filter       docfilter.MembershipFilter // borrowed WHERE-clause prefilter membership, if any
 
 	// LIMIT (non-streaming) path: SearchInto fills this caller-owned, box-free result — pk
 	// (out.Keys), scores (out.Dists), covered INCLUDE cols (out.Include). Read pages it via
@@ -682,16 +676,8 @@ func (u *reader) closeProbeTail() {
 // matches and lets the final join apply the residual predicate.
 func (u *reader) applyMembership() error {
 	switch {
-	case u.req.HasMembershipFilter && u.req.MembershipFilter.Rows() > 0:
-		payload, err := fulltext.BuildMembershipFilter(u.proc, u.req.MembershipFilter)
-		if err != nil {
-			return err
-		}
-		if len(payload) == 0 {
-			u.limit = 0
-			return nil
-		}
-		u.filterBytes = payload
+	case u.req.HasMembershipFilter && u.req.MembershipFilter != nil:
+		u.filter = u.req.MembershipFilter
 	case u.req.HasMembershipFilter || u.req.MembershipFilterPassed:
 		u.limit = 0
 	}
@@ -715,8 +701,8 @@ func (u *reader) start() (err error) {
 
 	pattern := string(u.req.QueryPayload)
 
-	// Prefilter pushdown: when the WHERE clause is pushed down as a unique-join-keys
-	// runtime filter, build the docfilter membership bytes. Applied INSIDE the WAND
+	// Prefilter pushdown: when the WHERE clause is pushed down as a membership
+	// runtime filter, use its docfilter membership. Applied INSIDE the WAND
 	// walk so the returned top-K is already filtered (no over-fetch).
 	if err := u.applyMembership(); err != nil {
 		return err
@@ -761,7 +747,6 @@ func (u *reader) start() (err error) {
 	}
 
 	newsearch := fulltext2.NewFulltext2Search(u.tblcfg)
-	newsearch.SetThreadsSearch(int(u.opts.ThreadsSearch))
 	q := fulltext2.Fulltext2Query{
 		ScoreRange:       scoreRange,
 		Pattern:          []byte(pattern),
@@ -769,7 +754,7 @@ func (u *reader) start() (err error) {
 		BagOfWords:       mode == int64(tree.FULLTEXT_BM25),
 		JSONProbe:        mode == fulltext2.JSONProbeMode,
 		Algo:             scoreAlgo(proc),
-		FilterBytes:      u.filterBytes,
+		Filter:           u.filter,
 		IncludePredsJSON: includePreds,
 	}
 
@@ -800,14 +785,14 @@ func (u *reader) start() (err error) {
 		u.errCh = make(chan error, 1)
 		ctx, cancel := context.WithCancel(proc.Ctx)
 		u.cancel = cancel
-		rt := vectorindex.RuntimeConfig{SearchDFCutoff: u.opts.SearchDFCutoff, Emit: func(out *vectorindex.SearchOutput) error {
+		rt := vectorindex.RuntimeConfig{SearchDFCutoff: u.opts.SearchDFCutoff, NThreads: uint(u.opts.ThreadsSearch), Emit: func(out *vectorindex.SearchOutput) error {
 			select {
 			case u.streamCh <- out:
 				return nil
 			case <-ctx.Done():
 				return ctx.Err()
 			}
-		}}
+		}, EmitDone: ctx.Done()}
 		// Covered fast path: signal the stream to carry each doc's INCLUDE values. The gate in
 		// Fulltext2Search.Search is len(RequestedIncludeColumns) > 0; the streaming path carries
 		// the includes through Emit's 3rd arg, not through a result buffer.
@@ -829,7 +814,7 @@ func (u *reader) start() (err error) {
 	// With a pushed LIMIT: WAND top-K, filled box-free into the caller-owned u.out via
 	// SearchInto (pk/scores/includes as reusable ColumnBuffers) — no []any keys; Read
 	// pages u.out via u.offset.
-	rt := vectorindex.RuntimeConfig{Limit: uint(u.limit), SearchDFCutoff: u.opts.SearchDFCutoff}
+	rt := vectorindex.RuntimeConfig{Limit: uint(u.limit), SearchDFCutoff: u.opts.SearchDFCutoff, NThreads: uint(u.opts.ThreadsSearch)}
 	if len(u.includeNames) > 0 {
 		// Request the covered INCLUDE columns; SearchInto fills u.out.Include (box-free,
 		// column-major, whole result set), which Read pages by segPos.
