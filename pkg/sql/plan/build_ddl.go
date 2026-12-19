@@ -9460,8 +9460,15 @@ func checkForeignKeyColumns(ctx context.Context, fkData *FkData, parentTableDef 
 		// a column stored as RuneX matches the CHAR / VARCHAR it stands for,
 		// so a new table can reference a table created before the remap
 		parentTyp := makeTypeByPlan2Type(parentTableDef.Cols[columnIdPos[colID]].Typ).DeclaredType()
-		if parentTyp.Oid != makeTypeByPlan2Type(*fkData.ColTyps[i]).DeclaredType().Oid {
-			return moerr.NewInternalErrorf(ctx, "type of reference column '%v' is not match for column '%v'", referredColName, fkData.Cols.Cols[i])
+		childTyp := makeTypeByPlan2Type(*fkData.ColTyps[i]).DeclaredType()
+		if parentTyp.Oid != childTyp.Oid {
+			family, mixed := foreignKeyMixedEndpointFamily(childTyp.Oid, parentTyp.Oid)
+			// Only newly admitted mixed nonbinary text pairs need this guard.
+			// Exact-type and binary-family admissions retain their existing rules.
+			if !mixed || (family == types.T_char &&
+				(childTyp.Charset != parentTyp.Charset || childTyp.CollationVersion != parentTyp.CollationVersion)) {
+				return moerr.NewInternalErrorf(ctx, "type of reference column '%v' is not match for column '%v'", referredColName, fkData.Cols.Cols[i])
+			}
 		}
 		matchCols[i] = colID
 	}
