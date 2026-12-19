@@ -1132,19 +1132,15 @@ func regexp2UnicodePosixToken(pattern string, start int) (regexp2UnicodePosixKin
 	return regexp2UnicodePosixNone, start, false
 }
 
-// regexp2ClassTokenEnd skips one complete POSIX, collating, or equivalence
-// token. A missing terminator consumes the rest of the malformed pattern, so
+// regexp2ClassTokenEnd skips one complete POSIX token. The regexp2 class
+// parser treats only [: as special here; [. and [= are ordinary members.
+// A missing terminator consumes the rest of the malformed pattern, so
 // repeated openers cannot cause quadratic rescanning.
 func regexp2ClassTokenEnd(pattern string, start int) (int, bool) {
-	if start < 0 || start+3 >= len(pattern) || pattern[start] != '[' {
+	if start < 0 || start+3 >= len(pattern) || pattern[start] != '[' || pattern[start+1] != ':' {
 		return start, false
 	}
-	marker := pattern[start+1]
-	if marker != ':' && marker != '.' && marker != '=' {
-		return start, false
-	}
-	terminator := string([]byte{marker, ']'})
-	if close := strings.Index(pattern[start+2:], terminator); close >= 0 {
+	if close := strings.Index(pattern[start+2:], ":]"); close >= 0 {
 		return start + close + 4, true
 	}
 	return len(pattern), true

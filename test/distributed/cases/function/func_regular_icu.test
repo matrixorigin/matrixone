@@ -197,3 +197,19 @@ SELECT REGEXP_LIKE('é', '[[:alpha:]');
 
 -- @regex("regexp", true)
 SELECT REGEXP_LIKE('1', '^[a-[:^alpha:]z]$');
+
+# Ordinary [. and [= members must not swallow later classes or lookaround.
+SELECT REGEXP_LIKE('.١', '^[[.a][[:digit:]]$') AS ordinary_dot_digit,
+       REGEXP_LIKE('.١', '^[.a[][[:digit:]]$') AS ordinary_dot_reordered,
+       REGEXP_LIKE('=١', '^[[=a][[:digit:]]$') AS ordinary_equals_digit,
+       REGEXP_LIKE('x١', '^[[.a][[:digit:]]$') AS ordinary_dot_false,
+       REGEXP_LIKE('.é', '^[[.a][[:digit:]]$') AS ordinary_digit_false;
+SELECT REGEXP_LIKE('.x', '^[[.a](?=x)x$') AS ordinary_dot_lookahead,
+       REGEXP_LIKE('=x', '^[[=a](?=x)x$') AS ordinary_equals_lookahead,
+       REGEXP_LIKE('x١', '^[^[.a][[:digit:]]$') AS ordinary_negated_digit,
+       REGEXP_LIKE('.١', '^[^[.a][[:digit:]]$') AS ordinary_negated_false,
+       REGEXP_LIKE('.bé١', '^[[.a][=b][[:alpha:]][[:digit:]]$') AS ordinary_multiple_classes;
+SELECT REGEXP_LIKE('[١', '^[\\[.a][[:digit:]]$') AS ordinary_escaped_open,
+       REGEXP_LIKE('[[.a]١', '^\\Q[[.a]\\E[[:digit:]]$') AS ordinary_quoted_literal,
+       REGEXP_LIKE(X'2E31', _binary '^[[.a][[:digit:]]$') AS ordinary_binary_ascii,
+       REGEXP_LIKE(X'2ED9A1', _binary '^[[.a][[:digit:]]$') AS ordinary_binary_unicode;

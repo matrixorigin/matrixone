@@ -341,3 +341,59 @@ func TestRegexpPosixUnicodeClassLiterals(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, beforeActiveBytes, regexp2ActiveSubjectBytes.Load())
 }
+
+func TestRegexpPosixUnicodeOrdinaryClassMembers(t *testing.T) {
+	beforeActiveBytes := regexp2ActiveSubjectBytes.Load()
+	rs := newOpBuiltInRegexp().regMap
+	for _, tc := range []struct {
+		name    string
+		pattern string
+		subject string
+		binary  bool
+		route   bool
+		want    bool
+	}{
+		{name: "review_dot_digit", pattern: `^[[.a][[:digit:]]$`, subject: ".١", route: true, want: true},
+		{name: "reordered_dot_digit", pattern: `^[.a[][[:digit:]]$`, subject: ".١", route: true, want: true},
+		{name: "dot_digit_rejects_first_member", pattern: `^[[.a][[:digit:]]$`, subject: "x١", route: true, want: false},
+		{name: "dot_digit_rejects_alpha", pattern: `^[[.a][[:digit:]]$`, subject: ".é", route: true, want: false},
+		{name: "equals_digit", pattern: `^[[=a][[:digit:]]$`, subject: "=١", route: true, want: true},
+		{name: "reordered_equals_digit", pattern: `^[=a[][[:digit:]]$`, subject: "=١", route: true, want: true},
+		{name: "review_dot_lookahead", pattern: `^[[.a](?=x)x$`, subject: ".x", route: true, want: true},
+		{name: "equals_lookahead", pattern: `^[[=a](?=x)x$`, subject: "=x", route: true, want: true},
+		{name: "negated_dot_digit", pattern: `^[^[.a][[:digit:]]$`, subject: "x١", route: true, want: true},
+		{name: "negated_dot_rejects_member", pattern: `^[^[.a][[:digit:]]$`, subject: ".١", route: true, want: false},
+		{name: "multiple_classes", pattern: `^[[.a][=b][[:alpha:]][[:digit:]]$`, subject: ".bé١", route: true, want: true},
+		{name: "multiple_classes_rejects_extra", pattern: `^[[.a][=b][[:alpha:]][[:digit:]]$`, subject: ".bxé١", route: true, want: false},
+		{name: "repeated_ordinary_openers", pattern: `^[[.[.[=a][[:digit:]]$`, subject: ".١", route: true, want: true},
+		{name: "escaped_open", pattern: `^[\[.a][[:digit:]]$`, subject: "[١", route: true, want: true},
+		{name: "quoted_literal", pattern: `^\Q[[.a]\E[[:digit:]]$`, subject: "[[.a]١", route: true, want: true},
+		{name: "binary_dot_ascii", pattern: `^[[.a][[:digit:]]$`, subject: ".1", binary: true, route: false, want: true},
+		{name: "binary_dot_unicode", pattern: `^[[.a][[:digit:]]$`, subject: ".١", binary: true, route: false, want: false},
+		{name: "binary_equals_ascii", pattern: `^[[=a][[:digit:]]$`, subject: "=1", binary: true, route: false, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.route, rs.requiresRegexp2(tc.pattern, "", tc.binary))
+			got, err := rs.regularMatchWithPureMatchType(tc.pattern, tc.subject, tc.binary, "")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	for _, pattern := range []string{`^[[.a][[:digit:]]$`, `^[[=a][[:digit:]]$`} {
+		end, closed := regexpCharClassEndWithStatus(pattern, 1)
+		require.True(t, closed)
+		require.Equal(t, len(`^[[.a]`), end)
+	}
+	translated, err := translateRegexp2Pattern(`^[[.a][[:digit:]]$`, false)
+	require.NoError(t, err)
+	require.Equal(t, `^[[.a][\p{Nd}]$`, translated)
+
+	for _, pattern := range []string{`^[[.a][[:digit:]$`, `^[[=a][[:digit:]$`, `^[[.a][[:unknown:]]$`} {
+		t.Run("malformed"+pattern, func(t *testing.T) {
+			_, err := rs.regularMatchWithPureMatchType(pattern, ".1", false, "")
+			require.Error(t, err)
+		})
+	}
+	require.Equal(t, beforeActiveBytes, regexp2ActiveSubjectBytes.Load())
+}

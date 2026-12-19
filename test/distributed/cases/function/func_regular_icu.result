@@ -257,3 +257,23 @@ error parsing regexp: unterminated [] set in `(?i)[\p{L}\p{Nl}\p{Other_Alphabeti
 SELECT REGEXP_LIKE('1', '^[a-[:^alpha:]z]$');
 -- @regex("regexp", true)
 error parsing regexp: cannot include class \112 in character range in `(?i)^[\s\S-[\p{L}\p{Nl}\p{Other_Alphabetic}-[a-\p{Nd}z]]]$`
+SELECT REGEXP_LIKE('.١', '^[[.a][[:digit:]]$') AS ordinary_dot_digit,
+REGEXP_LIKE('.١', '^[.a[][[:digit:]]$') AS ordinary_dot_reordered,
+REGEXP_LIKE('=١', '^[[=a][[:digit:]]$') AS ordinary_equals_digit,
+REGEXP_LIKE('x١', '^[[.a][[:digit:]]$') AS ordinary_dot_false,
+REGEXP_LIKE('.é', '^[[.a][[:digit:]]$') AS ordinary_digit_false;
+➤ ordinary_dot_digit[-6,8,0]  ¦  ordinary_dot_reordered[-6,8,0]  ¦  ordinary_equals_digit[-6,8,0]  ¦  ordinary_dot_false[-6,8,0]  ¦  ordinary_digit_false[-6,8,0]  𝄀
+1  ¦  1  ¦  1  ¦  0  ¦  0
+SELECT REGEXP_LIKE('.x', '^[[.a](?=x)x$') AS ordinary_dot_lookahead,
+REGEXP_LIKE('=x', '^[[=a](?=x)x$') AS ordinary_equals_lookahead,
+REGEXP_LIKE('x١', '^[^[.a][[:digit:]]$') AS ordinary_negated_digit,
+REGEXP_LIKE('.١', '^[^[.a][[:digit:]]$') AS ordinary_negated_false,
+REGEXP_LIKE('.bé١', '^[[.a][=b][[:alpha:]][[:digit:]]$') AS ordinary_multiple_classes;
+➤ ordinary_dot_lookahead[-6,8,0]  ¦  ordinary_equals_lookahead[-6,8,0]  ¦  ordinary_negated_digit[-6,8,0]  ¦  ordinary_negated_false[-6,8,0]  ¦  ordinary_multiple_classes[-6,8,0]  𝄀
+1  ¦  1  ¦  1  ¦  0  ¦  1
+SELECT REGEXP_LIKE('[١', '^[\\[.a][[:digit:]]$') AS ordinary_escaped_open,
+REGEXP_LIKE('[[.a]١', '^\\Q[[.a]\\E[[:digit:]]$') AS ordinary_quoted_literal,
+REGEXP_LIKE(X'2E31', _binary '^[[.a][[:digit:]]$') AS ordinary_binary_ascii,
+REGEXP_LIKE(X'2ED9A1', _binary '^[[.a][[:digit:]]$') AS ordinary_binary_unicode;
+➤ ordinary_escaped_open[-6,8,0]  ¦  ordinary_quoted_literal[-6,8,0]  ¦  ordinary_binary_ascii[-6,8,0]  ¦  ordinary_binary_unicode[-6,8,0]  𝄀
+1  ¦  1  ¦  1  ¦  0
