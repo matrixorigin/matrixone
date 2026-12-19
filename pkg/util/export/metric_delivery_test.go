@@ -909,7 +909,11 @@ func (fs *stalledMetricFileService) Write(ctx context.Context, vec fileservice.I
 }
 
 func TestMetricPublicationStalledRetryAllowsLaterKey(t *testing.T) {
-	base, err := fileservice.NewLocalETLFS("etl", t.TempDir())
+	synctest.Test(t, checkStalledMetricRetry)
+}
+
+func checkStalledMetricRetry(t *testing.T) {
+	base, err := fileservice.NewMemoryFS("etl", fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { base.Close(context.Background()) })
 	fs := &stalledMetricFileService{
