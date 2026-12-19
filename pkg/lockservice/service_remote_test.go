@@ -3953,7 +3953,7 @@ func testRejectedBindIntent(t *testing.T, writerFair bool) {
 				settle()
 				require.NotContains(t, h.tableBindIntents, bind.Table)
 				require.NotContains(t, s.mu.remoteBindRefs, makeRemoteBindKey(bind))
-				require.Equal(t, other, h.tableBindIntents[other.Table].LockTable)
+				require.Equal(t, other, h.tableBindIntents[other.Table].bind())
 				require.Contains(t, s.mu.remoteBindRefs, makeRemoteBindKey(other))
 				return
 			case "stale dependency", "stale destination":
@@ -3982,7 +3982,7 @@ func testRejectedBindIntent(t *testing.T, writerFair bool) {
 			}
 			settle()
 			require.True(t, txn.bindChanged)
-			require.Equal(t, bind, h.tableBindIntents[bind.Table].LockTable)
+			require.Equal(t, bind, h.tableBindIntents[bind.Table].bind())
 			require.Contains(t, s.mu.remoteBindRefs, makeRemoteBindKey(bind))
 		})
 	}
@@ -4251,7 +4251,7 @@ func TestRestartRedirectWithPriorOwnerDependency(t *testing.T) {
 					require.ErrorIs(t, lock(id), ErrLockTableBindChanged)
 					txn.Lock()
 					defer txn.Unlock()
-					require.Equal(t, previous, txn.lockHolders[group].tableBindIntents[table].LockTable)
+					require.Equal(t, previous, txn.lockHolders[group].tableBindIntents[table].bind())
 				})
 			})
 		}

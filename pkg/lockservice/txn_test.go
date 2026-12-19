@@ -561,16 +561,22 @@ func TestLockTableBindTouchedTracksFenceIntentOnly(t *testing.T) {
 		txn := newActiveTxn(id, string(id), fsp, "")
 		defer reuse.Free(txn, nil)
 
-		bind := pb.LockTable{Group: 0, Table: 1, ServiceID: "s1", Version: 1}
+		bind := pb.LockTable{
+			Table: 1, ServiceID: "s1", Version: 1, Valid: true,
+			OriginTable: 42, Sharding: pb.Sharding_ByRow, AllocatorID: "allocator",
+		}
 		otherTable, otherGroup := bind, bind
 		otherTable.Table++
 		otherGroup.Group++
-		for _, current := range []pb.LockTable{bind, otherTable, otherGroup} {
+		otherGroup.Valid = false
+		binds := []pb.LockTable{bind, otherTable, otherGroup}
+		for _, current := range binds {
 			require.True(t, txn.lockTableBindTouched(current))
 			require.False(t, txn.lockTableBindTouched(current))
 			assert.Empty(t, txn.lockHolders[current.Group].tableBinds)
 		}
 
+		require.ElementsMatch(t, binds, txn.lockTableBindsLocked())
 		refs := make(map[uint32]map[uint64]uint64)
 		txn.incLockTableRef(refs, bind.ServiceID)
 		assert.Equal(t, map[uint32]map[uint64]uint64{0: {1: 1, 2: 1}, 1: {1: 1}}, refs)

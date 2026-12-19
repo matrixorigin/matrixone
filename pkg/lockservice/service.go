@@ -371,9 +371,9 @@ func (s *service) acquireTxnClosureAdmission(
 // continue refreshing that generation until it is fenced and cleaned up.
 type remoteBindKey struct {
 	group       uint32
+	sharding    pb.Sharding
 	table       uint64
 	originTable uint64
-	sharding    pb.Sharding
 	serviceID   string
 	version     uint64
 	allocatorID string
@@ -1567,7 +1567,7 @@ func (s *service) acquireRemoteTxnBindRef(txn *activeTxn, bind pb.LockTable, adm
 	key := makeRemoteBindKey(bind)
 	if holder := txn.lockHolders[bind.Group]; holder != nil {
 		if recorded, ok := holder.tableBindIntents[bind.Table]; ok {
-			if makeRemoteBindKey(recorded.LockTable) != key {
+			if recorded.key != key {
 				return false
 			}
 			s.mu.RLock()
@@ -1578,6 +1578,7 @@ func (s *service) acquireRemoteTxnBindRef(txn *activeTxn, bind pb.LockTable, adm
 			}
 			if _, held := holder.tableBinds[bind.Table]; !held {
 				recorded.shared = true
+				holder.tableBindIntents[bind.Table] = recorded
 			}
 			return true
 		}
@@ -1652,12 +1653,7 @@ func (s *service) tryRetireBindIntentLocked(txn *activeTxn, bind pb.LockTable) b
 		return false
 	}
 	delete(txn.bindReplacements, key)
-	h := txn.lockHolders[bind.Group]
-	// The transaction outlives a retired first intent. Release its RPC context too.
-	if h.tableBindIntents[bind.Table] == &txn.firstIntent {
-		txn.firstIntent = bindIntent{}
-	}
-	delete(h.tableBindIntents, bind.Table)
+	delete(txn.lockHolders[bind.Group].tableBindIntents, bind.Table)
 	s.mu.Lock()
 	s.releaseRemoteBindRefLocked(bind)
 	s.mu.Unlock()

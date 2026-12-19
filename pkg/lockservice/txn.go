@@ -46,17 +46,33 @@ type tableLockHolder struct {
 	// for remote, uncertain, Shared or sharded ownership. Keeping them inline
 	// doubles the common holder allocation size and regresses Lock+Unlock.
 	extra *tableLockHolderExtra
-	// Index pointers so a single lock does not reserve a bucket of full LockTables.
-	tableBindIntents map[uint64]*bindIntent
+	// Store intents by value, without a separate heap object per table.
+	tableBindIntents map[uint64]bindIntent
 }
 
 // A bind intent is owned by one transaction and table. Only the first
 // outstanding remote RPC can prove that the intent never became a grant.
 type bindIntent struct {
-	pb.LockTable
+	key       remoteBindKey
+	valid     bool
 	shared    bool
 	phase     bindRPCPhase
 	cancelRPC context.CancelFunc
+}
+
+// The key already contains the entire bind identity. Keep validity separate:
+// it is part of the snapshot, but must not affect route identity.
+func (intent bindIntent) bind() pb.LockTable {
+	return pb.LockTable{
+		Group:       intent.key.group,
+		Table:       intent.key.table,
+		OriginTable: intent.key.originTable,
+		Sharding:    intent.key.sharding,
+		ServiceID:   intent.key.serviceID,
+		Version:     intent.key.version,
+		AllocatorID: intent.key.allocatorID,
+		Valid:       intent.valid,
+	}
 }
 
 type bindRPCPhase uint8
@@ -68,10 +84,8 @@ const (
 )
 
 func (h *tableLockHolder) intentBind(table uint64) (pb.LockTable, bool) {
-	if intent := h.tableBindIntents[table]; intent != nil {
-		return intent.LockTable, true
-	}
-	return pb.LockTable{}, false
+	intent, ok := h.tableBindIntents[table]
+	return intent.bind(), ok
 }
 
 type tableLockHolderExtra struct {
@@ -177,9 +191,6 @@ type activeTxn struct {
 	lockOpsCtx    context.Context
 	cancelLockOps context.CancelFunc
 	lockHolders   map[uint32]*tableLockHolder
-	// Reuse storage for the first table with the transaction. Only the map
-	// records membership. Intent pointers never escape the transaction lock.
-	firstIntent   bindIntent
 	remoteService string
 	deadlockFound bool
 	bindChanged   bool
@@ -189,8 +200,8 @@ type activeTxn struct {
 	// cleanup while holding bindChangeMu.
 	closing atomic.Bool
 
-	// Record revoked routes and their first known replacements. Only
-	// transactions affected by a route change allocate this map.
+	// Record revoked routes and their first known replacements. Keep this out of the
+	// per-table intent value so ordinary lock maps stay in their size class.
 	bindReplacements map[remoteBindKey]remoteBindKey
 
 	// Index granted remote binds by CN UUID across tables and groups.
@@ -1081,17 +1092,11 @@ func (h *tableLockHolder) markNewLocksUncertain(
 }
 
 func (txn *activeTxn) lockTableBindTouched(bind pb.LockTable) bool {
-	first := len(txn.lockHolders) == 0
 	h := txn.getHoldLocksLocked(bind.Group)
 	if _, ok := h.tableBindIntents[bind.Table]; ok {
 		return false
 	}
-	if first {
-		txn.firstIntent = bindIntent{LockTable: bind}
-		h.tableBindIntents[bind.Table] = &txn.firstIntent
-	} else {
-		h.tableBindIntents[bind.Table] = &bindIntent{LockTable: bind}
-	}
+	h.tableBindIntents[bind.Table] = bindIntent{key: makeRemoteBindKey(bind), valid: bind.Valid}
 	return true
 }
 
@@ -1105,9 +1110,9 @@ func (txn *activeTxn) iterLockTableBindsLocked(
 		for table, bind := range h.tableBinds {
 			fn(group, table, bind)
 		}
-		for table, bind := range h.tableBindIntents {
+		for table, intent := range h.tableBindIntents {
 			if _, ok := h.tableBinds[table]; !ok {
-				fn(group, table, bind.LockTable)
+				fn(group, table, intent.bind())
 			}
 		}
 	}
@@ -1386,7 +1391,6 @@ func (txn *activeTxn) reset() {
 	txn.remoteService = ""
 	txn.deadlockFound = false
 	txn.bindChanged = false
-	txn.firstIntent = bindIntent{}
 	txn.bindReplacements = nil
 	txn.firstRemoteOwner = ""
 	txn.otherRemoteOwners = nil
@@ -1431,7 +1435,7 @@ func (txn *activeTxn) markDeadlockLocked(
 func (txn *activeTxn) privateBindIntentLocked(bind pb.LockTable) bool {
 	h := txn.lockHolders[bind.Group]
 	intent, ok := h.tableBindIntents[bind.Table]
-	if !ok || makeRemoteBindKey(intent.LockTable) != makeRemoteBindKey(bind) || intent.shared || txn.closing.Load() {
+	if !ok || intent.key != makeRemoteBindKey(bind) || intent.shared || txn.closing.Load() {
 		return false
 	}
 	_, held := h.tableBinds[bind.Table]
@@ -1444,15 +1448,17 @@ func (txn *activeTxn) startBindRPCLocked(bind pb.LockTable, phase bindRPCPhase, 
 	h := txn.lockHolders[bind.Group]
 	intent := h.tableBindIntents[bind.Table]
 	intent.phase, intent.cancelRPC = phase, cancel
+	h.tableBindIntents[bind.Table] = intent
 }
 
-func (txn *activeTxn) setBindPhaseLocked(bind pb.LockTable, phase bindRPCPhase) *bindIntent {
+func (txn *activeTxn) setBindPhaseLocked(bind pb.LockTable, phase bindRPCPhase) bindIntent {
 	h := txn.lockHolders[bind.Group]
 	intent := h.tableBindIntents[bind.Table]
 	intent.phase = phase
 	if phase == bindIdle {
 		intent.cancelRPC = nil
 	}
+	h.tableBindIntents[bind.Table] = intent
 	return intent
 }
 
@@ -1462,11 +1468,8 @@ func (txn *activeTxn) canSendBind(bind pb.LockTable) bool {
 	txn.Lock()
 	defer txn.Unlock()
 	_, revoked := txn.bindReplacements[makeRemoteBindKey(bind)]
-	if txn.bindChanged || txn.closing.Load() || revoked {
-		return false
-	}
-	intent := txn.lockHolders[bind.Group].tableBindIntents[bind.Table]
-	return intent != nil && intent.phase == bindUnsent
+	return !txn.bindChanged && !txn.closing.Load() && !revoked &&
+		txn.lockHolders[bind.Group].tableBindIntents[bind.Table].phase == bindUnsent
 }
 
 // Once the route changes, allow only a short window for an explicit
@@ -1475,7 +1478,7 @@ func (txn *activeTxn) canSendBind(bind pb.LockTable) bool {
 // The timer never references a transaction that could be returned to the pool.
 const revokedLockReplyGrace = 100 * time.Millisecond
 
-func (intent *bindIntent) awaitRejection(next remoteBindKey) bool {
+func (intent bindIntent) awaitRejection(next remoteBindKey) bool {
 	if next == (remoteBindKey{}) || intent.cancelRPC == nil {
 		return false
 	}
@@ -1566,7 +1569,7 @@ func (txn *activeTxn) hasStaleOwnerDependencyLocked(bind pb.LockTable, successor
 			}
 		}
 		for table, intent := range h.tableBindIntents {
-			if (group != bind.Group || table != bind.Table) && stale(intent.ServiceID) {
+			if (group != bind.Group || table != bind.Table) && stale(intent.key.serviceID) {
 				return true
 			}
 		}
@@ -1588,7 +1591,7 @@ func (txn *activeTxn) fenceByBindChangedLocked(bind pb.LockTable, logger *log.MO
 	actual, actualOK := h.tableBinds[bind.Table]
 	intent, intentOK := h.tableBindIntents[bind.Table]
 	if (!actualOK || !actual.Changed(bind)) &&
-		(!intentOK || !intent.Changed(bind)) {
+		(!intentOK || !intent.bind().Changed(bind)) {
 		return false
 	}
 
@@ -1611,7 +1614,7 @@ func (txn *activeTxn) fenceByExactBindLocked(bind pb.LockTable, successor remote
 	actual, actualOK := h.tableBinds[bind.Table]
 	intent, intentOK := h.tableBindIntents[bind.Table]
 	actualMatches := actualOK && makeRemoteBindKey(actual) == key
-	intentMatches := intentOK && makeRemoteBindKey(intent.LockTable) == key
+	intentMatches := intentOK && intent.key == key
 	if !actualMatches && !intentMatches {
 		return false
 	}
@@ -1627,18 +1630,19 @@ func (txn *activeTxn) fenceByExactBindLocked(bind pb.LockTable, successor remote
 // intent can prove it acquired nothing. A keeper miss may precede TN's reply,
 // so remember the revocation even when no successor is known yet. Never
 // overwrite an observed generation with a later, conflicting one.
-func (txn *activeTxn) deferBindChangeLocked(intent *bindIntent, next remoteBindKey) bool {
-	if intent.phase == bindIdle || !txn.privateBindIntentLocked(intent.LockTable) {
+func (txn *activeTxn) deferBindChangeLocked(intent bindIntent, next remoteBindKey) bool {
+	bind := intent.bind()
+	if intent.phase == bindIdle || !txn.privateBindIntentLocked(bind) {
 		return false
 	}
-	key := makeRemoteBindKey(intent.LockTable)
+	key := intent.key
 	saved, revoked := txn.bindReplacements[key]
 	if next == (remoteBindKey{}) {
 		next = saved
-	} else if !canReplaceRemoteBind(intent.LockTable, saved, next) {
+	} else if !canReplaceRemoteBind(bind, saved, next) {
 		return false
 	}
-	if txn.hasStaleOwnerDependencyLocked(intent.LockTable, next) {
+	if txn.hasStaleOwnerDependencyLocked(bind, next) {
 		return false
 	}
 	if !revoked && intent.phase == bindSubmitted && !intent.awaitRejection(next) {
@@ -1960,7 +1964,7 @@ func (txn *activeTxn) getHoldLocksLocked(group uint32) *tableLockHolder {
 	h = &tableLockHolder{
 		tableKeys:        make(map[uint64]*cowSlice),
 		tableBinds:       make(map[uint64]pb.LockTable),
-		tableBindIntents: make(map[uint64]*bindIntent),
+		tableBindIntents: make(map[uint64]bindIntent),
 	}
 	txn.lockHolders[group] = h
 	return h
