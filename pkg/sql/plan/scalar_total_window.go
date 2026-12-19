@@ -1,0 +1,311 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"github.com/matrixorigin/matrixone/pkg/clusterservice"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+)
+
+// Costs of a row in the window, in rows of the input that the rewrite no longer
+// reads. They come from TPC-H Q11 at SF100 on 10 cores: 45 ns of CPU for a row
+// of the window against about 4 ns for a row of partsupp, its filter and joins.
+// A window that gathers its rows in one worker also makes the rest of the query
+// wait, so there it has to save much more.
+const (
+	scalarTotalWindowRowCost       = 12
+	scalarTotalSerialWindowRowCost = 300
+	// scalarTotalMaxWindowBytes bounds what the window may hold, by estimate. It
+	// keeps its whole input in memory, while the aggregates can spill.
+	scalarTotalMaxWindowBytes = 1 << 30
+)
+
+// windowScalarTotals computes the total of a grouped aggregate from its groups:
+//
+//	agg(v) GROUP BY k over X  JOIN  f(agg(v) over X)
+//
+// reads X twice for one value. As every row of X is in exactly one group, the
+// total is also the aggregate of the groups, agg(agg(v)) OVER () over the first
+// side. TPC-H Q11 compares each part's stock value with the total this way.
+//
+// The join has no condition and its right side has exactly one row, so it keeps
+// each group once, as the window does. Without groups neither returns a row.
+func (builder *QueryBuilder) windowScalarTotals(rootID int32) (int32, bool) {
+	if builder.qry.StmtType != planpb.Query_SELECT || builder.isForUpdate || builder.qry.Correlation != nil {
+		return rootID, false
+	}
+	remap := make(map[[2]int32]*planpb.Expr)
+	var visit func(int32) int32
+	visit = func(id int32) int32 {
+		node := builder.qry.Nodes[id]
+		for i, child := range node.Children {
+			node.Children[i] = visit(child)
+		}
+		if scalarAggUnconditionalJoin(node) {
+			if windowID, ok := builder.windowScalarTotal(node, remap); ok {
+				return windowID
+			}
+		}
+		return id
+	}
+	rootID = visit(rootID)
+	if len(remap) == 0 {
+		return rootID, false
+	}
+	builder.applyEffectlessAggRemap(rootID, remap)
+	return rootID, true
+}
+
+func (builder *QueryBuilder) windowScalarTotal(join *planpb.Node, remap map[[2]int32]*planpb.Expr) (int32, bool) {
+	groupsID := join.Children[0]
+	groups, total := builder.qry.Nodes[groupsID], builder.qry.Nodes[join.Children[1]]
+	var project *planpb.Node
+	if total.NodeType == planpb.Node_PROJECT && len(total.Children) == 1 && len(total.BindingTags) == 1 &&
+		len(total.FilterList) == 0 && total.Limit == nil && total.Offset == nil {
+		project, total = total, builder.qry.Nodes[total.Children[0]]
+	}
+	if !scalarTotalAggregate(groups) || len(groups.GroupBy) == 0 || hasInactiveGroupingColumn(groups.GroupingFlag) ||
+		!scalarTotalAggregate(total) || len(total.GroupBy) != 0 || len(total.AggList) != 1 {
+		return 0, false
+	}
+	tags := make(map[int32]int32)
+	if !builder.sameScalarTotalInput(groups.Children[0], total.Children[0], tags) {
+		return 0, false
+	}
+	wanted, ok := remapSemiContainmentExpr(total.AggList[0], tags, true)
+	if !ok || !scalarTotalFunction(wanted) {
+		return 0, false
+	}
+	pos := -1
+	for i, agg := range groups.AggList {
+		if scalarAggExprEqual(agg, wanted) {
+			pos = i
+			break
+		}
+	}
+	if pos < 0 || !builder.scalarTotalWindowPays(groups, total) {
+		return 0, false
+	}
+
+	// COUNT is the sum of the groups' counts; the others combine themselves.
+	name := wanted.GetF().Func.ObjName
+	if id, _ := function.DecodeOverloadID(wanted.GetF().Func.Obj); id == function.COUNT || id == function.STARCOUNT {
+		name = "sum"
+	}
+	combined, err := BindFuncExprImplByPlanExpr(builder.GetContext(), name,
+		[]*planpb.Expr{GetColExpr(wanted.Typ, groups.BindingTags[1], int32(pos))})
+	if err != nil {
+		return 0, false
+	}
+	windowTag := builder.genNewBindTag()
+	value := GetColExpr(combined.Typ, windowTag, 0)
+	if !sameSemiContainmentType(combined.Typ, total.AggList[0].Typ) {
+		if value, err = appendCastBeforeExpr(builder.GetContext(), value, total.AggList[0].Typ); err != nil {
+			return 0, false
+		}
+	}
+	builder.nameByColRef[[2]int32{windowTag, 0}] = builder.nameByColRef[[2]int32{total.BindingTags[1], 0}]
+	windowID := builder.appendNode(&planpb.Node{
+		NodeType: planpb.Node_WINDOW,
+		Children: []int32{groupsID},
+		WinSpecList: []*planpb.Expr{{Typ: combined.Typ, Expr: &planpb.Expr_W{W: &planpb.WindowSpec{
+			WindowFunc: combined,
+			Name:       name,
+			Frame: &planpb.FrameClause{
+				Type:  planpb.FrameClause_ROWS,
+				Start: &planpb.FrameBound{Type: planpb.FrameBound_PRECEDING, UnBounded: true},
+				End:   &planpb.FrameBound{Type: planpb.FrameBound_FOLLOWING, UnBounded: true},
+			},
+		}}}},
+		BindingTags: []int32{windowTag},
+		SpillMem:    builder.sortSpillMem,
+	}, builder.ctxByNode[groupsID])
+
+	remap[[2]int32{total.BindingTags[1], 0}] = value
+	if project != nil {
+		result := map[[2]int32]*planpb.Expr{{total.BindingTags[1], 0}: value}
+		for i, expr := range project.ProjectList {
+			remap[[2]int32{project.BindingTags[0], int32(i)}] = replaceColumnsForExpr(DeepCopyExpr(expr), result)
+		}
+	}
+	return windowID, true
+}
+
+func scalarTotalAggregate(agg *planpb.Node) bool {
+	return agg.NodeType == planpb.Node_AGG && len(agg.Children) == 1 && len(agg.BindingTags) == 2 &&
+		len(agg.FilterList) == 0 && len(agg.AggList) != 0 && scalarAggPlainNode(agg)
+}
+
+// scalarTotalFunction admits the aggregates that give the same result when they
+// are computed per group first. A floating-point sum may round differently.
+func scalarTotalFunction(agg *planpb.Expr) bool {
+	fn := agg.GetF()
+	if fn == nil || fn.Func == nil || fn.AggConfig != nil ||
+		uint64(fn.Func.Obj)&function.Distinct != 0 || len(fn.Args) != 1 || !scalarTotalRepeatableExpr(fn.Args[0]) {
+		return false
+	}
+	typ := types.T(fn.Args[0].Typ.Id)
+	switch id, _ := function.DecodeOverloadID(fn.Func.Obj); id {
+	case function.COUNT, function.STARCOUNT:
+		return true
+	case function.SUM:
+		return typ.IsInteger() || typ.IsDecimal()
+	case function.MIN, function.MAX:
+		return typ.IsInteger() || typ.IsDecimal() || typ.IsDateRelate()
+	}
+	return false
+}
+
+// scalarTotalRepeatableExpr reports whether two evaluations of expr on the same
+// row always agree, so that one of them can be left out.
+func scalarTotalRepeatableExpr(expr *planpb.Expr) bool {
+	if expr == nil || expr.AuxId < 0 {
+		return false
+	}
+	switch v := expr.Expr.(type) {
+	case *planpb.Expr_Col:
+		return v.Col != nil
+	case *planpb.Expr_T:
+		return true
+	case *planpb.Expr_Lit:
+		return v.Lit != nil && v.Lit.Src == nil
+	case *planpb.Expr_F:
+		if v.F.Func == nil {
+			return false
+		}
+		overload, ok := function.GetFunctionByIdWithoutError(v.F.Func.Obj)
+		if !ok || overload.CannotFold() || overload.IsRealTimeRelated() {
+			return false
+		}
+		for _, arg := range v.F.Args {
+			if !scalarTotalRepeatableExpr(arg) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// sameScalarTotalInput proves that two subtrees of base scans and inner joins
+// return the same rows, as often. tags maps the second one's to the first one's.
+func (builder *QueryBuilder) sameScalarTotalInput(leftID, rightID int32, tags map[int32]int32) bool {
+	left, right := builder.qry.Nodes[leftID], builder.qry.Nodes[rightID]
+	switch {
+	case left.NodeType != right.NodeType:
+		return false
+	case left.NodeType == planpb.Node_TABLE_SCAN:
+		if !scalarAggBaseScan(left) || !scalarAggBaseScan(right) || left.BindingTags[0] == right.BindingTags[0] ||
+			!sameScalarAggInput(left, right) {
+			return false
+		}
+		for _, filter := range left.FilterList {
+			if !scalarTotalRepeatableExpr(filter) || !scalarAggLocalExpr(filter, left.BindingTags[0]) {
+				return false
+			}
+		}
+		tags[right.BindingTags[0]] = left.BindingTags[0]
+		return true
+	case left.NodeType == planpb.Node_JOIN:
+		for _, join := range []*planpb.Node{left, right} {
+			if join.JoinType != planpb.Node_INNER || join.IsRightJoin || len(join.Children) != 2 ||
+				len(join.BindingTags) != 0 || len(join.FilterList) != 0 || !scalarAggPlainNode(join) {
+				return false
+			}
+		}
+		if len(left.OnList) != len(right.OnList) ||
+			!builder.sameScalarTotalInput(left.Children[0], right.Children[0], tags) ||
+			!builder.sameScalarTotalInput(left.Children[1], right.Children[1], tags) {
+			return false
+		}
+		for i, expr := range right.OnList {
+			mapped, ok := remapSemiContainmentExpr(expr, tags, true)
+			if !ok || !scalarTotalRepeatableExpr(mapped) || !scalarAggExprEqual(left.OnList[i], mapped) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// scalarTotalWindowPays compares the groups that the window holds with the rows
+// that are no longer read a second time.
+func (builder *QueryBuilder) scalarTotalWindowPays(groups, total *planpb.Node) bool {
+	ReCalcNodeStats(groups.NodeId, builder, true, false, true)
+	ReCalcNodeStats(total.Children[0], builder, true, false, true)
+	rows := groups.Stats.Outcnt
+	if IsDefaultStats(groups.Stats) || !(rows > 0) {
+		return false
+	}
+	width := 0
+	for _, list := range [][]*planpb.Expr{groups.GroupBy, groups.AggList} {
+		for _, expr := range list {
+			width += types.T(expr.Typ.Id).TypeLen()
+		}
+	}
+	if rows*float64(width) > scalarTotalMaxWindowBytes {
+		return false
+	}
+	saved := 0.0
+	var read func(int32)
+	read = func(id int32) {
+		node := builder.qry.Nodes[id]
+		if node.NodeType == planpb.Node_TABLE_SCAN && node.Stats != nil && !IsDefaultStats(node.Stats) {
+			saved += node.Stats.Cost
+		}
+		for _, child := range node.Children {
+			read(child)
+		}
+	}
+	read(total.Children[0])
+	rowCost := float64(scalarTotalSerialWindowRowCost)
+	if !builder.isPrepareStatement && builder.runsOnOneCN() {
+		rowCost = scalarTotalWindowRowCost
+	}
+	return rows*rowCost < saved
+}
+
+// runsOnOneCN reports whether the cluster has no second CN to run a part of the
+// query. It decides between plans only: a CN that joins later does not make the
+// plan wrong.
+func (builder *QueryBuilder) runsOnOneCN() bool {
+	proc := builder.compCtx.GetProcess()
+	if proc == nil {
+		return false
+	}
+	rt := moruntime.ServiceRuntime(proc.GetService())
+	if rt == nil {
+		return false
+	}
+	value, ok := rt.GetGlobalVariables(moruntime.ClusterService)
+	if !ok {
+		return false
+	}
+	cluster, ok := value.(clusterservice.MOCluster)
+	if !ok || cluster == nil {
+		return false
+	}
+	cns := 0
+	cluster.GetCNService(clusterservice.NewSelectAll(), func(metadata.CNService) bool {
+		cns++
+		return cns < 2
+	})
+	return cns == 1
+}
