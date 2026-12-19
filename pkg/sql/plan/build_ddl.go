@@ -9462,7 +9462,11 @@ func checkForeignKeyColumns(ctx context.Context, fkData *FkData, parentTableDef 
 		parentTyp := makeTypeByPlan2Type(parentTableDef.Cols[columnIdPos[colID]].Typ).DeclaredType()
 		childTyp := makeTypeByPlan2Type(*fkData.ColTyps[i]).DeclaredType()
 		if parentTyp.Oid != childTyp.Oid {
-			if _, mixed := foreignKeyMixedEndpointFamily(childTyp.Oid, parentTyp.Oid); !mixed {
+			family, mixed := foreignKeyMixedEndpointFamily(childTyp.Oid, parentTyp.Oid)
+			// Only newly admitted mixed nonbinary text pairs need this guard.
+			// Exact-type and binary-family admissions retain their existing rules.
+			if !mixed || (family == types.T_char &&
+				(childTyp.Charset != parentTyp.Charset || childTyp.CollationVersion != parentTyp.CollationVersion)) {
 				return moerr.NewInternalErrorf(ctx, "type of reference column '%v' is not match for column '%v'", referredColName, fkData.Cols.Cols[i])
 			}
 		}

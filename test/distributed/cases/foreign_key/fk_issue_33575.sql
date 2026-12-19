@@ -166,6 +166,18 @@ update p_exact_cascade set id=0x61 where id=0x41424344;
 select hex(id),length(id) from p_exact_cascade;
 select id,hex(pid),length(pid) from c_exact_cascade;
 
+-- Binary-family admission is independent of text table collations.
+create table p_coll_binary(id binary(4) primary key)
+  default charset=utf8mb4 collate=utf8mb4_general_ci;
+create table c_coll_binary(
+  id int primary key,pid varbinary(8),
+  constraint fk_coll_binary foreign key(pid) references p_coll_binary(id)
+) default charset=utf8mb4 collate=utf8mb4_bin;
+insert into p_coll_binary values(0x61);
+insert into c_coll_binary values(1,0x61000000);
+insert into c_coll_binary values(2,0x61);
+select id,hex(pid),length(pid) from c_coll_binary;
+
 -- Text/BINARY and non-string coercions are not admitted.
 create table p_char(id char(4) primary key);
 create table c_char_varbinary(id varbinary(4),constraint fk_char_varbinary foreign key(id) references p_char(id));

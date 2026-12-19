@@ -27,6 +27,15 @@ func TestForeignKeyEndpointTypeCompatibility(t *testing.T) {
 	newType := func(oid types.T, width int32) types.Type {
 		return types.New(oid, width, 0)
 	}
+	withCharset := func(oid types.T, width int32, charset uint8) types.Type {
+		return types.NewWithCharset(oid, width, 0, charset)
+	}
+	unicodeCharV1 := withCharset(types.T_char, 10, types.CharsetUTF8MB4UnicodeCI)
+	unicodeCharV1.CollationVersion = types.CollationVersionV1
+	unicodeVarcharV1 := withCharset(types.T_varchar, 20, types.CharsetUTF8MB4UnicodeCI)
+	unicodeVarcharV1.CollationVersion = types.CollationVersionV1
+	utf8mb3VarcharV1 := withCharset(types.T_varchar, 20, types.CharsetUTF8MB3UnicodeCI)
+	utf8mb3VarcharV1.CollationVersion = types.CollationVersionV1
 	runeChar, ok := types.NewRuneType(2, false, types.CharsetUTF8)
 	require.True(t, ok)
 	runeVarchar, ok := types.NewRuneType(4, true, types.CharsetUTF8)
@@ -46,6 +55,19 @@ func TestForeignKeyEndpointTypeCompatibility(t *testing.T) {
 		{name: "varchar parent char child", parent: newType(types.T_varchar, 10), child: newType(types.T_char, 20), want: true},
 		{name: "binary parent varbinary child", parent: newType(types.T_binary, 4), child: newType(types.T_varbinary, 8), want: true},
 		{name: "varbinary parent binary child", parent: newType(types.T_varbinary, 8), child: newType(types.T_binary, 4), want: true},
+		{name: "general char parent binary-collated varchar child", parent: withCharset(types.T_char, 10, types.CharsetUTF8), child: withCharset(types.T_varchar, 20, types.CharsetUTF8MB4Bin)},
+		{name: "binary-collated char parent general varchar child", parent: withCharset(types.T_char, 10, types.CharsetUTF8MB4Bin), child: withCharset(types.T_varchar, 20, types.CharsetUTF8)},
+		{name: "general varchar parent binary-collated char child", parent: withCharset(types.T_varchar, 10, types.CharsetUTF8), child: withCharset(types.T_char, 20, types.CharsetUTF8MB4Bin)},
+		{name: "binary-collated varchar parent general char child", parent: withCharset(types.T_varchar, 10, types.CharsetUTF8MB4Bin), child: withCharset(types.T_char, 20, types.CharsetUTF8)},
+		{name: "matching general char parent varchar child", parent: withCharset(types.T_char, 10, types.CharsetUTF8), child: withCharset(types.T_varchar, 20, types.CharsetUTF8), want: true},
+		{name: "matching general varchar parent char child", parent: withCharset(types.T_varchar, 10, types.CharsetUTF8), child: withCharset(types.T_char, 20, types.CharsetUTF8), want: true},
+		{name: "matching binary-collated char parent varchar child", parent: withCharset(types.T_char, 10, types.CharsetUTF8MB4Bin), child: withCharset(types.T_varchar, 20, types.CharsetUTF8MB4Bin), want: true},
+		{name: "matching binary-collated varchar parent char child", parent: withCharset(types.T_varchar, 10, types.CharsetUTF8MB4Bin), child: withCharset(types.T_char, 20, types.CharsetUTF8MB4Bin), want: true},
+		{name: "matching native collation revision", parent: unicodeCharV1, child: unicodeVarcharV1, want: true},
+		{name: "mismatched native collations", parent: unicodeCharV1, child: utf8mb3VarcharV1},
+		{name: "same char mismatched collation remains admitted", parent: withCharset(types.T_char, 10, types.CharsetUTF8), child: withCharset(types.T_char, 20, types.CharsetUTF8MB4Bin), want: true},
+		{name: "same varchar mismatched collation remains admitted", parent: withCharset(types.T_varchar, 10, types.CharsetUTF8), child: withCharset(types.T_varchar, 20, types.CharsetUTF8MB4Bin), want: true},
+		{name: "mixed binary keeps family rules", parent: withCharset(types.T_binary, 4, types.CharsetUTF8), child: withCharset(types.T_varbinary, 8, types.CharsetUTF8MB4Bin), want: true},
 		{name: "rune char parent varchar child", parent: runeChar, child: newType(types.T_varchar, 4), want: true},
 		{name: "rune varchar parent char child", parent: runeVarchar, child: newType(types.T_char, 4), want: true},
 		{name: "rune char parent rune varchar child", parent: runeChar, child: runeVarchar, want: true},

@@ -295,6 +295,129 @@ select hex(id),length(id),cast(id as char) from p_exact_cascade;
 select id,hex(pid),length(pid),cast(pid as char) from c_exact_cascade;
 ➤ id[4,32,0]  ¦  hex(pid)[12,80,0]  ¦  length(pid)[-5,64,0]  ¦  cast(pid as varchar)[12,65535,0]  𝄀
 1  ¦  7A  ¦  1  ¦  z
+create table p_coll_char_general(id char(10) collate utf8mb4_general_ci primary key);
+insert into p_coll_char_general values('a');
+create table c_coll_char_mismatch(
+id int primary key,pid varchar(10) collate utf8mb4_bin,
+constraint fk_coll_char foreign key(pid) references p_coll_char_general(id)
+);
+internal error: type of reference column 'id' is not match for column 'pid'
+select count(*) as char_mismatch_tables from information_schema.tables
+where table_schema='fk_issue_33573' and table_name='c_coll_char_mismatch';
+➤ char_mismatch_tables[-5,64,0]  𝄀
+0
+create table p_coll_varchar_general(id varchar(10) collate utf8mb4_general_ci primary key);
+create table c_coll_varchar_mismatch(
+id int primary key,pid char(10) collate utf8mb4_bin,
+constraint fk_coll_varchar foreign key(pid) references p_coll_varchar_general(id)
+);
+internal error: type of reference column 'id' is not match for column 'pid'
+select count(*) as varchar_mismatch_tables from information_schema.tables
+where table_schema='fk_issue_33573' and table_name='c_coll_varchar_mismatch';
+➤ varchar_mismatch_tables[-5,64,0]  𝄀
+0
+create table t_coll_self_mismatch(
+id char(10) collate utf8mb4_general_ci primary key,
+parent_id varchar(10) collate utf8mb4_bin,
+constraint fk_coll_self foreign key(parent_id) references t_coll_self_mismatch(id)
+);
+internal error: type of reference column 'id' is not match for column 'parent_id'
+select count(*) as self_mismatch_tables from information_schema.tables
+where table_schema='fk_issue_33573' and table_name='t_coll_self_mismatch';
+➤ self_mismatch_tables[-5,64,0]  𝄀
+0
+create table p_coll_default_general(id char(10) primary key)
+default charset=utf8mb4 collate=utf8mb4_general_ci;
+create table c_coll_default_mismatch(
+id int primary key,pid varchar(10),
+constraint fk_coll_default foreign key(pid) references p_coll_default_general(id)
+) default charset=utf8mb4 collate=utf8mb4_bin;
+internal error: type of reference column 'id' is not match for column 'pid'
+select count(*) as default_mismatch_tables from information_schema.tables
+where table_schema='fk_issue_33573' and table_name='c_coll_default_mismatch';
+➤ default_mismatch_tables[-5,64,0]  𝄀
+0
+create table p_coll_bin_char(id char(10) collate utf8mb4_bin primary key);
+create table c_coll_bin_char(
+id int primary key,pid varchar(10) collate utf8mb4_bin,
+constraint fk_coll_bin_char foreign key(pid) references p_coll_bin_char(id) on update set null
+);
+insert into p_coll_bin_char values('a');
+insert into c_coll_bin_char values(1,'a         ');
+update p_coll_bin_char set id='z' where id='a';
+select hex(id),length(id) from p_coll_bin_char;
+➤ hex(id)[12,80,0]  ¦  length(id)[-5,64,0]  𝄀
+7A  ¦  1
+select id,hex(pid),length(pid),pid is null as is_null from c_coll_bin_char;
+➤ id[4,32,0]  ¦  hex(pid)[12,80,0]  ¦  length(pid)[-5,64,0]  ¦  is_null[-6,8,0]  𝄀
+1  ¦  null  ¦  null  ¦  1
+create table p_coll_bin_varchar(id varchar(10) collate utf8mb4_bin primary key);
+create table c_coll_bin_varchar(
+id int primary key,pid char(10) collate utf8mb4_bin,
+constraint fk_coll_bin_varchar foreign key(pid) references p_coll_bin_varchar(id) on delete cascade
+);
+insert into p_coll_bin_varchar values('a');
+insert into c_coll_bin_varchar values(1,'a');
+delete from p_coll_bin_varchar where id='a';
+select count(*) as parent_count from p_coll_bin_varchar;
+➤ parent_count[-5,64,0]  𝄀
+0
+select count(*) as child_count from c_coll_bin_varchar;
+➤ child_count[-5,64,0]  𝄀
+0
+create table p_coll_default_bin(id char(10) primary key)
+default charset=utf8mb4 collate=utf8mb4_bin;
+create table c_coll_default_bin(
+id int primary key,pid varchar(10),
+constraint fk_coll_default_bin foreign key(pid) references p_coll_default_bin(id)
+) default charset=utf8mb4 collate=utf8mb4_bin;
+insert into p_coll_default_bin values('a');
+insert into c_coll_default_bin values(1,'a         ');
+insert into c_coll_default_bin values(2,'b');
+Cannot add or update a child row: a foreign key constraint fails
+select id,hex(pid),length(pid) from c_coll_default_bin;
+➤ id[4,32,0]  ¦  hex(pid)[12,80,0]  ¦  length(pid)[-5,64,0]  𝄀
+1  ¦  61202020202020202020  ¦  10
+select table_name,column_name,collation_name from information_schema.columns
+where table_schema='fk_issue_33573'
+and table_name in ('p_coll_default_bin','c_coll_default_bin')
+and data_type in ('char','varchar') order by table_name,column_name;
+➤ table_name[12,256,0]  ¦  column_name[12,256,0]  ¦  collation_name[12,18,0]  𝄀
+c_coll_default_bin  ¦  pid  ¦  utf8mb4_bin  𝄀
+p_coll_default_bin  ¦  id  ¦  utf8mb4_bin
+create table c_coll_alter_mismatch(
+id int primary key,pid varchar(10) collate utf8mb4_bin
+);
+insert into c_coll_alter_mismatch values(1,'a         ');
+alter table c_coll_alter_mismatch add constraint fk_coll_alter_mismatch
+foreign key(pid) references p_coll_char_general(id);
+internal error: type of reference column 'id' is not match for column 'pid'
+select count(*) as alter_mismatch_constraints from information_schema.table_constraints
+where table_schema='fk_issue_33573' and table_name='c_coll_alter_mismatch'
+and constraint_name='fk_coll_alter_mismatch' and constraint_type='FOREIGN KEY';
+➤ alter_mismatch_constraints[-5,64,0]  𝄀
+0
+select id,hex(pid),length(pid) from c_coll_alter_mismatch;
+➤ id[4,32,0]  ¦  hex(pid)[12,80,0]  ¦  length(pid)[-5,64,0]  𝄀
+1  ¦  61202020202020202020  ¦  10
+create table p_coll_alter_bin(id char(10) collate utf8mb4_bin primary key);
+insert into p_coll_alter_bin values('a');
+create table c_coll_alter_match(
+id int primary key,pid varchar(10) collate utf8mb4_bin
+);
+insert into c_coll_alter_match values(1,'a         ');
+alter table c_coll_alter_match add constraint fk_coll_alter_match
+foreign key(pid) references p_coll_alter_bin(id);
+select count(*) as alter_match_constraints from information_schema.table_constraints
+where table_schema='fk_issue_33573' and table_name='c_coll_alter_match'
+and constraint_name='fk_coll_alter_match' and constraint_type='FOREIGN KEY';
+➤ alter_match_constraints[-5,64,0]  𝄀
+1
+insert into c_coll_alter_match values(2,'b');
+Cannot add or update a child row: a foreign key constraint fails
+select id,hex(pid),length(pid) from c_coll_alter_match;
+➤ id[4,32,0]  ¦  hex(pid)[12,80,0]  ¦  length(pid)[-5,64,0]  𝄀
+1  ¦  61202020202020202020  ¦  10
 set @saved_map_short_char_type=@@session.map_short_char_type;
 set session map_short_char_type=1;
 create table p_rune_char(y char(2) primary key);

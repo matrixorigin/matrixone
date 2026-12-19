@@ -213,6 +213,19 @@ select hex(id),length(id) from p_exact_cascade;
 select id,hex(pid),length(pid) from c_exact_cascade;
 ➤ id[4,32,0]  ¦  hex(pid)[12,8,0]  ¦  length(pid)[-5,64,0]  𝄀
 1  ¦  61000000  ¦  4
+create table p_coll_binary(id binary(4) primary key)
+default charset=utf8mb4 collate=utf8mb4_general_ci;
+create table c_coll_binary(
+id int primary key,pid varbinary(8),
+constraint fk_coll_binary foreign key(pid) references p_coll_binary(id)
+) default charset=utf8mb4 collate=utf8mb4_bin;
+insert into p_coll_binary values(0x61);
+insert into c_coll_binary values(1,0x61000000);
+insert into c_coll_binary values(2,0x61);
+Cannot add or update a child row: a foreign key constraint fails
+select id,hex(pid),length(pid) from c_coll_binary;
+➤ id[4,32,0]  ¦  hex(pid)[12,16,0]  ¦  length(pid)[-5,64,0]  𝄀
+1  ¦  61000000  ¦  4
 create table p_char(id char(4) primary key);
 create table c_char_varbinary(id varbinary(4),constraint fk_char_varbinary foreign key(id) references p_char(id));
 internal error: type of reference column 'id' is not match for column 'id'
