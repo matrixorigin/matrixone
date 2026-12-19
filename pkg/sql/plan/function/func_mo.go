@@ -836,9 +836,15 @@ func moTableColMaxMinImpl(fnName string, parameters []*vector.Vector, result vec
 			if err != nil {
 				return err
 			}
-			tableColumns, err := rel.TableColumns(ctx)
-			if err != nil {
-				return err
+			planner := rel.GetTableDef(ctx)
+			var attrs []*engine.Attribute
+			source, ok := rel.(interface{ MaxAndMinValuesUsePlannerColumns() bool })
+			usePlanner := planner != nil && ok && source.MaxAndMinValuesUsePlannerColumns()
+			if !usePlanner {
+				attrs, err = rel.TableColumns(ctx)
+				if err != nil {
+					return err
+				}
 			}
 			ranges, err := rel.Ranges(ctx, engine.DefaultRangesParam)
 			if err != nil {
@@ -861,15 +867,30 @@ func moTableColMaxMinImpl(fnName string, parameters []*vector.Vector, result vec
 				}
 
 				// BUG: if user drop the col and add it back with the same name within the same txn, the result will be wrong.
-				for j := range tableColumns {
-					if sqlcompat.EqualFold(tableColumns[j].Name, columnStr) {
-						strval := getValueInStr(tValues[j][minMaxIdx], tableColumns[j].Type.Scale)
-						if err = rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(strval)); err != nil {
-							return err
+				var columnIndex int
+				if usePlanner {
+					columnIndex = plannerExtremaColumnIndex(planner.Cols, columnStr, len(tValues))
+				} else {
+					columnIndex = -1
+					for j := range attrs[:min(len(attrs), len(tValues))] {
+						if sqlcompat.EqualFold(attrs[j].Name, columnStr) {
+							columnIndex = j
+							break
 						}
-						getValueFailed = false
-						break
 					}
+				}
+				if columnIndex >= 0 {
+					var scale int32
+					if usePlanner {
+						scale = planner.Cols[columnIndex].Typ.Scale
+					} else {
+						scale = attrs[columnIndex].Type.Scale
+					}
+					strval := getValueInStr(tValues[columnIndex][minMaxIdx], scale)
+					if err = rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(strval)); err != nil {
+						return err
+					}
+					getValueFailed = false
 				}
 			}
 			if getValueFailed {
@@ -880,6 +901,17 @@ func moTableColMaxMinImpl(fnName string, parameters []*vector.Vector, result vec
 		}
 	}
 	return nil
+}
+
+// MaxAndMinValues omits the trailing physical row ID. Keep the planner's
+// positions because hidden data columns still occupy slots in the result.
+func plannerExtremaColumnIndex(cols []*plan.ColDef, name string, valueCount int) int {
+	for i, col := range cols[:min(len(cols), valueCount)] {
+		if sqlcompat.EqualFold(col.OriginName, name) {
+			return i
+		}
+	}
+	return -1
 }
 
 func getValueInStr(value any, scale int32) string {

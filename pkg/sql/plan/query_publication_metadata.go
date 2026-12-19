@@ -300,3 +300,17 @@ func queryPublicationMetadataImplicitStringCastInput(expr *Expr) *Expr {
 	}
 	return fn.Args[0]
 }
+
+// 4.2 records the owning view in OriginViews, including account-qualified
+// privilege keys. Only discard the local lookup in the innermost TABLES view.
+func inInformationSchemaTables(node *Node) bool {
+	if len(node.OriginViews) == 0 {
+		return false
+	}
+	key := node.OriginViews[len(node.OriginViews)-1]
+	db, view, _, _, qualified, err := ParseViewPrivilegeKey(key)
+	if !qualified {
+		db, view, _, err = ParseViewDependencyKey(key)
+	}
+	return err == nil && strings.EqualFold(db, INFORMATION_SCHEMA) && strings.EqualFold(view, "tables")
+}
