@@ -42,6 +42,7 @@ const (
 type procedureExecutionScope struct {
 	sqlMode     string
 	diagnostics *Session
+	foundRows   uint64
 }
 
 type procedureSQLModeKey struct{}
@@ -126,6 +127,13 @@ func (interpreter *Interpreter) evaluateStoredProcedureExpr(e tree.Expr, targetT
 
 func (interpreter *Interpreter) evaluateExprInContext(ctx context.Context, e tree.Expr, targetType *plan.Type) (interface{}, error) {
 	txnCompileCtx := interpreter.ses.GetTxnCompileCtx()
+	if scope := interpreter.procedure; scope != nil {
+		// SET, DECLARE and argument expressions use the caller's process
+		// synchronously. Restore its seed even if evaluation fails.
+		proc := txnCompileCtx.GetProcess()
+		defer proc.SetFoundRows(proc.GetFoundRows())
+		proc.SetFoundRows(scope.foundRows)
+	}
 	previousCtx := txnCompileCtx.GetContext()
 	txnCompileCtx.SetContext(ctx)
 	defer txnCompileCtx.SetContext(previousCtx)
@@ -331,6 +339,11 @@ func (interpreter *Interpreter) MatchExpr(expr tree.Expr) (tree.Expr, error) {
 // Evaluate condition by sending it to bh with a select
 func (interpreter *Interpreter) EvalCond(cond string) (int, error) {
 	interpreter.resetProcedureDiagnostics()
+	// The generated SELECT observes the preceding result, but evaluating
+	// a condition must not replace that result for the branch body.
+	if scope := interpreter.procedure; scope != nil {
+		defer func(saved uint64) { scope.foundRows = saved }(scope.foundRows)
+	}
 	savedAffectedRows := interpreter.lastAffectedRows
 	defer interpreter.setAffectedRows(savedAffectedRows)
 
@@ -676,6 +689,22 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 			(*interpreter.varTypeScope)[len(*interpreter.varTypeScope)-1][name] = declaredType
 		}
 		return SpOk, nil
+	case *tree.Do:
+		// Like SET, evaluate scalar expressions against the body scope.
+		// Discarding a value must not create a visible SELECT result.
+		interpreter.resetProcedureDiagnostics()
+		for _, item := range st.Exprs {
+			value, err := interpreter.evaluateStoredProcedureExpr(item.Expr, nil)
+			if err != nil {
+				return SpNotOk, err
+			}
+			if item.Target != nil {
+				if err := interpreter.ses.SetUserDefinedVar(item.Target.Name, value, interpreter.GetStatementString(st)); err != nil {
+					return SpNotOk, err
+				}
+			}
+		}
+		interpreter.setAffectedRows(0)
 	case *tree.SetVar:
 		interpreter.resetProcedureDiagnostics()
 		for _, assign := range st.Assignments {

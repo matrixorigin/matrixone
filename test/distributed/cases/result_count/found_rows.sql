@@ -112,4 +112,52 @@ select id from t order by id limit 2;
 select * from missing_found_rows_table;
 select found_rows() as after_error;
 
+
+-- Ordinary pagination counts the actual outer prefix and the page.
+select id from t where id <= 100 order by id limit 50,10;
+select found_rows() as plain_prefix;
+select id from t where id <= 3 order by id limit 5 offset 2;
+select found_rows() as plain_short;
+select id from t where id <= 3 limit 5 offset 10;
+select found_rows() as plain_past_end;
+select id from t where id <= 3 order by id limit 0 offset 1;
+select found_rows() as plain_zero;
+select id from (select id from t order by id limit 2 offset 3) d order by id;
+select found_rows() as inner_prefix_excluded;
+prepare pp from 'select id from t where id <= 100 order by id limit ?,?';
+set @skip = 50, @take = 10;
+execute pp using @skip, @take;
+select found_rows() as prepared_prefix;
+deallocate prepare pp;
+
+-- Count the final groups or set before applying the outer page.
+select sql_calc_found_rows grp from indexed_t group by grp having count(*) > 1 limit 1;
+select found_rows() as group_count;
+select sql_calc_found_rows distinct grp from indexed_t order by grp limit 1;
+select found_rows() as distinct_count;
+select sql_calc_found_rows id from indexed_t where id <= 3 union select id from indexed_t where id >= 2 order by id limit 1;
+select found_rows() as union_distinct_count;
+select sql_calc_found_rows id from indexed_t where id <= 3 intersect select id from indexed_t where id >= 2 order by id limit 1;
+select found_rows() as intersection_count;
+select sql_calc_found_rows id from indexed_t where id <= 3 except select id from indexed_t where id >= 2 order by id limit 1;
+select found_rows() as difference_count;
+(select sql_calc_found_rows id from indexed_t order by id limit 2) union all (select id from indexed_t order by id desc limit 1) order by id limit 1;
+select found_rows() as arm_pages;
+
+-- A status response preserves the prior count. RETURNING owns its spool.
+select sql_calc_found_rows id from indexed_t order by id limit 1;
+set @previous_count = found_rows();
+do found_rows();
+perform select sql_calc_found_rows id from indexed_t where id <= 3 limit 1;
+select @previous_count as saved, found_rows() as still_saved;
+insert into indexed_t values (5, 3), (6, 3) returning grp;
+select found_rows() as insert_returning;
+update indexed_t set grp = 4 where id > 4 returning grp;
+select found_rows() as update_returning;
+delete from indexed_t where id > 6 returning grp;
+select found_rows() as delete_returning;
+create procedure count_page() 'begin select sql_calc_found_rows id from indexed_t where id <= 3 order by id limit 1; set @body_total = found_rows(); end';
+call count_page();
+select @body_total as in_body, found_rows() as after_call;
+drop procedure count_page;
 drop database found_rows_regression;

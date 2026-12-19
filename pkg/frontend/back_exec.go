@@ -481,6 +481,9 @@ func doComQueryInBack(
 	proc.Base.SessionInfo.CNLabels = maps.Clone(backSes.label)
 	proc.Base.SessionInfo.QuerySchedulingIntent = querySchedulingIntent(backSes)
 	proc.SetAffectedRows(backSes.lastAffectedRows)
+	if scope := backSes.procedure; scope != nil {
+		proc.SetFoundRows(scope.foundRows)
+	}
 	bindBackExecSession(proc, backSes)
 	proc.SetStmtProfile(&backSes.stmtProfile)
 	proc.SetResolveVariableFunc(backSes.txnCompileCtx.ResolveVariable)
@@ -630,6 +633,11 @@ func doComQueryInBack(
 		if _, ok := stmt.(*tree.CallStmt); ok {
 			if err = appendNestedCallResults(execCtx.reqCtx, backSes, execCtx.results); err != nil {
 				return err
+			}
+		}
+		if scope := backSes.procedure; scope != nil {
+			if rows, ok := statementFoundRows(execCtx, backSes.mrs); ok {
+				scope.foundRows = rows
 			}
 		}
 		backSes.lastAffectedRows = affectedRowsForStatement(execCtx)

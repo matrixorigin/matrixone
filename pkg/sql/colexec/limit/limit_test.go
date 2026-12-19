@@ -209,7 +209,7 @@ func TestSQLCalcFoundRowsDrainsInput(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.Equal(t, vm.ExecStop, result.Status)
-	require.Equal(t, uint64(first.RowCount()+second.RowCount()), proc.GetFoundRows())
+	require.Equal(t, uint64(first.RowCount()+second.RowCount()), proc.FoundRowsForResult(0))
 	require.True(t, proc.FoundRowsRecorded())
 	arg.Free(proc, false, nil)
 	child.Free(proc, false, nil)
@@ -290,7 +290,7 @@ func TestSQLCalcFoundRowsZeroLimitStillDrainsInput(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, result.Batch)
 	require.Equal(t, vm.ExecStop, result.Status)
-	require.Equal(t, uint64(first.RowCount()+second.RowCount()), proc.GetFoundRows())
+	require.Equal(t, uint64(first.RowCount()+second.RowCount()), proc.FoundRowsForResult(0))
 	require.True(t, proc.FoundRowsRecorded())
 
 	arg.Free(proc, false, nil)
@@ -319,7 +319,7 @@ func TestSQLCalcFoundRowsDrainsEmptyAndLastBatch(t *testing.T) {
 	result, err = arg.Call(proc)
 	require.NoError(t, err)
 	require.True(t, result.Batch.Last())
-	require.Equal(t, uint64(first.RowCount()), proc.GetFoundRows())
+	require.Equal(t, uint64(first.RowCount()), proc.FoundRowsForResult(0))
 	require.True(t, proc.FoundRowsRecorded())
 	arg.Free(proc, false, nil)
 	child.Free(proc, false, nil)

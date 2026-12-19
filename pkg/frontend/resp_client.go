@@ -37,14 +37,53 @@ func setResponse(ses *Session, isLastStmt bool, rspLen uint64) *Response {
 // untouched. The process copy serves a following statement in the same
 // multi-statement request; the session copy seeds the next request.
 func recordLastFoundRows(ses *Session, execCtx *ExecCtx) {
-	if ses == nil || ses.IsDerivedStmt() || execCtx == nil || execCtx.stmt == nil || execCtx.proc == nil ||
-		execCtx.stmt.StmtKind().OutputType() != tree.OUTPUT_RESULT_ROW || isDiagnosticsStatement(execCtx.stmt) {
+	if ses == nil || ses.IsDerivedStmt() || execCtx == nil || execCtx.inMigration || execCtx.stmt == nil || execCtx.proc == nil {
 		return
 	}
-	if !execCtx.proc.FoundRowsRecorded() {
-		execCtx.proc.SetFoundRows(execCtx.proc.GetResultRows())
+	if rows, ok := statementFoundRows(execCtx, ses.GetMysqlResultSet()); ok {
+		setFoundRows(ses, execCtx.proc, rows)
 	}
-	ses.SetLastFoundRows(execCtx.proc.GetFoundRows())
+}
+
+func setFoundRows(ses *Session, proc *process.Process, rows uint64) {
+	proc.SetFoundRows(rows)
+	ses.SetLastFoundRows(rows)
+}
+
+// Use the response owner's final cardinality. A procedure collects even
+// streamed results in memory and has no MysqlResp batch callback.
+func statementFoundRows(execCtx *ExecCtx, result *MysqlResultSet) (uint64, bool) {
+	stmt, proc := execCtx.stmt, execCtx.proc
+	if _, call := stmt.(*tree.CallStmt); call {
+		return proc.FoundRowsForResult(0), proc.FoundRowsRecorded()
+	}
+	if stmt.StmtKind().OutputType() != tree.OUTPUT_RESULT_ROW || isDiagnosticsStatement(stmt) {
+		return 0, false
+	}
+	var rows uint64
+	switch stmt.StmtKind().RespType() {
+	case tree.RESP_DEFERRED_RESULT_ROW:
+		if execCtx.returning == nil || execCtx.returning.spool == nil {
+			return 0, false
+		}
+		rows = execCtx.returning.spool.RowCount()
+	case tree.RESP_PREBUILD_RESULT_ROW, tree.RESP_MIXED_RESULT_ROW:
+		if result != nil {
+			rows = result.GetRowCount()
+		}
+	default:
+		if _, back := execCtx.ses.(*backSession); back {
+			if result != nil {
+				rows = result.GetRowCount()
+			}
+		} else {
+			rows = proc.GetResultRows()
+		}
+	}
+	if _, selectResult := stmt.(*tree.Select); selectResult {
+		rows = proc.FoundRowsForResult(rows)
+	}
+	return rows, true
 }
 
 // recordLastAffectedRows records the value the ROW_COUNT() builtin should return
@@ -130,6 +169,7 @@ func respClientWhenSuccess(ses *Session,
 	}
 
 	if ses.GetQueryInExecute() {
+		recordLastFoundRows(ses, execCtx)
 		logStatementStatus(execCtx.reqCtx, ses, execCtx.stmt, success, nil)
 	} else {
 		logStatementStatus(execCtx.reqCtx, ses, execCtx.stmt, fail, moerr.NewInternalError(execCtx.reqCtx, "query is killed"))

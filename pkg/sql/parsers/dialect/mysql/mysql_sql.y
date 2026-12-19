@@ -1047,6 +1047,10 @@ block_type_stmt:
 |   iterate_stmt
 |   leave_stmt
 |   normal_stmt
+    {
+        $$ = $1
+        yylex.(*Lexer).acceptCalcFoundRows($1)
+    }
 |   declare_stmt
     {
         $$ = $1
@@ -7011,7 +7015,7 @@ simple_select_clause:
     SELECT select_options_opt select_expression_list from_opt where_expression_opt group_by_opt having_opt
     {
         distinct := $2 & (tree.QuerySpecOptionDistinct | tree.QuerySpecOptionDistinctRow) != 0
-        if distinct && $2 & tree.QuerySpecOptionAll != 0 {
+        if distinct && $2 & tree.QuerySpecOptionAll != 0 && $2 & tree.QuerySpecOptionSqlCalcFoundRows != 0 {
             yylex.Error("ALL and DISTINCT cannot be combined")
             goto ret1
         }
@@ -7025,7 +7029,7 @@ simple_select_clause:
             Option: $2,
         }
         if $2 & tree.QuerySpecOptionSqlCalcFoundRows != 0 {
-            yylex.(*Lexer).recordCalcFoundRows($$)
+            yylex.(*Lexer).calcFoundRowsCount++
         }
     }
 

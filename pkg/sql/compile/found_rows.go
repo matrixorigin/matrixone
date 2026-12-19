@@ -24,26 +24,25 @@ func statementHasSQLCalcFoundRows(stmt tree.Statement) bool {
 	return selectStatementHasSQLCalcFoundRows(stmt)
 }
 
-func statementHasSQLCalcFoundRowsPagination(stmt tree.Statement) bool {
-	selectStmt, ok := stmt.(*tree.Select)
-	if !ok || selectStmt == nil {
-		return false
-	}
-	hasPagination := false
-	for selectStmt != nil {
-		hasPagination = hasPagination || selectStmt.Limit != nil
-		switch body := selectStmt.Select.(type) {
-		case *tree.SelectClause:
-			return hasPagination && body.Option&tree.QuerySpecOptionSqlCalcFoundRows != 0
-		case *tree.ParenSelect:
-			selectStmt = body.Select
-		case *tree.UnionClause:
-			return hasPagination && selectStatementHasSQLCalcFoundRows(body.Left)
-		default:
-			return false
+// Only parentheses can move the outer page inside another SELECT.
+// In particular, a set arm's own page is never the result page.
+func resultPagination(stmt tree.Statement) *tree.Limit {
+	sel, _ := stmt.(*tree.Select)
+	for sel != nil {
+		if sel.Limit != nil {
+			return sel.Limit
 		}
+		paren, ok := sel.Select.(*tree.ParenSelect)
+		if !ok {
+			break
+		}
+		sel = paren.Select
 	}
-	return false
+	return nil
+}
+
+func statementHasSQLCalcFoundRowsPagination(stmt tree.Statement) bool {
+	return resultPagination(stmt) != nil && statementHasSQLCalcFoundRows(stmt)
 }
 
 func selectStatementHasSQLCalcFoundRows(stmt tree.SelectStatement) bool {
@@ -69,28 +68,33 @@ func (c *Compile) selectFoundRowsOwnerNode(qry *plan.Query) *plan.Node {
 }
 
 func findFoundRowsOwnerNode(qry *plan.Query, rootID int32) *plan.Node {
-	if qry == nil || rootID < 0 || int(rootID) >= len(qry.Nodes) {
+	if qry == nil {
 		return nil
 	}
-
-	queue := []int32{rootID}
-	visited := make(map[int32]struct{})
-	for len(queue) > 0 {
-		nodeID := queue[0]
-		queue = queue[1:]
-		if _, ok := visited[nodeID]; ok || nodeID < 0 || int(nodeID) >= len(qry.Nodes) {
-			continue
-		}
-		visited[nodeID] = struct{}{}
-
-		node := qry.Nodes[nodeID]
+	// A delayed correlated projection can restore order above a scalar
+	// join. Follow its driving input only, never the scalar side, a set
+	// arm or a materialized CTE producer. Bound malformed cyclic plans.
+	for depth := 0; depth < len(qry.Nodes) && rootID >= 0 && int(rootID) < len(qry.Nodes); depth++ {
+		node := qry.Nodes[rootID]
 		if node == nil {
-			continue
+			return nil
 		}
 		if node.Limit != nil || node.Offset != nil {
 			return node
 		}
-		queue = append(queue, node.Children...)
+		if len(node.Children) == 0 {
+			return nil
+		}
+		switch node.NodeType {
+		case plan.Node_PROJECT, plan.Node_SORT:
+		case plan.Node_JOIN:
+			if node.JoinType != plan.Node_LEFT && node.JoinType != plan.Node_SINGLE && node.JoinType != plan.Node_MARK {
+				return nil
+			}
+		default:
+			return nil
+		}
+		rootID = node.Children[0]
 	}
 	return nil
 }

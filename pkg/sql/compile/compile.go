@@ -1149,7 +1149,10 @@ func (c *Compile) shouldPrePipelineLockTable(target *plan.LockTarget) bool {
 
 func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	c.foundRowsOwnerNode = c.selectFoundRowsOwnerNode(qry)
-	defer func() { c.foundRowsOwnerNode = nil }()
+	if page := resultPagination(c.stmt); c.foundRowsOwnerNode == nil && page != nil && page.Offset != nil && len(qry.Steps) > 0 {
+		c.plainOffsetNode = findFoundRowsOwnerNode(qry, qry.Steps[len(qry.Steps)-1])
+	}
+	defer func() { c.foundRowsOwnerNode, c.plainOffsetNode = nil, nil }()
 	var err error
 	c.compiledRightSingleNodes = nil
 	var streams plan2.PublishedViewStreams
@@ -5493,37 +5496,17 @@ func (c *Compile) compileFill(node *plan.Node, ss []*Scope) []*Scope {
 }
 
 func (c *Compile) compileOffset(node *plan.Node, ss []*Scope) []*Scope {
-	if c.ownsFoundRows(node) {
-		// OFFSET owns the pre-offset count for SQL_CALC_FOUND_ROWS, so it must
-		// run on the coordinator as well. This keeps remote workers stateless and
-		// lets the following coordinator Limit preserve this complete count.
-		rs := c.newMergeScope(ss)
-		arg := constructOffset(node)
-		arg.WithFoundRows(true)
-		arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
-		rs.setRootOperator(arg)
-		c.anal.isFirst = false
-		return []*Scope{rs}
+	// Keep the final offset on the coordinator for both forms. Ordinary
+	// pagination retains its Top-N plan and stops as soon as LIMIT is met.
+	owner := c.ownsFoundRows(node) || node == c.plainOffsetNode
+	if c.ownsFoundRows(node) || !c.IsSingleScope(ss) || (owner && !ss[0].ipAddrMatch(c.addr)) {
+		ss = []*Scope{c.newMergeScope(ss)}
 	}
-
-	if c.IsSingleScope(ss) {
-		currentFirstFlag := c.anal.isFirst
-		op := constructOffset(node)
-		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-		ss[0].setRootOperator(op)
-		c.anal.isFirst = false
-		return ss
-	}
-
-	rs := c.newMergeScope(ss)
-
-	currentFirstFlag := c.anal.isFirst
-	arg := constructOffset(node)
-	arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-	rs.setRootOperator(arg)
+	arg := constructOffset(node).WithFoundRows(owner)
+	arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+	ss[0].setRootOperator(arg)
 	c.anal.isFirst = false
-
-	return []*Scope{rs}
+	return ss
 }
 
 func (c *Compile) compileLimit(node *plan.Node, ss []*Scope) []*Scope {

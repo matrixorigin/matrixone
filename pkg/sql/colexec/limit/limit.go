@@ -85,13 +85,13 @@ func (limit *Limit) Call(proc *process.Process) (vm.CallResult, error) {
 		return result, err
 	}
 
-	if result.Batch == nil {
+	if result.Batch == nil || result.Batch.Last() {
 		if limit.calcFoundRows && proc.IsSqlCalcFoundRows() && !proc.FoundRowsRecorded() {
-			proc.SetFoundRows(limit.ctr.seen)
+			proc.StageFoundRows(limit.ctr.seen)
 		}
 		return result, nil
 	}
-	if result.Batch.IsEmpty() || result.Batch.Last() {
+	if result.Batch.IsEmpty() {
 		return result, nil
 	}
 	bat := result.Batch
@@ -130,14 +130,14 @@ func (limit *Limit) drainForFoundRows(proc *process.Process) (vm.CallResult, err
 		}
 		if result.Batch == nil {
 			if limit.calcFoundRows && !proc.FoundRowsRecorded() {
-				proc.SetFoundRows(limit.ctr.seen)
+				proc.StageFoundRows(limit.ctr.seen)
 			}
 			result.Status = vm.ExecStop
 			return result, nil
 		}
 		if result.Batch.Last() {
 			if limit.calcFoundRows && !proc.FoundRowsRecorded() {
-				proc.SetFoundRows(limit.ctr.seen)
+				proc.StageFoundRows(limit.ctr.seen)
 			}
 			return result, nil
 		}

@@ -952,6 +952,7 @@ func (c *Compile) prepareRetryTransition(remoteWait *time.Duration, sequenceBase
 	c.proc.SetStatementLastInsertID(0)
 	c.proc.SetLastInsertID(c.lastInsertIDBaseline)
 	c.proc.Sequence().Restore(sequenceBaseline)
+	c.proc.BeginFoundRowsStatement(statementHasSQLCalcFoundRows(c.stmt))
 
 	// clear PostDmlSqlList
 	c.proc.GetPostDmlSqlList().Clear()

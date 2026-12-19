@@ -186,4 +186,132 @@ SQL parser error: table "missing_found_rows_table" does not exist
 select found_rows() as after_error;
 after_error
 2
+select id from t where id <= 100 order by id limit 50,10;
+id
+51
+52
+53
+54
+55
+56
+57
+58
+59
+60
+select found_rows() as plain_prefix;
+plain_prefix
+60
+select id from t where id <= 3 order by id limit 5 offset 2;
+id
+3
+select found_rows() as plain_short;
+plain_short
+3
+select id from t where id <= 3 limit 5 offset 10;
+id
+select found_rows() as plain_past_end;
+plain_past_end
+3
+select id from t where id <= 3 order by id limit 0 offset 1;
+id
+select found_rows() as plain_zero;
+plain_zero
+0
+select id from (select id from t order by id limit 2 offset 3) d order by id;
+id
+4
+5
+select found_rows() as inner_prefix_excluded;
+inner_prefix_excluded
+2
+prepare pp from 'select id from t where id <= 100 order by id limit ?,?';
+set @skip = 50, @take = 10;
+execute pp using @skip, @take;
+id
+51
+52
+53
+54
+55
+56
+57
+58
+59
+60
+select found_rows() as prepared_prefix;
+prepared_prefix
+60
+deallocate prepare pp;
+select sql_calc_found_rows grp from indexed_t group by grp having count(*) > 1 limit 1;
+grp
+1
+select found_rows() as group_count;
+group_count
+1
+select sql_calc_found_rows distinct grp from indexed_t order by grp limit 1;
+grp
+1
+select found_rows() as distinct_count;
+distinct_count
+2
+select sql_calc_found_rows id from indexed_t where id <= 3 union select id from indexed_t where id >= 2 order by id limit 1;
+id
+1
+select found_rows() as union_distinct_count;
+union_distinct_count
+4
+select sql_calc_found_rows id from indexed_t where id <= 3 intersect select id from indexed_t where id >= 2 order by id limit 1;
+id
+2
+select found_rows() as intersection_count;
+intersection_count
+2
+select sql_calc_found_rows id from indexed_t where id <= 3 except select id from indexed_t where id >= 2 order by id limit 1;
+id
+1
+select found_rows() as difference_count;
+difference_count
+1
+(select sql_calc_found_rows id from indexed_t order by id limit 2) union all (select id from indexed_t order by id desc limit 1) order by id limit 1;
+id
+1
+select found_rows() as arm_pages;
+arm_pages
+3
+select sql_calc_found_rows id from indexed_t order by id limit 1;
+id
+1
+set @previous_count = found_rows();
+do found_rows();
+perform select sql_calc_found_rows id from indexed_t where id <= 3 limit 1;
+select @previous_count as saved, found_rows() as still_saved;
+saved	still_saved
+4	4
+insert into indexed_t values (5, 3), (6, 3) returning grp;
+grp
+3
+3
+select found_rows() as insert_returning;
+insert_returning
+2
+update indexed_t set grp = 4 where id > 4 returning grp;
+grp
+4
+4
+select found_rows() as update_returning;
+update_returning
+2
+delete from indexed_t where id > 6 returning grp;
+grp
+select found_rows() as delete_returning;
+delete_returning
+0
+create procedure count_page() 'begin select sql_calc_found_rows id from indexed_t where id <= 3 order by id limit 1; set @body_total = found_rows(); end';
+call count_page();
+id
+1
+select @body_total as in_body, found_rows() as after_call;
+in_body	after_call
+3	3
+drop procedure count_page;
 drop database found_rows_regression;

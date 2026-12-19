@@ -182,8 +182,10 @@ func TestFoundRows(t *testing.T) {
 	proc.AddResultRows(2)
 	assert.Equal(t, uint64(3), proc.GetResultRows())
 
-	proc.SetFoundRows(3)
-	assert.Equal(t, uint64(3), proc.GetFoundRows())
+	proc.StageFoundRows(3)
+	assert.Equal(t, uint64(7), proc.GetFoundRows())
+	assert.Equal(t, uint64(3), proc.FoundRowsForResult(1))
+	proc.SetFoundRows(proc.FoundRowsForResult(1))
 	assert.True(t, proc.FoundRowsRecorded())
 
 	// Statement setup preserves the previous value while clearing only the

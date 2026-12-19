@@ -271,6 +271,8 @@ func TestCompileResetBeginsSQLCalcFoundRowsExecution(t *testing.T) {
 	t.Cleanup(c.Release)
 	proc.BeginFoundRowsStatement(false)
 	proc.SetFoundRows(9)
+	proc.StageFoundRows(100)
+	proc.AddResultRows(1)
 
 	require.NoError(t, c.Reset(proc, time.Now(), nil, "execute prepared_found_rows"))
 	require.True(t, proc.IsSqlCalcFoundRows())
@@ -915,4 +917,26 @@ func freeFoundRowsScope(c *Compile, scope *Scope) {
 	scope.FreeOperator(c)
 	scope.release()
 	c.proc.Free()
+}
+
+func TestFoundRowsOwnerBoundaries(t *testing.T) {
+	limit := plan2.MakePlan2Uint64ConstExprWithType(2)
+	page := &plan.Node{NodeType: plan.Node_SORT, Limit: limit}
+	scalar := &plan.Node{NodeType: plan.Node_PROJECT, Limit: limit}
+	join := &plan.Node{NodeType: plan.Node_JOIN, JoinType: plan.Node_SINGLE, Children: []int32{0, 1}}
+	query := &plan.Query{Nodes: []*plan.Node{page, scalar, join,
+		{NodeType: plan.Node_PROJECT, Children: []int32{2}},
+		{NodeType: plan.Node_SORT, Children: []int32{3}}},
+		Steps: []int32{1, 4}}
+	stmt := sqlCalcFoundRowsTestStatement()
+	stmt.Limit = &tree.Limit{Count: tree.NewNumVal(int64(2), "2", false, tree.P_int64)}
+	c := &Compile{stmt: stmt}
+	require.Same(t, page, c.selectFoundRowsOwnerNode(query))
+	page.Limit = nil
+	require.Nil(t, c.selectFoundRowsOwnerNode(query), "never count the scalar subquery")
+	page.Limit = limit
+	for _, boundary := range []plan.Node_NodeType{plan.Node_UNION, plan.Node_UNION_ALL, plan.Node_SINK_SCAN} {
+		join.NodeType = boundary
+		require.Nil(t, c.selectFoundRowsOwnerNode(query), "set arms and materialized producers own their pages")
+	}
 }
