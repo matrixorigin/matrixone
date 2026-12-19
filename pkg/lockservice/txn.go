@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -53,8 +54,9 @@ type tableLockHolder struct {
 // outstanding remote RPC can prove that the intent never became a grant.
 type bindIntent struct {
 	pb.LockTable
-	shared bool
-	phase  bindRPCPhase
+	shared    bool
+	phase     bindRPCPhase
+	cancelRPC context.CancelFunc
 }
 
 type bindRPCPhase uint8
@@ -1424,12 +1426,24 @@ func (txn *activeTxn) privateBindIntentLocked(bind pb.LockTable) bool {
 	return !held && !txn.isRemoteUnlockRequiredLocked(bind.Group, bind.Table)
 }
 
-// Keep the first attempt visible while waiting for dispatch or settlement.
-func (txn *activeTxn) setBindPhaseLocked(bind pb.LockTable, phase bindRPCPhase) {
+// Store only the current RPC's cancellation handle. The exclusive fallback
+// shares its deadline with the original writer-fair attempt.
+func (txn *activeTxn) startBindRPCLocked(bind pb.LockTable, phase bindRPCPhase, cancel context.CancelFunc) {
+	h := txn.lockHolders[bind.Group]
+	intent := h.tableBindIntents[bind.Table]
+	intent.phase, intent.cancelRPC = phase, cancel
+	h.tableBindIntents[bind.Table] = intent
+}
+
+func (txn *activeTxn) setBindPhaseLocked(bind pb.LockTable, phase bindRPCPhase) bindIntent {
 	h := txn.lockHolders[bind.Group]
 	intent := h.tableBindIntents[bind.Table]
 	intent.phase = phase
+	if phase == bindIdle {
+		intent.cancelRPC = nil
+	}
 	h.tableBindIntents[bind.Table] = intent
+	return intent
 }
 
 // A route change during discovery revokes permission to send. Backend
@@ -1442,14 +1456,26 @@ func (txn *activeTxn) canSendBind(bind pb.LockTable) bool {
 		txn.lockHolders[bind.Group].tableBindIntents[bind.Table].phase == bindUnsent
 }
 
-// A keeper miss can race with Send itself. Once MORPC accepts the request,
-// interrupt the wait in either order. A known successor can still be
-// reconciled with an explicit rejection from the old owner.
+// Once the route changes, allow only a short window for an explicit
+// pre-admission rejection already on its way back. Cancel just this RPC:
+// its normal reply handler fences ambiguous outcomes and preserves cleanup.
+// The timer never references a transaction that could be returned to the pool.
+const revokedLockReplyGrace = 100 * time.Millisecond
+
+func (intent bindIntent) awaitRejection(next remoteBindKey) bool {
+	if next == (remoteBindKey{}) || intent.cancelRPC == nil {
+		return false
+	}
+	time.AfterFunc(revokedLockReplyGrace, intent.cancelRPC)
+	return true
+}
+
+// Invalidation can race with transport acceptance in either order.
 func (txn *activeTxn) markBindSubmitted(bind pb.LockTable, logger *log.MOLogger) {
 	txn.Lock()
 	defer txn.Unlock()
-	txn.setBindPhaseLocked(bind, bindSubmitted)
-	if next, revoked := txn.bindReplacements[makeRemoteBindKey(bind)]; revoked && next == (remoteBindKey{}) {
+	intent := txn.setBindPhaseLocked(bind, bindSubmitted)
+	if next, revoked := txn.bindReplacements[makeRemoteBindKey(bind)]; revoked && !intent.awaitRejection(next) {
 		txn.markBindChangedLocked(logger)
 	}
 }
@@ -1593,16 +1619,16 @@ func (txn *activeTxn) deferBindChangeLocked(intent bindIntent, next remoteBindKe
 		return false
 	}
 	key := makeRemoteBindKey(intent.LockTable)
-	saved := txn.bindReplacements[key]
+	saved, revoked := txn.bindReplacements[key]
 	if next == (remoteBindKey{}) {
 		next = saved
-		if next == (remoteBindKey{}) && intent.phase == bindSubmitted {
-			return false
-		}
 	} else if !canReplaceRemoteBind(intent.LockTable, saved, next) {
 		return false
 	}
 	if txn.hasStaleOwnerDependencyLocked(intent.LockTable, next) {
+		return false
+	}
+	if !revoked && intent.phase == bindSubmitted && !intent.awaitRejection(next) {
 		return false
 	}
 	if txn.bindReplacements == nil {

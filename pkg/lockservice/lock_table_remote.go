@@ -162,20 +162,6 @@ func (l *remoteLockTable) lock(
 	}
 	txnGeneration := txn.generation
 	first := opts.firstRemoteBind != nil && req.Method != pb.Method_TryLock
-	var discovery *activeTxn
-	if first {
-		phase := bindSubmitted
-		if _, ok := l.client.(*client); ok {
-			phase = bindUnsent
-			discovery = txn
-		}
-		txn.setBindPhaseLocked(l.bind, phase)
-	}
-
-	// rpc maybe wait too long, to avoid deadlock, we need unlock txn, and lock again
-	// after rpc completed
-	txn.Unlock()
-
 	// Bound the RPC by the absolute lock deadline plus transport slack so the
 	// lock-table owner has enough time to return ErrLockTimeout before the
 	// client-side RPC deadline fires.
@@ -188,6 +174,17 @@ func (l *remoteLockTable) lock(
 			rpcCancel()
 		}
 	}()
+	var discovery *activeTxn
+	if first {
+		phase := bindSubmitted
+		if _, ok := l.client.(*client); ok {
+			phase = bindUnsent
+			discovery = txn
+		}
+		txn.startBindRPCLocked(l.bind, phase, rpcCancel)
+	}
+	// Do not hold txn across discovery or transport I/O.
+	txn.Unlock()
 	resp, submitted, err := l.sendLock(rpcCtx, req, discovery)
 	if writerFairAdmission && moerr.IsMoErrCode(err, moerr.ErrNotSupported) {
 		// The capability-bearing method is rejected by an old or locally

@@ -3420,7 +3420,9 @@ func TestFirstLockDispatchFence(t *testing.T) {
 				next.Version++
 				txn.Lock()
 				require.True(t, txn.lockTableBindTouched(old))
-				txn.setBindPhaseLocked(old, bindUnsent)
+				_, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				txn.startBindRPCLocked(old, bindUnsent, cancel)
 				txn.Unlock()
 				if timing != "before-send" {
 					require.True(t, txn.canSendBind(old))
@@ -3478,39 +3480,56 @@ func (c *delayedBindLookup) Send(ctx context.Context, addr string, msg morpc.Mes
 	return c.RPCClient.Send(ctx, addr, msg)
 }
 
-// A missing owner must interrupt an accepted RPC even if the remote waiter
-// is still blocked. Only discovery is faulted. The Lock RPC uses real MORPC.
-func TestMissingOwnerInterruptsSubmittedLock(t *testing.T) {
-	runLockServiceTests(t, []string{"source", "owner"}, func(_ *lockTableAllocator, services []*service) {
-		s, owner := services[0], services[1]
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-		defer cancel()
-		keeper := s.remote.keeper.(*lockTableKeeper)
-		require.NoError(t, keeper.Close())
-		rows := newTestRows(1)
-		id, holder := []byte("request"), []byte("holder")
-		opts := newTestRowExclusiveOptions()
-		_, err := owner.Lock(ctx, 1, rows, holder, opts)
-		require.NoError(t, err)
-		defer func() { assert.NoError(t, owner.Unlock(ctx, holder, timestamp.Timestamp{})) }()
-		defer func() { assert.NoError(t, s.Unlock(ctx, id, timestamp.Timestamp{})) }()
-		done := make(chan error, 1)
-		go func() { _, err := s.Lock(ctx, 1, rows, id, opts); done <- err }()
-		waitWaiters(t, owner, 1, rows[0], 1)
-		c := s.remote.client.(*client)
-		keeper.client = &client{service: c.service, logger: c.logger, client: c.client, cluster: &refreshOnDemandCluster{MOCluster: c.cluster}}
-		keeper.doKeepRemoteLock(ctx, nil, nil)
-		require.Empty(t, s.collectRemoteLockBinds(nil))
-		select {
-		case err := <-done:
-			require.NoError(t, ctx.Err())
-			require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err), "%v", err)
-		case <-ctx.Done():
-			t.Fatal("accepted lock outlived owner invalidation")
-		}
-		_, err = s.Lock(ctx, 2, rows, id, opts)
-		require.True(t, moerr.IsFencedTxnLockRejected(err), "%v", err)
-	})
+// Invalidation must interrupt a real remote waiter before its blocker releases.
+func TestInvalidatedOwnerInterruptsSubmittedLock(t *testing.T) {
+	for _, mode := range []string{"missing", "replaced", "proxy-replaced"} {
+		t.Run(mode, func(t *testing.T) {
+			runLockServiceTests(t, []string{"source", "owner", "next"}, func(a *lockTableAllocator, services []*service) {
+				s, owner := services[0], services[1]
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				keeper := s.remote.keeper.(*lockTableKeeper)
+				require.NoError(t, keeper.Close())
+				rows := newTestRows(1)
+				id, holder := []byte("request"), []byte("holder")
+				opts := newTestRowExclusiveOptions()
+				_, err := owner.Lock(ctx, 1, rows, holder, opts)
+				require.NoError(t, err)
+				defer func() { assert.NoError(t, owner.Unlock(ctx, holder, timestamp.Timestamp{})) }()
+				defer func() { assert.NoError(t, s.Unlock(ctx, id, timestamp.Timestamp{})) }()
+				if mode == "proxy-replaced" {
+					s.cfg.EnableRemoteLocalProxy = true
+					opts = newTestRowSharedOptions()
+				}
+				done := make(chan error, 1)
+				go func() { _, err := s.Lock(ctx, 1, rows, id, opts); done <- err }()
+				waitWaiters(t, owner, 1, rows[0], 1)
+				if mode == "missing" {
+					c := s.remote.client.(*client)
+					keeper.client = &client{service: c.service, logger: c.logger, client: c.client, cluster: &refreshOnDemandCluster{MOCluster: c.cluster}}
+					keeper.doKeepRemoteLock(ctx, nil, nil)
+				} else {
+					// Keep the old owner alive and blocked while TN replaces its route.
+					require.NoError(t, owner.remote.keeper.Close())
+					old := a.GetLatest(0, 1)
+					a.disableTableBinds(a.getServiceBinds(old.ServiceID))
+					next := a.Get(services[2].serviceID, 0, 1, 1, pb.Sharding_None)
+					keeper.maybeHandleRemoteBindChanged(ctx, old, true)
+					require.Equal(t, next, s.tableGroups.get(0, 1).getBind())
+				}
+				require.Empty(t, s.collectRemoteLockBinds(nil))
+				select {
+				case err := <-done:
+					require.NoError(t, ctx.Err())
+					require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err), "%v", err)
+				case <-time.After(2 * time.Second):
+					t.Fatal("accepted lock outlived owner invalidation")
+				}
+				_, err = s.Lock(ctx, 2, rows, id, opts)
+				require.True(t, moerr.IsFencedTxnLockRejected(err), "%v", err)
+			})
+		})
+	}
 }
 
 // Pause the first GetBind after discovery failed. A keeper tick or a queued
@@ -3906,7 +3925,9 @@ func testRejectedBindIntent(t *testing.T, writerFair bool) {
 			successor.Version++
 			s.tableGroups = &lockTableHolders{holders: make(map[uint32]*lockTableHolder)}
 			s.tableGroups.set(bind.Group, bind.Table, &remoteLockTable{bind: successor})
-			txn.setBindPhaseLocked(bind, bindSubmitted)
+			_, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			txn.startBindRPCLocked(bind, bindSubmitted, cancel)
 			require.False(t, txn.fenceByBindChangedLocked(successor, s.logger))
 
 			settle := func() {
