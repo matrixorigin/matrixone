@@ -29,6 +29,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/config"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/frontend/test/mock_lock"
@@ -260,19 +262,37 @@ func TestStagedSetTimeZone(t *testing.T) {
 	for _, protocol := range []string{"text", "sql_prepare", "binary_prepare"} {
 		t.Run(protocol, func(t *testing.T) {
 			ses, wire := newScalarSQLTestSession(t, 44)
-			scalarSQL(t, ses, wire, "set session time_zone = '+00:00', @h = 'old'")
-			const sql = "set session time_zone = '+02:00', @h = from_unixtime(3600, '%H')"
+			scalarSQL(t, ses, wire, "set session time_zone = '+00:00', @h = 'old', @ts = 'old-ts', @ts_epoch = 'old-epoch'")
+			const sql = "set session time_zone = '+02:00', @h = from_unixtime(3600, '%H'), @ts = cast('2020-01-01 01:00:00' as timestamp), @ts_epoch = cast(from_unixtime(3600) as timestamp)"
 			require.Error(t, runStagedSet(t, ses, wire, protocol, sql+", @invalid = cast('invalid_json' as json)"))
 			_, offset := time.Unix(3600, 0).In(ses.GetTimeZone()).Zone()
 			require.Zero(t, offset)
 			_, offset = time.Unix(3600, 0).In(ses.GetProc().Base.SessionInfo.TimeZone).Zone()
 			require.Zero(t, offset)
-			requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@h, '/', @@time_zone, '/', from_unixtime(3600, '%H'))"), "old/+00:00/01")
+			requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@h, '/', @ts, '/', @ts_epoch, '/', @@time_zone, '/', from_unixtime(3600, '%H'))"), "old/old-ts/old-epoch/+00:00/01")
 
 			require.NoError(t, runStagedSet(t, ses, wire, protocol, sql))
-			requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@h, '/', @@time_zone, '/', from_unixtime(3600, '%H'))"), "03/+02:00/03")
+			requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@h, '/', @ts, '/', @ts_epoch, '/', @@time_zone, '/', from_unixtime(3600, '%H'))"), "03/2020-01-01 01:00:00/1970-01-01 03:00:00/+02:00/03")
 		})
 	}
+
+	t.Run("extracts fixed TIMESTAMP instant in staged time zone", func(t *testing.T) {
+		ses, _ := newScalarSQLTestSession(t, 44)
+		ses.SetTimeZone(time.UTC)
+		vec := vector.NewVec(types.T_timestamp.ToType())
+		defer vec.Free(ses.GetMemPool())
+		require.NoError(t, vector.AppendFixed(vec, types.UnixToTimestamp(3600), false, ses.GetMemPool()))
+
+		ec := &ExecCtx{reqCtx: t.Context(), ses: ses}
+		val, err := getValueFromVector(t.Context(), vec, effectiveSetTimeZone(ec, ses))
+		require.NoError(t, err)
+		require.Equal(t, "1970-01-01 01:00:00", val)
+
+		ec.setVariables = &setVariableOverlay{timeZone: time.FixedZone("+02:00", 2*3600)}
+		val, err = getValueFromVector(t.Context(), vec, effectiveSetTimeZone(ec, ses))
+		require.NoError(t, err)
+		require.Equal(t, "1970-01-01 03:00:00", val)
+	})
 }
 
 func TestStagedSetSQLMode(t *testing.T) {
