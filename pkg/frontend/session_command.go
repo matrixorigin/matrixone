@@ -71,8 +71,17 @@ func (rt *Routine) resetClientSession(ctx context.Context, old *Session) error {
 	if err != nil {
 		return err
 	}
+	packetSize, err := resolveSessionPacketSize(ctx, candidate)
+	if err != nil {
+		return err
+	}
 	if err = old.closeForReset(ctx); err != nil {
 		return err
+	}
+	// Match the transport to the published defaults only after the old
+	// session has been retired successfully.
+	if mp, ok := protocol.(*MysqlProtocolImpl); ok {
+		mp.applySessionPacketSize(packetSize)
 	}
 	protocol.Reset(candidate)
 	candidate.SetDatabaseName(db)

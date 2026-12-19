@@ -528,6 +528,49 @@ func TestMigrateConnectionFromPreservesLastAffectedRows(t *testing.T) {
 	require.Equal(t, int64(7), resp.LastAffectedRows)
 }
 
+func TestClientResetRefreshesTransportPacketLimit(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	old := newTestSession(t, ctrl)
+	protocol := old.GetResponser().MysqlRrWr().(*MysqlProtocolImpl)
+	rm, err := NewRoutineManager(t.Context(), "")
+	require.NoError(t, err)
+	rm.sessionManager = queryservice.NewSessionManager()
+	rt := NewRoutine(t.Context(), protocol, &config.FrontendParameters{})
+	old.setRoutineManager(rm)
+	old.setRoutine(rt)
+	rt.setSession(old)
+	protocol.SetSession(old)
+	rm.sessionManager.AddSession(old)
+	t.Cleanup(func() {
+		ses := rt.getSession()
+		rm.sessionManager.RemoveSession(ses)
+		ses.Close()
+		rm.cancelCtx()
+	})
+
+	const oldLimit = 4096
+	protocol.tcpConn.allowedPacketSize = oldLimit
+	require.NoError(t, old.SetSessionSysVar(t.Context(), "max_allowed_packet", int64(oldLimit)))
+	// The empty catalog result supplies the current server defaults on reset.
+	stubs := gostub.StubFunc(&ExeSqlInBgSes, nil, nil)
+	t.Cleanup(stubs.Reset)
+
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, rt.resetClientSession(cancelled, old), context.Canceled)
+	require.Same(t, old, protocol.GetSession())
+	require.Equal(t, oldLimit, protocol.tcpConn.allowedPacketSize)
+
+	require.NoError(t, rt.resetClientSession(t.Context(), old))
+	current := rt.getSession()
+	require.NotSame(t, old, current)
+	require.Same(t, current, protocol.GetSession())
+	packetSize, err := current.GetSessionSysVar("max_allowed_packet")
+	require.NoError(t, err)
+	require.Greater(t, packetSize.(int64), int64(oldLimit))
+	require.Equal(t, int(packetSize.(int64)), protocol.tcpConn.allowedPacketSize)
+}
+
 func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	oldSession := newTestSession(t, ctrl)

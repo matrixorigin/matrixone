@@ -974,13 +974,9 @@ func (rt *Routine) replaceAuthenticatedSession(operationCtx context.Context, req
 			return err
 		}
 	}
-	allowedPacketSize, err := candidate.GetSessionSysVar("max_allowed_packet")
+	packetSize, err := resolveSessionPacketSize(operationCtx, candidate)
 	if err != nil {
 		return err
-	}
-	maxPacketSize, ok := allowedPacketSize.(int64)
-	if !ok {
-		return moerr.NewInternalErrorf(operationCtx, "invalid max_allowed_packet value %T", allowedPacketSize)
 	}
 	if cause := context.Cause(operationCtx); cause != nil {
 		return cause
@@ -999,9 +995,7 @@ func (rt *Routine) replaceAuthenticatedSession(operationCtx context.Context, req
 			metric.ConnectionCounter(newTenant.GetTenant(), newTenant.GetTenantID()).Inc()
 		}
 	}
-	if protocol.tcpConn != nil {
-		protocol.tcpConn.allowedPacketSize = int(maxPacketSize)
-	}
+	protocol.applySessionPacketSize(packetSize)
 	candidate.applyAuthenticatedRestrictedStatus()
 	protocol.Reset(candidate)
 	rt.setSession(candidate)
