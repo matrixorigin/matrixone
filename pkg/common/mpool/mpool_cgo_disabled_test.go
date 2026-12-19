@@ -41,3 +41,35 @@ func TestMPoolWithoutCGO(t *testing.T) {
 	mp.Free(b)
 	require.Zero(t, mp.OnHeapCurrNB())
 }
+
+func TestMPoolRollbackWithoutCGO(t *testing.T) {
+	mp := MustNew("without-cgo-rollback")
+	defer DeleteMPool(mp)
+	registry, account := newTestAllocationAccount(t, 128, 1)
+	before := globalOffHeapUsed.Load()
+	checkRejected := func(b []byte, err error) {
+		t.Helper()
+		require.Nil(t, b)
+		require.ErrorContains(t, err, "requires cgo")
+		require.Zero(t, mp.offHeapUsed.Load())
+		require.Equal(t, before, globalOffHeapUsed.Load())
+		require.Zero(t, mp.CurrNB())
+	}
+
+	// The second attempt must reach the allocator again with just one
+	// metadata slot and exactly one allocation's worth of account capacity.
+	for i := 0; i < 2; i++ {
+		checkRejected(mp.AllocAccounted(128, account, AllocationOwnerMin, AllocationSiteMin))
+		require.Zero(t, account.Snapshot().Used)
+		require.Zero(t, registry.LiveAllocationMetadata())
+		require.Zero(t, registry.CommittedCapacity())
+	}
+	finalizeTestAllocationAccount(t, registry, account)
+
+	releases := 0
+	checkRejected(mp.AllocAdmitted(128, func(size uint64) (func(), error) {
+		require.Equal(t, uint64(128), size)
+		return func() { releases++ }, nil
+	}))
+	require.Equal(t, 1, releases)
+}
