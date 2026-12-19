@@ -5432,6 +5432,9 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 		containsVolatileFunction(args[0]) && args[0].AuxId >= 0 {
 		_, expandDateRange := dateStringBetweenNormalization(args)
 		_, expandDatetimeRange := datetimeStringBetweenNormalization(args)
+		if tableDumpPreDatetimeFractionalComparison(b.GetContext()) {
+			expandDatetimeRange = false
+		}
 		if expandDateRange || expandDatetimeRange {
 			// Temporal/string range expansion rebinds its left operand in each
 			// comparison. Memoize it so a volatile source such as nextval still
@@ -13653,6 +13656,9 @@ func datetimeMaxScaleType() *types.Type {
 // DATETIME(6) casts while the column retains its declared domain and fast path;
 // a mixed bound requires expansion to independent comparisons.
 func normalizeDatetimeStringComparisonArgs(ctx context.Context, name string, args []*Expr) (*Expr, error) {
+	if tableDumpPreDatetimeFractionalComparison(ctx) {
+		return nil, nil
+	}
 	switch name {
 	case "=", "<=>", "!=", "<>", "<", "<=", ">", ">=":
 		if len(args) != 2 {
