@@ -271,7 +271,12 @@ func (mp *MysqlProtocolImpl) SendResponse(ctx context.Context, resp *Response) e
 		}
 		if (resp.cmd == int(COM_QUERY) || resp.cmd == int(COM_STMT_EXECUTE)) && onlyQueryCancellation(err) {
 			interrupted := moerr.NewQueryInterrupted(ctx)
-			errMsg := interrupted.Error()
+			// Preserve the original cancellation message (matching main's
+			// ErrContextCanceled wire text) while reporting 1317/70100.
+			errMsg := err.Error()
+			if errMsg == "" {
+				errMsg = interrupted.Error()
+			}
 			if attachAbort != "" {
 				errMsg = fmt.Sprintf("%s\n%s", errMsg, attachAbort)
 			}

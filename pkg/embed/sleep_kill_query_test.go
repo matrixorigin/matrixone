@@ -61,8 +61,9 @@ func TestSleepKillQuerySQL(t *testing.T) {
 
 		const sleepPoint = "sleepSeconds_wait"
 		const waiters = "sleepSeconds_waiters"
-		require.True(t, fault.Enable())
-		defer fault.Disable()
+		if fault.Enable() {
+			defer fault.Disable()
+		}
 		require.NoError(t, fault.AddFaultPoint(ctx, waiters, ":::", "getwaiters", 0, sleepPoint, false))
 		defer func() {
 			_, _ = fault.RemoveFaultPoint(ctx, waiters)

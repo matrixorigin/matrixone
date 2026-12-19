@@ -55,6 +55,9 @@ func TestQueryInterruptionPacket(t *testing.T) {
 			require.Len(t, packets, 1)
 			require.Equal(t, tc.code, binary.LittleEndian.Uint16(packets[0][1:]))
 			require.Equal(t, tc.state, string(packets[0][4:9]))
+			if tc.code == 1317 {
+				require.Contains(t, string(packets[0][9:]), "context canceled")
+			}
 		}
 	}
 }
