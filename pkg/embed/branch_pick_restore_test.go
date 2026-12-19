@@ -595,9 +595,12 @@ func TestBoundedPickRestoreDeepLineage(t *testing.T) {
 		removeAncestry := fmt.Sprintf("delete from %s where table_id=%d or table_id between %d and %d",
 			metadataTable, rootID, firstRetiredID, firstRetiredID+retiredCount-1)
 		defer func() {
-			ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 10*time.Second)
+			// Let the catalog delete use execCatalog's full budget. Dropping
+			// the database is a separate operation with its own deadline.
+			cleanup := context.WithoutCancel(t.Context())
+			require.NoError(t, execCatalog(cleanup, removeAncestry))
+			ctx, cancel := context.WithTimeout(cleanup, 30*time.Second)
 			defer cancel()
-			require.NoError(t, execCatalog(ctx, removeAncestry))
 			_, err := db.ExecContext(ctx, "drop database pick_deep_chain")
 			require.NoError(t, err)
 		}()
