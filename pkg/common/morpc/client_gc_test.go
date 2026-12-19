@@ -1322,3 +1322,150 @@ func TestGlobalClientGC_RaceConditionSimulation(t *testing.T) {
 	}
 	// Test passes if no panic or deadlock
 }
+
+// Keep the first connection occupied. Neither additional factory can finish
+// until both have started, so serial expansion cannot pass this test.
+func TestExclusiveStreamExpansion(t *testing.T) {
+	factory := &cappedCreateFactory{entered: make(chan string, 3), release: make(chan struct{}, 1)}
+	factory.release <- struct{}{}
+	c, err := NewClient(t.Name(), factory, WithClientMaxBackendPerHost(3),
+		WithClientInitBackends([]string{"peer"}, []int{1}), WithClientParallelStreamExpansion())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, c.Close()) }()
+	require.Len(t, factory.entered, 1)
+	<-factory.entered
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	first, err := c.NewStream(ctx, "peer", true)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, first.Close(false)) }()
+
+	var wg sync.WaitGroup
+	unblock := sync.OnceFunc(func() { close(factory.release) })
+	defer func() { cancel(); unblock(); wg.Wait() }()
+	results := make(chan error, 2)
+	for range 2 {
+		wg.Go(func() {
+			s, err := c.NewStream(ctx, "peer", true)
+			if err == nil {
+				err = s.Close(false)
+			}
+			results <- err
+		})
+	}
+	deadline := time.After(5 * time.Second)
+	for range 2 {
+		select {
+		case <-factory.entered:
+		case <-deadline:
+			t.Fatal("competing streams did not start both creates")
+		}
+	}
+	unblock()
+	for range 2 {
+		select {
+		case err := <-results:
+			require.NoError(t, err)
+		case <-deadline:
+			t.Fatal("stream waiters did not observe both completions")
+		}
+	}
+	require.Equal(t, int32(2), factory.max.Load())
+	require.Equal(t, int32(3), factory.nextID.Load())
+}
+
+// Hold the worker queue still to control admission, expiry and publication
+// independently of goroutine scheduling.
+func TestStreamExpansionClaims(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		enabled, exclusive bool
+		capacity, queue    int
+		wantParallel       bool
+	}{
+		{"default", false, true, 4, 2, false},
+		{"shared", true, false, 4, 2, false},
+		{"last slot", true, true, 2, 2, false},
+		{"full queue", true, true, 4, 1, false},
+		{"expand", true, true, 4, 4, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := []ClientOption{
+				WithClientMaxBackendPerHost(tc.capacity),
+				WithClientInitBackends([]string{"peer"}, []int{1}),
+			}
+			if tc.enabled {
+				opts = append(opts, WithClientParallelStreamExpansion())
+			}
+			rc, err := NewClient(t.Name(), newTestBackendFactory(), opts...)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, rc.Close()) }()
+			c := rc.(*client)
+			mgr := newClientGCManager()
+			mgr.createC = make(chan createRequest, tc.queue)
+			original := c.gcManager
+			c.gcManager = mgr
+			defer func() { c.gcManager = original; mgr.stop() }()
+			b, _, err := c.getBackendForOperation("peer", true)
+			require.NoError(t, err)
+			defer b.Unlock()
+			miss := func() *backendCreateState {
+				t.Helper()
+				_, claim, err := c.getBackendForOperation("peer", tc.exclusive)
+				require.ErrorIs(t, err, ErrBackendCreating)
+				require.NotNil(t, claim)
+				return claim
+			}
+			head := miss()
+			other := miss()
+			if !tc.wantParallel {
+				require.Same(t, head, other)
+				require.Len(t, mgr.createC, 1)
+				return
+			}
+			require.NotSame(t, head, other)
+			require.Same(t, head, miss())
+			require.Same(t, other, miss())
+			require.Len(t, mgr.createC, 2)
+			<-mgr.createC
+			<-mgr.createC
+			// Cancellation belongs to one waiter, not to the shared claim.
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			var start time.Time
+			require.ErrorIs(t, c.waitBackendCreateCompletion(ctx, "peer", &start, other), context.Canceled)
+			require.False(t, backendCreateDone(other))
+
+			// The secondary can fail before the head. Its replacement
+			// survives expiry of the head, then becomes the new head.
+			c.mu.Lock()
+			other.markStarted()
+			other.markCompleted(time.Now())
+			c.failBackendCreateLocked("peer", other, backendClosed)
+			c.mu.Unlock()
+			require.True(t, backendCreateDone(other))
+			require.ErrorIs(t, other.factoryErr, backendClosed)
+			require.False(t, backendCreateDone(head))
+			other = miss()
+			require.Len(t, mgr.createC, 1)
+			<-mgr.createC
+			require.True(t, c.expireBackendCreateQueue("peer", head))
+			require.True(t, backendCreateDone(head))
+			require.False(t, backendCreateDone(other))
+			replacement := miss()
+			require.NotSame(t, other, replacement)
+			c.releaseBackendCreate("peer", head)
+			require.False(t, backendCreateDone(replacement))
+			require.NoError(t, c.CloseBackendFor("peer"))
+			require.True(t, backendCreateDone(other))
+			require.True(t, backendCreateDone(replacement))
+			cold := miss()
+			require.Same(t, cold, miss())
+			for _, stale := range []*backendCreateState{head, other, replacement} {
+				_, err := c.createBackendForClaimedState("peer", false, stale, true)
+				require.Error(t, err)
+				require.False(t, backendCreateDone(cold))
+			}
+		})
+	}
+}
