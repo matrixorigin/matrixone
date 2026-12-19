@@ -812,8 +812,13 @@ func checkColumnWithGeneratedDependency(ctx context.Context, tableDef *TableDef,
 	for _, col := range tableDef.Cols {
 		if col.GeneratedCol != nil && col.GeneratedCol.Expr != nil {
 			if exprReferencesColumn(col.GeneratedCol.Expr, colName, tableDef.Cols) {
-				return moerr.NewInvalidInputf(ctx,
-					"Cannot modify column '%s': generated column '%s' depends on it", colName, col.Name)
+				// Functional indexes use hidden generated columns, but do not
+				// represent a generated-column dependency in MySQL.
+				if isFunctionalColumn(col) {
+					return moerr.NewInvalidInputf(ctx,
+						"Cannot modify column '%s': generated column '%s' depends on it", colName, col.Name)
+				}
+				return moerr.NewErrDependentByGeneratedColumn(ctx, colName, col.Name)
 			}
 		}
 	}

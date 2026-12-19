@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -46,8 +47,65 @@ import (
 
 type remoteUnlockFault struct {
 	txnID   []byte
-	seen    chan struct{}
 	blocked atomic.Bool
+	first   sync.Once
+	cancel  context.CancelFunc
+	events  chan remoteUnlockEvent
+}
+
+type remoteUnlockEvent struct {
+	at        time.Time
+	completed bool
+	err       error
+}
+
+func newRemoteUnlockFault(cancel context.CancelFunc) *remoteUnlockFault {
+	// The first matching unlock and operation completion must both be able
+	// to publish in order even when the test goroutine is not scheduled.
+	return &remoteUnlockFault{cancel: cancel, events: make(chan remoteUnlockEvent, 2)}
+}
+
+func (f *remoteUnlockFault) intercept() {
+	f.first.Do(func() {
+		f.events <- remoteUnlockEvent{at: time.Now()}
+		if f.cancel != nil {
+			f.cancel()
+		}
+	})
+}
+
+func (f *remoteUnlockFault) complete(err error) {
+	f.events <- remoteUnlockEvent{at: time.Now(), completed: true, err: err}
+}
+
+func (f *remoteUnlockFault) wait(t *testing.T, ctx context.Context, limit time.Duration) remoteUnlockEvent {
+	t.Helper()
+	var start remoteUnlockEvent
+	select {
+	case start = <-f.events:
+		if start.completed {
+			t.Fatalf("operation returned before remote unlock: %v", start.err)
+		}
+	case <-ctx.Done():
+		t.Fatalf("waiting for remote unlock: %v", ctx.Err())
+	}
+
+	// Use event times for the assertion. The timer only bounds a missing
+	// completion and can itself fire before the observer resumes.
+	deadline := start.at.Add(limit)
+	var result remoteUnlockEvent
+	select {
+	case result = <-f.events:
+	case <-time.After(time.Until(deadline)):
+		select {
+		case result = <-f.events:
+		default:
+			t.Fatalf("operation did not return within %s of remote unlock", limit)
+		}
+	}
+	require.False(t, result.at.Before(start.at), "operation returned before remote unlock")
+	require.LessOrEqual(t, result.at.Sub(start.at), limit, "operation waited for an unresponsive lock owner")
+	return result
 }
 
 func startSchemaEvolutionUnlockTestCluster(t *testing.T, fault *atomic.Pointer[remoteUnlockFault]) embed.Cluster {
@@ -68,10 +126,7 @@ func startSchemaEvolutionUnlockTestCluster(t *testing.T, fault *atomic.Pointer[r
 						}
 						if (req.Method == lockpb.Method_Unlock && bytes.Equal(f.txnID, req.Unlock.TxnID)) ||
 							(req.Method == lockpb.Method_BatchUnlock && bytes.Equal(f.txnID, req.BatchUnlock.TxnID)) {
-							select {
-							case f.seen <- struct{}{}:
-							default:
-							}
+							f.intercept()
 							return false
 						}
 						return true
@@ -137,17 +192,18 @@ func TestCDCRegistrationRemoteUnlockCancellation(t *testing.T) {
 	for _, name := range []string{"recover", "shutdown"} {
 		t.Run(name, func(t *testing.T) {
 			taskID := uuid.NewString()
-			f := &remoteUnlockFault{seen: make(chan struct{}, 1)}
 			registerCtx, stopRegister := context.WithCancel(ctx)
 			defer stopRegister()
 			defer fault.Store(nil)
-			done := make(chan error, 1)
+			f := newRemoteUnlockFault(stopRegister)
+			var registrationDeadline time.Time
 			go func() {
 				_, err := ts.AddCDCTask(registerCtx, task.TaskMetadata{ID: taskID},
 					&task.Details{Account: "sys", Details: &task.Details_CreateCdc{
 						CreateCdc: &task.CreateCdcDetails{TaskId: taskID, TaskName: taskID},
 					}},
-					func(_ context.Context, tx executor.TxnExecutor) (int, error) {
+					func(registration context.Context, tx executor.TxnExecutor) (int, error) {
+						registrationDeadline, _ = registration.Deadline()
 						result, err := tx.Exec(fmt.Sprintf("insert into mo_catalog.mo_cdc_task (account_id,task_id,task_name,source_uri,sink_uri,tables,state) values (0,'%s','%s','source','sink','db.table','paused')", taskID, taskID), executor.StatementOption{})
 						if err != nil {
 							return 0, err
@@ -159,22 +215,14 @@ func TestCDCRegistrationRemoteUnlockCancellation(t *testing.T) {
 						// A mismatched count forces rollback after the daemon insert.
 						return int(result.AffectedRows) - 1, nil
 					})
-				done <- err
+				f.complete(err)
 			}()
-			select {
-			case <-f.seen:
-				stopRegister()
-			case err := <-done:
-				t.Fatalf("registration ended before remote unlock: %v", err)
-			case <-time.After(8 * time.Second):
-				t.Fatal("registration did not reach remote unlock")
-			}
-			select {
-			case err := <-done:
-				require.ErrorContains(t, err, "add cdc task status failed")
-			case <-time.After(2 * time.Second):
-				t.Fatal("canceled CDC registration waited for an unresponsive lock owner")
-			}
+			result := f.wait(t, ctx, 2*time.Second)
+			// A late unlock can leave less than two seconds before the
+			// registration times out on its own. Check completion at source.
+			require.True(t, result.at.Before(registrationDeadline), "CDC registration reached its own deadline before returning")
+			require.ErrorIs(t, registerCtx.Err(), context.Canceled)
+			require.ErrorContains(t, result.err, "add cdc task status failed")
 			var covered, registered int
 			require.NoError(t, db.QueryRowContext(ctx, "select "+
 				"(select count(*) from mo_catalog.mo_cdc_task where task_id = ?), "+
@@ -275,13 +323,12 @@ func TestPublicationReturnsDuringRemoteUnlock(t *testing.T) {
 			require.NoError(t, holder.QueryRowContext(ctx, admissionSQL).Scan(&lockedID))
 			require.Equal(t, tableID, lockedID)
 
-			done := make(chan error, 1)
+			f := newRemoteUnlockFault(nil)
 			go func() {
 				_, err := publisher.ExecContext(ctx, step.statement)
-				done <- err
+				f.complete(err)
 			}()
 
-			f := &remoteUnlockFault{seen: make(chan struct{}, 1)}
 			defer fault.Store(nil)
 			require.Eventually(t, func() bool {
 				var txnID []byte
@@ -305,22 +352,11 @@ func TestPublicationReturnsDuringRemoteUnlock(t *testing.T) {
 			f.blocked.Store(true)
 			fault.Store(f)
 			require.NoError(t, holder.Commit())
-			select {
-			case <-f.seen:
-			case err := <-done:
-				t.Fatalf("statement returned before attempting remote unlock: %v", err)
-			case <-time.After(8 * time.Second):
-				t.Fatal("statement did not reach remote unlock")
-			}
-			select {
-			case err := <-done:
-				if step.duplicate {
-					require.ErrorContains(t, err, "Duplicate entry")
-				} else {
-					require.NoError(t, err)
-				}
-			case <-time.After(4 * time.Second):
-				t.Fatal("publication transaction waited for an unresponsive lock owner")
+			err = f.wait(t, ctx, 4*time.Second).err
+			if step.duplicate {
+				require.ErrorContains(t, err, "Duplicate entry")
+			} else {
+				require.NoError(t, err)
 			}
 
 			var tables string
