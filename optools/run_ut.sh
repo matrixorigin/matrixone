@@ -139,6 +139,17 @@ fi
 # commit under test. 0 runs no rotated test under -race; 1 runs all.
 UT_RACE_ROTATION=${UT_RACE_ROTATION:-"16"}
 UT_RACE_ROTATION_SEED=${UT_RACE_ROTATION_SEED:-}
+# With rotation, the tests a pull request touches run under -race as well,
+# whatever their bucket: a root whose test code changed (directly, or through
+# a helper, table or type of the same test files) and a go test package whose
+# test files changed. The change is the diff of *_test.go from the merge base
+# with the PR's base commit (fetched as needed in a shallow checkout); outside
+# a PR, set UT_RACE_TOUCHED_BASE to a local ref such as upstream/main, or
+# UT_RACE_TOUCHED_DIFF to a ready unified diff. 0 turns it off.
+UT_RACE_TOUCHED=${UT_RACE_TOUCHED:-"1"}
+UT_RACE_TOUCHED_BASE=${UT_RACE_TOUCHED_BASE:-}
+UT_RACE_TOUCHED_DIFF=${UT_RACE_TOUCHED_DIFF:-}
+RACE_TOUCHED_DIFF_FILE=""
 # The cost profile is measured under -race. Divide a job that runs without
 # -race by this factor when ordering the pool (pkg/tests/dml: 3.3x wall time).
 UT_NORACE_COST_DIVISOR=${UT_NORACE_COST_DIVISOR:-"3"}
@@ -3485,6 +3496,74 @@ function list_racy_test_roots(){
     (cd "${BUILD_WKSP}" && go run ${GO_MODULE_MODE} ./optools/racyroots ${rotation[@]+"${rotation[@]}"} "$@")
 }
 
+# Set RACE_TOUCHED_DIFF_FILE to a unified diff of the *_test.go files the
+# change under test touches (see UT_RACE_TOUCHED), or leave it empty: then
+# only the rotation bucket runs under -race. Never fails the run.
+function prepare_race_touched_diff(){
+    local base="" url="" merge_base="" head="" out depth
+    RACE_TOUCHED_DIFF_FILE=""
+    [[ "${UT_RACE_SCOPE}" == rotate && "${UT_RACE_TOUCHED}" == 1 ]] || return 0
+    if [[ -n "${UT_RACE_TOUCHED_DIFF}" ]]; then
+        if [[ -r "${UT_RACE_TOUCHED_DIFF}" ]]; then
+            RACE_TOUCHED_DIFF_FILE=${UT_RACE_TOUCHED_DIFF}
+        else
+            logger "WRN" "UT_RACE_TOUCHED_DIFF '${UT_RACE_TOUCHED_DIFF}' is not readable; race only the rotation bucket" >&2
+        fi
+        return 0
+    fi
+    if [[ -n "${UT_RACE_TOUCHED_BASE}" ]]; then
+        base=${UT_RACE_TOUCHED_BASE}
+    else
+        read -r base url < <(github_event_pull_request_base) || true
+        [[ -n "${base}" ]] || return 0
+    fi
+    if [[ -n "${url}" ]] && ! git -C "${BUILD_WKSP}" cat-file -e "${base}^{commit}" 2>/dev/null; then
+        timeout 300 git -C "${BUILD_WKSP}" fetch -q --no-tags --depth=50 "${url}" "${base}" >&2 || true
+    fi
+    # A shallow checkout may not reach the merge base yet: deepen both sides.
+    # Git 2.56 deepens only the history of the commits a fetch asks for, so
+    # ask for HEAD too, from the checkout's remote (the PR's head repository,
+    # which has it) or else from the base repository.
+    head=$(git -C "${BUILD_WKSP}" rev-parse HEAD 2>/dev/null) || head=""
+    for depth in 0 200 1000 5000; do
+        if (( depth > 0 )); then
+            [[ -n "${url}" && -n "${head}" && "$(git -C "${BUILD_WKSP}" rev-parse --is-shallow-repository 2>/dev/null)" == true ]] || break
+            timeout 300 git -C "${BUILD_WKSP}" fetch -q --no-tags --deepen="${depth}" "${url}" "${base}" >&2 || break
+            timeout 300 git -C "${BUILD_WKSP}" fetch -q --no-tags --deepen="${depth}" origin "${head}" >&2 ||
+                timeout 300 git -C "${BUILD_WKSP}" fetch -q --no-tags --deepen="${depth}" "${url}" "${head}" >&2 ||
+                break
+        fi
+        merge_base=$(git -C "${BUILD_WKSP}" merge-base "${base}" HEAD 2>/dev/null) && break
+        merge_base=""
+    done
+    if [[ -z "${merge_base}" ]]; then
+        logger "WRN" "cannot find the merge base with ${base}; race only the rotation bucket" >&2
+        return 0
+    fi
+    out="${G_WKSP}/${G_TS}-race-touched.diff"
+    if ! git -C "${BUILD_WKSP}" diff --no-color --no-ext-diff --no-renames -U0 "${merge_base}" HEAD -- '*_test.go' > "${out}"; then
+        logger "WRN" "cannot diff against ${merge_base}; race only the rotation bucket" >&2
+        rm -f "${out}"
+        return 0
+    fi
+    RACE_TOUCHED_DIFF_FILE=${out}
+    logger "INF" "tests touched since ${merge_base} run under -race: $(grep -c '^+++ b/' "${out}") test files changed" >&2
+}
+
+# Print the base commit and clone URL of the pull request of the GitHub
+# Actions event that started this run, or nothing.
+function github_event_pull_request_base(){
+    local event=${GITHUB_EVENT_PATH:-} line=""
+    [[ -n "${event}" && -r "${event}" ]] || return 0
+    line=$(python3 -c 'import json, re, sys
+base = (json.load(open(sys.argv[1])).get("pull_request") or {}).get("base") or {}
+sha, url = base.get("sha") or "", (base.get("repo") or {}).get("clone_url") or ""
+if re.fullmatch(r"[0-9a-f]{40}", sha) and re.fullmatch(r"(https|file)://[A-Za-z0-9./_-]+", url):
+    print(sha, url)' "${event}" 2>/dev/null) || line=""
+    [[ -z "${line}" ]] || printf '%s\n' "${line}"
+    return 0
+}
+
 # Print the racyroots rotation flags, or nothing when rotation is off. A
 # missing seed falls back to the pull request of the GitHub event, then to the
 # commit under test, then to the UTC date. Seeding by PR rather than by commit
@@ -3492,6 +3571,9 @@ function list_racy_test_roots(){
 # rebasing cannot re-roll it to dodge a race.
 function race_rotation_args(){
     local mod=${UT_RACE_ROTATION} seed=${UT_RACE_ROTATION_SEED}
+    if [[ -n "${RACE_TOUCHED_DIFF_FILE}" ]]; then
+        printf -- '-touched\n%s\n' "${RACE_TOUCHED_DIFF_FILE}"
+    fi
     if ! [[ "${mod}" =~ ^[0-9]+$ ]]; then
         logger "WRN" "UT_RACE_ROTATION must be a non-negative integer, got '${mod}'; use 1 (every root under -race)" >&2
         mod=1
@@ -4234,7 +4316,7 @@ function run_tests(){
     echo "#  EMBEDDED BATCHES: $UT_EMBEDDED_BATCHES"
     echo "#  EMBEDDED PACKAGE PARALLEL: $UT_EMBEDDED_PACKAGE_PARALLEL"
     echo "#  NIGHTLY:         $UT_NIGHTLY"
-    echo "#  RACE SCOPE: $UT_RACE_SCOPE (rotation 1/$UT_RACE_ROTATION, no-race cost divisor $UT_NORACE_COST_DIVISOR)"
+    echo "#  RACE SCOPE: $UT_RACE_SCOPE (rotation 1/$UT_RACE_ROTATION, touched tests $UT_RACE_TOUCHED, no-race cost divisor $UT_NORACE_COST_DIVISOR)"
     echo "#  PLAN OVERLAP:    $UT_OVERLAP_PLAN"
     echo "#  LIGHT OVERLAP:   $UT_OVERLAP_LIGHT (parallel $UT_OVERLAP_LIGHT_PARALLEL)"
     echo "#  HELPER TERM GRACE: $UT_HELPER_TERM_GRACE_TICKS ticks"
@@ -4243,6 +4325,8 @@ function run_tests(){
     echo "#  UT STDERR:       $UT_STDERR"
     echo "#  HEAVY/PLAN UT:   ${HEAVY_RACE_PARALLEL:-$(default_heavy_race_parallel)} total package slots"
     horiz_rule
+    # Before any stage asks racyroots which tests run under -race.
+    prepare_race_touched_diff
     mark_ut_stage "routing" "validate shard and package partition" start
 
     if ! list_ut_shard_stages "${UT_SHARD}" >/dev/null; then

@@ -2953,23 +2953,23 @@ except Exception:
 
             try:
                 deadline = time.monotonic() + 3
-                while time.monotonic() < deadline and not marker.exists():
+                # The handler publishes the child first. Only the live relay can
+                # complete the marker with the watchdog PID before we kill it.
+                while time.monotonic() < deadline:
+                    if marker.exists():
+                        observed = json.loads(marker.read_text())
+                        if "watchdog_pid" in observed:
+                            break
                     if relay.poll() is not None:
                         break
                     time.sleep(0.01)
-                self.assertTrue(marker.exists(), "handler did not exit after creating its descendant")
-                observed = json.loads(marker.read_text())
+                self.assertIsNotNone(observed, "handler did not publish its descendant")
+                self.assertIn("watchdog_pid", observed, "relay did not publish the watchdog PID")
                 self.assertTrue(process_is_running(observed["child_pid"]))
                 relay.kill()
                 relay.wait(timeout=2)
 
                 deadline = time.monotonic() + 3
-                while time.monotonic() < deadline and "watchdog_pid" not in observed:
-                    if marker.exists():
-                        observed = json.loads(marker.read_text())
-                    if "watchdog_pid" not in observed:
-                        time.sleep(0.01)
-                self.assertIn("watchdog_pid", observed, "watchdog did not register before leader exit")
                 while time.monotonic() < deadline and any(
                     process_is_running(observed[key])
                     for key in ("child_pid", "watchdog_pid")
@@ -5082,12 +5082,32 @@ class HandlerPoolTest(unittest.TestCase):
 
     def test_status_action_reports_the_pool(self):
         server, client = self._server()
-        self._call(client, 1)
         body = json.dumps({"protocol_version": 2}).encode()
-        reply = json.loads(list(client.do_action(flight.Action("GetStatus", body)))[0].body.to_pybytes())
+        action = flight.Action("GetStatus", body)
+        reply = json.loads(list(client.do_action(action))[0].body.to_pybytes())
+        self.assertEqual(0, reply["pool"]["resident_bytes"])
+
+        pid, error = self._call(client, 1)
+        self.assertIsNone(error)
+        self.assertGreater(pid, 0)
+        reply = json.loads(list(client.do_action(action))[0].body.to_pybytes())
         self.assertEqual(1, reply["pool"]["children_spawned"])
         self.assertEqual(1, reply["pool"]["idle_children"])
         self.assertGreater(reply["pool"]["resident_bytes"], 0)
+
+    def test_resident_memory_budgets_retire_a_child(self):
+        for limits in ({"child_memory": 1}, {"pool_memory": 1, "child_memory": 1 << 60}):
+            with self.subTest(**limits):
+                server, client = self._server(**limits)
+                pid, error = self._call(client, 1)
+                self.assertIsNone(error)
+                self.assertGreater(pid, 0)
+
+                status = self._status(server)
+                self.assertEqual(0, status["idle_children"])
+                self.assertEqual(0, status["resident_bytes"])
+                self.assertEqual(1, status["retirements"]["memory"])
+                self.assertFalse(_pid_alive(pid))
 
     def test_shutdown_reaps_every_child(self):
         server, client = self._server()

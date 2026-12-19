@@ -40,10 +40,13 @@ func (r *emptyMembershipReader) ReadWithFilter(_ context.Context, _ []string, _ 
 	r.reads++
 	if r.reads == 2 {
 		require.Nil(r.t, filter.Membership, "empty output must not delay optional-stage retirement")
+		require.NotNil(r.t, filter.Exact, "retirement restores the parked exact program")
 		require.Equal(r.t, []engine.ReaderColumnUse{engine.ReaderColumnOwned, engine.ReaderColumnUnused}, filter.ColumnUses)
 		return true, nil
 	}
 	require.NotNil(r.t, filter.Membership)
+	// The domain tests keys before any copy; the exact program waits.
+	require.Nil(r.t, filter.Exact, "a live membership parks the exact program")
 	require.Equal(r.t, []engine.ReaderColumnUse{engine.ReaderColumnOwned, engine.ReaderColumnUnused}, filter.Membership.ColumnUses)
 	require.NoError(r.t, vector.AppendFixed(output.Vecs[0], int32(1), false, mp))
 	require.NoError(r.t, vector.AppendFixed(output.Vecs[1], int32(0), false, mp))
@@ -107,4 +110,6 @@ func TestMembershipRetiresBeforeEmptyBatchContinue(t *testing.T) {
 	require.Equal(t, 2, reader.reads)
 	require.True(t, scan.ctr.domainProbes[0].pass)
 	require.Nil(t, scan.ctr.readerFilter.Membership)
+	require.NotNil(t, scan.ctr.readerFilter.Exact)
+	require.Nil(t, scan.ctr.parkedExact)
 }
