@@ -29,14 +29,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Return a retryable failure after population has committed SETVAL
-// and an independent connection has consumed the next value.
+// Interleave a peer operation after the first successful population, before
+// the caller validates the source or decides whether to retry.
 type populationRetryExecutor struct {
 	executor.SQLExecutor
-	other        *sql.Conn
-	target       string
-	changeSource bool
-	calls        atomic.Int32
+	target     string
+	afterFirst func(context.Context) error
+	calls      atomic.Int32
 }
 
 func (e *populationRetryExecutor) Exec(ctx context.Context, query string, opts executor.Options) (executor.Result, error) {
@@ -45,27 +44,25 @@ func (e *populationRetryExecutor) Exec(ctx context.Context, query string, opts e
 	if err != nil || !strings.HasPrefix(sqlText, "insert") || !strings.Contains(sqlText, e.target) {
 		return result, err
 	}
-	if e.calls.Add(1) != 1 {
-		return result, err
-	}
-	var n int
-	if err := e.other.QueryRowContext(ctx, "select nextval('sa')").Scan(&n); err != nil {
-		result.Close()
-		return executor.Result{}, err
-	}
-	if n != 61 {
-		result.Close()
-		return executor.Result{}, fmt.Errorf("expected concurrent NEXTVAL 61, got %d", n)
-	}
-	if e.changeSource {
-		if _, err := e.other.ExecContext(ctx, "update seq_copy_src set id=2 where id=1"); err != nil {
+	if e.calls.Add(1) == 1 {
+		if err := e.afterFirst(ctx); err != nil {
 			result.Close()
 			return executor.Result{}, err
 		}
-		return result, nil
 	}
-	result.Close()
-	return executor.Result{}, moerr.NewTxnNeedRetryNoCtx()
+	return result, nil
+}
+
+func observePopulation(t *testing.T, cluster Cluster, target string, afterFirst func(context.Context) error) (*populationRetryExecutor, func()) {
+	t.Helper()
+	cn, err := cluster.GetCNService(0)
+	require.NoError(t, err)
+	rt := moruntime.ServiceRuntime(cn.ServiceID())
+	original, ok := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
+	require.True(t, ok)
+	probe := &populationRetryExecutor{SQLExecutor: original.(executor.SQLExecutor), target: target, afterFirst: afterFirst}
+	rt.SetGlobalVariables(moruntime.InternalSQLExecutor, probe)
+	return probe, func() { rt.SetGlobalVariables(moruntime.InternalSQLExecutor, original) }
 }
 
 func sequenceConn(t *testing.T, ctx context.Context, cluster Cluster, index int) *sql.Conn {
@@ -130,6 +127,82 @@ func TestAlterCopyTransactionLocalSequence(t *testing.T) {
 	})
 }
 
+func TestAlterCopyLocalSetvalSourceChange(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
+		for _, tc := range []struct {
+			name, expr                     string
+			noFloor, retry, expectConflict bool
+		}{
+			{name: "stale", expr: "setval('sa','30')", expectConflict: true},
+			{name: "no_floor", expr: "setval('sa','60',false)", noFloor: true, expectConflict: true},
+			{name: "statement_retry", expr: "setval('sa','30')", retry: true},
+			{name: "plain_refresh", expr: "42"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				a, b := sequenceConn(t, ctx, cluster, 0), sequenceConn(t, ctx, cluster, 0)
+				exec := func(conn *sql.Conn, query string) {
+					t.Helper()
+					_, err := conn.ExecContext(ctx, query)
+					require.NoError(t, err, query)
+				}
+				check := func(query string, want int) {
+					t.Helper()
+					var n int
+					require.NoError(t, b.QueryRowContext(ctx, query).Scan(&n), query)
+					require.Equal(t, want, n, query)
+				}
+				db := "seq_copy_" + tc.name
+				exec(a, "create database "+db)
+				defer exec(a, "drop database "+db)
+				exec(a, "use "+db)
+				exec(b, "use "+db)
+				exec(a, "create table copy_src(id int primary key)")
+				exec(a, "insert into copy_src values(1)")
+				exec(a, "create sequence sa as int start 30")
+				exec(a, "create table tickets(id int primary key default nextval('sa'), v int)")
+				exec(a, "set autocommit=0")
+				defer exec(a, "set autocommit=1")
+				defer exec(a, "rollback")
+				exec(a, "alter sequence sa maxvalue 10000")
+				if !tc.noFloor {
+					exec(a, "insert into tickets(v) values(1),(2)")
+				}
+				// The replacement is empty, so only the discarded replica ran the default.
+				probe, restore := observePopulation(t, cluster, "copy_src", func(ctx context.Context) error {
+					if _, err := b.ExecContext(ctx, "delete from copy_src where id=1"); err != nil {
+						return err
+					}
+					if tc.retry {
+						return moerr.NewTxnNeedRetryNoCtx()
+					}
+					return nil
+				})
+				defer restore()
+				_, err := a.ExecContext(ctx, "alter table copy_src add column v bigint default "+tc.expr+", modify column id bigint")
+				if tc.expectConflict {
+					require.ErrorContains(t, err, "transaction-local SETVAL")
+					require.EqualValues(t, 1, probe.calls.Load())
+				} else {
+					require.NoError(t, err)
+					require.EqualValues(t, 2, probe.calls.Load())
+				}
+				exec(a, "commit")
+				check("select count(*) from copy_src", 0)
+				exec(b, "insert into tickets(v) values(3)")
+				if tc.expectConflict {
+					// Even COMMIT after the conflict must not publish A's tickets or reset.
+					check("select count(*) from tickets", 1)
+					check("select id from tickets where v=3", 30)
+				} else {
+					check("select id from tickets where v=3", 32)
+				}
+			})
+		}
+	})
+}
+
 func TestAlterCopyDefaultWaitsForSequenceReplacement(t *testing.T) {
 	RunBaseClusterTests(t, func(cluster Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -180,19 +253,9 @@ func TestAlterCopyDoesNotReplayCommittedSetval(t *testing.T) {
 func testPopulationSetval(t *testing.T, target string, changeSource bool) {
 	t.Helper()
 	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
-		defer db.Close()
-		a, err := db.Conn(ctx)
-		require.NoError(t, err)
-		defer a.Close()
-		b, err := db.Conn(ctx)
-		require.NoError(t, err)
-		defer b.Close()
+		a, b := sequenceConn(t, ctx, cluster, 0), sequenceConn(t, ctx, cluster, 0)
 		exec := func(conn *sql.Conn, query string) {
 			t.Helper()
 			_, err := conn.ExecContext(ctx, query)
@@ -212,13 +275,22 @@ func testPopulationSetval(t *testing.T, target string, changeSource bool) {
 			exec(a, "insert into seq_copy_src values(1)")
 			query = "alter table seq_copy_src add column v bigint default setval('sa','60'), modify column id bigint"
 		}
-		rt := moruntime.ServiceRuntime(cn.ServiceID())
-		original, ok := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
-		require.True(t, ok)
-		probe := &populationRetryExecutor{SQLExecutor: original.(executor.SQLExecutor), other: b, target: target, changeSource: changeSource}
-		rt.SetGlobalVariables(moruntime.InternalSQLExecutor, probe)
-		defer rt.SetGlobalVariables(moruntime.InternalSQLExecutor, original)
-		_, err = a.ExecContext(ctx, query)
+		probe, restore := observePopulation(t, cluster, target, func(ctx context.Context) error {
+			var next int
+			if err := b.QueryRowContext(ctx, "select nextval('sa')").Scan(&next); err != nil {
+				return err
+			}
+			if next != 61 {
+				return fmt.Errorf("expected concurrent NEXTVAL 61, got %d", next)
+			}
+			if changeSource {
+				_, err := b.ExecContext(ctx, "update seq_copy_src set id=2 where id=1")
+				return err
+			}
+			return moerr.NewTxnNeedRetryNoCtx()
+		})
+		defer restore()
+		_, err := a.ExecContext(ctx, query)
 		require.EqualValues(t, 1, probe.calls.Load(), "population err=%v", err)
 		require.NoError(t, b.QueryRowContext(ctx, "select nextval('sa')").Scan(&n))
 		require.Equal(t, 62, n, "population attempts=%d, err=%v", probe.calls.Load(), err)

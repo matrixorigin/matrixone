@@ -189,6 +189,7 @@ type watchEntry struct {
 type SequenceRetryState struct {
 	published       atomic.Bool
 	setvalCommitted atomic.Bool
+	localSetval     atomic.Bool
 	*sequenceRetryEpisode
 
 	// Pending payloads stay local until the population returns an error.
@@ -262,6 +263,16 @@ func (st *SequenceRetryState) MarkSetvalCommitted() {
 
 func (st *SequenceRetryState) SetvalCommitted() bool {
 	return st.setvalCommitted.Load()
+}
+
+// MarkLocalSetval records a workspace assignment. Unlike an autonomous
+// commit it is undone by statement rollback, so ReplayBlocked ignores it.
+func (st *SequenceRetryState) MarkLocalSetval() {
+	st.localSetval.Store(true)
+}
+
+func (st *SequenceRetryState) LocalSetval() bool {
+	return st.localSetval.Load()
 }
 
 // ReplayBlocked is checked both before conversion and after producers join.

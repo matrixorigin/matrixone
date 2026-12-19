@@ -1303,6 +1303,11 @@ func setvalLocal(tblname, setnum string, iscalled bool, db string, proc *process
 	if _, err := sequenceSQL(proc, db, sql); err != nil {
 		return "", err
 	}
+	// The workspace moved even if there is no issued floor to remove or
+	// iscalled suppresses publication of the session value.
+	if retry := proc.GetSequenceRetryState(); retry != nil {
+		retry.MarkLocalSetval()
+	}
 	relID := rel.GetTableID(proc.Ctx)
 	setvalPublish(proc, relID, out, iscalled)
 	if set := proc.GetSequenceObligationSet(); set != nil {

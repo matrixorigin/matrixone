@@ -178,11 +178,13 @@ type internalSequenceState struct {
 	input       *sequenceStatementState
 	output      *sequenceStatementState
 	obligations *process.SequenceObligationSet
+	localSetval bool // Only this population, never the parent's shared retry episode.
 }
 
 // The population cannot retry independently. Preserve irreversible assignments
 // on every exit and delegate failed allocations to the outer retry loop.
 func (state *internalSequenceState) finishRetry(child *process.SequenceRetryState, err error) {
+	state.localSetval = child.LocalSetval()
 	if child.SetvalCommitted() {
 		state.parentRetry.MarkSetvalCommitted()
 	}

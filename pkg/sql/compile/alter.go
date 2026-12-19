@@ -1816,6 +1816,7 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 	}
 
 	var newRel engine.Relation
+	var population *internalSequenceState
 	var copyReadTS types.TS
 	copyTblName := qry.CopyTableDef.Name
 	replicaCreated := false
@@ -1949,8 +1950,8 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 			if shouldEnableAlterCopyPipelineFlush(alterCopyOpt) {
 				ctx = context.WithValue(ctx, ioutil.PipelineFlushKey, true)
 			}
-			// Defaults can target either committed or transaction-local sequences.
-			c.proc.Ctx = context.WithValue(ctx, internalSequenceStateKey{}, newPopulationSequenceState(c.proc))
+			population = newPopulationSequenceState(c.proc)
+			c.proc.Ctx = context.WithValue(ctx, internalSequenceStateKey{}, population)
 			defer func() { c.proc.Ctx = restoreCtx }()
 			return c.runSqlWithOptions(insertTmpDataSQL, opt)
 		}()
@@ -2291,6 +2292,12 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 			// This rebuild bypasses Compile.Run's ordinary retry arbitration.
 			if retry := c.proc.GetSequenceRetryState(); retry != nil && retry.SetvalCommitted() {
 				return c.alterCopyPostPublicationConflict("cannot rebuild after committed SETVAL")
+			}
+			// Dropping the replica, unlike statement rollback, rewinds neither
+			// a local SETVAL nor its staged removal of the issued floor. The
+			// fresh source may no longer contain the row that ran the default.
+			if population.localSetval {
+				return c.alterCopyPostPublicationConflict("cannot rebuild after transaction-local SETVAL")
 			}
 			// G and all source locks are held. Retire the entire stale private
 			// generation and prepare once at the fresh frontier; never enter the
