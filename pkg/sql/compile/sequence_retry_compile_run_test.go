@@ -1408,6 +1408,34 @@ func TestCompileRunRetryDiscardOutputErrorPreventsReplay(t *testing.T) {
 	require.Zero(t, writes, "no client output is emitted after the abandoned retry")
 }
 
+func TestPopulationRetryUsesParentWindow(t *testing.T) {
+	f := newCrFixtureWindow(t, "select nextval('seqa')", time.Second)
+	parent := process.NewSequenceRetryState()
+	f.state.InheritRetryEpisode(parent)
+	f.proc.SetIncrStatementDisabled(true)
+	f.compile.SetResultSink(nil)
+	f.exec.blockArmed = true
+	f.exec.onBlock = func() { f.store.advance(crSeqA, 5) }
+
+	synctest.Test(t, func(t *testing.T) {
+		defer f.proc.ResetQueryContext()
+		f.compile.startAt = time.Now()
+		parent.RecordBaseline(crWatchA, process.SeqTuple{RelID: crRelA, LastSeq: 1, IsCalled: true}, time.Now().Add(-time.Second))
+		deadline := parent.AdmitRetry(time.Now().Add(time.Second / 2))
+		err := f.run()
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), "%v", err)
+		require.Equal(t, deadline, time.Now(), "the child must use only the remaining window")
+		window, live := parent.RetryDeadline()
+		require.True(t, live && window.After(deadline), "peer progress renews the parent window")
+		require.Empty(t, parent.ConsumePendings())
+		state := internalSequenceState{parentRetry: parent}
+		state.finishRetry(f.state, err)
+		items := parent.ConsumePendings()
+		require.Len(t, items, 1)
+		require.Equal(t, crWatchA, items[0].Identity)
+	})
+}
+
 func TestPopulationRetryResolvesPriorWatchOnChildFailure(t *testing.T) {
 	f := newCrFixtureWindow(t, "select nextval('seqa'), nextval('seqb')", time.Second)
 	parent := process.NewSequenceRetryState()
@@ -1416,7 +1444,7 @@ func TestPopulationRetryResolvesPriorWatchOnChildFailure(t *testing.T) {
 
 	// The replacement population serves A, then delegates B's conflict to
 	// the outer statement. The failed child cannot publish its session state.
-	f.state.InheritLockWaits(parent)
+	f.state.InheritRetryEpisode(parent)
 	f.proc.SetIncrStatementDisabled(true)
 	f.compile.SetResultSink(nil)
 	f.exec.failAlloc(crSeqB, 0)

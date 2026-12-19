@@ -189,7 +189,21 @@ type watchEntry struct {
 type SequenceRetryState struct {
 	published       atomic.Bool
 	setvalCommitted atomic.Bool
-	mu              sync.Mutex
+	*sequenceRetryEpisode
+
+	// Pending payloads stay local until the population returns an error.
+	pendings map[string]*SequenceRetryPending
+	// pendingIDs records the identity of each pending key (pendings are
+	// consumed without the watch entries, and repeated conversions keep the
+	// first-recorded order).
+	pendingIDs   map[string]WatchIdentity
+	pendingOrder []string
+}
+
+// The parent and its replacement populations observe one window and one
+// set of baselines. mu also protects each participant's local pending map.
+type sequenceRetryEpisode struct {
+	mu sync.Mutex
 
 	deadline    time.Time
 	deadlineSet bool
@@ -204,13 +218,6 @@ type SequenceRetryState struct {
 	// ALTER can replace the relation ID. Only admitted, unfinished waits
 	// follow the SQL name into the next execution of this statement.
 	lockDeadlines map[[2]string]int64
-	lockWaitOwner *SequenceRetryState
-	pendings      map[string]*SequenceRetryPending
-	// pendingIDs records the identity of each pending key (pendings are
-	// consumed without the watch entries, and repeated conversions keep the
-	// first-recorded order).
-	pendingIDs   map[string]WatchIdentity
-	pendingOrder []string
 	// causes keeps the last recorded conflict residue per watch key for
 	// terminal-surface composition; it survives pending consumption exactly
 	// like the v15 single-slot residue did.
@@ -219,14 +226,15 @@ type SequenceRetryState struct {
 	now func() time.Time
 }
 
-// NewSequenceRetryState returns a fresh per-statement state: publication
-// unset, no retry window, empty watch and pending sets.
+// NewSequenceRetryState starts a statement with no active retry window.
 func NewSequenceRetryState() *SequenceRetryState {
 	return &SequenceRetryState{
-		watch:      make(map[string]*watchEntry),
+		sequenceRetryEpisode: &sequenceRetryEpisode{
+			watch:  make(map[string]*watchEntry),
+			causes: make(map[string]error),
+		},
 		pendings:   make(map[string]*SequenceRetryPending),
 		pendingIDs: make(map[string]WatchIdentity),
-		causes:     make(map[string]error),
 	}
 }
 
@@ -279,18 +287,10 @@ func (st *SequenceRetryState) Published() bool {
 	return st.published.Load()
 }
 
-// InheritLockWaits links a fresh population process to the statement that
-// owns retries. The child inherits per-name lock budgets and resolves the
-// owner's watches on success, but does not arbitrate retries. Install before use.
-func (st *SequenceRetryState) InheritLockWaits(parent *SequenceRetryState) {
-	st.lockWaitOwner = parent.lockWaitState()
-}
-
-func (st *SequenceRetryState) lockWaitState() *SequenceRetryState {
-	if st.lockWaitOwner != nil {
-		return st.lockWaitOwner
-	}
-	return st
+// InheritRetryEpisode links a fresh population to its parent before use.
+// Publication and pending handoff remain local to the population.
+func (st *SequenceRetryState) InheritRetryEpisode(parent *SequenceRetryState) {
+	st.sequenceRetryEpisode = parent.sequenceRetryEpisode
 }
 
 // CarryLockDeadline preserves the earliest wait across generation changes.
@@ -299,7 +299,6 @@ func (st *SequenceRetryState) CarryLockDeadline(id WatchIdentity, deadline int64
 	if deadline <= 0 {
 		return
 	}
-	st = st.lockWaitState()
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.lockDeadlines == nil {
@@ -315,7 +314,6 @@ func (st *SequenceRetryState) LockDeadline(db, name string) int64 {
 	if st == nil {
 		return 0
 	}
-	st = st.lockWaitState()
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	return st.lockDeadlines[[2]string{db, name}]
@@ -323,7 +321,6 @@ func (st *SequenceRetryState) LockDeadline(db, name string) int64 {
 
 // FinishLockWait lets a later allocation of the same sequence start afresh.
 func (st *SequenceRetryState) FinishLockWait(db, name string, deadline int64) {
-	st = st.lockWaitState()
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	key := [2]string{db, name}
@@ -470,7 +467,6 @@ func (st *SequenceRetryState) RemoveWatchByName(db, tbl string) {
 	if st == nil {
 		return
 	}
-	st = st.lockWaitState()
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	for _, key := range append([]string(nil), st.order...) {

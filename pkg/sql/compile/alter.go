@@ -1973,7 +1973,7 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 			// lock policy instead of arming catalog locks admission cannot
 			// certify as private.
 			originalCtx := c.proc.Ctx
-			c.proc.Ctx = context.WithValue(originalCtx, lockFreeStatementTree{}, true)
+			c.proc.Ctx = context.WithValue(originalCtx, lockFreeStatementTree{}, string(lineageTxnOp.Txn().ID))
 			defer func() { c.proc.Ctx = originalCtx }()
 			return c.reconcileAlterCopyAutoIncrement(
 				dbName,

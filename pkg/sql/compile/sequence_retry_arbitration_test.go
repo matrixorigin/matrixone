@@ -729,7 +729,7 @@ func TestCTASPopulationRetryKeepsLockDeadline(t *testing.T) {
 	deadline := time.Now().Add(time.Minute).UnixNano()
 	for _, d := range []int64{deadline, deadline + 1000} {
 		child := process.NewSequenceRetryState()
-		child.InheritLockWaits(parent)
+		child.InheritRetryEpisode(parent)
 		child.MarkPublished()
 		p := tier2Pending(time.Time{})
 		p.LockDeadline = d
@@ -741,12 +741,12 @@ func TestCTASPopulationRetryKeepsLockDeadline(t *testing.T) {
 		require.Len(t, items, 1)
 		require.True(t, requireArbAdmission(t, outer, parent, items, err))
 		next := process.NewSequenceRetryState()
-		next.InheritLockWaits(parent)
+		next.InheritRetryEpisode(parent)
 		require.Equal(t, deadline, next.LockDeadline(id.DBName, id.TblName))
 		require.Zero(t, next.LockDeadline(id.DBName+"2", id.TblName))
 	}
 	child := process.NewSequenceRetryState()
-	child.InheritLockWaits(parent)
+	child.InheritRetryEpisode(parent)
 	child.FinishLockWait(id.DBName, id.TblName, deadline)
 	require.Zero(t, parent.LockDeadline(id.DBName, id.TblName))
 }

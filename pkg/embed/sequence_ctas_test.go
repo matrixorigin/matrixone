@@ -68,6 +68,55 @@ func (e *populationRetryExecutor) Exec(ctx context.Context, query string, opts e
 	return executor.Result{}, moerr.NewTxnNeedRetryNoCtx()
 }
 
+func TestAlterCopyDefaultWaitsForSequenceReplacement(t *testing.T) {
+	RunBaseClusterTests(t, func(cluster Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		connect := func(index int) *sql.Conn {
+			cn, err := cluster.GetCNService(index)
+			require.NoError(t, err)
+			db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+			require.NoError(t, err)
+			t.Cleanup(func() { db.Close() })
+			conn, err := db.Conn(ctx)
+			require.NoError(t, err)
+			t.Cleanup(func() { conn.Close() })
+			return conn
+		}
+		a, b := connect(0), connect(1)
+		exec := func(conn *sql.Conn, query string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, query)
+			require.NoError(t, err, query)
+		}
+		exec(a, "create database seq_copy_fence")
+		defer exec(a, "drop database seq_copy_fence")
+		exec(a, "use seq_copy_fence")
+		exec(a, "set lock_wait_timeout=1")
+		exec(a, "create sequence sa as int start 3")
+		exec(a, "create table src(id int primary key)")
+		exec(a, "insert into src values(1)")
+		var n int
+		require.NoError(t, a.QueryRowContext(ctx, "select nextval('sa')").Scan(&n))
+		require.Equal(t, 3, n)
+		exec(b, "use seq_copy_fence")
+		exec(b, "set autocommit=0")
+		defer exec(b, "rollback")
+		exec(b, "alter sequence sa maxvalue 5000")
+
+		// The replica is private, but its default allocates from a public row.
+		const copySQL = "alter table src add column v bigint default nextval('sa'), modify column id bigint"
+		_, err := a.ExecContext(ctx, copySQL)
+		require.ErrorContains(t, err, "1205")
+		exec(b, "commit")
+		exec(a, copySQL)
+		require.NoError(t, a.QueryRowContext(ctx, "select v from src").Scan(&n))
+		require.Equal(t, 4, n)
+		require.NoError(t, b.QueryRowContext(ctx, "select nextval('sa')").Scan(&n))
+		require.Equal(t, 5, n)
+	})
+}
+
 func TestCTASDoesNotReplayCommittedSetval(t *testing.T) {
 	testPopulationSetval(t, "ctas_seq_dst", false)
 }
