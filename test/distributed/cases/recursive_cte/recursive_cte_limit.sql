@@ -1,3 +1,9 @@
+-- Zero demand from the outer sort must omit the recursive producer steps.
+with recursive q(n) as (select 1 union all select n + 1 from q where n < 5) select n from q order by n limit 0;
+with recursive q(n) as (select 1 union all select n + 1 from q where n < 5) select n from q order by n limit 0 offset 1;
+with recursive q(n) as (select 1 union all select n + 1 from q where n < 5) select n from q limit 0;
+with recursive q(n) as (select 1 union all select n + 1 from q where n < 5) select n from q order by n limit 1;
+
 -- The global result window must not remove rows needed by recursive feedback.
 with recursive c(n) as (select 1 union all select n + 1 from c where n < 10 limit 3 offset 1) select n from c order by n;
 
