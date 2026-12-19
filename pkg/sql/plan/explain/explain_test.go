@@ -23,6 +23,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	plan2 "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -394,6 +395,23 @@ func TestSystemVariableAndUserVariable(t *testing.T) {
 	}
 	mockOptimizer := plan.NewMockOptimizer(false, newPlanTestProcess(t))
 	runTestShouldPass(mockOptimizer, t, sqls)
+}
+
+func TestStoredProcedureVariableNames(t *testing.T) {
+	scopes := []map[string]any{{"x": int64(2)}}
+	ctx := context.WithValue(t.Context(), defines.VarScopeKey{}, &scopes)
+	ctx = context.WithValue(ctx, defines.InSp{}, true)
+	binder := plan.NewDefaultBinder(ctx, nil, nil, plan2.Type{}, nil)
+	local, err := binder.BindExpr(tree.NewUnresolvedColName("x"), 0, false)
+	require.NoError(t, err)
+	user, err := binder.BindExpr(&tree.VarExpr{Name: "x"}, 0, false)
+	require.NoError(t, err)
+	require.NotEqual(t, local.GetV().Name, user.GetV().Name)
+	labels, err := GetExprsLabelValue(ctx, []*plan2.Expr{local, user}, NewExplainDefaultOptions())
+	require.NoError(t, err)
+	require.Equal(t, []string{"x", "@x"}, labels)
+	_, err = binder.BindExpr(&tree.VarExpr{Name: local.GetV().Name}, 0, false)
+	require.ErrorContains(t, err, "invalid variable name")
 }
 
 // test index table

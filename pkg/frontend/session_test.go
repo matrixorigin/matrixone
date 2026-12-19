@@ -1267,7 +1267,7 @@ func TestSession_Migrate(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, int8(0), autocommit)
 		require.False(t, target.GetTxnHandler().OptionBitsIsSet(OPTION_AUTOCOMMIT))
-		require.True(t, target.GetTxnHandler().OptionBitsIsSet(OPTION_NOT_AUTOCOMMIT))
+		require.False(t, target.GetTxnHandler().InMultiStmtTransactionMode())
 		require.Equal(t, uint16(0), target.GetTxnHandler().GetServerStatus()&SERVER_STATUS_AUTOCOMMIT)
 	})
 
@@ -1297,6 +1297,48 @@ func TestSession_Migrate(t *testing.T) {
 		assert.Empty(t, function.UserLevelLocksForMigration(s.proc))
 	})
 
+	t.Run("restore database before prepare", func(t *testing.T) {
+		bh := &backgroundExecTest{}
+		bh.init()
+		defer gostub.StubFunc(&NewBackgroundExec, bh).Reset()
+		runtime.SetupServiceBasedRuntime(sid, runtime.DefaultRuntime())
+		runtime.ServiceRuntime(sid).SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
+		InitServerLevelVars(sid)
+		SetSessionAlloc(sid, NewSessionAllocator(&config.ParameterUnit{SV: sv}))
+
+		for _, db := range []string{"", "MYSQL"} {
+			s := genSession(gomock.NewController(t), "mysql", nil)
+			t.Cleanup(s.Close)
+			s.SetDatabaseName("b")
+			err := Migrate(t.Context(), s, &query.MigrateConnToRequest{
+				Principal: principal, DB: db, LastInsertIDExported: true,
+				UserDefinedVarsExported: true,
+				UserDefinedVars: []*query.MigrateUserDefinedVar{{
+					Name: "color", Value: plan2.MakePlan2StringConstExprWithType("snapshot"),
+				}},
+				SystemVariablesExported: true,
+				SystemVariables: []*query.MigrateSystemVariable{{
+					Name: "sql_mode", Value: plan2.MakePlan2StringConstExprWithType("NO_BACKSLASH_ESCAPES"),
+				}},
+				PrepareStmts: []*query.PrepareStmt{{Name: "d", SQL: "do @x := database()"}},
+			})
+			if db != "" {
+				// USE normalizes the system database to "mysql".
+				require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+				require.Empty(t, s.prepareStmts)
+				continue
+			}
+			require.NoError(t, err)
+			require.Empty(t, s.GetDatabaseName())
+			require.Empty(t, s.GetTxnCompileCtx().GetDatabase())
+			require.Contains(t, s.prepareStmts, "d")
+			require.Empty(t, s.prepareStmts["d"].defaultDatabase)
+			color, err := s.GetUserDefinedVar("color")
+			require.NoError(t, err)
+			require.Equal(t, "snapshot", color.Value)
+		}
+	})
+
 	t.Run("db dropped", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
@@ -1310,13 +1352,15 @@ func TestSession_Migrate(t *testing.T) {
 		runtime.SetupServiceBasedRuntime(sid, runtime.DefaultRuntime())
 		InitServerLevelVars(sid)
 		SetSessionAlloc(sid, NewSessionAllocator(&config.ParameterUnit{SV: sv}))
-		s := genSession(ctrl, "d2", context.Canceled)
-		err := Migrate(context.Background(), s, &query.MigrateConnToRequest{Principal: principal,
-			DB:                   "d2",
+		s := genSession(ctrl, "a", moerr.NewBadDBNoCtx("a"))
+		defer s.Close()
+		s.SetDatabaseName("b")
+		err := Migrate(t.Context(), s, &query.MigrateConnToRequest{Principal: principal,
+			DB:                   "a",
 			LastInsertIDExported: true,
 		})
-		assert.Equal(t, "", s.GetDatabaseName())
-		assert.NoError(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadDB), "USE returned %v", err)
+		require.Equal(t, "b", s.GetDatabaseName())
 	})
 
 	t.Run("caller canceled", func(t *testing.T) {

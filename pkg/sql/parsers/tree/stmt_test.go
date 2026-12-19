@@ -17,6 +17,7 @@ package tree
 import (
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
@@ -211,4 +212,20 @@ func TestExtensionStatementMetadata(t *testing.T) {
 		stmt.reset()
 		check(t, stmt, "Load Extension", QueryTypeOth)
 	})
+}
+
+func TestDoStmtKind(t *testing.T) {
+	kind := (&Do{}).StmtKind()
+	require.Equal(t, EXEC_IN_FRONTEND, kind.ExecLocation())
+	require.Equal(t, RESP_STATUS, kind.RespType())
+}
+
+func TestDoFormatsQuotedUserVariables(t *testing.T) {
+	stmt := &Do{Exprs: []DoExpr{
+		{Target: &VarExpr{Name: "v"}, Expr: &VarExpr{Name: "a-1"}},
+		{Target: &VarExpr{Name: "a`b"}, Expr: &VarExpr{Name: "v"}},
+	}}
+	require.Equal(t, "do @v := @`a-1`, @`a``b` := @v", String(stmt, dialect.MYSQL))
+	keyword := &Do{Exprs: []DoExpr{{Target: &VarExpr{Name: "begin"}, Expr: NewNumVal(int64(42), "42", false, P_int64)}}}
+	require.Equal(t, "do @`begin` := 42", String(keyword, dialect.MYSQL))
 }

@@ -1951,20 +1951,29 @@ type VarExpr struct {
 	Expr   Expr
 }
 
-// incomplete
 func (node *VarExpr) Format(ctx *FmtCtx) {
-	if node.Name != "" {
-		ctx.WriteByte('@')
-		if node.System {
-			ctx.WriteByte('@')
-			if node.Global {
-				ctx.WriteString("global.")
-			}
-			ctx.WriteString(node.Name)
-		} else {
-			ctx.WriteIdentifier(Identifier(node.Name))
-		}
+	if node.Name == "" {
+		return
 	}
+	ctx.WriteByte('@')
+	if node.System {
+		ctx.WriteByte('@')
+		if node.Global {
+			ctx.WriteString("global.")
+		}
+		ctx.WriteString(node.Name)
+		return
+	}
+	// BEGIN has scanner lookahead that can consume the assignment delimiter.
+	// Quote it and names that need quoting to remain a single variable token.
+	if ctx.quoteIdentifier || strings.EqualFold(node.Name, "begin") || strings.ContainsFunc(node.Name, func(ch rune) bool {
+		return !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' ||
+			ch >= '0' && ch <= '9' || ch == '_' || ch == '.')
+	}) {
+		ctx.writeQuotedIdentifier(node.Name)
+		return
+	}
+	ctx.WriteString(node.Name)
 }
 
 // Accept implements NodeChecker Accept interface.

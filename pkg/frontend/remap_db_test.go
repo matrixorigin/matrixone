@@ -573,7 +573,7 @@ func TestRemapDbInStmtRewritesExecutableWrapperReferences(t *testing.T) {
 
 	t.Run("do and merge", func(t *testing.T) {
 		doColumn := qualifiedColumn("do_table", "value")
-		remapDbInStmt(&tree.Do{Exprs: tree.Exprs{doColumn}}, remap)
+		remapDbInStmt(&tree.Do{Exprs: []tree.DoExpr{{Expr: doColumn}}}, remap)
 		assertColumn(t, doColumn)
 
 		target := qualifiedTable("merge_target")

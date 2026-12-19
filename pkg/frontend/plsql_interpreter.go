@@ -23,6 +23,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -61,6 +64,7 @@ type Interpreter struct {
 	outParamMap  map[string]interface{}       // used for storing and updating OUT type arg
 
 	radixMagnitude      bool
+	bodySQLMode         string
 	lastAffectedRows    int64
 	initialAffectedRows int64
 }
@@ -159,12 +163,124 @@ func (interpreter *Interpreter) GetStatementString(input tree.Statement) string 
 	return interpreter.fmtctx.String()
 }
 
-func (interpreter *Interpreter) executeSQL(sql string) (spResult, error) {
+func prepareStringUsesStoredSQLMode(
+	ctx context.Context,
+	stmt *tree.PrepareString,
+	lowerCase int64,
+	storedSQLMode string,
+	callerSQLMode string,
+) bool {
+	if stmt == nil {
+		return false
+	}
+	return prepareSQLUsesStoredSQLMode(ctx, stmt.Sql, lowerCase, storedSQLMode, callerSQLMode)
+}
+
+func prepareSQLUsesStoredSQLMode(
+	ctx context.Context,
+	sql string,
+	lowerCase int64,
+	storedSQLMode string,
+	callerSQLMode string,
+) bool {
+	parseSingleDo := func(mode string) (isDo bool, single bool, err error) {
+		stmts, err := parsers.ParseWithSQLMode(ctx, dialect.MYSQL, sql, lowerCase, mode)
+		if err != nil {
+			return false, false, err
+		}
+		defer freeStatements(stmts)
+		if len(stmts) != 1 {
+			return false, false, nil
+		}
+		_, ok := stmts[0].(*tree.Do)
+		return ok, true, nil
+	}
+	isDo, single, err := parseSingleDo(storedSQLMode)
+	if err == nil && single {
+		return isDo
+	}
+	// Stored-mode parsing either failed or did not yield a single statement:
+	// if caller mode would parse the text as a single DO, keep it on the
+	// stored-mode path so the owning routine's parse or single-statement check
+	// rejects it instead of succeeding under caller rules. Ordinary non-DO
+	// handles keep their established caller-mode path.
+	if callerSQLMode != storedSQLMode {
+		if callerDo, callerSingle, callerErr := parseSingleDo(callerSQLMode); callerErr == nil && callerSingle && callerDo {
+			return true
+		}
+	}
+	return false
+}
+
+func (interpreter *Interpreter) prepareSQLUsesStoredSQLMode(ctx context.Context, sql string) bool {
+	lowerCase := int64(1)
+	callerSQLMode := ""
+	if interpreter.ses != nil {
+		lowerCase = parserLowerCaseTableNames(interpreter.ses)
+		callerSQLMode = sessionSQLModeForParser(interpreter.ses)
+	}
+	return prepareSQLUsesStoredSQLMode(ctx, sql, lowerCase, interpreter.bodySQLMode, callerSQLMode)
+}
+
+func formatProcedureStatementForSQLMode(stmt tree.Statement, sqlMode string) string {
+	opts := []tree.FmtCtxOption{tree.WithQuoteString(true), tree.WithQuoteIdentifier()}
+	if mysql.ParseSQLModeFlags(sqlMode).Has(mysql.SQLModeNoBackslashEscapes) {
+		opts = append(opts, tree.WithNoBackslashEscape())
+	}
+	return tree.StringWithOpts(stmt, dialect.MYSQL, opts...)
+}
+
+func (interpreter *Interpreter) executeSQL(stmt tree.Statement) (spResult, error) {
 	interpreter.bh.ClearExecResultSet()
 	interpreter.ctx = interpreter.storedProcedureContext()
 	// executeSQL compiles persisted procedure body text, not CALL-site arguments.
 	savedBodyCtx := function.WithPersistedRadixBinding(interpreter.ctx, !interpreter.radixMagnitude)
-	if err := interpreter.bh.Exec(savedBodyCtx, sql); err != nil {
+	var input = UserInput{sql: interpreter.GetStatementString(stmt), procedureStatement: true}
+	switch st := stmt.(type) {
+	case *tree.Do:
+		input.stmt = st
+		input.parserSQLMode = interpreter.bodySQLMode
+		input.useParserSQLMode = true
+	case *tree.PrepareStmt:
+		if _, ok := st.Stmt.(*tree.Do); ok {
+			input.sql = formatProcedureStatementForSQLMode(st, interpreter.bodySQLMode)
+			input.stmt = st
+			input.parserSQLMode = interpreter.bodySQLMode
+			input.useParserSQLMode = true
+		}
+	case *tree.PrepareString:
+		// Borrow the already-parsed PrepareString AST directly so outer
+		// formatting never corrupts inner backslash/quote literals, and enable
+		// stored-mode parsing only for procedure-prepared DO handles (including
+		// DO strings rejected by the stored SQL mode). Non-DO procedure PREPARE
+		// stays on the ordinary caller-mode path so established non-DO parsing
+		// and migration semantics remain intact.
+		input.stmt = st
+		if interpreter.prepareSQLUsesStoredSQLMode(savedBodyCtx, st.Sql) {
+			input.parserSQLMode = interpreter.bodySQLMode
+			input.useParserSQLMode = true
+		}
+	case *tree.PrepareVar:
+		// Resolve the runtime SQL text from the user variable and apply the
+		// same DO-only stored-mode classification as PREPARE ... FROM '...'.
+		input.stmt = st
+		if interpreter.ses != nil {
+			if prepareSQL, err := prepareSQLFromUserVar(interpreter.ses, st.Var); err == nil &&
+				interpreter.prepareSQLUsesStoredSQLMode(savedBodyCtx, prepareSQL) {
+				input.parserSQLMode = interpreter.bodySQLMode
+				input.useParserSQLMode = true
+			}
+		}
+	}
+	var err error
+	if back, ok := interpreter.bh.(*backExec); ok {
+		err = back.exec(savedBodyCtx, &input)
+	} else if input.stmt != nil {
+		err = interpreter.bh.ExecStmt(savedBodyCtx, input.stmt)
+	} else {
+		err = interpreter.bh.Exec(savedBodyCtx, input.sql)
+	}
+	if err != nil {
 		return spResult{status: SpNotOk}, err
 	}
 	interpreter.recordAffectedRows()
@@ -761,7 +877,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (spResult, error)
 			}
 		}
 	default: // normal sql. Since we don't support SELECT INTO for now, we don't have to worry about updating variables
-		return interpreter.executeSQL(interpreter.GetStatementString(st))
+		return interpreter.executeSQL(st)
 	}
 	return spResult{}, nil
 }

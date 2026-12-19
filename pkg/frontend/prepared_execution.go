@@ -178,7 +178,7 @@ func buildPreparedBoundQuery(ctx context.Context, ses FeSession, compiler plan2.
 		planning = context.Background()
 	}
 	if ses != nil {
-		planning = function.WithNoUnsignedSubtraction(planning, mysql.HasSQLMode(sessionSQLMode(ses), "NO_UNSIGNED_SUBTRACTION"))
+		planning = function.WithNoUnsignedSubtraction(planning, mysql.HasSQLMode(preparedBindingSQLMode(planning, ses), "NO_UNSIGNED_SUBTRACTION"))
 		planning = function.WithDivPrecisionIncrement(planning, sessionDivPrecisionIncrement(ses))
 	}
 	sink, _ := ses.(plan2.JSONMergeWarningSink)

@@ -92,6 +92,11 @@ func execInFrontendInBack(backSes *backSession,
 		if err = handleCallProcedure(backSes, execCtx, st, true); err != nil {
 			return
 		}
+	case *tree.Do:
+		if backSes.upstream == nil {
+			return moerr.NewInternalError(execCtx.reqCtx, "DO in background exec requires an upstream session")
+		}
+		return executeDo(backSes.upstream, execCtx, st)
 	case *tree.PrepareStmt:
 		if backSes.upstream == nil {
 			return moerr.NewInternalError(execCtx.reqCtx, "prepare in background exec requires an upstream session")

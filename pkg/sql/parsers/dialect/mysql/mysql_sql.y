@@ -199,6 +199,8 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 }
 
 %union {
+    doExpr tree.DoExpr
+    doExprs []tree.DoExpr
     graphLabelDecls []tree.GraphLabelDeclaration
     graphLabelDecl tree.GraphLabelDeclaration
     graphLabelNames []*tree.CStr
@@ -831,6 +833,8 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <statement> prepare_stmt prepareable_stmt deallocate_stmt execute_stmt reset_stmt flush_privileges_stmt
 %type <statement> replace_stmt
 %type <statement> do_stmt perform_stmt
+%type <doExpr> do_expression
+%type <doExprs> do_expression_list
 %type <statement> declare_stmt
 %type <statement> values_stmt
 %type <statement> call_stmt
@@ -3848,6 +3852,7 @@ prepareable_stmt:
     {
 		$$ = &tree.SetVar{Assignments: $2}
     }
+|   do_stmt
 |   perform_stmt
 |   analyze_stmt
 |   branch_stmt
@@ -17129,7 +17134,7 @@ decimal_type:
             goto ret1
         }
         if $2.Scale != tree.NotDefineDec && $2.Scale > $2.DisplayWith {
-        yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D")
+            yylex.Error("For float(M,D), double(M,D) or decimal(M,D), M must be >= D")
         	goto ret1
         }
         if $2.Scale == tree.NotDefineDec && $2.DisplayWith > 24 {
@@ -17761,11 +17766,29 @@ char_type:
 }
 
 do_stmt:
-    DO expression_list
+    DO do_expression_list
     {
-        $$ = &tree.Do {
-            Exprs: $2,
-        }
+        $$ = &tree.Do{Exprs: $2}
+    }
+
+do_expression_list:
+    do_expression
+    {
+        $$ = []tree.DoExpr{$1}
+    }
+|   do_expression_list ',' do_expression
+    {
+        $$ = append($1, $3)
+    }
+
+do_expression:
+    expression
+    {
+        $$ = tree.DoExpr{Expr: $1}
+    }
+|   user_variable ASSIGNMENT expression
+    {
+        $$ = tree.DoExpr{Target: $1, Expr: $3}
     }
 
 perform_stmt:
