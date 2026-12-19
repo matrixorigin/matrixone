@@ -16,6 +16,7 @@ package tree
 
 import (
 	"fmt"
+	"strconv"
 
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 )
@@ -194,6 +195,12 @@ func init() {
 		func(a *AlterPartitionRedefinePartitionClause) { a.reset() },
 		reuse.DefaultOptions[AlterPartitionRedefinePartitionClause](), //.
 	) // WithEnableChecker()
+
+	reuse.CreatePool[AlterPartitionCountClause](
+		func() *AlterPartitionCountClause { return &AlterPartitionCountClause{} },
+		func(a *AlterPartitionCountClause) { *a = AlterPartitionCountClause{} },
+		reuse.DefaultOptions[AlterPartitionCountClause](),
+	)
 
 	reuse.CreatePool[AlterPartitionAddPartitionClause](
 		func() *AlterPartitionAddPartitionClause { return &AlterPartitionAddPartitionClause{} },
@@ -787,6 +794,8 @@ func (node *AlterTable) reset() {
 	if node.PartitionOption != nil {
 		switch opt := node.PartitionOption.(type) {
 		case *AlterPartitionRedefinePartitionClause:
+			opt.Free()
+		case *AlterPartitionCountClause:
 			opt.Free()
 		case *AlterPartitionAddPartitionClause:
 			opt.Free()
@@ -1854,6 +1863,38 @@ func (node *AlterPartitionRedefinePartitionClause) reset() {
 		node.PartitionOption.Free()
 	}
 	*node = AlterPartitionRedefinePartitionClause{}
+}
+
+// AlterPartitionCountClause changes the number of HASH or KEY partitions.
+// ADD with an explicit list of definitions uses AlterPartitionAddPartitionClause.
+type AlterPartitionCountClause struct {
+	alterPartitionOptionImpl
+	Typ   AlterPartitionOptionType
+	Count uint64
+}
+
+func NewAlterPartitionCountClause(typ AlterPartitionOptionType, count uint64) *AlterPartitionCountClause {
+	a := reuse.Alloc[AlterPartitionCountClause](nil)
+	a.Typ = typ
+	a.Count = count
+	return a
+}
+
+func (node *AlterPartitionCountClause) Format(ctx *FmtCtx) {
+	if node.Typ == AlterPartitionCoalescePartition {
+		ctx.WriteString(" coalesce partition ")
+	} else {
+		ctx.WriteString(" add partition partitions ")
+	}
+	ctx.WriteString(strconv.FormatUint(node.Count, 10))
+}
+
+func (node AlterPartitionCountClause) TypeName() string {
+	return "tree.AlterPartitionCountClause"
+}
+
+func (node *AlterPartitionCountClause) Free() {
+	reuse.Free(node, nil)
 }
 
 type AlterPartitionAddPartitionClause struct {

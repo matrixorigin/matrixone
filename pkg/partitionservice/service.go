@@ -223,7 +223,7 @@ func (s *Service) DropPartitions(
 		partition.PartitionMethod_Key,
 		partition.PartitionMethod_LinearHash,
 		partition.PartitionMethod_LinearKey:
-		return moerr.NewNotSupportedNoCtx("drop partition is not supported for hash/key partitioned table")
+		return moerr.NewErrOnlyOnRangeListPartition(ctx, "DROP")
 	case partition.PartitionMethod_Range:
 	case partition.PartitionMethod_List:
 	}

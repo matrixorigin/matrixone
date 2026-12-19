@@ -2667,22 +2667,52 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 			c.proc.GetTxnOperator(),
 		)
 	case plan.AlterPartitionType_RedefinePartitionTables:
-		stmt, _ := parsers.ParseOne(
+		txn := c.proc.GetTxnOperator()
+		if !c.disableLock && txn.Txn().IsPessimistic() {
+			if err := c.lockPartitionRedefinition(qry); err != nil {
+				if moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) {
+					// A concurrent redefine can change both the source ID and
+					// the partition count used to build RawSQL.
+					return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
+				}
+				return err
+			}
+		}
+		stmt, err := parsers.ParseOne(
 			c.proc.Ctx,
 			dialect.MYSQL,
 			qry.RawSQL,
 			c.getLower(),
 		)
+		if err != nil {
+			return err
+		}
+		defer stmt.Free()
 		newOptions := stmt.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionRedefinePartitionClause).PartitionOption
 
 		return ps.Redefine(
 			c.proc.Ctx,
 			qry.TableDef.TblId,
 			newOptions,
-			c.proc.GetTxnOperator(),
+			txn,
 		)
 	}
 	return moerr.NewInternalError(c.proc.Ctx, "unsupported alter partition type")
+}
+
+func (c *Compile) lockPartitionRedefinition(qry *plan.AlterTable) error {
+	// Match ALTER COPY's database, catalog table, then source table order.
+	if err := lockMoDatabase(c, qry.Database, lock.LockMode_Shared); err != nil {
+		return err
+	}
+	if err := lockMoTable(c, qry.Database, qry.TableDef.Name, lock.LockMode_Exclusive); err != nil {
+		return err
+	}
+	_, _, source, err := c.e.GetRelationById(c.proc.Ctx, c.proc.GetTxnOperator(), qry.TableDef.TblId)
+	if err != nil {
+		return err
+	}
+	return lockTable(c.proc.Ctx, c.e, c.proc, source, qry.Database, true)
 }
 
 func (s *Scope) doAlterTable(c *Compile) error {

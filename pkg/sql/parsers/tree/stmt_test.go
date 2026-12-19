@@ -18,6 +18,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 )
 
 func TestQueryType(t *testing.T) {
@@ -171,4 +173,19 @@ func TestDoStmtKind(t *testing.T) {
 	kind := (&Do{}).StmtKind()
 	require.Equal(t, EXEC_IN_FRONTEND, kind.ExecLocation())
 	require.Equal(t, RESP_STATUS, kind.RespType())
+}
+
+func TestAlterPartitionCountFormat(t *testing.T) {
+	for _, tc := range []struct {
+		typ AlterPartitionOptionType
+		sql string
+	}{
+		{AlterPartitionAddPartition, "alter table t add partition partitions 2"},
+		{AlterPartitionCoalescePartition, "alter table t coalesce partition 2"},
+	} {
+		stmt := NewAlterTable(NewTableName("t", ObjectNamePrefix{}, nil))
+		defer stmt.Free()
+		stmt.PartitionOption = NewAlterPartitionCountClause(tc.typ, 2)
+		require.Equal(t, tc.sql, String(stmt, dialect.MYSQL))
+	}
 }

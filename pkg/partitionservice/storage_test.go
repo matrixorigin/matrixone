@@ -473,3 +473,16 @@ func TestPartitionCreateKeepsReplayableRegex(t *testing.T) {
 	child := getCreateTableStatement(t, sql)
 	defer child.Free()
 }
+
+func TestPartitionRowIDOffsetsAllOperands(t *testing.T) {
+	col := func(pos int32) *plan.Expr {
+		return &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: pos}}}
+	}
+	expr := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Args: []*plan.Expr{col(0), col(1), col(0)}}}}
+	data, err := expr.Marshal()
+	require.NoError(t, err)
+	shifted := getExprWithRowID(data)
+	for i, arg := range shifted.GetF().Args {
+		require.Equal(t, expr.GetF().Args[i].GetCol().ColPos+1, arg.GetCol().ColPos)
+	}
+}
