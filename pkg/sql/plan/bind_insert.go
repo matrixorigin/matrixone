@@ -2357,6 +2357,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 				return 0, nil, err
 			}
 			childExprs := make([]*plan.Expr, len(fk.Cols))
+			mixedEndpointLock := false
 			for i, childColID := range fk.Cols {
 				pos := childColPos(id2name[childColID])
 				declaredChildType := tableDef.Cols[tableDef.Name2ColIndex[id2name[childColID]]].Typ
@@ -2383,8 +2384,10 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 					// casting or locking a key that cannot reference a parent.
 					continue lockFK
 				}
-				childExprs[i], err = makePlan2AssignmentCastExprForColumn(
+				var useTableLock bool
+				childExprs[i], useTableLock, err = makeForeignKeyLockExpr(
 					builder.GetContext(), childExpr, parentCol.Typ, parentCol.Name)
+				mixedEndpointLock = mixedEndpointLock || useTableLock
 				if err != nil {
 					return 0, nil, err
 				}
@@ -2401,7 +2404,12 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 					pkeyNames = []string{parentTableDef.Pkey.PkeyColName}
 				}
 			}
-			if partsEqual(pkeyNames, referencedNames) {
+			if mixedEndpointLock {
+				lockTableDef = parentTableDef
+				lockObjRef = parentObjRef
+				lockExpr = childExprs[0]
+				lockTable = true
+			} else if partsEqual(pkeyNames, referencedNames) {
 				lockTableDef = parentTableDef
 				lockObjRef = parentObjRef
 				if len(childExprs) == 1 {
@@ -2572,7 +2580,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 			}
 			if canMatch {
 				parentExpr := &plan.Expr{Typ: parentTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: parentTag, ColPos: int32(parentPos)}}}
-				cond, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{childExpr, parentExpr})
+				cond, err := bindForeignKeyEndpointEquality(builder.GetContext(), childExpr, parentExpr)
 				if err != nil {
 					return 0, nil, err
 				}

@@ -1773,11 +1773,22 @@ func (builder *QueryBuilder) appendUpdateParentMutation(
 				ColPos: childPos,
 			}},
 		}
-		joinPreds[i], err = BindFuncExprImplByPlanExpr(
-			builder.GetContext(),
-			"=",
-			[]*plan.Expr{oldParentExpr, childExpr},
-		)
+		if _, mixed := foreignKeyMixedEndpointFamily(
+			makeTypeByPlan2Expr(childExpr).DeclaredType().Oid,
+			makeTypeByPlan2Expr(oldParentExpr).DeclaredType().Oid,
+		); mixed {
+			joinPreds[i], err = bindForeignKeyEndpointEquality(
+				builder.GetContext(), childExpr, oldParentExpr,
+			)
+		} else {
+			// Preserve the original expression and argument order for all
+			// unaffected paths, including exact-type keys and TIME.
+			joinPreds[i], err = BindFuncExprImplByPlanExpr(
+				builder.GetContext(),
+				"=",
+				[]*plan.Expr{oldParentExpr, childExpr},
+			)
+		}
 		if err != nil {
 			return err
 		}
@@ -3125,10 +3136,8 @@ func (builder *QueryBuilder) appendUpdateParentRestrictCheck(
 			}},
 		}
 		var err error
-		joinPreds[i], err = BindFuncExprImplByPlanExpr(
-			builder.GetContext(),
-			"=",
-			[]*plan.Expr{parentExpr, childExpr},
+		joinPreds[i], err = bindForeignKeyEndpointEquality(
+			builder.GetContext(), childExpr, parentExpr,
 		)
 		if err != nil {
 			return 0, 0, err
