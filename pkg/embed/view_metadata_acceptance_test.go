@@ -80,17 +80,19 @@ func TestViewMetadataMatchesSelectAfterSourceDDL(t *testing.T) {
 		require.NoError(t, err)
 		_, err = tx.Exec("create view app.v_uncommitted as select a, b from app.t")
 		require.NoError(t, err)
-		rows, err := tx.Query("desc app.v_uncommitted")
-		require.NoError(t, err)
 		var uncommittedCols [][2]string
-		for rows.Next() {
-			var field, typ string
-			var nullCol, keyCol, defCol, extraCol, commentCol sql.NullString
-			require.NoError(t, rows.Scan(&field, &typ, &nullCol, &keyCol, &defCol, &extraCol, &commentCol))
-			uncommittedCols = append(uncommittedCols, [2]string{field, strings.ToLower(typ)})
-		}
-		require.NoError(t, rows.Err())
-		require.NoError(t, rows.Close())
+		func() {
+			rows, queryErr := tx.Query("desc app.v_uncommitted")
+			require.NoError(t, queryErr)
+			defer rows.Close()
+			for rows.Next() {
+				var field, typ string
+				var nullCol, keyCol, defCol, extraCol, commentCol sql.NullString
+				require.NoError(t, rows.Scan(&field, &typ, &nullCol, &keyCol, &defCol, &extraCol, &commentCol))
+				uncommittedCols = append(uncommittedCols, [2]string{field, strings.ToLower(typ)})
+			}
+			require.NoError(t, rows.Err())
+		}()
 		require.Equal(t, descCols, uncommittedCols)
 		require.NoError(t, tx.Commit())
 
