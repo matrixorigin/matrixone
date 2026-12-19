@@ -119,3 +119,103 @@ func TestInstallGoUTAnalysisPreservesFinalFailure(t *testing.T) {
 	}
 	assertAttempts(t, counter, arguments, 3)
 }
+
+// Run the actual shard driver on a tiny module so list and execution must
+// agree on build tags, working directory, per-process isolation and JSON.
+func TestPlanRaceShardDriver(t *testing.T) {
+	tools, err := filepath.Abs("ut_tools.bash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "plan"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{
+		"go.mod": "module example.org/fixture\n\ngo 1.22\n",
+		"plan/shard_test.go": `//go:build race && matrixone_test
+
+package plan
+import ("os"; "runtime"; "testing")
+var seen bool
+func check(t *testing.T) {
+ if seen { t.Fatal("shared process") }
+ seen = true
+ if _, err := os.Stat("shard_test.go"); err != nil { t.Fatal(err) }
+ if os.Getenv("MO_TEST_CLUSTER_ADMISSION_SLOTS") != "1" { t.Fatal("missing admission") }
+}
+func TestFirst(t *testing.T) { check(t); if os.Getenv("FAIL_FIRST")=="true" {t.Fatal("injected")} }
+func TestSecond(t *testing.T) {
+ if os.Getenv("CHECK_CPU") == "true" {
+  t.Logf("observed cpu=%d", runtime.GOMAXPROCS(0))
+  return
+ }
+ check(t)
+}
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name, flags             string
+		fail, matrix, persisted bool
+	}{
+		{name: "prebuilt"},
+		{name: "prebuilt failure", fail: true},
+		{name: "custom flags", flags: "-cpu=1,2 -skip=TestFirst", matrix: true},
+		{name: "persistent flags", flags: "-cpu=1,2 -skip=TestFirst", matrix: true, persisted: true},
+		{name: "custom failure", flags: "-parallel=2", fail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command("bash", "-uc", `
+logger() { echo "$*"; }
+G_WKSP=$PWD G_TS=test PLAN_RACE_SHARDS=2 GO_MODULE_MODE=-mod=readonly TAGS=matrixone_test
+UT_REPORT=$PWD/report UT_TIMEOUT=1 LD_LIBRARY_PATH= CGO_CFLAGS= CGO_LDFLAGS=
+: > "$UT_REPORT"
+source "$1"
+run_plan_race_shards example.org/fixture/plan`, "bash", tools)
+			cmd.Dir = dir
+			goenv, flags := "off", tc.flags
+			if tc.persisted {
+				goenv = filepath.Join(t.TempDir(), "goenv")
+				if err := os.WriteFile(goenv, []byte("GOFLAGS="+flags+"\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				flags = ""
+			}
+			cmd.Env = append(os.Environ(), "GOWORK=off", "GOENV="+goenv, "GOFLAGS="+flags,
+				"GOMAXPROCS=4", "CHECK_CPU="+strconv.FormatBool(tc.matrix), "FAIL_FIRST="+strconv.FormatBool(tc.fail),
+				"CGO_ENABLED=1", "GORACE=atexit_sleep_ms=0")
+			out, err := cmd.CombinedOutput()
+			if (err != nil) != tc.fail {
+				t.Fatalf("want failure=%t: %v, %s", tc.fail, err, out)
+			}
+			data, err := os.ReadFile(filepath.Join(dir, "report"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			report := string(data)
+			if tc.matrix {
+				if strings.Contains(report, `"Test":"TestFirst`) ||
+					strings.Count(report, "observed cpu=") != 2 ||
+					!strings.Contains(report, "observed cpu=1") || !strings.Contains(report, "observed cpu=2") {
+					t.Fatalf("GOFLAGS selection or CPU matrix lost: %s", report)
+				}
+			} else {
+				for _, name := range []string{"TestFirst", "TestSecond"} {
+					if strings.Count(report, `"Action":"run","Package":"example.org/fixture/plan","Test":"`+name+`"`) != 1 {
+						t.Fatalf("invalid report: %s", report)
+					}
+				}
+				if !strings.Contains(report, `"Action":"pass","Package":"example.org/fixture/plan","Test":"TestSecond"`) {
+					t.Fatal(report)
+				}
+			}
+			if paths, _ := filepath.Glob(filepath.Join(dir, "plan-race.*")); len(paths) != 0 {
+				t.Fatalf("leaked binaries %v", paths)
+			}
+		})
+	}
+}
