@@ -15,10 +15,11 @@
 package logtail
 
 import (
-	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -77,6 +78,50 @@ func TestSnapshotInfo(t *testing.T) {
 
 // TestAccountToTableSnapshots tests the core logic of snapshot distribution
 func TestAccountToTableSnapshots(t *testing.T) {
+	t.Run("BranchHistoryRetainsTenantSnapshots", func(t *testing.T) {
+		const originTableID = uint64(5001)
+		const tenantTableID = uint64(5002)
+		const metadataTableID = uint64(5003)
+		accountAt := types.BuildTS(1000, 0)
+		tableAt := types.BuildTS(2000, 0)
+		snapshots := NewSnapshotInfo()
+		snapshots.account[7] = []types.TS{accountAt}
+		snapshots.tables[tenantTableID] = []types.TS{tableAt}
+		catalogInfo := func(id uint64, name string) *tableInfo {
+			p := types.NewPacker()
+			defer p.Close()
+			p.EncodeUint32(catalog.System_Account)
+			p.EncodeStringType([]byte(catalog.MO_CATALOG))
+			p.EncodeStringType([]byte(name))
+			key, _, _, err := types.DecodeTuple(p.Bytes())
+			require.NoError(t, err)
+			return &tableInfo{tid: id, dbID: catalog.MO_CATALOG_ID, pk: key.ErrString(nil),
+				deleteAt: types.BuildTS(3000, 0)}
+		}
+		meta := &SnapshotMeta{tableIDIndex: map[uint64]*tableInfo{
+			originTableID:   catalogInfo(originTableID, catalog.MO_BRANCH_ORIGIN),
+			metadataTableID: catalogInfo(metadataTableID, catalog.MO_BRANCH_METADATA),
+			tenantTableID:   {tid: tenantTableID, dbID: 42, accountID: 7},
+		}}
+		meta.tables = map[uint32]map[uint64]*tableInfo{catalog.System_Account: {
+			originTableID:   meta.tableIDIndex[originTableID],
+			metadataTableID: meta.tableIDIndex[metadataTableID],
+		}}
+		pitr := NewPitrInfo()
+		require.NoError(t, meta.MergeTableInfo(snapshots, pitr))
+		tableSnapshots, _ := meta.AccountToTableSnapshots(snapshots, pitr)
+		for _, id := range []uint64{originTableID, metadataTableID} {
+			require.Equal(t, []types.TS{accountAt, tableAt}, tableSnapshots[id], "table %d", id)
+		}
+		pitr.account[7] = []types.TS{accountAt}
+		require.NoError(t, meta.MergeTableInfo(NewSnapshotInfo(), pitr))
+		require.Contains(t, meta.tableIDIndex, originTableID)
+		require.Contains(t, meta.tableIDIndex, metadataTableID)
+		require.NoError(t, meta.MergeTableInfo(NewSnapshotInfo(), NewPitrInfo()))
+		require.NotContains(t, meta.tableIDIndex, originTableID)
+		require.NotContains(t, meta.tableIDIndex, metadataTableID)
+	})
+
 	// Create a mock SnapshotMeta
 	sm := &SnapshotMeta{
 		tableIDIndex: make(map[uint64]*tableInfo),

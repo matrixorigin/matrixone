@@ -2308,6 +2308,8 @@ func (ses *Session) getGlobalSysVars(ctx context.Context, bh BackgroundExec) (gS
 		gSysVars[name] = sysVar.Default
 	}
 
+	var legacyReadOnly any
+	var hasReadOnly bool
 	for _, execResult := range execResults {
 		for i := uint64(0); i < execResult.GetRowCount(); i++ {
 			var varName, varValue string
@@ -2324,9 +2326,19 @@ func (ses *Session) getGlobalSysVars(ctx context.Context, bh BackgroundExec) (gS
 				if val, err = sv.GetType().ConvertFromString(varValue); err != nil {
 					return
 				}
+				switch varName {
+				case "tx_read_only":
+					legacyReadOnly = val
+				case "transaction_read_only":
+					hasReadOnly = true
+				}
 				gSysVars[varName] = val
 			}
 		}
+	}
+
+	if !hasReadOnly && legacyReadOnly != nil {
+		gSysVars["transaction_read_only"] = legacyReadOnly
 	}
 
 	return
@@ -2781,6 +2793,11 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 	}
 	// Restore final values after the SET journal and before preparing statements
 	// that may bind user-variable type metadata.
+	if snapshot.AccessMode != tree.ACCESS_MODE_NONE {
+		if err := ses.SetSessionSysVar(migrationCtx, "transaction_read_only", snapshot.AccessMode == tree.ACCESS_MODE_READ_ONLY); err != nil {
+			return err
+		}
+	}
 	if snapshot.UserVars != nil {
 		ses.mu.Lock()
 		ses.userDefinedVars = snapshot.UserVars

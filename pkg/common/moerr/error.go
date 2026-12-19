@@ -305,6 +305,9 @@ const (
 	ErrSyncProtectionInvalid    uint16 = 20647
 	ErrSyncProtectionExpired    uint16 = 20648
 
+	ErrCantExecuteInReadOnlyTransaction uint16 = 20650
+	ErrCantChangeTxn                    uint16 = 20651
+
 	// Group 7: lock service
 	// ErrDeadLockDetected lockservice has detected a deadlock and should abort the transaction if it receives this error
 	ErrDeadLockDetected uint16 = 20701
@@ -557,7 +560,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrAlterOperationNotSupportedReasonFkRename: {ER_ALTER_OPERATION_NOT_SUPPORTED_REASON_FK_RENAME, []string{MySQLDefaultSqlState}, "Columns participating in a foreign key are renamed"},
 	ErrPrimaryCantHaveNull:                      {ER_PRIMARY_CANT_HAVE_NULL, []string{"42000"}, "All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use UNIQUE instead"},
 	ErrPartitionMgmtOnNonpartitioned:            {ER_PARTITION_MGMT_ON_NONPARTITIONED, []string{MySQLDefaultSqlState}, "Partition management on a not partitioned table is not possible"},
-	ErrFKRowIsReferenced:                        {ER_ROW_IS_REFERENCED, []string{"23000"}, "Cannot delete or update a parent row: a foreign key constraint fails"},
+	ErrFKRowIsReferenced:                        {ER_ROW_IS_REFERENCED_2, []string{"23000"}, "Cannot delete or update a parent row: a foreign key constraint fails"},
 	ErrDuplicateKeyName:                         {ER_DUP_KEYNAME, []string{"42000"}, "Duplicate foreign key constraint name '%-.192s'"},
 	ErrFKNoReferencedRow2:                       {ER_NO_REFERENCED_ROW_2, []string{"23000"}, "Cannot add or update a child row: a foreign key constraint fails"},
 	ErrBlobCantHaveDefault:                      {ER_BLOB_CANT_HAVE_DEFAULT, []string{"42000"}, "BLOB, TEXT, GEOMETRY or JSON column '%-.192s' can't have a default value"},
@@ -627,6 +630,9 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrSyncProtectionSoftDelete: {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "sync protection is soft deleted: %s"},
 	ErrSyncProtectionInvalid:    {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid sync protection request"},
 	ErrSyncProtectionExpired:    {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "sync protection expired: job %s validTS %d < prepareTS %d"},
+
+	ErrCantExecuteInReadOnlyTransaction: {ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION, []string{"25006"}, "Cannot execute statement in a READ ONLY transaction."},
+	ErrCantChangeTxn:                    {ER_CANT_CHANGE_TX_CHARACTERISTICS, []string{"25001"}, "Transaction characteristics can't be changed while a transaction is in progress"},
 
 	// Group 7: lock service
 	ErrDeadLockDetected:           {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "deadlock detected"},
@@ -2092,4 +2098,12 @@ func init() {
 	SetContextFunc(func() context.Context { return context.Background() })
 	// Initialize the no-report context for high-frequency errors
 	noReportCtx = errutil.ContextWithNoReport(context.Background(), true)
+}
+
+func NewCantExecuteInReadOnlyTransaction(ctx context.Context) *Error {
+	return newError(ctx, ErrCantExecuteInReadOnlyTransaction)
+}
+
+func NewCantChangeTxCharacteristics(ctx context.Context) *Error {
+	return newError(ctx, ErrCantChangeTxn)
 }

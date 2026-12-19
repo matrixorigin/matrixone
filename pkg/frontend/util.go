@@ -52,6 +52,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -284,6 +285,7 @@ func evalScalarExpression(
 		output = batchFetcher
 	}
 
+	_, isDo := execCtx.stmt.(*tree.Do)
 	tempExecCtx := ExecCtx{
 		reqCtx:  execCtx.reqCtx,
 		ses:     ses,
@@ -307,7 +309,7 @@ func evalScalarExpression(
 		ses.GetTxnCompileCtx().SetExecCtx(execCtx)
 	}()
 	err = executeStmtInSameSession(
-		tempExecCtx.reqCtx, ses, &tempExecCtx, compositedSelect, preparedExpression, output)
+		tempExecCtx.reqCtx, ses, &tempExecCtx, compositedSelect, preparedExpression, isDo, output)
 	if err != nil || discard {
 		return nil, err
 	}
@@ -435,6 +437,9 @@ func getSimpleExprValue(ctx context.Context, e tree.Expr, feSes FeSession, targe
 		}
 	}
 
+	if compile.ExprHasFunction(planExpr, sequenceMutator) && readOnlyTxn(feSes) {
+		return nil, moerr.NewCantExecuteInReadOnlyTransaction(ctx)
+	}
 	txnCompileCtx := feSes.GetTxnCompileCtx()
 	// set @a = 'on', type of a is bool. And mo cast rule does not fit set variable rule so delay to convert type.
 	// Here the evalExpr may execute some function that needs engine.Engine.
@@ -1894,6 +1899,7 @@ type UserInput struct {
 	// isSetExpression marks an AST-only SELECT synthesized to evaluate a SET
 	// assignment. Such statements have no stable SQL cache key.
 	isSetExpression bool
+	isDoExpression  bool
 	// isPreparedExpression marks a nested SET-derived expression that is being
 	// evaluated as part of prepared-statement execution.
 	isPreparedExpression bool

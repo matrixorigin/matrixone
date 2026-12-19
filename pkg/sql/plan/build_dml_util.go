@@ -155,6 +155,7 @@ func buildInsertPlans(
 	objRef *ObjectRef, tableDef *TableDef, lastNodeId int32, ifExistAutoPkCol bool,
 	insertWithoutUniqueKeyMap map[string]bool,
 	ifInsertFromUniqueColMap map[string]bool,
+	repartitionUnchanged bool,
 ) error {
 
 	var err error
@@ -196,21 +197,23 @@ func buildInsertPlans(
 		return err
 	}
 
-	checkColName2Idx := make(map[string]int32, len(tableDef.Cols))
-	for i, col := range tableDef.Cols {
-		checkColName2Idx[tableDef.Name+"."+col.Name] = int32(i)
-	}
-	lastNodeId, err = appendCheckConstraintPlan(
-		builder,
-		bindCtx,
-		tableDef,
-		lastNodeId,
-		0,
-		checkColName2Idx,
-		false,
-	)
-	if err != nil {
-		return err
+	if !repartitionUnchanged {
+		checkColName2Idx := make(map[string]int32, len(tableDef.Cols))
+		for i, col := range tableDef.Cols {
+			checkColName2Idx[tableDef.Name+"."+col.Name] = int32(i)
+		}
+		lastNodeId, err = appendCheckConstraintPlan(
+			builder,
+			bindCtx,
+			tableDef,
+			lastNodeId,
+			0,
+			checkColName2Idx,
+			false,
+		)
+		if err != nil {
+			return err
+		}
 	}
 
 	lastNodeId = appendSinkNode(builder, bindCtx, lastNodeId)
@@ -227,8 +230,9 @@ func buildInsertPlans(
 	var fuzzymessage *OriginTableMessageForFuzzy
 	var alterCopyOpt *plan.AlterCopyOpt
 
-	if dedupOpt := executor.InternalInsertFromContext(builder.compCtx.GetContext()).DedupFor(tableDef.DbName, tableDef.Name); dedupOpt != nil {
-		if executor.InternalInsertFromContext(builder.compCtx.GetContext()).IsCopyTarget(tableDef.DbName, tableDef.Name) {
+	insertOptions := executor.InternalInsertFromContext(builder.compCtx.GetContext())
+	if dedupOpt := insertOptions.DedupFor(tableDef.DbName, tableDef.Name); dedupOpt != nil {
+		if insertOptions.IsCopyTarget(tableDef.DbName, tableDef.Name) {
 			alterCopyOpt = dedupOpt
 		}
 		logutil.Info("internal insert dedup exec",
@@ -1474,7 +1478,9 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						if err != nil {
 							return err
 						}
-						assertExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", []*Expr{isEmptyExpr, errExpr})
+						assertExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", []*Expr{
+							isEmptyExpr, errExpr, makePlan2StringConstExprWithType(foreignKeyRowIsReferencedAssert),
+						})
 						if err != nil {
 							return err
 						}
