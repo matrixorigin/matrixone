@@ -26,3 +26,52 @@ NO_UNSIGNED_SUBTRACTION
 commit;
 set @@sql_mode=default;
 set autocommit=1;
+drop database if exists set_preserves_transaction;
+create database set_preserves_transaction;
+use set_preserves_transaction;
+create table t (id int primary key);
+set @saved_group_concat_max_len = @@session.group_concat_max_len;
+begin;
+insert into t values (1);
+set session group_concat_max_len = 8192;
+set session group_concat_max_len = 'invalid';
+internal error: convert to the system variable int type failed
+select @@session.group_concat_max_len;
+@@group_concat_max_len
+8192
+select id from t;
+id
+1
+select count(*) as visible_rows from set_preserves_transaction.t;
+visible_rows
+0
+rollback;
+select count(*) as visible_rows from t;
+visible_rows
+0
+select @@session.group_concat_max_len;
+@@group_concat_max_len
+8192
+set session group_concat_max_len = @saved_group_concat_max_len;
+set @set_txn_arg = 41;
+prepare set_txn_stmt from 'set @set_txn_result = ? + 1';
+set autocommit=0;
+insert into t values (2);
+execute set_txn_stmt using @set_txn_arg;
+select @set_txn_result;
+@set_txn_result
+42
+rollback;
+set autocommit=1;
+select count(*) as visible_rows from t;
+visible_rows
+0
+deallocate prepare set_txn_stmt;
+set autocommit=0;
+insert into t values (3);
+set autocommit=1;
+rollback;
+select id from t;
+id
+3
+drop database set_preserves_transaction;

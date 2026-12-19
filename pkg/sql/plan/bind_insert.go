@@ -49,7 +49,7 @@ func (builder *QueryBuilder) bindInsert(stmt *tree.Insert, bindCtx *BindContext)
 	bindCtx.bindInsertRoleRules(stmt)
 	// INSERT IGNORE (OnDuplicateUpdate == [nil]) downgrades over-length
 	// CHAR/VARCHAR writes to truncation instead of rejection.
-	builder.isInsertIgnore = len(stmt.OnDuplicateUpdate) == 1 && stmt.OnDuplicateUpdate[0] == nil
+	builder.isInsertIgnore = stmt.IsIgnore()
 	dmlCtx := NewDMLContext()
 	// Allow FK tables on the modern insert path: bypass the generic FK-table
 	// rejection in ResolveTables via IgnoreForeignKey, then enforce parent
@@ -1755,8 +1755,7 @@ func (builder *QueryBuilder) bindOnDuplicateAssignments(
 			if _, ok := assignment.Expr.(*tree.DefaultVal); ok {
 				continue
 			}
-			return nil, nil, nil, moerr.NewInvalidInputf(builder.GetContext(),
-				"the value specified for generated column '%s' in table '%s' is not allowed", colName, tableDef.Name)
+			return nil, nil, nil, moerr.NewGeneratedColumnValue(builder.GetContext(), colName, tableDef.Name)
 		}
 		var expr *plan.Expr
 		var err error
@@ -1814,7 +1813,6 @@ func (builder *QueryBuilder) validateUnusedODKU(
 	tableDef *plan.TableDef,
 	scanTag, selectTag int32,
 	assignments tree.UpdateExprs,
-	declaredIndexes []*plan.IndexDef,
 ) error {
 	previousParams := builder.odkuValidationParams
 	previousSteps := slices.Clone(builder.qry.Steps)
@@ -1831,15 +1829,6 @@ func (builder *QueryBuilder) validateUnusedODKU(
 	for _, name := range tableDef.Pkey.Names {
 		if _, ok := updates[name]; ok {
 			return moerr.NewUnsupportedDML(builder.GetContext(), "update primary key on duplicate")
-		}
-	}
-	for _, index := range declaredIndexes {
-		if index.Unique {
-			for _, part := range index.Parts {
-				if _, ok := updates[catalog.ResolveAlias(part)]; ok {
-					return moerr.NewUnsupportedDML(builder.GetContext(), "update unique key on duplicate")
-				}
-			}
 		}
 	}
 	dependencies := NewGetParamRule()
@@ -1930,7 +1919,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	} else if len(astUpdateExprs) == 1 && astUpdateExprs[0] == nil {
 		onDupAction = plan.Node_IGNORE
 	} else if noODKUConflict(isFakePK, declaredIndexes, tableDef.Indexes, skipUniqueIdx) {
-		if err = builder.validateUnusedODKU(bindCtx, tableDef, scanTag, selectTag, astUpdateExprs, declaredIndexes); err != nil {
+		if err = builder.validateUnusedODKU(bindCtx, tableDef, scanTag, selectTag, astUpdateExprs); err != nil {
 			return 0, err
 		}
 		onDupAction = plan.Node_FAIL
@@ -2129,15 +2118,25 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				idx, exists := tableDef.Name2ColIndex[resolved]
 				generated := exists && tableDef.Cols[idx].GeneratedCol != nil
 				if idxDef.Unique {
-					if !generated {
-						return 0, moerr.NewUnsupportedDML(builder.GetContext(), "update unique key on duplicate")
-					}
 					keyMayChange = keyMayChange || affectedCols[resolved]
 				}
 				if !generated || affectedCols[resolved] {
 					idxNeedUpdate[i] = true
 				}
 			}
+		}
+	}
+
+	// Generated keys can move indirectly when an input column changes.
+	if keyMayChange && len(tableDef.RefChildTbls) != 0 {
+		changesParent, err := builder.changesReferencedKey(bindCtx, tableDef, func(name string) bool {
+			return affectedCols[name]
+		})
+		if err != nil {
+			return 0, err
+		}
+		if changesParent {
+			return 0, moerr.NewUnsupportedDML(builder.GetContext(), "update unique key on duplicate on a referenced table")
 		}
 	}
 
@@ -3340,7 +3339,7 @@ func (builder *QueryBuilder) getInsertColsFromStmt(astCols tree.IdentifierList, 
 				return nil, moerr.NewBadFieldError(builder.GetContext(), colName, tableDef.Name)
 			}
 			if tableDef.Cols[idx].GeneratedCol != nil && !builder.canCopyGeneratedColumn(tableDef, tableDef.Cols[idx]) {
-				return nil, moerr.NewInvalidInputf(builder.GetContext(), "the value specified for generated column '%s' in table '%s' is not allowed", colName, tableDef.Name)
+				return nil, moerr.NewGeneratedColumnValue(builder.GetContext(), colName, tableDef.Name)
 			}
 			insertColNames = append(insertColNames, tableDef.Cols[idx].Name)
 		}
@@ -3374,9 +3373,7 @@ func (builder *QueryBuilder) stripGeneratedDefaultCols(astCols tree.IdentifierLi
 		// For INSERT...SELECT with generated columns in column list, block it
 		for pos := range genPositions {
 			colName := string(astCols[pos])
-			return nil, moerr.NewInvalidInputf(builder.GetContext(),
-				"the value specified for generated column '%s' in table '%s' is not allowed",
-				colName, tableDef.Name)
+			return nil, moerr.NewGeneratedColumnValue(builder.GetContext(), colName, tableDef.Name)
 		}
 	}
 
@@ -3390,9 +3387,7 @@ func (builder *QueryBuilder) stripGeneratedDefaultCols(astCols tree.IdentifierLi
 			}
 			if _, ok := row[pos].(*tree.DefaultVal); !ok {
 				colName := string(astCols[pos])
-				return nil, moerr.NewInvalidInputf(builder.GetContext(),
-					"the value specified for generated column '%s' in table '%s' is not allowed",
-					colName, tableDef.Name)
+				return nil, moerr.NewGeneratedColumnValue(builder.GetContext(), colName, tableDef.Name)
 			}
 		}
 	}

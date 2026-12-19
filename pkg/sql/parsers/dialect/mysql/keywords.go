@@ -487,6 +487,7 @@ func init() {
 		"sensitive":                  UNUSED,
 		"separator":                  SEPARATOR,
 		"serializable":               SERIALIZABLE,
+		"serial":                     SERIAL,
 		"session":                    SESSION,
 		"set":                        SET,
 		"sets":                       SETS,

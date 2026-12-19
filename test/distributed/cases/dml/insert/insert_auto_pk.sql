@@ -1,5 +1,6 @@
 drop database if exists insert_auto_pk;
-create database insert_auto_pk; use insert_auto_pk;
+create database insert_auto_pk;
+use insert_auto_pk;
 
 -- -- if you insert multiple rows using a single INSERT statement, LAST_INSERT_ID() returns the value generated for the last inserted row. 
 -- -- https://docs.matrixorigin.cn/en/1.1.3/MatrixOne/Reference/SQL-Reference/Data-Manipulation-Language/information-functions/last-insert-id/

@@ -249,7 +249,7 @@ func (mp *MysqlProtocolImpl) SendResponse(ctx context.Context, resp *Response) e
 	case StatisticsResponse:
 		return mp.writePackets([]byte(resp.data.(string)))
 	case EoFResponse:
-		return mp.sendEOFPacket(0, status)
+		return mp.sendEOFOrOkPacket(resp.warnings, status)
 	case ErrorResponse:
 		err := resp.data.(error)
 		if err == nil {

@@ -2,6 +2,26 @@ drop table if exists txn_ro;
 create table txn_ro (id int primary key);
 insert into txn_ro values (1);
 prepare ro_ins from 'insert into txn_ro values (2)';
+prepare ro_set from 'set @ro_value = (select id from txn_ro where id = 1 for update)';
+start transaction read only;
+set @ro_value = (select id from txn_ro where id = 1);
+set @ro_value = 2, session group_concat_max_len = (select id from txn_ro where id = 1 for update);
+Cannot execute statement in a READ ONLY transaction.
+set session group_concat_max_len = (select id from txn_ro where id = 1 for update);
+Cannot execute statement in a READ ONLY transaction.
+do @ro_value := 3, (select id from txn_ro where id = 1 for update);
+Cannot execute statement in a READ ONLY transaction.
+do (select id from txn_ro where id = 1 for update);
+Cannot execute statement in a READ ONLY transaction.
+execute ro_set;
+Cannot execute statement in a READ ONLY transaction.
+select @ro_value as v;
+v
+1
+update txn_ro set id = 9 where id = 1;
+Cannot execute statement in a READ ONLY transaction.
+rollback;
+deallocate prepare ro_set;
 start transaction read only;
 insert into txn_ro values (3);
 Cannot execute statement in a READ ONLY transaction.

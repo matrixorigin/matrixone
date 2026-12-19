@@ -307,7 +307,24 @@ func guardReadOnlyCommand(ctx context.Context, ses FeSession, stmt tree.Statemen
 	switch st := stmt.(type) {
 	case *tree.Reset:
 		return nil
+	// Each scalar expression gets its own plan. Reject a later FOR UPDATE
+	// before an earlier assignment can change session or transaction state.
+	// Single expressions use the normal bound-plan check.
+	case *tree.SetVar:
+		if len(st.Assignments) < 2 || !st.HasForUpdate {
+			return nil
+		}
+	case *tree.Do:
+		if len(st.Exprs) < 2 || !st.HasForUpdate {
+			return nil
+		}
 	case *tree.CallStmt:
+		// The procedure runs in a separate transaction. A caller's rollback
+		// cannot undo its persistent writes. Read-only calls inherit the guard.
+		if client, ok := ses.(*Session); ok && !client.GetIsInternal() &&
+			client.GetTxnHandler().InMultiStmtTransactionMode() && !readOnlyTxn(client) {
+			return moerr.NewNotSupported(ctx, "CALL in a multi-statement transaction")
+		}
 		if !isIcebergBuiltinProcedure(st) {
 			return nil
 		}

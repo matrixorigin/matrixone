@@ -17,6 +17,7 @@ package frontend
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	bits2 "math/bits"
 	"strconv"
@@ -1006,6 +1007,12 @@ func resolveServerID(ses *Session) string {
 
 // Get return sys vars of accountId
 func (m *GlobalSysVarsMgr) Get(accountId uint32, ses *Session, ctx context.Context, bh BackgroundExec) (*SystemVariables, error) {
+	return m.load(accountId, ses, ctx, bh, nil)
+}
+
+// A login must keep its own catalog read even when a concurrent local SET
+// GLOBAL prevents publication of that read into the shared account cache.
+func (m *GlobalSysVarsMgr) load(accountId uint32, ses *Session, ctx context.Context, bh BackgroundExec, login *SystemVariables) (*SystemVariables, error) {
 	m.Lock()
 	sysVars, ok := m.accountsGlobalSysVarsMap[accountId]
 	var mutationGeneration uint64
@@ -1022,6 +1029,9 @@ func (m *GlobalSysVarsMgr) Get(accountId uint32, ses *Session, ctx context.Conte
 	CNServiceConfig := getPu(ses.service).SV
 	useTomlConfigOverOtherConfigs(CNServiceConfig, sysVarsMp)
 	sysVarsMp["server_id"] = resolveServerID(ses)
+	if login != nil {
+		login.mp = maps.Clone(sysVarsMp)
+	}
 
 	m.Lock()
 	defer m.Unlock()
@@ -1221,6 +1231,7 @@ var gSysVarsDefs = map[string]SystemVariable{
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableIntType("max_allowed_packet", 1024, 1073741824, false),
 		Default:           int64(67108864),
+		UpdateSessVar:     updateMaxAllowedPacket,
 	},
 	"version_comment": {
 		Name:              "version_comment",
@@ -2209,8 +2220,12 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Default:           "",
 	},
 	"information_schema_stats_expiry": {
-		Name:              "information_schema_stats_expiry",
-		Scope:             ScopeGlobal,
+		Name: "information_schema_stats_expiry",
+		// MySQL 8.0 declares this variable in both global and session
+		// scopes, and tools like mysqldump issue
+		// `SET SESSION information_schema_stats_expiry=0`.
+		// Rejecting the session-scope assignment breaks mysqldump.
+		Scope:             ScopeBoth,
 		Dynamic:           true,
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableIntType("information_schema_stats_expiry", 0, 86400, false),
@@ -2342,7 +2357,8 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Dynamic:           true,
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableBoolType("local_infile"),
-		Default:           int64(0),
+		// Unconfigured 4.2 accounts have historically allowed local imports.
+		Default: int64(1),
 	},
 	"lock_wait_timeout": {
 		Name:              "lock_wait_timeout",
@@ -3328,7 +3344,7 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Dynamic:           true,
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableBoolType("sql_auto_is_null"),
-		Default:           int64(1),
+		Default:           int64(0),
 	},
 	"sql_big_selects": {
 		Name:              "sql_big_selects",
@@ -4308,89 +4324,94 @@ var gSysVarsDefs = map[string]SystemVariable{
 	},
 }
 
+// A 4.2 session may set its own packet limit. Apply it to the same
+// connection that reads the next command, including after prepared SET.
+func updateMaxAllowedPacket(_ context.Context, ses *Session, vars *SystemVariables, name string, value interface{}) error {
+	if resp, ok := ses.GetResponser().(*MysqlResp); ok {
+		if protocol, ok := resp.mysqlRrWr.(*MysqlProtocolImpl); ok && protocol.tcpConn != nil {
+			protocol.tcpConn.allowedPacketSize.Store(value.(int64))
+		}
+	}
+	vars.Set(name, value)
+	return nil
+}
+
 func updateTimeZone(ctx context.Context, sess *Session, sv *SystemVariables, name string, val interface{}) error {
-	originalTzStr := val.(string)
-	originalTzStr = strings.TrimSpace(originalTzStr)
-	tzStr := strings.ToLower(originalTzStr)
-	if tzStr == "system" {
-		sv.Set(name, "SYSTEM")
-		sess.SetTimeZone(time.Local)
-	} else if len(tzStr) > 0 && (tzStr[0] == '-' || tzStr[0] == '+') {
+	zone, loc, err := resolveTimeZone(ctx, val)
+	if err != nil {
+		return err
+	}
+	sv.Set(name, zone)
+	sess.SetTimeZone(loc)
+	return nil
+}
+
+// Resolve without changing the caller. Global assignments must be validated
+// before the catalog write and must not change the issuing session's clock.
+func resolveTimeZone(ctx context.Context, value any) (string, *time.Location, error) {
+	tzStr, ok := value.(string)
+	if !ok || strings.TrimSpace(tzStr) == "" {
+		return "", nil, moerr.NewWrongDatetimeSpec(ctx, fmt.Sprint(value))
+	}
+	tzStr = strings.TrimSpace(tzStr)
+	switch {
+	case strings.EqualFold(tzStr, "system"):
+		return "SYSTEM", time.Local, nil
+	case strings.EqualFold(tzStr, "utc"):
+		return "UTC", time.UTC, nil
+	case tzStr[0] == '-' || tzStr[0] == '+':
 		if len(tzStr) != 5 && len(tzStr) != 6 {
-			return moerr.NewWrongDatetimeSpec(ctx, tzStr)
+			return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
 		}
 
 		minIdx := 3
 		if tzStr[1] < '0' || tzStr[1] > '9' {
-			return moerr.NewWrongDatetimeSpec(ctx, tzStr)
+			return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
 		}
 		hour := int(tzStr[1] - '0')
 		if tzStr[2] != ':' {
 			if tzStr[2] < '0' || tzStr[2] > '9' {
-				return moerr.NewWrongDatetimeSpec(ctx, tzStr)
+				return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
 			}
 			hour = hour*10 + int(tzStr[2]-'0')
 			minIdx = 4
 			if tzStr[3] != ':' {
-				return moerr.NewWrongDatetimeSpec(ctx, tzStr)
+				return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
 			}
 		}
 
 		if minIdx != len(tzStr)-2 {
-			return moerr.NewWrongDatetimeSpec(ctx, tzStr)
+			return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
 		}
 		if tzStr[minIdx] < '0' || tzStr[minIdx] > '9' {
-			return moerr.NewWrongDatetimeSpec(ctx, tzStr)
+			return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
 		}
 		minute := int(tzStr[minIdx]-'0') * 10
 		if tzStr[minIdx+1] < '0' || tzStr[minIdx+1] > '9' {
-			return moerr.NewWrongDatetimeSpec(ctx, tzStr)
+			return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
 		}
 		minute += int(tzStr[minIdx+1] - '0')
 		if minute >= 60 {
-			return moerr.NewWrongDatetimeSpec(ctx, tzStr)
+			return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
 		}
 
 		minute += hour * 60
 
 		if tzStr[0] == '-' {
-			if minute >= 14*60 {
-				return moerr.NewWrongDatetimeSpec(ctx, tzStr)
-			}
-			sess.SetTimeZone(time.FixedZone("FixedZone", -minute*60))
-		} else {
-			if minute > 14*60 {
-				return moerr.NewWrongDatetimeSpec(ctx, tzStr)
-			}
-			sess.SetTimeZone(time.FixedZone("FixedZone", minute*60))
+			minute = -minute
 		}
-
-		sv.Set(name, tzStr)
-	} else {
-		// Handle common timezone aliases first
-		// These work even when timezone database is not available
-		var loc *time.Location
-		switch tzStr {
-		case "utc":
-			// UTC is a special case - Go's time.LoadLocation("UTC") works without timezone database
-			// but time.LoadLocation("utc") requires it. Use time.UTC directly to avoid dependency.
-			loc = time.UTC
-			sv.Set(name, "UTC")
-		default:
-			// Try to load from system timezone database
-			// IANA timezone names are case-sensitive (e.g., "Asia/Shanghai", "America/New_York")
-			// We use the original case as provided by the user
-			var err error
-			loc, err = time.LoadLocation(originalTzStr)
-			if err != nil {
-				return err
-			}
-			sv.Set(name, originalTzStr)
+		if minute <= -14*60 || minute > 14*60 {
+			return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
 		}
-		sess.SetTimeZone(loc)
+		return tzStr, time.FixedZone("FixedZone", minute*60), nil
+	default:
+		// IANA names are case-sensitive.
+		loc, err := time.LoadLocation(tzStr)
+		if err != nil {
+			return "", nil, moerr.NewWrongDatetimeSpec(ctx, tzStr)
+		}
+		return tzStr, loc, nil
 	}
-
-	return nil
 }
 
 func getSystemTimeZone() string {

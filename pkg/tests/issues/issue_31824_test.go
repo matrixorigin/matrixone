@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
@@ -643,7 +644,7 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			_, e = stmt.ExecContext(ctx)
 			var invalid *mysql.MySQLError
 			require.ErrorAs(t, e, &invalid)
-			require.EqualValues(t, 1366, invalid.Number)
+			require.Equal(t, moerr.ER_TRUNCATED_WRONG_VALUE, invalid.Number)
 			var initialDate, oldDate string
 			require.NoError(t, conn.QueryRowContext(ctx, "select cast(d as char),cast(v as char) from temporal_t where id=1").Scan(&initialDate, &oldDate))
 			require.Equal(t, "2001-01-01", initialDate)
@@ -659,7 +660,7 @@ func TestIssue31824RepeatedUpdate(t *testing.T) {
 			require.NoError(t, e)
 			_, e = conn.ExecContext(ctx, "update temporal_t x join temporal_t y on x.id=1 and y.id=1 set x.payload=1,y.d='2003-01-01'")
 			require.ErrorAs(t, e, &invalid)
-			require.EqualValues(t, 1366, invalid.Number)
+			require.Equal(t, moerr.ER_TRUNCATED_WRONG_VALUE, invalid.Number)
 			var payload int
 			require.NoError(t, conn.QueryRowContext(ctx, "select cast(d as char),payload from temporal_t where id=1").Scan(&oldDate, &payload))
 			require.Equal(t, "0000-00-00", oldDate)

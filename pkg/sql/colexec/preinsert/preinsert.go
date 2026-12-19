@@ -400,7 +400,22 @@ retryInsertValues:
 		lastAllocateTSMap[col] = ts
 	}
 
-	lastInsertValue, err := proc.GetIncrService().InsertValues(
+	// InsertValues clears nulls in place. Preserve the generated positions
+	// only for mixed input on conflict-aware statements.
+	var candidates *vector.Vector
+	var positions *nulls.Nulls
+	if !preInsert.IsOldUpdate && !preInsert.IsNewUpdate {
+		for i, col := range preInsert.TableDef.Cols {
+			if col.Typ.AutoIncr && !col.Hidden && i < len(preInsert.Attrs) {
+				candidates = bat.Vecs[int(preInsert.ColOffset)+i]
+				if n := candidates.GetNulls().Count(); proc.TracksConflictIDs() && n > 0 && n < bat.RowCount() {
+					positions = candidates.GetNulls().Clone()
+				}
+				break
+			}
+		}
+	}
+	generated, err := proc.GetIncrService().InsertValues(
 		proc.Ctx,
 		tableID,
 		preInsert.TableDef.AutoIncrEpoch,
@@ -464,16 +479,9 @@ retryInsertValues:
 		}
 	}
 
-	// A zero return means this table generated no user-visible auto-increment
-	// value: nothing was generated, or only the hidden fake primary key of a
-	// PK-less table (the hidden fulltext/vector index tables among them) was
-	// (#29903). It publishes nothing, so it neither clobbers the base table's
-	// value nor reports a value the statement did not generate. A generated
-	// value becomes this statement's OK-packet insert id and the
-	// session-visible LAST_INSERT_ID. Parallel scopes of one statement share
-	// the process state; the largest generated value is published to both.
-	if lastInsertValue != 0 {
-		proc.SetStatementLastInsertIDIfLater(lastInsertValue)
+	if candidates != nil && (proc.TracksConflictIDs() || generated.First == 0) {
+		proc.RecordInsertCandidates(candidates, positions, generated)
 	}
+	proc.PublishStatementGeneratedIDs(generated)
 	return nil
 }

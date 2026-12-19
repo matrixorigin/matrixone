@@ -101,8 +101,10 @@ show tables;
 Tables_in_information_schema
 character_sets
 check_constraints
+collation_character_set_applicability
 collations
 column_privileges
+column_statistics
 columns
 engines
 events

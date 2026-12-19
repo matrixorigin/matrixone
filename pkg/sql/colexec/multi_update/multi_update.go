@@ -193,6 +193,7 @@ func (update *MultiUpdate) update_s3(proc *process.Process, analyzer process.Ana
 			return result, nil
 		}
 
+		update.recordWriteIDs(proc, input.Batch)
 		w, err := update.getS3WriterFunc(proc.GetService(), update.mainTable)
 		if err != nil {
 			return vm.CancelResult, err
@@ -252,6 +253,7 @@ func (update *MultiUpdate) update(proc *process.Process, analyzer process.Analyz
 	}
 
 	input := update.input
+	update.recordWriteIDs(proc, input.Batch)
 	err := update.updateOneBatch(proc, analyzer, input.Batch)
 	if err != nil {
 		return vm.CancelResult, err

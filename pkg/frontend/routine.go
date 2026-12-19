@@ -726,6 +726,14 @@ func (rt *Routine) migrateConnectionFromWithContext(
 		ses.userLevelLocksMigrated = false
 		return nil
 	}
+	// Migration replays login capabilities. Keep an altered connection on
+	// this CN until its client restores the original negotiation.
+	if h := rt.protocol.Load(); h != nil {
+		if mp, ok := h.value.(*MysqlProtocolImpl); ok && mp.IsEstablished() &&
+			mp.GetCapability()&CLIENT_MULTI_STATEMENTS != mp.loginMultiStatements {
+			return moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
+	}
 	if states := function.UserLevelLocksForMigration(ses.proc); len(states) > 0 {
 		return moerr.NewInternalErrorNoCtx("cannot migrate connection while user-level locks are held")
 	}
@@ -840,6 +848,13 @@ func (rt *Routine) resetSessionWithContext(
 	// some cleanups in the routine.
 	rt.killQuery(false, "")
 
+	// A cached backend returns to its original login settings before reuse.
+	if mp, ok := protocol.(*MysqlProtocolImpl); ok {
+		mp.m.Lock()
+		mp.capability = mp.capability&^CLIENT_MULTI_STATEMENTS | mp.loginMultiStatements
+		mp.m.Unlock()
+	}
+
 	// reset the new session in other instances.
 	protocol.Reset(newSession)
 	rt.setSession(newSession)
@@ -925,6 +940,7 @@ func (rt *Routine) replaceAuthenticatedSession(operationCtx context.Context, req
 	candidate.clientAddr = req.ClientAddress
 	candidate.skipAuthFailureRecord = proxy
 	candidate.deferAuthRestrictedApply = true
+	candidate.proxyReauth = proxy
 	committed := false
 	defer func() {
 		if committed {
@@ -995,9 +1011,8 @@ func (rt *Routine) replaceAuthenticatedSession(operationCtx context.Context, req
 			metric.ConnectionCounter(newTenant.GetTenant(), newTenant.GetTenantID()).Inc()
 		}
 	}
-	protocol.applySessionPacketSize(packetSize)
 	candidate.applyAuthenticatedRestrictedStatus()
-	protocol.Reset(candidate)
+	protocol.resetWithPacketLimit(candidate, packetSize)
 	rt.setSession(candidate)
 	candidate.getRoutineManager().sessionManager.AddSession(candidate)
 	if proxy {

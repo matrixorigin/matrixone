@@ -4675,6 +4675,7 @@ func executeStmtWithWorkspace(ses FeSession,
 	if ses.IsDerivedStmt() {
 		return
 	}
+	execCtx.txnOpt.Close()
 	th := ses.GetTxnHandler()
 	txnStmt := execCtx.stmt
 	if client, ok := ses.(*Session); ok {
@@ -4728,7 +4729,6 @@ func executeStmtWithWorkspace(ses FeSession,
 	//1. start txn
 	//special BEGIN,COMMIT,ROLLBACK
 	beginStmt := false
-	execCtx.txnOpt.Close()
 	switch execCtx.stmt.(type) {
 	case *tree.SetConnectionID, *tree.SetTransaction:
 		// This session control statement has no workspace to start or finish.
@@ -4884,6 +4884,7 @@ func executeStmtWithIncrStmt(ses FeSession,
 	if err != nil || hasRecovered {
 		return err
 	}
+	execCtx.txnOpt.statementRollbackReady = true
 	if _, userSession := ses.(*Session); userSession && txnOp.Txn().Isolation == pbtxn.TxnIsolation_RC {
 		execCtx.authorizationMu.Lock()
 		// IncrStatementID has established this execution's RC visibility. An
@@ -5132,10 +5133,6 @@ func executeStmt(ses *Session,
 	case *tree.ShowTableStatus:
 		ses.SetShowStmtType(ShowTableStatus)
 		ses.SetData(nil)
-	case *tree.Load:
-		if st.Local {
-			execCtx.proc.Base.LoadLocalReader, execCtx.loadLocalWriter = io.Pipe()
-		}
 	case *tree.ShowGrants:
 		if len(st.Username) == 0 {
 			st.Username = execCtx.userName
@@ -5271,6 +5268,18 @@ func beginStatementAuthorization(ses *Session, execCtx *ExecCtx) {
 	execCtx.ses = ses
 	execCtx.resetAuthorization()
 	ses.GetTxnCompileCtx().SetExecCtx(execCtx)
+}
+
+// Apply the negotiated option to top-level text commands before running the
+// first statement. Procedure bodies and internal SQL have their own scope.
+func checkMultiStatementQuery(ses *Session, execCtx *ExecCtx, input *UserInput) error {
+	if !isTopLevelClientStatement(ses, execCtx, input) || ses.GetIsInternal() ||
+		ses.GetResponser().GetU32(CAPABILITY)&CLIENT_MULTI_STATEMENTS != 0 {
+		return nil
+	}
+	resetDiagnosticsForStatement(ses, execCtx, input, nil)
+	ses.sentRows.Store(0)
+	return moerr.NewParseError(execCtx.reqCtx, "multiple statements are disabled for this connection")
 }
 
 func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error) {
@@ -5420,6 +5429,9 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		if stageErr != nil {
 			err = stageErr
 		} else if staged {
+			if err := checkMultiStatementQuery(ses, execCtx, input); err != nil {
+				return err
+			}
 			stagedSQLMode = true
 			stagedRemaining = remaining
 			executionInput = newSQLStatementInput(input, first)
@@ -5472,6 +5484,20 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		return recordParseError(input, err)
 	}
 
+	defer func() {
+		execCtx.stmt = nil
+		execCtx.cw = nil
+		execCtx.cws = nil
+		execCtx.runner = nil
+		for _, cw := range cws {
+			cw.Free()
+		}
+	}()
+	if len(cws) > 1 && ses.GetCmd() == COM_QUERY {
+		if err := checkMultiStatementQuery(ses, execCtx, input); err != nil {
+			return err
+		}
+	}
 	singleStatement := len(cws) == 1 && !stagedSQLMode
 	if ses.GetCmd() == COM_STMT_PREPARE && !singleStatement {
 		if len(cws) > 0 {
@@ -5487,15 +5513,6 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 	}()
 
 	canCache := !stagedSQLMode && input.canUsePlanCache()
-	defer func() {
-		execCtx.stmt = nil
-		execCtx.cw = nil
-		execCtx.cws = nil
-		execCtx.runner = nil
-		for _, cw := range cws {
-			cw.Free()
-		}
-	}()
 	var sqlRecord []string
 	if !stagedSQLMode && !input.isBinaryProtExecute {
 		sqlRecord, err = sqlForRecordByStatementWithSQLMode(execCtx.reqCtx, input.getSql(), sessionSQLModeForParser(ses))
@@ -5549,10 +5566,9 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		// set it (e.g. a status statement) does not inherit a stale AffectRows.
 		execCtx.runResult = nil
 		// The process is reused for every statement in a multi-statement
-		// COM_QUERY.  The generated-key field belongs to this statement's OK
-		// packet, so clear it before executing each statement while leaving the
-		// session-visible LAST_INSERT_ID state in LastInsertID untouched.
-		proc.SetStatementLastInsertID(0)
+		// COM_QUERY. Clear the generated IDs for this statement. Keep the
+		// session's LAST_INSERT_ID until another statement generates a value.
+		proc.ResetStatementInsertIDs()
 		if i > 0 && !stagedSQLMode {
 			beginStatementAuthorization(ses, execCtx)
 		}
@@ -6112,7 +6128,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		if err != nil {
 			return NewGeneralErrorResponse(COM_SET_OPTION, ses.GetTxnHandler().GetServerStatus(), err), nil
 		}
-		return NewGeneralOkResponse(COM_SET_OPTION, ses.GetTxnHandler().GetServerStatus()), nil
+		return NewResponse(EoFResponse, 0, 0, 0, ses.GetTxnHandler().GetServerStatus(), int(COM_SET_OPTION), nil), nil
 
 	default:
 		markRowCountFailed(ses, ses.GetProc())
@@ -6255,6 +6271,7 @@ func convertEngineTypeToMysqlType(ctx context.Context, engineType types.T, col *
 		col.SetColumnType(defines.MYSQL_TYPE_TIMESTAMP)
 	case types.T_year:
 		col.SetColumnType(defines.MYSQL_TYPE_YEAR)
+		col.SetFlag(col.Flag() | uint16(defines.UNSIGNED_FLAG|defines.ZEROFILL_FLAG))
 	case types.T_decimal64:
 		col.SetColumnType(defines.MYSQL_TYPE_DECIMAL)
 	case types.T_decimal128:
@@ -6725,21 +6742,17 @@ func handleSetOption(ses *Session, execCtx *ExecCtx, data []byte) (err error) {
 	if len(data) < 2 {
 		return moerr.NewInternalError(execCtx.reqCtx, "invalid cmd_set_option data length")
 	}
-	cap := ses.GetResponser().MysqlRrWr().GetU32(CAPABILITY)
+	protocol := ses.GetResponser().MysqlRrWr()
+	capability := protocol.GetU32(CAPABILITY)
 	switch binary.LittleEndian.Uint16(data[:2]) {
 	case 0:
-		// MO do not support CLIENT_MULTI_STATEMENTS in prepare, so do nothing here(Like MySQL)
-		// cap |= CLIENT_MULTI_STATEMENTS
-		// GetSession().GetMysqlProtocol().SetCapability(cap)
-
+		capability |= CLIENT_MULTI_STATEMENTS
 	case 1:
-		cap &^= CLIENT_MULTI_STATEMENTS
-		ses.GetResponser().MysqlRrWr().SetU32(CAPABILITY, cap)
-
+		capability &^= CLIENT_MULTI_STATEMENTS
 	default:
 		return moerr.NewInternalError(execCtx.reqCtx, "invalid cmd_set_option data")
 	}
-
+	protocol.SetU32(CAPABILITY, capability)
 	return nil
 }
 
