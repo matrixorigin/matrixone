@@ -348,7 +348,7 @@ func (p *localDomainProbeState) recordRejections(rejected int64) {
 // prepareReaderMembership lets the reader test the join keys before it copies
 // the other columns. A scan without filters has no reader request of its own;
 // it gets one here for as long as a domain is live, and retireReaderMembership
-// removes it.
+// removes it. A scan that reads nothing but tested keys keeps the plain read.
 func (tableScan *TableScan) prepareReaderMembership(proc *process.Process) {
 	request := tableScan.ctr.readerFilter
 	if len(tableScan.ctr.domainProbes) == 0 || tableScan.ctr.padCharToFullLength {
@@ -384,6 +384,11 @@ func (tableScan *TableScan) prepareReaderMembership(proc *process.Process) {
 		}
 	}
 	if len(membershipColumns) == 0 || (!unfiltered && len(predicateColumns) == 0) {
+		return
+	}
+	if unfiltered && !slices.Contains(needed, false) {
+		// Every column is a tested key, so there is no copy to save, and
+		// gathering the kept keys costs more than copying the whole column.
 		return
 	}
 	if unfiltered {

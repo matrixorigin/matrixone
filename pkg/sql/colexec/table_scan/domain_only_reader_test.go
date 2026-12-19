@@ -234,7 +234,7 @@ func TestDomainOnlyReaderMatchesPlainRead(t *testing.T) {
 		{name: "selective", blocks: 3, columns: 3, keys: 1000, members: 40, nulls: true, inReader: 3},
 		{name: "no row survives a block", blocks: 3, columns: 3, keys: 3 * rows, members: 100, inReader: 3},
 		{name: "short blocks", blocks: 3, columns: 3, keys: 40, members: 4, rows: 100, inReader: 3},
-		{name: "key column only", blocks: 2, columns: 1, keys: 1000, members: 40, inReader: 2},
+		{name: "key column only takes the plain read", blocks: 2, columns: 1, keys: 1000, members: 40, plain: true},
 		{name: "deleted rows take the ordinary read", blocks: 2, columns: 3, keys: 1000, members: 40, nulls: true, deleted: []uint64{0, 7, 1001, 8191}},
 		{name: "a domain that keeps most rows retires", blocks: 3, columns: 3, keys: 1000, members: 990, inReader: 1, plain: true, retired: true},
 		{name: "a domain that keeps half the rows stays after the read", blocks: 3, columns: 3, keys: 1000, members: 500, nulls: true, inReader: 1, plain: true},
@@ -495,6 +495,7 @@ func BenchmarkDomainOnlyScan(b *testing.B) {
 		{name: "retired", rows: 8192, columns: 2, members: 990},
 		{name: "varchar/keep=4%", rows: 8192, columns: 3, members: 43},
 		{name: "key-only/keep=4%", rows: 8192, columns: 1, members: 43},
+		{name: "key-only/keep=13%", rows: 8192, columns: 1, members: 130},
 		{name: "tiny", rows: 8, columns: 2, members: 1},
 		{name: "deleted/keep=4%", rows: 8192, columns: 2, members: 43, deleted: []uint64{3}},
 	} {
