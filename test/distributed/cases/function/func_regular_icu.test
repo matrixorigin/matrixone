@@ -31,3 +31,169 @@ EXECUTE regexp_icu_pattern_rebind USING @regexp_icu_subject, @regexp_icu_pattern
 SET @regexp_icu_pattern = 'a+';
 EXECUTE regexp_icu_pattern_rebind USING @regexp_icu_subject, @regexp_icu_pattern;
 DEALLOCATE PREPARE regexp_icu_pattern_rebind;
+
+# issue-33214: POSIX alpha is Unicode Alphabetic and digit is Unicode Nd.
+SELECT REGEXP_LIKE('é', '[[:alpha:]]') AS unicode_alpha,
+       REGEXP_LIKE('١', '[[:digit:]]') AS unicode_digit,
+       REGEXP_LIKE('e', '[[:alpha:]]') AS ascii_alpha,
+       REGEXP_LIKE('1', '[[:digit:]]') AS ascii_digit;
+SELECT REGEXP_LIKE('é', '\\p{L}') AS explicit_letter,
+       REGEXP_LIKE('١', '\\p{Nd}') AS explicit_decimal,
+       REGEXP_LIKE('²', '[[:digit:]]') AS non_decimal_digit,
+       REGEXP_LIKE('²', '\\p{N}') AS explicit_number;
+SELECT REGEXP_LIKE('1', '[[:alpha:]]') AS alpha_rejects_digit,
+       REGEXP_LIKE('é', '[[:digit:]]') AS digit_rejects_alpha,
+       REGEXP_LIKE('١', '[[:alpha:]]') AS alpha_rejects_unicode_digit,
+       REGEXP_LIKE('é', '[[:alpha:]]', 'i') AS alpha_case_flag;
+SELECT REGEXP_LIKE('é١', '^[[:alpha:]][[:digit:]]$') AS mixed_unicode,
+       REGEXP_LIKE('١1', '^[^[:alpha:]]+$') AS outer_negated_alpha,
+       REGEXP_LIKE('ée', '^[[:^digit:]]+$') AS inner_negated_digit,
+       REGEXP_LIKE('_é', '^[_[:alpha:]]+$') AS class_with_literal;
+SELECT REGEXP_LIKE('[[:alpha:]]', '^\\Q[[:alpha:]]\\E$') AS quoted_literal,
+       REGEXP_LIKE('é', '^\\Q[[:alpha:]]\\E$') AS literal_not_class;
+
+# A non-target POSIX token must not hide a later alpha/digit token.
+SELECT REGEXP_LIKE('é', '^[[:space:][:alpha:]]$') AS space_then_alpha,
+       REGEXP_LIKE('é', '^[[:alpha:][:space:]]$') AS alpha_then_space,
+       REGEXP_LIKE('١', '^[[:punct:][:digit:]]$') AS punct_then_digit,
+       REGEXP_LIKE('١', '^[[:digit:][:punct:]]$') AS digit_then_punct;
+SELECT REGEXP_LIKE('é', '^[^[:space:][:alpha:]]$') AS negated_space_alpha,
+       REGEXP_LIKE('é', '^[^[:alpha:][:space:]]$') AS negated_alpha_space,
+       REGEXP_LIKE('١', '^[^[:punct:][:digit:]]$') AS negated_punct_digit,
+       REGEXP_LIKE('١', '^[^[:digit:][:punct:]]$') AS negated_digit_punct,
+       REGEXP_LIKE('é', '^[][:space:][:alpha:]]$') AS leading_bracket_alpha,
+       REGEXP_LIKE(']', '^[][:space:][:alpha:]]$') AS leading_bracket_literal;
+SELECT REGEXP_LIKE('[[:space:][:alpha:]]', '^\\[\\[:space:]\\[:alpha:\\]\\]$') AS escaped_mixed_literal,
+       REGEXP_LIKE('é', '^\\[\\[:space:]\\[:alpha:\\]\\]$') AS escaped_mixed_not_class;
+
+# A literal ] after the optional single negation remains a class member.
+SELECT REGEXP_LIKE('é', '^[^][:alpha:]]$') AS negated_bracket_alpha_letter,
+       REGEXP_LIKE(']', '^[^][:alpha:]]$') AS negated_bracket_alpha_bracket,
+       REGEXP_LIKE('1', '^[^][:alpha:]]$') AS negated_bracket_alpha_digit,
+       REGEXP_LIKE('١', '^[^][:digit:]]$') AS negated_bracket_digit_unicode,
+       REGEXP_LIKE('x', '^[^][:digit:]]$') AS negated_bracket_digit_letter;
+SELECT REGEXP_LIKE('1', '^[^\\][:alpha:]]$') AS escaped_bracket_alpha_digit,
+       REGEXP_LIKE(']', '^[^\\][:alpha:]]$') AS escaped_bracket_alpha_bracket,
+       REGEXP_LIKE('é', '^[^\\][:alpha:]]$') AS escaped_bracket_alpha_letter,
+       REGEXP_LIKE('1', '^[^^]$') AS second_caret_literal,
+       REGEXP_LIKE('^', '^[^^]$') AS second_caret_rejected;
+SELECT REGEXP_LIKE(X'31', _binary '^[^][:alpha:]]$') AS binary_negated_bracket_digit,
+       REGEXP_LIKE(X'5D', _binary '^[^][:alpha:]]$') AS binary_negated_bracket_bracket,
+       REGEXP_LIKE(X'65', _binary '^[^][:alpha:]]$') AS binary_negated_bracket_alpha;
+
+# Unicode Alphabetic includes Nl and Other_Alphabetic, but not every mark.
+SELECT id,
+       REGEXP_LIKE(v, '^[[:alpha:]]$') AS alpha,
+       REGEXP_LIKE(v, '^[[:digit:]]$') AS digit,
+       REGEXP_LIKE(v, '^[^[:alpha:]]$') AS outer_negated_alpha,
+       REGEXP_LIKE(v, '^[[:^alpha:]]$') AS inner_negated_alpha,
+       REGEXP_LIKE(v, '^[x[:^alpha:]]$') AS mixed_inner_negated,
+       REGEXP_LIKE(v, '^[^x[:^alpha:]]$') AS outer_negated_mixed
+FROM (
+    SELECT 1 AS id, 'é' AS v UNION ALL
+    SELECT 2, CONVERT(UNHEX('E285A0') USING utf8mb4) UNION ALL
+    SELECT 3, CONVERT(UNHEX('CD85') USING utf8mb4) UNION ALL
+    SELECT 4, CONVERT(UNHEX('D6B0') USING utf8mb4) UNION ALL
+    SELECT 5, CONVERT(UNHEX('CC80') USING utf8mb4) UNION ALL
+    SELECT 6, '١'
+) AS unicode_inputs
+ORDER BY id;
+SELECT REGEXP_LIKE(CONVERT(UNHEX('E285A0') USING utf8mb4), '\\p{Nl}') AS nl_property,
+       REGEXP_LIKE(CONVERT(UNHEX('CD85') USING utf8mb4), '\\p{Other_Alphabetic}(?=)') AS other_alpha_property,
+       REGEXP_LIKE(CONVERT(UNHEX('CC80') USING utf8mb4), '\\p{M}') AS mark_property,
+       REGEXP_LIKE(CONVERT(UNHEX('E285A0') USING utf8mb4), '\\p{L}') AS nl_not_l,
+       REGEXP_LIKE(CONVERT(UNHEX('CD85') USING utf8mb4), '\\p{L}') AS other_alpha_folded_l,
+       REGEXP_LIKE(CONVERT(UNHEX('CD85') USING utf8mb4), '\\p{L}', 'c') AS other_alpha_case_sensitive_l;
+SELECT REGEXP_LIKE('x', '^[x[:^alpha:]]$') AS mixed_literal_inner,
+       REGEXP_LIKE('x', '^[^x[:^alpha:]]$') AS mixed_literal_outer;
+
+# Removing an inner negated-alpha token must not expose literal caret/range syntax.
+SELECT REGEXP_LIKE('x', '^[[:^alpha:]^x]$') AS caret_literal_x,
+       REGEXP_LIKE('^', '^[[:^alpha:]^x]$') AS caret_literal_caret,
+       REGEXP_LIKE('1', '^[[:^alpha:]^x]$') AS caret_literal_digit,
+       REGEXP_LIKE('y', '^[[:^alpha:]^x]$') AS caret_literal_rejects_y,
+       REGEXP_LIKE('é', '^[[:^alpha:]^x]$') AS caret_literal_rejects_other_alpha;
+SELECT REGEXP_LIKE('x', '^[^[:^alpha:]^x]$') AS outer_caret_rejects_x,
+       REGEXP_LIKE('^', '^[^[:^alpha:]^x]$') AS outer_caret_rejects_caret,
+       REGEXP_LIKE('1', '^[^[:^alpha:]^x]$') AS outer_caret_rejects_digit,
+       REGEXP_LIKE('y', '^[^[:^alpha:]^x]$') AS outer_caret_accepts_y,
+       REGEXP_LIKE('é', '^[^[:^alpha:]^x]$') AS outer_caret_accepts_other_alpha;
+SELECT REGEXP_LIKE('x^1', '^(?:[[:^alpha:]^x])+$') AS repeated_caret_literals,
+       REGEXP_LIKE('xy', '^(?:[[:^alpha:]^x])+$') AS repeated_caret_rejects_y,
+       REGEXP_LIKE('y', '^[[:^alpha:]a-z]$') AS existing_range_y,
+       REGEXP_LIKE('é', '^[[:^alpha:]a-z]$') AS existing_range_rejects_other_alpha;
+
+# Redundant Alphabetic properties preserve live negated-class CRLF suppression.
+SELECT REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), CONVERT(CHAR(10) USING utf8mb4), 'xb'),
+                   '^(?:[^[:alpha:]\\p{Nl}]|\\nx)', 'm') AS nl_multiline,
+       REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), CONVERT(CHAR(10) USING utf8mb4), 'xb'),
+                   '^(?:[^[:alpha:]\\p{Other_Alphabetic}]|\\nx)', 'm') AS other_alpha_multiline;
+
+SELECT REGEXP_INSTR(CONCAT('x', CONVERT(UNHEX('E285A0') USING utf8mb4), 'y'), '[[:alpha:]]+') AS instr_letter_number,
+       REGEXP_SUBSTR(CONCAT('x', CONVERT(UNHEX('E285A0') USING utf8mb4), 'y'), '[[:alpha:]]+') AS substr_letter_number,
+       REGEXP_REPLACE(CONCAT('x', CONVERT(UNHEX('E285A0') USING utf8mb4), 'y'), '[[:alpha:]]+', 'X') AS replace_letter_number,
+       CONVERT(UNHEX('E285A0') USING utf8mb4) REGEXP '[[:alpha:]]' AS operator_letter_number;
+
+SELECT REGEXP_LIKE(X'C3A9', _binary '^[[:space:][:alpha:]]$') AS binary_mixed_alpha_high,
+       REGEXP_LIKE(X'D9A1', _binary '^[[:punct:][:digit:]]$') AS binary_mixed_digit_high,
+       REGEXP_LIKE(X'20', _binary '^[[:space:][:alpha:]]$') AS binary_mixed_space,
+       REGEXP_LIKE(X'21', _binary '^[[:punct:][:digit:]]$') AS binary_mixed_punct;
+
+SELECT REGEXP_INSTR('é١x', '[[:digit:]]+') AS instr_start,
+       REGEXP_INSTR('é١x', '[[:digit:]]+', 1, 1, 1) AS instr_end,
+       REGEXP_SUBSTR('12é١', '[[:alpha:]]+') AS substr_alpha,
+       REGEXP_REPLACE('é1١', '[[:alpha:]]|[[:digit:]]', 'X') AS replace_all;
+SELECT 'é' REGEXP '[[:alpha:]]' AS operator_alpha,
+       '١' REGEXP '[[:digit:]]' AS operator_digit,
+       'é' NOT REGEXP '[[:digit:]]' AS operator_negative;
+
+SELECT REGEXP_LIKE(X'C3A9', _binary '[[:alpha:]]') AS binary_alpha_high_bytes,
+       REGEXP_LIKE(X'D9A1', _binary '[[:digit:]]') AS binary_digit_high_bytes,
+       REGEXP_LIKE(X'65', _binary '[[:alpha:]]') AS binary_alpha_ascii,
+       REGEXP_LIKE(X'31', _binary '[[:digit:]]') AS binary_digit_ascii;
+SELECT REGEXP_LIKE(NULL, '[[:alpha:]]') AS null_subject,
+       REGEXP_LIKE('é', NULL) AS null_pattern;
+
+PREPARE regexp_posix_pattern_rebind FROM 'SELECT REGEXP_LIKE(?, ?) AS matched';
+SET @regexp_posix_subject = 'é';
+SET @regexp_posix_pattern = '[[:alpha:]]';
+EXECUTE regexp_posix_pattern_rebind USING @regexp_posix_subject, @regexp_posix_pattern;
+SET @regexp_posix_subject = '١';
+SET @regexp_posix_pattern = '[[:digit:]]';
+EXECUTE regexp_posix_pattern_rebind USING @regexp_posix_subject, @regexp_posix_pattern;
+SET @regexp_posix_subject = 'é';
+EXECUTE regexp_posix_pattern_rebind USING @regexp_posix_subject, @regexp_posix_pattern;
+SET @regexp_posix_subject = CONVERT(UNHEX('E285A0') USING utf8mb4);
+SET @regexp_posix_pattern = '[[:alpha:]]';
+EXECUTE regexp_posix_pattern_rebind USING @regexp_posix_subject, @regexp_posix_pattern;
+SET @regexp_posix_subject = CONVERT(UNHEX('CD85') USING utf8mb4);
+EXECUTE regexp_posix_pattern_rebind USING @regexp_posix_subject, @regexp_posix_pattern;
+DEALLOCATE PREPARE regexp_posix_pattern_rebind;
+
+DROP TABLE IF EXISTS t_regexp_posix_unicode_alpha;
+CREATE TABLE t_regexp_posix_unicode_alpha (
+    v VARCHAR(32),
+    CONSTRAINT regexp_posix_unicode_alpha_check CHECK (REGEXP_LIKE(v, '^[[:alpha:]]+$'))
+);
+INSERT INTO t_regexp_posix_unicode_alpha VALUES ('é');
+INSERT INTO t_regexp_posix_unicode_alpha VALUES (CONVERT(UNHEX('E285A0') USING utf8mb4));
+INSERT INTO t_regexp_posix_unicode_alpha VALUES (CONVERT(UNHEX('CD85') USING utf8mb4));
+-- @regex("regexp_posix_unicode_alpha_check", true)
+INSERT INTO t_regexp_posix_unicode_alpha VALUES ('1');
+DROP TABLE t_regexp_posix_unicode_alpha;
+
+DROP TABLE IF EXISTS t_regexp_posix_unicode_digit;
+CREATE TABLE t_regexp_posix_unicode_digit (
+    v VARCHAR(32),
+    CONSTRAINT regexp_posix_unicode_digit_check CHECK (REGEXP_LIKE(v, '^[[:digit:]]+$'))
+);
+INSERT INTO t_regexp_posix_unicode_digit VALUES ('١');
+-- @regex("regexp_posix_unicode_digit_check", true)
+INSERT INTO t_regexp_posix_unicode_digit VALUES ('é');
+DROP TABLE t_regexp_posix_unicode_digit;
+
+-- @regex("regexp", true)
+SELECT REGEXP_LIKE('é', '[[:alpha:]');
+
+-- @regex("regexp", true)
+SELECT REGEXP_LIKE('1', '^[a-[:^alpha:]z]$');

@@ -2191,7 +2191,7 @@ func (rs *regexpSet) requiresRegexp2(pat, matchType string, binary bool) bool {
 	if _, ok := rs.icu[key]; ok {
 		return true
 	}
-	return requiresRegexp2Pattern(pat)
+	return requiresRegexp2PatternForDomain(pat, binary)
 }
 
 func (rs *regexpSet) getRegularMatcher(pat string) (*regexp.Regexp, error) {
@@ -2401,7 +2401,7 @@ func regexpCompileError(functionName, pat string, err error) error {
 func (rs *regexpSet) validateCompiledRegexpWithMode(
 	pat string, binary bool, functionName string,
 ) error {
-	if requiresRegexp2Pattern(pat) {
+	if requiresRegexp2PatternForDomain(pat, binary) {
 		if err := validateRegexpPattern(pat); err != nil {
 			return err
 		}

@@ -143,9 +143,16 @@ func (m *regexp2Matcher) SubexpIndex(name string) int {
 // from Go regexp. It is syntax-aware enough not to route escaped text or
 // character-class contents through the slower engine.
 func requiresRegexp2Pattern(pattern string) bool {
+	return requiresRegexp2PatternForDomain(pattern, false)
+}
+
+// requiresRegexp2PatternForDomain also keeps binary POSIX classes on their
+// existing byte-oriented path; Unicode POSIX classes apply only to text.
+func requiresRegexp2PatternForDomain(pattern string, binary bool) bool {
 	quoted := false
 	class := false
 	classFirst := false
+	classNegation := false
 	freeSpacing := false
 	freeSpacingStack := make([]bool, 0, 8)
 	for i := 0; i < len(pattern); {
@@ -163,10 +170,24 @@ func requiresRegexp2Pattern(pattern string) bool {
 			continue
 		}
 		if class {
-			if classFirst && pattern[i] == '^' {
-				classFirst = false
+			if classFirst && !classNegation && pattern[i] == '^' {
+				// Keep the first-member state so a following ] is literal.
+				// Only this one caret is negation; a second caret is a member.
+				classNegation = true
 				i++
 				continue
+			}
+			if pattern[i] == '[' {
+				if !binary {
+					if _, _, ok := regexp2UnicodePosixToken(pattern, i); ok {
+						return true
+					}
+				}
+				if tokenEnd, ok := regexp2ClassTokenEnd(pattern, i); ok {
+					classFirst = false
+					i = tokenEnd
+					continue
+				}
 			}
 			if pattern[i] == '\\' && i+1 < len(pattern) {
 				if pattern[i+1] == 'U' || pattern[i+1] == 'c' {
@@ -247,6 +268,7 @@ func requiresRegexp2Pattern(pattern string) bool {
 		case '[':
 			class = true
 			classFirst = true
+			classNegation = false
 			i++
 			continue
 		case '(':
@@ -1000,8 +1022,8 @@ func translateRegexp2PatternWithGrapheme(
 
 		if pattern[i] == '[' {
 			start := out.Len()
-			end := regexpCharClassEnd(pattern, i)
-			classPattern, err := translateRegexp2CharClass(pattern, i, end, binary)
+			end, closed := regexpCharClassEndWithStatus(pattern, i)
+			classPattern, err := translateRegexp2CharClass(pattern, i, end, binary, closed)
 			if err != nil {
 				return "", err
 			}
@@ -1077,29 +1099,153 @@ func translateRegexp2PatternWithGrapheme(
 	return out.String(), nil
 }
 
-func translateRegexp2CharClass(pattern string, start, end int, binary bool) (string, error) {
-	var out strings.Builder
-	out.Grow(end - start)
-	for i := start; i < end; {
-		if pattern[i] != '\\' || i+1 >= end {
-			out.WriteByte(pattern[i])
+type regexp2UnicodePosixKind uint8
+
+const (
+	regexp2UnicodePosixNone regexp2UnicodePosixKind = iota
+	regexp2UnicodePosixAlpha
+	regexp2UnicodePosixDigit
+	regexp2UnicodePosixNotAlpha
+	regexp2UnicodePosixNotDigit
+)
+
+// Unicode Alphabetic is general category L plus Nl and Other_Alphabetic.
+const regexp2AlphabeticProperty = `\p{L}\p{Nl}\p{Other_Alphabetic}`
+
+// regexp2UnicodePosixToken recognizes only the target POSIX tokens. Other
+// names retain their existing engine behavior.
+func regexp2UnicodePosixToken(pattern string, start int) (regexp2UnicodePosixKind, int, bool) {
+	if start < 0 || start+2 >= len(pattern) || pattern[start] != '[' || pattern[start+1] != ':' {
+		return regexp2UnicodePosixNone, start, false
+	}
+	remaining := pattern[start:]
+	switch {
+	case strings.HasPrefix(remaining, `[:alpha:]`):
+		return regexp2UnicodePosixAlpha, start + len(`[:alpha:]`), true
+	case strings.HasPrefix(remaining, `[:digit:]`):
+		return regexp2UnicodePosixDigit, start + len(`[:digit:]`), true
+	case strings.HasPrefix(remaining, `[:^alpha:]`):
+		return regexp2UnicodePosixNotAlpha, start + len(`[:^alpha:]`), true
+	case strings.HasPrefix(remaining, `[:^digit:]`):
+		return regexp2UnicodePosixNotDigit, start + len(`[:^digit:]`), true
+	}
+	return regexp2UnicodePosixNone, start, false
+}
+
+// regexp2ClassTokenEnd skips one complete POSIX, collating, or equivalence
+// token. A missing terminator consumes the rest of the malformed pattern, so
+// repeated openers cannot cause quadratic rescanning.
+func regexp2ClassTokenEnd(pattern string, start int) (int, bool) {
+	if start < 0 || start+3 >= len(pattern) || pattern[start] != '[' {
+		return start, false
+	}
+	marker := pattern[start+1]
+	if marker != ':' && marker != '.' && marker != '=' {
+		return start, false
+	}
+	terminator := string([]byte{marker, ']'})
+	if close := strings.Index(pattern[start+2:], terminator); close >= 0 {
+		return start + close + 4, true
+	}
+	return len(pattern), true
+}
+
+func translateRegexp2CharClass(pattern string, start, end int, binary, closed bool) (string, error) {
+	bodyStart := start + 1
+	outerNegated := false
+	if bodyStart < end && pattern[bodyStart] == '^' {
+		outerNegated = true
+		bodyStart++
+	}
+	bodyEnd := end
+	if closed {
+		bodyEnd--
+	}
+
+	var body strings.Builder
+	body.Grow(end - start + 64)
+	hasNegatedAlphabetic := false
+	for i := bodyStart; i < bodyEnd; {
+		if !binary && pattern[i] == '[' {
+			if kind, tokenEnd, ok := regexp2UnicodePosixToken(pattern, i); ok && tokenEnd <= bodyEnd {
+				switch kind {
+				case regexp2UnicodePosixAlpha:
+					body.WriteString(regexp2AlphabeticProperty)
+				case regexp2UnicodePosixDigit:
+					body.WriteString(`\p{Nd}`)
+				case regexp2UnicodePosixNotDigit:
+					body.WriteString(`\P{Nd}`)
+				case regexp2UnicodePosixNotAlpha:
+					if closed {
+						hasNegatedAlphabetic = true
+						// Nd is already in complement(Alphabetic) and disjoint
+						// from Alphabetic. Keep it as a neutral class member
+						// instead of deleting the token and changing the syntax
+						// of neighboring ^, -, or range literals.
+						body.WriteString(`\p{Nd}`)
+					} else {
+						body.WriteString(pattern[i:tokenEnd])
+					}
+				}
+				i = tokenEnd
+				continue
+			}
+			if tokenEnd, ok := regexp2ClassTokenEnd(pattern, i); ok && tokenEnd <= bodyEnd {
+				body.WriteString(pattern[i:tokenEnd])
+				i = tokenEnd
+				continue
+			}
+		}
+		if pattern[i] != '\\' || i+1 >= bodyEnd {
+			body.WriteByte(pattern[i])
 			i++
 			continue
 		}
 		length := regexpEscapeTokenLen(pattern, i)
-		if i+length > end {
-			length = end - i
+		if i+length > bodyEnd {
+			length = bodyEnd - i
 		}
 		if !binary && pattern[i+1] == 'U' && length == 10 {
-			out.WriteString("\\x{")
-			out.WriteString(pattern[i+2 : i+10])
-			out.WriteByte('}')
+			body.WriteString("\\x{")
+			body.WriteString(pattern[i+2 : i+10])
+			body.WriteByte('}')
 		} else {
-			out.WriteString(pattern[i : i+length])
+			body.WriteString(pattern[i : i+length])
 		}
 		i += length
 	}
-	return out.String(), nil
+
+	if !hasNegatedAlphabetic {
+		var out strings.Builder
+		out.Grow(body.Len() + 3)
+		out.WriteByte('[')
+		if outerNegated {
+			out.WriteByte('^')
+		}
+		out.WriteString(body.String())
+		if closed {
+			out.WriteByte(']')
+		}
+		return out.String(), nil
+	}
+
+	// Let A be Alphabetic and O the other members. The Nd placeholder leaves
+	// both forms unchanged: U-(A-O) = ~A union O, and an outer negation is
+	// A-O. This preserves the original member positions and avoids an
+	// overlapping alternation under repetition. Never union complements of
+	// L, Nl, and Other_Alphabetic.
+	complement := `[\s\S-[\p{L}\p{Nl}\p{Other_Alphabetic}]]`
+	onlyNeutralMember := body.Len() == 0 || body.String() == `\p{Nd}`
+	if outerNegated {
+		if onlyNeutralMember {
+			return `[` + regexp2AlphabeticProperty + `]`, nil
+		}
+		return `[` + regexp2AlphabeticProperty + `-[` + body.String() + `]]`, nil
+	}
+	if onlyNeutralMember {
+		return complement, nil
+	}
+	return `[\s\S-[` + regexp2AlphabeticProperty + `-[` + body.String() + `]]]`, nil
 }
 
 func regexpNamedBackreferenceEnd(pattern string, start int) (int, bool) {
@@ -1123,6 +1269,11 @@ func regexpNamedBackreferenceEnd(pattern string, start int) (int, bool) {
 }
 
 func regexpCharClassEnd(pattern string, start int) int {
+	end, _ := regexpCharClassEndWithStatus(pattern, start)
+	return end
+}
+
+func regexpCharClassEndWithStatus(pattern string, start int) (int, bool) {
 	i := start + 1
 	if i < len(pattern) && pattern[i] == '^' {
 		i++
@@ -1134,25 +1285,18 @@ func regexpCharClassEnd(pattern string, start int) int {
 			first = false
 			continue
 		}
-		// POSIX classes contain a closing ] in [[:alpha:]].
-		if pattern[i] == '[' && i+1 < len(pattern) &&
-			(pattern[i+1] == ':' || pattern[i+1] == '.' || pattern[i+1] == '=') {
-			terminator := string([]byte{pattern[i+1], ']'})
-			if close := strings.Index(pattern[i+2:], terminator); close >= 0 {
-				i += close + 4
-			} else {
-				return len(pattern)
-			}
+		if tokenEnd, ok := regexp2ClassTokenEnd(pattern, i); ok {
+			i = tokenEnd
 			first = false
 			continue
 		}
 		if pattern[i] == ']' && !first {
-			return i + 1
+			return i + 1, true
 		}
 		first = false
 		i++
 	}
-	return len(pattern)
+	return len(pattern), false
 }
 
 func regexpQuantifierEnd(pattern string, start int) (int, bool) {
@@ -1461,7 +1605,9 @@ func (rs *regexpSet) buildRegexp2MatcherWithMatchType(
 	defer release()
 	// The cheap size verdicts and the engine's own parse gate ran above, so
 	// classification (which never fails) executes only for admitted
-	// patterns and inside the reserved compilation budget.
+	// patterns and inside the reserved compilation budget. Keep classifying
+	// the original rule: POSIX translation changes membership, not the
+	// multiline start policy.
 	lineMask := lineMode != regexp2.UnixLines &&
 		regexpclass.Classify(rule, classDialect).SuppressCRLFInterior()
 	userGroupToEngine, groupName, err := regexp2CaptureMapping(pat, tree)
