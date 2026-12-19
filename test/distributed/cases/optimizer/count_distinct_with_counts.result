@@ -1,0 +1,168 @@
+drop database if exists count_distinct_with_counts;
+create database count_distinct_with_counts;
+use count_distinct_with_counts;
+create table t(id int primary key, g int, x bigint, y int, s char(8), v varchar(8), d decimal(10,2));
+insert into t select result, result%3, case when result%10=0 then null else result%100 end, case when result%7=0 then null else 1 end,
+case result%4 when 0 then 'a' when 1 then 'a ' when 2 then 'b' else null end,
+case result%4 when 0 then 'a' when 1 then 'a ' when 2 then 'A' else null end, result%5 + 0.25 from generate_series(1,20000) r;
+explain select count(*), count(distinct x) from t;
+-- @regex("DISTINCT", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: sum(count(*)), count(#[0,0])  𝄀
+        ->  Aggregate  𝄀
+              Group Key: t.x  𝄀
+              Aggregate Functions: starcount(1)  𝄀
+              ->  Table Scan on count_distinct_with_counts.t
+select count(*), count(distinct x) from t;
+➤ count(*)[-5,64,0]  ¦  count(distinct x)[-5,64,0]  𝄀
+20000  ¦  90
+select count(distinct x), count(*), count(y), count(x) from t;
+➤ count(distinct x)[-5,64,0]  ¦  count(*)[-5,64,0]  ¦  count(y)[-5,64,0]  ¦  count(x)[-5,64,0]  𝄀
+90  ¦  20000  ¦  17143  ¦  18000
+select count(*), sum(distinct x), count(y) from t;
+➤ count(*)[-5,64,0]  ¦  sum(distinct x)[3,38,0]  ¦  count(y)[-5,64,0]  𝄀
+20000  ¦  4500  ¦  17143
+select count(*), avg(distinct d) from t;
+➤ count(*)[-5,64,0]  ¦  avg(distinct d)[3,14,6]  𝄀
+20000  ¦  2.250000
+select g, count(*), count(distinct x), count(y) from t group by g order by g;
+➤ g[4,32,0]  ¦  count(*)[-5,64,0]  ¦  count(distinct x)[-5,64,0]  ¦  count(y)[-5,64,0]  𝄀
+0  ¦  6666  ¦  90  ¦  5714  𝄀
+1  ¦  6667  ¦  90  ¦  5714  𝄀
+2  ¦  6667  ¦  90  ¦  5715
+select g, count(*) + 1 as n from t group by g having count(*) > 6666 and count(distinct x) > 5 order by count(*) desc, g;
+➤ g[4,32,0]  ¦  n[-5,21,0]  𝄀
+1  ¦  6668  𝄀
+2  ¦  6668
+select n, count(*) from (select g, count(*) as n, count(distinct x) as m from t group by g) q group by n order by n;
+➤ n[-5,64,0]  ¦  count(*)[-5,64,0]  𝄀
+6666  ¦  1  𝄀
+6667  ¦  2
+select count(*), count(distinct s) from t;
+➤ count(*)[-5,64,0]  ¦  count(distinct s)[-5,64,0]  𝄀
+20000  ¦  2
+select count(*), count(distinct v) from t;
+➤ count(*)[-5,64,0]  ¦  count(distinct v)[-5,64,0]  𝄀
+20000  ¦  3
+select g, count(*), count(distinct s) from t group by g order by g;
+➤ g[4,32,0]  ¦  count(*)[-5,64,0]  ¦  count(distinct s)[-5,64,0]  𝄀
+0  ¦  6666  ¦  2  𝄀
+1  ¦  6667  ¦  2  𝄀
+2  ¦  6667  ¦  2
+select g, count(*), count(distinct x) from t group by g with rollup order by g;
+➤ g[4,32,0]  ¦  count(*)[-5,64,0]  ¦  count(distinct x)[-5,64,0]  𝄀
+null  ¦  20000  ¦  90  𝄀
+0  ¦  6666  ¦  90  𝄀
+1  ¦  6667  ¦  90  𝄀
+2  ¦  6667  ¦  90
+select g, y, count(*), count(distinct x) from t group by cube(g, y) order by g, y, count(*);
+➤ g[4,32,0]  ¦  y[4,32,0]  ¦  count(*)[-5,64,0]  ¦  count(distinct x)[-5,64,0]  𝄀
+null  ¦  null  ¦  2857  ¦  90  𝄀
+null  ¦  null  ¦  20000  ¦  90  𝄀
+null  ¦  1  ¦  17143  ¦  90  𝄀
+0  ¦  null  ¦  952  ¦  90  𝄀
+0  ¦  null  ¦  6666  ¦  90  𝄀
+0  ¦  1  ¦  5714  ¦  90  𝄀
+1  ¦  null  ¦  953  ¦  90  𝄀
+1  ¦  null  ¦  6667  ¦  90  𝄀
+1  ¦  1  ¦  5714  ¦  90  𝄀
+2  ¦  null  ¦  952  ¦  90  𝄀
+2  ¦  null  ¦  6667  ¦  90  𝄀
+2  ¦  1  ¦  5715  ¦  90
+select count(*), count(distinct x), count(y) from t where id < 0;
+➤ count(*)[-5,64,0]  ¦  count(distinct x)[-5,64,0]  ¦  count(y)[-5,64,0]  𝄀
+0  ¦  0  ¦  0
+select g, count(*), count(distinct x) from t where id < 0 group by g;
+➤ g[4,32,0]  ¦  count(*)[-5,64,0]  ¦  count(distinct x)[-5,64,0]
+select count(*), count(distinct x) from t where x is null;
+➤ count(*)[-5,64,0]  ¦  count(distinct x)[-5,64,0]  𝄀
+2000  ¦  0
+create table p(id int primary key, g int);
+insert into p values (1, 1), (2, 2), (3, 99);
+select p.id, s.n, s.m from p left join (select g, count(*) as n, count(distinct x) as m from t group by g) s on s.g = p.g order by p.id;
+➤ id[4,32,0]  ¦  n[-5,64,0]  ¦  m[-5,64,0]  𝄀
+1  ¦  6667  ¦  90  𝄀
+2  ¦  6667  ¦  90  𝄀
+3  ¦  null  ¦  null
+select p.id, s.n, s.m from p left join (select count(*) as n, count(distinct x) as m from t) s on p.id = 1 order by p.id;
+➤ id[4,32,0]  ¦  n[-5,64,0]  ¦  m[-5,64,0]  𝄀
+1  ¦  20000  ¦  90  𝄀
+2  ¦  null  ¦  null  𝄀
+3  ¦  null  ¦  null
+select p.id from p left join (select g, count(*) as n, count(distinct x) as m from t group by g) s on s.g = p.g where s.n is null;
+➤ id[4,32,0]  𝄀
+3
+select p.id, ifnull(s.n, -1) as n, s.n is null as no_match from p left join (select g, count(*) as n, count(distinct x) as m from t group by g having count(*) > 6666) s on s.g = p.g order by p.id;
+➤ id[4,32,0]  ¦  n[-5,64,0]  ¦  no_match[-6,8,0]  𝄀
+1  ¦  6667  ¦  0  𝄀
+2  ¦  6667  ¦  0  𝄀
+3  ¦  -1  ¦  1
+select p.id, (select count(*) + count(distinct x) from t where t.g = p.g) as c from p order by p.id;
+➤ id[4,32,0]  ¦  c[-5,64,0]  𝄀
+1  ¦  6757  𝄀
+2  ¦  6757  𝄀
+3  ¦  0
+select p.id, (select count(*) + count(distinct x) from t where t.g <= p.g) as c from p order by p.id;
+➤ id[4,32,0]  ¦  c[-5,64,0]  𝄀
+1  ¦  13423  𝄀
+2  ¦  20090  𝄀
+3  ¦  20090
+with s as (select g, count(*) as n, count(distinct x) as m from t group by g) select a.g, a.n, b.n, b.m from s a left join s b on a.g = b.g + 1 order by a.g;
+➤ g[4,32,0]  ¦  n[-5,64,0]  ¦  n[-5,64,0]  ¦  m[-5,64,0]  𝄀
+0  ¦  6666  ¦  null  ¦  null  𝄀
+1  ¦  6667  ¦  6666  ¦  90  𝄀
+2  ¦  6667  ¦  6667  ¦  90
+select n, count(*), count(distinct m) from (select g, y, count(*) as n, count(distinct x) as m from t group by g, y) q group by n having count(*) > 0 order by n;
+➤ n[-5,64,0]  ¦  count(*)[-5,64,0]  ¦  count(distinct m)[-5,64,0]  𝄀
+952  ¦  2  ¦  1  𝄀
+953  ¦  1  ¦  1  𝄀
+5714  ¦  2  ¦  1  𝄀
+5715  ¦  1  ¦  1
+select s.g, s.n, r.result from (select g, count(*) - 6660 as n, count(distinct x) - 85 as m from t group by g) s cross apply generate_series(s.m, s.n) r order by s.g, r.result;
+➤ g[4,32,0]  ¦  n[-5,64,0]  ¦  result[-5,64,0]  𝄀
+0  ¦  6  ¦  5  𝄀
+0  ¦  6  ¦  6  𝄀
+1  ¦  7  ¦  5  𝄀
+1  ¦  7  ¦  6  𝄀
+1  ¦  7  ¦  7  𝄀
+2  ¦  7  ¦  5  𝄀
+2  ¦  7  ¦  6  𝄀
+2  ¦  7  ¦  7
+select s.g, s.n, s.m, r.result from (select g, count(*) as n, count(distinct x) as m from t group by g) s cross apply generate_series(1, s.n) r where r.result > 6666 order by s.g, r.result;
+➤ g[4,32,0]  ¦  n[-5,64,0]  ¦  m[-5,64,0]  ¦  result[-5,64,0]  𝄀
+1  ¦  6667  ¦  90  ¦  6667  𝄀
+2  ¦  6667  ¦  90  ¦  6667
+select s.g, s.n, r.result from (select g, count(*) as n, count(distinct x) as m from t group by g) s outer apply generate_series(6667, s.n) r order by s.g, r.result;
+➤ g[4,32,0]  ¦  n[-5,64,0]  ¦  result[-5,64,0]  𝄀
+0  ¦  6666  ¦  6666  𝄀
+0  ¦  6666  ¦  6667  𝄀
+1  ¦  6667  ¦  6667  𝄀
+2  ¦  6667  ¦  6667
+select s.n, count(*) from (select count(*) as n, count(distinct x) as m from t) s cross apply generate_series(s.m, s.n) r group by s.n;
+➤ n[-5,64,0]  ¦  count(*)[-5,64,0]  𝄀
+20000  ¦  19911
+create table r as select count(*) as n, count(distinct x) as m from t;
+desc r;
+➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
+n  ¦  bigint  ¦  NO  ¦    ¦  0  ¦    ¦    𝄀
+m  ¦  bigint  ¦  NO  ¦    ¦  0  ¦    ¦  
+select * from r;
+➤ n[-5,64,0]  ¦  m[-5,64,0]  𝄀
+20000  ¦  90
+explain select count(*), count(distinct x), max(y) from t;
+-- @regex("DISTINCT", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: starcount(1), count(DISTINCT t.x), max(t.y)  𝄀
+        ->  Table Scan on count_distinct_with_counts.t  𝄀
+              Aggregate Functions: starcount(1), count(DISTINCT t.x), max(t.y)
+select count(*), count(distinct x), max(y) from t;
+➤ count(*)[-5,64,0]  ¦  count(distinct x)[-5,64,0]  ¦  max(y)[4,32,0]  𝄀
+20000  ¦  90  ¦  1
+select count(*), count(distinct x), count(distinct y) from t;
+➤ count(*)[-5,64,0]  ¦  count(distinct x)[-5,64,0]  ¦  count(distinct y)[-5,64,0]  𝄀
+20000  ¦  90  ¦  1
+drop database count_distinct_with_counts;
