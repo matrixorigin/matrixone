@@ -287,9 +287,10 @@ func evalScalarExpression(
 
 	_, isDo := execCtx.stmt.(*tree.Do)
 	tempExecCtx := ExecCtx{
-		reqCtx:  execCtx.reqCtx,
-		ses:     ses,
-		remapDb: execCtx.remapDb,
+		reqCtx:       execCtx.reqCtx,
+		ses:          ses,
+		remapDb:      execCtx.remapDb,
+		setVariables: execCtx.setVariables,
 	}
 	if preparedExpression && execCtx.prepareStmt != nil {
 		// An unqualified table in this derived SELECT belongs to the
@@ -357,7 +358,7 @@ func evalScalarExpression(
 	if len(isBin) > 0 {
 		*isBin[0] = resultVec.GetIsBin()
 	}
-	value, err := getValueFromVector(execCtx.reqCtx, resultVec, ses)
+	value, err := getValueFromVector(execCtx.reqCtx, resultVec, effectiveSetTimeZone(execCtx, ses))
 
 	if err == nil && valueType != nil {
 		kind := resultVec.GetPrepareParamKind()
@@ -437,7 +438,7 @@ func getSimpleExprValue(ctx context.Context, e tree.Expr, feSes FeSession, targe
 		return nil, err
 	}
 
-	value, err := getValueFromVector(ctx, vec, feSes)
+	value, err := getValueFromVector(ctx, vec, effectiveSetTimeZone(txnCompileCtx.execCtx, feSes))
 	free()
 	return value, err
 }
@@ -460,7 +461,14 @@ func storedProcedureVariableExists(ctx context.Context, name string) bool {
 	return false
 }
 
-func getValueFromVector(ctx context.Context, vec *vector.Vector, feSes FeSession) (interface{}, error) {
+func effectiveSetTimeZone(execCtx *ExecCtx, feSes FeSession) *time.Location {
+	if execCtx != nil && execCtx.setVariables != nil && execCtx.setVariables.timeZone != nil {
+		return execCtx.setVariables.timeZone
+	}
+	return feSes.GetTimeZone()
+}
+
+func getValueFromVector(ctx context.Context, vec *vector.Vector, tz *time.Location) (interface{}, error) {
 	if vec.IsConstNull() || vec.GetNulls().Contains(0) {
 		return nil, nil
 	}
@@ -530,7 +538,7 @@ func getValueFromVector(ctx context.Context, vec *vector.Vector, feSes FeSession
 		return val.String(), nil
 	case types.T_timestamp:
 		val := vector.MustFixedColNoTypeCheck[types.Timestamp](vec)[0]
-		return val.String2(feSes.GetTimeZone(), vec.GetType().Scale), nil
+		return val.String2(tz, vec.GetType().Scale), nil
 	case types.T_year:
 		val := vector.MustFixedColNoTypeCheck[types.MoYear](vec)[0]
 		return val.String(), nil
