@@ -7096,7 +7096,6 @@ func (builder *QueryBuilder) cteScopedOutputNames(ref *CTERef, useCtx *BindConte
 					// left-to-right. Prove each AST-derived input completely
 					// before returning any outward headings; named leaves
 					// use the declaration-scoped resolver above.
-					var starHead []string
 					for _, table := range n.From.Tables {
 						if !walkUnmergedStarSources(table, func(leaf tree.TableExpr) bool {
 							names := leafHeadings(leaf, scope)
@@ -7104,17 +7103,13 @@ func (builder *QueryBuilder) cteScopedOutputNames(ref *CTERef, useCtx *BindConte
 								return false
 							}
 							for _, name := range visibleStarColumns(names) {
-								starHead = append(starHead, name)
+								out = append(out, name)
 							}
 							return true
 						}) {
 							return nil
 						}
 					}
-					if len(starHead) == 0 {
-						return nil
-					}
-					out = append(out, starHead...)
 					continue
 				}
 				if n.Exprs[i].As != nil && n.Exprs[i].As.Compare() != "" {
@@ -7137,6 +7132,11 @@ func (builder *QueryBuilder) cteScopedOutputNames(ref *CTERef, useCtx *BindConte
 					}
 					continue
 				}
+				return nil
+			}
+			// A proved star may contribute no visible columns. Only an
+			// empty projection as a whole has no usable heading.
+			if len(out) == 0 {
 				return nil
 			}
 			return out
@@ -8090,6 +8090,16 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		// matched declaration, so x AS (WITH y ... SELECT y.* FROM y)
 		// contributes y's authored outputs - never an outer same-name
 		// physical or enclosing capture.
+		declarationFrame := func(w *tree.With, ci int) *tree.With {
+			// A nonrecursive member can read an enclosing namesake.
+			// Only WITH RECURSIVE exposes self to the resolvingCTEs guard.
+			if w.IsRecursive {
+				ci++
+			}
+			frame := *w
+			frame.CTEs = w.CTEs[:ci]
+			return &frame
+		}
 		var nestedScopeStack []*tree.With
 		resolveRelation := func(name string) bool {
 			for j := len(nestedScopeStack) - 1; j >= 0; j-- {
@@ -8101,10 +8111,14 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 					if cte == nil || cte.Name == nil || string(cte.Name.Alias) != name {
 						continue
 					}
-					stackSlot := j
-					nestedScopeStack[stackSlot] = &tree.With{CTEs: w.CTEs[:ci+1]}
+					// Cap the slice too: a WITH inside the definition must
+					// not overwrite a consumer frame when it pushes a scope.
+					savedNested := nestedScopeStack
+					nestedScopeStack = savedNested[: j+1 : j+1]
+					nestedScopeStack[j] = declarationFrame(w, ci)
 					declaredOutputs(cte)
-					nestedScopeStack[stackSlot] = w
+					savedNested[j] = w
+					nestedScopeStack = savedNested
 					return true
 				}
 			}
@@ -8123,13 +8137,12 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 					// inside the terminal - a same-name inner consumer
 					// declaration must never hide the enclosing owner's
 					// exports when this body resolves its own stars.
-					savedScopes := scopes
-					definitionScopes := make([]*tree.With, 0, len(savedScopes)-si)
-					definitionScopes = append(definitionScopes, &tree.With{CTEs: scWith.CTEs[:ci+1]})
-					definitionScopes = append(definitionScopes, savedScopes[si+1:]...)
-					scopes = definitionScopes
+					savedScopes, savedNested := scopes, nestedScopeStack
+					definitionScopes := slices.Clone(scopes[si:])
+					definitionScopes[0] = declarationFrame(scWith, ci)
+					scopes, nestedScopeStack = definitionScopes, nil
 					declaredOutputs(cte)
-					scopes = savedScopes
+					scopes, nestedScopeStack = savedScopes, savedNested
 					return true
 				}
 			}

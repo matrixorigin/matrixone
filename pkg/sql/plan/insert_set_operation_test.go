@@ -251,6 +251,40 @@ func TestParenthesizedPaginationOrderSubqueryKeepsPhysicalScan(t *testing.T) {
 	}
 }
 
+func TestPaginationCTEStarHeadings(t *testing.T) {
+	const hidden = "(select 0 as __mo_filepath) as h"
+	const tail = " cross join (select 1 as i, 10 as k union all select 2, 20) as src)" +
+		" order by k * (select max(dir) from sort_direction) limit 1"
+	const page = "(with sort_direction as (select -1 as dir) select j.*, src.i from j" + tail
+	const shadow = "(with sort_direction as (select -1 as dir), q as (select 9 as v), r as (select * from q) " +
+		"select j.*, src.i from (with q as (select 0 as __mo_filepath) select * from r) as j" + tail
+	for _, tc := range []struct {
+		name, sql string
+		want      []string
+	}{
+		{"shadow", shadow, []string{"v", "i"}},
+		{"bare", "with j as (select *, 0 as __mo_filepath from " + hidden + ") " + page, []string{"i"}},
+		{"qualified", "with j as (select h.*, 0 as __mo_filepath from " + hidden + ") " + page, []string{"i"}},
+		{"empty", "with j as (select * from " + hidden + ") " + page, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock.ctxt.tables["sort_direction"] = &planpb.TableDef{
+				Name: "sort_direction",
+				Cols: []*planpb.ColDef{{Name: "dir", Typ: planpb.Type{Id: int32(types.T_int32)}}},
+			}
+			mock.ctxt.objects["sort_direction"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "sort_direction"}
+			p, err := runOneStmt(mock, t, tc.sql)
+			if tc.want == nil {
+				require.ErrorContains(t, err, "No tables used")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, p.GetQuery().Headings)
+		})
+	}
+}
+
 func TestPageScalarValuesFreeNames(t *testing.T) {
 	rowColumn := tree.NewUnresolvedColName("column_0")
 	localColumn := tree.NewUnresolvedColName("column_0")

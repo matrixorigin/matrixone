@@ -47,6 +47,7 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 			defer conn.Close()
 			for _, statement := range []string{
 				"use insert_source_pagination",
+				"create table dst2(v int, i int)",
 				"create table sort_direction(dir int)",
 				"insert into sort_direction values (-1)",
 			} {
@@ -81,29 +82,41 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 			const local = "with sort_direction as (select -1 as dir) (values row(-1), row(1))"
 			const pickOrder = " order by column_0 * (select max(dir) from sort_direction) desc limit 1) select column_0 from pick) limit 1"
 
-			check := func(name, statement, want string) {
+			checkRows := func(name, statement, table, want string) {
 				t.Run(name, func(t *testing.T) {
 					query := statement
-					if strings.HasPrefix(statement, insert) || strings.HasPrefix(statement, replace) {
-						_, err := conn.ExecContext(ctx, "truncate table dst")
+					if table != "" {
+						_, err := conn.ExecContext(ctx, "truncate table "+table)
 						require.NoError(t, err)
 						result, err := conn.ExecContext(ctx, statement)
 						require.NoError(t, err, statement)
 						affected, err := result.RowsAffected()
 						require.NoError(t, err)
 						require.EqualValues(t, 1, affected)
-						query = "select i from dst"
+						query = "select * from " + table
 					}
 					rows, err := conn.QueryContext(ctx, query)
 					require.NoError(t, err, statement)
 					require.Equal(t, []string{want}, readWindowNullRows(t, rows))
 				})
 			}
+			check := func(name, statement, want string) {
+				var table string
+				if strings.HasPrefix(statement, insert) || strings.HasPrefix(statement, replace) {
+					table = "dst"
+				}
+				checkRows(name, statement, table, want)
+			}
+			checkPage := func(name, prefix, source, table, columns, want string) {
+				target := " into " + table + " (" + columns + ") "
+				checkRows(name+"_select", prefix+source, "", want)
+				checkRows(name+"_insert", prefix+"insert"+target+source, table, want)
+				// REPLACE admits WITH on its SELECT source.
+				checkRows(name+"_replace", "replace"+target+prefix+source, table, want)
+				checkRows(name+"_legacy", prefix+"insert"+target+source+legacy, table, want)
+			}
 			checkSource := func(name, source string) {
-				check(name+"_select", source, "2")
-				check(name+"_insert", insert+source, "2")
-				check(name+"_replace", replace+source, "2")
-				check(name+"_legacy", insert+source+legacy, "2")
+				checkPage(name, "", source, "dst", "i", "2")
 			}
 			checkSource("outside_with", subject+"("+local+")"+pickOrder)
 
@@ -160,6 +173,56 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 				"order by __mo_filepath * (select max(dir) from sort_direction) limit 1", "2")
 			t.Run("empty_projection", func(t *testing.T) {
 				_, err := conn.ExecContext(ctx, carry+"select j.* from "+hidden+" as j"+tail)
+				require.ErrorContains(t, err, "No tables used")
+			})
+
+			// r sees its sibling q, even when its consumer hides q. For a
+			// bare star, hide the sort key so the same two slots survive.
+			const declarations = "q as (select 9 as v), r as (select * from q) "
+			const consumer = "(with q as " + hidden + " select * from r) as j"
+			const shadow = carry + ", " + declarations + "select j.*, src.i from " + consumer + tail
+			const bare = carry + ", " + declarations + "select * from " + consumer +
+				" cross join (select 1 as i, 10 as __mo_filepath union all select 2, 20) as src)" +
+				" order by __mo_filepath * (select max(dir) from sort_direction) limit 1"
+			const nested = carry + "select j.*, src.i from (with " + declarations +
+				"select * from " + consumer + ") as j" + tail
+			for _, tc := range []struct{ name, source string }{
+				{"shadow_qualified", shadow},
+				{"shadow_bare", bare},
+				{"shadow_nested", nested},
+			} {
+				t.Run(tc.name+"_mismatch", func(t *testing.T) {
+					_, err := conn.ExecContext(ctx, "truncate table dst")
+					require.NoError(t, err)
+					_, err = conn.ExecContext(ctx, insert+tc.source)
+					require.ErrorContains(t, err, "insert values does not match the number of columns")
+					var count int
+					require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from dst").Scan(&count))
+					require.Zero(t, count)
+				})
+				checkPage(tc.name, "", tc.source, "dst2", "v, i", "9:2")
+			}
+			check("shadow_self", carry+", a as (select 9 as v) select j.*, src.i from "+
+				"(with a as (select * from a) select * from a) as j"+tail, "9:2")
+			check("shadow_self_scopes", "with a as (select 9 as v) "+carry+
+				", a as (select * from a) select a.*, src.i from a"+tail, "9:2")
+			// Resolving r pushes a local WITH. Its consumer's q must be
+			// restored for the next star, which contributes no columns.
+			check("shadow_restore", carry+"select j.*, src.i from (with q as (select 9 as v), "+
+				"r as (with temp as (select 7 as local_value) select * from q) "+
+				"select * from (with q as "+hidden+" select r.*, q.* from r cross join q) as c) as j"+tail, "9:2")
+
+			const page = carry + "select j.*, src.i from j" + tail
+			for _, tc := range []struct{ name, star string }{
+				{"inherited_bare", "*"},
+				{"inherited_qualified", "h.*"},
+			} {
+				prefix := "with j as (select " + tc.star + ", 0 as __mo_filepath from " + hidden + " as h) "
+				checkPage(tc.name, prefix, page, "dst", "i", "2")
+			}
+			t.Run("inherited_empty_projection", func(t *testing.T) {
+				const prefix = "with j as (select * from " + hidden + " as h) "
+				_, err := conn.ExecContext(ctx, prefix+insert+page)
 				require.ErrorContains(t, err, "No tables used")
 			})
 
