@@ -277,3 +277,46 @@ REGEXP_LIKE(X'2E31', _binary '^[[.a][[:digit:]]$') AS ordinary_binary_ascii,
 REGEXP_LIKE(X'2ED9A1', _binary '^[[.a][[:digit:]]$') AS ordinary_binary_unicode;
 ➤ ordinary_escaped_open[-6,8,0]  ¦  ordinary_quoted_literal[-6,8,0]  ¦  ordinary_binary_ascii[-6,8,0]  ¦  ordinary_binary_unicode[-6,8,0]  𝄀
 1  ¦  1  ¦  1  ¦  0
+SELECT REGEXP_SUBSTR('123', '(?U)[[:digit:]]+') AS posix_ungreedy,
+REGEXP_SUBSTR('123', '(?U)[0-9]+') AS ascii_ungreedy,
+REGEXP_SUBSTR('123', '[[:digit:]]+') AS posix_greedy,
+REGEXP_SUBSTR('123', '(?U:[[:digit:]]+)') AS scoped_ungreedy,
+REGEXP_SUBSTR('123', '(?U)[[:digit:]]+?') AS ungreedy_lazy_suffix;
+➤ posix_ungreedy[12,3,0]  ¦  ascii_ungreedy[12,3,0]  ¦  posix_greedy[12,3,0]  ¦  scoped_ungreedy[12,3,0]  ¦  ungreedy_lazy_suffix[12,3,0]  𝄀
+1  ¦  1  ¦  123  ¦  1  ¦  123
+SELECT REGEXP_SUBSTR('١٢٣', '(?U)[[:digit:]]+') AS unicode_digit_ungreedy,
+REGEXP_SUBSTR('éÉ', '(?U)[[:alpha:]]+') AS unicode_alpha_ungreedy,
+REGEXP_SUBSTR('abc', '(?U)[^[:digit:]]+') AS negated_digit_ungreedy,
+REGEXP_SUBSTR('éÉ', '[[:alpha:]]+') AS unicode_alpha_greedy;
+➤ unicode_digit_ungreedy[12,3,0]  ¦  unicode_alpha_ungreedy[12,2,0]  ¦  negated_digit_ungreedy[12,3,0]  ¦  unicode_alpha_greedy[12,2,0]  𝄀
+١  ¦  é  ¦  a  ¦  éÉ
+SELECT REGEXP_SUBSTR('123', '(?U)(?-U)[[:digit:]]+') AS global_disabled,
+REGEXP_SUBSTR('123', '(?U:(?-U:[[:digit:]]+))') AS scoped_disabled,
+REGEXP_SUBSTR('123', '(?-U:(?U:[[:digit:]]+))') AS nested_reenabled,
+REGEXP_SUBSTR('123', '(?U:[[:digit:]]+?)') AS scoped_lazy_suffix;
+➤ global_disabled[12,3,0]  ¦  scoped_disabled[12,3,0]  ¦  nested_reenabled[12,3,0]  ¦  scoped_lazy_suffix[12,3,0]  𝄀
+123  ¦  123  ¦  1  ¦  123
+SELECT REGEXP_SUBSTR('1234', '(?U)[[:digit:]]{2,3}') AS bounded_ungreedy,
+REGEXP_SUBSTR('1234', '(?U)[[:digit:]]{2,3}?') AS bounded_lazy_suffix,
+REGEXP_SUBSTR('éÉ', '(?iU)[[:alpha:]]+') AS mixed_flags_alpha,
+REGEXP_SUBSTR(X'313233', _binary '(?U)[[:digit:]]+') AS binary_ungreedy;
+➤ bounded_ungreedy[12,4,0]  ¦  bounded_lazy_suffix[12,4,0]  ¦  mixed_flags_alpha[12,2,0]  ¦  binary_ungreedy[-3,12,0]  𝄀
+12  ¦  123  ¦  é  ¦  1
+SELECT REGEXP_SUBSTR('x', '(?U)[[:digit:]]?x') AS optional_zero_prefix,
+REGEXP_SUBSTR('1x', '(?U)[[:digit:]]?x') AS optional_consume,
+REGEXP_SUBSTR('1x', '(?U)[[:digit:]]?[[:alnum:]]') AS optional_alnum,
+REGEXP_SUBSTR('12', '(?U)[[:digit:]]?[[:digit:]]') AS optional_digits;
+➤ optional_zero_prefix[12,1,0]  ¦  optional_consume[12,2,0]  ¦  optional_alnum[12,2,0]  ¦  optional_digits[12,2,0]  𝄀
+x  ¦  1x  ¦  1  ¦  1
+SELECT REGEXP_SUBSTR('12', '(?U)[[:digit:]]??[[:digit:]]') AS optional_explicit_greedy,
+REGEXP_SUBSTR('12', '(?U:[[:digit:]]?)[[:digit:]]') AS optional_scoped,
+REGEXP_SUBSTR('12', '(?U:(?-U:[[:digit:]]?))[[:digit:]]') AS optional_scoped_disabled,
+REGEXP_SUBSTR('12', '[[:digit:]]?[[:digit:]]') AS optional_ordinary;
+➤ optional_explicit_greedy[12,2,0]  ¦  optional_scoped[12,2,0]  ¦  optional_scoped_disabled[12,2,0]  ¦  optional_ordinary[12,2,0]  𝄀
+12  ¦  1  ¦  12  ¦  12
+SELECT REGEXP_SUBSTR('(a', '(?U)\\(?[[:alpha:](]') AS optional_escaped_lparen,
+REGEXP_SUBSTR('x', '(?U)(?:[[:digit:]])?x') AS optional_group_zero_prefix,
+REGEXP_SUBSTR('1x', '(?U)(?=[[:digit:]]x)[[:digit:]]?x') AS optional_group_lookahead,
+REGEXP_SUBSTR(X'78', _binary '(?U)[[:digit:]]?x') AS optional_binary_zero_prefix;
+➤ optional_escaped_lparen[12,2,0]  ¦  optional_group_zero_prefix[12,1,0]  ¦  optional_group_lookahead[12,2,0]  ¦  optional_binary_zero_prefix[-3,4,0]  𝄀
+(  ¦  x  ¦  1x  ¦  x

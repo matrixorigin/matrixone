@@ -397,3 +397,140 @@ func TestRegexpPosixUnicodeOrdinaryClassMembers(t *testing.T) {
 	}
 	require.Equal(t, beforeActiveBytes, regexp2ActiveSubjectBytes.Load())
 }
+
+func TestRegexpPosixUnicodeUngreedy(t *testing.T) {
+	beforeActiveBytes := regexp2ActiveSubjectBytes.Load()
+	rs := newOpBuiltInRegexp().regMap
+	for _, tc := range []struct {
+		name    string
+		pattern string
+		subject string
+		binary  bool
+		route   bool
+		want    string
+	}{
+		{name: "ordinary_greedy", pattern: `[[:digit:]]+`, subject: "123", route: true, want: "123"},
+		{name: "review_global_ungreedy", pattern: `(?U)[[:digit:]]+`, subject: "123", route: true, want: "1"},
+		{name: "ascii_class_control", pattern: `(?U)[0-9]+`, subject: "123", route: false, want: "1"},
+		{name: "ungreedy_lazy_suffix", pattern: `(?U)[[:digit:]]+?`, subject: "123", route: true, want: "123"},
+		{name: "scoped_ungreedy", pattern: `(?U:[[:digit:]]+)`, subject: "123", route: true, want: "1"},
+		{name: "scoped_lazy_suffix", pattern: `(?U:[[:digit:]]+?)`, subject: "123", route: true, want: "123"},
+		{name: "global_disabled", pattern: `(?U)(?-U)[[:digit:]]+`, subject: "123", route: true, want: "123"},
+		{name: "scoped_disabled", pattern: `(?U:(?-U:[[:digit:]]+))`, subject: "123", route: true, want: "123"},
+		{name: "nested_reenabled", pattern: `(?-U:(?U:[[:digit:]]+))`, subject: "123", route: true, want: "1"},
+		{name: "mixed_flags_alpha", pattern: `(?iU)[[:alpha:]]+`, subject: "éÉ", route: true, want: "é"},
+		{name: "mixed_flags_disabled", pattern: `(?iU)(?-U)[[:alpha:]]+`, subject: "éÉ", route: true, want: "éÉ"},
+		{name: "bounded_ungreedy", pattern: `(?U)[[:digit:]]{2,3}`, subject: "1234", route: true, want: "12"},
+		{name: "bounded_lazy_suffix", pattern: `(?U)[[:digit:]]{2,3}?`, subject: "1234", route: true, want: "123"},
+		{name: "exact_bounded", pattern: `(?U)[[:digit:]]{2}`, subject: "1234", route: true, want: "12"},
+		{name: "unicode_digit", pattern: `(?U)[[:digit:]]+`, subject: "١٢٣", route: true, want: "١"},
+		{name: "unicode_alpha", pattern: `(?U)[[:alpha:]]+`, subject: "éÉ", route: true, want: "é"},
+		{name: "negated_digit", pattern: `(?U)[^[:digit:]]+`, subject: "abc", route: true, want: "a"},
+		{name: "free_spacing_combination", pattern: `(?Ux)[[:digit:]]+`, subject: "123", route: true, want: "1"},
+		{name: "disable_preserves_case_flag", pattern: `(?i-U)[[:alpha:]]+`, subject: "éÉ", route: true, want: "éÉ"},
+		{name: "binary_ungreedy", pattern: `(?U)[[:digit:]]+`, subject: "123", binary: true, route: false, want: "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.route, rs.requiresRegexp2(tc.pattern, "", tc.binary))
+			matched, got, err := rs.regularSubstrWithMatchType(tc.pattern, tc.subject, 1, 1, tc.binary, "")
+			require.NoError(t, err)
+			require.True(t, matched)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	for _, tc := range []struct {
+		name    string
+		pattern string
+		want    string
+	}{
+		{name: "translate_global", pattern: `(?U)[[:digit:]]+`, want: `[\p{Nd}]+?`},
+		{name: "translate_lazy", pattern: `(?U)[[:digit:]]+?`, want: `[\p{Nd}]+`},
+		{name: "translate_scoped", pattern: `(?U:[[:digit:]]+)`, want: `(?:[\p{Nd}]+?)`},
+		{name: "translate_mixed", pattern: `(?iU)[[:alpha:]]+`, want: `(?i)[\p{L}\p{Nl}\p{Other_Alphabetic}]+?`},
+		{name: "translate_disabled", pattern: `(?U)(?-U)[[:digit:]]+`, want: `[\p{Nd}]+`},
+		{name: "translate_lookahead", pattern: `(?U)(?=x)[[:digit:]]+`, want: `(?=x)[\p{Nd}]+?`},
+		{name: "translate_bounded", pattern: `(?U)[[:digit:]]{2,3}`, want: `[\p{Nd}]{2,3}?`},
+		{name: "translate_disable_preserves_case", pattern: `(?i-U)[[:alpha:]]+`, want: `(?i)[\p{L}\p{Nl}\p{Other_Alphabetic}]+`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := translateRegexp2Pattern(tc.pattern, false)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	for _, pattern := range []string{`(?U)[[:digit:]`, `(?U)[[:unknown:]]+`, `(?U)[[:digit:]]{3,2}`} {
+		t.Run("invalid"+pattern, func(t *testing.T) {
+			_, _, err := rs.regularSubstrWithMatchType(pattern, "123", 1, 1, false, "")
+			require.Error(t, err)
+		})
+	}
+	require.Equal(t, beforeActiveBytes, regexp2ActiveSubjectBytes.Load())
+}
+
+func TestRegexpPosixUnicodeUngreedyOptional(t *testing.T) {
+	beforeActiveBytes := regexp2ActiveSubjectBytes.Load()
+	rs := newOpBuiltInRegexp().regMap
+	for _, tc := range []struct {
+		name    string
+		pattern string
+		subject string
+		binary  bool
+		route   bool
+		want    string
+	}{
+		{name: "optional_zero_prefix", pattern: `(?U)[[:digit:]]?x`, subject: "x", route: true, want: "x"},
+		{name: "optional_consume", pattern: `(?U)[[:digit:]]?x`, subject: "1x", route: true, want: "1x"},
+		{name: "optional_alnum", pattern: `(?U)[[:digit:]]?[[:alnum:]]`, subject: "1x", route: true, want: "1"},
+		{name: "optional_digits", pattern: `(?U)[[:digit:]]?[[:digit:]]`, subject: "12", route: true, want: "1"},
+		{name: "optional_explicit_greedy", pattern: `(?U)[[:digit:]]??[[:digit:]]`, subject: "12", route: true, want: "12"},
+		{name: "optional_explicit_greedy_alnum", pattern: `(?U)[[:digit:]]??[[:alnum:]]`, subject: "1x", route: true, want: "1x"},
+		{name: "optional_ordinary", pattern: `[[:digit:]]?[[:digit:]]`, subject: "12", route: true, want: "12"},
+		{name: "optional_scoped", pattern: `(?U:[[:digit:]]?)[[:digit:]]`, subject: "12", route: true, want: "1"},
+		{name: "optional_scoped_disabled", pattern: `(?U:(?-U:[[:digit:]]?))[[:digit:]]`, subject: "12", route: true, want: "12"},
+		{name: "optional_nested_reenabled", pattern: `(?-U:(?U:[[:digit:]]?))[[:digit:]]`, subject: "12", route: true, want: "1"},
+		{name: "escaped_lparen", pattern: `(?U)\(?[[:alpha:](]`, subject: "(a", route: true, want: "("},
+		{name: "escaped_lparen_without_literal", pattern: `(?U)\(?[[:alpha:](]`, subject: "a", route: true, want: "a"},
+		{name: "group_zero_prefix", pattern: `(?U)(?:[[:digit:]])?x`, subject: "x", route: true, want: "x"},
+		{name: "group_lookahead", pattern: `(?U)(?=[[:digit:]]x)[[:digit:]]?x`, subject: "1x", route: true, want: "1x"},
+		{name: "binary_optional_zero", pattern: `(?U)[[:digit:]]?x`, subject: "x", binary: true, route: false, want: "x"},
+		{name: "binary_optional_consume", pattern: `(?U)[[:digit:]]?x`, subject: "1x", binary: true, route: false, want: "1x"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.route, rs.requiresRegexp2(tc.pattern, "", tc.binary))
+			matched, got, err := rs.regularSubstrWithMatchType(tc.pattern, tc.subject, 1, 1, tc.binary, "")
+			require.NoError(t, err)
+			require.True(t, matched)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	for _, tc := range []struct {
+		name    string
+		pattern string
+		want    string
+	}{
+		{name: "translate_optional", pattern: `(?U)[[:digit:]]?x`, want: `[\p{Nd}]??x`},
+		{name: "translate_explicit_greedy", pattern: `(?U)[[:digit:]]??[[:digit:]]`, want: `[\p{Nd}]?[\p{Nd}]`},
+		{name: "translate_escaped_lparen", pattern: `(?U)\(?[[:alpha:](]`, want: `\(??[\p{L}\p{Nl}\p{Other_Alphabetic}(]`},
+		{name: "translate_group", pattern: `(?U)(?=x)x?`, want: `(?=x)x??`},
+		{name: "translate_scoped", pattern: `(?U:[[:digit:]]?)[[:digit:]]`, want: `(?:[\p{Nd}]??)[\p{Nd}]`},
+		{name: "translate_plus_unchanged", pattern: `(?U)[[:digit:]]+`, want: `[\p{Nd}]+?`},
+		{name: "translate_bounded_unchanged", pattern: `(?U)[[:digit:]]{2,3}`, want: `[\p{Nd}]{2,3}?`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := translateRegexp2Pattern(tc.pattern, false)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	for _, pattern := range []string{`(?U)?`, `(?U)??`, `?`} {
+		t.Run("invalid_leading"+pattern, func(t *testing.T) {
+			_, _, err := rs.regularSubstrWithMatchType(pattern, "x", 1, 1, false, "")
+			require.Error(t, err)
+		})
+	}
+	require.Equal(t, beforeActiveBytes, regexp2ActiveSubjectBytes.Load())
+}

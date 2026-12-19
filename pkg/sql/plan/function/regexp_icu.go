@@ -611,7 +611,7 @@ func regexpInlineOption(pattern string, start int, current bool, option byte) (e
 		case '+':
 			off = false
 		case 'c', 'C', 'd', 'D', 'e', 'E', 'i', 'I', 'm', 'M', 'n', 'N', 's', 'S', 'u', 'U', 'x', 'X':
-			if pattern[i] == option || pattern[i] == option-('a'-'A') {
+			if pattern[i] == option || option >= 'a' && option <= 'z' && pattern[i] == option-('a'-'A') {
 				enabled = !off
 			}
 			seenOption = true
@@ -621,6 +621,38 @@ func regexpInlineOption(pattern string, start int, current bool, option byte) (e
 		i++
 	}
 	return 0, false, false, false
+}
+
+// regexpInlineUngreedy reads RE2's U option and removes it from a regexp2
+// header. regexp2 gives U a different meaning, so laziness is restored on each
+// quantifier instead. Other flags and the global/scoped form are preserved.
+func regexpInlineUngreedy(pattern string, start int, current bool) (end int, enabled, scoped bool, translated string, ok bool) {
+	end, enabled, scoped, ok = regexpInlineOption(pattern, start, current, 'U')
+	if !ok {
+		return 0, false, false, "", false
+	}
+	body := pattern[start+2 : end-1]
+	if strings.IndexByte(body, 'U') < 0 {
+		return end, enabled, scoped, pattern[start:end], true
+	}
+	var flags strings.Builder
+	flags.Grow(len(body) - 1)
+	for i := 0; i < len(body); i++ {
+		if body[i] != 'U' {
+			flags.WriteByte(body[i])
+		}
+	}
+	translatedFlags := flags.String()
+	if len(translatedFlags) > 0 && translatedFlags[len(translatedFlags)-1] == '-' {
+		translatedFlags = translatedFlags[:len(translatedFlags)-1]
+	}
+	if scoped {
+		return end, enabled, scoped, "(?" + translatedFlags + ":", true
+	}
+	if translatedFlags == "" {
+		return end, enabled, scoped, "", true
+	}
+	return end, enabled, scoped, "(?" + translatedFlags + ")", true
 }
 
 func regexp2CaptureMapping(pattern string, tree *regexp2syntax.RegexTree) ([]int, map[string]int, error) {
@@ -888,12 +920,17 @@ func translateRegexp2PatternWithGrapheme(
 	groupStarts := make([]int, 0, 8)
 	freeSpacing := false
 	freeSpacingStack := make([]bool, 0, 8)
+	ungreedy := false
+	ungreedyStack := make([]bool, 0, 8)
 	lastAtomStart := -1
+	groupIntroducer := false
 
 	for i := 0; i < len(pattern); {
 		if out.Len() > regexp2MaxTranslatedPatternBytes {
 			return "", regexp2InvalidInputf("translated regular expression pattern exceeds the maximum supported size of %d bytes", regexp2MaxTranslatedPatternBytes)
 		}
+		questionIntroducesGroup := groupIntroducer && pattern[i] == '?'
+		groupIntroducer = false
 		if freeSpacing {
 			if isRegexpPatternWhitespace(pattern[i]) {
 				out.WriteByte(pattern[i])
@@ -913,20 +950,32 @@ func translateRegexp2PatternWithGrapheme(
 		}
 		if pattern[i] == '(' {
 			if end, enabled, scoped, ok := regexpInlineFreeSpacing(pattern, i, freeSpacing); ok {
+				header := pattern[i:end]
+				nextUngreedy := ungreedy
+				if !binary {
+					if _, next, _, translated, ok := regexpInlineUngreedy(pattern, i, ungreedy); ok {
+						header = translated
+						nextUngreedy = next
+					}
+				}
 				start := out.Len()
-				out.WriteString(pattern[i:end])
+				out.WriteString(header)
 				if scoped {
 					groupStarts = append(groupStarts, start)
 					freeSpacingStack = append(freeSpacingStack, freeSpacing)
+					ungreedyStack = append(ungreedyStack, ungreedy)
 					freeSpacing = enabled
+					ungreedy = nextUngreedy
 					lastAtomStart = start
 				} else {
 					freeSpacing = enabled
+					ungreedy = nextUngreedy
 				}
 				i = end
 				continue
 			}
 			freeSpacingStack = append(freeSpacingStack, freeSpacing)
+			ungreedyStack = append(ungreedyStack, ungreedy)
 		}
 		if pattern[i] == ')' {
 			start := out.Len()
@@ -940,6 +989,10 @@ func translateRegexp2PatternWithGrapheme(
 			if n := len(freeSpacingStack); n > 0 {
 				freeSpacing = freeSpacingStack[n-1]
 				freeSpacingStack = freeSpacingStack[:n-1]
+			}
+			if n := len(ungreedyStack); n > 0 {
+				ungreedy = ungreedyStack[n-1]
+				ungreedyStack = ungreedyStack[:n-1]
 			}
 			i++
 			continue
@@ -1061,7 +1114,16 @@ func translateRegexp2PatternWithGrapheme(
 				lastAtomStart = len(prefix)
 				continue
 			}
-			out.WriteString(pattern[i:quantifierEnd])
+			if !binary && ungreedy && !questionIntroducesGroup {
+				if quantifierEnd-i > 1 && pattern[quantifierEnd-1] == '?' {
+					out.WriteString(pattern[i : quantifierEnd-1])
+				} else {
+					out.WriteString(pattern[i:quantifierEnd])
+					out.WriteByte('?')
+				}
+			} else {
+				out.WriteString(pattern[i:quantifierEnd])
+			}
 			i = quantifierEnd
 			continue
 		}
@@ -1069,6 +1131,7 @@ func translateRegexp2PatternWithGrapheme(
 		start := out.Len()
 		switch pattern[i] {
 		case '(':
+			groupIntroducer = true
 			groupStarts = append(groupStarts, start)
 			out.WriteByte(pattern[i])
 			lastAtomStart = start
