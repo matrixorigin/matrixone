@@ -14,7 +14,7 @@ a	b
 drop table f1;
 internal error: can not drop table 'f1' referenced by some foreign key constraint
 truncate f1;
-internal error: can not truncate table 'f1' referenced by some foreign key constraint
+Cannot truncate a table referenced in a foreign key constraint ('f1')
 truncate c1;
 drop table f1;
 internal error: can not drop table 'f1' referenced by some foreign key constraint
@@ -334,6 +334,9 @@ drop table c1;
 drop table f1;
 create table f1(a int, b int, primary key (a,b));
 create table c1(id int primary key, aa int, bb int, CONSTRAINT `fk_aa` FOREIGN KEY(`aa`,`bb`) REFERENCES `f1`(`a`,`b`));
+select count(*) as fk_count from information_schema.table_constraints where table_schema = database() and table_name = 'c1' and constraint_name = 'fk_aa' and constraint_type = 'FOREIGN KEY';
+fk_count
+1
 insert into f1 values (1,1);
 insert into c1 values (1,1,1);
 update f1 set a=a;

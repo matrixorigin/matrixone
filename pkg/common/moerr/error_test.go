@@ -412,3 +412,10 @@ func TestNewErrCastWidthExceeded(t *testing.T) {
 		"Can't cast 'abcd' to VARCHAR type. Src length 4 is larger than Dest length 3",
 		err.Error())
 }
+
+func TestTruncateIllegalFK(t *testing.T) {
+	err := NewErrTruncateIllegalFK(context.Background(), "parent")
+	require.Equal(t, ER_TRUNCATE_ILLEGAL_FK, err.MySQLCode())
+	require.Equal(t, "42000", err.SqlState())
+	require.Contains(t, err.Error(), "parent")
+}

@@ -8,7 +8,15 @@ Cannot execute statement in a READ ONLY transaction.
 execute ro_ins;
 Cannot execute statement in a READ ONLY transaction.
 truncate table txn_ro;
+rollback;
+select count(*) as remaining_rows from txn_ro;
+remaining_rows
+0
+insert into txn_ro values (1);
+set session transaction read only;
+truncate table txn_ro;
 Cannot execute statement in a READ ONLY transaction.
+set session transaction read write;
 select id from txn_ro;
 id
 1
