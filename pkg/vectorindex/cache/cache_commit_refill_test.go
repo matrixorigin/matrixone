@@ -86,3 +86,26 @@ func TestCommittedInvalidationRejectsOldSnapshotRefill(t *testing.T) {
 	require.EqualValues(t, 2, search(current))
 	require.EqualValues(t, 2, loads.Load(), "the current generation remains cached")
 }
+
+// An unrelated cache miss must not depend on the caller exposing txn metadata.
+type noSnapshotTxn struct{ client.TxnOperator }
+
+func (noSnapshotTxn) Txn() txn.TxnMeta {
+	panic("unexpected snapshot access for an unstamped key")
+}
+
+func TestUnstampedCacheMissSkipsSnapshot(t *testing.T) {
+	c := NewVectorIndexCache()
+	t.Cleanup(c.Destroy)
+	proc := sqlexec.NewSqlProcessWithContext(sqlexec.NewSqlContext(context.Background(), "", noSnapshotTxn{}, 0, nil))
+	c.InvalidateCommitted("other-index", timestamp.Timestamp{PhysicalTime: 20})
+	for _, key := range []string{"ivf", "other-index"} {
+		if key == "other-index" {
+			c.RemoveAllGenerations(key, ReasonGenerationChanged)
+		}
+		keys, _, err := c.Search(proc, key, &MockSearch{}, nil, vectorindex.RuntimeConfig{Limit: 1})
+		require.NoError(t, err)
+		require.Equal(t, []int64{1}, keys)
+		require.EqualValues(t, 1, c.CountKey(key))
+	}
+}

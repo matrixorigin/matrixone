@@ -1608,14 +1608,16 @@ func (c *VectorIndexCache) InvalidateCommitted(key string, commitTS timestamp.Ti
 }
 
 func (c *VectorIndexCache) loadPredatesCommit(sqlproc *sqlexec.SqlProcess, key string) bool {
-	snapshot, ok := sqlproc.ReadSnapshotTS()
-	if !ok {
-		return false
-	}
+	// Only keys invalidated by a local commit need transaction metadata.
+	// Release the cache lock before consulting the caller's transaction.
 	c.committedMu.Lock()
 	committed, found := c.committedAt[key]
 	c.committedMu.Unlock()
-	return found && snapshot.Less(committed)
+	if !found {
+		return false
+	}
+	snapshot, ok := sqlproc.ReadSnapshotTS()
+	return ok && snapshot.Less(committed)
 }
 
 // RemoveIdle drops the cached entry for key ONLY if no search is in flight on it,
