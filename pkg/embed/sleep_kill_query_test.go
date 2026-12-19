@@ -58,6 +58,8 @@ func TestSleepKillQuerySQL(t *testing.T) {
 
 		var id uint32
 		require.NoError(t, conn.QueryRowContext(ctx, "select connection_id()").Scan(&id))
+		_, err = conn.ExecContext(ctx, "set @seconds = 5")
+		require.NoError(t, err)
 
 		const sleepPoint = "sleepSeconds_wait"
 		const waiters = "sleepSeconds_waiters"
@@ -77,6 +79,8 @@ func TestSleepKillQuerySQL(t *testing.T) {
 		}{
 			{name: "bare text", query: "select sleep(5)"},
 			{name: "arithmetic text", query: "select sleep(2 + 3)"},
+			{name: "session variable text", query: "select sleep(@seconds)"},
+			{name: "cast session variable text", query: "select sleep(cast(@seconds as unsigned))"},
 			{name: "prepared constant", query: "select sleep(2 + 3)", binary: true},
 			{name: "prepared parameters", query: "select sleep(? + ?)", binary: true, args: []any{2, 3}},
 			{name: "compound expression interrupted", query: "select sleep(5) + 0", wantInterrupted: true},
