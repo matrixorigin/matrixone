@@ -270,6 +270,18 @@ func (tcc *TxnCompilerContext) GetRestoreViewSecurityType() string {
 	return execCtx.input.restoreView.securityType
 }
 
+// GetRestoreViewLegacyRightJoinUsingStar reports whether a restored view was
+// persisted before MySQL 8.0 RIGHT JOIN USING star ordering took effect.
+func (tcc *TxnCompilerContext) GetRestoreViewLegacyRightJoinUsingStar() bool {
+	tcc.mu.Lock()
+	defer tcc.mu.Unlock()
+	execCtx := tcc.execCtx
+	if execCtx == nil || execCtx.input == nil || execCtx.input.restoreView == nil {
+		return false
+	}
+	return execCtx.input.restoreView.legacyRightJoinUsingStar
+}
+
 func (tcc *TxnCompilerContext) GetAccountId() (uint32, error) {
 	return tcc.execCtx.ses.GetAccountId(), nil
 }

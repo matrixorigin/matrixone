@@ -171,17 +171,17 @@ func TestIssue34647RestoreForeignKeyBoundaries(t *testing.T) {
 					require.Equal(t, "0", value("select count(*) from "+tc.childDB+".c c left join restore_fk_parent.p p on c.pid = p.id where p.id is null"))
 					const parentError = "Cannot delete or update a parent row: a foreign key constraint fails"
 					const childError = "Cannot add or update a child row: a foreign key constraint fails"
-					// The release branches preserve the generic DELETE and INSERT
-					// errors alongside the typed UPDATE errors.
+					// Parent DELETE and UPDATE use ER_ROW_IS_REFERENCED_2.
+					// Plain child INSERT uses an internal error and child UPDATE uses ER_NO_REFERENCED_ROW_2.
 					for _, check := range []struct {
 						sql     string
 						code    uint16
 						state   string
 						message string
 					}{
-						{"delete from restore_fk_parent.p where id = 1", 20101, "HY000", "internal error: " + parentError},
+						{"delete from restore_fk_parent.p where id = 1", 1451, "23000", parentError},
 						{"insert into " + tc.childDB + ".c values (99, 99)", 20101, "HY000", "internal error: " + childError},
-						{"update restore_fk_parent.p set id = 99 where id = 1", 1217, "23000", parentError},
+						{"update restore_fk_parent.p set id = 99 where id = 1", 1451, "23000", parentError},
 						{"update " + tc.childDB + ".c set pid = 99 where cid = 1", 1452, "23000", childError},
 					} {
 						_, err := reader.ExecContext(ctx, check.sql)
