@@ -75,7 +75,7 @@ func TestResolveCommitUnknownWaitsForAllocatorFence(t *testing.T) {
 			}
 		}, 200*time.Millisecond, 10*time.Millisecond)
 
-		allocator.FinishCommit(service.serviceID, holderTxn)
+		allocator.FinishCommit(service.serviceID, holderTxn, nil)
 
 		var result lockResult
 		select {
@@ -183,7 +183,7 @@ func TestUnknownCommitRemoveCallbackCanReenterClose(t *testing.T) {
 				closeResult <- service.Close()
 			},
 		))
-		allocator.FinishCommit(service.serviceID, txnID)
+		allocator.FinishCommit(service.serviceID, txnID, nil)
 
 		select {
 		case err := <-closeResult:
@@ -329,7 +329,7 @@ func TestUnknownCommitDuplicateCallbackKeepsNewOwner(t *testing.T) {
 		require.Zero(t, firstCalled.Load())
 		require.Zero(t, secondCalled.Load())
 
-		allocator.FinishCommit(service.serviceID, txnID)
+		allocator.FinishCommit(service.serviceID, txnID, nil)
 		select {
 		case <-resolutionDone:
 		case <-time.After(5 * time.Second):
@@ -559,7 +559,7 @@ func TestUnknownCommitBatchFencesOnlyNonCommittingTxns(t *testing.T) {
 
 		_, err = allocator.Valid(service.serviceID, unstartedTxn, nil)
 		require.Error(t, err, "the batch fence must reject a late Commit")
-		allocator.FinishCommit(service.serviceID, committingTxn)
+		allocator.FinishCommit(service.serviceID, committingTxn, nil)
 	})
 }
 
@@ -686,7 +686,7 @@ func TestUnknownCommitFenceRejectsOnlyOlderCommitSequences(t *testing.T) {
 			},
 		)
 		require.NoError(t, err)
-		allocator.FinishCommit(service.serviceID, newTxnID)
+		allocator.FinishCommit(service.serviceID, newTxnID, nil)
 	})
 }
 
