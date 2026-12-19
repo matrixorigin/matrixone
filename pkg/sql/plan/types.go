@@ -1324,8 +1324,8 @@ type BindContext struct {
 	orderResolution *orderResolutionMetadata
 
 	numericProjectionTypes          []Type
-	numericTableProjectionTypes     map[string][]Type
-	numericTableProjectionAmbiguous map[string][]bool
+	numericTableProjectionTypes     map[*tree.Select][]Type
+	numericTableProjectionAmbiguous map[*tree.Select][]bool
 	numericCteByName                map[string]*CTERef
 
 	timeAsts []tree.Expr
