@@ -1519,6 +1519,9 @@ func (s *service) acquireTxnBindRef(
 	admission *lockAdmission,
 ) error {
 	if bind.ServiceID != s.serviceID {
+		if err := txn.checkRemoteOwnerLocked(bind.ServiceID, false, s.logger); err != nil {
+			return err
+		}
 		if !s.acquireRemoteTxnBindRef(txn, bind, admission) {
 			return ErrLockTableBindChanged
 		}
@@ -2587,6 +2590,9 @@ func (s *service) checkBindChangedBeforeLockSuccess(
 	l := s.tableGroups.get(bind.Group, bind.Table)
 	if l == nil || l.getBind().Changed(bind) {
 		return ErrLockTableBindChanged
+	}
+	if bind.ServiceID != s.serviceID {
+		return txn.checkRemoteOwnerLocked(bind.ServiceID, true, s.logger)
 	}
 	return nil
 }

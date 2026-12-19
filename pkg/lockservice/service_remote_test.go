@@ -3493,6 +3493,103 @@ func (c *delayedBindLookup) Send(ctx context.Context, addr string, msg morpc.Mes
 	return c.RPCClient.Send(ctx, addr, msg)
 }
 
+// Both requests can pass admission before either reply arrives. The second
+// reply must fence the transaction even when both table routes are current.
+func TestRemoteOwnerConcurrentGrants(t *testing.T) {
+	const ts = 1700000000000000000
+	s := &service{tableGroups: &lockTableHolders{holders: make(map[uint32]*lockTableHolder)}}
+	binds := []pb.LockTable{
+		{Table: 1, ServiceID: getServiceIdentifier("other", ts), Valid: true},
+		{Table: 2, ServiceID: getServiceIdentifier("owner", ts), Valid: true},
+		{Table: 3, Group: 1, ServiceID: getServiceIdentifier("owner", ts+1), Valid: true},
+	}
+	for _, bind := range binds {
+		s.tableGroups.set(bind.Group, bind.Table, &remoteLockTable{bind: bind})
+	}
+	id := []byte("concurrent")
+	txn := newActiveTxn(id, string(id), newFixedSlicePool(8), "")
+	defer reuse.Free(txn, nil)
+	check := func(first, second int) {
+		txn.Lock()
+		defer txn.Unlock()
+		for _, bind := range binds {
+			require.NoError(t, s.acquireTxnBindRef(txn, bind, &lockAdmission{}))
+		}
+		require.NoError(t, s.checkBindChangedBeforeLockSuccess(txn, id, binds[0]))
+		require.NoError(t, s.checkBindChangedBeforeLockSuccess(txn, id, binds[first]))
+		err := s.checkBindChangedBeforeLockSuccess(txn, id, binds[second])
+		require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err), "%v", err)
+		txn.reset()
+		s.releaseTxnBindRefs(binds)
+	}
+	check(1, 2)
+	initActiveTxn(txn, id, string(id), txn.fsp, "")
+	check(2, 1)
+}
+
+// Another transaction can publish A's new route after the first attempt
+// retired its intent. TN can still consider B valid on the old instance.
+func TestRemoteOwnerRestartBetweenLockAttempts(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		refresh, restart bool
+	}{
+		{name: "unchanged-then-restart", restart: true},
+		{name: "redirect-then-restart", refresh: true, restart: true},
+		{name: "live-migration"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runLockServiceTests(t, []string{"origin", "owner"}, func(alloc *lockTableAllocator, services []*service) {
+				s, owner := services[0], services[1]
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				id := []byte("retry")
+				defer func() { assert.NoError(t, s.Unlock(ctx, id, timestamp.Timestamp{})) }()
+				lock := func(table uint64) (pb.Result, error) {
+					return s.Lock(ctx, table, newTestRows(1), id, newTestRowExclusiveOptions())
+				}
+				ts, uuid := parseServiceID(owner.serviceID)
+				old := alloc.Get(getServiceIdentifier("removed", ts), 0, 1, 1, pb.Sharding_None)
+				s.tableGroups.set(0, 1, s.createLockTableByBind(old))
+				b := alloc.Get(owner.serviceID, 0, 2, 2, pb.Sharding_None)
+				grant, err := lock(2)
+				require.NoError(t, err)
+				require.Equal(t, b, grant.LockedOn)
+
+				if tc.refresh {
+					alloc.disableTableBinds(alloc.getServiceBinds(old.ServiceID))
+					alloc.Get(owner.serviceID, 0, 1, 1, pb.Sharding_None)
+					_, err = lock(1)
+					require.Same(t, ErrLockRouteRefreshed, err)
+				} else {
+					_, err = lock(1)
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrBackendCannotConnect), "%v", err)
+					alloc.disableTableBinds(alloc.getServiceBinds(old.ServiceID))
+				}
+
+				target := owner.serviceID
+				if tc.restart {
+					require.NoError(t, owner.Unlock(ctx, id, timestamp.Timestamp{}))
+					target = getServiceIdentifier(uuid, ts+1)
+				}
+				next := alloc.Get(target, 0, 1, 1, pb.Sharding_None)
+				require.Equal(t, target, next.ServiceID)
+				s.handleBindChanged(next)
+				require.Equal(t, b, alloc.GetLatest(0, 2))
+				result, err := lock(1)
+				if !tc.restart {
+					require.NoError(t, err)
+					require.Equal(t, next, result.LockedOn)
+					return
+				}
+				require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err), "retry: %v", err)
+				_, err = lock(2)
+				require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err), "prior table: %v", err)
+			})
+		})
+	}
+}
+
 // A's RPC never leaves discovery. While A is looking up its replacement,
 // the same transaction acquires B on T1. TN moves A to T2 but still records
 // B at T1, so commit validation alone cannot detect the lost grant.

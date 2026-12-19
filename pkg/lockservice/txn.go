@@ -186,6 +186,11 @@ type activeTxn struct {
 	// per-table intent value so ordinary lock maps stay in their size class.
 	bindReplacements map[remoteBindKey]remoteBindKey
 
+	// Index granted remote binds by CN UUID across tables and groups.
+	// Keep the common single-owner case allocation-free.
+	firstRemoteOwner  string
+	otherRemoteOwners map[string]string
+
 	// test-only hook: called before lockAdded; return non-nil to abort
 	beforeLockAdded func(txnID []byte, locks [][]byte) error
 }
@@ -1369,6 +1374,8 @@ func (txn *activeTxn) reset() {
 	txn.deadlockFound = false
 	txn.bindChanged = false
 	txn.bindReplacements = nil
+	txn.firstRemoteOwner = ""
+	txn.otherRemoteOwners = nil
 	txn.closing.Store(false)
 }
 
@@ -1458,6 +1465,41 @@ func (txn *activeTxn) finishBindReplyLocked(bind pb.LockTable, rows [][]byte, op
 		txn.markBindChangedLocked(logger)
 	}
 	return err
+}
+
+// A retry can see a new owner after its old table intent is gone. Check
+// against the transaction's grants even if another caller published the route.
+// An older cached route may still redirect without a grant. Once an RPC
+// succeeds, neither completion order may expose two generations of one CN.
+func (txn *activeTxn) checkRemoteOwnerLocked(serviceID string, granted bool, logger *log.MOLogger) error {
+	held := txn.firstRemoteOwner
+	if held == serviceID {
+		return nil
+	}
+	uuid := getUUIDFromServiceIdentifier(serviceID)
+	if getUUIDFromServiceIdentifier(held) != uuid {
+		held = txn.otherRemoteOwners[uuid]
+	}
+	if held != "" && held != serviceID {
+		previous, _ := parseServiceID(held)
+		current, _ := parseServiceID(serviceID)
+		if granted || current > previous {
+			txn.markBindChangedLocked(logger)
+			return moerr.NewLockTableBindChangedForFencedTxnNoCtx()
+		}
+	}
+	if !granted || held != "" {
+		return nil
+	}
+	if txn.firstRemoteOwner == "" {
+		txn.firstRemoteOwner = serviceID
+		return nil
+	}
+	if txn.otherRemoteOwners == nil {
+		txn.otherRemoteOwners = make(map[string]string)
+	}
+	txn.otherRemoteOwners[uuid] = serviceID
+	return nil
 }
 
 // TN rebinds tables independently. A move from X to Y can reveal that Y
