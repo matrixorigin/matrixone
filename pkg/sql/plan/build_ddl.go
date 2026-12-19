@@ -76,6 +76,13 @@ func getViewSecurityTypeFromContext(ctx CompilerContext) string {
 	return "DEFINER"
 }
 
+func getRestoreViewLegacyRightJoinUsingStar(ctx CompilerContext) bool {
+	if provider, ok := ctx.(interface{ GetRestoreViewLegacyRightJoinUsingStar() bool }); ok {
+		return provider.GetRestoreViewLegacyRightJoinUsingStar()
+	}
+	return false
+}
+
 func parserSQLModeFromContext(ctx CompilerContext) *string {
 	sqlMode := ""
 	val, err := ctx.ResolveVariable("sql_mode", true, false)
@@ -246,7 +253,8 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 		return nil
 	}
 
-	stmtPlan, err := bindAndOptimizeSelectQueryWithValidator(plan.Query_SELECT, ctx, viewSelectSource(stmt), false, true, false, validate)
+	legacyRightJoinUsingStar := getRestoreViewLegacyRightJoinUsingStar(ctx)
+	stmtPlan, err := bindAndOptimizeSelectQueryWithValidator(plan.Query_SELECT, ctx, viewSelectSource(stmt), false, true, false, legacyRightJoinUsingStar, validate)
 	if err != nil {
 		return nil, err
 	}
@@ -296,10 +304,11 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 	}
 
 	viewData, err := json.Marshal(ViewData{
-		Stmt:            viewSql,
-		DefaultDatabase: ctx.DefaultDatabase(),
-		SQLMode:         sqlMode,
-		SecurityType:    getViewSecurityTypeFromContext(ctx),
+		Stmt:                    viewSql,
+		DefaultDatabase:         ctx.DefaultDatabase(),
+		SQLMode:                 sqlMode,
+		SecurityType:            getViewSecurityTypeFromContext(ctx),
+		RightJoinUsingStarOrder: !legacyRightJoinUsingStar,
 	})
 	if err != nil {
 		return nil, err
@@ -443,6 +452,7 @@ func viewSelectSource(stmt *tree.Select) *tree.Select {
 // snapshot to discover dependency edges. Only the edges leave this builder.
 func CollectRestoreViewDependencies(ctx CompilerContext, stmt *tree.CreateView, restoreSnapshot *Snapshot, resolveSubscription func(string) (*SubscriptionMeta, error)) ([]string, error) {
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, true)
+	builder.legacyRightJoinUsingStar = getRestoreViewLegacyRightJoinUsingStar(ctx)
 	if IsSnapshotValid(restoreSnapshot) {
 		builder.viewDependencySnapshot = restoreSnapshot
 		builder.resolveRestoreViewSubscription = resolveSubscription
@@ -719,30 +729,22 @@ func preserveIndexSessionVars(p *Plan, src *plan.TableDef) error {
 	return nil
 }
 
-// preserveChecksForCreateLike installs deep copies of the source table's
-// structured CHECK metadata after the LIKE table skeleton has been rebuilt.
-// OriginSql is formatted for the source table's creation SQL mode, so it must
-// not be reparsed in the LIKE session's mode.
-func preserveChecksForCreateLike(p *Plan, src *plan.TableDef) {
-	if p == nil || src == nil || len(src.Checks) == 0 {
-		return
-	}
-	ct := p.GetDdl().GetCreateTable()
-	if ct == nil || ct.GetTableDef() == nil {
-		return
-	}
-	dstChecks := make([]*plan.CheckDef, len(src.Checks))
-	for i, srcCheck := range src.Checks {
-		if srcCheck == nil {
+// preserveChecksForCreateLike installs the source's structured CHECK metadata
+// without reparsing expressions written under a different SQL mode.
+func preserveChecksForCreateLike(ctx context.Context, target, source *TableDef) error {
+	for _, check := range source.Checks {
+		if check == nil {
 			continue
 		}
-		dstChecks[i] = &plan.CheckDef{
-			Name:      srcCheck.Name,
-			Check:     DeepCopyExpr(srcCheck.Check),
-			OriginSql: srcCheck.OriginSql,
+		bound, err := replayBoundSchemaExpr(ctx, check.Check, source.Cols, target.Cols)
+		if err != nil {
+			return err
 		}
+		target.Checks = append(target.Checks, &plan.CheckDef{
+			Name: check.Name, Check: bound, OriginSql: check.OriginSql,
+		})
 	}
-	ct.GetTableDef().Checks = dstChecks
+	return nil
 }
 
 func bindLegacyChecks(
@@ -1053,7 +1055,9 @@ func buildCreateTable(
 				return nil, err
 			}
 			if !includeChecks {
-				preserveChecksForCreateLike(p, tableDef)
+				if err := preserveChecksForCreateLike(ctx.GetContext(), p.GetDdl().GetCreateTable().TableDef, tableDef); err != nil {
+					return nil, err
+				}
 			}
 			return p, nil
 		}
@@ -2412,6 +2416,7 @@ func preserveRetypedSchemaSubtree(old, rebound *Expr, changed []bool) (*Expr, bo
 		}
 		if id != newID {
 			if fid == function.CONVERT_TZ || fid == function.CAST || fid == function.STR_TO_DATE ||
+				function.IsLegacyPeriodOverload(id) != function.IsLegacyPeriodOverload(newID) ||
 				function.IsFullPrecisionTemporalComparison(id) || function.IsFullPrecisionTemporalComparison(newID) ||
 				!schemaExprColumnTypeIDChanged(oldCore, *newCore) {
 				return nil, false
@@ -2548,6 +2553,38 @@ func schemaExprMatchesSQL(ctx context.Context, target tree.Expr, sql string) boo
 	expr := unwrapParenExpr(schemaSelectExpr(stmt))
 	return expr != nil && formatCheckConstraintExpr(expr, tree.WithNormalizedExprNames()) ==
 		formatCheckConstraintExpr(unwrapParenExpr(target), tree.WithNormalizedExprNames())
+}
+
+// Reconstructed CREATE statements emit visible columns in catalog order. The
+// slot in that stream identifies the source column even though the destination
+// has no catalog IDs yet. Verify the layout before translating any references.
+func replayBoundSchemaExpr(ctx context.Context, bound *plan.Expr, source, target []*ColDef) (*plan.Expr, error) {
+	positions := make([]int32, len(source))
+	dest := 0
+	for i, col := range source {
+		positions[i] = -1
+		if col.Hidden || col.Name == catalog.Row_ID {
+			continue
+		}
+		if dest == len(target) || !sqlcompat.EqualFold(col.Name, target[dest].Name) {
+			return nil, moerr.NewInternalError(ctx, "schema reconstruction changed the column order")
+		}
+		positions[i] = int32(dest)
+		dest++
+	}
+	expr := DeepCopyExpr(bound)
+	err := visitPlanExprTree(expr, func(node *plan.Expr) error {
+		ref := node.GetCol()
+		if ref == nil {
+			return nil
+		}
+		if ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(positions) || positions[ref.ColPos] < 0 {
+			return moerr.NewInternalError(ctx, "invalid bound column reference in schema reconstruction")
+		}
+		ref.ColPos = positions[ref.ColPos]
+		return nil
+	})
+	return expr, err
 }
 
 func formatCheckConstraintExpr(expr tree.Expr, extra ...tree.FmtCtxOption) string {
@@ -5044,6 +5081,10 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 
 			if oldColNameOrigin == newColNameOrigin {
 				continue
+			}
+
+			if err := checkColumnWithCheckDependency(ctx.GetContext(), tableDef, col); err != nil {
+				return nil, err
 			}
 
 			sqls, err := updateRenameColumnInTableDef(

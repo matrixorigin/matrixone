@@ -100,6 +100,14 @@ func TestNew_MyErrorCode(t *testing.T) {
 	)
 }
 
+func TestFKRowIsReferencedMySQLError(t *testing.T) {
+	err := NewErrFKRowIsReferenced(context.Background())
+	require.Equal(t, ErrFKRowIsReferenced, err.ErrorCode())
+	require.Equal(t, ER_ROW_IS_REFERENCED_2, err.MySQLCode())
+	require.Equal(t, "23000", err.SqlState())
+	require.Equal(t, "Cannot delete or update a parent row: a foreign key constraint fails", err.Error())
+}
+
 func TestWrongArgumentsMySQLError(t *testing.T) {
 	err := NewWrongArguments(context.Background(), "nth_value")
 	require.Equal(t, ErrWrongArguments, err.ErrorCode())

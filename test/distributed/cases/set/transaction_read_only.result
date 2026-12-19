@@ -1,0 +1,69 @@
+drop table if exists txn_ro;
+create table txn_ro (id int primary key);
+insert into txn_ro values (1);
+prepare ro_ins from 'insert into txn_ro values (2)';
+start transaction read only;
+insert into txn_ro values (3);
+Cannot execute statement in a READ ONLY transaction.
+execute ro_ins;
+Cannot execute statement in a READ ONLY transaction.
+truncate table txn_ro;
+Cannot execute statement in a READ ONLY transaction.
+select id from txn_ro;
+id
+1
+rollback;
+start transaction read write;
+execute ro_ins;
+commit;
+select id from txn_ro order by id;
+id
+1
+2
+set transaction read only;
+begin;
+set @x = 1;
+insert into txn_ro values (3);
+Cannot execute statement in a READ ONLY transaction.
+commit and chain;
+insert into txn_ro values (4);
+Cannot execute statement in a READ ONLY transaction.
+rollback and chain;
+insert into txn_ro values (5);
+Cannot execute statement in a READ ONLY transaction.
+rollback;
+set session transaction read only;
+start transaction;
+insert into txn_ro values (6);
+Cannot execute statement in a READ ONLY transaction.
+rollback;
+set session transaction read write;
+deallocate prepare ro_ins;
+drop procedure if exists ro_dynamic;
+drop procedure if exists ro_nested;
+drop procedure if exists ro_temporary;
+create temporary table txn_ro_tmp (id int);
+create procedure ro_dynamic() 'begin prepare s from ''insert into txn_ro values(7)''; execute s; end';
+create procedure ro_nested() 'begin call ro_dynamic(); end';
+create procedure ro_temporary() 'begin prepare s from ''insert into txn_ro_tmp values(8)''; execute s; deallocate prepare s; end';
+start transaction read only;
+call ro_dynamic();
+Cannot execute statement in a READ ONLY transaction.
+deallocate prepare s;
+call ro_nested();
+Cannot execute statement in a READ ONLY transaction.
+deallocate prepare s;
+call ro_temporary();
+select id from txn_ro_tmp;
+id
+8
+rollback;
+select id from txn_ro order by id;
+id
+1
+2
+drop procedure ro_temporary;
+drop procedure ro_nested;
+drop procedure ro_dynamic;
+drop temporary table txn_ro_tmp;
+drop table txn_ro;

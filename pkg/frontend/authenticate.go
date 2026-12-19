@@ -964,6 +964,7 @@ var (
 		catalog.MO_ISCP_LOG:           0,
 		catalog.MO_INDEX_UPDATE:       0,
 		catalog.MO_BRANCH_METADATA:    0,
+		catalog.MO_BRANCH_ORIGIN:      0,
 		catalog.MO_FEATURE_LIMIT:      0,
 		catalog.MO_FEATURE_REGISTRY:   0,
 	}
@@ -1013,6 +1014,7 @@ var (
 		catalog.MO_ISCP_LOG:             0,
 		catalog.MO_INDEX_UPDATE:         0,
 		catalog.MO_BRANCH_METADATA:      0,
+		catalog.MO_BRANCH_ORIGIN:        0,
 		catalog.MO_FEATURE_LIMIT:        0,
 		catalog.MO_FEATURE_REGISTRY:     0,
 		catalog.MO_ROLE_RULE:            0,
@@ -1069,6 +1071,7 @@ var (
 		MoCatalogMoISCPLogDDL,
 		MoCatalogMoIndexUpdateDDL,
 		MoCatalogBranchMetadataDDL,
+		MoCatalogBranchRestoreOriginDDL,
 		MoCatalogMoCcprLogDDL,
 		MoCatalogMoCcprTablesDDL,
 		MoCatalogMoCcprDbsDDL,
@@ -10785,7 +10788,8 @@ func createTablesInMoCatalogOfGeneralTenant2(bh BackgroundExec, ca *createAccoun
 		if strings.HasPrefix(sql, fmt.Sprintf("CREATE TABLE mo_catalog.%s", catalog.MO_INDEX_UPDATE)) {
 			return true
 		}
-		if strings.HasPrefix(sql, fmt.Sprintf("create table mo_catalog.%s", catalog.MO_BRANCH_METADATA)) {
+		if strings.HasPrefix(sql, fmt.Sprintf("create table mo_catalog.%s", catalog.MO_BRANCH_METADATA)) ||
+			strings.HasPrefix(sql, fmt.Sprintf("create table mo_catalog.%s", catalog.MO_BRANCH_ORIGIN)) {
 			return true
 		}
 
@@ -12125,6 +12129,7 @@ func doInterpretCall(
 	interpreter.varTypeScope = &varTypeScope
 	interpreter.bh = bh
 	if back, ok := bh.(*backExec); ok {
+		back.backSes.procedureReadOnly = readOnlyTxn(ses)
 		if caller, ok := ses.(*backSession); ok && caller.protectedPolicy != nil {
 			back.backSes.protectedPolicy = caller.protectedPolicy
 		} else if owner := upstreamUserSession(ses); owner != nil && owner.GetFromRealUser() {

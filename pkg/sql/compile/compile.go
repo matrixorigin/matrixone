@@ -4338,7 +4338,7 @@ func (c *Compile) scopesRunOnCoordinator(ss []*Scope) bool {
 }
 
 func nodeHasCoordinatorOnlyFunction(node *plan.Node) bool {
-	return nodeHasFunction(node, func(id int32) bool {
+	return NodeHasFunction(node, func(id int32) bool {
 		// Sequence writes need the frontend SQL helper for privilege checks.
 		// Readers must observe the same session's allocations.
 		switch id {
@@ -4405,10 +4405,11 @@ func isReadOnlySelectNode(query *plan.Query, nodeID int32, seen []bool) bool {
 
 func selectNodeHasEffects(node *plan.Node) bool {
 	matches := function.HasExecutionSideEffects
-	return nodeHasFunction(node, matches)
+	return NodeHasFunction(node, matches)
 }
 
-func nodeHasFunction(node *plan.Node, matches func(int32) bool) bool {
+// NodeHasFunction checks the expressions evaluated by a bound plan node.
+func NodeHasFunction(node *plan.Node, matches func(int32) bool) bool {
 	if node == nil {
 		return false
 	}
@@ -4419,31 +4420,38 @@ func nodeHasFunction(node *plan.Node, matches func(int32) bool) bool {
 		exprsHaveFunction(node.AggList, matches) ||
 		exprsHaveFunction(node.WinSpecList, matches) ||
 		orderBySpecsHaveFunction(node.OrderBy, matches) ||
-		exprHasFunction(node.Limit, matches) ||
-		exprHasFunction(node.Offset, matches) ||
+		ExprHasFunction(node.Limit, matches) ||
+		ExprHasFunction(node.Offset, matches) ||
 		exprsHaveFunction(node.TblFuncExprList, matches) ||
 		exprsHaveFunction(node.BlockFilterList, matches) ||
 		runtimeFilterSpecsHaveFunction(node.RuntimeFilterProbeList, matches) ||
 		runtimeFilterSpecsHaveFunction(node.RuntimeFilterBuildList, matches) ||
-		exprHasFunction(node.Interval, matches) ||
-		exprHasFunction(node.Sliding, matches) ||
-		exprHasFunction(node.Timestamp, matches) ||
-		exprHasFunction(node.WEnd, matches) ||
+		ExprHasFunction(node.Interval, matches) ||
+		ExprHasFunction(node.Sliding, matches) ||
+		ExprHasFunction(node.Timestamp, matches) ||
+		ExprHasFunction(node.WEnd, matches) ||
 		exprsHaveFunction(node.TimeWindowPartitionBy, matches) ||
 		exprsHaveFunction(node.FillVal, matches) ||
-		exprHasFunction(node.SingleJoinDistinctKey, matches) {
+		ExprHasFunction(node.SingleJoinDistinctKey, matches) {
 		return true
 	}
 	if param := node.IndexReaderParam; param != nil {
-		if orderBySpecsHaveFunction(param.OrderBy, matches) || exprHasFunction(param.Limit, matches) ||
-			exprHasFunction(param.GetDistRange().GetLowerBound(), matches) ||
-			exprHasFunction(param.GetDistRange().GetUpperBound(), matches) {
+		if orderBySpecsHaveFunction(param.OrderBy, matches) || ExprHasFunction(param.Limit, matches) ||
+			ExprHasFunction(param.GetDistRange().GetLowerBound(), matches) ||
+			ExprHasFunction(param.GetDistRange().GetUpperBound(), matches) {
 			return true
 		}
 	}
 	for _, col := range node.GetRowsetData().GetCols() {
 		for _, row := range col.GetData() {
-			if exprHasFunction(row.GetExpr(), matches) {
+			if ExprHasFunction(row.GetExpr(), matches) {
+				return true
+			}
+		}
+	}
+	if actions := node.GetPreInsertUkCtx().GetOdkuActions(); actions != nil {
+		for _, list := range [][]*plan.Expr{actions.SourceColumns, actions.OldColumns, actions.UpdateExprs, actions.InsertChecks, actions.UpdateChecks} {
+			if exprsHaveFunction(list, matches) {
 				return true
 			}
 		}
@@ -4453,14 +4461,15 @@ func nodeHasFunction(node *plan.Node, matches func(int32) bool) bool {
 
 func exprsHaveFunction(exprs []*plan.Expr, matches func(int32) bool) bool {
 	for _, expr := range exprs {
-		if exprHasFunction(expr, matches) {
+		if ExprHasFunction(expr, matches) {
 			return true
 		}
 	}
 	return false
 }
 
-func exprHasFunction(expr *plan.Expr, matches func(int32) bool) bool {
+// ExprHasFunction matches resolved function IDs in a bound expression.
+func ExprHasFunction(expr *plan.Expr, matches func(int32) bool) bool {
 	if expr == nil {
 		return false
 	}
@@ -4484,7 +4493,7 @@ func exprHasFunction(expr *plan.Expr, matches func(int32) bool) bool {
 	case *plan.Expr_W:
 		return windowSpecHasFunction(e.W, matches)
 	case *plan.Expr_Sub:
-		return e.Sub != nil && exprHasFunction(e.Sub.Child, matches)
+		return e.Sub != nil && ExprHasFunction(e.Sub.Child, matches)
 	}
 	return false
 }
@@ -4493,7 +4502,7 @@ func windowSpecHasFunction(spec *plan.WindowSpec, matches func(int32) bool) bool
 	if spec == nil {
 		return false
 	}
-	if exprHasFunction(spec.WindowFunc, matches) ||
+	if ExprHasFunction(spec.WindowFunc, matches) ||
 		exprsHaveFunction(spec.PartitionBy, matches) ||
 		orderBySpecsHaveFunction(spec.OrderBy, matches) {
 		return true
@@ -4505,12 +4514,12 @@ func windowSpecHasFunction(spec *plan.WindowSpec, matches func(int32) bool) bool
 }
 
 func frameBoundHasFunction(bound *plan.FrameBound, matches func(int32) bool) bool {
-	return bound != nil && exprHasFunction(bound.Val, matches)
+	return bound != nil && ExprHasFunction(bound.Val, matches)
 }
 
 func orderBySpecsHaveFunction(specs []*plan.OrderBySpec, matches func(int32) bool) bool {
 	for _, spec := range specs {
-		if spec != nil && exprHasFunction(spec.Expr, matches) {
+		if spec != nil && ExprHasFunction(spec.Expr, matches) {
 			return true
 		}
 	}
@@ -4520,8 +4529,8 @@ func orderBySpecsHaveFunction(specs []*plan.OrderBySpec, matches func(int32) boo
 func runtimeFilterSpecsHaveFunction(specs []*plan.RuntimeFilterSpec, matches func(int32) bool) bool {
 	for _, spec := range specs {
 		if spec != nil &&
-			(exprHasFunction(spec.Expr, matches) ||
-				exprHasFunction(spec.BuildExpr, matches)) {
+			(ExprHasFunction(spec.Expr, matches) ||
+				ExprHasFunction(spec.BuildExpr, matches)) {
 			return true
 		}
 	}

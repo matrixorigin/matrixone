@@ -65,3 +65,35 @@ select id, convert_tz(dt, '+00:00', '+01:00') as converted, dt
 from convert_tz_zero_batch order by id;
 drop table convert_tz_zero_batch;
 set sql_mode = @old_sql_mode;
+
+-- Preserve fractional seconds in mixed temporal comparisons and string inputs.
+set @convert_tz_old_time_zone = @@session.time_zone;
+set time_zone = '+00:00';
+drop table if exists convert_tz_precision;
+create table convert_tz_precision(t timestamp(0) primary key, d datetime(6), v varchar(32));
+insert into convert_tz_precision values
+    ('2024-01-02 03:04:05', '2024-01-02 03:04:05.123456', '2024-01-02 03:04:05.123456'),
+    ('2024-01-02 03:04:06', '2024-01-02 03:04:06', '2024-01-02 03:04:06');
+select t = convert_tz('2024-01-02 03:04:05.123456', '+00:00', '+00:00') as eq,
+       t < convert_tz('2024-01-02 03:04:05.123456', '+00:00', '+00:00') as lt,
+       d <=> t as dt_eq_ts, t <=> d as ts_eq_dt,
+       cast(convert_tz(v, '+00:00', '+08:00') as char) as converted
+from convert_tz_precision order by t;
+select count(*) as eq_matches from convert_tz_precision
+where t = convert_tz('2024-01-02 03:04:05.123456', '+00:00', '+00:00');
+select count(*) as lt_matches from convert_tz_precision
+where t < convert_tz('2024-01-02 03:04:05.123456', '+00:00', '+00:00');
+select null <=> null as null_eq_null;
+drop table convert_tz_precision;
+set time_zone = @convert_tz_old_time_zone;
+
+prepare convert_tz_precision_stmt from "select cast(convert_tz(?, '+00:00', '+08:00') as char) as converted";
+set @convert_tz_precision_input = '2024-01-02 03:04:05.123456';
+execute convert_tz_precision_stmt using @convert_tz_precision_input;
+deallocate prepare convert_tz_precision_stmt;
+
+select cast(convert_tz('9999-12-31 23:59:59.500000', '+00:00', '-01:00') as char) as in_range_shift,
+       cast(convert_tz('9999-12-31 23:59:59.500000', '+00:00', '+01:00') as char) as out_of_range_shift;
+select convert_tz('2024-01-02 03:04:05', '+00:00', '+05:+30') is null as positive_signed_minutes,
+       convert_tz('2024-01-02 03:04:05', '+00:00', '-05:+30') is null as negative_signed_minutes,
+       convert_tz('2024-01-02 03:04:05', '+00:00', '+05:-00') is null as signed_zero_minutes;

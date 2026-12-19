@@ -4829,11 +4829,16 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	selectLockMode := lockpb.LockMode_Exclusive
 	if effectiveSelectLockInfo != nil {
 		switch effectiveSelectLockInfo.LockType {
-		case tree.SelectLockForUpdate:
+		case tree.SelectLockForUpdate, tree.SelectLockForShare:
 			builder.isForUpdate = true
-		case tree.SelectLockForShare:
-			builder.isForUpdate = true
-			selectLockMode = lockpb.LockMode_Shared
+			if effectiveSelectLockInfo.LockType == tree.SelectLockForShare {
+				selectLockMode = lockpb.LockMode_Shared
+			}
+			// Nested binders may clear isForUpdate, but their plans can still
+			// contribute scan targets to an enclosing locking SELECT.
+			savedLockingSelect := builder.inLockingSelect
+			builder.inLockingSelect = true
+			defer func() { builder.inLockingSelect = savedLockingSelect }()
 		}
 	}
 
@@ -9542,8 +9547,13 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 	// rows that fall outside the final result set.
 	savedIsForUpdate := builder.isForUpdate
 	builder.isForUpdate = false
+	savedLegacyRightJoinUsingStar := builder.legacyRightJoinUsingStar
+	// Views persisted before MySQL 8.0 RIGHT JOIN USING star ordering omit this
+	// flag and expect the released left-then-right non-common expansion order.
+	builder.legacyRightJoinUsingStar = !viewData.RightJoinUsingStarOrder
 	defer func() {
 		builder.isForUpdate = savedIsForUpdate
+		builder.legacyRightJoinUsingStar = savedLegacyRightJoinUsingStar
 	}()
 
 	source, cleanup, err := builder.appendQueryPublicationMetadata(viewStmt.AsSource, tableDef, obj, snapshot)
@@ -10825,6 +10835,12 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 	if err != nil {
 		return 0, err
 	}
+	if ctx.bindingTree != nil {
+		_, hasUsingClause := tbl.Cond.(*tree.UsingJoinCond)
+		ctx.bindingTree.rightJoinUsingStar = !builder.legacyRightJoinUsingStar &&
+			joinType == plan.Node_RIGHT &&
+			(hasUsingClause || tbl.JoinType == tree.JOIN_TYPE_NATURAL_RIGHT)
+	}
 
 	node := &plan.Node{
 		NodeType:     plan.Node_JOIN,
@@ -10833,7 +10849,13 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 		ExtraOptions: tbl.Option,
 		SpillMem:     builder.joinSpillMem,
 	}
-	nodeID := builder.appendNode(node, ctx)
+	_, hasOn := tbl.Cond.(*tree.OnJoinCond)
+	leftScalarOn := tbl.JoinType == tree.JOIN_TYPE_LEFT && hasOn &&
+		builder.qry.StmtType == plan.Query_SELECT && !builder.isForUpdate && !builder.inLockingSelect
+	nodeID := int32(-1)
+	if !leftScalarOn {
+		nodeID = builder.appendNode(node, ctx)
+	}
 
 	if joinType == plan.Node_INNER {
 		ctx.binder = NewJoinOnBinder(builder, ctx)
@@ -10843,6 +10865,14 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 
 	switch cond := tbl.Cond.(type) {
 	case *tree.OnJoinCond:
+		if leftScalarOn {
+			node.Children[0], node.OnList, err = builder.bindLeftJoinOn(cond.Expr, leftChildID, ctx, leftCtx, rightCtx)
+			if err != nil {
+				return 0, err
+			}
+			return builder.appendNode(node, ctx), nil
+		}
+
 		joinConds, err := splitAndBindCondition(builder, cond.Expr, NoAlias, ctx)
 		if err != nil {
 			return 0, err
@@ -10926,6 +10956,7 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 		}
 	}
 
+	ctx.bindingTree.orderJoinUsingColumns()
 	return nodeID, nil
 }
 

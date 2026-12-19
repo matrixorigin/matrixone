@@ -1,0 +1,287 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/stretchr/testify/require"
+)
+
+func TestUnqualifiedStarJoinUsingOrder(t *testing.T) {
+	tests := []struct {
+		name string
+		sql  string
+		want []string
+	}{
+		{
+			name: "explicit using",
+			sql: "select * from (select 1 as id, 2 as left_only) l " +
+				"right join (select 1 as id, 3 as right_only) r using (id)",
+			want: []string{"id", "right_only", "left_only"},
+		},
+		{
+			name: "natural right",
+			sql: "select * from (select 1 as id, 2 as left_only) l " +
+				"natural right join (select 1 as id, 3 as right_only) r",
+			want: []string{"id", "right_only", "left_only"},
+		},
+		{
+			name: "multiple using columns follow right operand",
+			sql: "select * from (select 1 as a, 2 as b, 10 as left_only) l " +
+				"right join (select 2 as b, 1 as a, 20 as right_only) r using (a, b)",
+			want: []string{"b", "a", "right_only", "left_only"},
+		},
+		{
+			name: "multiple natural columns follow right operand",
+			sql: "select * from (select 1 as a, 2 as b, 10 as left_only) l " +
+				"natural right join (select 2 as b, 1 as a, 20 as right_only) r",
+			want: []string{"b", "a", "right_only", "left_only"},
+		},
+		{
+			name: "merged column leads in the right operand",
+			sql: "select * from (select 1 as a, 2 as b, 10 as left_only) l " +
+				"right join ((select 1 as a, 2 as b, 20 as mid_only) m " +
+				"left join (select 2 as b, 30 as right_only) r using (b)) using (a, b)",
+			want: []string{"b", "a", "mid_only", "right_only", "left_only"},
+		},
+		{
+			name: "left join explicit using preserves clause order",
+			sql: "select * from (select 1 as a, 2 as b, 10 as left_only) l " +
+				"left join (select 2 as b, 1 as a, 20 as right_only) r using (b, a)",
+			want: []string{"b", "a", "left_only", "right_only"},
+		},
+		{
+			name: "inner join explicit using preserves clause order",
+			sql: "select * from (select 1 as a, 2 as b, 10 as left_only) l " +
+				"join (select 2 as b, 1 as a, 20 as right_only) r using (b, a)",
+			want: []string{"b", "a", "left_only", "right_only"},
+		},
+		{
+			name: "nested right join using",
+			sql: "select * from (select 1 as id, 2 as left_only) l " +
+				"right join ((select 1 as id, 3 as mid_only) m " +
+				"left join (select 1 as id, 4 as right_only) r using (id)) using (id)",
+			want: []string{"id", "mid_only", "right_only", "left_only"},
+		},
+		{
+			name: "right join on keeps existing order",
+			sql: "select * from (select 1 as left_id, 2 as left_only) l " +
+				"right join (select 1 as right_id, 3 as right_only) r " +
+				"on l.left_id = r.right_id",
+			want: []string{"left_id", "left_only", "right_id", "right_only"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			optimizer := NewMockOptimizer(false)
+			p, err := runOneStmt(optimizer, t, test.sql)
+			require.NoError(t, err)
+			require.Equal(t, test.want, p.GetQuery().Headings)
+		})
+	}
+}
+
+type restoreViewOrderMockCompilerContext struct {
+	*MockCompilerContext
+	rootSQL                  string
+	legacyRightJoinUsingStar bool
+}
+
+func (c *restoreViewOrderMockCompilerContext) GetRootSql() string {
+	return c.rootSQL
+}
+
+func (c *restoreViewOrderMockCompilerContext) GetRestoreViewLegacyRightJoinUsingStar() bool {
+	return c.legacyRightJoinUsingStar
+}
+
+func TestRightJoinUsingViewUpgradeCompatibility(t *testing.T) {
+	newTables := func() *MockCompilerContext {
+		ctx := NewMockCompilerContext(true)
+		intTyp := plan.Type{Id: int32(types.T_int32), Width: 32}
+		ctx.objects["l"] = &ObjectRef{SchemaName: ctx.DefaultDatabase(), ObjName: "l"}
+		ctx.tables["l"] = &TableDef{
+			Name:      "l",
+			DbName:    ctx.DefaultDatabase(),
+			TableType: catalog.SystemOrdinaryRel,
+			Cols: []*ColDef{
+				{Name: "id", Typ: intTyp},
+				{Name: "left_value", Typ: intTyp},
+			},
+		}
+		ctx.objects["r"] = &ObjectRef{SchemaName: ctx.DefaultDatabase(), ObjName: "r"}
+		ctx.tables["r"] = &TableDef{
+			Name:      "r",
+			DbName:    ctx.DefaultDatabase(),
+			TableType: catalog.SystemOrdinaryRel,
+			Cols: []*ColDef{
+				{Name: "id", Typ: intTyp},
+				{Name: "right_value", Typ: intTyp},
+			},
+		}
+		return ctx
+	}
+
+	addView := func(ctx *MockCompilerContext, name string, data ViewData, colNames []string) {
+		t.Helper()
+		raw, err := json.Marshal(data)
+		require.NoError(t, err)
+		intTyp := plan.Type{Id: int32(types.T_int32), Width: 32}
+		cols := make([]*ColDef, len(colNames))
+		for i, col := range colNames {
+			cols[i] = &ColDef{Name: col, Typ: intTyp}
+		}
+		ctx.objects[name] = &ObjectRef{SchemaName: ctx.DefaultDatabase(), ObjName: name}
+		ctx.tables[name] = &TableDef{
+			Name:      name,
+			DbName:    ctx.DefaultDatabase(),
+			TableType: catalog.SystemViewRel,
+			Cols:      cols,
+			ViewSql:   &plan.ViewDef{View: string(raw)},
+		}
+	}
+
+	buildSelect := func(t *testing.T, ctx CompilerContext, sql string) *Query {
+		t.Helper()
+		stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		p, err := BuildPlan(ctx, stmt, false)
+		require.NoError(t, err)
+		return p.GetQuery()
+	}
+
+	resolveProjectedSources := func(t *testing.T, q *Query) []string {
+		t.Helper()
+		var trace func(nodeID int32, expr *Expr) string
+		trace = func(nodeID int32, expr *Expr) string {
+			col := expr.GetCol()
+			if col == nil {
+				return ""
+			}
+			node := q.Nodes[nodeID]
+			if node.NodeType == plan.Node_TABLE_SCAN && node.TableDef != nil {
+				return node.TableDef.Name + "." + node.TableDef.Cols[col.ColPos].Name
+			}
+			if len(node.Children) == 0 {
+				return col.Name
+			}
+			childID := node.Children[col.RelPos]
+			child := q.Nodes[childID]
+			if child.NodeType == plan.Node_TABLE_SCAN && child.TableDef != nil {
+				return child.TableDef.Name + "." + child.TableDef.Cols[col.ColPos].Name
+			}
+			if len(child.ProjectList) > int(col.ColPos) {
+				return trace(childID, child.ProjectList[col.ColPos])
+			}
+			return trace(childID, expr)
+		}
+		rootID := q.Steps[len(q.Steps)-1]
+		root := q.Nodes[rootID]
+		names := make([]string, len(root.ProjectList))
+		for i, expr := range root.ProjectList {
+			names[i] = trace(rootID, expr)
+		}
+		return names
+	}
+
+	t.Run("legacy aliased view preserves released ordinal mapping", func(t *testing.T) {
+		ctx := newTables()
+		addView(ctx, "v_legacy", ViewData{
+			Stmt:            "create view v_legacy (id, left_value, right_value) as select * from l right join r using (id)",
+			DefaultDatabase: ctx.DefaultDatabase(),
+			SecurityType:    "DEFINER",
+		}, []string{"id", "left_value", "right_value"})
+
+		q := buildSelect(t, ctx, "select left_value, right_value from v_legacy")
+		require.Equal(t, []string{"left_value", "right_value"}, q.Headings)
+		require.Equal(t, []string{"l.left_value", "r.right_value"}, resolveProjectedSources(t, q))
+	})
+
+	t.Run("fresh view creation stamps flag and uses MySQL 8.0 order", func(t *testing.T) {
+		const createSQL = "create view v_fresh (id, right_value, left_value) as select * from l right join r using (id)"
+		ctx := &restoreViewOrderMockCompilerContext{
+			MockCompilerContext: newTables(),
+			rootSQL:             createSQL,
+		}
+		stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, createSQL, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+
+		p, err := BuildPlan(ctx, stmt, false)
+		require.NoError(t, err)
+		def := p.GetDdl().GetCreateView().GetTableDef()
+		var data ViewData
+		require.NoError(t, json.Unmarshal([]byte(def.GetViewSql().GetView()), &data))
+		require.True(t, data.RightJoinUsingStarOrder)
+
+		def.DbName = ctx.DefaultDatabase()
+		def.TableType = catalog.SystemViewRel
+		ctx.objects["v_fresh"] = &ObjectRef{SchemaName: ctx.DefaultDatabase(), ObjName: "v_fresh"}
+		ctx.tables["v_fresh"] = def
+
+		q := buildSelect(t, ctx, "select right_value, left_value from v_fresh")
+		require.Equal(t, []string{"right_value", "left_value"}, q.Headings)
+		require.Equal(t, []string{"r.right_value", "l.left_value"}, resolveProjectedSources(t, q))
+	})
+
+	t.Run("restore of legacy view keeps legacy order and omits flag", func(t *testing.T) {
+		const createSQL = "create view v_restored as select * from l right join r using (id)"
+		ctx := &restoreViewOrderMockCompilerContext{
+			MockCompilerContext:      newTables(),
+			rootSQL:                  createSQL,
+			legacyRightJoinUsingStar: true,
+		}
+		stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, createSQL, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+
+		p, err := BuildPlan(ctx, stmt, false)
+		require.NoError(t, err)
+		def := p.GetDdl().GetCreateView().GetTableDef()
+		require.Equal(t, []string{"id", "left_value", "right_value"}, []string{def.Cols[0].Name, def.Cols[1].Name, def.Cols[2].Name})
+		require.NotContains(t, def.GetViewSql().GetView(), "right_join_using_star_order")
+
+		var data ViewData
+		require.NoError(t, json.Unmarshal([]byte(def.GetViewSql().GetView()), &data))
+		require.False(t, data.RightJoinUsingStarOrder)
+
+		// Also check dependency collection honors the restore legacy flag cleanly.
+		_, err = CollectRestoreViewDependencies(ctx, stmt.(*tree.CreateView), nil, nil)
+		require.NoError(t, err)
+	})
+
+	t.Run("outer fresh right join using over legacy view does not leak legacy order", func(t *testing.T) {
+		ctx := newTables()
+		addView(ctx, "v_legacy", ViewData{
+			Stmt:            "create view v_legacy (id, left_value, right_value) as select * from l right join r using (id)",
+			DefaultDatabase: ctx.DefaultDatabase(),
+			SecurityType:    "DEFINER",
+		}, []string{"id", "left_value", "right_value"})
+
+		q := buildSelect(t, ctx, "select * from v_legacy right join (select 1 as id, 30 as extra_value) x using (id)")
+		require.Equal(t, []string{"id", "extra_value", "left_value", "right_value"}, q.Headings)
+	})
+}

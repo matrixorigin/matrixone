@@ -32,3 +32,10 @@ a    sha2(a, 0)
 网络安全    d4443b35a832768cd6211c9e45dc2ccfaca10b5203fd1f02ad500982942f9897
 database    3549b0028b75d981cdda2e573e9cb49dedc200185876df299f912b79f69dabd8
 null    null
+drop table if exists sha2_wide;
+create table sha2_wide (t mediumtext, b mediumblob);
+insert into sha2_wide values (concat(repeat('a',65535),'b'),concat(repeat('a',65535),'c'));
+select octet_length(t) as bytes_t, sha2(t,256) as hash_t, sha2(b,256) as hash_b from sha2_wide;
+bytes_t    hash_t    hash_b
+65536    daa52f7cd7cfb42355ad9e6ee312f197f96fbabf15ebf96317122156282be694    e0c62c69b96b65ee56a29aac90807ddd3520addb3a76717abd9ad2da3d6b1d57
+drop table sha2_wide;

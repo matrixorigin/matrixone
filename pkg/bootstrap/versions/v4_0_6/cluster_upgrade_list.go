@@ -18,6 +18,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 )
@@ -29,6 +30,17 @@ const retiredKafkaSinkTaskCode = 4
 
 var clusterUpgEntries = []versions.UpgradeEntry{
 	retireKafkaSinkDaemonTasks,
+	createBranchRestoreOrigins,
+}
+
+var createBranchRestoreOrigins = versions.UpgradeEntry{
+	Schema:    catalog.MO_CATALOG,
+	TableName: catalog.MO_BRANCH_ORIGIN,
+	UpgType:   versions.CREATE_NEW_TABLE,
+	UpgSql:    frontend.MoCatalogBranchRestoreOriginDDL,
+	CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
+		return versions.CheckTableDefinition(txn, accountID, catalog.MO_CATALOG, catalog.MO_BRANCH_ORIGIN)
+	},
 }
 
 var retireKafkaSinkDaemonTasks = versions.UpgradeEntry{

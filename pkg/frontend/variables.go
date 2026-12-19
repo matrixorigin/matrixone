@@ -1173,10 +1173,14 @@ func (ses *Session) setNames(ctx context.Context, charset, collation string, exp
 
 func canonicalSystemVariableName(name string) string {
 	name = strings.ToLower(name)
-	if name == "innodb_lock_wait_timeout" {
+	switch name {
+	case "innodb_lock_wait_timeout":
 		return "lock_wait_timeout"
+	case "tx_read_only":
+		return "transaction_read_only"
+	default:
+		return name
 	}
-	return name
 }
 
 func init() {

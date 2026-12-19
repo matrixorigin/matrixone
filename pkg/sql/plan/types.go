@@ -271,15 +271,17 @@ type BaseOptimizer struct {
 }
 
 type ViewData struct {
-	Stmt            string
-	DefaultDatabase string
-	SQLMode         *string `json:"sql_mode,omitempty"`
-	SecurityType    string  `json:"security_type,omitempty"`
+	Stmt                    string
+	DefaultDatabase         string
+	SQLMode                 *string `json:"sql_mode,omitempty"`
+	SecurityType            string  `json:"security_type,omitempty"`
+	RightJoinUsingStarOrder bool    `json:"right_join_using_star_order,omitempty"`
 }
 
 type QueryBuilder struct {
 	viewDependencySnapshot           *Snapshot
 	resolveRestoreViewSubscription   func(string) (*SubscriptionMeta, error)
+	legacyRightJoinUsingStar         bool
 	queryPublication                 *queryPublicationBinding
 	queryPublicationOutputs          map[int32][]*plan.QueryPublicationResultColumn
 	queryPublicationEnumOrdinals     map[[2]int32]*plan.QueryPublicationResultColumn
@@ -355,6 +357,7 @@ type QueryBuilder struct {
 	mysqlCompatible       bool
 	noUnsignedSubtraction bool
 	isForUpdate           bool // if it's a query plan for update
+	inLockingSelect       bool // includes enclosing SELECTs while binding nested queries
 	isRestore             bool
 	isRestoreByTs         bool
 	isSkipResolveTableDef bool
@@ -696,6 +699,12 @@ type BindingTreeNode struct {
 
 	left  *BindingTreeNode
 	right *BindingTreeNode
+
+	// rightJoinUsingStar records the SQL surface order for an explicit
+	// RIGHT JOIN ... USING or NATURAL RIGHT JOIN. The merged columns are
+	// emitted before this node's children; the preserved right child then
+	// precedes the left child for an unqualified star.
+	rightJoinUsingStar bool
 }
 
 type Binder interface {

@@ -2751,7 +2751,7 @@ set_transaction_stmt:
 |   SET SESSION TRANSACTION transaction_characteristic_list
     {
         $$ = &tree.SetTransaction{
-            Global: false,
+            Session: true,
             CharacterList: $4,
             }
     }
@@ -2996,17 +2996,17 @@ var_assignment:
 |   AT_AT_ID equal_or_assignment set_expr
     {
         v := strings.ToLower($1)
-		var isGlobal bool
-		if strings.HasPrefix(v, "global.") {
-			isGlobal = true
+		isGlobal := strings.HasPrefix(v, "global.")
+		if isGlobal {
 			v = strings.TrimPrefix(v, "global.")
 		} else if strings.HasPrefix(v, "session.") {
 			v = strings.TrimPrefix(v, "session.")
 		} else if strings.HasPrefix(v, "local.") {
 			v = strings.TrimPrefix(v, "local.")
-		} 
+		}
         $$ = &tree.VarAssignmentExpr{
             System: true,
+            Unqualified: !strings.Contains($1, "."),
             Global: isGlobal,
             Name: v,
             Value: $3,
