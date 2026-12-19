@@ -230,6 +230,65 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 			_, err = conn.ExecContext(ctx, "update sort_direction set dir = 1")
 			require.NoError(t, err)
 			check("same_level_with", insert+subject+local+pickOrder, "2")
+
+			// A terminal SELECT owns this WITH directly. The later sibling q is
+			// masked while r expands, and a nonrecursive q can read the outer q.
+			const terminalOuter = "with q as (select 9 as v) "
+			const terminalLater = carry + ", r as (select * from q), q as (select 8 as v) "
+			const terminalSelf = carry + ", q as (select * from q) "
+			const terminalQualifiedTail = " cross join (select 2 as i, 20 as k) as src)" +
+				" order by k * (select max(dir) from sort_direction) limit 1"
+			const terminalBareTail = " cross join (select 2 as i, 20 as __mo_filepath) as src)" +
+				" order by __mo_filepath * (select max(dir) from sort_direction) limit 1"
+			checkPage("terminal_later_qualified", terminalOuter,
+				terminalLater+"select r.*, src.i from r"+terminalQualifiedTail, "dst2", "v, i", "9:2")
+			checkPage("terminal_later_bare", terminalOuter,
+				terminalLater+"select * from r"+terminalBareTail, "dst2", "v, i", "9:2")
+			checkPage("terminal_self_qualified", terminalOuter,
+				terminalSelf+"select q.*, src.i from q"+terminalQualifiedTail, "dst2", "v, i", "9:2")
+			checkPage("terminal_self_bare", terminalOuter,
+				terminalSelf+"select * from q"+terminalBareTail, "dst2", "v, i", "9:2")
+
+			t.Run("terminal_missing_outer_q", func(t *testing.T) {
+				_, err := conn.ExecContext(ctx, "truncate table dst2")
+				require.NoError(t, err)
+				_, err = conn.ExecContext(ctx, insert+terminalLater+"select r.*, src.i from r"+terminalQualifiedTail)
+				require.Error(t, err)
+				var count int
+				require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from dst2").Scan(&count))
+				require.Zero(t, count)
+			})
+
+			// With no enclosing q, the same declaration must fall through to a
+			// physical table and must not capture its later sibling.
+			_, err = conn.ExecContext(ctx, "create table q(v int)")
+			require.NoError(t, err)
+			_, err = conn.ExecContext(ctx, "insert into q values (7)")
+			require.NoError(t, err)
+			checkRows("terminal_catalog_fallback_select", terminalLater+"select r.*, src.i from r"+terminalQualifiedTail, "", "7:2")
+			checkRows("terminal_catalog_fallback_insert", "insert into dst2(v, i) "+terminalLater+"select r.*, src.i from r"+terminalQualifiedTail, "dst2", "7:2")
+			_, err = conn.ExecContext(ctx, "drop table q")
+			require.NoError(t, err)
+			_, err = conn.ExecContext(ctx, "create table sort_rows(a int, b int)")
+			require.NoError(t, err)
+			defer conn.ExecContext(ctx, "drop table sort_rows")
+			_, err = conn.ExecContext(ctx, "insert into sort_rows values (1, 2), (1, 3), (2, 1)")
+			require.NoError(t, err)
+
+			// A nested declaration remains distinct from its enclosing WITH while
+			// the inner page is composed and then limited by the outer page.
+			const nestedWith = "(with inner_b as (select 1 as i union all select 2) " +
+				"select outer_a.v, inner_b.i from outer_a cross join inner_b " +
+				"order by inner_b.i desc limit 2) limit 1"
+			checkPage("nested_with_declarations", "with outer_a as (select 9 as v) ", nestedWith,
+				"dst2", "v, i", "9:2")
+
+			// DISTINCT carries a projected sort key directly through the terminal
+			// WITH. This exercises the path without an extra WITH carrier.
+			const distinctTerminal = "(with sort_rows as (select -1 as b) " +
+				"select distinct insert_source_pagination.sort_rows.a from insert_source_pagination.sort_rows limit 2) " +
+				"order by insert_source_pagination.sort_rows.a * (select max(b) from sort_rows) desc limit 1"
+			checkPage("terminal_distinct_projected_carry", "", distinctTerminal, "dst", "i", "2")
 		})
 		const source = "(select 2 as i union all select 1 union all select 3)"
 		for _, tc := range []struct {

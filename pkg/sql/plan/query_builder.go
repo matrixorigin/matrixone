@@ -7401,7 +7401,9 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		cur = content
 	}
 	inner := cur
-	withHosted := false
+	// A terminal select owns its authored WITH directly. Keep that declaration
+	// on the subject instead of creating a second synthetic owner around it.
+	withHosted := inner == s && s.With != nil
 	// adoptAuthoredPageClauses applies one pagination stage's ORDER BY (and
 	// its LIMIT) directly onto a clone of a pure, clause-free paren subject
 	// chain. A stage's ORDER BY is authored beside the subject, so its bare
@@ -8059,6 +8061,17 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 			}
 		}
 		var scopes []*tree.With
+		appendScope := func(with *tree.With) {
+			if with == nil {
+				return
+			}
+			for _, existing := range scopes {
+				if existing == with {
+					return
+				}
+			}
+			scopes = append(scopes, with)
+		}
 		var chainScopes []*tree.With
 		chainWalk := subject
 		for {
@@ -8072,13 +8085,11 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 			chainWalk = ptScopes.Select
 		}
 		for i := len(chainScopes) - 1; i >= 0; i-- {
-			scopes = append(scopes, chainScopes[i])
+			appendScope(chainScopes[i])
 		}
-		if regionWith != nil {
-			scopes = append(scopes, regionWith)
-		}
-		if region != nil && region.With != nil {
-			scopes = append(scopes, region.With)
+		appendScope(regionWith)
+		if region != nil {
+			appendScope(region.With)
 		}
 		// A declaration body's own nested WITH
 		// is its innermost scope - findCTE binds it before any enclosing
@@ -9123,7 +9134,13 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 					orderScopes = append(orderScopes, stages[j].with)
 				}
 			}
-			if clone, memo, trimForStage, qualRenames, ok := carryUnprojectedSortNames(inner, orderBy, captureOrigins, s, stageWith, orderScopes); ok {
+			carryRegion := s
+			if withHosted {
+				// inner already carries s.With. Adding the region again would
+				// expose the later sibling during carry-name proof.
+				carryRegion = nil
+			}
+			if clone, memo, trimForStage, qualRenames, ok := carryUnprojectedSortNames(inner, orderBy, captureOrigins, carryRegion, stageWith, orderScopes); ok {
 				inner = clone
 				if captureOrigins && len(memo) > 0 {
 					if clauseMemo == nil {
