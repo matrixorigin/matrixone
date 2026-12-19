@@ -327,5 +327,140 @@ func TestUnicodeCollationConsumerContract(t *testing.T) {
 		require.Error(t, err)
 		_, err = db.ExecContext(ctx, "insert into utf8mb3_write values (unhex('30fbc130ffff20'))")
 		require.Error(t, err)
+
+		// Issue #34272: WordPress wp_options DDL combines a utf8mb4_unicode_ci
+		// UNIQUE KEY with a regular secondary KEY on a Unicode-collated column.
+		exec(`CREATE TABLE c_wp_20_options (
+			option_id bigint(20) unsigned NOT NULL auto_increment,
+			option_name varchar(191) NOT NULL default '',
+			option_value longtext NOT NULL,
+			autoload varchar(20) NOT NULL default 'yes',
+			PRIMARY KEY (option_id),
+			UNIQUE KEY option_name (option_name),
+			KEY autoload (autoload)
+		) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`)
+
+		// SHOW CREATE TABLE and CREATE TABLE ... LIKE preserve the mixed
+		// V1 unique + regular secondary index contract.
+		var shownName, shownDDL string
+		require.NoError(t, db.QueryRowContext(ctx, "show create table c_wp_20_options").Scan(&shownName, &shownDDL))
+		require.Equal(t, "c_wp_20_options", shownName)
+		require.Contains(t, shownDDL, "UNIQUE KEY `option_name`")
+		require.Contains(t, shownDDL, "KEY `autoload`")
+		exec("create table c_wp_20_options_like like c_wp_20_options")
+
+		// INSERT enforces UCA400 uniqueness on option_name (case, accent,
+		// trailing space) while maintaining the autoload secondary index.
+		exec("insert into c_wp_20_options (option_name, option_value, autoload) values ('SiteURL', 'https://a.example', 'yes'), ('café', 'coffee', 'no')")
+		_, err = db.ExecContext(ctx, "insert into c_wp_20_options (option_name, option_value, autoload) values ('siteurl', 'https://dup.example', 'yes')")
+		require.Error(t, err)
+		_, err = db.ExecContext(ctx, "insert into c_wp_20_options (option_name, option_value, autoload) values ('cafe', 'dup', 'no')")
+		require.Error(t, err)
+		_, err = db.ExecContext(ctx, "insert into c_wp_20_options (option_name, option_value, autoload) values ('SiteURL ', 'https://pad.example', 'yes')")
+		require.Error(t, err)
+		require.Equal(t, 2, queryCount("select count(*) from c_wp_20_options"))
+
+		// SELECT on both option_name and autoload preserves case-insensitive
+		// utf8mb4_unicode_ci semantics (not corrupted by binary secondary index).
+		require.Equal(t, []string{"https://a.example"}, queryStrings("select option_value from c_wp_20_options where option_name = 'siteurl'"))
+		require.Equal(t, []string{"https://a.example"}, queryStrings("select option_value from c_wp_20_options where option_name = 'SITEURL '"))
+		require.Equal(t, []string{"SiteURL"}, queryStrings("select option_name from c_wp_20_options where autoload = 'yes'"))
+		require.Equal(t, []string{"SiteURL"}, queryStrings("select option_name from c_wp_20_options where autoload = 'YES'"))
+		require.Equal(t, []string{"café"}, queryStrings("select option_name from c_wp_20_options where autoload = 'NO '"))
+
+		// INSERT IGNORE skips UCA400 duplicate cleanly.
+		exec("insert ignore into c_wp_20_options (option_name, option_value, autoload) values ('SITEURL', 'ignored', 'no'), ('blogname', 'My Blog', 'yes')")
+		require.Equal(t, 3, queryCount("select count(*) from c_wp_20_options"))
+		require.Equal(t, []string{"https://a.example"}, queryStrings("select option_value from c_wp_20_options where option_name = 'siteurl'"))
+
+		// ON DUPLICATE KEY UPDATE updates option_value and autoload cleanly.
+		exec("insert into c_wp_20_options (option_name, option_value, autoload) values ('siteurl', 'https://b.example', 'auto') on duplicate key update option_value = values(option_value), autoload = values(autoload)")
+		require.Equal(t, 3, queryCount("select count(*) from c_wp_20_options"))
+		require.Equal(t, []string{"https://b.example"}, queryStrings("select option_value from c_wp_20_options where option_name = 'SiteURL'"))
+		require.Equal(t, []string{"SiteURL"}, queryStrings("select option_name from c_wp_20_options where autoload = 'AUTO'"))
+		require.Equal(t, []string{"blogname"}, queryStrings("select option_name from c_wp_20_options where autoload = 'YES'"))
+
+		// REPLACE INTO replaces conflicting Unicode unique row both with an
+		// explicit autoload value and with the omitted DEFAULT 'yes'.
+		exec("replace into c_wp_20_options (option_name, option_value, autoload) values ('CAFE', 'espresso', 'on')")
+		require.Equal(t, 3, queryCount("select count(*) from c_wp_20_options"))
+		require.Equal(t, []string{"espresso"}, queryStrings("select option_value from c_wp_20_options where option_name = 'café'"))
+		require.Equal(t, []string{"CAFE"}, queryStrings("select option_name from c_wp_20_options where autoload = 'ON'"))
+		exec("replace into c_wp_20_options (option_name, option_value) values ('BLOGNAME', 'Renamed Blog')")
+		require.Equal(t, 3, queryCount("select count(*) from c_wp_20_options"))
+		require.Equal(t, []string{"Renamed Blog"}, queryStrings("select option_value from c_wp_20_options where option_name = 'blogname'"))
+		require.Equal(t, []string{"BLOGNAME"}, queryStrings("select option_name from c_wp_20_options where autoload = 'YES'"))
+
+		// UPDATE: option_value only, autoload only, option_name only, and both.
+		exec("update c_wp_20_options set option_value = 'https://c.example' where option_name = 'siteurl'")
+		require.Equal(t, []string{"https://c.example"}, queryStrings("select option_value from c_wp_20_options where option_name = 'SITEURL'"))
+		exec("update c_wp_20_options set autoload = 'off' where option_name = 'siteurl'")
+		require.Equal(t, []string{"SiteURL"}, queryStrings("select option_name from c_wp_20_options where autoload = 'OFF'"))
+		require.Equal(t, 0, queryCount("select count(*) from c_wp_20_options where autoload = 'AUTO'"))
+		exec("update c_wp_20_options set option_name = 'home', autoload = 'yes' where option_name = 'SITEURL'")
+		require.Equal(t, 0, queryCount("select count(*) from c_wp_20_options where option_name = 'siteurl'"))
+		require.Equal(t, []string{"BLOGNAME", "home"}, queryStrings("select option_name from c_wp_20_options where autoload = 'YES' order by option_name"))
+		// Re-inserting freed option_name succeeds after UPDATE moved it.
+		exec("insert into c_wp_20_options (option_name, option_value, autoload) values ('siteurl', 'https://new.example', 'no')")
+		require.Equal(t, 4, queryCount("select count(*) from c_wp_20_options"))
+
+		// DELETE removes both unique and secondary index rows cleanly.
+		exec("delete from c_wp_20_options where option_name = 'HOME'")
+		require.Equal(t, 3, queryCount("select count(*) from c_wp_20_options"))
+		require.Equal(t, []string{"BLOGNAME"}, queryStrings("select option_name from c_wp_20_options where autoload = 'YES'"))
+		exec("insert into c_wp_20_options (option_name, option_value, autoload) values ('Home', 'https://home.example', 'yes')")
+		require.Equal(t, 4, queryCount("select count(*) from c_wp_20_options"))
+
+		// Allowed non-index ALTER TABLE works; index mutations stay fail-closed.
+		exec("alter table c_wp_20_options comment = 'wordpress options'")
+		exec("alter table c_wp_20_options add column extra int default 0")
+		require.Equal(t, 4, queryCount("select count(*) from c_wp_20_options"))
+		_, err = db.ExecContext(ctx, "alter table c_wp_20_options add index idx_extra (extra)")
+		require.Error(t, err)
+		_, err = db.ExecContext(ctx, "alter table c_wp_20_options drop index autoload")
+		require.Error(t, err)
+		_, err = db.ExecContext(ctx, "drop index autoload on c_wp_20_options")
+		require.Error(t, err)
+		_, err = db.ExecContext(ctx, "create index idx_extra on c_wp_20_options (extra)")
+		require.Error(t, err)
+
+		// TRUNCATE TABLE resets base + unique + secondary index tables cleanly.
+		exec("truncate table c_wp_20_options")
+		require.Equal(t, 0, queryCount("select count(*) from c_wp_20_options"))
+		exec("insert into c_wp_20_options (option_name, option_value, autoload) values ('siteurl', 'https://after-truncate.example', 'yes')")
+		require.Equal(t, []string{"https://after-truncate.example"}, queryStrings("select option_value from c_wp_20_options where option_name = 'SITEURL' and autoload = 'YES'"))
+
+		// Mixed secondary indexes on a V1 table: nullable Unicode secondary,
+		// composite secondary, prefix secondary, and non-Unicode int secondary.
+		exec(`create table v1_secondary_variants (
+			id int primary key,
+			u varchar(64) collate utf8mb4_unicode_ci unique,
+			s varchar(32) collate utf8mb4_unicode_ci,
+			doc longtext collate utf8mb4_unicode_ci,
+			n int,
+			key k_s (s),
+			key k_sn (s, n),
+			key k_doc (doc(8)),
+			key k_n (n)
+		)`)
+		exec("insert into v1_secondary_variants values (1, 'Alpha', 'Yes', 'Hello World', 10), (2, 'Beta', null, 'Other Text', 20), (3, 'Gamma', 'YES', null, null)")
+		_, err = db.ExecContext(ctx, "insert into v1_secondary_variants values (4, 'alpha', 'No', 'dup', 30)")
+		require.Error(t, err)
+		require.Equal(t, []string{"1", "3"}, queryStrings("select id from v1_secondary_variants where s = 'yes' order by id"))
+		require.Equal(t, []string{"2"}, queryStrings("select id from v1_secondary_variants where s is null"))
+		require.Equal(t, []string{"1"}, queryStrings("select id from v1_secondary_variants where n = 10"))
+		require.Equal(t, []string{"1", "2"}, queryStrings("select id from v1_secondary_variants where n < 25 order by id"))
+		require.Equal(t, []string{"3"}, queryStrings("select id from v1_secondary_variants where n is null"))
+		exec("update v1_secondary_variants set s = 'No', n = 15, doc = 'Updated Doc' where id = 2")
+		require.Equal(t, []string{"2"}, queryStrings("select id from v1_secondary_variants where s = 'NO' and n = 15"))
+		exec("delete from v1_secondary_variants where id = 2")
+		require.Equal(t, 2, queryCount("select count(*) from v1_secondary_variants"))
+		require.Equal(t, 0, queryCount("select count(*) from v1_secondary_variants where n = 15"))
+
+		// Non-B-tree index kinds remain guarded alongside native Unicode unique.
+		_, err = db.ExecContext(ctx, "create table v1_fulltext_rejected (id int primary key, u varchar(32) collate utf8mb4_unicode_ci unique, doc text, fulltext key ft_doc (doc))")
+		require.Error(t, err)
+		_, err = db.ExecContext(ctx, "create table v1_master_rejected (id int primary key, u varchar(32) collate utf8mb4_unicode_ci unique, s varchar(32), key mk_s using master (s))")
+		require.Error(t, err)
 	})
 }

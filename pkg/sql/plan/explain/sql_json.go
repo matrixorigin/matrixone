@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"strconv"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
@@ -34,13 +36,21 @@ type sqlJSONPlan struct {
 }
 
 type sqlJSONQueryBlock struct {
-	SelectID int           `json:"select_id"`
-	Table    *sqlJSONTable `json:"table,omitempty"`
+	SelectID   int                   `json:"select_id"`
+	Table      *sqlJSONTable         `json:"table,omitempty"`
+	NestedLoop []sqlJSONNestedLoopEl `json:"nested_loop,omitempty"`
+}
+
+type sqlJSONNestedLoopEl struct {
+	Table *sqlJSONTable `json:"table"`
 }
 
 type sqlJSONTable struct {
-	TableName         string `json:"table_name"`
-	AttachedCondition string `json:"attached_condition,omitempty"`
+	TableName         string   `json:"table_name"`
+	AccessType        string   `json:"access_type,omitempty"`
+	PossibleKeys      []string `json:"possible_keys,omitempty"`
+	Key               string   `json:"key,omitempty"`
+	AttachedCondition string   `json:"attached_condition,omitempty"`
 }
 
 type sqlJSONMatrixOne struct {
@@ -187,11 +197,9 @@ func BuildSQLJSONPlan(ctx context.Context, query *plan.Query) ([]byte, error) {
 		builder.edges = make([]sqlJSONEdge, 0)
 	}
 	result.MatrixOne.Edges = builder.edges
-	table, err := builder.singleTable()
-	if err != nil {
+	if err := builder.populateQueryBlock(&result.QueryBlock); err != nil {
 		return nil, err
 	}
-	result.QueryBlock.Table = table
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -273,6 +281,9 @@ func (b *sqlJSONPlanBuilder) visit(node *plan.Node) error {
 }
 
 func (b *sqlJSONPlanBuilder) operator(node *plan.Node) string {
+	if node != nil && node.NodeType == plan.Node_TABLE_SCAN && node.IndexScanInfo.IsIndexScan {
+		return IndexTableScan
+	}
 	name, err := NewMarshalNodeImpl(node).GetNodeName(b.ctx)
 	if err == nil && name != "" {
 		return name
@@ -483,40 +494,1029 @@ func sqlJSONLimitExpressions(node *plan.Node) []*plan.Expr {
 	return exprs
 }
 
-func (b *sqlJSONPlanBuilder) singleTable() (*sqlJSONTable, error) {
-	var scan *plan.Node
-	for _, node := range b.nodes {
-		id, err := strconv.ParseInt(node.ID, 10, 32)
-		if err != nil {
-			return nil, err
-		}
-		candidate := b.byID[int32(id)]
-		if !sqlJSONIsTableScan(candidate) {
+type sqlJSONTableAccess struct {
+	baseScan     *plan.Node
+	indexScan    *plan.Node
+	drivenByJoin bool
+	joinKeyCols  map[string]struct{}
+	joinIdxKey   bool
+}
+
+type sqlJSONQueryBlockCollector struct {
+	builder       *sqlJSONPlanBuilder
+	visited       map[int32]bool
+	consumedSteps map[int32]bool
+	hasUserJoin   bool
+}
+
+func (b *sqlJSONPlanBuilder) populateQueryBlock(qb *sqlJSONQueryBlock) error {
+	if qb == nil || len(b.query.Steps) == 0 {
+		return nil
+	}
+	collector := &sqlJSONQueryBlockCollector{
+		builder:       b,
+		visited:       make(map[int32]bool, len(b.nodes)),
+		consumedSteps: make(map[int32]bool, len(b.query.Steps)),
+	}
+	var accesses []*sqlJSONTableAccess
+	// Start from the final output step so SINK_SCAN joins preserve join order,
+	// then include any remaining unconsumed steps.
+	lastStep := len(b.query.Steps) - 1
+	collector.consumedSteps[int32(lastStep)] = true
+	if root := b.resolveRoot(b.query.Steps[lastStep]); root != nil {
+		accesses = append(accesses, collector.collect(root)...)
+	}
+	for i := 0; i < lastStep; i++ {
+		if collector.consumedSteps[int32(i)] {
 			continue
 		}
-		if scan != nil {
-			return nil, nil
+		if root := b.resolveRoot(b.query.Steps[i]); root != nil {
+			accesses = append(accesses, collector.collect(root)...)
 		}
-		scan = candidate
 	}
-	if scan == nil {
+
+	tables := make([]*sqlJSONTable, 0, len(accesses))
+	for _, access := range accesses {
+		tbl, err := b.buildQueryBlockTable(access)
+		if err != nil {
+			return err
+		}
+		if tbl != nil {
+			tables = append(tables, tbl)
+		}
+	}
+
+	switch {
+	case len(tables) == 1:
+		qb.Table = tables[0]
+	case len(tables) > 1 && collector.hasUserJoin:
+		qb.NestedLoop = make([]sqlJSONNestedLoopEl, len(tables))
+		for i, tbl := range tables {
+			qb.NestedLoop[i] = sqlJSONNestedLoopEl{Table: tbl}
+		}
+	}
+	return nil
+}
+
+func (c *sqlJSONQueryBlockCollector) collect(node *plan.Node) []*sqlJSONTableAccess {
+	if node == nil || c.visited[node.NodeId] {
+		return nil
+	}
+	c.visited[node.NodeId] = true
+
+	switch node.NodeType {
+	case plan.Node_TABLE_SCAN, plan.Node_EXTERNAL_SCAN, plan.Node_MATERIAL_SCAN:
+		if node.IndexScanInfo.IsIndexScan {
+			return []*sqlJSONTableAccess{{indexScan: node}}
+		}
+		if isInternalHiddenIndexScan(node) {
+			return nil
+		}
+		return []*sqlJSONTableAccess{{baseScan: node}}
+
+	case plan.Node_SINK_SCAN:
+		var accesses []*sqlJSONTableAccess
+		for _, step := range node.SourceStep {
+			if step < 0 || int(step) >= len(c.builder.query.Steps) {
+				continue
+			}
+			if source := c.builder.resolveRoot(c.builder.query.Steps[step]); source != nil {
+				c.consumedSteps[step] = true
+				subCollector := &sqlJSONQueryBlockCollector{
+					builder:       c.builder,
+					visited:       maps.Clone(c.visited),
+					consumedSteps: c.consumedSteps,
+				}
+				accesses = append(accesses, subCollector.collect(source)...)
+				if subCollector.hasUserJoin {
+					c.hasUserJoin = true
+				}
+			}
+		}
+		return accesses
+
+	case plan.Node_JOIN:
+		if len(node.Children) == 2 {
+			leftChild := c.builder.resolveChild(node.Children[0])
+			rightChild := c.builder.resolveChild(node.Children[1])
+			left := c.collect(leftChild)
+			right := c.collect(rightChild)
+			if node.JoinType == plan.Node_INDEX {
+				return mergeIndexBackLookup(left, right)
+			}
+			c.hasUserJoin = true
+			c.recordJoinKeyConstraints(node.OnList, leftChild, rightChild, left, right)
+			return append(left, right...)
+		}
+		if node.JoinType != plan.Node_INDEX {
+			c.hasUserJoin = true
+		}
+		var accesses []*sqlJSONTableAccess
+		for _, childRef := range node.Children {
+			accesses = append(accesses, c.collect(c.builder.resolveChild(childRef))...)
+		}
+		return accesses
+
+	default:
+		var accesses []*sqlJSONTableAccess
+		for _, childRef := range node.Children {
+			accesses = append(accesses, c.collect(c.builder.resolveChild(childRef))...)
+		}
+		return accesses
+	}
+}
+
+// mergeIndexBackLookup folds a MatrixOne Node_INDEX back-lookup join (base
+// table scan + hidden index table scan) into a single logical table access so
+// EXPLAIN FORMAT=JSON reports one user table and its logical index key.
+func mergeIndexBackLookup(left, right []*sqlJSONTableAccess) []*sqlJSONTableAccess {
+	mergeOneSide := func(bases, indexes []*sqlJSONTableAccess) ([]*sqlJSONTableAccess, bool) {
+		if len(indexes) == 0 || len(bases) == 0 {
+			return nil, false
+		}
+		allIndexOnly := true
+		for _, idxAcc := range indexes {
+			if idxAcc.baseScan != nil || idxAcc.indexScan == nil || !idxAcc.indexScan.IndexScanInfo.IsIndexScan {
+				allIndexOnly = false
+				break
+			}
+		}
+		if !allIndexOnly {
+			return nil, false
+		}
+		matchedAny := false
+		var leftovers []*sqlJSONTableAccess
+		for _, idxAcc := range indexes {
+			var target *sqlJSONTableAccess
+			for _, baseAcc := range bases {
+				if baseAcc.baseScan != nil && indexScanBelongsToBaseScan(baseAcc.baseScan, idxAcc.indexScan) {
+					target = baseAcc
+					if baseAcc.indexScan == nil {
+						break
+					}
+				}
+			}
+			if target != nil {
+				if target.indexScan == nil {
+					target.indexScan = idxAcc.indexScan
+				}
+				matchedAny = true
+			} else {
+				leftovers = append(leftovers, idxAcc)
+			}
+		}
+		if !matchedAny {
+			return nil, false
+		}
+		return append(bases, leftovers...), true
+	}
+
+	if merged, ok := mergeOneSide(left, right); ok {
+		return merged
+	}
+	if merged, ok := mergeOneSide(right, left); ok {
+		return merged
+	}
+	return append(left, right...)
+}
+
+func indexScanBelongsToBaseScan(base, idx *plan.Node) bool {
+	if base == nil || idx == nil || !idx.IndexScanInfo.IsIndexScan {
+		return false
+	}
+	if idx.ParentObjRef != nil && base.ObjRef != nil &&
+		idx.ParentObjRef.Obj != 0 && base.ObjRef.Obj != 0 {
+		if idx.ParentObjRef.Obj != base.ObjRef.Obj {
+			return false
+		}
+	} else {
+		baseName := sqlJSONUnqualifiedTableName(base)
+		belong := idx.IndexScanInfo.BelongToTable
+		if belong == "" && idx.ParentObjRef != nil {
+			belong = idx.ParentObjRef.ObjName
+		}
+		if baseName == "" || belong == "" || !strings.EqualFold(baseName, belong) {
+			return false
+		}
+	}
+	if base.TableDef != nil && len(base.TableDef.Indexes) > 0 {
+		for _, def := range base.TableDef.Indexes {
+			if def == nil {
+				continue
+			}
+			if idx.IndexScanInfo.IndexTableName != "" &&
+				strings.EqualFold(def.IndexTableName, idx.IndexScanInfo.IndexTableName) {
+				return true
+			}
+			if idx.IndexScanInfo.IndexName != "" &&
+				strings.EqualFold(def.IndexName, idx.IndexScanInfo.IndexName) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func isInternalHiddenIndexScan(node *plan.Node) bool {
+	if node == nil || node.IndexScanInfo.IsIndexScan {
+		return false
+	}
+	if node.ObjRef != nil && strings.HasPrefix(node.ObjRef.ObjName, catalog.IndexTableNamePrefix) {
+		return true
+	}
+	if node.TableDef != nil && strings.HasPrefix(node.TableDef.Name, catalog.IndexTableNamePrefix) {
+		return true
+	}
+	return false
+}
+
+func (c *sqlJSONQueryBlockCollector) recordJoinKeyConstraints(
+	onList []*plan.Expr,
+	leftChild, rightChild *plan.Node,
+	left, right []*sqlJSONTableAccess,
+) {
+	if len(onList) == 0 || len(right) == 0 {
+		return
+	}
+	rightByScan := make(map[*plan.Node]*sqlJSONTableAccess, len(right)*2)
+	leftTags := collectAccessTags(left)
+	rightByTag := make(map[int32]*sqlJSONTableAccess, len(right)*2)
+	for _, acc := range right {
+		for _, scan := range []*plan.Node{acc.baseScan, acc.indexScan} {
+			if scan == nil {
+				continue
+			}
+			rightByScan[scan] = acc
+			for _, tag := range scan.BindingTags {
+				rightByTag[tag] = acc
+			}
+		}
+	}
+
+	markRightJoinKey := func(acc *sqlJSONTableAccess, leafScan *plan.Node, leafCol *plan.ColRef) {
+		if acc == nil || leafScan == nil || leafCol == nil {
+			return
+		}
+		acc.drivenByJoin = true
+		if leafScan == acc.indexScan {
+			if isIndexKeyColExpr(acc.indexScan, &plan.Expr{Expr: &plan.Expr_Col{Col: leafCol}}) {
+				acc.joinIdxKey = true
+			}
+		}
+		if leafScan == acc.baseScan {
+			if colName := resolveScanColName(acc.baseScan, leafCol); colName != "" {
+				if acc.joinKeyCols == nil {
+					acc.joinKeyCols = make(map[string]struct{})
+				}
+				acc.joinKeyCols[strings.ToLower(colName)] = struct{}{}
+			}
+		}
+	}
+
+	var visit func(*plan.Expr)
+	visit = func(expr *plan.Expr) {
+		if expr == nil {
+			return
+		}
+		fn := expr.GetF()
+		if fn == nil || fn.Func == nil {
+			return
+		}
+		name := strings.ToLower(fn.Func.ObjName)
+		if name == "and" {
+			for _, arg := range fn.Args {
+				visit(arg)
+			}
+			return
+		}
+		if name != "=" || len(fn.Args) != 2 {
+			return
+		}
+		c0, c1 := fn.Args[0].GetCol(), fn.Args[1].GetCol()
+		if c0 == nil || c1 == nil {
+			return
+		}
+
+		// Finalized BuildPlan plans remap JOIN.OnList operands to local child
+		// indices (RelPos 0 = left child, RelPos 1 = right child) and ColPos =
+		// child ProjectList slot. Trace the right child's output slot down to
+		// its underlying scan column first so remapped plans work accurately.
+		if rightChild != nil && ((c0.RelPos == 0 && c1.RelPos == 1) || (c0.RelPos == 1 && c1.RelPos == 0)) {
+			rightRef := c1
+			if c0.RelPos == 1 {
+				rightRef = c0
+			}
+			if leafScan, leafCol := c.resolveJoinOutputCol(rightChild, rightRef.ColPos, make(map[int32]bool)); leafScan != nil {
+				if acc, ok := rightByScan[leafScan]; ok {
+					markRightJoinKey(acc, leafScan, leafCol)
+					return
+				}
+			}
+		}
+
+		// Fallback for unremapped plans whose OnList still uses BindingTags.
+		var rightCol *plan.ColRef
+		var acc *sqlJSONTableAccess
+		if candidate, ok := rightByTag[c0.RelPos]; ok && leftTags[c1.RelPos] {
+			rightCol, acc = c0, candidate
+		} else if candidate, ok := rightByTag[c1.RelPos]; ok && leftTags[c0.RelPos] {
+			rightCol, acc = c1, candidate
+		}
+		if acc == nil || rightCol == nil {
+			return
+		}
+		if acc.indexScan != nil && nodeHasTag(acc.indexScan, rightCol.RelPos) {
+			markRightJoinKey(acc, acc.indexScan, rightCol)
+		}
+		if acc.baseScan != nil && nodeHasTag(acc.baseScan, rightCol.RelPos) {
+			markRightJoinKey(acc, acc.baseScan, rightCol)
+		}
+	}
+	for _, expr := range onList {
+		visit(expr)
+	}
+}
+
+func (c *sqlJSONQueryBlockCollector) resolveJoinOutputCol(
+	node *plan.Node,
+	slot int32,
+	visited map[int32]bool,
+) (*plan.Node, *plan.ColRef) {
+	if node == nil || slot < 0 || visited[node.NodeId] {
 		return nil, nil
 	}
-	tableName := sqlJSONTableName(scan)
+	visited[node.NodeId] = true
+
+	if len(node.ProjectList) == 0 {
+		switch node.NodeType {
+		case plan.Node_TABLE_SCAN, plan.Node_EXTERNAL_SCAN, plan.Node_MATERIAL_SCAN:
+			return node, &plan.ColRef{ColPos: slot}
+		case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_SORT, plan.Node_SINK:
+			if len(node.Children) == 1 {
+				return c.resolveJoinOutputCol(c.builder.resolveChild(node.Children[0]), slot, visited)
+			}
+		case plan.Node_SINK_SCAN:
+			if len(node.SourceStep) == 1 {
+				step := node.SourceStep[0]
+				if step >= 0 && int(step) < len(c.builder.query.Steps) {
+					if source := c.builder.resolveRoot(c.builder.query.Steps[step]); source != nil {
+						return c.resolveJoinOutputCol(source, slot, visited)
+					}
+				}
+			}
+		}
+		return nil, nil
+	}
+
+	if int(slot) >= len(node.ProjectList) {
+		return nil, nil
+	}
+	slotCol := node.ProjectList[slot].GetCol()
+	if slotCol == nil {
+		return nil, nil
+	}
+
+	switch node.NodeType {
+	case plan.Node_TABLE_SCAN, plan.Node_EXTERNAL_SCAN, plan.Node_MATERIAL_SCAN:
+		return node, slotCol
+	case plan.Node_JOIN:
+		if slotCol.RelPos >= 0 && int(slotCol.RelPos) < len(node.Children) {
+			return c.resolveJoinOutputCol(c.builder.resolveChild(node.Children[slotCol.RelPos]), slotCol.ColPos, visited)
+		}
+	case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_SORT, plan.Node_SINK:
+		if len(node.Children) == 1 && slotCol.RelPos == 0 {
+			return c.resolveJoinOutputCol(c.builder.resolveChild(node.Children[0]), slotCol.ColPos, visited)
+		}
+	case plan.Node_SINK_SCAN:
+		if len(node.SourceStep) == 1 {
+			step := node.SourceStep[0]
+			if step >= 0 && int(step) < len(c.builder.query.Steps) {
+				if source := c.builder.resolveRoot(c.builder.query.Steps[step]); source != nil {
+					return c.resolveJoinOutputCol(source, slotCol.ColPos, visited)
+				}
+			}
+		}
+	}
+	return nil, nil
+}
+
+func collectAccessTags(accesses []*sqlJSONTableAccess) map[int32]bool {
+	tags := make(map[int32]bool, len(accesses)*2)
+	for _, acc := range accesses {
+		for _, scan := range []*plan.Node{acc.baseScan, acc.indexScan} {
+			if scan == nil {
+				continue
+			}
+			for _, tag := range scan.BindingTags {
+				tags[tag] = true
+			}
+		}
+	}
+	return tags
+}
+
+func nodeHasTag(node *plan.Node, tag int32) bool {
+	if node == nil {
+		return false
+	}
+	for _, candidate := range node.BindingTags {
+		if candidate == tag {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *sqlJSONPlanBuilder) buildQueryBlockTable(access *sqlJSONTableAccess) (*sqlJSONTable, error) {
+	if access == nil {
+		return nil, nil
+	}
+	tableName := sqlJSONQueryBlockTableName(access)
 	if tableName == "" {
 		return nil, nil
 	}
-	table := &sqlJSONTable{TableName: tableName}
-	if filter, err := sqlJSONExprList(b.ctx, scan.FilterList, &b.textOpts); err != nil {
-		return nil, err
-	} else {
-		// A predicate is attached to the MySQL table only when the typed plan
-		// records it on the scan itself. Standalone FILTER nodes remain in the
-		// MatrixOne graph because their relationship to a table may include
-		// projections, joins, or other operators.
-		table.AttachedCondition = filter
+	tbl := &sqlJSONTable{TableName: tableName}
+
+	var condExprs []*plan.Expr
+	if access.baseScan != nil && len(access.baseScan.FilterList) > 0 {
+		condExprs = access.baseScan.FilterList
+	} else if access.indexScan != nil && len(access.indexScan.FilterList) > 0 {
+		condExprs = access.indexScan.FilterList
 	}
-	return table, nil
+	if len(condExprs) > 0 {
+		filter, err := sqlJSONExprList(b.ctx, condExprs, &b.textOpts)
+		if err != nil {
+			return nil, err
+		}
+		tbl.AttachedCondition = filter
+	}
+
+	b.populateTableKeyMetadata(tbl, access)
+	return tbl, nil
+}
+
+func sqlJSONQueryBlockTableName(access *sqlJSONTableAccess) string {
+	if access == nil {
+		return ""
+	}
+	if access.baseScan != nil {
+		if alias := sqlJSONBoundTableAlias(access.baseScan); alias != "" {
+			return alias
+		}
+		return sqlJSONUnqualifiedTableName(access.baseScan)
+	}
+	if access.indexScan != nil {
+		if alias := sqlJSONBoundTableAlias(access.indexScan); alias != "" {
+			return alias
+		}
+		if access.indexScan.IndexScanInfo.BelongToTable != "" {
+			return access.indexScan.IndexScanInfo.BelongToTable
+		}
+		if access.indexScan.ParentObjRef != nil && access.indexScan.ParentObjRef.ObjName != "" {
+			return access.indexScan.ParentObjRef.ObjName
+		}
+	}
+	return ""
+}
+
+func sqlJSONUnqualifiedTableName(node *plan.Node) string {
+	if node == nil {
+		return ""
+	}
+	if node.IndexScanInfo.IsIndexScan {
+		if node.IndexScanInfo.BelongToTable != "" {
+			return node.IndexScanInfo.BelongToTable
+		}
+		if node.ParentObjRef != nil && node.ParentObjRef.ObjName != "" {
+			return node.ParentObjRef.ObjName
+		}
+	}
+	if node.ObjRef != nil && node.ObjRef.ObjName != "" {
+		return node.ObjRef.ObjName
+	}
+	if node.TableDef != nil && node.TableDef.Name != "" {
+		return node.TableDef.Name
+	}
+	return ""
+}
+
+type sqlJSONPredicateKind uint8
+
+const (
+	predNone sqlJSONPredicateKind = iota
+	predRange
+	predEq
+)
+
+func mergePredicateKind(a, b sqlJSONPredicateKind) sqlJSONPredicateKind {
+	if a == predEq || b == predEq {
+		return predEq
+	}
+	if a == predRange || b == predRange {
+		return predRange
+	}
+	return predNone
+}
+
+func (b *sqlJSONPlanBuilder) populateTableKeyMetadata(tbl *sqlJSONTable, access *sqlJSONTableAccess) {
+	if tbl == nil || access == nil {
+		return
+	}
+
+	basePreds := make(map[string]sqlJSONPredicateKind)
+	if access.baseScan != nil {
+		collectScanColumnPredicates(access.baseScan, access.baseScan.FilterList, basePreds)
+		collectScanColumnPredicates(access.baseScan, access.baseScan.BlockFilterList, basePreds)
+	}
+
+	if access.indexScan != nil && access.indexScan.IndexScanInfo.IsIndexScan {
+		info := access.indexScan.IndexScanInfo
+		if info.IndexName != "" {
+			tbl.Key = info.IndexName
+		}
+		tbl.AccessType = classifyIndexScanAccessType(access, basePreds)
+		tbl.PossibleKeys = collectPossibleKeys(access.baseScan, basePreds, access.joinKeyCols, tbl.Key, tbl.AccessType != "index")
+		return
+	}
+
+	if access.baseScan != nil {
+		pkAccess := classifyPrimaryKeyAccessType(access.baseScan, basePreds, access.joinKeyCols)
+		if pkAccess != "" {
+			tbl.Key = "PRIMARY"
+			tbl.AccessType = pkAccess
+		} else {
+			tbl.AccessType = "ALL"
+		}
+		tbl.PossibleKeys = collectPossibleKeys(access.baseScan, basePreds, access.joinKeyCols, tbl.Key, tbl.Key != "")
+	}
+}
+
+func classifyIndexScanAccessType(access *sqlJSONTableAccess, basePreds map[string]sqlJSONPredicateKind) string {
+	idxScan := access.indexScan
+	info := idxScan.IndexScanInfo
+	isUnique := info.IsUnique
+
+	// First inspect predicates directly on the index scan's key column (col 0).
+	idxPred := predNone
+	fullUniqueEq := false
+	inspectIndexFilters := func(exprs []*plan.Expr) {
+		for _, expr := range exprs {
+			kind, fullEq := inspectIndexKeyExpr(idxScan, expr, info)
+			idxPred = mergePredicateKind(idxPred, kind)
+			if fullEq {
+				fullUniqueEq = true
+			}
+		}
+	}
+	inspectIndexFilters(idxScan.FilterList)
+	inspectIndexFilters(idxScan.BlockFilterList)
+
+	if idxPred == predEq {
+		if isUnique && fullUniqueEq {
+			if access.drivenByJoin {
+				return "eq_ref"
+			}
+			return "const"
+		}
+		return "ref"
+	}
+	if idxPred == predRange {
+		return "range"
+	}
+
+	// Fallback: inspect base-table predicates against the index parts.
+	userParts := logicalIndexParts(info.Parts)
+	if len(userParts) > 0 {
+		leading := basePreds[strings.ToLower(userParts[0])]
+		if leading == predEq {
+			if isUnique {
+				allEq := true
+				for _, part := range userParts {
+					if basePreds[strings.ToLower(part)] != predEq {
+						allEq = false
+						break
+					}
+				}
+				if allEq {
+					if access.drivenByJoin {
+						return "eq_ref"
+					}
+					return "const"
+				}
+			}
+			return "ref"
+		}
+		if leading == predRange {
+			return "range"
+		}
+	}
+
+	if access.joinIdxKey {
+		if isUnique {
+			return "eq_ref"
+		}
+		return "ref"
+	}
+	if len(userParts) > 0 && len(access.joinKeyCols) > 0 {
+		if _, ok := access.joinKeyCols[strings.ToLower(userParts[0])]; ok {
+			if isUnique {
+				allBound := true
+				for _, part := range userParts {
+					if _, bound := access.joinKeyCols[strings.ToLower(part)]; !bound {
+						allBound = false
+						break
+					}
+				}
+				if allBound {
+					return "eq_ref"
+				}
+			}
+			return "ref"
+		}
+	}
+	return "index"
+}
+
+func inspectIndexKeyExpr(idxScan *plan.Node, expr *plan.Expr, info plan.IndexScanInfo) (sqlJSONPredicateKind, bool) {
+	if expr == nil {
+		return predNone, false
+	}
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil {
+		return predNone, false
+	}
+	name := strings.ToLower(fn.Func.ObjName)
+	switch name {
+	case "and":
+		kind := predNone
+		fullEq := false
+		for _, arg := range fn.Args {
+			k, f := inspectIndexKeyExpr(idxScan, arg, info)
+			kind = mergePredicateKind(kind, k)
+			if f {
+				fullEq = true
+			}
+		}
+		return kind, fullEq
+	case "or":
+		if len(fn.Args) == 0 {
+			return predNone, false
+		}
+		for _, arg := range fn.Args {
+			k, _ := inspectIndexKeyExpr(idxScan, arg, info)
+			if k == predNone {
+				return predNone, false
+			}
+		}
+		return predRange, false
+	case "=":
+		if len(fn.Args) == 2 &&
+			((isIndexKeyColExpr(idxScan, fn.Args[0]) && function.IsRuntimeConstant(fn.Args[1])) ||
+				(isIndexKeyColExpr(idxScan, fn.Args[1]) && function.IsRuntimeConstant(fn.Args[0]))) {
+			return predEq, true
+		}
+	case "prefix_eq":
+		if len(fn.Args) == 2 && isIndexKeyColExpr(idxScan, fn.Args[0]) && function.IsRuntimeConstant(fn.Args[1]) {
+			numKeyParts := len(logicalIndexParts(info.Parts))
+			fullEq := false
+			if info.IsUnique && numKeyParts > 0 {
+				if serial := fn.Args[1].GetF(); serial != nil && serial.Func != nil &&
+					(serial.Func.ObjName == "serial" || serial.Func.ObjName == "serial_full") &&
+					len(serial.Args) >= numKeyParts {
+					fullEq = true
+				} else if numKeyParts == 1 {
+					fullEq = true
+				}
+			}
+			return predEq, fullEq
+		}
+	case "in", "prefix_in":
+		if len(fn.Args) == 2 && isIndexKeyColExpr(idxScan, fn.Args[0]) && function.IsRuntimeConstant(fn.Args[1]) {
+			return predRange, false
+		}
+	case "between", "prefix_between":
+		if len(fn.Args) == 3 && isIndexKeyColExpr(idxScan, fn.Args[0]) &&
+			function.IsRuntimeConstant(fn.Args[1]) && function.IsRuntimeConstant(fn.Args[2]) {
+			return predRange, false
+		}
+	case "in_range", "prefix_in_range":
+		if len(fn.Args) >= 3 && isIndexKeyColExpr(idxScan, fn.Args[0]) && allRuntimeConstants(fn.Args[1:]) {
+			return predRange, false
+		}
+	case "<", "<=", ">", ">=":
+		if len(fn.Args) == 2 &&
+			((isIndexKeyColExpr(idxScan, fn.Args[0]) && function.IsRuntimeConstant(fn.Args[1])) ||
+				(isIndexKeyColExpr(idxScan, fn.Args[1]) && function.IsRuntimeConstant(fn.Args[0]))) {
+			return predRange, false
+		}
+	}
+	return predNone, false
+}
+
+func isIndexKeyColExpr(idxScan *plan.Node, expr *plan.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	col := expr.GetCol()
+	if col == nil {
+		return false
+	}
+	if idxScan != nil && idxScan.TableDef != nil && len(idxScan.TableDef.Cols) > 0 {
+		if col.ColPos >= 0 && int(col.ColPos) < len(idxScan.TableDef.Cols) && idxScan.TableDef.Cols[col.ColPos] != nil {
+			return idxScan.TableDef.Cols[col.ColPos].Name == catalog.IndexTableIndexColName
+		}
+		return strings.HasSuffix(col.Name, catalog.IndexTableIndexColName)
+	}
+	if col.ColPos == 0 {
+		return true
+	}
+	return strings.HasSuffix(col.Name, catalog.IndexTableIndexColName)
+}
+
+func logicalIndexParts(parts []string) []string {
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if strings.HasPrefix(part, catalog.AliasPrefix) {
+			continue
+		}
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+func primaryKeyColumns(tableDef *plan.TableDef) ([]string, string) {
+	if tableDef == nil || tableDef.Pkey == nil {
+		return nil, ""
+	}
+	pkName := tableDef.Pkey.PkeyColName
+	if pkName == "" || pkName == catalog.FakePrimaryKeyColName {
+		return nil, ""
+	}
+	if len(tableDef.Pkey.Names) > 0 {
+		cols := make([]string, 0, len(tableDef.Pkey.Names))
+		for _, name := range tableDef.Pkey.Names {
+			if name != "" && name != catalog.FakePrimaryKeyColName {
+				cols = append(cols, name)
+			}
+		}
+		if len(cols) > 0 {
+			return cols, pkName
+		}
+	}
+	return []string{pkName}, pkName
+}
+
+func classifyPrimaryKeyAccessType(
+	scan *plan.Node,
+	preds map[string]sqlJSONPredicateKind,
+	joinKeyCols map[string]struct{},
+) string {
+	if scan == nil || scan.TableDef == nil {
+		return ""
+	}
+	pkCols, pkColName := primaryKeyColumns(scan.TableDef)
+	if len(pkCols) == 0 {
+		return ""
+	}
+	if pkColName != "" && pkColName != pkCols[0] {
+		if kind := preds[strings.ToLower(pkColName)]; kind != predNone {
+			if kind == predEq {
+				return "const"
+			}
+			return "range"
+		}
+	}
+	leading := preds[strings.ToLower(pkCols[0])]
+	if leading == predEq {
+		allConstEq := true
+		for _, col := range pkCols {
+			if preds[strings.ToLower(col)] != predEq {
+				allConstEq = false
+				break
+			}
+		}
+		if allConstEq {
+			return "const"
+		}
+		allBound := true
+		for _, col := range pkCols {
+			lower := strings.ToLower(col)
+			_, inJoin := joinKeyCols[lower]
+			if preds[lower] != predEq && !inJoin {
+				allBound = false
+				break
+			}
+		}
+		if allBound {
+			return "eq_ref"
+		}
+		return "ref"
+	}
+	if leading == predRange {
+		return "range"
+	}
+	if len(joinKeyCols) > 0 {
+		if _, ok := joinKeyCols[strings.ToLower(pkCols[0])]; ok {
+			allBound := true
+			for _, col := range pkCols {
+				lower := strings.ToLower(col)
+				_, inJoin := joinKeyCols[lower]
+				if !inJoin && preds[lower] != predEq {
+					allBound = false
+					break
+				}
+			}
+			if allBound {
+				return "eq_ref"
+			}
+			return "ref"
+		}
+	}
+	return ""
+}
+
+func collectPossibleKeys(
+	baseScan *plan.Node,
+	preds map[string]sqlJSONPredicateKind,
+	joinKeyCols map[string]struct{},
+	chosenKey string,
+	includeChosen bool,
+) []string {
+	var keys []string
+	seen := make(map[string]struct{})
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		lower := strings.ToLower(name)
+		if _, ok := seen[lower]; ok {
+			return
+		}
+		seen[lower] = struct{}{}
+		keys = append(keys, name)
+	}
+
+	colReferenced := func(col string) bool {
+		if col == "" {
+			return false
+		}
+		lower := strings.ToLower(col)
+		if preds[lower] != predNone {
+			return true
+		}
+		_, ok := joinKeyCols[lower]
+		return ok
+	}
+
+	if baseScan != nil && baseScan.TableDef != nil {
+		pkCols, pkColName := primaryKeyColumns(baseScan.TableDef)
+		if len(pkCols) > 0 && (colReferenced(pkCols[0]) || (pkColName != "" && colReferenced(pkColName))) {
+			add("PRIMARY")
+		}
+		for _, idx := range baseScan.TableDef.Indexes {
+			if idx == nil || idx.IndexName == "" || !idx.TableExist {
+				continue
+			}
+			parts := logicalIndexParts(idx.Parts)
+			if len(parts) > 0 && colReferenced(parts[0]) {
+				add(idx.IndexName)
+			}
+		}
+	}
+
+	if includeChosen && chosenKey != "" {
+		add(chosenKey)
+	}
+	return keys
+}
+
+func collectScanColumnPredicates(scan *plan.Node, exprs []*plan.Expr, out map[string]sqlJSONPredicateKind) {
+	for _, expr := range exprs {
+		collectExprColumnPredicates(scan, expr, out)
+	}
+}
+
+func collectExprColumnPredicates(scan *plan.Node, expr *plan.Expr, out map[string]sqlJSONPredicateKind) {
+	if expr == nil {
+		return
+	}
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil {
+		return
+	}
+	name := strings.ToLower(fn.Func.ObjName)
+	switch name {
+	case "and":
+		for _, arg := range fn.Args {
+			collectExprColumnPredicates(scan, arg, out)
+		}
+	case "or":
+		if len(fn.Args) == 0 {
+			return
+		}
+		var common map[string]struct{}
+		for i, arg := range fn.Args {
+			branch := make(map[string]sqlJSONPredicateKind)
+			collectExprColumnPredicates(scan, arg, branch)
+			if i == 0 {
+				common = make(map[string]struct{}, len(branch))
+				for col := range branch {
+					common[col] = struct{}{}
+				}
+			} else {
+				for col := range common {
+					if _, ok := branch[col]; !ok {
+						delete(common, col)
+					}
+				}
+			}
+		}
+		for col := range common {
+			out[col] = mergePredicateKind(out[col], predRange)
+		}
+	case "=":
+		if len(fn.Args) == 2 {
+			if colName := singleSideScanCol(scan, fn.Args[0], fn.Args[1]); colName != "" {
+				lower := strings.ToLower(colName)
+				out[lower] = mergePredicateKind(out[lower], predEq)
+			}
+		}
+	case "prefix_eq", "in", "prefix_in":
+		if len(fn.Args) == 2 {
+			if col := fn.Args[0].GetCol(); col != nil && function.IsRuntimeConstant(fn.Args[1]) {
+				if colName := resolveScanColName(scan, col); colName != "" {
+					lower := strings.ToLower(colName)
+					out[lower] = mergePredicateKind(out[lower], predRange)
+				}
+			}
+		}
+	case "between", "prefix_between":
+		if len(fn.Args) == 3 {
+			if col := fn.Args[0].GetCol(); col != nil &&
+				function.IsRuntimeConstant(fn.Args[1]) &&
+				function.IsRuntimeConstant(fn.Args[2]) {
+				if colName := resolveScanColName(scan, col); colName != "" {
+					lower := strings.ToLower(colName)
+					out[lower] = mergePredicateKind(out[lower], predRange)
+				}
+			}
+		}
+	case "in_range", "prefix_in_range":
+		if len(fn.Args) >= 3 {
+			if col := fn.Args[0].GetCol(); col != nil && allRuntimeConstants(fn.Args[1:]) {
+				if colName := resolveScanColName(scan, col); colName != "" {
+					lower := strings.ToLower(colName)
+					out[lower] = mergePredicateKind(out[lower], predRange)
+				}
+			}
+		}
+	case "<", "<=", ">", ">=":
+		if len(fn.Args) == 2 {
+			if colName := singleSideScanCol(scan, fn.Args[0], fn.Args[1]); colName != "" {
+				lower := strings.ToLower(colName)
+				out[lower] = mergePredicateKind(out[lower], predRange)
+			}
+		}
+	}
+}
+
+func singleSideScanCol(scan *plan.Node, a, b *plan.Expr) string {
+	if col := a.GetCol(); col != nil && function.IsRuntimeConstant(b) {
+		return resolveScanColName(scan, col)
+	}
+	if col := b.GetCol(); col != nil && function.IsRuntimeConstant(a) {
+		return resolveScanColName(scan, col)
+	}
+	return ""
+}
+
+func allRuntimeConstants(exprs []*plan.Expr) bool {
+	if len(exprs) == 0 {
+		return false
+	}
+	for _, expr := range exprs {
+		if !function.IsRuntimeConstant(expr) {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveScanColName(scan *plan.Node, col *plan.ColRef) string {
+	if col == nil {
+		return ""
+	}
+	if scan != nil && scan.TableDef != nil && col.ColPos >= 0 && int(col.ColPos) < len(scan.TableDef.Cols) && scan.TableDef.Cols[col.ColPos] != nil {
+		return scan.TableDef.Cols[col.ColPos].Name
+	}
+	name := strings.TrimSpace(col.Name)
+	if dot := strings.LastIndexByte(name, '.'); dot >= 0 && dot+1 < len(name) {
+		return name[dot+1:]
+	}
+	return name
 }
 
 func sqlJSONIsTableScan(node *plan.Node) bool {
@@ -1197,6 +2197,14 @@ func sqlJSONExpr(ctx context.Context, expr *plan.Expr, options *ExplainOptions) 
 func sqlJSONTableName(node *plan.Node) string {
 	if node == nil {
 		return ""
+	}
+	if node.IndexScanInfo.IsIndexScan {
+		if node.IndexScanInfo.BelongToTable != "" && node.IndexScanInfo.IndexName != "" {
+			return node.IndexScanInfo.BelongToTable + "." + node.IndexScanInfo.IndexName
+		}
+		if node.IndexScanInfo.BelongToTable != "" {
+			return node.IndexScanInfo.BelongToTable
+		}
 	}
 	if node.TableDef != nil {
 		if alias := sqlJSONBoundTableAlias(node); alias != "" {

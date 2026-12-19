@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -1141,11 +1142,9 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 					}
 				}
 			}
-			if exprCol, ok := expr.Expr.(*plan.Expr_Col); ok {
-				if col := exprCol.Col; col != nil {
-					columns[idx].TblName = col.TblName
-					columns[idx].DbName = col.DbName
-				}
+			if col := resultColumnDirectColRef(expr); col != nil {
+				columns[idx].TblName = col.TblName
+				columns[idx].DbName = col.DbName
 			}
 
 			var source *resultColumnSource
@@ -1183,6 +1182,7 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 				columns[idx].OriginName = source.columnName
 				columns[idx].Primary = source.primary
 				columns[idx].Unique = source.unique
+				columns[idx].MultipleKey = source.multipleKey
 				columns[idx].NotNull = source.notNull
 				if source.queryPublication || source.nullExtended {
 					columns[idx].Typ.NotNullable = source.notNull
@@ -1257,10 +1257,24 @@ type resultColumnSource struct {
 	columnName       string
 	primary          bool
 	unique           bool
+	multipleKey      bool
 	notNull          bool
 	autoIncr         bool
 	nullExtended     bool
 	queryPublication bool
+}
+
+func resultColumnDirectColRef(expr *plan.Expr) *plan.ColRef {
+	if expr == nil {
+		return nil
+	}
+	if col := expr.GetCol(); col != nil {
+		return col
+	}
+	if sourceExpr, ok := transparentOutputSourceExpr(expr); ok {
+		return sourceExpr.GetCol()
+	}
+	return nil
 }
 
 // findResultColumnSource follows a result projection through transparent plan
@@ -1269,14 +1283,15 @@ type resultColumnSource struct {
 // do not produce source metadata: marking those outputs as key columns would
 // be less compatible than leaving the flags unset.
 func findResultColumnSource(query *plan.Query, nodeID int32, expr *plan.Expr) *resultColumnSource {
-	if query == nil || expr == nil || expr.GetCol() == nil {
+	col := resultColumnDirectColRef(expr)
+	if query == nil || col == nil {
 		return nil
 	}
 	// The result expression belongs to the node's own projection list, so its
 	// ColPos already carries that list's source identity. Local-slot semantics
 	// are introduced only when a PROJECT passes an output reference into a
 	// transparent child node.
-	return findResultColumnSourceAtNode(query, nodeID, expr.GetCol(), make(map[int32]bool), false)
+	return findResultColumnSourceAtNode(query, nodeID, col, make(map[int32]bool), false)
 }
 
 func findResultColumnSourceAtNode(
@@ -1363,7 +1378,7 @@ func findResultColumnSourceAtNode(
 	if projected == nil {
 		return nil
 	}
-	projectedRef := projected.GetCol()
+	projectedRef := resultColumnDirectColRef(projected)
 	if projectedRef == nil {
 		return nil
 	}
@@ -1433,7 +1448,7 @@ func findResultColumnSourceAtSinkScan(
 	} else {
 		projected = resultColumnProjectionByIdentity(node, ref)
 	}
-	slot := projected.GetCol()
+	slot := resultColumnDirectColRef(projected)
 	step := node.SourceStep[0]
 	if slot == nil || step < 0 || int(step) >= len(query.Steps) {
 		return nil
@@ -1448,7 +1463,7 @@ func findResultColumnSourceAtSinkScan(
 		slot.ColPos < 0 || int(slot.ColPos) >= len(sink.ProjectList) {
 		return nil
 	}
-	childRef := sink.ProjectList[slot.ColPos].GetCol()
+	childRef := resultColumnDirectColRef(sink.ProjectList[slot.ColPos])
 	if childRef == nil {
 		return nil
 	}
@@ -1468,7 +1483,7 @@ func findResultColumnSourceAtJoin(
 	}
 
 	route := resultColumnRouteAtJoin(query, node, ref, preferLocal)
-	if route.computed || route.childExpr != nil && route.childExpr.GetCol() == nil {
+	if route.computed || route.childExpr != nil && resultColumnDirectColRef(route.childExpr) == nil {
 		return nil
 	}
 	projectedRef, childIdx := route.ref, route.childIdx
@@ -1545,7 +1560,7 @@ func resultColumnRouteJoinProjection(query *plan.Query, node *plan.Node, project
 		return route
 	}
 	if route.projected != nil {
-		route.ref = route.projected.GetCol()
+		route.ref = resultColumnDirectColRef(route.projected)
 		if route.ref == nil {
 			route.computed = true
 			return route
@@ -1564,7 +1579,7 @@ func resultColumnRouteJoinProjection(query *plan.Query, node *plan.Node, project
 		if col := route.ref; col.RelPos >= 0 && int(col.RelPos) < len(node.Children) {
 			route.childIdx = int(col.RelPos)
 			route.childExpr = resultColumnJoinChildProjection(query, node, route.childIdx, col.ColPos)
-			if childRef := route.childExpr.GetCol(); childRef != nil {
+			if childRef := resultColumnDirectColRef(route.childExpr); childRef != nil {
 				route.ref = childRef
 			}
 		}
@@ -1578,7 +1593,7 @@ func resultColumnJoinChildProjectionRef(
 	childIdx int,
 	colPos int32,
 ) *plan.ColRef {
-	return resultColumnJoinChildProjection(query, node, childIdx, colPos).GetCol()
+	return resultColumnDirectColRef(resultColumnJoinChildProjection(query, node, childIdx, colPos))
 }
 
 func resultColumnJoinChildProjection(
@@ -1682,7 +1697,7 @@ func resultColumnProjectionByIdentity(node *plan.Node, ref *plan.ColRef) *plan.E
 	// the metadata of a different source column.  Resolve the source identity
 	// across the whole projection first.
 	for _, expr := range node.ProjectList {
-		col := expr.GetCol()
+		col := resultColumnDirectColRef(expr)
 		if col == nil {
 			continue
 		}
@@ -1696,7 +1711,7 @@ func resultColumnProjectionByIdentity(node *plan.Node, ref *plan.ColRef) *plan.E
 	// available on both refs to agree so an ambiguous table-only match cannot
 	// claim key metadata.
 	for _, expr := range node.ProjectList {
-		col := expr.GetCol()
+		col := resultColumnDirectColRef(expr)
 		if col == nil {
 			continue
 		}
@@ -1780,15 +1795,38 @@ func resultColumnSourceFromTableDef(tableDef *plan.TableDef, colPos int32) *resu
 		primary = resultColumnNameInList(tableDef.Pkey.Names, col.Name)
 	}
 	unique := col.Unique && !primary
-	if !primary && !unique {
+	multipleKey := false
+	if !primary {
 		for _, index := range tableDef.Indexes {
-			if index == nil || !index.Unique {
+			if index == nil || len(index.Parts) == 0 {
 				continue
 			}
-			if resultColumnNameInList(index.Parts, col.Name) {
-				unique = true
-				break
+			logicalParts := 0
+			var firstPart string
+			for _, part := range index.Parts {
+				if strings.HasPrefix(part, catalog.AliasPrefix) {
+					continue
+				}
+				if logicalParts == 0 {
+					firstPart = part
+				}
+				logicalParts++
 			}
+			if logicalParts == 0 {
+				continue
+			}
+			if index.Unique {
+				if logicalParts == 1 && strings.EqualFold(firstPart, col.Name) {
+					unique = true
+				} else if logicalParts > 1 && strings.EqualFold(firstPart, col.Name) {
+					multipleKey = true
+				}
+			} else if strings.EqualFold(firstPart, col.Name) {
+				multipleKey = true
+			}
+		}
+		if unique {
+			multipleKey = false
 		}
 	}
 	tableName := tableDef.OriginalName
@@ -1796,13 +1834,14 @@ func resultColumnSourceFromTableDef(tableDef *plan.TableDef, colPos int32) *resu
 		tableName = tableDef.Name
 	}
 	return &resultColumnSource{
-		dbName:     tableDef.DbName,
-		tableName:  tableName,
-		columnName: col.GetOriginCaseName(),
-		primary:    primary,
-		unique:     unique,
-		notNull:    primary || col.NotNull || col.Typ.NotNullable,
-		autoIncr:   col.Typ.AutoIncr,
+		dbName:      tableDef.DbName,
+		tableName:   tableName,
+		columnName:  col.GetOriginCaseName(),
+		primary:     primary,
+		unique:      unique,
+		multipleKey: multipleKey,
+		notNull:     primary || col.NotNull || col.Typ.NotNullable,
+		autoIncr:    col.Typ.AutoIncr,
 	}
 }
 

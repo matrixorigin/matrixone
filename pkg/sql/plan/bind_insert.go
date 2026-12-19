@@ -4842,7 +4842,20 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					return nil, err
 				}
 				if !indexTableStoresSerializedKey(idxDef) {
-					return builder.makeInsertIndexPartExpr(selectNode, selectTag, tableDef, colName2Idx, indexPrimaryPartName(idxDef), prefixLengths)
+					partName := indexPrimaryPartName(idxDef)
+					partExpr, err := builder.makeInsertIndexPartExpr(selectNode, selectTag, tableDef, colName2Idx, partName, prefixLengths)
+					if err != nil {
+						return nil, err
+					}
+					if idxDef.KeyFormat == collation.KeyFormatV1 {
+						partTyp := tableDef.Cols[tableDef.Name2ColIndex[partName]].Typ
+						partExpr, err = appendCastBeforeExpr(builder.GetContext(), partExpr, partTyp)
+						if err != nil {
+							return nil, err
+						}
+						return bindIndexKeyExpr(builder.GetContext(), idxDef, []*plan.Expr{partExpr})
+					}
+					return partExpr, nil
 				}
 
 				args := make([]*plan.Expr, len(idxDef.Parts))
@@ -4852,8 +4865,15 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					if err != nil {
 						return nil, err
 					}
+					if idxDef.KeyFormat == collation.KeyFormatV1 {
+						partTyp := tableDef.Cols[tableDef.Name2ColIndex[catalog.ResolveAlias(part)]].Typ
+						args[k], err = appendCastBeforeExpr(builder.GetContext(), args[k], partTyp)
+						if err != nil {
+							return nil, err
+						}
+					}
 				}
-				return BindFuncExprImplByPlanExpr(builder.GetContext(), "serial_full", args)
+				return bindIndexKeyExpr(builder.GetContext(), idxDef, args)
 			}
 
 			projForAppendAllInputRows := func() error {
@@ -4909,6 +4929,12 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					if err != nil {
 						return 0, err
 					}
+					if idxDef.KeyFormat == collation.KeyFormatV1 {
+						delIdxExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, []*plan.Expr{delIdxExpr})
+						if err != nil {
+							return 0, err
+						}
+					}
 				} else {
 					delArgs := make([]*plan.Expr, len(idxDef.Parts))
 
@@ -4925,7 +4951,10 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 						}
 					}
 
-					delIdxExpr, _ = BindFuncExprImplByPlanExpr(builder.GetContext(), "serial_full", delArgs)
+					delIdxExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, delArgs)
+					if err != nil {
+						return 0, err
+					}
 				}
 				delColName2Idx[idxTableName+"."+catalog.IndexTableIndexColName] = [2]int32{finalProjTag, int32(len(newProjList))}
 				newProjList = append(newProjList, delIdxExpr)

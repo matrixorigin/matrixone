@@ -3054,7 +3054,7 @@ func (builder *QueryBuilder) buildUpdateMutationIndexKey(
 			return nil, err
 		}
 	}
-	if idxDef.KeyFormat == collation.KeyFormatV1 && idxDef.Unique {
+	if idxDef.KeyFormat == collation.KeyFormatV1 {
 		return bindIndexKeyExpr(builder.GetContext(), idxDef, args)
 	}
 	if !indexTableStoresSerializedKey(idxDef) {

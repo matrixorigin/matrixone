@@ -467,7 +467,7 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 				if err != nil {
 					return 0, err
 				}
-				if idxDef.KeyFormat == collation.KeyFormatV1 && idxDef.Unique {
+				if idxDef.KeyFormat == collation.KeyFormatV1 {
 					leftExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, []*plan.Expr{leftExpr})
 					if err != nil {
 						return 0, err
@@ -493,17 +493,13 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 					}
 				}
 
-				if idxDef.KeyFormat == collation.KeyFormatV1 && idxDef.Unique {
+				if idxDef.KeyFormat == collation.KeyFormatV1 {
 					leftExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, args)
 					if err != nil {
 						return 0, err
 					}
 				} else {
-					fnName := "serial"
-					if !idxDef.Unique {
-						fnName = "serial_full"
-					}
-					leftExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), fnName, args)
+					leftExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), indexTableStoredKeySerialFunc(idxDef), args)
 					if err != nil {
 						return 0, err
 					}
