@@ -352,4 +352,92 @@ show tables like 'wdecimal_rejected';
 create table wdecimal_rejected as select lead(cast(0.1 as decimal(65,64)),0,cast(10 as decimal(3,1))) over () as v;
 show tables like 'wdecimal_rejected';
 
+-- Issue #32487: a domainless NULL value adopts the typed default's result domain.
+create table wnull_domain(a int);
+insert into wnull_domain values (2),(10);
+select lead(null,100,a) over (order by a) as v from wnull_domain order by v;
+select lag(null,100,a) over (order by a) as v from wnull_domain order by v;
+create table wnull_lead_copy as select lead(null,100,a) over (order by a) as v from wnull_domain;
+select column_name,data_type,is_nullable from information_schema.columns where table_schema='window_lag_lead_default_type' and table_name='wnull_lead_copy' order by ordinal_position;
+select v from wnull_lead_copy order by v;
+create view wnull_lag_view as select lag(null,100,a) over (order by a) as v from wnull_domain;
+select column_name,data_type,is_nullable from information_schema.columns where table_schema='window_lag_lead_default_type' and table_name='wnull_lag_view' order by ordinal_position;
+select v from wnull_lag_view order by v;
+select lead(null,100,cast('2026-01-01' as date)) over (order by a) as v from wnull_domain order by a;
+select lag(null,100,cast('2026-01-01' as date)) over (order by a) as v from wnull_domain order by a;
+select lead(null,100,cast(0.5 as decimal(10,2))) over (order by a) as v from wnull_domain order by a;
+select lag(null,100,cast(0.5 as decimal(10,2))) over (order by a) as v from wnull_domain order by a;
+select lead(null,100,cast('12:34:56.123456' as time(6))) over (order by a) as v from wnull_domain order by a;
+select lag(null,100,cast('12:34:56.123456' as time(6))) over (order by a) as v from wnull_domain order by a;
+-- Typed NULL, NULL default, all-NULL and two-argument controls stay distinct.
+select lead(cast(null as signed),100,a) over (order by a) as v from wnull_domain order by v;
+select lag(cast(null as signed),100,a) over (order by a) as v from wnull_domain order by v;
+select lead(a,0,null) over (order by a) as v from wnull_domain order by a;
+select lag(a,0,null) over (order by a) as v from wnull_domain order by a;
+select lead(null,100,cast(null as signed)) over (order by a) as v from wnull_domain order by a;
+select lag(null,100,cast(null as signed)) over (order by a) as v from wnull_domain order by a;
+select lead(a,0) over (order by a) as v from wnull_domain order by a;
+select lag(a,0) over (order by a) as v from wnull_domain order by a;
+select lead(null,0) over (order by a) as v from wnull_domain order by a;
+select lag(null,0) over (order by a) as v from wnull_domain order by a;
+prepare st_wnull_domain from 'select lead(null,100,a) over (order by a) as v from wnull_domain order by v';
+execute st_wnull_domain;
+deallocate prepare st_wnull_domain;
+
+-- Issue #32518: mixed JSON/binary defaults preserve raw bytes in both directions.
+-- Offset zero leaves the default unused; offsets one and one hundred exercise
+-- selected values within and beyond each partition. HEX is the deterministic
+-- SQL oracle; protocol-level raw-byte coverage is also required for this fix.
+create table wjson_binary(id int primary key, b varbinary(20), j json);
+insert into wjson_binary values
+       (1,x'4142','"x"'),(2,x'3232','2'),(3,null,null),
+       (4,x'C3A900FF','"é"'),(5,x'00FF','"\\u0000"');
+select id,
+       hex(lead(b,0,j) over (partition by (id<=2) order by id)) as lead0,
+       hex(lag(b,0,j) over (partition by (id<=2) order by id)) as lag0,
+       hex(lead(b,1,j) over (partition by (id<=2) order by id)) as lead1,
+       hex(lag(b,1,j) over (partition by (id<=2) order by id)) as lag1,
+       hex(lead(b,100,j) over (partition by (id<=2) order by id)) as lead100,
+       hex(lag(b,100,j) over (partition by (id<=2) order by id)) as lag100
+from wjson_binary order by id;
+select id,
+       hex(lead(j,0,b) over (partition by (id<=2) order by id)) as lead0,
+       hex(lag(j,0,b) over (partition by (id<=2) order by id)) as lag0,
+       hex(lead(j,1,b) over (partition by (id<=2) order by id)) as lead1,
+       hex(lag(j,1,b) over (partition by (id<=2) order by id)) as lag1,
+       hex(lead(j,100,b) over (partition by (id<=2) order by id)) as lead100,
+       hex(lag(j,100,b) over (partition by (id<=2) order by id)) as lag100
+from wjson_binary order by id;
+create table wjson_binary_bj_copy as
+select id, lead(b,100,j) over (partition by (id<=2) order by id) as v from wjson_binary;
+select column_name,data_type,is_nullable from information_schema.columns where table_schema='window_lag_lead_default_type' and table_name='wjson_binary_bj_copy' order by ordinal_position;
+select id, hex(v) as v from wjson_binary_bj_copy order by id;
+create table wjson_binary_jb_copy as
+select id, lead(j,100,b) over (partition by (id<=2) order by id) as v from wjson_binary;
+select column_name,data_type,is_nullable from information_schema.columns where table_schema='window_lag_lead_default_type' and table_name='wjson_binary_jb_copy' order by ordinal_position;
+select id, hex(v) as v from wjson_binary_jb_copy order by id;
+create view wjson_binary_bj_view as
+select id, lag(b,100,j) over (partition by (id<=2) order by id) as v from wjson_binary;
+select column_name,data_type,is_nullable from information_schema.columns where table_schema='window_lag_lead_default_type' and table_name='wjson_binary_bj_view' order by ordinal_position;
+select id, hex(v) as v from wjson_binary_bj_view order by id;
+create view wjson_binary_jb_view as
+select id, lag(j,100,b) over (partition by (id<=2) order by id) as v from wjson_binary;
+select column_name,data_type,is_nullable from information_schema.columns where table_schema='window_lag_lead_default_type' and table_name='wjson_binary_jb_view' order by ordinal_position;
+select id, hex(v) as v from wjson_binary_jb_view order by id;
+prepare st_wjson_binary_bj from 'select id, hex(lead(b,100,j) over (partition by (id<=2) order by id)) as v from wjson_binary order by id';
+execute st_wjson_binary_bj;
+deallocate prepare st_wjson_binary_bj;
+prepare st_wjson_binary_jb from 'select id, hex(lead(j,100,b) over (partition by (id<=2) order by id)) as v from wjson_binary order by id';
+execute st_wjson_binary_jb;
+deallocate prepare st_wjson_binary_jb;
+-- Same-domain, explicit-text and two-argument controls remain unchanged.
+select id,
+       hex(lead(b,100,b) over (order by id)) as same_binary,
+       hex(cast(lead(j,100,j) over (order by id) as char)) as same_json,
+       hex(lead(b,100,cast(j as char)) over (order by id)) as json_text,
+       hex(lead(b,0) over (order by id)) as binary_two_arg,
+       hex(cast(lead(j,0) over (order by id) as char)) as json_two_arg
+from wjson_binary order by id;
+select id, hex(b) as b, hex(cast(j as char)) as j from wjson_binary order by id;
+
 drop database window_lag_lead_default_type;

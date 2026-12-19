@@ -11158,6 +11158,11 @@ func bindFuncExprImplByPlanExpr(
 				} else if mysqlNumericPrefixBitwiseArg(name, idx, len(args), argsType[idx], castType) ||
 					mysqlNumericPrefixFunctionArg(name, idx, len(args), argsType[idx], castType) {
 					args[idx], err = appendComparisonCastBeforeExpr(ctx, args[idx], typ)
+				} else if (name == "lag" || name == "lead") && argsType[idx].Oid == types.T_json && castType.Oid == types.T_blob {
+					// Only this value/default boundary needs JSON's serialized document.
+					// An implicit JSON string cast would remove quotes, while a JSON
+					// result would encode the binary branch as base64.
+					args[idx], err = appendExplicitCastBeforeExpr(ctx, args[idx], typ)
 				} else {
 					args[idx], err = appendCastBeforeExpr(ctx, args[idx], typ)
 				}
@@ -11256,8 +11261,23 @@ func isXMLXPathConstant(expr *Expr) bool {
 // parameter requires its full type domain. An unrepresentable exact domain
 // is an error, not permission to fall back to a narrowing cast.
 func reconcileLagLeadDefaultType(ctx context.Context, defaultExpr *Expr, valueArg, defaultArg types.Type) (types.Type, bool, error) {
-	if valueArg.Oid == types.T_any || defaultArg.Oid == types.T_any {
+	if valueArg.Oid == types.T_any {
+		if defaultArg.Oid == types.T_any {
+			return types.Type{}, false, nil
+		}
+		// A domainless value NULL does not require a TEXT result. The typed
+		// default supplies the only value domain and therefore the result type.
+		valueArg = defaultArg
+	} else if defaultArg.Oid == types.T_any {
+		// Keep the historical value-domain handling for a domainless default.
 		return types.Type{}, false, nil
+	}
+	if (valueArg.Oid == types.T_json && (defaultArg.Oid == types.T_binary || defaultArg.Oid == types.T_varbinary || defaultArg.Oid == types.T_blob)) ||
+		(defaultArg.Oid == types.T_json && (valueArg.Oid == types.T_binary || valueArg.Oid == types.T_varbinary || valueArg.Oid == types.T_blob)) {
+		// JSON's binary casts preserve an opaque payload when JSON is the result.
+		// A binary common domain instead carries the serialized JSON document and
+		// the other branch's original bytes, including non-UTF-8 and NUL bytes.
+		return types.New(types.T_blob, 0, 0), true, nil
 	}
 	valueWidth, valueTemporal := temporalDisplayWidthForVarchar(valueArg)
 	defaultWidth, defaultTemporal := temporalDisplayWidthForVarchar(defaultArg)
