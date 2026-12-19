@@ -238,6 +238,9 @@ func TestDomainOnlyReaderMatchesPlainRead(t *testing.T) {
 		{name: "deleted rows take the ordinary read", blocks: 2, columns: 3, keys: 1000, members: 40, nulls: true, deleted: []uint64{0, 7, 1001, 8191}},
 		{name: "a domain that keeps most rows retires", blocks: 3, columns: 3, keys: 1000, members: 990, inReader: 1, plain: true, retired: true},
 		{name: "a domain that keeps half the rows stays after the read", blocks: 3, columns: 3, keys: 1000, members: 500, nulls: true, inReader: 1, plain: true},
+		{name: "one fixed column is worth a twentieth of the rows", blocks: 3, columns: 2, keys: 1000, members: 40, inReader: 3},
+		{name: "but not a tenth", blocks: 3, columns: 2, keys: 1000, members: 100, inReader: 1, plain: true},
+		{name: "a varlen column is worth a fifth", blocks: 3, columns: 3, keys: 1000, members: 200, inReader: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			proc := domainOnlyProcess(t)
@@ -403,6 +406,28 @@ func TestDomainOnlyReaderKeepsPlainReadCapacity(t *testing.T) {
 	}
 }
 
+func TestDomainOnlyMaxKeep(t *testing.T) {
+	for _, tc := range []struct {
+		untested []types.T
+		want     float64
+	}{
+		{nil, 0},
+		{[]types.T{types.T_int32}, 0.05},
+		{[]types.T{types.T_int32, types.T_decimal64, types.T_date}, 0.15},
+		{[]types.T{types.T_int32, types.T_int32, types.T_int32, types.T_int32, types.T_int32, types.T_int32}, 0.25},
+		{[]types.T{types.T_varchar}, 0.25},
+		{[]types.T{types.T_int32, types.T_char}, 0.25},
+	} {
+		scan := NewArgument()
+		for i, oid := range tc.untested {
+			scan.Types = append(scan.Types, plan.Type{Id: int32(oid)})
+			scan.ctr.lateColumns = append(scan.ctr.lateColumns, i)
+		}
+		require.InDelta(t, tc.want, scan.domainOnlyMaxKeep(), 1e-9, "%v", tc.untested)
+		scan.Release()
+	}
+}
+
 // The reader request of one execution must not outlive it: the next one gets
 // a new domain.
 func TestDomainOnlyReaderEndsWithTheExecution(t *testing.T) {
@@ -487,6 +512,8 @@ func BenchmarkDomainOnlyScan(b *testing.B) {
 		rows, columns, members int
 		deleted                []uint64
 	}{
+		{name: "keep=1%", rows: 8192, columns: 2, members: 10},
+		{name: "keep=2%", rows: 8192, columns: 2, members: 20},
 		{name: "keep=4%", rows: 8192, columns: 2, members: 43},
 		{name: "keep=10%", rows: 8192, columns: 2, members: 100},
 		{name: "keep=20%", rows: 8192, columns: 2, members: 200},
@@ -494,6 +521,8 @@ func BenchmarkDomainOnlyScan(b *testing.B) {
 		{name: "keep=85%", rows: 8192, columns: 2, members: 850},
 		{name: "retired", rows: 8192, columns: 2, members: 990},
 		{name: "varchar/keep=4%", rows: 8192, columns: 3, members: 43},
+		{name: "varchar/keep=10%", rows: 8192, columns: 3, members: 100},
+		{name: "varchar/keep=20%", rows: 8192, columns: 3, members: 200},
 		{name: "key-only/keep=4%", rows: 8192, columns: 1, members: 43},
 		{name: "key-only/keep=13%", rows: 8192, columns: 1, members: 130},
 		{name: "tiny", rows: 8, columns: 2, members: 1},

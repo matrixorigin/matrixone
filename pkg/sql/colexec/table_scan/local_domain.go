@@ -24,6 +24,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -448,19 +449,38 @@ func (tableScan *TableScan) prepareReaderMembership(proc *process.Process) {
 	}
 }
 
-// domainOnlyReaderMaxKeep is the largest share of rows a domain may keep for
-// a scan without filters to test it in the reader. Testing first saves the
-// copy of the rejected rows but gathers the kept ones column by column, which
-// costs more than copying whole columns once enough rows are kept.
-const domainOnlyReaderMaxKeep = 0.25
+// A scan without filters tests its domain in the reader only while the domain
+// keeps few enough rows. Testing first saves the whole copy of every untested
+// column, but the key test costs more there than on the copied batch, and the
+// kept rows are gathered value by value. Each untested column therefore raises
+// the share of rows the domain may keep. A varlen column, whose copy is the
+// dearest, allows the largest share at once.
+const (
+	domainOnlyReaderMaxKeep       = 0.25
+	domainOnlyReaderKeepPerColumn = 0.05
+)
 
-// domainOnlyReadKeepsMost reports whether the reader request of a scan
+// domainOnlyMaxKeep returns the largest share of rows the domain of a scan
+// without filters may keep. Its late columns are the untested ones.
+func (tableScan *TableScan) domainOnlyMaxKeep() float64 {
+	for _, column := range tableScan.ctr.lateColumns {
+		if types.T(tableScan.Types[column].Id).FixedLength() < 0 {
+			return domainOnlyReaderMaxKeep
+		}
+	}
+	return min(domainOnlyReaderMaxKeep, domainOnlyReaderKeepPerColumn*float64(len(tableScan.ctr.lateColumns)))
+}
+
+// domainOnlyReadKeepsTooMany reports whether the reader request of a scan
 // without filters does not pay. The scan then reads plainly and applies its
 // domains to the batch.
-func (tableScan *TableScan) domainOnlyReadKeepsMost() bool {
+func (tableScan *TableScan) domainOnlyReadKeepsTooMany() bool {
+	if !tableScan.ctr.domainOnlyReader {
+		return false
+	}
 	member := tableScan.ctr.readerFilter.Membership
-	return tableScan.ctr.domainOnlyReader && member.InputRows > 0 &&
-		float64(member.OutputRows) > domainOnlyReaderMaxKeep*float64(member.InputRows)
+	return member.InputRows > 0 &&
+		float64(member.OutputRows) > tableScan.domainOnlyMaxKeep()*float64(member.InputRows)
 }
 
 // retireReaderMembership runs after ReadWithFilter, including empty results.
@@ -478,7 +498,7 @@ func (tableScan *TableScan) retireReaderMembership(proc *process.Process) {
 		}
 		active = active || !tableScan.ctr.domainProbes[i].pass
 	}
-	if active && !bypass && !tableScan.domainOnlyReadKeepsMost() {
+	if active && !bypass && !tableScan.domainOnlyReadKeepsTooMany() {
 		return
 	}
 	tableScan.recordReaderMembershipStats()
