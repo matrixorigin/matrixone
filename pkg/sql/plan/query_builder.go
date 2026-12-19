@@ -1281,6 +1281,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		pruneOutput := node.NodeType == plan.Node_UNION_ALL
 		var neededProj []int
 		if pruneOutput {
+			allowAutoIncrement := inInformationSchemaTables(leftOutput)
 			neededProj = make([]int, 0, len(node.ProjectList))
 			for i, expr := range node.ProjectList {
 				globalRef := [2]int32{thisTag, int32(i)}
@@ -1288,7 +1289,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 				// can be removed from both children unless evaluating that
 				// position has an observable side effect.
 				canPrune := colRefCnt[globalRef] == 0
-				if i < len(leftOutput.ProjectList) && !exprCanRemoveProject(leftOutput.ProjectList[i]) {
+				if i < len(leftOutput.ProjectList) && !canDiscardProjection(leftOutput.ProjectList[i], allowAutoIncrement) {
 					canPrune = false
 				}
 				if i < len(rightOutput.ProjectList) && !exprCanRemoveProject(rightOutput.ProjectList[i]) {
@@ -3259,7 +3260,7 @@ func (builder *QueryBuilder) rewriteStarApproxCount(nodeID int32) {
 			if agg := node.AggList[0].GetF(); agg != nil && agg.Func.ObjName == "approx_count" {
 				if len(node.Children) == 1 {
 					child := builder.qry.Nodes[node.Children[0]]
-					if child.NodeType == plan.Node_TABLE_SCAN && len(child.FilterList) == 0 {
+					if child.NodeType == plan.Node_TABLE_SCAN && child.QueryPublicationRef == 0 && len(child.FilterList) == 0 {
 						agg.Func.ObjName = "sum"
 						fr, _ := function.GetFunctionByName(context.TODO(), "sum", []types.Type{types.T_int64.ToType()})
 						agg.Func.Obj = fr.GetEncodedOverloadID()
@@ -3365,6 +3366,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 			return nil, err
 		}
 		builder.rewriteEffectlessAggToProject(rootID)
+		builder.retainQueryPublicationProjections(rootID)
 		rootID = builder.optimizeFilters(rootID, deferredPoints)
 		builder.pushdownLimitToTableScan(rootID)
 
@@ -3447,7 +3449,9 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 
 		builder.generateRuntimeFilters(rootID)
 		builder.pushdownVectorIndexTopToTableScan(rootID)
+		builder.queryPublicationJoinRewritesDone = true
 		builder.removeSimpleProjections(rootID, plan.Node_UNKNOWN, false, colRefCnt)
+		builder.queryPublicationJoinRewritesDone = false
 		reCalcNodeStatsAfterSwap(rootID, builder, true, false, false)
 		if exact, _ := builder.GetContext().Value(defines.IvfExactSearch{}).(bool); exact &&
 			(builder.optimizerHints == nil || builder.optimizerHints.blockFilter != 2) {
@@ -4826,11 +4830,16 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	selectLockMode := lockpb.LockMode_Exclusive
 	if effectiveSelectLockInfo != nil {
 		switch effectiveSelectLockInfo.LockType {
-		case tree.SelectLockForUpdate:
+		case tree.SelectLockForUpdate, tree.SelectLockForShare:
 			builder.isForUpdate = true
-		case tree.SelectLockForShare:
-			builder.isForUpdate = true
-			selectLockMode = lockpb.LockMode_Shared
+			if effectiveSelectLockInfo.LockType == tree.SelectLockForShare {
+				selectLockMode = lockpb.LockMode_Shared
+			}
+			// Nested binders may clear isForUpdate, but their plans can still
+			// contribute scan targets to an enclosing locking SELECT.
+			savedLockingSelect := builder.inLockingSelect
+			builder.inLockingSelect = true
+			defer func() { builder.inLockingSelect = savedLockingSelect }()
 		}
 	}
 
@@ -4845,6 +4854,13 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 					break
 				}
 			}
+		}
+		// Keep the original SELECT shape: bindWhere reuses witnessJoin for
+		// positive witnesses and may clear it before an enclosing bind reads it.
+		if ctx.witnessJoin && ctx.parent != nil {
+			parent := ctx.parent
+			ctx.deepExistenceInput = parent.deepNotExistsCandidates != nil ||
+				(parent.deepExistenceInput && parent.parent != nil && parent.parent.deepNotExistsCandidates != nil)
 		}
 		if selectClause.GroupBy != nil && (selectClause.GroupBy.Rollup || selectClause.GroupBy.Cube) {
 			// ROLLUP/CUBE expansion rewrites the clause below. CTE bodies may bind
@@ -7000,10 +7016,16 @@ func (builder *QueryBuilder) bindSelectClause(
 		ctx.bindings[0].indexBackfillRaw = true
 	}
 
+	if builder.queryPublication != nil {
+		builder.queryPublication.markNullableScans(builder.qry, nodeID, false)
+	}
 	ctx.binder = NewWhereBinder(builder, ctx)
 	// unfold stars and generate headings
 	if selectList, err = appendSelectList(builder, ctx, selectList, clause.Exprs...); err != nil {
 		return
+	}
+	if builder.queryPublication != nil {
+		builder.queryPublication.selectList = slices.Clone(selectList)
 	}
 	if len(selectList) == 0 {
 		err = moerr.NewParseError(builder.GetContext(), "No tables used")
@@ -7014,7 +7036,10 @@ func (builder *QueryBuilder) bindSelectClause(
 	builder.rewriteRightJoinToLeftJoin(nodeID)
 	if clause.Where != nil {
 		var boundFilterList []*plan.Expr
-		if nodeID, boundFilterList, notCacheable, err = builder.bindWhere(ctx, clause.Where, nodeID); err != nil {
+		allowDeepNotExists := ctx.allowDeepNotExists && isRoot && ctx.parent == nil && builder.qry.StmtType == plan.Query_SELECT &&
+			!builder.isForUpdate && builder.showMetadata == nil && ctx.publishedView == nil &&
+			clause.InternalIndexBackfillSourceID == 0 && builder.udfExpansionDepth == 0
+		if nodeID, boundFilterList, notCacheable, err = builder.bindWhere(ctx, clause.Where, nodeID, allowDeepNotExists); err != nil {
 			return
 		}
 
@@ -7026,6 +7051,10 @@ func (builder *QueryBuilder) bindSelectClause(
 	// tree) restrict the row set the lock observes -- otherwise rows that the
 	// final result set filters out would still get locked.
 	if builder.isForUpdate {
+		if queryPublicationBelow(builder.qry, nodeID) {
+			err = moerr.NewNotSupported(builder.GetContext(), "locking reads of a query publication")
+			return
+		}
 		lockTargets := builder.collectLockTargets(nodeID, ctx, selectLockMode)
 		if len(lockTargets) > 0 {
 			lockNode = &Node{
@@ -7097,9 +7126,16 @@ func (builder *QueryBuilder) bindWhere(
 	ctx *BindContext,
 	clause *tree.Where,
 	nodeID int32,
+	allowDeepNotExists bool,
 ) (newNodeID int32, boundFilterList []*plan.Expr, notCacheable bool, err error) {
 	convertedExpr := normalizeSqlAutoIsNullPredicate(builder.convertAccountToAccountIdIfNeeded(ctx, clause.Expr))
+	previous := ctx.deepNotExistsCandidates
+	if allowDeepNotExists {
+		ctx.deepNotExistsCandidates = []deepNotExistsCandidate{}
+	}
 	whereList, err := splitAndBindCondition(builder, convertedExpr, NoAlias, ctx)
+	candidates := ctx.deepNotExistsCandidates
+	ctx.deepNotExistsCandidates = previous
 	if err != nil {
 		return
 	}
@@ -7107,6 +7143,12 @@ func (builder *QueryBuilder) bindWhere(
 	if err != nil {
 		return
 	}
+	if len(candidates) != 0 {
+		if err = builder.splitDeepNotExists(nodeID, whereList, candidates, ctx); err != nil {
+			return
+		}
+	}
+	whereList = builder.stageDeepNotExists(nodeID, whereList, ctx)
 	if ctx.witnessJoin {
 		exists, local := splitExistenceConjunct(whereList)
 		ctx.witnessJoin = exists != nil
@@ -7634,7 +7676,8 @@ func (builder *QueryBuilder) bindResultOrigins(ctx *BindContext) []plan.ResultCo
 			continue
 		}
 		scan := builder.qry.Nodes[binding.nodeId]
-		if scan.NodeType != plan.Node_TABLE_SCAN || scan.DirectView != "" || len(scan.OriginViews) != 0 ||
+		if scan.NodeType != plan.Node_TABLE_SCAN || scan.QueryPublicationRef != 0 || scan.QueryPublicationBarrier ||
+			scan.DirectView != "" || len(scan.OriginViews) != 0 ||
 			col.ColPos < 0 || int(col.ColPos) >= len(scan.TableDef.GetCols()) {
 			continue
 		}
@@ -8223,8 +8266,12 @@ func cloneTreeExpr(astExpr tree.Expr) tree.Expr {
 	if astExpr == nil {
 		return nil
 	}
-	cloned := cloneTreeValue(reflect.ValueOf(astExpr), make(map[treeClonePointer]reflect.Value))
-	return cloned.Interface().(tree.Expr)
+	return cloneTreeNode(astExpr)
+}
+
+func cloneTreeNode[T tree.NodeFormatter](node T) T {
+	cloned := cloneTreeValue(reflect.ValueOf(node), make(map[treeClonePointer]reflect.Value))
+	return cloned.Interface().(T)
 }
 
 type treeClonePointer struct {
@@ -8267,6 +8314,20 @@ func cloneTreeValue(value reflect.Value, visited map[treeClonePointer]reflect.Va
 		result := reflect.New(value.Type()).Elem()
 		result.Set(value)
 		cloneTreeStructFields(result, value, visited)
+		return result
+	case reflect.Map:
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
+		}
+		key := treeClonePointer{typ: value.Type(), ptr: value.Pointer()}
+		if cloned, ok := visited[key]; ok {
+			return cloned
+		}
+		result := reflect.MakeMapWithSize(value.Type(), value.Len())
+		visited[key] = result
+		for entry := value.MapRange(); entry.Next(); {
+			result.SetMapIndex(entry.Key(), cloneTreeValue(entry.Value(), visited))
+		}
 		return result
 	case reflect.Slice:
 		if value.IsNil() {
@@ -9783,13 +9844,31 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 	// rows that fall outside the final result set.
 	savedIsForUpdate := builder.isForUpdate
 	builder.isForUpdate = false
+	savedLegacyRightJoinUsingStar := builder.legacyRightJoinUsingStar
+	// Views persisted before MySQL 8.0 RIGHT JOIN USING star ordering omit this
+	// flag and expect the released left-then-right non-common expansion order.
+	builder.legacyRightJoinUsingStar = !viewData.RightJoinUsingStarOrder
 	defer func() {
 		builder.isForUpdate = savedIsForUpdate
+		builder.legacyRightJoinUsingStar = savedLegacyRightJoinUsingStar
 	}()
 
-	nodeID, err = builder.bindSelect(viewStmt.AsSource, viewCtx, false)
+	source, cleanup, err := builder.appendQueryPublicationMetadata(viewStmt.AsSource, tableDef, obj, snapshot)
+	if err != nil {
+		return 0, err
+	}
+	defer cleanup()
+	nodeID, err = builder.bindSelect(source, viewCtx, false)
 	if err != nil {
 		return
+	}
+	if source != viewStmt.AsSource {
+		// The stored view and the QUERY metadata source have independent
+		// bindings. Keep consumer filters on the unified row projection.
+		nodeID = builder.appendNode(&Node{
+			NodeType: plan.Node_FILTER, Children: []int32{nodeID}, QueryPublicationBarrier: true,
+			FilterList: []*Expr{MakePlan2BoolConstExprWithType(true)},
+		}, viewCtx)
 	}
 	if len(viewStmt.ColNames) > 0 {
 		if len(viewStmt.ColNames) != len(viewCtx.headings) {
@@ -10072,6 +10151,12 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		schema := string(tbl.SchemaName)
 		table := string(tbl.ObjectName)
 		originTableName := table
+		if builder.queryPublication != nil {
+			if schema == "" {
+				schema = ctx.defaultDatabase
+			}
+			return builder.bindQueryPublicationSource(ctx, schema, table)
+		}
 		if isImplicitValueSource(schema, table) {
 			//special dual cases.
 			//CORNER CASE 1:
@@ -10251,10 +10336,37 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		}
 
 		var subMeta *SubscriptionMeta
-		subMeta, err = builder.compCtx.GetSubscriptionMeta(schema, snapshot)
+		inheritedRestoreSnapshot := snapshot != nil && snapshot == builder.viewDependencySnapshot &&
+			tbl.AtTsExpr == nil && tbl.IcebergRef == nil && !builder.isForUpdate
+		if inheritedRestoreSnapshot && builder.resolveRestoreViewSubscription != nil {
+			subMeta, err = builder.resolveRestoreViewSubscription(schema)
+			if err != nil {
+				return 0, err
+			}
+		}
+		if subMeta == nil {
+			subMeta, err = builder.subscriptionMetaForBinding(schema, snapshot)
+		}
 		checkPublicDependency := builder.publishedViews != nil && builder.publishedViews.checkPublicDependency != nil
 		if checkPublicDependency && err != nil {
 			return 0, err
+		}
+		if err == nil && subMeta.GetQueryDefinition() != "" {
+			if !queryPublicationExportMatches(subMeta.Name, table, ctx.lower) {
+				return 0, moerr.NewNoSuchTable(builder.GetContext(), schema, table)
+			}
+			if checkPublicDependency {
+				relation := PublishedViewBoundRelation{Schema: schema, Name: table, Meta: subMeta, Snapshot: snapshot}
+				if err := builder.publishedViews.checkPublicDependency(builder.GetContext(), relation); err != nil {
+					return 0, err
+				}
+			}
+			// Only the inherited restore snapshot can use the schema-only
+			// binding. A qualifier on a containing view supplies its own snapshot.
+			if inheritedRestoreSnapshot {
+				return builder.bindQueryPublicationDependency(subMeta, ctx, table)
+			}
+			return builder.bindQueryPublication(subMeta, ctx, snapshot, table)
 		}
 		if err == nil && builder.isSkipResolveTableDef && snapshot == nil && subMeta == nil && !checkPublicDependency {
 			var tableDef *TableDef
@@ -10801,7 +10913,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		plan.Node_SINK_SCAN,
 		plan.Node_RECURSIVE_SCAN,
 	}
-	lower := builder.compCtx.GetLowerCaseTableNames()
+	lower := ctx.lower
 	if node.NodeType == plan.Node_SINK_SCAN && alias.Alias != "" && len(node.BindingTags) > 0 && len(ctx.bindings) == 1 {
 		candidate := ctx.bindingByTag[node.BindingTags[0]]
 		if ctx.bindings[0] == candidate {
@@ -11020,6 +11132,12 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 	if err != nil {
 		return 0, err
 	}
+	if ctx.bindingTree != nil {
+		_, hasUsingClause := tbl.Cond.(*tree.UsingJoinCond)
+		ctx.bindingTree.rightJoinUsingStar = !builder.legacyRightJoinUsingStar &&
+			joinType == plan.Node_RIGHT &&
+			(hasUsingClause || tbl.JoinType == tree.JOIN_TYPE_NATURAL_RIGHT)
+	}
 
 	node := &plan.Node{
 		NodeType:     plan.Node_JOIN,
@@ -11028,7 +11146,13 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 		ExtraOptions: tbl.Option,
 		SpillMem:     builder.joinSpillMem,
 	}
-	nodeID := builder.appendNode(node, ctx)
+	_, hasOn := tbl.Cond.(*tree.OnJoinCond)
+	leftScalarOn := tbl.JoinType == tree.JOIN_TYPE_LEFT && hasOn &&
+		builder.qry.StmtType == plan.Query_SELECT && !builder.isForUpdate && !builder.inLockingSelect
+	nodeID := int32(-1)
+	if !leftScalarOn {
+		nodeID = builder.appendNode(node, ctx)
+	}
 
 	if joinType == plan.Node_INNER {
 		ctx.binder = NewJoinOnBinder(builder, ctx)
@@ -11038,6 +11162,14 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 
 	switch cond := tbl.Cond.(type) {
 	case *tree.OnJoinCond:
+		if leftScalarOn {
+			node.Children[0], node.OnList, err = builder.bindLeftJoinOn(cond.Expr, leftChildID, ctx, leftCtx, rightCtx)
+			if err != nil {
+				return 0, err
+			}
+			return builder.appendNode(node, ctx), nil
+		}
+
 		joinConds, err := splitAndBindCondition(builder, cond.Expr, NoAlias, ctx)
 		if err != nil {
 			return 0, err
@@ -11121,6 +11253,7 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 		}
 	}
 
+	ctx.bindingTree.orderJoinUsingColumns()
 	return nodeID, nil
 }
 
@@ -11205,6 +11338,9 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 		nodeId, err = b(builder, tbl, ctx, exprs, nil)
 	} else {
 		switch id {
+		case QueryPublicationTablesFunction, QueryPublicationColumnsFunction:
+			nodeId, err = builder.buildQueryPublicationMetadataFunction(id, ctx, exprs)
+
 		case "mo_current_roles":
 			nodeId, err = builder.buildCurrentRoles(tbl, ctx, exprs, nil)
 		case "unnest":

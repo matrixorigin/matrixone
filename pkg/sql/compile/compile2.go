@@ -1018,6 +1018,10 @@ func (c *Compile) buildRetryCompile(defChanged bool) (*Compile, error) {
 	runC := NewCompile(c.addr, c.db, c.sql, c.tenant, c.uid, c.e, c.proc, c.stmt, c.isInternal, c.cnLabel, c.startAt)
 	runC.resultSink = c.resultSink
 	runC.clientFoundRows = c.clientFoundRows
+	runC.lowerCaseTableNames = c.lowerCaseTableNames
+	runC.generatedDecimalReconcile = c.generatedDecimalReconcile
+	runC.generatedDecimalRepairGuard = c.generatedDecimalRepairGuard
+	runC.alterCopyReplanner = c.alterCopyReplanner
 	runC.executionGeneration = c.executionGeneration
 	runC.resourceAttemptOwnerEligible = c.resourceAttemptOwnerEligible
 	c.copyAllocationAccountLifecycleTo(runC)

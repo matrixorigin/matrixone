@@ -15,8 +15,12 @@
 package plan
 
 import (
+	"context"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -28,6 +32,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -317,6 +324,128 @@ func TestCoverage_buildShowColumns(t *testing.T) {
 	runTestShouldPass(mock, t, sqls, false, false)
 }
 
+func TestShowColumnsIncludesSharedCatalogForTenant(t *testing.T) {
+	// The frontend normally initializes this list before serving SHOW.
+	util.InitPredefinedTables([]string{catalog.MOAccountTable})
+	t.Cleanup(func() { util.InitPredefinedTables(nil) })
+	mock := NewMockOptimizer(false)
+	mock.ctxt.GetAccountIdFunc = func() (uint32, error) { return 9, nil }
+	built, err := runOneStmt(mock, t, "show columns from mo_catalog.mo_tables")
+	require.NoError(t, err)
+
+	var scan *plan.Node
+	for _, node := range built.GetQuery().Nodes {
+		if node.NodeType == plan.Node_TABLE_SCAN && node.GetTableDef().GetName() == catalog.MO_COLUMNS {
+			scan = node
+			break
+		}
+	}
+	require.NotNil(t, scan)
+
+	// Only the shared catalog and the current tenant's visible rows qualify.
+	accounts := []uint32{0, 9, 10, 0}
+	proc := mock.ctxt.GetProcess()
+	input := batch.NewWithSize(len(scan.TableDef.Cols))
+	defer input.Clean(proc.Mp())
+	input.SetRowCount(len(accounts))
+	for i, col := range scan.TableDef.Cols {
+		vec := vector.NewVec(types.T(col.Typ.Id).ToType())
+		input.Vecs[i] = vec
+		for row, account := range accounts {
+			switch col.Name {
+			case catalog.SystemColAttr_AccID:
+				require.NoError(t, vector.AppendFixed(vec, account, false, proc.Mp()))
+			case catalog.SystemColAttr_DBName:
+				require.NoError(t, vector.AppendBytes(vec, []byte(catalog.MO_CATALOG), false, proc.Mp()))
+			case catalog.SystemColAttr_RelName:
+				require.NoError(t, vector.AppendBytes(vec, []byte(catalog.MO_TABLES), false, proc.Mp()))
+			case catalog.SystemColAttr_IsHidden:
+				require.NoError(t, vector.AppendFixed(vec, row == 3, false, proc.Mp()))
+			default:
+				require.NoError(t, vector.AppendAny(vec, nil, true, proc.Mp()))
+			}
+		}
+	}
+	require.Equal(t, []bool{true, true, false, false}, showScanMatches(t, scan, &mock.ctxt, input, len(accounts)))
+}
+
+func addMockShowTable(t *testing.T, mock *MockOptimizer, alias, physical string, temporary bool, indexedColumn string) {
+	t.Helper()
+	tableDef := DeepCopyTableDef(mock.ctxt.tables["nation"], true)
+	tableDef.Name = physical
+	tableDef.IsTemporary = temporary
+	if indexedColumn != "" {
+		tableDef.Cols[1].Name = indexedColumn
+		tableDef.Cols[1].OriginName = indexedColumn
+		tableDef.Indexes = []*plan.IndexDef{{
+			IndexName: "ix_quoted",
+			Parts:     []string{indexedColumn},
+		}}
+	}
+	objRef := &ObjectRef{SchemaName: "tpch", ObjName: alias, Obj: int64(tableDef.TblId)}
+	mock.ctxt.tables[alias] = tableDef
+	mock.ctxt.objects[alias] = objRef
+}
+
+func TestShowMetadataEscapesQuotedIdentifiers(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	addMockShowTable(t, mock, "a'b", "a'b", false, "")
+	addMockShowTable(t, mock, "quote_col", "quote_col", false, "x'y")
+
+	for _, sql := range []string{
+		"show columns from `a'b`",
+		"show full columns from `a'b`",
+		"show index from `a'b`",
+		"show columns from quote_col",
+		"show index from quote_col",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			_, err := runOneStmt(mock, t, sql)
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestShowColumnsUsesTemporaryPhysicalName(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	addMockShowTable(t, mock, "temp_alias", "__mo_tmp_physical_temp_alias", true, "")
+
+	for _, sql := range []string{
+		"desc temp_alias",
+		"describe temp_alias",
+		"show columns from temp_alias",
+		"show fields from temp_alias",
+		"show full columns from temp_alias",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			logicPlan, err := runOneStmt(mock, t, sql)
+			require.NoError(t, err)
+			require.True(t, queryContainsStringLiteral(logicPlan.GetQuery(), "__mo_tmp_physical_temp_alias"),
+				"temporary SHOW metadata must query the physical catalog relation")
+		})
+	}
+}
+
+func TestShowTemporaryColumnsFloatingPointTypes(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	addMockShowTable(t, mock, "temp_float", "__mo_tmp_physical_temp_float", true, "")
+	table := mock.ctxt.tables["temp_float"]
+	table.Cols = append(table.Cols,
+		&ColDef{Name: "pct%s", Typ: plan.Type{Id: int32(types.T_float64), Scale: -1}},
+		&ColDef{Name: "f", Typ: plan.Type{Id: int32(types.T_float32), Width: 16, Scale: -1}},
+		&ColDef{Name: "scaled", Typ: plan.Type{Id: int32(types.T_float64), Width: 8, Scale: 2}},
+	)
+	temporary, err := runOneStmt(mock, t, "desc temp_float")
+	require.NoError(t, err)
+	require.True(t, queryContainsStringLiteral(temporary.GetQuery(), "pct%s"))
+	permanent, err := runOneStmt(mock, t, "desc nation")
+	require.NoError(t, err)
+	for _, typeName := range []string{"double", "float", "double(8,2)"} {
+		require.True(t, queryContainsStringLiteral(temporary.GetQuery(), typeName))
+		require.False(t, queryContainsStringLiteral(permanent.GetQuery(), typeName))
+	}
+}
+
 func TestCoverage_buildShowTableStatus(t *testing.T) {
 	mock := NewMockOptimizer(false)
 
@@ -542,7 +671,7 @@ func publishedShowTestRows(t *testing.T, ctx *publishedShowContext, scan *plan.N
 	return showScanMatches(t, scan, ctx, input, len(names))
 }
 
-func showScanMatches(t *testing.T, scan *plan.Node, ctx *publishedShowContext, input *batch.Batch, rows int) []bool {
+func showScanMatches(t *testing.T, scan *plan.Node, ctx CompilerContext, input *batch.Batch, rows int) []bool {
 	t.Helper()
 	proc := ctx.GetProcess()
 	matched := make([]bool, rows)
@@ -637,4 +766,682 @@ func TestShowTablesAdmissionDowngradeDuringPlanning(t *testing.T) {
 	ctx := &showDowngradeCompilerContext{CompilerContext: mock.CurrentContext(), downgrade: func() { rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion11) }}
 	_, err = BuildPlan(ctx, stmt, false)
 	require.ErrorContains(t, err, "protocol version 12")
+}
+
+func TestShowColumnsDeclaredCollation(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	addMockShowTable(t, mock, "collations", "collations", false, "")
+	table := mock.ctxt.tables["collations"]
+	table.Createsql = "CREATE TABLE collations (`Pct%s` VARCHAR(10) COLLATE utf8mb4_unicode_ci, " +
+		"c CHAR(8), b BLOB, e ENUM('a') CHARACTER SET utf8mb4, " +
+		"s SET('a') CHARACTER SET utf8mb4, d DATALINK, x BINARY(4), y VARBINARY(8)) COLLATE utf8mb4_general_ci"
+	table.Cols = []*ColDef{
+		{Name: "pct%s", OriginName: "Pct%s", Typ: plan.Type{Id: int32(types.T_varchar), Scale: types.UTF8MB4BinColumnScale}},
+		{Name: "c", Typ: plan.Type{Id: int32(types.T_char), Scale: types.UTF8MB4BinColumnScale}},
+		{Name: "b", Typ: plan.Type{Id: int32(types.T_blob)}},
+		{Name: "e", Typ: plan.Type{Id: int32(types.T_enum), Enumvalues: "a", EnumCollation: types.EnumCollationUTF8Bin}},
+		{Name: "s", Typ: plan.Type{Id: int32(types.T_uint64), Enumvalues: "a", EnumCollation: types.EnumCollationUTF8Bin}},
+		{Name: "d", Typ: plan.Type{Id: int32(types.T_datalink)}},
+		{Name: "x", Typ: plan.Type{Id: int32(types.T_binary)}},
+		{Name: "y", Typ: plan.Type{Id: int32(types.T_varbinary)}},
+	}
+	require.Equal(t, "case col.attname when 'Pct%s' then 'utf8mb4_unicode_ci' when 'c' then 'utf8mb4_general_ci' when 'e' then 'utf8mb4_bin' when 's' then 'utf8mb4_bin' else null end",
+		showColumnCollationSQL(t.Context(), table))
+	built, err := runOneStmt(mock, t, "show full columns from collations")
+	require.NoError(t, err)
+	require.True(t, queryContainsStringLiteral(built.GetQuery(), "Pct%s"))
+	require.True(t, queryContainsStringLiteral(built.GetQuery(), "utf8mb4_unicode_ci"))
+
+	table.Createsql = "CREATE TABLE collations (`Pct%s` VARCHAR(10), c CHAR(8), b BLOB, e ENUM('a'))"
+	table.Cols[1].Typ.Scale = 0
+	table.Cols[3].Typ.EnumCollation = types.EnumCollationGeneralCI
+	require.Equal(t, "case col.attname when 'Pct%s' then 'utf8mb4_bin' when 'c' then 'utf8_bin' when 'e' then 'utf8mb4_general_ci' when 's' then 'utf8mb4_bin' else null end",
+		showColumnCollationSQL(t.Context(), table))
+
+	table.Createsql = "CREATE TABLE collations LIKE source"
+	table.EnumUnsupportedDefault = &plan.EnumUnsupportedDefault{Collation: "utf8mb4_0900_ai_ci"}
+	require.Contains(t, showColumnCollationSQL(t.Context(), table), "when 'c' then 'utf8mb4_0900_ai_ci'")
+}
+
+func TestShowColumnsANSIQuotesCollation(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	addMockShowTable(t, mock, "ansi_collations", "ansi_collations", false, "")
+	table := mock.ctxt.tables["ansi_collations"]
+	table.Cols = []*ColDef{{Name: "pct%s", Typ: plan.Type{Id: int32(types.T_varchar)}}}
+
+	for _, tc := range []struct{ mode, column string }{
+		{"ordinary", "`pct%s` VARCHAR(10) COLLATE utf8mb4_unicode_ci"},
+		{"ansi_quotes", `"pct%s" VARCHAR(10) COLLATE utf8mb4_unicode_ci`},
+		{"no_backslash_escapes", "`pct%s` VARCHAR(10) COLLATE utf8mb4_unicode_ci COMMENT 'x\\'"},
+		{"ansi_quotes_no_backslash_escapes", `"pct%s" VARCHAR(10) COLLATE utf8mb4_unicode_ci COMMENT 'x\'`},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			table.Createsql = "CREATE TABLE ansi_collations (" + tc.column + ")"
+			built, err := runOneStmt(mock, t, "show full columns from ansi_collations")
+			require.NoError(t, err)
+			require.True(t, queryContainsStringLiteral(built.GetQuery(), "pct%s"))
+			require.True(t, queryContainsStringLiteral(built.GetQuery(), "utf8mb4_unicode_ci"))
+		})
+	}
+}
+
+func TestShowCreateDeclaredColumnCollation(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddl = "CREATE TABLE replay_collation (c VARCHAR(10) COLLATE utf8mb4_unicode_ci, " +
+		"same_default VARCHAR(10) COLLATE UTF8MB4_GENERAL_CI, implicit VARCHAR(10)) " +
+		"DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci"
+	built, err := runOneStmt(mock, t, ddl)
+	require.NoError(t, err)
+	table := built.GetDdl().GetCreateTable().GetTableDef()
+	table.Createsql = ddl
+
+	rendered, parsed, err := constructShowCreateTableSQL(&mock.ctxt, table, nil)
+	require.NoError(t, err)
+	defer parsed.Free()
+	require.Contains(t, rendered, "`c` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+	require.Contains(t, rendered, "`same_default` varchar(10) DEFAULT NULL")
+	require.Contains(t, rendered, "`implicit` varchar(10) DEFAULT NULL")
+	require.Contains(t, rendered, "DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci")
+
+	replayed, err := BuildPlan(&mock.ctxt, parsed, false)
+	require.NoError(t, err)
+	replayedTable := replayed.GetDdl().GetCreateTable().GetTableDef()
+	replayedTable.Createsql = rendered
+	require.Equal(t, "case col.attname when 'c' then 'utf8mb4_unicode_ci' when 'same_default' then 'utf8mb4_general_ci' when 'implicit' then 'utf8mb4_general_ci' else null end",
+		showColumnCollationSQL(t.Context(), replayedTable))
+}
+
+func TestShowCreateImplicitTableCollationReplay(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddl = `CREATE TABLE ansi_collation (a VARCHAR(16) COLLATE utf8mb4_general_ci, "pct%s" VARCHAR(16) COLLATE utf8mb4_unicode_ci, plain VARCHAR(16))`
+	source, err := mysql.ParseOneWithSQLMode(t.Context(), ddl, 1, "ANSI_QUOTES")
+	require.NoError(t, err)
+	defer source.Free()
+	built, err := BuildPlan(&mock.ctxt, source, false)
+	require.NoError(t, err)
+	table := built.GetDdl().GetCreateTable().GetTableDef()
+	table.Createsql = ddl
+	require.Equal(t, uint32(types.EnumCollationUTF8Bin), table.DefaultCharset)
+
+	rendered, parsed, err := constructShowCreateTableSQL(&mock.ctxt, table, nil)
+	require.NoError(t, err)
+	defer parsed.Free()
+	require.True(t, strings.HasSuffix(rendered, ") DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"), rendered)
+	require.Contains(t, rendered, "`a` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci")
+	require.Contains(t, rendered, "`plain` varchar(16) DEFAULT NULL")
+	require.Contains(t, rendered, "`pct%s` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+
+	replayed, err := BuildPlan(&mock.ctxt, parsed, false)
+	require.NoError(t, err)
+	replayedTable := replayed.GetDdl().GetCreateTable().GetTableDef()
+	replayedTable.Createsql = rendered
+	require.Equal(t, "case col.attname when 'a' then 'utf8mb4_general_ci' when 'pct%s' then 'utf8mb4_unicode_ci' when 'plain' then 'utf8_bin' else null end",
+		showColumnCollationSQL(t.Context(), table))
+	require.Equal(t, "case col.attname when 'a' then 'utf8mb4_general_ci' when 'pct%s' then 'utf8mb4_unicode_ci' when 'plain' then 'utf8mb4_bin' else null end",
+		showColumnCollationSQL(t.Context(), replayedTable))
+
+	truncateDDL, _, err := ConstructCreateTableSQLForTruncate(&mock.ctxt, table)
+	require.NoError(t, err)
+	require.NotContains(t, truncateDDL, "DEFAULT CHARACTER SET")
+	replacement, err := buildTestCreateTableStmt(mock, truncateDDL)
+	require.NoError(t, err)
+	replacement.Createsql = truncateDDL
+	require.Equal(t, showColumnCollationSQL(t.Context(), table), showColumnCollationSQL(t.Context(), replacement))
+}
+
+func TestShowCreateDeclaredTableCollationReplay(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddl = "CREATE TABLE replay_default (c VARCHAR(10), bin VARCHAR(10) COLLATE utf8mb4_bin) COLLATE=utf8mb4_unicode_ci"
+	built, err := runOneStmt(mock, t, ddl)
+	require.NoError(t, err)
+	table := built.GetDdl().GetCreateTable().GetTableDef()
+	table.Createsql = ddl
+
+	rendered, parsed, err := constructShowCreateTableSQL(&mock.ctxt, table, nil)
+	require.NoError(t, err)
+	defer parsed.Free()
+	require.True(t, strings.HasSuffix(rendered, ") DEFAULT COLLATE `utf8mb4_unicode_ci`"), rendered)
+	require.Contains(t, rendered, "`bin` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")
+
+	replayed, err := BuildPlan(&mock.ctxt, parsed, false)
+	require.NoError(t, err)
+	replayedTable := replayed.GetDdl().GetCreateTable().GetTableDef()
+	replayedTable.Createsql = rendered
+	require.Equal(t, "case col.attname when 'c' then 'utf8mb4_unicode_ci' when 'bin' then 'utf8mb4_bin' else null end",
+		showColumnCollationSQL(t.Context(), replayedTable))
+}
+
+func TestStrToDateRuntimeFormatType(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	for _, tc := range []struct {
+		sql   string
+		typ   types.T
+		scale int32
+	}{
+		{"select str_to_date(n_name, n_comment) from nation", types.T_datetime, 6},
+		{"select str_to_date(n_name, '%Y-%m-%d') from nation", types.T_date, 0},
+	} {
+		logicPlan, err := runOneStmt(mock, t, tc.sql)
+		require.NoError(t, err)
+		query := logicPlan.GetQuery()
+		project := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList
+		require.Len(t, project, 1)
+		require.Equal(t, int32(tc.typ), project[0].Typ.Id)
+		require.Equal(t, tc.scale, project[0].Typ.Scale)
+	}
+}
+
+func TestTruncatePreservesCharsetOnlyColumnCollation(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddl = "CREATE TABLE charset_only (c VARCHAR(8) CHARACTER SET utf8mb4, b VARCHAR(8) COLLATE utf8mb4_bin) COLLATE=utf8mb4_general_ci"
+	table, err := buildTestCreateTableStmt(mock, ddl)
+	require.NoError(t, err)
+	table.Createsql = ddl
+	const expected = "case col.attname when 'c' then 'utf8mb4_general_ci' when 'b' then 'utf8mb4_bin' else null end"
+	require.Equal(t, expected, showColumnCollationSQL(t.Context(), table))
+	truncateDDL, _, err := ConstructCreateTableSQLForTruncate(&mock.ctxt, table)
+	require.NoError(t, err)
+	require.Contains(t, truncateDDL, "`c` varchar(8) CHARACTER SET utf8mb4 DEFAULT NULL")
+	replacement, err := buildTestCreateTableStmt(mock, truncateDDL)
+	require.NoError(t, err)
+	replacement.Createsql = truncateDDL
+	require.Equal(t, expected, showColumnCollationSQL(t.Context(), replacement))
+}
+
+func TestCreateTableLikePreservesTextCollation(t *testing.T) {
+	for _, ddl := range []string{
+		"CREATE TABLE collation_source (a VARCHAR(16) COLLATE utf8mb4_general_ci, b VARCHAR(16) COLLATE utf8mb4_unicode_ci, c VARCHAR(16))",
+		"CREATE TABLE collation_source (c VARCHAR(16))",
+		"CREATE TABLE collation_source (b VARCHAR(8) COLLATE utf8_bin, g VARCHAR(8) COLLATE utf8_general_ci, u VARCHAR(8) COLLATE utf8_unicode_ci, mb3 VARCHAR(8) COLLATE utf8mb3_bin) COLLATE=utf8mb4_general_ci",
+		"CREATE TABLE collation_source (c VARCHAR(16) CHARACTER SET utf8mb4) COLLATE=utf8mb4_general_ci",
+	} {
+		t.Run(ddl, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			source, err := buildTestCreateTableStmt(mock, ddl)
+			require.NoError(t, err)
+			source.Createsql = ddl
+			mock.ctxt.objects[source.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: source.Name}
+			mock.ctxt.tables[source.Name] = source
+			const likeSQL = "CREATE TABLE collation_copy LIKE collation_source"
+			stmt, err := mysql.ParseOne(t.Context(), likeSQL, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			p, err := BuildPlan(&rootSQLCompilerContext{MockCompilerContext: &mock.ctxt, rootSQL: likeSQL}, stmt, false)
+			require.NoError(t, err)
+			target := p.GetDdl().GetCreateTable().GetTableDef()
+			for _, def := range target.Defs {
+				for _, prop := range def.GetProperties().GetProperties() {
+					if prop.Key == catalog.SystemRelAttr_CreateSQL {
+						target.Createsql = prop.Value
+					}
+				}
+			}
+			require.NotEmpty(t, target.Createsql)
+			require.NotContains(t, strings.ToLower(target.Createsql), " like ")
+			require.Equal(t, showColumnCollationSQL(t.Context(), source), showColumnCollationSQL(t.Context(), target))
+		})
+	}
+}
+
+func TestTruncatePreservesExplicitUTF8BinAlias(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddl = "CREATE TABLE t (c VARCHAR(8) COLLATE utf8_bin) COLLATE=utf8mb4_general_ci"
+	source, err := buildTestCreateTableStmt(mock, ddl)
+	require.NoError(t, err)
+	source.Createsql = ddl
+	rebuiltSQL, _, err := ConstructCreateTableSQLForTruncate(&mock.ctxt, source)
+	require.NoError(t, err)
+	require.Contains(t, rebuiltSQL, "COLLATE utf8_bin")
+	rebuilt, err := buildTestCreateTableStmt(mock, rebuiltSQL)
+	require.NoError(t, err)
+	rebuilt.Createsql = rebuiltSQL
+	require.Equal(t, "case col.attname when 'c' then 'utf8_bin' else null end",
+		showColumnCollationSQL(t.Context(), rebuilt))
+}
+
+func TestAlterCopyPreservesDeclaredTableCollation(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddl = "CREATE TABLE t (c VARCHAR(8) CHARACTER SET utf8mb4) COLLATE=utf8mb4_general_ci"
+	source, err := buildTestCreateTableStmt(mock, ddl)
+	require.NoError(t, err)
+	source.Createsql = ddl
+	mock.ctxt.objects[source.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: source.Name}
+	mock.ctxt.tables[source.Name] = source
+	p, err := runOneStmt(mock, t, "ALTER TABLE t ADD COLUMN n INT, ALGORITHM=COPY")
+	require.NoError(t, err)
+	copySQL := p.GetDdl().GetAlterTable().CreateTmpTableSql
+	require.Contains(t, copySQL, "`c` varchar(8) CHARACTER SET utf8mb4 DEFAULT NULL")
+	rebuilt, err := buildTestCreateTableStmt(mock, copySQL)
+	require.NoError(t, err)
+	rebuilt.Createsql = copySQL
+	require.Equal(t, "case col.attname when 'c' then 'utf8mb4_general_ci' else null end",
+		showColumnCollationSQL(t.Context(), rebuilt))
+}
+
+func TestShowCreateGeneratedIdentifiersWithoutBackslashEscapes(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddl = "CREATE TABLE t (`a b` VARCHAR(8), g VARCHAR(20) AS (concat(`a b`, '\\\\')) STORED)"
+	source, err := buildTestCreateTableStmt(mock, ddl)
+	require.NoError(t, err)
+	mock.ctxt.SetSqlModeOverride("ANSI_QUOTES,NO_BACKSLASH_ESCAPES")
+	show, stmt, err := constructShowCreateTableSQL(&mock.ctxt, source, nil)
+	require.NoError(t, err)
+	defer stmt.Free()
+	require.Contains(t, show, "concat(`a b`, '\\')")
+	built, err := BuildPlan(mock.CurrentContext(), stmt, false)
+	require.NoError(t, err)
+	got := FindColumn(built.GetDdl().GetCreateTable().GetTableDef().Cols, "g")
+	require.Equal(t, FindColumn(source.Cols, "g").GeneratedCol.Expr, got.GeneratedCol.Expr)
+}
+
+func TestStrToDateMixedTimestampPrecision(t *testing.T) {
+	const format = "%Y-%m-%d %H:%i:%s.%f"
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.GetSessionInfo().TimeZone = time.UTC
+
+	tsType := types.T_timestamp.ToTypeWithScale(0)
+	textType := types.T_varchar.ToType()
+	input := batch.NewWithSize(3)
+	defer input.Clean(proc.Mp())
+	input.SetRowCount(2)
+	input.Vecs[0], input.Vecs[1], input.Vecs[2] = vector.NewVec(tsType), vector.NewVec(textType), vector.NewVec(textType)
+	for i, text := range []string{"2024-02-29 13:14:15.123456", "2024-02-29 13:14:15.900001"} {
+		stamp, err := types.ParseTimestamp(time.UTC, []string{"2024-02-29 13:14:15", "2024-02-29 13:14:16"}[i], 0)
+		require.NoError(t, err)
+		require.NoError(t, vector.AppendFixed(input.Vecs[0], stamp, false, proc.Mp()))
+		require.NoError(t, vector.AppendBytes(input.Vecs[1], []byte(text), false, proc.Mp()))
+		require.NoError(t, vector.AppendBytes(input.Vecs[2], []byte(format), false, proc.Mp()))
+	}
+	params, err := vector.NewConstBytes(textType, []byte(format), 1, proc.Mp())
+	require.NoError(t, err)
+	defer params.Free(proc.Mp())
+	proc.SetPrepareParams(params)
+
+	ts := GetColExpr(makePlan2Type(&tsType), 0, 0)
+	parsed := func(value, pattern *Expr) *Expr {
+		t.Helper()
+		result, err := BindFuncExprImplByPlanExpr(t.Context(), "str_to_date", []*Expr{value, pattern})
+		require.NoError(t, err)
+		require.Equal(t, int32(6), result.Typ.Scale)
+		return result
+	}
+	columnFormat := parsed(GetColExpr(makePlan2Type(&textType), 0, 1), GetColExpr(makePlan2Type(&textType), 0, 2))
+	parameterFormat := parsed(makePlan2StringConstExprWithType("2024-02-29 13:14:15.900001"),
+		&Expr{Typ: makeSimplePlan2Type(types.T_any), Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}})
+	for _, operand := range []struct {
+		name  string
+		value *Expr
+	}{
+		{"column format", columnFormat},
+		{"format parameter", parameterFormat},
+	} {
+		for _, tc := range []struct {
+			name, op string
+			args     []*Expr
+			rawPos   int
+			want     []bool
+		}{
+			{"equality", "=", []*Expr{ts, operand.value}, 0, []bool{false, false}},
+			{"reversed equality", "=", []*Expr{operand.value, ts}, 1, []bool{false, false}},
+			{"null-safe equality", "<=>", []*Expr{ts, operand.value}, 0, []bool{false, false}},
+			{"reversed null-safe equality", "<=>", []*Expr{operand.value, ts}, 1, []bool{false, false}},
+			{"ordering", "<", []*Expr{ts, operand.value}, 0, []bool{true, false}},
+			{"reversed ordering", "<", []*Expr{operand.value, ts}, 1, []bool{false, true}},
+			{"between", "between", []*Expr{ts, operand.value, DeepCopyExpr(operand.value)}, 0, []bool{false, false}},
+			{"reversed between", "between", []*Expr{operand.value, ts, DeepCopyExpr(ts)}, 1, []bool{false, false}},
+		} {
+			t.Run(operand.name+"/"+tc.name, func(t *testing.T) {
+				predicate, err := BindFuncExprImplByPlanExpr(t.Context(), tc.op, tc.args)
+				require.NoError(t, err)
+				require.True(t, function.IsFullPrecisionTemporalComparison(predicate.GetF().Func.Obj), predicate)
+				require.Same(t, ts, predicate.GetF().Args[tc.rawPos])
+				if operand.name == "format parameter" && tc.name == "equality" {
+					require.True(t, serializedIndexComparisonUsable(predicate.GetF(), ts.Typ))
+				}
+				eval, err := colexec.NewExpressionExecutor(proc, predicate)
+				require.NoError(t, err)
+				defer eval.Free()
+				out, err := eval.Eval(proc, []*batch.Batch{input}, nil)
+				require.NoError(t, err)
+				for i, want := range tc.want {
+					require.False(t, out.IsNull(uint64(i)))
+					require.Equal(t, want, vector.GetFixedAtWithTypeCheck[bool](out, i))
+				}
+			})
+		}
+	}
+
+	// A persisted cross-type equality in released slot 0 still rounds to
+	// TIMESTAMP(0). Its executable meaning is part of the catalog contract.
+	fresh, err := BindFuncExprImplByPlanExpr(t.Context(), "=", []*Expr{ts, columnFormat})
+	require.NoError(t, err)
+	legacy := DeepCopyExpr(fresh)
+	slotZero, err := function.GetFunctionByNameWithOverload(t.Context(), "=", []types.Type{tsType, tsType}, 0)
+	require.NoError(t, err)
+	legacy.GetF().Func.Obj = slotZero.GetEncodedOverloadID()
+	legacy.GetF().Args[1] = columnFormat
+	eval, err := colexec.NewExpressionExecutor(proc, legacy)
+	require.NoError(t, err)
+	defer eval.Free()
+	out, err := eval.Eval(proc, []*batch.Batch{input}, nil)
+	require.NoError(t, err)
+	require.True(t, vector.GetFixedAtWithTypeCheck[bool](out, 0))
+	require.True(t, vector.GetFixedAtWithTypeCheck[bool](out, 1))
+}
+
+func TestTruncateReplaysCatalogIndexVisibility(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	source, err := buildTestCreateTableStmt(mock, "create table t (id int primary key, v int, index ix(v) invisible, index iy(v))")
+	require.NoError(t, err)
+	require.Len(t, source.Indexes, 2)
+	require.False(t, source.Indexes[0].Visible)
+	require.True(t, source.Indexes[1].Visible)
+
+	// Emulate ALTER INDEX changing the catalog visibility of a legacy index.
+	ddl, _, err := ConstructCreateTableSQLForTruncate(mock.CurrentContext(), source, "iy")
+	require.NoError(t, err)
+	replacement, err := buildTestCreateTableStmt(mock, ddl)
+	require.NoError(t, err)
+	require.True(t, replacement.Indexes[0].Visible)
+	require.False(t, replacement.Indexes[1].Visible)
+}
+
+func TestTimestampTextComparisonPrecision(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	zone := time.FixedZone("UTC+08", 8*60*60)
+	proc.GetSessionInfo().TimeZone = zone
+	tsType, textType := types.T_timestamp.ToTypeWithScale(0), types.T_varchar.ToType()
+	input := batch.NewWithSize(2)
+	defer input.Clean(proc.Mp())
+	input.SetRowCount(2)
+	input.Vecs[0], input.Vecs[1] = vector.NewVec(tsType), vector.NewVec(textType)
+	const aboveHalf = "2024-02-29 13:14:15.900001"
+	for i, text := range []string{"2024-02-29 13:14:15.123456", aboveHalf} {
+		stamp, err := types.ParseTimestamp(zone, []string{"2024-02-29 13:14:15", "2024-02-29 13:14:16"}[i], 0)
+		require.NoError(t, err)
+		require.NoError(t, vector.AppendFixed(input.Vecs[0], stamp, false, proc.Mp()))
+		require.NoError(t, vector.AppendBytes(input.Vecs[1], []byte(text), false, proc.Mp()))
+	}
+	params, err := vector.NewConstBytes(textType, []byte(aboveHalf), 1, proc.Mp())
+	require.NoError(t, err)
+	defer params.Free(proc.Mp())
+	proc.SetPrepareParams(params)
+	ts := GetColExpr(makePlan2Type(&tsType), 0, 0)
+	eval := func(t *testing.T, predicate *Expr, want []bool) {
+		t.Helper()
+		exec, err := colexec.NewExpressionExecutor(proc, predicate)
+		require.NoError(t, err)
+		defer exec.Free()
+		out, err := exec.Eval(proc, []*batch.Batch{input}, nil)
+		require.NoError(t, err)
+		for i, expected := range want {
+			require.False(t, out.IsNull(uint64(i)))
+			require.Equal(t, expected, vector.GetFixedAtWithTypeCheck[bool](out, i))
+		}
+	}
+	for _, input := range []struct {
+		name string
+		term *Expr
+	}{
+		{"column", GetColExpr(makePlan2Type(&textType), 0, 1)},
+		{"parameter", &Expr{Typ: makeSimplePlan2Type(types.T_any), Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}}},
+		{"folded", makePlan2StringConstExprWithType(aboveHalf)},
+	} {
+		for _, tc := range []struct {
+			op   string
+			args []*Expr
+			raw  int
+			want []bool
+		}{
+			{"=", []*Expr{ts, input.term}, 0, []bool{false, false}},
+			{"=", []*Expr{input.term, ts}, 1, []bool{false, false}},
+			{"<=>", []*Expr{ts, input.term}, 0, []bool{false, false}},
+			{"<=>", []*Expr{input.term, ts}, 1, []bool{false, false}},
+			{"<", []*Expr{ts, input.term}, 0, []bool{true, false}},
+			{"<", []*Expr{input.term, ts}, 1, []bool{false, true}},
+			{"between", []*Expr{ts, input.term, input.term}, 0, []bool{false, false}},
+			{"between", []*Expr{input.term, ts, ts}, 1, []bool{false, false}},
+		} {
+			direction := []string{"timestamp first", "text first"}[tc.raw]
+			t.Run(input.name+"/"+tc.op+"/"+direction, func(t *testing.T) {
+				predicate, err := BindFuncExprImplByPlanExpr(t.Context(), tc.op, tc.args)
+				require.NoError(t, err)
+				fn := predicate.GetF()
+				require.True(t, function.IsFullPrecisionTemporalComparison(fn.Func.Obj))
+				require.Same(t, ts, fn.Args[tc.raw])
+				if tc.op == "=" && input.name != "column" {
+					require.True(t, serializedIndexComparisonUsable(fn, ts.Typ))
+				}
+				if input.name == "folded" {
+					predicate, err = ConstantFold(batch.EmptyForConstFoldBatch, predicate, proc, true, false)
+					require.NoError(t, err)
+				}
+				for i, arg := range predicate.GetF().Args {
+					if arg.GetCol() != nil {
+						continue
+					}
+					require.EqualValues(t, types.T_timestamp, arg.Typ.Id)
+					require.EqualValues(t, 6, arg.Typ.Scale)
+					if input.name == "folded" {
+						bound, err := types.ParseTimestamp(zone, aboveHalf, 6)
+						require.NoError(t, err)
+						require.Equal(t, int64(bound), arg.GetLit().GetTimestampval())
+					} else {
+						require.NotNil(t, predicate.GetF().Args[i].GetF())
+					}
+				}
+				eval(t, predicate, tc.want)
+			})
+		}
+	}
+	legacyCtx := context.WithValue(t.Context(), legacyTemporalComparisonBindingKey{}, true)
+	legacy, err := BindFuncExprImplByPlanExpr(legacyCtx, "=", []*Expr{ts, GetColExpr(makePlan2Type(&textType), 0, 1)})
+	require.NoError(t, err)
+	require.False(t, function.IsFullPrecisionTemporalComparison(legacy.GetF().Func.Obj))
+	require.Zero(t, legacy.GetF().Args[1].Typ.Scale)
+	eval(t, legacy, []bool{true, true})
+}
+
+type indexVisibilityTestContext struct {
+	CompilerContext
+	invisible []string
+}
+
+func (ctx *indexVisibilityTestContext) ResolveInvisibleIndexNames(*ObjectRef, *Snapshot) ([]string, error) {
+	return ctx.invisible, nil
+}
+
+func TestShowAndLikeUseCatalogIndexVisibility(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const sql = "create table source_t (id int primary key, v int, index ix(v) invisible, index iy(v))"
+	source, err := buildTestCreateTableStmt(mock, sql)
+	require.NoError(t, err)
+	source.Createsql = sql
+	// Released definitions left both protobuf booleans unset.
+	source.Indexes[0].Visible, source.Indexes[1].Visible = false, false
+	mock.ctxt.tables["source_t"] = source
+	mock.ctxt.objects["source_t"] = &ObjectRef{Obj: 42, SchemaName: "tpch", ObjName: "source_t"}
+	ctx := &indexVisibilityTestContext{CompilerContext: mock.CurrentContext(), invisible: []string{"ix"}}
+	hashSQL, err := ConstructCreateTableSQLForSchemaHash(source)
+	require.NoError(t, err)
+	require.NotContains(t, hashSQL, "INVISIBLE")
+
+	visible := false
+	verify := func() {
+		t.Helper()
+		show, err := mysql.ParseOne(t.Context(), "show create table source_t", 1)
+		require.NoError(t, err)
+		defer show.Free()
+		built, err := BuildPlan(ctx, show, false)
+		require.NoError(t, err)
+		require.Equal(t, !visible, strings.Contains(built.GetQuery().String(), "INVISIBLE"))
+
+		like, err := mysql.ParseOne(t.Context(), "create table clone_t like source_t", 1)
+		require.NoError(t, err)
+		defer like.Free()
+		built, err = BuildPlan(ctx, like, false)
+		require.NoError(t, err)
+		indexes := built.GetDdl().GetCreateTable().GetTableDef().Indexes
+		require.Len(t, indexes, 2)
+		require.Equal(t, visible, indexes[0].Visible)
+		require.True(t, indexes[1].Visible)
+	}
+	verify()
+
+	alter, err := runOneStmt(mock, t, "alter table source_t alter index ix visible")
+	require.NoError(t, err)
+	require.True(t, alter.GetDdl().GetAlterTable().Actions[0].GetAlterIndex().GetVisible())
+	ctx.invisible, visible = nil, true
+	verify()
+}
+
+func TestShowAndTruncatePreserveDeclaredTextCollations(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	build := func(ddl string) *TableDef {
+		t.Helper()
+		stmt, err := mysql.ParseOne(t.Context(), ddl, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		built, err := BuildPlan(mock.CurrentContext(), stmt, false)
+		require.NoError(t, err)
+		def := built.GetDdl().GetCreateTable().GetTableDef()
+		def.Createsql = canonicalCreateTableSQL(stmt.(*tree.CreateTable))
+		return def
+	}
+	source := build("create table source_t (a varchar(10) collate utf8mb4_spanish_ci, b varchar(10) collate utf8mb4_general_ci)")
+	want := map[string]string{"a": "utf8mb4_spanish_ci", "b": "utf8mb4_general_ci"}
+	initial, _ := declaredColumnCollations(t.Context(), source)
+	require.Equal(t, want, initial)
+	show, stmt, err := constructShowCreateTableSQL(mock.CurrentContext(), source, nil)
+	require.NoError(t, err)
+	defer stmt.Free()
+	truncate, _, err := ConstructCreateTableSQLForTruncate(mock.CurrentContext(), source)
+	require.NoError(t, err)
+	for _, ddl := range []string{show, truncate} {
+		got, _ := declaredColumnCollations(t.Context(), build(ddl))
+		require.Equal(t, want, got)
+	}
+}
+
+func TestCreateLikePersistsReplayableIndexDeclarations(t *testing.T) {
+	for _, tc := range []struct {
+		name, indexSQL, indexName, comment string
+	}{
+		{"spaces", "index ix(n) comment 'two words'", "ix", "two words"},
+		{"apostrophe_and_backslashes", "index ix(n) comment 'it''s C:\\\\new\\\\'", "ix", "it's C:\\new\\"},
+		{"quoted_name", "index `ix space`(n)", "ix space", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			ctx := &rootSQLCompilerContext{MockCompilerContext: &mock.ctxt}
+			build := func(sql string) *TableDef {
+				t.Helper()
+				stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				ctx.rootSQL = sql
+				built, err := BuildPlan(ctx, stmt, false)
+				require.NoError(t, err)
+				return built.GetDdl().GetCreateTable().GetTableDef()
+			}
+			source := build("create table source_t (id int primary key, n int, v varchar(10) collate utf8mb4_spanish_ci, " + tc.indexSQL + ")")
+			source.Createsql = persistedReplayCreateSQL(t, source)
+			mock.ctxt.tables["source_t"] = source
+			mock.ctxt.objects["source_t"] = &ObjectRef{SchemaName: "tpch", ObjName: "source_t"}
+
+			reopen := func(def *TableDef) *TableDef {
+				t.Helper()
+				saved := persistedReplayCreateSQL(t, def)
+				reopened := build(saved) // Parse the actual catalog CREATE statement.
+				reopened.Createsql = saved
+				require.Len(t, reopened.Indexes, 1)
+				require.Equal(t, tc.indexName, reopened.Indexes[0].IndexName)
+				require.Equal(t, tc.comment, reopened.Indexes[0].Comment)
+				mock.ctxt.tables["clone_t"] = reopened
+				mock.ctxt.objects["clone_t"] = &ObjectRef{SchemaName: "tpch", ObjName: "clone_t"}
+				show, err := runOneStmt(mock, t, "show full columns from clone_t")
+				require.NoError(t, err)
+				require.True(t, queryContainsStringLiteral(show.GetQuery(), "utf8mb4_spanish_ci"))
+				return reopened
+			}
+			clone := reopen(build("create table clone_t like source_t"))
+			ddl, _, err := ConstructCreateTableSQLForTruncate(ctx, clone)
+			require.NoError(t, err)
+			reopen(build(ddl))
+		})
+	}
+}
+
+func TestCreateLikeAndTruncatePreserveForeignKeyDeclarations(t *testing.T) {
+	for _, tc := range []struct {
+		name, constraint string
+	}{
+		{"spaced symbol", "constraint `fk two words` "},
+		{"generated symbol", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			ctx := &rootSQLCompilerContext{MockCompilerContext: &mock.ctxt}
+			build := func(sql string) *TableDef {
+				t.Helper()
+				stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				ctx.rootSQL = sql
+				built, err := BuildPlan(ctx, stmt, false)
+				require.NoError(t, err)
+				return built.GetDdl().GetCreateTable().GetTableDef()
+			}
+			parent := build("create table parent_t (id int primary key)")
+			parent.TblId, parent.DbName = 100, "tpch"
+			mock.ctxt.tables["parent_t"] = parent
+			mock.ctxt.objects["parent_t"] = &ObjectRef{Obj: 100, ObjName: "parent_t", SchemaName: "tpch"}
+			mock.ctxt.id2name[100] = "parent_t"
+
+			source := build("create table source_t (id int primary key, pid int, v varchar(10) collate utf8mb4_spanish_ci, " +
+				"index `ix space`(pid) comment 'two words', " + tc.constraint + "foreign key (pid) references parent_t(id))")
+			source.Createsql = persistedReplayCreateSQL(t, source)
+			mock.ctxt.tables["source_t"] = source
+			mock.ctxt.objects["source_t"] = &ObjectRef{ObjName: "source_t", SchemaName: "tpch"}
+			require.Len(t, source.Fkeys, 1)
+			symbol := source.Fkeys[0].Name
+			if tc.constraint == "" {
+				require.Regexp(t, "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$", symbol)
+			} else {
+				require.Equal(t, "fk two words", symbol)
+			}
+
+			reopen := func(def *TableDef) *TableDef {
+				t.Helper()
+				saved := persistedReplayCreateSQL(t, def)
+				require.Contains(t, saved, "`"+symbol+"`")
+				resolved := build(saved)
+				resolved.Createsql, resolved.DbName = saved, "tpch"
+				require.Len(t, resolved.Fkeys, 1)
+				require.Equal(t, symbol, resolved.Fkeys[0].Name)
+				require.Equal(t, parent.TblId, resolved.Fkeys[0].ForeignTbl)
+				mock.ctxt.tables["clone_t"] = resolved
+				mock.ctxt.objects["clone_t"] = &ObjectRef{ObjName: "clone_t", SchemaName: "tpch"}
+
+				full, err := runOneStmt(mock, t, "show full columns from clone_t like 'v'")
+				require.NoError(t, err)
+				require.True(t, queryContainsStringLiteral(full.GetQuery(), "utf8mb4_spanish_ci"))
+				ddl, stmt, err := constructShowCreateTableSQL(ctx, resolved, nil)
+				require.NoError(t, err)
+				defer stmt.Free()
+				require.Contains(t, ddl, "CONSTRAINT `"+symbol+"`")
+				require.Contains(t, ddl, "COLLATE `utf8mb4_spanish_ci`")
+				show, err := runOneStmt(mock, t, "show create table clone_t")
+				require.NoError(t, err)
+				require.True(t, queryContainsStringLiteral(show.GetQuery(), ddl))
+				return resolved
+			}
+			clone := reopen(build("create table clone_t like source_t"))
+			ddl, _, err := ConstructCreateTableSQLForTruncate(ctx, clone)
+			require.NoError(t, err)
+			reopen(build(ddl))
+		})
+	}
 }

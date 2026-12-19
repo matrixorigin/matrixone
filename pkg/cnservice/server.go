@@ -63,6 +63,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	sqliceberg "github.com/matrixorigin/matrixone/pkg/sql/iceberg"
 	sqlmongodb "github.com/matrixorigin/matrixone/pkg/sql/mongodb"
+	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/clock"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
@@ -479,6 +480,12 @@ func (s *service) closeService() error {
 			// Drain workspace deletions before closing RPC and I/O dependencies.
 			s.closeEngineGCPool,
 			s.stopRPCs,
+			func() error {
+				if storage, ok := s.storeEngine.(*disttae.Engine); ok {
+					storage.GetLatestCatalogCache().CloseSchemaCache()
+				}
+				return nil
+			},
 			s.closeTxnTraceService,
 			func() error {
 				// stop I/O pipeline
@@ -1097,6 +1104,7 @@ func (s *service) initPartitionService() {
 		s.cfg.UUID,
 		s.sqlExecutor,
 		s.storeEngine,
+		sqlplan.ValidatePartitionGeneratedDeclarations,
 	)
 	s.partitionService = partitionservice.NewService(
 		s.getPartitionServiceConfig(),

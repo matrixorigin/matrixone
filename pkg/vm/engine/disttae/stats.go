@@ -1037,8 +1037,11 @@ func (gs *GlobalStats) RefreshWithMode(ctx context.Context, key pb.StatsInfoKey,
 	}
 
 	// Get table definition
-	table := gs.engine.GetLatestCatalogCache().GetTableById(key.AccId, key.DatabaseID, key.TableID)
-	if table == nil || table.TableDef == nil {
+	tableDef, err := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(ctx, key.AccId, key.DatabaseID, key.TableID)
+	if err != nil {
+		return err
+	}
+	if tableDef == nil {
 		return moerr.NewInternalErrorNoCtx("table not found")
 	}
 
@@ -1055,7 +1058,7 @@ func (gs *GlobalStats) RefreshWithMode(ctx context.Context, key pb.StatsInfoKey,
 	now := timestamp.Timestamp{PhysicalTime: time.Now().UnixNano()}
 	req := &updateStatsRequest{
 		statsInfo:       stats,
-		tableDef:        table.TableDef,
+		tableDef:        tableDef,
 		partitionState:  ps,
 		fs:              gs.engine.fs,
 		ts:              types.TimestampToTS(now),
@@ -1082,17 +1085,15 @@ func (gs *GlobalStats) RefreshWithMode(ctx context.Context, key pb.StatsInfoKey,
 }
 
 func (gs *GlobalStats) executeStatsUpdate(ctx context.Context, ps *logtailreplay.PartitionState, key pb.StatsInfoKey, stats *pb.StatsInfo) (bool, float64) {
-	table := gs.engine.GetLatestCatalogCache().GetTableById(key.AccId, key.DatabaseID, key.TableID)
-	// table or its definition is nil, means that the table is created but not committed yet.
-	if table == nil || table.TableDef == nil {
-		logutil.Errorf("cannot get table by ID %v", key)
+	// Avoid promoting a cold schema when there are no flushed objects.
+	approxObjectNum := int64(ps.ApproxDataObjectsNum())
+	if gs.approxObjectNumUpdater == nil && approxObjectNum == 0 {
 		return false, 0
 	}
 
-	//partitionState := gs.engine.GetOrCreateLatestPart(key.DatabaseID, key.TableID).Snapshot()
-	approxObjectNum := int64(ps.ApproxDataObjectsNum())
-	if gs.approxObjectNumUpdater == nil && approxObjectNum == 0 {
-		// There are no objects flushed yet.
+	tableDef, err := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(ctx, key.AccId, key.DatabaseID, key.TableID)
+	if err != nil || tableDef == nil {
+		logutil.Errorf("cannot get table by ID %v, err: %v", key, err)
 		return false, 0
 	}
 
@@ -1104,7 +1105,7 @@ func (gs *GlobalStats) executeStatsUpdate(ctx context.Context, ps *logtailreplay
 	// the time used to init stats info is not need to be too precise.
 	now := timestamp.Timestamp{PhysicalTime: time.Now().UnixNano()}
 	req := newUpdateStatsRequest(
-		table.TableDef,
+		tableDef,
 		ps,
 		gs.engine.fs,
 		types.TimestampToTS(now),
@@ -1250,39 +1251,18 @@ func collectTableStats(
 	// Phase 2: Sampled stats from ObjectMeta (requires IO)
 	var sampledObjectCount int64
 
-	onObjFn := func(obj objectio.ObjectEntry) error {
-		objName := obj.ObjectShortName()
+	var fallback objectio.ObjectEntry
+	var sampleErr error
 
-		// ===== Phase 1: Get exact values from ObjectStats (no IO) =====
-		objRows := obj.Rows()
-		objBlkCnt := obj.BlkCnt()
-
-		updateMu.Lock()
-		exactRowCount += float64(objRows)
-		exactBlockNumber += int64(objBlkCnt)
-		exactObjectNumber++
-		updateMu.Unlock()
-
-		// ===== Phase 2: Sampling decision =====
-		// When sampling is enabled (approxObjectNum > 100), we randomly skip objects to reduce IO.
-		// We must ensure at least one object is chosen so that Phase 2 runs and ColumnNDVs/ShuffleRanges
-		// get populated. Otherwise the table would end up with all-zero NDV, empty ShuffleRangeMap, and
-		// point queries would use a high block_sel (e.g. 0.5) leading to ~611 blocks instead of 1.
-		// So: if we have not yet sampled any object for this table, force this object into Phase 2.
-		// Lock is held only to read sampledObjectCount; we do not hold across IO or shouldSampleObject.
-		if isSampling {
-			updateMu.Lock()
-			forceOne := sampledObjectCount == 0
-			updateMu.Unlock()
-			if !forceOne && !shouldSampleObject(objName, samplingThreshold) {
-				return nil // Skip non-sampled objects, no IO
-			}
-		}
-
-		// Sampled object: read ObjectMeta (requires IO)
+	readSample := func(obj objectio.ObjectEntry) error {
 		location := obj.Location()
 		objMeta, err := objectio.FastLoadObjectMeta(ctx, &location, false, fs)
 		if err != nil {
+			// The concurrent executor logs task errors without returning them
+			// to ForeachVisibleObjects. Distinguish failed reads from no hits.
+			updateMu.Lock()
+			sampleErr = err
+			updateMu.Unlock()
 			return err
 		}
 
@@ -1419,6 +1399,25 @@ func collectTableStats(
 		return nil
 	}
 
+	onObjFn := func(obj objectio.ObjectEntry) error {
+		sample := !isSampling || shouldSampleObject(obj.ObjectShortName(), samplingThreshold)
+		updateMu.Lock()
+		// Callbacks may run out of order. Keep the first object in name order
+		// as a fallback until a sample has been read.
+		if !sample && sampledObjectCount == 0 && (exactObjectNumber == 0 || obj.ObjectNameIndexLess(fallback)) {
+			fallback = obj
+		}
+		exactRowCount += float64(obj.Rows())
+		exactBlockNumber += int64(obj.BlkCnt())
+		exactObjectNumber++
+		updateMu.Unlock()
+
+		if !sample {
+			return nil
+		}
+		return readSample(obj)
+	}
+
 	if err := ForeachVisibleObjects(
 		ctx,
 		req.partitionState,
@@ -1428,6 +1427,20 @@ func collectTableStats(
 		false,
 	); err != nil {
 		return 0, err
+	}
+
+	// A failed read invalidates both sampled and full statistics, even
+	// when other workers successfully read their objects.
+	if sampleErr != nil {
+		return 0, sampleErr
+	}
+
+	// Wait for all workers before forcing a sample. Otherwise every worker
+	// arriving before the first metadata read completes bypasses the hash.
+	if isSampling && exactObjectNumber > 0 && sampledObjectCount == 0 {
+		if err := readSample(fallback); err != nil {
+			return 0, err
+		}
 	}
 
 	// ===== Apply exact values from Phase 1 =====
@@ -1475,11 +1488,11 @@ func CollectAndCalculateStats(ctx context.Context, req *updateStatsRequest, exec
 	defer func() {
 		v2.TxnStatementUpdateStatsDurationHistogram.Observe(time.Since(start).Seconds())
 	}()
-	lenCols := len(req.tableDef.Cols) - 1 /* row-id */
-	info := plan2.NewTableStatsInfo(lenCols)
 	if req.approxObjectNum == 0 {
 		return 1.0, nil
 	}
+	lenCols := len(req.tableDef.Cols) - 1 /* row-id */
+	info := plan2.NewTableStatsInfo(lenCols)
 	info.ApproxObjectNumber = req.approxObjectNum
 	baseTableDef := req.tableDef
 

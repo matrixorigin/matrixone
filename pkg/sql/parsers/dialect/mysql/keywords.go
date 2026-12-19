@@ -14,6 +14,15 @@
 
 package mysql
 
+import "strings"
+
+// IsKeyword reports whether the scanner recognizes an unquoted identifier as
+// a MySQL keyword, including literal tokens such as NULL and TRUE.
+func IsKeyword(identifier string) bool {
+	token, ok := keywords[strings.ToLower(identifier)]
+	return ok && token != ID
+}
+
 var keywords map[string]int
 
 func init() {

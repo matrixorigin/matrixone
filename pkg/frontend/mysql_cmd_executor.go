@@ -48,6 +48,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	commonutil "github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -505,6 +506,11 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 
 	dbName := stmt.DbName
 	if subMeta != nil {
+		if subMeta.QueryDefinition != "" {
+			// There are no source statistics or physical relations in this
+			// namespace. The planner's physical table-status query is empty.
+			return nil
+		}
 		dbName = subMeta.DbName
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(subMeta.AccountId))
 	}
@@ -539,8 +545,36 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 
 	needRowsAndSizeTableTypes := []string{catalog.SystemOrdinaryRel, catalog.SystemMaterializedRel}
 
+	// The stats cache in 4.2 interpolates names into its write SQL. Read the
+	// relation directly when its name needs SQL literal escaping.
+	directStats := func(name string) bool {
+		return strings.ContainsAny(dbName, "'\\") || strings.ContainsAny(name, "'\\")
+	}
+
 	getTableStats := func(tblNames []string) (rows, sizes map[string]int64, err error) {
-		if len(tblNames) == 0 {
+		rows = make(map[string]int64, len(tblNames))
+		sizes = make(map[string]int64, len(tblNames))
+		cachedNames := make([]string, 0, len(tblNames))
+		for _, name := range tblNames {
+			if !directStats(name) {
+				cachedNames = append(cachedNames, name)
+				continue
+			}
+			rel, readErr := db.Relation(ctx, name, nil)
+			if readErr != nil {
+				return nil, nil, readErr
+			}
+			rowCount, readErr := rel.Rows(ctx)
+			if readErr != nil {
+				return nil, nil, readErr
+			}
+			size, readErr := rel.Size(ctx, disttae.AllColumns)
+			if readErr != nil {
+				return nil, nil, readErr
+			}
+			rows[name], sizes[name] = int64(rowCount), int64(size)
+		}
+		if len(cachedNames) == 0 {
 			return
 		}
 
@@ -554,11 +588,11 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 
 		sqlBuilder := strings.Builder{}
 		sqlBuilder.WriteString("select tbl, mo_table_rows(db, tbl), mo_table_size(db, tbl) from (values ")
-		for i, tblName := range tblNames {
+		for i, tblName := range cachedNames {
 			if i != 0 {
 				sqlBuilder.WriteString(", ")
 			}
-			sqlBuilder.WriteString(fmt.Sprintf("row('%s', '%s')", dbName, tblName))
+			sqlBuilder.WriteString(fmt.Sprintf("row(%s, %s)", sqlquote.String(dbName), sqlquote.String(tblName)))
 		}
 		sqlBuilder.WriteString(") as tmp(db, tbl)")
 
@@ -569,8 +603,6 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 		}
 
 		var tblName string
-		rows = make(map[string]int64, len(tblNames))
-		sizes = make(map[string]int64, len(tblNames))
 		for _, result := range rets {
 			for i := uint64(0); i < result.GetRowCount(); i++ {
 				if tblName, err = result.GetString(ctx, i, 0); err != nil {
@@ -588,23 +620,39 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 	}
 
 	getIndexSizes := func(indexTableNames []string) (map[string]int64, error) {
-		if len(indexTableNames) == 0 {
-			return map[string]int64{}, nil
+		sizes := make(map[string]int64, len(indexTableNames))
+		cachedNames := make([]string, 0, len(indexTableNames))
+		for _, name := range indexTableNames {
+			if !directStats(name) {
+				cachedNames = append(cachedNames, name)
+				continue
+			}
+			rel, err := db.Relation(ctx, name, nil)
+			if err != nil {
+				return nil, err
+			}
+			size, err := rel.Size(ctx, disttae.AllColumns)
+			if err != nil {
+				return nil, err
+			}
+			sizes[name] = int64(size)
+		}
+		if len(cachedNames) == 0 {
+			return sizes, nil
 		}
 		sqlBuilder := strings.Builder{}
 		sqlBuilder.WriteString("select tbl, mo_table_size(db, tbl) from (values ")
-		for i, tblName := range indexTableNames {
+		for i, tblName := range cachedNames {
 			if i != 0 {
 				sqlBuilder.WriteString(", ")
 			}
-			sqlBuilder.WriteString(fmt.Sprintf("row('%s', '%s')", dbName, tblName))
+			sqlBuilder.WriteString(fmt.Sprintf("row(%s, %s)", sqlquote.String(dbName), sqlquote.String(tblName)))
 		}
 		sqlBuilder.WriteString(") as tmp(db, tbl)")
 		rets, err := ExeSqlInBgSes(ctx, bh, sqlBuilder.String())
 		if err != nil {
 			return nil, err
 		}
-		sizes := make(map[string]int64, len(indexTableNames))
 		var tblName string
 		for _, result := range rets {
 			for r := uint64(0); r < result.GetRowCount(); r++ {
@@ -1037,6 +1085,7 @@ func doSetVar(
 			return err
 		}
 	}
+	nextMode := tree.ACCESS_MODE_NONE
 	for _, assign := range assignments {
 		_, useDefault := assign.Value.(*tree.DefaultVal)
 		if assign.SetNames {
@@ -1096,18 +1145,40 @@ func doSetVar(
 			}
 			continue
 		}
+		if assign.SetsNextTransactionReadOnly() {
+			mode, err := transactionReadOnlyValue(execCtx.reqCtx, name, value)
+			if err != nil {
+				return err
+			}
+			nextMode = tree.ACCESS_MODE_READ_WRITE
+			if mode == 1 {
+				nextMode = tree.ACCESS_MODE_READ_ONLY
+			}
+			continue
+		}
 		if err := setSystemVariable(ses, execCtx, name, value, assign.Global); err != nil {
 			return err
 		}
 		if useDefault && !assign.Global {
 			ses.hasSessionDefault.Store(true)
 		}
+		if assign.IsTransactionReadOnly() && !assign.Global {
+			nextMode = tree.ACCESS_MODE_NONE
+		}
 	}
+	execCtx.txnOpt.nextAccessMode = nextMode
 	return nil
 }
 
 func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, global bool) error {
 	name = canonicalSystemVariableName(name)
+	if name == "transaction_read_only" {
+		converted, err := transactionReadOnlyValue(execCtx.reqCtx, name, value)
+		if err != nil {
+			return err
+		}
+		value = converted
+	}
 	var vars *SystemVariables
 	if global {
 		if name == "clear_privilege_cache" {
@@ -1116,17 +1187,11 @@ func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, g
 		if err := doCheckRole(execCtx.reqCtx, ses); err != nil {
 			return err
 		}
-		if err := unsupportedReadOnlyVariableSetting(ses, execCtx, name, value); err != nil {
-			return err
-		}
 		if err := ses.SetGlobalSysVar(execCtx.reqCtx, name, value); err != nil {
 			return err
 		}
 		vars = ses.GetGlobalSysVars()
 	} else {
-		if err := unsupportedReadOnlyVariableSetting(ses, execCtx, name, value); err != nil {
-			return err
-		}
 		if err := ses.setSessionSysVar(execCtx.reqCtx, name, value, execCtx); err != nil {
 			return err
 		}
@@ -1136,6 +1201,10 @@ func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, g
 	// Side effects must observe the value accepted by the variable's setter.
 	// A scalar expression (e.g. TRUE) can have a different Go type.
 	switch name {
+	case "transaction_read_only":
+		if !global {
+			ses.GetTxnHandler().setNextAccessMode(tree.ACCESS_MODE_NONE)
+		}
 	case "runtime_filter_limit_in", "runtime_filter_limit_bloom_filter":
 		if execCtx.migrationRuntimeVars != nil {
 			execCtx.migrationRuntimeVars[name] = vars.Get(name)
@@ -1788,6 +1857,10 @@ func writeExplainResult(
 	if exPlan.GetQuery() == nil {
 		return moerr.NewNotSupported(reqCtx, "the sql query plan does not support explain.")
 	}
+	if len(exPlan.GetQuery().GetQueryPublicationReferences()) != 0 {
+		return moerr.NewNotSupported(reqCtx, "EXPLAIN for a query publication")
+	}
+
 	txnHaveDDL := sessionTxnHaveDDL(ses)
 	// generator query explain
 	explainQuery := explain.NewExplainQueryImpl(exPlan.GetQuery())
@@ -2105,19 +2178,6 @@ func doPrepareStringInSession(owner *Session, executionSes FeSession, execCtx *E
 	if err != nil {
 		return nil, err
 	}
-	// Reuse the normal parsed and remapped inner statement. MySQL rejects a
-	// write at PREPARE time while a READ ONLY transaction is active, as well
-	// as at EXECUTE time for statements prepared before the transaction.
-	if executionSes == owner {
-		previousRemapDb := execCtx.remapDb
-		execCtx.remapDb = remapDb
-		err = checkReadOnlyTransaction(owner, execCtx, execCtx.input, innerStmt)
-		execCtx.remapDb = previousRemapDb
-		if err != nil {
-			innerStmt.Free()
-			return nil, err
-		}
-	}
 	// buildPrepare only understands PrepareStmt and otherwise reparses the
 	// original PrepareString text. Pass the already rewritten/remapped AST so
 	// authorization and planning see the same policy snapshot that is saved for
@@ -2318,6 +2378,7 @@ func createPrepareStmtInSession(
 		recheckPublishedView:  manifestChanged,
 		NativeMode:            mysql.HasMatrixOneNativeSQLMode(sqlMode),
 		NoUnsignedSubtraction: mysql.HasSQLMode(sqlMode, mysql.SQLModeNoUnsignedSubtraction),
+		timeZone:              executionSes.GetTimeZone(),
 		remapDb:               maps.Clone(execCtx.remapDb),
 		defaultDatabase:       executionSes.GetTxnCompileCtx().GetDatabase(),
 		tempTableVersion:      owner.GetTempTableVersion(),
@@ -3849,6 +3910,7 @@ func refreshStatementScopedSessionInfo(ses FeSession, proc *process.Process) {
 	// session's TenantInfo, so refresh the trusted names at the same boundary
 	// as the other statement-scoped fields before planning or execution.
 	if ses != nil {
+		proc.Base.SessionInfo.TimeZone = ses.GetTimeZone()
 		if tenant := ses.GetTenantInfo(); tenant != nil {
 			// Read both names under one lock. Besides avoiding two lock
 			// acquisitions on every statement, this keeps the account/role pair
@@ -4267,11 +4329,19 @@ func canExecuteStatementInUncommittedTransaction(
 	stmt tree.Statement,
 ) error {
 
+	if err := guardReadOnlyCommand(reqCtx, ses, stmt); err != nil {
+		return err
+	}
+
 	can, err := statementCanBeExecutedInUncommittedTransaction(reqCtx, ses, stmt)
 	if err != nil {
 		return err
 	}
 	if !can {
+		if readOnlyTxn(ses) && (stmt.GetQueryType() == tree.QueryTypeDDL ||
+			stmt.GetQueryType() == tree.QueryTypeDCL || changesSessionCatalog(stmt, nil)) {
+			return moerr.NewCantExecuteInReadOnlyTransaction(reqCtx)
+		}
 		switch stmt.(type) {
 		case *tree.DataBranchMerge, *tree.DataBranchPick:
 			return moerr.NewInternalError(reqCtx, dataBranchMergePickTxnErrorInfo())
@@ -4606,6 +4676,17 @@ func executeStmtWithWorkspace(ses FeSession,
 		return
 	}
 	execCtx.txnOpt.Close()
+	th := ses.GetTxnHandler()
+	txnStmt := execCtx.stmt
+	if client, ok := ses.(*Session); ok {
+		txnStmt, err = transactionStatement(client, execCtx)
+		if err != nil {
+			return err
+		}
+		if setsNextTransactionReadOnly(txnStmt) && th.InActiveTxn() {
+			return moerr.NewCantChangeTxCharacteristics(execCtx.reqCtx)
+		}
+	}
 	var autocommit bool
 	var finishMaxExecutionTimer func(error) error
 	finishTxn := true
@@ -4630,6 +4711,9 @@ func executeStmtWithWorkspace(ses FeSession,
 		}
 		if finishTxn {
 			err = finishTxnFunc(ses, err, execCtx)
+			if mode := execCtx.txnOpt.nextAccessMode; err == nil && mode != tree.ACCESS_MODE_NONE {
+				th.setNextAccessMode(mode)
+			}
 		}
 	}()
 
@@ -4646,7 +4730,7 @@ func executeStmtWithWorkspace(ses FeSession,
 	//special BEGIN,COMMIT,ROLLBACK
 	beginStmt := false
 	switch execCtx.stmt.(type) {
-	case *tree.SetConnectionID:
+	case *tree.SetConnectionID, *tree.SetTransaction:
 		// This session control statement has no workspace to start or finish.
 		// doComQuery has already enforced the active-transaction policy.
 		finishTxn = false
@@ -4678,7 +4762,7 @@ func executeStmtWithWorkspace(ses FeSession,
 	}
 
 	execCtx.txnOpt.autoCommit = autocommit
-	err = ses.GetTxnHandler().Create(execCtx)
+	err = th.create(execCtx, txnStmt, nil)
 	if err != nil {
 		return err
 	}
@@ -4841,6 +4925,11 @@ func dispatchStmt(ses FeSession,
 	execCtx *ExecCtx) (err error) {
 	ses.EnterFPrint(FPDispatchStmt)
 	defer ses.ExitFPrint(FPDispatchStmt)
+	if !execCtx.inMigration {
+		if err := guardReadOnlyCommand(execCtx.reqCtx, ses, execCtx.stmt); err != nil {
+			return err
+		}
+	}
 	//5. check plan within txn
 	if !execCtx.input.isBinaryProtExecute && execCtx.cw.Plan() != nil {
 		flag, err := withMaxExecutionBinding(execCtx, func() (bool, error) {
@@ -5037,11 +5126,6 @@ func executeStmt(ses *Session,
 		if err != nil {
 			return
 		}
-		ses.InvalidatePrivilegeCache()
-		// if the droped database is the same as the one in use, database must be reseted to empty.
-		if string(st.Name) == ses.GetDatabaseName() {
-			ses.SetDatabaseName("")
-		}
 	case *tree.ExplainAnalyze:
 		ses.SetData(nil)
 	case *tree.ExplainPhyPlan:
@@ -5066,6 +5150,12 @@ func executeStmt(ses *Session,
 		return
 	}
 
+	if st, ok := execCtx.cw.GetAst().(*tree.DropDatabase); ok {
+		ses.InvalidatePrivilegeCache()
+		if string(st.Name) == ses.GetDatabaseName() {
+			ses.SetDatabaseName("")
+		}
+	}
 	defer func() {
 		if c, ok := ret.(*compile.Compile); ok {
 			var phyPlan *models.PhyPlan
@@ -5524,14 +5614,6 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 			drop table test1;    <- has active transaction, error
 			                     <- has active transaction
 		*/
-		// Reject a client write before any statement transaction handling. In
-		// particular, rejection must not commit an implicit-commit DDL or roll
-		// back the existing read-only transaction.
-		if err = checkReadOnlyTransaction(ses, execCtx, currentInput, stmt); err != nil {
-			logStatementStatus(execCtx.reqCtx, ses, stmt, fail, err)
-			return err
-		}
-
 		if ses.GetTxnHandler().InActiveTxn() {
 			err = canExecuteStatementInUncommittedTransaction(execCtx.reqCtx, ses, stmt)
 			if err != nil {
@@ -5727,6 +5809,9 @@ func schedulingSQLByStatementWithSQLMode(ctx context.Context, sql string, sqlMod
 }
 
 func checkNodeCanCache(p *plan2.Plan) bool {
+	if queryPublicationPlanIsDynamic(p) {
+		return false
+	}
 	if p == nil {
 		return false
 	}

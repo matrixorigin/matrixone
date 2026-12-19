@@ -214,6 +214,7 @@ func New(
 }
 
 func (e *Engine) Close() error {
+	e.GetLatestCatalogCache().CloseSchemaCache()
 	e.CloseStats()
 	err := e.CloseLocalInsertObjects()
 	gcErr := e.CloseStatementObjects()
@@ -371,6 +372,7 @@ func (e *Engine) Create(ctx context.Context, name string, op client.TxnOperator)
 		op:           op,
 		databaseId:   databaseId,
 		databaseName: name,
+		databaseType: typ,
 	})
 	return nil
 }

@@ -29,15 +29,18 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
@@ -87,6 +90,37 @@ func newTxnTableForTest() *txnTable {
 	return table
 }
 
+func TestPhysicalCopyColumnOrigins(t *testing.T) {
+	columns := []catalog.Column{
+		{Name: "new", Seqnum: 0},
+		{Name: "last", Seqnum: 3},
+		{Name: "FIRST", Seqnum: 1},
+		{Name: "hidden", Seqnum: 2, IsHidden: 1},
+	}
+	origins := map[string]api.CopyColumnIdentity{
+		"first":  {PhysicalID: 10, Sequence: 3, BirthAfter: 99},
+		"last":   {PhysicalID: 10, Sequence: 4, UnknownAncestor: true, TruncateOrigin: api.TruncateColumnIdentity{PhysicalID: 5, SchemaVersion: 2, Name: "original"}},
+		"hidden": {PhysicalID: 10, Sequence: 5},
+	}
+	ctx := api.WithCopyColumnOrigins(t.Context(), "db", "copy", 10, 123, origins)
+	for _, tc := range []struct {
+		database, table string
+		logicalID       uint64
+	}{{"other", "copy", 10}, {"db", "index", 10}, {"db", "copy", 9}} {
+		proof, ts := api.CopyColumnOriginsForTable(ctx, tc.database, tc.table, tc.logicalID)
+		require.Nil(t, proof)
+		require.Zero(t, ts)
+	}
+	require.Nil(t, physicalCopyColumnOrigins(20, columns, nil, 123))
+	require.Equal(t, &api.CopyColumnOrigins{PhysicalId: 20, BirthAfter: 123}, physicalCopyColumnOrigins(20, columns, map[string]api.CopyColumnIdentity{}, 123))
+	proof, ts := api.CopyColumnOriginsForTable(ctx, "db", "copy", 10)
+	require.Equal(t, &api.CopyColumnOrigins{PhysicalId: 20, BirthAfter: 123, Columns: []*api.CopyColumnOrigin{
+		{Sequence: 1, OriginalPhysicalId: 10, OriginalSequence: 3, OriginalBirthAfter: 99},
+		{Sequence: 3, OriginalPhysicalId: 10, OriginalSequence: 4, UnknownAncestor: true,
+			TruncateOriginTableId: 5, TruncateOriginSchemaVersion: 2, TruncateOriginColumn: "original"},
+	}}, physicalCopyColumnOrigins(20, columns, proof, ts))
+}
+
 func TestTxnTableGetTableDefKeepsTemporarySessionStateContextual(t *testing.T) {
 	table := &txnTable{
 		db:      &txnDatabase{},
@@ -117,6 +151,15 @@ func TestTableIdentityForLegacyCatalogRow(t *testing.T) {
 	id := tbl.GetTableIdentity()
 	require.Equal(t, uint64(42), id.LogicalID)
 	require.Equal(t, uint32(7), id.OwnerRoleID)
+	require.Zero(t, id.RestoreSourceLogicalID)
+
+	// ALTER COPY and TRUNCATE inherit this identity into the new physical
+	// table. The retained original ID differs from the allocated logical ID.
+	tbl.logicalId = 35
+	tbl.extraInfo = &api.SchemaExtra{RestoreSourceLogicalId: 18}
+	id = tbl.GetTableIdentity()
+	require.Equal(t, uint64(35), id.LogicalID)
+	require.Equal(t, uint64(18), id.RestoreSourceLogicalID)
 }
 
 func TestRenameAsReplacementRejectsUnrelatedSource(t *testing.T) {
@@ -635,6 +678,54 @@ func TestPrimaryKeysMayBeModifiedHonorsPendingTableApply(t *testing.T) {
 	}
 }
 
+func TestRelationCreatedInCurrentTxn(t *testing.T) {
+	ctx := t.Context()
+	op, closeOp := client.NewTestTxnOperator(ctx)
+	t.Cleanup(closeOp)
+	ws := &Transaction{tableOps: newTableOps()}
+	op.AddWorkspace(ws)
+	db := &txnDatabase{op: op}
+	primary := &txnTable{db: db, tableId: 42}
+	committed := &txnTable{db: db, tableId: 43}
+	combined := &combinedTxnTable{primary: primary}
+	direct := &txnTableDelegate{origin: primary}
+	delegate := &txnTableDelegate{origin: committed}
+	delegate.combined.is = true
+	delegate.combined.tbl = combined
+
+	for _, rel := range []engine.RelationCreatedInCurrentTxn{primary, combined, direct, delegate, committed} {
+		created, err := rel.CreatedInCurrentTxn(ctx)
+		require.NoError(t, err)
+		require.False(t, created, "%T", rel)
+	}
+	ws.tableOps.addCreatedInTxn(primary.tableId, 0)
+	for _, rel := range []engine.RelationCreatedInCurrentTxn{primary, combined, direct, delegate} {
+		created, err := rel.CreatedInCurrentTxn(ctx)
+		require.NoError(t, err)
+		require.True(t, created, "%T", rel)
+	}
+	created, err := committed.CreatedInCurrentTxn(ctx)
+	require.NoError(t, err)
+	require.False(t, created)
+}
+
+func TestRelationCreatedInCurrentTxnNilHandles(t *testing.T) {
+	missingCombined := &txnTableDelegate{}
+	missingCombined.combined.is = true
+	for _, rel := range []engine.RelationCreatedInCurrentTxn{
+		(*txnTable)(nil),
+		(*combinedTxnTable)(nil),
+		(*txnTableDelegate)(nil),
+		&combinedTxnTable{},
+		&txnTableDelegate{},
+		missingCombined,
+	} {
+		created, err := rel.CreatedInCurrentTxn(t.Context())
+		require.NoError(t, err)
+		require.False(t, created, "%T", rel)
+	}
+}
+
 func TestPrimaryKeysMayBeModifiedForTableCreatedInTxn(t *testing.T) {
 	tbl, eng := newPrimaryKeyCheckTableForTest(t)
 	tbl.fake = false
@@ -827,4 +918,81 @@ func BenchmarkTxnTableInsert(b *testing.B) {
 		)
 		assert.Nil(b, err)
 	}
+}
+
+func TestRefreshTableDefExpressionIsolation(t *testing.T) {
+	ctx := context.Background()
+	attr := &engine.AttributeDef{Attr: engine.Attribute{Name: "a", Default: &planpb.Default{Expr: &planpb.Expr{}, OriginString: "default"}, OnUpdate: &planpb.OnUpdate{Expr: &planpb.Expr{}, OriginString: "update"}, GeneratedCol: &planpb.GeneratedCol{Expr: &planpb.Expr{}, OriginString: "generated"}}}
+	defs := []engine.TableDef{attr}
+	first := &txnTable{db: &txnDatabase{}, defs: defs}
+	second := &txnTable{db: &txnDatabase{}, defs: defs}
+	first.refreshTableDef(ctx)
+	old := first.GetTableDef(ctx).Cols[0]
+	other := second.GetTableDef(ctx).Cols[0]
+	first.refreshTableDef(ctx)
+	current := first.GetTableDef(ctx).Cols[0]
+	old.Default.Expr.Typ.Width = 1
+	old.OnUpdate.Expr.Typ.Width = 2
+	old.GeneratedCol.Expr.Typ.Width = 3
+	for _, col := range []*planpb.ColDef{current, other} {
+		require.Zero(t, col.Default.Expr.Typ.Width)
+		require.Zero(t, col.OnUpdate.Expr.Typ.Width)
+		require.Zero(t, col.GeneratedCol.Expr.Typ.Width)
+	}
+	require.Zero(t, attr.Attr.Default.Expr.Typ.Width)
+	require.Zero(t, attr.Attr.OnUpdate.Expr.Typ.Width)
+	require.Zero(t, attr.Attr.GeneratedCol.Expr.Typ.Width)
+	exposed, err := first.TableDefs(ctx)
+	require.NoError(t, err)
+	for _, def := range exposed {
+		if a, ok := def.(*engine.AttributeDef); ok {
+			a.Attr.Default.Expr.Typ.Width = 4
+			a.Attr.OnUpdate.Expr.Typ.Width = 5
+			a.Attr.GeneratedCol.Expr.Typ.Width = 6
+		}
+	}
+	require.Zero(t, attr.Attr.Default.Expr.Typ.Width)
+	require.Zero(t, attr.Attr.OnUpdate.Expr.Typ.Width)
+	require.Zero(t, attr.Attr.GeneratedCol.Expr.Typ.Width)
+}
+
+// A borrowed catalog generation must survive a transaction-local DDL and its
+// rollback while another transaction still holds the old planner.
+func TestBorrowedSchemaReaderAcrossAlterRollback(t *testing.T) {
+	workspace := newTransactionWithActivePKTableForTest(t, "pk")
+	op := workspace.op.(*mock_frontend.MockTxnOperator)
+	op.EXPECT().IsSnapOp().Return(false).AnyTimes()
+	op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
+	workspace.deletedBlocks = &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}
+	base := workspace.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
+	workspace.tableOps.addCreatedInTxn(base.tableId, 0)
+	typ := types.T_int64.ToType()
+	wire, err := typ.Marshal()
+	require.NoError(t, err)
+	item := cache.TableItem{Name: "tbl", Id: 42, Version: 1, ExtraInfo: &api.SchemaExtra{}}
+	cache.InitTableItemWithColumns(&item, cache.Columns{{Name: "pk", Num: 1, Typ: wire}, {Name: "other", Num: 2, Typ: wire}})
+	reader := newTxnTableWithItem(base.db, item, workspace.proc, base.eng)
+	writer := newTxnTableWithItem(base.db, item, workspace.proc, base.eng)
+	ctx := context.Background()
+	old := reader.GetTableDef(ctx)
+	require.Same(t, old, writer.GetTableDef(ctx))
+	private := reader.CopyTableDef(ctx)
+	private.Cols[0].Name = "private"
+	require.Equal(t, "pk", old.Cols[0].Name)
+	replacement := &planpb.TableDef{Name: "tbl", Cols: []*planpb.ColDef{{Name: "renamed", Typ: planpb.Type{Id: int32(types.T_int64)}}, {Name: "other", Typ: planpb.Type{Id: int32(types.T_int64)}}}}
+	req := api.NewReplaceDefReq(7, 42, replacement)
+	// The missing account produces a deterministic failure after local publication.
+	_, wantErr := defines.GetAccountId(ctx)
+	require.EqualError(t, writer.AlterTable(ctx, nil, []*api.AlterTableReq{req}), wantErr.Error())
+	require.Equal(t, "pk", old.Cols[0].Name)
+	require.Equal(t, "other", old.Cols[1].Name)
+	require.Same(t, old, reader.GetTableDef(ctx))
+	op.EXPECT().EnterRollbackStmt()
+	op.EXPECT().ExitRollbackStmt()
+	require.NoError(t, workspace.RollbackLastStatement(ctx))
+	require.Same(t, old, writer.GetTableDef(ctx))
+	require.Equal(t, old.Version, writer.version)
+	require.True(t, writer.source.Valid())
+	require.Nil(t, writer.defs)
+	require.Equal(t, "pk", writer.GetTableDef(ctx).Cols[0].Name)
 }

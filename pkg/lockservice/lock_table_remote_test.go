@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -1401,6 +1402,106 @@ func TestUnlockRemoteWithRetry(t *testing.T) {
 	)
 }
 
+type bindNotFoundClient struct {
+	Client
+	owner, requested               pb.LockTable
+	lockDelay, lookupDelay         time.Duration
+	lockDeadlines, lookupDeadlines []time.Time
+}
+
+func (c *bindNotFoundClient) Send(ctx context.Context, req *pb.Request) (*pb.Response, error) {
+	deadline, _ := ctx.Deadline()
+	delay := c.lockDelay
+	switch req.Method {
+	case pb.Method_Lock:
+		c.requested = req.LockTable
+		c.lockDeadlines = append(c.lockDeadlines, deadline)
+	case pb.Method_GetBind:
+		c.lookupDeadlines = append(c.lookupDeadlines, deadline)
+		delay = c.lookupDelay
+	default:
+		panic("unexpected RPC: " + req.Method.String())
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(delay):
+	}
+	if req.Method == pb.Method_Lock {
+		return nil, ErrLockTableNotFound
+	}
+	resp := acquireResponse()
+	resp.GetBind.LockTable = c.owner
+	return resp, nil
+}
+
+func TestRemoteBindNotFoundDeadline(t *testing.T) {
+	// The transaction and its lock keys share pools with checked service tests.
+	// Keep the checker active through Free and run its GC outside virtual time.
+	reuse.RunReuseTests(func() { testRemoteBindNotFoundDeadline(t) })
+}
+
+func testRemoteBindNotFoundDeadline(t *testing.T) {
+	const budget = 200 * time.Millisecond
+	for _, tc := range []struct {
+		name                   string
+		lockDelay, lookupDelay time.Duration
+	}{
+		{"refresh", 100 * time.Millisecond, 50 * time.Millisecond},
+		{"expired during lock", 250 * time.Millisecond, 0},
+		{"expired during refresh", 100 * time.Millisecond, 150 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				owner := pb.LockTable{ServiceID: "s1", Table: 10, OriginTable: 10, Version: 1, Valid: true}
+				stale := owner
+				stale.ServiceID = "s3"
+				stale.Version++
+				client := &bindNotFoundClient{owner: owner, lockDelay: tc.lockDelay, lookupDelay: tc.lookupDelay}
+				var published pb.LockTable
+				remote := newRemoteLockTable("s2", time.Second, stale, client, func(b pb.LockTable) { published = b }, getLogger(""))
+				txn := newActiveTxn([]byte("txn3"), "txn3", newFixedSlicePool(32), "")
+				defer reuse.Free(txn, nil)
+				txn.Lock()
+				defer txn.Unlock()
+
+				start := time.Now()
+				ctx, cancel := context.WithTimeout(t.Context(), budget)
+				defer cancel()
+				// As in service.Lock, the lock wait ceiling is later than the caller deadline.
+				opts := newTestRowExclusiveOptions()
+				opts.LockWaitDeadline = start.Add(time.Second).UnixNano()
+				var lockErr error
+				remote.lock(ctx, txn, newTestRows(3), LockOptions{LockOptions: opts}, func(_ pb.Result, err error) {
+					lockErr = err
+				})
+
+				// Both hops share the original deadline. A fresh timeout on GetBind
+				// would let the second hop spend another full budget.
+				deadline := start.Add(budget)
+				require.Equal(t, stale, client.requested)
+				require.Equal(t, []time.Time{deadline}, client.lockDeadlines)
+				if tc.lockDelay < budget {
+					require.Equal(t, []time.Time{deadline}, client.lookupDeadlines)
+				} else {
+					require.Empty(t, client.lookupDeadlines)
+				}
+				total := tc.lockDelay + tc.lookupDelay
+				require.Equal(t, min(total, budget), time.Since(start))
+				if total > budget {
+					require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+					require.ErrorIs(t, lockErr, context.DeadlineExceeded)
+					require.Zero(t, published)
+					return
+				}
+				require.NoError(t, ctx.Err())
+				require.ErrorIs(t, lockErr, ErrLockTableBindChanged)
+				require.Equal(t, owner, published)
+			})
+		})
+	}
+}
+
 func TestRemoteBindRefreshHonorsBackendRetryBudget(t *testing.T) {
 	client := &blockingBindRefreshClient{bindRefreshStarted: make(chan struct{}, 1)}
 	remote := newRemoteLockTable("s1", time.Second,
@@ -2034,7 +2135,8 @@ func testRemoteLockUpgradeRelease(t *testing.T, lost bool) {
 			}
 			close(gate.release)
 			source.remote.client = gate
-			firstOptions.LockWaitDeadline = time.Now().Add(1500 * time.Millisecond).UnixNano()
+			deadline, _ := ctx.Deadline()
+			firstOptions.LockWaitDeadline = deadline.UnixNano()
 		}
 		_, err = source.Lock(ctx, table, newTestRows(1), id, firstOptions)
 		if lost {
@@ -2050,20 +2152,14 @@ func testRemoteLockUpgradeRelease(t *testing.T, lost bool) {
 		_, err = source.Lock(ctx, table, newTestRows(0, 9), id, rangeOptions)
 		require.NoError(t, err)
 
-		commitTS := timestamp.Timestamp{PhysicalTime: 20}
+		// A later successful range upgrade must neither delay cleanup nor
+		// erase the fence for an earlier Lock whose response was lost.
+		unlockCtx, cancelUnlock := context.WithTimeout(ctx, time.Second)
+		defer cancelUnlock()
+		require.NoError(t, source.unlockWithContext(unlockCtx, id, timestamp.Timestamp{PhysicalTime: 20}))
 		if lost {
-			earlyCtx, cancelEarly := context.WithTimeout(ctx, 200*time.Millisecond)
-			err := source.unlockWithContext(earlyCtx, id, commitTS)
-			cancelEarly()
-			require.ErrorIs(t, err, context.DeadlineExceeded)
-			_, held, err := owner.GetLockHolder(ctx, table, newTestRows(9)[0], options)
-			require.NoError(t, err)
-			require.True(t, held)
-			require.NoError(t, source.unlockWithContext(ctx, id, commitTS))
-		} else {
-			unlockCtx, cancelUnlock := context.WithTimeout(ctx, time.Second)
-			defer cancelUnlock()
-			require.NoError(t, source.unlockWithContext(unlockCtx, id, commitTS))
+			require.NoError(t, ctx.Err())
+			require.True(t, owner.activeTxnHolder.remoteAdmissionExpired(id, firstOptions.LockWaitDeadline))
 		}
 		_, held, err := owner.GetLockHolder(ctx, table, newTestRows(9)[0], options)
 		require.NoError(t, err)

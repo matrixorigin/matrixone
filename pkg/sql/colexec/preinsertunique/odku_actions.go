@@ -243,6 +243,14 @@ func (preInsertUnique *PreInsertUnique) loadODKUIncoming(proc *process.Process) 
 // key and ordinal columns need not be part of the copied incoming image.
 func (preInsertUnique *PreInsertUnique) validateODKUSource(proc *process.Process, b *batch.Batch) error {
 	c := preInsertUnique.PreInsertCtx.OdkuActions
+	// Constant source columns are retyped only after every column, key and
+	// ordinal has passed, so a key that reuses a source column is still
+	// checked against the batch's original layout.
+	type retype struct {
+		vec *vector.Vector
+		typ types.Type
+	}
+	var retypes []retype
 	validate := func(e *plan.Expr, copied bool) error {
 		p := e.GetCol().ColPos
 		if p < 0 || int(p) >= len(b.Vecs) || b.Vecs[p] == nil || b.Vecs[p].Length() != b.RowCount() {
@@ -250,19 +258,30 @@ func (preInsertUnique *PreInsertUnique) validateODKUSource(proc *process.Process
 		}
 		want := odkuType(e.Typ)
 		got := *b.Vecs[p].GetType()
-		if !copied && odkuKeyTypeEqual(got, want) || copied && odkuImageTypeEqual(got, want) {
+		if odkuKeyTypeEqual(got, want) {
 			return nil
 		}
 		if copied && odkuConstSourceCompatible(b.Vecs[p], want) {
 			// The constant's bytes already hold the folded column value; give
 			// it the plan type so retained images and bulk output agree.
-			b.Vecs[p].SetType(want)
+			retypes = append(retypes, retype{vec: b.Vecs[p], typ: want})
+			return nil
+		}
+		if copied && odkuImageTypeEqual(got, want) {
+			// Copied images may keep a literal VARCHAR width; row copies use
+			// the destination's declared width.
 			return nil
 		}
 		return moerr.NewInternalError(proc.Ctx, "invalid ODKU source vector layout")
 	}
-	// Validate keys first. A source image can reference the same vector,
-	// and normalizing its metadata must not mask an invalid key layout.
+	// A folded constant in a source column may carry its generic literal type.
+	for _, list := range [][]*plan.Expr{c.SourceColumns, c.OldColumns} {
+		for _, e := range list {
+			if err := validate(e, true); err != nil {
+				return err
+			}
+		}
+	}
 	for _, key := range c.Constraints {
 		if err := validate(key.InputKey, false); err != nil {
 			return err
@@ -274,13 +293,8 @@ func (preInsertUnique *PreInsertUnique) validateODKUSource(proc *process.Process
 	if err := validate(c.SourceOrdinal, false); err != nil {
 		return err
 	}
-	// A folded constant in a source column may carry its generic literal type.
-	for _, list := range [][]*plan.Expr{c.SourceColumns, c.OldColumns} {
-		for _, e := range list {
-			if err := validate(e, true); err != nil {
-				return err
-			}
-		}
+	for _, r := range retypes {
+		r.vec.SetType(r.typ)
 	}
 	return nil
 }
@@ -299,8 +313,10 @@ func odkuConstSourceCompatible(v *vector.Vector, want types.Type) bool {
 	got := *v.GetType()
 	switch {
 	case got.Oid == types.T_varchar && odkuCharacterString(want.Oid):
+		// Only the literal executor's VARCHAR is relaxed; a CHAR or TEXT
+		// constant must still match the plan type exactly.
 		return true
-	case got.Oid == types.T_varbinary && odkuBinaryString(want.Oid):
+	case odkuBinaryString(got.Oid) && odkuBinaryString(want.Oid):
 		return true
 	case got.Oid == want.Oid && (got.Oid == types.T_float32 || got.Oid == types.T_float64):
 		return got.TypeSize() == want.TypeSize()

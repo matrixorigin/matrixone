@@ -180,6 +180,7 @@ type selectEffects uint8
 
 const (
 	hasLockingRead selectEffects = 1 << iota
+	hasForUpdate
 	hasExecutionEffectCall
 )
 
@@ -316,6 +317,24 @@ func (l *Lexer) Lex(lval *yySymType) int {
 	return typ
 }
 
+func newAttributeCheckConstraint(expr tree.Expr, enforced bool, name string) *tree.AttributeCheckConstraint {
+	check := tree.NewAttributeCheckConstraint(expr, enforced, name)
+	check.BareName = bareCheckName(name)
+	return check
+}
+
+func bareCheckName(name string) string {
+	if name == "" || (!isLetter(uint16(name[0])) && !isDigit(uint16(name[0]))) {
+		return ""
+	}
+	scanner := Scanner{buf: name}
+	token, spelling := scanner.Scan()
+	if token == ID && spelling == name && scanner.Pos == len(name) {
+		return name
+	}
+	return ""
+}
+
 func (l *Lexer) alterAccountConfigPhraseAhead() bool {
 	lookahead := *l.scanner
 
@@ -361,7 +380,11 @@ func (l *Lexer) Error(err string) {
 
 // Called by the locking-clause reductions, including those inside subqueries.
 func (l *Lexer) selectLockType(lockType tree.SelectLockType) tree.SelectLockType {
-	l.recordSelectEffects(hasLockingRead)
+	effects := hasLockingRead
+	if lockType == tree.SelectLockForUpdate {
+		effects |= hasForUpdate
+	}
+	l.recordSelectEffects(effects)
 	return lockType
 }
 
@@ -444,13 +467,18 @@ func (l *Lexer) AppendStmt(stmt tree.Statement) {
 		if prepared, ok := query.(*tree.PrepareStmt); ok {
 			query = prepared.Stmt
 		}
-		if sel, ok := query.(*tree.Select); ok {
-			var effects selectEffects
-			for _, effect := range l.effects {
-				effects |= effect.effects
-			}
-			sel.HasLockingRead = effects&hasLockingRead != 0
-			sel.HasExecutionEffectCall = effects&hasExecutionEffectCall != 0
+		var effects selectEffects
+		for _, effect := range l.effects {
+			effects |= effect.effects
+		}
+		switch st := query.(type) {
+		case *tree.Select:
+			st.HasLockingRead = effects&hasLockingRead != 0
+			st.HasExecutionEffectCall = effects&hasExecutionEffectCall != 0
+		case *tree.SetVar:
+			st.HasForUpdate = effects&hasForUpdate != 0
+		case *tree.Do:
+			st.HasForUpdate = effects&hasForUpdate != 0
 		}
 	}
 	l.effects = nil

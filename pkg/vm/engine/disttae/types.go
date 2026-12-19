@@ -249,6 +249,10 @@ func WithSQLExecFunc(f func() ie.InternalExecutor) EngineOptions {
 	}
 }
 
+func WithSchemaCache(cfg cache.SchemaCacheConfig) EngineOptions {
+	return func(e *Engine) { e.config.schemaCache = cfg }
+}
+
 func WithMoTableStatsConf(conf MoTableStatsConfig) EngineOptions {
 	return func(e *Engine) {
 		e.config.statsConf = conf
@@ -277,6 +281,7 @@ type Engine struct {
 	localInsertObjects *colexec.LocalInsertObjectRegistry
 
 	config struct {
+		schemaCache              cache.SchemaCacheConfig
 		checkWorkspaceAccounting bool
 		insertEntryMaxCount      int
 		commitWorkspaceThreshold uint64
@@ -451,6 +456,12 @@ type Transaction struct {
 		statements      []statementTransferState
 		pendingTransfer bool
 	}
+	// Query registration needs TN to validate against the snapshot at which
+	// all source definitions and logical-ID writes were proved. Guarded by txn.Lock.
+	queryPublicationSnapshot timestamp.Timestamp
+	// Optimistic RC publisher writes preserve their original conflict horizon
+	// even when a later statement follows account tombstones across a flush.
+	queryPublicationPublisherWrites []queryPublicationPublisherWrite
 
 	compactWorker *ants.Pool
 
@@ -1351,6 +1362,10 @@ func (txn *Transaction) RollbackLastStatement(ctx context.Context) error {
 		txn.rollbackTableOpLocked()
 
 		txn.statementID--
+		for len(txn.queryPublicationPublisherWrites) > 0 &&
+			txn.queryPublicationPublisherWrites[len(txn.queryPublicationPublisherWrites)-1].statement > txn.statementID {
+			txn.queryPublicationPublisherWrites = txn.queryPublicationPublisherWrites[:len(txn.queryPublicationPublisherWrites)-1]
+		}
 		end := txn.offsets[txn.statementID]
 		// Skip GC for CCPR transactions - CCPRTxnCache handles GC to avoid deleting shared objects
 		if !txn.isCCPRTxn {
@@ -1581,6 +1596,7 @@ type txnTable struct {
 	tableName string
 	db        *txnDatabase
 	//	insertExpr *plan.Expr
+	source        cache.SchemaSource
 	defs          []engine.TableDef
 	tableDef      *plan.TableDef
 	seqnums       []uint16

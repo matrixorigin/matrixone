@@ -71,6 +71,8 @@ type Fulltext2Search struct {
 	cfg    TableConfig
 	idx    *Index
 	loaded bool
+	// An absent generation has neither a base segment nor a persisted tail row.
+	emptyGeneration bool
 
 	// Generation captured at Load (same txn snapshot as the loaded data) for the cache's
 	// cross-CN freshness check (IsStale, called off the housekeeping goroutine): loadedTs =
@@ -201,6 +203,7 @@ func (s *Fulltext2Search) Load(sqlproc *sqlexec.SqlProcess) (err error) {
 	segs := append(bases, tails...)
 	s.idx = NewIndex(segs, deletes)
 	transferred = true
+	s.emptyGeneration = len(bases) == 0 && appliedTail < 0
 	s.loaded = true
 	if loadGenerationCurrent(generation) {
 		consumeLoadReasonIfCurrent(index, reasonGeneration, generation)
@@ -222,6 +225,13 @@ func (s *Fulltext2Search) Load(sqlproc *sqlexec.SqlProcess) (err error) {
 	}
 
 	return nil
+}
+
+// EmptyGeneration reports a loaded index with no persisted base or tail. A
+// marker establishes a durable tail generation even though it adds no documents.
+// Query results, including zero hits against populated segments, do not affect it.
+func (s *Fulltext2Search) EmptyGeneration() bool {
+	return s.loaded && s.emptyGeneration
 }
 
 func isLoadCancellationError(err error) bool {

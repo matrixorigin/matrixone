@@ -328,6 +328,68 @@ spaced view
 select k from pv_alias.`spaced view`;
 ➤ k[4,32,0]  𝄀
 1
+create database pv_query_source;
+create table pv_query_source.mixed_rows(id int primary key);
+insert into pv_query_source.mixed_rows values (1),(2);
+create publication pv_export database pv_query_source query (select id from mixed_rows) account pv_publisher,pv_subscriber;
+create database pv_query_alias from sys publication pv_export;
+use pv_source;
+set view_security_type = 'INVOKER';
+create view inner_public_v as select id from pv_query_alias.pv_export;
+create view outer_public_v as select id from inner_public_v;
+create table unrelated_rows(id int);
+alter publication pv_pub database pv_source table `spaced view`,inner_public_v,outer_public_v,unrelated_rows;
+create database pv_query_alias from sys publication pv_export;
+grant select on table pv_query_alias.* to pv_reader;
+select q.id, d.k from pv_query_alias.pv_export q join pv_alias.`spaced view` d on q.id = d.k;
+➤ id[4,32,0]  ¦  k[4,32,0]  𝄀
+1  ¦  1
+prepare pv_mixed from 'select q.id, d.k from pv_query_alias.pv_export q join pv_alias.`spaced view` d on q.id = d.k where q.id = ?';
+set @pv_key = '1';
+execute pv_mixed using @pv_key;
+➤ id[4,32,0]  ¦  k[4,32,0]  𝄀
+1  ¦  1
+set @pv_key = '2';
+execute pv_mixed using @pv_key;
+➤ id[4,32,0]  ¦  k[4,32,0]
+set @pv_key = '1';
+show full tables from pv_alias where exists (select 1 from pv_query_alias.pv_export);
+➤ Tables_in_pv_alias[12,-1,0]  ¦  Table_type[12,-1,0]  𝄀
+inner_public_v  ¦  VIEW  𝄀
+outer_public_v  ¦  VIEW  𝄀
+spaced view  ¦  VIEW  𝄀
+unrelated_rows  ¦  BASE TABLE
+show table status from pv_query_alias where exists (select 1 from pv_local.outer_rows);
+➤ Name[12,-1,0]  ¦  Engine[12,-1,0]  ¦  Row_format[12,-1,0]  ¦  Rows[-5,64,0]  ¦  Avg_row_length[-5,64,0]  ¦  Data_length[-5,64,0]  ¦  Max_data_length[-5,64,0]  ¦  Index_length[-5,64,0]  ¦  Data_free[12,-1,0]  ¦  Auto_increment[-5,64,0]  ¦  Create_time[93,64,0]  ¦  Update_time[12,-1,0]  ¦  Check_time[12,-1,0]  ¦  Collation[12,-1,0]  ¦  Checksum[12,-1,0]  ¦  Create_options[1,0,0]  ¦  Comment[12,-1,0]  ¦  Role_id[4,32,0]  ¦  Role_name[12,-1,0]
+begin;
+execute pv_mixed using @pv_key;
+➤ id[4,32,0]  ¦  k[4,32,0]  𝄀
+1  ¦  1
+select id from pv_alias.outer_public_v order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+alter publication pv_pub database pv_source table `spaced view`,inner_public_v,outer_public_v;
+execute pv_mixed using @pv_key;
+➤ id[4,32,0]  ¦  k[4,32,0]  𝄀
+1  ¦  1
+select id from pv_alias.outer_public_v order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+rollback;
+revoke select on table pv_query_alias.* from pv_reader;
+execute pv_mixed using @pv_key;
+internal error: do not have privilege: published view source authorization failed
+select id from pv_alias.outer_public_v order by id;
+internal error: do not have privilege to execute the statement
+show full tables from pv_alias where exists (select 1 from pv_query_alias.pv_export);
+internal error: do not have privilege to execute the statement
+deallocate prepare pv_mixed;
+drop database pv_query_alias;
+drop database pv_query_alias;
+drop publication pv_export;
+drop database pv_query_source;
 create database pv_branch_origin;
 create table pv_branch_origin.input_rows(k int);
 insert into pv_branch_origin.input_rows values (13);

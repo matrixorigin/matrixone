@@ -23,7 +23,7 @@ Cannot add or update a child row: a foreign key constraint fails
 update fk_01 set col1=5 where col2=734;
 Cannot delete or update a parent row: a foreign key constraint fails
 delete from fk_01 where col1='90';
-internal error: Cannot delete or update a parent row: a foreign key constraint fails
+Cannot delete or update a parent row: a foreign key constraint fails
 delete from fk_01 where col1='190';
 select * from fk_01;
 col1    col2
@@ -112,7 +112,7 @@ null    null    null
 10    student    4
 update fk_01 set col3=110 where col1=10;
 delete from fk_01 where col1=2;
-internal error: Cannot delete or update a parent row: a foreign key constraint fails
+Cannot delete or update a parent row: a foreign key constraint fails
 truncate table fk_01;
 internal error: can not truncate table 'fk_01' referenced by some foreign key constraint
 truncate table fk_02;
@@ -141,7 +141,7 @@ col1    col2    col3
 update fk_02 set col1=3 where col1=2;
 Cannot add or update a child row: a foreign key constraint fails
 delete from fk_01 where col1=2 and col2='apple';
-internal error: Cannot delete or update a parent row: a foreign key constraint fails
+Cannot delete or update a parent row: a foreign key constraint fails
 update fk_01 set col1=3 where col1=2;
 Cannot delete or update a parent row: a foreign key constraint fails
 update fk_01 set col1=1 where col1=2;
@@ -157,7 +157,7 @@ col1    col2    col3
 2    apple    4
 1    opppo    2
 delete from fk_01 where col1=1;
-internal error: Cannot delete or update a parent row: a foreign key constraint fails
+Cannot delete or update a parent row: a foreign key constraint fails
 delete from fk_02;
 select * from fk_01;
 col1    col2    col3
@@ -257,7 +257,7 @@ internal error: Cannot add or update a child row: a foreign key constraint fails
 update fk_02 set col4=5 where col3='ff';
 Cannot add or update a child row: a foreign key constraint fails
 delete from fk_01 where col1=1;
-internal error: Cannot delete or update a parent row: a foreign key constraint fails
+Cannot delete or update a parent row: a foreign key constraint fails
 select * from fk_01;
 col1    col2    col3
 1    non-failing    deli
@@ -314,7 +314,7 @@ col1    col2    col3    col4
 3    ee    ff    1
 4    aa    bb    3
 delete from fk_01 where col1=1;
-internal error: Cannot delete or update a parent row: a foreign key constraint fails
+Cannot delete or update a parent row: a foreign key constraint fails
 delete from fk_02 where col4=1;
 select * from fk_02;
 col1    col2    col3    col4
@@ -341,7 +341,7 @@ col1    col2    col3    col4
 4    aa    bb    3
 update fk_01 set col2='window' where col1=1;
 delete from fk_01 where col1=3;
-internal error: Cannot delete or update a parent row: a foreign key constraint fails
+Cannot delete or update a parent row: a foreign key constraint fails
 select * from fk_01;
 col1    col2    col3
 2    safer    prow
@@ -463,7 +463,7 @@ insert into fk_02 values (9,'2001-10-19','left','2001-10-09 01:00:09'),(11,'2011
 insert into fk_02 values (5,'2001-10-19','left','2001-10-09 01:00:09');
 internal error: Cannot add or update a child row: a foreign key constraint fails
 delete from fk_01 where col3='2001-10-09 01:00:09';
-internal error: Cannot delete or update a parent row: a foreign key constraint fails
+Cannot delete or update a parent row: a foreign key constraint fails
 select * from fk_01;
 col1    col2    col3
 9    2001-10-19 00:00:00    2001-10-09 01:00:09

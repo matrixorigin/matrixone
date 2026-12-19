@@ -1564,16 +1564,16 @@ func (mp *MysqlProtocolImpl) authenticateUser(ctx context.Context, ses *Session)
 
 		ses.Debugf(ctx, "authenticate user 2")
 
-		//TO Check password
-		if CheckPassword(psw, mp.GetSalt(), mp.authResponse) {
-			ses.Debugf(ctx, "check password succeeded")
+		if !CheckPassword(psw, mp.GetSalt(), mp.authResponse) {
+			return markAuthenticationRejected(moerr.NewInternalError(ctx, "check password failed"))
+		}
+		ses.Debugf(ctx, "check password succeeded")
+		// AuthenticateUser already installed the account snapshot used for
+		// login policy checks. Only the bootstrap user skips that step.
+		if ses.GetSessionSysVars() == nil {
 			bh := ses.GetBackgroundExec(ctx)
 			defer bh.Close()
-			if err = ses.InitSystemVariables(ctx, bh); err != nil {
-				return err
-			}
-		} else {
-			return markAuthenticationRejected(moerr.NewInternalError(ctx, "check password failed"))
+			return ses.InitSystemVariables(ctx, bh)
 		}
 	} else {
 		ses.Debugf(ctx, "skip authenticate user")
@@ -2314,7 +2314,15 @@ func (mp *MysqlProtocolImpl) makeColumnDefinition41Payload(column *MysqlColumn, 
 		//int<4>              column length
 		pos = mp.io.WriteUint32(data, pos, column.Length())
 		//int<1>              type
-		pos = mp.io.WriteUint8(data, pos, uint8(column.ColumnType()))
+		wireType := column.ColumnType()
+		if wireType == defines.MYSQL_TYPE_DECIMAL {
+			// MySQL clients expect the modern NEWDECIMAL identifier for decimal
+			// results. The legacy DECIMAL identifier stays on the internal
+			// column (row encoders, export and materialization dispatch on it);
+			// translation happens only at this wire boundary.
+			wireType = defines.MYSQL_TYPE_NEWDECIMAL
+		}
+		pos = mp.io.WriteUint8(data, pos, uint8(wireType))
 	}
 
 	//int<2>              flags

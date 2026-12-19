@@ -103,41 +103,67 @@ func equalAndNotEqualOperatorSupports(typ1, typ2 types.Type) bool {
 
 func compareDatetimeAndTimestamp(
 	parameters []*vector.Vector,
-	result *vector.FunctionResult[bool],
+	result vector.FunctionResultWrapper,
 	proc *process.Process,
 	length int,
-	cmp func(left, right types.Timestamp) bool,
+	cmp func(types.Timestamp, types.Timestamp) bool,
 	selectList *FunctionSelectList,
+) error {
+	scale := parameters[0].GetType().Scale
+	if parameters[0].GetType().Oid == types.T_datetime {
+		scale = parameters[1].GetType().Scale
+	}
+	return compareDatetimeTimestampAtScale(parameters, result, proc, length, cmp, selectList, scale)
+}
+
+func compareDatetimeTimestampAtScale(
+	parameters []*vector.Vector,
+	result vector.FunctionResultWrapper,
+	proc *process.Process,
+	length int,
+	cmp func(types.Timestamp, types.Timestamp) bool,
+	selectList *FunctionSelectList,
+	scale int32,
 ) error {
 	zone := proc.GetSessionInfo().TimeZone
 	if parameters[0].GetType().Oid == types.T_datetime {
-		timestampScale := parameters[1].GetType().Scale
 		return opBinaryFixedFixedToFixed[types.Datetime, types.Timestamp, bool](
 			parameters, result, proc, length,
 			func(left types.Datetime, right types.Timestamp) bool {
-				return cmp(left.ToTimestamp(zone).TruncateToScale(timestampScale), right)
+				return cmp(left.ToTimestamp(zone).TruncateToScale(scale), right)
 			}, selectList)
 	}
-	timestampScale := parameters[0].GetType().Scale
 	return opBinaryFixedFixedToFixed[types.Timestamp, types.Datetime, bool](
 		parameters, result, proc, length,
 		func(left types.Timestamp, right types.Datetime) bool {
-			return cmp(left, right.ToTimestamp(zone).TruncateToScale(timestampScale))
+			return cmp(left, right.ToTimestamp(zone).TruncateToScale(scale))
 		}, selectList)
 }
 
-func opBinaryFixedFixedToFixedNullSafe[T types.FixedSizeTExceptStrType](
+func fullPrecisionTemporalComparison(
+	sameType executeLogicOfOverload, cmp func(types.Timestamp, types.Timestamp) bool,
+) executeLogicOfOverload {
+	return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process,
+		length int, selectList *FunctionSelectList) error {
+		if isDatetimeTimestampComparison(*parameters[0].GetType(), *parameters[1].GetType()) {
+			return compareDatetimeTimestampAtScale(parameters, result, proc, length, cmp, selectList, 6)
+		}
+		return sameType(parameters, result, proc, length, selectList)
+	}
+}
+
+func opBinaryFixedFixedToFixedNullSafe[L, R types.FixedSizeTExceptStrType](
 	parameters []*vector.Vector,
 	result vector.FunctionResultWrapper,
 	_ *process.Process,
 	length int,
-	cmpFn func(v1, v2 T) bool,
+	cmpFn func(v1 L, v2 R) bool,
 	selectList *FunctionSelectList,
 ) error {
 	result.UseOptFunctionParamFrame(2)
 	rs := vector.MustFunctionResult[bool](result)
-	p1 := vector.OptGetParamFromWrapper[T](rs, 0, parameters[0])
-	p2 := vector.OptGetParamFromWrapper[T](rs, 1, parameters[1])
+	p1 := vector.OptGetParamFromWrapper[L](rs, 0, parameters[0])
+	p2 := vector.OptGetParamFromWrapper[R](rs, 1, parameters[1])
 	rsVec := rs.GetResultVector()
 	rss := vector.MustFixedColNoTypeCheck[bool](rsVec)
 
@@ -207,6 +233,23 @@ func float32ComparisonNormalizers(leftScale, rightScale int32) (
 		right = types.NewFloat32ScaleNormalizer(rightScale)
 	}
 	return left, right, leftScale > 0 || rightScale > 0
+}
+
+func fullPrecisionTemporalNullSafeEqual(parameters []*vector.Vector, result vector.FunctionResultWrapper,
+	proc *process.Process, length int, selectList *FunctionSelectList) error {
+	left, right := parameters[0].GetType(), parameters[1].GetType()
+	if !isDatetimeTimestampComparison(*left, *right) {
+		return nullSafeEqualFn(parameters, result, proc, length, selectList)
+	}
+	zone := proc.GetSessionInfo().TimeZone
+	if left.Oid == types.T_datetime {
+		return opBinaryFixedFixedToFixedNullSafe(parameters, result, proc, length, func(a types.Datetime, b types.Timestamp) bool {
+			return a.ToTimestamp(zone) == b
+		}, selectList)
+	}
+	return opBinaryFixedFixedToFixedNullSafe(parameters, result, proc, length, func(a types.Timestamp, b types.Datetime) bool {
+		return a == b.ToTimestamp(zone)
+	}, selectList)
 }
 
 func nullSafeEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {

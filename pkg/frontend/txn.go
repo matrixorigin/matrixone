@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 var (
@@ -115,6 +116,19 @@ func finishTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) (err error) {
 		ses.Error(execCtx.reqCtx, "recover from panic", zap.Error(recoverErr), zap.Error(execErr))
 	}
 
+	th := ses.GetTxnHandler()
+	var chain, inheritedReadOnly bool
+	if execErr == nil {
+		switch stmt := execCtx.stmt.(type) {
+		case *tree.CommitTransaction:
+			chain = execCtx.txnOpt.byCommit && stmt.Type == tree.COMPLETION_TYPE_CHAIN
+		case *tree.RollbackTransaction:
+			chain = execCtx.txnOpt.byRollback && stmt.Type == tree.COMPLETION_TYPE_CHAIN
+		}
+		if chain {
+			chain, inheritedReadOnly = th.readOnlyMode()
+		}
+	}
 	if execCtx.txnOpt.byCommit {
 		//commit the txn by the COMMIT statement
 		err = ses.GetTxnHandler().Commit(execCtx)
@@ -142,6 +156,22 @@ func finishTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) (err error) {
 		}
 		return rollbackTxnFunc(ses, execErr, execCtx)
 	}
+	if err == nil && chain {
+		auto, err := autocommitValue(ses)
+		if err != nil {
+			return err
+		}
+		execCtx.txnOpt = FeTxnOption{byBegin: true, autoCommit: auto}
+		err, _ = ExecuteFuncWithRecover(func() error {
+			return th.create(execCtx, execCtx.stmt, &inheritedReadOnly)
+		})
+		if err != nil {
+			// Engine.New can fail after the successor acquires a txn operator.
+			execCtx.txnOpt.byRollback = true
+			return rollbackTxnFunc(ses, err, execCtx)
+		}
+		return nil
+	}
 	return
 }
 
@@ -161,6 +191,8 @@ type FeTxnOption struct {
 	//byRollback denotes the txn rolled back by the ROLLBACK.
 	//or error types that need to roll back the whole txn.
 	byRollback bool
+	// Published after the temporary evaluation workspace succeeds.
+	nextAccessMode tree.AccessModeType
 }
 
 func (opt *FeTxnOption) Close() {
@@ -170,6 +202,7 @@ func (opt *FeTxnOption) Close() {
 	opt.autoCommit = true
 	opt.byCommit = false
 	opt.byRollback = false
+	opt.nextAccessMode = tree.ACCESS_MODE_NONE
 }
 
 const (
@@ -183,12 +216,12 @@ type TxnHandler struct {
 	service string
 	storage engine.Engine
 
-	txnOp TxnOperator
+	txnOp       TxnOperator
+	sequenceDDL []process.SequenceDDL
 
-	// readOnly is the access mode declared on the active transaction by
-	// START TRANSACTION READ ONLY. It is distinct from a workspace that has
-	// not happened to write yet.
-	readOnly bool
+	txnReadOnly         bool
+	txnSessionWorkspace bool
+	nextAccessMode      tree.AccessModeType
 
 	//connCtx is the ancestor of the txnCtx.
 	//it is initialized at the TxnHandler object created and
@@ -240,8 +273,8 @@ func (th *TxnHandler) Close() {
 	defer th.mu.Unlock()
 	th.storage = nil
 
-	th.txnOp = nil
-	th.readOnly = false
+	th.invalidateTxnUnsafe()
+	th.nextAccessMode = tree.ACCESS_MODE_NONE
 	th.connCtx = nil
 	if th.txnCtxCancel != nil {
 		th.txnCtxCancel()
@@ -269,9 +302,11 @@ func (th *TxnHandler) GetTxnCtx() context.Context {
 // since they are session-level settings that should persist across transactions.
 func (th *TxnHandler) invalidateTxnUnsafe() {
 	th.txnOp = nil
-	th.readOnly = false
-	// Preserve SERVER_STATUS_AUTOCOMMIT flag, only clear SERVER_STATUS_IN_TRANS
-	clearBits(&th.serverStatus, uint32(SERVER_STATUS_IN_TRANS))
+	th.sequenceDDL = nil
+	th.txnReadOnly = false
+	th.txnSessionWorkspace = false
+	// Preserve the session autocommit flag when clearing transaction status.
+	clearBits(&th.serverStatus, uint32(SERVER_STATUS_IN_TRANS|SERVER_STATUS_IN_TRANS_READONLY))
 	// Preserve autocommit option bits (OPTION_AUTOCOMMIT or OPTION_NOT_AUTOCOMMIT), only clear OPTION_BEGIN
 	clearBits(&th.optionBits, OPTION_BEGIN)
 }
@@ -280,12 +315,6 @@ func (th *TxnHandler) InActiveTxn() bool {
 	th.mu.Lock()
 	defer th.mu.Unlock()
 	return th.inActiveTxnUnsafe()
-}
-
-func (th *TxnHandler) isReadOnlyAccessMode() bool {
-	th.mu.Lock()
-	defer th.mu.Unlock()
-	return th.inActiveTxnUnsafe() && th.readOnly
 }
 
 // inActiveTxnUnsafe can not be used outside the TxnHandler.
@@ -300,24 +329,34 @@ func (th *TxnHandler) inActiveTxnUnsafe() bool {
 // Create starts a new txn.
 // option bits decide the actual behaviour
 func (th *TxnHandler) Create(execCtx *ExecCtx) error {
-	var err error
+	return th.create(execCtx, execCtx.stmt, nil)
+}
+
+func (th *TxnHandler) create(execCtx *ExecCtx, stmt tree.Statement, inheritedReadOnly *bool) error {
 	th.mu.Lock()
 	defer th.mu.Unlock()
 
 	execCtx.txnOpt.startsTxn = execCtx.txnOpt.byBegin || !th.inActiveTxnUnsafe()
 	if execCtx.txnOpt.startsTxn {
 		//commit existed txn anyway
-		err = th.createUnsafe(execCtx)
-		if err != nil {
+		readOnly, sessionWorkspace := th.startingAccessMode(execCtx, stmt)
+		if inheritedReadOnly != nil {
+			readOnly = *inheritedReadOnly
+		}
+		if err := th.createUnsafe(execCtx); err != nil {
 			return err
 		}
-		th.readOnly = false
-		if begin, ok := execCtx.stmt.(*tree.BeginTransaction); ok && execCtx.txnOpt.byBegin {
-			th.readOnly = begin.Modes.RwMode == tree.READ_WRITE_MODE_READ_ONLY
+		th.txnReadOnly = readOnly
+		th.txnSessionWorkspace = sessionWorkspace
+		if !sessionWorkspace && !execCtx.inMigration {
+			th.nextAccessMode = tree.ACCESS_MODE_NONE
 		}
 		resetBits(&th.serverStatus, defaultServerStatus)
 		resetBits(&th.optionBits, defaultOptionBits)
 		setBits(&th.serverStatus, uint32(SERVER_STATUS_IN_TRANS))
+		if readOnly {
+			setBits(&th.serverStatus, uint32(SERVER_STATUS_IN_TRANS_READONLY))
+		}
 
 		if execCtx.txnOpt.byBegin {
 			setBits(&th.optionBits, OPTION_BEGIN)
@@ -504,10 +543,13 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 	// quota check and clone. Apply the required mode to that owning transaction;
 	// shared explicit transactions keep their configured semantics and are
 	// validated by the quota checker instead.
-	if backSes, ok := execCtx.ses.(*backSession); ok && backSes.forcePessimisticRC {
-		opts = append(opts,
-			txnclient.WithTxnMode(pbtxn.TxnMode_Pessimistic),
-			txnclient.WithTxnIsolation(pbtxn.TxnIsolation_RC))
+	// Account and cluster restores also need pessimistic publisher locks to
+	// exclude source DDL. Preserve their configured isolation.
+	if back != nil && (back.forcePessimisticRC || back.GetRestore()) {
+		opts = append(opts, txnclient.WithTxnMode(pbtxn.TxnMode_Pessimistic))
+		if back.forcePessimisticRC {
+			opts = append(opts, txnclient.WithTxnIsolation(pbtxn.TxnIsolation_RC))
+		}
 	}
 
 	if backSes, ok := execCtx.ses.(*backSession); ok && !backSes.readSnapshot.IsEmpty() {
@@ -557,7 +599,7 @@ func (th *TxnHandler) GetTxn() TxnOperator {
 }
 
 func (th *TxnHandler) shouldFinishTxnUnsafe(execCtx *ExecCtx) bool {
-	if !bitsIsSet(th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT) {
+	if th.txnSessionWorkspace || !bitsIsSet(th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT) {
 		return true
 	}
 	if !th.inActiveTxnUnsafe() {
@@ -578,6 +620,19 @@ func (th *TxnHandler) Commit(execCtx *ExecCtx) error {
 	var err error
 	th.mu.Lock()
 	defer th.mu.Unlock()
+	// Only successful statements reach Commit. An ALTER may stay uncommitted
+	// across requests, while DROP can commit the transaction immediately.
+	switch execCtx.stmt.(type) {
+	case *tree.AlterSequence, *tree.DropSequence:
+		if !th.shareTxn && execCtx.proc != nil {
+			changes := execCtx.proc.Sequence().TakeDDL()
+			if len(th.sequenceDDL) == 0 {
+				th.sequenceDDL = changes
+			} else {
+				th.sequenceDDL = append(th.sequenceDDL, changes...)
+			}
+		}
+	}
 	if th.shouldFinishTxnUnsafe(execCtx) || execCtx.txnOpt.byCommit {
 		execCtx.ses.EnterFPrint(FPCommitBeforeCommitUnsafe)
 		defer execCtx.ses.ExitFPrint(FPCommitBeforeCommitUnsafe)
@@ -688,15 +743,19 @@ func (th *TxnHandler) commitUnsafe(execCtx *ExecCtx) error {
 			}
 			advanceDDLVersionAfterDiscardedTxnDDL(execCtx.ses, haveDDL)
 			if !commitResultUnknown {
+				th.finishSequenceDDL(execCtx, false)
 				th.invalidateTxnUnsafe()
 			}
 		} else {
 			// Commit chooses the final timestamp; capture it before the operator
 			// is invalidated so later statements retain read-your-writes.
 			commitTs = th.txnOp.Txn().CommitTS
+			th.finishSequenceDDL(execCtx, true)
 		}
 		execCtx.ses.updateLastCommitTS(commitTs)
 		if commitResultUnknown {
+			// Neither sequence ID is known to be retired. Preserve both
+			// observations and let catalog visibility select the live one.
 			// ErrTxnUnknown is terminal for this frontend handle. The operator
 			// has already finalized its workspace non-destructively; retaining it
 			// lets later rollback/connection cleanup reach destructive cleanup.
@@ -860,6 +919,7 @@ func (th *TxnHandler) rollbackUnsafe(
 		err, hasRecovered = ExecuteFuncWithRecover(func() error {
 			return th.txnOp.Rollback(ctx2)
 		})
+		th.finishSequenceDDL(execCtx, false)
 		advanceDDLVersionAfterDiscardedTxnDDL(execCtx.ses, haveDDL)
 		if err != nil || hasRecovered {
 			err = moerr.AttachCause(ctx2, err)
@@ -869,6 +929,32 @@ func (th *TxnHandler) rollbackUnsafe(
 	th.invalidateTxnUnsafe()
 	execCtx.ses.SetTxnId(dumpUUID[:])
 	return err
+}
+
+// Only a terminal transaction outcome determines which table IDs are gone.
+// NEXTVAL and LASTVAL observations themselves are session scoped.
+func (th *TxnHandler) finishSequenceDDL(execCtx *ExecCtx, committed bool) {
+	if len(th.sequenceDDL) == 0 {
+		return
+	}
+	ses := upstreamUserSession(execCtx.ses)
+	if ses == nil {
+		return
+	}
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	for _, change := range th.sequenceDDL {
+		id := change.NewID
+		if committed {
+			id = change.OldID
+		}
+		if id != 0 {
+			delete(ses.seqCurValues, id)
+			if execCtx.proc != nil {
+				execCtx.proc.Sequence().Forget(id)
+			}
+		}
+	}
 }
 
 func advanceDDLVersionAfterDiscardedTxnDDL(ses FeSession, haveDDL bool) {

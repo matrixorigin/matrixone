@@ -27,6 +27,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
@@ -410,6 +411,12 @@ func (tbl *txnTable) ApproxObjectsNum(ctx context.Context) int {
 		return 0
 	}
 	return part.ApproxDataObjectsNum()
+}
+
+// MaxAndMinValuesUsePlannerColumns reports whether the published planner is
+// also the source of TableColumns, in the order used by MaxAndMinValues.
+func (tbl *txnTable) MaxAndMinValuesUsePlannerColumns() bool {
+	return tbl.source.Valid()
 }
 
 func (tbl *txnTable) MaxAndMinValues(ctx context.Context) ([][2]any, []uint8, error) {
@@ -1415,6 +1422,21 @@ func (tbl *txnTable) collectUnCommittedTombstoneObjs(txnOffset int) ([]objectio.
 }
 
 // the return defs has no rowid column
+// internalDefs reconstructs a private internal view without changing source state.
+func (tbl *txnTable) internalDefs() ([]engine.TableDef, error) {
+	if !tbl.source.Valid() {
+		return tbl.defs, nil
+	}
+	item := &cache.TableItem{Comment: tbl.comment, ViewDef: tbl.viewdef, Partitioned: tbl.partitioned, Partition: tbl.partition, Kind: tbl.relKind, CreateSql: tbl.createSql, ExtraInfo: tbl.extraInfo}
+	return tbl.source.EngineDefs(item)
+}
+
+// ValidatedCatalogKind returns the kind used by TableDefs when the published
+// schema has already validated the constraint stream.
+func (tbl *txnTable) ValidatedCatalogKind() (string, bool) {
+	return tbl.relKind, tbl.source.Valid()
+}
+
 func (tbl *txnTable) TableDefs(ctx context.Context) ([]engine.TableDef, error) {
 	//return tbl.defs, nil
 	// I don't understand why the logic now is not to get all the tableDef. Don't understand.
@@ -1438,18 +1460,32 @@ func (tbl *txnTable) TableDefs(ctx context.Context) ([]engine.TableDef, error) {
 		viewDef.View = tbl.viewdef
 		defs = append(defs, viewDef)
 	}
-	if len(tbl.constraint) > 0 {
+	wire := tbl.constraint
+	if tbl.source.Valid() {
+		wire = tbl.source.ConstraintBytes()
+	}
+	if len(wire) > 0 {
 		c := &engine.ConstraintDef{}
-		err := c.UnmarshalBinary(tbl.constraint)
+		err := c.UnmarshalBinary(wire)
 		if err != nil {
 			return nil, err
 		}
 		defs = append(defs, c)
 	}
-	for i, def := range tbl.defs {
-		if attr, ok := def.(*engine.AttributeDef); ok {
-			if !objectio.IsPhysicalAddr(attr.Attr.Name) {
-				defs = append(defs, tbl.defs[i])
+	if tbl.source.Valid() {
+		for _, attr := range tbl.source.Columns(false) {
+			if !objectio.IsPhysicalAddr(attr.Name) {
+				defs = append(defs, &engine.AttributeDef{Attr: *attr})
+			}
+		}
+	} else {
+		for _, def := range tbl.defs {
+			if attr, ok := def.(*engine.AttributeDef); ok {
+				if !objectio.IsPhysicalAddr(attr.Attr.Name) {
+					copyAttr := *attr
+					copyAttr.Attr = cloneTableAttribute(attr.Attr)
+					defs = append(defs, &copyAttr)
+				}
 			}
 		}
 	}
@@ -1468,7 +1504,21 @@ func (tbl *txnTable) TableDefs(ctx context.Context) ([]engine.TableDef, error) {
 	return defs, nil
 }
 
-func (tbl *txnTable) RefeshTableDef(ctx context.Context) {
+// cloneTableAttribute isolates mutable expression trees from catalog definitions.
+func cloneTableAttribute(attr engine.Attribute) engine.Attribute {
+	if attr.Default != nil {
+		attr.Default = proto.Clone(attr.Default).(*plan.Default)
+	}
+	if attr.OnUpdate != nil {
+		attr.OnUpdate = proto.Clone(attr.OnUpdate).(*plan.OnUpdate)
+	}
+	if attr.GeneratedCol != nil {
+		attr.GeneratedCol = proto.Clone(attr.GeneratedCol).(*plan.GeneratedCol)
+	}
+	return attr
+}
+
+func (tbl *txnTable) refreshTableDef(ctx context.Context) {
 	tbl.tableDef = nil
 	tbl.GetTableDef(ctx)
 }
@@ -1493,6 +1543,7 @@ func (tbl *txnTable) GetTableDef(ctx context.Context) *plan.TableDef {
 		name2index := make(map[string]int32)
 		for _, def := range tbl.defs {
 			if attr, ok := def.(*engine.AttributeDef); ok {
+				privateAttr := cloneTableAttribute(attr.Attr)
 				name := sqlcompat.ToLower(attr.Attr.Name)
 				name2index[name] = i
 				cols = append(cols, &plan.ColDef{
@@ -1511,10 +1562,10 @@ func (tbl *txnTable) GetTableDef(ctx context.Context) *plan.TableDef {
 						EnumCollation: attr.Attr.Type.GetEnumCollation(),
 					},
 					Primary:      attr.Attr.Primary,
-					Default:      attr.Attr.Default,
-					OnUpdate:     attr.Attr.OnUpdate,
+					Default:      privateAttr.Default,
+					OnUpdate:     privateAttr.OnUpdate,
 					Comment:      attr.Attr.Comment,
-					GeneratedCol: attr.Attr.GeneratedCol,
+					GeneratedCol: privateAttr.GeneratedCol,
 					ClusterBy:    attr.Attr.ClusterBy,
 					Hidden:       attr.Attr.IsHidden,
 					Seqnum:       uint32(attr.Attr.Seqnum),
@@ -1684,6 +1735,13 @@ func (tbl *txnTable) isCreatedInTxn(_ context.Context) (bool, error) {
 
 }
 
+func (tbl *txnTable) CreatedInCurrentTxn(ctx context.Context) (bool, error) {
+	if tbl == nil {
+		return false, nil
+	}
+	return tbl.isCreatedInTxn(ctx)
+}
+
 func validateAutoIncrEpochAdvance(current uint32, resets uint64) error {
 	if uint64(current)+resets > math.MaxUint32 {
 		return moerr.NewInternalErrorNoCtx("AUTO_INCREMENT epoch exhausted")
@@ -1722,17 +1780,31 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 	if err := validateAutoIncrEpochAdvance(tbl.extraInfo.AutoIncrEpoch, autoIncrResetCount); err != nil {
 		return err
 	}
+	// Prepare the complete transaction-owned state before any DDL mutation.
+	oldSource := tbl.source
+	oldPlanner := tbl.tableDef
+	if oldSource.Valid() {
+		defs, err := tbl.internalDefs()
+		if err != nil {
+			return err
+		}
+		tbl.defs = defs
+		tbl.constraint = oldSource.ConstraintBytes()
+		tbl.source = cache.SchemaSource{}
+	}
 	var err error
 	var checkCstr []byte
 	oldTableName := tbl.tableName
 	oldOwner := tbl.owner
 	olddefs := tbl.defs
+	oldVersion := tbl.version
 	oldPart := tbl.partitioned
 	oldPartInfo := tbl.partition
 	oldComment := tbl.comment
 	oldConstraint := tbl.constraint
 	oldAutoIncrOffset := tbl.extraInfo.AutoIncrOffset
 	oldAutoIncrEpoch := tbl.extraInfo.AutoIncrEpoch
+	oldTruncateOriginTableID := tbl.extraInfo.TruncateOriginTableId
 	// The fact that the tableDef brought by alter requests can appended to the tail of original defs presupposes:
 	// 1. late arriving tableDef will overwrite the existing tableDef
 	// 2. any TableDef about columns, like AttritebuteDef, PrimaryKeyDef, or CluterbyDef do not change, ensuring genColumnsFromDefs works well
@@ -1748,8 +1820,6 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 				tbl.partition = oldPartInfo
 			case api.AlterKind_UpdateComment:
 				tbl.comment = oldComment
-			case api.AlterKind_UpdateConstraint:
-				tbl.constraint = oldConstraint
 			case api.AlterKind_RenameTable:
 				tbl.tableName = oldTableName
 			case api.AlterKind_ReplaceDef:
@@ -1761,7 +1831,18 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 				tbl.extraInfo.AutoIncrEpoch = oldAutoIncrEpoch
 			}
 		}
+		tbl.extraInfo.TruncateOriginTableId = oldTruncateOriginTableID
+		tbl.source = oldSource
+		if oldSource.Valid() {
+			tbl.defs = nil
+			tbl.constraint = nil
+			tbl.version = oldVersion
+			tbl.tableDef = oldPlanner
+			return
+		}
 		tbl.defs = olddefs
+		tbl.constraint = oldConstraint
+		tbl.version = oldVersion
 		tbl.tableDef = nil
 		tbl.GetTableDef(ctx)
 	}
@@ -1770,7 +1851,7 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 	txn.Unlock()
 
 	// update tbl properties and reconstruct supplement TableDef
-	var hasReplaceDef bool
+	var hasReplaceDef, hasRenameTable bool
 	var replaceDefReq *api.AlterTableReq
 	renameColMap := make(map[string]string)
 	for _, req := range reqs {
@@ -1788,6 +1869,7 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 			}
 			appendDef = append(appendDef, c)
 		case api.AlterKind_RenameTable:
+			hasRenameTable = true
 			tbl.tableName = req.GetRenameTable().NewName
 		case api.AlterKind_ReplaceDef:
 			hasReplaceDef = true
@@ -1862,13 +1944,19 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 
 	//------------------------------------------------------------------------------------------------------------------
 	// 1. delete old table metadata
-	if _, err := tbl.db.deleteTable(ctx, oldTableName, true, !createdInTxn); err != nil {
+	if err := tbl.db.deleteTable(ctx, oldTableName, true, !createdInTxn); err != nil {
 		return err
 	}
 
+	// An ALTER of a table created in this transaction may leave its schema
+	// version unchanged. End its truncate chain on column changes or a rename.
+	// Internal constraint updates during CREATE do preserve column identities.
+	if hasReplaceDef || hasRenameTable {
+		tbl.extraInfo.TruncateOriginTableId = 0
+	}
 	// update table defs after deleting old table metadata
 	tbl.defs = append(baseDefs, appendDef...)
-	tbl.RefeshTableDef(ctx)
+	tbl.refreshTableDef(ctx)
 
 	ctx = context.WithValue(ctx, defines.LogicalIdKey{}, tbl.logicalId)
 
@@ -1889,21 +1977,29 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 }
 
 func (tbl *txnTable) TableColumns(ctx context.Context) ([]*engine.Attribute, error) {
+	if tbl.source.Valid() {
+		return tbl.source.Columns(false), nil
+	}
 	var attrs []*engine.Attribute
 	for _, def := range tbl.defs {
 		if attr, ok := def.(*engine.AttributeDef); ok {
-			attrs = append(attrs, &attr.Attr)
+			copyAttr := cloneTableAttribute(attr.Attr)
+			attrs = append(attrs, &copyAttr)
 		}
 	}
 	return attrs, nil
 }
 
 func (tbl *txnTable) GetPrimaryKeys(ctx context.Context) ([]*engine.Attribute, error) {
+	if tbl.source.Valid() {
+		return tbl.source.Columns(true), nil
+	}
 	attrs := make([]*engine.Attribute, 0, 1)
 	for _, def := range tbl.defs {
 		if attr, ok := def.(*engine.AttributeDef); ok {
 			if attr.Attr.Primary {
-				attrs = append(attrs, &attr.Attr)
+				copyAttr := cloneTableAttribute(attr.Attr)
+				attrs = append(attrs, &copyAttr)
 			}
 		}
 	}
@@ -2343,7 +2439,10 @@ func (tbl *txnTable) GetTableIdentity() defines.TableIdentity {
 	if logicalID == 0 {
 		logicalID = tbl.tableId
 	}
-	return defines.TableIdentity{LogicalID: logicalID, OwnerRoleID: tbl.owner}
+	return defines.TableIdentity{
+		LogicalID: logicalID, OwnerRoleID: tbl.owner,
+		RestoreSourceLogicalID: tbl.extraInfo.GetRestoreSourceLogicalId(),
+	}
 }
 
 // GetTableName implements the engine.Relation interface.

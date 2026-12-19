@@ -127,14 +127,17 @@ const (
 	ErrViewSelectTmpTable   uint16 = 20324
 	ErrCannotConvertString  uint16 = 20337
 	// Keep the serialized code distinct from errors already allocated on main.
-	ErrDupValueInType uint16 = 20353
+	ErrDupValueInType          uint16 = 20353
+	ErrInvalidJSONPathWildcard uint16 = 20340
+	ErrInvalidJSONPath         uint16 = 20359
 
-	ErrDropNonExistsTable uint16 = 20345
-	// 20355–20358 are reserved for charset, collation and variable errors.
+	ErrInvalidJSONTextInParam uint16 = 20366
+
+	ErrDropNonExistsTable    uint16 = 20345
 	ErrBadNullError          uint16 = 20364
 	ErrGeneratedColumnValue  uint16 = 20361
 	ErrUngroupedColumn       uint16 = 20362
-	ErrUnsupportedPS         uint16 = 20359
+	ErrUnsupportedPS         uint16 = 20367
 	ErrLocalInfileDisabled   uint16 = 20360
 	ErrAggregateWithoutGroup uint16 = 20363
 
@@ -311,7 +314,8 @@ const (
 	ErrSyncProtectionInvalid    uint16 = 20647
 	ErrSyncProtectionExpired    uint16 = 20648
 
-	ErrCantExecuteInReadOnlyTransaction uint16 = 20649
+	ErrCantExecuteInReadOnlyTransaction uint16 = 20650
+	ErrCantChangeTxn                    uint16 = 20651
 
 	// Group 7: lock service
 	// ErrDeadLockDetected lockservice has detected a deadlock and should abort the transaction if it receives this error
@@ -495,6 +499,10 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrCollationCharsetMismatch: {ER_COLLATION_CHARSET_MISMATCH, []string{"42000"}, "COLLATION '%s' is not valid for CHARACTER SET '%s'"},
 	ErrWrongValueForVar:         {ER_WRONG_VALUE_FOR_VAR, []string{"42000"}, "Variable '%-.64s' can't be set to the value of '%-.200s'"},
 
+	ErrInvalidJSONTextInParam:  {ER_INVALID_JSON_TEXT_IN_PARAM, []string{"22032"}, "Invalid JSON text in argument %d to function %s: invalid JSON document."},
+	ErrInvalidJSONPath:         {ER_INVALID_JSON_PATH, []string{"42000"}, "Invalid JSON path expression."},
+	ErrInvalidJSONPathWildcard: {ER_INVALID_JSON_PATH_WILDCARD, []string{"42000"}, "In this situation, path expressions may not contain the * and ** tokens or an array range."},
+
 	// Group 4: unexpected state or file io error
 	ErrInvalidState:                             {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid state %s"},
 	ErrLogServiceNotReady:                       {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "log service not ready"},
@@ -567,7 +575,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrAlterOperationNotSupportedReasonFkRename: {ER_ALTER_OPERATION_NOT_SUPPORTED_REASON_FK_RENAME, []string{MySQLDefaultSqlState}, "Columns participating in a foreign key are renamed"},
 	ErrPrimaryCantHaveNull:                      {ER_PRIMARY_CANT_HAVE_NULL, []string{"42000"}, "All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use UNIQUE instead"},
 	ErrPartitionMgmtOnNonpartitioned:            {ER_PARTITION_MGMT_ON_NONPARTITIONED, []string{MySQLDefaultSqlState}, "Partition management on a not partitioned table is not possible"},
-	ErrFKRowIsReferenced:                        {ER_ROW_IS_REFERENCED, []string{"23000"}, "Cannot delete or update a parent row: a foreign key constraint fails"},
+	ErrFKRowIsReferenced:                        {ER_ROW_IS_REFERENCED_2, []string{"23000"}, "Cannot delete or update a parent row: a foreign key constraint fails"},
 	ErrDuplicateKeyName:                         {ER_DUP_KEYNAME, []string{"42000"}, "Duplicate foreign key constraint name '%-.192s'"},
 	ErrFKNoReferencedRow2:                       {ER_NO_REFERENCED_ROW_2, []string{"23000"}, "Cannot add or update a child row: a foreign key constraint fails"},
 	ErrBlobCantHaveDefault:                      {ER_BLOB_CANT_HAVE_DEFAULT, []string{"42000"}, "BLOB, TEXT, GEOMETRY or JSON column '%-.192s' can't have a default value"},
@@ -639,6 +647,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrSyncProtectionExpired:    {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "sync protection expired: job %s validTS %d < prepareTS %d"},
 
 	ErrCantExecuteInReadOnlyTransaction: {ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION, []string{"25006"}, "Cannot execute statement in a READ ONLY transaction."},
+	ErrCantChangeTxn:                    {ER_CANT_CHANGE_TX_CHARACTERISTICS, []string{"25001"}, "Transaction characteristics can't be changed while a transaction is in progress"},
 
 	// Group 7: lock service
 	ErrDeadLockDetected:           {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "deadlock detected"},
@@ -1217,6 +1226,18 @@ func NewWindowInvalidUse(ctx context.Context, function string) *Error {
 	return newError(ctx, ErrWindowInvalidUse, function)
 }
 
+func NewInvalidJSONTextInParam(ctx context.Context, argument int, function string) *Error {
+	return newError(ctx, ErrInvalidJSONTextInParam, argument, function)
+}
+
+func NewInvalidJSONPath(ctx context.Context) *Error {
+	return newError(ctx, ErrInvalidJSONPath)
+}
+
+func NewInvalidJSONPathWildcard(ctx context.Context) *Error {
+	return newError(ctx, ErrInvalidJSONPathWildcard)
+}
+
 func NewInvalidTypeForJSON(ctx context.Context, argument int, function string) *Error {
 	return newError(ctx, ErrInvalidTypeForJSON, argument, function)
 }
@@ -1253,10 +1274,6 @@ func NewConstraintViolationf(ctx context.Context, format string, args ...any) *E
 
 func NewLocalInfileDisabled(ctx context.Context) *Error {
 	return newError(ctx, ErrLocalInfileDisabled)
-}
-
-func NewCantExecuteInReadOnlyTransaction(ctx context.Context) *Error {
-	return newError(ctx, ErrCantExecuteInReadOnlyTransaction)
 }
 
 func NewUnsupportedPS(ctx context.Context) *Error {
@@ -2128,4 +2145,12 @@ func init() {
 	SetContextFunc(func() context.Context { return context.Background() })
 	// Initialize the no-report context for high-frequency errors
 	noReportCtx = errutil.ContextWithNoReport(context.Background(), true)
+}
+
+func NewCantExecuteInReadOnlyTransaction(ctx context.Context) *Error {
+	return newError(ctx, ErrCantExecuteInReadOnlyTransaction)
+}
+
+func NewCantChangeTxCharacteristics(ctx context.Context) *Error {
+	return newError(ctx, ErrCantChangeTxn)
 }

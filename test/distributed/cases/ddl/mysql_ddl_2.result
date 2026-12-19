@@ -27,11 +27,11 @@ mmysql_ddl_test_t26    CREATE TABLE `mmysql_ddl_test_t26` (\n  `id` int DEFAULT 
 create table if not exists mmysql_ddl_test_t27(id int, name varchar(255) CHARACTER SET utf8 COLLATE utf8mb4_general_ci);
 show create table mmysql_ddl_test_t27;
 Table    Create Table
-mmysql_ddl_test_t27    CREATE TABLE `mmysql_ddl_test_t27` (\n  `id` int DEFAULT NULL,\n  `name` varchar(255) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+mmysql_ddl_test_t27    CREATE TABLE `mmysql_ddl_test_t27` (\n  `id` int DEFAULT NULL,\n  `name` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 create table if not exists mmysql_ddl_test_t28(id int, name varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci);
 show create table mmysql_ddl_test_t28;
 Table    Create Table
-mmysql_ddl_test_t28    CREATE TABLE `mmysql_ddl_test_t28` (\n  `id` int DEFAULT NULL,\n  `name` varchar(255) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+mmysql_ddl_test_t28    CREATE TABLE `mmysql_ddl_test_t28` (\n  `id` int DEFAULT NULL,\n  `name` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 create table if not exists mmysql_ddl_test_t29(id int, name varchar(255),primary key (id)  USING BTREE);
 show create table mmysql_ddl_test_t29;
 Table    Create Table

@@ -388,39 +388,40 @@ func splitAndBindCondition(builder *QueryBuilder, astExpr tree.Expr, expandAlias
 	conds := splitAstConjunction(astExpr)
 	exprs := make([]*plan.Expr, len(conds))
 	for i, cond := range conds {
-		cond, err := ctx.qualifyColumnNames(cond, expandAlias)
+		expr, err := bindCondition(builder, cond, expandAlias, ctx, ctx.binder)
 		if err != nil {
 			return nil, err
-		}
-
-		expr, err := ctx.binder.BindExpr(cond, 0, true)
-		if err != nil {
-			return nil, err
-		}
-		expr, err = bindMySQLSpecialTruthOperand(ctx.binder.GetContext(), builder, ctx, cond, expr)
-		if err != nil {
-			return nil, err
-		}
-		needCast := true
-		fn := expr.GetF()
-		if fn != nil {
-			// fulltext_match / bm25_match are rewritten to an index-scan join by the
-			// optimizer; leave them un-cast so the rewrite can find them by name in the
-			// filter list (a wrapping cast(... AS BOOL) would hide the function).
-			needCast = fn.Func.ObjName != "fulltext_match"
-		}
-		// expr must be bool type, if not, try to do type convert
-		// but just ignore the subQuery. It will be solved at optimizer.
-		if expr.GetSub() == nil && needCast {
-			expr, err = makePlan2CastExpr(ctx.binder.GetContext(), expr, plan.Type{Id: int32(types.T_bool)})
-			if err != nil {
-				return nil, err
-			}
 		}
 		exprs[i] = expr
 	}
 
 	return exprs, nil
+}
+
+func bindCondition(builder *QueryBuilder, cond tree.Expr, expandAlias ExpandAliasMode, ctx *BindContext, binder Binder) (*plan.Expr, error) {
+	cond, err := ctx.qualifyColumnNames(cond, expandAlias)
+	if err != nil {
+		return nil, err
+	}
+
+	expr, err := binder.BindExpr(cond, 0, true)
+	if err != nil {
+		return nil, err
+	}
+	expr, err = bindMySQLSpecialTruthOperand(binder.GetContext(), builder, ctx, cond, expr)
+	if err != nil {
+		return nil, err
+	}
+	fn := expr.GetF()
+	// The optimizer needs fulltext_match to remain visible in the filter
+	// list. Subquery predicates get their type when they are lowered.
+	if expr.GetSub() == nil && (fn == nil || fn.Func.ObjName != "fulltext_match") {
+		if ctx.queryPublication && !queryPublicationTruthType(expr.Typ) {
+			return nil, moerr.NewNotSupported(binder.GetContext(), "session-dependent predicate in a query publication")
+		}
+		return makePlan2CastExpr(binder.GetContext(), expr, plan.Type{Id: int32(types.T_bool)})
+	}
+	return expr, nil
 }
 
 // splitAstConjunction split a expression to a list of AND conditions.
@@ -1847,6 +1848,35 @@ func decimalDomainContains(target, source types.Type) bool {
 		target.Width-target.Scale >= source.Width-source.Scale
 }
 
+// integerConstantFitsDeclaredDecimalDomain reports whether an integer
+// constant magnitude stays inside the declared domain of a DECIMAL column.
+// Converting an integer to DECIMAL(w,s) multiplies it by 10^s, and the
+// strict integer->decimal conversion rejects scaled magnitudes that reach
+// 10^w. The col-vs-const comparison rewrite replaces the constant with
+// cast(const AS DECIMAL(w,s)); that replacement is only valid while the
+// cast cannot raise the range error. A non-positive column width marks a
+// synthesized decimal type whose conversion skips the declared-range check,
+// so the rewrite remains valid there.
+func integerConstantFitsDeclaredDecimalDomain(columnT types.Type, magnitude uint64) bool {
+	if columnT.Width <= 0 {
+		return true
+	}
+	intDigits := columnT.Width - columnT.Scale
+	if intDigits < 0 {
+		intDigits = 0
+	}
+	if intDigits > 18 {
+		// Declared integer digits beyond the int64 range impose no extra
+		// constraint on a 64-bit constant.
+		return true
+	}
+	bound := uint64(1)
+	for i := int32(0); i < intDigits; i++ {
+		bound *= 10
+	}
+	return magnitude < bound
+}
+
 func checkNoNeedCast(constT, columnT types.Type, constExpr *plan.Expr) bool {
 	if constExpr.GetP() != nil && columnT.IsNumeric() {
 		if columnT.Oid.IsDecimal() {
@@ -1925,7 +1955,12 @@ func checkNoNeedCast(constT, columnT types.Type, constExpr *plan.Expr) bool {
 			// Use MaxInt32 as conservative limit for practical purposes
 			return constVal <= int64(math.MaxInt32) && constVal >= int64(math.MinInt32)
 		case types.T_decimal64:
-			return constVal <= int64(math.MaxInt32) && constVal >= int64(math.MinInt32)
+			magnitude := uint64(constVal)
+			if constVal < 0 {
+				magnitude = -magnitude
+			}
+			return constVal <= int64(math.MaxInt32) && constVal >= int64(math.MinInt32) &&
+				integerConstantFitsDeclaredDecimalDomain(columnT, magnitude)
 		default:
 			return false
 		}
@@ -1963,7 +1998,8 @@ func checkNoNeedCast(constT, columnT types.Type, constExpr *plan.Expr) bool {
 			// Use MaxUint32 as conservative limit
 			return constVal <= math.MaxUint32
 		case types.T_decimal64:
-			return constVal <= math.MaxInt32
+			return constVal <= math.MaxInt32 &&
+				integerConstantFitsDeclaredDecimalDomain(columnT, constVal)
 		default:
 			return false
 		}
@@ -1991,6 +2027,34 @@ func checkNoNeedCast(constT, columnT types.Type, constExpr *plan.Expr) bool {
 			return true
 		}
 		return false
+
+	case types.T_timestamp:
+		if columnT.Oid != types.T_timestamp || lit.Isnull || columnT.Scale < 0 {
+			return false
+		}
+		if constT.Scale <= columnT.Scale {
+			return true
+		}
+		v, ok := lit.Value.(*plan.Literal_Timestampval)
+		if !ok {
+			return false
+		}
+		ts := types.Timestamp(v.Timestampval)
+		return ts >= 0 && ts.TruncateToScale(columnT.Scale) == ts && ts.TruncateToScaleWithoutRounding(columnT.Scale) == ts
+
+	case types.T_datetime:
+		if columnT.Oid != types.T_datetime || lit.Isnull || columnT.Scale < 0 {
+			return false
+		}
+		if constT.Scale <= columnT.Scale {
+			return true
+		}
+		v, ok := lit.Value.(*plan.Literal_Datetimeval)
+		if !ok {
+			return false
+		}
+		dt := types.Datetime(v.Datetimeval)
+		return dt >= 0 && dt.TruncateToScale(columnT.Scale) == dt && dt.TruncateToScaleWithoutRounding(columnT.Scale) == dt
 
 	default:
 		return false
@@ -2833,13 +2897,13 @@ func detectedExprWhetherTimeRelated(expr *plan.Expr, builder *QueryBuilder) bool
 }
 
 func ResetPreparePlan(ctx CompilerContext, preparePlan *Plan) ([]*plan.ObjectRef, []int32, error) {
-	return resetPreparePlan(ctx, preparePlan, nil, nil)
+	return resetPreparePlan(ctx, preparePlan, nil, nil, nil)
 }
 
 // ResetPreparePlanWithParameters preserves the parsed signature when a
 // prepared statement is rebuilt and some parameter expressions have vanished.
 func ResetPreparePlanWithParameters(ctx CompilerContext, preparePlan *Plan, parameters *tree.ParameterRange) ([]*plan.ObjectRef, []int32, error) {
-	return resetPreparePlan(ctx, preparePlan, nil, parameters)
+	return resetPreparePlan(ctx, preparePlan, nil, parameters, nil)
 }
 
 // setPrepareParameterOrder uses the signature of the parsed SQL rather than
@@ -2888,6 +2952,7 @@ func resetPreparePlan(
 	preparePlan *Plan,
 	transientQuery *Query,
 	parameters *tree.ParameterRange,
+	paramSlots *map[int]int,
 ) ([]*plan.ObjectRef, []int32, error) {
 	// dcl tcl is not support
 	var schemas []*plan.ObjectRef
@@ -2919,6 +2984,9 @@ func resetPreparePlan(
 			return nil, nil, err
 		}
 		args := getParamRule.params
+		if paramSlots != nil {
+			*paramSlots = args
+		}
 		querySchemas, err := resolveIndexDependencies(getParamRule)
 		if err != nil {
 			return nil, nil, err

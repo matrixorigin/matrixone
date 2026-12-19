@@ -271,17 +271,26 @@ type BaseOptimizer struct {
 }
 
 type ViewData struct {
-	Stmt            string
-	DefaultDatabase string
-	SQLMode         *string `json:"sql_mode,omitempty"`
-	SecurityType    string  `json:"security_type,omitempty"`
+	Stmt                    string
+	DefaultDatabase         string
+	SQLMode                 *string `json:"sql_mode,omitempty"`
+	SecurityType            string  `json:"security_type,omitempty"`
+	RightJoinUsingStarOrder bool    `json:"right_join_using_star_order,omitempty"`
 }
 
 type QueryBuilder struct {
-	qry            *plan.Query
-	compCtx        CompilerContext
-	publishedViews *publishedViewBuild
-	showMetadata   *showMetadataRewrite
+	viewDependencySnapshot           *Snapshot
+	resolveRestoreViewSubscription   func(string) (*SubscriptionMeta, error)
+	legacyRightJoinUsingStar         bool
+	queryPublication                 *queryPublicationBinding
+	queryPublicationOutputs          map[int32][]*plan.QueryPublicationResultColumn
+	queryPublicationEnumOrdinals     map[[2]int32]*plan.QueryPublicationResultColumn
+	queryPublicationBoundaries       map[int32]queryPublicationBoundary
+	queryPublicationJoinRewritesDone bool
+	qry                              *plan.Query
+	compCtx                          CompilerContext
+	publishedViews                   *publishedViewBuild
+	showMetadata                     *showMetadataRewrite
 	// A duplicate-update clause with no possible conflict is bound only for
 	// validation. Its parameters still belong to the prepared statement.
 	odkuValidationParams map[int32]*plan.Expr
@@ -348,6 +357,7 @@ type QueryBuilder struct {
 	mysqlCompatible       bool
 	noUnsignedSubtraction bool
 	isForUpdate           bool // if it's a query plan for update
+	inLockingSelect       bool // includes enclosing SELECTs while binding nested queries
 	isRestore             bool
 	isRestoreByTs         bool
 	isSkipResolveTableDef bool
@@ -509,8 +519,9 @@ type aliasItem struct {
 }
 
 type BindContext struct {
-	binder        Binder
-	publishedView *publishedViewScope
+	queryPublication bool
+	binder           Binder
+	publishedView    *publishedViewScope
 	// The stored SQL of a subscribed view uses the publisher's table qualifiers.
 	viewSubscription *ObjectRef
 	// repeatedUpdateRole is set only while binding one repeated-target UPDATE
@@ -547,8 +558,11 @@ type BindContext struct {
 
 	// Record a pre-group reference on the subquery that requested it.
 	// Sibling subqueries, even in the same argument, can use other inputs.
-	bindingSubquery       *BindContext
-	aggregateInputRebound bool
+	bindingSubquery         *BindContext
+	allowDeepNotExists      bool
+	deepNotExistsCandidates []deepNotExistsCandidate
+	deepExistenceInput      bool
+	aggregateInputRebound   bool
 
 	//cteName denotes the alias of this BindContext.
 	//it may be from view name, cte name or subquery name
@@ -685,6 +699,12 @@ type BindingTreeNode struct {
 
 	left  *BindingTreeNode
 	right *BindingTreeNode
+
+	// rightJoinUsingStar records the SQL surface order for an explicit
+	// RIGHT JOIN ... USING or NATURAL RIGHT JOIN. The merged columns are
+	// emitted before this node's children; the preserved right child then
+	// precedes the left child for an unqualified star.
+	rightJoinUsingStar bool
 }
 
 type Binder interface {

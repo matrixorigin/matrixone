@@ -6633,7 +6633,13 @@ func Test_handleShowTableStatus(t *testing.T) {
 		dbName string,
 	) (*Session, *ExecCtx, *tree.ShowTableStatus) {
 		relation := mock_frontend.NewMockRelation(ctrl)
-		relation.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{TableType: tableType}).AnyTimes()
+		tableDef := &plan.TableDef{TableType: tableType}
+		if tableName == "a'b" {
+			tableDef.Indexes = []*plan.IndexDef{{IndexTableName: catalog.SecondaryIndexTableNamePrefix + "quoted"}}
+			relation.EXPECT().Rows(gomock.Any()).Return(uint64(2), nil).Times(1)
+			relation.EXPECT().Size(gomock.Any(), disttae.AllColumns).Return(uint64(128), nil).Times(1)
+		}
+		relation.EXPECT().GetTableDef(gomock.Any()).Return(tableDef).AnyTimes()
 
 		database := mock_frontend.NewMockDatabase(ctrl)
 		database.EXPECT().IsSubscription(gomock.Any()).Return(false).AnyTimes()
@@ -6678,6 +6684,38 @@ func Test_handleShowTableStatus(t *testing.T) {
 		proto.SetSession(ses)
 		return ses, newTestExecCtx(reqCtx, ctrl), &tree.ShowTableStatus{DbName: dbName}
 	}
+
+	convey.Convey("handleShowTableStatus reads quoted table stats directly", t, func() {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		ses, ec, shv := newShowTableStatusFixture(
+			ctx, ctrl, catalog.SystemOrdinaryRel, "a'b", uint32(moAdminRoleID),
+			&TenantInfo{Tenant: "acc_quote", TenantID: 1, User: "admin", DefaultRole: accountAdminRoleName, DefaultRoleID: moAdminRoleID},
+			"quoted_db",
+		)
+		indexRet := mock_frontend.NewMockExecResult(ctrl)
+		indexRet.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
+		indexRet.EXPECT().GetString(gomock.Any(), uint64(0), uint64(0)).Return(catalog.SecondaryIndexTableNamePrefix+"quoted", nil).AnyTimes()
+		indexRet.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(1)).Return(int64(64), nil).AnyTimes()
+
+		var indexSQL string
+		execStub := gostub.Stub(&ExeSqlInBgSes, func(reqCtx context.Context, bh BackgroundExec, sql string) ([]ExecResult, error) {
+			switch {
+			case strings.Contains(sql, "mo_table_size(db, tbl)"):
+				indexSQL = sql
+				return []ExecResult{indexRet}, nil
+			default:
+				return nil, moerr.NewInternalErrorf(reqCtx, "unexpected sql in test: %s", sql)
+			}
+		})
+		defer execStub.Reset()
+
+		require.NoError(t, handleShowTableStatus(ses, ec, shv))
+		require.Equal(t, int64(2), ses.data[0][3])
+		require.Equal(t, int64(128), ses.data[0][5])
+		require.Contains(t, indexSQL, "row('quoted_db', '"+catalog.SecondaryIndexTableNamePrefix+"quoted')")
+	})
 
 	convey.Convey("handleShowTableStatus succ", t, func() {
 		ctrl := gomock.NewController(t)

@@ -1,0 +1,59 @@
+drop database if exists test_left_join_correlated_max;
+create database test_left_join_correlated_max;
+use test_left_join_correlated_max;
+create table jobs (id bigint primary key);
+create table job_runs (id bigint primary key, job_id bigint);
+insert into jobs values (1), (2), (3);
+insert into job_runs values (10, 1), (12, 1), (20, 2);
+select j.id, latest.id
+from jobs j left join job_runs latest
+on latest.id = (select max(r.id) from job_runs r where r.job_id = j.id)
+where j.id in (1, 2, 3)
+order by j.id;
+➤ id[-5,64,0]  ¦  id[-5,64,0]  𝄀
+1  ¦  12  𝄀
+2  ¦  20  𝄀
+3  ¦  null
+select j.id, latest.id
+from jobs j left join job_runs latest
+on (select max(r.id) from job_runs r where j.id = r.job_id) = latest.id and latest.id <> 12
+order by j.id;
+➤ id[-5,64,0]  ¦  id[-5,64,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  20  𝄀
+3  ¦  null
+prepare latest_run from 'select j.id, latest.id from jobs j left join job_runs latest on latest.id = (select max(r.id) from job_runs r where r.job_id = j.id) where j.id in (?)';
+set @job_id = 1;
+execute latest_run using @job_id;
+➤ id[-5,64,0]  ¦  id[-5,64,0]  𝄀
+1  ¦  12
+set @job_id = 3;
+execute latest_run using @job_id;
+➤ id[-5,64,0]  ¦  id[-5,64,0]  𝄀
+3  ¦  null
+set @job_id = 2;
+execute latest_run using @job_id;
+➤ id[-5,64,0]  ¦  id[-5,64,0]  𝄀
+2  ¦  20
+set @job_id = 1;
+execute latest_run using @job_id;
+➤ id[-5,64,0]  ¦  id[-5,64,0]  𝄀
+1  ¦  12
+set @job_id = 4;
+execute latest_run using @job_id;
+➤ id[-5,64,0]  ¦  id[-5,64,0]
+delete from job_runs;
+set @job_id = 1;
+execute latest_run using @job_id;
+➤ id[-5,64,0]  ¦  id[-5,64,0]  𝄀
+1  ¦  null
+deallocate prepare latest_run;
+select j.id, latest.id
+from jobs j left join job_runs latest
+on latest.id = (select max(r.id) from job_runs r where r.job_id = j.id)
+order by j.id;
+➤ id[-5,64,0]  ¦  id[-5,64,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  null  𝄀
+3  ¦  null
+drop database test_left_join_correlated_max;

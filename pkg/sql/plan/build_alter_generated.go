@@ -15,9 +15,71 @@
 package plan
 
 import (
+	"context"
+	"strings"
+	"sync"
+
+	"github.com/gogo/protobuf/proto"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
+
+func alterCopyGeneratedPositions(old, target *TableDef, ids map[uint64]*ColDef) []int32 {
+	byName := make(map[string]int32, len(target.Cols))
+	for i, col := range target.Cols {
+		byName[col.Name] = int32(i)
+	}
+	positions := make([]int32, len(old.Cols))
+	for i, col := range old.Cols {
+		positions[i] = -1
+		if mapped := ids[col.ColId]; mapped != nil {
+			if pos, ok := byName[mapped.Name]; ok && target.Cols[pos].ColId == col.ColId {
+				positions[i] = pos
+			}
+		}
+	}
+	return positions
+}
+
+func alterCopyGeneratedExprEqual(src, dst *Expr, positions []int32) bool {
+	ctx := context.Background()
+	src, dst = DeepCopyExpr(src), DeepCopyExpr(dst)
+	if err := visitGeneratedColumnRefs(src, func(ref *plan.ColRef, _ *Expr) error {
+		if ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(positions) || positions[ref.ColPos] < 0 {
+			return moerr.NewInternalError(ctx, "invalid original generated column reference")
+		}
+		ref.ColPos, ref.Name = positions[ref.ColPos], ""
+		return nil
+	}); err != nil {
+		return false
+	}
+	_ = visitGeneratedColumnRefs(dst, func(ref *plan.ColRef, _ *Expr) error {
+		ref.Name = ""
+		return nil
+	})
+	return proto.Equal(src, dst)
+}
+
+// AlterCopyPreservedGeneratedColumns identifies destination columns whose
+// values survive the COPY under the supplied recomputation set.
+func AlterCopyPreservedGeneratedColumns(qry *plan.AlterTable, recompute map[string]bool) map[string]bool {
+	old, target := qry.TableDef, qry.CopyTableDef
+	ctx := initAlterTableContext(old, target, qry.Database)
+	for _, col := range old.Cols {
+		if mapped := qry.ChangeTblColIdMap[col.ColId]; mapped != nil {
+			ctx.alterColMap[mapped.Name] = selectExpr{sexprType: exprColumnName, sexprStr: col.Name}
+		}
+	}
+	ctx.changColDefMap = qry.ChangeTblColIdMap
+	ctx.recomputeGenerated = recompute
+	return alterCopyPreservedGeneratedColumns(old, target, ctx)
+}
 
 // alterCopyPreservedGeneratedColumns identifies materialized values that can be
 // copied without recomputing their expression. Both STORED and VIRTUAL columns
@@ -25,6 +87,7 @@ import (
 // may have reordered columns in the intermediate copy definition.
 func alterCopyPreservedGeneratedColumns(old, target *TableDef, alterCtx *AlterTableContext) map[string]bool {
 	result := make(map[string]bool)
+	positions := alterCopyGeneratedPositions(old, target, alterCtx.changColDefMap)
 	// 0 unknown, 1 visiting, 2 unchanged, 3 changed or unprovable.
 	state := make([]uint8, len(old.Cols))
 	var unchanged func(int32) bool
@@ -95,10 +158,14 @@ func alterCopyPreservedGeneratedColumns(old, target *TableDef, alterCtx *AlterTa
 			return false
 		}
 		// An ordinary destination reads the materialized source value. Only a
-		// generated destination depends on the expression and its inputs.
+		// generated destination requires proof that its final binding and
+		// every input preserve the source value, even after a redefinition.
 		if gen := dst.GeneratedCol; gen != nil && (src.GeneratedCol == nil ||
-			src.GeneratedCol.IsStored != gen.IsStored || src.GeneratedCol.OriginString != gen.OriginString ||
-			!expressionUnchanged(src.GeneratedCol.Expr)) {
+			src.GeneratedCol.IsStored != gen.IsStored ||
+			src.GeneratedCol.OriginString != gen.OriginString ||
+			alterCtx.recomputeGenerated[src.Name] ||
+			!expressionUnchanged(src.GeneratedCol.Expr) ||
+			!alterCopyGeneratedExprEqual(src.GeneratedCol.Expr, gen.Expr, positions)) {
 			return false
 		}
 		state[pos] = 2
@@ -110,4 +177,591 @@ func alterCopyPreservedGeneratedColumns(old, target *TableDef, alterCtx *AlterTa
 		}
 	}
 	return result
+}
+
+// Keep the uncommon parser classifications bounded across tables and tenants.
+var generatedIdentifierQuotes = struct {
+	sync.Mutex
+	quotes map[string]bool
+}{quotes: make(map[string]bool)}
+
+func quoteGeneratedIdentifier(name string) bool {
+	if isPlainGeneratedIdentifier(name) && !mysql.IsKeyword(name) {
+		return false
+	}
+	generatedIdentifierQuotes.Lock()
+	quote, ok := generatedIdentifierQuotes.quotes[name]
+	generatedIdentifierQuotes.Unlock()
+	if ok {
+		return quote
+	}
+	quote = !generatedIdentIsBareColumn(name)
+	generatedIdentifierQuotes.Lock()
+	if len(generatedIdentifierQuotes.quotes) >= 2048 {
+		clear(generatedIdentifierQuotes.quotes)
+	}
+	generatedIdentifierQuotes.quotes[name] = quote
+	generatedIdentifierQuotes.Unlock()
+	return quote
+}
+
+func isPlainGeneratedIdentifier(name string) bool {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' ||
+			i > 0 && (c == '_' || c == '$' || '0' <= c && c <= '9') {
+			continue
+		}
+		return false
+	}
+	return name != ""
+}
+
+func generatedIdentIsBareColumn(name string) bool {
+	stmt, err := mysql.ParseOne(context.Background(), "SELECT "+name, 1)
+	if err != nil {
+		return false
+	}
+	defer stmt.Free()
+	selectStmt, ok := stmt.(*tree.Select)
+	if !ok {
+		return false
+	}
+	clause, ok := selectStmt.Select.(*tree.SelectClause)
+	if !ok || len(clause.Exprs) != 1 {
+		return false
+	}
+	expr := clause.Exprs[0]
+	if expr.As != nil && !expr.As.Empty() {
+		return false
+	}
+	ref, ok := expr.Expr.(*tree.UnresolvedName)
+	return ok && ref.NumParts == 1 && ref.ColName() == sqlcompat.ToLower(name)
+}
+
+func formatGeneratedColumnExpr(expr tree.Expr, options ...tree.FmtCtxOption) string {
+	options = append(options, tree.WithSingleQuoteString(), tree.WithQuoteSpecialIdentifiers(quoteGeneratedIdentifier))
+	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, options...)
+	fmtCtx.PrintExpr(expr, expr, false)
+	return fmtCtx.String()
+}
+
+func formatReplayableGeneratedColumnExpr(expr tree.Expr, options ...tree.FmtCtxOption) string {
+	return formatGeneratedColumnExpr(expr, append(options, tree.WithReplayableComparisonOps())...)
+}
+
+func parseGeneratedColumnOrigin(ctx context.Context, origin string, stored bool) (*tree.CreateTable, *tree.ColumnTableDef, error) {
+	sql := "CREATE TABLE g (g INT AS (" + origin + ")"
+	if stored {
+		sql += " STORED"
+	}
+	stmt, err := mysql.ParseOne(ctx, sql+")", 1)
+	if err != nil {
+		return nil, nil, err
+	}
+	if create, ok := stmt.(*tree.CreateTable); ok && len(create.Defs) == 1 {
+		if spec, ok := create.Defs[0].(*tree.ColumnTableDef); ok && extractGeneratedAttr(spec) != nil {
+			return create, spec, nil
+		}
+	}
+	stmt.Free()
+	return nil, nil, moerr.NewInvalidInput(ctx, "invalid generated column expression")
+}
+
+func bindGeneratedColumnOrigin(ctx context.Context, origin string, col *ColDef, cols []*ColDef, stored bool) (*plan.GeneratedCol, error) {
+	stmt, spec, err := parseGeneratedColumnOrigin(ctx, origin, stored)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Free()
+	spec.Name = tree.NewUnresolvedColName(col.Name)
+	return buildGeneratedExpr(spec, col.Typ, cols, ctx, nil)
+}
+
+// generatedColumnOrigin returns display SQL and verifies any spelling that
+// could be ambiguous. On recovery failure it returns the stored text.
+func generatedColumnOrigin(ctx context.Context, col *ColDef, cols []*ColDef) (string, bool) {
+	return resolveGeneratedColumnOrigin(ctx, col, cols, false)
+}
+
+func resolveGeneratedColumnOrigin(ctx context.Context, col *ColDef, cols []*ColDef, verifySource bool) (string, bool) {
+	gen := col.GeneratedCol
+	origin := gen.OriginString
+	ctx = schemaExprRebindContext(ctx, gen.Expr)
+	names := make(map[string]string)
+	if err := visitGeneratedColumnRefs(gen.Expr, func(ref *plan.ColRef, _ *Expr) error {
+		if ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(cols) {
+			return moerr.NewInternalError(ctx, "invalid generated column reference")
+		}
+		name := cols[ref.ColPos].GetOriginCaseName()
+		if quoteGeneratedIdentifier(name) {
+			names[sqlcompat.ToLower(name)] = name
+		}
+		return nil
+	}); err != nil {
+		return origin, false
+	}
+	hasLegacyRegMatch := strings.Contains(sqlcompat.ToLower(origin), "reg_match")
+	if len(names) == 0 && !verifySource && !hasLegacyRegMatch {
+		return origin, true
+	}
+	matches := func(sql string) bool {
+		bound, err := bindGeneratedColumnOrigin(ctx, sql, col, cols, gen.IsStored)
+		return err == nil && generatedOriginExprEqual(ctx, gen.Expr, bound.Expr)
+	}
+	// Current catalog SQL can already contain literal keywords alongside
+	// quoted identifiers, or syntax that uses a reserved keyword.
+	if matches(origin) {
+		return origin, true
+	}
+	candidate, literals := quoteGeneratedKeywordTokens(origin, names)
+	if candidate != origin && matches(candidate) {
+		return candidate, true
+	}
+	if literals {
+		stmt, spec, err := parseGeneratedColumnOrigin(ctx, candidate, gen.IsStored)
+		if err == nil {
+			defer stmt.Free()
+			attr := extractGeneratedAttr(spec)
+			attr.Expr = recoverGeneratedKeywordLiterals(attr.Expr, gen.Expr, cols)
+			if recovered := formatReplayableGeneratedColumnExpr(attr.Expr); matches(recovered) {
+				return recovered, true
+			}
+		}
+	}
+	return origin, false
+}
+
+// Bare literal keywords survive parsing. Leave them for the AST walk. Other
+// reserved column names cannot be parsed in operand positions without quotes.
+func quoteGeneratedKeywordTokens(origin string, names map[string]string) (string, bool) {
+	type token struct {
+		kind, start, end int
+		word             string
+	}
+	scanner := mysql.NewScanner(dialect.MYSQL, origin)
+	defer mysql.PutScanner(scanner)
+	var tokens []token
+	for {
+		kind, word := scanner.ScanWithComments()
+		if kind <= 0 || kind == mysql.EofChar() || kind == mysql.LEX_ERROR {
+			break
+		}
+		if kind != mysql.COMMENT {
+			tokens = append(tokens, token{kind, scanner.Pos - len(word), scanner.Pos, word})
+		}
+	}
+	var sql strings.Builder
+	start := 0
+	literals := false
+	for i, tok := range tokens {
+		// Quoted identifiers and strings end at their closing delimiter.
+		if tok.start < start || origin[tok.start:tok.end] != tok.word {
+			continue
+		}
+		key := sqlcompat.ToLower(tok.word)
+		var prev, next int
+		if i > 0 {
+			prev = tokens[i-1].kind
+		}
+		if i+1 < len(tokens) {
+			next = tokens[i+1].kind
+		}
+		// Older formatters emitted the internal operator name.
+		if key == "reg_match" && next != 0 && generatedKeywordSyntax("regexp", prev, next) {
+			sql.WriteString(origin[start:tok.start])
+			sql.WriteString("regexp")
+			start = tok.end
+			continue
+		}
+		name, ok := names[key]
+		if !ok || !mysql.IsKeyword(key) {
+			// A numeric token can be a literal even when a referenced
+			// column has the same spelling.
+			continue
+		}
+		switch key {
+		case "null", "true", "false":
+			literals = true
+			continue
+		}
+		if next == '(' || generatedKeywordSyntax(key, prev, next) {
+			continue
+		}
+		sql.WriteString(origin[start:tok.start])
+		sql.WriteString(sqlquote.Ident(name))
+		start = tok.end
+	}
+	sql.WriteString(origin[start:])
+	return sql.String(), literals
+}
+
+// Recognize the keywords used by the expression grammar itself. The initial
+// and final bind checks also guard against treating syntax as a column.
+func generatedKeywordSyntax(word string, prev, next int) bool {
+	if prev == mysql.AS || prev == mysql.COLLATE {
+		return true
+	}
+	switch word {
+	case "as", "and", "or", "xor", "is", "in", "like", "regexp", "rlike", "between",
+		"div", "mod", "collate", "escape", "when", "then", "else", "end", "from":
+		switch prev {
+		case 0, '(', ',', '+', '-', '*', '/', '%', '=', '<', '>', mysql.THEN, mysql.ELSE, mysql.WHEN:
+			return false
+		}
+		return true
+	case "case", "interval", "not", "binary":
+		switch next {
+		case 0, ')', ',':
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// Walk the SQL AST and the stored plan together. A lowering that duplicates
+// an operand (such as IFNULL) supplies one authoritative copy for that AST
+// child. The rebound comparison checks the entire lowering afterwards.
+func recoverGeneratedKeywordLiterals(ast tree.Expr, bound *Expr, cols []*ColDef) tree.Expr {
+	if ast == nil || bound == nil {
+		return ast
+	}
+	for {
+		fn := bound.GetF()
+		if fn == nil {
+			break
+		}
+		if catalogCastFunction(fn.GetFunc().GetObjName()) && len(fn.Args) == 2 {
+			bound = fn.Args[0]
+		} else if validMySQLSpecialDisplayCall(fn) {
+			bound = fn.Args[1]
+		} else {
+			break
+		}
+	}
+	if literal, ok := ast.(*tree.NumVal); ok {
+		ref := bound.GetCol()
+		if ref == nil || ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(cols) {
+			return ast
+		}
+		name := cols[ref.ColPos].GetOriginCaseName()
+		if (literal.ValType == tree.P_null && sqlcompat.EqualFold(name, "null")) ||
+			(literal.ValType == tree.P_bool && sqlcompat.EqualFold(name, literal.String())) {
+			return tree.NewUnresolvedColName(name)
+		}
+		return ast
+	}
+	walk := func(expr tree.Expr, plan *Expr) tree.Expr {
+		return recoverGeneratedKeywordLiterals(expr, plan, cols)
+	}
+	args := bound.GetF().GetArgs()
+	pair := func(left, right *tree.Expr) {
+		if len(args) == 2 {
+			*left, *right = walk(*left, args[0]), walk(*right, args[1])
+		}
+	}
+	unary := func(expr *tree.Expr) {
+		if len(args) == 1 {
+			*expr = walk(*expr, args[0])
+		}
+	}
+	walkList := func(items tree.Exprs, operands []*Expr) {
+		if len(items) == len(operands) {
+			for i := range items {
+				items[i] = walk(items[i], operands[i])
+			}
+		}
+	}
+	switch node := ast.(type) {
+	case *tree.ParenExpr:
+		node.Expr = walk(node.Expr, bound)
+	case *tree.CastExpr:
+		node.Expr = walk(node.Expr, bound)
+	case *tree.BitCastExpr:
+		if len(args) == 2 {
+			node.Expr = walk(node.Expr, args[0])
+		}
+	case *tree.FuncExpr:
+		name := ""
+		if node.FuncName != nil {
+			name = node.FuncName.Compare()
+		} else if ref, ok := node.Func.FunctionReference.(*tree.UnresolvedName); ok {
+			name = ref.ColName()
+		}
+		switch {
+		case name == "ifnull" && len(node.Exprs) == 2 && len(args) == 3:
+			node.Exprs[0], node.Exprs[1] = walk(node.Exprs[0], args[2]), walk(node.Exprs[1], args[1])
+		case name == "nullif" && len(node.Exprs) == 2 && len(args) == 3:
+			if cmp := args[0].GetF().GetArgs(); len(cmp) == 2 {
+				node.Exprs[0], node.Exprs[1] = walk(node.Exprs[0], args[2]), walk(node.Exprs[1], cmp[1])
+			}
+		case (name == "date_add" || name == "date_sub") && len(node.Exprs) == 2 && len(args) == 3:
+			node.Exprs[0] = walk(node.Exprs[0], args[0])
+			recoverGeneratedInterval(node.Exprs[1], args[1], cols)
+		default:
+			walkList(node.Exprs, args)
+		}
+	case *tree.BinaryExpr:
+		if len(args) == 3 && (bound.GetF().GetFunc().GetObjName() == "date_add" ||
+			bound.GetF().GetFunc().GetObjName() == "date_sub") {
+			node.Left = walk(node.Left, args[0])
+			recoverGeneratedInterval(node.Right, args[1], cols)
+		} else {
+			pair(&node.Left, &node.Right)
+		}
+	case *tree.UnaryExpr:
+		unary(&node.Expr)
+	case *tree.ComparisonExpr:
+		cmp := bound.GetF()
+		if cmp.GetFunc().GetObjName() == "not" && len(args) == 1 {
+			cmp = args[0].GetF()
+		}
+		cmpArgs := cmp.GetArgs()
+		switch len(cmpArgs) {
+		case 2:
+			node.Left = walk(node.Left, cmpArgs[0])
+			op := cmp.GetFunc().GetObjName()
+			if tuple, ok := node.Right.(*tree.Tuple); ok && len(tuple.Exprs) == 1 &&
+				(node.Op == tree.IN || node.Op == tree.NOT_IN) && (op == "=" || op == "!=") {
+				tuple.Exprs[0] = walk(tuple.Exprs[0], cmpArgs[1])
+			} else {
+				node.Right = walk(node.Right, cmpArgs[1])
+			}
+		case 3:
+			if node.Escape != nil {
+				node.Left = walk(node.Left, cmpArgs[0])
+				node.Right = walk(node.Right, cmpArgs[1])
+				node.Escape = walk(node.Escape, cmpArgs[2])
+			}
+		}
+	case *tree.AndExpr:
+		pair(&node.Left, &node.Right)
+	case *tree.OrExpr:
+		pair(&node.Left, &node.Right)
+	case *tree.XorExpr:
+		pair(&node.Left, &node.Right)
+	case *tree.NotExpr:
+		unary(&node.Expr)
+	case *tree.IsNullExpr:
+		unary(&node.Expr)
+	case *tree.IsNotNullExpr:
+		unary(&node.Expr)
+	case *tree.IsUnknownExpr:
+		unary(&node.Expr)
+	case *tree.IsNotUnknownExpr:
+		unary(&node.Expr)
+	case *tree.IsTrueExpr:
+		unary(&node.Expr)
+	case *tree.IsNotTrueExpr:
+		unary(&node.Expr)
+	case *tree.IsFalseExpr:
+		unary(&node.Expr)
+	case *tree.IsNotFalseExpr:
+		unary(&node.Expr)
+	case *tree.Tuple:
+		walkList(node.Exprs, bound.GetList().GetList())
+	case *tree.RangeCond:
+		if len(args) == 3 {
+			node.Left, node.From, node.To = walk(node.Left, args[0]), walk(node.From, args[1]), walk(node.To, args[2])
+		} else if len(args) == 2 {
+			lower, upper := args[0].GetF().GetArgs(), args[1].GetF().GetArgs()
+			if len(lower) == 2 && len(upper) == 2 {
+				node.Left, node.From, node.To = walk(node.Left, lower[0]), walk(node.From, lower[1]), walk(node.To, upper[1])
+			}
+		}
+	case *tree.CaseExpr:
+		if len(args) == 2*len(node.Whens)+1 {
+			for i, when := range node.Whens {
+				cond := args[2*i]
+				if node.Expr == nil {
+					when.Cond = walk(when.Cond, cond)
+				} else if cmp := cond.GetF().GetArgs(); len(cmp) == 2 {
+					if i == 0 {
+						node.Expr = walk(node.Expr, cmp[0])
+					}
+					when.Cond = walk(when.Cond, cmp[1])
+				}
+				when.Val = walk(when.Val, args[2*i+1])
+			}
+			node.Else = walk(node.Else, args[len(args)-1])
+		}
+	}
+	return ast
+}
+
+func recoverGeneratedInterval(ast tree.Expr, amount *Expr, cols []*ColDef) {
+	if node, ok := ast.(*tree.FuncExpr); ok && node.FuncName != nil && node.FuncName.Compare() == "interval" && len(node.Exprs) == 2 {
+		node.Exprs[0] = recoverGeneratedKeywordLiterals(node.Exprs[0], amount, cols)
+	}
+}
+
+func generatedOriginExprEqual(ctx context.Context, stored, bound *Expr) bool {
+	// Rebinding from catalog columns can attach relation names and derive
+	// different nullability and coercibility hints from the released plan.
+	// Compare the operation, overload, column positions and literal values
+	// on copies so both catalogs retain their original metadata.
+	normalize := func(expr *Expr) *Expr {
+		expr = DeepCopyExpr(expr)
+		_ = visitPlanExprTree(expr, func(node *Expr) error {
+			node.Typ.NotNullable = false
+			node.Typ.Table = ""
+			node.Typ.CollationCoercibility = 0
+			node.Typ.CollationCoercibilitySet = false
+			if ref := node.GetCol(); ref != nil {
+				ref.Name = ""
+			}
+			return nil
+		})
+		return expr
+	}
+	if proto.Equal(normalize(stored), normalize(bound)) {
+		return true
+	}
+	expected, _, err := normalizeCatalogColumnExpr(ctx, stored)
+	if err != nil {
+		return false
+	}
+	actual, _, err := normalizeCatalogColumnExpr(ctx, bound)
+	return err == nil && proto.Equal(normalize(expected), normalize(actual))
+}
+
+// inheritGeneratedColumn translates the bound expression into the CREATE
+// skeleton's positions and retains legacy comparison spellings for archives.
+func inheritGeneratedColumn(ctx context.Context, source tree.InheritedSchemaExpr, target []*ColDef) (*plan.GeneratedCol, error) {
+	col := source.ResultColumn
+	if col.GetGeneratedCol() == nil {
+		return nil, nil
+	}
+	gen := DeepCopyGeneratedCol(col.GeneratedCol)
+	if !hasLegacyGeneratedComparison(gen.OriginString) {
+		gen.OriginString, _ = generatedColumnOrigin(ctx, col, source.Columns)
+	}
+	positions := make(map[string]int32, len(target))
+	for pos, col := range target {
+		positions[col.Name] = int32(pos)
+	}
+	if err := visitGeneratedColumnRefs(gen.Expr, func(ref *plan.ColRef, _ *Expr) error {
+		if ref.RelPos != 0 || ref.ColPos < 0 || int(ref.ColPos) >= len(source.Columns) {
+			return moerr.NewInternalError(ctx, "invalid generated column reference")
+		}
+		pos, ok := positions[source.Columns[ref.ColPos].Name]
+		if !ok {
+			return moerr.NewInternalErrorf(ctx, "missing inherited generated column dependency %s", source.Columns[ref.ColPos].Name)
+		}
+		ref.ColPos = pos
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return gen, nil
+}
+
+func hasLegacyGeneratedComparison(origin string) bool {
+	if !strings.Contains(sqlcompat.ToLower(origin), "reg_match") {
+		return false
+	}
+	// With no column names to quote, only legacy comparison tokens are replaced.
+	replayed, _ := quoteGeneratedKeywordTokens(origin, nil)
+	return replayed != origin
+}
+
+func visitGeneratedColumnRefs(expr *Expr, visit func(*plan.ColRef, *Expr) error) error {
+	return visitPlanExprTree(expr, func(node *Expr) error {
+		if ref := node.GetCol(); ref != nil {
+			return visit(ref, node)
+		}
+		return nil
+	})
+}
+
+// GeneratedDecimalCandidates reads the unnormalized table definition. Extra
+// names come from a historical clone source whose destination is normalized.
+func GeneratedDecimalCandidates(ctx context.Context, table *TableDef, extra []string) ([]string, error) {
+	selected := make(map[string]bool, len(extra))
+	for _, name := range extra {
+		selected[name] = true
+	}
+	var names []string
+	for _, col := range table.GetCols() {
+		if col.GetGeneratedCol() == nil || col.Hidden {
+			continue
+		}
+		changed, err := LegacyCatalogGeneratedExprChanged(ctx, col.GeneratedCol)
+		if err != nil {
+			return nil, err
+		}
+		if changed || selected[col.Name] {
+			names = append(names, col.Name)
+		}
+	}
+	return names, nil
+}
+
+// GeneratedDecimalChecks returns position-bound predicates. The scanner
+// supplies the ordinary query tags, without interpreting display SQL.
+func GeneratedDecimalChecks(ctx context.Context, table *TableDef, names []string, allowHistoricalRange bool, storedOnly map[string]bool) ([]*Expr, error) {
+	result := make([]*Expr, 0, len(names))
+	for _, name := range names {
+		var col *ColDef
+		var pos int
+		for i, candidate := range table.Cols {
+			if candidate.Name == name {
+				col, pos = candidate, i
+				break
+			}
+		}
+		if col.GetGeneratedCol().GetExpr() == nil {
+			return nil, moerr.NewInternalErrorf(ctx, "missing generated column %s", name)
+		}
+		stored := GetColExpr(col.Typ, 0, int32(pos))
+		assigned := DeepCopyExpr(col.GeneratedCol.Expr)
+		if storedOnly[name] {
+			assigned = DeepCopyExpr(stored)
+		}
+		raw := assigned
+		isDecimal := types.T(col.Typ.Id).IsDecimal()
+		if wrap := catalogImplicitCast(assigned); isDecimal && wrap != nil && isSameColumnType(assigned.Typ, col.Typ) {
+			raw = wrap.Args[0]
+		}
+		var err error
+		if isDecimal {
+			assigned, err = makePlan2AssignmentCastExpr(ctx, assigned, col.Typ)
+			if err != nil {
+				return nil, err
+			}
+			// A same-type DECIMAL cast can trust its input declaration. A
+			// released coefficient can violate that declaration. Validate it
+			// through the lossless base-10 representation even in that case.
+			text, err := forceCastExpr(ctx, assigned, Type{Id: int32(types.T_varchar), Width: 128})
+			if err != nil {
+				return nil, err
+			}
+			assigned, err = forceAssignmentCastExpr(ctx, text, col.Typ)
+			if err != nil {
+				return nil, err
+			}
+		}
+		equal, err := BindFuncExprImplByPlanExpr(ctx, "<=>", []*Expr{DeepCopyExpr(stored), assigned})
+		if err != nil {
+			return nil, err
+		}
+		diff, err := BindFuncExprImplByPlanExpr(ctx, "not", []*Expr{equal})
+		if err != nil {
+			return nil, err
+		}
+		rawType := types.T(raw.Typ.Id)
+		if allowHistoricalRange && isDecimal && (rawType.IsDecimal() || rawType.IsInteger() || rawType == types.T_bit) {
+			same, err := BindFuncExprImplByPlanExpr(ctx, "<=>", []*Expr{stored, DeepCopyExpr(raw)})
+			if err != nil {
+				return nil, err
+			}
+			diff, err = BindFuncExprImplByPlanExpr(ctx, "case", []*Expr{same, MakePlan2BoolConstExprWithType(false), diff})
+			if err != nil {
+				return nil, err
+			}
+		}
+		result = append(result, diff)
+	}
+	return result, nil
 }

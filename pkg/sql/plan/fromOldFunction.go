@@ -15,9 +15,11 @@
 package plan
 
 import (
+	"context"
 	"unicode"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 // From old function code, and they were only used by plan.
@@ -28,7 +30,11 @@ const (
 )
 
 func ExtractToDateReturnType(format string) (tp types.T, fsp int) {
-	isTime, isDate := getTimeFormatType(format)
+	return extractToDateReturnType(format, false)
+}
+
+func extractToDateReturnType(format string, legacy bool) (tp types.T, fsp int) {
+	isTime, isDate := getTimeFormatType(format, legacy)
 	if isTime && !isDate {
 		tp = types.T_time
 	} else if !isTime && isDate {
@@ -40,6 +46,80 @@ func ExtractToDateReturnType(format string) (tp types.T, fsp int) {
 		fsp = MaxFsp
 	}
 	return tp, fsp
+}
+
+type legacyStrToDateBindingKey struct{}
+type legacyPeriodBindingKey struct{}
+
+// Rebinding the original schema SQL must keep the calendar mode of its
+// persisted STR_TO_DATE calls and the overload family of persisted PERIOD calls.
+// The released binder used the same mode for every call in an expression.
+func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
+	var legacyStrToDate, legacyPeriod bool
+	_ = visitPlanExprTree(expr, func(node *Expr) error {
+		call := node.GetF()
+		obj := call.GetFunc().GetObj()
+		id, _ := function.DecodeOverloadID(obj)
+		legacyStrToDate = legacyStrToDate || (id == function.STR_TO_DATE && len(call.Args) == 3 && call.Args[2].GetLit().GetIsnull())
+		legacyPeriod = legacyPeriod || function.IsLegacyPeriodOverload(obj)
+		return nil
+	})
+	if legacyStrToDate {
+		ctx = context.WithValue(ctx, legacyStrToDateBindingKey{}, true)
+	}
+	if legacyPeriod {
+		ctx = context.WithValue(ctx, legacyPeriodBindingKey{}, true)
+	}
+	return ctx
+}
+
+// Saved-declaration proof can bind with the released temporal coercions.
+type legacyTemporalComparisonBindingKey struct{}
+
+func bindLegacyTemporalComparisonArgs(ctx context.Context, name string, args []*Expr, argTypes []types.Type) error {
+	switch name {
+	case "=", "<", "<=", ">", ">=", "<>", "<=>":
+	default:
+		return nil
+	}
+	// v4.2.9's null-safe equality picked timestamp via its fixed cast
+	// rule, even for constants. Other comparisons used a separate
+	// binder rule for nonconstant mixed temporal operands.
+	if len(args) != 2 || (name != "<=>" && (isRuntimeConstExpr(args[0]) || isRuntimeConstExpr(args[1]))) {
+		return nil
+	}
+	datetime, timestamp := 0, 1
+	if argTypes[0].Oid == types.T_timestamp {
+		datetime, timestamp = 1, 0
+	}
+	if argTypes[datetime].Oid != types.T_datetime || argTypes[timestamp].Oid != types.T_timestamp {
+		return nil
+	}
+	target := argTypes[timestamp]
+	cast, err := appendCastBeforeExpr(ctx, args[datetime], makePlan2Type(&target))
+	if err != nil {
+		return err
+	}
+	args[datetime], argTypes[datetime] = cast, target
+	return nil
+}
+
+// The third STR_TO_DATE argument is an internal return-type marker, not a
+// SQL argument. Released plans stored a typed NULL there. A newly bound plan
+// uses a typed zero to opt into ordinal and week parsing while retaining the
+// persisted overload identity.
+func makeStrToDateResultMarker(t types.T, scale int32) *Expr {
+	marker := makePlan2DateConstNullExpr(t)
+	marker.Typ.Scale = scale
+	switch t {
+	case types.T_date:
+		marker.Expr = makePlan2DateConstExpr(0)
+	case types.T_time:
+		marker.Expr = makePlan2TimeConstExpr(0)
+	case types.T_datetime:
+		marker.Expr = makePlan2DateTimeConstExpr(0)
+	}
+	return marker
 }
 
 func containsMicrosecondFormat(format string) bool {
@@ -58,7 +138,7 @@ func containsMicrosecondFormat(format string) bool {
 }
 
 // getTimeFormatType checks the type(Time, Date or Datetime) of a format string.
-func getTimeFormatType(format string) (isTime, isDate bool) {
+func getTimeFormatType(format string, legacy bool) (isTime, isDate bool) {
 	format = trimWhiteSpace(format)
 	var token string
 	var succ bool
@@ -75,8 +155,10 @@ func getTimeFormatType(format string) (isTime, isDate bool) {
 			switch token[1] {
 			case 'h', 'H', 'i', 'I', 's', 'S', 'k', 'l', 'f', 'r', 'T':
 				isTime = true
-			case 'y', 'Y', 'm', 'M', 'c', 'b', 'D', 'd', 'e', 'j':
+			case 'y', 'Y', 'm', 'M', 'c', 'b', 'D', 'd', 'e':
 				isDate = true
+			case 'j', 'a', 'W', 'w', 'U', 'u', 'V', 'v', 'X', 'x':
+				isDate = isDate || !legacy
 			}
 		}
 		if isTime && isDate {

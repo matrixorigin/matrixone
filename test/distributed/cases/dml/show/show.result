@@ -26,13 +26,13 @@ name  ¦  VARCHAR(10)  ¦  YES  ¦    ¦  null  ¦    ¦
 show full columns from t1;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Collation[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Privileges[1,0,0]  ¦  Comment[1,0,0]  𝄀
 id  ¦  INT(32)  ¦  null  ¦  NO  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
-str  ¦  CHAR(10)  ¦  null  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
-name  ¦  VARCHAR(10)  ¦  null  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦  
+str  ¦  CHAR(10)  ¦  utf8_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
+name  ¦  VARCHAR(10)  ¦  utf8_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references
 show full columns from t1 like '%';
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Collation[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Privileges[1,0,0]  ¦  Comment[1,0,0]  𝄀
 id  ¦  INT(32)  ¦  null  ¦  NO  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
-str  ¦  CHAR(10)  ¦  null  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
-name  ¦  VARCHAR(10)  ¦  null  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦  
+str  ¦  CHAR(10)  ¦  utf8_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
+name  ¦  VARCHAR(10)  ¦  utf8_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references
 show full columns from t1 where Field ='id';
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Collation[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Privileges[1,0,0]  ¦  Comment[1,0,0]  𝄀
 id  ¦  INT(32)  ¦  null  ¦  NO  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦  
@@ -261,6 +261,7 @@ show tables;
 ➤ Tables_in_mo_catalog[12,-1,0]  𝄀
 mo_account  𝄀
 mo_branch_metadata  𝄀
+mo_branch_restore_origin  𝄀
 mo_cache  𝄀
 mo_ccpr_dbs  𝄀
 mo_ccpr_log  𝄀
@@ -318,7 +319,7 @@ mo_variables  𝄀
 mo_version
 show table_number from mo_catalog;
 ➤ Number of tables in mo_catalog[-5,64,0]  𝄀
-57
+58
 show column_number from mo_database;
 ➤ Number of columns in mo_database[-5,64,0]  𝄀
 9
