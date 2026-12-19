@@ -588,3 +588,115 @@ func TestRequiresSingleStageDistinctAggReadsTraits(t *testing.T) {
 	require.True(t, RequiresSingleStageDistinctAgg(node(9999, true)))
 	require.False(t, RequiresSingleStageDistinctAgg(nil))
 }
+
+// COUNT aggregates beside one DISTINCT aggregate are carried by the groups that
+// deduplicate its argument. Any other sibling keeps the DISTINCT executor.
+func TestOptimizeDistinctWithSiblingCountsSQL(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	for _, tc := range []struct {
+		name, sql string
+		// groups and counts describe the deduplicating aggregate.
+		groups, counts int
+		keepsDistinct  bool
+	}{
+		{"global", `select count(*), count(distinct l_partkey) from lineitem`, 1, 1, false},
+		{"counts on both sides", `select count(l_comment), sum(distinct l_partkey), count(*) from lineitem`, 1, 2, false},
+		{"grouped, observed above", `select l_shipmode, count(*) + 1 from lineitem group by l_shipmode
+			having count(*) > 1 and count(distinct l_partkey) > 2 order by count(*) desc`, 2, 1, false},
+		{"average", `select avg(distinct l_partkey), count(*) from lineitem`, 1, 1, false},
+		{"rollup, whose subtotals have their own key", `select l_shipmode, count(*), count(distinct l_partkey) from lineitem group by l_shipmode with rollup`, 3, 1, false},
+
+		{"other sibling", `select count(*), count(distinct l_partkey), max(l_suppkey) from lineitem`, 0, 0, true},
+		{"two distinct arguments", `select count(*), count(distinct l_partkey), count(distinct l_suppkey) from lineitem`, 0, 0, true},
+		{"tuple", `select count(*), count(distinct l_partkey, l_suppkey) from lineitem`, 0, 0, true},
+		{"no distinct", `select count(*), count(l_comment) from lineitem`, 0, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := runOneStmt(mock, t, tc.sql)
+			require.NoError(t, err)
+			query := p.GetQuery()
+			distinct, aggregates := false, 0
+			for _, node := range reachableNodes(query) {
+				if node.NodeType != planpb.Node_AGG {
+					continue
+				}
+				aggregates++
+				for _, agg := range node.AggList {
+					distinct = distinct || uint64(agg.GetF().Func.Obj)&function.Distinct != 0
+				}
+				if tc.groups != 0 && aggregates == 2 {
+					require.Len(t, node.GroupBy, tc.groups)
+					require.Len(t, node.AggList, tc.counts)
+				}
+			}
+			require.Equal(t, tc.groups != 0, aggregates == 2)
+			require.Equal(t, tc.keepsDistinct, distinct)
+		})
+	}
+}
+
+func TestOptimizeDistinctWithSiblingCountsOutput(t *testing.T) {
+	newAggs := func(ndv float64) []*planpb.Expr {
+		countType := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
+		return []*planpb.Expr{
+			distinctAggTestExpr(function.COUNT, true, countType, distinctAggTestCol(types.T_int64, 1, 1, ndv)),
+			distinctAggTestExpr(function.STARCOUNT, false, countType, makePlan2Int64ConstExprWithType(1)),
+		}
+	}
+	builder, outer := newDistinctAggTestBuilder(1_000_000, 10, 1000, newAggs(1000))
+	builder.nameByColRef = make(map[[2]int32]string)
+	count := outer.AggList[1]
+	parent := &planpb.Node{NodeId: 2, NodeType: planpb.Node_PROJECT, Children: []int32{1},
+		ProjectList: []*planpb.Expr{GetColExpr(count.Typ, 11, 1), GetColExpr(count.Typ, 11, 0)}}
+	builder.qry.Nodes = append(builder.qry.Nodes, parent)
+	builder.ctxByNode = append(builder.ctxByNode, nil)
+	require.NoError(t, builder.optimizeDistinctAgg(2))
+
+	inner := builder.qry.Nodes[outer.Children[0]]
+	require.Equal(t, planpb.Node_AGG, inner.NodeType)
+	require.Equal(t, []*planpb.Expr{count}, inner.AggList)
+	sum := outer.AggList[1].GetF()
+	require.Equal(t, "sum", sum.Func.ObjName)
+	require.Equal(t, inner.BindingTags[1], sum.Args[0].GetCol().RelPos)
+	// Readers of the count still see a BIGINT that is 0 without input.
+	restored := parent.ProjectList[0]
+	require.Equal(t, count.Typ, restored.Typ)
+	require.Equal(t, "coalesce", restored.GetF().Func.ObjName)
+	require.Equal(t, int64(0), restored.GetF().Args[1].GetLit().GetI64Val())
+	require.Equal(t, int32(0), parent.ProjectList[1].GetCol().ColPos, "the DISTINCT result is unchanged")
+
+	// Many distinct values go through the shuffled path, which carries no counts.
+	builder, outer = newDistinctAggTestBuilder(1_000_000, 10, 1_000_000, newAggs(1_000_000))
+	require.NoError(t, builder.optimizeDistinctAgg(1))
+	require.Len(t, builder.qry.Nodes, 2)
+	require.NotZero(t, uint64(outer.AggList[0].GetF().Func.Obj)&function.Distinct)
+	require.Equal(t, "", outer.AggList[1].GetF().Func.ObjName)
+}
+
+func TestOptimizableDistinctAggRejectsOtherShapes(t *testing.T) {
+	countType := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
+	distinct := distinctAggTestExpr(function.COUNT, true, countType, distinctAggTestCol(types.T_int64, 1, 1, 100))
+	count := distinctAggTestExpr(function.COUNT, false, countType, distinctAggTestCol(types.T_int64, 1, 2, 100))
+	nullableCount := DeepCopyExpr(count)
+	nullableCount.Typ.NotNullable = false
+	for _, tc := range []struct {
+		name string
+		aggs []*planpb.Expr
+		want int
+	}{
+		{"count after", []*planpb.Expr{distinct, count}, 0},
+		{"count before", []*planpb.Expr{count, distinct}, 1},
+		{"other aggregate of the same type", []*planpb.Expr{distinct,
+			distinctAggTestExpr(function.MAX, false, countType, distinctAggTestCol(types.T_int64, 1, 2, 100))}, -1},
+		{"count of another type", []*planpb.Expr{distinct, nullableCount}, -1},
+		{"second distinct", []*planpb.Expr{distinct, distinct}, -1},
+		{"row argument", []*planpb.Expr{count,
+			distinctAggTestExpr(function.COUNT, true, countType, distinctAggTestCol(types.T_tuple, 1, 1, 100))}, -1},
+		{"no distinct", []*planpb.Expr{count}, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder, node := newDistinctAggTestBuilder(1000, 10, 100, tc.aggs)
+			require.Equal(t, tc.want, builder.optimizableDistinctAgg(node))
+		})
+	}
+}

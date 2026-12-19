@@ -52,11 +52,24 @@ func RequiresSingleStageDistinctAgg(node *plan.Node) bool {
 	return false
 }
 
-func (builder *QueryBuilder) optimizeDistinctAgg(nodeID int32) error {
+func (builder *QueryBuilder) optimizeDistinctAgg(rootID int32) error {
+	outputs := make(map[[2]int32]*plan.Expr)
+	if err := builder.optimizeDistinctAggNode(rootID, outputs); err != nil {
+		return err
+	}
+	if len(outputs) != 0 {
+		builder.applyEffectlessAggRemap(rootID, outputs)
+	}
+	return nil
+}
+
+// optimizeDistinctAggNode records in outputs the expressions that replace
+// aggregate results whose type the rewrite changes.
+func (builder *QueryBuilder) optimizeDistinctAggNode(nodeID int32, outputs map[[2]int32]*plan.Expr) error {
 	node := builder.qry.Nodes[nodeID]
 
 	for _, childID := range node.Children {
-		if err := builder.optimizeDistinctAgg(childID); err != nil {
+		if err := builder.optimizeDistinctAggNode(childID, outputs); err != nil {
 			return err
 		}
 	}
@@ -72,17 +85,18 @@ func (builder *QueryBuilder) optimizeDistinctAgg(nodeID int32) error {
 		if shuffleArg := tupleDistinctShuffleArgument(node, builder); shuffleArg >= 0 {
 			return builder.optimizeTupleCountDistinct(node, shuffleArg)
 		}
-		if !canOptimizeDistinctAgg(node) {
+		distinctPos := builder.optimizableDistinctAgg(node)
+		if distinctPos < 0 {
 			// HavingBinder leaves a single-argument COUNT/SUM/AVG DISTINCT value
 			// unchanged because this rewrite normally gives it a separate physical
 			// key. The rewrite is optional, though: for example, it is skipped
-			// when this node has a sibling aggregate. In that case the generic
+			// when this node has a sibling aggregate other than a COUNT. In that case the generic
 			// DISTINCT executor hashes the arguments directly, so establish the
 			// comparison-only PAD SPACE key at this actual consumer boundary.
 			return normalizeUnrewrittenDistinctAggArguments(builder.GetContext(), node)
 		}
 
-		aggFunc := node.AggList[0].GetF()
+		aggFunc := node.AggList[distinctPos].GetF()
 		baseID := int64(uint64(aggFunc.Func.Obj) & function.DistinctMask)
 		functionID, _ := function.DecodeOverloadID(baseID)
 
@@ -142,14 +156,23 @@ func (builder *QueryBuilder) optimizeDistinctAgg(nodeID int32) error {
 			distinctArg.GetCol() != nil &&
 			isSupportedDistinctKeyShuffleType(distinctArg.Typ.Id) &&
 			shouldUseDistinctKeyPreAggregation(node, builder)
+		if useDistinctKeyPreAgg && len(node.AggList) > 1 {
+			// The shuffled path deduplicates in two stages and carries no counts.
+			return normalizeUnrewrittenDistinctAggArguments(builder.GetContext(), node)
+		}
 
 		localGroupTag := builder.genNewBindTag()
 		localAggregateTag := builder.genNewBindTag()
+		localCounts, err := builder.splitSiblingCounts(node, distinctPos, localAggregateTag, outputs)
+		if err != nil {
+			return err
+		}
 		localNodeID := builder.appendNode(&plan.Node{
 			NodeType:       plan.Node_AGG,
 			Children:       []int32{node.Children[0]},
 			GroupBy:        innerGroupBy,
 			GroupByHashKey: innerGroupByHashKey,
+			AggList:        localCounts,
 			BindingTags:    []int32{localGroupTag, localAggregateTag},
 			SpillMem:       builder.aggSpillMem,
 		}, builder.ctxByNode[node.Children[0]])
@@ -197,33 +220,84 @@ func (builder *QueryBuilder) optimizeDistinctAgg(nodeID int32) error {
 	return nil
 }
 
-func canOptimizeDistinctAgg(node *plan.Node) bool {
+// optimizableDistinctAgg returns the position of the DISTINCT aggregate that
+// grouping by its argument can replace, or -1. Any other aggregate must be a
+// plain COUNT, which the groups can carry and the outer aggregate can sum.
+func (builder *QueryBuilder) optimizableDistinctAgg(node *plan.Node) int {
 	// Deduplicating (complete grouping keys, argument) is not sufficient for
 	// ROLLUP: the same argument can occur in different detail groups but must
 	// be counted only once in their common subtotal. Keep the DISTINCT bit so
 	// the streaming operator owns independent distinct state at every prefix.
 	if IsSortRollupOption(node.ExtraOptions) {
-		return false
+		return -1
 	}
 	for _, flag := range node.GroupingFlag {
 		if !flag {
-			return false
+			return -1
 		}
 	}
-	if len(node.AggList) != 1 {
-		return false
+	distinctPos := -1
+	for i, agg := range node.AggList {
+		aggFunc := agg.GetF()
+		if aggFunc == nil || aggFunc.Func == nil || len(aggFunc.Args) != 1 {
+			return -1
+		}
+		functionID, _ := function.DecodeOverloadID(int64(uint64(aggFunc.Func.Obj) & function.DistinctMask))
+		if uint64(aggFunc.Func.Obj)&function.Distinct == 0 {
+			if (functionID != function.COUNT && functionID != function.STARCOUNT) || aggFunc.AggConfig != nil ||
+				types.T(agg.Typ.Id) != types.T_int64 || !agg.Typ.NotNullable {
+				return -1
+			}
+			continue
+		}
+		if distinctPos >= 0 || aggFunc.Args[0].Typ.Id == int32(types.T_tuple) ||
+			(functionID != function.COUNT && functionID != function.SUM && functionID != function.AVG) {
+			return -1
+		}
+		distinctPos = i
 	}
-	aggFunc := node.AggList[0].GetF()
-	if aggFunc == nil || aggFunc.Func == nil ||
-		uint64(aggFunc.Func.Obj)&function.Distinct == 0 || len(aggFunc.Args) != 1 {
-		return false
+	if len(node.AggList) > 1 && len(builder.scalarReaggAliases[node.NodeId]) != 0 {
+		return -1
 	}
-	baseID := int64(uint64(aggFunc.Func.Obj) & function.DistinctMask)
-	functionID, _ := function.DecodeOverloadID(baseID)
-	if functionID != function.COUNT && functionID != function.SUM && functionID != function.AVG {
-		return false
+	return distinctPos
+}
+
+// splitSiblingCounts moves the counts beside a DISTINCT aggregate into the
+// groups that deduplicate its argument, and sums them in node. SUM widens
+// BIGINT to DECIMAL and is NULL without input, so outputs restores COUNT.
+func (builder *QueryBuilder) splitSiblingCounts(
+	node *plan.Node, distinctPos int, localTag int32, outputs map[[2]int32]*plan.Expr,
+) ([]*plan.Expr, error) {
+	if len(node.AggList) == 1 {
+		return nil, nil
 	}
-	return aggFunc.Args[0].Typ.Id != int32(types.T_tuple)
+	ctx := builder.GetContext()
+	counts := make([]*plan.Expr, 0, len(node.AggList)-1)
+	for i, count := range node.AggList {
+		if i == distinctPos {
+			continue
+		}
+		pos := int32(len(counts))
+		counts = append(counts, count)
+		sum, err := BindFuncExprImplByPlanExpr(ctx, "sum", []*plan.Expr{GetColExpr(count.Typ, localTag, pos)})
+		if err != nil {
+			return nil, err
+		}
+		restored, err := appendCastBeforeExpr(ctx, GetColExpr(sum.Typ, node.BindingTags[1], int32(i)), count.Typ)
+		if err != nil {
+			return nil, err
+		}
+		restored.Typ.NotNullable = false
+		restored, err = BindFuncExprImplByPlanExpr(ctx, "coalesce", []*plan.Expr{restored, makePlan2Int64ConstExprWithType(0)})
+		if err != nil {
+			return nil, err
+		}
+		restored.Typ = count.Typ
+		builder.nameByColRef[[2]int32{localTag, pos}] = builder.nameByColRef[[2]int32{node.BindingTags[1], int32(i)}]
+		node.AggList[i] = sum
+		outputs[[2]int32{node.BindingTags[1], int32(i)}] = restored
+	}
+	return counts, nil
 }
 
 func normalizeUnrewrittenDistinctAggArguments(ctx context.Context, node *plan.Node) error {
