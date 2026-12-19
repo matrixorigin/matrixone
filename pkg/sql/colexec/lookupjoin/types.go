@@ -42,13 +42,12 @@ const opName = "lookup_join"
 // its own message tag, JoinMapTag + round<<16.
 const maxLookupRounds = 1 << 10
 
-// The whole table is read and hashed once the lookups have cost about as much.
-// Hashing a block takes several times as long as reading it, so the lookups may
-// read lookupScans times the table. A round with at least 1/fullRoundFraction
-// of the table's rows selects most blocks and hashes many rows itself.
+// The whole table is read and hashed, once, before the lookups cost as much.
+// Hashing takes several times as long as reading, so the lookups may read the
+// table's blocks lookupScans times but hash only 1/hashedFraction of its rows.
 const (
-	lookupScans       = 4
-	fullRoundFraction = 8
+	lookupScans    = 4
+	hashedFraction = 8
 )
 
 // OpenScan sets scan's reader and key filter for one round and returns the
@@ -62,9 +61,11 @@ type container struct {
 	full   bool
 	rounds int32
 	// blocks is the number of blocks the lookups could have read so far.
-	blocks  int
-	keyExec colexec.ExpressionExecutor
-	keys    *vector.Vector
+	blocks int
+	// lookedUp is the number of keys looked up so far.
+	lookedUp int
+	keyExec  colexec.ExpressionExecutor
+	keys     *vector.Vector
 }
 
 // LookupJoin owns an ordinary hash join and its hash build and runs both once
@@ -157,6 +158,7 @@ type roundInput struct {
 	rows   int
 	// marker is the child's end-of-round batch, nil at the end of the input.
 	marker *batch.Batch
+	ended  bool
 	pass   bool
 }
 
@@ -182,5 +184,5 @@ func (in *roundInput) clean(proc *process.Process) {
 		}
 	}
 	in.cached, in.marker = nil, nil
-	in.count, in.next, in.rows, in.pass = 0, 0, 0, false
+	in.count, in.next, in.rows, in.ended, in.pass = 0, 0, 0, false, false
 }

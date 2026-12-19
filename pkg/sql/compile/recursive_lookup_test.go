@@ -59,6 +59,8 @@ func TestRecursiveLookupReleasesItsScan(t *testing.T) {
 		require.True(t, ok)
 		op, isLookup := probe.RootOp.(*lookupjoin.LookupJoin)
 		require.True(t, isLookup)
+		// EXPLAIN ANALYZE takes a node's output rows from its last operator.
+		require.True(t, op.GetChildren(1).GetOperatorBase().GetChildren(0).GetOperatorBase().IsLast)
 		release := op.ReleaseScan
 		released := 0
 		op.ReleaseScan = func() { released++; release() }

@@ -47,6 +47,7 @@ func (c *Compile) compileRecursiveLookupJoin(node *plan.Node, nodes []*plan.Node
 		return false, err
 	}
 
+	updateScopesLastFlag([]*Scope{scanScope})
 	c.setAnalyzeCurrent(probe, int(curNodeIdx))
 	join := constructHashJoin(node, left, projectedTypes(left), projectedTypes(right), c.proc)
 	join.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)

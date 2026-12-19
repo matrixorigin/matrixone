@@ -17,6 +17,7 @@ package lookupjoin
 import (
 	"bytes"
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -47,6 +48,8 @@ type roundSource struct {
 	round  int
 	next   int
 	out    *batch.Batch
+	// unmarked ends the input after the last batch, without an end-of-round batch.
+	unmarked, ended bool
 }
 
 func (s *roundSource) GetOperatorBase() *vm.OperatorBase { return &s.OperatorBase }
@@ -61,11 +64,15 @@ func (s *roundSource) Reset(proc *process.Process, _ bool, _ error) {
 	if s.out != nil {
 		s.out.Clean(proc.Mp())
 	}
-	s.out, s.round, s.next = nil, 0, 0
+	s.out, s.round, s.next, s.ended = nil, 0, 0, false
 }
 func (s *roundSource) Free(proc *process.Process, failed bool, err error) { s.Reset(proc, failed, err) }
 func (s *roundSource) Call(proc *process.Process) (vm.CallResult, error) {
-	if s.round == len(s.rounds) {
+	if s.ended {
+		return vm.CancelResult, moerr.NewInternalErrorNoCtx("called after the end")
+	}
+	if s.round == len(s.rounds) || s.unmarked && s.round == len(s.rounds)-1 && s.next == len(s.rounds[s.round]) {
+		s.ended = true
 		return vm.CancelResult, nil
 	}
 	if s.next == len(s.rounds[s.round]) {
@@ -119,6 +126,7 @@ type fixture struct {
 	op      *LookupJoin
 	source  *roundSource
 	opened  [][]int64 // the keys of every open; nil is the whole table
+	fanout  int       // rows of every key, one if not set
 	openErr error
 }
 
@@ -140,7 +148,7 @@ func newFixture(t *testing.T, rounds [][][]int64) *fixture {
 	f := &fixture{source: &roundSource{rounds: rounds}}
 	f.op = New(f.source, join, build, scan)
 	f.op.ProbeKey, f.op.TableKey = col(0), col(0)
-	f.op.TableBlocks, f.op.TableRows = 10, 10*fullRoundFraction
+	f.op.TableBlocks, f.op.TableRows = 10, 10*hashedFraction
 	f.op.Open = func(proc *process.Process, scan *table_scan.TableScan, key *plan.Expr) (int, error) {
 		if f.openErr != nil {
 			return 0, f.openErr
@@ -165,7 +173,7 @@ func newFixture(t *testing.T, rounds [][][]int64) *fixture {
 				found = append(found, k)
 			}
 		}
-		scan.Reader = &tableReader{keys: found}
+		scan.Reader = &tableReader{keys: slices.Repeat(found, max(1, f.fanout))}
 		return 5, nil
 	}
 	registry, err := mpool.NewAllocationAccountRegistry(1, 4096)
@@ -259,6 +267,79 @@ func TestLookupJoin(t *testing.T) {
 			require.Zero(t, mp.CurrNB())
 		})
 	}
+}
+
+// The table counts as 80 rows, so the lookups may hash fewer than ten.
+func TestLookupJoinStopsBeforeHashingManyRows(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		fanout int
+		rounds [][][]int64
+		want   [][]int64
+		opened [][]int64
+	}{
+		{name: "the rows of all rounds count", fanout: 1,
+			rounds: [][][]int64{{{1, 2, 3, 4}}, {{5, 6, 7, 8}}, {{9, 10}}, {{11}}, {}},
+			want:   [][]int64{{10, 20, 30, 40}, {50, 60, 70, 80}, {90, 100}, {110}, nil},
+			opened: [][]int64{{1, 2, 3, 4}, {5, 6, 7, 8}, nil}},
+		{name: "a few keys that select many rows", fanout: 3,
+			rounds: [][][]int64{{{1}}, {{2}}, {{3, 4}}, {{5}}, {}},
+			want:   [][]int64{{10, 10, 10}, {20, 20, 20}, {30, 40}, {50}, nil},
+			opened: [][]int64{{1}, {2}, nil}},
+		{name: "duplicate keys count once", fanout: 1,
+			rounds: [][][]int64{{{1, 2}}, {{3, 3, 3}, {3, 3, 3}}, {{4}}, {}},
+			want:   [][]int64{{10, 20}, {30, 30, 30, 30, 30, 30}, {40}, nil},
+			opened: [][]int64{{1, 2}, {3}, {4}}},
+		{name: "keys without rows hash nothing", fanout: 1,
+			rounds: [][][]int64{{{500, 501}}, {{1, 2, 3, 4}}, {{600, 601, 602}}, {}},
+			want:   [][]int64{nil, {10, 20, 30, 40}, nil, nil},
+			opened: [][]int64{{500, 501}, {1, 2, 3, 4}, {600, 601, 602}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+			proc.SetMessageBoard(message.NewMessageBoard())
+			f := newFixture(t, tc.rounds)
+			f.fanout = tc.fanout
+			for range 2 { // the counts start over when the operator runs again
+				got, err := f.run(t, proc)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, got)
+				require.Equal(t, tc.opened, f.opened)
+				f.reset(proc, nil)
+				proc.SetMessageBoard(proc.GetMessageBoard().Reset())
+			}
+			_ = vm.HandleAllOp(f.op, func(_, op vm.Operator) error {
+				op.Free(proc, false, nil)
+				return nil
+			})
+			proc.Free()
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+}
+
+func TestLookupJoinInputEndsAtTheSwitch(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+	proc.SetMessageBoard(message.NewMessageBoard())
+	f := newFixture(t, [][][]int64{{{1, 2, 3, 4, 5}}, {{6, 7, 8, 9, 10}}})
+	f.source.unmarked = true
+	require.NoError(t, vm.Prepare(f.op, proc))
+	var got []int64
+	for {
+		result, err := vm.Exec(f.op, proc)
+		require.NoError(t, err)
+		if result.Batch == nil {
+			break
+		}
+		if !result.Batch.Last() {
+			got = append(got, vector.MustFixedColNoTypeCheck[int64](result.Batch.Vecs[1])...)
+		}
+	}
+	require.Equal(t, []int64{10, 20, 30, 40, 50, 60, 70, 80, 90, 100}, got)
+	require.Equal(t, [][]int64{{1, 2, 3, 4, 5}, nil}, f.opened)
+	f.reset(proc, nil)
 }
 
 func TestLookupJoinKeepsStatisticsOfAllRounds(t *testing.T) {

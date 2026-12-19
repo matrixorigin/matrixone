@@ -68,7 +68,7 @@ func (op *LookupJoin) Call(proc *process.Process) (vm.CallResult, error) {
 // reports false when no row of the round can match.
 func (op *LookupJoin) startRound(proc *process.Process) (bool, error) {
 	ctr := &op.ctr
-	limit := op.TableRows / fullRoundFraction
+	limit := op.TableRows / hashedFraction
 	if ctr.blocks >= lookupScans*op.TableBlocks || ctr.rounds >= maxLookupRounds {
 		limit = 0
 	}
@@ -76,14 +76,37 @@ func (op *LookupJoin) startRound(proc *process.Process) (bool, error) {
 	if ctr.full, err = op.input.collect(proc, limit); err != nil {
 		return false, err
 	}
-	op.input.pass = ctr.full
 	var key *plan.Expr
 	if !ctr.full {
-		if key, err = op.roundKey(proc); err != nil || key == nil {
+		if err = op.collectKeys(proc); err != nil {
 			return false, err
 		}
+		count := 0
+		if ctr.keys != nil {
+			count = ctr.keys.Length()
+		}
+		if count == 0 {
+			return false, nil
+		}
+		if ctr.full = op.hashedRowsWith(count) >= limit; !ctr.full {
+			if key, err = op.keyFilter(proc); err != nil {
+				return false, err
+			}
+			ctr.lookedUp += count
+		}
 	}
+	op.input.pass = ctr.full
 	return true, op.openRound(proc, key)
+}
+
+// hashedRowsWith estimates the rows the lookups have hashed after count more
+// keys. Every key so far has selected hashed/lookedUp rows on average.
+func (op *LookupJoin) hashedRowsWith(count int) int {
+	if op.ctr.lookedUp == 0 {
+		return 0
+	}
+	hashed := float64(op.build.OpAnalyzer.GetOpStats().InputRows)
+	return int(hashed + hashed*float64(count)/float64(op.ctr.lookedUp))
 }
 
 // endRound passes the recursive side's end-of-round batch on, or ends.
@@ -94,39 +117,36 @@ func (op *LookupJoin) endRound() vm.CallResult {
 	return vm.CallResult{Batch: op.input.marker, Status: vm.ExecNext}
 }
 
-// roundKey returns the filter "table key IN (keys of this round)", or nil when
-// the round has no key.
-func (op *LookupJoin) roundKey(proc *process.Process) (*plan.Expr, error) {
-	if op.input.rows == 0 {
-		return nil, nil
-	}
+// collectKeys puts the distinct keys of this round, sorted, into ctr.keys.
+func (op *LookupJoin) collectKeys(proc *process.Process) error {
 	if op.ctr.keys != nil {
 		op.ctr.keys.CleanOnlyData()
 	}
 	for _, bat := range op.input.cached[:op.input.count] {
 		vec, err := op.ctr.keyExec.Eval(proc, []*batch.Batch{bat}, nil)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if op.ctr.keys == nil {
 			op.ctr.keys = vector.NewVec(*vec.GetType(), proc.Mp())
 		}
 		if err = appendKeys(op.ctr.keys, vec, bat.RowCount(), proc); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	keys := op.ctr.keys
-	if keys.Length() == 0 {
-		return nil, nil
+	if op.ctr.keys == nil {
+		return nil
 	}
-	if err := keys.InplaceSortAndCompact(proc.Mp()); err != nil {
-		return nil, err
-	}
-	data, err := keys.MarshalBinary()
+	return op.ctr.keys.InplaceSortAndCompact(proc.Mp())
+}
+
+// keyFilter returns the filter "table key IN (ctr.keys)".
+func (op *LookupJoin) keyFilter(proc *process.Process) (*plan.Expr, error) {
+	data, err := op.ctr.keys.MarshalBinary()
 	if err != nil {
 		return nil, err
 	}
-	return util.MakeInExpr(proc.Ctx, op.TableKey, int32(keys.Length()), data, false), nil
+	return util.MakeInExpr(proc.Ctx, op.TableKey, int32(op.ctr.keys.Length()), data, false), nil
 }
 
 func appendKeys(keys, vec *vector.Vector, rows int, proc *process.Process) error {
@@ -224,6 +244,7 @@ func (in *roundInput) collect(proc *process.Process, limit int) (bool, error) {
 			return false, err
 		}
 		if result.Batch == nil {
+			in.ended = true
 			return false, nil
 		}
 		if result.Batch.Last() {
@@ -253,7 +274,7 @@ func (in *roundInput) Call(proc *process.Process) (vm.CallResult, error) {
 		}
 		return vm.CallResult{Batch: marker, Status: vm.ExecNext}, nil
 	}
-	if !in.pass {
+	if !in.pass || in.ended {
 		return vm.CancelResult, nil
 	}
 	return vm.ChildrenCall(in.GetChildren(0), proc, in.OpAnalyzer)
