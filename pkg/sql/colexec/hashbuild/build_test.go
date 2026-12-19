@@ -161,6 +161,7 @@ func TestHashBuildRepeatedResetFinalizesRuntimeFilterOnce(t *testing.T) {
 
 func TestBroadcastBudgetFailurePublishesTerminalAndCleansBudget(t *testing.T) {
 	tc := newTestCase(t, []types.Type{types.T_int32.ToType()}, []*plan.Expr{newExpr(0, types.T_int32.ToType())})
+	tc.arg.RuntimeFilterSpec = &plan.RuntimeFilterSpec{Tag: 110, UseMembershipFilter: true, Expr: tc.arg.Conditions[0]}
 	budget := installTestProcessExecutionResourceBudget(t, tc.arg, tc.proc)
 	account := tc.arg.ctr.hashmapBuilder.mapAllocationAccount
 	require.NotNil(t, account)
@@ -190,6 +191,15 @@ func TestBroadcastBudgetFailurePublishesTerminalAndCleansBudget(t *testing.T) {
 	require.NoError(t, receiveErr)
 	require.True(t, terminal.IsBuildError())
 	require.Equal(t, buildErr.Error(), terminal.BuildError().AsMoErr().Error())
+	receiver := message.NewMessageReceiver([]int32{110}, message.AddrBroadCastOnCurrentCN(), tc.proc.GetMessageBoard())
+	msgs, _, err := receiver.ReceiveMessage(false, tc.proc.Ctx)
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	filter := msgs[0].(message.RuntimeFilterMessage)
+	require.EqualValues(t, message.RuntimeFilter_PASS, filter.Typ)
+	require.NotNil(t, filter.BuildError)
+	require.Equal(t, moerr.ErrOOM, filter.BuildError.ErrorCode())
+	require.EqualError(t, filter.BuildError.AsError(), buildErr.Error())
 	tc.arg.Reset(tc.proc, true, buildErr)
 	require.Zero(t, account.Snapshot().Used)
 	require.Zero(t, budget.Used())
@@ -1546,6 +1556,10 @@ func TestRuntimeFilterPayloadStateContract(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			tc := newTestCase(t, []types.Type{types.T_int32.ToType()},
 				[]*plan.Expr{newExpr(0, types.T_int32.ToType())})
+			if test.membership {
+				// A non-integer key publishes the collected unique keys.
+				tc.arg.Conditions = []*plan.Expr{newExpr(0, types.T_varchar.ToType())}
+			}
 			spec := &plan.RuntimeFilterSpec{
 				Tag:                 102,
 				Expr:                newExpr(0, types.T_int32.ToType()),
@@ -2453,6 +2467,10 @@ func TestRuntimeFilterMarshalBudgetAdmissionFallsBackToPass(t *testing.T) {
 				typ = types.T_varchar.ToType()
 			}
 			tc := newTestCase(t, []types.Type{typ}, []*plan.Expr{newExpr(0, typ)})
+			if test.membership {
+				// A non-integer key publishes the collected unique keys.
+				tc.arg.Conditions = []*plan.Expr{newExpr(0, types.T_varchar.ToType())}
+			}
 			var generation *process.ExecutionResourceGeneration
 			t.Cleanup(func() {
 				tc.arg.Free(tc.proc, false, nil)
@@ -3048,11 +3066,27 @@ func TestHashBuildRejectsNonPositiveJoinMapRefCountBeforeTransfer(t *testing.T) 
 }
 
 func TestShuffleHashBuildAccountedSpillLifecycle(t *testing.T) {
+	testAccountedSpillLifecycle(t, true)
+}
+
+func TestLocalDedupAccountedSpillLifecycle(t *testing.T) {
+	testAccountedSpillLifecycle(t, false)
+}
+
+func testAccountedSpillLifecycle(t *testing.T, shuffle bool) {
+	t.Helper()
 	tc := newTestCase(
 		t, []types.Type{types.T_int64.ToType()},
 		[]*plan.Expr{newExpr(0, types.T_int64.ToType())},
 	)
-	tc.arg.IsShuffle = true
+	tc.arg.IsShuffle = shuffle
+	if !shuffle {
+		tc.arg.LocalDedupSpill = true
+		tc.arg.IsDedup = true
+		tc.arg.NeedBatches = true
+		tc.arg.DelColIdx = -1
+		tc.arg.OnDuplicateAction = plan.Node_FAIL
+	}
 	tc.arg.ShuffleIdx = 0
 	tc.arg.SpillThreshold = 1
 	tc.arg.RuntimeFilterSpec = &plan.RuntimeFilterSpec{
@@ -3089,7 +3123,7 @@ func TestShuffleHashBuildAccountedSpillLifecycle(t *testing.T) {
 		"queued initial-spill buckets must not retain file descriptors")
 	result, err := message.ReceiveJoinMapResult(
 		tc.arg.JoinMapTag,
-		true,
+		shuffle,
 		tc.arg.ShuffleIdx,
 		tc.proc.GetMessageBoard(),
 		tc.proc.Ctx,

@@ -20,11 +20,8 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/refs"
-	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	searchplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/search"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -98,42 +95,24 @@ func NewPlanReaders(proc *process.Process, spec *plan.IndexSearchScan, req searc
 	if distributed && (parallelism != 1 || spec.ScanWork.Objects < 2 || spec.ScanWork.Rows <= 0 || math.IsNaN(spec.ScanWork.Rows) || math.IsInf(spec.ScanWork.Rows, 0) || spec.ScanWork.VectorBytesPerRow <= 0 || math.IsNaN(spec.ScanWork.VectorBytesPerRow) || math.IsInf(spec.ScanWork.VectorBytesPerRow, 0) || spec.ScanWork.Blocks <= 0) {
 		return nil, moerr.NewInvalidInputNoCtx("distributed PRE requires one reader per logical partition and multiple objects")
 	}
-	if req.CandidateBudget == 0 || req.MembershipFilter.Rows() == 0 {
+	if req.CandidateBudget == 0 || req.MembershipFilter == nil || req.MembershipCount == 0 {
 		readers := make([]engine.Reader, parallelism)
 		for i := range readers {
 			readers[i] = &planReader{initialized: true}
 		}
 		return readers, nil
 	}
-	keys := req.MembershipFilter
-	if err := keys.Visit(proc.Ctx, func(v *vector.Vector) error {
-		if v.HasNull() {
-			return moerr.NewInvalidInputNoCtx("PRE membership contains NULL")
-		}
-		return nil
-	}); err != nil {
-		return nil, err
+	if !req.MembershipFilter.Exact() {
+		return nil, moerr.NewInvalidInputNoCtx("PRE membership is not exact")
 	}
-	pk := spec.SourceTableDef.GetPkey()
-	if pk == nil {
-		return nil, moerr.NewInvalidInputNoCtx("PRE source has no primary key")
-	}
-	pos, ok := spec.SourceTableDef.Name2ColIndex[pk.PkeyColName]
-	if !ok || pos < 0 || int(pos) >= len(spec.SourceTableDef.Cols) {
-		return nil, moerr.NewInvalidInputNoCtx("PRE source primary key column is not available")
-	}
-	if (parallelism > 1 || distributed) && !docfilter.SupportsBitset(keys.Type()) {
+	if _, err := docfilter.CExactMembershipOf(req.MembershipFilter); (parallelism > 1 || distributed) && err != nil {
 		return nil, moerr.NewInvalidInputNoCtx("local PRE DOP requires an exact integer domain")
 	}
 	session := &planSearchGeneration{proc: proc.NewContextChildProc(0), snapshot: proc.GetTxnOperator(), parallelism: int32(parallelism)}
 	session.refs.Store(1) // construction owns one reference until all readers exist
 	defer session.release()
-	session.membership, err = newPlanMembership(proc, keys, types.MustTypeFromPlan(spec.SourceTableDef.Cols[pos].Typ))
-	if err != nil {
-		return nil, err
-	}
-	if !session.membership.Exact() {
-		return nil, moerr.NewInvalidStateNoCtx("PRE membership domain is not exact")
+	if session.membership = docfilter.TryShare(req.MembershipFilter); session.membership == nil {
+		return nil, moerr.NewInvalidStateNoCtx("PRE membership filter was released")
 	}
 	if snapshot := req.Identity.Snapshot; snapshot != nil && snapshot.TS != nil &&
 		(snapshot.TS.LogicalTime != 0 || snapshot.TS.PhysicalTime != 0) && snapshot.TS.Less(session.snapshot.Txn().SnapshotTS) {
@@ -174,25 +153,4 @@ func NewPlanReaders(proc *process.Process, spec *plan.IndexSearchScan, req searc
 		readers = append(readers, r)
 	}
 	return readers, nil
-}
-
-func newPlanMembership(proc *process.Process, keys *keycodec.KeyPayload, pkType types.Type) (docfilter.MembershipFilter, error) {
-	admission := docfilter.AdmissionForService(proc.GetService())
-	// The planner sends SERIAL(pk) for IVF's bitwise float row identity;
-	// entry vectors still expose raw keys for projection and storage filtering.
-	// typeswitch:partial NewExactSerialFloatKeys only accepts raw FLOAT and DOUBLE probes.
-	if (pkType.Oid == types.T_float32 || pkType.Oid == types.T_float64) && keys.Type().Oid == types.T_varchar {
-		return docfilter.NewExactSerialFloatKeys(proc.Ctx, keys, pkType.Oid, admission)
-	}
-	if !types.MembershipKeyTypeCompatible(keys.Type().Oid, pkType.Oid) {
-		return nil, moerr.NewInvalidInputNoCtx("IVF membership key type does not match primary key")
-	}
-	if docfilter.SupportsBitset(keys.Type()) {
-		data, err := docfilter.BuildKeysWithMemoryAdmission(proc.Ctx, keys, admission)
-		if err != nil {
-			return nil, err
-		}
-		return docfilter.NewWithMemoryAdmission(data, admission)
-	}
-	return docfilter.NewExactKeys(proc.Ctx, keys, pkType, admission)
 }

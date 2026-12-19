@@ -2,9 +2,11 @@
 
 - Status: Review required
 - Tracking issue: [#30402](https://github.com/matrixorigin/matrixone/issues/30402)
-- Implementation PR: [#30618](https://github.com/matrixorigin/matrixone/pull/30618)
-- Design revision: 6
-- Last updated: 2026-10-24
+- Implementation PR: [#30618](https://github.com/matrixorigin/matrixone/pull/30618);
+  no-LIMIT stream fan-out [#34711](https://github.com/matrixorigin/matrixone/pull/34711)
+  ([#33857](https://github.com/matrixorigin/matrixone/issues/33857))
+- Design revision: 7 (no-LIMIT stream fan-out; per-query worker count), awaiting approval
+- Last updated: 2026-12-15
 
 ## Problem and intent
 
@@ -103,18 +105,14 @@ multiplying it: the goroutine count rises with concurrency, but true CPU
 parallelism stays bounded by GOMAXPROCS regardless of how many queries run at
 once. The knob bounds goroutine fan-out per query, not a separate CPU pool.
 
-### Warm-cache knob ownership (decision)
+### Per-query worker count (decision, revision 7)
 
-A loaded index is cached and reused across queries. The worker count is bound once,
-when an index generation is first loaded into the cache, and every subsequent query
-served from that warm generation uses that bound value — a later query's own
-variable setting does not re-tune a generation already resident. This is an
-accepted consequence of caching a read-only search object: because the knob is
-results-neutral, a stale worker count only changes latency, never answers. An
-operator who must change the effective worker count forces a fresh load (a new
-generation via CDC/REBUILD, or a cache eviction); the knob is not a per-execution
-guarantee and is documented as a per-load hint. Correctness never depends on which
-value won the first load.
+A loaded index is cached and reused across queries, but the worker count is not part
+of the cached object: each query resolves its own value and searches with it, and the
+cached index is never mutated by a query. Two concurrent queries on one warm index may
+therefore use different worker counts. This replaces revision 6, which bound the count
+when a generation was first loaded, so a later query's setting had no effect until the
+next load. The knob stays results-neutral, so the change affects latency only.
 
 ### Peak result-memory and drainage bound
 
@@ -141,6 +139,36 @@ error is recorded per slot and surfaced after all workers drain, so a failing
 segment neither leaks a goroutine nor blocks the others; the merge is skipped on
 error. Query cancellation is the caller's existing context on the surrounding
 pipeline; the bounded worker set drains rather than being abandoned.
+
+### No-LIMIT stream fan-out (decision, revision 7)
+
+A query without a pushed LIMIT streams every matching document in bounded batches to
+the reader, and an upstream `ORDER BY score` ranks them. The streams of bag-of-words
+(BM25 and boolean OR of terms) and natural-language phrases fan their segments out over
+several workers. A boolean query with MUST, MUST-NOT or a phrase keeps the serial
+stream, for the dense-evaluator reason above, and the JSON probe stream stays serial.
+
+- **Results.** The set of streamed rows and each row's score are identical for any
+  worker count, including one. Row order across segments is unspecified (the reader
+  ranks them). A phrase's document frequency is counted over the whole index before any
+  segment is scored, so its scores do not depend on which worker reaches which segment
+  first.
+- **Worker count.** At most the query's search worker count, at most 8, at most the
+  segment count. One worker runs the serial stream unchanged.
+- **One caller of the reader.** Exactly one consumer hands batches to the reader, so the
+  reader sees the same single-caller sequence as with the serial stream.
+- **Memory bound.** Each worker holds at most one batch being filled and one being
+  handed over, and at most one batch per worker waits between them and the consumer. A
+  slow reader blocks the workers instead of letting batches accumulate, so peak memory
+  is about `2 × workers + 1` batches, independent of the match count.
+- **Stop and cancel.** A reader error, a closed reader, or a worker error stops every
+  worker: a worker stops within the document it is walking, not at its next batch, and
+  a selective query that has not filled a batch still stops. After the stream returns,
+  no worker is running and the reader is not called again. A worker panic is raised to
+  the caller after the consumer has stopped. Every pooled batch buffer is returned on
+  every exit.
+- **Compatibility.** No persisted format, plan or setting changes; the stream uses the
+  existing search worker count.
 
 ### Cross-segment pruning (decision)
 
@@ -419,10 +447,9 @@ ISCP has not applied alike:
 - A row whose text changed is matched and scored by its indexed text.
 - When the plan joins the search to a scan of the source table, the join drops rows
   deleted from the source and re-checks predicates on INCLUDE columns and the primary
-  key against current values. A bounded search keeps the post-filter over-fetch of
-  `LIMIT + OFFSET` that the vector indexes use; when the join drops more of its
-  candidates than that over-fetch adds, the page has fewer than LIMIT rows, possibly
-  none.
+  key against current values. A bounded search asks for `LIMIT + OFFSET` candidates, and
+  2 more with a bloom membership (2026-12-11; it over-fetched before); when the join drops
+  candidates, the page has fewer than LIMIT rows, possibly none.
 - When the plan answers the query from the index alone (no scan of the source table),
   deleted rows and old INCLUDE values are returned as indexed.
 

@@ -138,7 +138,8 @@ func CompileDependentExpressions(ctx context.Context, roots []*plan.Expr) (*Depe
 					}
 				}
 				overloadID := f.Func.Obj
-				stringToNumericCast := !overload.CannotFold() && isStringToNumericCast(top.expr, false)
+				expression := top.expr
+				stringToNumericCast := !overload.CannotFold() && isStringToNumericCast(expression, false)
 				instruction.native = func(proc *process.Process, allocation *mpool.MPool, args []ExpressionExecutor) (ExpressionExecutor, error) {
 					executor := NewFunctionExpressionExecutor()
 					executor.overloadID = overloadID
@@ -147,13 +148,18 @@ func CompileDependentExpressions(ctx context.Context, roots []*plan.Expr) (*Depe
 					executor.timeDependent = overload.IsRealTimeRelated()
 					executor.volatile = true // Frame demand already owns memoization.
 					executor.folded.needFoldingCheck = false
-					executor.evalFn, executor.resetFn, executor.freeFn, _ = overload.GetExecuteMethod()
+					err := executor.bindExecution(overload.GetPlanExecution(f))
+					if err != nil {
+						executor.Free()
+						return nil, err
+					}
 					if err := executor.init(proc, len(args), typ, allocation); err != nil {
 						executor.Free()
 						return nil, err
 					}
 					executor.parameterTypes = parameterTypes
 					copy(executor.parameterExecutor, args)
+					executor.bindTextRows(expression)
 					return executor, nil
 				}
 			} else if top.expr.GetDependent() == nil && top.expr.GetCol() == nil {
@@ -211,10 +217,11 @@ type DependentInput struct {
 }
 
 type dependentExprCell struct {
-	value    *vector.Vector
-	owned    bool
-	ready    bool
-	executor ExpressionExecutor
+	value     *vector.Vector
+	owned     bool
+	ready     bool
+	textInput bool
+	executor  ExpressionExecutor
 }
 
 type DependentExpressionFrame struct {
@@ -424,6 +431,13 @@ func (t *dependentExpressionTask) Step(ctx context.Context) (vm.ContinuationStep
 			return vm.ContinuationStep{}, moerr.NewInternalError(ctx, "dependent input row or column")
 		}
 		typ := instruction.typ
+		if src := projectedTextColumn(instruction.expr, typ); src != nil {
+			mask, err := textMaskVector(input.Batch, int(src.ColPos))
+			if err != nil {
+				return vm.ContinuationStep{}, err
+			}
+			cell.textInput = !mask.IsNull(uint64(input.Row)) && vector.GetFixedAtNoTypeCheck[bool](mask, input.Row)
+		}
 		if err := f.reserve(uint64(unsafe.Sizeof(vector.Vector{}))); err != nil {
 			return vm.ContinuationStep{}, err
 		}

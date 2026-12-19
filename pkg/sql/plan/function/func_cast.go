@@ -878,6 +878,7 @@ var supportedTypeCast = map[types.T][]types.T{
 	},
 
 	types.T_uuid: {
+		types.T_uuid,
 		types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_varbinary, types.T_text,
 	},
@@ -1266,7 +1267,12 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 			vector.MustFunctionResult[types.Date](result), length, mode)
 	}
 	if (mode == castModeAssignment || mode == castModeAssignmentIgnore) &&
-		(isStorageIntegerOid(fromType.Oid) || fromType.Oid == types.T_bit) && isStorageIntegerOid(toType.Oid) {
+		fromType.Oid == types.T_year && isStorageIntegerOid(toType.Oid) {
+		return clampIntegerAssignmentTarget(proc, vector.GenerateFunctionFixedTypeParameter[types.MoYear](from), toType.Oid, result, length)
+	}
+	if (mode == castModeAssignment || mode == castModeAssignmentIgnore) &&
+		(isStorageIntegerOid(fromType.Oid) || fromType.Oid == types.T_bit) &&
+		isStorageIntegerOid(toType.Oid) {
 		return clampIntegerAssignmentSource(proc, from, toType.Oid, result, length)
 	}
 	if mode.isAssignment() && toType.Oid.IsInteger() {
@@ -3283,6 +3289,9 @@ func uuidToOthers(ctx context.Context,
 	source vector.FunctionParameterWrapper[types.Uuid],
 	toType types.Type, result vector.FunctionResultWrapper, length int, strictStringWidth ...bool) error {
 	switch toType.Oid {
+	case types.T_uuid:
+		rs := vector.MustFunctionResult[types.Uuid](result)
+		return rs.DupFromParameter(source, length)
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_varbinary, types.T_text, types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
@@ -6594,6 +6603,18 @@ func decimalToTimestamp[T interface {
 	return nil
 }
 
+// parseDecimalFloat keeps the binary64 result needed for rounding while using
+// binary32 only for range admission. Values below MaxFloat32 cannot overflow
+// binary32; conservatively retain the original admission parse at the boundary.
+func parseDecimalFloat(text string, bitSize int) (float64, error) {
+	result, err := strconv.ParseFloat(text, 64)
+	if err != nil || bitSize != 32 || math.Abs(result) < math.MaxFloat32 {
+		return result, err
+	}
+	_, err = strconv.ParseFloat(text, 32)
+	return result, err
+}
+
 func decimalToFloat[D decimalIntegerSource[D], T constraints.Float](
 	ctx context.Context,
 	from vector.FunctionParameterWrapper[D],
@@ -6610,12 +6631,9 @@ func decimalToFloat[D decimalIntegerSource[D], T constraints.Float](
 			}
 		} else {
 			xStr := v.Format(fromType.Scale)
-			result, err := strconv.ParseFloat(xStr, bitSize)
+			result, err := parseDecimalFloat(xStr, bitSize)
 			if err != nil {
 				return moerr.NewOutOfRangef(ctx, "float32", "value '%v'", xStr)
-			}
-			if bitSize == 32 {
-				result, _ = strconv.ParseFloat(xStr, 64)
 			}
 			if to.GetType().Scale < 0 || to.GetType().Width == 0 {
 				if err = to.Append(T(result), false); err != nil {
@@ -8337,6 +8355,23 @@ func FloatTextTruncated(value string) bool {
 	return !ok || prefix != trimmed
 }
 
+// diagnoseEmptyFloatAssignment handles MySQL's assignment-only empty-text
+// diagnostic. Empty expression casts and FloatTextTruncated deliberately keep
+// their existing zero-without-warning policy; low-precision floats do not call
+// this helper.
+func diagnoseEmptyFloatAssignment(proc *process.Process, ctx context.Context, mode castMode, typeName string, row uint64) error {
+	rowNumber := row + 1
+	if proc != nil {
+		rowNumber += proc.WarningRowOffset
+	}
+	if mode != castModeAssignmentIgnore && !statementIgnore(proc) &&
+		(mode == castModeStrictStringWidth || isStrictSqlMode(proc)) {
+		return moerr.NewTruncatedValueForField(ctx, typeName, "", "value", int(rowNumber))
+	}
+	appendInvalidAssignmentConversionWarning(proc, strings.ToUpper(typeName), "")
+	return nil
+}
+
 func diagnoseFloatText(proc *process.Process, ctx context.Context, mode castMode, value string) error {
 	if !FloatTextTruncated(value) {
 		return nil
@@ -9012,6 +9047,10 @@ func strToFloatWithProc[T constraints.Float](
 	var result T
 	var tErr error
 	var r2 float64
+	typeName := "double"
+	if bitSize == 32 {
+		typeName = "float"
+	}
 	for i = 0; i < l; i++ {
 		v, null := from.GetStrValue(i)
 		if null {
@@ -9028,7 +9067,11 @@ func strToFloatWithProc[T constraints.Float](
 				return tErr
 			}
 			if !isBinary && mode == SQLCompatibilityMySQL {
-				if err := diagnoseFloatText(proc, ctx, cast, convertByteSliceToString(v)); err != nil {
+				if len(v) == 0 && cast.isAssignment() {
+					if err := diagnoseEmptyFloatAssignment(proc, ctx, cast, typeName, i); err != nil {
+						return err
+					}
+				} else if err := diagnoseFloatText(proc, ctx, cast, convertByteSliceToString(v)); err != nil {
 					return err
 				}
 			}
@@ -11057,6 +11100,28 @@ func overflowForNumericToNumeric[T1, T2 constraints.Integer | constraints.Float]
 			}
 		}
 
+	case []types.MoYear:
+		switch ri.(type) {
+		case *int8:
+			for i, x := range slice {
+				if !nsp.Contains(uint64(i)) && (x < math.MinInt8 || x > math.MaxInt8) {
+					return moerr.NewOutOfRangef(ctx, "int8", "value '%v'", x)
+				}
+			}
+		case *uint8:
+			for i, x := range slice {
+				if !nsp.Contains(uint64(i)) && (x < 0 || x > math.MaxUint8) {
+					return moerr.NewOutOfRangef(ctx, "uint8", "value '%v'", x)
+				}
+			}
+		case *uint16, *uint32, *uint64:
+			for i, x := range slice {
+				if !nsp.Contains(uint64(i)) && x < 0 {
+					return moerr.NewOutOfRangef(ctx, "uint", "value '%v'", x)
+				}
+			}
+		}
+
 	case []int32:
 		switch ri.(type) {
 		case *int8:
@@ -11723,6 +11788,18 @@ func yearToOthers(proc *process.Process,
 func yearToNumeric[T constraints.Integer | constraints.Float](ctx context.Context,
 	source vector.FunctionParameterWrapper[types.MoYear],
 	rs *vector.FunctionResult[T], length int) error {
+	// Only the physical 8-bit integer destinations need a narrowing check.
+	// Width/Scale metadata and all other conversions retain their prior behavior.
+	switch rs.GetType().Oid {
+	case types.T_int8:
+		if err := overflowForNumericToNumeric[types.MoYear, int8](ctx, source.UnSafeGetAllValue(), source.GetSourceVector().GetNulls()); err != nil {
+			return err
+		}
+	case types.T_uint8:
+		if err := overflowForNumericToNumeric[types.MoYear, uint8](ctx, source.UnSafeGetAllValue(), source.GetSourceVector().GetNulls()); err != nil {
+			return err
+		}
+	}
 	for i := 0; i < length; i++ {
 		v, isnull := source.GetValue(uint64(i))
 		if isnull {

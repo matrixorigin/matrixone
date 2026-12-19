@@ -19,6 +19,7 @@ import (
 	"maps"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -93,7 +94,7 @@ func (c *Compile) arbitrateSequenceRetryAdmission(retryState *process.SequenceRe
 	if err := c.proc.GetQueryContextError(); err != nil {
 		return false, err
 	}
-	if retryState.Published() {
+	if retryState.ReplayBlocked() {
 		return false, nil
 	}
 	if id, terminal := retryState.TerminalIdentity(); terminal {
@@ -154,6 +155,7 @@ func (c *Compile) arbitrateSequenceRetryAdmission(retryState *process.SequenceRe
 	// records the entry young and the next expiry decision retries its
 	// initialization first inside the single probe round.
 	for _, item := range items {
+		retryState.CarryLockDeadline(item.Identity, item.Pending.LockDeadline)
 		if retryState.HasWatch(item.Identity) {
 			continue
 		}
@@ -166,31 +168,68 @@ func (c *Compile) arbitrateSequenceRetryAdmission(retryState *process.SequenceRe
 	return true, nil
 }
 
-// internalSequenceState is a synchronous CTAS handoff. The child owns its
-// cloned attempt state; only a successful child supplies an output snapshot.
-// The outer statement remains responsible for frontend publication and rollback.
-//
-// obligations carries the session-owned SequenceObligationSet itself (not a
-// clone). The child's process comes from NewTopProcess with a fresh
-// SessionInfo, so without this carry an allocation from a transaction-local
-// sequence inside CTAS population would see a nil store: Raise cannot record
-// the issued values, and the pre-commit stamp would never repair them
-// (#30896; v12-review F5). The set is mutex-guarded and deliberately outside
-// the statement snapshot/restore machinery (see SessionInfo.SeqObligations),
-// so nothing here clones, restores, or clears it.
+// A population must pass its signal and pendings to the outer statement.
+// Only the final owner can turn a rejected signal back into a SQL error.
+func (c *Compile) declinedSequenceRetryError(err error) error {
+	if !moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) {
+		return err
+	}
+	state := c.proc.GetSequenceRetryState()
+	if state == nil || state.DelegatesRetry() {
+		return err
+	}
+	for _, item := range state.ConsumePendings() {
+		if item.Pending.Signal == err && item.Pending.Original != nil {
+			if cause := c.proc.GetQueryContextError(); cause != nil {
+				return cause
+			}
+			return item.Pending.Original
+		}
+	}
+	return err
+}
+
+// CTAS and ALTER COPY run their generated INSERT in a fresh process on the
+// parent's transaction. Both must share the session's obligation store:
+// NEXTVAL raises the issued floor and SETVAL stages its removal. Neither
+// operation belongs to the session-value snapshot (#30896).
 type internalSequenceState struct {
-	input       sequenceStatementState
+	// CTAS and ALTER COPY both delegate retries to the outer statement.
+	// Only CTAS passes session values into and out of the population.
+	parentRetry *process.SequenceRetryState
+	input       *sequenceStatementState
 	output      *sequenceStatementState
 	obligations *process.SequenceObligationSet
+	localSetval bool // Only this population, never the parent's shared retry episode.
+}
+
+// The population cannot retry independently. Preserve irreversible assignments
+// on every exit and delegate failed allocations to the outer retry loop.
+func (state *internalSequenceState) finishRetry(child *process.SequenceRetryState, err error) {
+	state.localSetval = child.LocalSetval()
+	if child.SetvalCommitted() {
+		state.parentRetry.MarkSetvalCommitted()
+	}
+	if err != nil {
+		for _, item := range child.ConsumePendings() {
+			state.parentRetry.SetPending(item.Identity, item.Pending)
+		}
+	}
 }
 
 type internalSequenceStateKey struct{}
 
-func attachInternalSequenceState(ctx context.Context, proc *process.Process) (context.Context, *internalSequenceState) {
-	state := &internalSequenceState{
-		input:       captureSequenceStatementState(proc),
+func newPopulationSequenceState(proc *process.Process) *internalSequenceState {
+	return &internalSequenceState{
+		parentRetry: proc.GetSequenceRetryState(),
 		obligations: proc.GetSequenceObligationSet(),
 	}
+}
+
+func attachInternalSequenceState(ctx context.Context, proc *process.Process) (context.Context, *internalSequenceState) {
+	state := newPopulationSequenceState(proc)
+	input := captureSequenceStatementState(proc)
+	state.input = &input
 	return context.WithValue(ctx, internalSequenceStateKey{}, state), state
 }
 
@@ -207,23 +246,20 @@ func consumeInternalSequenceState(ctx context.Context) (context.Context, *intern
 func initInternalSequenceState(proc *process.Process, database string, state *internalSequenceState) {
 	proc.GetSessionInfo().Database = database
 	proc.InitSeq()
-	if state != nil {
-		state.input.apply(proc)
-		// A CTAS child allocating from a transaction-local sequence shares the
-		// session's obligation store, so Raise records the issued values and
-		// the outer transaction's pre-commit stamp can repair them (#30896;
-		// v12-review F5). A nil handoff (nested metadata SQL) keeps the fresh
-		// process's nil store: its allocations still fail loudly there.
-		if state.obligations != nil {
-			proc.GetSessionInfo().SeqObligations = state.obligations
-		}
-		// A caller without prior sequence state still needs writable containers.
-		info := proc.GetSessionInfo()
-		if info.SeqCurValues == nil {
-			info.SeqCurValues = make(map[uint64]string)
-		}
-		if info.SeqAddValues == nil {
-			info.SeqAddValues = make(map[uint64]string)
-		}
+	if state == nil {
+		return // Nested metadata SQL has no population handoff.
+	}
+	info := proc.GetSessionInfo()
+	info.SeqObligations = state.obligations
+	if state.input == nil {
+		return
+	}
+	state.input.apply(proc)
+	// A caller without prior sequence state still needs writable containers.
+	if info.SeqCurValues == nil {
+		info.SeqCurValues = make(map[uint64]string)
+	}
+	if info.SeqAddValues == nil {
+		info.SeqAddValues = make(map[uint64]string)
 	}
 }

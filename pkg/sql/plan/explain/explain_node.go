@@ -230,8 +230,6 @@ func (ndesc *NodeDescribeImpl) GetNodeBasicInfo(ctx context.Context, options *Ex
 		pname = "Sample"
 	case plan.Node_SORT:
 		pname = "Sort"
-	case plan.Node_ADAPTIVE_TOP:
-		pname = "Adaptive Top"
 	case plan.Node_VECTOR_QUERY_TOP:
 		pname = "Scalar Vector Query"
 	case plan.Node_VECTOR_QUERY_SOURCE:
@@ -331,7 +329,7 @@ func (ndesc *NodeDescribeImpl) GetNodeBasicInfo(ctx context.Context, options *Ex
 		case plan.Node_FUNCTION_SCAN:
 			buf.WriteString(" on ")
 			if ndesc.Node.TableDef != nil && ndesc.Node.TableDef.TblFunc != nil {
-				buf.WriteString(ndesc.Node.TableDef.TblFunc.Name)
+				buf.WriteString(ndesc.Node.TableDef.TblFunc.DisplayName())
 			}
 		case plan.Node_INDEX_SEARCH_SCAN:
 			buf.WriteString(" on ")

@@ -30,6 +30,7 @@ import (
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
@@ -155,7 +156,7 @@ func (builder *QueryBuilder) bindInsert(stmt *tree.Insert, bindCtx *BindContext)
 
 	irregularIndexes := getIrregularIndexes(tableDef)
 
-	lastNodeID, colName2Idx, skipUniqueIdx, autoIncrementGeneratedColumn, err := builder.initInsertReplaceStmt(bindCtx, rowsForBinding, stmt.Columns, dmlCtx.objRefs[0], dmlCtx.tableDefs[0], false, false)
+	lastNodeID, colName2Idx, skipUniqueIdx, autoIncrementGeneratedColumn, err := builder.initInsertReplaceStmt(bindCtx, rowsForBinding, stmt.Columns, dmlCtx.objRefs[0], dmlCtx.tableDefs[0], false, false, false)
 	if err != nil {
 		return 0, err
 	}
@@ -478,6 +479,10 @@ func buildIrregularIndexValueChangeFiltersWithResolver(
 			continue
 		}
 
+		// Unchanged index values can still belong to a different partition.
+		for _, pos := range PartitionRoutingColumns(tableDef) {
+			columnSet[tableDef.Cols[pos].Name] = struct{}{}
+		}
 		columns := make([]string, 0, len(columnSet))
 		for _, column := range tableDef.Cols {
 			if _, ok := columnSet[column.Name]; ok {
@@ -1135,13 +1140,56 @@ func (builder *QueryBuilder) irregularMaintenanceSourceStep(indexdef *plan.Index
 func (builder *QueryBuilder) buildIrregularIndexDeleteMaintenance(bindCtx *BindContext) error {
 	tableDef := builder.irregularMaintTableDef
 
+	if !features.IsPartitioned(tableDef.FeatureFlag) {
+		return builder.buildIrregularIndexDeletes(bindCtx, tableDef.Indexes)
+	}
+	// The old PK identifies the posting but does not identify its partition.
+	// Scan and delete from the same physical relation so each matching row ID
+	// is consumed by its owning table, including after a partition-key move.
+	ctx := builder.GetContext()
+	proc := builder.compCtx.GetProcess()
+	storage := proc.GetPartitionService().GetStorage()
+	meta, found, err := storage.GetMetadata(ctx, tableDef.TblId, proc.GetTxnOperator())
+	if err != nil {
+		return err
+	}
+	if !found || len(meta.Partitions) == 0 {
+		return moerr.NewInternalErrorf(ctx, "missing partition metadata for %s", tableDef.Name)
+	}
+	for _, part := range meta.Partitions {
+		child, err := storage.GetTableDef(ctx, part.PartitionID, proc.GetTxnOperator())
+		if err != nil {
+			return err
+		}
+		var indexes []*IndexDef
+		for _, idx := range tableDef.Indexes {
+			if !idx.TableExist {
+				continue
+			}
+			slot := slices.IndexFunc(child.GetIndexes(), func(c *IndexDef) bool {
+				return partitionservice.SameIndexLayout(idx, c)
+			})
+			if slot < 0 {
+				return moerr.NewInternalErrorf(ctx, "partition %s has no matching component for index %s", part.Name, idx.IndexName)
+			}
+			indexes = append(indexes, child.Indexes[slot])
+		}
+		if err := builder.buildIrregularIndexDeletes(bindCtx, indexes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (builder *QueryBuilder) buildIrregularIndexDeletes(bindCtx *BindContext, indexes []*IndexDef) error {
+
 	ivfIndexes := make(map[string]*MultiTableIndex)
 	ivfSourceSteps := make(map[string]int32)
 	// As in the insert path, a multi-column fulltext index is several IndexDefs
 	// over one index table; its stale entries must be dropped once, not once per
 	// indexed column.
 	seenFullTextTbls := make(map[string]bool)
-	for _, indexdef := range tableDef.Indexes {
+	for _, indexdef := range indexes {
 		if !indexdef.TableExist {
 			continue
 		}
@@ -1640,6 +1688,18 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 	skipUniqueIdx []bool,
 	incomingProjectList []*plan.Expr, freshFKs []*plan.ForeignKeyDef,
 ) (int32, int32, int32, error) {
+	// Use the input shape, never a row-count estimate. A batch or an
+	// INSERT SELECT must keep its usual build-side and filter costing.
+	source := builder.qry.Nodes[lastNodeID]
+	for source.NodeType == plan.Node_PROJECT && len(source.Children) == 1 {
+		source = builder.qry.Nodes[source.Children[0]]
+	}
+	singleRow := builder.insertHasOnDuplicateUpdate && source.NodeType == plan.Node_VALUE_SCAN &&
+		source.GetRowsetData().GetRowCount() == 1
+	if singleRow && builder.singleRowOnDupProbes == nil {
+		builder.singleRowOnDupProbes = make(map[int32]bool)
+	}
+
 	objRef := dmlCtx.objRefs[0]
 	pkName := tableDef.Pkey.PkeyColName
 	pkColIdx := tableDef.Name2ColIndex[pkName]
@@ -1714,6 +1774,9 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 			JoinType: plan.Node_LEFT,
 			OnList:   []*plan.Expr{probeCond},
 		}, bindCtx)
+		if singleRow {
+			builder.singleRowOnDupProbes[lastNodeID] = true
+		}
 		keyExprs = append(keyExprs, inputPK)
 		targetExprs = append(targetExprs, &plan.Expr{
 			Typ: pkTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: probeTag, ColPos: pkColIdx}},
@@ -1805,6 +1868,9 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 			JoinType: plan.Node_LEFT,
 			OnList:   []*plan.Expr{joinCond},
 		}, bindCtx)
+		if singleRow {
+			builder.singleRowOnDupProbes[lastNodeID] = true
+		}
 		keyExprs = append(keyExprs, DeepCopyExpr(incomingValExpr))
 		targetExprs = append(targetExprs, &plan.Expr{
 			Typ:  priColTyp,
@@ -2291,6 +2357,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 				return 0, nil, err
 			}
 			childExprs := make([]*plan.Expr, len(fk.Cols))
+			mixedEndpointLock := false
 			for i, childColID := range fk.Cols {
 				pos := childColPos(id2name[childColID])
 				declaredChildType := tableDef.Cols[tableDef.Name2ColIndex[id2name[childColID]]].Typ
@@ -2317,8 +2384,10 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 					// casting or locking a key that cannot reference a parent.
 					continue lockFK
 				}
-				childExprs[i], err = makePlan2AssignmentCastExprForColumn(
+				var useTableLock bool
+				childExprs[i], useTableLock, err = makeForeignKeyLockExpr(
 					builder.GetContext(), childExpr, parentCol.Typ, parentCol.Name)
+				mixedEndpointLock = mixedEndpointLock || useTableLock
 				if err != nil {
 					return 0, nil, err
 				}
@@ -2335,7 +2404,12 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 					pkeyNames = []string{parentTableDef.Pkey.PkeyColName}
 				}
 			}
-			if partsEqual(pkeyNames, referencedNames) {
+			if mixedEndpointLock {
+				lockTableDef = parentTableDef
+				lockObjRef = parentObjRef
+				lockExpr = childExprs[0]
+				lockTable = true
+			} else if partsEqual(pkeyNames, referencedNames) {
 				lockTableDef = parentTableDef
 				lockObjRef = parentObjRef
 				if len(childExprs) == 1 {
@@ -2506,7 +2580,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 			}
 			if canMatch {
 				parentExpr := &plan.Expr{Typ: parentTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: parentTag, ColPos: int32(parentPos)}}}
-				cond, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{childExpr, parentExpr})
+				cond, err := bindForeignKeyEndpointEquality(builder.GetContext(), childExpr, parentExpr)
 				if err != nil {
 					return 0, nil, err
 				}
@@ -5676,7 +5750,7 @@ func (builder *QueryBuilder) stripGeneratedDefaultCols(astCols tree.IdentifierLi
 	return newCols, &newRowsAST, nil
 }
 
-func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows *tree.Select, astCols tree.IdentifierList, objRef *plan.ObjectRef, tableDef *plan.TableDef, isReplace bool, colRefAsDefault bool) (int32, map[string]int32, []bool, int32, error) {
+func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows *tree.Select, astCols tree.IdentifierList, objRef *plan.ObjectRef, tableDef *plan.TableDef, isReplace, colRefAsDefault, cyclicReplace bool) (int32, map[string]int32, []bool, int32, error) {
 	var (
 		lastNodeID int32
 		err        error
@@ -5819,7 +5893,7 @@ func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows
 	}
 
 	_, typedValues := rowsForInsert.Select.(*tree.ValuesClause)
-	return builder.appendInsertReplaceSourceCasts(bindCtx, lastNodeID, insertColumns, objRef, tableDef, isReplace, typedValues)
+	return builder.appendInsertReplaceSourceCasts(bindCtx, lastNodeID, insertColumns, objRef, tableDef, isReplace, typedValues, cyclicReplace)
 }
 
 // insertDecimalRadixAssignment uses the visible SELECT field rather than
@@ -5888,7 +5962,7 @@ func (builder *QueryBuilder) castInsertSourceColumn(projExpr, sourceExpr *plan.E
 // pre-insert nodes (defaults, auto-increment, composite keys, ...) plus the
 // per-table dedup/write nodes. It is shared by single-table INSERT/REPLACE and
 // by every target of a multi-table INSERT.
-func (builder *QueryBuilder) appendInsertReplaceSourceCasts(bindCtx *BindContext, lastNodeID int32, insertColumns []string, objRef *plan.ObjectRef, tableDef *plan.TableDef, isReplace, typedValues bool) (int32, map[string]int32, []bool, int32, error) {
+func (builder *QueryBuilder) appendInsertReplaceSourceCasts(bindCtx *BindContext, lastNodeID int32, insertColumns []string, objRef *plan.ObjectRef, tableDef *plan.TableDef, isReplace, typedValues, cyclicReplace bool) (int32, map[string]int32, []bool, int32, error) {
 	var err error
 	lastNode := builder.qry.Nodes[lastNodeID]
 	if len(insertColumns) != len(lastNode.ProjectList) {
@@ -5925,6 +5999,13 @@ func (builder *QueryBuilder) appendInsertReplaceSourceCasts(bindCtx *BindContext
 			return 0, nil, nil, -1, err
 		}
 		insertColToExpr[column] = projExpr
+	}
+
+	if cyclicReplace {
+		lastNodeID, err = builder.guardCyclicReplaceSource(bindCtx, lastNodeID)
+		if err != nil {
+			return 0, nil, nil, -1, err
+		}
 	}
 
 	if isReplace {

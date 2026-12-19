@@ -23,6 +23,7 @@ import (
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"go.uber.org/zap"
 )
 
@@ -122,6 +123,12 @@ func (o *siriusReadOwner) finish(ctx context.Context, succeeded bool) error {
 func (c *Compile) tryCompileSiriusRead(ctx context.Context, queryPlan *planpb.Plan) (bool, error) {
 	if c == nil || c.proc == nil || !siriusOffloadRequested(ctx) || c.isPrepare || c.isInternal || !siriusStatementEligible(c.stmt) {
 		return false, nil
+	}
+	// PAD_CHAR_TO_FULL_LENGTH pads CHAR values as the scan reads them and as
+	// the output sends them. Sirius compares and returns unpadded text, so
+	// such a statement stays on the CPU.
+	if padChar, err := process.ResolvePadCharToFullLength(c.proc); err != nil || padChar {
+		return false, err
 	}
 	runtime, _ := lookupSiriusRuntime(c.proc.GetService())
 	if runtime == nil {

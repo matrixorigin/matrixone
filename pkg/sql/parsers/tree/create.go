@@ -985,6 +985,16 @@ func (node *CreateTable) Format(ctx *FmtCtx) {
 	ctx.WriteByte(' ')
 	node.Table.Format(ctx)
 
+	if node.Param != nil && node.Param.HiveTable != nil {
+		ref := node.Param.HiveTable
+		ctx.WriteString(" from hive catalog ")
+		ctx.WriteIdentifier(Identifier(ref.Catalog))
+		ctx.WriteString(" database ")
+		ctx.WriteIdentifier(Identifier(ref.Database))
+		ctx.WriteString(" table ")
+		ctx.WriteIdentifier(Identifier(ref.Table))
+		return
+	}
 	if node.IsAsLike {
 		ctx.WriteString(" like ")
 		node.LikeTableName.Format(ctx)
@@ -5713,6 +5723,7 @@ type CreatePublication struct {
 	Name        Identifier
 	Database    Identifier
 	Table       TableNames
+	Query       *Select
 	AccountsSet *AccountsSetOption
 	Comment     string
 }
@@ -5729,16 +5740,25 @@ func NewCreatePublication(ife bool, n Identifier, db Identifier, tables TableNam
 }
 
 func (node *CreatePublication) Format(ctx *FmtCtx) {
-	ctx.WriteString("create publication ")
+	ctx.WriteString("create publication")
 	if node.IfNotExists {
 		ctx.WriteString(" if not exists")
 	}
-	node.Name.Format(ctx)
+	ctx.WriteByte(' ')
+	ctx.WriteIdentifier(node.Name)
 	if node.Database != "" {
 		ctx.WriteString(" database ")
-		node.Database.Format(ctx)
+		if node.Database == "*" {
+			ctx.WriteByte('*')
+		} else {
+			ctx.WriteIdentifier(node.Database)
+		}
 
-		if len(node.Table) > 0 {
+		if node.Query != nil {
+			ctx.WriteString(" query (")
+			node.Query.Format(ctx)
+			ctx.WriteByte(')')
+		} else if len(node.Table) > 0 {
 			ctx.WriteString(" table ")
 			node.Table.Format(ctx)
 		}
@@ -5747,11 +5767,13 @@ func (node *CreatePublication) Format(ctx *FmtCtx) {
 		ctx.WriteString(" account ")
 		if node.AccountsSet.All {
 			ctx.WriteString("all")
+		} else if node.Query != nil && len(node.AccountsSet.SetAccounts) == 0 {
+			ctx.WriteString("()")
 		} else if len(node.AccountsSet.SetAccounts) > 0 {
 			prefix := ""
 			for _, a := range node.AccountsSet.SetAccounts {
 				ctx.WriteString(prefix)
-				a.Format(ctx)
+				ctx.WriteIdentifier(a)
 				prefix = ", "
 			}
 		}

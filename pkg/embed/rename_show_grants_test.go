@@ -33,7 +33,6 @@ import (
 // TestRenameUserShowGrants uses the frontend SQL path and retains the original
 // authenticated connection across a rename and reuse of its former name.
 func TestRenameUserShowGrants(t *testing.T) {
-	defer func() { require.NoError(t, CloseSingleCNBaseClusterTests()) }()
 	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
@@ -49,9 +48,15 @@ func TestRenameUserShowGrants(t *testing.T) {
 		defer func() {
 			cleanup, done := context.WithTimeout(context.Background(), time.Minute)
 			defer done()
-			_, _ = admin.ExecContext(cleanup, "drop user if exists sg30467_a, sg30467_b, sg30467_moved")
-			_, _ = admin.ExecContext(cleanup, "drop role if exists sg30467_read, sg30467_write")
-			_, _ = admin.ExecContext(cleanup, "drop database if exists sg30467_db")
+			for _, stmt := range []string{
+				"drop user if exists sg30467_a, sg30467_b, sg30467_moved",
+				"drop role if exists sg30467_read, sg30467_write",
+				"drop database if exists sg30467_db",
+			} {
+				if _, err := adminDB.ExecContext(cleanup, stmt); err != nil {
+					t.Errorf("cleanup %s: %v", stmt, err)
+				}
+			}
 		}()
 		exec := func(query string) {
 			t.Helper()
@@ -156,7 +161,6 @@ func TestRenameUserShowGrants(t *testing.T) {
 }
 
 func TestInternalExecutorImplicitShowGrants(t *testing.T) {
-	defer func() { require.NoError(t, CloseSingleCNBaseClusterTests()) }()
 	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)

@@ -32,8 +32,8 @@ select id, category, tag from t where match(body) against('needle') and category
 explain select id, category, tag from t where match(body) against('needle') and category = 1;
 
 -- Competing scores (id 11 > 12 > 13) under LIMIT 1: an in-transaction DELETE or INCLUDE
--- UPDATE leaves the top candidate stale in the index. The base-table join drops it, and the
--- bounded search over-fetches so the next qualifying row still fills the page.
+-- UPDATE leaves the top candidate stale in the index. The base-table join drops it; the
+-- search asks for LIMIT candidates and does not widen, so the page is short (2026-12-11).
 create table rk (id bigint primary key, body text, category int, tag varchar(10));
 insert into rk values (11, 'needle needle needle', 1, 'a'), (12, 'needle needle filler', 1, 'b'), (13, 'needle filler filler', 1, 'c'),
 (14, 'other filler filler', 1, 'd'), (15, 'other other filler', 1, 'e');
@@ -65,14 +65,15 @@ insert into rk2 select result, 'other filler filler', 'other' from generate_seri
 create fulltext2 index rk2x on rk2(body) with parser gojieba;
 
 -- Rows deleted from the source but still in the index are dropped by the join; with more of
--- them than the over-fetch the bounded page is short, also with a secondary ORDER BY key.
+-- them than the over-fetch, the score-only page is short. A secondary key disables
+-- the early cutoff, so the join can reach the surviving row (120).
 begin;
 delete from rk2 where id between 101 and 115;
 -- @regex("Candidate Limit: 1",true)
 explain select id, tag from rk2 where match(body) against('needle') order by match(body) against('needle') desc limit 1;
 select id, tag from rk2 where match(body) against('needle') order by match(body) against('needle') desc limit 1;
 select id, tag from rk2 where match(body) against('needle') limit 1;
--- @regex("Candidate Limit: 1",true)
+-- @regex("Candidate Limit",false)
 explain select id, tag from rk2 where match(body) against('needle') order by match(body) against('needle') desc, id limit 1;
 select id, tag from rk2 where match(body) against('needle') order by match(body) against('needle') desc, id limit 1;
 -- Selecting only the primary key still joins the source table.

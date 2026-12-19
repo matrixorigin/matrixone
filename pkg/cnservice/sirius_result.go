@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile/siriusbridge"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/substrait"
 )
 
 func decodeEmbeddedSiriusResult(result siriusbridge.Result, request compile.SiriusPrepareRequest, mp *mpool.MPool) (bat *batch.Batch, err error) {
@@ -34,7 +35,7 @@ func decodeEmbeddedSiriusResult(result siriusbridge.Result, request compile.Siri
 	// Validate every external view before installing any borrowed Vector.
 	var bytes uint64
 	for i, v := range result.Vectors {
-		t := request.OutputTypes[i]
+		t := substrait.SiriusType(request.OutputTypes[i])
 		typ := types.New(types.T(t.Id), t.Width, t.Scale)
 		if err := validateEmbeddedSiriusVector(v, typ, result.Rows, !t.NotNullable); err != nil {
 			return nil, err
@@ -61,12 +62,15 @@ func decodeEmbeddedSiriusResult(result siriusbridge.Result, request compile.Siri
 	for i, v := range result.Vectors {
 		t := request.OutputTypes[i]
 		typ := types.New(types.T(t.Id), t.Width, t.Scale)
+		// Sirius returns a RuneX column as its text; see the end of the loop.
+		wire := substrait.SiriusType(t)
+		wireType := types.New(types.T(wire.Id), wire.Width, wire.Scale)
 		// A read-only reference to the native result window.
 		var area []byte
 		if len(v.Area) > 0 {
 			area = v.Area
 		}
-		vec := vector.NewVecWithData(typ, int(result.Rows), v.Data, area, nil)
+		vec := vector.NewVecWithData(wireType, int(result.Rows), v.Data, area, nil)
 		bat.Vecs[i] = vec
 		if len(v.Nulls) != 0 {
 			// The null bitmap is built here from mp and owned by the vector,
@@ -82,8 +86,45 @@ func decodeEmbeddedSiriusResult(result siriusbridge.Result, request compile.Siri
 				}
 			}
 		}
+		if typ.Oid.IsRune() {
+			var runes *vector.Vector
+			if runes, err = embeddedSiriusRunes(typ, vec, mp); err != nil {
+				return bat, err
+			}
+			vec.Free(mp)
+			bat.Vecs[i] = runes
+		}
 	}
 	return bat, nil
+}
+
+// embeddedSiriusRunes packs text, the result column Sirius returns for a
+// RuneX column, into a vector of the RuneX type typ allocated from mp.
+func embeddedSiriusRunes(typ types.Type, text *vector.Vector, mp *mpool.MPool) (*vector.Vector, error) {
+	parse, err := types.ParseAnyFunc(typ, types.TextParseOptions{})
+	if err != nil {
+		return nil, err
+	}
+	runes := vector.NewVec(typ, mp)
+	if err = runes.PreExtend(text.Length(), mp); err != nil {
+		runes.Free(mp)
+		return nil, err
+	}
+	for row := 0; row < text.Length(); row++ {
+		var value any
+		null := text.IsNull(uint64(row))
+		if !null {
+			if value, err = parse(string(text.GetBytesAt(row))); err != nil {
+				runes.Free(mp)
+				return nil, err
+			}
+		}
+		if err = vector.AppendAny(runes, value, null, mp); err != nil {
+			runes.Free(mp)
+			return nil, err
+		}
+	}
+	return runes, nil
 }
 
 func validateEmbeddedSiriusVector(v siriusbridge.Vector, typ types.Type, rows uint32, nullable bool) error {

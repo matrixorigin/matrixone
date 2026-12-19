@@ -93,3 +93,41 @@ set time_zone = 'SYSTEM';
 -- error: non-JSON argument should fail
 -- select json_type(1);
 -- select json_type(cast('2021-02-01' as date));
+
+-- #33202: only actual uint64 JSON values use the unsigned SQL label.
+select json_type('9223372036854775807') as max_signed,
+       json_type('9223372036854775808') as min_wide_uint,
+       json_type('18446744073709551615') as max_uint,
+       json_type('18446744073709551616') as beyond_uint,
+       json_type('1.0') as fraction;
+select json_extract('18446744073709551615', '$') as text_readback,
+       json_type(json_extract('18446744073709551615', '$')) as extracted_type;
+select json_type(cast(cast('9223372036854775807' as signed) as json)) as typed_signed,
+       json_type(cast(cast('9223372036854775808' as unsigned) as json)) as typed_min_wide_uint,
+       json_type(cast(cast('18446744073709551615' as unsigned) as json)) as typed_max_uint;
+
+set @json_type_33202 = '18446744073709551615';
+prepare json_type_33202_stmt from 'select json_type(?) as prepared_text, json_type(cast(? as json)) as prepared_binary, json_extract(?, ''$'') as prepared_readback';
+execute json_type_33202_stmt using @json_type_33202, @json_type_33202, @json_type_33202;
+deallocate prepare json_type_33202_stmt;
+set @json_type_33202 = null;
+
+-- Exercise stored JSON, a stored generated consumer, and the original CHECK path.
+drop table if exists jtt_33202;
+create table jtt_33202 (
+    id int primary key,
+    j json,
+    kind varchar(16) generated always as (json_type(j)) stored,
+    check (json_type(j) = 'UNSIGNED INTEGER')
+);
+insert into jtt_33202 (id, j) values (1, '18446744073709551615');
+select data_type, character_maximum_length from information_schema.columns
+where table_schema = database() and table_name = 'jtt_33202' and column_name = 'kind';
+select id, json_extract(j, '$') as stored_readback, json_type(j) as stored_type, kind
+from jtt_33202;
+drop table jtt_33202;
+select count(*) as residue from information_schema.tables
+where table_schema = database() and table_name = 'jtt_33202';
+
+-- Malformed text keeps the existing error path.
+select json_type('not-json');

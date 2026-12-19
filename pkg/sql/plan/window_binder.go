@@ -46,6 +46,8 @@ type windowFuncExprBinder interface {
 	mysqlSpecialOrderKey(*plan.Expr, *plan.Type) (*plan.Expr, error)
 	GetContext() context.Context
 	GetProcess() *process.Process
+	isUdaCall(string) (bool, error)
+	bindUdaCall(string, *tree.FuncExpr, int32) (*plan.Expr, error)
 }
 
 const maxWindowsPerQueryBlock = 127
@@ -185,6 +187,8 @@ func findNestedWindowFuncName(expr tree.Expr) (string, bool) {
 	switch e := expr.(type) {
 	case nil:
 		return "", false
+	case *tree.ValueOf:
+		return findNestedWindowFuncName(e.Call)
 	case *tree.FuncExpr:
 		if e.WindowSpec != nil {
 			return windowFuncAstName(e), true
@@ -1442,7 +1446,16 @@ func bindWindowFuncExpr(b windowFuncExprBinder, ctx *BindContext, funcName strin
 	}
 
 	// window function
-	windowFunc, err := b.bindPreparedNumericFuncExpr(funcName, windowArgs, depth)
+	isUda, err := b.isUdaCall(funcName)
+	if err != nil {
+		return nil, err
+	}
+	var windowFunc *plan.Expr
+	if isUda {
+		windowFunc, err = b.bindUdaCall(funcName, astExpr, depth)
+	} else {
+		windowFunc, err = b.bindPreparedNumericFuncExpr(funcName, windowArgs, depth)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1494,6 +1507,11 @@ func bindWindowFuncExpr(b windowFuncExprBinder, ctx *BindContext, funcName strin
 	// typed decay shape and the event-time ORDER BY rules (§7).
 	if function.GetFunctionIsWinEwmFunByName(strings.ToLower(funcName)) {
 		if err := validateEwmWindowCallSignatures(b.GetContext(), funcName, windowFunc, w); err != nil {
+			return nil, err
+		}
+	}
+	if !isUda {
+		if err := SplitAggregateConfig(b.GetContext(), windowFunc.GetF()); err != nil {
 			return nil, err
 		}
 	}
@@ -1690,6 +1708,8 @@ func hasWindowFrameParam(expr tree.Expr) bool {
 	case *tree.Subquery:
 		// A frame bound cannot be folded through a subquery safely.
 		return true
+	case *tree.ValueOf:
+		return hasWindowFrameParam(expr.Call)
 	case *tree.FuncExpr:
 		return hasWindowFrameParamInExprs(expr.Exprs) || hasWindowFrameParamInOrderBy(expr.OrderBy)
 	case *tree.ExprList:

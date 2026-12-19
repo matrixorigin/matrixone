@@ -479,7 +479,9 @@ func TestIvfRewriteEstimatesWorkWithoutLocalDOPHint(t *testing.T) {
 		_, _, localScans, eligible := RequiredIVFPlacement(builder.qry)
 		require.True(t, eligible, "the generated regular-index PRE must remain eligible after actual column remapping")
 		if !tc.plain {
-			require.NotEmpty(t, localScans, "INDEX access flags remain local scan restrictions")
+			// The row fetch keeps the base scan with the candidate runtime filter; the
+			// secondary index on category does not cover it, so no INDEX access is planned.
+			require.Empty(t, localScans)
 		} else {
 			require.Empty(t, localScans)
 			var outer, rowFetch *plan.Node

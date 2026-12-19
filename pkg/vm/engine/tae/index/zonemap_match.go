@@ -301,10 +301,20 @@ func PrefixInVector(
 	if !ZoneMapVectorComparable(zm, vec, columnType) {
 		return ZoneMapMatch{}
 	}
-	if vec.IsConstNull() || vec.GetNulls().Any() {
+	if !vec.HasNull() {
+		return ZoneMapMatch{Match: zm.PrefixIn(vec), Known: true}
+	}
+	// In a positive filter only TRUE retains a row. NULL cannot match, and
+	// its physical slot is not a prefix. Do not infer sorted bounds here.
+	if vec.IsConstNull() || columnType != types.T_varchar {
 		return ZoneMapMatch{}
 	}
-	return ZoneMapMatch{Match: zm.PrefixIn(vec), Known: true}
+	for i := 0; i < vec.Length(); i++ {
+		if !vec.IsNull(uint64(i)) && zm.PrefixEq(vec.GetBytesAt(i)) {
+			return ZoneMapMatch{Match: true, Known: true}
+		}
+	}
+	return ZoneMapMatch{Known: true}
 }
 
 func AnyPrefixLTByValue(zm ZM, value []byte, columnType types.T) ZoneMapMatch {

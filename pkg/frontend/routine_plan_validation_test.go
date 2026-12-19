@@ -32,11 +32,10 @@ import (
 
 type routinePlanValidationExec struct {
 	BackgroundExec
-	resultSets          []interface{}
-	catalogResultSets   []interface{}
-	namespaceResultSets []interface{}
-	failOn              string
-	statements          []string
+	resultSets        []interface{}
+	catalogResultSets []interface{}
+	failOn            string
+	statements        []string
 }
 
 func (e *routinePlanValidationExec) Close() {}
@@ -48,8 +47,6 @@ func (e *routinePlanValidationExec) Exec(_ context.Context, statement string) er
 	}
 	if strings.Contains(statement, "select f.function_id") {
 		e.resultSets = e.catalogResultSets
-	} else if strings.Contains(statement, "select selected.function_id") {
-		e.resultSets = e.namespaceResultSets
 	}
 	return nil
 }
@@ -86,12 +83,12 @@ func routinePlanCatalogResultSet(values []interface{}) *MysqlResultSet {
 	return result
 }
 
-func emptyRoutineNamespaceResultSet() *MysqlResultSet {
-	result := &MysqlResultSet{}
-	for range 16 {
-		result.AddColumn(&MysqlColumn{})
-	}
-	return result
+// routinePlanCatalogRow is a row of routinePlanCatalogSQL: the routine's
+// state columns, then its namespace and namespace values, as member (of
+// namespaceMember's shape) gives them.
+func routinePlanCatalogRow(state []interface{}, member []interface{}) []interface{} {
+	row := append(state, member[0])
+	return append(row, member[4:]...)
 }
 
 func testRoutinePlanDependency() *planpb.RoutinePlanDependency {
@@ -235,6 +232,19 @@ func TestValidateRoutinePlanDependencyShapeRejectsCrossAccountAndUnknownContract
 	}
 }
 
+// An in-process routine, a user-defined aggregate included, has a security
+// mode and no external integrity fields.
+func TestValidateRoutinePlanDependencyShapeInProcess(t *testing.T) {
+	for _, language := range []string{udf.LanguageSQL, udf.LanguageStarlark, udf.LanguageJq, udf.LanguageAggregate} {
+		dependency := testRoutinePlanDependency()
+		dependency.Language, dependency.SecurityMode = language, "DEFINER"
+		dependency.ArtifactDigest, dependency.EnvironmentDigest = "", ""
+		require.NoError(t, validateRoutinePlanDependencyShape(dependency, 9), language)
+		dependency.ArtifactDigest = strings.Repeat("b", 64)
+		require.ErrorContains(t, validateRoutinePlanDependencyShape(dependency, 9), "external integrity", language)
+	}
+}
+
 func TestRoutinePlanDependenciesChangedRequiresCanonicalLanguage(t *testing.T) {
 	dependency := testRoutinePlanDependency()
 	dependency.Language = "PYTHON"
@@ -343,12 +353,12 @@ func TestValidateRoutinePlanDependenciesUsesCatalogTransactionAndFailsClosed(t *
 	require.True(t, changed, "a missing active catalog revision invalidates the prepared plan")
 	require.Len(t, exec.statements, 3)
 	require.Equal(t, "begin;", exec.statements[0])
-	require.Contains(t, exec.statements[1], "where f.function_id in (41)")
+	require.Contains(t, exec.statements[1], "where function_id in (41)")
 	require.Equal(t, "commit;", exec.statements[2])
 
 	// A present but damaged immutable revision is fully decoded and invalidates
 	// the cached plan; namespace state is still read in the same transaction.
-	row := []interface{}{
+	row := routinePlanCatalogRow([]interface{}{
 		uint64(41), uint64(7), uint64(12), uint64(8), uint64(7),
 		"python", "VOLATILE", strings.Repeat("a", 64), strings.Repeat("b", 64),
 		strings.Repeat("c", 64), "[]", "{}", int64(udf.PythonSignatureKeySchemaVersion),
@@ -356,18 +366,17 @@ func TestValidateRoutinePlanDependenciesUsesCatalogTransactionAndFailsClosed(t *
 		int64(udf.PythonDefinitionSchemaVersion), udf.PythonABIContract,
 		udf.PythonAdapterVersion, udf.PythonSDKVersion, udf.NullCallHandler,
 		"INVOKER", "INVOKER",
-	}
+	}, namespaceMember(41, "bigint"))
 	fullExec := &routinePlanValidationExec{
-		catalogResultSets:   []interface{}{routinePlanCatalogResultSet(row)},
-		namespaceResultSets: []interface{}{emptyRoutineNamespaceResultSet()},
+		catalogResultSets: []interface{}{routinePlanCatalogResultSet(row)},
 	}
 	changed, err = validateRoutinePlanDependencies(ctx,
 		&routinePlanValidationSession{exec: fullExec}, plan)
 	require.NoError(t, err)
 	require.True(t, changed)
-	require.Len(t, fullExec.statements, 4)
-	require.Contains(t, fullExec.statements[2], "select selected.function_id")
-	require.Equal(t, "commit;", fullExec.statements[3])
+	require.Len(t, fullExec.statements, 3, "the namespace state is read with the revision")
+	require.Contains(t, fullExec.statements[1], "selected.function_id")
+	require.Equal(t, "commit;", fullExec.statements[2])
 
 	for _, tc := range []struct {
 		name              string
@@ -414,7 +423,7 @@ func TestRoutinePlanCatalogIdentityRejectsTamperedRevisionBody(t *testing.T) {
 	raw := pythonCatalogTestBody(t, types.T_int64)
 	body, err := function.DecodePythonRoutineBody(raw)
 	require.NoError(t, err)
-	input, output, signature, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnType)
+	input, output, signature, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnDescriptors())
 	require.NoError(t, err)
 	fingerprint, err := function.PythonRoutineBodyFingerprint(body)
 	require.NoError(t, err)
@@ -484,4 +493,25 @@ func TestRoutinePlanDependenciesVisitsSharedQueriesOnce(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, dependencies, 1)
 	require.Same(t, dependency, dependencies[0])
+}
+
+// The cache lookup's check of a one-statement input stands for the
+// statement's own check of the same plan, once; a check of several
+// statements, between which another statement may change a routine, never.
+func TestRoutineCheckedPlanIsTakenOnce(t *testing.T) {
+	plain := func() *planpb.Plan { return &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{}}} }
+	ses := &Session{}
+	one := &cachedPlan{plans: []*planpb.Plan{plain()}}
+	require.True(t, cachedRoutinePlanDependenciesCurrent(ses, one))
+	require.False(t, takeRoutineCheckedPlan(ses, plain()), "another plan")
+	require.False(t, takeRoutineCheckedPlan(ses, one.plans[0]), "the record went with the first take")
+
+	require.True(t, cachedRoutinePlanDependenciesCurrent(ses, one))
+	require.True(t, takeRoutineCheckedPlan(ses, one.plans[0]))
+	require.False(t, takeRoutineCheckedPlan(ses, one.plans[0]))
+
+	two := &cachedPlan{plans: []*planpb.Plan{plain(), plain()}}
+	require.True(t, cachedRoutinePlanDependenciesCurrent(ses, two))
+	require.False(t, takeRoutineCheckedPlan(ses, two.plans[0]))
+	require.False(t, takeRoutineCheckedPlan(&routinePlanValidationSession{}, one.plans[0]), "only a client session records one")
 }

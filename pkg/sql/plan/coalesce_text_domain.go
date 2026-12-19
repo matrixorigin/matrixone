@@ -15,45 +15,12 @@
 package plan
 
 import (
-	"context"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
-
-// MySQL types COALESCE(txt, bin) as binary, yet the value it returns keeps the
-// charset of the argument it came from. Character-aware functions applied to
-// it (CHAR_LENGTH, LEFT, REVERSE, ...) therefore see text for rows taken from
-// a text argument. The value-level charset survives only inside one
-// expression: pass-through string functions forward it, while storage, casts
-// and materialized derived tables do not.
-//
-// The executor has no value-level charset. Instead, when a statement contains
-// such a mixed-domain COALESCE, the planner distributes the consumer over the
-// COALESCE arguments:
-//
-//	char_length(coalesce(a, b)) =>
-//	    case when a is not null then char_length(a) else char_length(b) end
-//
-// so each branch is evaluated on its own statically typed argument. Plans
-// without a mixed-domain COALESCE are not visited.
-
-// textDomainConsumers see the text charset of a value.
-var textDomainConsumers = map[string]bool{
-	"char_length": true, "character_length": true,
-	"left": true, "right": true, "substring": true, "substr": true, "mid": true,
-	"reverse": true, "lpad": true, "rpad": true, "insert": true, "ord": true,
-}
-
-// textDomainForwarders return their first argument's value with its charset.
-var textDomainForwarders = map[string]bool{
-	"left": true, "right": true, "substring": true, "substr": true, "mid": true,
-	"reverse": true, "insert": true, "repeat": true, "rpad": true, "quote": true,
-	"upper": true, "ucase": true, "to_upper": true,
-	"lower": true, "lcase": true, "to_lower": true,
-	"trim": true, "ltrim": true, "rtrim": true,
-}
 
 func funcName(expr *Expr) string {
 	if fn := expr.GetF(); fn != nil && fn.Func != nil {
@@ -62,35 +29,12 @@ func funcName(expr *Expr) string {
 	return ""
 }
 
-// implicitStringSource looks through a binder-inserted conversion of a string
-// operand to another string type, such as coalesce's cast(txt AS VARBINARY).
-// A conversion of a binary operand (a materialized derived column) is kept: it
-// is where MySQL drops the value-level charset.
-func implicitStringSource(expr *Expr) *Expr {
-	for {
-		fn := expr.GetF()
-		if !isBinderConversion(expr) {
-			return expr
-		}
-		source := fn.Args[0]
-		if source == nil || !isStaticTextString(source) || !types.T(expr.Typ.Id).IsMySQLString() {
-			return expr
-		}
-		expr = source
-	}
-}
-
 // isBinderConversion reports a cast the binder inserted to align types. A SQL
 // CAST, and the explicit overload that declares a binary value, are not.
 func isBinderConversion(expr *Expr) bool {
 	fn := expr.GetF()
 	return fn != nil && funcName(expr) == "cast" && !fn.SyntaxExplicitCast &&
-		!isCastOverload(expr, 1) && len(fn.Args) == 2 && fn.Args[0] != nil
-}
-
-func isStaticTextString(expr *Expr) bool {
-	return types.T(expr.Typ.Id).IsMySQLString() &&
-		types.StaticStringDomain(makeTypeByPlan2Expr(expr)) == types.StringDomainText
+		isCastOverload(expr, 0) && len(fn.Args) == 2 && fn.Args[0] != nil
 }
 
 func isStaticBinaryString(expr *Expr) bool {
@@ -98,427 +42,331 @@ func isStaticBinaryString(expr *Expr) bool {
 		types.StaticStringDomain(makeTypeByPlan2Expr(expr)) == types.StringDomainBinary
 }
 
-// isMixedDomainCoalesce reports a binary-typed COALESCE that can return a
-// text value.
-func isMixedDomainCoalesce(expr *Expr) bool {
-	if funcName(expr) != "coalesce" || !isStaticBinaryString(expr) {
+// preserveProjectedTextHexWidth withdraws the byte-only slice bound before
+// an outer expression or CTAS derives its type from HEX. A scalar subquery
+// or transparent projection can hide a mixed COALESCE behind a reference
+// until the physical projection layout is known.
+func (b *baseBinder) preserveProjectedTextHexWidth(expr *Expr) {
+	args := expr.GetF().GetArgs()
+	if !b.builder.binarySelectors || len(args) != 1 || args[0].Typ.Id != int32(types.T_blob) {
+		return
+	}
+	slice := args[0]
+	var count *Expr
+	switch funcName(slice) {
+	case "left", "right":
+		count = slice.GetF().Args[1]
+	case "substring", "substr", "mid":
+		if len(slice.GetF().Args) != 3 {
+			return
+		}
+		count = slice.GetF().Args[2]
+	default:
+		return
+	}
+	width, known := binarySubstringLengthBound(count.GetLit())
+	if !known || width == 0 || width > types.MaxVarcharLen {
+		return
+	}
+	source := slice.GetF().Args[0]
+	if !b.projectedMixedCoalesce(source, make(map[projectedCoalesceRef]bool), make(map[projectedCoalesceRef]bool)) {
+		return
+	}
+	// With a BLOB source the slice bound above comes from the requested
+	// length. On text rows that length counts characters, so ask HEX for
+	// the capacity of that many UTF-8 characters, not that many bytes.
+	textSlice := types.NewWithCharset(types.T_varchar, int32(width), 0, types.CharsetUTF8)
+	resolved, ok := function.GetFunctionByNameWithoutError("hex", []types.Type{textSlice})
+	if ok {
+		typ := resolved.GetReturnType()
+		if typ.Oid == types.T_text {
+			// A wide text slice can produce more than a plain TEXT can store.
+			typ.Width = types.MaxLongTextLen
+		}
+		expr.Typ.Id, expr.Typ.Width = int32(typ.Oid), typ.Width
+	}
+}
+
+// A scalar subquery's row-selection boundary is transparent, unlike the
+// same projection reached as a derived-table column.
+type projectedCoalesceRef struct {
+	nodeID, pos int32
+	scalar      bool
+}
+
+// The first selector able to produce text must have a direct text arm.
+// Inspect each operand only once while binding, including nested calls.
+func selectsTextArm(e *Expr) bool {
+	if !isStaticBinaryString(e) || funcName(e) != "coalesce" {
 		return false
 	}
-	for _, arg := range expr.GetF().Args {
-		if arg != nil && carriesTextValue(arg) {
+	for _, arg := range e.GetF().Args {
+		if function.TextRowSource(arg) {
 			return true
 		}
 	}
 	return false
 }
 
-// carriesTextValue reports whether expr's value can have a text charset.
-func carriesTextValue(expr *Expr) bool {
-	if isStaticTextString(implicitStringSource(expr)) {
-		return true
+// selectedTextValue follows only value edges, never predicates, lengths or
+// padding. The caller resolves column references in its own coordinate space.
+func selectedTextValue(expr *Expr, resolve func(*Expr) bool) bool {
+	if expr == nil || !isStaticBinaryString(expr) {
+		return false
 	}
-	return reachMixedDomainCoalesce(expr) != nil
-}
-
-// reachMixedDomainCoalesce follows the forwarded value argument from expr to a
-// mixed-domain COALESCE, or returns nil.
-func reachMixedDomainCoalesce(expr *Expr) *Expr {
-	for expr != nil {
-		if isMixedDomainCoalesce(expr) {
-			return expr
-		}
-		next := forwardedArgument(expr)
-		if next == nil {
-			return nil
-		}
-		expr = next
-	}
-	return nil
-}
-
-// forwardedArgument returns the argument whose value (and charset) expr
-// returns: the first argument of a forwarding function, or the value of
-// NULLIF, which the binder spells case when a = b then null else a end.
-func forwardedArgument(expr *Expr) *Expr {
-	name := funcName(expr)
-	args := expr.GetF().GetArgs()
-	if textDomainForwarders[name] && len(args) > 0 {
-		return args[0]
-	}
-	if name == "case" && len(args) == 3 && isNullLiteralExpr(stripImplicitCasts(args[1])) {
-		if cond := args[0]; funcName(cond) == "=" && len(cond.GetF().Args) == 2 &&
-			sameValueShape(cond.GetF().Args[0], args[2]) {
-			return args[2]
-		}
-	}
-	return nil
-}
-
-// sameValueShape compares two bindings of one SQL expression, ignoring binder
-// conversions and type metadata such as nullability.
-func sameValueShape(left, right *Expr) bool {
-	left, right = stripConversions(left), stripConversions(right)
-	if left == nil || right == nil {
-		return left == right
-	}
-	if l, r := left.GetCol(), right.GetCol(); l != nil || r != nil {
-		return l != nil && r != nil && l.RelPos == r.RelPos && l.ColPos == r.ColPos
-	}
-	if l, r := left.GetLit(), right.GetLit(); l != nil || r != nil {
-		return l != nil && r != nil && l.String() == r.String()
-	}
-	lf, rf := left.GetF(), right.GetF()
-	if lf == nil || rf == nil || funcName(left) != funcName(right) || len(lf.Args) != len(rf.Args) {
-		return exprStructurallyEqual(left, right)
-	}
-	for i := range lf.Args {
-		if lf.Args[i].GetT() != nil && rf.Args[i].GetT() != nil {
-			continue
-		}
-		if !sameValueShape(lf.Args[i], rf.Args[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-func exprStructurallyEqual(left, right *Expr) bool {
-	return left != nil && right != nil && left.String() == right.String()
-}
-
-// textDomainRewriter distributes consumers of mixed-domain COALESCE values.
-// A consumer may reach the COALESCE inside its own expression, or through a
-// column of a Project below it (a derived table or flattened scalar
-// subquery). In the latter case the Project gains one text-typed column, the
-// value restricted to rows whose selected argument was text.
-type textDomainRewriter struct {
-	ctx      context.Context
-	projects map[int32]*Node
-	textCols map[[2]int32]*Expr
-}
-
-// distributeTextDomain rewrites every consumer of a mixed-domain COALESCE in
-// expr. Expressions with volatile COALESCE arguments are left unchanged, since
-// distribution evaluates an argument in both its test and its branch.
-func (r *textDomainRewriter) distributeTextDomain(expr *Expr) (*Expr, error) {
-	if expr == nil {
-		return nil, nil
-	}
-	if textDomainConsumers[funcName(expr)] && len(expr.GetF().Args) > 0 {
-		if target := reachMixedDomainCoalesce(expr.GetF().Args[0]); target != nil {
-			if !containsVolatileFunction(target) {
-				return r.distributeOverCoalesce(expr, target)
-			}
-		} else if column := reachColumn(expr.GetF().Args[0]); column != nil {
-			if text, err := r.textColumn(column.GetCol(), 0); err != nil {
-				return nil, err
-			} else if text != nil {
-				return r.distributeOverTextColumn(expr, column, text)
-			}
-		}
+	if expr.GetLit() != nil {
+		return function.TextRowSource(expr)
 	}
 	fn := expr.GetF()
 	if fn == nil {
-		return expr, nil
-	}
-	var args []*Expr
-	for i, arg := range fn.Args {
-		rewritten, err := r.distributeTextDomain(arg)
-		if err != nil {
-			return nil, err
-		}
-		if rewritten != arg {
-			if args == nil {
-				args = append([]*Expr(nil), fn.Args...)
-			}
-			args[i] = rewritten
-		}
-	}
-	if args == nil {
-		return expr, nil
-	}
-	copy := *expr
-	copyFn := *fn
-	copyFn.Args = args
-	copy.Expr = &plan.Expr_F{F: &copyFn}
-	return &copy, nil
-}
-
-// reachColumn follows forwarded arguments from expr to a column reference.
-func reachColumn(expr *Expr) *Expr {
-	for expr != nil {
-		if expr.GetCol() != nil {
-			return expr
-		}
-		expr = forwardedArgument(expr)
-	}
-	return nil
-}
-
-// distributeOverCoalesce rewrites consumer(..coalesce(a1..an)..) as
-// case when a1 is not null then consumer(..a1..) ... else consumer(..an..) end.
-// A text argument replaces the COALESCE without its binary conversion, so the
-// consumer is rebound on the text value.
-func (r *textDomainRewriter) distributeOverCoalesce(consumer, target *Expr) (*Expr, error) {
-	coalesceArgs := target.GetF().Args
-	caseArgs := make([]*Expr, 0, 2*len(coalesceArgs)-1)
-	for i, arg := range coalesceArgs {
-		value := implicitStringSource(arg)
-		if !isStaticTextString(value) {
-			value = arg
-		}
-		branch, err := substituteAndRebind(r.ctx, consumer, target, value)
-		if err != nil {
-			return nil, err
-		}
-		if branch, err = r.distributeTextDomain(branch); err != nil {
-			return nil, err
-		}
-		if i == len(coalesceArgs)-1 {
-			caseArgs = append(caseArgs, branch)
-			break
-		}
-		test, err := BindFuncExprImplByPlanExpr(r.ctx, "isnotnull", []*Expr{DeepCopyExpr(arg)})
-		if err != nil {
-			return nil, err
-		}
-		caseArgs = append(caseArgs, test, branch)
-	}
-	return bindDistributedCase(r.ctx, consumer, caseArgs)
-}
-
-// distributeOverTextColumn rewrites consumer(..x..) as
-// case when xt is not null then consumer(..xt..) else consumer(..x..) end,
-// where xt is x restricted to rows whose selected value is text.
-func (r *textDomainRewriter) distributeOverTextColumn(consumer, column, text *Expr) (*Expr, error) {
-	branch, err := substituteAndRebind(r.ctx, consumer, column, text)
-	if err != nil {
-		return nil, err
-	}
-	test, err := BindFuncExprImplByPlanExpr(r.ctx, "isnotnull", []*Expr{DeepCopyExpr(text)})
-	if err != nil {
-		return nil, err
-	}
-	return bindDistributedCase(r.ctx, consumer, []*Expr{test, branch, DeepCopyExpr(consumer)})
-}
-
-func bindDistributedCase(ctx context.Context, consumer *Expr, caseArgs []*Expr) (*Expr, error) {
-	result, err := BindFuncExprImplByPlanExpr(ctx, "case", caseArgs)
-	if err != nil {
-		return nil, err
-	}
-	if result.Typ.Id != consumer.Typ.Id {
-		return consumer, nil
-	}
-	result.Typ = consumer.Typ
-	return result, nil
-}
-
-// textColumn returns a reference to the text-restricted value of column,
-// adding it to the defining Project on first use, or nil when the column
-// cannot carry a text value.
-func (r *textDomainRewriter) textColumn(col *plan.ColRef, depth int) (*Expr, error) {
-	if col == nil || depth > 8 {
-		return nil, nil
-	}
-	key := [2]int32{col.RelPos, col.ColPos}
-	if text, ok := r.textCols[key]; ok {
-		return text, nil
-	}
-	r.textCols[key] = nil
-	node := r.projects[col.RelPos]
-	if node == nil || col.ColPos < 0 || int(col.ColPos) >= len(node.ProjectList) {
-		return nil, nil
-	}
-	definition := node.ProjectList[col.ColPos]
-	var text *Expr
-	if inner := definition.GetCol(); inner != nil {
-		deeper, err := r.textColumn(inner, depth+1)
-		if err != nil || deeper == nil {
-			return nil, err
-		}
-		text = deeper
-	} else {
-		target := reachMixedDomainCoalesce(definition)
-		if target == nil || containsVolatileFunction(target) {
-			return nil, nil
-		}
-		restricted, err := textOnlyCoalesce(r.ctx, target)
-		if err != nil {
-			return nil, err
-		}
-		if text, err = substituteAndRebind(r.ctx, definition, target, restricted); err != nil {
-			return nil, err
-		}
-		if !isStaticTextString(text) {
-			return nil, nil
-		}
-	}
-	node.ProjectList = append(node.ProjectList, text)
-	ref := &Expr{
-		Typ: text.Typ,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: col.RelPos,
-			ColPos: int32(len(node.ProjectList) - 1),
-			Name:   col.Name + "_text",
-		}},
-	}
-	r.textCols[key] = ref
-	return ref, nil
-}
-
-// textOnlyCoalesce is the COALESCE's value when its selected argument is text
-// and NULL otherwise:
-// case when a1 is not null then t1 ... else tn end, ti = ai or NULL.
-func textOnlyCoalesce(ctx context.Context, target *Expr) (*Expr, error) {
-	args := target.GetF().Args
-	caseArgs := make([]*Expr, 0, 2*len(args)-1)
-	for i, arg := range args {
-		value := implicitStringSource(arg)
-		if isStaticTextString(value) {
-			value = DeepCopyExpr(value)
-		} else {
-			value = makePlan2NullConstExprWithType()
-		}
-		if i == len(args)-1 {
-			caseArgs = append(caseArgs, value)
-			break
-		}
-		test, err := BindFuncExprImplByPlanExpr(ctx, "isnotnull", []*Expr{DeepCopyExpr(arg)})
-		if err != nil {
-			return nil, err
-		}
-		caseArgs = append(caseArgs, test, value)
-	}
-	return BindFuncExprImplByPlanExpr(ctx, "case", caseArgs)
-}
-
-// substituteAndRebind replaces target with value inside expr and rebinds each
-// function on the path, so overloads are chosen for the substituted type.
-func substituteAndRebind(ctx context.Context, expr, target, value *Expr) (*Expr, error) {
-	if exprStructurallyEqual(expr, target) {
-		return DeepCopyExpr(value), nil
-	}
-	fn := expr.GetF()
-	if fn == nil {
-		return DeepCopyExpr(expr), nil
-	}
-	changed := false
-	args := make([]*Expr, len(fn.Args))
-	for i, arg := range fn.Args {
-		rewritten, err := substituteAndRebind(ctx, arg, target, value)
-		if err != nil {
-			return nil, err
-		}
-		args[i] = rewritten
-		changed = changed || !exprStructurallyEqual(rewritten, arg)
-	}
-	if !changed {
-		return DeepCopyExpr(expr), nil
+		return resolve != nil && resolve(expr)
 	}
 	if isBinderConversion(expr) {
-		// A binder conversion of the substituted operand is chosen again by
-		// rebinding its consumer for the operand's own type.
-		return args[0], nil
+		return selectedTextValue(fn.Args[0], resolve)
 	}
-	for i, arg := range args {
-		if !exprStructurallyEqual(arg, fn.Args[i]) {
-			continue
+	fid, _ := function.DecodeOverloadID(fn.Func.Obj)
+	switch fid {
+	case function.COALESCE:
+		for _, arg := range fn.Args {
+			if function.TextRowSource(arg) || selectedTextValue(arg, resolve) {
+				return true
+			}
 		}
-		args[i] = fn.Args[i]
-		if source := stripImplicitCasts(arg); isNullLiteralExpr(source) {
-			// A typed NULL takes its type from the rebound function.
-			args[i] = source
+	default:
+		i, _, forward := function.SelectedStringArgument(expr, fid)
+		if !forward || i >= len(fn.Args) {
+			return false
 		}
+		return fid == function.CASE && function.TextRowSource(fn.Args[i]) || selectedTextValue(fn.Args[i], resolve)
 	}
-	return BindFuncExprImplByPlanExpr(ctx, fn.Func.ObjName, args)
+	return false
 }
 
-// stripConversions removes every cast that is not SQL CAST syntax, for
-// comparing two bindings of one expression.
-func stripConversions(expr *Expr) *Expr {
-	for expr != nil {
-		fn := expr.GetF()
-		if fn == nil || funcName(expr) != "cast" || fn.SyntaxExplicitCast || len(fn.Args) == 0 {
-			return expr
+func (b *baseBinder) projectedMixedCoalesce(source *Expr, visiting, memo map[projectedCoalesceRef]bool) bool {
+	return selectedTextValue(source, func(source *Expr) bool {
+		var nodeID, pos int32
+		if col := source.GetCol(); col != nil {
+			var ok bool
+			nodeID, ok = b.builder.tag2NodeID[col.RelPos]
+			if !ok {
+				return false
+			}
+			pos = col.ColPos
+		} else if sub := source.GetSub(); sub != nil && sub.Typ == plan.SubqueryRef_SCALAR {
+			nodeID = sub.NodeId
+		} else {
+			return false
 		}
-		expr = fn.Args[0]
-	}
-	return expr
+		if nodeID < 0 || int(nodeID) >= len(b.builder.qry.Nodes) || pos < 0 {
+			return false
+		}
+		node := b.builder.qry.Nodes[nodeID]
+		if node == nil || node.NodeType != plan.Node_PROJECT || int(pos) >= len(node.ProjectList) {
+			return false
+		}
+		key := projectedCoalesceRef{nodeID: nodeID, pos: pos, scalar: source.GetSub() != nil}
+		if result, ok := memo[key]; ok {
+			return result
+		}
+		if visiting[key] {
+			return false
+		}
+		visiting[key] = true
+		defer delete(visiting, key)
+		result := key.scalar && b.builder.singletonScalarTextGroup(nodeID) != nil ||
+			!b.stringSourceHasDeclarationBoundary(source, nil, nil) &&
+				b.projectedMixedCoalesce(node.ProjectList[pos], visiting, memo)
+		memo[key] = result
+		return result
+	})
 }
 
-// stripImplicitCasts removes binder conversions from expr.
-func stripImplicitCasts(expr *Expr) *Expr {
-	for expr != nil {
-		fn := expr.GetF()
-		if !isBinderConversion(expr) {
-			return expr
-		}
-		expr = fn.Args[0]
-	}
-	return expr
-}
-
-// distributeTextDomainInQuery applies the rewrite to the expressions of every
-// node. It runs only for statements that bound a mixed-domain COALESCE.
-func (builder *QueryBuilder) distributeTextDomainInQuery() error {
-	if !builder.mixedDomainCoalesce {
+// A scalar projecting its sole grouping key can use a plain projection
+// when a unique-key equality proves zero or one input rows. Keep the same
+// proof for bind-time HEX capacity and for scalar subquery flattening.
+func (builder *QueryBuilder) singletonScalarTextGroup(id int32) *Node {
+	if !builder.binarySelectors || id < 0 || int(id) >= len(builder.ctxByNode) {
 		return nil
 	}
-	r := &textDomainRewriter{
-		ctx:      builder.GetContext(),
-		projects: make(map[int32]*Node),
-		textCols: make(map[[2]int32]*Expr),
-	}
-	positional := make(map[int32]bool)
-	for _, node := range builder.qry.Nodes {
-		if node == nil {
-			continue
-		}
-		switch node.NodeType {
-		case plan.Node_UNION, plan.Node_UNION_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL,
-			plan.Node_MINUS, plan.Node_MINUS_ALL:
-			// Set operations read their children's columns by position.
-			for _, child := range node.Children {
-				positional[child] = true
-			}
-		}
-	}
-	for _, node := range builder.qry.Nodes {
-		if node != nil && node.NodeType == plan.Node_PROJECT && len(node.BindingTags) > 0 &&
-			!positional[node.NodeId] {
-			r.projects[node.BindingTags[0]] = node
-		}
-	}
-	rewrite := func(list []*Expr) error {
-		for i, expr := range list {
-			rewritten, err := r.distributeTextDomain(expr)
-			if err != nil {
-				return err
-			}
-			list[i] = rewritten
-		}
+	scope := builder.ctxByNode[id]
+	if scope == nil || len(scope.groups) != 1 || scope.isCorrelated || scope.isDistinct ||
+		scope.hasHaving || len(scope.aggregates) != 0 || len(scope.windows) != 0 {
 		return nil
 	}
-	for _, node := range builder.qry.Nodes {
-		if node == nil {
+	root := builder.qry.Nodes[id]
+	if root.NodeType != plan.Node_PROJECT || len(root.Children) != 1 || len(root.ProjectList) != 1 {
+		return nil
+	}
+	group := builder.qry.Nodes[root.Children[0]]
+	key := root.ProjectList[0].GetCol()
+	if group.NodeType != plan.Node_AGG || len(group.BindingTags) != 2 ||
+		key == nil || key.RelPos != group.BindingTags[0] || key.ColPos != 0 ||
+		len(group.GroupBy) != 1 || len(group.AggList) != 0 || len(group.FilterList) != 0 ||
+		hasInactiveGroupingColumn(group.GroupingFlag) || !selectedTextValue(group.GroupBy[0], nil) ||
+		!builder.scalarGroupHasSingleInputRow(scope) {
+		return nil
+	}
+	return group
+}
+
+// preserveMaterializedStringOutputs records the declaration on the producing
+// projection. Inlining that projection must not expose a mixed COALESCE to
+// consumers outside the query block.
+func (builder *QueryBuilder) preserveMaterializedStringOutputs(node *Node, scope *BindContext) error {
+	if !builder.binarySelectors || node.NodeType != plan.Node_PROJECT ||
+		!builder.queryBlockOwnsStringDeclaration(node, scope) {
+		return nil
+	}
+	binder := baseBinder{builder: builder}
+	visiting, memo := make(map[projectedCoalesceRef]bool), make(map[projectedCoalesceRef]bool)
+	for i, value := range node.ProjectList {
+		if !binder.projectedMixedCoalesce(value, visiting, memo) {
 			continue
 		}
-		for _, list := range [][]*Expr{node.ProjectList, node.FilterList, node.OnList, node.AggList, node.GroupBy} {
-			if err := rewrite(list); err != nil {
-				return err
-			}
+		declared, err := appendSyntaxExplicitCastBeforeExpr(builder.GetContext(), value, value.Typ)
+		if err != nil {
+			return err
 		}
-		for _, spec := range node.OrderBy {
-			if spec == nil {
-				continue
-			}
-			rewritten, err := r.distributeTextDomain(spec.Expr)
-			if err != nil {
-				return err
-			}
-			spec.Expr = rewritten
-		}
+		declared.Typ = value.Typ
+		node.ProjectList[i] = declared
 	}
 	return nil
+}
+
+// stringDomainWitness skips the physical slot and exposes only the original
+// declaration. Keep the witness on the slot so it survives plan copies, RPC
+// and parameter renumbering without duplicating its expression tree.
+func stringDomainWitness(expr *Expr) *Expr {
+	source := expr.GetPreparedNumeric().GetStringDomainSource()
+	if function.TextRowsSlot(expr) != nil {
+		return source.GetPreparedNumeric().GetStringDomainSource()
+	}
+	return source
+}
+
+func bindTextRowsSlot(expr *Expr, pos int32) {
+	if function.TextRowsSlot(expr) != nil {
+		return
+	}
+	slot := GetColExpr(types.T_bool.ToType().PlanType(), function.TextRowsRef, pos)
+	if witness := stringDomainWitness(expr); witness != nil {
+		ensurePreparedNumericMetadata(slot).StringDomainSource = witness
+	}
+	ensurePreparedNumericMetadata(expr).StringDomainSource = slot
+}
+
+// bindProjectedTextRows runs after pruning and column remapping. Only a
+// demanded value crossing a retained projection needs another physical
+// column. Pass-through operators (including scalar joins) transport that
+// BOOL just like any other column, across local and remote pipelines alike.
+func bindProjectedTextRows(q *Query) {
+	type output struct{ node, pos int32 }
+	columns := make(map[output]int32)
+	added := make(map[int32]int32)
+	windowResults := make(map[*plan.ColRef]int32)
+	var maskFor func(*Node, *Expr) int32
+	bind := func(n *Node, ref *Expr) bool {
+		pos := maskFor(n, ref)
+		if pos < 0 {
+			return false
+		}
+		bindTextRowsSlot(ref, pos)
+		return true
+	}
+	maskFor = func(parent *Node, ref *Expr) int32 {
+		col := ref.GetCol()
+		if col == nil || col.RelPos < 0 || int(col.RelPos) >= len(parent.Children) {
+			return -1
+		}
+		id := parent.Children[col.RelPos]
+		child := q.Nodes[id]
+		key := output{id, col.ColPos}
+		if pos, ok := columns[key]; ok {
+			return pos
+		}
+		columns[key] = -1
+		if col.ColPos < 0 || int(col.ColPos) >= len(child.ProjectList) {
+			return -1
+		}
+		value := child.ProjectList[col.ColPos]
+		var mask *Expr
+		if input := value.GetCol(); input != nil {
+			switch child.NodeType {
+			case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_SORT, plan.Node_JOIN, plan.Node_PARTITION, plan.Node_WINDOW:
+				if pos := maskFor(child, value); pos >= 0 {
+					mask = GetColExpr(types.T_bool.ToType().PlanType(), input.RelPos, pos)
+				}
+			}
+		} else if child.NodeType == plan.Node_PROJECT && selectedTextValue(value, func(e *Expr) bool { return bind(child, e) }) {
+			// Read a sibling's executor without duplicating its expression.
+			mask = makePlan2BoolConstExprWithType(false)
+			bindTextRowsSlot(mask, col.ColPos)
+		}
+		if mask == nil {
+			return -1
+		}
+		pos := int32(len(child.ProjectList))
+		child.ProjectList = append(child.ProjectList, mask)
+		columns[key] = pos
+		added[id]++
+		return pos
+	}
+	visit := func(n *Node, e *Expr) {
+		fn := e.GetF()
+		if fn == nil {
+			return
+		}
+		fid, _ := function.DecodeOverloadID(fn.GetFunc().GetObj())
+		src, consume, forward := function.SelectedStringArgument(e, fid)
+		if isBinderConversion(e) {
+			src, forward = 0, true
+		}
+		for i, arg := range fn.Args {
+			if arg.GetCol() != nil && isStaticBinaryString(arg) &&
+				(i == src && (consume || forward) || fid == function.COALESCE) {
+				bind(n, arg)
+			}
+		}
+	}
+	seen := make(map[int32]bool)
+	var walk func(int32)
+	walk = func(id int32) {
+		if seen[id] {
+			return
+		}
+		seen[id] = true
+		n := q.Nodes[id]
+		for _, c := range n.Children {
+			walk(c)
+		}
+		// VisitExprTree includes each window function, partition and order key.
+		bindInputs := func(e *Expr) error {
+			if n.NodeType == plan.Node_WINDOW && len(n.Children) == 1 {
+				if c := e.GetCol(); c != nil && c.RelPos == -1 {
+					windowResults[c] = n.Children[0]
+				}
+			}
+			visit(n, e)
+			return nil
+		}
+		for _, list := range [][]*Expr{n.ProjectList, n.OnList, n.FilterList, n.AggList, n.GroupBy, n.WinSpecList} {
+			for _, e := range list {
+				_ = plan.VisitExprTree(e, bindInputs)
+			}
+		}
+		for _, order := range n.OrderBy {
+			_ = plan.VisitExprTree(order.Expr, bindInputs)
+		}
+	}
+	for _, root := range q.Steps {
+		walk(root)
+	}
+
+	// WINDOW appends its results after all child columns. A later consumer
+	// can widen that input even after the window itself was visited. Move
+	// only local result references, preserving every fused slot's offset and
+	// the public ordering of the window's own projection.
+	for col, input := range windowResults {
+		col.ColPos += added[input]
+	}
 }

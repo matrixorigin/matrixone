@@ -18,6 +18,7 @@ import (
 	"container/heap"
 	"math"
 	"slices"
+	"sync"
 )
 
 // ScoreAlgo selects the relevance formula (mirrors ft_relevancy_algorithm). Both
@@ -166,19 +167,34 @@ func (s *Segment) validatedPhraseDirectoryAt(off uint64) (termDirectoryReader, b
 }
 
 func (s *Segment) newPhraseCursor(term string) *phraseCursor {
+	return s.newPhraseCursorIn(term, nil)
+}
+
+// newPhraseCursorIn is newPhraseCursor using dst (when non-nil) as the cursor's
+// storage instead of allocating it.
+func (s *Segment) newPhraseCursorIn(term string, dst *loadedPhraseCursor) *phraseCursor {
 	var c *phraseCursor
 	if s.dict == nil {
 		tp := s.terms[term]
 		if tp == nil {
 			return nil
 		}
-		c = &phraseCursor{tp: tp, df: tp.df()}
+		if dst != nil {
+			dst.cursor = phraseCursor{tp: tp, df: tp.df()}
+			c = &dst.cursor
+		} else {
+			c = &phraseCursor{tp: tp, df: tp.df()}
+		}
 	} else {
 		directory, ok := s.validatedPhraseDirectory(term)
 		if !ok {
 			return nil
 		}
-		loaded := &loadedPhraseCursor{directory: directory, dirIndex: -1, docLimit: s.N}
+		loaded := dst
+		if loaded == nil {
+			loaded = new(loadedPhraseCursor)
+		}
+		*loaded = loadedPhraseCursor{directory: directory, dirIndex: -1, docLimit: s.N}
 		c = &loaded.cursor
 		c.loaded, c.df = loaded, directory.df
 	}
@@ -324,6 +340,10 @@ func exactPhraseSlots(slots []phraseSlot) bool {
 	return len(slots) > 0
 }
 
+func isLonePrefixPhrase(slots []phraseSlot) bool {
+	return len(slots) == 1 && slots[0].star
+}
+
 // phraseDocCursor walks one exact or prefix slot in ascending document order.
 type phraseDocCursor interface {
 	currentDoc() int64
@@ -353,6 +373,12 @@ func (c *phraseCursor) advance() { c.idx++ }
 
 // visitPhrase reports hits in ordinal order without retaining a hit list.
 func (s *Segment) visitPhrase(slots []phraseSlot, visit func(int64, int)) {
+	s.visitPhraseUntil(slots, nil, visit)
+}
+
+// visitPhraseUntil is visitPhrase that ends the walk once stop (when non-nil) returns
+// true, checked before each document the walk considers.
+func (s *Segment) visitPhraseUntil(slots []phraseSlot, stop func() bool, visit func(int64, int)) {
 	if len(slots) == 0 {
 		return
 	}
@@ -363,6 +389,9 @@ func (s *Segment) visitPhrase(slots []phraseSlot, visit func(int64, int)) {
 		}
 		if p.posRaw == nil && p.docIDs != nil {
 			for i, ord := range p.docIDs {
+				if stop != nil && stop() {
+					return
+				}
 				tf := 0
 				if p.positions != nil {
 					tf = len(p.positions[i])
@@ -373,10 +402,21 @@ func (s *Segment) visitPhrase(slots []phraseSlot, visit func(int64, int)) {
 		}
 	}
 
-	cursors := make([]phraseCursorSlot, len(slots))
+	ws := phraseWalkPool.Get().(*phraseWalkScratch)
+	if len(ws.cursors) < len(slots) {
+		ws.cursors = make([]phraseCursorSlot, len(slots))
+		ws.loaded = make([]loadedPhraseCursor, len(slots))
+	}
+	cursors := ws.cursors[:len(slots)]
 	var exactScratch [4]*phraseCursor
 	exact := exactScratch[:0]
-	defer func() { releasePhraseCursors(exact) }()
+	defer func() {
+		releasePhraseCursors(exact)
+		// drop references into segment bytes before the scratch is reused
+		clear(ws.cursors)
+		clear(ws.loaded)
+		phraseWalkPool.Put(ws)
+	}()
 	uncertainAnchor := false
 	for i, sl := range slots {
 		if sl.star {
@@ -396,22 +436,33 @@ func (s *Segment) visitPhrase(slots []phraseSlot, visit func(int64, int)) {
 			uncertainAnchor = uncertainAnchor || len(c.subs) > 1
 			continue
 		}
-		c := s.newPhraseCursor(sl.term)
+		c := s.newPhraseCursorIn(sl.term, &ws.loaded[i])
 		if c == nil {
 			return
 		}
 		exact = append(exact, c)
 		cursors[i] = phraseCursorSlot{c, sl, c.df, i}
 	}
-	s.visitPhraseCursors(cursors, uncertainAnchor, visit)
+	s.visitPhraseCursors(cursors, uncertainAnchor, stop, visit)
 }
 
-func (s *Segment) visitPhraseCursors(cursors []phraseCursorSlot, uncertainAnchor bool, visit func(int64, int)) {
+// phraseWalkScratch is one phrase walk's cursor storage, reused across walks.
+type phraseWalkScratch struct {
+	cursors []phraseCursorSlot
+	loaded  []loadedPhraseCursor
+}
+
+var phraseWalkPool = sync.Pool{New: func() any { return new(phraseWalkScratch) }}
+
+func (s *Segment) visitPhraseCursors(cursors []phraseCursorSlot, uncertainAnchor bool, stop func() bool, visit func(int64, int)) {
 	// Keep query order on ties: the anchor's duplicates contribute to tf.
 	slices.SortStableFunc(cursors, func(a, b phraseCursorSlot) int { return a.df - b.df })
 	rc := cursors[0]
 	if len(cursors) == 1 {
 		for d := rc.currentDoc(); d != math.MaxInt64; d = rc.currentDoc() {
+			if stop != nil && stop() {
+				return
+			}
 			tf := 1 // a lone prefix slot is presence-only
 			if !rc.slot.star {
 				tf = len(rc.positions())
@@ -430,6 +481,9 @@ func (s *Segment) visitPhraseCursors(cursors []phraseCursorSlot, uncertainAnchor
 	positionAnchor := 0
 nextDoc:
 	for d := rc.currentDoc(); d != math.MaxInt64; d = rc.currentDoc() {
+		if stop != nil && stop() {
+			return
+		}
 		for _, c := range cursors[1:] {
 			c.skipTo(d)
 			pd := c.currentDoc()
@@ -630,6 +684,18 @@ type phraseCandidate struct {
 
 type phraseHeap []phraseCandidate
 
+// popPhrase removes the root as heap.Pop does, without boxing it.
+func popPhrase(h *phraseHeap) phraseCandidate {
+	n := len(*h) - 1
+	h.Swap(0, n)
+	hit := (*h)[n]
+	*h = (*h)[:n]
+	if n > 0 {
+		heap.Fix(h, 0)
+	}
+	return hit
+}
+
 func (h phraseHeap) Len() int           { return len(h) }
 func (h phraseHeap) Less(i, j int) bool { return h[i].rawFactor < h[j].rawFactor }
 func (h phraseHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
@@ -691,7 +757,9 @@ func (t *phraseTopK) offer(hit phraseCandidate) {
 
 func (t *phraseTopK) insert(hit phraseCandidate) {
 	if len(t.hits) < t.k {
-		heap.Push(&t.hits, hit)
+		// append and Fix rather than heap.Push, which boxes the candidate
+		t.hits = append(t.hits, hit)
+		heap.Fix(&t.hits, len(t.hits)-1)
 	} else {
 		t.hits[0] = hit
 		heap.Fix(&t.hits, 0)
@@ -710,11 +778,15 @@ func (t *phraseTopK) results(segments []*Segment, n int64, score func(idf2, fact
 		return nil
 	}
 	idf2 := idfSquared(n, t.df)
+	return t.resultsForFactors(segments, func(factor float64) float32 { return score(idf2, factor) })
+}
+
+func (t *phraseTopK) resultsForFactors(segments []*Segment, score func(float64) float32) []Result {
 	results := make([]Result, len(t.hits))
 	for i := len(results) - 1; i >= 0; i-- {
-		hit := heap.Pop(&t.hits).(phraseCandidate)
+		hit := popPhrase(&t.hits)
 		seg := segments[hit.si]
-		results[i] = Result{Pk: seg.pk(hit.ord), Score: score(idf2, hit.rawFactor), Include: seg.decodeInclude(hit.ord)}
+		results[i] = Result{Pk: seg.pk(hit.ord), Score: score(hit.rawFactor), Include: seg.decodeInclude(hit.ord)}
 	}
 	return results
 }

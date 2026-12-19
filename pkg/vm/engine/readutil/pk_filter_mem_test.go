@@ -887,3 +887,73 @@ func TestMemPKFilterINConcurrentFirstUseAndReplacement(t *testing.T) {
 	filter.FilterVector(input, packer, &skip)
 	require.Equal(t, 4, skip.Count())
 }
+
+// The readers of one scan share the encoded keys, and nothing else: each has
+// the filter it would have built alone, its own membership hint and its own
+// exact-hit flag.
+func TestSharedMemPKFilter(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	in := vector.NewVec(types.T_int64.ToType(), mp)
+	defer in.Free(mp)
+	for _, v := range []int64{9, 2, 5, 2} {
+		require.NoError(t, vector.AppendFixed(in, v, false, mp))
+	}
+	tableDef := &plan.TableDef{
+		Name: "test",
+		Pkey: &plan.PrimaryKeyDef{Names: []string{"pk"}, PkeyColName: "pk"},
+		Cols: []*plan.ColDef{
+			{Name: "pk", Seqnum: 0, Typ: plan.Type{Id: int32(types.T_int64)}},
+			{Name: catalog.IndexTablePrimaryColName, Seqnum: 1, Typ: plan.Type{Id: int32(types.T_int64)}},
+		},
+	}
+	ts := types.MaxTs().ToTimestamp()
+	packers := newTestPackerPool()
+	equal := BasePKFilter{Op: function.EQUAL, Valid: true, Oid: types.T_int64, LB: types.EncodeFixed(int64(1))}
+	inList := BasePKFilter{Op: function.IN, Valid: true, Oid: types.T_int64, Vec: in}
+	for name, base := range map[string]BasePKFilter{
+		"equal":   equal,
+		"in":      inList,
+		"or":      {Valid: true, Oid: types.T_int64, Disjuncts: []BasePKFilter{equal, inList}},
+		"invalid": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bf := bloomfilter.NewCBloomFilterWithProbability(100, 0.01)
+			defer bf.Free()
+			hints := []engine.FilterHint{{BF: bf}, {}, {BF: bf, Must: true}}
+			var shared SharedMemPKFilter
+			got := make([]MemPKFilter, len(hints))
+			for i, hint := range hints {
+				want, err := NewMemPKFilter(tableDef, ts, packers, base, hint)
+				require.NoError(t, err)
+				got[i], err = shared.reader(tableDef, ts, packers, base, hint)
+				require.NoError(t, err)
+				require.Equal(t, want.Valid(), got[i].Valid())
+				require.Equal(t, want.TS, got[i].TS)
+				require.Equal(t, want.Specs(), got[i].Specs())
+				require.Equal(t, want.HasBF, got[i].HasBF)
+				require.Equal(t, want.BFSeqNum, got[i].BFSeqNum)
+				require.Equal(t, want.FilterHint, got[i].FilterHint)
+				if want.Valid() {
+					first, specs := got[0].Specs(), got[i].Specs()
+					for j := range specs {
+						require.Same(t, &first[j].Keys[0], &specs[j].Keys[0], "the keys are encoded once")
+					}
+				}
+			}
+			if got[0].RecordExactHit() {
+				_, hit := got[1].Exact()
+				require.False(t, hit, "a hit belongs to one reader")
+			}
+		})
+	}
+
+	// No shared filter: each reader encodes its own keys.
+	var none *SharedMemPKFilter
+	one, err := none.reader(tableDef, ts, packers, inList, engine.FilterHint{})
+	require.NoError(t, err)
+	two, err := none.reader(tableDef, ts, packers, inList, engine.FilterHint{})
+	require.NoError(t, err)
+	require.Equal(t, one.Keys(), two.Keys())
+	require.NotSame(t, &one.Keys()[0], &two.Keys()[0])
+}

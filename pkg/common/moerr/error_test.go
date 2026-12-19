@@ -345,6 +345,48 @@ func TestEncoding(t *testing.T) {
 	require.Equal(t, e, e2)
 }
 
+func TestFencedTxnErrorEncoding(t *testing.T) {
+	normal := NewLockTableBindChangedNoCtx()
+	fenced := NewLockTableBindChangedForFencedTxnNoCtx()
+	require.True(t, IsMoErrCode(fenced, ErrLockTableBindChanged))
+	require.Equal(t, normal.Error(), fenced.Error())
+	require.Equal(t, normal.MySQLCode(), fenced.MySQLCode())
+	require.Equal(t, normal.SqlState(), fenced.SqlState())
+	require.False(t, IsLockTableBindChangedForFencedTxn(normal))
+	require.ErrorIs(t, fenced, normal)
+	require.NotErrorIs(t, normal, fenced)
+	joined := errors.Join(normal, fmt.Errorf("lock: %w", fenced))
+	require.True(t, IsLockTableBindChangedForFencedTxn(joined))
+	require.True(t, MustRollbackTxn(joined))
+	require.True(t, IsLockTableBindChangedForFencedTxn(ConvertPanicError(t.Context(), fenced)))
+	require.False(t, IsLockTableBindChangedForFencedTxn((*Error)(nil)))
+
+	data, err := fenced.MarshalBinary()
+	require.NoError(t, err)
+	decoded := new(Error)
+	require.NoError(t, decoded.UnmarshalBinary(data))
+	require.True(t, IsLockTableBindChangedForFencedTxn(decoded))
+	require.Equal(t, fenced, decoded)
+
+	require.False(t, IsFencedTxnLockRejected(decoded))
+	rejected := NewFencedTxnLockRejectedNoCtx()
+	require.Equal(t, normal.Error(), rejected.Error())
+	require.Equal(t, normal.MySQLCode(), rejected.MySQLCode())
+	require.Equal(t, normal.SqlState(), rejected.SqlState())
+	data, err = rejected.MarshalBinary()
+	require.NoError(t, err)
+	require.NoError(t, decoded.UnmarshalBinary(data))
+	require.True(t, IsLockTableBindChangedForFencedTxn(decoded))
+	require.True(t, IsFencedTxnLockRejected(decoded))
+
+	// Decoding an older or ordinary error into a reused object clears the flag.
+	data, err = normal.MarshalBinary()
+	require.NoError(t, err)
+	require.NoError(t, decoded.UnmarshalBinary(data))
+	require.False(t, IsLockTableBindChangedForFencedTxn(decoded))
+	require.Equal(t, normal, decoded)
+}
+
 func TestResourceExhaustedWithDetailsEncoding(t *testing.T) {
 	err := NewResourceExhaustedf(context.Background(), "requested=%d used=%d limit=%d", 3, 5, 7)
 	require.Equal(t, ErrOOM, err.ErrorCode())
@@ -740,4 +782,39 @@ func TestChangeWatchErrorIdentity(t *testing.T) {
 			require.Equal(t, tt.sqlState, decoded.SqlState())
 		})
 	}
+}
+
+type panicSentinel struct{ inner error }
+
+func (e panicSentinel) Error() string { return "sentinel: " + e.inner.Error() }
+func (e panicSentinel) Unwrap() error { return e.inner }
+
+func TestConvertPanic(t *testing.T) {
+	recovered := func(f func()) (err error) {
+		defer func() {
+			err = ConvertPanic(context.TODO(), recover())
+		}()
+		f()
+		return nil
+	}
+
+	// A panicked error keeps its identity, also when it wraps a *Error.
+	cause := panicSentinel{inner: NewInternalErrorNoCtx("admission rejected")}
+	err := recovered(func() { panic(cause) })
+	require.Equal(t, error(cause), err)
+
+	// A runtime fault is an internal panic error.
+	err = recovered(func() { _ = pf2(1, 0) })
+	require.True(t, IsMoErrCode(err, ErrInternal))
+	require.Contains(t, err.Error(), "panic")
+
+	// A *Error keeps its code.
+	err = recovered(pf3)
+	require.True(t, IsMoErrCode(err, ErrInternal))
+	require.Contains(t, err.Error(), "foo bar zoo 2")
+
+	// Any other value is an internal panic error.
+	err = recovered(pf1)
+	require.True(t, IsMoErrCode(err, ErrInternal))
+	require.Contains(t, err.Error(), "panic foo")
 }

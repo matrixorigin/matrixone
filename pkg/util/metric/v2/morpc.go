@@ -274,6 +274,15 @@ var (
 			Buckets:   getDurationBuckets(),
 		}, []string{"name"})
 
+	rpcBackendConnectAttemptDurationHistogram = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: "mo",
+			Subsystem: "rpc",
+			Name:      "backend_connect_attempt_duration_seconds",
+			Help:      "Duration of a single MORPC backend dial, excluding retry backoff.",
+			Buckets:   []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.2, 0.5, 1, 1.5, 2, 2.8, 3, 5, 10},
+		}, []string{"name", "phase", "outcome"})
+
 	rpcWriteDurationHistogram = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: "mo",
@@ -393,6 +402,10 @@ func NewRPCServerWriteLatencyDurationHistogramByName(name string) prometheus.Obs
 
 func NewRPCBackendConnectDurationHistogramByName(name string) prometheus.Observer {
 	return rpcBackendConnectDurationHistogram.WithLabelValues(name)
+}
+
+func NewRPCBackendConnectAttemptDurationHistogram(name, phase, outcome string) prometheus.Observer {
+	return rpcBackendConnectAttemptDurationHistogram.WithLabelValues(name, phase, outcome)
 }
 
 func NewRPCBackendDoneDurationHistogramByName(name string) prometheus.Observer {

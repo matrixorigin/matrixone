@@ -34,28 +34,30 @@ const (
 	XCALL_L2DISTANCE_SQ_F64 = "l2distance_sq_f64"
 )
 
-// XCallFunction runs one XCall SDK kernel as a strict, fixed-width-result
-// builtin. Its output vector is owned by the SDK; free releases it.
+// XCallFunction runs one XCall SDK kernel as a strict, float64-result
+// builtin, through an instance of the native runtime (xcall.Native). The
+// instance owns the output vector; Free releases it.
 type XCallFunction struct {
 	name string
-	fn   xcall.Func
-	// bound is set once fn is looked up for the session's cl_runtime.
+	nat  xcall.Native
+	// bound is set once the kernel is looked up for the session's cl_runtime.
 	bound bool
 	in    []xcall.Vector
 	views []vector.NativeView
 	out   []xcall.Vector
+	// view is the read-only vector Output returns over out[0].
+	view vector.Vector
 }
+
+var _ CallableOp = (*XCallFunction)(nil)
 
 func newXCallFunction(name string) *XCallFunction {
 	return &XCallFunction{name: name}
 }
 
-// newXCallOp is an overload's newOpWithFree for an XCall kernel.
-func newXCallOp(name string) func() (executeLogicOfOverload, executeResetOfOverload, executeFreeOfOverload, executeRetainedBytesOfOverload) {
-	return func() (executeLogicOfOverload, executeResetOfOverload, executeFreeOfOverload, executeRetainedBytesOfOverload) {
-		f := newXCallFunction(name)
-		return f.XCall, f.reset, f.free, f.retainedBytes
-	}
+// newXCallOp is an overload's newCallableOp for an XCall kernel.
+func newXCallOp(name string) func() CallableOp {
+	return func() CallableOp { return newXCallFunction(name) }
 }
 
 func (f *XCallFunction) bind(proc *process.Process) error {
@@ -71,43 +73,44 @@ func (f *XCallFunction) bind(proc *process.Process) error {
 		}
 		rt = s
 	}
-	if f.fn, err = xcall.Lookup(f.name, rt); err != nil {
+	fn, err := xcall.Lookup(f.name, rt)
+	if err != nil {
 		return err
 	}
+	f.nat.SetFunc(fn)
 	f.bound = true
 	return nil
 }
 
-// reset readies f for another execution, which may run under a different
-// cl_runtime. The SDK's buffers are kept for reuse.
-func (f *XCallFunction) reset() error {
+// Reset ends the statement: the kernel's instance is closed, and the next
+// execution, which may run under another cl_runtime, binds again. The output
+// buffers are kept for reuse.
+func (f *XCallFunction) Reset() error {
+	f.nat.Reset()
+	f.view = vector.Vector{}
 	f.bound = false
 	return nil
 }
 
-// free returns the SDK's output buffers.
-func (f *XCallFunction) free() error {
-	xcall.FreeVecs(f.out)
+// Free closes the instance and returns the output buffers.
+func (f *XCallFunction) Free() error {
+	f.view = vector.Vector{}
+	f.nat.Free()
 	return nil
 }
 
-func (f *XCallFunction) retainedBytes() uint64 {
-	return xcall.RetainedBytes(f.out)
+// Strict: the kernels return NULL for a row with a NULL argument.
+func (f *XCallFunction) Strict() bool { return true }
+
+func (f *XCallFunction) RetainedBytes() uint64 {
+	return f.nat.RetainedBytes()
 }
 
-// XCall evaluates the kernel over one batch. The result is float64.
-func (f *XCallFunction) XCall(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-	rs := vector.MustFunctionResult[float64](result)
-	for _, v := range ivecs {
-		if v.IsConstNull() {
-			rs.AddNullRange(0, uint64(length))
-			return nil
-		}
-	}
+// call runs the kernel over every row of ivecs into out[0].
+func (f *XCallFunction) call(ivecs []*vector.Vector, proc *process.Process, length int) error {
 	if err := f.bind(proc); err != nil {
 		return err
 	}
-
 	if f.in == nil {
 		f.in = make([]xcall.Vector, len(ivecs))
 		f.views = make([]vector.NativeView, len(ivecs))
@@ -117,23 +120,52 @@ func (f *XCallFunction) XCall(ivecs []*vector.Vector, result vector.FunctionResu
 		f.views[i] = f.in[i].SetInput(v)
 	}
 	f.out[0].SetOutput(types.T_float64.ToType(), length)
-	err := f.fn.Call(f.in, f.out)
+	err := f.nat.Call(proc.Ctx, f.in, f.out)
 	runtime.KeepAlive(ivecs)
 	clear(f.views)
 	if err != nil {
 		return err
 	}
+	if f.out[0].Float64s(length) == nil {
+		return moerr.NewInternalErrorNoCtxf("xcall %s: output has fewer than %d rows", f.name, length)
+	}
+	return nil
+}
 
+// Output evaluates every row and returns the kernel's output itself, as a
+// read-only vector valid until the next call, Reset or Free. The kernel
+// computes the NULLs, a constant NULL argument included.
+func (f *XCallFunction) Output(ivecs []*vector.Vector, proc *process.Process, length int) (*vector.Vector, error) {
+	if err := f.call(ivecs, proc, length); err != nil {
+		return nil, err
+	}
+	words, nbits := f.out[0].NullWords()
+	if err := vector.ReferenceInto(&f.view, types.T_float64.ToType(), length,
+		f.out[0].DataBytes(), nil, words, nbits); err != nil {
+		return nil, err
+	}
+	// The C kernels accumulate in double and report success whatever comes out, so a result the
+	// Go l2_distance rejects can reach SQL through the _xc overload. Enforce the same contract
+	// where the values cross back into Go, as the usearch and cuVS boundaries do.
+	if err := checkXCallDistanceDomain(f.name, &f.view, length); err != nil {
+		return nil, err
+	}
+	return &f.view, nil
+}
+
+// Eval evaluates the kernel over one batch into result, copying the output:
+// the executor uses it to fold constants and for partial selections.
+func (f *XCallFunction) Eval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	rs := vector.MustFunctionResult[float64](result)
+	if err := f.call(ivecs, proc, length); err != nil {
+		return err
+	}
 	resultVec := rs.GetResultVector()
 	vals := vector.MustFixedColNoTypeCheck[float64](resultVec)
 	if len(vals) < length {
 		return moerr.NewInternalErrorNoCtxf("xcall %s: result has %d rows, want %d", f.name, len(vals), length)
 	}
-	out := f.out[0].Float64s(length)
-	if out == nil {
-		return moerr.NewInternalErrorNoCtxf("xcall %s: output has fewer than %d rows", f.name, length)
-	}
-	copy(vals[:length], out)
+	copy(vals[:length], f.out[0].Float64s(length))
 	if f.out[0].HasNulls() {
 		for i := 0; i < length; i++ {
 			if f.out[0].IsNull(i) {
@@ -141,9 +173,6 @@ func (f *XCallFunction) XCall(ivecs []*vector.Vector, result vector.FunctionResu
 			}
 		}
 	}
-	// The C kernels accumulate in double and report success whatever comes out, so a result the
-	// Go l2_distance rejects can reach SQL through the _xc overload. Enforce the same contract
-	// where the values cross back into Go, as the usearch and cuVS boundaries do.
 	return checkXCallDistanceDomain(f.name, resultVec, length)
 }
 

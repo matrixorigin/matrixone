@@ -76,6 +76,10 @@ type Analyzer interface {
 type ParquetProfileStats struct {
 	Files                             int64
 	RowGroups                         int64
+	RowGroupsPruned                   int64
+	PageIndexRowsSkipped              int64
+	PageIndexGroupsPruned             int64
+	BloomGroupsPruned                 int64
 	RowsRead                          int64
 	BytesRead                         int64
 	PrefetchBytes                     int64
@@ -170,35 +174,6 @@ func MeasureFilesystemWait[T any](analyzer Analyzer, fn func() (T, error)) (T, e
 	return MeasureWait(analyzer, resource.WaitFilesystem, fn)
 }
 
-// MeasureFilesystemWaitExcluding records a storage boundary that invokes a
-// synchronous active-work callback. excluded is accumulated by that callback;
-// only the remaining duration is classified as filesystem wait.
-func MeasureFilesystemWaitExcluding[T any](
-	analyzer Analyzer,
-	excluded *time.Duration,
-	fn func() (T, error),
-) (ret T, err error) {
-	start := time.Now()
-	var excludedBefore time.Duration
-	if excluded != nil {
-		excludedBefore = *excluded
-	}
-	defer func() {
-		duration := time.Since(start)
-		if excluded != nil {
-			excludedDuration := *excluded - excludedBefore
-			if excludedDuration < 0 || excludedDuration > duration {
-				analyzer.GetOpStats().ResourceQuality |= resource.QualityInvariantFailure
-				duration = 0
-			} else {
-				duration -= excludedDuration
-			}
-		}
-		stopAnalyzerWaitDuration(analyzer, duration, resource.WaitFilesystem)
-	}()
-	return fn()
-}
-
 // MeasureFilesystemWaitErr is the error-only form of MeasureFilesystemWait.
 func MeasureFilesystemWaitErr(analyzer Analyzer, fn func() error) error {
 	_, err := MeasureFilesystemWait(analyzer, func() (struct{}, error) {
@@ -264,6 +239,10 @@ func (stats ParquetProfileStats) Empty() bool {
 func (stats *ParquetProfileStats) Add(delta ParquetProfileStats) {
 	stats.Files += delta.Files
 	stats.RowGroups += delta.RowGroups
+	stats.RowGroupsPruned += delta.RowGroupsPruned
+	stats.PageIndexRowsSkipped += delta.PageIndexRowsSkipped
+	stats.PageIndexGroupsPruned += delta.PageIndexGroupsPruned
+	stats.BloomGroupsPruned += delta.BloomGroupsPruned
 	stats.RowsRead += delta.RowsRead
 	stats.BytesRead += delta.BytesRead
 	stats.PrefetchBytes += delta.PrefetchBytes
@@ -690,6 +669,10 @@ func (opAlyzr *operatorAnalyzer) AddParquetProfile(stats ParquetProfileStats) {
 
 	opAlyzr.opStats.ParquetFiles += stats.Files
 	opAlyzr.opStats.ParquetRowGroups += stats.RowGroups
+	opAlyzr.opStats.ParquetRowGroupsPruned += stats.RowGroupsPruned
+	opAlyzr.opStats.ParquetPageIndexRowsSkipped += stats.PageIndexRowsSkipped
+	opAlyzr.opStats.ParquetPageIndexGroupsPruned += stats.PageIndexGroupsPruned
+	opAlyzr.opStats.ParquetBloomGroupsPruned += stats.BloomGroupsPruned
 	opAlyzr.opStats.ParquetRowsRead += stats.RowsRead
 	opAlyzr.opStats.ParquetBytesRead += stats.BytesRead
 	opAlyzr.opStats.ParquetPrefetchBytes += stats.PrefetchBytes
@@ -774,6 +757,10 @@ type OperatorStats struct {
 
 	ParquetFiles                      int64 `json:"ParquetFiles,omitempty"`
 	ParquetRowGroups                  int64 `json:"ParquetRowGroups,omitempty"`
+	ParquetRowGroupsPruned            int64 `json:"ParquetRowGroupsPruned,omitempty"`
+	ParquetPageIndexRowsSkipped       int64 `json:"ParquetPageIndexRowsSkipped,omitempty"`
+	ParquetPageIndexGroupsPruned      int64 `json:"ParquetPageIndexGroupsPruned,omitempty"`
+	ParquetBloomGroupsPruned          int64 `json:"ParquetBloomGroupsPruned,omitempty"`
 	ParquetRowsRead                   int64 `json:"ParquetRowsRead,omitempty"`
 	ParquetBytesRead                  int64 `json:"ParquetBytesRead,omitempty"`
 	ParquetPrefetchBytes              int64 `json:"ParquetPrefetchBytes,omitempty"`
@@ -1041,6 +1028,18 @@ func (ps *OperatorStats) String() string {
 	}
 	if ps.ParquetRowGroups > 0 {
 		dynamicAttrs = append(dynamicAttrs, fmt.Sprintf("ParquetRowGroups:%d ", ps.ParquetRowGroups))
+	}
+	if ps.ParquetRowGroupsPruned > 0 {
+		dynamicAttrs = append(dynamicAttrs, fmt.Sprintf("ParquetRowGroupsPruned:%d ", ps.ParquetRowGroupsPruned))
+	}
+	if ps.ParquetBloomGroupsPruned > 0 {
+		dynamicAttrs = append(dynamicAttrs, fmt.Sprintf("ParquetBloomGroupsPruned:%d ", ps.ParquetBloomGroupsPruned))
+	}
+	if ps.ParquetPageIndexGroupsPruned > 0 {
+		dynamicAttrs = append(dynamicAttrs, fmt.Sprintf("ParquetPageIndexGroupsPruned:%d ", ps.ParquetPageIndexGroupsPruned))
+	}
+	if ps.ParquetPageIndexRowsSkipped > 0 {
+		dynamicAttrs = append(dynamicAttrs, fmt.Sprintf("ParquetPageIndexRowsSkipped:%d ", ps.ParquetPageIndexRowsSkipped))
 	}
 	if ps.ParquetRowsRead > 0 {
 		dynamicAttrs = append(dynamicAttrs, fmt.Sprintf("ParquetRowsRead:%d ", ps.ParquetRowsRead))

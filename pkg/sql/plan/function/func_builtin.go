@@ -313,13 +313,16 @@ func builtInCurrentTime(ivecs []*vector.Vector, result vector.FunctionResultWrap
 	// Get scale from optional parameter (default 0 for TIME type)
 	scale := int32(0)
 	if len(ivecs) == 1 && !ivecs[0].IsConstNull() {
-		scale = int32(vector.MustFixedColWithTypeCheck[int64](ivecs[0])[0])
-		// Clamp scale to valid range [0, 6]
-		if scale < 0 {
-			scale = 0
-		} else if scale > 6 {
-			scale = 6
+		rawScale := vector.MustFixedColWithTypeCheck[int64](ivecs[0])[0]
+		if rawScale > 6 {
+			return moerr.NewErrTooBigPrecision(proc.Ctx, rawScale, "curtime", 6)
 		}
+		// Preserve the existing negative behavior before narrowing, so every
+		// accepted scale is representable and within [0, 6].
+		if rawScale < 0 {
+			rawScale = 0
+		}
+		scale = int32(rawScale)
 	}
 	rs.TempSetType(types.New(types.T_time, 0, scale))
 
@@ -579,19 +582,40 @@ func columnDefaultValue(def *plan.Default) []byte {
 			return functionUtil.QuickStrToBytes(rendered)
 		}
 	}
-	n := len(origin)
-	if n < 2 || origin[0] != '\'' || origin[n-1] != '\'' {
-		return functionUtil.QuickStrToBytes(origin)
+	raw := functionUtil.QuickStrToBytes(origin)
+	if origin[0] != '\'' && origin[0] != '(' {
+		return raw
 	}
-	// OriginString uses the persisted formatter's escapes, independently of
-	// the querying session's SQL mode. Keep lexical decoding with its owner.
+
+	// Decode only a complete literal or a literal followed by COLLATE.
+	// The persisted formatter's escapes are independent of the reader's SQL mode.
 	scanner := mysql.NewScanner(dialect.MYSQL, origin)
 	defer mysql.PutScanner(scanner)
-	token, value := scanner.Scan()
-	if token != mysql.STRING || scanner.Pos != n {
-		return functionUtil.QuickStrToBytes(origin)
+	wrapped := origin[0] == '('
+	if wrapped {
+		scanner.Scan()
 	}
-	// A decoded empty literal is a non-NULL value, unlike an absent default.
+	token, value := scanner.Scan()
+	if token != mysql.STRING {
+		return raw
+	}
+	if !wrapped && scanner.Pos == len(origin) {
+		return []byte(value)
+	}
+	if wrapped {
+		token, _ = scanner.Scan()
+		if token != ')' {
+			return raw
+		}
+	}
+	token, _ = scanner.Scan()
+	if token != mysql.COLLATE {
+		return raw
+	}
+	token, _ = scanner.Scan()
+	if scanner.Pos != len(origin) || (token != mysql.ID && token != mysql.QUOTE_ID && token != mysql.STRING && token != mysql.BINARY) {
+		return raw
+	}
 	return []byte(value)
 }
 

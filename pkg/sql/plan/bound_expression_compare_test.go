@@ -218,7 +218,7 @@ func TestProjectedBoundExpressionProtobuf(t *testing.T) {
 				func(e *planpb.Expr) {
 					if f := e.GetF(); f != nil {
 						f.XXX_unrecognized = unknown
-						f.AggConfig = []byte{1}
+						f.AggConfig = testOrderedGroupConcatConfig()
 						f.Func = &planpb.ObjectRef{Obj: 1, XXX_unrecognized: unknown}
 					}
 				},

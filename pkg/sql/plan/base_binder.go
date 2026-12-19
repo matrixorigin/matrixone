@@ -163,6 +163,12 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 	case *tree.FuncExpr:
 		expr, err = b.bindFuncExpr(exprImpl, depth, isRoot)
 
+	case *tree.ValueOf:
+		expr, err = b.bindValueOf(exprImpl, depth, isRoot)
+
+	case *boundAst:
+		expr = exprImpl.take()
+
 	case *tree.RangeCond:
 		expr, err = b.bindRangeCond(exprImpl, depth, isRoot)
 
@@ -456,6 +462,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		expr, err = b.bindFuncExprImplByAstExpr("isnotfalse", []tree.Expr{exprImpl.Expr}, depth)
 
 	case *tree.Tuple:
+		if exprImpl, err = b.spreadTuple(exprImpl, depth); err != nil {
+			return
+		}
 		exprs := make([]*Expr, 0, len(exprImpl.Exprs))
 		var planItem *Expr
 		for _, astItem := range exprImpl.Exprs {
@@ -1049,6 +1058,16 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 	}
 
 	if colPos != NotFound {
+		if b.builder != nil && b.builder.queryPublication != nil {
+			if err = b.builder.queryPublication.recordColumn(relPos, colPos, b.builder.compCtx); err != nil {
+				return nil, err
+			}
+			if typ != nil && typ.NotNullable && b.ctx.nullExtendedTags[relPos] {
+				nullable := *typ
+				nullable.NotNullable = false
+				typ = &nullable
+			}
+		}
 		b.boundCols = append(b.boundCols, boundColumn{
 			name:      table + "." + col,
 			relation:  relPos,
@@ -2990,6 +3009,10 @@ func bindingColumnType(binding *Binding, col string) (Type, bool) {
 }
 
 func (b *baseBinder) bindComparisonExpr(astExpr *tree.ComparisonExpr, depth int32, isRoot bool) (*Expr, error) {
+	astExpr, err := b.rowComparison(astExpr, depth)
+	if err != nil {
+		return nil, err
+	}
 	var op string
 	leftAst := unwrapParenExpr(astExpr.Left)
 	rightAst := unwrapParenExpr(astExpr.Right)
@@ -3432,7 +3455,7 @@ func (b *baseBinder) bindQuantifiedComparison(left, right *Expr, kind plan.Subqu
 	_, inner := b.subqueryNodeAndContext(right)
 	if sub.Typ == plan.SubqueryRef_SCALAR && sub.RowSize == 1 && inner != nil && inner.isCorrelated &&
 		left.GetList() == nil && b.builder.exactlyOneRow(sub.NodeId) && !hasSubquery(left) &&
-		canRestoreAggregateResults(inner.aggregates) && !b.builder.planSubtreeContainsVolatile(sub.NodeId) {
+		canRestoreAggregateResults(inner.aggregates) && !b.builder.planSubtreeContainsVolatile(sub.NodeId, nil) {
 		inner.scalarizedQuantifier = true
 		// A positive literal LIMIT with no offset cannot discard this row.
 		// Remove it before scalar decorrelation tries to partition the input.
@@ -3777,6 +3800,27 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	astExpr, err := b.spreadArgs(astExpr, funcName, depth)
+	if err != nil {
+		return nil, err
+	}
+	if len(astExpr.OrderBy) != 0 && !astExpr.WithinGroup && !strings.EqualFold(funcName, NameGroupConcat) {
+		// Only GROUP_CONCAT and user-defined aggregates take an ORDER BY of
+		// their own.
+		if isUda, err := b.isUdaCall(funcName); err != nil {
+			return nil, err
+		} else if !isUda {
+			return nil, moerr.NewSyntaxErrorf(b.GetContext(), "%s takes no ORDER BY", funcName)
+		}
+	}
+	if astExpr.WindowSpec != nil && !function.GetFunctionIsWinFunByName(funcName) {
+		// Only window functions and user-defined aggregates take an OVER.
+		if isUda, err := b.isUdaCall(funcName); err != nil {
+			return nil, err
+		} else if !isUda {
+			return nil, moerr.NewSyntaxErrorf(b.GetContext(), "%s is not a window function", funcName)
+		}
+	}
 	if function.IsScriptUdfBuiltin(funcName) {
 		// These run whatever body they are given. Only bindScriptUdf, after
 		// resolving the catalog revision and recording it as a plan
@@ -3865,6 +3909,17 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		}
 	}
 
+	if isUda, err := b.isUdaCall(funcName); err != nil {
+		return nil, err
+	} else if isUda {
+		// The grammar has no DISTINCT for a name that is not a builtin
+		// aggregate.
+		if astExpr.WindowSpec != nil {
+			return b.impl.BindWinFunc(funcName, astExpr, depth, isRoot)
+		}
+		return b.impl.BindAggFunc(funcName, astExpr, depth, isRoot)
+	}
+
 	if function.GetFunctionIsAggregateByName(funcName) && astExpr.WindowSpec == nil {
 
 		expr, err := b.impl.BindAggFunc(funcName, astExpr, depth, isRoot)
@@ -3878,7 +3933,6 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 	} else if function.GetFunctionIsWinFunByName(funcName) {
 		return b.impl.BindWinFunc(funcName, astExpr, depth, isRoot)
 	}
-
 	expr, err := b.bindFuncExprImplByAstExpr(funcName, astExpr.Exprs, depth)
 	if err == nil && strings.EqualFold(funcName, "json_merge") {
 		appendJSONMergeWarning(b.GetContext(), astExpr)
@@ -4816,8 +4870,13 @@ func (b *baseBinder) coerceJSONNumericAggregateArg(
 
 func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr, depth int32) (*plan.Expr, error) {
 	expr, err := b.bindFuncExprImplByAstExprInner(name, astArgs, depth)
-	if err == nil && name == "coalesce" && b.builder != nil && isMixedDomainCoalesce(expr) {
-		b.builder.mixedDomainCoalesce = true
+	if err == nil && b.builder != nil {
+		switch name {
+		case "coalesce", "case", "if", "iff", "ifnull", "nullif":
+			b.builder.binarySelectors = b.builder.binarySelectors || selectsTextArm(expr)
+		case "hex":
+			b.preserveProjectedTextHexWidth(expr)
+		}
 	}
 	return expr, err
 }
@@ -5634,6 +5693,11 @@ func (builder *QueryBuilder) validateZeroScalarSpecialSources(sources map[int32]
 }
 
 func (b *baseBinder) resolveIndexViewUdf(name string, args []*Expr) (*function.Udf, error) {
+	// As in MySQL, a new partition expression calls built-in functions only:
+	// a user-defined function's body can change after the table is created.
+	if p, ok := b.impl.(*PartitionBinder); ok && !p.stored {
+		return nil, moerr.NewPartitionFunctionIsNotAllowed(b.GetContext())
+	}
 	compiler := b.builder.compCtx
 	if restricted, ok := compiler.(interface{ IndexMaintenanceRestricted() bool }); ok && restricted.IndexMaintenanceRestricted() {
 		if resolver, ok := compiler.(ViewUdfResolver); ok {
@@ -6349,6 +6413,13 @@ func bindFuncExprImplUdf(
 	if udf == nil {
 		return nil, moerr.NewNotSupportedf(b.GetContext(), "function '%s'", name)
 	}
+	if IsTableUdfRetType(udf.RetType) {
+		return nil, moerr.NewInvalidInputf(b.GetContext(), "%s is a table function; call it in a FROM clause", name)
+	}
+	returnValues, valueIndex, err := selectUdfValue(b, name, udf, b.takeValueSelection(astArgs))
+	if err != nil {
+		return nil, err
+	}
 	if defines.IsPublicationViewBinding(b.GetContext()) {
 		// A selected UDF is forbidden during publication-view validation,
 		// regardless of its arguments or any planner rewrite they trigger.
@@ -6429,6 +6500,23 @@ func bindFuncExprImplUdf(
 				stmt.Free()
 			}
 		}()
+		var valueQuery *tree.Select
+		if returnValues != nil {
+			// select e1, ..., eN: value k is column k of the body.
+			if valueQuery, err = selectSQLUdfValue(b.GetContext(), name, substmts, queryBody, len(returnValues), valueIndex); err != nil {
+				return nil, err
+			}
+			bound := validateBoundResult
+			validateBoundResult = func(expr *plan.Expr) (*plan.Expr, error) {
+				declared := returnValues[valueIndex].Type()
+				if !makeTypeByPlan2Expr(expr).Eq(declared) {
+					if expr, err = appendCastBeforeExpr(b.GetContext(), expr, makePlan2Type(&declared)); err != nil {
+						return nil, err
+					}
+				}
+				return bound(expr)
+			}
+		}
 		if requiresUDFSourceValidation {
 			used := make(map[*plan.Expr]struct{}, len(udfArgs))
 			for _, arg := range udfArgs {
@@ -6495,19 +6583,32 @@ func bindFuncExprImplUdf(
 			}
 			return validateBoundResult(expr)
 		}
-		expr, err := b.impl.BindSubquery(tree.NewSubquery(substmts[0], false), false)
+		query := substmts[0]
+		if valueQuery != nil {
+			if scalar, ok := b.builder.sqlUdfValueScalar(valueQuery); ok {
+				// select ek alone is ek: bind it in place, as an expression
+				// body, so an aggregate or table function can call it.
+				expr, err := b.impl.BindExpr(scalar, depth, false)
+				if err != nil {
+					return nil, err
+				}
+				return validateBoundResult(expr)
+			}
+			query = valueQuery
+		}
+		expr, err := b.impl.BindSubquery(tree.NewSubquery(query, false), false)
 		if err != nil {
 			return nil, err
 		}
 		return validateBoundResult(expr)
 	case string(tree.PYTHON):
-		expr, err := b.bindPythonUdf(udf, astArgs, depth)
+		expr, err := b.bindPythonUdf(udf, astArgs, depth, returnValues, valueIndex)
 		if err != nil {
 			return nil, err
 		}
 		return expr, nil
-	case string(tree.STARLARK), string(tree.JQ):
-		expr, err := b.bindScriptUdf(udf, boundArgs)
+	case string(tree.STARLARK), string(tree.JQ), string(tree.C), string(tree.LIB):
+		expr, err := b.bindScriptUdf(udf, boundArgs, returnValues, valueIndex)
 		if err != nil {
 			return nil, err
 		}
@@ -6548,6 +6649,20 @@ func (b *baseBinder) expandSQLUdfArguments(sql string, args []*plan.Expr, sqlMod
 				} else if needsRemap {
 					repeatedErr = moerr.NewNYI(b.GetContext(), "SQL UDF with a repeated correlated scalar LIMIT 0 argument")
 				}
+			}
+			// Copies of a repeated argument refer to the same subquery plan.
+			// Flatten each child only once before its bindings are remapped.
+			if repeatedErr == nil && b.builder != nil && hasSubquery(args[ordinal-1]) {
+				repeatedErr = plan.VisitExprTree(args[ordinal-1], func(e *plan.Expr) error {
+					if e.GetSub() == nil || e.AuxId < 0 {
+						return nil
+					}
+					id, err := b.allocateVolatileExprMemoID()
+					if err == nil {
+						e.AuxId = id
+					}
+					return err
+				})
 			}
 			return "`" + name + "`"
 		}
@@ -7013,14 +7128,20 @@ func correlateSQLUdfArgument(arg *plan.Expr, depth int32) (*plan.Expr, bool) {
 	return expr, correlated
 }
 
-// bindScriptUdf binds a Starlark or jq function call to its built-in
-// (function.ScriptUdfFunctionName): (catalog body, NULL of the return type, arguments cast to the
-// declared types). The revision enters the plan's routine dependencies, so a
-// cached plan is rebuilt after REPLACE or DROP.
-func (b *baseBinder) bindScriptUdf(udf *function.Udf, args []*plan.Expr) (*plan.Expr, error) {
+// bindScriptUdf binds a Starlark or jq function call as a routine call: its
+// arguments are the call's, cast to the declared types, and its RoutineCall
+// carries the catalog body, which the expression executor binds to the
+// language's registered runtime. The call keeps the id of the language's
+// built-in (function.ScriptUdfFunctionID), so the planner sees what it saw
+// before: an internal, volatile call. The revision enters the plan's routine
+// dependencies, so a cached plan is rebuilt after REPLACE or DROP.
+//
+// For value valueIndex (0-based) of a multi-value function, returnValues, the
+// call yields that value, and carries every value's type.
+func (b *baseBinder) bindScriptUdf(udf *function.Udf, args []*plan.Expr, returnValues []function.ReturnValue, valueIndex int) (*plan.Expr, error) {
 	ctx := b.GetContext()
 	label := function.ScriptLanguageLabel(udf.Language)
-	name, err := function.ScriptUdfFunctionName(udf.Language)
+	fid, name, err := function.ScriptUdfFunctionID(udf.Language)
 	if err != nil {
 		return nil, err
 	}
@@ -7028,10 +7149,10 @@ func (b *baseBinder) bindScriptUdf(udf *function.Udf, args []*plan.Expr) (*plan.
 	if err != nil {
 		return nil, moerr.NewInvalidInputf(ctx, "%s routine is not executable: %v", label, err)
 	}
+	// A script call has no call site id: its runtime keeps no state per call
+	// site, and two calls of one function on the same arguments stay the
+	// same expression.
 	if b.builder != nil {
-		if err := b.builder.assignRoutineCallsite(routineCall); err != nil {
-			return nil, moerr.NewInvalidInputf(ctx, "%v", err)
-		}
 		if err := b.builder.recordRoutinePlanDependency(routineCall); err != nil {
 			return nil, moerr.NewInvalidInputf(ctx, "%v", err)
 		}
@@ -7040,25 +7161,37 @@ func (b *baseBinder) bindScriptUdf(udf *function.Udf, args []*plan.Expr) (*plan.
 	if len(argTypes) != len(args) {
 		return nil, moerr.NewInvalidInputf(ctx, "%s routine expects %d arguments, got %d", label, len(argTypes), len(args))
 	}
-	retType := udf.GetRetType()
-	carrier, err := appendCastBeforeExpr(ctx, makePlan2NullConstExprWithType(), makePlan2Type(&retType))
-	if err != nil {
-		return nil, err
-	}
-	callArgs := make([]*plan.Expr, 0, len(args)+2)
-	callArgs = append(callArgs, makePlan2StringConstExprWithType(udf.Body), carrier)
+	callArgs := make([]*plan.Expr, len(args))
 	for i, arg := range args {
 		if !makeTypeByPlan2Expr(arg).Eq(argTypes[i]) {
 			if arg, err = appendCastBeforeExpr(ctx, arg, makePlan2Type(&argTypes[i])); err != nil {
 				return nil, err
 			}
 		}
-		callArgs = append(callArgs, arg)
+		callArgs[i] = arg
 	}
-	return BindFuncExprImplByPlanExpr(ctx, name, callArgs)
+	retType := udf.GetRetType()
+	if returnValues != nil {
+		retType = returnValues[valueIndex].Type()
+	}
+	routineCall.ReturnType = makePlan2Type(&retType)
+	expr := &plan.Expr{
+		Typ: makePlan2Type(&retType),
+		Expr: &plan.Expr_F{F: &plan.Function{
+			Func:        &plan.ObjectRef{Obj: function.EncodeOverloadID(fid, 0), ObjName: name},
+			Args:        callArgs,
+			RoutineCall: routineCall,
+		}},
+	}
+	if returnValues == nil {
+		return expr, nil
+	}
+	return selectFunctionValue(ctx, expr, returnValues, valueIndex)
 }
 
-func (b *baseBinder) bindPythonUdf(udf *function.Udf, astArgs []tree.Expr, depth int32) (*plan.Expr, error) {
+// For value valueIndex (0-based) of a multi-value function, returnValues, the
+// call yields that value, and carries every value's type.
+func (b *baseBinder) bindPythonUdf(udf *function.Udf, astArgs []tree.Expr, depth int32, returnValues []function.ReturnValue, valueIndex int) (*plan.Expr, error) {
 	if len(astArgs) != len(udf.GetArgsType()) {
 		return nil, moerr.NewInvalidInputf(b.GetContext(), "Python routine %s expects %d arguments, got %d", udf.Db, len(udf.GetArgsType()), len(astArgs))
 	}
@@ -7068,6 +7201,18 @@ func (b *baseBinder) bindPythonUdf(udf *function.Udf, astArgs []tree.Expr, depth
 		if err != nil {
 			return nil, err
 		}
+		args[idx] = expr
+	}
+	return b.bindPythonUdfCall(udf, args, returnValues, valueIndex)
+}
+
+// bindPythonUdfCall is bindPythonUdf of bound arguments.
+func (b *baseBinder) bindPythonUdfCall(udf *function.Udf, args []*Expr, returnValues []function.ReturnValue, valueIndex int) (*plan.Expr, error) {
+	if len(args) != len(udf.GetArgsType()) {
+		return nil, moerr.NewInvalidInputf(b.GetContext(), "Python routine %s expects %d arguments, got %d", udf.Db, len(udf.GetArgsType()), len(args))
+	}
+	var err error
+	for idx, expr := range args {
 		required := udf.GetArgsType()[idx]
 		actual := makeTypeByPlan2Expr(expr)
 		if !actual.Eq(required) {
@@ -7105,14 +7250,25 @@ func (b *baseBinder) bindPythonUdf(udf *function.Udf, astArgs []tree.Expr, depth
 			return nil, moerr.NewInvalidInputf(b.GetContext(), "%v", err)
 		}
 	}
-	return &plan.Expr{
-		Typ: *udf.GetRetPlanType(),
+	retType := udf.GetRetPlanType()
+	if returnValues != nil {
+		selected := returnValues[valueIndex].Type()
+		selectedType := makePlan2Type(&selected)
+		retType = &selectedType
+		routineCall.ReturnType = *DeepCopyType(retType)
+	}
+	expr := &plan.Expr{
+		Typ: *retType,
 		Expr: &plan.Expr_F{F: &plan.Function{
 			Func:        &plan.ObjectRef{Obj: function.EncodeOverloadID(function.PYTHON_UDF, 0), ObjName: "python_user_defined_function"},
 			Args:        args,
 			RoutineCall: routineCall,
 		}},
-	}, nil
+	}
+	if returnValues == nil {
+		return expr, nil
+	}
+	return selectFunctionValue(b.GetContext(), expr, returnValues, valueIndex)
 }
 
 func isFindInSetName(name string) bool {
@@ -7615,6 +7771,10 @@ func validateApproxPercentileArgs(ctx context.Context, args []*Expr) error {
 // validateVectorMatmulArgs requires the topk, queries and options arguments of
 // vector_matmul to be non-null constants, parameters or variables.
 func validateVectorMatmulArgs(ctx context.Context, args []*Expr) error {
+	if len(args) == 2 {
+		// The data arguments: the binder took the configuration out.
+		return nil
+	}
 	if len(args) != 4 && len(args) != 5 {
 		return moerr.NewInvalidInputf(ctx, "vector_matmul requires 4 or 5 arguments, got %d", len(args))
 	}
@@ -7674,6 +7834,10 @@ func IsVectorMatmulConfigExpr(expr *Expr) bool {
 // percentile as compile-time configuration, while the first argument is the
 // value expression ordered by WITHIN GROUP.
 func validateOrderedPercentileArgs(ctx context.Context, name string, args []*Expr) error {
+	if len(args) == 1 {
+		// The data argument: the binder took the percentile out.
+		return nil
+	}
 	if len(args) != 2 {
 		return moerr.NewInvalidInputf(ctx, "%s requires a value and a percentile argument", name)
 	}
@@ -7691,6 +7855,10 @@ func validateOrderedPercentileArgs(ctx context.Context, name string, args []*Exp
 // execution-invariant aggregate configuration exactly like the ordered-set
 // percentiles' percentile argument; the value and weight remain row arguments.
 func validateQuantileExactWeightedArgs(ctx context.Context, name string, args []*Expr) error {
+	if len(args) == 2 {
+		// The data arguments: the binder took the level out.
+		return nil
+	}
 	if len(args) != 3 {
 		return moerr.NewInvalidInputf(ctx,
 			"%s requires a value, a weight, and a level argument", name)
@@ -7942,8 +8110,7 @@ func (b *baseBinder) annotateStringDomainSource(
 				source = outputs[col.ColPos]
 			}
 		}
-		if fn := source.GetF(); fn != nil && fn.Func != nil && len(fn.Args) == 1 &&
-			(strings.EqualFold(fn.Func.ObjName, "max") || strings.EqualFold(fn.Func.ObjName, "min")) {
+		if fn := source.GetF(); IsBuiltinFunction(fn, function.MAX, function.MIN) && len(fn.Args) == 1 {
 			// MIN/MAX preserve the selected input's domain and CAST ownership.
 			// Do not summarize an aggregate as an unrelated generic function.
 			source = fn.Args[0]
@@ -8149,7 +8316,8 @@ func stringDomainSourceWitness(source *Expr, domains uint8) *Expr {
 		return DeepCopyExpr(source)
 	}
 	if domains == possibleStringDomainText|possibleStringDomainBinary {
-		if declared := regexpDeclaredStringType(source); declared.Oid == types.T_varbinary && regexpOwnsBinaryCast(source) {
+		declared := regexpDeclaredStringType(source)
+		if declared.Oid == types.T_varbinary && regexpOwnsBinaryCast(source) {
 			// A proven binary CAST declaration is execution-invariant. Preserve
 			// its bound/ownership rather than replacing it with unbounded empty
 			// text/binary leaves. Execution still retains every real marker.
@@ -8165,7 +8333,15 @@ func stringDomainSourceWitness(source *Expr, domains uint8) *Expr {
 			seen: make(map[string]struct{}),
 		}
 		collector.collect(source, make(map[*Expr]struct{}))
-		return collector.witness(source, domains)
+		witness := collector.witness(source, domains)
+		// The summary's empty leaves retain domains but have no width. Carry
+		// the static BLOB declaration alongside them for downstream slices.
+		if declared.Oid == types.T_blob && declared.Width > 0 && len(collector.args) == 0 &&
+			witness.GetPreparedNumeric().GetStringDomainSource() == nil &&
+			!preparedExprStringDomainDependsOnRuntime(source) {
+			ensurePreparedNumericMetadata(witness).StringDomainSource = stringDeclarationWitnessArg(source)
+		}
+		return witness
 	}
 	witness := makePlan2StringConstExprWithType("")
 	witness.Typ = stringDomainWitnessType(source, domains)
@@ -8404,6 +8580,11 @@ func (b *baseBinder) stringSourceHasDeclarationBoundary(expr *Expr, scalarScope 
 		}
 	}
 	if isPreparedStringConditional(expr) {
+		// The common binary type does not materialize a selected text arm.
+		// An explicit COLLATE still owns the whole result.
+		if stringDerivationRank(expr) != 0 && selectedTextValue(expr, nil) {
+			return false
+		}
 		// A bound P/V value owns its frozen row domain; its binary transport
 		// type is not an independent SQL binary declaration. Reuse the result-
 		// operand witness, which excludes predicates and honors explicit casts.
@@ -8459,7 +8640,7 @@ func (b *baseBinder) stringSourceHasDeclarationBoundary(expr *Expr, scalarScope 
 	// DISTINCT, windows and set reconciliation own their declarations even
 	// inside a scalar query; only its row-selection boundary is transparent.
 	if isPreparedSetOperationNode(node.NodeType) || scope != nil && (scope.isDistinct || len(scope.windows) > 0 ||
-		len(scope.groups) > 0 && (expr.GetSub() != nil || scope == scalarScope) && !b.scalarGroupHasSingleInputRow(scope)) {
+		len(scope.groups) > 0 && (expr.GetSub() != nil || scope == scalarScope) && !b.builder.scalarGroupHasSingleInputRow(scope)) {
 		return true
 	}
 	if expr.GetSub() != nil {
@@ -8468,29 +8649,8 @@ func (b *baseBinder) stringSourceHasDeclarationBoundary(expr *Expr, scalarScope 
 		}
 		return b.stringSourceHasDeclarationBoundary(node.ProjectList[0], scope, visiting)
 	}
-	if scalarScope == nil || scope != scalarScope {
-		if scope != nil && (scope.hasHaving || len(scope.groups) > 0 || len(scope.aggregates) > 0) {
-			return true
-		}
-		for current := node; current != nil; {
-			if current.Limit != nil || current.Offset != nil || current.RankOption != nil || isPreparedSetOperationNode(current.NodeType) {
-				return true
-			}
-			switch current.NodeType {
-			case plan.Node_AGG, plan.Node_WINDOW, plan.Node_DISTINCT, plan.Node_MATERIAL, plan.Node_VALUE_SCAN:
-				return true
-			case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_SORT, plan.Node_PARTITION:
-				if len(current.Children) != 1 {
-					break
-				}
-				child := current.Children[0]
-				if child >= 0 && int(child) < len(b.builder.ctxByNode) && b.builder.ctxByNode[child] == scope {
-					current = b.builder.qry.Nodes[child]
-					continue
-				}
-			}
-			break
-		}
+	if (scalarScope == nil || scope != scalarScope) && b.builder.queryBlockOwnsStringDeclaration(node, scope) {
+		return true
 	}
 	if int(pos) < len(node.ProjectList) && node.ProjectList[pos] != expr {
 		return b.stringSourceHasDeclarationBoundary(node.ProjectList[pos], scalarScope, visiting)
@@ -8498,30 +8658,79 @@ func (b *baseBinder) stringSourceHasDeclarationBoundary(expr *Expr, scalarScope 
 	return false
 }
 
+// queryBlockOwnsStringDeclaration inspects relational boundaries within one
+// bound query block, before optimizations such as LIMIT pushdown.
+func (builder *QueryBuilder) queryBlockOwnsStringDeclaration(node *Node, scope *BindContext) bool {
+	if scope != nil && (scope.hasHaving || len(scope.groups) > 0 || len(scope.aggregates) > 0) {
+		return true
+	}
+	for current := node; current != nil; {
+		if current.Limit != nil || current.Offset != nil || current.RankOption != nil || isPreparedSetOperationNode(current.NodeType) {
+			return true
+		}
+		switch current.NodeType {
+		case plan.Node_AGG, plan.Node_WINDOW, plan.Node_DISTINCT, plan.Node_MATERIAL, plan.Node_VALUE_SCAN:
+			return true
+		case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_SORT, plan.Node_PARTITION:
+			if len(current.Children) != 1 {
+				break
+			}
+			child := current.Children[0]
+			if child >= 0 && int(child) < len(builder.ctxByNode) && builder.ctxByNode[child] == scope {
+				current = builder.qry.Nodes[child]
+				continue
+			}
+		}
+		break
+	}
+	return false
+}
+
 // A scalar GROUP BY can disappear when its direct scan is fixed to at most
 // one row. Reuse strict physical key proofs, not GROUP BY's logical FD cache.
-func (b *baseBinder) scalarGroupHasSingleInputRow(scope *BindContext) bool {
+func (builder *QueryBuilder) scalarGroupHasSingleInputRow(scope *BindContext) bool {
 	if !scope.fullGroupByInputReady || len(scope.bindings) != 1 || scope.groupingFuncAllowed {
 		return false
 	}
 	binding := scope.bindings[0]
-	if binding == nil || binding.nodeId < 0 || int(binding.nodeId) >= len(b.builder.qry.Nodes) {
+	if binding == nil || binding.nodeId < 0 || int(binding.nodeId) >= len(builder.qry.Nodes) {
 		return false
 	}
-	scan := b.builder.qry.Nodes[binding.nodeId]
+	scan := builder.qry.Nodes[binding.nodeId]
 	if scan == nil || scan.NodeType != plan.Node_TABLE_SCAN || len(scan.BindingTags) != 1 || scan.BindingTags[0] != binding.tag {
 		return false
 	}
 	for _, key := range sqlEqualityCompatibleScanUniqueKeys(scan.TableDef) {
 		complete := true
 		for _, pos := range key.columnPositions {
-			if !filterListHasSingleValueEqualityOnCol(scope.whereFilters, binding.tag, pos) {
+			if !filterListFixesKeyColumn(scope.whereFilters, binding.tag, pos, scan.TableDef.Cols[pos].Typ) {
 				complete = false
 				break
 			}
 		}
 		if complete {
 			return true
+		}
+	}
+	return false
+}
+
+// A statement-stable operand alone does not prove a unique lookup. The
+// comparison must preserve the stored key's identity, including fractional
+// precision: two DATETIME(6) keys can match the same TIMESTAMP(0) value.
+func filterListFixesKeyColumn(filters []*Expr, tag, pos int32, stored Type) bool {
+	for _, filter := range filters {
+		fn := filter.GetF()
+		args := fn.GetArgs()
+		if fn.GetFunc().GetObjName() != "=" || len(args) != 2 || args[0] == nil || args[1] == nil ||
+			!sqlEqualityJoinUsesOneIdentityDomain(args[0].Typ, args[1].Typ) || args[0].Typ.Scale != args[1].Typ.Scale {
+			continue
+		}
+		for side, arg := range args {
+			if exprIsCol(arg, tag, pos) && fullGroupBySameValueType(arg.Typ, stored) &&
+				isMySQLFullGroupBySingleValueExpr(args[1-side]) {
+				return true
+			}
 		}
 	}
 	return false
@@ -8753,8 +8962,8 @@ func (c *stringDomainWitnessCollector) collectResult(expr *Expr, visited map[*Ex
 		return
 	}
 	visited[expr] = struct{}{}
-	if metadata := expr.GetPreparedNumeric(); expr.GetF() == nil && metadata != nil && metadata.StringDomainSource != nil {
-		c.collectResult(metadata.StringDomainSource, visited, declaration)
+	if source := stringDomainWitness(expr); expr.GetF() == nil && source != nil {
+		c.collectResult(source, visited, declaration)
 		return
 	}
 	if expr.GetP() != nil || expr.GetV() != nil {
@@ -8821,7 +9030,7 @@ func (c *stringDomainWitnessCollector) collectResult(expr *Expr, visited map[*Ex
 		return
 	}
 	if declaration && name == "case" {
-		if source := expr.GetPreparedNumeric().GetStringDomainSource(); source != nil {
+		if source := stringDomainWitness(expr); source != nil {
 			c.collectResult(source, visited, declaration)
 			return
 		}
@@ -8925,7 +9134,7 @@ func preparedExprStringDomainDependsOnRuntime(expr *plan.Expr) bool {
 	}
 	// Real functions keep runtime dependencies in Args; their metadata is
 	// only a local declaration, not another dependency tree.
-	if source := expr.GetPreparedNumeric().GetStringDomainSource(); expr.GetF() == nil && source != nil {
+	if source := stringDomainWitness(expr); expr.GetF() == nil && source != nil {
 		return preparedExprStringDomainDependsOnRuntime(source)
 	}
 	return expr.GetP() != nil || expr.GetV() != nil ||
@@ -8956,7 +9165,7 @@ func preparedFunctionStringDomainDependsOnRuntimeParam(expr *plan.Expr) bool {
 	if expr == nil {
 		return false
 	}
-	if source := expr.GetPreparedNumeric().GetStringDomainSource(); expr.GetF() == nil && source != nil {
+	if source := stringDomainWitness(expr); expr.GetF() == nil && source != nil {
 		return preparedExprStringDomainDependsOnRuntime(source)
 	}
 	fn := expr.GetF()
@@ -10958,6 +11167,11 @@ func bindFuncExprImplByPlanExpr(
 				} else if mysqlNumericPrefixBitwiseArg(name, idx, len(args), argsType[idx], castType) ||
 					mysqlNumericPrefixFunctionArg(name, idx, len(args), argsType[idx], castType) {
 					args[idx], err = appendComparisonCastBeforeExpr(ctx, args[idx], typ)
+				} else if (name == "lag" || name == "lead") && argsType[idx].Oid == types.T_json && castType.Oid == types.T_blob {
+					// Only this value/default boundary needs JSON's serialized document.
+					// An implicit JSON string cast would remove quotes, while a JSON
+					// result would encode the binary branch as base64.
+					args[idx], err = appendExplicitCastBeforeExpr(ctx, args[idx], typ)
 				} else {
 					args[idx], err = appendCastBeforeExpr(ctx, args[idx], typ)
 				}
@@ -11056,8 +11270,23 @@ func isXMLXPathConstant(expr *Expr) bool {
 // parameter requires its full type domain. An unrepresentable exact domain
 // is an error, not permission to fall back to a narrowing cast.
 func reconcileLagLeadDefaultType(ctx context.Context, defaultExpr *Expr, valueArg, defaultArg types.Type) (types.Type, bool, error) {
-	if valueArg.Oid == types.T_any || defaultArg.Oid == types.T_any {
+	if valueArg.Oid == types.T_any {
+		if defaultArg.Oid == types.T_any {
+			return types.Type{}, false, nil
+		}
+		// A domainless value NULL does not require a TEXT result. The typed
+		// default supplies the only value domain and therefore the result type.
+		valueArg = defaultArg
+	} else if defaultArg.Oid == types.T_any {
+		// Keep the historical value-domain handling for a domainless default.
 		return types.Type{}, false, nil
+	}
+	if (valueArg.Oid == types.T_json && (defaultArg.Oid == types.T_binary || defaultArg.Oid == types.T_varbinary || defaultArg.Oid == types.T_blob)) ||
+		(defaultArg.Oid == types.T_json && (valueArg.Oid == types.T_binary || valueArg.Oid == types.T_varbinary || valueArg.Oid == types.T_blob)) {
+		// JSON's binary casts preserve an opaque payload when JSON is the result.
+		// A binary common domain instead carries the serialized JSON document and
+		// the other branch's original bytes, including non-UTF-8 and NUL bytes.
+		return types.New(types.T_blob, 0, 0), true, nil
 	}
 	valueWidth, valueTemporal := temporalDisplayWidthForVarchar(valueArg)
 	defaultWidth, defaultTemporal := temporalDisplayWidthForVarchar(defaultArg)
@@ -11546,8 +11775,8 @@ func possibleStringDomainsForExpr(expr *plan.Expr) uint8 {
 		return domains
 	}
 
-	if metadata := expr.GetPreparedNumeric(); expr.GetF() == nil && metadata != nil && metadata.StringDomainSource != nil {
-		sourceDomains := possibleStringDomainsForExpr(metadata.StringDomainSource)
+	if source := stringDomainWitness(expr); expr.GetF() == nil && source != nil {
+		sourceDomains := possibleStringDomainsForExpr(source)
 		if sourceDomains != 0 {
 			return sourceDomains
 		}

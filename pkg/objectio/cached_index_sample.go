@@ -42,7 +42,11 @@ func tryCachedObjectBlocks(ctx context.Context, location Location, maxBlocks int
 		return cachedObjectBlocks{}, false
 	}
 	defer raw.Release()
-	if len(raw) < IOEntryHeaderSize+metaHeaderLen {
+	return parseObjectDataBlocks(raw, location, maxBlocks)
+}
+
+func parseObjectDataBlocks(raw []byte, location Location, maxBlocks int) (cachedObjectBlocks, bool) {
+	if len(location) != LocationLen || len(raw) < IOEntryHeaderSize+metaHeaderLen {
 		return cachedObjectBlocks{}, false
 	}
 	header := DecodeIOEntryHeader(raw)
@@ -157,7 +161,7 @@ func ReadCachedInt32Rows(
 	ioVec := fileservice.IOVector{FilePath: name, Entries: entries[:numCols]}
 	for i := range ioVec.Entries {
 		extent := Extent(block.Extents[i][:])
-		ioVec.Entries[i] = fileservice.IOEntry{Offset: int64(extent.Offset()), Size: int64(extent.Length())}
+		ioVec.Entries[i] = fileservice.IOEntry{Offset: int64(extent.Offset()), Size: int64(extent.Length()), ToCacheData: fileservice.CacheDataConstructor{Format: columnCacheFormat(extent.Alg())}}
 	}
 	defer ioVec.ReleaseReadResultOnError()
 	if !fileservice.TryReadMemoryCache(ctx, fs, &ioVec) {

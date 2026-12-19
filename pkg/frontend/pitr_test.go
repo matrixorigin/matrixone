@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -115,6 +116,63 @@ func Test_checkPitrInValidDurtion(t *testing.T) {
 		err := checkPitrInValidDurtion(time.Now().Add(time.Duration(25)*time.Hour).UnixNano(), pitr)
 		assert.Error(t, err)
 	})
+}
+
+func TestDoResolveTimeStampUnixNanoRange(t *testing.T) {
+	loc, err := time.LoadLocation("Local")
+	require.NoError(t, err)
+	const layout = "2006-01-02 15:04:05"
+	minSecond := int64(math.MinInt64) / int64(time.Second)
+	maxSecond := int64(math.MaxInt64) / int64(time.Second)
+	formatSecond := func(sec int64) string {
+		return time.Unix(sec, 0).In(loc).Format(layout)
+	}
+	ordinary := "2024-03-02 01:02:03"
+	ordinaryTime, err := time.ParseInLocation(layout, ordinary, loc)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name    string
+		input   string
+		want    int64
+		wantErr bool
+	}{
+		{name: "minimum representable second", input: formatSecond(minSecond), want: minSecond * int64(time.Second)},
+		{name: "below minimum", input: formatSecond(minSecond - 1), wantErr: true},
+		{name: "maximum representable second", input: formatSecond(maxSecond), want: maxSecond * int64(time.Second)},
+		{name: "above maximum", input: formatSecond(maxSecond + 1), wantErr: true},
+		{name: "ordinary local time", input: ordinary, want: ordinaryTime.UnixNano()},
+		{name: "issue overflow example", input: "2611-07-05 11:14:26", wantErr: true},
+		{name: "issue wrapped error example", input: "2999-01-01 00:00:00", wantErr: true},
+		{name: "ordinary future control", input: "2027-01-01 00:00:00", want: time.Date(2027, 1, 1, 0, 0, 0, 0, loc).UnixNano()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Logf("location %s, input %q", loc, tc.input)
+			got, err := doResolveTimeStamp(tc.input)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "outside the range representable by UnixNano")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	_, err = doResolveTimeStamp("not-a-time")
+	var parseErr *time.ParseError
+	require.ErrorAs(t, err, &parseErr)
+}
+
+func TestRestorePitrRejectsTimestampOutsideUnixNanoRangeBeforeWork(t *testing.T) {
+	ses, bh, ctx := newPitrLifecycleTestSession(t)
+	_, err := doRestorePitr(ctx, ses, &tree.RestorePitr{
+		Level:        tree.RESTORELEVELDATABASE,
+		Name:         "pitr01",
+		DatabaseName: "db01",
+		TimeStamp:    "2999-01-01 00:00:00",
+	})
+	require.ErrorContains(t, err, "outside the range representable by UnixNano")
+	require.Empty(t, bh.executedSQLs)
 }
 
 func Test_checkPitrValidOrNot_AllowsExplicitCurrentAccountForScopedRestore(t *testing.T) {
@@ -3767,35 +3825,6 @@ func Test_RestoreOtherAccount(t *testing.T) {
 	})
 }
 
-func Test_getPitrLengthAndUnit(t *testing.T) {
-	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
-
-	bh := &backgroundExecTest{}
-	bh.init()
-
-	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-	defer bhStub.Reset()
-
-	sql := getSqlForGetLengthAndUnitFmt(0, "account", "acc1", "", "")
-	bh.sql2result[sql] = newMrsForPitrRecord([][]interface{}{
-		{1, "h"},
-	})
-	length, unit, ok, err := getPitrLengthAndUnit(ctx, bh, "account", "acc1", "", "")
-	assert.NoError(t, err)
-	assert.Equal(t, int64(1), length)
-	assert.Equal(t, "h", unit)
-	assert.True(t, ok)
-
-	sql = getSqlForGetLengthAndUnitFmt(0, "database", "", "db", "")
-	bh.sql2result[sql] = newMrsForPitrRecord([][]interface{}{})
-	_, _, ok, err = getPitrLengthAndUnit(ctx, bh, "database", "", "db", "")
-	assert.NoError(t, err)
-	assert.False(t, ok)
-
-	_, _, _, err = getPitrLengthAndUnit(ctx, bh, "table", "", "", "tbl")
-	assert.Error(t, err)
-}
-
 func newPitrLifecycleTestSession(
 	t *testing.T,
 ) (*Session, *backgroundExecTest, context.Context) {
@@ -3918,6 +3947,7 @@ func TestRestorePitrPreflightsBeforeAccountCreation(t *testing.T) {
 		"select account_id, account_name, admin_name, comments from mo_catalog.mo_account {MO_TS = %d } where account_name = '%s';",
 		ts, account,
 	)
+	cdcTaskSQL := registerEmptyHistoricalCDCTasks(bh, ts, uint32(accountID))
 	showDatabasesSQL := fmt.Sprintf("show databases {MO_TS = %d}", ts)
 	createDatabaseSQL := fmt.Sprintf(
 		"select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d} where datname = '%s' and account_id = %d",
@@ -3940,6 +3970,7 @@ func TestRestorePitrPreflightsBeforeAccountCreation(t *testing.T) {
 		TimeStamp:   timeText,
 	})
 	require.ErrorContains(t, err, "requires MORPC protocol version 75", bh.executedSQLs)
+	require.Contains(t, bh.executedSQLs, cdcTaskSQL)
 	require.Contains(t, bh.executedSQLs, createDatabaseSQL)
 	require.Contains(t, bh.executedSQLs, "rollback;")
 	require.NotContains(t, bh.executedSQLs, "commit;")
@@ -3973,6 +4004,7 @@ func TestRestorePitrPreflightsBeforeExistingAccountSideEffects(t *testing.T) {
 	bh.sql2result[accountExistsSQL] = newMrsForPitrRecord([][]interface{}{{uint64(sysAccountID)}})
 	cdcSQL := fmt.Sprintf("select attname from mo_catalog.mo_columns {MO_TS = %d} where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_cdc_watermark' and attname in ('source_table_id','owner_generation','pending_source_table_id','target_identity')", ts)
 	bh.sql2result[cdcSQL] = newMrsForRestoreStringRows([]string{"attname"}, [][]interface{}{{"source_table_id"}, {"owner_generation"}, {"pending_source_table_id"}, {"target_identity"}})
+	cdcTaskSQL := registerEmptyHistoricalCDCTasks(bh, ts, sysAccountID)
 	showDatabasesSQL := fmt.Sprintf("show databases {MO_TS = %d}", ts)
 	createDatabaseSQL := fmt.Sprintf(
 		"select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d} where datname = '%s' and account_id = 0",
@@ -3990,6 +4022,7 @@ func TestRestorePitrPreflightsBeforeExistingAccountSideEffects(t *testing.T) {
 		TimeStamp: timeText,
 	})
 	require.ErrorContains(t, err, "requires MORPC protocol version 75", bh.executedSQLs)
+	require.Contains(t, bh.executedSQLs, cdcTaskSQL)
 	require.Contains(t, bh.executedSQLs, createDatabaseSQL)
 	require.Contains(t, bh.executedSQLs, "rollback;")
 	require.NotContains(t, bh.executedSQLs, "commit;")

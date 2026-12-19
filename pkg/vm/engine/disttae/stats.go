@@ -20,7 +20,6 @@ import (
 	"errors"
 	"math"
 	"runtime"
-	"slices"
 	"sync"
 	"time"
 
@@ -1378,12 +1377,13 @@ func (gs *GlobalStats) patchStatsCache(key pb.StatsInfoKey, patch *PatchArgs) {
 	stats := gs.mu.statsInfoMap[key]
 	if stats == nil {
 		stats = plan2.NewStatsInfo()
-	} else if len(stats.ByteRangeMap) > 0 || len(patch.ShuffleRangeMap) > 0 {
+	} else if len(stats.ByteRangeMap) > 0 || stats.JoinDistribution != nil || len(patch.ShuffleRangeMap) > 0 {
 		// A reader may still hold the old histogram after dropping the lock.
 		// Keep its generation intact and invalidate analyzed row distributions
 		// in the replacement, as for any patch on analyzed statistics.
 		source := *stats
 		source.ByteRangeMap = nil
+		source.JoinDistribution = nil
 		stats = proto.Clone(&source).(*pb.StatsInfo)
 	}
 
@@ -1701,7 +1701,10 @@ func (gs *GlobalStats) refreshStatsWithMode(
 	}
 
 	// Get table definition
-	tableDef := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(key.AccId, key.DatabaseID, key.TableID)
+	tableDef, err := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(refreshCtx, key.AccId, key.DatabaseID, key.TableID)
+	if err != nil {
+		return nil, err
+	}
 	if tableDef == nil {
 		return nil, moerr.NewInternalErrorNoCtx("table not found")
 	}
@@ -1827,7 +1830,10 @@ func (gs *GlobalStats) publishAnalyzedStats(
 			"manual statistics publication crossed subscription boundary for table %d", key.TableID)
 	}
 
-	tableDef := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(key.AccId, key.DatabaseID, key.TableID)
+	tableDef, err := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(refreshCtx, key.AccId, key.DatabaseID, key.TableID)
+	if err != nil {
+		return nil, err
+	}
 	if tableDef == nil {
 		return nil, moerr.NewInternalErrorNoCtx("table not found")
 	}
@@ -1885,6 +1891,7 @@ func composeAnalyzedStatsGeneration(metadata, collected *pb.StatsInfo) *pb.Stats
 	if metadata != nil {
 		source := *metadata
 		source.ByteRangeMap = nil
+		source.JoinDistribution = nil
 		published = proto.Clone(&source).(*pb.StatsInfo)
 	}
 	if published.NdvMap == nil {
@@ -1911,6 +1918,10 @@ func composeAnalyzedStatsGeneration(metadata, collected *pb.StatsInfo) *pb.Stats
 
 	// A partial/manual collection must not inherit another population's sample.
 	published.ByteRangeMap = nil
+	published.JoinDistribution = nil
+	if collected.JoinDistribution != nil {
+		published.JoinDistribution = proto.Clone(collected.JoinDistribution).(*pb.ExactJoinDistribution)
+	}
 	if len(collected.ByteRangeMap) > 0 {
 		published.ByteRangeMap = make(map[string]*pb.ByteRangeDistribution, len(collected.ByteRangeMap))
 		for column, d := range collected.ByteRangeMap {
@@ -2008,6 +2019,7 @@ func applyStatsRefreshOptions(
 	}
 	stats.TableName = tableDef.Name
 	stats.ByteRangeMap = nil
+	stats.JoinDistribution = nil
 	stats.TableCnt = rowCount
 	if _, hasFakePrimaryKey := knownColumns[catalog.FakePrimaryKeyColName]; options.TableRowCount != nil && hasFakePrimaryKey {
 		stats.NdvMap[catalog.FakePrimaryKeyColName] = rowCount
@@ -2169,7 +2181,11 @@ func (gs *GlobalStats) publishStatsForGenerationAtTableVersion(
 }
 
 func (gs *GlobalStats) executeStatsUpdate(ctx context.Context, ps *logtailreplay.PartitionState, key pb.StatsInfoKey, stats *pb.StatsInfo) (bool, float64) {
-	tableDef := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(key.AccId, key.DatabaseID, key.TableID)
+	tableDef, err := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(ctx, key.AccId, key.DatabaseID, key.TableID)
+	if err != nil {
+		logutil.Errorf("cannot read catalog schema for table %d: %v", key.TableID, err)
+		return false, 0
+	}
 	if tableDef == nil {
 		logutil.Errorf("cannot get table by ID %v", key)
 		return false, 0
@@ -2277,19 +2293,7 @@ func collectTableStats(
 	}()
 	lenCols := len(req.tableDef.Cols) - 1 /* row-id */
 	readSpec := objectio.NewColumnReadSpecFromTableDef(req.tableDef)
-	var pointCols []int
-	if catalog.IsFakePkName(req.tableDef.GetPkey().GetPkeyColName()) {
-		for _, idx := range req.tableDef.Indexes {
-			if idx == nil || idx.Unique || !catalog.IsRegularIndexAlgo(idx.IndexAlgo) || len(idx.Parts) == 0 {
-				continue
-			}
-			pos, ok := req.tableDef.Name2ColIndex[idx.Parts[0]]
-			if ok && pos >= 0 && int(pos) < lenCols && types.T(req.tableDef.Cols[pos].Typ.Id).IsInteger() &&
-				!slices.Contains(pointCols, int(pos)) {
-				pointCols = append(pointCols, int(pos))
-			}
-		}
-	}
+	hiddenPK := catalog.IsFakePkName(req.tableDef.GetPkey().GetPkeyColName())
 	fs, fsErr := fileservice.Get[fileservice.FileService](req.fs, defines.SharedFileServiceName)
 	if fsErr != nil {
 		return 0, fsErr
@@ -2492,9 +2496,20 @@ func collectTableStats(
 				}
 			}
 		}
-		for _, idx := range pointCols {
-			if r := info.ShuffleRanges[idx]; r != nil {
-				r.BlockSpanRatio += float64(objectRowCount) * sampledIndexBlockSpan(meta, uint16(req.tableDef.Cols[idx].Seqnum), info.DataTypes[idx])
+		// Statistics can predate CREATE INDEX. Sample integer ranges already
+		// being collected, including the hidden PK, from the same loaded metadata.
+		if hiddenPK {
+			for idx, r := range info.ShuffleRanges {
+				if r == nil || !info.DataTypes[idx].Oid.IsInteger() {
+					continue
+				}
+				col := req.tableDef.Cols[idx]
+				span := sampledIndexBlockSpan(meta, uint16(col.Seqnum), info.DataTypes[idx])
+				// Unknown spans must not make a PK probe cheaper or a scan dearer.
+				if span == 0 && catalog.IsFakePkName(col.Name) {
+					span = 1
+				}
+				r.BlockSpanRatio += float64(objectRowCount) * span
 			}
 		}
 		return nil

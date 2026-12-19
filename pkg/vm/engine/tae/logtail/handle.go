@@ -74,6 +74,7 @@ import (
 	"time"
 
 	"github.com/docker/go-units"
+	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -135,6 +136,19 @@ func HandleSyncLogTailReq(
 	}
 	// fill table info, as req.Table will be used as the Table field in TableLogtail response.
 	schema := tableEntry.GetLastestSchemaLocked(false)
+	if pkgcatalog.IsCatalogOnlyRelation(schema.Relkind) {
+		// No data, no primary key, no logtail. Answer as for a missing table:
+		// the CN ends its wait for a subscription on this error only.
+		logutil.Warn(
+			"LOGTAIL-CATALOG-ONLY-RELATION",
+			zap.String("kind", schema.Relkind),
+			zap.String("table", schema.Name),
+			zap.Uint64("db-id", did),
+			zap.Uint64("table-id", tid),
+		)
+		err = moerr.GetOkExpectedEOB()
+		return
+	}
 	req.Table.AccId = schema.AcInfo.TenantID
 	req.Table.DbName = dbEntry.GetName()
 	req.Table.TbName = schema.Name

@@ -20,6 +20,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
@@ -621,16 +622,40 @@ func TestReplaceColumnsForExprTraversesEveryNestedExpressionContainer(t *testing
 }
 
 func TestAggregateDependsOnInputOrder(t *testing.T) {
-	makeAgg := func(name string) *plan.Expr {
-		return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{ObjName: name}}}}
+	makeAgg := func(name string, id int64) *plan.Expr {
+		return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
+			Func: &plan.ObjectRef{ObjName: name, Obj: id}}}}
 	}
 
-	for _, name := range []string{"group_concat", "json_arrayagg", "json_objectagg"} {
-		t.Run(name, func(t *testing.T) {
-			require.True(t, aggregateDependsOnInputOrder(makeAgg(name)))
-		})
+	for _, id := range []int64{
+		aggexec.AggIdOfGroupConcat, aggexec.AggIdOfJsonArrayAgg, aggexec.AggIdOfJsonObjectAgg,
+	} {
+		require.True(t, aggregateDependsOnInputOrder(makeAgg("", id)), "aggregate %d", id)
+		// The DISTINCT form is the same aggregate.
+		require.True(t, aggregateDependsOnInputOrder(
+			makeAgg("", int64(uint64(id)|function.Distinct))), "aggregate %d", id)
 	}
-	require.False(t, aggregateDependsOnInputOrder(makeAgg("sum")))
+	require.False(t, aggregateDependsOnInputOrder(makeAgg("sum", aggexec.AggIdOfSum)))
+
+	// The id decides, not the name: a function named like an order-sensitive
+	// builtin is not one, and a builtin keeps its traits under any name.
+	require.False(t, aggregateDependsOnInputOrder(makeAgg("group_concat", aggexec.AggIdOfSum)))
+	require.True(t, aggregateDependsOnInputOrder(makeAgg("sum", aggexec.AggIdOfGroupConcat)))
+	// An aggregate without traits, such as a UDA, keeps its input order.
+	require.True(t, aggregateDependsOnInputOrder(makeAgg("my_agg", 9999<<32)))
+	// A user-defined aggregate keeps its input order without a COMBINEFUNC.
+	for _, combine := range []bool{false, true} {
+		def := &plan.UdaDefinition{Name: "u", StateTypes: []*plan.Type{{Id: int32(types.T_int64)}}}
+		if combine {
+			def.Combinefunc = []*plan.Expr{{}}
+		}
+		raw, err := def.Marshal()
+		require.NoError(t, err)
+		uda := makeAgg("u", aggexec.AggIdOfUda)
+		uda.GetF().AggConfig = &plan.AggregateConfig{Kind: &plan.AggregateConfig_Uda{Uda: &plan.UdaConfig{Definition: raw}}}
+		require.Equal(t, !combine, aggregateDependsOnInputOrder(uda), "combine %v", combine)
+	}
+
 	require.False(t, aggregateDependsOnInputOrder(GetColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 0)))
 	require.False(t, aggregateDependsOnInputOrder(&plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{}}}))
 }

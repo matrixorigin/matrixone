@@ -15,13 +15,12 @@
 package table_scan
 
 import (
-	"time"
-
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
@@ -53,8 +52,8 @@ type container struct {
 	filterLateMaterialized    bool
 	membershipPrepared        bool
 	membershipApplied         bool
-	filterActiveDuration      time.Duration
 	readerFilter              *engine.ReaderFilterRequest
+	parkedExact               *objectio.ExactScanState // exact program held back while a reader membership is live
 	columnUses                []engine.ReaderColumnUse
 	columnUsesReady           bool
 	metricView                *batch.Batch
@@ -247,10 +246,7 @@ func (tableScan *TableScan) Reset(proc *process.Process, pipelineFailed bool, er
 	tableScan.ctr.lateColumns = tableScan.ctr.lateColumns[:0]
 	tableScan.ctr.filterReadMetrics = false
 	tableScan.ctr.filterLateMaterialized = false
-	tableScan.ctr.filterActiveDuration = 0
-	if tableScan.ctr.readerFilter != nil && tableScan.ctr.readerFilter.Exact != nil {
-		tableScan.ctr.readerFilter.Exact.Close()
-	}
+	tableScan.closeExactScan()
 	// The scan lends its output batch's borrowed columns: once the request is
 	// dropped nothing reads that batch, so release the cache pins.
 	tableScan.ctr.readerFilter.ReleasePins()
@@ -319,10 +315,7 @@ func (tableScan *TableScan) Free(proc *process.Process, pipelineFailed bool, err
 	tableScan.ctr.lateColumns = nil
 	tableScan.ctr.filterReadMetrics = false
 	tableScan.ctr.filterLateMaterialized = false
-	tableScan.ctr.filterActiveDuration = 0
-	if tableScan.ctr.readerFilter != nil && tableScan.ctr.readerFilter.Exact != nil {
-		tableScan.ctr.readerFilter.Exact.Close()
-	}
+	tableScan.closeExactScan()
 	// The scan lends its output batch's borrowed columns: once the request is
 	// dropped nothing reads that batch, so release the cache pins.
 	tableScan.ctr.readerFilter.ReleasePins()

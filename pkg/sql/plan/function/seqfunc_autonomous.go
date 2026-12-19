@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -44,7 +45,7 @@ import (
 //     reclaim an issued value (#30896), and concurrent sessions serialize on
 //     the committed row.
 //   - Generations visible only inside the caller's transaction (created by
-//     an explicit-transaction CLONE or snapshot restore on this base) keep
+//     ALTER, CLONE or snapshot restore) keep
 //     allocating in the caller transaction, tracked by a pass-scoped
 //     SequenceObligation so statement-level rewinds cannot re-issue a value
 //     and the pre-commit stamp can persist a safe position.
@@ -53,6 +54,12 @@ import (
 // transaction: a generation absent from the committed view is
 // transaction-local and falls through to the local route.
 var errSeqLocalGeneration = moerr.NewInternalErrorNoCtx("sequence: generation is transaction-local")
+
+// Only an observed relation ID mismatch proves that retrying with the
+// captured wantRel is futile. Ordinary binding errors can clear in place.
+type seqStaleGenerationError struct{ error }
+
+func (e *seqStaleGenerationError) Unwrap() error { return e.error }
 
 const (
 	// 8 attempts drained the observed worst case (2-CN, 16-client control);
@@ -286,7 +293,7 @@ func seqLiveWindowExpiryDecision(proc *process.Process, env *seqExecEnv, db, tbl
 		if err := env.ctx.Err(); err != nil {
 			return time.Time{}, true, err
 		}
-		return time.Time{}, true, seqAllocationExhaustedError(proc, target.DBName, target.TblName, retryState.TerminalCause())
+		return time.Time{}, true, SequenceRetryTerminalError(proc, process.DecideOutcome{Target: target}, process.WatchIdentity{})
 	}
 	window, ok := retryState.RetryDeadline()
 	if !ok || window.After(seqAutonomousNow()) {
@@ -347,14 +354,46 @@ func execSeqAutonomous(proc *process.Process, env *seqExecEnv, db, tblname strin
 			}
 		}
 	}
-	var lastErr error
+	// Frontend lock waits use the session resolver. Remote execution carries
+	// the resolved value in SessionInfo instead. Only a wrapper-owned timeout
+	// may be retried without restarting the caller's lock wait budget.
+	lockWait := seqAutonomousLockWait
+	callerWait := env.tier2Eligible && proc.Base.IsFrontend
+	if seconds := proc.GetSessionInfo().LockWaitTimeout; env.tier2Eligible && seconds > 0 {
+		lockWait = time.Duration(seconds) * time.Second
+		callerWait = true
+	}
+	opts := env.opts.WithLockWaitTimeout(lockWait)
+	attemptParent := env.ctx
+	retryState := proc.GetSequenceRetryState()
+	var carried int64
+	if callerWait {
+		carried = retryState.LockDeadline(db, tblname)
+		attemptParent = process.WithSequenceLockBudget(attemptParent, carried)
+	}
+	// A generation change can spend the remainder in backoff without
+	// reaching another lock. Never turn that expiry into a statement retry.
+	lockDeadline := carried
+	checkLockWait := func() error {
+		if lockDeadline == 0 || time.Now().UnixNano() < lockDeadline {
+			return nil
+		}
+		if err := env.ctx.Err(); err != nil {
+			return err
+		}
+		return moerr.NewLockWaitTimeout(proc.Ctx)
+	}
+	var lastErr, namedErr error
 	// Each iteration binds its own attempt context and cancels exactly that
 	// binding on every path out of the iteration: the tier-2 renewal cannot
 	// rebind a scope-spanning cancel (the deferred call would capture the
 	// first binding and leak the renewed context's timer).
 	backoffFired := false
 	for attempt := 0; attempt < seqAutonomousMaxAttempts && !backoffFired; {
-		boundedCtx, cancel := context.WithDeadline(env.ctx, deadline)
+		if err := checkLockWait(); err != nil {
+			return err
+		}
+		boundedCtx, cancel := context.WithDeadline(attemptParent, deadline)
 		if err := boundedCtx.Err(); err != nil {
 			cancel()
 			// Caller cancellation propagates unchanged.
@@ -386,15 +425,28 @@ func execSeqAutonomous(proc *process.Process, env *seqExecEnv, db, tblname strin
 			}
 			break
 		}
-		boundedEnv := &seqExecEnv{exec: env.exec, ctx: boundedCtx, opts: env.opts, stmt: env.stmt}
-		err := boundedEnv.exec.ExecTxn(boundedCtx, func(te executor.TxnExecutor) error {
+		err := env.exec.ExecTxn(boundedCtx, func(te executor.TxnExecutor) error {
 			return fn(boundedCtx, te)
-		}, boundedEnv.opts.WithLockWaitTimeout(seqAutonomousLockWait))
+		}, opts)
 		if err == nil || errors.Is(err, errSeqLocalGeneration) {
+			if carried > 0 {
+				retryState.FinishLockWait(db, tblname, carried)
+			}
 			cancel()
 			return err
 		}
-		if boundedCtx.Err() != nil && env.ctx.Err() == nil {
+		if ctxErr := env.ctx.Err(); ctxErr != nil {
+			cancel()
+			return ctxErr
+		}
+		if callerWait && lockDeadline == 0 {
+			lockDeadline = process.SequenceLockDeadline(attemptParent, time.Time{}, 0)
+		}
+		if callerWait && (seqHasMoErrCode(err, moerr.ErrLockWaitTimeout) || seqHasMoErrCode(err, moerr.ErrRemoteLockWaitTimeout)) {
+			cancel()
+			return moerr.NewLockWaitTimeout(proc.Ctx)
+		}
+		if boundedCtx.Err() != nil {
 			// The budget fired while this attempt was in flight: tag the
 			// attempt error with its D-derived cancellation provenance (A2).
 			// The plain context error would fail the transient classifier
@@ -411,8 +463,20 @@ func execSeqAutonomous(proc *process.Process, env *seqExecEnv, db, tblname strin
 			return err
 		}
 		lastErr = err
+		// Let the statement resolve the new identity before backoff consumes
+		// the remaining lock wait. Keep the common timeout and admission gates
+		// below, including the original deadline and publication check.
+		if _, stale := errors.AsType[*seqStaleGenerationError](err); stale && env.tier2Eligible && seqCanRetryStatement(proc) {
+			namedErr = moerr.NewInternalErrorf(proc.Ctx,
+				"sequence %s.%s: generation changed on allocation attempt %d: %v", db, tblname, attempt+1, err)
+			cancel()
+			break
+		}
 		attempt++
 		backoff := seqAutonomousBackoffStepDur(attempt) + time.Duration(rand.Int63n(int64(seqAutonomousBackoff)))
+		if lockDeadline > 0 {
+			backoff = min(backoff, time.Until(time.Unix(0, lockDeadline)))
+		}
 		timer := time.NewTimer(backoff)
 		select {
 		case <-boundedCtx.Done():
@@ -444,9 +508,14 @@ func execSeqAutonomous(proc *process.Process, env *seqExecEnv, db, tblname strin
 	// Per-attempt transient conflicts still retry inside the wrapper, so a
 	// contended allocation that can make progress within the reviewed budget
 	// does.
-	namedErr := seqAllocationExhaustedError(proc, db, tblname, seqUnwrapDerived(lastErr))
+	if err := checkLockWait(); err != nil {
+		return err
+	}
+	if namedErr == nil {
+		namedErr = seqAllocationExhaustedError(proc, db, tblname, seqUnwrapDerived(lastErr))
+	}
 	if env.tier2Eligible && (retryableSeqTxnErr(lastErr) || isSeqDerivedBudgetErr(lastErr)) {
-		if signal := seqConvertExhaustionToRetry(proc, env, db, tblname, wantRel, namedErr, lastErr); signal != nil {
+		if signal := seqConvertExhaustionToRetry(proc, env, db, tblname, wantRel, namedErr, lastErr, lockDeadline); signal != nil {
 			return signal
 		}
 	}
@@ -475,6 +544,12 @@ func SequenceRetryTerminalError(proc *process.Process, outcome process.DecideOut
 	if cause == nil {
 		cause = outcome.Terminal
 	}
+	// A generation change can skip the remaining local attempts. The
+	// statement window, not the per-allocation attempt limit, expired.
+	if _, stale := errors.AsType[*seqStaleGenerationError](cause); stale {
+		return moerr.NewInternalErrorf(proc.Ctx,
+			"sequence %s.%s: retry window expired after generation change: %v", target.DBName, target.TblName, cause)
+	}
 	return seqAllocationExhaustedError(proc, target.DBName, target.TblName, cause)
 }
 
@@ -488,6 +563,24 @@ func seqAllocationExhaustedError(proc *process.Process, db, tblname string, caus
 		proc.Ctx,
 		"sequence %s.%s: allocation could not acquire the sequence row within %d attempts: %v",
 		db, tblname, seqAutonomousMaxAttempts, cause)
+}
+
+// seqCanRetryStatement checks the allocation retry envelope before giving
+// up local retries. The compiler rechecks admission after producers stop.
+func seqCanRetryStatement(proc *process.Process) bool {
+	retryState := proc.GetSequenceRetryState()
+	if retryState == nil || retryState.ReplayBlocked() {
+		return false
+	}
+	if _, terminal := retryState.TerminalIdentity(); terminal {
+		return false
+	}
+	op := proc.GetTxnOperator()
+	if op == nil {
+		return false
+	}
+	opts := op.TxnOptions()
+	return opts.GetAutocommit() && !opts.GetByBegin() && op.Txn().IsRCIsolation()
 }
 
 // seqConvertExhaustionToRetry is the conversion-site PRE-FILTER of tier-2
@@ -512,32 +605,22 @@ func seqAllocationExhaustedError(proc *process.Process, db, tblname string, caus
 //     episode closure admit, the terminal verdict keeps the named surface.
 //
 // A derived-budget expiry (A2) with NO live episode keeps its unchanged
-// named surface — there is nothing to renew. Generic acceptance
-// (disableRetry / IncrStatementDisabled) is left to the authoritative
-// arbitration at the retry quiescence boundary, which re-verifies every
-// term. On conversion the pending payload — original named error, observed
+// named surface — there is nothing to renew. A borrowed workspace needs
+// an explicit parent to arbitrate retries; otherwise keep the named error.
+// On conversion the pending payload — original named error, observed
 // statement deadline, unwrapped conflict residue — is recorded per identity
 // (B3) and the compiler's RC retry signal class is returned. New contended
 // identities take their creation-time baseline through the conversion
 // path's own bounded committed-tuple sample BEFORE the watch entry is
 // recorded (Z2); a failed sample records the entry YOUNG.
-func seqConvertExhaustionToRetry(proc *process.Process, env *seqExecEnv, db, tblname string, wantRel uint64, namedErr, cause error) error {
+func seqConvertExhaustionToRetry(proc *process.Process, env *seqExecEnv, db, tblname string, wantRel uint64, namedErr, cause error, lockDeadline int64) error {
+	if !seqCanRetryStatement(proc) {
+		return nil
+	}
 	retryState := proc.GetSequenceRetryState()
-	if retryState == nil || retryState.Published() {
-		return nil
-	}
-	if _, terminal := retryState.TerminalIdentity(); terminal {
-		return nil
-	}
-	op := proc.GetTxnOperator()
-	if op == nil {
-		return nil
-	}
-	opts := op.TxnOptions()
-	if !opts.GetAutocommit() || opts.GetByBegin() {
-		return nil
-	}
-	if !op.Txn().IsRCIsolation() {
+	// A derived SELECT for SET cannot retry its borrowed statement. Unlike
+	// CTAS and ALTER COPY, it has no outer retry loop to consume the signal.
+	if proc.IncrStatementDisabled() && !retryState.DelegatesRetry() {
 		return nil
 	}
 	budgetExpired := isSeqDerivedBudgetErr(cause)
@@ -545,12 +628,13 @@ func seqConvertExhaustionToRetry(proc *process.Process, env *seqExecEnv, db, tbl
 	id := process.WatchIdentity{DBName: db, TblName: tblname, WantRel: wantRel}
 	stmtDeadline, _ := env.ctx.Deadline()
 	recordAndConvert := func() error {
-		retryState.SetPending(id, &process.SequenceRetryPending{
+		return retryState.SetPending(id, &process.SequenceRetryPending{
+			LockDeadline: lockDeadline,
+			Signal:       moerr.NewTxnNeedRetry(proc.Ctx),
 			Original:     namedErr,
 			Cause:        residue,
 			StmtDeadline: stmtDeadline,
-		})
-		return moerr.NewTxnNeedRetry(proc.Ctx)
+		}).Signal
 	}
 	// createWatchWithBaseline records a NEW watch identity with its
 	// creation-time baseline sample taken BEFORE the entry is recorded
@@ -767,6 +851,13 @@ type seqEmission struct {
 	uncalled bool // the row was uncalled: emit last and mark it called
 }
 
+func newSeqExhaustionError(ctx context.Context, minus bool, tblname string) error {
+	if minus {
+		return moerr.NewInternalErrorf(ctx, "Reached minimum value of sequence %s", tblname)
+	}
+	return moerr.NewInternalErrorf(ctx, "Reached maximum value of sequence %s", tblname)
+}
+
 // emitFromRow computes the next emission from the stored sequence bounds.
 // No SQL runs here.
 func emitFromRow(ctx context.Context, r seqRowData, tblname string) (seqEmission, error) {
@@ -782,7 +873,7 @@ func emitFromRow(ctx context.Context, r seqRowData, tblname string) (seqEmission
 		lsn, minv, maxv := int64(r.last), int64(r.minv), int64(r.maxv)
 		if (minus && r.incr < minv-lsn) || (!minus && r.incr > maxv-lsn) {
 			if !r.cycle {
-				return seqEmission{}, moerr.NewInternalErrorf(ctx, "Reached maximum value of sequence %s", tblname)
+				return seqEmission{}, newSeqExhaustionError(ctx, minus, tblname)
 			}
 			return emitEdge(minv, maxv, minus), nil
 		}
@@ -793,7 +884,7 @@ func emitFromRow(ctx context.Context, r seqRowData, tblname string) (seqEmission
 		lsn, minv, maxv := uint16(r.last), uint16(r.minv), uint16(r.maxv)
 		if r.incr > math.MaxUint16 || -r.incr > math.MaxUint16 {
 			if !r.cycle {
-				return seqEmission{}, moerr.NewInternalErrorf(ctx, "Reached maximum value of sequence %s", tblname)
+				return seqEmission{}, newSeqExhaustionError(ctx, minus, tblname)
 			}
 			return emitEdge(minv, maxv, minus), nil
 		}
@@ -802,7 +893,7 @@ func emitFromRow(ctx context.Context, r seqRowData, tblname string) (seqEmission
 		lsn, minv, maxv := uint32(r.last), uint32(r.minv), uint32(r.maxv)
 		if r.incr > math.MaxUint32 || -r.incr > math.MaxUint32 {
 			if !r.cycle {
-				return seqEmission{}, moerr.NewInternalErrorf(ctx, "Reached maximum value of sequence %s", tblname)
+				return seqEmission{}, newSeqExhaustionError(ctx, minus, tblname)
 			}
 			return emitEdge(minv, maxv, minus), nil
 		}
@@ -835,7 +926,7 @@ func emitAdvance[T constraints.Integer](ctx context.Context, lsn, minv, maxv, in
 	// check descending sequence and reach edge
 	if minus && (adseq < minv || adseq > lsn) {
 		if !cycle {
-			return seqEmission{}, moerr.NewInternalErrorf(ctx, "Reached maximum value of sequence %s", tblname)
+			return seqEmission{}, newSeqExhaustionError(ctx, minus, tblname)
 		}
 		return seqEmission{bits: seqBits(maxv), wrapped: true}, nil
 	}
@@ -843,7 +934,7 @@ func emitAdvance[T constraints.Integer](ctx context.Context, lsn, minv, maxv, in
 	// checkout ascending sequence and reach edge
 	if !minus && (adseq > maxv || adseq < lsn) {
 		if !cycle {
-			return seqEmission{}, moerr.NewInternalErrorf(ctx, "Reached maximum value of sequence %s", tblname)
+			return seqEmission{}, newSeqExhaustionError(ctx, minus, tblname)
 		}
 		return seqEmission{bits: seqBits(minv), wrapped: true}, nil
 	}
@@ -851,19 +942,41 @@ func emitAdvance[T constraints.Integer](ctx context.Context, lsn, minv, maxv, in
 	return seqEmission{bits: seqBits(adseq)}, nil
 }
 
-// nextvalAutonomousBatch allocates n values from a committed generation
-// inside ONE fresh committed transaction and returns them in row order. It
-// returns errSeqLocalGeneration when the identity the CALLER resolved
-// (wantDB/wantRel) is not visible in the committed view — a name probe alone
-// is not enough: an uncommitted DROP+recreate shadows a still-committed
-// same-named generation, and routing by name would allocate from the OLD
-// committed generation (and self-wait on the caller's lifecycle locks)
-// instead of the caller's transaction-local one. A committed relation whose
-// id differs from the caller's under the SAME committed database is a
-// genuinely stale identity: the call fails retryably (bounded) and never
-// falls through to the in-caller route, where caller rollback could reclaim
-// a committed value. Session publication happens only after the autonomous
-// transaction committed.
+// checkSequenceGeneration verifies the caller's physical identity before
+// either NEXTVAL or SETVAL can touch the committed row.
+func checkSequenceGeneration(ctx context.Context, proc *process.Process, e engine.Engine, txn client.TxnOperator, db, name, wantDB string, wantRel uint64) error {
+	database, err := e.Database(ctx, db, txn)
+	if err != nil {
+		if isSeqNotVisibleErr(err) {
+			return errSeqLocalGeneration
+		}
+		return err
+	}
+	if database.GetDatabaseId(ctx) != wantDB {
+		return errSeqLocalGeneration
+	}
+	rel, err := database.Relation(ctx, name, nil)
+	if err != nil {
+		if isSeqNotVisibleErr(err) {
+			return errSeqLocalGeneration
+		}
+		return err
+	}
+	if rel.GetTableID(ctx) != wantRel {
+		// ALTER replaces the relation in the same database. Only the
+		// caller's creation journal can distinguish its own replacement
+		// from a concurrent DROP and recreation by another transaction.
+		created, ok := proc.GetTxnOperator().GetWorkspace().(client.TableCreationView)
+		if ok && created.IsTableCreatedInTxn(wantRel) {
+			return errSeqLocalGeneration
+		}
+		return &seqStaleGenerationError{moerr.NewLockTableBindChanged(ctx)}
+	}
+	return requireSequence(ctx, rel)
+}
+
+// nextvalAutonomousBatch allocates n values in one autonomous transaction.
+// Publish the values only after commit.
 //
 // One committed unit for a whole statement's emissions is the sequential
 // single-value protocol composed in memory: the row lock serializes the
@@ -879,40 +992,9 @@ func nextvalAutonomousBatch(tblname, db string, proc *process.Process, e engine.
 	if err != nil {
 		return nil, err
 	}
-	var (
-		outs  []string
-		relID uint64
-	)
+	var outs []string
 	fn := func(attemptCtx context.Context, te executor.TxnExecutor) error {
-		dbHandler, err := e.Database(attemptCtx, db, te.Txn())
-		if err != nil {
-			if isSeqNotVisibleErr(err) {
-				return errSeqLocalGeneration
-			}
-			return err
-		}
-		if dbHandler.GetDatabaseId(attemptCtx) != wantDB {
-			// The committed database is a different generation than the one
-			// the caller resolved: the caller's copy exists only inside its
-			// own transaction. Route in-caller.
-			return errSeqLocalGeneration
-		}
-		rel, err := dbHandler.Relation(attemptCtx, tblname, nil)
-		if err != nil {
-			if isSeqNotVisibleErr(err) {
-				return errSeqLocalGeneration
-			}
-			return err
-		}
-		gotRel := rel.GetTableID(attemptCtx)
-		if gotRel != wantRel {
-			// Same committed database, different committed generation: the
-			// identity changed underneath the caller's resolution. Bounded
-			// retry replans against the fresh committed view; it must not be
-			// routed in-caller.
-			return moerr.NewLockTableBindChanged(attemptCtx)
-		}
-		if err := requireSequence(attemptCtx, rel); err != nil {
+		if err := checkSequenceGeneration(attemptCtx, proc, e, te.Txn(), db, tblname, wantDB, wantRel); err != nil {
 			return err
 		}
 		res, err := te.Exec("select last_seq_num, min_value, max_value, start_value, increment_value, cycle, is_called from "+
@@ -972,7 +1054,6 @@ func nextvalAutonomousBatch(tblname, db string, proc *process.Process, e engine.
 		for _, emission := range emissions {
 			outs = append(outs, r0.format(emission.bits))
 		}
-		relID = gotRel
 		return nil
 	}
 	if err := execSeqAutonomous(proc, env, db, tblname, wantRel, fn); err != nil {
@@ -985,7 +1066,7 @@ func nextvalAutonomousBatch(tblname, db string, proc *process.Process, e engine.
 		retryState.RemoveWatchByName(db, tblname)
 	}
 	for _, out := range outs {
-		proc.GetSessionInfo().SeqAddValues[relID] = out
+		proc.GetSessionInfo().SeqAddValues[wantRel] = out
 	}
 	return outs, nil
 }
@@ -1015,6 +1096,19 @@ func nextvalRun(id nextvalIdentity, n int, proc *process.Process, e engine.Engin
 	return outs, nil
 }
 
+// ReadSequenceForUpdate reads the one typed metadata row in the caller's transaction.
+func ReadSequenceForUpdate(proc *process.Process, db, name string) ([]interface{}, error) {
+	rows, err := sequenceSQL(proc, db, "select last_seq_num, min_value, max_value, start_value, increment_value, cycle, is_called from "+
+		sequenceTableName(db, name)+" for update")
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) != 1 {
+		return nil, moerr.NewInternalError(proc.Ctx, "Failed to get sequence meta data.")
+	}
+	return rows[0], nil
+}
+
 // nextvalLocal allocates one value inside the caller's transaction and
 // maintains the transaction-local generation's pass-scoped obligation. The
 // obligation is raised before emission is committed to the caller, so the
@@ -1023,15 +1117,11 @@ func nextvalRun(id nextvalIdentity, n int, proc *process.Process, e engine.Engin
 // wrap reseeds the pass, and the pre-commit stamp restores only positions
 // that are unsafe for the final pass.
 func nextvalLocal(tblname, db string, proc *process.Process, rel engine.Relation) (string, error) {
-	_values, err := sequenceSQL(proc, db, "select last_seq_num, min_value, max_value, start_value, increment_value, cycle, is_called from "+
-		sequenceTableName(db, tblname)+" for update")
+	values, err := ReadSequenceForUpdate(proc, db, tblname)
 	if err != nil {
 		return "", err
 	}
-	if len(_values) != 1 {
-		return "", moerr.NewInternalError(proc.Ctx, "Failed to get sequence meta data.")
-	}
-	r, err := seqRowFromValues(proc.Ctx, _values[0])
+	r, err := seqRowFromValues(proc.Ctx, values)
 	if err != nil {
 		return "", err
 	}
@@ -1103,90 +1193,30 @@ func nextvalLocal(tblname, db string, proc *process.Process, rel engine.Relation
 	return out, nil
 }
 
-// setvalParseAndSQL validates setnum against the row's range per numeric arm
-// and builds the assignment UPDATE with the preserved called-state contract:
-// the third argument may mark a fresh sequence called but cannot reset an
-// already-called one.
+// SETVAL on a fresh sequence leaves the assigned value pending when
+// iscalled is true (the default). A false argument consumes it. Neither
+// form resets a sequence that has already issued a value.
 func setvalParseAndSQL(proc *process.Process, values []interface{}, setnum string, iscalled bool, db, tblname string) (string, string, error) {
-	prevCalled, _ := values[6].(bool)
-	storedCalled := prevCalled || !iscalled
-	build := func(setv interface{}) (string, string) {
-		return fmt.Sprintf("update %s set last_seq_num = %d, is_called = %t",
-				sequenceTableName(db, tblname), setv, storedCalled),
-			fmt.Sprint(setv)
+	row, err := seqRowFromValues(proc.Ctx, values)
+	if err != nil {
+		return "", "", err
 	}
-	rangeErr := func() (string, string, error) {
-		return "", "", moerr.NewInternalError(proc.Ctx, "Set value is not in range (minvalue, maxvlue).")
+	var bits uint64
+	var valid bool
+	if row.unsigned() {
+		v, err := strconv.ParseUint(setnum, 10, 64)
+		bits, valid = v, err == nil && v >= row.minv && v <= row.maxv
+	} else {
+		v, err := strconv.ParseInt(setnum, 10, 64)
+		bits, valid = uint64(v), err == nil && v >= int64(row.minv) && v <= int64(row.maxv)
 	}
-	switch values[0].(type) {
-	case int16:
-		minv, maxv := values[1].(int16), values[2].(int16)
-		n, err := strconv.ParseInt(setnum, 10, 64)
-		if err != nil {
-			return "", "", err
-		}
-		if n < math.MinInt16 || n > math.MaxInt16 || n < int64(minv) || n > int64(maxv) {
-			return rangeErr()
-		}
-		sql, out := build(int16(n))
-		return sql, out, nil
-	case int32:
-		minv, maxv := values[1].(int32), values[2].(int32)
-		n, err := strconv.ParseInt(setnum, 10, 64)
-		if err != nil {
-			return "", "", err
-		}
-		if n < math.MinInt32 || n > math.MaxInt32 || n < int64(minv) || n > int64(maxv) {
-			return rangeErr()
-		}
-		sql, out := build(int32(n))
-		return sql, out, nil
-	case int64:
-		minv, maxv := values[1].(int64), values[2].(int64)
-		n, err := strconv.ParseInt(setnum, 10, 64)
-		if err != nil {
-			return "", "", err
-		}
-		if n < minv || n > maxv {
-			return rangeErr()
-		}
-		sql, out := build(n)
-		return sql, out, nil
-	case uint16:
-		minv, maxv := values[1].(uint16), values[2].(uint16)
-		n, err := strconv.ParseUint(setnum, 10, 64)
-		if err != nil {
-			return "", "", err
-		}
-		if n > math.MaxUint16 || n < uint64(minv) || n > uint64(maxv) {
-			return rangeErr()
-		}
-		sql, out := build(uint16(n))
-		return sql, out, nil
-	case uint32:
-		minv, maxv := values[1].(uint32), values[2].(uint32)
-		n, err := strconv.ParseUint(setnum, 10, 64)
-		if err != nil {
-			return "", "", err
-		}
-		if n > math.MaxUint32 || n < uint64(minv) || n > uint64(maxv) {
-			return rangeErr()
-		}
-		sql, out := build(uint32(n))
-		return sql, out, nil
-	case uint64:
-		minv, maxv := values[1].(uint64), values[2].(uint64)
-		n, err := strconv.ParseUint(setnum, 10, 64)
-		if err != nil {
-			return "", "", err
-		}
-		if n < minv || n > maxv {
-			return rangeErr()
-		}
-		sql, out := build(n)
-		return sql, out, nil
+	if !valid {
+		return "", "", moerr.NewInvalidInputf(proc.Ctx, "SETVAL requires a value between %s and %s", row.format(row.minv), row.format(row.maxv))
 	}
-	return "", "", moerr.NewInternalError(proc.Ctx, "Wrong types of sequence number or failed to read the sequence table")
+	out := row.format(bits)
+	sql := fmt.Sprintf("update %s set last_seq_num = %s, is_called = %t",
+		sequenceTableName(db, tblname), out, row.isCalled || !iscalled)
+	return sql, out, nil
 }
 
 // setvalPublish applies the established publication contract after the
@@ -1213,33 +1243,9 @@ func setvalAutonomous(tblname, setnum string, iscalled bool, db string, proc *pr
 	if err != nil {
 		return "", err
 	}
-	var (
-		out   string
-		relID uint64
-	)
+	var out string
 	fn := func(attemptCtx context.Context, te executor.TxnExecutor) error {
-		dbHandler, err := e.Database(attemptCtx, db, te.Txn())
-		if err != nil {
-			if isSeqNotVisibleErr(err) {
-				return errSeqLocalGeneration
-			}
-			return err
-		}
-		if dbHandler.GetDatabaseId(attemptCtx) != wantDB {
-			return errSeqLocalGeneration
-		}
-		rel, err := dbHandler.Relation(attemptCtx, tblname, nil)
-		if err != nil {
-			if isSeqNotVisibleErr(err) {
-				return errSeqLocalGeneration
-			}
-			return err
-		}
-		gotRel := rel.GetTableID(attemptCtx)
-		if gotRel != wantRel {
-			return moerr.NewLockTableBindChanged(attemptCtx)
-		}
-		if err := requireSequence(attemptCtx, rel); err != nil {
+		if err := checkSequenceGeneration(attemptCtx, proc, e, te.Txn(), db, tblname, wantDB, wantRel); err != nil {
 			return err
 		}
 		res, err := te.Exec("select last_seq_num, min_value, max_value, start_value, increment_value, cycle, is_called from "+
@@ -1264,7 +1270,7 @@ func setvalAutonomous(tblname, setnum string, iscalled bool, db string, proc *pr
 			return err
 		}
 		res2.Close()
-		out, relID = publish, gotRel
+		out = publish
 		return nil
 	}
 	if err := execSeqAutonomous(proc, env, db, tblname, wantRel, fn); err != nil {
@@ -1274,9 +1280,10 @@ func setvalAutonomous(tblname, setnum string, iscalled bool, db string, proc *pr
 	// contention on this identity (A1); an empty watch set retires the
 	// window (Z1).
 	if retryState := proc.GetSequenceRetryState(); retryState != nil {
+		retryState.MarkSetvalCommitted()
 		retryState.RemoveWatchByName(db, tblname)
 	}
-	setvalPublish(proc, relID, out, iscalled)
+	setvalPublish(proc, wantRel, out, iscalled)
 	return out, nil
 }
 
@@ -1289,20 +1296,21 @@ func setvalAutonomous(tblname, setnum string, iscalled bool, db string, proc *pr
 // previously issued values stay protected. The statement-success publication
 // point applies the staged removal (J2).
 func setvalLocal(tblname, setnum string, iscalled bool, db string, proc *process.Process, rel engine.Relation) (string, error) {
-	_values, err := sequenceSQL(proc, db, "select last_seq_num, min_value, max_value, start_value, increment_value, cycle, is_called from "+
-		sequenceTableName(db, tblname)+" for update")
+	values, err := ReadSequenceForUpdate(proc, db, tblname)
 	if err != nil {
 		return "", err
 	}
-	if len(_values) != 1 {
-		return "", moerr.NewInternalError(proc.Ctx, "Failed to get sequence meta data.")
-	}
-	sql, out, err := setvalParseAndSQL(proc, _values[0], setnum, iscalled, db, tblname)
+	sql, out, err := setvalParseAndSQL(proc, values, setnum, iscalled, db, tblname)
 	if err != nil {
 		return "", err
 	}
 	if _, err := sequenceSQL(proc, db, sql); err != nil {
 		return "", err
+	}
+	// The workspace moved even if there is no issued floor to remove or
+	// iscalled suppresses publication of the session value.
+	if retry := proc.GetSequenceRetryState(); retry != nil {
+		retry.MarkLocalSetval()
 	}
 	relID := rel.GetTableID(proc.Ctx)
 	setvalPublish(proc, relID, out, iscalled)

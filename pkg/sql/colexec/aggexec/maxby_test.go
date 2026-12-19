@@ -342,10 +342,8 @@ func TestMaxByNullContractAndDeterministicMerge(t *testing.T) {
 	require.NoError(t, right.BulkFill(0, rightInput))
 	require.NoError(t, left.BatchMerge(right, 0, []uint64{1}))
 
-	var serialized bytes.Buffer
-	require.NoError(t, left.SaveIntermediateResultOfChunk(0, &serialized))
 	restored := makeMaxByExec(mp, 7003, false, params).(*groupAggExec)
-	require.NoError(t, restored.UnmarshalFromReader(&serialized, mp))
+	transferPartial(t, left, 0, restored, mp)
 	result, err = restored.Flush()
 	require.NoError(t, err)
 	require.Equal(t, "beta", string(result[0].GetBytesAt(0)))
@@ -603,7 +601,7 @@ func TestMaxByFillAndMergeSkipBranches(t *testing.T) {
 	require.NoError(t, exec.BatchFill(0, []uint64{GroupNotMatched}, inputs))
 	require.NoError(t, exec.Fill(0, 0, inputs))
 	require.NoError(t, exec.BatchMerge(other, 0, []uint64{GroupNotMatched}))
-	require.NoError(t, exec.SetExtraInformation(nil, 0))
+	require.NoError(t, exec.Configure(nil))
 	require.ErrorContains(t, exec.Fill(0, 0, nil), "three input vectors")
 	require.ErrorContains(t, exec.BatchFill(0, nil, nil), "three input vectors")
 	require.Panics(t, func() { makeMaxByExec(mp, 7011, false, nil) })

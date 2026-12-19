@@ -132,14 +132,14 @@ The queryable handle over a set of segments.
 ```go
 type Index struct {
     segments []*Segment
-    deletes  map[any]int64   // normalizeKey(pk) → recency at/after which older copies are dead
     globalN         int64    // total live docs across segments
     globalAvgDocLen float64  // global average doc length (for BM25 length normalization)
     liveOrd [][]bool         // liveOrd[si][ord] = is that doc live?  nil ⇒ whole segment live
 }
 ```
 
-- `NewIndex(segments, deletes)` builds it; `resolve()` (lazy, once) computes `globalN`,
+- `NewIndex(segments, deletes)` builds it; `deletes` maps `normalizeKey(pk)` to the recency at/after
+  which older copies are dead and is not kept. `resolve(deletes)` (once) computes `globalN`,
   `globalAvgDocLen`, and the per-segment `liveOrd` bitmaps.
 - **Global stats matter**: a term's IDF and the corpus `avgDocLen` are computed *across all
   segments*, not per-segment — otherwise appending a CDC tail would shift every score. WAND uses
@@ -327,7 +327,15 @@ float ULP). The top-k *set* above the boundary and the score *multiset* are iden
 
 The no-LIMIT sibling `streamWAND` (`stream.go`) reuses the cursors but walks *every* matching doc
 in ord order (no θ, no heap), emitting in bounded batches — used when the upstream `ORDER BY score`
-does the ranking.
+does the ranking. The no-LIMIT disjunction and NL phrase streams fan segments out over
+`min(fulltext2_threads_search, 8, segments)` workers (`streamSegments`). Each worker fills its own
+batch of at most `streamBatch` rows and sends full batches over a channel of at most `workers`
+batches to one consumer goroutine, the only one that calls `emit`; a slow consumer blocks the workers,
+so peak memory is about `2 × workers` batches. Row order across segments is unspecified. An `emit`
+error stops every worker before the stream returns. The NL phrase stream counts its global df first
+(`phraseDf`, with the ranked path's position-buffer budget), then scores and streams. A boolean query
+with MUST, MUST-NOT or a phrase (`streamBoolean`) stays serial: its dense per-segment scratch is
+O(segment docs).
 
 ---
 
@@ -588,7 +596,7 @@ build memory regardless of document shape.
 | `index.go` | `Index` type, `resolve()`, `SearchPhrase`/`SearchBoolean`/`SearchText` entry points, liveness |
 | `segment.go` | `Segment` (build-side vs loaded-side), `termPostings`, `deriveTermStats`, `BlockSize`, INCLUDE accessors (`includeVal`, `appendIncludeTo`) |
 | `wand.go` | `wandIter`, Block-Max WAND (`searchWAND`), `buildWandIters`, top-k heap |
-| `stream.go` | no-LIMIT streaming WAND (`streamWAND`, `StreamQuery`, `StreamBagOfWords`) |
+| `stream.go` | no-LIMIT streaming (`streamWAND`, `StreamQuery`, `StreamBagOfWords`) and its parallel segment fan-out (`streamSegments`) |
 | `query.go` | `SearchQuery` dispatch, `SearchBagOfWords`, boolean-query build, phrase slots |
 | `boolean.go` | boolean operator tree (`clause`, `clauseKind`), boolean evaluation |
 | `search.go` | phrase evaluation, per-segment scoring, shared phrase Top-K heap |

@@ -19,10 +19,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/common"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/udaexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -72,7 +73,7 @@ const (
 	_ // reserved: was GroupAllocationSiteAggregateGrouping
 	GroupAllocationSiteAggregateArgumentCount
 	GroupAllocationSiteAggregateArgumentArena
-	GroupAllocationSitePartialOutput
+	_ // reserved: was GroupAllocationSitePartialOutput
 	GroupAllocationSiteSpillHashCodes
 	GroupAllocationSiteSpillFlags
 	GroupAllocationSiteSpillMetadata
@@ -282,7 +283,8 @@ type container struct {
 	currBatchIdx int
 	// inputRowCount is the source-row cursor used by GROUP_CONCAT diagnostics.
 	// It survives resident spills/reloads but is reset for a new execution.
-	inputRowCount uint64
+	inputRowCount        uint64
+	portableStringGroups bool
 
 	// hash.
 	hr          ResHashRelated
@@ -294,9 +296,15 @@ type container struct {
 	groupByEvaluate colexec.ExprEvalVector
 	// m, n of `select agg1(m, n), agg2(m, n)`.
 	aggArgEvaluate []colexec.ExprEvalVector
+	// udas[i] runs aggExprs[i] when it is a user-defined aggregate; nil
+	// when none is.
+	udas []*udaexec.Program
 	// aggArgShared holds the subexpressions the aggregate arguments share;
 	// it lives and is reset with aggArgEvaluate.
 	aggArgShared *colexec.SharedSubexpressions
+	// valuePicks groups the value picks the keys and the aggregate
+	// arguments share; it lives with groupByEvaluate and aggArgEvaluate.
+	valuePicks *colexec.ValuePicks
 	// aggArgInt64[i], when not nil, is aggregate i's argument for the
 	// current batch as int64 (aggexec.Int64DecimalFiller), in place of
 	// aggArgEvaluate[i].Vec[0], which is then nil.
@@ -320,10 +328,12 @@ type container struct {
 	// survive resident spills, because later partials and queued spill records
 	// still belong to that same hash-key domain.
 	mergePartialMetadataSet bool
-	// groupConcatSourceRowsUntrusted is a statement-wide, monotonic fallback
-	// mode. It survives resident spills and aggregate rebuilds; once a remote
-	// or legacy partial is observed, every later finalization uses the legacy
-	// local warning counter.
+	// partialWidth is the number of aggregate state columns that follow the
+	// group keys in a partial result (MergeGroup); -1 until measured.
+	partialWidth int
+	// groupConcatSourceRowsUntrusted: this process does not know its rows'
+	// positions in the statement's input (a remote CN), so its GROUP_CONCAT
+	// entries carry no source row; their warnings number rows locally.
 	groupConcatSourceRowsUntrusted bool
 
 	// aggs, which holds the intermediate state of agg functions.
@@ -717,21 +727,15 @@ func (ctr *container) isSpilling() bool {
 
 func (ctr *container) setSpillMem(m int64) {
 	ctr.autoSpill = m == 0
-	if m == 0 {
-		// 0 means auto config.   Here the formula is made up on the fly.
-		fileCacheMem := fileservice.GlobalMemoryCacheSizeHint.Load()
-		mem := (int64(system.MemoryTotal()) - fileCacheMem) / int64(system.GoMaxProcs()) / 8
-		// min 128MB
-		if mem < common.MiB*128 {
-			mem = common.MiB * 128
-		}
-		ctr.spillMem = mem
-	} else {
-		ctr.spillMem = m
-	}
+	ctr.spillMem = colexec.ResolveSpillThreshold(m)
 }
 
-func (ctr *container) ensureMemoryGrowthParticipant() error {
+func autoGroupSpillMem(host int64, capacity uint64, lanes int) int64 {
+	available := min(capacity, uint64(max(host, 0)))
+	return colexec.AutoSpillTarget(available / uint64(max(lanes, 1)))
+}
+
+func (ctr *container) ensureMemoryGrowthParticipant(lanes int) error {
 	if ctr == nil || !ctr.autoSpill || ctr.mtyp == H0 || ctr.budget == nil {
 		return nil
 	}
@@ -743,6 +747,12 @@ func (ctr *container) ensureMemoryGrowthParticipant() error {
 		return err
 	}
 	ctr.memoryGrowthParticipant = participant
+	// Divide the stage target among its lanes, not the upstream producers.
+	// The participant's live share and allocation ledger still apply.
+	if capacity := ctr.budget.Cap(); capacity > 0 && capacity <= math.MaxInt64 {
+		host := int64(system.MemoryTotal()) - fileservice.GlobalMemoryCacheSizeHint.Load()
+		ctr.spillMem = autoGroupSpillMem(host, capacity, lanes)
+	}
 	ctr.adaptiveLimit = 0
 	return nil
 }
@@ -863,6 +873,7 @@ func (ctr *container) freeGroupingRollups() {
 }
 
 func (ctr *container) free(expressionMP *mpool.MPool) {
+	ctr.portableStringGroups = false
 	// free container stuff, WTH is the Free0?
 	ctr.releaseMemoryGrowthParticipant()
 	ctr.inputDone = false
@@ -876,7 +887,9 @@ func (ctr *container) free(expressionMP *mpool.MPool) {
 	}
 	ctr.aggArgEvaluate = nil
 	ctr.aggArgShared = nil
+	ctr.valuePicks = nil
 	ctr.aggArgInt64 = nil
+	ctr.freeUdas()
 
 	ctr.freeGroupByBatches()
 	ctr.freeGroupingRollups()
@@ -918,22 +931,6 @@ func (ctr *container) free(expressionMP *mpool.MPool) {
 	ctr.unbindAllocationViews()
 	mpool.DeleteMPool(ctr.mp)
 	ctr.mp = nil
-}
-
-// refreshGroupConcatSourceRowTrust folds the current aggregate modes into the
-// logical Group/MergeGroup mode. The reduction is monotonic: a legacy or
-// independent remote partial permanently selects the fallback for this
-// execution, including all later spill rebuilds.
-func (ctr *container) refreshGroupConcatSourceRowTrust() {
-	if ctr == nil || ctr.groupConcatSourceRowsUntrusted {
-		return
-	}
-	for _, agg := range ctr.aggList {
-		if !aggexec.GroupConcatSourceRowsTrusted(agg) {
-			ctr.groupConcatSourceRowsUntrusted = true
-			return
-		}
-	}
 }
 
 func (ctr *container) reset(expressionMP *mpool.MPool) {
@@ -1018,6 +1015,7 @@ func (group *Group) evaluateGroupByAndAggArgs(proc *process.Process, bat *batch.
 	input := []*batch.Batch{bat}
 
 	group.ctr.freeGroupingRollups()
+	group.ctr.valuePicks.NewBatch()
 
 	// group.
 	for i := range group.ctr.groupByEvaluate.Vec {
@@ -1303,6 +1301,12 @@ type MergeGroup struct {
 
 	PartialResults     []any
 	PartialResultTypes []types.T
+
+	// PartialHashMode and PartialKeyNullable describe the partial results'
+	// keys. They are the values the partial Group computes from the same
+	// plan node (Group.PartialHashMode).
+	PartialHashMode    int32
+	PartialKeyNullable bool
 }
 
 func (mergeGroup *MergeGroup) ExecProjection(proc *process.Process, input *batch.Batch) (*batch.Batch, error) {

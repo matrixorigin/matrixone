@@ -70,6 +70,32 @@ show index ignored from p;
 select id from p where match(body) against('plain');
 ➤ id[-5,64,0]  𝄀
 1
+set fulltext2_threads_build = 1;
+create table single_pass(id varchar(12) primary key, body text, payload int);
+insert into single_pass values ('bad key','{bad',1),('null text',null,2);
+create fulltext2 index fsp on single_pass(body) include(payload) with parser json max_bad_records 1;
+the index cannot store any of the 1 rows; row bad key: the text the index parses as JSON is not valid JSON: invalid input: json text {bad
+show index ignored from single_pass;
+➤ Key_name[12,65535,0]  ¦  Primary_key[12,65535,0]  ¦  Error_code[4,32,0]  ¦  Reason[12,65535,0]  ¦  Ignored_at[93,19,0]
+insert into single_pass values ('empty json','{}',3);
+create fulltext2 index fsp on single_pass(body) include(payload) with parser json max_bad_records 1;
+show index ignored from single_pass;
+➤ Key_name[12,65535,0]  ¦  Primary_key[12,65535,0]  ¦  Error_code[4,32,0]  ¦  Reason[12,65535,0]  ¦  Ignored_at[93,19,0]  𝄀
+fsp  ¦  bad key  ¦  20351  ¦  the text the index parses as JSON is not valid JSON: invalid input: json text {bad  ¦  2026-12-16 10:00:00
+set fulltext2_threads_build = 2;
+alter table single_pass alter reindex fsp fulltext2 max_bad_records=0;
+the index cannot store more than max_bad_records = 0 rows; row bad key: the text the index parses as JSON is not valid JSON: invalid input: json text {bad
+alter table single_pass alter reindex fsp fulltext2 max_bad_records=1;
+show index ignored from single_pass;
+➤ Key_name[12,65535,0]  ¦  Primary_key[12,65535,0]  ¦  Error_code[4,32,0]  ¦  Reason[12,65535,0]  ¦  Ignored_at[93,19,0]  𝄀
+fsp  ¦  bad key  ¦  20351  ¦  the text the index parses as JSON is not valid JSON: invalid input: json text {bad  ¦  2026-12-16 10:00:00
+select id from single_pass where match(body) against('missing') order by id;
+➤ id[12,12,0]
+set fulltext2_threads_build = 0;
+create table bit_key(id bit(8) primary key, body text);
+insert into bit_key values (65,'{bad');
+create fulltext2 index fb on bit_key(body) with parser json max_bad_records 1;
+the index cannot store any of the 1 rows; row A: the text the index parses as JSON is not valid JSON: invalid input: json text {bad
 create table t(id bigint primary key, v text);
 insert into t values (1,'{"a":"controlword"}'),(2,'{bad');
 create fulltext2 index ix on t(v) with parser json_value max_bad_records 1 comment 'JSON value index';

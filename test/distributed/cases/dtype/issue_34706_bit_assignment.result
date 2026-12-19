@@ -1,0 +1,89 @@
+DROP DATABASE IF EXISTS issue_34706;
+CREATE DATABASE issue_34706;
+USE issue_34706;
+CREATE TABLE bit_src(a BIT(63), b BIT(32), c BIT(8), d BIT(64));
+INSERT INTO bit_src VALUES (9223372036854775807,4294967295,255,18446744073709551615);
+CREATE TABLE bit63_dst(a BIT(63));
+CREATE TABLE bit32_dst(b BIT(32));
+CREATE TABLE bit8_dst(c BIT(8));
+INSERT INTO bit63_dst SELECT a+a FROM bit_src;
+Data truncation: data out of range: data type int63, value 18446744073709551614
+INSERT INTO bit32_dst SELECT b*b FROM bit_src;
+Data truncation: data out of range: data type int32, value 18446744065119617025
+INSERT INTO bit8_dst SELECT c+c FROM bit_src;
+Data truncation: data out of range: data type int8, value 510
+SELECT (SELECT COUNT(*) FROM bit63_dst),
+(SELECT COUNT(*) FROM bit32_dst),
+(SELECT COUNT(*) FROM bit8_dst);
+➤ (select COUNT(*) from bit63_dst)[-5,64,0]  ¦  (select COUNT(*) from bit32_dst)[-5,64,0]  ¦  (select COUNT(*) from bit8_dst)[-5,64,0]  𝄀
+0  ¦  0  ¦  0
+INSERT INTO bit63_dst VALUES (18446744073709551614);
+invalid input: data too long, type width = 63, val = 1111111111111111111111111111111111111111111111111111111111111110
+INSERT INTO bit32_dst VALUES (18446744065119617025);
+invalid input: data too long, type width = 32, val = 1111111111111111111111111111111000000000000000000000000000000001
+INSERT INTO bit8_dst VALUES (510);
+invalid input: data too long, type width = 8, val = 111111110
+SELECT (SELECT COUNT(*) FROM bit63_dst),
+(SELECT COUNT(*) FROM bit32_dst),
+(SELECT COUNT(*) FROM bit8_dst);
+➤ (select COUNT(*) from bit63_dst)[-5,64,0]  ¦  (select COUNT(*) from bit32_dst)[-5,64,0]  ¦  (select COUNT(*) from bit8_dst)[-5,64,0]  𝄀
+0  ¦  0  ¦  0
+SELECT c+c AS select_arithmetic FROM bit_src;
+➤ select_arithmetic[-7,8,0]  𝄀
+254
+SELECT CAST(c+c AS UNSIGNED) AS select_arithmetic_unsigned FROM bit_src;
+➤ select_arithmetic_unsigned[-5,64,0]  𝄀
+510
+SELECT CAST(c+c AS BIT(8)) FROM bit_src;
+Data truncation: data out of range: data type int8, value 510
+CREATE TABLE safe_src(a BIT(63), b BIT(32), c BIT(8));
+INSERT INTO safe_src VALUES (4611686018427387903,2147483647,127);
+CREATE TABLE safe_dst(a BIT(63), b BIT(32), c BIT(8));
+INSERT INTO safe_dst SELECT a+a,b+b,c+c FROM safe_src;
+SELECT CAST(a AS UNSIGNED),CAST(b AS UNSIGNED),CAST(c AS UNSIGNED) FROM safe_dst;
+➤ cast(a as unsigned)[-5,64,0]  ¦  cast(b as unsigned)[-5,64,0]  ¦  cast(c as unsigned)[-5,64,0]  𝄀
+9223372036854775806  ¦  4294967294  ¦  254
+CREATE TABLE direct_dst(a BIT(63), b BIT(32), c BIT(8), d BIT(64));
+INSERT INTO direct_dst SELECT a,b,c,d FROM bit_src;
+SELECT CAST(a AS UNSIGNED),CAST(b AS UNSIGNED),CAST(c AS UNSIGNED),CAST(d AS UNSIGNED) FROM direct_dst;
+➤ cast(a as unsigned)[-5,64,0]  ¦  cast(b as unsigned)[-5,64,0]  ¦  cast(c as unsigned)[-5,64,0]  ¦  cast(d as unsigned)[-5,64,0]  𝄀
+9223372036854775807  ¦  4294967295  ¦  255  ¦  18446744073709551615
+CREATE TABLE bit64_dst(d BIT(64));
+INSERT INTO bit64_dst SELECT d+0 FROM bit_src;
+SELECT CAST(d AS UNSIGNED) FROM bit64_dst;
+➤ cast(d as unsigned)[-5,64,0]  𝄀
+18446744073709551615
+CREATE TABLE null_src(a BIT(63), b BIT(32), c BIT(8));
+INSERT INTO null_src VALUES (NULL,NULL,NULL);
+CREATE TABLE null_dst(a BIT(63), b BIT(32), c BIT(8));
+INSERT INTO null_dst SELECT a+a,b+b,c+c FROM null_src;
+SELECT a IS NULL,b IS NULL,c IS NULL FROM null_dst;
+➤ a is null[-6,8,0]  ¦  b is null[-6,8,0]  ¦  c is null[-6,8,0]  𝄀
+1  ¦  1  ¦  1
+CREATE TABLE ignore_dst(a BIT(63), b BIT(32), c BIT(8));
+INSERT IGNORE INTO ignore_dst SELECT a+a,b*b,c+c FROM bit_src;
+SELECT CAST(a AS UNSIGNED),CAST(b AS UNSIGNED),CAST(c AS UNSIGNED) FROM ignore_dst;
+➤ cast(a as unsigned)[-5,64,0]  ¦  cast(b as unsigned)[-5,64,0]  ¦  cast(c as unsigned)[-5,64,0]  𝄀
+9223372036854775807  ¦  4294967295  ¦  255
+CREATE TABLE atomic_src(id INT, a BIT(63), b BIT(32), c BIT(8));
+INSERT INTO atomic_src VALUES
+(1,4611686018427387903,2147483647,127),
+(2,9223372036854775807,4294967295,255);
+CREATE TABLE atomic_dst(a BIT(63), b BIT(32), c BIT(8));
+INSERT INTO atomic_dst SELECT a+a,b*b,c+c FROM atomic_src ORDER BY id;
+Data truncation: data out of range: data type int63, value 18446744073709551614
+SELECT COUNT(*) FROM atomic_dst;
+➤ COUNT(*)[-5,64,0]  𝄀
+0
+CREATE TABLE atomic_existing(id INT, a BIT(63), b BIT(32), c BIT(8));
+INSERT INTO atomic_existing VALUES (1,1,1,1);
+INSERT INTO atomic_existing(a,b,c) SELECT a+a,b*b,c+c FROM atomic_src ORDER BY id;
+Data truncation: data out of range: data type int63, value 18446744073709551614
+SELECT COUNT(*) FROM atomic_existing;
+➤ COUNT(*)[-5,64,0]  𝄀
+1
+SELECT CAST(a AS UNSIGNED),CAST(b AS UNSIGNED),CAST(c AS UNSIGNED)
+FROM atomic_existing WHERE id=1;
+➤ cast(a as unsigned)[-5,64,0]  ¦  cast(b as unsigned)[-5,64,0]  ¦  cast(c as unsigned)[-5,64,0]  𝄀
+1  ¦  1  ¦  1
+DROP DATABASE issue_34706;

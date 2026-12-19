@@ -68,6 +68,7 @@ type tableDumpExpressionVisitor struct {
 	hasUnixTimestamp          bool
 	mayUseJapaneseMonthAbbrev bool
 	hasJSON                   bool
+	hasJSONType               bool
 	hasIncompleteTemporal     bool
 	hasTimeString             bool
 	hasRadixCast              bool
@@ -110,6 +111,8 @@ func (v *tableDumpExpressionVisitor) Enter(e tree.Expr) (tree.Expr, bool) {
 			v.hasUnixTimestamp = v.hasUnixTimestamp || len(fn.Exprs) != 0
 		case "json_length", "json_set", "json_insert", "json_replace":
 			v.hasJSON = true
+		case "json_type":
+			v.hasJSONType = true
 		case "date_format", "datediff", "to_days", "to_seconds", "dayofweek", "week":
 			v.hasIncompleteTemporal = true
 			if numericAstFunctionName(fn) == "date_format" {
@@ -141,6 +144,8 @@ type tableDumpBindContext struct {
 	increment int64
 	proc      *process.Process
 }
+
+func (c *tableDumpBindContext) unwrapCompilerContext() CompilerContext { return c.CompilerContext }
 
 func (c tableDumpBindContext) GetContext() context.Context { return c.ctx }
 
@@ -307,6 +312,7 @@ const (
 	tableDumpBindingPreRadixMagnitude         tableDumpBindingMode = 1 << 26
 	tableDumpBindingReleasedRadixMetadata     tableDumpBindingMode = 1 << 27
 	tableDumpBindingLegacyTemporalSelector    tableDumpBindingMode = 1 << 28
+	tableDumpBindingReleasedJSONType          tableDumpBindingMode = 1 << 29
 )
 
 // The ENUM/SET display-label era changed how generated and CHECK expressions
@@ -358,10 +364,12 @@ type tableDumpV1BindingRecovery struct {
 }
 
 type tableDumpDefaultSession struct {
-	timeZone, locale, folded       bool
-	observed, incompleteTemporal   bool
-	unfolded                       *planpb.Expr
-	budget                         *tableDumpBindingBudget
+	timeZone, locale, folded     bool
+	observed, incompleteTemporal bool
+	unfolded                     *planpb.Expr
+	budget                       *tableDumpBindingBudget
+	// The initial bind discovers candidate modes and session dependencies.
+	// Rebinding a known candidate only needs the resulting expression.
 	captureUnfolded                bool
 	floatFormatting                bool
 	opaqueJSONFolding              bool
@@ -551,12 +559,32 @@ func tableDumpReferencesEnumSetColumn(expr *planpb.Expr) bool {
 	return found
 }
 
+// tableDumpReconstructReleasedJSONTypeMetadata restores the default text
+// provenance absent from the released JSON_TYPE expression trees. It runs only
+// on a newly rebound candidate; supplied catalog and archive bytes stay intact.
+func tableDumpReconstructReleasedJSONTypeMetadata(expr *planpb.Expr) *planpb.Expr {
+	if expr == nil {
+		return nil
+	}
+	expr = DeepCopyExpr(expr)
+	_ = planpb.VisitExprTree(expr, func(node *planpb.Expr) error {
+		if node.Typ.Charset == uint32(types.CharsetUTF8MB4Bin) || node.Typ.Charset == uint32(types.CharsetUTF8) {
+			node.Typ.Charset = uint32(types.CharsetLegacy)
+		}
+		if lit := node.GetLit(); lit != nil && lit.LiteralForm == planpb.StringLiteralForm_STRING_LITERAL_TEXT {
+			lit.LiteralForm = planpb.StringLiteralForm_STRING_LITERAL_NONE
+		}
+		return nil
+	})
+	return expr
+}
+
 func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tableDumpExpression, ast tree.Expr, increment int64, mode tableDumpBindingMode, session *tableDumpDefaultSession) (*planpb.Expr, error) {
 	bindCtx := function.WithDivPrecisionIncrement(ctx.GetContext(), int32(increment))
 	if item.kind == "generated" || item.kind == "check" {
 		bindCtx = WithLegacyTableExpressionReplay(bindCtx)
 	}
-	if mode&tableDumpBindingReleasedRandomBytes != 0 ||
+	if mode&(tableDumpBindingReleasedRandomBytes|tableDumpBindingReleasedJSONType) != 0 ||
 		item.kind == "check" && mode&tableDumpBindingReleasedBitCount == tableDumpBindingReleasedBitCount {
 		bindCtx = function.WithV42TableDumpBinding(bindCtx)
 	}
@@ -576,7 +604,7 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		bindCtx = context.WithValue(bindCtx, releasedRadixMetadataKey{}, true)
 		mode |= tableDumpBindingPrePowerNullResults
 	}
-	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreUnixTimestampBounds | tableDumpBindingReleasedUnixTimestamp | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingLegacyJapaneseMonthAbbrev | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount | tableDumpBindingPreRadixMagnitude | tableDumpBindingReleasedRadixMetadata)
+	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreUnixTimestampBounds | tableDumpBindingReleasedUnixTimestamp | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingLegacyJapaneseMonthAbbrev | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount | tableDumpBindingPreRadixMagnitude | tableDumpBindingReleasedRadixMetadata | tableDumpBindingReleasedJSONType)
 	bindCtx = function.WithPersistedRadixBinding(bindCtx, mode&tableDumpBindingPreRadixMagnitude != 0)
 	// A proof candidate owns one complete era. Do not inherit the
 	// provisional CREATE scaffold's retry policy.
@@ -738,6 +766,9 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 			columns = nil
 		}
 		bound, err := buildDefaultExprWithColumnsObserved(bindCtx, col, item.col.Typ, floatStringProofProcess(bindCtx, proc), columns, purpose, func(source, assigned *planpb.Expr) {
+			if !session.captureUnfolded {
+				return
+			}
 			// Observe before assignment/folding can fail in the reading zone.
 			// Inspect the resolved source, not the assignment cast's target type:
 			// a plain NULL/zero TIMESTAMP needs no timezone reconstruction.
@@ -760,11 +791,11 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		if err != nil {
 			return nil, err
 		}
-		if (session.timeZone || session.locale) && !sameTableDumpBoundExpression(unfolded, bound.Expr) {
-			session.folded = true
-		}
 		if session.captureUnfolded {
 			session.unfolded = unfolded
+			if (session.timeZone || session.locale) && !sameTableDumpBoundExpression(unfolded, bound.Expr) {
+				session.folded = true
+			}
 		}
 		return bound.Expr, nil
 	case "on_update":
@@ -851,6 +882,13 @@ func tableDumpBoundExpressionNeedsNormalization(expr *planpb.Expr) bool {
 func sameTableDumpBoundExpression(a, b *planpb.Expr) bool {
 	if a == nil || b == nil {
 		return a == b
+	}
+	// Session candidates often differ only in a folded string. Neither
+	// lineage nor TIME width normalization can change its value.
+	if x, ok := a.GetLit().GetValue().(*planpb.Literal_Sval); ok && x != nil {
+		if y, ok := b.GetLit().GetValue().(*planpb.Literal_Sval); ok && y != nil && x.Sval != y.Sval {
+			return false
+		}
 	}
 	// Preserve the allocation-free protobuf path for canonical trees.
 	if !tableDumpBoundExpressionNeedsNormalization(a) && !tableDumpBoundExpressionNeedsNormalization(b) {
@@ -1844,6 +1882,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				randomBytesEra = recovery.randomBytesEra
 			}
 			proveReleasedRandomBytes := hasRandomBytes && randomBytesEra == TableDumpV1RandomBytesReleased
+			hasJSONTypeBinding := visit.hasJSONType && (item.kind == "check" || item.kind == "generated")
 			proveReleasedPower := recoverPowerOwner && visit.hasPower
 			hasClockBinding := visit.hasNoArgClock && (item.kind == "default" || item.kind == "on_update")
 			proveReleasedClock := hasClockBinding && verifiedRelease
@@ -1861,6 +1900,9 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			// expression, including calls nested inside another default.
 			if verifiedRelease && visit.hasUnixTimestamp {
 				releasedModes |= tableDumpBindingReleasedUnixTimestamp
+			}
+			if verifiedRelease && hasJSONTypeBinding {
+				releasedModes |= tableDumpBindingReleasedJSONType
 			}
 			requireReleasedBinding = requireReleasedBinding || releasedModes != 0
 			if proveReleasedPower {
@@ -1943,6 +1985,13 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 					// keeps current JSON semantics: the legacy rewrite above
 					// must not consume the only intermediate-era candidate.
 					appendTimeEraCandidates()
+				}
+			}
+			if hasJSONTypeBinding && !verifiedRelease {
+				// Bound archives carry the exact overload. SQL-only v1 archives
+				// cannot choose between these trees and remain sensitive below.
+				for _, mode := range slices.Clone(modes) {
+					modes = append(modes, mode|tableDumpBindingReleasedJSONType)
 				}
 			}
 			if visit.hasUnixTimestamp && !verifiedRelease {
@@ -2071,6 +2120,9 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				}
 				declaration.expr = want
 				result, err := bindTableDumpExpression(ctx, scope, declaration, ast, increment, bindingMode, &dependency)
+				if err == nil && bindingMode&tableDumpBindingReleasedJSONType != 0 {
+					result = tableDumpReconstructReleasedJSONTypeMetadata(result)
+				}
 				if fatal = ctx.GetContext().Err(); fatal != nil {
 					return nil, fatal
 				}

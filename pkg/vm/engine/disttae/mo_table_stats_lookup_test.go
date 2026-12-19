@@ -47,6 +47,7 @@ func newStatsLookupEngine(t *testing.T) *Engine {
 	for _, tbl := range []catalog.Table{
 		{AccountId: 1, DatabaseId: 10, TableId: 101, DatabaseName: "db1", TableName: "a", Kind: "r"},
 		{AccountId: 1, DatabaseId: 10, TableId: 102, DatabaseName: "db1", TableName: "v", Kind: "v"},
+		{AccountId: 1, DatabaseId: 10, TableId: 103, DatabaseName: "db1", TableName: "g", Kind: catalog.SystemGraphRel},
 		{AccountId: 1, DatabaseId: 20, TableId: 201, DatabaseName: "db2", TableName: "a", Kind: "r"},
 		{AccountId: 2, DatabaseId: 10, TableId: 301, DatabaseName: "tenant2", TableName: "a", Kind: "r"},
 	} {
@@ -64,9 +65,9 @@ func newStatsLookupEngine(t *testing.T) *Engine {
 
 func TestBuildTablePairsFromCachePreservesOrderAndMetadata(t *testing.T) {
 	eng := newStatsLookupEngine(t)
-	accs := []uint64{2, 1, 1, 1, 1, 1, 1}
-	dbs := []uint64{10, 20, 10, 10, 10, 0, 10}
-	ids := []uint64{301, 201, 999, 102, 101, 201, 101}
+	accs := []uint64{2, 1, 1, 1, 1, 1, 1, 1}
+	dbs := []uint64{10, 20, 10, 10, 10, 10, 0, 10}
+	ids := []uint64{301, 201, 999, 102, 103, 101, 201, 101}
 	snapshot := types.BuildTS(10, 0)
 	want := []tablePair{
 		{valid: true, acc: 2, db: 10, tbl: 301, dbName: "tenant2", tblName: "a", relKind: "r", pkSequence: 7, snapshot: snapshot, onlyUpdateTS: true},
@@ -77,7 +78,7 @@ func TestBuildTablePairsFromCachePreservesOrderAndMetadata(t *testing.T) {
 	}
 	require.Equal(t, want, buildTablePairsFromCache(eng, accs, dbs, ids, snapshot, true))
 	require.Nil(t, buildTablePairsFromCache(eng, nil, nil, nil, snapshot, false))
-	for _, id := range []uint64{101, 102, 999} {
+	for _, id := range []uint64{101, 102, 103, 999} {
 		t.Run("singleton-"+strconv.FormatUint(id, 10), func(t *testing.T) {
 			got := buildTablePairsFromCache(eng, []uint64{1}, []uint64{10}, []uint64{id}, snapshot, true)
 			if id == 101 {
@@ -87,7 +88,7 @@ func TestBuildTablePairsFromCachePreservesOrderAndMetadata(t *testing.T) {
 			}
 		})
 	}
-	require.Empty(t, buildTablePairsFromCache(eng, []uint64{1, 1}, []uint64{10, 10}, []uint64{102, 999}, snapshot, false))
+	require.Empty(t, buildTablePairsFromCache(eng, []uint64{1, 1, 1}, []uint64{10, 10, 10}, []uint64{102, 103, 999}, snapshot, false))
 }
 
 func TestGetChangedTableListBatchLookupConsumer(t *testing.T) {
@@ -126,9 +127,9 @@ func TestGetChangedTableListBatchLookupConsumer(t *testing.T) {
 							require.Empty(t, req.TableIds)
 						}
 						require.Equal(t, []*timestamp.Timestamp{&from, &latest}, req.TS)
-						resp.AccIds = []uint64{1, 1, 1, 1, 2, 1}
-						resp.DatabaseIds = []uint64{20, 10, 10, 10, 10, 10}
-						resp.TableIds = []uint64{201, 101, 999, 101, 301, 102}
+						resp.AccIds = []uint64{1, 1, 1, 1, 2, 1, 1}
+						resp.DatabaseIds = []uint64{20, 10, 10, 10, 10, 10, 10}
+						resp.TableIds = []uint64{201, 101, 999, 101, 301, 102, 103}
 						resp.Oldest = &from
 						return nil, nil
 					})

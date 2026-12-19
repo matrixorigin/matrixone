@@ -38,9 +38,11 @@ type memoryCacheBacking interface {
 	// Unreserve gives back what no entry claimed.
 	Reserve(n, limit int64) bool
 	Unreserve(n int64)
+	EvictAndReserve(ctx context.Context, n int64) bool
 }
 
 type MemCache struct {
+	reads       cacheReads
 	cache       memoryCacheBacking
 	counterSets []*perfcounter.CounterSet
 	callbacksMu [256]sync.Mutex
@@ -440,25 +442,19 @@ func (m *MemCache) reserveCacheData(ctx context.Context, bytes int) *memoryCache
 	want := int64(bytes)
 	for {
 		capacity := m.cache.Capacity()
-		if m.cache.Reserve(want, capacity) {
-			m.reservedBytes.Add(want)
-			m.backingBytes.Add(want)
-			return &memoryCacheReservation{cache: m, bytes: want}
+		if !m.cache.Reserve(want, capacity) {
+			// Idle buffers keep their reservations in Used without being cached.
+			// Release them before evicting live cache entries.
+			if m.releaseIdleCacheData() > 0 {
+				continue
+			}
+			if want > capacity || !m.cache.EvictAndReserve(withoutEventLogger(ctx), want) {
+				return nil
+			}
 		}
-
-		// Idle buffers keep their reservations in Used without being cached.
-		// Release them before evicting live cache entries.
-		if m.releaseIdleCacheData() > 0 {
-			continue
-		}
-
-		target := capacity - want
-		if target < 0 {
-			return nil
-		}
-		if m.cache.EvictToTargetWithWait(withoutEventLogger(ctx), target) > target {
-			return nil
-		}
+		m.reservedBytes.Add(want)
+		m.backingBytes.Add(want)
+		return &memoryCacheReservation{cache: m, bytes: want}
 	}
 }
 
@@ -702,15 +698,27 @@ func TryReadMemoryCache(ctx context.Context, fs FileService, vector *IOVector) b
 		return false
 	}
 	path.File = cleanObjectPath(path.File)
-	if s3, ok := fs.(*S3FS); ok && s3.ghosts.exist(path.File) {
-		return false
+	switch owner := fs.(type) {
+	case *S3FS:
+		if owner.ghosts.exist(path.File) || owner.cacheRetired(path.File) {
+			return false
+		}
+	case *LocalFS:
+		if owner.diskCache != nil && owner.diskCache.retirements.hasAny() &&
+			owner.diskCache.retirements.has(owner.diskCache.objectKey(path.File)) {
+			return false
+		}
 	}
 	for i := range vector.Entries {
 		if ctx.Err() != nil {
 			return false
 		}
 		entry := &vector.Entries[i]
-		data, ok := cache.TryGet(fscache.CacheKey{Path: path.File, Offset: entry.Offset, Sz: entry.Size})
+		key, eligible := vector.cacheKey(path.File, i, true)
+		if !eligible {
+			return false
+		}
+		data, ok := cache.TryGet(key)
 		if !ok {
 			return false
 		}
@@ -721,12 +729,11 @@ func TryReadMemoryCache(ctx context.Context, fs FileService, vector *IOVector) b
 	return ctx.Err() == nil
 }
 
-func (m *MemCache) Read(
-	ctx context.Context,
-	vector *IOVector,
-) (
-	err error,
-) {
+func (m *MemCache) Read(ctx context.Context, vector *IOVector) error {
+	return m.readValues(ctx, vector, true)
+}
+
+func (m *MemCache) readValues(ctx context.Context, vector *IOVector, cacheOnly bool) (err error) {
 
 	if vector.Policy.Any(SkipMemoryCacheReads) {
 		m.prepareDecodeAllocation(vector)
@@ -756,11 +763,11 @@ func (m *MemCache) Read(
 		if entry.done || entry.streams() {
 			continue
 		}
-		key := fscache.CacheKey{
-			Path:   path.File,
-			Offset: entry.Offset,
-			Sz:     entry.Size,
+		key, eligible := vector.cacheKey(path.File, i, cacheOnly)
+		if !eligible {
+			continue
 		}
+
 		var bs fscache.Data
 		var ok bool
 		if entry.admitCachedData != nil {
@@ -809,7 +816,7 @@ func (m *MemCache) Update(
 	async bool,
 ) error {
 
-	if vector.Policy.Any(SkipMemoryCacheWrites) {
+	if vector.Policy.Any(SkipMemoryCacheWrites) || !vector.sourceRead.current() {
 		return nil
 	}
 
@@ -827,6 +834,10 @@ func (m *MemCache) Update(
 		if entry.fromCache == m {
 			continue
 		}
+		key, eligible := vector.cacheKey(path.File, i, true)
+		if !eligible {
+			continue
+		}
 		if !m.cacheAdmissionAllowed(entry.CachedData) {
 			metric.FSCachePressureMemorySkipCounter.Inc()
 			continue
@@ -842,13 +853,8 @@ func (m *MemCache) Update(
 			continue
 		}
 
-		key := fscache.CacheKey{
-			Path:   path.File,
-			Offset: entry.Offset,
-			Sz:     entry.Size,
-		}
 		LogEvent(ctx, str_set_memory_cache_entry_begin)
-		_, err := m.cache.Set(ctx, key, entry.CachedData)
+		_, err := m.cache.Set(ctx, key, entry.CachedData, vector.sourceRead.version())
 		LogEvent(ctx, str_set_memory_cache_entry_end)
 		if errors.Is(err, fscache.ErrCacheAdmissionRejected) {
 			metric.FSCachePressureMemorySkipCounter.Inc()
@@ -901,6 +907,7 @@ func (m *MemCache) DeletePaths(
 	if err != nil {
 		return err
 	}
+	m.reads.invalidate(canonical)
 	m.cache.DeletePaths(ctx, canonical)
 	return nil
 }

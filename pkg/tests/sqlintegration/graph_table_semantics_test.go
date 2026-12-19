@@ -120,6 +120,16 @@ func TestGraphTableMultiplicityAndNulls(t *testing.T) {
 		require.ElementsMatch(t, []string{"30|C"}, graphRows(t, ctx, conn, selfLoop))
 		graphExec(t, ctx, conn, "insert into xfer values (11, 3, 3, 31)")
 		require.ElementsMatch(t, []string{"30|C", "31|C"}, graphRows(t, ctx, conn, selfLoop))
+		// Reusing the vertex must keep both parallel edges, even when the
+		// projection cannot distinguish them. Both local predicates still apply.
+		require.ElementsMatch(t, []string{"C", "C"}, graphRows(t, ctx, conn,
+			bankGraph("(a)-[is transfer]-(a)", "a.name as name")))
+		require.ElementsMatch(t, []string{"31|C"}, graphRows(t, ctx, conn,
+			bankGraph("(a)-[t is transfer where t.amount > 30]-(a where a.name = 'C')", "t.amount as amount, a.name as name")))
+		require.Empty(t, graphRows(t, ctx, conn,
+			bankGraph("(a where a.name = 'C')-[is transfer]-(a where a.name = 'D')", "a.name as name")))
+		require.ElementsMatch(t, repeatRow("C", 4), graphRows(t, ctx, conn,
+			bankGraph("(a)-[is transfer]-(a)-[is transfer]-(a)", "a.name as name")))
 		// Default repeatable-elements semantics: one edge may supply both hops.
 		require.ElementsMatch(t, repeatRow("C", 4), graphRows(t, ctx, conn,
 			bankGraph("(a is account where a.name = 'C')-[is transfer]->(b)-[is transfer]->(c)", "c.name as name")))
@@ -158,6 +168,20 @@ func TestGraphTableCompositeKeys(t *testing.T) {
 		require.ElementsMatch(t, []string{"m1|d12", "m2|d21"}, graph)
 		require.ElementsMatch(t, graph, graphRows(t, ctx, conn, `select m.name, d.name from member m
 			join assign a on a.member_id = m.id join dept d on d.org = a.org and d.id = a.dept_id`))
+
+		// Sharing either key component alone does not make an edge a loop.
+		graphExec(t, ctx, conn,
+			"insert into dept values (1, 1, 'd11')",
+			"create table link_dept (id int primary key, s1 int, s2 int, d1 int, d2 int)",
+			"insert into link_dept values (1,1,1,1,1), (2,1,1,1,2), (3,1,1,2,1), (4,1,1,1,NULL)")
+		defer registerGraph(t, ctx, conn, `CREATE PROPERTY GRAPH departments
+			VERTEX TABLES (dept AS d KEY (org, id) LABEL dept PROPERTIES (name))
+			EDGE TABLES (link_dept AS l KEY (id)
+				SOURCE KEY (s1, s2) REFERENCES d (org, id)
+				DESTINATION KEY (d1, d2) REFERENCES d (org, id)
+				LABEL link PROPERTIES (id))`)()
+		require.Equal(t, []string{"d11|1"}, graphRows(t, ctx, conn,
+			"select * from graph_table(departments match (v)-[e is link]-(v) columns (v.name, e.id))"))
 	})
 }
 

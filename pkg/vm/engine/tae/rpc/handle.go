@@ -950,9 +950,19 @@ func (h *Handle) HandleWrite(
 	if req.Type == cmd_util.EntryInsert {
 		//Add blocks which had been bulk-loaded into S3 into table.
 		if req.FileName != "" {
+			if req.Batch == nil || len(req.Batch.Vecs) == 0 || req.Batch.Vecs[0] == nil ||
+				!req.Batch.Vecs[0].GetType().IsVarlen() {
+				err = moerr.NewInvalidInput(ctx, "invalid data object statistics batch")
+				return
+			}
 			statsVec := req.Batch.Vecs[0]
 			for i := 0; i < statsVec.Length(); i++ {
-				s := objectio.ObjectStats(statsVec.GetBytesAt(i))
+				raw := statsVec.GetBytesAt(i)
+				if statsVec.IsNull(uint64(i)) || len(raw) != objectio.ObjectStatsLen {
+					err = moerr.NewInvalidInput(ctx, "invalid data object statistics")
+					return
+				}
+				s := objectio.ObjectStats(raw)
 				// do not check because clone will send reusable objects to tn
 				// if !s.GetCNCreated() {
 				// logutil.Infof("the `CNCreated` mask not set: %s", s.String())

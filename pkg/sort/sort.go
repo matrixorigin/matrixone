@@ -32,6 +32,10 @@ import (
 type ByVectorsScratch struct {
 	Partitions []int64
 	Diffs      []bool
+	// RadixKeys and RadixRows hold the radix sort of the first vector; their lengths
+	// come from RadixScratchRows.
+	RadixKeys []uint64
+	RadixRows []uint32
 }
 
 // JSONOrderScratch carries decoded and validated JSON values across peer-group
@@ -146,14 +150,14 @@ func RowidLess(a, b types.Rowid) bool     { return a.LT(&b) }
 func BlockidLess(a, b types.Blockid) bool { return a.LT(&b) }
 
 func Sort(desc, nullsLast, hasNull bool, os []int64, vec *vector.Vector) {
-	sortByVector(desc, nullsLast, hasNull, os, vec, false, nil)
+	sortByVector(desc, nullsLast, hasNull, os, vec, false, nil, nil)
 }
 
 // SortForSQLOrder sorts selectors with the SQL ORDER BY relation. Keep Sort's
 // legacy floating-point behavior for physical/storage callers whose ordering
 // is part of an existing persisted-data contract.
 func SortForSQLOrder(desc, nullsLast, hasNull bool, os []int64, vec *vector.Vector) {
-	sortByVector(desc, nullsLast, hasNull, os, vec, true, nil)
+	sortByVector(desc, nullsLast, hasNull, os, vec, true, nil, nil)
 }
 
 // SortForSQLOrderWithScratch sorts one selector range using values prepared by
@@ -169,7 +173,7 @@ func SortForSQLOrderWithScratch(
 		SortForSQLOrder(desc, nullsLast, hasNull, os, vec)
 		return
 	}
-	sortByVector(desc, nullsLast, hasNull, os, vec, true, scratch.values)
+	sortByVector(desc, nullsLast, hasNull, os, vec, true, scratch.values, nil)
 }
 
 func sortByVector(
@@ -178,6 +182,7 @@ func sortByVector(
 	vec *vector.Vector,
 	sqlOrder bool,
 	jsonValues []jsonOrderValue,
+	radixScratch *ByVectorsScratch,
 ) {
 	if hasNull {
 		sz := len(os)
@@ -213,6 +218,9 @@ func sortByVector(
 		}
 	}
 	// sort only non-null rows
+	if trySortByKeys(desc, os, vec, sqlOrder, radixScratch) {
+		return
+	}
 	switch vec.GetType().Oid {
 	case types.T_bool:
 		col := vector.MustFixedColNoTypeCheck[bool](vec)
@@ -421,37 +429,7 @@ func sortByVector(
 			genericSort(col, os, uuidGreater)
 		}
 	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_binary, types.T_varbinary, types.T_datalink:
-		data, area := vector.MustVarlenaRawData(vec)
-		col := struct {
-			data []types.Varlena
-			area []byte
-		}{data: data, area: area}
-		if sqlOrder && types.IsCaseInsensitiveCollation(vec.GetType().Charset) {
-			// Case-insensitive collations must use the same resolved ORDER BY
-			// comparison domain as top/merge comparison and peer partitioning.
-			// The legacy byte comparator remains the fast path for all other
-			// string types, and physical/storage callers pass sqlOrder=false.
-			compare := types.StringOrderCompare(*vec.GetType())
-			if !desc {
-				genericSort(col, os, func(v struct {
-					data []types.Varlena
-					area []byte
-				}, i, j int64) bool {
-					return compare(v.data[i].GetByteSlice(v.area), v.data[j].GetByteSlice(v.area)) < 0
-				})
-			} else {
-				genericSort(col, os, func(v struct {
-					data []types.Varlena
-					area []byte
-				}, i, j int64) bool {
-					return compare(v.data[i].GetByteSlice(v.area), v.data[j].GetByteSlice(v.area)) > 0
-				})
-			}
-		} else if !desc {
-			genericSort(col, os, varlenaLess)
-		} else {
-			genericSort(col, os, varlenaGreater)
-		}
+		sortVarlenaByCompare(desc, os, vec, sqlOrder)
 	case types.T_array_float32:
 		col := vector.MustArrayCol[float32](vec)
 		if !desc {
@@ -689,7 +667,7 @@ func SortByVectorsWithScratch(
 		panic("sort: mismatched multi-column sort metadata")
 	}
 
-	sortSelectorsByVector(os, vectors[0], desc[0], nullsLast[0], nil)
+	sortSelectorsByVector(os, vectors[0], desc[0], nullsLast[0], nil, scratch)
 	if len(vectors) == 1 {
 		return
 	}
@@ -725,7 +703,7 @@ func SortByVectorsWithScratch(
 					end = int(partitions[j+1])
 				}
 				start := int(partitions[j])
-				sortSelectorsByVector(os[start:end], vec, desc[i], nullsLast[i], jsonScratch)
+				sortSelectorsByVector(os[start:end], vec, desc[i], nullsLast[i], jsonScratch, scratch)
 			}
 		}
 		previous = vec
@@ -741,6 +719,7 @@ func sortSelectorsByVector(
 	vec *vector.Vector,
 	desc, nullsLast bool,
 	jsonScratch *JSONOrderScratch,
+	radixScratch *ByVectorsScratch,
 ) {
 	if vec.IsConst() {
 		return
@@ -751,7 +730,7 @@ func sortSelectorsByVector(
 			SortForSQLOrderWithScratch(desc, nullsLast, nullCount > 0, os, vec, jsonScratch)
 			return
 		}
-		SortForSQLOrder(desc, nullsLast, nullCount > 0, os, vec)
+		sortByVector(desc, nullsLast, nullCount > 0, os, vec, true, nil, radixScratch)
 	}
 }
 
@@ -1291,5 +1270,42 @@ func reverseRange(a, b int, os []int64) {
 		os[i], os[j] = os[j], os[i]
 		i++
 		j--
+	}
+}
+
+// sortVarlenaByCompare sorts the non-null selectors os of a string vector with its
+// comparator: the resolved collation in SQL order for a case-insensitive collation, the
+// bytes otherwise.
+func sortVarlenaByCompare(desc bool, os []int64, vec *vector.Vector, sqlOrder bool) {
+	data, area := vector.MustVarlenaRawData(vec)
+	col := struct {
+		data []types.Varlena
+		area []byte
+	}{data: data, area: area}
+	if sqlOrder && types.IsCaseInsensitiveCollation(vec.GetType().Charset) {
+		// Case-insensitive collations must use the same resolved ORDER BY
+		// comparison domain as top/merge comparison and peer partitioning.
+		// The legacy byte comparator remains the fast path for all other
+		// string types, and physical/storage callers pass sqlOrder=false.
+		compare := types.StringOrderCompare(*vec.GetType())
+		if !desc {
+			genericSort(col, os, func(v struct {
+				data []types.Varlena
+				area []byte
+			}, i, j int64) bool {
+				return compare(v.data[i].GetByteSlice(v.area), v.data[j].GetByteSlice(v.area)) < 0
+			})
+		} else {
+			genericSort(col, os, func(v struct {
+				data []types.Varlena
+				area []byte
+			}, i, j int64) bool {
+				return compare(v.data[i].GetByteSlice(v.area), v.data[j].GetByteSlice(v.area)) > 0
+			})
+		}
+	} else if !desc {
+		genericSort(col, os, varlenaLess)
+	} else {
+		genericSort(col, os, varlenaGreater)
 	}
 }

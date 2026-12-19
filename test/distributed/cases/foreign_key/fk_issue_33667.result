@@ -1,0 +1,157 @@
+drop database if exists fk_issue_33667;
+create database fk_issue_33667;
+use fk_issue_33667;
+set session foreign_key_checks = 0;
+create table a (id int primary key, b_id int, constraint fk_a_b foreign key (b_id) references b(id) on delete cascade);
+create table b (id int primary key, a_id int, constraint fk_b_a foreign key (a_id) references a(id) on delete cascade);
+insert into a values (1, null), (2, 1);
+insert into b values (1, 1), (2, 2);
+set session foreign_key_checks = 1;
+replace into a values (3, 1), (1, null);
+unsupported DML: multi-row REPLACE on cyclic foreign key CASCADE
+replace into a values (1, null), (1, null);
+unsupported DML: multi-row REPLACE on cyclic foreign key CASCADE
+prepare cyclic_values from 'replace into a values (?, ?), (?, ?)';
+set @new_id = 3, @parent_id = 1, @root_id = 1, @no_parent = null;
+execute cyclic_values using @new_id, @parent_id, @root_id, @no_parent;
+unsupported DML: multi-row REPLACE on cyclic foreign key CASCADE
+deallocate prepare cyclic_values;
+create table offered (id int primary key, b_id int);
+insert into offered values (1, null), (3, 1);
+replace into a select * from offered order by id desc;
+unsupported DML: multi-row REPLACE on cyclic foreign key CASCADE
+prepare cyclic_select from 'replace into a select * from offered where id <= ? order by id desc';
+execute cyclic_select using @new_id;
+unsupported DML: multi-row REPLACE on cyclic foreign key CASCADE
+set @empty_id = 0;
+execute cyclic_select using @empty_id;
+use fk_issue_33667;
+select * from a order by id;
+id	b_id
+1	NULL
+2	1
+select * from b order by id;
+id	a_id
+1	1
+2	2
+execute cyclic_select using @root_id;
+deallocate prepare cyclic_select;
+use fk_issue_33667;
+select * from a order by id;
+id	b_id
+1	NULL
+select * from b order by id;
+id	a_id
+drop database fk_issue_33667;
+create database fk_issue_33667;
+use fk_issue_33667;
+set session foreign_key_checks = 0;
+create table a (id int primary key, b_id int, constraint fk_a_b foreign key (b_id) references b(id) on delete cascade);
+create table b (id int primary key, a_id int, constraint fk_b_a foreign key (a_id) references a(id) on delete cascade);
+insert into a values (1, null), (2, 1);
+insert into b values (1, 1), (2, 2);
+set session foreign_key_checks = 1;
+replace into b values (2, 2);
+replace into b values (1, 1);
+use fk_issue_33667;
+select * from a order by id;
+id	b_id
+1	NULL
+select * from b order by id;
+id	a_id
+1	1
+replace into a values (1, 1);
+Cannot add or update a child row: a foreign key constraint fails
+use fk_issue_33667;
+select * from a order by id;
+id	b_id
+1	NULL
+select * from b order by id;
+id	a_id
+1	1
+set session foreign_key_checks = 0;
+insert into a values (2, 1), (3, 2), (4, 3), (9, null);
+insert into b values (2, 2), (3, 3), (4, 4), (9, 9);
+update a set b_id = 4 where id = 1;
+set session foreign_key_checks = 1;
+replace into a values (1, null);
+use fk_issue_33667;
+select * from a order by id;
+id	b_id
+1	NULL
+9	NULL
+select * from b order by id;
+id	a_id
+9	9
+create table p (id int primary key, v int);
+create table c (id int primary key, p_id int, foreign key (p_id) references p(id) on delete cascade);
+insert into p values (1, 10), (2, 20);
+insert into c values (1, 1), (2, 2);
+replace into p values (1, 11), (3, 30);
+use fk_issue_33667;
+select * from p order by id;
+id	v
+1	11
+2	20
+3	30
+select * from c order by id;
+id	p_id
+2	2
+set session foreign_key_checks = 0;
+create table x (id int primary key, y_key int, foreign key (y_key) references y(k) on delete cascade);
+create table y (k int, seq int, x_id int, primary key (k, seq), foreign key (x_id) references x(id) on delete cascade);
+insert into x values (1, null), (2, null);
+insert into y values (7, 1, 1), (7, 2, 2);
+set session foreign_key_checks = 1;
+replace into x values (1, 7);
+use fk_issue_33667;
+select * from x order by id;
+id	y_key
+1	7
+2	NULL
+select * from y order by k, seq;
+k	seq	x_id
+7	2	2
+set experimental_fulltext_index = 1;
+set experimental_ivf_index = 1;
+set session foreign_key_checks = 0;
+create table indexed_root (id int primary key, child_id int, body text, label varchar(20), v vecf32(3), foreign key (child_id) references indexed_child(id) on delete cascade);
+create table indexed_child (id int primary key, root_id int, foreign key (root_id) references indexed_root(id) on delete cascade);
+insert into indexed_root values (1, null, 'original', 'old', '[1,0,0]'), (2, 10, 'cascade', 'victim', '[0,1,0]'), (3, null, 'survivor', 'kept', '[0,0,1]');
+insert into indexed_child values (10, 1), (30, 3);
+set session foreign_key_checks = 1;
+create fulltext index root_ft on indexed_root(body);
+create index root_ivf using ivfflat on indexed_root(v) lists = 1 op_type 'vector_l2_ops';
+create index root_master using master on indexed_root(label);
+replace into indexed_root values (1, null, 'replacement', 'new', '[1,1,0]');
+use fk_issue_33667;
+select id, child_id, body, label from indexed_root order by id;
+id	child_id	body	label
+1	NULL	replacement	new
+3	NULL	survivor	kept
+select id, root_id from indexed_child order by id;
+id	root_id
+30	3
+set @root_table_id = (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'indexed_root');
+set @root_ft = (select index_table_name from mo_catalog.mo_indexes where table_id = @root_table_id and name = 'root_ft');
+set @root_ivf = (select index_table_name from mo_catalog.mo_indexes where table_id = @root_table_id and name = 'root_ivf' and algo_table_type = 'entries');
+set @root_master = (select distinct index_table_name from mo_catalog.mo_indexes where table_id = @root_table_id and name = 'root_master');
+set @check_root_sql = concat('select ''fulltext'' as idx, doc_id as id from `', @root_ft, '` union distinct select ''ivfflat'', __mo_index_pri_col from `', @root_ivf, '` union distinct select ''master'', __mo_index_pri_col from `', @root_master, '` order by idx, id');
+prepare check_root from @check_root_sql;
+execute check_root;
+idx	id
+fulltext	1
+fulltext	3
+ivfflat	1
+ivfflat	3
+master	1
+master	3
+deallocate prepare check_root;
+set @check_words_sql = concat('select doc_id, word from `', @root_ft, '` where word in (''original'', ''cascade'', ''survivor'', ''replacement'') order by doc_id, word');
+prepare check_words from @check_words_sql;
+execute check_words;
+doc_id	word
+1	replacement
+3	survivor
+deallocate prepare check_words;
+drop database fk_issue_33667;

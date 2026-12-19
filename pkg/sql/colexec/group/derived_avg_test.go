@@ -207,8 +207,10 @@ func checkGroupDerivesAggregates(t *testing.T, query []aggexec.AggFuncExecExpres
 							defer child.Free(proc, false, nil)
 						} else {
 							partials := make([]*batch.Batch, 0, len(inputs))
+							var producer *Group
 							for _, input := range inputs {
 								partial := newGroupOp(proc, groupBy, aggs)
+								producer = partial
 								partial.NeedEval = false
 								child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
 								partial.AppendChild(child)
@@ -219,7 +221,7 @@ func checkGroupDerivesAggregates(t *testing.T, query []aggexec.AggFuncExecExpres
 								partial.Free(proc, false, nil)
 								child.Free(proc, false, nil)
 							}
-							merge := newMergeGroupOp(aggs)
+							merge := newMergeGroupOf(producer, aggs)
 							if grouped == "spill" {
 								merge.SpillMem = spillGroups
 							}
@@ -320,7 +322,7 @@ func TestGroupEvaluatesArgumentsThatAreNotRepeatableApart(t *testing.T) {
 				requireSources(partial.ctr.aggPlan, partial.ctr.aggArgEvaluate)
 				partial.Free(proc, false, nil)
 				child.Free(proc, false, nil)
-				merge := newMergeGroupOp(query)
+				merge := newMergeGroupOf(partial, query)
 				mergeChild := colexec.NewMockOperator().WithBatchs(partials)
 				merge.AppendChild(mergeChild)
 				require.NoError(t, merge.Prepare(proc))

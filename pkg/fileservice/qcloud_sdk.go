@@ -402,7 +402,7 @@ func (a *QCloudSDK) Write(
 	return
 }
 
-// Only Write owns a replayable PUT body. Keep HTTP EOF recovery local to it,
+// Write and uploadPart own replayable PUT bodies. Keep HTTP EOF recovery local to them,
 // without making source-reader EOF or state-creating multipart POST retryable.
 func isRetryableQCloudPutError(err error) bool {
 	if IsRetryableError(err) {
@@ -532,7 +532,7 @@ func (a *QCloudSDK) uploadPart(ctx context.Context, key, uploadID string, num in
 	resp, err := DoWithRetryContext(ctx, "cos upload part", func() (*cos.Response, error) {
 		recordS3PutRequest(ctx, a.perfCounterSets...)
 		return a.client.Object.UploadPart(ctx, key, uploadID, int(num), io.NewSectionReader(body, 0, size), uploadOpt)
-	}, maxRetryAttemps, IsRetryableError)
+	}, maxRetryAttemps, isRetryableQCloudPutError)
 	if err != nil {
 		return "", err
 	}

@@ -1816,6 +1816,7 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 	}
 
 	var newRel engine.Relation
+	var population *internalSequenceState
 	var copyReadTS types.TS
 	copyTblName := qry.CopyTableDef.Name
 	replicaCreated := false
@@ -1851,6 +1852,16 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 			}
 			c.proc.Ctx = replayCtx
 			defer func() { c.proc.Ctx = originalCtx }()
+			if !isTemp {
+				old := originRel.GetTableDef(originalCtx)
+				// The retained-column map belongs to the planned generation.
+				if old.GetTblId() == qry.TableDef.TblId && old.GetVersion() == qry.TableDef.Version {
+					origins := queryPublicationCopyColumnOrigins(old, qry.CopyTableDef, originRel.GetExtraInfo(), qry.ChangeTblColIdMap)
+					if len(origins) != 0 {
+						c.proc.Ctx = api.WithCopyColumnOrigins(c.proc.Ctx, dbName, qry.CopyTableDef.Name, plan2.SnapshotTableID(old), origins)
+					}
+				}
+			}
 			create := func() error {
 				run := func() error { return c.runSqlWithOptions(qry.CreateTmpTableSql, createTmpOpts) }
 				if scalarCandidate {
@@ -1928,24 +1939,20 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 		insertTmpDataSQL, readTS := alterCopySourceRead(qry.InsertTmpDataSql, lineagePlan, lineageTxnOp.SnapshotTS())
 		copyReadTS = readTS
 		err = func() error {
-			if !shouldEnableAlterCopyPipelineFlush(alterCopyOpt) {
-				return c.runSqlWithOptions(insertTmpDataSQL, opt)
-			}
-
-			// Enable pipeline flush only when PK dedup can be skipped or was proven safe
-			// by the alter-copy precheck.
-			origCtx := c.proc.Ctx
-			restoreCtx := origCtx
+			restoreCtx := c.proc.Ctx
 			if restoreCtx == nil {
 				restoreCtx = c.proc.GetTopContext()
 				if restoreCtx == nil {
 					restoreCtx = context.Background()
 				}
 			}
-			c.proc.Ctx = context.WithValue(restoreCtx, ioutil.PipelineFlushKey, true)
-			defer func() {
-				c.proc.Ctx = restoreCtx
-			}()
+			ctx := restoreCtx
+			if shouldEnableAlterCopyPipelineFlush(alterCopyOpt) {
+				ctx = context.WithValue(ctx, ioutil.PipelineFlushKey, true)
+			}
+			population = newPopulationSequenceState(c.proc)
+			c.proc.Ctx = context.WithValue(ctx, internalSequenceStateKey{}, population)
+			defer func() { c.proc.Ctx = restoreCtx }()
 			return c.runSqlWithOptions(insertTmpDataSQL, opt)
 		}()
 		if err != nil {
@@ -1965,7 +1972,7 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 			// lock policy instead of arming catalog locks admission cannot
 			// certify as private.
 			originalCtx := c.proc.Ctx
-			c.proc.Ctx = context.WithValue(originalCtx, lockFreeStatementTree{}, true)
+			c.proc.Ctx = context.WithValue(originalCtx, lockFreeStatementTree{}, string(lineageTxnOp.Txn().ID))
 			defer func() { c.proc.Ctx = originalCtx }()
 			return c.reconcileAlterCopyAutoIncrement(
 				dbName,
@@ -2282,6 +2289,16 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 		}
 		lineagePlan = publicationPlan
 		if sourceChanged {
+			// This rebuild bypasses Compile.Run's ordinary retry arbitration.
+			if retry := c.proc.GetSequenceRetryState(); retry != nil && retry.SetvalCommitted() {
+				return c.alterCopyPostPublicationConflict("cannot rebuild after committed SETVAL")
+			}
+			// Dropping the replica, unlike statement rollback, rewinds neither
+			// a local SETVAL nor its staged removal of the issued floor. The
+			// fresh source may no longer contain the row that ran the default.
+			if population.localSetval {
+				return c.alterCopyPostPublicationConflict("cannot rebuild after transaction-local SETVAL")
+			}
 			// G and all source locks are held. Retire the entire stale private
 			// generation and prepare once at the fresh frontier; never enter the
 			// generic RC retry loop with retained publication locks.
@@ -2319,6 +2336,11 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 	}
 
 	newId := newRel.GetTableID(c.proc.Ctx)
+	if !isTemp {
+		if err := c.reconcileQueryPublicationRebuiltColumns(originRel.GetTableDef(c.proc.Ctx), newRel.GetTableDef(c.proc.Ctx), qry.ChangeTblColIdMap); err != nil {
+			return err
+		}
+	}
 	if explicitCandidate {
 		if lineagePlan.enabled {
 			if err = c.lockBranchSnapshotNamesRC([]string{databranchutils.BranchSnapshotName(newId)}); err != nil {
@@ -2746,9 +2768,11 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 			return err
 		}
 		colIdent := quoteAlterCopyIdentifier(col.ColName)
+		// Keep MAX directly on the column so both the private copy and any
+		// locked rebuild can use block extrema. Clamp the single result, not
+		// every row. Empty and all-negative copies start at zero.
 		maxSQL := fmt.Sprintf(
-			"select cast(coalesce(max(case when %s > 0 then %s else 0 end), 0) as unsigned) from %s",
-			colIdent,
+			"select case when max(%[1]s) > 0 then cast(max(%[1]s) as unsigned) else cast(0 as unsigned) end from %[2]s",
 			colIdent,
 			quoteAlterCopyTableName(dbName, copyDef.Name),
 		)

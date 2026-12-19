@@ -623,7 +623,7 @@ func TestConcreteAggregatePreflightsRejectOversizedWorkUnits(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mp := mpool.MustNewZero()
 			registry, account, allocation := newTestAggregateAllocation(t)
-			var extra any
+			var extra []byte
 			if tc.id == AggIdOfPercentileCont || tc.id == AggIdOfPercentileDisc ||
 				tc.id == AggIdOfApproxPercentile {
 				extra = []byte("0.5")
@@ -658,9 +658,7 @@ func TestConcreteAggregatePreflightsRejectOversizedWorkUnits(t *testing.T) {
 				require.Error(t, invalidTargetFill)
 			}
 			if tc.name == "bit-fixed" || tc.name == "count-column" ||
-				tc.name == "min-fixed" ||
-				tc.name == "bitmap-construct" || tc.name == "bitmap-or" ||
-				tc.name == "approx-percentile" {
+				tc.name == "min-fixed" {
 				require.NoError(t, invalidTargetMerge)
 			} else {
 				require.Error(t, invalidTargetMerge)
@@ -691,7 +689,7 @@ func TestConcreteAggregatePreflightWinnerAndMergePaths(t *testing.T) {
 		name     string
 		id       int64
 		distinct bool
-		extra    any
+		extra    []byte
 		params   []types.Type
 		build    func(*testing.T, *mpool.MPool) []*vector.Vector
 	}{
@@ -991,12 +989,9 @@ func TestAccountedOrderedGroupConcatPreflightAndResult(t *testing.T) {
 				retType:   types.T_text.ToType(),
 				emptyNull: true,
 			}
-			exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+			exec := newGroupConcatExec(mp, info, ",")
 			require.NoError(t, exec.SetAllocationAccount(allocation))
-			require.NoError(t, exec.SetExtraInformation(
-				testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc | groupConcatOrderNullsLast}, "|"),
-				0,
-			))
+			require.NoError(t, exec.Configure(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc | groupConcatOrderNullsLast}, "|")))
 			SyncAggregatorsToChunkSize([]AggFuncExec{exec}, AggBatchSize)
 			require.NoError(t, exec.GroupGrow(2))
 
@@ -1034,4 +1029,43 @@ func TestAccountedOrderedGroupConcatPreflightAndResult(t *testing.T) {
 			require.Zero(t, mp.CurrNB())
 		})
 	}
+}
+
+func TestFixedCountDistinctPreflightAtSlotLimit(t *testing.T) {
+	// Doubling to 2^28 uint64 slots takes exactly 2 GiB. A limit even
+	// one byte smaller leaves only the preceding power of two usable.
+	require.Zero(t, distinctFixedKeyLimit(0))
+	require.Equal(t, uint64(93952409), distinctFixedKeyLimit(1<<31-1))
+	require.Equal(t, uint64(187904819), distinctFixedKeyLimit(1<<31))
+
+	mp := mpool.MustNewZero()
+	registry, account, allocation := newTestAggregateAllocation(t)
+	defer finishTestAggregateAllocation(t, registry, account)
+	ae := &aggExec{
+		mp: mp, allocation: allocation, chunkSize: AggBatchSize,
+		aggInfo: aggInfo{aggId: AggIdOfCountColumn, isDistinct: true},
+		state:   []aggState{{capacity: 1, distinctFixedDeferred: true, argCnt: []uint32{0}}},
+	}
+	index := &ae.state[0].distinctIndex
+	defer index.free(mp)
+	// Preflight uses only the resident count at the rejection boundary.
+	// Exercise both producers without allocating the multi-GiB arrays.
+	limit := distinctFixedKeyLimit(mpool.MaxAllocationSize())
+	index.count = uint32(limit)
+	var fill distinctFixedPreflightPlan
+	require.NoError(t, fill.add(0))
+	require.ErrorIs(t, fill.apply(ae), mpool.ErrAllocationAccountCapacity)
+	source := &aggExec{chunkSize: AggBatchSize, state: []aggState{{length: 1, argCnt: []uint32{1}}}}
+	require.ErrorIs(t, ae.preflightFixedDistinctBatchMergeArgs(source, 0, []uint64{1}),
+		mpool.ErrAllocationAccountCapacity)
+	require.Equal(t, uint32(limit), index.count)
+	require.Zero(t, account.Snapshot().Used)
+
+	// Draining cannot help an oversized input on its own. A fitting unit
+	// can be admitted again once the resident keys have been drained.
+	index.count = 0
+	require.ErrorIs(t, ae.preflightFixedIndex(index, limit+1), mpool.ErrAllocationAllocatorLimit)
+	require.NoError(t, fill.apply(ae))
+	require.NoError(t, ae.preflightFixedDistinctBatchMergeArgs(source, 0, []uint64{1}))
+	require.Zero(t, index.count)
 }

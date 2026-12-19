@@ -394,7 +394,7 @@ func TestSumDecimal64Fast_SetExtraInformation(t *testing.T) {
 
 	param := types.New(types.T_decimal64, 15, 2)
 	exec := newSumDecimal64FastExec(mp, true, AggIdOfSum, false, param)
-	require.NoError(t, exec.SetExtraInformation(nil, 0))
+	require.NoError(t, exec.Configure(nil))
 	exec.Free()
 }
 
@@ -611,7 +611,7 @@ func TestSumDecimal128Fast_SetExtraInformation(t *testing.T) {
 
 	param := types.New(types.T_decimal128, 38, 2)
 	exec := newSumDecimal128FastExec(mp, true, AggIdOfSum, false, param)
-	require.NoError(t, exec.SetExtraInformation(nil, 0))
+	require.NoError(t, exec.Configure(nil))
 	exec.Free()
 }
 
