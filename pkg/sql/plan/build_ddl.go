@@ -76,6 +76,13 @@ func getViewSecurityTypeFromContext(ctx CompilerContext) string {
 	return "DEFINER"
 }
 
+func getRestoreViewLegacyRightJoinUsingStar(ctx CompilerContext) bool {
+	if provider, ok := ctx.(interface{ GetRestoreViewLegacyRightJoinUsingStar() bool }); ok {
+		return provider.GetRestoreViewLegacyRightJoinUsingStar()
+	}
+	return false
+}
+
 func parserSQLModeFromContext(ctx CompilerContext) *string {
 	sqlMode := ""
 	val, err := ctx.ResolveVariable("sql_mode", true, false)
@@ -246,7 +253,8 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 		return nil
 	}
 
-	stmtPlan, err := bindAndOptimizeSelectQueryWithValidator(plan.Query_SELECT, ctx, viewSelectSource(stmt), false, true, false, validate)
+	legacyRightJoinUsingStar := getRestoreViewLegacyRightJoinUsingStar(ctx)
+	stmtPlan, err := bindAndOptimizeSelectQueryWithValidator(plan.Query_SELECT, ctx, viewSelectSource(stmt), false, true, false, legacyRightJoinUsingStar, validate)
 	if err != nil {
 		return nil, err
 	}
@@ -296,10 +304,11 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 	}
 
 	viewData, err := json.Marshal(ViewData{
-		Stmt:            viewSql,
-		DefaultDatabase: ctx.DefaultDatabase(),
-		SQLMode:         sqlMode,
-		SecurityType:    getViewSecurityTypeFromContext(ctx),
+		Stmt:                    viewSql,
+		DefaultDatabase:         ctx.DefaultDatabase(),
+		SQLMode:                 sqlMode,
+		SecurityType:            getViewSecurityTypeFromContext(ctx),
+		RightJoinUsingStarOrder: !legacyRightJoinUsingStar,
 	})
 	if err != nil {
 		return nil, err
@@ -445,6 +454,7 @@ func viewSelectSource(stmt *tree.Select) *tree.Select {
 // snapshot to discover dependency edges. Only the edges leave this builder.
 func CollectRestoreViewDependencies(ctx CompilerContext, stmt *tree.CreateView, restoreSnapshot *Snapshot, resolveSubscription func(string) (*SubscriptionMeta, error)) ([]string, error) {
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, true)
+	builder.legacyRightJoinUsingStar = getRestoreViewLegacyRightJoinUsingStar(ctx)
 	if IsSnapshotValid(restoreSnapshot) {
 		builder.viewDependencySnapshot = restoreSnapshot
 		builder.resolveRestoreViewSubscription = resolveSubscription

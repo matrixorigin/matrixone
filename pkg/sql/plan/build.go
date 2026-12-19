@@ -41,9 +41,10 @@ func bindAndOptimizeSelectQueryWithValidator(
 	isPrepareStmt bool,
 	skipStats bool,
 	allowZeroScalarRewrite bool,
+	legacyRightJoinUsingStar bool,
 	validate func(*Query, *BindContext) error,
 ) (*Plan, error) {
-	return buildSelectWithMetadata(stmtType, ctx, stmt, isPrepareStmt, skipStats, allowZeroScalarRewrite, false, validate, nil, nil)
+	return buildSelectWithOptions(stmtType, ctx, stmt, isPrepareStmt, skipStats, allowZeroScalarRewrite, false, legacyRightJoinUsingStar, validate, nil, nil)
 }
 
 func buildSelectWithMetadata(
@@ -55,12 +56,25 @@ func buildSelectWithMetadata(
 	published *publishedViewBuild,
 	show *showMetadataRewrite,
 ) (*Plan, error) {
+	return buildSelectWithOptions(stmtType, ctx, stmt, isPrepareStmt, skipStats, allowZeroScalarRewrite, allowDeepNotExists, false, validate, published, show)
+}
+
+func buildSelectWithOptions(
+	stmtType plan.Query_StatementType,
+	ctx CompilerContext,
+	stmt *tree.Select,
+	isPrepareStmt, skipStats, allowZeroScalarRewrite, allowDeepNotExists, legacyRightJoinUsingStar bool,
+	validate func(*Query, *BindContext) error,
+	published *publishedViewBuild,
+	show *showMetadataRewrite,
+) (*Plan, error) {
 	start := time.Now()
 	defer func() {
 		v2.TxnStatementBuildSelectHistogram.Observe(time.Since(start).Seconds())
 	}()
 
 	builder := NewQueryBuilder(stmtType, ctx, isPrepareStmt, true)
+	builder.legacyRightJoinUsingStar = legacyRightJoinUsingStar
 	builder.publishedViews = published
 	builder.showMetadata = show
 	bindCtx := NewBindContext(builder, nil)

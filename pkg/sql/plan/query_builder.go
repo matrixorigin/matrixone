@@ -9547,8 +9547,13 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 	// rows that fall outside the final result set.
 	savedIsForUpdate := builder.isForUpdate
 	builder.isForUpdate = false
+	savedLegacyRightJoinUsingStar := builder.legacyRightJoinUsingStar
+	// Views persisted before MySQL 8.0 RIGHT JOIN USING star ordering omit this
+	// flag and expect the released left-then-right non-common expansion order.
+	builder.legacyRightJoinUsingStar = !viewData.RightJoinUsingStarOrder
 	defer func() {
 		builder.isForUpdate = savedIsForUpdate
+		builder.legacyRightJoinUsingStar = savedLegacyRightJoinUsingStar
 	}()
 
 	source, cleanup, err := builder.appendQueryPublicationMetadata(viewStmt.AsSource, tableDef, obj, snapshot)
@@ -10827,6 +10832,12 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 	if err != nil {
 		return 0, err
 	}
+	if ctx.bindingTree != nil {
+		_, hasUsingClause := tbl.Cond.(*tree.UsingJoinCond)
+		ctx.bindingTree.rightJoinUsingStar = !builder.legacyRightJoinUsingStar &&
+			joinType == plan.Node_RIGHT &&
+			(hasUsingClause || tbl.JoinType == tree.JOIN_TYPE_NATURAL_RIGHT)
+	}
 
 	node := &plan.Node{
 		NodeType:     plan.Node_JOIN,
@@ -10942,6 +10953,7 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 		}
 	}
 
+	ctx.bindingTree.orderJoinUsingColumns()
 	return nodeID, nil
 }
 

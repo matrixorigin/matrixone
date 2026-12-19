@@ -1682,11 +1682,16 @@ func sortRestoreViewDependencies(
 
 type restoreViewCompilerContext struct {
 	*TxnCompilerContext
-	lowerCaseTableNames int64
+	lowerCaseTableNames      int64
+	legacyRightJoinUsingStar bool
 }
 
 func (c restoreViewCompilerContext) GetLowerCaseTableNames() int64 {
 	return c.lowerCaseTableNames
+}
+
+func (c restoreViewCompilerContext) GetRestoreViewLegacyRightJoinUsingStar() bool {
+	return c.legacyRightJoinUsingStar
 }
 
 func collectRestoreViewDependencies(
@@ -1705,7 +1710,11 @@ func collectRestoreViewDependencies(
 	compCtx.SetDatabase(defaultDatabase)
 	if len(stmts) == 1 {
 		if stmt, ok := stmts[0].(*tree.CreateView); ok {
-			binding := restoreViewCompilerContext{TxnCompilerContext: compCtx, lowerCaseTableNames: lowerCaseTableNames}
+			binding := restoreViewCompilerContext{
+				TxnCompilerContext:       compCtx,
+				lowerCaseTableNames:      lowerCaseTableNames,
+				legacyRightJoinUsingStar: viewEntry.viewCreationSettings().legacyRightJoinUsingStar,
+			}
 			return plan.CollectRestoreViewDependencies(binding, stmt, snapshot, resolveSubscription)
 		}
 	}
@@ -2168,11 +2177,9 @@ func buildTableInfoListWhereClause(dbName string, tblName string, accountId uint
 	clusterTableClause := fmt.Sprintf(" or relkind = %s", quoteSQLStringLiteral(catalog.SystemClusterRel))
 	accountClause := fmt.Sprintf("account_id = %v or (account_id = 0 and (%s))", accountId, mustShowTable+clusterTableClause)
 	whereClause := fmt.Sprintf(
-		"reldatabase = %s and relkind not in (%s) and %s and relkind != %s and (%s)",
+		"reldatabase = %s and %s and (%s)",
 		quoteSQLStringLiteral(dbName),
-		hiddenIndexTableTypesSQL(),
-		catalog.NonTemporaryTableSQLPredicate(""),
-		quoteSQLStringLiteral(catalog.SystemPartitionRel),
+		restoreTableEligibilitySQL(),
 		accountClause,
 	)
 	if dbName == moCatalog {
@@ -2192,18 +2199,24 @@ func buildTableInfoListWhereClause(dbName string, tblName string, accountId uint
 	return whereClause
 }
 
-func hiddenIndexTableTypesSQL() string {
-	types := []string{catalog.SystemIndexRel}
+func hiddenIndexTableKinds() []string {
+	kinds := []string{catalog.SystemIndexRel}
 	for _, plugin := range indexplugin.All() {
-		types = append(types, plugin.Catalog().HiddenTableTypes()...)
+		kinds = append(kinds, plugin.Catalog().HiddenTableTypes()...)
 	}
-	slices.Sort(types)
-	types = slices.Compact(types)
-	quoted := make([]string, len(types))
-	for i, typ := range types {
-		quoted[i] = quoteSQLStringLiteral(typ)
+	slices.Sort(kinds)
+	return slices.Compact(kinds)
+}
+
+func restoreTableEligibilitySQL() string {
+	kinds := hiddenIndexTableKinds()
+	quoted := make([]string, len(kinds))
+	for i, kind := range kinds {
+		quoted[i] = quoteSQLStringLiteral(kind)
 	}
-	return strings.Join(quoted, ", ")
+	return fmt.Sprintf("relkind not in (%s) and %s and relkind != %s",
+		strings.Join(quoted, ", "), catalog.NonTemporaryTableSQLPredicate(""),
+		quoteSQLStringLiteral(catalog.SystemPartitionRel))
 }
 
 func quoteSQLLikePattern(literalPrefix string) string {
@@ -2287,9 +2300,10 @@ const legacyViewParserSQLModeForRestore = "PIPES_AS_CONCAT"
 type restoreViewCreationKey struct{}
 
 type restoreViewCreationSettings struct {
-	defaultDatabase string
-	parserSQLMode   string
-	securityType    string
+	defaultDatabase          string
+	parserSQLMode            string
+	securityType             string
+	legacyRightJoinUsingStar bool
 }
 
 func (tblInfo *tableInfo) viewCreationSettings() restoreViewCreationSettings {
@@ -2297,9 +2311,10 @@ func (tblInfo *tableInfo) viewCreationSettings() restoreViewCreationSettings {
 		return *tblInfo.viewCreation
 	}
 	return restoreViewCreationSettings{
-		defaultDatabase: tblInfo.dbName,
-		parserSQLMode:   legacyViewParserSQLModeForRestore,
-		securityType:    viewSecurityDefiner,
+		defaultDatabase:          tblInfo.dbName,
+		parserSQLMode:            legacyViewParserSQLModeForRestore,
+		securityType:             viewSecurityDefiner,
+		legacyRightJoinUsingStar: true,
 	}
 }
 
@@ -2329,6 +2344,7 @@ func (tblInfo *tableInfo) loadViewCreation(ctx context.Context) error {
 			return moerr.NewInternalErrorf(ctx, "invalid stored security type %q for view %s.%s", data.SecurityType, tblInfo.dbName, tblInfo.tblName)
 		}
 	}
+	settings.legacyRightJoinUsingStar = !data.RightJoinUsingStarOrder
 	// Use the saved text directly. SHOW CREATE TABLE renders a view's text as
 	// a SQL string literal, which can consume escapes before we reparse it.
 	tblInfo.createSql = data.Stmt

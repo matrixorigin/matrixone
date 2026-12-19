@@ -95,9 +95,11 @@ func TestPreparedDeleteForeignKeyChecks(t *testing.T) {
 					exec(fmt.Sprintf("set foreign_key_checks = %d", checks))
 					result, err := execute()
 					if checks == 1 {
+						// MySQL reports ER_ROW_IS_REFERENCED_2 (1451, SQLSTATE 23000).
 						var mysqlErr *mysql.MySQLError
 						require.ErrorAs(t, err, &mysqlErr)
-						require.Equal(t, uint16(20101), mysqlErr.Number)
+						require.Equal(t, uint16(1451), mysqlErr.Number)
+						require.Equal(t, "23000", string(mysqlErr.SQLState[:]))
 						require.Contains(t, mysqlErr.Message, "Cannot delete or update a parent row: a foreign key constraint fails")
 						require.Equal(t, 1, count("select count(*) from parent where id = 1"))
 					} else {
