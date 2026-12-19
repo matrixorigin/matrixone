@@ -87,6 +87,15 @@ case $phase in
             (1,COMPRESS(REPEAT('A',40000))),(2,COMPRESS('abc')),(3,NULL),(4,UNHEX('0100000007'));"
         expect 'SELECT n FROM frames ORDER BY id' $'NULL\n3\nNULL\nNULL'
         check_reads frames ix_n n=40000 ''
+        for table in mb_retained mb_rebound; do
+            sql "CREATE TABLE $table (
+                id INT PRIMARY KEY, payload BLOB,
+                n BIGINT GENERATED ALWAYS AS (CHAR_LENGTH(UNCOMPRESS(payload))) STORED,
+                KEY ix_n (n));
+                INSERT INTO $table (id,payload) VALUES (1,COMPRESS('é'));"
+            expect "SELECT n FROM $table ORDER BY id" 1
+            check_reads "$table" ix_n n=1 1
+        done
         create_keys encoded_stored STORED
         create_keys encoded_virtual VIRTUAL
         check_keys encoded_stored
@@ -100,6 +109,23 @@ case $phase in
         sql 'UPDATE frames SET payload=payload;
              ALTER TABLE frames DROP INDEX ix_n;
              CREATE INDEX ix_n ON frames(n);'
+        # Type-sensitive dependent expression control (UTF-8 'é': 1 char vs 2 bytes).
+        # UPDATE + index rebuild intentionally retains the persisted VARCHAR binding.
+        sql "UPDATE mb_retained SET payload=payload;
+             ALTER TABLE mb_retained DROP INDEX ix_n;
+             CREATE INDEX ix_n ON mb_retained(n);
+             INSERT INTO mb_retained (id,payload) VALUES (2,COMPRESS('é'));"
+        # Explicit MODIFY COLUMN rebinds to the target BLOB CHAR_LENGTH overload.
+        sql "ALTER TABLE mb_rebound MODIFY COLUMN n BIGINT GENERATED ALWAYS AS (CHAR_LENGTH(UNCOMPRESS(payload))) STORED;
+             ALTER TABLE mb_rebound DROP INDEX ix_n;
+             CREATE INDEX ix_n ON mb_rebound(n);
+             INSERT INTO mb_rebound (id,payload) VALUES (2,COMPRESS('é'));"
+        # Fresh table on the candidate binds CHAR_LENGTH(BLOB) directly.
+        sql "CREATE TABLE mb_fresh (
+            id INT PRIMARY KEY, payload BLOB,
+            n BIGINT GENERATED ALWAYS AS (CHAR_LENGTH(UNCOMPRESS(payload))) STORED,
+            KEY ix_n (n));
+            INSERT INTO mb_fresh (id,payload) VALUES (1,COMPRESS('é'));"
         rebuild_keys encoded_stored
         rebuild_keys encoded_virtual
         create_keys encoded_fresh STORED
@@ -117,6 +143,12 @@ expect 'SELECT n FROM frames IGNORE INDEX (ix_n) ORDER BY id' $'40000\n3\nNULL\n
 expect 'SELECT COUNT(*) FROM frames IGNORE INDEX (ix_n)
         WHERE NOT (n <=> OCTET_LENGTH(UNCOMPRESS(payload)))' 0
 check_reads frames ix_n n=40000 $'1\n5'
+expect 'SELECT n FROM mb_retained IGNORE INDEX (ix_n) ORDER BY id' $'1\n1'
+check_reads mb_retained ix_n n=1 $'1\n2'
+expect 'SELECT n FROM mb_rebound IGNORE INDEX (ix_n) ORDER BY id' $'2\n2'
+check_reads mb_rebound ix_n n=2 $'1\n2'
+expect 'SELECT n FROM mb_fresh IGNORE INDEX (ix_n) ORDER BY id' 2
+check_reads mb_fresh ix_n n=2 1
 for table in encoded_stored encoded_virtual encoded_fresh; do
     check_keys "$table"
 done

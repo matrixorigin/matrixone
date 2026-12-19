@@ -97,6 +97,30 @@ CREATE INDEX ix_n ON frames(n);
 和唯一性。若不能安全原地更新（包括键值互换），在隔离副本按目标 DDL 建新表，
 保留 CHECK 和唯一约束，从原始输入只复制可写列，核对依赖和约束后再切换。
 
+### 类型敏感派生表达式（如 `CHAR_LENGTH(UNCOMPRESS(payload))`）
+
+`UNCOMPRESS` 在 v4.2.9 返回 `VARCHAR`，升级到修复版后改为返回 `BLOB`。仅执行
+`UPDATE` 与重建索引时，`INSERT` 和 `UPDATE` 都会复用表定义中已持久化的外层函数 ID，
+**不会**重绑外层表达式：
+
+- 以 `n BIGINT GENERATED ALWAYS AS (CHAR_LENGTH(UNCOMPRESS(payload))) STORED` 为例，
+  v4.2.9 持久化的是 `CHAR_LENGTH(VARCHAR)`（按字符计数），多字节输入 `'é'`（UTF-8 为 2 字节）
+  得到 `1`；修复版新建的同定义表会绑定 `CHAR_LENGTH(BLOB)`（按字节计数），`'é'` 得到 `2`。
+- **保持旧版语义（默认原地 `UPDATE` + 重建索引）**：旧行与升级后新写入的行都会继续执行已持久化
+  的 `VARCHAR` 重载（`'é'` 仍为 `1`），与仅包含 ASCII 数据的检查一致，但与修复版新建表的行为（`2`）
+  不同。如业务明确需要保持原有字符计数语义，须记录该差异并保留原列定义。
+- **切换为目标 `BLOB` 语义（与修复版新建表一致）**：须先显式重绑/重建列定义再重建依赖索引，例如
+  执行 `ALTER TABLE t MODIFY COLUMN n BIGINT GENERATED ALWAYS AS (CHAR_LENGTH(UNCOMPRESS(payload))) STORED`
+  （或按目标 DDL 新建表并从基础列导回数据），随后按目标语义重新核对 CHECK 与 UNIQUE 冲突并重建
+  索引，确认历史行与升级后新写入行均产出目标值（`'é'` 为 `2`）。
+
+```sql
+-- 如需将旧表生成列切换为修复版 BLOB 重载语义（先确保新语义下无 CHECK/UNIQUE 冲突）：
+ALTER TABLE mb_rebound MODIFY COLUMN n BIGINT GENERATED ALWAYS AS (CHAR_LENGTH(UNCOMPRESS(payload))) STORED;
+ALTER TABLE mb_rebound DROP INDEX ix_n;
+CREATE INDEX ix_n ON mb_rebound(n);
+```
+
 ## 验收、中断和恢复
 
 重新执行差异、冲突和约束查询，结果必须为空。核对基础数据、主键、行数、约束和索引定义。
@@ -140,6 +164,9 @@ test/upgrade/uncompress.sh verify -h127.0.0.1 -P6001 -uroot -p
 ```
 
 升级阶段先验证旧行 1 仍为 NULL、同输入的新行 5 为 40000，再执行维护。完成后两种访问
-路径都必须返回 1 和 5，短输入、NULL 和损坏帧对照值也必须符合预期。`reencode` 专门验证
+路径都必须返回 1 和 5，短输入、NULL 和损坏帧对照值也必须符合预期。同时通过多字节字符 `'é'`
+的 `CHAR_LENGTH(UNCOMPRESS(payload))` 对照组，分别验证：原地 `UPDATE` 保留旧表 `VARCHAR` 绑定
+（历史行与升级后新写入行均为 `1`）、显式 `ALTER TABLE ... MODIFY COLUMN` 重绑为目标 `BLOB` 语义
+（历史行与升级后新写入行均为 `2`），以及修复版新建表（`2`），并在重启后复验。`reencode` 专门验证
 两个工具链之间的变化，要求旧的编码长度和字节确实过期。对旧版 STORED、VIRTUAL 表及
 修复版新建表，分别检查重算、索引查找与重复插入拒绝。测试后销毁隔离实例。
