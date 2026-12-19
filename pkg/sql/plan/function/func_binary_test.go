@@ -14130,3 +14130,90 @@ func TestDatetimeIntervalArithmeticPreservesInputScale(t *testing.T) {
 		})
 	}
 }
+
+func TestStoredAndFreshFromUnixTime(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.GetSessionInfo().TimeZone = time.UTC
+	decimalType := types.T_decimal256.ToTypeWithScale(6)
+	decimal := mustDecimal256ForUnixTime(t, "32536771199.999999", 6)
+	decimalArg, err := vector.NewConstFixed(decimalType, decimal, 1, proc.Mp())
+	require.NoError(t, err)
+	defer decimalArg.Free(proc.Mp())
+	floatArg, err := vector.NewConstFixed(types.T_float64.ToType(), 32536771199.5, 1, proc.Mp())
+	require.NoError(t, err)
+	defer floatArg.Free(proc.Mp())
+	for _, tc := range []struct {
+		id   int32
+		arg  *vector.Vector
+		want string
+	}{
+		{2, floatArg, "3001-01-18 23:59:59.500000"},
+		{3, decimalArg, "3001-01-18 23:59:59.999999"},
+	} {
+		t.Run(fmt.Sprintf("slot_%d", tc.id), func(t *testing.T) {
+			id := EncodeOverloadID(FROM_UNIXTIME, tc.id)
+			ov, err := GetFunctionById(proc.Ctx, id)
+			require.NoError(t, err)
+			inputs := []*vector.Vector{tc.arg}
+			// v4.2.9 serialized a DATETIME with zero width and scale.
+			stored := vector.NewFunctionResultWrapper(types.T_datetime.ToType(), proc.Mp())
+			defer stored.Free()
+			for range 2 {
+				require.NoError(t, stored.PreExtendAndReset(1))
+				require.NoError(t, ov.newOp()(inputs, stored, proc, 1, nil))
+				require.True(t, stored.GetResultVector().IsNull(0))
+			}
+			fresh, err := GetFunctionByName(proc.Ctx, "from_unixtime", []types.Type{*tc.arg.GetType()})
+			require.NoError(t, err)
+			require.Equal(t, id, fresh.GetEncodedOverloadID())
+			result, err := RunFunctionDirectly(proc, id, inputs, 1)
+			require.NoError(t, err)
+			defer result.Free(proc.Mp())
+			require.False(t, result.IsNull(0))
+			require.EqualValues(t, 6, result.GetType().Scale)
+			require.Equal(t, tc.want, vector.GetFixedAtNoTypeCheck[types.Datetime](result, 0).String2(6))
+		})
+	}
+	for id := int32(8); id <= 11; id++ {
+		_, ok := GetFunctionByIdWithoutError(EncodeOverloadID(FROM_UNIXTIME, id))
+		require.False(t, ok)
+	}
+}
+
+func TestStoredUnixTimeFormatterAndIntegralDecimal(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.GetSessionInfo().TimeZone = time.UTC
+	mask, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("%s.%f"), 1, proc.Mp())
+	require.NoError(t, err)
+	defer mask.Free(proc.Mp())
+	double, err := vector.NewConstFixed(types.T_float64.ToType(), 32536771199.5, 1, proc.Mp())
+	require.NoError(t, err)
+	defer double.Free(proc.Mp())
+	decimal, err := vector.NewConstFixed(types.T_decimal256.ToTypeWithScale(6),
+		mustDecimal256ForUnixTime(t, "32536771199.500000", 6), 1, proc.Mp())
+	require.NoError(t, err)
+	defer decimal.Free(proc.Mp())
+	for i, input := range []*vector.Vector{double, decimal} {
+		result, err := RunFunctionDirectly(proc, EncodeOverloadID(FROM_UNIXTIME, int32(6+i)), []*vector.Vector{input, mask}, 1)
+		require.NoError(t, err)
+		defer result.Free(proc.Mp())
+		require.True(t, result.IsNull(0))
+	}
+	integral, err := vector.NewConstFixed(types.New(types.T_decimal256, 45, 0), types.Decimal256{B0_63: 1}, 1, proc.Mp())
+	require.NoError(t, err)
+	defer integral.Free(proc.Mp())
+	legacy, err := GetLegacyEpochFunction(proc.Ctx, "from_unixtime", []types.Type{*integral.GetType()})
+	require.NoError(t, err)
+	require.Equal(t, EncodeOverloadID(FROM_UNIXTIME, 3), legacy.GetEncodedOverloadID())
+	require.Equal(t, types.T_datetime.ToType(), legacy.GetReturnType())
+	stored := vector.NewFunctionResultWrapper(legacy.GetReturnType(), proc.Mp())
+	defer stored.Free()
+	for range 2 {
+		require.NoError(t, stored.PreExtendAndReset(1))
+		require.NoError(t, FromUnixTimeDecimal256([]*vector.Vector{integral}, stored, proc, 1, nil))
+		require.EqualValues(t, 6, stored.GetResultVector().GetType().Scale)
+		require.Zero(t, stored.GetResultVector().GetType().Width)
+	}
+}

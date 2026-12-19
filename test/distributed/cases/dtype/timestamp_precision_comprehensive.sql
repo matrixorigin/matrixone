@@ -81,6 +81,43 @@ SELECT UNIX_TIMESTAMP('2024-01-15 12:34:56.123456') AS unix_ts;
 SELECT UNIX_TIMESTAMP('2024-01-15 12:34:56.000000') AS unix_ts_0,
        UNIX_TIMESTAMP('2024-01-15 12:34:56.500000') AS unix_ts_500000;
 
+SELECT UNIX_TIMESTAMP('1969-12-31 23:59:59.999999') AS before_epoch,
+       UNIX_TIMESTAMP('1970-01-01 00:00:00.000000') AS at_epoch;
+SELECT FROM_UNIXTIME(32536771199.999999) AS last_dt,
+       UNIX_TIMESTAMP(FROM_UNIXTIME(32536771199.999999)) AS last_ts,
+       FROM_UNIXTIME(32536771200.000000) AS beyond_max;
+SELECT FROM_UNIXTIME('32536771199.999999') AS last_text,
+       FROM_UNIXTIME(32536771199.5e0) AS last_double;
+SELECT UNIX_TIMESTAMP(CAST('2024-02-29 23:59:59.1' AS DATETIME(1))) AS dt1,
+       UNIX_TIMESTAMP(CAST('2024-02-29 23:59:59.12' AS DATETIME(2))) AS dt2,
+       UNIX_TIMESTAMP(CAST('2024-02-29 23:59:59.123' AS DATETIME(3))) AS dt3,
+       UNIX_TIMESTAMP(CAST('2024-02-29 23:59:59.1234' AS DATETIME(4))) AS dt4,
+       UNIX_TIMESTAMP(CAST('2024-02-29 23:59:59.12345' AS DATETIME(5))) AS dt5;
+
+-- UNIX_TIMESTAMP of typed temporal columns should preserve fractional seconds
+DROP TABLE IF EXISTS t_unix_timestamp_fraction;
+CREATE TABLE t_unix_timestamp_fraction (
+    id INT PRIMARY KEY,
+    ts6 TIMESTAMP(6),
+    dt6 DATETIME(6),
+    ts0 TIMESTAMP(0),
+    dt0 DATETIME(0)
+);
+INSERT INTO t_unix_timestamp_fraction VALUES (
+    1,
+    '2024-02-29 23:59:59.999999',
+    '2024-02-29 23:59:59.999999',
+    '2024-02-29 23:59:59',
+    '2024-02-29 23:59:59'
+);
+SELECT UNIX_TIMESTAMP(ts6) AS unix_ts6,
+       UNIX_TIMESTAMP(dt6) AS unix_dt6,
+       UNIX_TIMESTAMP(ts0) AS unix_ts0,
+       UNIX_TIMESTAMP(dt0) AS unix_dt0,
+       FROM_UNIXTIME(UNIX_TIMESTAMP(ts6)) AS roundtrip_ts6
+FROM t_unix_timestamp_fraction;
+DROP TABLE t_unix_timestamp_fraction;
+
 -- ============================================================================
 -- Test 5: CAST between TIMESTAMP and other types with precision
 -- ============================================================================
@@ -264,6 +301,41 @@ SELECT
 FROM t_timestamp_dateadd;
 
 DROP TABLE t_timestamp_dateadd;
+
+DROP TABLE IF EXISTS t_unixtime_ctas_src;
+DROP TABLE IF EXISTS t_unixtime_ctas_dst;
+CREATE TABLE t_unixtime_ctas_src (
+    id INT NOT NULL PRIMARY KEY,
+    s DOUBLE NOT NULL,
+    dt DATETIME NOT NULL,
+    fmt VARCHAR(32) NOT NULL
+);
+INSERT INTO t_unixtime_ctas_src VALUES
+    (1, 1.25, '1970-01-01 00:00:01', '%Y-%m-%d %H:%i:%s'),
+    (2, -1, '1970-01-01 00:00:01', '%Y-%m-%d'),
+    (3, 1.25, '1970-01-01 00:00:01', ''),
+    (4, 32536771200, '1970-01-01 00:00:01', '');
+CREATE TABLE t_unixtime_ctas_dst AS
+SELECT id,
+       FROM_UNIXTIME(s) AS dt_col,
+       FROM_UNIXTIME(s, fmt) AS fmt_col,
+       FROM_UNIXTIME(s, '') AS fmt_empty,
+       DATE_FORMAT(dt, fmt) AS df_col
+FROM t_unixtime_ctas_src;
+SELECT column_name, is_nullable
+FROM information_schema.columns
+WHERE table_schema = 'test_timestamp_precision'
+  AND table_name = 't_unixtime_ctas_dst'
+  AND column_name <> '__mo_fake_pk_col'
+ORDER BY ordinal_position;
+SELECT id,
+       dt_col,
+       COALESCE(CONCAT('[', fmt_col, ']'), '<NULL>') AS fmt_col_v,
+       COALESCE(CONCAT('[', fmt_empty, ']'), '<NULL>') AS fmt_empty_v,
+       COALESCE(CONCAT('[', df_col, ']'), '<NULL>') AS df_col_v
+FROM t_unixtime_ctas_dst ORDER BY id;
+DROP TABLE t_unixtime_ctas_dst;
+DROP TABLE t_unixtime_ctas_src;
 
 DROP DATABASE test_timestamp_precision;
 
