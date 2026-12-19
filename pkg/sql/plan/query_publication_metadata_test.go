@@ -410,3 +410,22 @@ func TestQueryPublicationMetadataPushesCatalogKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestSetOperationAutoIncrementPruning(t *testing.T) {
+	name := makePlan2StringConstExprWithType("t")
+	lookup, err := BindFuncExprImplByPlanExpr(t.Context(), "internal_auto_increment", []*planpb.Expr{name, name})
+	require.NoError(t, err)
+	db, err := BindFuncExprImplByPlanExpr(t.Context(), "database", nil)
+	require.NoError(t, err)
+	node := &Node{}
+	require.False(t, inInformationSchemaTables(node))
+	require.False(t, exprCanRemoveProject(lookup))
+	owner, err := FormatViewPrivilegeKey(INFORMATION_SCHEMA, "TABLES", nil, 1)
+	require.NoError(t, err)
+	node.OriginViews = []string{owner}
+	require.True(t, inInformationSchemaTables(node))
+	require.True(t, canDiscardProjection(lookup, true))
+	require.False(t, canDiscardProjection(db, true))
+	node.OriginViews = append(node.OriginViews, "app#tables")
+	require.False(t, inInformationSchemaTables(node))
+}
