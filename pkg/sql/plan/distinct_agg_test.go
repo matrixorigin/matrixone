@@ -648,9 +648,28 @@ func TestOptimizeDistinctWithSiblingCountsOutput(t *testing.T) {
 	count := outer.AggList[1]
 	parent := &planpb.Node{NodeId: 2, NodeType: planpb.Node_PROJECT, Children: []int32{1},
 		ProjectList: []*planpb.Expr{GetColExpr(count.Typ, 11, 1), GetColExpr(count.Typ, 11, 0)}}
+	parent.ProjectList[0].Typ.NotNullable = false // as above an outer join
 	builder.qry.Nodes = append(builder.qry.Nodes, parent)
 	builder.ctxByNode = append(builder.ctxByNode, nil)
 	require.NoError(t, builder.optimizeDistinctAgg(2))
+
+	// The counts are restored directly above the aggregate: whatever happens to
+	// its rows higher up, such as NULL extension, then happens to counts.
+	project := builder.qry.Nodes[1]
+	require.Equal(t, planpb.Node_PROJECT, project.NodeType)
+	require.Equal(t, []int32{outer.NodeId}, project.Children)
+	require.Len(t, project.ProjectList, 3)
+	restored := project.ProjectList[2]
+	require.Equal(t, count.Typ, restored.Typ)
+	require.Equal(t, "coalesce", restored.GetF().Func.ObjName)
+	require.Equal(t, int64(0), restored.GetF().Args[1].GetLit().GetI64Val())
+	for i, pos := range []int32{2, 1} {
+		col := parent.ProjectList[i].GetCol()
+		require.NotNil(t, col, "a reader refers to the restored count")
+		require.Equal(t, project.BindingTags[0], col.RelPos)
+		require.Equal(t, pos, col.ColPos)
+	}
+	require.False(t, parent.ProjectList[0].Typ.NotNullable, "a reader keeps its own nullability")
 
 	inner := builder.qry.Nodes[outer.Children[0]]
 	require.Equal(t, planpb.Node_AGG, inner.NodeType)
@@ -658,12 +677,6 @@ func TestOptimizeDistinctWithSiblingCountsOutput(t *testing.T) {
 	sum := outer.AggList[1].GetF()
 	require.Equal(t, "sum", sum.Func.ObjName)
 	require.Equal(t, inner.BindingTags[1], sum.Args[0].GetCol().RelPos)
-	// Readers of the count still see a BIGINT that is 0 without input.
-	restored := parent.ProjectList[0]
-	require.Equal(t, count.Typ, restored.Typ)
-	require.Equal(t, "coalesce", restored.GetF().Func.ObjName)
-	require.Equal(t, int64(0), restored.GetF().Args[1].GetLit().GetI64Val())
-	require.Equal(t, int32(0), parent.ProjectList[1].GetCol().ColPos, "the DISTINCT result is unchanged")
 
 	// Many distinct values go through the shuffled path, which carries no counts.
 	builder, outer = newDistinctAggTestBuilder(1_000_000, 10, 1_000_000, newAggs(1_000_000))
@@ -699,4 +712,74 @@ func TestOptimizableDistinctAggRejectsOtherShapes(t *testing.T) {
 			require.Equal(t, tc.want, builder.optimizableDistinctAgg(node))
 		})
 	}
+}
+
+// Two parents of one rewritten aggregate both follow its columns. A reference
+// below the aggregate keeps its meaning even when the tag is the same.
+func TestOptimizeDistinctRedirectsOnlyParents(t *testing.T) {
+	countType := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
+	builder, agg := newDistinctAggTestBuilder(1_000_000, 10, 1000, []*planpb.Expr{
+		distinctAggTestExpr(function.COUNT, true, countType, distinctAggTestCol(types.T_int64, 1, 1, 1000)),
+		distinctAggTestExpr(function.STARCOUNT, false, countType, makePlan2Int64ConstExprWithType(1)),
+	})
+	builder.nameByColRef = make(map[[2]int32]string)
+	agg.BindingTags[0] = 1 // the group keys reuse the tag of the scan
+	agg.FilterList = []*planpb.Expr{GetColExpr(agg.GroupBy[0].Typ, 1, 0), GetColExpr(countType, 11, 1)}
+	scan := builder.qry.Nodes[0]
+	scan.FilterList = []*planpb.Expr{GetColExpr(agg.GroupBy[0].Typ, 1, 0)}
+	for id := int32(2); id < 4; id++ {
+		builder.qry.Nodes = append(builder.qry.Nodes, &planpb.Node{NodeId: id, NodeType: planpb.Node_PROJECT, Children: []int32{1},
+			BindingTags: []int32{20 + id}, ProjectList: []*planpb.Expr{GetColExpr(agg.GroupBy[0].Typ, 1, 0), GetColExpr(countType, 11, 1)}})
+	}
+	builder.qry.Nodes = append(builder.qry.Nodes, &planpb.Node{NodeId: 4, NodeType: planpb.Node_JOIN, JoinType: planpb.Node_INNER,
+		Children: []int32{2, 3}, Stats: DefaultStats()})
+	builder.ctxByNode = append(builder.ctxByNode, nil, nil, nil)
+	require.NoError(t, builder.optimizeDistinctAgg(4))
+
+	require.Equal(t, int32(1), scan.FilterList[0].GetCol().RelPos, "below the aggregate the tag means the scan")
+	restore := builder.qry.Nodes[1]
+	require.Equal(t, planpb.Node_PROJECT, restore.NodeType)
+	for _, parent := range builder.qry.Nodes[2:4] {
+		require.Equal(t, restore.BindingTags[0], parent.ProjectList[0].GetCol().RelPos)
+		require.Equal(t, restore.BindingTags[0], parent.ProjectList[1].GetCol().RelPos)
+		require.Equal(t, int32(2), parent.ProjectList[1].GetCol().ColPos)
+	}
+	// HAVING stays with the aggregate and reads the restored count.
+	require.Equal(t, agg.BindingTags[0], agg.FilterList[0].GetCol().RelPos)
+	require.Equal(t, "coalesce", agg.FilterList[1].GetF().Func.ObjName)
+}
+
+// An aggregate above the rewritten one can use the same tag for its own output.
+// Its input follows the projection; its HAVING and its readers do not.
+func TestOptimizeDistinctKeepsTagsOfOuterAggregate(t *testing.T) {
+	countType := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
+	builder, agg := newDistinctAggTestBuilder(1_000_000, 10, 1000, []*planpb.Expr{
+		distinctAggTestExpr(function.COUNT, true, countType, distinctAggTestCol(types.T_int64, 1, 1, 1000)),
+		distinctAggTestExpr(function.STARCOUNT, false, countType, makePlan2Int64ConstExprWithType(1)),
+	})
+	builder.nameByColRef = make(map[[2]int32]string)
+	agg.BindingTags[0] = 1
+	key := func() *planpb.Expr { return GetColExpr(agg.GroupBy[0].Typ, 1, 0) }
+	outer := &planpb.Node{NodeId: 2, NodeType: planpb.Node_AGG, Children: []int32{1}, BindingTags: []int32{1, 30},
+		GroupBy:    []*planpb.Expr{key()},
+		AggList:    []*planpb.Expr{distinctAggTestExpr(function.MAX, false, countType, GetColExpr(countType, 11, 1))},
+		FilterList: []*planpb.Expr{key()}}
+	reader := &planpb.Node{NodeId: 3, NodeType: planpb.Node_PROJECT, Children: []int32{2}, BindingTags: []int32{31},
+		ProjectList: []*planpb.Expr{key()}}
+	// Another projection of the rewritten aggregate, joined to a scan of that tag.
+	hidden := &planpb.Node{NodeId: 4, NodeType: planpb.Node_PROJECT, Children: []int32{1}, BindingTags: []int32{32},
+		ProjectList: []*planpb.Expr{key()}}
+	join := &planpb.Node{NodeId: 5, NodeType: planpb.Node_JOIN, JoinType: planpb.Node_INNER, Children: []int32{3, 4},
+		OnList: []*planpb.Expr{key()}, Stats: DefaultStats()}
+	builder.qry.Nodes = append(builder.qry.Nodes, outer, reader, hidden, join)
+	builder.ctxByNode = append(builder.ctxByNode, nil, nil, nil, nil)
+	require.NoError(t, builder.optimizeDistinctAgg(5))
+
+	restored := builder.qry.Nodes[1].BindingTags[0]
+	require.Equal(t, restored, outer.GroupBy[0].GetCol().RelPos)
+	require.Equal(t, restored, outer.AggList[0].GetF().Args[0].GetCol().RelPos)
+	require.Equal(t, int32(1), outer.FilterList[0].GetCol().RelPos)
+	require.Equal(t, int32(1), reader.ProjectList[0].GetCol().RelPos)
+	require.Equal(t, restored, hidden.ProjectList[0].GetCol().RelPos)
+	require.Equal(t, int32(1), join.OnList[0].GetCol().RelPos)
 }

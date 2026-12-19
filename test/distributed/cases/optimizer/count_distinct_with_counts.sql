@@ -25,6 +25,17 @@ select g, y, count(*), count(distinct x) from t group by cube(g, y) order by g, 
 select count(*), count(distinct x), count(y) from t where id < 0;
 select g, count(*), count(distinct x) from t where id < 0 group by g;
 select count(*), count(distinct x) from t where x is null;
+-- the counts of a row without a match are NULL, not 0
+create table p(id int primary key, g int);
+insert into p values (1, 1), (2, 2), (3, 99);
+select p.id, s.n, s.m from p left join (select g, count(*) as n, count(distinct x) as m from t group by g) s on s.g = p.g order by p.id;
+select p.id, s.n, s.m from p left join (select count(*) as n, count(distinct x) as m from t) s on p.id = 1 order by p.id;
+select p.id from p left join (select g, count(*) as n, count(distinct x) as m from t group by g) s on s.g = p.g where s.n is null;
+select p.id, ifnull(s.n, -1) as n, s.n is null as no_match from p left join (select g, count(*) as n, count(distinct x) as m from t group by g having count(*) > 6666) s on s.g = p.g order by p.id;
+select p.id, (select count(*) + count(distinct x) from t where t.g = p.g) as c from p order by p.id;
+select p.id, (select count(*) + count(distinct x) from t where t.g <= p.g) as c from p order by p.id;
+with s as (select g, count(*) as n, count(distinct x) as m from t group by g) select a.g, a.n, b.n, b.m from s a left join s b on a.g = b.g + 1 order by a.g;
+select n, count(*), count(distinct m) from (select g, y, count(*) as n, count(distinct x) as m from t group by g, y) q group by n having count(*) > 0 order by n;
 create table r as select count(*) as n, count(distinct x) as m from t;
 desc r;
 select * from r;

@@ -79,6 +79,47 @@ select g, count(*), count(distinct x) from t where id < 0 group by g;
 select count(*), count(distinct x) from t where x is null;
 ➤ count(*)[-5,64,0]  ¦  count(distinct x)[-5,64,0]  𝄀
 2000  ¦  0
+create table p(id int primary key, g int);
+insert into p values (1, 1), (2, 2), (3, 99);
+select p.id, s.n, s.m from p left join (select g, count(*) as n, count(distinct x) as m from t group by g) s on s.g = p.g order by p.id;
+➤ id[4,32,0]  ¦  n[-5,64,0]  ¦  m[-5,64,0]  𝄀
+1  ¦  6667  ¦  90  𝄀
+2  ¦  6667  ¦  90  𝄀
+3  ¦  null  ¦  null
+select p.id, s.n, s.m from p left join (select count(*) as n, count(distinct x) as m from t) s on p.id = 1 order by p.id;
+➤ id[4,32,0]  ¦  n[-5,64,0]  ¦  m[-5,64,0]  𝄀
+1  ¦  20000  ¦  90  𝄀
+2  ¦  null  ¦  null  𝄀
+3  ¦  null  ¦  null
+select p.id from p left join (select g, count(*) as n, count(distinct x) as m from t group by g) s on s.g = p.g where s.n is null;
+➤ id[4,32,0]  𝄀
+3
+select p.id, ifnull(s.n, -1) as n, s.n is null as no_match from p left join (select g, count(*) as n, count(distinct x) as m from t group by g having count(*) > 6666) s on s.g = p.g order by p.id;
+➤ id[4,32,0]  ¦  n[-5,64,0]  ¦  no_match[-6,8,0]  𝄀
+1  ¦  6667  ¦  0  𝄀
+2  ¦  6667  ¦  0  𝄀
+3  ¦  -1  ¦  1
+select p.id, (select count(*) + count(distinct x) from t where t.g = p.g) as c from p order by p.id;
+➤ id[4,32,0]  ¦  c[-5,64,0]  𝄀
+1  ¦  6757  𝄀
+2  ¦  6757  𝄀
+3  ¦  0
+select p.id, (select count(*) + count(distinct x) from t where t.g <= p.g) as c from p order by p.id;
+➤ id[4,32,0]  ¦  c[-5,64,0]  𝄀
+1  ¦  13423  𝄀
+2  ¦  20090  𝄀
+3  ¦  20090
+with s as (select g, count(*) as n, count(distinct x) as m from t group by g) select a.g, a.n, b.n, b.m from s a left join s b on a.g = b.g + 1 order by a.g;
+➤ g[4,32,0]  ¦  n[-5,64,0]  ¦  n[-5,64,0]  ¦  m[-5,64,0]  𝄀
+0  ¦  6666  ¦  null  ¦  null  𝄀
+1  ¦  6667  ¦  6666  ¦  90  𝄀
+2  ¦  6667  ¦  6667  ¦  90
+select n, count(*), count(distinct m) from (select g, y, count(*) as n, count(distinct x) as m from t group by g, y) q group by n having count(*) > 0 order by n;
+➤ n[-5,64,0]  ¦  count(*)[-5,64,0]  ¦  count(distinct m)[-5,64,0]  𝄀
+952  ¦  2  ¦  1  𝄀
+953  ¦  1  ¦  1  𝄀
+5714  ¦  2  ¦  1  𝄀
+5715  ¦  1  ¦  1
 create table r as select count(*) as n, count(distinct x) as m from t;
 desc r;
 ➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
