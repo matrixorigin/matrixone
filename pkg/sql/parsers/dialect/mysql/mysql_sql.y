@@ -4053,6 +4053,14 @@ partition_option:
 	    )
         $$ = tree.AlterPartitionOption(opt)
     }
+|   ADD PARTITION PARTITIONS INTEGRAL
+    {
+        $$ = tree.NewAlterPartitionCountClause(tree.AlterPartitionAddPartition, integralToUint64($4))
+    }
+|   COALESCE PARTITION INTEGRAL
+    {
+        $$ = tree.NewAlterPartitionCountClause(tree.AlterPartitionCoalescePartition, integralToUint64($3))
+    }
 |    DROP PARTITION AllOrPartitionNameList
     {
         var typ = tree.AlterPartitionDropPartition

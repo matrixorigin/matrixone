@@ -165,6 +165,28 @@ func TestFoldNormalizationAmbiguousAndMalformedData(t *testing.T) {
 	require.Error(t, err, "malformed vectors must still report an error")
 }
 
+func TestLinearPartitionFilterMatchesHashAndKey(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	proc := process.NewTopProcess(t.Context(), mp, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	t.Cleanup(func() { proc.Free(); require.Zero(t, mp.CurrNB()) })
+	filter := makeNamedEqualExpr(0, "a", 1)
+	partitions := make([]partition.Partition, 0, 3)
+	for i := range uint64(3) {
+		partitions = append(partitions, partition.Partition{Position: uint32(i), Expr: newTestHashExpr("a", i)})
+	}
+	for _, method := range []partition.PartitionMethod{
+		partition.PartitionMethod_Hash, partition.PartitionMethod_Key,
+		partition.PartitionMethod_LinearHash, partition.PartitionMethod_LinearKey,
+	} {
+		empty, err := Filter(proc, []*plan.Expr{filter}, partition.PartitionMetadata{Method: method})
+		require.NoError(t, err)
+		require.Empty(t, empty)
+		got, err := Filter(proc, []*plan.Expr{filter}, partition.PartitionMetadata{Method: method, Partitions: partitions})
+		require.NoError(t, err)
+		require.Equal(t, []int{1}, got, method)
+	}
+}
+
 func TestFilter(t *testing.T) {
 	mp := mpool.MustNewZeroNoFixed()
 	proc := process.NewTopProcess(

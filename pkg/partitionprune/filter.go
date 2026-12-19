@@ -39,7 +39,7 @@ func Filter(
 	filters []*plan.Expr,
 	metadata partition.PartitionMetadata,
 ) ([]int, error) {
-	if len(filters) == 0 {
+	if len(filters) == 0 || len(metadata.Partitions) == 0 {
 		res := make([]int, len(metadata.Partitions))
 		for i, pt := range metadata.Partitions {
 			res[i] = int(pt.Position)
@@ -50,7 +50,9 @@ func Filter(
 	case partition.PartitionMethod_Range:
 		return rangeFilter(proc, filters, metadata)
 	case partition.PartitionMethod_Hash,
-		partition.PartitionMethod_Key:
+		partition.PartitionMethod_Key,
+		partition.PartitionMethod_LinearHash,
+		partition.PartitionMethod_LinearKey:
 		return hashFilter(proc, filters, metadata)
 	case partition.PartitionMethod_List:
 		return listFilter(proc, filters, metadata)

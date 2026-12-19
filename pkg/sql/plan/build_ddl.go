@@ -5153,6 +5153,14 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 		alterTable.AlterPartition = &plan.AlterPartitionOption{}
 
 		switch p := stmt.PartitionOption.(type) {
+		case *tree.AlterPartitionCountClause:
+			sql, err := buildPartitionResizeSQL(ctx, tableDef, stmt.Table, p)
+			if err != nil {
+				return nil, err
+			}
+			// Both directions change routing. Rebuild and copy the existing rows.
+			alterTable.AlterPartition.AlterType = plan.AlterPartitionType_RedefinePartitionTables
+			alterTable.RawSQL = sql
 		case *tree.AlterPartitionAddPartitionClause:
 			alterTable.AlterPartition.AlterType = plan.AlterPartitionType_AddPartitionTables
 			defs, err := constructAddedPartitionDefs(ctx, tableDef, p)
@@ -5810,6 +5818,82 @@ func buildDropCDC(stmt *tree.DropCDC, ctx CompilerContext) (*Plan, error) {
 			},
 		},
 	}, nil
+}
+
+func buildPartitionResizeSQL(
+	ctx CompilerContext, tableDef *plan.TableDef, table *tree.TableName, change *tree.AlterPartitionCountClause,
+) (string, error) {
+	reqCtx := ctx.GetContext()
+	original, err := parsers.ParseOneWithSQLMode(
+		reqCtx, dialect.MYSQL, tableDef.Createsql, ctx.GetLowerCaseTableNames(), "PIPES_AS_CONCAT",
+	)
+	if err != nil {
+		return "", err
+	}
+	defer original.Free()
+	create, ok := original.(*tree.CreateTable)
+	if !ok || create.PartitionOption == nil || create.PartitionOption.PartBy == nil {
+		return "", moerr.NewErrPartitionMgmtOnNonpartitioned(reqCtx)
+	}
+
+	option := create.PartitionOption
+	coalesce := change.Typ == tree.AlterPartitionCoalescePartition
+	switch option.PartBy.PType.(type) {
+	case *tree.HashType, *tree.KeyType:
+		// HASH and KEY share the count-based partition layout.
+	default:
+		if coalesce {
+			return "", moerr.NewErrCoalesceOnlyOnHashPartition(reqCtx)
+		}
+		if _, ok := option.PartBy.PType.(*tree.RangeType); ok {
+			return "", moerr.NewPartitionsMustBeDefined(reqCtx, "RANGE")
+		}
+		return "", moerr.NewPartitionsMustBeDefined(reqCtx, "LIST")
+	}
+
+	current := max(option.PartBy.Num, uint64(len(option.Partitions)), 1)
+	if coalesce {
+		if change.Count == 0 {
+			return "", moerr.NewErrCoalescePartitionNoPartition(reqCtx)
+		}
+		if change.Count >= current {
+			return "", moerr.NewErrDropLastPartition(reqCtx)
+		}
+		option.PartBy.Num = current - change.Count
+		// Free the removed definitions along with the rest of the parsed CREATE.
+		if option.PartBy.Num < uint64(len(option.Partitions)) {
+			parts := option.Partitions
+			defer func() { option.Partitions = parts }()
+			option.Partitions = parts[:option.PartBy.Num]
+		}
+	} else {
+		if change.Count == 0 {
+			return "", moerr.NewErrAddPartitionNoNewPartition(reqCtx)
+		}
+		const maxPartitions = 8192
+		if current > maxPartitions || change.Count > maxPartitions-current {
+			return "", moerr.NewErrTooManyPartitions(reqCtx)
+		}
+		option.PartBy.Num = current + change.Count
+		if len(option.Partitions) > 0 {
+			names := make(map[string]struct{}, len(option.Partitions))
+			for _, part := range option.Partitions {
+				names[sqlcompat.ToLower(string(part.Name))] = struct{}{}
+			}
+			for i := current; i < option.PartBy.Num; i++ {
+				name := fmt.Sprintf("p%d", i)
+				if _, exists := names[name]; exists {
+					return "", moerr.NewSameNamePartition(reqCtx, name)
+				}
+				option.Partitions = append(option.Partitions, tree.NewPartition(tree.Identifier(name), nil, nil, nil))
+			}
+		}
+	}
+	redefine := &tree.AlterTable{
+		Table:           table,
+		PartitionOption: &tree.AlterPartitionRedefinePartitionClause{PartitionOption: option},
+	}
+	return tree.StringWithOpts(redefine, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString(), tree.WithReplayableComparisonOps()), nil
 }
 
 func constructAddedPartitionDefs(
