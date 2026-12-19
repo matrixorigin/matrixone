@@ -405,8 +405,8 @@ func TestClosedSinkCannotAcknowledgeCommitWithoutBarrier(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("sink did not receive the commit")
 	}
-	// With no consumer left for the dummy barrier, Close must wake the sender
-	// and make the incomplete confirmation visible to the transaction owner.
+	// Receiving a command isn't confirmation: discarding it must release
+	// the waiter without acknowledging a transaction that never executed.
 	sink.Close()
 	select {
 	case err := <-done:
@@ -415,6 +415,61 @@ func TestClosedSinkCannotAcknowledgeCommitWithoutBarrier(t *testing.T) {
 		t.Fatal("commit did not finish after the sink closed")
 	}
 	require.False(t, updater.updateCalled)
+}
+
+func TestCommitRequiresExecutedTransaction(t *testing.T) {
+	for _, mode := range []string{"paused_before_send", "prior_error", "no_transaction"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			ar := NewCdcActiveRoutine()
+			sink := NewMysqlSinker2(nil, 1, "task", &DbTableInfo{}, nil, nil, ar)
+			defer sink.Close()
+			prior := moerr.NewInternalErrorNoCtx("write failed")
+			if mode == "paused_before_send" {
+				ar.ClosePause()
+			} else {
+				if mode == "prior_error" {
+					sink.SetError(prior)
+				}
+				go sink.Run(ctx, ar)
+			}
+			updater := newMockWatermarkUpdater()
+			tm := NewTransactionManager(sink, updater, 1, "task", "db", "tbl")
+			tm.tracker = NewTransactionTracker(types.TS{}, types.BuildTS(1, 0))
+			tm.tracker.MarkBegin()
+			err := tm.CommitTransaction(ctx)
+			switch mode {
+			case "paused_before_send":
+				require.ErrorIs(t, err, context.Canceled)
+			case "prior_error":
+				require.ErrorIs(t, err, prior)
+			case "no_transaction":
+				require.ErrorContains(t, err, "without an active transaction")
+			}
+			require.False(t, updater.updateCalled)
+			require.True(t, tm.tracker.NeedsRollback())
+		})
+	}
+}
+
+func TestSinkExitReleasesTransactionBarriers(t *testing.T) {
+	ar := NewCdcActiveRoutine()
+	sink := NewMysqlSinker2(nil, 1, "task", &DbTableInfo{}, nil, nil, ar)
+	defer sink.Close()
+	ar.ClosePause()
+	sink.Run(t.Context(), ar) // No consumer remains to receive ROLLBACK or DUMMY.
+	tm := NewTransactionManager(sink, newMockWatermarkUpdater(), 1, "task", "db", "tbl")
+	tm.tracker = NewTransactionTracker(types.TS{}, types.BuildTS(1, 0))
+	tm.tracker.MarkBegin()
+	done := make(chan error, 1)
+	go func() { done <- tm.RollbackTransaction(t.Context()) }()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("rollback still waiting after consumer exit")
+	}
 }
 
 func TestClosedSinkPreservesFirstError(t *testing.T) {

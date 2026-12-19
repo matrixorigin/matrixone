@@ -85,17 +85,13 @@ func ParseSelectByPKs(inputSql string) (result ParseResult, err error) {
 	//     result.pkFilters: [[1, "test"]]
 	//  2. "SELECT col2, col3 FROM db1.t1 WHERE (col1 = 1 AND col2 = 'test') OR (col1 = 2 AND col2 = 'test2')";
 	//     result.pkFilters: [[1, "test"], [2, "test2"]]
-	pkFiltersRe := regexp.MustCompile(`WHERE \(([^)]+)\)(?: OR \(([^)]+)\))*`)
-	matches = pkFiltersRe.FindStringSubmatch(inputSql)
-	if len(matches) < 2 {
-		return result, moerr.NewInternalErrorNoCtxf("invalid select by pk sql: %s, matches: %v", inputSql, matches)
+	pkFiltersRe := regexp.MustCompile(`(?:WHERE|OR) \(([^)]+)\)`)
+	filters := pkFiltersRe.FindAllStringSubmatch(inputSql, -1)
+	if len(filters) == 0 {
+		return result, moerr.NewInternalErrorNoCtxf("invalid select by pk sql: %s", inputSql)
 	}
-
-	for i := 1; i < len(matches); i++ {
-		if matches[i] == "" {
-			continue
-		}
-		pkFilters := strings.Split(strings.TrimSpace(matches[i]), " AND ")
+	for _, filter := range filters {
+		pkFilters := strings.Split(strings.TrimSpace(filter[1]), " AND ")
 		row := make([]string, 0, len(pkFilters))
 		for _, filter := range pkFilters {
 			filterParts := strings.Split(strings.TrimSpace(filter), " = ")
@@ -538,7 +534,7 @@ func (m *mockSQLExecutor) Delete(
 // only supports:
 //  1. when there is no primary key, the columns should be the same as the full columns
 //  2. when there is primary key, the columns should include all the primary key columns
-//     and all the pks in the tuples should be found in the table
+//     and all the pks should exist, except for checkpoint upserts
 //  3. remove this constraint when nulls are supported in the future: TODO
 func (m *mockSQLExecutor) Insert(
 	dbName string,
@@ -666,10 +662,15 @@ func (m *mockSQLExecutor) Insert(
 				pkValues = append(pkValues, tuple[id])
 			}
 			pkValue := strings.Join(pkValues, ",")
-			// if the pkValue is not found, skip update
 			offset, ok := pkIndex[pkValue]
 			if !ok {
-				continue
+				// Checkpoint upserts can create the first watermark.
+				if tableName != "mo_cdc_watermark" || !slices.Contains(columns, "watermark") {
+					continue
+				}
+				offset = len(tableData)
+				pkIndex[pkValue] = offset
+				tableData = append(tableData, make([]string, len(fullColumns)))
 			}
 			oldRow := tableData[offset]
 			// Only update columns that are present in the input tuple

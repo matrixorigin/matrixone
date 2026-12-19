@@ -99,21 +99,6 @@ func (tm *TransactionManager) BeginTransaction(ctx context.Context, fromTs, toTs
 		}
 	}
 
-	// If tracker exists and is already rolled back
-	if tm.tracker != nil && tm.tracker.IsCompleted() {
-		existingFromTs := tm.tracker.GetFromTs()
-		existingToTs := tm.tracker.GetToTs()
-		if existingFromTs.Equal(&fromTs) && existingToTs.Equal(&toTs) {
-			// Same data range, already rolled back - this should not happen in normal flow
-			// as processTailDone should check IsCompleted() before calling BeginTransaction
-			// But if it does happen, clear tracker to allow retry
-			tm.tracker = nil
-		} else {
-			// Different data range - clear old tracker
-			tm.tracker = nil
-		}
-	}
-
 	// Create new tracker
 	tm.tracker = NewTransactionTracker(fromTs, toTs)
 
@@ -159,46 +144,43 @@ func (tm *TransactionManager) BeginTransaction(ctx context.Context, fromTs, toTs
 func (tm *TransactionManager) CommitTransaction(ctx context.Context) error {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
-	if tm.tracker == nil {
-		logutil.Warn(
-			"cdc.txn_manager.commit_without_tracker",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
-		)
+	if !tm.tracker.isActive() {
 		return nil
 	}
 
-	if !tm.tracker.hasBegin {
-		logutil.Warn(
-			"cdc.txn_manager.commit_without_begin",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
-		)
-		return nil
-	}
-
-	toTs := tm.tracker.GetToTs()
+	fromTs, toTs := tm.tracker.GetFromTs(), tm.tracker.GetToTs()
 
 	logutil.Debug(
 		"cdc.txn_manager.commit_start",
 		zap.String("task-id", tm.taskId),
 		zap.String("db", tm.dbName),
 		zap.String("table", tm.tableName),
-		zap.String("from-ts", tm.tracker.GetFromTs().ToString()),
+		zap.String("from-ts", fromTs.ToString()),
 		zap.String("to-ts", toTs.ToString()),
 	)
 
-	// Step 1: Send COMMIT to sinker
-	tm.sinker.SendCommit()
-	// Send dummy to ensure COMMIT is sent
-	tm.sinker.SendDummy()
-
-	// Check for errors
-	if err := tm.sinker.Error(); err != nil {
+	// The async sink confirms this COMMIT, not the sink's later close state.
+	var err error
+	if sink, ok := tm.sinker.(interface {
+		commitAndWait(context.Context) commitResult
+	}); ok {
+		result := sink.commitAndWait(ctx)
+		err = result.err
+		if err != nil && result.attempted {
+			// The driver consumed this Tx. A subsequent ROLLBACK cannot
+			// resolve the outcome and may block behind a stopped consumer.
+			tm.tracker = nil
+			tm.sinker.ClearError()
+			if fromTs.IsEmpty() && !commitRejected(err) {
+				err = &snapshotCommitError{cause: err, end: toTs}
+			}
+		}
+	} else {
+		tm.sinker.SendCommit()
+		tm.sinker.SendDummy()
+		err = tm.sinker.Error()
+	}
+	if err != nil {
 		logutil.Error(
 			"cdc.txn_manager.send_commit_failed",
 			zap.String("task-id", tm.taskId),
@@ -244,9 +226,7 @@ func (tm *TransactionManager) CommitTransaction(ctx context.Context) error {
 		zap.String("to-ts", toTs.ToString()),
 	)
 
-	// Step 4: Clean up tracker to allow next transaction to begin
-	// This is critical: without cleanup, processTailDone will see tracker.hasBegin == true
-	// and won't call BeginTransaction again
+	// Release the completed tracker after publishing the checkpoint.
 	tm.tracker = nil
 
 	return nil
@@ -256,83 +236,7 @@ func (tm *TransactionManager) CommitTransaction(ctx context.Context) error {
 func (tm *TransactionManager) RollbackTransaction(ctx context.Context) error {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
-	if tm.tracker == nil {
-		logutil.Warn(
-			"cdc.txn_manager.rollback_without_tracker",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
-		)
-		return nil
-	}
-
-	if !tm.tracker.hasBegin {
-		logutil.Debug(
-			"cdc.txn_manager.rollback_without_begin",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
-		)
-		return nil
-	}
-
-	if tm.tracker.hasRolledBack {
-		logutil.Debug(
-			"cdc.txn_manager.already_rolled_back",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
-		)
-		return nil
-	}
-
-	// Clear any previous errors before rollback
-	tm.sinker.ClearError()
-
-	// Send ROLLBACK to sinker
-	tm.sinker.SendRollback()
-	// Send dummy to ensure ROLLBACK is sent
-	tm.sinker.SendDummy()
-
-	// Check for errors
-	if err := tm.sinker.Error(); err != nil {
-		logutil.Error(
-			"cdc.txn_manager.send_rollback_failed",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
-			zap.Error(err),
-		)
-		// Mark as rolled back even if it failed
-		// to avoid infinite retry loops
-		tm.tracker.MarkRollback()
-		// Keep tracker to ensure EnsureCleanup is idempotent
-		// BeginTransaction will clear it when starting a new transaction
-		return err
-	}
-
-	// Mark tracker as rolled back
-	tm.tracker.MarkRollback()
-
-	// Keep tracker instead of setting to nil
-	// Reason: This ensures EnsureCleanup is idempotent - if called again,
-	// it will see hasRolledBack == true and won't trigger another rollback.
-	// BeginTransaction will clear the tracker when starting a new transaction
-	// (either for retry of same data or new data range).
-
-	logutil.Debug(
-		"cdc.txn_manager.rollback_success",
-		zap.String("task-id", tm.taskId),
-		zap.Uint64("account-id", tm.accountId),
-		zap.String("db", tm.dbName),
-		zap.String("table", tm.tableName),
-	)
-
-	return nil
+	return tm.rollbackLocked(ctx)
 }
 
 // EnsureCleanup ensures proper transaction cleanup
