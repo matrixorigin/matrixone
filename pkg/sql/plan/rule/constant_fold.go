@@ -304,7 +304,8 @@ func (r *ConstantFold) foldExpr(expr *plan.Expr, proc *process.Process, spatialC
 		return expr
 	}
 
-	vec, free, warned, err := EvaluateConstantExpression(proc, expr, r.bat)
+	var text bool
+	vec, free, warned, err := EvaluateConstantExpression(proc, expr, r.bat, &text)
 	if err != nil {
 		return expr
 	}
@@ -345,6 +346,9 @@ func (r *ConstantFold) foldExpr(expr *plan.Expr, proc *process.Process, spatialC
 		return expr
 	}
 	PreserveFoldedLiteralStringDomain(expr, c)
+	if text && !c.Isnull {
+		c.LiteralForm = plan.StringLiteralForm_STRING_LITERAL_TEXT
+	}
 	PreserveFoldedDecimalLiteralSemantics(expr, c)
 
 	MarkFoldedLiteralSerialized(overloadID, fn.Args, c)
@@ -491,7 +495,7 @@ func PreserveFoldedLiteralStringDomain(expr *plan.Expr, literal *plan.Literal) {
 		return
 	}
 	fid, overload := function.DecodeOverloadID(fn.GetFunc().GetObj())
-	if fid != function.CAST || overload != 0 {
+	if fid != function.CAST || overload != 0 || fn.SyntaxExplicitCast {
 		return
 	}
 	source := fn.Args[0]
@@ -1362,8 +1366,8 @@ func isZeroLiteral(lit *plan.Literal) bool {
 
 // EvaluateConstantExpression is shared by binder and optimizer folding. The
 // child borrows the context and memory pool; only the expression result needs
-// freeing. Never mutate the statement's immutable warning destination.
-func EvaluateConstantExpression(proc *process.Process, expr *plan.Expr, bat *batch.Batch) (vec *vector.Vector, free func(), warned bool, err error) {
+// freeing. An optional destination captures the selected text provenance.
+func EvaluateConstantExpression(proc *process.Process, expr *plan.Expr, bat *batch.Batch, textDomain ...*bool) (vec *vector.Vector, free func(), warned bool, err error) {
 	sink := &process.WarningProbe{}
 	// A speculative kernel failure must use the same error channel as a
 	// returned error, so selection can leave an inactive operand unevaluated.
@@ -1375,7 +1379,11 @@ func EvaluateConstantExpression(proc *process.Process, expr *plan.Expr, bat *bat
 	child := proc.NewNoContextChildProc(0)
 	child.Ctx = proc.Ctx
 	child.WarningSink = sink
-	vec, free, err = colexec.GetReadonlyResultFromExpression(child, expr, []*batch.Batch{bat})
+	var text *bool
+	if len(textDomain) != 0 {
+		text = textDomain[0]
+	}
+	vec, free, err = colexec.EvaluateWithTextRows(child, expr, []*batch.Batch{bat}, text)
 	return vec, free, sink.Warned(), err
 }
 
