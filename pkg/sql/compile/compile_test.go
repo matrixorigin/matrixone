@@ -1451,6 +1451,182 @@ func TestCompileLockNonCandidatePreservesExactMainMutation(t *testing.T) {
 	require.Same(t, target, c.lockTables[target.TableId])
 }
 
+func TestCompileLockPreservesExclusiveLockOverSharedTableLock(t *testing.T) {
+	t.Run("shared_table_lock_does_not_drop_exclusive_row_lock", func(t *testing.T) {
+		c := newPrePipelineLockTestCompile(t, plan.Query_DELETE)
+		sharedTbl := &plan.LockTarget{
+			TableId: 99, PrimaryColTyp: plan.Type{Id: int32(types.T_int64)},
+			Mode: lockpb.LockMode_Shared, LockTable: true,
+		}
+		exclRow := &plan.LockTarget{
+			TableId: 99, PrimaryColTyp: plan.Type{Id: int32(types.T_int64)},
+			Mode: lockpb.LockMode_Exclusive, LockTable: false,
+		}
+		sharedRow := &plan.LockTarget{
+			TableId: 99, PrimaryColTyp: plan.Type{Id: int32(types.T_int64)},
+			Mode: lockpb.LockMode_Shared, LockTable: false,
+		}
+		// Compile shared table lock first (mirrors reverse-step compilation where
+		// a later FK check step compiles before the root DELETE lock step).
+		tblNode := &plan.Node{LockTargets: []*plan.LockTarget{sharedTbl}}
+		_, err := c.compileLock(tblNode, []*Scope{{}})
+		require.NoError(t, err)
+		require.Equal(t, []*plan.LockTarget{sharedTbl}, tblNode.LockTargets,
+			"canonical shared table-lock target must not be stripped from the logical plan")
+		require.Equal(t, lockpb.LockMode_Shared, c.lockTables[99].Mode)
+		require.NotSame(t, sharedTbl, c.lockTables[99])
+
+		// Exclusive row lock on the same table MUST be preserved in the compiled
+		// LockOp, while a compatible Shared row lock is covered and omitted;
+		// canonical rowNode.LockTargets stays immutable for retry recompilation.
+		rowScope := newScope(Normal)
+		rowScope.Proc = c.proc
+		rowScope.setRootOperator(colexec.NewMockOperator())
+		t.Cleanup(func() {
+			rowScope.FreeOperator(c)
+			rowScope.release()
+		})
+		rowNode := &plan.Node{LockTargets: []*plan.LockTarget{exclRow, sharedRow}}
+		got, err := c.compileLock(rowNode, []*Scope{rowScope})
+		require.NoError(t, err)
+		require.Len(t, rowNode.LockTargets, 2, "canonical row targets must remain immutable")
+		lockOp, ok := got[0].RootOp.(*lockop.LockOp)
+		require.True(t, ok, "expected compiled LockOp for uncovered Exclusive row lock")
+		compiledTargets := lockOp.CopyToPipelineTarget()
+		require.Len(t, compiledTargets, 1)
+		require.Equal(t, uint64(99), compiledTargets[0].TableId)
+		require.Equal(t, lockpb.LockMode_Exclusive, compiledTargets[0].Mode)
+		require.False(t, compiledTargets[0].LockTable)
+	})
+
+	t.Run("table_lock_merge_keeps_stronger_exclusive_mode_in_both_orders", func(t *testing.T) {
+		for _, exclFirst := range []bool{true, false} {
+			c := newPrePipelineLockTestCompile(t, plan.Query_DELETE)
+			c.pn.GetQuery().HasForeignKeyAction = true
+			sharedTbl := &plan.LockTarget{
+				TableId: 100, PrimaryColTyp: plan.Type{Id: int32(types.T_int64)},
+				Mode: lockpb.LockMode_Shared, LockTable: true,
+			}
+			exclTbl := &plan.LockTarget{
+				TableId: 100, PrimaryColTyp: plan.Type{Id: int32(types.T_int64)},
+				Mode: lockpb.LockMode_Exclusive, LockTable: true,
+			}
+			first, second := sharedTbl, exclTbl
+			if exclFirst {
+				first, second = exclTbl, sharedTbl
+			}
+			firstNode := &plan.Node{LockTargets: []*plan.LockTarget{first}}
+			secondNode := &plan.Node{LockTargets: []*plan.LockTarget{second}}
+			_, err := c.compileLock(firstNode, []*Scope{{}})
+			require.NoError(t, err)
+			_, err = c.compileLock(secondNode, []*Scope{{}})
+			require.NoError(t, err)
+			require.Equal(t, lockpb.LockMode_Exclusive, c.lockTables[100].Mode)
+			require.Len(t, firstNode.LockTargets, 1)
+			require.Len(t, secondNode.LockTargets, 1)
+
+			// Once Exclusive table lock is recorded, both Shared and Exclusive row locks are covered.
+			rowScope := newScope(Normal)
+			rowScope.Proc = c.proc
+			mockOp := colexec.NewMockOperator()
+			rowScope.setRootOperator(mockOp)
+			t.Cleanup(func() {
+				rowScope.FreeOperator(c)
+				rowScope.release()
+			})
+			rowNode := &plan.Node{LockTargets: []*plan.LockTarget{
+				{TableId: 100, PrimaryColTyp: plan.Type{Id: int32(types.T_int64)}, Mode: lockpb.LockMode_Exclusive},
+				{TableId: 100, PrimaryColTyp: plan.Type{Id: int32(types.T_int64)}, Mode: lockpb.LockMode_Shared},
+			}}
+			got, err := c.compileLock(rowNode, []*Scope{rowScope})
+			require.NoError(t, err)
+			require.Len(t, rowNode.LockTargets, 2, "canonical row targets must remain immutable")
+			require.Same(t, mockOp, got[0].RootOp, "Exclusive table lock must cover all row locks without adding a LockOp")
+		}
+	})
+
+	t.Run("ordinary_retry_recompilation_retains_all_pre_pipeline_table_locks", func(t *testing.T) {
+		q1Tbl := &plan.LockTarget{
+			TableId: 101, PrimaryColTyp: plan.Type{Id: int32(types.T_int64)},
+			Mode: lockpb.LockMode_Shared, LockTable: true,
+		}
+		q2Tbl := &plan.LockTarget{
+			TableId: 102, PrimaryColTyp: plan.Type{Id: int32(types.T_int64)},
+			Mode: lockpb.LockMode_Shared, LockTable: true,
+		}
+		pExclRow := &plan.LockTarget{
+			TableId: 101, PrimaryColTyp: plan.Type{Id: int32(types.T_int64)},
+			Mode: lockpb.LockMode_Exclusive, LockTable: false,
+		}
+		q1Node := &plan.Node{LockTargets: []*plan.LockTarget{q1Tbl}}
+		q2Node := &plan.Node{LockTargets: []*plan.LockTarget{q2Tbl}}
+		pRowNode := &plan.Node{LockTargets: []*plan.LockTarget{pExclRow}}
+
+		// Compile the exact same canonical nodes across two independent Compile
+		// instances, mirroring an ordinary RC retry (defChanged=false) where
+		// attempt 1 hit a conflict on q1 before acquiring q2.
+		for attempt := 0; attempt < 2; attempt++ {
+			c := newPrePipelineLockTestCompile(t, plan.Query_DELETE)
+			c.pn.GetQuery().HasForeignKeyAction = true
+			_, err := c.compileLock(q1Node, []*Scope{{}})
+			require.NoError(t, err)
+			_, err = c.compileLock(q2Node, []*Scope{{}})
+			require.NoError(t, err)
+			require.Contains(t, c.lockTables, uint64(101), "attempt %d missing q1 table lock", attempt)
+			require.Contains(t, c.lockTables, uint64(102), "attempt %d missing q2 table lock", attempt)
+			require.Equal(t, lockpb.LockMode_Shared, c.lockTables[101].Mode)
+			require.Equal(t, lockpb.LockMode_Shared, c.lockTables[102].Mode)
+
+			rowScope := newScope(Normal)
+			rowScope.Proc = c.proc
+			rowScope.setRootOperator(colexec.NewMockOperator())
+			t.Cleanup(func() {
+				rowScope.FreeOperator(c)
+				rowScope.release()
+			})
+			got, err := c.compileLock(pRowNode, []*Scope{rowScope})
+			require.NoError(t, err)
+			lockOp, ok := got[0].RootOp.(*lockop.LockOp)
+			require.True(t, ok, "attempt %d must preserve Exclusive row lock on table 101", attempt)
+			compiledTargets := lockOp.CopyToPipelineTarget()
+			require.Len(t, compiledTargets, 1)
+			require.Equal(t, uint64(101), compiledTargets[0].TableId)
+			require.Equal(t, lockpb.LockMode_Exclusive, compiledTargets[0].Mode)
+		}
+	})
+
+	t.Run("def_changed_retry_uses_rebuilt_plan_physical_table_ids", func(t *testing.T) {
+		oldQ1 := &plan.Node{LockTargets: []*plan.LockTarget{{
+			TableId: 101, PrimaryColTyp: plan.Type{Id: int32(types.T_int64)},
+			Mode: lockpb.LockMode_Shared, LockTable: true,
+		}}}
+		c1 := newPrePipelineLockTestCompile(t, plan.Query_DELETE)
+		c1.pn.GetQuery().HasForeignKeyAction = true
+		_, err := c1.compileLock(oldQ1, []*Scope{{}})
+		require.NoError(t, err)
+		require.Contains(t, c1.lockTables, uint64(101))
+
+		// Definition-change retry rebuilds the plan with new physical TableIDs.
+		newQ1 := &plan.Node{LockTargets: []*plan.LockTarget{{
+			TableId: 201, PrimaryColTyp: plan.Type{Id: int32(types.T_int64)},
+			Mode: lockpb.LockMode_Shared, LockTable: true,
+		}}}
+		newQ2 := &plan.Node{LockTargets: []*plan.LockTarget{{
+			TableId: 202, PrimaryColTyp: plan.Type{Id: int32(types.T_int64)},
+			Mode: lockpb.LockMode_Shared, LockTable: true,
+		}}}
+		c2 := newPrePipelineLockTestCompile(t, plan.Query_DELETE)
+		c2.pn.GetQuery().HasForeignKeyAction = true
+		_, err = c2.compileLock(newQ1, []*Scope{{}})
+		require.NoError(t, err)
+		_, err = c2.compileLock(newQ2, []*Scope{{}})
+		require.NoError(t, err)
+		require.NotContains(t, c2.lockTables, uint64(101), "stale TableID from prior generation must not leak")
+		require.Contains(t, c2.lockTables, uint64(201))
+		require.Contains(t, c2.lockTables, uint64(202))
+	})
+}
+
 func TestCompileLockRejectsOptimisticNonBlockingBeforeScopeExecution(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

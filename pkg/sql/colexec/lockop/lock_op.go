@@ -265,6 +265,11 @@ func callSkipLocked(
 			accepted.Add(uint64(rowIdx))
 		}
 
+		if accepted.IsEmpty() && !input.Last() && result.Status != vm.ExecStop {
+			// An all-skipped batch must not look like EOF to LIMIT or any other
+			// downstream operator. Pull another candidate batch instead.
+			continue
+		}
 		output, err := input.Dup(proc.Mp())
 		if err != nil {
 			return result, err
@@ -274,12 +279,6 @@ func callSkipLocked(
 			return result, err
 		}
 		result.Batch = output
-		if accepted.IsEmpty() && !input.Last() && result.Status != vm.ExecStop {
-			output.Clean(proc.Mp())
-			// An all-skipped batch must not look like EOF to LIMIT or any other
-			// downstream operator. Pull another candidate batch instead.
-			continue
-		}
 		lockOp.ctr.skipLockedOutput = output
 		return result, nil
 	}
@@ -1498,7 +1497,9 @@ func canRetryLock(
 	err error,
 	retryState *lockRetryState,
 ) bool {
-	if ctx.Err() != nil || !isRetryLockError(err) {
+	// A fence is terminal even when the first lock never reached the
+	// transaction client's confirmed lock table list.
+	if ctx.Err() != nil || !isRetryLockError(err) || moerr.IsLockTableBindChangedForFencedTxn(err) {
 		return false
 	}
 	if !shouldBypassHeldLockTableCheck(err) &&

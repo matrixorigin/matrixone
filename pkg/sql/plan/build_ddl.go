@@ -3562,6 +3562,10 @@ func buildCreateTable(
 		}
 
 		partitionBinder := NewPartitionBinder(builder, bindContext)
+		// LIKE, CLONE, TRUNCATE and a copying ALTER replay the table's stored
+		// definition, which may call a user-defined function created before
+		// new definitions refused them.
+		partitionBinder.stored = ddlReplayForTable(ctx.GetContext(), createTable.TableDef.Name) != nil
 		createTable.TableDef.Partition, err = partitionBinder.buildPartitionDefs(ctx.GetContext(), stmt.PartitionOption)
 		if err != nil {
 			return nil, err
@@ -3927,6 +3931,11 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	fullTextIndexInfos := make([]*tree.FullTextIndex, 0)
 	secondaryIndexInfos := make([]*tree.Index, 0)
 	fkDatasOfFKSelfRefer := make([]*FkData, 0)
+	type declaredFk struct {
+		def  *plan.ForeignKeyDef
+		cols []string
+	}
+	var allDeclaredFks []declaredFk
 	dedupFkName := make(UnorderedSet[string])
 	type pendingCheckDef struct {
 		name       string
@@ -4448,6 +4457,9 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			}
 			dedupFkName.Insert(fkData.Def.Name)
 
+			if fkData.Cols != nil {
+				allDeclaredFks = append(allDeclaredFks, declaredFk{def: fkData.Def, cols: fkData.Cols.Cols})
+			}
 			if fkData.ForwardRefer {
 				createTable.UnresolvedFkParents = append(createTable.UnresolvedFkParents, &plan.ObjectRef{
 					DbName: fkData.ParentDbName, ObjName: fkData.ParentTableName,
@@ -5004,6 +5016,11 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				break
 			}
 			if err := checkFkSetNullColumnsRequireNullable(ctx.GetContext(), createTable.TableDef.Cols, fk, createTable.FkCols[i].Cols); err != nil {
+				return err
+			}
+		}
+		for _, dfk := range allDeclaredFks {
+			if err := checkFkGeneratedColumns(ctx.GetContext(), createTable.TableDef.Cols, dfk.def, dfk.cols, false); err != nil {
 				return err
 			}
 		}
@@ -5830,6 +5847,10 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 		if err != nil {
 			return err
 		}
+		indexDef.IndexAlgoParams, err = catalog.AddIndexKeyPartOrderToParams(indexDef.IndexAlgoParams, indexInfo.KeyParts)
+		if err != nil {
+			return err
+		}
 		createTable.IndexTables = append(createTable.IndexTables, tableDef)
 		createTable.TableDef.Indexes = append(createTable.TableDef.Indexes, indexDef)
 	}
@@ -6252,6 +6273,12 @@ func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, c
 	indexDef.IndexAlgoParams, err = addIndexPrefixLengthsToParams(ctx, indexDef.IndexAlgoParams, indexInfo.KeyParts)
 	if err != nil {
 		return nil, nil, err
+	}
+	if !spatialIndex {
+		indexDef.IndexAlgoParams, err = catalog.AddIndexKeyPartOrderToParams(indexDef.IndexAlgoParams, indexInfo.KeyParts)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	return []*plan.IndexDef{indexDef}, []*TableDef{tableDef}, nil
 }
@@ -8086,6 +8113,9 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 				if err = checkFkSetNullColumnsRequireNullable(ctx.GetContext(), currentTableDef.Cols, fkData.Def, fkData.Cols.Cols); err != nil {
 					return nil, err
 				}
+				if err = checkFkGeneratedColumns(ctx.GetContext(), currentTableDef.Cols, fkData.Def, fkData.Cols.Cols, true); err != nil {
+					return nil, err
+				}
 				currentTableDef.Fkeys = append(currentTableDef.Fkeys, fkData.Def)
 				alterTable.Actions[i] = &plan.AlterTable_Action{
 					Action: &plan.AlterTable_Action_AddFk{
@@ -9259,6 +9289,145 @@ func checkAlterSurvivingFkSetNull(cctx CompilerContext, tableName string, droppe
 	return nil
 }
 
+func fkGeneratedColumnActionStatus(fkDef *plan.ForeignKeyDef) (disallowedGenClause string, mutatesStoredBase bool) {
+	if fkDef == nil {
+		return "", false
+	}
+	switch fkDef.OnUpdate {
+	case plan.ForeignKeyDef_CASCADE:
+		return "ON UPDATE CASCADE", true
+	case plan.ForeignKeyDef_SET_NULL:
+		return "SET NULL", true
+	case plan.ForeignKeyDef_SET_DEFAULT:
+		return "ON UPDATE SET DEFAULT", true
+	}
+	switch fkDef.OnDelete {
+	case plan.ForeignKeyDef_SET_NULL:
+		return "SET NULL", true
+	case plan.ForeignKeyDef_SET_DEFAULT:
+		return "ON DELETE SET DEFAULT", true
+	case plan.ForeignKeyDef_CASCADE:
+		return "", true
+	}
+	return "", false
+}
+
+// columnsBaseOfStoredGenerated returns a slice aligned with tableCols where
+// result[i] is true iff tableCols[i] is referenced directly or transitively as
+// a base column of a STORED generated column (including another STORED column
+// feeding a downstream STORED column, e.g. pid -> VIRTUAL v -> STORED s1 -> STORED s2).
+func columnsBaseOfStoredGenerated(tableCols []*plan.ColDef) []bool {
+	baseOfStored := make([]bool, len(tableCols))
+	for _, col := range tableCols {
+		if col == nil || col.GeneratedCol == nil || !col.GeneratedCol.IsStored || col.GeneratedCol.Expr == nil {
+			continue
+		}
+		for _, pos := range collectRefColPos(col.GeneratedCol.Expr) {
+			if pos >= 0 && int(pos) < len(tableCols) {
+				baseOfStored[pos] = true
+			}
+		}
+	}
+	for expanded := true; expanded; {
+		expanded = false
+		for i, col := range tableCols {
+			if !baseOfStored[i] || col == nil || col.GeneratedCol == nil || col.GeneratedCol.Expr == nil {
+				continue
+			}
+			for _, pos := range collectRefColPos(col.GeneratedCol.Expr) {
+				if pos >= 0 && int(pos) < len(tableCols) && !baseOfStored[pos] {
+					baseOfStored[pos], expanded = true, true
+				}
+			}
+		}
+	}
+	return baseOfStored
+}
+
+// checkFkGeneratedColumns enforces MySQL 8.0.46 rules on child FKs touching
+// generated columns: error 3104 on generated FK columns (except ON DELETE
+// CASCADE/RESTRICT), and error 3192 (INPLACE) / 1215 (CREATE/COPY/forward) on
+// any column feeding a STORED generated column (evaluated independently so a
+// STORED column feeding another STORED column also rejects ON DELETE CASCADE).
+func checkFkGeneratedColumns(gctx context.Context, tableCols []*plan.ColDef, fkDef *plan.ForeignKeyDef, fkColNames []string, inplaceAddFk bool) error {
+	disallowedGenClause, mutatesStoredBase := fkGeneratedColumnActionStatus(fkDef)
+	if disallowedGenClause == "" && !mutatesStoredBase {
+		return nil
+	}
+	name2Idx := make(map[string]int, len(tableCols))
+	for i, col := range tableCols {
+		if col != nil {
+			name2Idx[strings.ToLower(col.Name)] = i
+		}
+	}
+	baseOfStored := columnsBaseOfStoredGenerated(tableCols)
+	for _, colName := range fkColNames {
+		idx, ok := name2Idx[strings.ToLower(colName)]
+		if !ok || tableCols[idx] == nil {
+			continue
+		}
+		if tableCols[idx].GeneratedCol != nil && disallowedGenClause != "" {
+			return moerr.NewErrWrongFkOptionForGeneratedColumn(gctx, disallowedGenClause)
+		}
+		if mutatesStoredBase && baseOfStored[idx] {
+			if inplaceAddFk {
+				return moerr.NewErrCannotAddForeignBaseColStored(gctx)
+			}
+			return moerr.NewErrCannotAddForeign(gctx)
+		}
+	}
+	return nil
+}
+
+// checkAlterSurvivingFkGeneratedColumns rejects an ALTER that newly turns a
+// surviving mutating FK's child column into a generated column or a base column
+// of a STORED generated column (MySQL 3104 / 1215), exempting pre-existing
+// legacy violations by ColId identity and historical recovery replay.
+func checkAlterSurvivingFkGeneratedColumns(cctx CompilerContext, tableName string, droppedFks map[string]bool, oldDef, newDef *plan.TableDef) error {
+	if ddlReplayForTable(cctx.GetContext(), tableName) != nil || trustedForeignKeyLayoutRebuild(cctx.GetContext()) || len(newDef.Fkeys) == 0 {
+		return nil
+	}
+	oldBase, newBase := columnsBaseOfStoredGenerated(oldDef.Cols), columnsBaseOfStoredGenerated(newDef.Cols)
+	colIdxByID := func(cols []*plan.ColDef) map[uint64]int {
+		m := make(map[uint64]int, len(cols))
+		for i, c := range cols {
+			if c != nil {
+				m[c.ColId] = i
+			}
+		}
+		return m
+	}
+	oldIdxByID, newIdxByID := colIdxByID(oldDef.Cols), colIdxByID(newDef.Cols)
+	for _, fk := range newDef.Fkeys {
+		if fk == nil || droppedFks[strings.ToLower(fk.Name)] {
+			continue
+		}
+		disallowedGenClause, mutatesStoredBase := fkGeneratedColumnActionStatus(fk)
+		if disallowedGenClause == "" && !mutatesStoredBase {
+			continue
+		}
+		for _, id := range fk.Cols {
+			newIdx, ok := newIdxByID[id]
+			if !ok || newDef.Cols[newIdx] == nil {
+				continue
+			}
+			newCol := newDef.Cols[newIdx]
+			oldIdx, hasOld := oldIdxByID[id]
+			if newCol.GeneratedCol != nil && disallowedGenClause != "" {
+				if !hasOld || oldDef.Cols[oldIdx].GeneratedCol == nil {
+					return moerr.NewErrWrongFkOptionForGeneratedColumn(cctx.GetContext(), disallowedGenClause)
+				}
+			}
+			if mutatesStoredBase && newBase[newIdx] {
+				if !hasOld || !oldBase[oldIdx] {
+					return moerr.NewErrCannotAddForeign(cctx.GetContext())
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func checkForeignKeyColumns(ctx context.Context, fkData *FkData, parentTableDef *TableDef) error {
 	// colId in parent table-> position in parent table
 	columnIdPos := make(map[uint64]int)
@@ -9407,6 +9576,11 @@ func BindForwardForeignKey(ctx context.Context, constraintName string,
 	// could never write NULL there.
 	if err := checkFkSetNullColumnsRequireNullable(ctx, childTableDef.Cols, fkData.Def, fkData.Cols.Cols); err != nil {
 		return nil, err
+	}
+	if !trustedForeignKeyLayoutRebuild(ctx) {
+		if err := checkFkGeneratedColumns(ctx, childTableDef.Cols, fkData.Def, fkData.Cols.Cols, false); err != nil {
+			return nil, err
+		}
 	}
 	return &fkData, nil
 }
@@ -9604,6 +9778,43 @@ func buildDropCDC(stmt *tree.DropCDC, ctx CompilerContext) (*Plan, error) {
 	}, nil
 }
 
+// refuseUdfInBounds binds each bound of parts on its own with binder, which
+// refuses user-defined functions, and returns that refusal. Any other error
+// is left to the binding of the whole definition, which reports it.
+func refuseUdfInBounds(binder *PartitionBinder, parts []*tree.Partition) error {
+	var check func(exprs tree.Exprs) error
+	check = func(exprs tree.Exprs) error {
+		for _, expr := range exprs {
+			switch e := expr.(type) {
+			case *tree.MaxValue:
+			case *tree.Tuple:
+				if err := check(e.Exprs); err != nil {
+					return err
+				}
+			default:
+				if _, err := binder.BindExpr(e, 0, true); err != nil &&
+					moerr.IsMoErrCode(err, moerr.ErrPartitionFunctionIsNotAllowed) {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	for _, part := range parts {
+		var values tree.Exprs
+		switch v := part.Values.(type) {
+		case *tree.ValuesLessThan:
+			values = v.ValueList
+		case *tree.ValuesIn:
+			values = v.ValueList
+		}
+		if err := check(values); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func constructAddedPartitionDefs(
 	ctx CompilerContext,
 	tableDef *plan.TableDef,
@@ -9659,7 +9870,14 @@ func constructAddedPartitionDefs(
 		if err := partBuilder.addBinding(nodeID, tree.AliasClause{}, partBindCtx, tableDef.DbName); err != nil {
 			return nil, err
 		}
+		// The bounds this statement adds are new definitions: they call
+		// built-in functions only. The stored definition they join may call
+		// a user-defined function.
+		if err := refuseUdfInBounds(NewPartitionBinder(partBuilder, partBindCtx), newParts); err != nil {
+			return nil, err
+		}
 		partitionBinder := NewPartitionBinder(partBuilder, partBindCtx)
+		partitionBinder.stored = true
 		allDefs, err := partitionBinder.buildPartitionDefs(ctx.GetContext(), combined)
 		if err != nil {
 			return nil, err

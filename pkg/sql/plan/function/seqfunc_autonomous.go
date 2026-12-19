@@ -820,6 +820,13 @@ type seqEmission struct {
 	uncalled bool // the row was uncalled: emit last and mark it called
 }
 
+func newSeqExhaustionError(ctx context.Context, minus bool, tblname string) error {
+	if minus {
+		return moerr.NewInternalErrorf(ctx, "Reached minimum value of sequence %s", tblname)
+	}
+	return moerr.NewInternalErrorf(ctx, "Reached maximum value of sequence %s", tblname)
+}
+
 // emitFromRow computes the next emission from the stored sequence bounds.
 // No SQL runs here.
 func emitFromRow(ctx context.Context, r seqRowData, tblname string) (seqEmission, error) {
@@ -835,7 +842,7 @@ func emitFromRow(ctx context.Context, r seqRowData, tblname string) (seqEmission
 		lsn, minv, maxv := int64(r.last), int64(r.minv), int64(r.maxv)
 		if (minus && r.incr < minv-lsn) || (!minus && r.incr > maxv-lsn) {
 			if !r.cycle {
-				return seqEmission{}, moerr.NewInternalErrorf(ctx, "Reached maximum value of sequence %s", tblname)
+				return seqEmission{}, newSeqExhaustionError(ctx, minus, tblname)
 			}
 			return emitEdge(minv, maxv, minus), nil
 		}
@@ -846,7 +853,7 @@ func emitFromRow(ctx context.Context, r seqRowData, tblname string) (seqEmission
 		lsn, minv, maxv := uint16(r.last), uint16(r.minv), uint16(r.maxv)
 		if r.incr > math.MaxUint16 || -r.incr > math.MaxUint16 {
 			if !r.cycle {
-				return seqEmission{}, moerr.NewInternalErrorf(ctx, "Reached maximum value of sequence %s", tblname)
+				return seqEmission{}, newSeqExhaustionError(ctx, minus, tblname)
 			}
 			return emitEdge(minv, maxv, minus), nil
 		}
@@ -855,7 +862,7 @@ func emitFromRow(ctx context.Context, r seqRowData, tblname string) (seqEmission
 		lsn, minv, maxv := uint32(r.last), uint32(r.minv), uint32(r.maxv)
 		if r.incr > math.MaxUint32 || -r.incr > math.MaxUint32 {
 			if !r.cycle {
-				return seqEmission{}, moerr.NewInternalErrorf(ctx, "Reached maximum value of sequence %s", tblname)
+				return seqEmission{}, newSeqExhaustionError(ctx, minus, tblname)
 			}
 			return emitEdge(minv, maxv, minus), nil
 		}
@@ -888,7 +895,7 @@ func emitAdvance[T constraints.Integer](ctx context.Context, lsn, minv, maxv, in
 	// check descending sequence and reach edge
 	if minus && (adseq < minv || adseq > lsn) {
 		if !cycle {
-			return seqEmission{}, moerr.NewInternalErrorf(ctx, "Reached maximum value of sequence %s", tblname)
+			return seqEmission{}, newSeqExhaustionError(ctx, minus, tblname)
 		}
 		return seqEmission{bits: seqBits(maxv), wrapped: true}, nil
 	}
@@ -896,7 +903,7 @@ func emitAdvance[T constraints.Integer](ctx context.Context, lsn, minv, maxv, in
 	// checkout ascending sequence and reach edge
 	if !minus && (adseq > maxv || adseq < lsn) {
 		if !cycle {
-			return seqEmission{}, moerr.NewInternalErrorf(ctx, "Reached maximum value of sequence %s", tblname)
+			return seqEmission{}, newSeqExhaustionError(ctx, minus, tblname)
 		}
 		return seqEmission{bits: seqBits(minv), wrapped: true}, nil
 	}

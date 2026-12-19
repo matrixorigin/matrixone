@@ -1,6 +1,161 @@
 drop database if exists binary_string_function_semantics;
 create database binary_string_function_semantics;
 use binary_string_function_semantics;
+create table coalesce_left (id int primary key, txt varchar(20), bin varbinary(20));
+insert into coalesce_left values (1, '中a', _binary'xy'), (2, null, X'E4B8AD61'), (3, null, null);
+select id, hex(left(coalesce(txt, cast(bin as binary)), 1)) as h, if(hex(left(coalesce(txt, cast(bin as binary)), 1)) <=> hex(case when txt is not null then left(txt, 1) else left(cast(bin as binary), 1) end), 1, 0) as same_as_case, charset(left(coalesce(txt, cast(bin as binary)), 1)) as cs, collation(left(coalesce(txt, cast(bin as binary)), 1)) as coll, field(left(coalesce(txt, cast(bin as binary)), 1), '中', X'E4') as pos from coalesce_left order by id;
+➤ id[4,32,0]  ¦  h[12,8,0]  ¦  same_as_case[-5,64,0]  ¦  cs[12,65535,0]  ¦  coll[12,65535,0]  ¦  pos[-5,64,0]  𝄀
+1  ¦  E4B8AD  ¦  1  ¦  binary  ¦  binary  ¦  1  𝄀
+2  ¦  E4  ¦  1  ¦  binary  ¦  binary  ¦  2  𝄀
+3  ¦  null  ¦  1  ¦  binary  ¦  binary  ¦  0
+select id, hex(left(cast(coalesce(txt, cast(bin as binary)) as binary(4)), 1)) as h from coalesce_left order by id;
+➤ id[4,32,0]  ¦  h[12,2,0]  𝄀
+1  ¦  E4  𝄀
+2  ¦  E4  𝄀
+3  ¦  null
+select id, hex(left(x, 1)) as h from (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left limit 3) d order by id;
+➤ id[4,32,0]  ¦  h[12,2,0]  𝄀
+1  ¦  E4  𝄀
+2  ¦  E4  𝄀
+3  ¦  null
+select hex(left((select coalesce(txt, cast(bin as binary)) from coalesce_left where id = 1 limit 1), 1)) as text_h, hex(left((select coalesce(txt, cast(bin as binary)) from coalesce_left where id = 2 limit 1), 1)) as binary_h, hex(left((select coalesce(txt, cast(bin as binary)) from coalesce_left where id = 3 limit 1), 1)) as null_h;
+➤ text_h[12,8,0]  ¦  binary_h[12,8,0]  ¦  null_h[12,8,0]  𝄀
+E4B8AD  ¦  E4  ¦  null
+select id, hex(x) as whole, char_length(x) as chars, hex(left(x, 1)) as first_h from (select id, coalesce(txt, bin) as x from coalesce_left) d order by id;
+➤ id[4,32,0]  ¦  whole[12,160,0]  ¦  chars[-5,64,0]  ¦  first_h[12,160,0]  𝄀
+1  ¦  E4B8AD61  ¦  2  ¦  E4B8AD  𝄀
+2  ¦  E4B8AD61  ¦  4  ¦  E4  𝄀
+3  ¦  null  ¦  null  ¦  null
+select id, hex(x) as whole, char_length(x) as chars, hex(left(x, 1)) as first_h, row_number() over (order by id) as rn from (select id, coalesce(txt, bin) as x from coalesce_left) d order by id;
+➤ id[4,32,0]  ¦  whole[12,160,0]  ¦  chars[-5,64,0]  ¦  first_h[12,160,0]  ¦  rn[-5,64,0]  𝄀
+1  ¦  E4B8AD61  ¦  2  ¦  E4B8AD  ¦  1  𝄀
+2  ¦  E4B8AD61  ¦  4  ¦  E4  ¦  2  𝄀
+3  ¦  null  ¦  null  ¦  null  ¦  3
+select id, max(char_length(x)) over (partition by id) as chars, row_number() over (partition by char_length(x) order by id) as part_n, row_number() over (order by char_length(x) desc, id) as sort_n from (select id, coalesce(txt, bin) as x from coalesce_left) d order by id;
+➤ id[4,32,0]  ¦  chars[-5,64,0]  ¦  part_n[-5,64,0]  ¦  sort_n[-5,64,0]  𝄀
+1  ¦  2  ¦  1  ¦  2  𝄀
+2  ¦  4  ¦  1  ¦  1  𝄀
+3  ¦  null  ¦  1  ¦  3
+select id, char_length(x) as chars, min(id) over w as lo, max(id) over w as hi from (select id, coalesce(txt, bin) as x from coalesce_left) d window w as (partition by mod(id, 2) order by id rows unbounded preceding) order by id;
+➤ id[4,32,0]  ¦  chars[-5,64,0]  ¦  lo[4,32,0]  ¦  hi[4,32,0]  𝄀
+1  ¦  2  ¦  1  ¦  1  𝄀
+2  ¦  4  ¦  2  ¦  2  𝄀
+3  ¦  null  ¦  1  ¦  3
+select count(*) as sampled, count(case when (whole = '' and first = '') or (whole = 'E4B8AD61' and first = 'E4B8AD') then 1 end) as consistent from (select hex(x) as whole, hex(left(x, 1)) as first from (select repeat(coalesce(txt, cast(bin as binary)), if(rand() < 0.5, 0, 1)) x from coalesce_left cross join generate_series(1, 64) g where id = 1) d) pairs;
+➤ sampled[-5,64,0]  ¦  consistent[-5,64,0]  𝄀
+64  ¦  64
+select char_length(coalesce(nullif(left(coalesce(txt, bin), 1), '中'), 'xyz')) as fallback_len, hex(left(coalesce(case when char_length(coalesce(txt, cast(bin as binary))) = 2 then txt end, cast(bin as binary)), 1)) as picked from coalesce_left where id = 1;
+➤ fallback_len[-5,64,0]  ¦  picked[12,8,0]  𝄀
+3  ¦  E4B8AD
+select hex(left(coalesce(txt, cast(uuid() as binary)), 1)) as uuid_prefix from coalesce_left where id = 1;
+➤ uuid_prefix[12,8,0]  𝄀
+E4B8AD
+with limited as (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left limit 3) select id, char_length(x) as bytes_n from limited order by id;
+➤ id[4,32,0]  ¦  bytes_n[-5,64,0]  𝄀
+1  ¦  4  𝄀
+2  ¦  4  𝄀
+3  ¦  null
+select id, char_length(trim(both 'a' from coalesce(txt, bin))) as trimmed, char_length(lpad(coalesce(txt, bin), 3, 'z')) as lp, char_length(rpad(coalesce(txt, bin), 3, 'z')) as rp, ord(coalesce(txt, bin)) as code, char_length(quote(coalesce(txt, bin))) as quoted from coalesce_left order by id;
+➤ id[4,32,0]  ¦  trimmed[-5,64,0]  ¦  lp[-5,64,0]  ¦  rp[-5,64,0]  ¦  code[-5,64,0]  ¦  quoted[-5,64,0]  𝄀
+1  ¦  1  ¦  5  ¦  3  ¦  14989485  ¦  4  𝄀
+2  ¦  3  ¦  3  ¦  3  ¦  228  ¦  4  𝄀
+3  ¦  null  ¦  null  ¦  null  ¦  null  ¦  4
+select id, char_length(insert(coalesce(txt, bin), 2, 1, 'b')) as replaced, char_length(substring(coalesce(txt, bin), 2)) as tail_chars, character_length(rtrim(ltrim(coalesce(txt, bin)))) as trimmed from coalesce_left order by id;
+➤ id[4,32,0]  ¦  replaced[-5,64,0]  ¦  tail_chars[-5,64,0]  ¦  trimmed[-5,64,0]  𝄀
+1  ¦  2  ¦  1  ¦  2  𝄀
+2  ¦  4  ¦  3  ¦  4  𝄀
+3  ¦  null  ¦  null  ¦  null
+select id, char_length(coalesce(bin, if(false, X'ff', '中a'))) as chars from coalesce_left order by id;
+➤ id[4,32,0]  ¦  chars[-5,64,0]  𝄀
+1  ¦  2  𝄀
+2  ¦  4  𝄀
+3  ¦  4
+with src as (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left), fwd as (select id, lower(x) as y from src) select id, hex(left(y, 1)) as prefix_h, char_length(y) as chars from fwd order by id;
+➤ id[4,32,0]  ¦  prefix_h[12,8,0]  ¦  chars[-5,64,0]  𝄀
+1  ¦  E4B8AD  ¦  2  𝄀
+2  ¦  E4  ¦  4  𝄀
+3  ¦  null  ¦  null
+drop table if exists stored_mixed_value;
+create table stored_mixed_value as select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left;
+select id, char_length(x) as chars from stored_mixed_value order by id;
+➤ id[4,32,0]  ¦  chars[-5,64,0]  𝄀
+1  ¦  4  𝄀
+2  ¦  4  𝄀
+3  ¦  null
+drop table if exists stored_mixed_value;
+create table scalar_blob_slice_hex as select hex(left((select coalesce(txt, cast(bin as binary)) from coalesce_left where id = 1 limit 1), 1)) as h;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'scalar_blob_slice_hex' and column_name = 'h';
+➤ data_type[12,65535,0]  ¦  character_maximum_length[-5,64,0]  𝄀
+varchar  ¦  8
+select h from scalar_blob_slice_hex;
+➤ h[12,8,0]  𝄀
+E4B8AD
+drop table scalar_blob_slice_hex;
+create table projected_blob_slice_hex as select id, hex(left(x, 1)) as l, hex(right(reverse(x), 1)) as r, hex(substring(x, 1, 1)) as s, hex(substr(x, 1, 1)) as sub, hex(mid(x, 1, 1)) as m, hex(left(cast(x as binary(4)), 1)) as bytes_h from (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left) d;
+select column_name, data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'projected_blob_slice_hex' and column_name <> 'id' order by column_name;
+➤ column_name[12,256,0]  ¦  data_type[12,65535,0]  ¦  character_maximum_length[-5,64,0]  𝄀
+bytes_h  ¦  varchar  ¦  2  𝄀
+l  ¦  varchar  ¦  8  𝄀
+m  ¦  varchar  ¦  8  𝄀
+r  ¦  varchar  ¦  8  𝄀
+s  ¦  varchar  ¦  8  𝄀
+sub  ¦  varchar  ¦  8
+select id, l, r, s, sub, m, bytes_h from projected_blob_slice_hex order by id;
+➤ id[4,32,0]  ¦  l[12,8,0]  ¦  r[12,8,0]  ¦  s[12,8,0]  ¦  sub[12,8,0]  ¦  m[12,8,0]  ¦  bytes_h[12,2,0]  𝄀
+1  ¦  E4B8AD  ¦  E4B8AD  ¦  E4B8AD  ¦  E4B8AD  ¦  E4B8AD  ¦  E4  𝄀
+2  ¦  E4  ¦  E4  ¦  E4  ¦  E4  ¦  E4  ¦  E4  𝄀
+3  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null
+drop table projected_blob_slice_hex;
+create table projected_blob_hex_depth_7 as select id, hex(left(x, 1)) as h from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left) d) d) d) d) d) d) d) d;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'projected_blob_hex_depth_7' and column_name = 'h';
+➤ data_type[12,65535,0]  ¦  character_maximum_length[-5,64,0]  𝄀
+varchar  ¦  8
+select id, h from projected_blob_hex_depth_7 order by id;
+➤ id[4,32,0]  ¦  h[12,8,0]  𝄀
+1  ¦  E4B8AD  𝄀
+2  ¦  E4  𝄀
+3  ¦  null
+drop table projected_blob_hex_depth_7;
+create table projected_blob_hex_depth_8 as select id, hex(left(x, 1)) as h from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left) d) d) d) d) d) d) d) d) d;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'projected_blob_hex_depth_8' and column_name = 'h';
+➤ data_type[12,65535,0]  ¦  character_maximum_length[-5,64,0]  𝄀
+varchar  ¦  8
+select id, h from projected_blob_hex_depth_8 order by id;
+➤ id[4,32,0]  ¦  h[12,8,0]  𝄀
+1  ¦  E4B8AD  𝄀
+2  ¦  E4  𝄀
+3  ¦  null
+drop table projected_blob_hex_depth_8;
+select id, hex(left(x, 1)) as mixed_h, hex(left(b, 1)) as binary_h from (select id, x, coalesce(b, b) as b from (select id, x, coalesce(b, b) as b from (select id, coalesce(txt, cast(bin as binary)) as x, cast(bin as binary) as b from coalesce_left) d) d) d order by id;
+➤ id[4,32,0]  ¦  mixed_h[12,8,0]  ¦  binary_h[12,2,0]  𝄀
+1  ¦  E4B8AD  ¦  78  𝄀
+2  ¦  E4  ¦  E4  𝄀
+3  ¦  null  ¦  null
+select id, hex(right(upper(coalesce(txt, cast(bin as binary))), 1)) as r, hex(substring(ucase(coalesce(txt, cast(bin as binary))), 2, 1)) as s, hex(reverse(to_upper(coalesce(txt, cast(bin as binary))))) as rev from coalesce_left order by id;
+➤ id[4,32,0]  ¦  r[12,8,0]  ¦  s[12,8,0]  ¦  rev[-1,16383,0]  𝄀
+1  ¦  61  ¦  61  ¦  61E4B8AD  𝄀
+2  ¦  61  ¦  B8  ¦  61ADB8E4  𝄀
+3  ¦  null  ¦  null  ¦  null
+select id, hex(right(lower(coalesce(upper(txt), cast(bin as binary))), 1)) as r, hex(substring(lcase(coalesce(upper(txt), cast(bin as binary))), 2, 1)) as s, hex(reverse(to_lower(coalesce(upper(txt), cast(bin as binary))))) as rev from coalesce_left order by id;
+➤ id[4,32,0]  ¦  r[12,8,0]  ¦  s[12,8,0]  ¦  rev[-1,16383,0]  𝄀
+1  ¦  41  ¦  41  ¦  41E4B8AD  𝄀
+2  ¦  61  ¦  B8  ¦  61ADB8E4  𝄀
+3  ¦  null  ¦  null  ¦  null
+select id, hex(reverse(x)) as rev from (select id, upper(coalesce(txt, cast(bin as binary))) as x from coalesce_left) d order by id;
+➤ id[4,32,0]  ¦  rev[-1,16383,0]  𝄀
+1  ¦  61E4B8AD  𝄀
+2  ¦  61ADB8E4  𝄀
+3  ¦  null
+select id, hex(left(x, 1)) as h, hex(right(x, 1)) as r from (select id, lower(coalesce(upper(txt), cast(bin as binary))) as x from coalesce_left limit 3) d order by id;
+➤ id[4,32,0]  ¦  h[12,2,0]  ¦  r[12,2,0]  𝄀
+1  ¦  E4  ¦  41  𝄀
+2  ¦  E4  ¦  61  𝄀
+3  ¦  null  ¦  null
+select id, hex(left(coalesce(txt, cast(bin as binary)), if(hex(upper(coalesce(txt, cast(bin as binary)))) = 'E4B8AD61', 2, 0))) as h from coalesce_left order by id;
+➤ id[4,32,0]  ¦  h[-1,16383,0]  𝄀
+1  ¦  E4B8AD61  𝄀
+2  ¦  E4B8  𝄀
+3  ¦  null
 select length('你a'), char_length('你a'), length(X'e4bda061'), char_length(X'e4bda061'),
 ord('你a'), ord(X'e4bda061');
 ➤ length(你a)[-5,64,0]  ¦  char_length(你a)[-5,64,0]  ¦  length(0xe4bda061)[-5,64,0]  ¦  char_length(0xe4bda061)[-5,64,0]  ¦  ord(你a)[-5,64,0]  ¦  ord(0xe4bda061)[-5,64,0]  𝄀
@@ -125,6 +280,81 @@ from (select id, coalesce(txt, bin) x from domains limit 3) d order by id;
 1  ¦  E4  ¦  61A0BDE4  𝄀
 2  ¦  E4  ¦  61A0BDE4  𝄀
 3  ¦  E4  ¦  61A0BDE4
+select id, hex(left(coalesce(x, invalid_bytes), 1)) as h from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains limit 3) d order by id;
+➤ id[4,32,0]  ¦  h[12,2,0]  𝄀
+1  ¦  E4  𝄀
+2  ¦  E4  𝄀
+3  ¦  E4
+select id, hex(left(coalesce(lower(x), invalid_bytes), 1)) as h from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains limit 3) d order by id;
+➤ id[4,32,0]  ¦  h[12,2,0]  𝄀
+1  ¦  E4  𝄀
+2  ¦  E4  𝄀
+3  ¦  E4
+select id, hex(left(coalesce(z, invalid_bytes), 1)) as h from (select id, invalid_bytes, lower(x) as z from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains limit 3) d) e order by id;
+➤ id[4,32,0]  ¦  h[12,2,0]  𝄀
+1  ¦  E4  𝄀
+2  ¦  E4  𝄀
+3  ¦  E4
+select id, hex(left(coalesce(z, invalid_bytes), 1)) as h from (select id, invalid_bytes, lower(x) as z from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d) e order by id;
+➤ id[4,32,0]  ¦  h[12,8,0]  𝄀
+1  ¦  E4BDA0  𝄀
+2  ¦  E4  𝄀
+3  ¦  E4BDA0
+select id, hex(substring(coalesce(if(id = 2, '你a', null), z, invalid_bytes), 1, 1)) as h from (select id, invalid_bytes, nullif(ucase(x), X'00') as z from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains limit 3) d) e order by id;
+➤ id[4,32,0]  ¦  h[12,8,0]  𝄀
+1  ¦  E4  𝄀
+2  ¦  E4BDA0  𝄀
+3  ¦  E4
+select id, hex(left(coalesce(z, invalid_bytes), 1)) as h from (select id, invalid_bytes, x as z from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d order by id limit 3) e order by id;
+➤ id[4,32,0]  ¦  h[12,2,0]  𝄀
+1  ¦  E4  𝄀
+2  ¦  E4  𝄀
+3  ¦  E4
+select id, hex(right(coalesce(if(id = 2, '你a', null), x, invalid_bytes), 2)) as r, hex(substring(coalesce(x, invalid_bytes), 1, 1)) as s, hex(reverse(coalesce(x, invalid_bytes))) as rev from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains limit 3) d order by id;
+➤ id[4,32,0]  ¦  r[12,16,0]  ¦  s[12,2,0]  ¦  rev[-1,16383,0]  𝄀
+1  ¦  A061  ¦  E4  ¦  61A0BDE4  𝄀
+2  ¦  E4BDA061  ¦  E4  ¦  61A0BDE4  𝄀
+3  ¦  A061  ¦  E4  ¦  61A0BDE4
+select id, hex(left(coalesce(x, invalid_bytes), 1)) as h from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d order by id;
+➤ id[4,32,0]  ¦  h[12,8,0]  𝄀
+1  ¦  E4BDA0  𝄀
+2  ¦  E4  𝄀
+3  ¦  E4BDA0
+select id, hex(left(coalesce(cast(x as binary(4)), invalid_bytes), 1)) as h from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d order by id;
+➤ id[4,32,0]  ¦  h[12,2,0]  𝄀
+1  ¦  E4  𝄀
+2  ¦  E4  𝄀
+3  ¦  E4
+create table reselected_blob_hex as select id, hex(left(coalesce(x, invalid_bytes), 1)) as h from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'reselected_blob_hex' and column_name = 'h';
+➤ data_type[12,65535,0]  ¦  character_maximum_length[-5,64,0]  𝄀
+varchar  ¦  8
+select id, h from reselected_blob_hex order by id;
+➤ id[4,32,0]  ¦  h[12,8,0]  𝄀
+1  ¦  E4BDA0  𝄀
+2  ¦  E4  𝄀
+3  ¦  E4BDA0
+drop table reselected_blob_hex;
+create table forwarded_blob_hex as select id, hex(left(coalesce(z, invalid_bytes), 1)) as h from (select id, invalid_bytes, lower(x) as z from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d) e;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'forwarded_blob_hex' and column_name = 'h';
+➤ data_type[12,65535,0]  ¦  character_maximum_length[-5,64,0]  𝄀
+varchar  ¦  8
+select id, h from forwarded_blob_hex order by id;
+➤ id[4,32,0]  ¦  h[12,8,0]  𝄀
+1  ¦  E4BDA0  𝄀
+2  ¦  E4  𝄀
+3  ¦  E4BDA0
+drop table forwarded_blob_hex;
+create table materialized_blob_hex as select id, hex(left(coalesce(x, invalid_bytes), 1)) as h from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains limit 3) d;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'materialized_blob_hex' and column_name = 'h';
+➤ data_type[12,65535,0]  ¦  character_maximum_length[-5,64,0]  𝄀
+varchar  ¦  2
+select id, h from materialized_blob_hex order by id;
+➤ id[4,32,0]  ¦  h[12,2,0]  𝄀
+1  ¦  E4  𝄀
+2  ¦  E4  𝄀
+3  ¦  E4
+drop table materialized_blob_hex;
 select id, char_length(coalesce(if(id = 2, bin, txt), '')),
 hex(left(coalesce(if(id = 2, bin, txt), ''), 1)),
 hex(reverse(coalesce(if(id = 2, bin, txt), ''))),
@@ -380,9 +610,32 @@ hex(left((select coalesce(txt, bin) from singleton_domains group by coalesce(txt
 4  ¦  E4
 select char_length((select coalesce(txt, bin) from singleton_domains where id = 1 group by coalesce(txt, bin))),
 hex(left((select coalesce(txt, bin) from singleton_domains where id = 1 group by coalesce(txt, bin)), 1));
-➤ char_length((select coalesce(txt, bin) from singleton_domains where id = 1 group by coalesce(txt, bin)))[-5,64,0]  ¦  hex(left((select coalesce(txt, bin) from singleton_domains where id = 1 group by coalesce(txt, bin)), 1))[-1,16383,0]  𝄀
+➤ char_length((select coalesce(txt, bin) from singleton_domains where id = 1 group by coalesce(txt, bin)))[-5,64,0]  ¦  hex(left((select coalesce(txt, bin) from singleton_domains where id = 1 group by coalesce(txt, bin)), 1))[12,128,0]  𝄀
 2  ¦  E4BDA0
+insert into singleton_domains values (2, null, X'E4BDA061');
+select char_length((select coalesce(txt, bin) from singleton_domains where id = 2 group by coalesce(txt, bin))) as byte_len,
+hex(left((select coalesce(txt, bin) from singleton_domains where id = 2 group by coalesce(txt, bin)), 1)) as byte_h,
+char_length((select coalesce(txt, bin) from singleton_domains where id = 3 group by coalesce(txt, bin))) as empty_len;
+➤ byte_len[-5,64,0]  ¦  byte_h[12,128,0]  ¦  empty_len[-5,64,0]  𝄀
+4  ¦  E4  ¦  null
 drop table singleton_domains;
+drop table if exists temporal_domains;
+create table temporal_domains (k datetime(6) primary key, txt varchar(16), bin varbinary(16));
+insert into temporal_domains values ('2024-01-01 00:00:00.100000', '你a', null), ('2024-01-01 00:00:00.200000', '你a', null),
+('2024-01-01 00:00:01.100000', null, null), ('2024-01-01 00:00:01.200000', null, null);
+select count(*) as matched from temporal_domains where k = cast('2024-01-01 00:00:00' as timestamp(0));
+➤ matched[-5,64,0]  𝄀
+2
+select char_length((select coalesce(txt, bin) from temporal_domains where k = cast('2024-01-01 00:00:00' as timestamp(0)) group by coalesce(txt, bin))) as grouped_len;
+➤ grouped_len[-5,64,0]  𝄀
+4
+select count(*) as matched from temporal_domains where cast('2024-01-01 00:00:01' as timestamp(0)) = k;
+➤ matched[-5,64,0]  𝄀
+2
+select char_length((select coalesce(txt, bin) from temporal_domains where cast('2024-01-01 00:00:01' as timestamp(0)) = k group by coalesce(txt, bin))) as null_len;
+➤ null_len[-5,64,0]  𝄀
+null
+drop table temporal_domains;
 create table declared_conditional_slice as
 select id, left(if(d.x is not null, d.x, _binary 'x'), 1) sliced
 from (select id, if(id = 2, bin, txt) x from domains) d;

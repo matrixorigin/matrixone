@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -225,6 +226,36 @@ func TestShowKeysUsesMySQLIndexOrder(t *testing.T) {
 			require.Equal(t, int64(2), class.Args[4].GetLit().GetI64Val())
 			require.Equal(t, "MIN(idx.id)", orderExpr(1).GetCol().GetName())
 			require.Equal(t, "idx.ordinal_position", orderExpr(2).GetCol().GetName())
+		})
+	}
+}
+
+func TestShowEventsResultColumns(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	ddl, err := buildSingleStmt(mock, t, sysview.InformationSchemaEventsDDL)
+	require.NoError(t, err)
+	mock.ctxt.tables["events"] = ddl.GetDdl().GetCreateTable().GetTableDef()
+	mock.ctxt.objects["events"] = &ObjectRef{SchemaName: "information_schema", ObjName: "events"}
+	ctx := mock.CurrentContext()
+	want := []string{
+		"Db", "Name", "Definer", "Time zone", "Type", "Execute at", "Interval value",
+		"Interval field", "Starts", "Ends", "Status", "Originator",
+		"character_set_client", "collation_connection", "Database Collation",
+	}
+	for _, sql := range []string{"show events", "show events from tpch", "show events in tpch"} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+
+			p, err := BuildPlan(ctx, stmt, false, nil)
+			require.NoError(t, err)
+			cols := GetResultColumnsFromPlan(p)
+			names := make([]string, len(cols))
+			for i, col := range cols {
+				names[i] = col.Name
+			}
+			require.Equal(t, want, names)
 		})
 	}
 }
@@ -906,4 +937,19 @@ func TestShowMetadataFiltersPhysicalIndexesBeforeProjection(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIndexCollationAdmittedAtBootstrap(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	source, err := buildTestCreateTableStmt(mock,
+		"CREATE TABLE index_meta (algo_params VARCHAR(2048), ordinal_position INT UNSIGNED NOT NULL)")
+	require.NoError(t, err)
+	mock.ctxt.tables[source.Name] = source
+	mock.ctxt.objects[source.Name] = &ObjectRef{SchemaName: mock.ctxt.DefaultDatabase(), ObjName: source.Name}
+	p, err := buildSingleStmt(mock, t, "SELECT "+sysview.IndexCollationExpr+" FROM index_meta AS idx")
+	require.NoError(t, err)
+	require.NotNil(t, p.GetQuery())
+	floor, err := RequiredPersistedExpressionProtocolVersion(p.GetQuery())
+	require.NoError(t, err)
+	require.Zero(t, floor, "STATISTICS is created before the cluster authoring floor is set")
 }

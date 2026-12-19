@@ -1311,7 +1311,7 @@ func TestSequenceReconcileNoCycleGuardFailureAtomic(t *testing.T) {
 		tracker := newWatermarkTracker("db1", wm2)
 
 		err := reconcileMergeSequenceWatermarks(context.Background(), f.ses, f.bh, tracker)
-		require.ErrorContains(t, err, "Reached maximum value of sequence")
+		require.ErrorContains(t, err, "Reached minimum value of sequence")
 		row, ok := f.store.get("db1", "s2")
 		require.True(t, ok)
 		require.Equal(t, uint64(100), row.last)

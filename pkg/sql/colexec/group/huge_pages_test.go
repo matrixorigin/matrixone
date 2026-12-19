@@ -80,9 +80,16 @@ func TestGroupHugePagesReleasedOnEveryExit(t *testing.T) {
 			base := liveMappings()
 
 			child := colexec.NewMockOperator().WithBatchs(distinctKeyBatches(t, proc, 300_000))
-			if exit == "canceled" {
-				child = child.WithEndOfDataCallback(cancel)
-			}
+			child.WithEndOfDataCallback(func() {
+				if exit == "off" {
+					require.Equal(t, base, liveMappings())
+				} else {
+					require.Greater(t, liveMappings(), base, "the built table holds mapped blocks")
+				}
+				if exit == "canceled" {
+					cancel()
+				}
+			})
 			g := newGroupOp(proc, []*plan.Expr{colExpr(1, types.T_int64)},
 				[]aggexec.AggFuncExecExpression{countStarAgg()})
 			g.AppendChild(child)
@@ -96,11 +103,7 @@ func TestGroupHugePagesReleasedOnEveryExit(t *testing.T) {
 				child.Free(proc, true, err)
 			} else {
 				require.NoError(t, err)
-				if exit == "off" {
-					require.Equal(t, base, liveMappings())
-				} else {
-					require.Greater(t, liveMappings(), base, "the built table holds mapped blocks")
-				}
+				require.Equal(t, base, liveMappings(), "hash table released before first final result")
 				groups := 0
 				for result.Batch != nil && result.Status != vm.ExecStop {
 					groups += result.Batch.RowCount()

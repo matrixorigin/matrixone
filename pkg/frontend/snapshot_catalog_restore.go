@@ -632,7 +632,7 @@ func validateRestoredSQLFunctionRevision(functionID, revision uint64, row []stri
 	expectedSchema, _ := udf.InProcessDefinitionSchemaVersion(language)
 	if definitionSchema != expectedSchema ||
 		row[10] != "" || row[11] != "" || row[12] != "" || row[13] != "" || row[14] != "" ||
-		row[15] != udf.NullCallHandler || !strings.EqualFold(row[16], "VOLATILE") ||
+		row[15] != function.InProcessNullPolicy(language, row[7]) || !strings.EqualFold(row[16], "VOLATILE") ||
 		!strings.EqualFold(row[19], "DEFINER") {
 		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored %s function %d revision %d has an unsupported execution contract", language, functionID, revision)
 	}

@@ -1232,6 +1232,7 @@ func (c *PushClient) replayCatalogCache(ctx context.Context, e *Engine) (err err
 
 	ccache.UpdateDuration(typeTs, types.MaxTs())
 	c.dcaConfirmAndApply()
+	ccache.CompleteReplay()
 	return nil
 
 }
@@ -1397,7 +1398,11 @@ func (c *PushClient) UnsubscribeTable(ctx context.Context, accId, dbID, tbID uin
 		}
 		dbID = ent.dbID
 		ent.state = Unsubscribing
-		return true, c.subscriber.sendUnSubscribe(ctx, api.TableID{DbId: dbID, TbId: tbID})
+		err := c.subscriber.sendUnSubscribe(ctx, api.TableID{DbId: dbID, TbId: tbID})
+		if err != nil && ent.state == Unsubscribing {
+			ent.state = Subscribed
+		}
+		return true, err
 	}()
 	if !attempted {
 		logutil.Infof("%s table %d-%d is not subscribed yet", logTag, dbID, tbID)
