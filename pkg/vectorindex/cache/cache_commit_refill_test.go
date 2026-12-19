@@ -16,6 +16,7 @@ package cache
 
 import (
 	"context"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -199,4 +200,47 @@ func TestPrivateSnapshotReleasesReservationOnError(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.False(t, isResident(c, "private"))
 	loadInto(t, c, sp, "after", 80, 0)
+}
+
+func (*refillSearch) UsesCommitFloor() {}
+
+func TestCommitFloorCollision(t *testing.T) {
+	// Find a real collision without depending on the process hash seed.
+	keys := make(map[uint16]string)
+	var a, b string
+	for i := 0; i <= 1<<16; i++ {
+		b = strconv.Itoa(i)
+		id := commitBucket(b)
+		if a = keys[id]; a != "" {
+			break
+		}
+		keys[id] = b
+	}
+	require.NotEmpty(t, a)
+	c := NewVectorIndexCache()
+	t.Cleanup(c.Destroy)
+	c.InvalidateCommitted(a, timestamp.Timestamp{PhysicalTime: 20})
+	c.InvalidateCommitted(b, timestamp.Timestamp{PhysicalTime: 30})
+	c.ForgetDroppedIndex(b, timestamp.Timestamp{PhysicalTime: 31})
+	require.Len(t, c.committedAt, 1)
+	// A non-participating algorithm in the same slot needs no transaction.
+	sp := sqlexec.NewSqlProcessWithContext(sqlexec.NewSqlContext(t.Context(), "", noSnapshotTxn{}, 0, nil))
+	_, _, err := c.Search(sp, b, &MockSearch{}, nil, vectorindex.RuntimeConfig{Limit: 1})
+	require.NoError(t, err)
+
+	var loads atomic.Int64
+	search := func(ts int64) int64 {
+		proc := sqlexec.NewSqlProcessWithContext(sqlexec.NewSqlContext(t.Context(), "", refillSnapshotTxn{snapshot: timestamp.Timestamp{PhysicalTime: ts}}, 0, nil))
+		keys, _, err := c.Search(proc, a, &refillSearch{commit: timestamp.Timestamp{PhysicalTime: 20}, loads: &loads}, nil, vectorindex.RuntimeConfig{Limit: 1})
+		require.NoError(t, err)
+		return keys.([]int64)[0]
+	}
+	require.EqualValues(t, 1, search(19))
+	require.Zero(t, c.CountKey(a))
+	// A delayed callback for the displaced key must not lower its fence.
+	c.InvalidateCommitted(a, timestamp.Timestamp{PhysicalTime: 10})
+	require.EqualValues(t, 2, search(20))
+	require.EqualValues(t, 1, search(19))
+	require.EqualValues(t, 2, search(20))
+	require.EqualValues(t, 3, loads.Load())
 }

@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"os"
 	"os/signal"
 	"runtime"
@@ -717,7 +718,7 @@ func (s *VectorIndexSearch) SearchInto(sqlproc *sqlexec.SqlProcess, query any, r
 type VectorIndexCache struct {
 	IndexMap       sync.Map
 	committedMu    sync.Mutex
-	committedAt    map[string]*timestamp.Timestamp // latest local generation commit, by live key
+	committedAt    map[uint16]commitSlot
 	TickerInterval time.Duration
 	ticker         *time.Ticker
 	done           chan bool
@@ -1314,7 +1315,7 @@ func (c *VectorIndexCache) use(sqlproc *sqlexec.SqlProcess, key string, newalgo 
 			floor = algo.commitFloor
 		} else {
 			c.committedMu.Lock()
-			floor = c.committedAt[key]
+			floor = c.commitFloor(key, newalgo)
 			c.committedMu.Unlock()
 		}
 		if floor != nil {
@@ -1608,6 +1609,34 @@ func (c *VectorIndexCache) RemoveWithReason(key, reason string) {
 	c.evictEntry(key, nil, reason)
 }
 
+// Each slot retains one exact key and a conservative high-water mark for
+// displaced keys. Even if DROP runs on another CN, metadata is bounded by
+// 2^16 slots. Expiring a floor by time alone would let a long transaction
+// refill the live cache with an old model.
+type commitSlot struct {
+	key                string
+	current, displaced *timestamp.Timestamp
+}
+
+var commitSeed = maphash.MakeSeed()
+
+func commitBucket(key string) uint16 { return uint16(maphash.String(commitSeed, key)) }
+
+// Only algorithms that publish commit floors need the collision fallback.
+// A collision can force a private load, never an unsafe shared load.
+func (c *VectorIndexCache) commitFloor(key string, algo VectorIndexSearchIf) *timestamp.Timestamp {
+	slot := c.committedAt[commitBucket(key)]
+	if slot.key == key {
+		return slot.current
+	}
+	if slot.displaced != nil && !IsSnapshotKey(key) {
+		if _, ok := algo.(interface{ UsesCommitFloor() }); ok {
+			return slot.displaced
+		}
+	}
+	return nil
+}
+
 // InvalidateCommitted records the newest locally committed generation before
 // evicting the old one. A load under an earlier transaction snapshot may still
 // serve that snapshot, but cannot install its old model as the live cache entry.
@@ -1615,11 +1644,21 @@ func (c *VectorIndexCache) InvalidateCommitted(key string, commitTS timestamp.Ti
 	if !commitTS.IsEmpty() {
 		c.committedMu.Lock()
 		if c.committedAt == nil {
-			c.committedAt = make(map[string]*timestamp.Timestamp)
+			c.committedAt = make(map[uint16]commitSlot)
 		}
-		if prior, ok := c.committedAt[key]; !ok || prior.Less(commitTS) {
-			c.committedAt[key] = &commitTS
+		id := commitBucket(key)
+		slot := c.committedAt[id]
+		if slot.key != key {
+			if slot.current != nil && (slot.displaced == nil || slot.displaced.Less(*slot.current)) {
+				slot.displaced = slot.current
+			}
+			// This key may have been displaced before, and callbacks can arrive out of order.
+			slot.key, slot.current = key, slot.displaced
 		}
+		if slot.current == nil || slot.current.Less(commitTS) {
+			slot.current = &commitTS
+		}
+		c.committedAt[id] = slot
 		c.committedMu.Unlock()
 	}
 	c.RemoveWithReason(key, ReasonGenerationChanged)
@@ -1630,8 +1669,14 @@ func (c *VectorIndexCache) InvalidateCommitted(key string, commitTS timestamp.Ti
 func (c *VectorIndexCache) ForgetDroppedIndex(key string, dropTS timestamp.Timestamp) {
 	c.committedMu.Lock()
 	defer c.committedMu.Unlock()
-	if floor, ok := c.committedAt[key]; ok && !dropTS.Less(*floor) {
-		delete(c.committedAt, key)
+	id := commitBucket(key)
+	slot := c.committedAt[id]
+	if slot.key == key && slot.current != nil && !dropTS.Less(*slot.current) {
+		if slot.displaced == nil {
+			delete(c.committedAt, id)
+		} else {
+			c.committedAt[id] = commitSlot{displaced: slot.displaced}
+		}
 	}
 }
 
