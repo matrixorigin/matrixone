@@ -86,10 +86,11 @@ func isStandaloneSleepDuration(expr tree.Expr) bool {
 	case *tree.ParenExpr:
 		return isStandaloneSleepDuration(e.Expr)
 	case *tree.UnaryExpr:
-		return (e.Op == tree.UNARY_PLUS || e.Op == tree.UNARY_MINUS) && isStandaloneSleepDuration(e.Expr)
+		return (e.Op == tree.UNARY_PLUS || e.Op == tree.UNARY_MINUS || e.Op == tree.UNARY_TILDE) && isStandaloneSleepDuration(e.Expr)
 	case *tree.BinaryExpr:
 		switch e.Op {
-		case tree.PLUS, tree.MINUS, tree.MULTI, tree.DIV, tree.INTEGER_DIV, tree.MOD:
+		case tree.PLUS, tree.MINUS, tree.MULTI, tree.DIV, tree.INTEGER_DIV, tree.MOD,
+			tree.BIT_OR, tree.BIT_AND, tree.BIT_XOR, tree.LEFT_SHIFT, tree.RIGHT_SHIFT:
 			return isStandaloneSleepDuration(e.Left) && isStandaloneSleepDuration(e.Right)
 		}
 	case *tree.CastExpr:

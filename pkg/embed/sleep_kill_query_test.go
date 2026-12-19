@@ -79,6 +79,7 @@ func TestSleepKillQuerySQL(t *testing.T) {
 		}{
 			{name: "bare text", query: "select sleep(5)"},
 			{name: "arithmetic text", query: "select sleep(2 + 3)"},
+			{name: "bitwise text", query: "select sleep(4 | 1)"},
 			{name: "session variable text", query: "select sleep(@seconds)"},
 			{name: "cast session variable text", query: "select sleep(cast(@seconds as unsigned))"},
 			{name: "prepared constant", query: "select sleep(2 + 3)", binary: true},
