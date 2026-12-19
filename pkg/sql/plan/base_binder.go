@@ -2399,20 +2399,6 @@ func numericScalarVisibleCtes(owner *tree.Select, inherited map[string]*tree.CTE
 	return visible
 }
 
-func numericScalarCteSource(cte *tree.CTE, existingCols tree.IdentifierList) (*tree.Select, tree.IdentifierList) {
-	if len(existingCols) == 0 {
-		existingCols = cte.Name.Cols
-	}
-	switch source := cte.Stmt.(type) {
-	case *tree.Select:
-		return source, existingCols
-	case *tree.ParenSelect:
-		return source.Select, existingCols
-	default:
-		return nil, existingCols
-	}
-}
-
 func (b *baseBinder) numericScalarSources(
 	owner *tree.Select,
 	clause *tree.SelectClause,
@@ -2430,55 +2416,54 @@ func (b *baseBinder) numericScalarSources(
 	sources := make([]numericScalarSource, len(infos))
 	ctes = numericScalarVisibleCtes(owner, ctes)
 	for i := range infos {
-		if infos[i].deferMetadata {
+		info := infos[i]
+		if info.deferMetadata {
 			continue
 		}
-		sources[i].alias = strings.ToLower(infos[i].alias)
-		sources[i].name = strings.ToLower(infos[i].sourceName)
-		sourceCtx := b.ctx
-		if infos[i].source == nil && infos[i].sourceSchema == "" {
-			infos[i].source, infos[i].aliasCols, sourceCtx = numericProjectionCteSource(
-				b.ctx, infos[i].sourceName, infos[i].aliasCols,
-			)
-			if infos[i].source == nil && b.ctx == nil {
-				if cte := ctes[strings.ToLower(infos[i].sourceName)]; cte != nil {
-					infos[i].source, infos[i].aliasCols = numericScalarCteSource(cte, infos[i].aliasCols)
-				}
+		source := &sources[i]
+		source.alias = strings.ToLower(info.alias)
+		source.name = strings.ToLower(info.sourceName)
+		probe := *b
+		var cte *tree.CTE
+		if info.source == nil && info.sourceSchema == "" {
+			if b.ctx == nil {
+				cte = ctes[source.name]
+			} else if ref := b.ctx.findCTE(info.sourceName); ref != nil {
+				cte = ref.ast
+				probe.ctx = numericCteBindingContext(b.ctx, ref)
 			}
 		}
-		if infos[i].source != nil {
-			probe := *b
-			probe.ctx = sourceCtx
-			cols, scans, ok, err := probe.numericScalarSelectOutputs(infos[i].source, depth, visiting, ctes)
-			if err != nil {
-				return nil, false
+		var cols []string
+		var scans []numericAstTypeScan
+		var known bool
+		var err error
+		switch {
+		case cte != nil:
+			cols, scans, known, err = probe.numericScalarStatementOutputs(nil, cte.Stmt, depth, visiting, ctes)
+			if known {
+				cols = applyCTEColumnList(cols, cte.Name.Cols, true)
 			}
-			if !ok {
+		case info.source != nil:
+			cols, scans, known, err = probe.numericScalarSelectOutputs(info.source, depth, visiting, ctes)
+		case info.sourceName != "" && b.builder != nil:
+			visible := numericPhysicalTableVisibleCols(b.builder, info, b.ctx)
+			if visible == nil {
 				continue
 			}
-			sources[i].cols = cols
-			sources[i].types = scans
-			sources[i].known = true
-		} else if infos[i].sourceName != "" && b.builder != nil {
-			cols := numericPhysicalTableVisibleCols(b.builder, infos[i], b.ctx)
-			if cols == nil {
-				continue
+			known = true
+			cols = make([]string, 0, len(visible))
+			for _, col := range visible {
+				cols = append(cols, strings.ToLower(col.Name))
+				scans = append(scans, numericAstTypedOperand(col.Typ))
 			}
-			for _, col := range cols {
-				sources[i].cols = append(sources[i].cols, strings.ToLower(col.Name))
-				sources[i].types = append(sources[i].types, numericAstTypedOperand(col.Typ))
-			}
-			sources[i].known = true
 		}
-		if !sources[i].known || len(infos[i].aliasCols) == 0 {
-			continue
+		if err != nil {
+			return nil, false
 		}
-		if len(infos[i].aliasCols) != len(sources[i].cols) {
-			sources[i].known = false
-			continue
-		}
-		for pos := range infos[i].aliasCols {
-			sources[i].cols[pos] = strings.ToLower(string(infos[i].aliasCols[pos]))
+		if known {
+			source.cols = applyDerivedAliasColumns(cols, info.aliasCols, true)
+			source.types = scans
+			source.known = source.cols != nil
 		}
 	}
 	return sources, true
@@ -2490,7 +2475,7 @@ func (b *baseBinder) numericScalarSelectOutputs(
 	visiting map[*tree.Select]bool,
 	ctes map[string]*tree.CTE,
 ) ([]string, []numericAstTypeScan, bool, error) {
-	if visiting[owner] {
+	if owner == nil || visiting[owner] {
 		return nil, nil, false, nil
 	}
 	visiting[owner] = true
@@ -2505,7 +2490,7 @@ func (b *baseBinder) numericScalarStatementOutputs(
 	visiting map[*tree.Select]bool,
 	ctes map[string]*tree.CTE,
 ) ([]string, []numericAstTypeScan, bool, error) {
-	if owner.With != nil && b.ctx != nil {
+	if owner != nil && owner.With != nil && b.ctx != nil {
 		probe := *b
 		probe.ctx = numericCteBindingContext(b.ctx, nil)
 		if !registerNumericCteDefinitions(owner, probe.ctx) {
@@ -2568,29 +2553,12 @@ func (b *baseBinder) numericScalarStatementOutputs(
 			scans = append(scans, scan)
 		}
 		return cols, scans, true, nil
+	case *tree.ValuesStatement:
+		return b.numericScalarValuesOutputs(selectStmt.Rows, depth)
 	case *tree.ValuesClause:
-		if len(selectStmt.Rows) == 0 {
-			return nil, nil, false, nil
-		}
-		width := len(selectStmt.Rows[0])
-		cols := make([]string, width)
-		scans := make([]numericAstTypeScan, width)
-		for i := range cols {
-			cols[i] = fmt.Sprintf("column_%d", i)
-		}
-		for _, row := range selectStmt.Rows {
-			if len(row) != width {
-				return nil, nil, false, nil
-			}
-			for i, cell := range row {
-				scan, err := b.numericAstTypesInternal(cell, depth, nil)
-				if err != nil {
-					return nil, nil, false, err
-				}
-				scans[i] = scans[i].merge(scan)
-			}
-		}
-		return cols, scans, true, nil
+		return b.numericScalarValuesOutputs(selectStmt.Rows, depth)
+	case *tree.Select:
+		return b.numericScalarSelectOutputs(selectStmt, depth, visiting, ctes)
 	case *tree.UnionClause:
 		leftCols, left, leftOK, err := b.numericScalarStatementOutputs(owner, selectStmt.Left, depth, visiting, ctes)
 		if err != nil || !leftOK {
@@ -2605,10 +2573,28 @@ func (b *baseBinder) numericScalarStatementOutputs(
 		}
 		return leftCols, left, true, nil
 	case *tree.ParenSelect:
-		return b.numericScalarStatementOutputs(selectStmt.Select, selectStmt.Select.Select, depth, visiting, ctes)
+		return b.numericScalarSelectOutputs(selectStmt.Select, depth, visiting, ctes)
 	default:
 		return nil, nil, false, nil
 	}
+}
+
+func (b *baseBinder) numericScalarValuesOutputs(rows []tree.Exprs, depth int32) ([]string, []numericAstTypeScan, bool, error) {
+	cols := valuesOutputNames(rows)
+	if cols == nil {
+		return nil, nil, false, nil
+	}
+	scans := make([]numericAstTypeScan, len(cols))
+	for _, row := range rows {
+		for i, cell := range row {
+			scan, err := b.numericAstTypesInternal(cell, depth, nil)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			scans[i] = scans[i].merge(scan)
+		}
+	}
+	return cols, scans, true, nil
 }
 
 func numericScalarProjectionSources(sources []numericScalarSource) []numericProjectionSourceInfo {
@@ -2648,8 +2634,13 @@ func numericScalarQualifiedStarOutputs(
 	if source < 0 || source >= len(sources) || len(sources[source].cols) != len(sources[source].types) {
 		return nil, nil, false
 	}
-	return append([]string(nil), sources[source].cols...),
-		append([]numericAstTypeScan(nil), sources[source].types...), true
+	cols := make([]string, 0, len(sources[source].cols))
+	scans := make([]numericAstTypeScan, 0, len(sources[source].types))
+	for pos, name := range visibleStarColumns(sources[source].cols) {
+		cols = append(cols, name)
+		scans = append(scans, sources[source].types[pos])
+	}
+	return cols, scans, true
 }
 
 func numericScalarScansFromStarOutputs(
