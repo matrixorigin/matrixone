@@ -424,9 +424,12 @@ func buildDefaultExprForColumn(col *tree.ColumnTableDef, typ plan.Type, proc *pr
 	semanticExpr := unwrapParenExpr(expr)
 
 	colNameOrigin := col.Name.ColNameOrigin()
-	if typ.Id == int32(types.T_json) {
+	// MySQL accepts JSON defaults as parenthesized expressions. Keep bare
+	// literals on the existing rejection path and bind expressions normally.
+	_, isExpressionDefault := originExpr.(*tree.ParenExpr)
+	if typ.Id == int32(types.T_json) && !isExpressionDefault {
 		if semanticExpr != nil && !isNullAstExpr(semanticExpr) {
-			return nil, moerr.NewNotSupported(proc.Ctx, fmt.Sprintf("JSON column '%s' cannot have default value", colNameOrigin))
+			return nil, moerr.NewErrBlobCantHaveDefault(proc.Ctx, colNameOrigin)
 		}
 	}
 	if isGeometryPlanType(&typ) {
@@ -448,7 +451,6 @@ func buildDefaultExprForColumn(col *tree.ColumnTableDef, typ plan.Type, proc *pr
 			OriginString: "",
 		}, nil
 	}
-	_, isExpressionDefault := originExpr.(*tree.ParenExpr)
 	var enumLiteralDefault, setLiteralDefault, ordinalLiteral bool
 	if typ.Id == int32(types.T_enum) && validateLiteralDefault && !isExpressionDefault {
 		enumLiteralDefault, ordinalLiteral = mysqlSpecialDefaultLiteral(semanticExpr)

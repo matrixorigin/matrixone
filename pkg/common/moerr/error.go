@@ -212,6 +212,7 @@ const (
 	ErrTableMustHaveAVisibleColumn              uint16 = 20474
 	ErrKeyDoesNotExist                          uint16 = 20475
 	ErrMaxPreparedStmtCountReached              uint16 = 20476
+	ErrTruncateIllegalFK                        uint16 = 20477
 
 	// Group 5: rpc errors
 	//
@@ -554,6 +555,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrCantDropFieldOrKey:                       {ER_CANT_DROP_FIELD_OR_KEY, []string{"42000"}, "Can't DROP '%-.192s'; check that column/key exists"},
 	ErrTableMustHaveColumns:                     {ER_TABLE_MUST_HAVE_COLUMNS, []string{"42000"}, "A table must have at least 1 column"},
 	ErrCantRemoveAllFields:                      {ER_CANT_REMOVE_ALL_FIELDS, []string{"42000"}, "You can't delete all columns with ALTER TABLE; use DROP TABLE instead"},
+	ErrTruncateIllegalFK:                        {ER_TRUNCATE_ILLEGAL_FK, []string{"42000"}, "Cannot truncate a table referenced in a foreign key constraint ('%s')"},
 	ErrFkColumnCannotDrop:                       {ER_FK_COLUMN_CANNOT_DROP, []string{MySQLDefaultSqlState}, "Cannot drop column '%-.192s': needed in a foreign key constraint '%-.192s'"},
 	ErrFkColumnCannotDropChild:                  {ER_FK_COLUMN_CANNOT_DROP_CHILD, []string{MySQLDefaultSqlState}, "Cannot drop column '%-.192s': needed in a foreign key constraint '%-.192s' of table '%-.192s'"},
 	ErrDependentByPartitionFunction:             {ER_DEPENDENT_BY_PARTITION_FUNC, []string{MySQLDefaultSqlState}, "Column '%s' has a partitioning function dependency and cannot be dropped or renamed"},
@@ -1985,6 +1987,10 @@ func NewErrTableMustHaveColumns(ctx context.Context) *Error {
 
 func NewErrCantRemoveAllFields(ctx context.Context) *Error {
 	return newError(ctx, ErrCantRemoveAllFields)
+}
+
+func NewErrTruncateIllegalFK(ctx context.Context, table string) *Error {
+	return newError(ctx, ErrTruncateIllegalFK, table)
 }
 
 func NewErrFkColumnCannotDropChild(ctx context.Context, oriColName any, childFKName any, childTableName any) *Error {

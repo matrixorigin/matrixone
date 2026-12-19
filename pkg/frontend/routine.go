@@ -392,6 +392,9 @@ func (rt *Routine) getCleanupContext() context.Context {
 }
 
 func (rt *Routine) handleRequest(req *Request) error {
+	if req.cmd == COM_RESET_CONNECTION || req.cmd == COM_CHANGE_USER {
+		return rt.handleSessionCommand(req)
+	}
 	var err error
 	var resp *Response
 
@@ -880,6 +883,12 @@ func (rt *Routine) refreshSessionAuthWithContext(
 		return cause
 	}
 
+	return rt.replaceAuthenticatedSession(operationCtx, req, resp, true)
+}
+
+// The wire command already owns the in-flight request. Proxy refreshes
+// acquire the lifecycle operation in refreshSessionAuthWithContext.
+func (rt *Routine) replaceAuthenticatedSession(operationCtx context.Context, req *query.RefreshSessionAuthRequest, resp *query.RefreshSessionAuthResponse, proxy bool) error {
 	oldSession := rt.getSession()
 	if oldSession == nil {
 		return moerr.NewInternalError(operationCtx, "cannot refresh authentication for a missing session")
@@ -914,7 +923,7 @@ func (rt *Routine) refreshSessionAuthWithContext(
 	candidate := NewSession(rt.getCancelRoutineCtx(), oldSession.GetService(), protocol, nil)
 	candidate.inheritConnectionState(oldSession)
 	candidate.clientAddr = req.ClientAddress
-	candidate.skipAuthFailureRecord = true
+	candidate.skipAuthFailureRecord = proxy
 	candidate.deferAuthRestrictedApply = true
 	committed := false
 	defer func() {
@@ -965,13 +974,9 @@ func (rt *Routine) refreshSessionAuthWithContext(
 			return err
 		}
 	}
-	allowedPacketSize, err := candidate.GetSessionSysVar("max_allowed_packet")
+	packetSize, err := resolveSessionPacketSize(operationCtx, candidate)
 	if err != nil {
 		return err
-	}
-	maxPacketSize, ok := allowedPacketSize.(int64)
-	if !ok {
-		return moerr.NewInternalErrorf(operationCtx, "invalid max_allowed_packet value %T", allowedPacketSize)
 	}
 	if cause := context.Cause(operationCtx); cause != nil {
 		return cause
@@ -990,14 +995,14 @@ func (rt *Routine) refreshSessionAuthWithContext(
 			metric.ConnectionCounter(newTenant.GetTenant(), newTenant.GetTenantID()).Inc()
 		}
 	}
-	if protocol.tcpConn != nil {
-		protocol.tcpConn.allowedPacketSize = int(maxPacketSize)
-	}
+	protocol.applySessionPacketSize(packetSize)
 	candidate.applyAuthenticatedRestrictedStatus()
 	protocol.Reset(candidate)
 	rt.setSession(candidate)
 	candidate.getRoutineManager().sessionManager.AddSession(candidate)
-	rt.allowProxyCheckout()
+	if proxy {
+		rt.allowProxyCheckout()
+	}
 	resp.Success = true
 	committed = true
 	return nil
