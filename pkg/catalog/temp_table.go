@@ -16,6 +16,8 @@ package catalog
 
 import (
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -24,8 +26,24 @@ import (
 const (
 	legacyTemporaryTableNameRegexp = `^__mo_tmp_[0-9a-f]{32}_`
 	legacyTemporaryTableFunction   = `mo_is_legacy_temporary_table`
-	userVisibleRelationKindsSQL    = "'" + SystemOrdinaryRel + "', '" + SystemViewRel + "', '" + SystemExternalRel + "', '" + SystemMaterializedRel + "', '" + SystemSourceRel + "', '" + SystemClusterRel + "', '" + SystemPartitionRel + "', '" + SystemSequenceRel + "'"
 )
+
+// Keep the SQL filter and explicit-relation admission on the same set of
+// catalog relation kinds. The order is part of the generated SQL's shape.
+var userVisibleRelationKinds = [...]string{
+	SystemOrdinaryRel, SystemViewRel, SystemExternalRel, SystemMaterializedRel,
+	SystemSourceRel, SystemClusterRel, SystemPartitionRel, SystemSequenceRel,
+}
+
+var userVisibleRelationKindsSQL = "'" + strings.Join(userVisibleRelationKinds[:], "', '") + "'"
+
+var legacyTemporaryTableNamePattern = regexp.MustCompile(legacyTemporaryTableNameRegexp)
+
+// IsLegacyTemporaryDerivedRelation matches the name-and-kind fallback used by
+// NonTemporaryTableSQLPredicate for objects without reliable CREATE SQL.
+func IsLegacyTemporaryDerivedRelation(kind, name string) bool {
+	return legacyTemporaryTableNamePattern.MatchString(name) && !slices.Contains(userVisibleRelationKinds[:], kind)
+}
 
 // NonTemporaryTableSQLPredicate returns the catalog predicate used to exclude
 // temporary objects from metadata and clone/restore queries.
