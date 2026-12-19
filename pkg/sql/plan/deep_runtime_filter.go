@@ -105,9 +105,12 @@ func newRuntimeFilterTree(query *planpb.Query, root int32, allowed func(*planpb.
 // branches are disjoint subtrees, and a filter never crosses it: a join above
 // it finds no scan below it, so every wait stays inside one branch.
 //
-// It also admits RIGHT joins. They build their right input completely before
-// they probe the left one, like INNER joins.
+// It also admits windows, and RIGHT joins. These build their right input
+// completely before they probe the left one, like INNER joins.
 func deepRuntimeFilterTreeNode(node *planpb.Node) bool {
+	if runtimeFilterWindowNode(node) {
+		return true
+	}
 	if node.NodeType == planpb.Node_JOIN && node.JoinType == planpb.Node_RIGHT {
 		inner := *node
 		inner.JoinType, inner.IsRightJoin = planpb.Node_INNER, false
@@ -117,6 +120,15 @@ func deepRuntimeFilterTreeNode(node *planpb.Node) bool {
 		return deepRuntimeFilterOrdinaryNode(node)
 	}
 	return len(node.Children) == 2 && len(node.SendMsgList) == 0 && deepRuntimeFilterPlainNode(node)
+}
+
+// runtimeFilterWindowNode admits a window and the partitioning of its input. Like
+// a SORT, they read one input and wait for nothing else. Their results depend on
+// all rows they read, so no filter may cross them: every key lineage ends there.
+// A filter below them only rejects rows that a join below them drops.
+func runtimeFilterWindowNode(node *planpb.Node) bool {
+	return (node.NodeType == planpb.Node_WINDOW || node.NodeType == planpb.Node_PARTITION) &&
+		len(node.Children) == 1 && len(node.SendMsgList) == 0 && deepRuntimeFilterPlainNode(node)
 }
 
 // deepRuntimeFilterJoin reports whether a join drops every row of its left
