@@ -111,7 +111,9 @@ func newLocalDomainProof(q *planpb.Query, root int32) *localDomainProof {
 		return nil
 	}
 	// Unlike a deep filter, a domain is not planned in a tree with UNION ALL.
-	tree := newSelectRuntimeFilterTree(q, root, deepRuntimeFilterOrdinaryNode)
+	tree := newSelectRuntimeFilterTree(q, root, func(n *planpb.Node) bool {
+		return deepRuntimeFilterOrdinaryNode(n) || runtimeFilterWindowNode(n)
+	})
 	if tree == nil {
 		return nil
 	}
