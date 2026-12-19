@@ -1445,7 +1445,8 @@ type ReaderMembershipFilter struct {
 	// read completes through the ordinary borrowed-predicate route instead.
 	Bypass bool
 	// PredicateColumns is the original ordered chain's required input set.
-	// Nil retains early-column behavior for callers without staged metadata.
+	// Nil retains early-column behavior for callers without staged metadata;
+	// empty means the scan has no predicate besides the membership.
 	PredicateColumns []int
 	// PredicatesTotal permits early rejection only for a proven total chain.
 	// Custom callbacks and unknown/fallible predicates preserve their order.
@@ -1494,6 +1495,18 @@ func (r *ReaderFilterRequest) MembershipScratch(width int, mp *mpool.MPool) (*Re
 		s.physicalMP = owner
 	}
 	return s, nil
+}
+
+// MembershipOnly reports whether the request exists only for its membership: a
+// scan without filters, whose other reads are plain ones.
+func (r *ReaderFilterRequest) MembershipOnly() bool {
+	return r != nil && r.Membership != nil && r.Membership.PredicateColumns != nil && len(r.Membership.PredicateColumns) == 0
+}
+
+// HoldsMembershipScratch reports whether a block went through the membership
+// stage since the scratch was last freed.
+func (r *ReaderFilterRequest) HoldsMembershipScratch() bool {
+	return r != nil && r.Membership != nil && r.Membership.scratch != nil
 }
 
 // View returns column's predicate view, empty, of type typ. A view of

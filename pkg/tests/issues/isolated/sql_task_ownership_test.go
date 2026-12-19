@@ -332,7 +332,16 @@ func TestSQLTaskRunBarrierAcrossDropAndRecreate(t *testing.T) {
 		err = db.QueryRowContext(ctx, "select task_id from mo_task.sys_async_task where sql_task_run_id=?", scheduledRunID).Scan(&scheduledAsyncID)
 		return err == nil && scheduledAsyncID != 0
 	}, 30*time.Second, 50*time.Millisecond)
-	execSQLRequire(t, ctx, db, fmt.Sprintf("alter task scheduled_force reset runs %d force", scheduledRunID))
+	// A lost commit acknowledgement explicitly permits repeating the same
+	// recovery. Keep the gate locked and verify both durable records below.
+	reset := fmt.Sprintf("alter task scheduled_force reset runs %d force", scheduledRunID)
+	_, err = db.ExecContext(ctx, reset)
+	var recoveryErr *mysql.MySQLError
+	if errors.As(err, &recoveryErr) && recoveryErr.Number == moerr.ER_UNKNOWN_ERROR &&
+		recoveryErr.Message == "SQL task recovery may have committed; check the run or repeat the same recovery command: context deadline exceeded" {
+		_, err = db.ExecContext(ctx, reset)
+	}
+	require.NoError(t, err)
 	var asyncStatus int
 	require.NoError(t, db.QueryRowContext(ctx, "select task_status from mo_task.sys_async_task where task_id=?", scheduledAsyncID).Scan(&asyncStatus))
 	require.Equal(t, 2, asyncStatus)
