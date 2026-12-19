@@ -39,6 +39,10 @@ var (
 	ErrDeadlockCheckBusy = moerr.NewDeadlockCheckBusyNoCtx()
 	// ErrLockTableBindChanged lock table and lock service bind changed
 	ErrLockTableBindChanged = moerr.NewLockTableBindChangedNoCtx()
+	// ErrLockRouteRefreshed is a local retry hint for a first lock that
+	// was not granted and whose route changed. Across RPC it degrades to the
+	// ordinary bind-changed error and its conservative backoff.
+	ErrLockRouteRefreshed = moerr.NewLockTableBindChangedNoCtx()
 	// ErrLockTableNotFound lock table not found on remote lock service
 	ErrLockTableNotFound = moerr.NewLockTableNotFoundNoCtx()
 	// ErrLockConflict lock option conflict
