@@ -526,6 +526,13 @@ func TestDivisionByZeroInsertIgnoreStrictMode(t *testing.T) {
 
 	require.True(t, checkDivisionByZeroBehavior(proc, nil), "plain INSERT should still error in strict mode")
 	require.Equal(t, int32(1), atomic.LoadInt32(&proc.Base.DivByZeroErrorMode))
+
+	stmtProfile = &process.StmtProfile{}
+	proc.SetStmtProfile(stmtProfile)
+	atomic.StoreInt32(&proc.Base.DivByZeroErrorMode, -1)
+	stmtProfile.SetStatementRuntimeProfile("CreateTableAsSelect", "", false)
+	require.False(t, checkDivisionByZeroBehavior(proc, nil), "CTAS population keeps 4.2-dev division-by-zero NULL semantics")
+	require.True(t, proc.StrictDataWrite(), "CTAS population still enforces strict data write policy")
 }
 
 // TestIntegerDivNullDividendByZeroStrictMode verifies that a NULL dividend

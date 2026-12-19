@@ -178,4 +178,19 @@ func TestGroupConcatWritePolicy(t *testing.T) {
 		}
 		proc.Free()
 	}
+
+	// CTAS population enforces strict write policy without classifying as an
+	// ordinary INSERT/DML for legacy 4.2-dev division-by-zero checks.
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("CreateTableAsSelect", "", false)
+	c := &Compile{stmt: &tree.Insert{}, proc: proc}
+	for _, mode := range []string{"", "STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO"} {
+		proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return mode, nil })
+		wantStrict := mode != ""
+		require.True(t, proc.IsDataWrite())
+		require.Equal(t, wantStrict, proc.StrictDataWrite())
+		require.Equal(t, !wantStrict, c.needsWriteWarnings())
+	}
 }

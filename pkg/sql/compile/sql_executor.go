@@ -396,7 +396,7 @@ func (exec *txnExecutor) Exec(
 			true)
 	}
 
-	if v := statementOption.InternalInsertOptions(); v != nil {
+	if v := statementOption.InternalInsertOptions(); v != nil && v.Purpose != executor.InternalInsertCTAS {
 		exec.ctx = context.WithValue(exec.ctx,
 			defines.InternalInsertOptionsKey{}, v)
 	}
@@ -477,7 +477,15 @@ func (exec *txnExecutor) Exec(
 	if foundRows, ok := getInternalExecutorFoundRows(exec.ctx); ok {
 		proc.SetFoundRows(foundRows)
 	}
-	BindStatementRuntimeProfile(proc, stmts[0])
+	// CTAS runs a user write on a fresh top process. Keep non-CTAS internal SQL
+	// unclassified and preserve 4.2-dev CTAS division-by-zero behavior while
+	// enforcing strict write policies for CTAS population.
+	if v := statementOption.InternalInsertOptions(); v != nil && v.Purpose == executor.InternalInsertCTAS {
+		if _, ok := stmts[0].(*tree.Insert); ok {
+			proc.SetStmtProfile(&process.StmtProfile{})
+			proc.GetStmtProfile().SetStatementRuntimeProfile("CreateTableAsSelect", "", false)
+		}
+	}
 	proc.SetWarningDiagnosticBatch(getInternalExecutorWarnings(exec.ctx))
 	// A DisableIncrStatement execution runs on the caller's transaction
 	// without opening a statement, so its compile must not advance the
