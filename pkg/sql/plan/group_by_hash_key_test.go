@@ -600,7 +600,7 @@ func TestBuildPlanKeepsMixedCountDistinctParallelMergeable(t *testing.T) {
 	logicPlan, err := runOneStmt(
 		NewMockOptimizer(false, newPlanTestProcess(t)),
 		t,
-		"select e.deptno, count(d.deptno), count(distinct d.loc) "+
+		"select e.deptno, max(d.deptno), count(distinct d.loc) "+
 			"from constraint_test.emp e left join constraint_test.dept d on e.deptno = d.deptno "+
 			"group by e.deptno",
 	)

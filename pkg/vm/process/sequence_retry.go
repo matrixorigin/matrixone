@@ -130,7 +130,8 @@ func (t SeqTuple) equalByValue(other SeqTuple) bool {
 // that exhausted the tier-1 wrapper, kept to compose the message of a later
 // zero-attempt or decision-terminal surface.
 type SequenceRetryPending struct {
-	LockDeadline int64 // absolute Unix nanoseconds, zero until the first lock
+	LockDeadline int64        // absolute Unix nanoseconds, zero until the first lock
+	Signal       *moerr.Error // Exact RC retry token, not an unrelated error with the same code.
 	Original     error
 	Cause        error
 	StmtDeadline time.Time
@@ -187,8 +188,25 @@ type watchEntry struct {
 // remote-rebuilt processes — is the design's default-deny: no conversion,
 // no arbitration.
 type SequenceRetryState struct {
-	published atomic.Bool
-	mu        sync.Mutex
+	published       atomic.Bool
+	setvalCommitted atomic.Bool
+	localSetval     atomic.Bool
+	delegatesRetry  bool // Set before execution, local to the child, not the shared episode.
+	*sequenceRetryEpisode
+
+	// Pending payloads stay local until the population returns an error.
+	pendings map[string]*SequenceRetryPending
+	// pendingIDs records the identity of each pending key (pendings are
+	// consumed without the watch entries, and repeated conversions keep the
+	// first-recorded order).
+	pendingIDs   map[string]WatchIdentity
+	pendingOrder []string
+}
+
+// The parent and its replacement populations observe one window and one
+// set of baselines. mu also protects each participant's local pending map.
+type sequenceRetryEpisode struct {
+	mu sync.Mutex
 
 	deadline    time.Time
 	deadlineSet bool
@@ -203,12 +221,6 @@ type SequenceRetryState struct {
 	// ALTER can replace the relation ID. Only admitted, unfinished waits
 	// follow the SQL name into the next execution of this statement.
 	lockDeadlines map[[2]string]int64
-	pendings      map[string]*SequenceRetryPending
-	// pendingIDs records the identity of each pending key (pendings are
-	// consumed without the watch entries, and repeated conversions keep the
-	// first-recorded order).
-	pendingIDs   map[string]WatchIdentity
-	pendingOrder []string
 	// causes keeps the last recorded conflict residue per watch key for
 	// terminal-surface composition; it survives pending consumption exactly
 	// like the v15 single-slot residue did.
@@ -217,14 +229,15 @@ type SequenceRetryState struct {
 	now func() time.Time
 }
 
-// NewSequenceRetryState returns a fresh per-statement state: publication
-// unset, no retry window, empty watch and pending sets.
+// NewSequenceRetryState starts a statement with no active retry window.
 func NewSequenceRetryState() *SequenceRetryState {
 	return &SequenceRetryState{
-		watch:      make(map[string]*watchEntry),
+		sequenceRetryEpisode: &sequenceRetryEpisode{
+			watch:  make(map[string]*watchEntry),
+			causes: make(map[string]error),
+		},
 		pendings:   make(map[string]*SequenceRetryPending),
 		pendingIDs: make(map[string]WatchIdentity),
-		causes:     make(map[string]error),
 	}
 }
 
@@ -244,6 +257,31 @@ func (st *SequenceRetryState) nowT() time.Time {
 	return time.Now()
 }
 
+// MarkSetvalCommitted prevents replay from overwriting another session's
+// advance. Statement rollback cannot undo an autonomous assignment.
+func (st *SequenceRetryState) MarkSetvalCommitted() {
+	st.setvalCommitted.Store(true)
+}
+
+func (st *SequenceRetryState) SetvalCommitted() bool {
+	return st.setvalCommitted.Load()
+}
+
+// MarkLocalSetval records a workspace assignment. Unlike an autonomous
+// commit it is undone by statement rollback, so ReplayBlocked ignores it.
+func (st *SequenceRetryState) MarkLocalSetval() {
+	st.localSetval.Store(true)
+}
+
+func (st *SequenceRetryState) LocalSetval() bool {
+	return st.localSetval.Load()
+}
+
+// ReplayBlocked is checked both before conversion and after producers join.
+func (st *SequenceRetryState) ReplayBlocked() bool {
+	return st.Published() || st.SetvalCommitted()
+}
+
 // MarkPublished records that the statement's first result batch entered the
 // client write path. Publication always wins over retry (G1).
 func (st *SequenceRetryState) MarkPublished() {
@@ -260,6 +298,18 @@ func (st *SequenceRetryState) Published() bool {
 		return false
 	}
 	return st.published.Load()
+}
+
+// InheritRetryEpisode links a fresh population to its parent before use.
+// Publication and pending handoff remain local to the population.
+func (st *SequenceRetryState) InheritRetryEpisode(parent *SequenceRetryState) {
+	st.sequenceRetryEpisode = parent.sequenceRetryEpisode
+	st.delegatesRetry = true
+}
+
+// DelegatesRetry reports whether a parent will consume this child's pending errors.
+func (st *SequenceRetryState) DelegatesRetry() bool {
+	return st.delegatesRetry
 }
 
 // CarryLockDeadline preserves the earliest wait across generation changes.
@@ -303,17 +353,25 @@ func (st *SequenceRetryState) FinishLockWait(db, name string, deadline int64) {
 // entry's payload, keeping the first-recorded order. It never touches the
 // watch set: entry creation happens through SetWatchingBaselined (later
 // conversions, Z2) or the arbitration admission probe (first admission).
-func (st *SequenceRetryState) SetPending(id WatchIdentity, pending *SequenceRetryPending) {
+// Keep one signal per identity until consumption: either producer's error
+// can reach the compiler after a concurrent conversion replaces the payload.
+func (st *SequenceRetryState) SetPending(id WatchIdentity, pending *SequenceRetryPending) *SequenceRetryPending {
 	if st == nil || pending == nil {
-		return
+		return nil
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	key := id.Key()
 	if old, exists := st.pendings[key]; exists {
-		if old.LockDeadline > 0 && (pending.LockDeadline == 0 || old.LockDeadline < pending.LockDeadline) {
+		keepDeadline := old.LockDeadline > 0 && (pending.LockDeadline == 0 || old.LockDeadline < pending.LockDeadline)
+		if old.Signal != nil || keepDeadline {
 			merged := *pending
-			merged.LockDeadline = old.LockDeadline
+			if old.Signal != nil {
+				merged.Signal = old.Signal
+			}
+			if keepDeadline {
+				merged.LockDeadline = old.LockDeadline
+			}
 			pending = &merged
 		}
 	} else {
@@ -324,6 +382,7 @@ func (st *SequenceRetryState) SetPending(id WatchIdentity, pending *SequenceRetr
 	if pending.Cause != nil {
 		st.causes[key] = pending.Cause
 	}
+	return pending
 }
 
 // ConsumePendings drains the whole pending payload map as a unit in

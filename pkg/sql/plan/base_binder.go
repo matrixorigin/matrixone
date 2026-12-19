@@ -3905,7 +3905,7 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 			if !hasPreparedParam {
 				return b.bindFuncExprImplByAstExpr(funcName, astExpr.Exprs, depth)
 			}
-			return b.bindPreparedNumericFuncExpr(funcName, astExpr.Exprs, depth)
+			return b.bindPreparedNumericFuncExpr(funcName, astExpr.Exprs, depth, false)
 		}
 	}
 
@@ -4616,7 +4616,12 @@ func (b *baseBinder) bindPreparedNumericFuncExpr(
 	name string,
 	astArgs []tree.Expr,
 	depth int32,
+	distinct bool,
 ) (*plan.Expr, error) {
+	// COUNT has no prepared numeric target, but its rewrite needs the modifier.
+	if name == "count" && distinct {
+		return b.bindFuncExprImplByAstExprInner(name, astArgs, depth, distinct)
+	}
 	// MRANK's width is the only multi-argument NTILE-role contract: the
 	// integer context applies to the WIDTH marker (arg index 1), never to the
 	// value argument, so route around the single-argument generic body below.
@@ -4869,7 +4874,7 @@ func (b *baseBinder) coerceJSONNumericAggregateArg(
 }
 
 func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr, depth int32) (*plan.Expr, error) {
-	expr, err := b.bindFuncExprImplByAstExprInner(name, astArgs, depth)
+	expr, err := b.bindFuncExprImplByAstExprInner(name, astArgs, depth, false)
 	if err == nil && b.builder != nil {
 		switch name {
 		case "coalesce", "case", "if", "iff", "ifnull", "nullif":
@@ -4881,7 +4886,7 @@ func (b *baseBinder) bindFuncExprImplByAstExpr(name string, astArgs []tree.Expr,
 	return expr, err
 }
 
-func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.Expr, depth int32) (boundExpr *plan.Expr, bindErr error) {
+func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.Expr, depth int32, distinct bool) (boundExpr *plan.Expr, bindErr error) {
 	if name == "bit_count" && len(astArgs) == 1 && b.builder != nil {
 		previous := b.builder.bitCountScalarTarget
 		b.builder.bitCountScalarTarget = bitCountScalarOperand(astArgs[0])
@@ -4973,21 +4978,13 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 		if b.ctx == nil {
 			return nil, moerr.NewInvalidInput(b.GetContext(), "invalid field reference to COUNT")
 		}
-		// we will rewrite "count(*)" to "starcount(col)"
-		// count(*) : astExprs[0].(type) is *tree.NumVal
-		// count(col_name) : astExprs[0].(type) is *tree.UnresolvedName
-		switch nval := astArgs[0].(type) {
-		case *tree.NumVal:
-			if nval.String() == "*" {
-				if len(b.ctx.bindings) == 0 || len(b.ctx.bindings[0].cols) == 0 {
-					// sql: 'select count(*)' without from clause. we do nothing
-				} else {
-					// sql: 'select count(*) from t1',
-					// rewrite count(*) to starcount(col_name)
-					name = "starcount"
-
-					astArgs = []tree.Expr{tree.NewNumVal(int64(1), "1", false, tree.P_int64)}
-				}
+		// Preserve the starcount rewrite for COUNT(*) and ordinary COUNT('*').
+		// COUNT(DISTINCT '*') must keep the literal as an input value.
+		if nval, ok := astArgs[0].(*tree.NumVal); ok &&
+			(nval.ValType == tree.P_star || (!distinct && nval.String() == "*")) {
+			if len(b.ctx.bindings) > 0 && len(b.ctx.bindings[0].cols) > 0 {
+				name = "starcount"
+				astArgs = []tree.Expr{tree.NewNumVal(int64(1), "1", false, tree.P_int64)}
 			}
 		}
 
@@ -11167,6 +11164,11 @@ func bindFuncExprImplByPlanExpr(
 				} else if mysqlNumericPrefixBitwiseArg(name, idx, len(args), argsType[idx], castType) ||
 					mysqlNumericPrefixFunctionArg(name, idx, len(args), argsType[idx], castType) {
 					args[idx], err = appendComparisonCastBeforeExpr(ctx, args[idx], typ)
+				} else if (name == "lag" || name == "lead") && argsType[idx].Oid == types.T_json && castType.Oid == types.T_blob {
+					// Only this value/default boundary needs JSON's serialized document.
+					// An implicit JSON string cast would remove quotes, while a JSON
+					// result would encode the binary branch as base64.
+					args[idx], err = appendExplicitCastBeforeExpr(ctx, args[idx], typ)
 				} else {
 					args[idx], err = appendCastBeforeExpr(ctx, args[idx], typ)
 				}
@@ -11265,8 +11267,23 @@ func isXMLXPathConstant(expr *Expr) bool {
 // parameter requires its full type domain. An unrepresentable exact domain
 // is an error, not permission to fall back to a narrowing cast.
 func reconcileLagLeadDefaultType(ctx context.Context, defaultExpr *Expr, valueArg, defaultArg types.Type) (types.Type, bool, error) {
-	if valueArg.Oid == types.T_any || defaultArg.Oid == types.T_any {
+	if valueArg.Oid == types.T_any {
+		if defaultArg.Oid == types.T_any {
+			return types.Type{}, false, nil
+		}
+		// A domainless value NULL does not require a TEXT result. The typed
+		// default supplies the only value domain and therefore the result type.
+		valueArg = defaultArg
+	} else if defaultArg.Oid == types.T_any {
+		// Keep the historical value-domain handling for a domainless default.
 		return types.Type{}, false, nil
+	}
+	if (valueArg.Oid == types.T_json && (defaultArg.Oid == types.T_binary || defaultArg.Oid == types.T_varbinary || defaultArg.Oid == types.T_blob)) ||
+		(defaultArg.Oid == types.T_json && (valueArg.Oid == types.T_binary || valueArg.Oid == types.T_varbinary || valueArg.Oid == types.T_blob)) {
+		// JSON's binary casts preserve an opaque payload when JSON is the result.
+		// A binary common domain instead carries the serialized JSON document and
+		// the other branch's original bytes, including non-UTF-8 and NUL bytes.
+		return types.New(types.T_blob, 0, 0), true, nil
 	}
 	valueWidth, valueTemporal := temporalDisplayWidthForVarchar(valueArg)
 	defaultWidth, defaultTemporal := temporalDisplayWidthForVarchar(defaultArg)
