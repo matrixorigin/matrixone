@@ -71,6 +71,10 @@ id INT,
 dt3 DATETIME(3)
 );
 INSERT INTO t_datetime_where VALUES (1, '2024-01-15 12:34:56.789456');
+SELECT EXTRACT(MICROSECOND FROM dt3) AS stored_microseconds
+FROM t_datetime_where;
+stored_microseconds
+789000
 SELECT COUNT(*) AS match_with_rounded
 FROM t_datetime_where
 WHERE dt3 = '2024-01-15 12:34:56.789';
@@ -80,7 +84,17 @@ SELECT COUNT(*) AS match_with_original
 FROM t_datetime_where
 WHERE dt3 = '2024-01-15 12:34:56.789456';
 match_with_original
-1
+0
+SELECT COUNT(*) AS match_with_original_reversed
+FROM t_datetime_where
+WHERE '2024-01-15 12:34:56.789456' = dt3;
+match_with_original_reversed
+0
+SELECT dt3 BETWEEN '2024-01-15 12:34:56.789' AND '2024-01-15 12:34:56.789456' AS between_original,
+dt3 NOT BETWEEN '2024-01-15 12:34:56.789' AND '2024-01-15 12:34:56.789456' AS not_between_original
+FROM t_datetime_where;
+between_original    not_between_original
+1    0
 DROP TABLE t_datetime_where;
 SELECT CAST('2024-01-15 12:34:56' AS DATETIME(0)) = CAST('2024-01-15 12:34:56.000000' AS DATETIME(6)) AS datetime_0_eq_6_same;
 datetime_0_eq_6_same
