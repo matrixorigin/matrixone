@@ -938,3 +938,8 @@ func TestInformationSchemaCurrentColumnsFiltersPhysicalIndexes(t *testing.T) {
 	require.Len(t, statements, 1)
 	statements[0].Free()
 }
+
+func TestSysViewProcesslistConnectionID(t *testing.T) {
+	assert.NotContains(t, InformationSchemaProcesslistDDL, "conn_id AS ID")
+	assert.Equal(t, strings.Replace(InformationSchemaProcesslistDDL, "proxy_host from", "proxy_host, conn_id AS ID from", 1), InformationSchemaProcesslistWithIDDDL)
+}
