@@ -7015,7 +7015,7 @@ simple_select_clause:
     SELECT select_options_opt select_expression_list from_opt where_expression_opt group_by_opt having_opt
     {
         distinct := $2 & (tree.QuerySpecOptionDistinct | tree.QuerySpecOptionDistinctRow) != 0
-        if distinct && $2 & tree.QuerySpecOptionAll != 0 && $2 & tree.QuerySpecOptionSqlCalcFoundRows != 0 {
+        if distinct && $2 & tree.QuerySpecOptionAll != 0 {
             yylex.Error("ALL and DISTINCT cannot be combined")
             goto ret1
         }

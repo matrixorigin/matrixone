@@ -22191,7 +22191,7 @@ yydefault:
 //line mysql_sql.y:7016
 		{
 			distinct := yyDollar[2].selectOptionsUnion()&(tree.QuerySpecOptionDistinct|tree.QuerySpecOptionDistinctRow) != 0
-			if distinct && yyDollar[2].selectOptionsUnion()&tree.QuerySpecOptionAll != 0 && yyDollar[2].selectOptionsUnion()&tree.QuerySpecOptionSqlCalcFoundRows != 0 {
+			if distinct && yyDollar[2].selectOptionsUnion()&tree.QuerySpecOptionAll != 0 {
 				yylex.Error("ALL and DISTINCT cannot be combined")
 				goto ret1
 			}
