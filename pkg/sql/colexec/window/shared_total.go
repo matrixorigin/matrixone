@@ -30,47 +30,59 @@ import (
 
 // TotalExchange combines the partial aggregates of the workers that evaluate
 // one OVER () window in parallel. Every worker publishes the serialized state
-// of its own rows once, an empty worker included, and then reads all of them.
-// States travel as bytes, so no worker touches memory another worker owns.
+// of its own rows once, an empty worker included. The last one to do so merges
+// them, and all workers read the merged states. States travel as bytes, so no
+// worker touches memory another worker owns.
 type TotalExchange struct {
 	mu      sync.Mutex
 	workers int
-	// states[worker][aggregate] is immutable once ready is closed.
-	states    [][][]byte
-	published int
-	err       error
-	finished  bool
-	ready     chan struct{}
+	// partials[worker][aggregate] belongs to the last worker once all are in.
+	partials [][][]byte
+	// totals[aggregate] and err are immutable once ready is closed.
+	totals   [][]byte
+	err      error
+	finished bool
+	ready    chan struct{}
 }
 
 func NewTotalExchange(workers int) *TotalExchange {
 	return &TotalExchange{
-		workers: workers,
-		states:  make([][][]byte, 0, workers),
-		ready:   make(chan struct{}),
+		workers:  workers,
+		partials: make([][][]byte, 0, workers),
+		ready:    make(chan struct{}),
 	}
 }
 
-func (e *TotalExchange) publish(states [][]byte) error {
+// publish adds the states of one worker. The last worker gets those of all
+// workers, and must call finish or abort.
+func (e *TotalExchange) publish(partial [][]byte) ([][][]byte, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.finished {
-		if e.err != nil {
-			return e.err
-		}
-		return moerr.NewInternalErrorNoCtx("window total received more states than workers")
+	if e.finished && e.err != nil {
+		return nil, e.err
 	}
-	e.states = append(e.states, states)
-	e.published++
-	if e.published == e.workers {
-		e.finished = true
+	if len(e.partials) == e.workers {
+		return nil, moerr.NewInternalErrorNoCtx("window total received more states than workers")
+	}
+	e.partials = append(e.partials, partial)
+	if len(e.partials) < e.workers {
+		return nil, nil
+	}
+	return e.partials, nil
+}
+
+// finish hands the merged states to all workers, unless one aborted meanwhile.
+func (e *TotalExchange) finish(totals [][]byte) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.finished {
+		e.totals, e.partials, e.finished = totals, nil, true
 		close(e.ready)
 	}
-	return nil
 }
 
 // abort releases the workers that wait for a state that will never arrive.
-// It has no effect once every worker has published.
+// It has no effect once the totals are there.
 func (e *TotalExchange) abort(err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -85,10 +97,10 @@ func (e *TotalExchange) abort(err error) {
 	close(e.ready)
 }
 
-func (e *TotalExchange) wait(proc *process.Process) ([][][]byte, error) {
+func (e *TotalExchange) wait(proc *process.Process) ([][]byte, error) {
 	select {
 	case <-e.ready:
-		return e.states, e.err
+		return e.totals, e.err
 	case <-proc.Ctx.Done():
 		if err, canceled := vm.CancelCheck(proc); canceled && err != nil {
 			return nil, err
@@ -157,26 +169,38 @@ func (ctr *container) shareTotals(window *Window, proc *process.Process) error {
 			return err
 		}
 	}
-	if err := window.Total.publish(partials); err != nil {
+	all, err := window.Total.publish(partials)
+	if err != nil {
 		return err
 	}
-	states, err := window.Total.wait(proc)
+	if all != nil {
+		totals := make([][]byte, len(partials))
+		for i := range totals {
+			if totals[i], err = ctr.mergePartialTotals(i, window, proc, all); err != nil {
+				window.Total.abort(err)
+				return err
+			}
+		}
+		window.Total.finish(totals)
+	}
+	totals, err := window.Total.wait(proc)
 	if err != nil || empty {
 		return err
 	}
-	if len(window.WinSpecList) == 1 {
-		ctr.fullPartitionResults, err = ctr.mergeTotals(0, window, proc, states)
+	if len(totals) == 1 {
+		ctr.fullPartitionResults, err = ctr.totalResult(0, window, proc, totals[0])
 		return err
 	}
-	ctr.aggregateStates = make([]windowAggregateState, len(window.WinSpecList))
-	for i := range ctr.aggregateStates {
-		if ctr.aggregateStates[i].fullPartitionResults, err = ctr.mergeTotals(i, window, proc, states); err != nil {
+	ctr.aggregateStates = make([]windowAggregateState, len(totals))
+	for i := range totals {
+		if ctr.aggregateStates[i].fullPartitionResults, err = ctr.totalResult(i, window, proc, totals[i]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// partialTotal aggregates this worker's rows and returns the state.
 func (ctr *container) partialTotal(idx int, window *Window, proc *process.Process, empty bool) ([]byte, error) {
 	if err := ctr.makeAggregateExecutor(idx, window, proc, 1); err != nil {
 		return nil, err
@@ -187,6 +211,25 @@ func (ctr *container) partialTotal(idx int, window *Window, proc *process.Proces
 			return nil, err
 		}
 	}
+	return ctr.totalState(idx)
+}
+
+func (ctr *container) mergePartialTotals(
+	idx int, window *Window, proc *process.Process, partials [][][]byte,
+) ([]byte, error) {
+	if err := ctr.makeAggregateExecutor(idx, window, proc, 1); err != nil {
+		return nil, err
+	}
+	defer ctr.freeAggFun()
+	for _, worker := range partials {
+		if err := ctr.mergeTotalState(idx, window, proc, worker[idx]); err != nil {
+			return nil, err
+		}
+	}
+	return ctr.totalState(idx)
+}
+
+func (ctr *container) totalState(idx int) ([]byte, error) {
 	var state bytes.Buffer
 	if err := ctr.batAggs[idx].SaveIntermediateResult(1, [][]uint8{{1}}, &state); err != nil {
 		return nil, err
@@ -194,17 +237,14 @@ func (ctr *container) partialTotal(idx int, window *Window, proc *process.Proces
 	return state.Bytes(), nil
 }
 
-func (ctr *container) mergeTotals(
-	idx int, window *Window, proc *process.Process, states [][][]byte,
-) (*vector.Vector, error) {
+// totalResult returns the one value of a merged state.
+func (ctr *container) totalResult(idx int, window *Window, proc *process.Process, state []byte) (*vector.Vector, error) {
 	if err := ctr.makeAggregateExecutor(idx, window, proc, 1); err != nil {
 		return nil, err
 	}
 	defer ctr.freeAggFun()
-	for _, worker := range states {
-		if err := ctr.mergeTotalState(idx, window, proc, worker[idx]); err != nil {
-			return nil, err
-		}
+	if err := ctr.mergeTotalState(idx, window, proc, state); err != nil {
+		return nil, err
 	}
 	vecs, err := aggexec.FlushWithContext(proc.Ctx, ctr.batAggs[idx])
 	if err != nil {

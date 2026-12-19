@@ -17,6 +17,7 @@ package window
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -48,7 +49,7 @@ func totalWindow(ids ...int64) *Window {
 	return arg
 }
 
-func totalInput(t *testing.T, mp *mpool.MPool, start, rows int) []*batch.Batch {
+func totalInput(t testing.TB, mp *mpool.MPool, start, rows int) []*batch.Batch {
 	var bats []*batch.Batch
 	for rows > 0 {
 		n := min(rows, colexec.DefaultBatchSize)
@@ -176,7 +177,7 @@ func TestSharedTotalReleasesWaitingWorkers(t *testing.T) {
 			require.Eventually(t, func() bool {
 				exchange.mu.Lock()
 				defer exchange.mu.Unlock()
-				return exchange.published == 1
+				return len(exchange.partials) == 1
 			}, 10*time.Second, time.Millisecond)
 			stop(sibling, proc, cancel)
 			select {
@@ -192,6 +193,29 @@ func TestSharedTotalReleasesWaitingWorkers(t *testing.T) {
 			require.Zero(t, mp.CurrNB())
 		})
 	}
+}
+
+// The last worker merges. If it fails, the others get its error and not a total.
+func TestTotalExchangeFailedMergeReleasesWaitingWorkers(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	failure := errors.New("merge failed")
+	exchange := NewTotalExchange(2)
+	all, err := exchange.publish([][]byte{{1}})
+	require.NoError(t, err)
+	require.Nil(t, all)
+	all, err = exchange.publish([][]byte{{2}})
+	require.NoError(t, err)
+	require.Len(t, all, 2)
+	_, err = exchange.publish([][]byte{{3}})
+	require.ErrorContains(t, err, "more states than workers")
+	exchange.abort(failure)
+	exchange.finish([][]byte{{4}}) // too late
+	totals, err := exchange.wait(proc)
+	require.ErrorIs(t, err, failure)
+	require.Nil(t, totals)
+	_, err = exchange.publish([][]byte{{3}})
+	require.ErrorIs(t, err, failure)
 }
 
 func TestCanShareTotalRejects(t *testing.T) {
@@ -219,5 +243,57 @@ func TestCanShareTotalRejects(t *testing.T) {
 			change(w)
 			require.False(t, CanShareTotal(w.WinSpecList, w.Aggs))
 		})
+	}
+}
+
+// BenchmarkSharedTotal computes SUM(DECIMAL) OVER () with one window over all
+// rows, and with ten that each read a tenth of them and exchange their totals.
+func BenchmarkSharedTotal(b *testing.B) {
+	for _, rows := range []int{10, 1000, 100_000, 3_000_000} {
+		for _, workers := range []int{1, 10} {
+			b.Run(fmt.Sprintf("rows=%d/workers=%d", rows, workers), func(b *testing.B) {
+				procs := make([]*process.Process, workers)
+				inputs := make([][]*batch.Batch, workers)
+				for i := range procs {
+					mp := mpool.MustNewZero()
+					procs[i] = testutil.NewProcessWithOwnedMPool(b, "", mp)
+					inputs[i] = totalInput(b, mp, i*rows/workers, rows/workers)
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					exchange := NewTotalExchange(workers)
+					var wg sync.WaitGroup
+					for i, proc := range procs {
+						wg.Go(func() {
+							arg := totalWindow(aggexec.AggIdOfSum)
+							if workers > 1 {
+								arg.Total = exchange
+							}
+							arg.AppendChild(colexec.NewMockOperator().WithBatchs(inputs[i]))
+							read, err := 0, arg.Prepare(proc)
+							for err == nil {
+								result, callErr := arg.Call(proc)
+								if err = callErr; err != nil || result.Batch == nil {
+									break
+								}
+								read += result.Batch.RowCount()
+							}
+							if err != nil || read != rows/workers {
+								b.Error(read, err)
+							}
+							arg.Free(proc, false, nil)
+						})
+					}
+					wg.Wait()
+				}
+				b.StopTimer()
+				for i, proc := range procs {
+					for _, bat := range inputs[i] {
+						bat.Clean(proc.Mp())
+					}
+					proc.Free()
+				}
+			})
+		}
 	}
 }
