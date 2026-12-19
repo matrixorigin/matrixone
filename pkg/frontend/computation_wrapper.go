@@ -3306,8 +3306,9 @@ func siriusStatementSelected(sql string, stmt tree.Statement) bool {
 // EXPLAIN ANALYZE and EXPLAIN PHYPLAN execute the inner query only to collect
 // runtime data. Their result rows are constructed by the frontend after the
 // pipeline finishes, so inner-query batches must never reach the client output
-// callback. Apply the same rule both when compiling a fresh pipeline and when
-// resetting a cached prepared pipeline for another execution.
+// callback. EXPLAIN ANALYZE SELECT INTO OUTFILE diverts those batches to its
+// statement-scoped export owner instead. Apply the same rule both when compiling
+// a fresh pipeline and when resetting a cached prepared pipeline for another execution.
 func compileOutputCallback(
 	execCtx *ExecCtx,
 	ses FeSession,
@@ -3315,7 +3316,22 @@ func compileOutputCallback(
 	fill func(*batch.Batch, *perfcounter.CounterSet) error,
 ) func(*batch.Batch, *perfcounter.CounterSet) error {
 	switch stmt.(type) {
-	case *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
+	case *tree.ExplainAnalyze:
+		return func(bat *batch.Batch, crs *perfcounter.CounterSet) error {
+			if bat == nil {
+				return nil
+			}
+			if session, ok := ses.(*Session); ok {
+				if ep := session.GetExportConfig(); ep.needExportToFile() {
+					// The export file is an externally visible result prefix. Publish
+					// before writing so sequence retry cannot replay partial output.
+					markSequenceRetryPublished(execCtx)
+					return ep.Write(execCtx, crs, bat)
+				}
+			}
+			return nil
+		}
+	case *tree.ExplainPhyPlan:
 		return func(*batch.Batch, *perfcounter.CounterSet) error { return nil }
 	default:
 		return selectIntoUserVariablesOutputCallback(execCtx, ses, stmt, fill)
