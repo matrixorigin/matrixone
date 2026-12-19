@@ -17,6 +17,7 @@ package table_scan
 import (
 	"bytes"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -269,6 +270,7 @@ func addComparison(column, literal *pb.Expr, op objectio.ExactScanOp, columns []
 func (tableScan *TableScan) prepareReaderFilter(proc *process.Process) {
 	tableScan.ctr.readerFilter.FreeMembership(proc.Mp())
 	tableScan.ctr.membershipPrepared, tableScan.ctr.membershipApplied = false, false
+	tableScan.ctr.domainOnlyReader = false
 	tableScan.closeExactScan()
 	var program *objectio.ExactScanFilter
 	// The exact loader reads every column before it filters; a scan that
@@ -302,11 +304,22 @@ func (tableScan *TableScan) prepareReaderFilter(proc *process.Process) {
 		tableScan.ctr.readerFilter = nil
 		return
 	}
-	tableScan.ctr.readerFilter = &engine.ReaderFilterRequest{
+	tableScan.ctr.readerFilter = tableScan.newReaderFilter(proc, tableScan.OutputAllocation, program)
+	if selectable {
+		tableScan.setReaderSelect(proc)
+	}
+}
+
+// newReaderFilter builds the request that runs the scan's filters, if any, in
+// the reader.
+func (tableScan *TableScan) newReaderFilter(
+	proc *process.Process, output *mpool.MPool, program *objectio.ExactScanFilter,
+) *engine.ReaderFilterRequest {
+	return &engine.ReaderFilterRequest{
 		Apply: func(bat *batch.Batch, loaded []int) (engine.ReaderFilterResult, error) {
 			return tableScan.applyReaderFilter(proc, bat, loaded)
 		},
-		OutputAllocation: tableScan.OutputAllocation,
+		OutputAllocation: output,
 		Exact:            objectio.NewExactScanState(program),
 		Observe: func(stats objectio.ExactScanStats) {
 			if stats.InputRows > 0 {
@@ -325,10 +338,11 @@ func (tableScan *TableScan) prepareReaderFilter(proc *process.Process) {
 			tableScan.ctr.filterLateMaterialized = false
 		},
 	}
-	if selectable {
-		tableScan.ctr.readerFilter.Select = func(bat *batch.Batch, loaded []int) (engine.ReaderFilterResult, error) {
-			return tableScan.selectReaderFilter(proc, bat, loaded)
-		}
+}
+
+func (tableScan *TableScan) setReaderSelect(proc *process.Process) {
+	tableScan.ctr.readerFilter.Select = func(bat *batch.Batch, loaded []int) (engine.ReaderFilterResult, error) {
+		return tableScan.selectReaderFilter(proc, bat, loaded)
 	}
 }
 
