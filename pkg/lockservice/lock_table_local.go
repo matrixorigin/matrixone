@@ -244,7 +244,12 @@ func (l *localLockTable) doLock(
 		}
 
 		c.w.resetWait(l.logger)
-		c.offset = c.idx
+		// Retry at the row or range that woke this waiter. idx is only a
+		// legacy diagnostic field and remains zero for multi-row requests.
+		// Re-entering from zero would consume the waiter's earlier rows and
+		// clear c.w before reaching the original conflict, leaving an obsolete
+		// queue entry behind when another reader joined in the meantime.
+		c.offset = oldOffset
 		c.result.Timestamp = v.ts
 		c.result.HasConflict = true
 		c.result.TableDefChanged = v.defChanged
@@ -811,6 +816,7 @@ func (l *localLockTable) acquireRowLockLocked(c *lockContext) error {
 				// by an exclusive holder must never downgrade the stored mode.
 				if newHolder || c.opts.Mode == pb.LockMode_Exclusive {
 					if updated, changed := lock.setMode(c.opts.Mode); changed {
+						lock = updated
 						l.mu.store.Add(key, updated)
 						// Range lock is stored as two entries (start + end) with
 						// independent Lock.value bytes. When we update the mode on
@@ -1208,6 +1214,15 @@ func (l *localLockTable) addRangeLockLocked(
 						conflictWith = keyLock
 						conflictKey = key
 					}
+					return false
+				}
+
+				// A range has one mode for its complete interval. Refuse to
+				// merge an exclusive point or range held by this transaction
+				// into an incoming shared range before moving any waiters or
+				// deleting any store entry.
+				if c.opts.Mode == pb.LockMode_Shared && !keyLock.isShared() {
+					err = ErrMergeRangeLockNotSupport
 					return false
 				}
 

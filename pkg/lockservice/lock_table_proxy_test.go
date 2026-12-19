@@ -24,6 +24,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/stretchr/testify/require"
@@ -1566,7 +1567,7 @@ func TestProxyHandoffToExistingOwnerHolder(t *testing.T) {
 					txn.Lock()
 					hold := txn.getHoldLocksLocked(0)
 					route := hold.proxyRoutes[table]
-					detached := proxy.detachCachedGrants(txn, hold.tableKeys[table])
+					detached := proxy.detachCachedGrants(txn, hold.tableKeys[table], rows, pb.Granularity_Row)
 					txn.Unlock()
 					require.Equal(t, proxyRouteMixed, route)
 					require.True(t, detached)
@@ -1851,6 +1852,290 @@ func TestProxyCoveringRangeRetainsSecondReader(t *testing.T) {
 		require.NoError(t, client.Unlock(ctx, second, timestamp.Timestamp{}))
 		_, err = owner.Lock(ctx, table, point, writer, exclusive)
 		require.NoError(t, err)
+	})
+}
+
+type pinningProxyLockTable struct {
+	*blockingProxyLockTable
+	calls atomic.Int32
+}
+
+type immediateProxyLockTable struct {
+	bind pb.LockTable
+}
+
+func (t *immediateProxyLockTable) lock(
+	_ context.Context,
+	txn *activeTxn,
+	rows [][]byte,
+	opts LockOptions,
+	cb func(pb.Result, error),
+) {
+	txn.remoteInFlight++
+	txn.Unlock()
+	txn.Lock()
+	txn.finishRemoteLock()
+	if err := txn.recordRemoteLocks(t.bind, rows, getLogger(""), true, opts.ExactRows); err != nil {
+		cb(pb.Result{}, err)
+		return
+	}
+	result := pb.Result{}
+	if opts.Mode == pb.LockMode_Shared {
+		result.SharedRow = len(rows) == 1
+	}
+	cb(result, nil)
+}
+
+func (t *immediateProxyLockTable) getBind() pb.LockTable {
+	return t.bind
+}
+
+func (t *immediateProxyLockTable) close(closeReason) {}
+
+func (t *immediateProxyLockTable) unlock(*activeTxn, *cowSlice, timestamp.Timestamp, ...pb.ExtraMutation) {
+}
+
+func (t *immediateProxyLockTable) getLock(context.Context, []byte, pb.WaitTxn, func(Lock)) error {
+	return nil
+}
+
+func (t *immediateProxyLockTable) getLockHolder(context.Context, []byte) (pb.WaitTxn, bool, error) {
+	return pb.WaitTxn{}, false, nil
+}
+
+func (t *pinningProxyLockTable) lock(
+	ctx context.Context,
+	txn *activeTxn,
+	rows [][]byte,
+	opts LockOptions,
+	cb func(pb.Result, error),
+) {
+	txn.remoteInFlight++
+	txn.Unlock()
+	call := t.calls.Add(1)
+	if call == 1 {
+		close(t.started)
+		select {
+		case <-t.release:
+		case <-ctx.Done():
+			txn.Lock()
+			txn.finishRemoteLock()
+			cb(pb.Result{}, ctx.Err())
+			return
+		}
+	}
+	txn.Lock()
+	txn.finishRemoteLock()
+	result := pb.Result{}
+	if opts.Mode == pb.LockMode_Shared {
+		result.SharedRow = len(rows) == 1
+	}
+	cb(result, nil)
+}
+
+func TestProxyExclusiveBatchPinsOwnerBeforeConcurrentSharedRequest(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	remote := &pinningProxyLockTable{
+		blockingProxyLockTable: &blockingProxyLockTable{
+			bind:    pb.LockTable{ServiceID: "remote", Table: 27, Valid: true, Version: 1},
+			started: make(chan struct{}),
+			release: make(chan struct{}),
+		},
+	}
+	proxy := newLockTableProxy("local", remote, getLogger("")).(*localLockTableProxy)
+	rows := [][]byte{{1}, {2}}
+	upgrader := newActiveTxn([]byte("upgrader"), "upgrader", newFixedSlicePool(8), "")
+	follower := newActiveTxn([]byte("follower"), "follower", newFixedSlicePool(8), "")
+	t.Cleanup(func() {
+		reuse.Free(upgrader, nil)
+		reuse.Free(follower, nil)
+	})
+	exclusive := LockOptions{LockOptions: newTestRowExclusiveOptions()}
+	shared := LockOptions{LockOptions: newTestRowSharedOptions()}
+
+	batchDone := make(chan error, 1)
+	go func() {
+		upgrader.Lock()
+		defer upgrader.Unlock()
+		proxy.lock(ctx, upgrader, rows, exclusive, func(_ pb.Result, err error) {
+			batchDone <- err
+		})
+	}()
+	select {
+	case <-remote.started:
+	case <-ctx.Done():
+		t.Fatal("exclusive batch did not enter the owner")
+	}
+
+	upgrader.Lock()
+	proxy.lock(ctx, upgrader, rows[1:], shared, func(_ pb.Result, err error) {
+		require.NoError(t, err)
+	})
+	hold := upgrader.getHoldLocksLocked(0)
+	require.Equal(t, proxyRouteOwner, hold.proxyRoutes[27])
+	proxy.mu.RLock()
+	_, cached := proxy.mu.holders[string(rows[1])]
+	proxy.mu.RUnlock()
+	require.False(t, cached, "in-flight X must not publish a cached S representative")
+	upgrader.Unlock()
+
+	// A separate ordinary reader may use the cache, but it must be its own
+	// cohort. The in-flight exclusive transaction remains owner-routed.
+	follower.Lock()
+	proxy.lock(ctx, follower, rows[1:], shared, func(_ pb.Result, err error) {
+		require.NoError(t, err)
+	})
+	follower.Unlock()
+	proxy.mu.RLock()
+	ops := proxy.mu.holders[string(rows[1])]
+	require.Len(t, ops.txns, 1)
+	require.Equal(t, follower, ops.txns[0])
+	proxy.mu.RUnlock()
+
+	close(remote.release)
+	require.NoError(t, <-batchDone)
+	upgrader.Lock()
+	upgrader.Unlock()
+}
+
+func TestProxyUnrelatedCachedReaderDoesNotBlockSoleHolderUpgrade(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	remote := &immediateProxyLockTable{bind: pb.LockTable{ServiceID: "remote", Table: 28, Valid: true, Version: 1}}
+	proxy := newLockTableProxy("local", remote, getLogger("")).(*localLockTableProxy)
+	reader := newActiveTxn([]byte("reader"), "reader", newFixedSlicePool(8), "")
+	peer := newActiveTxn([]byte("peer"), "peer", newFixedSlicePool(8), "")
+	probe := newActiveTxn([]byte("probe"), "probe", newFixedSlicePool(8), "")
+	t.Cleanup(func() {
+		reuse.Free(reader, nil)
+		reuse.Free(peer, nil)
+		reuse.Free(probe, nil)
+	})
+	rows := [][]byte{{1}, {2}}
+	shared := LockOptions{LockOptions: newTestRowSharedOptions()}
+	exclusive := LockOptions{LockOptions: newTestRowExclusiveOptions()}
+
+	reader.Lock()
+	proxy.lock(ctx, reader, rows[:1], shared, func(_ pb.Result, err error) { require.NoError(t, err) })
+	proxy.lock(ctx, reader, rows[1:], shared, func(_ pb.Result, err error) { require.NoError(t, err) })
+	reader.Unlock()
+	proxy.mu.Lock()
+	proxy.mu.currentHolder[string(rows[0])] = reader.txnID
+	proxy.mu.currentHolder[string(rows[1])] = reader.txnID
+	proxy.mu.Unlock()
+	peer.Lock()
+	proxy.lock(ctx, peer, rows[:1], shared, func(_ pb.Result, err error) { require.NoError(t, err) })
+	peer.Unlock()
+
+	reader.Lock()
+	proxy.lock(ctx, reader, rows[1:], exclusive, func(_ pb.Result, err error) { require.NoError(t, err) })
+	hold := reader.getHoldLocksLocked(0)
+	require.Equal(t, proxyRouteMixed, hold.proxyRoutes[28])
+	reader.Unlock()
+	proxy.mu.RLock()
+	row1 := proxy.mu.holders[string(rows[0])]
+	_, row2Cached := proxy.mu.holders[string(rows[1])]
+	proxy.mu.RUnlock()
+	require.NotNil(t, row1)
+	require.Len(t, row1.txns, 2, "the unrelated cached key must retain both readers")
+	require.False(t, row2Cached, "the upgraded key must be detached before owner routing")
+
+	probe.Lock()
+	proxy.lock(ctx, probe, rows[1:], shared, func(_ pb.Result, err error) { require.NoError(t, err) })
+	probe.Unlock()
+}
+
+func TestProxySharedRangeDoesNotDowngradeExclusivePointOrRange(t *testing.T) {
+	runtime.RunTest("", func(rt runtime.Runtime) {
+		lt := newLocalLockTable(
+			pb.LockTable{Table: 29, ServiceID: "owner"},
+			nil,
+			nil,
+			rt.Clock(),
+			nil,
+			nil,
+		).(*localLockTable)
+		txn := newActiveTxn([]byte("txn"), "txn", newFixedSlicePool(8), "")
+		t.Cleanup(func() { reuse.Free(txn, nil) })
+		txn.Lock()
+		defer txn.Unlock()
+		start, end := []byte{1}, []byte{2}
+		exclusive := &lockContext{
+			ctx:     context.Background(),
+			txn:     txn,
+			waitTxn: pb.WaitTxn{TxnID: txn.txnID},
+			opts:    LockOptions{LockOptions: newTestRangeExclusiveOptions()},
+		}
+		lt.mu.Lock()
+		_, _, err := lt.addRangeLockLocked(exclusive, start, end)
+		lt.mu.Unlock()
+		require.NoError(t, err)
+		lt.mu.RLock()
+		first, ok := lt.mu.store.Get(start)
+		lt.mu.RUnlock()
+		require.True(t, ok)
+		require.True(t, first.holders.contains(txn.txnID))
+		shared := &lockContext{
+			ctx:     context.Background(),
+			txn:     txn,
+			waitTxn: pb.WaitTxn{TxnID: txn.txnID},
+			opts:    LockOptions{LockOptions: newTestRangeSharedOptions()},
+		}
+		lt.mu.Lock()
+		_, _, err = lt.addRangeLockLocked(shared, start, end)
+		lt.mu.Unlock()
+		require.ErrorIs(t, err, ErrMergeRangeLockNotSupport)
+		lt.mu.RLock()
+		lock, ok := lt.mu.store.Get(start)
+		lt.mu.RUnlock()
+		require.True(t, ok)
+		require.False(t, lock.isShared(), "shared range merge downgraded the existing exclusive range")
+	})
+}
+
+func TestProxyOwnerWakesQueuedOrdinarySharedReadersTogether(t *testing.T) {
+	const table = uint64(30)
+	runLockServiceTests(t, []string{"owner", "client"}, func(_ *lockTableAllocator, ss []*service) {
+		ctx := t.Context()
+		owner, client := ss[0], ss[1]
+		client.cfg.EnableRemoteLocalProxy = true
+		row := [][]byte{{1}}
+		blocker, first, second := newTestTxnID(1), newTestTxnID(2), newTestTxnID(3)
+		exclusive := newTestRowExclusiveOptions()
+		shared := newTestRowSharedOptions()
+		shared.BypassLocalProxy = true
+		shared.Policy = pb.WaitPolicy_Wait
+
+		_, err := owner.Lock(ctx, table, row, blocker, exclusive)
+		require.NoError(t, err)
+		local := owner.tableGroups.get(0, table).(*localLockTable)
+		firstDone := make(chan error, 1)
+		secondDone := make(chan error, 1)
+		go func() {
+			_, lockErr := client.Lock(ctx, table, row, first, shared)
+			firstDone <- lockErr
+		}()
+		go func() {
+			_, lockErr := client.Lock(ctx, table, row, second, shared)
+			secondDone <- lockErr
+		}()
+		require.NoError(t, waitLocalWaiters(local, row[0], 2))
+		require.NoError(t, owner.Unlock(ctx, blocker, timestamp.Timestamp{}))
+		select {
+		case err = <-firstDone:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("first shared waiter did not wake")
+		}
+		select {
+		case err = <-secondDone:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("second shared waiter did not wake after first promotion")
+		}
+		require.NoError(t, client.Unlock(ctx, first, timestamp.Timestamp{}))
+		require.NoError(t, client.Unlock(ctx, second, timestamp.Timestamp{}))
 	})
 }
 

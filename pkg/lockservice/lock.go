@@ -99,7 +99,7 @@ func (l Lock) addHolder(
 	l.holders.add(c.waitTxn)
 	l.waiters.removeByTxnID(c.waitTxn.TxnID)
 	logHolderAdded(logger, c, l)
-	if c.opts.ExactRows && l.isLockRow() && c.opts.Mode == pb.LockMode_Shared {
+	if l.isLockRow() && c.opts.Mode == pb.LockMode_Shared {
 		l.notifyNextSharedWaiter()
 	}
 }

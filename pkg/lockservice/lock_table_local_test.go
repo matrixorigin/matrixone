@@ -2342,7 +2342,8 @@ func TestSharedReaderUpgradeRetryCancellation(t *testing.T) {
 	const table = uint64(10)
 	getRunner(false)(t, table, func(ctx context.Context, s *service, owner *localLockTable) {
 		waitCtx, cancel := context.WithCancel(ctx)
-		row := newTestRows(2)
+		row := newTestRows(1, 2)
+		sharedRow := row[1:]
 		reader, writer, late := newTestTxnID(1), newTestTxnID(2), newTestTxnID(3)
 		defer func() {
 			cancel()
@@ -2351,7 +2352,7 @@ func TestSharedReaderUpgradeRetryCancellation(t *testing.T) {
 			}
 		}()
 		for _, id := range [][]byte{reader, writer} {
-			_, err := s.Lock(ctx, table, row, id, newTestRowSharedOptions())
+			_, err := s.Lock(ctx, table, sharedRow, id, newTestRowSharedOptions())
 			require.NoError(t, err)
 		}
 		// Admit another reader while the upgrader has been notified but has
@@ -2360,7 +2361,7 @@ func TestSharedReaderUpgradeRetryCancellation(t *testing.T) {
 		owner.options.afterWait = func(*lockContext) func() {
 			return func() {
 				once.Do(func() {
-					_, err := s.Lock(ctx, table, row, late, newTestRowSharedOptions())
+					_, err := s.Lock(ctx, table, sharedRow, late, newTestRowSharedOptions())
 					assert.NoError(t, err)
 				})
 			}
@@ -2391,7 +2392,7 @@ func TestSharedReaderUpgradeRetryCancellation(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal("upgrade did not cancel")
 		}
-		checkLock(t, owner, row[0], [][]byte{writer, late}, nil, nil)
+		checkLock(t, owner, row[1], [][]byte{writer, late}, nil, nil)
 		require.NoError(t, s.Unlock(ctx, late, timestamp.Timestamp{}))
 		_, err := s.Lock(ctx, table, row, writer, newTestRowExclusiveOptions())
 		require.NoError(t, err)

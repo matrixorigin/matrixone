@@ -85,7 +85,7 @@ func (lp *localLockTableProxy) lock(
 		(options.Mode == pb.LockMode_Shared && (len(rows) != 1 || options.Granularity == pb.Granularity_Range))
 	switch route {
 	case proxyRouteUnset:
-		if requiresOwner {
+		if requiresOwner || options.Mode == pb.LockMode_Exclusive {
 			route = proxyRouteOwner
 		} else if options.Mode == pb.LockMode_Shared {
 			route = proxyRouteCached
@@ -100,16 +100,23 @@ func (lp *localLockTableProxy) lock(
 			return
 		case requiresOwner && options.Granularity == pb.Granularity_Range:
 			// A range merge can consume a point needed for a proxy handoff.
-			if !lp.detachCachedGrants(txn, keys) {
+			if !lp.detachCachedGrants(txn, keys, rows, options.Granularity) {
 				cb(pb.Result{}, ErrMergeRangeLockNotSupport)
 				return
 			}
+			// Keep unrelated cached points in a mixed route. They remain
+			// eligible for handoff, while the requested range is owner-routed.
 			route = proxyRouteOwner
-		case options.Mode == pb.LockMode_Exclusive &&
-			(requiresOwner || lp.hasCachedGrant(txn, rows, options.Granularity)):
+			if lp.hasAnyCachedGrant(txn) {
+				route = proxyRouteMixed
+			}
+		case options.Mode == pb.LockMode_Exclusive:
 			// An owner-routed point can resolve to a covering range. Before
-			// promotion, stop representing proxy readers anywhere in that range.
-			if !lp.detachCachedGrants(txn, keys) {
+			// promotion, stop representing proxy readers on the requested rows.
+			// Pin every exclusive request before releasing txn.Lock so a
+			// concurrent shared request cannot publish a cached representative.
+			if lp.hasCachedGrant(txn, rows, options.Granularity) &&
+				!lp.detachCachedGrants(txn, keys, rows, options.Granularity) {
 				err := moerr.NewNotSupported(ctx, "exclusive lock with an active proxy shared grant")
 				if options.Policy == pb.WaitPolicy_FastFail {
 					err = moerr.NewLockConflict(ctx)
@@ -118,10 +125,19 @@ func (lp *localLockTableProxy) lock(
 				return
 			}
 			route = proxyRouteOwner
-		case requiresOwner && route == proxyRouteCached:
-			route = proxyRouteMixed
-			if lp.detachCachedGrants(txn, keys) {
-				route = proxyRouteOwner
+			if lp.hasAnyCachedGrant(txn) {
+				route = proxyRouteMixed
+			}
+		case requiresOwner:
+			// Shared batches and owner-only point requests cannot be
+			// represented by the single-row cache. Detach only their rows,
+			// retaining an unrelated cache in mixed mode.
+			if route == proxyRouteCached {
+				route = proxyRouteMixed
+				if lp.detachCachedGrants(txn, keys, rows, options.Granularity) &&
+					!lp.hasAnyCachedGrant(txn) {
+					route = proxyRouteOwner
+				}
 			}
 		}
 	}
@@ -289,7 +305,12 @@ func (lp *localLockTableProxy) lock(
 // detachCachedGrants switches sole representatives to direct ownership. The
 // owner already holds these grants under txn's ID, so no unlock or RPC is needed.
 // Validate the whole set before removing any cache entries.
-func (lp *localLockTableProxy) detachCachedGrants(txn *activeTxn, keys *cowSlice) bool {
+func (lp *localLockTableProxy) detachCachedGrants(
+	txn *activeTxn,
+	keys *cowSlice,
+	requested [][]byte,
+	granularity pb.Granularity,
+) bool {
 	if txn.remoteInFlight != 0 {
 		return false
 	}
@@ -305,6 +326,9 @@ func (lp *localLockTableProxy) detachCachedGrants(txn *activeTxn, keys *cowSlice
 	canDetach := true
 	rows.iter(func(row []byte) bool {
 		key := util.UnsafeBytesToString(row)
+		if !proxyKeyInRows(key, requested, granularity) {
+			return true
+		}
 		if v := lp.mu.holders[key]; v != nil {
 			if replacement, held := v.lastExcept(txn); held {
 				if _, pending := lp.mu.pendingRemoteHolders[key]; pending ||
@@ -327,6 +351,23 @@ func (lp *localLockTableProxy) detachCachedGrants(txn *activeTxn, keys *cowSlice
 	return true
 }
 
+func proxyKeyInRows(key string, requested [][]byte, granularity pb.Granularity) bool {
+	if granularity == pb.Granularity_Range {
+		for i := 1; i < len(requested); i += 2 {
+			if string(requested[i-1]) <= key && key <= string(requested[i]) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, row := range requested {
+		if string(row) == key {
+			return true
+		}
+	}
+	return false
+}
+
 func (lp *localLockTableProxy) hasCachedGrant(txn *activeTxn, rows [][]byte, granularity pb.Granularity) bool {
 	lp.mu.RLock()
 	defer lp.mu.RUnlock()
@@ -347,6 +388,17 @@ func (lp *localLockTableProxy) hasCachedGrant(txn *activeTxn, rows [][]byte, gra
 			if _, held := v.lastExcept(txn); held {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func (lp *localLockTableProxy) hasAnyCachedGrant(txn *activeTxn) bool {
+	lp.mu.RLock()
+	defer lp.mu.RUnlock()
+	for _, v := range lp.mu.holders {
+		if _, held := v.lastExcept(txn); held {
+			return true
 		}
 	}
 	return false
