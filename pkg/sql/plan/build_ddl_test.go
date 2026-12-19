@@ -1570,7 +1570,8 @@ func TestCreateTableAsSelectPreservesSourceMetadata(t *testing.T) {
 			source := mock.ctxt.tables["nation"].Cols[1]
 			source.Typ.Id = int32(types.T_enum)
 			source.Typ.Enumvalues = "low,high"
-			mock.ctxt.tables["nation"].Cols[0].Default = &plan.Default{OriginString: "7", NullAbility: false}
+			sourceDefault := &plan.Default{OriginString: "7", Expr: makePlan2Int64ConstExprWithType(7)}
+			mock.ctxt.tables["nation"].Cols[0].Default = sourceDefault
 			query := "select n.n_name as priority, n.n_nationkey as source_key from nation n"
 			if outerJoin {
 				query += " right join region r on n.n_regionkey=r.r_regionkey"
@@ -1581,6 +1582,9 @@ func TestCreateTableAsSelectPreservesSourceMetadata(t *testing.T) {
 			require.Equal(t, int32(types.T_enum), cols[0].Typ.Id)
 			require.Equal(t, "low,high", cols[0].Typ.Enumvalues)
 			require.Equal(t, "7", cols[1].Default.OriginString)
+			require.Equal(t, sourceDefault.Expr, cols[1].Default.Expr)
+			require.NotSame(t, sourceDefault.Expr, cols[1].Default.Expr)
+			require.False(t, sourceDefault.NullAbility)
 			for _, col := range cols[:2] {
 				require.Equal(t, outerJoin, col.Default.NullAbility)
 				require.Equal(t, !outerJoin, col.Typ.NotNullable)

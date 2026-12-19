@@ -10603,7 +10603,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 	var colIsHidden []bool
 	var types []*plan.Type
 	var mysqlSpecialOrderTypes []*plan.Type
-	var defaultVals []string
+	var defaultVals []*plan.Default
 	var binding *Binding
 	var bindingToReplace *Binding
 	var table string
@@ -10657,7 +10657,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		originCols := make([]string, colLength)
 		colIsHidden = make([]bool, colLength)
 		types = make([]*plan.Type, colLength)
-		defaultVals = make([]string, colLength)
+		defaultVals = make([]*plan.Default, colLength)
 
 		tag := node.BindingTags[0]
 
@@ -10676,9 +10676,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 				catalog.IsKafkaHiddenCol(col.Name, col.ColId) ||
 				catalog.IsExternalErrorCol(col.Name, col.ColId)
 			types[i] = &col.Typ
-			if col.Default != nil {
-				defaultVals[i] = col.Default.OriginString
-			}
+			defaultVals[i] = col.Default
 			name := table + "." + cols[i]
 			builder.nameByColRef[[2]int32{tag, int32(i)}] = name
 		}
@@ -10726,7 +10724,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		originCols := make([]string, colLength)
 		colIsHidden = make([]bool, colLength)
 		types = make([]*plan.Type, colLength)
-		defaultVals = make([]string, colLength)
+		defaultVals = make([]*plan.Default, colLength)
 		for i, col := range headings {
 			if i < len(alias.Cols) {
 				cols[i] = string(alias.Cols[i])
@@ -10737,7 +10735,6 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 			cols[i] = sqlcompat.ToLower(cols[i])
 			types[i] = &projects[i].Typ
 			colIsHidden[i] = false
-			defaultVals[i] = ""
 			if orderType := subCtx.mysqlSpecialOrderTypeForProject(int32(i)); orderType != nil {
 				if mysqlSpecialOrderTypes == nil {
 					mysqlSpecialOrderTypes = make([]*plan.Type, colLength)
@@ -11075,6 +11072,8 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 			nodeId, err = builder.buildMoTransactions(tbl, ctx, exprs, nil)
 		case "mo_cache":
 			nodeId, err = builder.buildMoCache(tbl, ctx, exprs, nil)
+		case "mo_check_constraints":
+			nodeId, err = builder.buildCheckConstraints(tbl, ctx, exprs, nil)
 		case "fulltext_index_scan":
 			nodeId, err = builder.buildFullTextIndexScan(tbl, ctx, exprs, nil)
 		case "fulltext_index_tokenize":

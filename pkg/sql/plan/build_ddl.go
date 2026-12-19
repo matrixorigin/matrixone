@@ -348,13 +348,18 @@ func genAsSelectCols(ctx CompilerContext, stmt *tree.Select, isPrepareStmt bool)
 
 	cols := make([]*plan.ColDef, len(rootNode.ProjectList))
 	for i, expr := range rootNode.ProjectList {
-		defaultVal := ""
+		defaultVal := &plan.Default{}
 		typ := &expr.Typ
 		switch e := expr.Expr.(type) {
 		case *plan.Expr_Col:
-			tblName, colName := getTblAndColName(e.Col.RelPos, e.Col.ColPos)
-			if binding, ok := bindCtx.bindingByTable[tblName]; ok {
-				defaultVal = binding.defaults[binding.colIdByName[colName]]
+			// A direct projection inherits the executable default, not just
+			// its display SQL. Use the original binding before optimization
+			// remaps column positions, including when the output is aliased.
+			if binding := bindCtx.bindingByTag[e.Col.RelPos]; binding != nil {
+				pos := e.Col.ColPos
+				if pos >= 0 && int(pos) < len(binding.defaults) && binding.defaults[pos] != nil {
+					defaultVal = DeepCopyDefault(binding.defaults[pos])
+				}
 			}
 		case *plan.Expr_F:
 			// enum
@@ -373,15 +378,12 @@ func genAsSelectCols(ctx CompilerContext, stmt *tree.Select, isPrepareStmt bool)
 			builder.canProjectEnumOrdinal(expr, domain) {
 			typ = domain
 		}
+		defaultVal.NullAbility = ctasExprCanBeNull(expr)
 		cols[i] = &plan.ColDef{
-			Name: sqlcompat.ToLower(bindCtx.headings[i]),
-			Alg:  plan.CompressType_Lz4,
-			Typ:  *typ,
-			Default: &plan.Default{
-				NullAbility:  ctasExprCanBeNull(expr),
-				Expr:         nil,
-				OriginString: defaultVal,
-			},
+			Name:    sqlcompat.ToLower(bindCtx.headings[i]),
+			Alg:     plan.CompressType_Lz4,
+			Typ:     *typ,
+			Default: defaultVal,
 		}
 	}
 	// PREPARE must see every placeholder, including unused projections that
@@ -992,6 +994,21 @@ func buildCreateTable(
 			return nil, moerr.NewInternalErrorf(ctx.GetContext(), "%s.%s is not BASE TABLE", dbName, tblName)
 		}
 
+		// MySQL assigns new names to copied CHECKs. Never rename a
+		// shared source constraint when rendering the clone's CREATE SQL.
+		// CLONE also drives snapshot restore and must retain the original names.
+		if cloneStmt == nil && len(tableDef.Checks) > 0 {
+			cloned := *tableDef
+			cloned.Checks = make([]*plan.CheckDef, len(tableDef.Checks))
+			for i, check := range tableDef.Checks {
+				if check != nil {
+					copyCheck := *check
+					copyCheck.Name = fmt.Sprintf("%s_chk_%d", newTable.ObjectName, i+1)
+					cloned.Checks[i] = &copyCheck
+				}
+			}
+			tableDef = &cloned
+		}
 		invisibleIndexes, err := invisibleIndexesForReplay(ctx, ref, tableDef, snapshot)
 		if err != nil {
 			return nil, err
@@ -3684,7 +3701,7 @@ func buildTruncateTable(stmt *tree.TruncateTable, ctx CompilerContext) (*Plan, e
 		if len(tableDef.RefChildTbls) > 0 {
 			// if all children tables are self reference, we can drop the table
 			if !HasFkSelfReferOnly(tableDef) {
-				return nil, moerr.NewInternalErrorf(ctx.GetContext(), "can not truncate table '%v' referenced by some foreign key constraint", truncateTable.Table)
+				return nil, moerr.NewErrTruncateIllegalFK(ctx.GetContext(), truncateTable.Table)
 			}
 		}
 
@@ -5273,6 +5290,9 @@ func buildUnLockTables(stmt *tree.UnLockTableStmt, ctx CompilerContext) (*Plan, 
 }
 
 type FkData struct {
+	// Only the catalog distinguishes omitted actions from explicit RESTRICT.
+	// Keep the engine definition and SHOW CREATE serialization stable.
+	omitDeleteRule, omitUpdateRule bool
 	// fk reference to itself
 	IsSelfRefer bool
 	// the database that the fk refers to
@@ -5300,6 +5320,8 @@ type FkData struct {
 func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, def *tree.ForeignKey) (*FkData, error) {
 	refer := def.Refer
 	fkData := FkData{
+		omitDeleteRule: refer.OnDelete == tree.REFERENCE_OPTION_INVALID,
+		omitUpdateRule: refer.OnUpdate == tree.REFERENCE_OPTION_INVALID,
 		Def: &plan.ForeignKeyDef{
 			Name:        def.ConstraintSymbol,
 			Cols:        make([]uint64, len(def.KeyParts)),
