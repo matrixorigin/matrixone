@@ -126,7 +126,9 @@ const (
 	ErrViewSelectTmpTable   uint16 = 20324
 	ErrCannotConvertString  uint16 = 20337
 	// Keep the serialized code distinct from errors already allocated on main.
-	ErrDupValueInType uint16 = 20353
+	ErrDupValueInType          uint16 = 20353
+	ErrInvalidJSONPathWildcard uint16 = 20340
+	ErrInvalidJSONPath         uint16 = 20359
 
 	ErrInvalidJSONTextInParam uint16 = 20366
 
@@ -486,7 +488,9 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrCollationCharsetMismatch: {ER_COLLATION_CHARSET_MISMATCH, []string{"42000"}, "COLLATION '%s' is not valid for CHARACTER SET '%s'"},
 	ErrWrongValueForVar:         {ER_WRONG_VALUE_FOR_VAR, []string{"42000"}, "Variable '%-.64s' can't be set to the value of '%-.200s'"},
 
-	ErrInvalidJSONTextInParam: {ER_INVALID_JSON_TEXT_IN_PARAM, []string{"22032"}, "Invalid JSON text in argument %d to function %s: invalid JSON document."},
+	ErrInvalidJSONTextInParam:  {ER_INVALID_JSON_TEXT_IN_PARAM, []string{"22032"}, "Invalid JSON text in argument %d to function %s: invalid JSON document."},
+	ErrInvalidJSONPath:         {ER_INVALID_JSON_PATH, []string{"42000"}, "Invalid JSON path expression."},
+	ErrInvalidJSONPathWildcard: {ER_INVALID_JSON_PATH_WILDCARD, []string{"42000"}, "In this situation, path expressions may not contain the * and ** tokens or an array range."},
 
 	// Group 4: unexpected state or file io error
 	ErrInvalidState:                             {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid state %s"},
@@ -1209,6 +1213,14 @@ func NewWindowInvalidUse(ctx context.Context, function string) *Error {
 
 func NewInvalidJSONTextInParam(ctx context.Context, argument int, function string) *Error {
 	return newError(ctx, ErrInvalidJSONTextInParam, argument, function)
+}
+
+func NewInvalidJSONPath(ctx context.Context) *Error {
+	return newError(ctx, ErrInvalidJSONPath)
+}
+
+func NewInvalidJSONPathWildcard(ctx context.Context) *Error {
+	return newError(ctx, ErrInvalidJSONPathWildcard)
 }
 
 func NewInvalidTypeForJSON(ctx context.Context, argument int, function string) *Error {
