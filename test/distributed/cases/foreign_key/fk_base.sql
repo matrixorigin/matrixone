@@ -252,6 +252,7 @@ drop table f1;
 
 create table f1(a int, b int, primary key (a,b));
 create table c1(id int primary key, aa int, bb int, CONSTRAINT `fk_aa` FOREIGN KEY(`aa`,`bb`) REFERENCES `f1`(`a`,`b`));
+select count(*) as fk_count from information_schema.table_constraints where table_schema = database() and table_name = 'c1' and constraint_name = 'fk_aa' and constraint_type = 'FOREIGN KEY';
 insert into f1 values (1,1);
 insert into c1 values (1,1,1);
 update f1 set a=a;
