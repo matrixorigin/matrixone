@@ -71,6 +71,33 @@ def _record_identity(reference, actual):
             raise campaign.CampaignError("acceptance evidence semantic inputs differ")
 
 
+def _validate_measurements(observations, embedded):
+    if not isinstance(observations, dict):
+        raise campaign.CampaignError("process measurements missing")
+    cpu = observations.get("cpu")
+    seconds = cpu.get("value") if isinstance(cpu, dict) else None
+    if type(seconds) not in (int, float) or not 0 <= seconds < math.inf:
+        raise campaign.CampaignError("invalid CPU time measurement")
+
+    memory = ["host_process", "go_heap"]
+    if embedded:
+        memory.append("gpu_residency")
+    elif observations.get("gpu_residency") != {"status": "N/A"}:
+        raise campaign.CampaignError("native oracle GPU scope misrepresented")
+    for name in memory:
+        reading = observations.get(name)
+        if (
+            not isinstance(reading, dict)
+            or type(reading.get("samples")) is not int
+            or reading["samples"] <= 0
+            or type(reading.get("peak_bytes")) is not int
+            or reading["peak_bytes"] < 0
+            # Sampler.result requires at least one nonzero GPU observation.
+            or (name == "gpu_residency" and reading["peak_bytes"] == 0)
+        ):
+            raise campaign.CampaignError(f"invalid {name} measurement")
+
+
 def validate(
     timing_campaign,
     timing_records,
@@ -103,9 +130,7 @@ def validate(
         timing_campaign["schedule"] + resource_campaign["schedule"],
         timing_records + resource_records,
     ):
-        required = {"host_process", "go_heap", "cpu", "gpu_residency"}
-        if not required <= set(record.get("observations", {})):
-            raise campaign.CampaignError("timing measurement source missing")
+        _validate_measurements(record.get("observations"), spec["backend"] == "embedded")
         stats = record.get("execution_stats")
         if spec["backend"] == "embedded":
             if (
@@ -117,8 +142,6 @@ def validate(
                 or stats.get("result_retained_charged_bytes") != 0
             ):
                 raise campaign.CampaignError("timing terminal ownership proof missing")
-            if record["observations"]["gpu_residency"].get("samples", 0) <= 0:
-                raise campaign.CampaignError("actual PID GPU measurement missing")
             pools = record.get("native_pools", {})
             if (
                 pools.get("source") != "sirius-tagged-pools"
@@ -168,8 +191,6 @@ def validate(
                     raise campaign.CampaignError(
                         "native logical GPU pool retains query state"
                     )
-        elif record["observations"]["gpu_residency"] != {"status": "N/A"}:
-            raise campaign.CampaignError("native oracle GPU scope misrepresented")
     expected_profiles = {(scale, stream) for scale in (1, 10) for stream in (1, 2, 4)}
     if (
         set((entry.get("scale_factor"), entry.get("streams")) for entry in allocations)
