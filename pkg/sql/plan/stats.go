@@ -3707,7 +3707,10 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 		//right joins does not support non equal join for now
 		if builder.optimizerHints != nil && builder.optimizerHints.disableRightJoin != 0 {
 			node.IsRightJoin = false
-		} else if builder.IsEquiJoin(node) && leftBuildRows*1.2 < rightChild.Stats.Outcnt {
+		} else if builder.IsEquiJoin(node) &&
+			(leftBuildRows*1.2 < rightChild.Stats.Outcnt || builder.singleRowOnDupProbes[nodeID]) {
+			// Build on the offered row even if the stored table still has
+			// empty-table statistics, so its lookup can filter the scan.
 			node.IsRightJoin = true
 		}
 		// A right-sided join builds its hash table on the left input. Joins on
