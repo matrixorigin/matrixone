@@ -173,7 +173,17 @@ func GetFunctionByIdWithoutError(overloadID int64) (f overload, exists bool) {
 	return f, f.retType != nil
 }
 
-func GetFunctionByName(ctx context.Context, name string, args []types.Type) (r FuncGetResult, err error) {
+func GetFunctionByName(ctx context.Context, name string, args []types.Type) (FuncGetResult, error) {
+	return getFunctionByName(ctx, name, args, false)
+}
+
+// GetLegacyEpochFunction reproduces v4.2.9 coercions as well as result types.
+// Overriding the ID after matching would keep the new input casts.
+func GetLegacyEpochFunction(ctx context.Context, name string, args []types.Type) (FuncGetResult, error) {
+	return getFunctionByName(ctx, name, args, true)
+}
+
+func getFunctionByName(ctx context.Context, name string, args []types.Type, legacyEpoch bool) (r FuncGetResult, err error) {
 	r.fid, err = getFunctionIdByName(ctx, name)
 	if err != nil {
 		return r, err
@@ -183,6 +193,15 @@ func GetFunctionByName(ctx context.Context, name string, args []types.Type) (r F
 		return r, moerr.NewNYIf(ctx, "should implement the function %s", name)
 	}
 
+	if legacyEpoch {
+		// f is a local copy. Never change the shared registry.
+		switch r.fid {
+		case UNIX_TIMESTAMP:
+			f.checkFn = legacyUnixTimestampTypeMatch
+		case FROM_UNIXTIME:
+			f.checkFn = fixedTypeMatch
+		}
+	}
 	check := f.checkFn(f.Overloads, args)
 	if r.fid == MINUS && signedUnsignedSubtraction(ctx, args) {
 		check = newCheckResultWithCast(3, integerDomainOperands(args))
@@ -225,6 +244,9 @@ func GetFunctionByName(ctx context.Context, name string, args []types.Type) (r F
 		err = moerr.NewInvalidArg(ctx, fmt.Sprintf("too many overloads matched %s", name), args)
 	}
 
+	if legacyEpoch && r.fid == FROM_UNIXTIME && len(args) == 1 && err == nil {
+		r.retType = types.T_datetime.ToType()
+	}
 	return r, err
 }
 

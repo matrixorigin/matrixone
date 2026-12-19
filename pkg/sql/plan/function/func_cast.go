@@ -899,6 +899,7 @@ const ExactDecimalCastOverload int32 = 11
 const (
 	castModeNormal castMode = iota
 	castModeStrictStringWidth
+	castModeStrictDecimal
 	castModeExplicit
 	castModeAssignment
 	castModeAssignmentIgnore
@@ -913,7 +914,11 @@ func NewCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 }
 
 func NewStrictCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return newCast(parameters, result, proc, length, selectList, castModeStrictStringWidth, false)
+	mode := castModeStrictStringWidth
+	if parameters[1].GetType().Oid == types.T_decimal256 {
+		mode = castModeStrictDecimal
+	}
+	return newCast(parameters, result, proc, length, selectList, mode, false)
 }
 
 // NewAssignCast applies the runtime SQL mode to assignment conversions.
@@ -1231,7 +1236,7 @@ func castToDecimal256(proc *process.Process, from *vector.Vector, toType types.T
 		return decimal256ToDecimal256(s, rs, length, selectList)
 	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_blob, types.T_text, types.T_datalink:
 		s := vector.GenerateFunctionStrParameter(from)
-		return strToDecimal256(s, rs, length, selectList, mode == castModeExplicit)
+		return strToDecimal256(s, rs, length, selectList, mode)
 	default:
 		return moerr.NewInternalError(proc.Ctx, fmt.Sprintf("unsupported cast from %s to %s", from.GetType(), toType))
 	}
@@ -6914,32 +6919,40 @@ func clampDecimal128CastString(s string, width, scale int32) (types.Decimal128, 
 func strToDecimal256(
 	from vector.FunctionParameterWrapper[types.Varlena],
 	to *vector.FunctionResult[types.Decimal256], length int, selectList *FunctionSelectList,
-	explicit ...bool,
+	mode castMode,
 ) error {
 	var i uint64
 	var l = uint64(length)
 	var dft types.Decimal256
 	totype := to.GetType()
 	if from.GetSourceVector().GetIsBin() {
-		return binaryToDecimal(from, to, totype, length, selectList, len(explicit) > 0 && explicit[0])
+		return binaryToDecimal(from, to, totype, length, selectList, mode == castModeExplicit)
 	}
 	for i = 0; i < l; i++ {
 		v, null := from.GetStrValue(i)
-		if null {
+		if null || functionRowSkipped(selectList, i) {
 			if err := to.Append(dft, true); err != nil {
 				return err
 			}
 		} else {
 			s := convertByteSliceToString(v)
-			isExplicit := len(explicit) > 0 && explicit[0]
 			var result types.Decimal256
 			var err error
-			if isExplicit {
+			switch mode {
+			case castModeExplicit:
 				result, err = parseExplicitDecimal256CastString(s, totype.Width, totype.Scale)
-			} else {
+			case castModeStrictDecimal:
+				// Parse256 skips '+' within a number. Require one complete
+				// token before accumulating digits for FROM_UNIXTIME.
+				s = strings.TrimSpace(s)
+				if prefix, _, ok := scanDecimalFloatPrefix(s); !ok || len(prefix) != len(s) {
+					return moerr.NewInvalidInputNoCtxf("%q is invalid numeric string", s)
+				}
+				result, err = types.ParseDecimal256(strings.Replace(s, "E", "e", 1), totype.Width, totype.Scale)
+			default:
 				result, err = parseDecimal256CastString(s, totype.Width, totype.Scale)
 			}
-			if err != nil && isExplicit {
+			if err != nil && mode == castModeExplicit {
 				if clamped, clampErr := clampDecimal256CastString(s, totype.Width, totype.Scale); clampErr == nil {
 					result, err = clamped, nil
 				}

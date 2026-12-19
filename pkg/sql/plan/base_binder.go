@@ -4469,9 +4469,10 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 	case "unix_timestamp":
 		if len(args) == 1 {
 			if types.T(args[0].Typ.Id).IsMySQLString() {
-				if exprC := args[0].GetLit(); exprC != nil {
-					sval := exprC.Value.(*plan.Literal_Sval)
-					tp := judgeUnixTimestampReturnType(sval.Sval)
+				// The selector chooses the string result type in the
+				// registry. Persisted plans already carry their overload ID.
+				if exprC := args[0].GetLit(); exprC != nil && !exprC.Isnull {
+					tp := judgeUnixTimestampReturnType(exprC.GetSval())
 					if tp == types.T_int64 {
 						args = append(args, makePlan2Int64ConstExprWithType(0))
 					} else {
@@ -4644,7 +4645,14 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 
 	// get function definition
 	var fGet function.FuncGetResult
-	if normalizedTemporal {
+	legacyEpoch := false
+	if name == "unix_timestamp" || name == "from_unixtime" {
+		legacyEpoch, _ = ctx.Value(legacyEpochBindingKey{}).(bool)
+		legacyEpoch = legacyEpoch || (builder != nil && builder.legacyEpoch)
+	}
+	if legacyEpoch {
+		fGet, err = function.GetLegacyEpochFunction(ctx, name, argsType)
+	} else if normalizedTemporal {
 		fGet, err = function.GetFunctionByNameWithOverload(ctx, name, argsType, function.TemporalComparisonOverload)
 	} else {
 		fGet, err = function.GetFunctionByName(ctx, name, argsType)
@@ -5048,19 +5056,33 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 				}
 				if idx == 1 && args[idx].GetP() != nil && argsType[idx].Oid == types.T_text &&
 					castType.Oid == types.T_varchar &&
-					(name == moEnumCastValueToIndexFun || name == moSetCastValueToIndexFun) {
-					// An implicit cast would put the argument in a new vector and
-					// lose its source kind. Decode the parameter as VARCHAR directly.
+					(name == moEnumCastValueToIndexFun || name == moSetCastValueToIndexFun || name == "from_unixtime") {
+					// Decode the parameter directly. A cast would lose its source
+					// kind or materialize a nonconstant format vector.
 					param := *args[idx]
 					param.Typ = typ
 					args[idx] = &param
 					continue
 				}
-				args[idx], err = appendCastBeforeExpr(ctx, args[idx], typ)
+				if name == "from_unixtime" && !legacyEpoch && idx == 0 && castType.Oid == types.T_decimal256 && argsType[idx].Oid.IsMySQLString() {
+					args[idx], err = makePlan2CastExprWithName(ctx, args[idx], typ, "cast_strict")
+				} else {
+					args[idx], err = appendCastBeforeExpr(ctx, args[idx], typ)
+				}
 				if err != nil {
 					return nil, err
 				}
 			}
+		}
+	}
+
+	if !legacyEpoch && name == "from_unixtime" && len(args) == 2 {
+		// Slots 6/7 in saved expressions reject the entire last fractional
+		// second. Share the new unformatted conversion and its range checks
+		// without publishing any new FROM_UNIXTIME overloads.
+		_, slot := function.DecodeOverloadID(funcID)
+		if slot == 6 || slot == 7 {
+			return bindFormattedUnixTime(ctx, args)
 		}
 	}
 
@@ -5072,7 +5094,7 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		Typ.CollationCoercibility = resultStringType.CollationCoercibility
 		Typ.CollationCoercibilitySet = true
 	}
-	return &Expr{
+	expr := &Expr{
 		Expr: &plan.Expr_F{
 			F: &plan.Function{
 				Func: getFunctionObjRef(funcID, name),
@@ -5080,7 +5102,46 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 			},
 		},
 		Typ: Typ,
-	}, nil
+	}
+	if name == "unix_timestamp" && len(args) == 1 && Typ.Id == int32(types.T_decimal128) && args[0].Typ.Scale < Typ.Scale {
+		// The saved overload produces microseconds at scale 6 on both
+		// branches. Keep SQL's declared TIMESTAMP precision on the result.
+		target := Typ
+		target.Scale = args[0].Typ.Scale
+		return makePlan2CastExpr(ctx, expr, target)
+	}
+	return expr, nil
+}
+
+func bindFormattedUnixTime(ctx context.Context, args []*Expr) (*Expr, error) {
+	dt, err := BindFuncExprImplByPlanExpr(ctx, "from_unixtime", args[:1])
+	if err != nil {
+		return nil, err
+	}
+	format := args[1]
+	formatted, err := BindFuncExprImplByPlanExpr(ctx, "date_format", []*Expr{dt, format})
+	if err != nil {
+		return nil, err
+	}
+	lit := format.GetLit()
+	if lit != nil && (lit.Isnull || lit.GetSval() != "") {
+		return formatted, nil
+	}
+	// DATE_FORMAT returns NULL for an empty mask. FROM_UNIXTIME returns
+	// the empty string for a valid datetime, and NULL for an invalid one.
+	empty, err := BindFuncExprImplByPlanExpr(ctx, "left", []*Expr{dt, makePlan2Int64ConstExprWithType(0)})
+	if err != nil || lit != nil {
+		return empty, err
+	}
+	length, err := BindFuncExprImplByPlanExpr(ctx, "length", []*Expr{format})
+	if err != nil {
+		return nil, err
+	}
+	isEmpty, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{length, makePlan2Int64ConstExprWithType(0)})
+	if err != nil {
+		return nil, err
+	}
+	return BindFuncExprImplByPlanExpr(ctx, "if", []*Expr{isEmpty, empty, formatted})
 }
 
 // In a numeric comparison the bound SET column supplies only its uint64 bitmap.

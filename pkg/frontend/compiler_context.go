@@ -282,6 +282,14 @@ func (tcc *TxnCompilerContext) GetRestoreViewLegacyRightJoinUsingStar() bool {
 	return execCtx.input.restoreView.legacyRightJoinUsingStar
 }
 
+// GetRestoreViewLegacyEpoch applies only while replaying stored CREATE VIEW SQL.
+func (tcc *TxnCompilerContext) GetRestoreViewLegacyEpoch() bool {
+	tcc.mu.Lock()
+	defer tcc.mu.Unlock()
+	execCtx := tcc.execCtx
+	return execCtx != nil && execCtx.input != nil && execCtx.input.restoreView != nil && execCtx.input.restoreView.legacyEpoch
+}
+
 func (tcc *TxnCompilerContext) GetAccountId() (uint32, error) {
 	return tcc.execCtx.ses.GetAccountId(), nil
 }
