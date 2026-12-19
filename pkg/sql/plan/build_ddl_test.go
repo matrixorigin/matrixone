@@ -679,7 +679,7 @@ func TestBuildCreateTablePersistsStatementCanonicalSQL(t *testing.T) {
 				tableDef := p.GetDdl().GetCreateTable().GetTableDef()
 				require.Equal(t, test.wantTmp[i], tableDef.GetTableType() == catalog.SystemTemporaryTable)
 				require.False(t, tableDef.GetIsTemporary())
-				require.Equal(t, canonicalCreateTableSQL(createStmt), tableDefCreateSQL(tableDef))
+				require.Equal(t, createStmt.ReplaySQL(), tableDefCreateSQL(tableDef))
 			}
 		})
 	}

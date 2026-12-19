@@ -105,29 +105,6 @@ func rootSQLModeFromContext(ctx CompilerContext) *string {
 	return parserSQLModeFromContext(ctx)
 }
 
-func canonicalCreateTableSQL(stmt *tree.CreateTable) string {
-	fmtCtx := tree.NewFmtCtx(
-		dialect.MYSQL,
-		tree.WithQuoteIdentifier(),
-		tree.WithSingleQuoteString(),
-		tree.WithReplayableComparisonOps(),
-	)
-	stmt.Format(fmtCtx)
-	// CreateTable.Format does not include ClusterByOption, but rel_createsql is
-	// also consumed when a table is recreated on another node.
-	if stmt.ClusterByOption != nil {
-		fmtCtx.WriteString(" cluster by (")
-		for i, col := range stmt.ClusterByOption.ColumnList {
-			if i > 0 {
-				fmtCtx.WriteString(", ")
-			}
-			col.Format(fmtCtx)
-		}
-		fmtCtx.WriteByte(')')
-	}
-	return fmtCtx.String()
-}
-
 // createTableSQLForCatalog preserves the historical rel_createsql contract for
 // a single-statement request, including comments, constraint names, and exact
 // formatting consumed by SHOW CREATE TABLE. For a multi-statement COM_QUERY,
@@ -152,12 +129,19 @@ func createTableSQLForCatalog(ctx CompilerContext, stmt *tree.CreateTable, creat
 				invisible = append(invisible, index.IndexName)
 			}
 		}
-		sql, _, err := constructCreateTableSQLWithFormat(ctx, renderDef, nil, false, nil, true, false, "", collations, &tableDefault, false, false, false, invisible...)
+		// The SHOW renderer puts clustering last. Append both AST clauses
+		// together so the partition clause precedes CLUSTER BY on replay.
+		base := *renderDef
+		base.ClusterBy = nil
+		sql, _, err := constructCreateTableSQLWithFormat(ctx, &base, nil, false, nil, true, false, "", collations, &tableDefault, false, false, false, invisible...)
 		if err != nil {
 			return "", err
 		}
 		if stmt.PartitionOption != nil {
-			sql += " " + tree.StringWithOpts(stmt.PartitionOption, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString())
+			sql += " " + tree.StringWithOpts(stmt.PartitionOption, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString(), tree.WithReplayableComparisonOps())
+		}
+		if stmt.ClusterByOption != nil {
+			sql += " " + tree.StringWithOpts(stmt.ClusterByOption, dialect.MYSQL, tree.WithQuoteIdentifier())
 		}
 		return sql, nil
 	}
@@ -166,7 +150,7 @@ func createTableSQLForCatalog(ctx CompilerContext, stmt *tree.CreateTable, creat
 	// independent of the creating session's SQL mode, even when the request
 	// contains only this statement.
 	if stmt.PartitionOption != nil {
-		return canonicalCreateTableSQL(stmt), nil
+		return stmt.ReplaySQL(), nil
 	}
 
 	rootSQL := ctx.GetRootSql()
@@ -184,13 +168,13 @@ func createTableSQLForCatalog(ctx CompilerContext, stmt *tree.CreateTable, creat
 			if len(statements) == 1 {
 				if create, ok := statements[0].(*tree.CreateTable); ok && create.IsAsLike {
 					// Only the rewritten statement carries the source declarations.
-					return canonicalCreateTableSQL(stmt), nil
+					return stmt.ReplaySQL(), nil
 				}
 				return rootSQL, nil
 			}
 		}
 	}
-	return canonicalCreateTableSQL(stmt), nil
+	return stmt.ReplaySQL(), nil
 }
 
 // CREATE has local FK names before the engine assigns column IDs. Give the
@@ -1088,7 +1072,7 @@ func buildCreateTable(
 	}
 
 	if stmt.PartitionOption != nil {
-		createTable.RawSQL = canonicalCreateTableSQL(stmt)
+		createTable.RawSQL = stmt.ReplaySQL()
 		createTable.TableDef.FeatureFlag |= features.Partitioned
 	}
 
@@ -5824,15 +5808,12 @@ func buildPartitionResizeSQL(
 	ctx CompilerContext, tableDef *plan.TableDef, table *tree.TableName, change *tree.AlterPartitionCountClause,
 ) (string, error) {
 	reqCtx := ctx.GetContext()
-	original, err := parsers.ParseOneWithSQLMode(
-		reqCtx, dialect.MYSQL, tableDef.Createsql, ctx.GetLowerCaseTableNames(), "PIPES_AS_CONCAT",
-	)
+	create, err := parsers.ParsePartitionCreate(reqCtx, tableDef, ctx.GetLowerCaseTableNames(), "PIPES_AS_CONCAT")
 	if err != nil {
 		return "", err
 	}
-	defer original.Free()
-	create, ok := original.(*tree.CreateTable)
-	if !ok || create.PartitionOption == nil || create.PartitionOption.PartBy == nil {
+	defer create.Free()
+	if create.PartitionOption == nil || create.PartitionOption.PartBy == nil {
 		return "", moerr.NewErrPartitionMgmtOnNonpartitioned(reqCtx)
 	}
 

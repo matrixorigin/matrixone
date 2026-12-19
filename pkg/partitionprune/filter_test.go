@@ -20,10 +20,12 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -184,6 +186,102 @@ func TestLinearPartitionFilterMatchesHashAndKey(t *testing.T) {
 		got, err := Filter(proc, []*plan.Expr{filter}, partition.PartitionMetadata{Method: method, Partitions: partitions})
 		require.NoError(t, err)
 		require.Equal(t, []int{1}, got, method)
+	}
+}
+
+func TestPartitionColumnRemapRepeatedOperands(t *testing.T) {
+	col := func(pos int32) *plan.Expr { return makeEqualExpr(pos, 0).GetF().Args[0] }
+	expr := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Args: []*plan.Expr{col(0), col(1), col(0)}}}}
+	mustReplaceColPos(expr, 3)
+	for i, want := range []int32{3, 1, 3} {
+		require.Equal(t, want, expr.GetF().Args[i].GetCol().ColPos)
+	}
+}
+
+func TestPartitionEqualityWithBoundExpressions(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	proc := process.NewTopProcess(t.Context(), mp, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	t.Cleanup(func() { proc.Free(); require.Zero(t, mp.CurrNB()) })
+
+	for _, tc := range []struct {
+		method partition.PartitionMethod
+		clause string
+		mixed  bool
+	}{
+		{partition.PartitionMethod_LinearHash, "linear hash(a+a)", false},
+		{partition.PartitionMethod_Hash, "hash(a+a)", false},
+		{partition.PartitionMethod_Hash, "hash(a+(a*a))", false},
+		{partition.PartitionMethod_LinearHash, "linear hash((a+a)*a)", false},
+		{partition.PartitionMethod_Key, "key(a)", false},
+		{partition.PartitionMethod_LinearKey, "linear key(a)", false},
+		{partition.PartitionMethod_Hash, "hash(a+b)", true},
+		{partition.PartitionMethod_LinearHash, "linear hash(a+(b*a))", true},
+	} {
+		t.Run(tc.clause, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(t.Context(), "create table t(a bigint, b bigint) partition by "+tc.clause+" partitions 3", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			built, err := plan2.BuildPlan(plan2.NewMockOptimizer(false).CurrentContext(), stmt, false)
+			require.NoError(t, err)
+			defs := built.GetDdl().GetCreateTable().GetTableDef().Partition.PartitionDefs
+			require.Len(t, defs, 3)
+			meta := partition.PartitionMetadata{Method: tc.method}
+			for i, def := range defs {
+				meta.Partitions = append(meta.Partitions, partition.Partition{Position: uint32(i), Expr: def.Def})
+			}
+			before, err := meta.Marshal()
+			require.NoError(t, err)
+			check := func(predicate *plan.Expr, want []int) {
+				t.Helper()
+				filter, err := predicate.Marshal()
+				require.NoError(t, err)
+				got, err := Filter(proc, []*plan.Expr{predicate}, meta)
+				require.NoError(t, err)
+				require.ElementsMatch(t, want, got)
+				after, err := predicate.Marshal()
+				require.NoError(t, err)
+				require.Equal(t, filter, after)
+				after, err = meta.Marshal()
+				require.NoError(t, err)
+				require.Equal(t, before, after)
+			}
+			all := []int{0, 1, 2}
+			eq := makeNamedEqualExpr(0, "a", 7)
+			if tc.mixed {
+				check(eq, all)
+				check(makeEqualExpr(0, 7), all)
+				check(makeAndExpr(eq, makeNamedEqualExpr(1, "b", 4)), all)
+				return
+			}
+
+			// Compare pruning with the original predicate on a real row.
+			row := batch.NewWithSize(1)
+			defer row.Clean(mp)
+			row.Vecs[0], err = vector.NewConstFixed(types.T_int64.ToType(), int64(7), 1, mp)
+			require.NoError(t, err)
+			row.SetRowCount(1)
+			var want []int
+			for i, pt := range meta.Partitions {
+				out, err := PrunePartitionByExpr(proc, row, pt, -1)
+				require.NoError(t, err)
+				if out.RowCount() != 0 {
+					want = append(want, i)
+				}
+				out.Clean(mp)
+			}
+			require.Len(t, want, 1)
+			check(eq, want)
+			check(makeEqualExpr(0, 7), want)
+			check(makeAndExpr(eq, makeOrExpr(eq, makeNamedEqualExpr(0, "a", 9))), want)
+			dependent := makeNamedEqualExpr(0, "a", 7)
+			dependent.GetF().Args[1] = makeNamedEqualExpr(1, "b", 7).GetF().Args[0]
+			check(dependent, all)
+			check(makeOrExpr(eq, dependent), all)
+			check(makeAndExpr(eq, dependent), all)
+			badCast := makeNamedEqualExpr(0, "a", 7)
+			badCast.GetF().Args[1] = &plan.Expr{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "bad"}}}}
+			check(badCast, all)
+		})
 	}
 }
 
