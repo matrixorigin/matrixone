@@ -234,6 +234,8 @@ func peelPageSuffixes[S any](sel *tree.Select, scope S, enter func(*tree.With, S
 				return nil, scope, nil
 			}
 		}
+		// Even a single suffix can stay outside a nested WITH when
+		// adopting its ORDER subquery would capture a relation.
 		add(sel.OrderBy, sel.Limit)
 		paren, ok := sel.Select.(*tree.ParenSelect)
 		if !ok || paren.Select == nil {
@@ -243,11 +245,6 @@ func peelPageSuffixes[S any](sel *tree.Select, scope S, enter func(*tree.With, S
 	}
 	if values, ok := sel.Select.(*tree.ValuesStatement); ok {
 		add(values.OrderBy, values.Limit)
-	}
-	// bindSelect flattens one suffix into the innermost scope. Composed
-	// pages retain their authored scopes and bind from the inside out.
-	if len(pages) == 1 {
-		pages[0].scope = scope
 	}
 	slices.Reverse(pages)
 	return sel, scope, pages

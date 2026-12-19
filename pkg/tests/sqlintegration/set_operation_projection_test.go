@@ -75,6 +75,38 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 			const replace = "replace into dst (i) "
 			const legacy = " on duplicate key update i = 0"
 
+			const subject = "with stub as (select 0 as z) " +
+				"(with sort_direction as (select 1 as dir) (select i from (select 1 as i union all select 2) as src))" +
+				" order by i * (with pick as ("
+			const local = "with sort_direction as (select -1 as dir) (values row(-1), row(1))"
+			const pickOrder = " order by column_0 * (select max(dir) from sort_direction) desc limit 1) select column_0 from pick) limit 1"
+
+			check := func(name, statement, want string) {
+				t.Run(name, func(t *testing.T) {
+					query := statement
+					if strings.HasPrefix(statement, insert) || strings.HasPrefix(statement, replace) {
+						_, err := conn.ExecContext(ctx, "truncate table dst")
+						require.NoError(t, err)
+						result, err := conn.ExecContext(ctx, statement)
+						require.NoError(t, err, statement)
+						affected, err := result.RowsAffected()
+						require.NoError(t, err)
+						require.EqualValues(t, 1, affected)
+						query = "select i from dst"
+					}
+					rows, err := conn.QueryContext(ctx, query)
+					require.NoError(t, err, statement)
+					require.Equal(t, []string{want}, readWindowNullRows(t, rows))
+				})
+			}
+			checkSource := func(name, source string) {
+				check(name+"_select", source, "2")
+				check(name+"_insert", insert+source, "2")
+				check(name+"_replace", replace+source, "2")
+				check(name+"_legacy", insert+source+legacy, "2")
+			}
+			checkSource("outside_with", subject+"("+local+")"+pickOrder)
+
 			for _, tc := range []struct{ name, sql, want string }{
 				{"direct", insert + inner + order, "2"},
 				{"values_order", insert + inner + fmt.Sprintf(valuesOrder, "i"), "2"},
@@ -98,22 +130,7 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 				{"outer_with_select", outerWith + innerNegative + order, "1"},
 				{"outer_with_physical", physicalWith + inner + order, "2"},
 			} {
-				t.Run(tc.name, func(t *testing.T) {
-					query := tc.sql
-					if strings.HasPrefix(tc.sql, insert) || strings.HasPrefix(tc.sql, replace) {
-						_, err := conn.ExecContext(ctx, "truncate table dst")
-						require.NoError(t, err)
-						result, err := conn.ExecContext(ctx, tc.sql)
-						require.NoError(t, err, tc.sql)
-						affected, err := result.RowsAffected()
-						require.NoError(t, err)
-						require.EqualValues(t, 1, affected)
-						query = "select i from dst"
-					}
-					rows, err := conn.QueryContext(ctx, query)
-					require.NoError(t, err, tc.sql)
-					require.Equal(t, []string{tc.want}, readWindowNullRows(t, rows))
-				})
+				check(tc.name, tc.sql, tc.want)
 			}
 			t.Run("derived_alias_carry", func(t *testing.T) {
 				_, err := conn.ExecContext(ctx, "truncate table dst")
@@ -129,6 +146,27 @@ func TestInsertParenthesizedSourcePagination(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, []string{"2"}, readWindowNullRows(t, rows))
 			})
+
+			const carry = "(with sort_direction as (select -1 as dir) "
+			const hidden = "(select 0 as __mo_filepath)"
+			const tail = " cross join (select 1 as i, 10 as k union all select 2, 20) as src)" +
+				" order by k * (select max(dir) from sort_direction) limit 1"
+			checkSource("empty_star_derived", carry+"select j.*, src.i from "+hidden+" as j"+tail)
+			checkSource("empty_star_cte", carry+", j as "+hidden+" select j.*, src.i from j"+tail)
+			checkSource("empty_star_json_table", carry+"select j.*, src.i from "+
+				"json_table('[0]', '$[*]' columns (__mo_filepath int path '$')) as j"+tail)
+			check("empty_bare_star", carry+"select *, j.__mo_filepath as i from "+
+				"(select 1 as __mo_filepath union all select 2) as j) "+
+				"order by __mo_filepath * (select max(dir) from sort_direction) limit 1", "2")
+			t.Run("empty_projection", func(t *testing.T) {
+				_, err := conn.ExecContext(ctx, carry+"select j.* from "+hidden+" as j"+tail)
+				require.ErrorContains(t, err, "No tables used")
+			})
+
+			// Reverse the physical sign so only the same-level WITH picks -1.
+			_, err = conn.ExecContext(ctx, "update sort_direction set dir = 1")
+			require.NoError(t, err)
+			check("same_level_with", insert+subject+local+pickOrder, "2")
 		})
 		const source = "(select 2 as i union all select 1 union all select 3)"
 		for _, tc := range []struct {

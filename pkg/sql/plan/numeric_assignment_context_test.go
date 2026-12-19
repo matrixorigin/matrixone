@@ -1066,14 +1066,23 @@ func TestPreparedNumericContextUsesStarVisibleColumns(t *testing.T) {
 func TestPreparedNumericContextUsesPaginationWithDeferredHeadings(t *testing.T) {
 	const inner = `(select h.*, ? + ? as sal from historical {snapshot="daily"} as h limit 2)`
 	const generated = `(with v(i) as (values row(1)) select h.*, ? + ? as sal from historical {snapshot="daily"} as h limit 2) limit 1`
+	const page = "with v as (select 1) (select 0 as __mo_filepath, ? + ? as sal, 1 as n limit 2) limit 1"
+	const aliased = ` from (select h.*, ? + ? as sal, 0 as pad from historical {snapshot="daily"} as h limit 2) as d(__mo_filepath, i, sal, pad) limit 1`
+	const narrow = "(i, wide_value, narrow_value) "
+	const wide = "(narrow_value, wide_value, i) "
 	for _, tc := range []struct {
 		name, sql string
 		oid       int32
 	}{
-		{"generated_page", generated, 32},
-		{"qualified_star", "select d.* from " + inner + " as d limit 1", 32},
-		{"join_with_deferred_leaf", "select d.* from " + inner + ` as d cross join historical {snapshot="daily"} as other limit 1`, 31},
-		{"join_with_placeholder", "select d.* from " + inner + " as d cross join dual limit 1", 31},
+		{"generated_page", narrow + generated, 32},
+		{"generated_filepath", wide + page, 33},
+		{"nested_generated_filepath", wide + "(" + page + ") limit 1", 33},
+		{"aliased_qualified_star", narrow + "select d.*" + aliased, 33},
+		{"aliased_bare_star", narrow + "select *" + aliased, 33},
+		{"qualified_star", narrow + "select d.* from " + inner + " as d limit 1", 31},
+		{"unknown_star", narrow + `select d.* from (select h.*, ? + ? as sal from historical {snapshot="daily"} as h) as d`, 31},
+		{"join_with_deferred_leaf", narrow + "select d.* from " + inner + ` as d cross join historical {snapshot="daily"} as other limit 1`, 31},
+		{"join_with_placeholder", narrow + "select d.* from " + inner + " as d cross join dual limit 1", 31},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
@@ -1084,12 +1093,12 @@ func TestPreparedNumericContextUsesPaginationWithDeferredHeadings(t *testing.T) 
 			}
 			optimizer.ctxt.objects["historical"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "historical"}
 
-			ddl, err := runOneStmt(optimizer, t, "create table dst_num (i int, j int, sal decimal(7,2))")
+			ddl, err := runOneStmt(optimizer, t, "create table dst_num (i int, wide_value decimal(20,4), narrow_value decimal(7,2))")
 			require.NoError(t, err)
 			optimizer.ctxt.tables["dst_num"] = ddl.GetDdl().GetCreateTable().GetTableDef()
 			optimizer.ctxt.objects["dst_num"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "dst_num"}
 
-			p, err := runOneStmt(optimizer, t, "prepare p from 'insert into dst_num (i, j, sal) "+tc.sql+"'")
+			p, err := runOneStmt(optimizer, t, "prepare p from 'insert into dst_num "+tc.sql+"'")
 			require.NoError(t, err)
 			prepared := p.GetDcl().GetPrepare()
 			require.NotNil(t, prepared)
@@ -1099,6 +1108,23 @@ func TestPreparedNumericContextUsesPaginationWithDeferredHeadings(t *testing.T) 
 			require.Equal(t, []int32{tc.oid, tc.oid}, []int32{got[0].Id, got[1].Id})
 		})
 	}
+}
+
+func TestNumericProjectionPageStarHeadings(t *testing.T) {
+	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	builder := NewQueryBuilder(planpb.Query_SELECT, mock.CurrentContext(), true, false)
+	stmt, err := mysql.ParseOne(t.Context(), "with v as (select 1) (select 0 as __mo_filepath, 1 as i limit 2) limit 1", 1)
+	require.NoError(t, err)
+	t.Cleanup(stmt.Free)
+	sel := stmt.(*tree.Select)
+	page, pages, _, ok := ordinaryPaginationWrap(builder, sel, false, nil, sel, nil)
+	require.True(t, ok)
+	names := func() []string {
+		return numericProjectionOutputNames(builder, page, NewBindContext(builder, nil), make(map[*tree.Select]bool))
+	}
+	require.Equal(t, []string{"i"}, names())
+	defer builder.registerSyntheticPages(pages)()
+	require.Equal(t, []string{"__mo_filepath", "i"}, names())
 }
 
 func TestNumericProjectionUsesResolvedCTEOutputNames(t *testing.T) {
@@ -1143,8 +1169,16 @@ func TestNumericProjectionUsesResolvedCTEOutputNames(t *testing.T) {
 			require.Len(t, sources, 1)
 
 			resolveNumericProjectionSourceOutputs(builder, sel, scope, sources, make(map[*tree.Select]bool))
-			require.Equal(t, tc.want, sources[0].outputNames)
-			require.Equal(t, tc.want != nil, sources[0].outputKnown)
+			wantNames := tc.want
+			if tc.name == "cte_short_list_cannot_be_repaired" {
+				// The outer aliases specify headings only. The scalar types
+				// remain unknown and the binder must reject the inner CTE.
+				wantNames = []string{"p", "q"}
+				_, err := runOneStmt(mock, t, "with "+tc.definition+" select * from "+tc.from)
+				require.ErrorContains(t, err, "2 columns available but 1 columns specified")
+			}
+			require.Equal(t, wantNames, sources[0].outputNames)
+			require.Equal(t, wantNames != nil, sources[0].outputKnown)
 			if tc.from == "v" {
 				require.Equal(t, tc.want, builder.cteDeclarationOutputNames(scope.findCTE("v"), scope))
 			}

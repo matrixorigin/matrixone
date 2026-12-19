@@ -8669,7 +8669,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 					return nil, false
 				}
 			}
-			return cols, len(cols) > 0
+			return cols, true
 		}
 
 		trimExprs := make([]tree.SelectExpr, 0, len(sc.Exprs))
@@ -8682,8 +8682,10 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 			}
 			var nm string
 			var starCols []starColumn
+			isStar := false
 			switch expr := sc.Exprs[i].Expr.(type) {
 			case tree.UnqualifiedStar:
+				isStar = true
 				var ok bool
 				starCols, ok = resolveBareStar(sc.From.Tables)
 				if !ok {
@@ -8691,6 +8693,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 				}
 			case *tree.UnresolvedName:
 				if expr.Star {
+					isStar = true
 					// The qualified star already has one authored FROM
 					// owner. Use the same complete ordered schema proof.
 					if expr.NumParts < 1 || expr.CStrParts[0] == nil {
@@ -8713,14 +8716,17 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 						}
 						starCols = append(starCols, starColumn{qual: qual, name: name})
 					}
-					if len(starCols) == 0 {
-						return nil, nil, nil, nil, false
-					}
 				} else {
 					nm = expr.ColName()
 				}
 			}
-			if len(starCols) > 0 {
+			if isStar {
+				// A proved star with only hidden columns disappears from
+				// the clone and contributes no slots to the trim.
+				if len(starCols) == 0 {
+					starCloneExpansions = append(starCloneExpansions, starExpansion{slot: i})
+					continue
+				}
 				// Keep one shared name per visible slot, even where two
 				// FROM bindings expose the same heading. The trim restores
 				// the original sequence and names after sorting.
@@ -8769,6 +8775,10 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 			}
 			projected[cloneName] = struct{}{}
 			trimExprs = append(trimExprs, tree.SelectExpr{Expr: tree.NewUnresolvedColName(cloneName), As: heading})
+		}
+		if len(trimExprs) == 0 {
+			// Let the binder reject the empty projection before adding sort keys.
+			return nil, nil, nil, nil, false
 		}
 
 		var missing []string
@@ -10759,22 +10769,11 @@ func seedNumericTableProjectionTypes(builder *QueryBuilder, stmt *tree.Select, c
 		return nil
 	}
 	sources := collectNumericProjectionSources(clause.From.Tables[0], "", nil)
-	resolveNumericProjectionSourceOutputs(builder, stmt, ctx, sources, make(map[*tree.Select]bool))
-	// A single-source star preserves the projection's positions even when
-	// its headings must be discovered by the binder. Check the FROM tree
-	// because an unsupported join leaf may be absent from sources.
-	if len(clause.Exprs) == 1 && len(sources) == 1 && sources[0].source != nil && !sources[0].outputKnown &&
-		isUnjoinedNumericProjectionSource(clause.From.Tables[0]) {
-		switch star := unwrapParenExpr(clause.Exprs[0].Expr).(type) {
-		case tree.UnqualifiedStar:
-			sources[0].targets = ctx.numericProjectionTypes
-		case *tree.UnresolvedName:
-			if star.Star && star.NumParts == 1 && strings.EqualFold(star.ColName(), sources[0].alias) {
-				sources[0].targets = ctx.numericProjectionTypes
-			}
-		}
+	if isNumericProjectionPageStar(builder, clause, sources) {
+		sources[0].targets = ctx.numericProjectionTypes
 		return storeNumericProjectionSourceTargets(ctx, sources, false)
 	}
+	resolveNumericProjectionSourceOutputs(builder, stmt, ctx, sources, make(map[*tree.Select]bool))
 	for i := range sources {
 		if !sources[i].outputKnown || sources[i].source == nil {
 			continue
@@ -11319,24 +11318,17 @@ func storeNumericTableProjectionTargetsWithMerge(
 	return changed
 }
 
-func isUnjoinedNumericProjectionSource(tableExpr tree.TableExpr) bool {
-	for {
-		switch expr := tableExpr.(type) {
-		case *tree.AliasedTableExpr:
-			tableExpr = expr.Expr
-		case *tree.ParenTableExpr:
-			tableExpr = expr.Expr
-		case *tree.JoinTableExpr:
-			if expr.Right != nil {
-				return false
-			}
-			tableExpr = expr.Left
-		case *tree.TableName, *tree.Select:
-			return true
-		default:
-			return false
-		}
+// Only a generated page's bare star forwards every derived slot by
+// ordinal, including aliases like __mo_filepath. Registered trim pages
+// have explicit projections and use the ordinary column mapping.
+func isNumericProjectionPageStar(builder *QueryBuilder, clause *tree.SelectClause, sources []numericProjectionSourceInfo) bool {
+	if builder == nil || !builder.syntheticPageClauses[clause] || len(clause.Exprs) != 1 ||
+		len(sources) != 1 || sources[0].source == nil {
+		return false
 	}
+	_, star := clause.Exprs[0].Expr.(tree.UnqualifiedStar)
+	input, ok := clause.From.Tables[0].(*tree.AliasedTableExpr)
+	return star && ok && numericProjectionTableSelect(input.Expr) == sources[0].source
 }
 
 type numericProjectionSourceInfo struct {
@@ -11476,7 +11468,16 @@ func resolveNumericProjectionSourceOutputs(
 		case source.sourceName != "":
 			names = numericPhysicalTableOutputNames(builder, *source, ctx)
 		}
-		source.outputNames = applyDerivedAliasColumns(names, source.aliasCols, true)
+		if names == nil && source.source != nil && source.sourceName == "" && len(source.aliasCols) > 0 {
+			// buildTable requires exact alias arity for a derived SELECT.
+			// Its aliases give the complete headings even before a snapshot binds.
+			source.outputNames = make([]string, len(source.aliasCols))
+			for i, col := range source.aliasCols {
+				source.outputNames[i] = strings.ToLower(string(col))
+			}
+		} else {
+			source.outputNames = applyDerivedAliasColumns(names, source.aliasCols, true)
+		}
 		source.outputKnown = source.outputNames != nil
 	}
 }
@@ -11533,6 +11534,9 @@ func numericProjectionStatementOutputNames(
 		if clause.From != nil && len(clause.From.Tables) == 1 {
 			sources = collectNumericProjectionSources(clause.From.Tables[0], "", nil)
 			resolveNumericProjectionSourceOutputs(builder, owner, ctx, sources, visiting)
+			if isNumericProjectionPageStar(builder, clause, sources) {
+				return sources[0].outputNames
+			}
 		}
 		names := make([]string, 0, len(clause.Exprs))
 		for _, expr := range clause.Exprs {

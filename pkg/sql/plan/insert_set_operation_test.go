@@ -196,7 +196,10 @@ func TestParenthesizedPaginationOrderSubqueryKeepsPhysicalScan(t *testing.T) {
 	const values = "values row(-1), row(1)"
 	const byDirection = " order by column_0 * (select max(dir) from sort_direction) desc limit 1"
 	const byColumn = " order by column_0 limit 1"
-	const local = "with sort_direction as (select -1 as dir) (" + values + ")"
+	const localWith = "with sort_direction as (select -1 as dir) "
+	const local = localWith + "(" + values + ")"
+	const carryOrder = " order by column_0 * (select max(dir) from sort_direction) * k desc limit 1"
+	const carryPick = inner + " order by i * (with pick as ("
 	for _, tc := range []struct {
 		name, sql string
 		wantScans int
@@ -210,9 +213,9 @@ func TestParenthesizedPaginationOrderSubqueryKeepsPhysicalScan(t *testing.T) {
 			"(select max(dir) from sort_direction) * k desc limit 1) select column_0 from pick) limit 1", 1},
 		{"nested_values_order_carry", inner + " order by i * (with pick as (((values row(-1), row(1))) order by column_0 * " +
 			"(select max(dir) from sort_direction) * k desc limit 1) select column_0 from pick) limit 1", 1},
-		{"values_order_with_local_cte", inner + " order by i * (with pick as " +
-			"((with sort_direction as (select -1 as dir) (values row(-1), row(1))) order by column_0 * " +
-			"(select max(dir) from sort_direction) * k desc limit 1) select column_0 from pick) limit 1", 0},
+		{"values_order_outside_cte", carryPick + "(" + local + ")" + carryOrder + finish, 1},
+		{"order_outside_terminal_cte", pick + "(" + localWith + "select -1 as column_0)" + byDirection + finish, 1},
+		{"values_order_with_local_cte", carryPick + local + carryOrder + finish, 0},
 		{"two_pages", pick + "(" + values + byDirection + ")" + byColumn + finish, 1},
 		{"three_pages", pick + "((" + values + byDirection + ")" + byColumn + ")" + byColumn + finish, 1},
 		{"middle_page", pick + "((" + values + byColumn + ")" + byDirection + ")" + byColumn + finish, 1},
@@ -296,7 +299,9 @@ func TestPageScalarWrappedFreeNames(t *testing.T) {
 			[]string{"row_key", "k", "lim", "off_key"}, nil},
 		{"nested_values", "((values row(row_key))) order by column_0, k limit lim",
 			[]string{"row_key", "k", "lim"}, nil},
-		{"values_with", "(with q as (select cte_key as v) (values row(row_key))) order by column_0, k, (select v from q)",
+		{"values_outside_with", "(with q as (select cte_key as v) (values row(row_key))) order by column_0, k, (select v from q)",
+			[]string{"row_key", "k", "v"}, nil},
+		{"values_with", "with q as (select cte_key as v) (values row(row_key)) order by column_0, k, (select v from q)",
 			[]string{"row_key", "k", "cte_key"}, nil},
 		{"values_two_pages", "(values row(1) order by column_0, k limit inner_lim) order by column_0, k limit outer_lim",
 			[]string{"k", "inner_lim", "k", "outer_lim"}, nil},
@@ -328,7 +333,7 @@ func TestPageScalarWrappedFreeNames(t *testing.T) {
 					return []string{"k"}
 				}
 				require.Equal(t, tree.Identifier("q"), table.ObjectName)
-				if tc.name == "values_scoped_pages" && ctes == 1 {
+				if tc.name == "values_outside_with" || tc.name == "values_scoped_pages" && ctes == 1 {
 					require.Empty(t, withs)
 					ctes++
 					return []string{"other"}
@@ -347,7 +352,7 @@ func TestPageScalarWrappedFreeNames(t *testing.T) {
 			if strings.Contains(tc.sql, "column_0") {
 				require.Contains(t, reserved, "column_0")
 			}
-			if tc.name == "values_with" {
+			if tc.name == "values_with" || tc.name == "values_outside_with" {
 				require.Equal(t, 1, ctes)
 			} else if tc.name == "values_scoped_pages" {
 				require.Equal(t, 2, ctes)
