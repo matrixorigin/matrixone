@@ -1184,7 +1184,6 @@ func TestProjectionBinderBindWinFunc(t *testing.T) {
 		refCnts:        []uint{0, 0, 0},
 		colIdByName:    map[string]int32{"a": 0, "b": 1, "c": 2},
 		isClusterTable: false,
-		defaults:       []string{"", "", ""},
 	}
 	bindCtx.bindings = append(bindCtx.bindings, bind)
 	bindCtx.bindingByTable[bind.table] = bind
