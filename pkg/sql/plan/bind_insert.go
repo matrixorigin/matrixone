@@ -1688,6 +1688,18 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 	skipUniqueIdx []bool,
 	incomingProjectList []*plan.Expr, freshFKs []*plan.ForeignKeyDef,
 ) (int32, int32, int32, error) {
+	// Use the input shape, never a row-count estimate. A batch or an
+	// INSERT SELECT must keep its usual build-side and filter costing.
+	source := builder.qry.Nodes[lastNodeID]
+	for source.NodeType == plan.Node_PROJECT && len(source.Children) == 1 {
+		source = builder.qry.Nodes[source.Children[0]]
+	}
+	singleRow := builder.insertHasOnDuplicateUpdate && source.NodeType == plan.Node_VALUE_SCAN &&
+		source.GetRowsetData().GetRowCount() == 1
+	if singleRow && builder.singleRowOnDupProbes == nil {
+		builder.singleRowOnDupProbes = make(map[int32]bool)
+	}
+
 	objRef := dmlCtx.objRefs[0]
 	pkName := tableDef.Pkey.PkeyColName
 	pkColIdx := tableDef.Name2ColIndex[pkName]
@@ -1762,6 +1774,9 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 			JoinType: plan.Node_LEFT,
 			OnList:   []*plan.Expr{probeCond},
 		}, bindCtx)
+		if singleRow {
+			builder.singleRowOnDupProbes[lastNodeID] = true
+		}
 		keyExprs = append(keyExprs, inputPK)
 		targetExprs = append(targetExprs, &plan.Expr{
 			Typ: pkTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: probeTag, ColPos: pkColIdx}},
@@ -1853,6 +1868,9 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 			JoinType: plan.Node_LEFT,
 			OnList:   []*plan.Expr{joinCond},
 		}, bindCtx)
+		if singleRow {
+			builder.singleRowOnDupProbes[lastNodeID] = true
+		}
 		keyExprs = append(keyExprs, DeepCopyExpr(incomingValExpr))
 		targetExprs = append(targetExprs, &plan.Expr{
 			Typ:  priColTyp,
@@ -2339,6 +2357,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 				return 0, nil, err
 			}
 			childExprs := make([]*plan.Expr, len(fk.Cols))
+			mixedEndpointLock := false
 			for i, childColID := range fk.Cols {
 				pos := childColPos(id2name[childColID])
 				declaredChildType := tableDef.Cols[tableDef.Name2ColIndex[id2name[childColID]]].Typ
@@ -2365,8 +2384,10 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 					// casting or locking a key that cannot reference a parent.
 					continue lockFK
 				}
-				childExprs[i], err = makePlan2AssignmentCastExprForColumn(
+				var useTableLock bool
+				childExprs[i], useTableLock, err = makeForeignKeyLockExpr(
 					builder.GetContext(), childExpr, parentCol.Typ, parentCol.Name)
+				mixedEndpointLock = mixedEndpointLock || useTableLock
 				if err != nil {
 					return 0, nil, err
 				}
@@ -2383,7 +2404,12 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 					pkeyNames = []string{parentTableDef.Pkey.PkeyColName}
 				}
 			}
-			if partsEqual(pkeyNames, referencedNames) {
+			if mixedEndpointLock {
+				lockTableDef = parentTableDef
+				lockObjRef = parentObjRef
+				lockExpr = childExprs[0]
+				lockTable = true
+			} else if partsEqual(pkeyNames, referencedNames) {
 				lockTableDef = parentTableDef
 				lockObjRef = parentObjRef
 				if len(childExprs) == 1 {
@@ -2554,7 +2580,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 			}
 			if canMatch {
 				parentExpr := &plan.Expr{Typ: parentTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: parentTag, ColPos: int32(parentPos)}}}
-				cond, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{childExpr, parentExpr})
+				cond, err := bindForeignKeyEndpointEquality(builder.GetContext(), childExpr, parentExpr)
 				if err != nil {
 					return 0, nil, err
 				}

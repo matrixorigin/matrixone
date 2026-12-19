@@ -1030,6 +1030,7 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 	}
 
 	sourcer := window.MakeFilesReader(ctx, c.fs)
+	defer sourcer.Close()
 	bf, err := BuildBloomfilter(
 		ctx,
 		c.config.estimateRows,

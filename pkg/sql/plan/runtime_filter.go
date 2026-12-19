@@ -789,7 +789,11 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 			// The candidate keys of a vector search bound its row fetch, which reads the
 			// candidate rows' vectors: the filter is kept whatever the candidate count.
 			vectorRowFetch := builder.isVectorRowFetchScan(leftChild.NodeId)
-			if buildSize/probeNdv >= 0.1 && !boundedDedupPK && !vectorRowFetch {
+			// Like DEDUP, a one-row conflict lookup probes a complete stored
+			// key. Small stale NDV must not suppress its exact IN filter.
+			pointOnDup := node.JoinType == plan.Node_RIGHT && builder.singleRowOnDupProbes[nodeID] &&
+				sortOrder == 0 && probeCol.Name == tableDef.Pkey.PkeyColName
+			if buildSize/probeNdv >= 0.1 && !boundedDedupPK && !vectorRowFetch && !pointOnDup {
 				if keyBound == 0 && sortOrder == 0 {
 					pointLimit = builder.pointRuntimeFilterCandidate(point, nodeID, node, leftChild, probeExprs[0])
 					if pointLimit > 0 {
