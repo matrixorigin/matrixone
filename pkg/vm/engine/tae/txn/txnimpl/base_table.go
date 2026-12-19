@@ -202,7 +202,55 @@ func (tbl *baseTable) BatchDedupLocal(bat *batch.BatchWithDeletes) error {
 	return tbl.DedupWorkSpace(bat.Vecs[tbl.schema.GetPrimaryKey().Idx])
 }
 
+// Validate uploaded data against the transaction's bound layout. Historical
+// files remain readable through ColumnReadSpec. A new write must carry the
+// complete bound layout until CLONE can prove the source snapshot.
+func (tbl *baseTable) validateDataObjectLayout(ctx context.Context, stats objectio.ObjectStats) error {
+	if stats.BlkCnt() == 0 || stats.BlkCnt() > uint32(^uint16(0)) || stats.Rows() == 0 {
+		return moerr.NewInvalidInputNoCtx("invalid data object statistics")
+	}
+	location := stats.BlockLocation(0, tbl.schema.Extra.BlockMaxRows)
+	metadata, err := objectio.FastLoadObjectMeta(ctx, &location, false, tbl.txnTable.store.rt.Fs)
+	if err != nil {
+		return err
+	}
+	blocks, ok := metadata.CheckedDataBlocks(uint16(stats.BlkCnt()))
+	if !ok {
+		return moerr.NewInvalidInputNoCtx("invalid data object block metadata")
+	}
+	var rows uint64
+	maxSeq := tbl.schema.MaxSeqnum()
+	for _, block := range blocks {
+		if block.GetMaxSeqnum() != maxSeq || maxSeq >= block.GetMetaColumnCount() ||
+			block.GetColumnCount() != blocks[0].GetColumnCount() ||
+			block.GetMetaColumnCount() != blocks[0].GetMetaColumnCount() {
+			return moerr.NewInvalidInputNoCtx("inconsistent data object block layout")
+		}
+		rows += uint64(block.GetRows())
+		for _, col := range tbl.schema.ColDefs {
+			if !col.IsPhyAddr() && block.ColumnMeta(col.SeqNum).DataType() != uint8(col.Type.Oid) {
+				return moerr.NewInvalidInputNoCtxf("invalid data object column sequence %d", col.SeqNum)
+			}
+		}
+	}
+	if rows != uint64(stats.Rows()) {
+		return moerr.NewInvalidInputNoCtx("data object block rows do not match its statistics")
+	}
+	return nil
+}
+
 func (tbl *baseTable) addObjsWithMetaLoc(ctx context.Context, stats objectio.ObjectStats) (err error) {
+	if !tbl.isTombstone {
+		published := tbl.txnTable.entry.GetLastestSchemaLocked(false)
+		if usesEvolvedLayout(tbl.schema, published) {
+			if err := tbl.validateDataObjectLayout(ctx, stats); err != nil {
+				return err
+			}
+			if err := validateBoundWriteLayout(tbl.schema, published); err != nil {
+				return err
+			}
+		}
+	}
 	var pkVecs []*vector.Vector
 	var closeFuncs []func()
 	defer func() {
@@ -241,7 +289,7 @@ func (tbl *baseTable) addObjsWithMetaLoc(ctx context.Context, stats objectio.Obj
 				var closeFunc func()
 				vectors, closeFunc, err = ioutil.LoadColumns2(
 					ctx,
-					[]uint16{uint16(schema.GetSingleSortKeyIdx())},
+					[]uint16{schema.GetSingleSortKey().SeqNum},
 					nil,
 					tbl.txnTable.store.rt.Fs,
 					loc,
