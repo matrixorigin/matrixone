@@ -884,10 +884,29 @@ func checkIfNeedReGenAutoIncrCol(bat *batch.Batch, preInsert *PreInsert) map[str
 	return needCheck
 }
 
+// Bound the work on a single snapshot. A positive probe may be conservative,
+// so periodically return to the normal statement retry path.
+const maxAutoPKProbes = 256
+
+func canRegenerateAutoPK(bat *batch.Batch, pre *PreInsert, idx int) bool {
+	if bat.RowCount() != 1 || len(pre.TableDef.Pkey.Names) != 1 {
+		return false
+	}
+	// InsertValues processes every auto column. Only replay a single generated
+	// key, never an explicit value or a side effect on another column.
+	for i, col := range pre.TableDef.Cols {
+		if i != idx && col.Typ.AutoIncr {
+			return false
+		}
+	}
+	return true
+}
+
 func genAutoIncrCol(bat *batch.Batch, proc *proc, preInsert *PreInsert) error {
 	eng := proc.Base.SessionInfo.StorageEngine
 	currentTxn := proc.Base.TxnOperator
 	retriedWithFreshTableID := false
+	probes := 0
 
 retryInsertValues:
 	tableID := preInsert.ctr.tblId
@@ -968,7 +987,18 @@ retryInsertValues:
 			toTs := types.TimestampToTS(proc.Base.TxnOperator.SnapshotTS())
 			if mayChanged, err := rel.PrimaryKeysMayBeUpserted(proc.Ctx, fromTs, toTs, bat, preInsert.ColOffset+int32(idx)); err == nil {
 				if mayChanged {
-					return moerr.NewTxnNeedRetry(proc.Ctx)
+					probes++
+					if probes >= maxAutoPKProbes || !canRegenerateAutoPK(bat, preInsert, idx) {
+						return moerr.NewTxnNeedRetry(proc.Ctx)
+					}
+					if err := proc.Ctx.Err(); err != nil {
+						return err
+					}
+					// Restore just the generated input. Reacquire the allocation
+					// timestamp before each candidate, even across a cache refill.
+					// Do not invalidate the cache or assume adjacent IDs conflict.
+					bat.GetVector(preInsert.ColOffset + int32(idx)).GetNulls().Add(0)
+					goto retryInsertValues
 				}
 			} else {
 				if moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) {
