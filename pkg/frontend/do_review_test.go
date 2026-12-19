@@ -168,10 +168,60 @@ func runStagedSet(t *testing.T, ses *Session, wire *testConn, protocol, sql stri
 	return err
 }
 
+func TestDirectTextSetReadsPriorUserVariables(t *testing.T) {
+	t.Run("issue 34587 fresh connection and pagination", func(t *testing.T) {
+		ses, wire := newScalarSQLTestSession(t, 39)
+		// Exact #34587 SQL reproduction on one fresh connection.
+		scalarSQL(t, ses, wire, "set @a=1,@b=@a+1")
+		requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@a, '/', coalesce(cast(@b as char), 'NULL'))"), "1/NULL")
+		scalarSQL(t, ses, wire, "set @a=3,@b=@a+1")
+		requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@a, '/', coalesce(cast(@b as char), 'NULL'))"), "3/2")
+
+		// Exact #34587 PDO pagination reproduction on the same fresh connection.
+		scalarSQL(t, ses, wire, "set @page=2,@size=2,@rn=(@page-1)*@size")
+		requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@page, '/', @size, '/', coalesce(cast(@rn as char), 'NULL'))"), "2/2/NULL")
+		scalarSQL(t, ses, wire, "set @page=3,@rn=(@page-1)*@size")
+		requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@page, '/', @size, '/', coalesce(cast(@rn as char), 'NULL'))"), "3/2/2")
+
+		// Duplicate user-variable targets also read the pre-statement value.
+		scalarSQL(t, ses, wire, "set @dup = 1, @dup = @dup + 1")
+		requireScalarText(t, scalarSQL(t, ses, wire, "select coalesce(cast(@dup as char), 'NULL')"), "NULL")
+		scalarSQL(t, ses, wire, "set @dup = 5")
+		scalarSQL(t, ses, wire, "set @dup = 10, @dup = @dup + 1")
+		requireScalarText(t, scalarSQL(t, ses, wire, "select cast(@dup as char)"), "6")
+	})
+
+	t.Run("value type isolation staged sysvar and deferred failure", func(t *testing.T) {
+		ses, wire := newScalarSQLTestSession(t, 40)
+		scalarSQL(t, ses, wire, "set @a = 'old', @b = 2, session lock_wait_timeout = 17")
+		// User-variable RHS sees the prior value and string type of @a (and prior @b),
+		// while system-variable RHS still sees earlier staged system assignments.
+		require.NoError(t, runStagedSet(t, ses, wire, "text",
+			"set @a = 1, @c = concat(@A, '-prior'), @b = 99, session lock_wait_timeout = 18, session lock_wait_timeout = cast(@@lock_wait_timeout as signed) + cast(@b as signed)"))
+		requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@a, '/', @b, '/', @c, '/', @@lock_wait_timeout)"), "1/99/old-prior/20")
+
+		// Numeric-to-string type change in direct text SET also keeps prior numeric type for later RHS.
+		require.NoError(t, runStagedSet(t, ses, wire, "text", "set @a = 'not-a-number', @b = @a + 5"))
+		requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@a, '/', @b)"), "not-a-number/6")
+		require.NoError(t, runStagedSet(t, ses, wire, "text", "set @a = 1, @b = 99"))
+
+		// Late validation failure publishes neither user nor system variables.
+		require.Error(t, runStagedSet(t, ses, wire, "text",
+			"set @a = 77, session lock_wait_timeout = 25, @b = cast('invalid_json' as json)"))
+		requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@a, '/', @b, '/', @c, '/', @@lock_wait_timeout)"), "1/99/old-prior/20")
+	})
+}
+
 func TestStagedSetReadsEarlierAssignments(t *testing.T) {
-	for _, protocol := range []string{"text", "sql_prepare", "binary_prepare"} {
+	for _, protocol := range []string{"sql_prepare", "binary_prepare"} {
 		t.Run(protocol, func(t *testing.T) {
 			ses, wire := newScalarSQLTestSession(t, 40)
+			// Prepared multi-assignment SET preserves left-to-right user-variable visibility (#26685).
+			require.NoError(t, runStagedSet(t, ses, wire, protocol, "set @p1=1,@p2=@p1+1"))
+			requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@p1, '/', @p2)"), "1/2")
+			require.NoError(t, runStagedSet(t, ses, wire, protocol, "set @p1=3,@p2=@p1+1"))
+			requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@p1, '/', @p2)"), "3/4")
+
 			scalarSQL(t, ses, wire, "set @a = 5, session lock_wait_timeout = 17")
 			// Read the newly staged values in order, including a duplicate
 			// target and the case-insensitive spelling of a user variable.

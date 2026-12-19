@@ -1070,7 +1070,10 @@ func handleCmdFieldList(ses FeSession, execCtx *ExecCtx, icfl *InternalCmdFieldL
 	return err
 }
 
-// Later RHS expressions can read earlier validated assignments.
+// Later RHS expressions can read earlier validated system-variable assignments.
+// Prepared and stored-procedure SET also populate user to expose earlier
+// user-variable assignments left to right; direct text SET leaves user nil so
+// user-variable reads observe pre-statement values and types.
 type setVariableOverlay struct {
 	user     map[string]*UserDefinedVar
 	session  map[string]any
@@ -1117,13 +1120,18 @@ func doSetVar(
 		useDefault         bool
 	}
 	// Evaluate left to right while keeping all assignment targets staged.
+	// Direct text SET reads pre-statement user-variable values and types
+	// (#34587), while prepared SET keeps left-to-right user-variable
+	// visibility (#26685).
 	values := make([]setValue, len(assignments))
 	var staged *setVariableOverlay
 	if len(assignments) > 1 {
 		staged = &setVariableOverlay{
-			user:    make(map[string]*UserDefinedVar),
 			session: make(map[string]any),
 			global:  make(map[string]any),
+		}
+		if preparedExpression {
+			staged.user = make(map[string]*UserDefinedVar)
 		}
 		previous := execCtx.setVariables
 		execCtx.setVariables = staged
@@ -1235,8 +1243,10 @@ func doSetVar(
 				staged.timeZone = pending.session.timeZone
 			}
 		default:
-			if err := staged.stageUser(ses, assign.Name, pending.value, sql, pending.userType); err != nil {
-				return err
+			if staged.user != nil {
+				if err := staged.stageUser(ses, assign.Name, pending.value, sql, pending.userType); err != nil {
+					return err
+				}
 			}
 		}
 	}

@@ -82,8 +82,8 @@ show variables like 'wait%';
 show variables like 'wait_timeout';
 set wait_timeout = 33600;
 show variables like 'wait_timeout';
--- SET reads earlier staged assignments left to right. Capture the short
--- timeout and restore a safe value in one request before changing sessions.
+-- Capture short timeouts and restore a safe value in the same request, so
+-- time spent on another session cannot expire this test's connection.
 set wait_timeout = 10, @bvt_wait_timeout = @@wait_timeout, wait_timeout = 33600;
 select @bvt_wait_timeout;
 -- boundary tests
