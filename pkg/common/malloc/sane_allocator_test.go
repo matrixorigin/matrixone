@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build cgo
+
 package malloc
 
 import (
@@ -358,4 +360,21 @@ func TestSimpleCAllocatorTrimsAfterFreeing(t *testing.T) {
 	require.Zero(t, allocator.currentInuse.Load())
 
 	nativeTrim()
+}
+
+// TestNativeBackend exercises the native allocator compiled in; run the
+// package with -tags mo_jemalloc to cover jemalloc.
+func TestNativeBackend(t *testing.T) {
+	require.Contains(t, []string{"libc", "jemalloc"}, NativeBackend)
+	testAllocator(t, func() Allocator { return NewCAllocator() })
+	sca := NewSimpleCAllocator(nil, nil, nil, nil, nil)
+	for _, size := range []uint64{1, 100, testLargeAllocationSize, 4 << 20} {
+		b, err := sca.Allocate(size)
+		require.NoError(t, err)
+		require.Equal(t, make([]byte, size), b)
+		b, err = sca.ReallocZero(b[:size/2], size, size*2)
+		require.NoError(t, err)
+		require.Equal(t, make([]byte, size*2-size/2), b[size/2:])
+		sca.Deallocate(b, size*2)
+	}
 }
