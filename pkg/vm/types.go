@@ -126,6 +126,9 @@ const (
 	// MembershipCollect collects the membership keys of one build pipeline for its local
 	// hash build; it is never encoded for a remote CN.
 	MembershipCollect
+	// LookupJoin joins the rounds of a recursive CTE with a table by key; it runs on the
+	// coordinator and is never encoded for a remote CN.
+	LookupJoin
 	// OpTypeEnd is the exclusive upper bound for executable operator types.
 	// New operator types must be added before it.
 	OpTypeEnd
@@ -205,6 +208,7 @@ func init() {
 		VectorQuery:             "VectorQuery",
 		Dependent:               "Dependent",
 		MembershipCollect:       "MembershipCollect",
+		LookupJoin:              "LookupJoin",
 		MinusAll:                "MinusAll",
 	}
 
