@@ -324,7 +324,9 @@ SELECT id,
 FROM t_unixtime_ctas_src;
 SELECT column_name, is_nullable
 FROM information_schema.columns
-WHERE table_schema = 'test_timestamp_precision' AND table_name = 't_unixtime_ctas_dst'
+WHERE table_schema = 'test_timestamp_precision'
+  AND table_name = 't_unixtime_ctas_dst'
+  AND column_name <> '__mo_fake_pk_col'
 ORDER BY ordinal_position;
 SELECT id,
        dt_col,
