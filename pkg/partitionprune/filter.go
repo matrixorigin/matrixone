@@ -273,22 +273,6 @@ func replacePartitionColumns(ctx context.Context, expr *plan.Expr, col *plan.Col
 	return true
 }
 
-// Remap every occurrence of the projected partition column, without
-// redirecting a second column in a compound expression to the same vector.
-func mustReplaceColPos(expr *plan.Expr, pos int32) {
-	from := mustGetColPosition(expr)
-	var visit func(*plan.Expr)
-	visit = func(e *plan.Expr) {
-		if col := e.GetCol(); col != nil && col.ColPos == from {
-			col.ColPos = pos
-		}
-		for _, arg := range e.GetF().GetArgs() {
-			visit(arg)
-		}
-	}
-	visit(expr)
-}
-
 // mustGetColPosition extracts the column position from an expression.
 // Returns the column position if found, -1 otherwise.
 func mustGetColPosition(expr *plan.Expr) int32 {

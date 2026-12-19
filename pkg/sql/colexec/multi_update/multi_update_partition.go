@@ -18,15 +18,24 @@ import (
 	"bytes"
 	"context"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/partitionprune"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
+	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
+
+// A key-changing UPDATE may both leave and enter the same partition in
+// one batch. A writer retains its projections until flush.
+type partitionWriterKey struct {
+	tableID    uint64
+	deleteOnly bool
+}
 
 type PartitionMultiUpdate struct {
 	vm.OperatorBase
@@ -37,9 +46,7 @@ type PartitionMultiUpdate struct {
 	meta             partition.PartitionMetadata
 	mainIndexes      []uint64
 	partitionIndexes map[uint64][]engine.Relation
-	rawTableIDs      []uint64
-	rawTableFlags    []uint64
-	writers          map[uint64]*s3WriterDelegate
+	writers          map[partitionWriterKey]*s3WriterDelegate
 	freeWriters      []*s3WriterDelegate
 }
 
@@ -63,6 +70,7 @@ func NewPartitionMultiUpdateFrom(
 	op := NewArgument()
 	op.MultiUpdateCtx = from.raw.MultiUpdateCtx
 	op.Action = from.raw.Action
+	op.IsRemote = from.raw.IsRemote
 	op.IsOnduplicateKeyUpdate = from.raw.IsOnduplicateKeyUpdate
 	op.CountDeleteAffectRows = from.raw.CountDeleteAffectRows
 	op.RejectZeroTemporal = from.raw.RejectZeroTemporal
@@ -73,6 +81,11 @@ func NewPartitionMultiUpdateFrom(
 func (op *PartitionMultiUpdate) String(buf *bytes.Buffer) {
 	buf.WriteString(opName)
 	buf.WriteString(": partition_multi_update")
+}
+
+// GetMultiUpdate exposes the logical projections for pipeline serialization.
+func (op *PartitionMultiUpdate) GetMultiUpdate() *MultiUpdate {
+	return op.raw
 }
 
 func (op *PartitionMultiUpdate) OpType() vm.OpType {
@@ -119,14 +132,8 @@ func (op *PartitionMultiUpdate) Prepare(
 	op.raw.getS3WriterFunc = op.getS3Writer
 	op.raw.getFlushableS3WriterFunc = op.getFlushableS3Writer
 	op.raw.addAffectedRowsFunc = op.doAddAffectedRows
-	op.writers = make(map[uint64]*s3WriterDelegate, len(op.meta.Partitions))
+	op.writers = make(map[partitionWriterKey]*s3WriterDelegate, len(op.meta.Partitions))
 
-	op.rawTableIDs = make([]uint64, 0, len(op.raw.MultiUpdateCtx))
-	op.rawTableFlags = make([]uint64, 0, len(op.raw.MultiUpdateCtx))
-	for _, c := range op.raw.MultiUpdateCtx {
-		op.rawTableIDs = append(op.rawTableIDs, c.TableDef.TblId)
-		op.rawTableFlags = append(op.rawTableFlags, c.TableDef.FeatureFlag)
-	}
 	return nil
 }
 
@@ -154,75 +161,95 @@ func (op *PartitionMultiUpdate) writeTable(
 		return input, nil
 	}
 
-	op.raw.delegated = true
-	op.raw.input = input
-
-	pos := int32(-1)
-	if len(op.raw.MultiUpdateCtx[0].PartitionCols) > 0 {
-		pos = int32(op.raw.MultiUpdateCtx[0].PartitionCols[0])
-	}
-
-	res, err := partitionprune.Prune(proc, input.Batch, op.meta, pos)
-	if err != nil {
-		return vm.CallResult{}, err
-	}
-	defer res.Close()
-	if res.Empty() {
-		panic("Prune result is empty")
-	}
-
-	var rel engine.Relation
-	res.Iter(
-		func(
-			partition partition.Partition,
-			bat *batch.Batch,
-		) bool {
-			_, _, rel, err = op.raw.Engine.GetRelationById(
-				proc.Ctx,
-				proc.GetTxnOperator(),
-				partition.PartitionID,
-			)
-			if err != nil {
-				return false
-			}
-
-			// mapping all main table and index table to partition's.
-			// Clone each context to avoid mutating shared plan objects
-			// that may be read concurrently by other operators.
-			cloned := make([]*MultiUpdateCtx, len(op.raw.MultiUpdateCtx))
-			for i, c := range op.raw.MultiUpdateCtx {
-				r := rel
-				if features.IsIndexTable(op.rawTableFlags[i]) {
-					r, err = op.getPartitionIndex(
-						proc,
-						op.rawTableIDs[i],
-						partition.PartitionID,
-						rel,
-					)
-					if err != nil {
-						return false
-					}
-				}
-
-				cloned[i] = c.clone()
-				cloned[i].ObjRef.ObjName = r.GetTableName()
-				cloned[i].TableDef = r.GetTableDef(proc.Ctx)
-			}
-			op.raw.MultiUpdateCtx = cloned
-			op.raw.resetMultiUpdateCtxs()
-			if err = op.raw.resetMultiSources(proc); err != nil {
-				return false
-			}
-			op.raw.input = vm.CallResult{Batch: bat}
-
-			_, err = op.raw.Call(proc)
-			return err == nil
-		},
-	)
-	if err != nil {
+	if err := op.writePartitions(proc, input.Batch); err != nil {
 		return vm.CallResult{}, err
 	}
 	return input, nil
+}
+
+// Both local and S3 writes consume the same projected row images. Only
+// key-changing UPDATE has both an old projection and a new insert image.
+func (op *PartitionMultiUpdate) writePartitions(proc *process.Process, input *batch.Batch) error {
+	main := op.raw.MultiUpdateCtx[0]
+	if len(main.InsertCols) == 0 {
+		return op.writeImage(proc, input, main.PartitionCols, actionDelete)
+	}
+	action := actionUpdate
+	if len(main.PartitionCols) > 0 {
+		if err := op.writeImage(proc, input, main.PartitionCols, actionDelete); err != nil {
+			return err
+		}
+		action = actionInsert
+	}
+
+	// InsertCols maps table ordinals to absolute batch slots. Keep the
+	// full-row fast path when the partition inputs are already in place.
+	var slots []int
+	if len(op.meta.Partitions) > 0 && (main.InsertCols[0] != 0 || !isContiguousMapping(main.InsertCols)) {
+		positions := sqlplan.PartitionColumnPositions(op.meta.Partitions[0].Expr)
+		slots = make([]int, len(positions))
+		for i, pos := range positions {
+			if pos < 0 || int(pos) >= len(main.InsertCols) {
+				return moerr.NewInternalErrorf(proc.Ctx, "missing insert partition column %d", pos)
+			}
+			slots[i] = main.InsertCols[pos]
+		}
+	}
+	return op.writeImage(proc, input, slots, action)
+}
+
+func (op *PartitionMultiUpdate) writeImage(proc *process.Process, input *batch.Batch, slots []int, action actionType) error {
+	res, err := partitionprune.PruneProjected(proc, input, op.meta, slots)
+	if err != nil {
+		return err
+	}
+	defer res.Close()
+
+	// The physical contexts are private to this call. Keep the logical
+	// projections intact for the second image, later batches and Reset.
+	raw := op.raw
+	original, infos, mainTable := raw.MultiUpdateCtx, raw.ctr.updateCtxInfos, raw.mainTable
+	defer func() {
+		raw.MultiUpdateCtx, raw.ctr.updateCtxInfos, raw.mainTable = original, infos, mainTable
+		raw.input = vm.CallResult{}
+	}()
+	raw.delegated = true
+	res.Iter(func(pt partition.Partition, bat *batch.Batch) bool {
+		var rel engine.Relation
+		_, _, rel, err = raw.Engine.GetRelationById(proc.Ctx, proc.GetTxnOperator(), pt.PartitionID)
+		if err != nil {
+			return false
+		}
+		cloned := make([]*MultiUpdateCtx, len(original))
+		for i, c := range original {
+			r := rel
+			if features.IsIndexTable(c.TableDef.FeatureFlag) {
+				r, err = op.getPartitionIndex(proc, c.TableDef.TblId, pt.PartitionID, rel)
+				if err != nil {
+					return false
+				}
+			}
+			cloned[i] = c.clone()
+			cloned[i].ObjRef.ObjName = r.GetTableName()
+			cloned[i].TableDef = r.GetTableDef(proc.Ctx)
+			switch action {
+			case actionDelete:
+				cloned[i].InsertCols = nil
+			case actionInsert:
+				cloned[i].DeleteCols = nil
+			}
+		}
+		raw.MultiUpdateCtx = cloned
+		raw.resetMultiUpdateCtxs()
+		if err = raw.resetMultiSources(proc); err != nil {
+			return false
+		}
+		raw.mainTable = pt.PartitionID
+		raw.input = vm.CallResult{Batch: bat}
+		_, err = raw.Call(proc)
+		return err == nil
+	})
+	return err
 }
 
 func (op *PartitionMultiUpdate) writeS3(
@@ -267,71 +294,7 @@ func (op *PartitionMultiUpdate) writeS3(
 			continue
 		}
 
-		pos := int32(-1)
-		if len(op.raw.MultiUpdateCtx[0].PartitionCols) > 0 {
-			pos = int32(op.raw.MultiUpdateCtx[0].PartitionCols[0])
-		}
-		res, err := partitionprune.Prune(proc, input.Batch, op.meta, pos)
-		if err != nil {
-			return vm.CallResult{}, err
-		}
-		if res.Empty() {
-			panic("Prune result is empty")
-		}
-
-		var rel engine.Relation
-		res.Iter(
-			func(
-				partition partition.Partition,
-				bat *batch.Batch,
-			) bool {
-				_, _, rel, err = op.raw.Engine.GetRelationById(
-					proc.Ctx,
-					proc.GetTxnOperator(),
-					partition.PartitionID,
-				)
-				if err != nil {
-					return false
-				}
-
-				old := op.raw.MultiUpdateCtx
-				new := make([]*MultiUpdateCtx, 0, len(old))
-
-				// mapping all main table and index table to partition's.
-				for i, c := range op.raw.MultiUpdateCtx {
-					r := rel
-					if features.IsIndexTable(op.rawTableFlags[i]) {
-						r, err = op.getPartitionIndex(
-							proc,
-							op.rawTableIDs[i],
-							partition.PartitionID,
-							rel,
-						)
-						if err != nil {
-							return false
-						}
-					}
-
-					newC := c.clone()
-					newC.ObjRef.ObjName = r.GetTableName()
-					newC.TableDef = r.GetTableDef(proc.Ctx)
-					new = append(new, newC)
-				}
-				op.raw.MultiUpdateCtx = new
-
-				op.raw.resetMultiUpdateCtxs()
-				if err = op.raw.resetMultiSources(proc); err != nil {
-					return false
-				}
-				op.raw.mainTable = partition.PartitionID
-				op.raw.input = vm.CallResult{Batch: bat}
-
-				_, err = op.raw.Call(proc)
-				return err == nil
-			},
-		)
-		res.Close()
-		if err != nil {
+		if err := op.writePartitions(proc, input.Batch); err != nil {
 			return vm.CallResult{}, err
 		}
 	}
@@ -472,7 +435,8 @@ func (op *PartitionMultiUpdate) getS3Writer(
 	id uint64,
 ) (*s3WriterDelegate, error) {
 	var err error
-	w, ok := op.writers[id]
+	key := partitionWriterKey{tableID: id, deleteOnly: len(op.raw.MultiUpdateCtx[0].InsertCols) == 0}
+	w, ok := op.writers[key]
 	if !ok {
 		w, err = newS3Writer(sid, op.raw)
 		if err != nil {
@@ -481,7 +445,7 @@ func (op *PartitionMultiUpdate) getS3Writer(
 		w.reclaimSiblings = func(proc *process.Process, analyzer process.Analyzer) error {
 			return op.reclaimSiblingWriters(proc, analyzer, w)
 		}
-		op.writers[id] = w
+		op.writers[key] = w
 	}
 	return w, nil
 }

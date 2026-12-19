@@ -67,7 +67,7 @@ func TestPartitionMultiUpdateSetRejectZeroTemporalUpdatesWriters(t *testing.T) {
 	free := &s3WriterDelegate{}
 	op := &PartitionMultiUpdate{
 		raw:         &MultiUpdate{},
-		writers:     map[uint64]*s3WriterDelegate{1: active},
+		writers:     map[partitionWriterKey]*s3WriterDelegate{{tableID: 1}: active},
 		freeWriters: []*s3WriterDelegate{free},
 	}
 
@@ -273,4 +273,37 @@ func TestMultiUpdateCtxClonePartitionCols(t *testing.T) {
 	require.NotSame(t, original.TableDef, cloned.TableDef)
 	cloned.ObjRef.ObjName = "modified"
 	require.Equal(t, "t1", original.ObjRef.ObjName, "original ObjRef should be unchanged")
+}
+
+// A key change can send deletes and inserts to the same partition. Each
+// S3 writer captures its projections at creation and reuses them on later calls.
+func TestPartitionWriterProjectionIsolation(t *testing.T) {
+	_, ctrl, proc := prepareTestCtx(t, true)
+	t.Cleanup(proc.Free)
+	fs := proc.GetFileService()
+	t.Cleanup(func() { fs.Close(t.Context()) })
+	ctxs := prepareTestUpdateMultiUpdateCtx(false, false)
+	raw := buildTestCase(ctxs, prepareTestEng(ctrl, false), nil, 0, UpdateWriteS3, false).op
+	op := &PartitionMultiUpdate{raw: raw, writers: make(map[partitionWriterKey]*s3WriterDelegate)}
+	t.Cleanup(func() { op.Free(proc, false, nil) })
+	require.NoError(t, raw.Prepare(proc))
+	get := func(deleteOnly bool) *s3WriterDelegate {
+		t.Helper()
+		c := ctxs[0].clone()
+		if deleteOnly {
+			c.InsertCols = nil
+		} else {
+			c.DeleteCols = nil
+		}
+		raw.MultiUpdateCtx = []*MultiUpdateCtx{c}
+		w, err := op.getS3Writer(proc.GetService(), 42)
+		require.NoError(t, err)
+		return w
+	}
+	deletes, inserts := get(true), get(false)
+	require.NotSame(t, deletes, inserts)
+	require.Equal(t, actionDelete, deletes.action)
+	require.Equal(t, actionInsert, inserts.action)
+	require.Same(t, deletes, get(true))
+	require.Same(t, inserts, get(false))
 }

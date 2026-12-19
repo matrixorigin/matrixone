@@ -192,7 +192,7 @@ func TestLinearPartitionFilterMatchesHashAndKey(t *testing.T) {
 func TestPartitionColumnRemapRepeatedOperands(t *testing.T) {
 	col := func(pos int32) *plan.Expr { return makeEqualExpr(pos, 0).GetF().Args[0] }
 	expr := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Args: []*plan.Expr{col(0), col(1), col(0)}}}}
-	mustReplaceColPos(expr, 3)
+	require.NoError(t, bindPartitionSlots(expr, map[int32]int{0: 3, 1: 1}, 4))
 	for i, want := range []int32{3, 1, 3} {
 		require.Equal(t, want, expr.GetF().Args[i].GetCol().ColPos)
 	}
@@ -1605,6 +1605,73 @@ func TestIntersectSortedSlices(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got := intersectSortedSlices(tt.slice1, tt.slice2)
 			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestProjectedCompoundPartitionRows(t *testing.T) {
+	for _, method := range []string{"hash", "linear hash"} {
+		t.Run(method, func(t *testing.T) {
+			mp := mpool.MustNewZeroNoFixed()
+			proc := process.NewTopProcess(t.Context(), mp, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+			t.Cleanup(func() { proc.Free(); require.Zero(t, mp.CurrNB()) })
+			stmt, err := mysql.ParseOne(t.Context(), "create table t(a bigint,x int,y int,z int,b bigint) partition by "+method+"(abs(a)+abs(b)) partitions 3", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			built, err := plan2.BuildPlan(plan2.NewMockOptimizer(false).CurrentContext(), stmt, false)
+			require.NoError(t, err)
+			meta := partition.PartitionMetadata{}
+			for i, def := range built.GetDdl().GetCreateTable().TableDef.Partition.PartitionDefs {
+				shifted := plan2.DeepCopyExpr(def.Def)
+				require.NoError(t, bindPartitionSlots(shifted, map[int32]int{0: 1, 4: 5}, 6))
+				meta.Partitions = append(meta.Partitions, partition.Partition{Position: uint32(i), Expr: def.Def, ExprWithRowID: shifted})
+			}
+			before, err := meta.Marshal()
+			require.NoError(t, err)
+			full := batch.NewWithSize(6)
+			defer full.Clean(mp)
+			for i := 0; i < 5; i++ {
+				full.Vecs[i] = vector.NewVec(types.T_int64.ToType())
+			}
+			full.Vecs[5] = vector.NewVec(types.T_Rowid.ToType())
+			for i, row := range [][5]int64{{7, 0, 0, 0, 7}, {-7, 9, 0, 0, 2}, {9, 4, 0, 0, -5}, {8, 1, 0, 0, 3}} {
+				for j, v := range row {
+					require.NoError(t, vector.AppendFixed(full.Vecs[j], v, false, mp))
+				}
+				require.NoError(t, vector.AppendFixed(full.Vecs[5], types.Rowid{byte(i)}, false, mp))
+			}
+			full.SetRowCount(4)
+			route := func(cols, slots []int, rowID int) map[byte]uint32 {
+				t.Helper()
+				result, err := PruneProjected(proc, full.SelectColumns(cols, nil), meta, slots)
+				require.NoError(t, err)
+				defer result.Close()
+				rows := make(map[byte]uint32)
+				result.Iter(func(pt partition.Partition, bat *batch.Batch) bool {
+					for _, rid := range vector.MustFixedColNoTypeCheck[types.Rowid](bat.Vecs[rowID]) {
+						require.NotContains(t, rows, rid[0])
+						rows[rid[0]] = pt.Position
+					}
+					return true
+				})
+				require.Len(t, rows, 4)
+				return rows
+			}
+			want := route([]int{0, 1, 2, 3, 4, 5}, nil, 5)
+			require.Equal(t, want, route([]int{5, 0, 1, 2, 3, 4}, nil, 0))
+			require.Equal(t, want, route([]int{4, 0, 5}, []int{1, 0}, 2))
+			require.Equal(t, want, route([]int{5, 4, 0}, []int{2, 1}, 0))
+			require.Equal(t, want, route([]int{0, 4, 2, 5, 1}, []int{0, 1}, 3))
+			short := full.SelectColumns([]int{0, 1, 5}, nil)
+			_, err = PrunePartitionByExpr(proc, short, meta.Partitions[0], 0)
+			require.ErrorContains(t, err, "missing partition column")
+			_, err = PruneProjected(proc, short, meta, []int{0})
+			require.ErrorContains(t, err, "expected 2 partition inputs")
+			_, err = PruneProjected(proc, short, meta, []int{0, 4})
+			require.ErrorContains(t, err, "invalid partition slot")
+			after, err := meta.Marshal()
+			require.NoError(t, err)
+			require.Equal(t, before, after)
 		})
 	}
 }

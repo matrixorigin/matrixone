@@ -231,7 +231,7 @@ func TestPartitionWriterCleanupCoversBuildAndPartialEval(t *testing.T) {
 		}
 		raw := NewArgument()
 		t.Cleanup(raw.Release)
-		op := &PartitionMultiUpdate{raw: raw, writers: map[uint64]*s3WriterDelegate{99: build}, freeWriters: []*s3WriterDelegate{eval}, affectedRows: 3}
+		op := &PartitionMultiUpdate{raw: raw, writers: map[partitionWriterKey]*s3WriterDelegate{{tableID: 99}: build}, freeWriters: []*s3WriterDelegate{eval}, affectedRows: 3}
 		if reset {
 			op.Reset(proc, true, context.Canceled)
 			require.Equal(t, uint64(3), op.affectedRows, "Compile reads the result after Scope.Run resets writers")
@@ -269,7 +269,7 @@ func TestPartitionReplayRetiresAllSourceCredits(t *testing.T) {
 			raw.Action = UpdateWriteS3
 			raw.OpAnalyzer = process.NewTempAnalyzer()
 			raw.ctr.state = vm.Build
-			op := &PartitionMultiUpdate{raw: raw, writers: make(map[uint64]*s3WriterDelegate)}
+			op := &PartitionMultiUpdate{raw: raw, writers: make(map[partitionWriterKey]*s3WriterDelegate)}
 			t.Cleanup(func() { op.Free(proc, false, nil) })
 			raw.getFlushableS3WriterFunc = op.getFlushableS3Writer
 			child := colexec.NewMockOperator().WithBatchs(nil)
@@ -290,7 +290,7 @@ func TestPartitionReplayRetiresAllSourceCredits(t *testing.T) {
 				w.deleteFutureBytes = make([]int64, 1)
 				w.deleteKeys = make([]*deleteKeySet, 1)
 				w.action = actionDelete
-				op.writers[uint64(99+p)] = w
+				op.writers[partitionWriterKey{tableID: uint64(99 + p)}] = w
 				writers = append(writers, w)
 				key := strings.Repeat(string(rune('a'+p)), 200<<10)
 				keys[uint64(99+p)] = key

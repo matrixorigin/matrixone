@@ -3010,3 +3010,87 @@ func TestCheckNoNeedCastTemporalScalePrecision(t *testing.T) {
 	require.False(t, checkNoNeedCast(dt6, dt0, &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Datetimeval{Datetimeval: int64(dtFrac)}}}}))
 	require.True(t, checkNoNeedCast(dt0, dt3, &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Datetimeval{Datetimeval: int64(dtExact)}}}}))
 }
+
+func TestCompoundPartitionDMLProjection(t *testing.T) {
+	for _, method := range []string{"hash", "linear hash"} {
+		t.Run(method, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			build := func(sql string) *plan.Plan {
+				t.Helper()
+				stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				built, err := BuildPlan(mock.CurrentContext(), stmt, false)
+				require.NoError(t, err, sql)
+				return built
+			}
+			def := build("create table route_t(x int,y int,a bigint,z int,b bigint) partition by " + method + "(abs(a)+abs(b)) partitions 3").GetDdl().GetCreateTable().TableDef
+			require.Equal(t, []int32{2, 4}, partitionColumns(def))
+			def.TblId = 34361
+			def.TableType = catalog.SystemOrdinaryRel
+			def.Cols = append(def.Cols, &plan.ColDef{Name: catalog.Row_ID, OriginName: catalog.Row_ID, Hidden: true, Typ: plan.Type{Id: int32(types.T_Rowid)}, Default: &plan.Default{}})
+			def.Name2ColIndex = make(map[string]int32)
+			for i, c := range def.Cols {
+				c.ColId = uint64(i)
+				def.Name2ColIndex[c.Name] = int32(i)
+			}
+			mock.ctxt.tables[def.Name] = def
+			mock.ctxt.objects[def.Name] = &plan.ObjectRef{Obj: int64(def.TblId), SchemaName: "tpch", ObjName: def.Name}
+			mock.ctxt.id2name[def.TblId] = def.Name
+			check := func(sql string, locking bool) *plan.UpdateCtx {
+				t.Helper()
+				var dml *plan.UpdateCtx
+				var locked bool
+				for _, node := range build(sql).GetQuery().Nodes {
+					for _, lock := range node.LockTargets {
+						if lock.TableId == def.TblId {
+							locked = true
+							require.False(t, lock.HasPartitionCol, sql)
+						}
+					}
+					if node.NodeType == plan.Node_MULTI_UPDATE {
+						dml = node.UpdateCtxList[0]
+					}
+				}
+				if locking {
+					require.True(t, locked, sql)
+				}
+				return dml
+			}
+			require.Nil(t, check("select x from route_t where a=7 for update", true))
+			del := check("delete from route_t where a=7", true)
+			require.NotNil(t, del)
+			require.Len(t, del.PartitionCols, 2)
+			require.Equal(t, int32(0), del.PartitionCols[0].ColPos)
+			require.Equal(t, int32(1), del.PartitionCols[1].ColPos)
+			insertPlan := build("insert into route_t(b,a) values(4,7)").GetQuery()
+			var insertNode *plan.Node
+			var insertCtx *plan.UpdateCtx
+			for _, node := range insertPlan.Nodes {
+				if node.NodeType == plan.Node_INSERT {
+					insertNode = node
+				}
+				if node.NodeType == plan.Node_MULTI_UPDATE && len(node.UpdateCtxList) > 0 {
+					insertCtx = node.UpdateCtxList[0]
+				}
+			}
+			if insertNode != nil {
+				require.NotNil(t, insertNode.InsertCtx)
+				require.Greater(t, len(insertNode.ProjectList), 4)
+			} else {
+				require.NotNil(t, insertCtx)
+				require.Greater(t, len(insertCtx.InsertCols), 4)
+			}
+			update := check("update route_t set x=3 where a=7", false)
+			require.NotNil(t, update)
+			require.Empty(t, update.PartitionCols)
+			require.Greater(t, len(update.InsertCols), 4)
+			require.NotEqual(t, update.InsertCols[2], update.InsertCols[4])
+			move := check("update route_t set b=b+1 where a=7", true)
+			require.NotNil(t, move)
+			require.Len(t, move.PartitionCols, 2)
+			require.Equal(t, move.InsertCols[2].ColPos, move.PartitionCols[0].ColPos)
+			require.NotEqual(t, move.InsertCols[4].ColPos, move.PartitionCols[1].ColPos)
+		})
+	}
+}

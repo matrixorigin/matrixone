@@ -1355,6 +1355,12 @@ func buildCreateTable(
 		if err != nil {
 			return nil, err
 		}
+		if stmt.PartitionOption != nil && len(stmt.InheritedGenerated) > 0 {
+			// Physical CREATE reparses RawSQL without inherited options. Give
+			// it the same bound declarations as the catalog, after recovery
+			// of any legacy generated-column placeholders.
+			createTable.RawSQL = createSQL
+		}
 		properties := []*plan.Property{
 			{
 				Key:   catalog.SystemRelAttr_Kind,
