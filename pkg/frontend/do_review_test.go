@@ -27,6 +27,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -370,6 +371,77 @@ func TestStagedSetAutocommitAndGlobal(t *testing.T) {
 			checkAutocommit(1)
 			require.Equal(t, int64(19), ses.gSysVars.Get("lock_wait_timeout"))
 		})
+	}
+}
+
+func TestStagedSetMixedScopeRuntimeFilterOrder(t *testing.T) {
+	for _, varName := range []string{"runtime_filter_limit_in", "runtime_filter_limit_bloom_filter"} {
+		for _, protocol := range []string{"text", "sql_prepare", "binary_prepare"} {
+			t.Run(varName+"/"+protocol, func(t *testing.T) {
+				var commitErr error
+				ses, wire := newScalarSQLTestSessionWithCommit(t, 48, func(context.Context) error {
+					return commitErr
+				})
+				ses.SetTenantInfo(getDefaultAccount())
+				params := getPu(ses.GetService()).SV
+				previousSkip := params.SkipCheckPrivilege
+				params.SkipCheckPrivilege = true
+				t.Cleanup(func() { params.SkipCheckPrivilege = previousSkip })
+
+				bh := stubGlobalSysVarPersistence(t,
+					sysVarSet{varName, int64(222)},
+					sysVarSet{varName, int64(444)},
+					sysVarSet{varName, int64(888)},
+				)
+				stubEmptyRoleRuleRows(bh, ses.GetTenantInfo())
+
+				rt := runtime.ServiceRuntime(ses.GetService())
+				preserveRuntimeFilterLimit(t, rt, varName)
+				rt.SetGlobalVariables(varName, int64(50))
+				ses.gSysVars.Set(varName, int64(50))
+				require.NoError(t, runStagedSet(t, ses, wire, "text", "set session "+varName+" = 50"))
+
+				checkState := func(wantRuntime, wantSession, wantGlobal int64) {
+					t.Helper()
+					gotRuntime, ok := rt.GetGlobalVariables(varName)
+					require.True(t, ok)
+					require.Equal(t, wantRuntime, gotRuntime)
+					gotSession, err := ses.GetSessionSysVar(varName)
+					require.NoError(t, err)
+					require.Equal(t, wantSession, gotSession)
+					require.Equal(t, wantGlobal, ses.gSysVars.Get(varName))
+				}
+
+				// SESSION before GLOBAL: GLOBAL wins the shared runtime key.
+				require.NoError(t, runStagedSet(t, ses, wire, protocol,
+					"set session "+varName+" = 111, global "+varName+" = 222"))
+				checkState(222, 111, 222)
+
+				// GLOBAL before SESSION: SESSION wins the shared runtime key.
+				require.NoError(t, runStagedSet(t, ses, wire, protocol,
+					"set global "+varName+" = 444, session "+varName+" = 333"))
+				checkState(333, 333, 444)
+
+				// Late validation failure leaves runtime, session, global, and catalog untouched.
+				catalogWrite666 := getSqlForInsertSysVarWithAccount(sysAccountID, sysAccountName, varName, "666")
+				require.Error(t, runStagedSet(t, ses, wire, protocol,
+					"set session "+varName+" = 555, global "+varName+" = 666, session time_zone = '+25:00'"))
+				checkState(333, 333, 444)
+				require.NotContains(t, bh.executedSQLs, catalogWrite666)
+
+				// Persistence failure leaves runtime, session, and global untouched.
+				scalarSQL(t, ses, wire, "set autocommit = 0")
+				requireScalarText(t, scalarSQL(t, ses, wire, "select 1"), "1")
+				require.True(t, ses.GetTxnHandler().InActiveTxn())
+				injected := moerr.NewTxnWriteConflict(t.Context(), "implicit commit")
+				commitErr = injected
+				err := runStagedSet(t, ses, wire, protocol,
+					"set session autocommit = 1, session "+varName+" = 777, global "+varName+" = 888")
+				commitErr = nil
+				require.ErrorIs(t, err, injected)
+				checkState(333, 333, 444)
+			})
+		}
 	}
 }
 

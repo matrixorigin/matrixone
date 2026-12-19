@@ -1298,9 +1298,6 @@ func doSetVar(
 	if err := ses.applyGlobalSysVars(execCtx.reqCtx, globals, commitSession); err != nil {
 		return err
 	}
-	for _, assignment := range globals {
-		applySetSystemVariableEffects(ses, execCtx, assignment.name, ses.GetGlobalSysVars(), true)
-	}
 	if autocommitChanged {
 		ses.GetTxnHandler().initAutocommit(autocommit)
 	}
@@ -1311,6 +1308,10 @@ func doSetVar(
 		case assign.SetNames:
 			ses.applySetNames(pending.charset, pending.collation)
 		case assign.Global && assign.System:
+			if !pending.skipGlobal {
+				name := canonicalSystemVariableName(assign.Name)
+				applySetSystemVariableEffects(ses, execCtx, name, pending.value, true)
+			}
 			continue
 		case assign.SetsNextTransactionReadOnly():
 			nextMode = pending.nextAccessMode
@@ -1318,7 +1319,7 @@ func doSetVar(
 		case assign.System:
 			name := canonicalSystemVariableName(assign.Name)
 			ses.applySessionSysVar(name, pending.session)
-			applySetSystemVariableEffects(ses, execCtx, name, ses.GetSessionSysVars(), false)
+			applySetSystemVariableEffects(ses, execCtx, name, pending.session.value, false)
 		default:
 			if err := ses.setUserDefinedVarWithType(assign.Name, pending.value, sql, pending.userType); err != nil {
 				return err
@@ -1359,7 +1360,7 @@ func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, g
 		if err := ses.applyGlobalSysVars(execCtx.reqCtx, []globalSysVarAssignment{{name: name, value: prepared}}, nil); err != nil {
 			return err
 		}
-		applySetSystemVariableEffects(ses, execCtx, name, ses.GetGlobalSysVars(), true)
+		applySetSystemVariableEffects(ses, execCtx, name, prepared, true)
 		return nil
 	}
 	prepared, err := ses.prepareSessionSysVar(execCtx.reqCtx, name, value)
@@ -1367,7 +1368,7 @@ func setSystemVariable(ses *Session, execCtx *ExecCtx, name string, value any, g
 		return err
 	}
 	ses.applySessionSysVar(name, prepared)
-	applySetSystemVariableEffects(ses, execCtx, name, ses.GetSessionSysVars(), false)
+	applySetSystemVariableEffects(ses, execCtx, name, prepared.value, false)
 	return nil
 }
 
@@ -1400,7 +1401,7 @@ func resolveSetNamesAssignment(ses *Session, ctx context.Context, assign *tree.V
 	return charset, collation, useDefault || defaultCollation, err
 }
 
-func applySetSystemVariableEffects(ses *Session, execCtx *ExecCtx, name string, vars *SystemVariables, global bool) {
+func applySetSystemVariableEffects(ses *Session, execCtx *ExecCtx, name string, value any, global bool) {
 	// Side effects must observe the value accepted by the variable's setter.
 	// A scalar expression (e.g. TRUE) can have a different Go type.
 	switch name {
@@ -1410,19 +1411,19 @@ func applySetSystemVariableEffects(ses *Session, execCtx *ExecCtx, name string, 
 		}
 	case "runtime_filter_limit_in", "runtime_filter_limit_bloom_filter":
 		if execCtx.migrationRuntimeVars != nil {
-			execCtx.migrationRuntimeVars[name] = vars.Get(name)
+			execCtx.migrationRuntimeVars[name] = value
 		} else {
-			runtime.ServiceRuntime(ses.service).SetGlobalVariables(name, vars.Get(name))
+			runtime.ServiceRuntime(ses.service).SetGlobalVariables(name, value)
 		}
 	case "clear_privilege_cache", "enable_privilege_cache":
-		on := SystemVariableBoolType{}.IsTrue(vars.Get(name))
+		on := SystemVariableBoolType{}.IsTrue(value)
 		if (name == "clear_privilege_cache" && on) || (name == "enable_privilege_cache" && !on) {
 			if cache := ses.GetPrivilegeCache(); cache != nil {
 				cache.invalidate()
 			}
 		}
 	case "disable_agg_statement":
-		ses.disableAgg = SystemVariableBoolType{}.IsTrue(vars.Get(name))
+		ses.disableAgg = SystemVariableBoolType{}.IsTrue(value)
 	}
 }
 
