@@ -1374,7 +1374,7 @@ func TestCreateLikePersistsReplayableIndexDeclarations(t *testing.T) {
 	}
 }
 
-func TestCreateLikeAndTruncatePreserveForeignKeyDeclarations(t *testing.T) {
+func TestCreateLikeOmitsForeignKeysAndTruncatePreservesThem(t *testing.T) {
 	for _, tc := range []struct {
 		name, constraint string
 	}{
@@ -1413,35 +1413,43 @@ func TestCreateLikeAndTruncatePreserveForeignKeyDeclarations(t *testing.T) {
 				require.Equal(t, "fk two words", symbol)
 			}
 
-			reopen := func(def *TableDef) *TableDef {
+			reopen := func(def *TableDef, withFK bool) *TableDef {
 				t.Helper()
 				saved := persistedReplayCreateSQL(t, def)
-				require.Contains(t, saved, "`"+symbol+"`")
+				require.Equal(t, withFK, strings.Contains(saved, "`"+symbol+"`"), saved)
 				resolved := build(saved)
 				resolved.Createsql, resolved.DbName = saved, "tpch"
-				require.Len(t, resolved.Fkeys, 1)
-				require.Equal(t, symbol, resolved.Fkeys[0].Name)
-				require.Equal(t, parent.TblId, resolved.Fkeys[0].ForeignTbl)
-				mock.ctxt.tables["clone_t"] = resolved
-				mock.ctxt.objects["clone_t"] = &ObjectRef{ObjName: "clone_t", SchemaName: "tpch"}
+				if withFK {
+					require.Len(t, resolved.Fkeys, 1)
+					require.Equal(t, symbol, resolved.Fkeys[0].Name)
+					require.Equal(t, parent.TblId, resolved.Fkeys[0].ForeignTbl)
+				} else {
+					require.Empty(t, resolved.Fkeys)
+				}
+				mock.ctxt.tables[def.Name] = resolved
+				mock.ctxt.objects[def.Name] = &ObjectRef{ObjName: def.Name, SchemaName: "tpch"}
 
-				full, err := runOneStmt(mock, t, "show full columns from clone_t like 'v'")
+				full, err := runOneStmt(mock, t, "show full columns from "+def.Name+" like 'v'")
 				require.NoError(t, err)
 				require.True(t, queryContainsStringLiteral(full.GetQuery(), "utf8mb4_spanish_ci"))
 				ddl, stmt, err := constructShowCreateTableSQL(ctx, resolved, nil)
 				require.NoError(t, err)
 				defer stmt.Free()
-				require.Contains(t, ddl, "CONSTRAINT `"+symbol+"`")
+				require.Equal(t, withFK, strings.Contains(ddl, "CONSTRAINT `"+symbol+"`"), ddl)
+				require.Contains(t, ddl, "`ix space`")
 				require.Contains(t, ddl, "COLLATE `utf8mb4_spanish_ci`")
-				show, err := runOneStmt(mock, t, "show create table clone_t")
+				show, err := runOneStmt(mock, t, "show create table "+def.Name)
 				require.NoError(t, err)
 				require.True(t, queryContainsStringLiteral(show.GetQuery(), ddl))
 				return resolved
 			}
-			clone := reopen(build("create table clone_t like source_t"))
-			ddl, _, err := ConstructCreateTableSQLForTruncate(ctx, clone)
-			require.NoError(t, err)
-			reopen(build(ddl))
+			like := reopen(build("create table clone_t like source_t"), false)
+			require.Len(t, source.Fkeys, 1, "LIKE must not mutate the source")
+			for _, def := range []*TableDef{source, like} {
+				ddl, _, err := ConstructCreateTableSQLForTruncate(ctx, def)
+				require.NoError(t, err)
+				reopen(build(ddl), def == source)
+			}
 		})
 	}
 }
