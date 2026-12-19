@@ -267,7 +267,7 @@ func (insert *Insert) checkExternalNotNull(proc *process.Process, bat *batch.Bat
 
 // insert_external writes a batch into a writable external table's backing file.
 // One operator instance owns one ExternalWriter and therefore one output file.
-// The file is finalized when the input stream ends (nil batch).
+// At EOF strict GROUP_CONCAT writes transfer ownership to the coordinator.
 func (insert *Insert) insert_external(proc *process.Process, analyzer process.Analyzer) (vm.CallResult, error) {
 	input, err := vm.ChildrenCall(insert.GetChildren(0), proc, analyzer)
 	if err != nil {
@@ -277,6 +277,28 @@ func (insert *Insert) insert_external(proc *process.Process, analyzer process.An
 	if input.Batch == nil {
 		// End of input: flush and finalize the file.
 		if insert.ctr.extWriter != nil {
+			if attempt := proc.GroupConcatWrites(); attempt != nil {
+				// Reset can recycle the operator before other pipelines finish.
+				writer, counters := insert.ctr.extWriter, insert.ctr.extCounter
+				ctx := insert.externalWriterContext(proc.QueryContext())
+				attempt.StageWrite(func(context.Context) error {
+					_, err := process.MeasureFilesystemWait(analyzer, func() (uint64, error) {
+						return writer.Close(ctx)
+					})
+					if err == nil && counters != nil {
+						process.HarvestExternalCounterSet(analyzer, counters)
+					}
+					return err
+				}, func(context.Context, error) error {
+					process.MeasureTerminalFilesystemWait(analyzer, func() { writer.Abort(ctx) })
+					if counters != nil {
+						process.HarvestExternalCounterSet(analyzer, counters)
+					}
+					return nil
+				})
+				insert.ctr.extWriter, insert.ctr.extCounter = nil, nil
+				return input, nil
+			}
 			ctx := insert.externalWriterContext(proc.Ctx)
 			_, cerr := process.MeasureFilesystemWait(analyzer, func() (uint64, error) {
 				return insert.ctr.extWriter.Close(ctx)
@@ -298,7 +320,13 @@ func (insert *Insert) insert_external(proc *process.Process, analyzer process.An
 	if err = insert.checkExternalNotNull(proc, input.Batch); err != nil {
 		return input, err
 	}
-	ctx := insert.externalWriterContext(proc.Ctx)
+	// The asynchronous file service write lives until Close or Abort,
+	// which can follow local pipeline cancellation at EOF.
+	parent := proc.Ctx
+	if proc.GroupConcatWrites() != nil {
+		parent = proc.QueryContext()
+	}
+	ctx := insert.externalWriterContext(parent)
 	if err = insert.ctr.extWriter.WriteBatch(ctx, input.Batch, analyzer); err != nil {
 		return input, err
 	}

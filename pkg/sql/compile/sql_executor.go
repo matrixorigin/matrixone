@@ -477,16 +477,13 @@ func (exec *txnExecutor) Exec(
 	if foundRows, ok := getInternalExecutorFoundRows(exec.ctx); ok {
 		proc.SetFoundRows(foundRows)
 	}
+	BindStatementRuntimeProfile(proc, stmts[0])
 	proc.SetWarningDiagnosticBatch(getInternalExecutorWarnings(exec.ctx))
 	// A DisableIncrStatement execution runs on the caller's transaction
 	// without opening a statement, so its compile must not advance the
 	// workspace snapshot write offset (the statement boundary).
 	proc.SetIncrStatementDisabled(exec.opts.DisableIncrStatement())
 	proc.SetResolveVariableFunc(exec.opts.ResolveVariableFunc())
-
-	if exec.opts.ResolveVariableFunc() != nil {
-		proc.SetResolveVariableFunc(exec.opts.ResolveVariableFunc())
-	}
 
 	// Propagate the "is this frontend?" signal onto the proc — same
 	// pattern as ResolveVariableFunc above. The Options default is

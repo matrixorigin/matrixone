@@ -801,6 +801,7 @@ type HavingBinder struct {
 
 type ProjectionBinder struct {
 	baseBinder
+	orderAggregates   map[string]int32
 	havingBinder      *HavingBinder
 	numericTargetType *Type
 }

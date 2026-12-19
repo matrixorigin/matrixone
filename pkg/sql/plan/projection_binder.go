@@ -69,7 +69,13 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 		return nil, newNonReversibleMySQLSpecialOrderError(b.GetContext())
 	}
 
-	if colPos, ok := b.ctx.aggregatePosition(astExpr, astStr); ok {
+	colPos, found := b.ctx.aggregatePosition(astExpr, astStr)
+	if !found && b.orderAggregates != nil {
+		if _, ok := groupConcatCall(astExpr); ok {
+			colPos, found = b.orderAggregates[groupConcatProjectionKey(astExpr)]
+		}
+	}
+	if found {
 		return &plan.Expr{
 			Typ: b.ctx.aggregates[colPos].Typ,
 			Expr: &plan.Expr_Col{

@@ -30,11 +30,11 @@ func FlushAggregate(proc *process.Process, agg aggexec.AggFuncExec) ([]*vector.V
 		return aggexec.FlushWithContext(proc.Ctx, agg)
 	}
 	warnings := proc.GetWarningDiagnosticBatch()
-	strict := proc.StrictDataWrite()
+	strict := proc.GroupConcatAttempt()
 	// A strict write always needs the first cut, even with no warning
 	// batch or max_error_count = 0.
 	limit := 1
-	if !strict {
+	if strict == nil {
 		if warnings == nil {
 			return aggexec.FlushWithContext(proc.Ctx, agg)
 		}
@@ -44,10 +44,10 @@ func FlushAggregate(proc *process.Process, agg aggexec.AggFuncExec) ([]*vector.V
 	if err != nil || cuts.Count == 0 {
 		return vecs, err
 	}
-	if strict {
+	if strict != nil {
 		// Let downstream assignment errors take precedence. The operator
 		// still owns the result vectors and their allocation pool.
-		proc.RecordGroupConcatCut(cuts.Rows[0])
+		strict.Report(cuts.Rows[0], true)
 		return vecs, nil
 	}
 	for _, row := range cuts.Rows {
@@ -56,7 +56,7 @@ func FlushAggregate(proc *process.Process, agg aggexec.AggFuncExec) ([]*vector.V
 		})
 	}
 	if omitted := cuts.Count - uint64(len(cuts.Rows)); omitted > 0 {
-		warnings.AppendBatch(omitted, nil)
+		warnings.AppendRemoteWarnings(omitted, nil, nil, omitted)
 	}
 	return vecs, nil
 }

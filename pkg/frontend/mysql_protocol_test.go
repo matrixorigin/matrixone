@@ -6237,3 +6237,56 @@ func TestDatetimeExactSecondWireRowsKeepDeclaredScale(t *testing.T) {
 		})
 	}
 }
+
+func TestGroupConcatReturningWarningCount(t *testing.T) {
+	for _, cmd := range []CommandType{COM_QUERY, COM_STMT_EXECUTE} {
+		for _, cap := range []uint32{CLIENT_PROTOCOL_41, CLIENT_PROTOCOL_41 | CLIENT_DEPRECATE_EOF} {
+			t.Run(fmt.Sprintf("%d-%d", cmd, cap), func(t *testing.T) {
+				ses := newSes(gomock.NewController(t))
+				defer ses.Close()
+				ses.SetCmd(cmd)
+				ses.txnHandler = &TxnHandler{}
+				ses.SetMysqlResultSet(&MysqlResultSet{})
+				ses.errInfo = &errInfo{total: 1, maxCnt: 0}
+				wire := &prepareResponseCaptureConn{}
+				ioSession, err := NewIOSession(wire, getPu(""), "")
+				require.NoError(t, err)
+				defer ioSession.Close()
+				proto := NewMysqlClientProtocol("", 42, ioSession, 1024, getPu("").SV)
+				proto.SetSession(ses)
+				proto.capability = cap
+				proc := testutil.NewProcess(t)
+				defer proc.Free()
+				spool := &returningSpool{}
+				defer func() { require.NoError(t, spool.Close()) }()
+				require.NoError(t, spool.BeginAttempt(proc.Ctx, 0, proc))
+				require.NoError(t, spool.SealAttempt(0))
+				col := &MysqlColumn{}
+				col.SetName("g")
+				col.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
+				state := &returningState{spool: spool, columns: []any{col}, affectedRows: 3}
+				exec := &ExecCtx{reqCtx: proc.Ctx, ses: ses, stmt: &tree.Insert{}, proc: proc, returning: state}
+				resp := NewMysqlResp(proto)
+				require.NoError(t, resp.respDeferredResultRow(ses, exec))
+				pkts := splitProtocolPackets(t, wire.writes)
+				require.NotEmpty(t, pkts)
+				end := pkts[len(pkts)-1]
+				require.Equal(t, byte(0xfe), end[0])
+				offset := 1
+				if cap&CLIENT_DEPRECATE_EOF != 0 {
+					require.EqualValues(t, 3, end[1])
+					offset = 5
+				}
+				require.EqualValues(t, 1, binary.LittleEndian.Uint16(end[offset:]))
+				require.NotZero(t, binary.LittleEndian.Uint16(end[3:])&SERVER_MORE_RESULTS_EXISTS)
+				ses.resetDiagnostics()
+				wire.writes = nil
+				exec.stmt, exec.isLastStmt = &tree.Select{}, true
+				require.NoError(t, resp.respStreamResultRow(ses, exec))
+				end = splitProtocolPackets(t, wire.writes)[0]
+				require.Zero(t, binary.LittleEndian.Uint16(end[offset:]))
+				require.Zero(t, binary.LittleEndian.Uint16(end[3:])&SERVER_MORE_RESULTS_EXISTS)
+			})
+		}
+	}
+}

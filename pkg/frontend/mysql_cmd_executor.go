@@ -356,37 +356,11 @@ func redactStatementTextForLogging(statement tree.Statement, text string) string
 }
 
 func isIgnoreStatement(statement tree.Statement) bool {
-	switch stmt := statement.(type) {
-	case *tree.Insert:
-		return len(stmt.OnDuplicateUpdate) == 1 && stmt.OnDuplicateUpdate[0] == nil
-	case *tree.Update:
-		return stmt.Ignore
-	case *tree.Load:
-		return isLoadDataIgnore(stmt)
-	default:
-		return false
-	}
-}
-
-func isLoadDataIgnore(stmt *tree.Load) bool {
-	if stmt == nil {
-		return false
-	}
-	_, ok := stmt.DuplicateHandling.(*tree.DuplicateKeyIgnore)
-	return ok
+	return compile.StatementIgnoresErrors(statement)
 }
 
 func refreshProcessStmtProfileForPreparedStmt(proc *process.Process, statement tree.Statement) {
-	if proc == nil || statement == nil {
-		return
-	}
-
-	stmtProfile := proc.GetStmtProfile()
-	stmtProfile.SetStatementRuntimeProfile(
-		getStatementType(statement).GetStatementType(),
-		getStatementType(statement).GetQueryType(),
-		isIgnoreStatement(statement),
-	)
+	compile.BindStatementRuntimeProfile(proc, statement)
 }
 
 var RecordParseErrorStatement = func(ctx context.Context, ses *Session, proc *process.Process, envBegin time.Time,

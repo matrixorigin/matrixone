@@ -2666,6 +2666,17 @@ func TestGroupConcatWarningIdentity(t *testing.T) {
 		calls int
 	}{
 		{"select group_concat(n_name), hex(group_concat(n_name)) from nation", 2},
+		{"select distinct hex(group_concat(n_name)) from nation order by HEX(GROUP_CONCAT(n_name))", 1},
+		{"select distinct lower(hex(group_concat(n_name))) from nation group by n_regionkey order by lower(hex(group_concat(n_name)))", 1},
+		{"select group_concat(n_name) from nation order by hex(group_concat(n_name))", 1},
+		{"select hex(group_concat(n_name)) from nation order by lower(hex(group_concat(nation.n_name)))", 1},
+		{"select group_concat(n_name) from nation group by n_regionkey order by hex(group_concat(n_name))", 2},
+		{"select group_concat(n_name) as g from nation group by n_regionkey order by hex(g)", 1},
+		{"select hex(group_concat(n_name)) as g from nation order by 1", 1},
+		{"select group_concat(n_name) from nation order by hex(group_concat('n_name'))", 2},
+		{"select group_concat('A') from nation order by hex(group_concat('a'))", 2},
+		{"select group_concat(n_name) from nation order by hex(group_concat(`nation`.`n_name`))", 1},
+		{"select group_concat(n_name),group_concat(n_name) from nation order by lower(hex(group_concat(n_name)))", 2},
 		{"select group_concat(n_name) as g from nation having length(g)>0 order by g", 1},
 		{"select group_concat(n_name order by n_name) as g from nation order by 1", 1},
 		{"select group_concat(n_name order by n_nationkey) as g from nation order by group_concat(n_name order by n_nationkey)", 1},
@@ -5960,4 +5971,15 @@ func TestNormalizeGroupingSetDistinctProjectsTypedNull(t *testing.T) {
 	_, err := runOneStmt(mock, t,
 		"select distinct snapshot_id from mo_catalog.mo_snapshots group by snapshot_id with rollup")
 	require.NoError(t, err, "UUID grouping-set DISTINCT must build without an ANY-to-UUID cast")
+}
+
+func TestGroupConcatOrderByDistinctParameters(t *testing.T) {
+	ctx := NewMockOptimizer(true).CurrentContext()
+	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL,
+		"select group_concat(concat(n_name, ?)) from nation order by hex(group_concat(concat(n_name, ?)))", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	p, err := BuildPlan(ctx, stmt, true)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, p.GetQuery().WarningExpressionCount)
 }

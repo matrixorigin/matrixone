@@ -565,3 +565,51 @@ func (op *stopWithDataOperator) Reset(proc *process.Process, pipelineFailed bool
 func (op *stopWithDataOperator) Free(proc *process.Process, pipelineFailed bool, err error) {}
 
 func (op *stopWithDataOperator) Release() {}
+
+func TestGroupConcatIcebergPublication(t *testing.T) {
+	proc := testutil.NewProc(t)
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", false)
+	proc.Base.SessionInfo.SqlMode = "STRICT_TRANS_TABLES"
+	for _, last := range []bool{false, true} {
+		for _, cut := range []bool{true, false} {
+			proc.BeginGroupConcatAttempt()
+			attempt := proc.GroupConcatAttempt()
+			require.NotNil(t, attempt)
+			coord := &testCoordinator{}
+			op := NewArgument(AppendRequest{Operation: OperationAppend}).WithCoordinator(coord)
+			bat := testBatchWithRows(proc, 1)
+			if last {
+				bat.SetLast()
+			}
+			child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat})
+			op.AppendChild(child)
+			require.NoError(t, op.Prepare(proc))
+			_, err := op.Call(proc)
+			require.NoError(t, err)
+			if !last {
+				_, err = op.Call(proc)
+				require.NoError(t, err)
+			}
+			op.Reset(proc, false, nil)
+			op.Free(proc, false, nil)
+			child.Free(proc, false, nil)
+			require.Equal(t, []int{1}, coord.appendRows)
+			require.Zero(t, coord.commitCalls)
+			require.Zero(t, coord.abortCalls)
+			if cut {
+				attempt.Report(1, true)
+			}
+			err = attempt.FinishWrites(proc.QueryContext(), proc.GroupConcatCutError())
+			if cut {
+				require.EqualError(t, err, "Row 1 was cut by GROUP_CONCAT()")
+				require.Zero(t, coord.commitCalls)
+				require.Equal(t, 1, coord.abortCalls)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, 1, coord.commitCalls)
+				require.Zero(t, coord.abortCalls)
+			}
+		}
+	}
+}

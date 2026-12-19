@@ -1165,6 +1165,9 @@ func TestGroupConcatStatementDiagnostics(t *testing.T) {
 		limit            int
 		wantError        bool
 	}{
+		{"strict delete", "Delete", "TRADITIONAL", false, 0, true},
+		{"delete ignore", "Delete", "STRICT_TRANS_TABLES", true, 1, false},
+		{"strict replace", "Replace", "STRICT_TRANS_TABLES", false, 0, true},
 		{"strict without batch", "Insert", "STRICT_TRANS_TABLES", false, -1, true},
 		{"strict zero retention", "Insert", "STRICT_ALL_TABLES", false, 0, true},
 		{"strict populated batch", "Update", "STRICT_TRANS_TABLES", false, 1, true},
@@ -1191,6 +1194,7 @@ func TestGroupConcatStatementDiagnostics(t *testing.T) {
 				proc.SetWarningDiagnosticBatch(warnings)
 				defer warnings.Discard()
 			}
+			proc.BeginGroupConcatAttempt()
 			// Use the group operator's own pool and a child pipeline, as in
 			// INSERT ... SELECT. The coordinator sees the cut after flush.
 			worker := proc.NewContextChildProc(0)

@@ -278,12 +278,13 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 			runC.Release()
 		}
 	}()
+	succeeded := false
 	defer func() {
 		if runC != nil {
 			// runOnce joins its local scopes and their remote senders before it
 			// returns. Do not cancel unrelated SQL in the same transaction just
 			// to publish this attempt's diagnostics.
-			runC.finishWarnings(true)
+			runC.finishRunWarnings(succeeded)
 			runC.restoreWarningBindings()
 		}
 	}()
@@ -417,6 +418,9 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 			if c.resultSink != nil || hadWarnings {
 				panicErr = errors.Join(panicErr, c.cancelAndWaitRunningSQL(&attemptRemoteWait))
 			}
+			if runC != nil {
+				panicErr = runC.proc.GroupConcatAttempt().FinishWrites(execTopContext, panicErr)
+			}
 			panicErr = joinAllocationLifecycleErrors(panicErr, finishAllocationAttempt())
 			err = abortSinkAttempt(panicErr)
 			finishCurrentAttempt(false)
@@ -426,6 +430,9 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	var carriedPreRunWall time.Duration
 	resetStatsInfoPreRun(stats, isInExecutor)
 	for {
+		if runC.proc.IsDataWrite() && hasGroupConcat(runC.pn.GetQuery().GetNodes()) {
+			runC.proc.BeginGroupConcatAttempt()
+		}
 		expressionCount := runC.pn.GetQuery().GetWarningExpressionCount()
 		if expressionCount > 0 || runC.needsWriteWarnings() {
 			batch := runC.ensureWarningBatch()
@@ -493,6 +500,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 				break
 			}
 		}
+		err = runC.proc.GroupConcatAttempt().FinishWrites(execTopContext, err)
 		var smaller *importDOPRetryError
 		if c.publishedView == nil && errors.As(err, &smaller) {
 			if finishErr := finishAllocationAttempt(); finishErr != nil {
@@ -669,6 +677,14 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		coordinatorPhaseStart = time.Time{}
 		coordinatorPhaseBase = 0
 	}
+	// Any subsequent failure (including Adjust, analysis or SealAttempt)
+	// must release staged outputs without publishing them.
+	writes := runC.proc.GroupConcatAttempt()
+	defer func() {
+		if err != nil {
+			err = writes.FinishWrites(execTopContext, err)
+		}
+	}()
 	queryResult.AffectRows = runC.getAffectedRows()
 	if runC.odkuResult != nil {
 		queryResult.AffectRows, err = runC.odkuResult.result()
@@ -710,6 +726,11 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		finishCurrentAttempt(false)
 		return nil, err
 	}
+	if err = runC.proc.GetQueryContextError(); err != nil {
+		err = abortSinkAttempt(err)
+		finishCurrentAttempt(false)
+		return nil, err
+	}
 	if c.resultSink != nil {
 		if err = c.resultSink.SealAttempt(c.executionGeneration); err != nil {
 			err = abortSinkAttempt(err)
@@ -735,7 +756,14 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		c.refreshExplainPhyPlanBuffer(runC, queryResult, option)
 	}
 
-	return queryResult, err
+	if err = runC.proc.GetQueryContextError(); err != nil {
+		return nil, err
+	}
+	if err = writes.FinishWrites(execTopContext, nil); err != nil {
+		return nil, err
+	}
+	succeeded = true
+	return queryResult, nil
 }
 
 func releaseRetryCompile(c *Compile) {

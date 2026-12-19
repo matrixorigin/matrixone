@@ -2773,6 +2773,8 @@ func (b *baseBinder) bindPreparedNumericAggregateFuncExpr(
 	astArgs []tree.Expr,
 	depth int32,
 ) (*plan.Expr, error) {
+	// Only SELECT needs an expression-driven batch. For a write, even
+	// inside a scalar subquery, the executing statement controls collection.
 	if name == NameGroupConcat && b.builder != nil && b.builder.collectSelectWarnings {
 		b.builder.qry.WarningExpressionCount++
 	}

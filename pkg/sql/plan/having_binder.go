@@ -42,8 +42,13 @@ func NewHavingBinder(builder *QueryBuilder, ctx *BindContext) *HavingBinder {
 
 // Independent GROUP_CONCAT calls have independently observable warnings.
 // Alias expansion reuses the original syntax node and its aggregate.
+func groupConcatCall(expr tree.Expr) (*tree.FuncExpr, bool) {
+	fn, ok := expr.(*tree.FuncExpr)
+	return fn, ok && fn.WindowSpec == nil && fn.FuncName != nil && strings.EqualFold(fn.FuncName.Compare(), NameGroupConcat)
+}
+
 func (bc *BindContext) aggregatePosition(expr tree.Expr, key string) (int32, bool) {
-	if fn, ok := expr.(*tree.FuncExpr); ok && fn.FuncName != nil && strings.EqualFold(fn.FuncName.Compare(), NameGroupConcat) {
+	if fn, ok := groupConcatCall(expr); ok {
 		pos, found := bc.groupConcatByExpr[fn]
 		return pos, found
 	}

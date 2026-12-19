@@ -16,6 +16,10 @@ package insert
 
 import (
 	"context"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -25,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/stage"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -219,4 +224,87 @@ func TestExternalWriterOwnsAsyncCountersAndWait(t *testing.T) {
 	require.Positive(t, delta.Usage.WaitNS[resource.WaitFilesystem])
 	require.Nil(t, ins.ctr.extWriter)
 	require.Nil(t, ins.ctr.extCounter)
+}
+
+func TestGroupConcatExternalWritePublication(t *testing.T) {
+	for _, format := range []string{"csv", "jsonline"} {
+		for _, count := range []int{1, 2} {
+			t.Run(fmt.Sprintf("%s-%d", format, count), func(t *testing.T) {
+				proc := testutil.NewProc(t)
+				defer proc.Free()
+				proc.BuildPipelineContext(t.Context())
+				defer proc.Cancel(nil)
+				proc.SetStmtProfile(&process.StmtProfile{})
+				proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", false)
+				proc.Base.SessionInfo.SqlMode = "STRICT_TRANS_TABLES"
+				proc.Base.SessionInfo.Account = "sys"
+				proc.Base.SessionInfo.Role = "moadmin"
+				dir := t.TempDir()
+				proc.GetStageCache().Set("owned", stage.StageDef{Name: "owned", Url: &url.URL{Scheme: stage.FILE_PROTOCOL, Path: dir}})
+				for _, cut := range []bool{true, false} {
+					proc.BeginGroupConcatAttempt()
+					attempt := proc.GroupConcatAttempt()
+					require.NotNil(t, attempt)
+					for i := range count {
+						path := fmt.Sprintf("part-%d.%s", i, format)
+						stageGroupConcatFile(t, proc, format, "stage://owned/"+path)
+						require.NoFileExists(t, filepath.Join(dir, path))
+					}
+					// Release a late cut only after all operators have been reset.
+					if cut {
+						attempt.Report(1, true)
+					}
+					err := attempt.FinishWrites(proc.QueryContext(), proc.GroupConcatCutError())
+					if cut {
+						require.EqualError(t, err, "Row 1 was cut by GROUP_CONCAT()")
+					} else {
+						require.NoError(t, err)
+					}
+					files, err := os.ReadDir(dir)
+					require.NoError(t, err)
+					if cut {
+						require.Empty(t, files)
+						continue
+					}
+					require.Len(t, files, count)
+					for _, file := range files {
+						data, err := os.ReadFile(filepath.Join(dir, file.Name()))
+						require.NoError(t, err)
+						if format == "csv" {
+							require.Equal(t, "\"abcd\"\n", string(data))
+						} else {
+							require.Equal(t, "{\"g\":\"abcd\"}\n", string(data))
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+func stageGroupConcatFile(t *testing.T, proc *process.Process, format, pattern string) {
+	t.Helper()
+	worker := proc.NewContextChildProc(0)
+	defer worker.Cancel(nil)
+	ins := NewArgument()
+	defer ins.Release()
+	ins.ToExternal = true
+	ins.InsertCtx = &InsertCtx{Attrs: []string{"g"}, TableDef: &plan.TableDef{}}
+	ins.InsertCtx.ExternalConfig.Format = format
+	ins.InsertCtx.ExternalConfig.Pattern = pattern
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = testutil.MakeVarcharVector([]string{"abcd"}, nil, proc.Mp())
+	bat.SetRowCount(1)
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat})
+	defer child.Free(worker, false, nil)
+	ins.AppendChild(child)
+	defer ins.Free(worker, false, nil)
+	require.NoError(t, ins.Prepare(worker))
+	for range 2 {
+		ins.OpAnalyzer.Start()
+		_, err := ins.Call(worker)
+		ins.OpAnalyzer.Stop()
+		require.NoError(t, err)
+	}
+	ins.Reset(worker, false, nil)
 }

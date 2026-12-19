@@ -15,8 +15,6 @@
 package plan
 
 import (
-	"strings"
-
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -124,14 +122,34 @@ func makeProjectColRef(ctx *BindContext, pos int32) *plan.Expr {
 // Quote literals and identifiers separately and retain parameter positions:
 // GROUP_CONCAT('id'), GROUP_CONCAT(id) and distinct placeholders must not alias.
 func groupConcatProjectionKey(expr tree.Expr) string {
-	fn, ok := unwrapParenExpr(expr).(*tree.FuncExpr)
-	if !ok || fn.WindowSpec != nil || fn.FuncName == nil || !strings.EqualFold(fn.FuncName.Compare(), NameGroupConcat) {
-		return ""
+	return tree.StringWithOpts(unwrapParenExpr(expr), dialect.MYSQL, tree.WithParamExprOffset(),
+		tree.WithNormalizedExprNames(), tree.WithSingleQuoteString(), tree.WithQuoteIdentifier())
+}
+
+// Only selected aggregate slots are eligible. HAVING and previously bound
+// sort keys can also have GROUP_CONCAT calls in the same bind context.
+func (b *OrderBinder) selectedGroupConcats() (map[string]int32, error) {
+	selected := make(map[int32]bool)
+	for _, proj := range b.ctx.projects[:b.visibleProjects] {
+		if err := visitPlanExprTree(proj, func(expr *plan.Expr) error {
+			if col := expr.GetCol(); col != nil && col.RelPos == b.ctx.aggregateTag {
+				selected[col.ColPos] = true
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
 	}
-	call := *fn
-	call.FuncName = tree.NewCStr(NameGroupConcat, 0)
-	return tree.StringWithOpts(&call, dialect.MYSQL, tree.WithParamExprOffset(),
-		tree.WithSingleQuoteString(), tree.WithQuoteIdentifier())
+	slots := make(map[string]int32)
+	for fn, pos := range b.ctx.groupConcatByExpr {
+		if selected[pos] {
+			key := groupConcatProjectionKey(fn)
+			if first, ok := slots[key]; !ok || pos < first {
+				slots[key] = pos
+			}
+		}
+	}
+	return slots, nil
 }
 
 func NewOrderBinder(projectionBinder *ProjectionBinder, selectList tree.SelectExprs) *OrderBinder {
@@ -255,13 +273,23 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 		return nil, err
 	}
 
-	// GROUP_CONCAT calls in the select list have independent diagnostics.
-	// An exact ORDER BY repeat, like an alias, reads the projected result.
-	if key := groupConcatProjectionKey(astExpr); key != "" {
+	if len(b.ctx.groupConcatByExpr) > 0 {
+		// Exact projections (including grouped wrappers) are already bound.
+		key := groupConcatProjectionKey(astExpr)
 		for _, field := range b.ctx.projectByAst {
 			if groupConcatProjectionKey(field.ast) == key {
 				return makeProjectColRef(b.ctx, field.pos), nil
 			}
+		}
+		// A scalar sort wrapper reads the same aggregate. A different
+		// grouped sort expression has its own physical evaluation.
+		if len(b.ctx.groups) == 0 {
+			slots, err := b.selectedGroupConcats()
+			if err != nil {
+				return nil, err
+			}
+			b.orderAggregates = slots
+			defer func() { b.orderAggregates = nil }()
 		}
 	}
 

@@ -54,7 +54,7 @@ func (proc *Process) IsDataWrite() bool {
 	}
 	stmt, query, _ := proc.GetStmtProfile().GetStatementRuntimeProfile()
 	switch strings.ToUpper(stmt) {
-	case "INSERT", "UPDATE", "REPLACE":
+	case "INSERT", "UPDATE", "REPLACE", "DELETE":
 		return true
 	case "":
 		return strings.EqualFold(query, "DML")
