@@ -304,6 +304,8 @@ func TestCharResultCharset(t *testing.T) {
 	}{
 		{"char(255)", "\xff", "binary", 63},
 		{"char(65 using BINARY)", "A", "binary", 63},
+		{"char(255 using BINARY)", "\xff", "binary", 63},
+		{"convert('A' using BINARY)", "A", "binary", 63},
 		{"char(65 using utf8mb4)", "A", "utf8mb4", 33},
 	} {
 		t.Run(tc.expr, func(t *testing.T) {
