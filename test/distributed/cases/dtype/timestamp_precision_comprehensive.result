@@ -232,4 +232,47 @@ FROM t_timestamp_dateadd;
 id    ts0_add_sec    ts0_sec_micro    ts3_add_sec    ts3_sec_micro
 1    2024-01-15 12:34:57    0    2024-01-15 12:34:58.789000000    789000
 DROP TABLE t_timestamp_dateadd;
+DROP TABLE IF EXISTS t_unixtime_ctas_src;
+DROP TABLE IF EXISTS t_unixtime_ctas_dst;
+CREATE TABLE t_unixtime_ctas_src (
+id INT NOT NULL PRIMARY KEY,
+s DOUBLE NOT NULL,
+dt DATETIME NOT NULL,
+fmt VARCHAR(32) NOT NULL
+);
+INSERT INTO t_unixtime_ctas_src VALUES
+(1, 1.25, '1970-01-01 00:00:01', '%Y-%m-%d %H:%i:%s'),
+(2, -1, '1970-01-01 00:00:01', '%Y-%m-%d'),
+(3, 1.25, '1970-01-01 00:00:01', ''),
+(4, 32536771200, '1970-01-01 00:00:01', '');
+CREATE TABLE t_unixtime_ctas_dst AS
+SELECT id,
+FROM_UNIXTIME(s) AS dt_col,
+FROM_UNIXTIME(s, fmt) AS fmt_col,
+FROM_UNIXTIME(s, '') AS fmt_empty,
+DATE_FORMAT(dt, fmt) AS df_col
+FROM t_unixtime_ctas_src;
+SELECT column_name, is_nullable
+FROM information_schema.columns
+WHERE table_schema = 'test_timestamp_precision' AND table_name = 't_unixtime_ctas_dst'
+ORDER BY ordinal_position;
+column_name    is_nullable
+id    NO
+dt_col    YES
+fmt_col    YES
+fmt_empty    YES
+df_col    YES
+SELECT id,
+dt_col,
+COALESCE(CONCAT('[', fmt_col, ']'), '<NULL>') AS fmt_col_v,
+COALESCE(CONCAT('[', fmt_empty, ']'), '<NULL>') AS fmt_empty_v,
+COALESCE(CONCAT('[', df_col, ']'), '<NULL>') AS df_col_v
+FROM t_unixtime_ctas_dst ORDER BY id;
+id    dt_col    fmt_col_v    fmt_empty_v    df_col_v
+1    1970-01-01 00:00:01.250000000    [1970-01-01 00:00:01]    []    [1970-01-01 00:00:01]
+2    null    <NULL>    <NULL>    [1970-01-01]
+3    1970-01-01 00:00:01.250000000    []    []    <NULL>
+4    null    <NULL>    <NULL>    <NULL>
+DROP TABLE t_unixtime_ctas_dst;
+DROP TABLE t_unixtime_ctas_src;
 DROP DATABASE test_timestamp_precision;

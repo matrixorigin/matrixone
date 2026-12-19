@@ -238,6 +238,93 @@ func TestUnixTimestampViewUpgrade(t *testing.T) {
 				}
 			}()
 		}
+
+		// CTAS over NOT NULL input columns must preserve nullable destination
+		// metadata for FROM_UNIXTIME (out-of-range epochs return NULL) and
+		// DATE_FORMAT (row-dependent empty masks return NULL).
+		exec("create table src_nn(id int not null primary key, s double not null, d decimal(10,0) not null, dt datetime not null, fmt varchar(32) not null)")
+		exec("insert into src_nn values " +
+			"(1, 1.25, 1, '1970-01-01 00:00:01', '%Y-%m-%d %H:%i:%s'), " +
+			"(2, -1, -5, '1970-01-01 00:00:01', '%Y-%m-%d'), " +
+			"(3, 1.25, 1, '1970-01-01 00:00:01', ''), " +
+			"(4, 32536771200, 1, '1970-01-01 00:00:01', '')")
+		exec("create table ctas_nn as select id, " +
+			"from_unixtime(s) as dt_dbl, " +
+			"from_unixtime(d) as dt_dec, " +
+			"from_unixtime(s, fmt) as fmt_col, " +
+			"from_unixtime(s, '') as fmt_empty, " +
+			"date_format(dt, fmt) as df_col " +
+			"from src_nn")
+		func() {
+			rows, err := conn.QueryContext(ctx, "show columns from ctas_nn")
+			require.NoError(t, err)
+			defer rows.Close()
+			nullability := make(map[string]string)
+			for rows.Next() {
+				var field, typ, nullable string
+				var key, def, extra, comment any
+				require.NoError(t, rows.Scan(&field, &typ, &nullable, &key, &def, &extra, &comment))
+				nullability[field] = nullable
+			}
+			require.NoError(t, rows.Err())
+			for _, col := range []string{"dt_dbl", "dt_dec", "fmt_col", "fmt_empty", "df_col"} {
+				require.Equal(t, "YES", nullability[col], "CTAS column %s must be nullable", col)
+			}
+		}()
+		func() {
+			rows, err := conn.QueryContext(ctx, "select id, dt_dbl, dt_dec, fmt_col, fmt_empty, df_col from ctas_nn order by id")
+			require.NoError(t, err)
+			defer rows.Close()
+			type ctasRow struct {
+				id       int
+				dtDbl    sql.NullString
+				dtDec    sql.NullString
+				fmtCol   sql.NullString
+				fmtEmpty sql.NullString
+				dfCol    sql.NullString
+			}
+			var got []ctasRow
+			for rows.Next() {
+				var r ctasRow
+				require.NoError(t, rows.Scan(&r.id, &r.dtDbl, &r.dtDec, &r.fmtCol, &r.fmtEmpty, &r.dfCol))
+				got = append(got, r)
+			}
+			require.NoError(t, rows.Err())
+			require.Equal(t, []ctasRow{
+				{
+					id:       1,
+					dtDbl:    sql.NullString{String: one + ".250000", Valid: true},
+					dtDec:    sql.NullString{String: one, Valid: true},
+					fmtCol:   sql.NullString{String: one, Valid: true},
+					fmtEmpty: sql.NullString{String: "", Valid: true},
+					dfCol:    sql.NullString{String: "1970-01-01 00:00:01", Valid: true},
+				},
+				{
+					id:       2,
+					dtDbl:    sql.NullString{Valid: false},
+					dtDec:    sql.NullString{Valid: false},
+					fmtCol:   sql.NullString{Valid: false},
+					fmtEmpty: sql.NullString{Valid: false},
+					dfCol:    sql.NullString{String: "1970-01-01", Valid: true},
+				},
+				{
+					id:       3,
+					dtDbl:    sql.NullString{String: one + ".250000", Valid: true},
+					dtDec:    sql.NullString{String: one, Valid: true},
+					fmtCol:   sql.NullString{String: "", Valid: true},
+					fmtEmpty: sql.NullString{String: "", Valid: true},
+					dfCol:    sql.NullString{Valid: false},
+				},
+				{
+					id:       4,
+					dtDbl:    sql.NullString{Valid: false},
+					dtDec:    sql.NullString{String: one, Valid: true},
+					fmtCol:   sql.NullString{Valid: false},
+					fmtEmpty: sql.NullString{Valid: false},
+					dfCol:    sql.NullString{Valid: false},
+				},
+			}, got)
+		}()
 	})
 }
 

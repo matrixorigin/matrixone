@@ -950,6 +950,22 @@ func TestDeduceNotNullableForZeroDivisorFunctions(t *testing.T) {
 	require.True(t, DeduceNotNullable(EncodeOverloadID(ISNULL, 0), []*plan.Expr{{}}))
 }
 
+func TestDeduceNotNullableForUnixTimeAndDateFormat(t *testing.T) {
+	notNull := &plan.Expr{Typ: plan.Type{NotNullable: true}}
+	for _, fid := range []int32{FROM_UNIXTIME, DATE_FORMAT} {
+		fn := allSupportedFunctions[fid]
+		require.NotEmpty(t, fn.Overloads)
+		for _, overload := range fn.Overloads {
+			args := make([]*plan.Expr, len(overload.args))
+			for i := range args {
+				args[i] = notNull
+			}
+			require.False(t, DeduceNotNullable(EncodeOverloadID(fid, int32(overload.overloadId)), args),
+				"function %d overload %d may return NULL for NOT NULL inputs", fid, overload.overloadId)
+		}
+	}
+}
+
 func TestDeduceNotNullableForAggregates(t *testing.T) {
 	notNull := &plan.Expr{Typ: plan.Type{NotNullable: true}}
 	for _, fid := range []int32{MIN, MAX, SUM, AVG} {

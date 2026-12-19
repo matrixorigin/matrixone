@@ -868,3 +868,44 @@ func TestUnixTimestampTextConversion(t *testing.T) {
 		})
 	}
 }
+
+func TestFromUnixTimeAndDateFormatPreserveNullableWithNotNullInputs(t *testing.T) {
+	notNullCol := func(typ types.Type, pos int32) *Expr {
+		pt := makePlan2Type(&typ)
+		pt.NotNullable = true
+		return GetColExpr(pt, 0, pos)
+	}
+	intCol := notNullCol(types.T_int64.ToType(), 0)
+	dblCol := notNullCol(types.T_float64.ToType(), 1)
+	decCol := notNullCol(types.New(types.T_decimal128, 10, 0), 2)
+	dtCol := notNullCol(types.New(types.T_datetime, 0, 0), 3)
+	fmtCol := notNullCol(types.New(types.T_varchar, 32, 0), 4)
+	paramFmt, err := (&baseBinder{}).baseBindParam(&tree.ParamExpr{Offset: 0}, 0, false)
+	require.NoError(t, err)
+	paramFmt.Typ.NotNullable = true
+
+	cases := []struct {
+		name string
+		fn   string
+		args []*Expr
+	}{
+		{"from_unixtime(int)", "from_unixtime", []*Expr{intCol}},
+		{"from_unixtime(double)", "from_unixtime", []*Expr{dblCol}},
+		{"from_unixtime(decimal0)", "from_unixtime", []*Expr{decCol}},
+		{"from_unixtime(int, const)", "from_unixtime", []*Expr{intCol, makePlan2StringConstExprWithType("%Y-%m-%d")}},
+		{"from_unixtime(double, const)", "from_unixtime", []*Expr{dblCol, makePlan2StringConstExprWithType("%Y-%m-%d")}},
+		{"from_unixtime(double, empty const)", "from_unixtime", []*Expr{dblCol, makePlan2StringConstExprWithType("")}},
+		{"from_unixtime(int, col)", "from_unixtime", []*Expr{intCol, fmtCol}},
+		{"from_unixtime(double, col)", "from_unixtime", []*Expr{dblCol, fmtCol}},
+		{"from_unixtime(double, param)", "from_unixtime", []*Expr{dblCol, paramFmt}},
+		{"date_format(dt, col)", "date_format", []*Expr{dtCol, fmtCol}},
+		{"date_format(dt, empty const)", "date_format", []*Expr{dtCol, makePlan2StringConstExprWithType("")}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			expr, err := BindFuncExprImplByPlanExpr(t.Context(), tc.fn, tc.args)
+			require.NoError(t, err)
+			require.False(t, expr.Typ.NotNullable, "%s must remain nullable for NOT NULL inputs", tc.name)
+		})
+	}
+}

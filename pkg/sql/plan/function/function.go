@@ -350,6 +350,12 @@ func DeduceNotNullable(overloadID int64, args []*plan.Expr) bool {
 	case CONVERT_TZ:
 		// Invalid offsets and zero datetimes produce NULL for non-NULL inputs.
 		return false
+	case FROM_UNIXTIME:
+		// Negative or out-of-range epochs produce NULL even for NOT NULL inputs.
+		return false
+	case DATE_FORMAT:
+		// Empty format masks and invalid/zero dates can produce NULL even for NOT NULL inputs.
+		return false
 	case CASE:
 		if caseHasTemporalPromotion(args) {
 			return false
