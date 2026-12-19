@@ -127,7 +127,10 @@ type container struct {
 	joinBat  *batch.Batch
 	expr     colexec.ExpressionExecutor
 	cfs      []func(*vector.Vector, *vector.Vector, int64, int) error
-	mp       *message.JoinMap
+	// conditionProbeCols is nil when the expression shape is not known to be
+	// safe for selective staging. A non-nil empty slice means no probe refs.
+	conditionProbeCols []int
+	mp                 *message.JoinMap
 
 	// FULL OUTER JOIN bookkeeping. rightRowsMatched is a flat bitmap over
 	// all build rows; bit i is set when build row i matched at least one
@@ -353,6 +356,7 @@ func (ctr *container) cleanNonEqCondExecutor() {
 		ctr.expr = nil
 	}
 	ctr.expr = nil
+	ctr.conditionProbeCols = nil
 }
 
 func (ctr *container) cleanHashMap() {

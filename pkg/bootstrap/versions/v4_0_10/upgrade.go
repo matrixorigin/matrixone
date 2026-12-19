@@ -35,7 +35,7 @@ func (*versionHandle) Metadata() versions.Version {
 		MinUpgradeVersion:       "4.0.9",
 		UpgradeCluster:          versions.No,
 		UpgradeTenant:           versions.Yes,
-		VersionOffset:           2,
+		VersionOffset:           3,
 		RequiredProtocolVersion: defines.MORPCVersion126,
 	}
 }
@@ -59,6 +59,7 @@ func (*versionHandle) HandleTenantUpgrade(_ context.Context, tenantID int32, txn
 	}
 	for _, entry := range [...]versions.UpgradeEntry{
 		hiveCatalogs,
+		versions.InformationSchemaViewUpgradeEntry("STATISTICS", sysview.InformationSchemaStatisticsIndexOrderDDL, defines.MORPCVersion126),
 		versions.InformationSchemaViewUpgradeEntry("PROCESSLIST", sysview.InformationSchemaProcesslistWithIDDDL, defines.MORPCVersion126),
 	} {
 		if err := entry.Upgrade(txn, uint32(tenantID)); err != nil {

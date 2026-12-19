@@ -382,6 +382,14 @@ func (tableScan *TableScan) prepareReaderMembership(proc *process.Process) {
 		// executable chain here rather than relying on earlier logical filters.
 		PredicatesTotal: plan2.LocalDomainPredicatesAreTotal(tableScan.FilterExprs) && plan2.LocalDomainPredicatesAreTotal(tableScan.RuntimeFilterExprs),
 	}
+	if request.Membership.PredicatesTotal && request.Exact != nil {
+		// The membership stage tests the join keys on the cached key column
+		// before any row is copied, and runs the predicates on its survivors
+		// only. The exact program would copy every row its predicates keep and
+		// let the domain drop them afterwards, so park it while the domain is
+		// live. retireReaderMembership restores it.
+		tableScan.ctr.parkedExact, request.Exact = request.Exact, nil
+	}
 	tableScan.ctr.earlyColumns = tableScan.ctr.earlyColumns[:0]
 	tableScan.ctr.lateColumns = tableScan.ctr.lateColumns[:0]
 	for column := range needed {
@@ -438,6 +446,9 @@ func (tableScan *TableScan) retireReaderMembership(proc *process.Process) {
 	}
 	request.FreeMembership(proc.Mp())
 	request.Membership = nil
+	if tableScan.ctr.parkedExact != nil {
+		request.Exact, tableScan.ctr.parkedExact = tableScan.ctr.parkedExact, nil
+	}
 	tableScan.ctr.columnUsesReady = false
 	tableScan.configureLateMaterialization()
 	if len(tableScan.ctr.earlyColumns) == 0 {

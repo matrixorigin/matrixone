@@ -47,9 +47,11 @@ func TestCreateHiveCatalogPerTenantIsIdempotent(t *testing.T) {
 		return exists, ddl, nil
 	})
 	t.Cleanup(stub.Reset)
+	statsDDL := strings.Replace(sysview.InformationSchemaStatisticsIndexOrderDDL, "CREATE VIEW ", "CREATE OR REPLACE VIEW ", 1)
 	processlistDDL := strings.Replace(sysview.InformationSchemaProcesslistWithIDDDL, "CREATE VIEW ", "CREATE OR REPLACE VIEW ", 1)
 	names := map[string]string{
 		catalog.HiveCatalogsDDL: catalog.HiveCatalogs,
+		statsDDL:                "STATISTICS",
 		processlistDDL:          "PROCESSLIST",
 	}
 	mp := mpool.MustNewZeroNoFixed()
@@ -75,5 +77,8 @@ func TestCreateHiveCatalogPerTenantIsIdempotent(t *testing.T) {
 	for _, id := range []int32{0, 42, 42, 0} {
 		require.NoError(t, Handler.HandleTenantUpgrade(t.Context(), id, tx))
 	}
-	require.Equal(t, []string{catalog.HiveCatalogs, "PROCESSLIST", catalog.HiveCatalogs, "PROCESSLIST"}, writes)
+	require.Equal(t, []string{
+		catalog.HiveCatalogs, "STATISTICS", "PROCESSLIST",
+		catalog.HiveCatalogs, "STATISTICS", "PROCESSLIST",
+	}, writes)
 }
