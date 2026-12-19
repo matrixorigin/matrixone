@@ -15,6 +15,8 @@
 package plan
 
 import (
+	"strings"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -117,6 +119,19 @@ func (b *distinctOrderBinder) BindTimeWindowFunc(string, *tree.FuncExpr, int32, 
 
 func makeProjectColRef(ctx *BindContext, pos int32) *plan.Expr {
 	return GetColExpr(ctx.projects[pos].Typ, ctx.projectTag, pos)
+}
+
+// Quote literals and identifiers separately and retain parameter positions:
+// GROUP_CONCAT('id'), GROUP_CONCAT(id) and distinct placeholders must not alias.
+func groupConcatProjectionKey(expr tree.Expr) string {
+	fn, ok := unwrapParenExpr(expr).(*tree.FuncExpr)
+	if !ok || fn.WindowSpec != nil || fn.FuncName == nil || !strings.EqualFold(fn.FuncName.Compare(), NameGroupConcat) {
+		return ""
+	}
+	call := *fn
+	call.FuncName = tree.NewCStr(NameGroupConcat, 0)
+	return tree.StringWithOpts(&call, dialect.MYSQL, tree.WithParamExprOffset(),
+		tree.WithSingleQuoteString(), tree.WithQuoteIdentifier())
 }
 
 func NewOrderBinder(projectionBinder *ProjectionBinder, selectList tree.SelectExprs) *OrderBinder {
@@ -238,6 +253,16 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 	astExpr, err := b.ctx.qualifyColumnNames(astExpr, AliasBeforeColumn)
 	if err != nil {
 		return nil, err
+	}
+
+	// GROUP_CONCAT calls in the select list have independent diagnostics.
+	// An exact ORDER BY repeat, like an alias, reads the projected result.
+	if key := groupConcatProjectionKey(astExpr); key != "" {
+		for _, field := range b.ctx.projectByAst {
+			if groupConcatProjectionKey(field.ast) == key {
+				return makeProjectColRef(b.ctx, field.pos), nil
+			}
+		}
 	}
 
 	expr, err := b.ProjectionBinder.BindExpr(astExpr, 0, true)

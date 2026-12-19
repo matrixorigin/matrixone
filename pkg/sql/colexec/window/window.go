@@ -512,7 +512,7 @@ func (ctr *container) processFunc(idx int, ap *Window, proc *process.Process, an
 	if err = checkCanceled(proc, 0); err != nil {
 		return err
 	}
-	vecs, err := ctr.batAggs[idx].Flush()
+	vecs, err := colexec.FlushAggregate(proc, ctr.batAggs[idx])
 	if err != nil {
 		return err
 	}

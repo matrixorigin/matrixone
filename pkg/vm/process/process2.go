@@ -17,12 +17,14 @@ package process
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
 
 	"github.com/hayageek/threadsafe"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -284,6 +286,10 @@ type QueryBaseContext struct {
 	queryContext context.Context
 	queryCancel  context.CancelFunc
 
+	// A strict GROUP_CONCAT cut is reported only if all assignments succeed.
+	// Parallel scopes share this attempt's first nonzero row ordinal.
+	groupConcatCut atomic.Uint64
+
 	// TODO: this is a hack here for resolving pipeline loop of recursive cte.
 	// 	we do a special clean-up for the first return pipeline in this pipeline-loop to get rid of deadlock.
 	//
@@ -309,8 +315,20 @@ func (qbCtx *QueryBaseContext) DoSpecialCleanUp(isMergeCTE bool) bool {
 	return true
 }
 
+func (proc *Process) RecordGroupConcatCut(row uint64) {
+	proc.Base.sqlContext.groupConcatCut.CompareAndSwap(0, row)
+}
+
+func (proc *Process) GroupConcatCutError() error {
+	if row := proc.Base.sqlContext.groupConcatCut.Load(); row != 0 {
+		return moerr.NewGroupConcatCut(proc.Ctx, row)
+	}
+	return nil
+}
+
 // BuildQueryCtx refreshes the query context and cancellation method after the outer context was ready to run the query.
 func (qbCtx *QueryBaseContext) BuildQueryCtx(parent context.Context) context.Context {
+	qbCtx.groupConcatCut.Store(0)
 	qbCtx.queryContext, qbCtx.queryCancel = context.WithCancel(parent)
 
 	qbCtx.Lock()

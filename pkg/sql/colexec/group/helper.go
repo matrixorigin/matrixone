@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/util/list"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -760,7 +761,7 @@ func (ctr *container) getNextFinalResult(proc *process.Process) (vm.CallResult, 
 	if curr == 0 {
 		// flush aggs final result to vectors, all aggs follow groupby columns.
 		for _, ag := range ctr.aggList {
-			vecs, err := aggexec.FlushWithContext(proc.Ctx, ag)
+			vecs, err := colexec.FlushAggregate(proc, ag)
 			if err != nil {
 				return vm.CancelResult, err
 			}

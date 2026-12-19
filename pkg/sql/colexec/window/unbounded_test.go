@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -383,6 +384,41 @@ func TestWindowUnboundedAcrossAggregateChunks(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWindowGroupConcatWarnsOnceBeforeBroadcast(t *testing.T) {
+	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+	warnings := process.NewWarningDiagnosticBatch(2, true, process.NewWarningDiagnosticBudget(4096))
+	proc.SetWarningDiagnosticBatch(warnings)
+	defer warnings.Discard()
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = testutil.MakeVarcharVector([]string{"aaa", "bb"}, nil, proc.Mp())
+	bat.SetRowCount(2)
+	arg := &Window{
+		WinSpecList: []*plan.Expr{makeAggWindowSpec("group_concat")},
+		Aggs: []aggexec.AggFuncExecExpression{aggexec.MakeAggFunctionExpression(
+			aggexec.AggIdOfGroupConcat, false, []*plan.Expr{newColExprWithType(0, types.T_varchar.ToType())},
+			aggexec.EncodeGroupConcatConfig("|", 4))},
+	}
+	op := colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat})
+	arg.AppendChild(op)
+	t.Cleanup(func() {
+		arg.Free(proc, false, nil)
+		op.Free(proc, false, nil)
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	})
+	require.NoError(t, arg.Prepare(proc))
+	result, err := vm.Exec(arg, proc)
+	require.NoError(t, err)
+	out := result.Batch.Vecs[1]
+	require.Equal(t, 2, out.Length())
+	require.Equal(t, "aaa|", string(out.GetBytesAt(0)))
+	require.Equal(t, "aaa|", string(out.GetBytesAt(1)))
+	total, records, owner, charge, _ := warnings.Take()
+	owner.Release(charge)
+	require.EqualValues(t, 1, total)
+	require.Equal(t, []process.WarningDiagnostic{{Level: "Warning", Code: 1260, Message: "Row 2 was cut by GROUP_CONCAT()"}}, records)
 }
 
 func TestWindowFullPartitionVarlenAndDistinct(t *testing.T) {

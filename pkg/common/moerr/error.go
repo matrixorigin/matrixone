@@ -96,6 +96,7 @@ const (
 	ErrTruncatedWrongValueForField uint16 = 20204
 	ErrTooBigPrecision             uint16 = 20205
 	ErrRegexpIllegalArgument       uint16 = 20206
+	ErrGroupConcatCut              uint16 = 20209
 	ErrEnumSetValueTruncated       uint16 = 20210
 
 	// Group 3: invalid input
@@ -442,6 +443,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrDivByZero:                   {ER_DIVISION_BY_ZERO, []string{"22012"}, "division by zero"},
 	ErrOutOfRange:                  {ER_DATA_OUT_OF_RANGE, []string{"22003"}, "data out of range: data type %s, %s"},
 	ErrDataTruncated:               {ER_DATA_TOO_LONG, []string{"22001"}, "data truncated: data type %s, %s"},
+	ErrGroupConcatCut:              {ER_CUT_VALUE_GROUP_CONCAT, []string{"HY000"}, "Row %d was cut by GROUP_CONCAT()"},
 	ErrEnumSetValueTruncated:       {WARN_DATA_TRUNCATED, []string{"01000"}, "%s"},
 	ErrCastWidthExceeded:           {ER_DATA_TOO_LONG, []string{"22001"}, "%s"},
 	ErrInvalidArg:                  {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid argument %s, bad value %s"},
@@ -1135,6 +1137,10 @@ func NewDataTruncatedf(ctx context.Context, typ string, format string, args ...a
 // 1265/01000 using the same error code as ENUM and SET assignment truncation.
 func NewAssignmentValueTruncated(ctx context.Context, message string) *Error {
 	return newError(ctx, ErrEnumSetValueTruncated, message)
+}
+
+func NewGroupConcatCut(ctx context.Context, row uint64) *Error {
+	return newError(ctx, ErrGroupConcatCut, row)
 }
 
 func NewEnumSetValueTruncated(ctx context.Context, message string) *Error {
