@@ -1702,6 +1702,43 @@ func TestJsonArrayAppend(t *testing.T) {
 		require.Equal(t, "42000", pathErr.SqlState())
 	})
 
+	t.Run("rejects unpaired surrogate instead of mutating U+FFFD key", func(t *testing.T) {
+		for _, badPath := range []string{`$."\uD800"`, `$."\uDC00"`, `$."\uD83D\u0061"`} {
+			t.Run(badPath, func(t *testing.T) {
+				tc := NewFunctionTestCase(proc, []FunctionTestInput{
+					NewFunctionTestInput(types.T_varchar.ToType(), []string{"{\"\ufffd\":[1]}"}, nil),
+					NewFunctionTestConstInput(types.T_varchar.ToType(), []string{badPath}, nil),
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2}, nil),
+				}, NewFunctionTestResult(types.T_json.ToType(), true, nil, nil), newOpBuiltInJsonSet().buildJsonArrayAppend)
+				defer tc.Free()
+				require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
+				err := tc.fn(tc.parameters, tc.result, tc.proc, tc.fnLength, nil)
+				var pathErr *moerr.Error
+				require.ErrorAs(t, err, &pathErr)
+				require.Equal(t, uint16(3143), pathErr.MySQLCode())
+				require.Equal(t, "42000", pathErr.SqlState())
+			})
+		}
+
+		// Valid surrogate pair and intentional U+FFFD member keys still work.
+		vec := runJsonFunctionWithSelectList(t, proc, []FunctionTestInput{
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{
+				`{"😀":[1]}`,
+				"{\"\ufffd\":[1]}",
+				"{\"\ufffd\":[1]}",
+			}, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{
+				`$."\uD83D\uDE00"`,
+				`$."\uFFFD"`,
+				"$.\"\ufffd\"",
+			}, nil),
+			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2}, nil),
+		}, types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonArrayAppend, nil)
+		require.Equal(t, `{"😀": [1, 2]}`, jsonVectorRowString(t, vec, 0))
+		require.Equal(t, "{\"\ufffd\": [1, 2]}", jsonVectorRowString(t, vec, 1))
+		require.Equal(t, "{\"\ufffd\": [1, 2]}", jsonVectorRowString(t, vec, 2))
+	})
+
 	t.Run("rejects wildcard paths", func(t *testing.T) {
 		tc := tcTemp{
 			info: "json_array_append rejects wildcard path",

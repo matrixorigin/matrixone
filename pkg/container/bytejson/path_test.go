@@ -114,8 +114,12 @@ func TestQuotedJSONPathEscapes(t *testing.T) {
 		`$."a\/b"`:         "a/b",
 		`$."a\"b"`:         `a"b`,
 		`$."a\\b"`:         `a\b`,
+		`$."\\uD800"`:      `\uD800`,
 		`$."\u0061\/b"`:    "a/b",
 		`$."\uD83D\uDE00"`: "😀",
+		`$."\ud83d\ude00"`: "😀",
+		`$."\uFFFD"`:       "\ufffd",
+		"$.\"\ufffd\"":     "\ufffd",
 		`$.\u0061`:         "a",
 	} {
 		t.Run(path, func(t *testing.T) {
@@ -125,7 +129,23 @@ func TestQuotedJSONPathEscapes(t *testing.T) {
 			require.Equal(t, key, parsed.paths[0].key)
 		})
 	}
-	for _, path := range []string{`$."a\xb"`, "$.\"a\nb\"", `$."a\/b`, `$.a\/b`} {
+	for _, path := range []string{
+		`$."a\xb"`,
+		"$.\"a\nb\"",
+		`$."a\/b`,
+		`$.a\/b`,
+		`$."\uD800"`,
+		`$."\uDBFF"`,
+		`$."\uDC00"`,
+		`$."\uDFFF"`,
+		`$."\uD83Dx"`,
+		`$."\uD83D\u0061"`,
+		`$."\uD83D\uD83D\uDE00"`,
+		`$."\uDE00\uD83D"`,
+		`$."\uD83D\uDE00\uD83D"`,
+		`$."\uD83D\uDE00\uDE00"`,
+		"$.\"\xff\"",
+	} {
 		_, err := ParseJsonPath(path)
 		require.Error(t, err, path)
 	}
