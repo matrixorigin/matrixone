@@ -233,6 +233,16 @@ func (space *tableSpace) prepareApplyANode(ctx context.Context, node *anode, sta
 			tableData.UnlockAppend()
 			return err
 		}
+		if !space.isTombstone {
+			bound := space.table.GetLocalSchema(false)
+			published := space.table.entry.GetLastestSchemaLocked(false)
+			if usesEvolvedLayout(bound, published) {
+				if err := validateBoundWriteLayout(bound, published); err != nil {
+					tableData.UnlockAppend()
+					return err
+				}
+			}
+		}
 		tableHandle := tableData.GetHandle(space.isTombstone)
 		appender, err := tableHandle.GetAppender()
 		if moerr.IsMoErrCode(err, moerr.ErrAppendableObjectNotFound) {
