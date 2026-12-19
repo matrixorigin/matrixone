@@ -1193,7 +1193,7 @@ func buildShowIndex(stmt *tree.ShowIndex, ctx CompilerContext) (*Plan, error) {
 		"`idx`.`name` as `Key_name`, " +
 		"`idx`.`ordinal_position` as `Seq_in_index`, " +
 		"if(`tcl`.`att_is_hidden` = 1 and `tcl`.`attr_has_generated` = 1, NULL, `idx`.`column_name`) as `Column_name`, " +
-		"'A' as `Collation`, 0 as `Cardinality`, " +
+		sysview.IndexCollationExpr + " as `Collation`, 0 as `Cardinality`, " +
 		// Retained prefix lengths come from the canonical index metadata:
 		// the number of indexed characters when the part carries a prefix,
 		// actual SQL NULL for whole-column index parts (#30935).
