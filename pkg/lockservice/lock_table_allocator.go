@@ -42,6 +42,8 @@ import (
 const keepBindGraceFactor = 2
 
 const (
+	// Only rebinds blocked by a commit consume a slot, never ordinary GetBind requests.
+	maxPendingRebinds       = 256
 	getActiveTxnMaxAttempts = 3
 	getActiveTxnRetryDelay  = 100 * time.Millisecond
 )
@@ -56,6 +58,7 @@ type lockTableAllocator struct {
 	service         string
 	logger          *log.MOLogger
 	stopper         *stopper.Stopper
+	rebindSlots     chan struct{}
 	keepBindTimeout time.Duration
 	clock           clock.Clock
 	address         string
@@ -155,6 +158,7 @@ func NewLockTableAllocator(
 		stopper: stopper.NewStopper(tag,
 			stopper.WithLogger(logger.RawLogger().Named(tag))),
 		keepBindTimeout: keepBindTimeout,
+		rebindSlots:     make(chan struct{}, maxPendingRebinds),
 		clock:           rt.Clock(),
 		allocatorID:     uuid.New().String(),
 		version:         uint64(time.Now().UnixNano()),
@@ -201,27 +205,26 @@ func (l *lockTableAllocator) Get(
 	tableID uint64,
 	originTableID uint64,
 	sharding pb.Sharding) pb.LockTable {
-	bind, _ := l.getWithContext(context.Background(), serviceID, group, tableID, originTableID, sharding)
-	return bind
+	req := pb.GetBindRequest{ServiceID: serviceID, Group: group, Table: tableID, OriginTable: originTableID, Sharding: sharding}
+	binds := l.bindRequester(serviceID)
+	for {
+		bind, pending := l.registerBind(binds, req)
+		if pending == nil {
+			return bind
+		}
+		<-pending
+	}
 }
 
-func (l *lockTableAllocator) getWithContext(
-	ctx context.Context,
-	serviceID string,
-	group uint32,
-	tableID uint64,
-	originTableID uint64,
-	sharding pb.Sharding,
-) (pb.LockTable, error) {
+func (l *lockTableAllocator) bindRequester(serviceID string) *serviceBinds {
 	binds := l.getServiceBinds(serviceID)
 	if binds == nil {
 		binds = l.registerService(serviceID)
 	}
-	if binds == nil {
-		return pb.LockTable{}, nil
+	if binds != nil {
+		l.markServicePresent(serviceID)
 	}
-	l.markServicePresent(serviceID)
-	return l.registerBind(ctx, binds, group, tableID, originTableID, sharding)
+	return binds
 }
 
 func (l *lockTableAllocator) KeepLockTableBind(serviceID string) bool {
@@ -885,51 +888,23 @@ func (l *lockTableAllocator) registerService(
 	return b
 }
 
-func (l *lockTableAllocator) registerBind(
-	ctx context.Context,
-	binds *serviceBinds,
-	group uint32,
-	tableID uint64,
-	originTableID uint64,
-	sharding pb.Sharding,
-) (pb.LockTable, error) {
-	for {
-		if err := ctx.Err(); err != nil {
-			return pb.LockTable{}, err
-		}
-		l.mu.Lock()
-		// GetBind's admission check and Get are separate calls. A drain or
-		// retirement may have won between them; never return an existing
-		// binding through that stale request.
-		if l.mu.services[binds.serviceID] != binds ||
-			!binds.isStatus(pb.Status_ServiceLockEnable) {
-			l.mu.Unlock()
-			return pb.LockTable{}, nil
-		}
-
-		if old, ok := l.getLockTablesLocked(group)[tableID]; ok && l.wouldRebindLocked(binds, old) {
-			if pending := l.waitForBindCommit(old); pending != nil {
-				l.mu.Unlock()
-				select {
-				case <-ctx.Done():
-					return pb.LockTable{}, ctx.Err()
-				case <-pending:
-					continue
-				}
-			}
-		}
-
-		var bind pb.LockTable
-		if old, ok := l.getLockTablesLocked(group)[tableID]; ok {
-			bind = l.tryRebindLocked(binds, group, old, tableID)
-		} else {
-			bind = l.createBindLocked(binds, group, tableID, originTableID, sharding)
-		}
-		l.mu.Unlock()
-		return bind, nil
+// registerBind returns a completion signal only when reassignment must wait.
+// Retry with the original requester so that retirement during the wait wins.
+func (l *lockTableAllocator) registerBind(binds *serviceBinds, req pb.GetBindRequest) (pb.LockTable, <-chan struct{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if binds == nil || l.mu.services[binds.serviceID] != binds ||
+		!binds.isStatus(pb.Status_ServiceLockEnable) {
+		return pb.LockTable{}, nil
 	}
+	if old, ok := l.getLockTablesLocked(req.Group)[req.Table]; ok {
+		return l.tryRebindLocked(binds, req.Group, old, req.Table)
+	}
+	return l.createBindLocked(binds, req.Group, req.Table, req.OriginTable, req.Sharding), nil
 }
 
+// The committing CN may differ from the owner. Valid holds l.mu through
+// registration, so no admission can slip between this scan and publication.
 func (l *lockTableAllocator) waitForBindCommit(bind pb.LockTable) <-chan struct{} {
 	key := makeLockTableBindKey(bind)
 	var pending <-chan struct{}
@@ -938,15 +913,6 @@ func (l *lockTableAllocator) waitForBindCommit(bind pb.LockTable) <-chan struct{
 		return pending == nil
 	})
 	return pending
-}
-
-func (l *lockTableAllocator) wouldRebindLocked(binds *serviceBinds, old pb.LockTable) bool {
-	if !old.Valid {
-		return true
-	}
-	oldTimestamp, oldUUID := parseServiceID(old.ServiceID)
-	newTimestamp, newUUID := parseServiceID(binds.serviceID)
-	return newTimestamp > oldTimestamp && oldUUID == newUUID
 }
 
 // parseServiceID parses a serviceID into timestamp and uuid parts
@@ -963,36 +929,22 @@ func (l *lockTableAllocator) tryRebindLocked(
 	binds *serviceBinds,
 	group uint32,
 	old pb.LockTable,
-	tableID uint64) pb.LockTable {
-	// Compare serviceIDs to check if the new service is a newer version of the same service
-	oldTimestamp, oldUUID := parseServiceID(old.ServiceID)
-	newTimestamp, newUUID := parseServiceID(binds.serviceID)
-
-	// If the new service has a newer timestamp and same UUID, update the binding
-	if newTimestamp > oldTimestamp && oldUUID == newUUID {
-		old.Valid = false
-
-		l.logger.Info("bind updated with newer service version",
-			zap.Uint64("table", tableID),
-			zap.Uint64("version", old.Version),
-			zap.String("service", binds.serviceID),
-			zap.Int64("old timestamp", oldTimestamp),
-			zap.Int64("new timestamp", newTimestamp))
-	}
-	// find a valid table and service bind
+	tableID uint64) (pb.LockTable, <-chan struct{}) {
 	if old.Valid {
-		return old
+		oldTimestamp, oldUUID := parseServiceID(old.ServiceID)
+		newTimestamp, newUUID := parseServiceID(binds.serviceID)
+		if oldUUID != newUUID || newTimestamp <= oldTimestamp {
+			return old, nil
+		}
 	}
-
-	// reaches here, it means that the original table and service bindings have
-	// been invalidated, and the current service has also been invalidated, so
-	// there is no need for any re-bind operation here, and the invalid bind
-	// information is directly returned to the service.
+	if pending := l.waitForBindCommit(old); pending != nil {
+		return pb.LockTable{}, pending
+	}
 	if !binds.bind(group, tableID) {
-		return old
+		old.Valid = false
+		return old, nil
 	}
 
-	// If not a newer version of the same service, create new binding
 	old.ServiceID = binds.serviceID
 	if old.AllocatorID == "" {
 		old.AllocatorID = l.allocatorID
@@ -1005,7 +957,7 @@ func (l *lockTableAllocator) tryRebindLocked(
 		zap.Uint64("table", tableID),
 		zap.Uint64("version", old.Version),
 		zap.String("service", binds.serviceID))
-	return old
+	return old, nil
 }
 
 func (l *lockTableAllocator) createBindLocked(
@@ -1656,24 +1608,69 @@ func (l *lockTableAllocator) handleGetBind(
 	if l.options.afterGetBindAdmission != nil {
 		l.options.afterGetBindAdmission()
 	}
-	bind, err := l.getWithContext(
-		ctx,
-		req.GetBind.ServiceID,
-		req.GetBind.Group,
-		req.GetBind.Table,
-		req.GetBind.OriginTable,
-		req.GetBind.Sharding)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		writeResponse(l.logger, cancel, resp, err, cs)
 		return
 	}
-	resp.GetBind.LockTable = bind
-	// Admission can be revoked between canGetBind and Get. In that case Get
-	// returns an invalid bind; it must never be sent as a successful binding.
-	if !resp.GetBind.LockTable.Valid || resp.GetBind.LockTable.ServiceID == "" {
+	// The RPC worker releases req on return. Keep only the bind parameters.
+	params := req.GetBind
+	binds := l.bindRequester(params.ServiceID)
+	bind, pending := l.registerBind(binds, params)
+	if pending == nil {
+		l.writeBindResponse(cancel, resp, cs, bind)
+		return
+	}
+
+	// A slow commit must not consume the workers serving heartbeats and
+	// unrelated binds. Bound the number of outstanding deferred responses.
+	select {
+	case l.rebindSlots <- struct{}{}:
+	default:
+		writeResponse(l.logger, cancel, resp, moerr.NewServiceUnavailable(ctx, "too many pending lock table rebinds"), cs)
+		return
+	}
+	err := l.stopper.RunTask(func(stop context.Context) {
+		defer func() { <-l.rebindSlots }()
+		session := cs.SessionCtx()
+		if session == nil {
+			session = context.Background()
+		}
+		wait := pending
+		for {
+			select {
+			case <-ctx.Done():
+			case <-stop.Done():
+			case <-session.Done():
+			case <-wait:
+			}
+			if err := ctx.Err(); err != nil {
+				writeResponse(l.logger, cancel, resp, err, cs)
+				return
+			}
+			if stop.Err() != nil || session.Err() != nil {
+				writeResponse(l.logger, cancel, resp, context.Canceled, cs)
+				return
+			}
+			var next pb.LockTable
+			next, wait = l.registerBind(binds, params)
+			if wait == nil {
+				l.writeBindResponse(cancel, resp, cs, next)
+				return
+			}
+		}
+	})
+	if err != nil {
+		<-l.rebindSlots
+		writeResponse(l.logger, cancel, resp, err, cs)
+	}
+}
+
+func (l *lockTableAllocator) writeBindResponse(cancel context.CancelFunc, resp *pb.Response, cs morpc.ClientSession, bind pb.LockTable) {
+	if !bind.Valid || bind.ServiceID == "" {
 		writeResponse(l.logger, cancel, resp, ErrLockTableBindChanged, cs)
 		return
 	}
+	resp.GetBind.LockTable = bind
 	writeResponse(l.logger, cancel, resp, nil, cs)
 }
 
@@ -2009,17 +2006,6 @@ type commitFence struct {
 type persistentCommitFence struct {
 	expiresAt      int64
 	commitSequence uint64
-}
-
-func (c *commitCtl) beginCommit(
-	txnID string,
-	commitMetas ...CommitRequestMeta,
-) ctlState {
-	var commitMeta CommitRequestMeta
-	if len(commitMetas) > 0 {
-		commitMeta = commitMetas[0]
-	}
-	return c.beginCommitWithBinds(txnID, commitMeta, nil)
 }
 
 func (c *commitCtl) beginCommitWithBinds(
