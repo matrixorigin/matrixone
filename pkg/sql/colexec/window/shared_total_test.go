@@ -1,0 +1,223 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package window
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"github.com/stretchr/testify/require"
+)
+
+var totalDecimal = types.New(types.T_decimal128, 38, 2)
+
+func totalWindow(ids ...int64) *Window {
+	arg := &Window{SharedTotal: true}
+	for _, id := range ids {
+		spec := makeAggWindowSpec("sum")
+		spec.GetW().Frame.Type = plan.FrameClause_RANGE
+		spec.GetW().Frame.End = &plan.FrameBound{Type: plan.FrameBound_CURRENT_ROW}
+		arg.WinSpecList = append(arg.WinSpecList, spec)
+		arg.Aggs = append(arg.Aggs, aggexec.MakeAggFunctionExpression(
+			id, false, []*plan.Expr{newColExprWithType(0, totalDecimal)}, nil))
+	}
+	return arg
+}
+
+func totalInput(t *testing.T, mp *mpool.MPool, start, rows int) []*batch.Batch {
+	var bats []*batch.Batch
+	for rows > 0 {
+		n := min(rows, colexec.DefaultBatchSize)
+		bat := batch.NewWithSize(1)
+		bat.Vecs[0] = vector.NewVec(totalDecimal, mp)
+		for i := range n {
+			v := start + i
+			require.NoError(t, vector.AppendFixed(bat.Vecs[0], types.Decimal128{B0_63: uint64(v)}, v%7 == 0, mp))
+		}
+		bat.SetRowCount(n)
+		bats = append(bats, bat)
+		start, rows = start+n, rows-n
+	}
+	return bats
+}
+
+type totalResult struct {
+	rows   int
+	values [][]types.Decimal128 // distinct consecutive values of each result
+	counts []int64
+	err    error
+}
+
+// totalSum reads a SUM(DECIMAL128), whose result is a DECIMAL256.
+func totalSum(vec *vector.Vector, row int) types.Decimal128 {
+	sum := vector.MustFixedColWithTypeCheck[types.Decimal256](vec)[row]
+	return types.Decimal128{B0_63: sum.B0_63, B64_127: sum.B64_127}
+}
+
+// runTotalWorker drains one worker. Columns: the input, SUM, MAX, COUNT.
+func runTotalWorker(arg *Window, proc *process.Process) (res totalResult) {
+	if res.err = arg.Prepare(proc); res.err != nil {
+		return res
+	}
+	for {
+		result, err := arg.Call(proc)
+		if err != nil || result.Batch == nil {
+			res.err = err
+			return res
+		}
+		n := result.Batch.RowCount()
+		res.rows += n
+		for row := range n {
+			res.values = append(res.values, []types.Decimal128{
+				totalSum(result.Batch.Vecs[1], row),
+				vector.GetFixedAtNoTypeCheck[types.Decimal128](result.Batch.Vecs[2], row),
+			})
+			res.counts = append(res.counts, vector.GetFixedAtNoTypeCheck[int64](result.Batch.Vecs[3], row))
+		}
+	}
+}
+
+func TestSharedTotalMatchesOneWorker(t *testing.T) {
+	// Worker 1 has no rows, worker 2 more than one output batch.
+	sizes := []int{100, 0, 3*colexec.DefaultBatchSize + 5, 1}
+	var sum, count uint64
+	total := 0
+	for _, n := range sizes {
+		total += n
+	}
+	for v := range total {
+		if v%7 != 0 {
+			sum, count = sum+uint64(v), count+1
+		}
+	}
+	want := []types.Decimal128{{B0_63: sum}, {B0_63: uint64(total - 1)}}
+	require.NotZero(t, (total-1)%7)
+
+	exchange := NewTotalExchange(len(sizes))
+	results := make([]totalResult, len(sizes))
+	var wg sync.WaitGroup
+	start := 0
+	for i, n := range sizes {
+		mp := mpool.MustNewZero()
+		proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+		child := colexec.NewMockOperator().WithBatchs(totalInput(t, mp, start, n))
+		start += n
+		arg := totalWindow(aggexec.AggIdOfSum, aggexec.AggIdOfMax, aggexec.AggIdOfCountColumn)
+		require.True(t, CanShareTotal(arg.WinSpecList, arg.Aggs))
+		arg.Total = exchange
+		arg.AppendChild(child)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i] = runTotalWorker(arg, proc)
+		}()
+		t.Cleanup(func() {
+			arg.Free(proc, false, nil)
+			child.Free(proc, false, nil)
+			proc.Free()
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+	wg.Wait()
+	for i, n := range sizes {
+		require.NoError(t, results[i].err)
+		require.Equal(t, n, results[i].rows)
+		for row := range n {
+			require.Equal(t, want, results[i].values[row])
+			require.Equal(t, int64(count), results[i].counts[row])
+		}
+	}
+}
+
+// A worker that fails or is reset before publishing releases the others.
+func TestSharedTotalReleasesWaitingWorkers(t *testing.T) {
+	failure := errors.New("worker failed")
+	for name, stop := range map[string]func(*Window, *process.Process, context.CancelFunc){
+		"failed sibling":   func(w *Window, p *process.Process, _ context.CancelFunc) { w.Reset(p, true, failure) },
+		"canceled process": func(_ *Window, _ *process.Process, cancel context.CancelFunc) { cancel() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+			ctx, cancel := context.WithCancel(proc.Ctx)
+			defer cancel()
+			proc.Ctx = ctx
+			exchange := NewTotalExchange(2)
+			child := colexec.NewMockOperator().WithBatchs(totalInput(t, mp, 1, 10))
+			waiting, sibling := totalWindow(aggexec.AggIdOfSum), totalWindow(aggexec.AggIdOfSum)
+			waiting.Total, sibling.Total = exchange, exchange
+			waiting.AppendChild(child)
+			done := make(chan totalResult, 1)
+			go func() { done <- runTotalWorker(waiting, proc) }()
+			require.Eventually(t, func() bool {
+				exchange.mu.Lock()
+				defer exchange.mu.Unlock()
+				return exchange.published == 1
+			}, 10*time.Second, time.Millisecond)
+			stop(sibling, proc, cancel)
+			select {
+			case res := <-done:
+				require.Error(t, res.err)
+				require.Zero(t, res.rows)
+			case <-time.After(10 * time.Second):
+				t.Fatal("worker still waits for the total")
+			}
+			waiting.Free(proc, true, failure)
+			child.Free(proc, true, failure)
+			proc.Free()
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+}
+
+func TestCanShareTotalRejects(t *testing.T) {
+	col := []*plan.Expr{newColExprWithType(0, totalDecimal)}
+	float := []*plan.Expr{newColExprWithType(0, types.T_float64.ToType())}
+	for name, change := range map[string]func(*Window){
+		"partition": func(w *Window) { w.WinSpecList[0].GetW().PartitionBy = col },
+		"order":     func(w *Window) { w.WinSpecList[0].GetW().OrderBy = []*plan.OrderBySpec{{Expr: col[0]}} },
+		"rows to current": func(w *Window) {
+			w.WinSpecList[0].GetW().Frame.Type = plan.FrameClause_ROWS
+		},
+		"distinct": func(w *Window) {
+			w.Aggs[0] = aggexec.MakeAggFunctionExpression(aggexec.AggIdOfSum, true, col, nil)
+		},
+		"float sum": func(w *Window) {
+			w.Aggs[0] = aggexec.MakeAggFunctionExpression(aggexec.AggIdOfSum, false, float, nil)
+		},
+		"other aggregate": func(w *Window) {
+			w.Aggs[0] = aggexec.MakeAggFunctionExpression(aggexec.AggIdOfBitmapOr, false, col, nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := totalWindow(aggexec.AggIdOfSum)
+			require.True(t, CanShareTotal(w.WinSpecList, w.Aggs))
+			change(w)
+			require.False(t, CanShareTotal(w.WinSpecList, w.Aggs))
+		})
+	}
+}
