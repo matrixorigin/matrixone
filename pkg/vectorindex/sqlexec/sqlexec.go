@@ -193,7 +193,7 @@ func (s *SqlProcess) ReadSnapshotTS() (timestamp.Timestamp, bool) {
 	if ts := s.EffectiveSnapshotTS(); ts != nil {
 		return *ts, true
 	}
-	ts := op.Txn().SnapshotTS
+	ts := op.SnapshotTS()
 	return ts, !ts.IsEmpty()
 }
 

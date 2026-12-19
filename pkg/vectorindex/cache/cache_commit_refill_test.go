@@ -18,6 +18,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
@@ -31,6 +32,8 @@ type refillSnapshotTxn struct {
 	client.TxnOperator
 	snapshot timestamp.Timestamp
 }
+
+func (op refillSnapshotTxn) SnapshotTS() timestamp.Timestamp { return op.snapshot }
 
 func (op refillSnapshotTxn) Txn() txn.TxnMeta {
 	return txn.TxnMeta{SnapshotTS: op.snapshot}
@@ -85,6 +88,20 @@ func TestCommittedInvalidationRejectsOldSnapshotRefill(t *testing.T) {
 	require.EqualValues(t, 1, cache.CountKey(key))
 	require.EqualValues(t, 2, search(current))
 	require.EqualValues(t, 2, loads.Load(), "the current generation remains cached")
+
+	// Reverse the order. A warm hit must respect the old reader's snapshot
+	// without evicting or replacing the current generation.
+	require.EqualValues(t, 1, search(old))
+	require.EqualValues(t, 2, search(current))
+	require.EqualValues(t, 3, loads.Load())
+
+	// Evict during DDL, then roll it back. Neither eviction nor a stale
+	// DROP callback may remove the newer local commit floor.
+	cache.RemoveAllGenerations(key, "ddl")
+	cache.ForgetDroppedIndex(key, timestamp.Timestamp{PhysicalTime: 20, LogicalTime: 1})
+	require.EqualValues(t, 1, search(old))
+	require.Zero(t, cache.CountKey(key))
+	require.EqualValues(t, 2, search(current))
 }
 
 // An unrelated cache miss must not depend on the caller exposing txn metadata.
@@ -101,11 +118,85 @@ func TestUnstampedCacheMissSkipsSnapshot(t *testing.T) {
 	c.InvalidateCommitted("other-index", timestamp.Timestamp{PhysicalTime: 20})
 	for _, key := range []string{"ivf", "other-index"} {
 		if key == "other-index" {
-			c.RemoveAllGenerations(key, ReasonGenerationChanged)
+			c.RemoveAllGenerations(key, "ddl")
+			c.ForgetDroppedIndex(key, timestamp.Timestamp{PhysicalTime: 21})
 		}
 		keys, _, err := c.Search(proc, key, &MockSearch{}, nil, vectorindex.RuntimeConfig{Limit: 1})
 		require.NoError(t, err)
 		require.Equal(t, []int64{1}, keys)
 		require.EqualValues(t, 1, c.CountKey(key))
 	}
+}
+
+type blockedRefill struct {
+	refillSearch
+	started chan struct{}
+	resume  chan struct{}
+}
+
+func (s *blockedRefill) Load(proc *sqlexec.SqlProcess) error {
+	close(s.started)
+	select {
+	case <-s.resume:
+		return s.refillSearch.Load(proc)
+	case <-proc.GetContext().Done():
+		return proc.GetContext().Err()
+	}
+}
+
+func TestCommittedInvalidationOldReaderDuringRefill(t *testing.T) {
+	c := newBoundCache(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	process := func(ts int64) *sqlexec.SqlProcess {
+		return sqlexec.NewSqlProcessWithContext(sqlexec.NewSqlContext(ctx, "", refillSnapshotTxn{
+			snapshot: timestamp.Timestamp{PhysicalTime: ts},
+		}, 0, nil))
+	}
+	const key = "concurrent-refill"
+	commit := timestamp.Timestamp{PhysicalTime: 2}
+	c.InvalidateCommitted(key, commit)
+	var loads atomic.Int64
+	current := &blockedRefill{
+		refillSearch: refillSearch{commit: commit, loads: &loads},
+		started:      make(chan struct{}), resume: make(chan struct{}),
+	}
+	type result struct {
+		keys any
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		keys, _, err := c.Search(process(2), key, current, nil, vectorindex.RuntimeConfig{})
+		done <- result{keys, err}
+	}()
+	select {
+	case <-current.started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// The old snapshot must not wait for or remove the in-flight load.
+	keys, _, err := c.Search(process(1), key, &refillSearch{commit: commit, loads: &loads}, nil, vectorindex.RuntimeConfig{})
+	close(current.resume)
+	live := <-done
+	require.NoError(t, err)
+	require.Equal(t, []int64{1}, keys)
+	require.NoError(t, live.err)
+	require.Equal(t, []int64{2}, live.keys)
+	require.EqualValues(t, 1, c.CountKey(key))
+	require.EqualValues(t, 2, loads.Load())
+}
+
+func TestPrivateSnapshotReleasesReservationOnError(t *testing.T) {
+	c := newBoundCache(t)
+	sp := govProc(t, c, 7, hostCap(100), caps{})
+	sp.SqlCtx.TxnOperator = refillSnapshotTxn{snapshot: timestamp.Timestamp{PhysicalTime: 1}}
+	c.InvalidateCommitted("private", timestamp.Timestamp{PhysicalTime: 2})
+	err := c.Read(sp, "private", &countingSearch{host: 80}, func(VectorIndexSearchIf) error {
+		loadRefused(t, c, sp, "competing", 80, 0)
+		return context.Canceled
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, isResident(c, "private"))
+	loadInto(t, c, sp, "after", 80, 0)
 }

@@ -279,6 +279,9 @@ type StaleChecker interface {
 
 // base VectorIndex Search structure for VectorIndexSearchIf (see HnswSearch)
 type VectorIndexSearch struct {
+	// Set by the loader before publishing STATUS_LOADED and immutable thereafter.
+	// Warm reads need no lookup in the cache-wide commit map.
+	commitFloor *timestamp.Timestamp
 	Mutex       sync.RWMutex
 	ExpireAt    atomic.Int64
 	LastUpdate  atomic.Int64
@@ -714,7 +717,7 @@ func (s *VectorIndexSearch) SearchInto(sqlproc *sqlexec.SqlProcess, query any, r
 type VectorIndexCache struct {
 	IndexMap       sync.Map
 	committedMu    sync.Mutex
-	committedAt    map[string]timestamp.Timestamp // latest local generation commit, by live key
+	committedAt    map[string]*timestamp.Timestamp // latest local generation commit, by live key
 	TickerInterval time.Duration
 	ticker         *time.Ticker
 	done           chan bool
@@ -1303,17 +1306,32 @@ func (c *VectorIndexCache) use(sqlproc *sqlexec.SqlProcess, key string, newalgo 
 		s := newVectorIndexSearch(newalgo)
 		value, loaded := c.IndexMap.LoadOrStore(key, s)
 		algo := value.(*VectorIndexSearch)
-		if !loaded {
-			// A transaction that started before a committed generation must be able
-			// to read its old model, but must not publish it under the live key.
-			// Check only on a miss; a warm search pays no extra map lookup.
-			if c.loadPredatesCommit(sqlproc, key) {
-				c.discardFailedLoad(key, algo)
-				if werr := algo.awaitDestroyed(searchCtx(sqlproc)); werr != nil {
-					return nil, nil, werr
+		// A waiter may arrive before the loader has published its floor. In
+		// that case consult the same commit map as the loader. Never read
+		// commitFloor until the atomic status publishes the loaded entry.
+		var floor *timestamp.Timestamp
+		if loaded && algo.Status.Load() == STATUS_LOADED {
+			floor = algo.commitFloor
+		} else {
+			c.committedMu.Lock()
+			floor = c.committedAt[key]
+			c.committedMu.Unlock()
+		}
+		if floor != nil {
+			if snapshot, ok := sqlproc.ReadSnapshotTS(); ok && snapshot.Less(*floor) {
+				// Only the loader owns a placeholder. An old reader must
+				// leave another query's loading or resident model intact.
+				if !loaded {
+					c.discardFailedLoad(key, algo)
+					if werr := algo.awaitDestroyed(searchCtx(sqlproc)); werr != nil {
+						return nil, nil, werr
+					}
 				}
 				return c.useUncached(sqlproc, key, newalgo, rt, use)
 			}
+		}
+		if !loaded {
+			algo.commitFloor = floor
 			// Measure first, reclaim room for what it will cost, then load. The reclaim
 			// runs in the gap between the two locked sections -- see Preload.
 			if perr := algo.Preload(sqlproc); perr != nil {
@@ -1597,27 +1615,24 @@ func (c *VectorIndexCache) InvalidateCommitted(key string, commitTS timestamp.Ti
 	if !commitTS.IsEmpty() {
 		c.committedMu.Lock()
 		if c.committedAt == nil {
-			c.committedAt = make(map[string]timestamp.Timestamp)
+			c.committedAt = make(map[string]*timestamp.Timestamp)
 		}
 		if prior, ok := c.committedAt[key]; !ok || prior.Less(commitTS) {
-			c.committedAt[key] = commitTS
+			c.committedAt[key] = &commitTS
 		}
 		c.committedMu.Unlock()
 	}
 	c.RemoveWithReason(key, ReasonGenerationChanged)
 }
 
-func (c *VectorIndexCache) loadPredatesCommit(sqlproc *sqlexec.SqlProcess, key string) bool {
-	// Only keys invalidated by a local commit need transaction metadata.
-	// Release the cache lock before consulting the caller's transaction.
+// ForgetDroppedIndex retires the local commit floor only after DROP commits.
+// A delayed callback must not forget a newer generation of the same key.
+func (c *VectorIndexCache) ForgetDroppedIndex(key string, dropTS timestamp.Timestamp) {
 	c.committedMu.Lock()
-	committed, found := c.committedAt[key]
-	c.committedMu.Unlock()
-	if !found {
-		return false
+	defer c.committedMu.Unlock()
+	if floor, ok := c.committedAt[key]; ok && !dropTS.Less(*floor) {
+		delete(c.committedAt, key)
 	}
-	snapshot, ok := sqlproc.ReadSnapshotTS()
-	return ok && snapshot.Less(committed)
 }
 
 // RemoveIdle drops the cached entry for key ONLY if no search is in flight on it,
@@ -1655,9 +1670,7 @@ func (c *VectorIndexCache) RemoveIdle(key, reason string) bool {
 // from the append path threw away every snapshot generation on every flush, so a workload that
 // both writes and reads snapshots reloaded them continuously.
 func (c *VectorIndexCache) RemoveAllGenerations(key, reason string) {
-	c.committedMu.Lock()
-	delete(c.committedAt, key)
-	c.committedMu.Unlock()
+	// Eviction can precede DDL rollback. Only a committed drop retires the floor.
 	c.RemoveWithReason(key, reason)
 	if !IsSnapshotKey(key) {
 		c.removeSnapshotGenerations(key, reason)
