@@ -17,7 +17,6 @@ package motrace
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -302,16 +301,6 @@ const (
 
 var tables = []*table.Table{SingleStatementTable, SingleRowLogTable}
 var views = []*table.View{logView, errorView, spanView, SqlStatementHotspotView}
-
-// TrustedSystemViewDefinitions returns the canonical CREATE VIEW DDLs for
-// built-in views in the `system` database, keyed by lowercased view name.
-func TrustedSystemViewDefinitions(ctx context.Context) map[string]string {
-	defs := make(map[string]string, len(views))
-	for _, v := range views {
-		defs[strings.ToLower(v.Table)] = v.ToCreateSql(ctx, true)
-	}
-	return defs
-}
 
 // InitSchemaByInnerExecutor init schema, which can access db by io.InternalExecutor on any Node.
 func InitSchemaByInnerExecutor(ctx context.Context, ieFactory func() ie.InternalExecutor) error {

@@ -9662,11 +9662,6 @@ func (builder *QueryBuilder) preprocessCte(stmt *tree.Select, ctx *BindContext) 
 }
 
 func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isRoot bool, execOwner ...*tree.Select) (nodeID int32, err error) {
-	if isGeneratedShowSelect(builder.GetContext(), stmt) {
-		prevCtx := builder.compCtx.GetContext()
-		builder.compCtx.SetContext(withSkipViewRootAuthorization(prevCtx, true))
-		defer builder.compCtx.SetContext(prevCtx)
-	}
 	// The executable export owner enters ONLY at this initial bind of the
 	// statement the frontend actually routed; every recursive or nested
 	// call below omits the optional argument and stays ownership-neutral.
@@ -11241,7 +11236,6 @@ func storeNumericTableProjectionTargetsWithMerge(
 
 type numericProjectionSourceInfo struct {
 	source                        *tree.Select
-	sourceTable                   *tree.TableName
 	sourceName                    string
 	sourceSchema                  string
 	deferMetadata                 bool
@@ -11265,7 +11259,7 @@ func numericPhysicalTableVisibleCols(builder *QueryBuilder, source numericProjec
 	if schema == "" {
 		schema = builder.compCtx.DefaultDatabase()
 	}
-	if state, _ := builder.GetContext().Value(viewSchemaContextKey{}).(*viewSchemaDerivation); state != nil && state.planning && state.depth == 0 && !skipViewRootAuthorization(builder.GetContext()) && !builder.isDMLWriteTarget(source.sourceTable) {
+	if state, _ := builder.GetContext().Value(viewSchemaContextKey{}).(*viewSchemaDerivation); state != nil && state.planning && state.depth == 0 {
 		// This optional name/type probe can run before buildTable, including
 		// for a plain prepared SELECT. It is still a user-root catalog read.
 		if err := state.authorizeRoot(schema, source.sourceName, ctx.snapshot); err != nil {
@@ -11334,7 +11328,7 @@ func collectNumericProjectionSources(
 			alias = sourceName
 		}
 		return []numericProjectionSourceInfo{{
-			sourceTable: expr, sourceName: sourceName, sourceSchema: string(expr.SchemaName), alias: alias, aliasCols: aliasCols,
+			sourceName: sourceName, sourceSchema: string(expr.SchemaName), alias: alias, aliasCols: aliasCols,
 			deferMetadata: expr.AtTsExpr != nil,
 		}}
 	default:
@@ -17956,7 +17950,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			snapshot = ctx.snapshot
 		}
 
-		if state, _ := builder.GetContext().Value(viewSchemaContextKey{}).(*viewSchemaDerivation); state != nil && state.planning && state.depth == 0 && !skipViewRootAuthorization(builder.GetContext()) && !builder.isDMLWriteTarget(tbl) {
+		if state, _ := builder.GetContext().Value(viewSchemaContextKey{}).(*viewSchemaDerivation); state != nil && state.planning && state.depth == 0 {
 			// Root visibility precedes database/publication metadata probes too.
 			// Nested source execution privileges remain in ViewReferences.
 			// Authorization can run catalog SQL. As in Describe, give it the
@@ -18348,19 +18342,6 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 					ctx, tableDef, snapshot, obj, schema, table,
 				)
 			} else {
-				if !(strings.EqualFold(schema, INFORMATION_SCHEMA) && strings.EqualFold(table, "columns")) {
-					if state, _ := builder.GetContext().Value(viewSchemaContextKey{}).(*viewSchemaDerivation); state == nil || !state.planning {
-						if probe := viewSchemaModeProbe(builder.GetContext()); probe != nil {
-							derived, probeErr := probe(builder.GetContext())
-							if probeErr != nil {
-								return 0, "", probeErr
-							}
-							if derived {
-								return 0, "", ErrViewSchemaSwitchToDerived
-							}
-						}
-					}
-				}
 				nodeID, err = builder.bindView(
 					ctx, tableDef, snapshot, obj, schema, table, nil,
 				)
@@ -19592,34 +19573,6 @@ func (builder *QueryBuilder) checkExprCanPushdown(expr *Expr, node *Node) bool {
 			}
 		}
 		return false
-	}
-}
-
-func (builder *QueryBuilder) isDMLWriteTarget(tbl *tree.TableName) bool {
-	if builder == nil || tbl == nil || len(builder.dmlWriteTargets) == 0 {
-		return false
-	}
-	_, ok := builder.dmlWriteTargets[tbl]
-	return ok
-}
-
-func (builder *QueryBuilder) markDMLWriteTargetNodes(nodes []*tree.TableName) func() {
-	if builder == nil || len(nodes) == 0 {
-		return func() {}
-	}
-	prev := builder.dmlWriteTargets
-	next := make(map[*tree.TableName]struct{}, len(prev)+len(nodes))
-	for k := range prev {
-		next[k] = struct{}{}
-	}
-	for _, node := range nodes {
-		if node != nil {
-			next[node] = struct{}{}
-		}
-	}
-	builder.dmlWriteTargets = next
-	return func() {
-		builder.dmlWriteTargets = prev
 	}
 }
 

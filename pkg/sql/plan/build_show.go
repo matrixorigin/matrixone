@@ -1587,78 +1587,9 @@ func buildShowWhereSelect(ctx CompilerContext, baseSQL string, where *tree.Where
 	// The predicate belongs to the authored SHOW. Preserve its prepare mode
 	// when binding it as part of the rewritten SELECT.
 	selectStmt := newStmt.(*tree.Select)
-	if generatedSelect := generatedShowBaseSelect(selectStmt); generatedSelect != nil {
-		prevCtx := ctx.GetContext()
-		ctx.SetContext(withGeneratedShowSelect(prevCtx, generatedSelect))
-		defer ctx.SetContext(prevCtx)
-	}
 	selectStmt.Select.(*tree.SelectClause).Where = where
 	selectStmt.RewriteOption = rewrite
 	return BuildPlan(ctx, selectStmt, isPrepareStmt, nil)
-}
-
-type generatedShowSelectContextKey struct{}
-type skipViewRootAuthorizationContextKey struct{}
-
-func withGeneratedShowSelect(ctx context.Context, selectStmt *tree.Select) context.Context {
-	if ctx == nil || selectStmt == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, generatedShowSelectContextKey{}, selectStmt)
-}
-
-func isGeneratedShowSelect(ctx context.Context, selectStmt *tree.Select) bool {
-	if ctx == nil || selectStmt == nil {
-		return false
-	}
-	target, _ := ctx.Value(generatedShowSelectContextKey{}).(*tree.Select)
-	return target != nil && target == selectStmt
-}
-
-func withSkipViewRootAuthorization(ctx context.Context, skip bool) context.Context {
-	if ctx == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, skipViewRootAuthorizationContextKey{}, skip)
-}
-
-func skipViewRootAuthorization(ctx context.Context) bool {
-	if ctx == nil {
-		return false
-	}
-	skip, _ := ctx.Value(skipViewRootAuthorizationContextKey{}).(bool)
-	return skip
-}
-
-func generatedShowBaseSelect(selectStmt *tree.Select) *tree.Select {
-	if selectStmt == nil {
-		return nil
-	}
-	sc, ok := selectStmt.Select.(*tree.SelectClause)
-	if !ok || sc.From == nil || len(sc.From.Tables) != 1 {
-		return nil
-	}
-	expr := sc.From.Tables[0]
-	for expr != nil {
-		switch node := expr.(type) {
-		case *tree.JoinTableExpr:
-			if node.Right != nil {
-				return nil
-			}
-			expr = node.Left
-		case *tree.AliasedTableExpr:
-			expr = node.Expr
-		case *tree.ParenTableExpr:
-			expr = node.Expr
-		case *tree.ParenSelect:
-			return node.Select
-		case *tree.Select:
-			return node
-		default:
-			return nil
-		}
-	}
-	return nil
 }
 
 func returnByLikeAndSQL(ctx CompilerContext, sql string, like *tree.ComparisonExpr,

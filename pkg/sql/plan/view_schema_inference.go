@@ -77,7 +77,7 @@ func (s *viewSchemaDerivation) authorizeRoot(database, name string, snapshot *Sn
 	if s.rootAuthorizationErr == nil {
 		// Authorization can execute catalog SQL; do not expose our private
 		// planning marker to that independent trusted query.
-		s.rootAuthorizationErr = s.request.binding.Authorize(WithViewSchemaCandidateID(s.request.workCtx, s.request.candidateID), database, name, snapshot)
+		s.rootAuthorizationErr = s.request.binding.Authorize(s.request.workCtx, database, name, snapshot)
 	}
 	return s.rootAuthorizationErr
 }
@@ -229,7 +229,7 @@ func (c *viewSchemaCompiler) recordResolved(obj *ObjectRef, def *TableDef, snaps
 	if def.ViewSql != nil && len(def.ViewSql.View) > viewSchemaInputLimit {
 		return nil, nil, ErrViewSchemaLimit
 	}
-	if def.TableType == catalog.SystemViewRel && !isSystemViewMetadataDatabase(obj.GetSchemaName()) {
+	if def.TableType == catalog.SystemViewRel {
 		if err := requireViewSchemaCreationContext(c.ctx, def.ViewSql.View); err != nil {
 			return nil, nil, err
 		}

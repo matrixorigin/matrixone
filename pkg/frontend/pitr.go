@@ -1084,26 +1084,16 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 				toAccountId uint32
 			)
 
-			isNewAccount := false
 			if fromAccount == accountName {
 				getLogger(ses.GetService()).Info("restore to the same account", zap.String("fromAccount", accountName), zap.String("toAccount", accountName))
 				toAccountId, rtnErr = getAccountId(ctx, bh, accountName)
 				if rtnErr != nil {
-					if !strings.Contains(rtnErr.Error(), "no such account") {
-						return rtnErr
-					}
-					srcMode, modeErr := readHistoricalAccountViewMetadataVersion(ctx, bh, ts, accountRecord.accountName)
-					if modeErr != nil {
-						return modeErr
-					}
-					toAccountId, isNewAccount, rtnErr = createDroppedAccount(ctx, ses, bh, pitrName, *accountRecord, srcMode)
-					if rtnErr != nil {
+					if rtnErr = createDroppedAccount(ctx, ses, bh, pitrName, *accountRecord); rtnErr != nil {
 						return
 					}
-					if toAccountId == 0 {
-						if toAccountId, rtnErr = getAccountId(ctx, bh, accountRecord.accountName); rtnErr != nil {
-							return
-						}
+
+					if toAccountId, rtnErr = getAccountId(ctx, bh, accountRecord.accountName); rtnErr != nil {
+						return
 					}
 				}
 			} else {
@@ -1137,15 +1127,6 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 			}
 			if rtnErr = reconcileAccountViewMetadata(ctx, ses, bh, toAccountId); rtnErr != nil {
 				return rtnErr
-			}
-			if isNewAccount {
-				srcMode, modeErr := readHistoricalAccountViewMetadataVersion(ctx, bh, ts, accountRecord.accountName)
-				if modeErr != nil {
-					return modeErr
-				}
-				if applyErr := applyRestoredAccountViewMetadataVersion(ctx, bh, uint64(toAccountId), srcMode, true); applyErr != nil {
-					return applyErr
-				}
 			}
 
 			if rtnErr = CancelCheck(ctx); rtnErr != nil {
@@ -2179,7 +2160,7 @@ func restoreViewsWithPitr(
 			}
 		}
 	}
-	return validateRestoredViewsForTargetAccountMode(ctx, bh, curAccount, viewMap)
+	return nil
 }
 
 func restoreSystemDatabaseWithPitr(

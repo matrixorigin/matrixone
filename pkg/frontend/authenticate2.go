@@ -124,7 +124,7 @@ var checkPrivilegeInCache = func(ctx context.Context, ses *Session, priv *privil
 	if cache != nil && enableCache {
 		for _, entry := range priv.entries {
 			if entry.privilegeEntryTyp == privilegeEntryTypeGeneral {
-				pls, err = privilegeEntryLevels(ctx, priv, entry)
+				pls, err = getPrivilegeLevelsOfObjectType(ctx, entry.objType)
 				if err != nil {
 					return false, err
 				}

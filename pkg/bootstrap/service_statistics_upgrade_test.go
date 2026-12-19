@@ -100,7 +100,7 @@ func TestPublishedCatalogUpgradeRoutes(t *testing.T) {
 				for i, to := range route[1:] {
 					values := fmt.Sprintf("values ('%s', '%s', '4.0.10', 2,", route[i], to)
 					switch to {
-					case "4.0.8", "4.0.11":
+					case "4.0.8":
 						values += fmt.Sprintf(" %d, %d, %d, %d, 0, 0,", versions.StateCreated, versions.Yes, versions.No, i)
 					case "4.0.9":
 						values += fmt.Sprintf(" %d, %d, %d, %d, 0, 0,", versions.StateCreated, versions.Yes, versions.Yes, i)

@@ -97,11 +97,6 @@ func buildIcebergMergePlan(stmt *tree.Merge, ctx CompilerContext, isPrepareStmt 
 		}
 	}
 	bindCtx.icebergMergeClauseSlots = clauseSlots
-	var writeTargetNodes []*tree.TableName
-	walkDMLSourceAliases(stmt.Target, "", func(_ string, source *tree.TableName, _ bool) {
-		writeTargetNodes = append(writeTargetNodes, source)
-	})
-	defer builder.markDMLWriteTargetNodes(writeTargetNodes)()
 	lastNodeID, err := builder.bindSelect(selectStmt, bindCtx, false)
 	bindCtx.icebergMergeClauseSlots = nil
 	if err != nil {

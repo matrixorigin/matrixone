@@ -1264,16 +1264,14 @@ var (
 				status,
 				created_time,
 				comments,
-                create_version,
-				view_metadata_version) values (%d,"%s","%s","%s","%s","%s","%s",0);`
+                create_version) values (%d,"%s","%s","%s","%s","%s","%s");`
 	initMoAccountWithoutIDFormat = `insert into mo_catalog.mo_account(
 				account_name,
                 admin_name,
 				status,
 				created_time,
 				comments,
-				create_version,
-				view_metadata_version) values ("%s","%s","%s","%s","%s","%s",0);`
+				create_version) values ("%s","%s","%s","%s","%s","%s");`
 	initMoRoleFormat = `insert into mo_catalog.mo_role(
 				role_id,
 				role_name,
@@ -2495,10 +2493,9 @@ type privilege struct {
 	// database: (do not need the database_id) the privilege can be defined before constructing the plan.
 	// table: need table id. the privilege can be defined after constructing the plan.
 	// function: need function id ?
-	objType                 objectType
-	entries                 []privilegeEntry
-	special                 specialTag
-	exactRelationLevelsOnly bool
+	objType objectType
+	entries []privilegeEntry
+	special specialTag
 	// the statement writes the database or table directly like drop database and table
 	writeDatabaseAndTableDirectly bool
 	// operate the cluster table
@@ -3454,15 +3451,10 @@ type alterAccount struct {
 	// status_option or not
 	StatusOption tree.AccountStatus
 	// comment or not
-	Comment           tree.AccountComment
-	HasViewMetadata   bool
-	ViewMetadataValue string
+	Comment tree.AccountComment
 }
 
 func doAlterAccount(ctx context.Context, ses *Session, aa *alterAccount) (err error) {
-	if aa != nil && aa.HasViewMetadata {
-		return doAlterAccountViewMetadata(ctx, ses, aa.Name, aa.ViewMetadataValue)
-	}
 	var sql string
 	var erArray []ExecResult
 	var targetAccountId uint64
@@ -8735,13 +8727,6 @@ func verifyPrivilegeEntryInMultiPrivilegeLevels(
 // grant on one concrete relation produces.
 var exactRelationPrivilegeLevels = []privilegeLevelType{privilegeLevelDatabaseTable, privilegeLevelTable}
 
-func privilegeEntryLevels(ctx context.Context, priv *privilege, entry privilegeEntry) ([]privilegeLevelType, error) {
-	if priv != nil && priv.exactRelationLevelsOnly {
-		return exactRelationPrivilegeLevels, nil
-	}
-	return getPrivilegeLevelsOfObjectType(ctx, entry.objType)
-}
-
 // verifyViewPrivilegeForRole checks whether the role holds the privilege on
 // the named view. A view privilege is stored either under the view object
 // class ("grant ... on view v") or, for grants written with the table
@@ -8860,7 +8845,7 @@ func determineRoleSetHasPrivilegeSet(ctx context.Context, bh BackgroundExec, ses
 	for _, roleId := range orderedRoleIDsForPrivilegeCheck(ses, roleIds, priv.needMatchedRole) {
 		for _, entry := range priv.entries {
 			if entry.privilegeEntryTyp == privilegeEntryTypeGeneral {
-				pls, err = privilegeEntryLevels(ctx, priv, entry)
+				pls, err = getPrivilegeLevelsOfObjectType(ctx, entry.objType)
 				if err != nil {
 					return false, 0, err
 				}
@@ -11554,25 +11539,18 @@ func checkDatabaseExistsOrNotWithLock(
 }
 
 type createAccount struct {
-	IfNotExists      bool
-	Name             string
-	AdminName        string
-	IdentTyp         tree.AccountIdentifiedOption
-	IdentStr         string
-	StatusOption     tree.AccountStatus
-	Comment          tree.AccountComment
-	ViewMetadataMode ViewMetadataMode
+	IfNotExists  bool
+	Name         string
+	AdminName    string
+	IdentTyp     tree.AccountIdentifiedOption
+	IdentStr     string
+	StatusOption tree.AccountStatus
+	Comment      tree.AccountComment
 }
 
 // InitGeneralTenant initializes the application level tenant
-func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca *createAccount) error {
-	_, _, err := initGeneralTenantWithOutcome(ctx, bh, ses, ca, false)
-	return err
-}
-
-func initGeneralTenantWithOutcome(ctx context.Context, bh BackgroundExec, ses *Session, ca *createAccount, lookupExistingID bool) (created bool, accountID uint32, err error) {
+func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca *createAccount) (err error) {
 	var exists bool
-	var existingAccountID uint32
 	var newTenant *TenantInfo
 	var newTenantCtx context.Context
 	var mp *mpool.MPool
@@ -11583,7 +11561,7 @@ func initGeneralTenantWithOutcome(ctx context.Context, bh BackgroundExec, ses *S
 	finalVersion := ses.rm.baseService.GetFinalVersion()
 
 	if !tenant.IsSysTenant() {
-		return false, 0, moerr.NewInternalErrorf(ctx, "tenant %s user %s role %s do not have the privilege to create the new account", tenant.GetTenant(), tenant.GetUser(), tenant.GetDefaultRole())
+		return moerr.NewInternalErrorf(ctx, "tenant %s user %s role %s do not have the privilege to create the new account", tenant.GetTenant(), tenant.GetUser(), tenant.GetDefaultRole())
 	}
 	start := time.Now()
 	defer func() {
@@ -11593,17 +11571,17 @@ func initGeneralTenantWithOutcome(ctx context.Context, bh BackgroundExec, ses *S
 	// normalize the name
 	err = normalizeNameOfAccount(ctx, ca)
 	if err != nil {
-		return false, 0, err
+		return err
 	}
 
 	ca.AdminName, err = normalizeName(ctx, ca.AdminName)
 	if err != nil {
-		return false, 0, err
+		return err
 	}
 
 	if ca.IdentTyp == tree.AccountIdentifiedByPassword {
 		if len(ca.IdentStr) == 0 {
-			return false, 0, moerr.NewInternalError(ctx, "password is empty string")
+			return moerr.NewInternalError(ctx, "password is empty string")
 		}
 	}
 
@@ -11613,7 +11591,7 @@ func initGeneralTenantWithOutcome(ctx context.Context, bh BackgroundExec, ses *S
 	mp, err = mpool.NewMPool("init_general_tenant", 0, mpool.NoFixed)
 	if err != nil {
 		st.End()
-		return false, 0, err
+		return err
 	}
 	st.End()
 	defer mpool.DeleteMPool(mp)
@@ -11663,9 +11641,6 @@ func initGeneralTenantWithOutcome(ctx context.Context, bh BackgroundExec, ses *S
 		if exists {
 			if !ca.IfNotExists { // do nothing
 				return moerr.NewInternalErrorf(ctx, "the tenant %s exists", ca.Name)
-			}
-			if lookupExistingID {
-				existingAccountID, rtnErr = getAccountId(ctx, bh, ca.Name)
 			}
 			return rtnErr
 		} else {
@@ -11742,28 +11717,20 @@ func initGeneralTenantWithOutcome(ctx context.Context, bh BackgroundExec, ses *S
 		if rtnErr = inheritViewMetadataRevalidation(ctx, bh, ses, newTenant.GetTenantID()); rtnErr != nil {
 			return rtnErr
 		}
-		if !exists && ca.ViewMetadataMode == ViewMetadataModeDerived {
-			if rtnErr = applyRestoredAccountViewMetadataVersion(ctx, bh, uint64(newTenant.GetTenantID()), ca.ViewMetadataMode, true); rtnErr != nil {
-				return rtnErr
-			}
-		}
 
 		return rtnErr
 	}
 
 	if err = createNewAccount(); err != nil {
-		return false, 0, err
+		return err
 	}
 
 	if !exists {
 		if err = createSubscription(ctx, bh, newTenant); err != nil {
-			return false, 0, err
-		}
-		if newTenant != nil {
-			return true, newTenant.GetTenantID(), nil
+			return err
 		}
 	}
-	return false, existingAccountID, err
+	return err
 }
 
 func inheritViewMetadataRevalidation(

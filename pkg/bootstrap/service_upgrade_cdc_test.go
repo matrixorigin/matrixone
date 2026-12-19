@@ -156,7 +156,6 @@ func TestLegacyCDCAdmissionEmptyCatalogAdmitsSourceOnward(t *testing.T) {
 			{"4.0.7", "4.0.8", versions.Yes, versions.No},
 			{"4.0.8", "4.0.9", versions.Yes, versions.Yes},
 			{"4.0.9", "4.0.10", versions.No, versions.Yes},
-			{"4.0.10", "4.0.11", versions.Yes, versions.No},
 		} {
 			require.Equal(t, versions.GetVersionUpgradeSQL(versions.VersionUpgrade{
 				FromVersion:        hop.from,

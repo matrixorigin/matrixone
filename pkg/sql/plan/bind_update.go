@@ -763,21 +763,6 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 	previousScope := builder.updateTargetScope
 	builder.updateTargetScope = targetScope
 	defer func() { builder.updateTargetScope = previousScope }()
-	updatedAliases := make(map[string]struct{}, updatedTargetCount)
-	for i, updateCol2Expr := range dmlCtx.updateCol2Expr {
-		if len(updateCol2Expr) > 0 {
-			updatedAliases[dmlCtx.aliases[i]] = struct{}{}
-		}
-	}
-	var writeTargetNodes []*tree.TableName
-	for _, tbl := range stmt.Tables {
-		walkDMLSourceAliases(tbl, "", func(alias string, source *tree.TableName, _ bool) {
-			if _, ok := updatedAliases[alias]; ok {
-				writeTargetNodes = append(writeTargetNodes, source)
-			}
-		})
-	}
-	defer builder.markDMLWriteTargetNodes(writeTargetNodes)()
 	lastNodeID, err := builder.bindSelect(selectAst, bindCtx, false)
 	if err != nil {
 		return 0, err

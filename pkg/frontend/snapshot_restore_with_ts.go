@@ -864,5 +864,5 @@ func restoreViewsFromTS(
 			getLogger(ses.GetService()).Info(fmt.Sprintf("[%d:%d] restore view: %v success", restoreAccount, snapshotTs, tblInfo.tblName))
 		}
 	}
-	return validateRestoredViewsForTargetAccountMode(ctx, bh, toAccountId, viewMap)
+	return nil
 }
