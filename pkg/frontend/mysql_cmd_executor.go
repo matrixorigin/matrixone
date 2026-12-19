@@ -938,10 +938,11 @@ func estimatePreparedCursorBatchBytes(bat *batch.Batch) (uint64, error) {
 	if bat == nil || bat.RowCount() == 0 {
 		return 0, nil
 	}
+	// The cursor retains values copied out of the current batch, not the
+	// batch's backing storage. Prepared expression vectors can retain spare
+	// capacity from an earlier execution, so Allocated would charge historical
+	// memory that this cursor does not own. Size describes the live payload.
 	dataBytes := bat.Size()
-	if allocated := bat.Allocated(); allocated > dataBytes {
-		dataBytes = allocated
-	}
 	if dataBytes < 0 {
 		return 0, moerr.NewInternalErrorNoCtx("prepared cursor result size overflow")
 	}
@@ -993,6 +994,39 @@ func estimatePreparedCursorMaterializedBytes(bat *batch.Batch) (uint64, error) {
 		}
 		rows := bat.RowCount()
 		switch vec.GetType().Oid {
+		case types.T_json, types.T_char, types.T_varchar, types.T_blob, types.T_text,
+			types.T_binary, types.T_varbinary, types.T_datalink:
+			if vec.IsConst() && rows > 1 {
+				// Size includes one physical copy of a constant payload, while
+				// fillResultSet clones it once per logical row. Charge the extra
+				// copies without charging any unused vector capacity.
+				copies := uint64(rows - 1)
+				payloadBytes := uint64(len(vec.GetBytesAt(0)))
+				if payloadBytes > math.MaxUint64/copies {
+					return 0, moerr.NewInternalErrorNoCtx("prepared cursor result size overflow")
+				}
+				if err := add(copies * payloadBytes); err != nil {
+					return 0, err
+				}
+			} else if vec.IsDict() {
+				// Size includes each dictionary entry once. Only second and later
+				// uses of a code add a retained clone; NULL rows produce no copy.
+				var seen [256]bool
+				codes := vec.DictCodes()
+				for row := 0; row < rows; row++ {
+					code := codes[row]
+					if code == vector.DictNullCode || vec.GetNulls().Contains(uint64(row)) {
+						continue
+					}
+					if seen[code] {
+						if err := add(uint64(len(vec.GetBytesAt(row)))); err != nil {
+							return 0, err
+						}
+					} else {
+						seen[code] = true
+					}
+				}
+			}
 		case types.T_array_uint8:
 			for row := 0; row < rows; row++ {
 				if vec.GetNulls().Contains(uint64(row)) {
