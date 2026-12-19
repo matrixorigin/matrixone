@@ -95,7 +95,7 @@ type cnBreaker struct {
 	// lastFailure is when the most recent failure was reported. It is used to
 	// detect idle entries that can be swept.
 	lastFailure time.Time
-	// lastAdmission tracks recent ordinary connects without changing cooldown
+	// lastAdmission tracks the most recent admission without changing cooldown
 	// timing. A pending connect must retain its breaker until it can report.
 	lastAdmission time.Time
 }
@@ -185,7 +185,7 @@ func withCNHealthFailThreshold(threshold int) cnHealthOption {
 	}
 }
 
-// withCNHealthProbeWindow overrides the probe-slot lifetime (mainly for tests).
+// withCNHealthProbeWindow supplies the connect + auth budget for ordinary attempts and probes.
 func withCNHealthProbeWindow(d time.Duration) cnHealthOption {
 	return func(h *cnHealthChecker) {
 		if d > 0 {
@@ -345,19 +345,13 @@ func (h *cnHealthChecker) admit(cn *CNServer, probe bool, b *cnBreaker) {
 	if probe {
 		b.probeInFlight = true
 		b.probeAttemptID = cn.healthAttemptID
-		b.probeDeadline = h.now().Add(h.probeWindow)
+		b.probeDeadline = b.lastAdmission.Add(h.probeWindow)
 	}
 }
 
-// sweepStale removes idle breaker entries to bound the map under CN churn.
-// The caller must hold h.mu. An entry is idle when it is not in an active
-// cooldown (healthy, or its cooldown has already expired), has no half-open
-// probe in flight, and has had no failure or admission within staleTTL. Such entries
-// belong to CNs that briefly failed and then went quiet (most commonly because
-// they were removed from the cluster). Deleting them is safe: an absent entry
-// is treated as healthy, and a CN that is still genuinely unhealthy keeps
-// failing/being probed, which refreshes lastFailure and excludes it from the
-// sweep.
+// sweepStale bounds the breaker map under CN churn. Keep idle entries
+// through the last failure and admission TTLs, and never interrupt an active
+// cooldown or probe. The caller must hold h.mu.
 func (h *cnHealthChecker) sweepStale(now time.Time) {
 	if now.Sub(h.lastSweep) < h.sweepInterval {
 		return
@@ -369,11 +363,15 @@ func (h *cnHealthChecker) sweepStale(now time.Time) {
 		// otherwise the probe's later report would land on a fresh entry and
 		// reset its failure history.
 		probing := b.probeInFlight && now.Before(b.probeDeadline)
-		lastActivity := b.lastFailure
-		if b.lastAdmission.After(lastActivity) {
-			lastActivity = b.lastAdmission
+		// Ordinary connections share the probe's connect + auth budget, which
+		// can exceed the idle TTL. A trip invalidates all ordinary admissions,
+		// so only a closed breaker needs this extra retention.
+		admissionTTL := h.staleTTL
+		if b.openUntil.IsZero() {
+			admissionTTL = max(admissionTTL, h.probeWindow)
 		}
-		if !inActiveCooldown && !probing && now.Sub(lastActivity) > h.staleTTL {
+		if !inActiveCooldown && !probing &&
+			now.Sub(b.lastFailure) > h.staleTTL && now.Sub(b.lastAdmission) > admissionTTL {
 			delete(h.breakers, uuid)
 		}
 	}
