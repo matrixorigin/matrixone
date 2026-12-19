@@ -338,6 +338,41 @@ func inInformationSchemaTables(node *plan.Node) bool {
 	return strings.EqualFold(owner.GetDatabaseName(), INFORMATION_SCHEMA) && strings.EqualFold(owner.GetViewName(), "tables")
 }
 
+func inInformationSchemaColumns(node *plan.Node) bool {
+	if len(node.ViewPath) == 0 {
+		return false
+	}
+	owner := node.ViewPath[len(node.ViewPath)-1]
+	return strings.EqualFold(owner.GetDatabaseName(), INFORMATION_SCHEMA) && strings.EqualFold(owner.GetViewName(), "columns")
+}
+
+// isInfoSchemaColumnsDatabaseEqFilter matches `col = DATABASE()` and
+// `cast(col as ...) = DATABASE()` predicates on information_schema.COLUMNS so
+// they can push past UNION ALL and APPLY before mo_view_columns binds views
+// outside the current database.
+func (builder *QueryBuilder) isInfoSchemaColumnsDatabaseEqFilter(node *plan.Node, filter *plan.Expr) bool {
+	if !inInformationSchemaColumns(node) || builder.containsStatementInvariantFilterDiagnostic(filter) {
+		return false
+	}
+	eq := filter.GetF()
+	if len(eq.GetArgs()) != 2 || !IsEqualFunc(eq.Func.GetObj()) {
+		return false
+	}
+	lhs, rhs := eq.Args[0], eq.Args[1]
+	isDatabaseFn := func(e *plan.Expr) bool {
+		fn := e.GetF()
+		return fn != nil && len(fn.Args) == 0 && fn.Func.GetObj() == function.EncodeOverloadID(function.DATABASE, 0)
+	}
+	isColOrCastCol := func(e *plan.Expr) bool {
+		if e.GetCol() != nil {
+			return true
+		}
+		fn := e.GetF()
+		return fn != nil && fn.Func.GetObjName() == "cast" && len(fn.Args) == 2 && fn.Args[0].GetCol() != nil
+	}
+	return (isDatabaseFn(lhs) && isColOrCastCol(rhs)) || (isDatabaseFn(rhs) && isColOrCastCol(lhs))
+}
+
 func passesTablesColumn(node *plan.Node, column *plan.Expr) bool {
 	pos := column.GetCol().ColPos
 	if pos < 0 || int(pos) >= len(node.ProjectList) {
@@ -1151,7 +1186,9 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		var canPushDownRight []*plan.Expr
 
 		for _, filter := range filters {
-			if builder.filterPushdownBarrier(filter) && !builder.canPushTablesDatabaseFilter(node, filter) {
+			if builder.filterPushdownBarrier(filter) &&
+				!builder.canPushTablesDatabaseFilter(node, filter) &&
+				!(node.NodeType == plan.Node_UNION_ALL && builder.isInfoSchemaColumnsDatabaseEqFilter(node, filter)) {
 				cantPushdown = append(cantPushdown, filter)
 				continue
 			}
@@ -1269,7 +1306,7 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 			leftTags[tag] = true
 		}
 		for _, filter := range filters {
-			if builder.filterPushdownBarrier(filter) || !containsOnlyTags(filter, leftTags) {
+			if (builder.filterPushdownBarrier(filter) && !builder.isInfoSchemaColumnsDatabaseEqFilter(node, filter)) || !containsOnlyTags(filter, leftTags) {
 				cantPushdown = append(cantPushdown, filter)
 			} else {
 				canPushdown = append(canPushdown, filter)
