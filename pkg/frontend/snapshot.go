@@ -1682,11 +1682,16 @@ func sortRestoreViewDependencies(
 
 type restoreViewCompilerContext struct {
 	*TxnCompilerContext
-	lowerCaseTableNames int64
+	lowerCaseTableNames      int64
+	legacyRightJoinUsingStar bool
 }
 
 func (c restoreViewCompilerContext) GetLowerCaseTableNames() int64 {
 	return c.lowerCaseTableNames
+}
+
+func (c restoreViewCompilerContext) GetRestoreViewLegacyRightJoinUsingStar() bool {
+	return c.legacyRightJoinUsingStar
 }
 
 func collectRestoreViewDependencies(
@@ -1705,7 +1710,11 @@ func collectRestoreViewDependencies(
 	compCtx.SetDatabase(defaultDatabase)
 	if len(stmts) == 1 {
 		if stmt, ok := stmts[0].(*tree.CreateView); ok {
-			binding := restoreViewCompilerContext{TxnCompilerContext: compCtx, lowerCaseTableNames: lowerCaseTableNames}
+			binding := restoreViewCompilerContext{
+				TxnCompilerContext:       compCtx,
+				lowerCaseTableNames:      lowerCaseTableNames,
+				legacyRightJoinUsingStar: viewEntry.viewCreationSettings().legacyRightJoinUsingStar,
+			}
 			return plan.CollectRestoreViewDependencies(binding, stmt, snapshot, resolveSubscription)
 		}
 	}
@@ -2291,9 +2300,10 @@ const legacyViewParserSQLModeForRestore = "PIPES_AS_CONCAT"
 type restoreViewCreationKey struct{}
 
 type restoreViewCreationSettings struct {
-	defaultDatabase string
-	parserSQLMode   string
-	securityType    string
+	defaultDatabase          string
+	parserSQLMode            string
+	securityType             string
+	legacyRightJoinUsingStar bool
 }
 
 func (tblInfo *tableInfo) viewCreationSettings() restoreViewCreationSettings {
@@ -2301,9 +2311,10 @@ func (tblInfo *tableInfo) viewCreationSettings() restoreViewCreationSettings {
 		return *tblInfo.viewCreation
 	}
 	return restoreViewCreationSettings{
-		defaultDatabase: tblInfo.dbName,
-		parserSQLMode:   legacyViewParserSQLModeForRestore,
-		securityType:    viewSecurityDefiner,
+		defaultDatabase:          tblInfo.dbName,
+		parserSQLMode:            legacyViewParserSQLModeForRestore,
+		securityType:             viewSecurityDefiner,
+		legacyRightJoinUsingStar: true,
 	}
 }
 
@@ -2333,6 +2344,7 @@ func (tblInfo *tableInfo) loadViewCreation(ctx context.Context) error {
 			return moerr.NewInternalErrorf(ctx, "invalid stored security type %q for view %s.%s", data.SecurityType, tblInfo.dbName, tblInfo.tblName)
 		}
 	}
+	settings.legacyRightJoinUsingStar = !data.RightJoinUsingStarOrder
 	// Use the saved text directly. SHOW CREATE TABLE renders a view's text as
 	// a SQL string literal, which can consume escapes before we reparse it.
 	tblInfo.createSql = data.Stmt
