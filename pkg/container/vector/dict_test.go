@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/stretchr/testify/require"
@@ -379,6 +380,95 @@ func TestDictBorrowedFlattenIsChargedAndOwned(t *testing.T) {
 			require.Zero(t, query.CurrNB())
 		})
 	}
+}
+
+func TestDictSQLCompareReadsValues(t *testing.T) {
+	for _, c := range dictCases {
+		t.Run(c.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			makePair := func(seed int64) (*Vector, *Vector) {
+				src := buildDictSource(t, c, mp, rand.New(rand.NewSource(seed)))
+				dict := NewVec(c.typ, mp)
+				ok, err := EncodeDict(dict, src, mp)
+				require.NoError(t, err)
+				require.True(t, ok)
+				t.Cleanup(func() { src.Free(mp); dict.Free(mp) })
+				return src, dict
+			}
+			x, dx := makePair(1)
+			y, dy := makePair(2)
+			a, b := NewSQLColumn(x), NewSQLColumn(y)
+			da, db := NewSQLColumn(dx), NewSQLColumn(dy)
+			for _, cmp := range []SQLCompare{
+				mustSQLCompare(t, c.typ, false, false),
+				mustSQLCompare(t, c.typ, true, true),
+				mustSQLIdentityCompare(t, c.typ),
+			} {
+				for i := range int64(c.rows) {
+					j := (i + 1) % int64(c.rows)
+					want := cmp(a, i, b, j)
+					require.Equal(t, want, cmp(da, i, db, j))
+					require.Equal(t, want, cmp(a, i, db, j))
+					require.Equal(t, want, cmp(da, i, b, j))
+				}
+			}
+		})
+	}
+}
+
+func TestDictSQLColumnAccountCapacity(t *testing.T) {
+	cache := mpool.MustNewZero()
+	query := mpool.MustNewZero()
+	c := dictCase{typ: types.T_int32.ToType(), rows: 8192, ndv: 7}
+	src := buildDictSource(t, c, cache, rand.New(rand.NewSource(4)))
+	defer src.Free(cache)
+	dict := NewVec(c.typ, cache)
+	defer dict.Free(cache)
+	ok, err := EncodeDict(dict, src, cache)
+	require.NoError(t, err)
+	require.True(t, ok)
+	bs, err := dict.MarshalBinary()
+	require.NoError(t, err)
+
+	reg, err := mpool.NewAllocationAccountRegistry(1, 64)
+	require.NoError(t, err)
+	account, err := reg.Open(16 << 10) // Flattening 8192 int32 values needs 32 KiB.
+	require.NoError(t, err)
+	q, err := query.WithAccount(account, mpool.AllocationOwnerSelection, 1, mpool.AllocationCapacityClassDefault)
+	require.NoError(t, err)
+	var v Vector
+	require.NoError(t, v.UnmarshalBinary(bs))
+	v.ChargeFlattenTo(q)
+	require.ErrorIs(t, v.Flatten(), mpool.ErrAllocationAccountCapacity)
+
+	// A SQL column and a whole-slice accessor both materialize the column;
+	// the rejection panics as a retryable capacity error and leaves the
+	// vector a readable DICT.
+	for _, read := range []func(){
+		func() { NewSQLColumn(&v) },
+		func() { MustFixedColNoTypeCheck[int32](&v) },
+	} {
+		var recovered *moerr.Error
+		func() {
+			defer func() {
+				if p := recover(); p != nil {
+					recovered = moerr.ConvertPanicError(t.Context(), p)
+				}
+			}()
+			read()
+		}()
+		require.NotNil(t, recovered)
+		require.Equal(t, moerr.ErrMPoolCapacity, recovered.ErrorCode())
+		require.Equal(t, moerr.ER_ENGINE_OUT_OF_MEMORY, recovered.MySQLCode())
+		require.True(t, mpool.IsRetryableAllocationCapacity(recovered))
+		require.ErrorContains(t, recovered, mpool.ErrAllocationAccountCapacity.Error())
+		require.True(t, v.IsDict())
+	}
+	requireSameDictRows(t, src, &v)
+	require.Zero(t, query.CurrNB())
+	account.Seal()
+	_, err = reg.Finalize(account)
+	require.NoError(t, err)
 }
 
 func TestDictWithoutPoolDoesNotFlatten(t *testing.T) {

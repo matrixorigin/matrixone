@@ -632,7 +632,7 @@ func validateRestoredSQLFunctionRevision(functionID, revision uint64, row []stri
 	expectedSchema, _ := udf.InProcessDefinitionSchemaVersion(language)
 	if definitionSchema != expectedSchema ||
 		row[10] != "" || row[11] != "" || row[12] != "" || row[13] != "" || row[14] != "" ||
-		row[15] != udf.NullCallHandler || !strings.EqualFold(row[16], "VOLATILE") ||
+		row[15] != function.InProcessNullPolicy(language, row[7]) || !strings.EqualFold(row[16], "VOLATILE") ||
 		!strings.EqualFold(row[19], "DEFINER") {
 		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored %s function %d revision %d has an unsupported execution contract", language, functionID, revision)
 	}
@@ -673,7 +673,7 @@ func validateRestoredFunctionHeads(
 			canonical_input_descriptor, return_descriptor, signature_key_schema_version,
 			signature_fingerprint, language, security_type
 		from mo_catalog.mo_user_defined_function
-		where lower(language) in ("python", "sql", "starlark", "jq", "aggregate")`
+		where lower(language) in ("python", "sql", "starlark", "jq", "aggregate", "callback")`
 	const validatePage = `
 		select cast(f.function_id as char), cast(f.active_revision as char), cast(f.namespace_version as char),
 		cast(coalesce(r.revision, 0) as char), cast(coalesce(r.namespace_version, 0) as char),

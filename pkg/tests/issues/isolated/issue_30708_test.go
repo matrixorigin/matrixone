@@ -32,13 +32,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestIssue30708UnionNullTopExecutesOnPeerCN(t *testing.T) {
+// Issues 30708 and 30537 both drain the coordinator to force remote placement
+// on the peer CN and restore its work state in cleanup, so the two
+// regressions share one plain two-CN cluster and run one after the other.
+func TestIssue30708And30537PeerCN(t *testing.T) {
 	cluster, err := embed.StartTestCluster(embed.WithCNCount(2))
 	if cluster != nil {
 		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
 	}
 	require.NoError(t, err)
 
+	t.Run("Issue30708UnionNullTopExecutesOnPeerCN", func(t *testing.T) {
+		testIssue30708UnionNullTopExecutesOnPeerCN(t, cluster)
+	})
+	t.Run("Issue30537TemporalWarningsPeerCN", func(t *testing.T) {
+		testIssue30537TemporalWarningsPeerCN(t, cluster)
+	})
+}
+
+func testIssue30708UnionNullTopExecutesOnPeerCN(t *testing.T, cluster embed.Cluster) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	coordinator, err := cluster.GetCNService(0)

@@ -8401,7 +8401,25 @@ func TestReplaceSelfReferSetNullExcludesMainOldRow(t *testing.T) {
 	query := logicPlan.GetQuery()
 	assert.True(t, queryUpdatesTable(query, "self_ref_cascade"))
 	assert.True(t, slices.ContainsFunc(query.Nodes, func(node *plan.Node) bool {
-		return node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_MARK
+		if node.NodeType != plan.Node_JOIN {
+			return false
+		}
+		if node.JoinType == plan.Node_MARK {
+			return true
+		}
+		if node.JoinType != plan.Node_ANTI {
+			return false
+		}
+		for _, cond := range node.OnList {
+			if fn := cond.GetF(); fn != nil {
+				for _, arg := range fn.Args {
+					if arg.Typ.Id == int32(types.T_Rowid) {
+						return true
+					}
+				}
+			}
+		}
+		return false
 	}),
 		"self-referencing SET NULL must anti-match the complete old-row set owned by the main REPLACE")
 }

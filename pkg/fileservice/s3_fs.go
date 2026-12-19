@@ -411,6 +411,12 @@ func (s *S3FS) List(ctx context.Context, dirPath string) iter.Seq2[*DirEntry, er
 				return
 			}
 
+			// S3 may return an object for the directory marker itself in
+			// Contents. It is not a child of this directory.
+			if entry.Name == prefix {
+				continue
+			}
+
 			if entry.IsDir {
 				filePath := s.keyToPath(entry.Name)
 				filePath = strings.TrimRight(filePath, "/")
@@ -580,7 +586,7 @@ func (s *S3FS) prefetchFile(ctx context.Context, filePath string, splitAt int64)
 		statistic.StatsInfoFromContext(ctx).AddS3FSPrefetchFileIOMergerTimeConsumption(time.Since(startLock))
 	}()
 
-	done, _ := s.ioMerger.Merge(s.fullObjectMergeKey(filePath, GetFileServicePolicy(ctx), true), maxIOWaitDuration)
+	done, _ := s.ioMerger.Merge(s.fullObjectMergeKey(path.File, GetFileServicePolicy(ctx), true), maxIOWaitDuration)
 	if done != nil {
 		defer done()
 	} else {
@@ -589,7 +595,7 @@ func (s *S3FS) prefetchFile(ctx context.Context, filePath string, splitAt int64)
 	}
 
 	// load to disk cache, or to the index-file cache for an object it keeps
-	target := s.fillTarget(GetFileServicePolicy(ctx), filePath)
+	target := s.fillTarget(GetFileServicePolicy(ctx), path.File)
 	layout := s.prefetchedSize(path.File, splitAt)
 	if target == nil {
 		layout = s.cachedObjectSize(path.File, splitAt)
@@ -597,7 +603,7 @@ func (s *S3FS) prefetchFile(ctx context.Context, filePath string, splitAt int64)
 	if err := s.diskCache.fillFileTo(
 		withPrefetchFile(withBackgroundRequests(ctx)), path.File,
 		func(ctx context.Context) (io.ReadCloser, error) {
-			return s.newReadCloser(ctx, filePath)
+			return s.newReadCloser(ctx, path.File)
 		},
 		true,
 		storageFill,
@@ -2093,7 +2099,14 @@ func (s *S3FS) readMergeKey(vector *IOVector) IOMergeKey {
 // under policy: a full-object read and a prefetch of the object download the same bytes
 // into the same tier, and a fill of each tier has its own key.
 func (s *S3FS) fullObjectMergeKey(filePath string, policy Policy, cacheFill bool) IOMergeKey {
-	key := IOMergeKey{Path: filePath, FullObject: true, CacheFill: cacheFill}
+	// Read vectors may still carry a service prefix or leading slash. Use
+	// the same object identity as the disk cache before a download exists.
+	if strings.HasPrefix(filePath, "/") || strings.Contains(filePath, ServiceNameSeparator) {
+		if path, err := parseFilePathAtService(filePath, s.name); err == nil {
+			filePath = path.File
+		}
+	}
+	key := IOMergeKey{Path: cleanObjectPath(filePath), FullObject: true, CacheFill: cacheFill}
 	if s.tierOf(policy) == indexTier {
 		key.Policy = IndexFileObject
 	}

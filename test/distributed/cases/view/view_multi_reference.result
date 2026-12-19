@@ -1,0 +1,52 @@
+drop database if exists view_multi_reference;
+create database view_multi_reference;
+use view_multi_reference;
+create table sales (supp int, price decimal(15,2), discount decimal(15,2), shipdate date);
+create table supp (id int primary key, name varchar(20));
+insert into supp values (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four');
+insert into sales values
+(1, 100.00, 0.10, '1996-01-05'), (2, 50.00, 0.00, '1996-01-10'),
+(2, 40.00, 0.00, '1996-02-01'), (3, 90.00, 0.00, '1996-02-11'),
+(4, 500.00, 0.00, '1997-01-01'), (null, 5.00, 0.00, '1996-01-01');
+create view revenue (supplier_no, total_revenue) as
+select supp, sum(price * (1 - discount)) from sales
+where shipdate >= date '1996-01-01' and shipdate < date '1996-01-01' + interval '3' month
+group by supp;
+select id, name, total_revenue from supp, revenue
+where id = supplier_no and total_revenue = (select max(total_revenue) from revenue)
+order by id;
+➤ id[4,32,0]  ¦  name[12,20,0]  ¦  total_revenue[3,59,4]  𝄀
+1  ¦  one  ¦  90.0000  𝄀
+2  ¦  two  ¦  90.0000  𝄀
+3  ¦  three  ¦  90.0000
+select a.supplier_no, a.total_revenue, b.total_revenue
+from revenue a join revenue b on a.supplier_no = b.supplier_no order by 1;
+➤ supplier_no[4,32,0]  ¦  total_revenue[3,59,4]  ¦  total_revenue[3,59,4]  𝄀
+1  ¦  90.0000  ¦  90.0000  𝄀
+2  ¦  90.0000  ¦  90.0000  𝄀
+3  ¦  90.0000  ¦  90.0000
+select id from supp where id in (select supplier_no from revenue)
+and id not in (select supplier_no from revenue where total_revenue > 90) order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+3
+select (select count(*) from revenue) c, (select sum(total_revenue) from revenue) s;
+➤ c[-5,64,0]  ¦  s[3,65,4]  𝄀
+4  ¦  275.0000
+select count(*), count(supplier_no) from revenue
+where total_revenue >= (select min(total_revenue) from revenue);
+➤ count(*)[-5,64,0]  ¦  count(supplier_no)[-5,64,0]  𝄀
+4  ¦  3
+delete from sales where shipdate < date '1997-01-01';
+select id, name, total_revenue from supp, revenue
+where id = supplier_no and total_revenue = (select max(total_revenue) from revenue);
+➤ id[4,32,0]  ¦  name[12,20,0]  ¦  total_revenue[3,59,4]
+select (select max(total_revenue) from revenue) m, (select count(*) from revenue) c;
+➤ m[3,59,4]  ¦  c[-5,64,0]  𝄀
+null  ¦  0
+insert into sales values (3, 10.00, 0.50, '1996-03-31');
+select a.supplier_no, a.total_revenue = b.total_revenue from revenue a, revenue b;
+➤ supplier_no[4,32,0]  ¦  a.total_revenue = b.total_revenue[-6,8,0]  𝄀
+3  ¦  1
+drop database view_multi_reference;

@@ -634,7 +634,10 @@ func (builder *QueryBuilder) swapJoinChildren(nodeID int32) {
 		builder.swapJoinChildren(child)
 	}
 
-	if node.IsRightJoin {
+	// Prebuilt RIGHT joins already place the probe on the left and build on
+	// the right. Swapping them can reverse a runtime-filter pair into a wait cycle.
+	// FULL OUTER also builds on the right. Its flag requests unmatched build rows.
+	if node.IsRightJoin && node.JoinType != plan.Node_RIGHT && node.JoinType != plan.Node_OUTER {
 		node.Children[0], node.Children[1] = node.Children[1], node.Children[0]
 		if node.JoinType == plan.Node_LEFT {
 			node.JoinType = plan.Node_RIGHT
@@ -916,6 +919,11 @@ func (builder *QueryBuilder) removeEffectlessLeftJoins(nodeID int32, tagCnt map[
 		if ContainsVolatileFunction(expr) {
 			goto END
 		}
+	}
+	// HashOnPK proves cardinality only. Dropping the right input also
+	// discards evaluations such as NEXTVAL in a pushed-down scan filter.
+	if builder.planSubtreeContainsVolatile(node.Children[1], nil) {
+		goto END
 	}
 	if builder.joinOwnsConstantDiagnostic(node) || builder.subtreeOwnsConstantDiagnostic(node.Children[1]) {
 		goto END
@@ -1594,6 +1602,11 @@ func (builder *QueryBuilder) rewriteEffectlessAggToProjectImpl(
 		}
 	}
 
+	replaceEffectlessAggWithProject(node, projectList)
+	rewritten[nodeID] = struct{}{}
+}
+
+func replaceEffectlessAggWithProject(node *plan.Node, projectList []*plan.Expr) {
 	node.NodeType = plan.Node_PROJECT
 	node.BindingTags = node.BindingTags[:1]
 	node.ProjectList = projectList
@@ -1603,7 +1616,6 @@ func (builder *QueryBuilder) rewriteEffectlessAggToProjectImpl(
 	node.GroupingFlag = nil
 	node.GroupByHashKey = nil
 	node.SpillMem = 0
-	rewritten[nodeID] = struct{}{}
 }
 
 // A ROLLUP detail group proven unique below has exactly one input row. Its
@@ -2424,17 +2436,17 @@ func (builder *QueryBuilder) optimizeDateFormatExpr(nodeID int32) {
 			var newFilter *plan.Expr
 			switch str {
 			case "%Y-%m-%d":
-				if len(dateSval) != 10 || dateSval[4] != '-' || dateSval[7] != '-' {
+				if len(dateSval) != 10 || dateSval[4] != '-' || dateSval[7] != '-' || dateSval == "0000-00-00" {
 					continue
 				}
 				newFilter = makeBetweenExprFromDateFormat(equalFunc, dateformatFunc, "day", builder)
 			case "%Y%m%d":
-				if len(dateSval) != 8 {
+				if len(dateSval) != 8 || dateSval == "00000000" {
 					continue
 				}
 				newFilter = makeBetweenExprFromDateFormat(equalFunc, dateformatFunc, "day", builder)
 			case "%Y":
-				if len(dateSval) != 4 {
+				if len(dateSval) != 4 || dateSval == "0000" {
 					continue
 				}
 				newFilter = makeBetweenExprFromDateFormat(equalFunc, dateformatFunc, "year", builder)

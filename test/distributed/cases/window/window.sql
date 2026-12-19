@@ -1379,7 +1379,7 @@ with test03 as (
 select col_int as a from test03 where `rank` = 1 group by col_int;
 
 select `c`.col_int,`c`.col_datetime, `dd`.col_time, row_number() over (partition by `c`.col_int
-	order by `dd`.col_time) as `rank` from `dd` left join `c` on `c`.col_int = `dd`.col_int;
+	order by `dd`.col_time, `c`.col_datetime) as `rank` from `dd` left join `c` on `c`.col_int = `dd`.col_int;
 
 select `c`.col_int,`c`.col_datetime, `dd`.col_time, sum(`c`.col_int) over (partition by `c`.col_int
 	order by `dd`.col_time) as `rank` from `dd` left join `c` on `c`.col_int = `dd`.col_int;

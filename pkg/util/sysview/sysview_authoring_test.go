@@ -69,7 +69,7 @@ func TestInitSchemaDefersViewsUntilAuthoringFence(t *testing.T) {
 		require.NotContains(t, statements, InformationSchemaTablesCurrentDDL)
 		require.Contains(t, statements, InformationSchemaSchemataDDL)
 		require.Contains(t, statements, InformationSchemaColumnsDDL)
-		require.Contains(t, statements, InformationSchemaStatisticsPrefixSubPartDDL)
+		require.Contains(t, statements, InformationSchemaStatisticsIndexOrderDDL)
 	}
 	require.Contains(t, InitInformationSchemaSysTables, InformationSchemaViewsDDL)
 	require.Contains(t, InitInformationSchemaSysTables, InformationSchemaTablesCurrentDDL)

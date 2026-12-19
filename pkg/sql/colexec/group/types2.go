@@ -19,10 +19,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/common"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -727,21 +727,15 @@ func (ctr *container) isSpilling() bool {
 
 func (ctr *container) setSpillMem(m int64) {
 	ctr.autoSpill = m == 0
-	if m == 0 {
-		// 0 means auto config.   Here the formula is made up on the fly.
-		fileCacheMem := fileservice.GlobalMemoryCacheSizeHint.Load()
-		mem := (int64(system.MemoryTotal()) - fileCacheMem) / int64(system.GoMaxProcs()) / 8
-		// min 128MB
-		if mem < common.MiB*128 {
-			mem = common.MiB * 128
-		}
-		ctr.spillMem = mem
-	} else {
-		ctr.spillMem = m
-	}
+	ctr.spillMem = colexec.ResolveSpillThreshold(m)
 }
 
-func (ctr *container) ensureMemoryGrowthParticipant() error {
+func autoGroupSpillMem(host int64, capacity uint64, lanes int) int64 {
+	available := min(capacity, uint64(max(host, 0)))
+	return colexec.AutoSpillTarget(available / uint64(max(lanes, 1)))
+}
+
+func (ctr *container) ensureMemoryGrowthParticipant(lanes int) error {
 	if ctr == nil || !ctr.autoSpill || ctr.mtyp == H0 || ctr.budget == nil {
 		return nil
 	}
@@ -753,6 +747,12 @@ func (ctr *container) ensureMemoryGrowthParticipant() error {
 		return err
 	}
 	ctr.memoryGrowthParticipant = participant
+	// Divide the stage target among its lanes, not the upstream producers.
+	// The participant's live share and allocation ledger still apply.
+	if capacity := ctr.budget.Cap(); capacity > 0 && capacity <= math.MaxInt64 {
+		host := int64(system.MemoryTotal()) - fileservice.GlobalMemoryCacheSizeHint.Load()
+		ctr.spillMem = autoGroupSpillMem(host, capacity, lanes)
+	}
 	ctr.adaptiveLimit = 0
 	return nil
 }

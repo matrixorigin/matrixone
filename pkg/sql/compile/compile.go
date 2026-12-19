@@ -95,6 +95,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/window"
 	"github.com/matrixorigin/matrixone/pkg/sql/crt"
 	sqldatastream "github.com/matrixorigin/matrixone/pkg/sql/datastream"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/foreignext"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
 	sqlmongodb "github.com/matrixorigin/matrixone/pkg/sql/mongodb"
@@ -1139,7 +1140,7 @@ func (c *Compile) runOnce() (quiesced bool, err error) {
 			errSubmit := ants.Submit(func() {
 				defer func() {
 					if e := recover(); e != nil {
-						err := moerr.ConvertPanicError(c.proc.Ctx, e)
+						err := moerr.ConvertPanic(c.proc.Ctx, e)
 						c.proc.Error(c.proc.Ctx, "panic in run",
 							zap.String("sql", commonutil.Abbreviate(c.sql, 500)),
 							zap.String("error", err.Error()))
@@ -1477,11 +1478,13 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	c.auxiliaryProductScopes = nil
 	c.compiledLocalRuntimeFilterNodes = nil
 	deepTags, deepLogicalSafe := plan2.DeepOrdinaryRuntimeFilterTags(qry)
+	hiveTags := plan2.HivePartitionRuntimeFilterTags(qry)
+	trackedTags := append(append([]int32(nil), deepTags...), hiveTags...)
 	c.deepRuntimeFilterTags = nil
 	c.completeDeepRuntimeFilterBuilds = nil
-	if len(deepTags) > 0 {
-		c.deepRuntimeFilterTags = make(map[int32]bool, len(deepTags))
-		for _, tag := range deepTags {
+	if len(trackedTags) > 0 {
+		c.deepRuntimeFilterTags = make(map[int32]bool, len(trackedTags))
+		for _, tag := range trackedTags {
 			c.deepRuntimeFilterTags[tag] = true
 		}
 	}
@@ -1567,6 +1570,7 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	if c.execType == plan2.ExecTypeAP_MULTICN {
 		pruneUnreachableOptionalScanRuntimeFilters(qry, steps)
 	}
+	c.enableLocalHiveRuntimeFilters(hiveTags, steps)
 	c.bindLocalRuntimeFilterDomains(qry, steps)
 
 	c.installMarkScanGuard(qry, steps)
@@ -2540,12 +2544,31 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 }
 
 func (c *Compile) firstStepToCompile(qry *plan.Query) int {
-	if qry == nil || len(qry.Steps) == 0 {
+	if qry == nil || len(qry.Steps) <= 1 {
 		return 0
 	}
 	finalStep := qry.Steps[qry.MainOutputStep()]
-	if finalStep >= 0 && int(finalStep) < len(qry.Nodes) && c.canUseLiteralLimitZeroFastPath(qry.Nodes[finalStep]) {
+	if finalStep < 0 || int(finalStep) >= len(qry.Nodes) {
+		return 0
+	}
+	root := qry.Nodes[finalStep]
+	if c.canUseLiteralLimitZeroFastPath(root) {
 		return len(qry.Steps) - 1
+	}
+
+	// ORDER BY puts the explicit result limit on the sort below the output
+	// projection. The same shortcut stops at that sort, so there is no
+	// consumer for earlier producer steps.
+	if !statementHasExplicitTopLevelLimit(c.stmt) ||
+		root.GetNodeType() != plan.Node_PROJECT || root.Limit != nil || root.Offset != nil || len(root.Children) != 1 {
+		return 0
+	}
+	childID := root.Children[0]
+	if childID >= 0 && int(childID) < len(qry.Nodes) {
+		child := qry.Nodes[childID]
+		if child.GetNodeType() == plan.Node_SORT && c.canUseLiteralLimitZeroFastPath(child) {
+			return len(qry.Steps) - 1
+		}
 	}
 	return 0
 }
@@ -2754,6 +2777,9 @@ func (c *Compile) getExternParam(proc *process.Process, externScan *plan.ExternS
 		}
 		param.Tail.Fields.EscapedBy.Value = externScan.EscapedBy[0]
 	}
+	if param.HiveTable != nil || param.HiveFiles != nil {
+		return nil, moerr.NewInvalidInput(proc.Ctx, "Hive catalog metadata requires a Hive table binding")
+	}
 	param.ExternType = externScan.Type
 	param.FileService = c.proc.Base.FileService
 	param.Ctx = process.SQLFileAccessContext(c.proc.Ctx, c.proc)
@@ -2844,6 +2870,9 @@ func arrowParamForRollout(
 func (c *Compile) getExternalFileListAndSize(node *plan.Node, param *tree.ExternParam) (fileList []string, fileSize []int64, err error) {
 	// Hive partition tables use recursive list-and-filter discovery, not ReadDir.
 	// ReadDir requires glob patterns in filepath; Hive base paths are opaque directories.
+	if param.HiveTable != nil {
+		return c.listHiveCatalogFiles(node, param)
+	}
 	if param.HivePartitioning {
 		return c.getHivePartitionFileList(node, param)
 	}
@@ -3161,7 +3190,12 @@ func (c *Compile) compileExternScanSource(node *plan.Node, planNodeID int32, iso
 		return c.compileIcebergScanWithAccessForPlanNode(planNodeID, node, strictSqlMode, access)
 	}
 
-	param, err := c.getExternParam(c.proc, node.ExternScan, node.TableDef.Createsql)
+	var param *tree.ExternParam
+	if node.ExternScan.Type == int32(plan.ExternType_EXTERNAL_TB) && node.TableDef.FeatureFlag&features.HiveExternal != 0 {
+		param, err = c.bindHiveCatalogScan(node)
+	} else {
+		param, err = c.getExternParam(c.proc, node.ExternScan, node.TableDef.Createsql)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -4201,6 +4235,9 @@ type icebergExternalScanRuntime struct {
 }
 
 func (c *Compile) compileExternScanHiveFileFanout(node *plan.Node, param *tree.ExternParam, fileList []string, fileSize []int64, strictSqlMode bool) ([]*Scope, error) {
+	if param.HiveTable != nil {
+		return c.compileHiveCatalogBatches(node, param, fileList, fileSize, strictSqlMode)
+	}
 	return c.compileExternScanWholeFileFanout(node, param, fileList, fileSize, strictSqlMode, false)
 }
 
@@ -4307,30 +4344,35 @@ func (c *Compile) compileExternScanWholeFileFanout(node *plan.Node, param *tree.
 				return nil, err
 			}
 		}
-		scope := c.constructScopeForExternalNode(shard.node, remote)
-		scope.NodeInfo.Mcpu = 1
-		scope.IsLoad = true
-		op := constructExternal(
-			node, shardParam, c.proc.Ctx,
-			shard.fileList, shard.fileSize,
-			makeWholeFileOffsets(len(shard.fileList)),
-			strictSqlMode,
-			c.arrowExecutionScope(node, shardParam),
-			arrowRuntime...,
-		)
-		if remote {
-			op.Es.CreateSql = remoteCreateSql
-		}
-		op.Es.ParquetWholeFileFanout = parquetWholeFileFanout
-		// Whole-file Arrow fanout also clears Extern.Parallel above. Keep the
-		// execution-side authorization signal independent of that user request.
-		op.Es.ArrowDistributedExecution = len(arrowRuntime) > 0
-		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-		scope.setRootOperator(op)
+		scope := c.wholeFileReaderScope(node, shardParam, shard, remote, remoteCreateSql, strictSqlMode, parquetWholeFileFanout, currentFirstFlag, arrowRuntime...)
 		ss = append(ss, scope)
 	}
 	c.anal.isFirst = false
 	return ss, nil
+}
+
+func (c *Compile) wholeFileReaderScope(node *plan.Node, shardParam *tree.ExternParam, shard hiveFileShard, remote bool, remoteCreateSql string, strictSqlMode, parquetWholeFileFanout, currentFirstFlag bool, arrowRuntime ...*arrowCompileRuntime) *Scope {
+	scope := c.constructScopeForExternalNode(shard.node, remote)
+	scope.NodeInfo.Mcpu = 1
+	scope.IsLoad = true
+	op := constructExternal(
+		node, shardParam, c.proc.Ctx,
+		shard.fileList, shard.fileSize,
+		makeWholeFileOffsets(len(shard.fileList)),
+		strictSqlMode,
+		c.arrowExecutionScope(node, shardParam),
+		arrowRuntime...,
+	)
+	if remote {
+		op.Es.CreateSql = remoteCreateSql
+	}
+	op.Es.ParquetWholeFileFanout = parquetWholeFileFanout
+	// Whole-file Arrow fanout also clears Extern.Parallel above. Keep the
+	// execution-side authorization signal independent of that user request.
+	op.Es.ArrowDistributedExecution = len(arrowRuntime) > 0
+	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
+	scope.setRootOperator(op)
+	return scope
 }
 
 // resolvedExternParamJSON serializes a compile-time normalized external param
@@ -4357,6 +4399,11 @@ func resolvedExternParamJSON(param *tree.ExternParam) (string, error) {
 	}
 	if resolved.ScanType == tree.S3 && resolved.S3Param != nil {
 		resolved.Option = s3ParamOptions(resolved.Option, resolved.S3Param)
+	}
+	if resolved.HiveTable != nil {
+		// An older receiver rejects this format instead of reinterpreting the
+		// catalog as a path-based scan and silently reconstructing wrong values.
+		resolved.Format = tree.HiveCatalogWireFormat
 	}
 	b, err := json.Marshal(&resolved)
 	if err != nil {
@@ -6598,6 +6645,7 @@ func (c *Compile) compileMinusAndIntersect(node *plan.Node, left []*Scope, right
 			merge0.WithPartial(0, 1)
 			merge1 := merge.NewArgument().WithPartial(1, 2)
 			arg := intersect.NewArgument()
+			arg.SharedProbe = len(rs) > 1
 			arg.KeyExprs = node.PhysicalEqualityKeyList
 			arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			rs[i].setRootOperator(arg)
@@ -7067,6 +7115,9 @@ func (c *Compile) compileLocalShuffleJoinWithBuildLeft(
 
 	for i := range probeScopes {
 		buildOp := constructShuffleHashBuild(node, probeScopes[i].RootOp, c.proc)
+		if join, ok := probeScopes[i].RootOp.(*hashjoin.HashJoin); ok {
+			buildOp.LocalSpillKeyFilter = join.CanPruneSpillMisses()
+		}
 		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, firstFlag)
 		buildScopes[i].setRootOperator(buildOp)
 	}
@@ -9311,6 +9362,30 @@ func (c *Compile) compileDelete(node *plan.Node, ss []*Scope) ([]*Scope, error) 
 	}
 }
 
+func (c *Compile) recordPrePipelineTableLock(tbl *plan.LockTarget) {
+	if existing, ok := c.lockTables[tbl.TableId]; ok && existing.Mode == lock.LockMode_Exclusive {
+		return
+	}
+	c.lockTables[tbl.TableId] = tbl
+}
+
+func (c *Compile) prePipelineTableLockCovers(tbl *plan.LockTarget) bool {
+	existing, ok := c.lockTables[tbl.TableId]
+	if !ok {
+		return false
+	}
+	return existing.Mode == lock.LockMode_Exclusive || tbl.Mode == lock.LockMode_Shared
+}
+
+func (c *Compile) hasSharedPrePipelineTableLock() bool {
+	for _, tbl := range c.lockTables {
+		if tbl != nil && tbl.Mode == lock.LockMode_Shared {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 	// Build the physical lock pipeline before any Scope.Run, RemoteRun, or
 	// MergeRun can start a source. Waiting until LockOp.Prepare is too late for
@@ -9326,7 +9401,23 @@ func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 
 	lockRows := make([]*plan.LockTarget, 0, len(node.LockTargets))
 	coordinatorLock := false
-	localizeLockPlan := c.loadUniqueIndexPromotion != nil || c.prePipelineLockTableID != 0
+	hasSharedTableLock := false
+	for _, target := range node.LockTargets {
+		if target != nil && target.Mode == lock.LockMode_Shared && (target.LockTable || target.LockTableAtTheEnd) {
+			hasSharedTableLock = true
+			break
+		}
+	}
+	// FK-action plans and shared table-lock nodes must not mutate canonical
+	// LockTargets in place: an ordinary RC retry constructs a fresh Compile
+	// with an empty lockTables map and recompiles the same logical plan, so
+	// stripping table locks during attempt 1 would drop any unacquired table
+	// lock after a conflict retry.
+	localizeLockPlan := c.loadUniqueIndexPromotion != nil ||
+		c.prePipelineLockTableID != 0 ||
+		c.pn.GetQuery().GetHasForeignKeyAction() ||
+		hasSharedTableLock ||
+		c.hasSharedPrePipelineTableLock()
 	promotedNewTable := false
 	filterPromotedRows := false
 	if state := c.loadUniqueIndexPromotion; state != nil &&
@@ -9354,7 +9445,7 @@ func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 			tableTarget := *canonicalTarget
 			tableTarget.LockTable = true
 			tableTarget.LockTableAtTheEnd = false
-			c.lockTables[tableTarget.TableId] = &tableTarget
+			c.recordPrePipelineTableLock(&tableTarget)
 			promotedNewTable = true
 			continue
 		}
@@ -9367,9 +9458,9 @@ func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 			tbl = &localTarget
 		}
 		if c.shouldPrePipelineLockTable(tbl) {
-			c.lockTables[tbl.TableId] = tbl
+			c.recordPrePipelineTableLock(tbl)
 		} else {
-			if _, ok := c.lockTables[tbl.TableId]; !ok {
+			if !c.prePipelineTableLockCovers(tbl) {
 				lockRows = append(lockRows, tbl)
 			}
 		}

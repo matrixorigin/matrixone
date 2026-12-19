@@ -42,6 +42,19 @@ PBITMAP_TAR=pbitmap-1.0.3.tar.gz
 JEMALLOC_DIR=_jemalloc_build
 JEMALLOC_TAR=jemalloc-5.3.1.tar.bz2
 JEMALLOC_SHA256=3826bc80232f22ed5c4662f3034f799ca316e819103bdc7bb99018a421706f92
+# TinyCC (repo.or.cz/tinycc.git, mob branch, the commit in the name) is the
+# JIT of LANGUAGE C and SCALAR LANGUAGE LIB functions. It is LGPL, so it is
+# never linked: the XCall SDK opens libtcc.so beside itself at run time
+# (cgo/xcall/xcall_jit.c), and a build without it still runs. Only libtcc.so
+# is installed: the SDK compiles with -nostdlib and its own preamble, so tcc
+# needs no headers or libtcc1.a at run time. On macOS tcc maps the code
+# writable, then executable (its CONFIG_RUNMEM_RO), as Apple's W^X requires,
+# and its libtcc.dylib carries the install name @rpath/libtcc.dylib. The patch
+# also links it with two-level namespaces, so that its globals cannot bind to
+# symbols of other libraries in the process.
+TINYCC_DIR=_tinycc_build
+TINYCC_TAR=tinycc-6b8bc7fc.tar.gz
+TINYCC_SHA256=80d09b0f99b5fecbccc90d819644b5730296260030594a276c8a3e1094ee61f4
 JEMALLOC_CONFIGURE_FLAGS=--disable-shared --enable-static --enable-stats --with-jemalloc-prefix=mo_je_ --with-private-namespace=mo_je_
 
 # Prebuilt onnxruntime shared library (CPU-only) from the MatrixOne thirdparty
@@ -92,7 +105,7 @@ else ifeq ($(UNAME_S)_$(UNAME_M),linux_arm64)
   ONNX_SHA256=115ecb838e703d390262b8b4d07d5248e6693c67658d4c98c48f94905ab27af4
 endif
 
-all: init usearch xxhash jemalloc pbitmap onnxruntime
+all: init usearch xxhash jemalloc pbitmap onnxruntime tinycc
 
 init:
 	mkdir -p install
@@ -199,6 +212,29 @@ install/lib/libjemalloc.a: | init
 	cp $(JEMALLOC_DIR)/include/jemalloc/jemalloc.h install/include/jemalloc.h
 	rm -rf $(JEMALLOC_DIR)
 
+ifeq ($(UNAME_S),darwin)
+TINYCC_LIB=libtcc.dylib
+else
+TINYCC_LIB=libtcc.so
+endif
+tinycc: install/lib/$(TINYCC_LIB)
+
+install/lib/$(TINYCC_LIB): $(TINYCC_TAR) tinycc-xcall.patch | init
+	@actual="$$(shasum -a 256 $(TINYCC_TAR) | awk '{print $$1}')"; \
+	if [ "$$actual" != "$(TINYCC_SHA256)" ]; then \
+		echo "tinycc tarball checksum mismatch: $$actual" >&2; \
+		exit 1; \
+	fi
+	rm -rf $(TINYCC_DIR)
+	mkdir -p $(TINYCC_DIR)
+	tar xzf $(TINYCC_TAR) -C $(TINYCC_DIR) --strip-components=1
+	# a C function sees only its include paths and adds no library
+	patch -d $(TINYCC_DIR) -p1 < tinycc-xcall.patch
+	(cd $(TINYCC_DIR) && ./configure --cc="$(CC)" --disable-static --config-bcheck=no --config-backtrace=no)
+	$(MAKE) -C $(TINYCC_DIR) $(TINYCC_LIB)
+	cp $(TINYCC_DIR)/$(TINYCC_LIB) install/lib/$(TINYCC_LIB)
+	rm -rf $(TINYCC_DIR)
+
 # Download the prebuilt onnxruntime $(ONNX_VERSION) shared library (CPU) for the
 # current platform, saved under the name our loader resolves:
 #   linux amd64  -> onnxruntime.so
@@ -222,6 +258,6 @@ test-download:
 	$(PWD)/download_test
 
 clean:
-	rm -rf install $(USEARCH_DIR) $(STRINGZILLA_DIR) $(FP16_DIR) $(JEMALLOC_DIR) $(PBITMAP_DIR)
+	rm -rf install $(USEARCH_DIR) $(STRINGZILLA_DIR) $(FP16_DIR) $(JEMALLOC_DIR) $(PBITMAP_DIR) $(TINYCC_DIR)
 
-.PHONY: usearch stringzilla fp16 init jemalloc pbitmap onnxruntime test-download
+.PHONY: usearch stringzilla fp16 init jemalloc pbitmap onnxruntime tinycc test-download

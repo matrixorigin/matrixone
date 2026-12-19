@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -1807,6 +1808,32 @@ func TestCNReconcilesStalePartitionsBeforeIngress(t *testing.T) {
 			complete, err := bootstrap.SystemViewsExist(t.Context(), exec)
 			require.NoError(t, err)
 			require.True(t, complete)
+		})
+	}
+}
+
+func TestDerivedViewRefreshDoesNotGrantAdmission(t *testing.T) {
+	for _, embedded := range []bool{false, true} {
+		rt := runtime.DefaultRuntime()
+		if embedded {
+			rt.SetGlobalVariables(runtime.TestingContextKey, &runtime.TestingContext{})
+		}
+		synctest.Test(t, func(t *testing.T) {
+			s := &service{
+				cfg: &Config{}, rt: rt,
+				viewMetadataAdmissionGeneration: 11,
+				heartbeatWakeup:                 make(chan struct{}, 8),
+			}
+			s.cfg.HAKeeper.DiscoveryTimeout.Duration = 5 * time.Second
+			s.viewMetadataAdmission.Store(&logservicepb.ViewMetadataAdmission{Generation: 11})
+			err := s.waitForViewMetadataAdmissionHandoff(false, uint64(defines.MORPCVersion126))
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.False(t, s.viewMetadataIngressReady.Load())
+			if embedded {
+				require.Len(t, s.heartbeatWakeup, 4)
+			} else {
+				require.Empty(t, s.heartbeatWakeup)
+			}
 		})
 	}
 }

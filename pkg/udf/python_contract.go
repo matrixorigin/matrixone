@@ -19,8 +19,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
-
-	"github.com/matrixorigin/matrixone/pkg/udf/protocol"
 )
 
 const (
@@ -31,6 +29,10 @@ const (
 
 	pythonInlineArtifactDigestDomain = "matrixone-python-inline-artifact"
 	pythonEnvironmentDigestDomain    = "matrixone-python-environment"
+	// pythonEnvironmentProtocolVersion is the protocol version the
+	// environment digest was defined under. Stored definitions keep their
+	// digest, so it stays 1 when the call protocol changes version.
+	pythonEnvironmentProtocolVersion = 1
 )
 
 // PythonInlineArtifactDigest identifies the exact source payload sent to the
@@ -53,7 +55,7 @@ func PythonEnvironmentDigest() (string, error) {
 	}
 	return pythonContractDigest(
 		pythonEnvironmentDigestDomain,
-		fmt.Sprintf("%d", protocol.Version),
+		fmt.Sprintf("%d", pythonEnvironmentProtocolVersion),
 		PythonABIContract,
 		PythonAdapterVersion,
 		PythonSDKVersion,

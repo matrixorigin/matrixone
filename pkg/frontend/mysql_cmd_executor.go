@@ -938,10 +938,11 @@ func estimatePreparedCursorBatchBytes(bat *batch.Batch) (uint64, error) {
 	if bat == nil || bat.RowCount() == 0 {
 		return 0, nil
 	}
+	// The cursor retains values copied out of the current batch, not the
+	// batch's backing storage. Prepared expression vectors can retain spare
+	// capacity from an earlier execution, so Allocated would charge historical
+	// memory that this cursor does not own. Size describes the live payload.
 	dataBytes := bat.Size()
-	if allocated := bat.Allocated(); allocated > dataBytes {
-		dataBytes = allocated
-	}
 	if dataBytes < 0 {
 		return 0, moerr.NewInternalErrorNoCtx("prepared cursor result size overflow")
 	}
@@ -993,6 +994,39 @@ func estimatePreparedCursorMaterializedBytes(bat *batch.Batch) (uint64, error) {
 		}
 		rows := bat.RowCount()
 		switch vec.GetType().Oid {
+		case types.T_json, types.T_char, types.T_varchar, types.T_blob, types.T_text,
+			types.T_binary, types.T_varbinary, types.T_datalink:
+			if vec.IsConst() && rows > 1 {
+				// Size includes one physical copy of a constant payload, while
+				// fillResultSet clones it once per logical row. Charge the extra
+				// copies without charging any unused vector capacity.
+				copies := uint64(rows - 1)
+				payloadBytes := uint64(len(vec.GetBytesAt(0)))
+				if payloadBytes > math.MaxUint64/copies {
+					return 0, moerr.NewInternalErrorNoCtx("prepared cursor result size overflow")
+				}
+				if err := add(copies * payloadBytes); err != nil {
+					return 0, err
+				}
+			} else if vec.IsDict() {
+				// Size includes each dictionary entry once. Only second and later
+				// uses of a code add a retained clone; NULL rows produce no copy.
+				var seen [256]bool
+				codes := vec.DictCodes()
+				for row := 0; row < rows; row++ {
+					code := codes[row]
+					if code == vector.DictNullCode || vec.GetNulls().Contains(uint64(row)) {
+						continue
+					}
+					if seen[code] {
+						if err := add(uint64(len(vec.GetBytesAt(row)))); err != nil {
+							return 0, err
+						}
+					} else {
+						seen[code] = true
+					}
+				}
+			}
 		case types.T_array_uint8:
 			for row := 0; row < rows; row++ {
 				if vec.GetNulls().Contains(uint64(row)) {
@@ -4359,6 +4393,10 @@ func buildPlanWithPrepareMode(
 	planningInput *plan2.PlanningInput,
 	execOwner *tree.Select,
 ) (*plan2.Plan, error) {
+	if tcc, ok := ctx.(*TxnCompilerContext); ok {
+		// A statement reads each routine it calls once while it is planned.
+		defer tcc.beginRoutineCatalogMemo()()
+	}
 	return buildPlanWithStats(reqCtx, ses, ctx, func() (*plan2.Plan, error) {
 		// LOAD planning may inspect an external source before producing a plan.
 		// Authorize its target table at this common planning boundary so direct
@@ -4657,6 +4695,8 @@ func checkModify(plan0 *plan.Plan, resolveFn func(string, string, *plan2.Snapsho
 }
 
 func cachedPlanForInput(ses *Session, input *UserInput) *cachedPlan {
+	// A check of an earlier input never stands for this one.
+	ses.routineCheckedPlan = nil
 	if !input.canUsePlanCache() {
 		return nil
 	}
@@ -5364,6 +5404,9 @@ func authenticateUserCanExecuteStatement(reqCtx context.Context, ses *Session, s
 			ses.InvalidatePrivilegeCache()
 		}
 		ses.SetPrivilege(determinePrivilegeSetOfStatement(stmt))
+		if s, ok := stmt.(*tree.CreateTable); ok && s.Param != nil && s.Param.HiveTable != nil && !ses.GetTenantInfo().IsAdminRole() {
+			return stats, moerr.NewInvalidInput(reqCtx, "creating Hive external table aliases requires the account admin role")
+		}
 		if !canCreateMongoDBTableMapping(stmt, ses.GetTenantInfo()) {
 			// The privilege model has no external-connection USAGE object yet.
 			// Fail closed instead of letting any ordinary CREATE TABLE holder use
@@ -6173,8 +6216,10 @@ func executeStmtWithWorkspace(ses FeSession,
 	//special BEGIN,COMMIT,ROLLBACK
 	beginStmt := false
 	implicitCommitBefore := execCtx.implicitCommitBefore
+	txnUnlockWait := execCtx.txnUnlockWait
 	execCtx.txnOpt.Close()
 	execCtx.txnOpt.implicitCommitBefore = implicitCommitBefore
+	execCtx.txnOpt.txnUnlockWait = txnUnlockWait
 	effectiveStmt := execCtx.effectiveTxnStatement
 	effectiveDefaultDatabase := execCtx.effectiveTxnDefaultDatabase
 	if effectiveStmt == nil {
@@ -6485,9 +6530,11 @@ func checkCachedStatementPlan(ses FeSession, execCtx *ExecCtx) error {
 				return err
 			}
 		}
-		routineChanged, err := validateRoutinePlanDependencies(execCtx.reqCtx, ses, execCtx.cw.Plan())
-		if err != nil {
-			return err
+		var routineChanged bool
+		if !takeRoutineCheckedPlan(ses, execCtx.cw.Plan()) {
+			if routineChanged, err = validateRoutinePlanDependencies(execCtx.reqCtx, ses, execCtx.cw.Plan()); err != nil {
+				return err
+			}
 		}
 		if cause := context.Cause(execCtx.reqCtx); cause != nil {
 			return cause

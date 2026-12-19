@@ -161,7 +161,9 @@ func opBinaryFixedFixedToFixed[
 		if null1 {
 			rsNull.AddRange(0, uint64(length))
 		} else {
-			if p2.WithAnyNullValue() {
+			// DICT must use GetValue even without NULLs: requesting a slice
+			// materializes the whole column against the query budget.
+			if p2.WithAnyNullValue() || parameters[1].IsDict() {
 				nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
 				rowCount := uint64(length)
 				for i := uint64(0); i < rowCount; i++ {
@@ -187,7 +189,7 @@ func opBinaryFixedFixedToFixed[
 		if null2 {
 			rsVec.GetNulls().AddRange(0, uint64(length))
 		} else {
-			if p1.WithAnyNullValue() {
+			if p1.WithAnyNullValue() || parameters[0].IsDict() {
 				nulls.Or(rsVec.GetNulls(), parameters[0].GetNulls(), rsVec.GetNulls())
 				rowCount := uint64(length)
 				for i := uint64(0); i < rowCount; i++ {
@@ -209,7 +211,7 @@ func opBinaryFixedFixedToFixed[
 	}
 
 	// basic case.
-	if p1.WithAnyNullValue() || p2.WithAnyNullValue() {
+	if p1.WithAnyNullValue() || p2.WithAnyNullValue() || parameters[0].IsDict() || parameters[1].IsDict() {
 		nulls.Or(rsNull, parameters[0].GetNulls(), rsNull)
 		nulls.Or(rsNull, parameters[1].GetNulls(), rsNull)
 		rowCount := uint64(length)

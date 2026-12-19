@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/system"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -442,7 +443,7 @@ func (group *Group) Call(
 			group.ctr.resetForSpill()
 			group.ctr.state = vm.Build
 		}
-		if err = group.ctr.ensureMemoryGrowthParticipant(); err != nil {
+		if err = group.ctr.ensureMemoryGrowthParticipant(system.GoMaxProcs()); err != nil {
 			return vm.CancelResult, err
 		}
 
@@ -747,7 +748,7 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 			for {
 				err = nil
 				if group.ctr.hr.IsEmpty() {
-					err = group.ctr.buildHashTable(proc.Ctx, 0)
+					err = group.ctr.buildInputHashTable(proc.Ctx, group.OpAnalyzer)
 					if err == nil {
 						hashBytesBefore = group.ctr.hr.Hash.Size()
 					}
@@ -905,7 +906,11 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 		// Compact group state may still require existing group-hash spill. Before
 		// its first record is written, move every eligible exact key to the
 		// independent spool so no pre-activation hot-group record can survive.
-		needSpill, err := group.ctr.shouldSpill(group.OpAnalyzer)
+		// Spill replay may split one logical batch into dozens of tiny
+		// records. Use the existing chunk check between normal-sized input
+		// boundaries: growth and the hard ledger still check every allocation.
+		refresh := uint64(bat.RowCount()) >= colexec.DefaultBatchSize-inputRowBase%colexec.DefaultBatchSize
+		needSpill, err := group.ctr.shouldSpillAtBoundary(group.OpAnalyzer, refresh)
 		if err != nil {
 			return false, err
 		}
@@ -1053,6 +1058,37 @@ func observeHashGrowth(stats *process.OperatorStats, prefix string, before, afte
 	stats.AddExtraStat(prefix+"GrowthBatches", 1)
 	stats.AddExtraStat(prefix+"GrowthBytes", after-before)
 	stats.SetMaxExtraStat(prefix+"MaxBytes", after)
+}
+
+// Only input builds can spill a resident prefix and retry the unpublished
+// chunk. Reload has a separate repartition policy and must make progress.
+func (ctr *container) buildInputHashTable(ctx context.Context, analyzer process.Analyzer) error {
+	if err := ctr.buildHashTable(ctx, 0); err != nil {
+		return err
+	}
+	if !ctr.autoSpill || ctr.allocationAccount == nil {
+		return nil
+	}
+	h, ok := ctr.hr.Hash.(interface {
+		SetResizeAdmission(hashtable.ResizeAdmission)
+	})
+	if !ok {
+		return nil
+	}
+	h.SetResizeAdmission(func(plan hashtable.ResizePlan) (hashtable.ResizeReservation, error) {
+		// The old cells are already in memUsed. A replacement needs the
+		// entire new table alongside them; segmented growth only appends.
+		// Refresh the share on actual resizes, not on each input chunk.
+		if !ctr.canSpill() {
+			return nil, nil
+		}
+		spill, err := ctr.needAdaptiveSpillForGrowth(analyzer, plan.AdditionalBytes)
+		if spill {
+			return nil, mpool.ErrAllocationAccountCapacity
+		}
+		return nil, err
+	})
+	return nil
 }
 
 func (ctr *container) buildHashTable(ctx context.Context, preAllocated uint64) error {
