@@ -3270,7 +3270,7 @@ func TestFailedCheckpointReplayRetiresSubscriptionBeforeRetry(t *testing.T) {
 	// A late response must not revive the checkpoint while TN retires it.
 	c.subscribed.setTableSubRspReceived(dbID, tableID)
 	require.Equal(t, Unsubscribing, c.subscribed.m[tableID].state)
-	c.subscribed.setTableUnsubscribe(dbID, tableID)
+	c.subscribed.setTableUnsubscribeFromClient(dbID, tableID, nil)
 	require.NotContains(t, c.subscribed.m, tableID)
 	require.NotContains(t, c.eng.partitions, [2]uint64{dbID, tableID})
 	ok, state, err = c.isNotUnsubscribing(context.Background(), dbID, tableID)
@@ -3454,7 +3454,7 @@ func TestCanceledSubscribeAfterUnsubscribeRetryMarksReplacement(t *testing.T) {
 	case <-base.Done():
 		t.Fatal("caller did not reach unsubscribe wait")
 	}
-	c.subscribed.setTableUnsubscribe(dbID, tableID)
+	c.subscribed.setTableUnsubscribeFromClient(dbID, tableID, nil)
 	select {
 	case <-sent: // the retry created and sent a replacement subscription
 	case <-base.Done():
@@ -4481,4 +4481,22 @@ func catalogTupleAttrsForTest(id uint64) []string {
 	default:
 		return catalog.MoTablesSchema
 	}
+}
+
+func (c *PushClient) toSubIfUnsubscribed(ctx context.Context, dbId, tblId uint64) (SubscribeState, error) {
+	state, _, err := c.toSubIfUnsubscribedAttempt(ctx, dbId, tblId)
+	return state, err
+}
+
+func (c *PushClient) isNotSubscribing(ctx context.Context, dbId, tblId uint64) (bool, SubscribeState, error) {
+	ok, state, _, _, err := c.isNotSubscribingAttempt(ctx, dbId, tblId)
+	return ok, state, err
+}
+
+// Simulate unconditional removal in tests that do not use a transport.
+func (s *subscribedTable) setTableUnsubscribe(dbId, tblId uint64) {
+	s.rw.Lock()
+	defer s.rw.Unlock()
+	s.eng.cleanMemoryTableWithTable(dbId, tblId)
+	delete(s.m, tblId)
 }

@@ -1754,11 +1754,6 @@ func (c *PushClient) getSubscribedSnapshotForPKCheck(
 	return ps, true, Subscribed, pending
 }
 
-func (c *PushClient) toSubIfUnsubscribed(ctx context.Context, dbId, tblId uint64) (SubscribeState, error) {
-	state, _, err := c.toSubIfUnsubscribedAttempt(ctx, dbId, tblId)
-	return state, err
-}
-
 func (c *PushClient) toSubIfUnsubscribedAttempt(ctx context.Context, dbId, tblId uint64) (SubscribeState, *subEntry, error) {
 	c.subscribed.rw.Lock()
 	defer c.subscribed.rw.Unlock()
@@ -2024,11 +2019,6 @@ func (c *PushClient) waitUntilUnsubscribingChanged(ctx context.Context, dbId, tb
 	)
 }
 
-func (c *PushClient) isNotSubscribing(ctx context.Context, dbId, tblId uint64) (bool, SubscribeState, error) {
-	ok, state, _, _, err := c.isNotSubscribingAttempt(ctx, dbId, tblId)
-	return ok, state, err
-}
-
 func (c *PushClient) isNotSubscribingAttempt(ctx context.Context, dbId, tblId uint64) (bool, SubscribeState, *subEntry, bool, error) {
 	c.subscribed.rw.Lock()
 	defer c.subscribed.rw.Unlock()
@@ -2042,7 +2032,7 @@ func (c *PushClient) isNotSubscribingAttempt(ctx context.Context, dbId, tblId ui
 	//table is unsubscribed
 	if !c.subscriber.ready() {
 		// let wait the subscriber ready.
-		return false, Unsubscribed, nil, false, nil //moerr.NewInternalError(ctx, "log tail subscriber is not ready")
+		return false, Unsubscribed, nil, false, nil
 	}
 	ent = &subEntry{
 		dbID:  dbId,
@@ -2071,7 +2061,7 @@ func (c *PushClient) isNotUnsubscribing(ctx context.Context, dbId, tblId uint64)
 	}
 	//table is unsubscribed
 	if !c.subscriber.ready() {
-		return false, Unsubscribed, nil //moerr.NewInternalError(ctx, "log tail subscriber is not ready")
+		return false, Unsubscribed, nil
 	}
 	c.subscribed.m[tblId] = &subEntry{
 		dbID:  dbId,
@@ -2197,20 +2187,6 @@ func (s *subscribedTable) setTableSubRspReceived(dbId, tblId uint64) {
 	logutil.Info(
 		"logtail.consumer.set.table.sub.rsp.received",
 		zap.String("service", service),
-		zap.Uint64("db-id", dbId),
-		zap.Uint64("tbl-id", tblId),
-	)
-}
-
-func (s *subscribedTable) setTableUnsubscribe(dbId, tblId uint64) {
-	func() {
-		s.rw.Lock()
-		defer s.rw.Unlock()
-		s.eng.cleanMemoryTableWithTable(dbId, tblId)
-		delete(s.m, tblId)
-	}()
-	logutil.Info(
-		"logtail.consumer.set.table.unsubscribe",
 		zap.Uint64("db-id", dbId),
 		zap.Uint64("tbl-id", tblId),
 	)
@@ -2892,7 +2868,7 @@ func dispatchUnSubscribeResponse(
 	_ *Engine,
 	response *logtail.UnSubscribeResponse,
 	recRoutines []*routineController,
-	receiveAt time.Time, clients ...*service.LogtailClient) error {
+	receiveAt time.Time, client *service.LogtailClient) error {
 	tbl := response.Table
 	notDistribute := ifShouldNotDistribute(tbl.DbId, tbl.TbId)
 	if notDistribute {
@@ -2904,10 +2880,6 @@ func dispatchUnSubscribeResponse(
 		return nil
 	}
 	routineIndex := tbl.TbId % consumerNumber
-	var client *service.LogtailClient
-	if len(clients) > 0 {
-		client = clients[0]
-	}
 	recRoutines[routineIndex].sendUnSubscribeResponse(response, receiveAt, client)
 
 	return nil
@@ -3001,7 +2973,7 @@ func (rc *routineController) updateTimeFromT(
 	}
 }
 
-func (rc *routineController) sendUnSubscribeResponse(r *logtail.UnSubscribeResponse, receiveAt time.Time, clients ...*service.LogtailClient) {
+func (rc *routineController) sendUnSubscribeResponse(r *logtail.UnSubscribeResponse, receiveAt time.Time, client *service.LogtailClient) {
 	// debug for issue #10138.
 	if l := len(rc.signalChan); l > rc.warningBufferLen {
 		rc.warningBufferLen = l
@@ -3012,10 +2984,6 @@ func (rc *routineController) sendUnSubscribeResponse(r *logtail.UnSubscribeRespo
 		)
 	}
 
-	var client *service.LogtailClient
-	if len(clients) > 0 {
-		client = clients[0]
-	}
 	rc.send(&cmdToConsumeUnSub{log: r, receiveAt: receiveAt, client: client})
 }
 

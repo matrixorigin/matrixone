@@ -206,11 +206,7 @@ func TestSubscriptionDiagnosticsReleaseStateLock(t *testing.T) {
 				}
 			case "unsubscribe cleanup", "unsubscribe action":
 				message = "logtail.consumer.set.table.unsubscribe"
-				state := Subscribed
-				if scenario == "unsubscribe action" {
-					state = Unsubscribing
-				}
-				c.subscribed.m[diagnosticCold] = &subEntry{dbID: diagnosticDB, state: state}
+				c.subscribed.m[diagnosticCold] = &subEntry{dbID: diagnosticDB, state: Unsubscribing}
 				c.eng.GetOrCreateLatestPart(t.Context(), 0, diagnosticDB, diagnosticCold)
 				c.eng.globalStats.mu.statsInfoMap = map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo{{DatabaseID: diagnosticDB, TableID: diagnosticCold}: nil, {DatabaseID: diagnosticDB, TableID: diagnosticWarm}: nil}
 				action = func(ctx context.Context) error {
@@ -218,7 +214,7 @@ func TestSubscriptionDiagnosticsReleaseStateLock(t *testing.T) {
 						cmd := &cmdToConsumeUnSub{log: &logtail.UnSubscribeResponse{Table: &api.TableID{DbId: diagnosticDB, TbId: diagnosticCold}}}
 						return cmd.action(ctx, c.eng, nil)
 					}
-					c.subscribed.setTableUnsubscribe(diagnosticDB, diagnosticCold)
+					c.subscribed.setTableUnsubscribeFromClient(diagnosticDB, diagnosticCold, nil)
 					return nil
 				}
 			case "unsubscribe absent", "unsubscribe sent", "unsubscribe failed":
