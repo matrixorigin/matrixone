@@ -921,7 +921,8 @@ func sqlTaskInt64(v any) int64 {
 %type <uint64Val> export_splitsize_opt
 %type <int64Val> ignore_lines
 %type <varExpr> user_variable variable system_variable
-%type <varExprs> variable_list
+%token INTO_USER_VARIABLE
+%type <varExprs> variable_list into_user_vars
 %type <loadColumn> columns_or_variable
 %type <loadColumns> columns_or_variable_list columns_or_variable_list_opt
 %type <updateExpr> load_set_item
@@ -1113,6 +1114,14 @@ normal_stmt:
 |   select_stmt
     {
         $$ = $1
+    }
+|   SELECT select_options_opt select_expression_list INTO_USER_VARIABLE into_user_vars from_opt where_expression_opt group_by_opt having_opt order_by_opt limit_opt
+    {
+        clause := &tree.SelectClause{
+            Distinct: tree.QuerySpecOptionDistinct & $2 != 0,
+            Exprs: $3, IntoVars: $5, From: $6, Where: $7, GroupBy: $8, Having: $9, Option: $2,
+        }
+        $$ = &tree.Select{Select: clause, OrderBy: $10, Limit: $11}
     }
 |   kill_stmt
 |   backup_stmt
@@ -2112,6 +2121,16 @@ system_variable:
             System: true,
             Global: isGlobal,
         }
+    }
+
+into_user_vars:
+    user_variable
+    {
+        $$ = []*tree.VarExpr{$1}
+    }
+|   into_user_vars ',' user_variable
+    {
+        $$ = append($1, $3)
     }
 
 user_variable:
@@ -13486,14 +13505,14 @@ function_call_keyword:
     }
 |   CHAR '(' expression_list USING charset_name ')'
     {
-        cn := tree.NewNumVal($5, $5, false, tree.P_char)
-        es := $3
-        es = append(es, cn)
-        name := tree.NewUnresolvedColName($1)
-        $$ = &tree.FuncExpr{
-            Func: tree.FuncName2ResolvableFunctionReference(name),
+        charExpr := &tree.FuncExpr{Exprs: $3,
+            Func: tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedColName($1)),
             FuncName: tree.NewCStr($1, 1),
-            Exprs: es,
+        }
+        $$ = &tree.FuncExpr{
+            Func: tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedColName("convert")),
+            FuncName: tree.NewCStr("convert", 1),
+            Exprs: tree.Exprs{charExpr, tree.NewNumVal($5, $5, false, tree.P_char), tree.NewNumVal(true, "true", false, tree.P_bool)},
         }
     }
 |   DATE STRING

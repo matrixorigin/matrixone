@@ -382,7 +382,8 @@ SELECT ORD('A'), ORD('中'), ORD('😀');
 -- @desc: Test CHAR function
 -- @label:bvt
 SELECT CHAR(65, 66, 67);
-SELECT CHAR(228, 184, 173);  -- UTF-8 bytes for '中'
+-- Check the bytes of bare CHAR and use an explicit charset for text.
+SELECT HEX(CHAR(228, 184, 173)) AS binary_hex, CHAR(228, 184, 173 USING utf8mb4) AS utf8_text;
 
 -- @case
 -- @desc: Test STRCMP with different collations

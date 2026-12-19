@@ -315,9 +315,9 @@ ORD(A)    ORD(中)    ORD(😀)
 SELECT CHAR(65, 66, 67);
 CHAR(65, 66, 67)
 ABC
-SELECT CHAR(228, 184, 173);  -- UTF-8 bytes for '中'
-CHAR(228, 184, 173)
-中
+SELECT HEX(CHAR(228, 184, 173)) AS binary_hex, CHAR(228, 184, 173 USING utf8mb4) AS utf8_text;
+binary_hex    utf8_text
+E4B8AD    中
 CREATE TABLE t_strcmp (
 id INT PRIMARY KEY,
 val1 VARCHAR(100),
