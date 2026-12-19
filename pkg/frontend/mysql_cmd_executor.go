@@ -1362,10 +1362,7 @@ func handleCmdFieldList(ses FeSession, execCtx *ExecCtx, icfl *InternalCmdFieldL
 func staticSetExprValue(expr tree.Expr) (value interface{}, static bool, isDefault bool) {
 	switch v := expr.(type) {
 	case *tree.DefaultVal:
-		if v.Expr == nil {
-			return nil, true, true
-		}
-		return nil, false, false
+		return nil, true, true
 	case *tree.NumVal:
 		switch v.ValType {
 		case tree.P_bool:
@@ -1618,7 +1615,7 @@ func doSetVar(
 		}
 
 		if systemVar, exists := gSysVarsDefs[assign.Name]; exists {
-			isDefault := tree.IsBareDefaultVal(assign.Value)
+			_, isDefault := assign.Value.(*tree.DefaultVal)
 			if isDefault {
 				if scope, isTxnIsolation := transactionIsolationAssignmentScope(assign); isTxnIsolation {
 					value, evalErr = transactionIsolationDefaultValue(
@@ -1647,7 +1644,7 @@ func doSetVar(
 		// a boolean marker; resolve the SET NAMES form to the effective server
 		// default character set before the string system-variable setters see it.
 		if assign.SetNames {
-			if tree.IsBareDefaultVal(assign.Value) {
+			if _, isDefault := assign.Value.(*tree.DefaultVal); isDefault {
 				value, evalErr = ses.GetGlobalSysVar("character_set_server")
 				if evalErr != nil {
 					return evaluatedAssignment{}, evalErr
@@ -1662,7 +1659,7 @@ func doSetVar(
 		}
 		setNamesCollation := ""
 		if assign.SetNames {
-			isDefault := tree.IsBareDefaultVal(assign.Value)
+			_, isDefault := assign.Value.(*tree.DefaultVal)
 			switch {
 			case assign.Reserved != nil:
 				literal, literalOK := assign.Reserved.(*tree.NumVal)

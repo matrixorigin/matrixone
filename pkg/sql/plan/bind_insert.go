@@ -3483,7 +3483,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			astExpr := astUpdateExpr.Expr
 
 			if colDef.GeneratedCol != nil {
-				if tree.IsBareDefaultVal(astExpr) {
+				if _, ok := astExpr.(*tree.DefaultVal); ok {
 					// Keep generated columns out of the explicit update set.
 					// They are recomputed below from the final row image.
 					continue
@@ -3493,7 +3493,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					colName, tableDef.Name)
 			}
 
-			if tree.IsBareDefaultVal(astExpr) {
+			if _, ok := astExpr.(*tree.DefaultVal); ok {
 				if colDef.Typ.AutoIncr {
 					return 0, moerr.NewUnsupportedDML(builder.compCtx.GetContext(), "auto_increment default value")
 				}
@@ -5690,7 +5690,7 @@ func (builder *QueryBuilder) stripGeneratedDefaultCols(astCols tree.IdentifierLi
 			if pos >= len(row) {
 				return nil, nil, moerr.NewWrongValueCountOnRow(builder.GetContext(), rowIdx+1)
 			}
-			if !tree.IsBareDefaultVal(row[pos]) {
+			if _, ok := row[pos].(*tree.DefaultVal); !ok {
 				colName := string(astCols[pos])
 				return nil, nil, moerr.NewInvalidInputf(builder.GetContext(),
 					"the value specified for generated column '%s' in table '%s' is not allowed",
@@ -7094,7 +7094,7 @@ func (builder *QueryBuilder) buildValueScan(
 					}
 				}
 
-				if tree.IsBareDefaultVal(r[i]) {
+				if _, ok := r[i].(*tree.DefaultVal); ok {
 					defExpr, err = getDefaultExprForAssignment(builder.GetContext(), col, tableDef.DbName, builder.compCtx.GetProcess(), builder.isInsertIgnore)
 					if err != nil {
 						return 0, nil, err

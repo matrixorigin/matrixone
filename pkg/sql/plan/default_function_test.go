@@ -1028,4 +1028,73 @@ func TestDefaultFuncEnumSetGeneratedColumnAndAlterCopy(t *testing.T) {
 	`)
 	require.Error(t, err)
 	require.ErrorContains(t, err, "cast_index_to_value")
+
+	// Bare DEFAULT(enum_col) assigned to a generated INT column must preserve the ENUM
+	// ordinal (2 for '17', not label 17), while a generated VARCHAR keeps the label ('17'),
+	// and ALTER COPY default updates rebind both.
+	registerDefaultFuncTestTable(t, mock, `
+		CREATE TABLE gen_enum_num_def_t (
+			id INT PRIMARY KEY,
+			e ENUM('a', '17') DEFAULT '17',
+			g_str VARCHAR(20) GENERATED ALWAYS AS (DEFAULT(e)) STORED,
+			g_int INT GENERATED ALWAYS AS (DEFAULT(e)) STORED
+		)
+	`)
+	numTD := mock.ctxt.tables["gen_enum_num_def_t"]
+	require.NotNil(t, numTD)
+
+	gStrCol := FindColumn(numTD.Cols, "g_str")
+	require.NotNil(t, gStrCol)
+	require.False(t, containsFuncName(gStrCol.GeneratedCol.Expr, moEnumCastIndexToValueFun))
+	strVal, ok := findFirstSval(gStrCol.GeneratedCol.Expr)
+	require.True(t, ok)
+	require.Equal(t, "17", strVal)
+
+	gIntCol := FindColumn(numTD.Cols, "g_int")
+	require.NotNil(t, gIntCol)
+	require.False(t, containsFuncName(gIntCol.GeneratedCol.Expr, moEnumCastIndexToValueFun))
+	var findEnumOrdinal func(*planpb.Expr) (uint32, bool)
+	findEnumOrdinal = func(e *planpb.Expr) (uint32, bool) {
+		if e == nil {
+			return 0, false
+		}
+		if lit := e.GetLit(); lit != nil && !lit.Isnull {
+			if ev, ok := lit.Value.(*planpb.Literal_EnumVal); ok {
+				return ev.EnumVal, true
+			}
+		}
+		if fn := e.GetF(); fn != nil {
+			for _, arg := range fn.Args {
+				if v, ok := findEnumOrdinal(arg); ok {
+					return v, true
+				}
+			}
+		}
+		return 0, false
+	}
+	ord, ok := findEnumOrdinal(gIntCol.GeneratedCol.Expr)
+	require.True(t, ok)
+	require.Equal(t, uint32(2), ord)
+
+	// ALTER COPY updating the ENUM default rebinds both VARCHAR and INT generated columns.
+	alterNumPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_enum_num_def_t ALTER COLUMN e SET DEFAULT 'a'")
+	require.NoError(t, err)
+	require.Equal(t, planpb.AlterTable_COPY, alterNumPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+	copyNumTD := alterNumPlan.GetDdl().GetAlterTable().GetCopyTableDef()
+	require.NotNil(t, copyNumTD)
+	copyGStr := FindColumn(copyNumTD.Cols, "g_str")
+	require.NotNil(t, copyGStr)
+	newStrVal, ok := findFirstSval(copyGStr.GeneratedCol.Expr)
+	require.True(t, ok)
+	require.Equal(t, "a", newStrVal)
+	copyGInt := FindColumn(copyNumTD.Cols, "g_int")
+	require.NotNil(t, copyGInt)
+	newOrd, ok := findEnumOrdinal(copyGInt.GeneratedCol.Expr)
+	require.True(t, ok)
+	require.Equal(t, uint32(1), newOrd)
+
+	// ON DUPLICATE KEY UPDATE must reject DEFAULT(col) assigned to a generated column.
+	_, err = buildSingleStmt(mock, t, "INSERT INTO gen_enum_num_def_t (id) VALUES (1) ON DUPLICATE KEY UPDATE g_int = DEFAULT(e)")
+	require.Error(t, err)
+	require.ErrorContains(t, err, "generated column")
 }

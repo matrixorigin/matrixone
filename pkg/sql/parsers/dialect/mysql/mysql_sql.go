@@ -37381,7 +37381,7 @@ yydefault:
 		var yyLOCAL tree.Expr
 //line mysql_sql.y:14608
 		{
-			yyLOCAL = tree.NewDefaultVal(yyDollar[3].unresolvedNameUnion())
+			yyLOCAL = tree.NewDefaultFunc(yyDollar[3].unresolvedNameUnion())
 		}
 		yyVAL.union = yyLOCAL
 	case 2205:

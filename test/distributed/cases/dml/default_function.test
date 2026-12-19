@@ -205,20 +205,23 @@ SELECT id, `with space`, g FROM t_def_quoted_col ORDER BY id;
 DROP TABLE t_def_quoted_col;
 
 
-# Generated VARCHAR column using DEFAULT(ENUM/SET) constant default and ALTER COPY default update
+# Generated VARCHAR and INT columns using DEFAULT(ENUM/SET) constant default and ALTER COPY default update
 CREATE TABLE t_def_enum_gen (
     id INT PRIMARY KEY,
-    e ENUM('a', 'b', 'c') DEFAULT 'b',
+    e ENUM('a', '17', 'c') DEFAULT '17',
     e_null ENUM('x', 'y') NULL,
     s SET('a', 'b') DEFAULT 'a,b',
     g VARCHAR(10) GENERATED ALWAYS AS (DEFAULT(e)) STORED,
+    g_int INT GENERATED ALWAYS AS (DEFAULT(e)) STORED,
     g_concat VARCHAR(20) GENERATED ALWAYS AS (CONCAT(DEFAULT(e), '!')) STORED,
     g_null VARCHAR(10) GENERATED ALWAYS AS (DEFAULT(e_null)) STORED,
     g_set VARCHAR(10) GENERATED ALWAYS AS (DEFAULT(s)) STORED
 );
 INSERT INTO t_def_enum_gen (id) VALUES (1);
-SELECT id, e, g, g_concat, g_null, g_set FROM t_def_enum_gen ORDER BY id;
+SELECT id, e, g, g_int, g_concat, g_null, g_set FROM t_def_enum_gen ORDER BY id;
 ALTER TABLE t_def_enum_gen ALTER COLUMN e SET DEFAULT 'c';
 INSERT INTO t_def_enum_gen (id) VALUES (2);
-SELECT id, e, g, g_concat, g_null, g_set FROM t_def_enum_gen ORDER BY id;
+SELECT id, e, g, g_int, g_concat, g_null, g_set FROM t_def_enum_gen ORDER BY id;
+--error 3105
+INSERT INTO t_def_enum_gen (id) VALUES (1) ON DUPLICATE KEY UPDATE g_int = DEFAULT(e);
 DROP TABLE t_def_enum_gen;

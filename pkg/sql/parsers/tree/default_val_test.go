@@ -26,12 +26,8 @@ type noopVisitor struct{}
 func (noopVisitor) Enter(n Expr) (Expr, bool) { return n, false }
 func (noopVisitor) Exit(n Expr) (Expr, bool)  { return n, true }
 
-func TestDefaultValFormatAcceptAndPredicate(t *testing.T) {
+func TestDefaultValAndDefaultFuncFormatAccept(t *testing.T) {
 	bare := &DefaultVal{}
-	require.True(t, IsBareDefaultVal(bare))
-	require.False(t, IsBareDefaultVal(nil))
-	require.False(t, IsBareDefaultVal(NewNumVal("1", "1", false, P_int64)))
-
 	ctx := NewFmtCtx(dialect.MYSQL)
 	bare.Format(ctx)
 	require.Equal(t, "default", ctx.String())
@@ -41,27 +37,33 @@ func TestDefaultValFormatAcceptAndPredicate(t *testing.T) {
 	require.Same(t, bare, visited)
 
 	col := NewUnresolvedColName("a")
-	withCol := NewDefaultVal(col)
-	require.False(t, IsBareDefaultVal(withCol))
+	fn := NewDefaultFunc(col)
 
 	ctx2 := NewFmtCtx(dialect.MYSQL)
-	withCol.Format(ctx2)
+	fn.Format(ctx2)
 	require.Equal(t, "default(a)", ctx2.String())
 
-	visited2, ok2 := withCol.Accept(noopVisitor{})
+	visited2, ok2 := fn.Accept(noopVisitor{})
 	require.True(t, ok2)
-	require.Same(t, withCol, visited2)
+	require.Same(t, fn, visited2)
 
 	for _, tc := range []struct {
 		name string
 		want string
 	}{
+		{name: "a", want: "default(a)"},
+		{name: "id", want: "default(id)"},
+		{name: "$a", want: "default($a)"},
+		{name: "$a$", want: "default(`$a$`)"},
+		{name: "$$", want: "default(`$$`)"},
+		{name: "count", want: "default(`count`)"},
+		{name: "select", want: "default(`select`)"},
 		{name: "with space", want: "default(`with space`)"},
 		{name: "a`b", want: "default(`a``b`)"},
 		{name: "123abc", want: "default(`123abc`)"},
 	} {
 		c := NewFmtCtx(dialect.MYSQL)
-		NewDefaultVal(NewUnresolvedColName(tc.name)).Format(c)
+		NewDefaultFunc(NewUnresolvedColName(tc.name)).Format(c)
 		require.Equal(t, tc.want, c.String(), tc.name)
 	}
 }

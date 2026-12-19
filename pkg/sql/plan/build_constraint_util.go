@@ -839,7 +839,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 				info.idx = info.idx + 1
 				idxs[i] = info.idx
 				if updateExpr, exists := updateCols[col.Name]; exists {
-					if tree.IsBareDefaultVal(updateExpr) {
+					if _, ok := updateExpr.(*tree.DefaultVal); ok {
 						defExpr, err = getDefaultExprForAssignment(builder.GetContext(), col, tableDef.DbName, builder.compCtx.GetProcess(), builder.isInsertIgnore)
 						if err != nil {
 							return false, nil, nil, err
@@ -2152,7 +2152,7 @@ func (builder *QueryBuilder) materializeProjectedSetBitmapAtNode(
 }
 
 func bindInsertValueExpr(binder Binder, astExpr tree.Expr, colTyp Type) (*plan.Expr, error) {
-	if defVal, ok := unwrapParenExpr(astExpr).(*tree.DefaultVal); ok && defVal.Expr != nil {
+	if _, ok := unwrapParenExpr(astExpr).(*tree.DefaultFunc); ok {
 		if isEnumOrSetPlanType(&colTyp) {
 			switch nb := binder.(type) {
 			case *DefaultBinder:
@@ -2692,7 +2692,7 @@ func buildValueScan(
 					}
 				}
 
-				if tree.IsBareDefaultVal(r[i]) {
+				if _, ok := r[i].(*tree.DefaultVal); ok {
 					defExpr, err = getDefaultExprForAssignment(builder.GetContext(), col, tableDef.DbName, builder.compCtx.GetProcess(), builder.isInsertIgnore)
 					if err != nil {
 						return nil, err

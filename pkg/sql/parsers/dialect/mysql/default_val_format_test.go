@@ -38,7 +38,7 @@ func TestDefaultValFormatWithMySQLDialect(t *testing.T) {
 		{col: "a`b", want: "default(`a``b`)"},
 	} {
 		fmtCtx := tree.NewFmtCtx(dialect.MYSQL)
-		tree.NewDefaultVal(tree.NewUnresolvedColName(tc.col)).Format(fmtCtx)
+		tree.NewDefaultFunc(tree.NewUnresolvedColName(tc.col)).Format(fmtCtx)
 		require.Equal(t, tc.want, fmtCtx.String(), tc.col)
 	}
 }

@@ -508,7 +508,15 @@ func restoreRawStorageUnderBooleanCast(ctx context.Context, expr *plan.Expr) (*p
 			fn.Args[i] = recovered
 		}
 		if fn.GetSyntaxExplicitCast() && expr.Typ.Id == int32(types.T_bool) && len(fn.Args) > 0 && fn.Args[0] != nil {
-			if raw, injected := binderInjectedMySQLSpecialTypeDisplayRef(fn.Args[0]); injected {
+			raw, injected := binderInjectedMySQLSpecialTypeDisplayRef(fn.Args[0])
+			if !injected {
+				if innerFn := fn.Args[0].GetF(); validMySQLSpecialDisplayCall(innerFn) &&
+					innerFn.Args[1].GetLit() != nil && isEnumOrSetPlanType(&innerFn.Args[1].Typ) {
+					raw = innerFn.Args[1]
+					injected = true
+				}
+			}
+			if injected {
 				rebound, err := makePlan2CastExpr(ctx, DeepCopyExpr(raw), expr.Typ)
 				if err != nil {
 					return nil, moerr.NewInvalidInputf(ctx,

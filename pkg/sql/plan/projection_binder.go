@@ -135,8 +135,7 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 		}
 		unwrapped := unwrapParenExpr(astExpr)
 		_, isBareColumn := unwrapped.(*tree.UnresolvedName)
-		defVal, isDefaultFunc := unwrapped.(*tree.DefaultVal)
-		isDefaultFunc = isDefaultFunc && defVal.Expr != nil
+		_, isDefaultFunc := unwrapped.(*tree.DefaultFunc)
 		if isDefaultFunc {
 			isBareColumn = true
 		}

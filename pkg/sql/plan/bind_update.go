@@ -234,13 +234,13 @@ func (builder *QueryBuilder) makeUpdateChangedRowsPredicate(
 	return BindFuncExprImplByPlanExpr(builder.GetContext(), "not", []*plan.Expr{allEqual})
 }
 
-func exprHasNonBareDefaultVal(expr tree.Expr) bool {
+func exprHasDefaultFunc(expr tree.Expr) bool {
 	if expr == nil {
 		return false
 	}
 	found := false
 	walkGroupingSetOrderByExpr(expr, func(candidate tree.Expr) bool {
-		if d, ok := candidate.(*tree.DefaultVal); ok && d.Expr != nil {
+		if _, ok := candidate.(*tree.DefaultFunc); ok {
 			found = true
 			return false
 		}
@@ -255,7 +255,7 @@ func (builder *QueryBuilder) deferSetUpdateNumericContext(typ plan.Type, expr tr
 	if !isSetPlanType(&typ) {
 		return false
 	}
-	if exprHasNonBareDefaultVal(expr) {
+	if exprHasDefaultFunc(expr) {
 		return true
 	}
 	if !builder.isReusablePlan() && preparedSourceBindings(builder.GetContext()) == nil {
@@ -392,8 +392,7 @@ func (builder *QueryBuilder) appendSequentialSingleTableUpdateAssignments(
 		)
 		unwrapped := unwrapParenExpr(astExpr)
 		_, columnAssignment := unwrapped.(*tree.UnresolvedName)
-		defVal, isDefaultFunc := unwrapped.(*tree.DefaultVal)
-		isDefaultFunc = isDefaultFunc && defVal.Expr != nil
+		_, isDefaultFunc := unwrapped.(*tree.DefaultFunc)
 		if isDefaultFunc {
 			columnAssignment = true
 		}
@@ -740,8 +739,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			oldPos := oldColName2Idx[alias+"."+colName]
 			unwrappedUpdate := unwrapParenExpr(updateExpr)
 			_, isColumnAssignment := unwrappedUpdate.(*tree.UnresolvedName)
-			defVal, isDefaultFunc := unwrappedUpdate.(*tree.DefaultVal)
-			isDefaultFunc = isDefaultFunc && defVal.Expr != nil
+			_, isDefaultFunc := unwrappedUpdate.(*tree.DefaultFunc)
 			if isDefaultFunc {
 				isColumnAssignment = true
 			}
@@ -3225,7 +3223,8 @@ func generatedColumnDefaultAssignment(col *plan.ColDef, expr tree.Expr) bool {
 	if col.GeneratedCol == nil {
 		return false
 	}
-	return tree.IsBareDefaultVal(expr)
+	_, ok := expr.(*tree.DefaultVal)
+	return ok
 }
 
 func validateRepeatedPhysicalTargetPrimaryKeyUpdate(ctx context.Context, dmlCtx *DMLContext) error {

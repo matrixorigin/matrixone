@@ -498,27 +498,25 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		expr, err = b.impl.BindSubquery(exprImpl, isRoot)
 
 	case *tree.DefaultVal:
-		if exprImpl.Expr == nil {
-			return &Expr{
-				Typ: plan.Type{
-					Id:          int32(types.T_bool),
-					NotNullable: true,
-				},
-				Expr: &plan.Expr_Lit{
-					Lit: &Const{
-						Isnull: false,
-						Value: &plan.Literal_Defaultval{
-							Defaultval: true,
-						},
+		return &Expr{
+			Typ: plan.Type{
+				Id:          int32(types.T_bool),
+				NotNullable: true,
+			},
+			Expr: &plan.Expr_Lit{
+				Lit: &Const{
+					Isnull: false,
+					Value: &plan.Literal_Defaultval{
+						Defaultval: true,
 					},
 				},
-			}, nil
+			},
+		}, nil
+	case *tree.DefaultFunc:
+		if exprImpl.Col == nil {
+			return nil, moerr.NewInvalidInput(b.GetContext(), "invalid argument to DEFAULT function")
 		}
-		colRef, ok := exprImpl.Expr.(*tree.UnresolvedName)
-		if !ok {
-			return nil, moerr.NewInvalidInputf(b.GetContext(), "invalid argument to DEFAULT function: %v", exprImpl.Expr)
-		}
-		expr, err = b.impl.BindDefaultFunc(colRef, depth)
+		expr, err = b.impl.BindDefaultFunc(exprImpl.Col, depth)
 		if err != nil {
 			return nil, err
 		}
@@ -3710,15 +3708,11 @@ func (b *baseBinder) mysqlSpecialTypeAst(expr tree.Expr) bool {
 	case *tree.UnresolvedName:
 		typ, ok := b.numericColumnType(v)
 		return ok && isEnumOrSetPlanType(&typ)
-	case *tree.DefaultVal:
-		if v.Expr == nil {
+	case *tree.DefaultFunc:
+		if v.Col == nil {
 			return false
 		}
-		name, ok := v.Expr.(*tree.UnresolvedName)
-		if !ok {
-			return false
-		}
-		typ, ok := b.defaultFuncColumnType(name)
+		typ, ok := b.defaultFuncColumnType(v.Col)
 		return ok && isEnumOrSetPlanType(&typ)
 	}
 	return false

@@ -2515,17 +2515,14 @@ func astFindDefaultFunc(expr tree.Expr, targetCol string) bool {
 		return false
 	}
 	switch e := expr.(type) {
-	case *tree.DefaultVal:
-		if e.Expr == nil {
+	case *tree.DefaultFunc:
+		if e.Col == nil {
 			return false
 		}
 		if targetCol == "" {
 			return true
 		}
-		if u, ok := e.Expr.(*tree.UnresolvedName); ok {
-			return strings.EqualFold(u.ColName(), targetCol)
-		}
-		return false
+		return strings.EqualFold(e.Col.ColName(), targetCol)
 	case *tree.ParenExpr:
 		return astFindDefaultFunc(e.Expr, targetCol)
 	case *tree.BinaryExpr:

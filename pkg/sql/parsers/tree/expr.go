@@ -1889,32 +1889,6 @@ type DefaultVal struct {
 
 func (node *DefaultVal) Format(ctx *FmtCtx) {
 	ctx.WriteString("default")
-	if node.Expr != nil {
-		ctx.WriteByte('(')
-		if !ctx.quoteIdentifier && defaultValNeedsQuotedIdentifier(ctx, node.Expr) {
-			quoted := ctx.quoteIdentifier
-			ctx.quoteIdentifier = true
-			node.Expr.Format(ctx)
-			ctx.quoteIdentifier = quoted
-		} else {
-			node.Expr.Format(ctx)
-		}
-		ctx.WriteByte(')')
-	}
-}
-
-func defaultValNeedsQuotedIdentifier(ctx *FmtCtx, expr Expr) bool {
-	u, ok := expr.(*UnresolvedName)
-	if !ok {
-		return false
-	}
-	for i := 0; i < u.NumParts; i++ {
-		part := u.CStrParts[i].Origin()
-		if !isPlainValueName(part) || isRegisteredKeyword(ctx.dialectType, part) {
-			return true
-		}
-	}
-	return false
 }
 
 // Accept implements NodeChecker interface
@@ -1922,14 +1896,6 @@ func (node *DefaultVal) Accept(v Visitor) (Expr, bool) {
 	newNode, skipChildren := v.Enter(node)
 	if skipChildren {
 		return v.Exit(newNode)
-	}
-	node = newNode.(*DefaultVal)
-	if node.Expr != nil {
-		tmpNode, ok := node.Expr.Accept(v)
-		if !ok {
-			return node, false
-		}
-		node.Expr = tmpNode
 	}
 	return v.Exit(node)
 }
@@ -1940,10 +1906,137 @@ func NewDefaultVal(e Expr) *DefaultVal {
 	}
 }
 
-// IsBareDefaultVal reports whether expr is a bare DEFAULT keyword (without a column argument).
-func IsBareDefaultVal(expr Expr) bool {
-	d, ok := expr.(*DefaultVal)
-	return ok && d.Expr == nil
+// DefaultFunc represents the DEFAULT(col_name) SQL function expression.
+type DefaultFunc struct {
+	exprImpl
+	Col *UnresolvedName
+}
+
+func NewDefaultFunc(col *UnresolvedName) *DefaultFunc {
+	return &DefaultFunc{
+		Col: col,
+	}
+}
+
+func (node *DefaultFunc) Format(ctx *FmtCtx) {
+	ctx.WriteString("default(")
+	if node.Col != nil {
+		if !ctx.quoteIdentifier && defaultFuncNeedsQuotedIdentifier(node.Col) {
+			quoted := ctx.quoteIdentifier
+			ctx.quoteIdentifier = true
+			node.Col.Format(ctx)
+			ctx.quoteIdentifier = quoted
+		} else {
+			node.Col.Format(ctx)
+		}
+	}
+	ctx.WriteByte(')')
+}
+
+// Accept implements NodeChecker interface
+func (node *DefaultFunc) Accept(v Visitor) (Expr, bool) {
+	newNode, skipChildren := v.Enter(node)
+	if skipChildren {
+		return v.Exit(newNode)
+	}
+	node = newNode.(*DefaultFunc)
+	if node.Col != nil {
+		tmpNode, ok := node.Col.Accept(v)
+		if !ok {
+			return node, false
+		}
+		if col, ok := tmpNode.(*UnresolvedName); ok {
+			node.Col = col
+		}
+	}
+	return v.Exit(node)
+}
+
+func defaultFuncNeedsQuotedIdentifier(col *UnresolvedName) bool {
+	if col == nil {
+		return false
+	}
+	for i := 0; i < col.NumParts; i++ {
+		part := col.CStrParts[i].Origin()
+		if !isPlainValueName(part) || defaultFuncIdentNeedsBacktick(part) {
+			return true
+		}
+	}
+	return false
+}
+
+// defaultFuncIdentNeedsBacktick reports whether an identifier that is otherwise
+// a plain value name must be backtick-quoted inside DEFAULT(...) so that
+// SHOW CREATE TABLE and stored generated-column expressions remain re-parseable
+// under any sql_mode (including IGNORE_SPACE).
+func defaultFuncIdentNeedsBacktick(ident string) bool {
+	if len(ident) > 1 && ident[0] == '$' && strings.IndexByte(ident[1:], '$') >= 0 {
+		return true
+	}
+	_, reserved := defaultFuncQuotedKeywords[strings.ToLower(ident)]
+	return reserved
+}
+
+var defaultFuncQuotedKeywords = map[string]struct{}{
+	// SQL-mode sensitive built-in function names (IGNORE_SPACE)
+	"avg": {}, "bit_and": {}, "bit_or": {}, "bit_xor": {}, "cast": {}, "count": {},
+	"curdate": {}, "curtime": {}, "date_add": {}, "date_sub": {}, "extract": {},
+	"group_concat": {}, "json_arrayagg": {}, "json_objectagg": {}, "max": {}, "mid": {},
+	"min": {}, "now": {}, "position": {}, "std": {}, "stddev": {}, "stddev_pop": {},
+	"stddev_samp": {}, "substr": {}, "substring": {}, "sum": {}, "sysdate": {},
+	"trim": {}, "var_pop": {}, "var_samp": {}, "variance": {},
+	// Reserved SQL keywords that cannot appear unquoted as column_name_unresolved
+	"accessible": {}, "add": {}, "all": {}, "alter": {}, "analyze": {}, "and": {},
+	"as": {}, "asc": {}, "asensitive": {}, "before": {}, "between": {}, "bigint": {},
+	"binary": {}, "blob": {}, "both": {}, "by": {}, "call": {}, "cascade": {},
+	"case": {}, "change": {}, "char": {}, "character": {}, "check": {}, "collate": {},
+	"column": {}, "condition": {}, "constraint": {}, "continue": {}, "convert": {},
+	"create": {}, "cross": {}, "cube": {}, "cume_dist": {}, "current_date": {},
+	"current_time": {}, "current_timestamp": {}, "current_user": {}, "cursor": {},
+	"database": {}, "databases": {}, "day_hour": {}, "day_microsecond": {},
+	"day_minute": {}, "day_second": {}, "dec": {}, "decimal": {}, "declare": {},
+	"default": {}, "delayed": {}, "delete": {}, "dense_rank": {}, "desc": {},
+	"describe": {}, "deterministic": {}, "distinct": {}, "distinctrow": {}, "div": {},
+	"double": {}, "drop": {}, "dual": {}, "each": {}, "else": {}, "elseif": {},
+	"empty": {}, "enclosed": {}, "escaped": {}, "except": {}, "exists": {}, "exit": {},
+	"explain": {}, "false": {}, "fetch": {}, "first_value": {}, "float": {},
+	"float4": {}, "float8": {}, "for": {}, "force": {}, "foreign": {}, "from": {},
+	"fulltext": {}, "function": {}, "generated": {}, "get": {}, "grant": {}, "group": {},
+	"grouping": {}, "groups": {}, "having": {}, "high_priority": {},
+	"hour_microsecond": {}, "hour_minute": {}, "hour_second": {}, "if": {}, "ignore": {},
+	"in": {}, "index": {}, "infile": {}, "inner": {}, "inout": {}, "insensitive": {},
+	"insert": {}, "int": {}, "int1": {}, "int2": {}, "int3": {}, "int4": {}, "int8": {},
+	"integer": {}, "intersect": {}, "interval": {}, "into": {}, "io_after_gtids": {},
+	"io_before_gtids": {}, "is": {}, "iterate": {}, "join": {}, "json_table": {},
+	"key": {}, "keys": {}, "kill": {}, "lag": {}, "last_value": {}, "lateral": {},
+	"lead": {}, "leading": {}, "leave": {}, "left": {}, "like": {}, "limit": {},
+	"linear": {}, "lines": {}, "load": {}, "localtime": {}, "localtimestamp": {},
+	"lock": {}, "long": {}, "longblob": {}, "longtext": {}, "loop": {},
+	"low_priority": {}, "master_bind": {}, "master_ssl_verify_server_cert": {},
+	"match": {}, "maxvalue": {}, "mediumblob": {}, "mediumint": {}, "mediumtext": {},
+	"middleint": {}, "minute_microsecond": {}, "minute_second": {}, "mod": {},
+	"modifies": {}, "natural": {}, "not": {}, "no_write_to_binlog": {}, "nth_value": {},
+	"ntile": {}, "null": {}, "numeric": {}, "of": {}, "on": {}, "optimize": {},
+	"optimizer_costs": {}, "option": {}, "optionally": {}, "or": {}, "order": {},
+	"out": {}, "outer": {}, "outfile": {}, "over": {}, "partition": {},
+	"percent_rank": {}, "precision": {}, "primary": {}, "procedure": {}, "purge": {},
+	"range": {}, "rank": {}, "read": {}, "reads": {}, "read_write": {}, "real": {},
+	"recursive": {}, "references": {}, "regexp": {}, "release": {}, "rename": {},
+	"repeat": {}, "replace": {}, "require": {}, "resignal": {}, "restrict": {},
+	"return": {}, "revoke": {}, "right": {}, "rlike": {}, "row": {}, "rows": {},
+	"row_number": {}, "schema": {}, "schemas": {}, "second_microsecond": {},
+	"select": {}, "sensitive": {}, "separator": {}, "set": {}, "show": {}, "signal": {},
+	"smallint": {}, "spatial": {}, "specific": {}, "sql": {}, "sqlexception": {},
+	"sqlstate": {}, "sqlwarning": {}, "sql_big_result": {}, "sql_calc_found_rows": {},
+	"sql_small_result": {}, "ssl": {}, "starting": {}, "stored": {}, "straight_join": {},
+	"system": {}, "table": {}, "terminated": {}, "then": {}, "tinyblob": {},
+	"tinyint": {}, "tinytext": {}, "to": {}, "trailing": {}, "trigger": {}, "true": {},
+	"undo": {}, "union": {}, "unique": {}, "unlock": {}, "unsigned": {}, "update": {},
+	"usage": {}, "use": {}, "using": {}, "utc_date": {}, "utc_time": {},
+	"utc_timestamp": {}, "values": {}, "varbinary": {}, "varchar": {},
+	"varcharacter": {}, "varying": {}, "virtual": {}, "when": {}, "where": {},
+	"while": {}, "window": {}, "with": {}, "write": {}, "xor": {}, "year_month": {},
+	"zerofill": {},
 }
 
 type UpdateVal struct {

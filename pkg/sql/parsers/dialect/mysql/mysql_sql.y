@@ -14606,7 +14606,7 @@ simple_expr:
     }
 |   DEFAULT '(' column_name_unresolved ')'
     {
-        $$ = tree.NewDefaultVal($3)
+        $$ = tree.NewDefaultFunc($3)
     }
 |   MATCH '(' index_column_list ')' AGAINST '(' search_pattern fulltext_search_opt ')'
     {

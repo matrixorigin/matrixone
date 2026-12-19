@@ -298,7 +298,7 @@ func (b *OndupUpdateBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool
 }
 
 func (b *OndupUpdateBinder) BindAssignmentExpr(astExpr tree.Expr, target Type) (*plan.Expr, error) {
-	if defVal, ok := unwrapParenExpr(astExpr).(*tree.DefaultVal); ok && defVal.Expr != nil {
+	if _, ok := unwrapParenExpr(astExpr).(*tree.DefaultFunc); ok {
 		if isEnumOrSetPlanType(&target) {
 			previousTarget := b.mysqlSpecialTargetType
 			b.mysqlSpecialTargetType = &target

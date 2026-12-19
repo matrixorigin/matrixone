@@ -5361,8 +5361,18 @@ func bareColumnDisplayRootToStorageRef(astRoot tree.Expr, bound *plan.Expr, colN
 		}
 		name = paren.Expr
 	}
-	col, ok := name.(*tree.UnresolvedName)
-	if !ok || col.NumParts > 1 {
+	var col *tree.UnresolvedName
+	isDefaultFunc := false
+	switch n := name.(type) {
+	case *tree.UnresolvedName:
+		col = n
+	case *tree.DefaultFunc:
+		col = n.Col
+		isDefaultFunc = true
+	default:
+		return bound, false
+	}
+	if col == nil || col.NumParts > 1 {
 		return bound, false
 	}
 	index := -1
@@ -5383,9 +5393,15 @@ func bareColumnDisplayRootToStorageRef(astRoot tree.Expr, bound *plan.Expr, colN
 		fn.Args[1].Typ.Charset != colTypes[index].Charset || fn.Args[1].Typ.EnumCollation != colTypes[index].EnumCollation {
 		return bound, false
 	}
-	colRef := fn.Args[1].GetCol()
-	if colRef == nil || colRef.RelPos != 0 || int(colRef.ColPos) != index {
-		return bound, false
+	if isDefaultFunc {
+		if fn.Args[1].GetLit() == nil {
+			return bound, false
+		}
+	} else {
+		colRef := fn.Args[1].GetCol()
+		if colRef == nil || colRef.RelPos != 0 || int(colRef.ColPos) != index {
+			return bound, false
+		}
 	}
 	return DeepCopyExpr(fn.Args[1]), true
 }
@@ -5408,8 +5424,16 @@ func bareEnumSetSourceSharesDeclaration(astRoot tree.Expr, target plan.Type, col
 		}
 		name = paren.Expr
 	}
-	col, ok := name.(*tree.UnresolvedName)
-	if !ok || col.NumParts > 1 {
+	var col *tree.UnresolvedName
+	switch n := name.(type) {
+	case *tree.UnresolvedName:
+		col = n
+	case *tree.DefaultFunc:
+		col = n.Col
+	default:
+		return false
+	}
+	if col == nil || col.NumParts > 1 {
 		return false
 	}
 	colMatch := col.ColName()
