@@ -2586,7 +2586,9 @@ func (builder *QueryBuilder) forceJoinOnOneCN(nodeID int32, force bool) {
 			force = true
 		}
 
-		if len(node.RuntimeFilterBuildList) > 0 {
+		// Compile drops a deep filter that it cannot deliver locally.
+		deep := node.JoinType == plan.Node_RIGHT && builder.qry.Nodes[node.Children[0]].NodeType != plan.Node_TABLE_SCAN
+		if len(node.RuntimeFilterBuildList) > 0 && !deep {
 			policy := analyzeRuntimeFilterJoinPolicy(node)
 			if policy.requiresLocalDelivery &&
 				(node.JoinType == plan.Node_INDEX || !node.Stats.HashmapStats.Shuffle) {
