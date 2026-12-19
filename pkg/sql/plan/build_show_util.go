@@ -312,6 +312,12 @@ func constructCreateTableSQLWithFormat(
 		fmt.Fprintf(buf, "  %s %s", sqlquote.Ident(colNameOrigin), typeStr)
 		if !legacySchemaHash {
 			name := columnCollations[col.Name]
+			// Older catalogs may carry only the case-insensitive matcher.
+			// Respect the declared spelling whenever it is available.
+			if name == "" && inheritGenerated && !showCreate && supportsColumnCharset(&col.Typ) &&
+				col.Typ.EnumEncoding == uint32(types.CharsetUTF8) {
+				name = "utf8mb4_general_ci"
+			}
 			if clause := declaredTextColumnCollationClause(&col.Typ, name, redundantCollation); clause != "" {
 				buf.WriteString(clause)
 			} else if name == "" && hasExplicitUTF8MB4Bin(&col.Typ) &&

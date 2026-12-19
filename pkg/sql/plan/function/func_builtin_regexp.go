@@ -54,7 +54,7 @@ func newOpBuiltInRegexp() *opBuiltInRegexp {
 	}
 }
 
-func (op *opBuiltInRegexp) likeFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func patternCharset(parameters []*vector.Vector) (bool, bool) {
 	charset := parameters[0].GetType().Charset
 	binary := charset == types.CharsetBinary
 	if charset == types.CharsetUTF8 {
@@ -63,6 +63,11 @@ func (op *opBuiltInRegexp) likeFn(parameters []*vector.Vector, result vector.Fun
 		}
 	}
 	generalCI := charset == types.CharsetUTF8 && !binary
+	return binary, generalCI
+}
+
+func (op *opBuiltInRegexp) likeFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	binary, generalCI := patternCharset(parameters)
 	if len(parameters) == 3 {
 		return op.likeFnWithEscape(parameters, result, proc, length, selectList, false, generalCI, binary)
 	}
@@ -540,8 +545,9 @@ func optimizeAnchoredLikeSegments(ctx context.Context, p1 vector.FunctionParamet
 }
 
 func (op *opBuiltInRegexp) builtInRegMatch(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	_, ci := patternCharset(parameters)
 	return opBinaryStrStrToFixedWithErrorCheck[bool](parameters, result, proc, length, func(v1, v2 string) (bool, error) {
-		reg, err := op.regMap.getRegularMatcherForMatch(v2)
+		reg, err := op.regMap.getRegularMatcherForMatch(v2, ci)
 		if err != nil {
 			return false, err
 		}
@@ -550,8 +556,9 @@ func (op *opBuiltInRegexp) builtInRegMatch(parameters []*vector.Vector, result v
 }
 
 func (op *opBuiltInRegexp) builtInNotRegMatch(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	_, ci := patternCharset(parameters)
 	return opBinaryStrStrToFixedWithErrorCheck[bool](parameters, result, proc, length, func(v1, v2 string) (bool, error) {
-		reg, err := op.regMap.getRegularMatcherForMatch(v2)
+		reg, err := op.regMap.getRegularMatcherForMatch(v2, ci)
 		if err != nil {
 			return false, err
 		}
@@ -872,9 +879,12 @@ func (rs *regexpSet) getRegularMatcher(pat string) (*regexp.Regexp, error) {
 	return reg, nil
 }
 
-func (rs *regexpSet) getRegularMatcherForMatch(pat string) (*regexp.Regexp, error) {
+func (rs *regexpSet) getRegularMatcherForMatch(pat string, ci bool) (*regexp.Regexp, error) {
 	if pat == "" {
 		return nil, moerr.NewRegexpIllegalArgumentNoCtx()
+	}
+	if ci {
+		pat = "(?i)" + pat
 	}
 	return rs.getRegularMatcher(pat)
 }
@@ -997,10 +1007,23 @@ func (rs *regexpSet) prepareLikeRegexp(pat []byte, escape rune, escapeEnabled, c
 
 // if str[pos:] matched pat.
 // return Nth (N = occurrence here) of match result
+func regexpStartOffset(str string, pos int64) int {
+	// Convert the character position to a byte offset in the original input.
+	start := 0
+	for character := int64(1); character < pos && start < len(str); character++ {
+		_, width := utf8.DecodeRuneInString(str[start:])
+		start += width
+	}
+	return start
+}
+
 func (rs *regexpSet) regularSubstr(pat string, str string, pos, occurrence int64) (match bool, substr string, err error) {
 	// check position
-	if pos < 1 || pos > int64(len(str)) {
-		return false, "", moerr.NewInvalidInputNoCtxf("regexp_substr: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, len(str))
+	start := regexpStartOffset(str, pos)
+	// A position immediately after the last character is searchable;
+	// offsets beyond it map to the same byte offset but remain invalid.
+	if pos < 1 || (start == len(str) && pos > int64(utf8.RuneCountInString(str))+1) {
+		return false, "", moerr.NewInvalidInputNoCtxf("regexp_substr: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, utf8.RuneCountInString(str))
 	}
 	// check occurrence
 	if occurrence < 1 {
@@ -1012,20 +1035,16 @@ func (rs *regexpSet) regularSubstr(pat string, str string, pos, occurrence int64
 	}
 
 	// match and return
-	matches := reg.FindAllString(str[pos-1:], -1)
+	matches := reg.FindAllStringSubmatchIndexFrom(str, start, -1)
 	if l := int64(len(matches)); l < occurrence {
 		return false, "", nil
 	}
-	return true, matches[occurrence-1], nil
+	m := matches[occurrence-1]
+	return true, str[m[0]:m[1]], nil
 }
 
 func (rs *regexpSet) regularReplace(pat string, str string, repl string, pos, occurrence int64) (r string, err error) {
-	// Convert the character position to a byte offset in the original input.
-	start := 0
-	for character := int64(1); character < pos && start < len(str); character++ {
-		_, width := utf8.DecodeRuneInString(str[start:])
-		start += width
-	}
+	start := regexpStartOffset(str, pos)
 	if pos < 1 || start == len(str) {
 		return "", moerr.NewInvalidInputNoCtxf("regexp_replace: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, utf8.RuneCountInString(str))
 	}
@@ -1136,15 +1155,16 @@ func regexpReplacementTemplate(replacement string, reg *regexp.Regexp) (string, 
 // return 0 if match failed.
 func (rs *regexpSet) regularInstr(pat string, str string, pos, occurrence int64, retOption int8) (index int64, err error) {
 	// check position
-	if pos < 1 || pos > int64(len(str)) {
-		return 0, moerr.NewInvalidInputNoCtxf("regexp_instr: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, len(str))
+	start := regexpStartOffset(str, pos)
+	if pos < 1 || start == len(str) {
+		return 0, moerr.NewInvalidInputNoCtxf("regexp_instr: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, utf8.RuneCountInString(str))
 	}
 	// check occurrence
 	if occurrence < 1 {
 		return 0, moerr.NewInvalidInputNoCtxf("regexp_instr have Index out of bounds in regular expression search, return occurrence %d", occurrence)
 	}
 	// check retOption
-	if retOption > 1 {
+	if retOption < 0 || retOption > 1 {
 		return 0, moerr.NewInvalidInputNoCtxf("regexp_instr have Index out of bounds in regular expression search, return option %d", retOption)
 	}
 
@@ -1154,11 +1174,13 @@ func (rs *regexpSet) regularInstr(pat string, str string, pos, occurrence int64,
 		return 0, moerr.NewInvalidArgNoCtx("regexp_instr have invalid regexp pattern arg", pat)
 	}
 
-	matches := reg.FindAllStringIndex(str[pos-1:], -1)
+	// The start position defines the input to the matcher, including its
+	// beginning-of-string assertions. Report positions in the original string.
+	matches := reg.FindAllStringSubmatchIndex(str[start:], -1)
 	if int64(len(matches)) < occurrence {
 		return 0, nil
 	}
-	return int64(matches[occurrence-1][retOption]) + pos, nil
+	return int64(utf8.RuneCountInString(str[:start+matches[occurrence-1][retOption]])) + 1, nil
 }
 
 func (rs *regexpSet) regularLike(pat string, str string, matchType string) (bool, error) {

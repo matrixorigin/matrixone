@@ -70,10 +70,14 @@ func TestCandidateSchemaDefaultsAndResidual(t *testing.T) {
 }
 
 func TestCandidateEnumAndSetType(t *testing.T) {
-	for _, oid := range []types.T{types.T_enum, types.T_uint64} {
+	for _, oid := range []types.T{types.T_enum, types.T_uint64, types.T_varchar} {
 		typ := oid.ToType()
-		typ.SetEnumEncoding(types.EnumEncodingFramed)
-		typ.SetEnumCollation(types.EnumCollationUTF8Bin)
+		if oid.IsMySQLString() {
+			typ.Charset = uint8(types.EnumCollationUTF8Bin)
+		} else {
+			typ.SetEnumEncoding(types.EnumEncodingFramed)
+			typ.SetEnumCollation(types.EnumCollationUTF8Bin)
+		}
 		item := &TableItem{Defs: []engine.TableDef{
 			&engine.AttributeDef{Attr: engine.Attribute{Name: "color", Type: typ, Alg: compress.Lz4}},
 		}}

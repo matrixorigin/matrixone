@@ -48,6 +48,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/output"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_function"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/timewin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/window"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
@@ -201,7 +202,7 @@ func refreshZeroTemporalWritePolicy(root vm.Operator, reject bool) error {
 	})
 }
 
-func refreshGroupConcatMaxLen(scopes []*Scope, proc *process.Process) error {
+func refreshGroupConcatMaxLen(scopes []*Scope, proc *process.Process, prepared bool, groupConcatMaxLen uint64) error {
 	var maxLen uint64
 	resolved := false
 	visited := make(map[*Scope]struct{})
@@ -225,6 +226,8 @@ func refreshGroupConcatMaxLen(scopes []*Scope, proc *process.Process) error {
 				aggs = arg.Aggs
 			case *window.Window:
 				aggs = arg.Aggs
+			case *timewin.TimeWin:
+				aggs = arg.Aggs
 			}
 
 			for i := range aggs {
@@ -241,11 +244,15 @@ func refreshGroupConcatMaxLen(scopes []*Scope, proc *process.Process) error {
 						return moerr.NewInternalErrorNoCtxf(
 							"group_concat_max_len has invalid value %v", value)
 					}
-					maxLen = uint64(sessionMaxLen)
+					maxLen = max(uint64(sessionMaxLen), groupConcatMaxLen)
 					resolved = true
 				}
-				aggs[i].SetExtraConfig(aggexec.RefreshGroupConcatConfigMaxLen(
-					aggs[i].GetExtraConfig(), maxLen))
+				config := aggs[i].GetExtraConfig()
+				// A prepared statement may grow its buffer but never shrinks it on reuse.
+				if prepared && aggexec.PreparedGroupConcatLimit(config) >= maxLen {
+					continue
+				}
+				aggs[i].SetExtraConfig(aggexec.RefreshGroupConcatConfigMaxLen(config, maxLen))
 			}
 			return nil
 		}); err != nil {

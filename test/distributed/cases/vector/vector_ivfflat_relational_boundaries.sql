@@ -245,7 +245,7 @@ explain insert into saved_filtered_scores
 select 'offset', id, inner_product(v,'[1,0]') as d from extreme_scores
 order by d limit 1 offset 1 by rank with option 'mode=post';
 -- Both keys qualify for PRE. Only the finite score is exposed after OFFSET.
--- @regex("Table Function on ivf_search[^\r\n]*\r?\n[^\r\n]*Analyze:[^\r\n]*\boutputRows=2\b",true)
+-- @regex("Table Function on ivf_search(?:(?!\x5cn)[^\r\n])*(?:\r?\n|\x5cn)[ \t]*Analyze:(?:(?!\x5cn)[^\r\n])*?\boutputRows=2\b",true)
 -- @regex("Limit: 1, Offset: 1",true)
 explain analyze select id, inner_product(v,'[1,0]') as d from extreme_scores
 where allowed >= 0 order by d limit 1 offset 1 by rank with option 'mode=pre';

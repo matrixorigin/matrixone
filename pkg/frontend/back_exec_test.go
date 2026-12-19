@@ -410,6 +410,7 @@ func TestCreateCompileFromBackSessionUsesInheritedIvfScheduling(t *testing.T) {
 				physicalPlan,
 				nil,
 				false,
+				0,
 				nil,
 				nil,
 			)

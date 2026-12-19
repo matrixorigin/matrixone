@@ -1491,6 +1491,10 @@ func enumAssignmentWarnings(proc *process.Process) (*process.WarningDiagnosticBa
 // RecordEnumTruncation is shared by assignment expressions and LOAD DATA.
 // Message formatting and copying happen only for a retained warning or error.
 func RecordEnumTruncation(proc *process.Process, warnings *process.WarningDiagnosticBatch, allowAdjustment bool, value any) error {
+	return recordMemberTruncation(proc, warnings, allowAdjustment, "ENUM", value)
+}
+
+func recordMemberTruncation(proc *process.Process, warnings *process.WarningDiagnosticBatch, allowAdjustment bool, kind string, value any) error {
 	if allowAdjustment && warnings == nil {
 		return nil
 	}
@@ -1499,7 +1503,7 @@ func RecordEnumTruncation(proc *process.Process, warnings *process.WarningDiagno
 		if !ok {
 			text = fmt.Sprint(value)
 		}
-		return fmt.Sprintf("Data truncated for ENUM value %q", process.BoundWarningMessage(text))
+		return fmt.Sprintf("Data truncated for %s value %q", kind, process.BoundWarningMessage(text))
 	}
 	if allowAdjustment {
 		if warnings != nil {
@@ -1630,16 +1634,25 @@ func CastSetValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWra
 		}
 		index, err := domain.Parse(input)
 		if err != nil {
-			if !ignore {
-				return err
+			// Retain the original semantics of persisted two-argument expressions.
+			if len(ivecs) == 2 {
+				if !ignore {
+					return err
+				}
+			} else {
+				warnings, adjust := enumAssignmentWarnings(proc)
+				if err := recordMemberTruncation(proc, warnings, adjust, "SET", input); err != nil {
+					return err
+				}
 			}
-			// INSERT IGNORE retains the valid SET members and drops invalid
-			// members, matching MySQL's partial-value adjustment.
 			index = 0
 			for _, member := range strings.Split(input, ",") {
-				memberBits, memberErr := domain.Parse(member)
-				if memberErr == nil {
-					index |= memberBits
+				if len(ivecs) == 2 {
+					if bits, e := domain.Parse(member); e == nil {
+						index |= bits
+					}
+				} else if bits, ok := domain.ParseMembers(member); ok {
+					index |= bits
 				}
 			}
 		}

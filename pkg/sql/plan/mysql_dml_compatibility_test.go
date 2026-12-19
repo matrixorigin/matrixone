@@ -281,3 +281,13 @@ func TestUpdateTargetCompatibilityAllowsNestedJoinCorrelation(t *testing.T) {
 		)`,
 	)
 }
+
+func TestMissingColumnM4A(t *testing.T) {
+	for _, sql := range []string{"SELECT missing_col FROM nation", "SELECT nation.missing_col FROM nation", "SELECT * FROM nation JOIN region USING(missing_col)"} {
+		_, err := buildMySQLDMLCompatibilityPlan(t, sql)
+		var diagnostic *moerr.Error
+		require.ErrorAs(t, err, &diagnostic, sql)
+		require.EqualValues(t, 1054, diagnostic.MySQLCode(), sql)
+		require.Equal(t, "42S22", diagnostic.SqlState(), sql)
+	}
+}

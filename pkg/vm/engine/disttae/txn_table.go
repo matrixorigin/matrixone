@@ -1558,7 +1558,7 @@ func (tbl *txnTable) GetTableDef(ctx context.Context) *plan.TableDef {
 						Table:         tbl.tableName,
 						NotNullable:   attr.Attr.Default != nil && !attr.Attr.Default.NullAbility,
 						Enumvalues:    attr.Attr.EnumVlaues,
-						EnumEncoding:  attr.Attr.Type.GetEnumEncoding(),
+						EnumEncoding:  vector.TypeToProtoType(attr.Attr.Type).EnumEncoding,
 						EnumCollation: attr.Attr.Type.GetEnumCollation(),
 					},
 					Primary:      attr.Attr.Primary,

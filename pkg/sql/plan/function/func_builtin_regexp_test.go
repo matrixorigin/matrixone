@@ -38,6 +38,10 @@ func Test_BuiltIn_RegularInstr(t *testing.T) {
 	}{
 		{pat: "at", str: "Cat", pos: 1, ocr: 1, retOption: 0, expected: 2},
 		{pat: "^at", str: "at", pos: 1, ocr: 1, retOption: 0, expected: 1},
+		{pat: "^b", str: "abc", pos: 2, ocr: 1, retOption: 0, expected: 2},
+		{pat: "^b", str: "界b界", pos: 2, ocr: 1, retOption: 1, expected: 3},
+		{pat: "^猫", str: "界猫界", pos: 2, ocr: 1, retOption: 0, expected: 2},
+		{pat: "^猫", str: "界猫界", pos: 2, ocr: 2, retOption: 0, expected: 0},
 		{pat: "Cat", str: "Cat Cat", pos: 2, ocr: 1, retOption: 0, expected: 5},
 		{pat: "Cat", str: "Cat Cat", pos: 3, ocr: 1, retOption: 0, expected: 5},
 		{pat: "C.t", str: "Cat City is SO Cute!", pos: 1, ocr: 1, retOption: 0, expected: 1},
@@ -566,4 +570,46 @@ func TestRegexpReplaceStartsAtRequestedCharacter(t *testing.T) {
 	}
 	_, err := op.regMap.regularReplace(".", "猫", "X", 2, 0)
 	require.Error(t, err, "a character position cannot start inside a UTF-8 sequence")
+}
+
+func TestRegexpCharacterPositionsM4A(t *testing.T) {
+	rs := newOpBuiltInRegexp().regMap
+	const input = "猫😀a猫"
+	for _, tc := range []struct {
+		opt  int8
+		want int64
+	}{{0, 4}, {1, 5}} {
+		got, err := rs.regularInstr("猫", input, 2, 1, tc.opt)
+		if err != nil || got != tc.want {
+			t.Fatalf("instr %d: got %d, %v", tc.opt, got, err)
+		}
+	}
+	ok, got, err := rs.regularSubstr(".", input, 2, 1)
+	if err != nil || !ok || got != "😀" {
+		t.Fatalf("substr: got %q, %v", got, err)
+	}
+	for _, tc := range []struct {
+		input string
+		end   int64
+	}{{"猫", 2}, {input, 5}} {
+		match, value, err := rs.regularSubstr(".", tc.input, tc.end, 1)
+		require.NoError(t, err)
+		require.False(t, match)
+		require.Empty(t, value)
+		_, _, err = rs.regularSubstr(".", tc.input, tc.end+1, 1)
+		require.Error(t, err, "positions beyond the end boundary must be rejected")
+	}
+}
+
+func TestMixedCaseMatchM4A(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for _, charset := range []uint8{types.CharsetUTF8, types.CharsetUTF8MB4Bin} {
+		typ := types.T_varchar.ToType()
+		typ.Charset = charset
+		for _, fn := range []fEvalFn{newOpBuiltInRegexp().builtInRegMatch, newOpBuiltInRegexp().likeFn} {
+			tc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(typ, []string{"AbC"}, nil), NewFunctionTestInput(typ, []string{"abc"}, nil)}, NewFunctionTestResult(types.T_bool.ToType(), false, []bool{charset == types.CharsetUTF8}, nil), fn)
+			ok, info := tc.Run()
+			require.True(t, ok, info)
+		}
+	}
 }
