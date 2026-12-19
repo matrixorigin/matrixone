@@ -3409,8 +3409,8 @@ func TestConcurrentFirstLocksAfterOwnerRemoval(t *testing.T) {
 // even a lost reply needs an unlock route to the original owner.
 func TestFirstLockDispatchFence(t *testing.T) {
 	for _, owner := range []string{"owner", "replacement", "missing"} {
-		for _, sent := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/sent=%t", owner, sent), func(t *testing.T) {
+		for _, timing := range []string{"before-send", "during-send", "after-send"} {
+			t.Run(owner+"/"+timing, func(t *testing.T) {
 				id := []byte("dispatch")
 				txn := newActiveTxn(id, string(id), newFixedSlicePool(8), "")
 				defer reuse.Free(txn, nil)
@@ -3422,8 +3422,11 @@ func TestFirstLockDispatchFence(t *testing.T) {
 				require.True(t, txn.lockTableBindTouched(old))
 				txn.setBindPhaseLocked(old, bindUnsent)
 				txn.Unlock()
-				if sent {
-					require.True(t, txn.beginBindSend(old))
+				if timing != "before-send" {
+					require.True(t, txn.canSendBind(old))
+					if timing == "after-send" {
+						txn.markBindSubmitted(old, getLogger(""))
+					}
 				}
 				var fenced bool
 				if owner == "missing" {
@@ -3433,16 +3436,21 @@ func TestFirstLockDispatchFence(t *testing.T) {
 				} else {
 					fenced = txn.fenceByBindChanged(next, getLogger(""))
 				}
-				if !sent {
+				if timing == "before-send" {
 					require.False(t, fenced)
-					require.False(t, txn.beginBindSend(old))
+					require.False(t, txn.canSendBind(old))
 					txn.Lock()
 					defer txn.Unlock()
 					require.False(t, txn.fenceByExactBindLocked(old, makeRemoteBindKey(next), getLogger("")))
 					return
 				}
+				if timing == "during-send" {
+					require.False(t, fenced)
+					txn.markBindSubmitted(old, getLogger(""))
+				}
 				txn.Lock()
 				defer txn.Unlock()
+				require.Equal(t, owner == "missing", txn.bindChanged)
 				require.NoError(t, txn.finishBindReplyLocked(old, newTestRows(1), newTestRowSharedOptions(), getLogger("")))
 				require.True(t, txn.bindChanged)
 				require.True(t, txn.isRemoteUnlockRequiredLocked(old.Group, old.Table))
@@ -3468,6 +3476,41 @@ func (c *delayedBindLookup) Send(ctx context.Context, addr string, msg morpc.Mes
 		}
 	}
 	return c.RPCClient.Send(ctx, addr, msg)
+}
+
+// A missing owner must interrupt an accepted RPC even if the remote waiter
+// is still blocked. Only discovery is faulted. The Lock RPC uses real MORPC.
+func TestMissingOwnerInterruptsSubmittedLock(t *testing.T) {
+	runLockServiceTests(t, []string{"source", "owner"}, func(_ *lockTableAllocator, services []*service) {
+		s, owner := services[0], services[1]
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		keeper := s.remote.keeper.(*lockTableKeeper)
+		require.NoError(t, keeper.Close())
+		rows := newTestRows(1)
+		id, holder := []byte("request"), []byte("holder")
+		opts := newTestRowExclusiveOptions()
+		_, err := owner.Lock(ctx, 1, rows, holder, opts)
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, owner.Unlock(ctx, holder, timestamp.Timestamp{})) }()
+		defer func() { assert.NoError(t, s.Unlock(ctx, id, timestamp.Timestamp{})) }()
+		done := make(chan error, 1)
+		go func() { _, err := s.Lock(ctx, 1, rows, id, opts); done <- err }()
+		waitWaiters(t, owner, 1, rows[0], 1)
+		c := s.remote.client.(*client)
+		keeper.client = &client{service: c.service, logger: c.logger, client: c.client, cluster: &refreshOnDemandCluster{MOCluster: c.cluster}}
+		keeper.doKeepRemoteLock(ctx, nil, nil)
+		require.Empty(t, s.collectRemoteLockBinds(nil))
+		select {
+		case err := <-done:
+			require.NoError(t, ctx.Err())
+			require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err), "%v", err)
+		case <-ctx.Done():
+			t.Fatal("accepted lock outlived owner invalidation")
+		}
+		_, err = s.Lock(ctx, 2, rows, id, opts)
+		require.True(t, moerr.IsFencedTxnLockRejected(err), "%v", err)
+	})
 }
 
 // Pause the first GetBind after discovery failed. A keeper tick or a queued
@@ -3863,7 +3906,7 @@ func testRejectedBindIntent(t *testing.T, writerFair bool) {
 			successor.Version++
 			s.tableGroups = &lockTableHolders{holders: make(map[uint32]*lockTableHolder)}
 			s.tableGroups.set(bind.Group, bind.Table, &remoteLockTable{bind: successor})
-			txn.setBindPhaseLocked(bind, bindPending)
+			txn.setBindPhaseLocked(bind, bindSubmitted)
 			require.False(t, txn.fenceByBindChangedLocked(successor, s.logger))
 
 			settle := func() {

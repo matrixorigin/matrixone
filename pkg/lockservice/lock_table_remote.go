@@ -164,7 +164,7 @@ func (l *remoteLockTable) lock(
 	first := opts.firstRemoteBind != nil && req.Method != pb.Method_TryLock
 	var discovery *activeTxn
 	if first {
-		phase := bindPending
+		phase := bindSubmitted
 		if _, ok := l.client.(*client); ok {
 			phase = bindUnsent
 			discovery = txn
@@ -327,6 +327,9 @@ func (l *remoteLockTable) lock(
 
 	if err == nil {
 		if resp.NewBind != nil {
+			if first {
+				txn.setBindPhaseLocked(l.bind, bindUnsent)
+			}
 			txn.Unlock()
 			successor, err := l.handleReturnedBind(ctx, resp, false)
 			if first {
@@ -557,7 +560,7 @@ func (l *remoteLockTable) lock(
 	// Keep the intent and heartbeat reference through the unlocked lookup.
 	// Otherwise a concurrent grant on another table can escape the fence.
 	if unsent {
-		txn.setBindPhaseLocked(l.bind, bindPending)
+		txn.setBindPhaseLocked(l.bind, bindUnsent)
 	}
 	txn.Unlock()
 	err = l.handleErrorWithContext(ctx, err, true)

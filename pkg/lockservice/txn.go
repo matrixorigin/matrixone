@@ -60,9 +60,9 @@ type bindIntent struct {
 type bindRPCPhase uint8
 
 const (
-	bindIdle bindRPCPhase = iota
-	bindUnsent
-	bindPending // dispatch closed; awaiting transport or allocator evidence
+	bindIdle      bindRPCPhase = iota
+	bindUnsent                 // no accepted RPC, including discovery and rejected requests
+	bindSubmitted              // MORPC accepted the request and the reply is outstanding
 )
 
 func (h *tableLockHolder) intentBind(table uint64) (pb.LockTable, bool) {
@@ -1432,22 +1432,26 @@ func (txn *activeTxn) setBindPhaseLocked(bind pb.LockTable, phase bindRPCPhase) 
 	h.tableBindIntents[bind.Table] = intent
 }
 
-// Serialize dispatch with route publication. Once this returns true the
-// transport may have sent the request. Never hold txn across transport I/O.
-func (txn *activeTxn) beginBindSend(bind pb.LockTable) bool {
+// A route change during discovery revokes permission to send. Backend
+// creation can still fail before MORPC accepts the request.
+func (txn *activeTxn) canSendBind(bind pb.LockTable) bool {
 	txn.Lock()
 	defer txn.Unlock()
-	if txn.bindChanged || txn.closing.Load() {
-		return false
+	_, revoked := txn.bindReplacements[makeRemoteBindKey(bind)]
+	return !txn.bindChanged && !txn.closing.Load() && !revoked &&
+		txn.lockHolders[bind.Group].tableBindIntents[bind.Table].phase == bindUnsent
+}
+
+// A keeper miss can race with Send itself. Once MORPC accepts the request,
+// interrupt the wait in either order. A known successor can still be
+// reconciled with an explicit rejection from the old owner.
+func (txn *activeTxn) markBindSubmitted(bind pb.LockTable, logger *log.MOLogger) {
+	txn.Lock()
+	defer txn.Unlock()
+	txn.setBindPhaseLocked(bind, bindSubmitted)
+	if next, revoked := txn.bindReplacements[makeRemoteBindKey(bind)]; revoked && next == (remoteBindKey{}) {
+		txn.markBindChangedLocked(logger)
 	}
-	h := txn.lockHolders[bind.Group]
-	intent := h.tableBindIntents[bind.Table]
-	if intent.phase != bindUnsent {
-		return false
-	}
-	intent.phase = bindPending
-	h.tableBindIntents[bind.Table] = intent
-	return true
 }
 
 // A submitted request may have acquired locks before a concurrent fence
@@ -1592,6 +1596,9 @@ func (txn *activeTxn) deferBindChangeLocked(intent bindIntent, next remoteBindKe
 	saved := txn.bindReplacements[key]
 	if next == (remoteBindKey{}) {
 		next = saved
+		if next == (remoteBindKey{}) && intent.phase == bindSubmitted {
+			return false
+		}
 	} else if !canReplaceRemoteBind(intent.LockTable, saved, next) {
 		return false
 	}
@@ -1602,7 +1609,6 @@ func (txn *activeTxn) deferBindChangeLocked(intent bindIntent, next remoteBindKe
 		txn.bindReplacements = make(map[remoteBindKey]remoteBindKey)
 	}
 	txn.bindReplacements[key] = next
-	txn.setBindPhaseLocked(intent.LockTable, bindPending)
 	return true
 }
 

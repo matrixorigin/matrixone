@@ -286,6 +286,9 @@ func (c *client) send(ctx context.Context, request *pb.Request, first *activeTxn
 		return nil, false, err
 	}
 	defer f.Close()
+	if first != nil {
+		first.markBindSubmitted(request.LockTable, c.logger)
+	}
 
 	v, err := f.Get()
 	if err != nil {
@@ -519,7 +522,7 @@ func (c *client) asyncSend(
 		address = c.activeTxnBackend(sid, address)
 		transport = c.activeTxnTransport()
 	}
-	if first != nil && !first.beginBindSend(request.LockTable) {
+	if first != nil && !first.canSendBind(request.LockTable) {
 		return nil, ErrLockTableBindChanged
 	}
 	f, err := transport.Send(ctx, address, request)
