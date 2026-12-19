@@ -4809,6 +4809,11 @@ func executeStmtWithResponse(ses *Session,
 		}
 	}()
 
+	if isStandaloneSleep(execCtx.stmt) {
+		if rt := ses.getRoutine(); rt != nil {
+			defer rt.armSleep(execCtx.proc.GetSessionInfo())()
+		}
+	}
 	ses.SetQueryInProgress(true)
 	ses.SetQueryStart(time.Now())
 	ses.SetQueryInExecute(true)
