@@ -336,7 +336,7 @@ func (actions *deleteForeignKeyActions) expandSetNull(
 			if childCol == nil || parentCol == nil {
 				return moerr.NewInternalErrorf(builder.GetContext(), "missing column for foreign key %s", fk.Name)
 			}
-			predicates[i], err = BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{childCol, parentCol})
+			predicates[i], err = bindForeignKeyEndpointEquality(builder.GetContext(), childCol, parentCol)
 			if err != nil {
 				return err
 			}
@@ -1017,6 +1017,7 @@ func buildGeneratedFkSharedLockTarget(
 	}
 	referencedNames := make([]string, len(fk.ForeignCols))
 	childExprs := make([]*plan.Expr, len(fk.Cols))
+	mixedEndpointLock := false
 	for i, childColID := range fk.Cols {
 		cCol, pCol := colByID[childColID], parentColByID[fk.ForeignCols[i]]
 		if cCol == nil || pCol == nil {
@@ -1029,7 +1030,9 @@ func buildGeneratedFkSharedLockTarget(
 		referencedNames[i] = pCol.Name
 		cExpr := GetColExpr(cCol.Typ, leftRelPos, posByID[childColID])
 		cExpr.GetCol().Name = cCol.Name
-		castExpr, err := makePlan2AssignmentCastExprForColumn(builder.GetContext(), cExpr, pCol.Typ, pCol.Name)
+		var useTableLock bool
+		castExpr, useTableLock, err := makeForeignKeyLockExpr(builder.GetContext(), cExpr, pCol.Typ, pCol.Name)
+		mixedEndpointLock = mixedEndpointLock || useTableLock
 		if err != nil {
 			return nil, nil, nil, plan.Type{}, false, false, err
 		}
@@ -1047,7 +1050,11 @@ func buildGeneratedFkSharedLockTarget(
 		}
 	}
 	var err error
-	if fkPartsEqual(pkeyNames, referencedNames) {
+	if mixedEndpointLock {
+		lockTableDef, lockObjRef = parentTableDef, parentObjRef
+		lockExpr = childExprs[0]
+		lockTable = true
+	} else if fkPartsEqual(pkeyNames, referencedNames) {
 		lockTableDef, lockObjRef = parentTableDef, parentObjRef
 		if len(childExprs) == 1 {
 			lockExpr = childExprs[0]
@@ -1462,7 +1469,7 @@ func appendRecomputedGeneratedParentFkCheck(
 					joinConds[i] = MakeFalseExpr()
 					continue
 				}
-				if joinConds[i], err = BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{lExpr, rExpr}); err != nil {
+				if joinConds[i], err = bindForeignKeyEndpointEquality(builder.GetContext(), lExpr, rExpr); err != nil {
 					return err
 				}
 			}
@@ -1651,7 +1658,7 @@ func appendGeneratedFkRuntimeGuard(
 		if oneLeftCond == nil {
 			oneLeftCond = DeepCopyExpr(lCol)
 		}
-		if joinConds[i], err = BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{lCol, rCol}); err != nil {
+		if joinConds[i], err = bindForeignKeyEndpointEquality(builder.GetContext(), lCol, rCol); err != nil {
 			return err
 		}
 	}

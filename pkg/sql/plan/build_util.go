@@ -3595,6 +3595,72 @@ func colIdsToNames(ctx context.Context, colIds []uint64, colDefs []*plan.ColDef)
 	return names, nil
 }
 
+// foreignKeyMixedEndpointFamily identifies the mixed endpoint types MySQL
+// admits for a foreign key and their comparison family. Text uses PAD SPACE
+// semantics; binary keeps every byte, including BINARY's NULs.
+func foreignKeyMixedEndpointFamily(child, parent types.T) (types.T, bool) {
+	switch {
+	case child == types.T_varchar && parent == types.T_char,
+		child == types.T_char && parent == types.T_varchar:
+		return types.T_char, true
+	case child == types.T_varbinary && parent == types.T_binary,
+		child == types.T_binary && parent == types.T_varbinary:
+		return types.T_varbinary, true
+	default:
+		return 0, false
+	}
+}
+
+// bindForeignKeyEndpointEquality preserves the comparison semantics of mixed
+// FK endpoints without changing general SQL coercion. The common width avoids
+// truncating either declared value before the comparison.
+func bindForeignKeyEndpointEquality(ctx context.Context, child, parent *Expr) (*Expr, error) {
+	childTyp := makeTypeByPlan2Expr(child).DeclaredType()
+	parentTyp := makeTypeByPlan2Expr(parent).DeclaredType()
+	if family, mixed := foreignKeyMixedEndpointFamily(childTyp.Oid, parentTyp.Oid); mixed {
+		target := types.MergeStringCollationMetadata(childTyp, []types.Type{childTyp, parentTyp})
+		target.Oid = family
+		if family == types.T_char {
+			target.Oid = types.T_varchar
+		}
+		target.Width = max(childTyp.Width, parentTyp.Width)
+		targetPlan := makePlan2Type(&target)
+		var err error
+		child, err = appendComparisonCastBeforeExpr(ctx, child, targetPlan)
+		if err != nil {
+			return nil, err
+		}
+		parent, err = appendComparisonCastBeforeExpr(ctx, parent, targetPlan)
+		if err != nil {
+			return nil, err
+		}
+		if family == types.T_char {
+			child, err = BindFuncExprImplByPlanExpr(ctx, "rtrim", []*Expr{child})
+			if err != nil {
+				return nil, err
+			}
+			parent, err = BindFuncExprImplByPlanExpr(ctx, "rtrim", []*Expr{parent})
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{child, parent})
+}
+
+// makeForeignKeyLockExpr keeps exact-type lock casting unchanged. Mixed
+// endpoints use a parent table lock so no child value is narrowed before FK
+// validation; lockop's full-table range does not inspect the key values.
+func makeForeignKeyLockExpr(ctx context.Context, child *Expr, parent plan.Type, parentName string) (*Expr, bool, error) {
+	childTyp := makeTypeByPlan2Expr(child).DeclaredType()
+	parentTyp := makeTypeByPlan2Type(parent).DeclaredType()
+	if _, mixed := foreignKeyMixedEndpointFamily(childTyp.Oid, parentTyp.Oid); mixed {
+		return child, true, nil
+	}
+	expr, err := makePlan2AssignmentCastExprForColumn(ctx, child, parent, parentName)
+	return expr, false, err
+}
+
 // InnoDB matches TIME foreign keys using the packed index value, which has
 // zero, one, two or three fractional bytes for precisions 0, 1–2, 3–4 and 5–6.
 // Different lengths cannot match. Within a length, the encoding represents

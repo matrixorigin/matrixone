@@ -6360,7 +6360,7 @@ func TestDistinctAggregatePromotedCharCanonicalizesWhenGroupingSetsSkipRewrite(t
 
 	var countDistinct *plan.Expr
 	for _, node := range logicPlan.GetQuery().Nodes {
-		if node.NodeType != plan.Node_AGG || len(node.GroupingFlag) == 0 {
+		if node.NodeType != plan.Node_AGG || !hasInactiveGroupingColumn(node.GroupingFlag) {
 			continue
 		}
 		for _, agg := range node.AggList {

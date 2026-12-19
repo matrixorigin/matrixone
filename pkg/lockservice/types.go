@@ -281,10 +281,12 @@ type LockTableAllocator interface {
 	// commitMeta carries the absolute Commit deadline and source-CN sequence
 	// when the caller has them. A zero value is accepted for legacy/internal
 	// callers unless an unknown-commit fence is active.
-	// Every successful call must be paired with exactly one FinishCommit call.
+	// Every successful call must be paired with exactly one FinishCommit call
+	// using the same binds slice. Keep txnID and binds immutable until then.
 	Valid(serviceID string, txnID []byte, binds []pb.LockTable, commitMeta ...CommitRequestMeta) ([]uint64, error)
-	// FinishCommit marks the end of a commit attempt registered by Valid.
-	FinishCommit(serviceID string, txnID []byte)
+	// FinishCommit ends a successful Valid registration and releases its bind
+	// references so allocator rebinds can proceed.
+	FinishCommit(serviceID string, txnID []byte, binds []pb.LockTable)
 	// AddCannotCommit add cannot commit txn.
 	AddCannotCommit(values []pb.OrphanTxn) [][]byte
 	// AddInvalidService add invalid service

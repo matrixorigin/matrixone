@@ -145,6 +145,11 @@ func defaultBackupParallelCount(cpuNum int) int {
 	return 512
 }
 
+func backupObjectSize(location objectio.Location) int64 {
+	extent := location.Extent()
+	return int64(extent.Offset()) + int64(extent.Length()) + objectio.FooterSize
+}
+
 // parallelCopyData copy data from srcFs to dstFs in parallel
 func (c backupFileCopier) parallelCopyData(ctx context.Context, srcFs, dstFs fileservice.FileService,
 	files map[string]*objectio.BackupObject,
@@ -196,7 +201,7 @@ func (c backupFileCopier) parallelCopyData(ctx context.Context, srcFs, dstFs fil
 				}()
 
 				name := backupObject.Location.Name().String()
-				size := backupObject.Location.Extent().End() + objectio.FooterSize
+				size := backupObjectSize(backupObject.Location)
 				if !backupObject.NeedCopy {
 					fileMutex.Lock()
 					copyCount++
@@ -412,20 +417,12 @@ func execBackup(
 	}
 	loadDuration += time.Since(startTime)
 
-	dstObj, err := fileservice.SortedList(dstFs.List(ctx, ""))
-	dstHave := make(map[string]bool)
+	// Selection owns snapshot visibility and incremental/global bypasses. Validate
+	// only those candidates before consulting destination state for the final copy.
+	files = selectBackupObjects(oNames, start, nil, globalIndex)
+	dstHave, err := loadLocalResumeObjects(ctx, dstFs, files, globalIndex)
 	if err != nil {
 		return err
-	}
-	if len(dstObj) != 0 && dstObj[0].Name == fileList {
-		data, err := readFile(ctx, dstFs, fileList)
-		if err != nil {
-			return err
-		}
-		objects := strings.Split(string(data), "\n")
-		for _, object := range objects {
-			dstHave[object] = true
-		}
 	}
 	startTime = time.Now()
 	files = selectBackupObjects(oNames, start, dstHave, globalIndex)
@@ -557,6 +554,75 @@ func execBackup(
 		*filesList = append(*filesList, taeFileList...)
 	}
 	return err
+}
+
+func loadLocalResumeObjects(
+	ctx context.Context,
+	dstFs fileservice.FileService,
+	candidates map[string]*objectio.BackupObject,
+	globalIndex *GlobalFileIndex,
+) (map[string]bool, error) {
+	dstObj, err := fileservice.SortedList(dstFs.List(ctx, ""))
+	if err != nil {
+		return nil, err
+	}
+	dstHave := make(map[string]bool)
+	for _, entry := range dstObj {
+		if entry.Name != fileList {
+			continue
+		}
+		data, err := readFile(ctx, dstFs, fileList)
+		if err != nil {
+			return nil, err
+		}
+		checked := make(map[string]struct{})
+		objects := strings.Split(string(data), "\n")
+		for _, object := range objects {
+			if _, ok := candidates[object]; !ok {
+				// Preserve unrelated manifest entries for the existing caller.
+				dstHave[object] = true
+				continue
+			}
+			if _, ok := checked[object]; ok {
+				continue
+			}
+			checked[object] = struct{}{}
+			if globalIndex != nil && globalIndex.Has(object) {
+				// Global deduplication does not depend on this destination.
+				continue
+			}
+			// A local resume entry is only a hint. Suppress copying a current
+			// backup object only when the destination has all its required bytes.
+			statEntry, err := dstFs.StatFile(ctx, object)
+			if err != nil {
+				if moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+					continue
+				}
+				return nil, err
+			}
+			if statEntry.Size < 0 {
+				return nil, moerr.NewInternalErrorf(
+					ctx, "negative size for backup resume object %s: %d", object, statEntry.Size,
+				)
+			}
+			if statEntry.Size < backupObjectSize(candidates[object].Location) {
+				if !candidates[object].NeedCopy {
+					// Incremental selection can intentionally reuse this object
+					// without copying it, so the local path has no replacement.
+					continue
+				}
+				// FileService writes create new objects. Remove only the incomplete
+				// stale object so the normal copy path can replace it.
+				if err := dstFs.Delete(ctx, object); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			dstHave[object] = true
+		}
+		break
+	}
+	return dstHave, nil
 }
 
 // copyBackupTableIDHistory selects only the durable boundary immediately before
@@ -851,6 +917,9 @@ func (c backupFileCopier) copyGCDir(
 			objectName := object.ObjectName().String()
 			checksum, err = c.copyFileWithRetry(ctx, srcFs, dstFs, objectName, "")
 			if err != nil {
+				if !moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+					return nil, err
+				}
 				logutil.Warnf("[Backup] copy file %v failed", objectName)
 				needCopy = false
 				break
