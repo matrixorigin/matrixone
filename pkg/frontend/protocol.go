@@ -269,6 +269,14 @@ func (mp *MysqlProtocolImpl) SendResponse(ctx context.Context, resp *Response) e
 			}
 			return mp.sendErrPacket(code, myerr.SqlState(), errMsg)
 		}
+		if (resp.cmd == int(COM_QUERY) || resp.cmd == int(COM_STMT_EXECUTE)) && onlyQueryCancellation(err) {
+			interrupted := moerr.NewQueryInterrupted(ctx)
+			errMsg := interrupted.Error()
+			if attachAbort != "" {
+				errMsg = fmt.Sprintf("%s\n%s", errMsg, attachAbort)
+			}
+			return mp.sendErrPacket(interrupted.MySQLCode(), interrupted.SqlState(), errMsg)
+		}
 		if driverErr, ok := err.(*mysql.MySQLError); ok && driverErr != nil {
 			state := string(driverErr.SQLState[:])
 			if driverErr.SQLState == [5]byte{} {
