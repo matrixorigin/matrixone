@@ -160,6 +160,31 @@ class PreflightTest(unittest.TestCase):
         self.assertNotEqual(0, result.returncode)
         self.assertEqual("keep", self.output.read_text())
 
+    def test_decision_output_count_matches_snapshot_count(self):
+        prefix = ["A\t0\t{}", "C\t0\t{}"]
+        result = self.run_export(prefix)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(
+            [{"format": "matrixone-catalog-snapshot-decisions-v1", "target": "4.0.7"}],
+            [json.loads(line) for line in self.output.read_text().splitlines()],
+        )
+        self.output.unlink()
+
+        result = self.run_export([
+            *prefix, "S\t41\t{", "S\t42\t" + encoded(snapshot("42")),
+        ])
+        self.assertNotEqual(0, result.returncode, result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_present_edge_requires_a_payload(self):
+        rows = ["A\t0\t{}", "C\t0\t{}", "S\t42\t" + encoded(snapshot("42"))]
+        for payload in ("", "null"):
+            with self.subTest(payload=payload):
+                self.output = self.root / f"decisions-{payload}.ndjson"
+                result = self.run_export([*rows, "E\t42\t" + payload])
+                self.assertFalse(self.output.exists(), result.stderr)
+                self.assertNotEqual(0, result.returncode, result.stderr)
+
     def test_mysql_force_cannot_hide_query_failure(self):
         self.env["TEST_MYSQL_FORCE_FAILURE"] = "1"
         result = self.run_export([])

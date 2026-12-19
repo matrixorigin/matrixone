@@ -113,6 +113,10 @@ run_cmd awk -F '\t' '
         $1 == "C" { if (++counts != 1 || $2 !~ /^[0-9]+$/) exit 1; print $2 > (ENVIRON["MO_CATALOG_PREFLIGHT_TMP"] "/cdc-count"); next }
         $1 == "S" || $1 == "E" {
             if ($2 !~ /^(0|[1-9][0-9]*)$/ || length($2) > 20 || length($3) >= 262144) exit 1
+            # join -e null reserves null for snapshots without a matching edge.
+            if ($1 == "E" && $3 ~ /^[[:space:]]*(null)?[[:space:]]*$/) {
+                print "missing edge payload" > "/dev/stderr"; exit 1
+            }
             if ($1 == "S") print $2, $3 > (ENVIRON["MO_CATALOG_PREFLIGHT_TMP"] "/snapshots")
             else print $2, $3 > (ENVIRON["MO_CATALOG_PREFLIGHT_TMP"] "/edges")
             next
@@ -127,7 +131,10 @@ for input in snapshots edges; do
 done
 run_cmd join -t $'\t' -a 1 -e null -o '1.2,2.2' "$tmpdir/snapshots.sorted" "$tmpdir/edges.sorted" > "$tmpdir/joined"
 printf '%s\n' '{"format":"matrixone-catalog-snapshot-decisions-v1","target":"4.0.7"}' > "$outtmp"
-run_cmd jq -Rc '
+# Process the stream in one invocation of the filter so a later successful
+# conversion cannot mask a previous error.
+run_cmd jq -Rnc '
+    inputs |
     split("\t") as $parts |
     if ($parts | length) != 2 then error("malformed joined row") else . end |
     ($parts[0] | fromjson) as $snapshot | ($parts[1] | fromjson) as $edge |
@@ -142,12 +149,14 @@ run_cmd jq -Rc '
     then error("invalid snapshot or edge")
     else $snapshot | .edge = $edge | .decision = null end
 ' < "$tmpdir/joined" >> "$outtmp"
-run_cmd awk 'length($0) >= 262144 { exit 1 }' "$outtmp"
+# Verify the actual output in the existing size check, excluding the header.
+run_cmd awk 'length($0) >= 262144 { exit 1 } END { print NR - 1 }' "$outtmp" > "$tmpdir/decision-count"
+read -r decision_count < "$tmpdir/decision-count"
 run_cmd wc -l < "$tmpdir/snapshots.sorted" > "$tmpdir/snapshot-count"
 run_cmd wc -l < "$tmpdir/joined" > "$tmpdir/joined-count"
 read -r snapshot_count < "$tmpdir/snapshot-count"
 read -r joined_count < "$tmpdir/joined-count"
-if [[ $snapshot_count != "$joined_count" ]]; then
+if [[ $snapshot_count != "$joined_count" || $snapshot_count != "$decision_count" ]]; then
     echo "snapshot merge was incomplete" >&2
     exit 1
 fi
