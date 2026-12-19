@@ -32,6 +32,13 @@ select id, (select count(*) from mail where pid = person.id) as n, (select max(a
 select id, (select group_concat(addr order by addr) from mail where pid = person.id) as mails,
   (select group_concat(concat(oname, ' ', year) order by oname) from work, org where pid = person.id and org = oid) as jobs
 from person order by id limit 5;
+-- the second list concatenates text and integers over a join, and gets the filter too
+-- @regex("Runtime Filter Probe: work.pid", true)
+explain select id, (select group_concat(concat(oname, ' ', year) order by oname) from work, org where pid = person.id and org = oid) as jobs from person order by name, id limit 4;
+select id, (select group_concat(concat(oname, ' ', year) order by oname) from work, org where pid = person.id and org = oid) as jobs from person order by name, id limit 6;
+-- a value that can fail keeps the scan unfiltered
+-- @regex("Runtime Filter Probe: work.pid", false)
+explain select id, (select group_concat(concat(org, 10 / (year - 1990)) order by org) from work where pid = person.id) as q from person order by name, id limit 4;
 -- an inner join to a grouped input, and HAVING on the groups
 select p.id, t.n from (select id from person where id in (1, 2, 5, 9) ) p join (select pid, count(*) as n from mail group by pid) t on t.pid = p.id order by p.id;
 select p.id, t.n from (select id from person where id < 12) p left join (select pid, count(*) as n from work group by pid having count(*) > 3) t on t.pid = p.id order by p.id;

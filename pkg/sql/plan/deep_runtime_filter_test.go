@@ -354,3 +354,41 @@ func TestDeepRuntimeFilterThroughAggregate(t *testing.T) {
 		})
 	}
 }
+
+func TestAggregateArgumentIsTotal(t *testing.T) {
+	b := newAggregateRuntimeFilterTestBuilder(t)
+	col := func(oid types.T, width int32) *planpb.Expr {
+		return GetColExpr(planpb.Type{Id: int32(oid), Width: width}, 1, 0)
+	}
+	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
+		expr, err := BindFuncExprImplByPlanExpr(b.GetContext(), name, args)
+		require.NoError(t, err)
+		return expr
+	}
+	cast := func(arg *planpb.Expr, oid types.T, width int32) *planpb.Expr {
+		expr, err := appendCastBeforeExpr(b.GetContext(), arg, planpb.Type{Id: int32(oid), Width: width})
+		require.NoError(t, err)
+		return expr
+	}
+	name := col(types.T_varchar, 20)
+	for _, tc := range []struct {
+		name string
+		expr *planpb.Expr
+		want bool
+	}{
+		{"column", name, true},
+		{"literal", makePlan2StringConstExprWithType(" "), true},
+		{"concat of text and an integer", bind("concat", name, makePlan2StringConstExprWithType(" "), col(types.T_int32, 0)), true},
+		{"nested concat", bind("concat", bind("concat", name, name), col(types.T_int64, 0)), true},
+		{"integer as wide text", cast(col(types.T_int64, 0), types.T_varchar, 30), true},
+		{"integer as narrow text", cast(col(types.T_int64, 0), types.T_varchar, 3), false},
+		{"binary data as text", cast(col(types.T_varbinary, 10), types.T_varchar, 40), false},
+		{"concat of JSON", bind("concat", name, col(types.T_json, 0)), false},
+		{"concat of a cast that can fail", bind("concat", name, cast(name, types.T_int32, 0)), false},
+		{"text as an integer", cast(name, types.T_int32, 0), false},
+		{"division", bind("/", col(types.T_int32, 0), col(types.T_int32, 0)), false},
+		{"volatile", bind("concat", name, bind("uuid")), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) { require.Equal(t, tc.want, aggregateArgumentIsTotal(tc.expr)) })
+	}
+}

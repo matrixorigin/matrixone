@@ -330,7 +330,7 @@ func (builder *QueryBuilder) deepRuntimeFilterGroupKey(agg *planpb.Node, col *pl
 			return nil
 		}
 		for _, arg := range fn.Args {
-			if arg.GetCol() == nil && arg.GetLit() == nil {
+			if !aggregateArgumentIsTotal(arg) {
 				return nil
 			}
 		}
@@ -345,6 +345,41 @@ func (builder *QueryBuilder) deepRuntimeFilterGroupKey(agg *planpb.Node, col *pl
 		return nil
 	}
 	return key
+}
+
+// aggregateArgumentIsTotal proves that evaluating an aggregate's argument on
+// fewer rows cannot hide an error. Besides columns, literals and total casts it
+// accepts what a list of formatted values uses: CONCAT, and integers as text.
+func aggregateArgumentIsTotal(expr *planpb.Expr) bool {
+	if isTruncationSafeRowExpr(expr) {
+		return true
+	}
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil {
+		return false
+	}
+	overload, ok := function.GetFunctionByIdWithoutError(fn.Func.Obj)
+	if !ok || overload.CannotFold() || overload.IsRealTimeRelated() {
+		return false
+	}
+	switch id, _ := function.DecodeOverloadID(fn.Func.Obj); id {
+	case function.CONCAT:
+		for _, arg := range fn.Args {
+			// Formatting a JSON value can fail.
+			if arg == nil || !types.T(arg.Typ.Id).IsMySQLString() || !aggregateArgumentIsTotal(arg) {
+				return false
+			}
+		}
+		return true
+	case function.CAST:
+		if len(fn.Args) != 2 || fn.Args[1].GetT() == nil || types.T(expr.Typ.Id) != types.T_varchar ||
+			!types.T(fn.Args[0].Typ.Id).IsInteger() || !aggregateArgumentIsTotal(fn.Args[0]) {
+			return false
+		}
+		length, known := function.StringResultByteBound(makeTypeByPlan2Type(fn.Args[0].Typ))
+		return known && int64(length) <= int64(expr.Typ.Width)
+	}
+	return false
 }
 
 // DeepOrdinaryRuntimeFilterTags identifies optional deep pairs in a finalized
