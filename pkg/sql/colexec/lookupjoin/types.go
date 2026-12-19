@@ -81,6 +81,8 @@ type LookupJoin struct {
 	// TableBlocks and TableRows are the estimated size of the table.
 	TableBlocks, TableRows int
 	Open                   OpenScan
+	// ReleaseScan releases what Open needs, once, together with the operator.
+	ReleaseScan func()
 
 	input      *roundInput
 	join       *hashjoin.HashJoin
@@ -120,7 +122,12 @@ func (op *LookupJoin) Reset(proc *process.Process, _ bool, _ error) { op.clean(p
 
 func (op *LookupJoin) Free(proc *process.Process, _ bool, _ error) { op.clean(proc) }
 
-func (op *LookupJoin) Release() {}
+func (op *LookupJoin) Release() {
+	if op.ReleaseScan != nil {
+		op.ReleaseScan()
+		op.ReleaseScan = nil
+	}
+}
 
 func (op *LookupJoin) clean(proc *process.Process) {
 	if op.ctr.keyExec != nil {

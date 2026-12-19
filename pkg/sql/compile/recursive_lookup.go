@@ -59,14 +59,19 @@ func (c *Compile) compileRecursiveLookupJoin(node *plan.Node, nodes []*plan.Node
 	op.Open = func(proc *process.Process, scan *table_scan.TableScan, key *plan.Expr) (int, error) {
 		return scanScope.openLookupScan(c, proc, scan, key, lookup.NotOnPk)
 	}
+	op.ReleaseScan = func() {
+		// The operator tree releases the scan itself.
+		scanScope.RootOp = nil
+		scanScope.release()
+	}
 	probe[0].RootOp = op
 	c.anal.isFirst = false
 	return true, nil
 }
 
 // compileLookupScan compiles the table scan for one reader on this CN. The
-// scope is not part of the scope tree: the lookup join runs its operator and
-// opens its reader. The scan is nil when it needs more than a TableScan.
+// scope is not part of the scope tree: the lookup join runs its operator, opens
+// its reader and releases it. The scan is nil when it needs more than a TableScan.
 func (c *Compile) compileLookupScan(node *plan.Node, nodeIdx int32) (*Scope, *table_scan.TableScan, error) {
 	c.appendMetaTables(node.ObjRef)
 	c.setAnalyzeCurrent(nil, int(nodeIdx))
