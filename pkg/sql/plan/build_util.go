@@ -1207,6 +1207,14 @@ func buildDefaultExprWithColumnsForceDomain(
 	if isAttributedDecimalPlanType(typ) {
 		binder.baseBinder.suppressDefaultValueBindType = true
 	}
+	// An unparenthesized plain decimal with a zero fractional part is an exact
+	// integer literal. Keep its source in the exact decimal domain until the
+	// ordinary integer assignment/range check; the integer target's early
+	// textual bind rejects the literal before that check can run. The same gate
+	// is required when persisted verification reparses the authored origin.
+	if !isExpressionDefault && bareExactPlainDecimalIntegerDefault(typ, semanticExpr) {
+		binder.baseBinder.suppressDefaultValueBindType = true
+	}
 	enumLiteral, enumOrdinal := enumLiteralDefault(typ, semanticExpr, isExpressionDefault, purpose)
 	if enumLiteral {
 		// A quoted number is a label; an integer literal is an ordinal. The
@@ -1383,9 +1391,10 @@ func buildDefaultExprWithColumnsForceDomain(
 	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
 	fmtCtx.PrintExpr(originExpr, originExpr, false)
 	originString := fmtCtx.String()
-	if !isExpressionDefault && bareSignedDecimalCharFamilyDefault(typ, semanticExpr) {
-		// An authored bare signed plain-decimal into CHAR/VARCHAR must keep
-		// its bare origin. Every consumer — the catalog rebind that
+	if !isExpressionDefault && (bareSignedDecimalCharFamilyDefault(typ, semanticExpr) ||
+		bareExactPlainDecimalIntegerDefault(typ, semanticExpr)) {
+		// An authored bare signed plain-decimal into CHAR/VARCHAR or an exact
+		// integer destination must keep its bare origin. Every consumer — the catalog rebind that
 		// re-evaluates defaults on INSERT, the ALTER column round-trip and
 		// the table-dump analysis — reparses the origin string, and a
 		// formatter-inserted pair of parentheses there silently reclassifies
@@ -1790,6 +1799,34 @@ func bareLiteralWithOptionalSign(semanticExpr tree.Expr) (*tree.NumVal, bool) {
 		}
 	}
 	return nil, false
+}
+
+// bareExactPlainDecimalIntegerDefault recognizes only the literal shape fixed
+// by #33594. In particular, this is a lexical zero-fraction check, not a
+// float64 conversion: exponents, strings, expressions and every nonintegral
+// value keep their existing owners and admission policies.
+func bareExactPlainDecimalIntegerDefault(typ plan.Type, semanticExpr tree.Expr) bool {
+	if !types.T(typ.Id).IsInteger() {
+		return false
+	}
+	num, ok := bareLiteralWithOptionalSign(semanticExpr)
+	if !ok || (num.ValType != tree.P_decimal && num.ValType != tree.P_float64) {
+		return false
+	}
+	literal := num.String()
+	if !isPlainDecimalLiteral(literal) {
+		return false
+	}
+	dot := strings.IndexByte(literal, '.')
+	if dot < 0 {
+		return false
+	}
+	for i := dot + 1; i < len(literal); i++ {
+		if literal[i] != '0' {
+			return false
+		}
+	}
+	return true
 }
 
 // bareSignedDecimalCharFamilyDefault reports whether a DEFAULT source is a

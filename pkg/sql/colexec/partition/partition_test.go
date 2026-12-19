@@ -143,6 +143,7 @@ func TestPartitionHeapMergeScalesWithRunCount(t *testing.T) {
 		}
 		arg.ctr.batchList = append(arg.ctr.batchList, makeHashPartitionBatch(t, proc, keys, nil, payload))
 		require.NoError(t, arg.ctr.evaluateOrderColumn(proc, run))
+		require.Same(t, arg.ctr.batchList[run].Vecs[0], arg.ctr.orderKeys[run][0].Vector())
 	}
 	arg.ctr.indexList = make([]int64, runs)
 	comparisons := countComparisons(arg.ctr.compares)

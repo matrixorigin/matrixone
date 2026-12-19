@@ -2090,6 +2090,10 @@ func TestFillProbeFlightBytesWithinBudget(t *testing.T) {
 // first part at the block the read needs.
 func TestFillProbeSplitStartsAtJoinedReadBlock(t *testing.T) {
 	fs, _, data := newObjectSplitFS(t, objectSplitConfig{parts: 2, min: 128 << 10}, 300<<10)
+	// The busy fill takes the background slot. Leave one foreground slot so
+	// storage observes admission order even if the lead goroutine is preempted
+	// between acquiring room and calling Read.
+	limitRoom(t, fs.server, 2, 1)
 	probeBusy(t, fs)
 	starts := &startRecorder{ObjectStorage: fs.server.raw}
 	fs.server.raw = starts
@@ -4267,6 +4271,170 @@ func TestS3FSLongObjectNameBoundary(t *testing.T) {
 			require.NoError(t, fs.Read(ctx, vec))
 			require.Equal(t, data[100:150], vec.Entries[0].Data)
 			vec.Release()
+		})
+	}
+}
+
+// The first download knows its end before it publishes the shared size.
+// Keep its tail in flight and remove the size hint to recreate that view
+// for PrefetchFile without a scheduling hook in the download path.
+func TestFirstPartUnsizedPrefetchReusesWholeDownload(t *testing.T) {
+	const size = 300 << 10
+	storage := &firstPartStorage{rest: make(chan struct{})}
+	fs, data := newFirstPartFS(t, size, storage)
+	release := sync.OnceFunc(func() { close(storage.rest) })
+	defer release()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	got, err := readOf(ctx, fs, 10, 16)
+	require.NoError(t, err)
+	require.Equal(t, data[10:26], got)
+	require.Eventually(t, func() bool { return storage.restStarted(firstPartLen) }, 5*time.Second, time.Millisecond)
+	d := fs.diskCache
+	d.prefetched.forget(d.objectKey("object"))
+	err = fs.PrefetchFile(ctx, "object")
+	release()
+	settled(t, fs)
+	require.NoError(t, err, "requests: %+v", storage.requests())
+	d.Flush(ctx)
+	reqs := storage.requests()
+	slices.SortFunc(reqs, func(a, b firstPartRequest) int { return int(a.start - b.start) })
+	var pos int64
+	for _, r := range reqs {
+		require.Equal(t, pos, r.start, "requests: %+v", reqs)
+		pos = r.end
+		if pos == -1 {
+			pos = size
+		}
+	}
+	require.EqualValues(t, size, pos)
+	got, err = readOf(ctx, fs, 0, size)
+	require.NoError(t, err)
+	require.Equal(t, data, got)
+	require.Len(t, storage.requests(), len(reqs), "read must be served from disk cache")
+}
+
+// A queued worker is marked running before it competes for the same merge
+// key as PrefetchFile. The merge leader must not delegate back to that worker.
+func TestPrefetchFileWhileWholeWorkerWaitingToMerge(t *testing.T) {
+	// On Linux stagedFile starts a process-wide page-cache advice worker.
+	// Its lifetime must not be tied to the first synctest bubble.
+	_ = stagedFile("")
+	for _, known := range []bool{false, true} {
+		t.Run(fmt.Sprintf("knownSize=%t", known), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const size = 300 << 10
+				ctx := t.Context()
+				storage := &firstPartStorage{header: make(chan struct{})}
+				fs, data := newFirstPartFS(t, size, storage)
+				if known {
+					fs.diskCache.prefetched.store(fs.diskCache.objectKey("object"), size)
+				}
+				f := &fs.diskCache.prefetchObjects
+				started, resume := make(chan struct{}), make(chan struct{})
+				run := f.runWhole
+				f.runWhole = func(ctx context.Context, p *cacheFill) {
+					close(started)
+					<-resume
+					run(ctx, p)
+				}
+				require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: size}))
+				waitClosed(t, started, "queued worker")
+				done := make(chan error, 1)
+				go func() { done <- fs.PrefetchFile(ctx, "object") }()
+				synctest.Wait()
+				// With a known size the leader can wait for the worker before
+				// issuing its first GET. In either case it must keep the key.
+				leading := fs.ioMerger.IsMerging(fs.fullObjectMergeKey("object", 0, true))
+				close(resume)
+				synctest.Wait()
+				close(storage.header)
+				require.NoError(t, <-done)
+				waitPrefetcherIdle(t, fs)
+				fs.diskCache.Flush(ctx)
+				require.True(t, leading, "PrefetchFile gave up the merge key before the worker ran")
+				before := storage.requests()
+				require.NotEmpty(t, before)
+				got, err := readOf(ctx, fs, 0, size)
+				require.NoError(t, err)
+				require.Equal(t, data, got)
+				require.Equal(t, before, storage.requests(), "the complete object must be cached")
+			})
+		})
+	}
+}
+
+// A queued whole worker uses the service-relative name. Until its download
+// is registered, the merge key alone prevents another staging writer.
+func TestPrefetchFileAliasesShareWholeMerge(t *testing.T) {
+	fs, storage, _ := newPrefetchRangeFS(t, 0, 300<<10)
+	key := fs.fullObjectMergeKey("object", 0, true)
+	done, _ := fs.ioMerger.Merge(key, maxIOWaitDuration)
+	require.NotNil(t, done)
+	defer done()
+	for _, alias := range []string{"object", "/object", "s3:object", "s3:/object", "dir/../object"} {
+		require.Equal(t, key, fs.fullObjectMergeKey(alias, 0, true), "whole read of %q", alias)
+		require.NoError(t, fs.PrefetchFile(t.Context(), alias))
+		require.Zero(t, storage.reads.Load(), "duplicate download for %q", alias)
+	}
+}
+
+// An alias can lead a merge while a whole prefetch is still waiting for a
+// background slot. It must download the service-relative object itself.
+func TestPrefetchFileAliasLeader(t *testing.T) {
+	_ = stagedFile("") // Start Linux page-cache advice outside synctest.
+	for _, tc := range []struct {
+		path   string
+		queued bool
+	}{
+		{"s3:object", false},
+		{"object", true},
+		{"/object", true},
+		{"s3:object", true},
+	} {
+		t.Run(fmt.Sprintf("%s/queued=%t", tc.path, tc.queued), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const size = 300 << 10
+				ctx := t.Context()
+				storage := &firstPartStorage{header: make(chan struct{})}
+				fs, data := newFirstPartFS(t, size, storage)
+				// A raw key containing the service prefix is a different object.
+				n := int64(size)
+				require.NoError(t, fs.rawStorage.Write(ctx, "s3:object", bytes.NewReader(bytes.Repeat([]byte{0xff}, size)), &n, nil))
+				d := fs.diskCache
+				var release func()
+				if tc.queued {
+					// A previous attempt learned the size but left no cached file.
+					d.prefetched.store(d.objectKey("object"), size)
+					release = busyFills(t, fs)
+					require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: size}))
+					synctest.Wait()
+					require.Len(t, d.prefetchObjects.waitingFills, 1)
+				}
+				done := make(chan error, 1)
+				go func() { done <- fs.PrefetchFile(ctx, tc.path) }()
+				synctest.Wait()
+				leading := fs.ioMerger.IsMerging(fs.fullObjectMergeKey("object", 0, true))
+				if release != nil {
+					release()
+					synctest.Wait()
+				}
+				follower := make(chan error, 1)
+				go func() { follower <- fs.PrefetchFile(ctx, "object") }()
+				synctest.Wait()
+				close(storage.header)
+				require.NoError(t, <-done)
+				require.NoError(t, <-follower)
+				waitPrefetcherIdle(t, fs)
+				d.Flush(ctx)
+				require.True(t, leading, "prefetch delegated to a worker without a slot")
+				before := storage.requests()
+				require.NotEmpty(t, before)
+				got, err := readOf(ctx, fs, 0, size)
+				require.NoError(t, err)
+				require.True(t, bytes.Equal(data, got), "cached bytes came from the wrong storage key")
+				require.Equal(t, before, storage.requests(), "demand read missed the cache")
+			})
 		})
 	}
 }

@@ -17,6 +17,7 @@ package compile
 import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/group"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -28,7 +29,7 @@ import (
 // custom equality keys, partial groups and multi-CN placement on the old path.
 func (c *Compile) windowGroupPartition(node *plan.Node, nodes []*plan.Node) *plan.Node {
 	if c.isPrepare || c.IsTpQuery() || len(c.cnList) != 1 || len(node.Children) != 1 ||
-		len(node.WinSpecList) == 0 || node.SpillMem <= 0 || !simplePartitionWindow(node) {
+		len(node.WinSpecList) == 0 || node.SpillMem < 0 || !simplePartitionWindow(node) {
 		return nil
 	}
 	partition := nodes[node.Children[0]]
@@ -205,7 +206,17 @@ func (c *Compile) compileGroupPartitionWindow(node, partition *plan.Node, ss []*
 		}
 		owners += max(scope.NodeInfo.Mcpu, 1)
 	}
-	reuse := owners > 1 && node.SpillMem/int64(owners) > 0
+	// Reuse is all-or-nothing: dropping a producer would lose partitions.
+	// Unlike a new fanout, these lanes already sort their input. Split
+	// the automatic target across the actual lanes, never per Scope.
+	var threshold int64
+	if owners > 1 {
+		threshold = node.SpillMem / int64(owners)
+		if node.SpillMem == 0 {
+			threshold = min(colexec.ResolveSpillThreshold(0), c.autoLocalSpillTarget()/int64(owners))
+		}
+	}
+	reuse := threshold > 0
 	c.setAnalyzeCurrent(ss, int(partition.NodeId))
 	if reuse {
 		first := c.anal.isFirst
@@ -227,7 +238,7 @@ func (c *Compile) compileGroupPartitionWindow(node, partition *plan.Node, ss []*
 		first := c.anal.isFirst
 		for _, scope := range ss {
 			window := constructWindow(c.proc.Ctx, node, c.proc)
-			window.SpillThreshold = node.SpillMem / int64(owners)
+			window.SpillThreshold = threshold
 			window.SetAnalyzeControl(c.anal.curNodeIdx, first)
 			scope.setRootOperator(window)
 		}

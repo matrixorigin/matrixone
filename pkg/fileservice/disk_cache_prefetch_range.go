@@ -1309,8 +1309,21 @@ func (f *prefetchObjects) holdingLocked(p *cacheFill) *cacheFill {
 		if o == p || o.index != p.index || !o.live() {
 			continue
 		}
-		if joinsLocked(o, p.index, p.start, p.end, !p.skipCache || p.joinsCaching) ||
-			o.start <= p.start && p.end <= o.end && !o.skipCache && o.hasBytes(p.start, p.end) {
+		end := p.end
+		if p.whole && o.whole && !o.content {
+			// A queued fill may still be waiting for a slot or the merge key.
+			// It can yield to PrefetchFile, so the leader cannot delegate to
+			// it or infer EOF from it until its download exists.
+			if o.queued && (p.prefetched || end == math.MaxInt64) && o.joinableDownload() == nil {
+				continue
+			}
+			// A whole download can learn its end before publishing the size hint.
+			if o.running && end == math.MaxInt64 {
+				end = o.end
+			}
+		}
+		if joinsLocked(o, p.index, p.start, end, !p.skipCache || p.joinsCaching) ||
+			o.start <= p.start && end <= o.end && !o.skipCache && o.hasBytes(p.start, end) {
 			return o
 		}
 	}
