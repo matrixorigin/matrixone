@@ -1,5 +1,5 @@
 -- FULLTEXT2 search acceptance coverage for #27155 and #27245.
--- Assert terminal semantics and ranked Candidate Limit pushdown. Package
+-- Assert terminal semantics and ranked Candidate Limit guards. Package
 -- tests also check typed routing, score bits, and liveness.
 set experimental_fulltext2_index = 1;
 drop database if exists fulltext2_phrase_must;
@@ -85,28 +85,29 @@ create table cjk_docs (id bigint primary key, body text not null, status int not
 insert into cjk_docs values (1, '北京市 上海市 cloud', 0), (2, '北京市 上海市 cloud one two', 1), (3, '北京市 上海市 one two three four five', 1), (4, '北京市 上海市 cloud one two three four five six seven eight', 1), (5, '北京市 cloud one two three four', 1), (6, '北京市 mixed solo one two three four five six', 1), (7, '北京市 cloud one two three four five six seven eight nine ten eleven', 1), (8, '上海市 cloud', 1), (9, 'filler', 1), (10, '北京市 away one two three four five six seven eight nine ten eleven twelve thirteen', 0);
 create fulltext2 index cjk_ft on cjk_docs (body) include (status) with parser ngram;
 
+-- The secondary id sort key requires the outer sort to apply LIMIT.
 -- The unbounded branch ranks all qualifying rows with a window and has no
 -- LIMIT. Compare the returned PKs and FLOAT scores within the same snapshot.
 -- @separator:table
--- @regex("Candidate Limit: 2",true)
+-- @regex("Candidate Limit",false)
 explain with unbounded as (select id, match(body) against('+北京' in boolean mode) as score from cjk_docs where match(body) against('+北京' in boolean mode)), exhaustive as (select id, score, row_number() over (order by score desc, id) as pos, count(*) over () as qualifying from unbounded), ranked as (select id, match(body) against('+北京' in boolean mode) as score from cjk_docs where match(body) against('+北京' in boolean mode) order by score desc, id limit 2) select ranked.id, exhaustive.qualifying, ranked.score = exhaustive.score and exhaustive.pos <= 2 as same_score from ranked left join exhaustive on ranked.id = exhaustive.id order by ranked.id;
 -- @separator:table
 with unbounded as (select id, match(body) against('+北京' in boolean mode) as score from cjk_docs where match(body) against('+北京' in boolean mode)), exhaustive as (select id, score, row_number() over (order by score desc, id) as pos, count(*) over () as qualifying from unbounded), ranked as (select id, match(body) against('+北京' in boolean mode) as score from cjk_docs where match(body) against('+北京' in boolean mode) order by score desc, id limit 2) select ranked.id, exhaustive.qualifying, ranked.score = exhaustive.score and exhaustive.pos <= 2 as same_score from ranked left join exhaustive on ranked.id = exhaustive.id order by ranked.id;
 
 -- @separator:table
--- @regex("Candidate Limit: 2",true)
+-- @regex("Candidate Limit",false)
 explain with unbounded as (select id, status, match(body) against('+北京 +上海' in boolean mode) as score from cjk_docs where match(body) against('+北京 +上海' in boolean mode)), exhaustive as (select id, score, row_number() over (order by score desc, id) as pos, count(*) over () as qualifying from unbounded where status = 1), ranked as (select id, status, match(body) against('+北京 +上海' in boolean mode) as score from cjk_docs where match(body) against('+北京 +上海' in boolean mode) and status = 1 order by score desc, id limit 2) select ranked.id, exhaustive.qualifying, ranked.score = exhaustive.score and exhaustive.pos <= 2 as same_score, ranked.status from ranked left join exhaustive on ranked.id = exhaustive.id order by ranked.id;
 -- @separator:table
 with unbounded as (select id, status, match(body) against('+北京 +上海' in boolean mode) as score from cjk_docs where match(body) against('+北京 +上海' in boolean mode)), exhaustive as (select id, score, row_number() over (order by score desc, id) as pos, count(*) over () as qualifying from unbounded where status = 1), ranked as (select id, status, match(body) against('+北京 +上海' in boolean mode) as score from cjk_docs where match(body) against('+北京 +上海' in boolean mode) and status = 1 order by score desc, id limit 2) select ranked.id, exhaustive.qualifying, ranked.score = exhaustive.score and exhaustive.pos <= 2 as same_score, ranked.status from ranked left join exhaustive on ranked.id = exhaustive.id order by ranked.id;
 
 -- @separator:table
--- @regex("Candidate Limit: 2",true)
+-- @regex("Candidate Limit",false)
 explain with unbounded as (select id, match(body) against('+北京 +cloud' in boolean mode) as score from cjk_docs where match(body) against('+北京 +cloud' in boolean mode)), exhaustive as (select id, score, row_number() over (order by score desc, id) as pos, count(*) over () as qualifying from unbounded), ranked as (select id, match(body) against('+北京 +cloud' in boolean mode) as score from cjk_docs where match(body) against('+北京 +cloud' in boolean mode) order by score desc, id limit 2) select ranked.id, exhaustive.qualifying, ranked.score = exhaustive.score and exhaustive.pos <= 2 as same_score from ranked left join exhaustive on ranked.id = exhaustive.id order by ranked.id;
 -- @separator:table
 with unbounded as (select id, match(body) against('+北京 +cloud' in boolean mode) as score from cjk_docs where match(body) against('+北京 +cloud' in boolean mode)), exhaustive as (select id, score, row_number() over (order by score desc, id) as pos, count(*) over () as qualifying from unbounded), ranked as (select id, match(body) against('+北京 +cloud' in boolean mode) as score from cjk_docs where match(body) against('+北京 +cloud' in boolean mode) order by score desc, id limit 2) select ranked.id, exhaustive.qualifying, ranked.score = exhaustive.score and exhaustive.pos <= 2 as same_score from ranked left join exhaustive on ranked.id = exhaustive.id order by ranked.id;
 
 -- @separator:table
--- @regex("Candidate Limit: 2",true)
+-- @regex("Candidate Limit",false)
 explain with unbounded as (select id, match(body) against('+北京 -上海' in boolean mode) as score from cjk_docs where match(body) against('+北京 -上海' in boolean mode)), exhaustive as (select id, score, row_number() over (order by score desc, id) as pos, count(*) over () as qualifying from unbounded), ranked as (select id, match(body) against('+北京 -上海' in boolean mode) as score from cjk_docs where match(body) against('+北京 -上海' in boolean mode) order by score desc, id limit 2) select ranked.id, exhaustive.qualifying, ranked.score = exhaustive.score and exhaustive.pos <= 2 as same_score from ranked left join exhaustive on ranked.id = exhaustive.id order by ranked.id;
 -- @separator:table
 with unbounded as (select id, match(body) against('+北京 -上海' in boolean mode) as score from cjk_docs where match(body) against('+北京 -上海' in boolean mode)), exhaustive as (select id, score, row_number() over (order by score desc, id) as pos, count(*) over () as qualifying from unbounded), ranked as (select id, match(body) against('+北京 -上海' in boolean mode) as score from cjk_docs where match(body) against('+北京 -上海' in boolean mode) order by score desc, id limit 2) select ranked.id, exhaustive.qualifying, ranked.score = exhaustive.score and exhaustive.pos <= 2 as same_score from ranked left join exhaustive on ranked.id = exhaustive.id order by ranked.id;
