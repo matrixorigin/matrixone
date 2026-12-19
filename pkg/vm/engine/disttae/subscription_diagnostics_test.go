@@ -373,12 +373,8 @@ func TestSubscriptionStartDiagnostics(t *testing.T) {
 		{"checkpoint retry", func(ctx context.Context, c *PushClient) (SubscribeState, error) {
 			return c.loadAndConsumeLatestCkp(ctx, 0, diagnosticCold, "cold", diagnosticDB, "db")
 		}},
-		{"subscribe retry", func(ctx context.Context, c *PushClient) (SubscribeState, error) {
-			_, state, err := c.isNotSubscribing(ctx, diagnosticDB, diagnosticCold)
-			return state, err
-		}},
-		{"unsubscribe retry", func(ctx context.Context, c *PushClient) (SubscribeState, error) {
-			_, state, err := c.isNotUnsubscribing(ctx, diagnosticDB, diagnosticCold)
+		{"retry", func(ctx context.Context, c *PushClient) (SubscribeState, error) {
+			state, _, _, err := c.trySubscribe(ctx, diagnosticDB, diagnosticCold)
 			return state, err
 		}},
 	}

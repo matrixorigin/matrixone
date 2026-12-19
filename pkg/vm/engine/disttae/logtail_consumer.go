@@ -744,17 +744,9 @@ func (c *PushClient) toSubscribeTableWithAccessTime(
 		case Unsubscribing:
 			//need to wait for unsubscribe succeed for making the subscribe and unsubscribe execute in order,
 			// otherwise the partition state will leak log tails.
-			state, err = c.waitUntilUnsubscribingChanged(ctx, dbID, tableID)
+			state, attempt, err = c.waitUntilUnsubscribingChanged(ctx, dbID, tableID)
 			if err != nil {
 				return nil, err
-			}
-			if state == Subscribing {
-				// The acknowledgement retires the old entry. Bind the next wait
-				// to the entry created for the replacement subscription.
-				state, attempt, err = c.toSubIfUnsubscribedAttempt(ctx, dbID, tableID)
-				if err != nil {
-					return nil, err
-				}
 			}
 
 		case Subscribed:
@@ -836,20 +828,6 @@ func (c *PushClient) forcedSubscribeTable(
 		}
 	}
 	return moerr.NewInternalError(ctx, "forced subscribe table timeout")
-}
-
-func (c *PushClient) subscribeTable(
-	ctx context.Context, tblId api.TableID) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
-		err := c.subscriber.sendSubscribe(ctx, tblId)
-		if err != nil {
-			return err
-		}
-		return nil
-	}
 }
 
 func (c *PushClient) subSysTables(ctx context.Context) error {
@@ -1754,47 +1732,47 @@ func (c *PushClient) getSubscribedSnapshotForPKCheck(
 	return ps, true, Subscribed, pending
 }
 
-func (c *PushClient) toSubIfUnsubscribedAttempt(ctx context.Context, dbId, tblId uint64) (SubscribeState, *subEntry, error) {
-	c.subscribed.rw.Lock()
-	defer c.subscribed.rw.Unlock()
-	_, ok := c.subscribed.m[tblId]
-	if !ok {
-		if !c.subscriber.ready() {
-			if err := func() error {
-				c.subscribed.rw.Unlock()
-				defer c.subscribed.rw.Lock()
-				if err := c.subscriber.waitReady(ctx); err != nil {
-					return err
-				}
-				return nil
-			}(); err != nil {
-				return InvalidSubState, nil, err
-			}
+func (c *PushClient) toSubIfUnsubscribedAttempt(ctx context.Context, dbID, tableID uint64) (SubscribeState, *subEntry, error) {
+	for {
+		state, ent, _, err := c.trySubscribe(ctx, dbID, tableID)
+		if err != nil || state != Unsubscribed {
+			return state, ent, err
 		}
-		ent, exist := c.subscribed.m[tblId]
-		if exist {
-			// The lock was released while waiting for the subscriber to become
-			// ready. Another waiter may already own the subscription attempt, or
-			// its response may already have advanced the state. Preserve that
-			// state so concurrent waiters cannot send duplicate requests or move
-			// SubRspReceived back to Subscribing.
-			return ent.state, ent, nil
+		if err := c.subscriber.waitReady(ctx); err != nil {
+			return InvalidSubState, nil, err
 		}
-		ent = &subEntry{
-			dbID:  dbId,
-			state: Subscribing,
-		}
-		c.subscribed.m[tblId] = ent
-
-		if err := c.subscribeTable(ctx, api.TableID{DbId: dbId, TbId: tblId}); err != nil {
-			//restore the table status.
-			delete(c.subscribed.m, tblId)
-			return Unsubscribed, nil, err
-		}
+		// Another waiter may have installed the entry while we waited.
 	}
-	ent := c.subscribed.m[tblId]
-	return ent.state, ent, nil
+}
 
+// trySubscribe returns the current attempt or starts one on the ready client.
+// Only the creator sends. Other callers can observe Subscribing and wait
+// without blocking unrelated tables behind the transport queue.
+func (c *PushClient) trySubscribe(ctx context.Context, dbID, tableID uint64) (state SubscribeState, ent *subEntry, created bool, err error) {
+	c.subscribed.rw.Lock()
+	if ent = c.subscribed.m[tableID]; ent != nil {
+		state = ent.state
+		c.subscribed.rw.Unlock()
+		return state, ent, false, nil
+	}
+	if !c.subscriber.ready() {
+		c.subscribed.rw.Unlock()
+		return Unsubscribed, nil, false, nil
+	}
+	ent = &subEntry{dbID: dbID, state: Subscribing}
+	c.subscribed.m[tableID] = ent
+	peer := c.subscriber.client()
+	c.subscribed.rw.Unlock()
+
+	if err := c.subscriber.sendSubscribeOnClient(ctx, peer, api.TableID{DbId: dbID, TbId: tableID}); err != nil {
+		c.subscribed.rw.Lock()
+		if c.subscribed.m[tableID] == ent && ent.state == Subscribing {
+			delete(c.subscribed.m, tableID)
+		}
+		c.subscribed.rw.Unlock()
+		return Unsubscribed, nil, false, err
+	}
+	return Subscribing, ent, true, nil
 }
 
 func (s *subscribedTable) isSubscribed(dbId, tblId uint64) bool {
@@ -1858,7 +1836,6 @@ func (s *subscribedTable) hasPendingUpdate(dbId, tblId uint64) bool {
 	return pending != nil
 }
 
-// consumeLatestCkp consume the latest checkpoint of the table if not consumed, and return the latest partition state.
 func (c *PushClient) loadAndConsumeLatestCkp(
 	ctx context.Context,
 	accId uint64,
@@ -1866,7 +1843,48 @@ func (c *PushClient) loadAndConsumeLatestCkp(
 	tableName string,
 	dbID uint64,
 	dbName string,
-) (state SubscribeState, retErr error) {
+) (SubscribeState, error) {
+	state, retire, err := c.replaySubscriptionCheckpoint(ctx, accId, tableID, tableName, dbID, dbName)
+	if err != nil {
+		return state, err
+	}
+	if state == Unsubscribed {
+		// The entry was cleared during replay. Use normal subscription admission.
+		state, _, _, err = c.trySubscribe(ctx, dbID, tableID)
+		if state == Unsubscribed && err == nil {
+			err = moerr.NewInternalError(ctx, "log tail subscriber is not ready")
+		}
+		return state, err
+	}
+	if retire == nil {
+		return state, nil
+	}
+
+	// Only the caller that claimed this entry sends the unsubscribe. A full
+	// request queue must not hold the replay slot needed by unrelated tables.
+	err = c.subscriber.sendUnSubscribeOnClient(ctx, retire.unsubscribeClient, api.TableID{DbId: dbID, TbId: tableID})
+	if err != nil {
+		c.subscribed.rw.Lock()
+		if c.subscribed.m[tableID] == retire && retire.state == Unsubscribing {
+			retire.state = SubRspReceived
+			retire.unsubscribeClient = nil
+		}
+		c.subscribed.rw.Unlock()
+		return InvalidSubState, err
+	}
+	return Unsubscribing, nil
+}
+
+// Serialize checkpoint I/O and publish its outcome before admitting the next
+// replay. A non-nil retire transfers the claimed entry to the caller for sending.
+func (c *PushClient) replaySubscriptionCheckpoint(
+	ctx context.Context,
+	accId uint64,
+	tableID uint64,
+	tableName string,
+	dbID uint64,
+	dbName string,
+) (state SubscribeState, retire *subEntry, retErr error) {
 
 	c.subscribed.rw.Lock()
 	if c.checkpointReplay == nil {
@@ -1886,18 +1904,18 @@ func (c *PushClient) loadAndConsumeLatestCkp(
 		}()
 	case <-ctx.Done():
 		c.subscribed.markRetrySubscribeEntry(dbID, tableID, expected)
-		return InvalidSubState, ctx.Err()
+		return InvalidSubState, nil, ctx.Err()
 	}
 
 	for {
 		if err := ctx.Err(); err != nil {
-			return InvalidSubState, err
+			return InvalidSubState, nil, err
 		}
 		c.subscribed.rw.Lock()
 		ent, exist := c.subscribed.m[tableID]
 		if exist && ent.dbID != dbID {
 			c.subscribed.rw.Unlock()
-			return InvalidSubState, moerr.NewInternalErrorf(ctx, "subscription database mismatch for table %d", tableID)
+			return InvalidSubState, nil, moerr.NewInternalErrorf(ctx, "subscription database mismatch for table %d", tableID)
 		}
 		if exist && (ent.state == SubRspReceived || ent.state == Subscribed) {
 			expected = ent
@@ -1908,23 +1926,14 @@ func (c *PushClient) loadAndConsumeLatestCkp(
 				ent.state = Unsubscribing
 				ent.unsubscribeClient = peer
 				c.subscribed.rw.Unlock()
-				if err := c.subscriber.sendUnSubscribeOnClient(ctx, peer, api.TableID{DbId: dbID, TbId: tableID}); err != nil {
-					c.subscribed.rw.Lock()
-					if c.subscribed.m[tableID] == ent && ent.state == Unsubscribing {
-						ent.state = SubRspReceived
-						ent.unsubscribeClient = nil
-					}
-					c.subscribed.rw.Unlock()
-					return InvalidSubState, err
-				}
-				return Unsubscribing, nil
+				return Unsubscribing, ent, nil
 			}
 			// Pin the partition under the subscription generation, before I/O.
 			part := c.eng.GetOrCreateLatestPart(ctx, accId, dbID, tableID)
 			c.subscribed.rw.Unlock()
 			err := c.eng.consumeLatestCkp(ctx, part, tableID, tableName, dbID, dbName)
 			if ctx.Err() != nil {
-				return InvalidSubState, ctx.Err()
+				return InvalidSubState, nil, ctx.Err()
 			}
 			c.subscribed.rw.Lock()
 			current := c.subscribed.m[tableID]
@@ -1934,32 +1943,21 @@ func (c *PushClient) loadAndConsumeLatestCkp(
 			}
 			if err != nil {
 				c.subscribed.rw.Unlock()
-				return InvalidSubState, err
+				return InvalidSubState, nil, err
 			}
 			ent.state = Subscribed
 			ent.retrySubscribe = false
 			ent.lastTs.Store(time.Now().UnixNano())
 			c.subscribed.rw.Unlock()
-			return Subscribed, nil
+			return Subscribed, nil, nil
 		}
-		// If cleared during replay, use the existing subscribe-start transition.
 		if !exist {
-			if !c.subscriber.ready() {
-				c.subscribed.rw.Unlock()
-				return Unsubscribed, moerr.NewInternalError(ctx, "log tail subscriber is not ready")
-			}
-			c.subscribed.m[tableID] = &subEntry{dbID: dbID, state: Subscribing}
-			if err := c.subscribeTable(ctx, api.TableID{DbId: dbID, TbId: tableID}); err != nil {
-				delete(c.subscribed.m, tableID)
-				c.subscribed.rw.Unlock()
-				return Unsubscribed, err
-			}
 			c.subscribed.rw.Unlock()
-			return Subscribing, nil
+			return Unsubscribed, nil, nil
 		}
 		state := ent.state
 		c.subscribed.rw.Unlock()
-		return state, nil
+		return state, nil, nil
 	}
 }
 
@@ -1973,14 +1971,14 @@ func (c *PushClient) waitUntilSubscribingChanged(ctx context.Context, dbId, tblI
 			c.subscribed.markRetrySubscribeEntry(dbId, tblId, attempt)
 			return InvalidSubState, attempt, ctx.Err()
 		case <-ticker.C:
-			ok, state, current, created, err := c.isNotSubscribingAttempt(ctx, dbId, tblId)
+			state, current, created, err := c.trySubscribe(ctx, dbId, tblId)
 			if created {
 				attempt = current
 			}
 			if err != nil {
 				c.subscribed.markRetrySubscribeEntry(dbId, tblId, attempt)
 				return state, attempt, err
-			} else if ok {
+			} else if created || (state != Subscribing && state != Unsubscribed) {
 				return state, attempt, nil
 			}
 		}
@@ -1993,86 +1991,25 @@ func (c *PushClient) waitUntilSubscribingChanged(ctx context.Context, dbId, tblI
 	)
 }
 
-func (c *PushClient) waitUntilUnsubscribingChanged(ctx context.Context, dbId, tblId uint64) (SubscribeState, error) {
+func (c *PushClient) waitUntilUnsubscribingChanged(ctx context.Context, dbID, tableID uint64) (SubscribeState, *subEntry, error) {
 	ticker := time.NewTicker(periodToCheckTableUnSubscribeSucceed)
 	defer ticker.Stop()
-
 	for i := 0; i < maxCheckRangeTableUnSubscribeSucceed; i++ {
 		select {
 		case <-ctx.Done():
-			return InvalidSubState, ctx.Err()
+			return InvalidSubState, nil, ctx.Err()
 		case <-ticker.C:
-			ok, state, err := c.isNotUnsubscribing(ctx, dbId, tblId)
-			if err != nil {
-				return state, err
-				//return nil, state
-			} else if ok {
-				return state, nil
+			state, ent, _, err := c.trySubscribe(ctx, dbID, tableID)
+			if err != nil || (state != Unsubscribing && state != Unsubscribed) {
+				return state, ent, err
 			}
 		}
 	}
-
-	return InvalidSubState, moerr.NewInternalErrorf(
+	return InvalidSubState, nil, moerr.NewInternalErrorf(
 		ctx,
 		"wait for table unsubscribing changed timeout: db-id: %d, tbl-id: %d, timeout: %s",
-		dbId, tblId, maxTimeToCheckTableUnSubscribeSucceed,
+		dbID, tableID, maxTimeToCheckTableUnSubscribeSucceed,
 	)
-}
-
-func (c *PushClient) isNotSubscribingAttempt(ctx context.Context, dbId, tblId uint64) (bool, SubscribeState, *subEntry, bool, error) {
-	c.subscribed.rw.Lock()
-	defer c.subscribed.rw.Unlock()
-	ent, exist := c.subscribed.m[tblId]
-	if exist {
-		if ent.state == Subscribing {
-			return false, ent.state, ent, false, nil
-		}
-		return true, ent.state, ent, false, nil
-	}
-	//table is unsubscribed
-	if !c.subscriber.ready() {
-		// let wait the subscriber ready.
-		return false, Unsubscribed, nil, false, nil
-	}
-	ent = &subEntry{
-		dbID:  dbId,
-		state: Subscribing,
-	}
-	c.subscribed.m[tblId] = ent
-	if err := c.subscribeTable(ctx, api.TableID{DbId: dbId, TbId: tblId}); err != nil {
-		//restore the table status.
-		delete(c.subscribed.m, tblId)
-		return true, Unsubscribed, nil, false, err
-	}
-	return true, Subscribing, ent, true, nil
-}
-
-// isUnsubscribed check if the table is unsubscribed, if yes, set the table status to subscribing and do subscribe.
-func (c *PushClient) isNotUnsubscribing(ctx context.Context, dbId, tblId uint64) (bool, SubscribeState, error) {
-	c.subscribed.rw.Lock()
-	defer c.subscribed.rw.Unlock()
-	ent, exist := c.subscribed.m[tblId]
-	if exist {
-		if ent.state == Unsubscribing {
-			return false, ent.state, nil
-		} else {
-			return true, ent.state, nil
-		}
-	}
-	//table is unsubscribed
-	if !c.subscriber.ready() {
-		return false, Unsubscribed, nil
-	}
-	c.subscribed.m[tblId] = &subEntry{
-		dbID:  dbId,
-		state: Subscribing,
-	}
-	if err := c.subscribeTable(ctx, api.TableID{DbId: dbId, TbId: tblId}); err != nil {
-		//restore the table status.
-		delete(c.subscribed.m, tblId)
-		return true, Unsubscribed, err
-	}
-	return true, Subscribing, nil
 }
 
 func (c *PushClient) Disconnect() error {
@@ -2355,7 +2292,6 @@ func (s *logTailSubscriber) init(
 	s.sid = sid
 
 	// clear the old status.
-	s.sendSubscribe = clientIsPreparing
 	s.sendUnSubscribe = clientIsPreparing
 	if oldClient := s.swapClient(nil); oldClient != nil {
 		_ = oldClient.Close()
@@ -2385,7 +2321,6 @@ func (s *logTailSubscriber) init(
 	}
 	s.swapClient(logTailClient)
 
-	s.sendSubscribe = s.subscribeTable
 	s.sendUnSubscribe = s.unSubscribeTable
 	return nil
 }
@@ -2535,15 +2470,17 @@ func (s *logTailSubscriber) waitReadyClient(
 	return s.logTailClient, nil
 }
 
-// can't call this method directly.
-func (s *logTailSubscriber) subscribeTable(
-	ctx context.Context, tblId api.TableID) error {
-	client := s.client()
+func (s *logTailSubscriber) sendSubscribeOnClient(ctx context.Context, client *service.LogtailClient, table api.TableID) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.sendSubscribe != nil {
+		return s.sendSubscribe(ctx, table)
+	}
 	if client == nil {
 		return moerr.NewStreamClosedNoCtx()
 	}
-	err := client.Subscribe(ctx, tblId)
-	return moerr.AttachCause(ctx, err)
+	return moerr.AttachCause(ctx, client.Subscribe(ctx, table))
 }
 
 // can't call this method directly.
