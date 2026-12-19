@@ -468,12 +468,12 @@ func (tableScan *TableScan) retireReaderMembership(proc *process.Process) {
 	bypass := request.Membership.Bypass
 	active := false
 	for i := range tableScan.ctr.domainProbes {
-		if bypass {
+		if bypass && !tableScan.ctr.domainOnlyReader {
 			tableScan.ctr.domainProbes[i].pass = true
 		}
 		active = active || !tableScan.ctr.domainProbes[i].pass
 	}
-	if active && !tableScan.domainOnlyReadKeepsMost() {
+	if active && !bypass && !tableScan.domainOnlyReadKeepsMost() {
 		return
 	}
 	tableScan.recordReaderMembershipStats()
@@ -490,7 +490,12 @@ func (tableScan *TableScan) retireReaderMembership(proc *process.Process) {
 	if tableScan.ctr.domainOnlyReader {
 		// Go back to the plain read. The request holds no cache pins, since
 		// every column it reads is owned.
-		tableScan.ctr.readerFilter, tableScan.ctr.domainOnlyReader = nil, false
+		tableScan.endDomainOnlyReader()
+		if bypass {
+			// The last block was read plainly too; its domains are still to
+			// be applied.
+			tableScan.ctr.membershipApplied = false
+		}
 		return
 	}
 	if len(tableScan.ctr.earlyColumns) == 0 {
@@ -498,6 +503,26 @@ func (tableScan *TableScan) retireReaderMembership(proc *process.Process) {
 			tableScan.ctr.earlyColumns = append(tableScan.ctr.earlyColumns, column)
 		}
 	}
+}
+
+// endDomainOnlyReader drops the request of a scan without filters. The output
+// batch keeps the rows gathered from the last block until the next read.
+func (tableScan *TableScan) endDomainOnlyReader() {
+	if tableScan.ctr.domainOnlyReader {
+		tableScan.ctr.readerFilter, tableScan.ctr.domainOnlyReader = nil, false
+		tableScan.ctr.freeGathered = true
+	}
+}
+
+// cleanOutput empties the output batch for the next read. The first plain read
+// after a domain-only one starts without the gathered rows' memory, which a
+// plain read would not have kept.
+func (tableScan *TableScan) cleanOutput(proc *process.Process) {
+	if tableScan.ctr.freeGathered {
+		tableScan.ctr.freeGathered = false
+		tableScan.ctr.buf.FreeColumns(tableScan.mp(proc))
+	}
+	tableScan.ctr.buf.CleanOnlyData()
 }
 
 func (tableScan *TableScan) recordReaderMembershipStats() {

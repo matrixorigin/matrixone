@@ -15,8 +15,11 @@
 package table_scan
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"hash/crc32"
+	"slices"
 	"strings"
 	"testing"
 
@@ -55,10 +58,13 @@ type storedBlocksReader struct {
 	blocks  []objectio.BlockInfo
 	columns int
 	deleted []uint64
-	next    int
-	plain   int
+	// deletedIn lists further deleted rows by block.
+	deletedIn map[int][]uint64
+	next      int
+	plain     int
 	// members counts the blocks whose domain test ran inside the reader.
 	members int
+	tested  map[int]bool
 	cache   batch.Batch
 }
 
@@ -89,6 +95,10 @@ func (r *storedBlocksReader) ReadWithFilter(ctx context.Context, _ []string, ear
 		timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "stored", out, &r.cache, mp, r.fs, early, filter)
 	if filter.Membership != nil && filter.Membership.InputRows > before {
 		r.members++
+		if r.tested == nil {
+			r.tested = make(map[int]bool)
+		}
+		r.tested[r.next-1] = true
 	}
 	return false, err
 }
@@ -104,7 +114,7 @@ func (r *storedBlocksReader) ApplyTombstones(context.Context, *objectio.Blockid,
 
 func (r *storedBlocksReader) GetTombstones(context.Context, *objectio.Blockid) (objectio.Bitmap, error) {
 	ret := objectio.GetReusableBitmap()
-	for _, row := range r.deleted {
+	for _, row := range append(slices.Clone(r.deleted), r.deletedIn[r.next-1]...) {
 		ret.Add(row)
 	}
 	return ret, nil
@@ -135,16 +145,34 @@ func writeStoredBlocks(tb testing.TB, fs fileservice.FileService, mp *mpool.MPoo
 			require.NoError(tb, vector.AppendBytes(input.Vecs[2], fmt.Appendf(nil, "payload of row %d", row), false, mp))
 		}
 		input.SetRowCount(rows)
-		writer := ioutil.ConstructWriter(0, []uint16{0, 1, 2}, -1, false, false, fs)
-		_, err := writer.WriteBatch(input)
-		require.NoError(tb, err)
-		_, _, err = writer.Sync(context.Background())
-		require.NoError(tb, err)
+		infos[block] = storeBlock(tb, fs, input)
 		input.Clean(mp)
-		stats := writer.GetObjectStats()
-		infos[block] = stats.ConstructBlockInfo(0)
 	}
 	return infos
+}
+
+// writeStoredBlock writes one block whose row i holds row(i).
+func writeStoredBlock(tb testing.TB, fs fileservice.FileService, mp *mpool.MPool, rows int, row func(i int) (int32, int32, []byte)) objectio.BlockInfo {
+	input := batch.NewWithTypes(domainOnlyTypes, mp)
+	defer input.Clean(mp)
+	for i := range rows {
+		key, value, payload := row(i)
+		require.NoError(tb, vector.AppendFixed(input.Vecs[0], key, false, mp))
+		require.NoError(tb, vector.AppendFixed(input.Vecs[1], value, false, mp))
+		require.NoError(tb, vector.AppendBytes(input.Vecs[2], payload, false, mp))
+	}
+	input.SetRowCount(rows)
+	return storeBlock(tb, fs, input)
+}
+
+func storeBlock(tb testing.TB, fs fileservice.FileService, input *batch.Batch) objectio.BlockInfo {
+	writer := ioutil.ConstructWriter(0, []uint16{0, 1, 2}, -1, false, false, fs)
+	_, err := writer.WriteBatch(input)
+	require.NoError(tb, err)
+	_, _, err = writer.Sync(context.Background())
+	require.NoError(tb, err)
+	stats := writer.GetObjectStats()
+	return stats.ConstructBlockInfo(0)
 }
 
 // domainOnlyScan is a scan without filters whose key is tested against the
@@ -172,7 +200,11 @@ func domainOnlyScan(tb testing.TB, proc *process.Process, columns, members int) 
 }
 
 func domainOnlyProcess(tb testing.TB) *process.Process {
-	proc := testutil.NewProcessWithOwnedMPool(tb, "", mpool.MustNewZero())
+	return domainOnlyProcessWithPool(tb, mpool.MustNewZero())
+}
+
+func domainOnlyProcessWithPool(tb testing.TB, mp *mpool.MPool) *process.Process {
+	proc := testutil.NewProcessWithOwnedMPool(tb, "", mp)
 	proc.SetMessageBoard(message.NewMessageBoard())
 	generation, err := process.MustNewExecutionResourceBudget(64<<20, 64<<20).OpenGeneration(1)
 	require.NoError(tb, err)
@@ -263,6 +295,100 @@ func TestDomainOnlyReaderMatchesPlainRead(t *testing.T) {
 				require.Equal(t, tc.blocks-tc.inReader, reader.plain)
 			} else {
 				require.Zero(t, reader.plain)
+			}
+		})
+	}
+}
+
+// A scan without filters must run in the memory its plain read needs. The
+// plain read frees a varlen column before it copies the next block's, so the
+// reader must not hold the rows it gathered from one block while it makes room
+// for the next, nor leave them to a plain read that follows.
+func TestDomainOnlyReaderKeepsPlainReadCapacity(t *testing.T) {
+	const (
+		rows  = 8192
+		keys  = 1000
+		large = 1 << 10
+	)
+	// payload is the length of a row's varchar: the kept rows (key < 40) hold
+	// nearly all bytes of a block, and each block holds more than the last.
+	payload := func(block, key int) int {
+		if key < 40 {
+			return large * (8 + block)
+		}
+		return 30
+	}
+	for _, tc := range []struct {
+		name     string
+		capacity int64
+		members  int // 40 when zero
+		// deleted rows make the reader decline a block.
+		deleted map[int][]uint64
+		// inReader is the number of blocks the reader tests, plain the number
+		// read without a reader request.
+		inReader, plain int
+	}{
+		{name: "room to spare", capacity: 64 << 20, inReader: 4},
+		{name: "room for the plain read only", capacity: 5 << 20, inReader: 2, plain: 2},
+		{name: "a declined block inherits no gathered rows", capacity: 5 << 20, deleted: map[int][]uint64{1: {7}}, inReader: 2, plain: 1},
+		{name: "plain reads after a domain that keeps half the rows", capacity: 64 << 20, members: 500, inReader: 1, plain: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setup := domainOnlyProcess(t)
+			fs := testutil.NewSharedFS()
+			infos := make([]objectio.BlockInfo, 4)
+			for block := range infos {
+				infos[block] = writeStoredBlock(t, fs, setup.Mp(), rows, func(i int) (int32, int32, []byte) {
+					key := i % keys
+					return int32(key), int32(block*rows + i), bytes.Repeat([]byte{byte('a' + block)}, payload(block, key))
+				})
+			}
+			run := func(plain bool) (out []string, held map[int]int64, reader *storedBlocksReader) {
+				held = make(map[int]int64)
+				mp, err := mpool.NewMPool("domain_only_capacity", tc.capacity, mpool.NoFixed)
+				require.NoError(t, err)
+				proc := domainOnlyProcessWithPool(t, mp)
+				scan, domain := domainOnlyScan(t, proc, 3, max(tc.members, 40))
+				t.Cleanup(scan.Release)
+				defer domain.Close()
+				reader = &storedBlocksReader{fs: fs, blocks: infos, columns: 3, deletedIn: tc.deleted}
+				scan.Reader = reader
+				if plain {
+					scan.Reader = &eagerSelectionTestReader{Reader: reader}
+				}
+				defer scan.Free(proc, false, nil)
+				require.NoError(t, scan.Prepare(proc))
+				for {
+					result, err := vm.Exec(scan, proc)
+					require.NoError(t, err, "plain=%v block %d", plain, reader.next)
+					if result.Batch == nil {
+						break
+					}
+					held[reader.next-1] = scan.ctr.scanMP.CurrNB()
+					for row := range result.Batch.RowCount() {
+						out = append(out, fmt.Sprint(
+							vector.GetFixedAtNoTypeCheck[int32](result.Batch.Vecs[0], row),
+							vector.GetFixedAtNoTypeCheck[int32](result.Batch.Vecs[1], row),
+							crc32.ChecksumIEEE(result.Batch.Vecs[2].GetBytesAt(row))))
+					}
+				}
+				deleted := 0
+				for _, d := range tc.deleted {
+					deleted += len(d)
+				}
+				require.EqualValues(t, len(infos)*rows-deleted, scan.OpAnalyzer.GetOpStats().InputRows, "every live row is read once")
+				return out, held, reader
+			}
+			want, wantHeld, _ := run(true)
+			got, held, reader := run(false)
+			require.NotEmpty(t, want)
+			require.Equal(t, want, got)
+			require.Equal(t, tc.inReader, reader.members)
+			require.Equal(t, tc.plain, reader.plain)
+			for block, bytes := range held {
+				if !reader.tested[block] {
+					require.LessOrEqual(t, bytes, wantHeld[block], "block %d was read plainly", block)
+				}
 			}
 		})
 	}

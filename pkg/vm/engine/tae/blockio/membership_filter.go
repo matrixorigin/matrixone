@@ -68,6 +68,18 @@ func canReadMembership(ctx context.Context, info *objectio.BlockInfo,
 	return member.PredicateColumns != nil || len(early) > 0
 }
 
+// declineMembership frees the stage's scratch before a block is read another
+// way. A scan without filters then reads plainly, and must not need more memory
+// than a scan without the stage: the rows gathered from earlier blocks go too.
+func declineMembership(request *engine.ReaderFilterRequest, output *batch.Batch, mp *mpool.MPool) {
+	if request.MembershipOnly() && request.HoldsMembershipScratch() {
+		for _, v := range output.Vecs {
+			v.Free(v.MPool())
+		}
+	}
+	request.FreeMembership(mp)
+}
+
 // blockDataReadMembership runs after the ordinary reader established identity
 // visibility. It never repeats or releases the caller's tombstone lookup.
 func blockDataReadMembership(ctx context.Context, info *objectio.BlockInfo,
@@ -76,7 +88,7 @@ func blockDataReadMembership(ctx context.Context, info *objectio.BlockInfo,
 	request *engine.ReaderFilterRequest, preFilterRows *int) (handled bool, retErr error) {
 	defer func() {
 		if !handled {
-			request.FreeMembership(mp)
+			declineMembership(request, output, mp)
 		}
 	}()
 	member := request.Membership

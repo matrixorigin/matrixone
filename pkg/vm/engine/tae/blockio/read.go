@@ -1100,7 +1100,7 @@ func blockDataReadWithFilter(
 	stageMembership := phyAddrColumnPos < 0 && orderByLimit == nil && ds != nil && len(outputBat.ExtraBuf()) == 0 &&
 		canReadMembership(ctx, info, columns, colTypes, storageSelectRows, earlyColumns, applyFilter)
 	if !stageMembership {
-		applyFilter.FreeMembership(mp)
+		declineMembership(applyFilter, outputBat, mp)
 	}
 	if storageSelectRows != nil && !storageSelectRows.IsEmpty() &&
 		!info.IsAppendable() && orderByLimit != nil && !orderByLimit.OrderedLimit {
@@ -1171,11 +1171,14 @@ func blockDataReadWithFilter(
 					return memberErr
 				}
 			} else {
-				applyFilter.FreeMembership(mp)
+				declineMembership(applyFilter, outputBat, mp)
 			}
 		}
 
-		if applyFilter.Select != nil && applyFilter.OutputAllocation != nil && !applyFilter.PublishSelection && !info.IsAppendable() && tombstones.IsEmpty() && phyAddrColumnPos < 0 && orderByLimit == nil && len(outputBat.ExtraBuf()) == 0 && scopedOwnedColumns(applyFilter, len(outputBat.Vecs)) {
+		// Without predicates there is nothing to select on borrowed columns:
+		// read the block as a scan without a request does.
+		plain := applyFilter.MembershipOnly()
+		if !plain && applyFilter.Select != nil && applyFilter.OutputAllocation != nil && !applyFilter.PublishSelection && !info.IsAppendable() && tombstones.IsEmpty() && phyAddrColumnPos < 0 && orderByLimit == nil && len(outputBat.ExtraBuf()) == 0 && scopedOwnedColumns(applyFilter, len(outputBat.Vecs)) {
 			defer tombstones.Release()
 			return blockDataReadScopedOwned(ctx, info, columns, colTypes, earlyColumns, policy, outputBat, mp, fs, applyFilter, preFilterRows)
 		}
@@ -1183,7 +1186,7 @@ func blockDataReadWithFilter(
 		if info.IsAppendable() {
 			visibilityTS = &ts
 		}
-		if applyFilter.Select != nil && applyFilter.OutputAllocation != nil && !info.IsAppendable() && tombstones.IsEmpty() && phyAddrColumnPos < 0 && orderByLimit == nil {
+		if !plain && applyFilter.Select != nil && applyFilter.OutputAllocation != nil && !info.IsAppendable() && tombstones.IsEmpty() && phyAddrColumnPos < 0 && orderByLimit == nil {
 			idxes := make([]uint16, len(earlyColumns))
 			typs := make([]types.Type, len(earlyColumns))
 			dest := make([]*vector.Vector, len(earlyColumns))

@@ -1497,6 +1497,18 @@ func (r *ReaderFilterRequest) MembershipScratch(width int, mp *mpool.MPool) (*Re
 	return s, nil
 }
 
+// MembershipOnly reports whether the request exists only for its membership: a
+// scan without filters, whose other reads are plain ones.
+func (r *ReaderFilterRequest) MembershipOnly() bool {
+	return r != nil && r.Membership != nil && r.Membership.PredicateColumns != nil && len(r.Membership.PredicateColumns) == 0
+}
+
+// HoldsMembershipScratch reports whether a block went through the membership
+// stage since the scratch was last freed.
+func (r *ReaderFilterRequest) HoldsMembershipScratch() bool {
+	return r != nil && r.Membership != nil && r.Membership.scratch != nil
+}
+
 // View returns column's predicate view, empty, of type typ. A view of
 // another type or pool is freed and replaced. Reusing one per scan, instead
 // of allocating and freeing one per block, keeps the pool's accounting out of

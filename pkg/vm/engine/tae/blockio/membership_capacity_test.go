@@ -360,3 +360,103 @@ func TestMembershipScratchDoesNotStarveOutput(t *testing.T) {
 		})
 	}
 }
+
+// A block that a membership-only request does not read through its stage must
+// fit in the memory of a plain read, whatever the stage did before.
+func TestMembershipOnlyDeclineKeepsPlainReadCapacity(t *testing.T) {
+	const rows, small, large = 8, 64, 3 << 20 / 8
+	ctx := context.Background()
+	fs := testutil.NewSharedFS()
+	setup := mpool.MustNewZero()
+	typs := []types.Type{types.T_int32.ToType(), types.T_text.ToType(), types.T_text.ToType()}
+	seqnums := []uint16{0, 1, 2}
+	store := func(first, second int) objectio.BlockInfo {
+		input := batch.NewWithTypes(typs, setup)
+		defer input.Clean(setup)
+		for row := range rows {
+			require.NoError(t, vector.AppendFixed(input.Vecs[0], int32(row), false, setup))
+			require.NoError(t, vector.AppendBytes(input.Vecs[1], []byte(strings.Repeat("a", first)), false, setup))
+			require.NoError(t, vector.AppendBytes(input.Vecs[2], []byte(strings.Repeat("b", second)), false, setup))
+		}
+		input.SetRowCount(rows)
+		writer := ioutil.ConstructWriter(0, seqnums, -1, false, false, fs)
+		_, err := writer.WriteBatch(input)
+		require.NoError(t, err)
+		_, _, err = writer.Sync(ctx)
+		require.NoError(t, err)
+		stats := writer.GetObjectStats()
+		return stats.ConstructBlockInfo(0)
+	}
+	type block struct {
+		first, second int
+		declined      bool
+	}
+	for _, tc := range []struct {
+		name   string
+		blocks []block
+	}{
+		// The stage keeps the second column's memory from the first block on;
+		// a plain read would have dropped it at the second.
+		{"rows gathered earlier", []block{{small, large, false}, {small, small, false}, {large, small, true}}},
+		{"consecutive declined blocks", []block{{large, small, true}, {large + large/8, small, true}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			infos := make([]objectio.BlockInfo, len(tc.blocks))
+			for i, b := range tc.blocks {
+				infos[i] = store(b.first, b.second)
+			}
+			for _, plain := range []bool{true, false} {
+				mp, err := mpool.NewMPool("membership_only", 5<<20, mpool.NoFixed)
+				require.NoError(t, err)
+				output, cache := batch.NewWithTypes(typs, mp), batch.NewWithVectors(4)
+				handled := 0
+				request := &engine.ReaderFilterRequest{
+					OutputAllocation: mp,
+					ColumnUses:       []engine.ReaderColumnUse{engine.ReaderColumnOwned, engine.ReaderColumnOwned, engine.ReaderColumnOwned},
+					Apply: func(*batch.Batch, []int) (engine.ReaderFilterResult, error) {
+						t.Fatal("a scan without filters has nothing to apply")
+						return engine.ReaderFilterResult{}, nil
+					},
+					Select: func(*batch.Batch, []int) (engine.ReaderFilterResult, error) {
+						return engine.ReaderFilterResult{All: true}, nil
+					},
+					Membership: &engine.ReaderMembershipFilter{
+						Columns: []int{0}, PredicateColumns: []int{}, PredicatesTotal: true,
+						Select: func(*batch.Batch, []int) (engine.ReaderFilterResult, error) {
+							handled++
+							return engine.ReaderFilterResult{Sels: []int64{0, 1, 2, 3, 4, 5, 6}}, nil
+						},
+					},
+				}
+				staged := 0
+				for i, b := range tc.blocks {
+					output.CleanOnlyData()
+					want := rows
+					if plain {
+						err = BlockDataRead(ctx, &infos[i], &blockReadTestDataSource{}, seqnums, typs, -1, timestamp.Timestamp{}, nil, nil,
+							objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "membership-only", output, cache, mp, fs)
+					} else {
+						request.Membership.Bypass = b.declined
+						if !b.declined {
+							staged++
+							want--
+						}
+						_, err = BlockDataReadWithFilter(ctx, &infos[i], &blockReadTestDataSource{}, seqnums, typs, -1, timestamp.Timestamp{}, nil, nil,
+							objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "membership-only", output, cache, mp, fs, []int{0, 1, 2}, request)
+					}
+					require.NoError(t, err, "plain=%v block %d", plain, i)
+					require.Equal(t, want, output.RowCount())
+					require.Len(t, output.Vecs[1].GetBytesAt(want-1), b.first)
+					require.Len(t, output.Vecs[2].GetBytesAt(want-1), b.second)
+				}
+				require.Equal(t, staged, handled)
+				request.FreeMembership(mp)
+				output.Clean(mp)
+				cache.FreeColumns(mp)
+				require.Zero(t, mp.CurrNB())
+				mpool.DeleteMPool(mp)
+			}
+		})
+	}
+	require.Zero(t, setup.CurrNB())
+}
