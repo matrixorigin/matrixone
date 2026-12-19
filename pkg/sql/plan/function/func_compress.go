@@ -19,25 +19,16 @@ import (
 	"compress/flate"
 	"encoding/binary"
 	"io"
-	"math"
 
 	flatev2 "github.com/klauspost/compress/flate"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	releasedflate "github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/flate"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 type sqlDeflateWriter interface {
 	io.WriteCloser
 	Reset(io.Writer)
-}
-
-// Compress preserves the exact byte stream written by released 4.2 binaries.
-func Compress(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
-	return compressVector(parameters, result, length, selectList, math.MaxUint32, func(dst io.Writer) (sqlDeflateWriter, error) {
-		return releasedflate.NewWriter(dst), nil
-	})
 }
 
 // CompressV2 writes raw DEFLATE using the published V2 encoder and level.
@@ -79,9 +70,8 @@ func compressVector(parameters []*vector.Vector, result vector.FunctionResultWra
 	}, selectList)
 }
 
-// Uncompress decodes the shared frame. SQL overloads retain their distinct
-// result types (VARCHAR for UNCOMPRESS and BLOB for UNCOMPRESS_V2).
-func Uncompress(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+// UncompressV2 accepts only complete raw DEFLATE frames from COMPRESS_V2.
+func UncompressV2(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
 	var src bytes.Reader
 	var dst []byte
 	var probe [1]byte
