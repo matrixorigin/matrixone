@@ -1277,10 +1277,8 @@ func (s *service) adoptRemoteHandoffLockTableRefs(
 		holder := replacement.lockHolders[bind.Group]
 		if holder != nil {
 			recordedBind, holdsTable := holder.tableBinds[bind.Table]
-			_, ownsRef := holder.tableBindIntents[bind.Table]
-			if holdsTable && recordedBind.Equal(bind) && !ownsRef {
-				holder.tableBindIntents[bind.Table] = bindIntent{LockTable: recordedBind}
-				adopted = true
+			if holdsTable && recordedBind.Equal(bind) {
+				adopted = replacement.lockTableBindTouched(recordedBind)
 			}
 		}
 		replacement.Unlock()
@@ -1580,7 +1578,6 @@ func (s *service) acquireRemoteTxnBindRef(txn *activeTxn, bind pb.LockTable, adm
 			}
 			if _, held := holder.tableBinds[bind.Table]; !held {
 				recorded.shared = true
-				holder.tableBindIntents[bind.Table] = recorded
 			}
 			return true
 		}
@@ -1655,7 +1652,12 @@ func (s *service) tryRetireBindIntentLocked(txn *activeTxn, bind pb.LockTable) b
 		return false
 	}
 	delete(txn.bindReplacements, key)
-	delete(txn.lockHolders[bind.Group].tableBindIntents, bind.Table)
+	h := txn.lockHolders[bind.Group]
+	// The transaction outlives a retired first intent. Release its RPC context too.
+	if h.tableBindIntents[bind.Table] == &txn.firstIntent {
+		txn.firstIntent = bindIntent{}
+	}
+	delete(h.tableBindIntents, bind.Table)
 	s.mu.Lock()
 	s.releaseRemoteBindRefLocked(bind)
 	s.mu.Unlock()

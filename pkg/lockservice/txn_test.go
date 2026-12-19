@@ -562,16 +562,18 @@ func TestLockTableBindTouchedTracksFenceIntentOnly(t *testing.T) {
 		defer reuse.Free(txn, nil)
 
 		bind := pb.LockTable{Group: 0, Table: 1, ServiceID: "s1", Version: 1}
-		assert.True(t, txn.lockTableBindTouched(bind))
-		assert.False(t, txn.lockTableBindTouched(bind))
-
-		h := txn.getHoldLocksLocked(bind.Group)
-		assert.Empty(t, h.tableBinds)
-		assert.Equal(t, bind, h.tableBindIntents[bind.Table].LockTable)
+		otherTable, otherGroup := bind, bind
+		otherTable.Table++
+		otherGroup.Group++
+		for _, current := range []pb.LockTable{bind, otherTable, otherGroup} {
+			require.True(t, txn.lockTableBindTouched(current))
+			require.False(t, txn.lockTableBindTouched(current))
+			assert.Empty(t, txn.lockHolders[current.Group].tableBinds)
+		}
 
 		refs := make(map[uint32]map[uint64]uint64)
 		txn.incLockTableRef(refs, bind.ServiceID)
-		assert.Equal(t, uint64(1), refs[bind.Group][bind.Table])
+		assert.Equal(t, map[uint32]map[uint64]uint64{0: {1: 1, 2: 1}, 1: {1: 1}}, refs)
 
 		changed := bind
 		changed.Version++
@@ -580,6 +582,8 @@ func TestLockTableBindTouchedTracksFenceIntentOnly(t *testing.T) {
 
 		txn.reset()
 		assert.Empty(t, txn.lockHolders)
+		require.True(t, txn.lockTableBindTouched(changed))
+		assert.Equal(t, []pb.LockTable{changed}, txn.lockTableBindsLocked())
 	})
 }
 
