@@ -1,8 +1,14 @@
 # 4.2.9 升级前后核对 UNCOMPRESS 派生数据
 
-修复版从第一次执行开始读取完整的 DEFLATE 流。旧版可能把合法输入算成 NULL，
-例如解压 40000 个 A。尾随字节、截断、长度不符或解压长度超过 64 MiB 的输入
-会返回 NULL。函数编号和压缩格式不变，已有压缩数据无需重新编码。
+函数编号和重载序号不变。升级后，已有表达式和新 SQL 的 `COMPRESS` 都写入
+MySQL 格式（四字节小端长度和 zlib 流）。`UNCOMPRESS` 返回 BLOB，先读 zlib，
+失败时再读旧版原始 DEFLATE。已有压缩数据无需重新编码。旧版无法读取新写入的 zlib 数据。
+两个函数对空字符串都返回空字符串。`UNCOMPRESSED_LENGTH` 对不超过四字节的非 NULL
+输入返回 0，否则读取长度前缀的低 30 位。
+
+旧版可能把合法输入算成 NULL，例如解压 40000 个 A。修复版读取完整的压缩流，
+忽略流结束后的附加字节。zlib 的长度前缀是输出容量，原始 DEFLATE 的长度必须与实际
+输出一致。截断、声明容量超过 64 MiB 或输出超过声明容量时返回 NULL。
 
 **恢复业务前必须核对持久化结果。** 旧行的 STORED 生成列和索引仍可同时保存旧值，
 所以仅比较索引和全表扫描会漏报。只在查询时解压且未保存计算结果的表无需迁移。
@@ -11,12 +17,12 @@
 
 按租户执行以下查询，并用 `SHOW CREATE TABLE` 保存完整定义和索引。查询只提供候选，
 还要检查间接引用、虚拟列上的索引、CHECK、默认表达式和应用自行物化的结果。
-仅使用 `UNCOMPRESS_V2` 的表达式不受此次修复影响。
+仅使用 `COMPRESS_V2` 和 `UNCOMPRESS_V2` 的表达式不受此次修复影响。
 
 ```sql
 SELECT table_schema, table_name, column_name, generation_expression
 FROM information_schema.columns
-WHERE LOWER(generation_expression) LIKE '%uncompress%';
+WHERE LOWER(generation_expression) LIKE '%compress%';
 ```
 
 停止业务读写、后台写入及下游同步，记录行数和主键，完整停机并保留可恢复的旧版备份。
