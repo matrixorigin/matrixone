@@ -2824,7 +2824,7 @@ func preparedExecutionExprType(
 		}
 		return preparedType, false, false, nil
 	case *plan.Expr_Col:
-		if source := expr.GetPreparedNumeric().GetStringDomainSource(); source != nil {
+		if source := stringDomainWitness(expr); source != nil {
 			return preparedExecutionExprType(ctx, source, lookup)
 		}
 		return preparedType, false, false, nil
@@ -2927,7 +2927,7 @@ func preparedRegexpMarkerOperand(expr *Expr) bool {
 	if _, marker := preparedParamPosition(expr); marker {
 		return true
 	}
-	if source := expr.GetPreparedNumeric().GetStringDomainSource(); source != nil {
+	if source := stringDomainWitness(expr); source != nil {
 		_, marker := preparedParamPosition(source)
 		return marker
 	}

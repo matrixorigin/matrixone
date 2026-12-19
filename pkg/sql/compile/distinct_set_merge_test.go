@@ -34,6 +34,24 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestAutoLocalSpillTargetTracksHeadroom(t *testing.T) {
+	c := newDistinctSetTestCompile(t)
+	t.Cleanup(c.proc.Free)
+	c.pn = &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{StmtType: plan.Query_SELECT}}}
+	setOwnedSetMembershipTestBudget(t, c, 4<<30)
+	budget, err := c.proc.GetExecutionResourceBudget()
+	require.NoError(t, err)
+	initial := c.autoLocalSpillTarget()
+	require.Positive(t, initial)
+	func() {
+		hold, err := budget.ReserveTransientMemory(4 << 30)
+		require.NoError(t, err)
+		defer hold.Release()
+		require.Zero(t, c.autoLocalSpillTarget(), "a worker minimum is not a grant")
+	}()
+	require.Equal(t, initial, c.autoLocalSpillTarget())
+}
+
 func TestCompileParallelUnionDistinct(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -42,7 +60,8 @@ func TestCompileParallelUnionDistinct(t *testing.T) {
 	}{
 		{"eligible", nil, 4},
 		{"budget caps owners", func(_ *Compile, n *plan.Node, _ []*Scope) { n.SpillMem = 256 << 20 }, 2},
-		{"auto unchanged", func(_ *Compile, n *plan.Node, _ []*Scope) { n.SpillMem = 0 }, 1},
+		{"auto bounded by headroom", func(_ *Compile, n *plan.Node, _ []*Scope) { n.SpillMem = 0 }, 2},
+		{"auto small output", func(_ *Compile, n *plan.Node, _ []*Scope) { n.SpillMem, n.Stats.Outcnt = 0, 1 }, 1},
 		{"small explicit unchanged", func(_ *Compile, n *plan.Node, _ []*Scope) { n.SpillMem = 255 << 20 }, 1},
 		{"max dop", func(c *Compile, _ *plan.Node, _ []*Scope) {
 			c.pn = &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{MaxDop: 2}}}
@@ -71,10 +90,14 @@ func TestCompileParallelUnionDistinct(t *testing.T) {
 			for _, s := range input {
 				s.NodeInfo.Addr = c.addr
 			}
-			node := &plan.Node{NodeType: plan.Node_UNION, SpillMem: 512 << 20, Stats: &plan.Stats{Dop: 16},
+			node := &plan.Node{NodeType: plan.Node_UNION, SpillMem: 512 << 20, Stats: &plan.Stats{Dop: 16, Outcnt: 32 << 20},
 				ProjectList: []*plan.Expr{plan2.GetColExpr(types.T_int64.ToType().PlanType(), 0, 0)}}
 			if tc.edit != nil {
 				tc.edit(c, node, input)
+			}
+			if node.SpillMem == 0 {
+				c.pn = &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{StmtType: plan.Query_SELECT, Nodes: []*plan.Node{node}}}}
+				setOwnedSetMembershipTestBudget(t, c, 2560<<20)
 			}
 			before := proto.Clone(node)
 			result := c.compileUnion(node, input[:1], input[1:], false)
@@ -96,7 +119,11 @@ func TestCompileParallelUnionDistinct(t *testing.T) {
 			for i, owner := range result[0].PreScopes {
 				g := owner.RootOp.GetOperatorBase().GetChildren(0).(*group.Group)
 				thresholdSum += g.SpillMem
-				require.GreaterOrEqual(t, g.SpillMem, int64(128<<20))
+				if node.SpillMem == 0 {
+					require.Zero(t, g.SpillMem, "keep live adaptive group admission")
+				} else {
+					require.GreaterOrEqual(t, g.SpillMem, int64(128<<20))
+				}
 				require.True(t, g.IsFirst)
 				require.Len(t, owner.Proc.Reg.MergeReceivers, 2)
 				if i != 0 {
@@ -292,6 +319,35 @@ func TestCompileParallelDistinctSetMergesWorkerResults(t *testing.T) {
 			result[0].release()
 			c.proc.Free()
 		})
+	}
+}
+
+func TestIntersectProbeOwnershipRoundTrip(t *testing.T) {
+	local := engine.Node{Id: "local", Addr: "local:6001", Mcpu: 1}
+	c := newCompileForShuffleJoinTest(t, engine.Nodes{local})
+	t.Cleanup(c.proc.Free)
+	leaf := func() *Scope { return newRemoteMergeInputForTest(c, local, 0) }
+	for _, shared := range []bool{false, true} {
+		node := newParallelDistinctSetTestNode(plan.Node_INTERSECT)
+		node.Stats.HashmapStats.Shuffle = shared
+		root := c.compileMinusAndIntersect(node, []*Scope{leaf(), leaf()}, []*Scope{leaf(), leaf()}, node.NodeType)[0]
+		t.Cleanup(func() { root.FreeOperator(c); root.release() })
+		data, err := encodeScope(root)
+		require.NoError(t, err)
+		remote, err := decodeScope(data, c.proc, true, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { remote.FreeOperator(c); remote.release() })
+		for _, s := range []*Scope{root, remote} {
+			if !shared {
+				require.False(t, s.RootOp.(*intersect.Intersect).SharedProbe)
+				continue
+			}
+			require.Len(t, s.PreScopes, 2)
+			for _, owner := range s.PreScopes {
+				arg := owner.RootOp.GetOperatorBase().GetChildren(0).(*intersect.Intersect)
+				require.True(t, arg.SharedProbe)
+			}
+		}
 	}
 }
 

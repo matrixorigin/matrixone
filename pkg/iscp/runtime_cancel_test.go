@@ -580,3 +580,47 @@ func mustEncodeRuntimeJobSpec(t *testing.T) []byte {
 	require.NoError(t, err)
 	return encodeJSONRows(t, []string{spec})[0]
 }
+
+func TestCNJobFenceDrainsPublishedReplacementBeforeReturning(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const cn = "drain-published-replacement"
+		key := NewJobRuntimeKey(1, 2, "index_replaced", 7)
+		old, current, next := newRuntimeTestExecutor(), newRuntimeTestExecutor(), newRuntimeTestExecutor()
+		old.cnUUID, current.cnUUID, next.cnUUID = cn, cn, cn
+		defer func() {
+			RemoveCNJobFence(cn, key)
+			UnregisterExecutorRuntime(cn, current)
+			UnregisterExecutorRuntime(cn, next)
+		}()
+		RegisterExecutorRuntime(cn, old)
+		RegisterExecutorRuntime(cn, current)
+		UnregisterExecutorRuntime(cn, old)
+		consumer, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		h, ok := current.RegisterRunningConsumer(key, key.JobID, 1, cancel, nil)
+		require.True(t, ok)
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		done := make(chan error, 1)
+		go func() {
+			done <- old.CancelAndDrainJobConsumer(ctx, key.AccountID, key.TableID, key.JobName, key.JobID)
+		}()
+		synctest.Wait()
+		require.ErrorIs(t, consumer.Err(), context.Canceled)
+		select {
+		case <-done:
+			t.Fatal("drain returned before the replacement consumer exited")
+		default:
+		}
+		// Registration must be able to proceed while the drain waits, and a
+		// later generation must inherit the fence before admitting consumers.
+		RegisterExecutorRuntime(cn, next)
+		_, ok = next.RegisterRunningConsumer(key, key.JobID, 2, func() {}, nil)
+		require.False(t, ok)
+		current.UnregisterRunningConsumer(h)
+		require.NoError(t, <-done)
+		old.RemoveJobFence(key)
+		require.False(t, next.IsJobFenced(key))
+		require.False(t, old.RenewJobFence(key, time.Minute))
+	})
+}
