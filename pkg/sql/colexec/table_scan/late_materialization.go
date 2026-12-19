@@ -200,6 +200,9 @@ func (tableScan *TableScan) recordMembershipKeyInput(bat *batch.Batch, loaded, p
 }
 
 func (tableScan *TableScan) recordLateInput(bat *batch.Batch) {
+	if len(tableScan.ctr.lateColumns) == 0 {
+		return
+	}
 	// The rows were already counted when the early columns were filtered. A
 	// zero-row view adds only the bytes materialized for surviving rows.
 	view := tableScan.batchColumnView(bat, tableScan.ctr.lateColumns, 0)

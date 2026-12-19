@@ -54,8 +54,50 @@ func uuids(cns []*CNServer) map[string]struct{} {
 }
 
 // fail/ok are concise helpers to report a failure/success for a CN uuid.
-func (h *cnHealthChecker) fail(uuid string) { h.reportFailure(uuid, uuid+"-addr") }
-func (h *cnHealthChecker) ok(uuid string)   { h.reportSuccess(uuid, uuid+"-addr") }
+func (h *cnHealthChecker) fail(uuid string) {
+	cn := &CNServer{uuid: uuid, addr: uuid + "-addr"}
+	if h == nil {
+		h.reportFailure(cn)
+		return
+	}
+	h.mu.Lock()
+	b := h.breakers[uuid]
+	if b != nil && !b.openUntil.IsZero() {
+		b.openUntil = h.now()
+		cn.healthGeneration = b.generation
+		cn.healthAttemptID = b.probeAttemptID
+	}
+	h.mu.Unlock()
+	if cn.healthAttemptID != 0 {
+		h.reportFailure(cn)
+		return
+	}
+	if candidates, _ := h.pick([]*CNServer{cn}); len(candidates) > 0 {
+		h.reportFailure(candidates[0])
+	}
+}
+func (h *cnHealthChecker) ok(uuid string) {
+	cn := &CNServer{uuid: uuid, addr: uuid + "-addr"}
+	if h == nil {
+		h.reportSuccess(cn)
+		return
+	}
+	h.mu.Lock()
+	b := h.breakers[uuid]
+	if b != nil && !b.openUntil.IsZero() {
+		b.openUntil = h.now()
+		cn.healthGeneration = b.generation
+		cn.healthAttemptID = b.probeAttemptID
+	}
+	h.mu.Unlock()
+	if cn.healthAttemptID != 0 {
+		h.reportSuccess(cn)
+		return
+	}
+	if candidates, _ := h.pick([]*CNServer{cn}); len(candidates) > 0 {
+		h.reportSuccess(candidates[0])
+	}
+}
 
 // newTestBreaker builds a breaker that trips on the first failure, so the
 // state-machine tests can focus on the cooldown/probe mechanics.
@@ -253,6 +295,7 @@ func TestCNHealthChecker_ProbeSlotReclaimedAfterWindow(t *testing.T) {
 	got, allBusy := h.pick(cns)
 	require.False(t, allBusy)
 	require.Len(t, got, 1)
+	expired := got[0]
 
 	// Probe never reported; before the window expires, no new probe.
 	clock.advance(time.Second * 14)
@@ -261,9 +304,15 @@ func TestCNHealthChecker_ProbeSlotReclaimedAfterWindow(t *testing.T) {
 
 	// After the probe window, the slot is reclaimed and a new probe granted.
 	clock.advance(time.Second * 2)
-	got, allBusy = h.pick(cns)
+	got, allBusy = h.pick([]*CNServer{{uuid: "cn1"}})
 	require.False(t, allBusy)
 	require.Len(t, got, 1)
+	h.reportFailure(expired)
+	h.reportSuccess(expired)
+	_, allBusy = h.pick(cns)
+	require.True(t, allBusy, "the replacement probe still owns the slot")
+	h.reportSuccess(got[0])
+	require.Zero(t, h.unhealthyCount())
 }
 
 func TestCNHealthChecker_ProbeFailureBacksOff(t *testing.T) {
@@ -295,6 +344,34 @@ func TestCNHealthChecker_ProbeFailureBacksOff(t *testing.T) {
 	clock.advance(time.Second * 1)
 	_, allBusy = h.pick(cns)
 	require.False(t, allBusy, "probe should be available at 10s")
+}
+
+func TestCNHealthChecker_ConcurrentFailuresDoNotExtendCooldown(t *testing.T) {
+	clock := newFakeClock()
+	h := newTestBreaker(clock)
+	attempts := make([]*CNServer, 0, 6)
+	for range 6 {
+		got, allBusy := h.pick([]*CNServer{{uuid: "cn1"}})
+		require.False(t, allBusy)
+		attempts = append(attempts, got[0])
+	}
+
+	h.reportFailure(attempts[0])
+	openUntil := h.breakers["cn1"].openUntil
+	for _, attempt := range attempts[1:] {
+		h.reportFailure(attempt)
+	}
+	require.Equal(t, openUntil, h.breakers["cn1"].openUntil)
+	require.Equal(t, 1, h.breakers["cn1"].consecutiveFailures)
+
+	clock.advance(5 * time.Second)
+	probe, allBusy := h.pick([]*CNServer{{uuid: "cn1"}})
+	require.False(t, allBusy)
+	// A late success from an ordinary connection cannot resolve the probe.
+	h.reportSuccess(attempts[1])
+	require.Equal(t, 1, h.unhealthyCount())
+	h.reportFailure(probe[0])
+	require.Equal(t, clock.Now().Add(10*time.Second), h.breakers["cn1"].openUntil)
 }
 
 func TestCNHealthChecker_CooldownBackoffCapped(t *testing.T) {
@@ -363,11 +440,11 @@ func TestCNHealthChecker_UnknownUUID(t *testing.T) {
 	)
 
 	// reportSuccess on a never-seen CN: no-op, no entry created.
-	h.ok("never-seen")
+	h.reportSuccess(&CNServer{uuid: "never-seen"})
 	require.Empty(t, h.breakers)
 	require.Equal(t, 0, h.unhealthyCount())
 
-	// reportFailure on a never-seen CN: creates and (threshold 1) trips it.
+	// An admitted attempt can trip a fresh CN at threshold 1.
 	h.fail("fresh")
 	require.Equal(t, 1, h.unhealthyCount())
 	_, allBusy := h.pick([]*CNServer{{uuid: "fresh"}})
@@ -410,6 +487,72 @@ func TestCNHealthChecker_SweepKeepsInFlightProbe(t *testing.T) {
 	// The probe succeeding still resolves the same entry.
 	h.ok("cn1")
 	require.Equal(t, 0, h.unhealthyCount())
+}
+
+func TestCNHealthChecker_SweepKeepsRecentOrdinaryAttempts(t *testing.T) {
+	clock := newFakeClock()
+	h := newCNHealthChecker(
+		withCNHealthClock(clock.Now),
+		withCNHealthFailThreshold(2),
+		withCNHealthCooldown(5*time.Second, 30*time.Second),
+		withCNHealthSweep(10*time.Minute, time.Second),
+	)
+
+	// Create a healthy entry, then start two ordinary connects just before
+	// its original idle deadline.
+	h.pick([]*CNServer{{uuid: "cn1"}})
+	clock.advance(10*time.Minute - time.Second)
+	first, _ := h.pick([]*CNServer{{uuid: "cn1"}})
+	second, _ := h.pick([]*CNServer{{uuid: "cn1"}})
+	clock.advance(2 * time.Second)
+	h.pick([]*CNServer{{uuid: "trigger"}})
+	require.Contains(t, h.breakers, "cn1")
+
+	// Both in-flight results must still reach the same breaker and trip it.
+	h.reportFailure(first[0])
+	h.reportFailure(second[0])
+	require.Equal(t, 2, h.breakers["cn1"].consecutiveFailures)
+	require.Equal(t, clock.Now().Add(5*time.Second), h.breakers["cn1"].openUntil)
+
+	// A genuinely idle entry is still reclaimed after its cooldown and TTL.
+	clock.advance(11 * time.Minute)
+	h.pick([]*CNServer{{uuid: "trigger"}})
+	require.NotContains(t, h.breakers, "cn1")
+}
+
+func TestCNHealthChecker_SweepKeepsLongOrdinaryAttempts(t *testing.T) {
+	clock := newFakeClock()
+	h := newCNHealthChecker(
+		withCNHealthClock(clock.Now),
+		withCNHealthFailThreshold(2),
+		withCNHealthCooldown(5*time.Second, 30*time.Second),
+		withCNHealthProbeWindow(30*time.Minute),
+		withCNHealthSweep(10*time.Minute, time.Second),
+	)
+	first, _ := h.pick([]*CNServer{{uuid: "cn1"}})
+	second, _ := h.pick([]*CNServer{{uuid: "cn1"}})
+	h.pick([]*CNServer{{uuid: "abandoned"}})
+	sweep := func() { h.pick([]*CNServer{{uuid: "trigger"}}) }
+
+	// Both ordinary attempts can still report after the idle TTL.
+	clock.advance(11 * time.Minute)
+	sweep()
+	require.Contains(t, h.breakers, "cn1")
+	h.reportFailure(first[0])
+	h.reportFailure(second[0])
+	require.Equal(t, 2, h.breakers["cn1"].consecutiveFailures)
+	require.Equal(t, clock.Now().Add(5*time.Second), h.breakers["cn1"].openUntil)
+
+	// A trip invalidates the old admissions. Their long budget must not
+	// keep the open breaker alive past its normal idle retention.
+	clock.advance(11 * time.Minute)
+	sweep()
+	require.NotContains(t, h.breakers, "cn1")
+	require.Contains(t, h.breakers, "abandoned")
+
+	clock.advance(9 * time.Minute)
+	sweep()
+	require.NotContains(t, h.breakers, "abandoned")
 }
 
 func TestCNHealthChecker_ConcurrentAccess(t *testing.T) {
