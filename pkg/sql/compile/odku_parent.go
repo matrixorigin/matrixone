@@ -44,21 +44,23 @@ func (c *Compile) compileODKUParents(checks []plan.ODKUForeignKeyCheck) []fklook
 		if check.ParentScan == nil {
 			continue
 		}
-		emptyParent := slices.ContainsFunc(check.ParentScan.FilterList, plan2.IsFalseExpr)
-		sourceFactory := c.compileTableSource(check.ParentScan)
 		input := make([]int32, len(check.OfferedCols))
 		for j, ref := range check.OfferedCols {
 			input[j] = ref.ColPos
 		}
+		if slices.ContainsFunc(check.ParentScan.FilterList, plan2.IsFalseExpr) {
+			parents = append(parents, fklookup.Constraint{
+				Index: i, Cols: check.ColIdxList, OfferedCols: input, EmptyParent: true,
+			})
+			continue
+		}
+		sourceFactory := c.compileTableSource(check.ParentScan)
 		parents = append(parents, fklookup.Constraint{
 			Index: i, Cols: check.ColIdxList,
 			OfferedCols: input,
 			ParentKeys:  check.ParentKeys, ChildKeys: check.ChildKeys,
-			PointLookup: !emptyParent && canProbeODKUParentKey(check),
+			PointLookup: canProbeODKUParentKey(check),
 			Visit: func(proc *process.Process, mp *mpool.MPool, account *mpool.AllocationAccount, key *vector.Vector, visit func(*batch.Batch) error) (err error) {
-				if emptyParent {
-					return nil
-				}
 				var filter *plan.Expr
 				if key != nil {
 					filter, err = readutil.ConstructInExpr(proc.Ctx, check.ParentScan.TableDef.Cols[0].Name, key)

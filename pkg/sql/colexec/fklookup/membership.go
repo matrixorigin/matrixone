@@ -38,6 +38,7 @@ type Constraint struct {
 	OfferedCols           []int32
 	ParentKeys, ChildKeys []*plan.Expr
 	PointLookup           bool
+	EmptyParent           bool // planner proved that no parent key can match
 	// A nil key visits all projected parent rows. A point visit returns at
 	// most one nonempty batch after verifying the predicate on visible rows.
 	Visit func(*process.Process, *mpool.MPool, *mpool.AllocationAccount, *vector.Vector, func(*batch.Batch) error) error
@@ -103,6 +104,9 @@ func (p *Membership) Lookup(proc *process.Process, bat *batch.Batch, row int, co
 		if bat.Vecs[pos].IsNull(uint64(row)) {
 			return true, nil // MATCH SIMPLE
 		}
+	}
+	if p.EmptyParent {
+		return false, nil // avoid opening the parent or evaluating comparison casts
 	}
 	if p.index == nil && p.PointLookup {
 		key := bat.Vecs[cols[0]]

@@ -8767,6 +8767,45 @@ func TestChildInsertLockKeyUsesParentDecimalType(t *testing.T) {
 	t.Fatal("decimal parent shared lock not found")
 }
 
+func TestInsertDecimalSelfForeignKeyCatalogEncodings(t *testing.T) {
+	for _, encoding := range []string{"zero_sentinel", "physical_table_id", "external_table_id"} {
+		t.Run(encoding, func(t *testing.T) {
+			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			table := mock.ctxt.tables["replace_fk_c"]
+			table.Cols[0].Typ = plan.Type{Id: int32(types.T_decimal64), Width: 10, Scale: 2}
+			table.Cols[1].Typ = plan.Type{Id: int32(types.T_decimal64), Width: 10, Scale: 3}
+			fk := DeepCopyFkey(table.Fkeys[0])
+			switch encoding {
+			case "zero_sentinel":
+				fk.ForeignTbl = 0
+			case "physical_table_id":
+				fk.ForeignTbl = table.TblId
+			case "external_table_id":
+				mock.ctxt.tables["replace_fk_p"].Cols[0].Typ = table.Cols[0].Typ
+			}
+			table.Fkeys = []*plan.ForeignKeyDef{fk}
+
+			pl, err := runOneStmt(mock, t, "INSERT INTO replace_fk_c VALUES (2.00, 1.000)")
+			require.NoError(t, err)
+			query := pl.GetQuery()
+			parentLookup := slices.ContainsFunc(query.Nodes, func(node *plan.Node) bool {
+				return node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_MARK
+			})
+			assert.Equal(t, encoding == "physical_table_id", parentLookup, "row-level FK parent lookup")
+			if encoding == "zero_sentinel" {
+				require.NotEmpty(t, query.DetectSqls)
+				require.Contains(t, query.DetectSqls[0], "except select distinct")
+			} else {
+				require.Empty(t, query.DetectSqls)
+				builder := NewQueryBuilder(plan.Query_INSERT, mock.CurrentContext(), false, true)
+				check, err := builder.bindODKUForeignKey(NewBindContext(builder, nil), table, fk, 0, nil, true)
+				require.NoError(t, err)
+				require.Equal(t, encoding == "external_table_id", slices.ContainsFunc(check.ParentScan.FilterList, IsFalseExpr))
+			}
+		})
+	}
+}
+
 func TestChildInsertChainsMultipleForeignKeyLocks(t *testing.T) {
 	mock := NewMockOptimizer(true, newPlanTestProcess(t))
 	child := mock.ctxt.tables["replace_fk_c"]
