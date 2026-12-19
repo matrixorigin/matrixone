@@ -507,6 +507,7 @@ func TestUniqueIndexWideBigIntDomainRangeSelectivity(t *testing.T) {
 			require.NotNil(t, idxScan, "narrow BIGINT range must select unique index uk_val without float64 cancellation")
 			require.Equal(t, "uk_val", idxScan.IndexScanInfo.IndexName)
 			require.True(t, idxScan.IndexScanInfo.IsUnique)
+			require.Equal(t, tc.tableCnt, idxScan.Stats.TableCnt)
 			require.Less(t, idxScan.Stats.Selectivity, 1e-4)
 			require.Equal(t, ExecTypeTP, GetExecType(p.GetQuery(), false, false),
 				"narrow unique-index range lookup must stay on the TP execution path")
