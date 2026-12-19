@@ -29,53 +29,40 @@ import (
 
 const mysqlCompressedLengthMask = uint32(0x3fffffff)
 
-func writeZlibCompressed(dst io.Writer, data []byte) error {
-	writer := zlib.NewWriter(dst)
-	written, err := writer.Write(data)
-	if err != nil {
-		_ = writer.Close()
-		return err
-	}
-	if written != len(data) {
-		_ = writer.Close()
-		return io.ErrShortWrite
-	}
-	return writer.Close()
-}
+// The vector copies each result before the next callback resets the buffer.
+// Do not retain a large backing array for the rest of the batch.
+const maxRetainedCompressBuffer = 1 << 20
 
 type mysqlCompressBuffer struct {
-	data []byte
-	max  int
+	// Do not embed Buffer: io.CopyBuffer must not bypass Write via ReadFrom.
+	buf bytes.Buffer
+	max int
+}
+
+func (b *mysqlCompressBuffer) reset(limit int) {
+	b.max = limit
+	b.buf.Reset()
+}
+
+func (b *mysqlCompressBuffer) releaseLarge() {
+	if b.buf.Cap() > maxRetainedCompressBuffer {
+		b.buf = bytes.Buffer{}
+	}
 }
 
 func (b *mysqlCompressBuffer) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	remaining := b.max - len(b.data)
-	if remaining <= 0 {
+	if len(p) > b.max-b.buf.Len() {
 		return 0, io.ErrShortWrite
 	}
-	written := len(p)
-	writeErr := error(nil)
-	if written > remaining {
-		written = remaining
-		writeErr = io.ErrShortWrite
-	}
-
-	needed := len(b.data) + written
-	if cap(b.data) < needed {
-		newCapacity := max(cap(b.data)*2, needed)
-		newCapacity = min(newCapacity, b.max)
-		grown := make([]byte, len(b.data), newCapacity)
-		copy(grown, b.data)
-		b.data = grown
-	}
-	b.data = append(b.data, p[:written]...)
-	return written, writeErr
+	return b.buf.Write(p)
 }
 
-func mysqlCompress(data []byte, maxResultSize int) ([]byte, error) {
+type mysqlCompressor struct {
+	out    mysqlCompressBuffer
+	writer *zlib.Writer
+}
+
+func (c *mysqlCompressor) compress(data []byte, maxResultSize int) ([]byte, error) {
 	if len(data) == 0 {
 		return []byte{}, nil
 	}
@@ -86,23 +73,39 @@ func mysqlCompress(data []byte, maxResultSize int) ([]byte, error) {
 		return nil, io.ErrShortBuffer
 	}
 
-	buf := mysqlCompressBuffer{max: maxResultSize}
+	c.out.reset(maxResultSize)
+	defer c.out.releaseLarge()
 	var header [4]byte
 	binary.LittleEndian.PutUint32(header[:], uint32(len(data)))
-	_, _ = buf.Write(header[:])
-
-	if err := writeZlibCompressed(&buf, data); err != nil {
+	_, _ = c.out.Write(header[:])
+	if c.writer == nil {
+		c.writer = zlib.NewWriter(&c.out)
+	} else {
+		c.writer.Reset(&c.out)
+	}
+	if err := writeZlibCompressed(c.writer, data); err != nil {
 		return nil, err
 	}
 
-	compressed := buf.data
+	compressed := c.out.buf.Bytes()
 	if compressed[len(compressed)-1] == ' ' {
-		if _, err := buf.Write([]byte{'.'}); err != nil {
+		if _, err := c.out.Write([]byte{'.'}); err != nil {
 			return nil, err
 		}
-		compressed = buf.data
 	}
-	return compressed, nil
+	return c.out.buf.Bytes(), nil
+}
+
+func writeZlibCompressed(writer *zlib.Writer, data []byte) error {
+	written, err := writer.Write(data)
+	closeErr := writer.Close()
+	if err != nil {
+		return err
+	}
+	if written != len(data) {
+		return io.ErrShortWrite
+	}
+	return closeErr
 }
 
 func compressedOriginalLength(data []byte, maxResultSize int) (uint32, error) {
@@ -123,9 +126,21 @@ func compressedOriginalLength(data []byte, maxResultSize int) (uint32, error) {
 	return originalLen, nil
 }
 
-func readCompressed(reader io.ReadCloser, maxResultSize int) ([]byte, error) {
-	buf := mysqlCompressBuffer{max: maxResultSize}
-	_, readErr := io.Copy(&buf, reader)
+type mysqlDecompressor struct {
+	src        bytes.Reader
+	out        mysqlCompressBuffer
+	zlibReader io.ReadCloser
+	rawReader  io.ReadCloser
+	scratch    []byte
+}
+
+func (d *mysqlDecompressor) readCompressed(reader io.ReadCloser, limit int) ([]byte, error) {
+	d.out.reset(limit)
+	defer d.out.releaseLarge()
+	if d.scratch == nil {
+		d.scratch = make([]byte, 32<<10)
+	}
+	_, readErr := io.CopyBuffer(&d.out, reader, d.scratch)
 	closeErr := reader.Close()
 	if readErr != nil {
 		return nil, readErr
@@ -133,61 +148,70 @@ func readCompressed(reader io.ReadCloser, maxResultSize int) ([]byte, error) {
 	if closeErr != nil {
 		return nil, closeErr
 	}
-	return buf.data, nil
+	return d.out.buf.Bytes(), nil
 }
 
-func mysqlUncompress(data []byte, maxResultSize int) ([]byte, error) {
-	if len(data) == 0 {
-		return []byte{}, nil
+func (d *mysqlDecompressor) readZlib(payload []byte, limit int) ([]byte, error) {
+	if d.zlibReader == nil {
+		// NewReader returns nil on an invalid header. Seed once with an
+		// empty stream so even an all-legacy batch only allocates one reader.
+		d.src.Reset([]byte{0x78, 0x9c, 3, 0, 0, 0, 0, 1})
+		var err error
+		d.zlibReader, err = zlib.NewReader(&d.src)
+		if err != nil {
+			return nil, err
+		}
 	}
-	originalLen, err := compressedOriginalLength(data, maxResultSize)
-	if err != nil {
+	d.src.Reset(payload)
+	if err := d.zlibReader.(zlib.Resetter).Reset(&d.src, nil); err != nil {
 		return nil, err
 	}
-	reader, err := zlib.NewReader(bytes.NewReader(data[4:]))
-	if err != nil {
-		return nil, err
-	}
-	// zlib's uncompress() treats the stored length as destination capacity and
-	// updates it to the actual output length. Match that MySQL behavior: shorter
-	// valid output is accepted, but output larger than the advertised length is
-	// rejected by the bounded writer.
-	return readCompressed(reader, int(originalLen))
+	// MySQL treats the advertised length as capacity, not an exact size.
+	return d.readCompressed(d.zlibReader, limit)
 }
 
-func legacyMatrixOneUncompress(data []byte, maxResultSize int) ([]byte, error) {
-	if len(data) == 0 {
-		return []byte{}, nil
+func (d *mysqlDecompressor) readLegacy(payload []byte, size int) ([]byte, error) {
+	// Rewind even if the zlib attempt emitted data before failing its checksum.
+	d.src.Reset(payload)
+	if d.rawReader == nil {
+		d.rawReader = flate.NewReader(&d.src)
+	} else if err := d.rawReader.(flate.Resetter).Reset(&d.src, nil); err != nil {
+		return nil, err
 	}
-	originalLen, err := compressedOriginalLength(data, maxResultSize)
+	decoded, err := d.readCompressed(d.rawReader, size)
 	if err != nil {
 		return nil, err
 	}
-	decompressed, err := readCompressed(flate.NewReader(bytes.NewReader(data[4:])), int(originalLen))
-	if err != nil {
-		return nil, err
-	}
-	if len(decompressed) != int(originalLen) {
+	if len(decoded) != size {
 		return nil, io.ErrUnexpectedEOF
 	}
-	return decompressed, nil
+	return decoded, nil
 }
 
 // Compress implements MySQL's 4-byte little-endian length prefix followed by
 // a zlib stream. MySQL appends a dot when the compressed data ends in a space
 // so storing the value in a CHAR column cannot trim part of the stream.
 func Compress(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	var c mysqlCompressor
 	return opUnaryBytesToBytesWithNullOnError(parameters, result, length, func(data []byte) ([]byte, error) {
-		return mysqlCompress(data, types.MaxBlobLen)
+		return c.compress(data, types.MaxBlobLen)
 	}, selectList)
 }
 
 // Uncompress decodes MySQL zlib frames and falls back to the released raw format.
 func Uncompress(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	var d mysqlDecompressor
 	return opUnaryBytesToBytesWithNullOnError(parameters, result, length, func(data []byte) ([]byte, error) {
-		decoded, err := mysqlUncompress(data, types.MaxBlobLen)
+		if len(data) == 0 {
+			return []byte{}, nil
+		}
+		size, err := compressedOriginalLength(data, types.MaxBlobLen)
 		if err != nil {
-			return legacyMatrixOneUncompress(data, types.MaxBlobLen)
+			return nil, err
+		}
+		decoded, err := d.readZlib(data[4:], int(size))
+		if err != nil {
+			return d.readLegacy(data[4:], int(size))
 		}
 		return decoded, nil
 	}, selectList)

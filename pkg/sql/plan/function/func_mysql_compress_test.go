@@ -31,6 +31,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Isolate each wire format for boundary tests and fuzzing without fallback.
+func mysqlCompress(data []byte, limit int) ([]byte, error) {
+	return new(mysqlCompressor).compress(data, limit)
+}
+
+func mysqlUncompress(data []byte, limit int) ([]byte, error) {
+	if len(data) == 0 {
+		return []byte{}, nil
+	}
+	size, err := compressedOriginalLength(data, limit)
+	if err != nil {
+		return nil, err
+	}
+	return new(mysqlDecompressor).readZlib(data[4:], int(size))
+}
+
+func legacyMatrixOneUncompress(data []byte, limit int) ([]byte, error) {
+	if len(data) == 0 {
+		return []byte{}, nil
+	}
+	size, err := compressedOriginalLength(data, limit)
+	if err != nil {
+		return nil, err
+	}
+	return new(mysqlDecompressor).readLegacy(data[4:], int(size))
+}
+
 func TestMySQLCompressFormatAndRoundTrip(t *testing.T) {
 	incompressible := make([]byte, 1<<18)
 	_, err := rand.New(rand.NewSource(1)).Read(incompressible)
@@ -112,7 +139,7 @@ func (w compressFailWriter) Write([]byte) (int, error) {
 
 func TestMySQLCompressFailuresAreBounded(t *testing.T) {
 	wantErr := errors.New("write failed")
-	require.ErrorIs(t, writeZlibCompressed(compressFailWriter{err: wantErr}, []byte("value")), wantErr)
+	require.ErrorIs(t, writeZlibCompressed(zlib.NewWriter(compressFailWriter{err: wantErr}), []byte("value")), wantErr)
 
 	var zeroLimit mysqlCompressBuffer
 	written, err := zeroLimit.Write(nil)
@@ -210,12 +237,12 @@ func (r *trackedReadCloser) Close() error {
 func TestReadCompressedClosesOnEveryTerminalPath(t *testing.T) {
 	closeFailure := errors.New("close failed")
 	reader := &trackedReadCloser{Reader: bytes.NewReader(nil), closeErr: closeFailure}
-	_, err := readCompressed(reader, 1)
+	_, err := new(mysqlDecompressor).readCompressed(reader, 1)
 	require.ErrorIs(t, err, closeFailure)
 	require.Equal(t, 1, reader.closeCalls)
 
 	reader = &trackedReadCloser{Reader: bytes.NewReader([]byte{1})}
-	_, err = readCompressed(reader, 0)
+	_, err = new(mysqlDecompressor).readCompressed(reader, 0)
 	require.ErrorIs(t, err, io.ErrShortWrite)
 	require.Equal(t, 1, reader.closeCalls)
 }
@@ -438,4 +465,105 @@ func FuzzCompressedInputBounds(f *testing.F) {
 			require.LessOrEqual(t, len(decoded), maxResultSize)
 		}
 	})
+}
+
+func TestMySQLCompressBatchReuse(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	typ := types.T_blob.ToType()
+	plain := []string{"0123456789abcdefghijklmnopqrstuvwxyz", "", "ignored", "\x1f", "abcdefghijklmnopqrstuvwxyz0123456789"}
+	nulls := []bool{false, false, true, false, false}
+	input := testutil.NewVectorWithNulls(len(plain), typ, proc.Mp(), false, nulls, plain)
+	t.Cleanup(func() { input.Free(proc.Mp()) })
+	encoded := compressionResult(t, proc, Compress, input, typ)
+	require.Equal(t, len(plain), encoded.Length())
+	for i, value := range plain {
+		require.Equal(t, nulls[i], encoded.IsNull(uint64(i)))
+		if !nulls[i] {
+			// A fresh writer must produce the same bytes as a reset writer.
+			want, err := mysqlCompress([]byte(value), types.MaxBlobLen)
+			require.NoError(t, err)
+			require.Equal(t, want, encoded.GetBytesAt(i), "row %d", i)
+		}
+	}
+
+	// Exercise both a failed close and a write past the retention threshold
+	// without allocating a 64 MiB SQL value.
+	var c mysqlCompressor
+	_, err := c.compress([]byte("Hello"), 7)
+	require.ErrorIs(t, err, io.ErrShortWrite)
+	large := make([]byte, maxRetainedCompressBuffer+1)
+	_, err = rand.New(rand.NewSource(3)).Read(large)
+	require.NoError(t, err)
+	_, err = c.compress(large, maxRetainedCompressBuffer+1)
+	require.ErrorIs(t, err, io.ErrShortWrite)
+	require.LessOrEqual(t, c.out.buf.Cap(), maxRetainedCompressBuffer)
+	encodedLarge, err := c.compress(large, types.MaxBlobLen)
+	require.NoError(t, err)
+	require.Greater(t, len(encodedLarge), maxRetainedCompressBuffer)
+	require.Zero(t, c.out.buf.Cap())
+	var d mysqlDecompressor
+	decoded, err := d.readZlib(encodedLarge[4:], len(large))
+	require.NoError(t, err)
+	require.Zero(t, d.out.buf.Cap())
+	require.Equal(t, large, decoded)
+	got, err := c.compress([]byte("Hello"), types.MaxBlobLen)
+	require.NoError(t, err)
+	want, err := mysqlCompress([]byte("Hello"), types.MaxBlobLen)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
+func TestMySQLUncompressMixedBatch(t *testing.T) {
+	plain := bytes.Repeat([]byte("abc"), 12000)
+	frame, err := mysqlCompress(plain, types.MaxBlobLen)
+	require.NoError(t, err)
+	corrupt := bytes.Clone(frame)
+	corrupt[len(corrupt)-1] ^= 1
+	withSize := func(frame []byte, n uint32) []byte {
+		f := bytes.Clone(frame)
+		binary.LittleEndian.PutUint32(f, n)
+		return f
+	}
+
+	// A raw stored block starting with 78 9c also looks like a zlib
+	// stream. Its inner block yields partial output before unexpected EOF.
+	payload := append([]byte{0x9c, 0}, bytes.Repeat([]byte("x"), 154)...)
+	overlap := append([]byte{156, 0, 0, 0, 0x78, 156, 0, 99, 255}, payload...)
+	overlap = append(overlap, 3, 0)
+	r, err := zlib.NewReader(bytes.NewReader(overlap[4:]))
+	require.NoError(t, err)
+	partial, err := io.ReadAll(r)
+	_ = r.Close()
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.NotEmpty(t, partial)
+
+	raw := []byte(releasedRepeatAFrame)
+	as := bytes.Repeat([]byte("A"), 40)
+	rows := []struct {
+		frame []byte
+		want  []byte // nil means SQL NULL
+	}{
+		{raw, as}, {frame, plain}, {corrupt, nil}, {overlap, payload},
+		{withSize(frame, 33000), nil}, {frame, plain}, {[]byte{}, []byte{}},
+		{withSize(raw, 39), nil}, {raw, as}, {nil, nil},
+		{withSize(frame, types.MaxBlobLen+1), nil}, {frame, plain},
+		{raw[:len(raw)-1], nil}, {raw, as}, {[]byte("bad"), nil}, {frame, plain},
+	}
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	input := vector.NewVec(types.T_blob.ToType())
+	t.Cleanup(func() { input.Free(proc.Mp()) })
+	for _, row := range rows {
+		require.NoError(t, vector.AppendBytes(input, row.frame, row.frame == nil, proc.Mp()))
+	}
+	require.False(t, input.IsConst())
+	out := compressionResult(t, proc, Uncompress, input, types.T_blob.ToType())
+	require.Equal(t, len(rows), out.Length())
+	for i, row := range rows {
+		require.Equal(t, row.want == nil, out.IsNull(uint64(i)), "row %d", i)
+		if row.want != nil {
+			require.Equal(t, row.want, out.GetBytesAt(i), "row %d", i)
+		}
+	}
 }

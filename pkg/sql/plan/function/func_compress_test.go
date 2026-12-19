@@ -269,3 +269,48 @@ func BenchmarkUncompress(b *testing.B) {
 		})
 	}
 }
+
+// Measure a whole flat vector, including codec initialization once per call.
+func BenchmarkCompressionFlat(b *testing.B) {
+	const zlibABC = "\x03\x00\x00\x00\x78\x9c\x4b\x4c\x4a\x06\x00\x02\x4d\x01\x27"
+	for _, rows := range []int{256, 8192} {
+		for _, tc := range []struct {
+			name   string
+			fn     executeLogicOfOverload
+			typ    types.T
+			values []string
+		}{
+			{"Compress", Compress, types.T_varchar, []string{"Hello"}},
+			{"Raw", Uncompress, types.T_blob, []string{releasedRepeatAFrame}},
+			{"Zlib", Uncompress, types.T_blob, []string{zlibABC}},
+			{"Mixed", Uncompress, types.T_blob, []string{zlibABC, releasedRepeatAFrame, "\x01\x00\x00\x00\x07", ""}},
+		} {
+			b.Run(fmt.Sprintf("%s/%d", tc.name, rows), func(b *testing.B) {
+				proc := testutil.NewProcessWithMPool(b, "", mpool.MustNewZero())
+				b.Cleanup(proc.Free)
+				input := vector.NewVec(tc.typ.ToType())
+				b.Cleanup(func() { input.Free(proc.Mp()) })
+				for i := range rows {
+					require.NoError(b, vector.AppendBytes(input, []byte(tc.values[i%len(tc.values)]), false, proc.Mp()))
+				}
+				require.False(b, input.IsConst())
+				result := vector.NewFunctionResultWrapper(types.T_blob.ToType(), proc.Mp())
+				b.Cleanup(result.Free)
+				args := []*vector.Vector{input}
+				b.ReportAllocs()
+				for b.Loop() {
+					if err := result.PreExtendAndReset(rows); err != nil {
+						b.Fatal(err)
+					}
+					if err := tc.fn(args, result, proc, rows, nil); err != nil {
+						b.Fatal(err)
+					}
+				}
+				out := result.GetResultVector()
+				require.Equal(b, rows, out.Length())
+				require.False(b, out.IsNull(0))
+				require.NotEmpty(b, out.GetBytesAt(0))
+			})
+		}
+	}
+}
