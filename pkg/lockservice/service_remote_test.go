@@ -3331,36 +3331,6 @@ func TestAsyncRemoteLockCompletionUsesPooledRequestSnapshot(t *testing.T) {
 	)
 }
 
-// The survivor still caches a route to a drained CN. The old owner is absent
-// from service discovery, so the first RPC cannot have been submitted.
-func TestFirstLockAfterOwnerRemoval(t *testing.T) {
-	runLockServiceTests(t, []string{"survivor"}, func(alloc *lockTableAllocator, services []*service) {
-		s := services[0]
-		const table = uint64(2)
-		removed := getServiceIdentifier("removed", time.Now().UnixNano())
-		old := alloc.Get(removed, 0, table, table, pb.Sharding_None)
-		require.True(t, old.Valid)
-		s.tableGroups.set(0, table, s.createLockTableByBind(old))
-		alloc.disableTableBinds(alloc.getServiceBinds(removed))
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-		defer cancel()
-		txn := []byte("first-drop")
-		defer func() { assert.NoError(t, s.Unlock(ctx, txn, timestamp.Timestamp{})) }()
-		rows := [][]byte{[]byte("catalog")}
-		opts := pb.LockOptions{Granularity: pb.Granularity_Row, Mode: pb.LockMode_Shared, Policy: pb.WaitPolicy_Wait}
-		_, err := s.Lock(ctx, table, rows, txn, opts)
-		require.Same(t, ErrLockRouteRefreshed, err)
-		s.mu.RLock()
-		_, retained := s.mu.remoteBindRefs[makeRemoteBindKey(old)]
-		s.mu.RUnlock()
-		require.False(t, retained)
-		result, err := s.Lock(ctx, table, rows, txn, opts)
-		require.NoError(t, err)
-		require.Equal(t, s.serviceID, result.LockedOn.ServiceID)
-		require.Greater(t, result.LockedOn.Version, old.Version)
-	})
-}
-
 // The first lookup returns a stale address only after a second transaction
 // has refreshed the table. No request should reach that address.
 type delayedOwnerDiscovery struct {
@@ -3438,7 +3408,7 @@ func TestConcurrentFirstLocksAfterOwnerRemoval(t *testing.T) {
 // Publication and dispatch must have exactly one winner. Once dispatch wins,
 // even a lost reply needs an unlock route to the original owner.
 func TestFirstLockDispatchFence(t *testing.T) {
-	for _, owner := range []string{"owner", "replacement"} {
+	for _, owner := range []string{"owner", "replacement", "missing"} {
 		for _, sent := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/sent=%t", owner, sent), func(t *testing.T) {
 				id := []byte("dispatch")
@@ -3450,12 +3420,19 @@ func TestFirstLockDispatchFence(t *testing.T) {
 				next.Version++
 				txn.Lock()
 				require.True(t, txn.lockTableBindTouched(old))
-				txn.setBindPhaseLocked(old, bindDiscovering)
+				txn.setBindPhaseLocked(old, bindUnsent)
 				txn.Unlock()
 				if sent {
 					require.True(t, txn.beginBindSend(old))
 				}
-				fenced := txn.fenceByBindChanged(next, getLogger(""))
+				var fenced bool
+				if owner == "missing" {
+					txn.Lock()
+					fenced = txn.fenceByExactBindLocked(old, remoteBindKey{}, getLogger(""))
+					txn.Unlock()
+				} else {
+					fenced = txn.fenceByBindChanged(next, getLogger(""))
+				}
 				if !sent {
 					require.False(t, fenced)
 					require.False(t, txn.beginBindSend(old))
@@ -3466,7 +3443,7 @@ func TestFirstLockDispatchFence(t *testing.T) {
 				}
 				txn.Lock()
 				defer txn.Unlock()
-				require.NoError(t, txn.finishBindReplyLocked(old, newTestRows(1), newTestRowSharedOptions(), true, getLogger("")))
+				require.NoError(t, txn.finishBindReplyLocked(old, newTestRows(1), newTestRowSharedOptions(), getLogger("")))
 				require.True(t, txn.bindChanged)
 				require.True(t, txn.isRemoteUnlockRequiredLocked(old.Group, old.Table))
 				require.Equal(t, old, txn.lockHolders[old.Group].tableBinds[old.Table])
@@ -3491,6 +3468,98 @@ func (c *delayedBindLookup) Send(ctx context.Context, addr string, msg morpc.Mes
 		}
 	}
 	return c.RPCClient.Send(ctx, addr, msg)
+}
+
+// Pause the first GetBind after discovery failed. A keeper tick or a queued
+// proxy reader must not turn an unsent request into a lost grant.
+func TestFirstLockAfterOwnerRemoval(t *testing.T) {
+	for _, scenario := range []string{"direct", "keeper", "shared-proxy", "joined-owner"} {
+		t.Run(scenario, func(t *testing.T) {
+			runLockServiceTests(t, []string{"survivor", "joined"}, func(alloc *lockTableAllocator, services []*service) {
+				s := services[0]
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				keeper := s.remote.keeper.(*lockTableKeeper)
+				require.NoError(t, keeper.Close()) // Drive keeper work at the barrier below.
+				removed := getServiceIdentifier("removed", time.Now().UnixNano())
+				old := alloc.Get(removed, 0, 1, 1, pb.Sharding_None)
+				require.True(t, old.Valid)
+				remote := s.createLockTableByBind(old).(*remoteLockTable)
+				c := remote.client.(*client)
+				lookup := &delayedBindLookup{RPCClient: c.client, arrived: make(chan struct{}), resume: make(chan struct{})}
+				remote.client = &client{service: c.service, logger: c.logger, cluster: c.cluster, client: lookup}
+				ids := []string{"leader"}
+				var table lockTable = remote
+				if scenario == "shared-proxy" {
+					table = newLockTableProxy(s.serviceID, s.cfg.ServiceID, remote, s.logger)
+					ids = append(ids, "follower")
+				}
+				s.tableGroups.set(0, 1, table)
+				alloc.disableTableBinds(alloc.getServiceBinds(removed))
+				target := s.serviceID
+				if scenario == "joined-owner" {
+					// TN and discovery know this owner before the next keeper snapshot.
+					owners := []string{"survivor", "removed"}
+					keeper.client = &idleRouteTestClient{Client: c, owners: &owners}
+					keeper.keepIdleRemoteRoutes(ctx)
+					target = services[1].serviceID
+					alloc.Get(target, 0, 1, 1, pb.Sharding_None)
+				}
+
+				const key = "catalog"
+				lock := func(id string) (pb.Result, error) {
+					return s.Lock(ctx, 1, [][]byte{[]byte(key)}, []byte(id), newTestRowSharedOptions())
+				}
+				for _, id := range ids {
+					defer func() { assert.NoError(t, s.Unlock(ctx, []byte(id), timestamp.Timestamp{})) }()
+				}
+				var requests sync.WaitGroup
+				done := make(chan error, len(ids))
+				start := func(id string) {
+					requests.Go(func() { _, err := lock(id); done <- err })
+				}
+				resume := sync.OnceFunc(func() { close(lookup.resume) })
+				defer requests.Wait()
+				defer resume()
+				start("leader")
+				select {
+				case <-lookup.arrived:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				switch scenario {
+				case "keeper":
+					keeper.doKeepRemoteLock(ctx, nil, nil)
+				case "shared-proxy":
+					proxy := table.(*localLockTableProxy)
+					start("follower")
+					require.Eventually(t, func() bool {
+						proxy.mu.Lock()
+						defer proxy.mu.Unlock()
+						v := proxy.mu.holders[key]
+						return v != nil && len(v.pending) == 2
+					}, 5*time.Second, time.Millisecond)
+				}
+				resume()
+				for range ids {
+					require.Same(t, ErrLockRouteRefreshed, <-done)
+				}
+				if scenario == "joined-owner" {
+					require.Nil(t, s.tableGroups.get(0, 1))
+				}
+				s.mu.RLock()
+				_, retained := s.mu.remoteBindRefs[makeRemoteBindKey(old)]
+				s.mu.RUnlock()
+				require.False(t, retained)
+				for _, id := range ids {
+					result, err := lock(id)
+					require.NoError(t, err)
+					require.Equal(t, target, result.LockedOn.ServiceID)
+					require.Greater(t, result.LockedOn.Version, old.Version)
+				}
+			})
+		})
+	}
 }
 
 // Both requests can pass admission before either reply arrives. The second

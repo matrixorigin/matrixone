@@ -166,7 +166,7 @@ func (l *remoteLockTable) lock(
 	if first {
 		phase := bindPending
 		if _, ok := l.client.(*client); ok {
-			phase = bindDiscovering
+			phase = bindUnsent
 			discovery = txn
 		}
 		txn.setBindPhaseLocked(l.bind, phase)
@@ -247,34 +247,22 @@ func (l *remoteLockTable) lock(
 		}
 	}
 
-	// Backend creation may fail after dispatch was authorized but before
-	// MORPC accepted the request. Settle that proof before recording a
-	// possible grant, in the same lock order as route publication.
 	if first && !submitted {
-		opts.firstRemoteBind.bindChangeMu.RLock()
-	}
-	txn.Lock()
-	sameTxn := txnGeneration == txn.generation && bytes.Equal(req.Lock.TxnID, txn.txnID)
-	if first && !submitted {
-		s := opts.firstRemoteBind
-		_, pinned := txn.bindReplacements[makeRemoteBindKey(l.bind)]
-		if sameTxn && pinned {
-			err = s.settleUnacquiredBindLocked(txn, l.bind, ctx.Err())
+		if e := opts.resumeUnsentLock(txn, txnGeneration, req.Lock.TxnID, l.bind, ctx.Err()); e != nil {
+			cb(pb.Result{}, e)
+			return
 		}
-		s.bindChangeMu.RUnlock()
-		if sameTxn && pinned {
-			cb(pb.Result{}, err)
+	} else {
+		txn.Lock()
+		if txnGeneration != txn.generation || !bytes.Equal(req.Lock.TxnID, txn.txnID) {
+			cb(pb.Result{}, ErrTxnNotFound)
 			return
 		}
 	}
-	if !sameTxn {
-		cb(pb.Result{}, ErrTxnNotFound)
-		return
-	}
 	// Keep a redirected request visible to the bind fence until the allocator
 	// refresh below completes. NewBind itself may already be out of date.
-	if first && (err != nil || resp.NewBind == nil) {
-		if trackErr := txn.finishBindReplyLocked(l.bind, req.Lock.Rows, req.Lock.Options, submitted, l.logger); trackErr != nil {
+	if first && submitted && (err != nil || resp.NewBind == nil) {
+		if trackErr := txn.finishBindReplyLocked(l.bind, req.Lock.Rows, req.Lock.Options, l.logger); trackErr != nil {
 			cb(pb.Result{}, errors.Join(ErrLockTableBindChanged, trackErr))
 			return
 		}
@@ -577,7 +565,7 @@ func (l *remoteLockTable) lock(
 		opts.firstRemoteBind.bindChangeMu.RLock()
 	}
 	txn.Lock()
-	sameTxn = txnGeneration == txn.generation && bytes.Equal(req.Lock.TxnID, txn.txnID)
+	sameTxn := txnGeneration == txn.generation && bytes.Equal(req.Lock.TxnID, txn.txnID)
 	if unsent {
 		s := opts.firstRemoteBind
 		if sameTxn && !txn.bindChanged {
