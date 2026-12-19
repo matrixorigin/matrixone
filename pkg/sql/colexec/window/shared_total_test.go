@@ -195,6 +195,158 @@ func TestSharedTotalReleasesWaitingWorkers(t *testing.T) {
 	}
 }
 
+// integerTotalWindow computes MIN and MAX, which have no kernel for a whole
+// group, over an INT column.
+func integerTotalWindow() *Window {
+	arg := totalWindow(aggexec.AggIdOfMin, aggexec.AggIdOfMax)
+	for i, id := range []int64{aggexec.AggIdOfMin, aggexec.AggIdOfMax} {
+		arg.Aggs[i] = aggexec.MakeAggFunctionExpression(
+			id, false, []*plan.Expr{newColExprWithType(0, types.T_int32.ToType())}, nil)
+	}
+	return arg
+}
+
+func integerInput(tb testing.TB, mp *mpool.MPool, values []int32) []*batch.Batch {
+	var bats []*batch.Batch
+	for start := 0; start < len(values); start += colexec.DefaultBatchSize {
+		bat := batch.NewWithSize(1)
+		bat.Vecs[0] = vector.NewVec(types.T_int32.ToType(), mp)
+		for _, v := range values[start:min(len(values), start+colexec.DefaultBatchSize)] {
+			require.NoError(tb, vector.AppendFixed(bat.Vecs[0], v, v == 0, mp)) // 0 is NULL
+		}
+		bat.SetRowCount(bat.Vecs[0].Length())
+		bats = append(bats, bat)
+	}
+	return bats
+}
+
+// MIN and MAX over several chunks, with the extremes in different workers, in
+// the first and last rows and next to a chunk border, and one worker of NULLs.
+func TestSharedTotalMinMaxOverSeveralChunks(t *testing.T) {
+	const rows = 3*colexec.DefaultBatchSize + 17
+	inputs := make([][]int32, 3)
+	for i := range inputs {
+		inputs[i] = make([]int32, rows)
+		if i == 2 {
+			continue
+		}
+		for row := range inputs[i] {
+			inputs[i][row] = int32(row%1000 + 10)
+		}
+	}
+	inputs[0][colexec.DefaultBatchSize] = -7
+	inputs[0][0] = 5000
+	inputs[1][rows-1] = 6000
+
+	exchange := NewTotalExchange(len(inputs))
+	var wg sync.WaitGroup
+	for _, values := range inputs {
+		mp := mpool.MustNewZero()
+		proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+		child := colexec.NewMockOperator().WithBatchs(integerInput(t, mp, values))
+		arg := integerTotalWindow()
+		require.True(t, CanShareTotal(arg.WinSpecList, arg.Aggs))
+		arg.Total = exchange
+		arg.AppendChild(child)
+		wg.Go(func() {
+			read, err := 0, arg.Prepare(proc)
+			for err == nil {
+				result, callErr := arg.Call(proc)
+				if err = callErr; err != nil || result.Batch == nil {
+					break
+				}
+				for row := range result.Batch.RowCount() {
+					lowest := vector.GetFixedAtNoTypeCheck[int32](result.Batch.Vecs[1], row)
+					highest := vector.GetFixedAtNoTypeCheck[int32](result.Batch.Vecs[2], row)
+					if lowest != -7 || highest != 6000 {
+						t.Errorf("row %d: min %d, max %d", row, lowest, highest)
+						return
+					}
+				}
+				read += result.Batch.RowCount()
+			}
+			if err != nil || read != rows {
+				t.Error(read, err)
+			}
+		})
+		t.Cleanup(func() {
+			arg.Free(proc, false, nil)
+			child.Free(proc, false, nil)
+			proc.Free()
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+	wg.Wait()
+}
+
+// cancelAfterPolls is canceled by the given poll of Done.
+type cancelAfterPolls struct {
+	context.Context
+	polls, limit int
+	done         chan struct{}
+}
+
+func (c *cancelAfterPolls) Done() <-chan struct{} {
+	if c.polls++; c.polls == c.limit {
+		close(c.done)
+	}
+	return c.done
+}
+
+func (c *cancelAfterPolls) Err() error {
+	if c.polls >= c.limit {
+		return context.Canceled
+	}
+	return nil
+}
+
+// A worker notices a cancellation between two chunks of its own rows, and does
+// not publish a total of some of them.
+func TestSharedTotalCanceledWhileAggregating(t *testing.T) {
+	for name, newWindow := range map[string]func() *Window{
+		"group kernel":    func() *Window { return totalWindow(aggexec.AggIdOfSum) },
+		"no group kernel": integerTotalWindow,
+	} {
+		t.Run(name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+			arg := newWindow()
+			arg.Total = NewTotalExchange(1)
+			require.NoError(t, arg.Prepare(proc))
+			const chunks = 5
+			var input []*batch.Batch
+			if name == "group kernel" {
+				input = totalInput(t, mp, 1, chunks*colexec.DefaultBatchSize)
+			} else {
+				values := make([]int32, chunks*colexec.DefaultBatchSize)
+				for i := range values {
+					values[i] = int32(i + 1)
+				}
+				input = integerInput(t, mp, values)
+			}
+			for _, bat := range input {
+				require.NoError(t, arg.ctr.appendInput(proc, bat))
+				bat.Clean(mp)
+			}
+			require.NoError(t, arg.ctr.evalAggVector(arg.ctr.bat, proc))
+
+			ctx := &cancelAfterPolls{Context: proc.Ctx, limit: 3, done: make(chan struct{})}
+			parent := proc.Ctx
+			proc.Ctx = ctx
+			state, err := arg.ctr.partialTotal(0, arg, proc, false)
+			require.Error(t, err)
+			require.Nil(t, state)
+			require.Less(t, ctx.polls, chunks, "it stops at the chunk where it was canceled")
+			require.Empty(t, arg.Total.partials)
+
+			proc.Ctx = parent
+			arg.Free(proc, true, err)
+			proc.Free()
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+}
+
 // The last worker merges. If it fails, the others get its error and not a total.
 func TestTotalExchangeFailedMergeReleasesWaitingWorkers(t *testing.T) {
 	proc := testutil.NewProcess(t)
@@ -246,54 +398,68 @@ func TestCanShareTotalRejects(t *testing.T) {
 	}
 }
 
-// BenchmarkSharedTotal computes SUM(DECIMAL) OVER () with one window over all
-// rows, and with ten that each read a tenth of them and exchange their totals.
+// BenchmarkSharedTotal computes SUM(DECIMAL) OVER (), or MIN and MAX of an INT,
+// with one window over all rows, and with ten that each read a tenth of them and
+// exchange their totals.
 func BenchmarkSharedTotal(b *testing.B) {
-	for _, rows := range []int{10, 1000, 100_000, 3_000_000} {
-		for _, workers := range []int{1, 10} {
-			b.Run(fmt.Sprintf("rows=%d/workers=%d", rows, workers), func(b *testing.B) {
-				procs := make([]*process.Process, workers)
-				inputs := make([][]*batch.Batch, workers)
-				for i := range procs {
-					mp := mpool.MustNewZero()
-					procs[i] = testutil.NewProcessWithOwnedMPool(b, "", mp)
-					inputs[i] = totalInput(b, mp, i*rows/workers, rows/workers)
-				}
-				b.ReportAllocs()
-				for b.Loop() {
-					exchange := NewTotalExchange(workers)
-					var wg sync.WaitGroup
-					for i, proc := range procs {
-						wg.Go(func() {
-							arg := totalWindow(aggexec.AggIdOfSum)
-							if workers > 1 {
-								arg.Total = exchange
-							}
-							arg.AppendChild(colexec.NewMockOperator().WithBatchs(inputs[i]))
-							read, err := 0, arg.Prepare(proc)
-							for err == nil {
-								result, callErr := arg.Call(proc)
-								if err = callErr; err != nil || result.Batch == nil {
-									break
+	for _, sum := range []bool{true, false} {
+		for _, rows := range []int{10, 1000, 100_000, 3_000_000} {
+			for _, workers := range []int{1, 10} {
+				b.Run(fmt.Sprintf("sum=%v/rows=%d/workers=%d", sum, rows, workers), func(b *testing.B) {
+					procs := make([]*process.Process, workers)
+					inputs := make([][]*batch.Batch, workers)
+					for i := range procs {
+						mp := mpool.MustNewZero()
+						procs[i] = testutil.NewProcessWithOwnedMPool(b, "", mp)
+						if sum {
+							inputs[i] = totalInput(b, mp, i*rows/workers, rows/workers)
+							continue
+						}
+						values := make([]int32, rows/workers)
+						for row := range values {
+							values[row] = int32(row*7919%1_000_003 + 1)
+						}
+						inputs[i] = integerInput(b, mp, values)
+					}
+					b.ReportAllocs()
+					for b.Loop() {
+						exchange := NewTotalExchange(workers)
+						var wg sync.WaitGroup
+						for i, proc := range procs {
+							wg.Go(func() {
+								arg := integerTotalWindow()
+								if sum {
+									arg = totalWindow(aggexec.AggIdOfSum)
 								}
-								read += result.Batch.RowCount()
-							}
-							if err != nil || read != rows/workers {
-								b.Error(read, err)
-							}
-							arg.Free(proc, false, nil)
-						})
+								if workers > 1 {
+									arg.Total = exchange
+								}
+								arg.AppendChild(colexec.NewMockOperator().WithBatchs(inputs[i]))
+								read, err := 0, arg.Prepare(proc)
+								for err == nil {
+									result, callErr := arg.Call(proc)
+									if err = callErr; err != nil || result.Batch == nil {
+										break
+									}
+									read += result.Batch.RowCount()
+								}
+								if err != nil || read != rows/workers {
+									b.Error(read, err)
+								}
+								arg.Free(proc, false, nil)
+							})
+						}
+						wg.Wait()
 					}
-					wg.Wait()
-				}
-				b.StopTimer()
-				for i, proc := range procs {
-					for _, bat := range inputs[i] {
-						bat.Clean(proc.Mp())
+					b.StopTimer()
+					for i, proc := range procs {
+						for _, bat := range inputs[i] {
+							bat.Clean(proc.Mp())
+						}
+						proc.Free()
 					}
-					proc.Free()
-				}
-			})
+				})
+			}
 		}
 	}
 }

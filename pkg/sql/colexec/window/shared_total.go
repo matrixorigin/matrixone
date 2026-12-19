@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -200,15 +201,23 @@ func (ctr *container) shareTotals(window *Window, proc *process.Process) error {
 	return nil
 }
 
-// partialTotal aggregates this worker's rows and returns the state.
+// partialTotal aggregates this worker's rows and returns the state. It does so
+// in chunks, to notice a cancellation between them and to bound the scratch.
 func (ctr *container) partialTotal(idx int, window *Window, proc *process.Process, empty bool) ([]byte, error) {
 	if err := ctr.makeAggregateExecutor(idx, window, proc, 1); err != nil {
 		return nil, err
 	}
 	defer ctr.freeAggFun()
 	if !empty {
-		if err := ctr.batAggs[idx].BulkFill(0, ctr.aggVecs[idx].Vec); err != nil {
-			return nil, err
+		rows := ctr.bat.RowCount()
+		for start := 0; start < rows; start += colexec.DefaultBatchSize {
+			if err := checkCanceled(proc, 0); err != nil {
+				return nil, err
+			}
+			n := min(rows-start, colexec.DefaultBatchSize)
+			if err := aggexec.BulkFillRange(ctr.batAggs[idx], 0, start, n, ctr.aggVecs[idx].Vec); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return ctr.totalState(idx)
