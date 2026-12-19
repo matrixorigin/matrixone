@@ -128,6 +128,8 @@ type fixture struct {
 	opened  [][]int64 // the keys of every open; nil is the whole table
 	fanout  int       // rows of every key, one if not set
 	openErr error
+	// endOfRound is called at every end-of-round batch.
+	endOfRound func()
 }
 
 // newFixture joins rounds with a table of the keys 0..99 in ten blocks.
@@ -201,6 +203,9 @@ func (f *fixture) run(t *testing.T, proc *process.Process) ([][]int64, error) {
 			return rounds[:len(rounds)-1], nil
 		}
 		if result.Batch.Last() {
+			if f.endOfRound != nil {
+				f.endOfRound()
+			}
 			rounds = append(rounds, nil)
 			continue
 		}
@@ -306,6 +311,58 @@ func TestLookupJoinStopsBeforeHashingManyRows(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, tc.want, got)
 				require.Equal(t, tc.opened, f.opened)
+				f.reset(proc, nil)
+				proc.SetMessageBoard(proc.GetMessageBoard().Reset())
+			}
+			_ = vm.HandleAllOp(f.op, func(_, op vm.Operator) error {
+				op.Free(proc, false, nil)
+				return nil
+			})
+			proc.Free()
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+}
+
+// The lookups copy a round's input. Once the join holds the whole table, later
+// rounds must not find those copies charged to the statement's CTE memory.
+func TestLookupJoinReleasesTheCacheAtTheSwitch(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		blocks int
+		rounds [][][]int64
+		want   [][]int64
+		opened [][]int64
+		cached []bool // whether the cache is charged at the end of each round
+	}{
+		{name: "the switch replays the round", blocks: 10,
+			rounds: [][][]int64{{{1, 2}}, {{1, 2, 3, 4, 5}, {6, 7, 8, 9, 10}, {11}}, {{12}}, {}},
+			want:   [][]int64{{10, 20}, {10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110}, {120}, nil},
+			opened: [][]int64{{1, 2}, nil}, cached: []bool{true, false, false, false}},
+		{name: "the switch after too many blocks", blocks: 1,
+			rounds: [][][]int64{{{1, 2}}, {{3}}, {{4}}, {}},
+			want:   [][]int64{{10, 20}, {30}, {40}, nil},
+			opened: [][]int64{{1, 2}, nil}, cached: []bool{true, false, false, false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+			proc.SetMessageBoard(message.NewMessageBoard())
+			f := newFixture(t, tc.rounds)
+			f.op.TableBlocks = tc.blocks
+			for range 2 { // the released cache and keys are built again
+				var cached []bool
+				f.endOfRound = func() {
+					_, used, _ := proc.GetCTEMemoryBudget().Snapshot()
+					cached = append(cached, used > 0)
+					require.Equal(t, used > 0, f.op.ctr.keys != nil)
+					require.Equal(t, used > 0, f.op.ctr.keyExec != nil)
+				}
+				got, err := f.run(t, proc)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, got)
+				require.Equal(t, tc.opened, f.opened)
+				require.Equal(t, tc.cached, cached)
 				f.reset(proc, nil)
 				proc.SetMessageBoard(proc.GetMessageBoard().Reset())
 			}

@@ -95,7 +95,9 @@ func (op *LookupJoin) startRound(proc *process.Process) (bool, error) {
 			ctr.lookedUp += count
 		}
 	}
-	op.input.pass = ctr.full
+	if op.input.pass = ctr.full; ctr.full {
+		op.freeKeys(proc)
+	}
 	return true, op.openRound(proc, key)
 }
 
@@ -267,6 +269,11 @@ func (in *roundInput) Call(proc *process.Process) (vm.CallResult, error) {
 	if in.next < in.count {
 		in.next++
 		return vm.CallResult{Batch: in.cached[in.next-1], Status: vm.ExecHasMore}, nil
+	}
+	if in.pass && in.cached != nil {
+		// The join is done with the last cached batch, and no round follows
+		// that needs the cache.
+		in.releaseCache(proc)
 	}
 	if marker := in.marker; marker != nil {
 		if in.pass {

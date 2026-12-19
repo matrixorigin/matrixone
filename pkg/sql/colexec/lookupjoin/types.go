@@ -131,14 +131,19 @@ func (op *LookupJoin) Release() {
 }
 
 func (op *LookupJoin) clean(proc *process.Process) {
+	op.freeKeys(proc)
+	op.ctr = container{}
+	op.setJoinMapTag(op.joinMapTag)
+}
+
+func (op *LookupJoin) freeKeys(proc *process.Process) {
 	if op.ctr.keyExec != nil {
 		op.ctr.keyExec.Free()
 	}
 	if op.ctr.keys != nil {
 		op.ctr.keys.Free(proc.Mp())
 	}
-	op.ctr = container{}
-	op.setJoinMapTag(op.joinMapTag)
+	op.ctr.keyExec, op.ctr.keys = nil, nil
 }
 
 func (op *LookupJoin) setJoinMapTag(tag int32) {
@@ -177,12 +182,18 @@ func (in *roundInput) Free(proc *process.Process, _ bool, _ error) { in.clean(pr
 func (in *roundInput) Release() {}
 
 func (in *roundInput) clean(proc *process.Process) {
-	in.memory.Release()
+	in.releaseCache(proc)
+	in.marker = nil
+	in.count, in.next, in.rows, in.ended, in.pass = 0, 0, 0, false, false
+}
+
+// releaseCache frees the batches of the current round and their charge.
+func (in *roundInput) releaseCache(proc *process.Process) {
 	for _, bat := range in.cached {
 		if bat != nil {
 			bat.Clean(proc.Mp())
 		}
 	}
-	in.cached, in.marker = nil, nil
-	in.count, in.next, in.rows, in.ended, in.pass = 0, 0, 0, false, false
+	in.cached = nil
+	in.memory.Release()
 }
