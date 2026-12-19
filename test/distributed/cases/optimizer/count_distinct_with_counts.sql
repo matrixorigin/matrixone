@@ -36,6 +36,11 @@ select p.id, (select count(*) + count(distinct x) from t where t.g = p.g) as c f
 select p.id, (select count(*) + count(distinct x) from t where t.g <= p.g) as c from p order by p.id;
 with s as (select g, count(*) as n, count(distinct x) as m from t group by g) select a.g, a.n, b.n, b.m from s a left join s b on a.g = b.g + 1 order by a.g;
 select n, count(*), count(distinct m) from (select g, y, count(*) as n, count(distinct x) as m from t group by g, y) q group by n having count(*) > 0 order by n;
+-- a table function that reads the counts
+select s.g, s.n, r.result from (select g, count(*) - 6660 as n, count(distinct x) - 85 as m from t group by g) s cross apply generate_series(s.m, s.n) r order by s.g, r.result;
+select s.g, s.n, s.m, r.result from (select g, count(*) as n, count(distinct x) as m from t group by g) s cross apply generate_series(1, s.n) r where r.result > 6666 order by s.g, r.result;
+select s.g, s.n, r.result from (select g, count(*) as n, count(distinct x) as m from t group by g) s outer apply generate_series(6667, s.n) r order by s.g, r.result;
+select s.n, count(*) from (select count(*) as n, count(distinct x) as m from t) s cross apply generate_series(s.m, s.n) r group by s.n;
 create table r as select count(*) as n, count(distinct x) as m from t;
 desc r;
 select * from r;

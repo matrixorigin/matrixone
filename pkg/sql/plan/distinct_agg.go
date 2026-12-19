@@ -60,10 +60,11 @@ func (builder *QueryBuilder) optimizeDistinctAgg(rootID int32) error {
 
 // optimizeDistinctAggNode rewrites the aggregates of a subtree. It returns the
 // columns whose references above nodeID must change, because the rewrite put an
-// aggregate below a projection. Only the ancestors may follow them: a flattened
-// subquery groups by the columns of its outer table under that table's own tag,
-// so below the aggregate the same reference means the table. done holds the
-// result for every visited node, for a node with several parents.
+// aggregate below a projection. Only the ancestors, and the right input of an
+// APPLY among them, may follow them: a flattened subquery groups by the columns
+// of its outer table under that table's own tag, so below the aggregate the same
+// reference means the table. done holds the result for every visited node, for a
+// node with several parents.
 func (builder *QueryBuilder) optimizeDistinctAggNode(
 	nodeID int32, done map[int32]map[[2]int32]*plan.Expr,
 ) (map[[2]int32]*plan.Expr, error) {
@@ -92,6 +93,10 @@ func (builder *QueryBuilder) optimizeDistinctAggNode(
 		err := redirectColumns(node, moved)
 		if node.NodeType == plan.Node_AGG {
 			node.FilterList = having
+		}
+		if err == nil && node.NodeType == plan.Node_APPLY {
+			// The arguments of the right input read the left input's columns.
+			err = redirectColumns(builder.qry.Nodes[node.Children[1]], moved)
 		}
 		if err != nil {
 			return nil, err

@@ -120,6 +120,29 @@ select n, count(*), count(distinct m) from (select g, y, count(*) as n, count(di
 953  ¦  1  ¦  1  𝄀
 5714  ¦  2  ¦  1  𝄀
 5715  ¦  1  ¦  1
+select s.g, s.n, r.result from (select g, count(*) - 6660 as n, count(distinct x) - 85 as m from t group by g) s cross apply generate_series(s.m, s.n) r order by s.g, r.result;
+➤ g[4,32,0]  ¦  n[-5,64,0]  ¦  result[-5,64,0]  𝄀
+0  ¦  6  ¦  5  𝄀
+0  ¦  6  ¦  6  𝄀
+1  ¦  7  ¦  5  𝄀
+1  ¦  7  ¦  6  𝄀
+1  ¦  7  ¦  7  𝄀
+2  ¦  7  ¦  5  𝄀
+2  ¦  7  ¦  6  𝄀
+2  ¦  7  ¦  7
+select s.g, s.n, s.m, r.result from (select g, count(*) as n, count(distinct x) as m from t group by g) s cross apply generate_series(1, s.n) r where r.result > 6666 order by s.g, r.result;
+➤ g[4,32,0]  ¦  n[-5,64,0]  ¦  m[-5,64,0]  ¦  result[-5,64,0]  𝄀
+1  ¦  6667  ¦  90  ¦  6667  𝄀
+2  ¦  6667  ¦  90  ¦  6667
+select s.g, s.n, r.result from (select g, count(*) as n, count(distinct x) as m from t group by g) s outer apply generate_series(6667, s.n) r order by s.g, r.result;
+➤ g[4,32,0]  ¦  n[-5,64,0]  ¦  result[-5,64,0]  𝄀
+0  ¦  6666  ¦  6666  𝄀
+0  ¦  6666  ¦  6667  𝄀
+1  ¦  6667  ¦  6667  𝄀
+2  ¦  6667  ¦  6667
+select s.n, count(*) from (select count(*) as n, count(distinct x) as m from t) s cross apply generate_series(s.m, s.n) r group by s.n;
+➤ n[-5,64,0]  ¦  count(*)[-5,64,0]  𝄀
+20000  ¦  19911
 create table r as select count(*) as n, count(distinct x) as m from t;
 desc r;
 ➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀

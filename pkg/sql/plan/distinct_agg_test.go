@@ -783,3 +783,27 @@ func TestOptimizeDistinctKeepsTagsOfOuterAggregate(t *testing.T) {
 	require.Equal(t, restored, hidden.ProjectList[0].GetCol().RelPos)
 	require.Equal(t, int32(1), join.OnList[0].GetCol().RelPos)
 }
+
+// A table function on the right of an APPLY reads the counts of the left input.
+func TestOptimizeDistinctWithSiblingCountsUnderApply(t *testing.T) {
+	const counts = `(select l_shipmode, count(*) as n, count(distinct l_partkey) as m from lineitem group by l_shipmode) s`
+	for _, sql := range []string{
+		`select s.n, r.result from ` + counts + ` cross apply generate_series(1, s.n) r`,
+		`select s.l_shipmode, r.result from ` + counts + ` outer apply generate_series(s.m, s.n + 1) r`,
+		`select r2.result from ` + counts + ` cross apply generate_series(1, s.n) r1 cross apply generate_series(s.m, r1.result) r2`,
+		`select s.n, count(*) from ` + counts + ` cross apply generate_series(1, s.n) r where s.m > 2 group by s.n`,
+	} {
+		p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+		require.NoError(t, err, sql)
+		sums := 0
+		for _, node := range reachableNodes(p.GetQuery()) {
+			for _, agg := range node.AggList {
+				require.Zero(t, uint64(agg.GetF().Func.Obj)&function.Distinct, sql)
+				if agg.GetF().Func.ObjName == "sum" {
+					sums++
+				}
+			}
+		}
+		require.Equal(t, 1, sums, sql)
+	}
+}
