@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
 
@@ -307,6 +308,35 @@ func TestCatalogSchemaReplayAndRejection(t *testing.T) {
 	require.EqualValues(t, 1, cc.SchemaCacheStats().Rejected)
 	require.NotNil(t, item.ref.hot.Load())
 	require.Nil(t, item.ref.image)
+}
+
+func TestCatalogSchemaConstraintWeight(t *testing.T) {
+	cc := NewCatalogWithSchemaCache(SchemaCacheConfig{MemoryBudget: 1 << 20})
+	t.Cleanup(cc.CloseSchemaCache)
+	_, item, cols := columnUpdateFixture(t, 1)
+	base := schemaWeight(item, cols)
+	ids := make([]uint64, 2048)
+	for i := range ids {
+		ids[i] = uint64(i + 100)
+	}
+	raw, err := (&engine.ConstraintDef{Cts: []engine.Constraint{
+		&engine.RefChildTableDef{Tables: ids},
+	}}).MarshalBinary()
+	require.NoError(t, err)
+	item.Constraint = raw
+	InitTableItemWithColumns(item, cols)
+	cc.residency.publish(item, cols)
+	require.NotNil(t, item.ref)
+	weight := cc.SchemaCacheStats().ResidentBytes
+	require.GreaterOrEqual(t, weight, base+int64(8*len(ids)))
+
+	cc.CompleteReplay()
+	forceCold(t, cc)
+	require.Zero(t, cc.SchemaCacheStats().ResidentBytes)
+	s, err := cc.residency.resolve(t.Context(), item.ref)
+	require.NoError(t, err)
+	require.Equal(t, ids, s.planner.RefChildTbls)
+	require.Equal(t, weight, cc.SchemaCacheStats().ResidentBytes)
 }
 
 func TestCatalogSchemaSizeLimit(t *testing.T) {

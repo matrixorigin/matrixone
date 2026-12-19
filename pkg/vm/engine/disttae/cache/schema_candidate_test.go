@@ -41,6 +41,7 @@ func TestCandidateSchemaDefaultsAndResidual(t *testing.T) {
 		{Name: "f", Type: typ, Default: &plan.Default{XXX_sizecache: 7}},
 		{Name: "g", Type: typ, Default: &plan.Default{NullAbility: true}},
 		{Name: "h", Type: typ, Default: &plan.Default{XXX_unrecognized: []byte{0xa0, 0x06, 0x01}}},
+		{Name: "i", Type: typ, Alg: compress.Lz4, Default: &plan.Default{Expr: &plan.Expr{Typ: plan.Type{Width: 42}}}},
 	}
 	item := &TableItem{Name: "t"}
 	for _, a := range attrs {
@@ -58,6 +59,8 @@ func TestCandidateSchemaDefaultsAndResidual(t *testing.T) {
 	require.Equal(t, []byte{0xa0, 0x06, 0x01}, s.planner.Cols[7].Default.XXX_unrecognized)
 	s.planner.Cols[7].Default.XXX_unrecognized[2] = 2
 	require.Equal(t, byte(1), attrs[7].Default.XXX_unrecognized[2])
+	require.Equal(t, attrs[8].Default, s.planner.Cols[8].Default)
+	require.NotSame(t, attrs[8].Default.Expr, s.planner.Cols[8].Default.Expr)
 	reconstructed := (SchemaSource{schema: s}).Columns(false)
 	for i, a := range attrs {
 		require.Equal(t, a.Type, reconstructed[i].Type)

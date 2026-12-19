@@ -128,6 +128,14 @@ func (cc *CatalogCache) CloseSchemaCache() {
 // large definitions in memory instead of exceeding a cold reader's allowance.
 func schemaWeight(item *TableItem, cols Columns) int64 {
 	n := int64(1024 + len(cols)*384 + len(item.Partition) + item.ExtraInfo.ProtoSize())
+	// Estimate the decoded constraint payload from its wire length (child
+	// IDs are fixed-width uint64s), plus the planner objects. The wire
+	// buffer itself is shared with the cold image, not a second charge.
+	s := item.schema
+	n += int64(len(s.constraint.raw) + 256*len(s.planner.Indexes) + 128*len(s.planner.Fkeys))
+	if s.planner.Pkey != nil {
+		n += 128
+	}
 	for i := range cols {
 		c := &cols[i]
 		n += int64(len(c.Name) + len(c.Comment) + len(c.EnumValues) + len(c.DefaultExpr) + len(c.UpdateExpr) + len(c.GeneratedExpr))
@@ -146,7 +154,7 @@ func (m *schemaResidency) publish(item *TableItem, cols Columns) {
 	if m.closed {
 		return
 	}
-	if n+int64(len(s.constraint.raw)) > m.maxWeight {
+	if n > m.maxWeight {
 		m.stats.Oversized++
 		return
 	}

@@ -1085,16 +1085,15 @@ func (gs *GlobalStats) RefreshWithMode(ctx context.Context, key pb.StatsInfoKey,
 }
 
 func (gs *GlobalStats) executeStatsUpdate(ctx context.Context, ps *logtailreplay.PartitionState, key pb.StatsInfoKey, stats *pb.StatsInfo) (bool, float64) {
-	tableDef, err := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(ctx, key.AccId, key.DatabaseID, key.TableID)
-	if err != nil || tableDef == nil {
-		logutil.Errorf("cannot get table by ID %v, err: %v", key, err)
+	// Avoid promoting a cold schema when there are no flushed objects.
+	approxObjectNum := int64(ps.ApproxDataObjectsNum())
+	if gs.approxObjectNumUpdater == nil && approxObjectNum == 0 {
 		return false, 0
 	}
 
-	//partitionState := gs.engine.GetOrCreateLatestPart(key.DatabaseID, key.TableID).Snapshot()
-	approxObjectNum := int64(ps.ApproxDataObjectsNum())
-	if gs.approxObjectNumUpdater == nil && approxObjectNum == 0 {
-		// There are no objects flushed yet.
+	tableDef, err := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(ctx, key.AccId, key.DatabaseID, key.TableID)
+	if err != nil || tableDef == nil {
+		logutil.Errorf("cannot get table by ID %v, err: %v", key, err)
 		return false, 0
 	}
 

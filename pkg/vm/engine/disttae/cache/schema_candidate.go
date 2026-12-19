@@ -74,11 +74,11 @@ func newCandidateSchema(item *TableItem) *candidateSchema {
 					zero[n] = &plan.Default{NullAbility: original.NullAbility}
 				}
 				c.Default = zero[n]
-			} else {
-				c.Default = plan.CopyDefaultInto(new(plan.Default), original)
-				if c.Default != nil {
-					c.Default.XXX_sizecache = original.XXX_sizecache
-				}
+			} else if c.Default != nil {
+				// projectColumns already cloned the expression and unknown fields.
+				d := *c.Default
+				d.XXX_sizecache = original.XXX_sizecache
+				c.Default = &d
 			}
 			typ, ok := candidateType(c.Typ)
 			if !ok || a.Attr.Type != typ || a.Attr.Alg != compress.Lz4 || a.Attr.IsRowId {

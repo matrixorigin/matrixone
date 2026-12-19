@@ -169,15 +169,27 @@ func insertTable(
 }
 
 func TestUpdateStats(t *testing.T) {
+	t.Run("no flushed objects skips catalog", func(t *testing.T) {
+		// No engine: any catalog access would attempt to resolve a schema.
+		gs := &GlobalStats{}
+		ps := logtailreplay.NewPartitionState("", true, 1001, false)
+		key := statsinfo.StatsInfoKey{DatabaseID: 1000, TableID: 1001}
+		updated, ratio := gs.executeStatsUpdate(t.Context(), ps, key, plan2.NewStatsInfo())
+		require.False(t, updated)
+		require.Zero(t, ratio)
+	})
+
 	t.Run("no table", func(t *testing.T) {
 		runTest(t, func(ctx context.Context, e *Engine) {
+			// Exercise the missing-table path even with an empty partition.
+			gs := &GlobalStats{engine: e, approxObjectNumUpdater: func() int64 { return 1 }}
 			k := statsinfo.StatsInfoKey{
 				DatabaseID: 1000,
 				TableID:    1001,
 			}
 			stats := plan2.NewStatsInfo()
 			ps := logtailreplay.NewPartitionState("", true, 1001, false)
-			updated, _ := e.globalStats.executeStatsUpdate(ctx, ps, k, stats)
+			updated, _ := gs.executeStatsUpdate(ctx, ps, k, stats)
 			assert.False(t, updated)
 		})
 	})
