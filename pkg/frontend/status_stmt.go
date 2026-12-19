@@ -55,11 +55,56 @@ func grantDatabaseOwnershipAfterCreate(
 	})
 }
 
+// openStatementExport initializes the export owner with the wrapped query's
+// schema. The caller supplies mrs because EXPLAIN has a distinct client schema.
+func openStatementExport(ses *Session, execCtx *ExecCtx, mrs *MysqlResultSet) (err error) {
+	ep := ses.GetExportConfig()
+	columns, err := execCtx.cw.GetColumns(execCtx.reqCtx)
+	if err != nil {
+		ses.Error(execCtx.reqCtx,
+			"Failed to get columns from computation handler",
+			zap.Error(err))
+		return err
+	}
+	for _, c := range columns {
+		mysqlc := c.(Column)
+		mrs.AddColumn(mysqlc)
+	}
+	freezeResultMetadata(execCtx.runner)
+
+	ep.DefaultBufSize = getPu(ses.GetService()).SV.ExportDataDefaultFlushSize
+	initExportFileParam(ep, mrs)
+	ep.mrs = mrs
+	ep.ctx = execCtx.reqCtx
+	ep.init()
+	ep.service = ses.GetService()
+	return openNewFile(ep.ctx, ep, mrs)
+}
+
+// finishStatementExport is the sole terminal owner for a statement export.
+func finishStatementExport(ses *Session, ep *ExportConfig, completed bool, err error) error {
+	// A producer panic skips the ordered drain. Abort before joining abandoned
+	// publishers; the panic continues to the outer recovery boundary.
+	cause := err
+	if !completed && cause == nil {
+		cause = context.Canceled
+	}
+	err = ep.finish(cause)
+	if ep.auditEnabled && ses.tStmt != nil {
+		ses.tStmt.UpdateOutfileReceipt(
+			outfileFormat(ep.userConfig),
+			ep.auditBytesWritten,
+			ep.auditRowsWritten,
+			completed && err == nil,
+		)
+	}
+	return err
+}
+
 // executeStatusStmt run the statement that responses status t
 func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 	var loadLocalErrGroup *errgroup.Group
 	var loadLocalWaited bool
-	var columns []interface{}
 
 	mrs := ses.GetMysqlResultSet()
 	ep := ses.GetExportConfig()
@@ -137,44 +182,9 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 		if ep.needExportToFile() {
 			exportCompleted := false
 			defer func() {
-				// A producer panic skips the ordered drain. Abort before joining
-				// abandoned publishers; the panic continues to the existing outer
-				// recovery boundary without changing its payload.
-				cause := err
-				if !exportCompleted && cause == nil {
-					cause = context.Canceled
-				}
-				err = ep.finish(cause)
-				if ep.auditEnabled && ses.tStmt != nil {
-					ses.tStmt.UpdateOutfileReceipt(
-						outfileFormat(ep.userConfig),
-						ep.auditBytesWritten,
-						ep.auditRowsWritten,
-						exportCompleted && err == nil,
-					)
-				}
+				err = finishStatementExport(ses, ep, exportCompleted, err)
 			}()
-			columns, err = execCtx.cw.GetColumns(execCtx.reqCtx)
-			if err != nil {
-				ses.Error(execCtx.reqCtx,
-					"Failed to get columns from computation handler",
-					zap.Error(err))
-				return
-			}
-			for _, c := range columns {
-				mysqlc := c.(Column)
-				mrs.AddColumn(mysqlc)
-			}
-			freezeResultMetadata(execCtx.runner)
-
-			// open new file
-			ep.DefaultBufSize = getPu(ses.GetService()).SV.ExportDataDefaultFlushSize
-			initExportFileParam(ep, mrs)
-			ep.mrs = mrs
-			ep.ctx = execCtx.reqCtx
-			ep.init()
-			ep.service = ses.GetService()
-			if err = openNewFile(ep.ctx, ep, mrs); err != nil {
+			if err = openStatementExport(ses, execCtx, mrs); err != nil {
 				return
 			}
 
