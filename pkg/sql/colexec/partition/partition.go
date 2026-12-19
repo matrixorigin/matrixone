@@ -16,6 +16,7 @@ package partition
 
 import (
 	"bytes"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -185,10 +186,17 @@ func (ctr *container) evaluateOrderColumn(proc *process.Process, index int) erro
 	if len(ctr.orderCols) < index+1 {
 		ctr.orderCols = append(ctr.orderCols, make([]*vector.Vector, len(ctr.executors)))
 	}
+	keys := make([]vector.SQLColumn, len(ctr.executors))
 	for i := 0; i < len(ctr.executors); i++ {
 		vec, err := ctr.executors[i].Eval(proc, inputs, nil)
 		if err != nil {
 			return err
+		}
+		// A retained run owns its input until the last key comparison.
+		// Borrow its columns; computed keys may be reused on the next Eval.
+		if slices.Contains(inputs[0].Vecs, vec) {
+			keys[i] = vector.NewSQLColumn(vec)
+			continue
 		}
 		if ctr.orderCols[index][i] != nil {
 			ctr.orderCols[index][i].CleanOnlyData()
@@ -201,8 +209,9 @@ func (ctr *container) evaluateOrderColumn(proc *process.Process, index int) erro
 				return err
 			}
 		}
+		keys[i] = vector.NewSQLColumn(ctr.orderCols[index][i])
 	}
-	ctr.orderKeys = append(ctr.orderKeys[:index], vector.AppendSQLColumns(nil, ctr.orderCols[index]...))
+	ctr.orderKeys = append(ctr.orderKeys[:index], keys)
 	return nil
 }
 

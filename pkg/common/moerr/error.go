@@ -288,8 +288,17 @@ const (
 	ErrWrongAutoKey    uint16 = 20486
 	// MySQL error 3104 for a foreign key action that writes a generated child key.
 	ErrWrongFkOptionForGeneratedColumn uint16 = 20487
+	// ErrCannotAddForeign reports MySQL error 1215 (ER_CANNOT_ADD_FOREIGN),
+	// including a mutating foreign key on a base column of a STORED generated
+	// column during CREATE TABLE or COPY ALTER.
+	ErrCannotAddForeign uint16 = 20488
+	// ErrCannotAddForeignBaseColStored reports MySQL error 3192
+	// (ER_CANNOT_ADD_FOREIGN_BASE_COL_STORED) when an INPLACE ALTER adds a
+	// mutating foreign key on a base column of a STORED generated column.
+	ErrCannotAddForeignBaseColStored uint16 = 20489
+
 	// DROP COLUMN cannot remove a column referenced by a generated column.
-	ErrDependentByGeneratedColumn uint16 = 20488
+	ErrDependentByGeneratedColumn uint16 = 20490
 
 	// Group 5: rpc errors
 	//
@@ -688,6 +697,8 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrForeignKeyColumnCannotChange:             {ER_FK_COLUMN_CANNOT_CHANGE, []string{MySQLDefaultSqlState}, "Cannot change column '%-.192s': used in a foreign key constraint '%-.192s'"},
 	ErrFkColumnNotNull:                          {ER_FK_COLUMN_NOT_NULL, []string{MySQLDefaultSqlState}, "Column '%-.192s' cannot be NOT NULL: needed in a foreign key constraint '%-.192s' SET NULL"},
 	ErrWrongFkOptionForGeneratedColumn:          {ER_WRONG_FK_OPTION_FOR_GENERATED_COLUMN, []string{MySQLDefaultSqlState}, MysqlErrorMsgRefer[ER_WRONG_FK_OPTION_FOR_GENERATED_COLUMN].ErrorMsgOrFormat},
+	ErrCannotAddForeign:                         {ER_CANNOT_ADD_FOREIGN, []string{MySQLDefaultSqlState}, "Cannot add foreign key constraint"},
+	ErrCannotAddForeignBaseColStored:            {ER_CANNOT_ADD_FOREIGN_BASE_COL_STORED, []string{MySQLDefaultSqlState}, "Cannot add foreign key on the base column of stored column."},
 	ErrForeignKeyOnPartitioned:                  {ER_FOREIGN_KEY_ON_PARTITIONED, []string{MySQLDefaultSqlState}, "Foreign keys are not yet supported in conjunction with partitioning"},
 	ErrKeyColumnDoesNotExist:                    {ER_KEY_COLUMN_DOES_NOT_EXIST, []string{"42000"}, "Key column '%-.192s' doesn't exist in table"},
 	ErrKeyDoesNotExist:                          {ER_KEY_DOES_NOT_EXIST, []string{"42000"}, "Key '%-.192s' doesn't exist in table '%-.192s'"},
@@ -2066,6 +2077,14 @@ func NewErrFkColumnNotNull(ctx context.Context, colName any, fkName any) *Error 
 
 func NewErrWrongFkOptionForGeneratedColumn(ctx context.Context, action string) *Error {
 	return newError(ctx, ErrWrongFkOptionForGeneratedColumn, action)
+}
+
+func NewErrCannotAddForeign(ctx context.Context) *Error {
+	return newError(ctx, ErrCannotAddForeign)
+}
+
+func NewErrCannotAddForeignBaseColStored(ctx context.Context) *Error {
+	return newError(ctx, ErrCannotAddForeignBaseColStored)
 }
 
 func NewErrTableMustHaveColumns(ctx context.Context) *Error {

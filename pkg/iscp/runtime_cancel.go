@@ -68,9 +68,8 @@ func UnregisterExecutorRuntime(cnUUID string, exec *ISCPTaskExecutor) {
 	if cnUUID == "" || exec == nil {
 		return
 	}
-	if current, ok := iscpExecutors.Load(cnUUID); ok && current == exec {
-		iscpExecutors.Delete(cnUUID)
-	}
+	// A late unregister must never remove a replacement generation.
+	iscpExecutors.CompareAndDelete(cnUUID, exec)
 }
 
 func GetExecutorRuntime(cnUUID string) (*ISCPTaskExecutor, bool) {
@@ -227,17 +226,34 @@ func (exec *ISCPTaskExecutor) isJobFencedLocked(key JobRuntimeKey, now time.Time
 
 // InstallJobFence upserts both the executor-local and generation-independent CN fence.
 func (exec *ISCPTaskExecutor) InstallJobFence(key JobRuntimeKey, ttl time.Duration) {
+	exec.installJobFence(key, ttl)
+}
+
+// installJobFence returns the generation published at fence installation.
+// Registration takes the same lock, so an earlier replacement is fenced here
+// and a later one inherits the CN fence before it can admit consumers.
+func (exec *ISCPTaskExecutor) installJobFence(key JobRuntimeKey, ttl time.Duration) *ISCPTaskExecutor {
 	if exec == nil || ttl <= 0 {
-		return
+		return exec
 	}
 	now := time.Now()
 	fence := JobFence{ExpireAt: now.Add(ttl)}
+	current := exec
 	if exec.cnUUID != "" {
 		cnJobFences.Lock()
 		defer cnJobFences.Unlock()
 		cleanupExpiredCNJobFencesLocked(now)
 		cnJobFences.fences[cnJobFenceKey{CNUUID: exec.cnUUID, JobRuntimeKey: key}] = fence
+		if registered, ok := GetExecutorRuntime(exec.cnUUID); ok && registered != exec {
+			current = registered
+			current.installLocalJobFence(key, fence)
+		}
 	}
+	exec.installLocalJobFence(key, fence)
+	return current
+}
+
+func (exec *ISCPTaskExecutor) installLocalJobFence(key JobRuntimeKey, fence JobFence) {
 	exec.runtimeMu.Lock()
 	exec.ensureRuntimeMapsLocked()
 	exec.fencedJobs[key] = fence
@@ -255,17 +271,32 @@ func (exec *ISCPTaskExecutor) CancelAndDrainJobConsumer(
 		return nil
 	}
 	key := NewJobRuntimeKey(accountID, tableID, jobName, jobID)
+	current := exec.installJobFence(key, RollbackFenceTTL())
+	// Never hold the registry lock across cancellation callbacks or waits.
+	handles := exec.cancelJobConsumers(key)
+	if current != exec {
+		handles = append(handles, current.cancelJobConsumers(key)...)
+	}
+
+	for _, h := range handles {
+		select {
+		case <-h.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func (exec *ISCPTaskExecutor) cancelJobConsumers(key JobRuntimeKey) []*RunningJobConsumer {
 	groupKey := key.consumerGroupKey()
 	cancelErr := moerr.NewInternalErrorNoCtx("iscp job consumer canceled")
-
-	ttl := RollbackFenceTTL()
-	exec.InstallJobFence(key, ttl)
 	exec.runtimeMu.Lock()
 	exec.ensureRuntimeMapsLocked()
 	handles := make([]*RunningJobConsumer, 0, 1)
 	if byJobID := exec.runningConsumers[groupKey]; byJobID != nil {
 		for runningJobID, h := range byJobID {
-			if jobID != 0 && runningJobID != jobID {
+			if key.JobID != 0 && runningJobID != key.JobID {
 				continue
 			}
 			handles = append(handles, h)
@@ -278,15 +309,7 @@ func (exec *ISCPTaskExecutor) CancelAndDrainJobConsumer(
 		}
 	}
 	exec.runtimeMu.Unlock()
-
-	for _, h := range handles {
-		select {
-		case <-h.done:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	return nil
+	return handles
 }
 
 func (exec *ISCPTaskExecutor) RemoveJobFence(key JobRuntimeKey) {

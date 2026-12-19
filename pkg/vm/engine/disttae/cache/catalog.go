@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/gogo/protobuf/proto"
 	"go.uber.org/zap"
@@ -203,7 +204,15 @@ func (cc *CatalogCache) GC(ts timestamp.Timestamp) GCReport {
 		r.TStaleItem = len(deletedItems)
 		r.TStaleCpk = len(deletedCpkey)
 		deleteCatalogVersions(deletedItems, func(item *TableItem) {
-			cc.tables.data.Delete(item)
+			if cc.residency == nil {
+				cc.tables.data.Delete(item)
+			} else {
+				cc.tableChange.Lock()
+				if removed, ok := cc.tables.data.Delete(item); ok {
+					cc.residency.retire(removed.ref)
+				}
+				cc.tableChange.Unlock()
+			}
 			if cc.gcDeleteObserverForTesting != nil {
 				cc.gcDeleteObserverForTesting(catalogGCDeleteTable)
 			}
@@ -254,6 +263,9 @@ func (cc *CatalogCache) GC(ts timestamp.Timestamp) GCReport {
 		for _, item := range deletedCpkey {
 			cc.databases.cpkeyIndex.Delete(item)
 		}
+	}
+	if cc.residency != nil {
+		logutil.Infof("catalog schema cache at GC: %+v", cc.SchemaCacheStats())
 	}
 	return r
 }
@@ -441,15 +453,6 @@ func (cc *CatalogCache) GetTableById(aid uint32, databaseId, tblId uint64) *Tabl
 		aid, databaseId, tblId, types.MaxTs().ToTimestamp())
 }
 
-// ReadPlanTableDefByID captures the current planner definition under the same
-// guard as column publication. The returned graph is read-only and can outlive
-// the lock because catalog publication replaces the graph as a unit.
-func (cc *CatalogCache) ReadPlanTableDefByID(accountID uint32, databaseID, tableID uint64) *plan.TableDef {
-	cc.tableChange.RLock()
-	defer cc.tableChange.RUnlock()
-	return cc.GetTableById(accountID, databaseID, tableID).ReadPlanTableDef()
-}
-
 // WithTableVersion runs fn only when the current table identity still has the
 // expected schema version. The table-change read lock remains held through fn,
 // making the version check and the caller's publication one linearizable
@@ -505,25 +508,36 @@ func (cc *CatalogCache) GetTableByName(aid uint32, databaseID uint64, tableName 
 	return current
 }
 
+// GetTable resolves a header without loading a cold definition. Relation
+// construction uses GetTableWithSchema instead.
 func (cc *CatalogCache) GetTable(tbl *TableItem) bool {
-	var find bool
-
-	cc.tables.data.Ascend(tbl, func(item *TableItem) bool {
+	found, pending := false, false
+	visit := func(item *TableItem) bool {
 		if item.AccountId != tbl.AccountId ||
 			item.DatabaseId != tbl.DatabaseId ||
 			item.Name != tbl.Name {
 			return false
 		}
 
-		// just find once
 		if !item.deleted {
-			find = true
+			if !pending && cc.residency != nil && atomic.LoadUint32(&item.columnPending) != 0 {
+				pending = true
+				return false
+			}
+			found = true
 			copyTableItem(tbl, item)
 		}
 		return false
-	})
-
-	return find
+	}
+	cc.tables.data.Ascend(tbl, visit)
+	if pending {
+		// Only a not-yet-initialized header needs the publication guard.
+		// Release the tree lock before taking it, then reselect the version.
+		cc.tableChange.RLock()
+		cc.tables.data.Ascend(tbl, visit)
+		cc.tableChange.RUnlock()
+	}
+	return found
 }
 
 func (cc *CatalogCache) GetStartTS() types.TS {
@@ -746,7 +760,12 @@ func (cc *CatalogCache) setTableItem(item *TableItem, updateCPKey bool) {
 }
 
 func (cc *CatalogCache) setTableItemLocked(item *TableItem, updateCPKey bool) {
-	cc.tables.data.Set(item)
+	if cc.residency != nil && !item.deleted && !item.schemaPublished() {
+		item.columnPending = 1
+	}
+	if old, replaced := cc.tables.data.Set(item); replaced && old.ref != nil && old.ref != item.ref {
+		cc.residency.retire(old.ref)
+	}
 	if updateCPKey {
 		cc.tables.cpkeyIndex.Set(item)
 	}
@@ -821,9 +840,10 @@ func ParseColumnsBatchAnd(bat *batch.Batch, f func(map[TableItemKey]Columns)) {
 }
 
 func InitTableItemWithColumns(item *TableItem, cols Columns) {
-	if item.schema != nil && item.Constraint == nil {
+	if (item.schema != nil || item.ref != nil) && item.Constraint == nil {
 		item.Constraint = item.ConstraintBytes()
 	}
+	item.ref = nil
 	slices.SortFunc(cols, func(a, b catalog.Column) int { return cmp.Compare(a.Num, b.Num) })
 	coldefs := make([]engine.TableDef, 0, len(cols))
 	for i, col := range cols {
@@ -906,7 +926,21 @@ func (cc *CatalogCache) InsertColumns(bat *batch.Batch) {
 				)
 				continue
 			}
-			InitTableItemWithColumns(item, cols)
+			if cc.residency == nil {
+				InitTableItemWithColumns(item, cols)
+				continue
+			}
+			if atomic.LoadUint32(&item.columnPending) != 0 {
+				InitTableItemWithColumns(item, cols)
+				cc.residency.publish(item, cols)
+				atomic.StoreUint32(&item.columnPending, 0)
+				continue
+			}
+			// Readers and the encoder can still hold an earlier publication.
+			next := *item
+			InitTableItemWithColumns(&next, cols)
+			cc.residency.publish(&next, cols)
+			cc.setTableItemLocked(&next, true)
 		}
 	})
 }
@@ -1122,6 +1156,17 @@ func engineDefsHeader(item *TableItem, constraint *engine.ConstraintDef, columnC
 }
 
 func getTableDef(tblItem *TableItem, coldefs []engine.TableDef) (*plan.TableDef, []engine.TableDef) {
+	cols, names, cluster := projectColumns(tblItem.Name, coldefs)
+	def := assembleTableDef(tblItem, coldefs, cols, names, cluster)
+	if def == nil {
+		return nil, nil
+	}
+	return def, coldefs
+}
+
+// Replay and cold reads must derive identical table properties and keys.
+func assembleTableDef(tblItem *TableItem, coldefs []engine.TableDef, cols []*plan.ColDef,
+	name2index map[string]int32, clusterByDef *plan.ClusterByDef) *plan.TableDef {
 	var defs []*plan.TableDef_DefType
 	var properties []*plan.Property
 	var TableType string
@@ -1132,8 +1177,6 @@ func getTableDef(tblItem *TableItem, coldefs []engine.TableDef) (*plan.TableDef,
 	var indexes []*plan.IndexDef
 	var refChildTbls []uint64
 	var partition *plan.Partition
-
-	cols, name2index, clusterByDef := projectColumns(tblItem.Name, coldefs)
 
 	if tblItem.Comment != "" {
 		properties = append(properties, &plan.Property{
@@ -1193,7 +1236,7 @@ func getTableDef(tblItem *TableItem, coldefs []engine.TableDef) (*plan.TableDef,
 		if err != nil {
 			logutil.Errorf("catalog-cache error: unmarshal table partition information: %v-%v-%v, err: %v",
 				tblItem.AccountId, tblItem.Id, tblItem.Name, err)
-			return nil, nil
+			return nil
 		}
 	}
 
@@ -1265,11 +1308,11 @@ func getTableDef(tblItem *TableItem, coldefs []engine.TableDef) (*plan.TableDef,
 		KeyFormat:              tblItem.ExtraInfo.GetKeyFormat(),
 		Checks:                 checks,
 		LogicalId:              tblItem.LogicalId,
-	}, coldefs
+	}
 }
 
-// ReadPlanTableDef returns a read-only planner definition. Published items
-// share their immutable graph; legacy items reconstruct it from their definitions.
+// ReadPlanTableDef returns the read-only planner definition of a resolved
+// item. A header-only lookup never implicitly decodes a definition.
 func (item *TableItem) ReadPlanTableDef() *plan.TableDef {
 	if item == nil || item.deleted {
 		return nil

@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
@@ -58,9 +59,21 @@ func TestReaderMembershipTotalityUsesExecutableFilters(t *testing.T) {
 					scan.FilterExprs = []*plan.Expr{unknown}
 				}
 			}
+			exact := objectio.NewExactScanState(compileExactScanFilter([]*plan.Expr{lateTestCompare(t, ">", 0, 0)}, scan.Types))
+			require.NotNil(t, exact)
+			scan.ctr.readerFilter.Exact = exact
 			scan.prepareReaderMembership(proc)
 			require.NotNil(t, scan.ctr.readerFilter.Membership)
 			require.Equal(t, location == "safe", scan.ctr.readerFilter.Membership.PredicatesTotal)
+			// Only a membership that can run in the reader parks the exact
+			// program; otherwise the domain runs after the read either way.
+			if location == "safe" {
+				require.Nil(t, scan.ctr.readerFilter.Exact)
+				require.Same(t, exact, scan.ctr.parkedExact)
+			} else {
+				require.Same(t, exact, scan.ctr.readerFilter.Exact)
+				require.Nil(t, scan.ctr.parkedExact)
+			}
 		})
 	}
 }

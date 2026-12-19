@@ -1210,8 +1210,10 @@ func TestHashJoinTracksBuildMatchesWhenFullOuterIsNotRightOriented(t *testing.T)
 		name        string
 		hashOnPK    bool
 		useResidual bool
+		shuffle     bool
 	}{
 		{name: "non-unique build without residual"},
+		{name: "single owner shuffle", shuffle: true},
 		{name: "non-unique build with residual", useResidual: true},
 		{name: "unique build without residual", hashOnPK: true},
 		{name: "unique build with residual", hashOnPK: true, useResidual: true},
@@ -1236,6 +1238,10 @@ func TestHashJoinTracksBuildMatchesWhenFullOuterIsNotRightOriented(t *testing.T)
 				tc.cancel()
 				require.Equal(t, int64(0), tc.proc.Mp().CurrNB())
 			}()
+			if test.shuffle {
+				tc.arg.IsShuffle, tc.barg.IsShuffle = true, true
+				tc.barg.RuntimeFilterSpec = &plan.RuntimeFilterSpec{Tag: tc.arg.JoinMapTag + 1}
+			}
 			tc.arg.JoinType = plan.Node_OUTER
 			tc.arg.IsRightJoin = false
 			tc.arg.HashOnPK = test.hashOnPK
@@ -1280,6 +1286,9 @@ func TestHashJoinTracksBuildMatchesWhenFullOuterIsNotRightOriented(t *testing.T)
 			}
 
 			require.ElementsMatch(t, want, got)
+			if test.shuffle {
+				require.Nil(t, tc.arg.ctr.mp, "the exhausted probe must release its map before Reset")
+			}
 		})
 	}
 }
