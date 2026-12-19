@@ -1949,10 +1949,8 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 			if shouldEnableAlterCopyPipelineFlush(alterCopyOpt) {
 				ctx = context.WithValue(ctx, ioutil.PipelineFlushKey, true)
 			}
-			// Defaults in the generated INSERT can commit autonomous SETVAL.
-			c.proc.Ctx = context.WithValue(ctx, internalSequenceStateKey{}, &internalSequenceState{
-				parentRetry: c.proc.GetSequenceRetryState(),
-			})
+			// Defaults can target either committed or transaction-local sequences.
+			c.proc.Ctx = context.WithValue(ctx, internalSequenceStateKey{}, newPopulationSequenceState(c.proc))
 			defer func() { c.proc.Ctx = restoreCtx }()
 			return c.runSqlWithOptions(insertTmpDataSQL, opt)
 		}()

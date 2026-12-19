@@ -68,22 +68,73 @@ func (e *populationRetryExecutor) Exec(ctx context.Context, query string, opts e
 	return executor.Result{}, moerr.NewTxnNeedRetryNoCtx()
 }
 
+func sequenceConn(t *testing.T, ctx context.Context, cluster Cluster, index int) *sql.Conn {
+	t.Helper()
+	cn, err := cluster.GetCNService(index)
+	require.NoError(t, err)
+	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+func TestAlterCopyTransactionLocalSequence(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
+		for _, tc := range []struct {
+			name, expr string
+			want       int
+		}{
+			{"setval", "setval('sa','10')", 10},
+			{"nextval", "nextval('sa')", 32},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				conn := sequenceConn(t, ctx, cluster, 0)
+				exec := func(query string) {
+					t.Helper()
+					_, err := conn.ExecContext(ctx, query)
+					require.NoError(t, err, query)
+				}
+				check := func(query string, want int) {
+					t.Helper()
+					var n int
+					require.NoError(t, conn.QueryRowContext(ctx, query).Scan(&n), query)
+					require.Equal(t, want, n, query)
+				}
+				db := "seq_copy_local_" + tc.name
+				exec("create database " + db)
+				defer exec("drop database " + db)
+				exec("use " + db)
+				exec("create table src(id int primary key)")
+				exec("insert into src values(1)")
+				exec("create sequence sa as int start 30")
+				// ALTER must start the transaction. The new generation and its
+				// issued floor of 31 are local until COMMIT.
+				exec("set autocommit=0")
+				defer exec("set autocommit=1")
+				defer exec("rollback")
+				exec("alter sequence sa maxvalue 10000")
+				check("select nextval('sa')", 30)
+				check("select nextval('sa')", 31)
+				exec("alter table src add column v bigint default " + tc.expr + ", modify column id bigint")
+				check("select v from src", tc.want)
+				exec("commit")
+				check("select last_seq_num from sa", tc.want)
+				check("select nextval('sa')", tc.want+1)
+			})
+		}
+	})
+}
+
 func TestAlterCopyDefaultWaitsForSequenceReplacement(t *testing.T) {
 	RunBaseClusterTests(t, func(cluster Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
-		connect := func(index int) *sql.Conn {
-			cn, err := cluster.GetCNService(index)
-			require.NoError(t, err)
-			db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
-			t.Cleanup(func() { db.Close() })
-			conn, err := db.Conn(ctx)
-			require.NoError(t, err)
-			t.Cleanup(func() { conn.Close() })
-			return conn
-		}
-		a, b := connect(0), connect(1)
+		a, b := sequenceConn(t, ctx, cluster, 0), sequenceConn(t, ctx, cluster, 1)
 		exec := func(conn *sql.Conn, query string) {
 			t.Helper()
 			_, err := conn.ExecContext(ctx, query)
