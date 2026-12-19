@@ -31244,7 +31244,7 @@ yydefault:
 			yyLOCAL = &tree.FuncExpr{
 				Func:     tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedColName("convert")),
 				FuncName: tree.NewCStr("convert", 1),
-				Exprs:    tree.Exprs{charExpr, tree.NewNumVal(yyDollar[5].str, yyDollar[5].str, false, tree.P_char)},
+				Exprs:    tree.Exprs{charExpr, tree.NewNumVal(yyDollar[5].str, yyDollar[5].str, false, tree.P_char), tree.NewNumVal(true, "true", false, tree.P_bool)},
 			}
 		}
 		yyVAL.union = yyLOCAL

@@ -1002,6 +1002,20 @@ type FuncExpr struct {
 }
 
 func (node *FuncExpr) Format(ctx *FmtCtx) {
+	// Preserve the CHAR USING syntax when stored SQL is rendered and reparsed.
+	// The third argument only identifies the planner's internal overload.
+	if node.FuncName != nil && strings.EqualFold(node.FuncName.Origin(), "convert") && len(node.Exprs) == 3 {
+		char, charOK := node.Exprs[0].(*FuncExpr)
+		charset, charsetOK := node.Exprs[1].(*NumVal)
+		if charOK && charsetOK && char.FuncName != nil && strings.EqualFold(char.FuncName.Origin(), "char") {
+			ctx.WriteString("char(")
+			formatFuncExprs(ctx, char)
+			ctx.WriteString(" using ")
+			ctx.WriteString(charset.String())
+			ctx.WriteByte(')')
+			return
+		}
+	}
 	funcName := ""
 	if node.FuncName != nil {
 		funcName = node.FuncName.Origin()

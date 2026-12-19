@@ -13512,7 +13512,7 @@ function_call_keyword:
         $$ = &tree.FuncExpr{
             Func: tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedColName("convert")),
             FuncName: tree.NewCStr("convert", 1),
-            Exprs: tree.Exprs{charExpr, tree.NewNumVal($5, $5, false, tree.P_char)},
+            Exprs: tree.Exprs{charExpr, tree.NewNumVal($5, $5, false, tree.P_char), tree.NewNumVal(true, "true", false, tree.P_bool)},
         }
     }
 |   DATE STRING

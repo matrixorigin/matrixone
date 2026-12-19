@@ -5686,7 +5686,7 @@ func TestCharUsingBuildsConvertExpr(t *testing.T) {
 	convert, ok := firstSelectExpr(t, stmt).(*tree.FuncExpr)
 	require.True(t, ok)
 	require.Equal(t, "convert", convert.FuncName.Origin())
-	require.Len(t, convert.Exprs, 2)
+	require.Len(t, convert.Exprs, 3)
 	char, ok := convert.Exprs[0].(*tree.FuncExpr)
 	require.True(t, ok)
 	require.Equal(t, "char", char.FuncName.Origin())
@@ -5698,8 +5698,10 @@ func TestCharUsingBuildsConvertExpr(t *testing.T) {
 		tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString()),
 		tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithQuoteString(true)),
 	} {
+		require.Contains(t, rendered, "char(65, 66 using utf8mb4)")
 		reparsed, err := ParseOne(t.Context(), rendered, 1)
 		require.NoError(t, err, rendered)
+		require.Len(t, firstSelectExpr(t, reparsed).(*tree.FuncExpr).Exprs, 3)
 		reparsed.Free()
 	}
 }
