@@ -1,0 +1,339 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package mysql
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestComputeStatementDigestTextEquivalenceProperties(t *testing.T) {
+	ctx := context.Background()
+
+	// Property 1: Statements differing only in literals, IN/VALUES list length,
+	// whitespace, comments, keyword case, trailing semicolon, or identifier
+	// quoting must produce the exact same digest text.
+	pairs := []struct {
+		name     string
+		sqlA     string
+		sqlB     string
+		sqlModeA string
+		sqlModeB string
+	}{
+		{
+			name: "literal values, keyword case, whitespace, identifier quoting, trailing semicolon",
+			sqlA: "select a, MyCol from myTbl where id = 123 and col = 'alice'",
+			sqlB: "SELECT   `a`,  `MyCol`  FROM  `myTbl`  WHERE `id` = 999 AND `col` = 'bob' ;",
+		},
+		{
+			name: "ordinary comments stripped",
+			sqlA: "SELECT /* block */ a -- line\nFROM t # hash\nWHERE b = 1",
+			sqlB: "SELECT a FROM t WHERE b = 2",
+		},
+		{
+			name: "unary signs on numeric literals collapse with positive literals",
+			sqlA: "SELECT -1, +2.5, -0x10, +0b10 FROM t WHERE a = -42",
+			sqlB: "SELECT 1, 3.5, 0x20, 0b11 FROM t WHERE a = 99",
+		},
+		{
+			name: "chained unary signs on numeric literal collapse",
+			sqlA: "SELECT - - 1",
+			sqlB: "SELECT 1",
+		},
+		{
+			name: "IN list length collapses",
+			sqlA: "SELECT * FROM t WHERE a IN (1)",
+			sqlB: "SELECT * FROM t WHERE a IN (1, 2, 3, 4, 5)",
+		},
+		{
+			name: "single-column VALUES row count collapses",
+			sqlA: "INSERT INTO t VALUES (1), (2)",
+			sqlB: "INSERT INTO t VALUES (3), (4), (5), (6)",
+		},
+		{
+			name: "multi-column VALUES row count collapses",
+			sqlA: "INSERT INTO t (a, b) VALUES (1, 'x'), (2, 'y')",
+			sqlB: "INSERT INTO t (a, b) VALUES (3, 'p'), (4, 'q'), (5, 'r')",
+		},
+		{
+			name: "value-position NULL normalizes like other literals",
+			sqlA: "SELECT NULL IS NULL",
+			sqlB: "SELECT 1 IS NULL",
+		},
+		{
+			name: "DDL expression default NULL normalizes like literal",
+			sqlA: "CREATE TABLE t (a INT DEFAULT (NULL))",
+			sqlB: "CREATE TABLE t (a INT DEFAULT (1))",
+		},
+		{
+			name: "user variable names normalize identically",
+			sqlA: "SELECT @u",
+			sqlB: "SELECT @v",
+		},
+		{
+			name: "scoped system variable scope case normalizes",
+			sqlA: "SELECT @@GLOBAL.max_digest_length",
+			sqlB: "SELECT @@global.max_digest_length",
+		},
+		{
+			name: "optimizer hints normalize literals and case",
+			sqlA: "SELECT /*+ max_execution_time(1000) */ 1",
+			sqlB: "SELECT /*+ MAX_EXECUTION_TIME(2000) */ 2",
+		},
+		{
+			name: "optimizer hint SET_VAR suffixed sizes normalize",
+			sqlA: "SELECT /*+ SET_VAR(sort_buffer_size = 16M) */ 1",
+			sqlB: "SELECT /*+ set_var(sort_buffer_size = 32k) */ 2",
+		},
+		{
+			name: "hint-shaped comment outside valid hint slot is stripped",
+			sqlA: "SELECT 1 /*+ MAX_EXECUTION_TIME(1000) */",
+			sqlB: "SELECT 1",
+		},
+		{
+			name:     "ANSI_QUOTES double-quoted identifiers match backticked identifiers",
+			sqlA:     `SELECT "ColA" FROM "TblB"`,
+			sqlModeA: "ANSI_QUOTES",
+			sqlB:     "SELECT `ColA` FROM `TblB`",
+		},
+	}
+
+	for _, tc := range pairs {
+		t.Run(tc.name, func(t *testing.T) {
+			gotA, nullA, errA := ComputeStatementDigestText(ctx, tc.sqlA, tc.sqlModeA, 1024)
+			require.NoError(t, errA)
+			require.False(t, nullA)
+
+			gotB, nullB, errB := ComputeStatementDigestText(ctx, tc.sqlB, tc.sqlModeB, 1024)
+			require.NoError(t, errB)
+			require.False(t, nullB)
+
+			require.Equal(t, gotA, gotB)
+		})
+	}
+}
+
+func TestComputeStatementDigestTextStructuralDistinction(t *testing.T) {
+	ctx := context.Background()
+
+	// Property 2: Statements that differ in SQL structure must produce
+	// different digest text.
+	pairs := []struct {
+		name     string
+		sqlA     string
+		sqlB     string
+		sqlModeA string
+		sqlModeB string
+	}{
+		{
+			name: "different tables",
+			sqlA: "SELECT a FROM t1 WHERE id = 1",
+			sqlB: "SELECT a FROM t2 WHERE id = 1",
+		},
+		{
+			name: "different columns",
+			sqlA: "SELECT a FROM t",
+			sqlB: "SELECT b FROM t",
+		},
+		{
+			name: "different projection arity",
+			sqlA: "SELECT 1, 2",
+			sqlB: "SELECT 1, 2, 3",
+		},
+		{
+			name: "single row VALUES vs multi-row VALUES",
+			sqlA: "INSERT INTO t VALUES (1)",
+			sqlB: "INSERT INTO t VALUES (1), (2)",
+		},
+		{
+			name: "binary subtraction vs addition",
+			sqlA: "SELECT a - 1 FROM t",
+			sqlB: "SELECT a + 1 FROM t",
+		},
+		{
+			name: "TRUE vs FALSE preserved",
+			sqlA: "SELECT TRUE",
+			sqlB: "SELECT FALSE",
+		},
+		{
+			name: "IS NULL vs IS NOT NULL",
+			sqlA: "SELECT a IS NULL FROM t",
+			sqlB: "SELECT a IS NOT NULL FROM t",
+		},
+		{
+			name: "DDL NULL vs NOT NULL column attribute",
+			sqlA: "CREATE TABLE t (a INT NULL)",
+			sqlB: "CREATE TABLE t (a INT NOT NULL)",
+		},
+		{
+			name: "optimizer hint vs no hint",
+			sqlA: "SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1",
+			sqlB: "SELECT 1",
+		},
+		{
+			name: "different operators",
+			sqlA: "SELECT a <= 1 FROM t",
+			sqlB: "SELECT a >= 1 FROM t",
+		},
+		{
+			name:     "ANSI_QUOTES changes string literal into identifier",
+			sqlA:     `SELECT "ColA" FROM t`,
+			sqlModeA: "",
+			sqlB:     `SELECT "ColA" FROM t`,
+			sqlModeB: "ANSI_QUOTES",
+		},
+	}
+
+	for _, tc := range pairs {
+		t.Run(tc.name, func(t *testing.T) {
+			gotA, nullA, errA := ComputeStatementDigestText(ctx, tc.sqlA, tc.sqlModeA, 1024)
+			require.NoError(t, errA)
+			require.False(t, nullA)
+
+			gotB, nullB, errB := ComputeStatementDigestText(ctx, tc.sqlB, tc.sqlModeB, 1024)
+			require.NoError(t, errB)
+			require.False(t, nullB)
+
+			require.NotEqual(t, gotA, gotB)
+		})
+	}
+}
+
+func TestComputeStatementDigestTextFormattingAndOperators(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name    string
+		sql     string
+		sqlMode string
+		want    string
+	}{
+		{
+			name: "basic select",
+			sql:  "SELECT 1",
+			want: "SELECT ?",
+		},
+		{
+			name: "backtick escaping in identifier",
+			sql:  "SELECT `a``b` FROM t",
+			want: "SELECT `a``b` FROM `t`",
+		},
+		{
+			name: "quoted question mark literal is allowed",
+			sql:  "SELECT '?'",
+			want: "SELECT ?",
+		},
+		{
+			name: "binary subtraction preserved",
+			sql:  "SELECT a - 1 FROM t",
+			want: "SELECT `a` - ? FROM `t`",
+		},
+		{
+			name: "executable comment unfolded by parser",
+			sql:  "SELECT /*!50001 DISTINCT */ a FROM t",
+			want: "SELECT DISTINCT `a` FROM `t`",
+		},
+		{
+			name: "comparison and logical operators",
+			sql:  "SELECT a != 1, b <=> 2, c << 1, d >> 1, 1 && 0, 1 || 0, j->'$.a', j->>'$.b' FROM t",
+			want: "SELECT `a` != ? , `b` <=> ? , `c` << ? , `d` >> ? , ? AND ? , ? OR ? , `j` -> ? , `j` ->> ? FROM `t`",
+		},
+		{
+			name:    "PIPES_AS_CONCAT operator",
+			sql:     "SELECT 'a' || 'b'",
+			sqlMode: "PIPES_AS_CONCAT",
+			want:    "SELECT ? || ?",
+		},
+		{
+			name: "assignment and ON DELETE SET NULL",
+			sql:  "CREATE TABLE child (id INT, p INT, FOREIGN KEY (p) REFERENCES parent(id) ON DELETE SET NULL)",
+			want: "CREATE TABLE `child` ( `id` INT , `p` INT , FOREIGN KEY ( `p` ) REFERENCES `parent` ( `id` ) ON DELETE SET NULL )",
+		},
+		{
+			name: "SET user variable assignment",
+			sql:  "SET @a := 1",
+			want: "SET @? := ?",
+		},
+		{
+			name: "empty optimizer hint",
+			sql:  "SELECT /*+ */ 1",
+			want: "SELECT /*+ */ ?",
+		},
+		{
+			name: "unscoped and scoped system variables",
+			sql:  "SELECT @@max_digest_length, @@GLOBAL.max_digest_length",
+			want: "SELECT @@`max_digest_length` , @@GLOBAL . `max_digest_length`",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, isNull, err := ComputeStatementDigestText(ctx, tc.sql, tc.sqlMode, 1024)
+			require.NoError(t, err)
+			require.False(t, isNull)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestComputeStatementDigestTextLimitsAndErrors(t *testing.T) {
+	ctx := context.Background()
+
+	// max_digest_length == 0 returns NULL
+	got, isNull, err := ComputeStatementDigestText(ctx, "SELECT 1", "", 0)
+	require.NoError(t, err)
+	require.True(t, isNull)
+	require.Empty(t, got)
+
+	// Truncation appends ellipsis and stays bounded
+	longSQL := "SELECT " + strings.Repeat("col_name, ", 40) + "last_col FROM my_table WHERE id = 1"
+	trunc, isNull, err := ComputeStatementDigestText(ctx, longSQL, "", 32)
+	require.NoError(t, err)
+	require.False(t, isNull)
+	require.True(t, strings.HasSuffix(trunc, "..."))
+	require.LessOrEqual(t, len(trunc), 32+len(" ..."))
+
+	// Tiny max_digest_length smaller than first token emits "..."
+	tiny, isNull, err := ComputeStatementDigestText(ctx, "SELECT 1", "", 2)
+	require.NoError(t, err)
+	require.False(t, isNull)
+	require.Equal(t, "...", tiny)
+
+	// Invalid statements must fail with parse error
+	invalidCases := []struct {
+		name string
+		sql  string
+	}{
+		{"empty string", ""},
+		{"whitespace only", "   "},
+		{"comment only", "/* comment */"},
+		{"bare semicolon", ";"},
+		{"multiple semicolons", "SELECT 1;;"},
+		{"multi-statement", "SELECT 1; SELECT 2"},
+		{"syntax error", "SELECT FROM"},
+		{"parameter marker", "SELECT ?"},
+		{"parameter marker in WHERE", "SELECT * FROM t WHERE a = ?"},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := ComputeStatementDigestText(ctx, tc.sql, "", 1024)
+			require.Error(t, err)
+		})
+	}
+}
