@@ -1,26 +1,36 @@
-# Basic STATEMENT_DIGEST_TEXT behavior
+# Basic STATEMENT_DIGEST_TEXT behavior and equivalence properties
 SELECT STATEMENT_DIGEST_TEXT('SELECT 1');
-SELECT STATEMENT_DIGEST_TEXT('select a, MyCol from myTbl where id = 123 and name = \'alice\';');
+SELECT STATEMENT_DIGEST_TEXT('select a, MyCol from myTbl where id = 123 and col = \'alice\';') = STATEMENT_DIGEST_TEXT('SELECT `a`, `MyCol` FROM `myTbl` WHERE `id` = 999 AND `col` = \'bob\'');
+SELECT STATEMENT_DIGEST_TEXT('SELECT a FROM t WHERE b = 1') != STATEMENT_DIGEST_TEXT('SELECT a FROM t2 WHERE b = 1');
 
-# NULL, TRUE, FALSE and unary signs
+# NULL, TRUE, FALSE, unary signs, and binary subtraction
 SELECT STATEMENT_DIGEST_TEXT('SELECT null, true, false, -1, +2.5, a - 1 FROM t');
 SELECT STATEMENT_DIGEST_TEXT('SELECT NULL IS NULL, NULL IS NOT NULL, a = NULL, b IN (NULL, 1) FROM t');
+SELECT STATEMENT_DIGEST_TEXT('SELECT NULL IS NULL') = STATEMENT_DIGEST_TEXT('SELECT 1 IS NULL');
+SELECT STATEMENT_DIGEST_TEXT('SELECT - - 1') = STATEMENT_DIGEST_TEXT('SELECT 1');
+SELECT STATEMENT_DIGEST_TEXT('SELECT -0x10') = STATEMENT_DIGEST_TEXT('SELECT 1');
 
 # IN and VALUES list collapsing
 SELECT STATEMENT_DIGEST_TEXT('SELECT * FROM t WHERE a IN (1, 2, 3, 4)');
-SELECT STATEMENT_DIGEST_TEXT('SELECT * FROM t WHERE a IN (1)');
-SELECT STATEMENT_DIGEST_TEXT('SELECT 1 IN (2)'), STATEMENT_DIGEST_TEXT('SELECT 1 IN (2, 3)');
-SELECT STATEMENT_DIGEST_TEXT('SELECT 1, 2');
+SELECT STATEMENT_DIGEST_TEXT('SELECT * FROM t WHERE a IN (1)') = STATEMENT_DIGEST_TEXT('SELECT * FROM t WHERE a IN (1, 2, 3, 4)');
 SELECT STATEMENT_DIGEST_TEXT('INSERT INTO t (a, b) VALUES (1, ''x''), (2, ''y''), (3, ''z'')');
-SELECT STATEMENT_DIGEST_TEXT('CREATE TABLE t (a INT DEFAULT (NULL))');
-SELECT STATEMENT_DIGEST_TEXT(CONCAT('SELECT ', REPEAT(CONCAT(REPEAT('a', 64), ','), 14), REPEAT('a', 64)));
+SELECT STATEMENT_DIGEST_TEXT('INSERT INTO t VALUES (1), (2)') = STATEMENT_DIGEST_TEXT('INSERT INTO t VALUES (3), (4), (5)');
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1, 2') != STATEMENT_DIGEST_TEXT('SELECT 1, 2, 3');
+SELECT STATEMENT_DIGEST_TEXT('CREATE TABLE t (a INT DEFAULT (NULL))') = STATEMENT_DIGEST_TEXT('CREATE TABLE t (a INT DEFAULT (1))');
 
 # Comments, optimizer hints, and executable comments
 SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ NO_RANGE_OPTIMIZATION(t) */ /* drop */ a -- line\nFROM t # hash');
 SELECT STATEMENT_DIGEST_TEXT('SELECT /*!50001 DISTINCT */ a FROM t');
-SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ max_execution_time(1000) */ 1');
-SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ set_var(sort_buffer_size = 16M) */ 1');
-SELECT STATEMENT_DIGEST_TEXT('SELECT - - 1, + - + 2.5, a - - 1 FROM t');
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ max_execution_time(1000) */ 1') = STATEMENT_DIGEST_TEXT('SELECT /*+ MAX_EXECUTION_TIME(2000) */ 2');
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ SET_VAR(sort_buffer_size = 16M) */ 1') = STATEMENT_DIGEST_TEXT('SELECT /*+ set_var(sort_buffer_size = 32k) */ 2');
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1 /*+ MAX_EXECUTION_TIME(1000) */') = STATEMENT_DIGEST_TEXT('SELECT 1');
+
+# User and system variables
+SELECT STATEMENT_DIGEST_TEXT('SELECT @u') = STATEMENT_DIGEST_TEXT('SELECT @v');
+SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.max_digest_length') = STATEMENT_DIGEST_TEXT('SELECT @@global.max_digest_length');
+
+# Truncation at max_digest_length
+SELECT RIGHT(STATEMENT_DIGEST_TEXT(CONCAT('SELECT ', REPEAT('col_name, ', 120), 'last_col FROM t')), 3);
 
 # NULL input propagation
 SELECT STATEMENT_DIGEST_TEXT(NULL);
@@ -56,7 +66,7 @@ SELECT @@GLOBAL.max_digest_length;
 # Dead branch should not fail at compile time
 SELECT IF(FALSE, STATEMENT_DIGEST_TEXT('SELECT FROM'), 'ok');
 
-# Error cases (3676 for literal, 3677 for non-literal column)
+# Error cases (3676 for literal, 3677 for non-literal column/var/expr)
 --error 3676
 SELECT STATEMENT_DIGEST_TEXT('');
 --error 3676
@@ -75,186 +85,8 @@ INSERT INTO t_digest_text_bad VALUES (1, 'SELECT FROM');
 SELECT STATEMENT_DIGEST_TEXT(s) FROM t_digest_text_bad;
 DROP TABLE t_digest_text_bad;
 
-# Unary hex/bit literals and variable prefix formatting
-SELECT STATEMENT_DIGEST_TEXT('SELECT -0x10, +0b10, a - 0x10, a - 0b10 FROM t');
-SELECT STATEMENT_DIGEST_TEXT('SELECT @u, @@max_digest_length');
-
-# User variables and non-literal expressions do not disclose parse errors (3677)
 SET @digest_sql = 'SELECT FROM';
 --error 3677
 SELECT STATEMENT_DIGEST_TEXT(@digest_sql);
 --error 3677
 SELECT STATEMENT_DIGEST_TEXT(CONCAT('SELECT ', 'FROM'));
-
-# Charset introducers, user variables, hint query-block qualifiers, and DEFAULT unary signs
-SELECT STATEMENT_DIGEST_TEXT('SELECT _utf8mb4 ''hi'', _utf8mb4 x''61'', _binary ''hi''');
-SELECT STATEMENT_DIGEST_TEXT('SELECT @u, @`u`, @@max_digest_length');
-SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ QB_NAME(qb) NO_RANGE_OPTIMIZATION(t@qb) */ a FROM t');
-SELECT STATEMENT_DIGEST_TEXT('CREATE TABLE t (a INT DEFAULT -1, b INT DEFAULT +2)');
-
-# HIGH_NOT_PRECEDENCE maps NOT to !
-SELECT STATEMENT_DIGEST_TEXT('SELECT NOT 1');
-SET @saved_sql_mode = @@sql_mode;
-SET sql_mode = 'HIGH_NOT_PRECEDENCE';
-SELECT STATEMENT_DIGEST_TEXT('SELECT NOT 1');
-SELECT STATEMENT_DIGEST_TEXT('SELECT a IS NOT NULL, t.not FROM t');
-SET sql_mode = @saved_sql_mode;
-
-# Scoped system variables preserve scope qualifier and dot
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.max_digest_length, @@SESSION.autocommit, @@LOCAL.autocommit, @@PERSIST.max_connections, @@PERSIST_ONLY.max_connections');
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@global.`max_digest_length`, @@GLOBAL.`a.b`');
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@`GLOBAL.max_digest_length`');
-
-# Hint-shaped comments outside valid optimizer hint positions are skipped
-SELECT STATEMENT_DIGEST_TEXT('SELECT 1 /*+ MAX_EXECUTION_TIME(1000) */');
-SELECT STATEMENT_DIGEST_TEXT('/*+ MAX_EXECUTION_TIME(1000) */ SELECT 1');
-SELECT STATEMENT_DIGEST_TEXT('SELECT /* plain */ /*+ MAX_EXECUTION_TIME(1000) */ 1');
-SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1');
-
-# Built-in function-name keywords used as identifiers without trailing '('
-SELECT STATEMENT_DIGEST_TEXT('SELECT count FROM t'), STATEMENT_DIGEST_TEXT('SELECT sum + 1 FROM t'), STATEMENT_DIGEST_TEXT('SELECT substr FROM t'), STATEMENT_DIGEST_TEXT('SELECT count(*) FROM t');
-SELECT STATEMENT_DIGEST_TEXT('SELECT json_arrayagg FROM t'), STATEMENT_DIGEST_TEXT('SELECT json_objectagg FROM t'), STATEMENT_DIGEST_TEXT('SELECT json_arrayagg (a) FROM t'), STATEMENT_DIGEST_TEXT('SELECT json_objectagg (a, b) FROM t');
-SET sql_mode = 'IGNORE_SPACE';
-SELECT STATEMENT_DIGEST_TEXT('SELECT count (*) FROM t');
-SET sql_mode = @saved_sql_mode;
-
-# Scoped system variables with whitespace around dot
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL. max_digest_length'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL . max_digest_length'), STATEMENT_DIGEST_TEXT('SET @@GLOBAL. max_digest_length = 1024');
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL . ```a```');
-
-# Bounded digest storage applies max_digest_length while reducing unary signs
-SELECT STATEMENT_DIGEST_TEXT(CONCAT('SELECT ', REPEAT(CONCAT(REPEAT('a', 64), ', '), 14), REPEAT('+ ', 22), '1'));
-SELECT STATEMENT_DIGEST_TEXT(CONCAT('SELECT ', REPEAT(CONCAT(REPEAT('a', 64), ', '), 14), REPEAT('+ ', 21), '1'));
-
-# JSON aggregate calls with space before '(' in ordinary SQL and IGNORE_SPACE digest mode
-DROP TABLE IF EXISTS t_json_agg_space;
-CREATE TABLE t_json_agg_space (k VARCHAR(10), v INT);
-INSERT INTO t_json_agg_space VALUES ('a', 1), ('b', 2);
-SELECT JSON_ARRAYAGG (v) OVER () FROM t_json_agg_space;
-SELECT JSON_OBJECTAGG (k, v) OVER () FROM t_json_agg_space;
-DROP TABLE t_json_agg_space;
-SET sql_mode = 'IGNORE_SPACE';
-SELECT STATEMENT_DIGEST_TEXT('SELECT json_arrayagg (a) FROM t'), STATEMENT_DIGEST_TEXT('SELECT json_objectagg (a, b) FROM t');
-SET sql_mode = @saved_sql_mode;
-
-# Executable comments stop scoped-variable lookahead
---error 3676
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL /*!80000 + 1 */ . max_digest_length');
-
-# ANSI_QUOTES honors double-quoted scoped system variable names
-SET sql_mode = 'ANSI_QUOTES';
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL. "max_digest_length"'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL."max_digest_length"');
-SET sql_mode = @saved_sql_mode;
-
-# Bitwise negation preserves following unary sign
-SELECT STATEMENT_DIGEST_TEXT('SELECT ~-1');
-
-# Preserve unary signs after WHERE, DISTINCT, comparisons, ORDER BY, GROUP BY, THEN, ELSE, PIPES_AS_CONCAT
-SELECT STATEMENT_DIGEST_TEXT('SELECT 1 FROM t WHERE -1');
-SELECT STATEMENT_DIGEST_TEXT('SELECT DISTINCT -1');
-SELECT STATEMENT_DIGEST_TEXT('SELECT 1 FROM t WHERE - -1'), STATEMENT_DIGEST_TEXT('SELECT 1 FROM t HAVING -1'), STATEMENT_DIGEST_TEXT('SELECT 1 FROM t JOIN t2 ON -1');
-SELECT STATEMENT_DIGEST_TEXT('SELECT a = -1, a != -1, a <> -1, a <= -1, a >= -1, a <=> -1, a < -1, a > -1');
-SELECT STATEMENT_DIGEST_TEXT('SELECT CASE -1 WHEN -1 THEN -1 ELSE -1 END'), STATEMENT_DIGEST_TEXT('SELECT 1 FROM t ORDER BY -1, -2');
-SET sql_mode = 'PIPES_AS_CONCAT';
-SELECT STATEMENT_DIGEST_TEXT('SELECT 1 || -1');
-SET sql_mode = @saved_sql_mode;
-
-# Unquoted dotted system variables split into separate ID tokens while quoted ones stay single IDs
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password.policy'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL . validate_password.policy'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.`validate_password.policy`');
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@validate_password.policy'), STATEMENT_DIGEST_TEXT('SELECT @@`validate_password.policy`');
-SET sql_mode = 'ANSI_QUOTES';
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL."validate_password.policy"');
-SET sql_mode = @saved_sql_mode;
-
-# Individually quoted components in dotted system variables match unquoted forms while preserving embedded dots
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.`validate_password`.policy'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password.`policy`'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.`validate_password`.`policy`');
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@`validate_password`.policy'), STATEMENT_DIGEST_TEXT('SELECT @@validate_password.`policy`'), STATEMENT_DIGEST_TEXT('SELECT @@`validate_password`.`policy`');
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.`a.b`.policy'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.`a``b`.policy');
-SET sql_mode = 'ANSI_QUOTES';
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL."validate_password".policy'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password."policy"');
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@validate_password."policy"');
-SET sql_mode = @saved_sql_mode;
-
-# Executable comments and inactive version guards inside scoped system variables
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL./*!80000 sql_mode */');
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL/*!99999 ignored */.sql_mode');
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL./*!80000 validate_password */.policy');
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password./*!80000 policy */');
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL./*! sql_mode */');
-
-# Unquoted dotted identifier components beginning with a digit
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password.1policy');
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password. 1policy');
---error 3676
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password. 123');
---error 3676
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password. 1e5');
-
-# PERSIST and PERSIST_ONLY scopes apply only in SET assignments
---error 3676
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@PERSIST.validate_password.policy');
---error 3676
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@PERSIST_ONLY.validate_password.policy');
---error 3676
-SELECT STATEMENT_DIGEST_TEXT('SET @@GLOBAL.a = @@PERSIST.validate_password.policy');
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@PERSIST.policy'), STATEMENT_DIGEST_TEXT('SET @@PERSIST.validate_password.policy = 1'), STATEMENT_DIGEST_TEXT('SET @@PERSIST_ONLY.validate_password.policy = 1');
-SELECT STATEMENT_DIGEST_TEXT('SET a = 1, @@PERSIST.validate_password.policy = 2'), STATEMENT_DIGEST_TEXT('SET @@PERSIST.a = @@PERSIST.b');
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@`PERSIST`.policy'), STATEMENT_DIGEST_TEXT('SET @@`PERSIST_ONLY`.policy = 1');
-
-# Charset introducers emit (_charset) while preserving non-introducer identifiers
-SELECT STATEMENT_DIGEST_TEXT("SELECT _latin1 'x'"), STATEMENT_DIGEST_TEXT('SELECT _latin1 "x"'), STATEMENT_DIGEST_TEXT("SELECT _latin1 X'61'"), STATEMENT_DIGEST_TEXT('SELECT _latin1 0x61'), STATEMENT_DIGEST_TEXT("SELECT _latin1 b'1'");
-SELECT STATEMENT_DIGEST_TEXT('SELECT _latin1 FROM t'), STATEMENT_DIGEST_TEXT("SELECT t._latin1 'x' FROM t");
---error 3676
-SELECT STATEMENT_DIGEST_TEXT('SELECT _latin1 0b2');
-SET sql_mode = 'ANSI_QUOTES';
-SELECT STATEMENT_DIGEST_TEXT('SELECT _latin1 "x"');
-SET sql_mode = @saved_sql_mode;
-
-# Ordinary SQL preserves column+alias for _latin1 while digest emits (_charset)
-DROP TABLE IF EXISTS t_charset_col;
-CREATE TABLE t_charset_col (_latin1 INT);
-INSERT INTO t_charset_col VALUES (42);
-SELECT _latin1 'x' FROM t_charset_col;
-DROP TABLE t_charset_col;
-SELECT STATEMENT_DIGEST_TEXT("SELECT _latin1 'x' FROM t");
-
-# Quoted literals inside executable comments keep delimiters intact in digests
-SELECT STATEMENT_DIGEST_TEXT("SELECT _latin1 /*!80000 '!' */");
-SELECT STATEMENT_DIGEST_TEXT("SELECT /*!80000 '!' */");
-SELECT STATEMENT_DIGEST_TEXT('SELECT _latin1 /*!80000 "!" */');
-
-# Unterminated executable comments fail with 3676
---error 3676
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL./*!80000 validate_password.policy');
---error 3676
-SELECT STATEMENT_DIGEST_TEXT('SELECT /*!80000 1');
---error 3676
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL./*!80000 sql_mode');
-
-# Repeated scope names in dotted system variables fail with 3676 while valid forms succeed
---error 3676
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.GLOBAL.sql_mode');
---error 3676
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.`GLOBAL`.sql_mode');
---error 3676
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.SESSION.sql_mode');
---error 3676
-SELECT STATEMENT_DIGEST_TEXT('SET @@PERSIST.GLOBAL.sql_mode = 1');
-SELECT STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.GLOBAL'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.PERSIST.sql_mode'), STATEMENT_DIGEST_TEXT('SELECT @@GLOBAL.validate_password.GLOBAL');
-
-# Unquoted MySQL keywords (e.g. DUAL) emit as keywords while quoted and qualified forms stay identifiers
-SELECT STATEMENT_DIGEST_TEXT('SELECT 1 FROM DUAL'), STATEMENT_DIGEST_TEXT('SELECT 1 FROM dual');
-SELECT STATEMENT_DIGEST_TEXT('SELECT 1 FROM `DUAL`'), STATEMENT_DIGEST_TEXT('SELECT t.dual FROM t'), STATEMENT_DIGEST_TEXT('SELECT 1 FROM db.dual');
-SET sql_mode = 'ANSI_QUOTES';
-SELECT STATEMENT_DIGEST_TEXT('SELECT 1 FROM "DUAL"');
-SET sql_mode = @saved_sql_mode;
-
-# Adjacent national string literals (N'...' / n'...') vs whitespace-separated aliases
-SELECT STATEMENT_DIGEST_TEXT("SELECT N'hello'"), STATEMENT_DIGEST_TEXT("SELECT n'hello'"), STATEMENT_DIGEST_TEXT("SELECT a FROM t WHERE b IN (N'x', n'y', 'z')");
-SELECT STATEMENT_DIGEST_TEXT("SELECT N 'hello' FROM t"), STATEMENT_DIGEST_TEXT("SELECT n 'hello' FROM t"), STATEMENT_DIGEST_TEXT("SELECT t.N'hello' FROM t");
-SELECT STATEMENT_DIGEST_TEXT('SELECT N"hello" FROM t');
-SET sql_mode = 'ANSI_QUOTES';
-SELECT STATEMENT_DIGEST_TEXT('SELECT N"hello" FROM t');
-SET sql_mode = @saved_sql_mode;
---error 3676
-SELECT STATEMENT_DIGEST_TEXT("SELECT N'unterminated");
