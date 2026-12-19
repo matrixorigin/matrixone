@@ -719,6 +719,7 @@ var predefinedFunids = map[int]int{
 	JSON_MERGE_PATCH:              547,
 	JSON_MERGE_PRESERVE:           548,
 	JSON_OVERLAPS:                 549,
+	JSON_DEPTH:                    584,
 	VECBF16_FROM_BASE64:           550,
 	VECF16_FROM_BASE64:            551,
 	VECINT8_FROM_BASE64:           552,
@@ -738,6 +739,7 @@ var predefinedFunids = map[int]int{
 	SQL_TVF_DISCONNECT:            566,
 	LAST_KAFKA_MESSAGE_ID:         567,
 	ENUM_DISPLAY_TO_INDEX:         568,
+	JSON_ARRAY_APPEND:             571,
 	FIRST_ROW:                     637,
 	// FUNCTION_END_NUMBER is not a function, just a flag to record the max number of function.
 	// TODO: every one should put the new function id in front of this one if you want to make a new function.

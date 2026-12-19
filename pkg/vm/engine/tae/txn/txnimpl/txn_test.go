@@ -1157,6 +1157,9 @@ func TestIsEmptyDroppedAppendableObject(t *testing.T) {
 	emptyObject, err := rel.CreateObject(false)
 	require.NoError(t, err)
 	emptyObjectID := *emptyObject.GetID()
+	meta := emptyObject.GetMeta().(*catalog.ObjectEntry)
+	require.True(t, tables.ClaimFirstSnapshot(meta.GetObjectData()))
+	require.False(t, tables.ClaimFirstSnapshot(meta.Clone().GetObjectData()))
 	require.NoError(t, emptyObject.Close())
 	require.NoError(t, txn.Commit(ctx))
 
@@ -1303,6 +1306,7 @@ func TestCreateAppendableObjectWithOptions(t *testing.T) {
 	assert.NoError(t, err)
 	assert.True(t, obj.GetMeta().(*catalog.ObjectEntry).IsAppendable())
 	assert.Equal(t, id, *obj.GetID())
+	require.False(t, tables.ClaimFirstSnapshot(obj.GetMeta().(*catalog.ObjectEntry).GetObjectData()))
 
 	store := txn.GetStore().(*txnStore)
 	txnDB, err := store.getOrSetDB(db.GetID())

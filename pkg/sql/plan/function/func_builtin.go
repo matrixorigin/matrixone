@@ -88,7 +88,7 @@ func builtInCurrentTimestamp(ivecs []*vector.Vector, result vector.FunctionResul
 			return moerr.NewErrTooBigPrecision(proc.Ctx, int64(scale), "now", 6)
 		}
 	}
-	rs.TempSetType(types.New(types.T_timestamp, 0, scale))
+	rs.TempSetType(types.New(types.T_timestamp, scale, scale))
 
 	resultValue := types.UnixNanoToTimestamp(proc.GetUnixTime()).TruncateToScaleWithoutRounding(scale)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -542,13 +542,14 @@ func builtInMoShowVisibleBinEnum(parameters []*vector.Vector, result vector.Func
 		if err != nil {
 			return nil, err
 		}
-		if enumStr == "" && typ.Oid != types.T_enum {
+		isSet := types.IsSetType(typ.Oid, enumStr, typ.GetEnumCollation())
+		if enumStr == "" && typ.Oid != types.T_enum && !isSet {
 			return nil, nil
 		}
 		typeName := "ENUM"
 		if typ.Oid == types.T_json && strings.HasPrefix(strings.ToLower(strings.TrimSpace(enumStr)), "array(") {
 			return functionUtil.QuickStrToBytes(enumStr), nil
-		} else if typ.Oid == types.T_uint64 {
+		} else if isSet {
 			typeName = "SET"
 		} else if typ.Oid == types.T_geometry {
 			subtype := ""

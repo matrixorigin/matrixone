@@ -632,26 +632,6 @@ func TestIssue32820PITRRestoreReconstructsAlterAncestorLineage(t *testing.T) {
 	testIssue32820RestoreReconstructsAlterAncestor(t, true)
 }
 
-func requireIssue32820CatalogLockWaiter(
-	t *testing.T,
-	ctx context.Context,
-	db *sql.DB,
-	tableID uint64,
-	message string,
-) {
-	t.Helper()
-	require.Eventually(t, func() bool {
-		var count int
-		if err := db.QueryRowContext(ctx,
-			"select count(*) from mo_catalog.mo_locks where table_id=? and lock_wait<>''",
-			fmt.Sprint(tableID),
-		).Scan(&count); err != nil {
-			return false
-		}
-		return count > 0
-	}, 30*time.Second, 20*time.Millisecond, message)
-}
-
 func TestIssue32820RestoreSerializesSiblingProtectionReclaim(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
@@ -768,7 +748,15 @@ func TestIssue32820RestoreSerializesSiblingProtectionReclaim(t *testing.T) {
 			deleteDone <- deleteErr
 		}()
 		snapshotsID := currentRelationID(t, ctx, db, "mo_catalog", "mo_snapshots")
-		requireIssue32820CatalogLockWaiter(t, ctx, db, snapshotsID,
+		metadataID := currentRelationID(t, ctx, db, "mo_catalog", "mo_branch_metadata")
+		var deletingTxn string
+		require.Eventually(t, func() bool {
+			return db.QueryRowContext(ctx, `
+				select s.lock_wait
+				from mo_catalog.mo_locks s join mo_catalog.mo_locks m on s.lock_wait=m.txn_id
+				where s.table_id=? and m.table_id=? and s.lock_wait<>''
+				limit 1`, fmt.Sprint(snapshotsID), fmt.Sprint(metadataID)).Scan(&deletingTxn) == nil
+		}, 30*time.Second, 20*time.Millisecond,
 			"sibling deletion must hold the lineage DAG lock while waiting to reclaim protection")
 		select {
 		case deleteErr := <-deleteDone:
@@ -781,9 +769,19 @@ func TestIssue32820RestoreSerializesSiblingProtectionReclaim(t *testing.T) {
 				"restore database `"+branchDB+"` {snapshot='"+snapshot+"'}")
 			restoreDone <- restoreErr
 		}()
-		metadataID := currentRelationID(t, ctx, db, "mo_catalog", "mo_branch_metadata")
-		requireIssue32820CatalogLockWaiter(t, ctx, db, metadataID,
-			"restore must reach the lineage DAG coordination point")
+		// Both operations acquire the publisher row before the DAG lock.
+		// The restoring transaction must wait behind the same deleter that
+		// still owns the DAG lock and cannot reclaim the protection snapshot.
+		accountsID := currentRelationID(t, ctx, db, "mo_catalog", "mo_account")
+		require.Eventually(t, func() bool {
+			var count int
+			err := db.QueryRowContext(ctx, `
+				select count(*) from mo_catalog.mo_locks
+				where table_id=? and txn_id=? and lock_wait<>''
+				`, fmt.Sprint(accountsID), deletingTxn).Scan(&count)
+			return err == nil && count > 0
+		}, 30*time.Second, 20*time.Millisecond,
+			"restore must wait for the publisher lock held by the sibling deletion")
 		select {
 		case restoreErr := <-restoreDone:
 			t.Fatalf("restore returned before sibling reclamation completed: %v", restoreErr)

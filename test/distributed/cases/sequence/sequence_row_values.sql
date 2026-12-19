@@ -128,4 +128,124 @@ truncate table dst;
 insert into dst(k,n) select k,x from (select distinct k,cast(nextval('pk_seq') as signed) as x from src) d where x <= 6;
 select n from dst order by n;
 select nextval('pk_seq') as v;
+-- A rolled-back NEXTVAL can leave CURRVAL populated on an uncalled sequence.
+create sequence rolled_back as int start 3;
+begin;
+select nextval('rolled_back') as v;
+rollback;
+alter sequence rolled_back increment by 2;
+select nextval('rolled_back') as v;
+
+-- ALTER in another session must not reissue a consumed value (#34834).
+create sequence issued as int minvalue 1 maxvalue 10 start 3 no cycle;
+create sequence fresh_seq as int start 3;
+select nextval('issued') as v;
+-- @session:id=1
+use seq_rows_33481;
+alter sequence issued increment by 2;
+alter sequence fresh_seq increment by 2;
+-- @session
+select nextval('issued') as v;
+select nextval('fresh_seq') as v;
+alter sequence issued increment by 4294967296;
+select nextval('issued') as v;
+alter sequence issued increment by -4294967297 cycle;
+select nextval('issued') as v;
+
+-- Reject SETVAL before narrowing, including values that wrap into range (#34835).
+create sequence narrow_s as smallint minvalue -32768 maxvalue 32767 start 3;
+select nextval('narrow_s') as v;
+select setval('narrow_s', 40000, false) as v;
+select currval('narrow_s') as v;
+select nextval('narrow_s') as v;
+create sequence narrow_u as int unsigned start 3;
+select nextval('narrow_u') as v;
+select setval('narrow_u', 4294967297, true) as v;
+select currval('narrow_u') as v;
+select nextval('narrow_u') as v;
+
+-- SETVAL(true) consumes a fresh position even across an ALTER. Reusing
+-- the assigned value would fail both inserts and roll the position back.
+create table assigned(id int primary key);
+insert into assigned values (5);
+create sequence seeded as int minvalue 1 maxvalue 10 start 3 no cycle;
+select setval('seeded',5,true) as v;
+alter sequence seeded increment by 2;
+insert into assigned values(nextval('seeded'));
+insert into assigned values(nextval('seeded'));
+select id from assigned order by id;
+
+-- The two-argument form also consumes the position. SETVAL(false)
+-- preserves both the fresh and the already-issued states.
+create sequence moved as smallint minvalue 1 maxvalue 10 start 3;
+select setval('moved',5,false) as v;
+select nextval('moved') as v;
+select setval('moved',7,false) as v;
+select nextval('moved') as v;
+create sequence initial as int start 3;
+select setval('initial',5) as v;
+select nextval('initial') as v;
+
+-- A pending position survives another ALTER, regardless of the issuer.
+create sequence chained as int start 3;
+select nextval('chained') as v;
+-- @session:id=1
+use seq_rows_33481;
+alter sequence chained increment by 2;
+-- @session
+alter sequence chained increment by 4;
+select nextval('chained') as v;
+select nextval('chained') as v;
+
+-- The input fits SMALLINT but exceeds the declared maximum. Observe
+-- both the persisted row and the session before another call can mask it.
+create sequence bounded as smallint minvalue 1 maxvalue 10 start 3;
+select nextval('bounded') as v;
+select setval('bounded',11,true) as v;
+select setval('bounded',999999999999999999999,true) as v;
+alter sequence bounded increment by 2 start 0;
+select * from bounded;
+select currval('bounded') as c, lastval() as l;
+select nextval('bounded') as v;
+
+-- Reject lossy type changes without replacing the old relation.
+create sequence narrowed as bigint start 1;
+select setval('narrowed',65537) as v;
+alter sequence narrowed as smallint minvalue 1 maxvalue 30000;
+select currval('narrowed') as v;
+select nextval('narrowed') as v;
+create sequence raised as int start 1;
+alter sequence raised minvalue 5 start with 5;
+select nextval('raised') as v;
+create sequence negative_limit as smallint minvalue -10 maxvalue 10 start -2;
+alter sequence negative_limit maxvalue -1;
+select nextval('negative_limit') as v;
+select nextval('negative_limit') as v;
+select nextval('negative_limit') as v;
+
+create sequence revert_ddl as int start 3;
+select nextval('revert_ddl') as v;
+set autocommit=0;
+alter sequence revert_ddl increment by 2;
+select nextval('revert_ddl') as v;
+rollback;
+set autocommit=1;
+select currval('revert_ddl') as c, lastval() as l;
+select nextval('revert_ddl') as v;
+create sequence descending_seq as int increment by -1 minvalue 1 maxvalue 10 start 10 no cycle;
+select nextval('descending_seq') as v from generate_series(1,3) g;
+alter sequence descending_seq increment by -2 maxvalue 9 start 10;
+select currval('descending_seq') as v;
+alter sequence descending_seq start 10;
+select nextval('descending_seq') as v;
+create sequence lowered as int increment by -1 minvalue 1 maxvalue 10 start 10;
+alter sequence lowered maxvalue 6 start 6;
+select nextval('lowered') as v;
+
+prepare change_seq from 'alter sequence if exists lowered increment by 2';
+drop sequence lowered;
+execute change_seq;
+deallocate prepare change_seq;
+alter sequence if exists lowered cycle;
+alter sequence if exists lowered as int cycle;
 drop database seq_rows_33481;

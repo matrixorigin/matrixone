@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strings"
@@ -110,13 +111,14 @@ func checkRoleRuleWriteTarget(ctx CompilerContext, tables tree.TableExprs, optio
 
 func NewBindContext(builder *QueryBuilder, parent *BindContext) *BindContext {
 	bc := &BindContext{
-		groupByAst:      make(map[string]int32),
-		groupByParamAst: make(map[string]int32),
-		aggregateByAst:  make(map[string]int32),
-		sampleByAst:     make(map[string]int32),
-		projectByExpr:   make(map[string]int32),
-		windowByAst:     make(map[string]int32),
-		timeByAst:       make(map[string]int32),
+		queryPublication: builder != nil && builder.queryPublication != nil,
+		groupByAst:       make(map[string]int32),
+		groupByParamAst:  make(map[string]int32),
+		aggregateByAst:   make(map[string]int32),
+		sampleByAst:      make(map[string]int32),
+		projectByExpr:    make(map[string]int32),
+		windowByAst:      make(map[string]int32),
+		timeByAst:        make(map[string]int32),
 
 		projectColByAst: make(map[string]int32),
 
@@ -132,7 +134,9 @@ func NewBindContext(builder *QueryBuilder, parent *BindContext) *BindContext {
 		boundViews:     make(map[[2]string]*tree.CreateView),
 	}
 
-	if parent != nil && parent.publishedView != nil {
+	if bc.queryPublication {
+		bc.lower = builder.queryPublication.lowerCaseTableNames
+	} else if parent != nil && parent.publishedView != nil {
 		bc.lower = parent.lower
 	} else if builder != nil {
 		bc.lower = builder.compCtx.GetLowerCaseTableNames()
@@ -567,6 +571,53 @@ func (bc *BindContext) unfoldStar(ctx context.Context, db, table string, isSysAc
 	}
 }
 
+func (root *BindingTreeNode) starChildren() (first, second *BindingTreeNode) {
+	if root.rightJoinUsingStar {
+		return root.right, root.left
+	}
+	return root.left, root.right
+}
+
+// rankStarColumns records only the requested columns, in the order they
+// appear in this operand's unqualified star expansion.
+func (root *BindingTreeNode) rankStarColumns(ranks map[string]int, next int) int {
+	if root == nil || next == len(ranks) {
+		return next
+	}
+	rank := func(name string) {
+		if position, match := ranks[name]; match && position == -1 {
+			ranks[name] = next
+			next++
+		}
+	}
+	if root.binding != nil {
+		for _, col := range root.binding.cols {
+			rank(col)
+		}
+		return next
+	}
+	for _, col := range root.using {
+		rank(col.col)
+	}
+	first, second := root.starChildren()
+	return second.rankStarColumns(ranks, first.rankStarColumns(ranks, next))
+}
+
+func (root *BindingTreeNode) orderJoinUsingColumns() {
+	if root == nil || !root.rightJoinUsingStar || len(root.using) < 2 {
+		return
+	}
+	ranks := make(map[string]int, len(root.using))
+	for _, col := range root.using {
+		ranks[col.col] = -1
+	}
+	first, _ := root.starChildren()
+	first.rankStarColumns(ranks, 0)
+	slices.SortStableFunc(root.using, func(a, b NameTuple) int {
+		return cmp.Compare(ranks[a.col], ranks[b.col])
+	})
+}
+
 func (bc *BindContext) doUnfoldStar(ctx context.Context, root *BindingTreeNode, visitedUsingCols map[string]bool, exprs *[]tree.SelectExpr, names *[]string, isSysAccount bool) {
 	if root == nil {
 		return
@@ -627,8 +678,9 @@ func (bc *BindContext) doUnfoldStar(ctx context.Context, root *BindingTreeNode, 
 		}
 	}
 
-	bc.doUnfoldStar(ctx, root.left, visitedUsingCols, exprs, names, isSysAccount)
-	bc.doUnfoldStar(ctx, root.right, visitedUsingCols, exprs, names, isSysAccount)
+	first, second := root.starChildren()
+	bc.doUnfoldStar(ctx, first, visitedUsingCols, exprs, names, isSysAccount)
+	bc.doUnfoldStar(ctx, second, visitedUsingCols, exprs, names, isSysAccount)
 
 	for _, col := range handledUsingCols {
 		delete(visitedUsingCols, col)

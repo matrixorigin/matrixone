@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/schedule"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 )
@@ -182,6 +183,16 @@ func (opts StatementOption) WithAlterTableCopy(database string, opt *plan.AlterC
 			Purpose: InternalInsertCopy, Database: database, Dedup: opt,
 			PreservedAutoCols: slices.Sorted(maps.Values(sourceAutoCols)),
 		}
+	}
+	return opts
+}
+
+// WithRepartitionCopy identifies a row copy into a repartition replacement.
+// The INSERT planners verify the projection before reusing CHECK admission.
+func (opts StatementOption) WithRepartitionCopy(database, source, target string, autoCols []string) StatementOption {
+	opts.internalInsertOptions = &InternalInsertOptions{
+		Purpose: InternalInsertRepartition, Database: database, RepartitionSource: source,
+		RepartitionTarget: target, PreservedAutoCols: autoCols,
 	}
 	return opts
 }
@@ -528,6 +539,15 @@ func (opts StatementOption) WithInheritedDefaults(defaults map[string]*plan.Defa
 	return opts
 }
 
+func (opts StatementOption) InheritedTableDefault() *tree.InheritedTableDefault {
+	return opts.inheritedTableDefault
+}
+
+func (opts StatementOption) WithInheritedTableDefault(tableDefault *tree.InheritedTableDefault) StatementOption {
+	opts.inheritedTableDefault = tableDefault
+	return opts
+}
+
 func (opts StatementOption) InheritedEnumSetTypes() map[string]plan.Type {
 	return opts.inheritedEnumSetTypes
 }
@@ -605,4 +625,63 @@ func (opts StatementOption) WithSkipIndexTaskRegistration() StatementOption {
 
 func (opts StatementOption) SkipIndexTaskRegistration() bool {
 	return opts.skipIndexTaskRegistration
+}
+
+func (opts StatementOption) InheritedChecks() map[string]tree.InheritedSchemaExpr {
+	return opts.inheritedChecks
+}
+
+func (opts StatementOption) WithInheritedChecks(checks map[string]tree.InheritedSchemaExpr) StatementOption {
+	opts.inheritedChecks = checks
+	return opts
+}
+
+func (opts StatementOption) InheritedGenerated() map[string]tree.InheritedSchemaExpr {
+	return opts.inheritedGenerated
+}
+
+func (opts StatementOption) WithInheritedGenerated(generated map[string]tree.InheritedSchemaExpr) StatementOption {
+	opts.inheritedGenerated = generated
+	return opts
+}
+
+// WithGeneratedDecimalReconcile requests a repair-only COPY of a catalog table.
+// A consistent table is left in place.
+func (opts StatementOption) WithGeneratedDecimalReconcile(cols []string) StatementOption {
+	opts.generatedDecimalReconcile = cols
+	return opts
+}
+
+func (opts StatementOption) GeneratedDecimalReconcile() []string {
+	return opts.generatedDecimalReconcile
+}
+
+// WithGeneratedDecimalRepairGuard validates operation-wide constraints after a
+// locked reconciliation scan detects drift and before COPY starts writing.
+func (opts StatementOption) WithGeneratedDecimalRepairGuard(guard func(*plan.AlterTable, map[string]bool) error) StatementOption {
+	opts.generatedDecimalRepairGuard = guard
+	return opts
+}
+
+func (opts StatementOption) GeneratedDecimalRepairGuard() func(*plan.AlterTable, map[string]bool) error {
+	return opts.generatedDecimalRepairGuard
+}
+
+func (opts StatementOption) WithGeneratedDecimalCheck(check *GeneratedDecimalCheck) StatementOption {
+	opts.generatedDecimalCheck = check
+	return opts
+}
+
+func (opts StatementOption) GeneratedDecimalCheck() *GeneratedDecimalCheck {
+	return opts.generatedDecimalCheck
+}
+
+// WithLowerCaseTableNames overrides parsing for physical catalog identifiers.
+func (opts StatementOption) WithLowerCaseTableNames(lower *int64) StatementOption {
+	opts.lowerCaseTableNames = lower
+	return opts
+}
+
+func (opts StatementOption) LowerCaseTableNames() *int64 {
+	return opts.lowerCaseTableNames
 }

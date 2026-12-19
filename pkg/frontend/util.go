@@ -52,6 +52,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -284,6 +285,7 @@ func evalScalarExpression(
 		output = batchFetcher
 	}
 
+	_, isDo := execCtx.stmt.(*tree.Do)
 	tempExecCtx := ExecCtx{
 		reqCtx:  execCtx.reqCtx,
 		ses:     ses,
@@ -307,7 +309,7 @@ func evalScalarExpression(
 		ses.GetTxnCompileCtx().SetExecCtx(execCtx)
 	}()
 	err = executeStmtInSameSession(
-		tempExecCtx.reqCtx, ses, &tempExecCtx, compositedSelect, preparedExpression, output)
+		tempExecCtx.reqCtx, ses, &tempExecCtx, compositedSelect, preparedExpression, isDo, output)
 	if err != nil || discard {
 		return nil, err
 	}
@@ -419,6 +421,9 @@ func getSimpleExprValue(ctx context.Context, e tree.Expr, feSes FeSession, targe
 		}
 	}
 
+	if compile.ExprHasFunction(planExpr, sequenceMutator) && readOnlyTxn(feSes) {
+		return nil, moerr.NewCantExecuteInReadOnlyTransaction(ctx)
+	}
 	txnCompileCtx := feSes.GetTxnCompileCtx()
 	// set @a = 'on', type of a is bool. And mo cast rule does not fit set variable rule so delay to convert type.
 	// Here the evalExpr may execute some function that needs engine.Engine.
@@ -1089,16 +1094,16 @@ func RewriteError(err error, username string) (uint16, string, string) {
 		sqlState = failed.SqlStates[0]
 	} else {
 		//Reference To : https://github.com/matrixorigin/matrixone/pull/12396/files#r1374443578
-		switch errImpl := err.(type) {
-		case *moerr.Error:
-			if errImpl.MySQLCode() != moerr.ER_UNKNOWN_ERROR {
-				errorCode = errImpl.MySQLCode()
+		var moErr *moerr.Error
+		if errors.As(err, &moErr) {
+			if moErr.MySQLCode() != moerr.ER_UNKNOWN_ERROR {
+				errorCode = moErr.MySQLCode()
 			} else {
-				errorCode = errImpl.ErrorCode()
+				errorCode = moErr.ErrorCode()
 			}
 			msg = err.Error()
-			sqlState = errImpl.SqlState()
-		default:
+			sqlState = moErr.SqlState()
+		} else {
 			failed := moerr.MysqlErrorMsgRefer[moerr.ER_INTERNAL_ERROR]
 			msg = err.Error()
 			errorCode = failed.ErrorCode
@@ -1865,6 +1870,7 @@ type UserInput struct {
 	stmt             tree.Statement
 	parserSQLMode    string
 	useParserSQLMode bool
+	restoreView      *restoreViewCreationSettings
 	rewritePolicy    *rewritePolicySnapshot
 	// rewritePolicyMaterialized means sql already carries the frozen policy as
 	// a leading hint. Nested ANALYZE queries use it to enable hint decoding
@@ -1877,6 +1883,7 @@ type UserInput struct {
 	// isSetExpression marks an AST-only SELECT synthesized to evaluate a SET
 	// assignment. Such statements have no stable SQL cache key.
 	isSetExpression bool
+	isDoExpression  bool
 	// isPreparedExpression marks a nested SET-derived expression that is being
 	// evaluated as part of prepared-statement execution.
 	isPreparedExpression bool
@@ -2326,7 +2333,7 @@ func resultMysqlColumn(ctx context.Context, col *plan.ColDef, query *plan.Query,
 		return nil, err
 	}
 	origins := query.GetResultOrigins()
-	if pos < 0 || pos >= len(origins) || origins[pos].Column == "" {
+	if col.QueryPublicationMetadata != nil || pos < 0 || pos >= len(origins) || origins[pos].Column == "" {
 		return c, nil
 	}
 	origin := &origins[pos]
@@ -2369,6 +2376,11 @@ func colDef2MysqlColumn(ctx context.Context, col *plan.ColDef) (*MysqlColumn, er
 	typ := types.New(types.T(col.Typ.Id), col.Typ.Width, col.Typ.Scale)
 	if err = setMysqlColumnTypeInfo(ctx, typ, c); err != nil {
 		return nil, err
+	}
+	if col.QueryPublicationMetadata != nil {
+		if err := setQueryPublicationResultMetadata(ctx, col, c); err != nil {
+			return nil, err
+		}
 	}
 	setColFlag(c, col)
 

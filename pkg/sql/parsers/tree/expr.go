@@ -21,6 +21,8 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
+	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
 // AST for the expression
@@ -36,6 +38,23 @@ type exprImpl struct {
 
 func (node *exprImpl) String() string {
 	return ""
+}
+
+// CatalogBoundExpr is constructed by the internal executor for a table scan.
+type CatalogBoundExpr struct {
+	exprImpl
+	Bound   *planpb.Expr
+	Columns []*planpb.ColDef
+	Label   string
+}
+
+func (node *CatalogBoundExpr) Format(ctx *FmtCtx) {
+	ctx.WriteString(node.Label)
+}
+
+func (node *CatalogBoundExpr) Accept(v Visitor) (Expr, bool) {
+	newNode, _ := v.Enter(node)
+	return v.Exit(newNode)
 }
 
 // Binary Operator
@@ -311,7 +330,16 @@ func (node *ComparisonExpr) Format(ctx *FmtCtx) {
 		ctx.PrintExpr(node, node.Left, true)
 		ctx.WriteByte(' ')
 	}
-	ctx.WriteString(node.Op.ToString())
+	op := node.Op.ToString()
+	if ctx.replayableComparisonOps {
+		switch node.Op {
+		case REG_MATCH:
+			op = "regexp"
+		case NOT_REG_MATCH:
+			op = "not regexp"
+		}
+	}
+	ctx.WriteString(op)
 	ctx.WriteByte(' ')
 
 	if node.SubOp != ComparisonOp(0) {
@@ -930,7 +958,12 @@ type ResolvableFunctionReference struct {
 }
 
 func (node *ResolvableFunctionReference) Format(ctx *FmtCtx) {
+	// Special-identifier quoting is for column references. Built-in function
+	// names may need their bare keyword token to match the parser's grammar.
+	needsQuotes := ctx.identifierNeedsQuotes
+	ctx.identifierNeedsQuotes = nil
 	node.FunctionReference.(*UnresolvedName).Format(ctx)
+	ctx.identifierNeedsQuotes = needsQuotes
 }
 
 func FuncName2ResolvableFunctionReference(funcName *UnresolvedName) ResolvableFunctionReference {
@@ -972,6 +1005,9 @@ func (node *FuncExpr) Format(ctx *FmtCtx) {
 	funcName := ""
 	if node.FuncName != nil {
 		funcName = node.FuncName.Origin()
+		if ctx.normalizeExprNames {
+			funcName = sqlcompat.ToLower(funcName)
+		}
 	}
 
 	if strings.ToLower(funcName) == "interval" && len(node.Exprs) == 2 {
@@ -1832,8 +1868,8 @@ type SampleExpr struct {
 
 	// sample by '*'
 	isStar bool
-	// sample by columns.
-	columns Exprs
+	// Columns is the list of expressions to sample.
+	Columns Exprs
 }
 
 func (s SampleExpr) String() string {
@@ -1871,7 +1907,7 @@ func (s SampleExpr) Valid() error {
 }
 
 func (s SampleExpr) GetColumns() (columns Exprs, isStar bool) {
-	return s.columns, s.isStar
+	return s.Columns, s.isStar
 }
 
 func (s SampleExpr) GetSampleDetail() (isSampleRows bool, usingRow bool, n int32, k float64) {
@@ -1895,7 +1931,7 @@ func NewSampleRowsFuncExpression(number int, isStar bool, columns Exprs, sampleU
 		n:       number,
 		k:       0,
 		isStar:  isStar,
-		columns: columns,
+		Columns: columns,
 	}
 	if len(sampleUnit) == 5 && strings.ToLower(sampleUnit) == "block" {
 		e.level = SampleUsingBlock
@@ -1914,7 +1950,7 @@ func NewSamplePercentFuncExpression1(percent int64, isStar bool, columns Exprs) 
 		n:       0,
 		k:       float64(percent),
 		isStar:  isStar,
-		columns: columns,
+		Columns: columns,
 	}, nil
 }
 
@@ -1929,7 +1965,7 @@ func NewSamplePercentFuncExpression2(percent float64, isStar bool, columns Exprs
 		n:       0,
 		k:       k,
 		isStar:  isStar,
-		columns: columns,
+		Columns: columns,
 	}, nil
 }
 

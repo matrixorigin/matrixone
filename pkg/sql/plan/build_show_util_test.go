@@ -174,6 +174,20 @@ func Test_buildTestShowCreateTable(t *testing.T) {
 	}
 }
 
+func TestShowCreateCanonicalUTF8TableDefault(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	const ddl = "CREATE TABLE utf8_default (name VARCHAR(255)) DEFAULT CHARSET=utf8 COLLATE=utf8mb4_general_ci"
+	built, err := runOneStmt(mock, t, ddl)
+	require.NoError(t, err)
+	table := built.GetDdl().GetCreateTable().GetTableDef()
+	table.Createsql = ddl
+
+	rendered, parsed, err := constructShowCreateTableSQL(&mock.ctxt, table, nil)
+	require.NoError(t, err)
+	defer parsed.Free()
+	require.Equal(t, "CREATE TABLE `utf8_default` (\n  `name` varchar(255) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci", rendered)
+}
+
 func Test_buildShowCreateTableSpatialIndex(t *testing.T) {
 	mock := NewMockOptimizer(false)
 	tableDef, err := buildTestCreateTableStmt(mock, `CREATE TABLE spatial_src (
@@ -190,7 +204,7 @@ func Test_buildShowCreateTableSpatialIndex(t *testing.T) {
 	})
 
 	var snapshot *plan.Snapshot
-	got, _, err := ConstructCreateTableSQL(&mock.ctxt, tableDef, snapshot, false, nil)
+	got, _, err := constructShowCreateTableSQL(&mock.ctxt, tableDef, snapshot)
 	require.NoError(t, err)
 	require.Equal(t, "CREATE TABLE `spatial_src` (\n  `id` int NOT NULL,\n  `g` point NOT NULL,\n  PRIMARY KEY (`id`),\n  SPATIAL KEY `idx_g` (`g`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin", got)
 }
@@ -625,7 +639,7 @@ func buildTestShowCreateTable(sql string) (string, error) {
 	}
 
 	var snapshot *plan.Snapshot
-	showSQL, _, err := ConstructCreateTableSQL(&mock.ctxt, tableDef, snapshot, false, nil)
+	showSQL, _, err := constructShowCreateTableSQL(&mock.ctxt, tableDef, snapshot)
 	if err != nil {
 		return "", err
 	}

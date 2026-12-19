@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,6 +56,7 @@ import (
 	sqlmongodb "github.com/matrixorigin/matrixone/pkg/sql/mongodb"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	hnswruntime "github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw/plugin/runtime"
@@ -2463,6 +2465,63 @@ func TestMissingTablePredicates(t *testing.T) {
 	require.False(t, isMissingTableByIdForFkCleanup(otherErr))
 }
 
+func TestDropTableSingleChecksQueryPublicationRestoreGeneration(t *testing.T) {
+	const (
+		account       = uint32(4)
+		oldID         = uint64(101)
+		replacementID = uint64(102)
+	)
+	for _, test := range []struct {
+		name          string
+		plannedID     uint64
+		resolvedID    uint64
+		schemaChanged bool
+	}{
+		{name: "missing relation is not a successful IF EXISTS", resolvedID: 0},
+		{name: "replacement visible to planner", plannedID: replacementID, resolvedID: replacementID},
+		{name: "replacement visible only at execution", plannedID: oldID, resolvedID: replacementID},
+		{name: "schema changed without replacing the table", plannedID: oldID, resolvedID: oldID, schemaChanged: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const database, table = "published", "orders"
+			eng := newStubEngine()
+			db := newStubDatabase(database)
+			eng.dbs[database] = db
+			if test.resolvedID != 0 {
+				db.rels[table] = &stubRelation{name: table, tableID: test.resolvedID}
+			}
+			var expectedVersion *uint32
+			if test.schemaChanged {
+				currentVersion := uint32(4)
+				expectedVersion = &currentVersion
+				db.rels[table].tableDef = &plan2.TableDef{TblId: oldID, Version: currentVersion + 1}
+			}
+			proc := testutil.NewProcess(t)
+			proc.Base.SessionInfo.Buf = buffer.New()
+			ctx := defines.WithQueryPublicationRestoreDrop(defines.AttachAccountId(t.Context(), account), account, database, table, oldID, expectedVersion)
+			proc.Ctx = ctx
+			proc.ReplaceTopCtx(ctx)
+			c := NewCompile(database, "test", "drop table if exists orders", "", "", eng, proc, nil, false, nil, time.Now())
+			// Drive the production DDL checks independently of the other
+			// CN's lock protocol. A substituted table must never be deleted.
+			c.disableLock = true
+			s := &Scope{}
+			qry := &plan2.DropTable{Database: database, Table: table, TableId: test.plannedID, IfExists: true}
+			if test.plannedID != 0 {
+				qry.TableDef = &plan2.TableDef{Name: table, TblId: test.plannedID}
+			}
+			err := s.dropTableSingle(c, qry)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "got %v", err)
+			require.ErrorContains(t, err, "Retry the entire restore")
+			require.False(t, c.canRetry(err))
+			require.False(t, defines.QueryPublicationRestoreDropState(ctx).Deleted.Load())
+			if test.resolvedID != 0 {
+				require.Equal(t, test.resolvedID, db.rels[table].GetTableID(ctx))
+			}
+		})
+	}
+}
+
 func TestDropTableSingleSkipsMissingFkTables(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -2662,4 +2721,50 @@ func TestDropIndexParentAdmission(t *testing.T) {
 			require.Equal(t, want, calls)
 		})
 	}
+}
+
+func TestSequenceTypeChange(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	// The full signed domain intersects SMALLINT UNSIGNED at [0, 65535].
+	// The stored value must fit exactly even when the bounds can be clipped.
+	prev := &function.SequenceMetadata{
+		ValueType: types.T_int64.ToType(),
+		Last:      int64(65534), Min: int64(math.MinInt64), Max: int64(math.MaxInt64),
+		Increment: 1, Called: true,
+	}
+	typ := types.T_uint16.ToType()
+	bat, err := makeSequenceBatch(proc, typ, sequenceOptions{}, prev)
+	require.NoError(t, err)
+	defer bat.Clean(proc.Mp())
+	for i, want := range []any{uint16(65535), uint16(0), uint16(65535), uint16(65534), int64(1), false, false} {
+		require.Equal(t, want, vector.GetAny(bat.Vecs[i], 0, false), "column %d", i)
+	}
+	for _, last := range []int64{-1, 65536} {
+		prev.Last = last
+		_, err := makeSequenceBatch(proc, typ, sequenceOptions{}, prev)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
+	}
+}
+
+func TestSequenceLiteralLimits(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	// The parser stores the sign separately. Both of these magnitudes exceed MaxInt64.
+	opts := sequenceOptions{
+		increment: &tree.IncrementByOption{Minus: true, Num: uint64(1) << 63},
+		start:     &tree.StartWithOption{Num: uint64(math.MaxUint64)},
+	}
+	typ := types.T_uint64.ToType()
+	bat, err := makeSequenceBatch(proc, typ, opts, nil)
+	require.NoError(t, err)
+	defer bat.Clean(proc.Mp())
+	require.Equal(t, uint64(math.MaxUint64), vector.GetAny(bat.Vecs[0], 0, false))
+	require.Equal(t, int64(math.MinInt64), vector.GetAny(bat.Vecs[4], 0, false))
+
+	opts.increment.Minus = false
+	_, err = makeSequenceBatch(proc, typ, opts, nil)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
+	opts.increment = nil
+	opts.start.Minus = true
+	_, err = makeSequenceBatch(proc, typ, opts, nil)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
 }

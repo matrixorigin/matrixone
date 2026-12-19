@@ -118,6 +118,7 @@ func TestSimpleTokenizerBoundsNormalizedUTF8Token(t *testing.T) {
 		{"long-source", strings.Repeat("\u023a", 12), strings.Repeat("\u2c65", 7)},
 		{"exact-mixed-limit", "AB" + strings.Repeat("\u023a", 7), "ab" + strings.Repeat("\u2c65", 7)},
 		{"mixed-overflow", "AB" + strings.Repeat("\u023a", 8), "ab" + strings.Repeat("\u2c65", 7)},
+		{"multibyte-at-folded-limit", strings.Repeat("\u023a", 7) + "яя", strings.Repeat("\u2c65", 7) + "я"},
 		{"lowercase-shrinks", strings.Repeat("\u0130", 11), strings.Repeat("i", 11)},
 		{"ascii-prefix", "ABCDefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvw"},
 	} {

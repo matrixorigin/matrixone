@@ -46,8 +46,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	icebergio "github.com/matrixorigin/matrixone/pkg/iceberg/io"
+	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
@@ -379,6 +381,10 @@ func (c *Compile) clear() {
 	c.ignorePublish = false
 	c.alterCopyLineageReplacement = false
 	c.adjustTableExtraFunc = nil
+	c.lowerCaseTableNames = nil
+	c.generatedDecimalReconcile = nil
+	c.generatedDecimalRepairGuard = nil
+	c.alterCopyReplanner = nil
 	c.disableDropAutoIncrement = false
 	c.keepAutoIncrement = 0
 	c.replacementTable = defines.TableIdentity{}
@@ -3975,6 +3981,9 @@ func (c *Compile) compileTableFunction(node *plan.Node, ss []*Scope) ([]*Scope, 
 			return c.compileSingleTableFunction(node)
 		}
 	}
+	if planplugin.TableFuncRequiresCoordinator(node.TableDef.TblFunc.Name) {
+		ss = []*Scope{c.newMergeScope(ss)}
+	}
 	for i := range ss {
 		op := constructTableFunction(node, c.pn.GetQuery())
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
@@ -4135,7 +4144,14 @@ func (c *Compile) compileTableScanDataSource(s *Scope) error {
 		if err != nil {
 			panic(err)
 		}
-		rel, err = db.Relation(ctx, node.TableDef.Name, c.proc)
+		if node.QueryPublicationRef != 0 {
+			rel, err = db.Relation(ctx, node.TableDef.Name, nil)
+			if err != nil || rel == nil || rel.GetTableID(ctx) != uint64(node.ObjRef.Obj) {
+				return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+			}
+		} else {
+			rel, err = db.Relation(ctx, node.TableDef.Name, c.proc)
+		}
 		if err != nil {
 			return err
 		}
@@ -4316,7 +4332,7 @@ func (c *Compile) scopesRunOnCoordinator(ss []*Scope) bool {
 }
 
 func nodeHasCoordinatorOnlyFunction(node *plan.Node) bool {
-	return nodeHasFunction(node, func(id int32) bool {
+	return NodeHasFunction(node, func(id int32) bool {
 		// Sequence writes need the frontend SQL helper for privilege checks.
 		// Readers must observe the same session's allocations.
 		switch id {
@@ -4383,10 +4399,11 @@ func isReadOnlySelectNode(query *plan.Query, nodeID int32, seen []bool) bool {
 
 func selectNodeHasEffects(node *plan.Node) bool {
 	matches := function.HasExecutionSideEffects
-	return nodeHasFunction(node, matches)
+	return NodeHasFunction(node, matches)
 }
 
-func nodeHasFunction(node *plan.Node, matches func(int32) bool) bool {
+// NodeHasFunction checks the expressions evaluated by a bound plan node.
+func NodeHasFunction(node *plan.Node, matches func(int32) bool) bool {
 	if node == nil {
 		return false
 	}
@@ -4397,31 +4414,38 @@ func nodeHasFunction(node *plan.Node, matches func(int32) bool) bool {
 		exprsHaveFunction(node.AggList, matches) ||
 		exprsHaveFunction(node.WinSpecList, matches) ||
 		orderBySpecsHaveFunction(node.OrderBy, matches) ||
-		exprHasFunction(node.Limit, matches) ||
-		exprHasFunction(node.Offset, matches) ||
+		ExprHasFunction(node.Limit, matches) ||
+		ExprHasFunction(node.Offset, matches) ||
 		exprsHaveFunction(node.TblFuncExprList, matches) ||
 		exprsHaveFunction(node.BlockFilterList, matches) ||
 		runtimeFilterSpecsHaveFunction(node.RuntimeFilterProbeList, matches) ||
 		runtimeFilterSpecsHaveFunction(node.RuntimeFilterBuildList, matches) ||
-		exprHasFunction(node.Interval, matches) ||
-		exprHasFunction(node.Sliding, matches) ||
-		exprHasFunction(node.Timestamp, matches) ||
-		exprHasFunction(node.WEnd, matches) ||
+		ExprHasFunction(node.Interval, matches) ||
+		ExprHasFunction(node.Sliding, matches) ||
+		ExprHasFunction(node.Timestamp, matches) ||
+		ExprHasFunction(node.WEnd, matches) ||
 		exprsHaveFunction(node.TimeWindowPartitionBy, matches) ||
 		exprsHaveFunction(node.FillVal, matches) ||
-		exprHasFunction(node.SingleJoinDistinctKey, matches) {
+		ExprHasFunction(node.SingleJoinDistinctKey, matches) {
 		return true
 	}
 	if param := node.IndexReaderParam; param != nil {
-		if orderBySpecsHaveFunction(param.OrderBy, matches) || exprHasFunction(param.Limit, matches) ||
-			exprHasFunction(param.GetDistRange().GetLowerBound(), matches) ||
-			exprHasFunction(param.GetDistRange().GetUpperBound(), matches) {
+		if orderBySpecsHaveFunction(param.OrderBy, matches) || ExprHasFunction(param.Limit, matches) ||
+			ExprHasFunction(param.GetDistRange().GetLowerBound(), matches) ||
+			ExprHasFunction(param.GetDistRange().GetUpperBound(), matches) {
 			return true
 		}
 	}
 	for _, col := range node.GetRowsetData().GetCols() {
 		for _, row := range col.GetData() {
-			if exprHasFunction(row.GetExpr(), matches) {
+			if ExprHasFunction(row.GetExpr(), matches) {
+				return true
+			}
+		}
+	}
+	if actions := node.GetPreInsertUkCtx().GetOdkuActions(); actions != nil {
+		for _, list := range [][]*plan.Expr{actions.SourceColumns, actions.OldColumns, actions.UpdateExprs, actions.InsertChecks, actions.UpdateChecks} {
+			if exprsHaveFunction(list, matches) {
 				return true
 			}
 		}
@@ -4431,14 +4455,15 @@ func nodeHasFunction(node *plan.Node, matches func(int32) bool) bool {
 
 func exprsHaveFunction(exprs []*plan.Expr, matches func(int32) bool) bool {
 	for _, expr := range exprs {
-		if exprHasFunction(expr, matches) {
+		if ExprHasFunction(expr, matches) {
 			return true
 		}
 	}
 	return false
 }
 
-func exprHasFunction(expr *plan.Expr, matches func(int32) bool) bool {
+// ExprHasFunction matches resolved function IDs in a bound expression.
+func ExprHasFunction(expr *plan.Expr, matches func(int32) bool) bool {
 	if expr == nil {
 		return false
 	}
@@ -4462,7 +4487,7 @@ func exprHasFunction(expr *plan.Expr, matches func(int32) bool) bool {
 	case *plan.Expr_W:
 		return windowSpecHasFunction(e.W, matches)
 	case *plan.Expr_Sub:
-		return e.Sub != nil && exprHasFunction(e.Sub.Child, matches)
+		return e.Sub != nil && ExprHasFunction(e.Sub.Child, matches)
 	}
 	return false
 }
@@ -4471,7 +4496,7 @@ func windowSpecHasFunction(spec *plan.WindowSpec, matches func(int32) bool) bool
 	if spec == nil {
 		return false
 	}
-	if exprHasFunction(spec.WindowFunc, matches) ||
+	if ExprHasFunction(spec.WindowFunc, matches) ||
 		exprsHaveFunction(spec.PartitionBy, matches) ||
 		orderBySpecsHaveFunction(spec.OrderBy, matches) {
 		return true
@@ -4483,12 +4508,12 @@ func windowSpecHasFunction(spec *plan.WindowSpec, matches func(int32) bool) bool
 }
 
 func frameBoundHasFunction(bound *plan.FrameBound, matches func(int32) bool) bool {
-	return bound != nil && exprHasFunction(bound.Val, matches)
+	return bound != nil && ExprHasFunction(bound.Val, matches)
 }
 
 func orderBySpecsHaveFunction(specs []*plan.OrderBySpec, matches func(int32) bool) bool {
 	for _, spec := range specs {
-		if spec != nil && exprHasFunction(spec.Expr, matches) {
+		if spec != nil && ExprHasFunction(spec.Expr, matches) {
 			return true
 		}
 	}
@@ -4498,8 +4523,8 @@ func orderBySpecsHaveFunction(specs []*plan.OrderBySpec, matches func(int32) boo
 func runtimeFilterSpecsHaveFunction(specs []*plan.RuntimeFilterSpec, matches func(int32) bool) bool {
 	for _, spec := range specs {
 		if spec != nil &&
-			(exprHasFunction(spec.Expr, matches) ||
-				exprHasFunction(spec.BuildExpr, matches)) {
+			(ExprHasFunction(spec.Expr, matches) ||
+				ExprHasFunction(spec.BuildExpr, matches)) {
 			return true
 		}
 	}
@@ -5230,7 +5255,11 @@ func hasMultiScopeGroup(groups [][]*Scope) bool {
 }
 
 func (c *Compile) compileApply(node, right *plan.Node, rs []*Scope) []*Scope {
-
+	if planplugin.TableFuncRequiresCoordinator(right.GetTableDef().GetTblFunc().GetName()) {
+		// A remote mirror workspace cannot publish the index writer's changes
+		// in the coordinator transaction. Gather inputs on the coordinator.
+		rs = []*Scope{c.newMergeScope(rs)}
+	}
 	switch node.ApplyType {
 	case plan.Node_CROSSAPPLY:
 		for i := range rs {
@@ -6274,6 +6303,16 @@ func (c *Compile) compileDelete(node *plan.Node, ss []*Scope) ([]*Scope, error) 
 }
 
 func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
+	_, publisherSnapshotCheck := defines.QueryPublicationSourcePublisher(c.proc.Ctx)
+	if publisherSnapshotCheck {
+		if len(node.LockTargets) != 1 {
+			return nil, moerr.NewInternalError(c.proc.Ctx, "query publication publisher lock requires one target")
+		}
+		target := node.LockTargets[0]
+		if !target.RequireExactRows || target.Mode != lock.LockMode_Shared || target.PrimaryColTyp.GetId() != int32(types.T_int32) {
+			return nil, moerr.NewInternalError(c.proc.Ctx, "query publication publisher lock requires an exact shared account key")
+		}
+	}
 	lockRows := make([]*plan.LockTarget, 0, len(node.LockTargets))
 	for _, tbl := range node.LockTargets {
 		if tbl.RequireExactRows && tbl.LockTable {
@@ -6306,7 +6345,10 @@ func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 	// pipeline must be merged into it first or the others' rows reach the
 	// writer unlocked -- a multi-file LOAD fanout hands a TP-classified plan one
 	// scope per file shard, the same case compileMultiUpdate merges on.
-	if !c.IsTpQuery() || len(ss) > 1 || len(c.pn.GetQuery().Steps) > 1 { // todo: don't support dml with multi steps for now
+	// The publisher snapshot check uses a statement-context marker. Keep
+	// the lock operator on the coordinator where that context is available.
+	if !c.IsTpQuery() || len(ss) > 1 || len(c.pn.GetQuery().Steps) > 1 ||
+		(publisherSnapshotCheck && !sameExecutionAddr(ss[0].NodeInfo.Addr, c.addr)) {
 		rs := c.newMergeScope(ss)
 		ss = []*Scope{rs}
 	}
@@ -7755,6 +7797,16 @@ func (c *Compile) runSqlWithResultAndOptionsInDatabase(
 	options executor.StatementOption,
 	database string,
 ) (executor.Result, error) {
+	return c.runInternalSQL(sql, accountId, options, database, executor.Options{})
+}
+
+func (c *Compile) runInternalSQL(
+	sql string,
+	accountId int32,
+	options executor.StatementOption,
+	database string,
+	opts executor.Options,
+) (executor.Result, error) {
 	v, ok := moruntime.ServiceRuntime(c.proc.GetService()).GetGlobalVariables(moruntime.InternalSQLExecutor)
 	if !ok {
 		panic("missing lock service")
@@ -7789,7 +7841,7 @@ func (c *Compile) runSqlWithResultAndOptionsInDatabase(
 	// see metadata=nil from BuildIdxcronMetadata and write '' into
 	// mo_index_update's JSON column. Mirrors the propagation already
 	// in pkg/vectorindex/sqlexec/sqlexec.go.
-	opts := executor.Options{}.
+	opts = opts.
 		// All runSql and runSqlWithResult is a part of input sql, can not incr statement.
 		// All these sub-sql's need to be rolled back and retried en masse when they conflict in pessimistic mode
 		WithDisableIncrStatement().
@@ -7868,6 +7920,10 @@ func (c *Compile) SetOriginSQL(sql string) {
 // resource root enforces that at most one eligible Compile becomes the owner.
 func (c *Compile) SetResourceAttemptOwnerEligible() {
 	c.resourceAttemptOwnerEligible = true
+}
+
+func (c *Compile) SetAlterCopyReplanner(replan func(*Compile, map[string]bool) (*plan.Plan, error)) {
+	c.alterCopyReplanner = replan
 }
 
 func (c *Compile) SetBuildPlanFunc(buildPlanFunc func(ctx context.Context) (*plan2.Plan, error)) {
@@ -7960,6 +8016,9 @@ func (c *Compile) getHaveDDL() bool {
 }
 
 func (c *Compile) getLower() int64 {
+	if c.lowerCaseTableNames != nil {
+		return *c.lowerCaseTableNames
+	}
 	// default 1
 	var lower int64 = 1
 	if resolveVariableFunc := c.proc.GetResolveVariableFunc(); resolveVariableFunc != nil {

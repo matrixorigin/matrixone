@@ -15,6 +15,7 @@
 package disttae
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"testing"
@@ -23,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -1006,4 +1008,152 @@ func createZoneMap(oid types.T, minVal, maxVal int64) objectio.ZoneMap {
 // Helper function
 func intPtr(i int64) *int64 {
 	return &i
+}
+
+// Run a pair of collector callbacks in reverse order without relying on worker timing.
+type reverseStatsPair struct {
+	ConcurrentExecutor
+	first concurrentTask
+}
+
+func (e *reverseStatsPair) AppendTask(task concurrentTask) {
+	if e.first == nil {
+		e.first = task
+		return
+	}
+	_ = task()
+	_ = e.first()
+	e.first = nil
+}
+
+func TestSamplingForceAtLeastOneObject(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewLocalFS2(ctx, defines.SharedFileServiceName, t.TempDir(), fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	// At 10% only ordinal 1 passes the hash threshold.
+	segment := objectio.NewSegmentid()
+	segment[15] = 0x9e
+	var objects [3]objectio.ObjectStats
+	for n := range objects {
+		w := ioutil.ConstructWriterWithSegmentID(segment, uint16(n), 0, []uint16{0}, 0, false, false, fs, nil)
+		b := batch.NewWithSize(1)
+		b.Vecs[0] = vector.NewVec(types.T_int32.ToType())
+		for k := range n + 1 {
+			require.NoError(t, vector.AppendFixed(b.Vecs[0], int32(k), false, mp))
+		}
+		b.SetRowCount(n + 1)
+		_, err := w.WriteBatch(b)
+		b.Clean(mp)
+		require.NoError(t, err)
+		_, _, err = w.Sync(ctx)
+		require.NoError(t, err)
+		objects[n] = w.GetObjectStats()
+		require.Equal(t, n == 1, shouldSampleObject(objects[n].ObjectShortName(), calcSamplingThreshold(calcSamplingRatio(1000))))
+	}
+	workers, cancel := context.WithCancel(ctx)
+	exec := newConcurrentExecutor(2)
+	exec.Run(workers)
+	defer func() {
+		cancel()
+		exec.workers.Wait()
+	}()
+
+	ts := types.BuildTS(1, 0)
+	req := &updateStatsRequest{
+		tableDef: &plan.TableDef{Cols: []*plan.ColDef{
+			{Name: "k", Typ: plan.Type{Id: int32(types.T_int32)}},
+			{Name: "rowid", Typ: plan.Type{Id: int32(types.T_Rowid)}},
+		}},
+		fs:              fs,
+		ts:              ts,
+		approxObjectNum: 1000,
+	}
+
+	for _, tc := range []struct {
+		name     string
+		second   int
+		mode     string
+		wantRows int64
+		ratio    float64
+	}{
+		{"hash hit", 1, "auto", 2, 0.5},
+		{"all miss", 2, "auto", 1, 0.5},
+		{"full", 2, "full", 4, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := logtailreplay.NewPartitionState("", true, 1, false)
+			for _, n := range []int{0, tc.second} {
+				require.NoError(t, state.HandleObjectEntry(ctx, fs, objectio.ObjectEntry{ObjectStats: objects[n], CreateTime: ts}, false))
+			}
+			req.partitionState = state
+			req.samplingMode = tc.mode
+			for _, executor := range []ConcurrentExecutor{nil, &reverseStatsPair{}, exec} {
+				info := plan2.NewTableStatsInfo(1)
+				ratio, err := collectTableStats(ctx, req, info, executor)
+				require.NoError(t, err)
+				require.Equal(t, tc.ratio, ratio)
+				require.Equal(t, tc.wantRows, info.SampledRowCount)
+				require.EqualValues(t, 2, info.AccurateObjectNumber)
+				require.EqualValues(t, 2, info.BlockNumber)
+				require.EqualValues(t, tc.second+2, info.TableRowCount)
+			}
+		})
+	}
+
+	t.Run("selected read errors invalidate the collection", func(t *testing.T) {
+		// Change only the name prefix so the missing object still passes the hash.
+		missing := *segment
+		missing[0] ^= 1
+		bad := objects[1]
+		require.NoError(t, objectio.SetObjectStatsObjectName(&bad, objectio.BuildObjectName(&missing, 1)))
+		for _, tc := range []struct {
+			name    string
+			mode    string
+			objects []objectio.ObjectStats
+		}{
+			{"auto partial", "auto", []objectio.ObjectStats{objects[1], bad}},
+			{"full partial", "full", []objectio.ObjectStats{objects[0], bad}},
+			{"full all failed", "full", []objectio.ObjectStats{bad}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				state := logtailreplay.NewPartitionState("", true, 1, false)
+				for _, obj := range tc.objects {
+					require.NoError(t, state.HandleObjectEntry(ctx, fs, objectio.ObjectEntry{ObjectStats: obj, CreateTime: ts}, false))
+				}
+				req.partitionState = state
+				req.samplingMode = tc.mode
+				for _, executor := range []ConcurrentExecutor{nil, exec} {
+					req.statsInfo = plan2.NewStatsInfo()
+					_, err := CollectAndCalculateStats(ctx, req, executor)
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+					require.Empty(t, req.statsInfo.NdvMap)
+					require.Zero(t, req.statsInfo.TableCnt)
+				}
+			})
+		}
+	})
+
+	t.Run("empty snapshot and missing metadata", func(t *testing.T) {
+		req.samplingMode = "auto"
+		req.partitionState = logtailreplay.NewPartitionState("", true, 1, false)
+		info := plan2.NewTableStatsInfo(1)
+		_, err := collectTableStats(ctx, req, info, exec)
+		require.NoError(t, err)
+		require.Zero(t, info.SampledRowCount)
+
+		// Preserve the hash outcome but point to objects absent from the file service.
+		missing := *segment
+		missing[0] ^= 1
+		for n := range 2 {
+			obj := objects[n]
+			require.NoError(t, objectio.SetObjectStatsObjectName(&obj, objectio.BuildObjectName(&missing, uint16(n))))
+			require.NoError(t, req.partitionState.HandleObjectEntry(ctx, fs, objectio.ObjectEntry{ObjectStats: obj, CreateTime: ts}, false))
+			_, err = collectTableStats(ctx, req, plan2.NewTableStatsInfo(1), exec)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+		}
+	})
 }

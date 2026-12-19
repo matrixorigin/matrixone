@@ -154,6 +154,21 @@ func TestFetchWhoWaitingMeUsesActiveRemoteWaiterSnapshots(t *testing.T) {
 			lt, err := owner.getLockTable(context.Background(), 0, tableID)
 			require.NoError(t, err)
 			local := lt.(*localLockTable)
+			local.mu.RLock()
+			ownerLock, ownerLockFound := local.mu.store.Get(row)
+			var ownerGeneration uint64
+			if ownerLockFound {
+				ownerLock.waiters.iter(func(w *waiter) bool {
+					if bytes.Equal(w.txn.TxnID, activeWaiterTxn) {
+						ownerGeneration = w.waitTxn().WaitGeneration
+						return false
+					}
+					return true
+				})
+			}
+			local.mu.RUnlock()
+			require.True(t, ownerLockFound)
+			require.NotZero(t, ownerGeneration, "the owning CN assigns a wait generation")
 			logger := getLogger("")
 
 			completedWaiter := acquireWaiter(pb.WaitTxn{TxnID: []byte("completed")}, "test", logger)
@@ -186,12 +201,14 @@ func TestFetchWhoWaitingMeUsesActiveRemoteWaiterSnapshots(t *testing.T) {
 			txn := holderService.activeTxnHolder.getActiveTxn(holderTxn, false, "")
 			require.NotNil(t, txn)
 			var waitingTxnIDs [][]byte
+			var waitingTxnGenerations []uint64
 			ok, err = txn.fetchWhoWaitingMe(
 				context.Background(),
 				holderService.serviceID,
 				holderTxn,
 				func(waitTxn pb.WaitTxn, waiterAddress string) bool {
 					waitingTxnIDs = append(waitingTxnIDs, waitTxn.TxnID)
+					waitingTxnGenerations = append(waitingTxnGenerations, waitTxn.WaitGeneration)
 					require.Equal(t, owner.serviceID, waiterAddress)
 					return true
 				},
@@ -202,6 +219,7 @@ func TestFetchWhoWaitingMeUsesActiveRemoteWaiterSnapshots(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, ok)
 			require.Equal(t, [][]byte{activeWaiterTxn}, waitingTxnIDs)
+			require.NotZero(t, waitingTxnGenerations[0], "remote lock snapshots preserve wait generation")
 
 			releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer releaseCancel()
@@ -1787,6 +1805,28 @@ func TestGetLockWithBindTimeout(t *testing.T) {
 	)
 }
 
+// Capture the deadline at dispatch and the owner reply before generic
+// error handling can turn an unrelated failure into a successful refresh.
+type bindNotFoundObserver struct {
+	Client
+	txnID     []byte
+	serviceID string
+	calls     int
+	deadline  time.Time
+	reply     error
+}
+
+func (c *bindNotFoundObserver) Send(ctx context.Context, req *pb.Request) (*pb.Response, error) {
+	if req.Method != pb.Method_Lock || req.LockTable.ServiceID != c.serviceID || !bytes.Equal(req.Lock.TxnID, c.txnID) {
+		return c.Client.Send(ctx, req)
+	}
+	c.calls++
+	c.deadline, _ = ctx.Deadline()
+	resp, err := c.Client.Send(ctx, req)
+	c.reply = err
+	return resp, err
+}
+
 func TestLockWithBindNotFound(t *testing.T) {
 	runBindChangedTests(
 		t,
@@ -1797,6 +1837,15 @@ func TestLockWithBindNotFound(t *testing.T) {
 			l1, l2, l3 *service,
 			table uint64) {
 
+			// Join the source keeper before installing the stale route. Otherwise
+			// KeepRemoteLock can populate s3's cache before txn3 and turn the
+			// missing-table response into a NewBind reply. s1 still renews its bind.
+			require.NoError(t, l2.remote.keeper.Close())
+
+			txnID3 := []byte("txn3")
+			observer := &bindNotFoundObserver{Client: l2.remote.client, txnID: txnID3, serviceID: l3.serviceID}
+			l2.remote.client = observer
+
 			// change l2's bind to s3, no bind in s3
 			l2.handleBindChanged(pb.LockTable{
 				Table:       table,
@@ -1806,25 +1855,26 @@ func TestLockWithBindNotFound(t *testing.T) {
 				OriginTable: table,
 			})
 
+			// txn2 already holds a lock under s1. Changing the cached bind
+			// fences it locally, without repairing the stale route to s3.
+			rows := newTestRows(3)
+			opts := newTestRowExclusiveOptions()
 			txnID2 := []byte("txn2")
-			_, err := l2.Lock(ctx, table, [][]byte{{3}}, txnID2, pb.LockOptions{
-				Granularity: pb.Granularity_Row,
-				Mode:        pb.LockMode_Exclusive,
-				Policy:      pb.WaitPolicy_Wait,
-			})
-			// After bind changed, handleError updates the bind and returns ErrLockTableBindChanged
-			// to signal that the caller should retry with the new bind
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged))
+			_, err := l2.Lock(ctx, table, rows, txnID2, opts)
+			require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err), "%v", err)
+			require.Equal(t, l3.serviceID, l2.tableGroups.get(0, table).getBind().ServiceID)
 
-			txnID3 := []byte("txn3")
-			lockCtx, cancel := context.WithTimeout(ctx, time.Millisecond*200)
-			defer cancel()
-			_, err = l2.Lock(lockCtx, table, [][]byte{{3}}, txnID3, pb.LockOptions{
-				Granularity: pb.Granularity_Row,
-				Mode:        pb.LockMode_Exclusive,
-				Policy:      pb.WaitPolicy_Wait,
-			})
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged))
+			// Only a fresh transaction reaches s3 and refreshes from the allocator.
+			// Use the fixture deadline for real RPCs. TestRemoteBindNotFoundDeadline
+			// checks the 200ms boundary independently of scheduling and dial time.
+			callerDeadline, ok := ctx.Deadline()
+			require.True(t, ok)
+			_, err = l2.Lock(ctx, table, rows, txnID3, opts)
+			require.Equal(t, 1, observer.calls, "expected one txn3 Lock to s3")
+			require.True(t, observer.deadline.Equal(callerDeadline),
+				"txn3 Lock deadline changed from %v to %v", callerDeadline, observer.deadline)
+			require.True(t, moerr.IsMoErrCode(observer.reply, moerr.ErrLockTableNotFound), "s3 reply: %v", observer.reply)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged), "%v", err)
 
 			checkBind(
 				t,

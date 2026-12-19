@@ -159,12 +159,12 @@ func (s *Scope) DropDatabase(c *Compile) error {
 		return moerr.NewErrDropNonExistsDB(c.proc.Ctx, dbName)
 	}
 
-	// Check if the database is a CCPR shared database
+	var sourceDatabaseID uint64
+	// Check if the database is a CCPR shared database.
 	if !db.IsSubscription(c.proc.Ctx) {
-		dbIDStr := db.GetDatabaseId(c.proc.Ctx)
-		dbID, err := strconv.ParseUint(dbIDStr, 10, 64)
-		if err == nil {
-			canDrop, err := checkCCPRDbBeforeDrop(c, dbID)
+		if id, parseErr := strconv.ParseUint(db.GetDatabaseId(c.proc.Ctx), 10, 64); parseErr == nil {
+			sourceDatabaseID = id
+			canDrop, err := checkCCPRDbBeforeDrop(c, id)
 			if err != nil {
 				return err
 			}
@@ -174,14 +174,19 @@ func (s *Scope) DropDatabase(c *Compile) error {
 		}
 	}
 
+	protectQueryPublication := sourceDatabaseID != 0 && !slices.Contains(sysDatabases, dbName)
+	if protectQueryPublication {
+		if err = c.lockQueryPublicationPublisher(accountId); err != nil {
+			return err
+		}
+	}
 	if err = lockMoDatabase(c, dbName, lock.LockMode_Exclusive); err != nil {
 		return err
 	}
 
-	// After acquiring the exclusive lock on mo_database, advance
-	// the transaction's snapshot so that Relations() can see all tables
-	// committed by other CNs (e.g. concurrent CLONE) before the lock was
-	// granted.
+	// Refresh after acquiring the database lock and publication barrier.
+	// See newly registered publications and tables committed by other CNs
+	// (e.g. concurrent CLONE) before locking completed.
 	//
 	// AdvanceSnapshot also transfers workspace tombstones to objects visible at
 	// the new snapshot. SnapshotTS must remain advanced afterwards because
@@ -190,6 +195,19 @@ func (s *Scope) DropDatabase(c *Compile) error {
 	if txnOp.Txn().IsPessimistic() && txnOp.Txn().IsRCIsolation() {
 		now, _ := moruntime.ServiceRuntime(c.proc.GetService()).Clock().Now()
 		if err = txnOp.GetWorkspace().AdvanceSnapshot(c.proc.Ctx, now); err != nil {
+			return err
+		}
+	}
+
+	if protectQueryPublication {
+		current, err := c.e.Database(c.proc.Ctx, dbName, txnOp)
+		if err != nil {
+			return err
+		}
+		if current.GetDatabaseId(c.proc.Ctx) != strconv.FormatUint(sourceDatabaseID, 10) {
+			return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
+		}
+		if err = c.checkQueryPublicationBeforeDropDatabase(accountId, sourceDatabaseID, dbName); err != nil {
 			return err
 		}
 	}
@@ -620,6 +638,14 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 	}
 	//added fk in this alter table statement
 	newAddedFkNames := make(map[string]bool)
+
+	protectQueryPublication := changesQueryPublicationSourceIdentity(qry.Actions) &&
+		queryPublicationDependencySource(dbName, tblName, qry.TableDef)
+	if protectQueryPublication {
+		if err := c.lockQueryPublicationSource(dbSource, rel.GetTableDef(c.proc.Ctx)); err != nil {
+			return err
+		}
+	}
 
 	if c.proc.GetTxnOperator().Txn().IsPessimistic() {
 		var retryErr error
@@ -1278,6 +1304,25 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 		reqs = append(reqs, api.NewUpdateConstraintReq(did, tid, string(ct)))
 	}
 
+	renamed := false
+	for _, req := range reqs {
+		if req.Kind == api.AlterKind_RenameTable {
+			renamed = true
+			break
+		}
+	}
+	if hasDefReplace || renamed {
+		oldDefinition := rel.GetTableDef(c.proc.Ctx)
+		if protectQueryPublication {
+			if err := c.refreshQueryPublicationDependencySnapshot(); err != nil {
+				return err
+			}
+		}
+		if err := c.updateQueryPublicationDependencies(dbName, tblName, oldDefinition, qry.GetCopyTableDef(), nil, renamed); err != nil {
+			return err
+		}
+	}
+
 	err = rel.AlterTable(c.proc.Ctx, newCt, reqs)
 	if err != nil {
 		return err
@@ -1368,10 +1413,10 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 }
 
 func (s *Scope) CreateTable(c *Compile) error {
-	return s.createTable(c, nil)
+	return s.createTable(c, nil, nil)
 }
 
-func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx) error {
+func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx, restored *defines.QueryPublicationRestoreClone) error {
 	if s.ScopeAnalyzer == nil {
 		s.ScopeAnalyzer = NewScopeAnalyzer()
 	}
@@ -1562,9 +1607,38 @@ func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx) error 
 	}
 
 	createCtx := context.WithValue(c.proc.Ctx, defines.SqlKey{}, c.sql)
-	// Only the table being replaced inherits its identity. Its new partition
-	// and index tables are created independently below.
-	if id := c.replacementTable; id.LogicalID != 0 {
+	var restoreSource tableRestoreSourceInfo
+	if clone != nil {
+		restoreSource, err = c.queryPublicationTableRestoreSource(clone, dbSource, qry.TableDef)
+		if err != nil {
+			return err
+		}
+	}
+	if restored != nil && (restoreSource.originTableID != restored.OriginTableID || restoreSource.originVersion != restored.OriginVersion) {
+		return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
+	}
+	if restored != nil || restoreSource.logicalID != 0 {
+		dstID, err := c.e.AllocateIDByKey(c.proc.Ctx, "")
+		if err != nil {
+			return err
+		}
+		if restoreSource.originTableID != 0 {
+			extra.TruncateOriginTableId = restoreSource.originTableID
+			extra.TruncateOriginSchemaVersion = restoreSource.originVersion
+			extra.TruncateOriginLogicalId = dstID
+		}
+		extra.RestoreSourceLogicalId = restoreSource.logicalID
+		if restored != nil {
+			extra.RestoreSourceLogicalId = restored.RestoreSourceLogicalID
+		}
+		createCtx = context.WithValue(createCtx, defines.TableIDKey{}, dstID)
+		if restoreSource.columnOrigins != nil {
+			createCtx = api.WithCopyColumnOrigins(createCtx, dbName, tblName, dstID, 0, restoreSource.columnOrigins)
+		}
+	} else if id := c.replacementTable; id.LogicalID != 0 {
+		// Only the table being replaced inherits its identity. Its new partition
+		// and index tables are created independently below.
+		extra.RestoreSourceLogicalId = id.RestoreSourceLogicalID
 		createCtx = context.WithValue(createCtx, defines.LogicalIdKey{}, id.LogicalID)
 		createCtx = defines.AttachDDLOwnerRoleId(createCtx, id.OwnerRoleID)
 	}
@@ -2481,6 +2555,28 @@ func (c *Compile) reclaimBranchProtectSnapshots(deadTIDs []uint64) (bool, error)
 	return true, databranchutils.MarkAndReclaimBranchSnapshotsCore(
 		deadTIDs, loadDAG, markDeleted, execDelete,
 	)
+}
+
+// Probe before mutating so ordinary DROP does not write to the origins table.
+func (c *Compile) reclaimDroppedBranchOrigin(logicalID uint64) error {
+	predicate := fmt.Sprintf(" from mo_catalog.%s where logical_id=%d", catalog.MO_BRANCH_ORIGIN, logicalID)
+	result, err := c.runSqlWithResult("select logical_id"+predicate, int32(catalog.System_Account))
+	if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
+		return nil // A rolling upgrade may still be creating this catalog.
+	}
+	if err != nil {
+		return err
+	}
+	present := false
+	result.ReadRows(func(n int, _ []*vector.Vector) bool {
+		present = present || n > 0
+		return !present
+	})
+	result.Close()
+	if !present {
+		return nil
+	}
+	return c.runSqlWithSystemTenant("delete" + predicate)
 }
 
 func (c *Compile) markBranchTablesDeleted(ids string) error {
@@ -3456,7 +3552,18 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		return nil
 	}
 
+	protectQueryPublication := queryPublicationDependencySource(db, table, rel.GetTableDef(c.proc.Ctx))
+	if protectQueryPublication {
+		if err := c.lockQueryPublicationSource(dbSource, rel.GetTableDef(c.proc.Ctx)); err != nil {
+			return err
+		}
+	}
+
 	if c.proc.GetTxnOperator().Txn().IsPessimistic() {
+		if err := lockMoDatabase(c, db, lock.LockMode_Shared); err != nil {
+			return err
+		}
+
 		var err error
 		if e := lockMoTable(c, db, table, lock.LockMode_Exclusive); e != nil {
 			if !moerr.IsMoErrCode(e, moerr.ErrTxnNeedRetry) &&
@@ -3479,14 +3586,54 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 
 	// delete from tables => truncate, need keep increment value
-	tableDef := rel.GetTableDef(c.proc.Ctx)
+	ddlCtx := &compilerContext{ctx: c.proc.Ctx, defaultDB: db, engine: c.e, proc: c.proc, lower: c.getLower()}
+	source := rel.GetTableDef(c.proc.Ctx)
+	if protectQueryPublication {
+		if err := c.refreshQueryPublicationDependencySnapshot(); err != nil {
+			return err
+		}
+	}
+	identity := rel.GetTableIdentity()
+	var invisibleIndexes []string
+	if len(source.Indexes) != 0 {
+		invisibleIndexes, err = c.invisibleIndexNames(oldID, nil, NoAccountId)
+		if err != nil {
+			return err
+		}
+	}
+	createSQL, tableDef, err := plan2.ConstructCreateTableSQLForTruncate(ddlCtx, source, invisibleIndexes...)
+	if err != nil {
+		return err
+	}
 	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental()
 	createOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental().
+		WithInheritedTableDefault(tree.NewInheritedTableDefault(tableDef)).
 		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(tableDef)).
-		WithInheritedDefaults(tree.InheritedDefaults(tableDef))
-	createOpts = createOpts.WithReplacementTable(rel.GetTableIdentity())
+		WithInheritedDefaults(tree.InheritedDefaults(tableDef)).
+		WithInheritedChecks(tree.InheritedChecks(tableDef)).
+		WithInheritedGenerated(tree.InheritedGeneratedForReplay(tableDef)).
+		WithReplacementTable(identity)
+	dropOpts = dropOpts.WithReplacementTable(identity)
+	var createExecOpts executor.Options
+	var columnOrigins map[string]api.CopyColumnIdentity
+	if protectQueryPublication && identity.LogicalID != 0 {
+		extra := rel.GetExtraInfo()
+		columnOrigins = queryPublicationRecreatedColumnOrigins(tableDef, tableDef, extra)
+		originTableID, originVersion := extra.TableTruncateOrigin(
+			identity.LogicalID, rel.GetTableID(c.proc.Ctx), tableDef.Version,
+		)
+		// TRUNCATE and the equivalent DELETE fast path both re-create the
+		// same column set from SHOW CREATE. Other CREATE paths start fresh.
+		createExecOpts = createExecOpts.WithAdjustTableExtraFunc(func(extra *api.SchemaExtra) error {
+			extra.TruncateOriginTableId = originTableID
+			extra.TruncateOriginSchemaVersion = originVersion
+			extra.TruncateOriginLogicalId = identity.LogicalID
+			return nil
+		})
+	}
 	if truncate.IsDelete {
-		rows, err := rel.Rows(c.proc.Ctx)
+		// DELETE must report visible rows even when optimizer statistics are stale or missing.
+		rows, err := rel.StarCount(c.proc.Ctx)
 		if err != nil {
 			return err
 		}
@@ -3495,24 +3642,6 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		dropOpts = dropOpts.WithDisableDropIncrStatement()
 		createOpts = createOpts.WithKeepAutoIncrement(oldID)
 	}
-
-	r, err := c.runSqlWithResultAndOptions(
-		fmt.Sprintf("SHOW CREATE TABLE `%s`.`%s`", db, table),
-		int32(accountID),
-		executor.StatementOption{}.WithDisableLog(),
-	)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-
-	createSQL := ""
-	r.ReadRows(
-		func(rows int, cols []*vector.Vector) bool {
-			createSQL = executor.GetStringRows(cols[1])[0]
-			return true
-		},
-	)
 
 	// drop table
 	if err = c.runSqlWithAccountIdAndOptions(
@@ -3524,18 +3653,35 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 
 	// create table
-	if err = c.runSqlWithAccountIdAndOptions(
-		createSQL,
-		int32(accountID),
-		createOpts,
-	); err != nil {
+	originalCtx := c.proc.Ctx
+	if columnOrigins != nil {
+		c.proc.Ctx = api.WithCopyColumnOrigins(originalCtx, db, table, identity.LogicalID, 0, columnOrigins)
+	}
+	created, err := c.runInternalSQL(createSQL, int32(accountID), createOpts, db, createExecOpts)
+	c.proc.Ctx = originalCtx
+	if err != nil {
 		return err
 	}
+	created.Close()
 
 	rel, err = dbSource.Relation(c.proc.Ctx, table, nil)
 	if err != nil {
 		return err
 	}
+	replacement := rel.GetTableDef(c.proc.Ctx)
+	mapping := make(map[uint64]*plan.ColDef)
+	for _, old := range tableDef.Cols {
+		if old.Hidden {
+			continue
+		}
+		if newCol := plan2.FindColumn(replacement.Cols, old.Name); newCol != nil {
+			mapping[old.ColId] = newCol
+		}
+	}
+	if err := c.updateQueryPublicationDependencies(db, table, tableDef, replacement, mapping, false); err != nil {
+		return err
+	}
+
 	newID := rel.GetTableID(c.proc.Ctx)
 
 	for _, ftblId := range truncate.ForeignTbl {
@@ -3614,10 +3760,12 @@ func (s *Scope) DropSequence(c *Compile) error {
 		return err
 	}
 
-	// Delete the stored session value.
-	c.proc.Sequence().MarkDeleted(rel.GetTableID(c.proc.Ctx))
-
-	return dbSource.Delete(c.proc.Ctx, tblName)
+	id := rel.GetTableID(c.proc.Ctx)
+	if err := dbSource.Delete(c.proc.Ctx, tblName); err != nil {
+		return err
+	}
+	c.proc.Sequence().RecordDDL(id, 0)
+	return nil
 }
 
 func (s *Scope) DropTable(c *Compile) error {
@@ -3627,6 +3775,10 @@ func (s *Scope) DropTable(c *Compile) error {
 	s.ScopeAnalyzer.Start()
 	defer s.ScopeAnalyzer.Stop()
 
+	if drop := defines.QueryPublicationRestoreDropState(c.proc.Ctx); drop != nil {
+		// An internal RC retry must prove the deletion in its new attempt.
+		drop.Deleted.Store(false)
+	}
 	qry := s.Plan.GetDdl().GetDropTable()
 	if len(qry.GetTables()) > 0 {
 		for _, entry := range qry.GetTables() {
@@ -3659,6 +3811,7 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 	var err error
 	var isTemp bool
 	var originTableName string
+	expectedRestoreID := defines.QueryPublicationRestoreDropID(c.proc.Ctx, dbName, tblName)
 
 	if session := c.proc.GetSession(); session != nil {
 		if real, ok := session.GetTempTable(dbName, tblName); ok {
@@ -3667,6 +3820,11 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 			qry.Table = real
 			isTemp = true
 		}
+	}
+
+	if expectedRestoreID != 0 && (qry.GetTableId() != expectedRestoreID || qry.TableDef == nil ||
+		qry.TableDef.GetIsTemporary() || isTemp || isView || isSource) {
+		return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
 	}
 
 	// A plan built for a temporary table must not delete a same-named
@@ -3684,6 +3842,11 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 		}
 	}
 
+	if !c.ignorePublish && !isTemp && expectedRestoreID == 0 {
+		if err := c.lockMissingQueryPublicationSourceIndex(dbName, tblName, qry.TableDef); err != nil {
+			return err
+		}
+	}
 	if !c.disableLock {
 		if err := lockMoDatabase(c, dbName, lock.LockMode_Shared); err != nil {
 			return err
@@ -3693,6 +3856,12 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 	tblID := qry.GetTableId()
 	dbSource, err = c.e.Database(c.proc.Ctx, dbName, c.proc.GetTxnOperator())
 	if err != nil {
+		if expectedRestoreID != 0 {
+			if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+				return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
+			}
+			return err
+		}
 		if qry.GetIfExists() {
 			return nil
 		}
@@ -3700,10 +3869,27 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 	}
 
 	if rel, err = dbSource.Relation(c.proc.Ctx, tblName, nil); err != nil {
+		if expectedRestoreID != 0 {
+			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) && err.Error() == moerr.NewNoSuchTableNoCtx(dbName, tblName).Error() {
+				return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
+			}
+			return err
+		}
 		if qry.GetIfExists() {
 			return nil
 		}
 		return err
+	}
+
+	if expectedRestoreID != 0 {
+		if rel.GetTableID(c.proc.Ctx) != expectedRestoreID {
+			return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
+		}
+		if version := defines.QueryPublicationRestoreDropState(c.proc.Ctx).SchemaVersion; version != nil {
+			if def := rel.GetTableDef(c.proc.Ctx); def == nil || def.Version != *version {
+				return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
+			}
+		}
 	}
 
 	// Check if the table is a CCPR shared table
@@ -3866,6 +4052,9 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 	if err := dbSource.Delete(c.proc.Ctx, tblName); err != nil {
 		return err
 	}
+	if expectedRestoreID != 0 {
+		defines.QueryPublicationRestoreDropState(c.proc.Ctx).Deleted.Store(true)
+	}
 	// Try to remove temp table alias from session if it exists.
 	// tblName is the real name here (because Binder resolved it using the temp name from session if it was an alias).
 	// A regular table has no matching qualified temporary-table entry.
@@ -3964,6 +4153,15 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 		}
 	}
 
+	if !isTemp && !isView && !needSkipDbs[dbName] {
+		logicalID := rel.GetTableIdentity().LogicalID
+		if logicalID != 0 && c.replacementTable.LogicalID != logicalID {
+			if err := c.reclaimDroppedBranchOrigin(logicalID); err != nil {
+				return err
+			}
+		}
+	}
+
 	if c.alterCopyLineageReplacement {
 		// Scoped COPY retires its exact source row. An active historical
 		// component already has its successor, and ordinary compaction
@@ -4016,65 +4214,7 @@ func (s *Scope) CreateSequence(c *Compile) error {
 	defer s.ScopeAnalyzer.Stop()
 
 	qry := s.Plan.GetDdl().GetCreateSequence()
-	// convert the plan's cols to the execution's cols
-	planCols := qry.GetTableDef().GetCols()
-	exeCols := engine.PlanColsToExeCols(planCols)
-
-	// convert the plan's defs to the execution's defs
-	exeDefs, _, err := engine.PlanDefsToExeDefs(qry.GetTableDef())
-	if err != nil {
-		return err
-	}
-
-	dbName := c.db
-	if qry.GetDatabase() != "" {
-		dbName = qry.GetDatabase()
-	}
-	tblName := qry.GetTableDef().GetName()
-	dbSource, err := c.e.Database(c.proc.Ctx, dbName, c.proc.GetTxnOperator())
-	if err != nil {
-		if dbName == "" {
-			return moerr.NewNoDB(c.proc.Ctx)
-		}
-		return err
-	}
-
-	if _, err := dbSource.Relation(c.proc.Ctx, tblName, nil); err == nil {
-		if qry.GetIfNotExists() {
-			return nil
-		}
-		// Just report table exists error.
-		return moerr.NewTableAlreadyExists(c.proc.Ctx, tblName)
-	}
-
-	if err := lockMoTable(c, dbName, tblName, lock.LockMode_Exclusive); err != nil {
-		return err
-	}
-
-	if err := dbSource.Create(context.WithValue(c.proc.Ctx, defines.SqlKey{}, c.sql), tblName, append(exeCols, exeDefs...)); err != nil {
-		return err
-	}
-
-	// Init the only row of sequence.
-	if rel, err := dbSource.Relation(c.proc.Ctx, tblName, nil); err == nil {
-		if rel == nil {
-			return moerr.NewTableAlreadyExists(c.proc.Ctx, tblName)
-		}
-		bat, err := makeSequenceInitBatch(c.proc.Ctx, c.stmt.(*tree.CreateSequence), qry.GetTableDef(), c.proc)
-		defer func() {
-			if bat != nil {
-				bat.Clean(c.proc.Mp())
-			}
-		}()
-		if err != nil {
-			return err
-		}
-		err = rel.Write(c.proc.Ctx, bat)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	return c.createSequence(qry.GetDatabase(), qry.GetTableDef())
 }
 
 func (s *Scope) AlterSequence(c *Compile) error {
@@ -4084,89 +4224,187 @@ func (s *Scope) AlterSequence(c *Compile) error {
 	s.ScopeAnalyzer.Start()
 	defer s.ScopeAnalyzer.Stop()
 
-	var values []interface{}
-	var curval string
 	qry := s.Plan.GetDdl().GetAlterSequence()
-	// convert the plan's cols to the execution's cols
-	planCols := qry.GetTableDef().GetCols()
-	exeCols := engine.PlanColsToExeCols(planCols)
+	return c.createSequence(qry.GetDatabase(), qry.GetTableDef())
+}
 
-	// convert the plan's defs to the execution's defs
-	exeDefs, _, err := engine.PlanDefsToExeDefs(qry.GetTableDef())
+// ALTER replaces the relation. Lock and validate the old position before
+// deleting anything, then write the same one-row representation as CREATE.
+func (c *Compile) createSequence(dbName string, def *plan.TableDef) error {
+	ctx := c.proc.Ctx
+	if dbName == "" {
+		dbName = c.db
+	}
+	if dbName == "" {
+		return moerr.NewNoDB(ctx)
+	}
+	db, err := c.e.Database(ctx, dbName, c.proc.GetTxnOperator())
 	if err != nil {
 		return err
 	}
-
-	dbName := c.db
-	if qry.GetDatabase() != "" {
-		dbName = qry.GetDatabase()
-	}
-	tblName := qry.GetTableDef().GetName()
-	dbSource, err := c.e.Database(c.proc.Ctx, dbName, c.proc.GetTxnOperator())
-	if err != nil {
-		if dbName == "" {
-			return moerr.NewNoDB(c.proc.Ctx)
-		}
+	name := def.GetName()
+	rel, err := db.Relation(ctx, name, nil)
+	if err != nil && !moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
 		return err
 	}
-
-	if rel, err := dbSource.Relation(c.proc.Ctx, tblName, nil); err == nil {
-		// sequence table exists
-		// get pre sequence table row values
-		_values, err := c.proc.GetSessionInfo().SqlHelper.ExecSql(fmt.Sprintf("select * from `%s`.`%s`", dbName, tblName))
-		if err != nil {
-			return err
-		}
-		if _values == nil {
-			return moerr.NewInternalError(c.proc.Ctx, "Failed to get sequence meta data.")
-		}
-		values = _values[0]
-
-		// get pre curval
-
-		curval, _ = c.proc.Sequence().CurrentValue(rel.GetTableID(c.proc.Ctx))
-		// dorp the pre sequence
-		if err = c.runSqlWithOptions(
-			fmt.Sprintf("DROP SEQUENCE %s", tblName), executor.StatementOption{}.WithDisableLog(),
-		); err != nil {
-			return err
-		}
-	} else {
-		// sequence table not exists
-		if qry.GetIfExists() {
-			return nil
-		}
-		return moerr.NewInternalErrorf(c.proc.Ctx, "sequence %s not exists", tblName)
-	}
-
-	if err := lockMoTable(c, dbName, tblName, lock.LockMode_Exclusive); err != nil {
-		return err
-	}
-
-	if err := dbSource.Create(context.WithValue(c.proc.Ctx, defines.SqlKey{}, c.sql), tblName, append(exeCols, exeDefs...)); err != nil {
-		return err
-	}
-
-	//Init the only row of sequence.
-	if rel, err := dbSource.Relation(c.proc.Ctx, tblName, nil); err == nil {
-		if rel == nil {
-			return moerr.NewLockTableNotFound(c.proc.Ctx)
-		}
-		bat, err := makeSequenceAlterBatch(c.proc.Ctx, c.stmt.(*tree.AlterSequence), qry.GetTableDef(), c.proc, values, curval)
-		defer func() {
-			if bat != nil {
-				bat.Clean(c.proc.Mp())
+	columns := def.Cols
+	var prev *function.SequenceMetadata
+	var opts sequenceOptions
+	switch stmt := c.stmt.(type) {
+	case *tree.CreateSequence:
+		if err == nil {
+			if stmt.IfNotExists {
+				return nil
 			}
-		}()
+			return moerr.NewTableAlreadyExists(ctx, name)
+		}
+		opts = sequenceOptions{stmt.IncrementBy, stmt.MinValue, stmt.MaxValue, stmt.StartWith, stmt.Cycle}
+	case *tree.AlterSequence:
+		if err != nil {
+			if stmt.IfExists {
+				return nil
+			}
+			return moerr.NewNoSuchSequence(ctx, dbName, name)
+		}
+		prev, err = function.ReadSequenceMetadata(c.proc, rel, dbName, name)
 		if err != nil {
 			return err
 		}
-		err = rel.Write(c.proc.Ctx, bat)
-		if err != nil {
+		// An ordinary RC retry can reuse the plan after a concurrent ALTER
+		// replaced the sequence. Keep inherited columns local to this attempt.
+		if stmt.Type == nil {
+			columns = plan2.SequenceColumns(vector.TypeToProtoType(prev.ValueType))
+		}
+		opts = sequenceOptions{stmt.IncrementBy, stmt.MinValue, stmt.MaxValue, stmt.StartWith, prev.Cycle}
+		if stmt.Cycle != nil {
+			opts.cycle = stmt.Cycle.Cycle
+		}
+	default:
+		return moerr.NewInternalError(ctx, "invalid sequence statement")
+	}
+
+	defs, _, err := engine.PlanDefsToExeDefs(def)
+	if err != nil {
+		return err
+	}
+	bat, err := makeSequenceBatch(c.proc, plan2.MakeTypeByPlan2Type(columns[0].Typ), opts, prev)
+	if err != nil {
+		return err
+	}
+	defer bat.Clean(c.proc.Mp())
+
+	if err := lockMoTable(c, dbName, name, lock.LockMode_Exclusive); err != nil {
+		return err
+	}
+	var oldID uint64
+	if prev != nil {
+		oldID = rel.GetTableID(ctx)
+		if err := db.Delete(ctx, name); err != nil {
 			return err
 		}
+	}
+	cols := engine.PlanColsToExeCols(columns)
+	if err := db.Create(context.WithValue(ctx, defines.SqlKey{}, c.sql), name, append(cols, defs...)); err != nil {
+		return err
+	}
+	rel, err = db.Relation(ctx, name, nil)
+	if err != nil {
+		return err
+	}
+	if rel == nil {
+		return moerr.NewLockTableNotFound(ctx)
+	}
+	if err := rel.Write(ctx, bat); err != nil {
+		return err
+	}
+	if prev != nil {
+		c.proc.Sequence().RecordDDL(oldID, rel.GetTableID(ctx))
 	}
 	return nil
+}
+
+type tableRestoreSourceInfo struct {
+	logicalID     uint64
+	originTableID uint64
+	originVersion uint32
+	columnOrigins map[string]api.CopyColumnIdentity
+}
+
+// A table-level restore carries the historical columns' identity even before
+// its table has a QUERY publication. An ordinary clone starts fresh.
+func (c *Compile) queryPublicationTableRestoreSource(clone *table_clone.TableCloneCtx, target engine.Database, destination *plan.TableDef) (tableRestoreSourceInfo, error) {
+	ctx := c.proc.Ctx
+	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
+	source := clone.SrcTblDef
+	snapshot := clone.ScanSnapshot
+	if level != tree.RestoreCloneLevelTable || clone.SrcObjDef.GetPubInfo() != nil ||
+		snapshot.GetTS().GetPhysicalTime() <= 0 || !queryPublicationDependencySource(clone.DstDatabaseName, clone.DstTblName, source) ||
+		source.DbName != clone.DstDatabaseName || source.Name != clone.DstTblName || source.DbId == 0 {
+		return tableRestoreSourceInfo{}, nil
+	}
+	if tenant := snapshot.GetTenant(); tenant != nil {
+		account, err := defines.GetAccountId(ctx)
+		if err != nil {
+			return tableRestoreSourceInfo{}, err
+		}
+		if tenant.TenantID != account {
+			return tableRestoreSourceInfo{}, nil
+		}
+	}
+	sourceDBID := strconv.FormatUint(source.DbId, 10)
+	if target.GetDatabaseId(ctx) != sourceDBID {
+		return tableRestoreSourceInfo{}, nil
+	}
+	txn := c.proc.GetTxnOperator().CloneSnapshotOp(*snapshot.TS)
+	db, err := c.e.Database(ctx, source.DbName, txn)
+	if err != nil {
+		return tableRestoreSourceInfo{}, err
+	}
+	rel, err := db.Relation(ctx, source.Name, nil)
+	if err != nil {
+		return tableRestoreSourceInfo{}, err
+	}
+	if db.GetDatabaseId(ctx) != sourceDBID || rel.GetTableID(ctx) != source.TblId {
+		return tableRestoreSourceInfo{}, moerr.NewInvalidInputf(ctx, "historical source table %q.%q changed during restore. Retry the entire restore", source.DbName, source.Name)
+	}
+	actual := rel.GetTableDef(ctx)
+	if actual == nil || actual.TblId != source.TblId || actual.Version != source.Version {
+		return tableRestoreSourceInfo{}, moerr.NewInvalidInputf(ctx, "historical source table %q.%q changed during restore. Retry the entire restore", source.DbName, source.Name)
+	}
+	identity := rel.GetTableIdentity()
+	logicalID := identity.LogicalID
+	if identity.RestoreSourceLogicalID != 0 {
+		logicalID = identity.RestoreSourceLogicalID
+	}
+	extra := rel.GetExtraInfo()
+	originTableID, originVersion := extra.TableTruncateOrigin(plan2.QueryPublicationLogicalID(actual), actual.TblId, actual.Version)
+	columnOrigins := queryPublicationRecreatedColumnOrigins(actual, destination, extra)
+	// A verified restore selects the whole historical schema. Keep its exact
+	// identity and the selected column name even if subsequent DDL expires
+	// the new table's whole-schema proof. An opaque source still anchors to
+	// its own physical schema unless it has a verified earlier schema root.
+	for name, column := range columnOrigins {
+		if column.TruncateOrigin.PhysicalID == 0 {
+			column.TruncateOrigin = api.TruncateColumnIdentity{PhysicalID: originTableID, SchemaVersion: originVersion, Name: name}
+			columnOrigins[name] = column
+		}
+	}
+	return tableRestoreSourceInfo{
+		logicalID: logicalID, originTableID: originTableID, originVersion: originVersion, columnOrigins: columnOrigins,
+	}, nil
+}
+
+// RestoreCloneReceipt identifies the physical and logical source actually bound
+// by a successful restore CLONE.
+type RestoreCloneReceipt struct {
+	SourcePhysicalID uint64
+	SourceLogicalID  uint64
+}
+
+type restoreCloneReceiptKey struct{}
+
+func WithRestoreCloneReceipt(ctx context.Context, receipt *RestoreCloneReceipt) context.Context {
+	return context.WithValue(ctx, restoreCloneReceiptKey{}, receipt)
 }
 
 func (s *Scope) TableClone(c *Compile) error {
@@ -4182,13 +4420,221 @@ func (s *Scope) TableClone(c *Compile) error {
 			clone = s.RootOp.(*table_clone.TableClone).Ctx
 			clone.MainAutoIncrementSeeded = false
 		}
+		var restored *defines.QueryPublicationRestoreClone
+		if proof, ok := defines.QueryPublicationRestoreCloneProof(c.proc.Ctx, clonePlan.GetDstDatabaseName(), clonePlan.GetDstTableName()); ok {
+			if clone == nil || clonePlan.GetSrcTableDef().GetTblId() != proof.SourceTableID ||
+				clonePlan.GetSrcTableDef().GetVersion() != proof.SourceVersion ||
+				clonePlan.GetScanSnapshot().GetTS().GetPhysicalTime() != proof.Snapshot {
+				return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
+			}
+			if proof.RepairedTableID != nil {
+				proof.RepairedTableID.Store(0)
+			}
+			restored = &proof
+		}
 		s.Plan = clonePlan.CreateTable
-		if err = s.createTable(c, clone); err != nil {
+		if err = s.createTable(c, clone, restored); err != nil {
 			return err
 		}
 	}
 
-	return s.RestoreTable(c, clonePlan)
+	if err := s.RestoreTable(c, clonePlan); err != nil {
+		return err
+	}
+	if receipt, ok := c.proc.Ctx.Value(restoreCloneReceiptKey{}).(*RestoreCloneReceipt); ok {
+		source := clonePlan.GetSrcTableDef()
+		receipt.SourcePhysicalID = source.GetTblId()
+		receipt.SourceLogicalID = source.GetLogicalId()
+		if receipt.SourceLogicalID == 0 {
+			receipt.SourceLogicalID = receipt.SourcePhysicalID
+		}
+	}
+	return nil
+}
+
+// A child restored after its parent still carries the key from the snapshot.
+func (c *Compile) checkRestoreGeneratedForeignKeys(clone *plan.CloneTable, alter *plan.AlterTable, changed map[string]bool) error {
+	ctx := c.proc.Ctx
+	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
+	switch level {
+	case tree.NormalCloneLevelDatabase, tree.NormalCloneLevelAccount, tree.NormalCloneLevelCluster,
+		tree.RestoreCloneLevelDatabase, tree.RestoreCloneLevelAccount, tree.RestoreCloneLevelCluster:
+	default:
+		// A standalone clone has no incoming edges. A table-only restore
+		// uses ALTER COPY's ordinary check for children in the live catalog.
+		return nil
+	}
+	source := clone.GetSrcTableDef()
+	snapshot := clone.GetScanSnapshot()
+	if len(source.GetRefChildTbls()) == 0 {
+		return nil
+	}
+	preserved := plan2.AlterCopyPreservedGeneratedColumns(alter, changed)
+	affected := make(map[uint64]string)
+	for _, col := range source.Cols {
+		if col.GeneratedCol != nil && !preserved[col.Name] {
+			affected[col.ColId] = col.Name
+		}
+	}
+	txn := c.proc.GetTxnOperator()
+	if plan2.IsSnapshotValid(snapshot) {
+		txn = txn.CloneSnapshotOp(*snapshot.TS)
+	}
+	if account := cloneSourceCatalogAccount(clone); account != NoAccountId {
+		ctx = defines.AttachAccountId(ctx, uint32(account))
+	}
+	databaseOnly := level == tree.NormalCloneLevelDatabase || level == tree.RestoreCloneLevelDatabase
+	for _, childID := range source.RefChildTbls {
+		if childID == 0 || childID == source.TblId {
+			continue
+		}
+		db, name, child, err := c.e.GetRelationById(ctx, txn, childID)
+		if err != nil {
+			return err
+		}
+		if databaseOnly && db != source.DbName {
+			continue
+		}
+		for _, fk := range child.GetTableDef(ctx).Fkeys {
+			if fk.ForeignTbl != source.TblId {
+				continue
+			}
+			for _, id := range fk.ForeignCols {
+				if col, ok := affected[id]; ok {
+					return moerr.NewErrForeignKeyColumnCannotChangeChild(ctx, col, fk.Name, db+"."+name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func cloneSourceCatalogAccount(clone *plan.CloneTable) int32 {
+	if pub := clone.GetSrcObjDef().GetPubInfo(); pub != nil {
+		return pub.TenantId
+	}
+	if tenant := clone.GetScanSnapshot().GetTenant(); tenant != nil {
+		return int32(tenant.TenantID)
+	}
+	return NoAccountId
+}
+
+// Validate outgoing edges to live parents in the clone transaction. Cloning
+// data objects bypasses INSERT's FK checks.
+func (c *Compile) checkRestoredTableForeignKeys(db, table string, id uint64, snapshot *plan.Snapshot) error {
+	ctx := c.proc.Ctx
+	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
+	switch level {
+	case tree.RestoreCloneLevelTable, tree.RestoreCloneLevelDatabase:
+	case tree.NormalCloneLevelTable, tree.NormalCloneLevelDatabase:
+		historical, ok := ctx.Value(tree.CloneHistoricalCtxKey{}).(bool)
+		if !ok {
+			historical = plan2.IsSnapshotValid(snapshot)
+		}
+		if !historical {
+			return nil
+		}
+	default:
+		return nil
+	}
+	databaseOnly := level == tree.RestoreCloneLevelDatabase || level == tree.NormalCloneLevelDatabase
+	// Explicit FK context flags still take precedence over the saved session value.
+	if outer, ok := ctx.Value(tree.CloneOuterForeignKeyChecksCtxKey{}).(bool); ok &&
+		ctx.Value(defines.IgnoreForeignKey{}) == nil && ctx.Value(defines.DisableFkCheck{}) == nil {
+		if !outer {
+			return nil
+		}
+	} else {
+		enabled, err := plan2.ResolveForeignKeyChecks(ctx, c.proc.GetResolveVariableFunc())
+		if err != nil || !enabled {
+			return err
+		}
+	}
+	txn := c.proc.GetTxnOperator()
+	_, _, child, err := c.e.GetRelationById(ctx, txn, id)
+	if err != nil {
+		return err
+	}
+	childDef := child.GetTableDef(ctx)
+	for _, fk := range childDef.Fkeys {
+		if fk.ForeignTbl == 0 || fk.ForeignTbl == id {
+			continue
+		}
+		parentDB, parentName, parent, err := c.e.GetRelationById(ctx, txn, fk.ForeignTbl)
+		if err != nil {
+			return err
+		}
+		if databaseOnly && parentDB == db {
+			continue
+		}
+		if err := lockTable(ctx, c.e, c.proc, parent, parentDB, false); err != nil {
+			return err
+		}
+		sql, err := restoredTableForeignKeyCheckSQL(ctx, db, table, parentDB, parentName, childDef, parent.GetTableDef(ctx), fk)
+		if err != nil {
+			return err
+		}
+		lower := int64(0)
+		result, err := c.runSqlWithResultAndOptions(sql, NoAccountId, executor.StatementOption{}.WithLowerCaseTableNames(&lower))
+		if err != nil {
+			return err
+		}
+		hasOrphan := false
+		result.ReadRows(func(rows int, _ []*vector.Vector) bool {
+			hasOrphan = rows != 0
+			return !hasOrphan
+		})
+		result.Close()
+		if hasOrphan {
+			return moerr.NewErrFKNoReferencedRow2(ctx)
+		}
+	}
+	return nil
+}
+
+func restoredTableForeignKeyCheckSQL(
+	ctx context.Context, db, table, parentDB, parentName string,
+	childDef, parentDef *plan.TableDef, fk *plan.ForeignKeyDef,
+) (string, error) {
+	if len(fk.Cols) == 0 || len(fk.Cols) != len(fk.ForeignCols) {
+		return "", moerr.NewInternalErrorf(ctx, "invalid columns for foreign key %s", fk.Name)
+	}
+	childCols := make(map[uint64]*plan.ColDef, len(childDef.Cols))
+	parentCols := make(map[uint64]*plan.ColDef, len(parentDef.Cols))
+	for _, col := range childDef.Cols {
+		childCols[col.ColId] = col
+	}
+	for _, col := range parentDef.Cols {
+		parentCols[col.ColId] = col
+	}
+	match := make([]string, len(fk.Cols))
+	nonNull := make([]string, len(fk.Cols))
+	for i, id := range fk.Cols {
+		childCol, parentCol := childCols[id], parentCols[fk.ForeignCols[i]]
+		if childCol == nil || parentCol == nil || childCol.GetOriginCaseName() == "" || parentCol.GetOriginCaseName() == "" {
+			return "", moerr.NewInternalErrorf(ctx, "missing column for foreign key %s", fk.Name)
+		}
+		childRef := "c." + sqlquote.Ident(childCol.GetOriginCaseName())
+		parentRef := "p." + sqlquote.Ident(parentCol.GetOriginCaseName())
+		nonNull[i] = childRef + " IS NOT NULL"
+		match[i] = restoredForeignKeyOperand(parentRef, parentCol.Typ) + " = " +
+			restoredForeignKeyOperand(childRef, childCol.Typ)
+	}
+	// A NULL in any child column exempts the tuple (MATCH SIMPLE).
+	return "SELECT 1 FROM " + sqlquote.QualifiedIdent(db, table) + " AS c WHERE " +
+		strings.Join(nonNull, " AND ") + " AND NOT EXISTS (SELECT 1 FROM " +
+		sqlquote.QualifiedIdent(parentDB, parentName) + " AS p WHERE " +
+		strings.Join(match, " AND ") + ") LIMIT 1", nil
+}
+
+func restoredForeignKeyOperand(ref string, typ plan.Type) string {
+	id := types.T(typ.Id)
+	if id == types.T_enum || types.IsSetType(id, typ.Enumvalues, typ.EnumCollation) {
+		// Numeric casts unwrap ENUM/SET display conversion, matching the
+		// stored ordinal or bitmap used directly by the INSERT FK join.
+		return "CAST(" + ref + " AS UNSIGNED)"
+	}
+	return ref
 }
 
 // RestoreTable is the clone/restore-path twin of cloneUnaffectedIndexes
@@ -4238,6 +4684,69 @@ func (s *Scope) RestoreTable(c *Compile, clonePlan *plan.CloneTable) error {
 	// 3. clone main table + index hidden tables (append onto empty).
 	logutil.Infof("[RestoreTable] clone (s.Run): %s.%s", dbName, tblName)
 	if err := s.Run(c); err != nil {
+		return err
+	}
+
+	candidates, err := plan2.GeneratedDecimalCandidates(c.proc.Ctx, clonePlan.SrcTableDef, nil)
+	if err != nil {
+		return err
+	}
+	var invisible []string
+	if source := clonePlan.GetSrcTableDef(); len(source.GetIndexes()) != 0 {
+		invisible, err = c.invisibleIndexNames(source.TblId, clonePlan.ScanSnapshot, cloneSourceCatalogAccount(clonePlan))
+		if err != nil {
+			return err
+		}
+	}
+	// Visibility updates and COPY both need to see any staged index rows.
+	if batch, _ := c.proc.Ctx.Value(cloneIndexCatalogBatchKey{}).(*CloneIndexCatalogBatch); batch != nil &&
+		(len(invisible) > 0 || len(candidates) > 0) {
+		if err := batch.FinishTable(); err != nil {
+			return err
+		}
+		if err := batch.Flush(); err != nil {
+			return err
+		}
+	}
+	if err := c.setInvisibleIndexes(tableDef.TblId, invisible); err != nil {
+		return err
+	}
+	if len(candidates) > 0 {
+		lower := int64(0)
+		opts := executor.StatementOption{}.WithLowerCaseTableNames(&lower).WithGeneratedDecimalReconcile(candidates).
+			WithGeneratedDecimalRepairGuard(func(alter *plan.AlterTable, changed map[string]bool) error {
+				return c.checkRestoreGeneratedForeignKeys(clonePlan, alter, changed)
+			})
+		if err := c.runSqlWithOptions("ALTER TABLE "+sqlquote.QualifiedIdent(dbName, tblName)+" ALGORITHM=COPY", opts); err != nil {
+			return err
+		}
+		db, err := c.e.Database(c.proc.Ctx, dbName, c.proc.GetTxnOperator())
+		if err != nil {
+			return err
+		}
+		rel, err := db.Relation(c.proc.Ctx, tblName, nil)
+		if err != nil {
+			return err
+		}
+		if id := rel.GetTableID(c.proc.Ctx); id != tableDef.TblId {
+			// COPY owns CDC task creation for the replacement.
+			if err := c.checkRestoredTableForeignKeys(dbName, tblName, id, clonePlan.ScanSnapshot); err != nil {
+				return err
+			}
+			if proof, ok := defines.QueryPublicationRestoreCloneProof(c.proc.Ctx, dbName, tblName); ok && proof.RepairedTableID != nil {
+				// A private COPY replaces the physical table and ends the
+				// whole-schema origin. Attest the exact replacement of the
+				// verified clone before the frontend rebinds publications.
+				if rel.GetTableIdentity().LogicalID != tableDef.TblId {
+					return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
+				}
+				proof.RepairedTableID.Store(id)
+			}
+			return nil
+		}
+	}
+
+	if err := c.checkRestoredTableForeignKeys(dbName, tblName, tableDef.TblId, clonePlan.ScanSnapshot); err != nil {
 		return err
 	}
 
@@ -4295,506 +4804,183 @@ func (s *Scope) RestoreTable(c *Compile, clonePlan *plan.CloneTable) error {
 	return nil
 }
 
-/*
-Sequence table got 1 row and 7 columns(besides row_id).
------------------------------------------------------------------------------------
-last_seq_num | min_value| max_value| start_value| increment_value| cycle| is_called |
------------------------------------------------------------------------------------
-
-------------------------------------------------------------------------------------
-*/
-
-func makeSequenceAlterBatch(ctx context.Context, stmt *tree.AlterSequence, tableDef *plan.TableDef, proc *process.Process, result []interface{}, curval string) (*batch.Batch, error) {
-	var bat batch.Batch
-	bat.SetRowCount(1)
-	attrs := make([]string, len(plan2.Sequence_cols_name))
-	for i := range attrs {
-		attrs[i] = plan2.Sequence_cols_name[i]
-	}
-	bat.Attrs = attrs
-
-	// typ is sequenece's type now
-	typ := plan2.MakeTypeByPlan2Type(tableDef.Cols[0].Typ)
-	vecs := make([]*vector.Vector, len(plan2.Sequence_cols_name))
-
-	switch typ.Oid {
-	case types.T_int16:
-		lastV, incr, minV, maxV, startN, cycle, err := makeAlterSequenceParam[int16](ctx, stmt, result, curval)
-		if err != nil {
-			return nil, err
-		}
-		if maxV < 0 {
-			maxV = math.MaxInt16
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeAlterSequenceVecs(vecs, typ, proc, incr, lastV, minV, maxV, startN, cycle)
-		if err != nil {
-			return nil, err
-		}
-	case types.T_int32:
-		lastV, incr, minV, maxV, startN, cycle, err := makeAlterSequenceParam[int32](ctx, stmt, result, curval)
-		if err != nil {
-			return nil, err
-		}
-		if maxV < 0 {
-			maxV = math.MaxInt32
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeAlterSequenceVecs(vecs, typ, proc, incr, lastV, minV, maxV, startN, cycle)
-		if err != nil {
-			return nil, err
-		}
-	case types.T_int64:
-		lastV, incr, minV, maxV, startN, cycle, err := makeAlterSequenceParam[int64](ctx, stmt, result, curval)
-		if err != nil {
-			return nil, err
-		}
-		if maxV < 0 {
-			maxV = math.MaxInt64
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeAlterSequenceVecs(vecs, typ, proc, incr, lastV, minV, maxV, startN, cycle)
-		if err != nil {
-			return nil, err
-		}
-	case types.T_uint16:
-		lastV, incr, minV, maxV, startN, cycle, err := makeAlterSequenceParam[uint16](ctx, stmt, result, curval)
-		if err != nil {
-			return nil, err
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeAlterSequenceVecs(vecs, typ, proc, incr, lastV, minV, maxV, startN, cycle)
-		if err != nil {
-			return nil, err
-		}
-	case types.T_uint32:
-		lastV, incr, minV, maxV, startN, cycle, err := makeAlterSequenceParam[uint32](ctx, stmt, result, curval)
-		if err != nil {
-			return nil, err
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeAlterSequenceVecs(vecs, typ, proc, incr, lastV, minV, maxV, startN, cycle)
-		if err != nil {
-			return nil, err
-		}
-	case types.T_uint64:
-		lastV, incr, minV, maxV, startN, cycle, err := makeAlterSequenceParam[uint64](ctx, stmt, result, curval)
-		if err != nil {
-			return nil, err
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeAlterSequenceVecs(vecs, typ, proc, incr, lastV, minV, maxV, startN, cycle)
-		if err != nil {
-			return nil, err
-		}
-	default:
-		return nil, moerr.NewNotSupported(ctx, "Unsupported type for sequence")
-	}
-	bat.Vecs = vecs
-	return &bat, nil
+type sequenceOptions struct {
+	increment *tree.IncrementByOption
+	minimum   *tree.MinValueOption
+	maximum   *tree.MaxValueOption
+	start     *tree.StartWithOption
+	cycle     bool
 }
 
-func makeSequenceInitBatch(ctx context.Context, stmt *tree.CreateSequence, tableDef *plan.TableDef, proc *process.Process) (*batch.Batch, error) {
-	var bat batch.Batch
-	bat.SetRowCount(1)
-	attrs := make([]string, len(plan2.Sequence_cols_name))
-	for i := range attrs {
-		attrs[i] = plan2.Sequence_cols_name[i]
-	}
-	bat.Attrs = attrs
-
-	typ := plan2.MakeTypeByPlan2Type(tableDef.Cols[0].Typ)
-	sequence_cols_num := 7
-	vecs := make([]*vector.Vector, sequence_cols_num)
-
-	// Make sequence vecs.
+func makeSequenceBatch(proc *process.Process, typ types.Type, opts sequenceOptions, prev *function.SequenceMetadata) (*batch.Batch, error) {
 	switch typ.Oid {
 	case types.T_int16:
-		incr, minV, maxV, startN, err := makeSequenceParam[int16](ctx, stmt)
-		if err != nil {
-			return nil, err
-		}
-		if stmt.MaxValue == nil {
-			if incr > 0 {
-				maxV = math.MaxInt16
-			} else {
-				maxV = -1
-			}
-		}
-		if stmt.MinValue == nil && incr < 0 {
-			minV = math.MinInt16
-		}
-		if stmt.StartWith == nil {
-			if incr > 0 {
-				startN = minV
-			} else {
-				startN = maxV
-			}
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeSequenceVecs(vecs, stmt, typ, proc, incr, minV, maxV, startN)
-		if err != nil {
-			return nil, err
-		}
+		return sequenceBatch[int16](proc, typ, opts, prev, math.MinInt16, math.MaxInt16)
 	case types.T_int32:
-		incr, minV, maxV, startN, err := makeSequenceParam[int32](ctx, stmt)
-		if err != nil {
-			return nil, err
-		}
-		if stmt.MaxValue == nil {
-			if incr > 0 {
-				maxV = math.MaxInt32
-			} else {
-				maxV = -1
-			}
-		}
-		if stmt.MinValue == nil && incr < 0 {
-			minV = math.MinInt32
-		}
-		if stmt.StartWith == nil {
-			if incr > 0 {
-				startN = minV
-			} else {
-				startN = maxV
-			}
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeSequenceVecs(vecs, stmt, typ, proc, incr, minV, maxV, startN)
-		if err != nil {
-			return nil, err
-		}
+		return sequenceBatch[int32](proc, typ, opts, prev, math.MinInt32, math.MaxInt32)
 	case types.T_int64:
-		incr, minV, maxV, startN, err := makeSequenceParam[int64](ctx, stmt)
-		if err != nil {
-			return nil, err
-		}
-		if stmt.MaxValue == nil {
-			if incr > 0 {
-				maxV = math.MaxInt64
-			} else {
-				maxV = -1
-			}
-		}
-		if stmt.MinValue == nil && incr < 0 {
-			minV = math.MinInt64
-		}
-		if stmt.StartWith == nil {
-			if incr > 0 {
-				startN = minV
-			} else {
-				startN = maxV
-			}
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeSequenceVecs(vecs, stmt, typ, proc, incr, minV, maxV, startN)
-		if err != nil {
-			return nil, err
-		}
+		return sequenceBatch[int64](proc, typ, opts, prev, math.MinInt64, math.MaxInt64)
 	case types.T_uint16:
-		incr, minV, maxV, startN, err := makeSequenceParam[uint16](ctx, stmt)
-		if err != nil {
-			return nil, err
-		}
-		if stmt.MaxValue == nil {
-			maxV = math.MaxUint16
-		}
-		if stmt.MinValue == nil && incr < 0 {
-			minV = 0
-		}
-		if stmt.StartWith == nil {
-			if incr > 0 {
-				startN = minV
-			} else {
-				startN = maxV
-			}
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeSequenceVecs(vecs, stmt, typ, proc, incr, minV, maxV, startN)
-		if err != nil {
-			return nil, err
-		}
+		return sequenceBatch[uint16](proc, typ, opts, prev, 0, math.MaxUint16)
 	case types.T_uint32:
-		incr, minV, maxV, startN, err := makeSequenceParam[uint32](ctx, stmt)
-		if err != nil {
-			return nil, err
-		}
-		if stmt.MaxValue == nil {
-			maxV = math.MaxUint32
-		}
-		if stmt.MinValue == nil && incr < 0 {
-			minV = 0
-		}
-		if stmt.StartWith == nil {
-			if incr > 0 {
-				startN = minV
-			} else {
-				startN = maxV
-			}
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeSequenceVecs(vecs, stmt, typ, proc, incr, minV, maxV, startN)
-		if err != nil {
-			return nil, err
-		}
+		return sequenceBatch[uint32](proc, typ, opts, prev, 0, math.MaxUint32)
 	case types.T_uint64:
-		incr, minV, maxV, startN, err := makeSequenceParam[uint64](ctx, stmt)
-		if err != nil {
-			return nil, err
-		}
-		if stmt.MaxValue == nil {
-			maxV = math.MaxUint64
-		}
-		if stmt.MinValue == nil && incr < 0 {
-			minV = 0
-		}
-		if stmt.StartWith == nil {
-			if incr > 0 {
-				startN = minV
-			} else {
-				startN = maxV
-			}
-		}
-		err = valueCheckOut(maxV, minV, startN, ctx)
-		if err != nil {
-			return nil, err
-		}
-		err = makeSequenceVecs(vecs, stmt, typ, proc, incr, minV, maxV, startN)
-		if err != nil {
-			return nil, err
-		}
+		return sequenceBatch[uint64](proc, typ, opts, prev, 0, math.MaxUint64)
 	default:
-		return nil, moerr.NewNotSupported(ctx, "Unsupported type for sequence")
+		return nil, moerr.NewNotSupported(proc.Ctx, "Unsupported type for sequence")
 	}
-
-	bat.Vecs = vecs
-	return &bat, nil
 }
 
-func makeSequenceVecs[T constraints.Integer](vecs []*vector.Vector, stmt *tree.CreateSequence, typ types.Type, proc *process.Process, incr int64, minV, maxV, startN T) (err error) {
-	defer func() {
-		if err != nil {
-			for _, v := range vecs {
-				if v != nil {
-					v.Free(proc.Mp())
-				}
+// An inherited bound can be clipped to the new type's domain. An explicit
+// literal or the stored position must fit exactly. Compare magnitudes before
+// conversion, including the absolute value of MinInt64.
+func sequenceInteger[T constraints.Integer](value any, minus bool, low, high T) (T, bool) {
+	var signed int64
+	var magnitude uint64
+	switch v := value.(type) {
+	case int16:
+		signed = int64(v)
+	case int32:
+		signed = int64(v)
+	case int64:
+		signed = v
+	case uint16:
+		magnitude = uint64(v)
+	case uint32:
+		magnitude = uint64(v)
+	case uint64:
+		magnitude = v
+	default:
+		return 0, false
+	}
+	if signed < 0 {
+		minus, magnitude = true, -uint64(signed)
+	} else if signed > 0 {
+		magnitude = uint64(signed)
+	}
+	if minus {
+		if magnitude > -uint64(low) {
+			return low, false
+		}
+		return -T(magnitude), true
+	}
+	if magnitude > uint64(high) {
+		return high, false
+	}
+	return T(magnitude), true
+}
+
+func sequenceBatch[T constraints.Integer](proc *process.Process, typ types.Type, opts sequenceOptions, prev *function.SequenceMetadata, low, high T) (*batch.Batch, error) {
+	ctx := proc.Ctx
+	incr := int64(1)
+	if prev != nil {
+		incr = prev.Increment
+	}
+	var ok bool
+	if opt := opts.increment; opt != nil {
+		incr, ok = sequenceInteger[int64](opt.Num, opt.Minus, math.MinInt64, math.MaxInt64)
+		if !ok {
+			return nil, moerr.NewInvalidInput(ctx, "incr value's data type is int64")
+		}
+	}
+	if incr == 0 {
+		return nil, moerr.NewInvalidInput(ctx, "Incr value for sequence must not be 0")
+	}
+
+	minv, maxv := low, high
+	if prev != nil {
+		minv, _ = sequenceInteger(prev.Min, false, low, high)
+		maxv, _ = sequenceInteger(prev.Max, false, low, high)
+	} else if incr > 0 {
+		minv = 1
+	} else if low < 0 {
+		maxv = -T(1)
+	}
+	if opt := opts.minimum; opt != nil {
+		minv, ok = sequenceInteger(opt.Num, opt.Minus, low, high)
+		if !ok {
+			return nil, moerr.NewInvalidInput(ctx, "MINVALUE is out of range for sequence type")
+		}
+	}
+	if opt := opts.maximum; opt != nil {
+		maxv, ok = sequenceInteger(opt.Num, opt.Minus, low, high)
+		if !ok {
+			return nil, moerr.NewInvalidInput(ctx, "MAXVALUE is out of range for sequence type")
+		}
+	}
+
+	start := minv
+	if incr < 0 {
+		start = maxv
+	}
+	if opt := opts.start; opt != nil {
+		start, ok = sequenceInteger(opt.Num, opt.Minus, low, high)
+		if !ok {
+			return nil, moerr.NewInvalidInput(ctx, "STARTVALUE is out of range for sequence type")
+		}
+	}
+	last, called := start, false
+	if prev != nil {
+		last, ok = sequenceInteger(prev.Last, false, low, high)
+		if !ok {
+			return nil, moerr.NewInvalidInput(ctx, "current sequence value is out of range for sequence type")
+		}
+		called = prev.Called
+		if opts.start == nil {
+			start = last
+		} else {
+			// Validate the requested position before the direction rule can
+			// hide an out-of-bounds START. The effective position must fit too.
+			if err := validateSequenceBounds(ctx, minv, maxv, start); err != nil {
+				return nil, err
+			}
+			if incr > 0 {
+				start = max(last, start)
+			} else {
+				start = min(last, start)
 			}
 		}
-	}()
+	}
+	if err := validateSequenceBounds(ctx, minv, maxv, start); err != nil {
+		return nil, err
+	}
 
-	if vecs[0], err = vector.NewConstFixed(typ, startN, 1, proc.Mp()); err != nil {
-		return err
+	// An uncalled value is already pending, including one staged by an
+	// earlier ALTER. Only an issued position needs a step. If it cannot
+	// fit, leave NEXTVAL responsible for exhaustion or cycling.
+	if called {
+		last, ok = function.AdvanceSequence(start, minv, maxv, incr)
+		called = !ok
+	} else if last < minv || last > maxv {
+		last = start
 	}
-	if vecs[1], err = vector.NewConstFixed(typ, minV, 1, proc.Mp()); err != nil {
-		return err
+
+	bat := batch.New(slices.Clone(plan2.Sequence_cols_name))
+	var err error
+	for i, value := range [...]T{last, minv, maxv, start} {
+		bat.Vecs[i], err = vector.NewConstFixed(typ, value, 1, proc.Mp())
+		if err != nil {
+			bat.Clean(proc.Mp())
+			return nil, err
+		}
 	}
-	if vecs[2], err = vector.NewConstFixed(typ, maxV, 1, proc.Mp()); err != nil {
-		return err
-	}
-	if vecs[3], err = vector.NewConstFixed(typ, startN, 1, proc.Mp()); err != nil {
-		return err
-	}
-	if vecs[4], err = vector.NewConstFixed(types.T_int64.ToType(), incr, 1, proc.Mp()); err != nil {
-		return err
-	}
-	if stmt.Cycle {
-		vecs[5], err = vector.NewConstFixed(types.T_bool.ToType(), true, 1, proc.Mp())
-	} else {
-		vecs[5], err = vector.NewConstFixed(types.T_bool.ToType(), false, 1, proc.Mp())
-	}
+	bat.Vecs[4], err = vector.NewConstFixed(types.T_int64.ToType(), incr, 1, proc.Mp())
 	if err != nil {
-		return err
+		bat.Clean(proc.Mp())
+		return nil, err
 	}
-	vecs[6], err = vector.NewConstFixed(types.T_bool.ToType(), false, 1, proc.Mp())
-	return err
-}
-
-func makeAlterSequenceVecs[T constraints.Integer](vecs []*vector.Vector, typ types.Type, proc *process.Process, incr int64, lastV, minV, maxV, startN T, cycle bool) (err error) {
-	defer func() {
+	for i, flag := range [...]bool{opts.cycle, called} {
+		bat.Vecs[5+i], err = vector.NewConstFixed(types.T_bool.ToType(), flag, 1, proc.Mp())
 		if err != nil {
-			for _, v := range vecs {
-				if v != nil {
-					v.Free(proc.Mp())
-				}
-			}
+			bat.Clean(proc.Mp())
+			return nil, err
 		}
-	}()
-
-	if vecs[0], err = vector.NewConstFixed(typ, lastV, 1, proc.Mp()); err != nil {
-		return err
 	}
-	if vecs[1], err = vector.NewConstFixed(typ, minV, 1, proc.Mp()); err != nil {
-		return err
-	}
-	if vecs[2], err = vector.NewConstFixed(typ, maxV, 1, proc.Mp()); err != nil {
-		return err
-	}
-	if vecs[3], err = vector.NewConstFixed(typ, startN, 1, proc.Mp()); err != nil {
-		return err
-	}
-	if vecs[4], err = vector.NewConstFixed(types.T_int64.ToType(), incr, 1, proc.Mp()); err != nil {
-		return err
-	}
-	if vecs[5], err = vector.NewConstFixed(types.T_bool.ToType(), cycle, 1, proc.Mp()); err != nil {
-		return err
-	}
-	vecs[6], err = vector.NewConstFixed(types.T_bool.ToType(), false, 1, proc.Mp())
-	return err
+	bat.SetRowCount(1)
+	return bat, nil
 }
 
-func makeSequenceParam[T constraints.Integer](ctx context.Context, stmt *tree.CreateSequence) (int64, T, T, T, error) {
-	var minValue, maxValue, startNum T
-	incrNum := int64(1)
-	if stmt.IncrementBy != nil {
-		switch stmt.IncrementBy.Num.(type) {
-		case uint64:
-			return 0, 0, 0, 0, moerr.NewInvalidInput(ctx, "incr value's data type is int64")
-		}
-		incrNum = getValue[int64](stmt.IncrementBy.Minus, stmt.IncrementBy.Num)
-	}
-	if incrNum == 0 {
-		return 0, 0, 0, 0, moerr.NewInvalidInput(ctx, "Incr value for sequence must not be 0")
-	}
-
-	if stmt.MinValue == nil {
-		if incrNum > 0 {
-			minValue = 1
-		} else {
-			// Value here is wrong.
-			// We will get real value later.
-			minValue = 0
-		}
-	} else {
-		minValue = getValue[T](stmt.MinValue.Minus, stmt.MinValue.Num)
-	}
-
-	if stmt.MaxValue == nil {
-		// Value here is wrong.
-		// We will get real value later.
-		maxValue = 0
-	} else {
-		maxValue = getValue[T](stmt.MaxValue.Minus, stmt.MaxValue.Num)
-	}
-
-	if stmt.StartWith == nil {
-		// The value may be wrong.
-		if incrNum > 0 {
-			startNum = minValue
-		} else {
-			startNum = maxValue
-		}
-	} else {
-		startNum = getValue[T](stmt.StartWith.Minus, stmt.StartWith.Num)
-	}
-
-	return incrNum, minValue, maxValue, startNum, nil
-}
-
-func makeAlterSequenceParam[T constraints.Integer](ctx context.Context, stmt *tree.AlterSequence, result []interface{}, curval string) (T, int64, T, T, T, bool, error) {
-	var minValue, maxValue, startNum, lastNum T
-	var incrNum int64
-	var cycle bool
-
-	if incr, ok := result[4].(int64); ok {
-		incrNum = incr
-	}
-
-	// if alter increment value
-	if stmt.IncrementBy != nil {
-		switch stmt.IncrementBy.Num.(type) {
-		case uint64:
-			return 0, 0, 0, 0, 0, false, moerr.NewInvalidInput(ctx, "incr value's data type is int64")
-		}
-		incrNum = getValue[int64](stmt.IncrementBy.Minus, stmt.IncrementBy.Num)
-	}
-	if incrNum == 0 {
-		return 0, 0, 0, 0, 0, false, moerr.NewInvalidInput(ctx, "Incr value for sequence must not be 0")
-	}
-
-	// if alter minValue of sequence
-	preMinValue := result[1]
-	if stmt.MinValue != nil {
-		minValue = getValue[T](stmt.MinValue.Minus, stmt.MinValue.Num)
-	} else {
-		minValue = getInterfaceValue[T](preMinValue)
-	}
-
-	// if alter maxValue of sequence
-	preMaxValue := result[2]
-	if stmt.MaxValue != nil {
-		maxValue = getValue[T](stmt.MaxValue.Minus, stmt.MaxValue.Num)
-	} else {
-		maxValue = getInterfaceValue[T](preMaxValue)
-	}
-
-	preLastSeq := result[0]
-	preLastSeqNum := getInterfaceValue[T](preLastSeq)
-	// if alter startWith value of sequence
-	preStartWith := preLastSeqNum
-	if stmt.StartWith != nil {
-		startNum = getValue[T](stmt.StartWith.Minus, stmt.StartWith.Num)
-		if startNum < preStartWith {
-			startNum = preStartWith
-		}
-	} else {
-		startNum = getInterfaceValue[T](preStartWith)
-	}
-	if len(curval) != 0 {
-		lastNum = preLastSeqNum + T(incrNum)
-		if lastNum < startNum+T(incrNum) {
-			lastNum = startNum + T(incrNum)
-		}
-	} else {
-		lastNum = preLastSeqNum
-	}
-
-	// if alter cycle state of sequence
-	preCycle := result[5]
-	if preCycleVal, ok := preCycle.(bool); ok {
-		if stmt.Cycle != nil {
-			cycle = stmt.Cycle.Cycle
-		} else {
-			cycle = preCycleVal
-		}
-	}
-
-	return lastNum, incrNum, minValue, maxValue, startNum, cycle, nil
-}
-
-// Checkout values.
-func valueCheckOut[T constraints.Integer](maxValue, minValue, startNum T, ctx context.Context) error {
+func validateSequenceBounds[T constraints.Integer](ctx context.Context, minValue, maxValue, startNum T) error {
 	if maxValue <= minValue {
 		return moerr.NewInvalidInputf(ctx, "MAXVALUE (%d) of sequence must be bigger than MINVALUE (%d) of it", maxValue, minValue)
 	}
@@ -4802,39 +4988,6 @@ func valueCheckOut[T constraints.Integer](maxValue, minValue, startNum T, ctx co
 		return moerr.NewInvalidInputf(ctx, "STARTVALUE (%d) for sequence must between MINVALUE (%d) and MAXVALUE (%d)", startNum, minValue, maxValue)
 	}
 	return nil
-}
-
-func getValue[T constraints.Integer](minus bool, num any) T {
-	var v T
-	switch num := num.(type) {
-	case uint64:
-		v = T(num)
-	case int64:
-		if minus {
-			v = -T(num)
-		} else {
-			v = T(num)
-		}
-	}
-	return v
-}
-
-func getInterfaceValue[T constraints.Integer](val interface{}) T {
-	switch val := val.(type) {
-	case int16:
-		return T(val)
-	case int32:
-		return T(val)
-	case int64:
-		return T(val)
-	case uint16:
-		return T(val)
-	case uint32:
-		return T(val)
-	case uint64:
-		return T(val)
-	}
-	return 0
 }
 
 func doLockTable(
@@ -5077,6 +5230,12 @@ func getLockBatch(proc *process.Process, accountId uint32, names []string) (*bat
 
 var lockMoDatabase = func(c *Compile, dbName string, lockMode lock.LockMode) error {
 	return lockCatalogRow(c, catalog.MO_DATABASE, []string{dbName}, lockMode)
+}
+
+// LockSubscriptionDatabaseName protects the target name of a subscription
+// during restore, including when the database does not exist yet.
+func LockSubscriptionDatabaseName(storage engine.Engine, proc *process.Process, database string) error {
+	return lockMoDatabase(&Compile{e: storage, proc: proc}, database, lock.LockMode_Exclusive)
 }
 
 var lockMoTable = func(c *Compile, dbName, tblName string, lockMode lock.LockMode) error {

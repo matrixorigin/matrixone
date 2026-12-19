@@ -155,6 +155,7 @@ func buildInsertPlans(
 	objRef *ObjectRef, tableDef *TableDef, lastNodeId int32, ifExistAutoPkCol bool,
 	insertWithoutUniqueKeyMap map[string]bool,
 	ifInsertFromUniqueColMap map[string]bool,
+	repartitionUnchanged bool,
 ) error {
 
 	var err error
@@ -196,21 +197,23 @@ func buildInsertPlans(
 		return err
 	}
 
-	checkColName2Idx := make(map[string]int32, len(tableDef.Cols))
-	for i, col := range tableDef.Cols {
-		checkColName2Idx[tableDef.Name+"."+col.Name] = int32(i)
-	}
-	lastNodeId, err = appendCheckConstraintPlan(
-		builder,
-		bindCtx,
-		tableDef,
-		lastNodeId,
-		0,
-		checkColName2Idx,
-		false,
-	)
-	if err != nil {
-		return err
+	if !repartitionUnchanged {
+		checkColName2Idx := make(map[string]int32, len(tableDef.Cols))
+		for i, col := range tableDef.Cols {
+			checkColName2Idx[tableDef.Name+"."+col.Name] = int32(i)
+		}
+		lastNodeId, err = appendCheckConstraintPlan(
+			builder,
+			bindCtx,
+			tableDef,
+			lastNodeId,
+			0,
+			checkColName2Idx,
+			false,
+		)
+		if err != nil {
+			return err
+		}
 	}
 
 	lastNodeId = appendSinkNode(builder, bindCtx, lastNodeId)
@@ -227,8 +230,9 @@ func buildInsertPlans(
 	var fuzzymessage *OriginTableMessageForFuzzy
 	var alterCopyOpt *plan.AlterCopyOpt
 
-	if dedupOpt := executor.InternalInsertFromContext(builder.compCtx.GetContext()).DedupFor(tableDef.DbName, tableDef.Name); dedupOpt != nil {
-		if executor.InternalInsertFromContext(builder.compCtx.GetContext()).IsCopyTarget(tableDef.DbName, tableDef.Name) {
+	insertOptions := executor.InternalInsertFromContext(builder.compCtx.GetContext())
+	if dedupOpt := insertOptions.DedupFor(tableDef.DbName, tableDef.Name); dedupOpt != nil {
+		if insertOptions.IsCopyTarget(tableDef.DbName, tableDef.Name) {
 			alterCopyOpt = dedupOpt
 		}
 		logutil.Info("internal insert dedup exec",
@@ -1474,7 +1478,9 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 						if err != nil {
 							return err
 						}
-						assertExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", []*Expr{isEmptyExpr, errExpr})
+						assertExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", []*Expr{
+							isEmptyExpr, errExpr, makePlan2StringConstExprWithType(foreignKeyRowIsReferencedAssert),
+						})
 						if err != nil {
 							return err
 						}
@@ -2777,6 +2783,8 @@ func appendJoinNodeForParentFkCheck(builder *QueryBuilder, bindCtx *BindContext,
 						},
 					},
 				}
+				// Compare physical column values, including ENUM ordinals and
+				// SET bitmaps. The SQL-based restore check uses the same values.
 				condExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{leftExpr, rightExpr})
 				if err != nil {
 					return -1, err
@@ -4519,7 +4527,7 @@ func appendLockNode(
 	}
 
 	lockTarget := &plan.LockTarget{
-		RequireExactRows:   builder.requiresExactAccountRows(tableDef.DbName, tableDef.Name),
+		RequireExactRows:   builder.requiresExactCatalogRows(tableDef.DbName, tableDef.Name),
 		TableId:            tableDef.TblId,
 		PrimaryColIdxInBat: int32(pkPos),
 		PrimaryColTyp:      pkTyp,
@@ -5058,17 +5066,26 @@ func IsFkBannedDatabase(db string) bool {
 
 // IsForeignKeyChecksEnabled returns the system variable foreign_key_checks is true or false
 func IsForeignKeyChecksEnabled(ctx CompilerContext) (bool, error) {
-	ignore := ctx.GetContext().Value(defines.IgnoreForeignKey{})
+	return ResolveForeignKeyChecks(ctx.GetContext(), ctx.ResolveVariable)
+}
+
+// ResolveForeignKeyChecks applies the same session policy to plans and direct
+// snapshot clones and restores that bypass the DML binder.
+func ResolveForeignKeyChecks(ctx context.Context, resolve func(string, bool, bool) (any, error)) (bool, error) {
+	ignore := ctx.Value(defines.IgnoreForeignKey{})
 	if ignore != nil {
 		return !ignore.(bool), nil
 	}
 
-	disable := ctx.GetContext().Value(defines.DisableFkCheck{})
+	disable := ctx.Value(defines.DisableFkCheck{})
 	if disable != nil {
 		return !disable.(bool), nil
 	}
 
-	value, err := ctx.ResolveVariable("foreign_key_checks", true, false)
+	if resolve == nil {
+		return true, nil
+	}
+	value, err := resolve("foreign_key_checks", true, false)
 	if err != nil {
 		return false, err
 	}
@@ -5080,7 +5097,7 @@ func IsForeignKeyChecksEnabled(ctx CompilerContext) (bool, error) {
 	} else if v1, ok := value.(int8); ok {
 		return v1 == 1, nil
 	} else {
-		return false, moerr.NewInternalErrorf(ctx.GetContext(), "invalid  %v ", value)
+		return false, moerr.NewInternalErrorf(ctx, "invalid  %v ", value)
 	}
 }
 

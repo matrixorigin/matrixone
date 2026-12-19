@@ -39,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -208,6 +209,11 @@ func (tcc *TxnCompilerContext) DefaultDatabase() string {
 	db := tcc.dbName
 	execCtx := tcc.execCtx
 	tcc.mu.Unlock()
+	if execCtx != nil && execCtx.input != nil && execCtx.input.restoreView != nil {
+		if restoreDatabase := execCtx.input.restoreView.defaultDatabase; restoreDatabase != "" {
+			return restoreDatabase
+		}
+	}
 	// remapdb: when the current database is a remap source, unqualified names
 	// (tables, views, ...) resolve against the destination. USE is deliberately
 	// NOT remapped, so the session's actual current database (database()) stays
@@ -250,6 +256,30 @@ func (tcc *TxnCompilerContext) GetRootSQLMode() (string, bool) {
 		return "", false
 	}
 	return execCtx.input.parserSQLMode, true
+}
+
+// GetRestoreViewSecurityType reports the security type saved for this restore
+// statement. An empty result leaves ordinary CREATE VIEW session semantics in place.
+func (tcc *TxnCompilerContext) GetRestoreViewSecurityType() string {
+	tcc.mu.Lock()
+	defer tcc.mu.Unlock()
+	execCtx := tcc.execCtx
+	if execCtx == nil || execCtx.input == nil || execCtx.input.restoreView == nil {
+		return ""
+	}
+	return execCtx.input.restoreView.securityType
+}
+
+// GetRestoreViewLegacyRightJoinUsingStar reports whether a restored view was
+// persisted before MySQL 8.0 RIGHT JOIN USING star ordering took effect.
+func (tcc *TxnCompilerContext) GetRestoreViewLegacyRightJoinUsingStar() bool {
+	tcc.mu.Lock()
+	defer tcc.mu.Unlock()
+	execCtx := tcc.execCtx
+	if execCtx == nil || execCtx.input == nil || execCtx.input.restoreView == nil {
+		return false
+	}
+	return execCtx.input.restoreView.legacyRightJoinUsingStar
 }
 
 func (tcc *TxnCompilerContext) GetAccountId() (uint32, error) {
@@ -556,10 +586,16 @@ func (tcc *TxnCompilerContext) ResolveById(tableId uint64, snapshot *plan2.Snaps
 		Obj:        returnTableID,
 	}
 	tableDef := plan2.CloneTableDefForPlan(table.GetTableDef(tempCtx), true)
+	if err := plan2.MigrateLegacyCatalogTableDef(tempCtx, tableDef); err != nil {
+		return nil, nil, err
+	}
 	return obj, tableDef, nil
 }
 
 func (tcc *TxnCompilerContext) ResolveSubscriptionTableById(tableId uint64, subMeta *plan.SubscriptionMeta) (*plan2.ObjectRef, *plan2.TableDef, error) {
+	if subMeta != nil && subMeta.QueryDefinition != "" {
+		return nil, nil, moerr.NewNotSupported(tcc.GetContext(), "physical table access for a query publication")
+	}
 	txn := tcc.GetTxnHandler().GetTxn()
 
 	pubContext := tcc.execCtx.reqCtx
@@ -581,22 +617,35 @@ func (tcc *TxnCompilerContext) ResolveSubscriptionTableById(tableId uint64, subM
 		Obj:        returnTableID,
 	}
 	tableDef := plan2.CloneTableDefForPlan(table.GetTableDef(pubContext), true)
+	if err := plan2.MigrateLegacyCatalogTableDef(pubContext, tableDef); err != nil {
+		return nil, nil, err
+	}
 	return obj, tableDef, nil
 }
 
 func (tcc *TxnCompilerContext) Resolve(dbName string, tableName string, snapshot *plan2.Snapshot) (*plan2.ObjectRef, *plan2.TableDef, error) {
-	return tcc.resolveTable(dbName, tableName, snapshot, nil)
+	return tcc.resolveTable(dbName, tableName, snapshot, nil, true)
 }
 
 // ResolvePublishedViewRelation uses ordinary resolution and reports whether the
 // relation came from a non-subscription database in the effective binder context.
 func (tcc *TxnCompilerContext) ResolvePublishedViewRelation(dbName, tableName string, snapshot *plan2.Snapshot) (*plan2.ObjectRef, *plan2.TableDef, bool, error) {
 	var local bool
-	ref, def, err := tcc.resolveTable(dbName, tableName, snapshot, &local)
+	ref, def, err := tcc.resolveTable(dbName, tableName, snapshot, &local, true)
 	return ref, def, local, err
 }
 
-func (tcc *TxnCompilerContext) resolveTable(dbName, tableName string, snapshot *plan2.Snapshot, local *bool) (*plan2.ObjectRef, *plan2.TableDef, error) {
+// ResolveForAlterCopy exposes the persisted bindings so the COPY planner can
+// identify materialized values whose definitions need recomputing.
+func (tcc *TxnCompilerContext) ResolveForAlterCopy(dbName, tableName string) (*plan2.ObjectRef, *plan2.TableDef, error) {
+	return tcc.ResolveUnnormalizedTable(dbName, tableName, nil)
+}
+
+func (tcc *TxnCompilerContext) ResolveUnnormalizedTable(dbName, tableName string, snapshot *plan2.Snapshot) (*plan2.ObjectRef, *plan2.TableDef, error) {
+	return tcc.resolveTable(dbName, tableName, snapshot, nil, false)
+}
+
+func (tcc *TxnCompilerContext) resolveTable(dbName, tableName string, snapshot *plan2.Snapshot, local *bool, normalize bool) (*plan2.ObjectRef, *plan2.TableDef, error) {
 	start := time.Now()
 	defer func() {
 		end := time.Since(start).Seconds()
@@ -639,6 +688,11 @@ func (tcc *TxnCompilerContext) resolveTable(dbName, tableName string, snapshot *
 		return nil, nil, nil
 	}
 	tableDef := plan2.CloneTableDefForPlan(table.GetTableDef(ctx), true)
+	if normalize {
+		if err := plan2.MigrateLegacyCatalogTableDef(ctx, tableDef); err != nil {
+			return nil, nil, err
+		}
+	}
 	tableDef.IsTemporary = isTmpTable
 
 	// convert
@@ -663,6 +717,10 @@ func (tcc *TxnCompilerContext) resolveTable(dbName, tableName string, snapshot *
 		}
 	}
 	return obj, tableDef, nil
+}
+
+func (tcc *TxnCompilerContext) ResolveInvisibleIndexNames(ref *plan.ObjectRef, snapshot *plan.Snapshot) ([]string, error) {
+	return compile.ResolveInvisibleIndexNames(tcc.GetContext(), tcc.GetProcess(), ref, snapshot)
 }
 
 func (tcc *TxnCompilerContext) ResolveIndexTableByRef(
@@ -711,6 +769,9 @@ func (tcc *TxnCompilerContext) ResolveIndexTableByRef(
 	}
 
 	tableDef := plan2.CloneTableDefForPlan(table.GetTableDef(ctx), true)
+	if err := plan2.MigrateLegacyCatalogTableDef(ctx, tableDef); err != nil {
+		return nil, nil, err
+	}
 	if tableDef.IsTemporary {
 		tableDef.Name = tblName
 	}
@@ -1229,7 +1290,13 @@ func (tcc *TxnCompilerContext) GetQueryResultMeta(uuid string) ([]*plan.ColDef, 
 }
 
 func (tcc *TxnCompilerContext) GetSubscriptionMeta(dbName string, snapshot *plan2.Snapshot) (*plan.SubscriptionMeta, error) {
-	return tcc.getSubscriptionMetadata(dbName, snapshot, nil)
+	return tcc.getSubscriptionMetadata(dbName, snapshot, nil, false)
+}
+
+// GetPublishedViewBindingSubscriptionMeta keeps the TABLE mapping on the
+// data snapshot for the protected binder's separate authorization checks.
+func (tcc *TxnCompilerContext) GetPublishedViewBindingSubscriptionMeta(dbName string, snapshot *plan2.Snapshot) (*plan.SubscriptionMeta, error) {
+	return tcc.getSubscriptionMetadata(dbName, snapshot, nil, true)
 }
 
 func (tcc *TxnCompilerContext) GetSubscriptionShowMetadata(dbName string, snapshot *plan2.Snapshot, withOwners bool) (*plan.SubscriptionMeta, uint64, map[uint32]string, error) {
@@ -1240,8 +1307,8 @@ func (tcc *TxnCompilerContext) GetSubscriptionShowMetadata(dbName string, snapsh
 		return sub, 0, nil, err
 	}
 	var sourceID uint64
-	sub, err := tcc.getSubscriptionMetadata(dbName, snapshot, &sourceID)
-	if err != nil || sub == nil || sub.Tables == pubsub.TableAll || sourceID == 0 || !withOwners {
+	sub, err := tcc.getSubscriptionMetadata(dbName, snapshot, &sourceID, false)
+	if err != nil || sub == nil || sub.GetQueryDefinition() != "" || sub.Tables == pubsub.TableAll || sourceID == 0 || !withOwners {
 		return sub, sourceID, nil, err
 	}
 
@@ -1271,7 +1338,7 @@ func (tcc *TxnCompilerContext) GetSubscriptionShowMetadata(dbName string, snapsh
 	return sub, sourceID, owners, nil
 }
 
-func (tcc *TxnCompilerContext) getSubscriptionMetadata(dbName string, snapshot *plan2.Snapshot, source *uint64) (*plan.SubscriptionMeta, error) {
+func (tcc *TxnCompilerContext) getSubscriptionMetadata(dbName string, snapshot *plan2.Snapshot, source *uint64, viewBinding bool) (*plan.SubscriptionMeta, error) {
 	start := time.Now()
 	defer func() {
 		v2.GetSubMetaDurationHistogram.Observe(time.Since(start).Seconds())
@@ -1289,7 +1356,7 @@ func (tcc *TxnCompilerContext) getSubscriptionMetadata(dbName string, snapshot *
 
 	bh := tcc.getOrCreateBackExec(tempCtx)
 	bh.ClearExecResultSet()
-	return getSubscriptionMetaWithSource(tempCtx, dbName, tcc.GetSession(), txn, bh, source)
+	return getSubscriptionMetaWithSource(tempCtx, dbName, tcc.GetSession(), txn, bh, source, viewBinding)
 }
 
 func (tcc *TxnCompilerContext) CheckSubscriptionValid(subName, accName, pubName string) error {

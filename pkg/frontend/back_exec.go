@@ -57,10 +57,27 @@ type backExec struct {
 	statsArray *statistic.StatsArray
 }
 
+// A decorator can implement UnwrapBackgroundExec to expose the session state
+// of the executor that actually runs its statements. Callers still execute
+// statements on the outer BackgroundExec.
+func unwrapBackgroundExec(bh BackgroundExec) BackgroundExec {
+	for {
+		wrapper, ok := bh.(interface{ UnwrapBackgroundExec() BackgroundExec })
+		if !ok {
+			return bh
+		}
+		bh = wrapper.UnwrapBackgroundExec()
+	}
+}
+
 type backExecProcessHook func(context.Context, *process.Process) error
 
-type backgroundExecRowCount interface {
+type backgroundExecAffectedRows interface {
 	GetLastAffectedRows() int64
+}
+
+type backgroundExecRowCount interface {
+	backgroundExecAffectedRows
 	SetLastAffectedRows(int64)
 }
 
@@ -200,6 +217,18 @@ func (back *backExec) exec(ctx context.Context, sql string, sqlMode string, useS
 	if len(statements) > 1 {
 		return moerr.NewInternalErrorf(ctx, "Exec() can run one statement at one time. but get '%d' statements now, sql = %s", len(statements), sql)
 	}
+	restoreView, _ := ctx.Value(restoreViewCreationKey{}).(*restoreViewCreationSettings)
+	if restoreView != nil {
+		if len(statements) == 0 {
+			return moerr.NewInternalError(ctx, "expected a stored CREATE VIEW statement")
+		}
+		if _, ok := statements[0].(*tree.CreateView); !ok {
+			return moerr.NewInternalError(ctx, "expected a stored CREATE VIEW statement")
+		}
+		// Move the settings to this statement's input so nested background
+		// statements cannot inherit them from the request context.
+		ctx = context.WithValue(ctx, restoreViewCreationKey{}, (*restoreViewCreationSettings)(nil))
+	}
 	// uncomment this to enable backExec export data to CSV file.
 	//
 	//if st, ok := statements[0].(*tree.Select); ok && st != nil && st.Ep != nil {
@@ -245,6 +274,7 @@ func (back *backExec) exec(ctx context.Context, sql string, sqlMode string, useS
 		stmt:             statement,
 		parserSQLMode:    sqlMode,
 		useParserSQLMode: useSQLMode,
+		restoreView:      restoreView,
 		isRestore:        isRestore,
 	}
 	execCtx := ExecCtx{
@@ -694,10 +724,6 @@ func executeStmtInBack(backSes *backSession,
 		if err != nil {
 			return
 		}
-		// if the droped database is the same as the one in use, database must be reseted to empty.
-		if string(st.Name) == backSes.GetDatabaseName() {
-			backSes.SetDatabaseName("")
-		}
 	}
 
 	cmpBegin = time.Now()
@@ -735,6 +761,9 @@ func executeStmtInBack(backSes *backSession,
 		if err = checkProcedureProtectedWrites(execCtx.reqCtx, backSes, execCtx.stmt, cw.Plan()); err != nil {
 			return err
 		}
+	}
+	if st, ok := execCtx.stmt.(*tree.DropDatabase); ok && string(st.Name) == backSes.GetDatabaseName() {
+		backSes.SetDatabaseName("")
 	}
 	switch execCtx.stmt.StmtKind().ExecLocation() {
 	case tree.EXEC_IN_FRONTEND:
@@ -933,7 +962,7 @@ func executeStmtInSameSession(
 	ses *Session,
 	execCtx *ExecCtx,
 	stmt tree.Statement,
-	preparedExpression bool,
+	preparedExpression, isDoExpression bool,
 	output outputCallBackFunc,
 ) error {
 	ses.EnterFPrint(FPExecStmtInSameSession)
@@ -976,6 +1005,7 @@ func executeStmtInSameSession(
 		remapDb:              execCtx.remapDb,
 		isInternalInput:      true,
 		isSetExpression:      true,
+		isDoExpression:       isDoExpression,
 		isPreparedExpression: preparedExpression,
 	})
 }
@@ -1082,6 +1112,7 @@ type backSession struct {
 	currentRoleContext process.CurrentRoleContext
 	feSessionImpl
 	parentBackSession *backSession
+	procedureReadOnly bool
 	protectedPolicy   *derivedProtectedPolicy
 	// Internal background work does not share a client's procedure scope.
 	procedure *procedureExecutionScope
@@ -1623,6 +1654,9 @@ type SqlHelper struct {
 }
 
 func (sh *SqlHelper) CheckDatabaseWrite(ctx context.Context, db string) error {
+	if readOnlyTxn(sh.ses) {
+		return moerr.NewCantExecuteInReadOnlyTransaction(ctx)
+	}
 	allowed, err := checkProtectedDatabaseWrite(ctx, sh.ses, db)
 	if err != nil {
 		return err
