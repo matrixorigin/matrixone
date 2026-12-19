@@ -749,3 +749,25 @@ func TestEvaluateConstantExpressionKernelFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestConstantFoldSelectedText(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	typ := types.New(types.T_varbinary, 32, 0)
+	text := makeConstantCastExpr(t, "cast", types.New(types.T_varchar, 32, 0), typ, "中a")
+	bin := makeConstantCastExpr(t, "cast", types.New(types.T_varchar, 32, 0), typ, "中a")
+	bin.GetF().SyntaxExplicitCast = true
+	f, err := function.GetFunctionByName(proc.Ctx, "coalesce", []types.Type{typ, typ})
+	require.NoError(t, err)
+	coalesce := func(a, b *plan.Expr) *plan.Expr {
+		return &plan.Expr{Typ: typ.PlanType(), Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{Obj: f.GetEncodedOverloadID(), ObjName: "coalesce"}, Args: []*plan.Expr{a, b}}}}
+	}
+	col := &plan.Expr{Typ: typ.PlanType(), Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}
+	mixed := coalesce(col, coalesce(text, bin))
+	folded := NewConstantFold(false).constantFold(mixed, proc)
+	require.NotNil(t, folded.GetF())
+	lit := folded.GetF().Args[1].GetLit()
+	require.NotNil(t, lit)
+	require.Equal(t, "中a", lit.GetSval())
+	require.Equal(t, plan.StringLiteralForm_STRING_LITERAL_TEXT, lit.LiteralForm)
+	require.NotEqual(t, plan.StringLiteralForm_STRING_LITERAL_TEXT, bin.GetLit().GetLiteralForm())
+}

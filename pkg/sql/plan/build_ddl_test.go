@@ -2089,6 +2089,30 @@ func TestGenViewTableDefPersistsExpandedStarSelectList(t *testing.T) {
 	require.ErrorContains(t, err, "column n_extra does not exist")
 }
 
+func TestGenViewTableDefPersistsExpandedStarInsideUnpivot(t *testing.T) {
+	const rootSQL = "create view v_unpivot as select u.k, u.v from (select * from nation) s unpivot (v for k in (n_nationkey, n_regionkey)) u"
+	ctx := &rootSQLCompilerContext{
+		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		rootSQL:             rootSQL,
+	}
+	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, rootSQL, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	built, err := BuildPlan(ctx, stmt, false, nil)
+	require.NoError(t, err)
+	tableDef := built.GetDdl().GetCreateView().GetTableDef()
+	var viewData ViewData
+	require.NoError(t, json.Unmarshal([]byte(tableDef.GetViewSql().GetView()), &viewData))
+	require.NotContains(t, viewData.Definition, "*")
+	require.Contains(t, viewData.Definition, "`nation`.`n_nationkey`")
+	require.Contains(t, viewData.Definition, "`nation`.`n_regionkey`")
+
+	replayed, err := buildOneQuery(t, ctx, viewData.Definition, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"k", "v"}, replayed.GetQuery().GetHeadings())
+}
+
 func TestGenViewTableDefPersistsExpandedStarForMultiStatementRootSQL(t *testing.T) {
 	const rootSQL = "create view v_star_multi as select * from nation; select 1"
 	ctx := &rootSQLCompilerContext{
@@ -5968,6 +5992,28 @@ func TestBuildIndexRejectsTextBlobPlainIndex(t *testing.T) {
 		"CREATE TABLE blob_comp_pk_err (b BLOB, id INT, PRIMARY KEY(b, id));",
 	}
 	runTestShouldError(mock, t, sqlerrs)
+}
+
+func TestBuildSecondaryIndexPersistsDeclaredKeyPartOrder(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	logicPlan, err := runOneStmt(mock, t, "CREATE TABLE index_order (id INT PRIMARY KEY, a VARCHAR(12), b INT, c INT, "+
+		"INDEX ordered (a(4) DESC, b ASC, c), UNIQUE INDEX ordered_unique (b ASC, c DESC), INDEX default_order (b))")
+	require.NoError(t, err)
+	indexes := logicPlan.GetDdl().GetCreateTable().GetTableDef().GetIndexes()
+	require.Len(t, indexes, 3)
+	expected := map[string]string{"ordered": "DAA", "ordered_unique": "AD", "default_order": ""}
+	for _, idx := range indexes {
+		var order string
+		if idx.IndexAlgoParams != "" {
+			params, err := catalog.IndexParamsStringToMap(idx.IndexAlgoParams)
+			require.NoError(t, err)
+			order = params[catalog.IndexAlgoParamKeyPartOrder]
+		}
+		require.Equal(t, expected[idx.IndexName], order, idx.IndexName)
+		if idx.IndexName == "ordered" {
+			require.Equal(t, map[string]int{"a": 4}, catalog.IndexPrefixLengthsFromParams(idx.IndexAlgoParams))
+		}
+	}
 }
 
 func TestBuildRegularSecondaryIndexPersistsPrefixLengths(t *testing.T) {

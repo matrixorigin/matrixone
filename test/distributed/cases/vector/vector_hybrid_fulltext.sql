@@ -3,8 +3,9 @@
 -- the vector index and post-filters its candidates, so a selective MATCH can return
 -- fewer than k rows; hnsw uses both indexes and searches only the MATCH hits (PRE, a
 -- SEMI join with a membership runtime filter); cagra and ivfpq use the fulltext index and
--- sort its hits exactly. With a query vector from a provider row, hnsw sorts the hits
--- exactly. A MATCH only in the projection is sorted exactly by every algorithm. Each EXPLAIN asserts which index scans the plan has. A subset claim counts
+-- sort its hits exactly. With a query vector from a provider row, hnsw and ivfflat search
+-- per row with the MATCH hits' membership (#34376). A MATCH only in the projection is
+-- sorted exactly by every algorithm. Each EXPLAIN asserts which index scans the plan has. A subset claim counts
 -- returned rows outside the exact matching set (expected 0). An exactness claim is
 -- followed by the same query on t_ref_*, the same rows with only the fulltext index.
 drop database if exists hybrid_ft_vec;
@@ -257,14 +258,14 @@ select d.id from t_ref_ft2 d join query_vectors q on q.name = 'hi' where match(d
 -- query vector from a single-row provider, ft + hnsw
 -- @separator:table
 -- @regex("Fulltext Index Scan on", true)
--- @regex("Vector Index Scan on", false)
+-- @regex("Vector Index Scan on", true)
 explain select d.id from t_ft_hnsw d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;
 select d.id from t_ft_hnsw d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;
 select d.id from t_ref_ft d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;
 -- query vector from a single-row provider, ft2 + hnsw
 -- @separator:table
 -- @regex("Fulltext Index Scan on", true)
--- @regex("Vector Index Scan on", false)
+-- @regex("Vector Index Scan on", true)
 explain select d.id from t_ft2_hnsw d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;
 select d.id from t_ft2_hnsw d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;
 select d.id from t_ref_ft2 d join query_vectors q on q.name = 'hi' where match(d.body) against('needle') order by l2_distance(d.v, q.v) limit 3;

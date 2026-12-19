@@ -719,6 +719,9 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 	}
 	var localCTEHaving *plan.Expr
 	if subquery.Typ == plan.SubqueryRef_SCALAR && subquery.Child == nil {
+		if group := builder.singletonScalarTextGroup(subID); group != nil {
+			replaceEffectlessAggWithProject(group, group.GroupBy)
+		}
 		localCTEHaving, err = builder.detachCorrelatedCountHaving(subID, subCtx)
 		if err != nil {
 			return 0, nil, err

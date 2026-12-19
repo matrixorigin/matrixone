@@ -22,7 +22,6 @@
 
 #ifdef MO_CL_CUDA
 
-#include <stdio.h>
 #include <string.h>
 
 #include "l2distance.h"
@@ -56,7 +55,7 @@ static bool gpuShape(const XCVector *v, int64_t n, bool *isConst, int64_t *vecSz
     return true;
 }
 
-static int32_t l2_cuda(XCVector *in, int32_t nIn, XCVector *out, int32_t nOut,
+static int32_t l2_cuda(XCContext *ctx, XCVector *in, int32_t nIn, XCVector *out, int32_t nOut,
                        uint8_t oid, bool sq) {
     int32_t rc = xc_l2_check(in, nIn, out, nOut, oid);
     if (rc != XC_OK) {
@@ -82,9 +81,7 @@ static int32_t l2_cuda(XCVector *in, int32_t nIn, XCVector *out, int32_t nOut,
         }
         if (crc != 0) {
             /* errBuf is a length byte followed by the CUDA message. */
-            char msg[300];
-            snprintf(msg, sizeof(msg), "cuda_l2distance %d: %.*s", crc, (int)errBuf[0], (const char *)errBuf + 1);
-            xc_set_err_detail(msg);
+            xc_ctx_error(ctx, "cuda_l2distance %d: %.*s", crc, (int)errBuf[0], (const char *)errBuf + 1);
             return XC_ERR_RUNTIME;
         }
         return XC_OK;
@@ -92,20 +89,20 @@ static int32_t l2_cuda(XCVector *in, int32_t nIn, XCVector *out, int32_t nOut,
     return oid == XC_T_array_float32 ? xc_l2_f32_loop(in, out, sq) : xc_l2_f64_loop(in, out, sq);
 }
 
-XC_EXPORT int32_t XCall_l2distance_f32_cuda(XCVector *in, int32_t nIn, XCVector *out, int32_t nOut) {
-    return l2_cuda(in, nIn, out, nOut, XC_T_array_float32, false);
+XC_EXPORT int32_t XCall_l2distance_f32_cuda(XCContext *ctx, XCVector *in, int32_t nIn, XCVector *out, int32_t nOut) {
+    return l2_cuda(ctx, in, nIn, out, nOut, XC_T_array_float32, false);
 }
 
-XC_EXPORT int32_t XCall_l2distance_f64_cuda(XCVector *in, int32_t nIn, XCVector *out, int32_t nOut) {
-    return l2_cuda(in, nIn, out, nOut, XC_T_array_float64, false);
+XC_EXPORT int32_t XCall_l2distance_f64_cuda(XCContext *ctx, XCVector *in, int32_t nIn, XCVector *out, int32_t nOut) {
+    return l2_cuda(ctx, in, nIn, out, nOut, XC_T_array_float64, false);
 }
 
-XC_EXPORT int32_t XCall_l2distance_sq_f32_cuda(XCVector *in, int32_t nIn, XCVector *out, int32_t nOut) {
-    return l2_cuda(in, nIn, out, nOut, XC_T_array_float32, true);
+XC_EXPORT int32_t XCall_l2distance_sq_f32_cuda(XCContext *ctx, XCVector *in, int32_t nIn, XCVector *out, int32_t nOut) {
+    return l2_cuda(ctx, in, nIn, out, nOut, XC_T_array_float32, true);
 }
 
-XC_EXPORT int32_t XCall_l2distance_sq_f64_cuda(XCVector *in, int32_t nIn, XCVector *out, int32_t nOut) {
-    return l2_cuda(in, nIn, out, nOut, XC_T_array_float64, true);
+XC_EXPORT int32_t XCall_l2distance_sq_f64_cuda(XCContext *ctx, XCVector *in, int32_t nIn, XCVector *out, int32_t nOut) {
+    return l2_cuda(ctx, in, nIn, out, nOut, XC_T_array_float64, true);
 }
 
 #endif /* MO_CL_CUDA */

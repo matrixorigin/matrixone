@@ -30,7 +30,7 @@ import (
 
 func udaDependentsResult(rows [][]interface{}) *MysqlResultSet {
 	mrs := &MysqlResultSet{}
-	for _, name := range []string{"db", "name", "body"} {
+	for _, name := range []string{"db", "name", "body", "language"} {
 		col := &MysqlColumn{}
 		col.SetName(name)
 		mrs.AddColumn(col)
@@ -50,12 +50,24 @@ func TestUdaDependents(t *testing.T) {
 		`"result":{"oid":31}}`
 	noResult := `{"definition_schema_version":1,"stype":[{"oid":23}],` +
 		`"sfunc":{"builtin":"+"},"finalfunc":{"db":"e","name":"fin","arg_types":["double","bigint"]}}`
+	moving := `{"definition_schema_version":1,"stype":[{"oid":31}],"sfunc":{"builtin":"+"},"result":{"oid":31},` +
+		`"moving":{"stype":[{"oid":31},{"oid":23}],` +
+		`"sfunc":{"db":"d","name":"mstep","arg_types":["double","bigint","double"]},` +
+		`"invfunc":{"db":"d","name":"unstep","arg_types":["double","bigint","double"]},` +
+		`"finalfunc":{"db":"e","name":"mfin","arg_types":["double","bigint"]}}}`
+	// A callback table function of (bigint, bigint) returning (n bigint).
+	series := `{"definition_schema_version":1,"stype":[{"oid":23},{"oid":23}],"columns":[{"oid":23}],` +
+		`"initfunc":{"db":"d","name":"sinit","arg_types":["bigint","bigint"]},` +
+		`"nextfunc":{"db":"d","name":"snext","arg_types":["bigint","bigint"]}}`
 	bh := &backgroundExecTest{}
 	bh.init()
 	bh.sql2result[udaDependentsSQL] = udaDependentsResult([][]interface{}{
-		{"d", "agg", step},
-		{"d", "old", noResult},
-		{"d", "broken", "{not json"},
+		{"d", "agg", step, "aggregate"},
+		{"d", "mov", moving, "aggregate"},
+		{"d", "old", noResult, "aggregate"},
+		{"d", "broken", "{not json", "aggregate"},
+		{"d", "series", series, "callback"},
+		{"d", "tbroken", "{not json", "callback"},
 	})
 
 	deps, err := udaDependents(ctx, bh, "d", "STEP", []string{"double", "bigint", "double"})
@@ -85,6 +97,37 @@ func TestUdaDependents(t *testing.T) {
 	require.NoError(t, checkUdaDependentsOnReplace(ctx, bh, "e", "fin", fin, []types.Type{types.T_float64.ToType()}))
 	err = checkUdaDependentsOnReplace(ctx, bh, "e", "fin", fin, []types.Type{types.T_int64.ToType()})
 	require.ErrorContains(t, err, "is the FINALFUNC of aggregate d.agg")
+
+	// A moving definition's functions: MSFUNC and MINVFUNC return its
+	// state, MFINALFUNC the aggregate's result.
+	sig := []string{"double", "bigint", "double"}
+	deps, err = udaDependents(ctx, bh, "d", "unstep", sig)
+	require.NoError(t, err)
+	require.Len(t, deps, 1)
+	require.Equal(t, "MINVFUNC", deps[0].role)
+	err = checkUdaDependentsOnDrop(ctx, bh, "d", "mstep", sig)
+	require.ErrorContains(t, err, "is the MSFUNC of aggregate d.mov")
+	require.NoError(t, checkUdaDependentsOnReplace(ctx, bh, "d", "unstep", sig, state))
+	err = checkUdaDependentsOnReplace(ctx, bh, "d", "unstep", sig, state[:1])
+	require.ErrorContains(t, err, "is the MINVFUNC of aggregate d.mov")
+	require.NoError(t, checkUdaDependentsOnReplace(ctx, bh, "e", "mfin", fin, state[:1]))
+	err = checkUdaDependentsOnReplace(ctx, bh, "e", "mfin", fin, state[1:])
+	require.ErrorContains(t, err, "is the MFINALFUNC of aggregate d.mov")
+
+	// A callback table function's INITFUNC returns its state; its NEXTFUNC
+	// whether it yields a row, the row and the next state.
+	pair := []string{"bigint", "bigint"}
+	err = checkUdaDependentsOnDrop(ctx, bh, "d", "snext", pair)
+	require.ErrorContains(t, err, "is the NEXTFUNC of table function d.series; drop the table function first")
+	i64 := types.T_int64.ToType()
+	require.NoError(t, checkUdaDependentsOnReplace(ctx, bh, "d", "sinit", pair, []types.Type{i64, i64}))
+	err = checkUdaDependentsOnReplace(ctx, bh, "d", "sinit", pair, []types.Type{i64})
+	require.ErrorContains(t, err, "is the INITFUNC of table function d.series")
+	require.NoError(t, checkUdaDependentsOnReplace(ctx, bh, "d", "snext", pair,
+		[]types.Type{types.T_bool.ToType(), i64, i64, i64}))
+	err = checkUdaDependentsOnReplace(ctx, bh, "d", "snext", pair,
+		[]types.Type{types.T_bool.ToType(), types.T_int32.ToType(), i64, i64})
+	require.ErrorContains(t, err, "REPLACE cannot change what it returns")
 }
 
 func TestUdaCatalogHelpers(t *testing.T) {
@@ -127,34 +170,44 @@ func TestIsUda(t *testing.T) {
 	t.Cleanup(func() { NewBackgroundExec = previous })
 	compiler := &TxnCompilerContext{execCtx: &ExecCtx{reqCtx: ctx, ses: ses}}
 
-	_, aggregateSQL := udfCatalogLookupKind(ctx, nil, "my_sum", "app", true)
-	_, scalarSQL := udfCatalogLookup(ctx, nil, "my_sum", "app")
-	require.Contains(t, aggregateSQL, "language = 'aggregate'")
-	require.Contains(t, scalarSQL, "language != 'aggregate'")
-	background.sql2result[aggregateSQL] = resolveUdfCatalogResult(
-		[]string{"function_id", "args", "body", "language", "rettype", "db", "modified_time", "sql_mode"},
-		[]interface{}{int64(9), `[{"name":"x","type":"bigint"}]`, "{}", "aggregate", "bigint", "app", "2026-12-14 00:00:00", ""},
-	)
+	aggregate := catalogTestRoutine{id: 9, args: `[{"name":"x","type":"bigint"}]`, body: "{}", language: "aggregate", rettype: "bigint", db: "app", modified: "2026-12-14 00:00:00"}
+	mySumSQL := catalogSQLOf(t, compiler, "my_sum", "app")
+	background.sql2result[mySumSQL] = routineCatalogReadResult(aggregate)
 	found, err := compiler.IsUda("my_sum", "app")
 	require.NoError(t, err)
 	require.True(t, found)
-	require.True(t, background.hasExecuted(aggregateSQL))
+	require.True(t, background.hasExecuted(mySumSQL))
 
-	_, otherSQL := udfCatalogLookupKind(ctx, nil, "other", "app", true)
-	background.sql2result[otherSQL] = &MysqlResultSet{}
+	// A name of another kind of routine, and no routine.
+	scalar := aggregate
+	scalar.language = "sql"
+	background.sql2result[catalogSQLOf(t, compiler, "scalar", "app")] = routineCatalogReadResult(scalar)
+	found, err = compiler.IsUda("scalar", "app")
+	require.NoError(t, err)
+	require.False(t, found)
+	background.sql2result[catalogSQLOf(t, compiler, "other", "app")] = &MysqlResultSet{}
 	found, err = compiler.IsUda("other", "app")
 	require.NoError(t, err)
 	require.False(t, found)
 
+	// An older catalog is read as before.
+	readRoutinesLegacy(t, background, compiler, "old", "app")
+	_, oldSQL := udfCatalogLookupKind(ctx, nil, "old", "app", true)
+	background.sql2result[oldSQL] = routineCatalogReadResult(aggregate)
+	found, err = compiler.IsUda("old", "app")
+	require.NoError(t, err)
+	require.True(t, found)
+
 	// An account being created has no catalog of routines yet; any other
 	// error is the caller's.
+	missing := moerr.NewNoSuchTableNoCtx("mo_catalog", "mo_user_defined_function")
+	background.sql2err[catalogSQLOf(t, compiler, "f", "new")] = missing
 	_, newSQL := udfCatalogLookupKind(ctx, nil, "f", "new", true)
-	background.sql2err[newSQL] = moerr.NewNoSuchTableNoCtx("mo_catalog", "mo_user_defined_function")
+	background.sql2err[newSQL] = missing
 	found, err = compiler.IsUda("f", "new")
 	require.NoError(t, err)
 	require.False(t, found)
-	_, brokenSQL := udfCatalogLookupKind(ctx, nil, "f", "broken", true)
-	background.sql2err[brokenSQL] = moerr.NewInternalErrorNoCtx("boom")
+	background.sql2err[catalogSQLOf(t, compiler, "f", "broken")] = moerr.NewInternalErrorNoCtx("boom")
 	_, err = compiler.IsUda("f", "broken")
 	require.ErrorContains(t, err, "boom")
 

@@ -140,11 +140,21 @@ func (exec *groupAggExec) SaveIntermediateResult(cnt int64, flags [][]uint8, wri
 	return exec.aggExec.SaveIntermediateResult(cnt, flags, writer)
 }
 
-func (exec *groupAggExec) SaveIntermediateResultOfChunk(chunk int, writer io.Writer) error {
+func (exec *groupAggExec) PartialColumns(chunk int, vecs []*vector.Vector, mp *mpool.MPool) error {
 	if err := exec.syncPartial(); err != nil {
 		return err
 	}
-	return exec.aggExec.SaveIntermediateResultOfChunk(chunk, writer)
+	return exec.aggExec.PartialColumns(chunk, vecs, mp)
+}
+
+func (exec *groupAggExec) LoadPartial(vecs []*vector.Vector, mp *mpool.MPool) error {
+	if err := exec.aggExec.LoadPartial(vecs, mp); err != nil {
+		return err
+	}
+	if exec.spiller != nil {
+		exec.spiller.Free()
+	}
+	return nil
 }
 
 func (exec *groupAggExec) SaveSpillIntermediateRows(chunk int, rows []int64, writer io.Writer) error {

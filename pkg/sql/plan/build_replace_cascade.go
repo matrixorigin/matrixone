@@ -183,11 +183,12 @@ func (builder *QueryBuilder) buildCyclicReplaceCascade(
 				OnList: predicates, BindingTags: []int32{childTag},
 				ProjectList: cascadeTableProjection(child.def, childTag),
 			}, bindCtx)
-			childRows, err = appendRecursiveCascadeLockNode(builder, bindCtx,
-				&dmlPlanCtx{objRef: child.ref, tableDef: child.def, sourceTag: childTag}, childRows)
+			lockCtx := &dmlPlanCtx{objRef: child.ref, tableDef: child.def, sourceTag: childTag}
+			childRows, err = appendRecursiveCascadeLockNode(builder, bindCtx, lockCtx, childRows)
 			if err != nil {
 				return err
 			}
+			childTag = lockCtx.sourceTag
 			member := builder.appendNode(&Node{
 				NodeType: plan.Node_PROJECT, Children: []int32{childRows}, BindingTags: []int32{cteTag},
 				ProjectList: []*Expr{MakePlan2Uint64ConstExprWithType(child.def.TblId),

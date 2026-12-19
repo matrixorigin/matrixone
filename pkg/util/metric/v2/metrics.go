@@ -287,6 +287,7 @@ func initRPCMetrics() {
 	registry.MustRegister(rpcClientActiveGauge)
 
 	registry.MustRegister(rpcBackendConnectDurationHistogram)
+	registry.MustRegister(rpcBackendConnectAttemptDurationHistogram)
 	registry.MustRegister(rpcWriteDurationHistogram)
 	registry.MustRegister(rpcWriteLatencyDurationHistogram)
 	registry.MustRegister(rpcBackendDoneDurationHistogram)

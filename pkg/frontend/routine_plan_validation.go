@@ -85,7 +85,24 @@ func cachedRoutinePlanDependenciesCurrent(ses *Session, cached *cachedPlan) bool
 			return false
 		}
 	}
+	if len(cached.plans) == 1 {
+		// No other statement of the input runs between this check and the
+		// statement's own: it need not read the catalog again.
+		ses.routineCheckedPlan = cached.plans[0]
+	}
 	return true
+}
+
+// takeRoutineCheckedPlan reports whether the cache lookup has just validated
+// the routine dependencies of p, and forgets it.
+func takeRoutineCheckedPlan(ses FeSession, p *planpb.Plan) bool {
+	session, ok := ses.(*Session)
+	if !ok || session.routineCheckedPlan == nil {
+		return false
+	}
+	checked := session.routineCheckedPlan == p
+	session.routineCheckedPlan = nil
+	return checked
 }
 
 func routinePlanDependencies(p *planpb.Plan) ([]*planpb.RoutinePlanDependency, error) {
@@ -252,12 +269,52 @@ func validateRoutinePlanDependencies(ctx context.Context, ses FeSession, p *plan
 	if catalogResult == nil {
 		return true, nil
 	}
+	if catalogResult.GetRowCount() > maxRoutineNamespaceRows {
+		return true, nil
+	}
+	wanted := make(map[uint64]struct{}, len(ids))
+	for _, id := range ids {
+		wanted[id] = struct{}{}
+	}
+	members := make([]routineNamespaceMember, 0, catalogResult.GetRowCount())
 	states := make(map[uint64]routinePlanCatalogState, len(rows))
 	if catalogResult.GetRowCount() != 0 {
 		for row := uint64(0); row < catalogResult.GetRowCount(); row++ {
 			id, getErr := catalogResult.GetUint64(ctx, row, 0)
 			if getErr != nil {
 				return false, getErr
+			}
+			// Every routine of a dependency's namespace is a member of it; only
+			// the dependencies themselves, with their database and active
+			// revision, have a state.
+			member := routineNamespaceMember{id: id}
+			for col, number := range []*uint64{&member.activeRevision, &member.namespaceVersion} {
+				if *number, getErr = catalogResult.GetUint64(ctx, row, uint64(col+1)); getErr != nil {
+					return false, getErr
+				}
+			}
+			if member.group, getErr = catalogResult.GetUint64(ctx, row, routinePlanCatalogGroup); getErr != nil {
+				return false, getErr
+			}
+			for col := range member.fields {
+				if member.fields[col], getErr = catalogResult.GetString(ctx, row, uint64(routinePlanCatalogGroup+1+col)); getErr != nil {
+					return false, getErr
+				}
+			}
+			members = append(members, member)
+			if _, ok := wanted[id]; !ok {
+				continue
+			}
+			noDatabase, getErr := catalogResult.ColumnIsNull(ctx, row, 3)
+			if getErr != nil {
+				return false, getErr
+			}
+			noRevision, getErr := catalogResult.ColumnIsNull(ctx, row, 4)
+			if getErr != nil {
+				return false, getErr
+			}
+			if noDatabase || noRevision {
+				continue
 			}
 			activeRevision, getErr := catalogResult.GetUint64(ctx, row, 1)
 			if getErr != nil {
@@ -380,7 +437,7 @@ func validateRoutinePlanDependencies(ctx context.Context, ses FeSession, p *plan
 			}
 		}
 	}
-	namespaces, namespaceErr := readRoutineNamespaces(ctx, bh, ids, snapshot)
+	namespaces, namespaceErr := routineNamespaceStates(members)
 	if errors.Is(namespaceErr, errRoutineNamespaceBudget) {
 		return true, nil
 	}
@@ -430,7 +487,7 @@ func routinePlanCatalogIdentityValidForLanguage(
 			fingerprint == expectedFingerprint &&
 			definitionSchema == int64(schemaVersion) &&
 			revisionABI == "" && revisionAdapter == "" && revisionSDK == "" &&
-			revisionNullPolicy == udf.NullCallHandler
+			revisionNullPolicy == function.InProcessNullPolicy(language, rawBody)
 	}
 	if language != udf.LanguagePython {
 		return false
@@ -464,6 +521,14 @@ func pythonRevisionReturnTypeMatches(rettype string, body function.PythonRoutine
 	return body.ReturnType != nil && routineRevisionReturnTypeMatches(rettype, body.ReturnType.Type().Oid)
 }
 
+// routinePlanCatalogGroup is the column of routinePlanCatalogSQL that names a
+// row's namespace; the namespace values follow it.
+const routinePlanCatalogGroup = 24
+
+// routinePlanCatalogSQL reads the state of the routines ids and of every
+// routine of their namespaces in one read: a dependency's row has its
+// database and active revision, and every row the values of its namespace
+// state.
 func routinePlanCatalogSQL(ids []uint64, accountID uint32) string {
 	values := make([]string, len(ids))
 	for i, id := range ids {
@@ -474,13 +539,15 @@ func routinePlanCatalogSQL(ids []uint64, accountID uint32) string {
 		r.environment_digest, f.canonical_input_descriptor, f.return_descriptor,
 		f.signature_key_schema_version, f.signature_fingerprint, r.body, r.arg_types,
 		r.rettype, r.definition_schema_version, r.abi_contract, r.adapter_version,
-			r.sdk_version, r.null_policy, r.security_type, f.security_type
-		from mo_catalog.mo_user_defined_function f
-		join mo_catalog.mo_database d on d.datname = f.db and d.account_id = %d
-		join mo_catalog.mo_function_revisions r
+			r.sdk_version, r.null_policy, r.security_type, f.security_type,
+		selected.function_id, %s
+		from (select db, name, min(function_id) as function_id from mo_catalog.mo_user_defined_function where function_id in (%s) group by db, name) selected
+		join mo_catalog.mo_user_defined_function f on f.db = selected.db and f.name = selected.name
+		left join mo_catalog.mo_database d on d.datname = f.db and d.account_id = %d
+		left join mo_catalog.mo_function_revisions r
 			on r.function_id = f.function_id and r.revision = f.active_revision
 			and r.namespace_version = f.namespace_version
-		where f.function_id in (%s);`, accountID, strings.Join(values, ","))
+		limit %d;`, routineNamespaceColumns, strings.Join(values, ","), accountID, maxRoutineNamespaceRows+1)
 }
 
 func routineRevisionMetadataMatches(

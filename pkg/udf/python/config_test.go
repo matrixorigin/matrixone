@@ -61,11 +61,11 @@ func TestClientConfigRejectsInvalidInvocationBudgets(t *testing.T) {
 func TestClientConfigMatchesWorkerHandlerTimeoutContract(t *testing.T) {
 	config := &ClientConfig{
 		Enabled: true, AllowUnisolated: true, ServerAddress: "127.0.0.1:50051",
-		RequestTimeout: maxHandlerTimeout,
+		RequestTimeout: time.Hour, // the worker's handler timeout limit
 	}
 	require.NoError(t, config.Validate())
 
-	config.RequestTimeout = maxHandlerTimeout + time.Nanosecond
+	config.RequestTimeout = time.Hour + time.Nanosecond
 	require.ErrorContains(t, config.Validate(), "request timeout")
 }
 
@@ -107,4 +107,21 @@ func TestWorkerConfigRequiresAddressAndPath(t *testing.T) {
 	require.ErrorContains(t, config.Validate(), "missing python udf path")
 	config.Path = "/opt/matrixone/pkg/udf/python/worker/worker.py"
 	require.NoError(t, config.Validate())
+}
+
+func TestWorkerPoolSettingsBecomeWorkerFlags(t *testing.T) {
+	config := &Config{Address: "127.0.0.1:50051", Path: "/opt/worker"}
+	require.Empty(t, config.workerArgs(), "unset settings take the worker's defaults")
+	config.HandlerSlots, config.PoolChildren = 12, 30
+	config.PoolIdleTime, config.PoolMaxAge = 1500*time.Millisecond, 10*time.Minute
+	config.PoolWorkBatches, config.PoolMemory, config.ChildMemory, config.PoolPinnedPerAccount = 99, 1<<30, 1<<29, 3
+	require.NoError(t, config.Validate())
+	require.Equal(t, []string{
+		"--handler-slots=12", "--pool-children=30", "--pool-idle-seconds=1.5", "--pool-max-age-seconds=600",
+		"--pool-work-batches=99", "--pool-memory=1073741824", "--child-memory=536870912", "--pool-pinned-per-account=3",
+	}, config.workerArgs())
+	config.PoolChildren = 11
+	require.ErrorContains(t, config.Validate(), "pool-children is below handler-slots")
+	config.PoolChildren, config.ChildMemory = 0, -1
+	require.ErrorContains(t, config.Validate(), "a value is negative")
 }

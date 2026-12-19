@@ -1,0 +1,59 @@
+--- a/Makefile
++++ b/Makefile
+@@ -67,12 +67,9 @@
+  NATIVE_TARGET = $(ARCH)
+  ifdef CONFIG_OSX
+   NATIVE_TARGET = $(ARCH)-osx
+-  ifneq ($(CC_NAME),tcc)
+-    LDFLAGS += -flat_namespace
+-    ifneq (1,$(shell expr $(GCC_MAJOR) ">=" 15))
+-      LDFLAGS += -undefined warning # depreciated in clang >= 15.0
+-    endif
+-  endif
++  # MatrixOne XCall: no -flat_namespace (nor -undefined warning, which needs
++  # it): libtcc's globals must not bind to another library's symbols, as
++  # parse_flags did to a function of Apple's Heimdal framework (SIGBUS).
+   export MACOSX_DEPLOYMENT_TARGET := 10.6
+  endif
+ endif
+--- a/tccpp.c
++++ b/tccpp.c
+@@ -1360,20 +1360,18 @@
+     if (!test)
+         skip_to_eol(1);
+ 
++    /* MatrixOne XCall: a source sees only the include paths it is given:
++       no absolute path, no parent directory, no file-relative search. */
++    if (IS_ABSPATH(name) || strstr(name, "..")) {
++        if (test)
++            return 0;
++        tcc_error("include file '%s' not found", name);
++    }
+     i = do_next ? file->include_next_index : -1;
+     for (;;) {
+         ++i;
+-        if (i == 0) {
+-            /* check absolute include path */
+-            if (!IS_ABSPATH(name))
+-                continue;
+-            buf[0] = '\0';
+-        } else if (i == 1) {
+-            /* search in file's dir if "header.h" */
+-            if (c != '\"')
+-                continue;
+-            p = file->true_filename;
+-            pstrncpy(buf, sizeof buf, p, tcc_basename(p) - p);
++        if (i == 0 || i == 1) {
++            continue;
+         } else {
+             int j = i - 2, k = j - s1->nb_include_paths;
+             if (k < 0)
+@@ -1736,6 +1734,8 @@
+ 
+     } else if (tok == TOK_comment) {
+         char *p; int t;
++        /* MatrixOne XCall: no library or option from the source */
++        tcc_error("#pragma comment is not supported");
+         next();
+         skip('(');
+         t = tok;

@@ -15,12 +15,12 @@
 package function
 
 import (
-	"context"
 	"fmt"
 	"math"
 	"reflect"
 	"testing"
-	"time"
+
+	starlarkudf "github.com/matrixorigin/matrixone/pkg/udf/starlark"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -30,18 +30,18 @@ import (
 
 func mustStarlarkBody(t *testing.T, handler, source string) string {
 	t.Helper()
-	body, err := EncodeStarlarkRoutineBody(NewStarlarkRoutineBody(handler, source))
+	body, err := starlarkudf.EncodeBody(starlarkudf.NewBody(handler, source))
 	require.NoError(t, err)
 	return body
 }
 
 func TestStarlarkRoutineBody(t *testing.T) {
 	raw := mustStarlarkBody(t, "", "def main(a): return a")
-	body, err := DecodeStarlarkRoutineBody(raw)
+	body, err := starlarkudf.DecodeBody(raw)
 	require.NoError(t, err)
-	require.Equal(t, StarlarkRoutineBody{
+	require.Equal(t, starlarkudf.Body{
 		DefinitionSchemaVersion: udf.StarlarkDefinitionSchemaVersion,
-		Handler:                 DefaultStarlarkHandler,
+		Handler:                 starlarkudf.DefaultHandler,
 		Source:                  "def main(a): return a",
 	}, body)
 
@@ -53,10 +53,10 @@ func TestStarlarkRoutineBody(t *testing.T) {
 		"empty source":   `{"definition_schema_version":1,"handler":"main","source":"  "}`,
 		"not json":       `def main(a): return a`,
 	} {
-		_, err := DecodeStarlarkRoutineBody(raw)
+		_, err := starlarkudf.DecodeBody(raw)
 		require.Error(t, err, name)
 	}
-	_, err = EncodeStarlarkRoutineBody(NewStarlarkRoutineBody("a.b", "x = 1"))
+	_, err = starlarkudf.EncodeBody(starlarkudf.NewBody("a.b", "x = 1"))
 	require.Error(t, err)
 }
 
@@ -65,7 +65,7 @@ func TestStarlarkRoutineFingerprint(t *testing.T) {
 	fp, err := InProcessRoutineFingerprint(udf.LanguageStarlark, raw, `["int"]`, "int")
 	require.NoError(t, err)
 	require.True(t, udf.IsSHA256Digest(fp))
-	again, err := StarlarkRoutineFingerprint(raw, `["int"]`, "int")
+	again, err := starlarkudf.Fingerprint(raw, `["int"]`, "int")
 	require.NoError(t, err)
 	require.Equal(t, fp, again)
 
@@ -76,7 +76,7 @@ func TestStarlarkRoutineFingerprint(t *testing.T) {
 		{raw, `["bigint"]`, "int"},
 		{raw, `["int"]`, "bigint"},
 	} {
-		changed, err := StarlarkRoutineFingerprint(c.body, c.args, c.ret)
+		changed, err := starlarkudf.Fingerprint(c.body, c.args, c.ret)
 		require.NoError(t, err)
 		require.NotEqual(t, fp, changed)
 	}
@@ -84,70 +84,24 @@ func TestStarlarkRoutineFingerprint(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, fp, sqlFP)
 
-	_, err = StarlarkRoutineFingerprint("not a body", `["int"]`, "int")
+	_, err = starlarkudf.Fingerprint("not a body", `["int"]`, "int")
 	require.Error(t, err)
 	_, err = InProcessRoutineFingerprint(udf.LanguagePython, raw, `["int"]`, "int")
 	require.Error(t, err)
 }
 
 func TestCheckStarlarkSignature(t *testing.T) {
-	require.NoError(t, CheckStarlarkSignature(
+	require.NoError(t, CheckScriptSignature(udf.LanguageStarlark,
 		[]types.Type{types.T_bool.ToType(), types.T_uint64.ToType(), types.T_varchar.ToType()},
 		types.T_float32.ToType()))
-	require.Error(t, CheckStarlarkSignature([]types.Type{types.T_decimal64.ToType()}, types.T_int64.ToType()))
-	require.Error(t, CheckStarlarkSignature(nil, types.T_date.ToType()))
+	require.Error(t, CheckScriptSignature(udf.LanguageStarlark, []types.Type{types.T_decimal64.ToType()}, types.T_int64.ToType()))
+	require.Error(t, CheckScriptSignature(udf.LanguageStarlark, nil, types.T_date.ToType()))
 
-	require.True(t, scriptUdfTypeCheck(StarlarkTypeSupported)(nil, []types.Type{types.T_varchar.ToType(), types.T_int32.ToType()}).status == succeedMatched)
-	require.False(t, scriptUdfTypeCheck(StarlarkTypeSupported)(nil, []types.Type{types.T_varchar.ToType()}).status == succeedMatched)
-	require.False(t, scriptUdfTypeCheck(StarlarkTypeSupported)(nil, []types.Type{types.T_int32.ToType(), types.T_int32.ToType()}).status == succeedMatched)
-	require.False(t, scriptUdfTypeCheck(StarlarkTypeSupported)(nil, []types.Type{
+	require.True(t, scriptUdfTypeCheck(starlarkudf.TypeSupported)(nil, []types.Type{types.T_varchar.ToType(), types.T_int32.ToType()}).status == succeedMatched)
+	require.False(t, scriptUdfTypeCheck(starlarkudf.TypeSupported)(nil, []types.Type{types.T_varchar.ToType()}).status == succeedMatched)
+	require.False(t, scriptUdfTypeCheck(starlarkudf.TypeSupported)(nil, []types.Type{types.T_int32.ToType(), types.T_int32.ToType()}).status == succeedMatched)
+	require.False(t, scriptUdfTypeCheck(starlarkudf.TypeSupported)(nil, []types.Type{
 		types.T_varchar.ToType(), types.T_int32.ToType(), types.T_json.ToType()}).status == succeedMatched)
-}
-
-func TestValidateStarlarkRoutine(t *testing.T) {
-	ctx := context.Background()
-	for _, c := range []struct {
-		source string
-		nargs  int
-		ok     bool
-	}{
-		{"def main(a, b): return a", 2, true},
-		{"def main(a, b=1): return a", 1, true},
-		{"def main(*args): return len(args)", 3, true},
-		{"def main(a, *args, k=1): return a", 2, true},
-		{"main = lambda a: a", 1, true},
-		// A builtin's arity cannot be checked at CREATE.
-		{"main = len", 1, false},
-		{"main = jq", 2, false},
-		{"def main(a, b): return a", 1, false},
-		{"def main(a): return a", 2, false},
-		{"def main(a, *, k): return a", 1, false},
-		{"def other(a): return a", 1, false},
-		{"main = 1", 1, false},
-		{"def main(a) return a", 1, false},
-		{"x = 1 // 0\ndef main(a): return a", 1, false},
-	} {
-		err := ValidateStarlarkRoutine(ctx, mustStarlarkBody(t, "", c.source), c.nargs)
-		if c.ok {
-			require.NoError(t, err, c.source)
-		} else {
-			require.Error(t, err, c.source)
-		}
-	}
-
-	// A top level that never ends stops when the statement is canceled.
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	err := ValidateStarlarkRoutine(ctx, mustStarlarkBody(t, "", "while True:\n    pass"), 0)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-
-	// So does a jq program, which runs outside the interpreter's own checks.
-	jqCtx, jqCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer jqCancel()
-	start := time.Now()
-	err = ValidateStarlarkRoutine(jqCtx, mustStarlarkBody(t, "", "x = jq('last(range(1e18))', '')\ndef main(): return x"), 0)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Less(t, time.Since(start), 10*time.Second)
 }
 
 func runStarlarkUdfCase(t *testing.T, info, source string, args []FunctionTestInput, want FunctionTestResult) {
@@ -167,7 +121,7 @@ func runStarlarkUdfCase(t *testing.T, info, source string, args []FunctionTestIn
 		// carrier only has to be present.
 		NewFunctionTestConstInput(types.T_int64.ToType(), make([]int64, n), allNull(n)),
 	}, args...)
-	tc := NewFunctionTestCase(proc, inputs, want, newOpStarlarkUdf().eval)
+	tc := NewFunctionTestCase(proc, inputs, want, newOpScriptUdfAlias(udf.LanguageStarlark).eval)
 	ok, msg := tc.RunAndFree()
 	require.True(t, ok, fmt.Sprintf("case %s: %s", info, msg))
 }

@@ -700,6 +700,55 @@ func (c *Cache[K, V]) evictTo(ctx context.Context, target int64, pressure bool) 
 	}
 }
 
+// EvictAndReserve charges n bytes before releasing the evictor, then finishes
+// releasing the removed values before handing the charge to the caller.
+func (c *Cache[K, V]) EvictAndReserve(ctx context.Context, n int64) (reserved bool) {
+	if n <= 0 {
+		panic("cache eviction reservation requires positive bytes")
+	}
+
+	var buf [evictBatch]removal[K, V]
+	charged := false
+	defer func() {
+		if charged && !reserved {
+			c.Unreserve(n)
+		}
+	}()
+	for {
+		// An oversized reservation cannot benefit from waiting for eviction.
+		if n > c.capacity() {
+			return false
+		}
+		c.evictor.Lock()
+		capacity := c.capacity()
+		if n > capacity || fscache.PressureEvictionCanceled(ctx) {
+			c.evictor.Unlock()
+			return false
+		}
+		if c.Reserve(n, capacity) {
+			charged = true
+			c.evictor.Unlock()
+			return !fscache.PressureEvictionCanceled(ctx)
+		}
+
+		target := capacity - n
+		removed, used, done := c.evictBatch(capacity, target, buf[:0])
+		charged = c.Reserve(n, c.capacity())
+		c.evictor.Unlock()
+		c.finishAll(removed)
+		clear(removed)
+
+		if charged {
+			return !fscache.PressureEvictionCanceled(ctx)
+		}
+		// A batch can reach target but lose that room to a lock-free
+		// reservation. Retry in that case, or when another batch is needed.
+		if (done && used > target) || fscache.PressureEvictionCanceled(ctx) {
+			return false
+		}
+	}
+}
+
 // maintain moves the window's overflow to main and evicts while Used is over the capacity, in
 // small batches as a Set has few values to evict. When another goroutine holds the evictor, it
 // leaves this to that one unless Used is over the ceiling, a sixteenth over the capacity, and

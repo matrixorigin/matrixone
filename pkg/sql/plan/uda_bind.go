@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -136,9 +137,6 @@ func (builder *QueryBuilder) isAggregateName(name string) bool {
 func (b *baseBinder) bindUdaCall(name string, astExpr *tree.FuncExpr, depth int32) (*plan.Expr, error) {
 	ctx := b.GetContext()
 	name = strings.ToLower(name)
-	if len(astExpr.OrderBy) != 0 || astExpr.WithinGroup {
-		return nil, moerr.NewInvalidInputf(ctx, "user-defined aggregate %s takes no ORDER BY", name)
-	}
 	if b.ctx != nil && b.ctx.timeTag > 0 {
 		return nil, moerr.NewNotSupportedf(ctx, "user-defined aggregate %s in a time window", name)
 	}
@@ -189,6 +187,12 @@ func (b *baseBinder) bindUdaCall(name string, astExpr *tree.FuncExpr, depth int3
 	resolved, err := ResolveUda(ctx, b.builder.compCtx.(UdaResolver), body, argTypes)
 	if err != nil {
 		return nil, err
+	}
+	if astExpr.WindowSpec != nil {
+		// Only a window runs the moving definition.
+		if err = ResolveUdaMoving(ctx, b.builder.compCtx.(UdaResolver), resolved); err != nil {
+			return nil, err
+		}
 	}
 	def, err := b.bindUdaDefinition(u.Db+"."+name, resolved, depth)
 	if err != nil {
@@ -254,6 +258,12 @@ func (b *baseBinder) bindUdaDefinition(name string, res *UdaResolved, depth int3
 		}
 		def.CombinefuncStrict = res.CombineFunc.Strict
 	}
+	if res.InvFunc != nil {
+		if def.Invfunc, err = b.bindUdaFunc(res.InvFunc, udaColumns(state, res.Inputs), len(state), depth); err != nil {
+			return nil, err
+		}
+		def.InvfuncStrict = res.InvFunc.Strict
+	}
 	if res.FinalFunc != nil {
 		final, err := b.bindUdaFunc(res.FinalFunc, udaColumns(state), 1, depth)
 		if err != nil {
@@ -263,17 +273,22 @@ func (b *baseBinder) bindUdaDefinition(name string, res *UdaResolved, depth int3
 		def.FinalfuncStrict = res.FinalFunc.Strict
 	}
 
-	exprs := append(append(append([]*plan.Expr{}, def.Initcond...), def.Sfunc...), def.Combinefunc...)
+	exprs := slices.Concat(def.Initcond, def.Sfunc, def.Combinefunc, def.Invfunc)
 	if def.Finalfunc != nil {
 		exprs = append(exprs, def.Finalfunc)
 	}
 	for _, e := range exprs {
-		if err := checkUdaExpr(ctx, name, e); err != nil {
+		if err := checkUdaExpr(ctx, "aggregate "+name, e); err != nil {
 			return nil, err
 		}
 	}
 	for _, e := range exprs {
 		releaseUdaColumns(e)
+	}
+	if res.Moving != nil {
+		if def.Moving, err = b.bindUdaDefinition(name, res.Moving, depth); err != nil {
+			return nil, err
+		}
 	}
 	return def, nil
 }
@@ -357,7 +372,7 @@ func (b *baseBinder) bindUdaUdfValue(f *UdaFunc, args []*plan.Expr, k int, depth
 	switch strings.ToLower(u.Language) {
 	case string(tree.PYTHON):
 		return b.bindPythonUdfCall(u, args, values, k)
-	case string(tree.STARLARK), string(tree.JQ):
+	case string(tree.STARLARK), string(tree.JQ), string(tree.C), string(tree.LIB):
 		return b.bindScriptUdf(u, args, values, k)
 	case string(tree.SQL):
 		astArgs := make([]tree.Expr, len(args))
@@ -374,25 +389,26 @@ func (b *baseBinder) bindUdaUdfValue(f *UdaFunc, args []*plan.Expr, k int, depth
 
 // checkUdaExpr checks that a definition's expression reads only the columns
 // of its function: no column of the query, no query, parameter or variable.
-func checkUdaExpr(ctx context.Context, name string, e *plan.Expr) error {
+// owner names the routine the definition belongs to ("aggregate d.f").
+func checkUdaExpr(ctx context.Context, owner string, e *plan.Expr) error {
 	switch x := e.Expr.(type) {
 	case *plan.Expr_Col:
 		if x.Col.RelPos != udaColumnRelPos {
-			return moerr.NewInvalidInputf(ctx, "a function of aggregate %s reads column %s", name, x.Col.Name)
+			return moerr.NewInvalidInputf(ctx, "a function of %s reads column %s", owner, x.Col.Name)
 		}
 	case *plan.Expr_Sub, *plan.Expr_Corr:
-		return moerr.NewInvalidInputf(ctx, "a function of aggregate %s runs a query", name)
+		return moerr.NewInvalidInputf(ctx, "a function of %s runs a query", owner)
 	case *plan.Expr_P, *plan.Expr_V:
-		return moerr.NewInvalidInputf(ctx, "a function of aggregate %s reads a parameter or variable", name)
+		return moerr.NewInvalidInputf(ctx, "a function of %s reads a parameter or variable", owner)
 	case *plan.Expr_F:
 		for _, arg := range x.F.Args {
-			if err := checkUdaExpr(ctx, name, arg); err != nil {
+			if err := checkUdaExpr(ctx, owner, arg); err != nil {
 				return err
 			}
 		}
 	case *plan.Expr_List:
 		for _, item := range x.List.List {
-			if err := checkUdaExpr(ctx, name, item); err != nil {
+			if err := checkUdaExpr(ctx, owner, item); err != nil {
 				return err
 			}
 		}
@@ -520,4 +536,23 @@ func (c *tableDumpBindContext) IsUda(name, database string) (bool, error) {
 
 func (c *tableDumpBindContext) ResolveUda(name string, args []*Expr, database string) (*function.Udf, error) {
 	return resolveUdaOf(c.CompilerContext, name, args, database)
+}
+
+// bindUdaOrderBy binds the ORDER BY of astExpr, a call of the user-defined
+// aggregate name bound as expr: its keys that are not arguments become
+// arguments after the aggregate's own.
+func (b *HavingBinder) bindUdaOrderBy(name string, astExpr *tree.FuncExpr, expr *plan.Expr, depth int32, isRoot bool) error {
+	if len(astExpr.OrderBy) == 0 {
+		return nil
+	}
+	fn := expr.GetF()
+	cfg := fn.GetAggConfig().GetUda()
+	argCount := len(fn.Args)
+	keys, err := b.bindAggregateOrderBy(name, astExpr, fn, depth, isRoot)
+	if err != nil || len(keys) == 0 {
+		return err
+	}
+	cfg.ArgCount = uint32(argCount)
+	cfg.Order = keys
+	return nil
 }

@@ -74,6 +74,7 @@ type container struct {
 	outputAllocation          *mpool.MPool
 	buf                       *batch.Batch
 	executors                 []colexec.ExpressionExecutor
+	picks                     *colexec.ValuePicks // the value picks executors share
 	runtimeExecutors          []colexec.ExpressionExecutor
 	allExecutors              []colexec.ExpressionExecutor // = executors + runtimeExecutor, do not free this executors
 	subjectReuseAdmissionDone bool
@@ -122,6 +123,7 @@ func (ctr *container) cleanExecutor() {
 		}
 	}
 	ctr.executors = nil
+	ctr.picks = nil
 	ctr.subjectReuseAdmissionDone = false
 }
 

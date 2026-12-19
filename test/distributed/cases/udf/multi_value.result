@@ -52,7 +52,7 @@ null  ¦  null  ¦  0  𝄀
 2  ¦  2  ¦  2  𝄀
 4  ¦  4  ¦  3
 select sl_pair(1, 'a');
-invalid input: sl_pair returns 2 values; use sl_pair(...).k to pick one
+invalid input: sl_pair returns 2 values; use sl_pair(...).k to pick one or sl_pair(...).* to spread them
 select sl_pair(1, 'a').3;
 invalid input: sl_pair returns 2 values; value 3 does not exist
 select sl_pair(1, 'a').0;
