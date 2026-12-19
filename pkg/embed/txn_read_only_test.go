@@ -71,6 +71,16 @@ func TestReadOnlyTransactionSQL(t *testing.T) {
 		require.NoError(t, err)
 		defer binary.Close()
 
+		t.Run("truncate commits before checking the new transaction mode", func(t *testing.T) {
+			exec(t, "create table truncate_t (id int primary key)", "insert into truncate_t values (1)")
+			exec(t, "start transaction read only", "truncate table truncate_t", "rollback")
+			checkValue(t, "select count(*) from truncate_t", 0)
+			exec(t, "insert into truncate_t values (1)", "set session transaction read only")
+			defer exec(t, "set session transaction read write")
+			checkError(t, "truncate table truncate_t", 1792, "25006")
+			checkValue(t, "select count(*) from truncate_t", 1)
+		})
+
 		t.Run("bound plans", func(t *testing.T) {
 			exec(t, "start transaction read only")
 			defer exec(t, "rollback")
@@ -80,7 +90,6 @@ func TestReadOnlyTransactionSQL(t *testing.T) {
 				"delete temp_t from persistent_t as temp_t join temp_t as scratch on scratch.id = temp_t.id",
 				"replace into persistent_t values (1, 20)",
 				"insert into persistent_t values (1, 30) on duplicate key update n = 30",
-				"truncate table persistent_t",
 				"select d.id from (select id from persistent_t for update) as d",
 				"with temp_t as (select id from persistent_t for update) select id from temp_t",
 				"select nextval('seq')",

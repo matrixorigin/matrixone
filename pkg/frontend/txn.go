@@ -599,7 +599,7 @@ func (th *TxnHandler) GetTxn() TxnOperator {
 }
 
 func (th *TxnHandler) shouldFinishTxnUnsafe(execCtx *ExecCtx) bool {
-	if th.txnSessionWorkspace || !bitsIsSet(th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT) {
+	if execCtx.implicitCommit || th.txnSessionWorkspace || !bitsIsSet(th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT) {
 		return true
 	}
 	if !th.inActiveTxnUnsafe() {

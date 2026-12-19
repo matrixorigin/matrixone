@@ -957,6 +957,7 @@ type ExecCtx struct {
 	proc            *process.Process
 	ses             FeSession
 	txnOpt          FeTxnOption
+	implicitCommit  bool
 	cws             []ComputationWrapper
 	input           *UserInput
 	//In the session migration, skip the response to the client
@@ -1025,6 +1026,7 @@ func (execCtx *ExecCtx) Close() {
 	execCtx.migrationRuntimeVars = nil
 	execCtx.executeParamTypes = nil
 	execCtx.resper = nil
+	execCtx.implicitCommit = false
 	execCtx.results = nil
 	execCtx.prepareColDef = nil
 	execCtx.rewriteEnabled = false

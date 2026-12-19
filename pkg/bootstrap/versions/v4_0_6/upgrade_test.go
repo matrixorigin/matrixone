@@ -36,7 +36,7 @@ import (
 )
 
 func TestUpgradeEntries(t *testing.T) {
-	require.Len(t, tenantUpgEntries, 12)
+	require.Len(t, tenantUpgEntries, 15)
 	require.Len(t, clusterUpgEntries, 2)
 	require.Equal(t, retireKafkaSinkDaemonTasks.UpgSql, clusterUpgEntries[0].UpgSql)
 	require.Equal(t, catalog.MO_BRANCH_ORIGIN, clusterUpgEntries[1].TableName)
@@ -90,15 +90,18 @@ func TestUpgradeEntries(t *testing.T) {
 	require.Equal(t, versions.MODIFY_VIEW, subPartStats.UpgType)
 	require.Equal(t, sysview.InformationSchemaStatisticsPrefixSubPartDDL, subPartStats.UpgSql)
 
-	require.Equal(t, sysview.InformationSchemaCollationsData, tenantUpgEntries[9].UpgSql)
-	require.Equal(t, sysview.InformationSchemaCollationCharacterSetApplicabilityDDL, tenantUpgEntries[10].UpgSql)
-	require.Equal(t, sysview.InformationSchemaColumnStatisticsDDL, tenantUpgEntries[11].UpgSql)
+	require.Equal(t, sysview.InformationSchemaCheckConstraintsDDL, tenantUpgEntries[9].UpgSql)
+	require.Equal(t, sysview.InformationSchemaTableConstraintsDDL, tenantUpgEntries[10].UpgSql)
+	require.Equal(t, sysview.InformationSchemaReferentialConstraintsDDL, tenantUpgEntries[11].UpgSql)
+	require.Equal(t, sysview.InformationSchemaCollationsData, tenantUpgEntries[12].UpgSql)
+	require.Equal(t, sysview.InformationSchemaCollationCharacterSetApplicabilityDDL, tenantUpgEntries[13].UpgSql)
+	require.Equal(t, sysview.InformationSchemaColumnStatisticsDDL, tenantUpgEntries[14].UpgSql)
 
 	meta := Handler.Metadata()
 	require.Equal(t, "4.0.6", meta.Version)
 	require.Equal(t, "4.0.5", meta.MinUpgradeVersion)
 	require.Equal(t, versions.Yes, meta.UpgradeTenant)
-	require.Equal(t, uint32(11), meta.VersionOffset)
+	require.Equal(t, uint32(12), meta.VersionOffset)
 }
 
 func TestUpgradeColumnCharsetViewIsIdempotent(t *testing.T) {
@@ -266,7 +269,16 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 	collationsPopulated := false
 	var mutations []string
 	txn := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
-		for _, name := range []string{"columns", "statistics", "processlist", "collation_character_set_applicability", "column_statistics"} {
+		for _, entry := range tenantUpgEntries[4:] {
+			if entry.UpgType == versions.MODIFY_METADATA {
+				continue
+			}
+			name := strings.ToLower(entry.TableName)
+			if sql == entry.UpgSql {
+				mutations = append(mutations, sql)
+				views[name] = sql
+				return executor.Result{}, nil
+			}
 			if !strings.Contains(sql, "tbl.relname = '"+name+"'") {
 				continue
 			}
@@ -292,20 +304,8 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 		case sql == sysview.InformationSchemaCollationsData:
 			mutations = append(mutations, sql)
 			collationsPopulated = true
-		case sql == sysview.InformationSchemaCollationCharacterSetApplicabilityDDL:
-			mutations = append(mutations, sql)
-			views["collation_character_set_applicability"] = sql
-		case sql == sysview.InformationSchemaColumnStatisticsDDL:
-			mutations = append(mutations, sql)
-			views["column_statistics"] = sql
 		case strings.HasPrefix(sql, "DROP VIEW IF EXISTS"):
 			mutations = append(mutations, sql)
-		case sql == sysview.InformationSchemaColumnsDeclaredMetadataDDL():
-			mutations = append(mutations, sql)
-			views["columns"] = sql
-		case sql == sysview.InformationSchemaStatisticsPrefixSubPartDDL:
-			mutations = append(mutations, sql)
-			views["statistics"] = sql
 		default:
 			t.Fatalf("unexpected upgrade SQL %s", sql)
 		}
@@ -324,6 +324,12 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 		sysview.InformationSchemaColumnsDeclaredMetadataDDL(),
 		"DROP VIEW IF EXISTS information_schema.STATISTICS;",
 		sysview.InformationSchemaStatisticsPrefixSubPartDDL,
+		"DROP VIEW IF EXISTS information_schema.check_constraints",
+		sysview.InformationSchemaCheckConstraintsDDL,
+		"DROP VIEW IF EXISTS information_schema.table_constraints",
+		sysview.InformationSchemaTableConstraintsDDL,
+		"DROP VIEW IF EXISTS information_schema.referential_constraints",
+		sysview.InformationSchemaReferentialConstraintsDDL,
 		"DELETE FROM information_schema.COLLATIONS",
 		sysview.InformationSchemaCollationsData,
 		"DROP VIEW IF EXISTS information_schema.COLLATION_CHARACTER_SET_APPLICABILITY;",

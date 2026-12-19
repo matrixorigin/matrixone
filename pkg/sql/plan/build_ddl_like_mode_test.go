@@ -313,7 +313,7 @@ func TestCreateTableLikePreservesLegacyCheck(t *testing.T) {
 			require.NoError(t, err)
 			clone := clonePlan.GetDdl().GetCreateTable().GetTableDef()
 			require.Len(t, clone.Checks, 1)
-			require.Equal(t, tc.checkName, clone.Checks[0].Name)
+			require.Equal(t, "clone_t_chk_1", clone.Checks[0].Name)
 			require.Equal(t, tc.checkOrigin, clone.Checks[0].OriginSql)
 			var createSQL string
 			for _, def := range clone.Defs {
@@ -323,7 +323,7 @@ func TestCreateTableLikePreservesLegacyCheck(t *testing.T) {
 					}
 				}
 			}
-			require.Contains(t, createSQL, tc.persistedText)
+			require.Contains(t, createSQL, strings.Replace(tc.persistedText, "constraint `"+tc.checkName+"` ", "constraint `clone_t_chk_1` ", 1))
 		})
 	}
 }

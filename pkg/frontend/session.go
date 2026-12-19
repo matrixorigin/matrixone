@@ -316,11 +316,13 @@ type Session struct {
 	// create version
 	createVersion string
 
-	// A cached connection authenticates into a new session before publication.
-	proxyReauth         bool
-	authStatusRecorded  bool
-	authRestricted      bool
-	authRestrictedEpoch uint64
+	// Both CHANGE USER and Proxy authenticate a replacement session before
+	// publishing it. Only a cached checkout needs a committed account read.
+	deferAuthRestrictedApply bool
+	proxyReauth              bool
+	authStatusRecorded       bool
+	authRestricted           bool
+	authRestrictedEpoch      uint64
 }
 
 func (ses *Session) GetMySQLParser() *mysql.MySQLParser {
@@ -2245,7 +2247,7 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 	ses.Debug(ctx, tenant.String())
 	ses.SetCreateVersion(createVersion)
 
-	if !ses.proxyReauth {
+	if !ses.deferAuthRestrictedApply {
 		ses.applyAuthenticatedRestrictedStatus()
 	}
 	return GetPassWord(pwd)

@@ -826,7 +826,6 @@ func genBuilderAndCtx() (builder *QueryBuilder, bindCtx *BindContext) {
 		refCnts:        []uint{0, 0, 0},
 		colIdByName:    map[string]int32{"a": 0, "b": 1, "c": 2},
 		isClusterTable: false,
-		defaults:       []string{"", "", ""},
 	}
 	bindCtx.bindings = append(bindCtx.bindings, bind)
 	bindCtx.bindingByTable[bind.table] = bind
@@ -1867,7 +1866,6 @@ func genBuilderAndCtxWithColumnType(typ types.T, colName string) (*QueryBuilder,
 		refCnts:        []uint{0},
 		colIdByName:    map[string]int32{colName: 0},
 		isClusterTable: false,
-		defaults:       []string{""},
 	}
 	bindCtx.bindings = append(bindCtx.bindings, bind)
 	bindCtx.bindingByTable[bind.table] = bind
@@ -3104,7 +3102,6 @@ func TestQueryBuilder_bindOrderByEnum(t *testing.T) {
 		refCnts:        []uint{0, 0},
 		colIdByName:    map[string]int32{"id": 0, "val": 1},
 		isClusterTable: false,
-		defaults:       []string{"", ""},
 	}
 	bindCtx.bindings = append(bindCtx.bindings, bind)
 	bindCtx.bindingByTable[bind.table] = bind
@@ -3153,7 +3150,6 @@ func TestQueryBuilder_bindOrderByEnumDistinct(t *testing.T) {
 		refCnts:        []uint{0, 0},
 		colIdByName:    map[string]int32{"id": 0, "val": 1},
 		isClusterTable: false,
-		defaults:       []string{"", ""},
 	}
 	bindCtx.bindings = append(bindCtx.bindings, bind)
 	bindCtx.bindingByTable[bind.table] = bind
@@ -4183,7 +4179,6 @@ func TestBaseBinder_bindComparisonExpr(t *testing.T) {
 					refCnts:        []uint{0},
 					colIdByName:    map[string]int32{"string_col": 0},
 					isClusterTable: false,
-					defaults:       []string{""},
 				}
 				bindCtx.bindings = append(bindCtx.bindings, bind)
 				bindCtx.bindingByTable[bind.table] = bind
@@ -4220,7 +4215,6 @@ func TestBaseBinder_bindComparisonExpr(t *testing.T) {
 					refCnts:        []uint{0},
 					colIdByName:    map[string]int32{"string_col": 0},
 					isClusterTable: false,
-					defaults:       []string{""},
 				}
 				bindCtx.bindings = append(bindCtx.bindings, bind)
 				bindCtx.bindingByTable[bind.table] = bind
@@ -4453,7 +4447,6 @@ func TestBaseBinder_bindComparisonExpr(t *testing.T) {
 					refCnts:        []uint{0},
 					colIdByName:    map[string]int32{"string_col": 0},
 					isClusterTable: false,
-					defaults:       []string{""},
 				}
 				bindCtx.bindings = append(bindCtx.bindings, bind)
 				bindCtx.bindingByTable[bind.table] = bind
@@ -4490,7 +4483,6 @@ func TestBaseBinder_bindComparisonExpr(t *testing.T) {
 					refCnts:        []uint{0},
 					colIdByName:    map[string]int32{"string_col": 0},
 					isClusterTable: false,
-					defaults:       []string{""},
 				}
 				bindCtx.bindings = append(bindCtx.bindings, bind)
 				bindCtx.bindingByTable[bind.table] = bind

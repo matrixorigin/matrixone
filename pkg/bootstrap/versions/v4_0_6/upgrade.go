@@ -28,14 +28,14 @@ import (
 var Handler *versionHandle
 
 func init() {
-	// Offset 10 can already be ready without the tenant collation and
-	// column statistics metadata. Run those checks for existing accounts.
+	// Offset 11 refreshes constraint metadata. Offset 12 installs the
+	// collation and column statistics metadata for existing accounts.
 	Handler = &versionHandle{metadata: versions.Version{
 		Version:           "4.0.6",
 		MinUpgradeVersion: "4.0.5",
 		UpgradeCluster:    versions.Yes,
 		UpgradeTenant:     versions.Yes,
-		VersionOffset:     11,
+		VersionOffset:     12,
 	}}
 }
 

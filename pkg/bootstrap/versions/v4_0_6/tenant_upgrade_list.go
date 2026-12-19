@@ -34,6 +34,9 @@ var tenantUpgEntries = []versions.UpgradeEntry{
 	upgradeProcesslistView(),
 	upgradeColumnsDeclaredMetadataView(),
 	upgradeStatisticsPrefixSubPartView(),
+	constraintView("check_constraints", sysview.InformationSchemaCheckConstraintsDDL),
+	constraintView("table_constraints", sysview.InformationSchemaTableConstraintsDDL),
+	constraintView("referential_constraints", sysview.InformationSchemaReferentialConstraintsDDL),
 	populateInformationSchemaCollations(),
 	informationSchemaView("COLLATION_CHARACTER_SET_APPLICABILITY", sysview.InformationSchemaCollationCharacterSetApplicabilityDDL),
 	informationSchemaView("COLUMN_STATISTICS", sysview.InformationSchemaColumnStatisticsDDL),
@@ -212,6 +215,20 @@ func informationSchemaView(name, ddl string) versions.UpgradeEntry {
 		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
 			exists, definition, err := versions.CheckViewDefinition(txn, accountID,
 				sysview.InformationDBConst, strings.ToLower(name))
+			return exists && definition == ddl, err
+		},
+	}
+}
+
+func constraintView(name, ddl string) versions.UpgradeEntry {
+	return versions.UpgradeEntry{
+		Schema:    sysview.InformationDBConst,
+		TableName: name,
+		UpgType:   versions.MODIFY_VIEW,
+		PreSql:    "DROP VIEW IF EXISTS information_schema." + name,
+		UpgSql:    ddl,
+		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
+			exists, definition, err := versions.CheckViewDefinition(txn, accountID, sysview.InformationDBConst, name)
 			return exists && definition == ddl, err
 		},
 	}
