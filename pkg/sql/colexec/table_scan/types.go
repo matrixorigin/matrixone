@@ -52,6 +52,7 @@ type container struct {
 	filterLateMaterialized    bool
 	membershipPrepared        bool
 	membershipApplied         bool
+	domainOnlyReader          bool // readerFilter exists only to test the domains of a scan without filters
 	readerFilter              *engine.ReaderFilterRequest
 	parkedExact               *objectio.ExactScanState // exact program held back while a reader membership is live
 	columnUses                []engine.ReaderColumnUse
@@ -287,8 +288,10 @@ func (tableScan *TableScan) Free(proc *process.Process, pipelineFailed bool, err
 		tableScan.ctr.buf = nil
 	}
 	if tableScan.ctr.scanMP != nil {
-		// The reader fills buf through scanMP; close it before the pool goes.
+		// The reader fills buf through scanMP, and the request of a scan
+		// without filters keeps its scratch there; both end before the pool.
 		tableScan.closeReader()
+		tableScan.ctr.readerFilter.FreeMembership(proc.Mp())
 		colexec.FreeOperatorMPool(&tableScan.ctr.scanMP)
 	}
 

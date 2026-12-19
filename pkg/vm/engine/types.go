@@ -1445,7 +1445,8 @@ type ReaderMembershipFilter struct {
 	// read completes through the ordinary borrowed-predicate route instead.
 	Bypass bool
 	// PredicateColumns is the original ordered chain's required input set.
-	// Nil retains early-column behavior for callers without staged metadata.
+	// Nil retains early-column behavior for callers without staged metadata;
+	// empty means the scan has no predicate besides the membership.
 	PredicateColumns []int
 	// PredicatesTotal permits early rejection only for a proven total chain.
 	// Custom callbacks and unknown/fallible predicates preserve their order.

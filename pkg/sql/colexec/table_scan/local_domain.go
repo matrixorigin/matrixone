@@ -345,10 +345,21 @@ func (p *localDomainProbeState) recordRejections(rejected int64) {
 	}
 }
 
+// prepareReaderMembership lets the reader test the join keys before it copies
+// the other columns. A scan without filters has no reader request of its own;
+// it gets one here for as long as a domain is live, and retireReaderMembership
+// removes it.
 func (tableScan *TableScan) prepareReaderMembership(proc *process.Process) {
 	request := tableScan.ctr.readerFilter
-	if request == nil || request.Select == nil || len(tableScan.ctr.domainProbes) == 0 ||
-		len(tableScan.ctr.allFilterExecutors) == 0 || tableScan.ctr.padCharToFullLength {
+	if len(tableScan.ctr.domainProbes) == 0 || tableScan.ctr.padCharToFullLength {
+		return
+	}
+	unfiltered := request == nil && len(tableScan.ctr.allFilterExecutors) == 0
+	if unfiltered {
+		if len(tableScan.Attrs) != len(tableScan.Types) {
+			return
+		}
+	} else if request == nil || request.Select == nil || len(tableScan.ctr.allFilterExecutors) == 0 {
 		return
 	}
 	needed := make([]bool, len(tableScan.Types))
@@ -372,8 +383,14 @@ func (tableScan *TableScan) prepareReaderMembership(proc *process.Process) {
 			needed[probe.column] = true
 		}
 	}
-	if len(membershipColumns) == 0 {
+	if len(membershipColumns) == 0 || (!unfiltered && len(predicateColumns) == 0) {
 		return
+	}
+	if unfiltered {
+		tableScan.ctr.readerFilter = tableScan.newReaderFilter(proc, tableScan.mp(proc), nil)
+		tableScan.setReaderSelect(proc)
+		tableScan.ctr.domainOnlyReader = true
+		request = tableScan.ctr.readerFilter
 	}
 	slices.Sort(membershipColumns)
 	request.Membership = &engine.ReaderMembershipFilter{
@@ -393,9 +410,13 @@ func (tableScan *TableScan) prepareReaderMembership(proc *process.Process) {
 	tableScan.ctr.earlyColumns = tableScan.ctr.earlyColumns[:0]
 	tableScan.ctr.lateColumns = tableScan.ctr.lateColumns[:0]
 	for column := range needed {
-		if needed[column] {
+		// A scan without filters reads every column anyway, so one lookup
+		// fetches them all. Its other columns still count as late: only the
+		// kept rows are copied.
+		if needed[column] || unfiltered {
 			tableScan.ctr.earlyColumns = append(tableScan.ctr.earlyColumns, column)
-		} else {
+		}
+		if !needed[column] {
 			tableScan.ctr.lateColumns = append(tableScan.ctr.lateColumns, column)
 		}
 	}
@@ -422,6 +443,21 @@ func (tableScan *TableScan) prepareReaderMembership(proc *process.Process) {
 	}
 }
 
+// domainOnlyReaderMaxKeep is the largest share of rows a domain may keep for
+// a scan without filters to test it in the reader. Testing first saves the
+// copy of the rejected rows but gathers the kept ones column by column, which
+// costs more than copying whole columns once enough rows are kept.
+const domainOnlyReaderMaxKeep = 0.25
+
+// domainOnlyReadKeepsMost reports whether the reader request of a scan
+// without filters does not pay. The scan then reads plainly and applies its
+// domains to the batch.
+func (tableScan *TableScan) domainOnlyReadKeepsMost() bool {
+	member := tableScan.ctr.readerFilter.Membership
+	return tableScan.ctr.domainOnlyReader && member.InputRows > 0 &&
+		float64(member.OutputRows) > domainOnlyReaderMaxKeep*float64(member.InputRows)
+}
+
 // retireReaderMembership runs after ReadWithFilter, including empty results.
 // No reader callback or borrowed map is live at this boundary.
 func (tableScan *TableScan) retireReaderMembership(proc *process.Process) {
@@ -437,7 +473,7 @@ func (tableScan *TableScan) retireReaderMembership(proc *process.Process) {
 		}
 		active = active || !tableScan.ctr.domainProbes[i].pass
 	}
-	if active {
+	if active && !tableScan.domainOnlyReadKeepsMost() {
 		return
 	}
 	tableScan.recordReaderMembershipStats()
@@ -451,6 +487,12 @@ func (tableScan *TableScan) retireReaderMembership(proc *process.Process) {
 	}
 	tableScan.ctr.columnUsesReady = false
 	tableScan.configureLateMaterialization()
+	if tableScan.ctr.domainOnlyReader {
+		// Go back to the plain read. The request holds no cache pins, since
+		// every column it reads is owned.
+		tableScan.ctr.readerFilter, tableScan.ctr.domainOnlyReader = nil, false
+		return
+	}
 	if len(tableScan.ctr.earlyColumns) == 0 {
 		for column := range tableScan.Types {
 			tableScan.ctr.earlyColumns = append(tableScan.ctr.earlyColumns, column)

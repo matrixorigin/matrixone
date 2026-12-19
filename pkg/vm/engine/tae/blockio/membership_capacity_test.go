@@ -169,6 +169,8 @@ func TestMembershipScratchDoesNotStarveOutput(t *testing.T) {
 		// stagedPressure: copying the member rows for the predicates already
 		// exceeds the budget, so the staged predicate call never happens.
 		stagedPressure bool
+		// noPredicate: the membership is the scan's only filter.
+		noPredicate bool
 	}{
 		{name: "identity", limit: 128},
 		// The scratch keeps its predicate view (32 bytes here) for the
@@ -176,6 +178,8 @@ func TestMembershipScratchDoesNotStarveOutput(t *testing.T) {
 		{name: "selective output fits", limit: 160, selective: true},
 		{name: "early output pressure", limit: 64, selective: true, bypass: true, stagedPressure: true},
 		{name: "late output pressure", limit: 96, selective: true, bypass: true},
+		{name: "no predicate", limit: 160, selective: true, noPredicate: true},
+		{name: "no predicate, output pressure", limit: 64, selective: true, bypass: true, noPredicate: true},
 		{name: "callback capacity error", limit: 128, predicateError: true},
 		{name: "real predicate result pressure", limit: 64, selective: true, bypass: true, realPredicate: true, stagedPressure: true},
 		{name: "generic ordinary fallback", limit: 128, ordinary: true},
@@ -274,6 +278,9 @@ func TestMembershipScratchDoesNotStarveOutput(t *testing.T) {
 							}
 							return engine.ReaderFilterResult{All: true}, nil
 						},
+					}
+					if tc.noPredicate {
+						request.Membership.PredicateColumns = []int{}
 					}
 					if tc.retained {
 						scratch, err := request.MembershipScratch(len(typs), allocation)

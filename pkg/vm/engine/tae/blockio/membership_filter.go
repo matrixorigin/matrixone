@@ -63,11 +63,9 @@ func canReadMembership(ctx context.Context, info *objectio.BlockInfo,
 			return false
 		}
 	}
-	predicates := member.PredicateColumns
-	if predicates == nil {
-		predicates = early
-	}
-	return len(predicates) > 0
+	// An empty, non-nil PredicateColumns is a scan whose only filter is the
+	// membership itself.
+	return member.PredicateColumns != nil || len(early) > 0
 }
 
 // blockDataReadMembership runs after the ordinary reader established identity

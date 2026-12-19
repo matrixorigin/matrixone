@@ -192,6 +192,10 @@ func withScopedTotalMembership(ctx context.Context, info *objectio.BlockInfo,
 		request.Membership.Bypass = true
 		request.Membership.OutputRows += int64(rejected)
 		output.CleanOnlyData()
+		if len(predicates) == 0 {
+			// No predicate names a column to read first; start from the keys.
+			predicates = early
+		}
 		return true, blockDataReadScopedOwned(ctx, info, columns, typs, predicates, policy, output, mp, fs, request, nil)
 	}
 	return handled, err
