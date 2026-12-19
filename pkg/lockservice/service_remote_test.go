@@ -3497,47 +3497,78 @@ func (c *delayedBindLookup) Send(ctx context.Context, addr string, msg morpc.Mes
 // the same transaction acquires B on T1. TN moves A to T2 but still records
 // B at T1, so commit validation alone cannot detect the lost grant.
 func TestUnsentLockFencesGrantDuringRefresh(t *testing.T) {
-	runLockServiceTests(t, []string{"origin", "owner"}, func(alloc *lockTableAllocator, services []*service) {
-		s, owner := services[0], services[1]
-		ts, uuid := parseServiceID(owner.serviceID)
-		old := alloc.Get(getServiceIdentifier(uuid, ts-1), 0, 1, 1, pb.Sharding_None)
-		remote := s.createLockTableByBind(old).(*remoteLockTable)
-		c := remote.client.(*client)
-		lookup := &delayedBindLookup{RPCClient: c.client, arrived: make(chan struct{}), resume: make(chan struct{})}
-		// Only A sees a discovery miss. B uses normal discovery and RPC.
-		remote.client = &client{service: c.service, logger: c.logger, cluster: &refreshOnDemandCluster{MOCluster: c.cluster}, client: lookup}
-		s.tableGroups.set(0, 1, remote)
-		b := alloc.Get(owner.serviceID, 0, 2, 2, pb.Sharding_None)
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-		defer cancel()
-		id := []byte("grant-during-refresh")
-		defer func() { assert.NoError(t, s.Unlock(ctx, id, timestamp.Timestamp{})) }()
-		lock := func(table uint64) (pb.Result, error) {
-			return s.Lock(ctx, table, [][]byte{[]byte("row")}, id, newTestRowExclusiveOptions())
-		}
-		done := make(chan error, 1)
-		go func() { _, err := lock(1); done <- err }()
-		select {
-		case <-lookup.arrived:
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		}
-		grant, err := lock(2)
-		// Drop the physical grant without invalidating B at the allocator.
-		lost := owner.Unlock(ctx, id, timestamp.Timestamp{})
-		next := alloc.Get(getServiceIdentifier(uuid, ts+1), 0, 1, 1, pb.Sharding_None)
-		close(lookup.resume)
-		first := <-done
-		require.NoError(t, err)
-		require.Equal(t, b, grant.LockedOn)
-		require.NoError(t, lost)
-		require.False(t, owner.activeTxnHolder.hasActiveTxn(id))
-		require.Equal(t, b, alloc.GetLatest(0, 2))
-		require.Equal(t, getServiceIdentifier(uuid, ts+1), next.ServiceID)
-		require.True(t, moerr.IsLockTableBindChangedForFencedTxn(first), "expected terminal fence, got %v", first)
-		_, err = lock(1)
-		require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err), "retry must stay fenced, got %v", err)
-	})
+	for _, tc := range []struct {
+		name               string
+		migrate, loseGrant bool
+	}{
+		{name: "restart", loseGrant: true},
+		{name: "migration-lost", migrate: true, loseGrant: true},
+		{name: "migration-live", migrate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runLockServiceTests(t, []string{"origin", "owner"}, func(alloc *lockTableAllocator, services []*service) {
+				s, owner := services[0], services[1]
+				ts, uuid := parseServiceID(owner.serviceID)
+				oldID := uuid
+				if tc.migrate {
+					oldID = "removed"
+				}
+				old := alloc.Get(getServiceIdentifier(oldID, ts-1), 0, 1, 1, pb.Sharding_None)
+				remote := s.createLockTableByBind(old).(*remoteLockTable)
+				c := remote.client.(*client)
+				lookup := &delayedBindLookup{RPCClient: c.client, arrived: make(chan struct{}), resume: make(chan struct{})}
+				// Only A sees a discovery miss. B uses normal discovery and RPC.
+				remote.client = &client{service: c.service, logger: c.logger, cluster: &refreshOnDemandCluster{MOCluster: c.cluster}, client: lookup}
+				s.tableGroups.set(0, 1, remote)
+				b := alloc.Get(owner.serviceID, 0, 2, 2, pb.Sharding_None)
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				id := []byte("grant-during-refresh")
+				defer func() { assert.NoError(t, s.Unlock(ctx, id, timestamp.Timestamp{})) }()
+				lock := func(table uint64) (pb.Result, error) {
+					return s.Lock(ctx, table, [][]byte{[]byte("row")}, id, newTestRowExclusiveOptions())
+				}
+				done := make(chan error, 1)
+				go func() { _, err := lock(1); done <- err }()
+				select {
+				case <-lookup.arrived:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				grant, err := lock(2)
+				// Drop the physical grant without invalidating B at the allocator.
+				var lost error
+				replacement := owner.serviceID
+				if tc.loseGrant {
+					lost = owner.Unlock(ctx, id, timestamp.Timestamp{})
+					replacement = getServiceIdentifier(uuid, ts+1)
+				}
+				if tc.migrate {
+					alloc.disableTableBinds(alloc.getServiceBinds(old.ServiceID))
+				}
+				next := alloc.Get(replacement, 0, 1, 1, pb.Sharding_None)
+				close(lookup.resume)
+				first := <-done
+				require.NoError(t, err)
+				require.Equal(t, b, grant.LockedOn)
+				require.NoError(t, lost)
+				require.Equal(t, replacement, next.ServiceID)
+				if !tc.loseGrant {
+					require.Same(t, ErrLockRouteRefreshed, first)
+					acquired, err := lock(1)
+					require.NoError(t, err)
+					require.Equal(t, next, acquired.LockedOn)
+					return
+				}
+				require.False(t, owner.activeTxnHolder.hasActiveTxn(id))
+				require.Equal(t, b, alloc.GetLatest(0, 2))
+
+				require.True(t, moerr.IsLockTableBindChangedForFencedTxn(first), "expected terminal fence, got %v", first)
+				_, err = lock(1)
+				require.True(t, moerr.IsLockTableBindChangedForFencedTxn(err), "retry must stay fenced, got %v", err)
+			})
+		})
+	}
 }
 
 // TN rebinds tables independently. A stale route to T0 can coexist with
@@ -3584,7 +3615,7 @@ func TestUnsentLockRetainsPriorOwnerDependency(t *testing.T) {
 	next := bind
 	next.Table++
 	require.True(t, s.acquireRemoteTxnBindRef(txn, next, &lockAdmission{}))
-	require.False(t, s.releaseUnsentBind(txn, next))
+	require.False(t, s.tryRetireBindIntentLocked(txn, next))
 	require.Contains(t, s.mu.remoteBindRefs, makeRemoteBindKey(next))
 	require.Contains(t, txn.lockHolders[next.Group].tableBindIntents, next.Table)
 }
@@ -3645,7 +3676,7 @@ func TestWriterFairRejectionRetainsSharedOrUncertainIntent(t *testing.T) {
 
 func testRejectedBindIntent(t *testing.T, writerFair bool) {
 	t.Helper()
-	for _, scenario := range []string{"overlap", "grant", "unknown", "closing", "other table", "stale dependency", "route replaced"} {
+	for _, scenario := range []string{"overlap", "grant", "unknown", "closing", "other table", "stale dependency", "stale destination", "route replaced"} {
 		t.Run(scenario, func(t *testing.T) {
 			s := &service{}
 			bind := pb.LockTable{ServiceID: getServiceIdentifier("owner", 1699999999999999999), Table: 1, Version: 1, Valid: true}
@@ -3660,10 +3691,13 @@ func testRejectedBindIntent(t *testing.T, writerFair bool) {
 
 			successor := bind
 			successor.ServiceID = getServiceIdentifier("owner", 1700000000000000000)
+			if scenario == "stale destination" {
+				successor.ServiceID = getServiceIdentifier("destination", 1700000000000000000)
+			}
 			successor.Version++
 			s.tableGroups = &lockTableHolders{holders: make(map[uint32]*lockTableHolder)}
 			s.tableGroups.set(bind.Group, bind.Table, &remoteLockTable{bind: successor})
-			txn.setBindPhaseLocked(bind, bindAwaitingReply)
+			txn.setBindPhaseLocked(bind, bindPending)
 			require.False(t, txn.fenceByBindChangedLocked(successor, s.logger))
 
 			settle := func() {
@@ -3692,9 +3726,14 @@ func testRejectedBindIntent(t *testing.T, writerFair bool) {
 				require.Equal(t, other, h.tableBindIntents[other.Table].LockTable)
 				require.Contains(t, s.mu.remoteBindRefs, makeRemoteBindKey(other))
 				return
-			case "stale dependency":
+			case "stale dependency", "stale destination":
 				other := bind
 				other.Table++
+				if scenario == "stale destination" {
+					// A pending intent on an earlier destination generation appeared
+					// after publication but before the negative reply was settled.
+					other.ServiceID = getServiceIdentifier("destination", 1699999999999999999)
+				}
 				require.True(t, s.acquireRemoteTxnBindRef(txn, other, &lockAdmission{}))
 			case "route replaced":
 				newer := successor
@@ -3711,10 +3750,8 @@ func testRejectedBindIntent(t *testing.T, writerFair bool) {
 			case "closing":
 				txn.closing.Store(true)
 			}
-			if scenario != "route replaced" {
-				require.False(t, s.releaseUnsentBind(txn, bind))
-			}
 			settle()
+			require.True(t, txn.bindChanged)
 			require.Equal(t, bind, h.tableBindIntents[bind.Table].LockTable)
 			require.Contains(t, s.mu.remoteBindRefs, makeRemoteBindKey(bind))
 		})
@@ -4025,16 +4062,21 @@ func TestRemoteOwnerFenceStopsOriginAndPreservesUnlock(t *testing.T) {
 
 // Publish the restart after dispatch but before the caller can consume the
 // old owner's capability rejection.
-type restartOnWriterFairSend struct {
+type restartOnLockSend struct {
 	morpc.RPCClient
 	downgrade func()
 	publish   func()
 	methods   []pb.Method
 }
 
-func (c *restartOnWriterFairSend) Send(ctx context.Context, addr string, msg morpc.Message) (*morpc.Future, error) {
+func (c *restartOnLockSend) Send(ctx context.Context, addr string, msg morpc.Message) (*morpc.Future, error) {
 	method := msg.(*pb.Request).Method
 	c.methods = append(c.methods, method)
+	if method == pb.Method_Lock {
+		// Backend creation failed before MORPC accepted the request.
+		c.publish()
+		return nil, syscall.ECONNRESET
+	}
 	if method == pb.Method_LockWriterFair {
 		c.downgrade()
 	}
@@ -4046,6 +4088,15 @@ func (c *restartOnWriterFairSend) Send(ctx context.Context, addr string, msg mor
 }
 
 func TestWriterFairRejectionDuringOwnerRestart(t *testing.T) {
+	testFirstLockDuringRestart(t, true)
+}
+
+func TestUnsubmittedLockDuringOwnerRestart(t *testing.T) {
+	testFirstLockDuringRestart(t, false)
+}
+
+func testFirstLockDuringRestart(t *testing.T, writerFair bool) {
+	t.Helper()
 	runLockServiceTests(t, []string{"origin", "owner"}, func(alloc *lockTableAllocator, services []*service) {
 		s, owner := services[0], services[1]
 		rt := moruntime.ServiceRuntime(owner.cfg.ServiceID)
@@ -4057,7 +4108,7 @@ func TestWriterFairRejectionDuringOwnerRestart(t *testing.T) {
 		old := alloc.Get(getServiceIdentifier(uuid, ts-1), 0, 1, 1, pb.Sharding_None)
 		remote := s.createLockTableByBind(old).(*remoteLockTable)
 		c := remote.client.(*client)
-		transport := &restartOnWriterFairSend{
+		transport := &restartOnLockSend{
 			RPCClient: c.client,
 			// Both services use the fixture's runtime. Downgrade only after
 			// the origin has passed its local capability check.
@@ -4071,12 +4122,16 @@ func TestWriterFairRejectionDuringOwnerRestart(t *testing.T) {
 		s.tableGroups.set(0, 1, remote)
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
-		id := []byte("writer-fair-restart")
+		id := []byte("first-lock-restart")
 		defer func() { assert.NoError(t, s.Unlock(ctx, id, timestamp.Timestamp{})) }()
 		opts := newTestRowSharedOptions()
-		opts.WriterFair = true
+		opts.WriterFair = writerFair
+		method := pb.Method_Lock
+		if writerFair {
+			method = pb.Method_LockWriterFair
+		}
 		_, err := s.Lock(ctx, 1, newTestRows(1), id, opts)
-		require.Equal(t, []pb.Method{pb.Method_LockWriterFair}, transport.methods)
+		require.Equal(t, []pb.Method{method}, transport.methods)
 		require.Same(t, ErrLockRouteRefreshed, err)
 		s.mu.RLock()
 		_, retained := s.mu.remoteBindRefs[makeRemoteBindKey(old)]

@@ -164,7 +164,7 @@ func (l *remoteLockTable) lock(
 	first := opts.firstRemoteBind != nil && req.Method != pb.Method_TryLock
 	var discovery *activeTxn
 	if first {
-		phase := bindAwaitingReply
+		phase := bindPending
 		if _, ok := l.client.(*client); ok {
 			phase = bindDiscovering
 			discovery = txn
@@ -247,26 +247,28 @@ func (l *remoteLockTable) lock(
 		}
 	}
 
-	txn.Lock()
-
-	// txn closed
-	if txnGeneration != txn.generation ||
-		!bytes.Equal(req.Lock.TxnID, txn.txnID) {
-		cb(pb.Result{}, ErrTxnNotFound)
-		return
+	// Backend creation may fail after dispatch was authorized but before
+	// MORPC accepted the request. Settle that proof before recording a
+	// possible grant, in the same lock order as route publication.
+	if first && !submitted {
+		opts.firstRemoteBind.bindChangeMu.RLock()
 	}
-	// A concurrent publication already refreshed the route and revoked
-	// dispatch. Retire only this private intent, without another TN lookup.
-	if discovery != nil && !submitted &&
-		txn.lockHolders[l.bind.Group].tableBindIntents[l.bind.Table].phase == bindSuperseded {
-		if txn.bindChanged || !opts.firstRemoteBind.releaseUnsentBind(txn, l.bind) {
-			txn.markBindChangedLocked(l.logger)
-			cb(pb.Result{}, ErrLockTableBindChanged)
-		} else if ctx.Err() != nil {
-			cb(pb.Result{}, ctx.Err())
-		} else {
-			cb(pb.Result{}, ErrLockRouteRefreshed)
+	txn.Lock()
+	sameTxn := txnGeneration == txn.generation && bytes.Equal(req.Lock.TxnID, txn.txnID)
+	if first && !submitted {
+		s := opts.firstRemoteBind
+		_, pinned := txn.bindReplacements[makeRemoteBindKey(l.bind)]
+		if sameTxn && pinned {
+			err = s.settleUnacquiredBindLocked(txn, l.bind, ctx.Err())
 		}
+		s.bindChangeMu.RUnlock()
+		if sameTxn && pinned {
+			cb(pb.Result{}, err)
+			return
+		}
+	}
+	if !sameTxn {
+		cb(pb.Result{}, ErrTxnNotFound)
 		return
 	}
 	// Keep a redirected request visible to the bind fence until the allocator
@@ -567,7 +569,7 @@ func (l *remoteLockTable) lock(
 	// Keep the intent and heartbeat reference through the unlocked lookup.
 	// Otherwise a concurrent grant on another table can escape the fence.
 	if unsent {
-		txn.setBindPhaseLocked(l.bind, bindRefreshing)
+		txn.setBindPhaseLocked(l.bind, bindPending)
 	}
 	txn.Unlock()
 	err = l.handleErrorWithContext(ctx, err, true)
@@ -575,11 +577,11 @@ func (l *remoteLockTable) lock(
 		opts.firstRemoteBind.bindChangeMu.RLock()
 	}
 	txn.Lock()
-	sameTxn := txnGeneration == txn.generation && bytes.Equal(req.Lock.TxnID, txn.txnID)
+	sameTxn = txnGeneration == txn.generation && bytes.Equal(req.Lock.TxnID, txn.txnID)
 	if unsent {
 		s := opts.firstRemoteBind
 		if sameTxn && !txn.bindChanged {
-			err = s.finishUnsentRefreshLocked(txn, l.bind, err)
+			err = s.settleUnacquiredBindLocked(txn, l.bind, err)
 		}
 		s.bindChangeMu.RUnlock()
 	}

@@ -1599,26 +1599,32 @@ func (s *service) acquireRemoteTxnBindRef(txn *activeTxn, bind pb.LockTable, adm
 	return s.acquireRemoteBindRefLocked(key, bind)
 }
 
-// Recheck under txn's mutex after discovery or TN lookup. A different table
-// may have acquired a grant or published an intent while txn was unlocked.
-func (s *service) releaseUnsentBind(txn *activeTxn, bind pb.LockTable) bool {
-	if !txn.privateBindIntentLocked(bind) || txn.hasStaleOwnerDependencyLocked(bind, 0) {
+// A negative RPC outcome only settles this request. Under bindChangeMu
+// and txn's mutex, recheck the exact published route and all dependencies
+// acquired while discovery, transport or the TN lookup was in progress.
+func (s *service) tryRetireBindIntentLocked(txn *activeTxn, bind pb.LockTable) bool {
+	next, pinned := txn.bindReplacements[makeRemoteBindKey(bind)]
+	if txn.bindChanged || !txn.privateBindIntentLocked(bind) ||
+		(pinned && !s.currentBindMatches(bind, next)) || txn.hasStaleOwnerDependencyLocked(bind, next) {
 		return false
 	}
-	s.releaseBindIntent(txn, bind)
+	delete(txn.bindReplacements, makeRemoteBindKey(bind))
+	delete(txn.lockHolders[bind.Group].tableBindIntents, bind.Table)
+	s.mu.Lock()
+	s.releaseRemoteBindRefLocked(bind)
+	s.mu.Unlock()
 	return true
 }
 
-// The caller holds bindChangeMu for reading and txn's mutex. An unrelated
-// publication can supersede the intent even when our own TN lookup failed.
-func (s *service) finishUnsentRefreshLocked(txn *activeTxn, bind pb.LockTable, err error) error {
-	if s.releaseUnsentBind(txn, bind) {
+func (s *service) settleUnacquiredBindLocked(txn *activeTxn, bind pb.LockTable, err error) error {
+	_, pinned := txn.bindReplacements[makeRemoteBindKey(bind)]
+	if (pinned || err != nil) && s.tryRetireBindIntentLocked(txn, bind) {
 		if err == nil {
 			return ErrLockRouteRefreshed
 		}
 		return err
 	}
-	if err == nil || txn.lockHolders[bind.Group].tableBindIntents[bind.Table].phase == bindSuperseded {
+	if err == nil || pinned {
 		txn.markBindChangedLocked(s.logger)
 		return ErrLockTableBindChanged
 	}
@@ -1627,23 +1633,15 @@ func (s *service) finishUnsentRefreshLocked(txn *activeTxn, bind pb.LockTable, e
 	return err
 }
 
-// The caller holds bindChangeMu for reading and txn's mutex. A restart
-// published during the rejected RPC rules out fallback to the old owner.
 func (s *service) prepareWriterFairFallbackLocked(txn *activeTxn, bind pb.LockTable) error {
 	if txn.bindChanged {
 		return ErrLockTableBindChanged
 	}
-	next, pinned := txn.restartFences[makeRemoteBindKey(bind)]
-	if !pinned {
-		txn.setBindPhaseLocked(bind, bindDiscovering)
-		return nil
+	if _, pinned := txn.bindReplacements[makeRemoteBindKey(bind)]; pinned {
+		return s.settleUnacquiredBindLocked(txn, bind, nil)
 	}
-	if !s.currentBindMatches(bind, next) || !txn.privateBindIntentLocked(bind) || !txn.matchesRestartLocked(bind, next) {
-		txn.markBindChangedLocked(s.logger)
-		return ErrLockTableBindChanged
-	}
-	s.releaseBindIntent(txn, bind)
-	return ErrLockRouteRefreshed
+	txn.setBindPhaseLocked(bind, bindDiscovering)
+	return nil
 }
 
 func (s *service) currentBindMatches(bind pb.LockTable, next remoteBindKey) bool {
@@ -1659,38 +1657,11 @@ func (s *service) currentBindMatches(bind pb.LockTable, next remoteBindKey) bool
 // freshly published intent while it is still exclusive to that request.
 // The caller holds bindChangeMu for reading and txn's mutex.
 func (s *service) releaseRedirectedBind(txn *activeTxn, bind, successor pb.LockTable) {
-	// Check the refreshed route under the same publication barrier as admission.
-	next := makeRemoteBindKey(successor)
-	if !successor.Valid || !s.currentBindMatches(bind, next) {
+	next, pinned := txn.bindReplacements[makeRemoteBindKey(bind)]
+	if !pinned || !successor.Valid || next != makeRemoteBindKey(successor) ||
+		!s.tryRetireBindIntentLocked(txn, bind) {
 		txn.markBindChangedLocked(s.logger)
-		return
 	}
-	if txn.closing.Load() {
-		return
-	}
-	h := txn.lockHolders[bind.Group]
-	if h == nil || !h.tableBindIntents[bind.Table].Equal(bind) {
-		return
-	}
-	if _, held := h.tableBinds[bind.Table]; held || txn.isRemoteUnlockRequiredLocked(bind.Group, bind.Table) {
-		return
-	}
-	intent := h.tableBindIntents[bind.Table]
-	// The owner reply proves refusal, not the current generation. Only a
-	// confirmed restart observed during publication can justify a retry.
-	if intent.shared || !txn.matchesRestartLocked(bind, next) {
-		txn.markBindChangedLocked(s.logger)
-		return
-	}
-	s.releaseBindIntent(txn, bind)
-}
-
-func (s *service) releaseBindIntent(txn *activeTxn, bind pb.LockTable) {
-	delete(txn.restartFences, makeRemoteBindKey(bind))
-	delete(txn.lockHolders[bind.Group].tableBindIntents, bind.Table)
-	s.mu.Lock()
-	s.releaseRemoteBindRefLocked(bind)
-	s.mu.Unlock()
 }
 
 func (s *service) acquireRemoteBindRef(bind pb.LockTable) bool {
