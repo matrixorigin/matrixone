@@ -50,6 +50,19 @@ type remoteUnlockFault struct {
 	blocked atomic.Bool
 }
 
+// SQL and transaction processing precede the fault. Only start measuring
+// responsiveness once the owner has actually intercepted an unlock.
+func (f *remoteUnlockFault) waitForAttempt(t *testing.T, ctx context.Context, done <-chan error) {
+	t.Helper()
+	select {
+	case <-f.seen:
+	case err := <-done:
+		t.Fatalf("operation returned before remote unlock: %v", err)
+	case <-ctx.Done():
+		t.Fatalf("waiting for remote unlock: %v", ctx.Err())
+	}
+}
+
 func startSchemaEvolutionUnlockTestCluster(t *testing.T, fault *atomic.Pointer[remoteUnlockFault]) embed.Cluster {
 	t.Helper()
 	require.NoError(t, embed.CloseBaseClusterTests())
@@ -161,14 +174,8 @@ func TestCDCRegistrationRemoteUnlockCancellation(t *testing.T) {
 					})
 				done <- err
 			}()
-			select {
-			case <-f.seen:
-				stopRegister()
-			case err := <-done:
-				t.Fatalf("registration ended before remote unlock: %v", err)
-			case <-time.After(8 * time.Second):
-				t.Fatal("registration did not reach remote unlock")
-			}
+			f.waitForAttempt(t, registerCtx, done)
+			stopRegister()
 			select {
 			case err := <-done:
 				require.ErrorContains(t, err, "add cdc task status failed")
@@ -305,13 +312,7 @@ func TestPublicationReturnsDuringRemoteUnlock(t *testing.T) {
 			f.blocked.Store(true)
 			fault.Store(f)
 			require.NoError(t, holder.Commit())
-			select {
-			case <-f.seen:
-			case err := <-done:
-				t.Fatalf("statement returned before attempting remote unlock: %v", err)
-			case <-time.After(8 * time.Second):
-				t.Fatal("statement did not reach remote unlock")
-			}
+			f.waitForAttempt(t, ctx, done)
 			select {
 			case err := <-done:
 				if step.duplicate {
