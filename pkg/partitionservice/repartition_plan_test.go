@@ -119,9 +119,13 @@ func TestRepartitionCopyMaintainsIndexes(t *testing.T) {
 			for _, index := range target.Indexes {
 				require.Equal(t, 1, indexInserts[index.IndexTableName], index.IndexName)
 			}
+		case 4:
+			require.Equal(t, fmt.Sprintf("select col_name, col_index, offset from mo_catalog.mo_increment_columns where table_id = %d", source.TblId), sql)
+		case 5:
+			require.Contains(t, sql, "select cast(coalesce(max(case when `id` > 0 then `id` else 0 end), 0) as unsigned) from")
 		}
 		return executor.Result{}, nil
 	})
 	require.NoError(t, storage.Redefine(ctx, source.TblId, partition, nil))
-	require.Equal(t, 5, calls)
+	require.Equal(t, 7, calls)
 }

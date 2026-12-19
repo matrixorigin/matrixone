@@ -16,7 +16,9 @@ package partitionservice
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -27,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
@@ -48,7 +51,15 @@ type storage struct {
 	sid               string
 	exec              executor.SQLExecutor
 	eng               engine.Engine
+	incr              incrservice.AutoIncrementService
 	validateGenerated func(context.Context, *plan.TableDef, *tree.CreateTable) error
+}
+
+func (s *storage) autoIncrementService() incrservice.AutoIncrementService {
+	if s.incr != nil {
+		return s.incr
+	}
+	return incrservice.GetAutoIncrementService(s.sid)
 }
 
 func NewStorage(
@@ -325,7 +336,31 @@ func (s *storage) Redefine(
 
 	return s.exec.ExecTxn(
 		ctx,
-		func(txn executor.TxnExecutor) error {
+		func(txn executor.TxnExecutor) (retErr error) {
+			var resetCleanup []uint64
+			defer func() {
+				if retErr == nil && ctx.Err() != nil {
+					retErr = ctx.Err()
+				}
+				if retErr == nil || len(resetCleanup) == 0 {
+					return
+				}
+				svc := s.autoIncrementService()
+				if svc == nil {
+					return
+				}
+				cleanupCtx := context.WithoutCancel(ctx)
+				var cleanupErr error
+				for _, id := range resetCleanup {
+					cleanupErr = errors.Join(cleanupErr, svc.DiscardOffsetReset(cleanupCtx, id, txn.Txn()))
+				}
+				if cleanupErr != nil {
+					if _, ok := retErr.(*moerr.Error); !ok {
+						retErr = errors.Join(retErr, cleanupErr)
+					}
+				}
+			}()
+
 			_, _, source, err := s.eng.GetRelationById(ctx, txn.Txn(), tableID)
 			if err != nil {
 				return err
@@ -370,6 +405,17 @@ func (s *storage) Redefine(
 			}
 			rs.Close()
 
+			// Carry the source table's AUTO_INCREMENT high-water mark forward to
+			// the replacement before dropping the source allocator.
+			if tmpTableID, err := s.reconcileRedefineAutoIncrement(ctx, accountID, def, tmp, txn); err != nil {
+				if tmpTableID != 0 {
+					resetCleanup = append(resetCleanup, tmpTableID)
+				}
+				return err
+			} else if tmpTableID != 0 {
+				resetCleanup = append(resetCleanup, tmpTableID)
+			}
+
 			// 3. drop old table
 			sql = fmt.Sprintf("drop table `%s`", def.Name)
 			rs, err = txn.Exec(
@@ -396,6 +442,183 @@ func (s *storage) Redefine(
 		},
 		opts,
 	)
+}
+
+func (s *storage) reconcileRedefineAutoIncrement(
+	ctx context.Context,
+	accountID uint32,
+	def *plan.TableDef,
+	tmpName string,
+	txn executor.TxnExecutor,
+) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	sourceAutoCols := incrservice.GetUserAutoColumnFromDef(def)
+	if len(sourceAutoCols) == 0 {
+		return 0, nil
+	}
+	txnOp := txn.Txn()
+	if txnOp == nil {
+		return 0, moerr.NewInternalError(ctx, "missing transaction for partition AUTO_INCREMENT reconciliation")
+	}
+	if !engine.TxnSupportsAutoIncrEpochFence(txnOp) {
+		return 0, moerr.NewNotSupported(
+			ctx,
+			"AUTO_INCREMENT allocator reset requires epoch fencing on every TN service",
+		)
+	}
+
+	db, err := s.eng.Database(ctx, def.DbName, txnOp)
+	if err != nil {
+		return 0, err
+	}
+	tmpRel, err := db.Relation(ctx, tmpName, nil)
+	if err != nil {
+		return 0, err
+	}
+	tmpDef := tmpRel.GetTableDef(ctx)
+	tmpAutoCols := incrservice.GetUserAutoColumnFromDef(tmpDef)
+	if len(tmpAutoCols) == 0 {
+		return 0, nil
+	}
+	tmpTableID := tmpRel.GetTableID(ctx)
+
+	sourceNamesByName := make(map[string]string, len(sourceAutoCols))
+	sourceNamesByIndex := make(map[int32]string, len(sourceAutoCols))
+	for _, col := range sourceAutoCols {
+		lower := sqlcompat.ToLower(col.ColName)
+		sourceNamesByName[lower] = lower
+		sourceNamesByIndex[int32(col.ColIndex)] = lower
+	}
+
+	offsetSQL := fmt.Sprintf(
+		"select col_name, col_index, offset from %s.%s where table_id = %d",
+		catalog.MO_CATALOG,
+		catalog.MOAutoIncrTable,
+		def.TblId,
+	)
+	sourceOffsets := make(map[string]uint64, len(sourceAutoCols))
+	readSourceOffsets := func(res executor.Result) {
+		defer res.Close()
+		res.ReadRows(func(rows int, cols []*vector.Vector) bool {
+			if rows == 0 || len(cols) < 3 {
+				return true
+			}
+			colIndexes := vector.MustFixedColWithTypeCheck[int32](cols[1])
+			offsets := vector.MustFixedColWithTypeCheck[uint64](cols[2])
+			for i := 0; i < rows; i++ {
+				var name string
+				if !cols[0].IsNull(uint64(i)) {
+					if mapped, ok := sourceNamesByName[sqlcompat.ToLower(cols[0].GetStringAt(i))]; ok {
+						name = mapped
+					}
+				}
+				if name == "" {
+					name = sourceNamesByIndex[colIndexes[i]]
+				}
+				if name != "" {
+					sourceOffsets[name] = max(sourceOffsets[name], offsets[i])
+				}
+			}
+			return true
+		})
+	}
+
+	res, err := txn.Exec(offsetSQL, executor.StatementOption{}.WithDisableLog())
+	if err != nil {
+		return 0, err
+	}
+	readSourceOffsets(res)
+
+	// Read committed allocator offsets as well so ranges allocated in a separate
+	// internal transaction during an open snapshot-isolation transaction are not
+	// missed by the transaction's older snapshot.
+	committedRes, err := s.exec.Exec(
+		ctx,
+		offsetSQL,
+		executor.Options{}.
+			WithDatabase(catalog.MO_CATALOG).
+			WithAccountID(accountID).
+			WithWaitCommittedLogApplied().
+			WithStatementOption(executor.StatementOption{}.WithDisableLog()),
+	)
+	if err != nil {
+		return 0, err
+	}
+	readSourceOffsets(committedRes)
+
+	svc := s.autoIncrementService()
+	if svc == nil {
+		return 0, moerr.NewInternalError(ctx, "missing AUTO_INCREMENT service for partition redefinition")
+	}
+
+	var cleanupTableID uint64
+	for _, col := range tmpAutoCols {
+		if err := ctx.Err(); err != nil {
+			return cleanupTableID, err
+		}
+		colIdent := sqlquote.Ident(col.ColName)
+		maxSQL := fmt.Sprintf(
+			"select cast(coalesce(max(case when %s > 0 then %s else 0 end), 0) as unsigned) from %s",
+			colIdent,
+			colIdent,
+			sqlquote.QualifiedIdent(def.DbName, tmpName),
+		)
+		maxRes, err := txn.Exec(maxSQL, executor.StatementOption{}.WithDisableLog())
+		if err != nil {
+			return cleanupTableID, err
+		}
+		var copiedMax uint64
+		func() {
+			defer maxRes.Close()
+			maxRes.ReadRows(func(rows int, cols []*vector.Vector) bool {
+				if rows > 0 && len(cols) > 0 && !cols[0].IsNull(0) {
+					copiedMax = executor.GetFixedRows[uint64](cols[0])[0]
+				}
+				return false
+			})
+		}()
+
+		name := sqlcompat.ToLower(col.ColName)
+		colType := types.T(tmpDef.Cols[col.ColIndex].Typ.Id)
+		sourceOffset := clampAutoIncrSourceOffset(colType, sourceOffsets[name])
+		effectiveOffset := max(tmpDef.AutoIncrOffset, copiedMax, sourceOffset)
+		if err := incrservice.ValidateAutoColumnOffset(ctx, colType, effectiveOffset); err != nil {
+			return cleanupTableID, err
+		}
+		cleanupTableID = tmpTableID
+		if err := svc.SetOffset(ctx, tmpTableID, col.ColName, effectiveOffset, txnOp); err != nil {
+			return cleanupTableID, err
+		}
+	}
+	return cleanupTableID, nil
+}
+
+func clampAutoIncrSourceOffset(typ types.T, offset uint64) uint64 {
+	var limit uint64
+	switch typ {
+	case types.T_uint8:
+		limit = math.MaxUint8
+	case types.T_uint16:
+		limit = math.MaxUint16
+	case types.T_uint32:
+		limit = math.MaxUint32
+	case types.T_int8:
+		limit = math.MaxInt8
+	case types.T_int16:
+		limit = math.MaxInt16
+	case types.T_int32:
+		limit = math.MaxInt32
+	case types.T_int64:
+		limit = math.MaxInt64
+	default:
+		return offset
+	}
+	if offset > limit {
+		return limit
+	}
+	return offset
 }
 
 func (s *storage) Rename(

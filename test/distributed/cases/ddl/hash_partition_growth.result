@@ -187,3 +187,50 @@ select a, b from linear_hash_route order by a;
 a    b
 9    14
 drop table linear_hash_route;
+drop table if exists hash_auto_incr;
+create table hash_auto_incr(id int auto_increment primary key, v int) partition by hash(id) partitions 4;
+insert into hash_auto_incr(v) values (10), (20), (30);
+delete from hash_auto_incr where id = 3;
+alter table hash_auto_incr add partition partitions 2;
+insert into hash_auto_incr(v) values (40);
+select count(*) as surviving_low from hash_auto_incr where id <= 3;
+surviving_low
+2
+select count(*) as advanced_after_add from hash_auto_incr where v = 40 and id > 3;
+advanced_after_add
+1
+set @hash_after_add = (select id from hash_auto_incr where v = 40);
+delete from hash_auto_incr;
+alter table hash_auto_incr coalesce partition 3;
+insert into hash_auto_incr(v) values (50);
+select count(*) as advanced_after_empty_coalesce from hash_auto_incr where v = 50 and id > @hash_after_add;
+advanced_after_empty_coalesce
+1
+set @hash_after_empty = (select id from hash_auto_incr where v = 50);
+begin;
+alter table hash_auto_incr add partition partitions 2;
+rollback;
+select count(*) as parts_after_rollback from information_schema.partitions
+where table_schema = database() and table_name = 'hash_auto_incr';
+parts_after_rollback
+3
+insert into hash_auto_incr(v) values (60);
+select count(*) as advanced_after_rollback from hash_auto_incr where v = 60 and id > @hash_after_empty;
+advanced_after_rollback
+1
+drop table hash_auto_incr;
+drop table if exists key_auto_incr;
+create table key_auto_incr(id int auto_increment primary key, v int) auto_increment = 50 partition by key(id) partitions 2;
+alter table key_auto_incr add partition partitions 2;
+insert into key_auto_incr(v) values (1);
+select count(*) as seeded_after_key_add from key_auto_incr where v = 1 and id >= 50;
+seeded_after_key_add
+1
+set @key_after_add = (select id from key_auto_incr where v = 1);
+delete from key_auto_incr;
+alter table key_auto_incr coalesce partition 2;
+insert into key_auto_incr(v) values (2);
+select count(*) as advanced_after_key_coalesce from key_auto_incr where v = 2 and id > @key_after_add;
+advanced_after_key_coalesce
+1
+drop table key_auto_incr;

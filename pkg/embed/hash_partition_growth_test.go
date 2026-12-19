@@ -1,0 +1,169 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package embed
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"testing"
+	"time"
+
+	_ "github.com/go-sql-driver/mysql"
+	"github.com/stretchr/testify/require"
+)
+
+func TestHashKeyPartitionGrowthAutoIncrementContinuity(t *testing.T) {
+	RunBaseClusterTests(t, func(cluster Cluster) {
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		db.SetMaxIdleConns(0)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+
+		const dbName = "hash_key_auto_incr_growth_test"
+		_, err = db.ExecContext(ctx, "drop database if exists "+dbName)
+		require.NoError(t, err)
+		_, err = db.ExecContext(ctx, "create database "+dbName)
+		require.NoError(t, err)
+		defer func() {
+			_, _ = db.ExecContext(ctx, "drop database if exists "+dbName)
+		}()
+
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		_, err = conn.ExecContext(ctx, "use "+dbName)
+		require.NoError(t, err)
+
+		for _, tc := range []struct {
+			name string
+			part string
+		}{
+			{"hash", "partition by hash(id) partitions 4"},
+			{"key", "partition by key(id) partitions 4"},
+			{"linear_hash", "partition by linear hash(id) partitions 4"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tbl := "t_" + tc.name
+				_, err := conn.ExecContext(ctx, fmt.Sprintf(
+					"create table %s (id int auto_increment primary key, v int) %s",
+					tbl, tc.part,
+				))
+				require.NoError(t, err)
+
+				// 1. Delete the highest issued ID, then ADD PARTITION.
+				_, err = conn.ExecContext(ctx, fmt.Sprintf("insert into %s (v) values (10), (20), (30)", tbl))
+				require.NoError(t, err)
+				var maxIssued int64
+				require.NoError(t, conn.QueryRowContext(ctx, fmt.Sprintf("select max(id) from %s", tbl)).Scan(&maxIssued))
+				require.EqualValues(t, 3, maxIssued)
+				_, err = conn.ExecContext(ctx, fmt.Sprintf("delete from %s where id = %d", tbl, maxIssued))
+				require.NoError(t, err)
+
+				_, err = conn.ExecContext(ctx, fmt.Sprintf("alter table %s add partition partitions 2", tbl))
+				require.NoError(t, err)
+				_, err = conn.ExecContext(ctx, fmt.Sprintf("insert into %s (v) values (40)", tbl))
+				require.NoError(t, err)
+				var afterAdd int64
+				require.NoError(t, conn.QueryRowContext(ctx, fmt.Sprintf("select id from %s where v = 40", tbl)).Scan(&afterAdd))
+				require.Greater(t, afterAdd, maxIssued, "ADD PARTITION must not reuse deleted highest AUTO_INCREMENT ID")
+
+				// 2. Delete all rows (empty table), then COALESCE PARTITION.
+				_, err = conn.ExecContext(ctx, fmt.Sprintf("delete from %s", tbl))
+				require.NoError(t, err)
+				_, err = conn.ExecContext(ctx, fmt.Sprintf("alter table %s coalesce partition 3", tbl))
+				require.NoError(t, err)
+				_, err = conn.ExecContext(ctx, fmt.Sprintf("insert into %s (v) values (50)", tbl))
+				require.NoError(t, err)
+				var afterEmptyCoalesce int64
+				require.NoError(t, conn.QueryRowContext(ctx, fmt.Sprintf("select id from %s where v = 50", tbl)).Scan(&afterEmptyCoalesce))
+				require.Greater(t, afterEmptyCoalesce, afterAdd, "COALESCE PARTITION on empty table must not reset AUTO_INCREMENT")
+
+				// 3. Explicit transaction rollback must keep original partition count and allocator intact.
+				_, err = conn.ExecContext(ctx, "begin")
+				require.NoError(t, err)
+				_, err = conn.ExecContext(ctx, fmt.Sprintf("alter table %s add partition partitions 2", tbl))
+				require.NoError(t, err)
+				_, err = conn.ExecContext(ctx, "rollback")
+				require.NoError(t, err)
+
+				var parts int
+				require.NoError(t, conn.QueryRowContext(ctx,
+					"select count(*) from information_schema.partitions where table_schema = ? and table_name = ?",
+					dbName, tbl,
+				).Scan(&parts))
+				require.Equal(t, 3, parts)
+
+				_, err = conn.ExecContext(ctx, fmt.Sprintf("insert into %s (v) values (60)", tbl))
+				require.NoError(t, err)
+				var afterRollback int64
+				require.NoError(t, conn.QueryRowContext(ctx, fmt.Sprintf("select id from %s where v = 60", tbl)).Scan(&afterRollback))
+				require.Greater(t, afterRollback, afterEmptyCoalesce, "ROLLBACK of resize must preserve source allocator continuity")
+
+				// 4. Same-transaction INSERT + DELETE highest + ADD PARTITION + COMMIT.
+				_, err = conn.ExecContext(ctx, "begin")
+				require.NoError(t, err)
+				_, err = conn.ExecContext(ctx, fmt.Sprintf("insert into %s (v) values (70)", tbl))
+				require.NoError(t, err)
+				var inTxnID int64
+				require.NoError(t, conn.QueryRowContext(ctx, fmt.Sprintf("select id from %s where v = 70", tbl)).Scan(&inTxnID))
+				require.Greater(t, inTxnID, afterRollback)
+				_, err = conn.ExecContext(ctx, fmt.Sprintf("delete from %s where id = %d", tbl, inTxnID))
+				require.NoError(t, err)
+				_, err = conn.ExecContext(ctx, fmt.Sprintf("alter table %s add partition partitions 1", tbl))
+				require.NoError(t, err)
+				_, err = conn.ExecContext(ctx, "commit")
+				require.NoError(t, err)
+
+				_, err = conn.ExecContext(ctx, fmt.Sprintf("insert into %s (v) values (80)", tbl))
+				require.NoError(t, err)
+				var afterTxnCommit int64
+				require.NoError(t, conn.QueryRowContext(ctx, fmt.Sprintf("select id from %s where v = 80", tbl)).Scan(&afterTxnCommit))
+				require.Greater(t, afterTxnCommit, inTxnID)
+			})
+		}
+
+		// 5. Initial AUTO_INCREMENT table option and ALTER TABLE AUTO_INCREMENT high-water mark.
+		_, err = conn.ExecContext(ctx,
+			"create table t_seed (id int auto_increment primary key, v int) auto_increment = 50 partition by hash(id) partitions 2")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "alter table t_seed add partition partitions 2")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "insert into t_seed (v) values (1)")
+		require.NoError(t, err)
+		var seeded int64
+		require.NoError(t, conn.QueryRowContext(ctx, "select id from t_seed where v = 1").Scan(&seeded))
+		require.GreaterOrEqual(t, seeded, int64(50))
+
+		// Explicit high-ID insert followed by deletion must still advance the
+		// replacement allocator beyond the deleted high-water mark.
+		_, err = conn.ExecContext(ctx, "insert into t_seed (id, v) values (50000, 2)")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "delete from t_seed where id = 50000")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "alter table t_seed coalesce partition 2")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "insert into t_seed (v) values (3)")
+		require.NoError(t, err)
+		var raised int64
+		require.NoError(t, conn.QueryRowContext(ctx, "select id from t_seed where v = 3").Scan(&raised))
+		require.Greater(t, raised, int64(50000))
+	})
+}

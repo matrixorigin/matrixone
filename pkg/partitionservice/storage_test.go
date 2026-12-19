@@ -23,8 +23,12 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -360,35 +364,115 @@ type repartitionTestRelation struct {
 
 func (r repartitionTestRelation) GetTableDef(context.Context) *plan.TableDef { return r.def }
 
+func (r repartitionTestRelation) GetTableID(context.Context) uint64 { return r.def.TblId }
+
 func (r repartitionTestRelation) GetTableIdentity() defines.TableIdentity {
 	return defines.TableIdentity{LogicalID: r.def.TblId}
 }
 
+type repartitionTestDatabase struct {
+	engine.Database
+	tmpDef *plan.TableDef
+}
+
+func (d repartitionTestDatabase) Relation(context.Context, string, any) (engine.Relation, error) {
+	return repartitionTestRelation{def: d.tmpDef}, nil
+}
+
 type repartitionTestEngine struct {
 	engine.Engine
-	def *plan.TableDef
+	def    *plan.TableDef
+	tmpDef *plan.TableDef
 }
 
 func (e repartitionTestEngine) GetRelationById(context.Context, client.TxnOperator, uint64) (string, string, engine.Relation, error) {
 	return e.def.DbName, e.def.Name, repartitionTestRelation{def: e.def}, nil
 }
 
+func (e repartitionTestEngine) Database(context.Context, string, client.TxnOperator) (engine.Database, error) {
+	tmp := e.tmpDef
+	if tmp == nil {
+		copied := *e.def
+		copied.TblId = e.def.TblId + 1000
+		tmp = &copied
+	}
+	return repartitionTestDatabase{tmpDef: tmp}, nil
+}
+
+type repartitionEpochWorkspace struct {
+	client.Workspace
+	supported bool
+}
+
+func (w repartitionEpochWorkspace) SupportsAutoIncrEpochFence() bool { return w.supported }
+
+type repartitionEpochTxn struct {
+	client.TxnOperator
+	supported bool
+}
+
+func (t repartitionEpochTxn) GetWorkspace() client.Workspace {
+	return repartitionEpochWorkspace{supported: t.supported}
+}
+
+type repartitionTestIncrService struct {
+	incrservice.AutoIncrementService
+	setCalls     []repartitionSetOffsetCall
+	discardCalls []uint64
+	setErr       error
+}
+
+type repartitionSetOffsetCall struct {
+	tableID uint64
+	colName string
+	offset  uint64
+}
+
+func (s *repartitionTestIncrService) SetOffset(_ context.Context, tableID uint64, colName string, offset uint64, _ client.TxnOperator) error {
+	s.setCalls = append(s.setCalls, repartitionSetOffsetCall{
+		tableID: tableID,
+		colName: colName,
+		offset:  offset,
+	})
+	return s.setErr
+}
+
+func (s *repartitionTestIncrService) DiscardOffsetReset(_ context.Context, tableID uint64, _ client.TxnOperator) error {
+	s.discardCalls = append(s.discardCalls, tableID)
+	return nil
+}
+
 type repartitionTestExecutor struct {
 	executor.SQLExecutor
-	run func(string, executor.StatementOption) (executor.Result, error)
+	run     func(string, executor.StatementOption) (executor.Result, error)
+	execRun func(string, executor.Options) (executor.Result, error)
+	txnOp   client.TxnOperator
+}
+
+func (e repartitionTestExecutor) Exec(_ context.Context, sql string, opts executor.Options) (executor.Result, error) {
+	if e.execRun != nil {
+		return e.execRun(sql, opts)
+	}
+	return executor.Result{}, nil
 }
 
 func (e repartitionTestExecutor) ExecTxn(_ context.Context, run func(executor.TxnExecutor) error, _ executor.Options) error {
-	return run(repartitionTestTxn{run: e.run})
+	return run(repartitionTestTxn{run: e.run, txnOp: e.txnOp})
 }
 
 type repartitionTestTxn struct {
 	executor.TxnExecutor
-	run func(string, executor.StatementOption) (executor.Result, error)
+	run   func(string, executor.StatementOption) (executor.Result, error)
+	txnOp client.TxnOperator
 }
 
-func (repartitionTestTxn) Use(string)              {}
-func (repartitionTestTxn) Txn() client.TxnOperator { return nil }
+func (repartitionTestTxn) Use(string) {}
+func (e repartitionTestTxn) Txn() client.TxnOperator {
+	if e.txnOp != nil {
+		return e.txnOp
+	}
+	return repartitionEpochTxn{supported: true}
+}
 
 func (e repartitionTestTxn) Exec(sql string, opts executor.StatementOption) (executor.Result, error) {
 	return e.run(sql, opts)
@@ -396,7 +480,11 @@ func (e repartitionTestTxn) Exec(sql string, opts executor.StatementOption) (exe
 
 // NewRepartitionStorageForTest shares the storage fixture with tests that import the SQL planner.
 func NewRepartitionStorageForTest(def *plan.TableDef, run func(string, executor.StatementOption) (executor.Result, error)) PartitionStorage {
-	return NewStorage("", repartitionTestExecutor{run: run}, repartitionTestEngine{def: def}, nil)
+	return &storage{
+		exec: repartitionTestExecutor{run: run},
+		eng:  repartitionTestEngine{def: def},
+		incr: &repartitionTestIncrService{},
+	}
 }
 
 func TestRepartitionCopiesValidatedImages(t *testing.T) {
@@ -485,4 +573,160 @@ func TestPartitionRowIDOffsetsAllOperands(t *testing.T) {
 	for i, arg := range shifted.GetF().Args {
 		require.Equal(t, expr.GetF().Args[i].GetCol().ColPos+1, arg.GetCol().ColPos)
 	}
+}
+
+func makeAutoIncrOffsetResult(t *testing.T, mp *mpool.MPool, colName string, colIdx int32, offset uint64) executor.Result {
+	t.Helper()
+	nameVec := vector.NewVec(types.T_varchar.ToType())
+	require.NoError(t, vector.AppendBytes(nameVec, []byte(colName), false, mp))
+	idxVec := vector.NewVec(types.T_int32.ToType())
+	require.NoError(t, vector.AppendFixed(idxVec, colIdx, false, mp))
+	offVec := vector.NewVec(types.T_uint64.ToType())
+	require.NoError(t, vector.AppendFixed(offVec, offset, false, mp))
+	bat := batch.NewWithSize(3)
+	bat.Vecs[0] = nameVec
+	bat.Vecs[1] = idxVec
+	bat.Vecs[2] = offVec
+	bat.SetRowCount(1)
+	return executor.Result{Mp: mp, Batches: []*batch.Batch{bat}}
+}
+
+func makeUint64ScalarResult(t *testing.T, mp *mpool.MPool, val uint64) executor.Result {
+	t.Helper()
+	vec := vector.NewVec(types.T_uint64.ToType())
+	require.NoError(t, vector.AppendFixed(vec, val, false, mp))
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = vec
+	bat.SetRowCount(1)
+	return executor.Result{Mp: mp, Batches: []*batch.Batch{bat}}
+}
+
+func TestRedefineReconcilesAutoIncrement(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), 0)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	newDef := func(typ types.T, seed uint64) (*plan.TableDef, *plan.TableDef, *tree.PartitionOption) {
+		ddl := "create table p (id int primary key auto_increment, v int) partition by hash(id) partitions 2"
+		if typ == types.T_int8 {
+			ddl = "create table p (id tinyint primary key auto_increment, v int) partition by hash(id) partitions 2"
+		}
+		def := &plan.TableDef{
+			TblId:          77,
+			DbName:         "db",
+			Name:           "p",
+			Createsql:      ddl,
+			AutoIncrOffset: seed,
+			Cols: []*plan.ColDef{
+				{Name: "id", Typ: plan.Type{Id: int32(typ), AutoIncr: true}},
+				{Name: "v", Typ: plan.Type{Id: int32(types.T_int32)}},
+			},
+		}
+		tmpDef := *def
+		tmpDef.TblId = 88
+		stmt := getCreateTableStatement(t, strings.Replace(ddl, "partitions 2", "partitions 4", 1))
+		t.Cleanup(stmt.Free)
+		return def, &tmpDef, stmt.PartitionOption
+	}
+
+	t.Run("deleted highest ID and empty table preserve source offset", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			txnOff    uint64
+			commitOff uint64
+			copiedMax uint64
+			seed      uint64
+			typ       types.T
+			want      uint64
+		}{
+			{"deleted highest", 42, 42, 2, 0, types.T_int32, 42},
+			{"empty table", 17, 17, 0, 0, types.T_int32, 17},
+			{"si committed allocate newer than txn snapshot", 0, 5000, 2, 0, types.T_int32, 5000},
+			{"never inserted table seed", 0, 0, 0, 49, types.T_int32, 49},
+			{"tinyint preallocated clamped to type limit", 10000, 10000, 3, 0, types.T_int8, 127},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				def, tmpDef, opts := newDef(tc.typ, tc.seed)
+				incr := &repartitionTestIncrService{}
+				st := &storage{
+					exec: repartitionTestExecutor{
+						run: func(sql string, _ executor.StatementOption) (executor.Result, error) {
+							switch {
+							case strings.Contains(sql, "mo_increment_columns"):
+								return makeAutoIncrOffsetResult(t, mp, "id", 0, tc.txnOff), nil
+							case strings.HasPrefix(sql, "select cast(coalesce(max("):
+								return makeUint64ScalarResult(t, mp, tc.copiedMax), nil
+							default:
+								return executor.Result{}, nil
+							}
+						},
+						execRun: func(sql string, _ executor.Options) (executor.Result, error) {
+							require.Contains(t, sql, "mo_increment_columns")
+							return makeAutoIncrOffsetResult(t, mp, "id", 0, tc.commitOff), nil
+						},
+					},
+					eng:  repartitionTestEngine{def: def, tmpDef: tmpDef},
+					incr: incr,
+				}
+				require.NoError(t, st.Redefine(ctx, def.TblId, opts, nil))
+				require.Equal(t, []repartitionSetOffsetCall{{tableID: 88, colName: "id", offset: tc.want}}, incr.setCalls)
+				require.Empty(t, incr.discardCalls)
+			})
+		}
+	})
+
+	t.Run("missing epoch fence fails closed before drop", func(t *testing.T) {
+		def, tmpDef, opts := newDef(types.T_int32, 0)
+		incr := &repartitionTestIncrService{}
+		var dropped bool
+		st := &storage{
+			exec: repartitionTestExecutor{
+				txnOp: repartitionEpochTxn{supported: false},
+				run: func(sql string, _ executor.StatementOption) (executor.Result, error) {
+					if strings.HasPrefix(sql, "drop table") {
+						dropped = true
+					}
+					return executor.Result{}, nil
+				},
+			},
+			eng:  repartitionTestEngine{def: def, tmpDef: tmpDef},
+			incr: incr,
+		}
+		err := st.Redefine(ctx, def.TblId, opts, nil)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "got err=%v", err)
+		require.False(t, dropped)
+		require.Empty(t, incr.setCalls)
+		require.Empty(t, incr.discardCalls)
+	})
+
+	t.Run("drop failure after SetOffset discards reset cache", func(t *testing.T) {
+		def, tmpDef, opts := newDef(types.T_int32, 0)
+		incr := &repartitionTestIncrService{}
+		dropErr := moerr.NewInternalError(ctx, "drop failed")
+		st := &storage{
+			exec: repartitionTestExecutor{
+				run: func(sql string, _ executor.StatementOption) (executor.Result, error) {
+					switch {
+					case strings.Contains(sql, "mo_increment_columns"):
+						return makeAutoIncrOffsetResult(t, mp, "id", 0, 25), nil
+					case strings.HasPrefix(sql, "select cast(coalesce(max("):
+						return makeUint64ScalarResult(t, mp, 2), nil
+					case strings.HasPrefix(sql, "drop table"):
+						return executor.Result{}, dropErr
+					default:
+						return executor.Result{}, nil
+					}
+				},
+				execRun: func(sql string, _ executor.Options) (executor.Result, error) {
+					return makeAutoIncrOffsetResult(t, mp, "id", 0, 25), nil
+				},
+			},
+			eng:  repartitionTestEngine{def: def, tmpDef: tmpDef},
+			incr: incr,
+		}
+		err := st.Redefine(ctx, def.TblId, opts, nil)
+		require.ErrorIs(t, err, dropErr)
+		require.Equal(t, []repartitionSetOffsetCall{{tableID: 88, colName: "id", offset: 25}}, incr.setCalls)
+		require.Equal(t, []uint64{88}, incr.discardCalls)
+	})
 }
