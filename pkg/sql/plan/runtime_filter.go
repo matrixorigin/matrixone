@@ -573,7 +573,7 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 
 	deep := leftChild.NodeType != plan.Node_TABLE_SCAN
 	if leftChild.Limit != nil || leftChild.Offset != nil ||
-		(deep && (deepTree == nil || node.JoinType != plan.Node_INNER || node.IsRightJoin)) {
+		(deep && (deepTree == nil || !deepRuntimeFilterJoin(node))) {
 		return
 	}
 
@@ -638,7 +638,7 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 		if len(probeExprs) != 1 || probeExprs[0].GetCol() == nil || buildExprs[0].GetCol() == nil {
 			return
 		}
-		leftChild = builder.deepRuntimeFilterScan(deepTree, node.Children[0], probeExprs[0].GetCol())
+		leftChild, probeExprs[0] = builder.deepRuntimeFilterScan(deepTree, node.Children[0], probeExprs[0])
 		if leftChild == nil {
 			return
 		}
@@ -822,7 +822,7 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 				componentFilter = len(tableDef.Pkey.Names) > 1 && probeCol.Name != catalog.CPrimaryKeyColName
 				// Newly admit component filtering only without a placement
 				// downgrade or suppressing fallible/volatile scan predicates.
-				if componentFilter && (policy.requiresLocalDelivery || !areTruncationSafePredicates(leftChild.FilterList)) {
+				if componentFilter && (policy.requiresLocalDelivery && !deep || !areTruncationSafePredicates(leftChild.FilterList)) {
 					return
 				}
 			}

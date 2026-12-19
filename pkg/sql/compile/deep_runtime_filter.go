@@ -15,6 +15,8 @@
 package compile
 
 import (
+	"slices"
+
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/external"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
@@ -40,7 +42,7 @@ func (c *Compile) validateDeepRuntimeFilterTopology(tags []int32, logicalSafe bo
 		return
 	}
 	topology := collectRuntimeFilterTopology(roots, tags)
-	safe := logicalSafe && !c.IsTpQuery() && len(c.dependentSourceScopes) == 0 && c.proc != nil && c.proc.GetMessageBoard() != nil
+	safe := logicalSafe && len(c.dependentSourceScopes) == 0 && c.proc != nil && c.proc.GetMessageBoard() != nil
 	visited := make(map[*Scope]bool)
 	var walk func(*Scope)
 	walk = func(scope *Scope) {
@@ -65,6 +67,12 @@ func (c *Compile) validateDeepRuntimeFilterTopology(tags []int32, logicalSafe bo
 			walk(root)
 		}
 	}
+	var serialOrder map[*Scope]int
+	if c.IsTpQuery() && len(roots) == 1 {
+		serialOrder = serialRunOrder(roots)
+	} else if c.IsTpQuery() {
+		safe = false // the steps of a TP query may start in any order
+	}
 	for _, tag := range tags {
 		admitted := safe && len(topology.producers[tag]) == 1 && len(topology.consumers[tag]) > 0
 		if admitted {
@@ -79,7 +87,9 @@ func (c *Compile) validateDeepRuntimeFilterTopology(tags []int32, logicalSafe bo
 					return nil
 				})
 			}
-			admitted = complete
+			admitted = complete && (serialOrder == nil || !slices.ContainsFunc(topology.consumers[tag], func(consumer *Scope) bool {
+				return serialOrder[consumer] <= serialOrder[producer]
+			}))
 		}
 		if !admitted {
 			// This removes the publisher and installs private source-node views,
@@ -87,6 +97,31 @@ func (c *Compile) validateDeepRuntimeFilterTopology(tags []int32, logicalSafe bo
 			disableOptionalRuntimeFilter(tag, topology)
 		}
 	}
+}
+
+// serialRunOrder numbers the scopes in the order in which a TP query may run
+// them, see Scope.MergeRun: the pre-scopes of a scope from last to first, then
+// the scope itself, all on one goroutine. A scan that waits for a scope with a
+// later number would never return.
+func serialRunOrder(roots []*Scope) map[*Scope]int {
+	order := make(map[*Scope]int)
+	var walk func(*Scope)
+	walk = func(scope *Scope) {
+		if scope == nil {
+			return
+		}
+		if _, seen := order[scope]; seen {
+			return
+		}
+		for _, pre := range slices.Backward(scope.PreScopes) {
+			walk(pre)
+		}
+		order[scope] = len(order)
+	}
+	for _, root := range roots {
+		walk(root)
+	}
+	return order
 }
 
 // A runtime-filter message can only reach readers on its own CN. Remote
