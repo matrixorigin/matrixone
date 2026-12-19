@@ -130,7 +130,8 @@ func (t SeqTuple) equalByValue(other SeqTuple) bool {
 // that exhausted the tier-1 wrapper, kept to compose the message of a later
 // zero-attempt or decision-terminal surface.
 type SequenceRetryPending struct {
-	LockDeadline int64 // absolute Unix nanoseconds, zero until the first lock
+	LockDeadline int64        // absolute Unix nanoseconds, zero until the first lock
+	Signal       *moerr.Error // Exact RC retry token, not an unrelated error with the same code.
 	Original     error
 	Cause        error
 	StmtDeadline time.Time
@@ -352,17 +353,25 @@ func (st *SequenceRetryState) FinishLockWait(db, name string, deadline int64) {
 // entry's payload, keeping the first-recorded order. It never touches the
 // watch set: entry creation happens through SetWatchingBaselined (later
 // conversions, Z2) or the arbitration admission probe (first admission).
-func (st *SequenceRetryState) SetPending(id WatchIdentity, pending *SequenceRetryPending) {
+// Keep one signal per identity until consumption: either producer's error
+// can reach the compiler after a concurrent conversion replaces the payload.
+func (st *SequenceRetryState) SetPending(id WatchIdentity, pending *SequenceRetryPending) *SequenceRetryPending {
 	if st == nil || pending == nil {
-		return
+		return nil
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	key := id.Key()
 	if old, exists := st.pendings[key]; exists {
-		if old.LockDeadline > 0 && (pending.LockDeadline == 0 || old.LockDeadline < pending.LockDeadline) {
+		keepDeadline := old.LockDeadline > 0 && (pending.LockDeadline == 0 || old.LockDeadline < pending.LockDeadline)
+		if old.Signal != nil || keepDeadline {
 			merged := *pending
-			merged.LockDeadline = old.LockDeadline
+			if old.Signal != nil {
+				merged.Signal = old.Signal
+			}
+			if keepDeadline {
+				merged.LockDeadline = old.LockDeadline
+			}
 			pending = &merged
 		}
 	} else {
@@ -373,6 +382,7 @@ func (st *SequenceRetryState) SetPending(id WatchIdentity, pending *SequenceRetr
 	if pending.Cause != nil {
 		st.causes[key] = pending.Cause
 	}
+	return pending
 }
 
 // ConsumePendings drains the whole pending payload map as a unit in

@@ -628,13 +628,13 @@ func seqConvertExhaustionToRetry(proc *process.Process, env *seqExecEnv, db, tbl
 	id := process.WatchIdentity{DBName: db, TblName: tblname, WantRel: wantRel}
 	stmtDeadline, _ := env.ctx.Deadline()
 	recordAndConvert := func() error {
-		retryState.SetPending(id, &process.SequenceRetryPending{
+		return retryState.SetPending(id, &process.SequenceRetryPending{
 			LockDeadline: lockDeadline,
+			Signal:       moerr.NewTxnNeedRetry(proc.Ctx),
 			Original:     namedErr,
 			Cause:        residue,
 			StmtDeadline: stmtDeadline,
-		})
-		return moerr.NewTxnNeedRetry(proc.Ctx)
+		}).Signal
 	}
 	// createWatchWithBaseline records a NEW watch identity with its
 	// creation-time baseline sample taken BEFORE the entry is recorded

@@ -706,10 +706,15 @@ func TestSequenceRetryAdmissionKeepsEarliestLockDeadline(t *testing.T) {
 	c := &Compile{proc: proc}
 	id := tier2WatchID
 	deadline := time.Now().Add(time.Second).UnixNano()
+	var signal *moerr.Error
 	for _, d := range []int64{deadline, deadline + 1, 0} {
 		p := tier2Pending(time.Time{})
 		p.LockDeadline = d
-		state.SetPending(id, p)
+		p.Signal = moerr.NewTxnNeedRetryNoCtx()
+		if signal == nil {
+			signal = p.Signal
+		}
+		require.Same(t, signal, state.SetPending(id, p).Signal)
 	}
 	items := state.ConsumePendings()
 	require.Zero(t, state.LockDeadline(id.DBName, id.TblName))
@@ -717,6 +722,37 @@ func TestSequenceRetryAdmissionKeepsEarliestLockDeadline(t *testing.T) {
 	require.Equal(t, deadline, state.LockDeadline(id.DBName, id.TblName))
 	require.Zero(t, state.LockDeadline(id.DBName+"2", id.TblName))
 	require.Zero(t, state.LockDeadline(id.DBName, id.TblName+"2"))
+}
+
+func TestDeclinedSequenceRetryError(t *testing.T) {
+	proc := newTier2ArbitrationProc(t, true, false, txn.TxnIsolation_RC)
+	c := &Compile{proc: proc}
+	parent, child := process.NewSequenceRetryState(), process.NewSequenceRetryState()
+	child.InheritRetryEpisode(parent)
+	proc.ReplaceSequenceRetryState(child)
+	pending := tier2Pending(time.Time{})
+	pending.Signal = moerr.NewTxnNeedRetryNoCtx()
+	child.SetPending(tier2WatchID, pending)
+	require.Same(t, pending.Signal, c.declinedSequenceRetryError(pending.Signal))
+
+	population := internalSequenceState{parentRetry: parent}
+	population.finishRetry(child, pending.Signal)
+	proc.ReplaceSequenceRetryState(parent)
+	require.Same(t, pending.Original, c.declinedSequenceRetryError(pending.Signal))
+
+	// A sibling's generic RC conflict has the same error code but is not
+	// the converted allocation failure. Never mask it or a timeout.
+	parent.SetPending(tier2WatchID, pending)
+	timeout := moerr.NewLockWaitTimeoutNoCtx()
+	require.Same(t, timeout, c.declinedSequenceRetryError(timeout))
+	other := moerr.NewTxnNeedRetryNoCtx()
+	require.Same(t, other, c.declinedSequenceRetryError(other))
+
+	parent.SetPending(tier2WatchID, pending)
+	ctx, cancel := context.WithCancel(t.Context())
+	proc.ReplaceTopCtx(ctx)
+	cancel()
+	require.ErrorIs(t, c.declinedSequenceRetryError(pending.Signal), context.Canceled)
 }
 
 func TestCTASPopulationRetryKeepsLockDeadline(t *testing.T) {

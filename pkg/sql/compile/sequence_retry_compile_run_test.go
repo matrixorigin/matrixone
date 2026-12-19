@@ -1408,6 +1408,27 @@ func TestCompileRunRetryDiscardOutputErrorPreventsReplay(t *testing.T) {
 	require.Zero(t, writes, "no client output is emitted after the abandoned retry")
 }
 
+func TestCompileRunSequenceRetryVeto(t *testing.T) {
+	f := newCrFixtureWindow(t, "select nextval('seqa')", time.Second)
+	// Model an unselected Python branch: the physical projection only runs
+	// NEXTVAL, but the bound plan forbids replay even if Python never ran.
+	q := f.compile.pn.GetQuery()
+	root := q.Nodes[q.Steps[len(q.Steps)-1]]
+	root.ProjectList = append(root.ProjectList, &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
+		RoutineCall: &plan.RoutineCall{Implementation: &plan.RoutineCall_Python{
+			Python: &plan.PythonRoutineImplementation{},
+		}},
+	}}})
+	require.True(t, planMayReplayPython(f.compile.pn))
+	f.exec.failAlloc(crSeqA, 0)
+	err := f.runInBubble(t)
+	require.ErrorContains(t, err, "sequence testdb.seqa: allocation could not acquire")
+	require.NotContains(t, err.Error(), moerr.MessageOf(moerr.ErrTxnNeedRetry))
+	require.Equal(t, 1, f.sink.begins)
+	require.Equal(t, 1, f.namedTerminalAborts())
+	require.Zero(t, f.sink.writes)
+}
+
 func TestPopulationRetryUsesParentWindow(t *testing.T) {
 	f := newCrFixtureWindow(t, "select nextval('seqa')", time.Second)
 	parent := process.NewSequenceRetryState()

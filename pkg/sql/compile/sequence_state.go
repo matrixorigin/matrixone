@@ -19,6 +19,7 @@ import (
 	"maps"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -165,6 +166,27 @@ func (c *Compile) arbitrateSequenceRetryAdmission(retryState *process.SequenceRe
 		}
 	}
 	return true, nil
+}
+
+// A population must pass its signal and pendings to the outer statement.
+// Only the final owner can turn a rejected signal back into a SQL error.
+func (c *Compile) declinedSequenceRetryError(err error) error {
+	if !moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) {
+		return err
+	}
+	state := c.proc.GetSequenceRetryState()
+	if state == nil || state.DelegatesRetry() {
+		return err
+	}
+	for _, item := range state.ConsumePendings() {
+		if item.Pending.Signal == err && item.Pending.Original != nil {
+			if cause := c.proc.GetQueryContextError(); cause != nil {
+				return cause
+			}
+			return item.Pending.Original
+		}
+	}
+	return err
 }
 
 // CTAS and ALTER COPY run their generated INSERT in a fresh process on the
