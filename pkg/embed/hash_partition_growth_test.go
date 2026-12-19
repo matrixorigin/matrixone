@@ -140,7 +140,61 @@ func TestHashKeyPartitionGrowthAutoIncrementContinuity(t *testing.T) {
 			})
 		}
 
-		// 5. Initial AUTO_INCREMENT table option and ALTER TABLE AUTO_INCREMENT high-water mark.
+		// 5. TINYINT AUTO_INCREMENT resize before first insert (with unchanged control)
+		// and after deleting the highest issued ID must never exhaust the column.
+		for _, tc := range []struct {
+			name string
+			part string
+		}{
+			{"tinyint_hash", "partition by hash(id) partitions 2"},
+			{"tinyint_key", "partition by key(id) partitions 2"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctrl := "ctrl_" + tc.name
+				resized := "res_" + tc.name
+				_, err := conn.ExecContext(ctx, fmt.Sprintf(
+					"create table %s (id tinyint auto_increment primary key, v int) %s",
+					ctrl, tc.part,
+				))
+				require.NoError(t, err)
+				_, err = conn.ExecContext(ctx, fmt.Sprintf(
+					"create table %s (id tinyint auto_increment primary key, v int) %s",
+					resized, tc.part,
+				))
+				require.NoError(t, err)
+
+				// Resize BEFORE the first insert (twice: ADD then COALESCE).
+				_, err = conn.ExecContext(ctx, fmt.Sprintf("alter table %s add partition partitions 2", resized))
+				require.NoError(t, err)
+				_, err = conn.ExecContext(ctx, fmt.Sprintf("alter table %s coalesce partition 1", resized))
+				require.NoError(t, err)
+
+				// First inserts on both control and resized tables start at 1, 2, 3.
+				_, err = conn.ExecContext(ctx, fmt.Sprintf("insert into %s (v) values (10), (20), (30)", ctrl))
+				require.NoError(t, err)
+				_, err = conn.ExecContext(ctx, fmt.Sprintf("insert into %s (v) values (10), (20), (30)", resized))
+				require.NoError(t, err)
+
+				var ctrlMax, resMax int64
+				require.NoError(t, conn.QueryRowContext(ctx, fmt.Sprintf("select max(id) from %s", ctrl)).Scan(&ctrlMax))
+				require.NoError(t, conn.QueryRowContext(ctx, fmt.Sprintf("select max(id) from %s", resized)).Scan(&resMax))
+				require.EqualValues(t, 3, ctrlMax)
+				require.EqualValues(t, 3, resMax)
+
+				// Delete highest issued TINYINT ID (3), resize again, then insert: must allocate 4, not reuse 3 or overflow 127.
+				_, err = conn.ExecContext(ctx, fmt.Sprintf("delete from %s where id = 3", resized))
+				require.NoError(t, err)
+				_, err = conn.ExecContext(ctx, fmt.Sprintf("alter table %s add partition partitions 2", resized))
+				require.NoError(t, err)
+				_, err = conn.ExecContext(ctx, fmt.Sprintf("insert into %s (v) values (40)", resized))
+				require.NoError(t, err)
+				var nextTiny int64
+				require.NoError(t, conn.QueryRowContext(ctx, fmt.Sprintf("select id from %s where v = 40", resized)).Scan(&nextTiny))
+				require.EqualValues(t, 4, nextTiny)
+			})
+		}
+
+		// 6. Initial AUTO_INCREMENT table option and explicit high-ID deletion.
 		_, err = conn.ExecContext(ctx,
 			"create table t_seed (id int auto_increment primary key, v int) auto_increment = 50 partition by hash(id) partitions 2")
 		require.NoError(t, err)
@@ -150,7 +204,7 @@ func TestHashKeyPartitionGrowthAutoIncrementContinuity(t *testing.T) {
 		require.NoError(t, err)
 		var seeded int64
 		require.NoError(t, conn.QueryRowContext(ctx, "select id from t_seed where v = 1").Scan(&seeded))
-		require.GreaterOrEqual(t, seeded, int64(50))
+		require.EqualValues(t, 50, seeded)
 
 		// Explicit high-ID insert followed by deletion must still advance the
 		// replacement allocator beyond the deleted high-water mark.

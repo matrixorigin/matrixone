@@ -582,7 +582,16 @@ func (s *storage) reconcileRedefineAutoIncrement(
 
 		name := sqlcompat.ToLower(col.ColName)
 		colType := types.T(tmpDef.Cols[col.ColIndex].Typ.Id)
-		sourceOffset := clampAutoIncrSourceOffset(colType, sourceOffsets[name])
+		sourceOffset := incrservice.ReclaimUnusedOffset(
+			svc,
+			def.TblId,
+			def.GetAutoIncrEpoch(),
+			col.ColName,
+			int32(col.ColIndex),
+			sourceOffsets[name],
+			txnOp,
+		)
+		sourceOffset = clampAutoIncrSourceOffset(colType, sourceOffset)
 		effectiveOffset := max(tmpDef.AutoIncrOffset, copiedMax, sourceOffset)
 		if err := incrservice.ValidateAutoColumnOffset(ctx, colType, effectiveOffset); err != nil {
 			return cleanupTableID, err

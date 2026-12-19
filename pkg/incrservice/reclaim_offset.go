@@ -1,0 +1,108 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package incrservice
+
+import (
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
+)
+
+// ReclaimUnusedOffset returns the source high-water mark while a DDL holds the
+// source table lock. The persisted catalog offset includes pre-allocated
+// reservations. Only reclaim a contiguous unused suffix owned by this CN for
+// the matching allocator epoch without opening or mutating any cache.
+func ReclaimUnusedOffset(
+	svc AutoIncrementService,
+	tableID uint64,
+	epoch uint32,
+	colName string,
+	colIndex int32,
+	persisted uint64,
+	txnOp client.TxnOperator,
+) uint64 {
+	s, ok := svc.(*service)
+	if !ok || persisted == 0 {
+		return persisted
+	}
+
+	s.mu.Lock()
+	if s.mu.closed {
+		s.mu.Unlock()
+		return persisted
+	}
+	var allowUncommitted bool
+	if txnOp != nil {
+		txnID := string(txnOp.Txn().ID)
+		if _, hasPrivate := s.mu.private[privateResetKey{txnID: txnID, tableID: tableID}]; hasPrivate {
+			s.mu.Unlock()
+			return persisted
+		}
+		allowUncommitted = s.ownsCreateLocked(txnID, tableID)
+	}
+	table, ok := s.mu.tables[tableID].(*tableCache)
+	if !ok || table.epoch() != epoch {
+		s.mu.Unlock()
+		return persisted
+	}
+	table.acquire()
+	s.mu.Unlock()
+	defer table.release()
+
+	targetName := sqlcompat.ToLower(colName)
+	var fallback *columnCache
+	for _, col := range table.cols {
+		if col.isInternal {
+			continue
+		}
+		if sqlcompat.ToLower(col.ColName) == targetName {
+			if cache := table.getColumnCache(col.ColName); cache != nil {
+				return cache.reclaimUnusedOffset(persisted, allowUncommitted)
+			}
+		}
+		if fallback == nil && col.ColIndex == int(colIndex) {
+			fallback = table.getColumnCache(col.ColName)
+		}
+	}
+	if fallback != nil {
+		return fallback.reclaimUnusedOffset(persisted, allowUncommitted)
+	}
+	return persisted
+}
+
+func (col *columnCache) reclaimUnusedOffset(persisted uint64, allowUncommitted bool) uint64 {
+	col.RLock()
+	defer col.RUnlock()
+	if (!col.committed && !allowUncommitted) || col.retired || col.allocating || col.overflow || col.col.Step != 1 {
+		return persisted
+	}
+	// The wrapped exclusive bound (math.MaxUint64) is stored separately.
+	// Reclaim it first when unissued, then continue through adjacent ranges.
+	if col.terminal {
+		if persisted == 0 || col.terminalValue != persisted {
+			return persisted
+		}
+		persisted--
+	}
+	// Ranges are half-open [start, end). Walk backwards so any gap owned by
+	// another CN or an explicit manual value immediately stops reclamation.
+	for i := col.ranges.rangeCount() - 1; i >= 0; i-- {
+		start, end := col.ranges.values[i*2], col.ranges.values[i*2+1]
+		if start == 0 || start >= end || end-1 != persisted {
+			break
+		}
+		persisted = start - 1
+	}
+	return persisted
+}
