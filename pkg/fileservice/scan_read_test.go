@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/stretchr/testify/require"
@@ -26,32 +27,91 @@ import (
 
 func TestScanReadEvictionRetry(t *testing.T) {
 	ctx, stats := perfcounter.WithScanReadStats(t.Context())
+	// A one-byte resident takes one FIFO slot. Reserving the whole cache
+	// requires 65 slots, crossing the 64-removal batch boundary.
+	const capacity = 65
 	var cache *MemCache
-	insert := func(path string) {
+	insert := func(offset int64) {
 		data := NewBytes([]byte{1})
-		defer data.Release()
-		ok, err := cache.cache.Set(ctx, fscache.CacheKey{Path: path, Sz: 1}, data, fscache.ReadVersion{})
+		ok, err := cache.cache.Set(ctx, fscache.CacheKey{Path: "resident", Offset: offset, Sz: 1}, data, fscache.ReadVersion{})
+		data.Release()
 		require.NoError(t, err)
 		require.True(t, ok)
 	}
-	// Claim the freed byte after unlocking but before the allocating goroutine
-	// retries Reserve. This forces two passes without relying on scheduling.
-	cache = NewMemCache(fscache.ConstCapacity(1), &CacheCallbacks{PostEvict: []CacheCallbackFunc{
+	stoleRoom := false
+	cache = NewMemCache(fscache.ConstCapacity(capacity), &CacheCallbacks{PostEvict: []CacheCallbackFunc{
 		func(key fscache.CacheKey, _ fscache.Data) {
-			if key.Path == "first" {
-				insert("second")
+			if key.Offset == 0 {
+				// The first batch freed only 64 bytes, so the caller has
+				// no reservation yet. A new resident consumes one byte.
+				require.Equal(t, int64(1), cache.cache.Used())
+				insert(capacity)
+				require.Equal(t, int64(2), cache.cache.Used())
+				stoleRoom = true
 			}
 		},
 	}}, nil, "")
 	defer cache.Close(ctx)
-	insert("first")
-	data := cache.AllocateCacheData(ctx, 1)
-	defer data.Release()
+	for i := range capacity {
+		insert(int64(i))
+	}
+	require.Equal(t, int64(capacity), cache.cache.Used())
+
+	r := cache.reserveCacheData(ctx, capacity)
+	require.NotNil(t, r)
+	defer r.release()
+	require.True(t, stoleRoom)
+	require.Equal(t, int64(capacity), cache.cache.Used())
+	require.Equal(t, int64(capacity), cache.reservedBytes.Load())
+	r.release()
+	require.Zero(t, cache.cache.Used())
+	require.Zero(t, cache.reservedBytes.Load())
+	require.Zero(t, cache.backingBytes.Load())
 	require.Equal(t, int64(2), stats.Load(perfcounter.EvictionLockCount))
 	require.Equal(t, int64(1), stats.Load(perfcounter.EvictionRetryCount))
 	require.GreaterOrEqual(t, stats.Load(perfcounter.EvictionLockWaitNS), stats.Load(perfcounter.EvictionLockWaitMaxNS))
 	require.Positive(t, stats.Load(perfcounter.EvictionWorkNS))
 	require.Positive(t, stats.Load(perfcounter.EvictionReleaseNS))
+}
+
+func TestScanReadEvictionReservationNotStolen(t *testing.T) {
+	ctx, stats := perfcounter.WithScanReadStats(t.Context())
+	const size = 64
+	capacity := int64(DefaultCacheDataAllocator().(*bytesAllocator).BackingSize(size))
+	var cache *MemCache
+	stealAttempts, stolen := 0, false
+	cache = NewMemCache(fscache.ConstCapacity(capacity), &CacheCallbacks{PostEvict: []CacheCallbackFunc{
+		func(_ fscache.CacheKey, _ fscache.Data) {
+			stealAttempts++
+			stolen = cache.dataCache.Reserve(capacity, capacity)
+		},
+	}}, nil, "")
+	defer cache.Close(ctx)
+	resident := cache.AllocateCacheDataWithHint(ctx, size, malloc.DoNotReuse).(*Bytes)
+	ok, err := cache.cache.Set(ctx, fscache.CacheKey{Path: "resident", Sz: size}, resident, fscache.ReadVersion{})
+	resident.Release()
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	func() {
+		data := cache.AllocateCacheDataWithHint(ctx, size, malloc.DoNotReuse)
+		defer data.Release()
+		if stolen {
+			defer cache.dataCache.Unreserve(capacity)
+		}
+		require.Equal(t, 1, stealAttempts)
+		require.False(t, stolen)
+		require.Zero(t, resident.refs.Load())
+		require.True(t, cache.cacheAdmissionAllowed(data))
+		require.Equal(t, capacity, cache.cache.Used())
+		require.Equal(t, capacity, cache.reservedBytes.Load())
+		require.Equal(t, capacity, cache.backingBytes.Load(), "only the new allocation is backed")
+		require.Equal(t, int64(1), stats.Load(perfcounter.EvictionLockCount))
+		require.Zero(t, stats.Load(perfcounter.EvictionRetryCount))
+	}()
+	require.Zero(t, cache.cache.Used())
+	require.Zero(t, cache.reservedBytes.Load())
+	require.Zero(t, cache.backingBytes.Load())
 }
 
 func TestScanReadFullObjectHandoff(t *testing.T) {
