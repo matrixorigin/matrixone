@@ -180,8 +180,7 @@ func (db *txnDatabase) RelationExists(ctx context.Context, name string, proc any
 }
 
 func (db *txnDatabase) Delete(ctx context.Context, name string) error {
-	_, err := db.deleteTable(ctx, name, false, false)
-	return err
+	return db.deleteTable(ctx, name, false, false)
 }
 
 // deleteTable deletes a table.
@@ -192,20 +191,19 @@ func (db *txnDatabase) Delete(ctx context.Context, name string) error {
 // 2. useAlterNote means that the batch sent to TN will be just used
 // to insert into or delete from mo_tables and mo_columns,
 // rather than trigger an actual create or delete operation for table.
-func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bool, useAlterNote bool) ([]engine.TableDef, error) {
+func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bool, useAlterNote bool) error {
 	var id uint64
 	var rowid types.Rowid
 	var rowids []types.Rowid
 	var colPKs [][]byte
-	var defs []engine.TableDef
 	var packer *types.Packer
 	if db.op.IsSnapOp() {
-		return nil, moerr.NewInternalErrorNoCtx("delete table in snapshot transaction")
+		return moerr.NewInternalErrorNoCtx("delete table in snapshot transaction")
 	}
 
 	accountId, err := defines.GetAccountId(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	txn := db.getTxn()
 	putter := txn.engine.packerPool.Get(&packer)
@@ -217,9 +215,9 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 	if err != nil {
 		if expectedRestoreID != 0 && moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) &&
 			err.Error() == moerr.NewNoSuchTableNoCtx(db.databaseName, name).Error() {
-			return nil, defines.NewQueryPublicationRestoreGenerationError(ctx)
+			return defines.NewQueryPublicationRestoreGenerationError(ctx)
 		}
-		return nil, err
+		return err
 	}
 
 	var toDelTbl *txnTable
@@ -232,10 +230,9 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 		panic("unknown relation type")
 	}
 
-	defs = toDelTbl.defs
 	id = toDelTbl.tableId
 	if expectedRestoreID != 0 && id != expectedRestoreID {
-		return nil, defines.NewQueryPublicationRestoreGenerationError(ctx)
+		return defines.NewQueryPublicationRestoreGenerationError(ctx)
 	}
 	colPKs = getColPks(accountId, db.databaseName, name, toDelTbl.tableDef.Cols, packer)
 
@@ -254,18 +251,18 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 			ctx,
 			catalog.MO_TABLES,
 		); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	res, err := execReadSql(ctx, db.op, sql, true)
 	rmFault()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if len(res.Batches) != 1 || res.Batches[0].Vecs[0].Length() != 1 {
 		if expectedRestoreID != 0 {
 			res.Close()
-			return nil, defines.NewQueryPublicationRestoreGenerationError(ctx)
+			return defines.NewQueryPublicationRestoreGenerationError(ctx)
 		}
 		logutil.Error(
 			"FIND_TABLE deleteTableError",
@@ -286,7 +283,7 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 	// 1.2 table column rowids
 	res, err = execReadSql(ctx, db.op, fmt.Sprintf(catalog.MoColumnsRowidsQueryFormat, accountId, sqlquote.String(db.databaseName), sqlquote.String(name), id), true)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	for _, b := range res.Batches {
 		for i, v := 0, b.Vecs[0]; i < v.Length(); i++ {
@@ -314,7 +311,7 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 		bat, err := catalog.GenDropTableTuple(rowid, accountId, id, db.databaseId,
 			name, db.databaseName, txn.proc.Mp(), packer)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if !forAlter && toDelTbl.logicalId != 0 {
 			// Prove ownership before staging any catalog deletes. A historical
@@ -323,11 +320,11 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 				ctx, db.op.SnapshotTS(), toDelTbl.logicalId, bat.Vecs[1].GetBytesAt(0))
 			if err != nil {
 				bat.Clean(txn.proc.Mp())
-				return nil, err
+				return err
 			}
 			if count > 1 || (count == 1 && indexRowID == (types.Rowid{})) {
 				bat.Clean(txn.proc.Mp())
-				return nil, moerr.NewInternalErrorf(ctx, "invalid logical ID index mapping for logical ID %d", toDelTbl.logicalId)
+				return moerr.NewInternalErrorf(ctx, "invalid logical ID index mapping for logical ID %d", toDelTbl.logicalId)
 			}
 			if matches {
 				logicalIndexRowID = indexRowID
@@ -343,7 +340,7 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 				DELETE, note, catalog.System_Account, catalog.MO_CATALOG_ID, catalog.MO_TABLES_ID,
 				catalog.MO_CATALOG, catalog.MO_TABLES, bat, txn.tnStores[0]); err != nil {
 				bat.Clean(txn.proc.Mp())
-				return nil, err
+				return err
 			}
 		}
 		if !forAlter {
@@ -361,7 +358,7 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 		// The logical_id index entry is written after mo_columns to maintain this ordering.
 		bat, err := catalog.GenDropColumnTuples(rowids, colPKs, txn.proc.Mp())
 		if err != nil {
-			return nil, err
+			return err
 		}
 
 		if bat = txn.deleteBatch(bat, catalog.MO_CATALOG_ID, catalog.MO_COLUMNS_ID); bat.RowCount() > 0 {
@@ -373,7 +370,7 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 				DELETE, note, catalog.System_Account, catalog.MO_CATALOG_ID, catalog.MO_COLUMNS_ID,
 				catalog.MO_CATALOG, catalog.MO_COLUMNS, bat, txn.tnStores[0]); err != nil {
 				bat.Clean(txn.proc.Mp())
-				return nil, err
+				return err
 			}
 		}
 	}
@@ -382,7 +379,7 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 		// This must be after mo_columns to maintain entry ordering for TN's ParseEntryList
 		if logicalIndexRowID != (types.Rowid{}) {
 			if err := db.deleteLogicalIdIndexEntry(logicalIndexRowID, toDelTbl.logicalId); err != nil {
-				return nil, err
+				return err
 			}
 		}
 	}
@@ -391,7 +388,7 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 	key := genTableKey(accountId, name, db.databaseId, db.databaseName)
 	txn.tableCache.Delete(key)
 	txn.tableOps.addDeleteTable(key, txn.statementID, id)
-	return defs, nil
+	return nil
 }
 
 func (db *txnDatabase) Create(ctx context.Context, name string, defs []engine.TableDef) error {
@@ -742,9 +739,12 @@ func (db *txnDatabase) getTableItem(
 		AccountId:  accountID,
 		Ts:         db.op.SnapshotTS(),
 	}
-	var err error
 	c := engine.GetLatestCatalogCache()
-	if ok := c.GetTable(&item); !ok {
+	ok, err := c.GetTableWithSchema(ctx, &item)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
 		var tableitem *cache.TableItem
 		if !c.CanServe(types.TimestampToTS(db.op.SnapshotTS())) {
 			logutil.Info("FIND_TABLE loadTableFromStorage", zap.String("table", name), zap.Uint32("accountID", accountID), zap.String("txn", db.op.Txn().DebugString()), zap.String("cacheTS", c.GetStartTS().ToString()))

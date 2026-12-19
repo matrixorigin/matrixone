@@ -214,6 +214,7 @@ func New(
 }
 
 func (e *Engine) Close() error {
+	e.GetLatestCatalogCache().CloseSchemaCache()
 	e.CloseStats()
 	err := e.CloseLocalInsertObjects()
 	gcErr := e.CloseStatementObjects()
