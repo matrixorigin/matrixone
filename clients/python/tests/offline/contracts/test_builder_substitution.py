@@ -74,6 +74,26 @@ def test_builder_keeps_native_comments_and_dollar_literals_out_of_bind_namespace
     assert 'id /* ? */' in sql and 'id=7 // ? ignored\n' in sql
 
 
+def test_insert_cannot_turn_a_cte_into_a_physical_target(database):
+    source = MatrixOneSQLBuilder().with_cte('docs', 'SELECT ? AS id', 7).from_table('docs')
+    assert database.execute(*source.build()).fetchall() == [(7,)]
+
+    write = source.clone().insert_into('docs').values(id=2)
+    with pytest.raises(ValueError, match='CTE'):
+        write.build()
+
+    database.execute(*write.reset().insert_into('docs').values(id=2).build())
+    assert database.execute('SELECT id FROM docs ORDER BY id').fetchall() == [(1,), (2,)]
+    assert database.execute(str(source)).fetchall() == [(7,)]
+
+
+def test_insert_rejects_a_cte_added_after_the_rows():
+    write = MatrixOneSQLBuilder().insert_into('docs').insert_values(['id'], [[2], [3]])
+    write.with_cte('docs', 'SELECT 7 AS id')
+    with pytest.raises(ValueError, match='CTE'):
+        write.build_with_parameter_substitution()
+
+
 def test_insert_update_delete_helpers_preserve_values_and_scope(database):
     value = "O'Reilly ? :id2"
     database.execute(
