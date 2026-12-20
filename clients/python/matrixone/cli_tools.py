@@ -868,6 +868,8 @@ class MatrixOneCLI(cmd.Cmd):
             return
 
         try:
+            from ._sql_literals import sql_identifier
+
             # Get all tables with indexes
             sql = """
                 SELECT DISTINCT mo_tables.relname AS table_name
@@ -892,6 +894,7 @@ class MatrixOneCLI(cmd.Cmd):
             # Check each table
             for table_name in tables:
                 try:
+                    target = sql_identifier(database, force=True) + '.' + sql_identifier(table_name, force=True)
                     # Get index details
                     indexes = self.client.get_table_indexes_detail(table_name, database)
                     index_count = len(set(idx['index_name'] for idx in indexes))
@@ -907,7 +910,7 @@ class MatrixOneCLI(cmd.Cmd):
                     if not has_vector_or_fulltext:
                         # Only check row consistency for tables with regular/UNIQUE indexes
                         try:
-                            row_count = self.client.verify_table_index_counts(table_name)
+                            row_count = self.client.verify_table_index_counts(target)
                             consistency_status = f"✓ {row_count:,} rows"
                         except ValueError as e:
                             consistency_status = "❌ Mismatch"
@@ -918,7 +921,7 @@ class MatrixOneCLI(cmd.Cmd):
                     else:
                         # For vector/fulltext indexes, just show row count without verification
                         try:
-                            result = self.client.execute(f"SELECT COUNT(*) FROM `{table_name}`")
+                            result = self.client.execute(f"SELECT COUNT(*) FROM {target}")
                             row_count = result.fetchone()[0]
                             consistency_status = f"{row_count:,} rows"
                         except Exception:
@@ -940,7 +943,9 @@ class MatrixOneCLI(cmd.Cmd):
                     for idx in seen_indexes.values():
                         if idx['algo'] == 'ivfflat':
                             try:
-                                stats = self.client.vector_ops.get_ivf_stats(table_name, idx['columns'][0])
+                                stats = self.client.vector_ops.get_ivf_stats(
+                                    table_name, idx['columns'][0], database=database
+                                )
                                 if stats and 'distribution' in stats:
                                     centroid_ids = stats['distribution'].get('centroid_id', [])
                                     centroid_counts = stats['distribution'].get('centroid_count', [])
