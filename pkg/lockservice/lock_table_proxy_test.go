@@ -1467,18 +1467,18 @@ func TestProxyCachedSharedThenOwner(t *testing.T) {
 
 func TestProxyHandoffToExistingOwnerHolder(t *testing.T) {
 	const table = uint64(21)
-	for _, cleanup := range []string{"detached", "orphan", "promotion"} {
+	for _, cleanup := range []string{"detached", "orphan", "promotion", "promotion-with-peer", "promotion-fast-fail"} {
 		t.Run(cleanup, func(t *testing.T) {
 			rows := [][]byte{[]byte("100")}
-			leader, follower, other := newTestTxnID(1), newTestTxnID(2), newTestTxnID(5)
-			var handoffSeen, plainUnlockSeen atomic.Bool
+			leader, follower, peer2, other := newTestTxnID(1), newTestTxnID(2), newTestTxnID(3), newTestTxnID(5)
+			var handoffToFollower, handoffToPeer2, plainUnlockSeen atomic.Bool
 			observeUnlock := func(s *service) {
 				if s.cfg.ServiceID == "client" {
 					s.cfg.EnableRemoteLocalProxy = true
 					// The test has no frontend to report the live proxy transactions.
 					s.cfg.TxnIterFunc = func(visit func([]byte) bool) {
-						if visit(leader) {
-							visit(follower)
+						if visit(leader) && visit(follower) {
+							visit(peer2)
 						}
 					}
 					return
@@ -1488,8 +1488,14 @@ func TestProxyHandoffToExistingOwnerHolder(t *testing.T) {
 						mutations := req.Unlock.Mutations
 						switch string(req.Unlock.TxnID) {
 						case string(leader):
-							handoffSeen.Store(len(mutations) == 1 && string(mutations[0].Key) == string(rows[0]) &&
-								string(mutations[0].ReplaceTo) == string(follower))
+							if len(mutations) == 1 && string(mutations[0].Key) == string(rows[0]) {
+								if string(mutations[0].ReplaceTo) == string(follower) {
+									handoffToFollower.Store(true)
+								}
+								if string(mutations[0].ReplaceTo) == string(peer2) {
+									handoffToPeer2.Store(true)
+								}
+							}
 						case string(follower):
 							plainUnlockSeen.Store(len(mutations) == 0)
 						}
@@ -1517,6 +1523,11 @@ func TestProxyHandoffToExistingOwnerHolder(t *testing.T) {
 				_, err = client.Lock(ctx, table, rows, follower, shared)
 				require.NoError(t, err)
 				defer unlock(client, follower)
+				if cleanup == "promotion-with-peer" {
+					_, err = client.Lock(ctx, table, rows, peer2, shared)
+					require.NoError(t, err)
+					defer unlock(client, peer2)
+				}
 				require.False(t, owner.activeTxnHolder.hasActiveTxn(follower))
 				bypass := shared
 				bypass.BypassLocalProxy = true
@@ -1525,12 +1536,13 @@ func TestProxyHandoffToExistingOwnerHolder(t *testing.T) {
 				checkLock(t, local, rows[0], [][]byte{leader, follower}, nil, nil)
 
 				proxy := client.tableGroups.get(0, table).(*localLockTableProxy)
-				if cleanup == "promotion" {
+				switch cleanup {
+				case "promotion", "promotion-with-peer":
 					promoted := make(chan error, 1)
 					waitCtx, stop := context.WithCancel(ctx)
 					go func() {
 						defer close(promoted)
-						_, err := owner.Lock(waitCtx, table, rows, follower, newTestRowExclusiveOptions())
+						_, err := client.Lock(waitCtx, table, rows, follower, newTestRowExclusiveOptions())
 						promoted <- err
 					}()
 					defer func() {
@@ -1540,6 +1552,15 @@ func TestProxyHandoffToExistingOwnerHolder(t *testing.T) {
 					}()
 					require.NoError(t, waitLocalWaiters(local, rows[0], 1))
 					unlock(client, leader)
+					if cleanup == "promotion-with-peer" {
+						require.True(t, handoffToPeer2.Load(), "expected leader to hand off cached cohort to peer2")
+						select {
+						case err := <-promoted:
+							t.Fatalf("follower promoted while peer2 still held shared lock: %v", err)
+						case <-time.After(50 * time.Millisecond):
+						}
+						unlock(client, peer2)
+					}
 					select {
 					case err := <-promoted:
 						require.NoError(t, err)
@@ -1549,16 +1570,32 @@ func TestProxyHandoffToExistingOwnerHolder(t *testing.T) {
 					require.NoError(t, local.getLock(ctx, rows[0], pb.WaitTxn{}, func(lock Lock) {
 						require.False(t, lock.isShared())
 					}))
-				} else {
+					requireOwnerLedgerRows(t, owner, table, follower, rows)
+					checkLock(t, local, rows[0], [][]byte{follower}, nil, nil)
+					unlock(client, follower)
+					require.True(t, plainUnlockSeen.Load(), "expected promoted follower to unlock cleanly without proxy mutations")
+					checkLock(t, local, rows[0], nil, nil, nil)
+					return
+				case "promotion-fast-fail":
+					fastWrite := newTestRowExclusiveOptions()
+					fastWrite.Policy = pb.WaitPolicy_FastFail
+					_, err = client.Lock(ctx, table, rows, follower, fastWrite)
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "expected lock conflict, got %v", err)
+					unlock(client, leader)
+					// Settling the cached registration must preserve follower's direct shared grant.
+					checkLock(t, local, rows[0], [][]byte{follower}, nil, nil)
+					_, err = owner.Lock(ctx, table, rows, other, fastWrite)
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "direct grant lost after failed promotion: %v", err)
+					unlock(owner, other)
+					unlock(client, follower)
+					checkLock(t, local, rows[0], nil, nil, nil)
+					return
+				default:
 					unlock(client, leader)
 				}
-				require.True(t, handoffSeen.Load(), "expected the leader to send ReplaceTo for the follower")
+				require.True(t, handoffToFollower.Load(), "expected the leader to send ReplaceTo for the follower")
 				requireOwnerLedgerRows(t, owner, table, follower, rows)
 				checkLock(t, local, rows[0], [][]byte{follower}, nil, nil)
-
-				if cleanup == "promotion" {
-					return
-				}
 				_, err = owner.Lock(ctx, table, rows, other, shared)
 				require.NoError(t, err)
 				defer unlock(owner, other)
@@ -2111,6 +2148,200 @@ func TestProxySharedRangeDoesNotDowngradeExclusivePointOrRange(t *testing.T) {
 		require.True(t, okWideEnd)
 		require.False(t, wideStartLock.isShared(), "wider shared range merge downgraded the existing exclusive range start")
 		require.False(t, wideEndLock.isShared(), "wider shared range merge downgraded the existing exclusive range end")
+	})
+}
+
+func TestSharedRangeDisjointExclusiveRemainsShared(t *testing.T) {
+	t.Run("disjoint-point", func(t *testing.T) {
+		runLockServiceTests(t, []string{"owner"}, func(_ *lockTableAllocator, ss []*service) {
+			ctx := t.Context()
+			owner := ss[0]
+			const table = uint64(31)
+			txn1, txn2 := newTestTxnID(1), newTestTxnID(2)
+			defer func() {
+				require.NoError(t, owner.Unlock(context.Background(), txn2, timestamp.Timestamp{}))
+				require.NoError(t, owner.Unlock(context.Background(), txn1, timestamp.Timestamp{}))
+			}()
+
+			// Exclusive point at {5} is strictly disjoint from shared range [{1}, {4}].
+			_, err := owner.Lock(ctx, table, [][]byte{{5}}, txn1, newTestRowExclusiveOptions())
+			require.NoError(t, err)
+			_, err = owner.Lock(ctx, table, [][]byte{{1}, {4}}, txn1, newTestRangeSharedOptions())
+			require.NoError(t, err)
+
+			local := owner.tableGroups.get(0, table).(*localLockTable)
+			local.mu.RLock()
+			startLock, okStart := local.mu.store.Get([]byte{1})
+			endLock, okEnd := local.mu.store.Get([]byte{4})
+			pointLock, okPoint := local.mu.store.Get([]byte{5})
+			local.mu.RUnlock()
+			require.True(t, okStart && okEnd && okPoint)
+			require.True(t, startLock.isShared(), "disjoint exclusive point leaked exclusivity into shared range start")
+			require.True(t, endLock.isShared(), "disjoint exclusive point leaked exclusivity into shared range end")
+			require.False(t, pointLock.isShared(), "disjoint exclusive point must remain exclusive")
+
+			// Another reader must still be able to share the range [{1}, {4}].
+			sharedFast := newTestRowSharedOptions()
+			sharedFast.Policy = pb.WaitPolicy_FastFail
+			_, err = owner.Lock(ctx, table, [][]byte{{2}}, txn2, sharedFast)
+			require.NoError(t, err)
+		})
+	})
+
+	t.Run("disjoint-range", func(t *testing.T) {
+		runLockServiceTests(t, []string{"owner"}, func(_ *lockTableAllocator, ss []*service) {
+			ctx := t.Context()
+			owner := ss[0]
+			const table = uint64(32)
+			txn1 := newTestTxnID(1)
+			defer func() { require.NoError(t, owner.Unlock(context.Background(), txn1, timestamp.Timestamp{})) }()
+
+			_, err := owner.Lock(ctx, table, [][]byte{{5}, {8}}, txn1, newTestRangeExclusiveOptions())
+			require.NoError(t, err)
+			_, err = owner.Lock(ctx, table, [][]byte{{1}, {4}}, txn1, newTestRangeSharedOptions())
+			require.NoError(t, err)
+
+			local := owner.tableGroups.get(0, table).(*localLockTable)
+			local.mu.RLock()
+			s1, ok1 := local.mu.store.Get([]byte{1})
+			e1, ok2 := local.mu.store.Get([]byte{4})
+			s2, ok3 := local.mu.store.Get([]byte{5})
+			e2, ok4 := local.mu.store.Get([]byte{8})
+			local.mu.RUnlock()
+			require.True(t, ok1 && ok2 && ok3 && ok4)
+			require.True(t, s1.isShared() && e1.isShared(), "disjoint exclusive range leaked exclusivity into shared range")
+			require.False(t, s2.isShared() || e2.isShared(), "disjoint exclusive range must remain exclusive")
+		})
+	})
+
+	t.Run("overlapping-point-control", func(t *testing.T) {
+		runLockServiceTests(t, []string{"owner"}, func(_ *lockTableAllocator, ss []*service) {
+			ctx := t.Context()
+			owner := ss[0]
+			const table = uint64(33)
+			txn1 := newTestTxnID(1)
+			defer func() { require.NoError(t, owner.Unlock(context.Background(), txn1, timestamp.Timestamp{})) }()
+
+			// Overlapping exclusive point {2} inside [{1}, {4}] must widen the merged range to exclusive.
+			_, err := owner.Lock(ctx, table, [][]byte{{2}}, txn1, newTestRowExclusiveOptions())
+			require.NoError(t, err)
+			_, err = owner.Lock(ctx, table, [][]byte{{1}, {4}}, txn1, newTestRangeSharedOptions())
+			require.NoError(t, err)
+
+			local := owner.tableGroups.get(0, table).(*localLockTable)
+			local.mu.RLock()
+			startLock, okStart := local.mu.store.Get([]byte{1})
+			endLock, okEnd := local.mu.store.Get([]byte{4})
+			_, okPoint := local.mu.store.Get([]byte{2})
+			local.mu.RUnlock()
+			require.True(t, okStart && okEnd)
+			require.False(t, okPoint, "overlapping exclusive point should have been consumed into the merged range")
+			require.False(t, startLock.isShared() || endLock.isShared(), "overlapping exclusive point must keep merged range exclusive")
+		})
+	})
+}
+
+func TestSharedPointOnRangeReleaseUnblocksPromotion(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		point []byte
+	}{
+		{name: "lower-endpoint", point: []byte{1}},
+		{name: "interior-point", point: []byte{2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runLockServiceTests(t, []string{"owner"}, func(_ *lockTableAllocator, ss []*service) {
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				owner := ss[0]
+				const table = uint64(34)
+				txn1, txn2 := newTestTxnID(1), newTestTxnID(2)
+				defer func() {
+					require.NoError(t, owner.Unlock(context.Background(), txn2, timestamp.Timestamp{}))
+					require.NoError(t, owner.Unlock(context.Background(), txn1, timestamp.Timestamp{}))
+				}()
+
+				_, err := owner.Lock(ctx, table, [][]byte{{1}, {3}}, txn1, newTestRangeSharedOptions())
+				require.NoError(t, err)
+				_, err = owner.Lock(ctx, table, [][]byte{tc.point}, txn2, newTestRowSharedOptions())
+				require.NoError(t, err)
+
+				local := owner.tableGroups.get(0, table).(*localLockTable)
+				promoted := make(chan error, 1)
+				waitCtx, stop := context.WithCancel(ctx)
+				go func() {
+					defer close(promoted)
+					_, err := owner.Lock(waitCtx, table, [][]byte{tc.point}, txn1, newTestRowExclusiveOptions())
+					promoted <- err
+				}()
+				defer func() {
+					stop()
+					for range promoted {
+					}
+				}()
+
+				require.NoError(t, waitLocalWaiters(local, []byte{3}, 1))
+				require.NoError(t, owner.Unlock(ctx, txn2, timestamp.Timestamp{}))
+
+				select {
+				case err := <-promoted:
+					require.NoError(t, err)
+				case <-ctx.Done():
+					t.Fatalf("departing reader on %s failed to unblock range promotion", tc.name)
+				}
+
+				local.mu.RLock()
+				startLock, okStart := local.mu.store.Get([]byte{1})
+				endLock, okEnd := local.mu.store.Get([]byte{3})
+				local.mu.RUnlock()
+				require.True(t, okStart && okEnd)
+				require.Equal(t, 1, endLock.holders.size())
+				require.True(t, endLock.holders.contains(txn1))
+				require.False(t, startLock.isShared(), "range start must be exclusive after promotion")
+				require.False(t, endLock.isShared(), "range end must be exclusive after promotion")
+			})
+		})
+	}
+
+	t.Run("range-owner-unlocks-before-lower-endpoint-reader", func(t *testing.T) {
+		runLockServiceTests(t, []string{"owner"}, func(_ *lockTableAllocator, ss []*service) {
+			ctx := t.Context()
+			owner := ss[0]
+			const table = uint64(35)
+			txn1, txn2 := newTestTxnID(1), newTestTxnID(2)
+			defer func() {
+				require.NoError(t, owner.Unlock(context.Background(), txn2, timestamp.Timestamp{}))
+				require.NoError(t, owner.Unlock(context.Background(), txn1, timestamp.Timestamp{}))
+			}()
+
+			// Also hold an unrelated row lock {9} on txn1 to verify unlock resets startKey
+			// when releasing a shared range that still has another holder.
+			_, err := owner.Lock(ctx, table, [][]byte{{1}, {3}}, txn1, newTestRangeSharedOptions())
+			require.NoError(t, err)
+			_, err = owner.Lock(ctx, table, [][]byte{{9}}, txn1, newTestRowExclusiveOptions())
+			require.NoError(t, err)
+			_, err = owner.Lock(ctx, table, [][]byte{{1}}, txn2, newTestRowSharedOptions())
+			require.NoError(t, err)
+
+			require.NoError(t, owner.Unlock(ctx, txn1, timestamp.Timestamp{}))
+			local := owner.tableGroups.get(0, table).(*localLockTable)
+			local.mu.RLock()
+			_, okRow9 := local.mu.store.Get([]byte{9})
+			endLock, okEnd := local.mu.store.Get([]byte{3})
+			local.mu.RUnlock()
+			require.False(t, okRow9)
+			require.True(t, okEnd)
+			require.Equal(t, 1, endLock.holders.size())
+			require.True(t, endLock.holders.contains(txn2))
+
+			require.NoError(t, owner.Unlock(ctx, txn2, timestamp.Timestamp{}))
+			local.mu.RLock()
+			_, okStartAfter := local.mu.store.Get([]byte{1})
+			_, okEndAfter := local.mu.store.Get([]byte{3})
+			local.mu.RUnlock()
+			require.False(t, okStartAfter, "orphaned range-start left in store after last reader unlocked")
+			require.False(t, okEndAfter, "range-end left in store after last reader unlocked")
+		})
 	})
 }
 

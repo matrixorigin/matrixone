@@ -458,6 +458,7 @@ func (l *localLockTable) releaseLocks(
 				// original proxy holder retries, in which case the conditional
 				// handoff is also a safe no-op.
 				if idx != -1 {
+					startKey = nil
 					return true
 				}
 				// 1. txn1 hold key1 on bind version 0
@@ -466,6 +467,7 @@ func (l *localLockTable) releaseLocks(
 				// 4. txn2 hold key1 on bind version 1
 				// 5. txn1 unlock.
 				if b.Changed(l.bind) {
+					startKey = nil
 					return true
 				}
 
@@ -506,14 +508,22 @@ func (l *localLockTable) releaseLocks(
 			logLockUnlocked(l.logger, txn, key, lock)
 
 			if lockCanRemoved {
+				deleteStart := startKey
+				if len(deleteStart) == 0 && lock.isLockRangeEnd() {
+					if pairedKey, _, ok := l.findPairedRangeLock(key, lock); ok {
+						deleteStart = pairedKey
+					}
+				}
 				v2.TxnHoldLockDurationHistogram.Observe(time.Since(lock.createAt).Seconds())
 				l.mu.store.Delete(key)
-				if len(startKey) > 0 {
-					l.mu.store.Delete(startKey)
-					startKey = nil
+				if len(deleteStart) > 0 {
+					l.mu.store.Delete(deleteStart)
 				}
 				lock.release()
 			}
+			startKey = nil
+		} else {
+			startKey = nil
 		}
 		return true
 	})
@@ -787,10 +797,11 @@ func (l *localLockTable) acquireRowLockLocked(c *lockContext) error {
 				l.logger,
 				c,
 				func() error {
+					recordKey := l.recordKeyForLockLocked(key, lock)
 					return c.txn.addLocks(
 						l.bind.Group,
 						l.bind,
-						[][]byte{key}, nil,
+						[][]byte{recordKey}, nil,
 						l.logger, true, c.opts.ExactRows,
 					)
 				},
@@ -1218,17 +1229,14 @@ func (l *localLockTable) addRangeLockLocked(
 					return false
 				}
 
-				if keyLock.holders.size() > 1 {
-					err = ErrMergeRangeLockNotSupport
+				// Disjoint row or range-start strictly beyond end cannot overlap [start, end].
+				if !hasConflictWithLock(key, keyLock, end) {
 					return false
 				}
 
-				// A range has one mode for its complete interval. Preserving an
-				// existing sole-holder exclusive point or range requires the
-				// merged interval to stay exclusive rather than downgrading to
-				// shared.
-				if !keyLock.isShared() {
-					mergedExclusive = true
+				if keyLock.holders.size() > 1 {
+					err = ErrMergeRangeLockNotSupport
+					return false
 				}
 
 				// merge current txn locks
@@ -1242,12 +1250,16 @@ func (l *localLockTable) addRangeLockLocked(
 					panic("BUG, missing range end key")
 				}
 
-				start, end = l.mergeRangeLocked(
+				var merged bool
+				start, end, merged = l.mergeRangeLocked(
 					start, end,
 					prevStartKey,
 					key, keyLock,
 					mc,
 				)
+				if merged && !keyLock.isShared() {
+					mergedExclusive = true
+				}
 				prevStartKey = nil
 				rangeStartEncountered = false
 				return bytes.Compare(key, end) < 0
@@ -1268,10 +1280,11 @@ func (l *localLockTable) addRangeLockLocked(
 				l.logger,
 				c,
 				func() error {
+					recordKey := l.recordKeyForLockLocked(conflictKey, conflictWith)
 					return c.txn.lockAdded(
 						l.bind.Group,
 						l.bind,
-						[][]byte{conflictKey},
+						[][]byte{recordKey},
 						l.logger,
 					)
 				},
@@ -1330,15 +1343,16 @@ func (l *localLockTable) addRangeLockLocked(
 			if !ok {
 				panic("BUG, missing range end key")
 			}
-			if !keyLock.isShared() {
-				mergedExclusive = true
-			}
-			start, end = l.mergeRangeLocked(
+			var merged bool
+			start, end, merged = l.mergeRangeLocked(
 				start, end,
 				prevStartKey,
 				key, keyLock,
 				mc,
 			)
+			if merged && !keyLock.isShared() {
+				mergedExclusive = true
+			}
 		}
 		break
 	}
@@ -1383,24 +1397,37 @@ func (l *localLockTable) addRangeLockLocked(
 	return nil, Lock{}, nil
 }
 
+// recordKeyForLockLocked returns the releasable key to store in a transaction's
+// lock ledger when joining an existing lock. Unlock skips range-start entries
+// while awaiting the paired range-end, so a point-on-range or shared-range
+// joiner must record the range-end key instead of the range-start key.
+func (l *localLockTable) recordKeyForLockLocked(key []byte, lock Lock) []byte {
+	if lock.isLockRangeStart() {
+		if pairedKey, _, ok := l.findPairedRangeLock(key, lock); ok {
+			return pairedKey
+		}
+	}
+	return key
+}
+
 func (l *localLockTable) mergeRangeLocked(
 	start, end []byte,
 	prevStartKey []byte,
 	seekKey []byte,
 	seekLock Lock,
 	mc *mergeContext,
-) ([]byte, []byte) {
+) ([]byte, []byte, bool) {
 	// range lock encountered a row lock
 	if seekLock.isLockRow() {
 		// 5 + [1, 4] => [1, 4] + [5]
 		if bytes.Compare(seekKey, end) > 0 {
-			return start, end
+			return start, end, false
 		}
 
 		// [1~4] + [1, 4] => [1, 4]
 		mc.mergeLocks([][]byte{seekKey})
 		mc.mergeWaiter(seekLock.waiters)
-		return start, end
+		return start, end, true
 	}
 
 	if len(prevStartKey) == 0 {
@@ -1412,7 +1439,7 @@ func (l *localLockTable) mergeRangeLocked(
 	// no overlap
 	if bytes.Compare(oldStart, end) > 0 ||
 		bytes.Compare(start, oldEnd) > 0 {
-		return start, end
+		return start, end, false
 	}
 
 	min, max := oldStart, oldEnd
@@ -1425,7 +1452,7 @@ func (l *localLockTable) mergeRangeLocked(
 
 	mc.mergeLocks([][]byte{oldStart, oldEnd})
 	mc.mergeWaiter(seekLock.waiters)
-	return min, max
+	return min, max, true
 }
 
 func (l *localLockTable) mustGetRangeStart(endKey []byte) []byte {

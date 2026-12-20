@@ -149,7 +149,7 @@ func (lp *localLockTableProxy) lock(
 		h.proxyRoutes[bind.Table] = route
 	}
 	if route != proxyRouteCached || options.Mode != pb.LockMode_Shared {
-		lp.remote.lock(ctx, txn, rows, options, cb)
+		lp.lockRemote(ctx, txn, h, bind.Table, rows, options, cb)
 		return
 	}
 
@@ -178,7 +178,7 @@ func (lp *localLockTableProxy) lock(
 		// exclusive owner acquired in the meantime.
 		lp.mu.Unlock()
 		markMixed()
-		lp.remote.lock(ctx, txn, rows, options, cb)
+		lp.lockRemote(ctx, txn, h, bind.Table, rows, options, cb)
 		return
 	}
 	v, ok := lp.mu.holders[key]
@@ -213,6 +213,7 @@ func (lp *localLockTableProxy) lock(
 					delete(lp.mu.holders, key)
 					if e == nil {
 						markMixed()
+						h.recordProxyOwnerKeys(bind.Table, rows)
 					}
 				}
 				v.done(r, e, lp.logger)
@@ -272,7 +273,7 @@ func (lp *localLockTableProxy) lock(
 				default:
 					markMixed()
 					txn.lockTableBindTouched(bind, lp)
-					lp.remote.lock(ctx, txn, rows, options, cb)
+					lp.lockRemote(ctx, txn, h, bind.Table, rows, options, cb)
 				}
 				return
 			}
@@ -302,9 +303,35 @@ func (lp *localLockTableProxy) lock(
 	cb(r, err)
 }
 
-// detachCachedGrants switches sole representatives to direct ownership. The
-// owner already holds these grants under txn's ID, so no unlock or RPC is needed.
-// Validate the whole set before removing any cache entries.
+// lockRemote forwards a lock request directly to the owner and records
+// confirmed row grants so a mixed-route follower can later settle its redundant
+// proxy registration while keeping its direct owner grant intact.
+func (lp *localLockTableProxy) lockRemote(
+	ctx context.Context,
+	txn *activeTxn,
+	h *tableLockHolder,
+	table uint64,
+	rows [][]byte,
+	options LockOptions,
+	cb func(pb.Result, error),
+) {
+	if options.Granularity != pb.Granularity_Row || h.proxyRoutes[table] != proxyRouteMixed {
+		lp.remote.lock(ctx, txn, rows, options, cb)
+		return
+	}
+	lp.remote.lock(ctx, txn, rows, options, func(r pb.Result, e error) {
+		if e == nil {
+			h.recordProxyOwnerKeys(table, rows)
+		}
+		cb(r, e)
+	})
+}
+
+// detachCachedGrants switches sole representatives to direct ownership and
+// settles non-representative follower registrations that already hold a
+// confirmed direct owner grant. The owner already holds these grants under
+// txn's ID, so no unlock or RPC is needed. Validate the whole set before
+// removing any cache entries.
 func (lp *localLockTableProxy) detachCachedGrants(
 	txn *activeTxn,
 	keys *cowSlice,
@@ -317,12 +344,16 @@ func (lp *localLockTableProxy) detachCachedGrants(
 	if keys == nil {
 		return true
 	}
+	bind := lp.getBind()
+	h := txn.lockHolders[bind.Group]
+
 	lp.mu.Lock()
 	defer lp.mu.Unlock()
 
 	rows := keys.slice()
 	defer rows.unref()
 	var detached []string
+	var settled []string
 	canDetach := true
 	rows.iter(func(row []byte) bool {
 		key := util.UnsafeBytesToString(row)
@@ -331,12 +362,21 @@ func (lp *localLockTableProxy) detachCachedGrants(
 		}
 		if v := lp.mu.holders[key]; v != nil {
 			if replacement, held := v.lastExcept(txn); held {
-				if _, pending := lp.mu.pendingRemoteHolders[key]; pending ||
-					replacement != nil || !lp.isRemoteHolderLocked(key, txn.txnID) {
+				if _, pending := lp.mu.pendingRemoteHolders[key]; pending {
 					canDetach = false
 					return false
 				}
-				detached = append(detached, key)
+				if replacement == nil && lp.isRemoteHolderLocked(key, txn.txnID) {
+					detached = append(detached, key)
+					return true
+				}
+				if replacement != nil && !lp.isRemoteHolderLocked(key, txn.txnID) &&
+					h.hasProxyOwnerKey(bind.Table, key) {
+					settled = append(settled, key)
+					return true
+				}
+				canDetach = false
+				return false
 			}
 		}
 		return true
@@ -347,6 +387,11 @@ func (lp *localLockTableProxy) detachCachedGrants(
 	for _, key := range detached {
 		delete(lp.mu.holders, key)
 		delete(lp.mu.currentHolder, key)
+	}
+	for _, key := range settled {
+		if v := lp.mu.holders[key]; v != nil {
+			v.remove(txn)
+		}
 	}
 	return true
 }
