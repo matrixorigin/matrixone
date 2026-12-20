@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, Dict, Optional, Union
 
-from .exceptions import MatrixOneError
+from .exceptions import MatrixOneError as MatrixOneError, VersionError
 
 
 class VersionComparison(Enum):
@@ -440,7 +440,7 @@ class VersionManager:
 
         if requirement.max_version and not self.is_version_compatible(requirement.max_version, current_version, "<="):
             hints.append(
-                f"Feature '{feature_name}' is not supported in backend version {requirement.max_version} or higher, "
+                f"Feature '{feature_name}' requires backend version {requirement.max_version} or lower, "
                 f"but current version is {current_version}"
             )
 
@@ -565,10 +565,6 @@ def requires_version(
         return wrapper
 
     return decorator
-
-
-class VersionError(MatrixOneError):
-    """Raised when version compatibility check fails"""
 
 
 # Initialize common feature requirements

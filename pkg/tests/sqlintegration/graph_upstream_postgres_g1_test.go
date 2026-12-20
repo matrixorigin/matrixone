@@ -24,8 +24,6 @@ import (
 // Each later g1 step re-declares the graph with the edge tables that the
 // upstream ALTER PROPERTY GRAPH ... ADD EDGE TABLES adds at that point.
 
-const pgG1Edges = "el1|el2|l1"
-
 // Columns elname, lprop1 and lprop2 store the upstream properties
 // "vname/ename AS elname", 'vl2_prop'/'vl3_prop' AS lprop1 and eprop1 * 10 AS lprop2.
 var pgG1Setup = []string{
@@ -71,28 +69,28 @@ func pgG1Decl(n int) string {
 }
 
 var pgG1Cases = []upstreamGraphCase{
-	{ref: "280", sql: "SELECT count(*) FROM GRAPH_TABLE (g1 MATCH ()-[IS " + pgG1Edges + "]->() COLUMNS (1 AS one))", want: []string{"5"}, note: "unlabeled edge spelled as every edge label"},
-	{ref: "281", sql: "SELECT count(*) FROM GRAPH_TABLE (g1 MATCH ()-[IS " + pgG1Edges + "]->() COLUMNS (1 AS one))", want: []string{"5"}, note: "abbreviated edge spelled as every edge label"},
+	{ref: "280", sql: "SELECT count(*) FROM GRAPH_TABLE (g1 MATCH ()-[]->() COLUMNS (1 AS one))", want: []string{"5"}},
+	{ref: "281", sql: "SELECT count(*) FROM GRAPH_TABLE (g1 MATCH ()->() COLUMNS (1 AS one))", want: []string{"5"}},
 	{ref: "288", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (a IS vl1 | vl2) COLUMNS (a.vname, a.vprop1))",
 		want: []string{"v11|10", "v12|20", "v13|30", "v21|1010", "v22|1020", "v23|1030"}},
 	{ref: "290", sql: "SELECT src, conn, dest, lprop1, vprop2, vprop1 FROM GRAPH_TABLE (g1 MATCH (a IS vl1)-[b IS el1]->(c IS vl2 | vl3) COLUMNS (a.vname AS src, b.ename AS conn, c.vname AS dest, c.lprop1, c.vprop2, c.vprop1))",
 		want: []string{"v12|e122|v21|vl2_prop|1100|1010", "v11|e121|v22|vl2_prop|1200|1020", "v11|e131|v33|vl3_prop|NULL|2030", "v11|e132|v31|vl3_prop|NULL|2010"}},
-	{ref: "292", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (v1 IS vl2)-[conn IS " + pgG1Edges + "]-(v2) COLUMNS (v1.vname AS v1name, conn.ename AS cname, v2.vname AS v2name))",
+	{ref: "292", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (v1 IS vl2)-[conn]-(v2) COLUMNS (v1.vname AS v1name, conn.ename AS cname, v2.vname AS v2name))",
 		want: []string{"v21|e122|v12", "v22|e121|v11", "v22|e231|v32"}},
-	{ref: "293", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (v1 IS vl2)-[IS " + pgG1Edges + "]-(v2) COLUMNS (v1.vname AS v1name, v2.vname AS v2name))",
+	{ref: "293", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (v1 IS vl2)-[]-(v2) COLUMNS (v1.vname AS v1name, v2.vname AS v2name))",
 		want: []string{"v21|v12", "v22|v11", "v22|v32"}},
 	{ref: "297", sql: "SELECT src, src_vprop2, conn, dest FROM GRAPH_TABLE (g1 MATCH (a IS vl1)-[b IS el1]->(c IS vl2 | vl3) COLUMNS (a.vname AS src, a.vprop2 AS src_vprop2, b.ename AS conn, c.vname AS dest))", err: "unknown graph property a.vprop2"},
-	{ref: "299", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (src)-[conn IS " + pgG1Edges + "]->(dest) COLUMNS (src.vname AS svname, src.ename AS sename))", err: "unknown graph property src.ename"},
-	{ref: "301", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (src)-[conn IS " + pgG1Edges + "]->(dest) COLUMNS (conn.vname AS cvname, conn.ename AS cename))", err: "unknown graph property conn.vname"},
-	{ref: "303", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (src IS el1)-[conn IS " + pgG1Edges + "]->(dest) COLUMNS (conn.ename AS cename))", err: "unknown vertex label el1"},
-	{ref: "304", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (src IS el1 | vl1)-[conn IS " + pgG1Edges + "]->(dest) COLUMNS (conn.ename AS cename))", err: "unknown vertex label el1"},
+	{ref: "299", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (src)-[conn]->(dest) COLUMNS (src.vname AS svname, src.ename AS sename))", err: "unknown graph property src.ename"},
+	{ref: "301", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (src)-[conn]->(dest) COLUMNS (conn.vname AS cvname, conn.ename AS cename))", err: "unknown graph property conn.vname"},
+	{ref: "303", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (src IS el1)-[conn]->(dest) COLUMNS (conn.ename AS cename))", err: "unknown vertex label el1"},
+	{ref: "304", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (src IS el1 | vl1)-[conn]->(dest) COLUMNS (conn.ename AS cename))", err: "unknown vertex label el1"},
 	{ref: "314", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH ()() COLUMNS (1 as one))", err: "syntax error"},
 	{ref: "315", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH -> COLUMNS (1 AS one))", err: "syntax error"},
 	{ref: "316", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH ()-[]- COLUMNS (1 AS one))", err: "syntax error"},
 	{ref: "317", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH ()-> ->() COLUMNS (1 AS one))", err: "syntax error"},
-	{ref: "320", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[IS " + pgG1Edges + " WHERE a.vprop1 = 10]->(c) COLUMNS (a.vname AS aname, c.vname AS cname))", err: "another element's variable a"},
-	{ref: "321", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (WHERE b.eprop1 = 10001)-[b IS " + pgG1Edges + "]->(c) COLUMNS (b.ename AS bname, c.vname AS cname))", err: "another element's variable b"},
-	{ref: "326", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (src)-[conn IS " + pgG1Edges + "]->(dest) COLUMNS (src.vname AS svname, conn.ename AS cename, dest.vname AS dvname, src.vprop1 AS svp1, src.vprop2 AS svp2, src.lprop1 AS slp1, dest.vprop1 AS dvp1, dest.vprop2 AS dvp2, dest.lprop1 AS dlp1, conn.eprop1 AS cep1, conn.lprop2 AS clp2))",
+	{ref: "320", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[WHERE a.vprop1 = 10]->(c) COLUMNS (a.vname AS aname, c.vname AS cname))", err: "another element's variable a"},
+	{ref: "321", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (WHERE b.eprop1 = 10001)-[b]->(c) COLUMNS (b.ename AS bname, c.vname AS cname))", err: "another element's variable b"},
+	{ref: "326", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (src)-[conn]->(dest) COLUMNS (src.vname AS svname, conn.ename AS cename, dest.vname AS dvname, src.vprop1 AS svp1, src.vprop2 AS svp2, src.lprop1 AS slp1, dest.vprop1 AS dvp1, dest.vprop2 AS dvp2, dest.lprop1 AS dlp1, conn.eprop1 AS cep1, conn.lprop2 AS clp2))",
 		want: []string{
 			"v12|e122|v21|20|NULL|NULL|1010|1100|vl2_prop|10002|NULL",
 			"v11|e121|v22|10|NULL|NULL|1020|1200|vl2_prop|10001|NULL",
@@ -100,15 +98,15 @@ var pgG1Cases = []upstreamGraphCase{
 			"v11|e132|v31|10|NULL|NULL|2010|NULL|vl3_prop|10004|NULL",
 			"v22|e231|v32|1020|1200|vl2_prop|2020|NULL|vl3_prop|NULL|100050",
 		}},
-	{ref: "328", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (src IS vl1 | vl2 | vl3)-[conn IS " + pgG1Edges + "]->(dest) COLUMNS (src.vname AS svname, conn.ename AS cename, dest.vname AS dvname))",
+	{ref: "328", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (src IS vl1 | vl2 | vl3)-[conn]->(dest) COLUMNS (src.vname AS svname, conn.ename AS cename, dest.vname AS dvname))",
 		want: []string{"v12|e122|v21", "v11|e121|v22", "v11|e131|v33", "v11|e132|v31", "v22|e231|v32"}},
-	{ref: "330", sql: `WITH all_connected_vertices AS (SELECT svn, dvn FROM GRAPH_TABLE (g1 MATCH (src)-[conn IS ` + pgG1Edges + `]->(dest) COLUMNS (src.vname AS svn, dest.vname AS dvn))),
+	{ref: "330", sql: `WITH all_connected_vertices AS (SELECT svn, dvn FROM GRAPH_TABLE (g1 MATCH (src)-[conn]->(dest) COLUMNS (src.vname AS svn, dest.vname AS dvn))),
 		all_vertices AS (SELECT vn FROM GRAPH_TABLE (g1 MATCH (vertex) COLUMNS (vertex.vname AS vn)))
 		SELECT vn FROM all_vertices EXCEPT (SELECT svn FROM all_connected_vertices UNION SELECT dvn FROM all_connected_vertices) ORDER BY vn`,
 		want: []string{"v13", "v23"}, ordered: true},
 	{ref: "334", sql: "SELECT sn, cn, dn FROM GRAPH_TABLE (g1 MATCH (src IS l1)-[conn IS l1]->(dest IS l1) COLUMNS (src.elname AS sn, conn.elname AS cn, dest.elname AS dn))",
 		want: []string{"v12|e122|v21", "v11|e121|v22", "v11|e131|v33", "v11|e132|v31", "v22|e231|v32"}},
-	{ref: "618", sql: "SELECT sname, dname FROM GRAPH_TABLE (g1 MATCH (src)-[IS " + pgG1Edges + "]->(dest) WHERE src.vprop1 > (SELECT max(v1.vprop1) FROM v1) COLUMNS(src.vname AS sname, dest.vname AS dname))",
+	{ref: "618", sql: "SELECT sname, dname FROM GRAPH_TABLE (g1 MATCH (src)-[]->(dest) WHERE src.vprop1 > (SELECT max(v1.vprop1) FROM v1) COLUMNS(src.vname AS sname, dest.vname AS dname))",
 		want: []string{"v22|v32"}, note: "deviation: PostgreSQL rejects subqueries within GRAPH_TABLE; only v22 has vprop1 above max(v1.vprop1) = 30"},
 	{ref: "622", sql: `SELECT src.vname, count(*) FROM v1 AS src GROUP BY src.vname
 		HAVING count(*) >= (SELECT count(*) FROM GRAPH_TABLE (g1 MATCH (a IS vl1 | vl2) COLUMNS (a.vname AS n)) WHERE n = src.vname) ORDER BY vname`,
@@ -125,7 +123,7 @@ var pgG1CycleSetup = []string{
 }
 
 func pgCycle(match, where string) string {
-	return "SELECT * FROM GRAPH_TABLE (g1 MATCH " + strings.ReplaceAll(match, "->", "-[IS "+pgG1Edges+"]->") + where +
+	return "SELECT * FROM GRAPH_TABLE (g1 MATCH " + match + where +
 		" COLUMNS (a.vname AS self, b.vname AS through, a.vprop1 AS self_p1, b.vprop1 AS through_p1)) ORDER BY self, through"
 }
 
@@ -154,12 +152,12 @@ var pgG1LoopSetup = []string{
 }
 
 var pgG1LoopCases = []upstreamGraphCase{
-	{ref: "404", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[b IS " + pgG1Edges + "]->(a)-[b IS " + pgG1Edges + "]->(a) COLUMNS (a.vname AS self, b.ename AS loop_name))", want: []string{"v33|e331"}},
-	{ref: "405", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[b IS " + pgG1Edges + "]->(c)-[b IS " + pgG1Edges + "]->(d) COLUMNS (a.vname AS aname, b.ename AS bname, c.vname AS cname, d.vname AS dname))",
+	{ref: "404", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[b]->(a)-[b]->(a) COLUMNS (a.vname AS self, b.ename AS loop_name))", want: []string{"v33|e331"}},
+	{ref: "405", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[b]->(c)-[b]->(d) COLUMNS (a.vname AS aname, b.ename AS bname, c.vname AS cname, d.vname AS dname))",
 		want: []string{"v33|e331|v33|v33"},
 		note: "deviation: PostgreSQL rejects an edge variable repeated between different vertex variables; MatrixOne binds the same edge, which only a self-loop satisfies"},
-	{ref: "407", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[c IS " + pgG1Edges + "]-(a) COLUMNS (a.vname AS self, c.ename AS loop_name))", want: []string{"v33|e331"}},
-	{ref: "408", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[IS " + pgG1Edges + "]-(a) COLUMNS (a.vname AS self))", want: []string{"v33"}, note: "abbreviated edge spelled as every edge label"},
+	{ref: "407", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-[c]-(a) COLUMNS (a.vname AS self, c.ename AS loop_name))", want: []string{"v33|e331"}},
+	{ref: "408", sql: "SELECT * FROM GRAPH_TABLE (g1 MATCH (a)-(a) COLUMNS (a.vname AS self))", want: []string{"v33"}},
 }
 
 func TestGraphUpstreamPostgresG1(t *testing.T) {
