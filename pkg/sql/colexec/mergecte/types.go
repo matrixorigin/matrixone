@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/cteaccount"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -57,8 +58,12 @@ type container struct {
 	// to the CTE frontier. It spans all sender Last markers in that round.
 	hasRecursiveRows bool
 	hashTable        *hashmap.StrHashMap
-	insertedRows     bitmap.Bitmap
-	memory           cteaccount.Accountant
+	// dedupKeys is the operator's DedupKeys. keyVecs is scratch for those
+	// columns of the batch being filtered.
+	dedupKeys    []int32
+	keyVecs      []*vector.Vector
+	insertedRows bitmap.Bitmap
+	memory       cteaccount.Accountant
 }
 
 type MergeCTE struct {
@@ -66,6 +71,9 @@ type MergeCTE struct {
 
 	NodeCnt  int
 	Distinct bool
+	// DedupKeys holds the positions of the columns Distinct compares; empty
+	// compares the whole row. The first row of a key is kept.
+	DedupKeys []int32
 
 	vm.OperatorBase
 }
@@ -121,6 +129,11 @@ func (mergeCTE *MergeCTE) WithNodeCnt(nodeCnt int) *MergeCTE {
 
 func (mergeCTE *MergeCTE) WithDistinct(distinct bool) *MergeCTE {
 	mergeCTE.Distinct = distinct
+	return mergeCTE
+}
+
+func (mergeCTE *MergeCTE) WithDedupKeys(keys []int32) *MergeCTE {
+	mergeCTE.DedupKeys = keys
 	return mergeCTE
 }
 

@@ -604,6 +604,9 @@ func (m MarshalNodeImpl) GetNodeLabels(ctx context.Context, options *ExplainOpti
 			Name:  Label_Recursive_SCAN, //"sink scan",
 			Value: []string{},
 		})
+		if keys := recursiveDedupKeyColumns(m.node); len(keys) > 0 {
+			labels = append(labels, models.Label{Name: Label_Recursive_Dedup_Key, Value: keys})
+		}
 	case plan.Node_LOCK_OP:
 		labels = append(labels, models.Label{
 			Name:  Label_Lock_Op, //"lock op",

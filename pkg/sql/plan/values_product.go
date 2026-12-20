@@ -339,6 +339,7 @@ func singletonValuesProductPlainNode(node *plan.Node) bool {
 		node.SampleFunc == nil && node.ClusterTable == nil && node.ExternScan == nil && node.ScanSnapshot == nil &&
 		node.AnalyzeInfo == nil && !node.IsEnd && !node.RecursiveSink && !node.RecursiveCte &&
 		!node.FilterIsBarrier && !node.EmitCompressedRowCount && !node.RecursiveUnionDistinct &&
+		len(node.RecursiveDedupKey) == 0 &&
 		!node.MarkExistenceOnly && node.ValuesWarningRow() == 0
 }
 
