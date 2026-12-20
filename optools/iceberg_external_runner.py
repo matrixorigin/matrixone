@@ -184,6 +184,8 @@ def validate_scenarios(scenarios):
                 die(f"{case_id} engine {name} requires sql or actions")
             if engine.get("expect_error_contains") and not engine.get("sql"):
                 die(f"{case_id} engine {name} expect_error_contains requires sql")
+            if str(engine.get("sql", "")).isspace():
+                die(f"{case_id} engine {name} sql must not be whitespace-only")
 
 
 def write_json(path, value):
