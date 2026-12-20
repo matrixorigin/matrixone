@@ -465,3 +465,54 @@ def isolate_create_sql_from_catalog_readback(monkeypatch):
     """These tests inspect CREATE SQL; catalog behavior has separate contracts."""
     monkeypatch.setattr(StageManager, 'get', Mock(return_value=Mock()))
     monkeypatch.setattr(AsyncStageManager, 'get', AsyncMock(return_value=Mock()))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('asynchronous', [False, True])
+@pytest.mark.parametrize(
+    'extension, options, expected',
+    [
+        ('CsV', {'sep': '|'}, "FIELDS TERMINATED BY '|'"),
+        ('TSV', {}, "FIELDS TERMINATED BY '\t'"),
+        ('JsOn', {}, "'format'='jsonline'"),
+        ('JSONL', {}, "'format'='jsonline'"),
+        ('PaRqUeT', {}, "'format'='parquet'"),
+        ('PARQ', {}, "'format'='parquet'"),
+        ('txt', {}, "FIELDS TERMINATED BY ','"),
+        ('CSV', {'fields_terminated_by': '|'}, "FIELDS TERMINATED BY '|'"),
+        ('TSV', {'ignore_lines': 1}, 'IGNORE 1 LINES'),
+        ('JSONL', {'format': 'jsonline', 'jsondata': 'array'}, "'jsondata'='array'"),
+        ('PARQUET', {'format': 'parquet'}, "'format'='parquet'"),
+    ],
+)
+async def test_load_files_detects_format_without_changing_object_path(asynchronous, extension, options, expected):
+    from matrixone import AsyncClient, Client
+
+    client = AsyncClient() if asynchronous else Client()
+    client.execute = AsyncMock() if asynchronous else Mock()
+    stage = Stage(name='imports', url='file:///test', _client=client)
+    path = f'MixedCase/Events.{extension}'
+    result = stage.load_files({path: 'events'}, **options)[path]
+    if asynchronous:
+        await result
+    client.execute.assert_called_once()
+    sql = client.execute.call_args[0][0]
+    assert f'stage://imports/{path}' in sql
+    assert expected in sql
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('asynchronous', [False, True])
+async def test_load_files_never_treats_a_mixed_case_stage_path_as_inline_data(asynchronous):
+    from matrixone import AsyncClient, Client
+
+    client = AsyncClient() if asynchronous else Client()
+    client.execute = AsyncMock() if asynchronous else Mock()
+    stage = Stage(name='imports', url='file:///test', _client=client)
+    result = stage.load_files({'orders.CsV': 'orders'}, inline=True)['orders.CsV']
+    if asynchronous:
+        with pytest.raises(ValueError, match='inline'):
+            await result
+    else:
+        assert 'inline' in result
+    client.execute.assert_not_called()

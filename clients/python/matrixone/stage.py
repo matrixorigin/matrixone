@@ -152,17 +152,25 @@ class Stage:
         if self._client is None:
             raise ValueError("Stage object must be associated with a client to load data")
 
+        from .load_data import BaseLoadDataManager
+
+        def matches(path, suffixes, aliases):
+            # Keep existing dispatch for lowercase extensions and explicit
+            # from_file options that the corresponding wrapper would reject.
+            return path.endswith(suffixes) or (
+                'inline' not in kwargs and kwargs.keys().isdisjoint(aliases) and path.lower().endswith(suffixes)
+            )
+
         results = {}
         for filepath, table_model in file_mappings.items():
             try:
-                # Auto-detect file type by extension
-                if filepath.endswith('.csv'):
+                if matches(filepath, '.csv', BaseLoadDataManager._CSV_ALIASES):
                     results[filepath] = self.load_csv(filepath, table_model, **kwargs)
-                elif filepath.endswith('.tsv'):
+                elif matches(filepath, '.tsv', BaseLoadDataManager._CSV_ALIASES):
                     results[filepath] = self.load_tsv(filepath, table_model, **kwargs)
-                elif filepath.endswith(('.jsonl', '.json')):
+                elif matches(filepath, ('.jsonl', '.json'), BaseLoadDataManager._JSON_ALIASES):
                     results[filepath] = self.load_json(filepath, table_model, **kwargs)
-                elif filepath.endswith(('.parquet', '.parq')):
+                elif matches(filepath, ('.parquet', '.parq'), BaseLoadDataManager._PARQUET_ALIASES):
                     results[filepath] = self.load_parquet(filepath, table_model, **kwargs)
                 else:
                     # Fallback to generic file loading
