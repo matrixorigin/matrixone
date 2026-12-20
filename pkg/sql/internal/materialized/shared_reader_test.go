@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/stretchr/testify/require"
 )
@@ -36,6 +37,7 @@ func readShared(source *Source, readerID int) (values []int64, err error) {
 			return values, err
 		}
 		values = append(values, vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0])...)
+		source.ReleaseBatch(bat)
 		bat.Clean(source.ReaderMP())
 	}
 }
@@ -256,4 +258,63 @@ func TestSharedReaderWorkersReadDuringProduction(t *testing.T) {
 	for i := range parts {
 		require.Len(t, parts[i], 1, "each worker took exactly one batch")
 	}
+}
+
+// A worker whose read fails while another worker holds a spilled batch waits
+// for that batch and tries again. A reader that holds nothing fails at once.
+func TestSharedReaderWorkerWaitsForHeldSpilledBatch(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(mp)
+	budget := newTestSpillBudget(1<<30, 1<<30, 8)
+	source := newSource(1, sharedMaterializedSourceMaxBytes)
+	source.memoryBatchLimit = 1
+	require.NoError(t, source.Begin(mp, budget.config(testSpillFactory(t.TempDir()))))
+	require.NoError(t, source.ShareReader(0, 2))
+	for value := range int64(3) {
+		bat := testInt64Batch(t, mp, value)
+		require.NoError(t, source.Append(bat))
+		bat.Clean(mp)
+	}
+	source.Finish(nil)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute) // fails instead of hanging
+	defer cancel()
+
+	inMemory, _, err := source.NextShared(ctx, 0)
+	require.NoError(t, err)
+	held, _, err := source.NextShared(ctx, 0) // the first spilled record
+	require.NoError(t, err)
+	require.Equal(t, int64(1), vector.MustFixedColNoTypeCheck[int64](held.Vecs[0])[0])
+
+	budget.setCap(testBudgetMemory, 0) // no memory left to read another
+	type result struct {
+		bat *batch.Batch
+		err error
+	}
+	next := make(chan result, 1)
+	go func() {
+		bat, _, err := source.NextShared(ctx, 0)
+		next <- result{bat, err}
+	}()
+	select {
+	case r := <-next:
+		t.Fatalf("the read did not wait for the held batch: %v", r.err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	budget.setCap(testBudgetMemory, 1<<30)
+	source.ReleaseBatch(held)
+	held.Clean(source.ReaderMP())
+	r := <-next
+	require.NoError(t, r.err)
+	require.Equal(t, int64(2), vector.MustFixedColNoTypeCheck[int64](r.bat.Vecs[0])[0])
+
+	// Nothing is held any more: a failing read now fails.
+	source.ReleaseBatch(r.bat)
+	r.bat.Clean(source.ReaderMP())
+	source.ReleaseBatch(inMemory) // a batch from memory: nothing to release
+	inMemory.Clean(source.ReaderMP())
+	require.NoError(t, ctx.Err())
+	source.ReleaseReader(0)
+	source.ReleaseReader(0)
+	memory, disk, fd := budget.usage()
+	require.Zero(t, memory+disk+fd)
 }

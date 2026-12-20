@@ -5,7 +5,7 @@ create table t (id int primary key, k int, v int, s varchar(60));
 insert into t select result, result % 1000, result % 97, concat('value ', result % 5000, ' ', repeat('x', result % 40)) from generate_series(1, 1000000) g;
 analyze table t;
 ➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
-cte_parallel_readers.t  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  4  ¦  1000000  ¦  1  ¦  299046  ¦  127  ¦  156699600  ¦  OK  ¦  q=3/10
+cte_parallel_readers.t  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  4  ¦  1000000  ¦  1  ¦  299403  ¦  127  ¦  156699600  ¦  OK  ¦  q=3/10
 explain with x as (select id, k, v, s from t where v < 90) select count(*), sum(a.id), sum(b.c) from x a join (select k, count(*) c from x group by k) b on a.k = b.k;
 -- @regex("Sink Scan", true)
 ➤ AP QUERY PLAN ON ONE CN(18 core)[12,-1,0]  𝄀
@@ -29,6 +29,169 @@ Project  𝄀
                           DataSource: Plan 0  𝄀
               ->  Sink Scan  𝄀
                     DataSource: Plan 0
+explain phyplan with x as (select id, k, v, s from t where v < 90) select count(*), sum(a.id), sum(b.c) from x a join (select k, count(*) c from x group by k) b on a.k = b.k;
+-- @regex("Magic: Merge, mcpu: ([2-9]|[1-9][0-9]+),", true)
+➤ ap query phyplan on one cn(18 core)[12,-1,0]  𝄀
+Scope 1 (Magic: Merge, mcpu: 1, Receiver: [3])  𝄀
+  Pipeline: └── output  𝄀
+                └── projection  𝄀
+                    └── group  𝄀
+                        └── hash join  𝄀
+                            └── merge group  𝄀
+                                └── merge  𝄀
+  PreScopes: {  𝄀
+    Scope 1 (Magic: Merge, mcpu: 8, Receiver: [0])  𝄀
+      Pipeline: └── connect to MergeReceiver [3]  𝄀
+                    └── group  𝄀
+                        └── projection  𝄀
+                            └── merge  𝄀
+      PreScopes: {  𝄀
+        Scope 1 (Magic: Normal, mcpu: 0, Receiver: [])  𝄀
+          PreScopes: {  𝄀
+            Scope 1 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              Pipeline: └── connect to MergeReceiver [3]  𝄀
+                            └── group  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+            Scope 2 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              Pipeline: └── connect to MergeReceiver [3]  𝄀
+                            └── group  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+            Scope 3 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              Pipeline: └── connect to MergeReceiver [3]  𝄀
+                            └── group  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+            Scope 4 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              Pipeline: └── connect to MergeReceiver [3]  𝄀
+                            └── group  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+            Scope 5 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              Pipeline: └── connect to MergeReceiver [3]  𝄀
+                            └── group  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+            Scope 6 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              Pipeline: └── connect to MergeReceiver [3]  𝄀
+                            └── group  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+            Scope 7 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              Pipeline: └── connect to MergeReceiver [3]  𝄀
+                            └── group  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+            Scope 8 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              Pipeline: └── connect to MergeReceiver [3]  𝄀
+                            └── group  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+          }  𝄀
+      }  𝄀
+    Scope 2 (Magic: Merge, mcpu: 1, Receiver: [2])  𝄀
+      Pipeline: └── hash build  𝄀
+                    └── merge  𝄀
+      PreScopes: {  𝄀
+        Scope 1 (Magic: Merge, mcpu: 8, Receiver: [1])  𝄀
+          Pipeline: └── connect to MergeReceiver [2]  𝄀
+                        └── projection  𝄀
+                            └── merge  𝄀
+          PreScopes: {  𝄀
+            Scope 1 (Magic: Normal, mcpu: 0, Receiver: [])  𝄀
+              PreScopes: {  𝄀
+                Scope 1 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+                  Pipeline: └── connect to MergeReceiver [2]  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+                Scope 2 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+                  Pipeline: └── connect to MergeReceiver [2]  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+                Scope 3 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+                  Pipeline: └── connect to MergeReceiver [2]  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+                Scope 4 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+                  Pipeline: └── connect to MergeReceiver [2]  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+                Scope 5 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+                  Pipeline: └── connect to MergeReceiver [2]  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+                Scope 6 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+                  Pipeline: └── connect to MergeReceiver [2]  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+                Scope 7 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+                  Pipeline: └── connect to MergeReceiver [2]  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+                Scope 8 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+                  Pipeline: └── connect to MergeReceiver [2]  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+              }  𝄀
+          }  𝄀
+      }  𝄀
+  }  𝄀
+Scope 2 (Magic: Merge, mcpu: 1, Receiver: [4])  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [0, 1]  𝄀
+                └── merge  𝄀
+  PreScopes: {  𝄀
+    Scope 1 (Magic: Remote, mcpu: 8, Receiver: [])  𝄀
+      DataSource: cte_parallel_readers.t[id k v]  𝄀
+      Pipeline: └── connect to MergeReceiver [4]  𝄀
+                    └── projection  𝄀
+                        └── tablescan  𝄀
+      PreScopes: {  𝄀
+        Scope 1 (Magic: Normal, mcpu: 0, Receiver: [])  𝄀
+          PreScopes: {  𝄀
+            Scope 1 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              DataSource: cte_parallel_readers.t[id k v]  𝄀
+              Pipeline: └── connect to MergeReceiver [4]  𝄀
+                            └── projection  𝄀
+                                └── tablescan  𝄀
+            Scope 2 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              DataSource: cte_parallel_readers.t[id k v]  𝄀
+              Pipeline: └── connect to MergeReceiver [4]  𝄀
+                            └── projection  𝄀
+                                └── tablescan  𝄀
+            Scope 3 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              DataSource: cte_parallel_readers.t[id k v]  𝄀
+              Pipeline: └── connect to MergeReceiver [4]  𝄀
+                            └── projection  𝄀
+                                └── tablescan  𝄀
+            Scope 4 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              DataSource: cte_parallel_readers.t[id k v]  𝄀
+              Pipeline: └── connect to MergeReceiver [4]  𝄀
+                            └── projection  𝄀
+                                └── tablescan  𝄀
+            Scope 5 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              DataSource: cte_parallel_readers.t[id k v]  𝄀
+              Pipeline: └── connect to MergeReceiver [4]  𝄀
+                            └── projection  𝄀
+                                └── tablescan  𝄀
+            Scope 6 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              DataSource: cte_parallel_readers.t[id k v]  𝄀
+              Pipeline: └── connect to MergeReceiver [4]  𝄀
+                            └── projection  𝄀
+                                └── tablescan  𝄀
+            Scope 7 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              DataSource: cte_parallel_readers.t[id k v]  𝄀
+              Pipeline: └── connect to MergeReceiver [4]  𝄀
+                            └── projection  𝄀
+                                └── tablescan  𝄀
+            Scope 8 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              DataSource: cte_parallel_readers.t[id k v]  𝄀
+              Pipeline: └── connect to MergeReceiver [4]  𝄀
+                            └── projection  𝄀
+                                └── tablescan  𝄀
+          }  𝄀
+      }  𝄀
+  }
 with x as (select id, k, v, s from t where v < 90) select count(*), sum(a.id), sum(b.c) from x a join (select k, count(*) c from x group by k) b on a.k = b.k;
 ➤ count(*)[-5,64,0]  ¦  sum(a.id)[3,32,0]  ¦  sum(b.c)[3,38,0]  𝄀
 927837  ¦  463916762947  ¦  860881635

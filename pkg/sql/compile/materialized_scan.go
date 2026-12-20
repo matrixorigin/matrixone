@@ -41,10 +41,8 @@ func (c *Compile) materializedScanWorkers(node *plan.Node, nodeIdx int32) int {
 // sort or the build side of a join. Anything else keeps one worker:
 //   - A LIMIT stops one worker at the first batches. Others would evaluate
 //     expressions on later ones, which can fail for rows the query never needs.
-//   - The loop join of a FULL OUTER JOIN without equality emits the unmatched
-//     build rows once for each worker of its probe side. Operators below it
-//     can keep several workers up to the join, a group by too, so nothing
-//     below the join ends that need.
+//   - A FULL OUTER JOIN keeps a bitmap of matched build rows for each worker of
+//     its probe side, which the statement's memory does not count yet.
 //   - Other operators, such as a window, a sample, set operations or a write,
 //     were never run on several readers of a sink.
 func (c *Compile) materializedScanIsSerial(scan int32) bool {
@@ -65,27 +63,21 @@ func (c *Compile) findSerialSinkScans(qry *plan.Query) map[int32]bool {
 		scan   int32
 		serial bool
 	}
-	// walk returns the scans below idx whose pipeline goes on into idx's
-	// parent. fullOuter is set below a FULL OUTER JOIN without equality.
-	var walk func(idx int32, fullOuter bool) []open
-	walk = func(idx int32, fullOuter bool) []open {
+	// walk returns the scans below idx whose pipeline goes on into idx's parent.
+	var walk func(idx int32) []open
+	walk = func(idx int32) []open {
 		if idx < 0 || int(idx) >= len(qry.Nodes) || qry.Nodes[idx] == nil {
 			return nil
 		}
 		node := qry.Nodes[idx]
 		if node.NodeType == plan.Node_SINK_SCAN {
-			return []open{{idx, fullOuter || node.Limit != nil}}
+			return []open{{idx, node.Limit != nil}}
 		}
 		endsPipeline := len(node.OrderBy) > 0 || node.NodeType == plan.Node_AGG
 		var scans []open
 		for i, child := range node.Children {
 			buildSide := node.NodeType == plan.Node_JOIN && i > 0
-			childFullOuter := fullOuter && !buildSide
-			if node.NodeType == plan.Node_JOIN && !buildSide &&
-				node.JoinType == plan.Node_OUTER && !c.broadcastJoinUsesHash(node) {
-				childFullOuter = true
-			}
-			for _, s := range walk(child, childFullOuter) {
+			for _, s := range walk(child) {
 				if buildSide { // the hash build ends the pipeline
 					serial[s.scan] = s.serial
 					continue
@@ -104,7 +96,7 @@ func (c *Compile) findSerialSinkScans(qry *plan.Query) map[int32]bool {
 		return scans
 	}
 	for _, root := range qry.Steps {
-		for _, s := range walk(root, false) {
+		for _, s := range walk(root) {
 			serial[s.scan] = s.serial
 		}
 	}

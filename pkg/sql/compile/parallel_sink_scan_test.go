@@ -137,9 +137,9 @@ func TestMaterializedScanIsSerial(t *testing.T) {
 		{"full join without equality, probe side", []*plan.Node{join(plan.Node_OUTER, less, 0, 1)}, true},
 		{"full join without equality, build side", []*plan.Node{join(plan.Node_OUTER, less, 1, 0)}, false},
 		{"window below such a join", []*plan.Node{over(plan.Node_WINDOW, 0), join(plan.Node_OUTER, less, 2, 1)}, true},
-		// A group by can keep several workers up to the join.
-		{"group by below such a join", []*plan.Node{over(plan.Node_AGG, 0), join(plan.Node_OUTER, less, 2, 1)}, true},
-		{"sort below such a join", []*plan.Node{ordered(over(plan.Node_SORT, 0)), join(plan.Node_OUTER, less, 2, 1)}, true},
+		// The join does not see the scan's workers through a group by or a sort.
+		{"group by below such a join", []*plan.Node{over(plan.Node_AGG, 0), join(plan.Node_OUTER, less, 2, 1)}, false},
+		{"sort below such a join", []*plan.Node{ordered(over(plan.Node_SORT, 0)), join(plan.Node_OUTER, less, 2, 1)}, false},
 		// Only operators known to work on part of the rows keep several workers.
 		{"window", []*plan.Node{over(plan.Node_WINDOW, 0)}, true},
 		{"union all", []*plan.Node{over(plan.Node_UNION_ALL, 1, 0)}, true},
