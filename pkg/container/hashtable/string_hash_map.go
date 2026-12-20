@@ -215,16 +215,7 @@ func (ht *StringHashMap) InsertStringBatch(states [][3]uint64, keys [][]byte, va
 	}
 
 	BytesBatchGenHashStates(&keys[0], &states[0], len(keys))
-
-	for i := range keys {
-		cell := ht.findCell(&states[i])
-		if cell.Mapped == 0 {
-			ht.elemCnt++
-			cell.HashState = states[i]
-			cell.Mapped = ht.elemCnt
-		}
-		values[i] = cell.Mapped
-	}
+	ht.insertStates(nil, states[:len(keys)], values)
 	return nil
 }
 
@@ -237,21 +228,37 @@ func (ht *StringHashMap) InsertStringBatchWithRing(zValues []int64, states [][3]
 	}
 
 	BytesBatchGenHashStates(&keys[0], &states[0], len(keys))
-
-	for i := range keys {
-		if zValues[i] == 0 {
-			continue
-		}
-
-		cell := ht.findCell(&states[i])
-		if cell.Mapped == 0 {
-			ht.elemCnt++
-			cell.HashState = states[i]
-			cell.Mapped = ht.elemCnt
-		}
-		values[i] = cell.Mapped
-	}
+	ht.insertStates(zValues, states[:len(keys)], values)
 	return nil
+}
+
+// insertStates inserts the hashed keys, without the rows whose zValue is 0. A
+// large table loads the cells ahead of the probes, as in
+// Int64HashMap.InsertBatch.
+func (ht *StringHashMap) insertStates(zValues []int64, states [][3]uint64, values []uint64) {
+	n, group := len(states), len(states)
+	if len(ht.cells) > 1 {
+		group = probeGroup
+		ht.prefetchProbeGroup(states[:min(n, group)])
+	}
+	for start := 0; start < n; start += group {
+		end := min(n, start+group)
+		if end < n {
+			ht.prefetchProbeGroup(states[end:min(n, end+group)])
+		}
+		for i := start; i < end; i++ {
+			if zValues != nil && zValues[i] == 0 {
+				continue
+			}
+			cell := ht.findCell(&states[i])
+			if cell.Mapped == 0 {
+				ht.elemCnt++
+				cell.HashState = states[i]
+				cell.Mapped = ht.elemCnt
+			}
+			values[i] = cell.Mapped
+		}
+	}
 }
 
 // FindPrehashedStringBatch looks up already hashed states without mutating or
@@ -304,55 +311,68 @@ func (ht *StringHashMap) PlanInsertStringBatch(
 	var planned [512]uint16
 	const plannedMask = len(planned) - 1
 	next := ht.elemCnt
-	for row := range states {
-		if useRing && zValues[row] == 0 {
-			continue
+	// A large table loads the cells ahead of the probes, as in
+	// Int64HashMap.PlanInsertBatch.
+	group := n
+	if len(ht.cells) > 1 {
+		group = probeGroup
+		ht.prefetchProbeGroup(states[:min(n, group)])
+	}
+	for start := 0; start < n; start += group {
+		end := min(n, start+group)
+		if end < n {
+			ht.prefetchProbeGroup(states[end:min(n, end+group)])
 		}
-		state := states[row]
-		index := state[0] & ht.cellCntMask
-		found := false
-		for probes := uint64(0); probes < ht.cellCnt; probes++ {
-			cell := ht.cellAt(index)
-			if cell.Mapped != 0 {
-				if cell.HashState == state {
-					values[row] = cell.Mapped
+		for row := start; row < end; row++ {
+			if useRing && zValues[row] == 0 {
+				continue
+			}
+			state := states[row]
+			index := state[0] & ht.cellCntMask
+			found := false
+			for probes := uint64(0); probes < ht.cellCnt; probes++ {
+				cell := ht.cellAt(index)
+				if cell.Mapped != 0 {
+					if cell.HashState == state {
+						values[row] = cell.Mapped
+						slots[row] = index
+						found = true
+						break
+					}
+					index = (index + 1) & ht.cellCntMask
+					continue
+				}
+
+				bucket := int(index) & plannedMask
+				for planned[bucket] != 0 {
+					prior := int(planned[bucket] - 1)
+					if slots[prior] == index {
+						if states[prior] == state {
+							values[row] = values[prior]
+							slots[row] = index
+							found = true
+						}
+						break
+					}
+					bucket = (bucket + 1) & plannedMask
+				}
+				if found {
+					break
+				}
+				if planned[bucket] == 0 {
+					next++
+					values[row] = next
 					slots[row] = index
+					inserted[row] = 1
+					planned[bucket] = uint16(row + 1)
 					found = true
 					break
 				}
 				index = (index + 1) & ht.cellCntMask
-				continue
 			}
-
-			bucket := int(index) & plannedMask
-			for planned[bucket] != 0 {
-				prior := int(planned[bucket] - 1)
-				if slots[prior] == index {
-					if states[prior] == state {
-						values[row] = values[prior]
-						slots[row] = index
-						found = true
-					}
-					break
-				}
-				bucket = (bucket + 1) & plannedMask
+			if !found {
+				return 0, ht.version, false, nil
 			}
-			if found {
-				break
-			}
-			if planned[bucket] == 0 {
-				next++
-				values[row] = next
-				slots[row] = index
-				inserted[row] = 1
-				planned[bucket] = uint16(row + 1)
-				found = true
-				break
-			}
-			index = (index + 1) & ht.cellCntMask
-		}
-		if !found {
-			return 0, ht.version, false, nil
 		}
 	}
 	return next - ht.elemCnt, ht.version, true, nil
@@ -417,12 +437,36 @@ func (ht *StringHashMap) rollbackInsertStringBatchPlan(
 func (ht *StringHashMap) Version() uint64 { return ht.version }
 
 func (ht *StringHashMap) FindStringBatch(states [][3]uint64, keys [][]byte, values []uint64) {
-	BytesBatchGenHashStates(&keys[0], &states[0], len(keys))
+	n := len(keys)
+	BytesBatchGenHashStates(&keys[0], &states[0], n)
 
-	for i := range keys {
-		cell := ht.findCell(&states[i])
-		values[i] = cell.Mapped
+	// A large table loads the cells ahead of the probes, as in
+	// Int64HashMap.FindBatch.
+	group := n
+	if len(ht.cells) > 1 {
+		group = probeGroup
+		ht.prefetchProbeGroup(states[:min(n, group)])
 	}
+	for start := 0; start < n; start += group {
+		end := min(n, start+group)
+		if end < n {
+			ht.prefetchProbeGroup(states[end:min(n, end+group)])
+		}
+		for i := start; i < end; i++ {
+			values[i] = ht.findCell(&states[i]).Mapped
+		}
+	}
+}
+
+// prefetchProbeGroup is Int64HashMap.prefetchProbeGroup for string keys.
+//
+//go:noinline
+func (ht *StringHashMap) prefetchProbeGroup(states [][3]uint64) {
+	var addrs [probeGroup]uintptr
+	for i := range states {
+		addrs[i] = uintptr(unsafe.Pointer(ht.cellAt(states[i][0] & ht.cellCntMask)))
+	}
+	ht.mp.Prefetch(addrs[:len(states)])
 }
 
 func (ht *StringHashMap) findCell(state *[3]uint64) *StringHashMapCell {
