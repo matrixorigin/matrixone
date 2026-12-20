@@ -83,7 +83,7 @@ func TestExclusiveStageCleanup(t *testing.T) {
 	t.Run("skip destination and occupied slots", func(t *testing.T) {
 		dir := t.TempDir()
 		other := stage(t, dir)
-		dst := ".tmp.mo-1.mofstemp"
+		dst := localStagePrefix + "1.mofstemp"
 		f, err := claimExclusiveStage(dir, dst, 0, 2)
 		require.Error(t, err)
 		require.Nil(t, f)

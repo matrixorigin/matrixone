@@ -347,7 +347,7 @@ func (l *LocalFS) write(ctx context.Context, vector IOVector, replace bool) (byt
 	// write
 	var f *os.File
 	if replace {
-		f, err = os.CreateTemp(l.rootPath, ".tmp.*")
+		f, err = os.CreateTemp(l.rootPath, localStagePrefix+"replace-*.mofstemp")
 	} else {
 		f, err = newExclusiveStage(l.rootPath, nativePath)
 	}
