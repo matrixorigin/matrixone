@@ -178,3 +178,20 @@ func TestParallelOuterJoinWorkerStopsEarly(t *testing.T) {
 	require.True(t, joins[0].Mailbox.Terminal())
 	freeOuterJoinWorkers(t, proc, joins, build, account)
 }
+
+// The matches of a finished worker wait for the merger. Until then they count
+// against the memory of the statement.
+func TestParallelOuterJoinAccountsWaitingMatches(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	build := make([]int32, 8000)
+	joins, hashBuild, account := outerJoinWorkers(t, proc, [][]int32{{1}, {2}}, build)
+
+	_, err := unmatchedBuildRows(joins[1], proc)
+	require.NoError(t, err)
+	waiting := account.Snapshot().Used
+	joins[0].Mailbox.SealAndDrain(proc.Mp())
+	require.Equal(t, uint64(len(build)/8), uint64(waiting-account.Snapshot().Used))
+
+	joins[0].Reset(proc, true, nil)
+	freeOuterJoinWorkers(t, proc, joins, hashBuild, account)
+}

@@ -399,7 +399,21 @@ func (ctr *container) initRightMatchedBitmap(
 		return mpool.ErrAllocationAccountInvalid
 	}
 	ctr.rightRowsMatched.Free()
-	ctr.rightRowsMatched, err = colexec.NewRowBitmap(int64(total), proc.Mp())
+	ctr.rightRowsMatched = nil
+	// The matches of workers that are done wait in the mailbox until the merger
+	// has read all its input, so they count against the statement's memory.
+	mp := proc.Mp()
+	if ap.allocationAccount != nil {
+		mp, err = mp.WithAccount(
+			ap.allocationAccount,
+			mpool.AllocationOwnerHashBuild,
+			loopJoinAllocationSiteMatched,
+			mpool.AllocationCapacityClassDefault,
+		)
+	}
+	if err == nil {
+		ctr.rightRowsMatched, err = colexec.NewRowBitmap(int64(total), mp)
+	}
 	if err != nil {
 		ctr.cleanRightMatchState(proc)
 		return err
