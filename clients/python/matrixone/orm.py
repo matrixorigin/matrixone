@@ -223,14 +223,8 @@ class Query:
 
     def select(self, *columns) -> "Query":
         """Select specific columns"""
-        if not columns:
-            # Select all columns from the SQLAlchemy model
-            if hasattr(self.model_class, "__table__"):
-                self._select_columns = [col.name for col in self.model_class.__table__.columns]
-            else:
-                self._select_columns = []
-        else:
-            self._select_columns = [str(col) for col in columns]
+        # Defer select()'s model columns until joins and their table names are known.
+        self._select_columns = [str(col) for col in columns] if columns else None
         return self
 
     def filter(self, condition: str, *params) -> "Query":
@@ -427,13 +421,26 @@ class Query:
         builder = MatrixOneSQLBuilder()
 
         # Build SELECT clause
+        source = _model_table_name(self.model_class, legacy=True)
+        table = getattr(self.model_class, '__table__', None)
         if self._select_columns:
             builder.select(*self._select_columns)
+        elif (
+            self._joins
+            and table is not None
+            and selectable_of(self.model_class) is table
+            and not getattr(self.model_class, '_table_name', None)
+        ):
+            # SELECT * would let joined columns overwrite same-named model attributes.
+            # Only a direct table name can qualify columns, not an aliased FROM clause.
+            builder.select(*(source + '.' + sql_identifier(col.name) for col in table.columns))
+        elif self._select_columns is None and table is not None:
+            builder.select(*(col.name for col in table.columns))
         else:
             builder.select_all()
 
         # Build FROM clause with snapshot
-        builder.from_table(_model_table_name(self.model_class, legacy=True), self.snapshot_name)
+        builder.from_table(source, self.snapshot_name)
 
         # Add JOIN clauses
         builder._joins = self._joins.copy()

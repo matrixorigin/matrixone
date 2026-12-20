@@ -689,6 +689,53 @@ def test_joined_mutation_fails_before_changing_rows(query_client, legacy, operat
 
 
 @pytest.mark.parametrize('query_client', ['sync'], indirect=True)
+@pytest.mark.parametrize('select_all', [False, True])
+def test_legacy_join_preserves_the_root_model(query_client, select_all):
+    from matrixone.orm import Query
+
+    query = Query(Item, query_client)
+    if select_all:
+        query.select()
+    query.join('items AS peer', 'items.id=peer.value').filter('items.id=?', 1)
+    row = query.one()
+    assert (row.id, row.value, row.text) == (1, 2, 'red')
+    assert query.scalar() == 1
+    assert query.count() == 1
+    assert query.select('peer.id AS id', 'peer.text AS text').one().text == 'blue'
+
+
+@pytest.mark.parametrize('query_client', ['sync'], indirect=True)
+def test_legacy_join_uses_qualified_physical_columns(query_client):
+    from matrixone.orm import Query
+
+    class RemoteItem(declarative_base()):
+        __tablename__ = 'items'
+        __table_args__ = {'schema': 'alternate'}
+        key = sa.Column('id', sa.Integer, primary_key=True)
+        label = sa.Column('select', sa.String)
+
+    query_client.execute("ATTACH DATABASE ':memory:' AS alternate")
+    query_client.execute('CREATE TABLE alternate.items(id INT, `select` TEXT)')
+    query_client.execute("INSERT INTO alternate.items VALUES(1,'remote')")
+    row = Query(RemoteItem, query_client).join('other', 'alternate.items.id=other.ref').first()
+    assert (row.key, row.label) == (1, 'remote')
+
+
+@pytest.mark.parametrize('query_client', ['sync'], indirect=True)
+def test_legacy_join_keeps_existing_from_aliases(query_client):
+    from matrixone.orm import Query
+    from sqlalchemy.orm import aliased
+
+    class CustomItem(declarative_base()):
+        __tablename__ = 'items'
+        _table_name = 'items AS root'
+        id = sa.Column(sa.Integer, primary_key=True)
+
+    for model in (aliased(Item, name='root'), aliased(Item, sa.select(Item.id).subquery('root')), CustomItem):
+        assert Query(model, query_client).join('other', 'root.id=other.ref').count() == 1
+
+
+@pytest.mark.parametrize('query_client', ['sync'], indirect=True)
 def test_legacy_mapped_physical_names_and_projection_order(query_client):
     from matrixone.orm import Query
 
