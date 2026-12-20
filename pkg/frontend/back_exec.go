@@ -984,6 +984,10 @@ func executeStmtInSameSession(
 	proc := ses.GetProc()
 	defer proc.BorrowPrepareParams()()
 	defer proc.Free()
+	defer func(zone *time.Location, nativeMode bool) {
+		proc.Base.SessionInfo.TimeZone = zone
+		proc.Base.SessionInfo.MatrixOneNativeMode = nativeMode
+	}(proc.Base.SessionInfo.TimeZone, proc.Base.SessionInfo.MatrixOneNativeMode)
 
 	prevOutput := ses.outputCallback
 	ses.SetOutputCallback(output)

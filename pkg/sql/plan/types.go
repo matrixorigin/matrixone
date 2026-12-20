@@ -276,12 +276,19 @@ type ViewData struct {
 	SQLMode                 *string `json:"sql_mode,omitempty"`
 	SecurityType            string  `json:"security_type,omitempty"`
 	RightJoinUsingStarOrder bool    `json:"right_join_using_star_order,omitempty"`
+	FreshEpochSemantics     bool    `json:"fresh_epoch_semantics,omitempty"`
+}
+
+// These switches belong to a single view body. A nested view supplies its own.
+type viewBindingMode struct {
+	legacyRightJoinUsingStar bool
+	legacyEpoch              bool
 }
 
 type QueryBuilder struct {
-	viewDependencySnapshot           *Snapshot
-	resolveRestoreViewSubscription   func(string) (*SubscriptionMeta, error)
-	legacyRightJoinUsingStar         bool
+	viewDependencySnapshot         *Snapshot
+	resolveRestoreViewSubscription func(string) (*SubscriptionMeta, error)
+	viewBindingMode
 	queryPublication                 *queryPublicationBinding
 	queryPublicationOutputs          map[int32][]*plan.QueryPublicationResultColumn
 	queryPublicationEnumOrdinals     map[[2]int32]*plan.QueryPublicationResultColumn
@@ -851,7 +858,7 @@ type Binding struct {
 	// lower case
 	colIdByName    map[string]int32
 	isClusterTable bool
-	defaults       []string
+	defaults       []*plan.Default
 }
 
 const (

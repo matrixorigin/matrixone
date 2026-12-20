@@ -1281,6 +1281,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		pruneOutput := node.NodeType == plan.Node_UNION_ALL
 		var neededProj []int
 		if pruneOutput {
+			allowAutoIncrement := inInformationSchemaTables(leftOutput)
 			neededProj = make([]int, 0, len(node.ProjectList))
 			for i, expr := range node.ProjectList {
 				globalRef := [2]int32{thisTag, int32(i)}
@@ -1288,7 +1289,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 				// can be removed from both children unless evaluating that
 				// position has an observable side effect.
 				canPrune := colRefCnt[globalRef] == 0
-				if i < len(leftOutput.ProjectList) && !exprCanRemoveProject(leftOutput.ProjectList[i]) {
+				if i < len(leftOutput.ProjectList) && !canDiscardProjection(leftOutput.ProjectList[i], allowAutoIncrement) {
 					canPrune = false
 				}
 				if i < len(rightOutput.ProjectList) && !exprCanRemoveProject(rightOutput.ProjectList[i]) {
@@ -9547,13 +9548,16 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 	// rows that fall outside the final result set.
 	savedIsForUpdate := builder.isForUpdate
 	builder.isForUpdate = false
-	savedLegacyRightJoinUsingStar := builder.legacyRightJoinUsingStar
+	savedMode := builder.viewBindingMode
 	// Views persisted before MySQL 8.0 RIGHT JOIN USING star ordering omit this
 	// flag and expect the released left-then-right non-common expansion order.
 	builder.legacyRightJoinUsingStar = !viewData.RightJoinUsingStarOrder
+	// Missing on v4.2.9. Bind the entire SELECT in the saved mode, including
+	// filters and joins whose results cannot be recovered by a projection cast.
+	builder.legacyEpoch = !viewData.FreshEpochSemantics
 	defer func() {
 		builder.isForUpdate = savedIsForUpdate
-		builder.legacyRightJoinUsingStar = savedLegacyRightJoinUsingStar
+		builder.viewBindingMode = savedMode
 	}()
 
 	source, cleanup, err := builder.appendQueryPublicationMetadata(viewStmt.AsSource, tableDef, obj, snapshot)
@@ -10602,7 +10606,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 	var colIsHidden []bool
 	var types []*plan.Type
 	var mysqlSpecialOrderTypes []*plan.Type
-	var defaultVals []string
+	var defaultVals []*plan.Default
 	var binding *Binding
 	var bindingToReplace *Binding
 	var table string
@@ -10656,7 +10660,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		originCols := make([]string, colLength)
 		colIsHidden = make([]bool, colLength)
 		types = make([]*plan.Type, colLength)
-		defaultVals = make([]string, colLength)
+		defaultVals = make([]*plan.Default, colLength)
 
 		tag := node.BindingTags[0]
 
@@ -10675,9 +10679,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 				catalog.IsKafkaHiddenCol(col.Name, col.ColId) ||
 				catalog.IsExternalErrorCol(col.Name, col.ColId)
 			types[i] = &col.Typ
-			if col.Default != nil {
-				defaultVals[i] = col.Default.OriginString
-			}
+			defaultVals[i] = col.Default
 			name := table + "." + cols[i]
 			builder.nameByColRef[[2]int32{tag, int32(i)}] = name
 		}
@@ -10725,7 +10727,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		originCols := make([]string, colLength)
 		colIsHidden = make([]bool, colLength)
 		types = make([]*plan.Type, colLength)
-		defaultVals = make([]string, colLength)
+		defaultVals = make([]*plan.Default, colLength)
 		for i, col := range headings {
 			if i < len(alias.Cols) {
 				cols[i] = string(alias.Cols[i])
@@ -10736,7 +10738,6 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 			cols[i] = sqlcompat.ToLower(cols[i])
 			types[i] = &projects[i].Typ
 			colIsHidden[i] = false
-			defaultVals[i] = ""
 			if orderType := subCtx.mysqlSpecialOrderTypeForProject(int32(i)); orderType != nil {
 				if mysqlSpecialOrderTypes == nil {
 					mysqlSpecialOrderTypes = make([]*plan.Type, colLength)
@@ -11074,6 +11075,8 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 			nodeId, err = builder.buildMoTransactions(tbl, ctx, exprs, nil)
 		case "mo_cache":
 			nodeId, err = builder.buildMoCache(tbl, ctx, exprs, nil)
+		case "mo_check_constraints":
+			nodeId, err = builder.buildCheckConstraints(tbl, ctx, exprs, nil)
 		case "fulltext_index_scan":
 			nodeId, err = builder.buildFullTextIndexScan(tbl, ctx, exprs, nil)
 		case "fulltext_index_tokenize":

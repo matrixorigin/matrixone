@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -227,13 +228,17 @@ type visibilityReplayTxnExecutor struct {
 	tableID    uint64
 	invisible  []string
 	statements []string
+	onCreate   func(string, executor.StatementOption)
 }
 
 func (e *visibilityReplayTxnExecutor) Txn() client.TxnOperator { return e.txn }
 func (e *visibilityReplayTxnExecutor) Use(string)              {}
 
-func (e *visibilityReplayTxnExecutor) Exec(sql string, _ executor.StatementOption) (executor.Result, error) {
+func (e *visibilityReplayTxnExecutor) Exec(sql string, opts executor.StatementOption) (executor.Result, error) {
 	e.statements = append(e.statements, sql)
+	if e.onCreate != nil && strings.HasPrefix(strings.ToLower(sql), "create table") {
+		e.onCreate(sql, opts)
+	}
 	query := fmt.Sprintf("select distinct name from mo_catalog.mo_indexes where table_id = %d and is_visible = 0", e.tableID)
 	if sql != query {
 		return executor.Result{}, nil
@@ -347,5 +352,104 @@ func TestRepartitionReconcilesCatalogIndexes(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestRepartitionReleasedUnixTime(t *testing.T) {
+	for _, method := range []string{"hash", "key"} {
+		for _, input := range []string{"double", "decimal(20,6)"} {
+			t.Run(method+"_"+input, func(t *testing.T) {
+				ctx := defines.AttachAccountId(t.Context(), 7)
+				compiler := sqlplan.NewMockOptimizer(false).CurrentContext()
+				parse := func(sql string) *tree.CreateTable {
+					t.Helper()
+					stmt, err := mysql.ParseOne(ctx, sql, 1)
+					require.NoError(t, err)
+					t.Cleanup(stmt.Free)
+					return stmt.(*tree.CreateTable)
+				}
+				build := func(stmt *tree.CreateTable, opts executor.StatementOption) *plan.TableDef {
+					t.Helper()
+					stmt.InheritedGenerated = opts.InheritedGenerated()
+					stmt.InheritedTableDefault = opts.InheritedTableDefault()
+					built, err := sqlplan.BuildPlan(compiler, stmt, false)
+					require.NoError(t, err)
+					return built.GetDdl().GetCreateTable().TableDef
+				}
+				sql := "create table src (id int primary key, `raw value` " + input +
+					", g datetime(6) as (from_unixtime(`raw value`)) stored) partition by " + method + "(id) partitions "
+				source := build(parse(sql+"2"), executor.StatementOption{})
+				source.Createsql, source.DbName, source.TblId = sql+"2", "tpch", 41
+				col := source.Cols[2]
+				fresh := sqlplan.DeepCopyExpr(col.GeneratedCol.Expr)
+				// Reconstruct the release independently of the replay binder. Both
+				// sources used slot 2, with an implicit cast for DECIMAL and an
+				// outer DATETIME(0) -> DATETIME(6) assignment.
+				call := col.GeneratedCol.Expr
+				call.Typ.Width, call.Typ.Scale = 0, 0
+				call.GetF().Func.Obj = function.EncodeOverloadID(function.FROM_UNIXTIME, 2)
+				if input != "double" {
+					cast := call.GetF().Args[0]
+					require.Equal(t, "cast", cast.GetF().Func.ObjName)
+					cast.Typ = plan.Type{Id: int32(types.T_float64), Scale: 6}
+					cast.GetF().Args[1].Typ = cast.Typ
+				}
+				saved, err := sqlplan.MakePlan2AssignmentCastExpr(ctx, call, col.Typ)
+				require.NoError(t, err)
+				col.GeneratedCol.Expr = saved
+				col.GeneratedCol.OriginString = "from_unixtime(raw value)"
+
+				proc := testutil.NewProcess(t)
+				defer proc.Free()
+				proc.GetSessionInfo().TimeZone = time.UTC
+				row := batch.NewWithSize(2)
+				defer row.Clean(proc.Mp())
+				row.SetRowCount(1)
+				if input == "double" {
+					row.Vecs[1], err = vector.NewConstFixed(types.T_float64.ToType(), 32536771199.5, 1, proc.Mp())
+				} else {
+					val, parseErr := types.ParseDecimal128("32536771199.500000", 20, 6)
+					require.NoError(t, parseErr)
+					row.Vecs[1], err = vector.NewConstFixed(types.New(types.T_decimal128, 20, 6), val, 1, proc.Mp())
+				}
+				require.NoError(t, err)
+				write := func(expr *plan.Expr, wantNull bool) {
+					t.Helper()
+					out, free, err := colexec.GetReadonlyResultFromExpression(proc, expr, []*batch.Batch{row})
+					require.NoError(t, err)
+					defer free()
+					require.Equal(t, wantNull, out.IsNull(0))
+					if !wantNull {
+						require.Equal(t, "3001-01-18 23:59:59.500000", vector.GetFixedAtWithTypeCheck[types.Datetime](out, 0).String2(6))
+					}
+				}
+				write(fresh, false)
+				txn := &visibilityReplayTxn{}
+				tx := &visibilityReplayTxnExecutor{t: t, txn: txn, tableID: source.TblId}
+				var created int
+				tx.onCreate = func(text string, opts executor.StatementOption) {
+					require.Contains(t, opts.InheritedGenerated()["g"].SQL, "`raw value`")
+					target := build(parse(text), opts)
+					inherited := target.Cols[2].GeneratedCol.Expr
+					require.True(t, proto.Equal(saved, inherited))
+					write(inherited, true)
+					created++
+				}
+				store := partitionservice.NewStorage("test", visibilityReplayExecutor{t: t, txn: tx},
+					visibilityReplayEngine{t: t, txn: txn, def: source}, sqlplan.ValidatePartitionGeneratedDeclarations)
+				require.NoError(t, store.Redefine(ctx, source.TblId, parse(sql+"4").PartitionOption, txn))
+				require.Equal(t, 1, created)
+				require.Contains(t, tx.statements[1], "select `id`, `raw value`, `g` from `src`")
+				meta := partition.PartitionMetadata{TableID: source.TblId}
+				added := []partition.Partition{{PartitionTableName: "child", Expr: &plan.Expr{}}}
+				require.NoError(t, store.AddPartitions(ctx, source, meta, added, txn))
+				require.Equal(t, 2, created)
+				source.Createsql = strings.Replace(source.Createsql, "(`raw value`)", "(id)", 1)
+				col.GeneratedCol.OriginString = "from_unixtime(id)"
+				tx.statements = nil
+				require.ErrorContains(t, store.AddPartitions(ctx, source, meta, added, txn), "cannot prove the saved declaration")
+				require.Empty(t, tx.statements)
+			})
+		}
 	}
 }

@@ -7215,14 +7215,46 @@ func sleepSeconds(proc *process.Process, sec float64) (uint8, error) {
 	if sec < 0 {
 		return 0, moerr.NewInvalidArg(proc.Ctx, "sleep", "input contains negative")
 	}
-
-	sleepNano := time.Nanosecond * time.Duration(sec*1e9)
-	select {
-	case <-time.After(sleepNano):
-		return 0, nil
-	case <-proc.Ctx.Done(): //query aborted
-		return 1, nil
+	if math.IsNaN(sec) {
+		return 0, moerr.NewInvalidArg(proc.Ctx, "sleep", "input is NaN")
 	}
+	const maxSleepChunk = time.Hour
+	chunkSeconds := maxSleepChunk.Seconds()
+	timer := time.NewTimer(time.Duration(min(sec, chunkSeconds) * float64(time.Second)))
+	defer timer.Stop()
+	var wake <-chan struct{}
+	var end func()
+	if begin := proc.GetSessionInfo().BeginSleep; begin != nil {
+		wake, end = begin()
+	}
+	// Let integration tests synchronize with the point at which KILL QUERY
+	// can wake SLEEP. Cancellation also releases the fault point.
+	_, _, _ = fault.TriggerFaultWithContext(proc.Ctx, "sleepSeconds_wait")
+	var interrupted uint8
+wait:
+	for {
+		select {
+		case <-timer.C:
+			if sec <= chunkSeconds {
+				break wait
+			}
+			sec -= chunkSeconds
+			timer.Reset(time.Duration(min(sec, chunkSeconds) * float64(time.Second)))
+		case <-wake:
+			interrupted = 1
+			break wait
+		case <-proc.Ctx.Done():
+			break wait
+		}
+	}
+	if end != nil {
+		end()
+		// A kill serialized just before unregistering wins a timer tie.
+		if len(wake) != 0 {
+			interrupted = 1
+		}
+	}
+	return interrupted, proc.Ctx.Err()
 }
 
 func Sleep[T uint64 | float64](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
