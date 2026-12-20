@@ -24,7 +24,7 @@ from ._sql_literals import sql_string_token, sql_identifier, substitute_paramete
 
 from collections.abc import Mapping, Set
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 
 class SQLClause(Enum):
@@ -265,19 +265,23 @@ class MatrixOneSQLBuilder:
         """Add WHERE column <= value"""
         return self.where(f"{column} <= ?", value)
 
-    def where_in(self, column: str, values: List[Any]) -> "MatrixOneSQLBuilder":
-        """Add WHERE column IN (values)"""
-        if not values:
-            return self.where("1=0")  # Always false for empty IN
-        placeholders = ",".join(["?" for _ in values])
-        return self.where(f"{column} IN ({placeholders})", *values)
+    def where_in(self, column: str, values: Iterable[Any]) -> "MatrixOneSQLBuilder":
+        """Add an IN predicate. An empty collection matches no rows."""
+        return self._where_membership(column, values, negate=False)
 
-    def where_nin(self, column: str, values: List[Any]) -> "MatrixOneSQLBuilder":
-        """Add WHERE column NOT IN (values)"""
-        if not values:
-            return self.where("1=1")  # Always true for empty NOT IN
-        placeholders = ",".join(["?" for _ in values])
-        return self.where(f"{column} NOT IN ({placeholders})", *values)
+    def where_nin(self, column: str, values: Iterable[Any]) -> "MatrixOneSQLBuilder":
+        """Add a NOT IN predicate. An empty collection matches every row."""
+        return self._where_membership(column, values, negate=True)
+
+    def _where_membership(self, column: str, values: Iterable[Any], *, negate: bool) -> "MatrixOneSQLBuilder":
+        if isinstance(values, (str, bytes, bytearray, memoryview, Mapping)):
+            raise TypeError("IN and NOT IN require a collection of values")
+        items = tuple(values)
+        if not items:
+            return self.where("1=1" if negate else "1=0")
+        operator = "NOT IN" if negate else "IN"
+        placeholders = ",".join("?" for _ in items)
+        return self.where(f"{column} {operator} ({placeholders})", *items)
 
     def where_like(self, column: str, pattern: str) -> "MatrixOneSQLBuilder":
         """Add WHERE column LIKE pattern"""
