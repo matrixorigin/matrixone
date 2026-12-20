@@ -50,10 +50,8 @@ def expand_env(value, context):
 
     def repl(match):
         key = match.group(1)
-        if key in context:
-            return str(context[key])
-        env_value = os.environ.get(key, "").strip()
-        if env_value == "":
+        env_value = str(context.get(key, os.environ.get(key, "")))
+        if not env_value.strip():
             missing.append(key)
         return env_value
 
@@ -186,6 +184,8 @@ def validate_scenarios(scenarios):
                 die(f"{case_id} engine {name} requires sql or actions")
             if engine.get("expect_error_contains") and not engine.get("sql"):
                 die(f"{case_id} engine {name} expect_error_contains requires sql")
+            if str(engine.get("sql", "")).isspace():
+                die(f"{case_id} engine {name} sql must not be whitespace-only")
 
 
 def write_json(path, value):
@@ -196,13 +196,19 @@ def write_text(path, value):
     path.write_text(redact(value), encoding="utf-8")
 
 
+def resolve_scenario_inputs(scenario):
+    context = {k: v for k, v in scenario.items() if isinstance(v, (str, int, float))}
+    context["case_id"] = str(scenario.get("case_id") or scenario.get("id")).strip()
+    for engine in scenario["engines"]:
+        engine["actions"] = [expand_env(action, context) for action in engine.get("actions") or []]
+        engine["sql"] = expand_env(engine.get("sql"), context)
+        engine["expect_error_contains"] = expand_env(engine.get("expect_error_contains") or "", context)
+
+
 def run_scenario(scenario, report_dir, profile, timeout):
     case_id = str(scenario.get("case_id") or scenario.get("id")).strip()
     name = str(scenario.get("name") or case_id).strip()
     mode = scenario.get("comparison_mode", "ordered")
-    context = dict(os.environ)
-    context.update({k: v for k, v in scenario.items() if isinstance(v, (str, int, float))})
-    context["case_id"] = case_id
 
     case_dir = report_dir / case_dir_name(case_id, name)
     case_dir.mkdir(parents=True, exist_ok=True)
@@ -216,8 +222,7 @@ def run_scenario(scenario, report_dir, profile, timeout):
         engine_name = str(engine["name"]).strip()
         template = command_template(engine)
         raw_sections = []
-        for idx, action in enumerate(engine.get("actions", []) or []):
-            sql = expand_env(action, context)
+        for idx, sql in enumerate(engine["actions"]):
             result = run_sql(engine_name, template, sql, timeout)
             raw_sections.append(f"-- action {idx}\n-- sql: {redact(sql)}\n{result['raw']}")
             if result["returncode"] != 0:
@@ -225,8 +230,8 @@ def run_scenario(scenario, report_dir, profile, timeout):
                 failure_category = "action_failed"
                 sample_mismatch.append(f"{engine_name} action {idx} failed rc={result['returncode']}")
         rows = []
-        expected_error = expand_env(engine.get("expect_error_contains", ""), context) if engine.get("expect_error_contains") else ""
-        sql = expand_env(engine.get("sql", ""), context)
+        expected_error = engine["expect_error_contains"]
+        sql = engine["sql"]
         if sql:
             result = run_sql(engine_name, template, sql, timeout)
             raw_sections.append(f"-- query\n-- sql: {redact(sql)}\n{result['raw']}")
@@ -327,6 +332,10 @@ def main():
     if args.validate_only:
         print(f"[iceberg-external] validated {len(scenarios)} scenarios from {scenario_path}")
         return
+
+    # Resolve every placeholder before a setup action can change an external table.
+    for scenario in scenarios:
+        resolve_scenario_inputs(scenario)
 
     report_dir = pathlib.Path(args.report_dir)
     report_dir.mkdir(parents=True, exist_ok=True)

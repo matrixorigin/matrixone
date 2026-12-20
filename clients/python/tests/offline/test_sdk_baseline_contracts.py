@@ -8,7 +8,47 @@ from sqlalchemy.orm import declarative_base
 
 from matrixone import AsyncClient, Client
 from matrixone.load_data import AsyncLoadDataManager, LoadDataManager
-from matrixone.stage import AsyncStageManager, StageManager
+from matrixone.stage import AsyncStageManager, Stage, StageManager
+
+
+@pytest.mark.parametrize('asynchronous', [False, True])
+@pytest.mark.parametrize('method', ['read_csv_stage', 'read_json_stage', 'load_csv', 'load_tsv', 'load_json'])
+@pytest.mark.asyncio
+async def test_stage_load_rejects_inline_before_executing(asynchronous, method):
+    client = AsyncClient() if asynchronous else Client()
+    client.execute = AsyncMock() if asynchronous else Mock()
+    stage = Stage('warehouse', 'file:///unused', _client=client)
+
+    with pytest.raises(ValueError, match='inline'):
+        if method.startswith('read_'):
+            result = getattr(client.load_data, method)('warehouse', 'input', 'sales', inline=True)
+        else:
+            result = getattr(stage, method)('input', 'sales', inline=True)
+        if asynchronous:
+            await result
+    client.execute.assert_not_called()
+
+
+@pytest.mark.parametrize('asynchronous', [False, True])
+@pytest.mark.parametrize('format_name, data', [('csv', 'stage://warehouse/input'), ('json', '{"id":1}')])
+@pytest.mark.asyncio
+async def test_stage_file_and_direct_inline_loads_keep_their_sources(asynchronous, format_name, data):
+    client = AsyncClient() if asynchronous else Client()
+    client.execute = AsyncMock() if asynchronous else Mock()
+    read_stage = getattr(client.load_data, f'read_{format_name}_stage')
+    for options in ({}, {'inline': False}):
+        result = read_stage('warehouse', 'input', 'sales', **options)
+        if asynchronous:
+            await result
+        sql = client.execute.call_args.args[0]
+        assert sql.startswith('LOAD DATA INFILE ') and "'stage://warehouse/input'" in sql
+
+    result = getattr(client.load_data, f'read_{format_name}')(data, 'sales', inline=True)
+    if asynchronous:
+        await result
+    sql = client.execute.call_args.args[0]
+    assert sql.startswith('LOAD DATA INLINE ') and f"DATA='{data}'" in sql
+    assert client.execute.call_count == 3
 
 
 @pytest.mark.parametrize('asynchronous', [False, True])

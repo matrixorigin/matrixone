@@ -66,6 +66,11 @@ func TestReadDirHiddenPaths(t *testing.T) {
 		require.NoError(t, os.WriteFile(file, []byte(data), 0600))
 	}
 	require.NoError(t, os.Symlink(filepath.Join(root, ".data"), filepath.Join(root, ".link")))
+	require.NoError(t, os.Symlink(".top.csv", filepath.Join(root, ".alias.csv")))
+	require.NoError(t, os.Symlink(".top.csv", filepath.Join(root, "alias.csv")))
+	contents[".link/part-1.csv"] = contents[".data/part-1.csv"]
+	contents[".alias.csv"] = contents[".top.csv"]
+	contents["alias.csv"] = contents[".top.csv"]
 	fs, err := fileservice.NewLocalETLFS("etl", root)
 	require.NoError(t, err)
 	t.Cleanup(func() { fs.Close(ctx) })
@@ -80,6 +85,9 @@ func TestReadDirHiddenPaths(t *testing.T) {
 				{"glob below hidden directory", ".data/part-*.csv", []string{".data/part-1.csv", ".data/part-2.csv"}},
 				{"explicit hidden glob", ".data/.part-*.csv", []string{".data/.part-3.csv"}},
 				{"literal hidden file", ".top.csv", []string{".top.csv"}},
+				{"directory symlink", ".link/part-1.csv", []string{".link/part-1.csv"}},
+				{"hidden file symlink", ".alias.csv", []string{".alias.csv"}},
+				{"visible file symlink", "alias*.csv", []string{"alias.csv"}},
 				{"ordinary glob omits hidden directories", "*/part-*.csv", []string{"visible/part-1.csv"}},
 				{"ordinary glob omits hidden files", ".data/*.csv", []string{".data/part-1.csv", ".data/part-2.csv"}},
 				{"hidden directory after glob", "*/.inner/*.csv", []string{"visible/.inner/a.csv"}},
@@ -109,14 +117,9 @@ func TestReadDirHiddenPaths(t *testing.T) {
 				})
 			}
 			param := &tree.ExternParam{ExParamConst: tree.ExParamConst{
-				Filepath: filepath.Join(prefix, ".link", "part-1.csv"),
+				Filepath: filepath.Join(prefix, ".data", "["),
 			}, ExParam: tree.ExParam{Ctx: ctx, FileService: fs}}
-			files, sizes, err := ReadDir(param)
-			require.NoError(t, err)
-			require.Equal(t, []string{param.Filepath}, files)
-			require.Equal(t, []int64{2}, sizes)
-			param.Filepath = filepath.Join(prefix, ".data", "[")
-			_, _, err = ReadDir(param)
+			_, _, err := ReadDir(param)
 			require.ErrorIs(t, err, path.ErrBadPattern)
 			cancelled, cancel := context.WithCancel(ctx)
 			cancel()
