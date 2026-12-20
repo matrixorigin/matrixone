@@ -156,7 +156,7 @@ func TestMergeCTEDedupKeysRejectPositionOutsideRow(t *testing.T) {
 		arg := NewArgument().WithNodeCnt(1).WithDistinct(true).WithDedupKeys(keys)
 		require.NoError(t, arg.Prepare(proc))
 		src := makePathBatch(t, proc, pathRow{0, 1, 1})
-		_, err := arg.ctr.cacheBatch(proc, arg.OpAnalyzer, src)
+		_, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, src)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal))
 		src.Clean(proc.Mp())
 		arg.Free(proc, true, err)
@@ -192,11 +192,13 @@ func TestMergeCTEDedupKeysAllocationFailureAndReuse(t *testing.T) {
 			return 0, 0, err
 		}
 		prepared = account.Snapshot().Used
-		out, err := op.ctr.cacheBatch(proc, op.OpAnalyzer, src)
+		added, err := op.ctr.addBatch(proc, op.OpAnalyzer, src)
 		if err != nil {
 			return prepared, 0, err
 		}
-		require.Equal(t, []pathRow{{0, 1, 1}, {2, 2, 1}}, readPathRows(out))
+		require.True(t, added)
+		require.Len(t, op.ctr.bats, 1)
+		require.Equal(t, []pathRow{{0, 1, 1}, {2, 2, 1}}, readPathRows(op.ctr.bats[0]))
 		return prepared, account.Snapshot().Used, nil
 	}
 	prepared, peak, err := measure(1 << 24)

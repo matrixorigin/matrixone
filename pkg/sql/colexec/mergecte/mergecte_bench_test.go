@@ -65,7 +65,7 @@ func benchmarkMergeCTEDistinct(b *testing.B, arg *MergeCTE) {
 			b.Fatal(err)
 		}
 		for _, bat := range batches {
-			if _, err := arg.ctr.cacheBatch(proc, arg.OpAnalyzer, bat); err != nil {
+			if _, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat); err != nil {
 				b.Fatal(err)
 			}
 		}
