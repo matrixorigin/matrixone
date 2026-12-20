@@ -297,6 +297,32 @@ class TestSyncVsAsyncPubSubSQLConsistency(unittest.IsolatedAsyncioTestCase):
         self.async_client._escape_string = lambda x: f"'{x}'"
         self.async_manager = AsyncPubSubManager(self.async_client)
 
+    async def test_list_publications_matches_complete_target_accounts(self):
+        # SHOW PUBLICATIONS reports eligible accounts before actual subscribers.
+        rows = [
+            ('prefix', 'db', '*', 'team2', ''),
+            ('suffix', 'db', '*', 'other,xteam', ''),
+            ('one', 'db', '*', 'team', ''),
+            ('many', 'db', '*', 'a,team,z', ''),
+            ('everyone', 'db', '*', '*', ''),
+            ('empty', 'db', '*', '', 'team'),
+            ('elsewhere', 'other_db', '*', '*', ''),
+        ]
+        self.sync_client.execute = Mock(return_value=Mock(rows=rows))
+        self.async_client.execute = AsyncMock(return_value=Mock(rows=rows))
+
+        for account, expected in (
+            ('team', ['one', 'many', 'everyone']),
+            ('absent', ['everyone']),
+            (None, ['prefix', 'suffix', 'one', 'many', 'everyone', 'empty']),
+        ):
+            for mode, results in (
+                ('sync', self.sync_manager.list_publications(account=account, database='db')),
+                ('async', await self.async_manager.list_publications(account=account, database='db')),
+            ):
+                with self.subTest(mode=mode, account=account):
+                    self.assertEqual([pub.name for pub in results], expected)
+
     async def test_create_operations_sql_consistency(self):
         """Test that all create operations generate identical SQL in sync/async"""
         test_cases = [
