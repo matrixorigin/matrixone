@@ -12005,7 +12005,7 @@ func doInterpretCall(
 	bg bool,
 	callerAffectedRows int64,
 	affectedRows *int64,
-	diagnostics *Session,
+	scope *procedureExecutionScope,
 ) ([]ExecResult, error) {
 	if parsed, ok, err := parseIcebergBuiltinCall(ctx, call); ok || err != nil {
 		if err != nil {
@@ -12099,7 +12099,7 @@ func doInterpretCall(
 	}
 
 	formatOptions := []tree.FmtCtxOption{tree.WithQuoteString(true)}
-	if diagnostics != nil {
+	if scope != nil {
 		formatOptions = append(formatOptions, tree.WithQuoteIdentifier())
 	}
 	fmtctx := tree.NewFmtCtx(dialect.MYSQL, formatOptions...)
@@ -12147,9 +12147,10 @@ func doInterpretCall(
 	interpreter.argsType = argsType
 	interpreter.outParamMap = make(map[string]interface{})
 	interpreter.initialAffectedRows = callerAffectedRows
-	if diagnostics != nil {
-		interpreter.procedure = &procedureExecutionScope{sqlMode: spSQLMode, diagnostics: diagnostics}
-		defer diagnostics.capProcedureWarningCount()
+	if scope != nil {
+		scope.sqlMode = spSQLMode
+		interpreter.procedure = scope
+		defer scope.diagnostics.capProcedureWarningCount()
 	}
 
 	switch spLang {
