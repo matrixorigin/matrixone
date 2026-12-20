@@ -86,6 +86,12 @@ func (a *SetOperationAllocation) NewHashMap(proc *process.Process) (*hashmap.Str
 	return hashmap.NewStrHashMapWithAllocations(true, proc.Mp(), a.hash, a.iterator)
 }
 
+// NewIntHashMap returns a map for keys of up to 8 bytes that does not insert
+// NULL keys, but reports them with a zero in the iterator's second result.
+func (a *SetOperationAllocation) NewIntHashMap(proc *process.Process) (*hashmap.IntHashMap, error) {
+	return hashmap.NewIntHashMapWithAllocation(false, proc.Mp(), a.hash)
+}
+
 func (a *SetOperationAllocation) Scratch() ([]uint8, []uint8) { return a.selected[:], a.zeroes[:] }
 
 // HasAllocationAccount reports whether an account is bound.
