@@ -17,6 +17,7 @@ package hashtable
 import (
 	"bytes"
 	"io"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -48,6 +49,10 @@ type StringHashMap struct {
 	// hugePages maps cell blocks that fill whole huge pages on them; see
 	// UseHugePages.
 	hugePages bool
+
+	// filter is built by a reader, see FilteredLookups.
+	filter      atomic.Pointer[missFilter]
+	filterTried atomic.Bool
 }
 
 var (
@@ -73,6 +78,7 @@ func (ht *StringHashMap) cellAt(index uint64) *StringHashMapCell {
 }
 
 func (ht *StringHashMap) Free() {
+	ht.freeMissFilter()
 	ht.freeCells(ht.cells)
 	ht.cells = nil
 	ht.account = nil
@@ -454,6 +460,17 @@ func (ht *StringHashMap) prefetchProbeGroup(states [][3]uint64) {
 		addrs[i] = uintptr(unsafe.Pointer(ht.cellAt(states[i][0] & ht.cellCntMask)))
 	}
 	ht.mp.Prefetch(addrs[:len(states)])
+}
+
+// prefetchProbeRows is prefetchProbeGroup for the given rows of states.
+//
+//go:noinline
+func (ht *StringHashMap) prefetchProbeRows(states [][3]uint64, rows []uint16) {
+	var addrs [probeGroup]uintptr
+	for i, row := range rows {
+		addrs[i] = uintptr(unsafe.Pointer(ht.cellAt(states[row][0] & ht.cellCntMask)))
+	}
+	ht.mp.Prefetch(addrs[:len(rows)])
 }
 
 func (ht *StringHashMap) findCell(state *[3]uint64) *StringHashMapCell {
