@@ -187,6 +187,53 @@ func TestWindowScalarTotalRollup(t *testing.T) {
 	require.False(t, hasInactiveGroupingColumn(groups.GroupingFlag))
 }
 
+// A row that an outer join does not match has NULL for every output of the total.
+// An expression over the total is NULL there by itself, so it may move above the
+// join. A constant is not, so it has to stay below.
+func TestWindowScalarTotalBelowOuterJoin(t *testing.T) {
+	setPlanTestCNs(t, 1)
+	const from = `from partsupp, supplier where ps_suppkey = s_suppkey`
+	const groups = `(select s_nationkey as k, sum(ps_availqty) as v ` + from + ` group by s_nationkey) g`
+	total := func(outputs string) string { return fmt.Sprintf("(select %s %s) s", outputs, from) }
+	const sum = "sum(ps_availqty)"
+	left := func(outputs string) string {
+		return "from region left join (" + groups + " cross join " + total(outputs) + ") on r_regionkey = g.k"
+	}
+	for _, tc := range []struct {
+		name, sql string
+		windows   int
+	}{
+		{"total", "select r_regionkey, g.v, s.total " + left(sum+" as total"), 1},
+		{"expression over the total", "select r_regionkey, g.v, s.total " + left(sum+" / 7 + 1 as total"), 1},
+		{"unmatched rows", "select r_regionkey " + left(sum+" + 1 as total") + " where s.total is null", 1},
+		{"constant", "select r_regionkey, s.total, s.flag " + left(sum+" as total, 1 as flag"), 0},
+		{"constant expression", "select r_regionkey, s.total, s.flag " + left(sum+" as total, 1 + 1 as flag"), 0},
+		{"unmatched rows by the constant", "select r_regionkey, s.total " + left(sum+" as total, 1 as flag") + " where s.flag is null", 0},
+		{"right join", "select r_regionkey, s.total, s.flag from (" + groups + " cross join " + total(sum+" as total, 1 as flag") +
+			") right join region on r_regionkey = g.k", 0},
+		{"derived table", "select r_regionkey, t.total, t.b, t.flag from region left join (select g.k, s.total, s.total as b, s.flag from " +
+			groups + ", " + total(sum+" + 1 as total, 1 as flag") + ") t on r_regionkey = t.k", 0},
+		{"constant without an outer join", "select g.k, s.total, s.flag from " + groups + ", " + total(sum+" as total, 1 as flag"), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := optimizeTPCHWithStats(t, tc.sql, nil)
+			windows, scans := scalarTotalShape(query)
+			require.Len(t, windows, tc.windows)
+			require.Equal(t, 2-tc.windows, scans)
+			if strings.Contains(tc.sql, "from region left join") || tc.name == "right join" {
+				for _, expr := range query.Nodes[query.Steps[0]].ProjectList {
+					require.Nil(t, expr.GetLit(), "a constant above the outer join")
+				}
+			}
+			for _, n := range query.Nodes {
+				for _, filter := range n.FilterList {
+					require.Nil(t, filter.GetLit(), "IS NULL folded")
+				}
+			}
+		})
+	}
+}
+
 // A window that cannot run in parallel, or that has to hold many groups, costs
 // more than reading the input again.
 func TestWindowScalarTotalCost(t *testing.T) {
@@ -349,6 +396,9 @@ func TestScalarTotalQuietExprsNeverWarn(t *testing.T) {
 					require.Zero(t, warnings, "%s for a=%d", name, v)
 					again, _ := evaluate(expr, v, dv, null)
 					require.Equal(t, first, again, name)
+					if null {
+						require.Equal(t, "null", first, "%s over NULL", name)
+					}
 				}
 			}
 		}

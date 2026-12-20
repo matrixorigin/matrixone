@@ -84,15 +84,21 @@ func (builder *QueryBuilder) windowScalarTotal(join *planpb.Node, remap map[[2]i
 	if total.NodeType == planpb.Node_PROJECT && len(total.Children) == 1 && len(total.BindingTags) == 1 &&
 		len(total.FilterList) == 0 && total.Limit == nil && total.Offset == nil {
 		project, total = total, builder.qry.Nodes[total.Children[0]]
-		for _, expr := range project.ProjectList {
-			if !builder.scalarTotalQuietExpr(expr) {
-				return 0, false
-			}
-		}
 	}
 	if !scalarTotalAggregate(groups) || len(groups.GroupBy) == 0 || hasInactiveGroupingColumn(groups.GroupingFlag) ||
 		!scalarTotalAggregate(total) || len(total.GroupBy) != 0 || len(total.AggList) != 1 {
 		return 0, false
+	}
+	if project != nil {
+		// The consumers get these expressions in place of the projection's columns,
+		// also above an outer join that has no match for this row. There a quiet
+		// expression over the total is NULL, as the column was. One that does not
+		// read the total, such as a constant marker, would keep its value.
+		for _, expr := range project.ProjectList {
+			if !builder.scalarTotalQuietExpr(expr) || !exprUsesCol(expr, total.BindingTags[1], 0) {
+				return 0, false
+			}
+		}
 	}
 	tags := make(map[int32]int32)
 	if !builder.sameScalarTotalInput(groups.Children[0], total.Children[0], tags) {
@@ -202,6 +208,8 @@ func (builder *QueryBuilder) scalarTotalFunction(agg *planpb.Expr) bool {
 // only be an error, which every evaluation returns. The rewrite leaves out one of
 // two evaluations of the input, and evaluates what is computed from the total for
 // every group instead of once.
+//
+// Over a NULL the result is NULL too: every function here is strict.
 //
 // It lists what was checked. Many other functions warn about some values, for
 // example SEC_TO_TIME when it clips one, and no metadata tells which.
