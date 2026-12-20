@@ -1179,7 +1179,8 @@ class MatrixOneCLI(cmd.Cmd):
 
         problematic = {task.task_name for task in failing_tasks}
         problematic.update(task.task_name for task in stuck_tasks)
-        healthy_count = max(0, total_tasks - len(problematic))
+        problematic.update(watermark.task_name for watermark in late_watermarks)
+        healthy_count = sum(task.task_name not in problematic for task in all_tasks)
         print()
         print(info(f"Healthy tasks (no reported issues): {healthy_count}"))
 
