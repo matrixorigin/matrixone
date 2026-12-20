@@ -20,10 +20,13 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
@@ -281,4 +284,96 @@ func TestBuildTableExistenceMapConcurrentCatalogDrop(t *testing.T) {
 	for _, id := range victims {
 		require.False(t, final[id], "dropped table %d still published to GC", id)
 	}
+}
+
+type gcObjectReader struct {
+	t       *testing.T
+	objects []objectio.ObjectStats
+}
+
+func (r *gcObjectReader) Close() error { return nil }
+
+func (r *gcObjectReader) Read(_ context.Context, _ []string, _ *plan.Expr, mp *mpool.MPool, bat *batch.Batch) (bool, error) {
+	if len(r.objects) == 0 {
+		return true, nil
+	}
+	for _, stats := range r.objects {
+		require.NoError(r.t, vector.AppendBytes(bat.Vecs[0], stats[:], false, mp))
+		require.NoError(r.t, vector.AppendFixed(bat.Vecs[1], types.BuildTS(1, 0), false, mp))
+		require.NoError(r.t, vector.AppendFixed(bat.Vecs[2], types.BuildTS(2, 0), false, mp))
+		require.NoError(r.t, vector.AppendFixed(bat.Vecs[3], uint64(1), false, mp))
+		require.NoError(r.t, vector.AppendFixed(bat.Vecs[4], uint64(1), false, mp))
+	}
+	bat.SetRowCount(len(r.objects))
+	r.objects = nil
+	return false, nil
+}
+
+func TestGCSpillCleanupPreservesFilterError(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS("gc-spill", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	// A zero tail cap forces the coarse candidate into a temporary object.
+	exec := NewGCExecutor(MakeGCWindowBuffer(mpool.MB), true, 0, mp, fs)
+	defer exec.Close()
+	id := types.NewObjectid()
+	stats := objectio.NewObjectStatsWithObjectID(&id, false, true, true)
+	source := &gcObjectReader{t: t, objects: []objectio.ObjectStats{*stats}}
+	coarse := func(_ context.Context, bm *bitmap.Bitmap, _ *batch.Batch, _ *mpool.MPool) error {
+		bm.Add(0)
+		return nil
+	}
+	failure := errors.New("fine filter failed")
+	fine := func(_ context.Context, _ *bitmap.Bitmap, bat *batch.Batch, _ *mpool.MPool) error {
+		require.Equal(t, 1, bat.RowCount())
+		return failure
+	}
+	files, err := exec.Run(ctx, source.Read, coarse, fine, func(context.Context, *batch.Batch) error {
+		t.Fatal("unexpected publication after failed filter")
+		return nil
+	})
+	require.ErrorIs(t, err, failure)
+	require.Empty(t, files)
+}
+
+func TestCheckpointGCDiscardsCandidatesOnFinalSyncError(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS("gc-sync", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	mp := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(mp)
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+
+	// Keep one object in the checkpoint and stage the other for deletion.
+	// The retained object forces a final write after the fine scan.
+	liveID, deadID := types.Objectid{1}, types.Objectid{2}
+	live := objectio.NewObjectStatsWithObjectID(&liveID, false, true, true)
+	dead := objectio.NewObjectStatsWithObjectID(&deadID, false, true, true)
+	ckp := writeScanCheckpoint(t, fs, mp, 0, 10, *live)
+	ts := ckp.GetEnd()
+	source := &gcObjectReader{t: t, objects: []objectio.ObjectStats{*live, *dead}}
+	failure := errors.New("final GC sync failed")
+	faultFS := &scanFaultFS{FileService: fs}
+	job := NewCheckpointBasedGCJob(
+		&ts, ckp.GetLocation(), ckp.GetVersion(), source,
+		logtail.NewPitrInfo(), logtail.NewSnapshotInfo(), nil, logtail.NewSnapshotMeta(),
+		&gcTableExistenceRunner{}, nil, MakeGCWindowBuffer(mpool.MB), true, mp, faultFS,
+		WithGCJobCoarseConfig(64, 0.000001, mpool.MB),
+	)
+	defer job.Close()
+	var staged int
+	faultFS.writeFault = func(string) error {
+		staged = job.result.vecToGC.Length()
+		return failure
+	}
+
+	require.ErrorIs(t, job.Execute(ctx), failure)
+	require.Equal(t, 1, staged)
+	candidates, retained := job.Result()
+	require.Nil(t, candidates)
+	require.Empty(t, retained)
 }

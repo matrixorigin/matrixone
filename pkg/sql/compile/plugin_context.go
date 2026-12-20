@@ -15,6 +15,7 @@
 package compile
 
 import (
+	"context"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -24,6 +25,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/indexplugin/maintenance"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/idxcron"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -82,6 +85,28 @@ func newPluginCompileCtxForSync(c *Compile) *pluginCompileCtx {
 }
 
 func (p *pluginCompileCtx) Ctx() compileplugin.Context { return p.c.proc.Ctx }
+
+// OnStatementCommit runs a plugin's metadata cleanup only if the DDL
+// survives statement rollback and the transaction commits. ClosedEvent
+// holds the operator lock, so callbacks must not re-enter the transaction.
+func (p *pluginCompileCtx) OnStatementCommit(fn func(timestamp.Timestamp)) {
+	if p.c == nil || p.c.proc == nil {
+		return
+	}
+	op := p.c.proc.GetTxnOperator()
+	if op == nil {
+		return
+	}
+	op.AppendEventCallback(client.ClosedEvent, client.TxnEventCallback{
+		StatementScoped: true,
+		Func: func(_ context.Context, _ client.TxnOperator, event client.TxnEvent, _ any) error {
+			if event.Committed() {
+				fn(event.Txn.CommitTS)
+			}
+			return nil
+		},
+	})
+}
 
 func (p *pluginCompileCtx) Database() engine.Database        { return p.dbSource }
 func (p *pluginCompileCtx) QryDatabase() string              { return p.qryDatabase }

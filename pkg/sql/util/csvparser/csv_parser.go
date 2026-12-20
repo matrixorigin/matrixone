@@ -188,9 +188,9 @@ type CSVParser struct {
 	comment []byte
 
 	reader io.Reader
-	// stores data that has NOT been parsed yet, it shares same memory as appendBuf.
+	// Unparsed input may alias blockBuf or the scratch buffers.
 	buf []byte
-	// used to read data from the reader, the data will be moved to other buffers.
+	// Reused for each read from the input stream.
 	blockBuf []byte
 
 	// The list of column names of the last INSERT statement.
@@ -1137,6 +1137,13 @@ func (parser *CSVParser) readBlock() error {
 			return err
 		}
 	}
+	// Lookahead can leave an unread tail in blockBuf or appendBuf.
+	// Save it before the read overwrites blockBuf or the merge reuses appendBuf.
+	if len(parser.buf) > 0 {
+		parser.remainBuf.Reset()
+		parser.remainBuf.Write(parser.buf)
+		parser.buf = parser.remainBuf.Bytes()
+	}
 	n, err := io.ReadFull(parser.reader, parser.blockBuf)
 
 	switch {
@@ -1149,15 +1156,10 @@ func (parser *CSVParser) readBlock() error {
 			blockData = bomCleanedData
 		}
 		if len(parser.buf) == 0 {
-			// `parser.buf` reference to parser.blockBuf, avoid copy from parser.blockBuf to parser.appendBuf
 			parser.buf = blockData
 		} else {
-			// `parser.buf` reference to `appendBuf.Bytes`, so should use remainBuf to
-			// hold the `parser.buf` rest data to prevent slice overlap
-			parser.remainBuf.Reset()
-			parser.remainBuf.Write(parser.buf)
 			parser.appendBuf.Reset()
-			parser.appendBuf.Write(parser.remainBuf.Bytes())
+			parser.appendBuf.Write(parser.buf)
 			parser.appendBuf.Write(blockData)
 			parser.buf = parser.appendBuf.Bytes()
 		}

@@ -105,9 +105,12 @@ func newRuntimeFilterTree(query *planpb.Query, root int32, allowed func(*planpb.
 // branches are disjoint subtrees, and a filter never crosses it: a join above
 // it finds no scan below it, so every wait stays inside one branch.
 //
-// It also admits RIGHT joins. They build their right input completely before
-// they probe the left one, like INNER joins.
+// It also admits windows, and RIGHT joins. These build their right input
+// completely before they probe the left one, like INNER joins.
 func deepRuntimeFilterTreeNode(node *planpb.Node) bool {
+	if runtimeFilterWindowNode(node) {
+		return true
+	}
 	if node.NodeType == planpb.Node_JOIN && node.JoinType == planpb.Node_RIGHT {
 		inner := *node
 		inner.JoinType, inner.IsRightJoin = planpb.Node_INNER, false
@@ -117,6 +120,15 @@ func deepRuntimeFilterTreeNode(node *planpb.Node) bool {
 		return deepRuntimeFilterOrdinaryNode(node)
 	}
 	return len(node.Children) == 2 && len(node.SendMsgList) == 0 && deepRuntimeFilterPlainNode(node)
+}
+
+// runtimeFilterWindowNode admits a window and the partitioning of its input. Like
+// a SORT, they read one input and wait for nothing else. Their results depend on
+// all rows they read, so no filter may cross them: every key lineage ends there.
+// A filter below them only rejects rows that a join below them drops.
+func runtimeFilterWindowNode(node *planpb.Node) bool {
+	return (node.NodeType == planpb.Node_WINDOW || node.NodeType == planpb.Node_PARTITION) &&
+		len(node.Children) == 1 && len(node.SendMsgList) == 0 && deepRuntimeFilterPlainNode(node)
 }
 
 // deepRuntimeFilterJoin reports whether a join drops every row of its left
@@ -330,7 +342,7 @@ func (builder *QueryBuilder) deepRuntimeFilterGroupKey(agg *planpb.Node, col *pl
 			return nil
 		}
 		for _, arg := range fn.Args {
-			if arg.GetCol() == nil && arg.GetLit() == nil {
+			if !aggregateArgumentIsTotal(arg) {
 				return nil
 			}
 		}
@@ -345,6 +357,41 @@ func (builder *QueryBuilder) deepRuntimeFilterGroupKey(agg *planpb.Node, col *pl
 		return nil
 	}
 	return key
+}
+
+// aggregateArgumentIsTotal proves that evaluating an aggregate's argument on
+// fewer rows cannot hide an error. Besides columns, literals and total casts it
+// accepts what a list of formatted values uses: CONCAT, and integers as text.
+func aggregateArgumentIsTotal(expr *planpb.Expr) bool {
+	if isTruncationSafeRowExpr(expr) {
+		return true
+	}
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil {
+		return false
+	}
+	overload, ok := function.GetFunctionByIdWithoutError(fn.Func.Obj)
+	if !ok || overload.CannotFold() || overload.IsRealTimeRelated() {
+		return false
+	}
+	switch id, _ := function.DecodeOverloadID(fn.Func.Obj); id {
+	case function.CONCAT:
+		for _, arg := range fn.Args {
+			// Formatting a JSON value can fail.
+			if arg == nil || !types.T(arg.Typ.Id).IsMySQLString() || !aggregateArgumentIsTotal(arg) {
+				return false
+			}
+		}
+		return true
+	case function.CAST:
+		if len(fn.Args) != 2 || fn.Args[1].GetT() == nil || types.T(expr.Typ.Id) != types.T_varchar ||
+			!types.T(fn.Args[0].Typ.Id).IsInteger() || !aggregateArgumentIsTotal(fn.Args[0]) {
+			return false
+		}
+		length, known := function.StringResultByteBound(makeTypeByPlan2Type(fn.Args[0].Typ))
+		return known && int64(length) <= int64(expr.Typ.Width)
+	}
+	return false
 }
 
 // DeepOrdinaryRuntimeFilterTags identifies optional deep pairs in a finalized

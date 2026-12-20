@@ -364,45 +364,59 @@ func (ht *Int64HashMap) PlanInsertBatch(
 	next := ht.elemCnt
 	cells, blockBits := ht.cells, ht.blockCellCntBits
 	blockMask, mask := ht.blockCellCnt()-1, ht.cellCntMask
-rows:
-	for row, hash := range hashes[:n] {
-		if useRing && zValues[row] == 0 {
-			continue
+	// Planning only reads the cells, so a large table loads them ahead of the
+	// probes, as in findBatchPrefetched. A small one plans the batch in one go.
+	group := n
+	if len(cells) > 1 {
+		group = probeGroup
+		ht.prefetchProbeGroup(hashes[:min(n, group)])
+	}
+	for start := 0; start < n; start += group {
+		end := min(n, start+group)
+		if end < n {
+			ht.prefetchProbeGroup(hashes[end:min(n, end+group)])
 		}
-		index := hash & mask
-		for probes := uint64(0); probes < ht.cellCnt; probes++ {
-			cell := &cells[index>>blockBits][index&blockMask]
-			if cell.Key == hash && cell.Mapped != 0 {
-				values[row], slots[row] = cell.Mapped, index
-				continue rows
-			}
-			if cell.Mapped != 0 {
-				index = (index + 1) & mask
+	rows:
+		for row := start; row < end; row++ {
+			hash := hashes[row]
+			if useRing && zValues[row] == 0 {
 				continue
 			}
-
-			bucket := int(index) & plannedMask
-			for planned[bucket] != 0 {
-				prior := int(planned[bucket] - 1)
-				if slots[prior] == index {
-					if hashes[prior] == hash {
-						values[row], slots[row] = values[prior], index
-						continue rows
-					}
-					break
+			index := hash & mask
+			for probes := uint64(0); probes < ht.cellCnt; probes++ {
+				cell := &cells[index>>blockBits][index&blockMask]
+				if cell.Key == hash && cell.Mapped != 0 {
+					values[row], slots[row] = cell.Mapped, index
+					continue rows
 				}
-				bucket = (bucket + 1) & plannedMask
+				if cell.Mapped != 0 {
+					index = (index + 1) & mask
+					continue
+				}
+
+				bucket := int(index) & plannedMask
+				for planned[bucket] != 0 {
+					prior := int(planned[bucket] - 1)
+					if slots[prior] == index {
+						if hashes[prior] == hash {
+							values[row], slots[row] = values[prior], index
+							continue rows
+						}
+						break
+					}
+					bucket = (bucket + 1) & plannedMask
+				}
+				if planned[bucket] == 0 {
+					next++
+					values[row], slots[row] = next, index
+					inserted[row] = 1
+					planned[bucket] = uint16(row + 1)
+					continue rows
+				}
+				index = (index + 1) & mask
 			}
-			if planned[bucket] == 0 {
-				next++
-				values[row], slots[row] = next, index
-				inserted[row] = 1
-				planned[bucket] = uint16(row + 1)
-				continue rows
-			}
-			index = (index + 1) & mask
+			return 0, ht.version, false, nil
 		}
-		return 0, ht.version, false, nil
 	}
 	return next - ht.elemCnt, ht.version, true, nil
 }
@@ -530,6 +544,19 @@ func (ht *Int64HashMap) findBatchPrefetched(hashes, values []uint64, group int) 
 			}
 		}
 	}
+}
+
+// prefetchProbeGroup prefetches the cells where up to probeGroup hashes start
+// probing. Its addresses have their own frame, so that a caller pays for them
+// only when it prefetches.
+//
+//go:noinline
+func (ht *Int64HashMap) prefetchProbeGroup(hashes []uint64) {
+	var addrs [probeGroup]uintptr
+	for i, hash := range hashes {
+		addrs[i] = uintptr(unsafe.Pointer(ht.cellAt(hash & ht.cellCntMask)))
+	}
+	ht.mp.Prefetch(addrs[:len(hashes)])
 }
 
 // prefetchHomeCells prefetches the cell each hash starts probing at.

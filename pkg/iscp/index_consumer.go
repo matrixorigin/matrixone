@@ -377,6 +377,7 @@ func runHnsw[T types.ArrayElement](c *IndexConsumer, ctx context.Context, errch 
 				// channel closed
 
 				// we need a transaction here to save model files and update watermark
+				var invalidate func()
 				err = runTxnWithSqlContext(ctx, c.cnEngine, c.cnTxnClient, c.cnUUID, r.GetAccountID(), time.Hour, nil, nil,
 					func(sqlproc *sqlexec.SqlProcess, cbdata any) (err error) {
 						sqlctx := sqlproc.SqlCtx
@@ -394,7 +395,7 @@ func runHnsw[T types.ArrayElement](c *IndexConsumer, ctx context.Context, errch 
 						if msg, injected := objectio.ISCPExecutorInjected(); injected && msg == "iscp:hnsw-before-save:"+indexName {
 							logutil.Infof("ISCP-Task injected hook %s", msg)
 						}
-						err = sync.Save(sqlproc)
+						invalidate, err = sync.SaveInTxn(sqlproc)
 						if err != nil {
 							return
 						}
@@ -428,6 +429,9 @@ func runHnsw[T types.ArrayElement](c *IndexConsumer, ctx context.Context, errch 
 				if err != nil {
 					reportIndexConsumerErr(errch, err)
 					return
+				}
+				if invalidate != nil {
+					invalidate()
 				}
 				return
 			}

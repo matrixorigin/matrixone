@@ -52,6 +52,8 @@ type container struct {
 	filterLateMaterialized    bool
 	membershipPrepared        bool
 	membershipApplied         bool
+	freeGathered              bool // the output batch holds rows a domain-only request gathered
+	domainOnlyReader          bool // readerFilter exists only to test the domains of a scan without filters
 	readerFilter              *engine.ReaderFilterRequest
 	parkedExact               *objectio.ExactScanState // exact program held back while a reader membership is live
 	columnUses                []engine.ReaderColumnUse
@@ -251,6 +253,7 @@ func (tableScan *TableScan) Reset(proc *process.Process, pipelineFailed bool, er
 	// dropped nothing reads that batch, so release the cache pins.
 	tableScan.ctr.readerFilter.ReleasePins()
 	tableScan.ctr.readerFilter.FreeMembership(proc.Mp())
+	tableScan.endDomainOnlyReader()
 	tableScan.ctr.readerFilter = nil
 	tableScan.ctr.membershipPrepared = false
 	tableScan.ctr.membershipApplied = false
@@ -285,10 +288,13 @@ func (tableScan *TableScan) Free(proc *process.Process, pipelineFailed bool, err
 		// The output vectors were created with the scan's output pool.
 		tableScan.ctr.buf.Clean(tableScan.mp(proc))
 		tableScan.ctr.buf = nil
+		tableScan.ctr.freeGathered = false
 	}
 	if tableScan.ctr.scanMP != nil {
-		// The reader fills buf through scanMP; close it before the pool goes.
+		// The reader fills buf through scanMP, and the request of a scan
+		// without filters keeps its scratch there; both end before the pool.
 		tableScan.closeReader()
+		tableScan.ctr.readerFilter.FreeMembership(proc.Mp())
 		colexec.FreeOperatorMPool(&tableScan.ctr.scanMP)
 	}
 

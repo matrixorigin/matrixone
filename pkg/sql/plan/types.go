@@ -668,6 +668,9 @@ type QueryBuilder struct {
 	// Ordinary LOAD validates real primary keys while retaining the bulk-write plan.
 	checkLoadPrimaryKey bool
 
+	// Only the snapshot PK/UNIQUE lookup joins generated for a single
+	// VALUES row. Each lookup can match at most one stored identity.
+	singleRowOnDupProbes       map[int32]bool
 	insertHasOnDuplicateUpdate bool // statement-local: keep pure INSERT IGNORE auto-increment handling out of ODKU
 
 	// spill memory for aggregate function
@@ -1321,8 +1324,8 @@ type BindContext struct {
 	orderResolution *orderResolutionMetadata
 
 	numericProjectionTypes          []Type
-	numericTableProjectionTypes     map[string][]Type
-	numericTableProjectionAmbiguous map[string][]bool
+	numericTableProjectionTypes     map[*tree.Select][]Type
+	numericTableProjectionAmbiguous map[*tree.Select][]bool
 	numericCteByName                map[string]*CTERef
 
 	timeAsts []tree.Expr
@@ -1334,6 +1337,10 @@ type BindContext struct {
 	bindingByTag   map[int32]*Binding //rel_pos
 	bindingByTable map[string]*Binding
 	bindingByCol   map[string]*Binding
+	// recursiveRef is the binding of the recursive CTE's reference to itself
+	// when the FROM item of this context contains it. Its columns are not in
+	// bindingByCol; see bindingOfColumn.
+	recursiveRef *Binding
 	// outerUsingCols maps an unqualified column name to the ordered list of
 	// leaf tables whose values must be COALESCEd to produce the merged value.
 	// Only populated when the column has been merged through at least one

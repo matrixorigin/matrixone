@@ -1619,7 +1619,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 								if _, exists := childTablePkMap[childColumnName]; exists {
 									updatePk = true
 								}
-								condExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{leftExpr, rightExpr})
+								condExpr, err := bindForeignKeyEndpointEquality(builder.GetContext(), rightExpr, leftExpr)
 								if err != nil {
 									return err
 								}
@@ -3540,7 +3540,7 @@ func appendJoinNodeForParentFkCheck(builder *QueryBuilder, bindCtx *BindContext,
 						},
 					},
 				}
-				condExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{leftExpr, rightExpr})
+				condExpr, err := bindForeignKeyEndpointEquality(builder.GetContext(), leftExpr, rightExpr)
 				if err != nil {
 					return -1, err
 				}

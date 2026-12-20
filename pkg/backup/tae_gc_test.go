@@ -16,9 +16,11 @@ package backup
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -87,6 +89,80 @@ func TestCopyGCDirRecordsCopiedObjectSizeInManifests(t *testing.T) {
 	sumRows, err := fromCsvBytes(sumData)
 	require.NoError(t, err)
 	require.Equal(t, strconv.FormatInt(int64(len(objectData))+metaEntry.Size, 10), sumRows[0][1])
+}
+
+func TestCopyGCDirPropagatesObjectCopyFailure(t *testing.T) {
+	ctx := t.Context()
+	sentinel := errors.New("injected GC object read failure")
+
+	for _, tc := range []struct {
+		name            string
+		omitSecond      bool
+		injectReadError bool
+	}{
+		{name: "healthy"},
+		{name: "source object already collected", omitSecond: true},
+		{name: "object copy failure", injectReadError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := newBackupMemoryFS(t, "gc-src")
+			dst := newBackupMemoryFS(t, "gc-dst")
+			first := newBackupObjectStats(t, types.Uuid{4})
+			second := newBackupObjectStats(t, types.Uuid{5})
+			firstName := first.ObjectName().String()
+			secondName := second.ObjectName().String()
+			require.NoError(t, writeFile(ctx, src, firstName, []byte("first object")))
+			if !tc.omitSecond {
+				require.NoError(t, writeFile(ctx, src, secondName, []byte("second object")))
+			}
+			firstMeta := writeGCMetadata(
+				t, ctx, src, types.BuildTS(1, 0), types.BuildTS(10, 0), *first,
+			)
+			secondMeta := writeGCMetadata(
+				t, ctx, src, types.BuildTS(11, 0), types.BuildTS(20, 0), *second,
+			)
+
+			var copySrc fileservice.FileService = src
+			if tc.injectReadError {
+				copySrc = &gcReadFaultFS{FileService: src, path: secondName, err: sentinel}
+			}
+			files, err := CopyGCDir(ctx, copySrc, dst, "gc", types.TS{}, types.TS{})
+			if tc.injectReadError {
+				require.ErrorIs(t, err, sentinel)
+				require.Nil(t, files, "a failed backup must not return a partial manifest")
+				_, statErr := dst.StatFile(ctx, "gc/"+secondMeta)
+				require.True(t, moerr.IsMoErrCode(statErr, moerr.ErrFileNotFound))
+				return
+			}
+
+			require.NoError(t, err)
+			paths := taeFilePaths(files)
+			require.Contains(t, paths, firstName)
+			require.Contains(t, paths, "gc/"+firstMeta)
+			if tc.omitSecond {
+				require.Len(t, paths, 2)
+				require.NotContains(t, paths, secondName)
+				require.NotContains(t, paths, "gc/"+secondMeta)
+				return
+			}
+			require.Len(t, paths, 4)
+			require.Contains(t, paths, secondName)
+			require.Contains(t, paths, "gc/"+secondMeta)
+		})
+	}
+}
+
+type gcReadFaultFS struct {
+	fileservice.FileService
+	path string
+	err  error
+}
+
+func (f *gcReadFaultFS) Read(ctx context.Context, vector *fileservice.IOVector) error {
+	if vector.FilePath == f.path {
+		return f.err
+	}
+	return f.FileService.Read(ctx, vector)
 }
 
 func newBackupMemoryFS(t *testing.T, name string) fileservice.FileService {

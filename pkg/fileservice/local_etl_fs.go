@@ -423,9 +423,7 @@ func (l *LocalETLFS) List(ctx context.Context, dirPath string) iter.Seq2[*DirEnt
 	return l.list(ctx, dirPath, false)
 }
 
-// ListWithHidden includes dot-prefixed entries for callers that explicitly
-// select them. Ordinary List keeps hiding these entries, including temporary
-// files used by atomic writes.
+// ListWithHidden includes user dot files but never unpublished writes.
 func (l *LocalETLFS) ListWithHidden(ctx context.Context, dirPath string) iter.Seq2[*DirEntry, error] {
 	return l.list(ctx, dirPath, true)
 }
@@ -459,10 +457,10 @@ func (l *LocalETLFS) list(ctx context.Context, dirPath string, includeHidden boo
 		entries, err := f.ReadDir(-1)
 		for _, entry := range entries {
 			name := entry.Name()
-			if !includeHidden && strings.HasPrefix(name, ".") {
+			if strings.HasPrefix(name, ".") && (!includeHidden || strings.HasPrefix(name, localStagePrefix)) {
 				continue
 			}
-			info, ok, err := localDirEntryInfo(entry)
+			info, ok, err := localDirEntryInfo(nativePath, entry)
 			if err != nil {
 				yield(nil, err)
 				return
@@ -470,14 +468,9 @@ func (l *LocalETLFS) list(ctx context.Context, dirPath string, includeHidden boo
 			if !ok {
 				continue
 			}
-			isDir, err := entryIsDir(nativePath, name, info)
-			if err != nil {
-				yield(nil, err)
-				return
-			}
 			if !yield(&DirEntry{
 				Name:  name,
-				IsDir: isDir,
+				IsDir: info.IsDir(),
 				Size:  info.Size(),
 			}, nil) {
 				return

@@ -172,17 +172,52 @@ func unsignedCalendarIntervalGetter[T interface {
 	return typedCalendarIntervalGetter(vec, 0, func(v T, _ int32) string { return strconv.FormatUint(uint64(v), 10) })
 }
 
+// calendarDecimalSecondGetter selects typed scaling once per vector. Other
+// units and source types retain the existing text normalization path.
+func calendarDecimalSecondGetter(vec *vector.Vector) func(uint64) (int64, bool) {
+	// typeswitch:partial only DECIMAL SECOND coefficients have a typed fast path.
+	switch vec.GetType().Oid {
+	case types.T_decimal64:
+		return typedCalendarDecimalSecondGetter(vec, timestampAddDecimal64Seconds)
+	case types.T_decimal128:
+		return typedCalendarDecimalSecondGetter(vec, timestampAddDecimal128Seconds)
+	case types.T_decimal256:
+		return typedCalendarDecimalSecondGetter(vec, timestampAddDecimal256Seconds)
+	}
+	return nil
+}
+
+func typedCalendarDecimalSecondGetter[T types.FixedSizeTExceptStrType](vec *vector.Vector, convert func(T, int32) int64) func(uint64) (int64, bool) {
+	values := vector.GenerateFunctionFixedTypeParameter[T](vec)
+	scale := vec.GetType().Scale
+	return func(i uint64) (int64, bool) {
+		value, null := values.GetValue(i)
+		if null {
+			return 0, true
+		}
+		return convert(value, scale), false
+	}
+}
+
 func ToCalendarInterval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 	get, err := calendarIntervalGetter(ivecs[0])
 	if err != nil {
 		return err
 	}
 	decimal := ivecs[0].GetType().Oid.IsDecimal()
+	decimalSeconds := calendarDecimalSecondGetter(ivecs[0])
 	units := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[1])
 	rs := vector.MustFunctionResult[int64](result)
 	for i := uint64(0); i < uint64(length); i++ {
-		text, null := get(i)
 		unit, unitNull := units.GetValue(i)
+		if decimalSeconds != nil && !unitNull && types.IntervalType(unit) == types.Second {
+			value, null := decimalSeconds(i)
+			if err := rs.Append(value, null); err != nil {
+				return err
+			}
+			continue
+		}
+		text, null := get(i)
 		if null || unitNull {
 			if err := rs.Append(0, true); err != nil {
 				return err

@@ -66,9 +66,9 @@ func TestCleanerDoesNotDeleteTombstoneCreatedAfterServiceSnapshot(
 			require.Empty(t, committing)
 
 			targetCtl := a.getCtl(targetService)
-			state, ok := targetCtl.getCommitState(string(txnID))
+			state, ok := targetCtl.getCtlState(string(txnID))
 			require.True(t, ok)
-			require.Equal(t, cannotCommitState, state.state)
+			require.Equal(t, cannotCommitState, state)
 
 			// Let the cleaner finish collecting snapshots and apply them.
 			close(releaseSecondQuery)
@@ -82,14 +82,14 @@ func TestCleanerDoesNotDeleteTombstoneCreatedAfterServiceSnapshot(
 
 			// A snapshot obtained before this tombstone was created must not
 			// be allowed to delete it.
-			state, ok = targetCtl.getCommitState(string(txnID))
+			state, ok = targetCtl.getCtlState(string(txnID))
 			require.True(
 				t,
 				ok,
 				"a stale active-txn snapshot deleted a newer "+
 					"cannot-commit tombstone",
 			)
-			require.Equal(t, cannotCommitState, state.state)
+			require.Equal(t, cannotCommitState, state)
 		},
 		func(a *lockTableAllocator) {
 			a.options.getActiveTxnFunc = func(
