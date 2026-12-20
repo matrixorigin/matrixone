@@ -850,3 +850,120 @@ func TestPreparedDoUsesPrepareDatabase(t *testing.T) {
 		})
 	}
 }
+
+func TestFoundRowsProxyMigration(t *testing.T) {
+	stubSeededRoleRuleCache(t)
+	for _, tc := range []struct {
+		sql, want string
+		count     uint64
+	}{
+		{"select sql_calc_found_rows 1 union all select 2 union all select 3 limit 1", "3", 3},
+		{"select 1 union all select 2 union all select 3 limit 2", "2", 2},
+		{"select 1 limit 0", "0", 0},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			source, wire := newScalarSQLTestSession(t, 61)
+			source.ruleCache = &roleRuleCache{}
+			scalarSQL(t, source, wire, "prepare p from 'select found_rows()'")
+			scalarSQL(t, source, wire, tc.sql)
+			require.Equal(t, tc.count, source.GetLastFoundRows())
+			for _, id := range []uint32{62, 63} {
+				source.SetTenantInfo(getDefaultAccount())
+				source.ruleCache = &roleRuleCache{}
+				if tc.count != 0 {
+					_, err := exportMigrationSnapshot(source, false)
+					require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+				}
+				rt := &Routine{mc: newMigrateController()}
+				rt.setSession(source)
+				exported := &query.MigrateConnFromResponse{}
+				require.NoError(t, rt.migrateConnectionFromWithContext(t.Context(), &query.MigrateConnFromRequest{UserDefinedVarsSupported: true}, exported))
+				require.Len(t, exported.PrepareStmts, 1)
+				req := &query.MigrateConnToRequest{ConnID: id, RoleState: exported.RoleState, UserDefinedVars: exported.UserDefinedVars, PrepareStmts: exported.PrepareStmts}
+				data, err := req.Marshal()
+				require.NoError(t, err)
+				decoded := &query.MigrateConnToRequest{}
+				require.NoError(t, decoded.Unmarshal(data))
+				source, wire = newScalarSQLTestSession(t, id)
+				require.Zero(t, source.GetLastFoundRows())
+				source.SetTenantInfo(getDefaultAccount())
+				source.ruleCache = &roleRuleCache{}
+				setFoundRows(source, source.GetProc(), 99)
+				require.NoError(t, Migrate(t.Context(), source, decoded))
+				require.Equal(t, tc.count, source.GetLastFoundRows())
+				require.Equal(t, tc.count, source.GetProc().GetFoundRows())
+			}
+			source.SetTenantInfo(nil)
+			requireScalarText(t, scalarSQL(t, source, wire, "execute p"), tc.want)
+		})
+	}
+}
+
+func TestFoundRowsBinaryPreparedMetadata(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 64)
+	// The fixed part follows six short length-encoded strings.
+	check := func(column []byte) {
+		t.Helper()
+		for range 6 {
+			require.NotEmpty(t, column)
+			n := int(column[0]) + 1
+			require.GreaterOrEqual(t, len(column), n)
+			column = column[n:]
+		}
+		require.GreaterOrEqual(t, len(column), 13)
+		require.Equal(t, byte(12), column[0])
+		require.Equal(t, byte(defines.MYSQL_TYPE_LONGLONG), column[7])
+		require.NotZero(t, uint32(binary.LittleEndian.Uint16(column[8:]))&defines.UNSIGNED_FLAG)
+	}
+	prepared, err := scalarSQLRequest(t, ses, wire, COM_STMT_PREPARE, []byte("select sql_calc_found_rows found_rows() limit ? offset ?"))
+	require.NoError(t, err)
+	require.Len(t, prepared, 6)
+	check(prepared[4])
+	id := binary.LittleEndian.Uint32(prepared[0][1:5])
+	for _, tc := range []struct {
+		limit, offset uint32
+		seed          uint64
+	}{{1, 0, 3}, {0, 0, 6}, {1, 1, 5}, {1, 0, 8}} {
+		ses.SetLastFoundRows(tc.seed)
+		payload := binary.LittleEndian.AppendUint32(nil, id)
+		payload = append(payload, 0, 1, 0, 0, 0, 0, 1, byte(defines.MYSQL_TYPE_LONG), 0, byte(defines.MYSQL_TYPE_LONG), 0)
+		payload = binary.LittleEndian.AppendUint32(payload, tc.limit)
+		payload = binary.LittleEndian.AppendUint32(payload, tc.offset)
+		packets, err := scalarSQLRequest(t, ses, wire, COM_STMT_EXECUTE, payload)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, len(packets), 4)
+		check(packets[1])
+		if tc.limit == 1 && tc.offset == 0 {
+			require.Len(t, packets, 5)
+			require.Len(t, packets[3], 10)
+			require.Equal(t, tc.seed, binary.LittleEndian.Uint64(packets[3][2:]))
+		} else {
+			require.Len(t, packets, 4)
+		}
+		require.Equal(t, uint64(1), ses.GetLastFoundRows())
+	}
+}
+
+func TestFoundRowsRequestBoundaries(t *testing.T) {
+	for _, tc := range []struct{ sql, want string }{
+		{"perform select sql_calc_found_rows 1 union all select 2 union all select 3 limit 1", "2"},
+		{"show variables like 'autocommit'", "1"},
+		{"show variables like 'no_such_27304'", "0"},
+		{"do found_rows()", "2"},
+		{"set @n = found_rows()", "2"},
+		{"show warnings", "2"},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			ses, wire := newScalarSQLTestSession(t, 65)
+			ses.GetResponser().MysqlRrWr().(*MysqlProtocolImpl).SetCapability(CLIENT_PROTOCOL_41 | CLIENT_MULTI_STATEMENTS | CLIENT_MULTI_RESULTS)
+			const seed = "select 1 union all select 2"
+			const read = "select found_rows()"
+			scalarSQL(t, ses, wire, seed)
+			scalarSQL(t, ses, wire, tc.sql)
+			requireScalarText(t, scalarSQL(t, ses, wire, read), tc.want)
+			packets := scalarSQL(t, ses, wire, seed+"; "+tc.sql+"; "+read)
+			require.GreaterOrEqual(t, len(packets), 5)
+			requireScalarText(t, packets[len(packets)-5:], tc.want)
+		})
+	}
+}

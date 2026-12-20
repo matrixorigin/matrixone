@@ -32,8 +32,9 @@ type container struct {
 	buf            *batch.Batch
 }
 type Offset struct {
-	ctr        container
-	OffsetExpr *plan.Expr
+	ctr            container
+	OffsetExpr     *plan.Expr
+	foundRowsOwner bool
 
 	vm.OperatorBase
 }
@@ -66,6 +67,15 @@ func NewArgument() *Offset {
 func (offset *Offset) WithOffset(offsetExpr *plan.Expr) *Offset {
 	offset.OffsetExpr = offsetExpr
 	return offset
+}
+
+func (offset *Offset) WithFoundRows(enabled bool) *Offset {
+	offset.foundRowsOwner = enabled
+	return offset
+}
+
+func (offset *Offset) IsFoundRowsOwner() bool {
+	return offset.foundRowsOwner
 }
 
 func (offset *Offset) Release() {
