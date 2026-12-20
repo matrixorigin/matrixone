@@ -16,6 +16,7 @@ package plan
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -790,14 +791,15 @@ func (builder *QueryBuilder) buildSubJoinTree(vertices []*joinVertex, vid int32,
 	}
 
 	dimensions := make([]*joinVertex, 0, len(vertex.children))
-	for child := range vertex.children {
+	// Equal dimensions, such as scans of one table, keep the order of the query.
+	for _, child := range slices.Sorted(maps.Keys(vertex.children)) {
 		if vertices[child].joined {
 			continue
 		}
 		conds = builder.buildSubJoinTree(vertices, child, conds)
 		dimensions = append(dimensions, vertices[child])
 	}
-	slices.SortFunc(dimensions, compareJoinVertexStats)
+	slices.SortStableFunc(dimensions, compareJoinVertexStats)
 
 	for _, child := range dimensions {
 
