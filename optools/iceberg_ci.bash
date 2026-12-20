@@ -102,7 +102,7 @@ sanitize_artifact_file() {
   local dst="$2"
   if [[ ! -f "$src" ]]; then
     printf 'log file was not captured: %s\n' "$src" >"$dst"
-    return
+    return "$?"
   fi
   python3 - "$src" "$dst" <<'PY'
 import hashlib
@@ -147,7 +147,7 @@ iceberg_e2e_prepare_launch_config() {
 iceberg_e2e_collect_logs() {
   [[ -n "$ICEBERG_E2E_TMP_DIR" ]] || return
   local collect_status=0
-  mkdir -p "$REPORT_DIR" || return
+  mkdir -p "$REPORT_DIR" || return "$?"
   sanitize_artifact_file "${ICEBERG_E2E_TMP_DIR}/mo-service.log" "${REPORT_DIR}/mo-service.log" || collect_status=$?
   if command -v docker >/dev/null 2>&1; then
     (cd "${ROOT_DIR}/etc/launch-minio-local" && docker compose logs --no-color nessie >"${ICEBERG_E2E_TMP_DIR}/nessie.log" 2>&1) || true
@@ -164,7 +164,8 @@ iceberg_e2e_remove_tmpdir() {
     log "refusing to remove unexpected Iceberg E2E temporary directory: ${ICEBERG_E2E_TMP_DIR}"
     return 1
   }
-  rm -rf -- "$ICEBERG_E2E_TMP_DIR" || return
+  # A bare return in the EXIT trap can restore the status from before cleanup.
+  rm -rf -- "$ICEBERG_E2E_TMP_DIR" || return "$?"
   ICEBERG_E2E_TMP_DIR=""
 }
 
