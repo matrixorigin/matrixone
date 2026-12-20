@@ -2154,6 +2154,33 @@ func (ses *Session) takeTempTables() ([]sessionTempTable, *TenantInfo) {
 	return tempTables, tenant
 }
 
+func tempTableSQLExecutor(ctx context.Context, service string) (executor.SQLExecutor, error) {
+	serviceRuntime := moruntime.ServiceRuntime(service)
+	if serviceRuntime == nil {
+		return nil, moerr.NewInternalError(ctx, "failed to clean temporary tables: service runtime is not ready")
+	}
+	v, ok := serviceRuntime.GetGlobalVariables(moruntime.InternalSQLExecutor)
+	if !ok {
+		return nil, moerr.NewInternalError(ctx, "failed to clean temporary tables: internal SQL executor is not ready")
+	}
+	exec, ok := v.(executor.SQLExecutor)
+	if !ok {
+		return nil, moerr.NewInternalError(ctx, "failed to clean temporary tables: invalid internal SQL executor")
+	}
+	return exec, nil
+}
+
+func dropPhysicalTempTable(
+	ctx context.Context, exec executor.SQLExecutor, opts executor.Options, db, name string,
+) error {
+	res, err := exec.Exec(ctx, "DROP TABLE IF EXISTS "+sqlquote.QualifiedIdent(db, name), opts)
+	if err != nil {
+		return err
+	}
+	res.Close()
+	return nil
+}
+
 func dropSessionTempTables(
 	ctx context.Context,
 	service string,
@@ -2164,17 +2191,9 @@ func dropSessionTempTables(
 	if len(tempTables) == 0 {
 		return nil
 	}
-	serviceRuntime := moruntime.ServiceRuntime(service)
-	if serviceRuntime == nil {
-		return moerr.NewInternalError(ctx, "failed to clean temporary tables: service runtime is not ready")
-	}
-	v, ok := serviceRuntime.GetGlobalVariables(moruntime.InternalSQLExecutor)
-	if !ok {
-		return moerr.NewInternalError(ctx, "failed to clean temporary tables: internal SQL executor is not ready")
-	}
-	exec, ok := v.(executor.SQLExecutor)
-	if !ok {
-		return moerr.NewInternalError(ctx, "failed to clean temporary tables: invalid internal SQL executor")
+	exec, err := tempTableSQLExecutor(ctx, service)
+	if err != nil {
+		return err
 	}
 	opts := executor.Options{}.WithTimeZone(timeZone)
 	if tenant != nil {
@@ -2194,13 +2213,12 @@ func dropSessionTempTables(
 		if tbl.identity.internal {
 			continue
 		}
-		dropSQL := "DROP TABLE IF EXISTS " + sqlquote.QualifiedIdent(tbl.dbName, tbl.realName)
-		res, err := exec.Exec(ctx, dropSQL, opts)
-		if err != nil {
-			cleanupErr = errors.Join(cleanupErr, err)
-			continue
+		if err := ctx.Err(); err != nil {
+			return errors.Join(cleanupErr, err)
 		}
-		res.Close()
+		if err := dropPhysicalTempTable(ctx, exec, opts, tbl.dbName, tbl.realName); err != nil {
+			cleanupErr = errors.Join(cleanupErr, err)
+		}
 	}
 	return cleanupErr
 }
@@ -2242,17 +2260,28 @@ func (ses *Session) Close() {
 	if len(tempTables) > 0 {
 		service := ses.GetService()
 		timeZone := ses.GetTimeZone()
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		// Disconnect cleanup outlives the connection, but must finish before
+		// the CN tears down the SQL executor and its transaction dependencies.
+		rm := ses.getRoutineManager()
+		parent := context.Background()
+		if rm != nil && rm.tempTableCleanupCtx != nil {
+			parent = rm.tempTableCleanupCtx
+		}
+		ctx, cancel := context.WithTimeout(parent, time.Minute)
+		cleanup := func() {
 			defer cancel()
-
-			_, _ = ExecuteFuncWithRecover(func() error {
-				if err := dropSessionTempTables(ctx, service, timeZone, tenantInfo, tempTables); err != nil {
-					logutil.Errorf("failed to clean temporary tables: %v", err)
-				}
-				return nil
+			err, _ := ExecuteFuncWithRecover(func() error {
+				return dropSessionTempTables(ctx, service, timeZone, tenantInfo, tempTables)
 			})
-		}()
+			if err != nil {
+				logutil.Errorf("failed to clean temporary tables: %v", err)
+			}
+		}
+		if rm != nil {
+			rm.tempTableCleanupWG.Go(cleanup)
+		} else {
+			go cleanup()
+		}
 	}
 
 	if ses.proc != nil {

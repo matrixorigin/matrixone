@@ -29,12 +29,9 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
-	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
-	"github.com/matrixorigin/matrixone/pkg/iscp"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -162,6 +159,9 @@ func (mo *MOServer) Stop() error {
 	return mo.stopErr
 }
 
+// Leave room for the remaining CN shutdown steps within the one-minute phase.
+const tempTableCleanupGrace = 10 * time.Second
+
 func (mo *MOServer) stop() error {
 	mo.mu.Lock()
 	mo.stopping = true
@@ -181,6 +181,11 @@ func (mo *MOServer) stop() error {
 	// then wait for them to complete. This prevents deadlock where wg.Wait()
 	// blocks while goroutines wait for ctx.Done().
 	if mo.rm != nil {
+		if cancel := mo.rm.cancelTempTableCleanup; cancel != nil {
+			timer := time.AfterFunc(tempTableCleanupGrace, cancel)
+			defer timer.Stop()
+			defer cancel()
+		}
 		mo.rm.cancelCtx()
 	}
 	mo.wg.Wait()
@@ -201,6 +206,11 @@ func (mo *MOServer) stop() error {
 		mo.rm.killNetConns()
 	}
 	mo.connectionWG.Wait()
+	// Only connection teardown can submit disconnect cleanup. Join after
+	// the last producer exits, while the internal SQL executor is still live.
+	if mo.rm != nil {
+		mo.rm.tempTableCleanupWG.Wait()
+	}
 
 	logutil.Debug("application stopped")
 	return err
@@ -319,16 +329,11 @@ func (rm *RoutineManager) cleanOrphanTempTables() error {
 	defer cancel()
 	ctx = defines.AttachTemporaryTableAccess(ctx)
 
-	rt := moruntime.ServiceRuntime(rm.service)
-	if rt == nil {
-		return nil
+	exec, err := tempTableSQLExecutor(ctx, rm.service)
+	if err != nil {
+		return err
 	}
-	if _, ok := rt.GetGlobalVariables(moruntime.InternalSQLExecutor); !ok {
-		logutil.Warn("temp-table-cleanup: internal sql executor not ready")
-		return nil
-	}
-
-	candidates, err := queryTempTables(ctx, rm.service)
+	candidates, err := queryTempTables(ctx, exec, rm.service)
 	if err != nil || len(candidates) == 0 {
 		return err
 	}
@@ -352,26 +357,26 @@ func (rm *RoutineManager) cleanOrphanTempTables() error {
 		if _, live := active[tbl.owner]; live {
 			continue
 		}
-		dropSQL := "drop table if exists " + sqlquote.QualifiedIdent(tbl.db, tbl.name)
-		res, err := iscp.ExecWithResult(ctx, dropSQL, rm.service, nil)
-		if err != nil {
-			logutil.Warnf("temp-table-cleanup: drop %s.%s failed: %v", tbl.db, tbl.name, err)
-			continue
+		// The catalog scan sees all tenants. Resolve the DROP in the owning
+		// account or IF EXISTS can silently succeed in the wrong database.
+		opts := executor.Options{}.WithAccountID(tbl.accountID)
+		if err := dropPhysicalTempTable(ctx, exec, opts, tbl.db, tbl.name); err != nil {
+			logutil.Warnf("temp-table-cleanup: drop account %d %s.%s failed: %v", tbl.accountID, tbl.db, tbl.name, err)
 		}
-		res.Close()
 	}
 	return ctx.Err()
 }
 
 type tempTableEntry struct {
-	db    string
-	name  string
-	owner uuid.UUID
+	accountID uint32
+	db        string
+	name      string
+	owner     uuid.UUID
 }
 
-func queryTempTables(ctx context.Context, service string) ([]tempTableEntry, error) {
-	sql := "select reldatabase, relname from mo_catalog.mo_tables where relkind = 'temporary_table'"
-	res, err := iscp.ExecWithResult(ctx, sql, service, nil)
+func queryTempTables(ctx context.Context, exec executor.SQLExecutor, service string) ([]tempTableEntry, error) {
+	sql := "select reldatabase, relname, account_id from mo_catalog.mo_tables where relkind = 'temporary_table'"
+	res, err := exec.Exec(ctx, sql, executor.Options{}.WithAccountID(0))
 	if err != nil {
 		return nil, err
 	}
@@ -381,6 +386,7 @@ func queryTempTables(ctx context.Context, service string) ([]tempTableEntry, err
 	res.ReadRows(func(rows int, cols []*vector.Vector) bool {
 		dbs := executor.GetStringRows(cols[0])
 		names := executor.GetStringRows(cols[1])
+		accounts := executor.GetFixedRows[uint32](cols[2])
 		for i, db := range dbs {
 			name := names[i]
 			cn, id, ok := defines.ParseTempTableOwner(db, name)
@@ -390,7 +396,7 @@ func queryTempTables(ctx context.Context, service string) ([]tempTableEntry, err
 			if !ok || (cn != "" && cn != service) {
 				continue
 			}
-			entries = append(entries, tempTableEntry{db: db, name: name, owner: id})
+			entries = append(entries, tempTableEntry{accountID: accounts[i], db: db, name: name, owner: id})
 		}
 		return true
 	})
@@ -404,22 +410,21 @@ func (mo *MOServer) startTempTableGC(interval time.Duration) {
 	}
 	logutil.Infof("temp table gc started")
 	ctx := mo.rm.ctx
-	ticker := time.NewTicker(interval)
 	mo.wg.Add(1)
 	go func() {
 		defer mo.wg.Done()
-		for {
+		// Recover this CN's orphans after a restart without delaying admission.
+		// Subsequent sweeps share the same worker and never overlap.
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for ctx.Err() == nil {
+			if err, _ := ExecuteFuncWithRecover(mo.rm.cleanOrphanTempTables); err != nil && ctx.Err() == nil {
+				logutil.Warnf("temp table gc failed: %v", err)
+			}
 			select {
 			case <-ctx.Done():
-				ticker.Stop()
 				return
 			case <-ticker.C:
-				_, _ = ExecuteFuncWithRecover(func() error {
-					if err := mo.rm.cleanOrphanTempTables(); err != nil {
-						logutil.Warnf("temp table gc failed: %v", err)
-					}
-					return nil
-				})
 			}
 		}
 	}()

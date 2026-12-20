@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -33,7 +34,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
-	"github.com/matrixorigin/matrixone/pkg/iscp"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
 	logpb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
@@ -42,8 +42,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
-	"github.com/matrixorigin/matrixone/pkg/txn/client"
-	"github.com/matrixorigin/matrixone/pkg/txn/clock"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 )
 
@@ -57,10 +55,11 @@ func (s *fakeSession) GetTenantName() string                       { return s.te
 func (s *fakeSession) StatusSession() *status.Session              { return nil }
 func (s *fakeSession) SetSessionRoutineStatus(status string) error { return nil }
 
-// stubExecutor implements executor.SQLExecutor
 type stubExecutor struct {
+	executor.SQLExecutor
 	query func() executor.Result
 	drops []string
+	drop  func(context.Context) error
 }
 
 func (e *stubExecutor) Exec(ctx context.Context, sql string, opts executor.Options) (executor.Result, error) {
@@ -68,23 +67,12 @@ func (e *stubExecutor) Exec(ctx context.Context, sql string, opts executor.Optio
 		return e.query(), nil
 	}
 	e.drops = append(e.drops, sql)
+	if e.drop != nil {
+		return executor.Result{}, e.drop(ctx)
+	}
 	return executor.Result{}, nil
 }
 
-func (e *stubExecutor) ExecTxn(ctx context.Context, execFunc func(txn executor.TxnExecutor) error, opts executor.Options) error {
-	return execFunc(&stubTxnExec{exec: e})
-}
-
-type stubTxnExec struct{ exec *stubExecutor }
-
-func (t *stubTxnExec) Use(db string)                {}
-func (t *stubTxnExec) LockTable(table string) error { return nil }
-func (t *stubTxnExec) Exec(sql string, option executor.StatementOption) (executor.Result, error) {
-	return t.exec.Exec(context.Background(), sql, executor.Options{})
-}
-func (t *stubTxnExec) Txn() client.TxnOperator { return nil }
-
-// buildResult constructs executor.Result with two varchar columns.
 func buildResult(dbs, names []string) executor.Result {
 	mp := mpool.MustNewZeroNoFixed()
 	vecDB := vector.NewVec(types.T_varchar.ToType(), mp)
@@ -95,10 +83,13 @@ func buildResult(dbs, names []string) executor.Result {
 	for _, v := range names {
 		_ = vector.AppendBytes(vecName, []byte(v), false, mp)
 	}
-	bat := batch.NewWithSize(2)
+	accounts := vector.NewVec(types.T_uint32.ToType(), mp)
+	_ = vector.AppendFixedList(accounts, make([]uint32, len(names)), nil, mp)
+	bat := batch.NewWithSize(3)
 	bat.SetRowCount(len(dbs))
 	bat.Vecs[0] = vecDB
 	bat.Vecs[1] = vecName
+	bat.Vecs[2] = accounts
 	return executor.Result{
 		Batches: []*batch.Batch{bat},
 		Mp:      mp,
@@ -187,114 +178,62 @@ func TestCleanOrphanTempTablesMissingLivePeer(t *testing.T) {
 	require.Len(t, exec.drops, 1)
 }
 
-// TestStartTempTableGC_Lifecycle verifies the GC loop runs and can be stopped.
-func TestStartTempTableGC_Lifecycle(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	rt := moruntime.NewRuntime(metadata.ServiceType_CN, "cn-ut-gc", nil, moruntime.WithClock(clock.NewHLCClock(func() int64 { return time.Now().UnixNano() }, time.Duration(0))))
-	moruntime.SetupServiceBasedRuntime("cn-ut-gc", rt)
-
-	// We only care that cleanOrphanTempTables is called.
-	// We mock ExecWithResult to signal via a channel.
-	called := make(chan struct{}, 1)
-	origExecWithResult := iscp.ExecWithResult
-	iscp.ExecWithResult = func(ctx context.Context, sql, cnUUID string, txn client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
-		select {
-		case called <- struct{}{}:
-		default:
-		}
-		// return empty result to avoid further processing/errors in cleanOrphanTempTables
-		return buildResult(nil, nil), nil
-	}
-	defer func() { iscp.ExecWithResult = origExecWithResult }()
-
-	// Setup minimal server
-	ctx, cancel := context.WithCancel(context.Background())
-	rm := &RoutineManager{
-		ctx:            ctx,
-		sessionManager: queryservice.NewSessionManager(),
-	}
-	// Inject a valid executor for the check inside cleanOrphanTempTables
-	rt.SetGlobalVariables(moruntime.InternalSQLExecutor, &stubExecutor{})
-
-	rm.service = "cn-ut-gc"
-	rm.pu = &config.ParameterUnit{
-		StorageEngine: mock_frontend.NewMockEngine(ctrl),
-		TxnClient:     mock_frontend.NewMockTxnClient(ctrl),
-	}
-	mo := &MOServer{rm: rm}
-
-	// Start GC with short interval
-	mo.startTempTableGC(time.Millisecond * 10)
-	defer func() {
-		cancel()
-		mo.wg.Wait()
-	}()
-
-	// valid it runs
-	select {
-	case <-called:
-		// success
-	case <-time.After(time.Second):
-		t.Fatal("GC loop did not run within timeout")
-	}
-
+func TestStartTempTableGC(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		exec := &stubExecutor{query: func() executor.Result {
+			if calls.Add(1) == 1 {
+				panic("startup scan failed")
+			}
+			return executor.Result{}
+		}}
+		rm := newTempGCRoutineManager(t, "gc-loop", exec)
+		rm.ctx, rm.cancel = context.WithCancel(t.Context())
+		mo := &MOServer{rm: rm}
+		mo.startTempTableGC(24 * time.Hour)
+		synctest.Wait()
+		require.Equal(t, int32(1), calls.Load(), "startup sweep must not wait for the first tick")
+		time.Sleep(24 * time.Hour)
+		synctest.Wait()
+		require.Equal(t, int32(2), calls.Load(), "a failed sweep must not stop periodic GC")
+		require.NoError(t, mo.Stop())
+	})
 }
 
-// TestStartTempTableGC_PanicRecovery verifies the GC loop recovers from panics.
-func TestStartTempTableGC_PanicRecovery(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
+func TestStopDrainsTemporaryTableCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const service = "gc-drain"
+		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
+		pu.SV.SetDefaultValues()
+		InitServerLevelVars(service)
+		setPu(service, pu)
+		rm, err := NewRoutineManager(t.Context(), service)
+		require.NoError(t, err)
+		mo := &MOServer{rm: rm}
+		var finished bool
+		exec := &stubExecutor{drop: func(ctx context.Context) error {
+			<-ctx.Done()
+			finished = true
+			return ctx.Err()
+		}}
+		rt := moruntime.DefaultRuntime()
+		rt.SetGlobalVariables(moruntime.InternalSQLExecutor, exec)
+		moruntime.SetupServiceBasedRuntime(service, rt)
+		defer moruntime.CompareAndDeleteServiceBasedRuntime(service, rt)
 
-	rt := moruntime.NewRuntime(metadata.ServiceType_CN, "cn-ut-panic", nil, moruntime.WithClock(clock.NewHLCClock(func() int64 { return time.Now().UnixNano() }, time.Duration(0))))
-	moruntime.SetupServiceBasedRuntime("cn-ut-panic", rt)
+		ses := NewSession(t.Context(), service, &testMysqlWriter{}, nil)
+		ses.setRoutineManager(rm)
+		ses.AddTempTable("db", "a", "physical_a")
+		ses.AddTempTable("db", "b", "physical_b")
+		ses.Close()
+		synctest.Wait()
+		require.Len(t, exec.drops, 1)
+		require.False(t, finished, "ordinary disconnect must not wait on DROP")
 
-	var callCount atomic.Int32
-	recovered := make(chan struct{}, 1)
-
-	origExecWithResult := iscp.ExecWithResult
-	iscp.ExecWithResult = func(ctx context.Context, sql, cnUUID string, txn client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
-		n := callCount.Add(1)
-		if n == 1 {
-			panic("simulated panic in GC")
-		}
-		// Subsequent calls success
-		select {
-		case recovered <- struct{}{}:
-		default:
-		}
-		return buildResult(nil, nil), nil
-	}
-	defer func() { iscp.ExecWithResult = origExecWithResult }()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	rm := &RoutineManager{
-		ctx:            ctx,
-		sessionManager: queryservice.NewSessionManager(),
-	}
-	rt.SetGlobalVariables(moruntime.InternalSQLExecutor, &stubExecutor{})
-
-	rm.service = "cn-ut-panic"
-	rm.pu = &config.ParameterUnit{
-		StorageEngine: mock_frontend.NewMockEngine(ctrl),
-		TxnClient:     mock_frontend.NewMockTxnClient(ctrl),
-	}
-	mo := &MOServer{rm: rm}
-
-	// Start GC
-	mo.startTempTableGC(time.Millisecond * 10)
-	defer func() {
-		cancel()
-		mo.wg.Wait()
-	}()
-
-	// Wait for recovery (second call)
-	select {
-	case <-recovered:
-		// success
-	case <-time.After(time.Second):
-		t.Fatal("GC loop did not recover from panic within timeout")
-	}
-
+		start := time.Now()
+		require.NoError(t, mo.Stop())
+		require.True(t, finished, "stop must join the cancelled DROP")
+		require.Equal(t, tempTableCleanupGrace, time.Since(start))
+		require.Len(t, exec.drops, 1, "do not start another DROP after cancellation")
+	})
 }

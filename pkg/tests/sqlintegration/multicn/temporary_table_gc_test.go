@@ -46,8 +46,8 @@ func TestTemporaryTableGCProtectsOriginalConnections(t *testing.T) {
 	peer, err := cluster.GetCNService(1)
 	require.NoError(t, err)
 	const schema = "temp_gc_multicn"
-	localConn := openTempGCConnection(t, ctx, local)
-	peerConn := openTempGCConnection(t, ctx, peer)
+	localConn := openTempGCConnection(t, ctx, local, "dump")
+	peerConn := openTempGCConnection(t, ctx, peer, "dump")
 	exec := func(conn *sql.Conn, statement string) {
 		t.Helper()
 		_, err := conn.ExecContext(ctx, statement)
@@ -85,7 +85,7 @@ func TestTemporaryTableGCProtectsOriginalConnections(t *testing.T) {
 
 	// Leave two committed physical tables behind when their real SQL session
 	// closes by removing its cleanup aliases after the CREATEs commit.
-	orphanConn := openTempGCConnection(t, ctx, local)
+	orphanConn := openTempGCConnection(t, ctx, local, "dump")
 	exec(orphanConn, "use "+schema)
 	orphanSession, manager := tempGCOwner(t, ctx, local, orphanConn)
 	orphanID := orphanSession.GetUUIDString()
@@ -141,9 +141,9 @@ func TestTemporaryTableGCProtectsOriginalConnections(t *testing.T) {
 	readValue(peerConn, "select v from permanent_t", 303)
 }
 
-func openTempGCConnection(t *testing.T, ctx context.Context, cn embed.ServiceOperator) *sql.Conn {
+func openTempGCConnection(t *testing.T, ctx context.Context, cn embed.ServiceOperator, user string) *sql.Conn {
 	t.Helper()
-	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+	db, err := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, cn.GetServiceConfig().CN.Frontend.Port))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, db.Close()) })
 	db.SetMaxIdleConns(0)
