@@ -35,8 +35,6 @@ import (
 //     that the upstream declaration left implicit, and KEY is the primary key;
 //   - a property defined by an expression or a rename is stored in a base
 //     column of the property's name with the same values;
-//   - an edge pattern without a label carries the disjunction of every edge
-//     label of the graph, which selects the same edge tables;
 //   - a COLUMNS item whose name an earlier item already uses gets an alias,
 //     since MatrixOne, like MySQL for a derived table, rejects duplicate
 //     column names where DuckDB renames them;

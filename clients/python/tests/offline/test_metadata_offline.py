@@ -19,7 +19,51 @@ Offline tests for MatrixOne metadata operations
 import asyncio
 import unittest
 from unittest.mock import Mock, patch, AsyncMock
+
+import pytest
+
 from matrixone.metadata import MetadataManager, AsyncMetadataManager
+
+
+@pytest.mark.parametrize('manager_type', [MetadataManager, AsyncMetadataManager])
+@pytest.mark.parametrize('view', ['brief', 'detail'])
+@pytest.mark.parametrize(
+    'table, tombstones, indexes, conflict',
+    [
+        ('tombstone', True, [], 'tombstone'),
+        ('orders', False, ['other', 'orders'], 'orders'),
+        ('orders', True, ['tombstone'], 'tombstone'),
+    ],
+)
+def test_stats_reject_ambiguous_sources_before_execution(manager_type, view, table, tombstones, indexes, conflict):
+    client = AsyncMock() if manager_type is AsyncMetadataManager else Mock()
+    client.execute.return_value = Mock(fetchall=Mock(return_value=[]))
+    stats = getattr(manager_type(client), f'get_table_{view}_stats')
+    with pytest.raises(ValueError, match=f"Ambiguous statistics key '{conflict}'"):
+        result = stats('demo', table, include_tombstone=tombstones, include_indexes=indexes)
+        if manager_type is AsyncMetadataManager:
+            asyncio.run(result)
+    client.execute.assert_not_called()
+
+
+@pytest.mark.parametrize('manager_type', [MetadataManager, AsyncMetadataManager])
+@pytest.mark.parametrize('view', ['brief', 'detail'])
+@pytest.mark.parametrize('table, index', [('tombstone', 'idx'), ('orders', 'tombstone')])
+def test_stats_allow_unambiguous_tombstone_name(manager_type, view, table, index):
+    def response(count):
+        row = Mock(_mapping=dict(object_name='part', create_ts=0, delete_ts=0, rows_cnt=count))
+        return Mock(fetchall=Mock(return_value=[row]))
+
+    client = AsyncMock() if manager_type is AsyncMetadataManager else Mock()
+    client.execute.side_effect = [response(100), response(7), response(7)]
+    stats = getattr(manager_type(client), f'get_table_{view}_stats')
+    result = stats('demo', table, include_indexes=[index, index])
+    if manager_type is AsyncMetadataManager:
+        result = asyncio.run(result)
+    assert list(result) == [table, index]
+    for key, count in [(table, 100), (index, 7)]:
+        entry = result[key] if view == 'brief' else result[key][0]
+        assert entry['row_cnt'] == count
 
 
 class TestMetadataManager(unittest.TestCase):
