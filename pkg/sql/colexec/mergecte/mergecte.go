@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -74,24 +75,23 @@ func (mergeCTE *MergeCTE) Call(proc *process.Process) (vm.CallResult, error) {
 
 	switch ctr.status {
 	case sendInitial:
-		result, err = vm.ChildrenCall(mergeCTE.GetChildren(0), proc, analyzer)
-		if err != nil {
-			result.Status = vm.ExecStop
-			return result, err
-		}
-
-		if result.Status == vm.ExecYield {
-			return result, nil
-		}
-		if result.Batch == nil {
-			ctr.status = sendLastTag
-		} else {
-			appBat, err := ctr.cacheBatch(proc, analyzer, result.Batch)
+		// A batch without new rows is not sent.
+		for len(ctr.bats) == 0 && ctr.status == sendInitial {
+			result, err = vm.ChildrenCall(mergeCTE.GetChildren(0), proc, analyzer)
 			if err != nil {
 				result.Status = vm.ExecStop
 				return result, err
 			}
-			ctr.bats = append(ctr.bats, appBat)
+
+			if result.Status == vm.ExecYield {
+				return result, nil
+			}
+			if result.Batch == nil {
+				ctr.status = sendLastTag
+			} else if _, err = ctr.addBatch(proc, analyzer, result.Batch); err != nil {
+				result.Status = vm.ExecStop
+				return result, err
+			}
 		}
 
 		fallthrough
@@ -147,24 +147,19 @@ func (mergeCTE *MergeCTE) Call(proc *process.Process) (vm.CallResult, error) {
 						}
 						mergeCTE.ctr.recursiveLevel = nextLevel
 					}
-					appBat, err := ctr.cacheBatch(proc, analyzer, result.Batch)
-					if err != nil {
+					if _, err = ctr.addBatch(proc, analyzer, result.Batch); err != nil {
 						result.Status = vm.ExecStop
 						return result, err
 					}
-					ctr.bats = append(ctr.bats, appBat)
 					break
 				}
 			} else {
-				appBat, err := ctr.cacheBatch(proc, analyzer, result.Batch)
+				added, err := ctr.addBatch(proc, analyzer, result.Batch)
 				if err != nil {
 					result.Status = vm.ExecStop
 					return result, err
 				}
-				if appBat.RowCount() > 0 {
-					mergeCTE.ctr.hasRecursiveRows = true
-				}
-				ctr.bats = append(ctr.bats, appBat)
+				mergeCTE.ctr.hasRecursiveRows = mergeCTE.ctr.hasRecursiveRows || added
 			}
 
 		}
@@ -181,21 +176,51 @@ func (mergeCTE *MergeCTE) Call(proc *process.Process) (vm.CallResult, error) {
 	return result, nil
 }
 
+// addBatch queues the rows of src to be sent, and reports whether it had any.
+// With Distinct these are the rows not seen before. A step over a dense graph
+// finds few of them in each batch, so they are collected in full batches.
+func (ctr *container) addBatch(proc *process.Process, analyzer process.Analyzer, src *batch.Batch) (bool, error) {
+	var insertedRows *bitmap.Bitmap
+	if ctr.hashTable != nil && !src.Last() && !src.IsEmpty() {
+		var err error
+		if insertedRows, err = ctr.filterInsertedRows(proc, src, analyzer); err != nil {
+			return false, err
+		}
+		count := insertedRows.Count()
+		if count == 0 {
+			return false, nil
+		}
+		if ctr.lastQueuedFits(count) {
+			return true, ctr.memory.AppendRows(proc, analyzer, ctr.freeBats, ctr.i-1, src, insertedRows)
+		}
+	}
+	appBat, err := ctr.cacheBatch(proc, analyzer, src, insertedRows)
+	if err != nil {
+		return false, err
+	}
+	ctr.bats = append(ctr.bats, appBat)
+	return appBat.RowCount() > 0, nil
+}
+
+// lastQueuedFits reports whether the last cached batch is still to be sent and
+// has room for count more rows.
+func (ctr *container) lastQueuedFits(count int) bool {
+	if len(ctr.bats) == 0 {
+		return false
+	}
+	last := ctr.bats[len(ctr.bats)-1]
+	return !last.Last() && last == ctr.freeBats[ctr.i-1] && last.RowCount()+count <= colexec.DefaultBatchSize
+}
+
+// cacheBatch copies the selected rows of src, or all of them, to the next slot.
 func (ctr *container) cacheBatch(
 	proc *process.Process,
 	analyzer process.Analyzer,
 	src *batch.Batch,
+	insertedRows *bitmap.Bitmap,
 ) (*batch.Batch, error) {
 	if ctr.i == len(ctr.freeBats) {
 		if err := ctr.admitCachedBatch(proc, len(src.Vecs)); err != nil {
-			return nil, err
-		}
-	}
-	var insertedRows *bitmap.Bitmap
-	if ctr.hashTable != nil && !src.Last() && !src.IsEmpty() {
-		var err error
-		insertedRows, err = ctr.filterInsertedRows(proc, src, analyzer)
-		if err != nil {
 			return nil, err
 		}
 	}
