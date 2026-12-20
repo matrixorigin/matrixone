@@ -184,7 +184,7 @@ func TestNoEvictKnownRefusalDoesNotAdvertiseMemoryFill(t *testing.T) {
 	fs := &S3FS{memCache: cache}
 	v := &IOVector{FilePath: "value", Policy: MemoryCacheNoEvict,
 		Entries: []IOEntry{{Size: 3, CachedDataSize: 3, ToCacheData: CacheOriginalData}}}
-	_, eligible := fs.singleEntryRangeMergeKey(v)
+	_, eligible := fs.fallbackRangeMergeKey(v)
 	require.True(t, eligible)
 	data := cache.AllocateCacheDataWithHint(ctx, 4096, malloc.DoNotReuse)
 	release := sync.OnceFunc(data.Release)
@@ -193,10 +193,10 @@ func TestNoEvictKnownRefusalDoesNotAdvertiseMemoryFill(t *testing.T) {
 	require.NoError(t, cache.Update(ctx, seed, false))
 	release()
 	require.True(t, cache.cannotReserveWithoutEviction(3))
-	_, eligible = fs.singleEntryRangeMergeKey(v)
+	_, eligible = fs.fallbackRangeMergeKey(v)
 	require.False(t, eligible, "a transient read cannot publish to memory for a waiting I/O follower")
 	v.Policy = 0
-	_, eligible = fs.singleEntryRangeMergeKey(v)
+	_, eligible = fs.fallbackRangeMergeKey(v)
 	require.True(t, eligible, "ordinary fills retain their existing eviction permission")
 	cache.Flush(ctx)
 	pending := cache.AllocateCacheDataWithHint(ctx, 4096, malloc.DoNotReuse)
