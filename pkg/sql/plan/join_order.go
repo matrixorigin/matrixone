@@ -264,6 +264,7 @@ func (builder *QueryBuilder) determineJoinOrder(nodeID int32) int32 {
 		fmt.Sprintf("determineJoinOrder:middle (nodeID: %d, leaves: %d, conds: %d)", nodeID, len(leaves), len(conds)))
 	newConds := deduceNewOnList(conds)
 	conds = append(conds, newConds...)
+	leaves, conds = builder.joinRecursiveStep(leaves, conds)
 	vertices := builder.getJoinGraph(leaves, conds)
 
 	subTrees := make([]*plan.Node, 0, len(leaves))
