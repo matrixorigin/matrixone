@@ -134,8 +134,8 @@ func (k *packedKeys) findNulls(vecs []*vector.Vector, start, n int) bool {
 	return true
 }
 
-// insertNulls adds the rows with a NULL to their own table. A key is a byte
-// that tells the NULL columns and the bytes of the other values.
+// insertNulls adds the rows with a NULL to their own table. A key is a bit for
+// every column that tells whether it is NULL, and the bytes of the other values.
 func (k *packedKeys) insertNulls(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
 	if k.nulls == nil {
 		var err error
@@ -150,13 +150,14 @@ func (k *packedKeys) insertNulls(vecs []*vector.Vector, start, n int, inserted *
 			keys[i] = append(keys[i], hashtable.StrKeyPadding[:]...)
 			continue
 		}
-		mask := byte(0)
+		mask := len(keys[i])
+		// At most 24 columns fit in 192 bits, so the mask fits in the padding.
+		keys[i] = append(keys[i], hashtable.StrKeyPadding[:(len(vecs)+7)/8]...)
 		for c, vec := range vecs {
 			if vec.IsNull(uint64(start + i)) {
-				mask |= 1 << c
+				keys[i][mask+c/8] |= 1 << (c % 8)
 			}
 		}
-		keys[i] = append(keys[i], mask)
 		for _, vec := range vecs {
 			if !vec.IsNull(uint64(start + i)) {
 				keys[i] = append(keys[i], vec.GetRawBytesAt(start+i)...)

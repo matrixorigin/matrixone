@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"slices"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
@@ -147,6 +148,59 @@ func TestMergeCTEDistinctPackedKeys(t *testing.T) {
 			require.Zero(t, proc.Mp().CurrNB())
 		})
 	}
+}
+
+// Wide keys tell every NULL column apart: rows that differ only in which of
+// columns 9 and 10 is NULL are two rows, also across batches.
+func TestMergeCTEDistinctWideNullableKeys(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+	require.NoError(t, arg.Prepare(proc))
+	const columns = 10
+	type cell struct {
+		value int16
+		null  bool
+	}
+	batchOf := func(rows ...[columns]cell) *batch.Batch {
+		bat := batch.NewWithSize(columns)
+		for c := range columns {
+			bat.Vecs[c] = vector.NewVec(types.T_int16.ToType(), proc.Mp())
+			for _, row := range rows {
+				require.NoError(t, vector.AppendFixed(bat.Vecs[c], row[c].value, row[c].null, proc.Mp()))
+			}
+		}
+		bat.SetRowCount(len(rows))
+		return bat
+	}
+	row := func(tail ...cell) (r [columns]cell) {
+		for c := range columns - 2 {
+			r[c] = cell{value: 1}
+		}
+		r[columns-2], r[columns-1] = tail[0], tail[1]
+		return r
+	}
+	null, seven := cell{null: true}, cell{value: 7}
+	var kept []string
+	add := func(bat *batch.Batch) {
+		_, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat)
+		require.NoError(t, err)
+		bat.Clean(proc.Mp())
+	}
+	add(batchOf(row(null, seven), row(seven, null), row(null, seven)))
+	require.NotNil(t, arg.ctr.packed)
+	add(batchOf(row(seven, null), row(null, null), row(seven, seven), row(null, seven)))
+	add(batchOf(row(null, null), row(seven, seven)))
+	for _, bat := range arg.ctr.bats {
+		for i := range bat.RowCount() {
+			kept = append(kept, rowKey(bat.Vecs, i))
+		}
+	}
+	require.Len(t, kept, 4, "(NULL, 7), (7, NULL), (NULL, NULL) and (7, 7) once each")
+	require.Len(t, slices.Compact(slices.Sorted(slices.Values(kept))), 4)
+	arg.Free(proc, false, nil)
+	arg.Release()
+	proc.Free()
+	require.Zero(t, proc.Mp().CurrNB())
 }
 
 // The pairs of a closure: from each source, the vertices reached so far.
