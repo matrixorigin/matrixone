@@ -96,7 +96,7 @@ Examples:
             sys.exit(1)
         
         # Create CLI instance and execute command
-        cli = MatrixOneCLI(client)
+        cli = MatrixOneCLI(client, interactive=False)
         try:
             cli.onecmd(args.command)
         except Exception as e:

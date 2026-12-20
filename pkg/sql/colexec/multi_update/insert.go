@@ -321,20 +321,37 @@ func (update *MultiUpdate) check_null_and_insert_table(
 	mainPkPos := updateCtx.InsertCols[1]
 	idxPkVec := inputBatch.Vecs[idxPkPos]
 	mainPkVec := inputBatch.Vecs[mainPkPos]
-	idxPkNulls := inputBatch.Vecs[updateCtx.InsertCols[0]].GetNulls()
+	idxPkNulls := idxPkVec.GetNulls()
+	info := lookupUpdateCtxInfo(update.ctr.updateCtxInfos, updateCtx)
 
 	insertBatch.CleanOnlyData()
-	rowCount := uint64(inputBatch.RowCount())
-	for i := uint64(0); i < rowCount; i++ {
-		if !idxPkNulls.Contains(i) {
-			err = insertBatch.Vecs[0].UnionOne(idxPkVec, int64(i), proc.Mp())
-			if err != nil {
+	rowCount := inputBatch.RowCount()
+	if info.tableType == UpdateUniqueIndexTable {
+		keep := &update.ctr.insertKeep
+		if err = keep.InitWithSize(int64(rowCount), proc.Mp()); err != nil {
+			return err
+		}
+		if !idxPkVec.IsConstNull() {
+			keep.AddRange(0, uint64(rowCount))
+			keep.AndNot(idxPkNulls.GetBitmap())
+		}
+		for insertIdx, inputIdx := range updateCtx.InsertCols {
+			if err = insertBatch.Vecs[insertIdx].UnionByMask(inputBatch.Vecs[inputIdx], keep, proc.Mp()); err != nil {
 				return err
 			}
+		}
+	} else {
+		for i := 0; i < rowCount; i++ {
+			if !idxPkNulls.Contains(uint64(i)) {
+				err = insertBatch.Vecs[0].UnionOne(idxPkVec, int64(i), proc.Mp())
+				if err != nil {
+					return err
+				}
 
-			err = insertBatch.Vecs[1].UnionOne(mainPkVec, int64(i), proc.Mp())
-			if err != nil {
-				return err
+				err = insertBatch.Vecs[1].UnionOne(mainPkVec, int64(i), proc.Mp())
+				if err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -342,16 +359,14 @@ func (update *MultiUpdate) check_null_and_insert_table(
 	newRowCount := insertBatch.Vecs[0].Length()
 	if newRowCount > 0 {
 		insertBatch.SetRowCount(newRowCount)
-		tableType := lookupUpdateCtxInfo(update.ctr.updateCtxInfos, updateCtx).tableType
 		update.addInsertAffectRows(
-			tableType, physicalInsertAffectedRows(updateCtx, uint64(newRowCount)))
-		source := lookupUpdateCtxInfo(update.ctr.updateCtxInfos, updateCtx).Source
+			info.tableType, physicalInsertAffectedRows(updateCtx, uint64(newRowCount)))
 
 		crs := analyzer.GetOpCounterSet()
 		newCtx := perfcounter.AttachS3RequestKey(proc.Ctx, crs)
 		newCtx = update.writeContext(newCtx, targetTableID(updateCtx))
 		err = process.MeasureFilesystemWaitErr(analyzer, func() error {
-			return source.Write(newCtx, insertBatch, lookupUpdateCtxInfo(update.ctr.updateCtxInfos, updateCtx).writeAttrs)
+			return info.Source.Write(newCtx, insertBatch, info.writeAttrs)
 		})
 		if err != nil {
 			return err
