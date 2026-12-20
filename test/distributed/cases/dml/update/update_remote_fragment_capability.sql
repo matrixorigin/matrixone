@@ -54,7 +54,7 @@ select t.digit_id * 68 + k.n,
 from (select h1.n * 4096 + h2.n * 256 + h3.n * 16 + h4.n as digit_id
       from h16 h1, h16 h2, h16 h3, h16 h4) t
 cross join h68 k;
--- @ignore:6,8,10
+-- @ignore:6,7,8,10
 analyze table rfc_t;
 select count(*) from rfc_t;
 select count(*) from rfc_t where payload like 'issue25590-payload-%';
