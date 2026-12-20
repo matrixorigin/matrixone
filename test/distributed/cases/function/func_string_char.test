@@ -72,6 +72,20 @@ set @char_saved_sql_mode = @@sql_mode;
 set sql_mode = '';
 select hex(char(65, 255, 66 using utf8mb4)) as invalid_char;
 show warnings;
+
+# A right-side conversion in a join predicate warns once per matching pair.
+create table char_convert_l (k int);
+create table char_convert_r (k int, s varchar(12));
+insert into char_convert_l values (1), (1), (2);
+insert into char_convert_r values (1, 'A🍵'), (2, 'A');
+select count(*) as matches from char_convert_l l join char_convert_r r
+on l.k = r.k and convert(r.s using utf8mb3) = 'A';
+show warnings;
+select count(*) as matches from char_convert_l l join char_convert_r r
+on l.k = r.k and convert(r.s using utf8mb4) in ('A', 'A🍵');
+show warnings;
+drop table char_convert_l, char_convert_r;
+
 set sql_mode = 'STRICT_TRANS_TABLES';
 select hex(char(65, 255, 66 using utf8mb4)) as invalid_char;
 show warnings;

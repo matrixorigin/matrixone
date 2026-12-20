@@ -519,7 +519,8 @@ func EvaluationCountMatters(overloadID int64) bool {
 	case RANDOM, RANDOM_BYTES, UUID, SYSDATE, SLEEP, CURRVAL, LASTVAL:
 		return true
 	case CONVERT:
-		return index == 1 // CHAR USING can emit a warning for each evaluated row.
+		// Both CONVERT USING and CHAR USING can warn for each evaluated row.
+		return true
 	case UNIX_TIMESTAMP:
 		return index == 0 // only the no-argument overload reads the clock
 	case LOAD_FILE, LOAD_TEXT, ONNX_RUN, CHECK_ASYNC_DATALINK_SOURCE,
