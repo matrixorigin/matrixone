@@ -1,0 +1,380 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+)
+
+// graphSearch finds one shortest path from every vertex of a start table to
+// every vertex it reaches, for a path pattern
+//
+//	ANY SHORTEST (a)-[e]->{n,m}(b)
+//
+// It is a recursive CTE that advances one edge per round:
+//
+//	WITH RECURSIVE search(start, vertex, hops, phase) AS (
+//	    SELECT a.id, a.id, 0, 0 FROM a WHERE <predicate of a>
+//	    UNION DISTINCT
+//	    SELECT s.start, t.id, s.hops + 1, least(s.hops + 1, n)
+//	    FROM search s JOIN e ON e.src = s.vertex JOIN t ON t.id = e.dst
+//	    WHERE <predicate of e> AND s.hops < m)
+//
+// which deduplicates on (start, vertex, phase). Rounds run breadth-first, so
+// the first row of a key has the fewest hops, and the recursion ends when a
+// round reaches nothing new. The phase keeps a vertex first reached in fewer
+// than n hops apart from the same vertex reached in n or more, so that the
+// rows of phase n hold the shortest walks within the bounds. It is left out
+// when n is 0.
+//
+// The edges may connect several vertex tables. A row then has the key columns
+// of every reachable table, NULL except for its own, and the number of its
+// table.
+type graphSearch struct {
+	name        string
+	start       *GraphElementTable
+	tables      []*GraphElementTable // start, then the others in the order they are reached
+	number      map[*GraphElementTable]int
+	steps       []graphSearchStep
+	least, most int // most is negative without an upper bound
+}
+
+// graphSearchStep is one edge table in one direction.
+type graphSearchStep struct {
+	edge    *GraphEdgeTable
+	reverse bool
+}
+
+func (s graphSearchStep) endpoints() (from, to graphEndpoint) {
+	return graphPathHop{edge: s.edge, reverse: s.reverse}.endpoints()
+}
+
+// graphSearchName starts the names of the CTEs and their aliases. No table
+// name of the generated query contains a space.
+const graphSearchName = "any shortest "
+
+const (
+	graphSearchHops  = "hops"
+	graphSearchPhase = "phase"
+	graphSearchTable = "table"
+)
+
+func graphSearchStart(key int) string { return "start_" + strconv.Itoa(key) }
+
+func (s *graphSearch) column(table *GraphElementTable, key int) string {
+	return fmt.Sprintf("vertex_%d_%d", s.number[table], key)
+}
+
+// several reports whether a row has to name its vertex table.
+func (s *graphSearch) several() bool { return len(s.tables) > 1 }
+
+type graphSearchKey struct {
+	path  int
+	start *GraphElementTable
+}
+
+// search returns the search of a path from one start table, which all branches
+// that end in different tables share.
+func (p *graphPatternPlanner) search(ctx context.Context, path int, start *GraphElementTable) (*graphSearch, error) {
+	key := graphSearchKey{path: path, start: start}
+	if s, ok := p.searches[key]; ok {
+		return s, nil
+	}
+	s, err := p.newGraphSearch(ctx, path, start)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.builder.graphBudget.charge(ctx, &p.builder.graphBudget.nodes, s.nodes(), "plan node"); err != nil {
+		return nil, err
+	}
+	const startAlias = "v"
+	filter, err := p.startFilter(ctx, path, start, startAlias)
+	if err != nil {
+		return nil, err
+	}
+	cte, err := p.searchCTE(ctx, path, s, startAlias, filter)
+	if err != nil {
+		return nil, err
+	}
+	p.ctes = append(p.ctes, cte)
+	if p.searches == nil {
+		p.searches = make(map[graphSearchKey]*graphSearch)
+	}
+	p.searches[key] = s
+	return s, nil
+}
+
+// startFilter collects the predicates on the start vertex alone, over the scan
+// alias: that of its element pattern and the conditions of the graph predicate
+// that read no other variable. The search then starts from the vertices that
+// pass. The branches check every predicate again, so one that can't be moved,
+// because it has a subquery or a volatile function, only costs time.
+func (p *graphPatternPlanner) startFilter(ctx context.Context, path int, start *GraphElementTable, alias string) (tree.Expr, error) {
+	source := p.pattern.Paths[path].Source
+	scope := newGraphScope(p.domains)
+	if source.Variable != nil {
+		name := source.Variable.Compare()
+		scope.vars[name] = graphVariable{domain: p.domains[name], alias: alias, table: start}
+	}
+	rewrite := func(e tree.Expr) (tree.Expr, bool, error) {
+		r := graphExprRewriter{ctx: ctx, variables: p.domains, values: graphBranchValues{ctx: ctx, scope: scope}}
+		expr, err := r.rewriteGraphExpr(e)
+		return expr, !r.sawVolatile, err
+	}
+	var filter tree.Expr
+	if source.Where != nil && !p.exprs.deferPredicate[p.offsets[path]] {
+		expr, stable, err := rewrite(source.Where.Expr)
+		if err != nil {
+			return nil, err
+		}
+		if stable {
+			filter = expr
+		}
+	}
+	if where := p.pattern.Where; where != nil && !p.exprs.deferPredicate[len(p.exprs.deferPredicate)-1] {
+		for _, condition := range graphConditions(where.Expr) {
+			// An error means that the condition reads something else.
+			if expr, stable, err := rewrite(condition); err == nil && stable {
+				filter = graphAnd(filter, expr)
+			}
+		}
+	}
+	return filter, nil
+}
+
+// graphConditions splits a predicate at its top-level ANDs.
+func graphConditions(e tree.Expr) []tree.Expr {
+	switch v := e.(type) {
+	case *tree.AndExpr:
+		return append(graphConditions(v.Left), graphConditions(v.Right)...)
+	case *tree.ParenExpr:
+		return graphConditions(v.Expr)
+	}
+	return []tree.Expr{e}
+}
+
+// newGraphSearch collects the edge and vertex tables reachable from start over
+// the edges of a hop pattern.
+func (p *graphPatternPlanner) newGraphSearch(ctx context.Context, path int, start *GraphElementTable) (*graphSearch, error) {
+	hop := &p.pattern.Paths[path].Hops[0]
+	s := &graphSearch{
+		name:   graphSearchName + strconv.Itoa(path) + " from " + start.alias,
+		start:  start,
+		tables: []*GraphElementTable{start},
+		number: map[*GraphElementTable]int{start: 0},
+		least:  int(max(hop.Quantifier.Min, 0)),
+		most:   int(hop.Quantifier.Max),
+	}
+	budget := p.builder.graphBudget
+	for i := 0; i < len(s.tables); i++ {
+		for _, edge := range p.positions[p.offsets[path]+1].edges {
+			for _, reverse := range [...]bool{false, true} {
+				if (reverse && hop.Direction == tree.GraphOutgoing) || (!reverse && hop.Direction == tree.GraphIncoming) {
+					continue
+				}
+				if err := budget.charge(ctx, &budget.extensions, 1, "candidate inspection"); err != nil {
+					return nil, err
+				}
+				step := graphSearchStep{edge: edge, reverse: reverse}
+				from, to := step.endpoints()
+				if from.vertex != s.tables[i] {
+					continue
+				}
+				s.steps = append(s.steps, step)
+				if _, seen := s.number[to.vertex]; !seen {
+					s.number[to.vertex] = len(s.tables)
+					s.tables = append(s.tables, to.vertex)
+				}
+			}
+		}
+	}
+	return s, nil
+}
+
+// reaches reports whether a path of the search can end in a table.
+func (s *graphSearch) reaches(table *GraphElementTable) bool {
+	if s.least == 0 && table == s.start {
+		return true
+	}
+	for _, step := range s.steps {
+		if _, to := step.endpoints(); to.vertex == table {
+			return true
+		}
+	}
+	return false
+}
+
+// nodes is the general number of plan nodes of the CTE: a scan, filter and
+// projection for the anchor, and for every step two scans, two joins, a
+// recursive scan, a filter and a projection.
+func (s *graphSearch) nodes() int { return 4 + 7*len(s.steps) }
+
+// row builds the select list of the anchor or of a member that arrives in
+// table. start and vertex read the key columns of the two ends.
+func (s *graphSearch) row(table *GraphElementTable, start, vertex func(key int) tree.Expr, hops, phase tree.Expr) tree.SelectExprs {
+	var row tree.SelectExprs
+	add := func(e tree.Expr) { row = append(row, tree.SelectExpr{Expr: e}) }
+	for i := range s.start.key {
+		add(start(i))
+	}
+	if s.several() {
+		add(graphInt(s.number[table]))
+	}
+	for _, t := range s.tables {
+		for i, key := range t.key {
+			if t == table {
+				add(vertex(i))
+				continue
+			}
+			typ := t.columns[key].typ
+			typ.Table, typ.AutoIncr, typ.NotNullable = "", false, false
+			add(&graphPropertyNull{UnresolvedName: graphColumn(t.alias, key), typ: typ})
+		}
+	}
+	add(hops)
+	if s.least > 0 {
+		add(phase)
+	}
+	return row
+}
+
+// searchCTE builds the recursive CTE. filter is the predicate of the start vertex
+// over the scan startAlias, or nil.
+func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphSearch, startAlias string, filter tree.Expr) (*tree.CTE, error) {
+	hop := &p.pattern.Paths[path].Hops[0]
+	const row, edgeAlias, vertexAlias = "r", "e", "v"
+	ends := func(alias string, table *GraphElementTable) func(int) tree.Expr {
+		return func(key int) tree.Expr { return graphColumn(alias, table.key[key]) }
+	}
+	clause := func(exprs tree.SelectExprs, from tree.TableExpr, where tree.Expr) *tree.SelectClause {
+		c := &tree.SelectClause{From: &tree.From{Tables: tree.TableExprs{from}}, Exprs: exprs}
+		if where != nil {
+			c.Where = &tree.Where{Type: tree.AstWhere, Expr: where}
+		}
+		return c
+	}
+	var body tree.SelectStatement = clause(
+		s.row(s.start, ends(startAlias, s.start), ends(startAlias, s.start), graphInt(0), graphInt(0)),
+		p.scan(s.start, startAlias), filter)
+
+	next := tree.NewBinaryExpr(tree.PLUS, graphColumn(row, graphSearchHops), graphInt(1))
+	phase := tree.Expr(graphInt(s.least))
+	if s.least > 1 {
+		phase = tree.NewCaseExpr(nil, []*tree.When{tree.NewWhen(tree.NewComparisonExpr(tree.LESS_THAN, next, phase), next)}, phase)
+	}
+	for _, step := range s.steps {
+		from, to := step.endpoints()
+		edge := graphVariable{alias: edgeAlias, table: &step.edge.GraphElementTable}
+		var leave tree.Expr
+		if s.several() {
+			leave = tree.NewComparisonExpr(tree.EQUAL, graphColumn(row, graphSearchTable), graphInt(s.number[from.vertex]))
+		}
+		for i, column := range from.columns {
+			leave = graphAnd(leave, tree.NewComparisonExpr(tree.EQUAL, graphColumn(row, s.column(from.vertex, i)), graphColumn(edgeAlias, column)))
+		}
+		reached := graphVariable{alias: vertexAlias, table: to.vertex}
+		tables := graphJoin(tree.NewAliasedTableExpr(graphCTEName(s.name), row, nil), p.scan(edge.table, edgeAlias), leave)
+		tables = graphJoin(tables, p.scan(to.vertex, vertexAlias), graphEndpointCondition(to, reached, edge))
+
+		var where tree.Expr
+		if s.most >= 0 {
+			where = tree.NewComparisonExpr(tree.LESS_THAN, graphColumn(row, graphSearchHops), graphInt(s.most))
+		}
+		if hop.Edge.Where != nil {
+			scope := newGraphScope(p.domains)
+			if hop.Edge.Variable != nil {
+				name := hop.Edge.Variable.Compare()
+				edge.domain = p.domains[name]
+				scope.vars[name] = edge
+			}
+			expr, err := scope.rewrite(ctx, hop.Edge.Where.Expr)
+			if err != nil {
+				return nil, err
+			}
+			where = graphAnd(where, expr)
+		}
+		start := func(key int) tree.Expr { return graphColumn(row, graphSearchStart(key)) }
+		member := clause(s.row(to.vertex, start, ends(vertexAlias, to.vertex), next, phase), tables, where)
+		body = tree.NewUnionClause(tree.UNION, body, member, false)
+	}
+
+	cte := &tree.CTE{Name: &tree.AliasClause{Alias: tree.Identifier(s.name)}, Stmt: &tree.Select{Select: body}}
+	column := func(name string, key bool) {
+		if key {
+			cte.DedupKeys = append(cte.DedupKeys, int32(len(cte.Name.Cols)))
+		}
+		cte.Name.Cols = append(cte.Name.Cols, tree.Identifier(name))
+	}
+	for i := range s.start.key {
+		column(graphSearchStart(i), true)
+	}
+	if s.several() {
+		column(graphSearchTable, true)
+	}
+	for _, t := range s.tables {
+		for i := range t.key {
+			column(s.column(t, i), true)
+		}
+	}
+	column(graphSearchHops, false)
+	if s.least > 0 {
+		column(graphSearchPhase, true)
+	}
+	if len(s.steps) == 0 {
+		// Only the start vertices themselves: nothing to recurse into.
+		cte.DedupKeys = nil
+	}
+	return cte, nil
+}
+
+// departure joins the rows of the search, under alias, to the scan of the start.
+func (s *graphSearch) departure(alias string, start graphVariable) tree.Expr {
+	var on tree.Expr
+	for i, key := range s.start.key {
+		on = graphAnd(on, tree.NewComparisonExpr(tree.EQUAL, graphColumn(start.alias, key), graphColumn(alias, graphSearchStart(i))))
+	}
+	return on
+}
+
+// arrival joins them to the scan of the end, and keeps the paths within the
+// lower bound.
+func (s *graphSearch) arrival(alias string, end graphVariable) tree.Expr {
+	var on tree.Expr
+	if s.several() {
+		on = tree.NewComparisonExpr(tree.EQUAL, graphColumn(alias, graphSearchTable), graphInt(s.number[end.table]))
+	}
+	for i, key := range end.table.key {
+		on = graphAnd(on, tree.NewComparisonExpr(tree.EQUAL, graphColumn(end.alias, key), graphColumn(alias, s.column(end.table, i))))
+	}
+	if s.least > 0 {
+		on = graphAnd(on, tree.NewComparisonExpr(tree.EQUAL, graphColumn(alias, graphSearchPhase), graphInt(s.least)))
+	}
+	return on
+}
+
+// graphPathAlias names the search of a path in a branch.
+func graphPathAlias(path int) string { return "path " + strconv.Itoa(path) }
+
+func graphCTEName(name string) *tree.TableName {
+	return tree.NewTableName(tree.Identifier(name), tree.ObjectNamePrefix{}, nil)
+}
+
+func graphJoin(left, right tree.TableExpr, on tree.Expr) tree.TableExpr {
+	return &tree.JoinTableExpr{JoinType: tree.JOIN_TYPE_INNER, Left: left, Right: right, Cond: &tree.OnJoinCond{Expr: on}}
+}

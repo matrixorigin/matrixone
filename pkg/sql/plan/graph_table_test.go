@@ -384,6 +384,57 @@ func TestGraphTablePathLength(t *testing.T) {
 	}
 }
 
+// A search for shortest paths is a recursive CTE that keeps the first row of
+// every pair of ends.
+func TestGraphTableAnyShortestPlan(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL, graphReportsDDL, graphPersonDDL, graphCompanyDDL, graphOwnsDDL, graphHoldsDDL)
+	registerGraph(t, compiler, graphSplitDecl)
+	registerGraph(t, compiler, graphOwnershipDecl)
+	search := func(graph, match string) (*pb.Query, *pb.Node) {
+		p, err := buildGraphPlan(t, compiler, "select * from graph_table("+graph+" match "+match+")")
+		require.NoError(t, err, match)
+		var found []*pb.Node
+		for _, node := range reachableNodes(p.GetQuery()) {
+			if node.NodeType == pb.Node_RECURSIVE_CTE {
+				found = append(found, node)
+			}
+		}
+		require.Len(t, found, 1, match)
+		return p.GetQuery(), found[0]
+	}
+	// The start, the vertex, and no phase for a lower bound of zero.
+	_, cte := search("split_graph", "p = any shortest (a)-[is reports_to]->*(b) columns (a.name as a, b.name as b, path_length(p) as n)")
+	require.True(t, cte.RecursiveUnionDistinct)
+	require.Len(t, cte.RecursiveDedupKey, 2)
+	require.Len(t, cte.SourceStep, 2)
+	// A lower bound adds the phase, and each direction its own member.
+	_, cte = search("split_graph", "p = any shortest (a)-[is reports_to]-+(b) columns (a.name as a, b.name as b, path_length(p) as n)")
+	require.Len(t, cte.RecursiveDedupKey, 3)
+	require.Len(t, cte.SourceStep, 3)
+	// Persons and companies: the start, the table, the key of each, the phase.
+	q, cte := search("ownership", "any shortest (a is human)-[is owns]->+(b) columns (a.name as a, b.name as b)")
+	require.Len(t, cte.RecursiveDedupKey, 5)
+	// owns from a person, holds from a company, but no edge back to a person.
+	require.Len(t, cte.SourceStep, 3)
+	require.Zero(t, countNodes(q, pb.Node_UNION_ALL))
+
+	// Predicates on the start alone also filter the scan the search starts from.
+	starts := func(match string) (filtered int) {
+		q, _ := search("split_graph", match+" columns (a.name as a, b.name as b)")
+		for _, node := range reachableNodes(q) {
+			if node.NodeType == pb.Node_TABLE_SCAN && node.TableDef.Name == "pgq_employee" && len(node.FilterList) > 0 {
+				filtered++
+			}
+		}
+		return filtered
+	}
+	require.Equal(t, 2, starts("any shortest (a where a.name = 'x')-[is reports_to]->*(b)"))
+	require.Equal(t, 2, starts("any shortest (a)-[is reports_to]->*(b) where a.name = 'x'"))
+	require.Equal(t, 3, starts("any shortest (a)-[is reports_to]->*(b) where (a.name = 'x' and b.name = 'y')"))
+	require.Equal(t, 1, starts("any shortest (a)-[is reports_to]->*(b) where b.name = 'y'"))
+	require.Equal(t, 1, starts("any shortest (a where rand() < 0.5 and a.name = 'x')-[is reports_to]->*(b)"))
+}
+
 func TestGraphTableLabelExpansion(t *testing.T) {
 	compiler := newGraphTestCompiler(t, graphPersonDDL, graphCompanyDDL, graphOwnsDDL, graphHoldsDDL)
 	registerGraph(t, compiler, graphOwnershipDecl)
@@ -547,9 +598,15 @@ func TestGraphTableRejectsInvalidPatterns(t *testing.T) {
 		{"unbounded quantifier of a later path", "select * from graph_table(org_graph match (a), (a)-[is reports_to]->*(b) columns (b.name as n))", "quantifier * without an upper bound"},
 		{"non-local element predicate across paths", "select * from graph_table(org_graph match (a), (b where b.name = a.name) columns (b.name as n))", "another element's variable a"},
 		{"vertex and edge variable across paths", "select * from graph_table(org_graph match (a)-[e is reports_to]->(b), (e) columns (b.name as n))", "both a vertex and an edge"},
-		{"unbounded quantifier", "select * from graph_table(org_graph match (a)-[is reports_to]->+(b) columns (b.name as n))", "quantifier + without an upper bound"},
+		{"unbounded quantifier", "select * from graph_table(org_graph match (a)-[is reports_to]->+(b) columns (b.name as n))", "quantifier + without an upper bound needs ANY SHORTEST"},
 		{"quantifier without an upper bound", "select * from graph_table(org_graph match (a)-[is reports_to]->{2,}(b) columns (b.name as n))", "quantifier {2,} without an upper bound"},
 		{"quantifier above the limit", "select * from graph_table(org_graph match (a)-[is reports_to]->{1,11}(b) columns (b.name as n))", "quantifier {1,11}: the upper bound must be at most 10"},
+		{"reversed bounds of a search", "select * from graph_table(org_graph match any shortest (a)-[is reports_to]->{3,2}(b) columns (b.name as n))", "quantifier {3,2}: the upper bound must be at least 1 and at least the lower bound"},
+		{"search without a quantifier", "select * from graph_table(org_graph match any shortest (a)-[is reports_to]->(b) columns (b.name as n))", "ANY SHORTEST over anything but one quantified edge pattern"},
+		{"search over two hops", "select * from graph_table(org_graph match any shortest (a)-[is reports_to]->*(b)-[is reports_to]->(c) columns (b.name as n))", "ANY SHORTEST over anything but one quantified edge pattern"},
+		{"search over a vertex", "select * from graph_table(org_graph match any shortest (a) columns (a.name as n))", "ANY SHORTEST over anything but one quantified edge pattern"},
+		{"subquery on the edge of a search", "select * from graph_table(org_graph match any shortest (a)-[e is reports_to where exists (select 1)]->*(b) columns (b.name as n))", "subquery in the predicate of a quantified edge pattern"},
+		{"edge of a search in COLUMNS", "select * from graph_table(org_graph match any shortest (a)-[e is reports_to]->*(b) columns (e.id as n))", "reference to e outside its quantified edge pattern"},
 		{"reversed quantifier", "select * from graph_table(org_graph match (a)-[is reports_to]->{3,2}(b) columns (b.name as n))", "quantifier {3,2}: the upper bound must be at least 1 and at least the lower bound"},
 		{"quantifier of zero", "select * from graph_table(org_graph match (a)-[is reports_to]->{0}(b) columns (b.name as n))", "quantifier {0}: the upper bound must be at least 1"},
 		{"repeated edge in COLUMNS", "select * from graph_table(org_graph match (a)-[e is reports_to]->{1,2}(b) columns (e.id as n))", "reference to e outside its quantified edge pattern"},

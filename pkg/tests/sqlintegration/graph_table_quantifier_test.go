@@ -16,6 +16,7 @@ package sqlintegration
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
@@ -77,9 +78,45 @@ func countWalks(vertices []string, edges []walkEdge, s walkStep) map[walkKey]int
 	return found
 }
 
-// A bounded quantifier returns one row per walk. The expected walks are
-// enumerated edge by edge, independently of the plan.
-func TestGraphTableBoundedQuantifiers(t *testing.T) {
+// shortestWalks gives the length of the shortest walk of at least s.least edges
+// between every pair of vertices, from the sets of vertices that are exactly
+// one, two, three edges away. max is negative without an upper bound.
+func shortestWalks(vertices []string, edges []walkEdge, s walkStep) map[walkKey]int {
+	one := s
+	one.least, one.max = 1, 1
+	next := make(map[string][]string)
+	for walk := range countWalks(vertices, edges, one) {
+		next[walk.from] = append(next[walk.from], walk.to)
+	}
+	// A shortest walk repeats no vertex once it has its least edges.
+	last := s.least + len(vertices)
+	if s.max >= 0 {
+		last = min(last, s.max)
+	}
+	found := make(map[walkKey]int)
+	for _, start := range vertices {
+		seen, at := make(map[string]bool), map[string]bool{start: true}
+		for length := 0; length <= last; length++ {
+			after := make(map[string]bool)
+			for v := range at {
+				if length >= s.least && !seen[v] {
+					seen[v] = true
+					found[walkKey{start, v, length}] = 1
+				}
+				for _, to := range next[v] {
+					after[to] = true
+				}
+			}
+			at = after
+		}
+	}
+	return found
+}
+
+// walkGraph runs a test over a graph of towns and islands.
+func walkGraph(t *testing.T, database string, test func(ctx context.Context, conn *sql.Conn, vertices []string, edges []walkEdge)) {
+
+	t.Helper()
 	towns, islands := []string{"t1", "t2", "t3", "t4"}, []string{"i1", "i2"}
 	edges := []walkEdge{
 		// A cycle of three towns, a parallel road, a loop and a dead end.
@@ -93,7 +130,6 @@ func TestGraphTableBoundedQuantifiers(t *testing.T) {
 		require.NoError(t, err)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		const database = "pgq_quantifier"
 		conn := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+database)
 		setup := []string{"create database " + database, "use " + database}
@@ -114,7 +150,38 @@ func TestGraphTableBoundedQuantifiers(t *testing.T) {
 			edgeTable("road", "town", "town", "properties (length)")+", "+edgeTable("ferry", "town", "island", "no properties")+", "+edgeTable("back", "island", "town", "no properties")+")")
 		pgExec(t, ctx, conn, setup...)
 
-		all := append(append([]string{}, towns...), islands...)
+		test(ctx, conn, append(append([]string{}, towns...), islands...), edges)
+	})
+}
+
+// compareWalks checks an edge pattern between two vertices, with and without a
+// filter on the start, from a vertex to itself, and to one vertex table.
+func compareWalks(t *testing.T, ctx context.Context, conn *sql.Conn, search, edge string, want map[walkKey]int) {
+	t.Helper()
+	for _, end := range []struct{ match, where string }{
+		{"(a)" + edge + "(b)", ""}, {"(a)" + edge + "(b)", " where a.name = 't1'"}, {"(a is town)" + edge + "(a)", ""}, {"(a)" + edge + "(b is island)", ""}, {"(a where a.name = 't3')" + edge + "(b)", ""},
+	} {
+		loop, toIsland := strings.HasSuffix(end.match, "(a)"), strings.HasSuffix(end.match, "island)")
+		rows := []string{}
+		for walk, n := range want {
+			if (end.where != "" && walk.from != "t1") || (strings.Contains(end.match, "'t3'") && walk.from != "t3") ||
+				(loop && (walk.from != walk.to || walk.from[0] != 't')) || (toIsland && walk.to[0] != 'i') {
+				continue
+			}
+			rows = append(rows, fmt.Sprintf("%s|%s|%d|%d", walk.from, walk.to, walk.length, n))
+		}
+		last := "b.name"
+		if loop {
+			last = "a.name"
+		}
+		require.ElementsMatch(t, rows, graphRows(t, ctx, conn, "select x, y, edges, count(*) from graph_table(map match p = "+search+end.match+end.where+" columns (a.name as x, "+last+" as y, path_length(p) as edges)) g group by x, y, edges"), search+end.match+end.where)
+	}
+}
+
+// A bounded quantifier returns one row per walk. The expected walks are
+// enumerated edge by edge, independently of the plan.
+func TestGraphTableBoundedQuantifiers(t *testing.T) {
+	walkGraph(t, "pgq_quantifier", func(ctx context.Context, conn *sql.Conn, all []string, edges []walkEdge) {
 		for _, tc := range []struct {
 			edge string
 			walk walkStep
@@ -130,23 +197,49 @@ func TestGraphTableBoundedQuantifiers(t *testing.T) {
 			{"-{2}", walkStep{either: true, least: 2, max: 2}},
 		} {
 			t.Run(tc.edge, func(t *testing.T) {
-				want := countWalks(all, edges, tc.walk)
-				for _, end := range []struct{ match, where string }{{"(a)" + tc.edge + "(b)", ""}, {"(a)" + tc.edge + "(b)", " where a.name = 't1'"}, {"(a is town)" + tc.edge + "(a)", ""}, {"(a)" + tc.edge + "(b is island)", ""}} {
-					var rows []string
-					for walk, n := range want {
-						loop, toIsland := strings.HasSuffix(end.match, "(a)"), strings.HasSuffix(end.match, "island)")
-						if (end.where != "" && walk.from != "t1") || (loop && (walk.from != walk.to || walk.from[0] != 't')) || (toIsland && walk.to[0] != 'i') {
-							continue
-						}
-						rows = append(rows, fmt.Sprintf("%s|%s|%d|%d", walk.from, walk.to, walk.length, n))
-					}
-					last := "b.name"
-					if strings.HasSuffix(end.match, "(a)") {
-						last = "a.name"
-					}
-					require.ElementsMatch(t, rows, graphRows(t, ctx, conn, "select x, y, edges, count(*) from graph_table(map match p = "+end.match+end.where+" columns (a.name as x, "+last+" as y, path_length(p) as edges)) g group by x, y, edges"), end.match+end.where)
-				}
+				compareWalks(t, ctx, conn, "", tc.edge, countWalks(all, edges, tc.walk))
 			})
 		}
+	})
+}
+
+// ANY SHORTEST returns one row for every pair of vertices connected within the
+// bounds, and ends on cycles without an upper bound.
+func TestGraphTableAnyShortest(t *testing.T) {
+	walkGraph(t, "pgq_shortest", func(ctx context.Context, conn *sql.Conn, all []string, edges []walkEdge) {
+		for _, tc := range []struct {
+			edge string
+			walk walkStep
+		}{
+			{"-[is road]->*", walkStep{table: "road", max: -1}},
+			{"-[is road]->+", walkStep{table: "road", least: 1, max: -1}},
+			{"<-[is road]-+", walkStep{table: "road", reverse: true, least: 1, max: -1}},
+			{"-[is road]-*", walkStep{table: "road", either: true, max: -1}},
+			// The shortest walk of at least two edges can be longer than the
+			// shortest one, and can pass its end on the way.
+			{"-[is road]->{2,}", walkStep{table: "road", least: 2, max: -1}},
+			{"-[is road]->{3,4}", walkStep{table: "road", least: 3, max: 4}},
+			{"-[is road]->{,2}", walkStep{table: "road", max: 2}},
+			{"-[e is road where e.length < 5]->+", walkStep{table: "road", shorter: 5, least: 1, max: -1}},
+			// Paths over several edge and vertex tables.
+			{"->*", walkStep{max: -1}},
+			{"->+", walkStep{least: 1, max: -1}},
+			{"-+", walkStep{either: true, least: 1, max: -1}},
+			{"<-{2,3}", walkStep{reverse: true, least: 2, max: 3}},
+		} {
+			t.Run(tc.edge, func(t *testing.T) {
+				compareWalks(t, ctx, conn, "any shortest ", tc.edge, shortestWalks(all, edges, tc.walk))
+			})
+		}
+		// Beside another path, and in a subquery of the outer statement.
+		require.ElementsMatch(t, []string{"t1|i1|1", "t3|i1|2", "t2|i1|3", "t4|i1|1"}, graphRows(t, ctx, conn,
+			"select * from graph_table(map match p = any shortest (a is town)->+(i is island), (x is town)-[is ferry]->(i) where x.name = 't1' columns (a.name as a, i.name as i, path_length(p) as n))"))
+		require.Equal(t, []string{"t3"}, graphRows(t, ctx, conn,
+			"select name from town where name in (select b from graph_table(map match p = any shortest (a is town)-[is road]->*(b is town) where a.name = 't1' and path_length(p) = 2 columns (b.name as b)))"))
+		require.Equal(t, []string{"6|1|11"}, graphRows(t, ctx, conn,
+			"select * from graph_table(map match p = any shortest (a)->*(b) where a.name = 't1' columns (count(*) as reached, count(distinct a.name) as starts, sum(path_length(p)) as total))"))
+		// A temporary table named like an edge table does not stand in for it.
+		pgExec(t, ctx, conn, "create temporary table road (id int primary key, src varbinary(8), dst varbinary(8), length int)")
+		require.Equal(t, []string{"4"}, graphRows(t, ctx, conn, "select count(*) from graph_table(map match any shortest (a where a.name = 't1')-[is road]->*(b) columns (b.name as b))"))
 	})
 }
