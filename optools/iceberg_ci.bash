@@ -588,6 +588,35 @@ PY
   log "report artifacts verified under $dir"
 }
 
+selftest_blank_sql() (
+  cd "$1"
+  cat >blank.json <<'JSON'
+[
+  {
+    "id": "blank-query",
+    "engines": [
+      {"name": "mo", "command_template": "touch started # {sql}", "sql": " select 1 "},
+      {"name": "ref", "command_template": "printf '%s' {sql}", "sql": " \t\n"}
+    ]
+  }
+]
+JSON
+  local runner=(python3 "${ROOT_DIR}/optools/iceberg_external_runner.py"
+    --profile selftest --scenario-file blank.json --report-dir blank-report)
+  local mode output status
+  for mode in execute validate; do
+    if [[ "$mode" == validate ]]; then
+      runner+=(--validate-only)
+    fi
+    status=0
+    output="$("${runner[@]}" 2>&1)" || status=$?
+    [[ "$status" == 1 && "$output" == *"blank-query engine ref sql must not be whitespace-only"* ]] ||
+      die "unexpected blank SQL result ($mode, exit $status): $output"
+    [[ ! -e started && ! -e blank-report ]] || die "external runner started before validating all queries"
+  done
+  rm -f blank.json
+)
+
 selftest_external_runner() {
   local tmp_dir="${REPORT_DIR}/external-runner-selftest"
   local scenario_file="${tmp_dir}/scenarios.json"
@@ -653,6 +682,7 @@ JSON
   else
     unset MO_ICEBERG_EXTERNAL_EXPECTED_TESTS
   fi
+  selftest_blank_sql "$tmp_dir"
 }
 
 external_expected_tests_for_profile() {
