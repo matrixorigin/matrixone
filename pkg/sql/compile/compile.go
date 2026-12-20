@@ -2245,6 +2245,11 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 		if err != nil {
 			return nil, err
 		}
+		if lookedUp, err := c.compileRecursiveLookupJoin(node, nodes, curNodeIdx, left); err != nil {
+			return nil, err
+		} else if lookedUp {
+			return c.compileSort(node, left), nil
+		}
 		right, err = c.compilePlanScope(step, node.Children[1], nodes)
 		if err != nil {
 			return nil, err
