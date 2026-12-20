@@ -6717,3 +6717,118 @@ func TestExactSnapshotLockScope(t *testing.T) {
 		require.False(t, requiresExactLockingReadRows("app", table, lockpb.LockMode_Shared))
 	}
 }
+
+func TestLeftJoinOnCorrelatedScalarMax(t *testing.T) {
+	compileCtx := NewMockCompilerContext(true)
+	const from = " FROM nation a LEFT JOIN nation b ON "
+	const maxByRegion = "(SELECT MAX(z.n_nationkey) FROM nation z WHERE z.n_regionkey = a.n_regionkey)"
+	stmt, err := mysql.ParseOne(compileCtx.GetContext(), "SELECT a.n_nationkey, b.n_nationkey"+from+
+		"("+maxByRegion+" = b.n_nationkey AND b.n_nationkey <> 12)", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	builder := NewQueryBuilder(plan.Query_SELECT, compileCtx, false, false)
+	bindCtx := NewBindContext(builder, nil)
+	rootID, err := builder.bindSelect(stmt.(*tree.Select), bindCtx, true)
+	require.NoError(t, err)
+	require.Len(t, bindCtx.headings, 2)
+	require.Len(t, bindCtx.bindings, 2)
+
+	nodes := builder.qry.Nodes
+	proj := nodes[rootID]
+	require.Equal(t, plan.Node_PROJECT, proj.NodeType)
+	require.Len(t, proj.ProjectList, 2)
+	require.Len(t, proj.Children, 1)
+
+	outer := nodes[proj.Children[0]]
+	require.Equal(t, plan.Node_JOIN, outer.NodeType)
+	require.Equal(t, plan.Node_LEFT, outer.JoinType)
+	require.Len(t, outer.OnList, 2)
+	require.Len(t, outer.Children, 2)
+	require.Equal(t, plan.Node_TABLE_SCAN, nodes[outer.Children[1]].NodeType)
+	require.Greater(t, outer.NodeId, outer.Children[0])
+	require.Greater(t, outer.NodeId, outer.Children[1])
+
+	lookup := nodes[outer.Children[0]]
+	require.Equal(t, plan.Node_JOIN, lookup.NodeType)
+	require.Equal(t, plan.Node_LEFT, lookup.JoinType)
+	require.Len(t, lookup.OnList, 1)
+	require.Equal(t, plan.Node_TABLE_SCAN, nodes[lookup.Children[0]].NodeType)
+	for _, node := range []*plan.Node{lookup, outer} {
+		for _, cond := range node.OnList {
+			require.False(t, hasSubquery(cond))
+			require.False(t, hasCorrCol(cond))
+		}
+	}
+
+	// Both operands of the lowered comparison come from the corresponding
+	// children. The additional ON condition still sees the right input.
+	lookupTag := nodes[lookup.Children[1]].BindingTags[0]
+	rightTag := nodes[outer.Children[1]].BindingTags[0]
+	equal := outer.OnList[0].GetF()
+	require.NotNil(t, equal)
+	require.True(t, IsEqualFunc(equal.Func.Obj))
+	require.Equal(t, lookupTag, equal.Args[0].GetCol().RelPos)
+	require.Equal(t, rightTag, equal.Args[1].GetCol().RelPos)
+	require.True(t, HasTag(outer.OnList[1], rightTag))
+
+	// A locking query still owns lock targets reached through a derived
+	// table, even though the derived binder clears its local lock state.
+	const derived = "SELECT * FROM (SELECT a.n_nationkey AS aid, b.n_nationkey AS bid" +
+		from + "b.n_nationkey = " + maxByRegion + ") d"
+	mock := NewMockOptimizer(false)
+	t.Run("ordinary derived table", func(t *testing.T) {
+		p, err := runOneStmt(mock, t, derived)
+		require.NoError(t, err)
+		require.NotNil(t, p)
+	})
+	for _, lock := range []string{"FOR UPDATE", "FOR SHARE"} {
+		t.Run("derived table "+lock, func(t *testing.T) {
+			p, err := runOneStmt(mock, t, derived+" "+lock)
+			require.Nil(t, p)
+			require.ErrorContains(t, err, "subquery in JOIN condition")
+		})
+	}
+
+	// PREPARE must reject an outer reference anywhere in the rewritten ON,
+	// including a conjunct bound before the scalar lookup was inserted.
+	const nested = "SELECT x.n_nationkey, (SELECT count(b.n_nationkey)" + from
+	const match = "b.n_nationkey = " + maxByRegion
+	const outerRef = "a.n_nationkey = x.n_nationkey"
+	for _, on := range []string{match + " AND " + outerRef, outerRef + " AND " + match} {
+		sql := nested + on + ") FROM nation x"
+		stmt, err := mysql.ParseOne(compileCtx.GetContext(), sql, 1)
+		require.NoError(t, err, sql)
+		p, err := BuildPlan(compileCtx, stmt, true)
+		stmt.Free()
+		require.Nil(t, p, sql)
+		require.ErrorContains(t, err, "subquery in JOIN condition", sql)
+	}
+
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"uncorrelated", from + "b.n_nationkey = (SELECT MAX(z.n_nationkey) FROM nation z)"},
+		{"right only", from + "b.n_nationkey = (SELECT MAX(z.n_nationkey) FROM nation z WHERE z.n_regionkey = b.n_regionkey)"},
+		{"both inputs", from + "b.n_nationkey = (SELECT MAX(z.n_nationkey) FROM nation z WHERE z.n_regionkey = a.n_regionkey AND z.n_nationkey = b.n_nationkey)"},
+		{"outer depth", " FROM nation b WHERE b.n_nationkey = (SELECT MAX(z.n_nationkey) FROM nation a LEFT JOIN nation z ON z.n_nationkey = (SELECT MAX(m.n_nationkey) FROM nation m WHERE m.n_regionkey = b.n_regionkey))"},
+		{"outer comparison uses left", from + "a.n_nationkey = " + maxByRegion},
+		{"quantified", from + "b.n_nationkey = ANY " + maxByRegion},
+		{"or predicate", from + "(b.n_nationkey = " + maxByRegion + " OR a.n_nationkey = 1)"},
+		{"non max", from + "b.n_nationkey = (SELECT MIN(z.n_nationkey) FROM nation z WHERE z.n_regionkey = a.n_regionkey)"},
+		{"aggregate expression", from + "b.n_nationkey = (SELECT MAX(z.n_nationkey + 1) FROM nation z WHERE z.n_regionkey = a.n_regionkey)"},
+		{"non-integer correlation key", from + "b.n_nationkey = (SELECT MAX(z.n_nationkey) FROM nation z WHERE z.n_name = a.n_name)"},
+		{"inequality correlation", from + "b.n_nationkey = (SELECT MAX(z.n_nationkey) FROM nation z WHERE z.n_regionkey < a.n_regionkey)"},
+		{"limit", from + "b.n_nationkey = (SELECT MAX(z.n_nationkey) FROM nation z WHERE z.n_regionkey = a.n_regionkey LIMIT 1)"},
+		{"locking read", from + "b.n_nationkey = " + maxByRegion + " FOR UPDATE"},
+		{"right join", " FROM nation a RIGHT JOIN nation b ON b.n_nationkey = " + maxByRegion},
+		{"full join", " FROM nation a FULL JOIN nation b ON b.n_nationkey = " + maxByRegion},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := runOneStmt(mock, t, "SELECT 1"+tc.sql)
+			require.Nil(t, p)
+			require.ErrorContains(t, err, "subquery in JOIN condition")
+		})
+	}
+}
