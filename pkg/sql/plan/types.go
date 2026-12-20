@@ -668,6 +668,9 @@ type QueryBuilder struct {
 	// Ordinary LOAD validates real primary keys while retaining the bulk-write plan.
 	checkLoadPrimaryKey bool
 
+	// Only the snapshot PK/UNIQUE lookup joins generated for a single
+	// VALUES row. Each lookup can match at most one stored identity.
+	singleRowOnDupProbes       map[int32]bool
 	insertHasOnDuplicateUpdate bool // statement-local: keep pure INSERT IGNORE auto-increment handling out of ODKU
 
 	// spill memory for aggregate function
@@ -1323,8 +1326,8 @@ type BindContext struct {
 
 	numericProjectionTypes          []Type
 	mysqlSpecialProjectionTypes     []Type
-	numericTableProjectionTypes     map[string][]Type
-	numericTableProjectionAmbiguous map[string][]bool
+	numericTableProjectionTypes     map[*tree.Select][]Type
+	numericTableProjectionAmbiguous map[*tree.Select][]bool
 	numericCteByName                map[string]*CTERef
 
 	timeAsts []tree.Expr

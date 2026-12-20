@@ -137,6 +137,7 @@ type operatorDupContext struct {
 	shufflePools       map[*shuffle.Shuffle]*shuffle.ShufflePool
 	hashJoinMailboxes  map[*hashjoin.HashJoin]*hashjoin.BitmapMailbox
 	dedupJoinMailboxes map[*dedupjoin.DedupJoin]*dedupjoin.WorkerJoinMailbox
+	windowTotals       map[*window.Window]*window.TotalExchange
 }
 
 func newOperatorDupContext() *operatorDupContext {
@@ -144,6 +145,7 @@ func newOperatorDupContext() *operatorDupContext {
 		shufflePools:       make(map[*shuffle.Shuffle]*shuffle.ShufflePool),
 		hashJoinMailboxes:  make(map[*hashjoin.HashJoin]*hashjoin.BitmapMailbox),
 		dedupJoinMailboxes: make(map[*dedupjoin.DedupJoin]*dedupjoin.WorkerJoinMailbox),
+		windowTotals:       make(map[*window.Window]*window.TotalExchange),
 	}
 }
 
@@ -386,6 +388,13 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.Aggs = t.Aggs
 		op.PartitionTopN = t.PartitionTopN
 		op.SpillThreshold = t.SpillThreshold
+		if t.SharedTotal {
+			op.SharedTotal = true
+			if dupCtx.windowTotals[t] == nil {
+				dupCtx.windowTotals[t] = window.NewTotalExchange(maxParallel)
+			}
+			op.Total = dupCtx.windowTotals[t]
+		}
 		op.SetInfo(&info)
 		return op
 	case vm.MergeTop:

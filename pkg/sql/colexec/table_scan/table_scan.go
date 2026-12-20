@@ -177,7 +177,7 @@ func (tableScan *TableScan) Call(proc *process.Process) (vm.CallResult, error) {
 		}
 
 		// read data from storage engine
-		tableScan.ctr.buf.CleanOnlyData()
+		tableScan.cleanOutput(proc)
 		tableScan.ctr.filterReadMetrics = false
 		tableScan.ctr.filterLateMaterialized = false
 

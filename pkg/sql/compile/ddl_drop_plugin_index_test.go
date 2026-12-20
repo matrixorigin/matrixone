@@ -15,11 +15,16 @@
 package compile
 
 import (
+	"context"
 	"sync"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
@@ -162,3 +167,53 @@ func TestDispatchPluginDropIndexesNoPluginIndexes(t *testing.T) {
 
 // BuildTS stubs (fulltext2 async-freshness interface method).
 func (s *stubIndexSearch) BuildTS() int64 { return 0 }
+
+type dropIndexTxn struct {
+	client.TxnOperator
+	closed client.TxnEventCallback
+}
+
+func (op *dropIndexTxn) AppendEventCallback(event client.EventType, callbacks ...client.TxnEventCallback) {
+	if event == client.ClosedEvent {
+		op.closed = callbacks[0]
+	}
+}
+
+func (*dropIndexTxn) SnapshotTS() timestamp.Timestamp { return timestamp.Timestamp{PhysicalTime: 1} }
+
+func TestDispatchPluginDropIndexesHNSWCommitFloor(t *testing.T) {
+	for _, status := range []txn.TxnStatus{txn.TxnStatus_Aborted, txn.TxnStatus_Committed} {
+		t.Run(status.String(), func(t *testing.T) {
+			key := t.Name()
+			commit := timestamp.Timestamp{PhysicalTime: 2}
+			drop := timestamp.Timestamp{PhysicalTime: 3}
+			c := veccache.Cache
+			c.InvalidateCommitted(key, commit)
+			t.Cleanup(func() {
+				c.RemoveAllGenerations(key, "ddl")
+				c.ForgetDroppedIndex(key, drop)
+			})
+			op := &dropIndexTxn{}
+			proc := testutil.NewProcess(t)
+			proc.Base.TxnOperator = op
+			def := &plan.TableDef{Indexes: []*plan.IndexDef{{
+				IndexName: "idx", IndexAlgo: catalog.MoIndexHnswAlgo.ToString(),
+				IndexAlgoTableType: catalog.Hnsw_TblType_Storage, IndexTableName: key,
+			}}}
+			dispatchPluginDropIndexes(nil, &Compile{proc: proc}, nil, "db", "tbl", def, "idx")
+			require.True(t, op.closed.StatementScoped)
+			require.NotNil(t, op.closed.Func)
+			sp := sqlexec.NewSqlProcessWithContext(sqlexec.NewSqlContext(t.Context(), "", op, 0, nil))
+			load := func() {
+				_, _, err := c.Search(sp, key, &stubIndexSearch{}, nil, vectorindex.RuntimeConfig{})
+				require.NoError(t, err)
+			}
+			load()
+			require.False(t, cachedIndexPresent(key), "pending DROP must retain the floor")
+			event := client.TxnEvent{Txn: txn.TxnMeta{Status: status, CommitTS: drop}}
+			require.NoError(t, op.closed.Func(context.Background(), op, event, nil))
+			load()
+			require.Equal(t, status == txn.TxnStatus_Committed, cachedIndexPresent(key))
+		})
+	}
+}

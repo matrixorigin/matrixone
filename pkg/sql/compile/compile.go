@@ -2245,6 +2245,11 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 		if err != nil {
 			return nil, err
 		}
+		if lookedUp, err := c.compileRecursiveLookupJoin(node, nodes, curNodeIdx, left); err != nil {
+			return nil, err
+		} else if lookedUp {
+			return c.compileSort(node, left), nil
+		}
 		right, err = c.compilePlanScope(step, node.Children[1], nodes)
 		if err != nil {
 			return nil, err
@@ -8310,6 +8315,12 @@ func (c *Compile) compileOrderWithCutoff(node *plan.Node, ss []*Scope, scan *pla
 func (c *Compile) compileWin(node *plan.Node, ss []*Scope) []*Scope {
 	if dop := c.parallelPartitionWindow(node, ss); dop > 1 {
 		return c.compileParallelPartitionWindow(node, ss[0], dop)
+	}
+	if arg := c.sharedTotalWindow(node, ss); arg != nil {
+		arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+		ss[0].setRootOperator(arg)
+		c.anal.isFirst = false
+		return ss
 	}
 	partitionTopN := len(ss) == 1
 	if partitionTopN {
