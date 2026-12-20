@@ -18,14 +18,14 @@ gen_col INT GENERATED ALWAYS AS (a + 1) STORED
 );
 INSERT INTO t_def_func (a, b, c, d, nn) VALUES (1, 'x', 5, 1.00, 100), (2, 'y', 6, 2.00, 200);
 SELECT id, DEFAULT(a), DEFAULT(t_def_func.b), DEFAULT(c), DEFAULT(d), DEFAULT(du), DEFAULT(e), DEFAULT(e) + 0, DEFAULT(s), DEFAULT(a) + 100 AS plus_hundred FROM t_def_func ORDER BY id;
-➤ id[4,32,0]  ¦  default(a)[4,32,0]  ¦  default(t_def_func.b)[12,20,0]  ¦  default(c)[4,32,0]  ¦  default(d)[3,10,2]  ¦  default(du)[3,10,2]  ¦  default(e)[12,65535,0]  ¦  default(e) + 0[-5,64,0]  ¦  default(s)[12,65535,0]  ¦  plus_hundred[-5,12,0]  𝄀
+➤ id[4,32,0]  ¦  default(`a`)[4,32,0]  ¦  default(`t_def_func`.`b`)[12,20,0]  ¦  default(`c`)[4,32,0]  ¦  default(`d`)[3,10,2]  ¦  default(`du`)[3,10,2]  ¦  default(`e`)[12,65535,0]  ¦  default(`e`) + 0[-5,64,0]  ¦  default(`s`)[12,65535,0]  ¦  plus_hundred[-5,12,0]  𝄀
 1  ¦  10  ¦  mo  ¦  null  ¦  3.14  ¦  3.14  ¦  b  ¦  2  ¦  x  ¦  110  𝄀
 2  ¦  10  ¦  mo  ¦  null  ¦  3.14  ¦  3.14  ¦  b  ¦  2  ¦  x  ¦  110
 SELECT DEFAULT(a), COUNT(*) FROM t_def_func WHERE a < DEFAULT(a);
-➤ default(a)[4,32,0]  ¦  COUNT(*)[-5,64,0]  𝄀
+➤ default(`a`)[4,32,0]  ¦  COUNT(*)[-5,64,0]  𝄀
 10  ¦  2
 SELECT a, DEFAULT(b), ROW_NUMBER() OVER () FROM t_def_func GROUP BY a WITH ROLLUP;
-➤ a[4,32,0]  ¦  default(b)[12,20,0]  ¦  ROW_NUMBER() over ()[-5,64,0]  𝄀
+➤ a[4,32,0]  ¦  default(`b`)[12,20,0]  ¦  ROW_NUMBER() over ()[-5,64,0]  𝄀
 1  ¦  mo  ¦  1  𝄀
 2  ¦  mo  ¦  2  𝄀
 null  ¦  mo  ¦  3
@@ -44,20 +44,20 @@ SELECT id, a, b, nn FROM t_def_func WHERE id = 2;
 2  ¦  10  ¦  mo  ¦  222
 CREATE VIEW v_def_func AS SELECT a, b, nn, a + 1 AS calc_a FROM t_def_func;
 SELECT DEFAULT(a), DEFAULT(b) FROM v_def_func LIMIT 1;
-➤ default(a)[4,32,0]  ¦  default(b)[12,20,0]  𝄀
+➤ default(`a`)[4,32,0]  ¦  default(`b`)[12,20,0]  𝄀
 10  ¦  mo
 SELECT DEFAULT(nn) FROM v_def_func;
 Field of view 'default_function.v_def_func' underlying table doesn't have a default value
 SELECT DEFAULT(calc_a) FROM v_def_func;
 Field of view 'default_function.v_def_func' underlying table doesn't have a default value
 SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func) dt LIMIT 1;
-➤ default(a)[4,32,0]  𝄀
+➤ default(`a`)[4,32,0]  𝄀
 10
 SELECT DEFAULT(a) FROM (SELECT a FROM (SELECT a FROM t_def_func) d1) d2 LIMIT 1;
-➤ default(a)[4,32,0]  𝄀
+➤ default(`a`)[4,32,0]  𝄀
 10
 WITH cte AS (SELECT a FROM t_def_func) SELECT DEFAULT(a) FROM cte LIMIT 1;
-➤ default(a)[4,32,0]  𝄀
+➤ default(`a`)[4,32,0]  𝄀
 10
 SELECT DEFAULT(col) FROM (SELECT 1 AS col) dt;
 Field 'col' doesn't have a default value
@@ -94,7 +94,7 @@ Field 'nn' doesn't have a default value
 SELECT DEFAULT(gen_col) FROM t_def_func;
 Field 'gen_col' doesn't have a default value
 SELECT DEFAULT(id) FROM t_def_func;
-➤ default(id)[4,32,0]  𝄀
+➤ default(`id`)[4,32,0]  𝄀
 0  𝄀
 0  𝄀
 0
@@ -110,7 +110,7 @@ DEFAULT function cannot be used with default value expressions
 SELECT DEFAULT(ts_expr_col) FROM t_def_func;
 DEFAULT function cannot be used with default value expressions
 SELECT DEFAULT(ts_col), DEFAULT(ts_nn_col) FROM t_def_func LIMIT 1;
-➤ default(ts_col)[93,19,0]  ¦  default(ts_nn_col)[93,19,0]  𝄀
+➤ default(`ts_col`)[93,19,0]  ¦  default(`ts_nn_col`)[93,19,0]  𝄀
 null  ¦  0000-00-00 00:00:00
 CREATE TABLE t_gen_def (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (a + DEFAULT(a)) STORED, INDEX idx_g (g));
 INSERT INTO t_gen_def (a) VALUES (1);
@@ -173,12 +173,12 @@ ALTER TABLE t_def_inplace MODIFY COLUMN a INT COMMENT 'dropped default', ALGORIT
 invalid input: ALGORITHM=INPLACE is not supported. Reason: this operation requires ALGORITHM=COPY. Try ALGORITHM=COPY.
 ALTER TABLE t_def_inplace MODIFY COLUMN a INT DEFAULT 9;
 SHOW CREATE TABLE t_def_inplace;
-➤ Table[12,13,0]  ¦  Create Table[12,194,0]  𝄀
+➤ Table[12,13,0]  ¦  Create Table[12,196,0]  𝄀
 t_def_inplace  ¦  CREATE TABLE `t_def_inplace` (
   `id` int NOT NULL,
   `a` int DEFAULT 9,
   `b` int DEFAULT NULL COMMENT 'updated',
-  `g` int GENERATED ALWAYS AS ((default(a) + 1)) STORED,
+  `g` int GENERATED ALWAYS AS ((default(`a`) + 1)) STORED,
   PRIMARY KEY (`id`)
 )
 SELECT id, a, b, g FROM t_def_inplace;
@@ -215,7 +215,7 @@ DROP TABLE t_def_set_empty_member;
 CREATE TABLE t_def_enum_num (id INT PRIMARY KEY, e ENUM('a','17') DEFAULT '17', s SET('a','17') DEFAULT '17', n INT, n2 INT, u BIGINT UNSIGNED, str VARCHAR(20));
 INSERT INTO t_def_enum_num (id, n, n2, u, str) VALUES (1, DEFAULT(e), DEFAULT(s), DEFAULT(s), DEFAULT(e));
 SELECT id, n, n2, u, str, DEFAULT(e), DEFAULT(e) + 0, DEFAULT(s) + 0, DEFAULT(e) = 2 FROM t_def_enum_num;
-➤ id[4,32,0]  ¦  n[4,32,0]  ¦  n2[4,32,0]  ¦  u[-5,64,0]  ¦  str[12,20,0]  ¦  default(e)[12,65535,0]  ¦  default(e) + 0[-5,64,0]  ¦  default(s) + 0[-5,21,0]  ¦  default(e) = 2[-6,8,0]  𝄀
+➤ id[4,32,0]  ¦  n[4,32,0]  ¦  n2[4,32,0]  ¦  u[-5,64,0]  ¦  str[12,20,0]  ¦  default(`e`)[12,65535,0]  ¦  default(`e`) + 0[-5,64,0]  ¦  default(`s`) + 0[-5,21,0]  ¦  default(`e`) = 2[-6,8,0]  𝄀
 1  ¦  2  ¦  2  ¦  2  ¦  17  ¦  17  ¦  2  ¦  2  ¦  1
 INSERT INTO t_def_enum_num (id, n, n2, str) VALUES (2, DEFAULT(e) + 10, DEFAULT(s) + 10, DEFAULT(s));
 REPLACE INTO t_def_enum_num (id, n, n2, str) VALUES (3, DEFAULT(e), DEFAULT(s), DEFAULT(e));
@@ -241,17 +241,18 @@ SELECT id, n, n2, str FROM t_def_enum_num ORDER BY id;
 3  ¦  2  ¦  2  ¦  17  𝄀
 4  ¦  2  ¦  2  ¦  17
 DROP TABLE t_def_enum_num;
-CREATE TABLE t_def_quoted_col (id INT PRIMARY KEY, `with space` INT DEFAULT 5, g INT GENERATED ALWAYS AS (DEFAULT(`with space`)) STORED);
+CREATE TABLE t_def_quoted_col (id INT PRIMARY KEY, `with space` INT DEFAULT 5, `minus` INT DEFAULT 5, g INT GENERATED ALWAYS AS (DEFAULT(`with space`)) STORED, g_kw INT GENERATED ALWAYS AS (DEFAULT(`minus`)) STORED);
 INSERT INTO t_def_quoted_col (id) VALUES (1);
-SELECT id, `with space`, g FROM t_def_quoted_col ORDER BY id;
-➤ id[4,32,0]  ¦  with space[4,32,0]  ¦  g[4,32,0]  𝄀
-1  ¦  5  ¦  5
+SELECT id, `with space`, `minus`, g, g_kw FROM t_def_quoted_col ORDER BY id;
+➤ id[4,32,0]  ¦  with space[4,32,0]  ¦  minus[4,32,0]  ¦  g[4,32,0]  ¦  g_kw[4,32,0]  𝄀
+1  ¦  5  ¦  5  ¦  5  ¦  5
 ALTER TABLE t_def_quoted_col ALTER COLUMN `with space` SET DEFAULT 6;
+ALTER TABLE t_def_quoted_col ALTER COLUMN `minus` SET DEFAULT 6;
 INSERT INTO t_def_quoted_col (id) VALUES (2);
-SELECT id, `with space`, g FROM t_def_quoted_col ORDER BY id;
-➤ id[4,32,0]  ¦  with space[4,32,0]  ¦  g[4,32,0]  𝄀
-1  ¦  5  ¦  6  𝄀
-2  ¦  6  ¦  6
+SELECT id, `with space`, `minus`, g, g_kw FROM t_def_quoted_col ORDER BY id;
+➤ id[4,32,0]  ¦  with space[4,32,0]  ¦  minus[4,32,0]  ¦  g[4,32,0]  ¦  g_kw[4,32,0]  𝄀
+1  ¦  5  ¦  5  ¦  6  ¦  6  𝄀
+2  ¦  6  ¦  6  ¦  6  ¦  6
 DROP TABLE t_def_quoted_col;
 CREATE TABLE t_def_enum_gen (
 id INT PRIMARY KEY,

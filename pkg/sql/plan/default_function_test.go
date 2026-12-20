@@ -881,6 +881,20 @@ func TestDefaultFunctionQuotedColumnOriginAndAlterDefault(t *testing.T) {
 			alterCol:   "`count`",
 			wantOrigin: "default(`count`)",
 		},
+		{
+			name:       "matrixone keyword minus",
+			tableName:  "t_def_minus_col",
+			colDDL:     "`minus`",
+			alterCol:   "`minus`",
+			wantOrigin: "default(`minus`)",
+		},
+		{
+			name:       "matrixone keyword ilike",
+			tableName:  "t_def_ilike_col",
+			colDDL:     "`ilike`",
+			alterCol:   "`ilike`",
+			wantOrigin: "default(`ilike`)",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			createSQL := "CREATE TABLE " + tc.tableName + " (id INT PRIMARY KEY, " + tc.colDDL + " INT DEFAULT 5, g INT GENERATED ALWAYS AS (DEFAULT(" + tc.colDDL + ")) STORED)"

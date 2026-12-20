@@ -41,7 +41,7 @@ func TestDefaultValAndDefaultFuncFormatAccept(t *testing.T) {
 
 	ctx2 := NewFmtCtx(dialect.MYSQL)
 	fn.Format(ctx2)
-	require.Equal(t, "default(a)", ctx2.String())
+	require.Equal(t, "default(`a`)", ctx2.String())
 
 	visited2, ok2 := fn.Accept(noopVisitor{})
 	require.True(t, ok2)
@@ -51,13 +51,15 @@ func TestDefaultValAndDefaultFuncFormatAccept(t *testing.T) {
 		name string
 		want string
 	}{
-		{name: "a", want: "default(a)"},
-		{name: "id", want: "default(id)"},
-		{name: "$a", want: "default($a)"},
+		{name: "a", want: "default(`a`)"},
+		{name: "id", want: "default(`id`)"},
+		{name: "$a", want: "default(`$a`)"},
 		{name: "$a$", want: "default(`$a$`)"},
 		{name: "$$", want: "default(`$$`)"},
 		{name: "count", want: "default(`count`)"},
 		{name: "select", want: "default(`select`)"},
+		{name: "minus", want: "default(`minus`)"},
+		{name: "ilike", want: "default(`ilike`)"},
 		{name: "with space", want: "default(`with space`)"},
 		{name: "a`b", want: "default(`a``b`)"},
 		{name: "123abc", want: "default(`123abc`)"},

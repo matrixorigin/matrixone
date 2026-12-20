@@ -27,13 +27,15 @@ func TestDefaultValFormatWithMySQLDialect(t *testing.T) {
 		col  string
 		want string
 	}{
-		{col: "a", want: "default(a)"},
-		{col: "id", want: "default(id)"},
-		{col: "$a", want: "default($a)"},
+		{col: "a", want: "default(`a`)"},
+		{col: "id", want: "default(`id`)"},
+		{col: "$a", want: "default(`$a`)"},
 		{col: "$a$", want: "default(`$a$`)"},
 		{col: "$$", want: "default(`$$`)"},
 		{col: "count", want: "default(`count`)"},
 		{col: "select", want: "default(`select`)"},
+		{col: "minus", want: "default(`minus`)"},
+		{col: "ilike", want: "default(`ilike`)"},
 		{col: "with space", want: "default(`with space`)"},
 		{col: "a`b", want: "default(`a``b`)"},
 	} {
