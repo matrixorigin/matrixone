@@ -94,7 +94,8 @@ class Session(SQLAlchemySession):
             self.__dict__.update(wrap_session.__dict__)
         else:
             # Initialize parent SQLAlchemy Session with engine/connection
-            super().__init__(bind=bind, expire_on_commit=False, **kwargs)
+            kwargs.setdefault('expire_on_commit', False)
+            super().__init__(bind=bind, **kwargs)
 
         # Store MatrixOne client reference
         self.client = client
@@ -688,7 +689,8 @@ class AsyncSession(SQLAlchemyAsyncSession):
             self.__dict__.update(wrap_session.__dict__)
         else:
             # Initialize parent SQLAlchemy AsyncSession with engine/connection
-            super().__init__(bind=bind, expire_on_commit=False, **kwargs)
+            kwargs.setdefault('expire_on_commit', False)
+            super().__init__(bind=bind, **kwargs)
 
         # Import manager classes dynamically to avoid circular imports
         # Some are defined in async_client.py after the AsyncSession class
