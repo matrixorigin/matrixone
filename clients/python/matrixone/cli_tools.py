@@ -531,15 +531,17 @@ class MatrixOneCLI(cmd.Cmd):
 
     prompt = f'{Colors.BOLD}{Colors.GREEN}MO-DIAG>{Colors.RESET} '
 
-    def __init__(self, client: Optional[Client] = None):
+    def __init__(self, client: Optional[Client] = None, *, interactive: bool = True):
         """
         Initialize the CLI tool.
 
         Args:
             client: Optional MatrixOne client. If not provided, you'll need to connect manually.
+            interactive: Keep SQL errors in the shell instead of propagating them to the one-shot caller.
         """
         super().__init__()
         self.client = client
+        self._interactive = interactive
         self.current_database = None
 
         # Setup prompt_toolkit session if available
@@ -2942,12 +2944,11 @@ class MatrixOneCLI(cmd.Cmd):
         Usage: sql <SQL statement>
         Example: sql SELECT COUNT(*) FROM cms_all_content_chunk_info
         """
-        if not arg:
-            print("❌ Usage: sql <SQL statement>")
-            return
-
-        if not self.client:
-            print("❌ Not connected. Use 'connect' first.")
+        if not arg or not self.client:
+            message = "Usage: sql <SQL statement>" if not arg else "Not connected. Use 'connect' first."
+            if not self._interactive:
+                raise ValueError(message)
+            print(f"❌ {message}")
             return
 
         try:
@@ -2983,6 +2984,8 @@ class MatrixOneCLI(cmd.Cmd):
                 print("✓ Query executed successfully (0 rows returned)\n")
 
         except Exception as e:
+            if not self._interactive:
+                raise
             print(f"❌ Error: {e}")
 
     def do_exit(self, arg):
@@ -3141,7 +3144,7 @@ Examples:
 
             sys.exit(1)
 
-        cli = MatrixOneCLI(client)
+        cli = MatrixOneCLI(client, interactive=False)
         try:
             cli.onecmd(args.command)
         except Exception as e:
