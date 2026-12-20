@@ -223,6 +223,77 @@ func TestStringSelectivityFromBlockSample(t *testing.T) {
 	}
 }
 
+// sampleOf returns what ANALYZE keeps of the values, from a sample of more rows.
+func sampleOf(t *testing.T, values []string) *pb.ByteRangeDistribution {
+	sampler := analyzestats.NewByteRangeSampler(len(values))
+	for i, v := range values {
+		var id types.Rowid
+		id[0], id[1] = byte(i), byte(i>>8)
+		require.NoError(t, sampler.Observe(analyzestats.ByteRangePriority([32]byte{}, id), id[:], []byte(v), false))
+	}
+	d := sampler.Distribution(uint64(len(values)) * 10)
+	require.NotNil(t, d)
+	return d
+}
+
+// The sample keeps 64 bytes of a value. Where a kept value equals a bound of 64
+// bytes or more, it may stand for values on either side of the bound: the guess
+// counts there, within what the sample shows. Elsewhere the sample counts.
+func TestSampledIntervalOfCutValues(t *testing.T) {
+	p64 := strings.Repeat("p", analyzestats.ByteRangeValueBytes)
+	long := make([]string, 2048)
+	for i := range long {
+		long[i] = fmt.Sprintf("%sx%d", p64, i)
+	}
+	d := sampleOf(t, long)
+	for _, v := range d.Values {
+		require.Equal(t, p64, string(v), "the sample keeps only the prefix")
+	}
+	bound := func(value string, inclusive bool) stringBound {
+		return stringBound{set: true, inclusive: inclusive, value: []byte(value)}
+	}
+	all := float64(len(long)) / float64(d.SampleRows)
+	const guess = 0.15
+	for _, c := range []struct {
+		name         string
+		lower, upper stringBound
+		want         float64
+	}{
+		// Every value is longer than p64.
+		{"> p64, ambiguous", bound(p64, false), stringBound{}, guess},
+		{">= p64, decided", bound(p64, true), stringBound{}, all},
+		{"< p64, decided", stringBound{}, bound(p64, false), 0.5 / float64(d.SampleRows)},
+		{"<= p64, ambiguous", stringBound{}, bound(p64, true), guess},
+		// LIKE p64% and LIKE p64x%: a prefix of 64 bytes decides, one of 65 not.
+		{"like 64-byte prefix", bound(p64, true), bound(p64[:63]+"q", false), all},
+		{"like 65-byte prefix", bound(p64+"x", true), bound(p64+"y", false), guess},
+		{"> 65 bytes", bound(p64+"x", false), stringBound{}, guess},
+		// Bounds that differ within the first 64 bytes decide.
+		{"> shorter", bound("p", false), stringBound{}, all},
+		{"< other 64 bytes", stringBound{}, bound(strings.Repeat("q", 64), false), all},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			require.InDelta(t, c.want, sampledInterval(d, c.lower, c.upper, guess), 1e-9)
+		})
+	}
+
+	// The guess stays within what the sample shows: half the values are p64
+	// itself and below any longer bound, the other half are ambiguous.
+	mixed := append(make([]string, 0, 2048), long[:1024]...)
+	for range 1024 {
+		mixed = append(mixed, "o"+p64[1:])
+	}
+	d = sampleOf(t, mixed)
+	half := 1024 / float64(d.SampleRows)
+	require.InDelta(t, half, sampledInterval(d, bound(p64, false), stringBound{}, 0.9), 1e-9, "at most the ambiguous half")
+	require.InDelta(t, 0.1, sampledInterval(d, bound(p64, false), stringBound{}, 0.1), 1e-9)
+
+	// Values shorter than 64 bytes are kept whole: strict bounds decide.
+	short := sampleOf(t, numberedNames(2000))
+	require.InDelta(t, 111.0/2000, sampledInterval(short, bound("n2", false), bound("n3", false), guess), 1e-9)
+	require.InDelta(t, 1.0/2000, sampledInterval(short, bound("n1999", true), bound("n1999", true), guess), 1e-9)
+}
+
 // Only strings that compare in byte order can use their byte prefixes.
 func TestStringStatsOfOtherColumns(t *testing.T) {
 	for _, tc := range []struct {

@@ -29,6 +29,9 @@ import (
 const (
 	// defaultLikeSelectivity is the guess for a pattern that nothing is known about.
 	defaultLikeSelectivity = 0.2
+	// defaultStringRangeSelectivity is the guess for a range that nothing is
+	// known about, as for any column without a minimum and maximum.
+	defaultStringRangeSelectivity = 0.1
 	// minStringRangeSelectivity keeps an interval that the statistics cannot
 	// resolve, because it is narrower than their steps, from being taken for empty.
 	minStringRangeSelectivity = 0.0005
@@ -75,13 +78,14 @@ func (builder *QueryBuilder) stringStatsOf(col *plan.ColRef) (stringStats, bool)
 }
 
 // interval estimates the fraction of all rows whose value is in an interval.
-func (s stringStats) interval(lower, upper stringBound) (float64, bool) {
+// guess is used where the sample cannot tell, within what the sample shows.
+func (s stringStats) interval(lower, upper stringBound, guess float64) (float64, bool) {
 	d := s.sample()
 	position, resolves := s.position()
 	// Values from a sample of the blocks come together where blocks hold ranges
 	// of the column. There the histogram, which covers all blocks, shows more.
 	if d != nil && (!d.BlockSample || position == nil || !resolves) {
-		return sampledInterval(d, lower, upper), true
+		return sampledInterval(d, lower, upper, guess), true
 	}
 	if position == nil {
 		return 0, false
@@ -121,28 +125,57 @@ func (s stringStats) sample() *pb.ByteRangeDistribution {
 	return d
 }
 
-func sampledInterval(d *pb.ByteRangeDistribution, lower, upper stringBound) float64 {
-	// index returns the number of values below a bound, or up to it.
-	index := func(value []byte, through bool) int {
-		value = value[:min(len(value), analyzestats.ByteRangeValueBytes)]
-		i, found := slices.BinarySearchFunc(d.Values, value, bytes.Compare)
-		for found && through && i < len(d.Values) && bytes.Equal(d.Values[i], value) {
-			i++
+func sampledInterval(d *pb.ByteRangeDistribution, lower, upper stringBound, guess float64) float64 {
+	// The sample keeps the first ByteRangeValueBytes bytes of a value. A kept
+	// value of that length equal to a bound cut to that length may stand for a
+	// longer value on either side of the bound, unless the bound is that long
+	// and its own value counts as in the interval for a lower bound and out of
+	// it for an upper one. edges returns where the values equal to the cut bound
+	// begin and end, and whether they are ambiguous.
+	edges := func(bound stringBound, through bool) (begin, end int, ambiguous bool) {
+		value := bound.value[:min(len(bound.value), analyzestats.ByteRangeValueBytes)]
+		begin, _ = slices.BinarySearchFunc(d.Values, value, bytes.Compare)
+		end = begin
+		for end < len(d.Values) && bytes.Equal(d.Values[end], value) {
+			end++
 		}
-		return i
+		cut := len(value) == analyzestats.ByteRangeValueBytes
+		return begin, end, end > begin && cut && (through || len(bound.value) > len(value))
 	}
-	from, to := 0, len(d.Values)
+	// [fromIn, toIn) counts the ambiguous values as in the interval, [fromOut,
+	// toOut) as out of it.
+	fromIn, fromOut, toIn, toOut := 0, 0, len(d.Values), len(d.Values)
 	if lower.set {
-		from = index(lower.value, !lower.inclusive)
+		begin, end, ambiguous := edges(lower, !lower.inclusive)
+		switch {
+		case ambiguous:
+			fromIn, fromOut = begin, end
+		case lower.inclusive:
+			fromIn, fromOut = begin, begin
+		default:
+			fromIn, fromOut = end, end
+		}
 	}
 	if upper.set {
-		to = index(upper.value, upper.inclusive)
+		begin, end, ambiguous := edges(upper, upper.inclusive)
+		switch {
+		case ambiguous:
+			toIn, toOut = end, begin
+		case upper.inclusive:
+			toIn, toOut = end, end
+		default:
+			toIn, toOut = begin, begin
+		}
 	}
-	found := float64(max(to-from, 0))
-	if found == 0 && !d.CompleteSample {
-		found = 0.5 // fewer than the sample can show
+	rows := float64(d.SampleRows)
+	least, most := float64(max(toOut-fromOut, 0)), float64(max(toIn-fromIn, 0))
+	if least < most {
+		return min(max(guess, least/rows), most/rows)
 	}
-	return found / float64(d.SampleRows)
+	if least == 0 && !d.CompleteSample {
+		least = 0.5 // fewer than the sample can show
+	}
+	return least / rows
 }
 
 // position returns a function that estimates the fraction of the values that are
@@ -305,7 +338,7 @@ func (builder *QueryBuilder) estimateStringRangeSelectivity(exprs []*plan.Expr, 
 	if !ok {
 		return 0, false
 	}
-	return s.interval(lower, upper)
+	return s.interval(lower, upper, defaultStringRangeSelectivity)
 }
 
 // estimateLikeSelectivity estimates LIKE with a literal pattern. What follows
@@ -338,7 +371,7 @@ func (builder *QueryBuilder) estimateLikeSelectivity(expr *plan.Expr) float64 {
 	if !ok {
 		return defaultLikeSelectivity
 	}
-	sel, ok := s.interval(stringBound{set: true, inclusive: true, value: []byte(prefix)}, stringBound{set: true, value: []byte(upper)})
+	sel, ok := s.interval(stringBound{set: true, inclusive: true, value: []byte(prefix)}, stringBound{set: true, value: []byte(upper)}, defaultLikeSelectivity)
 	if !ok || !pure && sel > defaultLikeSelectivity {
 		return defaultLikeSelectivity
 	}
