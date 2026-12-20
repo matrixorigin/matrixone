@@ -2190,6 +2190,25 @@ func sortFilterListByStats(ctx context.Context, nodeID int32, builder *QueryBuil
 	}
 }
 
+// residualFilterSelectivity estimates the filters that stay above a join. They
+// are hard to estimate in general, but "a <> b" alone drops few rows: taking it
+// for selective makes a join above it hash its larger input.
+func residualFilterSelectivity(filters []*plan.Expr, builder *QueryBuilder) float64 {
+	const unknown = 0.05
+	if len(filters) == 0 {
+		return unknown
+	}
+	selectivity := 1.0
+	for _, filter := range filters {
+		fn := filter.GetF()
+		if fn == nil || (fn.Func.ObjName != "<>" && fn.Func.ObjName != "!=") {
+			return unknown
+		}
+		selectivity *= estimateExprSelectivity(filter, builder, nil)
+	}
+	return max(selectivity, unknown)
+}
+
 // residualInequalityBuildCapacityBound separates join-order cardinality from the
 // capacity envelope used to select a spillable hash-build topology. Residual
 // inequality filters currently use a heuristic 5% selectivity, but != and <>
@@ -2551,13 +2570,13 @@ func ReCalcNodeStats(nodeID int32, builder *QueryBuilder, recursive bool, leafNo
 		}
 
 	case plan.Node_FILTER:
-		//filters which can not push down to scan nodes. hard to estimate selectivity
-		node.Stats.Outcnt = childStats.Outcnt * 0.05
+		selectivity := residualFilterSelectivity(node.FilterList, builder)
+		node.Stats.Outcnt = childStats.Outcnt * selectivity
 		if node.Stats.Outcnt < 1 {
 			node.Stats.Outcnt = 1
 		}
 		node.Stats.Cost = childStats.Cost
-		node.Stats.Selectivity = 0.05
+		node.Stats.Selectivity = selectivity
 		node.Stats.BlockNum = childStats.BlockNum
 
 	case plan.Node_ASSERT:

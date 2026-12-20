@@ -332,11 +332,12 @@ func TestResidualInequalityUsesInputAsHashBuildCapacityBound(t *testing.T) {
 	for _, test := range []struct {
 		name              string
 		operator          string
+		wantSelectivity   float64
 		wantCapacityBound float64
 		wantBound         bool
 	}{
-		{name: "inequality uses input bound", operator: "<>", wantCapacityBound: 1_000, wantBound: true},
-		{name: "other residual has no bound", operator: ">"},
+		{name: "inequality uses input bound", operator: "<>", wantSelectivity: 0.9, wantCapacityBound: 1_000, wantBound: true},
+		{name: "other residual has no bound", operator: ">", wantSelectivity: 0.05},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			builder := NewQueryBuilder(planpb.Query_SELECT, &MockCompilerContext{ctx: context.Background()}, false, false)
@@ -371,12 +372,40 @@ func TestResidualInequalityUsesInputAsHashBuildCapacityBound(t *testing.T) {
 			ReCalcNodeStats(2, builder, false, false, false)
 			ReCalcNodeStats(3, builder, false, false, false)
 
-			require.Equal(t, 0.05, filter.Stats.Selectivity)
-			require.Equal(t, float64(50), filter.Stats.Outcnt)
-			require.Equal(t, float64(50), join.Stats.HashmapStats.HashmapSize)
+			require.Equal(t, test.wantSelectivity, filter.Stats.Selectivity)
+			require.Equal(t, 1_000*test.wantSelectivity, filter.Stats.Outcnt)
+			require.Equal(t, 1_000*test.wantSelectivity, join.Stats.HashmapStats.HashmapSize)
 			capacityBound, ok := residualInequalityBuildCapacityBound(2, builder)
 			require.Equal(t, test.wantBound, ok)
 			require.Equal(t, test.wantCapacityBound, capacityBound)
+		})
+	}
+}
+
+func TestResidualFilterSelectivity(t *testing.T) {
+	compare := func(name string, args ...*planpb.Expr) *planpb.Expr {
+		return &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{Func: &planpb.ObjectRef{ObjName: name}, Args: args}}}
+	}
+	col := func(rel int32) *planpb.Expr {
+		return &planpb.Expr{Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: rel}}}
+	}
+	notEqual := func() *planpb.Expr { return compare("<>", col(0), col(1)) }
+	for _, test := range []struct {
+		name    string
+		filters []*planpb.Expr
+		want    float64
+	}{
+		{"no filter", nil, 0.05},
+		{"one inequality", []*planpb.Expr{notEqual()}, 0.9},
+		{"the other spelling", []*planpb.Expr{compare("!=", col(0), col(1))}, 0.9},
+		{"two inequalities", []*planpb.Expr{notEqual(), notEqual()}, 0.9 * 0.9},
+		{"an inequality and another filter", []*planpb.Expr{notEqual(), compare(">", col(0), col(1))}, 0.05},
+		{"an inequality below OR", []*planpb.Expr{compare("or", notEqual(), notEqual())}, 0.05},
+		{"a column", []*planpb.Expr{col(0)}, 0.05},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			builder := NewQueryBuilder(planpb.Query_SELECT, &MockCompilerContext{ctx: context.Background()}, false, false)
+			require.InDelta(t, test.want, residualFilterSelectivity(test.filters, builder), 1e-12)
 		})
 	}
 }
