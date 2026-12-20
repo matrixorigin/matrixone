@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -65,6 +66,11 @@ func TestReadDirHiddenPaths(t *testing.T) {
 		require.NoError(t, os.WriteFile(file, []byte(data), 0600))
 	}
 	require.NoError(t, os.Symlink(filepath.Join(root, ".data"), filepath.Join(root, ".link")))
+	require.NoError(t, os.Symlink(".top.csv", filepath.Join(root, ".alias.csv")))
+	require.NoError(t, os.Symlink(".top.csv", filepath.Join(root, "alias.csv")))
+	contents[".link/part-1.csv"] = contents[".data/part-1.csv"]
+	contents[".alias.csv"] = contents[".top.csv"]
+	contents["alias.csv"] = contents[".top.csv"]
 	fs, err := fileservice.NewLocalETLFS("etl", root)
 	require.NoError(t, err)
 	t.Cleanup(func() { fs.Close(ctx) })
@@ -79,6 +85,9 @@ func TestReadDirHiddenPaths(t *testing.T) {
 				{"glob below hidden directory", ".data/part-*.csv", []string{".data/part-1.csv", ".data/part-2.csv"}},
 				{"explicit hidden glob", ".data/.part-*.csv", []string{".data/.part-3.csv"}},
 				{"literal hidden file", ".top.csv", []string{".top.csv"}},
+				{"directory symlink", ".link/part-1.csv", []string{".link/part-1.csv"}},
+				{"hidden file symlink", ".alias.csv", []string{".alias.csv"}},
+				{"visible file symlink", "alias*.csv", []string{"alias.csv"}},
 				{"ordinary glob omits hidden directories", "*/part-*.csv", []string{"visible/part-1.csv"}},
 				{"ordinary glob omits hidden files", ".data/*.csv", []string{".data/part-1.csv", ".data/part-2.csv"}},
 				{"hidden directory after glob", "*/.inner/*.csv", []string{"visible/.inner/a.csv"}},
@@ -108,14 +117,9 @@ func TestReadDirHiddenPaths(t *testing.T) {
 				})
 			}
 			param := &tree.ExternParam{ExParamConst: tree.ExParamConst{
-				Filepath: filepath.Join(prefix, ".link", "part-1.csv"),
+				Filepath: filepath.Join(prefix, ".data", "["),
 			}, ExParam: tree.ExParam{Ctx: ctx, FileService: fs}}
-			files, sizes, err := ReadDir(param)
-			require.NoError(t, err)
-			require.Equal(t, []string{param.Filepath}, files)
-			require.Equal(t, []int64{2}, sizes)
-			param.Filepath = filepath.Join(prefix, ".data", "[")
-			_, _, err = ReadDir(param)
+			_, _, err := ReadDir(param)
 			require.ErrorIs(t, err, path.ErrBadPattern)
 			cancelled, cancel := context.WithCancel(ctx)
 			cancel()
@@ -3045,9 +3049,28 @@ func TestValidateAndSetHivePartitionOptions_StageFilepath(t *testing.T) {
 		"hive_partition_columns", "year",
 	}
 	ct := makeHivePlan(&plan.ColDef{Name: "year", Typ: plan.Type{Id: int32(types.T_int32)}})
-	err := validateAndSetHivePartitionOptions(context.Background(), nil, stmt, ct)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "does not support stage external tables")
+	ctx := defines.AttachAccountId(context.Background(), 42)
+	proc := process.NewTopProcess(ctx, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	u, err := url.Parse("s3://warehouse/policy/")
+	require.NoError(t, err)
+	proc.GetStageCache().Set("mystage", stage.StageDef{Name: "mystage", Url: u, Credentials: map[string]string{
+		stage.PARAMKEY_AWS_KEY_ID: "worker-test-key", stage.PARAMKEY_AWS_SECRET_KEY: "worker-test-secret",
+		stage.PARAMKEY_AWS_REGION: "region", stage.PARAMKEY_ENDPOINT: "endpoint",
+	}})
+	require.NoError(t, validateAndSetHivePartitionOptions(ctx, proc, stmt, ct))
+	require.Nil(t, stmt.Param.S3Param)
+	raw, err := marshalExternalTableParam(stmt.Param)
+	require.NoError(t, err)
+	require.Contains(t, raw, "stage://mystage/data/")
+	require.NotContains(t, raw, "worker-test")
+	var param tree.ExternParam
+	require.NoError(t, json.Unmarshal([]byte(raw), &param))
+	param.Ctx = ctx
+	require.NoError(t, InitInfileOrStageParam(&param, proc))
+	require.Equal(t, "/policy/data/", param.Filepath)
+	require.Equal(t, "warehouse", param.S3Param.Bucket)
+	other := process.NewTopProcess(defines.AttachAccountId(ctx, 88), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	require.ErrorContains(t, InitInfileOrStageParam(&param, other), "different account")
 }
 
 func TestValidateAndSetHivePartitionOptions_StageNameSet(t *testing.T) {

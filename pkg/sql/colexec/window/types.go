@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/udaexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -36,6 +37,7 @@ const (
 	emit
 	done
 	receiveAll
+	share
 )
 
 type container struct {
@@ -50,6 +52,9 @@ type container struct {
 
 	bat     *batch.Batch
 	batAggs []aggexec.AggFuncExec
+	// udas[i] is the program of Aggs[i] when it is a user-defined
+	// aggregate: its executors' definition. Built in each Prepare.
+	udas []*udaexec.Program
 	// ewmAggs carries the EWM window-statistics dispatch state, one entry
 	// per window slot: the decoded per-execution configuration, the
 	// staged partition row view, the per-partition accounts and the
@@ -110,6 +115,7 @@ type windowAggregateState struct {
 	runningLeft      int
 	runningRight     int
 	runningPeerEnd   int
+	runningDistinct  *slidingDistinct
 
 	// Whole-partition results are finalized once and borrowed by later chunks.
 	fullPartitionResults     *vector.Vector
@@ -156,6 +162,10 @@ type Window struct {
 	// Window uses it for the internal ordering pass when a partition exceeds
 	// the configured resident sort budget.
 	SpillThreshold int64
+	// SharedTotal lets every parallel worker evaluate the OVER () aggregates on
+	// its own rows. Total, created once per run, then combines them.
+	SharedTotal bool
+	Total       *TotalExchange
 
 	vm.OperatorBase
 }
@@ -205,6 +215,7 @@ func (window *Window) Reset(proc *process.Process, pipelineFailed bool, err erro
 		}
 	}()
 
+	window.abortTotal(err)
 	ctr := &window.ctr
 
 	ctr.freeLocalRankIndex()
@@ -217,6 +228,7 @@ func (window *Window) Reset(proc *process.Process, pipelineFailed bool, err erro
 	// hashes) in the mpool until the next reuse.
 	ctr.freeAggFun()
 	ctr.freeRunningAgg()
+	ctr.freeSlidingDistinct(proc)
 	ctr.freeFullPartitionResults(proc)
 	ctr.freeAggregateStates(proc)
 	ctr.freeIndicatorState(proc)
@@ -233,6 +245,7 @@ func (window *Window) Reset(proc *process.Process, pipelineFailed bool, err erro
 }
 
 func (window *Window) Free(proc *process.Process, pipelineFailed bool, err error) {
+	window.abortTotal(err)
 	ctr := &window.ctr
 
 	ctr.freeLocalRankIndex()
@@ -244,12 +257,14 @@ func (window *Window) Free(proc *process.Process, pipelineFailed bool, err error
 	// the normal freeAggFun()) does not leak their mpool-held state.
 	ctr.freeAggFun()
 	ctr.freeRunningAgg()
+	ctr.freeSlidingDistinct(proc)
 	ctr.freeFullPartitionResults(proc)
 	ctr.freeAggregateStates(proc)
 	ctr.freeIndicatorState(proc)
 	ctr.freeEwmState()
 	ctr.freeBatch(proc)
 	ctr.freeExes()
+	ctr.freeUdas()
 	ctr.freeVector(proc)
 	ctr.orderVecs, ctr.aggVecs = nil, nil
 	ctr.clearSortState()
@@ -354,6 +369,9 @@ func (ctr *container) freeAggregateStates(proc *process.Process) {
 		if state.runningAgg != nil {
 			state.runningAgg.Free()
 		}
+		if state.runningDistinct != nil {
+			state.runningDistinct.free(proc, &ctr.allocation)
+		}
 		if state.fullPartitionResults != nil {
 			ctr.allocation.FreeVector(proc, state.fullPartitionResults)
 		}
@@ -378,6 +396,15 @@ func (ctr *container) freeEwmState() {
 		}
 	}
 	ctr.ewmAggs = nil
+}
+
+func (ctr *container) freeUdas() {
+	for _, p := range ctr.udas {
+		if p != nil {
+			p.Free()
+		}
+	}
+	ctr.udas = nil
 }
 
 func (ctr *container) freeExes() {

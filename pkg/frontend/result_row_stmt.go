@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/explain"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/schedule"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 )
@@ -153,7 +154,7 @@ func preparedExprContainsGroupConcat(expr *plan.Expr) bool {
 		return false
 	}
 	if fn := expr.GetF(); fn != nil {
-		if fn.GetFunc() != nil && fn.GetFunc().GetObjName() == plan2.NameGroupConcat {
+		if plan2.IsBuiltinFunction(fn, function.GROUP_CONCAT) {
 			return true
 		}
 		for _, arg := range fn.Args {
@@ -259,8 +260,8 @@ func isDirectPreparedGroupConcatResult(
 		// still produces a wider value.
 		return false
 	}
-	if fn := expr.GetF(); fn != nil && fn.GetFunc() != nil {
-		return fn.GetFunc().GetObjName() == plan2.NameGroupConcat
+	if fn := expr.GetF(); fn != nil {
+		return plan2.IsBuiltinFunction(fn, function.GROUP_CONCAT)
 	}
 	col := expr.GetCol()
 	if col == nil {
@@ -550,6 +551,21 @@ func executeResultRowStmt(ses *Session, execCtx *ExecCtx) (err error) {
 		}
 
 	case *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
+		var ep *ExportConfig
+		exportCompleted := false
+		if _, ok := statement.(*tree.ExplainAnalyze); ok {
+			ep = ses.GetExportConfig()
+			if ep.needExportToFile() {
+				defer func() {
+					err = finishStatementExport(ses, ep, exportCompleted, err)
+				}()
+				// Keep export metadata separate from the EXPLAIN result schema.
+				if err = openStatementExport(ses, execCtx, &MysqlResultSet{}); err != nil {
+					return
+				}
+			}
+		}
+
 		query := execCtx.cw.Plan().GetQuery()
 		var reqCtx = execCtx.reqCtx
 		var txnHaveDDL bool
@@ -593,6 +609,12 @@ func executeResultRowStmt(ses *Session, execCtx *ExecCtx) (err error) {
 		*/
 		if _, err = execCtx.runner.Run(0); err != nil {
 			return
+		}
+		if ep.needExportToFile() {
+			if err = exportAllDataFromBatches(ep); err != nil {
+				return
+			}
+			exportCompleted = true
 		}
 
 		// only log if run time is longer than 1s

@@ -264,6 +264,7 @@ func (builder *QueryBuilder) determineJoinOrder(nodeID int32) int32 {
 		fmt.Sprintf("determineJoinOrder:middle (nodeID: %d, leaves: %d, conds: %d)", nodeID, len(leaves), len(conds)))
 	newConds := deduceNewOnList(conds)
 	conds = append(conds, newConds...)
+	leaves, conds = builder.joinRecursiveStep(leaves, conds)
 	vertices := builder.getJoinGraph(leaves, conds)
 
 	subTrees := make([]*plan.Node, 0, len(leaves))
@@ -592,11 +593,12 @@ func (builder *QueryBuilder) atMostOneRow(nodeID int32) bool {
 }
 
 // exactlyOneRow reports whether a node always produces exactly one row: an
-// aggregate without grouping keys, read through nodes that neither filter nor
-// limit it.
+// aggregate without grouping keys, read through nodes that cannot discard it.
 func (builder *QueryBuilder) exactlyOneRow(nodeID int32) bool {
 	node := builder.qry.Nodes[nodeID]
-	if len(node.FilterList) != 0 || node.Limit != nil || node.Offset != nil {
+	limit, limited, limitOK := literalPaginationValue(node.Limit)
+	offset, _, offsetOK := literalPaginationValue(node.Offset)
+	if len(node.FilterList) != 0 || node.RankOption != nil || !limitOK || !offsetOK || limited && limit == 0 || offset != 0 {
 		return false
 	}
 	switch node.NodeType {

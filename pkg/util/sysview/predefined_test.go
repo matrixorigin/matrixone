@@ -201,15 +201,18 @@ func TestInformationSchemaStatisticsDDL_ContainsIdxAlgo(t *testing.T) {
 	assert.Contains(t, InformationSchemaStatisticsPrefixSubPartDDL, "`idx`.`column_name`, `idx`.`algo_params`, `tcl`.`attnotnull`,")
 	assert.Contains(t, InformationSchemaStatisticsDDL, "NULL AS `SUB_PART`,")
 	assert.NotContains(t, InformationSchemaStatisticsDDL, "mo_index_sub_part(")
-	statements, err := mysql.Parse(context.Background(), InformationSchemaStatisticsDDL, 1)
-	assert.NoError(t, err)
-	for _, statement := range statements {
-		statement.Free()
-	}
-	legacyStatements, err := mysql.Parse(context.Background(), InformationSchemaStatisticsPrefixSubPartDDL, 1)
-	assert.NoError(t, err)
-	for _, statement := range legacyStatements {
-		statement.Free()
+	assert.Contains(t, InformationSchemaStatisticsDDL, "'A' AS `COLLATION`")
+	assert.NotContains(t, InformationSchemaStatisticsDDL, "key_part_order")
+	assert.Contains(t, InformationSchemaStatisticsPrefixSubPartDDL, "'A' AS `COLLATION`")
+	assert.Contains(t, InformationSchemaStatisticsIndexOrderDDL, IndexCollationExpr+" AS `COLLATION`")
+	for _, ddl := range []string{
+		InformationSchemaStatisticsDDL, InformationSchemaStatisticsPrefixSubPartDDL, InformationSchemaStatisticsIndexOrderDDL,
+	} {
+		statements, err := mysql.Parse(context.Background(), ddl, 1)
+		assert.NoError(t, err)
+		for _, statement := range statements {
+			statement.Free()
+		}
 	}
 }
 
@@ -852,7 +855,7 @@ func TestInformationSchemaCurrentTablesOnlyAddsListingFilter(t *testing.T) {
 		branches                  int
 	}{
 		{"local", InformationSchemaTablesLocalCurrentDDL, InformationSchemaTablesV41DDL, 1},
-		{"subscription", InformationSchemaTablesCurrentDDL, InformationSchemaTablesV118DDL, 2},
+		{"subscription", InformationSchemaTablesPreQueryPublicationDDL, InformationSchemaTablesV118DDL, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NotContains(t, tc.historical, predicate)
@@ -873,6 +876,41 @@ func TestInformationSchemaCurrentTablesOnlyAddsListingFilter(t *testing.T) {
 		require.Equal(t, 1, strings.Count(branch, predicate))
 	}
 	require.NotContains(t, InformationSchemaTablesLocalCurrentDDL, "mo_subscription_tables()")
+}
+
+func TestInformationSchemaQueryPublicationListingBoundaries(t *testing.T) {
+	oldTableBranches := strings.Split(InformationSchemaTablesPreQueryPublicationDDL, " UNION ALL ")
+	tableBranches := strings.Split(InformationSchemaTablesCurrentDDL, " UNION ALL ")
+	require.Len(t, oldTableBranches, 2)
+	require.Len(t, tableBranches, 2)
+	require.Equal(t, oldTableBranches[0], tableBranches[0])
+	tableFilter := catalog.NonIndexRelationSQLPredicate("tbl")
+	virtualTableFilter := "((tbl.relkind = 'q' and tbl.rel_id is null) or " + tableFilter + ")"
+	require.Contains(t, tableBranches[1], virtualTableFilter)
+	require.Contains(t, tableBranches[1], "when relkind IN ('v','q')  then 'VIEW'")
+	original := strings.NewReplacer(virtualTableFilter, tableFilter, "relkind IN ('v','q')", "relkind = 'v'")
+	require.Equal(t, oldTableBranches[1], original.Replace(tableBranches[1]),
+		"only subscription TABLES labels virtual rows as VIEW and accepts their null physical ID")
+
+	columnFilter := catalog.NonIndexRelationSQLPredicateForColumns("mc.att_relname", "mc.relkind", "mc.extra_info")
+	virtualColumnFilter := "((mc.relkind = 'q' AND mc.rel_id IS NULL) OR " + columnFilter + ")"
+	require.Equal(t, 1, strings.Count(InformationSchemaColumnsDDL, virtualColumnFilter))
+	require.Equal(t, 2, strings.Count(InformationSchemaColumnsDDL, queryPublicationLabelPredicate))
+	require.Equal(t, 1, strings.Count(InformationSchemaColumnsDDL, queryPublicationColumnPrivileges))
+	original = strings.NewReplacer(virtualColumnFilter, columnFilter,
+		queryPublicationLabelPredicate, "length(mc.attr_enum) > 0",
+		queryPublicationColumnPrivileges, "'select,insert,update,references'")
+	require.Equal(t, InformationSchemaColumnsPreQueryPublicationDDL, original.Replace(InformationSchemaColumnsDDL),
+		"only the subscription COLUMNS source accepts virtual rows, renders empty ENUM members, and reports read-only privileges")
+	require.Contains(t, InformationSchemaColumnsDDL, "FROM mo_subscription_tables() mt WHERE mt.relkind = 'v' AND (")
+	require.NotContains(t, InformationSchemaColumnsPreQueryPublicationDDL, "mc.relkind = 'q'")
+
+	for _, ddl := range []string{InformationSchemaTablesCurrentDDL, InformationSchemaColumnsDDL} {
+		statements, err := mysql.Parse(context.Background(), ddl, 1)
+		require.NoError(t, err)
+		require.Len(t, statements, 1)
+		statements[0].Free()
+	}
 }
 
 func TestInformationSchemaCurrentColumnsFiltersPhysicalIndexes(t *testing.T) {
@@ -899,4 +937,9 @@ func TestInformationSchemaCurrentColumnsFiltersPhysicalIndexes(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, statements, 1)
 	statements[0].Free()
+}
+
+func TestSysViewProcesslistConnectionID(t *testing.T) {
+	assert.NotContains(t, InformationSchemaProcesslistDDL, "conn_id AS ID")
+	assert.Equal(t, strings.Replace(InformationSchemaProcesslistDDL, "proxy_host from", "proxy_host, conn_id AS ID from", 1), InformationSchemaProcesslistWithIDDDL)
 }

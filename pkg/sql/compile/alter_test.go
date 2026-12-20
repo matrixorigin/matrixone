@@ -2680,12 +2680,16 @@ func (w alterCopyAutoIncrEpochWorkspace) SupportsAutoIncrEpochFence() bool {
 	return w.supported
 }
 
+func expectedAlterCopyMaxSQL(column string) string {
+	return fmt.Sprintf("select case when max(`%[1]s`) > 0 then cast(max(`%[1]s`) as unsigned) else cast(0 as unsigned) end from `test`.`dept_copy`", column)
+}
+
 func TestReconcileAlterCopyAutoIncrementUsesStableIdentityAndSafeBounds(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	resultMP := mpool.MustNewZero()
 	sourceOffsetSQL := "select col_index, offset from mo_catalog.mo_increment_columns where table_id = 1"
-	renamedMaxSQL := "select cast(coalesce(max(case when `renamed_id` > 0 then `renamed_id` else 0 end), 0) as unsigned) from `test`.`dept_copy`"
-	reusedMaxSQL := "select cast(coalesce(max(case when `id` > 0 then `id` else 0 end), 0) as unsigned) from `test`.`dept_copy`"
+	renamedMaxSQL := expectedAlterCopyMaxSQL("renamed_id")
+	reusedMaxSQL := expectedAlterCopyMaxSQL("id")
 	spyExec := &alterCopyInsertSpyExecutor{results: map[string]executor.Result{
 		sourceOffsetSQL: newTableCloneOffsetResult(t, resultMP, 0, 500),
 		renamedMaxSQL:   newAlterCopyFixedResult(t, resultMP, types.T_uint64.ToType(), []uint64{40}),
@@ -2747,7 +2751,7 @@ func TestReconcileAlterCopyAutoIncrementPreservesFreshColumnInitialization(t *te
 		t.Run(fmt.Sprintf("session offset %d", sessionOffset), func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			resultMP := mpool.MustNewZero()
-			maxSQL := "select cast(coalesce(max(case when `new_id` > 0 then `new_id` else 0 end), 0) as unsigned) from `test`.`dept_copy`"
+			maxSQL := expectedAlterCopyMaxSQL("new_id")
 			spyExec := &alterCopyInsertSpyExecutor{results: map[string]executor.Result{
 				maxSQL: newAlterCopyFixedResult(t, resultMP, types.T_uint64.ToType(), []uint64{0}),
 			}}
@@ -2817,7 +2821,7 @@ func TestReconcileAlterCopyAutoIncrementPreservesFreshColumnInitialization(t *te
 func TestReconcileAlterCopyAutoIncrementAdvancesFreshColumnFromCopiedRows(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	resultMP := mpool.MustNewZero()
-	maxSQL := "select cast(coalesce(max(case when `new_id` > 0 then `new_id` else 0 end), 0) as unsigned) from `test`.`dept_copy`"
+	maxSQL := expectedAlterCopyMaxSQL("new_id")
 	spyExec := &alterCopyInsertSpyExecutor{results: map[string]executor.Result{
 		maxSQL: newAlterCopyFixedResult(t, resultMP, types.T_uint64.ToType(), []uint64{7}),
 	}}
@@ -2865,8 +2869,8 @@ func TestReconcileAlterCopyAutoIncrementPreservesFreshColumnAlongsideRetainedCol
 	ctrl := gomock.NewController(t)
 	resultMP := mpool.MustNewZero()
 	sourceOffsetSQL := "select col_index, offset from mo_catalog.mo_increment_columns where table_id = 1"
-	retainedMaxSQL := "select cast(coalesce(max(case when `old_id` > 0 then `old_id` else 0 end), 0) as unsigned) from `test`.`dept_copy`"
-	freshMaxSQL := "select cast(coalesce(max(case when `new_id` > 0 then `new_id` else 0 end), 0) as unsigned) from `test`.`dept_copy`"
+	retainedMaxSQL := expectedAlterCopyMaxSQL("old_id")
+	freshMaxSQL := expectedAlterCopyMaxSQL("new_id")
 	spyExec := &alterCopyInsertSpyExecutor{results: map[string]executor.Result{
 		sourceOffsetSQL: newTableCloneOffsetResult(t, resultMP, 0, 50),
 		retainedMaxSQL:  newAlterCopyFixedResult(t, resultMP, types.T_uint64.ToType(), []uint64{0}),
@@ -2936,7 +2940,7 @@ func TestReconcileAlterCopyAutoIncrementExplicitResetIgnoresReservedSourceRange(
 	ctrl := gomock.NewController(t)
 	resultMP := mpool.MustNewZero()
 	sourceOffsetSQL := "select col_index, offset from mo_catalog.mo_increment_columns where table_id = 1"
-	maxSQL := "select cast(coalesce(max(case when `id` > 0 then `id` else 0 end), 0) as unsigned) from `test`.`dept_copy`"
+	maxSQL := expectedAlterCopyMaxSQL("id")
 	spyExec := &alterCopyInsertSpyExecutor{results: map[string]executor.Result{
 		maxSQL: newAlterCopyFixedResult(t, resultMP, types.T_uint64.ToType(), []uint64{500}),
 	}, errs: map[string]error{sourceOffsetSQL: errors.New("source offset must not be read")}}
@@ -2978,7 +2982,7 @@ func TestReconcileAlterCopyAutoIncrementExplicitResetIgnoresReservedSourceRange(
 func TestReconcileAlterCopyAutoIncrementAdvancesReplacementEpoch(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	resultMP := mpool.MustNewZero()
-	maxSQL := "select cast(coalesce(max(case when `id` > 0 then `id` else 0 end), 0) as unsigned) from `test`.`dept_copy`"
+	maxSQL := expectedAlterCopyMaxSQL("id")
 	spyExec := &alterCopyInsertSpyExecutor{results: map[string]executor.Result{
 		maxSQL: newAlterCopyFixedResult(t, resultMP, types.T_uint64.ToType(), []uint64{40}),
 	}}
@@ -3264,7 +3268,7 @@ func TestReconcileAlterCopyAutoIncrementSkipsHiddenAndRejectsNarrowedOverflow(t 
 		ctrl := gomock.NewController(t)
 		resultMP := mpool.MustNewZero()
 		sourceOffsetSQL := "select col_index, offset from mo_catalog.mo_increment_columns where table_id = 1"
-		maxSQL := "select cast(coalesce(max(case when `id` > 0 then `id` else 0 end), 0) as unsigned) from `test`.`dept_copy`"
+		maxSQL := expectedAlterCopyMaxSQL("id")
 		spyExec := &alterCopyInsertSpyExecutor{results: map[string]executor.Result{
 			sourceOffsetSQL: newTableCloneOffsetResult(t, resultMP, 0, 300),
 			maxSQL:          newAlterCopyFixedResult(t, resultMP, types.T_uint64.ToType(), []uint64{40}),
@@ -3294,7 +3298,7 @@ func TestReconcileAlterCopyAutoIncrementSkipsHiddenAndRejectsNarrowedOverflow(t 
 func TestReconcileAlterCopyAutoIncrementStopsAfterCancellation(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	resultMP := mpool.MustNewZero()
-	firstMaxSQL := "select cast(coalesce(max(case when `first` > 0 then `first` else 0 end), 0) as unsigned) from `test`.`dept_copy`"
+	firstMaxSQL := expectedAlterCopyMaxSQL("first")
 	spyExec := &alterCopyInsertSpyExecutor{results: map[string]executor.Result{
 		firstMaxSQL: newAlterCopyFixedResult(t, resultMP, types.T_uint64.ToType(), []uint64{40}),
 	}}
@@ -4690,6 +4694,8 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 			liveTableDef := plan.DeepCopyTableDef(tableDef, true)
 			if tc.stale {
 				liveTableDef.Version++
+			} else {
+				originRel.EXPECT().GetExtraInfo().Return(&api.SchemaExtra{}).Times(1)
 			}
 			originRel.EXPECT().CopyTableDef(gomock.Any()).Return(liveTableDef).Times(1)
 
@@ -4962,10 +4968,11 @@ func TestScopeAlterTableCopyPrecheckPrimaryKeyThenSkipDedup(t *testing.T) {
 		Return(timestamp.Timestamp{}).AnyTimes()
 
 	tableDef := &plan.TableDef{
-		TblId: 1,
-		Name:  "dept",
+		TblId:     1,
+		Name:      "dept",
+		TableType: catalog.SystemOrdinaryRel,
 		Cols: []*plan.ColDef{
-			{ColId: 1, Name: "col4", Typ: plan.Type{Id: int32(types.T_int32)}},
+			{ColId: 1, Seqnum: 3, Name: "col4", Typ: plan.Type{Id: int32(types.T_int32)}},
 		},
 		Pkey: &plan.PrimaryKeyDef{PkeyColName: catalog.FakePrimaryKeyColName},
 	}
@@ -5007,6 +5014,7 @@ func TestScopeAlterTableCopyPrecheckPrimaryKeyThenSkipDedup(t *testing.T) {
 	originRel.EXPECT().GetTableID(gomock.Any()).Return(uint64(1)).AnyTimes()
 	originRel.EXPECT().GetTableIdentity().Return(defines.TableIdentity{LogicalID: 1}).AnyTimes()
 	originRel.EXPECT().GetTableDef(gomock.Any()).Return(tableDef).AnyTimes()
+	originRel.EXPECT().GetExtraInfo().Return(&api.SchemaExtra{}).Times(1)
 	originRel.EXPECT().TableDefs(gomock.Any()).Return(nil, nil).AnyTimes()
 	originRel.EXPECT().CopyTableDef(gomock.Any()).
 		Return(plan.DeepCopyTableDef(tableDef, true)).Times(1)
@@ -5023,6 +5031,7 @@ func TestScopeAlterTableCopyPrecheckPrimaryKeyThenSkipDedup(t *testing.T) {
 
 	insertErr := errors.New("stop after insert-copy")
 	spyExec := &alterCopyInsertSpyExecutor{
+		createSQL: alterTable.CreateTmpTableSql,
 		insertSQL: alterTable.InsertTmpDataSql,
 		insertErr: insertErr,
 	}
@@ -5036,8 +5045,12 @@ func TestScopeAlterTableCopyPrecheckPrimaryKeyThenSkipDedup(t *testing.T) {
 
 	err := s.AlterTableCopy(c)
 	require.ErrorIs(t, err, insertErr)
+	require.NotNil(t, spyExec.createCtx)
+	assert.Equal(t, map[string]api.CopyColumnIdentity{"col4": {PhysicalID: 1, Sequence: 3}},
+		api.CopyColumnOriginsForTable(spyExec.createCtx, "test", "dept_copy", 2, 1))
 	assert.False(t, alterTable.Options.SkipPkDedup)
 	require.NotNil(t, spyExec.insertCtx)
+	assert.Empty(t, api.CopyColumnOriginsForTable(spyExec.insertCtx, "test", "dept_copy", 2, 1))
 	assert.Equal(t, true, spyExec.insertCtx.Value(ioutil.PipelineFlushKey) == true)
 	require.NotSame(t, alterTable.Options, spyExec.insertOption.AlterCopyDedupOpt())
 	require.True(t, spyExec.insertOption.AlterCopyDedupOpt().SkipPkDedup)

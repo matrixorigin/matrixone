@@ -398,6 +398,55 @@ func EncodeDict(dst, src *Vector, mp *mpool.MPool) (bool, error) {
 	return true, nil
 }
 
+// exactCopyBuffer returns a buffer of n bytes from mp to copy into: buf when
+// its capacity is n, else a new allocation of exactly n, buf freed. On error
+// it returns nil, buf already freed.
+func exactCopyBuffer(buf []byte, n int, mp *mpool.MPool) ([]byte, error) {
+	if cap(buf) == n {
+		return buf[:n], nil
+	}
+	mp.Free(buf)
+	if n == 0 {
+		return nil, nil
+	}
+	return mp.Alloc(n, true)
+}
+
+// CopyDict copies the DICT vector src, owned or borrowed, into dst, an empty
+// vector of mp, as an owned DICT vector of mp: its codes, dictionary and
+// NULLs, without expanding a row. It reports false, leaving dst unchanged,
+// when src is not DICT. The copy is exactly sized: a dst buffer is kept only
+// when its capacity is what the copy needs, so capacity from an earlier,
+// larger block or dictionary does not stay charged. src is only read.
+func CopyDict(dst, src *Vector, mp *mpool.MPool) (bool, error) {
+	if src.class < DICT {
+		return false, nil
+	}
+	if err := dst.checkMP(mp); err != nil {
+		return false, err
+	}
+	if dst.length != 0 {
+		return false, moerr.NewInternalErrorNoCtx("CopyDict into a vector that holds rows")
+	}
+	n := src.length
+	var err error
+	if dst.data, err = exactCopyBuffer(dst.data, n, mp); err != nil {
+		return false, err
+	}
+	if dst.area, err = exactCopyBuffer(dst.area, len(src.area), mp); err != nil {
+		return false, err
+	}
+	copy(dst.data, src.data[:n])
+	copy(dst.area, src.area)
+	dst.nsp.Clear()
+	copyBitmapWithinLength(&dst.nsp, &src.nsp, n)
+	dst.typ = src.typ
+	dst.class = DICT
+	dst.length = n
+	dst.sorted = src.sorted
+	return true, nil
+}
+
 // ---------------------------------------------------------------------------
 // Flattening
 
@@ -441,6 +490,12 @@ func (v *Vector) Flatten() error {
 // panics, like any other pool exhaustion there.
 func (v *Vector) mustFlatten() {
 	if err := v.flatten(); err != nil {
+		// A capacity rejection panics as a direct MPool capacity error, as
+		// mpool reports one at an operator boundary: it survives remote
+		// pipeline encoding and stays retryable for spilling operators.
+		if mpool.IsRetryableAllocationCapacity(err) {
+			panic(moerr.NewMPoolCapacityNoCtxf("dictionary flatten: %v", err))
+		}
 		panic(err)
 	}
 }

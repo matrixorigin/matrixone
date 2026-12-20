@@ -16,6 +16,7 @@ package hashbuild
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -75,35 +76,44 @@ func newSpillTestHarness(t *testing.T, limit uint64) *spillTestHarness {
 
 func TestSpillWriterAccountedCacheHandoff(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		limit    uint64
-		pressure bool
+		name      string
+		limit     uint64
+		pressure  bool
+		autoSpill bool
+		wantGrant uint64
 	}{
-		{"admitted", 1 << 30, false},
-		{"tiny-envelope", 8 << 20, false},
-		{"memory-pressure", 1 << 30, true},
+		{name: "admitted", limit: 1 << 30, wantGrant: 4 << 20},
+		{name: "tiny-envelope", limit: 8 << 20},
+		{name: "memory-pressure", limit: 1 << 30, pressure: true},
+		{name: "auto-no-share", limit: 1 << 30, autoSpill: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newSpillTestHarness(t, tc.limit)
 			t.Cleanup(func() { h.close(t) })
+			h.op.ctr.autoSpill = tc.autoSpill
 			if tc.pressure {
 				require.NoError(t, h.budget.UpdateAggregateCap(1))
 			}
-			payload := []byte("complete-record")
+			payload := bytes.Repeat([]byte("ab"), 64<<10)
 			for range 2 {
 				require.NoError(t, h.op.ctr.writeSpillPayload(h.proc, h.files, 0, payload, 1, nil))
 			}
 			entry := h.op.ctr.spillBundle.entries[0]
 			require.Nil(t, entry.file)
+			require.Zero(t, h.generation.Used(), "the default window covers the first 256 KiB")
+			require.NoError(t, h.op.ctr.writeSpillPayload(h.proc, h.files, 0, payload, 1, nil))
+			if tc.pressure {
+				// A refused grant must not be retried on every subsequent append.
+				require.NoError(t, h.budget.UpdateAggregateCap(tc.limit))
+			}
 			require.NoError(t, h.op.ctr.writeSpillPayload(h.proc, h.files, 0, payload, 1, nil))
 			require.Nil(t, entry.file)
 			require.Zero(t, h.generation.SpillFDUsed())
-			if tc.limit >= 1<<30 && !tc.pressure {
+			require.Equal(t, tc.wantGrant, h.generation.Used())
+			if tc.wantGrant != 0 {
 				require.NotNil(t, entry.cacheToken)
-				require.Equal(t, uint64(4<<20), h.generation.Used())
 			} else {
 				require.Nil(t, entry.cacheToken)
-				require.Zero(t, h.generation.Used())
 			}
 			files, err := h.op.ctr.spillBundle.accountedFiles(h.proc.Ctx, h.generation)
 			require.NoError(t, err)
@@ -124,7 +134,7 @@ func TestSpillWriterAccountedCacheHandoff(t *testing.T) {
 			require.NoError(t, err)
 			actual, err := io.ReadAll(fd)
 			require.NoError(t, err)
-			require.Equal(t, strings.Repeat(string(payload), 3), string(actual))
+			require.Equal(t, bytes.Repeat(payload, 4), actual)
 			require.NoError(t, files[0].Close())
 			require.NoError(t, files[0].Close())
 			token.Release()
@@ -132,6 +142,24 @@ func TestSpillWriterAccountedCacheHandoff(t *testing.T) {
 			require.Zero(t, h.generation.SpillDiskUsed())
 		})
 	}
+}
+
+func TestSpillWriterSharesBuildAllowanceAcrossBuckets(t *testing.T) {
+	h := newSpillTestHarness(t, 1<<30)
+	t.Cleanup(func() { h.close(t) })
+	ctr := &h.op.ctr
+	ctr.autoSpill = true
+	ctr.autoSpillTriggered = true
+	ctr.autoSpillLimitAtTrigger = 64 << 20
+	payload := make([]byte, 256<<10+1)
+	for bucket := range spillNumBuckets {
+		require.NoError(t, ctr.writeSpillPayload(h.proc, h.files, bucket, payload, 1, nil))
+	}
+	// The query could admit 128 MiB, twice the share that forced this
+	// worker to spill in the first place.
+	require.Equal(t, ctr.autoSpillLimitAtTrigger/4, h.generation.Used())
+	ctr.spillBundle.release()
+	require.Zero(t, h.generation.Used())
 }
 
 func TestSpillWriterPressureFallbackAndCleanup(t *testing.T) {
@@ -172,12 +200,13 @@ func TestSpillWriterHandoffUnderFDPressure(t *testing.T) {
 	g, err := h.budget.OpenGenerationWithSpillCaps(2, 1<<30, 1<<20, 2)
 	require.NoError(t, err)
 	h.op.ctr.hashmapBuilder.setBudget(g)
-	for bucket := range 3 {
-		require.NoError(t, h.op.ctr.writeSpillPayload(h.proc, h.files, bucket, []byte{byte(bucket)}, 1, nil))
+	payloads := [][]byte{[]byte("small"), bytes.Repeat([]byte{1}, (256<<10)+1), bytes.Repeat([]byte{2}, 256<<10)}
+	for bucket, payload := range payloads {
+		require.NoError(t, h.op.ctr.writeSpillPayload(h.proc, h.files, bucket, payload, 1, nil))
 	}
 	bundle := h.op.ctr.spillBundle
-	for bucket := range 3 {
-		require.NotNil(t, bundle.entries[bucket].cacheToken)
+	require.Equal(t, uint64(4<<20), g.Used(), "only the oversized first write needs a grant")
+	for bucket := range payloads {
 		require.Nil(t, bundle.entries[bucket].file)
 	}
 	reader, err := g.ReserveSpillFD(1)
@@ -205,7 +234,7 @@ func TestSpillWriterHandoffUnderFDPressure(t *testing.T) {
 			defer func() { require.NoError(t, files[bucket].Close()) }()
 			actual, err := io.ReadAll(file)
 			require.NoError(t, err)
-			require.Equal(t, []byte{byte(bucket)}, actual)
+			require.Equal(t, payloads[bucket], actual)
 		}()
 	}
 	require.Zero(t, g.SpillDiskUsed())
@@ -288,7 +317,8 @@ func TestSpillWriterFailedAdmissionReturnsResources(t *testing.T) {
 				_, err = h.op.ctr.spillBundle.accountedFiles(h.proc.Ctx, h.generation)
 				require.ErrorContains(t, err, "corrupted spill file size")
 			case "handoff-open":
-				require.NoError(t, h.op.ctr.writeSpillPayload(h.proc, h.files, 0, []byte("ok"), 1, nil))
+				require.NoError(t, h.op.ctr.writeSpillPayload(h.proc, h.files, 0, make([]byte, (256<<10)+1), 1, nil))
+				require.Positive(t, h.generation.Used())
 				entry := h.op.ctr.spillBundle.entries[0]
 				require.Nil(t, entry.file)
 				require.NoError(t, fs.RemoveFile(h.proc.Ctx, entry.name))
@@ -325,12 +355,26 @@ func TestDirectSpillKeepsAdmittedRecoveryUntilBuildEnds(t *testing.T) {
 			t.Cleanup(func() { cancel(context.Canceled) })
 			child := colexec.NewMockOperator()
 			t.Cleanup(func() { child.Free(h.proc, false, nil) })
-			for _, value := range []int64{1, 2} {
-				input := batch.NewWithSize(1)
+			// One skewed bucket fits in memory, but retaining it plus two
+			// whole-batch scratch copies would spill before the second input.
+			const rows = 512
+			payload := []byte(strings.Repeat("x", 6<<10))
+			for _, count := range []int{rows, 1} {
+				input := batch.NewWithSize(2)
 				child.WithBatchs([]*batch.Batch{input})
 				input.Vecs[0] = vector.NewVec(types.T_int64.ToType(), h.proc.Mp())
-				require.NoError(t, vector.AppendFixed(input.Vecs[0], value, false, h.proc.Mp()))
-				input.SetRowCount(1)
+				input.Vecs[1] = vector.NewVec(types.T_text.ToType(), h.proc.Mp())
+				for i := range count {
+					value := payload
+					if i == rows-1 {
+						// The last row must fit even after smaller selections have
+						// populated the reusable vectors and marshal buffer.
+						value = make([]byte, 512<<10)
+					}
+					require.NoError(t, vector.AppendFixed(input.Vecs[0], int64(1), false, h.proc.Mp()))
+					require.NoError(t, vector.AppendBytes(input.Vecs[1], value, false, h.proc.Mp()))
+				}
+				input.SetRowCount(count)
 			}
 			var reserved uint64
 			child.WithBatchCallback(func(index int) {
@@ -361,7 +405,7 @@ func TestDirectSpillKeepsAdmittedRecoveryUntilBuildEnds(t *testing.T) {
 				require.Zero(t, h.generation.SpillDiskUsed())
 			} else {
 				require.NoError(t, err)
-				require.Equal(t, int64(2), spillFileRows(t, h))
+				require.Equal(t, int64(rows+1), spillFileRows(t, h))
 			}
 			require.True(t, ended)
 			require.Nil(t, h.op.ctr.recoveryCapacity)
@@ -462,12 +506,47 @@ func TestShouldSpillBatches(t *testing.T) {
 	op.ctr.setSpillThreshold(1)
 	op.ctr.hashmapBuilder.Batches.Buf = []*batch.Batch{bat}
 	op.ctr.hashmapBuilder.InputBatchRowCount = bat.RowCount()
-	require.True(t, op.shouldSpillBatches())
+	check := func(want bool) {
+		t.Helper()
+		spill, err := op.shouldSpill(0)
+		require.NoError(t, err)
+		require.Equal(t, want, spill)
+	}
+	check(true)
 	op.IsShuffle = false
-	require.False(t, op.shouldSpillBatches())
+	check(false)
 	op.IsShuffle = true
 	op.NeedHashMap = false
-	require.False(t, op.shouldSpillBatches())
+	check(false)
+}
+
+func TestAutoSpillFollowsActiveOwners(t *testing.T) {
+	const capacity = 8 << 30
+	budget := process.MustNewExecutionResourceBudget(capacity, capacity)
+	first, err := budget.OpenGeneration(1)
+	require.NoError(t, err)
+	participant, err := first.RegisterMemoryGrowthParticipant()
+	require.NoError(t, err)
+	defer participant.Release()
+	op := &HashBuild{IsShuffle: true, NeedHashMap: true}
+	op.ctr.autoSpill, op.ctr.spillThreshold = true, 128<<20
+	op.ctr.memoryGrowthParticipant = participant
+	check := func(want bool) {
+		t.Helper()
+		spill, err := op.shouldSpill(768 << 20)
+		require.NoError(t, err)
+		require.Equal(t, want, spill)
+	}
+	check(false)
+	second, err := budget.OpenGeneration(2)
+	require.NoError(t, err)
+	other, err := second.RegisterMemoryGrowthParticipant()
+	require.NoError(t, err)
+	defer other.Release()
+	check(true)
+	require.Equal(t, uint64(512<<20), op.ctr.autoSpillLimitAtTrigger)
+	require.True(t, other.Release())
+	check(false)
 }
 
 func TestAutoSpillUsesLiveExecutionHeadroom(t *testing.T) {
@@ -482,16 +561,17 @@ func TestAutoSpillUsesLiveExecutionHeadroom(t *testing.T) {
 	defer second.Release()
 
 	op := &HashBuild{IsShuffle: true, NeedHashMap: true}
-	op.ctr.setSpillThreshold(0)
+	op.ctr.autoSpill, op.ctr.spillThreshold = true, 256*mpool.MB
 	op.ctr.memoryGrowthParticipant = first
-	spill, err := op.shouldSpillBeforeRetain(64*mpool.MB, nil)
+	// A capped share does not lower the baseline unless the build exceeds that share.
+	spill, err := op.shouldSpill(192 * mpool.MB)
 	require.NoError(t, err)
 	require.False(t, spill)
 
 	retained, err := generation.ReserveTransientMemory(300 * mpool.MB)
 	require.NoError(t, err)
 	defer retained.Release()
-	spill, err = op.shouldSpillBeforeRetain(140*mpool.MB, nil)
+	spill, err = op.shouldSpill(140 * mpool.MB)
 	require.NoError(t, err)
 	require.True(t, spill)
 	require.True(t, op.ctr.autoSpillTriggered)
@@ -559,7 +639,7 @@ func BenchmarkAutoSpillRetainedProjection(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {
-				if _, err := op.shouldSpillBeforeRetain(inputBytes, input); err != nil {
+				if _, err := op.shouldSpill(inputBytes); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -596,7 +676,7 @@ func TestAutoSpillProjectsIncomingKeys(t *testing.T) {
 	op.ctr.hashmapBuilder.keyWidth = 8
 	op.ctr.hashmapBuilder.InputBatchRowCount = 513
 	op.ctr.hashmapBuilder.executors = []colexec.ExpressionExecutor{executor}
-	spill, err := op.shouldSpillBeforeRetain(inputBytes, input)
+	spill, err := op.shouldSpill(inputBytes)
 	require.NoError(t, err)
 	require.False(t, spill)
 	projected, err := op.ctr.hashmapBuilder.EstimatedResidentBuildBytesForInput(

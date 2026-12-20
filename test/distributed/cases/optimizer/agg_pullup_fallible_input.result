@@ -1,0 +1,40 @@
+drop database if exists agg_pullup_fallible_input_bvt;
+create database agg_pullup_fallible_input_bvt;
+use agg_pullup_fallible_input_bvt;
+create table a(k int, v int, minv bigint);
+insert into a values (1, 1, 0), (2, 0, -9223372036854775808);
+create table b(k int primary key, v int);
+insert into b values (1, 1), (2, 0);
+analyze table a;
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+agg_pullup_fallible_input_bvt.a  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  3  ¦  2  ¦  1  ¦  2  ¦  1  ¦  176  ¦  OK  ¦  q=1/1
+analyze table b;
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+agg_pullup_fallible_input_bvt.b  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  2  ¦  1  ¦  2  ¦  1  ¦  112  ¦  OK  ¦  q=1/1
+select d.k, d.s
+from (
+select k, sum(abs(minv)) as s
+from a
+group by k
+) d
+join b on d.k = b.k
+where b.v = 1;
+Data truncation: data out of range: data type int, '-9223372036854775808'
+show count(*) warnings;
+➤ @@session.warning_count[-5,0,0]  𝄀
+1
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Error  ¦  1690  ¦  data out of range: data type int, '-9223372036854775808'
+update a set minv = -7 where k = 2;
+select d.k, d.s
+from (
+select k, sum(abs(minv)) as s
+from a
+group by k
+) d
+join b on d.k = b.k
+where b.v = 1;
+➤ k[4,32,0]  ¦  s[3,38,0]  𝄀
+1  ¦  0
+drop database agg_pullup_fallible_input_bvt;

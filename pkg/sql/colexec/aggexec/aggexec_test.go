@@ -100,13 +100,17 @@ func TestAggExecPreAllocateFirstChunkReusesStandbySlice(t *testing.T) {
 	require.Equal(t, 1, exec.GetNumGroups())
 }
 
-func TestAggExecSaveIntermediateRejectsInvalidChunkBeforeWriting(t *testing.T) {
+func TestAggExecPartialColumnsRejectsInvalidChunkBeforeWriting(t *testing.T) {
+	mp := mpool.MustNewZero()
 	exec := &aggExec{state: make([]aggState, 1)}
+	exec.stateTypes = []types.Type{types.T_int64.ToType()}
 	for _, chunk := range []int{-1, 1} {
-		var output bytes.Buffer
-		require.Error(t, exec.SaveIntermediateResultOfChunk(chunk, &output))
-		require.Zero(t, output.Len())
+		vecs := newPartialVecs(exec, mp)
+		require.Error(t, exec.PartialColumns(chunk, vecs, mp))
+		require.Zero(t, vecs[0].Length())
+		freeVecs(vecs, mp)
 	}
+	require.Zero(t, mp.CurrNB())
 }
 
 func TestAggArgumentArenaGrowthFailureIsTransactional(t *testing.T) {
@@ -514,11 +518,11 @@ func TestAggStateReadRejectsNegativeCountBeforeReuse(t *testing.T) {
 
 type nonConsumingAggregateState struct{}
 
-func (*nonConsumingAggregateState) MarshalBinary() ([]byte, error) { return nil, nil }
-func (*nonConsumingAggregateState) UnmarshalBinary([]byte) error   { return nil }
-func (*nonConsumingAggregateState) UnmarshalFromReader(io.Reader) error {
-	return nil
-}
+func (*nonConsumingAggregateState) MarshaledSize() int                  { return 0 }
+func (*nonConsumingAggregateState) MarshalTo(io.Writer) error           { return nil }
+func (*nonConsumingAggregateState) UnmarshalFromReader(io.Reader) error { return nil }
+func (*nonConsumingAggregateState) Size() int64                         { return 0 }
+func (*nonConsumingAggregateState) Free()                               {}
 
 func TestAggStateReadRejectsInconsistentAndTruncatedState(t *testing.T) {
 	mp := mpool.MustNewZero()
@@ -541,7 +545,7 @@ func TestAggStateReadRejectsInconsistentAndTruncatedState(t *testing.T) {
 
 	newOpaqueInfo := func() aggInfo {
 		return aggInfo{
-			makeMarshalerUnmarshaler: func(*mpool.MPool, *AllocationAccount) (MarshalerUnmarshaler, error) {
+			makeObject: func(*mpool.MPool, *AllocationAccount) (AggObject, error) {
 				return &nonConsumingAggregateState{}, nil
 			},
 		}

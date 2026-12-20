@@ -74,6 +74,93 @@ select e.id, g.manager_name from employee e left join graph_table(org_graph matc
 3  ¦  Robin  𝄀
 4  ¦  null  𝄀
 5  ¦  null
+select o.id, (select sum(n) from graph_table(org_graph match (a) columns ((select id from (select a.id) t) as n)) g) as total from employee o where o.id <= 2 order by o.id;
+➤ id[-5,64,0]  ¦  total[3,38,0]  𝄀
+1  ¦  66  𝄀
+2  ¦  66
+select o.id, (select sum(id) from employee) as total from employee o where o.id <= 2 order by o.id;
+➤ id[-5,64,0]  ¦  total[3,38,0]  𝄀
+1  ¦  66  𝄀
+2  ¦  66
+select * from graph_table(org_graph match (a where a.id <= 2) columns (
+(select a.id union all select 0 order by id desc limit 1) as hi,
+(select f.`a.id + 1` from (select a.id + 1) f) as n)) order by hi;
+➤ hi[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  2  𝄀
+2  ¦  3
+select * from graph_table(org_graph match (a where a.id <= 2) columns (
+(select a.id order by id) as sorted_id,
+(select a.id group by a.id having id = 2) as matching_id)) order by sorted_id;
+➤ sorted_id[-5,64,0]  ¦  matching_id[-5,64,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  2
+select * from graph_table(org_graph match (a where a.id <= 2) columns (
+(select a.id as id order by id) as sorted_id,
+(select a.id as id group by a.id having id = 2) as matching_id)) order by sorted_id;
+➤ sorted_id[-5,64,0]  ¦  matching_id[-5,64,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  2
+select * from graph_table(org_graph match (a) columns ((select a.id + 1 order by id) as x));
+invalid input: column id does not exist
+select * from graph_table(org_graph match (a where a.id <= 2) columns (
+(select t.id from (select a.id group by a.id with rollup) t where t.id is not null) as x)) order by x;
+➤ x[-5,64,0]  𝄀
+1  𝄀
+2
+select * from graph_table(org_graph match (a where a.id <= 2) columns (
+(select t.id from (select a.id as id group by a.id with rollup) t where t.id is not null) as x)) order by x;
+➤ x[-5,64,0]  𝄀
+1  𝄀
+2
+select o.id, (select sum(n) from graph_table(org_graph match (a) columns ((select id from (select a.id group by a.id with rollup) t where id is not null) as n)) g) as total from employee o where o.id <= 2 order by o.id;
+➤ id[-5,64,0]  ¦  total[3,38,0]  𝄀
+1  ¦  66  𝄀
+2  ¦  66
+select * from graph_table(org_graph match (a where a.id <= 2) columns (
+(select a.id group by a.id with rollup order by id desc limit 1) as sorted_id,
+(select a.id group by a.id with rollup having id = 2) as matching_id,
+(select t.`a.id + 1` from (select a.id + 1 group by a.id with rollup) t where t.`a.id + 1` is not null) as n)) order by sorted_id;
+➤ sorted_id[-5,64,0]  ¦  matching_id[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  null  ¦  2  𝄀
+2  ¦  2  ¦  3
+select * from graph_table(org_graph match (a where a.id <= 2) columns (
+(select a.id as id group by a.id with rollup order by id desc limit 1) as sorted_id,
+(select a.id as id group by a.id with rollup having id = 2) as matching_id,
+(select t.n from (select a.id + 1 as n group by a.id with rollup) t where t.n is not null) as n)) order by sorted_id;
+➤ sorted_id[-5,64,0]  ¦  matching_id[-5,64,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  null  ¦  2  𝄀
+2  ¦  2  ¦  3
+select * from graph_table(org_graph match (a where a.id <= 2) columns (
+(select t.id from (select a.id, row_number() over (order by a.id) as rn group by a.id with rollup order by id) t where t.id is not null) as x)) order by x;
+➤ x[-5,64,0]  𝄀
+1  𝄀
+2
+select * from graph_table(org_graph match (a) columns ((select a.id + 1 group by a.id with rollup order by id limit 1) as x));
+invalid input: column id does not exist
+select * from graph_table(org_graph match (a where a.id <= 2) columns (
+(select (select t.id from (select a.id) t) as y order by y + 1) as x)) order by x;
+➤ x[-5,64,0]  𝄀
+1  𝄀
+2
+select * from graph_table(org_graph match (a where a.id <= 2)
+where exists (select a.id + 1, t.`a.id + 1` from (select 5 as `a.id + 1`) t having `a.id + 1` = 5)
+columns (a.id)) order by id;
+➤ id[-5,64,0]  𝄀
+1  𝄀
+2
+select f.graph_match, (select count(*) from graph_table(org_graph match (a) where (select graph_match) = 2 columns (1 as dummy)) g) as matches
+from (select id as graph_match from employee where id <= 2) f order by f.graph_match;
+➤ graph_match[-5,64,0]  ¦  matches[-5,64,0]  𝄀
+1  ¦  0  𝄀
+2  ¦  11
+select * from graph_table(org_graph match (a) columns (a.id, (select `a.id`) as x));
+invalid input: column a.id does not exist
+select * from graph_table(org_graph match (a) columns ((select sum(n) from graph_table(org_graph match (b) columns ((select graph_match) as n)) i) as x));
+invalid input: column graph_match does not exist
+select * from graph_table(org_graph match (a where timestampdiff(day, date '2024-02-28', date '2024-03-01') = a.id)
+columns (extract(year from date '2024-02-28') as yr, date_add(date '2024-02-28', interval a.id day) as d));
+➤ yr[-5,64,0]  ¦  d[91,10,0]  𝄀
+2024  ¦  2024-03-01
 create table company (id bigint primary key, name varchar(32));
 create table owns (id bigint primary key, owner bigint, owned bigint);
 insert into company values (10, 'Acme'), (11, 'Globex');
@@ -102,6 +189,128 @@ select * from graph_table(ownership match (c is firm)<-[is owns]-(p is human) wh
 ➤ id[-5,64,0]  𝄀
 2  𝄀
 3
+create table hires (id bigint primary key, company bigint, hired bigint, since int);
+insert into hires values (1, 10, 2, 2020), (2, 11, 2, 2021), (3, 10, 10, 2022);
+create property graph business
+vertex tables (
+employee as person key (id) label person properties (id, name),
+company as company key (id) label company properties (id, name))
+edge tables (
+owns as owns key (id)
+source key (owner) references person (id)
+destination key (owned) references company (id)
+label owns no properties,
+hires as hires key (id)
+source key (company) references company (id)
+destination key (hired) references person (id)
+label hires properties (since));
+select * from graph_table(business match (a)-[e]->(b) columns (a.name as a_name, e.since as since, b.name as b_name)) order by a_name, since, b_name;
+➤ a_name[12,32,0]  ¦  since[4,32,0]  ¦  b_name[12,32,0]  𝄀
+Acme  ¦  2020  ¦  Alice  𝄀
+Acme  ¦  2022  ¦  Pat  𝄀
+Alice  ¦  null  ¦  Acme  𝄀
+Alice  ¦  null  ¦  Acme  𝄀
+Dana  ¦  null  ¦  Globex  𝄀
+Globex  ¦  2021  ¦  Alice
+select * from graph_table(business match (a)-[e is owns|hires]->(b) columns (a.name as a_name, e.since as since, b.name as b_name)) order by a_name, since, b_name;
+➤ a_name[12,32,0]  ¦  since[4,32,0]  ¦  b_name[12,32,0]  𝄀
+Acme  ¦  2020  ¦  Alice  𝄀
+Acme  ¦  2022  ¦  Pat  𝄀
+Alice  ¦  null  ¦  Acme  𝄀
+Alice  ¦  null  ¦  Acme  𝄀
+Dana  ¦  null  ¦  Globex  𝄀
+Globex  ¦  2021  ¦  Alice
+select p.name as a_name, null as since, c.name as b_name from owns o join employee p on p.id = o.owner join company c on c.id = o.owned
+union all select c.name, h.since, p.name from hires h join company c on c.id = h.company join employee p on p.id = h.hired
+order by a_name, since, b_name;
+➤ a_name[12,32,0]  ¦  since[4,32,0]  ¦  b_name[12,32,0]  𝄀
+Acme  ¦  2020  ¦  Alice  𝄀
+Acme  ¦  2022  ¦  Pat  𝄀
+Alice  ¦  null  ¦  Acme  𝄀
+Alice  ¦  null  ¦  Acme  𝄀
+Dana  ¦  null  ¦  Globex  𝄀
+Globex  ¦  2021  ¦  Alice
+select * from graph_table(business match (a)->(b) columns (a.name as a_name, b.name as b_name)) order by a_name, b_name;
+➤ a_name[12,32,0]  ¦  b_name[12,32,0]  𝄀
+Acme  ¦  Alice  𝄀
+Acme  ¦  Pat  𝄀
+Alice  ¦  Acme  𝄀
+Alice  ¦  Acme  𝄀
+Dana  ¦  Globex  𝄀
+Globex  ¦  Alice
+select * from graph_table(business match (a)<-(b) columns (a.name as a_name, b.name as b_name)) order by a_name, b_name;
+➤ a_name[12,32,0]  ¦  b_name[12,32,0]  𝄀
+Acme  ¦  Alice  𝄀
+Acme  ¦  Alice  𝄀
+Alice  ¦  Acme  𝄀
+Alice  ¦  Globex  𝄀
+Globex  ¦  Dana  𝄀
+Pat  ¦  Acme
+select * from graph_table(business match (a is person)-(b) columns (a.name as a_name, b.name as b_name)) order by a_name, b_name;
+➤ a_name[12,32,0]  ¦  b_name[12,32,0]  𝄀
+Alice  ¦  Acme  𝄀
+Alice  ¦  Acme  𝄀
+Alice  ¦  Acme  𝄀
+Alice  ¦  Globex  𝄀
+Dana  ¦  Globex  𝄀
+Pat  ¦  Acme
+select * from graph_table(business match (a is person)->(c)->(a) columns (a.id as id, c.name as name)) order by id, name;
+➤ id[-5,64,0]  ¦  name[12,32,0]  𝄀
+2  ¦  Acme
+select * from graph_table(org_graph match (a where a.name = 'Sol')-(b) columns (a.name as a_name, b.name as b_name));
+➤ a_name[12,32,0]  ¦  b_name[12,32,0]  𝄀
+Sol  ¦  Sol
+create property graph people vertex tables (employee as person key (id) label person properties (name));
+select * from graph_table(people match (a)->(b) columns (a.name as a_name, b.name as b_name));
+➤ a_name[12,32,0]  ¦  b_name[12,32,0]
+select * from graph_table(people match (a)-[e]-(b) columns (count(*) as edges));
+➤ edges[-5,64,0]  𝄀
+0
+select * from graph_table(business match (a)-[e]->(b) columns (e.name as name));
+invalid input: unknown graph property e.name
+select * from graph_table(org_graph match (a is person)-[is reports_to]->(m is person), (b is person)-[is reports_to]->(m) where a.id < b.id columns (a.id as a_id, b.id as b_id, m.name as manager)) order by a_id, b_id;
+➤ a_id[-5,64,0]  ¦  b_id[-5,64,0]  ¦  manager[12,32,0]  𝄀
+2  ¦  3  ¦  Robin
+select a.id as a_id, b.id as b_id, m.name as manager from employee a join employee m on m.id = a.manager_id join employee b on b.manager_id = m.id where a.id < b.id order by a_id, b_id;
+➤ a_id[-5,64,0]  ¦  b_id[-5,64,0]  ¦  manager[12,32,0]  𝄀
+2  ¦  3  ¦  Robin
+select * from graph_table(business match (p is person)-[is owns]->(c is company), (c)-[h is hires]->(q is person) columns (p.id as owner, c.name as name, q.id as hired, h.since as since)) order by owner, hired;
+➤ owner[-5,64,0]  ¦  name[12,32,0]  ¦  hired[-5,64,0]  ¦  since[4,32,0]  𝄀
+2  ¦  Acme  ¦  2  ¦  2020  𝄀
+2  ¦  Acme  ¦  10  ¦  2022  𝄀
+3  ¦  Acme  ¦  2  ¦  2020  𝄀
+3  ¦  Acme  ¦  10  ¦  2022  𝄀
+6  ¦  Globex  ¦  2  ¦  2021
+select o.owner, c.name, h.hired, h.since from owns o join employee p on p.id = o.owner join company c on c.id = o.owned join hires h on h.company = c.id join employee q on q.id = h.hired order by o.owner, h.hired;
+➤ owner[-5,64,0]  ¦  name[12,32,0]  ¦  hired[-5,64,0]  ¦  since[4,32,0]  𝄀
+2  ¦  Acme  ¦  2  ¦  2020  𝄀
+2  ¦  Acme  ¦  10  ¦  2022  𝄀
+3  ¦  Acme  ¦  2  ¦  2020  𝄀
+3  ¦  Acme  ¦  10  ¦  2022  𝄀
+6  ¦  Globex  ¦  2  ¦  2021
+select * from graph_table(org_graph match (m where m.name = 'Robin')<-(a), (m)<-(b), (m)->(t) where a.id < b.id columns (a.id as a_id, b.id as b_id, t.name as top));
+➤ a_id[-5,64,0]  ¦  b_id[-5,64,0]  ¦  top[12,32,0]  𝄀
+2  ¦  3  ¦  Dana
+select * from graph_table(business match (a is person)->(c), (c)->(a) columns (a.id as id, c.name as name)) order by id, name;
+➤ id[-5,64,0]  ¦  name[12,32,0]  𝄀
+2  ¦  Acme
+select * from graph_table(org_graph match (a)-[e]->(b), (c)-[e]->(d) columns (count(*) as edges));
+➤ edges[-5,64,0]  𝄀
+7
+select * from graph_table(ownership match (v is party), (v is human) columns (count(*) as humans));
+➤ humans[-5,64,0]  𝄀
+11
+select * from graph_table(ownership match (v is firm), (v is human) columns (v.name as name));
+➤ name[12,32,0]
+select * from graph_table(business match (p is person where p.id <= 2), (c is company) columns (p.id as id, c.name as name)) order by id, name;
+➤ id[-5,64,0]  ¦  name[12,32,0]  𝄀
+1  ¦  Acme  𝄀
+1  ¦  Globex  𝄀
+2  ¦  Acme  𝄀
+2  ¦  Globex
+select * from graph_table(business match (p is person), (c is company) columns (count(*) as pairs));
+➤ pairs[-5,64,0]  𝄀
+22
 prepare managers from 'select * from graph_table(org_graph match (e is person where e.name = ?)-[is reports_to]->(m is person) columns (m.name as manager_name)) order by manager_name';
 set @who = 'Alice';
 execute managers using @who;
@@ -120,12 +329,14 @@ select * from managers where id < 4 order by id;
 1  ¦  Dana  𝄀
 2  ¦  Robin  𝄀
 3  ¦  Robin
+create view peers as select * from graph_table(org_graph match (a is person)-[is reports_to]->(m is person), (b is person)-[is reports_to]->(m) where a.id < b.id columns (a.id as a_id, b.id as b_id, m.name as manager));
+select * from peers order by a_id, b_id;
+➤ a_id[-5,64,0]  ¦  b_id[-5,64,0]  ¦  manager[12,32,0]  𝄀
+2  ¦  3  ¦  Robin
 select * from graph_table(org_graph match (a is person)-[is reports_to]->{2}(b is person) columns (b.name as name));
 not supported: GRAPH_TABLE quantified edge patterns
-select * from graph_table(org_graph match (a is person)->(b is person) columns (b.name as name));
-not supported: GRAPH_TABLE abbreviated edge patterns
-select * from graph_table(org_graph match (a is person), (b is person) columns (b.name as name));
-not supported: GRAPH_TABLE with more than one path pattern
+select * from graph_table(org_graph match p = (a is person) columns (a.name as name));
+not supported: GRAPH_TABLE path variables
 select * from graph_table(org_graph match (a is person)-[is nosuch]->(b is person) columns (b.name as name));
 invalid input: unknown edge label nosuch
 select * from graph_table(org_graph match (a is person) columns (a.nosuch as x));

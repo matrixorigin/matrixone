@@ -71,6 +71,44 @@ func TestCreateTableMultiplePrimaryKeyWireError(t *testing.T) {
 	})
 }
 
+func TestDropGeneratedColumnDependencyWireError(t *testing.T) {
+	runSQLIntegration(t, func(cluster embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+
+		const table = "generated_drop_wire.invoice"
+		execSQLRequire(t, ctx, db, "create database generated_drop_wire")
+		defer cleanupSQLIntegration(t, cn, "drop database if exists generated_drop_wire")
+		execSQLRequire(t, ctx, db, "create table "+table+" (id int primary key, amount int)")
+		execSQLRequire(t, ctx, db, "insert into "+table+" values (1,4)")
+		execSQLRequire(t, ctx, db, "alter table "+table+" add doubled int generated always as (amount*2) virtual")
+		execSQLRequire(t, ctx, db, "alter table "+table+" add bill int generated always as (doubled+1) stored, add index by_bill(bill)")
+
+		_, err = db.ExecContext(ctx, "alter table "+table+" drop column doubled")
+		var serverErr *mysql.MySQLError
+		require.ErrorAs(t, err, &serverErr)
+		require.Equal(t, uint16(3108), serverErr.Number)
+		require.Equal(t, "HY000", string(serverErr.SQLState[:]))
+
+		var amount, doubled, bill int
+		require.NoError(t, db.QueryRowContext(ctx, "select amount,doubled,bill from "+table+" where id=1").Scan(&amount, &doubled, &bill))
+		require.Equal(t, []int{4, 8, 9}, []int{amount, doubled, bill})
+		execSQLRequire(t, ctx, db, "alter table "+table+" drop column bill")
+
+		// A hidden functional-index key is not a user-defined generated column.
+		execSQLRequire(t, ctx, db, "create table generated_drop_wire.names (id int primary key, name varchar(40), index ix((lower(name))))")
+		_, err = db.ExecContext(ctx, "alter table generated_drop_wire.names drop column name")
+		require.ErrorAs(t, err, &serverErr)
+		require.ErrorContains(t, err, "depends on it")
+		require.NotEqual(t, uint16(3108), serverErr.Number)
+	})
+}
+
 func TestCreateAndDropPitr(t *testing.T) {
 	runSQLIntegration(t,
 		func(c embed.Cluster) {

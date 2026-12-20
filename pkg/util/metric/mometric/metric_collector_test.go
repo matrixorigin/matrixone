@@ -309,10 +309,13 @@ func TestFSCollector(t *testing.T) {
 
 type metricCollectorOutageFS struct {
 	fileservice.FileService
-	recovered  atomic.Bool
-	failedKeys sync.Map
-	failures   chan string
-	healthy    chan string
+	recovered    atomic.Bool
+	failedKeys   sync.Map
+	failures     chan string
+	retryEntered chan string
+	retryRelease <-chan struct{}
+	retryOnce    sync.Once
+	healthy      chan string
 }
 
 var errMetricCollectorOutage = errors.New("metric table upload unavailable")
@@ -321,6 +324,12 @@ func (fs *metricCollectorOutageFS) Write(ctx context.Context, vec fileservice.IO
 	if path.Base(path.Dir(vec.FilePath)) == SingleMetricTable.GetName() && !fs.recovered.Load() {
 		if _, seen := fs.failedKeys.LoadOrStore(vec.FilePath, struct{}{}); !seen {
 			fs.failures <- vec.FilePath
+		} else if fs.retryEntered != nil {
+			// Decide this attempt fails before the shutdown test can recover storage.
+			fs.retryOnce.Do(func() {
+				fs.retryEntered <- vec.FilePath
+				<-fs.retryRelease
+			})
 		}
 		return errMetricCollectorOutage
 	}
@@ -441,16 +450,48 @@ func TestFSCollectorRetriesPendingUploadWhileRunning(t *testing.T) {
 func testFSCollectorRetriesPendingUpload(t *testing.T, shutdown bool) {
 	t.Helper()
 	ctx := t.Context()
-	base, err := fileservice.NewLocalETLFS("etl", t.TempDir())
+	// Leave room for the collector's 10s drain-idle watchdog to report a stalled
+	// upload; this is an outer hang guard, not a 3s latency requirement.
+	const waitTimeout = 30 * time.Second
+	const cleanupTimeout = 5 * time.Second
+	// Retry/drain semantics, not LocalETLFS disk durability, are under test here.
+	// Use memory FS so the timeout measures collector progress, not disk latency.
+	base, err := fileservice.NewMemoryFS("etl", fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { base.Close(context.Background()) })
-	fs := &metricCollectorOutageFS{FileService: base, failures: make(chan string, 1)}
+	var retryEntered chan string
+	var retryRelease chan struct{}
+	if shutdown {
+		retryEntered = make(chan string, 1)
+		retryRelease = make(chan struct{})
+	}
+	var retryReleaseOnce sync.Once
+	releaseRetry := func() {
+		if retryRelease != nil {
+			retryReleaseOnce.Do(func() { close(retryRelease) })
+		}
+	}
+	fs := &metricCollectorOutageFS{
+		FileService:  base,
+		failures:     make(chan string, 1),
+		retryEntered: retryEntered,
+		retryRelease: retryRelease,
+	}
 	factory := export.GetWriterFactory(fs, "node", "CN", false)
 	collector := newMetricFSCollector(factory, WithSqlWorkerNum(1), WithMetricThreshold(1), WithFlushInterval(time.Hour))
 	require.True(t, collector.Start(ctx))
+	var stopDone <-chan struct{}
 	t.Cleanup(func() {
-		if done, stopped := collector.Stop(false); stopped {
-			<-done
+		releaseRetry()
+		if stopDone == nil {
+			stopDone, _ = collector.Stop(false)
+		}
+		if stopDone != nil {
+			select {
+			case <-stopDone:
+			case <-time.After(cleanupTimeout):
+				t.Error("collector did not stop during cleanup")
+			}
 		}
 	})
 	now := time.Now().UnixMicro()
@@ -465,28 +506,38 @@ func testFSCollectorRetriesPendingUpload(t *testing.T, shutdown bool) {
 	var failedPath string
 	select {
 	case failedPath = <-fs.failures:
-	case <-time.After(3 * time.Second):
+	case <-time.After(waitTimeout):
 		t.Fatal("collector did not attempt the metric upload")
 	}
 	_, err = base.StatFile(ctx, failedPath)
 	require.Error(t, err)
 
-	// No more batches arrive after storage recovers. Check the original key
-	// while the collector is still live, or wait for its graceful drain.
-	fs.recovered.Store(true)
+	// No more batches arrive. For shutdown, hold the first background retry after
+	// it commits to failure so Stop must drain the requeued upload after recovery.
 	if shutdown {
+		select {
+		case retryPath := <-retryEntered:
+			require.Equal(t, failedPath, retryPath)
+		case <-time.After(waitTimeout):
+			t.Fatal("collector did not start a retry of the pending upload")
+		}
 		done, stopped := collector.Stop(true)
+		stopDone = done
 		require.True(t, stopped)
+		fs.recovered.Store(true)
+		releaseRetry()
 		select {
 		case <-done:
-		case <-time.After(3 * time.Second):
+		case <-time.After(waitTimeout):
 			t.Fatal("collector did not drain pending uploads")
 		}
 	} else {
+		// Verify retry without new batches while the collector remains live.
+		fs.recovered.Store(true)
 		require.Eventually(t, func() bool {
 			_, err := base.StatFile(ctx, failedPath)
 			return err == nil
-		}, 3*time.Second, 10*time.Millisecond, "collector must retry without new batches or shutdown")
+		}, waitTimeout, 10*time.Millisecond, "collector must retry without new batches or shutdown")
 	}
 	vec := fileservice.IOVector{FilePath: failedPath, Entries: []fileservice.IOEntry{{Size: -1}}}
 	require.NoError(t, base.Read(ctx, &vec))
@@ -499,32 +550,56 @@ func testFSCollectorRetriesPendingUpload(t *testing.T, shutdown bool) {
 type metricCollectorBlockedWrites struct {
 	fileservice.FileService
 	attempts atomic.Int32
-	blocked  chan string
+	started  chan metricCollectorWriteEvent
 	written  chan string
+	errors   chan metricCollectorWriteEvent
 	release  chan struct{}
 }
 
+type metricCollectorWriteEvent struct {
+	path    string
+	attempt int32
+	err     error
+}
+
 func (fs *metricCollectorBlockedWrites) Write(ctx context.Context, vec fileservice.IOVector) error {
-	if fs.attempts.Add(1) <= 2 {
-		fs.blocked <- vec.FilePath
+	attempt := fs.attempts.Add(1)
+	path := vec.FilePath
+	if attempt <= 3 {
+		// The first three starts are the admission proof. Do not send retries
+		// here, because a failed backend may retry without a test receiver.
+		fs.started <- metricCollectorWriteEvent{path: path, attempt: attempt}
+	}
+	if attempt <= 2 {
 		<-fs.release // Simulate a backend holding an upload despite cancellation.
 	}
 	err := fs.FileService.Write(context.WithoutCancel(ctx), vec)
-	if err == nil {
-		fs.written <- vec.FilePath
+	if err != nil {
+		select {
+		case fs.errors <- metricCollectorWriteEvent{path: path, attempt: attempt, err: err}:
+		default:
+		}
+		return err
 	}
+	fs.written <- path
 	return err
 }
 
 func TestFSCollectorUsesRemainingFirstUploadSlot(t *testing.T) {
 	ctx := t.Context()
-	base, err := fileservice.NewLocalETLFS("etl", t.TempDir())
+	// This test exercises upload admission and drain ordering, not local disk
+	// durability. Keep storage in memory so the deadline measures collector
+	// progress instead of filesystem scheduling under coverage or race.
+	const waitTimeout = 30 * time.Second
+	const cleanupTimeout = 5 * time.Second
+	base, err := fileservice.NewMemoryFS("etl", fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
 	defer base.Close(context.Background())
 	fs := &metricCollectorBlockedWrites{
 		FileService: base,
-		blocked:     make(chan string, 2),
+		started:     make(chan metricCollectorWriteEvent, 3),
 		written:     make(chan string, 3),
+		errors:      make(chan metricCollectorWriteEvent, 1),
 		release:     make(chan struct{}),
 	}
 	release := sync.OnceFunc(func() { close(fs.release) })
@@ -539,7 +614,7 @@ func TestFSCollectorUsesRemainingFirstUploadSlot(t *testing.T) {
 		}
 		select {
 		case <-done:
-		case <-time.After(3 * time.Second):
+		case <-time.After(cleanupTimeout):
 			t.Error("collector did not finish after releasing the blocked uploads")
 		}
 	}()
@@ -555,14 +630,17 @@ func TestFSCollectorUsesRemainingFirstUploadSlot(t *testing.T) {
 			},
 		}}))
 	}
-	waitForPath := func(files <-chan string) string {
+	waitForStart := func(phase string) metricCollectorWriteEvent {
 		t.Helper()
 		select {
-		case file := <-files:
-			return file
-		case <-time.After(3 * time.Second):
-			t.Fatal("upload did not reach the expected state")
-			return ""
+		case event := <-fs.started:
+			return event
+		case event := <-fs.errors:
+			t.Fatalf("upload %q failed during %s on attempt %d: %v", event.path, phase, event.attempt, event.err)
+			return metricCollectorWriteEvent{}
+		case <-time.After(waitTimeout):
+			t.Fatalf("upload did not reach %s within %s after %d attempts", phase, waitTimeout, fs.attempts.Load())
+			return metricCollectorWriteEvent{}
 		}
 	}
 	checkFile := func(file, name string) {
@@ -577,11 +655,29 @@ func TestFSCollectorUsesRemainingFirstUploadSlot(t *testing.T) {
 	}
 
 	send("blocked_one")
-	first := waitForPath(fs.blocked)
+	firstStart := waitForStart("the first blocked storage write")
 	send("blocked_two")
-	second := waitForPath(fs.blocked)
+	secondStart := waitForStart("the second blocked storage write")
 	send("healthy")
-	third := waitForPath(fs.written)
+	thirdStart := waitForStart("the healthy storage write")
+	third := func() string {
+		t.Helper()
+		select {
+		case file := <-fs.written:
+			return file
+		case event := <-fs.errors:
+			t.Fatalf("upload %q failed after %s started on attempt %d: %v", event.path, "the healthy storage write", event.attempt, event.err)
+			return ""
+		case <-time.After(waitTimeout):
+			t.Fatalf("healthy storage write did not complete within %s after %d attempts", waitTimeout, fs.attempts.Load())
+			return ""
+		}
+	}()
+	require.Equal(t, int32(1), firstStart.attempt)
+	require.Equal(t, int32(2), secondStart.attempt)
+	require.Equal(t, int32(3), thirdStart.attempt)
+	require.Equal(t, thirdStart.path, third, "healthy upload must complete the third admitted write")
+	first, second := firstStart.path, secondStart.path
 	checkFile(third, "healthy")
 	for _, file := range []string{first, second} {
 		_, err := base.StatFile(ctx, file)
@@ -593,8 +689,13 @@ func TestFSCollectorUsesRemainingFirstUploadSlot(t *testing.T) {
 	require.True(t, stopped)
 	select {
 	case <-done:
-	case <-time.After(3 * time.Second):
+	case <-time.After(waitTimeout):
 		t.Fatal("graceful shutdown did not wait for accepted uploads")
+	}
+	select {
+	case event := <-fs.errors:
+		t.Fatalf("upload %q failed during graceful drain on attempt %d: %v", event.path, event.attempt, event.err)
+	default:
 	}
 	checkFile(first, "blocked_one")
 	checkFile(second, "blocked_two")

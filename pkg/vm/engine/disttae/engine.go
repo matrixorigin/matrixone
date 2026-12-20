@@ -255,6 +255,7 @@ func (e *Engine) Close() error {
 		// Statistics roots and accepted jobs can issue internal SQL and subscribe
 		// through pClient. Cancel and join producers before closing logtail.
 		if err := e.dynamicCtx.Close(); err != nil {
+			e.GetLatestCatalogCache().CloseSchemaCache()
 			e.closeErr = err
 			return
 		}
@@ -288,6 +289,7 @@ func (e *Engine) Close() error {
 		if err := e.pClient.Close(); err != nil {
 			e.closeErr = err
 		}
+		e.GetLatestCatalogCache().CloseSchemaCache()
 		if e.ccprTxnCache != nil {
 			e.ccprTxnCache.Close()
 		}
@@ -1425,6 +1427,7 @@ func (e *Engine) BuildBlockReaders(
 	}
 
 	shards := relData.Split(newNum)
+	var sharedFilter readutil.SharedMemPKFilter
 	for i := 0; i < newNum; i++ {
 		readerHint := hint
 		var readerFilter docfilter.MembershipFilter
@@ -1433,7 +1436,7 @@ func (e *Engine) BuildBlockReaders(
 			readerHint.BF = readerFilter
 		}
 		ds := readutil.NewRemoteDataSource(ctx, fs, ts, shards[i])
-		rd, err := readutil.NewReader(
+		rd, err := readutil.NewReaderWithSharedFilter(
 			ctx,
 			proc.Mp(),
 			e.packerPool,
@@ -1443,6 +1446,7 @@ func (e *Engine) BuildBlockReaders(
 			expr,
 			ds,
 			readerHint,
+			&sharedFilter,
 		)
 		if err != nil {
 			// NewReader owns the current source and filter share even when its

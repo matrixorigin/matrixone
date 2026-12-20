@@ -26,11 +26,14 @@ func ResolveSpillThreshold(threshold int64) int64 {
 		return threshold
 	}
 	fileCacheMem := fileservice.GlobalMemoryCacheSizeHint.Load()
-	mem := (int64(system.MemoryTotal()) - fileCacheMem) / int64(system.GoMaxProcs()) / 8
-	if mem < common.MiB*128 {
-		mem = common.MiB * 128
-	}
-	return mem
+	available := max(int64(system.MemoryTotal())-fileCacheMem, 0)
+	return AutoSpillTarget(uint64(available) / uint64(system.GoMaxProcs()))
+}
+
+// AutoSpillTarget leaves room in a worker's share for other pipeline state.
+// The minimum is a heuristic, never a grant of execution memory.
+func AutoSpillTarget(share uint64) int64 {
+	return max(int64(share/8), 128*common.MiB)
 }
 
 // ShouldSpill preserves the existing threshold convention: small values are

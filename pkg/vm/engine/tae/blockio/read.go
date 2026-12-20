@@ -372,7 +372,11 @@ func blockDataRead(
 		}
 	}
 
-	if applyFilter != nil && applyFilter.Exact != nil &&
+	// The exact loader reads every projected column before it filters, so it
+	// runs only when the schedule loads every column up front. A schedule
+	// that defers columns keeps the filtered read below, which reads deferred
+	// columns only for blocks with surviving rows.
+	if applyFilter != nil && applyFilter.Exact != nil && len(earlyColumns) == len(columns) &&
 		orderByLimit == nil && !info.IsAppendable() && phyAddrColumnPos < 0 {
 		cacheBat.FreeColumns(mp)
 		applyFilter.FreeMembership(mp)
@@ -1096,7 +1100,7 @@ func blockDataReadWithFilter(
 	stageMembership := phyAddrColumnPos < 0 && orderByLimit == nil && ds != nil && len(outputBat.ExtraBuf()) == 0 &&
 		canReadMembership(ctx, info, columns, colTypes, storageSelectRows, earlyColumns, applyFilter)
 	if !stageMembership {
-		applyFilter.FreeMembership(mp)
+		declineMembership(applyFilter, outputBat, mp)
 	}
 	if storageSelectRows != nil && !storageSelectRows.IsEmpty() &&
 		!info.IsAppendable() && orderByLimit != nil && !orderByLimit.OrderedLimit {
@@ -1167,11 +1171,14 @@ func blockDataReadWithFilter(
 					return memberErr
 				}
 			} else {
-				applyFilter.FreeMembership(mp)
+				declineMembership(applyFilter, outputBat, mp)
 			}
 		}
 
-		if applyFilter.Select != nil && applyFilter.OutputAllocation != nil && !applyFilter.PublishSelection && !info.IsAppendable() && tombstones.IsEmpty() && phyAddrColumnPos < 0 && orderByLimit == nil && len(outputBat.ExtraBuf()) == 0 && scopedOwnedColumns(applyFilter, len(outputBat.Vecs)) {
+		// Without predicates there is nothing to select on borrowed columns:
+		// read the block as a scan without a request does.
+		plain := applyFilter.MembershipOnly()
+		if !plain && applyFilter.Select != nil && applyFilter.OutputAllocation != nil && !applyFilter.PublishSelection && !info.IsAppendable() && tombstones.IsEmpty() && phyAddrColumnPos < 0 && orderByLimit == nil && len(outputBat.ExtraBuf()) == 0 && scopedOwnedColumns(applyFilter, len(outputBat.Vecs)) {
 			defer tombstones.Release()
 			return blockDataReadScopedOwned(ctx, info, columns, colTypes, earlyColumns, policy, outputBat, mp, fs, applyFilter, preFilterRows)
 		}
@@ -1179,7 +1186,7 @@ func blockDataReadWithFilter(
 		if info.IsAppendable() {
 			visibilityTS = &ts
 		}
-		if applyFilter.Select != nil && applyFilter.OutputAllocation != nil && !info.IsAppendable() && tombstones.IsEmpty() && phyAddrColumnPos < 0 && orderByLimit == nil {
+		if !plain && applyFilter.Select != nil && applyFilter.OutputAllocation != nil && !info.IsAppendable() && tombstones.IsEmpty() && phyAddrColumnPos < 0 && orderByLimit == nil {
 			idxes := make([]uint16, len(earlyColumns))
 			typs := make([]types.Type, len(earlyColumns))
 			dest := make([]*vector.Vector, len(earlyColumns))
@@ -1305,6 +1312,14 @@ func blockDataReadWithFilter(
 		return nil
 	}
 
+	lateColumns := columnPositionsComplement(earlyColumns, len(columns))
+	selectedRowsHook := applyFilter.SelectedRows != nil && orderByLimit == nil && !selectedOutput
+	if len(lateColumns) == 0 && orderByLimit == nil && !selectedRowsHook {
+		// Every column is read and nothing else needs the physical rows, so
+		// do not allocate their bitmaps.
+		return nil
+	}
+
 	// Map the filter's kept live rows back to physical block rows: deposit
 	// them into the live rows' positions. The live rows are the storage
 	// selection, the rows the delete mask leaves, or (with neither) the
@@ -1350,9 +1365,7 @@ func blockDataReadWithFilter(
 		selectedRows = &physicalBuf
 	}
 
-	lateColumns := columnPositionsComplement(earlyColumns, len(columns))
 	materializeRows := selectedRows
-	selectedRowsHook := applyFilter.SelectedRows != nil && orderByLimit == nil && !selectedOutput
 	if selectedRowsHook {
 		lateColumns = slices.DeleteFunc(lateColumns, func(pos int) bool { return pos == phyAddrColumnPos })
 	}

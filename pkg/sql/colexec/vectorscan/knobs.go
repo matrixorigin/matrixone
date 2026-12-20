@@ -80,7 +80,8 @@ func StampSessionKnobs(spec *plan.IndexSearchScan, resolve ResolveVariable) erro
 // ApplySearchKnobs sets the internal top-k, its cap and the IVF probe cap of req from
 // spec, and the knobs spec leaves unset from the session variables through resolve
 // (nil where the scan runs without the session). A set internal top-k is the candidate
-// budget, lowered to its cap and raised to the result limit. A BY RANK internal top-k
+// budget, lowered to its cap and raised to the result limit (for a search that does not
+// over-fetch, to the candidate budget it has without the knob). A BY RANK internal top-k
 // or cap above the algorithm's internal top-k limit is an error; a session one is
 // lowered to the limit.
 func ApplySearchKnobs(req *searchplugin.Request, spec *plan.IndexSearchScan, resolve ResolveVariable) error {
@@ -103,7 +104,11 @@ func ApplySearchKnobs(req *searchplugin.Request, spec *plan.IndexSearchScan, res
 	}
 	req.InternalTopK, req.MaxInternalTopK, req.MaxNprobe = itopk, maxITopK, knobs.MaxNprobe
 	if itopk != 0 {
-		req.CandidateBudget = max(itopk, req.ResultLimit)
+		floor := req.ResultLimit
+		if !spec.GetPostFilterOverFetch() {
+			floor = limitCandidateBudget(req)
+		}
+		req.CandidateBudget = max(itopk, floor)
 	}
 	return nil
 }

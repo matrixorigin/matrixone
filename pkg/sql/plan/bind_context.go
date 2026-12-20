@@ -96,6 +96,10 @@ func NewBindContext(builder *QueryBuilder, parent *BindContext) *BindContext {
 		bc.mysqlConditionalBooleanContractsValid = parent.mysqlConditionalBooleanContractsValid
 		bc.existentialBlock = parent.existentialBlock
 		bc.subqueryNestingDepth = parent.subqueryNestingDepth
+		// Like parentQuery, skip scopes without a binder (set operations, WITH).
+		if parent.binder == nil {
+			bc.aggregateInputParent = parent.aggregateInputParent
+		}
 		bc.lower = parent.lower
 		bc.defaultDatabase = parent.defaultDatabase
 		bc.cteName = parent.cteName
@@ -462,6 +466,72 @@ func (bc *BindContext) recordViews(views []string) {
 	}
 }
 
+// bindRecursiveRef makes the recursive reference with the given tag visible in
+// bc, the context of the FROM item that names it without an alias.
+// bindRecursiveCte binds the reference only in the context of the member's
+// query block. That is bc itself when the reference is the whole FROM clause.
+// A join gives each of its sides a context of its own, whose ON, USING and
+// NATURAL conditions cannot see the block.
+func (bc *BindContext) bindRecursiveRef(tag int32) {
+	if bc.bindingByTag[tag] != nil {
+		return
+	}
+	for scope := bc.parent; scope != nil; scope = scope.parent {
+		binding := scope.bindingByTag[tag]
+		if binding == nil {
+			continue
+		}
+		bc.bindings = append(bc.bindings, binding)
+		bc.bindingByTag[tag] = binding
+		bc.bindingByTable[binding.table] = binding
+		bc.bindingTree = &BindingTreeNode{binding: binding}
+		bc.recursiveRef = binding
+		return
+	}
+}
+
+// bindingOfColumn returns the binding an unqualified column belongs to, or nil
+// if the column is ambiguous. The columns of the recursive reference come last:
+// another table of the FROM item with a column of the same name wins. That is
+// not an ambiguity error, as it is in MySQL, because recursive members have
+// always been accepted that way.
+func (bc *BindContext) bindingOfColumn(col string) (*Binding, bool) {
+	if binding, ok := bc.bindingByCol[col]; ok {
+		return binding, true
+	}
+	if bc.recursiveRef == nil {
+		return nil, false
+	}
+	pos, ok := bc.recursiveRef.colIdByName[col]
+	if !ok {
+		return nil, false
+	}
+	if pos == AmbiguousName {
+		return nil, true
+	}
+	return bc.recursiveRef, true
+}
+
+// setRecursiveRef makes binding the recursive reference of bc. The block of a
+// recursive member knows the columns of the reference under the name of the CTE
+// before its FROM clause is bound. They move to binding, because with an alias
+// for the reference that name can belong to another table.
+func (bc *BindContext) setRecursiveRef(binding *Binding) {
+	bc.recursiveRef = binding
+	for col, existing := range bc.bindingByCol {
+		if existing != nil && bc.hiddenByAlias(existing) {
+			bc.bindingByCol[col] = binding
+		}
+	}
+}
+
+// hiddenByAlias reports whether binding is the recursive reference under the
+// name of its CTE while the FROM clause gives it an alias. Another table may
+// then use that name.
+func (bc *BindContext) hiddenByAlias(binding *Binding) bool {
+	return bc.recursiveRef != nil && binding != bc.recursiveRef && binding.tag == bc.recursiveRef.tag
+}
+
 func (bc *BindContext) mergeContexts(ctx context.Context, left, right *BindContext) error {
 	left.parent = bc
 	right.parent = bc
@@ -472,6 +542,12 @@ func (bc *BindContext) mergeContexts(ctx context.Context, left, right *BindConte
 		bc.nullExtendedTags[tag] = true
 	}
 
+	if left.recursiveRef != nil {
+		bc.setRecursiveRef(left.recursiveRef)
+	} else if right.recursiveRef != nil {
+		bc.setRecursiveRef(right.recursiveRef)
+	}
+
 	for _, binding := range left.bindings {
 		bc.bindings = append(bc.bindings, binding)
 		bc.bindingByTag[binding.tag] = binding
@@ -479,7 +555,7 @@ func (bc *BindContext) mergeContexts(ctx context.Context, left, right *BindConte
 	}
 
 	for _, binding := range right.bindings {
-		if _, ok := bc.bindingByTable[binding.table]; ok {
+		if existing, ok := bc.bindingByTable[binding.table]; ok && existing != binding && !bc.hiddenByAlias(existing) {
 			return moerr.NewInvalidInputf(ctx, "table '%s' specified more than once", binding.table)
 		}
 
@@ -493,7 +569,11 @@ func (bc *BindContext) mergeContexts(ctx context.Context, left, right *BindConte
 	}
 
 	for col, binding := range right.bindingByCol {
-		if _, ok := bc.bindingByCol[col]; ok {
+		// The block of a recursive member knows the columns of the recursive
+		// reference before its FROM clause is merged into it. They do not
+		// conflict with the same columns of the reference itself.
+		existing, ok := bc.bindingByCol[col]
+		if ok && (existing == nil || binding == nil || existing.tag != binding.tag) {
 			bc.bindingByCol[col] = nil
 		} else {
 			bc.bindingByCol[col] = binding
@@ -558,7 +638,7 @@ func (bc *BindContext) replaceBinding(oldBinding, newBinding *Binding) {
 }
 
 func (bc *BindContext) addUsingCol(col string, typ plan.Node_JoinType, left, right *BindContext) (*plan.Expr, error) {
-	leftBinding, ok := left.bindingByCol[col]
+	leftBinding, ok := left.bindingOfColumn(col)
 	if !ok {
 		return nil, moerr.NewBadFieldErrorf(bc.binder.GetContext(), "invalid input: column '%s' specified in USING clause does not exist in left table", col)
 	}
@@ -566,7 +646,7 @@ func (bc *BindContext) addUsingCol(col string, typ plan.Node_JoinType, left, rig
 		return nil, moerr.NewInvalidInputf(bc.binder.GetContext(), "common column '%s' appears more than once in left table", col)
 	}
 
-	rightBinding, ok := right.bindingByCol[col]
+	rightBinding, ok := right.bindingOfColumn(col)
 	if !ok {
 		return nil, moerr.NewBadFieldErrorf(bc.binder.GetContext(), "invalid input: column '%s' specified in USING clause does not exist in right table", col)
 	}
@@ -819,6 +899,17 @@ func (bc *BindContext) doUnfoldStar(root *BindingTreeNode, visitedUsingCols map[
 	}
 }
 
+// isSQLUdfArgument reports whether an unqualified name is an argument of a SQL
+// routine whose body is being bound here or in an enclosing scope.
+func (bc *BindContext) isSQLUdfArgument(name string) bool {
+	for ctx := bc; ctx != nil; ctx = ctx.parent {
+		if _, ok := ctx.sqlUdfArgs[name]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandAliasMode) (tree.Expr, error) {
 	var err error
 
@@ -868,7 +959,7 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 		if having, ok := bc.binder.(*HavingBinder); ok &&
 			expandAlias == AliasAfterColumn && having.resolvesAggregateAliases() {
 			name, _ := exprImpl.Func.FunctionReference.(*tree.UnresolvedName)
-			if exprImpl.WindowSpec != nil || name != nil && function.GetFunctionIsAggregateByName(strings.ToLower(name.ColName())) {
+			if exprImpl.WindowSpec != nil || name != nil && having.builder.isAggregateName(name.ColName()) {
 				// Aggregate/window inputs use source names, including when a
 				// projected alias collides. Qualify before aggregate AST reuse.
 				expandAlias = NoAlias
@@ -893,6 +984,15 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 					return nil, err
 				}
 			}
+		}
+
+	case *tree.ValueOf:
+		var call tree.Expr
+		if call, err = bc.qualifyColumnNames(exprImpl.Call, expandAlias); err != nil {
+			return nil, err
+		}
+		if fn, ok := call.(*tree.FuncExpr); ok {
+			exprImpl.Call = fn
 		}
 
 	case *tree.RangeCond:
@@ -945,6 +1045,11 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 					// falling back to the source-column visibility checks.
 					return astExpr, nil
 				}
+			}
+			if bc.isSQLUdfArgument(col) {
+				// A routine argument hides a column of the same name; the
+				// binder resolves it from the unqualified name.
+				return astExpr, nil
 			}
 			if binding, ok := bc.bindingByCol[col]; ok {
 				if binding != nil {
@@ -1112,7 +1217,7 @@ func (bc *BindContext) havingOutputExpr(name string) (tree.Expr, bool, bool) {
 	var selected tree.Expr
 	found := false
 	for _, field := range bc.projectByAst {
-		outputName, ok := havingImplicitOutputName(field)
+		outputName, ok := bc.havingImplicitOutputName(field)
 		if !ok || !strings.EqualFold(outputName, name) {
 			continue
 		}
@@ -1156,12 +1261,21 @@ func havingDirectColumnExpr(ast tree.Expr) (*tree.UnresolvedName, bool) {
 	return column, true
 }
 
+// naturalColumnName preserves the SQL name for lookup while the projection
+// itself still binds to the rewritten column.
+func (bc *BindContext) naturalColumnName(pos int32, column *tree.UnresolvedName) (string, bool) {
+	if name, ok := bc.graphOutputColumns[pos]; ok {
+		return name, name != ""
+	}
+	return column.ColName(), true
+}
+
 // havingImplicitOutputName returns the name exposed by a SELECT field when it
 // has no explicit alias. MySQL treats unary plus as a no-op for this purpose,
 // so SELECT +column and SELECT ++column retain column's implicit output name.
 // Other expressions remain anonymous and must not make their source columns
 // visible to HAVING.
-func havingImplicitOutputName(field SelectField) (string, bool) {
+func (bc *BindContext) havingImplicitOutputName(field SelectField) (string, bool) {
 	if field.aliasName != "" {
 		return field.aliasName, true
 	}
@@ -1169,7 +1283,7 @@ func havingImplicitOutputName(field SelectField) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	return column.ColName(), true
+	return bc.naturalColumnName(field.pos, column)
 }
 
 func (bc *BindContext) sameHavingOutputExpr(left, right tree.Expr) bool {

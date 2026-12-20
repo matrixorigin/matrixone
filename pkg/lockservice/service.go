@@ -75,6 +75,7 @@ type service struct {
 	deadlockDetector      *detector
 	events                *waiterEvents
 	unknownCommitResolver *unknownCommitResolver
+	deferredUnlock        deferredUnlockController
 	externalTxns          externalTxnLiveness
 	clock                 clock.Clock
 	stopper               *stopper.Stopper
@@ -370,9 +371,9 @@ func (s *service) acquireTxnClosureAdmission(
 // continue refreshing that generation until it is fenced and cleaned up.
 type remoteBindKey struct {
 	group       uint32
+	sharding    pb.Sharding
 	table       uint64
 	originTable uint64
-	sharding    pb.Sharding
 	serviceID   string
 	version     uint64
 	allocatorID string
@@ -431,6 +432,7 @@ func NewLockService(
 		logger:               getLogger(cfg.ServiceID),
 	}
 	s.lifecycle.ctx, s.lifecycle.cancel = context.WithCancel(context.Background())
+	s.option.serverOpts = append(s.option.serverOpts, cfg.ServerOptions...)
 
 	for _, opt := range opts {
 		opt(s)
@@ -568,7 +570,7 @@ func (s *service) Lock(
 	if txn.bindChanged {
 		txn.Unlock()
 		s.bindChangeMu.RUnlock()
-		return pb.Result{}, ErrLockTableBindChanged
+		return pb.Result{}, moerr.NewFencedTxnLockRejectedNoCtx()
 	}
 	if txn.closing.Load() {
 		txn.Unlock()
@@ -624,6 +626,7 @@ func (s *service) Lock(
 		rows,
 		LockOptions{
 			LockOptions:     options,
+			firstRemoteBind: admission.firstRemoteBind,
 			replaceTxnLocks: replaceTxnLocks,
 			originalRows:    originalRows,
 			originalOptions: originalOptions,
@@ -916,7 +919,7 @@ func (s *service) unlockRemoteLockTable(
 	}
 	recordedBind, touched := holder.tableBinds[bind.Table]
 	if !touched {
-		recordedBind, touched = holder.tableBindIntents[bind.Table]
+		recordedBind, touched = holder.intentBind(bind.Table)
 	}
 	if !touched {
 		return nil
@@ -1034,7 +1037,7 @@ func (s *service) unlockRemoteLockTables(
 			}
 			recorded, touched := holder.tableBinds[bind.Table]
 			if !touched {
-				recorded, touched = holder.tableBindIntents[bind.Table]
+				recorded, touched = holder.intentBind(bind.Table)
 			}
 			if touched && !recorded.Equal(bind) {
 				return moerr.NewInternalErrorNoCtx(
@@ -1274,10 +1277,8 @@ func (s *service) adoptRemoteHandoffLockTableRefs(
 		holder := replacement.lockHolders[bind.Group]
 		if holder != nil {
 			recordedBind, holdsTable := holder.tableBinds[bind.Table]
-			_, ownsRef := holder.tableBindIntents[bind.Table]
-			if holdsTable && recordedBind.Equal(bind) && !ownsRef {
-				holder.tableBindIntents[bind.Table] = recordedBind
-				adopted = true
+			if holdsTable && recordedBind.Equal(bind) {
+				adopted = replacement.lockTableBindTouched(recordedBind)
 			}
 		}
 		replacement.Unlock()
@@ -1373,9 +1374,18 @@ func (s *service) unlockWithContext(
 	txnID []byte,
 	commitTS timestamp.Timestamp,
 	mutations ...pb.ExtraMutation) error {
+	_, err := s.unlockWithContextAdmitted(ctx, txnID, commitTS, mutations...)
+	return err
+}
+
+func (s *service) unlockWithContextAdmitted(
+	ctx context.Context,
+	txnID []byte,
+	commitTS timestamp.Timestamp,
+	mutations ...pb.ExtraMutation) (bool, error) {
 	serviceCtx, admitted := s.beginTxnClosure()
 	if !admitted {
-		return nil
+		return false, nil
 	}
 	defer s.endTxnClosure()
 	ctx, cancelServiceClose := contextWithServiceClose(ctx, serviceCtx)
@@ -1387,13 +1397,13 @@ func (s *service) unlockWithContext(
 	}()
 
 	if err := ctx.Err(); err != nil {
-		return err
+		return true, err
 	}
 	if err := s.wait(ctx); err != nil {
-		return err
+		return true, err
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return true, err
 	}
 	// This cleanup is cancellation-aware and therefore retryable. Keep the
 	// transaction registered until every table acknowledges release, and fence
@@ -1401,24 +1411,24 @@ func (s *service) unlockWithContext(
 	txn, txnGeneration, closureState := s.lockSynchronousTxnClosure(
 		txnID, mutations)
 	if closureState == synchronousTxnClosureStale {
-		return nil
+		return true, nil
 	}
 	if closureState == synchronousTxnClosureFallback {
 		releaseClosure, err := s.acquireTxnClosureAdmission(ctx, txnID, mutations)
 		if err != nil {
-			return err
+			return true, err
 		}
 		defer releaseClosure.release()
 
 		txn, txnGeneration, _ = s.lockActiveTxnGeneration(txnID)
 		if txn == nil {
-			return nil
+			return true, nil
 		}
 	}
 	defer txn.Unlock()
 	txn.beginClosingLocked(s.logger)
 	if !txn.waitAsyncLockOpsLocked(txnID, txnGeneration) {
-		return nil
+		return true, nil
 	}
 
 	defer logUnlockTxn(s.logger, txn)()
@@ -1430,10 +1440,10 @@ func (s *service) unlockWithContext(
 		return s.getLockTableForTxnUnlock(bind), nil
 	}, s.logger, mutations...)
 	if err != nil {
-		return err
+		return true, err
 	}
 	if s.activeTxnHolder.deleteActiveTxn(txnID) != txn {
-		return moerr.NewInternalErrorNoCtx(
+		return true, moerr.NewInternalErrorNoCtx(
 			"retryable transaction changed while finalizing closure")
 	}
 	s.releaseTxnBindRefs(binds)
@@ -1443,7 +1453,7 @@ func (s *service) unlockWithContext(
 	// needs to be notified to release memory.
 	s.deadlockDetector.txnClosed(txnID)
 	s.activeTxnHolder.freeActiveTxn(txn)
-	return nil
+	return true, nil
 }
 
 func (s *service) IsOrphanTxn(
@@ -1507,7 +1517,10 @@ func (s *service) acquireTxnBindRef(
 	admission *lockAdmission,
 ) error {
 	if bind.ServiceID != s.serviceID {
-		if !s.acquireRemoteTxnBindRef(txn, bind) {
+		if err := txn.checkRemoteOwnerLocked(bind.ServiceID, false, s.logger); err != nil {
+			return err
+		}
+		if !s.acquireRemoteTxnBindRef(txn, bind, admission) {
 			return ErrLockTableBindChanged
 		}
 		return nil
@@ -1550,17 +1563,24 @@ func (s *service) detachRejectedRemoteBind(bind pb.LockTable) {
 // heartbeat eligibility of an exact remote bind. The caller holds txn's mutex
 // and bindChangeMu for reading, so an invalidation cannot fence existing users
 // between this check and publication of the new intent/ref pair.
-func (s *service) acquireRemoteTxnBindRef(txn *activeTxn, bind pb.LockTable) bool {
+func (s *service) acquireRemoteTxnBindRef(txn *activeTxn, bind pb.LockTable, admission *lockAdmission) bool {
 	key := makeRemoteBindKey(bind)
 	if holder := txn.lockHolders[bind.Group]; holder != nil {
 		if recorded, ok := holder.tableBindIntents[bind.Table]; ok {
-			if makeRemoteBindKey(recorded) != key {
+			if recorded.key != key {
 				return false
 			}
 			s.mu.RLock()
 			ref, exists := s.mu.remoteBindRefs[key]
 			s.mu.RUnlock()
-			return exists && !ref.invalidated
+			if !exists || ref.invalidated {
+				return false
+			}
+			if _, held := holder.tableBinds[bind.Table]; !held {
+				recorded.shared = true
+				holder.tableBindIntents[bind.Table] = recorded
+			}
+			return true
 		}
 	}
 
@@ -1576,7 +1596,107 @@ func (s *service) acquireRemoteTxnBindRef(txn *activeTxn, bind pb.LockTable) boo
 	if s.mu.remoteBindRefs == nil {
 		s.mu.remoteBindRefs = make(map[remoteBindKey]remoteBindRef)
 	}
+	admission.firstRemoteBind = s
 	return s.acquireRemoteBindRefLocked(key, bind)
+}
+
+// Both a transport refusal and an independent proxy waiter prove no RPC
+// went out for this txn. Rejoin under the publication barrier before allowing
+// a first attempt to continue or retire. Return holding txn's mutex.
+func (opts *LockOptions) resumeUnsentLock(
+	txn *activeTxn, generation uint64, id []byte, bind pb.LockTable, failure error,
+) error {
+	first := opts.firstRemoteBind
+	if first != nil {
+		first.bindChangeMu.RLock()
+		defer first.bindChangeMu.RUnlock()
+	}
+	txn.Lock()
+	if txn.generation != generation {
+		return ErrTxnNotFound
+	}
+	if err := txn.terminalLockErrorLocked(id); err != nil {
+		return err
+	}
+	if first == nil {
+		return failure
+	}
+	if _, revoked := txn.bindReplacements[makeRemoteBindKey(bind)]; revoked || failure != nil {
+		return first.settleUnacquiredBindLocked(txn, bind, failure)
+	}
+	txn.setBindPhaseLocked(bind, bindIdle)
+	return nil
+}
+
+// A negative RPC outcome only settles this request. Under bindChangeMu
+// and txn's mutex, recheck the exact published route and all dependencies
+// acquired while discovery, transport or the TN lookup was in progress.
+func (s *service) tryRetireBindIntentLocked(txn *activeTxn, bind pb.LockTable) bool {
+	if txn.bindChanged || !txn.privateBindIntentLocked(bind) {
+		return false
+	}
+	key := makeRemoteBindKey(bind)
+	next, revoked := txn.bindReplacements[key]
+	if revoked {
+		// A detached route goes through cold admission on retry. A cold
+		// lookup by another txn may have filled it since the keeper miss.
+		if current := s.tableGroups.get(bind.Group, bind.Table); current != nil {
+			b := current.getBind()
+			candidate := makeRemoteBindKey(b)
+			if !b.Valid || !canReplaceRemoteBind(bind, next, candidate) {
+				return false
+			}
+			next = candidate
+		}
+	}
+	if txn.hasStaleOwnerDependencyLocked(bind, next) {
+		return false
+	}
+	delete(txn.bindReplacements, key)
+	delete(txn.lockHolders[bind.Group].tableBindIntents, bind.Table)
+	s.mu.Lock()
+	s.releaseRemoteBindRefLocked(bind)
+	s.mu.Unlock()
+	return true
+}
+
+func (s *service) settleUnacquiredBindLocked(txn *activeTxn, bind pb.LockTable, err error) error {
+	_, pinned := txn.bindReplacements[makeRemoteBindKey(bind)]
+	if (pinned || err != nil) && s.tryRetireBindIntentLocked(txn, bind) {
+		if err == nil {
+			return ErrLockRouteRefreshed
+		}
+		return err
+	}
+	if err == nil || pinned {
+		txn.markBindChangedLocked(s.logger)
+		return ErrLockTableBindChanged
+	}
+	// No replacement was observed. Preserve any shared or dependent intent.
+	txn.setBindPhaseLocked(bind, bindIdle)
+	return err
+}
+
+func (s *service) prepareWriterFairFallbackLocked(txn *activeTxn, bind pb.LockTable) error {
+	if txn.bindChanged {
+		return ErrLockTableBindChanged
+	}
+	if _, pinned := txn.bindReplacements[makeRemoteBindKey(bind)]; pinned {
+		return s.settleUnacquiredBindLocked(txn, bind, nil)
+	}
+	txn.setBindPhaseLocked(bind, bindUnsent)
+	return nil
+}
+
+// A NewBind response rejects the request before admission. Only retire a
+// freshly published intent while it is still exclusive to that request.
+// The caller holds bindChangeMu for reading and txn's mutex.
+func (s *service) settleRedirectedBindLocked(txn *activeTxn, bind, successor pb.LockTable) error {
+	if !successor.Valid || txn.bindReplacements[makeRemoteBindKey(bind)] != makeRemoteBindKey(successor) {
+		txn.markBindChangedLocked(s.logger)
+		return ErrLockTableBindChanged
+	}
+	return s.settleUnacquiredBindLocked(txn, bind, nil)
 }
 
 func (s *service) acquireRemoteBindRef(bind pb.LockTable) bool {
@@ -1761,10 +1881,11 @@ func (s *service) canLockOnServiceStatusLocked(
 }
 
 type lockAdmission struct {
-	preDrain     bool
-	reservedBind pb.LockTable
-	reserved     bool
-	serviceCtx   context.Context
+	firstRemoteBind *service
+	preDrain        bool
+	reservedBind    pb.LockTable
+	reserved        bool
+	serviceCtx      context.Context
 }
 
 func (a *lockAdmission) consume(bind pb.LockTable) bool {
@@ -2011,6 +2132,7 @@ func (s *service) Close() error {
 		s.events.close()
 		s.activeTxnHolder.close()
 		s.externalTxns.clear()
+		s.deferredUnlock.clear()
 		if s.unknownCommitResolver != nil {
 			// The resolver task is joined and callback admission is sealed. Drain
 			// every remaining reservation by transferring invocation out of service
@@ -2442,7 +2564,13 @@ func (s *service) handleBindChangedFromAllocator(
 		}
 	}
 	if !publish {
-		s.fenceByExactBind(oldBind)
+		// TN's generation evidence is independent of cache admission. A
+		// missing member can be confirmed on the next cold lookup.
+		var successor remoteBindKey
+		if newBind.Valid && newBind.ServiceID != "" {
+			successor = makeRemoteBindKey(newBind)
+		}
+		s.fenceByExactBind(oldBind, successor)
 		retired = s.tableGroups.detachExactBind(oldBind)
 		return nil
 	}
@@ -2470,12 +2598,12 @@ func (s *service) fenceByBindChanged(bind pb.LockTable) {
 	s.activeTxnHolder.fenceByBindChanged(bind)
 }
 
-func (s *service) fenceByExactBind(bind pb.LockTable) {
+func (s *service) fenceByExactBind(bind pb.LockTable, successor remoteBindKey) {
 	s.invalidateRemoteBindRef(bind)
 	if s.activeTxnHolder == nil {
 		return
 	}
-	s.activeTxnHolder.fenceByExactBind(bind)
+	s.activeTxnHolder.fenceByExactBind(bind, successor)
 }
 
 func (s *service) checkBindChangedBeforeLockSuccess(
@@ -2496,6 +2624,9 @@ func (s *service) checkBindChangedBeforeLockSuccess(
 	l := s.tableGroups.get(bind.Group, bind.Table)
 	if l == nil || l.getBind().Changed(bind) {
 		return ErrLockTableBindChanged
+	}
+	if bind.ServiceID != s.serviceID {
+		return txn.checkRemoteOwnerLocked(bind.ServiceID, true, s.logger)
 	}
 	return nil
 }
@@ -2881,7 +3012,7 @@ type activeTxnHolder interface {
 	deleteActiveTxn(txnID []byte) *activeTxn
 	restoreActiveTxn(txn *activeTxn) bool
 	fenceByBindChanged(bind pb.LockTable) int
-	fenceByExactBind(bind pb.LockTable) int
+	fenceByExactBind(bind pb.LockTable, successor remoteBindKey) int
 	keepRemoteActiveTxn(remoteService string)
 	keepRemoteLockBindActive(remoteService string, bind pb.LockTable)
 	hasRemoteLockBind(remoteService string, bind pb.LockTable, maxKeepInterval time.Duration) bool
@@ -3134,14 +3265,14 @@ func (h *mapBasedTxnHolder) restoreActiveTxn(txn *activeTxn) bool {
 }
 
 func (h *mapBasedTxnHolder) fenceByBindChanged(bind pb.LockTable) int {
-	return h.fenceByBind(bind, false)
+	return h.fenceByBind(bind, nil)
 }
 
-func (h *mapBasedTxnHolder) fenceByExactBind(bind pb.LockTable) int {
-	return h.fenceByBind(bind, true)
+func (h *mapBasedTxnHolder) fenceByExactBind(bind pb.LockTable, successor remoteBindKey) int {
+	return h.fenceByBind(bind, &successor)
 }
 
-func (h *mapBasedTxnHolder) fenceByBind(bind pb.LockTable, exact bool) int {
+func (h *mapBasedTxnHolder) fenceByBind(bind pb.LockTable, exactReplacement *remoteBindKey) int {
 	n := 0
 	for i := range h.activeTxns {
 		shard := &h.activeTxns[i]
@@ -3184,8 +3315,8 @@ func (h *mapBasedTxnHolder) fenceByBind(bind pb.LockTable, exact bool) int {
 					continue
 				}
 				var fenced bool
-				if exact {
-					fenced = entry.txn.fenceByExactBindLocked(bind, h.logger)
+				if exactReplacement != nil {
+					fenced = entry.txn.fenceByExactBindLocked(bind, *exactReplacement, h.logger)
 				} else {
 					fenced = entry.txn.fenceByBindChangedLocked(bind, h.logger)
 				}

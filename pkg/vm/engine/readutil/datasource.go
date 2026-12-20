@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -184,8 +185,13 @@ func (rs *RemoteDataSource) batchPrefetch(ctx context.Context, seqNums []uint16)
 	}
 
 	if !ioutil.PrefetchSkipped(ctx, rs.fs, policy, blks[0]) {
-		err := ioutil.PrefetchWithPolicy(
-			rs.proc.GetService(), rs.fs, blks[0].MetaLocation(), policy&fileservice.IndexFileObject)
+		var err error
+		if skip, needMeta := SparseDataPrefetch(ctx, blks[0]); needMeta {
+			err = ioutil.PrefetchMeta(rs.proc.GetService(), rs.fs, blks[0].MetaLocation())
+		} else if !skip {
+			err = ioutil.PrefetchWithPolicy(
+				rs.proc.GetService(), rs.fs, blks[0].MetaLocation(), policy&fileservice.IndexFileObject)
+		}
 		if err != nil {
 			logutil.Errorf("pefetch block data: %s", err.Error())
 		}
@@ -325,23 +331,16 @@ func (rs *RemoteDataSource) SetFilterZM(zm objectio.ZoneMap) {
 }
 
 func (rs *RemoteDataSource) orderBlocks(ctx context.Context, cols []string, colTypes []types.Type, seqNums []uint16) error {
-	// A literal dotted column can alias another column's qualified name.
-	// Without an unambiguous mapping, never use either column's zonemap.
-	if slices.ContainsFunc(cols, func(name string) bool { return strings.Contains(name, ".") }) {
-		rs.orderBy = nil
-		rs.filterZM = nil
-		return nil
-	}
 	orderExpr := rs.orderBy[0].Expr
-	name := strings.ToLower(orderExpr.GetCol().Name)
 	// ColPos is relative to the compiled projection, not the storage schema.
 	// Match the schema's lower-case normalization, not broader Unicode folding.
-	col := slices.IndexFunc(cols, func(candidate string) bool { return strings.ToLower(candidate) == name })
-	if col < 0 {
-		name = name[strings.LastIndex(name, ".")+1:]
-		col = slices.IndexFunc(cols, func(candidate string) bool { return strings.ToLower(candidate) == name })
-	}
-	if col < 0 || col >= len(seqNums) || col >= len(colTypes) || int32(colTypes[col].Oid) != orderExpr.Typ.Id {
+	pos, ok := sqlutil.ResolveColumnName(orderExpr.GetCol().Name, func(name string) (int32, bool) {
+		pos := slices.IndexFunc(cols, func(candidate string) bool { return strings.ToLower(candidate) == name })
+		return int32(pos), pos >= 0
+	})
+	col := int(pos)
+	// Without an unambiguous column, never use a zone map.
+	if !ok || col >= len(seqNums) || col >= len(colTypes) || int32(colTypes[col].Oid) != orderExpr.Typ.Id {
 		rs.orderBy = nil
 		rs.filterZM = nil
 		return nil

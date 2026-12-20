@@ -63,7 +63,7 @@ from dateutil.parser import isoparse
 
 from .exceptions import QueryError
 from ._sql_literals import sql_literal, sql_object_name, sql_string_token
-from ._utils import rows_from_result
+from ._utils import require_non_empty, rows_from_result
 
 
 class CDCSinkType(str, Enum):
@@ -868,6 +868,7 @@ class CDCManager(BaseCDCManager):
 
     def get(self, task_name: str) -> CDCTaskInfo:
         """Retrieve a single CDC task or raise :class:`ValueError`."""
+        require_non_empty(task_name, "task_name")
         tasks = self.list(task_name)
         if not tasks:
             raise ValueError(f"CDC task '{task_name}' not found")
@@ -1105,6 +1106,7 @@ class AsyncCDCManager(BaseCDCManager):
         return self._rows_to_tasks(rows_from_result(result), task_name or None)
 
     async def get(self, task_name: str) -> CDCTaskInfo:
+        require_non_empty(task_name, "task_name")
         tasks = await self.list(task_name)
         if not tasks:
             raise ValueError(f"CDC task '{task_name}' not found")

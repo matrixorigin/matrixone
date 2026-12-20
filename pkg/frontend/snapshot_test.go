@@ -424,7 +424,7 @@ func TestSequenceRestoreEntryPoints(t *testing.T) {
 			currentKind: catalog.SystemViewRel,
 			wantDropSQL: "drop view if exists `db1`.`seq1`",
 			run: func(bh BackgroundExec) error {
-				return reCreateTableWithPitr(accountCtx, "", bh, "pitr1", snapshotTS, sequence)
+				return reCreateTableWithPitr(accountCtx, "", bh, "pitr1", snapshotTS, sequence, false)
 			},
 		},
 		{
@@ -464,7 +464,7 @@ func TestSequenceRestoreEntryPoints(t *testing.T) {
 		require.Error(t, err)
 		require.Empty(t, bh.executedSQLs)
 
-		err = reCreateTableWithPitr(context.Background(), "", bh, "pitr1", snapshotTS, sequence)
+		err = reCreateTableWithPitr(context.Background(), "", bh, "pitr1", snapshotTS, sequence, false)
 		require.Error(t, err)
 		require.Empty(t, bh.executedSQLs)
 	})
@@ -852,6 +852,34 @@ func TestCollectRestoreSourceTableInfos(t *testing.T) {
 	})
 }
 
+func TestResolveSnapshotDatabaseID(t *testing.T) {
+	bh := &backgroundExecTest{}
+	bh.init()
+	const sysSQL = "select dat_id from mo_catalog.mo_database where datname = 'shared' and account_id = 0;"
+	const tenantSQL = "select dat_id from mo_catalog.mo_database where datname = 'shared' and account_id = 42;"
+	bh.sql2result[sysSQL] = newMrsForCheckDatabase([][]interface{}{{uint64(101)}})
+	bh.sql2result[tenantSQL] = newMrsForCheckDatabase([][]interface{}{{uint64(202)}})
+
+	ctx := defines.AttachAccountId(t.Context(), 0)
+	id, err := resolveSnapshotDatabaseID(ctx, bh, "shared")
+	require.NoError(t, err)
+	require.Equal(t, uint64(101), id)
+	routed := defines.AttachAccountId(ctx, 42)
+	id, err = resolveSnapshotDatabaseID(routed, bh, "shared")
+	require.NoError(t, err)
+	require.Equal(t, uint64(202), id)
+
+	bh.sql2result[sysSQL] = newMrsForCheckDatabase(nil)
+	_, err = resolveSnapshotDatabaseID(ctx, bh, "shared")
+	require.ErrorContains(t, err, "database shared does not exist")
+	bh.sql2result[sysSQL] = newMrsForCheckDatabase([][]interface{}{{uint64(101)}, {uint64(303)}})
+	_, err = resolveSnapshotDatabaseID(ctx, bh, "shared")
+	require.ErrorContains(t, err, "ambiguous snapshot database")
+	_, err = resolveSnapshotDatabaseID(t.Context(), bh, "shared")
+	require.Error(t, err)
+	require.Equal(t, []string{sysSQL, tenantSQL, sysSQL, sysSQL}, bh.executedSQLs)
+}
+
 func TestShowDatabasesAtTSDoesNotResolveSnapshotMetadata(t *testing.T) {
 	const (
 		snapshotTS = int64(100)
@@ -1150,6 +1178,7 @@ func TestMarkedAccountRestorePreflightsBeforeDestructiveWorkBelowCapability(t *t
 			bh.init()
 			cdcSQL := fmt.Sprintf("select attname from mo_catalog.mo_columns {MO_TS = %d} where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_cdc_watermark' and attname in ('source_table_id','owner_generation','pending_source_table_id','target_identity')", ts)
 			bh.sql2result[cdcSQL] = newMrsForRestoreStringRows([]string{"attname"}, [][]interface{}{{"source_table_id"}, {"owner_generation"}, {"pending_source_table_id"}, {"target_identity"}})
+			cdcTaskSQL := registerEmptyHistoricalCDCTasks(bh, ts, sysAccountID)
 			bh.sql2result[test.showSQL] = newMrsForSqlForShowDatabases([][]interface{}{{dbName}})
 			bh.sql2result[test.createSQL] = newMrsForRestoreStringRows(
 				[]string{"datname", "dat_createsql", "dat_type"},
@@ -1160,7 +1189,7 @@ func TestMarkedAccountRestorePreflightsBeforeDestructiveWorkBelowCapability(t *t
 			require.ErrorContains(t, err, "requires MORPC protocol version 75")
 			expected := []string{test.showSQL, test.createSQL}
 			if test.name == "pitr account" {
-				expected = append([]string{cdcSQL}, expected...)
+				expected = append([]string{cdcSQL, cdcTaskSQL}, expected...)
 			}
 			require.Equal(t, expected, bh.executedSQLs)
 		})
@@ -1199,6 +1228,7 @@ func TestClusterRestorePreflightsBeforeAccountSideEffects(t *testing.T) {
 		[]string{"account_id", "account_name", "admin_name", "comments"},
 		[][]interface{}{{"1", "source", "admin", ""}},
 	)
+	cdcTaskSQL := registerEmptyHistoricalCDCTasks(bh, snapshotTS, sourceID)
 	icebergTablesSQL := "select relname from mo_catalog.mo_tables {MO_TS = 100} where account_id = 1 and reldatabase = 'mo_catalog' and relname in ('mo_iceberg_catalogs','mo_iceberg_principal_map','mo_iceberg_residency_policy','mo_iceberg_tables','mo_iceberg_refs','mo_iceberg_publish_jobs','mo_iceberg_orphan_files','mo_iceberg_maintenance_jobs')"
 	bh.sql2result[icebergTablesSQL] = newMrsForRestoreStringRows([]string{"relname"}, nil)
 	targetIcebergQueries := make([]string, 0, 8)
@@ -1221,8 +1251,8 @@ func TestClusterRestorePreflightsBeforeAccountSideEffects(t *testing.T) {
 	)
 	require.ErrorContains(t, err, "requires MORPC protocol version 75")
 	require.Empty(t, retiredAccountIDs)
-	expected := make([]string, 0, 5+len(targetIcebergQueries))
-	expected = append(expected, currentAccountsSQL, pastAccountsSQL, icebergTablesSQL)
+	expected := make([]string, 0, 6+len(targetIcebergQueries))
+	expected = append(expected, currentAccountsSQL, pastAccountsSQL, cdcTaskSQL, icebergTablesSQL)
 	expected = append(expected, targetIcebergQueries...)
 	expected = append(expected, showDatabasesSQL, createDatabaseSQL)
 	require.Equal(t, expected, bh.executedSQLs)
@@ -1407,7 +1437,7 @@ func TestRestoreExternalTableDefensiveCloneGuards(t *testing.T) {
 
 		bh = &backgroundExecTest{}
 		bh.init()
-		err = reCreateTableWithPitr(ctx, "", bh, "pitr_ext", 100, tblInfo)
+		err = reCreateTableWithPitr(ctx, "", bh, "pitr_ext", 100, tblInfo, false)
 		convey.So(err, convey.ShouldNotBeNil)
 		convey.So(err.Error(), convey.ShouldContainSubstring, "external table db1.hive_ext cannot be restored from pitr")
 		convey.So(len(bh.executedSQLs), convey.ShouldEqual, 0)
@@ -1955,7 +1985,7 @@ func TestRecreateUserDefinedFunctionCatalogPreservesCurrentSchema(t *testing.T) 
 	t.Run("point in time recovery", func(t *testing.T) {
 		bh := newExec(" {MO_TS = 123}")
 		ctx := defines.AttachAccountId(t.Context(), sourceAccount)
-		require.NoError(t, reCreateTableWithPitr(ctx, "", bh, "udf_pitr", snapshotTS, udfTable))
+		require.NoError(t, reCreateTableWithPitr(ctx, "", bh, "udf_pitr", snapshotTS, udfTable, false))
 		require.Equal(t,
 			"insert into `mo_catalog`.`mo_user_defined_function` ("+userDefinedFunctionCatalogColumns+
 				") select "+userDefinedFunctionCatalogLegacySourceColumns+
@@ -2116,7 +2146,7 @@ func TestRecreatePythonFunctionRevisionCatalogPreservesCurrentSchema(t *testing.
 		bh.init()
 		bh.sql2result[validationSQL] = &MysqlResultSet{}
 		ctx := defines.AttachAccountId(t.Context(), sourceAccount)
-		require.NoError(t, reCreateTableWithPitr(ctx, "", bh, "python_revision_pitr", snapshotTS, currentTable))
+		require.NoError(t, reCreateTableWithPitr(ctx, "", bh, "python_revision_pitr", snapshotTS, currentTable, false))
 		require.Equal(t, []string{
 			dropTableIfExistsSQL(moCatalog, currentTable.tblName),
 			MoCatalogMoFunctionRevisionDDL,
@@ -3667,7 +3697,7 @@ func TestPitrRecreateTableStopsBeforeDropOnForeignKeyLookupFailure(t *testing.T)
 		bh.init()
 		wantErr := errors.New("injected foreign key metadata lookup failure")
 		bh.sql2err[lookup] = wantErr
-		err := reCreateTableWithPitr(ctx, "", bh, "pitr_30393", 123, info)
+		err := reCreateTableWithPitr(ctx, "", bh, "pitr_30393", 123, info, false)
 		require.ErrorIs(t, err, wantErr)
 		require.Equal(t, []string{lookup}, bh.executedSQLs,
 			"a failed metadata read must never be followed by USE, DROP, or CLONE")
@@ -3678,7 +3708,11 @@ func TestPitrRecreateTableStopsBeforeDropOnForeignKeyLookupFailure(t *testing.T)
 		bh.init()
 		bh.sql2result[lookup] = newMrsForRestoreStringRows(
 			[]string{"db_name", "table_name"}, [][]interface{}{{"child_db", "child_table"}})
-		require.NoError(t, reCreateTableWithPitr(ctx, "", bh, "pitr_30393", 123, info))
+		require.NoError(t, reCreateTableWithPitr(ctx, "", bh, "pitr_30393", 123, info, false))
+		require.Equal(t, []string{lookup}, bh.executedSQLs)
+		bh.executedSQLs = nil
+		err := reCreateTableWithPitr(ctx, "", bh, "pitr_30393", 123, info, true)
+		require.ErrorContains(t, err, "can not restore table 'issue_30393_db.issue_30393_table' referenced by some foreign key constraint")
 		require.Equal(t, []string{lookup}, bh.executedSQLs)
 	})
 
@@ -3686,7 +3720,7 @@ func TestPitrRecreateTableStopsBeforeDropOnForeignKeyLookupFailure(t *testing.T)
 		bh := &backgroundExecTest{}
 		bh.init()
 		bh.sql2result[lookup] = newMrsForRestoreStringRows([]string{"db_name"}, nil)
-		require.NoError(t, reCreateTableWithPitr(ctx, "", bh, "pitr_30393", 123, info))
+		require.NoError(t, reCreateTableWithPitr(ctx, "", bh, "pitr_30393", 123, info, false))
 		require.Equal(t, lookup, bh.executedSQLs[0])
 		require.Contains(t, bh.executedSQLs, useDatabaseSQL(info.dbName))
 		require.Contains(t, bh.executedSQLs, dropTableIfExistsSQL("", info.tblName))

@@ -64,7 +64,14 @@ func (builder *QueryBuilder) singleConsumerCheck(rootID int32) func(int32) bool 
 
 func (builder *QueryBuilder) countColRefs(nodeID int32, colRefCnt map[[2]int32]int) {
 	node := builder.qry.Nodes[nodeID]
+	countNodeColRefs(node, colRefCnt)
+	for _, childID := range node.Children {
+		builder.countColRefs(childID, colRefCnt)
+	}
+}
 
+// countNodeColRefs counts the references of one node, without its children.
+func countNodeColRefs(node *plan.Node, colRefCnt map[[2]int32]int) {
 	increaseRefCntForExprList(node.ProjectList, 1, colRefCnt)
 	increaseRefCntForExprList(node.OnList, 1, colRefCnt)
 	increaseRefCntForExprList(node.DedupKeyExprs, 1, colRefCnt)
@@ -116,10 +123,6 @@ func (builder *QueryBuilder) countColRefs(nodeID int32, colRefCnt map[[2]int32]i
 		for _, lockTarget := range node.LockTargets {
 			colRefCnt[[2]int32{lockTarget.PrimaryColRelPos, lockTarget.PrimaryColIdxInBat}] += 1
 		}
-	}
-
-	for _, childID := range node.Children {
-		builder.countColRefs(childID, colRefCnt)
 	}
 }
 
@@ -294,7 +297,7 @@ func (builder *QueryBuilder) canRemoveProject(parentType plan.Node_NodeType, nod
 	if parentType == plan.Node_DISTINCT || parentType == plan.Node_UNKNOWN {
 		return false
 	}
-	if parentType == plan.Node_UNION || parentType == plan.Node_UNION_ALL || parentType == plan.Node_ADAPTIVE_TOP || parentType == plan.Node_VECTOR_QUERY_TOP {
+	if parentType == plan.Node_UNION || parentType == plan.Node_UNION_ALL || parentType == plan.Node_VECTOR_QUERY_TOP {
 		return false
 	}
 	if parentType == plan.Node_MINUS || parentType == plan.Node_MINUS_ALL {
@@ -379,6 +382,10 @@ func isColumnPassThroughProject(node *plan.Node) bool {
 }
 
 func exprCanRemoveProject(expr *Expr) bool {
+	return canDiscardProjection(expr, false)
+}
+
+func canDiscardProjection(expr *Expr, allowAutoIncrement bool) bool {
 	switch ne := expr.Expr.(type) {
 	case *plan.Expr_F:
 		// fulltext_match is a planner placeholder: applyIndices replaces it
@@ -392,18 +399,22 @@ func exprCanRemoveProject(expr *Expr) bool {
 			return false
 		}
 		overload, exists := function.GetFunctionByIdWithoutError(ne.F.Func.Obj)
-		if !exists || overload.CannotFold() || overload.IsRealTimeRelated() {
+		if !exists || overload.IsRealTimeRelated() {
+			return false
+		}
+		// The TABLES view observes live allocator state. An unused UNION ALL
+		// output can skip that lookup, but it must never be folded or moved.
+		if overload.CannotFold() && !(allowAutoIncrement && ne.F.Func.Obj == function.EncodeOverloadID(function.INTERNAL_AUTO_INCREMENT, 0)) {
 			return false
 		}
 		for _, arg := range ne.F.GetArgs() {
-			canRemove := exprCanRemoveProject(arg)
-			if !canRemove {
-				return canRemove
+			if !canDiscardProjection(arg, allowAutoIncrement) {
+				return false
 			}
 		}
 	case *plan.Expr_List:
 		for _, item := range ne.List.List {
-			if !exprCanRemoveProject(item) {
+			if !canDiscardProjection(item, allowAutoIncrement) {
 				return false
 			}
 		}
@@ -623,7 +634,10 @@ func (builder *QueryBuilder) swapJoinChildren(nodeID int32) {
 		builder.swapJoinChildren(child)
 	}
 
-	if node.IsRightJoin {
+	// Prebuilt RIGHT joins already place the probe on the left and build on
+	// the right. Swapping them can reverse a runtime-filter pair into a wait cycle.
+	// FULL OUTER also builds on the right. Its flag requests unmatched build rows.
+	if node.IsRightJoin && node.JoinType != plan.Node_RIGHT && node.JoinType != plan.Node_OUTER {
 		node.Children[0], node.Children[1] = node.Children[1], node.Children[0]
 		if node.JoinType == plan.Node_LEFT {
 			node.JoinType = plan.Node_RIGHT
@@ -636,19 +650,24 @@ func (builder *QueryBuilder) remapHavingClause(
 	expr *plan.Expr,
 	groupTag, aggregateTag int32,
 	groupSize, aggregateSize int32,
-	aggPos []int32,
+	groupPos, aggPos []int32,
 ) error {
 	switch exprImpl := expr.Expr.(type) {
 	case *plan.Expr_Col:
 		if exprImpl.Col.RelPos == groupTag {
-			if exprImpl.Col.ColPos < 0 || exprImpl.Col.ColPos >= groupSize {
-				return moerr.NewInternalErrorf(
-					builder.GetContext(),
-					"invalid group column %d in HAVING during column pruning",
-					exprImpl.Col.ColPos,
-				)
+			oldPos := exprImpl.Col.ColPos
+			pos := oldPos
+			if groupPos != nil {
+				if oldPos < 0 || int(oldPos) >= len(groupPos) {
+					return moerr.NewInternalErrorf(builder.GetContext(), "invalid group column %d in HAVING during column pruning", oldPos)
+				}
+				pos = groupPos[oldPos]
 			}
-			exprImpl.Col.Name = builder.nameByColRef[[2]int32{groupTag, exprImpl.Col.ColPos}]
+			if pos < 0 || pos >= groupSize {
+				return moerr.NewInternalErrorf(builder.GetContext(), "invalid group column %d in HAVING during column pruning", oldPos)
+			}
+			exprImpl.Col.ColPos = pos
+			exprImpl.Col.Name = builder.nameByColRef[[2]int32{groupTag, oldPos}]
 			exprImpl.Col.RelPos = -1
 		} else if exprImpl.Col.RelPos == aggregateTag {
 			oldPos := exprImpl.Col.ColPos
@@ -683,14 +702,14 @@ func (builder *QueryBuilder) remapHavingClause(
 
 	case *plan.Expr_F:
 		for _, arg := range exprImpl.F.Args {
-			if err := builder.remapHavingClause(arg, groupTag, aggregateTag, groupSize, aggregateSize, aggPos); err != nil {
+			if err := builder.remapHavingClause(arg, groupTag, aggregateTag, groupSize, aggregateSize, groupPos, aggPos); err != nil {
 				return err
 			}
 		}
 
 	case *plan.Expr_List:
 		for _, item := range exprImpl.List.List {
-			if err := builder.remapHavingClause(item, groupTag, aggregateTag, groupSize, aggregateSize, aggPos); err != nil {
+			if err := builder.remapHavingClause(item, groupTag, aggregateTag, groupSize, aggregateSize, groupPos, aggPos); err != nil {
 				return err
 			}
 		}
@@ -900,6 +919,11 @@ func (builder *QueryBuilder) removeEffectlessLeftJoins(nodeID int32, tagCnt map[
 		if ContainsVolatileFunction(expr) {
 			goto END
 		}
+	}
+	// HashOnPK proves cardinality only. Dropping the right input also
+	// discards evaluations such as NEXTVAL in a pushed-down scan filter.
+	if builder.planSubtreeContainsVolatile(node.Children[1], nil) {
+		goto END
 	}
 	if builder.joinOwnsConstantDiagnostic(node) || builder.subtreeOwnsConstantDiagnostic(node.Children[1]) {
 		goto END
@@ -1578,6 +1602,11 @@ func (builder *QueryBuilder) rewriteEffectlessAggToProjectImpl(
 		}
 	}
 
+	replaceEffectlessAggWithProject(node, projectList)
+	rewritten[nodeID] = struct{}{}
+}
+
+func replaceEffectlessAggWithProject(node *plan.Node, projectList []*plan.Expr) {
 	node.NodeType = plan.Node_PROJECT
 	node.BindingTags = node.BindingTags[:1]
 	node.ProjectList = projectList
@@ -1587,7 +1616,6 @@ func (builder *QueryBuilder) rewriteEffectlessAggToProjectImpl(
 	node.GroupingFlag = nil
 	node.GroupByHashKey = nil
 	node.SpillMem = 0
-	rewritten[nodeID] = struct{}{}
 }
 
 // A ROLLUP detail group proven unique below has exactly one input row. Its
@@ -1744,8 +1772,7 @@ func (builder *QueryBuilder) singleRowAggregateExpr(
 		return nil, false
 	}
 	fn := agg.GetF()
-	if fn == nil || fn.Func == nil || fn.AggConfigType != plan.AggregateConfigType_AGG_CONFIG_NONE ||
-		len(fn.AggConfig) != 0 || uint64(fn.Func.Obj)&function.Distinct != 0 {
+	if fn == nil || fn.Func == nil || fn.AggConfig != nil || uint64(fn.Func.Obj)&function.Distinct != 0 {
 		return nil, false
 	}
 	expectedFunctionID, knownAggregate := singleRowAggregateFunctionID(fn.Func.ObjName)
@@ -1770,8 +1797,8 @@ func (builder *QueryBuilder) singleRowAggregateExpr(
 		return nil, false
 	}
 
-	switch fn.Func.ObjName {
-	case "starcount":
+	switch actualFunctionID {
+	case function.STARCOUNT:
 		// The binder represents COUNT(*) as starcount(1), and the plan-level
 		// COUNT(non-null-column) rewrite preserves that column argument. Keep
 		// the real one-argument IR contract and reject an argument whose
@@ -1783,7 +1810,7 @@ func (builder *QueryBuilder) singleRowAggregateExpr(
 		}
 		return makePlan2Int64ConstExprWithType(1), true
 
-	case "count":
+	case function.COUNT:
 		if len(fn.Args) != 1 || types.T(agg.Typ.Id) != types.T_int64 || !agg.Typ.NotNullable ||
 			!isTruncationSafeRowExpr(fn.Args[0]) {
 			return nil, false
@@ -1810,16 +1837,16 @@ func (builder *QueryBuilder) singleRowAggregateExpr(
 		}
 		return rowCount, true
 
-	case "sum", "avg":
+	case function.SUM, function.AVG:
 		if len(fn.Args) != 1 || !isTruncationSafeRowExpr(fn.Args[0]) {
 			return nil, false
 		}
-		if !singleRowSumOrAvgCastIsExact(fn.Func.ObjName, fn.Args[0].Typ, agg.Typ) {
+		if !singleRowSumOrAvgCastIsExact(actualFunctionID, fn.Args[0].Typ, agg.Typ) {
 			return nil, false
 		}
 		fallthrough
 
-	case "min", "max", "any_value":
+	case function.MIN, function.MAX, function.ANY_VALUE:
 		if len(fn.Args) != 1 || !isTruncationSafeRowExpr(fn.Args[0]) {
 			return nil, false
 		}
@@ -2313,7 +2340,7 @@ func integerTypeDomain(oid types.T) (bits int, signed bool) {
 	}
 }
 
-func singleRowSumOrAvgCastIsExact(name string, source, target plan.Type) bool {
+func singleRowSumOrAvgCastIsExact(fid int32, source, target plan.Type) bool {
 	sourceID := types.T(source.Id)
 	if sourceID == types.T_float32 || sourceID == types.T_float64 {
 		// SUM/AVG initialize an arithmetic state, which canonicalizes -0 to +0.
@@ -2321,7 +2348,7 @@ func singleRowSumOrAvgCastIsExact(name string, source, target plan.Type) bool {
 		return false
 	}
 
-	if name != "avg" || !sourceID.IsDecimal() {
+	if fid != function.AVG || !sourceID.IsDecimal() {
 		return true
 	}
 
@@ -2409,17 +2436,17 @@ func (builder *QueryBuilder) optimizeDateFormatExpr(nodeID int32) {
 			var newFilter *plan.Expr
 			switch str {
 			case "%Y-%m-%d":
-				if len(dateSval) != 10 || dateSval[4] != '-' || dateSval[7] != '-' {
+				if len(dateSval) != 10 || dateSval[4] != '-' || dateSval[7] != '-' || dateSval == "0000-00-00" {
 					continue
 				}
 				newFilter = makeBetweenExprFromDateFormat(equalFunc, dateformatFunc, "day", builder)
 			case "%Y%m%d":
-				if len(dateSval) != 8 {
+				if len(dateSval) != 8 || dateSval == "00000000" {
 					continue
 				}
 				newFilter = makeBetweenExprFromDateFormat(equalFunc, dateformatFunc, "day", builder)
 			case "%Y":
-				if len(dateSval) != 4 {
+				if len(dateSval) != 4 || dateSval == "0000" {
 					continue
 				}
 				newFilter = makeBetweenExprFromDateFormat(equalFunc, dateformatFunc, "year", builder)
@@ -2559,7 +2586,9 @@ func (builder *QueryBuilder) forceJoinOnOneCN(nodeID int32, force bool) {
 			force = true
 		}
 
-		if len(node.RuntimeFilterBuildList) > 0 {
+		// Compile drops a deep filter that it cannot deliver locally.
+		deep := node.JoinType == plan.Node_RIGHT && builder.qry.Nodes[node.Children[0]].NodeType != plan.Node_TABLE_SCAN
+		if len(node.RuntimeFilterBuildList) > 0 && !deep {
 			policy := analyzeRuntimeFilterJoinPolicy(node)
 			if policy.requiresLocalDelivery &&
 				(node.JoinType == plan.Node_INDEX || !node.Stats.HashmapStats.Shuffle) {

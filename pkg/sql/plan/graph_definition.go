@@ -28,6 +28,7 @@ import (
 // element alias is a distinct identity even when aliases share a base table.
 type PropertyGraph struct {
 	allVertices []*GraphElementTable // declaration order, for MATCH (v)
+	allEdges    []*GraphEdgeTable    // declaration order, for MATCH ()-[e]->()
 	vertices    map[string][]*GraphElementTable
 	edges       map[string][]*GraphEdgeTable
 }
@@ -58,7 +59,7 @@ type graphEndpoint struct {
 }
 
 // bindPropertyGraph validates a declaration against the visible base tables
-// and returns a bound graph. Nothing is cached: each statement binds anew.
+// and returns a graph bound to that catalog snapshot.
 func bindPropertyGraph(compiler CompilerContext, database string, decl *tree.CreatePropertyGraph, snapshot *Snapshot) (*PropertyGraph, error) {
 	return bindPropertyGraphLookup(compiler, database, decl, snapshot, nil)
 }
@@ -90,6 +91,9 @@ func bindPropertyGraphLookup(compiler CompilerContext, database string, decl *tr
 			return nil, moerr.NewNotSupportedf(ctx, "graph element %s requires an explicit LABEL", d.Alias)
 		}
 		alias := string(d.Alias)
+		if err := validateIdentifier(ctx, alias); err != nil {
+			return nil, err
+		}
 		if aliases[alias] {
 			return nil, moerr.NewInvalidInputf(ctx, "duplicate graph element alias %s", alias)
 		}
@@ -146,6 +150,7 @@ func bindPropertyGraphLookup(compiler CompilerContext, database string, decl *tr
 			return nil, err
 		}
 		edge := &GraphEdgeTable{GraphElementTable: *t, source: source, destination: destination}
+		g.allEdges = append(g.allEdges, edge)
 		for _, label := range d.Labels {
 			g.edges[string(label.Name)] = append(g.edges[string(label.Name)], edge)
 		}
@@ -216,6 +221,9 @@ func bindGraphElementTable(compiler CompilerContext, database string, d *tree.Gr
 // bindLabel binds one label declaration and returns its property-to-column map.
 func (t *GraphElementTable) bindLabel(ctx context.Context, label tree.GraphLabelDeclaration) (map[string]string, error) {
 	name := string(label.Name)
+	if err := validateIdentifier(ctx, name); err != nil {
+		return nil, err
+	}
 	if _, exists := t.labels[name]; exists {
 		return nil, moerr.NewInvalidInputf(ctx, "duplicate graph label %s on %s", name, t.alias)
 	}

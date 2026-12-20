@@ -595,3 +595,22 @@ async def test_decimal_binding_preserves_exact_mutation_scope(client, async_clie
         assert (await resolve(c.execute('SELECT 42'))).scalar() == 42
     finally:
         client.execute('DROP TABLE ' + table)
+
+
+def test_mutation_offset_preserves_exact_rows(client, tables):
+    from matrixone.orm import Query
+
+    model, _ = tables
+
+    def rows():
+        return client.execute(f'SELECT id,label FROM {model.__tablename__} ORDER BY id').rows
+
+    with pytest.raises(ValueError, match='offset'):
+        Query(model, client).order_by('id').limit(1).offset(1).update(label='wrong').execute()
+    with pytest.raises(ValueError, match='offset'):
+        Query(model, client).order_by('id').limit(1).offset(1).delete()
+    assert rows() == [(1, 'red'), (2, 'blue'), (3, None)]
+    Query(model, client).order_by('id').limit(1).offset(0).update(label='first').execute()
+    assert rows() == [(1, 'first'), (2, 'blue'), (3, None)]
+    Query(model, client).order_by('id DESC').limit(1).offset(0).delete()
+    assert rows() == [(1, 'first'), (2, 'blue')]

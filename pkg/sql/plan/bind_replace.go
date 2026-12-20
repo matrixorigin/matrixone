@@ -72,13 +72,17 @@ func (builder *QueryBuilder) bindReplace(stmt *tree.Replace, bindCtx *BindContex
 	}
 
 	irregularIndexes := getIrregularIndexes(tableDef)
-
-	lastNodeID, colName2Idx, skipUniqueIdx, _, err := builder.initInsertReplaceStmt(bindCtx, stmt.Rows, stmt.Columns, dmlCtx.objRefs[0], dmlCtx.tableDefs[0], true, stmt.IsSetFormat)
+	cascade, err := builder.findCyclicReplaceCascade(bindCtx, dmlCtx.objRefs[0], tableDef)
 	if err != nil {
 		return 0, err
 	}
 
-	return builder.appendDedupAndMultiUpdateNodesForBindReplace(bindCtx, dmlCtx, lastNodeID, colName2Idx, skipUniqueIdx, irregularIndexes)
+	lastNodeID, colName2Idx, skipUniqueIdx, _, err := builder.initInsertReplaceStmt(bindCtx, stmt.Rows, stmt.Columns, dmlCtx.objRefs[0], dmlCtx.tableDefs[0], true, stmt.IsSetFormat, cascade != nil)
+	if err != nil {
+		return 0, err
+	}
+
+	return builder.appendDedupAndMultiUpdateNodesForBindReplace(bindCtx, dmlCtx, lastNodeID, colName2Idx, skipUniqueIdx, irregularIndexes, cascade)
 }
 
 func (builder *QueryBuilder) appendReplaceConflictLookup(
@@ -486,6 +490,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 	colName2Idx map[string]int32,
 	skipUniqueIdx []bool,
 	irregularIndexes []*plan.IndexDef,
+	cascade *replaceCascadeGraph,
 ) (int32, error) {
 	objRef := dmlCtx.objRefs[0]
 	tableDef := dmlCtx.tableDefs[0]
@@ -1352,7 +1357,38 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		delCtx.sourceStep = actionStep
 		delCtx.rowIdPos = int(tableDef.Name2ColIndex[catalog.Row_ID])
 		delCtx.skipTargetDelete = true
-		err := buildDeletePlans(builder.compCtx, builder, bindCtx, delCtx)
+		if cascade != nil {
+			err = builder.buildCyclicReplaceCascade(bindCtx, delCtx, actionTag, sharedStep, cascade)
+		} else {
+			builder.deleteFKActions = &deleteForeignKeyActions{
+				explicitStep:   actionStep,
+				explicitRowIDs: map[uint64][]int32{tableDef.TblId: {int32(delCtx.rowIdPos)}},
+				preRemap:       true,
+			}
+			defer func() {
+				builder.deleteFKActions = nil
+			}()
+			err = buildDeletePlans(builder.compCtx, builder, bindCtx, delCtx)
+			if err == nil {
+				err = builder.deleteFKActions.buildSetNullUpdates(builder.compCtx, builder, bindCtx)
+			}
+		}
+		if err == nil && len(builder.deferredGeneratedFkGuards) > 0 {
+			newColPos := make(map[string]int32, len(tableDef.Cols))
+			for _, col := range tableDef.Cols {
+				if pos, ok := colName2Idx[tableDef.Name+"."+col.Name]; ok {
+					newColPos[col.Name] = pos
+				}
+			}
+			err = builder.flushDeferredGeneratedFkGuards(&replaceTargetInfo{
+				tblID:       tableDef.TblId,
+				oldStep:     actionStep,
+				oldRowIDPos: int32(delCtx.rowIdPos),
+				newStep:     sharedStep,
+				newColPos:   newColPos,
+			})
+		}
+		builder.deleteFKActions = nil
 		putDmlPlanCtx(delCtx)
 		if err != nil {
 			return 0, err

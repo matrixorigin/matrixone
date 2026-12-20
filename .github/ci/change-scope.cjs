@@ -74,8 +74,11 @@ function rateLimit(error) {
   if (!rateLimited) return undefined;
   const seconds = Number(retryAfter);
   const reset = Number(headers['x-ratelimit-reset']);
-  const delay = Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 :
-    exhausted && Number.isFinite(reset) ? reset * 1000 - Date.now() : undefined;
+  let delay = Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : undefined;
+  // Retry-After cannot shorten the wait for an exhausted primary quota.
+  if (exhausted && Number.isFinite(reset)) {
+    delay = Math.max(delay ?? 0, reset * 1000 - Date.now());
+  }
   return { delay: delay === undefined ? undefined : Math.max(delay, 1000), exhausted };
 }
 

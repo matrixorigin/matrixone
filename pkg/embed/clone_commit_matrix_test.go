@@ -85,7 +85,7 @@ func testCloneCommitMutationMatrixAcrossCNs(t *testing.T, surface string) {
 				t.Run(name, func(t *testing.T) {
 					testCloneCommitMutationScenario(t, services, dbs, tc.writerCN, cloneMutationScenario{
 						representation: representation, surface: surface, indexed: tc.indexed, rollback: tc.rollback,
-						seed: tc.seed, forceSpill: tc.forceSpill,
+						seed: tc.seed, forceSpill: tc.forceSpill, pairTargets: testing.Short(),
 					})
 				})
 			}
@@ -141,6 +141,7 @@ type cloneMutationScenario struct {
 	failCommit       bool
 	additionalTables int
 	forceCommitSpill bool
+	pairTargets      bool
 }
 
 func testCloneCommitMutationScenario(t *testing.T, services [2]cnservice.Service, dbs [2]*sql.DB, writerCN int, scenario cloneMutationScenario) {
@@ -316,14 +317,28 @@ func testCloneCommitMutationScenario(t *testing.T, services [2]cnservice.Service
 		mutate(target, fmt.Sprintf("delete from %%s where id=%d", id), func(m map[int]int) { delete(m, id) })
 		mutate(target, fmt.Sprintf("insert into %%s values(%d,%d)", 3000+i, -3000-i), func(m map[int]int) { m[3000+i] = -3000 - i })
 	}
-	// Both seeds vary the ordering, target object and PK/index values.
+	// In the short matrix, replay the first four mutation kinds on the
+	// opposite targets. Each table sees a delete, an insert, a value update
+	// and a PK update. Dedicated spill/commit cases and non-short runs keep
+	// the original 24-step random walk.
 	rng := rand.New(rand.NewSource(seed))
-	for step := 0; step < 24; step++ {
+	var firstTargets [4]int
+	steps := 24
+	if scenario.pairTargets {
+		require.Len(t, tables, 2)
+		steps = 2 * len(firstTargets)
+	}
+	for step := 0; step < steps; step++ {
 		target := rng.Intn(len(tables))
+		if step < len(firstTargets) {
+			firstTargets[step] = target
+		} else if scenario.pairTargets {
+			target = 1 - firstTargets[step-len(firstTargets)]
+		}
 		rows := cloneModelRows(models[target])
 		id := rows[rng.Intn(len(rows))][0]
 		value := rng.Intn(2001) - 1000
-		switch step % 4 {
+		switch step % len(firstTargets) {
 		case 0:
 			mutate(target, fmt.Sprintf("delete from %%s where id=%d", id), func(m map[int]int) { delete(m, id) })
 		case 1:

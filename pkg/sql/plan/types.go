@@ -419,6 +419,7 @@ type QueryBuilder struct {
 	// graphNames holds the binding names of the GRAPH_TABLE factors written
 	// without an alias, assigned per FROM clause.
 	graphNames        map[*tree.AliasedTableExpr]string
+	queryPublication  *queryPublicationBinding
 	dmlRewriteTargets map[*tree.TableName]*dmlTargetRewrite
 	dmlRewriteFilters map[int32]struct{}
 	// syntheticPageSelects marks the exact *tree.Select nodes the ordinary
@@ -448,10 +449,9 @@ type QueryBuilder struct {
 	// user-written reference to the same name keeps its typed ambiguity.
 	syntheticStarOrdinals map[*tree.UnresolvedName]syntheticStarOrdinal
 
-	// mixedDomainCoalesce is set when the statement binds a binary-typed
-	// COALESCE that can return a text value; see coalesce_text_domain.go.
-	mixedDomainCoalesce bool
-	updateTargetScope   *updateTargetScope
+	// Only binary string selectors can require projected text masks.
+	binarySelectors   bool
+	updateTargetScope *updateTargetScope
 
 	// DELETE owns these generated scan identities. Optimizer consumers must
 	// revalidate the binding and table after join rewrites.
@@ -474,6 +474,7 @@ type QueryBuilder struct {
 	pendingExistentials     map[uint64]*pendingExistential
 	hadPendingExistentials  bool
 	existentialGateProjects map[int32]struct{}
+	discardedExistenceAggs  map[[2]int32]bool
 	// DML projects that must export physical columns for downstream consumers,
 	// including lock keys across CHECK/FK barriers and conflict-action slots.
 	materializedDMLProjects map[int32]struct{}
@@ -519,8 +520,13 @@ type QueryBuilder struct {
 	validationPrivilegeCarrierKeys map[string]struct{}
 	nameByColRef                   map[[2]int32]string
 	protectedScans                 map[int32]int
-	updateTargetScans              map[int32]struct{}
-	projectSpecialGuards           map[int32]*specialIndexGuard
+	// vectorRowFetchScans holds the base-table scans that fetch the rows of vector index
+	// candidates; a secondary index on such a scan may only replace it (index-only).
+	vectorRowFetchScans map[int32]struct{}
+	// indexOnlyAccess restricts the regular-index rewrite in progress to index-only scans.
+	indexOnlyAccess      bool
+	updateTargetScans    map[int32]struct{}
+	projectSpecialGuards map[int32]*specialIndexGuard
 	// projectAnchoredSorts holds Top-K SORT node ids that a PROJECT directly above them
 	// will anchor the vector rewrite on. applyIndices walks children first, so without
 	// this the SORT-anchored entry point would claim the classic
@@ -542,6 +548,9 @@ type QueryBuilder struct {
 	preserveInsertProjection    map[int32]struct{}
 	preserveScanProjection      map[int32]struct{}
 	positionalSinkScans         map[int32]struct{}
+	logicalDeleteSteps          map[uint64][]replaceDeleteSource
+	recursiveUpdateSteps        map[uint64][]recursiveUpdateSource
+	deferredGeneratedFkGuards   []func(replaceTarget *replaceTargetInfo) error
 	// fullTableUpdateLockTargets contains only the exclusive targets admitted for
 	// an unrestricted, single-target UPDATE after complete-keyspace and lock-order
 	// checks. Planner-local metadata lets the final cardinality pass choose table
@@ -592,10 +601,17 @@ type QueryBuilder struct {
 	// synthetic bindings must not make arbitrary carried estimates authoritative.
 	syntheticNDVCols map[[2]int32]struct{}
 
-	nextBindTag                 int32
-	nextMsgTag                  int32
-	nextSQLUdfCallID            uint64
-	udfResolutionCount          uint64
+	nextBindTag      int32
+	nextMsgTag       int32
+	nextSQLUdfCallID uint64
+	// tableUdfPath lists the table functions being inlined, innermost last,
+	// to refuse a function that reaches itself.
+	tableUdfPath []string
+	// tableUdfNodes are the output nodes of inlined SQL table functions.
+	tableUdfNodes      map[int32]struct{}
+	udfResolutionCount uint64
+	// udaNames: whether a "db.name" is a user-defined aggregate.
+	udaNames                    map[string]bool
 	udfExpansionDepth           uint32
 	zeroScalarRewriteGeneration uint64
 	zeroScalarArgumentWrappers  []int32
@@ -652,6 +668,9 @@ type QueryBuilder struct {
 	// Ordinary LOAD validates real primary keys while retaining the bulk-write plan.
 	checkLoadPrimaryKey bool
 
+	// Only the snapshot PK/UNIQUE lookup joins generated for a single
+	// VALUES row. Each lookup can match at most one stored identity.
+	singleRowOnDupProbes       map[int32]bool
 	insertHasOnDuplicateUpdate bool // statement-local: keep pure INSERT IGNORE auto-increment handling out of ODKU
 
 	// spill memory for aggregate function
@@ -797,6 +816,9 @@ type QueryBuilder struct {
 	// populated lazily so unused CTE bodies retain their existing lazy-binding
 	// semantics.
 	cteRefs []*CTERef
+	// viewRefs holds the CTERef recording each view's expansions, by
+	// viewReuseKey; each is also in cteRefs.
+	viewRefs map[string]*CTERef
 
 	// Required CTE identity belongs to this builder, including validation-only builders.
 	boundCTEs        map[*CTERef]map[*BindContext]*boundCTE
@@ -1089,6 +1111,9 @@ type BindContext struct {
 	// by output position. An explicit None prevents later transparent-boundary
 	// code from rediscovering metadata after a semantic boundary has cleared it.
 	outputColumnProvenance map[int32]OutputColumnProvenance
+	// Locks are checked during binding. Only the publication's own context
+	// carries this identity, independent of the later executable projection.
+	queryPublicationOutput bool
 
 	// mysqlSpecialOrderTypes records the storage type behind a visible ENUM/SET
 	// display value.  It is planner-local semantic provenance: only a pure
@@ -1098,6 +1123,9 @@ type BindContext struct {
 	// The generated plan consumes the provenance by materializing an ordinary
 	// numeric sort expression, so this metadata never crosses the plan wire.
 	mysqlSpecialOrderTypes map[int32]*plan.Type
+	// compoundOrderInputTag identifies the set output while binding its ORDER BY.
+	// Reversible display values from this input can supply scalar numeric keys.
+	compoundOrderInputTag int32
 	// mysqlSpecialCanonicalTypes records outputs whose SQL-visible value has
 	// already passed through GROUP BY or DISTINCT and must be canonically
 	// re-encoded when a persisted View exposes an ENUM/SET catalog type.
@@ -1175,6 +1203,9 @@ type BindContext struct {
 	hasSingleRow              bool
 	isGroupingSet             bool
 	groupingFuncAllowed       bool
+	// A quantified comparison reduced to a scalar still must not aggregate
+	// unmatched keys if doing so could introduce a data error.
+	scalarizedQuantifier bool
 	// sortRollup is set only for the single-query-block ROLLUP fast path. The
 	// normal grouping-set rewrite remains available for all other forms.
 	sortRollup bool
@@ -1242,7 +1273,11 @@ type BindContext struct {
 
 	groupByAst          map[string]int32
 	groupByCanonicalAst map[string]int32
-	groupByParamAst     map[string]int32
+	// callValues holds the values of each N-value call whose f(x).k was
+	// bound in this block, by the call's AST key: a whole f(x) later in the
+	// block is then the row of its values without binding f(x) to learn them.
+	callValues      map[string][]function.ReturnValue
+	groupByParamAst map[string]int32
 	// sampleGroupByAst retains the logical identity of stable GROUP BY
 	// literals removed from the physical key. SAMPLE must still reject those
 	// expressions even though ordinary projection binding should see literals.
@@ -1274,6 +1309,10 @@ type BindContext struct {
 	projectColByAst map[string]int32
 
 	projectByAst []SelectField
+	// graphOutputColumns keeps the natural name of a rewritten projection
+	// by position after star expansion. An empty entry denotes an expression
+	// that was anonymous before it was rewritten to a slot.
+	graphOutputColumns map[int32]string
 	// sampledProjectFields means the visible fields came from a grouping
 	// branch whose SAMPLE executor can rearrange the physical slots.
 	sampledProjectFields bool
@@ -1285,8 +1324,8 @@ type BindContext struct {
 	orderResolution *orderResolutionMetadata
 
 	numericProjectionTypes          []Type
-	numericTableProjectionTypes     map[string][]Type
-	numericTableProjectionAmbiguous map[string][]bool
+	numericTableProjectionTypes     map[*tree.Select][]Type
+	numericTableProjectionAmbiguous map[*tree.Select][]bool
 	numericCteByName                map[string]*CTERef
 
 	timeAsts []tree.Expr
@@ -1298,6 +1337,10 @@ type BindContext struct {
 	bindingByTag   map[int32]*Binding //rel_pos
 	bindingByTable map[string]*Binding
 	bindingByCol   map[string]*Binding
+	// recursiveRef is the binding of the recursive CTE's reference to itself
+	// when the FROM item of this context contains it. Its columns are not in
+	// bindingByCol; see bindingOfColumn.
+	recursiveRef *Binding
 	// outerUsingCols maps an unqualified column name to the ordered list of
 	// leaf tables whose values must be COALESCEd to produce the merged value.
 	// Only populated when the column has been merged through at least one
@@ -1434,6 +1477,9 @@ type baseBinder struct {
 	ctx       *BindContext
 	impl      Binder
 	boundCols []boundColumn
+	// valueOf is the f(x).k being bound while its call f(x) binds; nil
+	// otherwise. Only that call's UDF binding takes it.
+	valueOf *valueSelection
 	// Catalog FORMAT must choose its legacy string contract before binding
 	// precision: some historical source types (e.g. DATE) cannot cast to INT64.
 	persistedFormatCompatibility bool
@@ -1566,6 +1612,11 @@ type LimitBinder struct {
 
 type PartitionBinder struct {
 	baseBinder
+	// stored is set when the binder re-binds a table's stored partition
+	// definition (ADD PARTITION, and a CREATE that replays a table: LIKE,
+	// CLONE, TRUNCATE, a copying ALTER), which may call a user-defined
+	// function created before new definitions refused them.
+	stored bool
 }
 
 // SetBinder for 'set @var = expr'

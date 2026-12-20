@@ -17,7 +17,6 @@ package table_scan
 import (
 	"context"
 	"slices"
-	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -201,6 +200,9 @@ func (tableScan *TableScan) recordMembershipKeyInput(bat *batch.Batch, loaded, p
 }
 
 func (tableScan *TableScan) recordLateInput(bat *batch.Batch) {
+	if len(tableScan.ctr.lateColumns) == 0 {
+		return
+	}
 	// The rows were already counted when the early columns were filtered. A
 	// zero-row view adds only the bytes materialized for surviving rows.
 	view := tableScan.batchColumnView(bat, tableScan.ctr.lateColumns, 0)
@@ -214,10 +216,6 @@ func (tableScan *TableScan) applyReaderFilter(
 	bat *batch.Batch,
 	loadedColumns []int,
 ) (engine.ReaderFilterResult, error) {
-	start := time.Now()
-	defer func() {
-		tableScan.ctr.filterActiveDuration += time.Since(start)
-	}()
 	tableScan.recordFilterInput(bat, loadedColumns)
 	// A fallback can load the entire schema through this callback. Only a
 	// proper subset leaves late-column bytes to account for after filtering.
@@ -243,30 +241,27 @@ func (tableScan *TableScan) readBatch(
 	// The reader allocates through proc's pool, so its internal buffers are
 	// not charged to the statement account. The output batch it fills is
 	// charged by a capacity lease once Call is about to emit it.
+	//
+	// The storage layer reports the time it blocks. The rest of the read
+	// decodes, filters and copies blocks, which is work of this scan.
+	ctx, finish := process.WithFilesystemReadWait(ctx, tableScan.OpAnalyzer)
+	defer finish()
 	if !ok || tableScan.ctr.readerFilter == nil || readerSummaryEnabled {
-		return process.MeasureFilesystemWait(tableScan.OpAnalyzer, func() (bool, error) {
-			return tableScan.Reader.Read(
-				ctx,
-				tableScan.Attrs,
-				nil,
-				tableScan.mp(proc),
-				tableScan.ctr.buf,
-			)
-		})
+		return tableScan.Reader.Read(
+			ctx,
+			tableScan.Attrs,
+			nil,
+			tableScan.mp(proc),
+			tableScan.ctr.buf,
+		)
 	}
 
-	return process.MeasureFilesystemWaitExcluding(
-		tableScan.OpAnalyzer,
-		&tableScan.ctr.filterActiveDuration,
-		func() (bool, error) {
-			return lateReader.ReadWithFilter(
-				ctx,
-				tableScan.Attrs,
-				tableScan.ctr.earlyColumns,
-				tableScan.ctr.readerFilter,
-				tableScan.mp(proc),
-				tableScan.ctr.buf,
-			)
-		},
+	return lateReader.ReadWithFilter(
+		ctx,
+		tableScan.Attrs,
+		tableScan.ctr.earlyColumns,
+		tableScan.ctr.readerFilter,
+		tableScan.mp(proc),
+		tableScan.ctr.buf,
 	)
 }

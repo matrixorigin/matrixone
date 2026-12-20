@@ -194,12 +194,15 @@ func TestSingleGroupReuseRejectsUnsupported(t *testing.T) {
 			var agg GroupAggFuncExec
 			var err error
 			if tc.ordinary {
-				agg, err = MakeGroupAgg(mp, tc.id, tc.distinct, nil, tc.extra, tc.typ)
+				agg, err = MakeGroupAgg(mp, tc.id, tc.distinct, nil, nil, tc.typ)
 			} else {
-				agg, err = MakeSingleGroupAgg(mp, tc.id, tc.distinct, nil, tc.extra, tc.typ)
+				agg, err = MakeSingleGroupAgg(mp, tc.id, tc.distinct, nil, nil, tc.typ)
 			}
 			require.NoError(t, err)
 			defer agg.Free()
+			if tc.extra != nil {
+				require.NoError(t, agg.SeedStatistics(tc.extra))
+			}
 			if !tc.ordinary {
 				SyncAggregatorsToChunkSize([]GroupAggFuncExec{agg}, 1)
 			}

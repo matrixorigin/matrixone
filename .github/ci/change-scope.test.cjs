@@ -179,6 +179,31 @@ test('a new explicit rate-limit hint can shorten the retry delay', async () => {
   assert.deepEqual(waits, [60_000, 5_000]);
 });
 
+for (const stage of ['revision', 'files']) {
+  test(`scope respects the later quota reset during ${stage} reads`, async () => {
+    const fixture = client();
+    const error = Object.assign(new Error('rate limited'), {
+      status: 429, response: { headers: {
+        'retry-after': '1', 'x-ratelimit-remaining': '0',
+        'x-ratelimit-reset': String(Math.floor(Date.now() / 1000) + 600),
+      } },
+    });
+    const calls = [];
+    fixture.github.rest.pulls.get = async () => {
+      calls.push('revision');
+      if (stage === 'revision') throw error;
+      return { data: fixture.pr };
+    };
+    fixture.github.paginate = async () => {
+      calls.push('files');
+      throw error;
+    };
+    // The reset exceeds the shared 120s budget. Do not sleep or issue another read.
+    await assert.rejects(resolveScope({ ...fixture, sleep: async ms => calls.push(ms) }), e => e === error);
+    assert.deepEqual(calls, stage === 'revision' ? ['revision'] : ['revision', 'files']);
+  });
+}
+
 test('limited file pagination keeps full CI and still verifies the live revision', async () => {
   for (const exhausted of [false, true]) {
     const fixture = client();

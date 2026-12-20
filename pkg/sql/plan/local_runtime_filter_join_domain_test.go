@@ -165,10 +165,19 @@ func TestJoinBuildLocalDomainAdmission(t *testing.T) {
 		{name: "build keys at ten percent of the probe NDV", joinType: planpb.Node_ANTI, right: true, admitted: true, change: func(q *planpb.Query) {
 			q.Nodes[2].Stats.HashmapStats.HashmapSize = 10000
 		}},
-		{name: "build keys reach half of the probe NDV", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
+		// The probe NDV estimate can be several times low, so half of it is
+		// no reason to refuse: the probe scan stops testing a domain that
+		// rejects under a tenth of its rows.
+		{name: "build keys reach half of the probe NDV", joinType: planpb.Node_INNER, admitted: true, change: func(q *planpb.Query) {
 			q.Nodes[2].Stats.HashmapStats.HashmapSize = 50000
 		}},
-		{name: "build larger than the probe", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
+		{name: "build keys reach nine tenths of the probe NDV", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
+			q.Nodes[2].Stats.HashmapStats.HashmapSize = 90000
+		}},
+		// A build estimate above the probe's output is often a default
+		// selectivity: the domain is sized for at most its memory cap and
+		// gives up if the keys it observes pass too many.
+		{name: "build estimate larger than the probe", joinType: planpb.Node_INNER, admitted: true, change: func(q *planpb.Query) {
 			q.Nodes[0].Stats.Outcnt = 3000
 		}},
 		{name: "shared probe", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {

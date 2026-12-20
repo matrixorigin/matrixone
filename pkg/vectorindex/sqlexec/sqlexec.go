@@ -19,8 +19,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
-
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -87,19 +85,13 @@ type SqlProcess struct {
 	IndexMaintenanceSpec      *executor.IndexMaintenanceSpec
 	IndexMaintenanceValidator executor.IndexMaintenanceValidator
 
-	// Optional RuntimeFilterSpec
-	RuntimeFilterSpecs []*plan.RuntimeFilterSpec
-	// Optional doc_id membership-filter bytes (tagged docfilter payload) for the ivf entries scan.
-	IvfMembershipFilter []byte
 	// Borrowed generation-owned exact domain; each relation request takes a share.
 	IvfMembershipFilterObject docfilter.MembershipFilter
 	// Optional doc_id membership-filter bytes (tagged docfilter payload) for the fulltext index scan.
 	FulltextMembershipFilter []byte
 
-	// Optional raw runtime-filter payload from the build side for IVF probe path.
-	// This contains serialized unique join keys and must be converted by IVF code
-	// before it is exposed to entries table scans.
-	IvfRuntimeFilterData *keycodec.KeyPayload
+	// Number of distinct keys of the runtime membership filter of the IVF probe path.
+	IvfMembershipCount uint64
 	// True when the runtime-filter producer sent an exact key set. It is
 	// separate from the payload because an empty set is semantically different
 	// from no filter (RF PASS).
@@ -107,9 +99,6 @@ type SqlProcess struct {
 	// True when IVF candidate limiting is only valid after applying the exact
 	// membership set. This path must not use filter-after-storage-TopK.
 	IvfMembershipFilterRequired bool
-	// Optional exact primary-key filter list (SQL literals, comma-separated).
-	// When set, the legacy SQL search adapter uses it to build "pk IN (...)".
-	ExactPkFilter string
 	// Optional IndexReaderParam attached by vector index runtime.
 	// Used to drive additional filtering in internal SQL executor (e.g. ivf entries scan).
 	IndexReaderParam *plan.IndexReaderParam
@@ -183,6 +172,29 @@ func (s *SqlProcess) BuildSnapshotTS() int64 {
 		return 0
 	}
 	return op.Txn().SnapshotTS.PhysicalTime
+}
+
+// ReadSnapshotTS returns the full timestamp used by index-table reads. Keep the
+// logical component when comparing a load with a committed cache invalidation.
+func (s *SqlProcess) ReadSnapshotTS() (timestamp.Timestamp, bool) {
+	if s == nil {
+		return timestamp.Timestamp{}, false
+	}
+	var op client.TxnOperator
+	switch {
+	case s.Proc != nil:
+		op = s.Proc.GetTxnOperator()
+	case s.SqlCtx != nil:
+		op = s.SqlCtx.TxnOperator
+	}
+	if op == nil {
+		return timestamp.Timestamp{}, false
+	}
+	if ts := s.EffectiveSnapshotTS(); ts != nil {
+		return *ts, true
+	}
+	ts := op.SnapshotTS()
+	return ts, !ts.IsEmpty()
 }
 
 // ApplyScanSnapshot threads a planner-resolved named snapshot onto this SqlProcess and returns
@@ -442,9 +454,6 @@ func runSql(sqlproc *SqlProcess, sql string, optimizerHints string) (executor.Re
 		//-------------------------------------------------------
 		topContext := sqlproc.executionContext(proc.GetTopContext())
 		// Attach optional membership filter payload to context for internal executor.
-		if len(sqlproc.IvfMembershipFilter) > 0 {
-			topContext = context.WithValue(topContext, defines.IvfMembershipFilter{}, sqlproc.IvfMembershipFilter)
-		}
 		if len(sqlproc.FulltextMembershipFilter) > 0 {
 			topContext = context.WithValue(topContext, defines.FulltextMembershipFilter{}, sqlproc.FulltextMembershipFilter)
 		}
@@ -490,9 +499,6 @@ func runSql(sqlproc *SqlProcess, sql string, optimizerHints string) (executor.Re
 		// SqlCtx is the background entry point (no frontend session) —
 		// inherits the default IsFrontend=false (i.e. background).
 		opts := executor.Options{}.
-			// All runSql and runSqlWithResult is a part of input sql, can not incr statement.
-			// All these sub-sql's need to be rolled back and retried en masse when they conflict in pessimistic mode
-			WithDisableIncrStatement().
 			WithTxn(sqlctx.Txn()).
 			WithDatabase(sqlproc.executionDatabase("")).
 			WithAccountID(accountId).
@@ -501,6 +507,11 @@ func runSql(sqlproc *SqlProcess, sql string, optimizerHints string) (executor.Re
 			WithIndexRelationPolicy(sqlproc.IndexRelationPolicy).
 			WithIndexMaintenanceSpec(sqlproc.IndexMaintenanceSpec).
 			WithIndexMaintenanceValidator(sqlproc.IndexMaintenanceValidator)
+		// Borrowed transactions must retry with their enclosing statement.
+		// Standalone catalog commands own their statement and need normal RC retries.
+		if opts.HasExistsTxn() {
+			opts = opts.WithDisableIncrStatement()
+		}
 		return exec.Exec(execCtx, sql, opts)
 
 	}
@@ -592,9 +603,6 @@ func runStreamingSql(
 		//-------------------------------------------------------
 		ctx = sqlproc.executionContext(ctx)
 		// Attach optional membership filter payload to context for internal executor.
-		if len(sqlproc.IvfMembershipFilter) > 0 {
-			ctx = context.WithValue(ctx, defines.IvfMembershipFilter{}, sqlproc.IvfMembershipFilter)
-		}
 		if len(sqlproc.FulltextMembershipFilter) > 0 {
 			ctx = context.WithValue(ctx, defines.FulltextMembershipFilter{}, sqlproc.FulltextMembershipFilter)
 		}

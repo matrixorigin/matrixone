@@ -1,0 +1,240 @@
+drop database if exists udtf_cb;
+drop database if exists udtf_cb_clone;
+create database udtf_cb;
+use udtf_cb;
+create function series_next(cur bigint, hi bigint) returns (more bool, n bigint, cur bigint, hi bigint) language sql as 'select $1 <= $2, $1, $1 + 1, $2';
+create function my_series(lo bigint, hi bigint) returns table (n bigint) (nextfunc = series_next);
+create function st_next(cur bigint, hi bigint) returns (bool, bigint, bigint, bigint) language starlark as 'def f(c, h): return (c <= h, c, c + 1, h)' handler 'f';
+create function st_series(lo bigint, hi bigint) returns table (n bigint) (nextfunc = st_next);
+select * from my_series(1, 3) s order by n;
+➤ n[-5,64,0]  𝄀
+1  𝄀
+2  𝄀
+3
+select n from my_series(1, 5) as s where n % 2 = 1 order by n;
+➤ n[-5,64,0]  𝄀
+1  𝄀
+3  𝄀
+5
+select my_series.n from my_series(2, 3) order by 1;
+➤ n[-5,64,0]  𝄀
+2  𝄀
+3
+select * from my_series(3, 1) s;
+➤ n[-5,64,0]
+select * from my_series(1, null) s;
+➤ n[-5,64,0]
+select count(*), sum(n), min(n), max(n) from my_series(1, 20000) s;
+➤ count(*)[-5,64,0]  ¦  sum(n)[3,38,0]  ¦  min(n)[-5,64,0]  ¦  max(n)[-5,64,0]  𝄀
+20000  ¦  200010000  ¦  1  ¦  20000
+select * from my_series(1, 4611686018427387904) s limit 3;
+➤ n[-5,64,0]  𝄀
+1  𝄀
+2  𝄀
+3
+select * from my_series(1, 4611686018427387904) s limit 2 offset 3;
+➤ n[-5,64,0]  𝄀
+4  𝄀
+5
+select * from my_series(1, 100) s where n > 50 limit 2;
+➤ n[-5,64,0]  𝄀
+51  𝄀
+52
+select count(*) from (select * from my_series(1, 100000) s limit 9000) x;
+➤ count(*)[-5,64,0]  𝄀
+9000
+explain select * from my_series(1, 4611686018427387904) s limit 3;
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Table Function on udtf_cb.my_series  𝄀
+        Limit: 3
+prepare pl from 'select * from my_series(1, 4611686018427387904) s limit ?';
+set @l = 2;
+execute pl using @l;
+➤ n[-5,64,0]  𝄀
+1  𝄀
+2
+set @l = 4;
+execute pl using @l;
+➤ n[-5,64,0]  𝄀
+1  𝄀
+2  𝄀
+3  𝄀
+4
+deallocate prepare pl;
+create table t(id int, k int);
+insert into t values (1, 2), (2, 0), (3, 3), (4, null);
+select t.id, s.n from t, my_series(1, t.k) s order by 1, 2;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  1  𝄀
+1  ¦  2  𝄀
+3  ¦  1  𝄀
+3  ¦  2  𝄀
+3  ¦  3
+select t.id, s.n from t left join my_series(1, t.k) s on true order by 1, 2;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  1  𝄀
+1  ¦  2  𝄀
+2  ¦  null  𝄀
+3  ¦  1  𝄀
+3  ¦  2  𝄀
+3  ¦  3  𝄀
+4  ¦  null
+select t.id, s.n from t cross apply my_series(1, t.k) s order by 1, 2;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  1  𝄀
+1  ¦  2  𝄀
+3  ¦  1  𝄀
+3  ¦  2  𝄀
+3  ¦  3
+select t.id, s.n from t outer apply my_series(1, t.k) s order by 1, 2;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  1  𝄀
+1  ¦  2  𝄀
+2  ¦  null  𝄀
+3  ¦  1  𝄀
+3  ¦  2  𝄀
+3  ¦  3  𝄀
+4  ¦  null
+select count(*) from t cross apply my_series(1, 100) s;
+➤ count(*)[-5,64,0]  𝄀
+400
+select count(*) from (select s.n from t cross apply my_series(1, t.k) s limit 4) x;
+➤ count(*)[-5,64,0]  𝄀
+4
+select t.id, s.n from t left join my_series(1, t.k) s on s.n > 1 order by 1, 2;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  2  𝄀
+2  ¦  null  𝄀
+3  ¦  2  𝄀
+3  ¦  3  𝄀
+4  ¦  null
+select t.id, s.n from t left join my_series(1, t.k) s on s.n < t.id order by 1, 2;
+➤ id[4,32,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  null  𝄀
+3  ¦  1  𝄀
+3  ¦  2  𝄀
+4  ¦  null
+create table big(id int, k int);
+insert into big select result, result % 5 from generate_series(1, 12000) g;
+select count(*), sum(s.n), count(distinct big.id) from big cross apply my_series(1, big.k) s;
+➤ count(*)[-5,64,0]  ¦  sum(s.n)[3,38,0]  ¦  count(distinct big.id)[-5,64,0]  𝄀
+24000  ¦  48000  ¦  9600
+select count(*), sum(s.n is null) from big outer apply my_series(1, big.k) s;
+➤ count(*)[-5,64,0]  ¦  sum(s.n is null)[-5,64,0]  𝄀
+26400  ¦  2400
+select count(*), sum(s.n) from big cross apply st_series(1, big.k) s;
+➤ count(*)[-5,64,0]  ¦  sum(s.n)[3,38,0]  𝄀
+24000  ¦  48000
+create function w_init(s varchar(100)) returns (varchar(100), int) language sql as 'select $1, 0';
+create function w_next(rest varchar(100), pos int) returns (bool, varchar(100), int, varchar(100), int) language starlark as 'def f(rest, pos):\n  s = (rest or "").lstrip()\n  if s == "": return (False, None, None, None, None)\n  i = s.find(" ")\n  if i < 0: return (True, s, pos + 1, "", pos + 1)\n  return (True, s[:i], pos + 1, s[i:], pos + 1)' handler 'f';
+create function words(s varchar(100)) returns table (word varchar(100), pos int) (stype = (varchar(100), int), initfunc = w_init, nextfunc = w_next);
+select * from words('the quick  brown fox') w order by pos;
+➤ word[12,100,0]  ¦  pos[4,32,0]  𝄀
+the  ¦  1  𝄀
+quick  ¦  2  𝄀
+brown  ¦  3  𝄀
+fox  ¦  4
+select pos from words('a b c') w order by pos;
+➤ pos[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+3
+select count(*) from words('a b c') w;
+➤ count(*)[-5,64,0]  𝄀
+3
+create table docs(id int, body varchar(100));
+insert into docs values (1, 'hello world'), (2, ''), (3, null), (4, 'one');
+select d.id, w.word, w.pos from docs d cross apply words(d.body) w order by 1, 3;
+➤ id[4,32,0]  ¦  word[12,100,0]  ¦  pos[4,32,0]  𝄀
+1  ¦  hello  ¦  1  𝄀
+1  ¦  world  ¦  2  𝄀
+4  ¦  one  ¦  1
+create function cd_next(x bigint) returns (bool, bigint, bigint) language sql as 'select $1 > 0, $1, $1 - 1';
+create function countdown(x bigint) returns table (n bigint) (stype = bigint, initfunc = 'abs', nextfunc = cd_next);
+select * from countdown(-3) c order by n desc;
+➤ n[-5,64,0]  𝄀
+3  𝄀
+2  𝄀
+1
+select * from countdown(null) c;
+➤ n[-5,64,0]
+create function jq_next(x bigint) returns (bool, bigint, bigint) language jq as '[(.[0] > 0), .[0], (.[0] - 1)]';
+create function jq_countdown(x bigint) returns table (n bigint) (nextfunc = jq_next);
+select * from jq_countdown(3) c order by n;
+➤ n[-5,64,0]  𝄀
+1  𝄀
+2  𝄀
+3
+create view v1 as select n from countdown(2) c;
+select * from v1 order by n;
+➤ n[-5,64,0]  𝄀
+1  𝄀
+2
+prepare p1 from 'select * from countdown(?) c order by n';
+set @a = 2;
+execute p1 using @a;
+➤ n[-5,64,0]  𝄀
+1  𝄀
+2
+create function cd10_next(x bigint) returns (bool, bigint, bigint) language sql as 'select $1 > 0, $1 * 10, $1 - 1';
+create or replace function countdown(x bigint) returns table (n bigint) (stype = bigint, nextfunc = cd10_next);
+execute p1 using @a;
+➤ n[-5,64,0]  𝄀
+10  𝄀
+20
+select * from v1 order by n;
+➤ n[-5,64,0]  𝄀
+10  𝄀
+20
+deallocate prepare p1;
+explain select * from my_series(1, 2) s;
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Table Function on udtf_cb.my_series
+drop function series_next(bigint, bigint);
+invalid input: function udtf_cb.series_next is the NEXTFUNC of table function udtf_cb.my_series; drop the table function first
+create or replace function series_next(cur bigint, hi bigint) returns (more bool, n int, cur bigint, hi bigint) language sql as 'select $1 <= $2, $1, $1 + 1, $2';
+invalid input: function udtf_cb.series_next is the NEXTFUNC of table function udtf_cb.my_series; REPLACE cannot change what it returns
+create or replace function series_next(cur bigint, hi bigint) returns (more bool, n bigint, cur bigint, hi bigint) language sql as 'select $1 < $2, $1, $1 + 1, $2';
+select * from my_series(1, 3) s order by n;
+➤ n[-5,64,0]  𝄀
+1  𝄀
+2
+create function bad1(x int) returns table (y int) (nextfunc = series_next);
+invalid input: No matching function for call to series_next(int)
+create function bad2(lo bigint, hi bigint) returns table (n int) (nextfunc = series_next);
+invalid input: NEXTFUNC udtf_cb.series_next returns BIGINT as value 2; the output column must be INT
+create function bad3(lo bigint, hi bigint) returns table (n bigint) (stype = (bigint, int), nextfunc = series_next);
+invalid input: without INITFUNC the arguments are the state, so STYPE must be the argument types
+create function bad4(lo bigint, hi bigint) returns table (n bigint) (nextfunc = my_series);
+invalid input: NEXTFUNC udtf_cb.my_series is a table function
+create function nb(x bigint) returns (bigint, bigint, bigint) language sql as 'select 1, 2, 3';
+create function bad5(x bigint) returns table (n bigint) (nextfunc = nb);
+invalid input: NEXTFUNC udtf_cb.nb returns BIGINT as value 1; its first value, whether it yields a row, must be BOOL
+create function bad6(x bigint) returns table (n bigint) (stype = (bigint, bigint), initfunc = 'abs', nextfunc = series_next);
+invalid input: INITFUNC abs returns 1 values; it must return 2
+create function bad7(x bigint) returns table (n bigint) (initfunc = 'abs');
+invalid input: a callback table function needs NEXTFUNC
+create function bad8(x bigint) returns table (n bigint) (nextfunc = cd_next, nextfunc = cd_next);
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. invalid input: table function option NEXTFUNC given twice at line 1 column 96 near ");";
+select series_next(1, 2);
+invalid input: series_next returns 4 values; use series_next(...).k to pick one or series_next(...).* to spread them
+select * from series_next(1, 2) s;
+invalid input: series_next is not a table function
+select my_series(1, 2);
+invalid input: my_series is a table function; call it in a FROM clause
+create database udtf_cb_clone clone udtf_cb;
+create or replace function udtf_cb.series_next(cur bigint, hi bigint) returns (more bool, n bigint, cur bigint, hi bigint) language sql as 'select $1 <= $2, $1 * 100, $1 + 1, $2';
+select * from udtf_cb_clone.my_series(1, 2) s order by n;
+➤ n[-5,64,0]  𝄀
+1
+select * from udtf_cb.my_series(1, 2) s order by n;
+➤ n[-5,64,0]  𝄀
+100  𝄀
+200
+drop function my_series(bigint, bigint);
+drop function series_next(bigint, bigint);
+drop database udtf_cb_clone;
+drop database udtf_cb;

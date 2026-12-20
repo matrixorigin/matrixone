@@ -155,6 +155,32 @@ func TestTableDumpRejectsExpressionsForEmptyTarget(t *testing.T) {
 	require.ErrorContains(t, err, "expression count does not match")
 }
 
+func TestTableDumpCaptureStillVerifiesEveryDefault(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	proc.GetSessionInfo().TimeZone = time.UTC
+	compiler := NewMockCompilerContext(false, proc)
+	def := tableDumpDDLCreate(t, compiler, "create table t(a datetime default (from_unixtime(1704067200)), b int default (1+1))")
+
+	// The first DEFAULT already requires capture. One current binding per
+	// expression must suffice, but the second still needs its own match.
+	limit := 0
+	for _, item := range tableDumpExpressions(def) {
+		stmt, _, visit, err := parseTableDumpExpression(t.Context(), item.origin, tableDumpParserModes()[0])
+		require.NoError(t, err)
+		limit += visit.nodes
+		stmt.Free()
+	}
+	for _, supplied := range []*planpb.TableDef{nil, def} {
+		capture, err := analyzeTableDumpBindingsWithCandidateVisitLimit(compiler, def, supplied, limit)
+		require.NoError(t, err)
+		require.True(t, capture)
+	}
+	forged := proto.Clone(def).(*planpb.TableDef)
+	require.True(t, tamperTableDumpDefaultValue(tableDumpDDLColumn(t, forged, "b").Default.Expr))
+	_, err := AnalyzeTableDumpBindings(compiler, def, forged)
+	require.ErrorContains(t, err, "cannot verify bound default expression b")
+}
+
 func TestTableDumpDefaultTimeZones(t *testing.T) {
 	for _, tc := range []struct {
 		name, declaration, creationZone string
@@ -520,33 +546,36 @@ func TestTableDumpHistoricalJapaneseMonthAbbrev(t *testing.T) {
 			sensitive, err := AnalyzeTableDumpBindings(compiler, &persisted, &persisted)
 			require.NoError(t, err)
 			require.True(t, sensitive)
-			// The half-hour case also proves that a legacy payload can be
-			// checked against the current catalog declaration. The other rows
-			// exercise distinct locale, precision, and timezone witnesses above.
-			if tc.name == "half_hour_creation" {
-				sensitive, err = AnalyzeTableDumpBindings(compiler, current, &persisted)
-				require.NoError(t, err)
-				require.True(t, sensitive)
-			}
-			// One current-format control is enough to detect an accidental
-			// preference for the historical Japanese month spelling.
-			if tc.name == "constant" {
+			// Exercise both failure modes. The constant can exhaust all locales;
+			// the composite also searches precision, binding era and timezone.
+			// Require its real half-hour witness to fit the same bounded search
+			// as the forgery, so a budget too small for either cannot pass.
+			switch tc.name {
+			case "constant":
 				_, err = AnalyzeTableDumpBindings(compiler, current, current)
 				require.NoError(t, err)
+				forged := proto.Clone(&persisted).(*planpb.TableDef)
+				forged.Cols[0].Default.Expr.GetLit().Value = &planpb.Literal_Sval{Sval: tc.forgedValue}
+				_, err = AnalyzeTableDumpBindings(compiler, current, forged)
+				require.ErrorContains(t, err, "cannot verify bound default")
+			case "half_hour_creation":
+				limit := tableDumpMaxCandidateVisits
+				if testing.Short() {
+					// Bound repeated failed rebindings in the race lane. The full
+					// test retains the production search budget.
+					limit /= 10
+				}
+				sensitive, err = analyzeTableDumpBindingsWithCandidateVisitLimit(compiler, current, &persisted, limit)
+				require.NoError(t, err)
+				require.True(t, sensitive)
+				forged := proto.Clone(&persisted).(*planpb.TableDef)
+				forged.Cols[0].Default.Expr.GetLit().Value = &planpb.Literal_Sval{Sval: tc.forgedValue}
+				_, err = analyzeTableDumpBindingsWithCandidateVisitLimit(compiler, current, forged, limit)
+				require.ErrorContains(t, err, "expression binding exceeds limit")
 			}
 			require.True(t, proto.Equal(before, &persisted))
 			require.Equal(t, locale, proc.GetSessionInfo().LCTimeNames)
 			require.Same(t, readingZone, proc.GetSessionInfo().TimeZone)
-
-			// A forged month must still be rejected after searching both the
-			// historical locale and the non-hour creation offset. Running this
-			// exhaustive negative search once avoids repeating the same oracle.
-			if tc.name == "half_hour_creation" {
-				forged := proto.Clone(&persisted).(*planpb.TableDef)
-				forged.Cols[0].Default.Expr.GetLit().Value = &planpb.Literal_Sval{Sval: tc.forgedValue}
-				_, err = AnalyzeTableDumpBindings(compiler, current, forged)
-				require.Error(t, err)
-			}
 		})
 	}
 }

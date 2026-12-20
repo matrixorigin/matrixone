@@ -1351,6 +1351,12 @@ func TestIndexFileCacheRemovalLeavesNoDirectories(t *testing.T) {
 		if path == root {
 			return nil
 		}
+		if path == filepath.Join(root, cacheRetirementDir) {
+			markers, err := os.ReadDir(path)
+			require.NoError(t, err)
+			require.Empty(t, markers)
+			return fs.SkipDir
+		}
 		require.Equal(t, root, filepath.Dir(path), "left behind: %s", path)
 		require.True(t, d.IsDir(), "left behind: %s", path)
 		return nil
@@ -1694,9 +1700,9 @@ func TestIndexObjectShortCacheFileReadsStorage(t *testing.T) {
 	storage.reads.Store(0)
 	decodeErr := errors.New("decode")
 	vec := &IOVector{FilePath: "object", Policy: IndexFileObject | SkipMemoryCache, Entries: []IOEntry{{Offset: 1000, Size: 10,
-		ToCacheData: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
+		ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
 			return nil, decodeErr
-		}}}}
+		}}}}}
 	require.ErrorIs(t, fs.Read(context.Background(), vec), decodeErr)
 	vec.Release()
 	require.Zero(t, storage.reads.Load())
@@ -1714,11 +1720,11 @@ func TestIndexObjectShortReaderKeepsRefill(t *testing.T) {
 	readErr := make(chan error, 1)
 	go func() {
 		vec := &IOVector{FilePath: "object", Policy: IndexFileObject | SkipMemoryCache, Entries: []IOEntry{
-			{Offset: 100, Size: 10, ToCacheData: func(ctx context.Context, r io.Reader, b []byte, a CacheDataAllocator) (fscache.Data, error) {
+			{Offset: 100, Size: 10, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, b []byte, a CacheDataAllocator) (fscache.Data, error) {
 				close(started)
 				<-resume
-				return CacheOriginalData(ctx, r, b, a)
-			}},
+				return CacheOriginalData.Decode(ctx, r, b, a)
+			}}},
 			{Offset: 2000, Size: 10},
 		}}
 		readErr <- fs.Read(context.Background(), vec)
@@ -2011,25 +2017,59 @@ func TestIndexFileCacheLoadWithUnknownTrash(t *testing.T) {
 				reached := make(chan struct{})
 				release := make(chan struct{})
 				putDone := make(chan struct{})
+				var putErr error
+				var putStarted atomic.Bool
+				var startPut sync.Once
+				var holdsPublications bool
+				var indexHookCalled bool
+				releaseWriter := sync.OnceFunc(func() { close(release) })
+				joinPut := func() {
+					if putStarted.Load() {
+						<-putDone
+					}
+				}
+				defer func() {
+					releaseWriter()
+					joinPut()
+				}()
 				c.disk.hooks.beforeFilePublication = func() {
 					close(reached)
 					<-release
 				}
 				c.disk.hooks.beforeRemoveUnlistedDir = func(string) {
-					go func() {
-						defer close(putDone)
-						_, err := c.Put(ctx, "fresh", files())
-						require.NoError(t, err)
-					}()
-					<-reached
+					startPut.Do(func() {
+						putStarted.Store(true)
+						go func() {
+							defer close(putDone)
+							_, putErr = c.Put(ctx, "fresh", files())
+						}()
+					})
+					select {
+					case <-reached:
+					case <-putDone:
+					}
 				}
 				c.disk.hooks.beforeIndexLoadedDirs = func() {
-					require.True(t, c.disk.trashHoldsPublications(), "the load holds publications")
-					close(release)
-					<-putDone
+					indexHookCalled = true
+					holdsPublications = c.disk.trashHoldsPublications()
+					releaseWriter()
+					joinPut()
 				}
 				c.disk.loadCache(ctx)
+				releaseWriter()
+				joinPut()
 				c.disk.hooks = diskCacheHooks{}
+				publicationReached := false
+				select {
+				case <-reached:
+					publicationReached = true
+				default:
+				}
+				require.True(t, putStarted.Load(), "the publication was started")
+				require.NoError(t, putErr)
+				require.True(t, publicationReached, "the publication reached its hook")
+				require.True(t, indexHookCalled, "the load indexes its directories")
+				require.True(t, holdsPublications, "the load holds publications")
 				require.True(t, c.disk.cache.Contains(kept))
 				require.False(t, c.disk.cache.Contains(fresh), "published while the load holds publications")
 			case "replacement", "replacement control":
@@ -2303,11 +2343,11 @@ func TestIndexObjectActiveReadSurvivesEviction(t *testing.T) {
 			entered := make(chan struct{})
 			resume := make(chan struct{})
 			vec := &IOVector{FilePath: "object", Policy: IndexFileObject | SkipMemoryCache,
-				Entries: []IOEntry{{Offset: 100, Size: 64, ToCacheData: func(ctx context.Context, r io.Reader, data []byte, alloc CacheDataAllocator) (fscache.Data, error) {
+				Entries: []IOEntry{{Offset: 100, Size: 64, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, data []byte, alloc CacheDataAllocator) (fscache.Data, error) {
 					close(entered)
 					<-resume
-					return CacheOriginalData(ctx, r, data, alloc)
-				}}}}
+					return CacheOriginalData.Decode(ctx, r, data, alloc)
+				}}}}}
 			defer vec.Release()
 			done := make(chan struct{})
 			var readErr error
@@ -3343,4 +3383,21 @@ func TestIndexCacheSecondCloseKeepsSharedCache(t *testing.T) {
 	written, err := live.indexFileCache.Put(ctx, "entry", indexCacheEntry([]byte("v")))
 	require.NoError(t, err)
 	require.True(t, written, "the cache of a service still open must take entries")
+}
+
+func TestSharedMemoryCacheCapacity(t *testing.T) {
+	const capacity = int64(512 << 20)
+	mem := NewMemCache(fscache.ConstCapacity(capacity), nil, nil, "placement")
+	t.Cleanup(func() { mem.Close(context.Background()) })
+	local := &LocalFS{name: defines.SharedFileServiceName, memCache: mem}
+	s3 := &S3FS{name: defines.SharedFileServiceName, memCache: mem}
+	for _, fs := range []FileService{local, s3} {
+		require.Equal(t, capacity, SharedMemoryCacheCapacity(fs))
+		services, err := NewFileServices("LOCAL", &LocalFS{name: "LOCAL"}, fs)
+		require.NoError(t, err)
+		require.Equal(t, capacity, SharedMemoryCacheCapacity(services))
+	}
+	require.Zero(t, SharedMemoryCacheCapacity(nil))
+	require.Zero(t, SharedMemoryCacheCapacity(&LocalFS{name: defines.SharedFileServiceName}))
+	require.Zero(t, SharedMemoryCacheCapacity(&LocalFS{name: "LOCAL", memCache: mem}))
 }

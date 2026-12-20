@@ -443,7 +443,7 @@ func indexCostExpressionFits(ctx context.Context, expr *plan.Expr, depth int, co
 		}
 	case *plan.Expr_F:
 		fn := value.F
-		if fn == nil || fn.Func == nil || len(fn.Args) > 64 || len(fn.AggConfig) != 0 || fn.Func.PubInfo != nil || fn.Func.Snapshot != nil {
+		if fn == nil || fn.Func == nil || len(fn.Args) > 64 || fn.AggConfig != nil || fn.Func.PubInfo != nil || fn.Func.Snapshot != nil {
 			return false
 		}
 		for _, arg := range fn.Args {
@@ -479,7 +479,8 @@ type indexCostObservation struct {
 func (builder *QueryBuilder) indexObservationAllowed(scanID int32, finalized bool) bool {
 	original := builder.originalIndexScan
 	input := builder.planningInput
-	if !finalized || !original.safe || original.scanID != scanID || builder.isReusablePlan() || builder.sessionSelectLimitMayStopEarly ||
+	if !finalized || !original.safe || original.scanID != scanID || builder.qry.Nodes[scanID].QueryPublicationRef != 0 ||
+		builder.isReusablePlan() || builder.sessionSelectLimitMayStopEarly ||
 		input == nil || !ProcessAllowsIndexObservation(builder.compCtx.GetProcess()) || !input.intent.Placement.AllowsPinnedLocalAccess() || GetForceScanOnMultiCN() {
 		return false
 	}

@@ -40,8 +40,8 @@ func p132ParseOne(t *testing.T, sql string) tree.Statement {
 
 // The INSERT source owner: a root WITH preceding the parenthesized body puts
 // the WITH on the enclosing statement-level select (rowsForInsert), while a
-// WITH inside the parentheses puts it on the body. The guard must keep the
-// complete source in the first case and only the body in the second.
+// WITH inside the parentheses puts it on the body. Binding the complete
+// source preserves both lexical scopes.
 func TestInsertParenSourceOwnerKeepsBothWithShapes(t *testing.T) {
 	root := p132ParseOne(t, "insert into t(a) with w as (select 9 as a) (select a from w)")
 	ins := root.(*tree.Insert)
@@ -76,8 +76,7 @@ func TestInsertParenSourceOwnerKeepsBothWithShapes(t *testing.T) {
 	if paren2.Select.With == nil {
 		t.Fatalf("the body-owned shape must carry its WITH on the parenthesized body")
 	}
-	// The no-WITH nested separator shape: the enclosing select owns no WITH and
-	// the body owns none either, so the historical body-only binding applies.
+	// Neither the enclosing select nor the body introduces a WITH scope here.
 	nested := p132ParseOne(t, "insert into t(a) (select a from s limit 2) limit 0")
 	ins3 := nested.(*tree.Insert)
 	rows3 := ins3.Rows

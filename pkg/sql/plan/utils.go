@@ -43,6 +43,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
+	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/stage"
 	"github.com/matrixorigin/matrixone/pkg/stage/stageutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -438,6 +439,9 @@ func splitAndBindCondition(astExpr tree.Expr, expandAlias ExpandAliasMode, ctx *
 		// expr must be bool type, if not, try to do type convert
 		// but just ignore the subQuery. It will be solved at optimizer.
 		if expr.GetSub() == nil && needCast {
+			if ctx.builder != nil && ctx.builder.queryPublication != nil && !queryPublicationTruthType(expr.Typ) {
+				return nil, moerr.NewNotSupported(ctx.binder.GetContext(), "session-dependent predicate in a query publication")
+			}
 			// A GROUP BY can flatten a bare HAVING ENUM/SET condition into its
 			// display reference. Restore the stored ordinal/bitmap before the
 			// BOOL cast so truth follows MySQL numeric semantics. Ungrouped
@@ -1768,6 +1772,9 @@ func getUnionSelects(ctx context.Context, stmt *tree.UnionClause, selects *[]tre
 	return nil
 }
 
+// GetColumnMapByExpr adds an entry from the ColPos of each column of expr to
+// the column's Seqnum in tableDef. A column whose name is not resolved gets no
+// entry, and no data may be skipped because of it.
 func GetColumnMapByExpr(expr *plan.Expr, tableDef *plan.TableDef, columnMap map[int]int) {
 	if expr == nil {
 		return
@@ -1780,10 +1787,11 @@ func GetColumnMapByExpr(expr *plan.Expr, tableDef *plan.TableDef, columnMap map[
 
 	case *plan.Expr_Col:
 		idx := exprImpl.Col.ColPos
-		colName := exprImpl.Col.Name
-		dotIdx := strings.Index(colName, ".")
-		colName = colName[dotIdx+1:]
-		colIdx := tableDef.Name2ColIndex[colName]
+		colIdx, ok := util.ResolveTableColumn(tableDef, exprImpl.Col.Name)
+		if !ok {
+			// GetExprZoneMap treats a column without an entry as unknown.
+			return
+		}
 		seqnum := int(colIdx) // for extenal scan case, tableDef has only Name2ColIndex, no Cols, leave seqnum as colIdx
 		if len(tableDef.Cols) > 0 {
 			seqnum = int(tableDef.Cols[colIdx].Seqnum)
@@ -2131,7 +2139,8 @@ func constantFoldWithPreparedExactSource(
 		return expr, nil
 	}
 
-	vec, free, warned, err := rule.EvaluateConstantExpression(proc, expr, bat)
+	var text bool
+	vec, free, warned, err := rule.EvaluateConstantExpression(proc, expr, bat, &text)
 	if err != nil {
 		return nil, err
 	}
@@ -2187,6 +2196,9 @@ func constantFoldWithPreparedExactSource(
 		return expr, nil
 	}
 	rule.PreserveFoldedLiteralStringDomain(expr, c)
+	if text && !c.Isnull {
+		c.LiteralForm = plan.StringLiteralForm_STRING_LITERAL_TEXT
+	}
 	rule.PreserveFoldedDecimalLiteralSemantics(expr, c)
 	rule.MarkFoldedLiteralSerialized(overloadID, fn.Args, c)
 	// This annotation is itself PREPARE provenance. An enclosing expression
@@ -2823,6 +2835,11 @@ func isCastOfConstant(expr *plan.Expr) bool {
 //   - (true, err)   : key handled but value invalid
 func parseHiveOptionKV(param *tree.ExternParam, key, val string) (bool, error) {
 	switch key {
+	case "hive_stage_version":
+		if param.HiveStageAccountID == nil || val != "1" {
+			return true, moerr.NewBadConfig(param.Ctx, "invalid Hive stage descriptor")
+		}
+		return true, nil
 	case "hive_partitioning":
 		// Guard only on HivePartitioning itself — do NOT consult HivePartitionCols.
 		if param.HivePartitioning {
@@ -3146,12 +3163,6 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 	param.S3Param.Provider, _ = s.GetCredentials(stage.PARAMKEY_PROVIDER, stage.S3_PROVIDER_AMAZON)
 	param.CompressType, _ = s.GetCredentials(stage.PARAMKEY_COMPRESSION, "auto")
 
-	// Note: the parseHiveOptionKV call below is kept for parity with the other
-	// two Init*Param functions, but hive_partitioning on a stage external table
-	// is rejected at DDL (build_ddl.go validateAndSetHivePartitionOptions). The
-	// hive branch here is therefore unreachable via normal DDL; it exists only
-	// so every Init*Param follows the same shape and would tolerate legacy JSON
-	// that snuck hive keys past validation.
 	for i := 0; i < len(param.Option); i += 2 {
 		key := strings.ToLower(param.Option[i])
 		if handled, err := parseHiveOptionKV(param, key, param.Option[i+1]); handled {
@@ -3218,6 +3229,24 @@ func InitInfileOrStageParam(param *tree.ExternParam, proc *process.Process) erro
 		fpath = param.StageFilepath
 	}
 
+	if param.HiveStageAccountID != nil {
+		if !param.HivePartitioning || proc == nil {
+			return moerr.NewBadConfig(param.Ctx, "invalid Hive Stage binding")
+		}
+		owner, err := defines.GetAccountId(proc.GetTopContext())
+		if err != nil {
+			return err
+		}
+		if owner != *param.HiveStageAccountID {
+			return moerr.NewBadConfig(param.Ctx, "Hive Stage belongs to a different account")
+		}
+		s, err := stageutil.ResolveHiveStage(fpath, proc)
+		if err != nil {
+			return err
+		}
+		param.StageFilepath = fpath
+		return InitStageS3Param(param, s)
+	}
 	if !strings.HasPrefix(fpath, stage.STAGE_PROTOCOL+"://") {
 		return InitInfileParam(param)
 	}
@@ -4839,6 +4868,11 @@ func preparedExprContainsParam(expr *plan.Expr) bool {
 				return true
 			}
 		}
+		for _, cfg := range exprImpl.F.AggConfig.ConfigExprs() {
+			if preparedExprContainsParam(*cfg) {
+				return true
+			}
+		}
 	case *plan.Expr_W:
 		if exprImpl.W == nil {
 			return false
@@ -5222,20 +5256,11 @@ func PreparedPlanHasPercentileParams(preparePlan *Plan) bool {
 			if fn == nil || fn.Func == nil {
 				return nil
 			}
-			if strings.EqualFold(fn.Func.ObjName, NameQuantileExactWeighted) {
-				// quantileExactWeighted keeps [value, weight, level]; only
-				// the level is value-bound configuration.
-				if len(fn.Args) == 3 {
-					found = preparedExprContainsParam(fn.Args[2])
-				}
-				return nil
-			}
-			if len(fn.Args) != 2 {
-				return nil
-			}
-			switch strings.ToLower(fn.Func.ObjName) {
-			case NameApproxPercentile, NamePercentileCont, NamePercentileDisc:
-				found = preparedExprContainsParam(fn.Args[1])
+			switch cfg := fn.GetAggConfig().GetKind().(type) {
+			case *plan.AggregateConfig_Percentile:
+				found = preparedExprContainsParam(cfg.Percentile.Fraction)
+			case *plan.AggregateConfig_QuantileExactWeighted:
+				found = preparedExprContainsParam(cfg.QuantileExactWeighted.Level)
 			}
 			return nil
 		})
@@ -5333,18 +5358,10 @@ func PreparedPlanHasEwmParams(preparePlan *Plan) bool {
 			if fn == nil || fn.Func == nil {
 				return nil
 			}
-			switch strings.ToLower(fn.Func.ObjName) {
-			case NameEwmMean, NameEwmVar, NameEwmStd, NameEwmCov, NameEwmCorr:
-				valueArgs := 1
-				if strings.ToLower(fn.Func.ObjName) == NameEwmCov ||
-					strings.ToLower(fn.Func.ObjName) == NameEwmCorr {
-					valueArgs = 2
-				}
-				for i := valueArgs; i < len(fn.Args); i++ {
-					if preparedEwmConfigIsExecutionDependent(fn.Args[i]) {
-						found = true
-						return nil
-					}
+			for _, arg := range fn.GetAggConfig().GetEwm().GetArgs() {
+				if preparedEwmConfigIsExecutionDependent(arg) {
+					found = true
+					return nil
 				}
 			}
 			return nil

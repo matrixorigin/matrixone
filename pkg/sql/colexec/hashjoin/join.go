@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -389,6 +390,11 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 			}
 
 			if hashJoin.IsRightSemi() || hashJoin.IsRightAnti() {
+				if hashJoin.rightSemiProbeExhausted() {
+					ctr.leftBat = nil
+					ctr.sels = nil
+					ctr.state = SyncBitmap
+				}
 				continue
 			}
 
@@ -442,6 +448,14 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 			return result, nil
 
 		default:
+			// A local shuffle probe has consumed the last result, including
+			// unmatched build rows. Do not pin the build through a blocking
+			// parent (partition, sort or aggregation) until pipeline Reset.
+			if hashJoin.IsShuffle && hashJoin.NumCPU <= 1 && ctr.spillEngine == nil && !hashJoin.IsAsof() && ctr.mp != nil {
+				ctr.rightMatchedIter = nil
+				ctr.freeRightRowsMatched(proc)
+				ctr.cleanHashMap()
+			}
 			result.Batch = nil
 			result.Status = vm.ExecStop
 			return result, nil
@@ -583,7 +597,7 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 				ctr.cleanEqCondExecutors()
 				return engineErr
 			}
-			engine.InitFromSpilledFiles(payload.Files)
+			engine.InitFromSpillPayload(&payload, hashJoin.CanPruneSpillMisses())
 			ctr.spillEngine = engine
 			if err := engine.ScatterProbeTable(proc,
 				func() (*batch.Batch, error) {
@@ -742,6 +756,23 @@ func (hashJoin *HashJoin) getSpilledInputBatch(proc *process.Process, analyzer p
 	}
 }
 
+// rightSemiProbeExhausted reports whether the complete, worker-local build
+// match bitmap makes every later probe row unable to change the result.
+func (hashJoin *HashJoin) rightSemiProbeExhausted() bool {
+	ctr := &hashJoin.ctr
+	return hashJoin.IsRightSemi() &&
+		hashJoin.NumCPU == 1 &&
+		!hashJoin.IsShuffle &&
+		hashJoin.NonEqCond == nil &&
+		!hashJoin.recursiveProbe &&
+		ctr.spillEngine == nil &&
+		ctr.mp != nil &&
+		ctr.probeTrackBuildMatches &&
+		ctr.rightRowsMatched != nil &&
+		ctr.rightRowCnt > 0 &&
+		int64(ctr.rightRowsMatched.Count()) == ctr.rightRowCnt
+}
+
 func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *vm.CallResult) error {
 	resMP, err := hashJoin.resultMP(proc)
 	if err != nil {
@@ -761,7 +792,11 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 		}
 	}
 
-	if ctr.itr == nil {
+	membership := ctr.mp.Membership()
+	if membership != nil && !hashJoin.ProbesBuildKeyOnly() {
+		return moerr.NewInternalErrorNoCtx("hash join: a membership build map needs a key-only probe")
+	}
+	if ctr.itr == nil && membership == nil {
 		ctr.itr = ctr.mp.NewIterator()
 	}
 	if hashJoin.gathersInnerPayload() && !ctr.checkBuildArea {
@@ -804,11 +839,17 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 	for !full && resRowCnt < outputLimit {
 		switch ctr.probeState {
 		case psNextBatch:
+			if hashJoin.rightSemiProbeExhausted() {
+				return nil
+			}
 			if ctr.lastIdx < leftRowCnt {
 				hashBatch := min(leftRowCnt-ctr.lastIdx, hashmap.UnitLimit)
 				var err error
 				var filtered bool
-				if hashJoin.siblingLookup.parent != nil {
+				if membership != nil {
+					ctr.vs, ctr.zvs = ctr.findMembers(membership, hashBatch)
+					filtered = true
+				} else if hashJoin.siblingLookup.parent != nil {
 					ctr.vs, ctr.zvs, filtered = hashJoin.probeLookupChunk(ctr.lastIdx, hashBatch)
 				}
 				if !filtered {
@@ -1979,6 +2020,26 @@ func (ctr *container) finalize(hashJoin *HashJoin, proc *process.Process, result
 	result.Batch = ctr.resBat
 
 	return nil
+}
+
+// findMembers returns, in the form of hashmap.Iterator.Find, whether each of the n
+// probe rows from lastIdx has its key in membership: the batch is tested once, at
+// its first chunk.
+func (ctr *container) findMembers(membership docfilter.MembershipFilter, n int) ([]uint64, []int64) {
+	if ctr.lastIdx == 0 {
+		ctr.memberHits = docfilter.TestVectorInto(membership, ctr.eqCondVecs[0], ctr.memberHits)
+	}
+	if cap(ctr.memberVs) < n {
+		ctr.memberVs, ctr.memberZvs = make([]uint64, n), make([]int64, n)
+	}
+	vs, zvs := ctr.memberVs[:n], ctr.memberZvs[:n]
+	for i := range n {
+		vs[i], zvs[i] = 0, 1
+		if row := ctr.lastIdx + i; row < len(ctr.memberHits) {
+			vs[i] = uint64(ctr.memberHits[row])
+		}
+	}
+	return vs, zvs
 }
 
 // appendMembershipMatches projects a bounded Find chunk for a residual-free

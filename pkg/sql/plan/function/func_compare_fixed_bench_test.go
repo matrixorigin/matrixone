@@ -62,10 +62,11 @@ func BenchmarkDateColumnLessThan(b *testing.B) {
 	}
 }
 
-// BenchmarkFixedCompareShapes costs the routes that the typed loop leaves to
-// opBinaryFixedFixedToFixed, a constant on either side, next to two columns,
-// at batch sizes from empty to one full block. date< is Q12's filter shape;
-// int64= is the commonest point predicate.
+// BenchmarkFixedCompareShapes costs each route of a fixed-width comparison at
+// batch sizes from empty to one full block: two columns, a constant on either
+// side, a column with NULLs against a constant, and the shapes that stay on
+// opBinaryFixedFixedToFixed (a NULL constant, two constants). date< is Q12's
+// filter shape; int64= is the commonest point predicate.
 func BenchmarkFixedCompareShapes(b *testing.B) {
 	type compare struct {
 		name string
@@ -77,7 +78,7 @@ func BenchmarkFixedCompareShapes(b *testing.B) {
 		{"int64=", types.T_int64.ToType(), equalFn},
 	}
 	for _, c := range compares {
-		for _, shape := range []string{"col-col", "col-const", "const-col"} {
+		for _, shape := range []string{"col-col", "col-const", "const-col", "nullcol-const", "col-null", "const-const"} {
 			for _, rows := range []int{0, 1, 8, 64, 8192} {
 				b.Run(fmt.Sprintf("%s/%s/rows=%d", c.name, shape, rows), func(b *testing.B) {
 					benchmarkFixedCompareShape(b, c.typ, c.fn, shape, rows)
@@ -95,14 +96,15 @@ func benchmarkFixedCompareShape(
 	proc := testutil.NewProcess(b)
 	defer proc.Free()
 	mp := proc.Mp()
-	column := func(seed int) *vector.Vector {
+	column := func(seed int, withNulls bool) *vector.Vector {
 		vec := vector.NewVec(typ, mp)
 		for i := 0; i < rows; i++ {
 			var err error
+			isNull := withNulls && i%8 == 0
 			if typ.Oid == types.T_date {
-				err = vector.AppendFixed(vec, types.Date(9000+i*seed%365), false, mp)
+				err = vector.AppendFixed(vec, types.Date(9000+i*seed%365), isNull, mp)
 			} else {
-				err = vector.AppendFixed(vec, int64(i*seed%365), false, mp)
+				err = vector.AppendFixed(vec, int64(i*seed%365), isNull, mp)
 			}
 			require.NoError(b, err)
 		}
@@ -122,11 +124,17 @@ func benchmarkFixedCompareShape(
 	var left, right *vector.Vector
 	switch shape {
 	case "col-col":
-		left, right = column(7), column(11)
+		left, right = column(7, false), column(11, false)
 	case "col-const":
-		left, right = column(7), constant()
+		left, right = column(7, false), constant()
 	case "const-col":
-		left, right = constant(), column(11)
+		left, right = constant(), column(11, false)
+	case "nullcol-const":
+		left, right = column(7, true), constant()
+	case "col-null":
+		left, right = column(7, false), vector.NewConstNull(typ, rows, mp)
+	case "const-const":
+		left, right = constant(), constant()
 	}
 	defer left.Free(mp)
 	defer right.Free(mp)

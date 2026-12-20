@@ -600,7 +600,7 @@ func TestBuildPlanKeepsMixedCountDistinctParallelMergeable(t *testing.T) {
 	logicPlan, err := runOneStmt(
 		NewMockOptimizer(false, newPlanTestProcess(t)),
 		t,
-		"select e.deptno, count(d.deptno), count(distinct d.loc) "+
+		"select e.deptno, max(d.deptno), count(distinct d.loc) "+
 			"from constraint_test.emp e left join constraint_test.dept d on e.deptno = d.deptno "+
 			"group by e.deptno",
 	)
@@ -667,4 +667,24 @@ func TestBuildPlanAnnotatesJoinPromotedCharDistinctRewriteAggregate(t *testing.T
 	require.NotNil(t, inner)
 	require.Equal(t, []int32{0, 3}, inner.GroupByHashKey)
 	require.True(t, isCastOverload(inner.GroupBy[3], 3))
+}
+
+func TestGroupKeyFixedByFilter(t *testing.T) {
+	for _, c := range []struct {
+		filter string
+		want   []int32
+	}{
+		{"deptno = 10", []int32{1}}, {"deptno > 10", nil},
+	} {
+		q, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select deptno, mgr, sum(sal) from constraint_test.emp where "+c.filter+" group by deptno, mgr")
+		require.NoError(t, err)
+		var group *pbplan.Node
+		for _, n := range q.GetQuery().Nodes {
+			if n.NodeType == pbplan.Node_AGG && len(n.GroupBy) == 2 {
+				group = n
+			}
+		}
+		require.NotNil(t, group)
+		require.Equal(t, c.want, group.GroupByHashKey)
+	}
 }

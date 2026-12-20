@@ -15,7 +15,11 @@
 package compile
 
 import (
+	"slices"
+
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/external"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 )
 
@@ -38,7 +42,7 @@ func (c *Compile) validateDeepRuntimeFilterTopology(tags []int32, logicalSafe bo
 		return
 	}
 	topology := collectRuntimeFilterTopology(roots, tags)
-	safe := logicalSafe && !c.IsTpQuery() && len(c.dependentSourceScopes) == 0 && c.proc != nil && c.proc.GetMessageBoard() != nil
+	safe := logicalSafe && len(c.dependentSourceScopes) == 0 && c.proc != nil && c.proc.GetMessageBoard() != nil
 	visited := make(map[*Scope]bool)
 	var walk func(*Scope)
 	walk = func(scope *Scope) {
@@ -63,6 +67,12 @@ func (c *Compile) validateDeepRuntimeFilterTopology(tags []int32, logicalSafe bo
 			walk(root)
 		}
 	}
+	var serialOrder map[*Scope]int
+	if c.IsTpQuery() && len(roots) == 1 {
+		serialOrder = serialRunOrder(roots)
+	} else if c.IsTpQuery() {
+		safe = false // the steps of a TP query may start in any order
+	}
 	for _, tag := range tags {
 		admitted := safe && len(topology.producers[tag]) == 1 && len(topology.consumers[tag]) > 0
 		if admitted {
@@ -77,12 +87,105 @@ func (c *Compile) validateDeepRuntimeFilterTopology(tags []int32, logicalSafe bo
 					return nil
 				})
 			}
-			admitted = complete
+			admitted = complete && (serialOrder == nil || !slices.ContainsFunc(topology.consumers[tag], func(consumer *Scope) bool {
+				return serialOrder[consumer] <= serialOrder[producer]
+			}))
 		}
 		if !admitted {
 			// This removes the publisher and installs private source-node views,
 			// so initialization/remote representation cannot restore a scan wait.
 			disableOptionalRuntimeFilter(tag, topology)
+		}
+	}
+}
+
+// serialRunOrder numbers the scopes in the order in which a TP query may run
+// them, see Scope.MergeRun: the pre-scopes of a scope from last to first, then
+// the scope itself, all on one goroutine. A scan that waits for a scope with a
+// later number would never return.
+func serialRunOrder(roots []*Scope) map[*Scope]int {
+	order := make(map[*Scope]int)
+	var walk func(*Scope)
+	walk = func(scope *Scope) {
+		if scope == nil {
+			return
+		}
+		if _, seen := order[scope]; seen {
+			return
+		}
+		for _, pre := range slices.Backward(scope.PreScopes) {
+			walk(pre)
+		}
+		order[scope] = len(order)
+	}
+	for _, root := range roots {
+		walk(root)
+	}
+	return order
+}
+
+// A runtime-filter message can only reach readers on its own CN. Remote
+// workers receive the ordinary scan and continue independently.
+func (c *Compile) enableLocalHiveRuntimeFilters(tags []int32, roots []*Scope) {
+	if len(tags) == 0 {
+		return
+	}
+	topology := collectRuntimeFilterTopology(roots, tags)
+	readers := make(map[int32][]*external.External)
+	seen := make(map[*Scope]bool)
+	var walk func(*Scope)
+	walk = func(s *Scope) {
+		if s == nil || seen[s] || s.IsRemote || s.LazyPreScopes ||
+			(s.NodeInfo.Addr != "" && s.NodeInfo.Addr != c.addr) || s.Proc == nil || s.Proc.GetMessageBoard() != c.proc.GetMessageBoard() {
+			return
+		}
+		seen[s] = true
+		_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
+			if e, ok := op.(*external.External); ok && e.HiveRuntimeProbe != nil {
+				readers[e.HiveRuntimeProbe.Tag] = append(readers[e.HiveRuntimeProbe.Tag], e)
+			}
+			return nil
+		})
+		for _, pre := range s.PreScopes {
+			walk(pre)
+		}
+	}
+	if c.proc != nil && c.proc.GetMessageBoard() != nil && len(c.dependentSourceScopes) == 0 {
+		for _, root := range roots {
+			walk(root)
+		}
+	}
+	for _, tag := range tags {
+		var soleLocal *Scope
+		for _, s := range topology.producers[tag] {
+			if s.NodeInfo.Addr != "" && s.NodeInfo.Addr != c.addr {
+				continue
+			}
+			if soleLocal != nil || !seen[s] || s.NodeInfo.Mcpu != 1 {
+				soleLocal = nil
+				break
+			}
+			soleLocal = s
+		}
+		for _, s := range topology.producers[tag] {
+			_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
+				b, ok := op.(*hashbuild.HashBuild)
+				if !ok || b.RuntimeFilterSpec == nil || b.RuntimeFilterSpec.Tag != tag ||
+					b.RuntimeFilterSpec.MustApply || b.RuntimeFilterSpec.UseMembershipFilter || b.RuntimeFilterSpec.ScalarPredicate {
+					return nil
+				}
+				if s != soleLocal || len(readers[tag]) == 0 || b.IsShuffle || !c.completeDeepRuntimeFilterBuilds[op] {
+					// This optional Hive message has no reader on its board.
+					// Suppress key materialization before remote serialization.
+					b.RuntimeFilterSpec = nil
+					return nil
+				}
+				b.OptionalRuntimeFilterMaxKeyBytes = runtimefilter.HiveMaxKeyBytes
+				for _, reader := range readers[tag] {
+					reader.HiveRuntimeEnabled = true
+				}
+				return nil
+			})
 		}
 	}
 }

@@ -116,14 +116,19 @@ const (
 	// PreInsertAutoIDCache is a wire-only marker for the opt-in table policy.
 	// Old decoders reject it rather than silently discarding AutoIdCache.
 	PreInsertAutoIDCache
-	// AdaptiveTop 只在协调节点执行，不允许作为远端指令编码。
-	AdaptiveTop
+	_ // reserved: was AdaptiveTop (coordinator-local); keeps the values after it
 	// MinusAll is appended to preserve all existing remote operator wire values.
 	MinusAll
 	// VectorQuery and its materialized source are coordinator-local only.
 	VectorQuery
 	// Dependent owns coordinator-local parameter programs and continuations.
 	Dependent
+	// MembershipCollect collects the membership keys of one build pipeline for its local
+	// hash build; it is never encoded for a remote CN.
+	MembershipCollect
+	// LookupJoin joins the rounds of a recursive CTE with a table by key; it runs on the
+	// coordinator and is never encoded for a remote CN.
+	LookupJoin
 	// OpTypeEnd is the exclusive upper bound for executable operator types.
 	// New operator types must be added before it.
 	OpTypeEnd
@@ -200,9 +205,10 @@ func init() {
 		MongoScan:               "MongoScan",
 		ShuffleStable:           "ShuffleStable",
 		PreInsertAutoIDCache:    "PreInsertAutoIDCache",
-		AdaptiveTop:             "AdaptiveTop",
 		VectorQuery:             "VectorQuery",
 		Dependent:               "Dependent",
+		MembershipCollect:       "MembershipCollect",
+		LookupJoin:              "LookupJoin",
 		MinusAll:                "MinusAll",
 	}
 

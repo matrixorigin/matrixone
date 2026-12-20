@@ -511,7 +511,6 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 		syntaxHasColumnNames = true
 	}
 
-	var astSlt *tree.Select
 	switch slt := stmt.Rows.Select.(type) {
 	// rewrite 'insert into tbl values (1,1)' to 'insert into tbl select * from (values row(1,1))'
 	case *tree.ValuesClause:
@@ -547,27 +546,17 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 		}
 		insertColumns = valueScanColumns
 
-	case *tree.SelectClause, *tree.UnionClause:
-		astSlt = stmt.Rows
-
+	case *tree.SelectClause, *tree.UnionClause, *tree.ParenSelect:
 		subCtx := NewBindContext(builder, bindCtx)
 		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
-		info.rootId, err = builder.bindSelect(astSlt, subCtx, false)
+		info.rootId, err = builder.bindSelect(stmt.Rows, subCtx, false)
 		if err != nil {
 			return false, nil, nil, err
 		}
-		ifInsertFromUniqueColMap = make(map[string]bool)
-
-	case *tree.ParenSelect:
-		astSlt = slt.Select
-
-		subCtx := NewBindContext(builder, bindCtx)
-		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
-		info.rootId, err = builder.bindSelect(astSlt, subCtx, false)
-		if err != nil {
-			return false, nil, nil, err
+		// The legacy uniqueness shortcut only applies to unparenthesized sources.
+		if _, parenthesized := slt.(*tree.ParenSelect); !parenthesized {
+			ifInsertFromUniqueColMap = make(map[string]bool)
 		}
-		// ifInsertFromUniqueColMap = make(map[string]bool)
 
 	default:
 		return false, nil, nil, moerr.NewInvalidInput(builder.GetContext(), "insert has unknown select statement")
@@ -1369,11 +1358,12 @@ func rePoliceUnsignedDecimalAssignmentBoundary(
 }
 
 // needsSameTypeAssignmentCast 判断相同规划器类型是否仍需要赋值检查。
-// DECIMAL、BLOB/TEXT 和扩展 TIME 可能携带超出目标列范围的值。
+// BIT、DECIMAL、BLOB/TEXT 和扩展 TIME 可能携带超出目标列范围的值。
 // 固定维度向量的实际载荷长度也可能不符合其声明宽度。
 // 这些类型都不能仅根据元数据相等省略赋值检查。
 func needsSameTypeAssignmentCast(targetType Type) bool {
 	return isMediumIntPlanType(targetType) ||
+		targetType.Id == int32(types.T_bit) ||
 		types.T(targetType.Id).IsDecimal() ||
 		targetType.Id == int32(types.T_binary) ||
 		targetType.Id == int32(types.T_varbinary) ||

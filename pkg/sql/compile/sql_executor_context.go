@@ -239,6 +239,22 @@ func (c *compilerContext) ResolveUdf(name string, args []*plan.Expr) (*function.
 
 func (c *compilerContext) IndexMaintenanceRestricted() bool { return c.indexRelationPolicy != nil }
 
+// IsUda and ResolveUda forward the aggregates of a view's delegate. The
+// internal executor resolves no other routine by name.
+func (c *compilerContext) IsUda(name, database string) (bool, error) {
+	if r, ok := c.viewDelegate.(plan.UdaResolver); ok {
+		return r.IsUda(name, database)
+	}
+	return false, nil
+}
+
+func (c *compilerContext) ResolveUda(name string, args []*plan.Expr, database string) (*function.Udf, error) {
+	if r, ok := c.viewDelegate.(plan.UdaResolver); ok {
+		return r.ResolveUda(name, args, database)
+	}
+	return nil, moerr.NewNotSupportedf(c.GetContext(), "function or operator '%s'", name)
+}
+
 func (c *compilerContext) ResolveViewUdf(name string, args []*plan.Expr, database string) (*function.Udf, error) {
 	if c.viewDelegate != nil {
 		if resolver, ok := c.viewDelegate.(plan.ViewUdfResolver); ok {
@@ -258,7 +274,7 @@ func (c *compilerContext) ResolveViewUdf(name string, args []*plan.Expr, databas
 	if sub := c.GetQueryingSubscription(); sub != nil {
 		sp.WithExecutionIdentity(uint32(sub.AccountId), catalog.MO_CATALOG)
 	}
-	query := fmt.Sprintf("select args, body, language, rettype, db, cast(modified_time as varchar(64)), sql_mode "+
+	query := fmt.Sprintf("select args, body, language, rettype, db, cast(modified_time as varchar(64)), sql_mode, function_id "+
 		"from mo_catalog.mo_user_defined_function where name = %s and db = %s",
 		sqlquote.String(name), sqlquote.String(database))
 	result, err := sqlexec.RunSql(sp, query)
@@ -271,6 +287,7 @@ func (c *compilerContext) ResolveViewUdf(name string, args []*plan.Expr, databas
 		from[i] = types.Type{Oid: types.T(arg.Typ.Id), Width: arg.Typ.Width, Scale: arg.Typ.Scale}
 	}
 	var best *function.Udf
+	var bestID int64
 	bestCost := int(^uint(0) >> 1)
 	matches := 0
 	var decodeErr error
@@ -281,7 +298,9 @@ func (c *compilerContext) ResolveViewUdf(name string, args []*plan.Expr, databas
 				RetType:  cols[3].GetStringAt(i), Db: cols[4].GetStringAt(i),
 				ModifiedTime: strings.NewReplacer(" ", "_", ":", "-").Replace(cols[5].GetStringAt(i)),
 			}
-			udf.Body, udf.LegacyPower, udf.RadixMagnitude = function.DecodeUdfCatalogBodyWithRadix(udf.Language, cols[1].GetStringAt(i))
+			if decodeErr = udf.SetCatalogBody(cols[1].GetStringAt(i)); decodeErr != nil {
+				return false
+			}
 			mode := cols[6].GetStringAt(i)
 			udf.SQLMode = &mode
 			if decodeErr = json.Unmarshal([]byte(types.DecodeJson(cols[0].GetBytesAt(i)).String()), &udf.Args); decodeErr != nil {
@@ -295,12 +314,13 @@ func (c *compilerContext) ResolveViewUdf(name string, args []*plan.Expr, databas
 				if from[j].IsDecimal() && arg.Type == "decimal" {
 					to[j] = from[j].Oid
 				} else {
-					to[j] = types.Types[arg.Type]
+					to[j] = function.UdfTypeID(arg.Type)
 				}
 			}
 			if ok, cost := function.UdfArgTypeMatch(from, to); ok {
 				if cost < bestCost {
 					best, bestCost, matches = udf, cost, 1
+					bestID = int64(vector.GetFixedAtNoTypeCheck[int32](cols[7], i))
 					best.ArgsType = function.UdfArgTypeCast(from, to)
 				} else if cost == bestCost {
 					matches++
@@ -317,6 +337,22 @@ func (c *compilerContext) ResolveViewUdf(name string, args []*plan.Expr, databas
 	}
 	if best == nil {
 		return nil, moerr.NewNotSupportedf(c.GetContext(), "function or operator '%s'", name)
+	}
+	if plan.IsTableUdfRetType(best.RetType) {
+		// Only table functions read return_descriptor, which tenants that
+		// predate the revision catalog lack.
+		descriptor, err := sqlexec.RunSql(sp, fmt.Sprintf(
+			"select return_descriptor from mo_catalog.mo_user_defined_function where function_id = %d", bestID))
+		if err != nil {
+			return nil, err
+		}
+		defer descriptor.Close()
+		descriptor.ReadRows(func(n int, cols []*vector.Vector) bool {
+			if n > 0 {
+				best.ReturnDescriptor = cols[0].GetStringAt(0)
+			}
+			return false
+		})
 	}
 	return best, nil
 }
@@ -446,6 +482,20 @@ func (c *compilerContext) GetSubscriptionMeta(dbName string, snapshot *plan.Snap
 		return nil, nil
 	}
 	return delegate.GetSubscriptionMeta(dbName, snapshot)
+}
+
+// Internal CTAS population has the original statement's compiler delegate and
+// rebinds the source in that same data transaction and authorization epoch.
+func (c *compilerContext) ResolveQueryPublicationSource(
+	meta *plan.SubscriptionMeta, name string, snapshot *plan.Snapshot,
+) (*plan.ObjectRef, *plan.TableDef, error) {
+	resolver, ok := c.sessionCompilerContextValue().(interface {
+		ResolveQueryPublicationSource(*plan.SubscriptionMeta, string, *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error)
+	})
+	if !ok {
+		return nil, nil, moerr.NewNotSupported(c.GetContext(), "query publication source resolution without a frontend statement")
+	}
+	return resolver.ResolveQueryPublicationSource(meta, name, snapshot)
 }
 
 func (c *compilerContext) sessionCompilerContext() (plan.CompilerContext, error) {

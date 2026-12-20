@@ -49,6 +49,12 @@ func (b *graphPlanBudget) charge(ctx context.Context, remaining *int, cost int, 
 	return nil
 }
 
+// graphPathAssignment gives every element of one path pattern its table.
+type graphPathAssignment struct {
+	start *GraphElementTable
+	hops  []graphPathHop
+}
+
 // graphPathHop is one hop of a complete assignment. reverse means the edge is
 // traversed from its declared destination to its declared source.
 type graphPathHop struct {
@@ -71,7 +77,8 @@ type graphPatternPlanner struct {
 	graph     *PropertyGraph
 	pattern   *tree.GraphTable
 	query     tree.SelectStatement
-	positions []graphPosition // source, then edge and destination of each hop
+	positions []graphPosition // of each path: source, then edge and destination of each hop
+	offsets   []int           // first position of each path
 	domains   map[string]*graphVariableDomain
 	exprs     *graphExprPlan
 }
@@ -94,7 +101,6 @@ func (a graphAssignments) enter(el tree.GraphElement, table *GraphElementTable) 
 
 func (p *graphPatternPlanner) build() (int32, error) {
 	ctx := p.builder.GetContext()
-	path := &p.pattern.Paths[0]
 	if err := p.reserveBranchNodes(ctx); err != nil {
 		return 0, err
 	}
@@ -110,36 +116,38 @@ func (p *graphPatternPlanner) build() (int32, error) {
 		// aggregation or window, and the final projection. Numbering matches
 		// adds a window and a projection.
 		cost := 4
-		if p.exprs.matchNumber {
+		if p.exprs.matchNumber != "" {
 			cost += 2
 		}
 		if err := budget.charge(ctx, &budget.nodes, cost, "plan node"); err != nil {
 			return 0, err
 		}
 	}
-	starts := p.positions[0].vertices
-	for _, start := range starts {
-		if err := budget.charge(ctx, &budget.extensions, 1, "candidate inspection"); err != nil {
-			return 0, err
-		}
-		assignments := make(graphAssignments)
-		assignments.enter(path.Source, start)
-		if err := p.walk(ctx, start, start, nil, assignments); err != nil {
-			return 0, err
-		}
+	if err := p.walkPaths(ctx, nil, make(graphAssignments)); err != nil {
+		return 0, err
 	}
 	if p.query == nil {
 		// No assignment connects the endpoints. Still bind every predicate and
 		// projection, and return zero rows of the declared output schema.
-		empty := make([]graphPathHop, 0, len(path.Hops))
-		for i, hop := range path.Hops {
-			empty = append(empty, graphPathHop{
-				edge:        p.positions[2*i+1].edges[0],
-				destination: p.positions[2*i+2].vertices[0],
-				reverse:     hop.Direction == tree.GraphIncoming,
-			})
+		empty := make([]graphPathAssignment, len(p.pattern.Paths))
+		for i, path := range p.pattern.Paths {
+			at := p.positions[p.offsets[i]:]
+			empty[i].start = at[0].vertices[0]
+			for j, hop := range path.Hops {
+				// An unlabeled edge of a graph without edge tables has no candidate.
+				// An edge of no table, distinct at every hop, stands in for it.
+				edge := &GraphEdgeTable{}
+				if edges := at[2*j+1].edges; len(edges) > 0 {
+					edge = edges[0]
+				}
+				empty[i].hops = append(empty[i].hops, graphPathHop{
+					edge:        edge,
+					destination: at[2*j+2].vertices[0],
+					reverse:     hop.Direction == tree.GraphIncoming,
+				})
+			}
 		}
-		clause, err := p.lower(ctx, starts[0], empty, true)
+		clause, err := p.lower(ctx, empty, true)
 		if err != nil {
 			return 0, err
 		}
@@ -153,10 +161,14 @@ func (p *graphPatternPlanner) build() (int32, error) {
 }
 
 // reserveBranchNodes reserves the general shape of one branch before building
-// it: a scan, filter and projection, two scans and two joins per hop, and a
-// UNION ALL node for every branch after the first.
+// it: a filter and projection, a scan per path and a join between paths, two
+// scans and two joins per hop, and a UNION ALL node for every branch after the
+// first.
 func (p *graphPatternPlanner) reserveBranchNodes(ctx context.Context) error {
-	cost := 3 + 4*len(p.pattern.Paths[0].Hops)
+	cost := 1 + 2*len(p.pattern.Paths)
+	for _, path := range p.pattern.Paths {
+		cost += 4 * len(path.Hops)
+	}
 	if p.query != nil {
 		cost++
 	}
@@ -164,35 +176,73 @@ func (p *graphPatternPlanner) reserveBranchNodes(ctx context.Context) error {
 	return budget.charge(ctx, &budget.nodes, cost, "plan node")
 }
 
-// walk extends a partial assignment by one hop at a time. Every complete
-// assignment becomes one UNION ALL branch.
-func (p *graphPatternPlanner) walk(ctx context.Context, start, current *GraphElementTable, path []graphPathHop, assigned graphAssignments) error {
-	hops := p.pattern.Paths[0].Hops
+// walkPaths assigns the path patterns one after another. They share their
+// variables, so a later path extends the assignment of the earlier ones. Every
+// complete assignment becomes one UNION ALL branch.
+func (p *graphPatternPlanner) walkPaths(ctx context.Context, done []graphPathAssignment, assigned graphAssignments) error {
 	budget := p.builder.graphBudget
-	if len(path) == len(hops) {
-		if err := budget.charge(ctx, &budget.branches, 1, "completed assignment"); err != nil {
-			return err
-		}
-		if p.query != nil {
-			if err := p.reserveBranchNodes(ctx); err != nil {
+	if len(done) < len(p.pattern.Paths) {
+		source := p.pattern.Paths[len(done)].Source
+		for _, start := range p.positions[p.offsets[len(done)]].vertices {
+			if err := budget.charge(ctx, &budget.extensions, 1, "candidate inspection"); err != nil {
 				return err
 			}
-		}
-		clause, err := p.lower(ctx, start, path, false)
-		if err != nil {
-			return err
-		}
-		if p.query == nil {
-			p.query = clause
-		} else {
-			p.query = tree.NewUnionClause(tree.UNION, p.query, clause, true)
+			ok, added := assigned.enter(source, start)
+			if !ok {
+				continue
+			}
+			if err := p.walk(ctx, done, start, start, nil, assigned); err != nil {
+				return err
+			}
+			if added {
+				delete(assigned, source.Variable.Compare())
+			}
 		}
 		return nil
 	}
+	if err := budget.charge(ctx, &budget.branches, 1, "completed assignment"); err != nil {
+		return err
+	}
+	if p.query != nil {
+		if err := p.reserveBranchNodes(ctx); err != nil {
+			return err
+		}
+	}
+	clause, err := p.lower(ctx, done, false)
+	if err != nil {
+		return err
+	}
+	if p.query == nil {
+		p.query = clause
+	} else {
+		p.query = tree.NewUnionClause(tree.UNION, p.query, clause, true)
+	}
+	return nil
+}
+
+// walk extends the assignment of the path after done by one hop at a time.
+func (p *graphPatternPlanner) walk(ctx context.Context, done []graphPathAssignment, start, current *GraphElementTable, path []graphPathHop, assigned graphAssignments) error {
+	pattern := &p.pattern.Paths[len(done)]
+	hops := pattern.Hops
+	budget := p.builder.graphBudget
+	if len(path) == len(hops) {
+		return p.walkPaths(ctx, append(done, graphPathAssignment{start: start, hops: path}), assigned)
+	}
 	hop := hops[len(path)]
-	for _, edge := range p.positions[2*len(path)+1].edges {
+	source := pattern.Source.Variable
+	if len(path) > 0 {
+		source = hops[len(path)-1].Destination.Variable
+	}
+	dest := hop.Destination.Variable
+	selfLoop := source != nil && dest != nil && source.Compare() == dest.Compare()
+	for _, edge := range p.positions[p.offsets[len(done)]+2*len(path)+1].edges {
 		for _, reverse := range [...]bool{false, true} {
 			if (reverse && hop.Direction == tree.GraphOutgoing) || (!reverse && hop.Direction == tree.GraphIncoming) {
+				continue
+			}
+			// A repeated endpoint requires identity, which the reverse branch
+			// of an either-direction hop excludes. Prune it before recursion.
+			if reverse && hop.Direction == tree.GraphEither && selfLoop {
 				continue
 			}
 			if err := budget.charge(ctx, &budget.extensions, 1, "candidate inspection"); err != nil {
@@ -210,7 +260,7 @@ func (p *graphPatternPlanner) walk(ctx context.Context, start, current *GraphEle
 			}
 			ok, vertexAdded := assigned.enter(hop.Destination, next.destination)
 			if ok {
-				if err := p.walk(ctx, start, next.destination, append(path, next), assigned); err != nil {
+				if err := p.walk(ctx, done, start, next.destination, append(path, next), assigned); err != nil {
 					return err
 				}
 			}
@@ -260,13 +310,13 @@ func graphIdentity(left, right graphVariable) tree.Expr {
 
 // graphEndpointCondition joins an edge occurrence to a vertex occurrence on
 // every endpoint key pair. An endpoint of another element table cannot match.
-func graphEndpointCondition(endpoint graphEndpoint, vertex *GraphElementTable, edgeAlias, vertexAlias string) tree.Expr {
-	if endpoint.vertex != vertex {
+func graphEndpointCondition(endpoint graphEndpoint, vertex, edge graphVariable) tree.Expr {
+	if endpoint.vertex != vertex.table {
 		return graphFalse()
 	}
 	var cond tree.Expr
 	for i, column := range endpoint.columns {
-		cond = graphAnd(cond, tree.NewComparisonExpr(tree.EQUAL, graphColumn(vertexAlias, vertex.key[i]), graphColumn(edgeAlias, column)))
+		cond = graphAnd(cond, tree.NewComparisonExpr(tree.EQUAL, graphColumn(vertex.alias, vertex.table.key[i]), graphColumn(edge.alias, column)))
 	}
 	return cond
 }
@@ -284,9 +334,8 @@ func graphScanAlias(el tree.GraphElement, table *GraphElementTable, position int
 
 // lower builds one relational branch for a complete assignment. When empty is
 // set, the branch only types the output and returns no rows.
-func (p *graphPatternPlanner) lower(ctx context.Context, start *GraphElementTable, path []graphPathHop, empty bool) (*tree.SelectClause, error) {
+func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssignment, empty bool) (*tree.SelectClause, error) {
 	g := p.pattern
-	pattern := &g.Paths[0]
 	scan := func(table *GraphElementTable, alias string) tree.TableExpr {
 		p.builder.recordGraphAccess(p.ctx, p.database, table.table)
 		name := tree.NewTableName(tree.Identifier(table.table),
@@ -310,10 +359,10 @@ func (p *graphPatternPlanner) lower(ctx context.Context, start *GraphElementTabl
 		if el.Variable != nil {
 			name := el.Variable.Compare()
 			v.domain = p.domains[name]
-			if first, seen := scope.vars[name]; seen {
-				filter = graphAnd(filter, graphIdentity(first, v))
-			} else {
+			if first, seen := scope.vars[name]; !seen {
 				scope.vars[name] = v
+			} else if first.alias != v.alias {
+				filter = graphAnd(filter, graphIdentity(first, v))
 			}
 			local.vars[name] = v
 		}
@@ -327,55 +376,95 @@ func (p *graphPatternPlanner) lower(ctx context.Context, start *GraphElementTabl
 		return nil
 	}
 
-	current := graphVariable{alias: graphScanAlias(pattern.Source, start, 0), table: start}
-	from := scan(start, current.alias)
-	if err := bind(pattern.Source, current, 0); err != nil {
-		return nil, err
-	}
-	for i, step := range path {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		hop := pattern.Hops[i]
-		next := graphVariable{alias: graphScanAlias(hop.Destination, step.destination, 2*i+2), table: step.destination}
-		edge := graphVariable{alias: graphScanAlias(hop.Edge, &step.edge.GraphElementTable, 2*i+1), table: &step.edge.GraphElementTable}
-		left, right := step.endpoints()
-		shareLeft, err := p.builder.graphEdgeUsesVertexRow(p.ctx, p.database, current.table, step.edge, left)
-		if err != nil {
-			return nil, err
-		}
-		shareRight := false
-		if !shareLeft {
-			if shareRight, err = p.builder.graphEdgeUsesVertexRow(p.ctx, p.database, next.table, step.edge, right); err != nil {
-				return nil, err
+	// Enumeration has matched every occurrence of a vertex variable to one
+	// element table, whose complete primary key identifies a single row. A
+	// later occurrence therefore reads the scan of the first one.
+	share := p.builder.canShareGraphScan(p.ctx)
+	vertex := func(el tree.GraphElement, table *GraphElementTable, position int) (v graphVariable, reuse bool) {
+		if share && el.Variable != nil {
+			if first, seen := scope.vars[el.Variable.Compare()]; seen && first.table == table {
+				return first, true
 			}
 		}
-		// A proven key-to-itself endpoint makes the edge and that vertex the
-		// same stored row. Their graph roles keep separate label and property maps.
+		return graphVariable{alias: graphScanAlias(el, table, position), table: table}, false
+	}
+
+	var from tree.TableExpr
+	for k, assigned := range paths {
+		pattern, offset := &g.Paths[k], p.offsets[k]
+		current, reuse := vertex(pattern.Source, assigned.start, offset)
 		switch {
-		case shareLeft:
-			edge.alias = current.alias
-		case shareRight:
-			edge.alias = next.alias
+		case from == nil:
+			from = scan(current.table, current.alias)
+		case !reuse:
+			// The filter of a variable shared with an earlier path connects them.
+			from = &tree.JoinTableExpr{JoinType: tree.JOIN_TYPE_CROSS, Left: from, Right: scan(current.table, current.alias)}
 		}
-		if !shareLeft {
-			from = join(from, scan(edge.table, edge.alias), graphEndpointCondition(left, current.table, edge.alias, current.alias))
-		}
-		if !shareRight {
-			from = join(from, scan(next.table, next.alias), graphEndpointCondition(right, next.table, edge.alias, next.alias))
-		}
-		if hop.Direction == tree.GraphEither && step.reverse && current.table == next.table {
-			// The forward orientation already matched this edge when it is a
-			// self-loop; count it once per edge key.
-			filter = graphAnd(filter, tree.NewNotExpr(graphIdentity(current, next)))
-		}
-		if err := bind(hop.Edge, edge, 2*i+1); err != nil {
+		if err := bind(pattern.Source, current, offset); err != nil {
 			return nil, err
 		}
-		if err := bind(hop.Destination, next, 2*i+2); err != nil {
-			return nil, err
+		for i, step := range assigned.hops {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			hop := pattern.Hops[i]
+			at := offset + 2*i + 1
+			next, reuse := vertex(hop.Destination, step.destination, at+1)
+			edge := graphVariable{alias: graphScanAlias(hop.Edge, &step.edge.GraphElementTable, at), table: &step.edge.GraphElementTable}
+			left, right := step.endpoints()
+			shareLeft, err := p.builder.graphEdgeUsesVertexRow(p.ctx, p.database, current.table, step.edge, left)
+			if err != nil {
+				return nil, err
+			}
+			shareRight := false
+			if !shareLeft {
+				if shareRight, err = p.builder.graphEdgeUsesVertexRow(p.ctx, p.database, next.table, step.edge, right); err != nil {
+					return nil, err
+				}
+			}
+			// A proven key-to-itself endpoint makes the edge and that vertex the
+			// same stored row. Their graph roles keep separate label and property maps.
+			switch {
+			case shareLeft:
+				edge.alias = current.alias
+			case shareRight:
+				edge.alias = next.alias
+			}
+			switch {
+			case reuse && shareLeft:
+				filter = graphAnd(filter, graphEndpointCondition(right, next, edge))
+			case reuse && shareRight:
+				filter = graphAnd(filter, graphEndpointCondition(left, current, edge))
+			case edge.table.table == "":
+				if !reuse {
+					from = join(from, scan(next.table, next.alias), graphFalse())
+				}
+			case reuse:
+				// Both ends are scanned already. Keeping both equalities together
+				// lets the optimizer filter the edge scan.
+				on := graphAnd(graphEndpointCondition(left, current, edge), graphEndpointCondition(right, next, edge))
+				from = join(from, scan(edge.table, edge.alias), on)
+			default:
+				if !shareLeft {
+					from = join(from, scan(edge.table, edge.alias), graphEndpointCondition(left, current, edge))
+				}
+				if !shareRight {
+					from = join(from, scan(next.table, next.alias), graphEndpointCondition(right, next, edge))
+				}
+			}
+			if hop.Direction == tree.GraphEither && step.reverse && current.table == next.table {
+				// The forward orientation already matched this edge when it is a
+				// self-loop; count it once per edge key.
+				filter = graphAnd(filter, tree.NewNotExpr(graphIdentity(current, next)))
+			}
+			if err := bind(hop.Edge, edge, at); err != nil {
+				return nil, err
+			}
+			if err := bind(hop.Destination, next, at+1); err != nil {
+				return nil, err
+			}
+			current = next
 		}
-		current = next
 	}
 	if g.Where != nil && !p.exprs.deferPredicate[len(p.exprs.deferPredicate)-1] {
 		expr, err := scope.rewrite(ctx, g.Where.Expr)

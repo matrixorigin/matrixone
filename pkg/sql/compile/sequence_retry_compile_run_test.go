@@ -397,6 +397,7 @@ type crSink struct {
 	// retained-output discard test (N1) models the frontend cursor's
 	// retained row set with it.
 	writeHook func()
+	writeErr  error
 	begins    int
 	writes    int
 	deadlines []time.Time
@@ -431,7 +432,7 @@ func (s *crSink) Write(_ uint64, bat *batch.Batch, _ *perfcounter.CounterSet) er
 	if hook != nil {
 		hook()
 	}
-	return nil
+	return s.writeErr
 }
 
 func (s *crSink) SealAttempt(uint64) error { return nil }
@@ -670,24 +671,33 @@ func TestCompileRunSequenceRetryDerivedBudgetRenewalSucceeds(t *testing.T) {
 	}
 }
 
+// BeginAttempt runs after the admission sample has been recorded.
+// Give the decision clock a lower bound one interval past admission.
+// Later windows must still be able to expire on the real clock.
+func (f *crFixture) ageAdmissionBaseline() {
+	eligible := time.Now().Add(crWindow)
+	f.state.SetClockForTesting(func() time.Time {
+		if now := time.Now(); now.After(eligible) {
+			return now
+		}
+		return eligible
+	})
+}
+
 // T3 — static-and-held no-progress terminal: the committed tuple never
 // changes and the availability check keeps failing safe to held, so the
 // first eligible expiry decision surfaces the named terminal exactly once.
 func TestCompileRunSequenceRetryStaticHeldTerminal(t *testing.T) {
 	f := newCrFixture(t, "select nextval('seqa')")
-	f.exec.failAlloc(crSeqA)
+	// Gen 1 must terminate before allocating. If the probe incorrectly
+	// reports success, let the allocation drain so the assertion fails
+	// instead of scripting an endless series of new conflicts.
+	f.exec.failAlloc(crSeqA, 0)
 	f.exec.probeHeld[crSeqA] = true
 	f.sink.beforeGen[1] = func() {
-		// Park the first retry generation past the window plus a fixed
-		// margin. The compressed schedule sets the renewal interval equal
-		// to the window, so a natural first arrival overshoots the
-		// deadline by about one generation cycle — the same order as the
-		// admission sample's stamping delay, which is a coin flip against
-		// the Z2 young-baseline ride (terminal eligibility needs a
-		// baseline one full interval old). Parking past the margin makes
-		// the first decision's baseline age deterministically exceed the
-		// interval, keeping the exact probe counts below.
-		sleepUntilDeadlineDelta(f.state, 100*time.Millisecond)
+		f.ageAdmissionBaseline()
+		deadline, _ := f.state.RetryDeadline()
+		time.Sleep(time.Until(deadline))
 	}
 
 	runErr := f.run()
@@ -764,28 +774,79 @@ func TestCompileRunSequenceRetryCallerCancelMidConversionDecision(t *testing.T) 
 // T6 + T8 — unchanged-but-acquirable resolution closes the episode (Z1)
 // and the conversion-facing seam re-admits it FRESH: the new window is
 // distinct from the retired one, the new watch entry carries a new
-// baseline sample, and the drained generation then succeeds. Choreography:
-// gen 0 fails and admits the episode; gen 1 (the first retry) spans the
-// window (50 ms per attempt), so its in-flight decision finds the row
-// unchanged but acquirable — resolution closes the episode; the retry's
-// scripted failures re-conflict after closure, so the conversion-facing
-// seam admits a FRESH episode with a new baseline sample and a new
-// window; gen 2 is unscripted and drains from the recorded state.
+// baseline sample, and the drained generation then succeeds.
+// Gen 0 admits the episode. Gen 1 observes expiry either at entry after
+// slow admission or during allocation. The unchanged but acquirable row
+// closes the episode. Scripted conflicts then force fresh admission,
+// and gen 2 drains from the recorded state.
 func TestCompileRunSequenceRetryResolutionClosesAndReadmits(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		delay time.Duration
+	}{
+		{"immediate", 0},
+		{"before_expiry", crWindow - time.Nanosecond},
+		{"at_expiry", crWindow},
+		{"after_expiry", crWindow + time.Nanosecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkSequenceRetryReadmission(t, tc.delay)
+		})
+	}
+}
+
+func checkSequenceRetryReadmission(t *testing.T, delay time.Duration) {
+	t.Helper()
 	f := newCrFixture(t, "select nextval('seqa')")
 	f.exec.failAlloc(crSeqA, 0, 1)
-	f.exec.sleepGens[1] = 50 * time.Millisecond
+	f.sink.beforeGen[1] = func() {
+		f.ageAdmissionBaseline()
+		// Target only the original window. If a slow admission already
+		// expired it, the entry decision closes it and the new budget
+		// must remain available for the scripted re-conflict.
+		deadline, _ := f.state.RetryDeadline()
+		f.exec.onAllocTry = func(int) { time.Sleep(time.Until(deadline)) }
+	}
 
-	runErr := f.run()
+	// The new window may itself expire before gen 2 allocates. Capture
+	// the first resolution and re-admission before any such extra probes.
+	var plain, locks int
+	var lockResults []bool
+	var readmitted bool
+	var remaining time.Duration
+	f.sink.beforeGen[2] = func() {
+		plain, locks, _, lockResults = f.exec.counts()
+		readmitted = f.state.HasWatch(crWatchA)
+		// No virtual time passes between admission and BeginAttempt.
+		// Measure the budget before advancing to the requested boundary.
+		deadline, _ := f.state.RetryDeadline()
+		remaining = time.Until(deadline)
+		time.Sleep(delay)
+	}
+
+	runErr := f.runInBubble(t)
 
 	require.NoError(t, runErr, "resolved contention closes the episode and the statement drains")
 	require.Equal(t, "2", f.proc.GetSessionInfo().SeqAddValues[crRelA],
 		"the row never advanced: the final allocation continues from the recorded state")
-	plain, locks, _, lockResults := f.exec.counts()
+	require.True(t, readmitted, "gen 2 starts with a fresh watch for seqa")
+	require.Equal(t, crWindow, remaining, "re-admission grants a full retry window")
 	require.Equal(t, 3, plain,
 		"admission sample, decision tuple probe, and the FRESH episode's new baseline sample")
 	require.Equal(t, 1, locks)
 	require.Equal(t, []bool{true}, lockResults, "acquirable: the contention is verifiably resolved")
+	// At expiry the unchanged baseline requires one more tuple and lock
+	// probe. A watch without a saved baseline would skip the lock probe.
+	finalPlain, finalLocks, _, finalResults := f.exec.counts()
+	if delay >= crWindow {
+		require.Equal(t, 4, finalPlain)
+		require.Equal(t, 2, finalLocks)
+		require.Equal(t, []bool{true, true}, finalResults)
+	} else {
+		require.Equal(t, plain, finalPlain)
+		require.Equal(t, locks, finalLocks)
+		require.Equal(t, lockResults, finalResults)
+	}
 	deadlines := f.distinctDeadlines()
 	require.GreaterOrEqual(t, len(deadlines), 2,
 		"closure and fresh re-admission are observable as two distinct windows")
@@ -855,20 +916,6 @@ func TestCompileRunSequenceRetryTerminalNamesRecordedIdentity(t *testing.T) {
 	deadlines := f.distinctDeadlines()
 	require.GreaterOrEqual(t, len(deadlines), 2,
 		"Z1 closure retires seqa's window and seqb's fresh admission opens its own: two distinct deadlines")
-}
-
-// sleepUntilDeadlineDelta parks until the statement's live retry window
-// plus delta (negative for before it). Admission-time jitter otherwise
-// makes fixed wall-clock sleeps land on either side of the compressed
-// 300 ms window unpredictably.
-func sleepUntilDeadlineDelta(st *process.SequenceRetryState, delta time.Duration) {
-	d, ok := st.RetryDeadline()
-	if !ok {
-		return
-	}
-	if s := time.Until(d.Add(delta)); s > 0 {
-		time.Sleep(s)
-	}
 }
 
 // C1 — RETAINED conjunctive contention across a renewal (#30359 review
@@ -1359,4 +1406,102 @@ func TestCompileRunRetryDiscardOutputErrorPreventsReplay(t *testing.T) {
 	require.Equal(t, 1, hookCalls, "the transition invokes the discard exactly once")
 	require.False(t, genRebuilt, "no retried generation is built over surviving retained output")
 	require.Zero(t, writes, "no client output is emitted after the abandoned retry")
+}
+
+func TestCompileRunSequenceRetryVeto(t *testing.T) {
+	f := newCrFixtureWindow(t, "select nextval('seqa')", time.Second)
+	// Model an unselected Python branch: the physical projection only runs
+	// NEXTVAL, but the bound plan forbids replay even if Python never ran.
+	q := f.compile.pn.GetQuery()
+	root := q.Nodes[q.Steps[len(q.Steps)-1]]
+	root.ProjectList = append(root.ProjectList, &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
+		RoutineCall: &plan.RoutineCall{Implementation: &plan.RoutineCall_Python{
+			Python: &plan.PythonRoutineImplementation{},
+		}},
+	}}})
+	require.True(t, planMayReplayPython(f.compile.pn))
+	f.exec.failAlloc(crSeqA, 0)
+	err := f.runInBubble(t)
+	require.ErrorContains(t, err, "sequence testdb.seqa: allocation could not acquire")
+	require.NotContains(t, err.Error(), moerr.MessageOf(moerr.ErrTxnNeedRetry))
+	require.Equal(t, 1, f.sink.begins)
+	require.Equal(t, 1, f.namedTerminalAborts())
+	require.Zero(t, f.sink.writes)
+}
+
+func TestPopulationRetryUsesParentWindow(t *testing.T) {
+	f := newCrFixtureWindow(t, "select nextval('seqa')", time.Second)
+	parent := process.NewSequenceRetryState()
+	f.state.InheritRetryEpisode(parent)
+	f.proc.SetIncrStatementDisabled(true)
+	f.compile.SetResultSink(nil)
+	f.exec.blockArmed = true
+	f.exec.onBlock = func() { f.store.advance(crSeqA, 5) }
+
+	synctest.Test(t, func(t *testing.T) {
+		defer f.proc.ResetQueryContext()
+		f.compile.startAt = time.Now()
+		parent.RecordBaseline(crWatchA, process.SeqTuple{RelID: crRelA, LastSeq: 1, IsCalled: true}, time.Now().Add(-time.Second))
+		deadline := parent.AdmitRetry(time.Now().Add(time.Second / 2))
+		err := f.run()
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), "%v", err)
+		require.Equal(t, deadline, time.Now(), "the child must use only the remaining window")
+		window, live := parent.RetryDeadline()
+		require.True(t, live && window.After(deadline), "peer progress renews the parent window")
+		require.Empty(t, parent.ConsumePendings())
+		state := internalSequenceState{parentRetry: parent}
+		state.finishRetry(f.state, err)
+		items := parent.ConsumePendings()
+		require.Len(t, items, 1)
+		require.Equal(t, crWatchA, items[0].Identity)
+	})
+}
+
+func TestPopulationRetryResolvesPriorWatchOnChildFailure(t *testing.T) {
+	f := newCrFixtureWindow(t, "select nextval('seqa'), nextval('seqb')", time.Second)
+	parent := process.NewSequenceRetryState()
+	parent.EnsureWatching(crWatchA)
+	parent.AdmitRetry(time.Now().Add(-time.Second))
+
+	// The replacement population serves A, then delegates B's conflict to
+	// the outer statement. The failed child cannot publish its session state.
+	f.state.InheritRetryEpisode(parent)
+	f.proc.SetIncrStatementDisabled(true)
+	f.compile.SetResultSink(nil)
+	f.exec.failAlloc(crSeqB, 0)
+	err := f.runInBubble(t)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry), "%v", err)
+	require.Equal(t, int64(2), f.store.last[crSeqA])
+	state := &internalSequenceState{parentRetry: parent}
+	state.finishRetry(f.state, err)
+	items := parent.ConsumePendings()
+	require.Len(t, items, 1)
+	require.Equal(t, crWatchB, items[0].Identity)
+	require.False(t, parent.HasWatch(crWatchA))
+	_, live := parent.RetryDeadline()
+	require.False(t, live, "B must not inherit A's expired retry window")
+}
+
+func TestCompileRunSequenceRetryCommittedSetval(t *testing.T) {
+	t.Run("contended sibling", func(t *testing.T) {
+		f := newCrFixture(t, "select setval('seqa', '60'), nextval('seqb')")
+		f.exec.failAlloc(crSeqB, 0)
+		require.ErrorContains(t, f.run(), "sequence testdb.seqb: allocation could not acquire")
+		require.Equal(t, int64(60), f.store.last[crSeqA])
+		require.Equal(t, 1, f.sink.begins)
+	})
+	t.Run("generic retry after concurrent advance", func(t *testing.T) {
+		f := newCrFixture(t, "select setval('seqa', '60')")
+		f.sink.writeHook = func() { f.store.advance(crSeqA, 61) }
+		f.sink.writeErr = moerr.NewTxnNeedRetryNoCtx()
+		// Inject the advance and retry only once so a replay would expose 60.
+		f.sink.beforeGen[1] = func() {
+			f.sink.writeHook = nil
+			f.sink.writeErr = nil
+		}
+		err := f.run()
+		require.Equal(t, int64(61), f.store.last[crSeqA])
+		require.ErrorContains(t, err, "cannot retry statement after committed SETVAL")
+		require.Equal(t, 1, f.sink.begins)
+	})
 }

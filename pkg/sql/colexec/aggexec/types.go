@@ -39,7 +39,6 @@ type AggFuncExecExpression struct {
 	isDistinct     bool
 	argExpressions []*plan.Expr
 	extraConfig    []byte
-	configType     plan.AggregateConfigType
 }
 
 func MakeAggFunctionExpression(
@@ -47,18 +46,12 @@ func MakeAggFunctionExpression(
 	isDistinct bool,
 	args []*plan.Expr,
 	config []byte,
-	configType ...plan.AggregateConfigType,
 ) AggFuncExecExpression {
-	var typ plan.AggregateConfigType
-	if len(configType) > 0 {
-		typ = configType[0]
-	}
 	return AggFuncExecExpression{
 		aggID:          id,
 		isDistinct:     isDistinct,
 		argExpressions: args,
 		extraConfig:    config,
-		configType:     typ,
 	}
 }
 
@@ -102,23 +95,10 @@ func (ag *AggFuncExecExpression) SetExtraConfig(config []byte) {
 	ag.extraConfig = config
 }
 
-type AggregateConfig struct {
-	Type plan.AggregateConfigType
-	Data []byte
-}
-
-func (ag *AggFuncExecExpression) GetExtraInformation() any {
-	if ag.extraConfig == nil {
-		return nil
-	}
-	if ag.configType == plan.AggregateConfigType_AGG_CONFIG_NONE {
-		return ag.extraConfig
-	}
-	return AggregateConfig{Type: ag.configType, Data: ag.extraConfig}
-}
-
-func (ag *AggFuncExecExpression) GetConfigType() plan.AggregateConfigType {
-	return ag.configType
+// SplitResult is how the caller sizes an executor's result chunks.
+type SplitResult interface {
+	getChunkSize() int
+	modifyChunkSize(int2 int)
 }
 
 // AggFuncExec is an interface to do execution for aggregation.
@@ -152,23 +132,29 @@ type AggFuncExec interface {
 	// the window operator merges a running prefix into its output groups.
 	BatchMerge(next AggFuncExec, offset int, groups []uint64) error
 
-	// SetExtraInformation sets additional information for the aggregation executor,
-	// such as partial results.
-	//
-	// but for the 'group_concat', it was a bad hack to use the method to set the separator.
-	// and for the 'cluster_centers', it was used to set the fields of this agg.
-	// todo: the old implementation is not good, we should use the vector.Vector to replace the any.
-	//  and the hacks should be removed.
-	//  but for first version, I will keep it.
-	SetExtraInformation(partialResult any, groupIndex int) (err error)
+	// Configure takes the aggregate's configuration, which compile evaluated
+	// from the plan's AggregateConfig (a separator, a percentile, options).
+	// An aggregate without configuration rejects one.
+	Configure(config []byte) error
+
+	// SeedStatistics takes a statistics partial result: a MIN, MAX or COUNT
+	// the optimizer read from metadata. The last one given is the one each
+	// Flush applies; an aggregate without a statistics seed ignores it.
+	SeedStatistics(value any) error
 
 	// Flush return the aggregation result.
 	Flush() ([]*vector.Vector, error)
 
-	// Serialize intermediate result to bytes.
+	// Spill: serialize groups to bytes, and read them back.
 	SaveIntermediateResult(cnt int64, flags [][]uint8, writer io.Writer) error
-	SaveIntermediateResultOfChunk(chunk int, writer io.Writer) error
 	UnmarshalFromReader(reader io.Reader, mp *mpool.MPool) error
+
+	// A partial result travels as batch columns, one row per group, after
+	// the group keys. PartialTypes are their types; PartialColumns appends a
+	// chunk's groups to them, and LoadPartial makes such columns the state.
+	PartialTypes() []types.Type
+	PartialColumns(chunk int, vecs []*vector.Vector, mp *mpool.MPool) error
+	LoadPartial(vecs []*vector.Vector, mp *mpool.MPool) error
 
 	// Size reports the bytes the executor's state currently retains.
 	Size() int64
@@ -200,10 +186,11 @@ type sourcePreservingMerger interface {
 }
 
 // MergePreservesSource reports whether repeated merges can safely snapshot
-// exec without consuming or otherwise mutating its source group.
+// exec without consuming or otherwise mutating its source group: an
+// aggregate whose partial states do not merge (MergeError) cannot.
 func MergePreservesSource(exec AggFuncExec) bool {
 	_, ok := exec.(sourcePreservingMerger)
-	return ok
+	return ok && MergeError(exec) == nil
 }
 
 // windowSlidingAggregator is implemented by aggregates that can remove the
@@ -223,6 +210,10 @@ func SupportsWindowSliding(exec AggFuncExec) bool {
 	sliding, ok := exec.(windowSlidingAggregator)
 	return ok && sliding.windowSlidingSupported()
 }
+
+// ErrWindowRecompute is what a SlidingRemove returns when it cannot take
+// the row out of the state: the window recomputes the frame from its rows.
+var ErrWindowRecompute error = moerr.NewInternalErrorNoCtx("window frame needs recomputing")
 
 // AddWindowRow adds one row to a one-group sliding aggregate.
 func AddWindowRow(exec AggFuncExec, row int, vectors []*vector.Vector) error {
@@ -338,11 +329,6 @@ type DistinctArgumentDrain interface {
 	Abort()
 }
 
-// indicate who implements the AggFuncExec interface.
-var (
-	_ AggFuncExec = &groupConcatExec{}
-)
-
 // MakeAgg is the only exporting method to create an aggregation function executor.
 func MakeAgg(
 	mg *mpool.MPool,
@@ -358,11 +344,11 @@ func MakeGroupAgg(
 	mg *mpool.MPool,
 	aggID int64, isDistinct bool,
 	allocation *AllocationAccount,
-	extraInformation any,
+	config []byte,
 	param ...types.Type,
 ) (GroupAggFuncExec, error) {
 	return makeGroupAgg(
-		mg, aggID, isDistinct, false, allocation, extraInformation, param...)
+		mg, nil, aggID, isDistinct, false, allocation, config, param...)
 }
 
 // MakeSingleGroupAgg constructs an aggregate for an execution path whose
@@ -373,11 +359,28 @@ func MakeSingleGroupAgg(
 	mg *mpool.MPool,
 	aggID int64, isDistinct bool,
 	allocation *AllocationAccount,
-	extraInformation any,
+	config []byte,
 	param ...types.Type,
 ) (GroupAggFuncExec, error) {
 	return makeGroupAgg(
-		mg, aggID, isDistinct, true, allocation, extraInformation, param...)
+		mg, nil, aggID, isDistinct, true, allocation, config, param...)
+}
+
+// MakeDefinedGroupAgg is MakeGroupAgg, or MakeSingleGroupAgg when
+// singleGroup, for an aggregate whose definition factory the operator made:
+// a user-defined aggregate's, which evaluates expressions in the operator's
+// process (package udaexec).
+func MakeDefinedGroupAgg(
+	mg *mpool.MPool,
+	factory AggregateFactory,
+	aggID int64, isDistinct bool,
+	singleGroup bool,
+	allocation *AllocationAccount,
+	config []byte,
+	param ...types.Type,
+) (GroupAggFuncExec, error) {
+	return makeGroupAgg(
+		mg, factory, aggID, isDistinct, singleGroup, allocation, config, param...)
 }
 
 type singleGroupAggregate interface {
@@ -386,16 +389,22 @@ type singleGroupAggregate interface {
 
 func makeGroupAgg(
 	mg *mpool.MPool,
+	factory AggregateFactory,
 	aggID int64, isDistinct bool,
 	singleGroup bool,
 	allocation *AllocationAccount,
-	extraInformation any,
+	config []byte,
 	param ...types.Type,
 ) (GroupAggFuncExec, error) {
 	var exec AggFuncExec
 	var err error
 	// A group operator's SUM keeps no count.
 	switch {
+	case factory != nil:
+		var def *AggregateDef
+		if def, err = factory(param); err == nil {
+			exec, err = newGroupAggExec(mg, aggID, def, isDistinct)
+		}
 	case groupSum128(aggID, isDistinct, param):
 		exec, err = newGroupAggExec(mg, aggID, groupSum128Def(param[0]), false)
 	case groupSum64(aggID, isDistinct, param):
@@ -428,8 +437,8 @@ func makeGroupAgg(
 			return nil, err
 		}
 	}
-	if extraInformation != nil {
-		if err := groupExec.SetExtraInformation(extraInformation, 0); err != nil {
+	if config != nil {
+		if err := groupExec.Configure(config); err != nil {
 			groupExec.Free()
 			return nil, err
 		}
@@ -478,47 +487,34 @@ func makeSpecialAggExec(
 		return exec, true, err
 	}
 	switch id {
-	case AggIdOfBitmapConstruct:
-		return makeBmpConstructExec(mp, id, params[0]), true, nil
-	case AggIdOfBitmapOr:
-		return makeBmpOrExec(mp, id, params[0]), true, nil
 	case AggIdOfMedian:
 		exec, err := makeMedian(mp, id, isDistinct, params[0])
 		return exec, true, err
 	case AggIdOfGroupConcat:
-		return makeGroupConcat(mp, id, isDistinct, params, GroupConcatReturnType(params), ","), true, nil
-	case AggIdOfApproxCount, AggIdOfApproxCountDistinct:
-		return makeApproxCount(mp, id, params[0]), true, nil
-	case AggIdOfHllAdd:
-		return makeHllAdd(mp, id, params[0]), true, nil
-	case AggIdOfHllMerge:
-		return makeHllMerge(mp, id, params[0]), true, nil
-	case AggIdOfApproxPercentile:
-		exec, err := makeApproxPercentile(mp, id, isDistinct, params[0])
-		return exec, true, err
-	case AggIdOfVectorMatmul:
-		exec, err := makeVectorMatmul(mp, id, isDistinct, params)
+		exec, err := makeGroupConcat(mp, id, isDistinct, params, ",")
 		return exec, true, err
 	case AggIdOfPercentileCont:
 		if len(params) != 1 {
 			return nil, true, moerr.NewInternalErrorNoCtx("percentile_cont requires one value argument")
 		}
-		exec, err := makeOrderedPercentileExec(mp, id, isDistinct, params[0], orderedPercentileContinuous)
+		exec, err := makePercentile(mp, id, isDistinct, params[0], orderedPercentileContinuous)
 		return exec, true, err
 	case AggIdOfPercentileDisc:
 		if len(params) != 1 {
 			return nil, true, moerr.NewInternalErrorNoCtx("percentile_disc requires one value argument")
 		}
-		exec, err := makeOrderedPercentileExec(mp, id, isDistinct, params[0], orderedPercentileDiscrete)
+		exec, err := makePercentile(mp, id, isDistinct, params[0], orderedPercentileDiscrete)
 		return exec, true, err
 	case AggIdOfQuantileExactWeighted:
-		exec, err := makeQuantileExactWeightedExec(mp, id, isDistinct, params)
+		exec, err := makeQuantileExactWeighted(mp, id, isDistinct, params)
 		return exec, true, err
 	case AggIdOfJsonArrayAgg:
-		exec, err := makeJsonArrayAgg(mp, id, isDistinct, params)
+		def, err := jsonArrayAggDef(params)
+		exec, err := makeDefAgg(mp, id, isDistinct, def, err)
 		return exec, true, err
 	case AggIdOfJsonObjectAgg:
-		exec, err := makeJsonObjectAgg(mp, id, isDistinct, params)
+		def, err := jsonObjectAggDef(params)
+		exec, err := makeDefAgg(mp, id, isDistinct, def, err)
 		return exec, true, err
 	}
 	return nil, false, nil
@@ -527,69 +523,46 @@ func makeSpecialAggExec(
 // makeGroupConcat is one special case of makeMultiAgg.
 // it supports creating an aggregation function executor for special aggregation `group_concat()`.
 func makeGroupConcat(
-	mp *mpool.MPool,
-	aggID int64, isDistinct bool,
-	param []types.Type, result types.Type,
-	separator string) AggFuncExec {
-	info := multiAggInfo{
-		aggID:     aggID,
-		distinct:  isDistinct,
-		argTypes:  param,
-		retType:   result,
-		emptyNull: true,
-	}
-	return newGroupConcatExec(mp, info, separator)
+	mp *mpool.MPool, aggID int64, isDistinct bool, params []types.Type, separator string) (AggFuncExec, error) {
+	def, err := groupConcatDef(params, separator)
+	return makeDefAgg(mp, aggID, isDistinct, def, err)
 }
 
-func makeJsonArrayAgg(
-	mp *mpool.MPool,
-	aggID int64, isDistinct bool,
-	param []types.Type) (AggFuncExec, error) {
-	if len(param) != 1 {
-		return nil, moerr.NewInternalErrorNoCtx("json_arrayagg needs exactly one argument")
+// makeDefAgg builds the executor of a definition.
+func makeDefAgg(
+	mp *mpool.MPool, aggID int64, isDistinct bool,
+	def *AggregateDef, err error) (AggFuncExec, error) {
+	if err != nil {
+		return nil, err
 	}
-	info := multiAggInfo{
-		aggID:     aggID,
-		distinct:  isDistinct,
-		argTypes:  param,
-		retType:   types.T_json.ToType(),
-		emptyNull: true,
-	}
-	return newJsonArrayAggExec(mp, info), nil
+	return newGroupAggExec(mp, aggID, def, isDistinct)
 }
 
-func makeJsonObjectAgg(
-	mp *mpool.MPool,
-	aggID int64, isDistinct bool,
-	param []types.Type) (AggFuncExec, error) {
-	if len(param) != 2 {
-		return nil, moerr.NewInternalErrorNoCtx("json_objectagg needs exactly two arguments")
+func makePercentile(
+	mp *mpool.MPool, aggID int64, isDistinct bool, param types.Type, mode orderedPercentileMode) (AggFuncExec, error) {
+	def, err := percentileDef([]types.Type{param}, mode)
+	if err != nil {
+		return nil, err
 	}
-	info := multiAggInfo{
-		aggID:     aggID,
-		distinct:  isDistinct,
-		argTypes:  param,
-		retType:   types.T_json.ToType(),
-		emptyNull: true,
+	return newGroupAggExec(mp, aggID, def, isDistinct)
+}
+
+func makeQuantileExactWeighted(
+	mp *mpool.MPool, aggID int64, isDistinct bool, params []types.Type) (AggFuncExec, error) {
+	def, err := quantileExactWeightedDef(params)
+	if err != nil {
+		return nil, err
 	}
-	return newJsonObjectAggExec(mp, info), nil
+	return newGroupAggExec(mp, aggID, def, isDistinct)
 }
 
 func makeMedian(
 	mp *mpool.MPool, aggID int64, isDistinct bool, param types.Type) (AggFuncExec, error) {
-	return newMedianExec(mp, aggID, isDistinct, param)
-}
-
-func makeApproxPercentile(
-	mp *mpool.MPool, aggID int64, isDistinct bool, param types.Type) (AggFuncExec, error) {
-	info := singleAggInfo{
-		aggID:     aggID,
-		distinct:  isDistinct,
-		argType:   param,
-		emptyNull: true,
+	def, err := medianDef([]types.Type{param})
+	if err != nil {
+		return nil, err
 	}
-	info.retType = ApproxPercentileReturnType([]types.Type{param})
-	return newApproxPercentileExec(mp, info)
+	return newGroupAggExec(mp, aggID, def, isDistinct)
 }
 
 func (ag *AggFuncExecExpression) UnmarshalFromReader(r io.Reader) error {

@@ -178,7 +178,13 @@ mysql -h 127.0.0.1 -P 6001 -u root -p111
 
 ### Docker Compose
 
-For production deployment with persistent storage:
+For a new deployment, mount the host directory `./data` at `/mo-data` in the
+container. The image's default quickstart configuration stores data there.
+If you supply your own configuration, mount the data directories it uses.
+
+> **Existing deployments:** If you mounted `/var/lib/matrixone` instead, back up
+> your data before recreating the container. Changing the mount does not migrate
+> data from the old container.
 
 ```yaml
 version: '3'
@@ -189,7 +195,7 @@ services:
     ports:
       - "6001:6001"
     volumes:
-      - ./data:/var/lib/matrixone
+      - ./data:/mo-data
     restart: unless-stopped
 ```
 

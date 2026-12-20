@@ -91,6 +91,16 @@ func initAllSupportedFunctions() {
 	}
 }
 
+// AggregateIDByName returns the aggregate id (overload id) of the builtin
+// aggregate named name. ok is false when name is no builtin aggregate.
+func AggregateIDByName(name string) (id int64, ok bool) {
+	fid, exists := getFunctionIdByNameWithoutErr(name)
+	if !exists || !allSupportedFunctions[fid].isAggregate() {
+		return 0, false
+	}
+	return EncodeOverloadID(fid, 0), true
+}
+
 func GetFunctionIsAggregateByName(name string) bool {
 	fid, exists := getFunctionIdByNameWithoutErr(name)
 	if !exists {
@@ -98,6 +108,18 @@ func GetFunctionIsAggregateByName(name string) bool {
 	}
 	f := allSupportedFunctions[fid]
 	return f.isAggregate()
+}
+
+// GetAggregateFunctionIdByName returns the id of the builtin aggregate a
+// function name resolves to; ok is false when the name is not a builtin
+// aggregate. Rules that look at an unbound call use it to switch on the id
+// rather than on the spelling, so aliases share one answer.
+func GetAggregateFunctionIdByName(name string) (fid int32, ok bool) {
+	fid, exists := getFunctionIdByNameWithoutErr(name)
+	if !exists || !allSupportedFunctions[fid].isAggregate() {
+		return 0, false
+	}
+	return fid, true
 }
 
 func GetFunctionIsWinFunByName(name string) bool {
@@ -710,6 +732,12 @@ func getFunctionByName(
 	if releasedRandomBytes {
 		// v4.2 bound the signed and unsigned overloads with ordinary casts.
 		check = fixedTypeMatch(f.Overloads[:2], args)
+	}
+	if r.fid == JSON_TYPE && V42TableDumpBinding(ctx) &&
+		(check.status == succeedMatched || check.status == succeedWithCast) {
+		// The released physical overload remains executable for stored expressions.
+		// Only DUMP/LOAD origin replay selects it; fresh SQL keeps the current bind.
+		check.idx = 0
 	}
 	if legacyIntegerDecimalCoercions(ctx) {
 		check = legacyIntegerDecimalCheck(r.fid, args, check)
@@ -1409,6 +1437,12 @@ type executeLogicOfOverload func(parameters []*vector.Vector,
 	result vector.FunctionResultWrapper,
 	proc *process.Process, length int) error
 
+// executeMultiLogicOfOverload fills results[i] with value i of each row, for
+// a function that returns len(results) values per row.
+type executeMultiLogicOfOverload func(parameters []*vector.Vector,
+	results []vector.FunctionResultWrapper,
+	proc *process.Process, length int) error
+
 // executeFreeOfOverload is used to free the resources allocated by the execution logic.
 // It is mainly used in SERIAL and SERIAL_FULL.
 // NOTE: right now, we are not throwing an error when the free logic failed. However, it is still included
@@ -1425,6 +1459,24 @@ type executeResetOfOverload func() error
 // alive by a stateful function operator. It is optional: ordinary functions
 // whose complete retained state is represented by executor vectors omit it.
 type executeRetainedBytesOfOverload func() uint64
+
+// CallableOp is the execution of a builtin that calls an xcall.Callable: the
+// XCall SDK's kernels (the _xc functions). Eval writes the result into the
+// executor's result wrapper, as any builtin's logic does; the executor uses
+// it to fold constants and for partial selection. Output evaluates every row
+// and returns the vector the callable owns, which the executor returns as its
+// result without a copy: it is read-only and valid until the next call,
+// Reset or Free.
+type CallableOp interface {
+	Eval(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error
+	Output(parameters []*vector.Vector, proc *process.Process, length int) (*vector.Vector, error)
+	Reset() error
+	Free() error
+	RetainedBytes() uint64
+	// Strict reports that a NULL argument makes the row's result NULL, so a
+	// batch with a constant NULL argument is NULL without a call.
+	Strict() bool
+}
 
 // an overload of a function.
 // stores all information about execution logic.
@@ -1455,6 +1507,14 @@ type overload struct {
 		executeFreeOfOverload,
 		executeRetainedBytesOfOverload,
 	)
+
+	// newCallableOp is the execution logic of a function that calls an
+	// xcall.Callable. NOTE: use one of newOp, newOpWithFree and newCallableOp.
+	newCallableOp func() CallableOp
+
+	// newMultiOp is the execution logic of a function that returns several
+	// values per row (RETURNS (t1, ..., tN)): it fills one result per value.
+	newMultiOp func() executeMultiLogicOfOverload
 
 	// in fact, the function framework does not directly run aggregate functions and window functions.
 	// we use two flags to mark whether function is one of them.
@@ -1522,9 +1582,56 @@ func (ov *overload) GetExecuteMethod() (
 	if ov.newOpWithFree != nil {
 		return ov.newOpWithFree()
 	}
+	if ov.newCallableOp != nil {
+		op := ov.newCallableOp()
+		return op.Eval, op.Reset, op.Free, op.RetainedBytes
+	}
 
 	fn := ov.newOp()
 	return fn, nil, nil, nil
+}
+
+// Execution is how an executor runs one bound call. Output is set only for
+// a call that runs an xcall.Callable (see CallableOp.Output).
+type Execution struct {
+	Eval     executeLogicOfOverload
+	Reset    executeResetOfOverload
+	Free     executeFreeOfOverload
+	Retained executeRetainedBytesOfOverload
+	Output   func(parameters []*vector.Vector, proc *process.Process, length int) (*vector.Vector, error)
+	// Strict: a NULL argument makes the row's result NULL. The executor
+	// answers a batch with a constant NULL argument without the call; the
+	// call handles the NULL rows of its other arguments, unless SkipNullRows.
+	Strict bool
+	// SkipNullRows: a row with a NULL argument is not passed to the call and
+	// its result is NULL (a STRICT routine whose runtime does not see NULLs).
+	// It implies Strict.
+	SkipNullRows bool
+	// AllocatesResult: Eval sizes its result itself, after any admission
+	// it waits for, so a waiting call holds no result memory. The executor
+	// does not size the result before the call.
+	AllocatesResult bool
+	// Detach, when set, hands the vector Output last returned to the caller,
+	// which then owns it; the callable makes a new one for its next call. It
+	// lets the executor give the output away without a copy.
+	Detach func() *vector.Vector
+}
+
+// GetPlanExecution is GetPlanExecuteMethod, with the callable output of an
+// overload that has one. A script routine call runs on its language's
+// runtime.
+func (ov *overload) GetPlanExecution(f *plan.Function) (Execution, error) {
+	if isScriptRoutineCall(f) {
+		return scriptExecution(f)
+	}
+	if f.GetValueIndex() == 0 && ov.newCallableOp != nil {
+		op := ov.newCallableOp()
+		return Execution{Eval: op.Eval, Reset: op.Reset, Free: op.Free, Retained: op.RetainedBytes, Output: op.Output, Strict: op.Strict()}, nil
+	}
+	var e Execution
+	var err error
+	e.Eval, e.Reset, e.Free, e.Retained, err = ov.GetPlanExecuteMethod(f)
+	return e, err
 }
 
 // GetArgumentType returns one element of the registered signature, whose meaning

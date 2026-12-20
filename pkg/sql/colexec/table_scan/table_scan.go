@@ -177,10 +177,9 @@ func (tableScan *TableScan) Call(proc *process.Process) (vm.CallResult, error) {
 		}
 
 		// read data from storage engine
-		tableScan.ctr.buf.CleanOnlyData()
+		tableScan.cleanOutput(proc)
 		tableScan.ctr.filterReadMetrics = false
 		tableScan.ctr.filterLateMaterialized = false
-		tableScan.ctr.filterActiveDuration = 0
 
 		crs := analyzer.GetOpCounterSet()
 		newCtx := perfcounter.AttachS3RequestKey(proc.Ctx, crs)

@@ -17,7 +17,6 @@ package explain
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"fmt"
 	"strconv"
 	"strings"
@@ -31,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/geo"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 )
@@ -459,6 +459,18 @@ func needSpecialHandling(funcExpr *plan.Function) bool {
 	return false
 }
 
+// explainFunctionName is the name a call shows: a user-defined
+// aggregate's db.name rather than the aggregate that runs it.
+func explainFunctionName(funcExpr *plan.Function) string {
+	if uda := funcExpr.GetAggConfig().GetUda(); uda != nil {
+		var def plan.UdaDefinition
+		if def.Unmarshal(uda.Definition) == nil && def.Name != "" {
+			return def.Name
+		}
+	}
+	return funcExpr.Func.GetObjName()
+}
+
 // generator function expression(Expr_F) explain information
 func funcExprExplain(ctx context.Context, funcExpr *plan.Function, Typ *plan.Type, options *ExplainOptions, buf *bytes.Buffer) error {
 	// SysFunsAndOperatorsMap
@@ -472,14 +484,20 @@ func funcExprExplain(ctx context.Context, funcExpr *plan.Function, Typ *plan.Typ
 
 	switch layout {
 	case function.STANDARD_FUNCTION:
-		if funcExpr.AggConfigType == plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER {
+		if funcExpr.GetAggConfig().GetGroupConcat().GetConcatArgCount() > 0 {
 			return explainOrderedGroupConcat(ctx, funcExpr, options, buf)
 		}
-		if funcName == "percentile_cont" || funcName == "percentile_disc" ||
-			(funcName == "approx_percentile" && len(funcExpr.AggConfig) > 0) {
+		if funcExpr.GetAggConfig().GetPercentile().GetWithinGroup() {
 			return explainOrderedPercentile(ctx, funcExpr, options, buf)
 		}
-		buf.WriteString(funcExpr.Func.GetObjName() + "(")
+		if uda := funcExpr.GetAggConfig().GetUda(); len(uda.GetOrder()) != 0 {
+			if err := explainOrderedAggregate(ctx, funcExpr, int(uda.ArgCount), uda.Order, options, buf); err != nil {
+				return err
+			}
+			buf.WriteString(")")
+			return nil
+		}
+		buf.WriteString(explainFunctionName(funcExpr) + "(")
 		if uint64(funcExpr.Func.Obj)&function.Distinct != 0 {
 			buf.WriteString("DISTINCT ")
 		}
@@ -489,9 +507,9 @@ func funcExprExplain(ctx context.Context, funcExpr *plan.Function, Typ *plan.Typ
 			if err != nil {
 				return err
 			}
-		} else if len(funcExpr.Args) > 0 {
+		} else if args := plan2.AggregateCallArgs(funcExpr); len(args) > 0 {
 			var first = true
-			for _, v := range funcExpr.Args {
+			for _, v := range args {
 				if !first {
 					buf.WriteString(", ")
 				}
@@ -503,6 +521,10 @@ func funcExprExplain(ctx context.Context, funcExpr *plan.Function, Typ *plan.Typ
 			}
 		}
 		buf.WriteString(")")
+		if k := funcExpr.GetValueIndex(); k > 0 {
+			// f(x).k: the value the call picks
+			buf.WriteString("." + strconv.Itoa(int(k)))
+		}
 	case function.UNARY_ARITHMETIC_OPERATOR:
 		var opertator string
 		if funcExpr.Func.GetObjName() == "UNARY_PLUS" {
@@ -720,19 +742,20 @@ func explainOrderedPercentile(
 	options *ExplainOptions,
 	buf *bytes.Buffer,
 ) error {
-	if len(funcExpr.Args) != 2 {
+	cfg := funcExpr.GetAggConfig().GetPercentile()
+	if len(funcExpr.Args) != 1 || cfg == nil || cfg.Fraction == nil {
 		return moerr.NewInvalidInput(ctx, "invalid ordered percentile arguments")
 	}
 	buf.WriteString(funcExpr.Func.GetObjName())
 	buf.WriteString("(")
-	if err := describeExpr(ctx, funcExpr.Args[1], options, buf); err != nil {
+	if err := describeExpr(ctx, cfg.Fraction, options, buf); err != nil {
 		return err
 	}
 	buf.WriteString(") WITHIN GROUP (ORDER BY ")
 	if err := describeExpr(ctx, funcExpr.Args[0], options, buf); err != nil {
 		return err
 	}
-	if len(funcExpr.AggConfig) > 0 && funcExpr.AggConfig[0] != 0 {
+	if cfg.Descending {
 		buf.WriteString(" DESC")
 	} else {
 		buf.WriteString(" ASC")
@@ -747,42 +770,59 @@ func explainOrderedGroupConcat(
 	options *ExplainOptions,
 	buf *bytes.Buffer,
 ) error {
-	concatArgCount, orderArgIndexes, orderFlags, separator, err :=
-		decodeGroupConcatOrderConfig(funcExpr.AggConfig)
-	if err != nil {
+	cfg := funcExpr.GetAggConfig().GetGroupConcat()
+	if err := explainOrderedAggregate(ctx, funcExpr, int(cfg.GetConcatArgCount()), cfg.Order, options, buf); err != nil {
 		return err
 	}
-	if concatArgCount < 1 || len(orderArgIndexes) != len(orderFlags) {
-		return moerr.NewInvalidInput(ctx, "invalid group_concat order config")
+	buf.WriteString(" SEPARATOR '")
+	buf.WriteString(strings.ReplaceAll(cfg.Separator, "'", "''"))
+	buf.WriteString("')")
+	return nil
+}
+
+// explainOrderedAggregate writes, of an aggregate call whose first argCount
+// arguments are the aggregate's, its name, those arguments and its ORDER BY,
+// leaving the parenthesis open.
+func explainOrderedAggregate(
+	ctx context.Context,
+	funcExpr *plan.Function,
+	argCount int,
+	order []*plan.AggregateOrderKey,
+	options *ExplainOptions,
+	buf *bytes.Buffer,
+) error {
+	name := explainFunctionName(funcExpr)
+	if argCount < 1 || argCount > len(funcExpr.Args) || len(order) == 0 {
+		return moerr.NewInvalidInputf(ctx, "invalid %s order config", name)
 	}
-	for _, index := range orderArgIndexes {
-		if int(index) >= len(funcExpr.Args) {
-			return moerr.NewInvalidInput(ctx, "invalid group_concat order argument index")
+	for _, key := range order {
+		if int(key.ArgIndex) >= len(funcExpr.Args) {
+			return moerr.NewInvalidInputf(ctx, "invalid %s order argument index", name)
 		}
 	}
 
-	buf.WriteString(funcExpr.Func.GetObjName())
+	buf.WriteString(name)
 	buf.WriteString("(")
 	if uint64(funcExpr.Func.Obj)&function.Distinct != 0 {
 		buf.WriteString("DISTINCT ")
 	}
-	for i := 0; i < concatArgCount; i++ {
+	for i := 0; i < argCount; i++ {
 		if i > 0 {
 			buf.WriteString(", ")
 		}
-		if err = describeExpr(ctx, funcExpr.Args[i], options, buf); err != nil {
+		if err := describeExpr(ctx, funcExpr.Args[i], options, buf); err != nil {
 			return err
 		}
 	}
 	buf.WriteString(" ORDER BY ")
-	for i, flagByte := range orderFlags {
+	for i, key := range order {
 		if i > 0 {
 			buf.WriteString(", ")
 		}
-		if err = describeExpr(ctx, funcExpr.Args[orderArgIndexes[i]], options, buf); err != nil {
+		if err := describeExpr(ctx, funcExpr.Args[key.ArgIndex], options, buf); err != nil {
 			return err
 		}
-		flag := plan.OrderBySpec_OrderByFlag(flagByte)
+		flag := plan.OrderBySpec_OrderByFlag(key.Flag)
 		if flag&plan.OrderBySpec_DESC != 0 {
 			buf.WriteString(" DESC")
 		} else {
@@ -794,56 +834,5 @@ func explainOrderedGroupConcat(
 			buf.WriteString(" NULLS LAST")
 		}
 	}
-	buf.WriteString(" SEPARATOR '")
-	buf.WriteString(strings.ReplaceAll(separator, "'", "''"))
-	buf.WriteString("')")
 	return nil
-}
-
-func decodeGroupConcatOrderConfig(config []byte) (int, []uint32, []byte, string, error) {
-	const (
-		fixedFieldSize = 4
-	)
-	if len(config) < 1+3*fixedFieldSize || (config[0] != 1 && config[0] != 2) {
-		return 0, nil, nil, "", moerr.NewInvalidInputNoCtx("invalid group_concat order config")
-	}
-	offset := 1
-	concatArgCount := int(binary.BigEndian.Uint32(config[offset : offset+fixedFieldSize]))
-	offset += fixedFieldSize
-	orderArgCount := int(binary.BigEndian.Uint32(config[offset : offset+fixedFieldSize]))
-	offset += fixedFieldSize
-	if orderArgCount < 1 || orderArgCount > len(config)-offset-fixedFieldSize {
-		return 0, nil, nil, "", moerr.NewInvalidInputNoCtx("invalid group_concat order config")
-	}
-	orderFlags := config[offset : offset+orderArgCount]
-	const validFlags = byte(plan.OrderBySpec_ASC | plan.OrderBySpec_DESC |
-		plan.OrderBySpec_NULLS_FIRST | plan.OrderBySpec_NULLS_LAST)
-	for _, flag := range orderFlags {
-		if flag&^validFlags != 0 ||
-			flag&byte(plan.OrderBySpec_ASC) != 0 && flag&byte(plan.OrderBySpec_DESC) != 0 ||
-			flag&byte(plan.OrderBySpec_NULLS_FIRST) != 0 && flag&byte(plan.OrderBySpec_NULLS_LAST) != 0 {
-			return 0, nil, nil, "", moerr.NewInvalidInputNoCtx("invalid group_concat order flag")
-		}
-	}
-	offset += orderArgCount
-	orderArgIndexes := make([]uint32, orderArgCount)
-	if config[0] == 1 {
-		for i := range orderArgIndexes {
-			orderArgIndexes[i] = uint32(concatArgCount + i)
-		}
-	} else {
-		if orderArgCount > (len(config)-offset-fixedFieldSize)/fixedFieldSize {
-			return 0, nil, nil, "", moerr.NewInvalidInputNoCtx("invalid group_concat order config")
-		}
-		for i := range orderArgIndexes {
-			orderArgIndexes[i] = binary.BigEndian.Uint32(config[offset : offset+fixedFieldSize])
-			offset += fixedFieldSize
-		}
-	}
-	separatorLen := int(binary.BigEndian.Uint32(config[offset : offset+fixedFieldSize]))
-	offset += fixedFieldSize
-	if separatorLen != len(config)-offset {
-		return 0, nil, nil, "", moerr.NewInvalidInputNoCtx("invalid group_concat order config")
-	}
-	return concatArgCount, orderArgIndexes, orderFlags, string(config[offset:]), nil
 }

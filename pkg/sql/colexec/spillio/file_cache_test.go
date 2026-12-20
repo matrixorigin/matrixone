@@ -47,20 +47,21 @@ func TestSequentialWriteCacheBoundsRetainedTail(t *testing.T) {
 				}
 			})
 
-			cache := NewSequentialWriteCache(tc.window)
-			window := retainedWriteCacheBytes
-			if tc.window >= retainedWriteCacheBytes {
-				window = tc.window
-			}
-			batchBytes := window / 2
-			submitBytes := min(batchBytes, 512<<10)
+			var cache SequentialWriteCache
+			window := int64(DefaultWriteCacheBytes)
 			payload := make([]byte, tc.writeSize)
 			for i := range payload {
 				payload[i] = byte(i*17 + 43)
 			}
 			expected := crc32.NewIEEE()
 			pageSize := int64(os.Getpagesize())
-			for range tc.writes {
+			for i := range tc.writes {
+				if i == 2 {
+					cache.GrowWindow(tc.window)
+					window = max(window, tc.window)
+				}
+				batchBytes := window / 2
+				submitBytes := min(batchBytes, 512<<10)
 				previousDrop := cache.dropped
 				previousSubmit := cache.submitted
 				written, writeErr := file.Write(payload)
@@ -93,7 +94,9 @@ func TestSequentialWriteCacheBoundsRetainedTail(t *testing.T) {
 				require.NoError(t, err)
 			}
 			require.Equal(t, int64(tc.writeSize*tc.writes), cache.written)
+			require.Equal(t, cache.written > cache.submitted, cache.HasPendingTail())
 			cache.SubmitTail(file)
+			require.False(t, cache.HasPendingTail())
 			require.Equal(t, cache.written, cache.submitted)
 			cache.SubmitTail(file)
 			cache.Finish(file)

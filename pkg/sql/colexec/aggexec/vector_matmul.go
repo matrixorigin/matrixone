@@ -28,7 +28,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/refs"
@@ -1533,10 +1532,50 @@ type vectorMatmulTile struct {
 	offs   []int64
 }
 
-var _ GroupAggFuncExec = (*vectorMatmulExec)(nil)
+func init() {
+	RegisterAggregate(AggIdOfVectorMatmul, vectorMatmulDef)
+}
 
-type vectorMatmulExec struct {
-	aggExec
+// vectorMatmulDef is VECTOR_MATMUL(id, vec): the top k ids of each query by
+// score, a vectorMatmulState per group. Its configuration (topk, queries,
+// options) is held by the executor's vectorMatmul, which also scores the
+// rows, on the CPU or in tiles on the GPU.
+func vectorMatmulDef(args []types.Type) (*AggregateDef, error) {
+	if len(args) != 2 || !VectorMatmulIDSupported(args[0].Oid) || !VectorMatmulVecSupported(args[1].Oid) {
+		return nil, moerr.NewInternalErrorNoCtxf("vector_matmul: unexpected argument types %v", args)
+	}
+	vm := &vectorMatmul{argTypes: slices.Clone(args)}
+	return &AggregateDef{
+		Name:   "vector_matmul",
+		Args:   vm.argTypes,
+		Result: VectorMatmulReturnType(args),
+		State: []StateColumn{{
+			Kind: StateObject,
+			Init: InitZero,
+			Object: &ObjectSpec{
+				New: func(mp *mpool.MPool, allocation *AllocationAccount) (AggObject, error) {
+					return vm.newState(mp, allocation)
+				},
+				Strict:       true,
+				ReserveFill:  vm.reserveFill,
+				ReserveMerge: vm.reserveMerge,
+			},
+		}},
+		Step:      vm.step,
+		Combine:   vm.combine,
+		Final:     vm.final,
+		Configure: vm.configure,
+		Runtime:   vm,
+		Props:     AggregateProps{NoDistinct: true},
+	}, nil
+}
+
+// vectorMatmul is the runtime of one VECTOR_MATMUL executor.
+type vectorMatmul struct {
+	argTypes   []types.Type
+	allocation *AllocationAccount
+	// mp is the executor's pool, which the tile buffers come from.
+	mp  *mpool.MPool
 	cfg *vectorMatmulConfig
 
 	scores []float64
@@ -1559,132 +1598,97 @@ type vectorMatmulExec struct {
 	// creation leaves it unset, so a retry creates the engine again.
 	engineTried bool
 	tile        vectorMatmulTile
-}
-
-func makeVectorMatmul(mp *mpool.MPool, id int64, isDistinct bool, params []types.Type) (AggFuncExec, error) {
-	if isDistinct {
-		return nil, moerr.NewNotSupportedNoCtx("vector_matmul in distinct mode")
-	}
-	if len(params) != 2 || !VectorMatmulIDSupported(params[0].Oid) || !VectorMatmulVecSupported(params[1].Oid) {
-		return nil, moerr.NewInternalErrorNoCtxf("vector_matmul: unexpected argument types %v", params)
-	}
-	exec := &vectorMatmulExec{}
-	exec.mp = mp
-	exec.aggInfo = aggInfo{
-		aggId:              id,
-		argTypes:           slices.Clone(params),
-		retType:            VectorMatmulReturnType(params),
-		emptyNull:          false,
-		boundedOpaqueState: true,
-		makeMarshalerUnmarshaler: func(mp *mpool.MPool, allocation *AllocationAccount) (MarshalerUnmarshaler, error) {
-			return exec.newState(mp, allocation)
-		},
-		stableEmptyOpaqueState: func(w io.Writer) error {
-			empty := exec.emptyState()
-			if err := types.WriteInt32(w, int32(empty.MarshaledSize())); err != nil {
-				return err
-			}
-			return empty.MarshalTo(w)
-		},
-	}
-	return exec, nil
+	// batch and extra are a preflight's groups and the id bytes each takes.
+	batch batchGroups
+	extra []int
 }
 
 // emptyState is a group with no rows; it owns no memory and is never freed.
-func (exec *vectorMatmulExec) emptyState() *vectorMatmulState {
+func (vm *vectorMatmul) emptyState() *vectorMatmulState {
 	empty := &vectorMatmulState{}
-	if exec.cfg != nil {
-		empty.q, empty.k = exec.cfg.nq, exec.cfg.topk
+	if vm.cfg != nil {
+		empty.q, empty.k = vm.cfg.nq, vm.cfg.topk
 	}
 	return empty
 }
 
-func (exec *vectorMatmulExec) newState(mp *mpool.MPool, allocation *AllocationAccount) (*vectorMatmulState, error) {
-	if exec.cfg == nil {
+func (vm *vectorMatmul) newState(mp *mpool.MPool, allocation *AllocationAccount) (*vectorMatmulState, error) {
+	if vm.cfg == nil {
 		return nil, moerr.NewInternalErrorNoCtx("vector_matmul: configuration is not set")
 	}
-	return newVectorMatmulState(mp, allocation, exec.cfg.nq, exec.cfg.topk)
+	return newVectorMatmulState(mp, allocation, vm.cfg.nq, vm.cfg.topk)
 }
 
-// SetExtraInformation parses the configuration. With an account attached, which the
+// configure parses the configuration. With an account attached, which the
 // aggregate factories attach first, the account admits the bound of the parse before it
 // allocates, and keeps the configuration's charge after it.
-func (exec *vectorMatmulExec) SetExtraInformation(partialResult any, _ int) error {
-	raw, ok := partialResult.([]byte)
-	if !ok {
-		return moerr.NewInternalErrorNoCtxf("vector_matmul: unexpected configuration %T", partialResult)
-	}
+func (vm *vectorMatmul) configure(raw []byte) error {
 	// a new configuration replaces the held one; its charge is returned first
-	exec.releaseConfig()
+	vm.releaseConfig()
 	var reservation *mpool.CapacityReservation
-	if exec.allocation != nil {
-		bound, err := vectorMatmulParseBound(raw, exec.argTypes[1])
+	if vm.allocation != nil {
+		bound, err := vectorMatmulParseBound(raw, vm.argTypes[1])
 		if err != nil {
 			return err
 		}
-		if reservation, err = exec.allocation.reserveCapacity(bound); err != nil {
+		if reservation, err = vm.allocation.reserveCapacity(bound); err != nil {
 			return err
 		}
 	}
-	cfg, release, err := acquireVectorMatmulConfig(raw, exec.argTypes[1])
+	cfg, release, err := acquireVectorMatmulConfig(raw, vm.argTypes[1])
 	if err != nil {
 		reservation.Abort()
 		return err
 	}
-	exec.cfg, exec.releaseCfg = cfg, release
-	exec.scores = make([]float64, cfg.nq)
+	vm.cfg, vm.releaseCfg = cfg, release
+	vm.scores = make([]float64, cfg.nq)
 	if reservation != nil {
-		lease, err := reservation.Commit(exec.configBytes())
+		lease, err := reservation.Commit(vm.configBytes())
 		if err != nil {
 			reservation.Abort()
-			exec.releaseConfig()
+			vm.releaseConfig()
 			return err
 		}
-		exec.cfgLease = lease
+		vm.cfgLease = lease
 		return nil
 	}
-	if err := exec.chargeConfig(); err != nil {
-		exec.releaseConfig()
+	if err := vm.chargeConfig(); err != nil {
+		vm.releaseConfig()
 		return err
 	}
 	return nil
 }
 
-// SetAllocationAccount attaches the account and charges it for a configuration set before.
-func (exec *vectorMatmulExec) SetAllocationAccount(allocation *AllocationAccount) error {
-	if err := exec.aggExec.SetAllocationAccount(allocation); err != nil {
-		return err
-	}
-	if err := exec.chargeConfig(); err != nil {
-		exec.releaseConfig()
+// SetAllocationAccount charges the account for a configuration set before.
+func (vm *vectorMatmul) SetAllocationAccount(allocation *AllocationAccount) error {
+	vm.allocation = allocation
+	if err := vm.chargeConfig(); err != nil {
+		vm.releaseConfig()
 		return err
 	}
 	return nil
 }
 
-// ClearAllocationAccount detaches the account and returns the configuration's charge.
-func (exec *vectorMatmulExec) ClearAllocationAccount(allocation *AllocationAccount) error {
-	if err := exec.aggExec.ClearAllocationAccount(allocation); err != nil {
-		return err
-	}
-	exec.cfgLease.Release()
-	exec.cfgLease = nil
-	return nil
+// ClearAllocationAccount returns the configuration's charge.
+func (vm *vectorMatmul) ClearAllocationAccount() {
+	vm.cfgLease.Release()
+	vm.cfgLease = nil
+	vm.allocation = nil
 }
 
 // configBytes is the charge of the configuration: its retained bytes and the score scratch.
-func (exec *vectorMatmulExec) configBytes() uint64 {
-	return uint64(exec.cfg.retained) + uint64(cap(exec.scores))*8
+func (vm *vectorMatmul) configBytes() uint64 {
+	return uint64(vm.cfg.retained) + uint64(cap(vm.scores))*8
 }
 
 // chargeConfig reserves the configuration's bytes from the account once both are set; a
 // denial fails the caller before any row is scored.
-func (exec *vectorMatmulExec) chargeConfig() error {
-	if exec.allocation == nil || exec.cfg == nil || exec.cfgLease != nil {
+func (vm *vectorMatmul) chargeConfig() error {
+	if vm.allocation == nil || vm.cfg == nil || vm.cfgLease != nil {
 		return nil
 	}
-	n := exec.configBytes()
-	reservation, err := exec.allocation.reserveCapacity(n)
+	n := vm.configBytes()
+	reservation, err := vm.allocation.reserveCapacity(n)
 	if err != nil {
 		return err
 	}
@@ -1693,55 +1697,45 @@ func (exec *vectorMatmulExec) chargeConfig() error {
 		reservation.Abort()
 		return err
 	}
-	exec.cfgLease = lease
+	vm.cfgLease = lease
 	return nil
 }
 
 // releaseConfig returns the configuration's charge and drops the hold on it.
-func (exec *vectorMatmulExec) releaseConfig() {
-	exec.cfgLease.Release()
-	exec.cfgLease = nil
-	if exec.releaseCfg != nil {
-		exec.releaseCfg()
-		exec.releaseCfg = nil
+func (vm *vectorMatmul) releaseConfig() {
+	vm.cfgLease.Release()
+	vm.cfgLease = nil
+	if vm.releaseCfg != nil {
+		vm.releaseCfg()
+		vm.releaseCfg = nil
 	}
-	exec.cfg = nil
+	vm.cfg = nil
 }
 
-func (exec *vectorMatmulExec) stateAt(group uint64) (*vectorMatmulState, error) {
-	x, y := exec.getXY(group)
-	if exec.state[x].mobs[y] == nil {
-		s, err := exec.newState(exec.mp, exec.allocation)
-		if err != nil {
-			return nil, err
-		}
-		exec.state[x].mobs[y] = s
+// stateAt returns the state of group, a group id of Step's groups.
+func (vm *vectorMatmul) stateAt(s *States, group uint64) (*vectorMatmulState, error) {
+	chunk, row := s.Pos(group - 1)
+	obj, err := s.Object(chunk, row)
+	if err != nil {
+		return nil, err
 	}
-	return exec.state[x].mobs[y].(*vectorMatmulState), nil
+	return obj.(*vectorMatmulState), nil
 }
 
-func (exec *vectorMatmulExec) preflightState(group uint64) (*vectorMatmulState, error) {
-	x, y := exec.getXY(group)
-	state := exec.preflightStateAt(x)
-	if state == nil || int(y) >= len(state.mobs) {
-		return nil, mpool.ErrAllocationAccountInvariant
-	}
-	if state.mobs[y] == nil {
-		s, err := exec.newState(exec.mp, exec.allocation)
-		if err != nil {
-			return nil, err
+func (vm *vectorMatmul) step(s *States, offset int, groups []uint64, args []*vector.Vector) error {
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
 		}
-		state.mobs[y] = s
+		if err := vm.fillRow(s, group, offset+i, args); err != nil {
+			return err
+		}
 	}
-	s, ok := state.mobs[y].(*vectorMatmulState)
-	if !ok {
-		return nil, mpool.ErrAllocationAccountInvariant
-	}
-	return s, nil
+	return nil
 }
 
 // fillRow scores one row and offers it to the group's state.
-func (exec *vectorMatmulExec) fillRow(group uint64, row int, vectors []*vector.Vector) error {
+func (vm *vectorMatmul) fillRow(s *States, group uint64, row int, vectors []*vector.Vector) error {
 	ids, vecs := vectors[0], vectors[1]
 	idRow, vecRow := row, row
 	if ids.IsConst() {
@@ -1754,28 +1748,28 @@ func (exec *vectorMatmulExec) fillRow(group uint64, row int, vectors []*vector.V
 		return nil
 	}
 	raw := vecs.GetBytesAt(vecRow)
-	if err := exec.ensureEngine(); err != nil {
+	if err := vm.ensureEngine(s.MPool()); err != nil {
 		return err
 	}
-	if exec.engine != nil {
+	if vm.engine != nil {
 		// a vecf8/vecf4 cell is validated where it is produced (cast, LOAD, CDC, user
 		// variables) and when its column is loaded from an object
 		// (objectio.validateVectorCacheData), so the GPU path checks its length only
-		if len(raw) != exec.cfg.cellBytes {
-			return moerr.NewInvalidInputNoCtxf("vector_matmul: cell is %d bytes, want %d", len(raw), exec.cfg.cellBytes)
+		if len(raw) != vm.cfg.cellBytes {
+			return moerr.NewInvalidInputNoCtxf("vector_matmul: cell is %d bytes, want %d", len(raw), vm.cfg.cellBytes)
 		}
-		return exec.enqueue(group, raw, ids, idRow)
+		return vm.enqueue(s, group, raw, ids, idRow)
 	}
-	if err := exec.cfg.score(raw, &exec.row, exec.scores); err != nil {
+	if err := vm.cfg.score(raw, &vm.row, vm.scores); err != nil {
 		return err
 	}
-	for j, score := range exec.scores {
+	for j, score := range vm.scores {
 		// an overflow NaN ranks last
 		if math.IsNaN(score) {
-			exec.scores[j] = math.Inf(-1)
+			vm.scores[j] = math.Inf(-1)
 		}
 	}
-	s, err := exec.stateAt(group)
+	state, err := vm.stateAt(s, group)
 	if err != nil {
 		return err
 	}
@@ -1783,9 +1777,9 @@ func (exec *vectorMatmulExec) fillRow(group uint64, row int, vectors []*vector.V
 	if ids.GetType().IsVarlen() {
 		id = ids.GetBytesAt(idRow)
 	} else {
-		id = appendVectorMatmulID(exec.idText[:0], ids, idRow)
+		id = appendVectorMatmulID(vm.idText[:0], ids, idRow)
 	}
-	return s.offer(exec.scores, id)
+	return state.offer(vm.scores, id)
 }
 
 // ensureEngine creates the GPU engine on first use when the session allows the GPU and
@@ -1802,25 +1796,25 @@ func (exec *vectorMatmulExec) fillRow(group uint64, row int, vectors []*vector.V
 // cpegeric ("GPU cosine and squared L2 are the GEMM expansion" in
 // docs/design/20260930-low-precision-vector-storage.md); an exact near-zero pass measured
 // 7x slower and was removed.
-func (exec *vectorMatmulExec) ensureEngine() error {
-	if exec.engineTried || exec.cfg == nil {
+func (vm *vectorMatmul) ensureEngine(mp *mpool.MPool) error {
+	if vm.engineTried || vm.cfg == nil {
 		return nil
 	}
 	gpu := vectorMatmulGPU
-	if !exec.cfg.gpu || gpu == nil || !gpu.available() {
-		exec.engineTried = true
+	if !vm.cfg.gpu || gpu == nil || !gpu.available() {
+		vm.engineTried = true
 		return nil
 	}
-	dim := int(exec.argTypes[1].Width)
-	nq := exec.cfg.nq
-	cellBytes := exec.cfg.cellBytes
+	dim := int(vm.argTypes[1].Width)
+	nq := vm.cfg.nq
+	cellBytes := vm.cfg.cellBytes
 	rows := max(1, min(65536, vectorMatmulTileBytes/(cellBytes+4*nq)))
-	hostBytes := gpu.hostBytes(exec.cfg.engineFormat, dim, nq, rows)
-	reservation, err := exec.allocation.reserveCapacity(hostBytes)
+	hostBytes := gpu.hostBytes(vm.cfg.engineFormat, dim, nq, rows)
+	reservation, err := vm.allocation.reserveCapacity(hostBytes)
 	if err != nil {
 		return err
 	}
-	engine, err := gpu.create(exec.cfg.engineFormat, dim, nq, exec.cfg.queryCells, cellBytes, rows, exec.cfg.topk, exec.cfg.metric)
+	engine, err := gpu.create(vm.cfg.engineFormat, dim, nq, vm.cfg.queryCells, cellBytes, rows, vm.cfg.topk, vm.cfg.metric)
 	if err != nil {
 		reservation.Abort()
 		return err
@@ -1834,26 +1828,27 @@ func (exec *vectorMatmulExec) ensureEngine() error {
 		}
 	}
 	k := 0
-	if engine.TopK() == exec.cfg.topk {
-		k = exec.cfg.topk
+	if engine.TopK() == vm.cfg.topk {
+		k = vm.cfg.topk
 	}
-	if err := exec.allocTile(engine.MaxRows(), engine.CellBytes(), nq, k); err != nil {
+	vm.mp = mp
+	if err := vm.allocTile(engine.MaxRows(), engine.CellBytes(), nq, k); err != nil {
 		engine.Close()
 		lease.Release()
 		return err
 	}
-	exec.engine, exec.engineLease = engine, lease
-	exec.engineTried = true
+	vm.engine, vm.engineLease = engine, lease
+	vm.engineTried = true
 	return nil
 }
 
 // allocTile allocates the tile buffers for n rows from the allocation account; k > 0 adds
 // the GPU top-k buffers.
-func (exec *vectorMatmulExec) allocTile(n, cellBytes, nq, k int) (err error) {
-	a, mp, t := exec.allocation, exec.mp, &exec.tile
+func (vm *vectorMatmul) allocTile(n, cellBytes, nq, k int) (err error) {
+	a, mp, t := vm.allocation, vm.mp, &vm.tile
 	defer func() {
 		if err != nil {
-			exec.freeTile()
+			vm.freeTile()
 		}
 	}()
 	if t.cells, err = makeAccountedScratch[byte](a, mp, n*cellBytes); err != nil {
@@ -1889,104 +1884,104 @@ func (exec *vectorMatmulExec) allocTile(n, cellBytes, nq, k int) (err error) {
 }
 
 // growTileIDs makes room for extra more bytes of id text in the tile.
-func (exec *vectorMatmulExec) growTileIDs(extra int) error {
-	t := &exec.tile
+func (vm *vectorMatmul) growTileIDs(extra int) error {
+	t := &vm.tile
 	if cap(t.ids)-len(t.ids) >= extra {
 		return nil
 	}
-	ids, err := makeAccountedScratch[byte](exec.allocation, exec.mp, max(2*cap(t.ids), len(t.ids)+extra))
+	ids, err := makeAccountedScratch[byte](vm.allocation, vm.mp, max(2*cap(t.ids), len(t.ids)+extra))
 	if err != nil {
 		return err
 	}
 	ids = ids[:copy(ids, t.ids)]
-	mpool.FreeSlice(exec.mp, t.ids)
+	mpool.FreeSlice(vm.mp, t.ids)
 	t.ids = ids
 	return nil
 }
 
 // freeTile returns the tile buffers to the pool.
-func (exec *vectorMatmulExec) freeTile() {
-	t := &exec.tile
-	mpool.FreeSlice(exec.mp, t.cells)
-	mpool.FreeSlice(exec.mp, t.groups)
-	mpool.FreeSlice(exec.mp, t.idEnds)
-	mpool.FreeSlice(exec.mp, t.ids)
-	mpool.FreeSlice(exec.mp, t.scores)
-	mpool.FreeSlice(exec.mp, t.top)
-	mpool.FreeSlice(exec.mp, t.rows)
-	mpool.FreeSlice(exec.mp, t.tied)
-	mpool.FreeSlice(exec.mp, t.offs)
+func (vm *vectorMatmul) freeTile() {
+	t := &vm.tile
+	mpool.FreeSlice(vm.mp, t.cells)
+	mpool.FreeSlice(vm.mp, t.groups)
+	mpool.FreeSlice(vm.mp, t.idEnds)
+	mpool.FreeSlice(vm.mp, t.ids)
+	mpool.FreeSlice(vm.mp, t.scores)
+	mpool.FreeSlice(vm.mp, t.top)
+	mpool.FreeSlice(vm.mp, t.rows)
+	mpool.FreeSlice(vm.mp, t.tied)
+	mpool.FreeSlice(vm.mp, t.offs)
 	*t = vectorMatmulTile{}
 }
 
 // tileSize is the bytes held by the tile buffers and the engine's native host memory.
-func (exec *vectorMatmulExec) tileSize() int64 {
-	t := &exec.tile
+func (vm *vectorMatmul) tileSize() int64 {
+	t := &vm.tile
 	return int64(cap(t.cells)+cap(t.ids)+cap(t.tied)) + int64(cap(t.groups)+cap(t.idEnds)+cap(t.offs))*8 +
-		int64(cap(t.scores)+cap(t.top)+cap(t.rows))*4 + int64(exec.engineLease.Capacity())
+		int64(cap(t.scores)+cap(t.top)+cap(t.rows))*4 + int64(vm.engineLease.Capacity())
 }
 
 // enqueue appends a row to the GPU tile and scores the tile when it is full.
-func (exec *vectorMatmulExec) enqueue(group uint64, cell []byte, ids *vector.Vector, idRow int) error {
-	s, err := exec.stateAt(group)
+func (vm *vectorMatmul) enqueue(s *States, group uint64, cell []byte, ids *vector.Vector, idRow int) error {
+	state, err := vm.stateAt(s, group)
 	if err != nil {
 		return err
 	}
-	t := &exec.tile
-	if err := exec.growTileIDs(vectorMatmulIDLenBound(ids, idRow)); err != nil {
+	t := &vm.tile
+	if err := vm.growTileIDs(vectorMatmulIDLenBound(ids, idRow)); err != nil {
 		return err
 	}
 	before := len(t.ids)
 	t.ids = appendVectorMatmulID(t.ids, ids, idRow)
-	s.pending += len(t.ids) - before
+	state.pending += len(t.ids) - before
 	t.idEnds = append(t.idEnds, len(t.ids))
 	t.cells = append(t.cells, cell...)
 	if len(t.groups) > 0 && t.groups[0] != group {
 		t.mixed = true
 	}
 	t.groups = append(t.groups, group)
-	if len(t.groups) == exec.engine.MaxRows() {
-		return exec.drain()
+	if len(t.groups) == vm.engine.MaxRows() {
+		return vm.Sync(s)
 	}
 	return nil
 }
 
-// drain scores the rows waiting in the GPU tile and offers them to their groups.
-func (exec *vectorMatmulExec) drain() error {
-	t := &exec.tile
+// Sync scores the rows waiting in the GPU tile and offers them to their groups.
+func (vm *vectorMatmul) Sync(s *States) error {
+	t := &vm.tile
 	n := len(t.groups)
-	if exec.engine == nil || n == 0 {
+	if vm.engine == nil || n == 0 {
 		return nil
 	}
-	nq := exec.cfg.nq
+	nq := vm.cfg.nq
 	if !t.mixed && t.top != nil {
-		if err := exec.drainTopK(); err != nil {
+		if err := vm.drainTopK(s); err != nil {
 			return err
 		}
 		t.cells, t.groups, t.idEnds, t.ids = t.cells[:0], t.groups[:0], t.idEnds[:0], t.ids[:0]
 		return nil
 	}
-	if err := exec.engine.Run(t.cells, t.scores[:n*nq]); err != nil {
+	if err := vm.engine.Run(t.cells, t.scores[:n*nq]); err != nil {
 		return err
 	}
 	start := 0
 	for i, group := range t.groups {
 		id := t.ids[start:t.idEnds[i]]
 		start = t.idEnds[i]
-		s, err := exec.stateAt(group)
+		state, err := vm.stateAt(s, group)
 		if err != nil {
 			return err
 		}
-		s.pending -= len(id)
+		state.pending -= len(id)
 		for j := 0; j < nq; j++ {
 			// an overflow NaN is the +Inf distance, which ranks last
 			score := float64(t.scores[i*nq+j])
 			if math.IsNaN(score) {
 				score = math.Inf(-1)
 			}
-			exec.scores[j] = score
+			vm.scores[j] = score
 		}
-		if err := s.offer(exec.scores, id); err != nil {
+		if err := state.offer(vm.scores, id); err != nil {
 			return err
 		}
 	}
@@ -1996,18 +1991,18 @@ func (exec *vectorMatmulExec) drain() error {
 
 // drainTopK scores a one-group tile with the GPU top-k and offers the kept rows of each
 // query, or every row of a query with rows tied at its k-th score left out.
-func (exec *vectorMatmulExec) drainTopK() error {
-	t := &exec.tile
-	n, nq, k := len(t.groups), exec.cfg.nq, exec.engine.TopK()
-	if err := exec.engine.RunTopK(t.cells, t.top, t.rows, t.scores[:n*nq], t.tied); err != nil {
+func (vm *vectorMatmul) drainTopK(s *States) error {
+	t := &vm.tile
+	n, nq, k := len(t.groups), vm.cfg.nq, vm.engine.TopK()
+	if err := vm.engine.RunTopK(t.cells, t.top, t.rows, t.scores[:n*nq], t.tied); err != nil {
 		return err
 	}
-	s, err := exec.stateAt(t.groups[0])
+	state, err := vm.stateAt(s, t.groups[0])
 	if err != nil {
 		return err
 	}
-	s.pending -= len(t.ids)
-	if err := s.reserve(len(t.ids)); err != nil {
+	state.pending -= len(t.ids)
+	if err := state.reserve(len(t.ids)); err != nil {
 		return err
 	}
 	offs := t.offs[:n]
@@ -2023,7 +2018,7 @@ func (exec *vectorMatmulExec) drainTopK() error {
 	for j := 0; j < nq; j++ {
 		if t.tied[j] != 0 {
 			for r, score := range t.scores[j*n : (j+1)*n] {
-				if err := s.offerHit(j, float64(score), id(r), &offs[r]); err != nil {
+				if err := state.offerHit(j, float64(score), id(r), &offs[r]); err != nil {
 					return err
 				}
 			}
@@ -2034,7 +2029,7 @@ func (exec *vectorMatmulExec) drainTopK() error {
 			if r < 0 {
 				continue
 			}
-			if err := s.offerHit(j, float64(t.top[i]), id(r), &offs[r]); err != nil {
+			if err := state.offerHit(j, float64(t.top[i]), id(r), &offs[r]); err != nil {
 				return err
 			}
 		}
@@ -2042,63 +2037,12 @@ func (exec *vectorMatmulExec) drainTopK() error {
 	return nil
 }
 
-func (exec *vectorMatmulExec) SaveIntermediateResult(cnt int64, flags [][]uint8, writer io.Writer) error {
-	if err := exec.drain(); err != nil {
-		return err
-	}
-	return exec.aggExec.SaveIntermediateResult(cnt, flags, writer)
-}
-
-func (exec *vectorMatmulExec) SaveIntermediateResultOfChunk(chunk int, writer io.Writer) error {
-	if err := exec.drain(); err != nil {
-		return err
-	}
-	return exec.aggExec.SaveIntermediateResultOfChunk(chunk, writer)
-}
-
-func (exec *vectorMatmulExec) SaveSpillIntermediateRows(chunk int, rows []int64, writer io.Writer) error {
-	if err := exec.drain(); err != nil {
-		return err
-	}
-	return exec.aggExec.SaveSpillIntermediateRows(chunk, rows, writer)
-}
-
-func (exec *vectorMatmulExec) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
-	return exec.fillRow(uint64(groupIndex), row, vectors)
-}
-
-func (exec *vectorMatmulExec) BulkFill(groupIndex int, vectors []*vector.Vector) error {
-	for row := 0; row < vectors[1].Length(); row++ {
-		if err := exec.fillRow(uint64(groupIndex), row, vectors); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (exec *vectorMatmulExec) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	for i, group := range groups {
-		if group == GroupNotMatched {
-			continue
-		}
-		if err := exec.fillRow(group-1, offset+i, vectors); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// PreflightBatchFill creates the target states and reserves arena space for one id per row.
-func (exec *vectorMatmulExec) PreflightBatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	if exec.allocation == nil {
-		return nil
-	}
-	if err := validatePreflightVectors(vectors, offset, len(groups)); err != nil {
-		return err
-	}
-	var targets [hashmap.UnitLimit]uint64
-	var extra [hashmap.UnitLimit]int
-	n := 0
+// reserveFill reserves arena space for one id per row, and creates and sizes the GPU
+// engine and its tile.
+func (vm *vectorMatmul) reserveFill(s *States, offset int, groups []uint64, vectors []*vector.Vector) error {
+	vm.batch.reset()
+	vm.extra = vm.extra[:0]
+	total := 0
 	for i, group := range groups {
 		if group == GroupNotMatched {
 			continue
@@ -2114,206 +2058,130 @@ func (exec *vectorMatmulExec) PreflightBatchFill(offset int, groups []uint64, ve
 		if vectors[0].IsNull(uint64(idRow)) || vectors[1].IsNull(uint64(vecRow)) {
 			continue
 		}
-		if _, _, _, err := exec.validatePreflightTarget(group); err != nil {
-			return err
+		index, isNew := vm.batch.add(group)
+		if isNew {
+			vm.extra = append(vm.extra, 0)
 		}
-		found := slices.Index(targets[:n], group)
-		if found < 0 {
-			found = n
-			targets[n] = group
-			n++
-		}
-		extra[found] += vectorMatmulIDLenBound(vectors[0], idRow)
+		n := vectorMatmulIDLenBound(vectors[0], idRow)
+		vm.extra[index] += n
+		total += n
 	}
-	for i := 0; i < n; i++ {
-		s, err := exec.preflightState(targets[i] - 1)
+	for index, extra := range vm.extra {
+		obj, err := s.ReservedObject(vm.batch.groups[index])
 		if err != nil {
 			return err
 		}
-		if err := s.reserve(extra[i] + s.pending); err != nil {
+		state := obj.(*vectorMatmulState)
+		if err = state.reserve(extra + state.pending); err != nil {
 			return err
 		}
 	}
-	// the GPU engine and its tile are created and sized here, before the fill
-	if err := exec.ensureEngine(); err != nil {
+	if err := vm.ensureEngine(s.MPool()); err != nil {
 		return err
 	}
-	if exec.engine != nil {
-		total := 0
-		for i := 0; i < n; i++ {
-			total += extra[i]
-		}
-		if err := exec.growTileIDs(total); err != nil {
-			return err
-		}
+	if vm.engine != nil {
+		return vm.growTileIDs(total)
 	}
 	return nil
 }
 
-func (exec *vectorMatmulExec) mergeCompatible(other *vectorMatmulExec) bool {
-	return other != nil && exec.aggId == other.aggId &&
-		len(other.argTypes) == 2 &&
-		exec.argTypes[0].Eq(other.argTypes[0]) && exec.argTypes[1].Eq(other.argTypes[1])
-}
-
-func (exec *vectorMatmulExec) mergeGroup(next AggFuncExec, groupIdx1, groupIdx2 int) error {
-	other, ok := next.(*vectorMatmulExec)
-	if !ok || !exec.mergeCompatible(other) {
-		return mpool.ErrAllocationAccountMismatch
-	}
-	if err := other.drain(); err != nil {
-		return err
-	}
-	x2, y2 := other.getXY(uint64(groupIdx2))
-	if other.state[x2].mobs[y2] == nil {
-		return nil
-	}
-	target, err := exec.stateAt(uint64(groupIdx1))
-	if err != nil {
-		return err
-	}
-	return target.Merge(other.state[x2].mobs[y2].(*vectorMatmulState))
-}
-
-func (exec *vectorMatmulExec) BatchMerge(next AggFuncExec, offset int, groups []uint64) error {
+// reserveMerge reserves each source's arena bytes and allocates each target's order
+// scratch.
+func (vm *vectorMatmul) reserveMerge(dst *States, groups []uint64, src *States, srcOffset int) error {
+	vm.batch.reset()
+	vm.extra = vm.extra[:0]
 	for i, group := range groups {
 		if group == GroupNotMatched {
 			continue
 		}
-		if err := exec.mergeGroup(next, int(group-1), offset+i); err != nil {
+		from := src.PeekObject(src.Pos(uint64(srcOffset + i)))
+		if from == nil {
+			continue
+		}
+		index, isNew := vm.batch.add(group)
+		if isNew {
+			vm.extra = append(vm.extra, 0)
+		}
+		vm.extra[index] += from.(*vectorMatmulState).used
+	}
+	for index, extra := range vm.extra {
+		obj, err := dst.ReservedObject(vm.batch.groups[index])
+		if err != nil {
+			return err
+		}
+		state := obj.(*vectorMatmulState)
+		if err = state.reserve(extra); err != nil {
+			return err
+		}
+		if err = state.ensureOrder(); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// PreflightBatchMerge creates the target states, reserves each source's arena bytes and
-// allocates each target's order scratch.
-func (exec *vectorMatmulExec) PreflightBatchMerge(next AggFuncExec, offset int, groups []uint64) error {
-	if exec.allocation == nil {
-		return nil
-	}
-	other, ok := next.(*vectorMatmulExec)
-	if !ok || !exec.mergeCompatible(other) || len(groups) > hashmap.UnitLimit ||
-		offset < 0 || offset > other.GetNumGroups()-len(groups) {
-		return mpool.ErrAllocationAccountInvalid
-	}
-	if err := other.drain(); err != nil {
-		return err
-	}
-	var targets [hashmap.UnitLimit]uint64
-	var extra [hashmap.UnitLimit]int
-	n := 0
+func (vm *vectorMatmul) combine(dst *States, groups []uint64, src *States, srcOffset int) error {
 	for i, group := range groups {
 		if group == GroupNotMatched {
 			continue
 		}
-		sx, sy := other.getXY(uint64(offset + i))
-		if sx >= len(other.state) || int(sy) >= len(other.state[sx].mobs) {
-			return mpool.ErrAllocationAccountInvariant
-		}
-		source, _ := other.state[sx].mobs[sy].(*vectorMatmulState)
-		if source == nil {
+		from := src.PeekObject(src.Pos(uint64(srcOffset + i)))
+		if from == nil {
 			continue
 		}
-		if _, _, _, err := exec.validatePreflightTarget(group); err != nil {
-			return err
-		}
-		found := slices.Index(targets[:n], group)
-		if found < 0 {
-			found = n
-			targets[n] = group
-			n++
-		}
-		extra[found] += source.used
-	}
-	for i := 0; i < n; i++ {
-		s, err := exec.preflightState(targets[i] - 1)
+		target, err := vm.stateAt(dst, group)
 		if err != nil {
 			return err
 		}
-		if err := s.reserve(extra[i]); err != nil {
-			return err
-		}
-		if err := s.ensureOrder(); err != nil {
+		if err = target.Merge(from.(*vectorMatmulState)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (exec *vectorMatmulExec) Flush() (_ []*vector.Vector, retErr error) {
-	if exec.cfg == nil {
-		return nil, moerr.NewInternalErrorNoCtx("vector_matmul: configuration is not set")
+// final appends the JSON hits of each group of chunk; a group without rows has an empty
+// array per query.
+func (vm *vectorMatmul) final(s *States, chunk int, out *vector.Vector) error {
+	if vm.cfg == nil {
+		return moerr.NewInternalErrorNoCtx("vector_matmul: configuration is not set")
 	}
-	if err := exec.drain(); err != nil {
-		return nil, err
-	}
-	results := make([]*vector.Vector, len(exec.state))
-	defer func() {
-		if retErr != nil {
-			for _, result := range results {
-				if result != nil {
-					result.Free(exec.mp)
-				}
-			}
-		}
-	}()
-	sorted, err := makeAccountedScratch[vectorMatmulEntry](exec.allocation, exec.mp, exec.cfg.topk)
+	mp := out.MPool()
+	sorted, err := makeAccountedScratch[vectorMatmulEntry](vm.allocation, mp, vm.cfg.topk)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	defer mpool.FreeSlice(exec.mp, sorted)
+	defer mpool.FreeSlice(mp, sorted)
 	enc := &vectorMatmulJSON{sorted: sorted}
-	empty := exec.emptyState()
-	for x, state := range exec.state {
-		result, err := exec.allocation.newVector(exec.retType, exec.mp)
-		if err != nil {
-			return nil, err
+	empty := vm.emptyState()
+	for row := range s.Rows(chunk) {
+		enc.s = empty
+		if obj := s.PeekObject(chunk, row); obj != nil {
+			enc.s = obj.(*vectorMatmulState)
 		}
-		results[x] = result
-		if err := result.PreExtend(int(state.length), exec.mp); err != nil {
-			return nil, err
-		}
-		for y := 0; y < int(state.length); y++ {
-			enc.s = empty
-			if state.mobs[y] != nil {
-				enc.s = state.mobs[y].(*vectorMatmulState)
-			}
-			if err := vector.AppendByteJsonEncoded(result, enc, exec.mp); err != nil {
-				return nil, err
-			}
+		if err := vector.AppendByteJsonEncoded(out, enc, mp); err != nil {
+			return err
 		}
 	}
-	return results, nil
+	return nil
 }
 
-func (exec *vectorMatmulExec) Size() int64 {
+func (vm *vectorMatmul) Size() int64 {
 	var size int64
-	for _, state := range exec.state {
-		size += int64(cap(state.mobs)) * 8
-		for _, mob := range state.mobs {
-			if mob != nil {
-				size += mob.(*vectorMatmulState).Size()
-			}
-		}
+	if vm.cfg != nil {
+		size += int64(vm.configBytes())
 	}
-	if exec.cfg != nil {
-		size += int64(exec.configBytes())
-	}
-	return size + exec.tileSize()
+	return size + vm.tileSize()
 }
 
-func (exec *vectorMatmulExec) Free() {
-	if exec.engine != nil {
-		exec.engine.Close()
-		exec.engine = nil
+func (vm *vectorMatmul) Free() {
+	if vm.engine != nil {
+		vm.engine.Close()
+		vm.engine = nil
 	}
-	exec.freeTile()
-	exec.engineLease.Release()
-	exec.engineLease = nil
-	exec.engineTried = false
-	exec.aggExec.Free()
-	exec.state = nil
-	exec.releaseConfig()
+	vm.freeTile()
+	vm.engineLease.Release()
+	vm.engineLease = nil
+	vm.engineTried = false
+	vm.releaseConfig()
 }

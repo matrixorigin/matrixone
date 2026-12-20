@@ -27,6 +27,17 @@ from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 
+def _validate_mutation_clauses(joins, group_by, having, ctes=()):
+    """Reject query constraints that single-table UPDATE and DELETE would omit."""
+    if joins:
+        raise ValueError('Joined UPDATE/DELETE is not supported; use explicit SQL')
+    if group_by or having:
+        raise ValueError('UPDATE/DELETE does not support GROUP BY or HAVING; use explicit SQL')
+    if ctes:
+        # Without WITH, a CTE name may resolve to a physical table.
+        raise ValueError('UPDATE/DELETE with CTEs is not supported; use explicit SQL')
+
+
 class SQLClause(Enum):
     """SQL clause types"""
 
@@ -118,7 +129,7 @@ class MatrixOneSQLBuilder:
 
     # INSERT methods
     def insert_into(self, table_name: str) -> "MatrixOneSQLBuilder":
-        """Start a new INSERT operation with no pending rows."""
+        """Start an INSERT with no pending rows. Use reset() first to discard attached CTEs."""
         self._query_type = "INSERT"
         self._from_table = table_name
         self._insert_columns = []
@@ -176,9 +187,11 @@ class MatrixOneSQLBuilder:
 
     # UPDATE methods
     def update(self, table_name: str) -> "MatrixOneSQLBuilder":
-        """Start UPDATE operation"""
+        """Start a new UPDATE with no pending SET assignments, retaining row filters."""
         self._query_type = "UPDATE"
         self._from_table = table_name
+        self._update_set_columns = []
+        self._update_set_values = []
         return self
 
     def set(self, **kwargs) -> "MatrixOneSQLBuilder":
@@ -431,6 +444,10 @@ class MatrixOneSQLBuilder:
     # SQL building methods
     def build(self) -> Tuple[str, List[Any]]:
         """Build the final SQL query and return (sql, params)"""
+        if self._from_snapshot is not None and self._query_type != "SELECT":
+            raise ValueError("Snapshot queries are read-only")
+        if self._query_type in ("UPDATE", "DELETE"):
+            _validate_mutation_clauses(self._joins, self._group_by_columns, self._having_conditions, self._ctes)
         if self._query_type == "INSERT":
             return self._build_insert()
         elif self._query_type == "UPDATE":
@@ -512,6 +529,9 @@ class MatrixOneSQLBuilder:
         """Build INSERT query"""
         if not self._insert_values:
             raise ValueError("No values provided for INSERT")
+        # Omitting WITH can turn a CTE name into a physical table target.
+        if self._ctes:
+            raise ValueError("INSERT with CTEs is not supported. Use explicit SQL instead.")
 
         # Handle both dict and list formats
         if self._insert_columns and self._insert_values:
@@ -561,6 +581,13 @@ class MatrixOneSQLBuilder:
             sql = f"INSERT INTO {self._from_table} ({columns_str}) VALUES {values_str}"
             return sql, params
 
+    def _mutation_pagination(self) -> str:
+        offset = self._offset_count
+        # MatrixOne rejects even LIMIT n OFFSET 0 for single-table DML.
+        if offset is not None and (type(offset) is not int or offset != 0):
+            raise ValueError("UPDATE and DELETE do not support a nonzero offset")
+        return f" LIMIT {self._limit_count}" if self._limit_count is not None else ""
+
     def _build_update(self) -> Tuple[str, List[Any]]:
         """Build UPDATE query"""
         if not self._update_set_columns:
@@ -579,9 +606,7 @@ class MatrixOneSQLBuilder:
         sql = f"UPDATE {self._from_table} SET {set_clause} {where_clause}"
         if self._order_by_columns:
             sql += " ORDER BY " + ", ".join(self._order_by_columns)
-        if self._limit_count is not None:
-            sql += f" LIMIT {self._limit_count}"
-        return sql, params
+        return sql + self._mutation_pagination(), params
 
     def _build_delete(self) -> Tuple[str, List[Any]]:
         """Build DELETE query"""
@@ -595,9 +620,7 @@ class MatrixOneSQLBuilder:
         sql = f"DELETE FROM {self._from_table} {where_clause}"
         if self._order_by_columns:
             sql += " ORDER BY " + ", ".join(self._order_by_columns)
-        if self._limit_count is not None:
-            sql += f" LIMIT {self._limit_count}"
-        return sql, params
+        return sql + self._mutation_pagination(), params
 
     def build_with_parameter_substitution(self) -> str:
         """
@@ -782,6 +805,7 @@ def build_update_query(
     use_parameter_substitution: bool = False,
     order_by: Optional[List[str]] = None,
     limit: Optional[int] = None,
+    offset: Optional[int] = None,
 ) -> Union[str, Tuple[str, List[Any]]]:
     """
     Build UPDATE query using unified SQL builder.
@@ -795,6 +819,7 @@ def build_update_query(
         use_parameter_substitution: Whether to substitute parameters directly
         order_by: ORDER BY expressions
         limit: Maximum number of affected rows (zero affects no rows)
+        offset: Only zero or None is supported for mutations
 
     Returns:
 
@@ -806,6 +831,8 @@ def build_update_query(
         builder.order_by(*order_by)
     if limit is not None:
         builder.limit(limit)
+    if offset is not None:
+        builder.offset(offset)
 
     builder._add_where_conditions(where_conditions, where_params)
 
@@ -822,6 +849,7 @@ def build_delete_query(
     use_parameter_substitution: bool = False,
     order_by: Optional[List[str]] = None,
     limit: Optional[int] = None,
+    offset: Optional[int] = None,
 ) -> Union[str, Tuple[str, List[Any]]]:
     """
     Build DELETE query using unified SQL builder.
@@ -834,6 +862,7 @@ def build_delete_query(
         use_parameter_substitution: Whether to substitute parameters directly
         order_by: ORDER BY expressions
         limit: Maximum number of affected rows (zero affects no rows)
+        offset: Only zero or None is supported for mutations
 
     Returns:
 
@@ -845,6 +874,8 @@ def build_delete_query(
         builder.order_by(*order_by)
     if limit is not None:
         builder.limit(limit)
+    if offset is not None:
+        builder.offset(offset)
 
     builder._add_where_conditions(where_conditions, where_params)
 

@@ -27,8 +27,8 @@ import (
 
 var debugInstructionNames = map[vm.OpType]string{
 	vm.Top:                     "top",
-	vm.AdaptiveTop:             "adaptive top",
 	vm.VectorQuery:             "scalar vector query",
+	vm.MembershipCollect:       "membership collect",
 	vm.Limit:                   "limit",
 	vm.Merge:                   "merge",
 	vm.Order:                   "order",
@@ -84,6 +84,7 @@ var debugInstructionNames = map[vm.OpType]string{
 	vm.MultiUpdate:             "multi update",
 	vm.PostDml:                 "postdml",
 	vm.TableClone:              "table clone",
+	vm.LookupJoin:              "lookup join",
 }
 
 var debugMagicNames = map[magicType]string{

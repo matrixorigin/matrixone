@@ -704,10 +704,20 @@ func (d *DiskCache) dirCached(diskPath string) bool {
 // Delete makes entry name, held or not, unreadable at once and removes it after every
 // publication of it queued before; files already open stay readable.
 func (c *IndexFileCache) Delete(ctx context.Context, name string) error {
+	diskPath, err := c.disk.pathForDir(name)
+	if err != nil {
+		return err
+	}
+	release, err := c.disk.beginRetirements([]string{diskPath})
+	if err != nil {
+		return err
+	}
+	defer release()
 	diskPath, remove, err := c.clearEntry(name)
 	if err != nil {
 		return err
 	}
+	release()
 	return c.disk.pub.remove(ctx, diskPath, remove)
 }
 
@@ -731,9 +741,19 @@ func (d *DiskCache) removeEntry(diskPath string) error {
 		d.ranges.stale.Store(diskPath, diskPath)
 		return err
 	}
+	if d.retirements.has(diskPath) {
+		if err := d.syncRetirementAncestors(diskPath); err != nil {
+			d.ranges.stale.Store(diskPath, diskPath)
+			return err
+		}
+	}
 	d.ranges.stale.Delete(diskPath)
 	d.cache.Delete(context.Background(), diskPath)
-	return nil
+	// Unlike a range sweep, removal of the sole index directory proves
+	// that even pending evictions cannot expose an old physical entry.
+	return d.retirements.cleaned(diskPath, func(bool, bool) (bool, error) {
+		return !d.loadDeletes.isLoading() && !d.cache.Contains(diskPath), nil
+	})
 }
 
 // dirStale reports whether the entry directory at diskPath could not be removed.
@@ -745,7 +765,7 @@ func (d *DiskCache) dirStale(diskPath string) bool {
 // dirUnreadable reports whether the entry directory at diskPath is stale, or is the entry
 // of an object being deleted.
 func (d *DiskCache) dirUnreadable(diskPath string) bool {
-	return d.dirStale(diskPath) || d.pub.deleting(diskPath)
+	return d.dirStale(diskPath) || d.pub.deleting(diskPath) || d.retirements.has(diskPath)
 }
 
 // dropBroken drops entry name while seen, when set, is still what is at file of the
@@ -824,6 +844,11 @@ func (d *DiskCache) indexLoadedDir(ctx context.Context, e loadedDir) {
 	stripe := d.loadDeletes.stripe(e.path)
 	stripe.RLock()
 	defer stripe.RUnlock()
+	if d.retirements.has(e.path) {
+		d.ranges.markStale(e.path, e.path)
+		d.cache.SetOldest(ctx, e.path, struct{}{}, e.size)
+		return
+	}
 	if d.loadDeletes.has(e.path) {
 		return
 	}
@@ -1126,7 +1151,7 @@ func (d *DiskCache) putDir(ctx context.Context, diskPath string, files []IndexCa
 // kept unless it is stale.
 func (d *DiskCache) publishDir(ctx context.Context, diskPath, tmp string, files []IndexCacheFile, size int64, fc *fence) (written bool, err error) {
 	if existing, err := cacheDirSize(diskPath); err == nil {
-		if !d.dirStale(diskPath) && cacheDirHasFiles(diskPath, files) {
+		if !d.dirStale(diskPath) && !d.retirements.has(diskPath) && cacheDirHasFiles(diskPath, files) {
 			if _, ok := d.cache.Get(ctx, diskPath); !ok {
 				d.cache.Set(ctx, diskPath, struct{}{}, existing)
 			}
@@ -1140,10 +1165,12 @@ func (d *DiskCache) publishDir(ctx context.Context, diskPath, tmp string, files 
 		return false, err
 	}
 
-	for _, f := range files {
+	staged := make([]os.FileInfo, len(files))
+	for i, f := range files {
 		if err := d.syncPath(filepath.Join(tmp, f.Name)); err != nil {
 			return false, err
 		}
+		staged[i] = stagedFile(filepath.Join(tmp, f.Name))
 	}
 	if err := syncDir(tmp); err != nil {
 		return false, err
@@ -1192,6 +1219,9 @@ func (d *DiskCache) publishDir(ctx context.Context, diskPath, tmp string, files 
 		}
 		return false, err
 	}
+	for i, f := range files {
+		fadviseDontNeedPublished(filepath.Join(diskPath, f.Name), staged[i], 0, 0)
+	}
 
 	// An entry whose fence a delete tripped is removed, not indexed.
 	if !d.ranges.unstale(diskPath, fc) {
@@ -1200,6 +1230,14 @@ func (d *DiskCache) publishDir(ctx context.Context, diskPath, tmp string, files 
 	// a republished entry is the most recently used before its new size is accounted
 	if _, ok := d.cache.Get(ctx, diskPath); !ok || !d.cache.Replace(ctx, diskPath, struct{}{}, size) {
 		d.cache.Set(ctx, diskPath, struct{}{}, size)
+	}
+	if d.retirements.has(diskPath) {
+		if err := d.syncRetirementAncestors(diskPath); err != nil {
+			return false, err
+		}
+		if err := d.retirements.replaced(diskPath, fc); err != nil {
+			return false, err
+		}
 	}
 	return d.cache.Contains(diskPath), nil
 }
@@ -1211,11 +1249,7 @@ func (d *DiskCache) syncPath(path string) error {
 		return err
 	}
 	defer f.Close()
-	if err := d.fileSync(f); err != nil {
-		return err
-	}
-	fadviseDontNeed(f, 0, 0)
-	return nil
+	return d.fileSync(f)
 }
 
 func (d *DiskCache) createCacheTempDir(dir string) (string, error) {
@@ -1629,6 +1663,42 @@ func (s *S3FS) cachesIndexObjects() bool {
 	return s.indexFileCache != nil && s.diskCache != nil
 }
 
+// SharedMemoryCacheCapacity returns the current SHARED memory cache budget
+// in bytes, or zero if it is unavailable. Occupancy includes reusable data
+// and must not be subtracted from the budget.
+func SharedMemoryCacheCapacity(fs FileService) int64 {
+	if fs == nil {
+		return 0
+	}
+	shared, err := Get[FileService](fs, defines.SharedFileServiceName)
+	if err != nil {
+		return 0
+	}
+	var mem *MemCache
+	switch s := shared.(type) {
+	case *LocalFS:
+		mem = s.memCache
+	case *S3FS:
+		mem = s.memCache
+	}
+	if mem == nil {
+		return 0
+	}
+	return mem.cache.Capacity()
+}
+
+// PreferDiskForIndexObjects reports whether an estimated local working set
+// exceeds the dedicated whole-object cache but fits the ordinary disk cache.
+// Unknown sizes and configurations without both tiers keep their old policy.
+func PreferDiskForIndexObjects(fs FileService, size int64) bool {
+	if size <= 0 {
+		return false
+	}
+	s, err := Get[*S3FS](fs, defines.SharedFileServiceName)
+	return err == nil && s.cachesIndexObjects() &&
+		size > s.indexFileCache.disk.capacityFunc() && size <= s.diskCache.capacityFunc()
+}
+
 // indexObject reports whether policy marks a read of an object the index-file cache keeps.
 func (s *S3FS) indexObject(policy Policy) bool {
 	return policy.Any(IndexFileObject) && s.cachesIndexObjects()
@@ -1886,9 +1956,27 @@ func (s *S3FS) readIndexObject(ctx context.Context, vector *IOVector) error {
 // deleteIndexObjects makes the index-file cache's entries of the objects of filePaths
 // unreadable and has its publisher remove them without waiting for it; it may wait for
 // room in the publisher's queue until ctx ends.
-func (s *S3FS) deleteIndexObjects(ctx context.Context, filePaths []string) error {
+func (s *S3FS) deleteIndexObjects(ctx context.Context, filePaths []string, release func()) error {
 	if s.indexFileCache == nil {
 		return nil
+	}
+	if release == nil {
+		var keys []string
+		for _, filePath := range filePaths {
+			p, err := parseFilePathAtService(filePath, s.name)
+			if err != nil {
+				return err
+			}
+			if dir, ok := s.indexObjectDir(p.File); ok {
+				keys = append(keys, dir)
+			}
+		}
+		var err error
+		release, err = s.indexFileCache.disk.beginRetirements(keys)
+		if err != nil {
+			return err
+		}
+		defer release()
 	}
 	errs := make([]error, 0, len(filePaths))
 	diskPaths := make([]string, 0, len(filePaths))
@@ -1906,6 +1994,9 @@ func (s *S3FS) deleteIndexObjects(ctx context.Context, filePaths []string) error
 		}
 		diskPaths = append(diskPaths, diskPath)
 		removes = append(removes, remove)
+	}
+	if release != nil {
+		release()
 	}
 	for i, diskPath := range diskPaths {
 		s.indexFileCache.disk.pub.removeLater(ctx, diskPath, removes[i])

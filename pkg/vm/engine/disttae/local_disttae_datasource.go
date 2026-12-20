@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -37,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
@@ -106,6 +106,7 @@ type LocalDisttaeDataSource struct {
 	rangeSlice      objectio.BlockInfoSlice
 	pState          *logtailreplay.PartitionState
 
+	replay      replayFilter
 	memPKFilter *readutil.MemPKFilter
 	pStateRows  struct {
 		insIter logtailreplay.RowsIter
@@ -274,112 +275,29 @@ func (ls *LocalDisttaeDataSource) getBlockZMs(ctx context.Context) ([]index.ZM, 
 	}
 
 	def := ls.table.tableDef
-
-	// Find the column by name instead of using ColPos directly.
-	// In JOIN scenarios, ColPos points to the projection list position,
-	// not the table column position. We need to find the column by name.
-	var orderByColIDX int = -1
-	orderByColName := strings.ToLower(orderByCol.Col.Name)
-
-	// Extract column name from qualified name format (e.g., "db.table.column" -> "column")
-	// Use LastIndex to handle cases where column name itself might contain dots
-	if idx := strings.LastIndex(orderByColName, "."); idx >= 0 {
-		orderByColName = orderByColName[idx+1:]
-	}
-
-	// Validate RelPos: In JOIN scenarios, RelPos indicates which table the column belongs to.
-	// For LocalDisttaeDataSource, we typically only handle one table (RelPos=0 or -1).
-	// If RelPos > 0, it might indicate the column is from a joined table, which we can't handle here.
-	// However, in practice, ORDER BY columns from joined tables might still be processed,
-	// so we'll proceed but log a warning if RelPos seems inconsistent.
-	relPos := orderByCol.Col.RelPos
-	if relPos > 0 {
-		// This might be a column from a joined table, but we'll still try to find it
-		// in the current table definition as the column might have been projected.
-		logutil.Debug("getBlockZMs: ORDER BY column has RelPos > 0, might be from joined table",
-			zap.String("column", orderByCol.Col.Name),
-			zap.Int32("RelPos", relPos))
-	}
-
-	// First try to use Name2ColIndex if available (O(1) lookup)
-	// Note: Name2ColIndex keys should be lowercase according to proto definition
-	if def.Name2ColIndex != nil {
-		if colIdx, ok := def.Name2ColIndex[orderByColName]; ok {
-			if colIdx >= 0 && int(colIdx) < len(def.Cols) {
-				// Verify the found column's type matches the ORDER BY expression type
-				foundCol := def.Cols[colIdx]
-				if foundCol.Typ.Id == ls.OrderBy[0].Expr.Typ.Id {
-					orderByColIDX = int(foundCol.Seqnum)
-				} else {
-					logutil.Warn("getBlockZMs: type mismatch in Name2ColIndex lookup",
-						zap.String("column", orderByColName),
-						zap.Int32("foundType", foundCol.Typ.Id),
-						zap.Int32("expectedType", ls.OrderBy[0].Expr.Typ.Id))
-				}
-			}
-		}
-	}
-
-	// If Name2ColIndex is not available or lookup failed, search by name
-	if orderByColIDX == -1 {
-		for _, col := range def.Cols {
-			if strings.ToLower(col.Name) == orderByColName {
-				// Verify type match before using this column
-				if col.Typ.Id == ls.OrderBy[0].Expr.Typ.Id {
-					orderByColIDX = int(col.Seqnum)
-					break
-				} else {
-					logutil.Debug("getBlockZMs: found column by name but type mismatch, continuing search",
-						zap.String("column", orderByColName),
-						zap.Int32("foundType", col.Typ.Id),
-						zap.Int32("expectedType", ls.OrderBy[0].Expr.Typ.Id))
-				}
-			}
-		}
-	}
-
-	// Fallback to ColPos only if:
-	// 1. Name lookup completely failed
-	// 2. RelPos is 0 or -1 (indicating it's from the current table, not a joined table)
-	// 3. ColPos is within valid bounds
-	// This fallback is risky in JOIN scenarios, so we add extra validation
-	if orderByColIDX == -1 {
-		if relPos <= 0 && orderByCol.Col.ColPos >= 0 && int(orderByCol.Col.ColPos) < len(def.Cols) {
-			fallbackCol := def.Cols[int(orderByCol.Col.ColPos)]
-			// Verify type match before using fallback
-			if fallbackCol.Typ.Id == ls.OrderBy[0].Expr.Typ.Id {
-				orderByColIDX = int(fallbackCol.Seqnum)
-				logutil.Debug("getBlockZMs: using ColPos fallback",
-					zap.String("column", orderByCol.Col.Name),
-					zap.Int32("ColPos", orderByCol.Col.ColPos),
-					zap.String("foundColumn", fallbackCol.Name))
-			} else {
-				logutil.Warn("getBlockZMs: ColPos fallback type mismatch",
-					zap.String("column", orderByCol.Col.Name),
-					zap.Int32("ColPos", orderByCol.Col.ColPos),
-					zap.Int32("foundType", fallbackCol.Typ.Id),
-					zap.Int32("expectedType", ls.OrderBy[0].Expr.Typ.Id))
-			}
-		}
-	}
-
-	// If we still haven't found the column, return a plan error.
-	if orderByColIDX == -1 {
-		var availableCols []string
-		for _, col := range def.Cols {
-			availableCols = append(availableCols, fmt.Sprintf("%s(type=%d)", col.Name, col.Typ.Id))
-		}
-		return nil, nil, moerr.NewInternalErrorf(ctx,
-			"getBlockZMs: cannot find column for ORDER BY: name=%s, ColPos=%d, RelPos=%d, expectedType=%d, tableColsCount=%d, availableCols=%v",
-			orderByCol.Col.Name, orderByCol.Col.ColPos, relPos, ls.OrderBy[0].Expr.Typ.Id, len(def.Cols), availableCols)
-	}
-
 	sliceLen := ls.rangeSlice.Len()
 	blockZMS := make([]index.ZM, sliceLen)
 	// Null counts ride the same immutable metadata the zone maps come from
 	// (an upper bound of visible NULLs under any tombstone overlay), so the
 	// reader can honor a leading NULL placement without extra object reads.
 	blockNulls := make([]uint32, sliceLen)
+
+	// Only the name finds the column: ColPos counts the columns that the scan
+	// reads, and in a join those of the projection. A column that is not
+	// resolved leaves every zone map unknown, so that the scan reads all
+	// blocks. Another column's zone maps would drop rows.
+	pos, ok := sqlutil.ResolveTableColumn(def, orderByCol.Col.Name)
+	if !ok || int(pos) >= len(def.Cols) || def.Cols[pos].Typ.Id != ls.OrderBy[0].Expr.Typ.Id {
+		logutil.Warn("getBlockZMs: ORDER BY column not resolved, reading all blocks",
+			zap.String("table", def.Name),
+			zap.String("column", orderByCol.Col.Name),
+			zap.Int32("ColPos", orderByCol.Col.ColPos),
+			zap.Int32("RelPos", orderByCol.Col.RelPos),
+			zap.Int32("expectedType", ls.OrderBy[0].Expr.Typ.Id))
+		return blockZMS, blockNulls, nil
+	}
+	orderByColIDX := int(def.Cols[pos].Seqnum)
+
 	var objDataMeta objectio.ObjectDataMeta
 	var location objectio.Location
 	for i := ls.rangesCursor; i < sliceLen; i++ {
@@ -478,6 +396,7 @@ func (ls *LocalDisttaeDataSource) Close() {
 	ls.rc.prefetch.End()
 	ls.cachedBat = nil
 	ls.cachedSels.Free()
+	ls.replay = replayFilter{}
 	if ls.pStateRows.insIter != nil {
 		ls.pStateRows.insIter.Close()
 		ls.pStateRows.insIter = nil
@@ -1028,6 +947,77 @@ func (ls *LocalDisttaeDataSource) filterInMemUnCommittedInserts(
 	return nil
 }
 
+type replayFilter struct {
+	pred  readutil.ReplayInt32Equal
+	batch *logtailreplay.ReplayBatch
+	vec   *vector.Vector
+}
+
+func (ls *LocalDisttaeDataSource) HasReplayRows() bool {
+	return ls.iteratePhase == engine.InMem && ls.pState != nil && ls.pState.ApproxInMemRows() > 0
+}
+
+func (ls *LocalDisttaeDataSource) SetReplayPredicate(pred readutil.ReplayInt32Equal) {
+	ls.replay = replayFilter{pred: pred}
+}
+
+// Never report a layout error here. The normal path may hide this row
+// behind a workspace delete, or synthesize a historical missing column.
+func (r *replayFilter) rejects(e *logtailreplay.RowEntry) bool {
+	if e.Batch != r.batch {
+		r.batch = e.Batch
+		r.vec = e.Batch.Int32Column(r.pred.Seq, r.pred.Name)
+	}
+	if r.vec == nil || uint64(e.Offset) >= uint64(r.vec.Length()) {
+		return false
+	}
+	return r.vec.IsNull(uint64(e.Offset)) || vector.GetFixedAtNoTypeCheck[int32](r.vec, int(e.Offset)) != r.pred.Value
+}
+
+// The committed iterator already resolves in-memory committed deletes.
+// Check every remaining source used by ApplyTombstones for this scan.
+// A zero workspace prefix alone says nothing about flushed or raw deletes.
+func (ls *LocalDisttaeDataSource) hasUncommittedDeletes() bool {
+	if ls.category == engine.ShardingRemoteDataSource && ls.extraTombstones != nil {
+		return true
+	}
+	memory := ls.tombstonePolicy&engine.Policy_SkipUncommitedInMemory == 0
+	files := ls.tombstonePolicy&engine.Policy_SkipUncommitedS3 == 0
+	if !memory && !files {
+		return false
+	}
+	txn := ls.table.getTxn()
+	id := ls.table.tableId
+	if memory && ls.txnOffset > 0 {
+		txn.Lock()
+		has := len(ls.workspaceDeleteEntriesLocked()) != 0
+		txn.Unlock()
+		if has {
+			return true
+		}
+	}
+	if files {
+		t := &txn.flushedTombstones
+		t.mu.RLock()
+		has := len(t.tables[id]) != 0
+		t.mu.RUnlock()
+		if has {
+			return true
+		}
+	}
+	if memory {
+		d := txn.deletedBlocks
+		if d == nil {
+			return false
+		}
+		d.RLock()
+		has := len(d.offsets[id]) != 0
+		d.RUnlock()
+		return has
+	}
+	return false
+}
+
 func (ls *LocalDisttaeDataSource) filterInMemCommittedInserts(
 	ctx context.Context,
 	colTypes []types.Type,
@@ -1049,6 +1039,7 @@ func (ls *LocalDisttaeDataSource) filterInMemCommittedInserts(
 	if v := ctx.Value(defines.ReaderSummaryKey{}); v != nil {
 		summaryBuf = v.(*bytes.Buffer)
 	}
+	filter := ls.replay.pred.Name != "" && summaryBuf == nil
 	if ls.pStateRows.insIter == nil {
 		switch {
 		case ls.memPKFilter.Valid():
@@ -1060,6 +1051,8 @@ func (ls *LocalDisttaeDataSource) filterInMemCommittedInserts(
 				ls.memPKFilter.ClusterKeyTS(),
 				ls.memPKFilter.ClusterKeyDescriptor(),
 				ls.memPKFilter.ClusterKeySpecs())
+		case filter:
+			ls.pStateRows.insIter = ls.pState.NewPrunedRowsIter(ls.ctx, ls.snapshotTS, ls.replay.pred)
 		default:
 			ls.pStateRows.insIter = ls.pState.NewRowsIter(ls.snapshotTS, nil, false)
 		}
@@ -1113,32 +1106,51 @@ func (ls *LocalDisttaeDataSource) filterInMemCommittedInserts(
 		delInFile int
 	)
 
+	checkDeletes := ls.pState.ApproxInMemRows() > 0 && ls.hasUncommittedDeletes()
+
 	for goNext && outBatch.Vecs[0].Length() < int(objectio.BlockMaxRows) {
 		for outBatch.Vecs[0].Length() < int(objectio.BlockMaxRows) {
 			if goNext = ls.pStateRows.insIter.Next(); !goNext {
+				if filter {
+					if err := ls.ctx.Err(); err != nil {
+						return err
+					}
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
 				break
 			}
 
 			entry := ls.pStateRows.insIter.Entry()
-			b, o := entry.RowID.Decode()
 			scan++
-
-			// The one-row selection reuses row's words across entries.
-			if row.Len() <= int64(o) {
-				if err = row.InitWithSize(max(int64(o)+1, int64(objectio.BlockMaxRows)), ls.mp.Base()); err != nil {
-					return err
+			if filter {
+				if scan%1024 == 0 && ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if ls.replay.rejects(entry) {
+					continue
 				}
 			}
-			row.Add(uint64(o))
-			if err = ls.ApplyTombstones(ls.ctx, b, &row, applyPolicy); err != nil {
-				return err
-			}
-			visible := row.Contains(uint64(o))
-			row.Remove(uint64(o))
-			if !visible {
-				continue
-			}
+			if checkDeletes {
+				b, o := entry.RowID.Decode()
 
+				// The one-row selection reuses row's words across entries.
+				if row.Len() <= int64(o) {
+					if err = row.InitWithSize(max(int64(o)+1, int64(objectio.BlockMaxRows)), ls.mp.Base()); err != nil {
+						return err
+					}
+				}
+				row.Add(uint64(o))
+				if err = ls.ApplyTombstones(ls.ctx, b, &row, applyPolicy); err != nil {
+					return err
+				}
+				visible := row.Contains(uint64(o))
+				row.Remove(uint64(o))
+				if !visible {
+					continue
+				}
+			}
 			// apply bf filter on committed entries
 			if ls.memPKFilter.HasBF && ls.memPKFilter.BFSeqNum != -1 {
 				bfSeq := uint16(ls.memPKFilter.BFSeqNum)
@@ -1235,7 +1247,7 @@ func (ls *LocalDisttaeDataSource) filterInMemCommittedInserts(
 		summaryBuf.WriteString(fmt.Sprintf("[PScan] scan:%d, inserted:%d, delInFile:%d, outBatchRowCnt: %v\n", scan, inserted, delInFile, outBatch.RowCount()))
 	}
 
-	if outBatch.RowCount()-inputRowCnt == 1 {
+	if !filter && outBatch.RowCount()-inputRowCnt == 1 {
 		// found one row in InMemCommitted for the pk equal, record it
 		ls.memPKFilter.RecordExactHit()
 	}
@@ -1378,6 +1390,12 @@ func (ls *LocalDisttaeDataSource) applyWorkspaceEntryDeletes(
 	deletedRows *objectio.Bitmap,
 ) {
 
+	// Only the reader's writes[:txnOffset] can contribute entry deletes.
+	// Raw row IDs and flushed tombstones are independent checks in the caller.
+	if ls.txnOffset == 0 {
+		return
+	}
+
 	// may have locked in `filterInMemUnCommittedInserts`
 	if !ls.rc.WorkspaceLocked {
 		ls.table.getTxn().Lock()
@@ -1387,6 +1405,9 @@ func (ls *LocalDisttaeDataSource) applyWorkspaceEntryDeletes(
 	// A bitmap or a multi-row scan can consume the existing batches directly.
 	pointRead := deletedRows == nil && rows != nil && rows.Count() == 1
 	blockEntries := ls.workspaceDeleteEntriesForBlockLocked(bid)
+	if len(blockEntries) == 0 {
+		return
+	}
 	if pointRead {
 		offset64, _ := rows.First()
 		if offset64 >= 1<<32 {
@@ -1919,7 +1940,11 @@ func (ls *LocalDisttaeDataSource) prefetchBlocks(
 
 		// prefetch blk data
 		var err error
-		if isPrefetcher && size > 0 {
+		if skip, needMeta := readutil.SparseDataPrefetch(ctx, blk); needMeta {
+			err = ioutil.PrefetchMeta(ls.table.proc.Load().GetService(), ls.fs, blk.MetaLocation())
+		} else if skip {
+			continue
+		} else if isPrefetcher && size > 0 {
 			err = prefetcher.PrefetchObject(ctx, fileservice.ObjectPrefetch{
 				FilePath: blk.MetaLocation().Name().String(),
 				Size:     size, Due: due, Reads: idx - first, Blocks: blocks, Scan: ls.rc.prefetch.Scan(),

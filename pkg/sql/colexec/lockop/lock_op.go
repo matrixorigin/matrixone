@@ -265,6 +265,11 @@ func callSkipLocked(
 			accepted.Add(uint64(rowIdx))
 		}
 
+		if accepted.IsEmpty() && !input.Last() && result.Status != vm.ExecStop {
+			// An all-skipped batch must not look like EOF to LIMIT or any other
+			// downstream operator. Pull another candidate batch instead.
+			continue
+		}
 		output, err := input.Dup(proc.Mp())
 		if err != nil {
 			return result, err
@@ -274,12 +279,6 @@ func callSkipLocked(
 			return result, err
 		}
 		result.Batch = output
-		if accepted.IsEmpty() && !input.Last() && result.Status != vm.ExecStop {
-			output.Clean(proc.Mp())
-			// An all-skipped batch must not look like EOF to LIMIT or any other
-			// downstream operator. Pull another candidate batch instead.
-			continue
-		}
 		lockOp.ctr.skipLockedOutput = output
 		return result, nil
 	}
@@ -314,6 +313,12 @@ func callNonBlocking(
 			}
 			return result, lockOp.ctr.retryError
 		}
+		// A feedback round marker bypasses row locking.
+		// If a retry is pending, a read past it would wait on this same round.
+		if result.Batch.Last() {
+			return result, lockOp.ctr.retryError
+		}
+
 		if !result.Batch.IsEmpty() {
 			lockOp.ctr.lockCount += int64(result.Batch.RowCount())
 			if err := performLock(result.Batch, proc, lockOp, analyzer, -1); err != nil {
@@ -775,6 +780,19 @@ func LockSharedRowsWithoutWidening(
 	})
 }
 
+// LockSharedRowsForSnapshotRefresh acquires the supplied keys without widening
+// the request and accepts an RC snapshot refresh before the caller reads them.
+// A covering lock already held by the transaction is sufficient. The caller
+// must verify the rows under the same transaction.
+func LockSharedRowsForSnapshotRefresh(
+	eng engine.Engine, proc *process.Process, rel engine.Relation, tableID uint64,
+	bat *batch.Batch, idx int32, pkType types.Type, group uint32,
+) error {
+	return lockRows(eng, proc, rel, tableID, bat, idx, pkType, false, LockOptions{
+		mode: lock.LockMode_Shared, group: group, reuseOwnedRange: true,
+	})
+}
+
 // LockRowsWithWaitPolicy uses the existing row-lock path with a request-local policy.
 func LockRowsWithWaitPolicy(
 	eng engine.Engine, proc *process.Process, rel engine.Relation, tableID uint64,
@@ -1010,6 +1028,7 @@ func doLock(
 	lockTimeout := lockWaitTimeout(proc, txnOp)
 	if lockWaitDeadline > 0 || lockTimeout > 0 {
 		options, err = applyLockWaitDeadline(
+			ctx,
 			options,
 			lockWaitDeadline,
 			lockTimeout,
@@ -1423,11 +1442,15 @@ func refreshLockWaitOptions(options lock.LockOptions) (lock.LockOptions, error) 
 }
 
 func applyLockWaitDeadline(
+	ctx context.Context,
 	options lock.LockOptions,
 	absoluteDeadline int64,
 	lockWaitTimeout time.Duration,
 	now time.Time,
 ) (lock.LockOptions, error) {
+	if shared := process.SequenceLockDeadline(ctx, now, lockWaitTimeout); shared > 0 && (absoluteDeadline <= 0 || shared < absoluteDeadline) {
+		absoluteDeadline = shared
+	}
 	options.LockWaitDeadline = absoluteDeadline
 	if lockWaitTimeout > 0 {
 		sessionDeadline := now.Add(lockWaitTimeout).UnixNano()
@@ -1474,7 +1497,9 @@ func canRetryLock(
 	err error,
 	retryState *lockRetryState,
 ) bool {
-	if ctx.Err() != nil || !isRetryLockError(err) {
+	// A fence is terminal even when the first lock never reached the
+	// transaction client's confirmed lock table list.
+	if ctx.Err() != nil || !isRetryLockError(err) || moerr.IsLockTableBindChangedForFencedTxn(err) {
 		return false
 	}
 	if !shouldBypassHeldLockTableCheck(err) &&
@@ -1549,7 +1574,8 @@ func getRetryWaitDuration(err error, retryState *lockRetryState) (time.Duration,
 	}
 
 	now := time.Now()
-	if isBoundedRetryLockError(err) && retryState.backendRetryDeadline.IsZero() {
+	first := retryState.backendRetryDeadline.IsZero()
+	if isBoundedRetryLockError(err) && first {
 		retryState.backendRetryDeadline = now.Add(defaultMaxWaitTimeOnRetryBackendLock)
 	}
 	if retryState.backendRetryDeadline.IsZero() {
@@ -1570,6 +1596,11 @@ func getRetryWaitDuration(err error, retryState *lockRetryState) (time.Duration,
 			return remaining, true
 		}
 		return lockRetryMemoryBackoff, true
+	}
+	// One immediate attempt on a known replacement. Further changes use
+	// the original deadline and backoff, even if the route keeps moving.
+	if first && err == lockservice.ErrLockRouteRefreshed {
+		return 0, true
 	}
 	if remaining < defaultWaitTimeOnRetryLock {
 		return remaining, true

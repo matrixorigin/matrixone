@@ -23,6 +23,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -195,7 +196,11 @@ func (d *diskObjectStorage) Read(ctx context.Context, key string, min *int64, ma
 
 	reader, err := readObjectRange(f, key, min, max)
 	if err != nil {
-		return nil, err
+		info, statErr := f.Stat()
+		if min == nil || !errors.Is(err, syscall.EINVAL) || statErr != nil || !info.Mode().IsRegular() || *min <= info.Size() {
+			return nil, err
+		}
+		reader, err = strings.NewReader(""), nil
 	}
 
 	adviseOffset := int64(0)
@@ -258,7 +263,12 @@ func (d *diskObjectStorage) stage(ctx context.Context, key string, r io.Reader, 
 		counter.FileService.S3.Put.Add(1)
 	}, d.perfCounterSets...)
 
-	tempFile, err := os.CreateTemp(d.path, "*.mofstemp")
+	var tempFile *os.File
+	if exclusiveWrite(ctx) {
+		tempFile, err = newExclusiveStage(d.path, key)
+	} else {
+		tempFile, err = os.CreateTemp(d.path, "*.mofstemp")
+	}
 	if err != nil {
 		return "", err
 	}
@@ -289,7 +299,6 @@ func (d *diskObjectStorage) stage(ctx context.Context, key string, r io.Reader, 
 	if err := tempFile.Sync(); err != nil {
 		return "", err
 	}
-	fadviseDontNeed(tempFile, 0, 0)
 	if err := tempFile.Close(); err != nil {
 		return "", err
 	}
@@ -297,11 +306,11 @@ func (d *diskObjectStorage) stage(ctx context.Context, key string, r io.Reader, 
 	return tempFile.Name(), nil
 }
 
-// publish moves the file stage wrote at tempPath to key.
+// publish takes ownership of tempPath on entry, including on failure.
 func (d *diskObjectStorage) publish(ctx context.Context, key, tempPath string) (err error) {
-	renamed := false
+	owned := true
 	defer func() {
-		if !renamed {
+		if owned {
 			if removeErr := os.Remove(tempPath); removeErr != nil && !os.IsNotExist(removeErr) {
 				err = errors.Join(err, removeErr)
 			}
@@ -311,18 +320,16 @@ func (d *diskObjectStorage) publish(ctx context.Context, key, tempPath string) (
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil && !os.IsExist(err) {
 		return err
 	}
+	staged := stagedFile(tempPath)
 	if exclusiveWrite(ctx) {
-		if err := os.Link(tempPath, path); err != nil {
-			if os.IsExist(err) {
-				return moerr.NewFileAlreadyExistsNoCtx(key)
-			}
-			return err
-		}
-		return nil
+		owned = false
+		err = publishExclusive(tempPath, path, key)
+	} else if err = os.Rename(tempPath, path); err == nil {
+		owned = false
 	}
-	if err := os.Rename(tempPath, path); err != nil {
+	if err != nil {
 		return err
 	}
-	renamed = true
+	fadviseDontNeedPublished(path, staged, 0, 0)
 	return nil
 }

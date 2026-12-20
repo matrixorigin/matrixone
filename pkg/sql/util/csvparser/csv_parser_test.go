@@ -200,6 +200,44 @@ func TestTPCHMultiBytes(t *testing.T) {
 	}
 }
 
+// With block size 1 the parser reads five bytes at a time. Put part of a
+// token at the end of a block and follow it with enough data to overwrite
+// the unread prefix on refill. Larger blocks exercise the same input unsplit.
+func TestCSVReadBlockLookahead(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cfg   CSVConfig
+		input string
+		want  [][]string
+	}{
+		{"separator", CSVConfig{FieldsTerminatedBy: "，"}, "aaa，bbbb\n", [][]string{{"aaa", "bbbb"}}},
+		{"no final newline", CSVConfig{FieldsTerminatedBy: "，"}, "aaa，bbbb", [][]string{{"aaa", "bbbb"}}},
+		{"partial prefix at EOF", CSVConfig{FieldsTerminatedBy: "，"}, "aaa\xef\xbc", [][]string{{"aaa\xef\xbc"}}},
+		{"shared prefix", CSVConfig{FieldsTerminatedBy: "🤔", FieldsEnclosedBy: "🌚"}, "🌚a🤔b🌚🤔c\n", [][]string{{"a🤔b", "c"}}},
+		{"doubled quote", CSVConfig{FieldsTerminatedBy: ",", FieldsEnclosedBy: "🌚"}, "🌚abcd🌚🌚more🌚\n", [][]string{{"abcd🌚more"}}},
+		{"line terminator", CSVConfig{FieldsTerminatedBy: ",", LinesTerminatedBy: "🌚"}, "a,b🌚c,d🌚", [][]string{{"a", "b"}, {"c", "d"}}},
+		{"comment", CSVConfig{FieldsTerminatedBy: ",", Comment: "#!"}, "abc\n#!ignored\nlast\n", [][]string{{"abc"}, {"last"}}},
+	} {
+		for _, size := range []int64{1, 2, ReadBlockSize} {
+			t.Run(fmt.Sprintf("%s/block=%d", tc.name, size), func(t *testing.T) {
+				parser, err := NewCSVParser(&tc.cfg, strings.NewReader(tc.input), size, false)
+				require.NoError(t, err)
+				for _, want := range tc.want {
+					row, err := parser.Read(nil)
+					require.NoError(t, err)
+					require.Len(t, row, len(want))
+					for i, value := range want {
+						require.Equal(t, value, row[i].Val)
+					}
+				}
+				_, err = parser.Read(nil)
+				require.ErrorIs(t, err, io.EOF)
+				require.Equal(t, int64(len(tc.input)), parser.Pos())
+			})
+		}
+	}
+}
+
 func TestRejectNULFieldDelimiter(t *testing.T) {
 	cfg := CSVConfig{FieldsTerminatedBy: "\000"}
 	parser, err := NewCSVParser(&cfg, strings.NewReader(""), int64(ReadBlockSize), false)

@@ -42,6 +42,7 @@ import (
 type DMLDeleteRuntimeCoordinatorStore interface {
 	CatalogByNameGetter
 	DMLCommitWorkflowStore
+	publishJobStore
 }
 
 type DMLDeleteSnapshotIDFunc func(time.Time, *api.TableMetadata) int64
@@ -208,6 +209,7 @@ func (f DMLDeleteRuntimeCoordinatorFactory) newCoordinator(ctx context.Context, 
 		ParquetOptions:    parquetOptions,
 		ParquetOptionsErr: parquetOptionsErr,
 		Workflow:          workflow,
+		publishStore:      f.opts.Store,
 		Catalog:           catalogReq,
 		TableLocation:     tableMeta.Location,
 		FormatVersion:     tableMeta.FormatVersion,

@@ -135,6 +135,29 @@ printf 'authoritative\n'
 [[ "$MODE" != test-failure ]] || exit 7
 `
 
+// A whole-package job is ordered by the sum of its profiled roots, so a root
+// with a fixture hint (fourth field) must count like one without.
+func TestPooledPackageProfileCost(t *testing.T) {
+	t.Parallel()
+	script := `source ./run_ut.sh UT
+UT_RACE_COST_PROFILE="$CASE_DIR/profile.tsv"
+printf '%s\n' '# comment' \
+ $'example/a\tTestPlain\t100' \
+ $'example/a\tTestSingle\t20\tsingle-cn' \
+ $'example/a\tTestDual\t3\tdual-cn' \
+ $'example/a\tTestUnknownHint\t4000\tthree-cn' \
+ $'example/a\tTestZero\t0' \
+ $'example/b\tTestOther\t50000\tsingle-cn' > "$UT_RACE_COST_PROFILE"
+[[ "$(pooled_package_profile_cost example/a)" == $'123\t3' ]] || exit 90
+[[ "$(pooled_package_profile_cost example/missing)" == $'0\t0' ]] || exit 91
+UT_RACE_COST_PROFILE="$CASE_DIR/absent.tsv"
+[[ "$(pooled_package_profile_cost example/a)" == $'0\t0' ]] || exit 92
+`
+	if out, err := scheduleHarness(t, script); err != nil {
+		t.Fatalf("pooled package profile cost: %v\n%s", err, out)
+	}
+}
+
 func TestEmbeddedOrdinaryPoolKeepsEveryPackage(t *testing.T) {
 	t.Parallel()
 	mock := `#!/bin/bash
@@ -149,7 +172,7 @@ case "$1" in
    printf '%s\t%s\nmissing_test.go\n' "$CASE_DIR/package-$leaf" "$package"
    exit 0
   fi
-  if [[ "$MODE" == testmain && "$leaf" == upgrade ]]; then
+  if [[ ( "$MODE" == testmain || "$MODE" == pooled-testmain ) && "$leaf" == upgrade ]] || [[ "$MODE" == batch-testmain && "$leaf" == dml ]]; then
    printf 'func TestMain() {}\n' > "$CASE_DIR/package-$leaf/fixture_test.go"
   else
    printf 'package fixture\n' > "$CASE_DIR/package-$leaf/fixture_test.go"
@@ -164,6 +187,8 @@ case "$1" in
    while [[ "$1" != -o ]]; do shift; done
    if [[ "$MODE" == bad-inventory && "$leaf" == upgrade ]]; then
     printf '#!/bin/bash\nprintf "TestA\\nTestA\\n"\n' > "$2"
+   elif [[ "$leaf" == issues ]]; then
+    printf '#!/bin/bash\nprintf "TestA\\nTestB\\nTestC\\nTestD\\nTestE\\nTestF\\nTestG\\nTestH\\n"\n' > "$2"
    else
     printf '#!/bin/bash\nprintf "TestA\\nTestB\\nTestC\\nTestD\\n"\n' > "$2"
    fi
@@ -171,11 +196,22 @@ case "$1" in
    chmod +x "$2"
    exit 0
   fi
-  touch "$CASE_DIR/fallback"
+  if [[ "$MODE" == unknown-* ]]; then
+   [[ " $* " == *' -p 1 '* && -z "${MO_TEST_CLUSTER_ADMISSION_POOL_SIZE:-}" ]] || exit 110
+   root=github.com/matrixorigin/matrixone/pkg/tests
+   [[ "$*" == *" -timeout 17m $root/unknown $root/other" ]] || exit 111
+   [[ $(wc -l < "$CASE_DIR/events") == 6 ]] || exit 112
+   mkdir "$CASE_DIR/exclusive" || exit 113
+   [[ "$MODE" != unknown-failure ]] || exit 7
+  else
+   touch "$CASE_DIR/fallback"
+  fi
   printf '{"Action":"pass","Package":"fallback"}\n'
   exit 0 ;;
  tool)
-  [[ "$2" == test2json && "$MO_TEST_CLUSTER_ADMISSION_POOL_SIZE" == 4 && "$GOMAXPROCS" == 2 ]] || exit 91
+  # The batched pool uses five slots; the whole-package fallback keeps four.
+  [[ "$2" == test2json && ( "$MO_TEST_CLUSTER_ADMISSION_POOL_SIZE" == 5 || "$MO_TEST_CLUSTER_ADMISSION_POOL_SIZE" == 4 ) && "$GOMAXPROCS" == 2 ]] || exit 91
+  printf '%s\n' "${GOGC:-unset}" >> "$CASE_DIR/gogc"
   package=""; selector=""
   while (( $# )); do
    if [[ "$1" == *.test ]]; then
@@ -186,7 +222,7 @@ case "$1" in
   done
   [[ -n "$package" && -n "$selector" ]] || exit 92
   printf '%s %s\n' "$package" "$selector" >> "$CASE_DIR/events"
-  if [[ "$MODE" == failure && "$package" == */upgrade && "$selector" == *TestA* ]]; then
+  if [[ ( "$MODE" == failure || "$MODE" == unknown-pool-failure ) && "$package" == */upgrade && "$selector" == *TestA* ]]; then
    printf '{"Action":"fail","Package":"%s"}\n' "$package"
    exit 7
   fi
@@ -195,7 +231,7 @@ case "$1" in
 esac
 exit 93
 `
-	for _, mode := range []string{"success", "with-batches", "testmain", "missing-source", "bad-inventory", "inventory-timeout", "low-disk", "goflags", "env-failure", "metadata-failure", "build-failure", "unknown-package", "failure"} {
+	for _, mode := range []string{"success", "with-batches", "batch-testmain", "pooled-testmain", "pooled-inventory-timeout", "pooled-late-deadline", "testmain", "missing-source", "bad-inventory", "inventory-timeout", "low-disk", "goflags", "env-failure", "metadata-failure", "build-failure", "unknown-package", "unknown-failure", "unknown-pool-failure", "failure"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			script := `source ./run_ut.sh UT
@@ -204,32 +240,68 @@ trap handle_ut_termination TERM
 UT_PARALLEL=8 OSTYPE_PREFIX=linux UT_EMBEDDED_BATCHES=4 UT_EMBEDDED_PACKAGE_PARALLEL=4
 UT_PREBUILD_MIN_FREE_KB=1 UT_TIMEOUT=17 TAGS=matrixone_test
 scope=$'github.com/matrixorigin/matrixone/pkg/tests/upgrade\ngithub.com/matrixorigin/matrixone/pkg/tests/arrowload\ngithub.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn'
-if [[ "$MODE" == with-batches ]]; then
+if [[ "$MODE" == batch-testmain || "$MODE" == pooled-testmain || "$MODE" == pooled-inventory-timeout || "$MODE" == pooled-late-deadline ]]; then
  scope+=$'\ngithub.com/matrixorigin/matrixone/pkg/tests/dml\ngithub.com/matrixorigin/matrixone/pkg/tests/sqlintegration'
+fi
+if [[ "$MODE" == pooled-inventory-timeout ]]; then
+ function run_race_inventory_with_deadline() { deadline=1; return 124; }
+fi
+if [[ "$MODE" == pooled-late-deadline ]]; then
+ # Discovery succeeds, but the pool reaches the upgrade batches only after
+ # the time a discovery-based deadline would allow. They must still run.
+ eval "$(declare -f run_race_inventory_with_deadline | sed '1s/^run_race_inventory_with_deadline/discover_race_inventory/')"
+ function run_race_inventory_with_deadline() { discover_race_inventory "$@" || return; deadline=1; }
+fi
+if [[ "$MODE" == with-batches ]]; then
+ scope+=$'\ngithub.com/matrixorigin/matrixone/pkg/tests/dml\ngithub.com/matrixorigin/matrixone/pkg/tests/sqlintegration\ngithub.com/matrixorigin/matrixone/pkg/tests/issues'
+ # One measured dml root outweighs every other job: its batch starts first.
+ UT_RACE_COST_PROFILE="$CASE_DIR/profile.tsv"
+ printf 'github.com/matrixorigin/matrixone/pkg/tests/dml\tTestC\t900000\n' > "$UT_RACE_COST_PROFILE"
 elif [[ "$MODE" == low-disk ]]; then
  function df() { printf 'Filesystem 1024-blocks Used Available Capacity Mounted\nmock 1 1 0 100%% /\n'; }
 elif [[ "$MODE" == goflags ]]; then
  export GOFLAGS='-run=TestA'
-elif [[ "$MODE" == unknown-package ]]; then
- scope+=$'\ngithub.com/matrixorigin/matrixone/pkg/tests/unknown'
+elif [[ "$MODE" == unknown-* ]]; then
+ scope+=$'\ngithub.com/matrixorigin/matrixone/pkg/tests/unknown\ngithub.com/matrixorigin/matrixone/pkg/tests/other'
 elif [[ "$MODE" == inventory-timeout ]]; then
  function run_race_inventory_with_deadline() { deadline=1; return 124; }
 fi
 : > "$CASE_DIR/events"
+# run_tests owns these; the pooled path runs the engine wave while it links.
+shard_engine=1 engine_package=example/engine engine_race_parallel=3
+if [[ "$MODE" == success ]]; then UT_ENGINE_DURING_PREBUILD=0; fi
+function run_engine_stage() {
+ ENGINE_STAGE_DONE=1
+ [[ -n "$CLUSTER_PREBUILD_JOB_PID" && "$1 $2" == "example/engine 3" ]] || return 2
+ # No pooled test process has started yet.
+ [[ ! -s "$CASE_DIR/events" ]] || return 3
+ printf 'engine\n' >> "$CASE_DIR/engine"
+}
 status=0
 run_embedded_tests "$scope" || status=$?
-if [[ "$MODE" == failure ]]; then [[ "$status" == 1 ]] || exit 94
-elif [[ "$MODE" == inventory-timeout ]]; then [[ "$status" == 124 ]] || exit 104
+if [[ "$MODE" == with-batches || "$MODE" == pooled-testmain ]]; then
+ [[ "$(cat "$CASE_DIR/engine" 2>/dev/null)" == engine ]] || exit 121
+elif [[ "$MODE" == success ]]; then
+ [[ ! -e "$CASE_DIR/engine" ]] || exit 122
+fi
+if [[ "$MODE" == unknown-* ]]; then [[ -d "$CASE_DIR/exclusive" ]] || exit 114; fi
+if [[ "$MODE" == failure || "$MODE" == unknown-pool-failure ]]; then [[ "$status" == 1 ]] || exit 94
+elif [[ "$MODE" == unknown-failure ]]; then [[ "$status" != 0 ]] || exit 115
+elif [[ "$MODE" == inventory-timeout || "$MODE" == pooled-inventory-timeout ]]; then [[ "$status" == 124 ]] || exit 104
 else [[ "$status" == 0 ]] || exit 95; fi
-if [[ "$MODE" == low-disk || "$MODE" == goflags || "$MODE" == env-failure || "$MODE" == metadata-failure || "$MODE" == build-failure || "$MODE" == unknown-package ]]; then
+if [[ "$MODE" == low-disk || "$MODE" == goflags || "$MODE" == env-failure || "$MODE" == metadata-failure || "$MODE" == build-failure ]]; then
  [[ -f "$CASE_DIR/fallback" && ! -s "$CASE_DIR/events" ]] || exit 96
 else
  [[ ! -e "$CASE_DIR/fallback" ]] || exit 97
+ # An unclassified owner runs alone through go test after the measured pool.
+ if [[ "$MODE" == unknown-* ]]; then
+  [[ $(grep -c '/unknown ' "$CASE_DIR/events") == 0 ]] || exit 111
+ fi
  [[ $(grep -c '/multicn ' "$CASE_DIR/events") == 1 && $(grep -c '/arrowload ' "$CASE_DIR/events") == 1 ]] || exit 98
- if [[ "$MODE" == inventory-timeout ]]; then
+ if [[ "$MODE" == inventory-timeout || "$MODE" == pooled-inventory-timeout ]]; then
   [[ $(grep -c '/upgrade ' "$CASE_DIR/events") == 0 ]] || exit 105
   grep -q 'shared test timeout exhausted before batch execution' "$UT_REPORT" || exit 106
- elif [[ "$MODE" == testmain || "$MODE" == missing-source || "$MODE" == bad-inventory ]]; then
+ elif [[ "$MODE" == testmain || "$MODE" == pooled-testmain || "$MODE" == missing-source || "$MODE" == bad-inventory ]]; then
   [[ $(grep -c '/upgrade ' "$CASE_DIR/events") == 1 ]] || exit 99
   grep -Fxq 'github.com/matrixorigin/matrixone/pkg/tests/upgrade .*' "$CASE_DIR/events" || exit 100
  else
@@ -239,11 +311,36 @@ else
   done
  fi
 fi
+if [[ "$MODE" == pooled-testmain ]]; then
+ # Only upgrade falls back to one job; the batched packages keep their batches.
+ [[ $(grep -c '/dml ' "$CASE_DIR/events") == 4 && $(grep -c '/sqlintegration ' "$CASE_DIR/events") == 4 ]] || exit 117
+fi
+if [[ "$MODE" == pooled-inventory-timeout ]]; then
+ # Every discovery expired: no batched package starts or runs whole.
+ [[ $(grep -c -E '/(dml|sqlintegration) ' "$CASE_DIR/events") == 0 ]] || exit 118
+fi
+if [[ "$MODE" == batch-testmain ]]; then
+ # An audited package that gained a TestMain still runs, as one pooled job.
+ grep -Fxq 'github.com/matrixorigin/matrixone/pkg/tests/dml .*' "$CASE_DIR/events" || exit 115
+ [[ $(grep -c '/dml ' "$CASE_DIR/events") == 1 && $(grep -c '/sqlintegration ' "$CASE_DIR/events") == 4 ]] || exit 116
+fi
 if [[ "$MODE" == with-batches ]]; then
  for leaf in dml sqlintegration; do
   grep -q "event=finish stage=embedded-prebuild label=.*/$leaf status=0 " "$UT_CHECKPOINT" || exit 107
   [[ $(grep -c "/$leaf " "$CASE_DIR/events") == 4 ]] || exit 108
  done
+ # The audited packages share the ordinary pool; no sequential package phase.
+ ! grep -q 'label=batched embedded-cluster race-test package' "$UT_CHECKPOINT" || exit 112
+ grep -q 'event=start stage=embedded label=github.com/matrixorigin/matrixone/pkg/tests/dml status= detail=package_index=0 ' "$UT_CHECKPOINT" || exit 113
+ grep -Fxq 'github.com/matrixorigin/matrixone/pkg/tests/dml ^(TestC)$' "$CASE_DIR/events" || exit 114
+ # pkg/tests/issues joins the pool as eight batches, one root each here.
+ [[ $(grep -c '/issues ' "$CASE_DIR/events") == 8 ]] || exit 123
+ # Pooled batch processes trade a little GC CPU for a lower memory peak.
+ [[ -s "$CASE_DIR/gogc" ]] && ! grep -qvFx 50 "$CASE_DIR/gogc" || exit 119
+fi
+if [[ "$MODE" == success ]]; then
+ # Without batched packages the pool keeps the default collector.
+ ! grep -qvFx unset "$CASE_DIR/gogc" || exit 120
 fi
 [[ -z "$CURRENT_UT_PID$CLUSTER_PREBUILD_JOB_PID$PREBUILT_RACE_REPORT$CLUSTER_PREBUILD_DIR" ]] || exit 103
 `

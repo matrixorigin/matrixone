@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/dml"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/model"
@@ -69,6 +70,59 @@ func (f *transactionalFakeExec) ExecTxn(ctx context.Context, fn func(SQLExecutor
 	return fn(f)
 }
 
+type ambiguousPublishExec struct {
+	fakeExec
+	cancel     context.CancelFunc
+	calls      int
+	cleanupErr error
+}
+
+func (e *ambiguousPublishExec) ExecTxn(ctx context.Context, fn func(SQLExecutor) error) error {
+	e.calls++
+	if e.calls > 1 && e.cleanupErr != nil {
+		return e.cleanupErr
+	}
+	if e.calls == 2 {
+		return moerr.NewInternalError(ctx, "injected transient cleanup transaction failure")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := fn(&e.fakeExec); err != nil {
+		return err
+	}
+	if e.calls == 1 {
+		e.cancel()
+		return moerr.NewTxnUnknown(ctx, "publish-admission")
+	}
+	return nil
+}
+
+func TestInsertPublishJobRetriesCompensationAfterCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	job := model.PublishJob{
+		JobID: "job-1", TargetCatalogID: 7, TargetNamespace: "sales", TargetTable: "orders",
+		Status: "running", Version: 1,
+	}
+	exec := &ambiguousPublishExec{cancel: cancel}
+	token, err := NewDAO(exec).AdmitPublishJob(ctx, job)
+	require.Empty(t, token)
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.NotNil(t, moerr.FindTxnUnknown(err))
+	require.ErrorContains(t, err, "publish-admission")
+	require.NotContains(t, err.Error(), "cleanup transaction failure")
+	require.Equal(t, 3, exec.calls)
+	require.Len(t, exec.sqls, 4)
+	require.Equal(t, exec.sqls[0], exec.sqls[2])
+	require.Contains(t, exec.sqls[0], "for update")
+	require.Contains(t, exec.sqls[3], "job_id = 'job-1' and admission_token = ")
+	_, predicate, found := strings.Cut(exec.sqls[3], "admission_token = ")
+	token, _, _ = strings.Cut(predicate, " and status")
+	require.True(t, found)
+	require.Contains(t, exec.sqls[1], token)
+}
+
 type zeroAffectedExec struct {
 	fakeExec
 }
@@ -76,6 +130,41 @@ type zeroAffectedExec struct {
 func (f *zeroAffectedExec) Exec(ctx context.Context, sql string) (uint64, error) {
 	f.sqls = append(f.sqls, sql)
 	return 0, nil
+}
+
+func TestAdmitPublishJobRetainsAdmissionAndCleanupErrors(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cleanupErr := moerr.NewInternalError(ctx, "cleanup transaction failed")
+	exec := &ambiguousPublishExec{cancel: cancel, cleanupErr: cleanupErr}
+	job := model.PublishJob{
+		JobID: "job-1", TargetCatalogID: 7, TargetNamespace: "sales", TargetTable: "orders",
+		Status: "running", Version: 1,
+	}
+
+	token, err := NewDAO(exec).AdmitPublishJob(ctx, job)
+	require.Empty(t, token)
+	require.NotNil(t, moerr.FindTxnUnknown(err))
+	require.ErrorIs(t, err, cleanupErr)
+	require.ErrorContains(t, err, "clean up unacknowledged Iceberg publish admission")
+	require.Equal(t, 4, exec.calls)
+}
+
+func TestFinishPublishJobRetryChecksTerminalPayload(t *testing.T) {
+	ctx := context.Background()
+	job := model.PublishJob{
+		JobID: "job-1", TargetCatalogID: 7, TargetNamespace: "sales", TargetTable: "orders",
+		SnapshotID: "45", CommitID: "commit-45", RowCount: 2, FileCount: 1, Status: "committed",
+	}
+	exec := &zeroAffectedExec{fakeExec{row: staticRow{values: []any{uint64(1)}}}}
+	dao := NewDAO(exec)
+	require.NoError(t, dao.FinishPublishJob(ctx, job, "admission-1"))
+	require.Contains(t, exec.sqls[0], "status = 'running' and version = 1")
+	require.Contains(t, exec.sqls[1], "admission_token = 'admission-1' and version = 2 and snapshot_id <=> '45' and commit_id <=> 'commit-45' and row_count = 2 and file_count = 1 and status = 'committed' and error_category <=> null")
+	exec.row = staticRow{values: []any{uint64(0)}}
+	require.ErrorContains(t, dao.FinishPublishJob(ctx, job, "admission-1"), "ICEBERG_COMMIT_CONFLICT")
+	require.NoError(t, dao.RemoveRunningPublishJob(ctx, job, "admission-1"))
+	require.Contains(t, exec.sqls[len(exec.sqls)-1], "status = 'running' and version = 1")
 }
 
 func TestDAOOptimisticUpdateRejectsVersionConflict(t *testing.T) {

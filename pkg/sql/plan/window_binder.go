@@ -38,7 +38,7 @@ import (
 type windowFuncExprBinder interface {
 	BindExpr(tree.Expr, int32, bool) (*plan.Expr, error)
 	bindFuncExprImplByAstExpr(string, []tree.Expr, int32) (*plan.Expr, error)
-	bindPreparedNumericFuncExpr(string, []tree.Expr, int32) (*plan.Expr, error)
+	bindPreparedNumericFuncExpr(string, []tree.Expr, int32, bool) (*plan.Expr, error)
 	bindPreparedWindowFrameBound(tree.Expr, *plan.Type) (*plan.Expr, error)
 	bindYearPreparedWindowFrameBound(tree.Expr, *plan.Type, bool) (*plan.Expr, error)
 	makeFrameConstValue(tree.Expr, *plan.Type) (*plan.Expr, error)
@@ -46,6 +46,8 @@ type windowFuncExprBinder interface {
 	mysqlSpecialOrderKey(*plan.Expr, *plan.Type) (*plan.Expr, error)
 	GetContext() context.Context
 	GetProcess() *process.Process
+	isUdaCall(string) (bool, error)
+	bindUdaCall(string, *tree.FuncExpr, int32) (*plan.Expr, error)
 }
 
 const maxWindowsPerQueryBlock = 127
@@ -185,6 +187,8 @@ func findNestedWindowFuncName(expr tree.Expr) (string, bool) {
 	switch e := expr.(type) {
 	case nil:
 		return "", false
+	case *tree.ValueOf:
+		return findNestedWindowFuncName(e.Call)
 	case *tree.FuncExpr:
 		if e.WindowSpec != nil {
 			return windowFuncAstName(e), true
@@ -1386,9 +1390,29 @@ func rangeFrameBoundType(orderType plan.Type) *plan.Type {
 }
 
 func bindWindowFuncExpr(b windowFuncExprBinder, ctx *BindContext, funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
-	if astExpr.Type == tree.FUNC_TYPE_DISTINCT &&
-		!strings.EqualFold(funcName, NameQuantileExactWeighted) {
-		return nil, moerr.NewNYI(b.GetContext(), "DISTINCT in window function")
+	distinct := astExpr.Type == tree.FUNC_TYPE_DISTINCT
+	scalarDistinct := distinct && !strings.EqualFold(funcName, NameQuantileExactWeighted)
+	if scalarDistinct {
+		switch strings.ToLower(funcName) {
+		case "count", "sum", "avg":
+		default:
+			return nil, moerr.NewNYI(b.GetContext(), "DISTINCT in window function")
+		}
+		if len(astExpr.Exprs) != 1 {
+			return nil, moerr.NewNYI(b.GetContext(), "DISTINCT in window function")
+		}
+		switch arg := astExpr.Exprs[0].(type) {
+		case *tree.Tuple:
+			return nil, moerr.NewNYI(b.GetContext(), "DISTINCT in window function")
+		case *tree.NumVal:
+			if arg.ValType == tree.P_star {
+				return nil, moerr.NewNYI(b.GetContext(), "DISTINCT in window function")
+			}
+		case *tree.UnresolvedName:
+			if arg.Star {
+				return nil, moerr.NewNYI(b.GetContext(), "DISTINCT in window function")
+			}
+		}
 	}
 
 	if err := validateCountArgs(b.GetContext(), funcName, astExpr); err != nil {
@@ -1442,16 +1466,31 @@ func bindWindowFuncExpr(b windowFuncExprBinder, ctx *BindContext, funcName strin
 	}
 
 	// window function
-	windowFunc, err := b.bindPreparedNumericFuncExpr(funcName, windowArgs, depth)
+	isUda, err := b.isUdaCall(funcName)
 	if err != nil {
 		return nil, err
 	}
-	// quantileExactWeighted is the one DISTINCT window aggregate: the
-	// design contract admits the combination, and constructWindow reads
-	// the distinct bit out of the bound function exactly like the group
-	// aggregate path (having_binder.go) records it.
-	if astExpr.Type == tree.FUNC_TYPE_DISTINCT {
+	var windowFunc *plan.Expr
+	if isUda {
+		windowFunc, err = b.bindUdaCall(funcName, astExpr, depth)
+	} else {
+		windowFunc, err = b.bindPreparedNumericFuncExpr(funcName, windowArgs, depth, distinct)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if distinct {
 		if f := windowFunc.GetF(); f != nil {
+			if scalarDistinct {
+				if len(f.Args) != 1 || f.Args[0].Typ.Id == int32(types.T_tuple) {
+					return nil, moerr.NewNYI(b.GetContext(), "DISTINCT in window function")
+				}
+				functionID, _ := function.DecodeOverloadID(f.Func.Obj)
+				f.Args[0], err = normalizeDistinctAggArgument(b.GetContext(), functionID, f.Args[0])
+				if err != nil {
+					return nil, err
+				}
+			}
 			f.Func.Obj = int64(uint64(f.Func.Obj) | function.Distinct)
 		}
 	}
@@ -1494,6 +1533,11 @@ func bindWindowFuncExpr(b windowFuncExprBinder, ctx *BindContext, funcName strin
 	// typed decay shape and the event-time ORDER BY rules (§7).
 	if function.GetFunctionIsWinEwmFunByName(strings.ToLower(funcName)) {
 		if err := validateEwmWindowCallSignatures(b.GetContext(), funcName, windowFunc, w); err != nil {
+			return nil, err
+		}
+	}
+	if !isUda {
+		if err := SplitAggregateConfig(b.GetContext(), windowFunc.GetF()); err != nil {
 			return nil, err
 		}
 	}
@@ -1690,6 +1734,8 @@ func hasWindowFrameParam(expr tree.Expr) bool {
 	case *tree.Subquery:
 		// A frame bound cannot be folded through a subquery safely.
 		return true
+	case *tree.ValueOf:
+		return hasWindowFrameParam(expr.Call)
 	case *tree.FuncExpr:
 		return hasWindowFrameParamInExprs(expr.Exprs) || hasWindowFrameParamInOrderBy(expr.OrderBy)
 	case *tree.ExprList:

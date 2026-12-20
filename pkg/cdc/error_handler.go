@@ -41,16 +41,9 @@ func ClassifyRetryableError(err error) (retryable, classified bool) {
 	if errors.Is(err, context.Canceled) || IsOwnerFenceLostError(err) {
 		return false, true
 	}
-	var code uint16
-	var native *moerr.Error
-	if errors.As(err, &native) {
-		code = native.ErrorCode()
-	} else {
-		code, _ = retry.MySQLErrorCode(err)
-	}
 	// MO preserves these internal codes over the MySQL protocol. Keep one
 	// decision for both transports, including local client shutdown.
-	switch code {
+	switch cdcBackendErrorCode(err) {
 	case moerr.ErrClientClosed, moerr.ErrStreamClosed,
 		1044, 1045, 1142, 1143, 1227, moerr.ErrNotSupported:
 		return false, true
@@ -72,6 +65,15 @@ func ClassifyRetryableError(err error) (retryable, classified bool) {
 		return true, true
 	}
 	return false, false
+}
+
+func cdcBackendErrorCode(err error) uint16 {
+	var native *moerr.Error
+	if errors.As(err, &native) {
+		return native.ErrorCode()
+	}
+	code, _ := retry.MySQLErrorCode(err)
+	return code
 }
 
 // Error handling constants

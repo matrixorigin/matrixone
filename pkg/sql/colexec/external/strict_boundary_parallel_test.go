@@ -172,8 +172,13 @@ func TestStrictParallelProofRanges(t *testing.T) {
 			ctx, cancel := context.WithTimeout(p.Ctx, 10*time.Second)
 			defer cancel()
 			p.Ctx = ctx
-			got, err := ReadFileOffset(p, 3, size, cols)
+			got, proof, err := ReadFileOffsetWithProof(p, 3, size, cols, nil)
 			require.NoError(t, err)
+			if tc.fallback {
+				require.Nil(t, proof, "sequential replay produces the same number of ranges")
+			} else {
+				require.NotNil(t, proof)
+			}
 			require.Equal(t, want, got)
 			requireStrictRangesEqual(t, p, tc.data, got)
 			require.Empty(t, ordinary.stages)
@@ -198,6 +203,230 @@ func TestStrictParallelProofRanges(t *testing.T) {
 				require.Equal(t, []int64{baselineStarts[0], baselineStarts[2]}, unbounded)
 				require.Equal(t, 2, windows)
 			}
+		})
+	}
+}
+
+func TestStrictParallelProofReuse(t *testing.T) {
+	allowStrictProofTestWorkers(t)
+	data := strictProofTestCSV()
+	cols := strictTextCols(2)
+	const header = int64(len(strictProofTestHeader))
+	for _, start := range []int64{0, header} {
+		name := "without IGNORE"
+		if start != 0 {
+			name = "with IGNORE"
+		}
+		t.Run(name, func(t *testing.T) {
+			p, _, first := strictProofTestParam(t, data, start)
+			ranges, proof, err := ReadFileOffsetWithProof(p, 3, int64(len(data)), cols, nil)
+			require.NoError(t, err)
+			require.NotNil(t, proof)
+			require.Len(t, ranges, 6)
+			first.requireClosed(t)
+			want := append([]int64(nil), ranges...)
+			ranges[1]++
+
+			p, ordinary, retry := strictProofTestParam(t, data, start)
+			got, replacement, err := ReadFileOffsetWithProof(p, 3, int64(len(data)), cols, proof)
+			require.NoError(t, err)
+			require.Nil(t, replacement)
+			require.Equal(t, want, got)
+			require.Empty(t, ordinary.stages)
+			require.Equal(t, 2, retry.heads)
+			require.Len(t, retry.reads, 1)
+			require.Zero(t, retry.reads[0].start)
+			wantSize := int64(1)
+			if start != 0 {
+				wantSize = strictProofStartLimit
+			}
+			require.Equal(t, wantSize, retry.reads[0].size)
+			retry.requireClosed(t)
+		})
+	}
+}
+
+func TestStrictParallelProofReuseRevalidatesInputs(t *testing.T) {
+	allowStrictProofTestWorkers(t)
+	data := strictProofTestCSV()
+	size := int64(len(data))
+	p, _, _ := strictProofTestParam(t, data, 0)
+	cols := strictTextCols(2)
+	_, proof, err := ReadFileOffsetWithProof(p, 3, size, cols, nil)
+	require.NoError(t, err)
+	require.NotNil(t, proof)
+
+	t.Run("reader count", func(t *testing.T) {
+		p, _, retry := strictProofTestParam(t, data, 0)
+		got, _, err := ReadFileOffsetWithProof(p, 2, size, cols, proof)
+		require.NoError(t, err)
+		require.Len(t, got, 4)
+		require.Greater(t, len(retry.reads), 1)
+		retry.requireClosed(t)
+	})
+
+	t.Run("column metadata is captured by value", func(t *testing.T) {
+		p, _, retry := strictProofTestParam(t, data, 0)
+		cols[0].Typ.Width++
+		got, _, err := ReadFileOffsetWithProof(p, 3, size, cols, proof)
+		require.NoError(t, err)
+		require.Len(t, got, 6)
+		require.Greater(t, len(retry.reads), 1)
+		retry.requireClosed(t)
+	})
+}
+
+func TestStrictParallelProofReuseRevalidatesObject(t *testing.T) {
+	allowStrictProofTestWorkers(t)
+	data := strictProofTestCSV()
+	size, cols := int64(len(data)), strictTextCols(2)
+	p, _, first := strictProofTestParam(t, data, 0)
+	first.identity.VersionID = ""
+	want, proof, err := ReadFileOffsetWithProof(p, 3, size, cols, nil)
+	require.NoError(t, err)
+	require.NotNil(t, proof)
+
+	t.Run("same-size current object between generations", func(t *testing.T) {
+		row := strings.Repeat("y", 255) + "|42\n"
+		body := strings.Repeat(row, (len(data)-len(strictProofTestHeader)-4)/len(row))
+		replacement := strictProofTestHeader + body + strings.Repeat("z", len(data)-len(strictProofTestHeader)-len(body)-3) + "|42"
+		p, ordinary, retry := strictProofTestParam(t, replacement, 0)
+		retry.identity.ETag = `"etag-2"`
+		got, nextProof, err := ReadFileOffsetWithProof(p, 3, size, cols, proof)
+		require.NoError(t, err)
+		require.Nil(t, nextProof)
+		require.NotEqual(t, want, got)
+		requireStrictRangesEqual(t, p, replacement, got)
+		require.Empty(t, ordinary.stages)
+		require.Equal(t, 2, retry.heads)
+		require.Greater(t, len(retry.reads), 1)
+		retry.requireClosed(t)
+	})
+
+	t.Run("same ETag with a new version in initial HEAD", func(t *testing.T) {
+		p, ordinary, retry := strictProofTestParam(t, data, 0)
+		got, _, err := ReadFileOffsetWithProof(p, 3, size, cols, proof)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		require.Empty(t, ordinary.stages)
+		require.Equal(t, 2, retry.heads)
+		require.Greater(t, len(retry.reads), 1)
+		retry.requireClosed(t)
+	})
+
+	t.Run("same ETag gains a version in final HEAD", func(t *testing.T) {
+		p, ordinary, retry := strictProofTestParam(t, data, 0)
+		retry.identity.VersionID = ""
+		retry.head = func(n int) (fileservice.ObjectIdentity, error) {
+			i := retry.identity
+			if n == 2 {
+				i.VersionID = "appeared"
+			}
+			return i, nil
+		}
+		got, _, err := ReadFileOffsetWithProof(p, 3, size, cols, proof)
+		require.ErrorIs(t, err, fileservice.ErrObjectChanged)
+		require.Nil(t, got)
+		require.Empty(t, ordinary.stages)
+		require.Equal(t, 2, retry.heads)
+		require.Len(t, retry.reads, 1)
+		retry.requireClosed(t)
+	})
+
+	t.Run("capture declines a version appearing in final HEAD", func(t *testing.T) {
+		p, ordinary, fs := strictProofTestParam(t, data, 0)
+		fs.identity.VersionID = ""
+		fs.head = func(n int) (fileservice.ObjectIdentity, error) {
+			i := fs.identity
+			if n == 2 {
+				i.VersionID = "appeared"
+			}
+			return i, nil
+		}
+		got, newProof, err := ReadFileOffsetWithProof(p, 3, size, cols, nil)
+		require.NoError(t, err)
+		require.Nil(t, newProof)
+		require.Equal(t, want, got)
+		require.Empty(t, ordinary.stages)
+		require.Equal(t, 2, fs.heads)
+		fs.requireClosed(t)
+	})
+}
+
+func TestStrictParallelProofReuseConditionalProbe(t *testing.T) {
+	allowStrictProofTestWorkers(t)
+	data := strictProofTestCSV()
+	size, cols := int64(len(data)), strictTextCols(2)
+	p, _, _ := strictProofTestParam(t, data, 0)
+	want, proof, err := ReadFileOffsetWithProof(p, 3, size, cols, nil)
+	require.NoError(t, err)
+	require.NotNil(t, proof)
+	fault := errors.New("transient read error")
+	for _, tc := range []struct {
+		name         string
+		openErr      error
+		readErr      error
+		finalHeadErr error
+		wantErr      error
+		wantOrdinary bool
+		wantHeads    int
+		wantReplay   bool
+		cancel       bool
+	}{
+		{name: "body with unsupported open", openErr: moerr.NewNotSupportedNoCtx("If-Match"), wantOrdinary: true, wantHeads: 1},
+		{name: "body with object change", openErr: fileservice.ErrObjectChanged, wantErr: fileservice.ErrObjectChanged, wantHeads: 1},
+		{name: "generation error with last byte", readErr: fileservice.ErrObjectChanged, wantErr: fileservice.ErrObjectChanged, wantHeads: 1},
+		{name: "transient error with last byte", readErr: fault, wantReplay: true, wantHeads: 2},
+		{name: "inconclusive final HEAD", finalHeadErr: fault, wantOrdinary: true, wantHeads: 2},
+		{name: "cancellation precedes observed change", openErr: fileservice.ErrObjectChanged, cancel: true, wantErr: context.Canceled, wantHeads: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, ordinary, retry := strictProofTestParam(t, data, 0)
+			ctx, cancel := context.WithCancel(p.Ctx)
+			defer cancel()
+			p.Ctx = ctx
+			retry.configure = func(_ context.Context, call strictProofTestRead) error {
+				if call.size != 1 {
+					return nil
+				}
+				if tc.cancel {
+					cancel()
+				}
+				if tc.readErr != nil {
+					call.reader.Reader = boundaryReadFunc(func(p []byte) (int, error) {
+						p[0] = 'x'
+						return 1, tc.readErr
+					})
+				}
+				return tc.openErr
+			}
+			retry.head = func(n int) (fileservice.ObjectIdentity, error) {
+				if n == 2 && tc.finalHeadErr != nil {
+					return fileservice.ObjectIdentity{}, tc.finalHeadErr
+				}
+				return retry.identity, nil
+			}
+			got, nextProof, err := ReadFileOffsetWithProof(p, 3, size, cols, proof)
+			require.Nil(t, nextProof)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Nil(t, got)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+			}
+			if tc.wantOrdinary {
+				require.NotEmpty(t, ordinary.stages)
+			} else {
+				require.Empty(t, ordinary.stages)
+			}
+			if tc.wantReplay {
+				require.Greater(t, len(retry.reads), 1)
+			} else {
+				require.Len(t, retry.reads, 1)
+			}
+			require.Equal(t, tc.wantHeads, retry.heads)
+			retry.requireClosed(t)
 		})
 	}
 }
@@ -427,4 +656,136 @@ func TestStrictParallelProofBudget(t *testing.T) {
 	require.False(t, strictProofFits(guess, target, target+h, attempt))
 	attempt.calls = strictProbeMaxRecords
 	require.False(t, strictProofFits(guess, target, target+h+1, attempt))
+}
+
+func TestStrictWindowProof(t *testing.T) {
+	allowStrictProofTestWorkers(t)
+	const limit = 128 << 10
+	const guess = 2 << 20
+	// Literal JSON quotes are not field openers. The two worker windows
+	// each cover one block, with a one-byte overlap at their seam.
+	row := strings.Repeat("x", 244) + `{"a":12}|42` + "\n"
+	require.Len(t, row, 256)
+	data := strings.Repeat(row, 2*guess/len(row))
+	const target = guess + 256
+	cols := strictTextCols(2)
+	p, ordinary, fs := strictProofTestParam(t, data, 0)
+	p.CSVRecordLimit = limit
+	got, proof, err := ReadFileOffsetWithProof(p, 2, int64(len(data)), cols, nil)
+	require.NoError(t, err)
+	require.NotNil(t, proof)
+	require.Equal(t, []int64{0, target, target, -1}, got)
+	requireStrictRangesEqual(t, p, data, got)
+	require.Empty(t, ordinary.stages)
+	fs.requireClosed(t)
+	var total int
+	for _, read := range fs.reads {
+		total += read.reader.bytes
+	}
+	require.Less(t, total, limit+strictProbeSoftBytes, "must not replay from byte zero")
+
+	for _, tc := range []struct {
+		name     string
+		position int
+	}{
+		{"first byte", target - limit - 2},
+		{"worker seam", target - limit - 2 + limit/2},
+		{"just before guess", guess - 256},
+		{"oversized", guess - limit - 256},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Put a legal-looking two-field row inside a quoted field. The
+			// opening quote is immediately after a field separator.
+			before := data[:tc.position-1] + "|\"" + strings.Repeat("x", guess-tc.position-1)
+			input := before + row + "\"|42\n" + data[target+5:]
+			p, _, fs := strictProofTestParam(t, input, 0)
+			p.CSVRecordLimit = limit
+			p.Parallel = true
+			ranges, err := ReadFileOffset(p, 2, int64(len(input)), cols)
+			require.NoError(t, err)
+			fs.requireClosed(t)
+			if tc.name == "oversized" || tc.name == "first byte" {
+				end := ranges[1]
+				if end < 0 {
+					end = int64(len(input))
+				}
+				parser, err := newCSVLoadParser(p, strings.NewReader(input[:end]))
+				require.NoError(t, err)
+				for err == nil {
+					_, err = parser.Read(nil)
+				}
+				require.ErrorContains(t, err, "largest-entry-limit")
+				return
+			}
+			require.Equal(t, []int64{0, -1}, ranges)
+			requireStrictRangesEqual(t, p, input, ranges)
+		})
+	}
+}
+
+func TestStrictWindowChecks(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		ok          bool
+	}{
+		{"literal", "x\"abc\nxyz", true},
+		{"separator", "|\"abc\nxyz", false},
+		{"line start", "\n\"abc\nxyz", false},
+		{"buffer seam", strings.Repeat("x", 64<<10) + "|\"abc\nxyz", false},
+		{"escaped LF", "abc\\\nxyz", false},
+		{"CRLF", "abc\r\nxyz", false},
+		{"restart BOM", "abc\n\ufeff", false},
+		{"not LF", "abc|xyz", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkStrictWindow(t.Context(), strings.NewReader(tc.input), '|', int64(len(tc.input)-1), true)
+			if tc.ok {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, errStrictBoundaryUnverified)
+			}
+		})
+	}
+}
+
+func TestStrictWindowFailure(t *testing.T) {
+	allowStrictProofTestWorkers(t)
+	data := strictProofTestCSV()
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"short read", io.ErrUnexpectedEOF},
+		{"object replaced", fileservice.ErrObjectChanged},
+		{"canceled", context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _, fs := strictProofTestParam(t, data, int64(len(strictProofTestHeader)))
+			p.CSVRecordLimit = 128 << 10
+			ctx, cancel := context.WithCancel(p.Ctx)
+			defer cancel()
+			p.Ctx = ctx
+			var injected atomic.Bool
+			fs.configure = func(_ context.Context, call strictProofTestRead) error {
+				if call.size == p.CSVRecordLimit/2+1 && injected.CompareAndSwap(false, true) {
+					if tc.err == context.Canceled {
+						cancel()
+					}
+					call.reader.readErr = tc.err
+				}
+				return nil
+			}
+			got, err := ReadFileOffset(p, 3, int64(len(data)), strictTextCols(2))
+			require.True(t, injected.Load())
+			fs.requireClosed(t)
+			if tc.err == io.ErrUnexpectedEOF {
+				require.NoError(t, err)
+				require.Len(t, got, 6)
+				requireStrictRangesEqual(t, p, data, got)
+			} else {
+				require.ErrorIs(t, err, tc.err)
+				require.Nil(t, got)
+			}
+		})
+	}
 }

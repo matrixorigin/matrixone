@@ -32,19 +32,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestGetNodeBasicInfoAdaptiveTop(t *testing.T) {
-	for _, verbose := range []bool{false, true} {
-		node := &plan2.Node{NodeType: plan2.Node_ADAPTIVE_TOP, NodeId: 3}
-		got, err := NewNodeDescriptionImpl(node).GetNodeBasicInfo(context.Background(),
-			&ExplainOptions{Format: EXPLAIN_FORMAT_TEXT, Verbose: verbose})
-		require.NoError(t, err)
-		require.Contains(t, got, "Adaptive Top")
-		if verbose {
-			require.Contains(t, got, "[3]")
-		}
-	}
-}
-
 func TestGetNodeBasicInfoScalarVectorQuery(t *testing.T) {
 	for _, tc := range []struct {
 		kind plan2.Node_NodeType
@@ -1071,15 +1058,16 @@ func TestExplainOrderedGroupConcat(t *testing.T) {
 						Expr: &plan2.Expr_Col{Col: &plan2.ColRef{Name: "tw.k"}},
 					},
 				},
-				AggConfigType: plan2.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
-				AggConfig: []byte{
-					1,
-					0, 0, 0, 1,
-					0, 0, 0, 1,
-					byte(plan2.OrderBySpec_DESC | plan2.OrderBySpec_NULLS_FIRST),
-					0, 0, 0, 1,
-					'~',
-				},
+				AggConfig: &plan2.AggregateConfig{Kind: &plan2.AggregateConfig_GroupConcat{
+					GroupConcat: &plan2.GroupConcatConfig{
+						Separator:      "~",
+						ConcatArgCount: 1,
+						Order: []*plan2.AggregateOrderKey{{
+							ArgIndex: 1,
+							Flag:     uint32(plan2.OrderBySpec_DESC | plan2.OrderBySpec_NULLS_FIRST),
+						}},
+					},
+				}},
 			}
 			buf := bytes.NewBuffer(nil)
 			err := explainOrderedGroupConcat(ctx, fn, &ExplainOptions{}, buf)
@@ -1096,8 +1084,10 @@ func TestExplainOrderedGroupConcat(t *testing.T) {
 		err := explainOrderedGroupConcat(
 			ctx,
 			&plan2.Function{
-				Func:      &plan2.ObjectRef{ObjName: "group_concat", Obj: ordinaryID},
-				AggConfig: []byte{1},
+				Func: &plan2.ObjectRef{ObjName: "group_concat", Obj: ordinaryID},
+				AggConfig: &plan2.AggregateConfig{Kind: &plan2.AggregateConfig_GroupConcat{
+					GroupConcat: &plan2.GroupConcatConfig{Separator: ","},
+				}},
 			},
 			&ExplainOptions{},
 			bytes.NewBuffer(nil),
@@ -1112,13 +1102,13 @@ func TestExplainOrderedGroupConcat(t *testing.T) {
 			ctx,
 			&plan2.Function{
 				Func: &plan2.ObjectRef{ObjName: "group_concat", Obj: ordinaryID},
-				AggConfig: []byte{
-					1,
-					0, 0, 0, 1,
-					0, 0, 0, 1,
-					byte(plan2.OrderBySpec_ASC),
-					0, 0, 0, 0,
-				},
+				Args: []*plan2.Expr{plan.MakePlan2Float64ConstExprWithType(1)},
+				AggConfig: &plan2.AggregateConfig{Kind: &plan2.AggregateConfig_GroupConcat{
+					GroupConcat: &plan2.GroupConcatConfig{
+						ConcatArgCount: 1,
+						Order:          []*plan2.AggregateOrderKey{{ArgIndex: 1}},
+					},
+				}},
 			},
 			&ExplainOptions{},
 			bytes.NewBuffer(nil),
@@ -1153,7 +1143,10 @@ func TestExplainOrderedPercentile(t *testing.T) {
 			require.NoError(t, err)
 			fn := &plan2.Function{
 				Func: &plan2.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: tc.fn},
-				Args: []*plan2.Expr{value, percentile}, AggConfig: []byte{tc.desc},
+				Args: []*plan2.Expr{value},
+				AggConfig: &plan2.AggregateConfig{Kind: &plan2.AggregateConfig_Percentile{
+					Percentile: &plan2.PercentileConfig{Fraction: percentile, Descending: tc.desc == 1, WithinGroup: true},
+				}},
 			}
 			buf := bytes.NewBuffer(nil)
 			require.NoError(t, explainOrderedPercentile(ctx, fn, &ExplainOptions{}, buf))
