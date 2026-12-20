@@ -98,9 +98,13 @@ type graphPatternPlanner struct {
 	offsets   []int           // first position of each path
 	domains   map[string]*graphVariableDomain
 	paths     map[string]bool // declared path variables
-	searches  map[graphSearchKey]*graphSearch
-	ctes      []*tree.CTE // of the searches
-	exprs     *graphExprPlan
+	where     tree.Expr       // the graph predicate, without the moved conditions
+	// startFilters holds, by the position of its start vertex, the predicates a
+	// path search starts with.
+	startFilters map[int]graphStartFilter
+	searches     map[graphSearchKey]*graphSearch
+	ctes         []*tree.CTE // of the searches
+	exprs        *graphExprPlan
 }
 
 // graphAssignments maps each named variable to its element table during
@@ -445,7 +449,7 @@ func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssign
 			}
 			local.vars[name] = v
 		}
-		if el.Where != nil && !p.exprs.deferPredicate[position] {
+		if el.Where != nil && !p.exprs.deferPredicate[position] && !p.startFilters[position].moved {
 			expr, err := local.rewrite(ctx, el.Where.Expr)
 			if err != nil {
 				return err
@@ -588,8 +592,8 @@ func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssign
 			scope.lengths[variable.Compare()] = graphInt(assigned.length())
 		}
 	}
-	if g.Where != nil && !p.exprs.deferPredicate[len(p.exprs.deferPredicate)-1] {
-		expr, err := scope.rewrite(ctx, g.Where.Expr)
+	if p.where != nil && !p.exprs.deferPredicate[len(p.exprs.deferPredicate)-1] {
+		expr, err := scope.rewrite(ctx, p.where)
 		if err != nil {
 			return nil, err
 		}

@@ -432,7 +432,33 @@ func TestGraphTableAnyShortestPlan(t *testing.T) {
 	require.Equal(t, 2, starts("any shortest (a)-[is reports_to]->*(b) where a.name = 'x'"))
 	require.Equal(t, 3, starts("any shortest (a)-[is reports_to]->*(b) where (a.name = 'x' and b.name = 'y')"))
 	require.Equal(t, 1, starts("any shortest (a)-[is reports_to]->*(b) where b.name = 'y'"))
+	// A volatile function and a subquery are evaluated once, at the start.
 	require.Equal(t, 1, starts("any shortest (a where rand() < 0.5 and a.name = 'x')-[is reports_to]->*(b)"))
+	require.Equal(t, 2, starts("any shortest (a)-[is reports_to]->*(b) where rand() < 0.5 and b.name <> 'y'"))
+	for _, where := range []string{
+		"any shortest (a where a.name in (select name from pgq_person limit 10))-[is reports_to]->*(b)",
+		"any shortest (a)-[is reports_to]->*(b) where a.name in (select name from pgq_person limit 10) and b.name <> 'y'",
+	} {
+		q, cte := search("split_graph", where+" columns (a.name as a, b.name as b)")
+		persons := 0
+		for _, node := range reachableNodes(q) {
+			if node.NodeType == pb.Node_TABLE_SCAN && node.TableDef.Name == "pgq_person" {
+				persons++
+			}
+		}
+		require.Equal(t, 1, persons, where)
+		// The anchor, the first source of the recursion, reads it.
+		inAnchor := false
+		var visit func(id int32)
+		visit = func(id int32) {
+			inAnchor = inAnchor || q.Nodes[id].NodeType == pb.Node_TABLE_SCAN && q.Nodes[id].TableDef.Name == "pgq_person"
+			for _, child := range q.Nodes[id].Children {
+				visit(child)
+			}
+		}
+		visit(q.Steps[cte.SourceStep[0]])
+		require.True(t, inAnchor, where)
+	}
 }
 
 func TestGraphTableLabelExpansion(t *testing.T) {

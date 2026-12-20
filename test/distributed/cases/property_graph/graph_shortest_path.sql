@@ -35,6 +35,9 @@ select * from graph_table(net match p = any shortest (a where a.id = 1)->{2,}(b)
 select * from graph_table(net match p = any shortest (a where a.id = 1)->{,2}(b) columns (b.id as dst, path_length(p) as hops)) order by dst;
 -- every edge of the path must pass the edge predicate
 select * from graph_table(net match any shortest (a where a.id = 1)-[e where e.weight < 5]->*(b) columns (b.id as dst)) order by dst;
+-- a subquery on the start vertex
+select * from graph_table(net match p = any shortest (a)->+(b) where a.id in (select max(id) from node where id < 4) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by dst;
+select * from graph_table(net match any shortest (a where exists (select 1 from link v where v.src = a.id and v.weight = 9))->*(b) columns (a.id as src, b.id as dst)) order by dst;
 -- beside another path, in aggregates, and in the graph predicate
 select * from graph_table(net match p = any shortest (a where a.id = 1)->*(b), (b)->(c where c.id = 4) columns (b.id as id, path_length(p) as hops)) order by id;
 select * from graph_table(net match p = any shortest (a)->+(b) columns (count(*) as pairs, max(path_length(p)) as diameter));

@@ -243,6 +243,21 @@ func TestGraphTableAnyShortest(t *testing.T) {
 			"select name from town where name in (select b from graph_table(map match p = any shortest (a is town)-[is road]->*(b is town) where a.name = 't1' and path_length(p) = 2 columns (b.name as b)))"))
 		require.Equal(t, []string{"6|1|11"}, graphRows(t, ctx, conn,
 			"select * from graph_table(map match p = any shortest (a)->*(b) where a.name = 't1' columns (count(*) as reached, count(distinct a.name) as starts, sum(path_length(p)) as total))"))
+		// A subquery on the start vertex also limits where the search starts. It
+		// is evaluated once: LIMIT without ORDER BY can pick other rows each time.
+		starts := func(want string, where string) {
+			t.Helper()
+			require.Equal(t, []string{want}, graphRows(t, ctx, conn, "select count(distinct a), count(*) from graph_table(map match any shortest (a is town"+where+" columns (a.name as a, b.name as b)) g"), where)
+		}
+		starts("2|8", ")-[is road]->*(b) where a.name in (select name from town where name in ('t1', 't3'))")
+		starts("2|8", " where a.name in (select name from town where name in ('t1', 't3')))-[is road]->*(b)")
+		starts("1|4", " where a.name = (select min(name) from town))-[is road]->*(b)")
+		// The subquery's own tables have the names of the generated scans.
+		starts("3|12", " where exists (select 1 from road v join road e on e.src = v.dst where v.src = a.name and v.dst <> 't4'))-[is road]->*(b)")
+		require.Equal(t, []string{"2"}, graphRows(t, ctx, conn,
+			"select count(distinct a) from graph_table(map match any shortest (a is town)-[is road]->*(b) where a.name in (select name from (select name from town limit 2) t) columns (a.name as a, b.name as b)) g"))
+		require.Equal(t, []string{"t1|1|2"}, graphRows(t, ctx, conn,
+			"select * from graph_table(map match p = any shortest (a is town)-[is road]->*(b) where a.name = (select min(name) from town) and b.name in (select dst from road where src = 't2') and path_length(p) > 0 columns (max(a.name) as a, min(path_length(p)) as low, max(path_length(p)) as high))"))
 		// A temporary table named like an edge table does not stand in for it.
 		pgExec(t, ctx, conn, "create temporary table road (id int primary key, src varbinary(8), dst varbinary(8), length int)")
 		require.Equal(t, []string{"4"}, graphRows(t, ctx, conn, "select count(*) from graph_table(map match any shortest (a where a.name = 't1')-[is road]->*(b) columns (b.name as b))"))
