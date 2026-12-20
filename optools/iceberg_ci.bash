@@ -555,11 +555,10 @@ verify_report_artifacts() {
     for name in metadata.json diff.json summary.md; do
       [[ -s "${case_dir}/${name}" ]] || die "missing or empty ${case_dir}/${name}"
     done
-    local engine
-    while IFS= read -r engine; do
-      [[ -n "$engine" ]] || continue
-      [[ -s "${case_dir}/${engine}.out" ]] || die "missing or empty ${case_dir}/${engine}.out"
-    done < <(python3 - "${case_dir}/diff.json" <<'PY'
+    # Process substitution hides parser failures and makes a broken diff look
+    # like a valid report without a top-level engine list.
+    local engine engine_names
+    engine_names="$(python3 - "${case_dir}/diff.json" <<'PY'
 import json
 import re
 import sys
@@ -576,7 +575,11 @@ for item in diff.get("engines", []):
         seen.add(safe)
         print(safe)
 PY
-    )
+    )" || die "failed to read engines from ${case_dir}/diff.json"
+    while IFS= read -r engine; do
+      [[ -n "$engine" ]] || continue
+      [[ -s "${case_dir}/${engine}.out" ]] || die "missing or empty ${case_dir}/${engine}.out"
+    done <<<"$engine_names"
   done < <(find "$dir" -mindepth 1 -maxdepth 1 -type d | sort)
   [[ "$found" == "1" ]] || die "no report case directories found under $dir"
   if grep -R -E '(AKIA[0-9A-Z]{16}|X-Amz-Signature=|AWSAccessKeyId=|raw-token|raw-secret-key)' "$dir" >/dev/null 2>&1; then

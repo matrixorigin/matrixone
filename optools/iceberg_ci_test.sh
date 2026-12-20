@@ -10,6 +10,38 @@ fail() {
   exit 1
 }
 
+run_artifact_case() (
+  local dir
+  dir="$(mktemp -d "${TMPDIR:-/tmp}/iceberg-artifact-test.XXXXXX")"
+  trap 'rm -rf -- "$dir"' EXIT
+  export MO_ICEBERG_REPORT_DIR="$dir/reports"
+  local report="$MO_ICEBERG_REPORT_DIR/sample"
+  mkdir -p "$report"
+  printf '{}\n' >"$report/metadata.json"
+  printf 'success\n' >"$report/summary.md"
+  printf '{"engines":[{"engine":"mo"},{"engine":"spark"}]}\n' >"$report/diff.json"
+  printf '1\n' >"$report/mo.out"
+
+  if "$ROOT_DIR/$SCRIPT_REL" artifact >"$dir/log" 2>&1; then
+    fail "artifact verification accepted a missing engine output"
+  fi
+  grep -Fq "missing or empty $report/spark.out" "$dir/log" || fail "missing output was not diagnosed"
+  printf '1\n' >"$report/spark.out"
+  "$ROOT_DIR/$SCRIPT_REL" artifact
+
+  printf '{"engines":[' >"$report/diff.json"
+  if "$ROOT_DIR/$SCRIPT_REL" artifact >"$dir/log" 2>&1; then
+    fail "artifact verification accepted a truncated diff.json"
+  fi
+  grep -Fq "$report/diff.json" "$dir/log" || fail "invalid diff was not identified"
+
+  # Tier A and cross-engine reports do not declare a top-level engine list.
+  printf '{"status":"success","queries":[]}\n' >"$report/diff.json"
+  "$ROOT_DIR/$SCRIPT_REL" artifact
+)
+
+run_artifact_case
+
 make_fixture() {
   local dir="$1"
   mkdir -p "$dir"/{bin,tmp,optools,etc/launch-minio-local,pkg/iceberg/adapter/iceberggo}
