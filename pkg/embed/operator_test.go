@@ -38,6 +38,7 @@ type testHAKClient struct {
 	mod int
 	cnt int
 
+	deadline   time.Time
 	closeCount int
 	closeErr   error
 }
@@ -63,6 +64,7 @@ func (client *testHAKClient) AllocateIDByKeyWithBatch(ctx context.Context, key s
 }
 
 func (client *testHAKClient) GetClusterDetails(ctx context.Context) (pb.ClusterDetails, error) {
+	client.deadline, _ = ctx.Deadline()
 	cd := pb.ClusterDetails{
 		TNStores: []pb.TNStore{
 			{
@@ -89,6 +91,7 @@ func (client *testHAKClient) GetClusterDetails(ctx context.Context) (pb.ClusterD
 }
 
 func (client *testHAKClient) GetClusterState(ctx context.Context) (pb.CheckerState, error) {
+	client.deadline, _ = ctx.Deadline()
 	cs := pb.CheckerState{
 		CNState: pb.CNState{
 			Stores: make(map[string]pb.CNStoreInfo),
@@ -153,9 +156,26 @@ func Test_waitHAKeeperRunningLocked(t *testing.T) {
 	assert.Error(t, err)
 }
 
-func TestHAKeeperRunningTimeout(t *testing.T) {
-	assert.Equal(t, 2*time.Minute, (&operator{}).hakeeperRunningTimeout())
-	assert.Equal(t, 5*time.Minute, (&operator{testing: true}).hakeeperRunningTimeout())
+func TestClusterReadinessDeadlines(t *testing.T) {
+	for _, tc := range []struct {
+		testing         bool
+		hakeeper, shard time.Duration
+	}{
+		{false, 2 * time.Minute, 30 * time.Second},
+		{true, 5 * time.Minute, 5 * time.Minute},
+	} {
+		op := &operator{testing: tc.testing}
+		op.reset.logger = logutil.GetPanicLogger()
+		check := func(wait func(logservice.CNHAKeeperClient) error, budget time.Duration) {
+			t.Helper()
+			client := &testHAKClient{}
+			start := time.Now()
+			assert.NoError(t, wait(client))
+			assert.WithinRange(t, client.deadline, start.Add(budget), time.Now().Add(budget))
+		}
+		check(op.waitHAKeeperRunningLocked, tc.hakeeper)
+		check(op.waitAnyShardReadyLocked, tc.shard)
+	}
 }
 
 func TestWaitClusterConditionClosesHAKeeperClient(t *testing.T) {

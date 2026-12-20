@@ -6347,17 +6347,14 @@ func UncompressedLength(parameters []*vector.Vector, result vector.FunctionResul
 			continue
 		}
 
-		// Check minimum length (at least 4 bytes for the length field)
-		if len(data) < 4 {
-			// Not a valid compressed string, return NULL
-			if err := rs.Append(0, true); err != nil {
+		if len(data) <= 4 {
+			if err := rs.Append(0, false); err != nil {
 				return err
 			}
 			continue
 		}
 
-		// Read 4-byte length (little-endian)
-		originalLen := binary.LittleEndian.Uint32(data[0:4])
+		originalLen := binary.LittleEndian.Uint32(data[0:4]) & mysqlCompressedLengthMask
 		if err := rs.Append(int64(originalLen), false); err != nil {
 			return err
 		}
