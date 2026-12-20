@@ -64,9 +64,10 @@ func TestGroupBySinkScanUsesProducerNDV(t *testing.T) {
 	require.LessOrEqual(t, group.Stats.Outcnt, scan.Stats.Outcnt)
 	require.True(t, group.Stats.HashmapStats.GetShuffle(), "millions of groups are shuffled")
 
-	// The estimate comes from the grouped column: ps_availqty has 9,999 values.
-	group, scan = sinkScanGroupBy(t, `with x as (select ps_availqty, ps_supplycost from partsupp where ps_availqty < 500)
-		select count(*), sum(b.m)
+	// The estimate comes from the grouped column, not the producer's first
+	// one: ps_availqty has 9,999 values, ps_partkey before it 20M.
+	group, scan = sinkScanGroupBy(t, `with x as (select ps_partkey, ps_availqty, ps_supplycost from partsupp where ps_availqty < 500)
+		select count(*), sum(a.ps_partkey), sum(b.m)
 		from x a join (select ps_availqty, min(ps_supplycost) m from x group by ps_availqty) b
 		on a.ps_availqty = b.ps_availqty and a.ps_supplycost = b.m`)
 	require.Greater(t, group.Stats.Outcnt, 1.0)
