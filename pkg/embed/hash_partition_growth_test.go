@@ -221,3 +221,102 @@ func TestHashKeyPartitionGrowthAutoIncrementContinuity(t *testing.T) {
 		require.Greater(t, raised, int64(50000))
 	})
 }
+
+func TestHashKeyPartitionGrowthCrossCNTinyIntReservation(t *testing.T) {
+	cluster, err := startBasicCluster(t.Context(), WithCNCount(2), WithDataPath(t.TempDir()))
+	if cluster != nil {
+		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
+	}
+	require.NoError(t, err)
+
+	openCN := func(index int) *sql.DB {
+		cn, err := cluster.GetCNService(index)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		db.SetMaxIdleConns(0)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		return db
+	}
+	cnA, cnB := openCN(0), openCN(1)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+
+	const dbName = "hash_key_cross_cn_tinyint_test"
+	_, err = cnA.ExecContext(ctx, "create database "+dbName)
+	require.NoError(t, err)
+
+	waitTableVisible := func(db *sql.DB, tbl string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			var cnt int
+			return db.QueryRowContext(ctx, "select count(*) from "+dbName+"."+tbl).Scan(&cnt) == nil
+		}, 15*time.Second, 50*time.Millisecond, "table %s.%s not visible on peer CN", dbName, tbl)
+	}
+
+	// 1. Empty signed TINYINT created on CN A; resize on CN B must fail before
+	// replacing the source table so CN A can still allocate id = 1.
+	_, err = cnA.ExecContext(ctx,
+		"create table "+dbName+".tiny_empty (id tinyint auto_increment primary key, v int) partition by hash(id) partitions 2")
+	require.NoError(t, err)
+	waitTableVisible(cnB, "tiny_empty")
+
+	_, err = cnB.ExecContext(ctx, "alter table "+dbName+".tiny_empty add partition partitions 2")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "unresolved AUTO_INCREMENT reservation")
+
+	var parts int
+	require.NoError(t, cnA.QueryRowContext(ctx,
+		"select count(*) from information_schema.partitions where table_schema = ? and table_name = ?",
+		dbName, "tiny_empty",
+	).Scan(&parts))
+	require.Equal(t, 2, parts)
+
+	_, err = cnA.ExecContext(ctx, "insert into "+dbName+".tiny_empty (v) values (10)")
+	require.NoError(t, err)
+	var firstID int64
+	require.NoError(t, cnA.QueryRowContext(ctx, "select id from "+dbName+".tiny_empty where v = 10").Scan(&firstID))
+	require.EqualValues(t, 1, firstID)
+
+	// 2. Deleted-highest TINYINT control: insert 1..3 on CN A, delete 3;
+	// cross-CN resize on CN B rejects without replacing source, and next insert
+	// on CN A allocates 4 (never reusing 3).
+	_, err = cnA.ExecContext(ctx,
+		"create table "+dbName+".tiny_del (id tinyint auto_increment primary key, v int) partition by key(id) partitions 2")
+	require.NoError(t, err)
+	_, err = cnA.ExecContext(ctx, "insert into "+dbName+".tiny_del (v) values (10), (20), (30)")
+	require.NoError(t, err)
+	_, err = cnA.ExecContext(ctx, "delete from "+dbName+".tiny_del where id = 3")
+	require.NoError(t, err)
+	waitTableVisible(cnB, "tiny_del")
+
+	_, err = cnB.ExecContext(ctx, "alter table "+dbName+".tiny_del add partition partitions 2")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "unresolved AUTO_INCREMENT reservation")
+
+	_, err = cnA.ExecContext(ctx, "insert into "+dbName+".tiny_del (v) values (40)")
+	require.NoError(t, err)
+	var nextTiny int64
+	require.NoError(t, cnA.QueryRowContext(ctx, "select id from "+dbName+".tiny_del where v = 40").Scan(&nextTiny))
+	require.EqualValues(t, 4, nextTiny)
+
+	// 3. Cross-CN INT deleted-highest control: unresolved reservation (10000)
+	// does not exhaust INT, so CN B resize succeeds and preserves > 3 continuity.
+	_, err = cnA.ExecContext(ctx,
+		"create table "+dbName+".int_del (id int auto_increment primary key, v int) partition by hash(id) partitions 2")
+	require.NoError(t, err)
+	_, err = cnA.ExecContext(ctx, "insert into "+dbName+".int_del (v) values (10), (20), (30)")
+	require.NoError(t, err)
+	_, err = cnA.ExecContext(ctx, "delete from "+dbName+".int_del where id = 3")
+	require.NoError(t, err)
+	waitTableVisible(cnB, "int_del")
+
+	_, err = cnB.ExecContext(ctx, "alter table "+dbName+".int_del add partition partitions 2")
+	require.NoError(t, err)
+	_, err = cnB.ExecContext(ctx, "insert into "+dbName+".int_del (v) values (40)")
+	require.NoError(t, err)
+	var nextInt int64
+	require.NoError(t, cnB.QueryRowContext(ctx, "select id from "+dbName+".int_del where v = 40").Scan(&nextInt))
+	require.Greater(t, nextInt, int64(3))
+}

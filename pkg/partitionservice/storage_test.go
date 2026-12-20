@@ -643,7 +643,7 @@ func TestRedefineReconcilesAutoIncrement(t *testing.T) {
 			{"empty table", 17, 17, 0, 0, types.T_int32, 17},
 			{"si committed allocate newer than txn snapshot", 0, 5000, 2, 0, types.T_int32, 5000},
 			{"never inserted table seed", 0, 0, 0, 49, types.T_int32, 49},
-			{"tinyint preallocated clamped to type limit", 10000, 10000, 3, 0, types.T_int8, 127},
+			{"tinyint already at type limit clamped cleanly", 10000, 10000, 127, 0, types.T_int8, 127},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				def, tmpDef, opts := newDef(tc.typ, tc.seed)
@@ -728,5 +728,40 @@ func TestRedefineReconcilesAutoIncrement(t *testing.T) {
 		require.ErrorIs(t, err, dropErr)
 		require.Equal(t, []repartitionSetOffsetCall{{tableID: 88, colName: "id", offset: 25}}, incr.setCalls)
 		require.Equal(t, []uint64{88}, incr.discardCalls)
+	})
+
+	t.Run("unresolved narrow reservation rejects before create or drop", func(t *testing.T) {
+		def, tmpDef, opts := newDef(types.T_int8, 0)
+		incr := &repartitionTestIncrService{}
+		var created, dropped bool
+		st := &storage{
+			exec: repartitionTestExecutor{
+				run: func(sql string, _ executor.StatementOption) (executor.Result, error) {
+					switch {
+					case strings.Contains(sql, "mo_increment_columns"):
+						return makeAutoIncrOffsetResult(t, mp, "id", 0, 10000), nil
+					case strings.HasPrefix(sql, "select cast(coalesce(max("):
+						return makeUint64ScalarResult(t, mp, 0), nil
+					case strings.HasPrefix(strings.ToLower(sql), "create table"):
+						created = true
+					case strings.HasPrefix(strings.ToLower(sql), "drop table"):
+						dropped = true
+					}
+					return executor.Result{}, nil
+				},
+				execRun: func(sql string, _ executor.Options) (executor.Result, error) {
+					return makeAutoIncrOffsetResult(t, mp, "id", 0, 10000), nil
+				},
+			},
+			eng:  repartitionTestEngine{def: def, tmpDef: tmpDef},
+			incr: incr,
+		}
+		err := st.Redefine(ctx, def.TblId, opts, nil)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "got err=%v", err)
+		require.Contains(t, err.Error(), "unresolved AUTO_INCREMENT reservation")
+		require.False(t, created)
+		require.False(t, dropped)
+		require.Empty(t, incr.setCalls)
+		require.Empty(t, incr.discardCalls)
 	})
 }

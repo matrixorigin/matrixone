@@ -20,9 +20,10 @@ import (
 )
 
 // ReclaimUnusedOffset returns the source high-water mark while a DDL holds the
-// source table lock. The persisted catalog offset includes pre-allocated
-// reservations. Only reclaim a contiguous unused suffix owned by this CN for
-// the matching allocator epoch without opening or mutating any cache.
+// source table lock, along with whether the returned value is an authoritative
+// local high-water mark (either persisted == 0 or a contiguous unused suffix
+// ending at persisted was reclaimed from this CN's matching-epoch cache).
+// It never opens or mutates any cache.
 func ReclaimUnusedOffset(
 	svc AutoIncrementService,
 	tableID uint64,
@@ -31,30 +32,33 @@ func ReclaimUnusedOffset(
 	colIndex int32,
 	persisted uint64,
 	txnOp client.TxnOperator,
-) uint64 {
+) (uint64, bool) {
+	if persisted == 0 {
+		return 0, true
+	}
 	s, ok := svc.(*service)
-	if !ok || persisted == 0 {
-		return persisted
+	if !ok {
+		return persisted, false
 	}
 
 	s.mu.Lock()
 	if s.mu.closed {
 		s.mu.Unlock()
-		return persisted
+		return persisted, false
 	}
 	var allowUncommitted bool
 	if txnOp != nil {
 		txnID := string(txnOp.Txn().ID)
 		if _, hasPrivate := s.mu.private[privateResetKey{txnID: txnID, tableID: tableID}]; hasPrivate {
 			s.mu.Unlock()
-			return persisted
+			return persisted, false
 		}
 		allowUncommitted = s.ownsCreateLocked(txnID, tableID)
 	}
 	table, ok := s.mu.tables[tableID].(*tableCache)
 	if !ok || table.epoch() != epoch {
 		s.mu.Unlock()
-		return persisted
+		return persisted, false
 	}
 	table.acquire()
 	s.mu.Unlock()
@@ -78,20 +82,21 @@ func ReclaimUnusedOffset(
 	if fallback != nil {
 		return fallback.reclaimUnusedOffset(persisted, allowUncommitted)
 	}
-	return persisted
+	return persisted, false
 }
 
-func (col *columnCache) reclaimUnusedOffset(persisted uint64, allowUncommitted bool) uint64 {
+func (col *columnCache) reclaimUnusedOffset(persisted uint64, allowUncommitted bool) (uint64, bool) {
 	col.RLock()
 	defer col.RUnlock()
 	if (!col.committed && !allowUncommitted) || col.retired || col.allocating || col.overflow || col.col.Step != 1 {
-		return persisted
+		return persisted, false
 	}
+	orig := persisted
 	// The wrapped exclusive bound (math.MaxUint64) is stored separately.
 	// Reclaim it first when unissued, then continue through adjacent ranges.
 	if col.terminal {
 		if persisted == 0 || col.terminalValue != persisted {
-			return persisted
+			return persisted, false
 		}
 		persisted--
 	}
@@ -104,5 +109,5 @@ func (col *columnCache) reclaimUnusedOffset(persisted uint64, allowUncommitted b
 		}
 		persisted = start - 1
 	}
-	return persisted
+	return persisted, persisted < orig
 }

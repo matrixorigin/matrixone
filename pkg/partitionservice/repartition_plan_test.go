@@ -91,6 +91,10 @@ func TestRepartitionCopyMaintainsIndexes(t *testing.T) {
 		case 1:
 			require.Equal(t, fmt.Sprintf("select distinct name from mo_catalog.mo_indexes where table_id = %d and is_visible = 0", source.TblId), sql)
 		case 2:
+			require.Equal(t, fmt.Sprintf("select col_name, col_index, offset from mo_catalog.mo_increment_columns where table_id = %d", source.TblId), sql)
+		case 3:
+			require.Contains(t, sql, "select cast(coalesce(max(case when `id` > 0 then `id` else 0 end), 0) as unsigned) from")
+		case 4:
 			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
@@ -104,7 +108,7 @@ func TestRepartitionCopyMaintainsIndexes(t *testing.T) {
 			require.True(t, features.IsPartitioned(target.FeatureFlag))
 			require.Len(t, target.Indexes, 3)
 			register(create)
-		case 3:
+		case 5:
 			require.Equal(t, []string{"id"}, opts.InternalInsertOptions().PreservedAutoCols)
 			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
@@ -119,10 +123,6 @@ func TestRepartitionCopyMaintainsIndexes(t *testing.T) {
 			for _, index := range target.Indexes {
 				require.Equal(t, 1, indexInserts[index.IndexTableName], index.IndexName)
 			}
-		case 4:
-			require.Equal(t, fmt.Sprintf("select col_name, col_index, offset from mo_catalog.mo_increment_columns where table_id = %d", source.TblId), sql)
-		case 5:
-			require.Contains(t, sql, "select cast(coalesce(max(case when `id` > 0 then `id` else 0 end), 0) as unsigned) from")
 		}
 		return executor.Result{}, nil
 	})

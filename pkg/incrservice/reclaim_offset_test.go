@@ -50,26 +50,44 @@ func TestReclaimUnusedOffset(t *testing.T) {
 		require.NoError(t, svc.Create(ctx, 10, cols, createTxn))
 
 		// Uncommitted create owned by same txn reclaims back to 0; another txn does not.
-		require.EqualValues(t, 0, ReclaimUnusedOffset(svc, 10, 0, "id", 0, 10000, createTxn))
-		require.EqualValues(t, 10000, ReclaimUnusedOffset(svc, 10, 0, "id", 0, 10000, otherTxn))
+		got, reclaimed := ReclaimUnusedOffset(svc, 10, 0, "id", 0, 10000, createTxn)
+		require.True(t, reclaimed)
+		require.EqualValues(t, 0, got)
+		got, reclaimed = ReclaimUnusedOffset(svc, 10, 0, "id", 0, 10000, otherTxn)
+		require.False(t, reclaimed)
+		require.EqualValues(t, 10000, got)
 
 		// Commit table creation: zero rows issued yet, so reclamation returns 0.
 		require.NoError(t, createTxn.Commit(ctx))
 		require.NoError(t, otherTxn.Rollback(ctx))
-		require.EqualValues(t, 0, ReclaimUnusedOffset(svc, 10, 0, "id", 0, 10000, nil))
+		got, reclaimed = ReclaimUnusedOffset(svc, 10, 0, "id", 0, 10000, nil)
+		require.True(t, reclaimed)
+		require.EqualValues(t, 0, got)
+		got, reclaimed = ReclaimUnusedOffset(svc, 10, 0, "id", 0, 0, nil)
+		require.True(t, reclaimed)
+		require.EqualValues(t, 0, got)
 
 		// Issue IDs 1, 2, 3 on a TINYINT column: unused suffix is [4, 10001), stopping at 3.
 		vec := newTestVector[int8](3, types.T_int8.ToType(), nil, nil)
 		last, err := svc.InsertValues(ctx, 10, 0, nil, []*vector.Vector{vec}, 3, 3)
 		require.NoError(t, err)
 		require.EqualValues(t, 3, last)
-		require.EqualValues(t, 3, ReclaimUnusedOffset(svc, 10, 0, "id", 0, 10000, nil))
+		got, reclaimed = ReclaimUnusedOffset(svc, 10, 0, "id", 0, 10000, nil)
+		require.True(t, reclaimed)
+		require.EqualValues(t, 3, got)
 
 		// Gap owned by another CN (persisted=20000 while this CN ends at 10000) must NOT reclaim.
-		require.EqualValues(t, 20000, ReclaimUnusedOffset(svc, 10, 0, "id", 0, 20000, nil))
+		got, reclaimed = ReclaimUnusedOffset(svc, 10, 0, "id", 0, 20000, nil)
+		require.False(t, reclaimed)
+		require.EqualValues(t, 20000, got)
 
-		// Epoch mismatch must NOT reclaim.
-		require.EqualValues(t, 10000, ReclaimUnusedOffset(svc, 10, 1, "id", 0, 10000, nil))
+		// Epoch mismatch and missing remote table cache must NOT reclaim.
+		got, reclaimed = ReclaimUnusedOffset(svc, 10, 1, "id", 0, 10000, nil)
+		require.False(t, reclaimed)
+		require.EqualValues(t, 10000, got)
+		got, reclaimed = ReclaimUnusedOffset(svc, 999, 0, "id", 0, 10000, nil)
+		require.False(t, reclaimed)
+		require.EqualValues(t, 10000, got)
 
 		// Unissued terminal MaxUint64 plus adjacent normal range reclaims cleanly.
 		termCol := &columnCache{
@@ -79,6 +97,8 @@ func TestReclaimUnusedOffset(t *testing.T) {
 			terminalValue: math.MaxUint64,
 			ranges:        &ranges{step: 1, values: []uint64{math.MaxUint64 - 2, math.MaxUint64}},
 		}
-		require.EqualValues(t, uint64(math.MaxUint64-3), termCol.reclaimUnusedOffset(math.MaxUint64, false))
+		got, reclaimed = termCol.reclaimUnusedOffset(math.MaxUint64, false)
+		require.True(t, reclaimed)
+		require.EqualValues(t, uint64(math.MaxUint64-3), got)
 	})
 }
