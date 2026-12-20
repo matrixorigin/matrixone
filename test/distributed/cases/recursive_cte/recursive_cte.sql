@@ -128,6 +128,11 @@ with recursive r(d, n) as (select cast(1 as signed), 0 union select p.id, r.n + 
 select r.id, (with recursive r(id, n) as (select cast(1 as signed), 0 union select p.id, r.n + 1 from r, cte_join_knows k, cte_join_person p where r.id = k.d and p.id = k.dst and r.n < 3) select group_concat(id order by id) from r) as ids from cte_join_person r where r.id < 4 order by r.id;
 select r.id, (with recursive r(id, n) as (select cast(1 as signed), 0 union select p.id, r.n + 1 from r join cte_join_knows k on r.id = k.d join cte_join_person p on p.id = k.dst where r.n < 3) select group_concat(id order by id) from r) as ids from cte_join_person r where r.id < 4 order by r.id;
 
+-- an alias for the reference frees the name of the CTE for another table: id is x.id,
+-- not the column of the outer query
+select r.id, (with recursive r(id, n) as (select cast(1 as signed), 0 union select x.id + 1, x.n + 1 from r x join cte_join_knows r on r.d = x.id where x.n < 2) select group_concat(id order by id) from r) as ids from cte_join_person r where r.id < 4 order by r.id;
+select r.id, (with recursive r(id, n) as (select cast(1 as signed), 0 union select id + 1, x.n + 1 from r x join cte_join_knows r on r.d = x.id where x.n < 2) select group_concat(id order by id) from r) as ids from cte_join_person r where r.id < 4 order by r.id;
+
 -- * includes the columns of the reference, which are too many here
 with recursive r(d, n) as (select cast(1 as signed), 0 union select * from r join cte_join_knows k on r.d = k.d) select d, n from r;
 drop table cte_join_person;

@@ -512,6 +512,19 @@ func (bc *BindContext) bindingOfColumn(col string) (*Binding, bool) {
 	return bc.recursiveRef, true
 }
 
+// setRecursiveRef makes binding the recursive reference of bc. The block of a
+// recursive member knows the columns of the reference under the name of the CTE
+// before its FROM clause is bound. They move to binding, because with an alias
+// for the reference that name can belong to another table.
+func (bc *BindContext) setRecursiveRef(binding *Binding) {
+	bc.recursiveRef = binding
+	for col, existing := range bc.bindingByCol {
+		if existing != nil && bc.hiddenByAlias(existing) {
+			bc.bindingByCol[col] = binding
+		}
+	}
+}
+
 // hiddenByAlias reports whether binding is the recursive reference under the
 // name of its CTE while the FROM clause gives it an alias. Another table may
 // then use that name.
@@ -529,9 +542,10 @@ func (bc *BindContext) mergeContexts(ctx context.Context, left, right *BindConte
 		bc.nullExtendedTags[tag] = true
 	}
 
-	bc.recursiveRef = left.recursiveRef
-	if bc.recursiveRef == nil {
-		bc.recursiveRef = right.recursiveRef
+	if left.recursiveRef != nil {
+		bc.setRecursiveRef(left.recursiveRef)
+	} else if right.recursiveRef != nil {
+		bc.setRecursiveRef(right.recursiveRef)
 	}
 
 	for _, binding := range left.bindings {

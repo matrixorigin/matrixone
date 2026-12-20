@@ -903,6 +903,16 @@ select r.id, (with recursive r(id, n) as (select cast(1 as signed), 0 union sele
 1  ¦  1,2,3,4,5  𝄀
 2  ¦  1,2,3,4,5  𝄀
 3  ¦  1,2,3,4,5
+select r.id, (with recursive r(id, n) as (select cast(1 as signed), 0 union select x.id + 1, x.n + 1 from r x join cte_join_knows r on r.d = x.id where x.n < 2) select group_concat(id order by id) from r) as ids from cte_join_person r where r.id < 4 order by r.id;
+➤ id[-5,64,0]  ¦  ids[-1,16383,0]  𝄀
+1  ¦  1,2,3  𝄀
+2  ¦  1,2,3  𝄀
+3  ¦  1,2,3
+select r.id, (with recursive r(id, n) as (select cast(1 as signed), 0 union select id + 1, x.n + 1 from r x join cte_join_knows r on r.d = x.id where x.n < 2) select group_concat(id order by id) from r) as ids from cte_join_person r where r.id < 4 order by r.id;
+➤ id[-5,64,0]  ¦  ids[-1,16383,0]  𝄀
+1  ¦  1,2,3  𝄀
+2  ¦  1,2,3  𝄀
+3  ¦  1,2,3
 with recursive r(d, n) as (select cast(1 as signed), 0 union select * from r join cte_join_knows k on r.d = k.d) select d, n from r;
 SQL parser error: recursive cte r projection error
 drop table cte_join_person;

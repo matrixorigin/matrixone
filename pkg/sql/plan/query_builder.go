@@ -18987,7 +18987,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 	}
 
 	if node.NodeType == plan.Node_RECURSIVE_SCAN {
-		ctx.recursiveRef = binding
+		ctx.setRecursiveRef(binding)
 	}
 
 	ctx.bindingTree = &BindingTreeNode{binding: binding}

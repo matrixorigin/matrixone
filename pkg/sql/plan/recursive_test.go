@@ -739,6 +739,34 @@ func TestRecursiveCTEReferenceInNestedJoinHidesOuterQuery(t *testing.T) {
 	}
 }
 
+// With an alias for the recursive reference, another table may use the name of
+// the CTE. An unqualified column of the reference then still belongs to the
+// reference, not to that table, and not to a table of the outer query.
+func TestRecursiveCTEAliasWithReusedName(t *testing.T) {
+	const cte = `with recursive r(d, n) as (
+		select 1, 0
+		union
+		select %s, x.n + 1 from r x join region r on r.r_regionkey = x.d where %s < 3 %s
+	) select max(n) from r`
+	for _, outer := range []string{"%s", "select (%s) from (select n_nationkey as d, n_regionkey as n from nation) r"} {
+		for _, tail := range []string{"", "and exists (select 1 from dept where deptno = %s)"} {
+			plans := make([]string, 2)
+			for i, prefix := range []string{"x.", ""} {
+				condition := tail
+				if tail != "" {
+					condition = fmt.Sprintf(tail, prefix+"d")
+				}
+				query := requireRecursiveMemberJoins(t, strings.Count(tail, "exists")+1, fmt.Sprintf(outer, fmt.Sprintf(cte, prefix+"d + 1", prefix+"n", condition)))
+				require.Nil(t, query.Correlation, "the CTE does not depend on the outer query")
+				for _, node := range query.Nodes {
+					plans[i] += fmt.Sprintln(node.NodeType, node.Children, node.ProjectList, node.FilterList, node.OnList)
+				}
+			}
+			require.Equal(t, plans[0], plans[1], "x.d and d are the same column")
+		}
+	}
+}
+
 func TestRecursiveCTEReferenceInJoinRejected(t *testing.T) {
 	for _, test := range []struct{ name, member, err string }{
 		{"column of a later table", "select b.r_regionkey, r.n + 1 from r join nation a on r.d = b.r_regionkey join region b on true",
