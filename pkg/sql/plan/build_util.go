@@ -978,7 +978,7 @@ func generatedDeclarationMatchesBinding(ctx context.Context, ast tree.Expr, cols
 	if gen.GetExpr() == nil {
 		return false
 	}
-	ctx = schemaExprRebindContext(ctx, gen.Expr)
+	bindCtx := schemaExprRebindContext(ctx, gen.Expr)
 	normalize := func(expr *Expr) *Expr {
 		out := DeepCopyExpr(expr)
 		_ = visitPlanExprTree(out, func(node *Expr) error {
@@ -1015,9 +1015,10 @@ func generatedDeclarationMatchesBinding(ctx context.Context, ast tree.Expr, cols
 		normalized, changed, err := normalizeCatalogColumnExpr(ctx, bound)
 		return err == nil && changed && proto.Equal(saved, normalize(normalized))
 	}
-	// A declaration can have been bound before or after the precision fix.
-	// Prove an exact binding in either mode, including the overload and casts.
-	if matches(ctx, cols) || matches(context.WithValue(ctx, legacyTemporalComparisonBindingKey{}, true), cols) {
+	// Reproduce saved epoch conversions before comparing the full binding.
+	// Mixed temporal comparisons changed independently, so try both modes
+	// without changing the overload, input casts or assignment cast proof.
+	if matches(bindCtx, cols) || matches(context.WithValue(bindCtx, legacyTemporalComparisonBindingKey{}, true), cols) {
 		return true
 	}
 
@@ -1037,7 +1038,7 @@ func generatedDeclarationMatchesBinding(ctx context.Context, ast tree.Expr, cols
 	input.Typ.Scale = gen.Expr.Typ.Scale
 	inputs := slices.Clone(cols)
 	inputs[ref.ColPos] = &input
-	return matches(ctx, inputs)
+	return matches(bindCtx, inputs)
 }
 
 func generatedExprSQL(expr tree.Expr, opts ...tree.FmtCtxOption) string {

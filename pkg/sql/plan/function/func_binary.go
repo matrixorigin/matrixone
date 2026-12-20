@@ -3658,14 +3658,30 @@ func subTimeFromString(ivecs []*vector.Vector, result vector.FunctionResultWrapp
 }
 
 func DateFormat(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
-	if !ivecs[1].IsConst() {
-		return moerr.NewInvalidArg(proc.Ctx, "date format format", "not constant")
-	}
-
 	rs := vector.MustFunctionResult[types.Varlena](result)
 
 	dates := vector.GenerateFunctionFixedTypeParameter[types.Datetime](ivecs[0])
 	formats := vector.GenerateFunctionStrParameter(ivecs[1])
+	if !ivecs[1].IsConst() {
+		// A format column can select a different pattern on each row.
+		var buf bytes.Buffer
+		for i := uint64(0); i < uint64(length); i++ {
+			d, null := dates.GetValue(i)
+			mask, maskNull := formats.GetStrValue(i)
+			buf.Reset()
+			null = null || maskNull || len(mask) == 0
+			if !null {
+				null, err = datetimeFormat(proc.Ctx, d, string(mask), &buf)
+				if err != nil {
+					return err
+				}
+			}
+			if err = rs.AppendBytes(buf.Bytes(), null); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	fmt, null2 := formats.GetStrValue(0)
 	null2 = null2 || len(fmt) == 0
 
@@ -5784,7 +5800,7 @@ func decimal256ToInt64ForUnix(v types.Decimal256) (int64, error) {
 	return int64(v.B0_63), nil
 }
 
-func decimal256UnixTimeParts(v types.Decimal256, scale int32) (sec int64, nsec int64, ok bool, err error) {
+func decimal256UnixTimeParts(v types.Decimal256, scale int32, lastSecondNsec int64) (sec int64, nsec int64, ok bool, err error) {
 	if v.Sign() {
 		return 0, 0, false, nil
 	}
@@ -5829,7 +5845,7 @@ func decimal256UnixTimeParts(v types.Decimal256, scale int32) (sec int64, nsec i
 	if err != nil {
 		return 0, 0, false, err
 	}
-	if sec == maxUnixTimestampInt && nsec > 0 {
+	if sec == maxUnixTimestampInt && nsec > lastSecondNsec {
 		return 0, 0, false, nil
 	}
 	return sec, nsec, true, nil
@@ -5838,12 +5854,19 @@ func decimal256UnixTimeParts(v types.Decimal256, scale int32) (sec int64, nsec i
 func FromUnixTimeFloat64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
 	rs := vector.MustFunctionResult[types.Datetime](result)
 	vs := vector.GenerateFunctionFixedTypeParameter[float64](ivecs[0])
-	rs.TempSetType(types.New(types.T_datetime, 0, 6))
+	// Released plans have width zero, even after TempSetType exposes
+	// six digits on their output vector. New FLOAT plans declare DATETIME(6).
+	outOfRange := func(v float64) bool { return v < 0 || v > maxUnixTimestampInt }
+	if rs.GetType().Width == 0 {
+		rs.TempSetType(types.New(types.T_datetime, 0, 6))
+	} else if ivecs[0].GetType().Scale <= 6 {
+		outOfRange = func(v float64) bool { return !(v >= 0 && v < maxUnixTimestampInt+1) }
+	}
 	var d types.Datetime
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := vs.GetValue(i)
 
-		if null || (v < 0 || v > maxUnixTimestampInt) {
+		if null || outOfRange(v) {
 			if err = rs.Append(d, true); err != nil {
 				return err
 			}
@@ -5861,11 +5884,18 @@ func FromUnixTimeDecimal256(ivecs []*vector.Vector, result vector.FunctionResult
 	rs := vector.MustFunctionResult[types.Datetime](result)
 	vs := vector.GenerateFunctionFixedTypeParameter[types.Decimal256](ivecs[0])
 	scale := ivecs[0].GetType().Scale
-	rs.TempSetType(types.New(types.T_datetime, 0, 6))
+	// 4.2.9 saved a zero-width DATETIME. Preserve its upper bound and
+	// output scale on every batch, including when the vector is reused.
+	lastSecondNsec := int64(0)
+	if rs.GetType().Width == 0 {
+		rs.TempSetType(types.New(types.T_datetime, 0, 6))
+	} else if scale <= 6 {
+		lastSecondNsec = 999_999_000
+	}
 	var d types.Datetime
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := vs.GetValue(i)
-		sec, nsec, ok, convErr := decimal256UnixTimeParts(v, scale)
+		sec, nsec, ok, convErr := decimal256UnixTimeParts(v, scale, lastSecondNsec)
 		if convErr != nil {
 			return convErr
 		}
@@ -5994,7 +6024,7 @@ func FromUnixTimeDecimal256Format(ivecs []*vector.Vector, result vector.Function
 	var buf bytes.Buffer
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := vs.GetValue(i)
-		sec, nsec, ok, convErr := decimal256UnixTimeParts(v, scale)
+		sec, nsec, ok, convErr := decimal256UnixTimeParts(v, scale, 0)
 		if convErr != nil {
 			return convErr
 		}

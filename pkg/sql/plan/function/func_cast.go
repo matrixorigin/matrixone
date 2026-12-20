@@ -899,6 +899,7 @@ const ExactDecimalCastOverload int32 = 11
 const (
 	castModeNormal castMode = iota
 	castModeStrictStringWidth
+	castModeStrictDecimal
 	castModeExplicit
 	castModeAssignment
 	castModeAssignmentIgnore
@@ -913,7 +914,11 @@ func NewCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 }
 
 func NewStrictCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return newCast(parameters, result, proc, length, selectList, castModeStrictStringWidth, false)
+	mode := castModeStrictStringWidth
+	if parameters[1].GetType().Oid == types.T_decimal256 {
+		mode = castModeStrictDecimal
+	}
+	return newCast(parameters, result, proc, length, selectList, mode, false)
 }
 
 // NewAssignCast applies the runtime SQL mode to assignment conversions.
@@ -1231,7 +1236,7 @@ func castToDecimal256(proc *process.Process, from *vector.Vector, toType types.T
 		return decimal256ToDecimal256(s, rs, length, selectList)
 	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_blob, types.T_text, types.T_datalink:
 		s := vector.GenerateFunctionStrParameter(from)
-		return strToDecimal256(s, rs, length, selectList, mode == castModeExplicit)
+		return strToDecimal256(s, rs, length, selectList, mode)
 	default:
 		return moerr.NewInternalError(proc.Ctx, fmt.Sprintf("unsupported cast from %s to %s", from.GetType(), toType))
 	}
@@ -6911,35 +6916,96 @@ func clampDecimal128CastString(s string, width, scale int32) (types.Decimal128, 
 	return clampDecimal128Value(negative, width, scale)
 }
 
+// parseStrictDecimal256CastString validates the whole epoch token. Parse256
+// accepts embedded signs and stops at the 77th mantissa digit, potentially
+// before the exponent. Normalize long or scientific inputs before that limit.
+func parseStrictDecimal256CastString(s string, width, scale int32) (types.Decimal256, error) {
+	s = strings.TrimSpace(s)
+	prefix, negative, ok := scanDecimalFloatPrefix(s)
+	if !ok || len(prefix) != len(s) {
+		return types.Decimal256{}, moerr.NewInvalidInputNoCtxf("%q is invalid numeric string", s)
+	}
+	i := strings.IndexAny(s, "eE")
+	if i < 0 && len(s) <= 19 {
+		return types.ParseDecimal256(s, width, scale)
+	}
+	var exponent int64
+	if i >= 0 {
+		var err error
+		exponent, err = strconv.ParseInt(s[i+1:], 10, 32)
+		if err != nil {
+			return types.Decimal256{}, moerr.NewOutOfRangeNoCtxf("Decimal256", "invalid exponent")
+		}
+		s = s[:i]
+	}
+	whole, fraction, _ := strings.Cut(strings.TrimLeft(s, "+-"), ".")
+	whole = strings.TrimLeft(whole, "0")
+	fraction = strings.TrimRight(fraction, "0")
+	exponent -= int64(len(fraction))
+	if whole == "" {
+		fraction = strings.TrimLeft(fraction, "0")
+	}
+	if whole == "" && fraction == "" {
+		return types.Decimal256{}, nil
+	}
+	// Only the first discarded digit determines half-up rounding. Keep
+	// that digit so Decimal256 scales down once, even for very long tails.
+	keep := int64(len(whole)+len(fraction)) + exponent + int64(scale) + 1
+	if keep <= 0 {
+		return types.Decimal256{}, nil
+	}
+	if keep > int64(width)+1 {
+		return types.Decimal256{}, moerr.NewOutOfRangeNoCtxf("Decimal256", "epoch exceeds precision")
+	}
+	if keep < int64(len(whole)+len(fraction)) {
+		exponent = -int64(scale) - 1
+		if keep <= int64(len(whole)) {
+			whole, fraction = whole[:keep], ""
+		} else {
+			fraction = fraction[:keep-int64(len(whole))]
+		}
+	}
+	if len(whole)+len(fraction) > 76 {
+		return types.Decimal256{}, moerr.NewOutOfRangeNoCtxf("Decimal256", "epoch exceeds precision")
+	}
+	sign := ""
+	if negative {
+		sign = "-"
+	}
+	return types.ParseDecimal256(sign+whole+fraction+"e"+strconv.FormatInt(exponent, 10), width, scale)
+}
+
 func strToDecimal256(
 	from vector.FunctionParameterWrapper[types.Varlena],
 	to *vector.FunctionResult[types.Decimal256], length int, selectList *FunctionSelectList,
-	explicit ...bool,
+	mode castMode,
 ) error {
 	var i uint64
 	var l = uint64(length)
 	var dft types.Decimal256
 	totype := to.GetType()
 	if from.GetSourceVector().GetIsBin() {
-		return binaryToDecimal(from, to, totype, length, selectList, len(explicit) > 0 && explicit[0])
+		return binaryToDecimal(from, to, totype, length, selectList, mode == castModeExplicit)
 	}
 	for i = 0; i < l; i++ {
 		v, null := from.GetStrValue(i)
-		if null {
+		if null || functionRowSkipped(selectList, i) {
 			if err := to.Append(dft, true); err != nil {
 				return err
 			}
 		} else {
 			s := convertByteSliceToString(v)
-			isExplicit := len(explicit) > 0 && explicit[0]
 			var result types.Decimal256
 			var err error
-			if isExplicit {
+			switch mode {
+			case castModeExplicit:
 				result, err = parseExplicitDecimal256CastString(s, totype.Width, totype.Scale)
-			} else {
+			case castModeStrictDecimal:
+				result, err = parseStrictDecimal256CastString(s, totype.Width, totype.Scale)
+			default:
 				result, err = parseDecimal256CastString(s, totype.Width, totype.Scale)
 			}
-			if err != nil && isExplicit {
+			if err != nil && mode == castModeExplicit {
 				if clamped, clampErr := clampDecimal256CastString(s, totype.Width, totype.Scale); clampErr == nil {
 					result, err = clamped, nil
 				}

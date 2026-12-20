@@ -268,6 +268,23 @@ func sha2TypeMatch(overloads []overload, inputs []types.Type) checkResult {
 	return result
 }
 
+func legacyUnixTimestampTypeMatch(overloads []overload, inputs []types.Type) checkResult {
+	return fixedTypeMatch(overloads[:4], inputs)
+}
+
+// Only main registered DATETIME at slot 4. Here DATETIME casts to TIMESTAMP
+// with its original scale, so saved calls to slot 5 have the same input on main.
+func unixTimestampTypeMatch(overloads []overload, inputs []types.Type) checkResult {
+	if len(inputs) == 0 {
+		return fixedTypeMatch(overloads[:1], inputs)
+	}
+	result := fixedTypeMatch(overloads[5:8], inputs)
+	if result.status == succeedMatched || result.status == succeedWithCast {
+		result.idx += 5
+	}
+	return result
+}
+
 // a fixed type match method.
 func fixedTypeMatch(overloads []overload, inputs []types.Type) checkResult {
 	minIndex := -1
