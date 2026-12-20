@@ -263,7 +263,7 @@ class BaseMetadataManager:
         else:
             return f"{size:.2f} {units[unit_index]}".rstrip('0').rstrip('.')
 
-    def _prepare_brief_stats(
+    def _prepare_stats_queries(
         self,
         dbname: str,
         tablename: str,
@@ -273,7 +273,7 @@ class BaseMetadataManager:
         include_indexes: Optional[List[str]] = None,
     ) -> List[tuple]:
         """
-        Prepare SQL queries for brief statistics collection.
+        Prepare scans for brief and detailed statistics without ambiguous result keys.
 
         Returns:
             List of (query_key, sql) tuples
@@ -294,6 +294,13 @@ class BaseMetadataManager:
             for index_name in include_indexes:
                 index_sql = self._build_metadata_scan_sql(dbname, tablename, indexname=index_name)
                 queries.append((index_name, index_sql))
+
+        # Repeating a scan is harmless, but distinct sources cannot share a result key.
+        scans = {}
+        for key, sql in queries:
+            if key in scans and scans[key] != sql:
+                raise ValueError(f"Ambiguous statistics key {key!r}. Request these sources separately.")
+            scans[key] = sql
 
         return queries
 
@@ -324,40 +331,6 @@ class BaseMetadataManager:
             "row_cnt": total_row_cnt,
             "null_cnt": total_null_cnt,
         }
-
-    def _prepare_detail_stats(
-        self,
-        dbname: str,
-        tablename: str,
-        is_tombstone: Optional[bool] = None,
-        indexname: Optional[str] = None,
-        include_tombstone: bool = False,
-        include_indexes: Optional[List[str]] = None,
-    ) -> List[tuple]:
-        """
-        Prepare SQL queries for detailed statistics collection.
-
-        Returns:
-            List of (query_key, sql) tuples
-        """
-        queries = []
-
-        # Main table query
-        table_sql = self._build_metadata_scan_sql(dbname, tablename, is_tombstone, indexname)
-        queries.append((tablename, table_sql))
-
-        # Tombstone query
-        if include_tombstone:
-            tombstone_sql = self._build_metadata_scan_sql(dbname, tablename, is_tombstone=True)
-            queries.append(("tombstone", tombstone_sql))
-
-        # Index queries
-        if include_indexes:
-            for index_name in include_indexes:
-                index_sql = self._build_metadata_scan_sql(dbname, tablename, indexname=index_name)
-                queries.append((index_name, index_sql))
-
-        return queries
 
     def _process_detail_stats_result(self, rows) -> List[Dict[str, Any]]:
         """
@@ -604,8 +577,11 @@ class MetadataManager(BaseMetadataManager):
         Returns:
 
             Dictionary with brief statistics for table, tombstone, and indexes
+
+        Raises:
+            ValueError: If different sources would share the same result key.
         """
-        queries = self._prepare_brief_stats(
+        queries = self._prepare_stats_queries(
             dbname, tablename, is_tombstone, indexname, include_tombstone, include_indexes
         )
 
@@ -643,8 +619,11 @@ class MetadataManager(BaseMetadataManager):
         Returns:
 
             Dictionary with detailed statistics for table, tombstone, and indexes
+
+        Raises:
+            ValueError: If different sources would share the same result key.
         """
-        queries = self._prepare_detail_stats(
+        queries = self._prepare_stats_queries(
             dbname, tablename, is_tombstone, indexname, include_tombstone, include_indexes
         )
 
@@ -847,8 +826,11 @@ class AsyncMetadataManager(BaseMetadataManager):
         Returns:
 
             Dictionary with brief statistics for table, tombstone, and indexes
+
+        Raises:
+            ValueError: If different sources would share the same result key.
         """
-        queries = self._prepare_brief_stats(
+        queries = self._prepare_stats_queries(
             dbname, tablename, is_tombstone, indexname, include_tombstone, include_indexes
         )
 
@@ -886,8 +868,11 @@ class AsyncMetadataManager(BaseMetadataManager):
         Returns:
 
             Dictionary with detailed statistics for table, tombstone, and indexes
+
+        Raises:
+            ValueError: If different sources would share the same result key.
         """
-        queries = self._prepare_detail_stats(
+        queries = self._prepare_stats_queries(
             dbname, tablename, is_tombstone, indexname, include_tombstone, include_indexes
         )
 
