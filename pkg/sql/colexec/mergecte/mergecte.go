@@ -53,15 +53,7 @@ func (mergeCTE *MergeCTE) Prepare(proc *process.Process) error {
 	if err := mergeCTE.ctr.bindMemory(proc); err != nil {
 		return err
 	}
-	if mergeCTE.Distinct && mergeCTE.ctr.hashTable == nil {
-		hashTable, err := mergeCTE.ctr.allocation.NewHashMap(proc)
-		if err != nil {
-			mergeCTE.ctr.memory.Release()
-			return err
-		}
-		mergeCTE.ctr.hashTable = hashTable
-		mergeCTE.ctr.iterator = hashTable.NewIterator()
-	}
+	mergeCTE.ctr.distinct = mergeCTE.Distinct
 	return nil
 }
 
@@ -180,7 +172,7 @@ func (mergeCTE *MergeCTE) Call(proc *process.Process) (vm.CallResult, error) {
 // finds few of them in each batch, so they are collected in full batches.
 func (ctr *container) addBatch(proc *process.Process, analyzer process.Analyzer, src *batch.Batch) (bool, error) {
 	var insertedRows *bitmap.Bitmap
-	if ctr.hashTable != nil && !src.Last() && !src.IsEmpty() {
+	if ctr.distinct && !src.Last() && !src.IsEmpty() {
 		var err error
 		if insertedRows, err = ctr.filterInsertedRows(proc, src, analyzer); err != nil {
 			return false, err
@@ -232,6 +224,39 @@ func (ctr *container) cacheBatch(
 	return appBat, nil
 }
 
+// initHashTable creates the table for rows of the given columns. The table of
+// a single integer is about twice as fast as the one for any row.
+func (ctr *container) initHashTable(proc *process.Process, vecs []*vector.Vector) error {
+	if len(vecs) == 1 && isIntegerKey(vecs[0].GetType().Oid) {
+		hashTable, err := ctr.allocation.NewIntHashMap(proc)
+		if err != nil {
+			return err
+		}
+		ctr.hashTable, ctr.iterator = hashTable, hashTable.NewIterator()
+		return nil
+	}
+	hashTable, err := ctr.allocation.NewHashMap(proc)
+	if err != nil {
+		return err
+	}
+	ctr.hashTable, ctr.iterator = hashTable, hashTable.NewIterator()
+	return nil
+}
+
+// isIntegerKey reports whether equal values of a type are equal integers of at
+// most 8 bytes.
+func isIntegerKey(oid types.T) bool {
+	// typeswitch:partial all other types use the table for any row
+	switch oid {
+	case types.T_bool,
+		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
+		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
+		types.T_date, types.T_time, types.T_datetime, types.T_timestamp:
+		return true
+	}
+	return false
+}
+
 func (ctr *container) filterInsertedRows(
 	proc *process.Process,
 	src *batch.Batch,
@@ -241,20 +266,33 @@ func (ctr *container) filterInsertedRows(
 	if err := ctr.insertedRows.InitWithSize(int64(count), proc.Mp()); err != nil {
 		return nil, err
 	}
+	if ctr.hashTable == nil {
+		if err := ctr.initHashTable(proc, src.Vecs); err != nil {
+			return nil, err
+		}
+	}
 	itr := ctr.iterator
 	oldSize := ctr.hashTable.Size()
+	integerKey := !ctr.hashTable.HasNull()
 	for i := 0; i < count; i += hashmap.UnitLimit {
 		n := count - i
 		if n > hashmap.UnitLimit {
 			n = hashmap.UnitLimit
 		}
 		oldGroupCount := ctr.hashTable.GroupCount()
-		values, _, err := itr.Insert(i, n, src.Vecs)
+		values, notNull, err := itr.Insert(i, n, src.Vecs)
 		if err != nil {
 			return nil, err
 		}
 		nextGroup := oldGroupCount
 		for j, value := range values {
+			if integerKey && notNull[j] == 0 {
+				if !ctr.seenNull {
+					ctr.seenNull = true
+					ctr.insertedRows.Add(uint64(i + j))
+				}
+				continue
+			}
 			if value > nextGroup {
 				nextGroup++
 				ctr.insertedRows.Add(uint64(i + j))
