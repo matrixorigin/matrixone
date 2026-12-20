@@ -1089,7 +1089,10 @@ class MatrixOneCLI(cmd.Cmd):
             elif token == "--details":
                 show_details = True
             elif token.startswith("--task="):
-                task_filter = token.split("=", 1)[1] or None
+                task_filter = token.split("=", 1)[1]
+                if not task_filter:
+                    print(error("--task requires a value."))
+                    return
             elif token.startswith("--threshold="):
                 value = token.split("=", 1)[1]
                 try:
@@ -1269,10 +1272,13 @@ class MatrixOneCLI(cmd.Cmd):
                     print(error(str(exc)))
                     return
             elif token.startswith("--table="):
-                table_filter = token.split("=", 1)[1] or None
+                table_filter = token.split("=", 1)[1]
+                if not table_filter:
+                    print(error("--table requires a value."))
+                    return
             elif token == "--table":
                 i += 1
-                if i >= len(options):
+                if i >= len(options) or options[i].startswith("--"):
                     print("❌ --table requires a value.")
                     return
                 table_filter = options[i]
@@ -3104,12 +3110,18 @@ Examples:
     cdc_subparsers = cdc_parser.add_subparsers(dest='cdc_command')
 
     cdc_show_parser = cdc_subparsers.add_parser('show', help='Show CDC tasks or a specific task')
-    cdc_show_parser.add_argument('task_name', nargs='?', help='Name of the CDC task to inspect')
+
+    def cdc_selector(value):
+        if not value.strip():
+            raise argparse.ArgumentTypeError("expected a non-empty CDC selector")
+        return value
+
+    cdc_show_parser.add_argument('task_name', type=cdc_selector, nargs='?', help='Name of the CDC task to inspect')
     cdc_show_parser.add_argument('--details', action='store_true', help='Show detailed information')
     cdc_show_parser.add_argument('--no-watermarks', action='store_true', help='Skip watermark listing (task view)')
     cdc_show_parser.add_argument('--watermarks-only', action='store_true', help='Show only watermarks (task view)')
     cdc_show_parser.add_argument('--threshold', help='Watermark latency threshold (task view, e.g. 5m, 30s)')
-    cdc_show_parser.add_argument('--table', help='Filter watermarks by table name (task view)')
+    cdc_show_parser.add_argument('--table', type=cdc_selector, help='Filter watermarks by table name (task view)')
     cdc_show_parser.add_argument(
         '--strict', action='store_true', help='Zero tolerance for watermark delays (task view)'
     )
