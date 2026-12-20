@@ -180,7 +180,7 @@ func TestIssue34647RestoreForeignKeyBoundaries(t *testing.T) {
 						message string
 					}{
 						{"delete from restore_fk_parent.p where id = 1", 1451, "23000", parentError},
-						{"insert into " + tc.childDB + ".c values (99, 99)", 20101, "HY000", "internal error: " + childError},
+						{"insert into " + tc.childDB + ".c values (99, 99)", 1452, "23000", childError},
 						{"update restore_fk_parent.p set id = 99 where id = 1", 1451, "23000", parentError},
 						{"update " + tc.childDB + ".c set pid = 99 where cid = 1", 1452, "23000", childError},
 					} {

@@ -2141,7 +2141,7 @@ func makeOneInsertPlan(
 	// if table have fk. then append join node & filter node
 	// sink_scan -> join -> filter
 	if err = appendForeignConstrantPlan(
-		builder, bindCtx, tableDef, objRef, sourceStep, isFkRecursionCall, updateColLength > 0,
+		builder, bindCtx, tableDef, objRef, sourceStep, isFkRecursionCall,
 	); err != nil {
 		return err
 	}
