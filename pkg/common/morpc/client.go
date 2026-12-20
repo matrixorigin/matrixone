@@ -274,6 +274,16 @@ func WithClientAutoCreateQueueWaitTimeout(timeout time.Duration) ClientOption {
 	}
 }
 
+// WithClientParallelStreamExpansion allows a second factory worker to help
+// expand a busy pool for concurrent exclusive streams. Cold starts and shared
+// requests still coalesce. Exclusive waiters can reuse returned connections
+// while either create is pending. Both workers use the normal queue and deadlines.
+func WithClientParallelStreamExpansion() ClientOption {
+	return func(c *client) {
+		c.options.parallelStreamExpansion = true
+	}
+}
+
 // WithClientMaxBackendMaxIdleDuration set the maximum idle duration of the backend connection.
 // Backend connection that exceed this time will be automatically closed. 0 means no idle time
 // limit.
@@ -393,6 +403,7 @@ type client struct {
 		initBackendCounts             []int
 		enableAutoCreate              bool
 		enableAutoCreateSet           bool // true if user explicitly set enableAutoCreate
+		parallelStreamExpansion       bool
 		retryPolicy                   RetryPolicy
 		circuitBreakerConfig          CircuitBreakerConfig
 		autoCreateWaitTimeout         time.Duration
@@ -567,7 +578,7 @@ func (c *client) Send(ctx context.Context, backend string, request Message) (*Fu
 			return nil, admitErr
 		}
 
-		b, backendCreate, err := c.getBackendForOperation(backend, false)
+		b, wait, err := c.getBackendForOperation(backend, false, nil)
 		if err != nil {
 			// A full process-local create queue is backpressure, not evidence
 			// that this peer failed. Return it to the caller without poisoning
@@ -588,7 +599,7 @@ func (c *client) Send(ctx context.Context, backend string, request Message) (*Fu
 					waitCtx,
 					backend,
 					&creationStart,
-					backendCreate,
+					wait.state,
 					retryCount,
 				)
 				if !shouldContinue {
@@ -618,7 +629,7 @@ func (c *client) Send(ctx context.Context, backend string, request Message) (*Fu
 					waitCtx,
 					backend,
 					&creationStart,
-					backendCreate,
+					wait,
 					backoff,
 				); waitErr != nil {
 					if !errors.Is(waitErr, context.Canceled) &&
@@ -709,6 +720,7 @@ func (c *client) NewStream(ctx context.Context, backend string, lock bool) (Stre
 	var backoff time.Duration
 	retryCount := 0
 	var creationStart time.Time
+	var resume *backendCreateState
 
 	for {
 		// Check context before attempting
@@ -724,7 +736,7 @@ func (c *client) NewStream(ctx context.Context, backend string, lock bool) (Stre
 			return nil, admitErr
 		}
 
-		b, backendCreate, err := c.getBackendForOperation(backend, lock)
+		b, wait, err := c.getBackendForOperation(backend, lock, resume)
 		if err != nil {
 			if isBackendCreateQueueCongestion(err) {
 				return nil, err
@@ -742,7 +754,7 @@ func (c *client) NewStream(ctx context.Context, backend string, lock bool) (Stre
 					ctx,
 					backend,
 					&creationStart,
-					backendCreate,
+					wait.state,
 					retryCount,
 				)
 				if !shouldContinue {
@@ -754,25 +766,28 @@ func (c *client) NewStream(ctx context.Context, backend string, lock bool) (Stre
 					return nil, waitErr
 				}
 
-				retryCount++
-				// Check if max retries exceeded
-				if policy.MaxRetries > 0 && retryCount >= policy.MaxRetries {
-					c.logger.Warn("max retries exceeded for NewStream",
-						zap.String("backend", backend),
-						zap.Int("retries", retryCount),
-						zap.Error(err))
-					// Record circuit breaker failure on max retries
-					permit.RecordFailure()
-					return nil, err
-				}
+				// A competitor may have won the returned connection. Rejoining
+				// the same pending create consumes no additional retry.
+				if resume == nil || resume != wait.state {
+					retryCount++
+					if policy.MaxRetries > 0 && retryCount >= policy.MaxRetries {
+						c.logger.Warn("max retries exceeded for NewStream",
+							zap.String("backend", backend),
+							zap.Int("retries", retryCount),
+							zap.Error(err))
+						// Record circuit breaker failure on max retries
+						permit.RecordFailure()
+						return nil, err
+					}
 
-				// Calculate next backoff with jitter
-				backoff = policy.nextBackoff(backoff)
+					backoff = policy.nextBackoff(backoff)
+				}
+				resume = wait.state
 				if waitErr := c.waitBackendChange(
 					ctx,
 					backend,
 					&creationStart,
-					backendCreate,
+					wait,
 					backoff,
 				); waitErr != nil {
 					if !errors.Is(waitErr, context.Canceled) &&
@@ -793,6 +808,7 @@ func (c *client) NewStream(ctx context.Context, backend string, lock bool) (Stre
 			return nil, err
 		}
 
+		resume = nil
 		st, err := b.NewStream(lock)
 		if err != nil && lock {
 			// getBackendForOperation acquired this lock on behalf of the stream.
@@ -873,7 +889,7 @@ func (c *client) Ping(ctx context.Context, backend string) error {
 			return admitErr
 		}
 
-		b, backendCreate, err := c.getBackendForOperation(backend, false)
+		b, wait, err := c.getBackendForOperation(backend, false, nil)
 		if err != nil {
 			if isBackendCreateQueueCongestion(err) {
 				return err
@@ -891,7 +907,7 @@ func (c *client) Ping(ctx context.Context, backend string) error {
 					ctx,
 					backend,
 					&creationStart,
-					backendCreate,
+					wait.state,
 					retryCount,
 				)
 				if !shouldContinue {
@@ -921,7 +937,7 @@ func (c *client) Ping(ctx context.Context, backend string) error {
 					ctx,
 					backend,
 					&creationStart,
-					backendCreate,
+					wait,
 					backoff,
 				); waitErr != nil {
 					if !errors.Is(waitErr, context.Canceled) &&
@@ -1118,19 +1134,19 @@ func (c *client) getBackend(backend string, lock bool) (Backend, error) {
 	}
 	defer permit.Release()
 
-	b, _, err := c.getBackendForOperation(backend, lock)
+	b, _, err := c.getBackendForOperation(backend, lock, nil)
 	return b, err
 }
 
-// getBackendForOperation returns a completion signal when the lookup is
-// waiting on an asynchronous backend create. The signal is captured from the
-// same remote generation that produced ErrBackendCreating, so reset and create
-// completion can wake callers without polling or stale-generation confusion.
+// Select, claim and subscribe under the same lock. A capacity notification
+// invites a new lookup, but it does not transfer ownership of a connection.
 func (c *client) getBackendForOperation(
 	backend string,
 	lock bool,
-) (Backend, *backendCreateState, error) {
+	resume *backendCreateState,
+) (Backend, backendCreateWait, error) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	// Preserve the healthy-backend fast path. Only compact terminal capacity
 	// after selection misses; doing a full slice rewrite before every Send/Ping
 	// would add avoidable work to the per-operation hot path.
@@ -1153,73 +1169,39 @@ func (c *client) getBackendForOperation(
 			}
 		}
 	}
-	// Cleanup ownership was transferred before each backend was detached. The
-	// foreground operation only releases the state snapshot here; it never waits
-	// for backend shutdown.
-	unlock := func() {
-		c.mu.Unlock()
-	}
-	// Selection and create admission must use the same client-state snapshot.
-	// Otherwise a backend can be published after selection returns nil but
-	// before creation is queued, causing a stale lookup to overgrow the pool.
-	poolSize := len(c.mu.backends[backend])
-	if err != nil {
-		unlock()
-		return nil, nil, err
-	}
-	if b != nil {
-		unlock()
-		return b, nil, nil
+	if err != nil || b != nil {
+		return b, backendCreateWait{}, err
 	}
 
-	// No backend available in pool
-	canCreate := c.canCreateLocked(backend)
-	enableAutoCreate := c.options.enableAutoCreate
-	hasBackends := poolSize > 0
-	var generation *backendGeneration
-	if canCreate && enableAutoCreate {
-		generation = c.backendGenerationLocked(backend)
-	}
-
-	// If pool has backends but all are busy, wait for one to become available
-	// This applies regardless of enableAutoCreate setting
-	if hasBackends && !canCreate {
-		c.metrics.backendUnavailableCounter.Inc()
-		unlock()
-		return nil, nil, ErrBackendCreating // Triggers wait/retry logic
-	}
-
-	// Strictly gate creation on enableAutoCreate flag
-	if !enableAutoCreate {
-		// No backends exist and auto-create is disabled - fail fast
-		unlock()
-		return nil, nil, moerr.NewNoAvailableBackendNoCtx()
-	}
-
-	if canCreate {
-		// Admit creation while the lookup snapshot is still protected by c.mu.
-		// The non-blocking queue send is safe under the lock; factory I/O remains
-		// outside the lock in the fixed process-wide worker pool.
-		backendCreate, queued := c.gcManager.triggerCreateAtGenerationLocked(
-			c,
-			backend,
-			generation,
-		)
-		if queued {
-			unlock()
-			return nil, backendCreate, ErrBackendCreating
+	pool := c.mu.backends[backend]
+	if !c.canCreateLocked(backend) {
+		if len(pool) > 0 {
+			c.metrics.backendUnavailableCounter.Inc()
+			return nil, backendCreateWait{}, ErrBackendCreating
 		}
-
-		// Never bypass the process-wide factory concurrency bound when the
-		// queue is full. Synchronous fallback here turns local overload into
-		// unbounded caller-goroutine DNS/dial fan-out.
-		unlock()
-		return nil, nil, ErrBackendCreateQueueFull
+		return nil, backendCreateWait{}, moerr.NewNoAvailableBackendNoCtx()
+	}
+	if !c.options.enableAutoCreate {
+		return nil, backendCreateWait{}, moerr.NewNoAvailableBackendNoCtx()
 	}
 
-	// Pool is empty and cannot create - return ErrNoAvailableBackend to trigger wait logic
-	unlock()
-	return nil, nil, moerr.NewNoAvailableBackendNoCtx()
+	generation := c.backendGenerationLocked(backend)
+	expand := lock && c.options.parallelStreamExpansion && len(pool) > 0
+	// Losing a race for capacity is still the same wait. Do not enqueue
+	// another dial or switch the caller to another worker's deadline.
+	if resume == nil || !c.hasBackendCreateLocked(backend, resume) {
+		var queued bool
+		resume, queued = c.gcManager.triggerCreateAtGenerationLocked(c, backend, generation, expand)
+		if !queued {
+			// Never bypass the process-wide worker bound with a synchronous dial.
+			return nil, backendCreateWait{}, ErrBackendCreateQueueFull
+		}
+	}
+	wait := backendCreateWait{state: resume}
+	if expand {
+		wait.capacity = generation.watchCapacityLocked(pool)
+	}
+	return nil, wait, ErrBackendCreating
 }
 
 func (c *client) getBackendLocked(backend string, lock bool) (Backend, error) {
@@ -1315,6 +1297,7 @@ func (c *client) tryCreate(backend string) bool {
 		c,
 		backend,
 		c.backendGenerationLocked(backend),
+		false,
 	)
 	return ok
 }
@@ -1454,9 +1437,11 @@ func (c *client) createBackendForClaimedState(
 
 	// Update metrics (same as existing creation path)
 	c.updatePoolSizeMetricsLocked()
-	// Publish the backend before waking waiters. They can observe the closed
-	// completion channel immediately, but must acquire c.mu after this unlock
-	// before selecting the newly available backend.
+	// Publish to the pool before completing the claim. Waiters may be
+	// queued, dialing or backing off from an earlier failure.
+	if capacity := state.generation.capacity; !lock && capacity != nil {
+		capacity.notify()
+	}
 	c.releaseBackendCreateLocked(backend, state)
 	c.mu.Unlock()
 
@@ -1472,12 +1457,74 @@ func (c *client) releaseBackendCreate(backend string, state *backendCreateState)
 const maxBackendGenerationEntries = 4096
 
 type backendGeneration struct {
-	// Keep the allocation non-zero-sized so distinct generations always have
-	// distinct pointer identities.
-	_ byte
+	// Shared by both creates and all waiting exclusive streams. Only the
+	// client lock replaces this pointer. Backends retain no client or waiter.
+	capacity *backendCapacity
+}
+
+type backendCreateWait struct {
+	state    *backendCreateState
+	capacity *backendCapacity
+}
+
+type backendCapacity struct {
+	once  sync.Once
+	ready chan struct{}
+	at    time.Time // published by closing ready
+}
+
+func (s *backendCapacity) notify() {
+	s.once.Do(func() {
+		s.at = time.Now()
+		close(s.ready)
+	})
+}
+
+// Arm once per pool miss cohort under c.mu. A new miss after a notification
+// needs a fresh signal because a competitor may have taken the connection.
+func (g *backendGeneration) watchCapacityLocked(pool []Backend) *backendCapacity {
+	if g.capacity != nil {
+		select {
+		case <-g.capacity.ready:
+		default:
+			return g.capacity
+		}
+	}
+	g.capacity = &backendCapacity{ready: make(chan struct{})}
+	for _, b := range pool {
+		if rb, ok := b.(*remoteBackend); ok {
+			rb.watchUnlock(g.capacity)
+		}
+	}
+	return g.capacity
+}
+
+func (w backendCreateWait) available() <-chan struct{} {
+	if w.capacity == nil {
+		return nil
+	}
+	return w.capacity.ready
+}
+
+// publishedBy also covers a timer and publication becoming ready together.
+// Only read at after observing the close.
+func (w backendCreateWait) publishedBy(deadline time.Time) bool {
+	select {
+	case <-w.available():
+		return deadline.IsZero() || !w.capacity.at.After(deadline)
+	default:
+		return false
+	}
 }
 
 type backendCreateState struct {
+	// Protected by client.mu. Only the head may have a second claim. Each
+	// claim has its own worker, deadlines, completion and error. A nonzero
+	// assignments count marks an expansion claim. It counts exclusive
+	// lookups for balancing, not live waiters.
+	second      *backendCreateState
+	assignments uint64
+
 	generation *backendGeneration
 	queuedAt   time.Time
 	started    chan struct{}
@@ -1550,19 +1597,41 @@ func (c *client) hasBackendCreateLocked(
 	backend string,
 	state *backendCreateState,
 ) bool {
-	return state != nil &&
-		c.mu.creating[backend] == state &&
+	head := c.mu.creating[backend]
+	return state != nil && head != nil && (head == state || head.second == state) &&
 		c.mu.backendGeneration[backend] == state.generation
+}
+
+// detachBackendCreateLocked removes only the exact claim. A late worker from
+// a reset or expired queue entry must never complete its replacement.
+func (c *client) detachBackendCreateLocked(backend string, state *backendCreateState) bool {
+	head := c.mu.creating[backend]
+	if head == nil || state == nil {
+		return false
+	}
+	switch state {
+	case head:
+		if head.second == nil {
+			delete(c.mu.creating, backend)
+		} else {
+			c.mu.creating[backend] = head.second
+			head.second = nil
+		}
+	case head.second:
+		head.second = nil
+	default:
+		return false
+	}
+	return true
 }
 
 func (c *client) releaseBackendCreateLocked(
 	backend string,
 	state *backendCreateState,
 ) {
-	if state == nil || c.mu.creating[backend] != state {
+	if !c.detachBackendCreateLocked(backend, state) {
 		return
 	}
-	delete(c.mu.creating, backend)
 	close(state.done)
 }
 
@@ -1571,11 +1640,10 @@ func (c *client) failBackendCreateLocked(
 	state *backendCreateState,
 	err error,
 ) {
-	if state == nil || c.mu.creating[backend] != state {
+	if !c.detachBackendCreateLocked(backend, state) {
 		return
 	}
 	state.factoryErr = err
-	delete(c.mu.creating, backend)
 	close(state.done)
 }
 
@@ -1601,14 +1669,13 @@ func (c *client) invalidateQueuedBackendCreateLocked(
 	state *backendCreateState,
 	queueTimedOut bool,
 ) bool {
-	if state == nil || c.mu.creating[backend] != state {
+	if state == nil {
 		return false
 	}
-	if _, started := state.startTime(); started {
+	if _, started := state.startTime(); started || !c.detachBackendCreateLocked(backend, state) {
 		return false
 	}
 	state.queueTimedOut = queueTimedOut
-	delete(c.mu.creating, backend)
 	close(state.done)
 	return true
 }
@@ -1632,12 +1699,9 @@ func (c *client) invalidateQueuedBackendCreate(
 }
 
 func (c *client) invalidateBackendCreateLocked(backend string) {
-	state := c.mu.creating[backend]
-	if state == nil {
-		return
+	for c.mu.creating[backend] != nil {
+		c.releaseBackendCreateLocked(backend, c.mu.creating[backend])
 	}
-	delete(c.mu.creating, backend)
-	close(state.done)
 }
 
 func (c *client) backendGenerationLocked(remote string) *backendGeneration {
@@ -2012,46 +2076,23 @@ func (c *client) handleAutoCreateWait(
 	return true, nil
 }
 
-// waitBackendChange waits on a real asynchronous-create state transition when
-// one exists. Backoff remains the fallback for states that have no completion
-// owner (for example, a fully busy pool). This preserves retry throttling while
-// removing the latency amplification where a backend becomes ready near the
-// start of a long exponential-backoff interval.
+// A pool wake goes straight to selection. Only an observed retryable
+// factory failure or a wait without a pending create needs backoff.
 func (c *client) waitBackendChange(
 	ctx context.Context,
 	backend string,
 	creationStart *time.Time,
-	backendCreate *backendCreateState,
+	wait backendCreateWait,
 	backoff time.Duration,
 ) error {
-	if backendCreate != nil {
-		if err := c.waitBackendCreateCompletion(
-			ctx,
-			backend,
-			creationStart,
-			backendCreate,
-		); err != nil {
-			return err
-		}
-		if backendCreate.factoryErr == nil {
-			return nil
-		}
+	if wait.state == nil {
+		return c.waitBackendRetryBackoff(ctx, backend, *creationStart, wait, backoff)
 	}
-
-	return c.waitBackendRetryBackoff(ctx, backend, *creationStart, backoff)
-}
-
-func (c *client) waitBackendCreateCompletion(
-	ctx context.Context,
-	backend string,
-	creationStart *time.Time,
-	backendCreate *backendCreateState,
-) error {
 	startedAt, started, err := c.waitBackendCreateAdmission(
 		ctx,
 		backend,
 		*creationStart,
-		backendCreate,
+		wait,
 	)
 	if err != nil || !started {
 		return err
@@ -2063,7 +2104,8 @@ func (c *client) waitBackendCreateCompletion(
 		ctx,
 		backend,
 		*creationStart,
-		backendCreate,
+		wait,
+		backoff,
 	)
 }
 
@@ -2075,56 +2117,41 @@ func (c *client) waitBackendCreateAdmission(
 	ctx context.Context,
 	backend string,
 	creationStart time.Time,
-	state *backendCreateState,
+	wait backendCreateWait,
 ) (time.Time, bool, error) {
+	state := wait.state
 	if startedAt, ok := state.startTime(); ok {
 		return startedAt, true, nil
 	}
-	if backendCreateDone(state) {
-		return c.backendCreateAdmissionResult(state)
+	deadline, kind := c.backendCreateAdmissionDeadline(creationStart, state)
+	var timeout <-chan time.Time
+	if remaining := time.Until(deadline); !deadline.IsZero() && remaining > 0 {
+		timer := time.NewTimer(remaining)
+		defer timer.Stop()
+		timeout = timer.C
 	}
-
-	deadline, deadlineKind := c.backendCreateAdmissionDeadline(
-		creationStart,
-		state,
-	)
-	if deadline.IsZero() {
+	if deadline.IsZero() || timeout != nil {
 		select {
 		case <-ctx.Done():
 			return time.Time{}, false, ctx.Err()
 		case <-state.started:
-			return state.startedAt, true, nil
 		case <-state.done:
-			return c.backendCreateAdmissionResult(state)
+		case <-wait.available():
+		case <-timeout:
 		}
 	}
-
-	remaining := time.Until(deadline)
-	if remaining <= 0 {
-		return c.handleBackendCreateAdmissionDeadline(
-			backend,
-			creationStart,
-			state,
-			deadlineKind,
-		)
+	// Admission starts the peer budget even if a simultaneous pool wake
+	// causes the caller to lose the race for the available backend.
+	if startedAt, ok := state.startTime(); ok {
+		return startedAt, true, nil
 	}
-	timer := time.NewTimer(remaining)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return time.Time{}, false, ctx.Err()
-	case <-state.started:
-		return state.startedAt, true, nil
-	case <-state.done:
+	if wait.publishedBy(deadline) {
+		return time.Time{}, false, nil
+	}
+	if backendCreateDone(state) {
 		return c.backendCreateAdmissionResult(state)
-	case <-timer.C:
-		return c.handleBackendCreateAdmissionDeadline(
-			backend,
-			creationStart,
-			state,
-			deadlineKind,
-		)
 	}
+	return c.handleBackendCreateAdmissionDeadline(backend, creationStart, state, kind)
 }
 
 type backendCreateAdmissionDeadlineKind uint8
@@ -2235,146 +2262,92 @@ func (c *client) waitBackendFactoryCompletion(
 	ctx context.Context,
 	backend string,
 	creationStart time.Time,
-	state *backendCreateState,
+	wait backendCreateWait,
+	backoff time.Duration,
 ) error {
+	state := wait.state
 	timeout := c.options.autoCreateWaitTimeout
-	if timeout <= 0 {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-state.done:
-			return definitiveBackendCreateError(state.factoryErr)
-		}
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = creationStart.Add(timeout)
 	}
-
-	deadline := creationStart.Add(timeout)
 	for {
-		if backendCreateDone(state) {
-			return c.classifyBackendFactoryCompletion(
-				backend,
-				creationStart,
-				deadline,
-				timeout,
-				state,
-			)
+		// Evaluate both events before deciding. Once capacity wins, an
+		// independent failure must not turn reselection into a retry delay.
+		remaining := time.Until(deadline)
+		done := backendCreateDone(state)
+		completedAt, completed := state.completionTime()
+		if wait.publishedBy(deadline) {
+			return nil
+		}
+		if completed && timeout > 0 && completedAt.After(deadline) {
+			return c.autoCreateTimeoutError(backend, completedAt.Sub(creationStart), timeout, state)
+		}
+		if done {
+			if state.factoryErr == nil || moerr.IsMoErrCode(state.factoryErr, moerr.ErrBackendCannotConnect) {
+				return state.factoryErr
+			}
+			return c.waitBackendRetryBackoff(ctx, backend, creationStart, wait, backoff)
 		}
 
-		// Factory completion is recorded before publication bookkeeping. If it
-		// occurred within budget, wait for done even after the deadline; if it
-		// occurred late, report the timeout independent of select scheduling.
-		if completedAt, ok := state.completionTime(); ok {
-			if completedAt.After(deadline) {
-				return c.autoCreateTimeoutError(
-					backend,
-					completedAt.Sub(creationStart),
-					timeout,
-					state,
-				)
-			}
+		// An on-time factory may still be publishing under c.mu. Its
+		// completion time, not scheduling delay, determines the outcome.
+		if completed || timeout <= 0 {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
+			case <-wait.available():
+				if wait.publishedBy(deadline) {
+					return nil
+				}
+				wait.capacity = nil // ignore a late wake while publication finishes
 			case <-state.done:
-				return c.classifyBackendFactoryCompletion(
-					backend,
-					creationStart,
-					deadline,
-					timeout,
-					state,
-				)
 			}
+			continue
 		}
-
-		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return c.autoCreateTimeoutError(
-				backend,
-				time.Since(creationStart),
-				timeout,
-				state,
-			)
+			return c.autoCreateTimeoutError(backend, time.Since(creationStart), timeout, state)
 		}
 		timer := time.NewTimer(remaining)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
+		case <-wait.available():
 		case <-state.done:
-			timer.Stop()
-			return c.classifyBackendFactoryCompletion(
-				backend,
-				creationStart,
-				deadline,
-				timeout,
-				state,
-			)
 		case <-timer.C:
-			// A simultaneous factory return must be classified by completedAt,
-			// not by which ready select case the runtime happened to choose.
 		}
+		timer.Stop()
 	}
-}
-
-func (c *client) classifyBackendFactoryCompletion(
-	backend string,
-	creationStart time.Time,
-	deadline time.Time,
-	timeout time.Duration,
-	state *backendCreateState,
-) error {
-	if completedAt, ok := state.completionTime(); ok &&
-		completedAt.After(deadline) {
-		return c.autoCreateTimeoutError(
-			backend,
-			completedAt.Sub(creationStart),
-			timeout,
-			state,
-		)
-	}
-	return definitiveBackendCreateError(state.factoryErr)
-}
-
-func definitiveBackendCreateError(err error) error {
-	if moerr.IsMoErrCode(err, moerr.ErrBackendCannotConnect) {
-		return err
-	}
-	return nil
 }
 
 func (c *client) waitBackendRetryBackoff(
 	ctx context.Context,
 	backend string,
 	creationStart time.Time,
+	wait backendCreateWait,
 	backoff time.Duration,
 ) error {
-	wait := backoff
-	timedByCreateTimeout := false
-	if timeout := c.options.autoCreateWaitTimeout; timeout > 0 {
-		remaining := timeout - time.Since(creationStart)
-		if remaining <= 0 {
-			return c.autoCreateTimeoutError(backend, time.Since(creationStart), timeout, nil)
-		}
-		if remaining < wait {
-			wait = remaining
-			timedByCreateTimeout = true
+	timeout := c.options.autoCreateWaitTimeout
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = creationStart.Add(timeout)
+		backoff = min(backoff, time.Until(deadline))
+	}
+	if backoff > 0 {
+		timer := time.NewTimer(backoff)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-wait.available():
+		case <-timer.C:
 		}
 	}
-	if wait <= 0 {
-		return nil
+	if timeout > 0 && !time.Now().Before(deadline) && !wait.publishedBy(deadline) {
+		return c.autoCreateTimeoutError(backend, time.Since(creationStart), timeout, nil)
 	}
-
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		if timedByCreateTimeout {
-			timeout := c.options.autoCreateWaitTimeout
-			return c.autoCreateTimeoutError(backend, time.Since(creationStart), timeout, nil)
-		}
-		return nil
-	}
+	return nil
 }
 
 func (c *client) autoCreateTimeoutError(
