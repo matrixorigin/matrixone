@@ -938,7 +938,7 @@ func TestGenAutoIncrColHistoryProbes(t *testing.T) {
 			proc.Base.IncrService = incr
 			proc.Base.SessionInfo.StorageEngine = eng
 			proc.SetLastInsertID(5)
-			proc.SetStatementLastInsertID(0)
+			proc.ResetStatementInsertIDs()
 
 			pre := &PreInsert{
 				ColOffset: 1, SchemaName: "db", Attrs: []string{"id", "other"}, EstimatedRowCount: 1,
@@ -977,11 +977,11 @@ func TestGenAutoIncrColHistoryProbes(t *testing.T) {
 				gomock.InOrder(
 					incr.EXPECT().GetLastAllocateTS(ctx, uint64(42), uint32(3), op, "id").Return(allocated, nil),
 					incr.EXPECT().InsertValues(ctx, uint64(42), uint32(3), op, bat.Vecs[1:], 1, int64(1)).
-						DoAndReturn(func(_ context.Context, _ uint64, _ uint32, _ client.TxnOperator, cols []*vector.Vector, _ int, _ int64) (uint64, error) {
+						DoAndReturn(func(_ context.Context, _ uint64, _ uint32, _ client.TxnOperator, cols []*vector.Vector, _ int, _ int64) (incrservice.GeneratedIDs, error) {
 							require.True(t, cols[0].AllNull())
 							vector.MustFixedColWithTypeCheck[int64](cols[0])[0] = candidate
 							cols[0].SetNulls(nil)
-							return uint64(candidate), nil
+							return incrservice.GeneratedIDs{First: uint64(candidate), Last: uint64(candidate)}, nil
 						}),
 					rel.EXPECT().PrimaryKeysMayBeUpserted(ctx, types.TimestampToTS(allocated), types.TimestampToTS(snapshot), bat, int32(1)).
 						DoAndReturn(func(_ context.Context, _, _ types.TS, got *batch.Batch, idx int32) (bool, error) {
@@ -1015,6 +1015,7 @@ func TestGenAutoIncrColHistoryProbes(t *testing.T) {
 				wantStatementID = wantLastID
 			}
 			require.Equal(t, wantLastID, proc.GetLastInsertID())
+			require.Equal(t, wantStatementID, proc.GetStatementFirstGeneratedID())
 			require.Equal(t, wantStatementID, proc.GetStatementLastInsertID())
 		})
 	}
