@@ -273,6 +273,34 @@ func bytesMinMaxDef(param types.Type, isMin bool, asc func(x, y []byte) int) *Ag
 		State:  []StateColumn{{Type: param, Init: InitNull}},
 		Step: func(s *States, offset int, groups []uint64, args []*vector.Vector) error {
 			vec := args[0]
+			if vec.IsConst() {
+				if vec.IsConstNull() {
+					return nil
+				}
+				value := vec.GetBytesAt(0)
+				// Group IDs are nonzero. This bounded call-local cache may lose a
+				// group on collision, which only repeats work and cannot change the result.
+				var seen [256]uint64
+				for _, grp := range groups {
+					if grp == GroupNotMatched {
+						continue
+					}
+					slot := (grp ^ (grp >> 8)) & 255
+					if seen[slot] == grp {
+						continue
+					}
+					seen[slot] = grp
+					x, y := s.Pos(grp - 1)
+					state := s.Column(x, 0)
+					if !state.IsNull(uint64(y)) && bytes.Equal(value, state.GetBytesAt(y)) {
+						continue
+					}
+					if err := minMaxBytesUpdate(s, state, y, vec, 0, comp); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
 			for i, grp := range groups {
 				if grp == GroupNotMatched {
 					continue
