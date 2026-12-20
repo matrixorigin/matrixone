@@ -806,13 +806,12 @@ func TestMergeCTEAllocationFailureAndReuse(t *testing.T) {
 				require.Zero(t, account.Snapshot().Used)
 				require.Zero(t, budget.Used())
 			}()
-			err = op.Prepare(proc)
+			require.NoError(t, op.Prepare(proc))
+			_, err = op.ctr.addBatch(proc, op.OpAnalyzer, first)
 			if limit == 128 {
-				require.Error(t, err)
+				require.Error(t, err, "the hash table must not fit")
 				return
 			}
-			require.NoError(t, err)
-			_, err = op.ctr.addBatch(proc, op.OpAnalyzer, first)
 			require.NoError(t, err)
 			require.Equal(t, []int64{1, 2}, vector.MustFixedColWithTypeCheck[int64](op.ctr.bats[0].Vecs[0]))
 			// The first batch is sent, so the next rows need a batch of their own.

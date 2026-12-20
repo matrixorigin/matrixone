@@ -3263,8 +3263,17 @@ func TestS3FSSparseReadLifecycle(t *testing.T) {
 			} else {
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnexpectedEOF), "%v", err)
 			}
-			require.Equal(t, tc.opens, storage.opens)
-			require.Equal(t, tc.closes, storage.closes)
+			if tc.cache == "disk" {
+				// The fill of the disk cache closes the first body, and the read does
+				// not wait for that.
+				require.Eventually(t, func() bool {
+					_, closes, _ := storage.counts()
+					return closes == tc.closes
+				}, 10*time.Second, time.Millisecond)
+			}
+			opens, closes, _ := storage.counts()
+			require.Equal(t, tc.opens, opens)
+			require.Equal(t, tc.closes, closes)
 			require.Zero(t, observer.updates.Load())
 			vector.ReleaseReadResultOnError()
 			if tc.firstErr == nil {

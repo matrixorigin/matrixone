@@ -57,11 +57,16 @@ type container struct {
 	// hasRecursiveRows tracks whether the current recursive round added rows
 	// to the CTE frontier. It spans all sender Last markers in that round.
 	hasRecursiveRows bool
-	hashTable        *hashmap.StrHashMap
 	// dedupKeys is the operator's DedupKeys. keyVecs is scratch for those
 	// columns of the batch being filtered.
-	dedupKeys    []int32
-	keyVecs      []*vector.Vector
+	dedupKeys []int32
+	keyVecs   []*vector.Vector
+	distinct  bool
+	// hashTable holds the rows seen so far. It is created with the first rows,
+	// whose types decide its kind. An integer table does not hold NULL, so
+	// seenNull does.
+	hashTable    hashmap.HashMap
+	seenNull     bool
 	insertedRows bitmap.Bitmap
 	memory       cteaccount.Accountant
 }
@@ -184,6 +189,7 @@ func (ctr *container) cleanHashTable(mp *mpool.MPool) {
 	hashmap.IteratorClearOwner(ctr.iterator)
 	ctr.iterator = nil
 	ctr.insertedRows.Free()
+	ctr.seenNull = false
 	if ctr.hashTable != nil {
 		ctr.hashTable.Free()
 		ctr.hashTable = nil
