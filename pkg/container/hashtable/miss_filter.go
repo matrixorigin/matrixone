@@ -73,11 +73,13 @@ func (l *FilteredLookups) FindStringBatch(ht *StringHashMap, states [][3]uint64,
 		ht.FindStringBatch(states, keys, values)
 	}
 
+	misses := 0 // not l.misses, which would be written for every miss
 	for _, value := range values[:len(keys)] {
 		if value == 0 {
-			l.misses++
+			misses++
 		}
 	}
+	l.misses += misses
 	l.total += len(keys)
 	if l.window += len(keys); l.window >= missFilterWindow {
 		l.filtered = 2*l.misses > l.window
