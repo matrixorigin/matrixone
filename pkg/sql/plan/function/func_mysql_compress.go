@@ -19,11 +19,13 @@ import (
 	"compress/flate"
 	"compress/zlib"
 	"encoding/binary"
+	"hash/adler32"
 	"io"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	releasedflate "github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/flate"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -59,44 +61,51 @@ func (b *mysqlCompressBuffer) Write(p []byte) (int, error) {
 
 type mysqlCompressor struct {
 	out    mysqlCompressBuffer
-	writer *zlib.Writer
+	writer *releasedflate.Writer
 }
 
 func (c *mysqlCompressor) compress(data []byte, maxResultSize int) ([]byte, error) {
 	if len(data) == 0 {
 		return []byte{}, nil
 	}
-	if uint64(len(data)) > uint64(mysqlCompressedLengthMask) {
-		return nil, moerr.NewInternalErrorNoCtxf("input length %d exceeds MySQL COMPRESS length limit", len(data))
-	}
-	if maxResultSize <= 4 {
+	// Never emit a frame whose declared size our reader rejects.
+	if len(data) > types.MaxBlobLen || maxResultSize < 6 {
 		return nil, io.ErrShortBuffer
 	}
 
 	c.out.reset(maxResultSize)
 	defer c.out.releaseLarge()
-	var header [4]byte
-	binary.LittleEndian.PutUint32(header[:], uint32(len(data)))
-	_, _ = c.out.Write(header[:])
+	// Keep generated keys stable across Go upgrades. Use the pinned 4.2
+	// DEFLATE stream with the RFC 1950 default header and Adler-32 trailer.
+	var header [6]byte
+	binary.LittleEndian.PutUint32(header[:4], uint32(len(data)))
+	header[4], header[5] = 0x78, 0x9c
+	if _, err := c.out.Write(header[:]); err != nil {
+		return nil, err
+	}
 	if c.writer == nil {
-		c.writer = zlib.NewWriter(&c.out)
+		c.writer = releasedflate.NewWriter(&c.out)
 	} else {
 		c.writer.Reset(&c.out)
 	}
-	if err := writeZlibCompressed(c.writer, data); err != nil {
+	if err := writeDeflateStream(c.writer, data); err != nil {
 		return nil, err
 	}
 
-	compressed := c.out.buf.Bytes()
-	if compressed[len(compressed)-1] == ' ' {
-		if _, err := c.out.Write([]byte{'.'}); err != nil {
-			return nil, err
-		}
+	var trailer [5]byte
+	binary.BigEndian.PutUint32(trailer[:4], adler32.Checksum(data))
+	n := 4
+	if trailer[3] == ' ' {
+		trailer[4] = '.'
+		n++
+	}
+	if _, err := c.out.Write(trailer[:n]); err != nil {
+		return nil, err
 	}
 	return c.out.buf.Bytes(), nil
 }
 
-func writeZlibCompressed(writer *zlib.Writer, data []byte) error {
+func writeDeflateStream(writer *releasedflate.Writer, data []byte) error {
 	written, err := writer.Write(data)
 	closeErr := writer.Close()
 	if err != nil {
