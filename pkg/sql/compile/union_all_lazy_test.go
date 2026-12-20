@@ -17,6 +17,7 @@ package compile
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -751,78 +752,107 @@ func TestLazyUnionAllCancellationLeavesSecondBranchUnstarted(t *testing.T) {
 }
 
 // With workers on other CNs only, a branch of a UNION ALL that must read on the
-// coordinator is not on any node of the worker set. Its rows must reach the
-// shuffle join all the same, on either side and for every dop.
-func TestShuffleJoinKeepsCoordinatorBranchOfUnionAll(t *testing.T) {
-	for source, newSource := range map[string]func() *planpb.Node{
+// coordinator is not on any node of the worker set. Its rows must reach every
+// shuffle above all the same: a join on either side, and an aggregate that
+// shuffles the join's output again, reuses its buckets, or reads the UNION ALL.
+func TestShufflesKeepCoordinatorBranchOfUnionAll(t *testing.T) {
+	sources := map[string]func() *planpb.Node{
 		"foreign table": func() *planpb.Node { return foreignTestNode("select 1") },
 		"literal":       func() *planpb.Node { return &planpb.Node{NodeType: planpb.Node_VALUE_SCAN} },
-	} {
+	}
+	for source, newSource := range sources {
 		for _, dop := range []int32{1, 4} {
-			for _, side := range []string{"probe", "build"} {
-				t.Run(fmt.Sprintf("%s %s dop %d", source, side, dop), func(t *testing.T) {
-					c := newLazyUnionAllTestCompile(t)
-					c.isPrepare = false
-					c.proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) { return "", nil })
-					c.execType = plan2.ExecTypeAP_MULTICN
-					c.addr = "cn-local:6001"
-					c.cnList = engine.Nodes{{Id: "cn-remote", Addr: "cn-remote:6001", Mcpu: int(dop)}}
-					c.e = newStubEngineForGenerateNodes("testdb", "t")
-					typ := planpb.Type{Id: int32(types.T_int64)}
-					col := func(rel int32) *planpb.Expr {
-						return &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: rel, Name: "k"}}}
-					}
-					scan := func() *planpb.Node {
-						return &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, ObjRef: &planpb.ObjectRef{SchemaName: "testdb", ObjName: "t"},
-							TableDef: &planpb.TableDef{Name: "t", Cols: []*planpb.ColDef{{Name: "k", Typ: typ}}}}
-					}
-					on, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, "=", []*planpb.Expr{col(0), col(1)})
-					require.NoError(t, err)
-					const remote, local, union, other, joinID = 0, 1, 2, 3, 4
-					children := []int32{other, union}
-					if side == "probe" {
-						children = []int32{union, other}
-					}
-					nodes := []*planpb.Node{scan(), newSource(),
-						{NodeType: planpb.Node_UNION_ALL, Children: []int32{remote, local}}, scan(),
-						{NodeType: planpb.Node_JOIN, Children: children, OnList: []*planpb.Expr{on},
-							SendMsgList: []planpb.MsgHeader{{MsgType: int32(message.MsgJoinMap), MsgTag: 1}}}}
-					for i, node := range nodes {
-						node.NodeId = int32(i)
-						node.ProjectList = []*planpb.Expr{col(0)}
-						node.Stats = &planpb.Stats{Dop: dop, BlockNum: 1 << 10, Outcnt: 1 << 22, HashmapStats: &planpb.HashMapStats{}}
-					}
-					nodes[joinID].Stats.HashmapStats = &planpb.HashMapStats{Shuffle: true,
-						ShuffleType: planpb.ShuffleType_Hash, HashmapSize: 1 << 22}
-					c.pn = &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{Nodes: nodes, Steps: []int32{joinID}}}}
-					c.anal.qry = c.pn.GetQuery()
-
-					scopes, err := c.compilePlanScope(0, joinID, nodes)
-					require.NoError(t, err)
-					all := requireConnectedScopes(t, scopes)
-					sources := map[int]map[string]int{} // by plan node, the scopes that read it on each CN
-					for _, s := range all {
-						_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
-							if id := op.GetOperatorBase().GetIdx(); (id == remote || id == local || id == other) && op.GetOperatorBase().NumChildren() == 0 {
-								if sources[id] == nil {
-									sources[id] = map[string]int{}
-								}
-								sources[id][s.NodeInfo.Addr]++
-							}
-							return nil
-						})
-					}
-					require.Equal(t, map[int]map[string]int{
-						remote: {"cn-remote:6001": 1}, local: {"cn-local:6001": 1}, other: {"cn-remote:6001": 1}}, sources)
+			for _, plan := range []string{
+				"probe", "build", "group above probe", "group above build",
+				"reusing group above probe", "reusing group above build", "group",
+			} {
+				t.Run(fmt.Sprintf("%s %s dop %d", source, plan, dop), func(t *testing.T) {
+					testCoordinatorBranchOfUnionAll(t, newSource(), plan, dop)
 				})
 			}
 		}
 	}
 }
 
+func testCoordinatorBranchOfUnionAll(t *testing.T, source *planpb.Node, plan string, dop int32) {
+	c := newLazyUnionAllTestCompile(t)
+	c.isPrepare = false
+	c.proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) { return "", nil })
+	c.execType = plan2.ExecTypeAP_MULTICN
+	c.addr = "cn-local:6001"
+	c.cnList = engine.Nodes{{Id: "cn-remote", Addr: "cn-remote:6001", Mcpu: int(dop)}}
+	c.e = newStubEngineForGenerateNodes("testdb", "t")
+	typ := planpb.Type{Id: int32(types.T_int64)}
+	col := func(rel, pos int32) *planpb.Expr {
+		return &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: rel, ColPos: pos, Name: "k"}}}
+	}
+	scan := func() *planpb.Node {
+		return &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, ObjRef: &planpb.ObjectRef{SchemaName: "testdb", ObjName: "t"},
+			TableDef: &planpb.TableDef{Name: "t", Cols: []*planpb.ColDef{{Name: "k", Typ: typ}, {Name: "v", Typ: typ}}}}
+	}
+	on, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, "=", []*planpb.Expr{col(0, 0), col(1, 0)})
+	require.NoError(t, err)
+	const remote, local, union, other, joinID = 0, 1, 2, 3, 4
+	nodes := []*planpb.Node{scan(), source, {NodeType: planpb.Node_UNION_ALL, Children: []int32{remote, local}}}
+	want := map[int]map[string]int{remote: {"cn-remote:6001": 1}, local: {"cn-local:6001": 1}}
+	if plan != "group" {
+		children := []int32{other, union}
+		if strings.HasSuffix(plan, "probe") {
+			children = []int32{union, other}
+		}
+		nodes = append(nodes, scan(), &planpb.Node{NodeType: planpb.Node_JOIN, Children: children, OnList: []*planpb.Expr{on},
+			SendMsgList: []planpb.MsgHeader{{MsgType: int32(message.MsgJoinMap), MsgTag: 1}}})
+		want[other] = map[string]int{"cn-remote:6001": 1}
+	}
+	if strings.Contains(plan, "group") {
+		key := int32(1) // not the key of the join
+		if strings.HasPrefix(plan, "reusing") {
+			key = 0
+		}
+		nodes = append(nodes, &planpb.Node{NodeType: planpb.Node_AGG, Children: []int32{int32(len(nodes) - 1)},
+			GroupBy: []*planpb.Expr{col(0, key)}})
+	}
+	root := int32(len(nodes) - 1)
+	for i, node := range nodes {
+		node.NodeId = int32(i)
+		node.ProjectList = []*planpb.Expr{col(0, 0), col(0, 1)}
+		node.Stats = &planpb.Stats{Dop: dop, BlockNum: 1 << 10, Outcnt: 1 << 22, HashmapStats: &planpb.HashMapStats{}}
+		if node.NodeType == planpb.Node_JOIN || node.NodeType == planpb.Node_AGG {
+			node.Stats.HashmapStats = &planpb.HashMapStats{Shuffle: true,
+				ShuffleType: planpb.ShuffleType_Hash, HashmapSize: 1 << 22}
+		}
+		if node.NodeType == planpb.Node_AGG {
+			node.ProjectList = []*planpb.Expr{col(-1, 0)}
+			if strings.HasPrefix(plan, "reusing") {
+				node.Stats.HashmapStats.ShuffleMethod = planpb.ShuffleMethod_Reuse
+			}
+		}
+	}
+	c.pn = &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{Nodes: nodes, Steps: []int32{root}}}}
+	c.anal.qry = c.pn.GetQuery()
+
+	scopes, err := c.compilePlanScope(0, root, nodes)
+	require.NoError(t, err)
+	got := map[int]map[string]int{} // by plan node, the scopes that read it on each CN
+	for _, s := range requireConnectedScopes(t, scopes) {
+		_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
+			base := op.GetOperatorBase()
+			if id := base.GetIdx(); want[id] != nil && base.NumChildren() == 0 && op.OpType() != vm.Merge {
+				if got[id] == nil {
+					got[id] = map[string]int{}
+				}
+				got[id][s.NodeInfo.Addr]++
+			}
+			return nil
+		})
+	}
+	require.Equal(t, want, got)
+}
+
 // requireConnectedScopes returns all scopes of the trees. It checks that every
-// receiver has exactly one sender among them, in the same process or on another
-// CN: a receiver without one would wait forever.
+// receiver gets as many end signals from them as it waits for; with fewer it
+// waits forever. A sender in the same CN gives one per worker. The result of a
+// scope on another CN arrives as one stream.
 func requireConnectedScopes(t *testing.T, roots []*Scope) []*Scope {
 	var all []*Scope
 	seen := map[*Scope]bool{}
@@ -838,17 +868,17 @@ func requireConnectedScopes(t *testing.T, roots []*Scope) []*Scope {
 	for _, s := range roots {
 		visit(s)
 	}
-	local, remote := map[*process.WaitRegister]int{}, map[uuid.UUID]int{}
+	local, remote := map[*process.WaitRegister][]*Scope{}, map[uuid.UUID][]*Scope{}
 	for _, s := range all {
 		switch op := s.RootOp.(type) {
 		case *connector.Connector:
-			local[op.Reg]++
+			local[op.Reg] = append(local[op.Reg], s)
 		case *dispatch.Dispatch:
 			for _, reg := range op.LocalRegs {
-				local[reg]++
+				local[reg] = append(local[reg], s)
 			}
 			for _, info := range op.RemoteRegs {
-				remote[info.Uuid]++
+				remote[info.Uuid] = append(remote[info.Uuid], s)
 			}
 		}
 	}
@@ -860,9 +890,17 @@ func requireConnectedScopes(t *testing.T, roots []*Scope) []*Scope {
 		for i, reg := range s.Proc.Reg.MergeReceivers {
 			senders := local[reg]
 			if id, ok := byUUID[i]; ok {
-				senders += remote[id]
+				senders = append(senders, remote[id]...)
 			}
-			require.Equal(t, 1, senders, "senders of receiver %d of a scope on %s", i, s.NodeInfo.Addr)
+			ends := 0
+			for _, sender := range senders {
+				if sameExecutionNode(sender.NodeInfo, s.NodeInfo) {
+					ends += max(1, sender.NodeInfo.Mcpu)
+				} else {
+					ends++
+				}
+			}
+			require.Equal(t, max(1, reg.NilBatchCnt), ends, "end signals for receiver %d of a scope on %s", i, s.NodeInfo.Addr)
 		}
 	}
 	return all

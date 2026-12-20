@@ -7060,10 +7060,12 @@ func canReuseDistributedShuffleJoin(probeScopes []*Scope, stageNodes engine.Node
 	return true
 }
 
+// shuffleStageNodes returns the CNs that receive in a shuffle of scopes: the
+// query workers and every other CN that one of the scopes runs on.
 func (c *Compile) shuffleStageNodes(scopes []*Scope) engine.Nodes {
 	stageNodes := c.queryWorkerStageNodes()
 	if len(stageNodes) > 0 {
-		return stageNodes
+		return appendInputNodes(stageNodes, scopes)
 	}
 	for _, scope := range scopes {
 		found := false
@@ -9947,23 +9949,27 @@ func (c *Compile) shuffleJoinStageNodes(probeScopes, buildScopes []*Scope) (engi
 	if len(stageNodes) == 0 {
 		return stageNodes, hasLocalSource
 	}
-	// Any other input can be bound to a CN that is not a worker, as a literal
-	// is to the coordinator. A shuffle source only starts below a receiver on its
-	// own CN, so that CN has to receive too.
-	for _, scopes := range [][]*Scope{probeScopes, buildScopes} {
+	workers := len(stageNodes)
+	stageNodes = appendInputNodes(stageNodes, probeScopes, buildScopes)
+	return stageNodes, hasLocalSource || len(stageNodes) > workers
+}
+
+// appendInputNodes adds the CNs that the inputs of a shuffle run on. An input
+// can be bound to a CN that is not a worker, as a literal is to the coordinator.
+// A shuffle source only starts below a receiver on its own CN, so that CN has to
+// receive too.
+func appendInputNodes(stageNodes engine.Nodes, inputs ...[]*Scope) engine.Nodes {
+	for _, scopes := range inputs {
 		for _, s := range scopes {
-			if s.NodeInfo.Id == "" && s.NodeInfo.Addr == "" {
-				continue
-			}
-			if extended := appendStageNode(stageNodes, s.NodeInfo); len(extended) > len(stageNodes) {
-				stageNodes, hasLocalSource = extended, true
+			if s.NodeInfo.Id != "" || s.NodeInfo.Addr != "" {
+				stageNodes = appendStageNode(stageNodes, s.NodeInfo)
 			}
 		}
 	}
-	return stageNodes, hasLocalSource
+	return stageNodes
 }
 
-// appendStageNode adds node, with one receiver, unless it is there already.
+// appendStageNode adds node unless it is there already.
 func appendStageNode(stageNodes engine.Nodes, node engine.Node) engine.Nodes {
 	for _, stageNode := range stageNodes {
 		if sameExecutionNode(stageNode, node) {
