@@ -185,6 +185,49 @@ async def test_parameter_ownership_and_rebuild(query_client, reverse):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('use_alias', [False, True])
+async def test_mapped_computed_columns_have_stable_result_names(query_client, use_alias):
+    from sqlalchemy.orm import aliased, column_property
+
+    class Mapped(declarative_base()):
+        __tablename__ = 'items'
+        id = sa.Column(sa.Integer, primary_key=True)
+        quantity = sa.Column('value', sa.Integer)
+        doubled = column_property(quantity * 2)
+        description = column_property(sa.literal('foo'))
+
+    item = aliased(Mapped, name='entry') if use_alias else Mapped
+    rows = await resolve(query_client.query(item).order_by(item.id).all())
+    assert [(row.id, row.quantity, row.doubled, row.description) for row in rows] == [
+        (1, 2, 4, 'foo'), (2, 1, 2, 'foo'), (3, None, None, 'foo'),
+    ]
+
+    for query in (
+        query_client.query(item.id, item.doubled, item.description),
+        query_client.query(item).select(item.id, item.doubled, item.description),
+    ):
+        row = await resolve(query.order_by(item.id).first())
+        assert (row.id, row.doubled, row.description) == tuple(row) == (1, 4, 'foo')
+
+    named = await resolve(query_client.query(item.id, item.doubled.label('twice')).order_by(item.id).first())
+    assert named.twice == 4
+
+
+@pytest.mark.asyncio
+async def test_computed_label_does_not_shadow_a_renamed_column(query_client):
+    from sqlalchemy.orm import column_property
+
+    class Mapped(declarative_base()):
+        __tablename__ = 'items'
+        id = sa.Column(sa.Integer, primary_key=True)
+        quantity = sa.Column('value', sa.Integer)
+        value = column_property(quantity * 2)
+
+    row = await resolve(query_client.query(Mapped).order_by(Mapped.id).first())
+    assert (row.quantity, row.value) == (2, 4)
+
+
+@pytest.mark.asyncio
 async def test_nullable_string_table_and_model_results(query_client):
     assert [r.id for r in await resolve(query_client.query(Item).filter_by(value=None).all())] == [3]
     q = query_client.query('items').filter_by(text='red')

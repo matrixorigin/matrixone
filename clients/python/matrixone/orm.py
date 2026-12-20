@@ -41,6 +41,7 @@ from ._query_compilation import (
 )
 from ._sql_literals import sql_identifier, sql_literal, substitute_parameters
 from copy import copy
+from functools import cached_property
 from typing import Any, Dict, List, Optional, TypeVar
 
 # SQLAlchemy compatibility import
@@ -109,6 +110,30 @@ def _require_single_table_mutation(joins):
         raise ValueError('Joined UPDATE/DELETE is not supported; use explicit SQL')
 
 
+def _projection_columns(columns):
+    """Give anonymous mapped expressions stable SQL and result names."""
+    from sqlalchemy.orm.attributes import QueryableAttribute
+    from sqlalchemy.sql.elements import Label, _anonymous_label
+
+    expressions = [normalize_expression(column) for column in columns]
+    reserved = None
+    for position, (column, expression) in enumerate(zip(columns, expressions)):
+        if not isinstance(column, QueryableAttribute) or not isinstance(expression, Label):
+            continue
+        if not isinstance(expression.name, _anonymous_label):
+            continue
+        # Independent compilation can otherwise assign the same anon_1 to
+        # multiple computed fields. Keep physical and explicit names intact.
+        if reserved is None:
+            reserved = {getattr(item, 'name', None) for item in expressions}
+        name = column.key
+        while name in reserved:
+            name += '_'
+        reserved.add(name)
+        expressions[position] = expression.label(name)
+    return expressions
+
+
 def create_query(query_type, client, columns, snapshot=None, transaction_wrapper=None):
     """Resolve projection and FROM once for every buffered query entry point."""
     from sqlalchemy import inspect
@@ -138,10 +163,11 @@ def create_query(query_type, client, columns, snapshot=None, transaction_wrapper
                 getattr(item, inspected.mapper.get_property_by_column(c).key) for c in inspected.mapper.columns
             )
         else:
-            projection.append(normalize_expression(item))
+            projection.append(item)
     query = query_type(model, client, transaction_wrapper=transaction_wrapper, snapshot=snapshot)
     if len(columns) == 1 and model is first:
         return query
+    projection = _projection_columns(projection)
     query._select_columns = projection
     if model is None:
         expressions = [item for item in projection if not isinstance(item, str)]
@@ -829,6 +855,13 @@ class BaseMatrixOneQuery:
                 self._table_name = getattr(model_class, "_table_name", model_class.__name__.lower())
                 self._columns = getattr(model_class, "_columns", {})
 
+    @cached_property
+    def _result_columns(self):
+        """Share the model SELECT projection with hydration, separate from write targets."""
+        if not self._is_sqlalchemy_model:
+            return self._columns
+        return dict(zip(self._columns, _projection_columns(self._columns.values())))
+
     def _qualified_table_name(self):
         if self._root_selectable is not None:
             return compile_from(self._root_selectable)
@@ -974,7 +1007,7 @@ class BaseMatrixOneQuery:
 
     def select(self, *columns) -> "BaseMatrixOneQuery":
         """Add SELECT columns - SQLAlchemy style"""
-        self._select_columns = [normalize_expression(column) for column in columns]
+        self._select_columns = _projection_columns(columns)
         return self
 
     def cte(self, name: str, recursive: bool = False) -> CTE:
@@ -1242,7 +1275,7 @@ class BaseMatrixOneQuery:
                 for col in self._select_columns
             ]
         elif self._is_sqlalchemy_model:
-            builder._select_columns = [self._compile(column, projection=True) for column in self._columns.values()]
+            builder._select_columns = [self._compile(column, projection=True) for column in self._result_columns.values()]
         else:
             builder.select_all()
 
@@ -1542,6 +1575,7 @@ class BaseMatrixOneQuery:
         if not rows:
             return []
         dialect = self._result_dialect(result)
+        mapped = self._columns if self._select_columns else self._result_columns
         names = getattr(result, 'columns', None)
         if names is None or callable(names):
             if hasattr(result, 'keys'):
@@ -1550,9 +1584,9 @@ class BaseMatrixOneQuery:
                 names = (
                     self._extract_select_columns()
                     if self._select_columns
-                    else [column.name for column in self._columns.values()]
+                    else [column.name for column in mapped.values()]
                 )
-        by_name = {column.name: column for column in self._columns.values()}
+        by_name = {column.name: column for column in mapped.values()}
         if any(len(row) != len(names) for row in rows):
             raise ValueError('Query result column metadata does not match row width')
         if not self._select_columns and self._is_sqlalchemy_model and not by_name.keys() <= set(names):
@@ -1599,7 +1633,7 @@ class BaseMatrixOneQuery:
             if not columns or len(columns) != len(rows[0]):
                 raise ValueError('String-table results require complete column metadata')
         else:
-            attributes = {column.name: key for key, column in self._columns.items()}
+            attributes = {column.name: key for key, column in mapped.items()}
             from sqlalchemy import inspect
 
             constructor = inspect(self.model_class).mapper.class_ if self._is_sqlalchemy_model else self.model_class
