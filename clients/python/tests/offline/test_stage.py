@@ -54,6 +54,27 @@ async def test_load_files_text_fallback_reuses_generic_stage_load(asynchronous):
     assert any('stage:///two%20words/data.txt' in str(call) for call in client.execute.call_args_list)
 
 
+@pytest.mark.parametrize('asynchronous', [False, True])
+@pytest.mark.asyncio
+async def test_stage_exists_distinguishes_missing_rows_from_catalog_errors(asynchronous):
+    cursor = Mock(spec=['fetchall'])
+    error = ValueError('invalid stage timestamp')
+    cursor.fetchall.side_effect = [[('archive',)], [], error]
+    client = Mock()
+    client.execute = AsyncMock(return_value=cursor) if asynchronous else Mock(return_value=cursor)
+    manager = AsyncStageManager(client) if asynchronous else StageManager(client)
+
+    async def exists():
+        return await manager.exists('archive') if asynchronous else manager.exists('archive')
+
+    assert await exists() is True
+    assert await exists() is False
+    with pytest.raises(ValueError) as exc:
+        await exists()
+    assert exc.value is error
+    assert client.execute.call_count == 3
+
+
 class TestStageSQLConsistency(unittest.TestCase):
     """Test SQL generation consistency across sync/async/session interfaces"""
 

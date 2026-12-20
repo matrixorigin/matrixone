@@ -874,7 +874,7 @@ class StageManager(BaseStageManager):
             name (str): Stage name
 
         Returns:
-            bool: True if stage exists, False otherwise
+            bool: True if found, False if absent. Catalog errors propagate.
 
         Examples:
             >>> if client.stage.exists('my_stage'):
@@ -882,11 +882,7 @@ class StageManager(BaseStageManager):
             ... else:
             ...     print("Stage does not exist")
         """
-        try:
-            self.get(name)
-            return True
-        except ValueError:
-            return False
+        return self._lookup(name, optional=True) is not None
 
     def create_local(self, name: str, path: str, comment: Optional[str] = None, if_not_exists: bool = False) -> "Stage":
         """
@@ -1244,11 +1240,7 @@ class AsyncStageManager(BaseStageManager):
 
     async def exists(self, name: str) -> bool:
         """Check if a stage exists asynchronously"""
-        try:
-            await self.get(name)
-            return True
-        except ValueError:
-            return False
+        return await self._lookup(name, optional=True) is not None
 
     async def show(self, like_pattern: Optional[str] = None) -> List[Stage]:
         """Show stages with optional pattern matching (async)"""
