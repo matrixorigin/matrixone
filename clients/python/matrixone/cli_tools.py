@@ -531,15 +531,17 @@ class MatrixOneCLI(cmd.Cmd):
 
     prompt = f'{Colors.BOLD}{Colors.GREEN}MO-DIAG>{Colors.RESET} '
 
-    def __init__(self, client: Optional[Client] = None):
+    def __init__(self, client: Optional[Client] = None, *, interactive: bool = True):
         """
         Initialize the CLI tool.
 
         Args:
             client: Optional MatrixOne client. If not provided, you'll need to connect manually.
+            interactive: Keep SQL errors in the shell instead of propagating them to the one-shot caller.
         """
         super().__init__()
         self.client = client
+        self._interactive = interactive
         self.current_database = None
 
         # Setup prompt_toolkit session if available
@@ -1306,11 +1308,15 @@ class MatrixOneCLI(cmd.Cmd):
             }
             try:
                 getattr(self.client.cdc, action)(task_name)
-                action_label = action_labels.get(action, f"{action}d")
-                print(success(f"CDC task '{task_name}' {action_label} successfully."))
-                task = self.client.cdc.get(task_name)
             except Exception as exc:
                 print(error(f"Failed to {action} task '{task_name}': {exc}"))
+                return
+
+            print(success(f"CDC task '{task_name}' {action_labels[action]} successfully."))
+            try:
+                task = self.client.cdc.get(task_name)
+            except Exception as exc:
+                print(warning(f"Could not refresh CDC task '{task_name}' after {action}: {exc}"))
                 return
 
         threshold = threshold_delta
@@ -1367,33 +1373,19 @@ class MatrixOneCLI(cmd.Cmd):
                     location_parts = [part for part in (mark.database, mark.table) if part]
                     location = '.'.join(location_parts) if location_parts else '(unknown)'
                     watermark_value = mark.watermark or 'N/A'
-                    watermark_time = None
-                    if mark.watermark:
-                        ts = _parse_watermark_timestamp(mark.watermark)
-                        if ts is None:
-                            numeric = mark.watermark.split('-', 1)[0]
-                            if numeric.isdigit():
-                                try:
-                                    watermark_time = datetime.datetime.fromtimestamp(
-                                        int(numeric) / 1_000_000_000,
-                                        datetime.timezone.utc,
-                                    )
-                                except (ValueError, OverflowError):
-                                    watermark_time = None
-                        else:
-                            watermark_time = ts
+                    watermark_time = _parse_watermark_timestamp(mark.watermark)
                     watermark_time_str = f" ({_format_timestamp(watermark_time)})" if watermark_time else ""
                     delay_str = ""
                     if watermark_time:
                         delay_seconds = (now_utc - watermark_time).total_seconds()
                         delay_str = f" Δ={delay_seconds:.3f}s"
-                        is_late = delay_seconds >= threshold_seconds
+                        if delay_seconds >= threshold_seconds:
+                            late_count += 1
+                            status = warning('⚠️  late')
+                        else:
+                            status = success('✓ on schedule')
                     else:
-                        delay_seconds = None
-                        is_late = False
-                    if is_late:
-                        late_count += 1
-                    status = warning('⚠️  late') if is_late else success('✓ on schedule')
+                        status = warning('lag unknown')
                     err_msg = f" | error: {mark.err_msg}" if mark.err_msg else ''
                     print(f"  • {location} → {watermark_value}{watermark_time_str} ({status}){delay_str}{err_msg}")
         else:
@@ -2481,7 +2473,7 @@ class MatrixOneCLI(cmd.Cmd):
                         print(format_obj_row(obj))
 
                 # Show tombstone details
-                if 'tombstone' in stats:
+                if include_tombstone and 'tombstone' in stats:
                     unique_objs = deduplicate_objects(stats['tombstone'])
                     print(f"\n{Colors.BOLD}Tombstone{Colors.RESET} ({len(unique_objs)} objects)")
                     print("-" * 150)
@@ -2494,10 +2486,9 @@ class MatrixOneCLI(cmd.Cmd):
                         print(format_obj_row(obj))
 
                 # Show index details
-                for key, objects in stats.items():
-                    if key not in [table_name, 'tombstone']:
+                for index_name, objects in stats.items():
+                    if index_name != table_name and not (include_tombstone and index_name == 'tombstone'):
                         unique_objs = deduplicate_objects(objects)
-                        index_name = key.replace(f'{table_name}_', '')
                         print(f"\n{Colors.BOLD}Index: {index_name}{Colors.RESET} ({len(unique_objs)} objects)")
                         print("-" * 150)
                         print(
@@ -2541,7 +2532,7 @@ class MatrixOneCLI(cmd.Cmd):
                         )
 
                 # Show tombstone stats
-                if 'tombstone' in stats:
+                if include_tombstone and 'tombstone' in stats:
                     tomb_stats = stats['tombstone']
                     if isinstance(tomb_stats, dict):  # Type guard for mypy
                         print(
@@ -2555,10 +2546,13 @@ class MatrixOneCLI(cmd.Cmd):
                     try:
                         index_details = self.client.get_table_indexes_detail(table_name, database)
 
-                        # Group by index name
+                        # Keep every physical table of each requested logical index.
+                        requested_indexes = set(include_indexes)
                         indexes_by_name = {}
                         for idx in index_details:
                             idx_name = idx['index_name']
+                            if not include_all and idx_name not in requested_indexes:
+                                continue
                             if idx_name not in indexes_by_name:
                                 indexes_by_name[idx_name] = []
                             indexes_by_name[idx_name].append(idx)
@@ -2943,12 +2937,11 @@ class MatrixOneCLI(cmd.Cmd):
         Usage: sql <SQL statement>
         Example: sql SELECT COUNT(*) FROM cms_all_content_chunk_info
         """
-        if not arg:
-            print("❌ Usage: sql <SQL statement>")
-            return
-
-        if not self.client:
-            print("❌ Not connected. Use 'connect' first.")
+        if not arg or not self.client:
+            message = "Usage: sql <SQL statement>" if not arg else "Not connected. Use 'connect' first."
+            if not self._interactive:
+                raise ValueError(message)
+            print(f"❌ {message}")
             return
 
         try:
@@ -2984,6 +2977,8 @@ class MatrixOneCLI(cmd.Cmd):
                 print("✓ Query executed successfully (0 rows returned)\n")
 
         except Exception as e:
+            if not self._interactive:
+                raise
             print(f"❌ Error: {e}")
 
     def do_exit(self, arg):
@@ -3142,7 +3137,7 @@ Examples:
 
             sys.exit(1)
 
-        cli = MatrixOneCLI(client)
+        cli = MatrixOneCLI(client, interactive=False)
         try:
             cli.onecmd(args.command)
         except Exception as e:
