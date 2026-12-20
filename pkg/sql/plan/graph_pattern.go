@@ -372,8 +372,8 @@ func graphEndpointCondition(endpoint graphEndpoint, vertex, edge graphVariable) 
 }
 
 // graphScanAlias names a scan after its graph variable, or its element alias
-// when the element is anonymous, and its pattern position, with the repetition
-// after a dot for a quantified edge. The name is private to the generated
+// when the element is anonymous, and its pattern position, followed by x and the
+// repetition for a quantified edge. The name is private to the generated
 // relational query and keeps EXPLAIN readable.
 func graphScanAlias(el tree.GraphElement, table *GraphElementTable, position string) string {
 	base := table.alias
@@ -474,7 +474,7 @@ func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssign
 			edgeAt, nextAt := strconv.Itoa(at), strconv.Itoa(at+1)
 			if hop.Quantifier != nil {
 				count++
-				repetition := "." + strconv.Itoa(count)
+				repetition := "x" + strconv.Itoa(count)
 				edgeAt, nextAt = edgeAt+repetition, nextAt+repetition
 			}
 			// A vertex between two repetitions has no pattern of its own.
