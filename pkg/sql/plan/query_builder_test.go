@@ -6085,3 +6085,114 @@ func TestGroupConcatOrderByParenthesizedAliasIdentity(t *testing.T) {
 	require.NotNil(t, arg.GetCol())
 	require.Equal(t, int32(1), arg.GetCol().ColPos)
 }
+
+func TestGroupConcatRollupOrderByAliasPreservesAggregateSlot(t *testing.T) {
+	countBranchGroupConcats := func(query *plan.Query) (branches int, perBranch []int) {
+		for _, node := range query.Nodes {
+			if node.NodeType != plan.Node_AGG {
+				continue
+			}
+			var calls int
+			for _, agg := range node.AggList {
+				if agg.GetF().GetFunc().GetObjName() == NameGroupConcat {
+					calls++
+				}
+			}
+			branches++
+			perBranch = append(perBranch, calls)
+		}
+		return branches, perBranch
+	}
+
+	for _, tc := range []struct {
+		name              string
+		sql               string
+		wantPerBranch     int
+		wantWarningCount  uint32
+		wantHiddenAggSlot int32
+	}{
+		{
+			name: "control grouping plus alias order",
+			sql: "select n_regionkey, group_concat(n_name) as g from nation " +
+				"group by n_regionkey with rollup order by grouping(n_regionkey), g",
+			wantPerBranch:     1,
+			wantWarningCount:  2,
+			wantHiddenAggSlot: -1,
+		},
+		{
+			name: "grouping plus length of alias reuses single aggregate slot",
+			sql: "select n_regionkey, group_concat(n_name) as g from nation " +
+				"group by n_regionkey with rollup order by grouping(n_regionkey) + length(g)",
+			wantPerBranch:     1,
+			wantWarningCount:  2,
+			wantHiddenAggSlot: 0,
+		},
+		{
+			name: "two identical aliases keep independent slots and bind named alias",
+			sql: "select n_regionkey, group_concat(n_name) as g1, group_concat(n_name) as g2 from nation " +
+				"group by n_regionkey with rollup order by grouping(n_regionkey) + length(g2)",
+			wantPerBranch:     2,
+			wantWarningCount:  4,
+			wantHiddenAggSlot: 1,
+		},
+		{
+			name: "unaliased group_concat in rollup order remains independent",
+			sql: "select n_regionkey, group_concat(n_name) as g from nation " +
+				"group by n_regionkey with rollup order by grouping(n_regionkey) + length(group_concat(n_name))",
+			wantPerBranch:     2,
+			wantWarningCount:  4,
+			wantHiddenAggSlot: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logicPlan, err := runOneStmt(NewMockOptimizer(true), t, tc.sql)
+			require.NoError(t, err)
+			query := logicPlan.GetQuery()
+			require.EqualValues(t, tc.wantWarningCount, query.WarningExpressionCount)
+
+			branches, perBranch := countBranchGroupConcats(query)
+			require.Equal(t, 2, branches)
+			for _, calls := range perBranch {
+				require.Equal(t, tc.wantPerBranch, calls)
+			}
+
+			if tc.wantHiddenAggSlot >= 0 {
+				var checked int
+				for _, node := range query.Nodes {
+					if node.NodeType != plan.Node_PROJECT || len(node.Children) != 1 {
+						continue
+					}
+					child := query.Nodes[node.Children[0]]
+					if child.NodeType != plan.Node_AGG {
+						continue
+					}
+					// After remap, Node_PROJECT reads its single Node_AGG child at RelPos 0
+					// with GroupBy columns at [0..len(GroupBy)) and AggList starting at len(GroupBy).
+					aggOffset := int32(len(child.GroupBy))
+					hidden := node.ProjectList[len(node.ProjectList)-1]
+					// Extract the aggregate ColRef inside GROUPING(...) + LENGTH(<agg>).
+					var foundSlot int32 = -1
+					var walk func(*plan.Expr)
+					walk = func(e *plan.Expr) {
+						if e == nil {
+							return
+						}
+						if col := e.GetCol(); col != nil && col.RelPos == 0 && col.ColPos >= aggOffset {
+							foundSlot = col.ColPos - aggOffset
+							return
+						}
+						if fn := e.GetF(); fn != nil {
+							for _, a := range fn.Args {
+								walk(a)
+							}
+						}
+					}
+					walk(hidden)
+					require.Equal(t, tc.wantHiddenAggSlot, foundSlot)
+					checked++
+				}
+				require.Equal(t, 2, checked)
+			}
+		})
+	}
+}

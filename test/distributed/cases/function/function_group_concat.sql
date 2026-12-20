@@ -385,6 +385,10 @@ select group_concat(s) as g from group_concat_warning_01 where id = 1 group by i
 show warnings;
 select distinct hex(group_concat(s)) as g from group_concat_warning_01 where id = 1 group by id order by hex(group_concat(s));
 show warnings;
+select id, group_concat(s) as g from group_concat_warning_01 where id = 1 group by id with rollup order by grouping(id), g;
+show warnings;
+select id, group_concat(s) as g from group_concat_warning_01 where id = 1 group by id with rollup order by grouping(id) + length(g);
+show warnings;
 prepare gc_params from 'select group_concat(concat(s, ?)) as g from group_concat_warning_01 where id = 1 order by hex(group_concat(concat(s, ?)))';
 set @gc_suffix = 'x';
 execute gc_params using @gc_suffix, @gc_suffix;

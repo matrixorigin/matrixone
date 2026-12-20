@@ -514,6 +514,22 @@ g
 show warnings;
 Level    Code    Message
 Warning    1260    Row 1 was cut by GROUP_CONCAT()
+select id, group_concat(s) as g from group_concat_warning_01 where id = 1 group by id with rollup order by grouping(id), g;
+id    g
+1    abcd
+null    abcd
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+select id, group_concat(s) as g from group_concat_warning_01 where id = 1 group by id with rollup order by grouping(id) + length(g);
+id    g
+1    abcd
+null    abcd
+show warnings;
+Level    Code    Message
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
+Warning    1260    Row 1 was cut by GROUP_CONCAT()
 prepare gc_params from 'select group_concat(concat(s, ?)) as g from group_concat_warning_01 where id = 1 order by hex(group_concat(concat(s, ?)))';
 set @gc_suffix = 'x';
 execute gc_params using @gc_suffix, @gc_suffix;

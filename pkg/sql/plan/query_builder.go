@@ -7930,9 +7930,13 @@ func qualifyGroupingOrderExpr(
 			continue
 		}
 		alias := selectExpr.As.Compare()
+		// Preserve the visible projection's AST node identity (matching
+		// bindSelectClause) so alias references inside hidden grouping-set
+		// sort projections reuse the selected GROUP_CONCAT aggregate slot
+		// without merging distinct aggregate calls.
 		aliasCtx.aliasMap[alias] = &aliasItem{
 			idx:     int32(selectIdx),
-			astExpr: cloneTreeExpr(selectExpr.Expr),
+			astExpr: selectExpr.Expr,
 		}
 	}
 	qualified, err := aliasCtx.qualifyColumnNames(qualified, AliasBeforeColumn)
