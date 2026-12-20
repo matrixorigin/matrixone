@@ -322,3 +322,45 @@ func TestGraphTableAnyShortestEdgeInVertexRow(t *testing.T) {
 		}
 	})
 }
+
+// An edge key of another type than the vertex key matches by SQL equality, as
+// in an ordinary pattern: 2.125 is no vertex, while 2.0 is vertex 2. The
+// shortest walks are the shortest of the walks that a bounded quantifier
+// matches with ordinary joins.
+func TestGraphTableAnyShortestMixedKeyTypes(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		conn := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		defer cleanupSQLIntegration(t, cn, "drop database if exists pgq_mixed_keys")
+		const declaration = "create property graph g_%[1]s vertex tables (v as v key (id) label v properties (id)) edge tables (%[1]s as e key (id) " +
+			"source key (src) references v (id) destination key (dst) references v (id) label e no properties)"
+		pgExec(t, ctx, conn, "create database pgq_mixed_keys", "use pgq_mixed_keys",
+			"create table v (id bigint primary key)", "insert into v values (1), (2), (3)",
+			// Fractional keys that round to a vertex, and their integral controls.
+			"create table fractional (id int primary key, src double, dst double)",
+			"insert into fractional values (1, 1, 2.125), (2, 2, 3), (3, 2.5, 1)",
+			"create table integral (id int primary key, src double, dst double)",
+			"insert into integral values (1, 1, 2.0), (2, 2, 3), (3, 3.0, 1)",
+			fmt.Sprintf(declaration, "fractional"), fmt.Sprintf(declaration, "integral"))
+		for _, graph := range []string{"fractional", "integral"} {
+			for _, edge := range []string{"-[is e]->", "<-[is e]-", "-[is e]-"} {
+				for _, quantifier := range []struct{ shortest, walks string }{{"*", "{0,3}"}, {"+", "{1,3}"}, {"{2,3}", "{2,3}"}} {
+					t.Run(graph+edge+quantifier.shortest, func(t *testing.T) {
+						shortest := graphRows(t, ctx, conn, "select * from graph_table(g_"+graph+" match p = any shortest (a)"+edge+quantifier.shortest+
+							"(b) columns (a.id as a, b.id as b, path_length(p) as n)) order by a, b")
+						walks := graphRows(t, ctx, conn, "select a, b, min(n) from graph_table(g_"+graph+" match p = (a)"+edge+quantifier.walks+
+							"(b) columns (a.id as a, b.id as b, path_length(p) as n)) group by a, b order by a, b")
+						require.Equal(t, walks, shortest)
+					})
+				}
+			}
+		}
+		require.Equal(t, []string{"2|3|1"}, graphRows(t, ctx, conn,
+			"select * from graph_table(g_fractional match p = any shortest (a)-[is e]->+(b) columns (a.id as a, b.id as b, path_length(p) as n))"))
+		require.Equal(t, []string{"1|1|0", "2|2|0", "2|3|1", "3|3|0"}, graphRows(t, ctx, conn,
+			"select * from graph_table(g_fractional match p = any shortest (a)-[is e]->*(b) columns (a.id as a, b.id as b, path_length(p) as n)) order by a, b"))
+	})
+}

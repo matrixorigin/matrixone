@@ -852,3 +852,29 @@ func TestGraphTableIdentifierCase(t *testing.T) {
 		}
 	}
 }
+
+// A search checks a vertex when it leaves it only if the edge key keeps its
+// value in the type of the vertex key.
+func TestGraphKeyKept(t *testing.T) {
+	typ := func(oid types.T, width, scale int32) Type { return Type{Id: int32(oid), Width: width, Scale: scale} }
+	for _, tc := range []struct {
+		from, to Type
+		kept     bool
+	}{
+		{typ(types.T_int64, 64, 0), typ(types.T_int64, 64, 0), true},
+		{typ(types.T_int32, 32, 0), typ(types.T_int64, 64, 0), true},
+		{typ(types.T_uint32, 32, 0), typ(types.T_int64, 64, 0), true},
+		{typ(types.T_uint16, 16, 0), typ(types.T_uint64, 64, 0), true},
+		{typ(types.T_varchar, 16, 0), typ(types.T_varchar, 16, 0), true},
+		{typ(types.T_int64, 64, 0), typ(types.T_int32, 32, 0), false},
+		{typ(types.T_uint64, 64, 0), typ(types.T_int64, 64, 0), false},
+		{typ(types.T_int32, 32, 0), typ(types.T_uint64, 64, 0), false},
+		{typ(types.T_float64, 64, 0), typ(types.T_int64, 64, 0), false},
+		{typ(types.T_int64, 64, 0), typ(types.T_float64, 64, 0), false},
+		{typ(types.T_decimal64, 10, 2), typ(types.T_decimal64, 10, 1), false},
+		{typ(types.T_varchar, 32, 0), typ(types.T_varchar, 16, 0), false},
+		{typ(types.T_char, 16, 0), typ(types.T_varchar, 16, 0), false},
+	} {
+		require.Equal(t, tc.kept, graphKeyKept(tc.from, tc.to), "%v -> %v", tc.from, tc.to)
+	}
+}

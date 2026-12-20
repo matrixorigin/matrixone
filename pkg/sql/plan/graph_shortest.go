@@ -20,6 +20,7 @@ import (
 	"strconv"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
@@ -55,6 +56,12 @@ import (
 // the join with t lets no path continue from it, and the branches join the ends
 // with their tables. Checking a vertex when it is left, and not when an edge
 // reaches it, checks it once and not for every edge that points to it.
+//
+// That holds while the key of the edge keeps its value in the type of the
+// vertex key: the same type, or a narrower integer. Otherwise the conversion
+// can make a key that no vertex has into one that a vertex has, such as 2.125
+// into 2. Such an edge is joined with its vertex by SQL equality, as in an
+// ordinary pattern, and the row takes the key of the vertex.
 //
 // The edges may connect several vertex tables. A row then has the key columns
 // of every reachable table, NULL except for its own, and the number of its
@@ -294,13 +301,52 @@ func (s *graphSearch) reaches(table *GraphElementTable) bool {
 // nodes is the general number of plan nodes of the CTE: a scan, filter and
 // projection for the anchor, and for every step two scans, two joins, a
 // recursive scan, a filter and a projection. An anchor that takes the first edge
-// has another scan and a join.
+// has another scan and a join, and so has a step that joins the vertex it
+// arrives at.
 func (s *graphSearch) nodes() int {
 	nodes := 4 + 7*len(s.steps)
-	if s.first() != nil {
+	if first := s.first(); first != nil {
 		nodes += 2
+		if !first.keepsKeys() {
+			nodes += 2
+		}
+	}
+	for _, step := range s.steps {
+		if !step.keepsKeys() {
+			nodes += 2
+		}
 	}
 	return nodes
+}
+
+// keepsKeys reports whether the key of every vertex the step arrives at keeps
+// its value in the type of the vertex key, so that the vertex can be checked
+// later.
+func (s graphSearchStep) keepsKeys() bool {
+	_, to := s.endpoints()
+	for i, column := range to.columns {
+		if !graphKeyKept(s.edge.columns[column].typ, to.vertex.columns[to.vertex.key[i]].typ) {
+			return false
+		}
+	}
+	return true
+}
+
+// graphKeyKept reports whether every value of type from keeps its identity when
+// converted to type to: the same type, or a wider integer.
+func graphKeyKept(from, to Type) bool {
+	f, t := types.T(from.Id), types.T(to.Id)
+	if f == t {
+		return f.IsInteger() || from.Width == to.Width && from.Scale == to.Scale &&
+			from.Charset == to.Charset && from.Enumvalues == to.Enumvalues
+	}
+	switch {
+	case f.IsSignedInt() && t.IsSignedInt(), f.IsUnsignedInt() && t.IsUnsignedInt():
+		return f.TypeLen() <= t.TypeLen()
+	case f.IsUnsignedInt() && t.IsSignedInt():
+		return f.TypeLen() < t.TypeLen()
+	}
+	return false
 }
 
 // first returns the step that the anchor takes, or nil if the search starts
@@ -354,7 +400,7 @@ func (s *graphSearch) row(table *GraphElementTable, start, vertex func(key int) 
 // over the scan startAlias, or nil.
 func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphSearch, startAlias string, filter tree.Expr) (*tree.CTE, error) {
 	hop := &p.pattern.Paths[path].Hops[0]
-	const row, edgeAlias, vertexAlias = "r", "e", "v"
+	const row, edgeAlias, vertexAlias, arrivalAlias = "r", "e", "v", "w"
 	ends := func(alias string, table *GraphElementTable) func(int) tree.Expr {
 		return func(key int) tree.Expr { return graphColumn(alias, table.key[key]) }
 	}
@@ -395,6 +441,11 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 				return nil, nil, nil, err
 			}
 			where = expr
+		}
+		if !step.keepsKeys() {
+			arrival := graphVariable{alias: arrivalAlias, table: to.vertex}
+			tables = graphJoin(tables, p.scan(to.vertex, arrivalAlias), graphEndpointCondition(to, arrival, edge))
+			return tables, where, ends(arrivalAlias, to.vertex), nil
 		}
 		for _, column := range to.columns {
 			if !edge.table.columns[column].notNull {

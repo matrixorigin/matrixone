@@ -69,6 +69,24 @@ select * from graph_table(org match p = any shortest (a is node)->+(t is team) c
 -- people connected through a shared team
 select * from graph_table(org match p = any shortest (a is node where a.name = 'a')-*(b is node) columns (b.name as name, path_length(p) as hops)) order by name;
 
+-- an edge key of another type matches by SQL equality, as in an ordinary
+-- pattern: 2.125 is no vertex, 2.0 is vertex 2
+create table fractional (id int primary key, src double, dst double);
+insert into fractional values (1, 1, 2.125), (2, 2, 3), (3, 2.5, 1);
+create table integral (id int primary key, src double, dst double);
+insert into integral values (1, 1, 2.0), (2, 2, 3), (3, 3.0, 1);
+create property graph g_fractional
+    vertex tables (node as node key (id) label node properties (id))
+    edge tables (fractional as e key (id) source key (src) references node (id) destination key (dst) references node (id) label e no properties);
+create property graph g_integral
+    vertex tables (node as node key (id) label node properties (id))
+    edge tables (integral as e key (id) source key (src) references node (id) destination key (dst) references node (id) label e no properties);
+select * from graph_table(g_fractional match p = any shortest (a where a.id <= 3)-[is e]->*(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
+select a, b, min(n) as hops from graph_table(g_fractional match p = (a where a.id <= 3)-[is e]->{0,3}(b) columns (a.id as a, b.id as b, path_length(p) as n)) g group by a, b order by a, b;
+select * from graph_table(g_fractional match p = any shortest (a)-[is e]-+(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
+select * from graph_table(g_integral match p = any shortest (a)-[is e]->+(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
+select * from graph_table(g_integral match p = any shortest (a where a.id <= 3)<-[is e]-*(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
+
 -- rejected by name
 select * from graph_table(net match any shortest (a)->(b) columns (b.id as id));
 select * from graph_table(net match any shortest (a)->*(b)->(c) columns (c.id as id));
