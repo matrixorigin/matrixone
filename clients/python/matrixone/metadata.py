@@ -163,6 +163,16 @@ class BaseMetadataManager:
             return f"SELECT * FROM metadata_scan({table_token}, {column_param}) g"
 
     @staticmethod
+    def _scan_columns(columns, distinct_object_name):
+        """Use one projection for statistics planning and row selection."""
+        if isinstance(columns, str) and columns != '*':
+            columns = [MetadataColumn(columns)]
+        if distinct_object_name and columns is not None:
+            if columns not in (['object_name'], [MetadataColumn.OBJECT_NAME]):
+                raise ValueError('distinct_object_name permits only columns=["object_name"] or columns=None')
+        return columns
+
+    @staticmethod
     def _needs_column_statistics(columns, source_column, distinct):
         if source_column is not None or distinct or columns is None:
             return False
@@ -509,7 +519,7 @@ class MetadataManager(BaseMetadataManager):
         columns: Optional[Union[List[Union[MetadataColumn, str]], str]] = None,
         distinct_object_name: Optional[bool] = None,
         source_column: Optional[str] = None,
-    ) -> Union[Result, List[MetadataRow]]:
+    ) -> Union[Result, List[MetadataRow], List[Dict[str, Any]]]:
         """
         Scan table metadata using metadata_scan function.
 
@@ -519,13 +529,14 @@ class MetadataManager(BaseMetadataManager):
             tablename: Table name
             is_tombstone: Optional tombstone flag (True or False)
             indexname: Optional index name
-            columns: Optional list of columns to return. Can be MetadataColumn enum values or strings.
-                If None, returns all columns as SQLAlchemy Result. If specified, returns List of MetadataRow.
+            columns: A metadata column name or a list of names or MetadataColumn values.
+                Use "*" or [] for all fields, or None for the raw result.
             distinct_object_name: Optional flag to return distinct object names only.
 
         Returns:
             - If columns is None: SQLAlchemy Result object
-            - If columns is specified: List of MetadataRow
+            - "*" or []: List of MetadataRow
+            - Named columns: List of dictionaries
 
         Example::
 
@@ -550,14 +561,12 @@ class MetadataManager(BaseMetadataManager):
                                          columns=[MetadataColumn.COL_NAME,
                                                   MetadataColumn.ROWS_CNT])
             for row in rows:
-                print(f"Column: {row.col_name}, Rows: {row.rows_cnt}")
+                print(f"Column: {row['col_name']}, Rows: {row['rows_cnt']}")
 
             # Get all structured results
             rows = client.metadata.scan("test_db", "users", columns="*")
         """
-        if distinct_object_name and columns is not None:
-            if columns not in (['object_name'], [MetadataColumn.OBJECT_NAME]):
-                raise ValueError('distinct_object_name permits only columns=["object_name"] or columns=None')
+        columns = self._scan_columns(columns, distinct_object_name)
         # Build SQL query
         sql = self._build_metadata_scan_sql(
             dbname, tablename, is_tombstone, indexname, distinct_object_name, source_column
@@ -763,10 +772,10 @@ class AsyncMetadataManager(BaseMetadataManager):
         tablename: str,
         is_tombstone: Optional[bool] = None,
         indexname: Optional[str] = None,
-        columns: Optional[List[Union[MetadataColumn, str]]] = None,
+        columns: Optional[Union[List[Union[MetadataColumn, str]], str]] = None,
         distinct_object_name: Optional[bool] = None,
         source_column: Optional[str] = None,
-    ) -> Union[Result, List[MetadataRow]]:
+    ) -> Union[Result, List[MetadataRow], List[Dict[str, Any]]]:
         """
         Scan table metadata using metadata_scan function (async).
 
@@ -776,10 +785,11 @@ class AsyncMetadataManager(BaseMetadataManager):
             tablename: Table name
             is_tombstone: Optional tombstone flag (True or False)
             indexname: Optional index name
-            columns: Optional list of columns to return
+            columns: A metadata column name or a list of names or MetadataColumn values.
+                Use "*" or [] for all fields, or None for the raw result.
 
         Returns:
-            SQLAlchemy Result object
+            Raw result, MetadataRow objects for all fields, or dictionaries for named columns.
 
         Example::
 
@@ -798,9 +808,7 @@ class AsyncMetadataManager(BaseMetadataManager):
             # Scan specific index
             result = await client.metadata.scan("test_db", "users", indexname="idx_name")
         """
-        if distinct_object_name and columns is not None:
-            if columns not in (['object_name'], [MetadataColumn.OBJECT_NAME]):
-                raise ValueError('distinct_object_name permits only columns=["object_name"] or columns=None')
+        columns = self._scan_columns(columns, distinct_object_name)
         # Build SQL query
         sql = self._build_metadata_scan_sql(
             dbname, tablename, is_tombstone, indexname, distinct_object_name, source_column

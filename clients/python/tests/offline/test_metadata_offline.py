@@ -586,6 +586,45 @@ class TestAsyncSessionMetadataManager(unittest.TestCase):
 class TestMetadataSQLConsistency(unittest.TestCase):
     """Test that sync/async/session generate identical SQL"""
 
+    def test_scan_single_column_name(self):
+        row = dict(
+            col_name="id", object_name="obj", is_hidden=False, obj_loc="loc",
+            create_ts="1", delete_ts="0", rows_cnt=7, null_cnt=0,
+            compress_size=10, origin_size=20, min=None,
+        )
+
+        def result(values):
+            response = Mock()
+            response.fetchall.return_value = [Mock(_mapping=values)]
+            return response
+
+        for manager, executor in ((MetadataManager, Mock()), (AsyncMetadataManager, AsyncMock())):
+            for column, expected in (("rows_cnt", 7), ("min", b"encoded")):
+                with self.subTest(manager=manager.__name__, column=column):
+                    executor.execute.reset_mock()
+                    executor.execute.side_effect = [result(row), result(dict(row, min=b"encoded"))]
+                    rows = manager(executor).scan("db", "t", columns=column)
+                    if asyncio.iscoroutine(rows):
+                        rows = asyncio.run(rows)
+                    self.assertEqual(rows, [{column: expected}])
+                    self.assertEqual(executor.execute.call_count, 2 if column == "min" else 1)
+                    if column == "min":
+                        self.assertIn("metadata_scan('db.t', 'id')", executor.execute.call_args.args[0])
+
+    def test_distinct_single_column_name(self):
+        executor = Mock()
+        executor.execute.return_value.fetchall.return_value = [("obj",)]
+        manager = MetadataManager(executor)
+        self.assertEqual(
+            manager.scan("db", "t", columns="object_name", distinct_object_name=True),
+            [{"object_name": "obj"}],
+        )
+        with self.assertRaisesRegex(ValueError, "distinct_object_name"):
+            manager.scan("db", "t", columns="rows_cnt", distinct_object_name=True)
+        with self.assertRaises(ValueError):
+            manager.scan("db", "t", columns="unknown_column")
+        executor.execute.assert_called_once()
+
     def test_scan_sql_consistency(self):
         """Test scan() SQL consistency across all contexts"""
         # Setup mocks
