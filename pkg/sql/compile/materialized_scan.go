@@ -51,19 +51,33 @@ func (c *Compile) materializedScanIsSerial(scan int32) bool {
 	if c.anal == nil || c.anal.qry == nil {
 		return false
 	}
-	nodes := c.anal.qry.Nodes
-	// find walks down to the scan, carrying whether a FULL OUTER JOIN without
-	// equality is above it. On the way back up, open tells whether the node
-	// is still in the pipeline that the scan's workers would copy.
-	var find func(idx int32, fullOuter bool) (found, serial, open bool)
-	find = func(idx int32, fullOuter bool) (bool, bool, bool) {
-		if idx < 0 || int(idx) >= len(nodes) || nodes[idx] == nil {
-			return false, false, false
+	if c.serialSinkScans == nil || c.serialSinkScansOf != c.anal.qry {
+		c.serialSinkScans, c.serialSinkScansOf = c.findSerialSinkScans(c.anal.qry), c.anal.qry
+	}
+	return c.serialSinkScans[scan]
+}
+
+// findSerialSinkScans answers materializedScanIsSerial for every sink scan of
+// the query in one walk.
+func (c *Compile) findSerialSinkScans(qry *plan.Query) map[int32]bool {
+	serial := make(map[int32]bool)
+	type open struct {
+		scan   int32
+		serial bool
+	}
+	// walk returns the scans below idx whose pipeline goes on into idx's
+	// parent. fullOuter is set below a FULL OUTER JOIN without equality.
+	var walk func(idx int32, fullOuter bool) []open
+	walk = func(idx int32, fullOuter bool) []open {
+		if idx < 0 || int(idx) >= len(qry.Nodes) || qry.Nodes[idx] == nil {
+			return nil
 		}
-		node := nodes[idx]
-		if idx == scan {
-			return true, fullOuter || node.Limit != nil, true
+		node := qry.Nodes[idx]
+		if node.NodeType == plan.Node_SINK_SCAN {
+			return []open{{idx, fullOuter || node.Limit != nil}}
 		}
+		endsPipeline := len(node.OrderBy) > 0 || node.NodeType == plan.Node_AGG
+		var scans []open
 		for i, child := range node.Children {
 			buildSide := node.NodeType == plan.Node_JOIN && i > 0
 			childFullOuter := fullOuter && !buildSide
@@ -71,36 +85,42 @@ func (c *Compile) materializedScanIsSerial(scan int32) bool {
 				node.JoinType == plan.Node_OUTER && !c.broadcastJoinUsesHash(node) {
 				childFullOuter = true
 			}
-			found, serial, open := find(child, childFullOuter)
-			if !found {
-				continue
+			for _, s := range walk(child, childFullOuter) {
+				if buildSide { // the hash build ends the pipeline
+					serial[s.scan] = s.serial
+					continue
+				}
+				// The limit of a group by or a sort applies to its own output.
+				if !copiesSafely(node) || node.Limit != nil && !endsPipeline {
+					s.serial = true
+				}
+				if endsPipeline {
+					serial[s.scan] = s.serial
+				} else {
+					scans = append(scans, s)
+				}
 			}
-			if !open || buildSide {
-				return true, serial, false // the hash build ends the pipeline
-			}
-			endsPipeline := len(node.OrderBy) > 0 || node.NodeType == plan.Node_AGG
-			// The limit of a group by or a sort applies to its own output.
-			if !copiesSafely(node) || node.Limit != nil && !endsPipeline {
-				serial = true
-			}
-			return true, serial, !endsPipeline
 		}
-		return false, false, false
+		return scans
 	}
-	for _, root := range c.anal.qry.Steps {
-		if found, serial, _ := find(root, false); found {
-			return serial
+	for _, root := range qry.Steps {
+		for _, s := range walk(root, false) {
+			serial[s.scan] = s.serial
 		}
 	}
-	return false
+	return serial
 }
 
 // copiesSafely reports whether the scan's workers may each run a copy of node.
 // A group by and a sort end their workers' pipeline: their own workers merge.
 func copiesSafely(node *plan.Node) bool {
 	switch node.NodeType {
-	case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_JOIN, plan.Node_AGG:
+	case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_AGG:
 		return true
+	case plan.Node_JOIN:
+		// A FULL OUTER JOIN keeps a bitmap of matched build rows for each
+		// worker of its probe side.
+		return node.JoinType != plan.Node_OUTER
 	case plan.Node_SORT:
 		return len(node.OrderBy) > 0
 	}

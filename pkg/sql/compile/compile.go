@@ -676,6 +676,7 @@ func (c *Compile) clear() {
 	for k := range c.materializedReaderIDs {
 		delete(c.materializedReaderIDs, k)
 	}
+	c.serialSinkScans, c.serialSinkScansOf = nil, nil
 	for k := range c.cnLabel {
 		delete(c.cnLabel, k)
 	}

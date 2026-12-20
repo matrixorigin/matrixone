@@ -20,6 +20,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -151,4 +152,108 @@ func TestShareReaderRejectsInvalidUse(t *testing.T) {
 	require.NoError(t, source.ShareReader(0, 2))
 	require.Error(t, source.ShareReader(0, 2), "already shared")
 	source.Close()
+}
+
+// Workers read spilled records one at a time, so a memory budget that fits one
+// read is enough, as it is for a reader with one worker.
+func TestSharedReaderWorkersReadSpilledRecordsInTurn(t *testing.T) {
+	const records, workers = 64, 8
+	mp := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(mp)
+	budget := newTestSpillBudget(1<<30, 1<<30, 8)
+	source := newSource(1, sharedMaterializedSourceMaxBytes)
+	source.memoryBatchLimit = 1
+	require.NoError(t, source.Begin(mp, budget.config(testSpillFactory(t.TempDir()))))
+	require.NoError(t, source.ShareReader(0, workers))
+	for value := range int64(records) {
+		bat := testInt64Batch(t, mp, value)
+		require.NoError(t, source.Append(bat))
+		bat.Clean(mp)
+	}
+	source.Finish(nil)
+	require.Equal(t, records-1, source.spillBatchCount)
+	// Every spilled record has the same size: allow one read buffer at a time.
+	payload := uint64(source.spillBytes/int64(source.spillBatchCount)) - uint64(spillBatchHeaderSize)
+	budget.setCap(testBudgetMemory, payload)
+
+	parts, errs := make([][]int64, workers), make([]error, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			parts[i], errs[i] = readShared(source, 0)
+		}()
+	}
+	wg.Wait()
+	require.NoError(t, errors.Join(errs...))
+	got := slices.Concat(parts...)
+	slices.Sort(got)
+	require.Len(t, got, records)
+	for i, value := range got {
+		require.Equal(t, int64(i), value)
+	}
+	memory, disk, fd := budget.usage()
+	require.Zero(t, memory+disk+fd)
+}
+
+// The workers take batches while the producer still writes: the producer
+// finishes only after each worker has read one. A worker waits after its first
+// batch, so that the others get one too.
+func TestSharedReaderWorkersReadDuringProduction(t *testing.T) {
+	const workers = 4
+	mp := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(mp)
+	source := NewSource(1)
+	require.NoError(t, source.Begin(mp))
+	require.NoError(t, source.ShareReader(0, workers))
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute) // fails instead of hanging
+	defer cancel()
+	first, proceed := make(chan struct{}, workers), make(chan struct{})
+	parts, errs := make([][]int64, workers), make([]error, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer source.ReleaseReader(0)
+			for {
+				bat, end, err := source.NextShared(ctx, 0)
+				if err != nil || end {
+					errs[i] = err
+					return
+				}
+				parts[i] = append(parts[i], vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0])...)
+				bat.Clean(source.ReaderMP())
+				if len(parts[i]) == 1 {
+					first <- struct{}{}
+					select {
+					case <-proceed:
+					case <-ctx.Done():
+						return
+					}
+				}
+			}
+		}()
+	}
+	for value := range int64(workers) {
+		bat := testInt64Batch(t, mp, value)
+		require.NoError(t, source.Append(bat))
+		bat.Clean(mp)
+	}
+	for range workers {
+		select {
+		case <-first:
+		case <-ctx.Done():
+			t.Fatal("a worker did not read while the producer was writing")
+		}
+	}
+	source.Finish(nil)
+	close(proceed)
+	wg.Wait()
+	require.NoError(t, errors.Join(errs...))
+	for i := range parts {
+		require.Len(t, parts[i], 1, "each worker took exactly one batch")
+	}
 }
