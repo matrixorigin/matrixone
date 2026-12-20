@@ -32,8 +32,8 @@ import (
 //	WITH RECURSIVE search(start, vertex, hops, phase) AS (
 //	    SELECT a.id, a.id, 0, 0 FROM a WHERE <predicate of a>
 //	    UNION DISTINCT
-//	    SELECT s.start, t.id, s.hops + 1, least(s.hops + 1, n)
-//	    FROM search s JOIN e ON e.src = s.vertex JOIN t ON t.id = e.dst
+//	    SELECT s.start, e.dst, s.hops + 1, least(s.hops + 1, n)
+//	    FROM search s JOIN t ON t.id = s.vertex JOIN e ON e.src = t.id
 //	    WHERE <predicate of e> AND s.hops < m)
 //
 // which deduplicates on (start, vertex, phase). Rounds run breadth-first, so
@@ -42,6 +42,11 @@ import (
 // than n hops apart from the same vertex reached in n or more, so that the
 // rows of phase n hold the shortest walks within the bounds. It is left out
 // when n is 0.
+//
+// An edge may point to a vertex that does not exist. Such a row is kept, but
+// the join with t lets no path continue from it, and the branches join the ends
+// with their tables. Checking a vertex when it is left, and not when an edge
+// reaches it, checks it once and not for every edge that points to it.
 //
 // The edges may connect several vertex tables. A row then has the key columns
 // of every reachable table, NULL except for its own, and the number of its
@@ -281,16 +286,16 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 	for _, step := range s.steps {
 		from, to := step.endpoints()
 		edge := graphVariable{alias: edgeAlias, table: &step.edge.GraphElementTable}
-		var leave tree.Expr
+		var exists tree.Expr
 		if s.several() {
-			leave = tree.NewComparisonExpr(tree.EQUAL, graphColumn(row, graphSearchTable), graphInt(s.number[from.vertex]))
+			exists = tree.NewComparisonExpr(tree.EQUAL, graphColumn(row, graphSearchTable), graphInt(s.number[from.vertex]))
 		}
-		for i, column := range from.columns {
-			leave = graphAnd(leave, tree.NewComparisonExpr(tree.EQUAL, graphColumn(row, s.column(from.vertex, i)), graphColumn(edgeAlias, column)))
+		for i, key := range from.vertex.key {
+			exists = graphAnd(exists, tree.NewComparisonExpr(tree.EQUAL, graphColumn(row, s.column(from.vertex, i)), graphColumn(vertexAlias, key)))
 		}
-		reached := graphVariable{alias: vertexAlias, table: to.vertex}
-		tables := graphJoin(tree.NewAliasedTableExpr(graphCTEName(s.name), row, nil), p.scan(edge.table, edgeAlias), leave)
-		tables = graphJoin(tables, p.scan(to.vertex, vertexAlias), graphEndpointCondition(to, reached, edge))
+		left := graphVariable{alias: vertexAlias, table: from.vertex}
+		tables := graphJoin(tree.NewAliasedTableExpr(graphCTEName(s.name), row, nil), p.scan(from.vertex, vertexAlias), exists)
+		tables = graphJoin(tables, p.scan(edge.table, edgeAlias), graphEndpointCondition(from, left, edge))
 
 		var where tree.Expr
 		if s.most >= 0 {
@@ -310,7 +315,8 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 			where = graphAnd(where, expr)
 		}
 		start := func(key int) tree.Expr { return graphColumn(row, graphSearchStart(key)) }
-		member := clause(s.row(to.vertex, start, ends(vertexAlias, to.vertex), next, phase), tables, where)
+		end := func(key int) tree.Expr { return graphColumn(edgeAlias, to.columns[key]) }
+		member := clause(s.row(to.vertex, start, end, next, phase), tables, where)
 		body = tree.NewUnionClause(tree.UNION, body, member, false)
 	}
 
