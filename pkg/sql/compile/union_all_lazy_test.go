@@ -21,6 +21,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
@@ -744,4 +745,99 @@ func TestLazyUnionAllCancellationLeavesSecondBranchUnstarted(t *testing.T) {
 	require.Zero(t, rightCalls.Load())
 
 	freeLazyUnionAllTestScope(c, root)
+}
+
+// Every pipeline of a shuffle join's input shuffles its own rows, also the
+// branches of a UNION ALL on the build side. Merged into one stream, a single
+// thread would shuffle the whole input.
+func TestShuffleJoinKeepsInputPipelinesApart(t *testing.T) {
+	const apart, merged = 3, 1
+	for _, test := range []struct {
+		name     string
+		joinType planpb.Node_JoinType
+		dop      int32
+		exec     plan2.ExecType
+		edit     func(union *planpb.Node)
+		probe    int // pipelines that shuffle the probe input, a UNION ALL of three scans
+		build    int // the same for the build input
+	}{
+		{name: "INNER", dop: 4, exec: plan2.ExecTypeAP_ONECN, probe: apart, build: apart},
+		{name: "LEFT keeps one stream per UNION ALL", joinType: planpb.Node_LEFT, dop: 4,
+			exec: plan2.ExecTypeAP_ONECN, probe: merged, build: merged},
+		{name: "more pipelines than workers", dop: 2, exec: plan2.ExecTypeAP_ONECN, probe: merged, build: merged},
+		{name: "TP", dop: 4, exec: plan2.ExecTypeTP, probe: merged, build: merged},
+		{name: "LIMIT on the UNION ALL", dop: 4, exec: plan2.ExecTypeAP_ONECN, probe: merged, build: merged,
+			edit: func(union *planpb.Node) { union.Limit = plan2.MakePlan2Uint64ConstExprWithType(1) }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := newLazyUnionAllTestCompile(t)
+			c.execType = test.exec
+			c.addr = "cn-local:6001"
+			c.cnList = engine.Nodes{{Addr: c.addr, Mcpu: int(test.dop)}}
+			typ := planpb.Type{Id: int32(types.T_int64)}
+			col := func(rel int32) *planpb.Expr {
+				return &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: rel}}}
+			}
+			on, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, "=", []*planpb.Expr{col(0), col(1)})
+			require.NoError(t, err)
+			probe, build := nestedUnionAllPlanNodes(false), nestedUnionAllPlanNodes(false)
+			for _, node := range build {
+				for i := range node.Children {
+					node.Children[i] += int32(len(probe))
+				}
+			}
+			probeID, buildID, joinID := len(probe)-1, len(probe)+len(build)-1, len(probe)+len(build)
+			nodes := append(append(probe, build...), &planpb.Node{
+				NodeType: planpb.Node_JOIN, JoinType: test.joinType, Children: []int32{int32(probeID), int32(buildID)},
+				OnList:      []*planpb.Expr{on},
+				SendMsgList: []planpb.MsgHeader{{MsgType: int32(message.MsgJoinMap), MsgTag: 1}}})
+			for i, node := range nodes {
+				node.NodeId = int32(i)
+				node.ProjectList = []*planpb.Expr{col(0)}
+				node.Stats = &planpb.Stats{Dop: test.dop, HashmapStats: &planpb.HashMapStats{}}
+			}
+			nodes[joinID].Stats.HashmapStats = &planpb.HashMapStats{Shuffle: true,
+				ShuffleType: planpb.ShuffleType_Hash, HashmapSize: 1 << 22}
+			if test.edit != nil {
+				test.edit(nodes[probeID])
+				test.edit(nodes[buildID])
+			}
+			c.pn = &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{Nodes: nodes, Steps: []int32{int32(joinID)}}}}
+
+			scopes, err := c.compilePlanScope(0, int32(joinID), nodes)
+			require.NoError(t, err)
+			shuffles := map[int]int{} // by the UNION ALL whose rows are shuffled
+			var visit func(s *Scope) int
+			visit = func(s *Scope) int {
+				union := -1
+				for _, pre := range s.PreScopes {
+					if id := visit(pre); id >= 0 {
+						union = id
+					}
+				}
+				shuffle := false
+				_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
+					if id := op.GetOperatorBase().GetIdx(); id == probeID || id == buildID {
+						union = id
+					}
+					shuffle = shuffle || op.OpType() == vm.Shuffle
+					return nil
+				})
+				if !shuffle {
+					return union
+				}
+				shuffles[union]++
+				return -1
+			}
+			for _, s := range scopes {
+				visit(s)
+			}
+			require.Equal(t, map[int]int{probeID: test.probe, buildID: test.build}, shuffles)
+			for _, s := range scopes {
+				s.FreeOperator(c)
+				s.release()
+			}
+			c.proc.Free()
+		})
+	}
 }
