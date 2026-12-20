@@ -2683,6 +2683,8 @@ func TestGroupConcatWarningIdentity(t *testing.T) {
 		{"select group_concat(n_name order by n_nationkey) from nation order by (group_concat(n_name order by n_nationkey))", 1},
 		{"select group_concat(n_name order by n_nationkey) from nation order by group_concat(n_name order by n_nationkey desc)", 2},
 		{"select group_concat((n_regionkey <=> 0) or (n_regionkey = 1)) from nation order by hex(group_concat(n_regionkey <=> (0 or (n_regionkey = 1))))", 2},
+		{"select group_concat(case when (n_regionkey <=> 0) or (n_regionkey = 1) then 1 else 0 end) from nation order by hex(group_concat(case when n_regionkey <=> (0 or (n_regionkey = 1)) then 1 else 0 end))", 2},
+		{"select hex(group_concat(n_name)) from nation group by n_regionkey order by HEX(GROUP_CONCAT(n_name))", 1},
 		{"select GROUP_CONCAT(n_name) from nation order by group_concat(n_name)", 1},
 		{"select group_concat(n_name) from nation order by group_concat('n_name')", 2},
 		{"select group_concat(n_name) from nation order by group_concat(distinct n_name)", 2},

@@ -7781,7 +7781,7 @@ func prepareGroupingSetOrderByProjects(
 			}
 			if matchesSelect {
 				resolve.bindVisible[i] = true
-				if groupingSetOrderExprEqual(order.Expr, matchedSelectExpr) {
+				if orderExprEqual(order.Expr, matchedSelectExpr) {
 					// The ORDER BY syntax itself names the selected expression.
 					// Rebind the SELECT spelling so identifier-case differences
 					// cannot miss the branch projection's AST key.
@@ -7823,17 +7823,29 @@ func groupingSetOrderMatchesSelectExpr(
 		return nil, false, err
 	}
 	for _, selectExpr := range selectList {
-		if groupingSetOrderExprEqual(qualifiedOrder, selectExpr.Expr) {
+		if orderExprEqual(qualifiedOrder, selectExpr.Expr) {
 			return selectExpr.Expr, true, nil
 		}
 	}
 	return nil, false, nil
 }
 
-func groupingSetOrderExprEqual(left, right tree.Expr) bool {
+// Formatted SQL can lose operator nesting. Compare the complete trees,
+// normalizing identifier spelling only when the direct match fails.
+func orderExprEqual(left, right tree.Expr) bool {
+	left, right = unwrapParenExpr(left), unwrapParenExpr(right)
+	if reflect.TypeOf(left) != reflect.TypeOf(right) {
+		return false
+	}
+	if reflect.DeepEqual(left, right) {
+		return true
+	}
 	normalizeIdentifiers := func(expr tree.Expr) tree.Expr {
 		normalized := cloneTreeExpr(expr)
 		walkGroupingSetOrderByExpr(normalized, func(node tree.Expr) bool {
+			if fn, ok := node.(*tree.FuncExpr); ok && fn.FuncName != nil {
+				fn.FuncName = tree.NewCStr(fn.FuncName.Compare(), 0)
+			}
 			name, ok := node.(*tree.UnresolvedName)
 			if !ok {
 				return true
@@ -7845,7 +7857,7 @@ func groupingSetOrderExprEqual(left, right tree.Expr) bool {
 			}
 			return true
 		})
-		return unwrapParenExpr(normalized)
+		return normalized
 	}
 
 	return reflect.DeepEqual(normalizeIdentifiers(left), normalizeIdentifiers(right))

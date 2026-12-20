@@ -317,6 +317,11 @@ set session group_concat_max_len = 1024;
 drop table group_concat_max_len_01;
 
 -- Independent calls report each cut, including a cut inside a multibyte value.
+drop table if exists group_concat_flags;
+create table group_concat_flags(k bool,q bool,v varchar(8));
+insert into group_concat_flags values(false,true,'a'),(true,true,'b');
+select group_concat(v) as g,case when (k <=> false) or q then 1 else 0 end as projected from group_concat_flags group by k,q order by case when k <=> (false or q) then 1 else 0 end,k desc limit 1;
+drop table group_concat_flags;
 drop table if exists group_concat_warning_01;
 create table group_concat_warning_01 (id int primary key, s varchar(16));
 insert into group_concat_warning_01 values (1, 'éé'), (2, '中中'), (3, 'abcd');

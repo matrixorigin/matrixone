@@ -15,8 +15,6 @@
 package plan
 
 import (
-	"fmt"
-
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -121,72 +119,18 @@ func makeProjectColRef(ctx *BindContext, pos int32) *plan.Expr {
 	return GetColExpr(ctx.projects[pos].Typ, ctx.projectTag, pos)
 }
 
-// groupConcatExprKey combines the normalized SQL identity with an AST shape.
-// The formatter normalizes names and retains parameter positions, while the
-// shape retains operator nesting that the formatter can omit, such as the
-// distinction between `k <=> (false OR b)` and `(k <=> false) OR b`.
-func groupConcatExprKey(expr tree.Expr) string {
-	expr = unwrapParenExpr(expr)
-	return groupConcatExprShape(expr) + "\x00" + tree.StringWithOpts(
-		expr,
-		dialect.MYSQL,
-		tree.WithParamExprOffset(),
-		tree.WithNormalizedExprNames(),
-		tree.WithSingleQuoteString(),
-		tree.WithQuoteIdentifier(),
-	)
-}
-
-func groupConcatExprShape(expr tree.Expr) string {
-	switch e := expr.(type) {
-	case *tree.ParenExpr:
-		return "paren(" + groupConcatExprShape(e.Expr) + ")"
-	case *tree.BinaryExpr:
-		return fmt.Sprintf("binary:%d(%s,%s)", e.Op, groupConcatExprShape(e.Left), groupConcatExprShape(e.Right))
-	case *tree.ComparisonExpr:
-		return fmt.Sprintf("comparison:%d(%s,%s,%s)", e.Op, groupConcatExprShape(e.Left), groupConcatExprShape(e.Right), groupConcatExprShape(e.Escape))
-	case *tree.OrExpr:
-		return "or(" + groupConcatExprShape(e.Left) + "," + groupConcatExprShape(e.Right) + ")"
-	case *tree.AndExpr:
-		return "and(" + groupConcatExprShape(e.Left) + "," + groupConcatExprShape(e.Right) + ")"
-	case *tree.XorExpr:
-		return "xor(" + groupConcatExprShape(e.Left) + "," + groupConcatExprShape(e.Right) + ")"
-	case *tree.NotExpr:
-		return "not(" + groupConcatExprShape(e.Expr) + ")"
-	case *tree.UnaryExpr:
-		return fmt.Sprintf("unary:%d(%s)", e.Op, groupConcatExprShape(e.Expr))
-	case *tree.FuncExpr:
-		shape := fmt.Sprintf("func:%d:%d:", e.Type, e.AggType)
-		for _, arg := range e.Exprs {
-			shape += groupConcatExprShape(arg) + ","
+// Only an ORDER BY that evaluates GROUP_CONCAT in this query block can
+// reuse a selected warning slot. Other sort keys follow normal binding.
+func orderUsesGroupConcat(expr tree.Expr) bool {
+	found := false
+	walkGroupingSetOrderByExpr(expr, func(node tree.Expr) bool {
+		if _, subquery := node.(*tree.Subquery); found || subquery {
+			return false
 		}
-		for _, order := range e.OrderBy {
-			if order == nil {
-				shape += "nil,"
-				continue
-			}
-			shape += fmt.Sprintf("order:%d:%d:%t(%s),", order.Direction, order.NullsPosition, order.NullOrder, groupConcatExprShape(order.Expr))
-		}
-		return shape
-	case *tree.CastExpr:
-		return "cast(" + groupConcatExprShape(e.Expr) + ")"
-	case *tree.IsNullExpr:
-		return "isnull(" + groupConcatExprShape(e.Expr) + ")"
-	case *tree.IsNotNullExpr:
-		return "isnotnull(" + groupConcatExprShape(e.Expr) + ")"
-	case *tree.Tuple:
-		shape := "tuple("
-		for _, item := range e.Exprs {
-			shape += groupConcatExprShape(item) + ","
-		}
-		return shape + ")"
-	default:
-		return fmt.Sprintf("%T", expr)
-	}
-}
-
-func groupConcatExprEqual(left, right tree.Expr) bool {
-	return groupConcatExprKey(left) == groupConcatExprKey(right)
+		_, found = groupConcatCall(node)
+		return !found
+	})
+	return found
 }
 
 // Only selected aggregate slots are eligible. HAVING and previously bound
@@ -333,10 +277,10 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 		return nil, err
 	}
 
-	if len(b.ctx.groupConcatByExpr) > 0 {
+	if len(b.ctx.groupConcatByExpr) > 0 && orderUsesGroupConcat(astExpr) {
 		// Exact projections (including grouped wrappers) are already bound.
 		for _, field := range b.ctx.projectByAst {
-			if groupConcatExprEqual(astExpr, field.ast) {
+			if orderExprEqual(astExpr, field.ast) {
 				return makeProjectColRef(b.ctx, field.pos), nil
 			}
 		}
