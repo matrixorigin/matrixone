@@ -68,6 +68,17 @@ type graphPathHop struct {
 	last        bool
 }
 
+// length is the number of edges of the path.
+func (a graphPathAssignment) length() int {
+	n := 0
+	for _, hop := range a.hops {
+		if hop.edge != nil {
+			n++
+		}
+	}
+	return n
+}
+
 func (h graphPathHop) endpoints() (from, to graphEndpoint) {
 	if h.reverse {
 		return h.edge.destination, h.edge.source
@@ -85,6 +96,7 @@ type graphPatternPlanner struct {
 	positions []graphPosition // of each path: source, then edge and destination of each hop
 	offsets   []int           // first position of each path
 	domains   map[string]*graphVariableDomain
+	paths     map[string]bool // declared path variables
 	exprs     *graphExprPlan
 }
 
@@ -174,11 +186,7 @@ func (p *graphPatternPlanner) build() (int32, error) {
 func (p *graphPatternPlanner) reserveBranchNodes(ctx context.Context, paths []graphPathAssignment) error {
 	cost := 1 + 2*len(paths)
 	for _, path := range paths {
-		for _, hop := range path.hops {
-			if hop.edge != nil {
-				cost += 4
-			}
-		}
+		cost += 4 * path.length()
 	}
 	if p.query != nil {
 		cost++
@@ -311,6 +319,10 @@ func (p *graphPatternPlanner) walk(ctx context.Context, done []graphPathAssignme
 		}
 	}
 	return nil
+}
+
+func graphInt(n int) tree.Expr {
+	return tree.NewNumVal(int64(n), strconv.Itoa(n), false, tree.P_int64)
 }
 
 func graphFalse() tree.Expr { return graphBool(false) }
@@ -525,6 +537,12 @@ func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssign
 				return nil, err
 			}
 			current = next
+		}
+	}
+	scope.lengths = make(map[string]tree.Expr)
+	for k, assigned := range paths {
+		if variable := g.Paths[k].Variable; variable != nil {
+			scope.lengths[variable.Compare()] = graphInt(assigned.length())
 		}
 	}
 	if g.Where != nil && !p.exprs.deferPredicate[len(p.exprs.deferPredicate)-1] {

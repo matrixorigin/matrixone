@@ -56,6 +56,7 @@ type graphSlotKind int
 const (
 	graphSlotValue  graphSlotKind = iota // the property value
 	graphSlotExists                      // PROPERTY_EXISTS
+	graphSlotLength                      // PATH_LENGTH; the variable is a path
 )
 
 type graphSlotKey struct {
@@ -105,7 +106,7 @@ func (p *graphPatternPlanner) planExprs(ctx context.Context) error {
 	// The probe leaves references unresolved: it rejects unsupported
 	// constructs by name and records names that generated tables and columns
 	// must avoid when binding subqueries.
-	probe := graphExprRewriter{ctx: ctx, variables: p.domains, values: graphProbeValues{}, reserved: make(map[string]bool)}
+	probe := graphExprRewriter{ctx: ctx, variables: p.domains, values: graphProbeValues{ctx: ctx, paths: p.paths}, reserved: make(map[string]bool)}
 	plan.deferPredicate = make([]bool, len(predicates))
 	for i, e := range predicates {
 		if e == nil {
@@ -285,6 +286,13 @@ func (v graphSlotValues) propertyExists(variable, property string) (tree.Expr, e
 	return v.plan.slot(graphSlotKey{kind: graphSlotExists, variable: variable, property: property}), nil
 }
 
+func (v graphSlotValues) pathLength(path string) (tree.Expr, error) {
+	if v.restricted {
+		return nil, graphElementPathError(v.ctx, path)
+	}
+	return v.plan.slot(graphSlotKey{kind: graphSlotLength, variable: path}), nil
+}
+
 func (v graphSlotValues) matchNumber() (tree.Expr, error) {
 	return graphColumn(v.plan.alias, v.plan.matchNumber), nil
 }
@@ -302,8 +310,11 @@ func (plan *graphExprPlan) slot(key graphSlotKey) tree.Expr {
 // Name the slot after its expression when that name is available.
 func (plan *graphExprPlan) slotName(key graphSlotKey) string {
 	base := key.variable + "." + key.property
-	if key.kind == graphSlotExists {
+	switch key.kind {
+	case graphSlotExists:
 		base = "property_exists(" + key.variable + ", " + key.property + ")"
+	case graphSlotLength:
+		base = "path_length(" + key.variable + ")"
 	}
 	return plan.uniqueName(base)
 }
@@ -338,6 +349,8 @@ func (plan *graphExprPlan) branchColumns(ctx context.Context, scope graphScope, 
 		switch slot.key.kind {
 		case graphSlotExists:
 			expr, err = scope.propertyExists(ctx, slot.key.variable, slot.key.property)
+		case graphSlotLength:
+			expr = scope.lengths[slot.key.variable]
 		default:
 			ref := tree.NewUnresolvedName(tree.NewCStr(slot.key.variable, 1), tree.NewCStr(slot.key.property, 1))
 			expr, err = scope.property(ctx, ref)

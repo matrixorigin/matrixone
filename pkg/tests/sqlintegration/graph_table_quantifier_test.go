@@ -40,14 +40,20 @@ type walkStep struct {
 	least, max int
 }
 
+// walkKey is the two ends and the number of edges of a walk.
+type walkKey struct {
+	from, to string
+	length   int
+}
+
 // countWalks lists the walks of least to max edges from each vertex by
-// following edges one at a time, and counts them per pair of ends.
-func countWalks(vertices []string, edges []walkEdge, s walkStep) map[[2]string]int {
-	found := make(map[[2]string]int)
+// following edges one at a time, and counts them per pair of ends and length.
+func countWalks(vertices []string, edges []walkEdge, s walkStep) map[walkKey]int {
+	found := make(map[walkKey]int)
 	var follow func(start, at string, length int)
 	follow = func(start, at string, length int) {
 		if length >= s.least {
-			found[[2]string{start, at}]++
+			found[walkKey{start, at, length}]++
 		}
 		if length == s.max {
 			return
@@ -127,18 +133,18 @@ func TestGraphTableBoundedQuantifiers(t *testing.T) {
 				want := countWalks(all, edges, tc.walk)
 				for _, end := range []struct{ match, where string }{{"(a)" + tc.edge + "(b)", ""}, {"(a)" + tc.edge + "(b)", " where a.name = 't1'"}, {"(a is town)" + tc.edge + "(a)", ""}, {"(a)" + tc.edge + "(b is island)", ""}} {
 					var rows []string
-					for pair, n := range want {
+					for walk, n := range want {
 						loop, toIsland := strings.HasSuffix(end.match, "(a)"), strings.HasSuffix(end.match, "island)")
-						if (end.where != "" && pair[0] != "t1") || (loop && (pair[0] != pair[1] || pair[0][0] != 't')) || (toIsland && pair[1][0] != 'i') {
+						if (end.where != "" && walk.from != "t1") || (loop && (walk.from != walk.to || walk.from[0] != 't')) || (toIsland && walk.to[0] != 'i') {
 							continue
 						}
-						rows = append(rows, fmt.Sprintf("%s|%s|%d", pair[0], pair[1], n))
+						rows = append(rows, fmt.Sprintf("%s|%s|%d|%d", walk.from, walk.to, walk.length, n))
 					}
 					last := "b.name"
 					if strings.HasSuffix(end.match, "(a)") {
 						last = "a.name"
 					}
-					require.ElementsMatch(t, rows, graphRows(t, ctx, conn, "select x, y, count(*) from graph_table(map match "+end.match+end.where+" columns (a.name as x, "+last+" as y)) g group by x, y"), end.match+end.where)
+					require.ElementsMatch(t, rows, graphRows(t, ctx, conn, "select x, y, edges, count(*) from graph_table(map match p = "+end.match+end.where+" columns (a.name as x, "+last+" as y, path_length(p) as edges)) g group by x, y, edges"), end.match+end.where)
 				}
 			})
 		}

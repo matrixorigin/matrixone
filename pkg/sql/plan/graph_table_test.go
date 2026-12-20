@@ -370,6 +370,20 @@ func TestGraphTableBoundedQuantifiers(t *testing.T) {
 	require.ErrorContains(t, err, "budget exceeded")
 }
 
+// PATH_LENGTH is the number of edges of the path in each branch.
+func TestGraphTablePathLength(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL, graphReportsDDL)
+	registerGraph(t, compiler, graphSplitDecl)
+	p, err := buildGraphPlan(t, compiler, "select * from graph_table(split_graph match p = (a)-[is reports_to]->{1,3}(b), q = (b) columns (path_length(p) as p, path_length(Q) as q, path_length(p)))")
+	require.NoError(t, err)
+	require.Equal(t, 2, countNodes(p.GetQuery(), pb.Node_UNION_ALL))
+	cols := GetResultColumnsFromPlan(p)
+	require.Equal(t, "path_length(p)", cols[2].Name)
+	for _, col := range cols {
+		require.Equal(t, int32(types.T_int64), col.Typ.Id)
+	}
+}
+
 func TestGraphTableLabelExpansion(t *testing.T) {
 	compiler := newGraphTestCompiler(t, graphPersonDDL, graphCompanyDDL, graphOwnsDDL, graphHoldsDDL)
 	registerGraph(t, compiler, graphOwnershipDecl)
@@ -521,8 +535,15 @@ func TestGraphTableRejectsInvalidPatterns(t *testing.T) {
 		{"unknown variable in subquery", "select * from graph_table(org_graph match (a) where a.name in (select z.name from pgq_employee e) columns (a.name as n))", "missing FROM-clause entry for table 'z'"},
 		{"non-local reference in subquery", "select * from graph_table(org_graph match (a)-[is reports_to]->(b where exists (select 1 from pgq_employee e where e.name = a.name)) columns (b.name as n))", "another element's variable a"},
 		{"unknown property in subquery", "select * from graph_table(org_graph match (a) where exists (select 1 from pgq_employee e where e.id = a.salary) columns (a.name as n))", "unknown graph property a.salary"},
-		{"path variable", "select * from graph_table(org_graph match p = (a) columns (a.name as n))", "path variables"},
-		{"path variable of a later path", "select * from graph_table(org_graph match (a), p = (b) columns (a.name as n))", "path variables"},
+		{"path and element variable", "select * from graph_table(org_graph match a = (a) columns (a.name as n))", "graph variable a is used as both a path and an element"},
+		{"path variable declared twice", "select * from graph_table(org_graph match p = (a), p = (b) columns (a.name as n))", "graph path variable p is declared more than once"},
+		{"unknown path variable", "select * from graph_table(org_graph match p = (a) columns (path_length(q) as n))", "unknown graph path variable q"},
+		{"length of an element", "select * from graph_table(org_graph match p = (a) columns (path_length(a) as n))", "unknown graph path variable a"},
+		{"length of a property", "select * from graph_table(org_graph match p = (a) columns (path_length(a.name) as n))", "PATH_LENGTH takes a path variable"},
+		{"length in an element predicate", "select * from graph_table(org_graph match p = (a where path_length(p) = 1) columns (a.name as n))", "path_length(p) in an element predicate"},
+		{"length in an element subquery", "select * from graph_table(org_graph match p = (a where exists (select 1 from pgq_employee e where e.id = path_length(p))) columns (a.name as n))", "path_length(p) in an element predicate"},
+		{"length in a quantified edge", "select * from graph_table(org_graph match p = (a)-[is reports_to where path_length(p) = 1]->{1,2}(b) columns (a.name as n))", "path_length(p) in an element predicate"},
+		{"path in COLUMNS", "select * from graph_table(org_graph match p = (a) columns (p as n))", "must be qualified by a graph variable"},
 		{"unbounded quantifier of a later path", "select * from graph_table(org_graph match (a), (a)-[is reports_to]->*(b) columns (b.name as n))", "quantifier * without an upper bound"},
 		{"non-local element predicate across paths", "select * from graph_table(org_graph match (a), (b where b.name = a.name) columns (b.name as n))", "another element's variable a"},
 		{"vertex and edge variable across paths", "select * from graph_table(org_graph match (a)-[e is reports_to]->(b), (e) columns (b.name as n))", "both a vertex and an edge"},
