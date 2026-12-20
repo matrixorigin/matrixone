@@ -384,6 +384,51 @@ func TestGraphTablePathLength(t *testing.T) {
 	}
 }
 
+// The predicate of a quantified edge is checked like a WHERE clause, also when
+// only walks without an edge can match and no branch evaluates it.
+func TestGraphTableQuantifiedPredicateIsBound(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphPersonDDL, graphCompanyDDL, graphOwnsDDL)
+	registerGraph(t, compiler, `create property graph estate
+		vertex tables (
+			pgq_person as person key (id) label human properties (name),
+			pgq_company as company key (id) label firm properties (name))
+		edge tables (pgq_owns as owns key (id) source key (owner) references person (id)
+			destination key (owned) references company (id) label owns properties (id, owner))`)
+	// owns leads from a person to a company, so no edge connects two persons.
+	plan := func(edge, end string) (*pb.Query, error) {
+		p, err := buildGraphPlan(t, compiler, "select * from graph_table(estate match (a is human)-["+edge+"]->{,1}(b is "+end+") columns (a.name as a, b.name as b))")
+		if err != nil {
+			return nil, err
+		}
+		return p.GetQuery(), nil
+	}
+	for _, predicate := range []string{
+		"sum(e.owner) > 0", "e.id = 1 and count(*) > 1", "e.owner > 1 or max(e.id) = 2", "no_such_function(e.owner)",
+		"e.owner in (1, (2, 3))", "abs(e.owner, 1, 2) = 1", "row_number() over (order by e.id) = 1",
+	} {
+		t.Run(predicate, func(t *testing.T) {
+			_, matched := plan("e is owns where "+predicate, "firm")
+			require.Error(t, matched)
+			_, unmatched := plan("e is owns where "+predicate, "human")
+			require.EqualError(t, unmatched, matched.Error())
+		})
+	}
+	for _, edge := range []string{
+		"e is owns where e.owner > 1", "e where e.owner + 1 = e.id and (e.id is null or e.owner between 1 and 9)",
+		"e is owns where concat(e.owner, 'x') like '1%'", "is owns where rand() < 0.5", "e where property_exists(e, owner)",
+	} {
+		t.Run(edge, func(t *testing.T) {
+			q, err := plan(edge, "human")
+			require.NoError(t, err)
+			require.Equal(t, 1, countNodes(q, pb.Node_TABLE_SCAN), "only the identity walk")
+			require.Zero(t, countNodes(q, pb.Node_JOIN))
+			q, err = plan(edge, "firm")
+			require.NoError(t, err)
+			require.Equal(t, 3, countNodes(q, pb.Node_TABLE_SCAN))
+		})
+	}
+}
+
 func TestGraphTableLabelExpansion(t *testing.T) {
 	compiler := newGraphTestCompiler(t, graphPersonDDL, graphCompanyDDL, graphOwnsDDL, graphHoldsDDL)
 	registerGraph(t, compiler, graphOwnershipDecl)
