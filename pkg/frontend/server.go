@@ -311,6 +311,10 @@ func (rm *RoutineManager) cleanOrphanTempTables() error {
 		return nil
 	}
 
+	if rm.service == "" {
+		return moerr.NewInvalidStateNoCtx("temporary table GC requires a local CN ID")
+	}
+
 	ctx, cancel := context.WithTimeoutCause(rm.ctx, 60*time.Second, context.DeadlineExceeded)
 	defer cancel()
 	ctx = defines.AttachTemporaryTableAccess(ctx)
@@ -327,20 +331,6 @@ func (rm *RoutineManager) cleanOrphanTempTables() error {
 	candidates, err := queryTempTables(ctx, rm.service)
 	if err != nil || len(candidates) == 0 {
 		return err
-	}
-
-	// Read raw registrations, including draining CNs hidden from routing.
-	// A registered peer owns its whole namespace, even if it cannot answer RPCs.
-	if rm.pu.HAKeeperClient == nil || rm.service == "" {
-		return moerr.NewInvalidStateNoCtx("temporary table GC requires CN membership")
-	}
-	state, err := rm.pu.HAKeeperClient.GetClusterState(ctx)
-	if err != nil {
-		return err
-	}
-	stores := state.CNState.Stores
-	if _, ok := stores[rm.service]; !ok {
-		return moerr.NewInvalidStatef(ctx, "temporary table GC: local CN %q is not registered", rm.service)
 	}
 
 	// Snapshot local sessions after the catalog scan so a concurrent CREATE
@@ -362,11 +352,6 @@ func (rm *RoutineManager) cleanOrphanTempTables() error {
 		if _, live := active[tbl.owner]; live {
 			continue
 		}
-		// Registration removal retires a peer's namespace for GC. Untagged
-		// tables predate the shutdown upgrade, so no session can inherit them.
-		if _, registered := stores[tbl.cn]; registered && tbl.cn != rm.service {
-			continue
-		}
 		dropSQL := "drop table if exists " + sqlquote.QualifiedIdent(tbl.db, tbl.name)
 		res, err := iscp.ExecWithResult(ctx, dropSQL, rm.service, nil)
 		if err != nil {
@@ -379,7 +364,6 @@ func (rm *RoutineManager) cleanOrphanTempTables() error {
 }
 
 type tempTableEntry struct {
-	cn    string
 	db    string
 	name  string
 	owner uuid.UUID
@@ -400,10 +384,13 @@ func queryTempTables(ctx context.Context, service string) ([]tempTableEntry, err
 		for i, db := range dbs {
 			name := names[i]
 			cn, id, ok := defines.ParseTempTableOwner(db, name)
-			if !ok {
+			// Heartbeat expiry cannot prove a peer's SQL sessions have ended.
+			// Only the owner can sweep its namespace, including after restart.
+			// Untagged names predate the stopped upgrade.
+			if !ok || (cn != "" && cn != service) {
 				continue
 			}
-			entries = append(entries, tempTableEntry{cn: cn, db: db, name: name, owner: id})
+			entries = append(entries, tempTableEntry{db: db, name: name, owner: id})
 		}
 		return true
 	})

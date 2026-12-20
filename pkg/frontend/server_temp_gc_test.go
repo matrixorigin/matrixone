@@ -105,16 +105,6 @@ func buildResult(dbs, names []string) executor.Result {
 	}
 }
 
-type tempGCKeeper struct {
-	logservice.CNHAKeeperClient
-	state logpb.CheckerState
-	err   error
-}
-
-func (k tempGCKeeper) GetClusterState(context.Context) (logpb.CheckerState, error) {
-	return k.state, k.err
-}
-
 func newTempGCRoutineManager(t *testing.T, service string, exec executor.SQLExecutor) *RoutineManager {
 	t.Helper()
 	rt := moruntime.NewRuntime(metadata.ServiceType_CN, service, nil)
@@ -133,40 +123,26 @@ func newTempGCRoutineManager(t *testing.T, service string, exec executor.SQLExec
 	}
 }
 
-func registeredTempGCNodes(ids ...string) tempGCKeeper {
-	var k tempGCKeeper
-	k.state.CNState.Stores = make(map[string]logpb.CNStoreInfo)
-	for _, id := range ids {
-		k.state.CNState.Stores[id] = logpb.CNStoreInfo{}
-	}
-	return k
-}
-
 func TestCleanOrphanTempTables(t *testing.T) {
 	const local, peer = "cn-gc-local", "cn_gc_PEER"
 	active, orphan := uuid.New(), uuid.New()
 	plain := defines.GenTempTableNameForCN(local, orphan, "db", "plain")
 	quoted := defines.GenTempTableNameForCN(local, orphan, "db`name", "quoted`name")
-	departed := defines.GenTempTableNameForCN("retired", orphan, "db", "old")
 	legacy := defines.GenTempTableName(orphan, "db", "legacy")
 	exec := &stubExecutor{}
 	rm := newTempGCRoutineManager(t, local, exec)
-	keeper := registeredTempGCNodes(local, peer)
-	// Even a draining peer without a query endpoint owns its tables.
-	keeper.state.CNState.Stores[peer] = logpb.CNStoreInfo{WorkState: metadata.WorkState_Draining}
-	rm.pu.HAKeeperClient = keeper
 	exec.query = func() executor.Result {
 		// A session published during candidate discovery must be observed.
 		rm.sessionManager.AddSession(&fakeSession{id: active.String(), tenant: "sys"})
-		return buildResult([]string{"db", "db", "db", "db`name", "db", "db", "db", "db"}, []string{
+		return buildResult([]string{"db", "db", "db", "db`name", "db", "db", "db"}, []string{
 			defines.GenTempTableNameForCN(local, active, "db", "live"),
 			defines.GenTempTableNameForCN(peer, uuid.New(), "db", "peer"),
-			plain, quoted, departed, legacy, "permanent", defines.GenTempTableName(orphan, "db", "cn$bad_alias"),
+			plain, quoted, legacy, "permanent", defines.GenTempTableName(orphan, "db", "cn$bad_alias"),
 		})
 	}
 	require.NoError(t, rm.cleanOrphanTempTables())
-	require.Len(t, exec.drops, 4)
-	for i, want := range [][2]string{{"db", plain}, {"db`name", quoted}, {"db", departed}, {"db", legacy}} {
+	require.Len(t, exec.drops, 3)
+	for i, want := range [][2]string{{"db", plain}, {"db`name", quoted}, {"db", legacy}} {
 		stmts, err := parsers.Parse(t.Context(), dialect.MYSQL, exec.drops[i], 0)
 		require.NoError(t, err, exec.drops[i])
 		require.Len(t, stmts, 1)
@@ -179,26 +155,36 @@ func TestCleanOrphanTempTables(t *testing.T) {
 	}
 }
 
-func TestCleanOrphanTempTablesRequiresMembership(t *testing.T) {
-	const local = "cn-gc-local"
-	for _, tc := range []struct {
-		name   string
-		keeper logservice.CNHAKeeperClient
-	}{
-		{"unavailable", nil},
-		{"failed", tempGCKeeper{err: context.DeadlineExceeded}},
-		{"missing local", registeredTempGCNodes("peer")},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			exec := &stubExecutor{query: func() executor.Result {
-				return buildResult([]string{"db"}, []string{defines.GenTempTableNameForCN("other", uuid.New(), "db", "live")})
-			}}
-			rm := newTempGCRoutineManager(t, local, exec)
-			rm.pu.HAKeeperClient = tc.keeper
-			require.Error(t, rm.cleanOrphanTempTables())
-			require.Empty(t, exec.drops)
-		})
-	}
+// Report only the collecting CN, as HAKeeper does after a peer's heartbeat
+// expires. The peer still has a live SQL session.
+type tempGCKeeper struct {
+	logservice.CNHAKeeperClient
+}
+
+func (tempGCKeeper) GetClusterState(context.Context) (logpb.CheckerState, error) {
+	var state logpb.CheckerState
+	state.CNState.Stores = map[string]logpb.CNStoreInfo{"gc-survivor": {}}
+	return state, nil
+}
+
+func TestCleanOrphanTempTablesMissingLivePeer(t *testing.T) {
+	const local, peer = "gc-survivor", "gc-missing"
+	live := uuid.New()
+	exec := &stubExecutor{query: func() executor.Result {
+		return buildResult([]string{"db"}, []string{defines.GenTempTableNameForCN(peer, live, "db", "live")})
+	}}
+	survivor := newTempGCRoutineManager(t, local, exec)
+	owner := newTempGCRoutineManager(t, peer, exec)
+	session := &fakeSession{id: live.String(), tenant: "sys"}
+	owner.sessionManager.AddSession(session)
+	survivor.pu.HAKeeperClient = tempGCKeeper{}
+	require.NoError(t, survivor.cleanOrphanTempTables())
+	require.NoError(t, owner.cleanOrphanTempTables())
+	require.Empty(t, exec.drops)
+
+	owner.sessionManager.RemoveSession(session)
+	require.NoError(t, owner.cleanOrphanTempTables())
+	require.Len(t, exec.drops, 1)
 }
 
 // TestStartTempTableGC_Lifecycle verifies the GC loop runs and can be stopped.

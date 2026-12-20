@@ -1624,7 +1624,6 @@ func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 	}}
 	collectorRM := newTempGCRoutineManager(t, collector, exec)
 	collectorRM.sessionManager = rm.sessionManager
-	collectorRM.pu.HAKeeperClient = registeredTempGCNodes(collector)
 	swept := false
 	routine.protocol.Store(&holder[MysqlRrWr]{value: resetObservingProtocol{
 		MysqlRrWr: protocol,

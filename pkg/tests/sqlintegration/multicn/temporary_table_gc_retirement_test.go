@@ -27,7 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestTemporaryTableGCReclaimsDepartedCN(t *testing.T) {
+func TestTemporaryTableGCReclaimsAfterOwnerRestart(t *testing.T) {
 	cluster := startPrivateMultiCNCluster(t, embed.WithPreStart(func(op embed.ServiceOperator) {
 		if op.ServiceType() == metadata.ServiceType_LOG {
 			op.Adjust(func(cfg *embed.ServiceConfig) {
@@ -51,8 +51,7 @@ func TestTemporaryTableGCReclaimsDepartedCN(t *testing.T) {
 	state, err := keeper.GetClusterState(ctx)
 	require.NoError(t, err)
 	require.Contains(t, state.CNState.Stores, retiredID)
-	// Leave a committed table on the departing CN and verify that its
-	// registration protects it even after the creating session has closed.
+	// Leave a committed orphan on the departing CN.
 	const schema = "temp_gc_retirement"
 	const alias = "orphan_t"
 	// The permanent control must survive every sweep.
@@ -86,17 +85,18 @@ func TestTemporaryTableGCReclaimsDepartedCN(t *testing.T) {
 		return err == nil && local && !registered
 	}, 25*time.Second, 100*time.Millisecond, "HAKeeper must observe the stopped CN's heartbeat expiry")
 
+	// A stopped CN and a partitioned CN with live clients look identical
+	// to the survivor. Membership expiry cannot authorize a peer DROP.
+	require.NoError(t, frontend.RunTempTableGC(survivorID))
 	require.Contains(t, readTempGCCatalog(t, ctx, survivor, schema), physical)
-	// A stale catalog or snapshot lock binding can reject DROP after
-	// membership changes. Drive subsequent ticks just as the periodic GC
-	// would, checking committed catalog state after each sweep.
-	for range 6 {
-		require.NoError(t, frontend.RunTempTableGC(survivorID))
-		after := readTempGCCatalog(t, ctx, survivor, schema)
-		require.Contains(t, after, "control_t")
-		if _, exists := after[physical]; !exists {
-			return
-		}
-	}
-	t.Fatalf("temporary table %q still present after CN retirement", physical)
+
+	// A new frontend with the same service identity owns this namespace.
+	require.NoError(t, retired.Start())
+	require.Equal(t, retiredID, retired.ServiceID())
+	require.Contains(t, readTempGCCatalog(t, ctx, retired, schema), physical)
+	require.NoError(t, frontend.RunTempTableGC(retiredID))
+	waitTempGCCommit(t, ctx, retired, survivor)
+	after := readTempGCCatalog(t, ctx, survivor, schema)
+	require.Contains(t, after, "control_t")
+	require.NotContains(t, after, physical)
 }
