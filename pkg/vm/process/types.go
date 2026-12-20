@@ -157,6 +157,21 @@ type SessionInfo struct {
 	Buf                   *buffer.Buffer
 	LogLevel              zapcore.Level
 	SessionId             uuid.UUID
+
+	// FoundRows is the row count exposed by FOUND_ROWS() for the preceding
+	// result-set statement.
+	FoundRows uint64
+}
+
+// The final pagination operator and the response writer own disjoint
+// fields. The frontend combines them only after the pipelines have joined.
+// Keep mutable attempt state out of the copied session information.
+type foundRowsAttempt struct {
+	returned  uint64
+	skipped   uint64
+	total     uint64
+	recorded  bool
+	calculate bool
 }
 
 type Session interface {
@@ -404,6 +419,7 @@ func (sp *StmtProfile) GetStmtId() uuid.UUID {
 }
 
 type BaseProcess struct {
+	foundRows foundRowsAttempt
 	// sqlContext includes the client context and the query context.
 	sqlContext QueryBaseContext
 	// atRuntime indicates whether the process is running in runtime.
@@ -789,6 +805,70 @@ func (proc *Process) GetLastInsertID() uint64 {
 		return num
 	}
 	return 0
+}
+
+func (proc *Process) BeginFoundRowsStatement(sqlCalc bool) {
+	if proc == nil || proc.Base == nil {
+		return
+	}
+	proc.Base.foundRows = foundRowsAttempt{calculate: sqlCalc}
+}
+
+func (proc *Process) GetFoundRows() uint64 {
+	if proc == nil || proc.Base == nil {
+		return 0
+	}
+	return proc.Base.SessionInfo.FoundRows
+}
+
+func (proc *Process) AddResultRows(rows uint64) {
+	if proc == nil || proc.Base == nil {
+		return
+	}
+	proc.Base.foundRows.returned += rows
+}
+
+func (proc *Process) GetResultRows() uint64 {
+	if proc == nil || proc.Base == nil {
+		return 0
+	}
+	return proc.Base.foundRows.returned
+}
+
+func (proc *Process) SetFoundRows(rows uint64) {
+	if proc == nil || proc.Base == nil {
+		return
+	}
+	proc.Base.SessionInfo.FoundRows = rows
+}
+
+// StageFoundRows saves a complete count without changing what FOUND_ROWS()
+// reads, even when a projection is still consuming the previous batch.
+func (proc *Process) StageFoundRows(rows uint64) {
+	proc.Base.foundRows.total = rows
+	proc.Base.foundRows.recorded = true
+}
+
+func (proc *Process) SetSkippedRows(rows uint64) {
+	proc.Base.foundRows.skipped = rows
+}
+
+func (proc *Process) FoundRowsForResult(returned uint64) uint64 {
+	if proc.FoundRowsRecorded() {
+		return proc.Base.foundRows.total
+	}
+	if proc == nil || proc.Base == nil {
+		return returned
+	}
+	return proc.Base.foundRows.skipped + returned
+}
+
+func (proc *Process) FoundRowsRecorded() bool {
+	return proc != nil && proc.Base != nil && proc.Base.foundRows.recorded
+}
+
+func (proc *Process) IsSqlCalcFoundRows() bool {
+	return proc != nil && proc.Base != nil && proc.Base.foundRows.calculate
 }
 
 func (proc *Process) SetAffectedRows(num int64) {

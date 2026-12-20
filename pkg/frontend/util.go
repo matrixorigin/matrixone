@@ -400,19 +400,25 @@ func userVariableResultType(value any, vec *vector.Vector, logicalNullType *type
 
 // only support single value and unary minus
 func GetSimpleExprValue(ctx context.Context, e tree.Expr, feSes FeSession) (interface{}, error) {
-	return getSimpleExprValue(ctx, e, feSes, nil)
+	return getSimpleExprValue(ctx, e, feSes, nil, true)
+}
+
+// GetSimpleExprValueStrict evaluates a scalar expression without SET's
+// bare-identifier-to-string fallback (used by procedure DO statements).
+func GetSimpleExprValueStrict(ctx context.Context, e tree.Expr, feSes FeSession) (interface{}, error) {
+	return getSimpleExprValue(ctx, e, feSes, nil, false)
 }
 
 // GetSimpleExprValueWithType evaluates an expression after coercing it to the
 // supplied assignment target. This preserves declared stored-procedure types
 // even when their runtime representation is a Go string (for example DECIMAL).
 func GetSimpleExprValueWithType(ctx context.Context, e tree.Expr, feSes FeSession, targetType plan.Type) (interface{}, error) {
-	return getSimpleExprValue(ctx, e, feSes, &targetType)
+	return getSimpleExprValue(ctx, e, feSes, &targetType, true)
 }
 
-func getSimpleExprValue(ctx context.Context, e tree.Expr, feSes FeSession, targetType *plan.Type) (interface{}, error) {
+func getSimpleExprValue(ctx context.Context, e tree.Expr, feSes FeSession, targetType *plan.Type, allowUnresolvedString bool) (interface{}, error) {
 	var planExpr *plan.Expr
-	if v, ok := e.(*tree.UnresolvedName); ok && !storedProcedureVariableExists(ctx, v.ColName()) {
+	if v, ok := e.(*tree.UnresolvedName); ok && allowUnresolvedString && !storedProcedureVariableExists(ctx, v.ColName()) {
 		// Preserve SET @a = on behavior. A stored-procedure variable with the
 		// same syntax is instead bound through its declared type below.
 		if targetType == nil {
