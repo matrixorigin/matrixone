@@ -354,3 +354,76 @@ func TestProcedurePreparedTransactionAdmissionUsesSavedMode(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, allowed)
 }
+
+func TestInterpreterProcedureDoStrictResolution(t *testing.T) {
+	newInterpreter := func(t *testing.T, callerFoundRows, procFoundRows uint64) (*Session, *Interpreter) {
+		t.Helper()
+		ctx := t.Context()
+		ses := newTestSession(t, gomock.NewController(t))
+		t.Cleanup(func() { ses.Close() })
+		proc := testutil.NewProcess(t)
+		proc.SetFoundRows(callerFoundRows)
+		compiler := ses.GetTxnCompileCtx()
+		compiler.execCtx = &ExecCtx{reqCtx: ctx, proc: proc, ses: ses}
+		proc.SetResolveVariableFunc(compiler.ResolveVariable)
+		proc.SetResolveVariableIsBinFunc(compiler.ResolveVariableIsBin)
+		require.NoError(t, ses.SetUserDefinedVar("seen", "untouched", ""))
+
+		back := &backgroundExecTest{}
+		back.init()
+		scopes := []map[string]interface{}{{"local_v": int64(40)}}
+		typeScopes := []map[string]plan.Type{{"local_v": {Id: int32(types.T_int64)}}}
+		interpreter := &Interpreter{
+			ctx:          ctx,
+			ses:          ses,
+			bh:           back,
+			varScope:     &scopes,
+			varTypeScope: &typeScopes,
+			procedure:    &procedureExecutionScope{foundRows: procFoundRows},
+			fmtctx:       tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true)),
+		}
+		return ses, interpreter
+	}
+
+	t.Run("undeclared bare name fails without mutating user var or caller count", func(t *testing.T) {
+		for _, sql := range []string{
+			"do @seen := missing_local",
+			"do missing_local",
+		} {
+			ses, interpreter := newInterpreter(t, 6, 3)
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+
+			status, err := interpreter.interpret(stmt)
+			require.Error(t, err, sql)
+			require.Equal(t, SpNotOk, status, sql)
+
+			seen, err := ses.GetUserDefinedVar("seen")
+			require.NoError(t, err)
+			require.Equal(t, "untouched", seen.Value)
+			require.Equal(t, uint64(6), ses.GetTxnCompileCtx().GetProcess().GetFoundRows())
+		}
+	})
+
+	t.Run("declared local and found_rows succeed", func(t *testing.T) {
+		ses, interpreter := newInterpreter(t, 6, 3)
+		interpreter.setAffectedRows(9)
+		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "do @seen := local_v, @fr := found_rows()", 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+
+		status, err := interpreter.interpret(stmt)
+		require.NoError(t, err)
+		require.Equal(t, SpOk, status)
+
+		seen, err := ses.GetUserDefinedVar("seen")
+		require.NoError(t, err)
+		require.Equal(t, int64(40), seen.Value)
+		fr, err := ses.GetUserDefinedVar("fr")
+		require.NoError(t, err)
+		require.Equal(t, uint64(3), fr.Value)
+		require.Equal(t, uint64(6), ses.GetTxnCompileCtx().GetProcess().GetFoundRows())
+		require.Zero(t, interpreter.lastAffectedRows)
+	})
+}

@@ -221,6 +221,7 @@ func init() {
 // rejects the transfer instead of silently dropping the read minimum.
 type migrationSnapshot struct {
 	LastCommitTS timestamp.Timestamp
+	FoundRows    uint64
 	UserVars     map[string]*UserDefinedVar
 	AccessMode   tree.AccessModeType
 }
@@ -238,10 +239,11 @@ func exportMigrationSnapshot(ses *Session, supported bool) ([]byte, error) {
 		snapshot.AccessMode = tree.ACCESS_MODE_READ_ONLY
 	}
 	ses.mu.Lock()
+	snapshot.FoundRows = ses.lastFoundRows
 	if !supported {
 		hasUserVars := len(ses.userDefinedVars) != 0
 		ses.mu.Unlock()
-		if hasUserVars || !snapshot.LastCommitTS.IsEmpty() || snapshot.AccessMode == tree.ACCESS_MODE_READ_ONLY {
+		if snapshot.FoundRows != 0 || hasUserVars || !snapshot.LastCommitTS.IsEmpty() || snapshot.AccessMode == tree.ACCESS_MODE_READ_ONLY {
 			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
 		}
 		return nil, nil

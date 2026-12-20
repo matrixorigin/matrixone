@@ -3009,6 +3009,10 @@ func handleCallProcedure(ses FeSession, execCtx *ExecCtx, call *tree.CallStmt, b
 			diagnostics = caller.procedure.diagnostics
 		}
 	}
+	var scope *procedureExecutionScope
+	if diagnostics != nil {
+		scope = &procedureExecutionScope{diagnostics: diagnostics, foundRows: execCtx.proc.GetFoundRows()}
+	}
 	results, err := doInterpretCall(
 		execCtx.reqCtx,
 		ses,
@@ -3016,10 +3020,14 @@ func handleCallProcedure(ses FeSession, execCtx *ExecCtx, call *tree.CallStmt, b
 		bg,
 		procedureCallerAffectedRows(execCtx),
 		&affectedRows,
-		diagnostics,
+		scope,
 	)
 	if err != nil {
 		return err
+	}
+	if scope != nil && execCtx.proc != nil {
+		// Delay caller publication until the whole CALL has succeeded.
+		execCtx.proc.StageFoundRows(scope.foundRows)
 	}
 	execCtx.runResult = &util.RunResult{AffectRows: normalizeProcedureAffectedRows(affectedRows)}
 
@@ -4841,12 +4849,7 @@ func executeStmtWithResponse(ses *Session,
 	// COM_QUERY via the session) reads the correct value.
 	recordLastAffectedRows(ses, execCtx)
 
-	err = respClientWhenSuccess(ses, execCtx)
-	if err != nil {
-		return err
-	}
-
-	return
+	return respClientWhenSuccess(ses, execCtx)
 }
 
 func abortStagedReturning(execCtx *ExecCtx, cause error) error {
@@ -5548,6 +5551,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		TimeZone:      ses.GetTimeZone(),
 		StorageEngine: pu.StorageEngine,
 		LastInsertID:  ses.GetLastInsertID(),
+		FoundRows:     ses.GetLastFoundRows(),
 		SqlHelper:     ses.GetSqlHelper(),
 		Buf:           ses.GetBuffer(),
 		LogLevel:      zapcore.InfoLevel, //TODO: need set by session level config
@@ -5769,6 +5773,8 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		// clear the previous statement's run result so a statement that does not
 		// set it (e.g. a status statement) does not inherit a stale AffectRows.
 		execCtx.runResult = nil
+		// Frontend-only statements and prepared SHOW bypass Compile.
+		proc.BeginFoundRowsStatement(false)
 		// The process is reused for every statement in a multi-statement
 		// COM_QUERY.  The generated-key field belongs to this statement's OK
 		// packet, so clear it before executing each statement while leaving the

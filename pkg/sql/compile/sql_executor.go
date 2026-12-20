@@ -474,6 +474,9 @@ func (exec *txnExecutor) Exec(
 	// Attach original frontend session to support session-scoped metadata
 	// (e.g. temporary-table alias mapping) in internal SQL compilation.
 	proc.Session = getInternalExecutorSession(exec.ctx)
+	if foundRows, ok := getInternalExecutorFoundRows(exec.ctx); ok {
+		proc.SetFoundRows(foundRows)
+	}
 	proc.SetWarningDiagnosticBatch(getInternalExecutorWarnings(exec.ctx))
 	// A DisableIncrStatement execution runs on the caller's transaction
 	// without opening a statement, so its compile must not advance the
