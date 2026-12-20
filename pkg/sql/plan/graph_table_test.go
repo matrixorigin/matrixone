@@ -239,7 +239,7 @@ func TestGraphTableSelfLoopPlan(t *testing.T) {
 		// Only the second hop is forced to be a loop.
 		{"split_graph", "(a)-[is reports_to]->(b)-[is reports_to]-(b)", 4, 3, 0},
 		// Returning to an earlier vertex does not force the last hop to be a loop.
-		{"split_graph", "(a)-[is reports_to]->(b)-[is reports_to]-(a)", 10, 8, 1},
+		{"split_graph", "(a)-[is reports_to]->(b)-[is reports_to]-(a)", 8, 6, 1},
 		// Two different variables and two anonymous vertices need both directions.
 		{"split_graph", "(a)-[is reports_to]-(b)", 6, 4, 1},
 		{"split_graph", "()-[is reports_to]-()", 6, 4, 1},
@@ -273,6 +273,50 @@ func TestGraphTableChainScanShapes(t *testing.T) {
 		p, err = buildGraphPlan(t, compiler, chain("split_graph", hops))
 		require.NoError(t, err)
 		require.Equal(t, 2*hops+1, countNodes(p.GetQuery(), pb.Node_TABLE_SCAN), "general scans, %d hops", hops)
+	}
+}
+
+// Path patterns of one MATCH share their variables. A vertex named again reads
+// the scan it already has, in whichever path and position it is named.
+func TestGraphTableSeveralPaths(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL, graphReportsDDL, graphPersonDDL, graphCompanyDDL, graphOwnsDDL, graphHoldsDDL)
+	registerGraph(t, compiler, graphOrgDecl)
+	registerGraph(t, compiler, graphSplitDecl)
+	registerGraph(t, compiler, graphOwnershipDecl)
+	for _, tc := range []struct {
+		graph, pattern       string
+		scans, joins, unions int
+	}{
+		{"split_graph", "(a)-[is reports_to]->(b), (a)-[is reports_to]->(c)", 5, 4, 0},
+		{"split_graph", "(a)-[is reports_to]->(c), (b)-[is reports_to]->(c)", 5, 4, 0},
+		{"split_graph", "(a)-[is reports_to]->(b), (b)-[is reports_to]->(c)", 5, 4, 0},
+		{"split_graph", "(a)-[is reports_to]->(b), (b)-[is reports_to]->(a)", 4, 3, 0},
+		// A path of one vertex adds no scan when the vertex is named already.
+		{"split_graph", "(a)-[is reports_to]->(b), (b), (a)", 3, 2, 0},
+		// The edge of each path is the row of its own source vertex.
+		{"org_graph", "(a)-[is reports_to]->(c), (b)-[is reports_to]->(c)", 3, 2, 0},
+		{"org_graph", "(a)-[is reports_to]->(b), (a)-[is reports_to]->(c)", 3, 2, 0},
+		// Paths without a common variable combine every match of each.
+		{"org_graph", "(a), (b)", 2, 1, 0},
+		// A shared variable keeps its element table in every path: a company
+		// can be both an owner and a target of holds, a person cannot.
+		{"ownership", "(a is party)-[is owns]->(b), (c is human)-[is owns]->(b)", 10, 8, 1},
+	} {
+		t.Run(tc.graph+tc.pattern, func(t *testing.T) {
+			p, err := buildGraphPlan(t, compiler, "select * from graph_table("+tc.graph+" match "+tc.pattern+" columns (1 as n))")
+			require.NoError(t, err)
+			require.Equal(t, tc.unions, countNodes(p.GetQuery(), pb.Node_UNION_ALL))
+			require.Equal(t, tc.scans, countNodes(p.GetQuery(), pb.Node_TABLE_SCAN))
+			require.Equal(t, tc.joins, countNodes(p.GetQuery(), pb.Node_JOIN))
+		})
+	}
+	// The path patterns are joined on their common variable, not multiplied.
+	p, err := buildGraphPlan(t, compiler, "select * from graph_table(split_graph match (a)-[is reports_to]->(c), (b)-[is reports_to]->(c) columns (a.name as a_name, b.name as b_name))")
+	require.NoError(t, err)
+	for _, node := range reachableNodes(p.GetQuery()) {
+		if node.NodeType == pb.Node_JOIN {
+			require.NotEmpty(t, node.OnList)
+		}
 	}
 }
 
@@ -353,6 +397,7 @@ func TestGraphTableUnlabeledEdgeWithoutEdgeTables(t *testing.T) {
 	for _, query := range []string{
 		"select * from graph_table(people match (a)->(b) columns (b.name as name, a.salary as pay))",
 		"select * from graph_table(people match (a)-(b)<-(a) columns (b.name as name, a.salary as pay))",
+		"select * from graph_table(people match (a)->(b), (b)->(a), (a)->(c) columns (b.name as name, a.salary as pay))",
 		"select * from graph_table(people match (a)-[e]->(b)-[e]->(a) where not property_exists(e, name) columns (b.name as name, a.salary as pay))",
 		"select * from graph_table(people match (a)-[e where exists (select 1)]->(b) columns (max(b.name) as name, sum(a.salary) as pay))",
 	} {
@@ -426,8 +471,11 @@ func TestGraphTableRejectsInvalidPatterns(t *testing.T) {
 		{"unknown variable in subquery", "select * from graph_table(org_graph match (a) where a.name in (select z.name from pgq_employee e) columns (a.name as n))", "missing FROM-clause entry for table 'z'"},
 		{"non-local reference in subquery", "select * from graph_table(org_graph match (a)-[is reports_to]->(b where exists (select 1 from pgq_employee e where e.name = a.name)) columns (b.name as n))", "another element's variable a"},
 		{"unknown property in subquery", "select * from graph_table(org_graph match (a) where exists (select 1 from pgq_employee e where e.id = a.salary) columns (a.name as n))", "unknown graph property a.salary"},
-		{"two path patterns", "select * from graph_table(org_graph match (a), (b) columns (a.name as n))", "more than one path pattern"},
 		{"path variable", "select * from graph_table(org_graph match p = (a) columns (a.name as n))", "path variables"},
+		{"path variable of a later path", "select * from graph_table(org_graph match (a), p = (b) columns (a.name as n))", "path variables"},
+		{"quantified edge of a later path", "select * from graph_table(org_graph match (a), (a)-[is reports_to]->*(b) columns (b.name as n))", "quantified edge patterns"},
+		{"non-local element predicate across paths", "select * from graph_table(org_graph match (a), (b where b.name = a.name) columns (b.name as n))", "another element's variable a"},
+		{"vertex and edge variable across paths", "select * from graph_table(org_graph match (a)-[e is reports_to]->(b), (e) columns (b.name as n))", "both a vertex and an edge"},
 		{"quantified edge", "select * from graph_table(org_graph match (a)-[is reports_to]->{2}(b) columns (b.name as n))", "quantified edge patterns"},
 		{"quantified abbreviated edge", "select * from graph_table(org_graph match (a)->{2}(b) columns (b.name as n))", "quantified edge patterns"},
 		{"all properties", "select * from graph_table(org_graph match (a) columns (a.*))", "all-properties"},
@@ -461,6 +509,14 @@ func TestGraphTablePlanningBudgets(t *testing.T) {
 	// The default budgets plan the same statement.
 	_, err := BuildPlan(compiler, stmt, false, nil)
 	require.NoError(t, err)
+
+	// Both paths have two assignments, which agree on the company they end at.
+	g = firstGraphTable(t, parseGraphStatement(t, compiler,
+		"select * from graph_table(ownership match (a is party)-[is owns]->(b is party), (c is party)-[is owns]->(b) columns (a.name as n))"))
+	require.NoError(t, plan(graphPlanBudget{extensions: 100, branches: 4, nodes: 100}))
+	require.ErrorContains(t, plan(graphPlanBudget{extensions: 100, branches: 3, nodes: 100}), "completed assignment budget exceeded")
+	require.ErrorContains(t, plan(graphPlanBudget{extensions: 100, branches: 4, nodes: 54}), "plan node budget exceeded")
+	require.NoError(t, plan(graphPlanBudget{extensions: 100, branches: 4, nodes: 55}))
 
 	// Cancellation is observed during enumeration.
 	cancelled, cancel := context.WithCancel(context.Background())

@@ -268,6 +268,49 @@ select * from graph_table(people match (a)-[e]-(b) columns (count(*) as edges));
 0
 select * from graph_table(business match (a)-[e]->(b) columns (e.name as name));
 invalid input: unknown graph property e.name
+select * from graph_table(org_graph match (a is person)-[is reports_to]->(m is person), (b is person)-[is reports_to]->(m) where a.id < b.id columns (a.id as a_id, b.id as b_id, m.name as manager)) order by a_id, b_id;
+➤ a_id[-5,64,0]  ¦  b_id[-5,64,0]  ¦  manager[12,32,0]  𝄀
+2  ¦  3  ¦  Robin
+select a.id as a_id, b.id as b_id, m.name as manager from employee a join employee m on m.id = a.manager_id join employee b on b.manager_id = m.id where a.id < b.id order by a_id, b_id;
+➤ a_id[-5,64,0]  ¦  b_id[-5,64,0]  ¦  manager[12,32,0]  𝄀
+2  ¦  3  ¦  Robin
+select * from graph_table(business match (p is person)-[is owns]->(c is company), (c)-[h is hires]->(q is person) columns (p.id as owner, c.name as name, q.id as hired, h.since as since)) order by owner, hired;
+➤ owner[-5,64,0]  ¦  name[12,32,0]  ¦  hired[-5,64,0]  ¦  since[4,32,0]  𝄀
+2  ¦  Acme  ¦  2  ¦  2020  𝄀
+2  ¦  Acme  ¦  10  ¦  2022  𝄀
+3  ¦  Acme  ¦  2  ¦  2020  𝄀
+3  ¦  Acme  ¦  10  ¦  2022  𝄀
+6  ¦  Globex  ¦  2  ¦  2021
+select o.owner, c.name, h.hired, h.since from owns o join employee p on p.id = o.owner join company c on c.id = o.owned join hires h on h.company = c.id join employee q on q.id = h.hired order by o.owner, h.hired;
+➤ owner[-5,64,0]  ¦  name[12,32,0]  ¦  hired[-5,64,0]  ¦  since[4,32,0]  𝄀
+2  ¦  Acme  ¦  2  ¦  2020  𝄀
+2  ¦  Acme  ¦  10  ¦  2022  𝄀
+3  ¦  Acme  ¦  2  ¦  2020  𝄀
+3  ¦  Acme  ¦  10  ¦  2022  𝄀
+6  ¦  Globex  ¦  2  ¦  2021
+select * from graph_table(org_graph match (m where m.name = 'Robin')<-(a), (m)<-(b), (m)->(t) where a.id < b.id columns (a.id as a_id, b.id as b_id, t.name as top));
+➤ a_id[-5,64,0]  ¦  b_id[-5,64,0]  ¦  top[12,32,0]  𝄀
+2  ¦  3  ¦  Dana
+select * from graph_table(business match (a is person)->(c), (c)->(a) columns (a.id as id, c.name as name)) order by id, name;
+➤ id[-5,64,0]  ¦  name[12,32,0]  𝄀
+2  ¦  Acme
+select * from graph_table(org_graph match (a)-[e]->(b), (c)-[e]->(d) columns (count(*) as edges));
+➤ edges[-5,64,0]  𝄀
+7
+select * from graph_table(ownership match (v is party), (v is human) columns (count(*) as humans));
+➤ humans[-5,64,0]  𝄀
+11
+select * from graph_table(ownership match (v is firm), (v is human) columns (v.name as name));
+➤ name[12,32,0]
+select * from graph_table(business match (p is person where p.id <= 2), (c is company) columns (p.id as id, c.name as name)) order by id, name;
+➤ id[-5,64,0]  ¦  name[12,32,0]  𝄀
+1  ¦  Acme  𝄀
+1  ¦  Globex  𝄀
+2  ¦  Acme  𝄀
+2  ¦  Globex
+select * from graph_table(business match (p is person), (c is company) columns (count(*) as pairs));
+➤ pairs[-5,64,0]  𝄀
+22
 prepare managers from 'select * from graph_table(org_graph match (e is person where e.name = ?)-[is reports_to]->(m is person) columns (m.name as manager_name)) order by manager_name';
 set @who = 'Alice';
 execute managers using @who;
@@ -286,10 +329,14 @@ select * from managers where id < 4 order by id;
 1  ¦  Dana  𝄀
 2  ¦  Robin  𝄀
 3  ¦  Robin
+create view peers as select * from graph_table(org_graph match (a is person)-[is reports_to]->(m is person), (b is person)-[is reports_to]->(m) where a.id < b.id columns (a.id as a_id, b.id as b_id, m.name as manager));
+select * from peers order by a_id, b_id;
+➤ a_id[-5,64,0]  ¦  b_id[-5,64,0]  ¦  manager[12,32,0]  𝄀
+2  ¦  3  ¦  Robin
 select * from graph_table(org_graph match (a is person)-[is reports_to]->{2}(b is person) columns (b.name as name));
 not supported: GRAPH_TABLE quantified edge patterns
-select * from graph_table(org_graph match (a is person), (b is person) columns (b.name as name));
-not supported: GRAPH_TABLE with more than one path pattern
+select * from graph_table(org_graph match p = (a is person) columns (a.name as name));
+not supported: GRAPH_TABLE path variables
 select * from graph_table(org_graph match (a is person)-[is nosuch]->(b is person) columns (b.name as name));
 invalid input: unknown edge label nosuch
 select * from graph_table(org_graph match (a is person) columns (a.nosuch as x));

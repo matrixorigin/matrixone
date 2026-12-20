@@ -120,6 +120,38 @@ func TestRemoteDataSourceOrderedBlocks(t *testing.T) {
 		require.Nil(t, ds.orderedBlocks)
 	})
 
+	t.Run("dotted_names", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			cols []string
+			want []uint16
+		}{
+			{"t.1.k", []string{"pad", "k"}, []uint16{3, 1, 2}},
+			{"t.x.k", []string{"k", "x.k"}, []uint16{3, 1, 2}},
+			{"t.1.x.k", []string{"pad", "X.K"}, []uint16{3, 1, 2}},
+			{"t.k", []string{"t.k", "k"}, []uint16{0, 1, 2, 3}}, // ambiguous
+		} {
+			ds := NewRemoteDataSource(ctx, fs, timestamp.Timestamp{}, data)
+			defer ds.Close()
+			by := order(plan.OrderBySpec_DESC, false)
+			by[0].Expr.GetCol().Name = tc.name
+			ds.SetOrderBy(by)
+			ds.SetFilterZM(threshold(9))
+			var got []uint16
+			for {
+				// The first column has no zone map in the file.
+				typs := []types.Type{types.T_int64.ToType(), types.T_int64.ToType()}
+				blk, state, err := ds.Next(ctx, tc.cols, typs, []uint16{5, 0}, -1, nil, nil, nil)
+				require.NoError(t, err)
+				if state == engine.End {
+					break
+				}
+				got = append(got, blk.MetaLocation().ID())
+			}
+			require.Equal(t, tc.want, got, tc.name)
+		}
+	})
+
 	t.Run("ordered_scan_asks_for_no_object_columns", func(t *testing.T) {
 		rec := &objectPrefetchRecordingFS{FileService: fs}
 		colCtx := fileservice.WithFileServicePolicy(ctx, fileservice.SkipFullFilePreloads|fileservice.ColumnPrefetch)

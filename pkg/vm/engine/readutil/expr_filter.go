@@ -17,7 +17,6 @@ package readutil
 import (
 	"context"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -27,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 )
 
@@ -791,6 +791,10 @@ func compileFilterExprWithProof(
 				return
 			}
 			colDef := getColDefByName(expr, colExpr.Col.Name, colExpr.Col.ColPos, tableDef)
+			if colDef == nil {
+				canCompile = false
+				return
+			}
 			columnType := types.T(colDef.Typ.Id)
 			isPK, isSorted := isSortedKey(colDef)
 			if isSorted {
@@ -845,6 +849,10 @@ func compileFilterExprWithProof(
 				return
 			}
 			colDef := getColDefByName(expr, colExpr.Col.Name, colExpr.Col.ColPos, tableDef)
+			if colDef == nil {
+				canCompile = false
+				return
+			}
 			columnType := types.T(colDef.Typ.Id)
 			_, isSorted := isSortedKey(colDef)
 			if isSorted {
@@ -911,6 +919,10 @@ func compileFilterExprWithProof(
 			}
 			hint := vals[2][0]
 			colDef := getColDefByName(expr, colExpr.Col.Name, colExpr.Col.ColPos, tableDef)
+			if colDef == nil {
+				canCompile = false
+				return
+			}
 			columnType := types.T(colDef.Typ.Id)
 			_, isSorted := isSortedKey(colDef)
 			if isSorted {
@@ -974,6 +986,10 @@ func compileFilterExprWithProof(
 				return
 			}
 			colDef := getColDefByName(expr, colExpr.Col.Name, colExpr.Col.ColPos, tableDef)
+			if colDef == nil {
+				canCompile = false
+				return
+			}
 			lowerBound, ok := makeDecimalZoneMapBound(colDef, vals[0], valExprs[0])
 			if !ok {
 				canCompile = false
@@ -1054,6 +1070,10 @@ func compileFilterExprWithProof(
 			}
 			hint := vals[2][0]
 			colDef := getColDefByName(expr, colExpr.Col.Name, colExpr.Col.ColPos, tableDef)
+			if colDef == nil {
+				canCompile = false
+				return
+			}
 			lowerBound, ok := makeDecimalZoneMapBound(colDef, vals[0], valExprs[0])
 			if !ok {
 				canCompile = false
@@ -1137,6 +1157,10 @@ func compileFilterExprWithProof(
 				return
 			}
 			colDef := getColDefByName(expr, colExpr.Col.Name, colExpr.Col.ColPos, tableDef)
+			if colDef == nil {
+				canCompile = false
+				return
+			}
 			columnType := types.T(colDef.Typ.Id)
 			if columnType != types.T_varchar || vec.GetType().Oid != types.T_varchar {
 				canCompile = false
@@ -1207,6 +1231,10 @@ func compileFilterExprWithProof(
 			}
 			colExpr := exprImpl.F.Args[0].GetCol()
 			colDef := getColDefByName(expr, colExpr.Name, colExpr.ColPos, tableDef)
+			if colDef == nil {
+				canCompile = false
+				return
+			}
 			fid, _ := function.DecodeOverloadID(exprImpl.F.Func.GetObj())
 			matches := func(nulls, rows uint32) bool {
 				if fid == function.ISNULL {
@@ -1249,6 +1277,10 @@ func compileFilterExprWithProof(
 				return
 			}
 			colDef := getColDefByName(expr, colExpr.Col.Name, colExpr.Col.ColPos, tableDef)
+			if colDef == nil {
+				canCompile = false
+				return
+			}
 			columnType := types.T(colDef.Typ.Id)
 			isPK, isSorted := isSortedKey(colDef)
 			if isSorted {
@@ -1353,11 +1385,9 @@ func exprUsesUnicodeCollationColumn(expr *plan.Expr, tableDef *plan.TableDef) bo
 		if impl.Col == nil {
 			return false
 		}
-		name := impl.Col.Name
-		if dot := strings.LastIndexByte(name, '.'); dot >= 0 {
-			name = name[dot+1:]
-		}
-		pos, ok := tableDef.Name2ColIndex[name]
+		pos, ok := sqlutil.ResolveTableColumn(tableDef, impl.Col.Name)
+		// This answer need not be right for a column that is not resolved: no
+		// filter is compiled for it, see getColDefByName.
 		if !ok && impl.Col.ColPos >= 0 && int(impl.Col.ColPos) < len(tableDef.Cols) {
 			pos, ok = impl.Col.ColPos, true
 		}
