@@ -1558,15 +1558,30 @@ class BaseMatrixOneQuery:
         if not self._select_columns and self._is_sqlalchemy_model and not by_name.keys() <= set(names):
             raise ValueError('Mapped query result is missing declared columns')
         projection = self._select_columns
-        wildcard = False
-        if len(projection) == 1:
-            column = projection[0]
+        wildcards = []
+        for position, column in enumerate(projection):
             if isinstance(column, str) or getattr(column, 'is_literal', False):
                 token = str(column).strip()
-                wildcard = token == '*' or token.endswith('.*')
-        # One wildcard expands to the server's complete column metadata. Its
-        # spelling is not a result name, and mapped fields still need processors.
-        expressions = [by_name.get(name) for name in names] if wildcard or not projection else projection
+                if token == '*' or token.endswith('.*'):
+                    wildcards.append((position, token))
+        # A single wildcard accounts for every result column not occupied by
+        # an explicit expression. Keep processors on both sides at their ordinals.
+        if len(wildcards) == 1:
+            start, token = wildcards[0]
+            width = len(names) - len(projection) + 1
+            fields = by_name
+            if self._joins and len(projection) > 1:
+                # A joined table may have identically named fields with unrelated types.
+                fields = {}
+                for source in (self._root_selectable, *self._joined_selectables):
+                    name = getattr(source, 'name', None)
+                    if name and token in (f'{name}.*', f'`{name}`.*'):
+                        fields = {column.name: column for column in source.c}
+                        break
+            expressions = list(projection)
+            expressions[start : start + 1] = [fields.get(name) for name in names[start : start + width]]
+        else:
+            expressions = projection or [by_name.get(name) for name in names]
         # These buffered builders execute raw SQL, so SQLAlchemy has no typed
         # result metadata. Apply each declared processor exactly once here.
         processors = []
@@ -1588,7 +1603,7 @@ class BaseMatrixOneQuery:
             )
             for row in rows
         ]
-        if wildcard:
+        if len(wildcards) == 1:
             columns = list(names)
         elif self._select_columns:
             columns = self._extract_select_columns(names)

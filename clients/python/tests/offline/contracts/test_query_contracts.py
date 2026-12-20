@@ -579,6 +579,51 @@ async def test_mapped_wildcard_preserves_names_types_and_nulls(query_client, pro
     assert all(len(row) == 3 for row in rows)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('wildcard', ['*', 'items.*', sa.literal_column('items.*')])
+async def test_mixed_wildcard_keeps_result_ordinals_and_processors(query_client, wildcard):
+    class Score(sa.TypeDecorator):
+        impl = sa.Integer
+        cache_ok = True
+
+        def process_result_value(self, value, dialect):
+            return f'score:{value}'
+
+    score = sa.type_coerce(Item.id + 10, Score()).label('score')
+    query = query_client.query(Item).select(wildcard, score).order_by(Item.id)
+    rows = await resolve(query.all())
+    assert [row.score for row in rows] == ['score:11', 'score:12', 'score:13']
+    assert [(row.id, row.value, row.text) for row in rows] == [(1, 2, 'red'), (2, 1, 'blue'), (3, None, None)]
+    assert tuple(rows[0]) == (1, 2, 'red', 'score:11')
+
+
+@pytest.mark.asyncio
+async def test_wildcard_between_explicit_columns_preserves_names(query_client):
+    query = query_client.query('items').select('id + 10 AS before_id', 'items.*', 'id + 20 AS after_id')
+    row = await resolve(query.order_by('id').first())
+    assert (row.before_id, row.id, row.value, row.text, row.after_id) == (11, 1, 2, 'red', 21)
+
+
+@pytest.mark.asyncio
+async def test_mixed_wildcard_does_not_retype_a_joined_tables_id(query_client):
+    class TaggedID(sa.TypeDecorator):
+        impl = sa.Integer
+        cache_ok = True
+
+        def process_result_value(self, value, dialect):
+            return f'item:{value}'
+
+    class Mapped(declarative_base()):
+        __tablename__ = 'items'
+        id = sa.Column(TaggedID(), primary_key=True)
+
+    query = query_client.query(Mapped).join('other', 'items.id = other.ref')
+    row = await resolve(query.select('other.*', Mapped.id.label('item_id')).first())
+    assert (row.id, row.ref, row.item_id) == (10, 1, 'item:1')
+    row = await resolve(query.select('items.*', 'other.id AS other_id').first())
+    assert (row.id, row.other_id) == ('item:1', 10)
+
+
 def test_async_export_manager_is_stable_public_entry():
     from matrixone.export import AsyncExportManager
 
