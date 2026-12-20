@@ -2020,7 +2020,6 @@ func appendForeignConstrantPlan(
 	objRef *ObjectRef,
 	sourceStep int32,
 	isFkRecursionCall bool,
-	isUpdate bool,
 ) error {
 	enabled, err := IsForeignKeyChecksEnabled(builder.compCtx)
 	if err != nil {
@@ -2059,11 +2058,9 @@ func appendForeignConstrantPlan(
 				if err != nil {
 					return err
 				}
-				assertArgs := []*Expr{nullCheckExpr, errExpr}
-				if isUpdate {
-					assertArgs = append(assertArgs, makePlan2StringConstExprWithType(foreignKeyNoReferencedRowAssert))
-				}
-				filterExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", assertArgs)
+				filterExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", []*Expr{
+					nullCheckExpr, errExpr, makePlan2StringConstExprWithType(foreignKeyNoReferencedRowAssert),
+				})
 				if err != nil {
 					return err
 				}
