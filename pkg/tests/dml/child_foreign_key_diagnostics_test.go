@@ -26,6 +26,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func requireChildForeignKeyError(t *testing.T, err error, statement string) {
+	t.Helper()
+	var mysqlErr *mysql.MySQLError
+	require.ErrorAs(t, err, &mysqlErr, statement)
+	require.Equal(t, uint16(1452), mysqlErr.Number, statement)
+	require.Equal(t, "23000", string(mysqlErr.SQLState[:]), statement)
+	require.Equal(t, "Cannot add or update a child row: a foreign key constraint fails", mysqlErr.Message, statement)
+}
+
 func TestChildForeignKeyWireDiagnostics(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(cluster embed.Cluster) {
 		cn, err := cluster.GetCNService(0)
@@ -60,11 +69,7 @@ func TestChildForeignKeyWireDiagnostics(t *testing.T) {
 		reject := func(statement string) {
 			t.Helper()
 			_, err := conn.ExecContext(ctx, statement)
-			var mysqlErr *mysql.MySQLError
-			require.ErrorAs(t, err, &mysqlErr, statement)
-			require.Equal(t, uint16(1452), mysqlErr.Number, statement)
-			require.Equal(t, "23000", string(mysqlErr.SQLState[:]), statement)
-			require.Equal(t, "Cannot add or update a child row: a foreign key constraint fails", mysqlErr.Message, statement)
+			requireChildForeignKeyError(t, err, statement)
 		}
 
 		exec("create database child_fk_wire")
