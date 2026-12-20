@@ -134,8 +134,14 @@ func (p *graphPatternPlanner) build() (int32, error) {
 		// projection, and return zero rows of the declared output schema.
 		empty := make([]graphPathHop, 0, len(path.Hops))
 		for i, hop := range path.Hops {
+			// An unlabeled edge of a graph without edge tables has no candidate.
+			// An edge of no table, distinct at every hop, stands in for it.
+			edge := &GraphEdgeTable{}
+			if edges := p.positions[2*i+1].edges; len(edges) > 0 {
+				edge = edges[0]
+			}
 			empty = append(empty, graphPathHop{
-				edge:        p.positions[2*i+1].edges[0],
+				edge:        edge,
 				destination: p.positions[2*i+2].vertices[0],
 				reverse:     hop.Direction == tree.GraphIncoming,
 			})
@@ -388,7 +394,7 @@ func (p *graphPatternPlanner) lower(ctx context.Context, start *GraphElementTabl
 			on := graphAnd(graphEndpointCondition(left, current, edge), graphEndpointCondition(right, next, edge))
 			from = join(from, scan(edge.table, edge.alias), on)
 		default:
-			if !shareLeft {
+			if !shareLeft && edge.table.table != "" {
 				from = join(from, scan(edge.table, edge.alias), graphEndpointCondition(left, current, edge))
 			}
 			if !shareRight {

@@ -306,6 +306,68 @@ func TestGraphTableLabelExpansion(t *testing.T) {
 	}
 }
 
+// An edge without a label can be any edge table of the graph, like a vertex
+// without a label.
+func TestGraphTableUnlabeledEdges(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphPersonDDL, graphCompanyDDL, graphOwnsDDL, graphHoldsDDL, graphEmployeeDDL)
+	registerGraph(t, compiler, `create property graph mixed
+		vertex tables (
+			pgq_person as person key (id) label person properties (name),
+			pgq_company as company key (id) label company properties (name))
+		edge tables (
+			pgq_owns as owns key (id) source key (owner) references person (id)
+				destination key (owned) references company (id) label owns properties (owned),
+			pgq_holds as holds key (id) source key (parent) references company (id)
+				destination key (child) references company (id) label holds properties (child))`)
+	for _, tc := range []struct {
+		name, match, columns string
+		branches             int
+	}{
+		{"outgoing", "(a)-[]->(b)", "b.name", 2},
+		{"incoming", "(a)<-[]-(b)", "b.name", 2},
+		{"either direction", "(a)-[]-(b)", "b.name", 4},
+		{"abbreviated outgoing", "(a)->(b)", "b.name", 2},
+		{"abbreviated incoming", "(a)<-(b)", "b.name", 2},
+		{"abbreviated either direction", "(a)-(b)", "b.name", 4},
+		{"vertex labels narrow the edge tables", "(a is person)->(b)", "b.name", 1},
+		{"two hops", "(a)->(b)->(c)", "c.name", 2},
+		// A property of one edge table is NULL in the branches of the others.
+		{"properties of different edge tables", "(a)-[e]->(b)", "e.owned, e.child", 2},
+		{"repeated variable with a label", "(a)-[e]->(b)-[e is holds]->(c)", "e.child", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := buildGraphPlan(t, compiler, "select * from graph_table(mixed match "+tc.match+" columns ("+tc.columns+"))")
+			require.NoError(t, err)
+			require.Equal(t, tc.branches-1, countNodes(p.GetQuery(), pb.Node_UNION_ALL))
+		})
+	}
+	_, err := buildGraphPlan(t, compiler, "select * from graph_table(mixed match (a)-[e]->(b) columns (e.name))")
+	require.ErrorContains(t, err, "unknown graph property e.name")
+}
+
+// A graph may have no edge tables. An unlabeled edge then matches nothing,
+// and the result keeps the declared columns.
+func TestGraphTableUnlabeledEdgeWithoutEdgeTables(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphPersonDDL)
+	registerGraph(t, compiler, "create property graph people vertex tables (pgq_person as person key (id) label person properties (name, salary))")
+	for _, query := range []string{
+		"select * from graph_table(people match (a)->(b) columns (b.name as name, a.salary as pay))",
+		"select * from graph_table(people match (a)-(b)<-(a) columns (b.name as name, a.salary as pay))",
+		"select * from graph_table(people match (a)-[e]->(b)-[e]->(a) where not property_exists(e, name) columns (b.name as name, a.salary as pay))",
+		"select * from graph_table(people match (a)-[e where exists (select 1)]->(b) columns (max(b.name) as name, sum(a.salary) as pay))",
+	} {
+		p, err := buildGraphPlan(t, compiler, query)
+		require.NoError(t, err, query)
+		cols := GetResultColumnsFromPlan(p)
+		require.Equal(t, []string{"name", "pay"}, []string{cols[0].Name, cols[1].Name}, query)
+		require.Equal(t, int32(types.T_varchar), cols[0].Typ.Id, query)
+	}
+	_, err := buildGraphPlan(t, compiler, "select * from graph_table(people match (a)-[e]->(b) columns (e.name))")
+	require.ErrorContains(t, err, "unknown graph property e.name")
+	_, err = buildGraphPlan(t, compiler, "select * from graph_table(people match (a)-[e is knows]->(b) columns (b.name))")
+	require.ErrorContains(t, err, "unknown edge label knows")
+}
+
 func TestGraphTableTypedMissingProperty(t *testing.T) {
 	compiler := newGraphTestCompiler(t, graphPersonDDL, graphCompanyDDL, graphOwnsDDL, graphHoldsDDL)
 	registerGraph(t, compiler, `create property graph staff vertex tables (
@@ -367,8 +429,7 @@ func TestGraphTableRejectsInvalidPatterns(t *testing.T) {
 		{"two path patterns", "select * from graph_table(org_graph match (a), (b) columns (a.name as n))", "more than one path pattern"},
 		{"path variable", "select * from graph_table(org_graph match p = (a) columns (a.name as n))", "path variables"},
 		{"quantified edge", "select * from graph_table(org_graph match (a)-[is reports_to]->{2}(b) columns (b.name as n))", "quantified edge patterns"},
-		{"abbreviated edge", "select * from graph_table(org_graph match (a)->(b) columns (b.name as n))", "abbreviated edge patterns"},
-		{"unlabeled edge", "select * from graph_table(org_graph match (a)-[e]->(b) columns (b.name as n))", "without a label expression"},
+		{"quantified abbreviated edge", "select * from graph_table(org_graph match (a)->{2}(b) columns (b.name as n))", "quantified edge patterns"},
 		{"all properties", "select * from graph_table(org_graph match (a) columns (a.*))", "all-properties"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
