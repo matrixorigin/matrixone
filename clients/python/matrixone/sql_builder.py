@@ -176,9 +176,11 @@ class MatrixOneSQLBuilder:
 
     # UPDATE methods
     def update(self, table_name: str) -> "MatrixOneSQLBuilder":
-        """Start UPDATE operation"""
+        """Start a new UPDATE with no pending SET assignments, retaining row filters."""
         self._query_type = "UPDATE"
         self._from_table = table_name
+        self._update_set_columns = []
+        self._update_set_values = []
         return self
 
     def set(self, **kwargs) -> "MatrixOneSQLBuilder":
