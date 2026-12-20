@@ -224,8 +224,10 @@ func TestGraphTableLabelsAndTypedNulls(t *testing.T) {
 		require.ElementsMatch(t, []string{"P1|NULL", "P2|NULL"}, graphRows(t, ctx, conn, `select p.name, g.x from person p
 			left join graph_table(ownership match (a is party)-[is owns]->(b is human) columns (a.name as x)) g on g.x = p.name`))
 
-		err = graphQueryError(ctx, conn, "select * from graph_table(ownership match (a)-[is owns]->{2}(b) columns (b.name as n))")
-		require.ErrorContains(t, err, "quantified edge patterns")
+		// No owns edge starts where another one ends.
+		require.Empty(t, graphRows(t, ctx, conn, "select * from graph_table(ownership match (a)-[is owns]->{2}(b) columns (b.name as n))"))
+		err = graphQueryError(ctx, conn, "select * from graph_table(ownership match (a)-[is owns]->*(b) columns (b.name as n))")
+		require.ErrorContains(t, err, "without an upper bound")
 		require.Equal(t, []string{"1"}, graphRows(t, ctx, conn, "select 1"))
 	})
 }

@@ -16,6 +16,8 @@ package plan
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -115,6 +117,11 @@ func (p *graphPatternPlanner) planExprs(ctx context.Context) error {
 		if _, err := probe.rewriteGraphExpr(e); err != nil {
 			return err
 		}
+		if i < len(p.positions) && p.positions[i].repeated {
+			if err := p.checkRepeatedPredicate(ctx, i, elements[i], probe.sawSubquery); err != nil {
+				return err
+			}
+		}
 		plan.deferPredicate[i] = probe.sawSubquery
 		plan.deferred = plan.deferred || probe.sawSubquery
 	}
@@ -166,6 +173,47 @@ func (p *graphPatternPlanner) planExprs(ctx context.Context) error {
 		plan.placeholder = plan.uniqueName("graph_match")
 	}
 	return nil
+}
+
+// checkRepeatedPredicate validates the predicate of a quantified edge, which
+// holds for every repetition. The branches evaluate it, and none does when only
+// zero repetitions match, so it is also bound here, as the WHERE clause of a
+// query over one of the edge tables. Nothing of that enters the plan. A
+// subquery would be evaluated over the union of branches, where the repetitions
+// have no names.
+func (p *graphPatternPlanner) checkRepeatedPredicate(ctx context.Context, position int, el tree.GraphElement, subquery bool) error {
+	if subquery {
+		return moerr.NewNotSupported(ctx, "GRAPH_TABLE subquery in the predicate of a quantified edge pattern")
+	}
+	scope := newGraphScope(p.domains)
+	where := NewBindContext(p.builder, p.ctx)
+	where.binder = NewWhereBinder(p.builder, where)
+	if el.Variable != nil {
+		name := el.Variable.Compare()
+		table := &GraphElementTable{}
+		if edges := p.positions[position].edges; len(edges) > 0 {
+			table = &edges[0].GraphElementTable
+		}
+		scope.vars[name] = graphVariable{domain: p.domains[name], alias: name, table: table}
+
+		columns := slices.Sorted(maps.Keys(table.columns))
+		types := make([]*Type, len(columns))
+		for i, column := range columns {
+			typ := table.columns[column].typ
+			types[i] = &typ
+		}
+		binding := NewBinding(p.builder.genNewBindTag(), -1, p.database, name, 0, columns,
+			make([]bool, len(columns)), types, false, make([]string, len(columns)))
+		where.bindings = append(where.bindings, binding)
+		where.bindingByTag[binding.tag] = binding
+		where.bindingByTable[name] = binding
+	}
+	expr, err := scope.rewrite(ctx, el.Where.Expr)
+	if err != nil {
+		return err
+	}
+	_, err = splitAndBindCondition(expr, NoAlias, where)
+	return err
 }
 
 // graphOutputNames names the COLUMNS items. An item without AS gets the name
@@ -221,6 +269,9 @@ func (plan *graphExprPlan) slotValues(ctx context.Context, p *graphPatternPlanne
 
 func (v graphSlotValues) domain(variable string) (*graphVariableDomain, error) {
 	domain, declared := v.planner.domains[variable]
+	if declared && domain.repeated {
+		return nil, graphRepeatedVariableError(v.ctx, variable)
+	}
 	if declared && v.restricted && variable != v.local {
 		return nil, moerr.NewNotSupportedf(v.ctx, "GRAPH_TABLE element predicate referencing another element's variable %s", variable)
 	}
