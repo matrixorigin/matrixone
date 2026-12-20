@@ -417,12 +417,36 @@ func (ht *StringHashMap) rollbackInsertStringBatchPlan(
 func (ht *StringHashMap) Version() uint64 { return ht.version }
 
 func (ht *StringHashMap) FindStringBatch(states [][3]uint64, keys [][]byte, values []uint64) {
-	BytesBatchGenHashStates(&keys[0], &states[0], len(keys))
+	n := len(keys)
+	BytesBatchGenHashStates(&keys[0], &states[0], n)
 
-	for i := range keys {
-		cell := ht.findCell(&states[i])
-		values[i] = cell.Mapped
+	// A large table loads the cells ahead of the probes, as in
+	// Int64HashMap.FindBatch.
+	group := n
+	if len(ht.cells) > 1 {
+		group = probeGroup
+		ht.prefetchProbeGroup(states[:min(n, group)])
 	}
+	for start := 0; start < n; start += group {
+		end := min(n, start+group)
+		if end < n {
+			ht.prefetchProbeGroup(states[end:min(n, end+group)])
+		}
+		for i := start; i < end; i++ {
+			values[i] = ht.findCell(&states[i]).Mapped
+		}
+	}
+}
+
+// prefetchProbeGroup loads the home cells of up to probeGroup keys.
+//
+//go:noinline
+func (ht *StringHashMap) prefetchProbeGroup(states [][3]uint64) {
+	var addrs [probeGroup]uintptr
+	for i := range states {
+		addrs[i] = uintptr(unsafe.Pointer(ht.cellAt(states[i][0] & ht.cellCntMask)))
+	}
+	ht.mp.Prefetch(addrs[:len(states)])
 }
 
 func (ht *StringHashMap) findCell(state *[3]uint64) *StringHashMapCell {
