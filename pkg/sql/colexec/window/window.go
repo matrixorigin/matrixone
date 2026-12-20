@@ -376,7 +376,9 @@ func (window *Window) Call(proc *process.Process) (callResult vm.CallResult, cal
 					return result, nil
 				}
 				if result.Batch == nil {
-					if ctr.bat != nil && !ctr.bat.IsEmpty() {
+					if window.Total != nil {
+						ctr.status = share
+					} else if ctr.bat != nil && !ctr.bat.IsEmpty() {
 						ctr.status = eval
 					} else {
 						ctr.status = done
@@ -390,6 +392,15 @@ func (window *Window) Call(proc *process.Process) (callResult vm.CallResult, cal
 				if err != nil {
 					return result, err
 				}
+			}
+		case share:
+			if err = ctr.shareTotals(window, proc); err != nil {
+				return vm.NewCallResult(), err
+			}
+			ctr.emitOffset = 0
+			ctr.status = emit
+			if ctr.bat == nil || ctr.bat.IsEmpty() {
+				ctr.status = done
 			}
 		case receive:
 			result, err := vm.ChildrenCall(window.GetChildren(0), proc, analyzer)

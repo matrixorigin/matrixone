@@ -8311,6 +8311,12 @@ func (c *Compile) compileWin(node *plan.Node, ss []*Scope) []*Scope {
 	if dop := c.parallelPartitionWindow(node, ss); dop > 1 {
 		return c.compileParallelPartitionWindow(node, ss[0], dop)
 	}
+	if arg := c.sharedTotalWindow(node, ss); arg != nil {
+		arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+		ss[0].setRootOperator(arg)
+		c.anal.isFirst = false
+		return ss
+	}
 	partitionTopN := len(ss) == 1
 	if partitionTopN {
 		upstreamOp := ss[0].RootOp
