@@ -364,3 +364,40 @@ func TestGraphTableAnyShortestMixedKeyTypes(t *testing.T) {
 			"select * from graph_table(g_fractional match p = any shortest (a)-[is e]->*(b) columns (a.id as a, b.id as b, path_length(p) as n)) order by a, b"))
 	})
 }
+
+// A search that begins with its first edge takes the type of the vertex key
+// from that edge. An INT edge into BIGINT vertices must not make later BIGINT
+// keys, such as 2147483648, fit an INT.
+func TestGraphTableAnyShortestNarrowFirstEdge(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		conn := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		defer cleanupSQLIntegration(t, cn, "drop database if exists pgq_narrow_first")
+		const declaration = "create property graph g_%[1]s vertex tables (a as a key (id) label a properties (id), b as b key (id) label b properties (id)) " +
+			"edge tables (%[1]s as ab key (id) source key (src) references a (id) destination key (dst) references b (id) label e no properties, " +
+			"bb as bb key (id) source key (src) references b (id) destination key (dst) references b (id) label e no properties)"
+		pgExec(t, ctx, conn, "create database pgq_narrow_first", "use pgq_narrow_first",
+			"create table a (id bigint primary key)", "insert into a values (1)",
+			"create table b (id bigint primary key)", "insert into b values (2), (2147483647), (2147483648)",
+			"create table narrow (id int primary key, src int, dst int)", "insert into narrow values (1, 1, 2)",
+			"create table wide (id int primary key, src bigint, dst bigint)", "insert into wide values (1, 1, 2)",
+			"create table bb (id int primary key, src bigint, dst bigint)", "insert into bb values (1, 2, 2147483647), (2, 2, 2147483648)",
+			fmt.Sprintf(declaration, "narrow"), fmt.Sprintf(declaration, "wide"))
+		for _, graph := range []string{"narrow", "wide"} {
+			for _, quantifier := range []struct{ shortest, walks string }{{"+", "{1,3}"}, {"*", "{0,3}"}, {"{2,3}", "{2,3}"}} {
+				t.Run(graph+quantifier.shortest, func(t *testing.T) {
+					shortest := graphRows(t, ctx, conn, "select * from graph_table(g_"+graph+" match p = any shortest (x is a)-[is e]->"+quantifier.shortest+
+						"(y) columns (x.id as x, y.id as y, path_length(p) as n)) order by x, y")
+					walks := graphRows(t, ctx, conn, "select x, y, min(n) from graph_table(g_"+graph+" match p = (x is a)-[is e]->"+quantifier.walks+
+						"(y) columns (x.id as x, y.id as y, path_length(p) as n)) group by x, y order by x, y")
+					require.Equal(t, walks, shortest)
+				})
+			}
+			require.Equal(t, []string{"1|2|1", "1|2147483647|2", "1|2147483648|2"}, graphRows(t, ctx, conn,
+				"select * from graph_table(g_"+graph+" match p = any shortest (x is a)-[is e]->+(y) columns (x.id as x, y.id as y, path_length(p) as n)) order by x, y"))
+		}
+	})
+}

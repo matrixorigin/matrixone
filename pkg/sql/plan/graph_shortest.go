@@ -452,7 +452,13 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 				where = graphAnd(where, tree.NewIsNotNullExpr(graphColumn(edge.alias, column)))
 			}
 		}
-		return tables, where, func(key int) tree.Expr { return graphColumn(edge.alias, to.columns[key]) }, nil
+		return tables, where, func(key int) tree.Expr {
+			// A narrower edge key would otherwise give the column of the search
+			// its type in the anchor.
+			typ := to.vertex.columns[to.vertex.key[key]].typ
+			typ.Table, typ.AutoIncr, typ.NotNullable = "", false, false
+			return &graphKeyColumn{UnresolvedName: graphColumn(edge.alias, to.columns[key]), typ: typ}
+		}, nil
 	}
 
 	var body tree.SelectStatement

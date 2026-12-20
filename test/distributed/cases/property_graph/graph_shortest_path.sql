@@ -87,6 +87,24 @@ select * from graph_table(g_fractional match p = any shortest (a)-[is e]-+(b) co
 select * from graph_table(g_integral match p = any shortest (a)-[is e]->+(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
 select * from graph_table(g_integral match p = any shortest (a where a.id <= 3)<-[is e]-*(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
 
+-- a search that begins with an INT edge into BIGINT vertices keeps the type of
+-- the vertex key: 2147483648 is reached two edges later
+create table na (id bigint primary key);
+insert into na values (1);
+create table nb (id bigint primary key);
+insert into nb values (2), (2147483647), (2147483648);
+create table narrow (id int primary key, src int, dst int);
+insert into narrow values (1, 1, 2);
+create table nbb (id int primary key, src bigint, dst bigint);
+insert into nbb values (1, 2, 2147483647), (2, 2, 2147483648);
+create property graph g_narrow
+    vertex tables (na as na key (id) label na properties (id), nb as nb key (id) label nb properties (id))
+    edge tables (narrow as ab key (id) source key (src) references na (id) destination key (dst) references nb (id) label e no properties,
+        nbb as bb key (id) source key (src) references nb (id) destination key (dst) references nb (id) label e no properties);
+select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->+(y) columns (x.id as src, y.id as dst, path_length(p) as hops)) order by src, dst;
+select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->{2,3}(y) columns (x.id as src, y.id as dst, path_length(p) as hops)) order by src, dst;
+select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->*(y) columns (x.id as src, y.id as dst, path_length(p) as hops)) order by src, dst;
+
 -- rejected by name
 select * from graph_table(net match any shortest (a)->(b) columns (b.id as id));
 select * from graph_table(net match any shortest (a)->*(b)->(c) columns (c.id as id));
