@@ -1,0 +1,82 @@
+drop database if exists ft2_longtok;
+create database ft2_longtok;
+use ft2_longtok;
+set experimental_fulltext2_index = 1;
+create table ft(id int primary key, body varchar(200));
+insert into ft values
+(1, 'bbbbbbbbbbbbbbbbbbbbbbbbbb'),
+(2, 'aaaaaaaaaaaaaaaaaaaaaaa'),
+(3, 'hello bbbbbbbbbbbbbbbbbbbbbbbbbb'),
+(4, 'short'),
+(5, 'aяяяяяяяяяяяя'),
+(6, 'ȺȺȺȺȺȺȺȺ');
+create fulltext2 index fi on ft(body) with parser ngram;
+select id from ft where match(body) against('bbbbbbbbbbbbbbbbbbbbbbbbbb') order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+3
+select id from ft where match(body) against('bbbbbbbbbbbbbbbbbbbbbbbbbb' in bm25 mode) order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+3
+select id from ft where match(body) against('"bbbbbbbbbbbbbbbbbbbbbbbbbb"' in boolean mode) order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+3
+select id from ft where match(body) against('hello bbbbbbbbbbbbbbbbbbbbbbbbbb') order by id;
+➤ id[4,32,0]  𝄀
+3
+select id from ft where match(body) against('"Hello-bbbbbbbbbbbbbbbbbbbbbbbbbb"' in boolean mode) order by id;
+➤ id[4,32,0]  𝄀
+3
+select id from ft where match(body) against('"Hello--bbbbbbbbbbbbbbbbbbbbbbbbbb"' in boolean mode) order by id;
+➤ id[4,32,0]
+select id from ft where match(body) against('aяяяяяяяяяяяя') order by id;
+➤ id[4,32,0]  𝄀
+5
+select id from ft where match(body) against('aяяяяяяяяяяяя' in bm25 mode) order by id;
+➤ id[4,32,0]  𝄀
+5
+select id from ft where match(body) against('"aяяяяяяяяяяяя"' in boolean mode) order by id;
+➤ id[4,32,0]  𝄀
+5
+select id from ft where match(body) against('ȺȺȺȺȺȺȺȺ') order by id;
+➤ id[4,32,0]  𝄀
+6
+select id from ft where match(body) against('ȺȺȺȺȺȺȺȺ' in bm25 mode) order by id;
+➤ id[4,32,0]  𝄀
+6
+select id from ft where match(body) against('"ȺȺȺȺȺȺȺȺ"' in boolean mode) order by id;
+➤ id[4,32,0]  𝄀
+6
+select id from ft where match(body) against('ȺȺȺȺȺȺȺ') order by id;
+➤ id[4,32,0]  𝄀
+6
+select id from ft where match(body) against('bbbbbbbbbbbbbbbbbbbbbbbbbb' in boolean mode) order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+3
+select id from ft where match(body) against('+bbbbbbbbbbbbbbbbbbbbbbbbbb' in boolean mode) order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+3
+select id from ft where match(body) against('aaaaaaaaaaaaaaaaaaaaaaa') order by id;
+➤ id[4,32,0]  𝄀
+2
+insert into ft values (99, 'cleanup readiness');
+set @fi_storage = (
+select index_table_name from mo_catalog.mo_indexes
+where name = 'fi' and algo_table_type = 'ftv2_index'
+and table_id = (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'ft')
+limit 1
+);
+set @fi_ready_sql = concat(
+'select count(*) > 0 as iscp_ready from `', database(), '`.`', @fi_storage,
+'` where index_id = ''cdc_tail'' and tag = 1'
+);
+prepare wait_fi_ready from @fi_ready_sql;
+execute wait_fi_ready;
+➤ iscp_ready[-7,1,0]  𝄀
+1
+deallocate prepare wait_fi_ready;
+drop database ft2_longtok;
