@@ -9913,20 +9913,41 @@ func (c *Compile) queryWorkerStageNodes() engine.Nodes {
 // attachShuffleDispatchSource keep that scope local; the following dispatch can
 // still send buckets to hashbuild receivers on the other query workers.
 func (c *Compile) shuffleJoinStageNodes(probeScopes, buildScopes []*Scope) (engine.Nodes, bool) {
-	stageNode, hasSinkScan := sinkScanDependencyNode(probeScopes, buildScopes)
-	if !hasSinkScan {
-		return c.queryWorkerStageNodes(), false
-	}
-	if stageNode.Addr == "" {
-		stageNode = c.materializeScheduledWorker(c.currentCNWorker())
-	}
 	stageNodes := c.queryWorkerStageNodes()
-	for _, node := range stageNodes {
-		if sameExecutionNode(node, stageNode) {
-			return stageNodes, true
+	stageNode, hasLocalSource := sinkScanDependencyNode(probeScopes, buildScopes)
+	if hasLocalSource {
+		if stageNode.Addr == "" {
+			stageNode = c.materializeScheduledWorker(c.currentCNWorker())
+		}
+		stageNodes = appendStageNode(stageNodes, stageNode)
+	}
+	if len(stageNodes) == 0 {
+		return stageNodes, hasLocalSource
+	}
+	// Any other input can be bound to a CN that is not a worker, as a literal
+	// is to the coordinator. A shuffle source only starts below a receiver on its
+	// own CN, so that CN has to receive too.
+	for _, scopes := range [][]*Scope{probeScopes, buildScopes} {
+		for _, s := range scopes {
+			if s.NodeInfo.Id == "" && s.NodeInfo.Addr == "" {
+				continue
+			}
+			if extended := appendStageNode(stageNodes, s.NodeInfo); len(extended) > len(stageNodes) {
+				stageNodes, hasLocalSource = extended, true
+			}
 		}
 	}
-	return append(stageNodes, scopeNodeWithMcpu(stageNode, 1)), true
+	return stageNodes, hasLocalSource
+}
+
+// appendStageNode adds node, with one receiver, unless it is there already.
+func appendStageNode(stageNodes engine.Nodes, node engine.Node) engine.Nodes {
+	for _, stageNode := range stageNodes {
+		if sameExecutionNode(stageNode, node) {
+			return stageNodes
+		}
+	}
+	return append(stageNodes, scopeNodeWithMcpu(node, 1))
 }
 
 func sinkScanDependencyNode(scopeLists ...[]*Scope) (engine.Node, bool) {
