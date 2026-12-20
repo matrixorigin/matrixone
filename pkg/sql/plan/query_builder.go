@@ -4720,6 +4720,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		rootID, _ = builder.eliminateSingletonValuesProducts(rootID)
 		rootID, _ = builder.fuseScalarAggregates(rootID)
 		rootID, _ = builder.fuseConditionalScalarCounts(rootID)
+		rootID, _ = builder.windowScalarTotals(rootID)
 		clear(colRefCnt)
 		builder.countColRefs(rootID, colRefCnt)
 		// Removing a proof-eliminated aggregate can expose a direct Project ->
