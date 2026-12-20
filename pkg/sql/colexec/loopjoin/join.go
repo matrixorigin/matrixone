@@ -141,7 +141,8 @@ func (loopJoin *LoopJoin) Call(proc *process.Process) (vm.CallResult, error) {
 					return input, nil
 				}
 				if input.Batch == nil {
-					if loopJoin.JoinType == plan.Node_OUTER && ctr.rightRowsMatched != nil {
+					if loopJoin.JoinType == plan.Node_OUTER && ctr.rightRowsMatched != nil &&
+						ctr.mergeRightMatches(loopJoin, proc) {
 						ctr.rightRowsMatched.Negate()
 						ctr.rightMatchedIter = ctr.rightRowsMatched.Iterator()
 						ctr.state = Finalize
@@ -398,12 +399,53 @@ func (ctr *container) initRightMatchedBitmap(
 		return mpool.ErrAllocationAccountInvalid
 	}
 	ctr.rightRowsMatched.Free()
-	ctr.rightRowsMatched, err = colexec.NewRowBitmap(int64(total), proc.Mp())
+	ctr.rightRowsMatched = nil
+	// The matches of workers that are done wait in the mailbox until the merger
+	// has read all its input, so they count against the statement's memory.
+	mp := proc.Mp()
+	if ap.allocationAccount != nil {
+		mp, err = mp.WithAccount(
+			ap.allocationAccount,
+			mpool.AllocationOwnerHashBuild,
+			loopJoinAllocationSiteMatched,
+			mpool.AllocationCapacityClassDefault,
+		)
+	}
+	if err == nil {
+		ctr.rightRowsMatched, err = colexec.NewRowBitmap(int64(total), mp)
+	}
 	if err != nil {
 		ctr.cleanRightMatchState(proc)
 		return err
 	}
 	return nil
+}
+
+// mergeRightMatches reports whether this worker emits the unmatched build rows.
+// Each worker sees only its part of the probe side, so one of them has to
+// combine the matches of all first. It emits none if another worker stopped
+// early, which means that the query failed or needs no more rows.
+func (ctr *container) mergeRightMatches(ap *LoopJoin, proc *process.Process) bool {
+	if ap.NumCPU <= 1 {
+		return true
+	}
+	ctr.matchesExchanged = true
+	if !ap.IsMerger {
+		if ap.Mailbox.Send(ctr.rightRowsMatched) {
+			ctr.rightRowsMatched = nil
+		}
+		return false
+	}
+	defer ap.Mailbox.SealAndDrain(proc.Mp())
+	for range ap.NumCPU - 1 {
+		matched, received := ap.Mailbox.Receive(proc.Ctx)
+		if !received || matched == nil {
+			return false
+		}
+		ctr.rightRowsMatched.Or(matched)
+		matched.Free()
+	}
+	return true
 }
 
 // finalize emits one batch worth of unmatched build rows with NULL probe

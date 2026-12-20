@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"math"
 	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -32,6 +33,13 @@ import (
 // has. That adds no rows, and after the lookup it would have to probe every
 // row that the lookup finds.
 //
+// A recursion that starts from whole tables has rounds that are too large for
+// lookups. They would read the tables completely, too, but one after another and
+// with one worker. The ordinary order joins them in parallel. This is decided by
+// what the first round reads, not by an estimate of its rows: with a filter that
+// can be wrong by orders of magnitude, and a small first round that is taken for
+// a large one would lose the lookups.
+//
 // It returns the leaves with the joined ones replaced by their join, and the
 // conditions that are left for the ordinary order.
 func (builder *QueryBuilder) joinRecursiveStep(leaves []*plan.Node, conds []*plan.Expr) ([]*plan.Node, []*plan.Expr) {
@@ -42,6 +50,7 @@ func (builder *QueryBuilder) joinRecursiveStep(leaves []*plan.Node, conds []*pla
 	if step < 0 {
 		return leaves, conds
 	}
+	whole := builder.firstRoundWholeTable(leaves[step])
 	rest := slices.Delete(slices.Clone(leaves), step, step+1)
 	nodeID := leaves[step].NodeId
 	tags := make(map[int32]bool)
@@ -49,7 +58,9 @@ func (builder *QueryBuilder) joinRecursiveStep(leaves []*plan.Node, conds []*pla
 		tags[tag] = true
 	}
 	for {
-		next := slices.IndexFunc(rest, func(leaf *plan.Node) bool { return isRecursiveLookupLeaf(leaf, tags, conds) })
+		next := slices.IndexFunc(rest, func(leaf *plan.Node) bool {
+			return isRecursiveLookupLeaf(leaf, tags, conds) && whole*maxRecursiveLookupFraction < leaf.Stats.TableCnt
+		})
 		if next < 0 {
 			break
 		}
@@ -67,10 +78,72 @@ func (builder *QueryBuilder) joinRecursiveStep(leaves []*plan.Node, conds []*pla
 
 // isRecursiveStep reports whether a leaf only reads the previous round.
 func (builder *QueryBuilder) isRecursiveStep(leaf *plan.Node) bool {
+	return builder.recursiveScan(leaf) != nil
+}
+
+func (builder *QueryBuilder) recursiveScan(leaf *plan.Node) *plan.Node {
 	for leaf.NodeType == plan.Node_FILTER && len(leaf.Children) == 1 {
 		leaf = builder.qry.Nodes[leaf.Children[0]]
 	}
-	return leaf.NodeType == plan.Node_RECURSIVE_SCAN
+	if leaf.NodeType != plan.Node_RECURSIVE_SCAN {
+		return nil
+	}
+	return leaf
+}
+
+// firstRoundWholeTable returns the number of rows of the smallest table that the
+// first round of a recursion reads, if it is made of whole tables: scans without
+// a filter, other than for NULL, and inner joins between them. Otherwise it
+// returns 0.
+func (builder *QueryBuilder) firstRoundWholeTable(leaf *plan.Node) float64 {
+	source := func(node *plan.Node) *plan.Node {
+		if len(node.SourceStep) == 0 || int(node.SourceStep[0]) >= len(builder.qry.Steps) {
+			return nil
+		}
+		return builder.qry.Nodes[builder.qry.Steps[node.SourceStep[0]]]
+	}
+	cte := source(builder.recursiveScan(leaf))
+	for cte != nil && cte.NodeType != plan.Node_RECURSIVE_CTE {
+		if len(cte.Children) != 1 {
+			return 0
+		}
+		cte = builder.qry.Nodes[cte.Children[0]]
+	}
+	if cte == nil {
+		return 0
+	}
+	smallest := math.Inf(1)
+	var whole func(node *plan.Node) bool
+	whole = func(node *plan.Node) bool {
+		if node == nil || node.Limit != nil || node.Offset != nil {
+			return false
+		}
+		switch node.NodeType {
+		case plan.Node_TABLE_SCAN:
+			if node.Stats == nil || slices.ContainsFunc(node.FilterList, func(filter *plan.Expr) bool {
+				fn := filter.GetF()
+				return fn == nil || fn.Func.GetObjName() != "isnotnull"
+			}) {
+				return false
+			}
+			smallest = min(smallest, node.Stats.TableCnt)
+			return true
+		case plan.Node_JOIN:
+			if node.JoinType != plan.Node_INNER {
+				return false
+			}
+		case plan.Node_SINK, plan.Node_PROJECT:
+		default:
+			return false
+		}
+		return len(node.Children) > 0 && len(node.FilterList) == 0 && !slices.ContainsFunc(node.Children, func(child int32) bool {
+			return !whole(builder.qry.Nodes[child])
+		})
+	}
+	if !whole(source(cte)) {
+		return 0
+	}
+	return smallest
 }
 
 // isRecursiveLookupLeaf reports whether a condition equates the leading key

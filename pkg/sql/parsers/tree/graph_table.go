@@ -19,7 +19,7 @@ import "strconv"
 // GraphTable is the SQL/PGQ GRAPH_TABLE table expression (ISO/IEC 9075-16).
 //
 // The parser keeps some constructs outside the supported subset, such as
-// path variables and quantifiers, so that the binder can reject each one by
+// quantifiers without an upper bound, so that the binder can reject each one by
 // name instead of reporting a syntax error.
 type GraphTable struct {
 	Graph   *CStr
