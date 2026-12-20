@@ -6104,13 +6104,39 @@ func TestGroupConcatRollupOrderByAliasPreservesAggregateSlot(t *testing.T) {
 		return branches, perBranch
 	}
 
+	const siblings = "select n_regionkey, group_concat(n_name) as g, hex(group_concat(n_name)) as h " +
+		"from nation group by n_regionkey with rollup order by "
 	for _, tc := range []struct {
 		name              string
 		sql               string
 		wantPerBranch     int
 		wantWarningCount  uint32
 		wantHiddenAggSlot int32
+		wantVisibleSlot   int32
 	}{
+		{
+			name:              "wrapped alias must not reuse a structurally identical sibling",
+			sql:               siblings + "hex(g)",
+			wantPerBranch:     2,
+			wantWarningCount:  4,
+			wantHiddenAggSlot: 0,
+		},
+		{
+			name: "parenthesized second alias keeps its own volatile call",
+			sql: "select n_regionkey, group_concat(rand()) as g1, group_concat(rand()) as g2, " +
+				"length(group_concat(rand())) as h from nation group by n_regionkey with rollup order by length((g2))",
+			wantPerBranch:     3,
+			wantWarningCount:  6,
+			wantHiddenAggSlot: 1,
+		},
+		{
+			name:              "direct sibling is visible",
+			sql:               siblings + "h",
+			wantPerBranch:     2,
+			wantWarningCount:  4,
+			wantHiddenAggSlot: -1,
+			wantVisibleSlot:   2,
+		},
 		{
 			name: "control grouping plus alias order",
 			sql: "select n_regionkey, group_concat(n_name) as g from nation " +
@@ -6156,6 +6182,14 @@ func TestGroupConcatRollupOrderByAliasPreservesAggregateSlot(t *testing.T) {
 				require.Equal(t, tc.wantPerBranch, calls)
 			}
 
+			if tc.wantVisibleSlot > 0 {
+				sorts := collectReachableSortNodes(query)
+				require.Len(t, sorts, 1)
+				require.Len(t, sorts[0].OrderBy, 1)
+				col := sorts[0].OrderBy[0].Expr.GetCol()
+				require.NotNil(t, col)
+				require.Equal(t, tc.wantVisibleSlot, col.ColPos)
+			}
 			if tc.wantHiddenAggSlot >= 0 {
 				var checked int
 				for _, node := range query.Nodes {
@@ -6170,7 +6204,7 @@ func TestGroupConcatRollupOrderByAliasPreservesAggregateSlot(t *testing.T) {
 					// with GroupBy columns at [0..len(GroupBy)) and AggList starting at len(GroupBy).
 					aggOffset := int32(len(child.GroupBy))
 					hidden := node.ProjectList[len(node.ProjectList)-1]
-					// Extract the aggregate ColRef inside GROUPING(...) + LENGTH(<agg>).
+					// Inspect the aggregate referenced by the hidden sort expression.
 					var foundSlot int32 = -1
 					var walk func(*plan.Expr)
 					walk = func(e *plan.Expr) {

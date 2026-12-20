@@ -7758,6 +7758,23 @@ func prepareGroupingSetOrderByProjects(
 	// DISTINCT OrderBinder. That binder compares bound expressions and therefore
 	// preserves both source relation identity and normal alias precedence.
 
+	// Branch aggregate slots do not exist yet. Index the original alias
+	// calls once so classification follows the same identity rule as OrderBinder.
+	var aliasCalls map[*tree.FuncExpr]int32
+	if !distinct && len(astOrderBy) > 0 {
+		for i, item := range selectList {
+			if item.As == nil || item.As.Empty() {
+				continue
+			}
+			walkOrderGroupConcats(item.Expr, func(fn *tree.FuncExpr) {
+				if aliasCalls == nil {
+					aliasCalls = make(map[*tree.FuncExpr]int32)
+				}
+				aliasCalls[fn] = int32(i)
+			})
+		}
+	}
+
 	for i, order := range astOrderBy {
 		orderCopy := *order
 		orderCopy.Expr = cloneTreeExpr(order.Expr)
@@ -7775,7 +7792,7 @@ func prepareGroupingSetOrderByProjects(
 		}
 
 		if !containsGroupingFunction(order.Expr) {
-			matchedSelectExpr, matchesSelect, matchErr := groupingSetOrderMatchesSelectExpr(builder, selectList, order.Expr)
+			matchedSelectExpr, matchesSelect, matchErr := groupingSetOrderMatchesSelectExpr(builder, selectList, order.Expr, aliasCalls)
 			if matchErr != nil {
 				return nil, nil, nil, matchErr
 			}
@@ -7817,10 +7834,18 @@ func groupingSetOrderMatchesSelectExpr(
 	builder *QueryBuilder,
 	selectList tree.SelectExprs,
 	astExpr tree.Expr,
+	aliasCalls map[*tree.FuncExpr]int32,
 ) (tree.Expr, bool, error) {
 	qualifiedOrder, err := qualifyGroupingOrderExpr(builder, selectList, astExpr, true)
 	if err != nil {
 		return nil, false, err
+	}
+	if len(aliasCalls) > 0 {
+		if _, bound := orderGroupConcatUsage(qualifiedOrder, aliasCalls); bound {
+			// Bind aliases against the UNION output. Expressions that also
+			// need source columns take the normal hidden-projection path.
+			return nil, false, nil
+		}
 	}
 	for _, selectExpr := range selectList {
 		if orderExprEqual(qualifiedOrder, selectExpr.Expr) {

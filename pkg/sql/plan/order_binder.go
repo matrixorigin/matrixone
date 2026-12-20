@@ -119,38 +119,31 @@ func makeProjectColRef(ctx *BindContext, pos int32) *plan.Expr {
 	return GetColExpr(ctx.projects[pos].Typ, ctx.projectTag, pos)
 }
 
-// Only an ORDER BY that evaluates GROUP_CONCAT in this query block can
-// reuse a selected warning slot. Other sort keys follow normal binding.
-func orderUsesGroupConcat(expr tree.Expr) bool {
-	found := false
+// Only aggregate calls in the current query block participate in sort reuse.
+// Alias expansion preserves the original call pointer, even inside a wrapper.
+func walkOrderGroupConcats(expr tree.Expr, visit func(*tree.FuncExpr)) {
 	walkGroupingSetOrderByExpr(expr, func(node tree.Expr) bool {
-		if _, subquery := node.(*tree.Subquery); found || subquery {
-			return false
-		}
-		_, found = groupConcatCall(node)
-		return !found
-	})
-	return found
-}
-
-// orderHasBoundGroupConcat reports whether expr already references a specific
-// selected GROUP_CONCAT AST node (for example via alias expansion). Structural
-// fallback must not redirect an explicit alias reference to an earlier sibling.
-func orderHasBoundGroupConcat(expr tree.Expr, bound map[*tree.FuncExpr]int32) bool {
-	found := false
-	walkGroupingSetOrderByExpr(expr, func(node tree.Expr) bool {
-		if _, subquery := node.(*tree.Subquery); found || subquery {
+		if _, subquery := node.(*tree.Subquery); subquery {
 			return false
 		}
 		if fn, ok := groupConcatCall(node); ok {
-			if _, exists := bound[fn]; exists {
-				found = true
-				return false
-			}
+			visit(fn)
+			return false
 		}
 		return true
 	})
-	return found
+}
+
+// A sort key containing even one alias-bound call must retain that call's
+// identity. A structurally identical sibling can have different values.
+func orderGroupConcatUsage(expr tree.Expr, selected map[*tree.FuncExpr]int32) (uses, bound bool) {
+	walkOrderGroupConcats(expr, func(fn *tree.FuncExpr) {
+		uses = true
+		if _, ok := selected[fn]; ok {
+			bound = true
+		}
+	})
+	return
 }
 
 // Only selected aggregate slots are eligible. HAVING and previously bound
@@ -297,7 +290,11 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 		return nil, err
 	}
 
-	if len(b.ctx.groupConcatByExpr) > 0 && orderUsesGroupConcat(astExpr) {
+	var uses, bound bool
+	if len(b.ctx.groupConcatByExpr) > 0 {
+		uses, bound = orderGroupConcatUsage(astExpr, b.ctx.groupConcatByExpr)
+	}
+	if uses {
 		// Check exact AST identity first so parenthesized aliases (such as
 		// ORDER BY (gc_b)) preserve their explicit projection slot before
 		// structural fallback.
@@ -310,7 +307,7 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 		// Only a fresh ORDER BY expression without an explicit alias-expanded
 		// GROUP_CONCAT node may fall back to the first structurally equivalent
 		// projection.
-		if !orderHasBoundGroupConcat(astExpr, b.ctx.groupConcatByExpr) {
+		if !bound {
 			for _, field := range b.ctx.projectByAst {
 				if orderExprEqual(astExpr, field.ast) {
 					return makeProjectColRef(b.ctx, field.pos), nil
