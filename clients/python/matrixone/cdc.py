@@ -124,6 +124,10 @@ def build_mysql_uri(host: str, port: int, user: str, password: str = "", account
 
 
 _FREQUENCY_PATTERN = re.compile(r"^(?P<value>\d+)(?P<unit>ms|s|m|h)$", re.IGNORECASE)
+_SHOW_WATERMARK_PATTERN = re.compile(
+    r"(?P<clock>[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2})"
+    r"(?:\.(?P<fraction>[0-9]{1,9}))? (?P<offset>[+-][0-9]{4}) (?:[A-Za-z]+|[+-][0-9]{2}(?:[0-9]{2})?)"
+)
 
 
 def _parse_frequency_to_timedelta(value: str) -> datetime.timedelta:
@@ -147,6 +151,18 @@ def _parse_watermark_timestamp(value: Optional[str]) -> Optional[datetime.dateti
     if not value:
         return None
     value = value.strip()
+
+    # SHOW CDC renders Go time.Time.String(). Trust the numeric offset rather
+    # than an ambiguous zone name, and truncate nanoseconds as in the HLC path.
+    shown = _SHOW_WATERMARK_PATTERN.fullmatch(value)
+    if shown:
+        fraction = (shown["fraction"] or "0")[:6]
+        try:
+            return datetime.datetime.strptime(
+                f"{shown['clock']}.{fraction} {shown['offset']}", "%Y-%m-%d %H:%M:%S.%f %z"
+            )
+        except ValueError:
+            return None
 
     dt: Optional[datetime.datetime] = None
     for candidate in (value, value.replace(" ", "T")):
@@ -919,7 +935,7 @@ class CDCManager(BaseCDCManager):
         self,
         *,
         task_name: Optional[str] = None,
-        default_threshold: datetime.timedelta = datetime.timedelta(minutes=10),
+        default_threshold: Optional[datetime.timedelta] = None,
         thresholds: Optional[Dict[str, datetime.timedelta]] = None,
     ) -> List[CDCWatermarkInfo]:
         """Find tables whose watermarks lag behind their expected schedule.
@@ -927,18 +943,16 @@ class CDCManager(BaseCDCManager):
         For each watermark the helper attempts to determine an acceptable lag
         threshold:
 
-        * If ``thresholds`` contains an entry for ``task_name.table`` (or just
-          ``table`` when ``task_name`` is not provided) that value is used.
-        * Otherwise the task's configured ``Frequency`` option is used plus a
-          10 minute buffer.
-        * If no frequency can be determined the ``default_threshold`` is used.
+        * A ``thresholds`` entry for ``task_name.table`` or ``table`` takes priority.
+        * An explicit ``default_threshold`` overrides the task's schedule.
+        * Otherwise allow 10 minutes plus the task's ``Frequency``, if available.
         """
 
         tasks_by_name = {task.task_name: task for task in self.list(task_name)}
         thresholds = thresholds or {}
         now = datetime.datetime.now(datetime.timezone.utc)
 
-        use_frequency = default_threshold == datetime.timedelta(minutes=10)
+        buffer = datetime.timedelta(minutes=10)
 
         def resolve_threshold(task: CDCTaskInfo, table: str) -> datetime.timedelta:
             keys = [f"{task.task_name}.{table}", table]
@@ -946,18 +960,15 @@ class CDCManager(BaseCDCManager):
                 if key in thresholds:
                     return thresholds[key]
 
-            freq = None
-            if task.additional_config:
-                freq = task.additional_config.get("Frequency")
-            if not freq and task.table_mapping:
-                task_options = task.additional_config or {}
-                freq = task_options.get("Frequency")
-            if freq and use_frequency:
+            if default_threshold is not None:
+                return default_threshold
+            freq = (task.additional_config or {}).get("Frequency")
+            if freq:
                 try:
-                    return _parse_frequency_to_timedelta(str(freq)) + datetime.timedelta(minutes=10)
+                    return _parse_frequency_to_timedelta(str(freq)) + buffer
                 except ValueError:
                     pass
-            return default_threshold
+            return buffer
 
         late_watermarks: List[CDCWatermarkInfo] = []
         for mark in self.list_watermarks(task_name):

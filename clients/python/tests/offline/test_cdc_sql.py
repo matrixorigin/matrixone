@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, Mock, call
 import pytest
 
 import matrixone.cdc as cdc_module
-
+from matrixone import cli_tools
 from matrixone.cdc import (
     AsyncCDCManager,
     CDCManager,
@@ -22,6 +22,20 @@ from matrixone.cdc import (
     build_mysql_uri,
 )
 from matrixone.exceptions import QueryError
+
+
+@pytest.fixture
+def fixed_cdc_clock(monkeypatch):
+    class FixedDateTime(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2025, 11, 6, 10, 45, tzinfo=datetime.timezone.utc)
+
+    monkeypatch.setattr(
+        cdc_module,
+        "datetime",
+        SimpleNamespace(datetime=FixedDateTime, timezone=datetime.timezone, timedelta=datetime.timedelta),
+    )
 
 
 def catalog_unavailable(table="mo_cdc_task"):
@@ -414,6 +428,27 @@ class TestCDCManagerSQLGeneration:
             ("orders", None),
         ]
 
+    def test_list_late_table_watermarks_from_show_cdc(self, fixed_cdc_clock) -> None:
+        checkpoint = (
+            '{\n'
+            '  "test_db.orders": 2025-11-06 10:35:00 +0000 UTC,\n'
+            '  "test_db.products": 2025-11-06 18:30:00.123456789 +0800 CST,\n'
+            '  "test_db.fresh": 2025-11-06 04:35:00.000001 -0600 CST,\n'
+            '  "test_db.invalid": 2025-11-06 10:20:00 +0860 CST,\n'
+            '}'
+        )
+        row = ("task-id-1", "cdc_task", "src", "sink", "running", None, checkpoint, "snapshot")
+        self.mock_client.execute.side_effect = [
+            catalog_unavailable(),
+            Mock(rows=[row]),
+            catalog_unavailable("mo_cdc_watermark"),
+            Mock(rows=[row]),
+        ]
+
+        marks = self.manager.list_late_table_watermarks()
+        assert [mark.table for mark in marks] == ["orders", "products"]
+        assert self.mock_client.execute.call_args_list[1::2] == [call("SHOW CDC ALL"), call("SHOW CDC ALL")]
+
     def test_list_late_table_watermarks_parses_hlc_timestamp(self, monkeypatch) -> None:
         class FixedDateTime(datetime.datetime):
             @classmethod
@@ -476,6 +511,18 @@ class TestCDCManagerSQLGeneration:
         ),
         ("20990101T030405Z", datetime.datetime(2099, 1, 1, 3, 4, 5, tzinfo=datetime.timezone.utc)),
         ("2025-01-02 03:04:05", datetime.datetime(2025, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)),
+        (
+            "2025-01-02 03:04:05.123456789 +0545 +0545",
+            datetime.datetime(2025, 1, 2, 3, 4, 5, 123456, tzinfo=datetime.timezone(datetime.timedelta(minutes=345))),
+        ),
+        (
+            "2025-01-02 03:04:05.1 -0330 NST",
+            datetime.datetime(2025, 1, 2, 3, 4, 5, 100000, tzinfo=datetime.timezone(datetime.timedelta(minutes=-210))),
+        ),
+        ("2025-01-02 03:04:05 +2400 UTC", None),
+        ("2025-01-02 03:04:05 +0860 CST", None),
+        ("2025-01-02 03:04:05 +0000 UTC extra", None),
+        ("2025-01-02 03:04:05.1234567890 +0000 UTC", None),
         (
             "2025-01-02T03:04:05+00:00:30.500000",
             datetime.datetime(2025, 1, 2, 3, 4, 5, tzinfo=datetime.timezone(datetime.timedelta(seconds=30.5))),
@@ -621,3 +668,48 @@ class TestAsyncCDCManagerSQLGeneration:
         assert tasks[0].err_msg == "error"
         assert tasks[0].no_full is None
         assert [(mark.database, mark.table) for mark in watermarks] == [("db", "table")]
+
+
+@pytest.fixture
+def scheduled_cdc(fixed_cdc_clock):
+    # At 10:45 UTC the table is 13 minutes behind, within the task's default 15 minutes.
+    def execute(sql):
+        if "FROM mo_catalog.mo_cdc_task" in sql:
+            task = ("id", "sales", None, None, "mysql", None, None, None, None, "running", None, 0, None, None)
+            return SimpleNamespace(rows=[task + ('{"Frequency":"5m"}',)])
+        assert "FROM mo_catalog.mo_cdc_watermark" in sql
+        return SimpleNamespace(rows=[("id", "sales", "db", "orders", "2025-11-06T10:32:00+00:00", None)])
+
+    return CDCManager(SimpleNamespace(execute=execute))
+
+
+def test_cdc_table_threshold_takes_priority(scheduled_cdc):
+    assert scheduled_cdc.list_late_table_watermarks(
+        default_threshold=datetime.timedelta(minutes=10),
+        thresholds={"orders": datetime.timedelta(minutes=11), "sales.orders": datetime.timedelta(minutes=14)},
+    ) == []
+
+
+@pytest.mark.parametrize(
+    "options, late",
+    [
+        ("", False),
+        ("10", True),
+        ("--threshold=10m", True),
+        ("--threshold=600s", True),
+        ("--threshold=11m", True),
+        ("--threshold=13m", True),
+        ("--threshold=14m", False),
+        ("--threshold=14m --strict", True),
+    ],
+)
+def test_cdc_health_respects_explicit_threshold(scheduled_cdc, options, late, monkeypatch, capsys):
+    monkeypatch.setattr(cli_tools, "PROMPT_TOOLKIT_AVAILABLE", False)
+    cli = cli_tools.MatrixOneCLI(SimpleNamespace(cdc=scheduled_cdc))
+    cli.onecmd(f"cdc_health {options}")
+    output = capsys.readouterr().out
+    if late:
+        assert "Tables lagging beyond threshold (1)" in output
+        assert "sales.db.orders" in output
+    else:
+        assert "All table watermarks are within the expected threshold." in output
