@@ -636,7 +636,23 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 	if hashJoin.EmitUnmatchedBuild() {
 		if ctr.rightRowCnt > 0 {
 			ctr.rightRowsMatched.Free()
-			ctr.rightRowsMatched, err = colexec.NewRowBitmap(ctr.rightRowCnt, proc.Mp())
+			ctr.rightRowsMatched = nil
+			// Each probe worker keeps its own bitmap, and those of workers
+			// that are done wait for the merger: they count against the
+			// statement's memory.
+			mp := proc.Mp()
+			if hashJoin.allocationAccount != nil {
+				mp, err = mp.WithAccount(
+					hashJoin.allocationAccount,
+					mpool.AllocationOwnerHashBuild,
+					hashJoinAllocationSiteMatchedRows,
+					mpool.AllocationCapacityClassDefault,
+				)
+				if err != nil {
+					return err
+				}
+			}
+			ctr.rightRowsMatched, err = colexec.NewRowBitmap(ctr.rightRowCnt, mp)
 			if err != nil {
 				return err
 			}
