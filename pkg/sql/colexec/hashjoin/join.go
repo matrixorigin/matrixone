@@ -635,25 +635,7 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 
 	if hashJoin.EmitUnmatchedBuild() {
 		if ctr.rightRowCnt > 0 {
-			ctr.rightRowsMatched.Free()
-			ctr.rightRowsMatched = nil
-			// Each probe worker keeps its own bitmap, and those of workers
-			// that are done wait for the merger: they count against the
-			// statement's memory.
-			mp := proc.Mp()
-			if hashJoin.allocationAccount != nil {
-				mp, err = mp.WithAccount(
-					hashJoin.allocationAccount,
-					mpool.AllocationOwnerHashBuild,
-					hashJoinAllocationSiteMatchedRows,
-					mpool.AllocationCapacityClassDefault,
-				)
-				if err != nil {
-					return err
-				}
-			}
-			ctr.rightRowsMatched, err = colexec.NewRowBitmap(ctr.rightRowCnt, mp)
-			if err != nil {
+			if err = ctr.newRightRowsMatched(hashJoin, proc); err != nil {
 				return err
 			}
 		}
@@ -738,9 +720,7 @@ func (hashJoin *HashJoin) getSpilledInputBatch(proc *process.Process, analyzer p
 						ctr.rightRowCnt = jm.GetRowCount()
 						ctr.probeHashOnPK = hashJoin.HashOnPK || ctr.mp.HashOnUnique()
 						if hashJoin.EmitUnmatchedBuild() && ctr.rightRowCnt > 0 {
-							ctr.rightRowsMatched.Free()
-							ctr.rightRowsMatched, allocationErr =
-								colexec.NewRowBitmap(ctr.rightRowCnt, proc.Mp())
+							allocationErr = ctr.newRightRowsMatched(hashJoin, proc)
 							ctr.rightMatchedIter = nil
 						}
 					}

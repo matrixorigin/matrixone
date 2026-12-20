@@ -368,21 +368,28 @@ func TestRightJoinMatchedRowsUseAllocationAccount(t *testing.T) {
 	for i := range build {
 		build[i] = int32(i)
 	}
+	newCase := func(t *testing.T) joinTestCase {
+		mp := mpool.MustNewZero()
+		t.Cleanup(func() { mpool.DeleteMPool(mp) })
+		typ := types.T_int32.ToType()
+		tc := newTestCaseWithMPool(t, mp, []types.Type{typ}, nil, [][]*plan.Expr{{newExpr(0, typ)}, {newExpr(0, typ)}})
+		t.Cleanup(func() { freeRightExistentialExhaustion(tc) })
+		return tc
+	}
 	t.Run("charged", func(t *testing.T) {
-		tc := newRightExistentialCase(t)
+		tc := newCase(t)
 		account := tc.arg.allocationAccount
 		require.NotNil(t, account)
 		probe := newHashJoinScriptChild([]*batch.Batch{makeInt32Batch(tc.proc, []int32{0})})
 		prepareRightExistentialExhaustion(t, tc, plan.Node_SEMI, makeInt32Batch(tc.proc, build), probe, false)
 		require.NotNil(t, tc.arg.ctr.rightRowsMatched)
+		require.Same(t, account, tc.arg.ctr.rightRowsMatched.MPool().ViewAccount())
 		withBitmap := account.Snapshot().Used
 		tc.arg.ctr.freeRightRowsMatched(tc.proc)
 		require.GreaterOrEqual(t, withBitmap-account.Snapshot().Used, uint64(len(build)/8))
-		tc.arg.Reset(tc.proc, false, nil)
-		closeRightExistentialExhaustion(t, tc)
 	})
 	t.Run("over the limit", func(t *testing.T) {
-		tc := newRightExistentialCase(t)
+		tc := newCase(t)
 		registry, err := mpool.NewAllocationAccountRegistry(1, 16)
 		require.NoError(t, err)
 		account, err := registry.Open(64) // less than the bitmap
@@ -401,8 +408,6 @@ func TestRightJoinMatchedRowsUseAllocationAccount(t *testing.T) {
 		err = tc.arg.build(tc.arg.OpAnalyzer, tc.proc)
 		require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
 		require.Nil(t, tc.arg.ctr.rightRowsMatched)
-		tc.arg.Reset(tc.proc, false, nil)
 		require.Zero(t, account.Snapshot().Used)
-		closeRightExistentialExhaustion(t, tc)
 	})
 }
