@@ -82,4 +82,35 @@ select id from docs where match(body) against('learning') and status = 'active' 
 select count(*) from docs where match(body) against('learning') and status = 'active';
 select count(*) from docs where match(body) against('learning') and prio between 15 and 30;
 
+-- ================= multi-column SQL NULL content + INCLUDE =================
+-- A NULL content column must not suppress a non-NULL sibling. INCLUDE values
+-- retain their own NULL/non-NULL semantics and remain available to filtering and
+-- projection on the same indexed document.
+drop table if exists docs_null;
+create table docs_null(id bigint primary key, left_doc text, right_doc text, status varchar(20));
+insert into docs_null values
+ (1,NULL,'righttoken','active'),
+ (2,'lefttoken',NULL,NULL),
+ (3,NULL,NULL,NULL),
+ (4,'lefttoken','righttoken','pending');
+create fulltext2 index ft_null on docs_null(left_doc, right_doc) include (status);
+select id, status from docs_null where match(left_doc, right_doc) against('righttoken') order by id;
+select id, status from docs_null where match(left_doc, right_doc) against('lefttoken') and status is null order by id;
+select id, status from docs_null where match(left_doc, right_doc) against('righttoken') and status = 'active' order by id;
+select id, status from docs_null where match(left_doc, right_doc) against('righttoken') and status is not null order by id;
+
+-- Write one row after the search assertions and wait for its durable CDC tail before cleanup.
+set @ft_null_index = (select index_table_name from mo_catalog.mo_indexes where name = 'ft_null' and algo_table_type = 'ftv2_index' and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'docs_null') limit 1);
+set @capture_ft_null_tail_sql = concat('set @ft_null_tail_before = (select coalesce(max(chunk_id), -1) from `', database(), '`.`', @ft_null_index, '` where index_id = ''cdc_tail'' and tag = 1)');
+prepare capture_ft_null_tail from @capture_ft_null_tail_sql;
+execute capture_ft_null_tail;
+deallocate prepare capture_ft_null_tail;
+insert into docs_null values (5,NULL,'cdcready','active');
+set @wait_ft_null_tail_sql = concat('select coalesce(max(chunk_id), -1) > ', @ft_null_tail_before, ' as cdc_ready from `', database(), '`.`', @ft_null_index, '` where index_id = ''cdc_tail'' and tag = 1');
+prepare wait_ft_null_tail from @wait_ft_null_tail_sql;
+-- @wait_expect(2, 120)
+execute wait_ft_null_tail;
+deallocate prepare wait_ft_null_tail;
+drop table docs_null;
+
 drop database fulltext2_include;
