@@ -2054,7 +2054,7 @@ func TestProxySharedRangeDoesNotDowngradeExclusivePointOrRange(t *testing.T) {
 			nil,
 			rt.Clock(),
 			nil,
-			nil,
+			getLogger(""),
 		).(*localLockTable)
 		txn := newActiveTxn([]byte("txn"), "txn", newFixedSlicePool(8), "")
 		t.Cleanup(func() { reuse.Free(txn, nil) })
@@ -2085,12 +2085,32 @@ func TestProxySharedRangeDoesNotDowngradeExclusivePointOrRange(t *testing.T) {
 		lt.mu.Lock()
 		_, _, err = lt.addRangeLockLocked(shared, start, end)
 		lt.mu.Unlock()
-		require.ErrorIs(t, err, ErrMergeRangeLockNotSupport)
+		require.NoError(t, err)
 		lt.mu.RLock()
-		lock, ok := lt.mu.store.Get(start)
+		lockStart, okStart := lt.mu.store.Get(start)
+		lockEnd, okEnd := lt.mu.store.Get(end)
 		lt.mu.RUnlock()
-		require.True(t, ok)
-		require.False(t, lock.isShared(), "shared range merge downgraded the existing exclusive range")
+		require.True(t, okStart)
+		require.True(t, okEnd)
+		require.False(t, lockStart.isShared(), "shared range merge downgraded the existing exclusive range start")
+		require.False(t, lockEnd.isShared(), "shared range merge downgraded the existing exclusive range end")
+
+		// A wider shared range overlapping an exclusive lock must also widen to
+		// exclusive rather than downgrading or rejecting the transaction's own
+		// metadata range escalation.
+		wideStart, wideEnd := []byte{0}, []byte{3}
+		lt.mu.Lock()
+		_, _, err = lt.addRangeLockLocked(shared, wideStart, wideEnd)
+		lt.mu.Unlock()
+		require.NoError(t, err)
+		lt.mu.RLock()
+		wideStartLock, okWideStart := lt.mu.store.Get(wideStart)
+		wideEndLock, okWideEnd := lt.mu.store.Get(wideEnd)
+		lt.mu.RUnlock()
+		require.True(t, okWideStart)
+		require.True(t, okWideEnd)
+		require.False(t, wideStartLock.isShared(), "wider shared range merge downgraded the existing exclusive range start")
+		require.False(t, wideEndLock.isShared(), "wider shared range merge downgraded the existing exclusive range end")
 	})
 }
 

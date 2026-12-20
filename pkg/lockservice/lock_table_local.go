@@ -1200,6 +1200,7 @@ func (l *localLockTable) addRangeLockLocked(
 	var conflictKey []byte
 	var prevStartKey []byte
 	rangeStartEncountered := false
+	mergedExclusive := false
 	// TODO: remove mem allocate.
 	upperBounded := nextKey(end, nil)
 
@@ -1217,18 +1218,17 @@ func (l *localLockTable) addRangeLockLocked(
 					return false
 				}
 
-				// A range has one mode for its complete interval. Refuse to
-				// merge an exclusive point or range held by this transaction
-				// into an incoming shared range before moving any waiters or
-				// deleting any store entry.
-				if c.opts.Mode == pb.LockMode_Shared && !keyLock.isShared() {
+				if keyLock.holders.size() > 1 {
 					err = ErrMergeRangeLockNotSupport
 					return false
 				}
 
-				if keyLock.holders.size() > 1 {
-					err = ErrMergeRangeLockNotSupport
-					return false
+				// A range has one mode for its complete interval. Preserving an
+				// existing sole-holder exclusive point or range requires the
+				// merged interval to stay exclusive rather than downgrading to
+				// shared.
+				if !keyLock.isShared() {
+					mergedExclusive = true
 				}
 
 				// merge current txn locks
@@ -1258,6 +1258,12 @@ func (l *localLockTable) addRangeLockLocked(
 		}
 
 		if len(conflictKey) > 0 {
+			savedMode := c.opts.Mode
+			effectiveMode := savedMode
+			if mergedExclusive {
+				effectiveMode = pb.LockMode_Exclusive
+				c.opts.Mode = effectiveMode
+			}
 			hold, newHolder, holdErr := conflictWith.tryHold(
 				l.logger,
 				c,
@@ -1270,6 +1276,7 @@ func (l *localLockTable) addRangeLockLocked(
 					)
 				},
 			)
+			c.opts.Mode = savedMode
 			if holdErr != nil {
 				if errors.Is(holdErr, errEmptyLock) {
 					// A stale empty range endpoint is not a real conflict. Clean
@@ -1285,6 +1292,7 @@ func (l *localLockTable) addRangeLockLocked(
 					end = originalEnd
 					prevStartKey = nil
 					rangeStartEncountered = false
+					mergedExclusive = false
 					continue
 				}
 				mc.rollback()
@@ -1298,12 +1306,12 @@ func (l *localLockTable) addRangeLockLocked(
 				// only new holder can added lock into txn.
 				// newHolder is false means prev op of txn has already added lock into txn
 				if newHolder {
-					if updated, changed := conflictWith.setMode(c.opts.Mode); changed {
+					if updated, changed := conflictWith.setMode(effectiveMode); changed {
 						l.mu.store.Add(conflictKey, updated)
 						// Range lock is stored as two entries (start + end) with
 						// independent Lock.value bytes. Update the paired entry
 						// so both ends reflect the correct mode.
-						l.setModePairedRangeLock(conflictKey, updated, c.opts.Mode)
+						l.setModePairedRangeLock(conflictKey, updated, effectiveMode)
 					}
 					c.result.NewLockAdd = true
 				}
@@ -1321,6 +1329,9 @@ func (l *localLockTable) addRangeLockLocked(
 			key, keyLock, ok := l.mu.store.Seek(upperBounded)
 			if !ok {
 				panic("BUG, missing range end key")
+			}
+			if !keyLock.isShared() {
+				mergedExclusive = true
 			}
 			start, end = l.mergeRangeLocked(
 				start, end,
@@ -1342,6 +1353,10 @@ func (l *localLockTable) addRangeLockLocked(
 	}
 	mc.commit(l.mu.store, l.logger)
 	startLock, endLock := newRangeLock(l.logger, c)
+	if mergedExclusive {
+		startLock, _ = startLock.setMode(pb.LockMode_Exclusive)
+		endLock, _ = endLock.setMode(pb.LockMode_Exclusive)
+	}
 
 	wq.resetCommittedAt(l.mu.tableCommittedAt)
 	startLock.waiters = wq
