@@ -2416,13 +2416,13 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 							},
 						},
 					}
-					args[k], err = builder.makeIndexPartExprFromInputExpr(inputExpr, colName, prefixLengths)
+					args[k], err = builder.makeDMLIndexPartExpr(inputExpr, tableDef.Cols[tableDef.Name2ColIndex[colName]].Typ, colName, prefixLengths, idxDef)
 					if err != nil {
 						return 0, err
 					}
 				}
 
-				if idxDef.KeyFormat == collation.KeyFormatV1 && idxDef.Unique {
+				if idxDef.KeyFormat == collation.KeyFormatV1 {
 					leftExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, args)
 					if err != nil {
 						return 0, err
@@ -2792,11 +2792,11 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 							},
 						},
 					}
-					newIdxExpr, err = builder.makeIndexPartExprFromInputExpr(inputExpr, realColName, prefixLengths)
+					newIdxExpr, err = builder.makeDMLIndexPartExpr(inputExpr, tableDef.Cols[tableDef.Name2ColIndex[realColName]].Typ, realColName, prefixLengths, idxDef)
 					if err != nil {
 						return 0, err
 					}
-					if idxDef.KeyFormat == collation.KeyFormatV1 && idxDef.Unique {
+					if idxDef.KeyFormat == collation.KeyFormatV1 {
 						newIdxExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, []*plan.Expr{newIdxExpr})
 						if err != nil {
 							return 0, err
@@ -2821,23 +2821,19 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 								},
 							},
 						}
-						args[k], err = builder.makeIndexPartExprFromInputExpr(args[k], realColName, prefixLengths)
+						args[k], err = builder.makeDMLIndexPartExpr(args[k], tableDef.Cols[tableDef.Name2ColIndex[realColName]].Typ, realColName, prefixLengths, idxDef)
 						if err != nil {
 							return 0, err
 						}
 					}
 
-					if idxDef.KeyFormat == collation.KeyFormatV1 && idxDef.Unique {
+					if idxDef.KeyFormat == collation.KeyFormatV1 {
 						newIdxExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, args)
 						if err != nil {
 							return 0, err
 						}
 					} else {
-						funcName := "serial"
-						if !idxDef.Unique {
-							funcName = "serial_full"
-						}
-						newIdxExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), funcName, args)
+						newIdxExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), indexTableStoredKeySerialFunc(idxDef), args)
 						if err != nil {
 							return 0, err
 						}

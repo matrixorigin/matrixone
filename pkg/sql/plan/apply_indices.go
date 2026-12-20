@@ -3738,7 +3738,7 @@ func indexOnlyResidualLeadingFilterPositions(idxDef *IndexDef, tableDef *plan.Ta
 
 func indexOnlyResidualLeadingFilterPositionsForPrefix(idxDef *IndexDef, tableDef *plan.TableDef, filterList []*plan.Expr, leadingPos []int32, usesPrefixComparison bool) []int32 {
 	return serializedLookupResidualLeadingFilterPositions(tableDef, filterList, leadingPos, usesPrefixComparison,
-		indexTableStoredKeySerialFunc(idxDef) == "serial_full")
+		indexTableStoresNullComponents(idxDef))
 }
 
 // Both regular indexes and compound primary/cluster keys must retain the SQL

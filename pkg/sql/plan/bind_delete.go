@@ -372,7 +372,7 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 		selectNodeTag = selectNode.BindingTags[0]
 	}
 
-	makeDeleteIndexPartExpr := func(colPos int32, partName string, prefixLengths map[string]int) (*plan.Expr, error) {
+	makeDeleteIndexPartExpr := func(tableDef *plan.TableDef, colPos int32, partName string, prefixLengths map[string]int, idxDef *plan.IndexDef) (*plan.Expr, error) {
 		partName = catalog.ResolveAlias(partName)
 		inputExpr := &plan.Expr{
 			Typ: selectNode.ProjectList[colPos].Typ,
@@ -384,7 +384,7 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 				},
 			},
 		}
-		return builder.makeIndexPartExprFromInputExpr(inputExpr, partName, prefixLengths)
+		return builder.makeDMLIndexPartExpr(inputExpr, tableDef.Cols[tableDef.Name2ColIndex[partName]].Typ, partName, prefixLengths, idxDef)
 	}
 
 	idxScanNodes := make([][]*plan.Node, len(dmlCtx.tableDefs))
@@ -463,11 +463,11 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 				if !ok {
 					return 0, moerr.NewInternalErrorf(builder.GetContext(), "bind delete err, can not find colName = %s", partName)
 				}
-				leftExpr, err = makeDeleteIndexPartExpr(colPos, partName, prefixLengths)
+				leftExpr, err = makeDeleteIndexPartExpr(tableDef, colPos, partName, prefixLengths, idxDef)
 				if err != nil {
 					return 0, err
 				}
-				if idxDef.KeyFormat == collation.KeyFormatV1 && idxDef.Unique {
+				if idxDef.KeyFormat == collation.KeyFormatV1 {
 					leftExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, []*plan.Expr{leftExpr})
 					if err != nil {
 						return 0, err
@@ -487,23 +487,19 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 						errMsg := fmt.Sprintf("bind delete err, can not find colName = %s", colName)
 						return 0, moerr.NewInternalError(builder.GetContext(), errMsg)
 					}
-					args[k], err = makeDeleteIndexPartExpr(colPos, colName, prefixLengths)
+					args[k], err = makeDeleteIndexPartExpr(tableDef, colPos, colName, prefixLengths, idxDef)
 					if err != nil {
 						return 0, err
 					}
 				}
 
-				if idxDef.KeyFormat == collation.KeyFormatV1 && idxDef.Unique {
+				if idxDef.KeyFormat == collation.KeyFormatV1 {
 					leftExpr, err = bindIndexKeyExpr(builder.GetContext(), idxDef, args)
 					if err != nil {
 						return 0, err
 					}
 				} else {
-					fnName := "serial"
-					if !idxDef.Unique {
-						fnName = "serial_full"
-					}
-					leftExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), fnName, args)
+					leftExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), indexTableStoredKeySerialFunc(idxDef), args)
 					if err != nil {
 						return 0, err
 					}

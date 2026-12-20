@@ -3056,16 +3056,12 @@ func (builder *QueryBuilder) buildUpdateMutationIndexKey(
 				}},
 			}
 		}
-		args[i], err = builder.makeIndexPartExprFromInputExpr(
-			inputExpr,
-			colName,
-			prefixLengths,
-		)
+		args[i], err = builder.makeDMLIndexPartExpr(inputExpr, tableDef.Cols[tableDef.Name2ColIndex[colName]].Typ, colName, prefixLengths, idxDef)
 		if err != nil {
 			return nil, err
 		}
 	}
-	if idxDef.KeyFormat == collation.KeyFormatV1 && idxDef.Unique {
+	if idxDef.KeyFormat == collation.KeyFormatV1 {
 		return bindIndexKeyExpr(builder.GetContext(), idxDef, args)
 	}
 	if !indexTableStoresSerializedKey(idxDef) {

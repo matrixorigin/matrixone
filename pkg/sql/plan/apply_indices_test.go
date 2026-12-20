@@ -8937,6 +8937,12 @@ func TestIndexTableSerialFunctionsSeparateStorageFromComparison(t *testing.T) {
 	assert.Equal(t, "physical_serial", indexTableStoredKeySerialFunc(&planpb.IndexDef{
 		KeyFormat: collation.KeyFormatV1,
 		Parts:     []string{"status", "due"},
+		Unique:    true,
+	}))
+	assert.Equal(t, "physical_serial_full", indexTableStoredKeySerialFunc(&planpb.IndexDef{
+		KeyFormat: collation.KeyFormatV1,
+		Parts:     []string{"status", "due"},
+		Unique:    false,
 	}))
 	assert.Equal(t, "serial", indexTableStoredKeySerialFunc(nil))
 	assert.True(t, indexTableStoresSerializedKey(&planpb.IndexDef{
@@ -8974,6 +8980,13 @@ func TestBindIndexKeyExprVariants(t *testing.T) {
 	got, err = bindIndexKeyExpr(ctx, &planpb.IndexDef{KeyFormat: collation.KeyFormatV1}, []*planpb.Expr{native, legacy})
 	require.NoError(t, err)
 	require.Equal(t, "physical_serial", got.GetF().Func.ObjName)
+
+	got, err = bindIndexKeyExpr(ctx, &planpb.IndexDef{
+		KeyFormat: collation.KeyFormatV1,
+		Parts:     []string{"native", "id"},
+	}, []*planpb.Expr{native, legacy})
+	require.NoError(t, err)
+	require.Equal(t, "physical_serial_full", got.GetF().Func.ObjName)
 
 	got, err = bindIndexKeyExpr(ctx, &planpb.IndexDef{KeyFormat: collation.KeyFormatV1}, []*planpb.Expr{nonnative})
 	require.NoError(t, err)
@@ -9416,6 +9429,35 @@ func TestIndexOnlyResidualLeadingFilterPositionsAreMinimal(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, indexOnlyResidualLeadingFilterPositions(
 		idxDef, tableDef, filters, []int32{0, 1}, lookup,
+	))
+}
+
+func TestV1SecondaryIndexRetainsNullableUpperBoundResidual(t *testing.T) {
+	idxDef := &planpb.IndexDef{
+		KeyFormat: collation.KeyFormatV1,
+		Parts:     []string{"a", "id"},
+	}
+	tableDef := &planpb.TableDef{
+		Cols: []*planpb.ColDef{
+			{Name: "id", Typ: planpb.Type{Id: int32(types.T_int64), NotNullable: true}},
+			{Name: "a", Typ: planpb.Type{Id: int32(types.T_int64)}},
+		},
+		Name2ColIndex: map[string]int32{"id": 0, "a": 1},
+	}
+	upper := makeRangeFilterExpr(7, 1, "<", 10)
+	upper.Typ = planpb.Type{Id: int32(types.T_bool)}
+	upper.GetF().Args[0].Typ = tableDef.Cols[1].Typ
+	upper.GetF().Args[1].Typ = planpb.Type{Id: int32(types.T_int64), NotNullable: true}
+	require.Equal(t, []int32{0}, indexOnlyResidualLeadingFilterPositionsForPrefix(
+		idxDef, tableDef, []*planpb.Expr{upper}, []int32{0}, false,
+	))
+
+	lower := makeRangeFilterExpr(7, 1, ">=", 2)
+	lower.Typ = planpb.Type{Id: int32(types.T_bool)}
+	lower.GetF().Args[0].Typ = tableDef.Cols[1].Typ
+	lower.GetF().Args[1].Typ = planpb.Type{Id: int32(types.T_int64), NotNullable: true}
+	require.Empty(t, indexOnlyResidualLeadingFilterPositionsForPrefix(
+		idxDef, tableDef, []*planpb.Expr{lower, upper}, []int32{0, 1}, false,
 	))
 }
 

@@ -4899,10 +4899,10 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				"native Unicode unique indexes require ordinary persistent tables",
 			)
 		}
-		if len(secondaryIndexInfos) != 0 || len(fullTextIndexInfos) != 0 {
+		if len(fullTextIndexInfos) != 0 || hasUnsupportedNativeUnicodeSecondaryIndex(secondaryIndexInfos) {
 			return moerr.NewNotSupported(
 				ctx.GetContext(),
-				"native Unicode unique indexes cannot be combined with secondary or fulltext indexes yet",
+				"native Unicode unique indexes can only be combined with regular B-tree secondary indexes",
 			)
 		}
 		if err := RequirePersistedProtocolVersionForAuthoring(
@@ -5040,6 +5040,27 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		}
 	}
 	return nil
+}
+
+func hasUnsupportedNativeUnicodeSecondaryIndex(indexInfos []*tree.Index) bool {
+	for _, indexInfo := range indexInfos {
+		if indexInfo == nil {
+			return true
+		}
+		switch indexInfo.KeyType {
+		case tree.INDEX_TYPE_INVALID, tree.INDEX_TYPE_BTREE:
+		default:
+			return true
+		}
+		if indexInfo.IndexOption != nil {
+			switch indexInfo.IndexOption.IType {
+			case tree.INDEX_TYPE_INVALID, tree.INDEX_TYPE_BTREE:
+			default:
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // trustedForeignKeyLayoutRebuild reports whether the current CREATE physically

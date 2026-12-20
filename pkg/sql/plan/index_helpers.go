@@ -32,11 +32,18 @@ func indexTableStoresSerializedKey(idxDef *planpb.IndexDef) bool {
 	return idxDef != nil && !isSpatialIndexDef(idxDef) && len(idxDef.Parts) > 1
 }
 
+func indexTableStoresNullComponents(idxDef *planpb.IndexDef) bool {
+	return idxDef != nil && !idxDef.Unique && indexTableStoresSerializedKey(idxDef)
+}
+
 // indexTableStoredKeySerialFunc identifies the serializer used to materialize
 // an index-table key. Non-unique serialized keys retain NULL components so the
 // hidden table can represent every base-table row.
 func indexTableStoredKeySerialFunc(idxDef *planpb.IndexDef) string {
 	if idxDef != nil && idxDef.KeyFormat == collation.KeyFormatV1 {
+		if indexTableStoresNullComponents(idxDef) {
+			return "physical_serial_full"
+		}
 		return "physical_serial"
 	}
 	if idxDef != nil && !idxDef.Unique && indexTableStoresSerializedKey(idxDef) {
@@ -61,7 +68,7 @@ func bindIndexKeyExpr(ctx context.Context, idxDef *planpb.IndexDef, parts []*pla
 			}
 			return BindFuncExprImplByPlanExpr(ctx, "physical_collation_key", parts)
 		}
-		return BindFuncExprImplByPlanExpr(ctx, "physical_serial", parts)
+		return BindFuncExprImplByPlanExpr(ctx, indexTableStoredKeySerialFunc(idxDef), parts)
 	}
 	if len(parts) == 1 {
 		return parts[0], nil
