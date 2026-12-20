@@ -90,7 +90,7 @@ jobs:
         if: steps.shared_ut.outputs.enabled == 'true'
         with:
           repository: matrixorigin/CI
-          ref: 6a603a47f351e525b612c515def8e7dc69a6872d
+          ref: 8b6a761a493722cda1113b5bee3c204bc9ac7ea3
           path: .shared-entry
           sparse-checkout: scripts/coverage_pr_entry.py
           sparse-checkout-cone-mode: false
