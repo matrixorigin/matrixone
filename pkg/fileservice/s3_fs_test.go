@@ -5471,7 +5471,8 @@ func TestStreamedEntryPastPrefetchBufferReadsItself(t *testing.T) {
 			var download *objectDownload
 			require.Eventually(t, func() bool {
 				download, _ = d.fileDownload(diskPath, 0, r.Size)
-				return download != nil
+				// A registered download can still be about to open its object.
+				return download != nil && storage.opens.Load() == 1
 			}, 60*time.Second, time.Millisecond)
 
 			entry := IOEntry{Size: tc.size}
