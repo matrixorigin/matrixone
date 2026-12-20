@@ -107,3 +107,41 @@ def test_enabled_logs_preserve_caller_location(logging_target):
     sdk.info('visible')
     assert records[0].pathname == __file__
     assert records[0].lineno == line
+
+
+@pytest.mark.parametrize(
+    'threshold,length,invalid_field',
+    [(-1, 20, 'slow_query_threshold'), (2.5, 0, 'max_sql_display_length')],
+)
+def test_rejected_update_keeps_sql_logging_off(logging_target, threshold, length, invalid_field):
+    target, records = logging_target
+    target.setLevel(logging.INFO)
+    sdk = MatrixOneLogger(logger=target, sql_log_mode='off', slow_query_threshold=1.5, max_sql_display_length=50)
+    with pytest.raises(ValueError, match=invalid_field):
+        sdk.update_config(sql_log_mode='full', slow_query_threshold=threshold, max_sql_display_length=length)
+
+    sdk.log_query('SELECT 1', success=False)
+    assert records == []
+    assert (sdk.sql_log_mode, sdk.slow_query_threshold, sdk.max_sql_display_length) == ('off', 1.5, 50)
+
+
+def test_rejected_display_length_preserves_slow_query_reporting(logging_target):
+    target, records = logging_target
+    target.setLevel(logging.INFO)
+    sdk = MatrixOneLogger(logger=target, sql_log_mode='auto', slow_query_threshold=1.5)
+    with pytest.raises(ValueError, match='max_sql_display_length'):
+        sdk.update_config(slow_query_threshold=3, max_sql_display_length=0)
+
+    sdk.log_query('SELECT 2', execution_time=2)
+    assert '[SLOW] SELECT 2' in records[0].getMessage()
+
+
+def test_valid_partial_and_full_updates_still_apply(logging_target):
+    target, records = logging_target
+    target.setLevel(logging.INFO)
+    sdk = MatrixOneLogger(logger=target)
+    sdk.update_config(sql_log_mode='auto', slow_query_threshold=0, max_sql_display_length=20)
+    sdk.update_config(max_sql_display_length=1)
+    assert (sdk.sql_log_mode, sdk.slow_query_threshold, sdk.max_sql_display_length) == ('auto', 0, 1)
+    sdk.log_query('SELECT 3', execution_time=0)
+    assert '[SLOW] SELECT 3' in records[0].getMessage()
