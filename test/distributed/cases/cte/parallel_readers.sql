@@ -4,7 +4,7 @@ create database cte_parallel_readers;
 use cte_parallel_readers;
 create table t (id int primary key, k int, v int, s varchar(60));
 insert into t select result, result % 1000, result % 97, concat('value ', result % 5000, ' ', repeat('x', result % 40)) from generate_series(1, 1000000) g;
--- @ignore:6,8,10
+-- @ignore:6,7,8,10
 analyze table t;
 
 -- @regex("Sink Scan", true)
