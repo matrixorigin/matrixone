@@ -117,18 +117,30 @@ func (interpreter *Interpreter) storedProcedureContext() context.Context {
 }
 
 func (interpreter *Interpreter) evaluateStoredProcedureExpr(e tree.Expr, targetType *plan.Type) (interface{}, error) {
+	return interpreter.evaluateStoredProcedureExprMode(e, targetType, true)
+}
+
+func (interpreter *Interpreter) evaluateStoredProcedureDoExpr(e tree.Expr) (interface{}, error) {
+	return interpreter.evaluateStoredProcedureExprMode(e, nil, false)
+}
+
+func (interpreter *Interpreter) evaluateStoredProcedureExprMode(e tree.Expr, targetType *plan.Type, allowUnresolvedString bool) (interface{}, error) {
 	ctx := interpreter.storedProcedureContext()
 	interpreter.ctx = ctx
 	if back, ok := interpreter.bh.(*backExec); ok && back.backSes != nil && back.backSes.procedure != nil {
 		ctx = context.WithValue(ctx, procedureSQLModeKey{}, back.backSes.procedure)
 	}
-	return interpreter.evaluateExprInContext(ctx, e, targetType)
+	return interpreter.evaluateExprInContextMode(ctx, e, targetType, allowUnresolvedString)
 }
 
 func (interpreter *Interpreter) evaluateExprInContext(ctx context.Context, e tree.Expr, targetType *plan.Type) (interface{}, error) {
+	return interpreter.evaluateExprInContextMode(ctx, e, targetType, true)
+}
+
+func (interpreter *Interpreter) evaluateExprInContextMode(ctx context.Context, e tree.Expr, targetType *plan.Type, allowUnresolvedString bool) (interface{}, error) {
 	txnCompileCtx := interpreter.ses.GetTxnCompileCtx()
 	if scope := interpreter.procedure; scope != nil {
-		// SET, DECLARE and argument expressions use the caller's process
+		// SET, DECLARE, DO and argument expressions use the caller's process
 		// synchronously. Restore its seed even if evaluation fails.
 		proc := txnCompileCtx.GetProcess()
 		defer proc.SetFoundRows(proc.GetFoundRows())
@@ -139,6 +151,9 @@ func (interpreter *Interpreter) evaluateExprInContext(ctx context.Context, e tre
 	defer txnCompileCtx.SetContext(previousCtx)
 	if targetType != nil {
 		return GetSimpleExprValueWithType(ctx, e, interpreter.ses, *targetType)
+	}
+	if !allowUnresolvedString {
+		return GetSimpleExprValueStrict(ctx, e, interpreter.ses)
 	}
 	return GetSimpleExprValue(ctx, e, interpreter.ses)
 }
@@ -690,11 +705,12 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 		}
 		return SpOk, nil
 	case *tree.Do:
-		// Like SET, evaluate scalar expressions against the body scope.
-		// Discarding a value must not create a visible SELECT result.
+		// Evaluate scalar expressions against the body scope without SET's
+		// bare-identifier string fallback. Discarding a value must not create
+		// a visible SELECT result.
 		interpreter.resetProcedureDiagnostics()
 		for _, item := range st.Exprs {
-			value, err := interpreter.evaluateStoredProcedureExpr(item.Expr, nil)
+			value, err := interpreter.evaluateStoredProcedureDoExpr(item.Expr)
 			if err != nil {
 				return SpNotOk, err
 			}

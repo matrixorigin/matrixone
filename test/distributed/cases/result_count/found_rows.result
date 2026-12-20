@@ -314,4 +314,24 @@ select @body_total as in_body, found_rows() as after_call;
 in_body	after_call
 3	3
 drop procedure count_page;
+create procedure bad_do_page() 'begin select sql_calc_found_rows id from indexed_t where id <= 3 order by id limit 1; do @seen_bad := missing_local; end';
+create procedure good_do_page() 'begin declare local_v int default 40; select sql_calc_found_rows id from indexed_t where id <= 3 order by id limit 1; do @seen_local := local_v, @seen_found := found_rows(); end';
+select sql_calc_found_rows id from indexed_t order by id limit 1;
+id
+1
+set @seen_bad = 'untouched';
+call bad_do_page();
+-- @regex("does not exist", true)
+invalid input: column 'missing_local' does not exist
+select @seen_bad as bad_var, found_rows() as after_bad_do;
+bad_var	after_bad_do
+untouched	6
+call good_do_page();
+id
+1
+select @seen_local as do_local, @seen_found as do_found, found_rows() as after_good_do;
+do_local	do_found	after_good_do
+40	3	3
+drop procedure good_do_page;
+drop procedure bad_do_page;
 drop database found_rows_regression;

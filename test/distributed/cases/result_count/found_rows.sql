@@ -160,4 +160,15 @@ create procedure count_page() 'begin select sql_calc_found_rows id from indexed_
 call count_page();
 select @body_total as in_body, found_rows() as after_call;
 drop procedure count_page;
+create procedure bad_do_page() 'begin select sql_calc_found_rows id from indexed_t where id <= 3 order by id limit 1; do @seen_bad := missing_local; end';
+create procedure good_do_page() 'begin declare local_v int default 40; select sql_calc_found_rows id from indexed_t where id <= 3 order by id limit 1; do @seen_local := local_v, @seen_found := found_rows(); end';
+select sql_calc_found_rows id from indexed_t order by id limit 1;
+set @seen_bad = 'untouched';
+-- @regex("does not exist",true)
+call bad_do_page();
+select @seen_bad as bad_var, found_rows() as after_bad_do;
+call good_do_page();
+select @seen_local as do_local, @seen_found as do_found, found_rows() as after_good_do;
+drop procedure good_do_page;
+drop procedure bad_do_page;
 drop database found_rows_regression;
