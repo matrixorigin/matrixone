@@ -80,10 +80,18 @@ func TestExclusiveStageCleanup(t *testing.T) {
 		require.Equal(t, "new writer", read(t, src))
 	})
 
+	t.Run("disjoint from flock reclamation", func(t *testing.T) {
+		dir := t.TempDir()
+		src := stage(t, dir)
+		// A 4.2 writer may reclaim an unlocked numeric slot before publication.
+		require.NoFileExists(t, filepath.Join(dir, ".tmp.mo+0.mofstemp"))
+		require.Equal(t, "winner", read(t, src))
+	})
+
 	t.Run("skip destination and occupied slots", func(t *testing.T) {
 		dir := t.TempDir()
 		other := stage(t, dir)
-		dst := ".tmp.mo-1.mofstemp"
+		dst := exclusiveStagePrefix + "1.mofstemp"
 		f, err := claimExclusiveStage(dir, dst, 0, 2)
 		require.Error(t, err)
 		require.Nil(t, f)
