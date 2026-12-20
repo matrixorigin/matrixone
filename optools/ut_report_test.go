@@ -140,6 +140,38 @@ func TestValidateUTReportAllowsTruncatedFailureDiagnostics(t *testing.T) {
 	}
 }
 
+func TestValidateUTReportKeepsEventsAfterDecoderErrors(t *testing.T) {
+	const run = `{"Action":"run","Package":"example.test","Test":"TestLater"}` + "\n"
+	const fail = `{"Action":"fail","Package":"example.test","Test":"TestLater"}` + "\n"
+	for _, tc := range []struct{ name, fragment string }{
+		{"nested", strings.Repeat("[", 10000) + strings.Repeat("]", 9999)},
+		{"integer", `{"n":` + strings.Repeat("9", 5000)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := run + tc.fragment + "\n" + fail
+			out, status := runUTReportValidator(t, report, false)
+			if status != 0 || !strings.Contains(out, "malformed=1 incomplete=0") ||
+				!strings.Contains(out, "test_terminals=1") {
+				t.Fatalf("lost failure after malformed record: status=%d %s", status, out)
+			}
+			out, status = runUTReportValidator(t, report, true)
+			if status != 1 || !strings.Contains(out, "report contains 1 malformed JSON line") {
+				t.Fatalf("expected strict validation error: status=%d %s", status, out)
+			}
+
+			path := filepath.Join(t.TempDir(), "report.json")
+			if err := os.WriteFile(path, []byte(report), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("python3", "validate_ut_report.py", "--emit-analyzer-input", path)
+			data, err := cmd.CombinedOutput()
+			if err != nil || string(data) != run+fail {
+				t.Fatalf("analyzer input: %v %q", err, data)
+			}
+		})
+	}
+}
+
 func TestValidateUTReportRequiresTestsOnSuccess(t *testing.T) {
 	for _, tc := range []struct{ name, report string }{
 		{"empty", ""},

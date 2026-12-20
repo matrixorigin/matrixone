@@ -45,6 +45,9 @@ from typing import Dict, Iterable, List, Optional, Tuple
 
 
 TERMINAL_ACTIONS = {"pass", "fail", "skip"}
+# ValueError includes UTF-8, JSON syntax and integer conversion failures.
+# Deeply nested fragments can hit the decoder's recursion limit instead.
+DECODE_ERRORS = (ValueError, RecursionError)
 
 
 @dataclass
@@ -95,7 +98,7 @@ def emit_analyzer_input(report_path: Path) -> None:
         for raw_line in report:
             try:
                 event = decode_event(raw_line)
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except DECODE_ERRORS:
                 continue
             if isinstance(event, dict):
                 sys.stdout.buffer.write(raw_line)
@@ -111,7 +114,7 @@ def validate(report_path: Path, require_complete: bool = False) -> Validation:
         for line_number, raw_line in enumerate(report, 1):
             try:
                 event = decode_event(raw_line)
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except DECODE_ERRORS:
                 result.malformed += 1
                 continue
 
