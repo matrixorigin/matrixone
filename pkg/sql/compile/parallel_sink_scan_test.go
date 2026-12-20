@@ -139,6 +139,14 @@ func TestMaterializedScanIsSerial(t *testing.T) {
 		// A group by can keep several workers up to the join.
 		{"group by below such a join", []*plan.Node{over(plan.Node_AGG, 0), join(plan.Node_OUTER, less, 2, 1)}, true},
 		{"sort below such a join", []*plan.Node{ordered(over(plan.Node_SORT, 0)), join(plan.Node_OUTER, less, 2, 1)}, true},
+		// Only operators known to work on part of the rows keep several workers.
+		{"window", []*plan.Node{over(plan.Node_WINDOW, 0)}, true},
+		{"union all", []*plan.Node{over(plan.Node_UNION_ALL, 1, 0)}, true},
+		{"sample", []*plan.Node{over(plan.Node_SAMPLE, 0)}, true},
+		{"insert", []*plan.Node{over(plan.Node_PROJECT, 0), over(plan.Node_INSERT, 2)}, true},
+		{"insert above a group by", []*plan.Node{over(plan.Node_AGG, 0), over(plan.Node_INSERT, 2)}, false},
+		{"intersect", []*plan.Node{over(plan.Node_INTERSECT_ALL, 0, 1)}, true},
+		{"joins and filters", []*plan.Node{join(plan.Node_INNER, equal, 0, 1), over(plan.Node_FILTER, 2), join(plan.Node_SEMI, equal, 3, 1), over(plan.Node_PROJECT, 4)}, false},
 		{"group by above such a join", []*plan.Node{join(plan.Node_OUTER, less, 0, 1), over(plan.Node_AGG, 2)}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

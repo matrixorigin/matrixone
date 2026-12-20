@@ -34,54 +34,75 @@ func (c *Compile) materializedScanWorkers(node *plan.Node, nodeIdx int32) int {
 	return workers
 }
 
-// materializedScanIsSerial reports whether the pipeline above a sink scan needs
-// its rows from one worker:
+// materializedScanIsSerial reports whether a sink scan keeps one worker.
+// Several workers copy the pipeline above the scan, up to where it ends. That
+// is safe only through operators that are known to work on any part of the
+// rows: projections, filters and the probe side of a join, up to a group by, a
+// sort or the build side of a join. Anything else keeps one worker:
 //   - A LIMIT stops one worker at the first batches. Others would evaluate
 //     expressions on later ones, which can fail for rows the query never needs.
-//     A sort or a group by reads all its input first, so it ends that need.
 //   - The loop join of a FULL OUTER JOIN without equality emits the unmatched
 //     build rows once for each worker of its probe side. Operators below it
 //     can keep several workers up to the join, a group by too, so nothing
 //     below the join ends that need.
+//   - Other operators, such as a window, a sample, set operations or a write,
+//     were never run on several readers of a sink.
 func (c *Compile) materializedScanIsSerial(scan int32) bool {
 	if c.anal == nil || c.anal.qry == nil {
 		return false
 	}
 	nodes := c.anal.qry.Nodes
-	var find func(idx int32, limited, fullOuter bool) (found, result bool)
-	find = func(idx int32, limited, fullOuter bool) (bool, bool) {
+	// find walks down to the scan, carrying whether a FULL OUTER JOIN without
+	// equality is above it. On the way back up, open tells whether the node
+	// is still in the pipeline that the scan's workers would copy.
+	var find func(idx int32, fullOuter bool) (found, serial, open bool)
+	find = func(idx int32, fullOuter bool) (bool, bool, bool) {
 		if idx < 0 || int(idx) >= len(nodes) || nodes[idx] == nil {
-			return false, false
+			return false, false, false
 		}
 		node := nodes[idx]
-		limited = limited || node.Limit != nil
 		if idx == scan {
-			return true, limited || fullOuter
-		}
-		if len(node.OrderBy) > 0 || node.NodeType == plan.Node_AGG {
-			// It reads all its input first. A window also reads all its
-			// input, but its workers can go on above it.
-			limited = false
+			return true, fullOuter || node.Limit != nil, true
 		}
 		for i, child := range node.Children {
-			childLimited, childFullOuter := limited, fullOuter
-			if node.NodeType == plan.Node_JOIN {
-				if i > 0 { // the build side
-					childLimited, childFullOuter = false, false
-				} else if node.JoinType == plan.Node_OUTER && !c.broadcastJoinUsesHash(node) {
-					childFullOuter = true
-				}
+			buildSide := node.NodeType == plan.Node_JOIN && i > 0
+			childFullOuter := fullOuter && !buildSide
+			if node.NodeType == plan.Node_JOIN && !buildSide &&
+				node.JoinType == plan.Node_OUTER && !c.broadcastJoinUsesHash(node) {
+				childFullOuter = true
 			}
-			if found, result := find(child, childLimited, childFullOuter); found {
-				return true, result
+			found, serial, open := find(child, childFullOuter)
+			if !found {
+				continue
 			}
+			if !open || buildSide {
+				return true, serial, false // the hash build ends the pipeline
+			}
+			endsPipeline := len(node.OrderBy) > 0 || node.NodeType == plan.Node_AGG
+			// The limit of a group by or a sort applies to its own output.
+			if !copiesSafely(node) || node.Limit != nil && !endsPipeline {
+				serial = true
+			}
+			return true, serial, !endsPipeline
 		}
-		return false, false
+		return false, false, false
 	}
 	for _, root := range c.anal.qry.Steps {
-		if found, serial := find(root, false, false); found {
+		if found, serial, _ := find(root, false); found {
 			return serial
 		}
+	}
+	return false
+}
+
+// copiesSafely reports whether the scan's workers may each run a copy of node.
+// A group by and a sort end their workers' pipeline: their own workers merge.
+func copiesSafely(node *plan.Node) bool {
+	switch node.NodeType {
+	case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_JOIN, plan.Node_AGG:
+		return true
+	case plan.Node_SORT:
+		return len(node.OrderBy) > 0
 	}
 	return false
 }
