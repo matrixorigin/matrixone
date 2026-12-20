@@ -124,7 +124,7 @@ select id,hex(e),e+0 from enum_child;
 insert into enum_parent values(2,'d,e');
 Duplicate entry '3' for key 'e'
 insert into enum_child values(2,'c');
-internal error: Cannot add or update a child row: a foreign key constraint fails
+Cannot add or update a child row: a foreign key constraint fails
 select count(*) as parent_rows from enum_parent;
 ➤ parent_rows[-5,64,0]  𝄀
 1
