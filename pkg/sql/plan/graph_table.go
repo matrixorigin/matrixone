@@ -138,13 +138,8 @@ func checkGraphTableSubset(ctx context.Context, g *tree.GraphTable) error {
 		return moerr.NewNotSupported(ctx, "GRAPH_TABLE path variables")
 	}
 	for _, hop := range path.Hops {
-		switch {
-		case hop.Quantifier != nil:
+		if hop.Quantifier != nil {
 			return moerr.NewNotSupported(ctx, "GRAPH_TABLE quantified edge patterns")
-		case hop.Abbreviated:
-			return moerr.NewNotSupported(ctx, "GRAPH_TABLE abbreviated edge patterns")
-		case len(hop.Edge.Labels) == 0:
-			return moerr.NewNotSupported(ctx, "GRAPH_TABLE edge patterns without a label expression")
 		}
 	}
 	for _, col := range g.Columns {

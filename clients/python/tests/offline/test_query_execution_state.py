@@ -123,6 +123,28 @@ async def test_failed_first_preserves_original_page(make_query, kind, terminal):
     assert [row.id for row in await resolve(query.all())] == [20, 30, 40]
 
 
+@pytest.mark.parametrize(
+    "columns, expected",
+    [
+        (("category",), "b"),
+        (("category", "id"), "b"),
+        (("id + 1 AS value", "id AS value"), 31),
+        (("NULL AS category", "id"), None),
+    ],
+)
+def test_legacy_scalar_uses_first_projection(make_query, columns, expected):
+    query = make_query("legacy").select(*columns).filter("id > ?", 10).order_by("id").limit(2).offset(1)
+    original = query._build_select_sql()
+    assert query.scalar() == expected
+    assert query._build_select_sql() == original
+
+
+def test_legacy_scalar_handles_aggregate_and_empty_result(make_query):
+    query = make_query("legacy").filter("id > ?", 40)
+    assert query.select("category").scalar() is None
+    assert query.select("COUNT(*)").scalar() == 0
+
+
 @pytest.mark.asyncio
 async def test_async_database_prefix_restored_after_build_failure(make_query):
     class InvalidProjection:
@@ -136,3 +158,38 @@ async def test_async_database_prefix_restored_after_build_failure(make_query):
         await query.all()
     query.select("id").order_by("id")
     assert [row.id for row in await query.all()] == [10, 20, 30, 40]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["sync", "async", "legacy"])
+@pytest.mark.parametrize("terminal", ["first", "scalar"])
+@pytest.mark.parametrize(
+    "limit,offset,expected_first,expected_page",
+    [
+        (0, 0, None, []),
+        (0, 1, None, []),
+        (0, 8, None, []),
+        (None, 0, 20, [20, 30, 40]),
+        (1, 1, 30, [30]),
+        (2, 1, 30, [30, 40]),
+        (2, 4, None, []),
+    ],
+)
+async def test_first_and_scalar_preserve_the_original_page(
+    make_query, kind, terminal, limit, offset, expected_first, expected_page
+):
+    query = make_query(kind).filter("id > ?", 10).order_by("id")
+    if limit is not None:
+        query.limit(limit)
+    if offset:
+        query.offset(offset)
+
+    async def get_ids():
+        return [row.id for row in await resolve(query.all())]
+
+    assert await get_ids() == expected_page
+    for _ in range(2):
+        result = await resolve(getattr(query, terminal)())
+        observed = result.id if result is not None and terminal == "first" else result
+        assert observed == expected_first
+        assert await get_ids() == expected_page
