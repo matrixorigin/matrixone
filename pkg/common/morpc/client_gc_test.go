@@ -16,12 +16,17 @@ package morpc
 
 import (
 	"context"
+	"io"
+	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/fagongzi/goetty/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1374,8 +1379,22 @@ func TestExclusiveStreamExpansion(t *testing.T) {
 	require.Equal(t, int32(3), factory.nextID.Load())
 }
 
-// Hold the worker queue still to control admission, expiry and publication
-// independently of goroutine scheduling.
+// Leave the worker queue under test control, without starting a second
+// worker pool. Restore the registered manager before closing the client.
+func newQueuedStreamClient(t *testing.T, size int, f BackendFactory, opts ...ClientOption) *client {
+	t.Helper()
+	rc, err := NewClient(t.Name(), f, opts...)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rc.Close()) })
+	c := rc.(*client)
+	original := c.gcManager
+	mgr := newClientGCManager()
+	mgr.createC = make(chan createRequest, size)
+	c.gcManager = mgr
+	t.Cleanup(func() { c.gcManager = original; mgr.stop() })
+	return c
+}
+
 func TestStreamExpansionClaims(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
@@ -1397,43 +1416,38 @@ func TestStreamExpansionClaims(t *testing.T) {
 			if tc.enabled {
 				opts = append(opts, WithClientParallelStreamExpansion())
 			}
-			rc, err := NewClient(t.Name(), newTestBackendFactory(), opts...)
-			require.NoError(t, err)
-			defer func() { require.NoError(t, rc.Close()) }()
-			c := rc.(*client)
-			mgr := newClientGCManager()
-			mgr.createC = make(chan createRequest, tc.queue)
-			original := c.gcManager
-			c.gcManager = mgr
-			defer func() { c.gcManager = original; mgr.stop() }()
-			b, _, err := c.getBackendForOperation("peer", true)
+			c := newQueuedStreamClient(t, tc.queue, newTestBackendFactory(), opts...)
+			b, _, err := c.getBackendForOperation("peer", true, nil)
 			require.NoError(t, err)
 			defer b.Unlock()
 			miss := func() *backendCreateState {
 				t.Helper()
-				_, claim, err := c.getBackendForOperation("peer", tc.exclusive)
+				_, claim, err := c.getBackendForOperation("peer", tc.exclusive, nil)
 				require.ErrorIs(t, err, ErrBackendCreating)
 				require.NotNil(t, claim.state)
+				if !tc.enabled || !tc.exclusive {
+					require.Nil(t, claim.capacity)
+				}
 				return claim.state
 			}
 			head := miss()
 			other := miss()
 			if !tc.wantParallel {
 				require.Same(t, head, other)
-				require.Len(t, mgr.createC, 1)
+				require.Len(t, c.gcManager.createC, 1)
 				return
 			}
 			require.NotSame(t, head, other)
 			require.Same(t, head, miss())
 			require.Same(t, other, miss())
-			require.Len(t, mgr.createC, 2)
-			<-mgr.createC
-			<-mgr.createC
+			require.Len(t, c.gcManager.createC, 2)
+			<-c.gcManager.createC
+			<-c.gcManager.createC
 			// Cancellation belongs to one waiter, not to the shared claim.
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
 			var start time.Time
-			require.ErrorIs(t, c.waitBackendCreateCompletion(ctx, "peer", &start, backendCreateWait{state: other}), context.Canceled)
+			require.ErrorIs(t, c.waitBackendChange(ctx, "peer", &start, backendCreateWait{state: other}, 0), context.Canceled)
 			require.False(t, backendCreateDone(other))
 
 			// The secondary can fail before the head. Its replacement
@@ -1447,8 +1461,8 @@ func TestStreamExpansionClaims(t *testing.T) {
 			require.ErrorIs(t, other.factoryErr, backendClosed)
 			require.False(t, backendCreateDone(head))
 			other = miss()
-			require.Len(t, mgr.createC, 1)
-			<-mgr.createC
+			require.Len(t, c.gcManager.createC, 1)
+			<-c.gcManager.createC
 			require.True(t, c.expireBackendCreateQueue("peer", head))
 			require.True(t, backendCreateDone(head))
 			require.False(t, backendCreateDone(other))
@@ -1483,16 +1497,9 @@ func TestStreamExpansionSiblingPublication(t *testing.T) {
 		{"running second", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rc, err := NewClient(t.Name(), newTestBackendFactory(), WithClientMaxBackendPerHost(3),
+			c := newQueuedStreamClient(t, 2, newTestBackendFactory(), WithClientMaxBackendPerHost(3),
 				WithClientInitBackends([]string{"peer"}, []int{1}), WithClientParallelStreamExpansion(),
 				WithClientAutoCreateQueueWaitTimeout(5*time.Second), WithClientAutoCreateWaitTimeout(5*time.Second))
-			require.NoError(t, err)
-			defer func() { require.NoError(t, rc.Close()) }()
-			c := rc.(*client)
-			mgr := newClientGCManager()
-			original := c.gcManager
-			c.gcManager = mgr
-			defer func() { c.gcManager = original; mgr.stop() }()
 			b, err := c.getBackend("peer", true)
 			require.NoError(t, err)
 			defer b.Unlock()
@@ -1518,7 +1525,7 @@ func TestStreamExpansionSiblingPublication(t *testing.T) {
 					}
 				})
 				select {
-				case req := <-mgr.createC:
+				case req := <-c.gcManager.createC:
 					return req.state, result
 				case <-deadline:
 					t.Fatal("missing create request")
@@ -1555,11 +1562,11 @@ func TestStreamExpansionSiblingPublication(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, receive(waiting))
 			require.False(t, backendCreateDone(slow))
-			require.Empty(t, mgr.createC)
+			require.Empty(t, c.gcManager.createC)
 
 			// Keep the stream open. A new miss must wait for another
 			// publication, even though it joins the same slow claim.
-			_, next, err := c.getBackendForOperation("peer", true)
+			_, next, err := c.getBackendForOperation("peer", true, nil)
 			require.ErrorIs(t, err, ErrBackendCreating)
 			require.Same(t, slow, next.state)
 			require.NotNil(t, next.available())
@@ -1568,8 +1575,8 @@ func TestStreamExpansionSiblingPublication(t *testing.T) {
 	}
 }
 
-// A reselected waiter keeps its original deadline. Use synthetic event times
-// so delayed scheduling and late publication are distinguished without sleeps.
+// The worker error and the pool signal are independent. Exercise the entire
+// wait, including backoff, after both events are already observable.
 func TestStreamExpansionPublicationBudget(t *testing.T) {
 	const budget = time.Second
 	rc, err := NewClient(t.Name(), newTestBackendFactory(), WithClientAutoCreateWaitTimeout(budget))
@@ -1577,22 +1584,119 @@ func TestStreamExpansionPublicationBudget(t *testing.T) {
 	defer func() { require.NoError(t, rc.Close()) }()
 	c := rc.(*client)
 	original := time.Now().Add(-3 * budget)
-	for _, late := range []bool{false, true} {
+	for _, tc := range []struct {
+		name         string
+		failed, late bool
+	}{
+		{"on time", false, false},
+		{"late", false, true},
+		{"on time with failed dial", true, false},
+		{"late with failed dial", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := newBackendCreateState(&backendGeneration{})
+			state.startedAt = original.Add(budget / 2)
+			close(state.started)
+			if tc.failed {
+				state.markCompleted(original.Add(budget))
+				state.factoryErr = io.ErrUnexpectedEOF
+				close(state.done)
+			}
+			at := original.Add(budget)
+			if tc.late {
+				at = at.Add(time.Nanosecond)
+			}
+			wait := backendCreateWait{state: state, capacity: &backendCapacity{ready: make(chan struct{}), at: at}}
+			close(wait.capacity.ready)
+			start := original
+			err := c.waitBackendChange(t.Context(), "peer", &start, wait, budget)
+			if tc.late {
+				require.ErrorIs(t, err, ErrBackendCreateTimeout)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, original, start)
+		})
+	}
+}
+
+func TestStreamExpansionDuringBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &client{}
 		state := newBackendCreateState(&backendGeneration{})
 		state.markStarted()
-		at := original.Add(budget)
-		if late {
-			at = at.Add(time.Nanosecond)
+		state.markCompleted(time.Now())
+		state.factoryErr = io.ErrUnexpectedEOF
+		close(state.done)
+		wait := backendCreateWait{state: state, capacity: &backendCapacity{ready: make(chan struct{})}}
+		done := make(chan error, 1)
+		go func() {
+			var start time.Time
+			done <- c.waitBackendChange(t.Context(), "peer", &start, wait, time.Hour)
+		}()
+		synctest.Wait()
+		require.Empty(t, done, "a failed dial alone must retain backoff")
+		wait.capacity.notify()
+		require.NoError(t, <-done)
+		require.Equal(t, state.startedAt, time.Now(), "capacity must interrupt retry backoff")
+	})
+}
+
+// Both creates stay queued. Return the only connection, let a competitor
+// take it first, then require both callers to reuse it within one attempt.
+func TestStreamExpansionPoolReturn(t *testing.T) {
+	dir, err := os.MkdirTemp("", "mo-return-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
+	socket := filepath.Join(dir, "rpc.sock")
+	addr := "unix://" + socket
+	app := newTestAppWithAddr(t, addr, socket, func(conn goetty.IOSession, msg any, _ uint64) error {
+		return conn.Write(msg, goetty.WriteOptions{Flush: true})
+	})
+	require.NoError(t, app.Start())
+	t.Cleanup(func() { require.NoError(t, app.Stop()) })
+	c := newQueuedStreamClient(t, 2, NewGoettyBasedBackendFactory(newTestCodec()),
+		WithClientInitBackends([]string{addr}, []int{1}), WithClientMaxBackendPerHost(4),
+		WithClientParallelStreamExpansion(), WithClientRetryPolicy(RetryPolicy{MaxRetries: 2}))
+	var wg sync.WaitGroup
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer func() { cancel(); wg.Wait() }()
+	first, err := c.NewStream(ctx, addr, true)
+	require.NoError(t, err)
+	defer first.Close(false)
+	results := make(chan error, 2)
+	for range 2 {
+		wg.Go(func() {
+			s, err := c.NewStream(ctx, addr, true)
+			if err == nil {
+				err = s.Close(false)
+			}
+			results <- err
+		})
+		select {
+		case <-c.gcManager.createC:
+		case <-ctx.Done():
+			t.Fatal("missing expansion")
 		}
-		wait := backendCreateWait{state: state, capacity: &backendCapacity{ready: make(chan struct{}), at: at}}
-		close(wait.capacity.ready)
-		start := original
-		err := c.waitBackendCreateCompletion(t.Context(), "peer", &start, wait)
-		if late {
-			require.ErrorIs(t, err, ErrBackendCreateTimeout)
-		} else {
-			require.NoError(t, err)
-		}
-		require.Equal(t, original, start)
 	}
+	c.mu.Lock()
+	b := c.mu.backends[addr][0]
+	g := c.mu.backendGeneration[addr]
+	before := g.capacity
+	err = first.Close(false)
+	b.Lock()
+	c.mu.Unlock()
+	release := sync.OnceFunc(b.Unlock)
+	defer release()
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return g.capacity != before
+	}, 5*time.Second, time.Millisecond, "a miss after a pool wake must rearm the signal")
+	release()
+	for range 2 {
+		require.NoError(t, <-results)
+	}
+	require.Empty(t, c.gcManager.createC)
 }
