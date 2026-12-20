@@ -43,6 +43,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
+	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/stage"
 	"github.com/matrixorigin/matrixone/pkg/stage/stageutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -1771,6 +1772,9 @@ func getUnionSelects(ctx context.Context, stmt *tree.UnionClause, selects *[]tre
 	return nil
 }
 
+// GetColumnMapByExpr adds an entry from the ColPos of each column of expr to
+// the column's Seqnum in tableDef. A column whose name is not resolved gets no
+// entry, and no data may be skipped because of it.
 func GetColumnMapByExpr(expr *plan.Expr, tableDef *plan.TableDef, columnMap map[int]int) {
 	if expr == nil {
 		return
@@ -1783,10 +1787,11 @@ func GetColumnMapByExpr(expr *plan.Expr, tableDef *plan.TableDef, columnMap map[
 
 	case *plan.Expr_Col:
 		idx := exprImpl.Col.ColPos
-		colName := exprImpl.Col.Name
-		dotIdx := strings.Index(colName, ".")
-		colName = colName[dotIdx+1:]
-		colIdx := tableDef.Name2ColIndex[colName]
+		colIdx, ok := util.ResolveTableColumn(tableDef, exprImpl.Col.Name)
+		if !ok {
+			// GetExprZoneMap treats a column without an entry as unknown.
+			return
+		}
 		seqnum := int(colIdx) // for extenal scan case, tableDef has only Name2ColIndex, no Cols, leave seqnum as colIdx
 		if len(tableDef.Cols) > 0 {
 			seqnum = int(tableDef.Cols[colIdx].Seqnum)

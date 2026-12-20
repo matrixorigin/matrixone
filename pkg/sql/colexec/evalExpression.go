@@ -3245,7 +3245,14 @@ func GetExprZoneMap(
 		zms[expr.AuxId] = zm
 
 	case *plan.Expr_Col:
-		zms[expr.AuxId] = meta.MustGetColumn(uint16(columnMap[int(t.Col.ColPos)])).ZoneMap()
+		// columnMap has no entry for a column that could not be resolved. Its
+		// zone map is unknown: position 0 would be another column.
+		pos, ok := columnMap[int(t.Col.ColPos)]
+		if !ok {
+			zms[expr.AuxId] = objectio.NewZM(types.T_bool, 0)
+			return zms[expr.AuxId]
+		}
+		zms[expr.AuxId] = meta.MustGetColumn(uint16(pos)).ZoneMap()
 
 	case *plan.Expr_F:
 		kind := function.GetZoneMapEvaluation(t.F)
@@ -3269,7 +3276,12 @@ func GetExprZoneMap(
 			case function.ISNULL:
 				switch exprImpl := args[0].Expr.(type) {
 				case *plan.Expr_Col:
-					nullCnt := meta.MustGetColumn(uint16(columnMap[int(exprImpl.Col.ColPos)])).NullCnt()
+					pos, ok := columnMap[int(exprImpl.Col.ColPos)]
+					if !ok {
+						zms[expr.AuxId].Reset()
+						return zms[expr.AuxId]
+					}
+					nullCnt := meta.MustGetColumn(uint16(pos)).NullCnt()
 					zms[expr.AuxId] = index.SetBool(zms[expr.AuxId], nullCnt > 0)
 					return zms[expr.AuxId]
 				default:
@@ -3279,7 +3291,12 @@ func GetExprZoneMap(
 			case function.ISNOTNULL:
 				switch exprImpl := args[0].Expr.(type) {
 				case *plan.Expr_Col:
-					col := meta.MustGetColumn(uint16(columnMap[int(exprImpl.Col.ColPos)]))
+					pos, ok := columnMap[int(exprImpl.Col.ColPos)]
+					if !ok {
+						zms[expr.AuxId].Reset()
+						return zms[expr.AuxId]
+					}
+					col := meta.MustGetColumn(uint16(pos))
 					var hasValue bool
 					if block, ok := meta.(objectio.BlockHeaderMeta); ok {
 						hasValue = col.NullCnt() < block.BlockHeader().Rows()

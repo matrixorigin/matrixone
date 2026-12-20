@@ -157,9 +157,7 @@ func (d *graphVariableDomain) remember(name string, typ Type) Type {
 // resolvePositions builds the eligible element tables of every position and
 // the domain of every named variable.
 func (p *graphPatternPlanner) resolvePositions(ctx context.Context) error {
-	path := &p.pattern.Paths[0]
 	p.domains = make(map[string]*graphVariableDomain)
-	p.positions = make([]graphPosition, 0, 1+2*len(path.Hops))
 	budget := p.builder.graphBudget
 	resolve := func(el tree.GraphElement, edge bool) error {
 		if err := ctx.Err(); err != nil {
@@ -168,7 +166,7 @@ func (p *graphPatternPlanner) resolvePositions(ctx context.Context) error {
 		pos := graphPosition{labels: el.Labels}
 		var err error
 		if edge {
-			pos.edges, err = graphLabelUnion(ctx, el.Labels, p.graph.edges, nil, "edge", budget)
+			pos.edges, err = graphLabelUnion(ctx, el.Labels, p.graph.edges, p.graph.allEdges, "edge", budget)
 		} else {
 			pos.vertices, err = graphLabelUnion(ctx, el.Labels, p.graph.vertices, p.graph.allVertices, "vertex", budget)
 		}
@@ -190,15 +188,19 @@ func (p *graphPatternPlanner) resolvePositions(ctx context.Context) error {
 		}
 		return nil
 	}
-	if err := resolve(path.Source, false); err != nil {
-		return err
-	}
-	for _, hop := range path.Hops {
-		if err := resolve(hop.Edge, true); err != nil {
+	for i := range p.pattern.Paths {
+		path := &p.pattern.Paths[i]
+		p.offsets = append(p.offsets, len(p.positions))
+		if err := resolve(path.Source, false); err != nil {
 			return err
 		}
-		if err := resolve(hop.Destination, false); err != nil {
-			return err
+		for _, hop := range path.Hops {
+			if err := resolve(hop.Edge, true); err != nil {
+				return err
+			}
+			if err := resolve(hop.Destination, false); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

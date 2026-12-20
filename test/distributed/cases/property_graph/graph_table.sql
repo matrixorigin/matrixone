@@ -110,6 +110,56 @@ select * from graph_table(ownership match (v is party) columns (count(*) as part
 select * from graph_table(ownership match (p is human)-[is owns]->(c is firm|party) columns (p.name as owner, c.name as owned)) order by owner, owned;
 select * from graph_table(ownership match (c is firm)<-[is owns]-(p is human) where c.name = 'Acme' columns (p.id as id)) order by id;
 
+-- an edge without a label, or without brackets, is any edge of the graph
+create table hires (id bigint primary key, company bigint, hired bigint, since int);
+insert into hires values (1, 10, 2, 2020), (2, 11, 2, 2021), (3, 10, 10, 2022);
+create property graph business
+    vertex tables (
+        employee as person key (id) label person properties (id, name),
+        company as company key (id) label company properties (id, name))
+    edge tables (
+        owns as owns key (id)
+            source key (owner) references person (id)
+            destination key (owned) references company (id)
+            label owns no properties,
+        hires as hires key (id)
+            source key (company) references company (id)
+            destination key (hired) references person (id)
+            label hires properties (since));
+select * from graph_table(business match (a)-[e]->(b) columns (a.name as a_name, e.since as since, b.name as b_name)) order by a_name, since, b_name;
+select * from graph_table(business match (a)-[e is owns|hires]->(b) columns (a.name as a_name, e.since as since, b.name as b_name)) order by a_name, since, b_name;
+select p.name as a_name, null as since, c.name as b_name from owns o join employee p on p.id = o.owner join company c on c.id = o.owned
+    union all select c.name, h.since, p.name from hires h join company c on c.id = h.company join employee p on p.id = h.hired
+    order by a_name, since, b_name;
+select * from graph_table(business match (a)->(b) columns (a.name as a_name, b.name as b_name)) order by a_name, b_name;
+select * from graph_table(business match (a)<-(b) columns (a.name as a_name, b.name as b_name)) order by a_name, b_name;
+select * from graph_table(business match (a is person)-(b) columns (a.name as a_name, b.name as b_name)) order by a_name, b_name;
+select * from graph_table(business match (a is person)->(c)->(a) columns (a.id as id, c.name as name)) order by id, name;
+-- the same syntax on a graph with one edge table includes its self-loop once
+select * from graph_table(org_graph match (a where a.name = 'Sol')-(b) columns (a.name as a_name, b.name as b_name));
+-- a graph without edge tables has no match
+create property graph people vertex tables (employee as person key (id) label person properties (name));
+select * from graph_table(people match (a)->(b) columns (a.name as a_name, b.name as b_name));
+select * from graph_table(people match (a)-[e]-(b) columns (count(*) as edges));
+select * from graph_table(business match (a)-[e]->(b) columns (e.name as name));
+
+-- several path patterns, joined on the variables they share
+select * from graph_table(org_graph match (a is person)-[is reports_to]->(m is person), (b is person)-[is reports_to]->(m) where a.id < b.id columns (a.id as a_id, b.id as b_id, m.name as manager)) order by a_id, b_id;
+select a.id as a_id, b.id as b_id, m.name as manager from employee a join employee m on m.id = a.manager_id join employee b on b.manager_id = m.id where a.id < b.id order by a_id, b_id;
+select * from graph_table(business match (p is person)-[is owns]->(c is company), (c)-[h is hires]->(q is person) columns (p.id as owner, c.name as name, q.id as hired, h.since as since)) order by owner, hired;
+select o.owner, c.name, h.hired, h.since from owns o join employee p on p.id = o.owner join company c on c.id = o.owned join hires h on h.company = c.id join employee q on q.id = h.hired order by o.owner, h.hired;
+-- three edges at one vertex, which one chain can't write without repeating it
+select * from graph_table(org_graph match (m where m.name = 'Robin')<-(a), (m)<-(b), (m)->(t) where a.id < b.id columns (a.id as a_id, b.id as b_id, t.name as top));
+-- a cycle over two paths, and an edge variable used in both
+select * from graph_table(business match (a is person)->(c), (c)->(a) columns (a.id as id, c.name as name)) order by id, name;
+select * from graph_table(org_graph match (a)-[e]->(b), (c)-[e]->(d) columns (count(*) as edges));
+-- both labels of one variable
+select * from graph_table(ownership match (v is party), (v is human) columns (count(*) as humans));
+select * from graph_table(ownership match (v is firm), (v is human) columns (v.name as name));
+-- paths without a shared variable combine every match of each
+select * from graph_table(business match (p is person where p.id <= 2), (c is company) columns (p.id as id, c.name as name)) order by id, name;
+select * from graph_table(business match (p is person), (c is company) columns (count(*) as pairs));
+
 -- prepared statements and views
 prepare managers from 'select * from graph_table(org_graph match (e is person where e.name = ?)-[is reports_to]->(m is person) columns (m.name as manager_name)) order by manager_name';
 set @who = 'Alice';
@@ -119,11 +169,12 @@ execute managers using @who;
 deallocate prepare managers;
 create view managers as select * from graph_table(org_graph match (e is person)-[is reports_to]->(m is person) columns (e.id as id, m.name as manager_name));
 select * from managers where id < 4 order by id;
+create view peers as select * from graph_table(org_graph match (a is person)-[is reports_to]->(m is person), (b is person)-[is reports_to]->(m) where a.id < b.id columns (a.id as a_id, b.id as b_id, m.name as manager));
+select * from peers order by a_id, b_id;
 
 -- constructs outside the supported subset are rejected by name
 select * from graph_table(org_graph match (a is person)-[is reports_to]->{2}(b is person) columns (b.name as name));
-select * from graph_table(org_graph match (a is person)->(b is person) columns (b.name as name));
-select * from graph_table(org_graph match (a is person), (b is person) columns (b.name as name));
+select * from graph_table(org_graph match p = (a is person) columns (a.name as name));
 select * from graph_table(org_graph match (a is person)-[is nosuch]->(b is person) columns (b.name as name));
 select * from graph_table(org_graph match (a is person) columns (a.nosuch as x));
 select * from graph_table(nosuch match (a is person) columns (a.name as name));
