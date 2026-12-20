@@ -335,6 +335,31 @@ class TestSyncVsAsyncPubSubSQLConsistency(unittest.IsolatedAsyncioTestCase):
             self.sync_client.execute.assert_any_call(expected_sql)
             self.async_client.execute.assert_any_call(expected_sql)
 
+    async def test_subscription_status_survives_get_and_list(self):
+        # SHOW SUBSCRIPTIONS omits publication details for revoked and deleted subscriptions.
+        rows = [
+            ('live', 'owner', 'db', '*', None, None, 'active', None, 0),
+            ('revoked', 'owner', None, None, None, None, 'denied', None, 1),
+            ('removed', 'owner', None, None, None, None, 'deleted', None, 2),
+            ('legacy', 'owner', 'db', '*', None, None, 'old', None),
+        ]
+        self.sync_client.execute = Mock(return_value=Mock(rows=rows))
+        self.async_client.execute = AsyncMock(return_value=Mock(rows=rows))
+
+        for mode, subscriptions in (
+            ('sync', self.sync_manager.list_subscriptions()),
+            ('async', await self.async_manager.list_subscriptions()),
+        ):
+            with self.subTest(mode=mode, operation='list'):
+                self.assertEqual(
+                    [(sub.sub_name, sub.status) for sub in subscriptions],
+                    [('active', 0), ('denied', 1), ('deleted', 2), ('old', 0)],
+                )
+        with self.subTest(mode='sync', operation='get'):
+            self.assertEqual(self.sync_manager.get_subscription('denied').status, 1)
+        with self.subTest(mode='async', operation='get'):
+            self.assertEqual((await self.async_manager.get_subscription('deleted')).status, 2)
+
     async def test_query_operations_sql_consistency(self):
         """Test that query operations generate identical SQL"""
         mock_pub_result = Mock()

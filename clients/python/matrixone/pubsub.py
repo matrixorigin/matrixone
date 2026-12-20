@@ -209,7 +209,7 @@ class BasePubSubManager:
             pub_comment=row[4] if len(row) > 4 else None,
             pub_time=row[5] if len(row) > 5 else None,
             sub_time=row[7] if len(row) > 7 else None,
-            status=0,
+            status=row[8] if len(row) > 8 else 0,
         )
 
 
