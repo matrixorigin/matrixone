@@ -141,32 +141,36 @@ func cjkToken(st *simpleState, pos int, rune rune, yield func(Token, error) bool
 	}
 }
 
-func outputLatin(st *simpleState, pos int, yield func(Token, error) bool) {
-	var bs []byte
-	if pos <= st.begin+MAX_TOKEN_SIZE {
-		bs = st.input[st.begin:pos]
-	} else {
-		if st.input[st.begin+MAX_TOKEN_SIZE-1] <= 127 {
-			// last character is ascii
-			bs = st.input[st.begin : st.begin+MAX_TOKEN_SIZE]
-		} else {
-			// find the leading byte
-			n := 1
-			for i := range 4 {
-				// leading byte must have value at least 192 (binary 11000000)
-				if st.input[st.begin+MAX_TOKEN_SIZE-i-1] >= 192 {
-					break
-				}
-				n++
-			}
-			bs = st.input[st.begin : st.begin+MAX_TOKEN_SIZE-n]
-		}
+// truncateLatinToken preserves the stored-token boundary for a raw Latin run.
+// For an oversized run, drop the rune touching the cap if it is multibyte,
+// even if that rune ends exactly at the cap.
+func truncateLatinToken(bs []byte) []byte {
+	if len(bs) <= MAX_TOKEN_SIZE {
+		return bs
 	}
+	if bs[MAX_TOKEN_SIZE-1] <= 127 {
+		return bs[:MAX_TOKEN_SIZE]
+	}
+	n := 1
+	for i := range 4 {
+		if bs[MAX_TOKEN_SIZE-i-1] >= 192 {
+			break
+		}
+		n++
+	}
+	return bs[:MAX_TOKEN_SIZE-n]
+}
 
-	// Unicode lowercasing can increase UTF-8 byte length (for example,
-	// U+023A becomes U+2C65). Bound the normalized bytes as well as the
-	// source prefix, retaining only complete runes in the fixed token store.
-	bs = truncateUTF8([]byte(strings.ToLower(string(bs))), MAX_TOKEN_SIZE)
+// NormalizeLatinToken returns the bytes stored for a Latin run. Cap the raw
+// run first, then cap the lowercased bytes at a UTF-8 boundary, since lowercasing
+// can expand a rune (for example, U+023A becomes U+2C65).
+func NormalizeLatinToken(bs []byte) []byte {
+	bs = truncateLatinToken(bs)
+	return truncateUTF8([]byte(strings.ToLower(string(bs))), MAX_TOKEN_SIZE)
+}
+
+func outputLatin(st *simpleState, pos int, yield func(Token, error) bool) {
+	bs := NormalizeLatinToken(st.input[st.begin:pos])
 	token := Token{}
 	token.TokenBytes[0] = byte(len(bs))
 	copy(token.TokenBytes[1:], bs)
