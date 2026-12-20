@@ -28,6 +28,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// '+' is invalid in logical file paths. Reserve a namespace for unpublished
+// writes without excluding user files such as .tmp.csv from explicit dot globs.
+const localStagePrefix = ".tmp.mo+"
+
 // A crash or an unlink failure can leave a staging link. Bound the number
 // of names and reclaim them on demand, never by age.
 const exclusiveStageSlots = 4096
@@ -40,7 +44,7 @@ type localStage struct {
 
 func newLocalStage(dir string, replace bool) (*localStage, error) {
 	if replace {
-		f, err := os.CreateTemp(dir, ".tmp.*")
+		f, err := os.CreateTemp(dir, localStagePrefix+"replace-*.mofstemp")
 		if err != nil {
 			return nil, err
 		}
@@ -57,8 +61,7 @@ func claimExclusiveStage(dir string, start, slots int) (*localStage, error) {
 	step := rand.IntN(slots) | 1
 	var cleanupErr error
 	for i := range min(slots, 64) {
-		// '+' cannot occur in a fileservice path. Never reclaim a user destination.
-		path := filepath.Join(dir, ".tmp.mo+"+strconv.Itoa((start+i*step)%slots)+".mofstemp")
+		path := filepath.Join(dir, localStagePrefix+strconv.Itoa((start+i*step)%slots)+".mofstemp")
 		guard, err := claimStageSlot(path, unix.Flock)
 		if os.IsExist(err) {
 			continue

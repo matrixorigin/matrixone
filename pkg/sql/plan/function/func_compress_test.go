@@ -20,16 +20,26 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"io"
+	"math"
 	"math/rand"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	releasedflate "github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/flate"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
+
+// Generate fixtures with the released 4.2 encoder, independent of the SQL writer.
+func compressReleasedFrame(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	return compressVector(parameters, result, length, selectList, math.MaxUint32, func(dst io.Writer) (sqlDeflateWriter, error) {
+		return releasedflate.NewWriter(dst), nil
+	})
+}
 
 // Digests generated independently using Go 1.26.4 compress/flate and
 // klauspost/compress v1.18.7 level 6, each with the SQL length prefix.
@@ -50,7 +60,7 @@ func TestSQLCompressionFrames(t *testing.T) {
 		encode executeLogicOfOverload
 		hashes []string
 	}{
-		{"COMPRESS", Compress, []string{
+		{"released COMPRESS", compressReleasedFrame, []string{
 			"b34548a3e796e3b9a4a17c8d2cc680206d8a79573edfbfa5510e7c7ae3fedca8",
 			"aa7fc23ae6bd2c9a8a35056e4d0fd3929bf7c4a43b43037852244c486672af02",
 			"06565a0646efcc471e67cb6acbc77d5e804fb6adefc25adc187625468d956942",
@@ -82,11 +92,11 @@ func TestSQLCompressionFrames(t *testing.T) {
 				require.Equal(t, hash, fmt.Sprintf("%x", sha256.Sum256(encoded.GetBytesAt(row))), "row %d", row)
 			}
 			require.True(t, encoded.IsNull(uint64(len(corpus)-1)))
-			for name, want := range map[string]types.T{"uncompress": types.T_varchar, "uncompress_v2": types.T_blob} {
+			for _, name := range []string{"uncompress", "uncompress_v2"} {
 				arg := types.T_blob.ToType()
 				f, err := GetFunctionByName(t.Context(), name, []types.Type{arg})
 				require.NoError(t, err)
-				require.Equal(t, want, f.GetReturnType().Oid)
+				require.Equal(t, types.T_blob, f.GetReturnType().Oid)
 				decoder, err := GetFunctionById(t.Context(), f.GetEncodedOverloadID())
 				require.NoError(t, err)
 				decoded := compressionResult(t, proc, decoder.newOp(), encoded, f.GetReturnType())
@@ -104,7 +114,7 @@ func TestSQLCompressionFrames(t *testing.T) {
 // Released COMPRESS(REPEAT('A', 40)).
 const releasedRepeatAFrame = "\x28\x00\x00\x00\x72\x24\x12\x00\x02\x00\x00\xff\xff"
 
-func TestUncompressRejectsMalformedFramesAndResets(t *testing.T) {
+func TestUncompressV2RejectsMalformedFramesAndResets(t *testing.T) {
 	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
 	t.Cleanup(proc.Free)
 	input := vector.NewVec(types.T_blob.ToType())
@@ -119,6 +129,7 @@ func TestUncompressRejectsMalformedFramesAndResets(t *testing.T) {
 	for _, frame := range [][]byte{
 		{},
 		valid[:4],
+		{3, 0, 0, 0, 0x78, 0x9c, 0x4b, 0x4c, 0x4a, 0x06, 0, 0x02, 0x4d, 0x01, 0x27}, // zlib
 		valid[:len(valid)-1],
 		append(bytes.Clone(valid), 0),
 		withLength(0),
@@ -131,7 +142,7 @@ func TestUncompressRejectsMalformedFramesAndResets(t *testing.T) {
 	} {
 		require.NoError(t, vector.AppendBytes(input, frame, false, proc.Mp()))
 	}
-	decoded := compressionResult(t, proc, Uncompress, input, types.T_varchar.ToType())
+	decoded := compressionResult(t, proc, UncompressV2, input, types.T_blob.ToType())
 	require.Equal(t, input.Length(), decoded.Length())
 	for row := 0; row < input.Length()-1; row++ {
 		require.True(t, decoded.IsNull(uint64(row)), "row %d", row)
@@ -192,17 +203,33 @@ func compressionResult(t *testing.T, proc *process.Process, fn executeLogicOfOve
 }
 
 func TestSQLCompressionOverloadContract(t *testing.T) {
+	standard := []types.T{types.T_varchar, types.T_char, types.T_text, types.T_blob}
 	for _, function := range []struct {
 		name string
 		id   int32
+		args []types.T
 	}{
-		{"compress", 387}, {"compress_v2", 639}, {"uncompress_v2", 640},
+		{"compress", 387, standard},
+		{"uncompress", 388, []types.T{types.T_blob, types.T_varchar, types.T_char, types.T_text}},
+		{"uncompressed_length", 389, []types.T{types.T_blob, types.T_varchar, types.T_char, types.T_text}},
+		{"compress_v2", 639, standard},
+		{"uncompress_v2", 640, standard},
 	} {
-		for i, oid := range []types.T{types.T_varchar, types.T_char, types.T_text, types.T_blob} {
+		want := types.T_blob
+		if function.id == UNCOMPRESSED_LENGTH {
+			want = types.T_int64
+		}
+		require.Len(t, allSupportedFunctions[function.id].Overloads, 4)
+		for i, oid := range function.args {
 			f, err := GetFunctionByName(t.Context(), function.name, []types.Type{oid.ToType()})
 			require.NoError(t, err)
-			require.Equal(t, encodeOverloadID(function.id, int32(i)), f.GetEncodedOverloadID())
-			require.Equal(t, types.T_blob.ToType(), f.GetReturnType())
+			id := encodeOverloadID(function.id, int32(i))
+			require.Equal(t, id, f.GetEncodedOverloadID())
+			require.Equal(t, want.ToType(), f.GetReturnType())
+			registered, ok := GetFunctionByIdWithoutError(id)
+			require.True(t, ok)
+			require.Equal(t, []types.T{oid}, registered.args)
+			require.Equal(t, want, registered.retType(nil).Oid)
 		}
 	}
 }
@@ -226,7 +253,7 @@ func BenchmarkUncompress(b *testing.B) {
 			for range tc.rows {
 				require.NoError(b, vector.AppendBytes(input, frame.Bytes(), false, proc.Mp()))
 			}
-			result := vector.NewFunctionResultWrapper(types.T_varchar.ToType(), proc.Mp())
+			result := vector.NewFunctionResultWrapper(types.T_blob.ToType(), proc.Mp())
 			b.Cleanup(result.Free)
 			b.SetBytes(int64(tc.size * tc.rows))
 			b.ReportAllocs()
@@ -240,5 +267,50 @@ func BenchmarkUncompress(b *testing.B) {
 			}
 			require.Len(b, result.GetResultVector().GetBytesAt(tc.rows-1), tc.size)
 		})
+	}
+}
+
+// Measure a whole flat vector, including codec initialization once per call.
+func BenchmarkCompressionFlat(b *testing.B) {
+	const zlibABC = "\x03\x00\x00\x00\x78\x9c\x4b\x4c\x4a\x06\x00\x02\x4d\x01\x27"
+	for _, rows := range []int{256, 8192} {
+		for _, tc := range []struct {
+			name   string
+			fn     executeLogicOfOverload
+			typ    types.T
+			values []string
+		}{
+			{"Compress", Compress, types.T_varchar, []string{"Hello"}},
+			{"Raw", Uncompress, types.T_blob, []string{releasedRepeatAFrame}},
+			{"Zlib", Uncompress, types.T_blob, []string{zlibABC}},
+			{"Mixed", Uncompress, types.T_blob, []string{zlibABC, releasedRepeatAFrame, "\x01\x00\x00\x00\x07", ""}},
+		} {
+			b.Run(fmt.Sprintf("%s/%d", tc.name, rows), func(b *testing.B) {
+				proc := testutil.NewProcessWithMPool(b, "", mpool.MustNewZero())
+				b.Cleanup(proc.Free)
+				input := vector.NewVec(tc.typ.ToType())
+				b.Cleanup(func() { input.Free(proc.Mp()) })
+				for i := range rows {
+					require.NoError(b, vector.AppendBytes(input, []byte(tc.values[i%len(tc.values)]), false, proc.Mp()))
+				}
+				require.False(b, input.IsConst())
+				result := vector.NewFunctionResultWrapper(types.T_blob.ToType(), proc.Mp())
+				b.Cleanup(result.Free)
+				args := []*vector.Vector{input}
+				b.ReportAllocs()
+				for b.Loop() {
+					if err := result.PreExtendAndReset(rows); err != nil {
+						b.Fatal(err)
+					}
+					if err := tc.fn(args, result, proc, rows, nil); err != nil {
+						b.Fatal(err)
+					}
+				}
+				out := result.GetResultVector()
+				require.Equal(b, rows, out.Length())
+				require.False(b, out.IsNull(0))
+				require.NotEmpty(b, out.GetBytesAt(0))
+			})
+		}
 	}
 }

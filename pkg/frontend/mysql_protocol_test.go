@@ -317,7 +317,9 @@ func TestKill(t *testing.T) {
 		isSleepSql: false,
 	}
 
-	sql5 := "select sleep(30);"
+	// This mock runner waits on request cancellation. Exercise a compound
+	// expression here: a standalone SLEEP must instead finish with scalar 1.
+	sql5 := "select sleep(30) + 0;"
 	resultSet[sql5] = &result{
 		gen: func(ses *Session) *MysqlResultSet {
 			return newMrsForSleep([][]interface{}{
@@ -447,7 +449,7 @@ func TestKill(t *testing.T) {
 	wgSleep.Add(1)
 
 	//===================================
-	//connection 1 exec : select sleep(30);
+	// Connection 1 runs a compound query that KILL QUERY must cancel.
 	go func() {
 		defer wgSleep.Done()
 		var resultId int

@@ -1107,7 +1107,7 @@ func TestBindUpdateAutoIncrementRunsBeforeForeignKeys(t *testing.T) {
 	})
 }
 
-func TestLegacyInsertForeignKeyKeepsGenericAssert(t *testing.T) {
+func TestLegacyInsertForeignKeyUsesTypedAssert(t *testing.T) {
 	mock := NewMockOptimizer(true)
 	emp := mock.ctxt.tables["emp"]
 	dept := mock.ctxt.tables["dept"]
@@ -1128,8 +1128,7 @@ func TestLegacyInsertForeignKeyKeepsGenericAssert(t *testing.T) {
 	logicPlan, err := buildInsert(stmt.(*tree.Insert), mock.CurrentContext(), false)
 	require.NoError(t, err)
 	query := logicPlan.GetQuery()
-	require.True(t, updateFkPlanContainsAssertWithArity(query, 2))
-	require.False(t, updateFkPlanContainsTypedAssert(query, foreignKeyNoReferencedRowAssert))
+	require.True(t, updateFkPlanContainsTypedAssert(query, foreignKeyNoReferencedRowAssert))
 }
 
 func TestResolveSingleTablePreservesForeignKeyPolicy(t *testing.T) {
@@ -1207,18 +1206,6 @@ func updateFkPlanContainsTypedAssert(query *planpb.Query, errType string) bool {
 				continue
 			}
 			if lit := fn.Args[2].GetLit(); lit != nil && lit.GetSval() == errType {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func updateFkPlanContainsAssertWithArity(query *planpb.Query, arity int) bool {
-	for _, node := range query.Nodes {
-		for _, filter := range node.FilterList {
-			fn := filter.GetF()
-			if fn != nil && fn.Func.ObjName == "assert" && len(fn.Args) == arity {
 				return true
 			}
 		}

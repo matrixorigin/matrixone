@@ -285,6 +285,15 @@ func (l *LocalETLFS) PrefetchFile(ctx context.Context, filePath string) error {
 }
 
 func (l *LocalETLFS) List(ctx context.Context, dirPath string) iter.Seq2[*DirEntry, error] {
+	return l.list(ctx, dirPath, false)
+}
+
+// ListWithHidden includes user dot files but never unpublished writes.
+func (l *LocalETLFS) ListWithHidden(ctx context.Context, dirPath string) iter.Seq2[*DirEntry, error] {
+	return l.list(ctx, dirPath, true)
+}
+
+func (l *LocalETLFS) list(ctx context.Context, dirPath string, includeHidden bool) iter.Seq2[*DirEntry, error] {
 	return func(yield func(*DirEntry, error) bool) {
 		select {
 		case <-ctx.Done():
@@ -313,10 +322,10 @@ func (l *LocalETLFS) List(ctx context.Context, dirPath string) iter.Seq2[*DirEnt
 		entries, err := f.ReadDir(-1)
 		for _, entry := range entries {
 			name := entry.Name()
-			if strings.HasPrefix(name, ".") {
+			if strings.HasPrefix(name, ".") && (!includeHidden || strings.HasPrefix(name, localStagePrefix)) {
 				continue
 			}
-			info, ok, err := localDirEntryInfo(entry)
+			info, ok, err := localDirEntryInfo(nativePath, entry)
 			if err != nil {
 				yield(nil, err)
 				return
@@ -324,14 +333,9 @@ func (l *LocalETLFS) List(ctx context.Context, dirPath string) iter.Seq2[*DirEnt
 			if !ok {
 				continue
 			}
-			isDir, err := entryIsDir(nativePath, name, info)
-			if err != nil {
-				yield(nil, err)
-				return
-			}
 			if !yield(&DirEntry{
 				Name:  name,
-				IsDir: isDir,
+				IsDir: info.IsDir(),
 				Size:  info.Size(),
 			}, nil) {
 				return
