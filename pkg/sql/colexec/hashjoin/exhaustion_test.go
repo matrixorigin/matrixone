@@ -391,7 +391,9 @@ func TestRightJoinMatchedRowsUseAllocationAccount(t *testing.T) {
 		require.Equal(t, []int32{0}, got)
 		require.Nil(t, tc.arg.ctr.rightRowsMatched)
 		// The result batch takes a few bytes; the bitmap had one bit per row.
-		require.Greater(t, withBitmap-account.Snapshot().Used, uint64(len(build)/16))
+		after := account.Snapshot().Used
+		require.Less(t, after, withBitmap)
+		require.Greater(t, withBitmap-after, uint64(len(build)/16))
 	})
 	t.Run("over the limit", func(t *testing.T) {
 		tc := newCase(t)
