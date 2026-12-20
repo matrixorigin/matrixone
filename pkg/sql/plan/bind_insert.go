@@ -1688,6 +1688,18 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 	skipUniqueIdx []bool,
 	incomingProjectList []*plan.Expr, freshFKs []*plan.ForeignKeyDef,
 ) (int32, int32, int32, error) {
+	// Use the input shape, never a row-count estimate. A batch or an
+	// INSERT SELECT must keep its usual build-side and filter costing.
+	source := builder.qry.Nodes[lastNodeID]
+	for source.NodeType == plan.Node_PROJECT && len(source.Children) == 1 {
+		source = builder.qry.Nodes[source.Children[0]]
+	}
+	singleRow := builder.insertHasOnDuplicateUpdate && source.NodeType == plan.Node_VALUE_SCAN &&
+		source.GetRowsetData().GetRowCount() == 1
+	if singleRow && builder.singleRowOnDupProbes == nil {
+		builder.singleRowOnDupProbes = make(map[int32]bool)
+	}
+
 	objRef := dmlCtx.objRefs[0]
 	pkName := tableDef.Pkey.PkeyColName
 	pkColIdx := tableDef.Name2ColIndex[pkName]
@@ -1762,6 +1774,9 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 			JoinType: plan.Node_LEFT,
 			OnList:   []*plan.Expr{probeCond},
 		}, bindCtx)
+		if singleRow {
+			builder.singleRowOnDupProbes[lastNodeID] = true
+		}
 		keyExprs = append(keyExprs, inputPK)
 		targetExprs = append(targetExprs, &plan.Expr{
 			Typ: pkTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: probeTag, ColPos: pkColIdx}},
@@ -1853,6 +1868,9 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 			JoinType: plan.Node_LEFT,
 			OnList:   []*plan.Expr{joinCond},
 		}, bindCtx)
+		if singleRow {
+			builder.singleRowOnDupProbes[lastNodeID] = true
+		}
 		keyExprs = append(keyExprs, DeepCopyExpr(incomingValExpr))
 		targetExprs = append(targetExprs, &plan.Expr{
 			Typ:  priColTyp,
@@ -2339,6 +2357,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 				return 0, nil, err
 			}
 			childExprs := make([]*plan.Expr, len(fk.Cols))
+			mixedEndpointLock := false
 			for i, childColID := range fk.Cols {
 				pos := childColPos(id2name[childColID])
 				declaredChildType := tableDef.Cols[tableDef.Name2ColIndex[id2name[childColID]]].Typ
@@ -2365,8 +2384,10 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 					// casting or locking a key that cannot reference a parent.
 					continue lockFK
 				}
-				childExprs[i], err = makePlan2AssignmentCastExprForColumn(
+				var useTableLock bool
+				childExprs[i], useTableLock, err = makeForeignKeyLockExpr(
 					builder.GetContext(), childExpr, parentCol.Typ, parentCol.Name)
+				mixedEndpointLock = mixedEndpointLock || useTableLock
 				if err != nil {
 					return 0, nil, err
 				}
@@ -2383,7 +2404,12 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 					pkeyNames = []string{parentTableDef.Pkey.PkeyColName}
 				}
 			}
-			if partsEqual(pkeyNames, referencedNames) {
+			if mixedEndpointLock {
+				lockTableDef = parentTableDef
+				lockObjRef = parentObjRef
+				lockExpr = childExprs[0]
+				lockTable = true
+			} else if partsEqual(pkeyNames, referencedNames) {
 				lockTableDef = parentTableDef
 				lockObjRef = parentObjRef
 				if len(childExprs) == 1 {
@@ -2554,7 +2580,7 @@ func (builder *QueryBuilder) appendModernChildFkMarkOks(
 			}
 			if canMatch {
 				parentExpr := &plan.Expr{Typ: parentTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: parentTag, ColPos: int32(parentPos)}}}
-				cond, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{childExpr, parentExpr})
+				cond, err := bindForeignKeyEndpointEquality(builder.GetContext(), childExpr, parentExpr)
 				if err != nil {
 					return 0, nil, err
 				}
@@ -5769,7 +5795,6 @@ func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows
 		}
 	}
 
-	var astSelect *tree.Select
 	switch selectImpl := rowsForInsert.Select.(type) {
 	// rewrite 'insert into tbl values (1,1)' to 'insert into tbl select * from (values row(1,1))'
 	case *tree.ValuesClause:
@@ -5805,58 +5830,16 @@ func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows
 		}
 		insertColumns = valueScanColumns
 
-	case *tree.SelectClause, *tree.UnionClause:
-		astSelect = astRows
-
+	case *tree.SelectClause, *tree.UnionClause, *tree.ParenSelect:
 		subCtx := NewBindContext(builder, bindCtx)
 		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
-		lastNodeID, err = builder.bindSelect(astSelect, subCtx, false)
+		lastNodeID, err = builder.bindSelect(rowsForInsert, subCtx, false)
 		if err != nil {
 			return 0, nil, nil, -1, err
 		}
 		if !isReplace && builder.localProtocolEnablesRightDedupInputKeysUnique() {
 			builder.insertInputKeysUnique = builder.proveInsertInputKeysUnique(lastNodeID, insertColumns, tableDef)
 		}
-		//ifInsertFromUniqueColMap = make(map[string]bool)
-
-	case *tree.ParenSelect:
-		// A parenthesized source that owns no WITH keeps the historical
-		// behavior of binding only the paren body: the base never passed
-		// the enclosing node's own clause set through this call, so the
-		// outer wrapper's LIMIT/ORDER BY stay as unapplied as they always
-		// were (the upstream separators insert every inner row for both
-		// outer LIMIT 0 and LIMIT 1). A source whose paren body actually
-		// carries WITH keeps the completed-source binding: its enclosing
-		// node holds the lexical scope and any wrapper clauses that the
-		// newly accepted parenthesized WITH body owns.
-		// The enclosing source node is the statement-level owner the grammar
-		// attaches WITH to; a root WITH preceding the parenthesized body
-		// must keep the complete statement. When no level owns WITH, the
-		// historical nested binding remains: exactly the paren body, with
-		// its own lexical owners intact and the bare enclosing wrapper -
-		// whose clause set the old call never applied - discarded.
-		if rowsForInsert.With != nil {
-			astSelect = rowsForInsert
-		} else if body := selectImpl.Select; body != nil {
-			// The immediate parenthesized child owns the WITH here or owns no
-			// WITH at all: either way the child is the whole DML source, and the
-			// bare enclosing wrapper's trailing pagination - the limit the old
-			// call never applied - is historically ignored, never a second page.
-			astSelect = body
-		} else {
-			astSelect = rowsForInsert
-		}
-
-		subCtx := NewBindContext(builder, bindCtx)
-		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
-		lastNodeID, err = builder.bindSelect(astSelect, subCtx, false)
-		if err != nil {
-			return 0, nil, nil, -1, err
-		}
-		if !isReplace && builder.localProtocolEnablesRightDedupInputKeysUnique() {
-			builder.insertInputKeysUnique = builder.proveInsertInputKeysUnique(lastNodeID, insertColumns, tableDef)
-		}
-		// ifInsertFromUniqueColMap = make(map[string]bool)
 
 	default:
 		return 0, nil, nil, -1, moerr.NewInvalidInput(builder.GetContext(), "insert has unknown select statement")

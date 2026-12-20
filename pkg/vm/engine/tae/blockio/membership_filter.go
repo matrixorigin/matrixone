@@ -63,11 +63,19 @@ func canReadMembership(ctx context.Context, info *objectio.BlockInfo,
 			return false
 		}
 	}
-	predicates := member.PredicateColumns
-	if predicates == nil {
-		predicates = early
+	// An empty, non-nil PredicateColumns is a scan whose only filter is the
+	// membership itself.
+	return member.PredicateColumns != nil || len(early) > 0
+}
+
+// declineMembership frees the stage's scratch before a block is read another
+// way. A scan without filters then reads plainly, and must not need more memory
+// than a scan without the stage: the rows gathered from earlier blocks go too.
+func declineMembership(request *engine.ReaderFilterRequest, output *batch.Batch, mp *mpool.MPool) {
+	if request.MembershipOnly() && request.HoldsMembershipScratch() {
+		output.FreeColumns(mp)
 	}
-	return len(predicates) > 0
+	request.FreeMembership(mp)
 }
 
 // blockDataReadMembership runs after the ordinary reader established identity
@@ -78,7 +86,7 @@ func blockDataReadMembership(ctx context.Context, info *objectio.BlockInfo,
 	request *engine.ReaderFilterRequest, preFilterRows *int) (handled bool, retErr error) {
 	defer func() {
 		if !handled {
-			request.FreeMembership(mp)
+			declineMembership(request, output, mp)
 		}
 	}()
 	member := request.Membership
