@@ -17,6 +17,7 @@ package cache
 import (
 	"context"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,10 +32,16 @@ import (
 
 type refillSnapshotTxn struct {
 	client.TxnOperator
-	snapshot timestamp.Timestamp
+	snapshot   timestamp.Timestamp
+	onSnapshot func()
 }
 
-func (op refillSnapshotTxn) SnapshotTS() timestamp.Timestamp { return op.snapshot }
+func (op refillSnapshotTxn) SnapshotTS() timestamp.Timestamp {
+	if op.onSnapshot != nil {
+		op.onSnapshot()
+	}
+	return op.snapshot
+}
 
 func (op refillSnapshotTxn) Txn() txn.TxnMeta {
 	return txn.TxnMeta{SnapshotTS: op.snapshot}
@@ -103,6 +110,25 @@ func TestCommittedInvalidationRejectsOldSnapshotRefill(t *testing.T) {
 	require.EqualValues(t, 1, search(old))
 	require.Zero(t, cache.CountKey(key))
 	require.EqualValues(t, 2, search(current))
+}
+
+func TestCommitDuringSnapshotLookup(t *testing.T) {
+	c := NewVectorIndexCache()
+	t.Cleanup(c.Destroy)
+	const key = "refill"
+	c.InvalidateCommitted(key, timestamp.Timestamp{PhysicalTime: 1})
+	commit := timestamp.Timestamp{PhysicalTime: 3}
+	var loads atomic.Int64
+	op := refillSnapshotTxn{snapshot: timestamp.Timestamp{PhysicalTime: 2}}
+	op.onSnapshot = sync.OnceFunc(func() {
+		require.Zero(t, c.CountKey(key), "snapshot lookup must not block another loader")
+		c.InvalidateCommitted(key, commit)
+	})
+	proc := sqlexec.NewSqlProcessWithContext(sqlexec.NewSqlContext(t.Context(), "", op, 0, nil))
+	keys, _, err := c.Search(proc, key, &refillSearch{commit: commit, loads: &loads}, nil, vectorindex.RuntimeConfig{Limit: 1})
+	require.NoError(t, err)
+	require.Equal(t, []int64{1}, keys)
+	require.Zero(t, c.CountKey(key), "intervening commit makes this load private")
 }
 
 // An unrelated cache miss must not depend on the caller exposing txn metadata.

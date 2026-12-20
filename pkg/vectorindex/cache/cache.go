@@ -280,7 +280,7 @@ type StaleChecker interface {
 
 // base VectorIndex Search structure for VectorIndexSearchIf (see HnswSearch)
 type VectorIndexSearch struct {
-	// Set by the loader before publishing STATUS_LOADED and immutable thereafter.
+	// Immutable from the moment this entry is published in IndexMap.
 	// Warm reads need no lookup in the cache-wide commit map.
 	commitFloor *timestamp.Timestamp
 	Mutex       sync.RWMutex
@@ -717,7 +717,7 @@ func (s *VectorIndexSearch) SearchInto(sqlproc *sqlexec.SqlProcess, query any, r
 // implementation of VectorIndexCache
 type VectorIndexCache struct {
 	IndexMap       sync.Map
-	committedMu    sync.Mutex
+	committedMu    sync.RWMutex
 	committedAt    map[uint16]commitSlot
 	TickerInterval time.Duration
 	ticker         *time.Ticker
@@ -1304,35 +1304,39 @@ func (c *VectorIndexCache) use(sqlproc *sqlexec.SqlProcess, key string, newalgo 
 		// the algo ran, so an attempt that returns before that (a torn-down entry, a failed
 		// load) must not be judged on the previous attempt's generation.
 		emptyGen = false
-		s := newVectorIndexSearch(newalgo)
-		value, loaded := c.IndexMap.LoadOrStore(key, s)
-		algo := value.(*VectorIndexSearch)
-		// A waiter may arrive before the loader has published its floor. In
-		// that case consult the same commit map as the loader. Never read
-		// commitFloor until the atomic status publishes the loaded entry.
+		value, loaded := c.IndexMap.Load(key)
 		var floor *timestamp.Timestamp
-		if loaded && algo.Status.Load() == STATUS_LOADED {
-			floor = algo.commitFloor
+		if loaded {
+			floor = value.(*VectorIndexSearch).commitFloor
 		} else {
-			c.committedMu.Lock()
+			c.committedMu.RLock()
 			floor = c.commitFloor(key, newalgo)
-			c.committedMu.Unlock()
+			c.committedMu.RUnlock()
 		}
 		if floor != nil {
 			if snapshot, ok := sqlproc.ReadSnapshotTS(); ok && snapshot.Less(*floor) {
-				// Only the loader owns a placeholder. An old reader must
-				// leave another query's loading or resident model intact.
-				if !loaded {
-					c.discardFailedLoad(key, algo)
-					if werr := algo.awaitDestroyed(searchCtx(sqlproc)); werr != nil {
-						return nil, nil, werr
-					}
-				}
 				return c.useUncached(sqlproc, key, newalgo, rt, use)
 			}
 		}
 		if !loaded {
-			algo.commitFloor = floor
+			// Snapshot lookup can block. Revalidate the immutable floor before
+			// publishing so an intervening commit cannot miss this loader.
+			entry := newVectorIndexSearch(newalgo)
+			entry.commitFloor = floor
+			c.committedMu.RLock()
+			if c.commitFloor(key, newalgo) != floor {
+				c.committedMu.RUnlock()
+				continue
+			}
+			value, loaded = c.IndexMap.LoadOrStore(key, entry)
+			c.committedMu.RUnlock()
+			if loaded {
+				// The winner may have a different floor.
+				continue
+			}
+		}
+		algo := value.(*VectorIndexSearch)
+		if !loaded {
 			// Measure first, reclaim room for what it will cost, then load. The reclaim
 			// runs in the gap between the two locked sections -- see Preload.
 			if perr := algo.Preload(sqlproc); perr != nil {
