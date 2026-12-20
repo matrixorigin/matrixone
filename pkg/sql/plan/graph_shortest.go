@@ -365,12 +365,23 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 		}
 		return c
 	}
-	// arrive joins the edge of a step to from, whose scan has the given alias, and
-	// returns the conditions for taking it. An edge without a target is not taken.
-	arrive := func(tables tree.TableExpr, step graphSearchStep, alias string) (tree.TableExpr, tree.Expr, error) {
+	// follow takes the edge of a step from the vertex whose scan has the given
+	// alias. It returns the conditions for that and the key of the vertex that the
+	// edge leads to. An edge without a target is not taken. An edge that is the row
+	// of the vertex itself, such as a message with the message it replies to, needs
+	// no scan of its own.
+	follow := func(tables tree.TableExpr, step graphSearchStep, alias string) (tree.TableExpr, tree.Expr, func(int) tree.Expr, error) {
 		from, to := step.endpoints()
 		edge := graphVariable{alias: edgeAlias, table: &step.edge.GraphElementTable}
-		tables = graphJoin(tables, p.scan(edge.table, edgeAlias), graphEndpointCondition(from, graphVariable{alias: alias, table: from.vertex}, edge))
+		same, err := p.builder.graphEdgeUsesVertexRow(p.ctx, p.database, from.vertex, step.edge, from)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if same {
+			edge.alias = alias
+		} else {
+			tables = graphJoin(tables, p.scan(edge.table, edgeAlias), graphEndpointCondition(from, graphVariable{alias: alias, table: from.vertex}, edge))
+		}
 		var where tree.Expr
 		if hop.Edge.Where != nil {
 			scope := newGraphScope(p.domains)
@@ -381,30 +392,26 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 			}
 			expr, err := scope.rewrite(ctx, hop.Edge.Where.Expr)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			where = expr
 		}
 		for _, column := range to.columns {
 			if !edge.table.columns[column].notNull {
-				where = graphAnd(where, tree.NewIsNotNullExpr(graphColumn(edgeAlias, column)))
+				where = graphAnd(where, tree.NewIsNotNullExpr(graphColumn(edge.alias, column)))
 			}
 		}
-		return tables, where, nil
-	}
-	target := func(step graphSearchStep) (*GraphElementTable, func(int) tree.Expr) {
-		_, to := step.endpoints()
-		return to.vertex, func(key int) tree.Expr { return graphColumn(edgeAlias, to.columns[key]) }
+		return tables, where, func(key int) tree.Expr { return graphColumn(edge.alias, to.columns[key]) }, nil
 	}
 
 	var body tree.SelectStatement
 	if first := s.first(); first != nil {
-		tables, where, err := arrive(p.scan(s.start, startAlias), *first, startAlias)
+		tables, where, end, err := follow(p.scan(s.start, startAlias), *first, startAlias)
 		if err != nil {
 			return nil, err
 		}
-		table, end := target(*first)
-		body = clause(s.row(table, ends(startAlias, s.start), end, graphInt(1), graphInt(1)), tables, graphAnd(filter, where))
+		_, to := first.endpoints()
+		body = clause(s.row(to.vertex, ends(startAlias, s.start), end, graphInt(1), graphInt(1)), tables, graphAnd(filter, where))
 	} else {
 		body = clause(
 			s.row(s.start, ends(startAlias, s.start), ends(startAlias, s.start), graphInt(0), graphInt(0)),
@@ -417,7 +424,7 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 		phase = tree.NewCaseExpr(nil, []*tree.When{tree.NewWhen(tree.NewComparisonExpr(tree.LESS_THAN, next, phase), next)}, phase)
 	}
 	for _, step := range s.steps {
-		from, _ := step.endpoints()
+		from, to := step.endpoints()
 		var exists tree.Expr
 		if s.several() {
 			exists = tree.NewComparisonExpr(tree.EQUAL, graphColumn(row, graphSearchTable), graphInt(s.number[from.vertex]))
@@ -426,7 +433,7 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 			exists = graphAnd(exists, tree.NewComparisonExpr(tree.EQUAL, graphColumn(row, s.column(from.vertex, i)), graphColumn(vertexAlias, key)))
 		}
 		tables := graphJoin(tree.NewAliasedTableExpr(graphCTEName(s.name), row, nil), p.scan(from.vertex, vertexAlias), exists)
-		tables, where, err := arrive(tables, step, vertexAlias)
+		tables, where, end, err := follow(tables, step, vertexAlias)
 		if err != nil {
 			return nil, err
 		}
@@ -434,8 +441,7 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 			where = graphAnd(tree.NewComparisonExpr(tree.LESS_THAN, graphColumn(row, graphSearchHops), graphInt(s.most)), where)
 		}
 		start := func(key int) tree.Expr { return graphColumn(row, graphSearchStart(key)) }
-		table, end := target(step)
-		body = tree.NewUnionClause(tree.UNION, body, clause(s.row(table, start, end, next, phase), tables, where), false)
+		body = tree.NewUnionClause(tree.UNION, body, clause(s.row(to.vertex, start, end, next, phase), tables, where), false)
 	}
 
 	cte := &tree.CTE{Name: &tree.AliasClause{Alias: tree.Identifier(s.name)}, Stmt: &tree.Select{Select: body}}

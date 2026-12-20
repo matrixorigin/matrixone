@@ -442,6 +442,18 @@ func TestGraphTableAnyShortestPlan(t *testing.T) {
 	require.Equal(t, 0, anchor("split_graph", "any shortest (a)-[is reports_to]->{,3}(b)"))
 	require.Equal(t, 0, anchor("split_graph", "any shortest (a)-[is reports_to]-+(b)"))
 
+	// An edge that is the row of the vertex it leaves needs no scan of its own:
+	// one for each of the anchor, the member, and the two ends of the branch.
+	registerGraph(t, compiler, graphOrgDecl)
+	for match, scans := range map[string]int{
+		"any shortest (a)-[is reports_to]->+(b)": 4,
+		"any shortest (a)-[is reports_to]->*(b)": 4,
+		"any shortest (a)<-[is reports_to]-+(b)": 6,
+	} {
+		q, _ := search("org_graph", match+" columns (a.name as a, b.name as b)")
+		require.Equal(t, scans, countNodes(q, pb.Node_TABLE_SCAN), match)
+	}
+
 	// Edges without a target are filtered, if there can be any.
 	registerGraph(t, compiler, `create property graph full_graph
 		vertex tables (pgq_employee as people key (id) label person properties (name))

@@ -270,3 +270,55 @@ func TestGraphTableAnyShortest(t *testing.T) {
 		require.Equal(t, []string{"4"}, graphRows(t, ctx, conn, "select count(*) from graph_table(map match any shortest (a where a.name = 't1')-[is road]->*(b) columns (b.name as b))"))
 	})
 }
+
+// An edge can be the row of the vertex that it leaves, such as a message with
+// the message it replies to. A search over such edges gives the same paths as
+// one over a copy of them in a table of their own.
+func TestGraphTableAnyShortestEdgeInVertexRow(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		conn := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		defer cleanupSQLIntegration(t, cn, "drop database if exists pgq_vertex_row")
+		const declaration = "create property graph %s vertex tables (post as post key (a, b) label post properties (a, b, n)) edge tables (%s as reply key (a, b) " +
+			"source key (a, b) references post (a, b) destination key (%s) references post (a, b) label reply properties (n))"
+		pgExec(t, ctx, conn, "create database pgq_vertex_row", "use pgq_vertex_row",
+			"create table post (a int, b varbinary(4), up_a int, up_b varbinary(4), n int, primary key (a, b))",
+			// Two replies to one post, a chain, a cycle of three, a reply to itself,
+			// to a post that does not exist, and to half a key.
+			"insert into post values (1,'x',null,null,1), (2,'x',1,'x',2), (3,'x',1,'x',3), (4,'x',3,'x',4), (5,'x',4,'x',5), "+
+				"(6,'y',7,'y',6), (7,'y',8,'y',7), (8,'y',6,'y',8), (9,'y',8,'y',9), (10,'z',10,'z',10), (11,'z',99,'z',11), (12,'z',1,null,12), (13,'z',null,'x',13)",
+			"create table link (a int, b varbinary(4), up_a int, up_b varbinary(4), n int, primary key (a, b))", "insert into link select * from post",
+			fmt.Sprintf(declaration, "same", "post", "up_a, up_b"), fmt.Sprintf(declaration, "apart", "link", "up_a, up_b"))
+		require.Len(t, graphRows(t, ctx, conn, "select mo_ctl('dn', 'flush', 'pgq_vertex_row.post')"), 1)
+		for _, tc := range []struct {
+			pattern string
+			rows    int
+		}{
+			{"(x)-[is reply]->+(y)", 20},
+			{"(x)<-[is reply]-+(y)", 20},
+			{"(x)-[is reply]->*(y)", 29},
+			{"(x)-[is reply]-*(y)", 45},
+			{"(x)-[is reply]->{2,}(y)", 16},
+			{"(x)-[is reply]->{2,3}(y)", 12},
+			{"(x)-[r is reply where r.n > 3]->+(y)", 16},
+			{"(x where x.n in (select n from link where n < 6))-[is reply]->+(y)", 7},
+			{"(x)-[is reply]->+(x)", 4},
+		} {
+			t.Run(tc.pattern, func(t *testing.T) {
+				end := "y"
+				if strings.HasSuffix(tc.pattern, "(x)") {
+					end = "x"
+				}
+				rows := func(graph string) []string {
+					return graphRows(t, ctx, conn, "select * from graph_table("+graph+" match p = any shortest "+tc.pattern+" columns (x.a as xa, x.b as xb, "+end+".a as ya, "+end+".b as yb, path_length(p) as n)) order by xa, xb, ya, yb, n")
+				}
+				want := rows("apart")
+				require.Equal(t, want, rows("same"))
+				require.Len(t, want, tc.rows)
+			})
+		}
+	})
+}
