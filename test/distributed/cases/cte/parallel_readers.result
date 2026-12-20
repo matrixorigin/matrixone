@@ -5,7 +5,7 @@ create table t (id int primary key, k int, v int, s varchar(60));
 insert into t select result, result % 1000, result % 97, concat('value ', result % 5000, ' ', repeat('x', result % 40)) from generate_series(1, 1000000) g;
 analyze table t;
 ➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
-cte_parallel_readers.t  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  4  ¦  1000000  ¦  1  ¦  300696  ¦  127  ¦  156699600  ¦  OK  ¦  q=3/10
+cte_parallel_readers.t  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  4  ¦  1000000  ¦  1  ¦  299948  ¦  127  ¦  156699600  ¦  OK  ¦  q=3/10
 explain with x as (select id, k, v, s from t where v < 90) select count(*), sum(a.id), sum(b.c) from x a join (select k, count(*) c from x group by k) b on a.k = b.k;
 -- @regex("Sink Scan", true)
 ➤ AP QUERY PLAN ON ONE CN(18 core)[12,-1,0]  𝄀
@@ -69,10 +69,13 @@ Project  𝄀
                     Aggregate Functions: min(#[0,0])  𝄀
                     ->  Sink Scan  𝄀
                           DataSource: Plan 0
+with x as (select id, uuid() u from t where v < 90) select count(*), count(a.id), count(b.m), max(a.w) from (select id, sum(id) over () w from x) a full outer join (select min(id) m from x) b on a.id < b.m;
+➤ count(*)[-5,64,0]  ¦  count(a.id)[-5,64,0]  ¦  count(b.m)[-5,64,0]  ¦  max(a.w)[3,32,0]  𝄀
+927838  ¦  927837  ¦  1  ¦  463916762947
 with x as (select id, uuid() u from t where v < 90) select count(*), count(a.id), count(b.m) from x a full outer join (select min(id) m from x) b on a.id < b.m;
 ➤ count(*)[-5,64,0]  ¦  count(a.id)[-5,64,0]  ¦  count(b.m)[-5,64,0]  𝄀
 927838  ¦  927837  ¦  1
-prepare p from 'with x as (select id, k, v from t where v < ?) select count(*), sum(a.id), sum(b.c) from x a join (select k, count(*) c from x group by k) b on a.k = b.k';
+prepare p from 'with x as (select id, k, uuid() u from t where v < ?) select count(*), sum(a.id), sum(b.c) from x a join (select k, count(*) c from x group by k) b on a.k = b.k';
 set @v = 90;
 execute p using @v;
 ➤ count(*)[-5,64,0]  ¦  sum(a.id)[3,32,0]  ¦  sum(b.c)[3,38,0]  𝄀

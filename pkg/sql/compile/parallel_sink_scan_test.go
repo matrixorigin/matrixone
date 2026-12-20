@@ -124,6 +124,7 @@ func TestMaterializedScanIsSerial(t *testing.T) {
 		{"limit", []*plan.Node{limited(over(plan.Node_PROJECT, 0))}, true},
 		{"limit further up", []*plan.Node{over(plan.Node_FILTER, 0), over(plan.Node_PROJECT, 2), limited(over(plan.Node_PROJECT, 3))}, true},
 		{"limit above a group by", []*plan.Node{over(plan.Node_AGG, 0), limited(over(plan.Node_PROJECT, 2))}, false},
+		{"limit above a window", []*plan.Node{over(plan.Node_WINDOW, 0), limited(over(plan.Node_PROJECT, 2))}, true},
 		{"group by with its own limit", []*plan.Node{limited(over(plan.Node_AGG, 0))}, false},
 		{"limit below a group by", []*plan.Node{limited(over(plan.Node_PROJECT, 0)), over(plan.Node_AGG, 2)}, true},
 		{"top rows", []*plan.Node{limited(ordered(over(plan.Node_SORT, 0)))}, false},
@@ -134,6 +135,7 @@ func TestMaterializedScanIsSerial(t *testing.T) {
 		{"full join with equality", []*plan.Node{join(plan.Node_OUTER, equal, 0, 1)}, false},
 		{"full join without equality, probe side", []*plan.Node{join(plan.Node_OUTER, less, 0, 1)}, true},
 		{"full join without equality, build side", []*plan.Node{join(plan.Node_OUTER, less, 1, 0)}, false},
+		{"window below such a join", []*plan.Node{over(plan.Node_WINDOW, 0), join(plan.Node_OUTER, less, 2, 1)}, true},
 		{"group by below such a join", []*plan.Node{over(plan.Node_AGG, 0), join(plan.Node_OUTER, less, 2, 1)}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

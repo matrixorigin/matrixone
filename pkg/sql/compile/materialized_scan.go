@@ -23,11 +23,15 @@ import (
 // stores batches of up to BlockMaxRows rows, so more workers than that many
 // batches would find nothing to read.
 func (c *Compile) materializedScanWorkers(node *plan.Node, nodeIdx int32) int {
-	if node.Stats == nil || c.IsTpQuery() || c.materializedScanIsSerial(nodeIdx) {
+	if node.Stats == nil || c.IsTpQuery() {
 		return 1
 	}
 	batches := int(min(node.Stats.Outcnt/objectio.BlockMaxRows, float64(c.ncpu)))
-	return max(1, min(c.capFanoutByMaxDop(c.ncpu), int(node.Stats.Dop), batches))
+	workers := min(c.capFanoutByMaxDop(c.ncpu), int(node.Stats.Dop), batches)
+	if workers <= 1 || c.materializedScanIsSerial(nodeIdx) {
+		return 1
+	}
+	return workers
 }
 
 // materializedScanIsSerial reports whether the pipeline above a sink scan needs
@@ -51,7 +55,9 @@ func (c *Compile) materializedScanIsSerial(scan int32) bool {
 		if idx == scan {
 			return true, serial
 		}
-		if readsAllInputFirst(node) {
+		if len(node.OrderBy) > 0 || node.NodeType == plan.Node_AGG {
+			// It reads all its input first, and its workers end here. A window
+			// also reads all input, but its workers can go on above it.
 			serial = false
 		}
 		for i, child := range node.Children {
@@ -73,19 +79,6 @@ func (c *Compile) materializedScanIsSerial(scan int32) bool {
 		if found, serial := find(root, false); found {
 			return serial
 		}
-	}
-	return false
-}
-
-// readsAllInputFirst reports whether node returns its first row only after it
-// has read all input, so that no limit above it stops the input early.
-func readsAllInputFirst(node *plan.Node) bool {
-	if len(node.OrderBy) > 0 {
-		return true
-	}
-	switch node.NodeType {
-	case plan.Node_AGG, plan.Node_WINDOW, plan.Node_PARTITION, plan.Node_TIME_WINDOW, plan.Node_FILL:
-		return true
 	}
 	return false
 }
