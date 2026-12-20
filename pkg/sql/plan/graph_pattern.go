@@ -55,12 +55,17 @@ type graphPathAssignment struct {
 	hops  []graphPathHop
 }
 
-// graphPathHop is one hop of a complete assignment. reverse means the edge is
-// traversed from its declared destination to its declared source.
+// graphPathHop is one traversed edge of a complete assignment. reverse means
+// the edge is traversed from its declared destination to its declared source.
+// A quantified hop contributes one graphPathHop per repetition, of which only
+// the last reaches the destination pattern, or a single one without an edge for
+// zero repetitions.
 type graphPathHop struct {
+	hop         int // index of the hop in its path pattern
 	edge        *GraphEdgeTable
 	destination *GraphElementTable
 	reverse     bool
+	last        bool
 }
 
 func (h graphPathHop) endpoints() (from, to graphEndpoint) {
@@ -101,9 +106,6 @@ func (a graphAssignments) enter(el tree.GraphElement, table *GraphElementTable) 
 
 func (p *graphPatternPlanner) build() (int32, error) {
 	ctx := p.builder.GetContext()
-	if err := p.reserveBranchNodes(ctx); err != nil {
-		return 0, err
-	}
 	if err := p.resolvePositions(ctx); err != nil {
 		return 0, err
 	}
@@ -141,11 +143,16 @@ func (p *graphPatternPlanner) build() (int32, error) {
 					edge = edges[0]
 				}
 				empty[i].hops = append(empty[i].hops, graphPathHop{
+					hop:         j,
 					edge:        edge,
 					destination: at[2*j+2].vertices[0],
 					reverse:     hop.Direction == tree.GraphIncoming,
+					last:        true,
 				})
 			}
+		}
+		if err := p.reserveBranchNodes(ctx, empty); err != nil {
+			return 0, err
 		}
 		clause, err := p.lower(ctx, empty, true)
 		if err != nil {
@@ -162,12 +169,16 @@ func (p *graphPatternPlanner) build() (int32, error) {
 
 // reserveBranchNodes reserves the general shape of one branch before building
 // it: a filter and projection, a scan per path and a join between paths, two
-// scans and two joins per hop, and a UNION ALL node for every branch after the
-// first.
-func (p *graphPatternPlanner) reserveBranchNodes(ctx context.Context) error {
-	cost := 1 + 2*len(p.pattern.Paths)
-	for _, path := range p.pattern.Paths {
-		cost += 4 * len(path.Hops)
+// scans and two joins per traversed edge, and a UNION ALL node for every branch
+// after the first.
+func (p *graphPatternPlanner) reserveBranchNodes(ctx context.Context, paths []graphPathAssignment) error {
+	cost := 1 + 2*len(paths)
+	for _, path := range paths {
+		for _, hop := range path.hops {
+			if hop.edge != nil {
+				cost += 4
+			}
+		}
 	}
 	if p.query != nil {
 		cost++
@@ -191,7 +202,7 @@ func (p *graphPatternPlanner) walkPaths(ctx context.Context, done []graphPathAss
 			if !ok {
 				continue
 			}
-			if err := p.walk(ctx, done, start, start, nil, assigned); err != nil {
+			if err := p.walk(ctx, done, start, start, 0, 0, nil, assigned); err != nil {
 				return err
 			}
 			if added {
@@ -203,10 +214,8 @@ func (p *graphPatternPlanner) walkPaths(ctx context.Context, done []graphPathAss
 	if err := budget.charge(ctx, &budget.branches, 1, "completed assignment"); err != nil {
 		return err
 	}
-	if p.query != nil {
-		if err := p.reserveBranchNodes(ctx); err != nil {
-			return err
-		}
+	if err := p.reserveBranchNodes(ctx, done); err != nil {
+		return err
 	}
 	clause, err := p.lower(ctx, done, false)
 	if err != nil {
@@ -220,22 +229,47 @@ func (p *graphPatternPlanner) walkPaths(ctx context.Context, done []graphPathAss
 	return nil
 }
 
-// walk extends the assignment of the path after done by one hop at a time.
-func (p *graphPatternPlanner) walk(ctx context.Context, done []graphPathAssignment, start, current *GraphElementTable, path []graphPathHop, assigned graphAssignments) error {
+// walk extends the assignment of the path after done by one edge at a time.
+// hopIndex is the hop pattern to match next, of which count repetitions have
+// been traversed so far.
+func (p *graphPatternPlanner) walk(ctx context.Context, done []graphPathAssignment, start, current *GraphElementTable, hopIndex, count int, path []graphPathHop, assigned graphAssignments) error {
 	pattern := &p.pattern.Paths[len(done)]
 	hops := pattern.Hops
 	budget := p.builder.graphBudget
-	if len(path) == len(hops) {
+	if hopIndex == len(hops) {
 		return p.walkPaths(ctx, append(done, graphPathAssignment{start: start, hops: path}), assigned)
 	}
-	hop := hops[len(path)]
+	hop := &hops[hopIndex]
+	// arrive matches the last repetition with the destination pattern.
+	arrive := func(step graphPathHop) error {
+		if !step.destination.matchesLabels(hop.Destination.Labels) {
+			return nil
+		}
+		ok, added := assigned.enter(hop.Destination, step.destination)
+		if !ok {
+			return nil
+		}
+		step.last = true
+		err := p.walk(ctx, done, start, step.destination, hopIndex+1, 0, append(path, step), assigned)
+		if added {
+			delete(assigned, hop.Destination.Variable.Compare())
+		}
+		return err
+	}
+	least, most := graphRepetitions(hop)
+	if count == 0 && least == 0 {
+		if err := arrive(graphPathHop{hop: hopIndex, destination: current}); err != nil {
+			return err
+		}
+	}
 	source := pattern.Source.Variable
-	if len(path) > 0 {
-		source = hops[len(path)-1].Destination.Variable
+	if hopIndex > 0 {
+		source = hops[hopIndex-1].Destination.Variable
 	}
 	dest := hop.Destination.Variable
-	selfLoop := source != nil && dest != nil && source.Compare() == dest.Compare()
-	for _, edge := range p.positions[p.offsets[len(done)]+2*len(path)+1].edges {
+	selfLoop := most == 1 && source != nil && dest != nil && source.Compare() == dest.Compare()
+	count++
+	for _, edge := range p.positions[p.offsets[len(done)]+2*hopIndex+1].edges {
 		for _, reverse := range [...]bool{false, true} {
 			if (reverse && hop.Direction == tree.GraphOutgoing) || (!reverse && hop.Direction == tree.GraphIncoming) {
 				continue
@@ -248,24 +282,28 @@ func (p *graphPatternPlanner) walk(ctx context.Context, done []graphPathAssignme
 			if err := budget.charge(ctx, &budget.extensions, 1, "candidate inspection"); err != nil {
 				return err
 			}
-			next := graphPathHop{edge: edge, reverse: reverse}
-			from, to := next.endpoints()
-			if from.vertex != current || !to.vertex.matchesLabels(hop.Destination.Labels) {
+			step := graphPathHop{hop: hopIndex, edge: edge, reverse: reverse}
+			from, to := step.endpoints()
+			if from.vertex != current {
 				continue
 			}
-			next.destination = to.vertex
-			ok, edgeAdded := assigned.enter(hop.Edge, &edge.GraphElementTable)
+			step.destination = to.vertex
+			ok, edgeAdded := true, false
+			if hop.Quantifier == nil {
+				ok, edgeAdded = assigned.enter(hop.Edge, &edge.GraphElementTable)
+			}
 			if !ok {
 				continue
 			}
-			ok, vertexAdded := assigned.enter(hop.Destination, next.destination)
-			if ok {
-				if err := p.walk(ctx, done, start, next.destination, append(path, next), assigned); err != nil {
+			if count >= least {
+				if err := arrive(step); err != nil {
 					return err
 				}
 			}
-			if vertexAdded {
-				delete(assigned, hop.Destination.Variable.Compare())
+			if count < most {
+				if err := p.walk(ctx, done, start, step.destination, hopIndex, count, append(path, step), assigned); err != nil {
+					return err
+				}
 			}
 			if edgeAdded {
 				delete(assigned, hop.Edge.Variable.Compare())
@@ -322,14 +360,15 @@ func graphEndpointCondition(endpoint graphEndpoint, vertex, edge graphVariable) 
 }
 
 // graphScanAlias names a scan after its graph variable, or its element alias
-// when the element is anonymous, and its pattern position. The name is private
-// to the generated relational query and keeps EXPLAIN readable.
-func graphScanAlias(el tree.GraphElement, table *GraphElementTable, position int) string {
+// when the element is anonymous, and its pattern position, followed by x and the
+// repetition for a quantified edge. The name is private to the generated
+// relational query and keeps EXPLAIN readable.
+func graphScanAlias(el tree.GraphElement, table *GraphElementTable, position string) string {
 	base := table.alias
 	if el.Variable != nil {
 		base = el.Variable.Compare()
 	}
-	return base + "_" + strconv.Itoa(position)
+	return base + "_" + position
 }
 
 // lower builds one relational branch for a complete assignment. When empty is
@@ -359,7 +398,10 @@ func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssign
 		if el.Variable != nil {
 			name := el.Variable.Compare()
 			v.domain = p.domains[name]
-			if first, seen := scope.vars[name]; !seen {
+			// The variable of a quantified edge names one repetition, and only
+			// in the predicate of that edge.
+			if first, seen := scope.vars[name]; v.domain.repeated {
+			} else if !seen {
 				scope.vars[name] = v
 			} else if first.alias != v.alias {
 				filter = graphAnd(filter, graphIdentity(first, v))
@@ -380,7 +422,7 @@ func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssign
 	// element table, whose complete primary key identifies a single row. A
 	// later occurrence therefore reads the scan of the first one.
 	share := p.builder.canShareGraphScan(p.ctx)
-	vertex := func(el tree.GraphElement, table *GraphElementTable, position int) (v graphVariable, reuse bool) {
+	vertex := func(el tree.GraphElement, table *GraphElementTable, position string) (v graphVariable, reuse bool) {
 		if share && el.Variable != nil {
 			if first, seen := scope.vars[el.Variable.Compare()]; seen && first.table == table {
 				return first, true
@@ -392,7 +434,7 @@ func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssign
 	var from tree.TableExpr
 	for k, assigned := range paths {
 		pattern, offset := &g.Paths[k], p.offsets[k]
-		current, reuse := vertex(pattern.Source, assigned.start, offset)
+		current, reuse := vertex(pattern.Source, assigned.start, strconv.Itoa(offset))
 		switch {
 		case from == nil:
 			from = scan(current.table, current.alias)
@@ -403,14 +445,33 @@ func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssign
 		if err := bind(pattern.Source, current, offset); err != nil {
 			return nil, err
 		}
-		for i, step := range assigned.hops {
+		count := 0
+		for _, step := range assigned.hops {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			hop := pattern.Hops[i]
-			at := offset + 2*i + 1
-			next, reuse := vertex(hop.Destination, step.destination, at+1)
-			edge := graphVariable{alias: graphScanAlias(hop.Edge, &step.edge.GraphElementTable, at), table: &step.edge.GraphElementTable}
+			hop := &pattern.Hops[step.hop]
+			at := offset + 2*step.hop + 1
+			if step.edge == nil {
+				// Zero repetitions: both ends are the same vertex.
+				if err := bind(hop.Destination, current, at+1); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			edgeAt, nextAt := strconv.Itoa(at), strconv.Itoa(at+1)
+			if hop.Quantifier != nil {
+				count++
+				repetition := "x" + strconv.Itoa(count)
+				edgeAt, nextAt = edgeAt+repetition, nextAt+repetition
+			}
+			// A vertex between two repetitions has no pattern of its own.
+			var destination tree.GraphElement
+			if step.last {
+				destination, count = hop.Destination, 0
+			}
+			next, reuse := vertex(destination, step.destination, nextAt)
+			edge := graphVariable{alias: graphScanAlias(hop.Edge, &step.edge.GraphElementTable, edgeAt), table: &step.edge.GraphElementTable}
 			left, right := step.endpoints()
 			shareLeft, err := p.builder.graphEdgeUsesVertexRow(p.ctx, p.database, current.table, step.edge, left)
 			if err != nil {
@@ -460,7 +521,7 @@ func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssign
 			if err := bind(hop.Edge, edge, at); err != nil {
 				return nil, err
 			}
-			if err := bind(hop.Destination, next, at+1); err != nil {
+			if err := bind(destination, next, at+1); err != nil {
 				return nil, err
 			}
 			current = next
