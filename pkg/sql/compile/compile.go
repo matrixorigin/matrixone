@@ -2250,7 +2250,11 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 		} else if lookedUp {
 			return c.compileSort(node, left), nil
 		}
-		right, err = c.compilePlanScope(step, node.Children[1], nodes)
+		if c.canPreserveParallelUnionAllBuild(node, nodes[node.Children[1]]) {
+			right, err = c.compileParallelUnionAllInput(step, node.Children[1], nodes)
+		} else {
+			right, err = c.compilePlanScope(step, node.Children[1], nodes)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -6714,14 +6718,33 @@ func canPreserveParallelUnionAllBranches(node *plan.Node) bool {
 		!node.FilterIsBarrier && !nodeHasUserLevelLockFunction(node)
 }
 
+// canPreserveParallelUnionAllBuild reports whether the branches of a UNION ALL
+// on the build side of join may stay apart. Every branch then shuffles its own
+// rows. One merged stream would shuffle the whole build side on one thread. A
+// broadcast join gathers its build side in one place anyway. With workers on
+// other CNs a branch can be bound to the coordinator, outside of the worker set
+// that the shuffle groups pipelines by, so the merged stream stays there.
+func (c *Compile) canPreserveParallelUnionAllBuild(join, build *plan.Node) bool {
+	return join.JoinType == plan.Node_INNER && join.Stats != nil &&
+		join.Stats.HashmapStats != nil && join.Stats.HashmapStats.Shuffle &&
+		canPreserveParallelUnionAllBranches(build) && c.workersAreOnlyCoordinator()
+}
+
+// workersAreOnlyCoordinator reports whether the coordinator is the only CN that
+// works on the query.
+func (c *Compile) workersAreOnlyCoordinator() bool {
+	workers := c.scheduledQueryWorkers()
+	return len(workers) == 1 && workers[0].Route == schedule.WorkerRouteLocal
+}
+
 func (c *Compile) canCompileParallelUnionAllAggregate(node *plan.Node) bool {
 	return !hasSingleStageAggregate(node) &&
 		!plan2.RequiresSingleStageDistinctAgg(node)
 }
 
 // compileParallelUnionAllInput preserves independent UNION ALL branches only
-// for consumers that explicitly request them (currently parallel aggregation
-// and the probe side of INNER JOIN). Ordinary UNION ALL compilation keeps its
+// for consumers that explicitly request them (currently parallel aggregation,
+// the probe side of INNER JOIN and the build side of a shuffled INNER JOIN). Ordinary UNION ALL compilation keeps its
 // established one-stream contract for result, DML, and other consumers.
 func (c *Compile) compileParallelUnionAllInput(
 	step int32,
@@ -10085,6 +10108,17 @@ func (c *Compile) newScopeListForMinusAndIntersect(rs, left, right []*Scope, nod
 	return rs
 }
 
+// mergeShuffleJoinInput merges the pipelines of one join input unless each of
+// them can shuffle its own rows: the output of a join below has one pipeline
+// per worker, and merged into one stream it would be shuffled by one thread.
+// More pipelines than workers would only add channels.
+func (c *Compile) mergeShuffleJoinInput(join *plan.Node, ss []*Scope) []*Scope {
+	if join.JoinType != plan.Node_DEDUP && len(ss) <= int(join.Stats.Dop) && c.workersAreOnlyCoordinator() {
+		return ss
+	}
+	return c.mergeShuffleScopesIfNeeded(ss, true)
+}
+
 func (c *Compile) mergeShuffleScopesIfNeeded(ss []*Scope, force bool) []*Scope {
 	stageNodes := c.shuffleStageNodes(ss)
 	if len(stageNodes) == 1 && !force {
@@ -10367,9 +10401,9 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 		reuse = false
 	}
 	if !reuse {
-		probeScopes = c.mergeShuffleScopesIfNeeded(probeScopes, true)
+		probeScopes = c.mergeShuffleJoinInput(node, probeScopes)
 	}
-	buildScopes = c.mergeShuffleScopesIfNeeded(buildScopes, true)
+	buildScopes = c.mergeShuffleJoinInput(node, buildScopes)
 	if node.JoinType == plan.Node_DEDUP && len(cnlist) > 1 {
 		//merge build side to avoid bugs
 		if !c.IsSingleScope(probeScopes) {
