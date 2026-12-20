@@ -319,6 +319,17 @@ func (lp *localLockTableProxy) lockRemote(
 		lp.remote.lock(ctx, txn, rows, options, cb)
 		return
 	}
+	// Mark attempts before dispatch: an owner batch may grant some rows even
+	// when another row makes the request fail. This metadata is only a
+	// conservative handoff preference; direct-grant settlement still uses the
+	// confirmed proxyOwnerKeys recorded by the callback below.
+	lp.mu.Lock()
+	for _, row := range rows {
+		if v := lp.mu.holders[util.UnsafeBytesToString(row)]; v != nil {
+			v.markOwnerAttempt(txn)
+		}
+	}
+	lp.mu.Unlock()
 	lp.remote.lock(ctx, txn, rows, options, func(r pb.Result, e error) {
 		if e == nil {
 			h.recordProxyOwnerKeys(table, rows)
@@ -505,7 +516,7 @@ func (lp *localLockTableProxy) releaseLocks(
 		row := util.UnsafeBytesToString(key)
 		if v, ok := lp.mu.holders[row]; ok {
 			isHolder := lp.isRemoteHolderLocked(row, txn.txnID)
-			replacement, found := v.lastExcept(txn)
+			replacement, found := lp.handoffReplacement(txn, v)
 			if !found {
 				return true
 			}
@@ -686,6 +697,9 @@ type sharedOps struct {
 	result   pb.Result
 	txns     []*activeTxn
 	waiters  []*waiter
+	// ownerAttempts conservatively tracks direct-route attempts, including
+	// failed or partially applied batches, for handoff target selection.
+	ownerAttempts map[*activeTxn]struct{}
 }
 
 func (s *sharedOps) reject() {
@@ -737,6 +751,7 @@ func (s *sharedOps) done(r pb.Result, err error, logger *log.MOLogger) {
 	clear(s.txns[kept:])
 	s.txns = s.txns[:kept]
 	s.waiters = s.waiters[:kept]
+	s.pruneOwnerAttempts()
 	if cacheable {
 		s.result = r
 	}
@@ -744,6 +759,51 @@ func (s *sharedOps) done(r pb.Result, err error, logger *log.MOLogger) {
 
 func (s *sharedOps) isEmpty() bool {
 	return len(s.txns) == 0
+}
+
+// handoffReplacement prefers a reader that has never attempted the direct
+// owner route. Failed and partially applied attempts count too, so uncertain
+// ownership cannot make a reader look like a clean representative. Keeping a
+// clean reader as the representative preserves the cached cohort at the owner.
+func (lp *localLockTableProxy) handoffReplacement(
+	txn *activeTxn,
+	ops *sharedOps,
+) ([]byte, bool) {
+	replacement, found := ops.lastExcept(txn)
+	if !found || replacement == nil {
+		return replacement, found
+	}
+	for idx := len(ops.txns) - 1; idx >= 0; idx-- {
+		candidate := ops.txns[idx]
+		if candidate == txn || ops.hasOwnerAttempt(candidate) {
+			continue
+		}
+		return candidate.txnID, true
+	}
+	return replacement, found
+}
+
+func (s *sharedOps) markOwnerAttempt(txn *activeTxn) {
+	if !slices.Contains(s.txns, txn) {
+		return
+	}
+	if s.ownerAttempts == nil {
+		s.ownerAttempts = make(map[*activeTxn]struct{})
+	}
+	s.ownerAttempts[txn] = struct{}{}
+}
+
+func (s *sharedOps) hasOwnerAttempt(txn *activeTxn) bool {
+	_, ok := s.ownerAttempts[txn]
+	return ok
+}
+
+func (s *sharedOps) pruneOwnerAttempts() {
+	for txn := range s.ownerAttempts {
+		if !slices.Contains(s.txns, txn) {
+			delete(s.ownerAttempts, txn)
+		}
+	}
 }
 
 func (s *sharedOps) lastExcept(txn *activeTxn) ([]byte, bool) {
@@ -798,6 +858,9 @@ func (s *sharedOps) remove(txn *activeTxn) bool {
 	clear(s.waiters[len(newWaiters):])
 	s.txns = newTxns
 	s.waiters = newWaiters
+	if found {
+		s.pruneOwnerAttempts()
+	}
 	return found
 }
 
@@ -820,4 +883,5 @@ func (s *sharedOps) rollbackRegistration(txn *activeTxn, representative bool) bo
 func (s *sharedOps) removeAt(i int) {
 	s.txns = slices.Delete(s.txns, i, i+1)
 	s.waiters = slices.Delete(s.waiters, i, i+1)
+	s.pruneOwnerAttempts()
 }

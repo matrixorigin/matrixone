@@ -1625,6 +1625,173 @@ func TestProxyHandoffToExistingOwnerHolder(t *testing.T) {
 	}
 }
 
+func TestProxyPromotionAfterHandoffWithCachedPeer(t *testing.T) {
+	const table = uint64(29)
+	rows := [][]byte{[]byte("100")}
+	leader, peer, follower, other := newTestTxnID(1), newTestTxnID(2), newTestTxnID(3), newTestTxnID(5)
+	ownerExclusive := make(chan struct{})
+	var exclusiveOnce sync.Once
+	observe := func(s *service) {
+		if s.cfg.ServiceID == "client" {
+			s.cfg.EnableRemoteLocalProxy = true
+			s.cfg.TxnIterFunc = func(visit func([]byte) bool) {
+				if visit(leader) && visit(peer) {
+					visit(follower)
+				}
+			}
+			return
+		}
+		s.option.serverOpts = append(s.option.serverOpts, WithServerMessageFilter(func(req *pb.Request) bool {
+			if req.Method == pb.Method_Lock && req.LockTable.Table == table &&
+				string(req.Lock.TxnID) == string(follower) &&
+				req.Lock.Options.Mode == pb.LockMode_Exclusive {
+				exclusiveOnce.Do(func() { close(ownerExclusive) })
+			}
+			return true
+		}))
+	}
+	runLockServiceTests(t, []string{"owner", "client"}, func(_ *lockTableAllocator, ss []*service) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		owner, client := ss[0], ss[1]
+		shared := newTestRowSharedOptions()
+		unlock := func(s *service, id []byte) {
+			require.NoError(t, s.Unlock(context.Background(), id, timestamp.Timestamp{}))
+		}
+
+		_, err := owner.Lock(ctx, table, rows, other, shared)
+		require.NoError(t, err)
+		unlock(owner, other)
+		_, err = client.Lock(ctx, table, rows, leader, shared)
+		require.NoError(t, err)
+		defer unlock(client, leader)
+		_, err = client.Lock(ctx, table, rows, peer, shared)
+		require.NoError(t, err)
+		defer unlock(client, peer)
+		_, err = client.Lock(ctx, table, rows, follower, shared)
+		require.NoError(t, err)
+		defer unlock(client, follower)
+		bypass := shared
+		bypass.BypassLocalProxy = true
+		_, err = client.Lock(ctx, table, rows, follower, bypass)
+		require.NoError(t, err)
+
+		// The last registered reader already has a direct grant. Handing the
+		// cached cohort to it must not strand the other cached reader when the
+		// direct holder later promotes through client.Lock.
+		unlock(client, leader)
+		local := owner.tableGroups.get(0, table).(*localLockTable)
+		promoted := make(chan error, 1)
+		waitCtx, stop := context.WithCancel(ctx)
+		go func() {
+			defer close(promoted)
+			_, err := client.Lock(waitCtx, table, rows, follower, newTestRowExclusiveOptions())
+			promoted <- err
+		}()
+		defer func() {
+			stop()
+			for range promoted {
+			}
+		}()
+		select {
+		case err := <-promoted:
+			t.Fatalf("promotion returned before owner dispatch while peer held the cached cohort: %v", err)
+		case <-ownerExclusive:
+		case <-ctx.Done():
+			t.Fatal("exclusive request did not reach the owner")
+		}
+		unlock(client, peer)
+		select {
+		case err := <-promoted:
+			require.NoError(t, err)
+		case <-ctx.Done():
+			t.Fatal("releasing the cached peer did not wake the promotion")
+		}
+		require.NoError(t, local.getLock(ctx, rows[0], pb.WaitTxn{}, func(lock Lock) {
+			require.False(t, lock.isShared())
+		}))
+		requireOwnerLedgerRows(t, owner, table, follower, rows)
+		unlock(client, follower)
+		checkLock(t, local, rows[0], nil, nil, nil)
+	}, observe)
+}
+
+type failedDirectProxyLockTable struct {
+	immediateProxyLockTable
+}
+
+func (t *failedDirectProxyLockTable) lock(
+	ctx context.Context,
+	txn *activeTxn,
+	rows [][]byte,
+	opts LockOptions,
+	cb func(pb.Result, error),
+) {
+	if opts.shared == nil {
+		cb(pb.Result{}, errors.New("injected direct batch failure"))
+		return
+	}
+	t.immediateProxyLockTable.lock(ctx, txn, rows, opts, cb)
+}
+
+func TestHandoffReplacementConsidersFailedOwnerAttempt(t *testing.T) {
+	ctx := t.Context()
+	remote := &failedDirectProxyLockTable{immediateProxyLockTable{
+		bind: pb.LockTable{ServiceID: "remote", Table: 30, Valid: true, Version: 1},
+	}}
+	proxy := newLockTableProxy("local", remote, getLogger("")).(*localLockTableProxy)
+	leader := newActiveTxn([]byte("leader"), "leader", newFixedSlicePool(8), "")
+	clean := newActiveTxn([]byte("clean"), "clean", newFixedSlicePool(8), "")
+	attempted := newActiveTxn([]byte("attempted"), "attempted", newFixedSlicePool(8), "")
+	t.Cleanup(func() {
+		reuse.Free(leader, nil)
+		reuse.Free(clean, nil)
+		reuse.Free(attempted, nil)
+	})
+	rows := [][]byte{{1}, {2}}
+	shared := LockOptions{LockOptions: newTestRowSharedOptions()}
+	for _, txn := range []*activeTxn{leader, clean, attempted} {
+		txn.Lock()
+		proxy.lock(ctx, txn, rows[:1], shared, func(_ pb.Result, err error) { require.NoError(t, err) })
+		txn.Unlock()
+	}
+
+	attempted.Lock()
+	var directErr error
+	proxy.lock(ctx, attempted, rows, shared, func(_ pb.Result, err error) { directErr = err })
+	attempted.Unlock()
+	require.Error(t, directErr)
+
+	proxy.mu.Lock()
+	ops := proxy.mu.holders[string(rows[0])]
+	require.True(t, ops.hasOwnerAttempt(attempted))
+	replacement, found := proxy.handoffReplacement(leader, ops)
+	require.True(t, found)
+	require.Equal(t, clean.txnID, replacement)
+	ops.remove(attempted)
+	require.False(t, ops.hasOwnerAttempt(attempted))
+	proxy.mu.Unlock()
+}
+
+func TestSharedOpsDonePrunesOwnerAttempts(t *testing.T) {
+	txn := newActiveTxn([]byte("canceled"), "canceled", newFixedSlicePool(8), "")
+	t.Cleanup(func() { reuse.Free(txn, nil) })
+	w := acquireWaiter(pb.WaitTxn{TxnID: txn.txnID}, "test done compaction", getLogger(""))
+	defer w.close("test done compaction", getLogger(""))
+	ops := &sharedOps{
+		txns:    []*activeTxn{txn},
+		waiters: []*waiter{w},
+	}
+	ops.markOwnerAttempt(txn)
+
+	// A non-blocking waiter cannot be notified, so done compacts its
+	// registration away even when the cached acquisition itself succeeded.
+	ops.done(pb.Result{SharedRow: true}, nil, getLogger(""))
+	require.Empty(t, ops.txns)
+	require.Empty(t, ops.waiters)
+	require.Empty(t, ops.ownerAttempts)
+}
+
 func TestHandoffDeduplicatesSourceLedger(t *testing.T) {
 	const table = uint64(22)
 	for _, staged := range []bool{false, true} {
