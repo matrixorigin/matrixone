@@ -168,7 +168,7 @@ func (p *graphPatternPlanner) resolvePositions(ctx context.Context) error {
 		pos := graphPosition{labels: el.Labels}
 		var err error
 		if edge {
-			pos.edges, err = graphLabelUnion(ctx, el.Labels, p.graph.edges, nil, "edge", budget)
+			pos.edges, err = graphLabelUnion(ctx, el.Labels, p.graph.edges, p.graph.allEdges, "edge", budget)
 		} else {
 			pos.vertices, err = graphLabelUnion(ctx, el.Labels, p.graph.vertices, p.graph.allVertices, "vertex", budget)
 		}
