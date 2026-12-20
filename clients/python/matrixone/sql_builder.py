@@ -88,8 +88,15 @@ class MatrixOneSQLBuilder:
         return self
 
     # SELECT clause methods
+    def _require_select(self) -> None:
+        if self._query_type != "SELECT":
+            raise ValueError(
+                f"Cannot add SELECT columns to {self._query_type}. Call reset() before starting a SELECT."
+            )
+
     def select(self, *columns: Union[str, List[str]]) -> "MatrixOneSQLBuilder":
         """Add SELECT columns"""
+        self._require_select()
         for col in columns:
             if isinstance(col, list):
                 self._select_columns.extend(col)
@@ -99,6 +106,7 @@ class MatrixOneSQLBuilder:
 
     def select_all(self) -> "MatrixOneSQLBuilder":
         """Select all columns (*)"""
+        self._require_select()
         self._select_columns = ["*"]
         return self
 
@@ -110,6 +118,7 @@ class MatrixOneSQLBuilder:
         alias: str = "distance",
     ) -> "MatrixOneSQLBuilder":
         """Add vector distance calculation to SELECT"""
+        self._require_select()
         vector_str = "[" + ",".join(map(str, query_vector)) + "]"
         token = sql_string_token(vector_str, context='Vector')
         distance_expr = f"{distance_func.value}({vector_column}, {token}) as {alias}"
