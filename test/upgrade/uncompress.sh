@@ -2,7 +2,7 @@
 # Run on an isolated cluster. See docs/cn/uncompress_upgrade_42.md.
 set -euo pipefail
 
-phase=${1:?expected seed, upgrade, reencode or verify followed by mysql client options}
+phase=${1:?expected seed, upgrade, stable, reencode or verify followed by mysql client options}
 shift
 client=(mysql "$@" --batch --raw --skip-column-names)
 sql() { "${client[@]}" -D uncompress_upgrade -e "$1"; }
@@ -47,8 +47,8 @@ create_keys() {
 rebuild_keys() {
     local table=$1
     # Require a real change in the writer, including on a zlib-to-zlib switch.
-    expect "SELECT COUNT(*) FROM $table WHERE id=1 AND n<>OCTET_LENGTH(COMPRESS(s))
-            AND h<>HEX(COMPRESS(s))" 1
+    expect "SELECT COUNT(*) FROM $table WHERE id=1 AND (n<>OCTET_LENGTH(COMPRESS(s))
+            OR h<>HEX(COMPRESS(s)))" 1
     sql "UPDATE $table SET s=s;
          ALTER TABLE $table DROP INDEX uk_n;
          ALTER TABLE $table DROP INDEX ix_h;
@@ -74,6 +74,26 @@ check_keys() {
     grep -F 'ERROR 1062 ' <<<"$failure"
     expect "SELECT id FROM $table ORDER BY id" 1
 }
+
+# Every phase except seed writes to the upgraded cluster, including verify.
+case $phase in
+    upgrade|stable|reencode|verify)
+        # SQL accepts connections before the 4.2 catalog upgrade finishes.
+        # Wait for the target (v4_0_6 offset 11) before changing any rows.
+        deadline=$((SECONDS + 120))
+        while [[ $SECONDS -lt $deadline ]]; do
+            state=$(sql "SELECT state FROM mo_catalog.mo_version
+                         WHERE version='4.0.6' AND version_offset>=11
+                         ORDER BY version_offset DESC LIMIT 1")
+            [[ $state == 2 ]] && break
+            sleep 1
+        done
+        if [[ ${state:-} != 2 ]]; then
+            echo "4.2 catalog upgrade not ready (state=${state:-missing})" >&2
+            exit 1
+        fi
+        ;;
+esac
 
 case $phase in
     seed)
@@ -130,13 +150,21 @@ case $phase in
         rebuild_keys encoded_virtual
         create_keys encoded_fresh STORED
         ;;
+    stable)
+        # Changing the Go toolchain alone must leave existing keys usable.
+        expect "SELECT HEX(COMPRESS('Hello'))" 05000000789CF248CDC9C907040000FFFF058C01F5
+        for table in encoded_stored encoded_virtual encoded_fresh; do
+            expect "SELECT id FROM $table IGNORE INDEX (uk_n, ix_h)
+                    WHERE id=1 AND n=21 AND h=HEX(COMPRESS(s))" 1
+        done
+        ;;
     reencode)
         for table in encoded_stored encoded_virtual encoded_fresh; do
             rebuild_keys "$table"
         done
         ;;
     verify) ;;
-    *) echo 'expected seed, upgrade, reencode or verify' >&2; exit 2 ;;
+    *) echo 'expected seed, upgrade, stable, reencode or verify' >&2; exit 2 ;;
 esac
 
 expect 'SELECT n FROM frames IGNORE INDEX (ix_n) ORDER BY id' $'40000\n3\nNULL\nNULL\n40000'
