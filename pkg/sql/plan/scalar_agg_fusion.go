@@ -125,12 +125,7 @@ func (builder *QueryBuilder) scalarAggInput(agg *planpb.Node) (*planpb.Node, boo
 		return nil, false
 	}
 	scan := builder.qry.Nodes[agg.Children[0]]
-	if scan.NodeType != planpb.Node_TABLE_SCAN || len(scan.Children) != 0 ||
-		len(scan.BindingTags) != 1 || scan.ObjRef == nil || scan.TableDef == nil ||
-		!scalarAggPlainNode(scan) || scan.ParentObjRef != nil ||
-		scan.IndexReaderParam != nil || scan.ClusterTable != nil || scan.ExternScan != nil ||
-		(scan.TableDef.TableType != "" && scan.TableDef.TableType != catalog.SystemOrdinaryRel) ||
-		scan.ObjRef.SchemaName == catalog.MO_CATALOG {
+	if !scalarAggBaseScan(scan) {
 		return nil, false
 	}
 	for _, filter := range scan.FilterList {
@@ -159,6 +154,15 @@ func (builder *QueryBuilder) scalarAggInput(agg *planpb.Node) (*planpb.Node, boo
 		}
 	}
 	return scan, true
+}
+
+func scalarAggBaseScan(scan *planpb.Node) bool {
+	return scan.NodeType == planpb.Node_TABLE_SCAN && len(scan.Children) == 0 &&
+		len(scan.BindingTags) == 1 && scan.ObjRef != nil && scan.TableDef != nil &&
+		scalarAggPlainNode(scan) && scan.ParentObjRef == nil &&
+		scan.IndexReaderParam == nil && scan.ClusterTable == nil && scan.ExternScan == nil &&
+		(scan.TableDef.TableType == "" || scan.TableDef.TableType == catalog.SystemOrdinaryRel) &&
+		scan.ObjRef.SchemaName != catalog.MO_CATALOG
 }
 
 // Require every column to belong to the admitted base scan. In particular an
