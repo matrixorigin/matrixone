@@ -2728,9 +2728,9 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
-	// Only the internal CHAR USING overload can raise a conversion warning.
+	// Both CONVERT USING and CHAR USING can raise conversion warnings.
 	// Enable the plan's attempt-scoped diagnostics even for a plain SELECT.
-	if strings.EqualFold(funcName, "convert") && len(astExpr.Exprs) == 3 && b.builder != nil && b.builder.qry != nil {
+	if strings.EqualFold(funcName, "convert") && b.builder != nil && b.builder.qry != nil {
 		b.builder.qry.WarningExpressionCount++
 	}
 	if strings.EqualFold(funcName, defines.IvfExactPkInName) {

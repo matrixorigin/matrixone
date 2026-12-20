@@ -1346,7 +1346,7 @@ func TestCharUsingEnablesQueryWarnings(t *testing.T) {
 		count uint32
 	}{
 		{"select hex(char(65,255,66 using utf8mb4))", 1},
-		{"select hex(convert(char(65,255,66) using utf8mb4))", 0},
+		{"select hex(convert(char(65,255,66) using utf8mb4))", 1},
 		{"select hex(char(65,255,66))", 0},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {

@@ -4123,14 +4123,6 @@ func (op *opBuiltInRand) builtInRand(parameters []*vector.Vector, result vector.
 }
 
 func builtInConvertUsingCharset(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return convertUsingCharset(parameters, result, proc, length, selectList, false)
-}
-
-func builtInCharUsingCharset(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return convertUsingCharset(parameters, result, proc, length, selectList, true)
-}
-
-func convertUsingCharset(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList, charUsing bool) error {
 	result.UseOptFunctionParamFrame(len(parameters))
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
@@ -4167,31 +4159,23 @@ func convertUsingCharset(parameters []*vector.Vector, result vector.FunctionResu
 			continue
 		}
 
-		if charUsing {
-			if name, prefix := charUTF8Prefix(value, charset); prefix < len(value) {
-				if proc != nil {
-					if warnings := proc.GetWarningDiagnosticBatch(); warnings != nil {
-						invalid := value[prefix:min(len(value), prefix+3)]
-						warnings.AddWarning(moerr.ER_INVALID_CHARACTER_STRING, func() string {
-							return fmt.Sprintf("Invalid %s character string: '%X'", name, invalid)
-						})
-					}
+		if name, prefix := charUTF8Prefix(value, charset); prefix < len(value) {
+			if proc != nil {
+				if warnings := proc.GetWarningDiagnosticBatch(); warnings != nil {
+					invalid := value[prefix:min(len(value), prefix+3)]
+					warnings.AddWarning(moerr.ER_INVALID_CHARACTER_STRING, func() string {
+						return fmt.Sprintf("Invalid %s character string: '%X'", name, invalid)
+					})
 				}
-				if isStrictSqlMode(proc) {
-					if err := rs.AppendMustNullForBytesResult(); err != nil {
-						return err
-					}
-					continue
+			}
+			if isStrictSqlMode(proc) {
+				if err := rs.AppendMustNullForBytesResult(); err != nil {
+					return err
 				}
-				value = value[:prefix]
+				continue
 			}
-		} else if isUTF8Charset(charset) && !utf8.Valid(value) {
-			if err := rs.AppendMustNullForBytesResult(); err != nil {
-				return err
-			}
-			continue
+			value = value[:prefix]
 		}
-
 		if err := rs.AppendMustBytesValue(value); err != nil {
 			return err
 		}
@@ -4221,10 +4205,6 @@ func charUTF8Prefix(value, charset []byte) (name string, prefix int) {
 		prefix += size
 	}
 	return name, prefix
-}
-
-func isUTF8Charset(charset []byte) bool {
-	return strings.EqualFold(string(charset), "utf8") || strings.EqualFold(string(charset), "utf8mb4")
 }
 
 func builtInToUpper(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
