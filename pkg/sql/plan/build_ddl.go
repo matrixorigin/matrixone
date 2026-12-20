@@ -76,11 +76,14 @@ func getViewSecurityTypeFromContext(ctx CompilerContext) string {
 	return "DEFINER"
 }
 
-func getRestoreViewLegacyRightJoinUsingStar(ctx CompilerContext) bool {
-	if provider, ok := ctx.(interface{ GetRestoreViewLegacyRightJoinUsingStar() bool }); ok {
-		return provider.GetRestoreViewLegacyRightJoinUsingStar()
+func restoreViewBindingMode(ctx CompilerContext) (mode viewBindingMode) {
+	if provider, ok := ctx.(interface{ GetRestoreViewLegacyEpoch() bool }); ok {
+		mode.legacyEpoch = provider.GetRestoreViewLegacyEpoch()
 	}
-	return false
+	if provider, ok := ctx.(interface{ GetRestoreViewLegacyRightJoinUsingStar() bool }); ok {
+		mode.legacyRightJoinUsingStar = provider.GetRestoreViewLegacyRightJoinUsingStar()
+	}
+	return mode
 }
 
 func parserSQLModeFromContext(ctx CompilerContext) *string {
@@ -237,8 +240,8 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 		return nil
 	}
 
-	legacyRightJoinUsingStar := getRestoreViewLegacyRightJoinUsingStar(ctx)
-	stmtPlan, err := bindAndOptimizeSelectQueryWithValidator(plan.Query_SELECT, ctx, viewSelectSource(stmt), false, true, false, legacyRightJoinUsingStar, validate)
+	mode := restoreViewBindingMode(ctx)
+	stmtPlan, err := bindAndOptimizeSelectQueryWithValidator(plan.Query_SELECT, ctx, viewSelectSource(stmt), false, true, false, mode, validate)
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +295,8 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 		DefaultDatabase:         ctx.DefaultDatabase(),
 		SQLMode:                 sqlMode,
 		SecurityType:            getViewSecurityTypeFromContext(ctx),
-		RightJoinUsingStarOrder: !legacyRightJoinUsingStar,
+		RightJoinUsingStarOrder: !mode.legacyRightJoinUsingStar,
+		FreshEpochSemantics:     !mode.legacyEpoch,
 	})
 	if err != nil {
 		return nil, err
@@ -438,7 +442,7 @@ func viewSelectSource(stmt *tree.Select) *tree.Select {
 // snapshot to discover dependency edges. Only the edges leave this builder.
 func CollectRestoreViewDependencies(ctx CompilerContext, stmt *tree.CreateView, restoreSnapshot *Snapshot, resolveSubscription func(string) (*SubscriptionMeta, error)) ([]string, error) {
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, true)
-	builder.legacyRightJoinUsingStar = getRestoreViewLegacyRightJoinUsingStar(ctx)
+	builder.viewBindingMode = restoreViewBindingMode(ctx)
 	if IsSnapshotValid(restoreSnapshot) {
 		builder.viewDependencySnapshot = restoreSnapshot
 		builder.resolveRestoreViewSubscription = resolveSubscription

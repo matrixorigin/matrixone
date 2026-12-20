@@ -2215,6 +2215,10 @@ func (c *Compile) populateCreatedTable(qry *plan.CreateTable, isTemp bool, dbNam
 			oldCtx := c.proc.Ctx
 			// CTAS follow-up SQL needs frontend session for temp-table alias resolution.
 			ctxWithSession := attachInternalExecutorSession(c.proc.Ctx, c.proc.GetSession())
+			// Carry the caller's immutable FOUND_ROWS() seed (including
+			// procedure-private state) into CTAS SELECT without publishing
+			// child counts back.
+			ctxWithSession = attachInternalExecutorFoundRows(ctxWithSession, c.proc.GetFoundRows())
 			// 传递外层源查询的有效规则，不从诊断 SQL 重建策略。
 			ctxWithSession = attachInternalExecutorRewriteOption(ctxWithSession, c.ctasRewriteOption())
 			database := c.db

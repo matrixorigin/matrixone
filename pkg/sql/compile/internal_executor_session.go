@@ -24,6 +24,7 @@ import (
 type internalExecutorSessionKey struct{}
 type internalExecutorRewriteOptionKey struct{}
 type internalExecutorWarningsKey struct{}
+type internalExecutorFoundRowsKey struct{}
 
 // internalExecutorPrivilegeCheckKey toggles internal SQL auth behavior:
 // absent -> bypass as internal executor; present -> run normal auth checks.
@@ -70,6 +71,20 @@ func getInternalExecutorWarnings(ctx context.Context) *process.WarningDiagnostic
 	}
 	warnings, _ := ctx.Value(internalExecutorWarningsKey{}).(*process.WarningDiagnosticBatch)
 	return warnings
+}
+
+// CTAS population executes in a child top process. Forward the parent's
+// immutable FOUND_ROWS() seed without publishing child counts back.
+func attachInternalExecutorFoundRows(ctx context.Context, foundRows uint64) context.Context {
+	return context.WithValue(ctx, internalExecutorFoundRowsKey{}, foundRows)
+}
+
+func getInternalExecutorFoundRows(ctx context.Context) (uint64, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	foundRows, ok := ctx.Value(internalExecutorFoundRowsKey{}).(uint64)
+	return foundRows, ok
 }
 
 // 规则 AST 由调用方持有，只在本次 CTAS 的同步内部执行中传递，
