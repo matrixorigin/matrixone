@@ -199,7 +199,7 @@ func (external *External) Prepare(proc *process.Process) error {
 	}
 	name2ColIndex := make(map[string]int32, len(param.Cols))
 	for i, col := range param.Cols {
-		name2ColIndex[col.Name] = int32(i)
+		name2ColIndex[strings.ToLower(col.Name)] = int32(i)
 	}
 	tableDef := &plan.TableDef{Name2ColIndex: name2ColIndex}
 	param.Filter.columnMap, _, _, _ = plan2.GetColumnsByExpr(

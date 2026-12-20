@@ -408,6 +408,8 @@ func appendIcebergDMLMetadataProjection(ctx context.Context, query *plan.Query, 
 		return nil, moerr.NewInvalidInput(ctx, "Iceberg DML scan does not match its write target")
 	}
 	scan.ExtraOptions = icebergapi.DMLTargetScanPlanExtraOptions
+	// The filters of the scan refer to these columns by position.
+	filterCols := scan.TableDef.Cols
 	if preserveTableColumns {
 		ensureIcebergDMLScanProjectsTableColumns(scan, icebergDMLRootTargetTableDef(root))
 	}
@@ -422,7 +424,7 @@ func appendIcebergDMLMetadataProjection(ctx context.Context, query *plan.Query, 
 		}
 		scan.ExternScan.TbColToDataCol[col.Name] = int32(len(scan.ExternScan.TbColToDataCol))
 	}
-	rewriteIcebergDMLScanFilterColumnRefs(scan)
+	rewriteIcebergDMLScanFilterColumnRefs(scan, filterCols)
 
 	colsOnPath := projection.Cols
 	if preserveTableColumns {
@@ -493,32 +495,35 @@ func ensureIcebergDMLScanProjectsTableColumns(scan *plan.Node, targetTableDef *p
 	}
 }
 
-func rewriteIcebergDMLScanFilterColumnRefs(scan *plan.Node) {
+// rewriteIcebergDMLScanFilterColumnRefs moves the filters of the scan from the
+// positions in filterCols to those in the current columns of the scan.
+func rewriteIcebergDMLScanFilterColumnRefs(scan *plan.Node, filterCols []*plan.ColDef) {
 	if scan == nil || scan.TableDef == nil {
 		return
 	}
 	for _, expr := range scan.FilterList {
-		rewriteIcebergDMLExprColumnRefs(expr, scan.TableDef)
+		rewriteIcebergDMLExprColumnRefs(expr, filterCols, scan.TableDef)
 	}
 	for _, expr := range scan.BlockFilterList {
-		rewriteIcebergDMLExprColumnRefs(expr, scan.TableDef)
+		rewriteIcebergDMLExprColumnRefs(expr, filterCols, scan.TableDef)
 	}
 }
 
-func rewriteIcebergDMLExprColumnRefs(expr *plan.Expr, tableDef *plan.TableDef) {
+func rewriteIcebergDMLExprColumnRefs(expr *plan.Expr, filterCols []*plan.ColDef, tableDef *plan.TableDef) {
 	if expr == nil || tableDef == nil {
 		return
 	}
 	if col := expr.GetCol(); col != nil {
-		name := icebergDMLUnqualifiedColumnName(col.GetName())
-		if pos := icebergDMLScanColumnPosition(tableDef, name, -1); pos >= 0 {
-			col.ColPos = pos
+		// Take the name from the column definition. The name of the reference
+		// has an alias, and the alias and the column may both contain dots.
+		if col.ColPos >= 0 && int(col.ColPos) < len(filterCols) && filterCols[col.ColPos] != nil {
+			col.ColPos = icebergDMLScanColumnPosition(tableDef, filterCols[col.ColPos].Name, col.ColPos)
 		}
 		return
 	}
 	if fn := expr.GetF(); fn != nil {
 		for _, arg := range fn.GetArgs() {
-			rewriteIcebergDMLExprColumnRefs(arg, tableDef)
+			rewriteIcebergDMLExprColumnRefs(arg, filterCols, tableDef)
 		}
 	}
 }

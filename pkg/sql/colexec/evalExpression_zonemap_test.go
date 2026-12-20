@@ -618,6 +618,44 @@ func TestEvaluateFilterByZoneMapRoundOverflowCleanup(t *testing.T) {
 	}
 }
 
+// A column without an entry in the column map could not be resolved. Nothing is
+// known about it, and column 0 must not stand in for it.
+func TestEvaluateFilterByZoneMapUnresolvedColumn(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	typ := plan.Type{Id: int32(types.T_varchar), Width: 64}
+	col := func(pos int32) *plan.Expr {
+		return &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: pos}}}
+	}
+	bind := func(name string, args ...*plan.Expr) *plan.Expr { return bindZoneMapFunction(t, proc, name, args...) }
+	literal := plan2.MakePlan2StringConstExprWithType("z")
+	// The block holds "a" in column 0, and no NULLs.
+	resolved, unresolved := bind("=", col(0), literal), bind("=", col(1), literal)
+	for _, tc := range []struct {
+		name string
+		expr *plan.Expr
+		want bool
+	}{
+		{"resolved", resolved, false},
+		{"equality", unresolved, true},
+		{"range", bind(">", col(1), literal), true},
+		{"is null", bind("isnull", col(1)), true},
+		{"is not null", bind("isnotnull", col(1)), true},
+		{"and", bind("and", unresolved, resolved), false},
+		{"or", bind("or", unresolved, resolved), true},
+		{"between columns", bind("=", col(0), col(1)), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expr := plan2.DeepCopyExpr(tc.expr)
+			zms, vecs := makeZoneMapEvalScratch(expr)
+			for range 2 { // the scratch is reused from block to block
+				require.Equal(t, tc.want, colexec.EvaluateFilterByZoneMap(
+					proc.Ctx, proc, expr, makeVarcharBlockMeta("a"), map[int]int{0: 0}, zms, vecs))
+			}
+		})
+	}
+}
+
 func makeVarcharBlockMeta(values ...string) objectio.BlockObject {
 	dataMeta := objectio.BuildMetaData(1, 1)
 	meta := dataMeta.GetBlockMeta(0)
