@@ -208,5 +208,21 @@ func (p *graphPatternPlanner) resolvePositions(ctx context.Context) error {
 			}
 		}
 	}
+	for _, path := range p.pattern.Paths {
+		if path.Variable == nil {
+			continue
+		}
+		name := path.Variable.Compare()
+		if p.domains[name] != nil {
+			return moerr.NewInvalidInputf(ctx, "graph variable %s is used as both a path and an element", name)
+		}
+		if p.paths[name] {
+			return moerr.NewInvalidInputf(ctx, "graph path variable %s is declared more than once", name)
+		}
+		if p.paths == nil {
+			p.paths = make(map[string]bool)
+		}
+		p.paths[name] = true
+	}
 	return nil
 }

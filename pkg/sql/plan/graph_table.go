@@ -132,9 +132,6 @@ func graphTableImplicitNames(tables tree.TableExprs) map[*tree.AliasedTableExpr]
 func checkGraphTableSubset(ctx context.Context, g *tree.GraphTable) error {
 	for i := range g.Paths {
 		path := &g.Paths[i]
-		if path.Variable != nil {
-			return moerr.NewNotSupported(ctx, "GRAPH_TABLE path variables")
-		}
 		for _, hop := range path.Hops {
 			if err := checkGraphQuantifier(ctx, hop.Quantifier); err != nil {
 				return err
@@ -195,10 +192,12 @@ type graphVariable struct {
 }
 
 // graphScope resolves property references of the graph variables visible to
-// an expression. domains holds every named variable of the pattern.
+// an expression. domains holds every named variable of the pattern, and lengths
+// the length of every path variable once all paths are complete.
 type graphScope struct {
 	vars    map[string]graphVariable
 	domains map[string]*graphVariableDomain
+	lengths map[string]tree.Expr
 }
 
 func newGraphScope(domains map[string]*graphVariableDomain) graphScope {
@@ -226,6 +225,14 @@ func (v graphBranchValues) property(name *tree.UnresolvedName) (tree.Expr, error
 
 func (v graphBranchValues) propertyExists(variable, property string) (tree.Expr, error) {
 	return v.scope.propertyExists(v.ctx, variable, property)
+}
+
+func (v graphBranchValues) pathLength(path string) (tree.Expr, error) {
+	length, complete := v.scope.lengths[path]
+	if !complete {
+		return nil, graphElementPathError(v.ctx, path)
+	}
+	return length, nil
 }
 
 // matchNumber is unreachable: MATCHNUM puts the plan over the union of
