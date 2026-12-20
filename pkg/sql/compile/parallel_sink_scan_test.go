@@ -136,7 +136,10 @@ func TestMaterializedScanIsSerial(t *testing.T) {
 		{"full join without equality, probe side", []*plan.Node{join(plan.Node_OUTER, less, 0, 1)}, true},
 		{"full join without equality, build side", []*plan.Node{join(plan.Node_OUTER, less, 1, 0)}, false},
 		{"window below such a join", []*plan.Node{over(plan.Node_WINDOW, 0), join(plan.Node_OUTER, less, 2, 1)}, true},
-		{"group by below such a join", []*plan.Node{over(plan.Node_AGG, 0), join(plan.Node_OUTER, less, 2, 1)}, false},
+		// A group by can keep several workers up to the join.
+		{"group by below such a join", []*plan.Node{over(plan.Node_AGG, 0), join(plan.Node_OUTER, less, 2, 1)}, true},
+		{"sort below such a join", []*plan.Node{ordered(over(plan.Node_SORT, 0)), join(plan.Node_OUTER, less, 2, 1)}, true},
+		{"group by above such a join", []*plan.Node{join(plan.Node_OUTER, less, 0, 1), over(plan.Node_AGG, 2)}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, query := newSinkScanTestCompile(t, materialized.CTESinkOption, 100*objectio.BlockMaxRows)

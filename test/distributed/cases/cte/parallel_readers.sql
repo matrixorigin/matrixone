@@ -21,6 +21,7 @@ with x as (select k, v, count(*) c from t group by k, v) select count(*), sum(a.
 -- @regex("Sink Scan", true)
 explain with x as (select id, uuid() u from t where v < 90) select count(*), count(a.id), count(b.m) from x a full outer join (select min(id) m from x) b on a.id < b.m;
 with x as (select id, uuid() u from t where v < 90) select count(*), count(a.id), count(b.m), max(a.w) from (select id, sum(id) over () w from x) a full outer join (select min(id) m from x) b on a.id < b.m;
+with x as (select id, uuid() u from t where v < 90) select count(*), count(a.id), count(b.m) from (select id, count(*) c from x group by id) a full outer join (select min(id) m from x) b on a.id < b.m;
 with x as (select id, uuid() u from t where v < 90) select count(*), count(a.id), count(b.m) from x a full outer join (select min(id) m from x) b on a.id < b.m;
 -- UUID() is there to share the CTE in a prepared statement too.
 prepare p from 'with x as (select id, k, uuid() u from t where v < ?) select count(*), sum(a.id), sum(b.c) from x a join (select k, count(*) c from x group by k) b on a.k = b.k';

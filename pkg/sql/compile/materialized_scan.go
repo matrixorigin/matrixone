@@ -38,45 +38,48 @@ func (c *Compile) materializedScanWorkers(node *plan.Node, nodeIdx int32) int {
 // its rows from one worker:
 //   - A LIMIT stops one worker at the first batches. Others would evaluate
 //     expressions on later ones, which can fail for rows the query never needs.
+//     A sort or a group by reads all its input first, so it ends that need.
 //   - The loop join of a FULL OUTER JOIN without equality emits the unmatched
-//     build rows once for each worker of its probe side.
+//     build rows once for each worker of its probe side. Operators below it
+//     can keep several workers up to the join, a group by too, so nothing
+//     below the join ends that need.
 func (c *Compile) materializedScanIsSerial(scan int32) bool {
 	if c.anal == nil || c.anal.qry == nil {
 		return false
 	}
 	nodes := c.anal.qry.Nodes
-	var find func(idx int32, serial bool) (found, result bool)
-	find = func(idx int32, serial bool) (bool, bool) {
+	var find func(idx int32, limited, fullOuter bool) (found, result bool)
+	find = func(idx int32, limited, fullOuter bool) (bool, bool) {
 		if idx < 0 || int(idx) >= len(nodes) || nodes[idx] == nil {
 			return false, false
 		}
 		node := nodes[idx]
-		serial = serial || node.Limit != nil
+		limited = limited || node.Limit != nil
 		if idx == scan {
-			return true, serial
+			return true, limited || fullOuter
 		}
 		if len(node.OrderBy) > 0 || node.NodeType == plan.Node_AGG {
-			// It reads all its input first, and its workers end here. A window
-			// also reads all input, but its workers can go on above it.
-			serial = false
+			// It reads all its input first. A window also reads all its
+			// input, but its workers can go on above it.
+			limited = false
 		}
 		for i, child := range node.Children {
-			childSerial := serial
+			childLimited, childFullOuter := limited, fullOuter
 			if node.NodeType == plan.Node_JOIN {
 				if i > 0 { // the build side
-					childSerial = false
+					childLimited, childFullOuter = false, false
 				} else if node.JoinType == plan.Node_OUTER && !c.broadcastJoinUsesHash(node) {
-					childSerial = true
+					childFullOuter = true
 				}
 			}
-			if found, result := find(child, childSerial); found {
+			if found, result := find(child, childLimited, childFullOuter); found {
 				return true, result
 			}
 		}
 		return false, false
 	}
 	for _, root := range c.anal.qry.Steps {
-		if found, serial := find(root, false); found {
+		if found, serial := find(root, false, false); found {
 			return serial
 		}
 	}
