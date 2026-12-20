@@ -1,0 +1,86 @@
+drop database if exists cte_parallel_readers;
+create database cte_parallel_readers;
+use cte_parallel_readers;
+create table t (id int primary key, k int, v int, s varchar(60));
+insert into t select result, result % 1000, result % 97, concat('value ', result % 5000, ' ', repeat('x', result % 40)) from generate_series(1, 1000000) g;
+analyze table t;
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+cte_parallel_readers.t  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  4  ¦  1000000  ¦  1  ¦  299547  ¦  127  ¦  156699600  ¦  OK  ¦  q=3/10
+explain with x as (select id, k, v, s from t where v < 90) select count(*), sum(a.id), sum(b.c) from x a join (select k, count(*) c from x group by k) b on a.k = b.k;
+-- @regex("Sink Scan", true)
+➤ AP QUERY PLAN ON ONE CN(18 core)[12,-1,0]  𝄀
+Plan 0:  𝄀
+Sink  𝄀
+  ->  Project  𝄀
+        ->  Table Scan on cte_parallel_readers.t  𝄀
+              Filter Cond: (t.v < 90)  𝄀
+              Block Filter Cond: (t.v < 90)  𝄀
+Plan 1:  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: starcount(1), sum(a.id), sum(count(*))  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (a.k = x.k)  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: x.k  𝄀
+                    Aggregate Functions: starcount(1)  𝄀
+                    ->  Sink Scan  𝄀
+                          DataSource: Plan 0  𝄀
+              ->  Sink Scan  𝄀
+                    DataSource: Plan 0
+with x as (select id, k, v, s from t where v < 90) select count(*), sum(a.id), sum(b.c) from x a join (select k, count(*) c from x group by k) b on a.k = b.k;
+➤ count(*)[-5,64,0]  ¦  sum(a.id)[3,32,0]  ¦  sum(b.c)[3,38,0]  𝄀
+927837  ¦  463916762947  ¦  860881635
+with x as (select id, k, v, s from t where v < 90) select a.id, a.s, b.m from x a join (select k, max(v) m from x group by k) b on a.k = b.k and a.v = b.m order by a.s desc, a.id limit 3;
+➤ id[4,32,0]  ¦  s[12,60,0]  ¦  m[4,32,0]  𝄀
+390999  ¦  value 999 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  ¦  89  𝄀
+875999  ¦  value 999 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  ¦  89  𝄀
+445998  ¦  value 998 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  ¦  89
+with x as (select id, k, v, s from t where v < 90) select count(*) from (select id from x limit 10) a, (select count(*) c from x) b where b.c > 10;
+➤ count(*)[-5,64,0]  𝄀
+10
+with x as (select id, k, v, s from t where v < 90) select count(*) from x a where a.v = (select max(v) from x) and not exists (select 1 from x c where c.id = a.id + 97);
+➤ count(*)[-5,64,0]  𝄀
+1
+with x as (select k, v, count(*) c from t group by k, v) select count(*), sum(a.c), min(b.c), max(b.c) from x a join x b on a.k = b.k and a.v = b.v;
+➤ count(*)[-5,64,0]  ¦  sum(a.c)[3,38,0]  ¦  min(b.c)[-5,64,0]  ¦  max(b.c)[-5,64,0]  𝄀
+97000  ¦  1000000  ¦  10  ¦  11
+prepare p from 'with x as (select id, k, v from t where v < ?) select count(*), sum(a.id), sum(b.c) from x a join (select k, count(*) c from x group by k) b on a.k = b.k';
+set @v = 90;
+execute p using @v;
+➤ count(*)[-5,64,0]  ¦  sum(a.id)[3,32,0]  ¦  sum(b.c)[3,38,0]  𝄀
+927837  ¦  463916762947  ¦  860881635
+execute p using @v;
+➤ count(*)[-5,64,0]  ¦  sum(a.id)[3,32,0]  ¦  sum(b.c)[3,38,0]  𝄀
+927837  ¦  463916762947  ¦  860881635
+set @v = 3;
+execute p using @v;
+➤ count(*)[-5,64,0]  ¦  sum(a.id)[3,32,0]  ¦  sum(b.c)[3,38,0]  𝄀
+30929  ¦  15464613375  ¦  957019
+deallocate prepare p;
+with x as (select id, k, cast(if(id = 900000, 'x12', '12') as bigint) n from t) select count(*), sum(a.n), max(b.n) from x a join x b on a.id = b.id;
+invalid argument cast to int, bad value x12
+with x as (select id, k, v, s from t where v < 90) select count(*), sum(a.id), sum(b.c) from x a join (select k, count(*) c from x group by k) b on a.k = b.k;
+➤ count(*)[-5,64,0]  ¦  sum(a.id)[3,32,0]  ¦  sum(b.c)[3,38,0]  𝄀
+927837  ¦  463916762947  ¦  860881635
+set optimizer_hints = 'sharedComputation=1';
+with x as (select id, k, v, s from t where v < 90) select count(*), sum(a.id), sum(b.c) from x a join (select k, count(*) c from x group by k) b on a.k = b.k;
+➤ count(*)[-5,64,0]  ¦  sum(a.id)[3,32,0]  ¦  sum(b.c)[3,38,0]  𝄀
+927837  ¦  463916762947  ¦  860881635
+with x as (select id, k, v, s from t where v < 90) select a.id, a.s, b.m from x a join (select k, max(v) m from x group by k) b on a.k = b.k and a.v = b.m order by a.s desc, a.id limit 3;
+➤ id[4,32,0]  ¦  s[12,60,0]  ¦  m[4,32,0]  𝄀
+390999  ¦  value 999 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  ¦  89  𝄀
+875999  ¦  value 999 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  ¦  89  𝄀
+445998  ¦  value 998 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  ¦  89
+with x as (select id, k, v, s from t where v < 90) select count(*) from (select id from x limit 10) a, (select count(*) c from x) b where b.c > 10;
+➤ count(*)[-5,64,0]  𝄀
+10
+with x as (select id, k, v, s from t where v < 90) select count(*) from x a where a.v = (select max(v) from x) and not exists (select 1 from x c where c.id = a.id + 97);
+➤ count(*)[-5,64,0]  𝄀
+1
+with x as (select k, v, count(*) c from t group by k, v) select count(*), sum(a.c), min(b.c), max(b.c) from x a join x b on a.k = b.k and a.v = b.v;
+➤ count(*)[-5,64,0]  ¦  sum(a.c)[3,38,0]  ¦  min(b.c)[-5,64,0]  ¦  max(b.c)[-5,64,0]  𝄀
+97000  ¦  1000000  ¦  10  ¦  11
+set optimizer_hints = '';
+drop database cte_parallel_readers;
