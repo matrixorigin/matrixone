@@ -187,6 +187,13 @@ Every successful scenario directory must contain:
 - `summary.md`
 - one raw output file per engine, for example `mo.out`, `spark.out`, `official.out`
 
+The Python external runner keeps each engine's display name in `diff.json` and
+`summary.md`. For the output filename it replaces each run of characters outside
+`A-Z`, `a-z`, `0-9`, `_`, `.` and `-` with one underscore. For example, `Spark SQL`
+writes `Spark_SQL.out`. To keep reports portable across filesystems, the runner
+checks filenames case-insensitively within each scenario. A collision such as
+`Spark SQL` and `spark_sql` fails validation before any commands run.
+
 Artifacts are checked by `make test-iceberg-artifact`; this also scans for
 unredacted credentials and signed URL material.
 

@@ -596,6 +596,24 @@ selftest_external_runner() {
   cat >"$scenario_file" <<'JSON'
 [
   {
+    "id": "output-collision",
+    "engines": [
+      {"name": "Spark SQL", "command_template": "echo {sql}", "sql": "select 1"},
+      {"name": "spark_sql", "command_template": "echo {sql}", "sql": "select 1"}
+    ]
+  }
+]
+JSON
+  local collision_log
+  if collision_log="$(python3 "${ROOT_DIR}/optools/iceberg_external_runner.py" \
+    --profile selftest --scenario-file "$scenario_file" --report-dir "$tmp_dir" --validate-only 2>&1)"; then
+    die "external runner accepted colliding engine output names"
+  fi
+  [[ "$collision_log" == *"duplicate engine output: spark_sql.out"* ]] || die "$collision_log"
+
+  cat >"$scenario_file" <<'JSON'
+[
+  {
     "id": "ICE-TEST-124",
     "case_id": "ICE-TEST-124_external_runner_success_selftest",
     "name": "external-runner-success-selftest",
@@ -607,7 +625,7 @@ selftest_external_runner() {
         "sql": "select 1"
       },
       {
-        "name": "spark",
+        "name": "Spark SQL",
         "command_template": "printf '1 ksa\\ns3://bucket/raw-token/path\\n' # {sql}",
         "sql": "select 1"
       },

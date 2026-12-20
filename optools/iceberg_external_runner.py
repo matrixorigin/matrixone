@@ -18,6 +18,7 @@ SECRET_RE = re.compile(
 )
 OBJECT_RE = re.compile(r"(?i)(s3|gs|abfs|abfss)://[^\s,;\)]+")
 ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+REPORT_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
 def die(message):
@@ -39,8 +40,13 @@ def redact(text):
 
 
 def case_dir_name(case_id, name):
-    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{case_id}_{name}".strip("_"))
+    safe = REPORT_NAME_RE.sub("_", f"{case_id}_{name}".strip("_"))
     return safe[:180] or "case"
+
+
+def engine_output_name(name):
+    # Match verify_report_artifacts in iceberg_ci.bash without changing display names.
+    return REPORT_NAME_RE.sub("_", name) + ".out"
 
 
 def expand_env(value, context):
@@ -177,10 +183,17 @@ def validate_scenarios(scenarios):
         engines = scenario.get("engines")
         if not isinstance(engines, list) or not engines:
             die(f"{case_id} requires non-empty engines array")
+        outputs = {}
         for engine in engines:
             name = str(engine.get("name", "")).strip()
             if not name:
                 die(f"{case_id} engine requires name")
+            output = engine_output_name(name)
+            # Reports must also work on case-insensitive filesystems.
+            key = output.lower()
+            if key in outputs:
+                die(f"{case_id} duplicate engine output: {output} for {outputs[key]!r} and {name!r}")
+            outputs[key] = name
             validate_command_template(engine)
             if not engine.get("sql") and not engine.get("actions"):
                 die(f"{case_id} engine {name} requires sql or actions")
@@ -246,7 +259,7 @@ def run_scenario(scenario, report_dir, profile, timeout):
                 status = "failed"
                 failure_category = "query_failed"
                 sample_mismatch.append(f"{engine_name} query failed rc={result['returncode']}")
-        write_text(case_dir / f"{engine_name}.out", "\n\n".join(raw_sections))
+        write_text(case_dir / engine_output_name(engine_name), "\n\n".join(raw_sections))
         engine_reports.append({
             "engine": engine_name,
             "row_count": len(rows),
