@@ -118,7 +118,7 @@ class MatrixOneSQLBuilder:
 
     # INSERT methods
     def insert_into(self, table_name: str) -> "MatrixOneSQLBuilder":
-        """Start a new INSERT operation with no pending rows."""
+        """Start an INSERT with no pending rows. Use reset() first to discard attached CTEs."""
         self._query_type = "INSERT"
         self._from_table = table_name
         self._insert_columns = []
@@ -512,6 +512,9 @@ class MatrixOneSQLBuilder:
         """Build INSERT query"""
         if not self._insert_values:
             raise ValueError("No values provided for INSERT")
+        # Omitting WITH can turn a CTE name into a physical table target.
+        if self._ctes:
+            raise ValueError("INSERT with CTEs is not supported. Use explicit SQL instead.")
 
         # Handle both dict and list formats
         if self._insert_columns and self._insert_values:
