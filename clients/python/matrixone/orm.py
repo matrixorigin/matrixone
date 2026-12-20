@@ -40,6 +40,7 @@ from ._query_compilation import (
     normalize_expression,
 )
 from ._sql_literals import sql_identifier, sql_literal, substitute_parameters
+from .sql_builder import _validate_mutation_clauses
 from copy import copy
 from typing import Any, Dict, Iterable, List, Optional, TypeVar
 
@@ -102,11 +103,6 @@ def _model_table_name(model, legacy=False):
         name = sql_identifier(table.name)
         return sql_identifier(table.schema) + '.' + name if table.schema else name
     return getattr(model, '__tablename__', None) or getattr(model, '_table_name', None) or model.__name__.lower()
-
-
-def _require_single_table_mutation(joins):
-    if joins:
-        raise ValueError('Joined UPDATE/DELETE is not supported; use explicit SQL')
 
 
 def create_query(query_type, client, columns, snapshot=None, transaction_wrapper=None):
@@ -675,7 +671,7 @@ class Query:
         """Build UPDATE SQL query using unified SQL builder"""
         if self.snapshot_name:
             raise ValueError('Snapshot queries cannot mutate live data')
-        _require_single_table_mutation(self._joins)
+        _validate_mutation_clauses(self._joins, self._group_by_columns, self._having_conditions)
         from .sql_builder import build_update_query
 
         if not self._update_values:
@@ -701,7 +697,7 @@ class Query:
         """Build DELETE SQL query using unified SQL builder"""
         if self.snapshot_name:
             raise ValueError('Snapshot queries cannot mutate live data')
-        _require_single_table_mutation(self._joins)
+        _validate_mutation_clauses(self._joins, self._group_by_columns, self._having_conditions)
         from .sql_builder import build_delete_query
 
         return build_delete_query(
@@ -942,6 +938,7 @@ class BaseMatrixOneQuery:
     def _check_mutation_source(self):
         from sqlalchemy.sql.selectable import AliasedReturnsRows, TableClause
 
+        _validate_mutation_clauses(self._joins, self._group_by_columns, self._having_conditions, self._ctes)
         source = self._source_selectable
         while isinstance(source, AliasedReturnsRows):
             source = source.element
@@ -1474,7 +1471,6 @@ class BaseMatrixOneQuery:
         if self._snapshot_name:
             raise ValueError('Snapshot queries are read-only')
         self._validate_projection_sources()
-        _require_single_table_mutation(self._joins)
         self._check_mutation_source()
         if not self._update_set_columns:
             raise ValueError("No SET clauses provided for UPDATE")
@@ -1507,7 +1503,6 @@ class BaseMatrixOneQuery:
         if self._snapshot_name:
             raise ValueError('Snapshot queries are read-only')
         self._validate_projection_sources()
-        _require_single_table_mutation(self._joins)
         self._check_mutation_source()
         from .sql_builder import build_delete_query
 
