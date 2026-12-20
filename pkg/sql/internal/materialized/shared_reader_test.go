@@ -383,11 +383,14 @@ func TestSharedReaderWorkerWaitsForHeldCopy(t *testing.T) {
 	source, _ = run(base + copied + copied/2)
 	held, _, err := source.NextShared(ctx, 0)
 	require.NoError(t, err)
-	next := make(chan *batch.Batch, 1)
+	type result struct {
+		bat *batch.Batch
+		err error
+	}
+	next := make(chan result, 1)
 	go func() {
 		bat, _, err := source.NextShared(ctx, 0)
-		require.NoError(t, err)
-		next <- bat
+		next <- result{bat, err}
 	}()
 	// Wait until the second worker's copy failed and it waits for held.
 	for {
@@ -404,7 +407,14 @@ func TestSharedReaderWorkerWaitsForHeldCopy(t *testing.T) {
 	got = append(got, vector.MustFixedColNoTypeCheck[int64](held.Vecs[0])[0])
 	held.Clean(source.ReaderMP())
 	source.ReleaseBatch(held)
-	bat := <-next
+	var r result
+	select {
+	case r = <-next:
+	case <-ctx.Done():
+		t.Fatal("the second copy did not finish")
+	}
+	require.NoError(t, r.err)
+	bat := r.bat
 	got = append(got, vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0])[0])
 	bat.Clean(source.ReaderMP())
 	source.ReleaseBatch(bat)
