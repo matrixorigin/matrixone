@@ -135,8 +135,9 @@ func TestRecursiveCTEsDifferingInDedupKeysStayApart(t *testing.T) {
 	query, err := planWithDedupKeys(t, "with recursive "+named("x")+", "+named("y")+", "+named("z")+
 		" select * from x, y, z, x x2", statementWith, []int32{0}, []int32{0, 1}, nil)
 	require.NoError(t, err)
-	var keys [][]int32
-	for _, node := range recursiveCTENodes(query) {
+	nodes := recursiveCTENodes(query)
+	keys := make([][]int32, 0, len(nodes))
+	for _, node := range nodes {
 		keys = append(keys, node.RecursiveDedupKey)
 	}
 	require.ElementsMatch(t, [][]int32{{0}, {0, 1}, nil}, keys, "one producer for each CTE")
