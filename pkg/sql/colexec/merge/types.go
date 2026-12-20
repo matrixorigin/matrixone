@@ -28,7 +28,6 @@ var _ vm.Operator = new(Merge)
 
 type container struct {
 	receiver             *process.PipelineSignalReceiver
-	materializedPosition int
 	materializedReleased bool
 	// Materialized readers return independent, caller-owned batches. Most
 	// consumers release those batches themselves, but pass-through and join

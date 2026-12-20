@@ -57,6 +57,7 @@ type Source struct {
 	spillStartPosition int
 	spillBatchCount    int
 	spillBytes         int64
+	spillOffsets       []int64 // where each spilled record starts
 	spillReadOffsets   []int64
 	spillReadPositions []int
 	spillReadersActive []bool
@@ -66,6 +67,10 @@ type Source struct {
 	err                error
 	active             bool
 
+	// Workers of one reader share its cursor: each batch goes to one of them.
+	// readerWorkers counts those that have not released the reader yet.
+	readerNext       []int
+	readerWorkers    []int
 	readerReleased   []bool
 	producerReleased bool
 }
@@ -148,16 +153,28 @@ func NewSource(readerCount int) *Source {
 }
 
 func newSource(readerCount int, memoryLimit int64) *Source {
-	return &Source{
+	s := &Source{
 		notify:             make(chan struct{}),
 		memoryLimit:        memoryLimit,
 		memoryBatchLimit:   sharedMaterializedSourceMaxInMemoryBatches,
+		readerNext:         make([]int, readerCount),
+		readerWorkers:      make([]int, readerCount),
 		readerReleased:     make([]bool, readerCount),
 		spillReadOffsets:   make([]int64, readerCount),
 		spillReadPositions: make([]int, readerCount),
 		spillReadersActive: make([]bool, readerCount),
 		spillBatchLimit:    maxSpillBatchBytes,
 	}
+	s.resetReadersLocked()
+	return s
+}
+
+func (s *Source) resetReadersLocked() {
+	clear(s.readerNext)
+	for i := range s.readerWorkers {
+		s.readerWorkers[i] = 1
+	}
+	clear(s.readerReleased)
 }
 
 // Begin starts one execution generation. It must run before scope goroutines
@@ -209,7 +226,7 @@ func (s *Source) Begin(mp *mpool.MPool, spillConfig ...SpillConfig) error {
 	s.err = nil
 	s.active = true
 	s.producerReleased = false
-	clear(s.readerReleased)
+	s.resetReadersLocked()
 	clear(s.spillReadOffsets)
 	clear(s.spillReadPositions)
 	clear(s.spillReadersActive)
@@ -411,6 +428,67 @@ func (s *Source) Next(ctx context.Context, readerID, position int) (bat *batch.B
 	}
 }
 
+// ShareReader lets the given number of workers read one reader's batches with
+// NextShared. Each of them releases the reader once, and the last release
+// counts. It must run before any of them starts.
+func (s *Source) ShareReader(readerID, workers int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.active || workers < 1 || readerID < 0 || readerID >= len(s.readerReleased) ||
+		s.readerReleased[readerID] || s.readerWorkers[readerID] != 1 || s.readerNext[readerID] != 0 {
+		return moerr.NewInternalErrorNoCtx("invalid materialized sink reader to share")
+	}
+	s.readerWorkers[readerID] = workers
+	return nil
+}
+
+// NextShared returns the next batch that no worker of the reader has taken, as
+// a copy the caller owns, or end=true when the producer has finished and every
+// batch is taken. With one worker the batches come in the producer's order.
+func (s *Source) NextShared(ctx context.Context, readerID int) (bat *batch.Batch, end bool, err error) {
+	if s == nil {
+		return nil, true, moerr.NewInternalErrorNoCtx("nil materialized sink source")
+	}
+	for {
+		s.mu.Lock()
+		if !s.active || readerID < 0 || readerID >= len(s.readerReleased) || s.readerReleased[readerID] {
+			s.mu.Unlock()
+			return nil, true, moerr.NewInternalErrorNoCtx("invalid materialized sink reader")
+		}
+		position := s.readerNext[readerID]
+		if position < len(s.batches)+s.spillBatchCount {
+			s.readerNext[readerID]++
+			// This worker has not released the reader, so the source keeps the
+			// batches and the file while they are copied without the lock.
+			mp, allocation := s.mp, s.allocation
+			if position < len(s.batches) {
+				retained := s.batches[position]
+				s.mu.Unlock()
+				bat, err = cloneMaterializedBatch(retained, mp, allocation)
+				return bat, err != nil, err
+			}
+			file, offset, available := s.spillFile, s.spillOffsets[position-len(s.batches)], s.spillBytes
+			budget := s.spillConfig.Budget
+			s.mu.Unlock()
+			bat, _, err = readSpilledBatch(file, offset, available, mp, budget, allocation)
+			return bat, err != nil, err
+		}
+		if s.done {
+			err = s.err
+			s.mu.Unlock()
+			return nil, true, err
+		}
+		notify := s.notify
+		s.mu.Unlock()
+
+		select {
+		case <-notify:
+		case <-ctx.Done():
+			return nil, true, context.Cause(ctx)
+		}
+	}
+}
+
 func (s *Source) appendSpilledLocked(bat *batch.Batch) (int64, error) {
 	serializedBytes, scratchBytes, err := spillBatchSizeWithLimit(bat, s.spillBatchLimit)
 	if errors.Is(err, errSpillBatchTooLarge) && bat.RowCount() > 1 {
@@ -578,6 +656,7 @@ func (s *Source) appendEncodedSpillRecordLocked(
 	} else if n != len(data) {
 		return 0, io.ErrShortWrite
 	}
+	s.spillOffsets = append(s.spillOffsets, s.spillBytes)
 	s.spillBatchCount++
 	s.spillBytes += spillBatchHeaderSize + int64(len(data))
 	s.wakeLocked()
@@ -873,6 +952,9 @@ func (s *Source) ReleaseReader(readerID int) {
 	if readerID < 0 || readerID >= len(s.readerReleased) || s.readerReleased[readerID] {
 		return
 	}
+	if s.readerWorkers[readerID]--; s.readerWorkers[readerID] > 0 {
+		return
+	}
 	s.readerReleased[readerID] = true
 	s.tryCleanLocked()
 }
@@ -984,6 +1066,7 @@ func (s *Source) cleanLocked() {
 	s.spillStartPosition = 0
 	s.spillBatchCount = 0
 	s.spillBytes = 0
+	s.spillOffsets = nil
 	clear(s.spillReadOffsets)
 	clear(s.spillReadPositions)
 	clear(s.spillReadersActive)

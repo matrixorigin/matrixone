@@ -1,0 +1,154 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package materialized
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"sync"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/stretchr/testify/require"
+)
+
+// readShared drains one worker's part of a reader and releases the worker.
+func readShared(source *Source, readerID int) (values []int64, err error) {
+	defer source.ReleaseReader(readerID)
+	for {
+		bat, end, err := source.NextShared(context.Background(), readerID)
+		if err != nil || end {
+			return values, err
+		}
+		values = append(values, vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0])...)
+		bat.Clean(source.ReaderMP())
+	}
+}
+
+// The workers of one reader take every batch exactly once between them, also
+// while the producer still writes and after it starts to spill. Another reader
+// of the same source still sees all batches in order.
+func TestSharedReaderWorkersTakeEachBatchOnce(t *testing.T) {
+	const batches, workers = 500, 8
+	for _, tc := range []struct {
+		name        string
+		memoryLimit int64
+		spills      bool
+	}{
+		{"in memory", MaxSourceRetainedBytes, false},
+		{"spilled after the first batches", 1 << 10, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mpool.MustNewZeroNoFixed()
+			defer mpool.DeleteMPool(mp)
+			budget := newTestSpillBudget(1<<30, 1<<30, 8)
+			source := newSource(2, tc.memoryLimit)
+
+			// A second generation must not inherit the first one's position or workers.
+			for generation := 0; generation < 2; generation++ {
+				require.NoError(t, source.Begin(mp, budget.config(testSpillFactory(t.TempDir()))))
+				require.NoError(t, source.ShareReader(0, workers))
+
+				var wg sync.WaitGroup
+				parts, errs := make([][]int64, workers+1), make([]error, workers+1)
+				for i := range parts {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						parts[i], errs[i] = readShared(source, i/workers)
+					}()
+				}
+				var spilled int64
+				for value := int64(0); value < batches; value++ {
+					bat := testInt64Batch(t, mp, value)
+					stats, err := source.AppendWithStats(bat)
+					require.NoError(t, err)
+					spilled += stats.SpilledRows
+					bat.Clean(mp)
+				}
+				source.Finish(nil)
+				wg.Wait()
+
+				require.Equal(t, tc.spills, spilled > 0)
+				require.NoError(t, errors.Join(errs...))
+				all := make([]int64, batches)
+				for i := range all {
+					all[i] = int64(i)
+				}
+				require.Equal(t, all, parts[workers], "the only worker of a reader keeps the order")
+				shared := slices.Concat(parts[:workers]...)
+				slices.Sort(shared)
+				require.Equal(t, all, shared)
+
+				require.False(t, source.active, "the last release ends the generation")
+				memory, disk, fd := budget.usage()
+				require.Zero(t, memory+disk+fd)
+			}
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+}
+
+func TestSharedReaderIsReleasedByItsLastWorker(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(mp)
+	source := NewSource(1)
+	require.NoError(t, source.Begin(mp))
+	require.NoError(t, source.ShareReader(0, 2))
+	bat := testInt64Batch(t, mp, 7)
+	require.NoError(t, source.Append(bat))
+	bat.Clean(mp)
+	source.Finish(nil)
+
+	source.ReleaseReader(0)
+	values, err := readShared(source, 0)
+	require.NoError(t, err, "the other worker still reads")
+	require.Equal(t, []int64{7}, values)
+	require.Zero(t, mp.CurrNB())
+
+	_, end, err := source.NextShared(context.Background(), 0)
+	require.True(t, end)
+	require.Error(t, err)
+}
+
+func TestSharedReaderWorkersSeeProducerError(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(mp)
+	source := NewSource(1)
+	require.NoError(t, source.Begin(mp))
+	require.NoError(t, source.ShareReader(0, 3))
+	want := errors.New("producer failed")
+	source.Finish(want)
+	for range 3 {
+		_, err := readShared(source, 0)
+		require.ErrorIs(t, err, want)
+	}
+	require.False(t, source.active)
+}
+
+func TestShareReaderRejectsInvalidUse(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(mp)
+	source := NewSource(1)
+	require.Error(t, source.ShareReader(0, 2), "not started")
+	require.NoError(t, source.Begin(mp))
+	require.Error(t, source.ShareReader(1, 2), "no such reader")
+	require.Error(t, source.ShareReader(0, 0), "no workers")
+	require.NoError(t, source.ShareReader(0, 2))
+	require.Error(t, source.ShareReader(0, 2), "already shared")
+	source.Close()
+}
