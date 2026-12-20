@@ -17,6 +17,10 @@ with x as (select id, k, v, s from t where v < 90) select count(*) from (select 
 -- Three references, one below an anti join.
 with x as (select id, k, v, s from t where v < 90) select count(*) from x a where a.v = (select max(v) from x) and not exists (select 1 from x c where c.id = a.id + 97);
 with x as (select k, v, count(*) c from t group by k, v) select count(*), sum(a.c), min(b.c), max(b.c) from x a join x b on a.k = b.k and a.v = b.v;
+-- The build row matches nothing, so it appears once, not once for each reader. UUID() is there to share the CTE.
+-- @regex("Sink Scan", true)
+explain with x as (select id, uuid() u from t where v < 90) select count(*), count(a.id), count(b.m) from x a full outer join (select min(id) m from x) b on a.id < b.m;
+with x as (select id, uuid() u from t where v < 90) select count(*), count(a.id), count(b.m) from x a full outer join (select min(id) m from x) b on a.id < b.m;
 prepare p from 'with x as (select id, k, v from t where v < ?) select count(*), sum(a.id), sum(b.c) from x a join (select k, count(*) c from x group by k) b on a.k = b.k';
 set @v = 90;
 execute p using @v;
@@ -25,7 +29,9 @@ set @v = 3;
 execute p using @v;
 deallocate prepare p;
 -- An error while the shared rows are computed reaches the client, and the next statement works.
-with x as (select id, k, cast(if(id = 900000, 'x12', '12') as bigint) n from t) select count(*), sum(a.n), max(b.n) from x a join x b on a.id = b.id;
+-- @regex("Sink Scan", true)
+explain with x as (select id, uuid() u, cast(if(id = 900000, 'x12', '12') as bigint) n from t) select count(*), sum(a.n), max(b.n) from x a join x b on a.id = b.id;
+with x as (select id, uuid() u, cast(if(id = 900000, 'x12', '12') as bigint) n from t) select count(*), sum(a.n), max(b.n) from x a join x b on a.id = b.id;
 with x as (select id, k, v, s from t where v < 90) select count(*), sum(a.id), sum(b.c) from x a join (select k, count(*) c from x group by k) b on a.k = b.k;
 
 -- The same answers when each reference computes its own rows.

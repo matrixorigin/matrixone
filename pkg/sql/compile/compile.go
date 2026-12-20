@@ -9682,7 +9682,7 @@ func (c *Compile) compileSinkScanNode(node *plan.Node, curNodeIdx int32) ([]*Sco
 		if source := c.getMaterializedSource(step); source != nil {
 			mergeArg.MaterializedSource = source
 			mergeArg.MaterializedReaderID = c.materializedReaderIDs[[2]int32{step, curNodeIdx}]
-			rs.NodeInfo.Mcpu = c.materializedScanWorkers(node)
+			rs.NodeInfo.Mcpu = c.materializedScanWorkers(node, curNodeIdx)
 		}
 	}
 	c.hasMergeOp = true
@@ -9692,17 +9692,6 @@ func (c *Compile) compileSinkScanNode(node *plan.Node, curNodeIdx int32) ([]*Sco
 
 	rs.Proc.Reg.MergeReceivers = receivers
 	return []*Scope{rs}, nil
-}
-
-// materializedScanWorkers is how many workers read a materialized sink. The sink
-// stores batches of up to BlockMaxRows rows, so more workers than that many
-// batches would find nothing to read.
-func (c *Compile) materializedScanWorkers(node *plan.Node) int {
-	if node.Stats == nil || c.IsTpQuery() {
-		return 1
-	}
-	batches := int(min(node.Stats.Outcnt/objectio.BlockMaxRows, float64(c.ncpu)))
-	return max(1, min(c.capFanoutByMaxDop(c.ncpu), int(node.Stats.Dop), batches))
 }
 
 func (c *Compile) compileSinkNode(node *plan.Node, ss []*Scope, step int32) ([]*Scope, error) {
