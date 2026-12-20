@@ -15,9 +15,11 @@
 package plan
 
 import (
+	"context"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -113,6 +115,59 @@ func TestDeleteCTETargetScope(t *testing.T) {
 					}
 				}
 				require.Equal(t, []string{"nation"}, targets)
+			})
+		}
+	}
+}
+
+func TestUnrestrictedDeleteKeepsReferencedTableIdentity(t *testing.T) {
+	for _, route := range []struct {
+		name  string
+		build func(CompilerContext, *tree.Delete) (*Plan, error)
+	}{
+		{"default", func(ctx CompilerContext, stmt *tree.Delete) (*Plan, error) {
+			return BuildPlan(ctx, stmt, false)
+		}},
+		{"legacy", func(ctx CompilerContext, stmt *tree.Delete) (*Plan, error) {
+			return buildDelete(stmt, ctx, false)
+		}},
+	} {
+		for _, tc := range []struct {
+			name        string
+			referenced  bool
+			canTruncate bool
+		}{
+			{name: "referenced", referenced: true},
+			{name: "unreferenced", canTruncate: true},
+		} {
+			t.Run(route.name+"/"+tc.name, func(t *testing.T) {
+				mock := NewMockOptimizer(true)
+				mock.ctxt.ctx = context.WithValue(mock.ctxt.ctx, defines.DisableFkCheck{}, true)
+				if tc.referenced {
+					mock.ctxt.tables["nation"].RefChildTbls = []uint64{mock.ctxt.tables["region"].TblId}
+				}
+				stmt, err := mysql.ParseOne(t.Context(), "delete from nation", 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+
+				p, err := route.build(mock.CurrentContext(), stmt.(*tree.Delete))
+				require.NoError(t, err)
+				require.NotNil(t, p.GetQuery())
+
+				foundTarget := false
+				for _, node := range p.GetQuery().Nodes {
+					if del := node.GetDeleteCtx(); del.GetTableDef().GetName() == "nation" {
+						foundTarget = true
+						require.Equal(t, tc.canTruncate, del.GetCanTruncate())
+					}
+					for _, update := range node.GetUpdateCtxList() {
+						if update.GetTableDef().GetName() == "nation" {
+							foundTarget = true
+							require.False(t, tc.canTruncate, "expected truncate, got row delete")
+						}
+					}
+				}
+				require.True(t, foundTarget, "missing target delete")
 			})
 		}
 	}

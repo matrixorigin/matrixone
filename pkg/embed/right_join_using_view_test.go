@@ -93,39 +93,7 @@ func TestRightJoinUsingLegacyViewUpgradeCompatibility(t *testing.T) {
 					},
 				}
 			}
-			tableDef := &plan.TableDef{
-				Name:    viewName,
-				Cols:    cols,
-				ViewSql: &plan.ViewDef{View: string(rawViewData)},
-				Defs: []*plan.TableDef_DefType{
-					{
-						Def: &plan.TableDef_DefType_Properties{
-							Properties: &plan.PropertiesDef{
-								Properties: []*plan.Property{
-									{Key: catalog.SystemRelAttr_Kind, Value: catalog.SystemViewRel},
-									{Key: catalog.SystemRelAttr_CreateSQL, Value: createSQL},
-								},
-							},
-						},
-					},
-				},
-			}
-			exeCols := engine.PlanColsToExeCols(tableDef.Cols)
-			exeDefs, _, err := engine.PlanDefsToExeDefs(tableDef)
-			require.NoError(t, err)
-
-			svc := cn.RawService().(cnservice.Service)
-			txnCtx := defines.AttachAccountId(ctx, 0)
-			txnOp, err := svc.GetTxnClient().New(txnCtx, svc.GetTxnClient().GetLatestCommitTS())
-			require.NoError(t, err)
-			require.NoError(t, svc.GetEngine().New(txnCtx, txnOp))
-			dbHandle, err := svc.GetEngine().Database(txnCtx, database, txnOp)
-			require.NoError(t, err)
-			createCtx := context.WithValue(txnCtx, defines.SqlKey{}, createSQL)
-			require.NoError(t, dbHandle.Create(createCtx, viewName, append(exeCols, exeDefs...)))
-			require.NoError(t, txnOp.Commit(txnCtx))
-			_, err = svc.GetTxnClient().WaitLogTailAppliedAt(txnCtx, txnOp.Txn().CommitTS)
-			require.NoError(t, err)
+			createStoredTestView(t, ctx, cn, database, viewName, createSQL, rawViewData, cols)
 		}
 
 		seedLegacyView(
@@ -240,4 +208,48 @@ func TestRightJoinUsingLegacyViewUpgradeCompatibility(t *testing.T) {
 		require.Equal(t, []string{"id", "right_value", "left_value"}, cols)
 		require.Equal(t, wantFreshRows, got)
 	})
+}
+
+func createStoredTestView(t *testing.T, ctx context.Context, cn ServiceOperator, database, viewName, createSQL string, rawViewData []byte, cols []*plan.ColDef) {
+	t.Helper()
+	tableDef := &plan.TableDef{
+		Name:    viewName,
+		Cols:    cols,
+		ViewSql: &plan.ViewDef{View: string(rawViewData)},
+		Defs: []*plan.TableDef_DefType{
+			{
+				Def: &plan.TableDef_DefType_Properties{
+					Properties: &plan.PropertiesDef{
+						Properties: []*plan.Property{
+							{Key: catalog.SystemRelAttr_Kind, Value: catalog.SystemViewRel},
+							{Key: catalog.SystemRelAttr_CreateSQL, Value: createSQL},
+						},
+					},
+				},
+			},
+		},
+	}
+	exeCols := engine.PlanColsToExeCols(tableDef.Cols)
+	exeDefs, _, err := engine.PlanDefsToExeDefs(tableDef)
+	require.NoError(t, err)
+
+	svc := cn.RawService().(cnservice.Service)
+	txnCtx := defines.AttachAccountId(ctx, 0)
+	txnOp, err := svc.GetTxnClient().New(txnCtx, svc.GetTxnClient().GetLatestCommitTS())
+	require.NoError(t, err)
+	committed := false
+	defer func() {
+		if !committed {
+			_ = txnOp.Rollback(txnCtx)
+		}
+	}()
+	require.NoError(t, svc.GetEngine().New(txnCtx, txnOp))
+	dbHandle, err := svc.GetEngine().Database(txnCtx, database, txnOp)
+	require.NoError(t, err)
+	createCtx := context.WithValue(txnCtx, defines.SqlKey{}, createSQL)
+	require.NoError(t, dbHandle.Create(createCtx, viewName, append(exeCols, exeDefs...)))
+	require.NoError(t, txnOp.Commit(txnCtx))
+	committed = true
+	_, err = svc.GetTxnClient().WaitLogTailAppliedAt(txnCtx, txnOp.Txn().CommitTS)
+	require.NoError(t, err)
 }

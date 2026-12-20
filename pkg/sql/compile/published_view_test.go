@@ -484,6 +484,11 @@ func TestPublishedViewScanPlacementEstimates(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, c.publishedView.streams.LiveScans)
 	require.NoError(t, c.sizePublishedViewScans(q))
+
+	counted, err := plan2.ValidatePublishedViewStreamsWithFoundRows(proc.Ctx, q, bound.Requirements, q.Nodes[3])
+	require.NoError(t, err)
+	require.Equal(t, []int32{0}, counted.LiveScans)
+	require.Equal(t, streams.LiveConsumers, counted.LiveConsumers)
 }
 
 func TestPublishedViewExecutionGeneration(t *testing.T) {

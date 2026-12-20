@@ -3359,6 +3359,15 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 
 	builder.applyEnumSetHashKeys()
 	builder.parseOptimizeHints()
+	if builder.sqlCalcFoundRows {
+		if builder.optimizerHints == nil {
+			builder.optimizerHints = &OptimizerHints{}
+		}
+		// Preserve the complete input stream for FOUND_ROWS(); this hint is
+		// internal and overrides global limit-pushdown settings for this query.
+		builder.optimizerHints.pushDownLimitToScan = 1
+		builder.optimizerHints.pushDownTopThroughLeftJoin = 1
+	}
 	for i, rootID := range builder.qry.Steps {
 		deferredPoints := make(map[int32]struct{})
 		builder.skipStats = builder.canSkipStats()
@@ -6983,7 +6992,9 @@ func (builder *QueryBuilder) bindSelectClause(
 		return
 	}
 
-	if len(clause.Exprs) == 1 {
+	// SQL_CALC_FOUND_ROWS needs a real table scan even for SELECT * LIMIT 0.
+	// A columns-only descriptor lacks the relation identity used by the reader.
+	if !builder.sqlCalcFoundRows && len(clause.Exprs) == 1 {
 		switch clause.Exprs[0].Expr.(type) {
 		case tree.UnqualifiedStar:
 			if astLimit != nil && astLimit.Count != nil {
@@ -9548,13 +9559,16 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 	// rows that fall outside the final result set.
 	savedIsForUpdate := builder.isForUpdate
 	builder.isForUpdate = false
-	savedLegacyRightJoinUsingStar := builder.legacyRightJoinUsingStar
+	savedMode := builder.viewBindingMode
 	// Views persisted before MySQL 8.0 RIGHT JOIN USING star ordering omit this
 	// flag and expect the released left-then-right non-common expansion order.
 	builder.legacyRightJoinUsingStar = !viewData.RightJoinUsingStarOrder
+	// Missing on v4.2.9. Bind the entire SELECT in the saved mode, including
+	// filters and joins whose results cannot be recovered by a projection cast.
+	builder.legacyEpoch = !viewData.FreshEpochSemantics
 	defer func() {
 		builder.isForUpdate = savedIsForUpdate
-		builder.legacyRightJoinUsingStar = savedLegacyRightJoinUsingStar
+		builder.viewBindingMode = savedMode
 	}()
 
 	source, cleanup, err := builder.appendQueryPublicationMetadata(viewStmt.AsSource, tableDef, obj, snapshot)

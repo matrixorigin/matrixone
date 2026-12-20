@@ -49,3 +49,24 @@ truncate(cast('-12.3412' as decimal(65,4)), 2) as truncate_v;
 ➤ abs_v[3,65,4]  ¦  sign_v[-5,64,0]  ¦  ceil_v[3,65,2]  ¦  floor_v[3,65,2]  ¦  round_v[3,65,2]  ¦  truncate_v[3,65,4]  𝄀
 12.3412  ¦  -1  ¦  12.35  ¦  -12.35  ¦  12.34  ¦  -12.3400
 drop table decimal_256_t;
+drop database if exists decimal_div_large_coefficients_34942;
+create database decimal_div_large_coefficients_34942;
+use decimal_div_large_coefficients_34942;
+create table decimal_div_large_coefficients_t (
+a decimal(21,0),
+b decimal(21,0),
+x decimal(65,0)
+);
+insert into decimal_div_large_coefficients_t values
+('200000000000000000001', '100000000000000000001', '200000000000000000000000000000000000000');
+select a, b, a div b as quotient, a < 2*b as below_double from decimal_div_large_coefficients_t;
+➤ a[3,21,0]  ¦  b[3,21,0]  ¦  quotient[-5,64,0]  ¦  below_double[-7,1,0]  𝄀
+200000000000000000001  ¦  100000000000000000001  ¦  1  ¦  1
+select (x*x) div (x*x) as product_quotient, x div x as direct_quotient from decimal_div_large_coefficients_t;
+➤ product_quotient[-5,64,0]  ¦  direct_quotient[-5,64,0]  𝄀
+1  ¦  1
+select cast(1 as decimal(65,0)) div cast('-18446744073709551616' as decimal(65,0)) as min_divisor_quotient;
+➤ min_divisor_quotient[-5,64,0]  𝄀
+0
+drop table decimal_div_large_coefficients_t;
+drop database decimal_div_large_coefficients_34942;

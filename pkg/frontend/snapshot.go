@@ -1684,6 +1684,7 @@ type restoreViewCompilerContext struct {
 	*TxnCompilerContext
 	lowerCaseTableNames      int64
 	legacyRightJoinUsingStar bool
+	legacyEpoch              bool
 }
 
 func (c restoreViewCompilerContext) GetLowerCaseTableNames() int64 {
@@ -1692,6 +1693,10 @@ func (c restoreViewCompilerContext) GetLowerCaseTableNames() int64 {
 
 func (c restoreViewCompilerContext) GetRestoreViewLegacyRightJoinUsingStar() bool {
 	return c.legacyRightJoinUsingStar
+}
+
+func (c restoreViewCompilerContext) GetRestoreViewLegacyEpoch() bool {
+	return c.legacyEpoch
 }
 
 func collectRestoreViewDependencies(
@@ -1710,10 +1715,12 @@ func collectRestoreViewDependencies(
 	compCtx.SetDatabase(defaultDatabase)
 	if len(stmts) == 1 {
 		if stmt, ok := stmts[0].(*tree.CreateView); ok {
+			settings := viewEntry.viewCreationSettings()
 			binding := restoreViewCompilerContext{
 				TxnCompilerContext:       compCtx,
 				lowerCaseTableNames:      lowerCaseTableNames,
-				legacyRightJoinUsingStar: viewEntry.viewCreationSettings().legacyRightJoinUsingStar,
+				legacyRightJoinUsingStar: settings.legacyRightJoinUsingStar,
+				legacyEpoch:              settings.legacyEpoch,
 			}
 			return plan.CollectRestoreViewDependencies(binding, stmt, snapshot, resolveSubscription)
 		}
@@ -2304,6 +2311,7 @@ type restoreViewCreationSettings struct {
 	parserSQLMode            string
 	securityType             string
 	legacyRightJoinUsingStar bool
+	legacyEpoch              bool
 }
 
 func (tblInfo *tableInfo) viewCreationSettings() restoreViewCreationSettings {
@@ -2315,6 +2323,7 @@ func (tblInfo *tableInfo) viewCreationSettings() restoreViewCreationSettings {
 		parserSQLMode:            legacyViewParserSQLModeForRestore,
 		securityType:             viewSecurityDefiner,
 		legacyRightJoinUsingStar: true,
+		legacyEpoch:              true,
 	}
 }
 
@@ -2345,6 +2354,7 @@ func (tblInfo *tableInfo) loadViewCreation(ctx context.Context) error {
 		}
 	}
 	settings.legacyRightJoinUsingStar = !data.RightJoinUsingStarOrder
+	settings.legacyEpoch = !data.FreshEpochSemantics
 	// Use the saved text directly. SHOW CREATE TABLE renders a view's text as
 	// a SQL string literal, which can consume escapes before we reparse it.
 	tblInfo.createSql = data.Stmt
