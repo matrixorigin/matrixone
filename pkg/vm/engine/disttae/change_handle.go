@@ -93,13 +93,14 @@ type PartitionChangesHandle struct {
 	toTs   types.TS
 	tbl    *txnTable
 
-	skipDeletes        bool
-	primarySeqnum      int
-	changeSchema       *engine.CollectChangesSchema
-	snapshotReadPolicy engine.SnapshotReadPolicy
-	mp                 *mpool.MPool
-	outputMP           *mpool.MPool
-	fs                 fileservice.FileService
+	skipDeletes         bool
+	keepTrailingDeletes bool
+	primarySeqnum       int
+	changeSchema        *engine.CollectChangesSchema
+	snapshotReadPolicy  engine.SnapshotReadPolicy
+	mp                  *mpool.MPool
+	outputMP            *mpool.MPool
+	fs                  fileservice.FileService
 
 	stagedRange         *changeRangeBuffer
 	currentRangeDrained bool
@@ -128,15 +129,16 @@ func NewPartitionChangesHandle(
 		return nil, err
 	}
 	handle := &PartitionChangesHandle{
-		tbl:                tbl,
-		fromTs:             from,
-		toTs:               to,
-		skipDeletes:        skipDeletes,
-		primarySeqnum:      tbl.primarySeqnum,
-		changeSchema:       changeSchema,
-		snapshotReadPolicy: snapshotReadPolicy,
-		mp:                 mp,
-		fs:                 tbl.getTxn().engine.fs,
+		tbl:                 tbl,
+		fromTs:              from,
+		toTs:                to,
+		skipDeletes:         skipDeletes,
+		keepTrailingDeletes: engine.CollectChangesKeepTrailingDeletesFromContext(ctx),
+		primarySeqnum:       tbl.primarySeqnum,
+		changeSchema:        changeSchema,
+		snapshotReadPolicy:  snapshotReadPolicy,
+		mp:                  mp,
+		fs:                  tbl.getTxn().engine.fs,
 	}
 	if snapshotReadPolicy == engine.SnapshotReadPolicyVisibleState {
 		handle.visibleResources = engine.VisibleStateRecoveryResourcesFromContext(ctx)
@@ -198,6 +200,9 @@ func collectChangesSchema(tableDef *plan2.TableDef) (*engine.CollectChangesSchem
 
 func (h *PartitionChangesHandle) withChangeReaderContext(ctx context.Context) context.Context {
 	ctx = engine.WithSnapshotReadPolicy(ctx, h.snapshotReadPolicy)
+	if h.keepTrailingDeletes {
+		ctx = engine.WithCollectChangesKeepTrailingDeletes(ctx)
+	}
 	return engine.WithCollectChangesSchema(ctx, h.changeSchema)
 }
 

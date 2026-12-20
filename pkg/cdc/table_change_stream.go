@@ -1258,7 +1258,8 @@ func (s *TableChangeStream) processWithTxn(
 
 	// Collect changes
 	start := time.Now()
-	changesHandle, err := CollectChanges(ctx, rel, fromTs, toTs, s.mp)
+	changesCtx := engine.WithCollectChangesKeepTrailingDeletes(ctx)
+	changesHandle, err := CollectChanges(changesCtx, rel, fromTs, toTs, s.mp)
 	v2.CdcReadDurationHistogram.Observe(time.Since(start).Seconds())
 	if err != nil {
 		s.progressTracker.EndRound(false, err)

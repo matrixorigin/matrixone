@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/cdc"
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	mruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -166,12 +167,14 @@ func TestCDCTransactionAbortReplaysAllRowsOnMO(t *testing.T) {
 	})
 }
 
+// The CDC detector and watermark updater keep the first CN's executors for
+// the lifetime of the process. Both CDC task tests must keep that CN alive.
+var cdcClusterState SharedTestCluster
+
 func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 	// The hotfix shared fixture replaces the CN ParameterUnit. Start a cluster
 	// that keeps the CN's own task service and wait for its publication.
-	var fixture SharedTestCluster
-	t.Cleanup(func() { require.NoError(t, fixture.Close()) })
-	fixture.Run(t, startBasicCluster, func(cluster Cluster) {
+	cdcClusterState.Run(t, startBasicCluster, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		rt := mruntime.ServiceRuntime(cn.ServiceID())
@@ -390,4 +393,113 @@ func startCDCBeginFaultProxy(t *testing.T, ctx context.Context, targetPort int, 
 	}()
 	t.Cleanup(func() { cancel(); _ = listener.Close(); <-done })
 	return listener.Addr().(*net.TCPAddr).Port
+}
+
+// TestCDCReplayPendingWatermark reproduces a sink commit that is visible
+// when PAUSE suppresses publication of the corresponding checkpoint.
+func TestCDCReplayPendingWatermark(t *testing.T) {
+	// Use the CN's own task service so the pause gate controls the real CDC task.
+	cdcClusterState.Run(t, startBasicCluster, func(cluster Cluster) {
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		rt := mruntime.ServiceRuntime(cn.ServiceID())
+		require.NotNil(t, rt)
+		require.Eventually(t, func() bool {
+			service, ok := rt.GetGlobalVariables("task-service")
+			return ok && service != nil
+		}, 90*time.Second, 100*time.Millisecond, "CN task service did not become available")
+
+		port := cn.GetServiceConfig().CN.Frontend.Port
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+		defer cancel()
+		defer func() {
+			cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)
+			defer stop()
+			for _, stmt := range []string{"DROP CDC IF EXISTS replay_gap", "DROP PITR IF EXISTS replay_gap_pitr", "DROP DATABASE IF EXISTS replay_src", "DROP DATABASE IF EXISTS replay_dst"} {
+				_, err := db.ExecContext(cleanup, stmt)
+				assert.NoError(t, err)
+			}
+		}()
+		exec := func(stmt string) {
+			t.Helper()
+			_, err := db.ExecContext(ctx, stmt)
+			require.NoError(t, err)
+		}
+		exec("CREATE DATABASE replay_src")
+		exec("CREATE TABLE replay_src.t (id INT PRIMARY KEY)")
+		exec("INSERT INTO replay_src.t VALUES (1),(2)")
+		exec("CREATE PITR replay_gap_pitr FOR DATABASE replay_src RANGE 2 'h'")
+		uri := fmt.Sprintf("mysql://sys#dump:111@127.0.0.1:%d", port)
+		exec(fmt.Sprintf("CREATE CDC replay_gap '%s' 'matrixone' '%s' 'replay_src.t:replay_dst.t' {'Level'='table'}", uri, uri))
+
+		var taskID string
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT task_id FROM mo_catalog.mo_cdc_task WHERE task_name='replay_gap'").Scan(&taskID))
+		status := func() (state, wm string, err error) {
+			err = db.QueryRowContext(ctx, `SELECT t.state, w.watermark
+				FROM mo_catalog.mo_cdc_task t JOIN mo_catalog.mo_cdc_watermark w
+				ON w.account_id=t.account_id AND w.task_id=t.task_id
+				WHERE t.task_id=? AND w.db_name='replay_src' AND w.table_name='t'`, taskID).Scan(&state, &wm)
+			return
+		}
+		const sinkKeys = "SELECT group_concat(id ORDER BY id) FROM replay_dst.t"
+		wait := func(state string, target types.TS) {
+			t.Helper()
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				current, wm, err := status()
+				if !assert.NoError(c, err) || !assert.NotEmpty(c, wm) {
+					return
+				}
+				assert.Equal(c, state, current)
+				checkpoint := types.StringToTS(wm)
+				assert.False(c, checkpoint.IsEmpty())
+				assert.True(c, checkpoint.GE(&target), "watermark %s behind %s", wm, target.ToString())
+			}, 40*time.Second, 200*time.Millisecond)
+		}
+		keys := func(query string) string {
+			t.Helper()
+			var got string
+			require.NoError(t, db.QueryRowContext(ctx, query).Scan(&got))
+			return got
+		}
+		wait("running", types.TS{})
+		require.Equal(t, "1,2", keys(sinkKeys))
+
+		// Block only checkpoint publication, using the same gate as PAUSE.
+		// The real reader and sink still commit the insert.
+		updater := cdc.GetCDCWatermarkUpdater(cn.ServiceID(), nil)
+		updater.MarkTaskPaused(taskID)
+		defer updater.UnmarkTaskPaused(taskID)
+		require.NoError(t, updater.ForceFlush(ctx))
+		_, before, err := status()
+		require.NoError(t, err)
+		exec("INSERT INTO replay_src.t VALUES (3)")
+		require.Eventually(t, func() bool {
+			var got string
+			return db.QueryRowContext(ctx, sinkKeys).Scan(&got) == nil && got == "1,2,3"
+		}, 10*time.Second, 100*time.Millisecond)
+		exec("PAUSE CDC TASK replay_gap")
+		wait("paused", types.TS{})
+		require.NoError(t, updater.ForceFlush(ctx))
+		_, after, err := status()
+		require.NoError(t, err)
+		require.Equal(t, before, after, "the committed insert must still be pending at resume")
+		require.Equal(t, "1,2,3", keys(sinkKeys))
+
+		exec("DELETE FROM replay_src.t WHERE id IN (2,3)")
+		exec("INSERT INTO replay_src.t VALUES (4),(5)")
+		target := types.TimestampToTS(cn.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS())
+		require.False(t, target.IsEmpty())
+		exec("RESUME CDC TASK replay_gap")
+		wait("running", target)
+		// Once progress is durable, a stale key is divergence, not lag.
+		require.Equal(t, "1,4,5", keys("SELECT group_concat(id ORDER BY id) FROM replay_src.t"))
+		require.Equal(t, "1,4,5", keys(sinkKeys))
+
+		// Drain the resumed reader while its CN can still serve internal SQL.
+		exec("PAUSE CDC TASK replay_gap")
+		wait("paused", target)
+	})
 }
