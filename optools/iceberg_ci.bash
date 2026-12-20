@@ -631,18 +631,27 @@ selftest_external_runner() {
     "engines": [
       {
         "name": "mo",
-        "command_template": "printf 'ICEBERG_RESIDENCY_DENIED: denied secret=raw-secret-key s3://bucket/private/path\\n'; exit 7 # {sql}",
-        "sql": "select 1",
-        "expect_error_contains": "ICEBERG_RESIDENCY_DENIED"
+        "command_template": "test {sql} = 'select 1' && printf 'ICEBERG_RESIDENCY_DENIED: denied secret=raw-secret-key s3://bucket/private/path\\n'; exit 7",
+        "sql": "${ICEBERG_SELFTEST_SQL}",
+        "expect_error_contains": "${ICEBERG_SELFTEST_ERROR}"
       }
     ]
   }
 ]
 JSON
-  run python3 "${ROOT_DIR}/optools/iceberg_external_runner.py" \
-    --profile selftest \
-    --scenario-file "$scenario_file" \
-    --report-dir "$tmp_dir"
+  local runner=(python3 "${ROOT_DIR}/optools/iceberg_external_runner.py"
+    --profile selftest --scenario-file "$scenario_file")
+  local key output
+  for key in ICEBERG_SELFTEST_SQL ICEBERG_SELFTEST_ERROR; do
+    if output="$(env ICEBERG_SELFTEST_SQL='select 1' ICEBERG_SELFTEST_ERROR=ICEBERG_RESIDENCY_DENIED \
+        "$key=" "${runner[@]}" --report-dir "$tmp_dir/invalid" 2>&1)"; then
+      die "external runner accepted empty $key"
+    fi
+    [[ "$output" == *"missing environment variables: $key"* ]] || die "missing diagnostic for empty $key"
+    [[ ! -e "$tmp_dir/invalid" ]] || die "external runner started before validating $key"
+  done
+  ICEBERG_SELFTEST_SQL='select 1' ICEBERG_SELFTEST_ERROR=ICEBERG_RESIDENCY_DENIED \
+    run "${runner[@]}" --report-dir "$tmp_dir"
   rm -f "$scenario_file"
   local old_expected="${MO_ICEBERG_EXTERNAL_EXPECTED_TESTS:-}"
   export MO_ICEBERG_EXTERNAL_EXPECTED_TESTS="ICE-TEST-124 ICE-TEST-135"
