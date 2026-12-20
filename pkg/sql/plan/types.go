@@ -596,6 +596,9 @@ type QueryBuilder struct {
 
 	tag2Table  map[int32]*TableDef
 	tag2NodeID map[int32]int32
+	// sinkScanNdvVisiting holds the Sink Scans whose column NDV is being
+	// followed into their producer (sinkScanColNdv).
+	sinkScanNdvVisiting map[int32]bool
 	// syntheticNDVCols is an explicit allowlist for planner-generated column
 	// bindings whose Expr.Ndv was copied from a real source expression. Unknown
 	// synthetic bindings must not make arbitrary carried estimates authoritative.
