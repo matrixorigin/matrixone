@@ -36,8 +36,11 @@ type stringColumn struct {
 	values  []string
 	nulls   int
 	sampled bool
-	overlap float64 // of the histogram, or negative without one
-	typ     planpb.Type
+	// blocks marks the sample as one of the blocks; skew keeps only the values
+	// of its first tenth in it, as blocks that hold ranges of the column would.
+	blocks, skew bool
+	overlap      float64 // of the histogram, or negative without one
+	typ          planpb.Type
 }
 
 func (c stringColumn) builder(t *testing.T) (*QueryBuilder, *pb.StatsInfo) {
@@ -62,8 +65,13 @@ func (c stringColumn) builder(t *testing.T) (*QueryBuilder, *pb.StatsInfo) {
 	}
 	if c.sampled {
 		d := &pb.ByteRangeDistribution{Version: analyzestats.ByteRangeVersion, TypeId: uint32(c.typ.Id), TableVersion: 5, ColumnSeqnum: 3,
-			PopulationRows: uint64(rows) * 10, SampleRows: uint64(rows)}
-		for _, v := range sorted {
+			PopulationRows: uint64(rows) * 10, SampleRows: uint64(rows), BlockSample: c.blocks}
+		kept := sorted
+		if c.skew {
+			kept = sorted[:len(sorted)/10]
+			d.SampleRows = uint64(len(kept))
+		}
+		for _, v := range kept {
 			d.Values = append(d.Values, []byte(v))
 		}
 		stats.ByteRangeMap = map[string]*pb.ByteRangeDistribution{"v": d}
@@ -195,6 +203,24 @@ func TestStringSelectivityFromHistogram(t *testing.T) {
 	require.InDelta(t, 0.111, column.selectivity(t, "like n2%"), 0.02)
 	require.InDelta(t, 0.111, column.selectivity(t, ">= n2 and < n3"), 0.02)
 	require.Equal(t, minStringRangeSelectivity, column.selectivity(t, "like n1234%"), "narrower than the steps")
+}
+
+// A sample of the blocks counts where the histogram cannot tell, and the
+// histogram where it can: there the sampled blocks may hold only some ranges.
+func TestStringSelectivityFromBlockSample(t *testing.T) {
+	names := numberedNames(9999)
+	clustered := stringColumn{values: names, sampled: true, blocks: true, skew: true, overlap: 0.1}
+	require.InDelta(t, 0.555, clustered.selectivity(t, "> n5"), 0.02)
+	require.InDelta(t, 0.111, clustered.selectivity(t, "like n2%"), 0.02)
+	// The same skewed sample, if it were uniform, would be believed.
+	uniform := clustered
+	uniform.blocks = false
+	require.Less(t, uniform.selectivity(t, "> n5"), 0.01)
+	for _, overlap := range []float64{0.9, -1} {
+		scattered := stringColumn{values: names, sampled: true, blocks: true, overlap: overlap}
+		require.InDelta(t, 1111.0/9999, scattered.selectivity(t, "like n2%"), 1e-6)
+		require.InDelta(t, 111.0/9999, scattered.selectivity(t, "like n12%"), 1e-6)
+	}
 }
 
 // Only strings that compare in byte order can use their byte prefixes.

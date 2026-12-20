@@ -76,10 +76,13 @@ func (builder *QueryBuilder) stringStatsOf(col *plan.ColRef) (stringStats, bool)
 
 // interval estimates the fraction of all rows whose value is in an interval.
 func (s stringStats) interval(lower, upper stringBound) (float64, bool) {
-	if d := s.sample(); d != nil {
+	d := s.sample()
+	position, resolves := s.position()
+	// Values from a sample of the blocks come together where blocks hold ranges
+	// of the column. There the histogram, which covers all blocks, shows more.
+	if d != nil && (!d.BlockSample || position == nil || !resolves) {
 		return sampledInterval(d, lower, upper), true
 	}
-	position, resolves := s.position()
 	if position == nil {
 		return 0, false
 	}
