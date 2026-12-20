@@ -29,6 +29,7 @@ This provides better type safety and integration with SQLAlchemy.
 from __future__ import annotations
 
 import logging
+from .sql_builder import _validated_snapshot
 from ._query_compilation import (
     conjoin_conditions,
     compile_expression,
@@ -195,7 +196,7 @@ class Query:
     def __init__(self, model_class, client, snapshot_name: Optional[str] = None):
         self.model_class = model_class
         self.client = client
-        self.snapshot_name = snapshot_name
+        self.snapshot_name = _validated_snapshot(snapshot_name)
         self._select_columns = []
         self._where_conditions = []
         self._where_params = []
@@ -218,7 +219,7 @@ class Query:
 
     def snapshot(self, snapshot_name: str) -> "Query":
         """Set snapshot for this query - SQLAlchemy style chaining"""
-        self.snapshot_name = snapshot_name
+        self.snapshot_name = _validated_snapshot(snapshot_name)
         return self
 
     def select(self, *columns) -> "Query":
@@ -777,7 +778,7 @@ class BaseMatrixOneQuery:
         self.model_class = model_class
         self.client = client
         self.transaction_wrapper = transaction_wrapper
-        self._snapshot_name = snapshot
+        self._snapshot_name = _validated_snapshot(snapshot)
         self._table_alias = None  # Add table alias support
         self._select_columns = []
         self._joins = []
@@ -1105,7 +1106,7 @@ class BaseMatrixOneQuery:
 
     def snapshot(self, snapshot_name: str) -> "BaseMatrixOneQuery":
         """Add snapshot support - SQLAlchemy style chaining"""
-        self._snapshot_name = snapshot_name
+        self._snapshot_name = _validated_snapshot(snapshot_name)
         return self
 
     def alias(self, alias_name: str) -> "BaseMatrixOneQuery":

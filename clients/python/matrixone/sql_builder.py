@@ -51,6 +51,13 @@ class DistanceFunction(Enum):
     INNER_PRODUCT = "inner_product"
 
 
+def _validated_snapshot(snapshot: Optional[str]) -> Optional[str]:
+    """Only None may select live data instead of a named snapshot."""
+    if snapshot is not None and (not isinstance(snapshot, str) or not snapshot):
+        raise ValueError("snapshot must be a nonempty string or None")
+    return snapshot
+
+
 class MatrixOneSQLBuilder:
     """
     Unified SQL Builder for MatrixOne operations.
@@ -201,8 +208,8 @@ class MatrixOneSQLBuilder:
     # FROM clause methods
     def from_table(self, table_name: str, snapshot: Optional[str] = None) -> "MatrixOneSQLBuilder":
         """Set FROM table with optional snapshot"""
+        self._from_snapshot = _validated_snapshot(snapshot)
         self._from_table = table_name
-        self._from_snapshot = snapshot
         return self
 
     # JOIN clause methods

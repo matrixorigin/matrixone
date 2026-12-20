@@ -28,6 +28,7 @@ from sqlalchemy.orm import declarative_base
 
 from matrixone import AsyncClient, Client
 from matrixone.orm import Query
+from matrixone.sql_builder import MatrixOneSQLBuilder
 
 Base = declarative_base()
 
@@ -53,14 +54,16 @@ def make_query():
         async def async_execute(sql, params=None):
             return execute(sql, params)
 
-        def build(kind):
+        def build(kind, snapshot=None):
             if kind == "async":
                 client = AsyncClient()
                 client.execute = async_execute
-                return client.query(QueryRow)
+                return client.query(QueryRow, snapshot=snapshot)
             client = Client()
             client.execute = execute
-            return Query(QueryRow, client) if kind == "legacy" else client.query(QueryRow)
+            if kind == "legacy":
+                return Query(QueryRow, client, snapshot_name=snapshot)
+            return client.query(QueryRow, snapshot=snapshot)
 
         yield build
     finally:
@@ -69,6 +72,30 @@ def make_query():
 
 async def resolve(result):
     return await result if inspect.isawaitable(result) else result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["sync", "async", "legacy"])
+async def test_empty_snapshot_cannot_read_live_rows(make_query, kind):
+    with pytest.raises(ValueError, match="snapshot"):
+        await resolve(make_query(kind, snapshot="").count())
+    assert await resolve(make_query(kind, snapshot=None).count()) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["sync", "async", "legacy"])
+async def test_empty_snapshot_cannot_delete_live_rows(make_query, kind):
+    with pytest.raises(ValueError, match="snapshot"):
+        await resolve(make_query(kind).snapshot("").delete())
+    assert await resolve(make_query(kind).count()) == 4
+
+
+@pytest.mark.parametrize("snapshot", ["", False, 0])
+def test_invalid_snapshot_preserves_existing_source(snapshot):
+    builder = MatrixOneSQLBuilder().from_table("query_rows", snapshot="nightly")
+    with pytest.raises(ValueError, match="snapshot"):
+        builder.from_table("other", snapshot=snapshot)
+    assert builder.build() == ("SELECT * FROM query_rows{snapshot = 'nightly'}", [])
 
 
 @pytest.mark.asyncio
