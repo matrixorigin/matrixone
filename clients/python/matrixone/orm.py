@@ -59,8 +59,8 @@ __all__ = ["declarative_base", "Query", "MatrixOneQuery"]
 
 
 def _first_query(query):
-    """Limit a private copy without changing the caller's reusable query."""
-    return copy(query).limit(1)
+    """Cap a private copy at one row without widening an explicit LIMIT 0."""
+    return copy(query).limit(0 if query._limit_count == 0 else 1)
 
 
 def _count_sql(sql):
@@ -599,6 +599,14 @@ class Query:
             - For model queries, returns the first column value from the model
             - Returns None if no results are found
         """
+        if self._select_columns:
+            # Explicit projections can reorder columns or repeat labels. Read
+            # by position before model construction loses that distinction.
+            query = _first_query(self)
+            sql, params = query._build_select_sql()
+            rows = query._execute(sql, params).rows
+            return rows[0][0] if rows else None
+
         result = self.first()
         if result is None:
             return None
