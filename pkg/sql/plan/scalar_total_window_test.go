@@ -24,9 +24,9 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
-	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 // setPlanTestCNs makes the planner see a cluster of n CNs.
@@ -190,13 +190,68 @@ func TestWindowScalarTotalCost(t *testing.T) {
 	}
 }
 
-// The total keeps the type that the subquery had.
-func TestWindowScalarTotalKeepsType(t *testing.T) {
+// The total keeps the type that the subquery had, and no group pays for a DECIMAL
+// cast through text. TPC-H Q11 lost more time to it than the rewrite saves.
+func TestWindowScalarTotalType(t *testing.T) {
 	setPlanTestCNs(t, 1)
-	const q = `select s_nationkey, count(*) as v, (select count(*) from partsupp, supplier where ps_suppkey = s_suppkey) as total
-		from partsupp, supplier where ps_suppkey = s_suppkey group by s_nationkey`
-	query := optimizeTPCHWithStats(t, q, nil)
-	windows, _ := scalarTotalShape(query)
-	require.Len(t, windows, 1)
-	require.Equal(t, int32(types.T_int64), query.Nodes[query.Steps[0]].ProjectList[2].Typ.Id)
+	const from = "from partsupp, supplier where ps_suppkey = s_suppkey"
+	for _, tc := range []struct {
+		agg      string
+		cast     bool
+		overload int32
+	}{
+		{agg: "sum(ps_supplycost * ps_availqty)"},
+		{agg: "max(ps_supplycost)"},
+		{agg: "sum(ps_availqty)", cast: true, overload: function.ExactDecimalCastOverload},
+		{agg: "count(*)", cast: true},
+	} {
+		t.Run(tc.agg, func(t *testing.T) {
+			sql := fmt.Sprintf("select s_nationkey, %[1]s as v, (select %[1]s %[2]s) as total %[2]s group by s_nationkey", tc.agg, from)
+			query := optimizeTPCHWithStats(t, sql, nil)
+			windows, _ := scalarTotalShape(query)
+			require.Len(t, windows, 1)
+			root := query.Nodes[query.Steps[0]]
+			require.Len(t, root.ProjectList, 3)
+
+			alone := optimizeTPCHWithStats(t, fmt.Sprintf("select %s %s", tc.agg, from), nil)
+			want := alone.Nodes[alone.Steps[0]].ProjectList[0].Typ
+			got := root.ProjectList[2].Typ
+			require.Equal(t, []int32{want.Id, want.Width, want.Scale}, []int32{got.Id, got.Width, got.Scale})
+
+			casts := 0
+			for _, n := range query.Nodes {
+				for _, expr := range n.ProjectList {
+					if fn := expr.GetF(); fn != nil && fn.Func.ObjName == "cast" {
+						_, overload := function.DecodeOverloadID(fn.Func.Obj)
+						require.Equal(t, tc.overload, overload)
+						casts++
+					}
+				}
+			}
+			require.Equal(t, tc.cast, casts == 1, "%d casts", casts)
+		})
+	}
+}
+
+// Q11's filter compares each group with the total and casts neither.
+func TestWindowScalarTotalQ11FilterDoesNotCastTheTotal(t *testing.T) {
+	setPlanTestCNs(t, 1)
+	sql, err := os.ReadFile("tpch/q11.sql")
+	require.NoError(t, err)
+	filters := 0
+	for _, n := range optimizeTPCHWithStats(t, string(sql), nil).Nodes {
+		for _, filter := range n.FilterList {
+			if filter.GetF().GetFunc().GetObjName() != ">" {
+				continue
+			}
+			filters++
+			require.NoError(t, planpb.VisitExprTree(filter, func(expr *planpb.Expr) error {
+				if fn := expr.GetF(); fn != nil && fn.Func.ObjName == "cast" {
+					require.Nil(t, fn.Args[0].GetCol(), "a cast of %v", fn.Args[0])
+				}
+				return nil
+			}))
+		}
+	}
+	require.Equal(t, 1, filters)
 }

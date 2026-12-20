@@ -31,6 +31,9 @@ import (
 const (
 	scalarTotalWindowRowCost       = 12
 	scalarTotalSerialWindowRowCost = 300
+	// scalarTotalCountRowCost is added for a COUNT, whose sum is a DECIMAL that
+	// every row casts back to an integer.
+	scalarTotalCountRowCost = 20
 	// scalarTotalMaxWindowBytes bounds what the window may hold, by estimate. It
 	// keeps its whole input in memory, while the aggregates can spill.
 	scalarTotalMaxWindowBytes = 1 << 30
@@ -99,14 +102,13 @@ func (builder *QueryBuilder) windowScalarTotal(join *planpb.Node, remap map[[2]i
 			break
 		}
 	}
-	if pos < 0 || !builder.scalarTotalWindowPays(groups, total) {
-		return 0, false
-	}
-
 	// COUNT is the sum of the groups' counts; the others combine themselves.
-	name := wanted.GetF().Func.ObjName
+	name, rowCost := wanted.GetF().Func.ObjName, 0.0
 	if id, _ := function.DecodeOverloadID(wanted.GetF().Func.Obj); id == function.COUNT || id == function.STARCOUNT {
-		name = "sum"
+		name, rowCost = "sum", scalarTotalCountRowCost
+	}
+	if pos < 0 || !builder.scalarTotalWindowPays(groups, total, rowCost) {
+		return 0, false
 	}
 	combined, err := BindFuncExprImplByPlanExpr(builder.GetContext(), name,
 		[]*planpb.Expr{GetColExpr(wanted.Typ, groups.BindingTags[1], int32(pos))})
@@ -114,11 +116,9 @@ func (builder *QueryBuilder) windowScalarTotal(join *planpb.Node, remap map[[2]i
 		return 0, false
 	}
 	windowTag := builder.genNewBindTag()
-	value := GetColExpr(combined.Typ, windowTag, 0)
-	if !sameSemiContainmentType(combined.Typ, total.AggList[0].Typ) {
-		if value, err = appendCastBeforeExpr(builder.GetContext(), value, total.AggList[0].Typ); err != nil {
-			return 0, false
-		}
+	value, err := builder.scalarTotalValue(GetColExpr(combined.Typ, windowTag, 0), total.AggList[0].Typ)
+	if err != nil {
+		return 0, false
 	}
 	builder.nameByColRef[[2]int32{windowTag, 0}] = builder.nameByColRef[[2]int32{total.BindingTags[1], 0}]
 	windowID := builder.appendNode(&planpb.Node{
@@ -145,6 +145,23 @@ func (builder *QueryBuilder) windowScalarTotal(join *planpb.Node, remap map[[2]i
 		}
 	}
 	return windowID, true
+}
+
+// scalarTotalValue gives the window's result the type that the total had. SUM
+// over sums declares more digits than SUM over the rows, but it is the same
+// number, so it needs no check against the narrower type. The conversion runs
+// for every group: the ordinary DECIMAL cast, which goes through text, took
+// more time than all that TPC-H Q11 saves.
+func (builder *QueryBuilder) scalarTotalValue(value *planpb.Expr, typ planpb.Type) (*planpb.Expr, error) {
+	from, to := types.T(value.Typ.Id), types.T(typ.Id)
+	switch {
+	case from == to && value.Typ.Scale == typ.Scale:
+		value.Typ = typ
+		return value, nil
+	case from == types.T_decimal256 && to == types.T_decimal128 && value.Typ.Scale == typ.Scale:
+		return appendCastBeforeExprWithOverload(builder.GetContext(), value, typ, function.ExactDecimalCastOverload)
+	}
+	return appendCastBeforeExpr(builder.GetContext(), value, typ)
 }
 
 func scalarTotalAggregate(agg *planpb.Node) bool {
@@ -246,8 +263,9 @@ func (builder *QueryBuilder) sameScalarTotalInput(leftID, rightID int32, tags ma
 }
 
 // scalarTotalWindowPays compares the groups that the window holds with the rows
-// that are no longer read a second time.
-func (builder *QueryBuilder) scalarTotalWindowPays(groups, total *planpb.Node) bool {
+// that are no longer read a second time. extraRowCost is what each group costs
+// besides the window.
+func (builder *QueryBuilder) scalarTotalWindowPays(groups, total *planpb.Node, extraRowCost float64) bool {
 	ReCalcNodeStats(groups.NodeId, builder, true, false, true)
 	ReCalcNodeStats(total.Children[0], builder, true, false, true)
 	rows := groups.Stats.Outcnt
@@ -279,7 +297,7 @@ func (builder *QueryBuilder) scalarTotalWindowPays(groups, total *planpb.Node) b
 	if !builder.isPrepareStatement && builder.runsOnOneCN() {
 		rowCost = scalarTotalWindowRowCost
 	}
-	return rows*rowCost < saved
+	return rows*(rowCost+extraRowCost) < saved
 }
 
 // runsOnOneCN reports whether the cluster has no second CN to run a part of the
