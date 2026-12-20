@@ -524,15 +524,19 @@ func TestHandleLoadTable(t *testing.T) {
 	var targetsLocked atomic.Bool
 	ses.txnHandler.storage = eng
 	ses.txnHandler.txnOp = txnOp
-	eng.EXPECT().Database(gomock.Any(), "tpch", txnOp).Return(db, nil).Times(2)
-	db.EXPECT().Relation(gomock.Any(), "orders", nil).Return(rel, nil)
+	eng.EXPECT().Database(gomock.Any(), "tpch", txnOp).Return(db, nil).Times(3)
+	db.EXPECT().Relation(gomock.Any(), "orders", nil).Return(rel, nil).Times(2)
 
 	def := &plan.TableDef{
 		Name: "orders",
-		Cols: []*plan.ColDef{{
-			Name: "o_orderkey", Typ: plan.Type{Id: int32(types.T_int64)},
-			Default: &plan.Default{},
-		}},
+		Cols: []*plan.ColDef{
+			{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}, Primary: true, Default: &plan.Default{}},
+			{
+				Name:    "payload",
+				Typ:     plan.Type{Id: int32(types.T_varchar), Width: 20, Scale: types.UTF8MB4BinColumnScale},
+				Default: &plan.Default{NullAbility: true},
+			},
+		},
 	}
 	rel.EXPECT().GetTableDef(gomock.Any()).Return(def).AnyTimes()
 	rel.EXPECT().GetTableName().Return("orders")
@@ -560,8 +564,10 @@ func TestHandleLoadTable(t *testing.T) {
 		FilePath: tableDumpReadyName,
 		Entries:  []fileservice.IOEntry{{Offset: 0, Size: 1, Data: []byte("1")}},
 	}))
-	schemaHash, err := tableSchemaHash(def)
-	require.NoError(t, err)
+	// Pin the manifest hash from v4.2.9 DUMP TABLE for (id INT PRIMARY KEY,
+	// payload VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin).
+	// Computing it with the loader's formatter would hide compatibility breaks.
+	const schemaHash = "36a94e6d540c90766fb380fd234a541ac399798f0b2fa9992d49d8c8c6dfc1b6"
 	require.NoError(t, writeTableDumpJSON(context.Background(), dumpFS, tableDumpManifestName, &tableDumpManifest{
 		Version: tableDumpFormatVersion, SourceDatabase: "tpch", SourceTable: "orders",
 		SchemaHash: schemaHash,
@@ -582,7 +588,10 @@ func TestHandleLoadTable(t *testing.T) {
 	})
 	defer lockStub.Reset()
 	stmt := &tree.LoadTable{Table: tree.NewTableName("orders", tree.ObjectNamePrefix{}, nil), Path: dumpRoot}
-	require.NoError(t, handleLoadTable(context.Background(), ses, stmt))
+	def.Cols[1].Typ.Width = 21
+	require.ErrorContains(t, handleLoadTable(t.Context(), ses, stmt), "target table schema does not match table dump")
+	def.Cols[1].Typ.Width = 20
+	require.NoError(t, handleLoadTable(t.Context(), ses, stmt))
 	require.Equal(t, []string{object.Name}, workspace.protectedCloneFiles)
 	require.Equal(t, []string{object.Name}, workspace.trackedLoadFiles)
 	require.NoError(t, verifyTableDumpObject(context.Background(), targetFS, object.Name, object.Size, object.SHA256))

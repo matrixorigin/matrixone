@@ -98,6 +98,33 @@ func TestCompositePointCandidate(t *testing.T) {
 		})
 	}
 
+	t.Run("explicit text storage", func(t *testing.T) {
+		textTable := proto.Clone(table).(*pb.TableDef)
+		textTable.Cols[0].Typ = pb.Type{Id: int32(types.T_varchar), Width: 16, Scale: types.UTF8MB4BinColumnScale}
+		col := &pb.Expr{Typ: textTable.Cols[0].Typ, Expr: &pb.Expr_Col{Col: &pb.ColRef{RelPos: tag, ColPos: 0}}}
+		value := makePlan2StringConstExprWithType("u")
+		value.Typ.Width = 32
+		shared, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*pb.Expr{col, value})
+		require.NoError(t, err)
+		node := &pb.Node{TableDef: textTable, BindingTags: []int32{tag}, FilterList: []*pb.Expr{shared, or(first, second)}}
+
+		points := compositePointCandidate(node)
+		require.Len(t, points, 2)
+		for i, pair := range [][2]int64{{2, 3}, {4, 5}} {
+			require.Same(t, value, points[i][0])
+			require.Equal(t, pair[0], points[i][1].GetLit().GetI64Val())
+			require.Equal(t, pair[1], points[i][2].GetLit().GetI64Val())
+		}
+		require.Zero(t, value.Typ.Scale)
+		require.EqualValues(t, types.UTF8MB4BinColumnScale, col.Typ.Scale)
+
+		// A bound column can also carry the storage scale instead of the catalog selector.
+		col.Typ.Scale = 0
+		require.Len(t, compositePointCandidate(node), 2)
+		textTable.Cols[0].Typ.Scale = 2
+		require.Nil(t, compositePointCandidate(node), "an unknown scale must not match")
+	})
+
 	t.Run("bounded points", func(t *testing.T) {
 		arms := make([]*pb.Expr, maxCompositePoints+1)
 		for i := range arms {

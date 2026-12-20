@@ -34,6 +34,7 @@ const (
 	JoinMapResultUnfinalized JoinMapResultKind = iota
 	JoinMapResultSuccess
 	JoinMapResultBuildError
+	JoinMapResultStopped
 )
 
 // JoinMapBuildError is the immutable, typed error published by a failed
@@ -64,101 +65,35 @@ func NewJoinMapBuildError(err error) *JoinMapBuildError {
 	if err == nil {
 		err = moerr.NewInternalErrorNoCtx("hash build failed without an error")
 	}
-	classification := classifyBuildError(err)
-	if classification.pureCancellation {
-		contextErr := classification.contextError()
-		typed := classification.interrupted
-		if contextErr != nil {
-			buildErr := &JoinMapBuildError{contextErr: contextErr, message: err.Error()}
-			// Preserve the stable moerr detail for compatibility even though the
-			// cancellation identity, not the moerr, owns error unwrapping.
-			if typed != nil {
-				buildErr.err = cloneMoErr(typed)
+	cause, diagnostic := moerr.PipelineErrorForTransfer(err)
+	// Keep both local cancellation identities for errors.Is. The wire has
+	// room for just one code, with deadline taking precedence.
+	if moerr.IsPipelineInterruption(cause) || errors.Is(cause, context.DeadlineExceeded) {
+		canceled := errors.Is(diagnostic, context.Canceled)
+		deadline := errors.Is(diagnostic, context.DeadlineExceeded)
+		var identity error
+		switch {
+		case canceled && deadline:
+			identity = errors.Join(context.Canceled, context.DeadlineExceeded)
+		case deadline:
+			identity = context.DeadlineExceeded
+		case canceled:
+			identity = context.Canceled
+		}
+		if identity != nil {
+			result := &JoinMapBuildError{contextErr: identity, message: diagnostic.Error()}
+			var interrupted *moerr.Error
+			if errors.As(diagnostic, &interrupted) && interrupted.ErrorCode() == moerr.ErrQueryInterrupted {
+				result.err = cloneMoErr(interrupted)
 			}
-			return buildErr
-		}
-		if typed != nil {
-			// A pure "query interrupted" tree already carries a cancellation code
-			// that scope aggregation classifies as secondary.  Keep that code and
-			// its detail instead of downgrading it to an internal error.
-			return &JoinMapBuildError{err: cloneMoErr(typed)}
-		}
-	}
-	if classification.substantive != nil {
-		return &JoinMapBuildError{err: cloneMoErr(classification.substantive)}
-	}
-	return &JoinMapBuildError{err: moerr.NewInternalErrorNoCtx(err.Error())}
-}
-
-type buildErrorClassification struct {
-	pureCancellation bool
-	canceled         bool
-	deadline         bool
-	interrupted      *moerr.Error
-	substantive      *moerr.Error
-}
-
-func (c buildErrorClassification) contextError() error {
-	if c.canceled && c.deadline {
-		return errors.Join(context.Canceled, context.DeadlineExceeded)
-	}
-	if c.canceled {
-		return context.Canceled
-	}
-	if c.deadline {
-		return context.DeadlineExceeded
-	}
-	return nil
-}
-
-// classifyBuildError walks the error tree once. A cancellation is secondary
-// only if every leaf is cancellation-shaped; otherwise retain the first
-// substantive MatrixOne error, if any.
-func classifyBuildError(err error) buildErrorClassification {
-	if err == nil {
-		return buildErrorClassification{}
-	}
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		children := joined.Unwrap()
-		if len(children) == 0 {
-			return buildErrorClassification{}
-		}
-		result := buildErrorClassification{pureCancellation: true}
-		for _, child := range children {
-			item := classifyBuildError(child)
-			result.pureCancellation = result.pureCancellation && item.pureCancellation
-			result.canceled = result.canceled || item.canceled
-			result.deadline = result.deadline || item.deadline
-			if result.interrupted == nil {
-				result.interrupted = item.interrupted
-			}
-			if result.substantive == nil {
-				result.substantive = item.substantive
-			}
-		}
-		return result
-	}
-	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
-		if child := wrapped.Unwrap(); child != nil {
-			return classifyBuildError(child)
+			return result
 		}
 	}
 	var me *moerr.Error
-	if errors.As(err, &me) {
-		if contextCancellationMoErr(me) {
-			return buildErrorClassification{pureCancellation: true, interrupted: me}
-		}
-		return buildErrorClassification{substantive: me}
+	if errors.As(cause, &me) {
+		return &JoinMapBuildError{err: cloneMoErr(me)}
 	}
-	canceled := errors.Is(err, context.Canceled)
-	deadline := errors.Is(err, context.DeadlineExceeded)
-	return buildErrorClassification{pureCancellation: canceled || deadline, canceled: canceled, deadline: deadline}
-}
-
-// contextCancellationMoErr reports whether a MatrixOne error already denotes
-// cancellation rather than a substantive execution failure.
-func contextCancellationMoErr(err *moerr.Error) bool {
-	return err != nil && err.ErrorCode() == moerr.ErrQueryInterrupted
+	return &JoinMapBuildError{err: moerr.NewInternalErrorNoCtx(diagnostic.Error())}
 }
 
 func cloneMoErr(src *moerr.Error) *moerr.Error {
@@ -288,6 +223,7 @@ type JoinMapResult struct {
 	kind     JoinMapResultKind
 	joinMap  *JoinMap
 	buildErr *JoinMapBuildError
+	stop     *moerr.PipelineStop
 }
 
 // NewJoinMapResult creates a successful terminal result.  A nil map means a
@@ -301,12 +237,19 @@ func NewJoinMapBuildErrorResult(err error) JoinMapResult {
 	return JoinMapResult{kind: JoinMapResultBuildError, buildErr: NewJoinMapBuildError(err)}
 }
 
+// NewJoinMapStoppedResult records a revoked build before it produced a complete
+// JoinMap. The cancellation belongs to the producer's downstream owner.
+func NewJoinMapStoppedResult(stop *moerr.PipelineStop) JoinMapResult {
+	return JoinMapResult{kind: JoinMapResultStopped, stop: stop}
+}
+
 func (r JoinMapResult) Kind() JoinMapResultKind {
 	return r.kind
 }
 
 func (r JoinMapResult) Finalized() bool {
-	return r.kind == JoinMapResultSuccess || r.kind == JoinMapResultBuildError
+	return r.kind == JoinMapResultSuccess || r.kind == JoinMapResultBuildError ||
+		r.kind == JoinMapResultStopped && r.stop != nil
 }
 
 func (r JoinMapResult) IsSuccess() bool {
@@ -335,8 +278,11 @@ func (r JoinMapResult) BuildError() *JoinMapBuildError {
 	return r.buildErr
 }
 
-// Err returns the typed terminal error, or nil for successful results.
+// Err returns the terminal error, or nil for successful results.
 func (r JoinMapResult) Err() error {
+	if r.stop != nil {
+		return moerr.NewInternalErrorNoCtx("join map build stopped before publishing its result")
+	}
 	if e := r.BuildError(); e != nil {
 		return e
 	}
