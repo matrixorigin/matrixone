@@ -96,5 +96,18 @@ func TestSelectIntoUserVariablesExecution(t *testing.T) {
 				checkVariables(t)
 			})
 		}
+		for _, tc := range []struct {
+			query string
+			want  int
+		}{
+			{"select sql_calc_found_rows id into @ci_id from select_into_src order by id limit 1", 2},
+			{"select id into @ci_id from select_into_src where id=7", 1},
+			{"select id into @ci_id from select_into_src where id=0", 0},
+		} {
+			execSQLDB(t, ctx, db, tc.query)
+			var found int
+			require.NoError(t, db.QueryRowContext(ctx, "select found_rows()").Scan(&found))
+			require.Equal(t, tc.want, found, tc.query)
+		}
 	})
 }
