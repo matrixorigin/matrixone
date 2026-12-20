@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/common/rscthrottler"
@@ -158,7 +159,10 @@ type container struct {
 	sources        map[uint64]engine.Relation
 
 	insertBuf []*batch.Batch
-	deleteBuf []*batch.Batch
+	// insertKeep selects non-NULL UNIQUE keys during insert batch compaction.
+	// The operator reuses its storage within an execution and releases it in Reset and Free.
+	insertKeep bitmap.Bitmap
+	deleteBuf  []*batch.Batch
 
 	seenTargetRows map[uint64]*hashmap.StrHashMap
 	seenRowsGrant  int64
@@ -235,6 +239,7 @@ func (update *MultiUpdate) Reset(proc *process.Process, pipelineFailed bool, err
 			buf.CleanOnlyData()
 		}
 	}
+	update.ctr.insertKeep.Free()
 
 	for _, buf := range update.ctr.deleteBuf {
 		if buf != nil {
@@ -269,6 +274,7 @@ func (update *MultiUpdate) Free(proc *process.Process, pipelineFailed bool, err 
 		}
 	}
 	update.ctr.insertBuf = nil
+	update.ctr.insertKeep.Free()
 
 	for _, buf := range update.ctr.deleteBuf {
 		if buf != nil {
