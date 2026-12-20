@@ -225,7 +225,7 @@ func TestGraphTableAnyShortest(t *testing.T) {
 			{"-[is road]->{2,}", walkStep{table: "road", least: 2, max: -1}},
 			{"-[is road]->{3,4}", walkStep{table: "road", least: 3, max: 4}},
 			{"-[is road]->{,2}", walkStep{table: "road", max: 2}},
-			{"-[e is road where e.length < 5]->+", walkStep{table: "road", shorter: 5, least: 1, max: -1}},
+			{"-[e is road where e.length > 200]->+", walkStep{table: "road", longer: 200, least: 1, max: -1}},
 			// Paths over several edge and vertex tables.
 			{"->*", walkStep{max: -1}},
 			{"->+", walkStep{least: 1, max: -1}},
