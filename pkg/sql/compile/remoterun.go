@@ -642,6 +642,9 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 	if op.OpType() == vm.MembershipCollect {
 		return -1, nil, moerr.NewNotSupportedNoCtx("membership collectors run with their local hash build")
 	}
+	if op.OpType() == vm.LookupJoin {
+		return -1, nil, moerr.NewNotSupportedNoCtx("lookup joins of a recursive CTE run on the coordinator")
+	}
 	opBase := op.GetOperatorBase()
 	in := &pipeline.Instruction{
 		Op:      int32(op.OpType()),
