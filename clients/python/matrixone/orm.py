@@ -473,16 +473,21 @@ class Query:
         names = self._select_columns or ([col.name for col in table.columns] if table is not None else [])
         columns = columns or names
         mapper = getattr(self.model_class, '__mapper__', None)
-        attributes = (
-            {
-                col.name: mapper.get_property_by_column(col).key if mapper is not None else col.name
-                for col in table.columns
-            }
-            if table is not None
-            else {}
-        )
+        attributes = {}
+        if table is not None and mapper is not None:
+            from sqlalchemy.orm.exc import UnmappedColumnError
+
+            for col in table.columns:
+                try:
+                    attributes[col.name] = mapper.get_property_by_column(col).key
+                except UnmappedColumnError:
+                    # Keep excluded fields in position until matched with their row values.
+                    attributes[col.name] = None
+        keys = [attributes.get(name, name) for name in columns]
+        if attributes and keys and all(key is None for key in keys):
+            raise UnmappedColumnError('No selected column is mapped to this model')
         return [
-            self.model_class(**{attributes.get(name, name): value for name, value in zip(columns, row)})
+            self.model_class(**{key: value for key, value in zip(keys, row) if key is not None})
             for row in result.rows
         ]
 

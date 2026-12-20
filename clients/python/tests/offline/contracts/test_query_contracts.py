@@ -716,6 +716,52 @@ def test_legacy_mapped_physical_names_and_projection_order(query_client):
     assert Query(table_model, query_client).filter('id=?', 1).first().text == 'red'
 
 
+@pytest.mark.parametrize('query_client', ['sync'], indirect=True)
+@pytest.mark.parametrize('projection', [None, ('text', 'id')])
+def test_legacy_partial_mapping_reads_only_mapped_attributes(query_client, projection):
+    from matrixone.orm import Query
+
+    table = sa.Table(
+        'items', sa.MetaData(), sa.Column('id', sa.Integer, primary_key=True),
+        sa.Column('value', sa.Integer), sa.Column('text', sa.String),
+    )
+
+    class Partial(declarative_base()):
+        __table__ = table
+        __mapper_args__ = {'exclude_properties': ['value']}
+        key = table.c.id
+        label = table.c.text
+
+    query = Query(Partial, query_client).order_by('id')
+    if projection:
+        query.select(*projection)
+    rows = query.all()
+    assert [(row.key, row.label) for row in rows] == [(1, 'red'), (2, 'blue'), (3, None)]
+    assert all(not hasattr(row, 'value') for row in rows)
+    assert query.filter_by(key=2).one().label == 'blue'
+    assert query.filter_by(key=99).all() == []
+    with pytest.raises(sa.orm.exc.UnmappedColumnError):
+        Query(Partial, query_client).select('value').all()
+    with pytest.raises(ValueError, match='Unknown model field'):
+        query.filter_by(value=1)
+
+
+@pytest.mark.parametrize('query_client', ['sync'], indirect=True)
+def test_legacy_mapping_resolves_labeled_column_property(query_client):
+    from matrixone.orm import Query
+
+    table = sa.Table(
+        'items', sa.MetaData(), sa.Column('id', sa.Integer, primary_key=True), sa.Column('text', sa.String),
+    )
+
+    class Labeled(declarative_base()):
+        __table__ = table
+        label = sa.orm.column_property(table.c.text.label('display'))
+
+    row = Query(Labeled, query_client).select('id', 'text').filter_by(id=1).one()
+    assert (row.id, row.label) == (1, 'red')
+
+
 @pytest.mark.parametrize('table_name', ['order', 'line items'])
 def test_async_database_quotes_mapped_components_once(table_name):
     from matrixone.async_orm import AsyncMatrixOneQuery
