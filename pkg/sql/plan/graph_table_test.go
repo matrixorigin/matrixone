@@ -320,6 +320,101 @@ func TestGraphTableSeveralPaths(t *testing.T) {
 	}
 }
 
+// Every number of repetitions is planned as its own branch.
+func TestGraphTableBoundedQuantifiers(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL, graphReportsDDL, graphPersonDDL, graphCompanyDDL, graphOwnsDDL, graphHoldsDDL)
+	registerGraph(t, compiler, graphOrgDecl)
+	registerGraph(t, compiler, graphSplitDecl)
+	registerGraph(t, compiler, graphOwnershipDecl)
+	plan := func(graph, pattern string) (*pb.Query, error) {
+		p, err := buildGraphPlan(t, compiler, "select * from graph_table("+graph+" match "+pattern+" columns (1 as n))")
+		if err != nil {
+			return nil, err
+		}
+		return p.GetQuery(), nil
+	}
+	for _, tc := range []struct {
+		graph, pattern  string
+		scans, branches int
+	}{
+		{"split_graph", "(a)-[is reports_to]->{2}(b)", 5, 1},
+		{"split_graph", "(a)->{2}(b)", 5, 1},
+		{"split_graph", "(a)-[is reports_to]->{1,3}(b)", 3 + 5 + 7, 3},
+		// Zero repetitions read the one vertex both ends are.
+		{"split_graph", "(a)-[is reports_to]->{0,2}(b)", 1 + 3 + 5, 3},
+		{"split_graph", "(a)-[is reports_to]->{,2}(b)", 1 + 3 + 5, 3},
+		// Two orientations per repetition.
+		{"split_graph", "(a)-[is reports_to]-{1,2}(b)", 2*3 + 4*5, 2 + 4},
+		// Both ends are one vertex: a loop, or a cycle of two edges.
+		{"split_graph", "(a)-[is reports_to]->{1,2}(a)", 2 + 4, 2},
+		{"split_graph", "(a)-[is reports_to]->{1,2}(b)-[is reports_to]->(c)", 5 + 7, 2},
+		{"split_graph", "(a)-[is reports_to]->{1,2}(b), (b)-[is reports_to]->{1,2}(c)", 5 + 7 + 7 + 9, 4},
+		{"org_graph", "(a)-[is reports_to]->{1,3}(b)", 2 + 3 + 4, 3},
+		// person->company, then company->company, where only the end has a label
+		// test: a vertex between two repetitions can be any vertex.
+		{"ownership", "(a is human)-[is owns]->{1,3}(b is party)", 3 + 5 + 7, 3},
+		{"ownership", "(a is party)-[is owns]->{0,1}(b is human)", 1, 1},
+	} {
+		t.Run(tc.graph+tc.pattern, func(t *testing.T) {
+			q, err := plan(tc.graph, tc.pattern)
+			require.NoError(t, err)
+			require.Equal(t, tc.branches-1, countNodes(q, pb.Node_UNION_ALL))
+			require.Equal(t, tc.scans, countNodes(q, pb.Node_TABLE_SCAN))
+		})
+	}
+	// Two choices per repetition: 2 + 4 + ... + 128 = 254 branches of 256. One
+	// more repetition exceeds the plan nodes before the branches.
+	_, err := plan("split_graph", "(a)-[is reports_to]-{1,7}(b)")
+	require.NoError(t, err)
+	_, err = plan("split_graph", "(a)-[is reports_to]-{1,8}(b)")
+	require.ErrorContains(t, err, "budget exceeded")
+}
+
+// The predicate of a quantified edge is checked like a WHERE clause, also when
+// only walks without an edge can match and no branch evaluates it.
+func TestGraphTableQuantifiedPredicateIsBound(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphPersonDDL, graphCompanyDDL, graphOwnsDDL)
+	registerGraph(t, compiler, `create property graph estate
+		vertex tables (
+			pgq_person as person key (id) label human properties (name),
+			pgq_company as company key (id) label firm properties (name))
+		edge tables (pgq_owns as owns key (id) source key (owner) references person (id)
+			destination key (owned) references company (id) label owns properties (id, owner))`)
+	// owns leads from a person to a company, so no edge connects two persons.
+	plan := func(edge, end string) (*pb.Query, error) {
+		p, err := buildGraphPlan(t, compiler, "select * from graph_table(estate match (a is human)-["+edge+"]->{,1}(b is "+end+") columns (a.name as a, b.name as b))")
+		if err != nil {
+			return nil, err
+		}
+		return p.GetQuery(), nil
+	}
+	for _, predicate := range []string{
+		"sum(e.owner) > 0", "e.id = 1 and count(*) > 1", "e.owner > 1 or max(e.id) = 2", "no_such_function(e.owner)",
+		"e.owner in (1, (2, 3))", "abs(e.owner, 1, 2) = 1", "row_number() over (order by e.id) = 1",
+	} {
+		t.Run(predicate, func(t *testing.T) {
+			_, matched := plan("e is owns where "+predicate, "firm")
+			require.Error(t, matched)
+			_, unmatched := plan("e is owns where "+predicate, "human")
+			require.EqualError(t, unmatched, matched.Error())
+		})
+	}
+	for _, edge := range []string{
+		"e is owns where e.owner > 1", "e where e.owner + 1 = e.id and (e.id is null or e.owner between 1 and 9)",
+		"e is owns where concat(e.owner, 'x') like '1%'", "is owns where rand() < 0.5", "e where property_exists(e, owner)",
+	} {
+		t.Run(edge, func(t *testing.T) {
+			q, err := plan(edge, "human")
+			require.NoError(t, err)
+			require.Equal(t, 1, countNodes(q, pb.Node_TABLE_SCAN), "only the identity walk")
+			require.Zero(t, countNodes(q, pb.Node_JOIN))
+			q, err = plan(edge, "firm")
+			require.NoError(t, err)
+			require.Equal(t, 3, countNodes(q, pb.Node_TABLE_SCAN))
+		})
+	}
+}
+
 func TestGraphTableLabelExpansion(t *testing.T) {
 	compiler := newGraphTestCompiler(t, graphPersonDDL, graphCompanyDDL, graphOwnsDDL, graphHoldsDDL)
 	registerGraph(t, compiler, graphOwnershipDecl)
@@ -473,11 +568,22 @@ func TestGraphTableRejectsInvalidPatterns(t *testing.T) {
 		{"unknown property in subquery", "select * from graph_table(org_graph match (a) where exists (select 1 from pgq_employee e where e.id = a.salary) columns (a.name as n))", "unknown graph property a.salary"},
 		{"path variable", "select * from graph_table(org_graph match p = (a) columns (a.name as n))", "path variables"},
 		{"path variable of a later path", "select * from graph_table(org_graph match (a), p = (b) columns (a.name as n))", "path variables"},
-		{"quantified edge of a later path", "select * from graph_table(org_graph match (a), (a)-[is reports_to]->*(b) columns (b.name as n))", "quantified edge patterns"},
+		{"unbounded quantifier of a later path", "select * from graph_table(org_graph match (a), (a)-[is reports_to]->*(b) columns (b.name as n))", "quantifier * without an upper bound"},
 		{"non-local element predicate across paths", "select * from graph_table(org_graph match (a), (b where b.name = a.name) columns (b.name as n))", "another element's variable a"},
 		{"vertex and edge variable across paths", "select * from graph_table(org_graph match (a)-[e is reports_to]->(b), (e) columns (b.name as n))", "both a vertex and an edge"},
-		{"quantified edge", "select * from graph_table(org_graph match (a)-[is reports_to]->{2}(b) columns (b.name as n))", "quantified edge patterns"},
-		{"quantified abbreviated edge", "select * from graph_table(org_graph match (a)->{2}(b) columns (b.name as n))", "quantified edge patterns"},
+		{"unbounded quantifier", "select * from graph_table(org_graph match (a)-[is reports_to]->+(b) columns (b.name as n))", "quantifier + without an upper bound"},
+		{"quantifier without an upper bound", "select * from graph_table(org_graph match (a)-[is reports_to]->{2,}(b) columns (b.name as n))", "quantifier {2,} without an upper bound"},
+		{"quantifier above the limit", "select * from graph_table(org_graph match (a)-[is reports_to]->{1,11}(b) columns (b.name as n))", "quantifier {1,11}: the upper bound must be at most 10"},
+		{"reversed quantifier", "select * from graph_table(org_graph match (a)-[is reports_to]->{3,2}(b) columns (b.name as n))", "quantifier {3,2}: the upper bound must be at least 1 and at least the lower bound"},
+		{"quantifier of zero", "select * from graph_table(org_graph match (a)-[is reports_to]->{0}(b) columns (b.name as n))", "quantifier {0}: the upper bound must be at least 1"},
+		{"repeated edge in COLUMNS", "select * from graph_table(org_graph match (a)-[e is reports_to]->{1,2}(b) columns (e.id as n))", "reference to e outside its quantified edge pattern"},
+		{"repeated edge in an aggregate", "select * from graph_table(org_graph match (a)-[e is reports_to]->{1,2}(b) columns (count(e.id) as n))", "reference to e outside its quantified edge pattern"},
+		{"repeated edge in the graph predicate", "select * from graph_table(org_graph match (a)-[e is reports_to]->{1,2}(b) where e.id = 1 columns (b.name as n))", "reference to e outside its quantified edge pattern"},
+		{"PROPERTY_EXISTS on a repeated edge", "select * from graph_table(org_graph match (a)-[e is reports_to]->{1,2}(b) columns (property_exists(e, id) as n))", "reference to e outside its quantified edge pattern"},
+		{"repeated edge declared twice", "select * from graph_table(org_graph match (a)-[e is reports_to]->{1,2}(b)-[e is reports_to]->(c) columns (b.name as n))", "graph variable e of a quantified edge pattern is declared more than once"},
+		{"subquery on a repeated edge", "select * from graph_table(org_graph match (a)-[e is reports_to where exists (select 1)]->{1,2}(b) columns (b.name as n))", "subquery in the predicate of a quantified edge pattern"},
+		{"unknown property of a repeated edge", "select * from graph_table(org_graph match (a)-[e is reports_to where e.nosuch = 1]->{,2}(b) columns (b.name as n))", "unknown graph property e.nosuch"},
+		{"other variable in a repeated edge", "select * from graph_table(org_graph match (a)-[e is reports_to where a.name = 'x']->{1,2}(b) columns (b.name as n))", "another element's variable a"},
 		{"all properties", "select * from graph_table(org_graph match (a) columns (a.*))", "all-properties"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

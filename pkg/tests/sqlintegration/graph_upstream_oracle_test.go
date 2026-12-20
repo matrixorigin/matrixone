@@ -27,8 +27,9 @@ import "testing"
 //
 // The sample uses the 23.4 table names. birthdate AS dob is stored in a dob
 // column. Not ported: JSON dot notation, AS OF SCN/TIMESTAMP, PL/SQL
-// functions, and the quantified examples (aggregation, MATCHNUM 2, ELEMENT_NUMBER,
-// PATH_NAME, Examples 5-14, 5-15 and 5-21).
+// functions, and the examples that aggregate over a quantified pattern or
+// iterate over its elements (aggregation, MATCHNUM 2, ELEMENT_NUMBER, PATH_NAME
+// and Example 5-15).
 
 var oracleStudentsSetup = []string{
 	"create table university (id int primary key, name varchar(10))",
@@ -95,6 +96,14 @@ var oracleCases = []upstreamGraphCase{
 		want: []string{"John|1963-06-13", "Mary|1982-09-25", "Bob|1966-03-11", "Alice|1987-02-01", "ABC|NULL", "XYZ|NULL"}},
 	{ref: "spgdg 5-13", sql: "SELECT * FROM GRAPH_TABLE (students_graph MATCH (a IS person), (a IS person_ht) COLUMNS (a.name as name, a.dob as dob, a.height as height)) g",
 		want: []string{"John|1963-06-13|1.8", "Mary|1982-09-25|1.65", "Bob|1966-03-11|1.75", "Alice|1987-02-01|1.7"}},
+	{ref: "spgdg 5-14 exact", sql: "SELECT * FROM GRAPH_TABLE (students_graph MATCH (a is person WHERE a.name='Mary') -[is friends]->{2} (b is person) COLUMNS (a.name AS a , b.name AS b)) g",
+		want: []string{"Mary|Bob"}},
+	{ref: "spgdg 5-14 range", sql: "SELECT * FROM GRAPH_TABLE (students_graph MATCH (a is person WHERE a.name='Mary') -[is friends]->{1, 2} (b is person) COLUMNS (a.name AS a , b.name AS b)) g",
+		want: []string{"Mary|Alice", "Mary|John", "Mary|Bob"}},
+	{ref: "spgdg 5-14 upper bound", sql: "SELECT * FROM GRAPH_TABLE (students_graph MATCH (a is person WHERE a.name='Mary') -[is friends]->{,2} (b is person) COLUMNS (a.name AS a , b.name AS b)) g",
+		want: []string{"Mary|Mary", "Mary|Alice", "Mary|John", "Mary|Bob"}},
+	{ref: "spgdg 5-21", sql: "SELECT * FROM GRAPH_TABLE (students_graph MATCH (a IS person WHERE a.name='John') -[e IS friends]->{,1} (b IS person) WHERE a.person_id = b.person_id COLUMNS (a.person_id AS id_a, b.person_id AS id_b)) g",
+		want: []string{"1|1"}, note: "VERTEX_EQUAL(a, b) and VERTEX_ID spelled with the key"},
 	{ref: "spgdg 5-16", sql: "SELECT * FROM GRAPH_TABLE (students_graph MATCH (a IS person) -[e IS friends]-> (b IS person WHERE b.name = ?) WHERE a.name='John' COLUMNS (a.name AS person_a, b.name AS person_b, e.meeting_date AS met_on)) g",
 		args: []any{"Bob"}, want: []string{"John|Bob|2000-09-01"}, note: "the bind variable becomes a prepared-statement parameter"},
 	{ref: "spgdg creating graph g4", sql: `CREATE PROPERTY GRAPH g4 VERTEX TABLES (

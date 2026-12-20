@@ -136,8 +136,8 @@ func checkGraphTableSubset(ctx context.Context, g *tree.GraphTable) error {
 			return moerr.NewNotSupported(ctx, "GRAPH_TABLE path variables")
 		}
 		for _, hop := range path.Hops {
-			if hop.Quantifier != nil {
-				return moerr.NewNotSupported(ctx, "GRAPH_TABLE quantified edge patterns")
+			if err := checkGraphQuantifier(ctx, hop.Quantifier); err != nil {
+				return err
 			}
 		}
 	}
@@ -147,6 +147,34 @@ func checkGraphTableSubset(ctx context.Context, g *tree.GraphTable) error {
 		}
 	}
 	return nil
+}
+
+// graphMaxRepetitions is the largest upper bound of a quantifier, as in Oracle.
+const graphMaxRepetitions = 10
+
+// checkGraphQuantifier accepts bounded quantifiers. Every number of repetitions
+// is planned as its own branch, so the bound must be known and small.
+func checkGraphQuantifier(ctx context.Context, q *tree.GraphQuantifier) error {
+	switch {
+	case q == nil:
+		return nil
+	case q.Max < 0:
+		return moerr.NewNotSupportedf(ctx, "GRAPH_TABLE quantifier %s without an upper bound: a cycle has infinitely many walks", tree.String(q, dialect.MYSQL))
+	case q.Max == 0 || q.Min > q.Max:
+		return moerr.NewInvalidInputf(ctx, "GRAPH_TABLE quantifier %s: the upper bound must be at least 1 and at least the lower bound", tree.String(q, dialect.MYSQL))
+	case q.Max > graphMaxRepetitions:
+		return moerr.NewNotSupportedf(ctx, "GRAPH_TABLE quantifier %s: the upper bound must be at most %d", tree.String(q, dialect.MYSQL), graphMaxRepetitions)
+	}
+	return nil
+}
+
+// graphRepetitions returns how often a hop can repeat: once when it has no
+// quantifier, and from zero when its quantifier has no lower bound.
+func graphRepetitions(hop *tree.GraphHop) (least, most int) {
+	if hop.Quantifier == nil {
+		return 1, 1
+	}
+	return int(max(hop.Quantifier.Min, 0)), int(hop.Quantifier.Max)
 }
 
 func isGraphStar(expr tree.Expr) bool {
@@ -238,10 +266,19 @@ func (s graphScope) variable(ctx context.Context, name string) (graphVariable, e
 	if ok {
 		return v, nil
 	}
-	if _, declared := s.domains[name]; declared {
+	if domain, declared := s.domains[name]; declared {
+		if domain.repeated {
+			return v, graphRepeatedVariableError(ctx, name)
+		}
 		return v, moerr.NewNotSupportedf(ctx, "GRAPH_TABLE element predicate referencing another element's variable %s", name)
 	}
 	return v, moerr.NewInvalidInputf(ctx, "unknown graph variable %s", name)
+}
+
+// graphRepeatedVariableError rejects a reference to the variable of a quantified
+// edge outside that edge, where it stands for a list of edges.
+func graphRepeatedVariableError(ctx context.Context, name string) error {
+	return moerr.NewNotSupportedf(ctx, "GRAPH_TABLE reference to %s outside its quantified edge pattern", name)
 }
 
 // propertyExists follows Oracle: TRUE when at least one label of the
