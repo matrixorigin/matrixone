@@ -1413,8 +1413,8 @@ func TestStreamExpansionClaims(t *testing.T) {
 				t.Helper()
 				_, claim, err := c.getBackendForOperation("peer", tc.exclusive)
 				require.ErrorIs(t, err, ErrBackendCreating)
-				require.NotNil(t, claim)
-				return claim
+				require.NotNil(t, claim.state)
+				return claim.state
 			}
 			head := miss()
 			other := miss()
@@ -1433,7 +1433,7 @@ func TestStreamExpansionClaims(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
 			var start time.Time
-			require.ErrorIs(t, c.waitBackendCreateCompletion(ctx, "peer", &start, other), context.Canceled)
+			require.ErrorIs(t, c.waitBackendCreateCompletion(ctx, "peer", &start, backendCreateWait{state: other}), context.Canceled)
 			require.False(t, backendCreateDone(other))
 
 			// The secondary can fail before the head. Its replacement
@@ -1467,5 +1467,132 @@ func TestStreamExpansionClaims(t *testing.T) {
 				require.False(t, backendCreateDone(cold))
 			}
 		})
+	}
+}
+
+// The caller whose creation succeeds has already canceled. Its sibling must
+// use the published backend even if its own worker never makes progress.
+func TestStreamExpansionSiblingPublication(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		publishFirst, started bool
+	}{
+		{"queued head", false, false},
+		{"running head", false, true},
+		{"queued second", true, false},
+		{"running second", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc, err := NewClient(t.Name(), newTestBackendFactory(), WithClientMaxBackendPerHost(3),
+				WithClientInitBackends([]string{"peer"}, []int{1}), WithClientParallelStreamExpansion(),
+				WithClientAutoCreateQueueWaitTimeout(5*time.Second), WithClientAutoCreateWaitTimeout(5*time.Second))
+			require.NoError(t, err)
+			defer func() { require.NoError(t, rc.Close()) }()
+			c := rc.(*client)
+			mgr := newClientGCManager()
+			original := c.gcManager
+			c.gcManager = mgr
+			defer func() { c.gcManager = original; mgr.stop() }()
+			b, err := c.getBackend("peer", true)
+			require.NoError(t, err)
+			defer b.Unlock()
+
+			var wg sync.WaitGroup
+			defer wg.Wait()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			abandoned, leave := context.WithCancel(ctx)
+			defer leave()
+			hold := make(chan struct{})
+			defer close(hold)
+			deadline := time.After(5 * time.Second)
+			start := func(ctx context.Context) (*backendCreateState, <-chan error) {
+				t.Helper()
+				result := make(chan error, 1)
+				wg.Go(func() {
+					s, err := c.NewStream(ctx, "peer", true)
+					result <- err
+					if err == nil {
+						<-hold
+						assert.NoError(t, s.Close(false))
+					}
+				})
+				select {
+				case req := <-mgr.createC:
+					return req.state, result
+				case <-deadline:
+					t.Fatal("missing create request")
+					return nil, nil
+				}
+			}
+			receive := func(result <-chan error) error {
+				t.Helper()
+				select {
+				case err := <-result:
+					return err
+				case <-deadline:
+					t.Fatal("stream waiter did not return")
+					return nil
+				}
+			}
+			var slow, fast *backendCreateState
+			var waiting, canceled <-chan error
+			if tc.publishFirst {
+				fast, canceled = start(abandoned)
+				slow, waiting = start(ctx)
+			} else {
+				slow, waiting = start(ctx)
+				fast, canceled = start(abandoned)
+			}
+			if tc.started {
+				c.mu.Lock()
+				slow.markStarted()
+				c.mu.Unlock()
+			}
+			leave()
+			require.ErrorIs(t, receive(canceled), context.Canceled)
+			_, err = c.createBackendForClaimedState("peer", false, fast, true)
+			require.NoError(t, err)
+			require.NoError(t, receive(waiting))
+			require.False(t, backendCreateDone(slow))
+			require.Empty(t, mgr.createC)
+
+			// Keep the stream open. A new miss must wait for another
+			// publication, even though it joins the same slow claim.
+			_, next, err := c.getBackendForOperation("peer", true)
+			require.ErrorIs(t, err, ErrBackendCreating)
+			require.Same(t, slow, next.state)
+			require.NotNil(t, next.available())
+			require.False(t, next.publishedBy(time.Time{}))
+		})
+	}
+}
+
+// A reselected waiter keeps its original deadline. Use synthetic event times
+// so delayed scheduling and late publication are distinguished without sleeps.
+func TestStreamExpansionPublicationBudget(t *testing.T) {
+	const budget = time.Second
+	rc, err := NewClient(t.Name(), newTestBackendFactory(), WithClientAutoCreateWaitTimeout(budget))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rc.Close()) }()
+	c := rc.(*client)
+	original := time.Now().Add(-3 * budget)
+	for _, late := range []bool{false, true} {
+		state := newBackendCreateState(&backendGeneration{})
+		state.markStarted()
+		at := original.Add(budget)
+		if late {
+			at = at.Add(time.Nanosecond)
+		}
+		wait := backendCreateWait{state: state, capacity: &backendCapacity{ready: make(chan struct{}), at: at}}
+		close(wait.capacity.ready)
+		start := original
+		err := c.waitBackendCreateCompletion(t.Context(), "peer", &start, wait)
+		if late {
+			require.ErrorIs(t, err, ErrBackendCreateTimeout)
+		} else {
+			require.NoError(t, err)
+		}
+		require.Equal(t, original, start)
 	}
 }
