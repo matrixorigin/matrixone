@@ -344,6 +344,32 @@ func TestBoundPlanOrdersDimensionsByFactKeyActiveDomain(t *testing.T) {
 	require.Equal(t, item.Name, firstDimension)
 }
 
+// Scans of one table have the same statistics. Their order must not depend on
+// the iteration order of a map, or a query gets another plan from time to time.
+func TestEqualDimensionsAlwaysGetTheSamePlan(t *testing.T) {
+	for name, sql := range map[string]string{
+		"one fact table": `select count(*) from lineitem, part p1, part p2, part p3
+			where l_partkey = p1.p_partkey and l_suppkey = p2.p_partkey and l_linenumber = p3.p_partkey`,
+		"a cycle of self joins": `select count(*) from nation n1, nation n2, nation n3,
+			customer c1, customer c2, customer c3, orders o1, orders o2, orders o3
+			where n1.n_regionkey = n2.n_regionkey and n1.n_regionkey = n3.n_regionkey
+			and c1.c_nationkey = n1.n_nationkey and c2.c_nationkey = n2.n_nationkey and c3.c_nationkey = n3.n_nationkey
+			and o1.o_custkey = c1.c_custkey and o1.o_shippriority = c2.c_custkey
+			and o2.o_custkey = c2.c_custkey and o2.o_shippriority = c3.c_custkey
+			and o3.o_custkey = c3.c_custkey and o3.o_shippriority = c1.c_custkey`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			plans := map[string]int{}
+			for range 50 {
+				logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+				require.NoError(t, err)
+				plans[logicPlan.GetQuery().String()]++
+			}
+			require.Len(t, plans, 1, "different plans of 50")
+		})
+	}
+}
+
 func makeJoinVertices(n int) []*joinVertex {
 	vertices := make([]*joinVertex, n)
 	for i := range vertices {
