@@ -365,6 +365,26 @@ select * from graph_table(business match (c is company)-[h is hires where h.sinc
 ➤ name[12,32,0]  ¦  id[-5,64,0]  𝄀
 Acme  ¦  2  𝄀
 Globex  ¦  2
+select * from graph_table(business match (a is person where a.id <= 2)-[h is hires where h.since > 2021]->{,1}(b is person) columns (a.id as a, b.id as b)) order by a;
+➤ a[-5,64,0]  ¦  b[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2
+select * from graph_table(business match (a is person)-[h is hires where sum(h.since) > 0]->{,1}(b is person) columns (a.id as a, b.id as b));
+SQL syntax error: aggregate function sum not allowed in WHERE clause
+select * from graph_table(business match (a is company)-[h is hires where sum(h.since) > 0]->{,1}(b is person) columns (a.id as a, b.id as b));
+SQL syntax error: aggregate function sum not allowed in WHERE clause
+select * from graph_table(business match (a is person)-[h is hires where no_such_function(h.since)]->{,1}(b is person) columns (a.id as a, b.id as b));
+not supported: function or operator 'no_such_function'
+prepare hired from 'select * from graph_table(business match (c is company)-[h is hires where h.since <= ?]->{,2}(p) where p.id <= ? columns (c.name as name, p.id as id)) order by name, id';
+set @since = 2021, @most = 9;
+execute hired using @since, @most;
+➤ name[12,32,0]  ¦  id[-5,64,0]  𝄀
+Acme  ¦  2  𝄀
+Globex  ¦  2
+set @since = 1900;
+execute hired using @since, @most;
+➤ name[12,32,0]  ¦  id[-5,64,0]
+deallocate prepare hired;
 select * from graph_table(org_graph match (a is person where a.id = 2)->{1,2}(m), (m)<-(b is person where b.id = 3) columns (m.name as manager));
 ➤ manager[12,32,0]  𝄀
 Robin

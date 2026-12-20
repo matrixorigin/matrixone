@@ -16,6 +16,8 @@ package plan
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -174,14 +176,18 @@ func (p *graphPatternPlanner) planExprs(ctx context.Context) error {
 }
 
 // checkRepeatedPredicate validates the predicate of a quantified edge, which
-// holds for every repetition. The branches evaluate it, and may have none when
-// only zero repetitions match, so it is bound here once. A subquery would be
-// evaluated over the union of branches, where the repetitions have no names.
+// holds for every repetition. The branches evaluate it, and none does when only
+// zero repetitions match, so it is also bound here, as the WHERE clause of a
+// query over one of the edge tables. Nothing of that enters the plan. A
+// subquery would be evaluated over the union of branches, where the repetitions
+// have no names.
 func (p *graphPatternPlanner) checkRepeatedPredicate(ctx context.Context, position int, el tree.GraphElement, subquery bool) error {
 	if subquery {
 		return moerr.NewNotSupported(ctx, "GRAPH_TABLE subquery in the predicate of a quantified edge pattern")
 	}
 	scope := newGraphScope(p.domains)
+	where := NewBindContext(p.builder, p.ctx)
+	where.binder = NewWhereBinder(p.builder, where)
 	if el.Variable != nil {
 		name := el.Variable.Compare()
 		table := &GraphElementTable{}
@@ -189,8 +195,24 @@ func (p *graphPatternPlanner) checkRepeatedPredicate(ctx context.Context, positi
 			table = &edges[0].GraphElementTable
 		}
 		scope.vars[name] = graphVariable{domain: p.domains[name], alias: name, table: table}
+
+		columns := slices.Sorted(maps.Keys(table.columns))
+		types := make([]*Type, len(columns))
+		for i, column := range columns {
+			typ := table.columns[column].typ
+			types[i] = &typ
+		}
+		binding := NewBinding(p.builder.genNewBindTag(), -1, p.database, name, 0, columns,
+			make([]bool, len(columns)), types, false, make([]string, len(columns)))
+		where.bindings = append(where.bindings, binding)
+		where.bindingByTag[binding.tag] = binding
+		where.bindingByTable[name] = binding
 	}
-	_, err := scope.rewrite(ctx, el.Where.Expr)
+	expr, err := scope.rewrite(ctx, el.Where.Expr)
+	if err != nil {
+		return err
+	}
+	_, err = splitAndBindCondition(expr, NoAlias, where)
 	return err
 }
 

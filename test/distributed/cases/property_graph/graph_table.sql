@@ -175,6 +175,18 @@ select * from graph_table(org_graph match (a where a.name = 'Robin')-{2}(b) colu
 select * from graph_table(business match (p is person where p.id = 2)->{1,3}(x) columns (x.name as name)) order by name;
 -- the predicate of a quantified edge holds for every repetition
 select * from graph_table(business match (c is company)-[h is hires where h.since <= 2021]->{1,2}(p) columns (c.name as name, p.id as id)) order by name, id;
+-- hires leads from a company to a person: between two persons only the walk without an edge is left,
+-- and the predicate is still checked
+select * from graph_table(business match (a is person where a.id <= 2)-[h is hires where h.since > 2021]->{,1}(b is person) columns (a.id as a, b.id as b)) order by a;
+select * from graph_table(business match (a is person)-[h is hires where sum(h.since) > 0]->{,1}(b is person) columns (a.id as a, b.id as b));
+select * from graph_table(business match (a is company)-[h is hires where sum(h.since) > 0]->{,1}(b is person) columns (a.id as a, b.id as b));
+select * from graph_table(business match (a is person)-[h is hires where no_such_function(h.since)]->{,1}(b is person) columns (a.id as a, b.id as b));
+prepare hired from 'select * from graph_table(business match (c is company)-[h is hires where h.since <= ?]->{,2}(p) where p.id <= ? columns (c.name as name, p.id as id)) order by name, id';
+set @since = 2021, @most = 9;
+execute hired using @since, @most;
+set @since = 1900;
+execute hired using @since, @most;
+deallocate prepare hired;
 -- a quantified edge beside other paths
 select * from graph_table(org_graph match (a is person where a.id = 2)->{1,2}(m), (m)<-(b is person where b.id = 3) columns (m.name as manager));
 
