@@ -221,6 +221,8 @@ type Session struct {
 	// consumed by the ROW_COUNT() builtin. MySQL semantics: -1 after a
 	// result-set statement (SELECT/SHOW...), 0 after DDL, affected rows after DML.
 	lastAffectedRows int64
+	// Result-set count for FOUND_ROWS(), independent of DML affected rows.
+	lastFoundRows uint64
 
 	// tStmt is used only to record the StatementInfo
 	// QueryResult please use feSessionImpl.stmtProfile instead.
@@ -1517,6 +1519,18 @@ func (ses *Session) GetLastAffectedRows() int64 {
 	return ses.lastAffectedRows
 }
 
+func (ses *Session) SetLastFoundRows(num uint64) {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	ses.lastFoundRows = num
+}
+
+func (ses *Session) GetLastFoundRows() uint64 {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	return ses.lastFoundRows
+}
+
 func (ses *Session) SetCmd(cmd CommandType) {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
@@ -2770,6 +2784,8 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 	if cause := context.Cause(migrationCtx); cause != nil {
 		return cause
 	}
+	// PREPARE and SET replay must not replace the source session's result.
+	setFoundRows(ses, ses.GetProc(), snapshot.FoundRows)
 	// A refused transfer discards the destination session. Publish its
 	// CN-wide changes only once all replay and snapshot checks have passed.
 	for name, value := range pending {

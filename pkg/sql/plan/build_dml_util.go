@@ -768,7 +768,8 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 		if err != nil {
 			return err
 		}
-		if enabled && len(delCtx.tableDef.RefChildTbls) > 0 ||
+		// Disabling FK checks skips row validation, but children still reference this table ID.
+		if len(delCtx.tableDef.RefChildTbls) > 0 ||
 			delCtx.tableDef.ViewSql != nil ||
 			(util.TableIsClusterTable(delCtx.tableDef.GetTableType()) && accountId != catalog.System_Account) ||
 			delCtx.objRef.PubInfo != nil || !deleteOptToTruncate ||

@@ -209,6 +209,7 @@ type Lexer struct {
 	effects               []selectEffectAt
 	cteEffects            map[string]selectEffects
 	cteBindings           []cteEffectBinding
+	calcFoundRowsCount    int
 }
 
 // reservedKeywordsAfterAS lists tokens that represent reserved keywords
@@ -253,6 +254,7 @@ func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.effects = nil
 	l.cteEffects = nil
 	l.cteBindings = nil
+	l.calcFoundRowsCount = 0
 }
 
 func (l *Lexer) HasSQLMode(flag SQLModeFlag) bool {
@@ -446,7 +448,36 @@ func (l *Lexer) setCTEEffects(name string, effects selectEffects) {
 	l.cteEffects[name] = effects
 }
 
-func (l *Lexer) AppendStmt(stmt tree.Statement) {
+// Each executable statement (including a block member) may account for
+// exactly its own leftmost option. Nested queries and later arms never
+// reduce as executable statements and leave an unmatched option.
+func (l *Lexer) acceptCalcFoundRows(stmt tree.Statement) {
+	if l.calcFoundRowsCount == 0 {
+		return
+	}
+	query := stmt
+	switch wrapped := query.(type) {
+	case *tree.PrepareStmt:
+		query = wrapped.Stmt
+	case *tree.ExplainStmt:
+		query = wrapped.Statement
+	case *tree.ExplainAnalyze:
+		query = wrapped.Statement
+	case *tree.ExplainPhyPlan:
+		query = wrapped.Statement
+	}
+	if clause := tree.LeftmostSelectClause(query); clause != nil && clause.Option&tree.QuerySpecOptionSqlCalcFoundRows != 0 {
+		l.calcFoundRowsCount--
+	}
+}
+
+func (l *Lexer) AppendStmt(stmt tree.Statement) bool {
+	l.stmts = append(l.stmts, stmt) // The parser also frees invalid statements.
+	l.acceptCalcFoundRows(stmt)
+	if l.calcFoundRowsCount != 0 {
+		l.Error("SQL_CALC_FOUND_ROWS is only allowed in the outer SELECT or the first arm of its UNION")
+		return false
+	}
 	switch s := stmt.(type) {
 	case *tree.Do:
 		s.HasParameterMarkers = l.paramIndex > l.statementParamStart
@@ -474,11 +505,11 @@ func (l *Lexer) AppendStmt(stmt tree.Statement) {
 	l.effects = nil
 	l.cteEffects = nil
 	l.cteBindings = nil
-	l.stmts = append(l.stmts, stmt)
 	if l.parseFirst && len(l.stmts) == 1 {
 		l.statementEnd = l.scanner.Pos
 		l.stopLexing = true
 	}
+	return true
 }
 
 func (l *Lexer) AppendTopLevelSemicolon(end int) {

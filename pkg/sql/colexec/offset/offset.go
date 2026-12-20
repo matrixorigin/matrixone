@@ -69,16 +69,27 @@ func (offset *Offset) Call(proc *process.Process) (vm.CallResult, error) {
 			return vm.CancelResult, err
 		}
 		if input.Batch == nil || input.Batch.Last() {
+			if offset.foundRowsOwner && proc.IsSqlCalcFoundRows() && !proc.FoundRowsRecorded() {
+				proc.StageFoundRows(offset.ctr.seen)
+			}
 			return input, nil
 		}
 		if input.Batch.IsEmpty() {
 			continue
 		}
+		length := input.Batch.RowCount()
 		if offset.ctr.seen > offset.ctr.offset {
+			if offset.foundRowsOwner && proc.IsSqlCalcFoundRows() {
+				offset.ctr.seen += uint64(length)
+			}
 			return input, nil
 		}
 
-		length := input.Batch.RowCount()
+		// A plain LIMIT may stop without requesting EOF. Record only
+		// the prefix actually consumed, before returning the first page.
+		if offset.foundRowsOwner && !proc.IsSqlCalcFoundRows() {
+			proc.SetSkippedRows(min(offset.ctr.offset, offset.ctr.seen+uint64(length)))
+		}
 		if offset.ctr.buf != nil {
 			offset.ctr.buf.CleanOnlyData()
 		}
