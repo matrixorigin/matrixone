@@ -56,6 +56,21 @@ func TestComputeStatementDigestTextEquivalenceProperties(t *testing.T) {
 			sqlB: "SELECT 1",
 		},
 		{
+			name: "SELECT ALL modifier unary sign collapses",
+			sqlA: "SELECT ALL -1",
+			sqlB: "SELECT ALL 1",
+		},
+		{
+			name: "SELECT DISTINCT and HIGH_PRIORITY modifiers unary sign collapses",
+			sqlA: "SELECT HIGH_PRIORITY DISTINCT -1, +2",
+			sqlB: "SELECT HIGH_PRIORITY DISTINCT 1, 3",
+		},
+		{
+			name: "nested subquery IN list still collapses while keeping projection arity",
+			sqlA: "SELECT * FROM (SELECT 1, 2 FROM t WHERE a IN (1)) AS dt",
+			sqlB: "SELECT * FROM (SELECT 3, 4 FROM t WHERE a IN (5, 6, 7)) AS dt",
+		},
+		{
 			name: "IN list length collapses",
 			sqlA: "SELECT * FROM t WHERE a IN (1)",
 			sqlB: "SELECT * FROM t WHERE a IN (1, 2, 3, 4, 5)",
@@ -154,6 +169,21 @@ func TestComputeStatementDigestTextStructuralDistinction(t *testing.T) {
 			name: "different projection arity",
 			sqlA: "SELECT 1, 2",
 			sqlB: "SELECT 1, 2, 3",
+		},
+		{
+			name: "nested SELECT different projection arity",
+			sqlA: "SELECT * FROM (SELECT 1, 2) AS dt",
+			sqlB: "SELECT * FROM (SELECT 1, 2, 3) AS dt",
+		},
+		{
+			name: "function call different argument arity",
+			sqlA: "SELECT CONCAT('a', 'b')",
+			sqlB: "SELECT CONCAT('a', 'b', 'c')",
+		},
+		{
+			name: "SELECT ALL binary subtraction preserved",
+			sqlA: "SELECT ALL a - 1 FROM t",
+			sqlB: "SELECT ALL a + 1 FROM t",
 		},
 		{
 			name: "single row VALUES vs multi-row VALUES",

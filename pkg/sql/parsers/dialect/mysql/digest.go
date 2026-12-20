@@ -25,6 +25,14 @@ import (
 
 type digestTokenKind uint8
 
+type digestParenKind uint8
+
+const (
+	digestParenOther digestParenKind = iota
+	digestParenInList
+	digestParenValuesTuple
+)
+
 const (
 	digestTokKeyword digestTokenKind = iota + 1
 	digestTokIdent
@@ -161,13 +169,17 @@ func formatDigestSystemVar(raw string) string {
 
 func isUnarySignPrefixToken(tok int) bool {
 	switch tok {
-	case 0, '(', ',', '+', '-', '*', '/', '%', '=', '<', '>',
+	case 0, '(', ',', '+', '-', '*', '/', '%', '=', '<', '>', '!',
 		LE, GE, NE, NULL_SAFE_EQUAL, SHIFT_LEFT, SHIFT_RIGHT,
 		'&', '|', '^', '~', PIPE_CONCAT, ASSIGNMENT,
 		AND, OR, XOR, NOT,
-		SELECT, WHERE, HAVING, ON, SET, VALUES, VALUE,
-		CASE, WHEN, THEN, ELSE, BETWEEN, LIKE, REGEXP,
-		DIV, MOD, INTERVAL, DEFAULT, DISTINCT, BY:
+		SELECT, ALL, DISTINCT, DISTINCTROW,
+		HIGH_PRIORITY, STRAIGHT_JOIN,
+		SQL_SMALL_RESULT, SQL_BIG_RESULT, SQL_BUFFER_RESULT,
+		SQL_CALC_FOUND_ROWS, SQL_NO_CACHE,
+		WHERE, HAVING, ON, SET, VALUES, VALUE,
+		CASE, WHEN, THEN, ELSE, BETWEEN, LIKE, ILIKE, REGEXP,
+		DIV, MOD, INTERVAL, DEFAULT, BY:
 		return true
 	default:
 		return false
@@ -262,9 +274,14 @@ func isHintSuffixedNumericLiteral(s string) bool {
 	return true
 }
 
-func appendReducedDigestItem(items []digestItem, item digestItem, inParens bool) []digestItem {
-	// Collapse adjacent generic values inside parentheses: `?, ?` -> `?, ...`
-	if inParens && item.kind == digestTokValue && len(items) >= 2 && items[len(items)-1].text == "," {
+func isDigestValuesRowKind(k digestTokenKind) bool {
+	return k == digestTokRowSingle || k == digestTokRowSingleList ||
+		k == digestTokRowMulti || k == digestTokRowMultiList
+}
+
+func appendReducedDigestItem(items []digestItem, item digestItem, allowListCollapse bool) []digestItem {
+	// Collapse adjacent generic values only inside IN (...) and VALUES (...) lists.
+	if allowListCollapse && item.kind == digestTokValue && len(items) >= 2 && items[len(items)-1].text == "," {
 		prev := items[len(items)-2].kind
 		if prev == digestTokValue {
 			items[len(items)-2] = digestItem{kind: digestTokValueList, text: "? , ..."}
@@ -278,7 +295,7 @@ func appendReducedDigestItem(items []digestItem, item digestItem, inParens bool)
 	// Collapse parenthesized value lists:
 	//   IN (?) / IN (?, ...) -> IN (...)
 	//   VALUES (?) / VALUES (?, ...) repeated tuples -> (...) , ...
-	if item.kind == digestTokPunct && item.text == ")" && len(items) >= 2 && items[len(items)-2].text == "(" {
+	if allowListCollapse && item.kind == digestTokPunct && item.text == ")" && len(items) >= 2 && items[len(items)-2].text == "(" {
 		inner := items[len(items)-1].kind
 		if inner == digestTokValue || inner == digestTokValueList {
 			// Check for `IN (...)`
@@ -293,11 +310,8 @@ func appendReducedDigestItem(items []digestItem, item digestItem, inParens bool)
 				before := items[len(items)-3]
 				if before.kind == digestTokKeyword && (before.text == "VALUES" || before.text == "VALUE") {
 					isValuesTuple = true
-				} else if before.text == "," && len(items) >= 4 {
-					k := items[len(items)-4].kind
-					if k == digestTokRowSingle || k == digestTokRowSingleList || k == digestTokRowMulti || k == digestTokRowMultiList {
-						isValuesTuple = true
-					}
+				} else if before.text == "," && len(items) >= 4 && isDigestValuesRowKind(items[len(items)-4].kind) {
+					isValuesTuple = true
 				}
 			}
 
@@ -333,9 +347,13 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestItem {
 	prevLogicTok := 0
 	prevPrevLogicTok := 0
 	unaryRun := 0
-	parenDepth := 0
+	parenStack := make([]digestParenKind, 0, 8)
 	ddlExprStartDepth := 0
 	inDDLClause := len(raw) > 0 && (raw[0].id == CREATE || raw[0].id == ALTER)
+
+	allowListCollapse := func() bool {
+		return len(parenStack) > 0 && parenStack[len(parenStack)-1] != digestParenOther
+	}
 
 	for _, tok := range raw {
 		logicalTokID := tok.id
@@ -360,18 +378,18 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestItem {
 				items = items[:len(items)-unaryRun]
 				unaryRun = 0
 			}
-			items = appendReducedDigestItem(items, digestItem{kind: digestTokValue, text: "?"}, parenDepth > 0)
+			items = appendReducedDigestItem(items, digestItem{kind: digestTokValue, text: "?"}, allowListCollapse())
 
 		case STRING, VALUE_ARG, LIST_ARG:
 			unaryRun = 0
-			items = appendReducedDigestItem(items, digestItem{kind: digestTokValue, text: "?"}, parenDepth > 0)
+			items = appendReducedDigestItem(items, digestItem{kind: digestTokValue, text: "?"}, allowListCollapse())
 
 		case NULL:
 			unaryRun = 0
-			if isSyntacticNullContext(prevPrevLogicTok, prevLogicTok, inDDLClause, parenDepth, ddlExprStartDepth) {
+			if isSyntacticNullContext(prevPrevLogicTok, prevLogicTok, inDDLClause, len(parenStack), ddlExprStartDepth) {
 				items = append(items, digestItem{kind: digestTokKeyword, text: "NULL"})
 			} else {
-				items = appendReducedDigestItem(items, digestItem{kind: digestTokValue, text: "?"}, parenDepth > 0)
+				items = appendReducedDigestItem(items, digestItem{kind: digestTokValue, text: "?"}, allowListCollapse())
 			}
 
 		case TRUE:
@@ -447,7 +465,7 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestItem {
 		default:
 			unaryRun = 0
 			if tok.id == ')' {
-				items = appendReducedDigestItem(items, digestItem{kind: digestTokPunct, text: ")"}, parenDepth > 0)
+				items = appendReducedDigestItem(items, digestItem{kind: digestTokPunct, text: ")"}, allowListCollapse())
 			} else if tok.text != "" {
 				items = append(items, digestItem{kind: digestTokKeyword, text: strings.ToUpper(tok.text)})
 			} else if tok.id > 0 && tok.id < 256 {
@@ -456,13 +474,22 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestItem {
 		}
 
 		if tok.id == '(' {
-			parenDepth++
-			if inDDLClause && ddlExprStartDepth == 0 && isDDLExprParenPrefix(prevLogicTok) {
-				ddlExprStartDepth = parenDepth
+			kind := digestParenOther
+			if prevLogicTok == IN {
+				kind = digestParenInList
+			} else if prevLogicTok == VALUES || prevLogicTok == VALUE {
+				kind = digestParenValuesTuple
+			} else if prevLogicTok == ',' && len(items) >= 3 && isDigestValuesRowKind(items[len(items)-3].kind) {
+				// items ends with: [..., rowTuple, ",", "("]
+				kind = digestParenValuesTuple
 			}
-		} else if tok.id == ')' && parenDepth > 0 {
-			parenDepth--
-			if ddlExprStartDepth > 0 && parenDepth < ddlExprStartDepth {
+			parenStack = append(parenStack, kind)
+			if inDDLClause && ddlExprStartDepth == 0 && isDDLExprParenPrefix(prevLogicTok) {
+				ddlExprStartDepth = len(parenStack)
+			}
+		} else if tok.id == ')' && len(parenStack) > 0 {
+			parenStack = parenStack[:len(parenStack)-1]
+			if ddlExprStartDepth > 0 && len(parenStack) < ddlExprStartDepth {
 				ddlExprStartDepth = 0
 			}
 		}
