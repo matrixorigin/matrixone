@@ -2466,7 +2466,7 @@ class MatrixOneCLI(cmd.Cmd):
                         print(format_obj_row(obj))
 
                 # Show tombstone details
-                if 'tombstone' in stats:
+                if include_tombstone and 'tombstone' in stats:
                     unique_objs = deduplicate_objects(stats['tombstone'])
                     print(f"\n{Colors.BOLD}Tombstone{Colors.RESET} ({len(unique_objs)} objects)")
                     print("-" * 150)
@@ -2479,10 +2479,9 @@ class MatrixOneCLI(cmd.Cmd):
                         print(format_obj_row(obj))
 
                 # Show index details
-                for key, objects in stats.items():
-                    if key not in [table_name, 'tombstone']:
+                for index_name, objects in stats.items():
+                    if index_name != table_name and not (include_tombstone and index_name == 'tombstone'):
                         unique_objs = deduplicate_objects(objects)
-                        index_name = key.replace(f'{table_name}_', '')
                         print(f"\n{Colors.BOLD}Index: {index_name}{Colors.RESET} ({len(unique_objs)} objects)")
                         print("-" * 150)
                         print(
@@ -2526,7 +2525,7 @@ class MatrixOneCLI(cmd.Cmd):
                         )
 
                 # Show tombstone stats
-                if 'tombstone' in stats:
+                if include_tombstone and 'tombstone' in stats:
                     tomb_stats = stats['tombstone']
                     if isinstance(tomb_stats, dict):  # Type guard for mypy
                         print(
@@ -2540,10 +2539,13 @@ class MatrixOneCLI(cmd.Cmd):
                     try:
                         index_details = self.client.get_table_indexes_detail(table_name, database)
 
-                        # Group by index name
+                        # Keep every physical table of each requested logical index.
+                        requested_indexes = set(include_indexes)
                         indexes_by_name = {}
                         for idx in index_details:
                             idx_name = idx['index_name']
+                            if not include_all and idx_name not in requested_indexes:
+                                continue
                             if idx_name not in indexes_by_name:
                                 indexes_by_name[idx_name] = []
                             indexes_by_name[idx_name].append(idx)
