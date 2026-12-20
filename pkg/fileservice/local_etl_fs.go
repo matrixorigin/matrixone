@@ -460,7 +460,7 @@ func (l *LocalETLFS) list(ctx context.Context, dirPath string, includeHidden boo
 			if strings.HasPrefix(name, ".") && (!includeHidden || strings.HasPrefix(name, localStagePrefix)) {
 				continue
 			}
-			info, ok, err := localDirEntryInfo(entry)
+			info, ok, err := localDirEntryInfo(nativePath, entry)
 			if err != nil {
 				yield(nil, err)
 				return
@@ -468,14 +468,9 @@ func (l *LocalETLFS) list(ctx context.Context, dirPath string, includeHidden boo
 			if !ok {
 				continue
 			}
-			isDir, err := entryIsDir(nativePath, name, info)
-			if err != nil {
-				yield(nil, err)
-				return
-			}
 			if !yield(&DirEntry{
 				Name:  name,
-				IsDir: isDir,
+				IsDir: info.IsDir(),
 				Size:  info.Size(),
 			}, nil) {
 				return
