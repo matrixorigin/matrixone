@@ -41,7 +41,7 @@ from ._query_compilation import (
 )
 from ._sql_literals import sql_identifier, sql_literal, substitute_parameters
 from copy import copy
-from typing import Any, Dict, List, Optional, TypeVar
+from typing import Any, Dict, Iterable, List, Optional, TypeVar
 
 # SQLAlchemy compatibility import
 try:
@@ -210,8 +210,7 @@ class Query:
         # For INSERT
         self._insert_values = []
         # For UPDATE
-        self._update_set_columns = []
-        self._update_set_values = []
+        self._update_values = {}
 
     def _execute(self, sql, params=None):
         return self.client.execute(sql, params)
@@ -239,22 +238,25 @@ class Query:
         self._where_params.extend(params)
         return self
 
-    def filter_by(self, **kwargs) -> "Query":
-        """Add named predicates; reject unknown fields before modifying the query."""
+    def _mapped_columns(self):
         table = getattr(self.model_class, '__table__', None)
         mapper = getattr(self.model_class, '__mapper__', None)
-        if isinstance(self.model_class, str):
-            columns = None
-        elif table is not None and mapper is not None:
-            columns = {
-                prop.key: prop.columns[0].name
-                for prop in mapper.column_attrs
-                if len(prop.columns) == 1 and any(prop.columns[0] is col for col in table.columns)
-            }
-        elif table is not None:
-            columns = {col.name: col.name for col in table.columns}
-        else:
-            columns = getattr(self.model_class, '_columns', {})
+        if table is None or mapper is None:
+            return None
+        return {
+            prop.key: prop.columns[0].name
+            for prop in mapper.column_attrs
+            if len(prop.columns) == 1 and any(prop.columns[0] is col for col in table.columns)
+        }
+
+    def filter_by(self, **kwargs) -> "Query":
+        """Add named predicates; reject unknown fields before modifying the query."""
+        columns = self._mapped_columns()
+        if columns is None and not isinstance(self.model_class, str):
+            table = getattr(self.model_class, '__table__', None)
+            columns = {col.name: col.name for col in table.columns} if table is not None else getattr(
+                self.model_class, '_columns', {}
+            )
 
         predicates, values = [], []
         for key, value in kwargs.items():
@@ -637,10 +639,11 @@ class Query:
         self._insert_values.append(kwargs)
         return self
 
-    def bulk_insert(self, values_list: List[Dict[str, Any]]) -> "Query":
-        """Bulk insert multiple records"""
+    def bulk_insert(self, values_list: Iterable[Dict[str, Any]]) -> "Query":
+        """Queue a shallow copy of each row only after the entire batch is read."""
+        rows = [{**row} for row in values_list]
         self._query_type = "INSERT"
-        self._insert_values.extend(values_list)
+        self._insert_values.extend(rows)
         return self
 
     def _build_insert_sql(self) -> tuple[str, List[Any]]:
@@ -657,11 +660,15 @@ class Query:
         )
 
     def update(self, **kwargs) -> "Query":
-        """Start UPDATE operation"""
+        """Use mapped attribute names for SQLAlchemy models, as in filter_by()."""
+        columns = self._mapped_columns()
+        if columns is not None:
+            for key in kwargs:
+                if key not in columns:
+                    raise ValueError(f'Unknown model field: {key}')
+            kwargs = {sql_identifier(columns[key], force=True): value for key, value in kwargs.items()}
         self._query_type = "UPDATE"
-        for key, value in kwargs.items():
-            self._update_set_columns.append(f"{key} = ?")
-            self._update_set_values.append(value)
+        self._update_values.update(kwargs)
         return self
 
     def _build_update_sql(self) -> tuple[str, List[Any]]:
@@ -671,19 +678,12 @@ class Query:
         _require_single_table_mutation(self._joins)
         from .sql_builder import build_update_query
 
-        if not self._update_set_columns:
+        if not self._update_values:
             raise ValueError("No SET clauses provided for UPDATE")
-
-        # Convert set columns and values to dict
-        set_values = {}
-        for i, col in enumerate(self._update_set_columns):
-            # Extract column name from "column = ?" format
-            col_name = col.split(" = ")[0]
-            set_values[col_name] = self._update_set_values[i]
 
         return build_update_query(
             table_name=_model_table_name(self.model_class, legacy=True),
-            set_values=set_values,
+            set_values=self._update_values,
             where_conditions=self._where_conditions,
             where_params=self._where_params,
             order_by=self._order_by_columns,
@@ -1426,15 +1426,15 @@ class BaseMatrixOneQuery:
             unknown = set(kwargs) - self._columns.keys()
             if unknown:
                 raise ValueError('Unknown mapped UPDATE attributes: ' + ', '.join(sorted(unknown)))
-        self._query_type = "UPDATE"
-
-        # Handle both SQLAlchemy expressions and simple values
+        # A later bind processor can reject a value. Publish this call's
+        # assignments only after the entire call has been validated.
+        set_columns = []
+        set_values = []
         for key, value in kwargs.items():
             value = normalize_expression(value)
             if hasattr(value, "compile"):  # SQLAlchemy expression
                 physical_name = self._columns[key].name if self._is_sqlalchemy_model else key
-                self._append_clause(
-                    '_update_set_columns',
+                set_columns.append(
                     lambda key=physical_name, value=value: f"{sql_identifier(key)} = "
                     + self._compile(value, dialect=self._result_dialect()),
                 )
@@ -1442,7 +1442,7 @@ class BaseMatrixOneQuery:
                 from sqlalchemy import bindparam
 
                 column = self._columns[key]
-                self._update_set_columns.append(
+                set_columns.append(
                     sql_identifier(column.name)
                     + ' = '
                     + compile_expression(
@@ -1450,9 +1450,12 @@ class BaseMatrixOneQuery:
                     )
                 )
             else:  # Simple value
-                self._update_set_columns.append(f"{key} = ?")
-                self._update_set_values.append(value)
+                set_columns.append(f"{key} = ?")
+                set_values.append(value)
 
+        self._update_set_columns.extend(set_columns)
+        self._update_set_values.extend(set_values)
+        self._query_type = "UPDATE"
         return self
 
     @statement_compilation
