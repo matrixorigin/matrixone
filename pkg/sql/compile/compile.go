@@ -2250,7 +2250,7 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 		} else if lookedUp {
 			return c.compileSort(node, left), nil
 		}
-		if canPreserveParallelUnionAllBuild(node, nodes[node.Children[1]]) {
+		if c.canPreserveParallelUnionAllBuild(node, nodes[node.Children[1]]) {
 			right, err = c.compileParallelUnionAllInput(step, node.Children[1], nodes)
 		} else {
 			right, err = c.compilePlanScope(step, node.Children[1], nodes)
@@ -6721,11 +6721,20 @@ func canPreserveParallelUnionAllBranches(node *plan.Node) bool {
 // canPreserveParallelUnionAllBuild reports whether the branches of a UNION ALL
 // on the build side of join may stay apart. Every branch then shuffles its own
 // rows. One merged stream would shuffle the whole build side on one thread. A
-// broadcast join gathers its build side in one place anyway.
-func canPreserveParallelUnionAllBuild(join, build *plan.Node) bool {
+// broadcast join gathers its build side in one place anyway. With workers on
+// other CNs a branch can be bound to the coordinator, outside of the worker set
+// that the shuffle groups pipelines by, so the merged stream stays there.
+func (c *Compile) canPreserveParallelUnionAllBuild(join, build *plan.Node) bool {
 	return join.JoinType == plan.Node_INNER && join.Stats != nil &&
 		join.Stats.HashmapStats != nil && join.Stats.HashmapStats.Shuffle &&
-		canPreserveParallelUnionAllBranches(build)
+		canPreserveParallelUnionAllBranches(build) && c.workersAreOnlyCoordinator()
+}
+
+// workersAreOnlyCoordinator reports whether the coordinator is the only CN that
+// works on the query.
+func (c *Compile) workersAreOnlyCoordinator() bool {
+	workers := c.scheduledQueryWorkers()
+	return len(workers) == 1 && workers[0].Route == schedule.WorkerRouteLocal
 }
 
 func (c *Compile) canCompileParallelUnionAllAggregate(node *plan.Node) bool {
@@ -10083,7 +10092,7 @@ func (c *Compile) newScopeListForMinusAndIntersect(rs, left, right []*Scope, nod
 // per worker, and merged into one stream it would be shuffled by one thread.
 // More pipelines than workers would only add channels.
 func (c *Compile) mergeShuffleJoinInput(join *plan.Node, ss []*Scope) []*Scope {
-	if join.JoinType != plan.Node_DEDUP && len(ss) <= int(join.Stats.Dop) && len(c.shuffleStageNodes(ss)) == 1 {
+	if join.JoinType != plan.Node_DEDUP && len(ss) <= int(join.Stats.Dop) && c.workersAreOnlyCoordinator() {
 		return ss
 	}
 	return c.mergeShuffleScopesIfNeeded(ss, true)

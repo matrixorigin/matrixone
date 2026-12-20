@@ -16,6 +16,7 @@ package compile
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 
@@ -838,6 +839,74 @@ func TestShuffleJoinKeepsInputPipelinesApart(t *testing.T) {
 				s.release()
 			}
 			c.proc.Free()
+		})
+	}
+}
+
+// With workers on other CNs only, a branch of a UNION ALL that must read on the
+// coordinator is not on any node of the worker set. On the build side of a
+// shuffled INNER join its rows must reach the join all the same.
+func TestShuffleJoinKeepsCoordinatorBranchOfBuildUnion(t *testing.T) {
+	for _, dop := range []int32{1, 4} {
+		t.Run(fmt.Sprintf("dop %d", dop), func(t *testing.T) {
+			c := newLazyUnionAllTestCompile(t)
+			c.isPrepare = false
+			c.proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) { return "", nil })
+			c.execType = plan2.ExecTypeAP_MULTICN
+			c.addr = "cn-local:6001"
+			c.cnList = engine.Nodes{{Id: "cn-remote", Addr: "cn-remote:6001", Mcpu: int(dop)}}
+			c.e = newStubEngineForGenerateNodes("testdb", "t")
+			typ := planpb.Type{Id: int32(types.T_int64)}
+			col := func(rel int32) *planpb.Expr {
+				return &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: rel, Name: "k"}}}
+			}
+			scan := func() *planpb.Node {
+				return &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, ObjRef: &planpb.ObjectRef{SchemaName: "testdb", ObjName: "t"},
+					TableDef: &planpb.TableDef{Name: "t", Cols: []*planpb.ColDef{{Name: "k", Typ: typ}}}}
+			}
+			on, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, "=", []*planpb.Expr{col(0), col(1)})
+			require.NoError(t, err)
+			const remote, local, union, other, joinID = 0, 1, 2, 3, 4
+			nodes := []*planpb.Node{scan(), foreignTestNode("select 1"),
+				{NodeType: planpb.Node_UNION_ALL, Children: []int32{remote, local}}, scan(),
+				{NodeType: planpb.Node_JOIN, Children: []int32{other, union}, OnList: []*planpb.Expr{on},
+					SendMsgList: []planpb.MsgHeader{{MsgType: int32(message.MsgJoinMap), MsgTag: 1}}}}
+			for i, node := range nodes {
+				node.NodeId = int32(i)
+				node.ProjectList = []*planpb.Expr{col(0)}
+				node.Stats = &planpb.Stats{Dop: dop, BlockNum: 1 << 10, Outcnt: 1 << 22, HashmapStats: &planpb.HashMapStats{}}
+			}
+			nodes[joinID].Stats.HashmapStats = &planpb.HashMapStats{Shuffle: true,
+				ShuffleType: planpb.ShuffleType_Hash, HashmapSize: 1 << 22}
+			c.pn = &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{Nodes: nodes, Steps: []int32{joinID}}}}
+			c.anal.qry = c.pn.GetQuery()
+
+			scopes, err := c.compilePlanScope(0, joinID, nodes)
+			require.NoError(t, err)
+			sources := map[int]map[string]int{} // by plan node, the scopes that read it on each CN
+			seen := map[*Scope]bool{}
+			var visit func(s *Scope)
+			visit = func(s *Scope) {
+				require.False(t, seen[s], "a scope runs once")
+				seen[s] = true
+				_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
+					if id := op.GetOperatorBase().GetIdx(); (id == remote || id == local || id == other) && op.GetOperatorBase().NumChildren() == 0 {
+						if sources[id] == nil {
+							sources[id] = map[string]int{}
+						}
+						sources[id][s.NodeInfo.Addr]++
+					}
+					return nil
+				})
+				for _, pre := range s.PreScopes {
+					visit(pre)
+				}
+			}
+			for _, s := range scopes {
+				visit(s)
+			}
+			require.Equal(t, map[int]map[string]int{
+				remote: {"cn-remote:6001": 1}, local: {"cn-local:6001": 1}, other: {"cn-remote:6001": 1}}, sources)
 		})
 	}
 }
