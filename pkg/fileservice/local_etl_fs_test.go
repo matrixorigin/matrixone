@@ -46,6 +46,41 @@ func TestLocalETLFSCanonicalizesEmptyRoot(t *testing.T) {
 	requireNoLocalDirectoryHandles(t, canonicalRoot, func() { fs.Close(ctx) })
 }
 
+func TestLocalETLFSListHidesUnpublishedWrites(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	fs, err := NewLocalETLFS("etl", dir)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	local, err := NewLocalFS(ctx, "local", dir, DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer local.Close(ctx)
+
+	const userFile = ".tmp.mo-1.mofstemp"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, userFile), []byte("old"), 0600))
+	w, err := fs.NewWriter(ctx, ".next")
+	require.NoError(t, err)
+	defer w.Close()
+	_, err = io.WriteString(w, "next")
+	require.NoError(t, err)
+
+	// Both writers have staged files when Replace reads its input.
+	src := readerFunc(func(buf []byte) (int, error) {
+		entries, err := SortedList(fs.ListWithHidden(ctx, ""))
+		require.NoError(t, err)
+		require.Equal(t, []DirEntry{{Name: userFile, Size: 3}}, entries)
+		return copy(buf, "x"), io.EOF
+	})
+	require.NoError(t, local.Replace(ctx, IOVector{
+		FilePath: "data", Entries: []IOEntry{{Size: 1, ReaderForWrite: src}},
+	}))
+	require.NoError(t, w.Close())
+	entries, err := SortedList(fs.ListWithHidden(ctx, ""))
+	require.NoError(t, err)
+	require.Len(t, entries, 3)
+	require.Equal(t, DirEntry{Name: ".next", Size: 4}, entries[0])
+}
+
 func TestLocalETLFSListExplicitHiddenEntries(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -256,17 +291,17 @@ func TestLocalETLFSEmptyRootPath(t *testing.T) {
 }
 
 func TestLocalETLFSWithBadSymlink(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dir := t.TempDir()
-	err := os.Symlink(
-		"file-not-exists-fdsafdsafdsa",
-		filepath.Join(dir, "foo"),
-	)
-	assert.Nil(t, err)
+	require.NoError(t, os.Symlink("missing", filepath.Join(dir, "foo")))
 	fs, err := NewLocalETLFS("test", dir)
-	assert.Nil(t, err)
-	_, err = SortedList(fs.List(ctx, ""))
-	assert.Nil(t, err)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	entries, err := SortedList(fs.List(ctx, ""))
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.Equal(t, "foo", entries[0].Name)
+	require.False(t, entries[0].IsDir)
 }
 
 func TestLocalETLFSSymlinkRootPath(t *testing.T) {
