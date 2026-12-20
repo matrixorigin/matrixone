@@ -538,7 +538,7 @@ func (builder *QueryBuilder) getColNdv(col *plan.ColRef) float64 {
 }
 
 // sinkScanColNdv returns the NDV of column col of a Sink Scan: the NDV of the
-// expression at that position in the producer. No table owns the scan's
+// column the producer writes at that position. No table owns the scan's
 // binding tag, so getColNdv does not find it, and a group by over a shared
 // result was estimated at one group. It returns -1 when the column cannot be
 // followed, including once column references hold positions instead of tags:
@@ -580,6 +580,14 @@ func (builder *QueryBuilder) sinkScanColNdv(col *plan.ColRef) float64 {
 	child := nodes[sink.Children[0]]
 	if out == nil || child.NodeType != plan.Node_PROJECT || len(child.BindingTags) == 0 ||
 		out.RelPos != child.BindingTags[0] || out.ColPos < 0 || int(out.ColPos) >= len(child.ProjectList) {
+		return -1
+	}
+	// Take the NDV only of a column the producer passes through. A computed
+	// value keeps its unknown NDV: the default estimate of a function follows
+	// its first argument (CASE WHEN id = 1 THEN 1 ELSE 0 END would get the NDV
+	// of id), and a promoted CHAR value groups by a hidden PAD SPACE key that
+	// a shuffle on the visible column would not route by.
+	if child.ProjectList[out.ColPos].GetCol() == nil {
 		return -1
 	}
 	if builder.sinkScanNdvVisiting == nil {
