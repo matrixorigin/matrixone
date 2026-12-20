@@ -291,6 +291,11 @@ with recursive r(v, d) as (select 5, 0 union all select t.up, r.d + 1 from r, ed
 237  ¦  2  𝄀
 1658  ¦  3  𝄀
 11605  ¦  4
+with recursive r(v, d) as (select id, 0 from reply union all select t.up, r.d + 1 from r, edge e, reply t where e.src = r.v and t.id = e.dst and r.d < 2) select d, count(*), sum(v) from r group by d order by d;
+➤ d[-5,64,0]  ¦  count(*)[-5,64,0]  ¦  sum(v)[3,38,0]  𝄀
+0  ¦  120000  ¦  7200060000  𝄀
+1  ¦  120000  ¦  7192680120  𝄀
+2  ¦  119879  ¦  7185421080
 explain phyplan with recursive r(v, d) as (select cast(5 as signed), 0 union all select b.id, r.d + 1 from r, vertex a, edge e, vertex b where a.id = r.v and a.kind > 0 and e.src = a.id and b.id = e.dst and r.d < 6) select * from r;
 -- @regex("lookup join", true)
 ➤ ap query phyplan on one cn(18 core)[12,-1,0]  𝄀
