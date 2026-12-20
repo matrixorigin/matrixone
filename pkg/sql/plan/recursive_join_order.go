@@ -28,6 +28,10 @@ import (
 // The ordinary order joins a table with the ones it references first, which
 // reads all of them before the first round.
 //
+// Before a lookup, the round is joined with the tables whose primary key it
+// has. That adds no rows, and after the lookup it would have to probe every
+// row that the lookup finds.
+//
 // It returns the leaves with the joined ones replaced by their join, and the
 // conditions that are left for the ordinary order.
 func (builder *QueryBuilder) joinRecursiveStep(leaves []*plan.Node, conds []*plan.Expr) ([]*plan.Node, []*plan.Expr) {
@@ -49,6 +53,9 @@ func (builder *QueryBuilder) joinRecursiveStep(leaves []*plan.Node, conds []*pla
 		if next < 0 {
 			break
 		}
+		if unique := slices.IndexFunc(rest, func(leaf *plan.Node) bool { return isPrimaryKeyLeaf(leaf, tags, conds) }); unique >= 0 {
+			next = unique
+		}
 		for _, tag := range builder.enumerateTags(rest[next].NodeId) {
 			tags[tag] = true
 		}
@@ -69,7 +76,26 @@ func (builder *QueryBuilder) isRecursiveStep(leaf *plan.Node) bool {
 // isRecursiveLookupLeaf reports whether a condition equates the leading key
 // column of a large enough table with a column of the tables in tags.
 func isRecursiveLookupLeaf(leaf *plan.Node, tags map[int32]bool, conds []*plan.Expr) bool {
-	if !canLookUpScan(leaf) || len(leaf.BindingTags) == 0 {
+	return canLookUpScan(leaf) && equatesColumn(leaf, tags, conds, func(pos int32) bool {
+		return util.GetSortOrder(leaf.TableDef, pos) == 0
+	})
+}
+
+// isPrimaryKeyLeaf reports whether a condition equates the primary key of a
+// table, if it is one column, with a column of the tables in tags.
+func isPrimaryKeyLeaf(leaf *plan.Node, tags map[int32]bool, conds []*plan.Expr) bool {
+	if leaf.NodeType != plan.Node_TABLE_SCAN || leaf.TableDef == nil || leaf.TableDef.Pkey == nil || len(leaf.TableDef.Pkey.Names) != 1 {
+		return false
+	}
+	return equatesColumn(leaf, tags, conds, func(pos int32) bool {
+		return leaf.TableDef.Cols[pos].Name == leaf.TableDef.Pkey.Names[0]
+	})
+}
+
+// equatesColumn reports whether a condition equates a column of the leaf that
+// match accepts with a column of the tables in tags.
+func equatesColumn(leaf *plan.Node, tags map[int32]bool, conds []*plan.Expr, match func(pos int32) bool) bool {
+	if len(leaf.BindingTags) == 0 {
 		return false
 	}
 	return slices.ContainsFunc(conds, func(cond *plan.Expr) bool {
@@ -80,7 +106,6 @@ func isRecursiveLookupLeaf(leaf *plan.Node, tags map[int32]bool, conds []*plan.E
 		if right.RelPos != leaf.BindingTags[0] {
 			left, right = right, left
 		}
-		return right.RelPos == leaf.BindingTags[0] && tags[left.RelPos] &&
-			util.GetSortOrder(leaf.TableDef, right.ColPos) == 0
+		return right.RelPos == leaf.BindingTags[0] && tags[left.RelPos] && match(right.ColPos)
 	})
 }

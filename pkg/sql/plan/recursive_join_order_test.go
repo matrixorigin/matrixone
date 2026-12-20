@@ -39,7 +39,7 @@ func (c *recursiveStepContext) Stats(obj *planpb.ObjectRef, _ *Snapshot) (*stats
 	if obj == nil {
 		return nil, nil
 	}
-	rows := map[string]float64{"lineitem": 6_000_000, "orders": 1_500_000, "customer": 150_000, "nation": 25}[obj.ObjName]
+	rows := map[string]float64{"lineitem": 6_000_000, "orders": 1_500_000, "customer": 150_000, "partsupp": 800_000, "nation": 25}[obj.ObjName]
 	stats := NewStatsInfo()
 	stats.TableCnt, stats.BlockNumber = rows, int64(rows/8192)+1
 	for _, col := range c.tables[obj.ObjName].Cols {
@@ -62,9 +62,20 @@ func TestRecursiveStepJoinOrder(t *testing.T) {
 		{"small table after the lookups", "select n_regionkey from r, orders, customer, nation where o_orderkey = r.k and c_custkey = o_custkey and n_nationkey = c_nationkey", "(((r orders) customer) nation)"},
 		// No lookup by o_custkey, which is no key: the ordinary order.
 		{"not the leading key", "select c_nationkey from r, orders, customer where o_custkey = r.k and c_custkey = o_custkey", "(r (orders customer))"},
+		// A join on the whole primary key adds no rows, so it goes before the
+		// lookup, which can add rows.
+		{"small table on the round before the lookup", "select ps_suppkey from partsupp, r, nation where ps_partkey = r.k and n_nationkey = r.k", "((r nation) partsupp)"},
+		{"large table on the round before the lookup", "select ps_suppkey from partsupp, r, customer where ps_partkey = r.k and c_custkey = r.k", "((r customer) partsupp)"},
+		{"small tables on both ends of the lookup", "select n2.n_nationkey from partsupp, nation n1, nation n2, r where n1.n_nationkey = r.k and ps_partkey = n1.n_nationkey and n2.n_nationkey = ps_suppkey", "(((r nation) partsupp) nation)"},
+		{"small table by another column", "select ps_suppkey from partsupp, r, nation where ps_partkey = r.k and n_regionkey = r.k", "((r partsupp) nation)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sql := "with recursive r(k) as (select o_orderkey from orders where o_orderkey = 1 union " + tc.step + ") select count(*) from r"
+			// The keys of the round have the type of the keys that it is joined on.
+			first := "select o_orderkey from orders where o_orderkey = 1"
+			if strings.Contains(tc.step, "partsupp") {
+				first = "select c_custkey from customer where c_custkey = 1"
+			}
+			sql := "with recursive r(k) as (" + first + " union " + tc.step + ") select count(*) from r"
 			ctx := &recursiveStepContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)), cache: NewStatsCache()}
 			p, err := BuildPlan(ctx, parseRecursiveStep(t, sql), false, nil)
 			require.NoError(t, err)
