@@ -17,10 +17,13 @@ package plan
 import (
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
 )
 
 // Costs of a row in the window, in rows of the input that the rewrite no longer
@@ -82,6 +85,11 @@ func (builder *QueryBuilder) windowScalarTotal(join *planpb.Node, remap map[[2]i
 	if total.NodeType == planpb.Node_PROJECT && len(total.Children) == 1 && len(total.BindingTags) == 1 &&
 		len(total.FilterList) == 0 && total.Limit == nil && total.Offset == nil {
 		project, total = total, builder.qry.Nodes[total.Children[0]]
+		for _, expr := range project.ProjectList {
+			if !builder.scalarTotalRepeatableExpr(expr) {
+				return 0, false
+			}
+		}
 	}
 	if !scalarTotalAggregate(groups) || len(groups.GroupBy) == 0 || hasInactiveGroupingColumn(groups.GroupingFlag) ||
 		!scalarTotalAggregate(total) || len(total.GroupBy) != 0 || len(total.AggList) != 1 {
@@ -92,7 +100,7 @@ func (builder *QueryBuilder) windowScalarTotal(join *planpb.Node, remap map[[2]i
 		return 0, false
 	}
 	wanted, ok := remapSemiContainmentExpr(total.AggList[0], tags, true)
-	if !ok || !scalarTotalFunction(wanted) {
+	if !ok || !builder.scalarTotalFunction(wanted) {
 		return 0, false
 	}
 	pos := -1
@@ -172,10 +180,10 @@ func scalarTotalAggregate(agg *planpb.Node) bool {
 
 // scalarTotalFunction admits the aggregates that give the same result when they
 // are computed per group first. A floating-point sum may round differently.
-func scalarTotalFunction(agg *planpb.Expr) bool {
+func (builder *QueryBuilder) scalarTotalFunction(agg *planpb.Expr) bool {
 	fn := agg.GetF()
 	if fn == nil || fn.Func == nil || fn.AggConfig != nil ||
-		uint64(fn.Func.Obj)&function.Distinct != 0 || len(fn.Args) != 1 || !scalarTotalRepeatableExpr(fn.Args[0]) {
+		uint64(fn.Func.Obj)&function.Distinct != 0 || len(fn.Args) != 1 || !builder.scalarTotalRepeatableExpr(fn.Args[0]) {
 		return false
 	}
 	typ := types.T(fn.Args[0].Typ.Id)
@@ -190,9 +198,27 @@ func scalarTotalFunction(agg *planpb.Expr) bool {
 	return false
 }
 
-// scalarTotalRepeatableExpr reports whether two evaluations of expr on the same
-// row always agree, so that one of them can be left out.
-func scalarTotalRepeatableExpr(expr *planpb.Expr) bool {
+// scalarTotalRepeatableExpr reports whether nobody can tell how often expr is
+// evaluated on the same values: it has the same result every time, no side
+// effect, and no warning. The rewrite leaves out one of two evaluations of the
+// input, and evaluates what is computed from the total for every group instead
+// of once.
+func (builder *QueryBuilder) scalarTotalRepeatableExpr(expr *planpb.Expr) bool {
+	if !scalarTotalPlainExpr(expr) || !colexec.RepeatableExpression(expr) {
+		return false
+	}
+	// A division by zero warns, depending on sql_mode. A constant divisor may
+	// still have its cast here, so look at the folded expression.
+	if !rule.ContainsSqlModeDependentDivision(expr) {
+		return true
+	}
+	folded, err := ConstantFold(batch.EmptyForConstFoldBatch, DeepCopyExpr(expr), builder.compCtx.GetProcess(), false, true)
+	return err == nil && folded != nil && !rule.ContainsSqlModeDependentDivision(folded)
+}
+
+// scalarTotalPlainExpr admits columns, literals and function calls, but no
+// prepared literal that still has an expression to execute.
+func scalarTotalPlainExpr(expr *planpb.Expr) bool {
 	if expr == nil || expr.AuxId < 0 {
 		return false
 	}
@@ -204,15 +230,8 @@ func scalarTotalRepeatableExpr(expr *planpb.Expr) bool {
 	case *planpb.Expr_Lit:
 		return v.Lit != nil && v.Lit.Src == nil
 	case *planpb.Expr_F:
-		if v.F.Func == nil {
-			return false
-		}
-		overload, ok := function.GetFunctionByIdWithoutError(v.F.Func.Obj)
-		if !ok || overload.CannotFold() || overload.IsRealTimeRelated() {
-			return false
-		}
 		for _, arg := range v.F.Args {
-			if !scalarTotalRepeatableExpr(arg) {
+			if !scalarTotalPlainExpr(arg) {
 				return false
 			}
 		}
@@ -234,7 +253,7 @@ func (builder *QueryBuilder) sameScalarTotalInput(leftID, rightID int32, tags ma
 			return false
 		}
 		for _, filter := range left.FilterList {
-			if !scalarTotalRepeatableExpr(filter) || !scalarAggLocalExpr(filter, left.BindingTags[0]) {
+			if !builder.scalarTotalRepeatableExpr(filter) || !scalarAggLocalExpr(filter, left.BindingTags[0]) {
 				return false
 			}
 		}
@@ -254,7 +273,7 @@ func (builder *QueryBuilder) sameScalarTotalInput(leftID, rightID int32, tags ma
 		}
 		for i, expr := range right.OnList {
 			mapped, ok := remapSemiContainmentExpr(expr, tags, true)
-			if !ok || !scalarTotalRepeatableExpr(mapped) || !scalarAggExprEqual(left.OnList[i], mapped) {
+			if !ok || !builder.scalarTotalRepeatableExpr(mapped) || !scalarAggExprEqual(left.OnList[i], mapped) {
 				return false
 			}
 		}
