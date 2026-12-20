@@ -57,7 +57,6 @@ type Source struct {
 	spillStartPosition int
 	spillBatchCount    int
 	spillBytes         int64
-	spillOffsets       []int64 // where each spilled record starts
 	spillReadOffsets   []int64
 	spillReadPositions []int
 	spillReadersActive []bool
@@ -457,20 +456,29 @@ func (s *Source) NextShared(ctx context.Context, readerID int) (bat *batch.Batch
 		}
 		position := s.readerNext[readerID]
 		if position < len(s.batches)+s.spillBatchCount {
-			s.readerNext[readerID]++
 			// This worker has not released the reader, so the source keeps the
 			// batches and the file while they are copied without the lock.
 			mp, allocation := s.mp, s.allocation
 			if position < len(s.batches) {
+				s.readerNext[readerID]++
 				retained := s.batches[position]
 				s.mu.Unlock()
 				bat, err = cloneMaterializedBatch(retained, mp, allocation)
 				return bat, err != nil, err
 			}
-			file, offset, available := s.spillFile, s.spillOffsets[position-len(s.batches)], s.spillBytes
+			// Only the record's header tells where the next one starts. Reading
+			// it here keeps one offset per reader instead of one per record.
+			file, offset := s.spillFile, s.spillReadOffsets[readerID]
+			size, err := spilledRecordSize(file, offset, s.spillBytes)
+			if err != nil {
+				s.mu.Unlock()
+				return nil, true, err
+			}
+			s.readerNext[readerID]++
+			s.spillReadOffsets[readerID] = offset + spillBatchHeaderSize + size
 			budget := s.spillConfig.Budget
 			s.mu.Unlock()
-			bat, _, err = readSpilledBatch(file, offset, available, mp, budget, allocation)
+			bat, err = readSpilledRecord(file, offset, size, mp, budget, allocation)
 			return bat, err != nil, err
 		}
 		if s.done {
@@ -656,13 +664,13 @@ func (s *Source) appendEncodedSpillRecordLocked(
 	} else if n != len(data) {
 		return 0, io.ErrShortWrite
 	}
-	s.spillOffsets = append(s.spillOffsets, s.spillBytes)
 	s.spillBatchCount++
 	s.spillBytes += spillBatchHeaderSize + int64(len(data))
 	s.wakeLocked()
 	return int64(recordBytes), nil
 }
 
+// readSpilledBatch reads the record at offset and returns where the next starts.
 func readSpilledBatch(
 	file *os.File,
 	offset, availableBytes int64,
@@ -670,40 +678,65 @@ func readSpilledBatch(
 	budget SpillBudget,
 	allocation *mpool.MPool,
 ) (*batch.Batch, int64, error) {
-	if file == nil || offset < 0 || offset > availableBytes-spillBatchHeaderSize {
-		return nil, offset, moerr.NewInternalErrorNoCtx("invalid materialized sink spill offset")
-	}
-	var header [spillBatchHeaderSize]byte
-	if _, err := file.ReadAt(header[:], offset); err != nil {
-		return nil, offset, err
-	}
-	size := int64(binary.LittleEndian.Uint64(header[:]))
-	if size < 0 || size > availableBytes-offset-spillBatchHeaderSize || uint64(size) > maxSpillBatchBytes || size > int64(int(^uint(0)>>1)) {
-		return nil, offset, moerr.NewInternalErrorNoCtx("invalid materialized sink spill batch size")
-	}
-	if budget.ReserveMemory == nil {
-		return nil, offset, moerr.NewInternalErrorNoCtx("materialized sink spill read budget is unavailable")
-	}
-	memoryReservation, err := budget.ReserveMemory(uint64(size))
+	size, err := spilledRecordSize(file, offset, availableBytes)
 	if err != nil {
 		return nil, offset, err
 	}
+	decoded, err := readSpilledRecord(file, offset, size, mp, budget, allocation)
+	if err != nil {
+		return nil, offset, err
+	}
+	return decoded, offset + spillBatchHeaderSize + size, nil
+}
+
+// spilledRecordSize reads the payload size of the record at offset.
+func spilledRecordSize(file *os.File, offset, availableBytes int64) (int64, error) {
+	if file == nil || offset < 0 || offset > availableBytes-spillBatchHeaderSize {
+		return 0, moerr.NewInternalErrorNoCtx("invalid materialized sink spill offset")
+	}
+	var header [spillBatchHeaderSize]byte
+	if _, err := file.ReadAt(header[:], offset); err != nil {
+		return 0, err
+	}
+	size := int64(binary.LittleEndian.Uint64(header[:]))
+	if size < 0 || size > availableBytes-offset-spillBatchHeaderSize || uint64(size) > maxSpillBatchBytes || size > int64(int(^uint(0)>>1)) {
+		return 0, moerr.NewInternalErrorNoCtx("invalid materialized sink spill batch size")
+	}
+	return size, nil
+}
+
+// readSpilledRecord decodes the payload of the given size behind the header at
+// offset.
+func readSpilledRecord(
+	file *os.File,
+	offset, size int64,
+	mp *mpool.MPool,
+	budget SpillBudget,
+	allocation *mpool.MPool,
+) (*batch.Batch, error) {
+	if budget.ReserveMemory == nil {
+		return nil, moerr.NewInternalErrorNoCtx("materialized sink spill read budget is unavailable")
+	}
+	memoryReservation, err := budget.ReserveMemory(uint64(size))
+	if err != nil {
+		return nil, err
+	}
 	if memoryReservation == nil {
-		return nil, offset, moerr.NewInternalErrorNoCtx("materialized sink spill read reservation is nil")
+		return nil, moerr.NewInternalErrorNoCtx("materialized sink spill read reservation is nil")
 	}
 	defer memoryReservation.Release()
 	data := make([]byte, int(size))
 	if _, err := file.ReadAt(data, offset+spillBatchHeaderSize); err != nil {
-		return nil, offset, err
+		return nil, err
 	}
 	decoded, err := unmarshalSpillBatch(data, mp, allocation)
 	if err != nil {
 		if decoded != nil {
 			decoded.Clean(allocation)
 		}
-		return nil, offset, err
+		return nil, err
 	}
-	return decoded, offset + spillBatchHeaderSize + size, nil
+	return decoded, nil
 }
 
 func unmarshalSpillBatch(
@@ -938,6 +971,7 @@ func (s *Source) RewindReader(readerID int) error {
 		s.readerReleased[readerID] || s.spillReadersActive[readerID] {
 		return moerr.NewInternalErrorNoCtx("invalid materialized sink reader rewind")
 	}
+	s.readerNext[readerID] = 0
 	s.spillReadOffsets[readerID] = 0
 	s.spillReadPositions[readerID] = 0
 	return nil
@@ -1066,7 +1100,6 @@ func (s *Source) cleanLocked() {
 	s.spillStartPosition = 0
 	s.spillBatchCount = 0
 	s.spillBytes = 0
-	s.spillOffsets = nil
 	clear(s.spillReadOffsets)
 	clear(s.spillReadPositions)
 	clear(s.spillReadersActive)
