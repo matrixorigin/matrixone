@@ -130,16 +130,15 @@ func graphTableImplicitNames(tables tree.TableExprs) map[*tree.AliasedTableExpr]
 // checkGraphTableSubset rejects, by name, the constructs outside the supported
 // SQL/PGQ subset before any planning work.
 func checkGraphTableSubset(ctx context.Context, g *tree.GraphTable) error {
-	if len(g.Paths) != 1 {
-		return moerr.NewNotSupported(ctx, "GRAPH_TABLE with more than one path pattern")
-	}
-	path := &g.Paths[0]
-	if path.Variable != nil {
-		return moerr.NewNotSupported(ctx, "GRAPH_TABLE path variables")
-	}
-	for _, hop := range path.Hops {
-		if hop.Quantifier != nil {
-			return moerr.NewNotSupported(ctx, "GRAPH_TABLE quantified edge patterns")
+	for i := range g.Paths {
+		path := &g.Paths[i]
+		if path.Variable != nil {
+			return moerr.NewNotSupported(ctx, "GRAPH_TABLE path variables")
+		}
+		for _, hop := range path.Hops {
+			if hop.Quantifier != nil {
+				return moerr.NewNotSupported(ctx, "GRAPH_TABLE quantified edge patterns")
+			}
 		}
 	}
 	for _, col := range g.Columns {
