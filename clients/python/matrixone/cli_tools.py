@@ -1305,11 +1305,15 @@ class MatrixOneCLI(cmd.Cmd):
             }
             try:
                 getattr(self.client.cdc, action)(task_name)
-                action_label = action_labels.get(action, f"{action}d")
-                print(success(f"CDC task '{task_name}' {action_label} successfully."))
-                task = self.client.cdc.get(task_name)
             except Exception as exc:
                 print(error(f"Failed to {action} task '{task_name}': {exc}"))
+                return
+
+            print(success(f"CDC task '{task_name}' {action_labels[action]} successfully."))
+            try:
+                task = self.client.cdc.get(task_name)
+            except Exception as exc:
+                print(warning(f"Could not refresh CDC task '{task_name}' after {action}: {exc}"))
                 return
 
         threshold = threshold_delta
