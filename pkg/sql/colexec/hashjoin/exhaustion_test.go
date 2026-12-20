@@ -385,8 +385,13 @@ func TestRightJoinMatchedRowsUseAllocationAccount(t *testing.T) {
 		require.NotNil(t, tc.arg.ctr.rightRowsMatched)
 		require.Same(t, account, tc.arg.ctr.rightRowsMatched.MPool().ViewAccount())
 		withBitmap := account.Snapshot().Used
-		tc.arg.ctr.freeRightRowsMatched(tc.proc)
-		require.GreaterOrEqual(t, withBitmap-account.Snapshot().Used, uint64(len(build)/8))
+		// The join frees the bitmap when it stops, not only at Reset.
+		got, _, err := collectRightExistentialExhaustion(tc)
+		require.NoError(t, err)
+		require.Equal(t, []int32{0}, got)
+		require.Nil(t, tc.arg.ctr.rightRowsMatched)
+		// The result batch takes a few bytes; the bitmap had one bit per row.
+		require.Greater(t, withBitmap-account.Snapshot().Used, uint64(len(build)/16))
 	})
 	t.Run("over the limit", func(t *testing.T) {
 		tc := newCase(t)

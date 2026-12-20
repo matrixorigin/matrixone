@@ -448,12 +448,15 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 			return result, nil
 
 		default:
+			// The unmatched build rows have been emitted: the bitmap is no
+			// longer needed, and keeping it until Reset would hold its memory
+			// while a parent in the same pipeline builds its own hash table.
+			ctr.rightMatchedIter = nil
+			ctr.freeRightRowsMatched(proc)
 			// A local shuffle probe has consumed the last result, including
 			// unmatched build rows. Do not pin the build through a blocking
 			// parent (partition, sort or aggregation) until pipeline Reset.
 			if hashJoin.IsShuffle && hashJoin.NumCPU <= 1 && ctr.spillEngine == nil && !hashJoin.IsAsof() && ctr.mp != nil {
-				ctr.rightMatchedIter = nil
-				ctr.freeRightRowsMatched(proc)
 				ctr.cleanHashMap()
 			}
 			result.Batch = nil
