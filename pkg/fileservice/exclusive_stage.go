@@ -32,6 +32,10 @@ import (
 // writes without excluding user files such as .tmp.csv from explicit dot globs.
 const localStagePrefix = ".tmp.mo+"
 
+// 4.2 reclaims unlocked numeric slots under localStagePrefix. Create-only
+// writers hold no flock, so their slots must be disjoint even before publish.
+const exclusiveStagePrefix = localStagePrefix + "exclusive-"
+
 // A link can survive a crash or persistent unlink errors. Limit the names
 // that can own such a link, including across restarts and other processes
 // using the root. Never reclaim a slot by age: it may be an active writer.
@@ -51,7 +55,7 @@ func claimExclusiveStage(dir, base string, start, slots int) (*os.File, error) {
 	// across the power-of-two namespace without retrying an occupied name.
 	step := rand.IntN(slots) | 1
 	for i := range min(slots, 64) {
-		name := localStagePrefix + strconv.Itoa((start+i*step)%slots) + ".mofstemp"
+		name := exclusiveStagePrefix + strconv.Itoa((start+i*step)%slots) + ".mofstemp"
 		if strings.EqualFold(name, base) {
 			continue
 		}
