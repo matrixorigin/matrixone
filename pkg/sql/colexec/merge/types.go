@@ -158,9 +158,10 @@ func (merge *Merge) Free(proc *process.Process, pipelineFailed bool, err error) 
 
 func (merge *Merge) cleanMaterializedBatch(proc *process.Process) {
 	if merge.ctr.materializedBatch != nil {
-		merge.MaterializedSource.ReleaseBatch(merge.ctr.materializedBatch)
-		// Next returns batches in the source's reader pool.
+		// Next returns batches in the source's reader pool. Free the batch
+		// before telling the source, which may then read the next one.
 		merge.ctr.materializedBatch.Clean(merge.MaterializedSource.ReaderMP())
+		merge.MaterializedSource.ReleaseBatch(merge.ctr.materializedBatch)
 		merge.ctr.materializedBatch = nil
 	}
 }

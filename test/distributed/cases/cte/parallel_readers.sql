@@ -10,7 +10,7 @@ analyze table t;
 -- @regex("Sink Scan", true)
 explain with x as (select id, k, v, s from t where v < 90) select count(*), sum(a.id), sum(b.c) from x a join (select k, count(*) c from x group by k) b on a.k = b.k;
 -- Both references are read by several workers: only a Sink Scan pipeline is a Merge scope.
--- @regex("Magic: Merge, mcpu: ([2-9]|[1-9][0-9]+),", true)
+-- @regex("(?s)Magic: Merge, mcpu: ([2-9]|[1-9][0-9]+),.*Magic: Merge, mcpu: ([2-9]|[1-9][0-9]+),", true)
 explain phyplan with x as (select id, k, v, s from t where v < 90) select count(*), sum(a.id), sum(b.c) from x a join (select k, count(*) c from x group by k) b on a.k = b.k;
 with x as (select id, k, v, s from t where v < 90) select count(*), sum(a.id), sum(b.c) from x a join (select k, count(*) c from x group by k) b on a.k = b.k;
 -- One reference filters, sorts and keeps long strings; the other is the hash side.

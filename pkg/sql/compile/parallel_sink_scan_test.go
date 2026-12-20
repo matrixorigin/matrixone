@@ -134,6 +134,11 @@ func TestMaterializedScanIsSerial(t *testing.T) {
 		{"left join without equality", []*plan.Node{join(plan.Node_LEFT, less, 0, 1)}, false},
 		{"full join with equality", []*plan.Node{join(plan.Node_OUTER, equal, 0, 1)}, true},
 		{"full join with equality, build side", []*plan.Node{join(plan.Node_OUTER, equal, 1, 0)}, false},
+		{"join that returns build rows", []*plan.Node{func() *plan.Node {
+			node := join(plan.Node_SEMI, equal, 0, 1)
+			node.IsRightJoin = true
+			return node
+		}()}, true},
 		{"full join without equality, probe side", []*plan.Node{join(plan.Node_OUTER, less, 0, 1)}, true},
 		{"full join without equality, build side", []*plan.Node{join(plan.Node_OUTER, less, 1, 0)}, false},
 		{"window below such a join", []*plan.Node{over(plan.Node_WINDOW, 0), join(plan.Node_OUTER, less, 2, 1)}, true},

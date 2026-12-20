@@ -41,8 +41,9 @@ func (c *Compile) materializedScanWorkers(node *plan.Node, nodeIdx int32) int {
 // sort or the build side of a join. Anything else keeps one worker:
 //   - A LIMIT stops one worker at the first batches. Others would evaluate
 //     expressions on later ones, which can fail for rows the query never needs.
-//   - A FULL OUTER JOIN keeps a bitmap of matched build rows for each worker of
-//     its probe side, which the statement's memory does not count yet.
+//   - A FULL OUTER JOIN or a join that returns build rows keeps a bitmap of
+//     matched build rows for each worker of its probe side, which the
+//     statement's memory does not count yet.
 //   - Other operators, such as a window, a sample, set operations or a write,
 //     were never run on several readers of a sink.
 func (c *Compile) materializedScanIsSerial(scan int32) bool {
@@ -110,9 +111,10 @@ func copiesSafely(node *plan.Node) bool {
 	case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_AGG:
 		return true
 	case plan.Node_JOIN:
-		// A FULL OUTER JOIN keeps a bitmap of matched build rows for each
-		// worker of its probe side.
-		return node.JoinType != plan.Node_OUTER
+		// A FULL OUTER JOIN and a join that returns build rows (IsRightJoin)
+		// keep a bitmap of matched build rows for each worker of the probe
+		// side, which the statement's memory does not count yet.
+		return node.JoinType != plan.Node_OUTER && !node.IsRightJoin
 	case plan.Node_SORT:
 		return len(node.OrderBy) > 0
 	}

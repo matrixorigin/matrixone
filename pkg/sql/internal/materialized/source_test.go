@@ -48,6 +48,8 @@ type testSpillBudget struct {
 	cap     [3]uint64
 	used    [3]uint64
 	account *mpool.AllocationAccount
+	// rejected, if set, receives one value for each rejected reservation.
+	rejected chan testBudgetKind
 }
 
 type testSpillReservation struct {
@@ -90,6 +92,9 @@ func (b *testSpillBudget) reserve(kind testBudgetKind, size uint64) (*testSpillR
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.used[kind] > b.cap[kind] || size > b.cap[kind]-b.used[kind] {
+		if b.rejected != nil {
+			b.rejected <- kind
+		}
 		return nil, errors.New("test spill budget exceeded")
 	}
 	b.used[kind] += size

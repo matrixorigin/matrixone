@@ -37,8 +37,8 @@ func readShared(source *Source, readerID int) (values []int64, err error) {
 			return values, err
 		}
 		values = append(values, vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0])...)
-		source.ReleaseBatch(bat)
 		bat.Clean(source.ReaderMP())
+		source.ReleaseBatch(bat)
 	}
 }
 
@@ -270,7 +270,7 @@ func TestSharedReaderWorkerWaitsForHeldSpilledBatch(t *testing.T) {
 	source.memoryBatchLimit = 1
 	require.NoError(t, source.Begin(mp, budget.config(testSpillFactory(t.TempDir()))))
 	require.NoError(t, source.ShareReader(0, 2))
-	for value := range int64(3) {
+	for value := range int64(4) {
 		bat := testInt64Batch(t, mp, value)
 		require.NoError(t, source.Append(bat))
 		bat.Clean(mp)
@@ -278,14 +278,22 @@ func TestSharedReaderWorkerWaitsForHeldSpilledBatch(t *testing.T) {
 	source.Finish(nil)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute) // fails instead of hanging
 	defer cancel()
+	free := func(bat *batch.Batch) {
+		bat.Clean(source.ReaderMP())
+		source.ReleaseBatch(bat)
+	}
+	value := func(bat *batch.Batch) int64 { return vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0])[0] }
 
 	inMemory, _, err := source.NextShared(ctx, 0)
 	require.NoError(t, err)
+	free(inMemory)                            // a batch from memory: there is nothing to wait for
 	held, _, err := source.NextShared(ctx, 0) // the first spilled record
 	require.NoError(t, err)
-	require.Equal(t, int64(1), vector.MustFixedColNoTypeCheck[int64](held.Vecs[0])[0])
+	require.Equal(t, int64(1), value(held))
 
-	budget.setCap(testBudgetMemory, 0) // no memory left to read another
+	// No memory is left: the other worker's read fails and waits for held.
+	budget.rejected = make(chan testBudgetKind, 1)
+	budget.setCap(testBudgetMemory, 0)
 	type result struct {
 		bat *batch.Batch
 		err error
@@ -296,22 +304,22 @@ func TestSharedReaderWorkerWaitsForHeldSpilledBatch(t *testing.T) {
 		next <- result{bat, err}
 	}()
 	select {
-	case r := <-next:
-		t.Fatalf("the read did not wait for the held batch: %v", r.err)
-	case <-time.After(100 * time.Millisecond):
+	case <-budget.rejected:
+	case <-ctx.Done():
+		t.Fatal("the read was not tried")
 	}
 	budget.setCap(testBudgetMemory, 1<<30)
-	source.ReleaseBatch(held)
-	held.Clean(source.ReaderMP())
+	free(held)
 	r := <-next
 	require.NoError(t, r.err)
-	require.Equal(t, int64(2), vector.MustFixedColNoTypeCheck[int64](r.bat.Vecs[0])[0])
+	require.Equal(t, int64(2), value(r.bat))
+	free(r.bat)
 
-	// Nothing is held any more: a failing read now fails.
-	source.ReleaseBatch(r.bat)
-	r.bat.Clean(source.ReaderMP())
-	source.ReleaseBatch(inMemory) // a batch from memory: nothing to release
-	inMemory.Clean(source.ReaderMP())
+	// Nothing is held any more: a failing read fails without waiting.
+	budget.setCap(testBudgetMemory, 0)
+	_, _, err = source.NextShared(ctx, 0)
+	require.Error(t, err)
+	<-budget.rejected
 	require.NoError(t, ctx.Err())
 	source.ReleaseReader(0)
 	source.ReleaseReader(0)
