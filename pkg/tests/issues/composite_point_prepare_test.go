@@ -82,6 +82,29 @@ func TestCompositePointBinaryPrepareReuse(t *testing.T) {
 				require.NoError(t, rows.Err())
 			}
 		})
+		t.Run("prepared explain analyze with sql_calc_found_rows", func(t *testing.T) {
+			stmt, err := conn.PrepareContext(ctx, "explain analyze select sql_calc_found_rows 1 limit 1")
+			require.NoError(t, err)
+			defer stmt.Close()
+			rows, err := stmt.QueryContext(ctx)
+			require.NoError(t, err)
+			defer rows.Close()
+			cols, err := rows.Columns()
+			require.NoError(t, err)
+			require.Equal(t, []string{"EXPLAIN"}, cols)
+			require.True(t, rows.Next())
+			var measured string
+			require.NoError(t, rows.Scan(&measured))
+			require.NotEmpty(t, measured)
+			require.False(t, rows.Next())
+			require.NoError(t, rows.Err())
+
+			invalid, err := conn.PrepareContext(ctx, "explain analyze select 1 union all select sql_calc_found_rows 2")
+			if invalid != nil {
+				defer invalid.Close()
+			}
+			require.ErrorContains(t, err, "SQL_CALC_FOUND_ROWS")
+		})
 		// Use persisted rows so the assertion observes the actual PK reader,
 		// not just an optimizer expression or a timing-dependent speedup.
 		_, err = conn.ExecContext(ctx, "select mo_ctl('dn','flush','"+name+".t')")
