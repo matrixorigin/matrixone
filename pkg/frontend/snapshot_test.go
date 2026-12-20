@@ -645,6 +645,7 @@ func TestHistoricalTableInventoryReadsViewDefinitionWithoutShow(t *testing.T) {
 				parserSQLMode:            sqlMode,
 				securityType:             viewSecurityInvoker,
 				legacyRightJoinUsingStar: true,
+				legacyEpoch:              true,
 			}, infos[1].viewCreationSettings())
 		})
 	}
@@ -756,6 +757,7 @@ type restoreViewDatabaseTestExec struct {
 	actual                   string
 	security                 string
 	legacyRightJoinUsingStar bool
+	legacyEpoch              bool
 }
 
 func (b *restoreViewDatabaseTestExec) ExecWithSQLMode(ctx context.Context, sql, sqlMode string) error {
@@ -765,13 +767,14 @@ func (b *restoreViewDatabaseTestExec) ExecWithSQLMode(ctx context.Context, sql, 
 	b.actual = b.compiler.DefaultDatabase()
 	b.security = b.compiler.GetRestoreViewSecurityType()
 	b.legacyRightJoinUsingStar = b.compiler.GetRestoreViewLegacyRightJoinUsingStar()
+	b.legacyEpoch = b.compiler.GetRestoreViewLegacyEpoch()
 	return b.backgroundExecTest.ExecWithSQLMode(ctx, sql, sqlMode)
 }
 
 func TestViewRestoreUsesPersistedDefaultDatabase(t *testing.T) {
 	for _, tt := range []struct {
 		name, createSQL, defaultDatabase, securityType, wantDatabase, wantSecurityType string
-		rightJoinUsingStarOrder                                                        bool
+		rightJoinUsingStarOrder, freshEpoch                                            bool
 		wantLegacyRightJoinUsingStar                                                   bool
 	}{
 		{
@@ -780,6 +783,7 @@ func TestViewRestoreUsesPersistedDefaultDatabase(t *testing.T) {
 			defaultDatabase:              "alias_r",
 			securityType:                 viewSecurityInvoker,
 			rightJoinUsingStarOrder:      true,
+			freshEpoch:                   true,
 			wantDatabase:                 "alias_r",
 			wantSecurityType:             viewSecurityInvoker,
 			wantLegacyRightJoinUsingStar: false,
@@ -808,6 +812,7 @@ func TestViewRestoreUsesPersistedDefaultDatabase(t *testing.T) {
 				DefaultDatabase:         tt.defaultDatabase,
 				SecurityType:            tt.securityType,
 				RightJoinUsingStarOrder: tt.rightJoinUsingStarOrder,
+				FreshEpochSemantics:     tt.freshEpoch,
 			})
 			require.NoError(t, err)
 			view := &tableInfo{dbName: "target", tblName: "v", viewDef: string(definition)}
@@ -823,6 +828,8 @@ func TestViewRestoreUsesPersistedDefaultDatabase(t *testing.T) {
 			require.Equal(t, tt.wantDatabase, bh.actual)
 			require.Equal(t, tt.wantSecurityType, bh.security)
 			require.Equal(t, tt.wantLegacyRightJoinUsingStar, bh.legacyRightJoinUsingStar)
+			require.Equal(t, !tt.freshEpoch, bh.legacyEpoch)
+			require.False(t, bh.compiler.GetRestoreViewLegacyEpoch())
 			require.Equal(t, []string{tt.createSQL}, bh.executedSQLs)
 			require.Equal(t, "target", bh.compiler.GetDatabase())
 			require.Empty(t, bh.compiler.GetRestoreViewSecurityType())

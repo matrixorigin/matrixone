@@ -41,10 +41,10 @@ func bindAndOptimizeSelectQueryWithValidator(
 	isPrepareStmt bool,
 	skipStats bool,
 	allowZeroScalarRewrite bool,
-	legacyRightJoinUsingStar bool,
+	mode viewBindingMode,
 	validate func(*Query, *BindContext) error,
 ) (*Plan, error) {
-	return buildSelectWithOptions(stmtType, ctx, stmt, isPrepareStmt, skipStats, allowZeroScalarRewrite, false, legacyRightJoinUsingStar, validate, nil, nil)
+	return buildSelectWithOptions(stmtType, ctx, stmt, isPrepareStmt, skipStats, allowZeroScalarRewrite, false, mode, validate, nil, nil)
 }
 
 func buildSelectWithMetadata(
@@ -56,14 +56,15 @@ func buildSelectWithMetadata(
 	published *publishedViewBuild,
 	show *showMetadataRewrite,
 ) (*Plan, error) {
-	return buildSelectWithOptions(stmtType, ctx, stmt, isPrepareStmt, skipStats, allowZeroScalarRewrite, allowDeepNotExists, false, validate, published, show)
+	return buildSelectWithOptions(stmtType, ctx, stmt, isPrepareStmt, skipStats, allowZeroScalarRewrite, allowDeepNotExists, viewBindingMode{}, validate, published, show)
 }
 
 func buildSelectWithOptions(
 	stmtType plan.Query_StatementType,
 	ctx CompilerContext,
 	stmt *tree.Select,
-	isPrepareStmt, skipStats, allowZeroScalarRewrite, allowDeepNotExists, legacyRightJoinUsingStar bool,
+	isPrepareStmt, skipStats, allowZeroScalarRewrite, allowDeepNotExists bool,
+	mode viewBindingMode,
 	validate func(*Query, *BindContext) error,
 	published *publishedViewBuild,
 	show *showMetadataRewrite,
@@ -74,7 +75,7 @@ func buildSelectWithOptions(
 	}()
 
 	builder := NewQueryBuilder(stmtType, ctx, isPrepareStmt, true)
-	builder.legacyRightJoinUsingStar = legacyRightJoinUsingStar
+	builder.viewBindingMode = mode
 	builder.publishedViews = published
 	builder.showMetadata = show
 	bindCtx := NewBindContext(builder, nil)
