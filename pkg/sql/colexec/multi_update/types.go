@@ -160,7 +160,7 @@ type container struct {
 
 	insertBuf []*batch.Batch
 	// insertKeep selects non-NULL UNIQUE keys during insert batch compaction.
-	// The operator reuses its storage across calls and releases it in Free.
+	// The operator reuses its storage within an execution and releases it in Reset and Free.
 	insertKeep bitmap.Bitmap
 	deleteBuf  []*batch.Batch
 
@@ -239,6 +239,7 @@ func (update *MultiUpdate) Reset(proc *process.Process, pipelineFailed bool, err
 			buf.CleanOnlyData()
 		}
 	}
+	update.ctr.insertKeep.Free()
 
 	for _, buf := range update.ctr.deleteBuf {
 		if buf != nil {

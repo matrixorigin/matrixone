@@ -68,6 +68,7 @@ func newNullInsertHarness(
 			}
 			return nil
 		}).AnyTimes()
+	rel.EXPECT().Reset(gomock.Any()).Return(nil).AnyTimes()
 	info := &updateCtxInfo{
 		Source:       rel,
 		tableType:    tableType,
@@ -223,6 +224,85 @@ func TestCheckNullAndInsertUniqueBulkSurvivors(t *testing.T) {
 	require.Equal(t, int64(len(secondValues)), h.op.ctr.insertKeep.Len())
 	require.Equal(t, len(secondRows), h.op.ctr.insertKeep.Count())
 	require.Zero(t, h.op.GetAffectedRows(), "hidden UNIQUE writes do not affect the main-table count")
+}
+
+func TestCheckNullAndInsertUniqueResetReleasesMask(t *testing.T) {
+	var snapshots []varcharInsertSnapshot
+	h := newNullInsertHarness(t, UpdateUniqueIndexTable,
+		types.New(types.T_varchar, 200, 0), types.T_int64.ToType(), []int{1, 3},
+		func(bat *batch.Batch) error {
+			snapshots = append(snapshots, snapshotVarcharInsert(bat))
+			return nil
+		})
+
+	values := make([]string, 130)
+	for row := range values {
+		values[row] = nullInsertValue(row)
+	}
+	keyNulls := map[int]bool{0: true, 1: true, 65: true, 129: true}
+	pkNulls := map[int]bool{4: true}
+	fillVarcharNullInsert(t, h, values, keyNulls, pkNulls)
+	require.NoError(t, h.op.check_null_and_insert_table(
+		h.proc, h.analyzer, h.updateCtx, h.input, h.insertBuf))
+	firstRows := make([]int, 0, len(values)-len(keyNulls))
+	for row := range values {
+		if !keyNulls[row] {
+			firstRows = append(firstRows, row)
+		}
+	}
+	require.Len(t, snapshots, 1)
+	requireVarcharInsertRows(t, snapshots[0], values, firstRows, pkNulls)
+
+	keep := &h.op.ctr.insertKeep
+	charge := int64(keep.CapWords() * 8)
+	require.Positive(t, charge)
+	require.Equal(t, int64(len(values)), keep.Len())
+	require.Equal(t, len(firstRows), keep.Count())
+	beforeReset := h.proc.Mp().CurrNB()
+	require.GreaterOrEqual(t, beforeReset, charge)
+
+	// Reset owns execution-generation cleanup even when prepared pipeline
+	// cleanup deliberately does not call Free. insertBuf keeps its own capacity.
+	h.op.Reset(h.proc, false, nil)
+	require.Equal(t, beforeReset-charge, h.proc.Mp().CurrNB())
+	require.Zero(t, keep.CapWords())
+	require.Zero(t, keep.Len())
+	require.Zero(t, keep.Count())
+
+	// Error reset is also terminal for this generation and repeated Reset is
+	// idempotent. Reuse then starts with a fresh selection and different NULLs.
+	afterReset := h.proc.Mp().CurrNB()
+	h.op.Reset(h.proc, true, errors.New("injected reset error"))
+	require.Equal(t, afterReset, h.proc.Mp().CurrNB())
+	require.Zero(t, keep.CapWords())
+	require.NoError(t, h.op.Prepare(h.proc))
+
+	secondValues := make([]string, 67)
+	for row := range secondValues {
+		secondValues[row] = nullInsertValue(row + 200)
+	}
+	secondKeyNulls := map[int]bool{1: true, 3: true, 66: true}
+	secondPKNulls := map[int]bool{2: true}
+	fillVarcharNullInsert(t, h, secondValues, secondKeyNulls, secondPKNulls)
+	require.NoError(t, h.op.check_null_and_insert_table(
+		h.proc, h.analyzer, h.updateCtx, h.input, h.insertBuf))
+	secondRows := make([]int, 0, len(secondValues)-len(secondKeyNulls))
+	for row := range secondValues {
+		if !secondKeyNulls[row] {
+			secondRows = append(secondRows, row)
+		}
+	}
+	require.Len(t, snapshots, 2)
+	requireVarcharInsertRows(t, snapshots[1], secondValues, secondRows, secondPKNulls)
+	require.Equal(t, len(secondRows), h.insertBuf.RowCount())
+	require.Equal(t, len(secondRows), keep.Count())
+	require.Equal(t, int64(len(firstRows)+len(secondRows)), h.analyzer.GetOpStats().WrittenRows)
+
+	beforeFree := h.proc.Mp().CurrNB()
+	h.op.Free(h.proc, false, nil)
+	require.Less(t, h.proc.Mp().CurrNB(), beforeFree)
+	require.Zero(t, keep.CapWords())
+	h.op.Free(h.proc, false, nil)
 }
 
 func TestCheckNullAndInsertUniqueConstAndFixedVectors(t *testing.T) {
