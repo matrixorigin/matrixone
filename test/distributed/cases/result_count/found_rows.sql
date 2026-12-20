@@ -171,4 +171,22 @@ call good_do_page();
 select @seen_local as do_local, @seen_found as do_found, found_rows() as after_good_do;
 drop procedure good_do_page;
 drop procedure bad_do_page;
+-- CTAS must observe the preceding result's FOUND_ROWS() (both top-level and
+-- procedure-private) without publishing child counts back to the caller.
+select sql_calc_found_rows id from indexed_t order by id limit 1;
+create table ctas_found_rows as select found_rows() as n;
+select found_rows() as after_ctas;
+select n from ctas_found_rows;
+select sql_calc_found_rows id from indexed_t order by id limit 1;
+create table ctas_found_rows_multi as select found_rows() as n, id from indexed_t where id <= 2 order by id;
+select found_rows() as after_ctas_multi;
+select n, id from ctas_found_rows_multi order by id;
+create procedure proc_ctas_found_rows() 'begin select sql_calc_found_rows id from indexed_t where id <= 3 order by id limit 1; create table proc_ctas_saved as select found_rows() as n; set @after_proc_ctas = found_rows(); end';
+call proc_ctas_found_rows();
+select @after_proc_ctas as in_proc_after_ctas, found_rows() as caller_after_proc_ctas;
+select n from proc_ctas_saved;
+drop procedure proc_ctas_found_rows;
+drop table proc_ctas_saved;
+drop table ctas_found_rows_multi;
+drop table ctas_found_rows;
 drop database found_rows_regression;

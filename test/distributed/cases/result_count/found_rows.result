@@ -334,4 +334,39 @@ do_local	do_found	after_good_do
 40	3	3
 drop procedure good_do_page;
 drop procedure bad_do_page;
+select sql_calc_found_rows id from indexed_t order by id limit 1;
+id
+1
+create table ctas_found_rows as select found_rows() as n;
+select found_rows() as after_ctas;
+after_ctas
+6
+select n from ctas_found_rows;
+n
+6
+select sql_calc_found_rows id from indexed_t order by id limit 1;
+id
+1
+create table ctas_found_rows_multi as select found_rows() as n, id from indexed_t where id <= 2 order by id;
+select found_rows() as after_ctas_multi;
+after_ctas_multi
+6
+select n, id from ctas_found_rows_multi order by id;
+n	id
+6	1
+6	2
+create procedure proc_ctas_found_rows() 'begin select sql_calc_found_rows id from indexed_t where id <= 3 order by id limit 1; create table proc_ctas_saved as select found_rows() as n; set @after_proc_ctas = found_rows(); end';
+call proc_ctas_found_rows();
+id
+1
+select @after_proc_ctas as in_proc_after_ctas, found_rows() as caller_after_proc_ctas;
+in_proc_after_ctas	caller_after_proc_ctas
+3	3
+select n from proc_ctas_saved;
+n
+3
+drop procedure proc_ctas_found_rows;
+drop table proc_ctas_saved;
+drop table ctas_found_rows_multi;
+drop table ctas_found_rows;
 drop database found_rows_regression;
