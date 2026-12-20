@@ -133,6 +133,26 @@ func orderUsesGroupConcat(expr tree.Expr) bool {
 	return found
 }
 
+// orderHasBoundGroupConcat reports whether expr already references a specific
+// selected GROUP_CONCAT AST node (for example via alias expansion). Structural
+// fallback must not redirect an explicit alias reference to an earlier sibling.
+func orderHasBoundGroupConcat(expr tree.Expr, bound map[*tree.FuncExpr]int32) bool {
+	found := false
+	walkGroupingSetOrderByExpr(expr, func(node tree.Expr) bool {
+		if _, subquery := node.(*tree.Subquery); found || subquery {
+			return false
+		}
+		if fn, ok := groupConcatCall(node); ok {
+			if _, exists := bound[fn]; exists {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
 // Only selected aggregate slots are eligible. HAVING and previously bound
 // sort keys can also have GROUP_CONCAT calls in the same bind context.
 func (b *OrderBinder) selectedGroupConcats() (map[*tree.FuncExpr]int32, error) {
@@ -278,10 +298,23 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 	}
 
 	if len(b.ctx.groupConcatByExpr) > 0 && orderUsesGroupConcat(astExpr) {
-		// Exact projections (including grouped wrappers) are already bound.
+		// Check exact AST identity first so parenthesized aliases (such as
+		// ORDER BY (gc_b)) preserve their explicit projection slot before
+		// structural fallback.
+		unwrapped := unwrapParenExpr(astExpr)
 		for _, field := range b.ctx.projectByAst {
-			if orderExprEqual(astExpr, field.ast) {
+			if unwrapped == unwrapParenExpr(field.ast) {
 				return makeProjectColRef(b.ctx, field.pos), nil
+			}
+		}
+		// Only a fresh ORDER BY expression without an explicit alias-expanded
+		// GROUP_CONCAT node may fall back to the first structurally equivalent
+		// projection.
+		if !orderHasBoundGroupConcat(astExpr, b.ctx.groupConcatByExpr) {
+			for _, field := range b.ctx.projectByAst {
+				if orderExprEqual(astExpr, field.ast) {
+					return makeProjectColRef(b.ctx, field.pos), nil
+				}
 			}
 		}
 		// A scalar sort wrapper reads the same aggregate. A different

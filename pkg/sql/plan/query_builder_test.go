@@ -6003,3 +6003,85 @@ func TestGroupConcatOrderByDoesNotReuseStructurallyDifferentExpression(t *testin
 	// remain a bound expression instead of reusing that projection slot, so the
 	// second key cannot decide a tied first key under LIMIT.
 }
+
+func TestGroupConcatOrderByParenthesizedAliasIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		sql       string
+		wantCalls int
+		wantSlot  int32
+	}{
+		{
+			name: "plain alias binds second projection",
+			sql: "select group_concat(if(rand() < 0.5, 'a', 'b')) as gc_a, " +
+				"group_concat(if(rand() < 0.5, 'a', 'b')) as gc_b from nation group by n_regionkey order by gc_b",
+			wantCalls: 2,
+			wantSlot:  1,
+		},
+		{
+			name: "parenthesized alias preserves second projection",
+			sql: "select group_concat(if(rand() < 0.5, 'a', 'b')) as gc_a, " +
+				"group_concat(if(rand() < 0.5, 'a', 'b')) as gc_b from nation group by n_regionkey order by (gc_b)",
+			wantCalls: 2,
+			wantSlot:  1,
+		},
+		{
+			name: "nested parenthesized alias preserves second wrapped projection",
+			sql: "select hex(group_concat(if(rand() < 0.5, 'a', 'b'))) as gc_a, " +
+				"hex(group_concat(if(rand() < 0.5, 'a', 'b'))) as gc_b from nation group by n_regionkey order by ((gc_b))",
+			wantCalls: 2,
+			wantSlot:  1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logicPlan, err := runOneStmt(NewMockOptimizer(true), t, tc.sql)
+			require.NoError(t, err)
+			query := logicPlan.GetQuery()
+			require.EqualValues(t, tc.wantCalls, query.WarningExpressionCount)
+
+			var calls int
+			for _, node := range query.Nodes {
+				for _, agg := range node.AggList {
+					if agg.GetF().GetFunc().GetObjName() == NameGroupConcat {
+						calls++
+					}
+				}
+			}
+			require.Equal(t, tc.wantCalls, calls)
+
+			sortNodes := collectReachableSortNodes(query)
+			require.Len(t, sortNodes, 1)
+			col := sortNodes[0].OrderBy[0].Expr.GetCol()
+			require.NotNil(t, col)
+			require.Equal(t, tc.wantSlot, col.ColPos)
+		})
+	}
+
+	// Wrapped alias reference HEX(gc_b) must bind gc_b's aggregate slot (1),
+	// not fall back to an independent sibling HEX(GROUP_CONCAT(...)) projection (2).
+	wrappedPlan, err := runOneStmt(
+		NewMockOptimizer(true),
+		t,
+		"select group_concat(if(rand() < 0.5, 'a', 'b')) as gc_a, "+
+			"group_concat(if(rand() < 0.5, 'a', 'b')) as gc_b, "+
+			"hex(group_concat(if(rand() < 0.5, 'a', 'b'))) as h_c "+
+			"from nation group by n_regionkey order by hex(gc_b)",
+	)
+	require.NoError(t, err)
+	query := wrappedPlan.GetQuery()
+	require.EqualValues(t, 3, query.WarningExpressionCount)
+	sortNodes := collectReachableSortNodes(query)
+	require.Len(t, sortNodes, 1)
+	// Sort key must evaluate hex(...) on gc_b's slot (1), not reference
+	// projection slot 2 (h_c).
+	fn := sortNodes[0].OrderBy[0].Expr.GetF()
+	require.NotNil(t, fn)
+	require.Equal(t, "hex", fn.Func.ObjName)
+	require.Len(t, fn.Args, 1)
+	arg := fn.Args[0]
+	for arg.GetF() != nil && arg.GetF().Func.ObjName == "cast" && len(arg.GetF().Args) > 0 {
+		arg = arg.GetF().Args[0]
+	}
+	require.NotNil(t, arg.GetCol())
+	require.Equal(t, int32(1), arg.GetCol().ColPos)
+}
