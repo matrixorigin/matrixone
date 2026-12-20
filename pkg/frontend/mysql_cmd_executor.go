@@ -1110,6 +1110,19 @@ func doSetVar(
 			return err
 		}
 	}
+	// Bind locking subqueries before any earlier expression can have effects.
+	// Bare SET names and DEFAULT are values, not SELECT expressions.
+	if sv.HasForUpdate && len(assignments) > 1 && readOnlyTxn(ses) {
+		for _, assign := range assignments {
+			switch assign.Value.(type) {
+			case *tree.UnresolvedName, *tree.DefaultVal, *tree.NumVal:
+				continue
+			}
+			if _, err := evalScalarExpression(assign.Value, ses, execCtx, preparedExpression, scalarCheckReadOnly, nil); err != nil {
+				return err
+			}
+		}
+	}
 	type setValue struct {
 		value              any
 		session            sessionSysVarValue
@@ -1435,13 +1448,22 @@ func executeDo(ses *Session, execCtx *ExecCtx, stmt *tree.Do) error {
 	if !prepared && stmt.HasParameterMarkers {
 		return moerr.NewParseError(execCtx.reqCtx, "parameter markers are only allowed in prepared statements")
 	}
+	if stmt.HasForUpdate && len(stmt.Exprs) > 1 && readOnlyTxn(ses) {
+		for _, item := range stmt.Exprs {
+			if _, err := evalScalarExpression(item.Expr, ses, execCtx, prepared, scalarCheckReadOnly, nil); err != nil {
+				return err
+			}
+		}
+	}
 	for _, item := range stmt.Exprs {
 		var valueType types.Type
 		var resultType *types.Type
+		mode := scalarDiscard
 		if item.Target != nil {
+			mode = scalarValue
 			resultType = &valueType
 		}
-		value, err := evalScalarExpression(item.Expr, ses, execCtx, prepared, item.Target == nil, resultType)
+		value, err := evalScalarExpression(item.Expr, ses, execCtx, prepared, mode, resultType)
 		if err != nil {
 			return err
 		}
