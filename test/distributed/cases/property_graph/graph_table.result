@@ -189,6 +189,85 @@ select * from graph_table(ownership match (c is firm)<-[is owns]-(p is human) wh
 ➤ id[-5,64,0]  𝄀
 2  𝄀
 3
+create table hires (id bigint primary key, company bigint, hired bigint, since int);
+insert into hires values (1, 10, 2, 2020), (2, 11, 2, 2021), (3, 10, 10, 2022);
+create property graph business
+vertex tables (
+employee as person key (id) label person properties (id, name),
+company as company key (id) label company properties (id, name))
+edge tables (
+owns as owns key (id)
+source key (owner) references person (id)
+destination key (owned) references company (id)
+label owns no properties,
+hires as hires key (id)
+source key (company) references company (id)
+destination key (hired) references person (id)
+label hires properties (since));
+select * from graph_table(business match (a)-[e]->(b) columns (a.name as a_name, e.since as since, b.name as b_name)) order by a_name, since, b_name;
+➤ a_name[12,32,0]  ¦  since[4,32,0]  ¦  b_name[12,32,0]  𝄀
+Acme  ¦  2020  ¦  Alice  𝄀
+Acme  ¦  2022  ¦  Pat  𝄀
+Alice  ¦  null  ¦  Acme  𝄀
+Alice  ¦  null  ¦  Acme  𝄀
+Dana  ¦  null  ¦  Globex  𝄀
+Globex  ¦  2021  ¦  Alice
+select * from graph_table(business match (a)-[e is owns|hires]->(b) columns (a.name as a_name, e.since as since, b.name as b_name)) order by a_name, since, b_name;
+➤ a_name[12,32,0]  ¦  since[4,32,0]  ¦  b_name[12,32,0]  𝄀
+Acme  ¦  2020  ¦  Alice  𝄀
+Acme  ¦  2022  ¦  Pat  𝄀
+Alice  ¦  null  ¦  Acme  𝄀
+Alice  ¦  null  ¦  Acme  𝄀
+Dana  ¦  null  ¦  Globex  𝄀
+Globex  ¦  2021  ¦  Alice
+select p.name as a_name, null as since, c.name as b_name from owns o join employee p on p.id = o.owner join company c on c.id = o.owned
+union all select c.name, h.since, p.name from hires h join company c on c.id = h.company join employee p on p.id = h.hired
+order by a_name, since, b_name;
+➤ a_name[12,32,0]  ¦  since[4,32,0]  ¦  b_name[12,32,0]  𝄀
+Acme  ¦  2020  ¦  Alice  𝄀
+Acme  ¦  2022  ¦  Pat  𝄀
+Alice  ¦  null  ¦  Acme  𝄀
+Alice  ¦  null  ¦  Acme  𝄀
+Dana  ¦  null  ¦  Globex  𝄀
+Globex  ¦  2021  ¦  Alice
+select * from graph_table(business match (a)->(b) columns (a.name as a_name, b.name as b_name)) order by a_name, b_name;
+➤ a_name[12,32,0]  ¦  b_name[12,32,0]  𝄀
+Acme  ¦  Alice  𝄀
+Acme  ¦  Pat  𝄀
+Alice  ¦  Acme  𝄀
+Alice  ¦  Acme  𝄀
+Dana  ¦  Globex  𝄀
+Globex  ¦  Alice
+select * from graph_table(business match (a)<-(b) columns (a.name as a_name, b.name as b_name)) order by a_name, b_name;
+➤ a_name[12,32,0]  ¦  b_name[12,32,0]  𝄀
+Acme  ¦  Alice  𝄀
+Acme  ¦  Alice  𝄀
+Alice  ¦  Acme  𝄀
+Alice  ¦  Globex  𝄀
+Globex  ¦  Dana  𝄀
+Pat  ¦  Acme
+select * from graph_table(business match (a is person)-(b) columns (a.name as a_name, b.name as b_name)) order by a_name, b_name;
+➤ a_name[12,32,0]  ¦  b_name[12,32,0]  𝄀
+Alice  ¦  Acme  𝄀
+Alice  ¦  Acme  𝄀
+Alice  ¦  Acme  𝄀
+Alice  ¦  Globex  𝄀
+Dana  ¦  Globex  𝄀
+Pat  ¦  Acme
+select * from graph_table(business match (a is person)->(c)->(a) columns (a.id as id, c.name as name)) order by id, name;
+➤ id[-5,64,0]  ¦  name[12,32,0]  𝄀
+2  ¦  Acme
+select * from graph_table(org_graph match (a where a.name = 'Sol')-(b) columns (a.name as a_name, b.name as b_name));
+➤ a_name[12,32,0]  ¦  b_name[12,32,0]  𝄀
+Sol  ¦  Sol
+create property graph people vertex tables (employee as person key (id) label person properties (name));
+select * from graph_table(people match (a)->(b) columns (a.name as a_name, b.name as b_name));
+➤ a_name[12,32,0]  ¦  b_name[12,32,0]
+select * from graph_table(people match (a)-[e]-(b) columns (count(*) as edges));
+➤ edges[-5,64,0]  𝄀
+0
+select * from graph_table(business match (a)-[e]->(b) columns (e.name as name));
+invalid input: unknown graph property e.name
 prepare managers from 'select * from graph_table(org_graph match (e is person where e.name = ?)-[is reports_to]->(m is person) columns (m.name as manager_name)) order by manager_name';
 set @who = 'Alice';
 execute managers using @who;
@@ -209,8 +288,6 @@ select * from managers where id < 4 order by id;
 3  ¦  Robin
 select * from graph_table(org_graph match (a is person)-[is reports_to]->{2}(b is person) columns (b.name as name));
 not supported: GRAPH_TABLE quantified edge patterns
-select * from graph_table(org_graph match (a is person)->(b is person) columns (b.name as name));
-not supported: GRAPH_TABLE abbreviated edge patterns
 select * from graph_table(org_graph match (a is person), (b is person) columns (b.name as name));
 not supported: GRAPH_TABLE with more than one path pattern
 select * from graph_table(org_graph match (a is person)-[is nosuch]->(b is person) columns (b.name as name));
