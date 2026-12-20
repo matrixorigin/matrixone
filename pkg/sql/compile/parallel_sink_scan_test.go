@@ -134,6 +134,11 @@ func TestMaterializedScanIsSerial(t *testing.T) {
 		{"left join without equality", []*plan.Node{join(plan.Node_LEFT, less, 0, 1)}, false},
 		{"full join with equality", []*plan.Node{join(plan.Node_OUTER, equal, 0, 1)}, true},
 		{"full join with equality, build side", []*plan.Node{join(plan.Node_OUTER, equal, 1, 0)}, false},
+		{"shuffled group by below such a join", []*plan.Node{func() *plan.Node {
+			node := over(plan.Node_AGG, 0)
+			node.Stats = &plan.Stats{HashmapStats: &plan.HashMapStats{Shuffle: true}}
+			return node
+		}(), join(plan.Node_OUTER, equal, 2, 1)}, true},
 		{"join that returns build rows", []*plan.Node{func() *plan.Node {
 			node := join(plan.Node_SEMI, equal, 0, 1)
 			node.IsRightJoin = true

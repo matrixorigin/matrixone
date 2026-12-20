@@ -17,6 +17,7 @@ package materialized
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"sync"
 	"testing"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/stretchr/testify/require"
 )
@@ -325,4 +327,92 @@ func TestSharedReaderWorkerWaitsForHeldSpilledBatch(t *testing.T) {
 	source.ReleaseReader(0)
 	memory, disk, fd := budget.usage()
 	require.Zero(t, memory+disk+fd)
+}
+
+// The same holds for batches the source keeps in memory: a worker whose copy
+// fails while another worker holds a batch waits for it, and the batch it
+// failed to copy is not lost.
+func TestSharedReaderWorkerWaitsForHeldCopy(t *testing.T) {
+	const rows = 4096
+	mp := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(mp)
+	wide := func(first int64) *batch.Batch {
+		bat := batch.NewWithSize(1)
+		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+		for i := range int64(rows) {
+			require.NoError(t, vector.AppendFixed(bat.Vecs[0], first+i, false, mp))
+		}
+		bat.SetRowCount(rows)
+		return bat
+	}
+	// run gives the reader two workers and the statement the given memory.
+	run := func(limit uint64) (*Source, *mpool.AllocationAccount) {
+		registry, err := mpool.NewAllocationAccountRegistry(1, math.MaxUint64)
+		require.NoError(t, err)
+		account, err := registry.Open(limit)
+		require.NoError(t, err)
+		budget := newTestSpillBudget(1<<30, 1<<30, 8)
+		budget.account = account
+		source := NewSource(1)
+		require.NoError(t, source.Begin(mp, budget.config(testSpillFactory(t.TempDir()))))
+		require.NoError(t, source.ShareReader(0, 2))
+		for i := range int64(2) {
+			bat := wide(i * rows)
+			require.NoError(t, source.Append(bat))
+			bat.Clean(mp)
+		}
+		source.Finish(nil)
+		return source, account
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute) // fails instead of hanging
+	defer cancel()
+
+	// Measure what one copy costs.
+	source, account := run(math.MaxInt64)
+	base := account.Snapshot().Used
+	first, _, err := source.NextShared(ctx, 0)
+	require.NoError(t, err)
+	copied := account.Snapshot().Used - base
+	require.Positive(t, copied)
+	first.Clean(source.ReaderMP())
+	source.ReleaseBatch(first)
+	source.ReleaseReader(0)
+	source.ReleaseReader(0)
+
+	// Now room for one copy and a half.
+	source, _ = run(base + copied + copied/2)
+	held, _, err := source.NextShared(ctx, 0)
+	require.NoError(t, err)
+	next := make(chan *batch.Batch, 1)
+	go func() {
+		bat, _, err := source.NextShared(ctx, 0)
+		require.NoError(t, err)
+		next <- bat
+	}()
+	// Wait until the second worker's copy failed and it waits for held.
+	for {
+		source.mu.Lock()
+		waiting := source.readerFreedCh[0] != nil
+		source.mu.Unlock()
+		if waiting {
+			break
+		}
+		require.NoError(t, ctx.Err(), "the second copy did not wait")
+		time.Sleep(time.Millisecond)
+	}
+	got := make([]int64, 0, 2)
+	got = append(got, vector.MustFixedColNoTypeCheck[int64](held.Vecs[0])[0])
+	held.Clean(source.ReaderMP())
+	source.ReleaseBatch(held)
+	bat := <-next
+	got = append(got, vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0])[0])
+	bat.Clean(source.ReaderMP())
+	source.ReleaseBatch(bat)
+	slices.Sort(got)
+	require.Equal(t, []int64{0, rows}, got, "each batch once, none lost")
+	_, end, err := source.NextShared(ctx, 0)
+	require.NoError(t, err)
+	require.True(t, end)
+	source.ReleaseReader(0)
+	source.ReleaseReader(0)
 }

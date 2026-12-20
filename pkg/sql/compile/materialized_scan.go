@@ -74,7 +74,11 @@ func (c *Compile) findSerialSinkScans(qry *plan.Query) map[int32]bool {
 		if node.NodeType == plan.Node_SINK_SCAN {
 			return []open{{idx, node.Limit != nil}}
 		}
-		endsPipeline := len(node.OrderBy) > 0 || node.NodeType == plan.Node_AGG
+		// A shuffled group by on one CN keeps the scan's workers: its pipeline
+		// goes on (compileLocalShuffleGroup).
+		shuffled := node.NodeType == plan.Node_AGG && node.Stats != nil &&
+			node.Stats.HashmapStats != nil && node.Stats.HashmapStats.Shuffle
+		endsPipeline := len(node.OrderBy) > 0 || node.NodeType == plan.Node_AGG && !shuffled
 		var scans []open
 		for i, child := range node.Children {
 			buildSide := node.NodeType == plan.Node_JOIN && i > 0
@@ -105,7 +109,8 @@ func (c *Compile) findSerialSinkScans(qry *plan.Query) map[int32]bool {
 }
 
 // copiesSafely reports whether the scan's workers may each run a copy of node.
-// A group by and a sort end their workers' pipeline: their own workers merge.
+// A group by and a sort end their workers' pipeline: their own workers merge,
+// except a shuffled group by, which keeps them.
 func copiesSafely(node *plan.Node) bool {
 	switch node.NodeType {
 	case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_AGG:
