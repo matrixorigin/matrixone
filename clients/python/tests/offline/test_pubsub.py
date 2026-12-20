@@ -367,6 +367,30 @@ class TestSyncVsAsyncPubSubSQLConsistency(unittest.IsolatedAsyncioTestCase):
             self.sync_client.execute.assert_called_with(expected_sql)
             self.async_client.execute.assert_called_with(expected_sql)
 
+    async def test_list_publications_matches_whole_accounts_and_all(self):
+        rows = [
+            ('similar', 'db1', '*', 'acc10,other', 'acc10'),
+            ('shared', 'db1', '*', 'acc0,acc1,acc2', 'acc0'),
+            ('public', 'db1', '*', '*', ''),
+            ('private', 'db1', '*', '', ''),
+            ('elsewhere', 'db2', '*', 'acc1', 'acc1'),
+        ]
+        self.sync_client.execute = Mock(return_value=Mock(rows=rows))
+        self.async_client.execute = AsyncMock(return_value=Mock(rows=rows))
+
+        for filters, expected in [
+            ({'account': 'acc1'}, ['shared', 'public', 'elsewhere']),
+            ({'account': 'acc1', 'database': 'db1'}, ['shared', 'public']),
+            ({'account': 'acc10'}, ['similar', 'public']),
+            ({}, [row[0] for row in rows]),
+        ]:
+            with self.subTest(mode='sync', filters=filters):
+                pubs = self.sync_manager.list_publications(**filters)
+                self.assertEqual([pub.name for pub in pubs], expected)
+            with self.subTest(mode='async', filters=filters):
+                pubs = await self.async_manager.list_publications(**filters)
+                self.assertEqual([pub.name for pub in pubs], expected)
+
 
 class TestPubSubManagerErrorHandling(unittest.TestCase):
     """Test error handling"""
