@@ -466,6 +466,59 @@ func (bc *BindContext) recordViews(views []string) {
 	}
 }
 
+// bindRecursiveRef makes the recursive reference with the given tag visible in
+// bc, the context of the FROM item that names it without an alias.
+// bindRecursiveCte binds the reference only in the context of the member's
+// query block. That is bc itself when the reference is the whole FROM clause.
+// A join gives each of its sides a context of its own, whose ON, USING and
+// NATURAL conditions cannot see the block.
+func (bc *BindContext) bindRecursiveRef(tag int32) {
+	if bc.bindingByTag[tag] != nil {
+		return
+	}
+	for scope := bc.parent; scope != nil; scope = scope.parent {
+		binding := scope.bindingByTag[tag]
+		if binding == nil {
+			continue
+		}
+		bc.bindings = append(bc.bindings, binding)
+		bc.bindingByTag[tag] = binding
+		bc.bindingByTable[binding.table] = binding
+		bc.bindingTree = &BindingTreeNode{binding: binding}
+		bc.recursiveRef = binding
+		return
+	}
+}
+
+// bindingOfColumn returns the binding an unqualified column belongs to, or nil
+// if the column is ambiguous. The columns of the recursive reference come last:
+// another table of the FROM item with a column of the same name wins. That is
+// not an ambiguity error, as it is in MySQL, because recursive members have
+// always been accepted that way.
+func (bc *BindContext) bindingOfColumn(col string) (*Binding, bool) {
+	if binding, ok := bc.bindingByCol[col]; ok {
+		return binding, true
+	}
+	if bc.recursiveRef == nil {
+		return nil, false
+	}
+	pos, ok := bc.recursiveRef.colIdByName[col]
+	if !ok {
+		return nil, false
+	}
+	if pos == AmbiguousName {
+		return nil, true
+	}
+	return bc.recursiveRef, true
+}
+
+// hiddenByAlias reports whether binding is the recursive reference under the
+// name of its CTE while the FROM clause gives it an alias. Another table may
+// then use that name.
+func (bc *BindContext) hiddenByAlias(binding *Binding) bool {
+	return bc.recursiveRef != nil && binding != bc.recursiveRef && binding.tag == bc.recursiveRef.tag
+}
+
 func (bc *BindContext) mergeContexts(ctx context.Context, left, right *BindContext) error {
 	left.parent = bc
 	right.parent = bc
@@ -476,6 +529,11 @@ func (bc *BindContext) mergeContexts(ctx context.Context, left, right *BindConte
 		bc.nullExtendedTags[tag] = true
 	}
 
+	bc.recursiveRef = left.recursiveRef
+	if bc.recursiveRef == nil {
+		bc.recursiveRef = right.recursiveRef
+	}
+
 	for _, binding := range left.bindings {
 		bc.bindings = append(bc.bindings, binding)
 		bc.bindingByTag[binding.tag] = binding
@@ -483,7 +541,7 @@ func (bc *BindContext) mergeContexts(ctx context.Context, left, right *BindConte
 	}
 
 	for _, binding := range right.bindings {
-		if _, ok := bc.bindingByTable[binding.table]; ok {
+		if existing, ok := bc.bindingByTable[binding.table]; ok && existing != binding && !bc.hiddenByAlias(existing) {
 			return moerr.NewInvalidInputf(ctx, "table '%s' specified more than once", binding.table)
 		}
 
@@ -497,7 +555,11 @@ func (bc *BindContext) mergeContexts(ctx context.Context, left, right *BindConte
 	}
 
 	for col, binding := range right.bindingByCol {
-		if _, ok := bc.bindingByCol[col]; ok {
+		// The block of a recursive member knows the columns of the recursive
+		// reference before its FROM clause is merged into it. They do not
+		// conflict with the same columns of the reference itself.
+		existing, ok := bc.bindingByCol[col]
+		if ok && (existing == nil || binding == nil || existing.tag != binding.tag) {
 			bc.bindingByCol[col] = nil
 		} else {
 			bc.bindingByCol[col] = binding
@@ -562,7 +624,7 @@ func (bc *BindContext) replaceBinding(oldBinding, newBinding *Binding) {
 }
 
 func (bc *BindContext) addUsingCol(col string, typ plan.Node_JoinType, left, right *BindContext) (*plan.Expr, error) {
-	leftBinding, ok := left.bindingByCol[col]
+	leftBinding, ok := left.bindingOfColumn(col)
 	if !ok {
 		return nil, moerr.NewBadFieldErrorf(bc.binder.GetContext(), "invalid input: column '%s' specified in USING clause does not exist in left table", col)
 	}
@@ -570,7 +632,7 @@ func (bc *BindContext) addUsingCol(col string, typ plan.Node_JoinType, left, rig
 		return nil, moerr.NewInvalidInputf(bc.binder.GetContext(), "common column '%s' appears more than once in left table", col)
 	}
 
-	rightBinding, ok := right.bindingByCol[col]
+	rightBinding, ok := right.bindingOfColumn(col)
 	if !ok {
 		return nil, moerr.NewBadFieldErrorf(bc.binder.GetContext(), "invalid input: column '%s' specified in USING clause does not exist in right table", col)
 	}

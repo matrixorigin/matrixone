@@ -18794,7 +18794,11 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 			if node.NodeType == plan.Node_FUNCTION_SCAN {
 				return moerr.NewSyntaxError(builder.GetContext(), "Every table function must have an alias")
 			}
-			if node.NodeType == plan.Node_RECURSIVE_SCAN || node.NodeType == plan.Node_SINK_SCAN {
+			if node.NodeType == plan.Node_RECURSIVE_SCAN {
+				ctx.bindRecursiveRef(node.BindingTags[0])
+				return nil
+			}
+			if node.NodeType == plan.Node_SINK_SCAN {
 				return nil
 			}
 			table = tree.NewCStr(table, lower).Compare()
@@ -18980,6 +18984,10 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 				ctx.bindingByCol[col] = binding
 			}
 		}
+	}
+
+	if node.NodeType == plan.Node_RECURSIVE_SCAN {
+		ctx.recursiveRef = binding
 	}
 
 	ctx.bindingTree = &BindingTreeNode{binding: binding}
