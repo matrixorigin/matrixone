@@ -154,6 +154,7 @@ func (builder *QueryBuilder) windowScalarTotal(join *planpb.Node, remap map[[2]i
 // more time than all that TPC-H Q11 saves.
 func (builder *QueryBuilder) scalarTotalValue(value *planpb.Expr, typ planpb.Type) (*planpb.Expr, error) {
 	from, to := types.T(value.Typ.Id), types.T(typ.Id)
+	// typeswitch:partial SUM is the only aggregate here that widens its type, and SUM over a DECIMAL64 returns DECIMAL128
 	switch {
 	case from == to && value.Typ.Scale == typ.Scale:
 		value.Typ = typ

@@ -202,6 +202,7 @@ func TestWindowScalarTotalType(t *testing.T) {
 	}{
 		{agg: "sum(ps_supplycost * ps_availqty)"},
 		{agg: "max(ps_supplycost)"},
+		{agg: "sum(ps_supplycost)", cast: true, overload: function.ExactDecimalCastOverload}, // a DECIMAL64
 		{agg: "sum(ps_availqty)", cast: true, overload: function.ExactDecimalCastOverload},
 		{agg: "count(*)", cast: true},
 	} {
