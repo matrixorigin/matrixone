@@ -16,6 +16,7 @@ package plan
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -24,9 +25,14 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 // setPlanTestCNs makes the planner see a cluster of n CNs.
@@ -129,6 +135,9 @@ func TestWindowScalarTotalAdmission(t *testing.T) {
 		{"division by a constant", same("sum(ps_availqty div 2)"), "sum"},
 		{"filter that may warn", strings.ReplaceAll(same("sum(ps_availqty)"), "n_name = 'JAPAN'",
 			"n_name = 'JAPAN' and ps_availqty div ps_suppkey = 1"), ""},
+		{"function that warns when it clips", same("max(sec_to_time(cast(ps_availqty as bigint)))"), ""},
+		{"its argument alone", same("max(cast(ps_availqty as bigint))"), "max"},
+		{"arithmetic", same("sum(-(ps_availqty + 1) * 2 - ps_suppkey)"), "sum"},
 		{"string to number cast", same("sum(cast(ps_comment as bigint))"), ""},
 		{"volatile argument", same("sum(ps_availqty * cast(rand() * 10 as int))"), ""},
 		{"aggregate that the groups lack", query("sum(ps_availqty)", "sum(ps_availqty)", "max(ps_availqty)", from), ""},
@@ -268,4 +277,92 @@ func TestWindowScalarTotalQ11FilterDoesNotCastTheTotal(t *testing.T) {
 		}
 	}
 	require.Equal(t, 1, filters)
+}
+
+// totalWarningSink counts the warnings of an evaluation.
+type totalWarningSink struct{ warnings int }
+
+func (s *totalWarningSink) AppendWarningDiagnostic(uint16, string) { s.warnings++ }
+
+func (s *totalWarningSink) AppendWarningBatch(total uint64, _ []uint16, _ []string) {
+	s.warnings += int(total)
+}
+
+// An expression that the rewrite may evaluate more or less often returns a value
+// or an error for any input, and never warns. SEC_TO_TIME is the control: for a
+// value that it clips it warns, for others it does not, and it is not admitted.
+func TestScalarTotalQuietExprsNeverWarn(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Select", "DQL", false)
+	proc.GetSessionInfo().SqlMode = "ERROR_FOR_DIVISION_BY_ZERO"
+	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, proc), false, false)
+
+	integer, decimal := types.T_int64.ToType(), types.New(types.T_decimal64, 15, 2)
+	a, d := GetColExpr(makePlan2Type(&integer), 0, 0), GetColExpr(makePlan2Type(&decimal), 0, 1)
+	call := func(name string, args ...*planpb.Expr) *planpb.Expr {
+		for i := range args {
+			args[i] = DeepCopyExpr(args[i])
+		}
+		expr, err := BindFuncExprImplByPlanExpr(proc.Ctx, name, args)
+		require.NoError(t, err)
+		return expr
+	}
+	constant := makePlan2Int64ConstExprWithType
+	// evaluate returns the result's text, or "error", and the warnings.
+	evaluate := func(expr *planpb.Expr, av int64, dv types.Decimal64, null bool) (string, int) {
+		sink := &totalWarningSink{}
+		proc.WarningSink = sink
+		defer func() { proc.WarningSink = nil }()
+		bat := batch.NewWithSize(2)
+		bat.Vecs[0], bat.Vecs[1] = vector.NewVec(integer, proc.Mp()), vector.NewVec(decimal, proc.Mp())
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], av, null, proc.Mp()))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[1], dv, null, proc.Mp()))
+		bat.SetRowCount(1)
+		defer bat.Clean(proc.Mp())
+		executor, err := colexec.NewExpressionExecutor(proc, expr)
+		require.NoError(t, err)
+		defer executor.Free()
+		vec, err := executor.Eval(proc, []*batch.Batch{bat}, nil)
+		if err != nil {
+			return "error", sink.warnings
+		}
+		return vec.RowToString(0), sink.warnings
+	}
+
+	quiet := map[string]*planpb.Expr{
+		"a": a, "-a": call("unary_minus", a), "a+1": call("+", a, constant(1)), "a-d": call("-", a, d),
+		"a*a": call("*", a, a), "d*d": call("*", d, d), "a/7": call("/", a, constant(7)),
+		"a div -1": call("div", a, constant(-1)), "a%3": call("%", a, constant(3)), "d/7+1": call("+", call("/", d, constant(7)), constant(1)),
+	}
+	loud := map[string]*planpb.Expr{
+		"a/a": call("/", a, a), "a div 0": call("div", a, constant(0)), "a%d": call("%", a, d), "sec_to_time(a)": call("sec_to_time", a),
+		"sec_to_time(a)+0": call("+", call("sec_to_time", a), constant(0)),
+	}
+	values := []int64{0, 1, -1, 3600, math.MaxInt64, math.MinInt64}
+	for name, expr := range quiet {
+		require.True(t, builder.scalarTotalQuietExpr(expr), name)
+		for _, v := range values {
+			for _, dv := range []types.Decimal64{0, 1, types.Decimal64(999999999999999)} {
+				for _, null := range []bool{false, true} {
+					first, warnings := evaluate(expr, v, dv, null)
+					require.Zero(t, warnings, "%s for a=%d", name, v)
+					again, _ := evaluate(expr, v, dv, null)
+					require.Equal(t, first, again, name)
+				}
+			}
+		}
+	}
+	for name, expr := range loud {
+		require.False(t, builder.scalarTotalQuietExpr(expr), name)
+	}
+
+	valid, warnings := evaluate(loud["sec_to_time(a)"], 838*3600+59*60+59, 0, false)
+	require.Equal(t, "838:59:59", valid)
+	require.Zero(t, warnings)
+	clipped, warnings := evaluate(loud["sec_to_time(a)"], 839*3600, 0, false)
+	require.Equal(t, valid, clipped, "the same value, but")
+	require.Equal(t, 1, warnings, "one warning for each evaluation")
+	_, warnings = evaluate(loud["a div 0"], 1, 0, false)
+	require.Equal(t, 1, warnings)
 }

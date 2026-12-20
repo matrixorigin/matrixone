@@ -21,7 +21,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
 )
@@ -86,7 +85,7 @@ func (builder *QueryBuilder) windowScalarTotal(join *planpb.Node, remap map[[2]i
 		len(total.FilterList) == 0 && total.Limit == nil && total.Offset == nil {
 		project, total = total, builder.qry.Nodes[total.Children[0]]
 		for _, expr := range project.ProjectList {
-			if !builder.scalarTotalRepeatableExpr(expr) {
+			if !builder.scalarTotalQuietExpr(expr) {
 				return 0, false
 			}
 		}
@@ -183,7 +182,7 @@ func scalarTotalAggregate(agg *planpb.Node) bool {
 func (builder *QueryBuilder) scalarTotalFunction(agg *planpb.Expr) bool {
 	fn := agg.GetF()
 	if fn == nil || fn.Func == nil || fn.AggConfig != nil ||
-		uint64(fn.Func.Obj)&function.Distinct != 0 || len(fn.Args) != 1 || !builder.scalarTotalRepeatableExpr(fn.Args[0]) {
+		uint64(fn.Func.Obj)&function.Distinct != 0 || len(fn.Args) != 1 || !builder.scalarTotalQuietExpr(fn.Args[0]) {
 		return false
 	}
 	typ := types.T(fn.Args[0].Typ.Id)
@@ -198,46 +197,82 @@ func (builder *QueryBuilder) scalarTotalFunction(agg *planpb.Expr) bool {
 	return false
 }
 
-// scalarTotalRepeatableExpr reports whether nobody can tell how often expr is
-// evaluated on the same values: it has the same result every time, no side
-// effect, and no warning. The rewrite leaves out one of two evaluations of the
-// input, and evaluates what is computed from the total for every group instead
-// of once.
-func (builder *QueryBuilder) scalarTotalRepeatableExpr(expr *planpb.Expr) bool {
-	if !scalarTotalPlainExpr(expr) || !colexec.RepeatableExpression(expr) {
-		return false
-	}
-	// A division by zero warns, depending on sql_mode. A constant divisor may
-	// still have its cast here, so look at the folded expression.
-	if !rule.ContainsSqlModeDependentDivision(expr) {
-		return true
-	}
-	folded, err := ConstantFold(batch.EmptyForConstFoldBatch, DeepCopyExpr(expr), builder.compCtx.GetProcess(), false, true)
-	return err == nil && folded != nil && !rule.ContainsSqlModeDependentDivision(folded)
-}
-
-// scalarTotalPlainExpr admits columns, literals and function calls, but no
-// prepared literal that still has an expression to execute.
-func scalarTotalPlainExpr(expr *planpb.Expr) bool {
+// scalarTotalQuietExpr proves that nobody can tell how often expr is evaluated
+// on the same values: the result is the same every time, and besides it there can
+// only be an error, which every evaluation returns. The rewrite leaves out one of
+// two evaluations of the input, and evaluates what is computed from the total for
+// every group instead of once.
+//
+// It lists what was checked. Many other functions warn about some values, for
+// example SEC_TO_TIME when it clips one, and no metadata tells which.
+func (builder *QueryBuilder) scalarTotalQuietExpr(expr *planpb.Expr) bool {
 	if expr == nil || expr.AuxId < 0 {
 		return false
 	}
-	switch v := expr.Expr.(type) {
-	case *planpb.Expr_Col:
-		return v.Col != nil
-	case *planpb.Expr_T:
-		return true
-	case *planpb.Expr_Lit:
-		return v.Lit != nil && v.Lit.Src == nil
-	case *planpb.Expr_F:
-		for _, arg := range v.F.Args {
-			if !scalarTotalPlainExpr(arg) {
-				return false
-			}
-		}
+	if expr.GetCol() != nil {
 		return true
 	}
+	if lit := expr.GetLit(); lit != nil {
+		return lit.Src == nil // else it still has an expression to execute
+	}
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil || len(fn.Args) == 0 || !builder.scalarTotalQuietExpr(fn.Args[0]) {
+		return false
+	}
+	overload, ok := function.GetFunctionByIdWithoutError(fn.Func.Obj)
+	if !ok || overload.CannotFold() || overload.IsRealTimeRelated() {
+		return false
+	}
+	id, _ := function.DecodeOverloadID(fn.Func.Obj)
+	if id == function.CAST {
+		return len(fn.Args) == 2 && fn.Args[1].GetT() != nil && singleRowCastIsTotal(fn.Args[0].Typ, expr.Typ)
+	}
+	for _, typ := range []planpb.Type{expr.Typ, fn.Args[0].Typ, fn.Args[len(fn.Args)-1].Typ} {
+		if t := types.T(typ.Id); !t.IsInteger() && !t.IsFloat() && !t.IsDecimal() {
+			return false
+		}
+	}
+	switch id {
+	case function.UNARY_MINUS:
+		return len(fn.Args) == 1
+	case function.PLUS, function.MINUS, function.MULTI:
+		return len(fn.Args) == 2 && builder.scalarTotalQuietExpr(fn.Args[1])
+	case function.DIV, function.INTEGER_DIV, function.MOD:
+		// A division by zero warns, depending on sql_mode.
+		return len(fn.Args) == 2 && builder.scalarTotalQuietExpr(fn.Args[1]) && builder.nonzeroDivisor(expr)
+	}
 	return false
+}
+
+// nonzeroDivisor reports whether division divides by a constant other than zero.
+// The constant may still have its cast, so look at the folded divisor.
+func (builder *QueryBuilder) nonzeroDivisor(division *planpb.Expr) bool {
+	folded := DeepCopyExpr(division)
+	divisor := folded.GetF().Args[1]
+	if divisor.GetLit() == nil {
+		constant, err := ConstantFold(batch.EmptyForConstFoldBatch, divisor, builder.compCtx.GetProcess(), false, true)
+		if err != nil || constant == nil {
+			return false
+		}
+		folded.GetF().Args[1] = constant
+	}
+	folded.GetF().Args[0] = makePlan2Int64ConstExprWithType(1) // ask about this division only
+	return !rule.ContainsSqlModeDependentDivision(folded)
+}
+
+// scalarTotalQuietPredicate is scalarTotalQuietExpr for a filter or a join
+// condition.
+func scalarTotalQuietPredicate(expr *planpb.Expr) bool {
+	if !isTruncationSafePredicateExpr(expr) {
+		return false
+	}
+	plain := true
+	err := planpb.VisitExprTree(expr, func(expr *planpb.Expr) error {
+		plain = plain && expr.AuxId >= 0 && expr.GetP() == nil && expr.GetV() == nil &&
+			(expr.GetLit() == nil || expr.GetLit().Src == nil)
+		return nil
+	})
+	return err == nil && plain
 }
 
 // sameScalarTotalInput proves that two subtrees of base scans and inner joins
@@ -253,7 +288,7 @@ func (builder *QueryBuilder) sameScalarTotalInput(leftID, rightID int32, tags ma
 			return false
 		}
 		for _, filter := range left.FilterList {
-			if !builder.scalarTotalRepeatableExpr(filter) || !scalarAggLocalExpr(filter, left.BindingTags[0]) {
+			if !scalarTotalQuietPredicate(filter) || !scalarAggLocalExpr(filter, left.BindingTags[0]) {
 				return false
 			}
 		}
@@ -273,7 +308,7 @@ func (builder *QueryBuilder) sameScalarTotalInput(leftID, rightID int32, tags ma
 		}
 		for i, expr := range right.OnList {
 			mapped, ok := remapSemiContainmentExpr(expr, tags, true)
-			if !ok || !builder.scalarTotalRepeatableExpr(mapped) || !scalarAggExprEqual(left.OnList[i], mapped) {
+			if !ok || !scalarTotalQuietPredicate(mapped) || !scalarAggExprEqual(left.OnList[i], mapped) {
 				return false
 			}
 		}
