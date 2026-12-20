@@ -387,7 +387,8 @@ func TestGraphTablePathLength(t *testing.T) {
 // A search for shortest paths is a recursive CTE that keeps the first row of
 // every pair of ends.
 func TestGraphTableAnyShortestPlan(t *testing.T) {
-	compiler := newGraphTestCompiler(t, graphEmployeeDDL, graphReportsDDL, graphPersonDDL, graphCompanyDDL, graphOwnsDDL, graphHoldsDDL)
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL, graphReportsDDL, graphPersonDDL, graphCompanyDDL, graphOwnsDDL, graphHoldsDDL,
+		"create table pgq_full (id bigint primary key, src bigint not null, dst bigint not null)")
 	registerGraph(t, compiler, graphSplitDecl)
 	registerGraph(t, compiler, graphOwnershipDecl)
 	search := func(graph, match string) (*pb.Query, *pb.Node) {
@@ -418,6 +419,47 @@ func TestGraphTableAnyShortestPlan(t *testing.T) {
 	require.Len(t, cte.SourceStep, 3)
 	require.Zero(t, countNodes(q, pb.Node_UNION_ALL))
 
+	// A path of at least one edge starts with the edges that leave the start, if
+	// they are of one table. Otherwise the search starts with the vertices.
+	anchor := func(graph, match string) (joins int) {
+		q, cte := search(graph, match+" columns (a.name as a, b.name as b)")
+		var visit func(id int32)
+		visit = func(id int32) {
+			if q.Nodes[id].NodeType == pb.Node_JOIN {
+				joins++
+			}
+			for _, child := range q.Nodes[id].Children {
+				visit(child)
+			}
+		}
+		visit(q.Steps[cte.SourceStep[0]])
+		return joins
+	}
+	require.Equal(t, 1, anchor("split_graph", "any shortest (a)-[is reports_to]->+(b)"))
+	require.Equal(t, 1, anchor("split_graph", "any shortest (a)<-[is reports_to]-{2,}(b)"))
+	require.Equal(t, 1, anchor("ownership", "any shortest (a is human)-[is owns]->+(b)"))
+	require.Equal(t, 0, anchor("split_graph", "any shortest (a)-[is reports_to]->*(b)"))
+	require.Equal(t, 0, anchor("split_graph", "any shortest (a)-[is reports_to]->{,3}(b)"))
+	require.Equal(t, 0, anchor("split_graph", "any shortest (a)-[is reports_to]-+(b)"))
+
+	// Edges without a target are filtered, if there can be any.
+	registerGraph(t, compiler, `create property graph full_graph
+		vertex tables (pgq_employee as people key (id) label person properties (name))
+		edge tables (pgq_full as reports key (id) source key (src) references people (id)
+			destination key (dst) references people (id) label reports_to no properties)`)
+	for graph, filtered := range map[string]int{"split_graph": 2, "full_graph": 0} {
+		for _, quantifier := range []string{"+", "{2,3}"} {
+			q, _ := search(graph, "any shortest (a where a.name = 'x')-[is reports_to]->"+quantifier+"(b) columns (a.name as a, b.name as b)")
+			found := 0
+			for _, node := range reachableNodes(q) {
+				if node.NodeType == pb.Node_TABLE_SCAN && node.TableDef.Name != "pgq_employee" && len(node.FilterList) > 0 {
+					found++
+				}
+			}
+			require.Equal(t, filtered, found, graph+quantifier)
+		}
+	}
+
 	// Predicates on the start alone also filter the scan the search starts from.
 	starts := func(match string) (filtered int) {
 		q, _ := search("split_graph", match+" columns (a.name as a, b.name as b)")
@@ -432,7 +474,10 @@ func TestGraphTableAnyShortestPlan(t *testing.T) {
 	require.Equal(t, 2, starts("any shortest (a)-[is reports_to]->*(b) where a.name = 'x'"))
 	require.Equal(t, 3, starts("any shortest (a)-[is reports_to]->*(b) where (a.name = 'x' and b.name = 'y')"))
 	require.Equal(t, 1, starts("any shortest (a)-[is reports_to]->*(b) where b.name = 'y'"))
+	require.Equal(t, 2, starts("any shortest (a where a.name = 'x')-[is reports_to]->+(b)"))
 	// A volatile function and a subquery are evaluated once, at the start.
+	require.Equal(t, 1, starts("any shortest (a where rand() < 0.5 and a.name = 'x')-[is reports_to]->+(b)"))
+	require.Equal(t, 1, starts("any shortest (a where rand() < 0.5 and a.name = 'x')-[is reports_to]-+(b)"))
 	require.Equal(t, 1, starts("any shortest (a where rand() < 0.5 and a.name = 'x')-[is reports_to]->*(b)"))
 	require.Equal(t, 2, starts("any shortest (a)-[is reports_to]->*(b) where rand() < 0.5 and b.name <> 'y'"))
 	for _, where := range []string{

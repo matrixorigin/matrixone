@@ -44,7 +44,14 @@ import (
 // rows of phase n hold the shortest walks within the bounds. It is left out
 // when n is 0.
 //
-// An edge may point to a vertex that does not exist. Such a row is kept, but
+// A path of at least one edge starts with the first edge instead: the anchor
+// joins a with e and has no row for a alone, which is no result then. An
+// ordinary join also runs in parallel, which a step of the recursion does not.
+// If several edge tables leave the start, the anchor remains the start itself,
+// so that its predicate is evaluated once.
+//
+// An edge without a target, whose key is NULL, is left out. An edge may also
+// point to a vertex that does not exist. Such a row is kept, but
 // the join with t lets no path continue from it, and the branches join the ends
 // with their tables. Checking a vertex when it is left, and not when an edge
 // reaches it, checks it once and not for every edge that points to it.
@@ -286,8 +293,33 @@ func (s *graphSearch) reaches(table *GraphElementTable) bool {
 
 // nodes is the general number of plan nodes of the CTE: a scan, filter and
 // projection for the anchor, and for every step two scans, two joins, a
-// recursive scan, a filter and a projection.
-func (s *graphSearch) nodes() int { return 4 + 7*len(s.steps) }
+// recursive scan, a filter and a projection. An anchor that takes the first edge
+// has another scan and a join.
+func (s *graphSearch) nodes() int {
+	nodes := 4 + 7*len(s.steps)
+	if s.first() != nil {
+		nodes += 2
+	}
+	return nodes
+}
+
+// first returns the step that the anchor takes, or nil if the search starts
+// with the start vertices themselves.
+func (s *graphSearch) first() *graphSearchStep {
+	if s.least == 0 {
+		return nil
+	}
+	var first *graphSearchStep
+	for i := range s.steps {
+		if from, _ := s.steps[i].endpoints(); from.vertex == s.start {
+			if first != nil {
+				return nil
+			}
+			first = &s.steps[i]
+		}
+	}
+	return first
+}
 
 // row builds the select list of the anchor or of a member that arrives in
 // table. start and vertex read the key columns of the two ends.
@@ -333,33 +365,13 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 		}
 		return c
 	}
-	var body tree.SelectStatement = clause(
-		s.row(s.start, ends(startAlias, s.start), ends(startAlias, s.start), graphInt(0), graphInt(0)),
-		p.scan(s.start, startAlias), filter)
-
-	next := tree.NewBinaryExpr(tree.PLUS, graphColumn(row, graphSearchHops), graphInt(1))
-	phase := tree.Expr(graphInt(s.least))
-	if s.least > 1 {
-		phase = tree.NewCaseExpr(nil, []*tree.When{tree.NewWhen(tree.NewComparisonExpr(tree.LESS_THAN, next, phase), next)}, phase)
-	}
-	for _, step := range s.steps {
+	// arrive joins the edge of a step to from, whose scan has the given alias, and
+	// returns the conditions for taking it. An edge without a target is not taken.
+	arrive := func(tables tree.TableExpr, step graphSearchStep, alias string) (tree.TableExpr, tree.Expr, error) {
 		from, to := step.endpoints()
 		edge := graphVariable{alias: edgeAlias, table: &step.edge.GraphElementTable}
-		var exists tree.Expr
-		if s.several() {
-			exists = tree.NewComparisonExpr(tree.EQUAL, graphColumn(row, graphSearchTable), graphInt(s.number[from.vertex]))
-		}
-		for i, key := range from.vertex.key {
-			exists = graphAnd(exists, tree.NewComparisonExpr(tree.EQUAL, graphColumn(row, s.column(from.vertex, i)), graphColumn(vertexAlias, key)))
-		}
-		left := graphVariable{alias: vertexAlias, table: from.vertex}
-		tables := graphJoin(tree.NewAliasedTableExpr(graphCTEName(s.name), row, nil), p.scan(from.vertex, vertexAlias), exists)
-		tables = graphJoin(tables, p.scan(edge.table, edgeAlias), graphEndpointCondition(from, left, edge))
-
+		tables = graphJoin(tables, p.scan(edge.table, edgeAlias), graphEndpointCondition(from, graphVariable{alias: alias, table: from.vertex}, edge))
 		var where tree.Expr
-		if s.most >= 0 {
-			where = tree.NewComparisonExpr(tree.LESS_THAN, graphColumn(row, graphSearchHops), graphInt(s.most))
-		}
 		if hop.Edge.Where != nil {
 			scope := newGraphScope(p.domains)
 			if hop.Edge.Variable != nil {
@@ -369,14 +381,61 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 			}
 			expr, err := scope.rewrite(ctx, hop.Edge.Where.Expr)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
-			where = graphAnd(where, expr)
+			where = expr
+		}
+		for _, column := range to.columns {
+			if !edge.table.columns[column].notNull {
+				where = graphAnd(where, tree.NewIsNotNullExpr(graphColumn(edgeAlias, column)))
+			}
+		}
+		return tables, where, nil
+	}
+	target := func(step graphSearchStep) (*GraphElementTable, func(int) tree.Expr) {
+		_, to := step.endpoints()
+		return to.vertex, func(key int) tree.Expr { return graphColumn(edgeAlias, to.columns[key]) }
+	}
+
+	var body tree.SelectStatement
+	if first := s.first(); first != nil {
+		tables, where, err := arrive(p.scan(s.start, startAlias), *first, startAlias)
+		if err != nil {
+			return nil, err
+		}
+		table, end := target(*first)
+		body = clause(s.row(table, ends(startAlias, s.start), end, graphInt(1), graphInt(1)), tables, graphAnd(filter, where))
+	} else {
+		body = clause(
+			s.row(s.start, ends(startAlias, s.start), ends(startAlias, s.start), graphInt(0), graphInt(0)),
+			p.scan(s.start, startAlias), filter)
+	}
+
+	next := tree.NewBinaryExpr(tree.PLUS, graphColumn(row, graphSearchHops), graphInt(1))
+	phase := tree.Expr(graphInt(s.least))
+	if s.least > 1 {
+		phase = tree.NewCaseExpr(nil, []*tree.When{tree.NewWhen(tree.NewComparisonExpr(tree.LESS_THAN, next, phase), next)}, phase)
+	}
+	for _, step := range s.steps {
+		from, _ := step.endpoints()
+		var exists tree.Expr
+		if s.several() {
+			exists = tree.NewComparisonExpr(tree.EQUAL, graphColumn(row, graphSearchTable), graphInt(s.number[from.vertex]))
+		}
+		for i, key := range from.vertex.key {
+			exists = graphAnd(exists, tree.NewComparisonExpr(tree.EQUAL, graphColumn(row, s.column(from.vertex, i)), graphColumn(vertexAlias, key)))
+		}
+		tables := graphJoin(tree.NewAliasedTableExpr(graphCTEName(s.name), row, nil), p.scan(from.vertex, vertexAlias), exists)
+		tables, where, err := arrive(tables, step, vertexAlias)
+		if err != nil {
+			return nil, err
+		}
+		if s.most >= 0 {
+			where = graphAnd(tree.NewComparisonExpr(tree.LESS_THAN, graphColumn(row, graphSearchHops), graphInt(s.most)), where)
 		}
 		start := func(key int) tree.Expr { return graphColumn(row, graphSearchStart(key)) }
-		end := func(key int) tree.Expr { return graphColumn(edgeAlias, to.columns[key]) }
-		member := clause(s.row(to.vertex, start, end, next, phase), tables, where)
-		body = tree.NewUnionClause(tree.UNION, body, member, false)
+		table, end := target(step)
+		body = tree.NewUnionClause(tree.UNION, body, clause(s.row(table, start, end, next, phase), tables, where), false)
 	}
 
 	cte := &tree.CTE{Name: &tree.AliasClause{Alias: tree.Identifier(s.name)}, Stmt: &tree.Select{Select: body}}

@@ -368,6 +368,9 @@ func graphAnd(a, b tree.Expr) tree.Expr {
 	if a == nil {
 		return b
 	}
+	if b == nil {
+		return a
+	}
 	return tree.NewAndExpr(a, b)
 }
 

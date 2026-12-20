@@ -137,9 +137,11 @@ func walkGraph(t *testing.T, database string, test func(ctx context.Context, con
 			setup = append(setup, "create table "+table+" (name varbinary(8) primary key)")
 		}
 		setup = append(setup, "insert into town values ('"+strings.Join(towns, "'), ('")+"')", "insert into island values ('"+strings.Join(islands, "'), ('")+"')")
-		for _, table := range []string{"road", "ferry", "back"} {
-			setup = append(setup, "create table "+table+" (id int primary key, src varbinary(8), dst varbinary(8), length int)")
+		for table, null := range map[string]string{"road": "", "ferry": " not null", "back": " not null"} {
+			setup = append(setup, "create table "+table+" (id int primary key, src varbinary(8)"+null+", dst varbinary(8)"+null+", length int)")
 		}
+		// Roads with an open end connect nothing.
+		setup = append(setup, "insert into road values (101, 't2', null, 300), (102, null, 't1', 300), (103, null, null, 300)")
 		for i, e := range edges {
 			setup = append(setup, fmt.Sprintf("insert into %s values (%d, '%s', '%s', %d)", e.table, i, e.from, e.to, e.length))
 		}
@@ -252,6 +254,11 @@ func TestGraphTableAnyShortest(t *testing.T) {
 		starts("2|8", ")-[is road]->*(b) where a.name in (select name from town where name in ('t1', 't3'))")
 		starts("2|8", " where a.name in (select name from town where name in ('t1', 't3')))-[is road]->*(b)")
 		starts("1|4", " where a.name = (select min(name) from town))-[is road]->*(b)")
+		// With at least one edge the search starts with the first edge.
+		starts("2|8", ")-[is road]->+(b) where a.name in (select name from town where name in ('t1', 't3', 't4'))")
+		starts("1|4", " where a.name = (select min(name) from town))-[is road]->+(b)")
+		starts("1|4", " where a.name = (select min(name) from town))-[is road]-+(b)")
+		starts("3|12", " where exists (select 1 from road v join road e on e.src = v.dst where v.src = a.name and v.dst <> 't4'))-[is road]->+(b)")
 		// The subquery's own tables have the names of the generated scans.
 		starts("3|12", " where exists (select 1 from road v join road e on e.src = v.dst where v.src = a.name and v.dst <> 't4'))-[is road]->*(b)")
 		require.Equal(t, []string{"2"}, graphRows(t, ctx, conn,
