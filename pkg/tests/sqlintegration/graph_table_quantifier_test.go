@@ -36,7 +36,7 @@ type walkStep struct {
 	table      string // "" is any edge table
 	reverse    bool   // follow edges from their end to their start
 	either     bool
-	shorter    int // 0, or edges must be shorter
+	longer     int // 0, or roads must be longer
 	least, max int
 }
 
@@ -53,7 +53,7 @@ func countWalks(vertices []string, edges []walkEdge, s walkStep) map[[2]string]i
 			return
 		}
 		for _, e := range edges {
-			if (s.table != "" && e.table != s.table) || (s.shorter > 0 && (e.table != "road" || e.length >= s.shorter)) {
+			if (s.table != "" && e.table != s.table) || (s.longer > 0 && (e.table != "road" || e.length <= s.longer)) {
 				continue
 			}
 			if (s.either || !s.reverse) && e.from == at {
@@ -77,8 +77,8 @@ func TestGraphTableBoundedQuantifiers(t *testing.T) {
 	towns, islands := []string{"t1", "t2", "t3", "t4"}, []string{"i1", "i2"}
 	edges := []walkEdge{
 		// A cycle of three towns, a parallel road, a loop and a dead end.
-		{"road", "t1", "t2", 3}, {"road", "t2", "t3", 5}, {"road", "t3", "t1", 4},
-		{"road", "t1", "t2", 9}, {"road", "t2", "t2", 1}, {"road", "t3", "t4", 2},
+		{"road", "t1", "t2", 300}, {"road", "t2", "t3", 500}, {"road", "t3", "t1", 400},
+		{"road", "t1", "t2", 900}, {"road", "t2", "t2", 100}, {"road", "t3", "t4", 200},
 		{"ferry", "t1", "i1", 0}, {"ferry", "t4", "i1", 0}, {"ferry", "t4", "i2", 0},
 		{"back", "i1", "t2", 0}, {"back", "i2", "t4", 0},
 	}
@@ -107,6 +107,11 @@ func TestGraphTableBoundedQuantifiers(t *testing.T) {
 		setup = append(setup, "create property graph map vertex tables (town as town key (name) label town properties (name), island as island key (name) label island properties (name)) edge tables ("+
 			edgeTable("road", "town", "town", "properties (length)")+", "+edgeTable("ferry", "town", "island", "no properties")+", "+edgeTable("back", "island", "town", "no properties")+")")
 		pgExec(t, ctx, conn, setup...)
+		// Filters on flushed rows also skip blocks, by the names of columns. No
+		// other column has values as large as the lengths.
+		for _, table := range []string{"town", "island", "road", "ferry", "back"} {
+			require.Len(t, graphRows(t, ctx, conn, "select mo_ctl('dn', 'flush', '"+database+"."+table+"')"), 1)
+		}
 
 		all := append(append([]string{}, towns...), islands...)
 		for _, tc := range []struct {
@@ -118,7 +123,7 @@ func TestGraphTableBoundedQuantifiers(t *testing.T) {
 			{"-[is road]->{,3}", walkStep{table: "road", max: 3}},
 			{"<-[is road]-{2,3}", walkStep{table: "road", reverse: true, least: 2, max: 3}},
 			{"-[is road]-{0,3}", walkStep{table: "road", either: true, max: 3}},
-			{"-[e is road where e.length < 5]->{1,3}", walkStep{table: "road", shorter: 5, least: 1, max: 3}},
+			{"-[e is road where e.length > 200]->{1,3}", walkStep{table: "road", longer: 200, least: 1, max: 3}},
 			// Edges of several tables, also in one walk.
 			{"->{1,4}", walkStep{least: 1, max: 4}},
 			{"-{2}", walkStep{either: true, least: 2, max: 2}},
