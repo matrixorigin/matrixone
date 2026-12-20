@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -52,15 +53,7 @@ func (mergeCTE *MergeCTE) Prepare(proc *process.Process) error {
 	if err := mergeCTE.ctr.bindMemory(proc); err != nil {
 		return err
 	}
-	if mergeCTE.Distinct && mergeCTE.ctr.hashTable == nil {
-		hashTable, err := mergeCTE.ctr.allocation.NewHashMap(proc)
-		if err != nil {
-			mergeCTE.ctr.memory.Release()
-			return err
-		}
-		mergeCTE.ctr.hashTable = hashTable
-		mergeCTE.ctr.iterator = hashTable.NewIterator()
-	}
+	mergeCTE.ctr.distinct = mergeCTE.Distinct
 	return nil
 }
 
@@ -73,24 +66,23 @@ func (mergeCTE *MergeCTE) Call(proc *process.Process) (vm.CallResult, error) {
 
 	switch ctr.status {
 	case sendInitial:
-		result, err = vm.ChildrenCall(mergeCTE.GetChildren(0), proc, analyzer)
-		if err != nil {
-			result.Status = vm.ExecStop
-			return result, err
-		}
-
-		if result.Status == vm.ExecYield {
-			return result, nil
-		}
-		if result.Batch == nil {
-			ctr.status = sendLastTag
-		} else {
-			appBat, err := ctr.cacheBatch(proc, analyzer, result.Batch)
+		// A batch without new rows is not sent.
+		for len(ctr.bats) == 0 && ctr.status == sendInitial {
+			result, err = vm.ChildrenCall(mergeCTE.GetChildren(0), proc, analyzer)
 			if err != nil {
 				result.Status = vm.ExecStop
 				return result, err
 			}
-			ctr.bats = append(ctr.bats, appBat)
+
+			if result.Status == vm.ExecYield {
+				return result, nil
+			}
+			if result.Batch == nil {
+				ctr.status = sendLastTag
+			} else if _, err = ctr.addBatch(proc, analyzer, result.Batch); err != nil {
+				result.Status = vm.ExecStop
+				return result, err
+			}
 		}
 
 		fallthrough
@@ -146,24 +138,19 @@ func (mergeCTE *MergeCTE) Call(proc *process.Process) (vm.CallResult, error) {
 						}
 						mergeCTE.ctr.recursiveLevel = nextLevel
 					}
-					appBat, err := ctr.cacheBatch(proc, analyzer, result.Batch)
-					if err != nil {
+					if _, err = ctr.addBatch(proc, analyzer, result.Batch); err != nil {
 						result.Status = vm.ExecStop
 						return result, err
 					}
-					ctr.bats = append(ctr.bats, appBat)
 					break
 				}
 			} else {
-				appBat, err := ctr.cacheBatch(proc, analyzer, result.Batch)
+				added, err := ctr.addBatch(proc, analyzer, result.Batch)
 				if err != nil {
 					result.Status = vm.ExecStop
 					return result, err
 				}
-				if appBat.RowCount() > 0 {
-					mergeCTE.ctr.hasRecursiveRows = true
-				}
-				ctr.bats = append(ctr.bats, appBat)
+				mergeCTE.ctr.hasRecursiveRows = mergeCTE.ctr.hasRecursiveRows || added
 			}
 
 		}
@@ -180,21 +167,51 @@ func (mergeCTE *MergeCTE) Call(proc *process.Process) (vm.CallResult, error) {
 	return result, nil
 }
 
+// addBatch queues the rows of src to be sent, and reports whether it had any.
+// With Distinct these are the rows not seen before. A step over a dense graph
+// finds few of them in each batch, so they are collected in full batches.
+func (ctr *container) addBatch(proc *process.Process, analyzer process.Analyzer, src *batch.Batch) (bool, error) {
+	var insertedRows *bitmap.Bitmap
+	if ctr.distinct && !src.Last() && !src.IsEmpty() {
+		var err error
+		if insertedRows, err = ctr.filterInsertedRows(proc, src, analyzer); err != nil {
+			return false, err
+		}
+		count := insertedRows.Count()
+		if count == 0 {
+			return false, nil
+		}
+		if ctr.lastQueuedFits(count) {
+			return true, ctr.memory.AppendRows(proc, analyzer, ctr.freeBats, ctr.i-1, src, insertedRows)
+		}
+	}
+	appBat, err := ctr.cacheBatch(proc, analyzer, src, insertedRows)
+	if err != nil {
+		return false, err
+	}
+	ctr.bats = append(ctr.bats, appBat)
+	return appBat.RowCount() > 0, nil
+}
+
+// lastQueuedFits reports whether the last cached batch is still to be sent and
+// has room for count more rows.
+func (ctr *container) lastQueuedFits(count int) bool {
+	if len(ctr.bats) == 0 {
+		return false
+	}
+	last := ctr.bats[len(ctr.bats)-1]
+	return !last.Last() && last == ctr.freeBats[ctr.i-1] && last.RowCount()+count <= colexec.DefaultBatchSize
+}
+
+// cacheBatch copies the selected rows of src, or all of them, to the next slot.
 func (ctr *container) cacheBatch(
 	proc *process.Process,
 	analyzer process.Analyzer,
 	src *batch.Batch,
+	insertedRows *bitmap.Bitmap,
 ) (*batch.Batch, error) {
 	if ctr.i == len(ctr.freeBats) {
 		if err := ctr.admitCachedBatch(proc, len(src.Vecs)); err != nil {
-			return nil, err
-		}
-	}
-	var insertedRows *bitmap.Bitmap
-	if ctr.hashTable != nil && !src.Last() && !src.IsEmpty() {
-		var err error
-		insertedRows, err = ctr.filterInsertedRows(proc, src, analyzer)
-		if err != nil {
 			return nil, err
 		}
 	}
@@ -207,6 +224,39 @@ func (ctr *container) cacheBatch(
 	return appBat, nil
 }
 
+// initHashTable creates the table for rows of the given columns. The table of
+// a single integer is about twice as fast as the one for any row.
+func (ctr *container) initHashTable(proc *process.Process, vecs []*vector.Vector) error {
+	if len(vecs) == 1 && isIntegerKey(vecs[0].GetType().Oid) {
+		hashTable, err := ctr.allocation.NewIntHashMap(proc)
+		if err != nil {
+			return err
+		}
+		ctr.hashTable, ctr.iterator = hashTable, hashTable.NewIterator()
+		return nil
+	}
+	hashTable, err := ctr.allocation.NewHashMap(proc)
+	if err != nil {
+		return err
+	}
+	ctr.hashTable, ctr.iterator = hashTable, hashTable.NewIterator()
+	return nil
+}
+
+// isIntegerKey reports whether equal values of a type are equal integers of at
+// most 8 bytes.
+func isIntegerKey(oid types.T) bool {
+	// typeswitch:partial all other types use the table for any row
+	switch oid {
+	case types.T_bool,
+		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
+		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
+		types.T_date, types.T_time, types.T_datetime, types.T_timestamp:
+		return true
+	}
+	return false
+}
+
 func (ctr *container) filterInsertedRows(
 	proc *process.Process,
 	src *batch.Batch,
@@ -216,20 +266,33 @@ func (ctr *container) filterInsertedRows(
 	if err := ctr.insertedRows.InitWithSize(int64(count), proc.Mp()); err != nil {
 		return nil, err
 	}
+	if ctr.hashTable == nil {
+		if err := ctr.initHashTable(proc, src.Vecs); err != nil {
+			return nil, err
+		}
+	}
 	itr := ctr.iterator
 	oldSize := ctr.hashTable.Size()
+	integerKey := !ctr.hashTable.HasNull()
 	for i := 0; i < count; i += hashmap.UnitLimit {
 		n := count - i
 		if n > hashmap.UnitLimit {
 			n = hashmap.UnitLimit
 		}
 		oldGroupCount := ctr.hashTable.GroupCount()
-		values, _, err := itr.Insert(i, n, src.Vecs)
+		values, notNull, err := itr.Insert(i, n, src.Vecs)
 		if err != nil {
 			return nil, err
 		}
 		nextGroup := oldGroupCount
 		for j, value := range values {
+			if integerKey && notNull[j] == 0 {
+				if !ctr.seenNull {
+					ctr.seenNull = true
+					ctr.insertedRows.Add(uint64(i + j))
+				}
+				continue
+			}
 			if value > nextGroup {
 				nextGroup++
 				ctr.insertedRows.Add(uint64(i + j))
