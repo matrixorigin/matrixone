@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -114,6 +116,7 @@ func ISCPTaskExecutorFactory(
 		// before RegisterExecutorRuntime and any worker iteration), so index CDC
 		// consumers can resolve the LOCAL SSD spill dir via GetExecutorRuntime.
 		exec.rootFS = rootFS
+		exec.daemonTaskID = task.GetID()
 		defer exec.terminateLifetime()
 		if err = attachToTask(ctx, task.GetID(), exec); err != nil {
 			return
@@ -362,12 +365,28 @@ func (exec *ISCPTaskExecutor) initStateLocked(parent context.Context) (err error
 }
 
 func (exec *ISCPTaskExecutor) Stop() {
+	exec.recoveryMu.Lock()
+	exec.stopRequests++
+	if exec.recoveryCancel != nil {
+		exec.recoveryCancel()
+	}
+	exec.recoveryMu.Unlock()
+	defer func() {
+		exec.recoveryMu.Lock()
+		exec.stopRequests--
+		exec.recoveryMu.Unlock()
+	}()
 	exec.runningMu.Lock()
 	defer exec.runningMu.Unlock()
 	exec.stopLocked()
 }
 
 func (exec *ISCPTaskExecutor) stopLocked() {
+	exec.stopGenerationLocked()
+	UnregisterExecutorRuntime(exec.cnUUID, exec)
+}
+
+func (exec *ISCPTaskExecutor) stopGenerationLocked() {
 	if !exec.running {
 		return
 	}
@@ -378,52 +397,123 @@ func (exec *ISCPTaskExecutor) stopLocked() {
 	exec.cancel()
 	exec.worker.Stop()
 	exec.wg.Wait()
-	UnregisterExecutorRuntime(exec.cnUUID, exec)
+	// Queued reservations belong to the exited generation. Startup reloads
+	// durable state and can immediately reuse their unpersisted LSNs.
+	exec.runtimeMu.Lock()
+	clear(exec.fencedRepairs)
+	exec.runtimeMu.Unlock()
 	exec.ctx, exec.cancel = nil, nil
 	exec.worker = nil
 }
 
-func (exec *ISCPTaskExecutor) repairAbandonedJobs(ctx context.Context) (err error) {
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute*5)
+// Recover only after stopping all producers in this generation. Stop can
+// cancel the rebuild while it is waiting for runningMu.
+func (exec *ISCPTaskExecutor) recoverWorker(failed Worker) {
+	exec.runningMu.Lock()
+	defer exec.runningMu.Unlock()
+	if !exec.running || exec.worker != failed || exec.isTerminated() {
+		return
+	}
+	// The registry stays available to DDL drains during the rebuild.
+	exec.stopGenerationLocked()
+
+	exec.recoveryMu.Lock()
+	if exec.stopRequests != 0 {
+		exec.recoveryMu.Unlock()
+		UnregisterExecutorRuntime(exec.cnUUID, exec)
+		return
+	}
+	parent := exec.ownerCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	recoveryCtx, cancel := context.WithCancel(parent)
+	exec.recoveryCancel = cancel
+	exec.recoveryMu.Unlock()
+
+	err := exec.initStateLocked(recoveryCtx)
+	exec.recoveryMu.Lock()
+	exec.recoveryCancel = nil
+	exec.recoveryMu.Unlock()
+	if err != nil {
+		interrupted := recoveryCtx.Err() != nil
+		cancel()
+		UnregisterExecutorRuntime(exec.cnUUID, exec)
+		if !interrupted {
+			logutil.Error("ISCP-Task durable recovery failed", zap.Error(err))
+			exec.terminateLifetime()
+		}
+		return
+	}
+
+	stopGeneration := exec.cancel
+	exec.cancel = func() {
+		stopGeneration()
+		cancel()
+	}
+	go exec.run(exec.ctx, exec.worker)
+}
+
+func (exec *ISCPTaskExecutor) repairAbandonedJobs(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(exec.withIterationLease(ctx), 5*time.Minute)
 	defer cancel()
-	sql := fmt.Sprintf(
-		`UPDATE mo_catalog.mo_iscp_log
-        SET job_state = %d
-        WHERE job_state IN (%d, %d);
-        `,
-		ISCPJobState_Completed,
-		ISCPJobState_Pending,
-		ISCPJobState_Running,
-	)
-	nowTs := exec.txnEngine.LatestLogtailAppliedTime()
-	createByOpt := client.WithTxnCreateBy(
-		0,
-		"",
-		"iscp init state",
-		0)
-	txnOp, err := exec.cnTxnClient.New(ctxWithTimeout, nowTs, createByOpt)
-	if txnOp != nil {
-		defer func() {
-			if err != nil {
-				err = errors.Join(err, txnOp.Rollback(ctxWithTimeout))
-				return
+	abandoned := fmt.Sprintf("drop_at IS NULL AND job_state IN (%d, %d)", ISCPJobState_Pending, ISCPJobState_Running)
+	repair := fmt.Sprintf("UPDATE mo_catalog.mo_iscp_log SET job_state = %d WHERE %s", ISCPJobState_Completed, abandoned)
+	for {
+		// Read keys outside the writer so a catalog scan does not lengthen
+		// the transaction's conflict window with a healthy lease heartbeat.
+		keys, err := exec.selectAbandonedJobs(ctx, abandoned)
+		if err != nil {
+			return err
+		}
+		err = runIterationWrite(ctx, exec.txnEngine, exec.cnTxnClient, "iscp repair abandoned jobs", false, func(op client.TxnOperator) error {
+			if len(keys) == 0 {
+				return nil // Even an empty pass verifies ownership.
 			}
-			err = txnOp.Commit(ctxWithTimeout)
-		}()
+			var sql strings.Builder
+			sql.WriteString(repair + " AND (")
+			for i, key := range keys {
+				if i > 0 {
+					sql.WriteString(" OR ")
+				}
+				fmt.Fprintf(&sql, "(account_id = %d AND table_id = %d AND job_name = %s AND job_id = %d)",
+					key.AccountID, key.TableID, sqlquote.String(key.JobName), key.JobID)
+			}
+			sql.WriteString(")")
+			result, err := ExecWithResult(ctx, sql.String(), exec.cnUUID, op)
+			result.Close()
+			return err
+		})
+		if err != nil || len(keys) == 0 {
+			return err
+		}
 	}
+}
+
+func (exec *ISCPTaskExecutor) selectAbandonedJobs(ctx context.Context, predicate string) (keys []JobRuntimeKey, err error) {
+	op, err := getTxn(ctx, exec.txnEngine, exec.cnTxnClient, "iscp select abandoned jobs")
 	if err != nil {
-		return
+		return nil, err
 	}
-	err = exec.txnEngine.New(ctxWithTimeout, txnOp)
-	if err != nil {
-		return
+	defer func() { err = finishISCPTransaction(ctx, op, err) }()
+	if err = op.UpdateSnapshot(ctx, timestamp.Timestamp{}); err != nil {
+		return nil, err
 	}
-	result, err := ExecWithResult(ctxWithTimeout, sql, exec.cnUUID, txnOp)
+	const batchSize = 128
+	sql := fmt.Sprintf("SELECT account_id, table_id, job_name, job_id FROM mo_catalog.mo_iscp_log WHERE %s LIMIT %d", predicate, batchSize)
+	result, err := ExecWithResult(ctx, sql, exec.cnUUID, op)
 	if err != nil {
-		return
+		return nil, err
 	}
 	defer result.Close()
-	return nil
+	result.ReadRows(func(rows int, cols []*vector.Vector) bool {
+		for i := 0; i < rows; i++ {
+			keys = append(keys, NewJobRuntimeKey(vector.GetFixedAtNoTypeCheck[uint32](cols[0], i),
+				vector.GetFixedAtNoTypeCheck[uint64](cols[1], i), cols[2].GetStringAt(i), vector.GetFixedAtNoTypeCheck[uint64](cols[3], i)))
+		}
+		return true
+	})
+	return keys, nil
 }
 
 func (exec *ISCPTaskExecutor) IsRunning() bool {
@@ -472,6 +562,7 @@ func (exec *ISCPTaskExecutor) run(ctx context.Context, worker Worker) {
 				)
 				continue
 			}
+			exec.repairFencedJobs(ctx)
 			// get candidate iterations and tables
 			iterations, candidateTables, fromTSs := exec.getCandidateTables()
 			if len(iterations) == 0 {
@@ -503,9 +594,9 @@ func (exec *ISCPTaskExecutor) run(ctx context.Context, worker Worker) {
 				if iter.toTS.Physical()-iter.fromTS.Physical() > DefaultMaxChangeInterval.Nanoseconds() {
 					iter.toTS = types.BuildTS(iter.fromTS.Physical()+DefaultMaxChangeInterval.Nanoseconds(), 0)
 				}
-				// For initialized iterctx (fromTS is empty), do not check whether the table has changed
+				// Snapshots and initializers run even on a quiet source table.
 				var ok bool
-				if iter.fromTS.IsEmpty() || getDirtyTablesFailed || iter.fromTS.LT(&minTS) {
+				if iter.fromTS.IsEmpty() || iter.needsInit || getDirtyTablesFailed || iter.fromTS.LT(&minTS) {
 					ok = true
 				} else {
 					_, ok = tables[iter.tableID]
@@ -529,19 +620,16 @@ func (exec *ISCPTaskExecutor) run(ctx context.Context, worker Worker) {
 						go exec.Cancel()
 						break
 					}
-					err = worker.Submit(iter)
-					if err != nil {
-						logutil.Error("ISCP-Task submit iteration failed", zap.Error(err))
+					if err = table.markIterationPending(iter); err != nil {
+						logutil.Error("ISCP-Task could not reserve iteration", zap.Error(err))
 						continue
 					}
-					// Admission is the linearization point. The worker now owns the
-					// iteration, so hide it from the next candidate scan.
-					if err = table.markIterationPending(iter); err != nil {
-						logutil.Error("ISCP-Task mark admitted iteration failed", zap.Error(err))
-						// The accepted iteration cannot be retracted safely. Cancel this
-						// generation; the next Start repairs and rebuilds its state.
-						go exec.Cancel()
-						return
+					if err = worker.Submit(iter); err != nil {
+						for i, name := range iter.jobNames {
+							table.releaseQueuedJob(JobKey{JobName: name, JobID: iter.jobIDs[i]}, iter.lsn[i])
+						}
+						logutil.Error("ISCP-Task submit iteration failed", zap.Error(err))
+						continue
 					}
 					if objectio.WaitInjected(objectio.FJ_ISCPCancelAfterSubmit) {
 						logutil.Infof("ISCP-Task cancel fault wait %s", objectio.FJ_ISCPCancelAfterSubmit)
@@ -1167,26 +1255,23 @@ func (exec *ISCPTaskExecutor) FlushWatermarkForAllTables(ttl time.Duration) erro
 func (exec *ISCPTaskExecutor) flushIdleWatermark(ctx context.Context, update watermarkFlush) (bool, error) {
 	// A competing update can fail at commit under SI. One transaction per job
 	// keeps the failure local even when the UPDATE initially matched a row.
-	writer, err := getTxn(ctx, exec.txnEngine, exec.cnTxnClient, "flush idle watermark",
-		client.WithTxnIsolation(txn.TxnIsolation_SI),
-	)
-	if err != nil {
-		return false, err
-	}
 	job := update.job
 	table := job.tableInfo
 	sql := cdc.CDCSQLBuilder.ISCPLogAdvanceWatermarkSQL(table.accountID, table.tableID, job.jobName, job.jobID, update.watermark, update.lsn)
-	result, err := ExecWithResult(ctx, sql, exec.cnUUID, writer)
+	var rows uint64
+	err := runIterationWrite(exec.withIterationLease(ctx), exec.txnEngine, exec.cnTxnClient, "flush idle watermark", false, func(writer client.TxnOperator) error {
+		result, err := ExecWithResult(ctx, sql, exec.cnUUID, writer)
+		if err != nil {
+			return err
+		}
+		rows = result.AffectedRows
+		result.Close()
+		if rows > 1 {
+			return moerr.NewInternalErrorNoCtxf("idle watermark update affected %d rows, expected at most 1", rows)
+		}
+		return nil
+	})
 	if err != nil {
-		return false, finishISCPTransaction(ctx, writer, err)
-	}
-	rows := result.AffectedRows
-	result.Close()
-	if rows > 1 {
-		err = moerr.NewInternalErrorNoCtxf("idle watermark update affected %d rows, expected at most 1", rows)
-		return false, finishISCPTransaction(ctx, writer, err)
-	}
-	if err := writer.Commit(ctx); err != nil {
 		return false, err
 	}
 

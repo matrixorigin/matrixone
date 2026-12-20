@@ -1628,6 +1628,61 @@ func TestRunUpdateDaemonTaskStatusPreservesLease(t *testing.T) {
 	require.Equal(t, 1, n)
 }
 
+func TestTerminalDaemonStatusRevokesISCPClaimsTransactionally(t *testing.T) {
+	revokeErr := errors.New("could not revoke ISCP claims")
+	cases := []struct {
+		name     string
+		status   task.TaskStatus
+		code     task.TaskCode
+		affected int64
+		err      error
+	}{
+		{name: "cancel", status: task.TaskStatus_Canceled, code: task.TaskCode_ISCPExecutor, affected: 1},
+		{name: "error rolls back on failed revoke", status: task.TaskStatus_Error, code: task.TaskCode_ISCPExecutor, affected: 1, err: revokeErr},
+		{name: "completed", status: task.TaskStatus_Completed, code: task.TaskCode_ISCPExecutor, affected: 1},
+		{name: "missed status CAS", status: task.TaskStatus_Canceled},
+		{name: "other executor", status: task.TaskStatus_Canceled, code: task.TaskCode_InitCdc, affected: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			storage, mock := newMockStorage(t)
+			const id = uint64(42)
+			now := time.Now()
+			mock.ExpectBegin()
+			mock.ExpectExec(updateDaemonTaskStatus).WithArgs(tc.status, now, now, id).
+				WillReturnResult(sqlmock.NewResult(0, tc.affected))
+			if tc.affected == 1 {
+				mock.ExpectQuery("select task_metadata_executor from sys_daemon_task where task_id=?").
+					WithArgs(id).WillReturnRows(sqlmock.NewRows([]string{"task_metadata_executor"}).AddRow(tc.code))
+				if tc.code == task.TaskCode_ISCPExecutor {
+					revoke := mock.ExpectExec(revokeISCPAdmissions).WithArgs(id)
+					if tc.err != nil {
+						revoke.WillReturnError(tc.err)
+					} else {
+						revoke.WillReturnResult(sqlmock.NewResult(0, 1))
+					}
+				}
+			}
+			if tc.err == nil {
+				mock.ExpectCommit()
+			} else {
+				mock.ExpectRollback()
+			}
+			n, err := storage.UpdateDaemonTaskStatus(t.Context(), id, tc.status, now, now)
+			if tc.err == nil {
+				require.NoError(t, err)
+				require.Equal(t, int(tc.affected), n)
+			} else {
+				require.ErrorIs(t, err, tc.err)
+				require.Zero(t, n)
+			}
+			mock.ExpectClose()
+			require.NoError(t, storage.Close())
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
 func TestRunDeleteDaemonTaskBranches(t *testing.T) {
 	m := &mysqlTaskStorage{}
 	ctx := context.Background()

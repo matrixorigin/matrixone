@@ -21,7 +21,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
-	"github.com/matrixorigin/matrixone/pkg/cdc"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -109,6 +109,7 @@ type DataRetrieverImpl struct {
 	lsn       uint64
 
 	typ          int8
+	atomicOutput bool
 	insertDataCh chan *ISCPData
 	ctx          context.Context
 	cancel       context.CancelFunc
@@ -166,30 +167,21 @@ func (r *DataRetrieverImpl) UpdateWatermark(ctx context.Context,
 	ctxWithSysAccount, cancel := context.WithTimeout(ctxWithSysAccount, time.Minute*5)
 	defer cancel()
 
-	if r.typ == ISCPDataType_Snapshot {
+	if r.typ == ISCPDataType_Snapshot && !r.atomicOutput {
 		return nil
 	}
-	statusJson, err := MarshalJobStatus(r.status)
-	if err != nil {
-		return err
-	}
 	r.status.LSN = r.lsn
-	updateWatermarkSQL := cdc.CDCSQLBuilder.ISCPLogUpdateResultSQL(
-		r.accountID,
-		r.tableID,
-		r.jobName,
-		r.jobID,
-		r.status.To,
-		statusJson,
-		ISCPJobState_Completed,
-		r.status.LSN,
-	)
-	res, err := ExecWithResult(ctxWithSysAccount, updateWatermarkSQL, cnUUID, txn)
-	if err != nil {
-		return err
+	status := *r.status
+	if r.atomicOutput {
+		if txn == nil {
+			return moerr.NewInternalError(ctx, "iscp atomic output requires a transaction")
+		}
+		return FlushStatus(ctxWithSysAccount, cnUUID, txn, r.accountID, r.tableID, r.jobName, r.jobID,
+			&status, status.To, ISCPJobState_Completed, r.lsn)
 	}
-	defer res.Close()
-	return nil
+	// The other consumers retain their existing publication path.
+	return updateJobStatus(ctxWithSysAccount, cnUUID, txn, r.accountID, r.tableID, r.jobName, r.jobID,
+		&status, status.To, ISCPJobState_Completed, r.lsn, false)
 }
 
 func (r *DataRetrieverImpl) GetDataType() int8 {
@@ -258,7 +250,10 @@ func (r *DataRetrieverImpl) Cancel(err error) {
 	r.err = err
 	for {
 		select {
-		case data := <-r.insertDataCh:
+		case data, ok := <-r.insertDataCh:
+			if !ok {
+				return
+			}
 			data.Done()
 		default:
 			return
