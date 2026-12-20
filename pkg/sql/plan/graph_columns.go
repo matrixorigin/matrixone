@@ -70,11 +70,13 @@ type graphSlot struct {
 }
 
 func (p *graphPatternPlanner) graphElements() []tree.GraphElement {
-	path := &p.pattern.Paths[0]
-	elements := make([]tree.GraphElement, 0, 1+2*len(path.Hops))
-	elements = append(elements, path.Source)
-	for _, hop := range path.Hops {
-		elements = append(elements, hop.Edge, hop.Destination)
+	elements := make([]tree.GraphElement, 0, len(p.positions))
+	for i := range p.pattern.Paths {
+		path := &p.pattern.Paths[i]
+		elements = append(elements, path.Source)
+		for _, hop := range path.Hops {
+			elements = append(elements, hop.Edge, hop.Destination)
+		}
 	}
 	return elements
 }
