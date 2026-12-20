@@ -382,7 +382,7 @@ func TestResidualInequalityUsesInputAsHashBuildCapacityBound(t *testing.T) {
 	}
 }
 
-func TestResidualFilterSelectivity(t *testing.T) {
+func TestResidualFilterRows(t *testing.T) {
 	compare := func(name string, args ...*planpb.Expr) *planpb.Expr {
 		return &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{Func: &planpb.ObjectRef{ObjName: name}, Args: args}}}
 	}
@@ -405,7 +405,83 @@ func TestResidualFilterSelectivity(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			builder := NewQueryBuilder(planpb.Query_SELECT, &MockCompilerContext{ctx: context.Background()}, false, false)
-			require.InDelta(t, test.want, residualFilterSelectivity(test.filters, builder), 1e-12)
+			filter := &planpb.Node{NodeType: planpb.Node_FILTER, Children: []int32{0}, FilterList: test.filters}
+			builder.qry.Nodes = []*planpb.Node{
+				{NodeType: planpb.Node_VALUE_SCAN, Stats: &planpb.Stats{Outcnt: 1_000}}, filter}
+			rows, selectivity := builder.residualFilterRows(filter)
+			require.InDelta(t, test.want, selectivity, 1e-12)
+			require.InDelta(t, 1_000*test.want, rows, 1e-9)
+		})
+	}
+}
+
+// Joins two inputs of 1,000 and a million rows; the ordinary estimate is a
+// million. Only a complete unique key of a scan limits it to the other input.
+func TestUniqueKeyRowBound(t *testing.T) {
+	typ := planpb.Type{Id: int32(types.T_int64)}
+	table := &planpb.TableDef{
+		Cols:          []*planpb.ColDef{{Name: "a", Typ: typ}, {Name: "b", Typ: typ}, {Name: "c", Typ: typ}},
+		Name2ColIndex: map[string]int32{"a": 0, "b": 1, "c": 2},
+		Pkey:          &planpb.PrimaryKeyDef{Names: []string{"a", "b"}, PkeyColName: catalog.CPrimaryKeyColName},
+	}
+	ctx := &MockCompilerContext{ctx: context.Background()}
+	equal := func(rel, pos int32) *planpb.Expr {
+		expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=",
+			[]*planpb.Expr{GetColExpr(typ, 1, pos), GetColExpr(typ, rel, pos)})
+		require.NoError(t, err)
+		return expr
+	}
+	for _, test := range []struct {
+		name string
+		on   []int32 // columns joined with the same ones of the other input
+		edit func(nodes []*planpb.Node)
+		want float64
+	}{
+		{name: "complete key", on: []int32{0, 1}, want: 1_000},
+		{name: "complete key and another column", on: []int32{0, 1, 2}, want: 1_000},
+		{name: "part of the key", on: []int32{0}, want: 1_000_000},
+		{name: "no key", on: []int32{2}, want: 1_000_000},
+		{name: "outer join", on: []int32{0, 1}, want: 1_000_000,
+			edit: func(nodes []*planpb.Node) { nodes[2].JoinType = planpb.Node_LEFT }},
+		{name: "inputs swapped", on: []int32{0, 1}, want: 1_000,
+			edit: func(nodes []*planpb.Node) { nodes[2].Children = []int32{1, 0} }},
+		{name: "the key is not read from the scan itself", on: []int32{0, 1}, want: 1_000_000,
+			edit: func(nodes []*planpb.Node) {
+				nodes[2].Children[0] = 4
+			}},
+		{name: "below a projection", on: []int32{0, 1}, want: 1_000,
+			edit: func(nodes []*planpb.Node) {
+				join := *nodes[2]
+				nodes[5] = &join
+				nodes[2].NodeType, nodes[2].Children = planpb.Node_PROJECT, []int32{5}
+			}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
+			join := &planpb.Node{NodeType: planpb.Node_JOIN, Children: []int32{0, 1}, Stats: &planpb.Stats{Outcnt: 1_000_000}}
+			for _, pos := range test.on {
+				join.OnList = append(join.OnList, equal(2, pos))
+			}
+			builder.qry.Nodes = []*planpb.Node{
+				{NodeType: planpb.Node_TABLE_SCAN, TableDef: table, BindingTags: []int32{1}, Stats: &planpb.Stats{Outcnt: 1_000_000}},
+				{NodeType: planpb.Node_VALUE_SCAN, BindingTags: []int32{2}, Stats: &planpb.Stats{Outcnt: 1_000}},
+				join,
+				nil,
+				// A join that can repeat the rows of the scan.
+				{NodeType: planpb.Node_JOIN, JoinType: planpb.Node_LEFT, Children: []int32{0, 1}, Stats: &planpb.Stats{Outcnt: 1_000_000}},
+				nil,
+			}
+			if test.edit != nil {
+				test.edit(builder.qry.Nodes)
+			}
+			require.Equal(t, test.want, builder.uniqueKeyRowBound(2))
+
+			notEqual, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "<>",
+				[]*planpb.Expr{GetColExpr(typ, 1, 2), GetColExpr(typ, 2, 2)})
+			require.NoError(t, err)
+			rows, _ := builder.residualFilterRows(&planpb.Node{NodeType: planpb.Node_FILTER,
+				Children: []int32{2}, FilterList: []*planpb.Expr{notEqual}})
+			require.InDelta(t, test.want*0.9, rows, 1e-6)
 		})
 	}
 }
