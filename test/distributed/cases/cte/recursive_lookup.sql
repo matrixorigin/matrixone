@@ -46,6 +46,8 @@ with recursive r(v, d) as (select 5, 0 union all select e.dst, r.d + 1 from r jo
 with recursive r(v, d) as (select 35, 0 union all select e.dst, r.d + 1 from r join edge e on e.src = r.v and e.dst > r.v where r.d < 6) select * from r order by d, v;
 -- UNION DISTINCT over a cycle, two lookups in one member, two recursive members
 with recursive r(v) as (select 5 union select e.dst from r join edge e on e.src = r.v and e.w < 9) select count(*), sum(v) from r;
+-- @regex("lookup join", true)
+explain phyplan with recursive r(v, d) as (select 5, 0 union all select t.up, r.d + 1 from r, edge e, reply t where e.src = r.v and t.id = e.dst and r.d < 4) select * from r;
 with recursive r(v, d) as (select 5, 0 union all select t.up, r.d + 1 from r, edge e, reply t where e.src = r.v and t.id = e.dst and r.d < 4) select * from r order by d, v;
 with recursive r(v, d) as (select 7, 0 union all select e.dst, r.d + 1 from r join edge e on e.src = r.v where r.d < 2 union all select c.id, r.d + 1 from r join child c on c.parent = r.v where r.d < 2) select * from r order by d, v;
 -- a first step with many keys, and more steps than lookups pay off for

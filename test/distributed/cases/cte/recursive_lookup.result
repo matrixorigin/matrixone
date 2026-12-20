@@ -243,6 +243,45 @@ with recursive r(v, d) as (select 35, 0 union all select e.dst, r.d + 1 from r j
 with recursive r(v) as (select 5 union select e.dst from r join edge e on e.src = r.v and e.w < 9) select count(*), sum(v) from r;
 ➤ count(*)[-5,64,0]  ¦  sum(v)[3,38,0]  𝄀
 40  ¦  2180000
+explain phyplan with recursive r(v, d) as (select 5, 0 union all select t.up, r.d + 1 from r, edge e, reply t where e.src = r.v and t.id = e.dst and r.d < 4) select * from r;
+-- @regex("lookup join", true)
+➤ ap query phyplan on one cn(18 core)[12,-1,0]  𝄀
+Scope 1 (Magic: Merge, mcpu: 1, Receiver: [0])  𝄀
+  Pipeline: └── output  𝄀
+                └── projection  𝄀
+                    └── projection  𝄀
+                        └── merge  𝄀
+Scope 2 (Magic: Merge, mcpu: 1, Receiver: [1])  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [0]  𝄀
+                └── projection  𝄀
+                    └── merge  𝄀
+Scope 3 (Magic: Merge, mcpu: 1, Receiver: [2, 3])  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [1, 4]  𝄀
+                └── merge cte  𝄀
+                    ├── merge  𝄀
+                    └── merge  𝄀
+Scope 4 (Magic: Merge, mcpu: 1, Receiver: [4])  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [3]  𝄀
+                └── projection  𝄀
+                    └── lookup join  𝄀
+                        ├── hash join  𝄀
+                        │   └── lookup join  𝄀
+                        │       └── lookup join  𝄀
+                        │           ├── hash join  𝄀
+                        │           │   └── lookup join  𝄀
+                        │           │       └── projection  𝄀
+                        │           │           └── filter  𝄀
+                        │           │               └── merge recursive  𝄀
+                        │           │                   └── merge  𝄀
+                        │           └── hash build  𝄀
+                        │               └── tablescan  𝄀
+                        └── hash build  𝄀
+                            └── tablescan  𝄀
+Scope 5 (Magic: Merge, mcpu: 1, Receiver: [])  𝄀
+  DataSource: []  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [2]  𝄀
+                └── projection  𝄀
+                    └── valuescan
 with recursive r(v, d) as (select 5, 0 union all select t.up, r.d + 1 from r, edge e, reply t where e.src = r.v and t.id = e.dst and r.d < 4) select * from r order by d, v;
 ➤ v[-5,64,0]  ¦  d[-5,64,0]  𝄀
 5  ¦  0  𝄀
