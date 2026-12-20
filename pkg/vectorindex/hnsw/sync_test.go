@@ -138,7 +138,9 @@ func TestSyncSaveTransactionFailure(t *testing.T) {
 	t.Cleanup(func() { runTxn = old })
 	fail := errors.New("transaction failed")
 	runTxn = func(*sqlexec.SqlProcess, func(executor.TxnExecutor) error) error { return fail }
-	require.ErrorIs(t, syncer.Save(sp), fail)
+	invalidate, err := syncer.SaveInTxn(sp)
+	require.ErrorIs(t, err, fail)
+	require.Nil(t, invalidate)
 	require.True(t, idx.Dirty.Load(), "failed persistence remains retryable")
 	runTxn = mock_runTxn
 	require.NoError(t, syncer.Save(sp))

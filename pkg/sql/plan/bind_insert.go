@@ -5795,7 +5795,6 @@ func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows
 		}
 	}
 
-	var astSelect *tree.Select
 	switch selectImpl := rowsForInsert.Select.(type) {
 	// rewrite 'insert into tbl values (1,1)' to 'insert into tbl select * from (values row(1,1))'
 	case *tree.ValuesClause:
@@ -5831,58 +5830,16 @@ func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows
 		}
 		insertColumns = valueScanColumns
 
-	case *tree.SelectClause, *tree.UnionClause:
-		astSelect = astRows
-
+	case *tree.SelectClause, *tree.UnionClause, *tree.ParenSelect:
 		subCtx := NewBindContext(builder, bindCtx)
 		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
-		lastNodeID, err = builder.bindSelect(astSelect, subCtx, false)
+		lastNodeID, err = builder.bindSelect(rowsForInsert, subCtx, false)
 		if err != nil {
 			return 0, nil, nil, -1, err
 		}
 		if !isReplace && builder.localProtocolEnablesRightDedupInputKeysUnique() {
 			builder.insertInputKeysUnique = builder.proveInsertInputKeysUnique(lastNodeID, insertColumns, tableDef)
 		}
-		//ifInsertFromUniqueColMap = make(map[string]bool)
-
-	case *tree.ParenSelect:
-		// A parenthesized source that owns no WITH keeps the historical
-		// behavior of binding only the paren body: the base never passed
-		// the enclosing node's own clause set through this call, so the
-		// outer wrapper's LIMIT/ORDER BY stay as unapplied as they always
-		// were (the upstream separators insert every inner row for both
-		// outer LIMIT 0 and LIMIT 1). A source whose paren body actually
-		// carries WITH keeps the completed-source binding: its enclosing
-		// node holds the lexical scope and any wrapper clauses that the
-		// newly accepted parenthesized WITH body owns.
-		// The enclosing source node is the statement-level owner the grammar
-		// attaches WITH to; a root WITH preceding the parenthesized body
-		// must keep the complete statement. When no level owns WITH, the
-		// historical nested binding remains: exactly the paren body, with
-		// its own lexical owners intact and the bare enclosing wrapper -
-		// whose clause set the old call never applied - discarded.
-		if rowsForInsert.With != nil {
-			astSelect = rowsForInsert
-		} else if body := selectImpl.Select; body != nil {
-			// The immediate parenthesized child owns the WITH here or owns no
-			// WITH at all: either way the child is the whole DML source, and the
-			// bare enclosing wrapper's trailing pagination - the limit the old
-			// call never applied - is historically ignored, never a second page.
-			astSelect = body
-		} else {
-			astSelect = rowsForInsert
-		}
-
-		subCtx := NewBindContext(builder, bindCtx)
-		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
-		lastNodeID, err = builder.bindSelect(astSelect, subCtx, false)
-		if err != nil {
-			return 0, nil, nil, -1, err
-		}
-		if !isReplace && builder.localProtocolEnablesRightDedupInputKeysUnique() {
-			builder.insertInputKeysUnique = builder.proveInsertInputKeysUnique(lastNodeID, insertColumns, tableDef)
-		}
-		// ifInsertFromUniqueColMap = make(map[string]bool)
 
 	default:
 		return 0, nil, nil, -1, moerr.NewInvalidInput(builder.GetContext(), "insert has unknown select statement")

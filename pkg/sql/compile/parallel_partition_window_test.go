@@ -107,3 +107,73 @@ func TestCompileParallelPartitionWindow(t *testing.T) {
 		})
 	}
 }
+
+// An OVER () total stays in the parallel scope of its input only when its
+// workers can exchange their partial states in memory.
+func TestCompileSharedTotalWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		edit   func(*Compile, *plan.Node, *Scope)
+		shared bool
+	}{
+		{name: "parallel input", shared: true},
+		{name: "two totals", shared: true, edit: func(_ *Compile, n *plan.Node, _ *Scope) {
+			n.WinSpecList = append(n.WinSpecList, proto.Clone(n.WinSpecList[0]).(*plan.Expr))
+		}},
+		{name: "one worker", edit: func(_ *Compile, _ *plan.Node, s *Scope) { s.NodeInfo.Mcpu = 1 }},
+		{name: "prepared", edit: func(c *Compile, _ *plan.Node, _ *Scope) { c.isPrepare = true }},
+		{name: "remote input", edit: func(_ *Compile, _ *plan.Node, s *Scope) { s.NodeInfo.Addr = "remote:18000" }},
+		{name: "several CNs", edit: func(c *Compile, _ *plan.Node, _ *Scope) {
+			c.cnList = append(c.cnList, engine.Node{Addr: "remote:18000", Mcpu: 16})
+		}},
+		{name: "ordered", edit: func(_ *Compile, n *plan.Node, _ *Scope) {
+			w := n.WinSpecList[0].GetW()
+			w.OrderBy = []*plan.OrderBySpec{{Expr: w.WindowFunc.GetF().Args[0]}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newDistinctSetTestCompile(t)
+			t.Cleanup(c.proc.Free)
+			c.isPrepare, c.addr, c.ncpu = false, "127.0.0.1:18000", 16
+			c.cnList = engine.Nodes{{Addr: c.addr, Mcpu: 16}}
+			col := plan2.GetColExpr(types.T_int64.ToType().PlanType(), 0, 0)
+			fn, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, "sum", []*plan.Expr{col})
+			require.NoError(t, err)
+			node := &plan.Node{NodeType: plan.Node_WINDOW, WinSpecList: []*plan.Expr{{Expr: &plan.Expr_W{W: &plan.WindowSpec{
+				Name: "sum", WindowFunc: fn, Frame: &plan.FrameClause{
+					Type:  plan.FrameClause_RANGE,
+					Start: &plan.FrameBound{Type: plan.FrameBound_PRECEDING, UnBounded: true},
+					End:   &plan.FrameBound{Type: plan.FrameBound_CURRENT_ROW},
+				},
+			}}}}}
+			source := newDistinctSetTestScope(c)
+			source.NodeInfo.Addr, source.NodeInfo.Mcpu = c.addr, 4
+			if tc.edit != nil {
+				tc.edit(c, node, source)
+			}
+			result := c.compileWin(node, []*Scope{source})
+			t.Cleanup(func() { result[0].FreeOperator(c); result[0].release() })
+			require.Len(t, result, 1)
+			w := result[0].RootOp.(*window.Window)
+			require.Equal(t, tc.shared, w.SharedTotal)
+			require.Nil(t, w.Total, "the plan's operator must not own a run's exchange")
+			if !tc.shared {
+				require.NotSame(t, source, result[0])
+				return
+			}
+			require.Same(t, source, result[0])
+
+			// The copies of one run share an exchange, and the next run has its own.
+			run := newOperatorDupContext()
+			first := dupOperatorWithContext(w, 0, 4, run).(*window.Window)
+			second := dupOperatorWithContext(w, 1, 4, run).(*window.Window)
+			next := dupOperatorWithContext(w, 0, 4, newOperatorDupContext()).(*window.Window)
+			require.NotNil(t, first.Total)
+			require.Same(t, first.Total, second.Total)
+			require.NotSame(t, first.Total, next.Total)
+			for _, op := range []*window.Window{first, second, next} {
+				op.Release()
+			}
+		})
+	}
+}

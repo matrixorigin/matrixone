@@ -145,7 +145,7 @@ func joinBuildLocalDomain(q *planpb.Query, id int32, ndv func(*planpb.Node, stri
 // source is decided by joinBuildLocalDomain.
 func joinBuildDomainNode(node *planpb.Node) bool {
 	if node.NodeType != planpb.Node_JOIN {
-		return deepRuntimeFilterOrdinaryNode(node)
+		return deepRuntimeFilterOrdinaryNode(node) || runtimeFilterWindowNode(node)
 	}
 	switch node.JoinType {
 	case planpb.Node_INNER, planpb.Node_LEFT, planpb.Node_RIGHT, planpb.Node_SEMI, planpb.Node_ANTI:
