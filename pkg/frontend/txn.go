@@ -385,7 +385,7 @@ func (th *TxnHandler) createUnsafe(execCtx *ExecCtx) error {
 
 	//in active txn
 	//commit existed txn first
-	err = th.commitUnsafe(execCtx)
+	err = th.commitUnsafe(execCtx, nil)
 	if err != nil {
 		/*
 			fix issue 6024.
@@ -636,7 +636,7 @@ func (th *TxnHandler) Commit(execCtx *ExecCtx) error {
 	if th.shouldFinishTxnUnsafe(execCtx) || execCtx.txnOpt.byCommit {
 		execCtx.ses.EnterFPrint(FPCommitBeforeCommitUnsafe)
 		defer execCtx.ses.ExitFPrint(FPCommitBeforeCommitUnsafe)
-		err = th.commitUnsafe(execCtx)
+		err = th.commitUnsafe(execCtx, nil)
 		if err != nil {
 			// the transaction did not become durable: discard any deferred
 			// Kafka progress instead of skipping messages
@@ -652,7 +652,7 @@ func (th *TxnHandler) Commit(execCtx *ExecCtx) error {
 	return nil
 }
 
-func (th *TxnHandler) commitUnsafe(execCtx *ExecCtx) error {
+func (th *TxnHandler) commitUnsafe(execCtx *ExecCtx, pkCheckByDN *int8) error {
 	execCtx.ses.EnterFPrint(FPCommitUnsafe)
 	defer execCtx.ses.ExitFPrint(FPCommitUnsafe)
 	traceCtx := th.txnCtx
@@ -687,12 +687,16 @@ func (th *TxnHandler) commitUnsafe(execCtx *ExecCtx) error {
 			ctx2 = txnclient.WithRunSQLSkipToken(ctx2, token)
 		}
 	}
-	val, e := execCtx.ses.GetSessionSysVar("mo_pk_check_by_dn")
-	if e != nil {
-		return e
-	}
-	if val != nil {
-		ctx2 = context.WithValue(ctx2, defines.PkCheckByTN{}, val.(int8))
+	if pkCheckByDN != nil {
+		ctx2 = context.WithValue(ctx2, defines.PkCheckByTN{}, *pkCheckByDN)
+	} else {
+		val, err := execCtx.ses.GetSessionSysVar("mo_pk_check_by_dn")
+		if err != nil {
+			return err
+		}
+		if val != nil {
+			ctx2 = context.WithValue(ctx2, defines.PkCheckByTN{}, val.(int8))
+		}
 	}
 	defer func() {
 		// metric count
@@ -991,7 +995,7 @@ func (th *TxnHandler) SetAutocommit(execCtx *ExecCtx, old, on bool) error {
 	//off -> off : do nothing
 	if !old && on { //off -> on
 		//activating autocommit
-		err := th.commitUnsafe(execCtx)
+		err := th.commitUnsafe(execCtx, nil)
 		if err != nil {
 			clearBits(&th.optionBits, OPTION_AUTOCOMMIT)
 			return err
@@ -1001,6 +1005,16 @@ func (th *TxnHandler) SetAutocommit(execCtx *ExecCtx, old, on bool) error {
 		th.setAutocommitOffUnsafe()
 	}
 	return nil
+}
+
+// commitForSetAutocommit completes the implicit commit while the SET's
+// connection-local assignments and autocommit mode are still staged.
+func (th *TxnHandler) commitForSetAutocommit(execCtx *ExecCtx, pkCheckByDN *int8) error {
+	execCtx.ses.EnterFPrint(FPSetAutoCommit)
+	defer execCtx.ses.ExitFPrint(FPSetAutoCommit)
+	th.mu.Lock()
+	defer th.mu.Unlock()
+	return th.commitUnsafe(execCtx, pkCheckByDN)
 }
 
 // initAutocommit applies the inherited mode to a fresh session, before it can

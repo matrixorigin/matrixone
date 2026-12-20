@@ -55,6 +55,8 @@ type Routine struct {
 	cancelRoutineCtx  context.Context
 	cancelRoutineFunc context.CancelFunc
 	cancelRequestFunc context.CancelFunc
+	// Only KILL QUERY can wake a standalone SLEEP without canceling the request.
+	sleepInterrupt chan struct{}
 
 	parameters *config.FrontendParameters
 
@@ -543,8 +545,18 @@ func requestFinalizationContext(execCtx *ExecCtx, fallback context.Context) cont
 // killQuery if there is a running query, just cancel it.
 func (rt *Routine) killQuery(killMyself bool, statementId string) {
 	if !killMyself {
-		//1,cancel request ctx
-		rt.cancelRequestCtx()
+		rt.mu.Lock()
+		interrupt, cancel := rt.sleepInterrupt, rt.cancelRequestFunc
+		if interrupt != nil {
+			select {
+			case interrupt <- struct{}{}:
+			default: // repeated kill of this statement
+			}
+		}
+		rt.mu.Unlock()
+		if interrupt == nil && cancel != nil {
+			cancel()
+		}
 		//2.update execute state
 		ses := rt.getSession()
 		if ses != nil {

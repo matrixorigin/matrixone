@@ -752,18 +752,14 @@ func (svst SystemVariableSetType) bits2string(bits uint64) (string, error) {
 			if !ok {
 				return "", errorValueIsInvalid
 			}
-			bld.WriteString(v)
-			if i != 0 {
+			if bld.Len() != 0 {
 				bld.WriteByte(',')
 			}
+			bld.WriteString(v)
 		}
 	}
 
-	bldString := bld.String()
-	if len(bldString) == 0 {
-		return bldString, nil
-	}
-	return bldString[:len(bldString)-1], nil
+	return bld.String(), nil
 }
 
 func (svst SystemVariableSetType) string2bits(s string) (uint64, error) {
@@ -952,8 +948,6 @@ type SystemVariable struct {
 	Type SystemVariableType
 
 	Default interface{}
-
-	UpdateSessVar func(context.Context, *Session, *SystemVariables, string, interface{}) error
 }
 
 func (sv SystemVariable) GetName() string {
@@ -1121,14 +1115,14 @@ var charsetDefaultCollationIDs = []int{
 	33, 35, 36, 37, 38, 39, 40, 41, 51, 54, 56, 57, 59, 60, 63, 92, 95, 97, 248, 255,
 }
 
-func (ses *Session) setNames(ctx context.Context, charset, collation string, explicitCollation bool) error {
+func (ses *Session) resolveSetNames(ctx context.Context, charset, collation string, explicitCollation bool, staged *setVariableOverlay) (string, string, error) {
 	charset = strings.ToLower(charset)
 	if charset == "utf8mb3" {
 		charset = "utf8"
 	}
 	switch charset {
 	case "ucs2", "utf16", "utf16le", "utf32":
-		return moerr.NewWrongValueForVar(ctx, "character_set_client", charset)
+		return "", "", moerr.NewWrongValueForVar(ctx, "character_set_client", charset)
 	}
 	defaultCollation := ""
 	for _, id := range charsetDefaultCollationIDs {
@@ -1139,16 +1133,21 @@ func (ses *Session) setNames(ctx context.Context, charset, collation string, exp
 		}
 	}
 	if defaultCollation == "" {
-		return moerr.NewUnknownCharacterSet(ctx, charset)
+		return "", "", moerr.NewUnknownCharacterSet(ctx, charset)
 	}
 	if !explicitCollation {
 		collation = defaultCollation
 		if charset == "utf8mb4" {
 			value, err := ses.GetSessionSysVar("default_collation_for_utf8mb4")
 			if err != nil {
-				return err
+				return "", "", err
 			}
 			collation = value.(string)
+			if staged != nil {
+				if value, ok := staged.session["default_collation_for_utf8mb4"].(string); ok {
+					collation = value
+				}
+			}
 		}
 	} else {
 		collation = strings.ToLower(collation)
@@ -1163,13 +1162,17 @@ func (ses *Session) setNames(ctx context.Context, charset, collation string, exp
 			}
 		}
 		if owner == "" {
-			return moerr.NewUnknownCollation(ctx, collation)
+			return "", "", moerr.NewUnknownCollation(ctx, collation)
 		}
 		if owner != charset {
-			return moerr.NewCollationCharsetMismatch(ctx, collation, charset)
+			return "", "", moerr.NewCollationCharsetMismatch(ctx, collation, charset)
 		}
 	}
 
+	return charset, collation, nil
+}
+
+func (ses *Session) applySetNames(charset, collation string) {
 	vars := ses.sessionVariablesForWrite()
 	vars.mu.Lock()
 	defer vars.mu.Unlock()
@@ -1178,7 +1181,6 @@ func (ses *Session) setNames(ctx context.Context, charset, collation string, exp
 	vars.mp["character_set_results"] = charset
 	vars.mp["collation_connection"] = collation
 	vars.mutationGeneration++
-	return nil
 }
 
 func canonicalSystemVariableName(name string) string {
@@ -1231,7 +1233,6 @@ var gSysVarsDefs = map[string]SystemVariable{
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableIntType("max_allowed_packet", 1024, 1073741824, false),
 		Default:           int64(67108864),
-		UpdateSessVar:     updateMaxAllowedPacket,
 	},
 	"version_comment": {
 		Name:              "version_comment",
@@ -1426,7 +1427,6 @@ var gSysVarsDefs = map[string]SystemVariable{
 		SetVarHintApplies: true,
 		Type:              InitSystemVariableStringType("time_zone"),
 		Default:           "SYSTEM",
-		UpdateSessVar:     updateTimeZone,
 	},
 	"auto_increment_increment": {
 		Name:              "auto_increment_increment",
@@ -4322,18 +4322,6 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Type:              InitSystemVariableStringType("sidecar_url"),
 		Default:           "",
 	},
-}
-
-// A 4.2 session may set its own packet limit. Apply it to the same
-// connection that reads the next command, including after prepared SET.
-func updateMaxAllowedPacket(_ context.Context, ses *Session, vars *SystemVariables, name string, value interface{}) error {
-	if resp, ok := ses.GetResponser().(*MysqlResp); ok {
-		if protocol, ok := resp.mysqlRrWr.(*MysqlProtocolImpl); ok && protocol.tcpConn != nil {
-			protocol.tcpConn.allowedPacketSize.Store(value.(int64))
-		}
-	}
-	vars.Set(name, value)
-	return nil
 }
 
 func updateTimeZone(ctx context.Context, sess *Session, sv *SystemVariables, name string, val interface{}) error {

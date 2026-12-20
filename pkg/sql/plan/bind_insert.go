@@ -1654,7 +1654,9 @@ func (builder *QueryBuilder) buildModernChildFkAssert(
 	errExpr := makePlan2StringConstExprWithType("Cannot add or update a child row: a foreign key constraint fails")
 	assertConds := make([]*plan.Expr, len(oks))
 	for i, ok := range oks {
-		assertConds[i], err = BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", []*plan.Expr{ok, DeepCopyExpr(errExpr)})
+		assertConds[i], err = BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", []*plan.Expr{
+			ok, DeepCopyExpr(errExpr), makePlan2StringConstExprWithType(foreignKeyNoReferencedRowAssert),
+		})
 		if err != nil {
 			return 0, 0, err
 		}

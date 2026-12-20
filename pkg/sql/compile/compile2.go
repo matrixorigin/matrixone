@@ -84,6 +84,7 @@ func (c *Compile) Compile(
 	execTopContext context.Context,
 	queryPlan *plan.Plan,
 	resultWriteBack func(batch *batch.Batch, crs *perfcounter.CounterSet) error) (err error) {
+	c.proc.BeginFoundRowsStatement(statementHasSQLCalcFoundRows(c.stmt))
 	var requirements []plan2.PublishedViewBindingRequirement
 	if g := c.publishedView; g != nil {
 		if g.compiled || g.plan != queryPlan {
@@ -97,7 +98,11 @@ func (c *Compile) Compile(
 		}
 		requirements = g.requirements
 	}
-	streams, err := plan2.ValidatePublishedViewStreams(execTopContext, queryPlan.GetQuery(), requirements)
+	var countOwner *plan.Node
+	if len(requirements) != 0 {
+		countOwner = c.selectFoundRowsOwnerNode(queryPlan.GetQuery())
+	}
+	streams, err := plan2.ValidatePublishedViewStreamsWithFoundRows(execTopContext, queryPlan.GetQuery(), requirements, countOwner)
 	if err != nil {
 		return err
 	}
@@ -957,6 +962,7 @@ func (c *Compile) prepareRetryTransition(remoteWait *time.Duration, sequenceBase
 	c.proc.ResetStatementInsertIDs()
 	c.proc.SetLastInsertID(c.lastInsertIDBaseline)
 	c.proc.Sequence().Restore(sequenceBaseline)
+	c.proc.BeginFoundRowsStatement(statementHasSQLCalcFoundRows(c.stmt))
 
 	// clear PostDmlSqlList
 	c.proc.GetPostDmlSqlList().Clear()

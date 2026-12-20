@@ -87,3 +87,24 @@ func TestSequenceResetForRetry(t *testing.T) {
 		require.Equal(t, "20", state.LastValue())
 	}
 }
+
+func TestFoundRowsRetryAfterCancellation(t *testing.T) {
+	_, txnOp := newTestTxnClientAndOp(gomock.NewController(t))
+	c := NewMockCompile(t)
+	proc := c.proc
+	proc.Base.TxnOperator = txnOp
+	c.stmt = sqlCalcFoundRowsTestStatement()
+	proc.SetFoundRows(7)
+	proc.BeginFoundRowsStatement(true)
+	proc.StageFoundRows(99)
+	proc.AddResultRows(1)
+	proc.SetSkippedRows(4)
+	var wait time.Duration
+	require.NoError(t, c.prepareRetryTransition(&wait, proc.Sequence().Checkpoint()))
+	require.Equal(t, uint64(7), proc.GetFoundRows())
+	require.True(t, proc.IsSqlCalcFoundRows())
+	require.False(t, proc.FoundRowsRecorded())
+	require.Zero(t, proc.FoundRowsForResult(proc.GetResultRows()))
+	proc.StageFoundRows(3)
+	require.Equal(t, uint64(3), proc.FoundRowsForResult(1))
+}

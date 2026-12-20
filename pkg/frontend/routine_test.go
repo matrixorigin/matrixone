@@ -574,6 +574,7 @@ func TestClientResetRefreshesTransportPacketLimit(t *testing.T) {
 func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	oldSession := newTestSession(t, ctrl)
+	oldSession.SetLastFoundRows(7)
 	require.NoError(t, oldSession.SetSessionSysVar(t.Context(), "time_zone", "+05:30"))
 	timeZone := oldSession.GetTimeZone()
 	require.NotSame(t, time.Local, timeZone)
@@ -604,6 +605,8 @@ func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 	})
 
 	require.NotSame(t, oldSession, newSession)
+	require.Zero(t, newSession.GetLastFoundRows())
+	require.Zero(t, newSession.GetProc().GetFoundRows())
 	require.Equal(t, oldSession.GetUUIDString(), newSession.GetUUIDString())
 	zone, err := newSession.GetSessionSysVar("time_zone")
 	require.NoError(t, err)
