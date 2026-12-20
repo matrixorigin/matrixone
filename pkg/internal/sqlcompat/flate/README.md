@@ -1,8 +1,12 @@
 # Released 4.2 DEFLATE encoder
 
 The released 4.2 encoder wrote a little-endian uint32 input length
-followed by a raw DEFLATE stream. Tests use this package to reproduce
-those bytes independently of the current SQL writer.
+followed by a raw DEFLATE stream. The 4.2 SQL writer keeps the same DEFLATE
+algorithm inside a MySQL zlib frame so recompiling with another Go toolchain
+does not change persisted generated values or index keys. The framing code in
+`func_mysql_compress.go` supplies the RFC 1950 header and Adler-32 trailer.
+Treat encoder changes as an upgrade boundary. Check exact output as well as
+round trips before replacing or modifying the writer.
 
 `COMPRESS()` now writes MySQL zlib frames. `UNCOMPRESS()` reads zlib first
 and falls back to the released raw format. Both functions return BLOB
