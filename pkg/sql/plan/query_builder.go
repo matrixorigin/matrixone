@@ -383,6 +383,24 @@ func (builder *QueryBuilder) buildRemapErrorMessage(
 	return sb.String()
 }
 
+// removeAliasDots replaces the dots in the alias of a scan with "_" in the
+// names of its ColRefs, if the table has a dotted column. The scan finds its
+// columns by these names only. With the columns `a.b` and `b`, the name
+// "x.a.b" would be the first of them for the alias x, and the second one for
+// the alias `x.a`. See sqlutil.ResolveColumnName.
+func (builder *QueryBuilder) removeAliasDots(tag int32, cols []*plan.ColDef) {
+	if !slices.ContainsFunc(cols, func(col *plan.ColDef) bool { return strings.Contains(col.Name, ".") }) {
+		return
+	}
+	for i, col := range cols {
+		ref := [2]int32{tag, int32(i)}
+		suffix := "." + strings.ToLower(col.Name)
+		if alias, ok := strings.CutSuffix(builder.nameByColRef[ref], suffix); ok {
+			builder.nameByColRef[ref] = strings.ReplaceAll(alias, ".", "_") + suffix
+		}
+	}
+}
+
 func (builder *QueryBuilder) remapSingleColRef(col *plan.ColRef, colMap map[[2]int32][2]int32, remapInfo *RemapInfo) error {
 	mapID := [2]int32{col.RelPos, col.ColPos}
 	if mappedCol, ok := colMap[mapID]; ok {
@@ -1882,6 +1900,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 
 		colTag := node.BindingTags[0]
 		originalCols := node.TableDef.Cols
+		builder.removeAliasDots(colTag, originalCols)
 		newTableDef := CloneTableDefForPlan(node.TableDef, false)
 
 		// An external scan that reports parse errors must read the whole
