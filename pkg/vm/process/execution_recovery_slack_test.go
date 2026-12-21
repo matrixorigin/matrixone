@@ -38,7 +38,7 @@ func requireRecoverySlackLedger(t *testing.T, b *ExecutionResourceBudget, genera
 func requireRecoverySlackLedgerLocked(t *testing.T, b *ExecutionResourceBudget, generations ...*ExecutionResourceGeneration) {
 	t.Helper()
 	for _, g := range generations {
-		require.LessOrEqual(t, g.recoverySlackLeft.Load(), g.recoverySlack,
+		require.LessOrEqual(t, g.recoverySlackLeft.Load()&^recoverySlackFrozen, g.recoverySlack,
 			"the undrawn slack is part of the slack the ledger counts")
 		_, listed := b.recoverySlackOwners[g]
 		require.Equal(t, g.recoverySlack != 0, listed)
@@ -610,9 +610,56 @@ func TestRecoverySlackDrawsStopAboveALoweredCap(t *testing.T) {
 
 	require.NoError(t, budget.UpdateAggregateCap(1<<20))
 	require.NoError(t, recovery.EnsureCapacityInSteps(floor+raise, step))
+	require.Zero(t, g.recoverySlackLeft.Load()&recoverySlackFrozen,
+		"the locked path found the CN within its cap and unfroze the slack")
 	require.NoError(t, recovery.EnsureCapacityInSteps(floor+2*raise, step))
-	require.False(t, budget.recoverySlackHeld.Load())
 	requireRecoverySlackLedger(t, budget, g)
+}
+
+// A draw prepared from a read before the cap was lowered cannot complete
+// after it: the freeze changes the balance, so its CAS fails. This holds for
+// each way the cap is lowered.
+func TestRecoverySlackFreezeFailsADrawInFlight(t *testing.T) {
+	const floor, raise, step = uint64(4 << 10), uint64(2 << 10), uint64(64 << 10)
+	for _, how := range []string{"UpdateAggregateCap", "provider refresh", "observed CN cap"} {
+		t.Run(how, func(t *testing.T) {
+			budget := MustNewExecutionResourceBudget(1<<20, 1<<20)
+			g, err := budget.OpenGeneration(1)
+			require.NoError(t, err)
+			defer g.Close()
+			recovery, err := NewExecutionRecoveryCapacity(g)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, recovery.Close()) }()
+			require.NoError(t, recovery.EnsureCapacityInSteps(floor, step))
+
+			// The raise has read the balance and is about to CAS.
+			left := g.recoverySlackLeft.Load()
+			require.Equal(t, step, left)
+
+			lowered := floor + raise - 1
+			switch how {
+			case "UpdateAggregateCap":
+				require.NoError(t, budget.UpdateAggregateCap(lowered))
+			case "provider refresh":
+				budget.SetAggregateCapProvider(func() (uint64, error) { return lowered, nil })
+				_, _, _, err = budget.refreshAggregateCap(true, 0)
+				require.NoError(t, err)
+			case "observed CN cap":
+				budget.mu.Lock()
+				budget.aggregateCap = lowered
+				budget.holdRecoverySlackAboveCapLocked()
+				budget.mu.Unlock()
+			}
+			require.False(t, g.recoverySlackLeft.CompareAndSwap(left, left-raise),
+				"the freeze fails a CAS prepared before it")
+			require.False(t, g.drawRecoverySlack(raise))
+			require.Error(t, recovery.EnsureCapacityInSteps(floor+raise, step),
+				"the locked path applies the lowered cap")
+			capacity, _ := recovery.Snapshot()
+			require.Equal(t, floor, capacity)
+			requireRecoverySlackLedger(t, budget, g)
+		})
+	}
 }
 
 // Closing the budget releases the slack, and later raises do not draw on it.

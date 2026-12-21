@@ -273,11 +273,9 @@ type ExecutionResourceBudget struct {
 	recoveryCapacityUnused uint64
 	// recoverySlack is the part of aggregateUsed held by generations as
 	// optional recovery slack, and recoverySlackOwners the generations holding
-	// any; recoverySlackHeld stops lock-free draws while a lowered cap leaves
-	// the CN above it. See execution_recovery_slack.go.
+	// any; see execution_recovery_slack.go.
 	recoverySlack       uint64
 	recoverySlackOwners map[*ExecutionResourceGeneration]struct{}
-	recoverySlackHeld   atomic.Bool
 	queryCap            uint64
 	capProvider         func() (uint64, error)
 	// cap cache fields are protected by b.mu. refreshMu serializes only cache
@@ -1003,8 +1001,9 @@ type ExecutionResourceGeneration struct {
 	memoryGrowthReportedBytes                     uint64
 	recoveryCapacityUnused                        uint64
 	recoverySlack                                 uint64
-	// recoverySlackLeft is the part of recoverySlack not yet drawn; raises
-	// take from it without b.mu. See execution_recovery_slack.go.
+	// recoverySlackLeft is the part of recoverySlack not yet drawn, plus
+	// recoverySlackFrozen while a lowered cap holds draws; raises take from
+	// it without b.mu. See execution_recovery_slack.go.
 	recoverySlackLeft                                       atomic.Uint64
 	reserveCount, rejectCount, reconcileCount, releaseCount uint64
 	peakUsed                                                uint64
