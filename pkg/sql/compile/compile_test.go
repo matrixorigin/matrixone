@@ -3989,7 +3989,7 @@ func TestCompileLocalPreAggregationPhysicalSelection(t *testing.T) {
 		{name: "local dispatch fallback", mcpu: 1, sources: 1, targets: 1, dop: 4, wantOmit: true},
 		{name: "distributed targets", mcpu: 1, sources: 1, targets: 2, dop: 4},
 		{name: "remote source to local target", mcpu: 1, sources: 1, targets: 1, remoteSource: true, dop: 4},
-		{name: "single owner", mcpu: 1, sources: 1, targets: 1, dop: 1, wantOmit: true},
+		{name: "single owner", mcpu: 1, sources: 1, targets: 1, dop: 1},
 		{name: "one worker on each of two CNs", mcpu: 1, sources: 1, targets: 2, dop: 1},
 		{name: "metadata partial results", mcpu: 4, sources: 1, targets: 1, dop: 4, partial: true},
 		{name: "parent coordinator projection", mcpu: 4, sources: 1, targets: 1, dop: 4, coordinator: true},
@@ -4209,6 +4209,7 @@ func TestSingleOwnerDeduplicatesDistinctKeyOnce(t *testing.T) {
 	for _, tc := range []struct{ name, sql string }{
 		{name: "global", sql: "select count(distinct l_orderkey) from lineitem"},
 		{name: "grouped", sql: "select l_returnflag, count(distinct l_orderkey) from lineitem group by l_returnflag"},
+		{name: "computed grouping key", sql: "select count(distinct l_orderkey) from lineitem group by length(l_returnflag)"},
 		{name: "tuple", sql: "select l_returnflag, count(distinct l_suppkey, l_orderkey) from lineitem group by l_returnflag"},
 	} {
 		for _, layout := range []struct{ dop, cns, dedups int }{
@@ -4242,11 +4243,21 @@ func TestSingleOwnerDeduplicatesDistinctKeyOnce(t *testing.T) {
 				scopes, err := c.compilePlanScope(0, final.NodeId, query.Nodes)
 				require.NoError(t, err)
 				t.Cleanup(func() { ReleaseScopes(scopes) })
+				local := query.Nodes[final.Children[0]]
 				dedups := map[int]struct{}{}
 				for _, scope := range requireConnectedScopes(t, scopes) {
 					require.NoError(t, vm.HandleAllOp(scope.RootOp, func(_ vm.Operator, op vm.Operator) error {
-						if op.OpType() == vm.Group {
-							dedups[op.GetOperatorBase().GetIdx()] = struct{}{}
+						if g, ok := op.(*group.Group); ok {
+							dedups[g.GetIdx()] = struct{}{}
+							if layout.dedups == 1 {
+								require.Equal(t, local.GroupBy, g.GroupBy,
+									"the Group, not an unaccounted Projection, evaluates computed keys")
+								require.Equal(t, local.GroupByHashKey, g.GroupByHashKey)
+								require.True(t, g.NeedEval)
+							}
+						}
+						if layout.dedups == 1 {
+							require.NotEqual(t, vm.Projection, op.OpType())
 						}
 						return nil
 					}))
@@ -4258,17 +4269,14 @@ func TestSingleOwnerDeduplicatesDistinctKeyOnce(t *testing.T) {
 	}
 }
 
-func TestSingleOwnerLocalPreAggregationGuards(t *testing.T) {
+func TestMergeSingleOwnerPreAggregationGuards(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		change func(local, final, input *plan.Node, source *Scope)
 		want   bool
 	}{
 		{name: "weak reduction estimate is irrelevant", want: true, change: func(l, _, _ *plan.Node, _ *Scope) { l.Stats.Outcnt = 1 }},
-		{name: "same physical key", want: true, change: func(l, f, _ *plan.Node, _ *Scope) {
-			l.GroupByHashKey, f.GroupByHashKey = []int32{0}, []int32{0}
-		}},
-		{name: "PAD SPACE key only on the local side", change: func(l, _, _ *plan.Node, _ *Scope) { l.GroupByHashKey = []int32{1} }},
+		{name: "PAD SPACE key of the local side", want: true, change: func(l, _, _ *plan.Node, _ *Scope) { l.GroupByHashKey = []int32{1} }},
 		{name: "parallel owners", change: func(_, f, _ *plan.Node, _ *Scope) { f.Stats.Dop = 4 }},
 		{name: "remote source", change: func(_, _, _ *plan.Node, s *Scope) { s.NodeInfo.Addr = "127.0.0.1:18001" }},
 		{name: "partial results", change: func(_, _, _ *plan.Node, s *Scope) { s.HasPartialResults = true }},
@@ -4283,8 +4291,16 @@ func TestSingleOwnerLocalPreAggregationGuards(t *testing.T) {
 			local.Stats.Dop, final.Stats.Dop = 1, 1
 			source := newShuffleGroupInputScope(t, 1)
 			tc.change(local, final, nodes[0], source)
-			require.Equal(t, tc.want,
-				c.singleOwnerCompletesLocalPreAggregation(final, local, nodes[0], []*Scope{source}))
+			before := plan2.DeepCopyNode(final)
+			merged := c.mergeSingleOwnerPreAggregation(final, local, nodes[0], []*Scope{source})
+			require.Equal(t, tc.want, merged != nil)
+			require.Equal(t, before.GroupBy, final.GroupBy, "a reusable plan must not change")
+			require.Equal(t, before.Children, final.Children)
+			if tc.want {
+				require.Equal(t, local.Children, merged.Children)
+				require.Equal(t, local.GroupBy, merged.GroupBy)
+				require.Equal(t, local.GroupByHashKey, merged.GroupByHashKey)
+			}
 		})
 	}
 
@@ -4298,9 +4314,9 @@ func TestSingleOwnerLocalPreAggregationGuards(t *testing.T) {
 		require.NoError(t, err)
 		final.ProjectList = []*plan.Expr{fn}
 		source := newShuffleGroupInputScope(t, 1)
-		require.True(t, c.singleOwnerCompletesLocalPreAggregation(final, local, nodes[0], []*Scope{source}))
+		require.NotNil(t, c.mergeSingleOwnerPreAggregation(final, local, nodes[0], []*Scope{source}))
 		c.addr = "127.0.0.1:18002"
-		require.False(t, c.singleOwnerCompletesLocalPreAggregation(final, local, nodes[0], []*Scope{source}),
+		require.Nil(t, c.mergeSingleOwnerPreAggregation(final, local, nodes[0], []*Scope{source}),
 			"reduce before the input moves to the coordinator")
 	})
 }
