@@ -140,7 +140,7 @@ func TestMergeCTEDedupKeysKeepFirstRow(t *testing.T) {
 
 		require.NoError(t, arg.Prepare(proc))
 		require.Equal(t, want, runPathRounds(t, arg, proc))
-		require.IsType(t, &packedKeys{}, arg.ctr.keys, "two integer keys are packed, not the whole row")
+		require.NotNil(t, arg.ctr.keys, "two integer keys are a key set, not the whole row")
 		for _, vec := range arg.ctr.keyVecs[:cap(arg.ctr.keyVecs)] {
 			require.Nil(t, vec, "the operator must not keep its input")
 		}
@@ -222,6 +222,11 @@ func TestMergeCTEDedupKeysSplit(t *testing.T) {
 		arg.ctr.dedupWorkers, arg.ctr.splitRows = 4, 1
 		stopWorkersOnFailure(t, arg)
 		require.NoError(t, arg.Prepare(proc))
+		oids := make([]types.T, len(keys))
+		for i := range oids {
+			oids[i] = types.T_int64
+		}
+		usePackedPairs(t, arg, proc, oids)
 		rnd := rand.New(rand.NewSource(int64(len(keys))))
 		seen := make(map[[3]int64]bool)
 		var want [][3]int64

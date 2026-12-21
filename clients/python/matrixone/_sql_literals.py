@@ -10,7 +10,8 @@ complete SQL string, so substitutions must respect SQL lexical boundaries.
 import json
 import math
 import re
-from datetime import date, time, timedelta
+import sys
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from uuid import UUID
 from typing import cast
@@ -124,12 +125,67 @@ def sql_object_name(name, qualified=False, force=False):
     return '.'.join(sql_identifier(part, force=force) for part in identifier_parts(name, qualified))
 
 
+def _datetime_text(value):
+    # pandas is optional. Its Timestamp stores nanoseconds outside the
+    # datetime fields, and NaT's underlying datetime is year one.
+    if type(value) is not datetime:
+        pd = sys.modules.get('pandas')
+        if value is getattr(pd, 'NaT', None):
+            raise ValueError('NaT is not a SQL datetime. Use None for SQL NULL.')
+        timestamp = getattr(pd, 'Timestamp', None)
+        if timestamp is not None and isinstance(value, timestamp):
+            if not value.nanosecond:
+                return timestamp.isoformat(value, sep=' ')
+            # Older pandas inserts nanoseconds inside second-resolution
+            # UTC offsets. Split after the six microsecond digits instead.
+            text = datetime.isoformat(value, ' ', timespec='microseconds')
+            end = text.index('.') + 1 + 6
+            return f'{text[:end]}{value.nanosecond:03d}{text[end:]}'
+    return datetime.isoformat(value, ' ')
+
+
+def _timedelta_text(value):
+    # Combine the signed duration before taking its magnitude. For -1 ns
+    # pandas stores -1 microsecond and a positive remainder of 999 ns.
+    total_us = (value.days * 86400 + value.seconds) * 1_000_000 + value.microseconds
+    nanos = 0
+    if type(value) is not timedelta:
+        duration = getattr(sys.modules.get('pandas'), 'Timedelta', None)
+        if duration is not None and isinstance(value, duration):
+            nanos = value.nanoseconds
+    total_ns = total_us * 1000 + nanos
+    sign = '-' if total_ns < 0 else ''
+    seconds, fraction = divmod(abs(total_ns), 1_000_000_000)
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    text = f'{sign}{hours}:{minutes:02d}:{seconds:02d}'
+    if fraction:
+        text += f'.{fraction:09d}' if nanos else f'.{fraction // 1000:06d}'
+    return text
+
+
 def sql_literal(value):
     if value is None:
         return 'NULL'
     if isinstance(value, (bool, np.bool_)):
         return '1' if value else '0'
+    # Render the stored number, never a subclass's display text (e.g. IntEnum).
+    # Retain NumPy precision rather than widening a float32 to Python float.
+    if isinstance(value, (np.integer, np.floating)):
+        if isinstance(value, np.timedelta64):
+            raise TypeError('Unsupported SQL parameter type: timedelta64')
+        value = value.dtype.type(value)
+        if isinstance(value, np.floating) and not np.isfinite(value):
+            raise ValueError('Non-finite SQL numeric parameters are unsupported')
+        return str(value)
+    if isinstance(value, int):
+        return int.__repr__(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError('Non-finite SQL numeric parameters are unsupported')
+        return float.__repr__(value)
     if isinstance(value, Decimal):
+        value = Decimal(value)
         if not value.is_finite():
             raise ValueError('Non-finite SQL numeric parameters are unsupported')
         parts = value.as_tuple()
@@ -141,31 +197,24 @@ def sql_literal(value):
         # Scientific notation is a floating-point token in MatrixOne SQL.
         # Preserve exact decimal comparison/storage without context rounding.
         return format(value, 'f')
-    if isinstance(value, (int, float, np.integer, np.floating)):
-        if isinstance(value, (float, np.floating)):
-            finite = np.isfinite(value) if isinstance(value, np.floating) else math.isfinite(value)
-            if not finite:
-                raise ValueError('Non-finite SQL numeric parameters are unsupported')
-        return str(value)
     if isinstance(value, (bytes, bytearray, memoryview)):
         return "X'%s'" % bytes(value).hex()
     if isinstance(value, timedelta):
-        # Use signed microseconds: normalized negative days and fractions must
-        # not become complemented fields, rounded floats, or wrapped hours.
-        total_us = (value.days * 86400 + value.seconds) * 1_000_000 + value.microseconds
-        sign = '-' if total_us < 0 else ''
-        seconds, micros = divmod(abs(total_us), 1_000_000)
-        hours, seconds = divmod(seconds, 3600)
-        minutes, seconds = divmod(seconds, 60)
-        value = f'{sign}{hours}:{minutes:02d}:{seconds:02d}'
-        if micros:
-            value += f'.{micros:06d}'
+        value = _timedelta_text(value)
     elif isinstance(value, dict):
         value = json.dumps(value, default=_json_scalar, allow_nan=False)
     elif isinstance(value, (list, tuple)):
         value = json.dumps(value, separators=(',', ':'), default=_json_scalar, allow_nan=False)
-    elif isinstance(value, (date, time, UUID)):
-        value = str(value)
+    # Call the base encoders directly. A display override can produce a
+    # different, valid key. datetime must precede its base class date.
+    elif isinstance(value, datetime):
+        value = _datetime_text(value)
+    elif isinstance(value, date):
+        value = date.isoformat(value)
+    elif isinstance(value, time):
+        value = time.isoformat(value)
+    elif isinstance(value, UUID):
+        value = UUID.__str__(value)
     if not isinstance(value, str):
         raise TypeError('Unsupported SQL parameter type: %s' % type(value).__name__)
     # A quoted backslash has different meanings across NO_BACKSLASH_ESCAPES.
@@ -173,6 +222,51 @@ def sql_literal(value):
     if '\\' in value or '\x00' in value:
         return "CONVERT(X'%s' USING utf8mb4)" % value.encode('utf-8').hex()
     return "'%s'" % value.replace("'", "''")
+
+
+def _quoted_or_comment_end(sql, i, modes, *, require_closed=False):
+    """Return the exclusive end of an opaque SQL token, or None for code."""
+    char = sql[i]
+    if char == '$':
+        opener = _DOLLAR_TAG.match(sql, i)
+        if opener:
+            delimiter = opener.group()
+            end = sql.find('$', opener.end())
+            # MatrixOne ends the body at the first dollar, then validates
+            # its tag. Searching for a later matching delimiter differs.
+            if end < 0 or not sql.startswith(delimiter, end):
+                raise ValueError('Unterminated or mismatched SQL dollar string')
+            return end + len(delimiter)
+    if char in ("'", '"', '`'):
+        quote = char
+        i += 1
+        while i < len(sql):
+            identifier = quote == '`' or (quote == '"' and 'ANSI_QUOTES' in modes)
+            if sql[i] == '\\' and not identifier and 'NO_BACKSLASH_ESCAPES' not in modes:
+                i += 2
+            elif sql[i] == quote:
+                i += 1
+                if i < len(sql) and sql[i] == quote:
+                    i += 1
+                else:
+                    break
+            else:
+                i += 1
+        else:
+            if require_closed:
+                raise ValueError('Unterminated quote in projection')
+        return i
+    if (
+        char == '#'
+        or (char == '/' and sql.startswith('//', i))
+        or (char == '-' and sql.startswith('--', i) and (i + 2 == len(sql) or sql[i + 2].isspace()))
+    ):
+        end = sql.find('\n', i)
+        return len(sql) if end < 0 else end
+    if char == '/' and sql.startswith('/*', i) and not sql.startswith('/*!', i):
+        end = sql.find('*/', i + 2)
+        return len(sql) if end < 0 else end + 2
+    return None
 
 
 def substitute_parameters(sql, params, *, sql_mode='', qmark_only=False):
@@ -190,43 +284,8 @@ def substitute_parameters(sql, params, *, sql_mode='', qmark_only=False):
     i = 0
     while i < len(sql):
         char = sql[i]
-        if char == '$':
-            opener = _DOLLAR_TAG.match(sql, i)
-            if opener:
-                delimiter = opener.group()
-                end = sql.find('$', opener.end())
-                # MatrixOne ends the body at the first dollar, then validates
-                # its tag. Searching for a later matching delimiter differs.
-                if end < 0 or not sql.startswith(delimiter, end):
-                    raise ValueError('Unterminated or mismatched SQL dollar string')
-                end += len(delimiter)
-                output.append(sql[i:end])
-                i = end
-                continue
-        if char in ("'", '"', '`'):
-            start, quote = i, char
-            i += 1
-            while i < len(sql):
-                identifier = quote == '`' or (quote == '"' and 'ANSI_QUOTES' in modes)
-                if sql[i] == '\\' and not identifier and 'NO_BACKSLASH_ESCAPES' not in modes:
-                    i += 2
-                elif sql[i] == quote:
-                    i += 1
-                    if i < len(sql) and sql[i] == quote:
-                        i += 1
-                    else:
-                        break
-                else:
-                    i += 1
-            output.append(sql[start:i])
-            continue
-        if (
-            char == '#'
-            or (char == '/' and sql.startswith('//', i))
-            or (char == '-' and sql.startswith('--', i) and (i + 2 == len(sql) or sql[i + 2].isspace()))
-        ):
-            end = sql.find('\n', i)
-            end = len(sql) if end < 0 else end
+        end = _quoted_or_comment_end(sql, i, modes)
+        if end is not None:
             output.append(sql[i:end])
             i = end
             continue
@@ -241,12 +300,6 @@ def substitute_parameters(sql, params, *, sql_mode='', qmark_only=False):
                     raise ValueError('Invalid SQL executable-comment version')
                 output.append(version)
                 i += 5
-            continue
-        if char == '/' and sql.startswith('/*', i):
-            end = sql.find('*/', i + 2)
-            end = len(sql) if end < 0 else end + 2
-            output.append(sql[i:end])
-            i = end
             continue
         if named and char == ':' and (i == 0 or sql[i - 1] != ':'):
             match = _NAME.match(sql, i + 1)
@@ -310,16 +363,16 @@ def sql_string_token(value, *, context='LOAD') -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def string_grammar_token(value):
-    """Render a STRING token for AGAINST/SHOW LIKE, independent of sql_mode.
+def string_grammar_token(value, *, context="Fulltext search term"):
+    """Render a STRING token for AGAINST/SHOW LIKE/PICK, independent of sql_mode.
 
     NUL and combined backslash/dollar input cannot be represented safely by
     the supported server lexer and are rejected before query execution.
     """
     if not isinstance(value, str):
-        raise TypeError('Fulltext search term must be a string')
+        raise TypeError(f'{context} must be a string')
     if '\x00' in value or ('\\' in value and '$' in value):
-        raise ValueError('Fulltext terms cannot contain NUL or both backslash and dollar')
+        raise ValueError(f'{context} cannot contain NUL or both backslash and dollar')
     if '\\' in value:
         return '$sdk$' + value + '$sdk$'
     return sql_string_token(value)

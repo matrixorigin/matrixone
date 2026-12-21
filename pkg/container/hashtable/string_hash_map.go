@@ -245,12 +245,22 @@ func (ht *StringHashMap) InsertStringBatchWithRing(zValues []int64, states [][3]
 // InsertHashStates inserts keys given by their hash states, as the batch
 // inserts do after hashing, without the rows whose zValue is 0; nil zValues
 // insert all. The caller vouches that equal keys have equal states, different
-// keys different ones, and that the first word spreads them.
+// keys different ones, and that the first word spreads them. The table grows
+// for the rows inserted only.
 func (ht *StringHashMap) InsertHashStates(zValues []int64, states [][3]uint64, values []uint64) error {
-	if len(states) == 0 {
+	rows := len(states)
+	if zValues != nil {
+		rows = 0
+		for _, z := range zValues[:len(states)] {
+			if z != 0 {
+				rows++
+			}
+		}
+	}
+	if rows == 0 {
 		return nil
 	}
-	additional := uint64(len(states))
+	additional := uint64(rows)
 	if ht.loadScale > 1 && len(states) <= missingProbeRows &&
 		scaledResizeNeeded(ht.elemCnt, additional, ht.cellCnt, strCellSize, ht.loadScale) {
 		// One of several tables is not the only one near its load limit:

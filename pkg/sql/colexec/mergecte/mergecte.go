@@ -238,14 +238,16 @@ func (ctr *container) cacheBatch(
 }
 
 // initHashTable creates the set for rows of the given columns. Integers are
-// not encoded as strings: one integer has a table of integers, several are
-// packed in the states of the table of strings.
+// not encoded as strings: one integer has a table of integers, two start as a
+// bit matrix, several are packed in the states of the table of strings.
 func (ctr *container) initHashTable(proc *process.Process, vecs []*vector.Vector) error {
 	var keys keySet
 	var err error
 	switch {
 	case len(vecs) == 1 && isIntegerKey(vecs[0].GetType().Oid):
 		keys, err = newIntKeys(proc, ctr)
+	case useBitMatrix(vecs) && ctr.roomForBitMatrix(proc):
+		keys, err = newBitMatrix(proc, ctr, vecs)
 	case usePackedKeys(vecs):
 		keys, err = newPackedKeys(proc, ctr)
 	default:

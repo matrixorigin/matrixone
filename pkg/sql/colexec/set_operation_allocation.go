@@ -119,6 +119,19 @@ func (a *SetOperationAllocation) NewRowHasher(proc *process.Process) *hashmap.Ro
 
 func (a *SetOperationAllocation) Scratch() ([]uint8, []uint8) { return a.selected[:], a.zeroes[:] }
 
+// AccountRoom returns how much more the bound account allows, and false
+// without an account.
+func (a *SetOperationAllocation) AccountRoom() (uint64, bool) {
+	if a.account == nil {
+		return 0, false
+	}
+	snapshot := a.account.Snapshot()
+	if snapshot.Used >= snapshot.Limit {
+		return 0, true
+	}
+	return snapshot.Limit - snapshot.Used, true
+}
+
 // HasAllocationAccount reports whether an account is bound.
 func (a *SetOperationAllocation) HasAllocationAccount() bool {
 	return a.account != nil

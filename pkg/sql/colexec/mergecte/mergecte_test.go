@@ -921,7 +921,14 @@ func TestMergeCTEDistinctSkipsDuplicateAnchorBatch(t *testing.T) {
 // keyCount returns the number of keys the operator has seen.
 func keyCount(ctr *container) uint64 {
 	var count uint64
-	switch keys := ctr.keys.(type) {
+	keys := ctr.keys
+	if matrix, ok := keys.(*bitMatrix); ok {
+		if matrix.packed == nil {
+			return uint64(matrix.pairs)
+		}
+		keys = matrix.packed
+	}
+	switch keys := keys.(type) {
 	case *intKeys:
 		count = setKeys(keys.set)
 		if keys.seenNull {
@@ -944,6 +951,17 @@ func setKeys[S state](set *stateSet[S]) uint64 {
 		count += table.cardinality()
 	}
 	return count
+}
+
+// usePackedPairs gives a key of two integer columns packed keys, which it
+// would otherwise get only once the bit matrix it starts as moves.
+func usePackedPairs(tb testing.TB, arg *MergeCTE, proc *process.Process, oids []types.T) {
+	if len(oids) != 2 || !isIntegerKey(oids[0]) || !isIntegerKey(oids[1]) {
+		return
+	}
+	keys, err := newPackedKeys(proc, &arg.ctr)
+	require.NoError(tb, err)
+	arg.ctr.keys = keys
 }
 
 // stopWorkersOnFailure stops the workers of the operator's key set when the

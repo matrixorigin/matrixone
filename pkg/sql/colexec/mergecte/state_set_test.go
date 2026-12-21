@@ -70,6 +70,7 @@ func testSplitKeys(t *testing.T, oids []types.T, splitRows int) {
 	// The second execution must not remember the rows of the first.
 	for range 2 {
 		require.NoError(t, arg.Prepare(proc))
+		usePackedPairs(t, arg, proc, oids)
 		seen := make(map[string]bool)
 		var want []string
 		for _, rows := range []int{3, 5000, 8192, 300, parallelRows, parallelRows - 1, 8192, 8192, 2} {
@@ -113,6 +114,62 @@ func testSplitKeys(t *testing.T, oids []types.T, splitRows int) {
 		for _, bat := range arg.ctr.bats {
 			for i := range bat.RowCount() {
 				got = append(got, rowKey(bat.Vecs, i))
+			}
+		}
+		require.Equal(t, want, got)
+		arg.Reset(proc, false, nil)
+		require.Nil(t, arg.ctr.keys)
+	}
+	arg.Free(proc, false, nil)
+	arg.Release()
+	proc.Free()
+	require.Zero(t, proc.Mp().CurrNB())
+}
+
+// Pairs start as a bit matrix. Sparse ones move to packed keys, which then
+// split over the workers and keep the first row of each pair, as one table.
+func TestMergeCTEDistinctBitMatrixMovesThenSplits(t *testing.T) {
+	needExactHash(t)
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+	arg.ctr.dedupWorkers, arg.ctr.splitRows = 4, 1
+	stopWorkersOnFailure(t, arg)
+	rnd := rand.New(rand.NewSource(1))
+	for range 2 {
+		require.NoError(t, arg.Prepare(proc))
+		seen := make(map[[2]int64]bool)
+		var want [][2]int64
+		for range 12 {
+			bat := batch.NewWithSize(2)
+			for c := range bat.Vecs {
+				bat.Vecs[c] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+			}
+			for range 8192 {
+				row := [2]int64{rnd.Int63n(1 << 20), rnd.Int63n(1 << 20)}
+				appendInteger(t, bat.Vecs[0], row[0], false, proc.Mp())
+				appendInteger(t, bat.Vecs[1], row[1], false, proc.Mp())
+				if !seen[row] {
+					seen[row] = true
+					want = append(want, row)
+				}
+			}
+			bat.SetRowCount(8192)
+			_, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat)
+			require.NoError(t, err)
+			bat.Clean(proc.Mp())
+		}
+		matrix, ok := arg.ctr.keys.(*bitMatrix)
+		require.True(t, ok, "pairs start as a bit matrix")
+		require.NotNil(t, matrix.packed, "sparse pairs move to packed keys")
+		_, tables := setTables(arg.ctr.keys)
+		require.Equal(t, 4, tables)
+		require.Equal(t, uint64(len(want)), keyCount(&arg.ctr))
+		var got [][2]int64
+		for _, bat := range arg.ctr.bats {
+			sources := vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0])
+			targets := vector.MustFixedColNoTypeCheck[int64](bat.Vecs[1])
+			for i := range bat.RowCount() {
+				got = append(got, [2]int64{sources[i], targets[i]})
 			}
 		}
 		require.Equal(t, want, got)
@@ -279,6 +336,11 @@ func TestMergeCTEDistinctRepeatedRowsKeepTableSmall(t *testing.T) {
 				}
 				bat.SetRowCount(8192)
 				require.NoError(t, arg.ctr.initHashTable(proc, bat.Vecs))
+				if _, ok := arg.ctr.keys.(*bitMatrix); ok {
+					arg.ctr.keys.free()
+					arg.ctr.keys = nil
+					usePackedPairs(t, arg, proc, oids)
+				}
 				empty, _ := setTables(arg.ctr.keys)
 				for range 2 {
 					_, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat)
@@ -307,6 +369,9 @@ func TestMergeCTEDistinctRepeatedRowsKeepTableSmall(t *testing.T) {
 
 // setTables returns the memory and the number of the tables of a key set.
 func setTables(keys keySet) (int64, int) {
+	if matrix, ok := keys.(*bitMatrix); ok && matrix.packed != nil {
+		keys = matrix.packed
+	}
 	switch keys := keys.(type) {
 	case *intKeys:
 		return keys.set.tableSize(), len(keys.set.tables)
@@ -517,6 +582,7 @@ func TestMergeCTEDistinctOneWorkerNeverSplits(t *testing.T) {
 	arg := NewArgument().WithNodeCnt(1).WithDistinct(true).WithWorkers(1)
 	stopWorkersOnFailure(t, arg)
 	require.NoError(t, arg.Prepare(proc))
+	usePackedPairs(t, arg, proc, []types.T{types.T_int64, types.T_int64})
 	for round := range 4 {
 		bat := batch.NewWithSize(2)
 		for c := range bat.Vecs {
