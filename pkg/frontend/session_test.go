@@ -44,6 +44,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -1490,4 +1491,50 @@ func TestTempTableCleanupPreservesReplacement(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "replacement", got)
 	require.Equal(t, uint64(2), ses.GetTempTableVersion())
+}
+
+func TestSelectIntoCaptureAcrossBatches(t *testing.T) {
+	ses := &Session{}
+	exec := &ExecCtx{reqCtx: t.Context(), stmt: &tree.Select{Select: &tree.SelectClause{IntoVars: []*tree.VarExpr{{Name: "x"}}}}}
+	capture := ses.GetOutputCallback(exec)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	b := batch.NewWithSize(1)
+	defer b.Clean(mp)
+	var err error
+	b.Vecs[0], err = vector.NewConstFixed(types.T_int64.ToType(), int64(8), 1, mp)
+	require.NoError(t, err)
+	b.SetRowCount(1)
+	require.NoError(t, capture(nil, nil))
+	require.NoError(t, capture(b, nil))
+	require.Equal(t, []any{int64(8)}, exec.intoResult.row)
+	require.True(t, moerr.IsMoErrCode(capture(b, nil), moerr.ErrSelectIntoRows))
+	next := ses.GetOutputCallback(exec)
+	require.Nil(t, exec.intoResult.row)
+	require.NoError(t, next(b, nil))
+}
+
+func TestSelectIntoCaptureRetainsExpressionTypes(t *testing.T) {
+	ses := &Session{}
+	exec := &ExecCtx{reqCtx: t.Context(), stmt: &tree.Select{Select: &tree.SelectClause{
+		IntoVars: []*tree.VarExpr{{Name: "str"}, {Name: "dec"}},
+	}}}
+	capture := ses.GetOutputCallback(exec)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	b := batch.NewWithSize(2)
+	defer b.Clean(mp)
+	textType := types.T_varchar.ToType()
+	textType.Charset = types.CharsetBinary
+	decType := types.New(types.T_decimal64, 8, 2)
+	var err error
+	b.Vecs[0], err = vector.NewConstBytes(textType, []byte("A"), 1, mp)
+	require.NoError(t, err)
+	b.Vecs[1], err = vector.NewConstFixed(decType, types.Decimal64(125), 1, mp)
+	require.NoError(t, err)
+	b.SetRowCount(1)
+	require.NoError(t, capture(b, nil))
+	require.Equal(t, []any{[]byte("A"), "1.25"}, exec.intoResult.row)
+	require.Equal(t, textType, exec.intoResult.types[0])
+	require.Equal(t, decType, exec.intoResult.types[1])
 }

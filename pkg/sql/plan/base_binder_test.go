@@ -1340,6 +1340,23 @@ func TestBindFuncExprImplByAstExpr_IntervalDisambiguation(t *testing.T) {
 	})
 }
 
+func TestCharUsingEnablesQueryWarnings(t *testing.T) {
+	for _, tc := range []struct {
+		sql   string
+		count uint32
+	}{
+		{"select hex(char(65,255,66 using utf8mb4))", 1},
+		{"select hex(convert(char(65,255,66) using utf8mb4))", 1},
+		{"select hex(char(65,255,66))", 0},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			p, err := buildSingleStmt(NewMockOptimizer(false), t, tc.sql)
+			require.NoError(t, err)
+			require.Equal(t, tc.count, p.GetQuery().GetWarningExpressionCount())
+		})
+	}
+}
+
 func TestBindUnixTimestampPrecision(t *testing.T) {
 	for _, oid := range []types.T{types.T_timestamp, types.T_datetime} {
 		for scale := int32(0); scale <= 6; scale++ {

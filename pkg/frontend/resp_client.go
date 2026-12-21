@@ -33,7 +33,7 @@ func setResponse(ses *Session, isLastStmt bool, rspLen uint64) *Response {
 }
 
 // recordLastFoundRows publishes the count for a successfully returned result
-// set. Status, diagnostic, and failed statements leave the preceding value
+// set or SELECT INTO. Other status, diagnostic, and failed statements leave the value
 // untouched. The process copy serves a following statement in the same
 // multi-statement request; the session copy seeds the next request.
 func recordLastFoundRows(ses *Session, execCtx *ExecCtx) {
@@ -56,6 +56,10 @@ func statementFoundRows(execCtx *ExecCtx, result *MysqlResultSet) (uint64, bool)
 	stmt, proc := execCtx.stmt, execCtx.proc
 	if _, call := stmt.(*tree.CallStmt); call {
 		return proc.FoundRowsForResult(0), proc.FoundRowsRecorded()
+	}
+	// SELECT INTO sends an OK packet but still updates FOUND_ROWS().
+	if sel, ok := stmt.(*tree.Select); ok && len(sel.IntoVariables()) > 0 && execCtx.runResult != nil {
+		return proc.FoundRowsForResult(execCtx.runResult.AffectRows), true
 	}
 	if stmt.StmtKind().OutputType() != tree.OUTPUT_RESULT_ROW || isDiagnosticsStatement(stmt) {
 		return 0, false

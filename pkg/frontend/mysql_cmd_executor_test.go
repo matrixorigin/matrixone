@@ -123,11 +123,14 @@ func TestDoComQueryPrepareMultiReplacesPreviousDiagnostics(t *testing.T) {
 	err := doComQuery(ses, execCtx, &UserInput{sql: "prepare __mo_stmt_1 from select 1; select 2"})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "prepare multi statements")
-	ses.appendErrorDiagnostic(1235, err.Error())
+	code, state, message := RewriteError(err, ses.GetUserName())
+	require.Equal(t, uint16(moerr.ER_PARSE_ERROR), code)
+	require.Equal(t, "42000", state)
+	ses.appendErrorDiagnostic(code, message)
 
 	info := ses.diagnosticsSnapshot()
 	require.Equal(t, 1, info.length())
-	require.Equal(t, uint16(1235), info.records[0].Code)
+	require.Equal(t, uint16(1064), info.records[0].Code)
 	require.NotContains(t, info.records[0].Message, "stale diagnostic marker")
 }
 
