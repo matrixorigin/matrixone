@@ -658,35 +658,59 @@ func TestMergeCTEBitMatrixMoveFitsWherePackedFits(t *testing.T) {
 	}
 }
 
-// The values of a column double before a unit is numbered: the matrix moves
-// before they do when the move would then hold too much. Five sources over
-// many targets, then single rows, NULL sources and source 0 again, through
-// 137 batches; the last row is the 434,175th target, which doubles the values
-// of the targets. With and without it, packed keys alone and the bit matrix
-// fit in 80 MiB of statement memory and account, and keep every pair once.
-func TestMergeCTEBitMatrixValuesGrowFitWherePackedFits(t *testing.T) {
-	needExactHash(t)
-	rows := func(start int64) (rows [][2]int64) {
+// fiveSources gives the pairs of a review's input: five sources over many
+// targets for dense batches, single rows for eight batches, NULL sources for
+// twelve, then source 0 again, the targets going on from first. From row
+// tail on, the pairs are tail(i).
+func fiveSources(dense, first, tailRow int64, tail func(i int64) [2]int64) func(start int64) [][2]int64 {
+	return func(start int64) (rows [][2]int64) {
 		for i := start; i < start+8192; i++ {
 			switch b := i / 8192; {
-			case b < 80:
+			case tailRow >= 0 && i >= tailRow:
+				rows = append(rows, tail(i))
+			case b < dense:
 				rows = append(rows, [2]int64{i % 5, i / 5})
-			case b < 88:
+			case b < dense+8:
 				rows = append(rows, [2]int64{i, 0})
-			case b < 100:
-				rows = append(rows, [2]int64{nullPair, i - 88*8192})
+			case b < dense+20:
+				rows = append(rows, [2]int64{nullPair, i - (dense+8)*8192})
 			default:
-				rows = append(rows, [2]int64{0, i - 84*8192})
+				rows = append(rows, [2]int64{0, i - first})
 			}
 		}
 		return rows
 	}
-	for _, n := range []int64{137*8192 - 1, 137 * 8192} {
+}
+
+// The values of a column grow only after the check of what their growth adds
+// to a move: 137 batches whose last row is the 434,175th target, which doubles
+// the values of the targets, with and without that row, in 80 MiB of
+// statement memory and account. Packed keys alone and the bit matrix fit and
+// keep every pair once.
+//
+// The check counts the numbers the unit added, not its rows: with a last pair
+// that is new but of known values, the matrix needs no move, and fits in 76
+// MiB.
+//
+// Packed keys keep the pairs with a NULL in a table of their own: the cost of
+// a move is weighed against both tables. With 173 batches and 96 or 97 rows of
+// new sources of target 434,175, the matrix fits in 80 MiB.
+func TestMergeCTEBitMatrixValuesGrowFitWherePackedFits(t *testing.T) {
+	needExactHash(t)
+	run := func(limit uint64, rows func(int64) [][2]int64, n int64) {
 		for _, matrix := range []bool{false, true} {
-			_, kept, err := accountedPairs(t, 80<<20, 80<<20, matrix, rows, n)
+			_, kept, err := accountedPairs(t, limit, int64(limit), matrix, rows, n)
 			require.NoError(t, err, "%d rows, matrix %v", n, matrix)
 			require.Equal(t, int(n), kept)
 		}
+	}
+	const n = 137 * 8192
+	for _, rows := range []int64{n - 1, n} {
+		run(80<<20, fiveSources(80, 84*8192, -1, nil), rows)
+	}
+	run(76<<20, fiveSources(80, 84*8192, n-1, func(int64) [2]int64 { return [2]int64{1, 434174} }), n)
+	for _, rows := range []int64{173*8192 + 96, 173*8192 + 97} {
+		run(80<<20, fiveSources(125, 120*8192, 173*8192, func(i int64) [2]int64 { return [2]int64{i, 434175} }), rows)
 	}
 }
 

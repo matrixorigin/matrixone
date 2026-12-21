@@ -80,6 +80,9 @@ type bitMatrix struct {
 	spare    []uint64
 	words    int64
 	pairs    int64
+	// nullPairs counts the pairs with a NULL, which packed keys keep in a
+	// table of their own.
+	nullPairs int64
 	// maxNumbers is the most numbers a column can have: its values must fit
 	// in one allocation.
 	maxNumbers uint64
@@ -94,8 +97,11 @@ type numbering struct {
 	iterator hashmap.Iterator
 	key      [1]*vector.Vector
 	// values[n] is the value numbered n, as the bits of its type.
-	values  []uint64
+	values []uint64
+	// numbers holds the numbers of the rows of the last unit, and next the
+	// count of numbers before it.
 	numbers [hashmap.UnitLimit]uint64
+	next    uint64
 }
 
 // bitMatrixMinRoom is the least memory left to an operator with an allocation
@@ -161,22 +167,27 @@ func (k *bitMatrix) insert(vecs []*vector.Vector, start, n int, inserted *bitmap
 	if k.packed != nil {
 		return k.packed.insert(vecs, start, n, inserted)
 	}
-	// The values of a column grow before the unit is numbered, by as much as
-	// its rows could ask for. Move before they do if that leaves the matrix
-	// too sparse: the move keeps them.
-	if grow := k.columns[0].growth(n, k.maxNumbers) + k.columns[1].growth(n, k.maxNumbers); grow > 0 && k.sparse(0, grow) {
+	sources, err := k.columns[0].number(vecs[0], start, n)
+	if err != nil {
+		return err
+	}
+	targets, err := k.columns[1].number(vecs[1], start, n)
+	if err != nil {
+		return err
+	}
+	// The values of the new numbers are kept only after a check of what they
+	// add, as the move keeps them. Until then the matrix can still move and
+	// give the unit to packed keys.
+	if grow := k.columns[0].growth(k.maxNumbers) + k.columns[1].growth(k.maxNumbers); grow > 0 && k.sparse(0, grow) {
 		if err := k.convert(); err != nil {
 			return err
 		}
 		return k.packed.insert(vecs, start, n, inserted)
 	}
-	sources, err := k.columns[0].number(vecs[0], start, n, k.mp, k.maxNumbers)
-	if err != nil {
-		return err
-	}
-	targets, err := k.columns[1].number(vecs[1], start, n, k.mp, k.maxNumbers)
-	if err != nil {
-		return err
+	for c := range k.columns {
+		if err := k.columns[c].keep(vecs[c], start, k.mp, k.maxNumbers); err != nil {
+			return err
+		}
 	}
 	if count := int(k.columns[0].table.GroupCount()) + 1; count > len(k.rows) {
 		// The directories grow as GrowAnalyticSlice grows them: at least
@@ -210,6 +221,9 @@ func (k *bitMatrix) insert(vecs []*vector.Vector, start, n int, inserted *bitmap
 		if bit := uint64(1) << (target % 64); row[word]&bit == 0 {
 			row[word] |= bit
 			k.pairs++
+			if source == 0 || target == 0 {
+				k.nullPairs++
+			}
 			inserted.Add(uint64(start + i))
 		}
 	}
@@ -267,8 +281,18 @@ func (k *bitMatrix) sparse(words, bytes int64) bool {
 	if total <= bitMatrixFloor {
 		return false
 	}
-	packed := int64(hashtable.EstimateStringHashMapSize(uint64(k.pairs)))
+	packed := k.packedBytes()
 	return total > packed/2 || k.moveCost()+8*words+bytes > packed/8
+}
+
+// packedBytes is the size of the tables of packed keys grown for the pairs:
+// one for the pairs without NULL, one for those with.
+func (k *bitMatrix) packedBytes() int64 {
+	size := hashtable.EstimateStringHashMapSize(uint64(k.pairs - k.nullPairs))
+	if k.nullPairs > 0 {
+		size += hashtable.EstimateStringHashMapSize(uint64(k.nullPairs))
+	}
+	return int64(size)
 }
 
 // moveCost is the most the move to packed keys holds besides them while it
@@ -469,32 +493,42 @@ func (k *bitMatrix) freeMatrix() {
 }
 
 // number returns the numbers of the values of rows start.. of vec, numbering
-// the new ones. There must be room for n more numbers below limit.
-func (c *numbering) number(vec *vector.Vector, start, n int, mp *mpool.MPool, limit uint64) ([]uint64, error) {
+// the new ones. keep keeps their values.
+func (c *numbering) number(vec *vector.Vector, start, n int) ([]uint64, error) {
 	c.key[0] = vec
-	next := c.table.GroupCount()
+	c.next = c.table.GroupCount()
 	values, notNull, err := c.iterator.Insert(start, n, c.key[:])
 	c.key[0] = nil
 	if err != nil {
 		return nil, err
 	}
-	if count := int(c.table.GroupCount()) + 1; count > len(c.values) {
-		data, err := mp.ReallocZero(types.EncodeSlice(c.values), 8*c.grown(count, limit), true)
-		if err != nil {
-			return nil, err
-		}
-		c.values = types.DecodeSlice[uint64](data)
-	}
 	numbers := c.numbers[:n]
 	for i, value := range values {
 		// The value of a NULL row is not a number.
 		numbers[i] = value * uint64(notNull[i])
-		if numbers[i] > next {
+	}
+	return numbers, nil
+}
+
+// keep keeps the values of the numbers that the last unit, rows start.. of
+// vec, added. There must be room for them below limit.
+func (c *numbering) keep(vec *vector.Vector, start int, mp *mpool.MPool, limit uint64) error {
+	count := c.table.GroupCount()
+	if int(count)+1 > len(c.values) {
+		data, err := mp.ReallocZero(types.EncodeSlice(c.values), 8*c.grown(int(count)+1, limit), true)
+		if err != nil {
+			return err
+		}
+		c.values = types.DecodeSlice[uint64](data)
+	}
+	// Within the unit, a new value gets the next number.
+	for i, next := 0, c.next; next < count; i++ {
+		if c.numbers[i] > next {
 			next++
 			c.values[next] = rawValue(vec, start+i)
 		}
 	}
-	return numbers, nil
+	return nil
 }
 
 // grown is the length the values grow to for count numbers: at least twice
@@ -503,9 +537,9 @@ func (c *numbering) grown(count int, limit uint64) int {
 	return min(max(count, 2*len(c.values)), int(limit))
 }
 
-// growth is the most bytes the values grow by when n more rows are numbered.
-func (c *numbering) growth(n int, limit uint64) int64 {
-	count := int(c.table.GroupCount()) + n + 1
+// growth is the bytes the values grow by to keep the numbers of the last unit.
+func (c *numbering) growth(limit uint64) int64 {
+	count := int(c.table.GroupCount()) + 1
 	if count <= len(c.values) {
 		return 0
 	}
