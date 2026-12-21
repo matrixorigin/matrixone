@@ -6140,3 +6140,33 @@ func TestDatetimeExactSecondWireRowsKeepDeclaredScale(t *testing.T) {
 		})
 	}
 }
+
+func TestWireColumnLabel(t *testing.T) {
+	proto := &MysqlProtocolImpl{io: NewIOPackage(true)}
+	alias := strings.Repeat("猫", 256)
+	prefix := strings.Repeat("a", 254)
+	for _, tc := range []struct{ label, want string }{
+		{alias, alias},
+		{prefix + "猫" + strings.Repeat("b", 300), prefix},
+		{strings.Repeat("1,", 1500), strings.Repeat("1,", 127) + "1"},
+	} {
+		col := &MysqlColumn{}
+		col.SetName(tc.label)
+		col.SetOrgName(tc.label)
+		for _, cmd := range []int{int(COM_QUERY), int(COM_STMT_PREPARE)} {
+			data := proto.makeColumnDefinition41Payload(col, cmd)[HeaderOffset:]
+			pos := 0
+			for i := 0; i < 4; i++ {
+				readPrepareLenEncString(t, data, &pos)
+			}
+			for i := 0; i < 2; i++ {
+				if got := readPrepareLenEncString(t, data, &pos); got != tc.want {
+					t.Fatalf("got %q, want %q", got, tc.want)
+				}
+			}
+			if col.Name() != tc.label || col.OrgName() != tc.label {
+				t.Fatal("modified column metadata")
+			}
+		}
+	}
+}
