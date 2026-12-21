@@ -1,0 +1,263 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sqlintegration
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/stretchr/testify/require"
+)
+
+// A start predicate of ANY SHORTEST with a subquery sees the properties of the
+// start, as in a fixed-length pattern: a table the subquery declares does not
+// hide it, a name in the subquery does not reach a column that is no property,
+// and a path that no edge can take still binds it.
+func TestGraphTableAnyShortestStartFilterScope(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		conn := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		defer cleanupSQLIntegration(t, cn, "drop database if exists pgq_start_scope")
+		pgExec(t, ctx, conn, "create database pgq_start_scope", "use pgq_start_scope",
+			"create table node (id bigint primary key, name varchar(8), secret int)", "insert into node values (1, 'a', 10), (2, 'b', 20)",
+			"create table link (id int primary key, src bigint, dst bigint)", "insert into link values (1, 1, 2), (2, 2, 1)",
+			"create property graph net vertex tables (node as node key (id) label node properties (id, name)) edge tables "+
+				"(link as link key (id) source key (src) references node (id) destination key (dst) references node (id) label link no properties)",
+			"create table firm (id bigint primary key)", "insert into firm values (1)",
+			"create table human (id bigint primary key)", "insert into human values (5)",
+			"create table owns (id int primary key, src bigint, dst bigint)", "insert into owns values (1, 5, 1)",
+			"create property graph estate vertex tables (firm as firm key (id) label firm properties (id), human as human key (id) label human properties (id)) edge tables "+
+				"(owns as owns key (id) source key (src) references human (id) destination key (dst) references firm (id) label owns no properties)")
+		const shortest, fixed = "any shortest (a %s)-[is link]->*(b)", "(a %s)-[is link]->{0,2}(b)"
+
+		// A table of the subquery does not hide the start, whatever its alias.
+		for _, alias := range []string{"x", "`start vertex`", "`start filter`", "start", "start_1"} {
+			require.Equal(t, []string{"1|1", "1|2"}, graphRows(t, ctx, conn, "select * from graph_table(net match any shortest (a where exists (select 1 from node as "+
+				alias+" where a.id = 1))-[is link]->*(b) columns (a.id as a, b.id as b)) order by a, b"), alias)
+		}
+		require.Equal(t, []string{"1|1", "1|2"}, graphRows(t, ctx, conn, "select * from graph_table(net match any shortest "+
+			"(a where a.id in (select src from link where id = 1 and dst = a.id + 1))-[is link]->*(b) columns (a.id as a, b.id as b)) order by a, b"))
+		// Beside a condition without a subquery, which still limits the search.
+		require.Equal(t, []string{"1|1", "1|2"}, graphRows(t, ctx, conn, "select * from graph_table(net match any shortest (a where a.id <= 2 and "+
+			"exists (select 1 from node as `start vertex` where a.id = 1))-[is link]->*(b) columns (a.id as a, b.id as b)) order by a, b"))
+		_, err = conn.ExecContext(ctx, "select * from graph_table(estate match any shortest (a is firm where a.id = 1 and exists (select 1 from missing_table))-[is owns]->+(b) columns (a.id as a))")
+		require.ErrorContains(t, err, "missing_table")
+		// The same holds for a condition of the graph predicate.
+		require.Equal(t, []string{"1|1", "1|2"}, graphRows(t, ctx, conn, "select * from graph_table(net match any shortest (a)-[is link]->*(b) "+
+			"where exists (select 1 from node as `start vertex` where a.id = 1) columns (a.id as a, b.id as b)) order by a, b"))
+
+		for _, pattern := range []string{shortest, fixed} {
+			// A name in the subquery does not reach a column that is no property.
+			for column, predicate := range map[string]string{"name": "name = 'a'", "secret": "secret = 10"} {
+				_, err := conn.ExecContext(ctx, "select * from graph_table(net match "+fmt.Sprintf(pattern, "where exists (select 1 from link l where "+predicate+")")+" columns (a.id as a))")
+				require.ErrorContains(t, err, "column "+column+" does not exist", pattern)
+			}
+			// A path no edge can take still binds the predicate.
+			_, err := conn.ExecContext(ctx, "select * from graph_table(estate match "+fmt.Sprintf(strings.Replace(pattern, "link", "owns", 1), "is firm where exists (select 1 from missing_table)")+
+				" columns (a.id as a))")
+			require.ErrorContains(t, err, "missing_table", pattern)
+			// Its subqueries keep the names of their outputs.
+			for _, predicate := range []string{"where (select a.id order by id) = 1", "where (select a.id as id order by id) = 1",
+				"where exists (select 1 from (select a.id) t where t.id = 1)", "where (select a.id union all select 0 order by id desc limit 1) = 1"} {
+				query := "select distinct a, b from graph_table(net match " + fmt.Sprintf(pattern, predicate) + " columns (a.id as a, b.id as b)) order by a, b"
+				require.Equal(t, []string{"1|1", "1|2"}, graphRows(t, ctx, conn, query), query)
+			}
+			_, err = conn.ExecContext(ctx, "select * from graph_table(net match "+fmt.Sprintf(pattern, "where exists (select a.id, t.n as id from (select 2 as n) t order by id)")+" columns (a.id as a))")
+			require.ErrorContains(t, err, "ambiguous", pattern)
+		}
+
+		// A subquery that reads the enclosing query through a subquery of its
+		// own fails as in a pattern without a quantifier, and as in plain SQL
+		// over a derived table.
+		for _, pattern := range []string{"any shortest (a %s)-[is link]->*(b)", "any shortest (a %s)-[is link]->{1,1}(b)", "(a %s)-[is link]->{1,1}(b)"} {
+			for _, predicate := range []string{"where exists (select 1 from link r where r.dst = o.id and r.src = a.id)", "where a.id in (select src from link r where r.dst = o.id)"} {
+				query := "select o.id, (select count(*) from graph_table(net match " + fmt.Sprintf(pattern, predicate) + " columns (a.id as a)) g) from node o order by o.id"
+				_, err := conn.ExecContext(ctx, query)
+				require.ErrorContains(t, err, "derived correlation has no capture", query)
+			}
+		}
+		_, err = conn.ExecContext(ctx, "select o.id, (select count(*) from (select a.id from node a where exists (select 1 from link r where r.dst = o.id and r.src = a.id)) g) from node o")
+		require.ErrorContains(t, err, "derived correlation has no capture")
+		// A subquery that reads the enclosing query directly works.
+		require.Equal(t, []string{"1|4", "2|0"}, graphRows(t, ctx, conn, "select o.id, (select count(*) from graph_table(net match any shortest (a where "+
+			"exists (select 1 where o.id = 1))-[is link]->*(b) columns (a.id as a)) g) from node o order by o.id"))
+
+		// A subquery that binds on its own limits where the search starts, so a
+		// search within the depth limit stays within it.
+		pgExec(t, ctx, conn, "create table chain (id bigint primary key, src bigint, dst bigint)", "insert into chain values (1, 1, 2), (2, 2, 3)",
+			"create property graph line vertex tables (node as node key (id) label node properties (id)) edge tables "+
+				"(chain as link key (id) source key (src) references node (id) destination key (dst) references node (id) label link no properties)",
+			"insert into node values (3, 'c', 30)", "set cte_max_recursion_depth = 1")
+		for _, predicate := range []string{"a.id = 2", "a.id in (select 2)", "a.id = (select max(src) from chain)", "a.id = 2 and exists (select 1 from chain r where r.src = a.id)"} {
+			require.Equal(t, []string{"2"}, graphRows(t, ctx, conn, "select count(*) from graph_table(line match any shortest (a where "+predicate+")-[is link]->*(b) columns (a.id as a)) g"), predicate)
+		}
+		// Also with a parameter of a prepared statement.
+		for _, start := range []int{2, 3} {
+			require.Equal(t, []string{fmt.Sprint(4 - start)}, graphRows(t, ctx, conn, "select count(*) from graph_table(line match any shortest (a where a.id in (select ?))-[is link]->*(b) columns (a.id as a)) g", start))
+		}
+		pgExec(t, ctx, conn, "set cte_max_recursion_depth = 1000", "delete from node where id = 3")
+
+		// A path no edge can take binds every condition, as a pattern without a
+		// quantifier does: one that reads the start, one that fails on its own,
+		// and one the search would take.
+		for _, predicate := range []string{"exists (select 1 from owns r where r.dst = a.id and r.no_such_column = 1)", "a.id in (select no_such_column from owns)",
+			"a.id = 1 and a.id in (select no_such_column from owns)", "a.id = (select 1, 2)"} {
+			for _, where := range []string{"(a is firm where %s)-[is owns]->{1,1}(b)", "(a is firm)-[is owns]->{1,1}(b) where %s"} {
+				_, plain := conn.ExecContext(ctx, "select * from graph_table(estate match "+fmt.Sprintf(where, predicate)+" columns (a.id as a))")
+				require.Error(t, plain, predicate)
+				_, err := conn.ExecContext(ctx, "select * from graph_table(estate match any shortest "+fmt.Sprintf(where, predicate)+" columns (a.id as a))")
+				require.EqualError(t, err, plain.Error(), predicate)
+			}
+		}
+
+		// The predicate takes no round of the recursion.
+		pgExec(t, ctx, conn, "set cte_max_recursion_depth = 1")
+		require.Equal(t, []string{"4"}, graphRows(t, ctx, conn, "select count(*) from graph_table(net match any shortest (a where exists (select 1))-[is link]->+(b) columns (a.id as a)) g"))
+		pgExec(t, ctx, conn, "set cte_max_recursion_depth = 0")
+		require.Equal(t, []string{"2"}, graphRows(t, ctx, conn, "select count(*) from graph_table(net match any shortest (a where exists (select 1))-[is link]->{1,1}(b) columns (a.id as a)) g"))
+		pgExec(t, ctx, conn, "set cte_max_recursion_depth = 1000")
+
+		// A property reads its stored value: the labels of the ENUM are the
+		// reverse of their numbers.
+		pgExec(t, ctx, conn, "create table colors (id bigint primary key, shade enum('2','1'))", "insert into colors values (1, '2'), (2, '1')",
+			"create table hues (id bigint primary key, src bigint, dst bigint)", "insert into hues values (1, 1, 2), (2, 2, 1)",
+			"create property graph bright vertex tables (colors as node key (id) label node properties (id, shade)) edge tables "+
+				"(hues as link key (id) source key (src) references node (id) destination key (dst) references node (id) label link no properties)")
+		enum := func(match string) []string {
+			return graphRows(t, ctx, conn, "select a, b from graph_table(bright match "+match+" columns (a.id as a, b.id as b)) g order by a, b")
+		}
+		// A condition without a subquery reads the stored value, also beside
+		// one with a subquery, in the element pattern or the graph predicate.
+		for _, match := range []string{"any shortest (a where cast(a.shade as unsigned) = 1)-[is link]->%s(b)",
+			"any shortest (a where cast(a.shade as unsigned) = 1 and exists (select 1))-[is link]->%s(b)",
+			"any shortest (a where exists (select 1))-[is link]->%s(b) where cast(a.shade as unsigned) = 1",
+			"any shortest (a)-[is link]->%s(b) where cast(a.shade as unsigned) = 1 and exists (select 1)",
+			"any shortest (a where cast(a.shade as unsigned) = (select 1))-[is link]->%s(b)",
+			"any shortest (a where cast(a.shade as unsigned) in (select 1 union all select 3))-[is link]->%s(b)"} {
+			require.Equal(t, []string{"1|2"}, enum(fmt.Sprintf(match, "{1,1}")), match)
+			require.Equal(t, []string{"1|1", "1|2"}, enum(fmt.Sprintf(match, "*")), match)
+		}
+		// A subquery that binds on its own leaves the columns as they are.
+		require.Equal(t, []string{"1|1", "2|2"}, graphRows(t, ctx, conn, "select distinct a, s from graph_table(bright match any shortest (a where exists (select 1))"+
+			"-[is link]->{1,1}(b) columns (a.id as a, cast(a.shade as unsigned) as s)) g order by a"))
+		// One that reads the start is evaluated where a pattern without a
+		// quantifier evaluates it, and gives its answer.
+		const inSubquery = "exists (select 1 where cast(a.shade as unsigned) = 1)"
+		plain := enum("(a where " + inSubquery + ")-[is link]->{1,1}(b)")
+		require.Len(t, plain, 1)
+		require.Equal(t, plain, enum("any shortest (a where "+inSubquery+")-[is link]->{1,1}(b)"))
+		start := strings.Split(plain[0], "|")[0]
+		require.Equal(t, []string{start + "|1", start + "|2"}, enum("any shortest (a where "+inSubquery+")-[is link]->*(b)"))
+
+		// A nested GRAPH_TABLE does not bind the variables of this one: e.src
+		// reads the enclosing query, not the end vertex.
+		require.Equal(t, []string{"1|2", "2|0"}, graphRows(t, ctx, conn, "select e.src, (select count(*) from graph_table(net match any shortest (a where exists "+
+			"(select 1 from graph_table(net match (u) where exists (select 1 where e.src = 1) columns (u.id as z)) q))-[is link]->{1,1}(e) columns (a.id as a)) g) "+
+			"from (select id as src from node) e order by 1"))
+
+		// Two such paths, of which one has no edge to take.
+		impossible := "select * from graph_table(estate match any shortest (a is firm where exists (select 1 %s))-[is owns]->+(b), " +
+			"any shortest (c is human where exists (select 1 %s))-[is owns]->+(d) columns (a.id as a))"
+		require.Empty(t, graphRows(t, ctx, conn, fmt.Sprintf(impossible, "", "")))
+		_, err = conn.ExecContext(ctx, fmt.Sprintf(impossible, "", "from missing_table"))
+		require.ErrorContains(t, err, "missing_table")
+	})
+}
+
+// A subquery of a start condition binds as written also when the search takes
+// it: it reads a CTE of the enclosing query, not a table of that name, and a
+// view or a table without the privilege the same as elsewhere.
+func TestGraphTableAnyShortestStartFilterNames(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		const database, role, user, password = "pgq_start_names", "pgq_start_names_role", "pgq_start_names_user", "PgqStart01"
+		port := cn.GetServiceConfig().CN.Frontend.Port
+		conn := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
+		defer cleanupSQLIntegration(t, cn, "drop user if exists "+user, "drop role if exists "+role, "drop database if exists "+database)
+		pgExec(t, ctx, conn, "create database "+database, "use "+database,
+			"create table node (id bigint primary key, secret int)", "insert into node values (1, 10), (2, 20), (3, 30)",
+			"create table link (id int primary key, src bigint, dst bigint)", "insert into link values (1, 1, 2), (2, 2, 3)",
+			"create property graph net vertex tables (node as node key (id) label node properties (id)) edge tables "+
+				"(link as link key (id) source key (src) references node (id) destination key (dst) references node (id) label link no properties)",
+			"create table t (id bigint)", "insert into t values (1)",
+			"create view v as select id from node where id = 3",
+			"create table secret (id bigint)", "insert into secret values (2)",
+			"create table other (id bigint, secret int)", "insert into other values (1, 10)")
+		paths := func(q graphQuerier, with, predicate string) (shortest, plain []string) {
+			query := with + " select distinct a, b from graph_table(net match %s columns (a.id as a, b.id as b)) g order by a, b"
+			shortest = graphRows(t, ctx, q, fmt.Sprintf(query, "any shortest (a where "+predicate+")-[is link]->*(b)"))
+			plain = graphRows(t, ctx, q, fmt.Sprintf(query, "(a where "+predicate+")-[is link]->{0,2}(b)"))
+			return shortest, plain
+		}
+		for _, tc := range []struct {
+			with, predicate string
+			want            []string
+		}{
+			// A CTE hides the table t, which binds on its own.
+			{"with t as (select 2 as id)", "a.id in (select id from t)", []string{"2|2", "2|3"}},
+			{"with t as (select 2 as id)", "a.id = (select max(id) from t)", []string{"2|2", "2|3"}},
+			// A CTE of no table name does not bind on its own.
+			{"with only_cte as (select 2 as id)", "a.id in (select id from only_cte)", []string{"2|2", "2|3"}},
+			{"", "a.id in (select id from t)", []string{"1|1", "1|2", "1|3"}},
+			{"", "a.id in (select id from v)", []string{"3|3"}},
+		} {
+			shortest, plain := paths(conn, tc.with, tc.predicate)
+			require.Equal(t, tc.want, shortest, tc.predicate)
+			require.Equal(t, tc.want, plain, tc.predicate)
+		}
+
+		// A CTE without the column does not let a name of the subquery reach a
+		// column of the start that is no property.
+		for _, with := range []string{"with other as (select 1 as x)", "with node as (select 1 as x)"} {
+			query := with + " select * from graph_table(net match %s columns (a.id as a)) g"
+			predicate := "exists (select 1 from other where secret = 10)"
+			if strings.Contains(with, "node") {
+				predicate = "exists (select 1 from node where secret = 10)"
+			}
+			_, plainErr := conn.ExecContext(ctx, fmt.Sprintf(query, "(a where "+predicate+")-[is link]->{0,2}(b)"))
+			require.ErrorContains(t, plainErr, "secret", with)
+			_, err := conn.ExecContext(ctx, fmt.Sprintf(query, "any shortest (a where "+predicate+")-[is link]->*(b)"))
+			require.EqualError(t, err, plainErr.Error(), with)
+		}
+
+		// A table without the privilege fails as in a pattern without a
+		// quantifier; the others pass.
+		pgExec(t, ctx, conn, "create role "+role, "create user "+user+" identified by '"+password+"' default role "+role,
+			"grant connect on account * to "+role, "grant select on property graph "+database+".net to "+role,
+			"grant select on table "+database+".node to "+role, "grant select on table "+database+".link to "+role,
+			"grant select on table "+database+".t to "+role)
+		reader := pgOpen(t, ctx, fmt.Sprintf("sys#%s#%s:%s@tcp(127.0.0.1:%d)/%s", user, role, password, port, database))
+		shortest, plain := paths(reader, "", "a.id in (select id from t)")
+		require.Equal(t, []string{"1|1", "1|2", "1|3"}, shortest)
+		require.Equal(t, shortest, plain)
+		for _, predicate := range []string{"a.id in (select id from secret)", "a.id in (select id from v)"} {
+			query := "select * from graph_table(net match %s columns (a.id as a, b.id as b))"
+			_, plainErr := reader.ExecContext(ctx, fmt.Sprintf(query, "(a where "+predicate+")-[is link]->{0,2}(b)"))
+			require.ErrorContains(t, plainErr, "privilege", predicate)
+			_, err := reader.ExecContext(ctx, fmt.Sprintf(query, "any shortest (a where "+predicate+")-[is link]->*(b)"))
+			require.EqualError(t, err, plainErr.Error(), predicate)
+		}
+	})
+}

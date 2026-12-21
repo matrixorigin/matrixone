@@ -487,14 +487,35 @@ func TestGraphTableAnyShortestPlan(t *testing.T) {
 	require.Equal(t, 3, starts("any shortest (a)-[is reports_to]->*(b) where (a.name = 'x' and b.name = 'y')"))
 	require.Equal(t, 1, starts("any shortest (a)-[is reports_to]->*(b) where b.name = 'y'"))
 	require.Equal(t, 2, starts("any shortest (a where a.name = 'x')-[is reports_to]->+(b)"))
-	// A volatile function and a subquery are evaluated once, at the start.
-	require.Equal(t, 1, starts("any shortest (a where rand() < 0.5 and a.name = 'x')-[is reports_to]->+(b)"))
-	require.Equal(t, 1, starts("any shortest (a where rand() < 0.5 and a.name = 'x')-[is reports_to]-+(b)"))
-	require.Equal(t, 1, starts("any shortest (a where rand() < 0.5 and a.name = 'x')-[is reports_to]->*(b)"))
+	// A volatile function is evaluated once, at the start; the other conditions
+	// also filter the branches.
+	require.Equal(t, 2, starts("any shortest (a where rand() < 0.5 and a.name = 'x')-[is reports_to]->+(b)"))
+	require.Equal(t, 2, starts("any shortest (a where rand() < 0.5 and a.name = 'x')-[is reports_to]-+(b)"))
+	require.Equal(t, 2, starts("any shortest (a where rand() < 0.5 and a.name = 'x')-[is reports_to]->*(b)"))
 	require.Equal(t, 2, starts("any shortest (a)-[is reports_to]->*(b) where rand() < 0.5 and b.name <> 'y'"))
-	for _, where := range []string{
-		"any shortest (a where a.name in (select name from pgq_person limit 10))-[is reports_to]->*(b)",
-		"any shortest (a)-[is reports_to]->*(b) where a.name in (select name from pgq_person limit 10) and b.name <> 'y'",
+	// The conditions beside one with a subquery still limit where it starts.
+	for _, match := range []string{
+		"any shortest (a where a.name = 'x' and exists (select 1 from pgq_person p where p.name = a.name))-[is reports_to]->*(b)",
+		"any shortest (a where exists (select 1 from pgq_person p where p.name = a.name))-[is reports_to]->*(b) where a.name = 'x'",
+		"any shortest (a)-[is reports_to]->*(b) where a.name = 'x' and exists (select 1 from pgq_person p where p.name = a.name)",
+		"any shortest (a where a.name = 'x' and exists (select 1 from pgq_person))-[is reports_to]->*(b)",
+	} {
+		require.Equal(t, 2, starts(match), match)
+	}
+	// A subquery that binds on its own is evaluated once, in the anchor, the
+	// first source of the recursion. One that reads the start is evaluated
+	// after the search, where a pattern without a quantifier evaluates it.
+	for where, anchored := range map[string]bool{
+		"any shortest (a where a.name in (select name from pgq_person limit 10))-[is reports_to]->*(b)":                                                                              true,
+		"any shortest (a)-[is reports_to]->*(b) where a.name in (select name from pgq_person limit 10) and b.name <> 'y'":                                                            true,
+		"any shortest (a where a.name = (select name from pgq_person limit 1))-[is reports_to]->*(b)":                                                                                true,
+		"any shortest (a where rand() < (select 0.5 from pgq_person limit 1))-[is reports_to]->*(b)":                                                                                 true,
+		"any shortest (a where a.name in (select name from (select name from pgq_person order by name limit 100) first_persons))-[is reports_to]->*(b)":                              true,
+		"any shortest (a where a.name in (select name from pgq_person where exists (select 1 from graph_table(org_graph match (u) columns (u.name as n)) g)))-[is reports_to]->*(b)": false,
+		"any shortest (a where exists (select 1 from pgq_person p where p.name = a.name))-[is reports_to]->*(b)":                                                                     false,
+		"any shortest (a)-[is reports_to]->*(b) where exists (select 1 from pgq_person p where p.name = a.name) and b.name <> 'y'":                                                   false,
+		"any shortest (a where a.name in (select p.name from pgq_person p where p.name <> a.name))-[is reports_to]->*(b)":                                                            false,
+		"any shortest (a where exists (select 1 from pgq_person as `start vertex` where a.name = 'x'))-[is reports_to]->*(b)":                                                        false,
 	} {
 		q, cte := search("split_graph", where+" columns (a.name as a, b.name as b)")
 		persons := 0
@@ -504,7 +525,6 @@ func TestGraphTableAnyShortestPlan(t *testing.T) {
 			}
 		}
 		require.Equal(t, 1, persons, where)
-		// The anchor, the first source of the recursion, reads it.
 		inAnchor := false
 		var visit func(id int32)
 		visit = func(id int32) {
@@ -514,7 +534,7 @@ func TestGraphTableAnyShortestPlan(t *testing.T) {
 			}
 		}
 		visit(q.Steps[cte.SourceStep[0]])
-		require.True(t, inAnchor, where)
+		require.Equal(t, anchored, inAnchor, where)
 	}
 }
 
@@ -877,4 +897,41 @@ func TestGraphKeyKept(t *testing.T) {
 	} {
 		require.Equal(t, tc.kept, graphKeyKept(tc.from, tc.to), "%v -> %v", tc.from, tc.to)
 	}
+}
+
+// graphCountingCompiler counts how often a relation is resolved.
+type graphCountingCompiler struct {
+	*MockCompilerContext
+	name     string
+	resolved int
+}
+
+func (c *graphCountingCompiler) Resolve(dbName string, tableName string, snapshot *Snapshot, borrowOutput *TableResolution) (*ObjectRef, *TableDef, error) {
+	if strings.EqualFold(tableName, c.name) {
+		c.resolved++
+	}
+	return c.MockCompilerContext.Resolve(dbName, tableName, snapshot, borrowOutput)
+}
+
+// A start condition with a nested GRAPH_TABLE is planned once at each level:
+// the work grows with the depth, not with a power of it.
+func TestGraphTableAnyShortestNestedStartPlanning(t *testing.T) {
+	compiler := &graphCountingCompiler{MockCompilerContext: newGraphTestCompiler(t, graphEmployeeDDL), name: "org_graph"}
+	registerGraph(t, compiler.MockCompilerContext, graphOrgDecl)
+	nested := func(depth int) string {
+		inner := "select 1"
+		for level := depth; level > 0; level-- {
+			inner = fmt.Sprintf("select 1 from graph_table(org_graph match any shortest (v%d where exists (%s))-[is reports_to]->{1,1}(b%d) columns (v%d.name as z)) t%d",
+				level, inner, level, level, level)
+		}
+		return inner
+	}
+	resolved := func(depth int) int {
+		compiler.resolved = 0
+		_, err := buildGraphPlan(t, compiler, nested(depth))
+		require.NoError(t, err, depth)
+		return compiler.resolved
+	}
+	two, four, eight := resolved(2), resolved(4), resolved(8)
+	require.Equal(t, 2*(four-two), eight-four, "%d, %d, %d", two, four, eight)
 }

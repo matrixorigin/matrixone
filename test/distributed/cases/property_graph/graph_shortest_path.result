@@ -243,6 +243,42 @@ select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->*(y)
 1  ¦  2  ¦  1  𝄀
 1  ¦  2147483647  ¦  2  𝄀
 1  ¦  2147483648  ¦  2
+select * from graph_table(net match any shortest (a where exists (select 1 from node as `start vertex` where a.id = 1))->*(b) columns (a.id as src, b.id as dst)) order by src, dst;
+➤ src[-5,64,0]  ¦  dst[-5,64,0]  𝄀
+1  ¦  1  𝄀
+1  ¦  2  𝄀
+1  ¦  3  𝄀
+1  ¦  4
+select * from graph_table(net match any shortest (a)->*(b) where exists (select 1 from node as `start vertex` where a.id = 1) columns (a.id as src, b.id as dst)) order by src, dst;
+➤ src[-5,64,0]  ¦  dst[-5,64,0]  𝄀
+1  ¦  1  𝄀
+1  ¦  2  𝄀
+1  ¦  3  𝄀
+1  ¦  4
+select * from graph_table(net match any shortest (a where exists (select 1 from link l where name = 'a'))->*(b) columns (a.id as src));
+invalid input: column name does not exist
+create table firm (id bigint primary key);
+create table human (id bigint primary key);
+create table owns (id bigint primary key, src bigint, dst bigint);
+insert into firm values (1);
+insert into human values (5);
+insert into owns values (1, 5, 1);
+create property graph estate
+vertex tables (firm as firm key (id) label firm properties (id), human as human key (id) label human properties (id))
+edge tables (owns as owns key (id) source key (src) references human (id) destination key (dst) references firm (id) label owns no properties);
+select * from graph_table(estate match any shortest (a is firm where exists (select 1 from missing_table))-[is owns]->+(b is human) columns (a.id as src));
+SQL parser error: table "missing_table" does not exist
+select * from graph_table(estate match any shortest (a is human where exists (select 1 from firm where id = 1))-[is owns]->+(b is firm) columns (a.id as src, b.id as dst));
+➤ src[-5,64,0]  ¦  dst[-5,64,0]  𝄀
+5  ¦  1
+select * from graph_table(estate match any shortest (a is firm where a.id = 1 and exists (select 1 from missing_table))-[is owns]->+(b is human) columns (a.id as src));
+SQL parser error: table "missing_table" does not exist
+select * from graph_table(net match any shortest (a where a.id < 3 and exists (select 1 from node as `start vertex` where a.id = 1))->*(b) columns (a.id as src, b.id as dst)) order by src, dst;
+➤ src[-5,64,0]  ¦  dst[-5,64,0]  𝄀
+1  ¦  1  𝄀
+1  ¦  2  𝄀
+1  ¦  3  𝄀
+1  ¦  4
 select * from graph_table(net match any shortest (a)->(b) columns (b.id as id));
 not supported: GRAPH_TABLE ANY SHORTEST over anything but one quantified edge pattern
 select * from graph_table(net match any shortest (a)->*(b)->(c) columns (c.id as id));

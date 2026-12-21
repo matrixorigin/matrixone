@@ -100,9 +100,7 @@ func (p *graphPatternPlanner) planExprs(ctx context.Context) error {
 	}
 	predicates := make([]tree.Expr, len(elements)+1)
 	for i, el := range elements {
-		if el.Where != nil && !p.startFilters[i].moved {
-			predicates[i] = el.Where.Expr
-		}
+		predicates[i] = p.elementPredicate(i, el)
 	}
 	predicates[len(elements)] = p.where
 

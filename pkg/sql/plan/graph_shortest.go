@@ -123,7 +123,7 @@ func (p *graphPatternPlanner) search(ctx context.Context, path int, start *Graph
 	if err := p.builder.graphBudget.charge(ctx, &p.builder.graphBudget.nodes, s.nodes(), "plan node"); err != nil {
 		return nil, err
 	}
-	// Subqueries of the start filter must not declare a table of this name.
+	// The start filter has no subquery that could declare a table of this name.
 	const startAlias = "start vertex"
 	filter, err := p.startFilter(ctx, path, start, startAlias)
 	if err != nil {
@@ -145,89 +145,171 @@ func (p *graphPatternPlanner) search(ctx context.Context, path int, start *Graph
 // alone, which limit the vertices the search starts from.
 type graphStartFilter struct {
 	conditions []tree.Expr
-	moved      bool // conditions holds the predicate of the element pattern
+	moved      []tree.Expr // of conditions, those the branches do not check
+	// check is what the branches evaluate on the start in place of the
+	// predicate of its element pattern.
+	check tree.Expr
 }
 
-// placeStartFilters finds the predicates on the start of each path search alone:
-// that of its element pattern, and the conditions of the graph predicate that
-// read no other variable. The search starts from the vertices that pass.
+// placeStartFilters places each condition on the start of a path search alone,
+// of the predicate of its element pattern and of the graph predicate when it
+// reads no other variable. The search starts from the vertices that pass.
 //
-// The branches check a cheap predicate again, because it also filters their own
-// scan of the start vertex. One with a subquery or a volatile function is moved
-// instead: it can give another answer each time, as in
+// The branches check a cheap condition again, because it also filters their
+// own scan of the start vertex. One with a volatile function is moved instead:
+// it can give another answer each time, as in
 //
-//	a.id IN (SELECT id FROM t LIMIT 10)
+//	rand() < 0.5
 //
 // Moving it changes nothing else, since the branches join every path with its
 // start. It stays in place when the start has several tables, each of which is
 // searched, and evaluates it, on its own.
+//
+// A subquery is moved like a volatile function, as in
+//
+//	a.id IN (SELECT id FROM t LIMIT 10)
+//
+// if it is movable: every name in it then resolves inside it, as in any scope.
+// Otherwise the condition goes to the graph predicate,
+// which a pattern without a quantifier also evaluates after its subqueries:
+// the names in them resolve as written there. It reads no other variable, so
+// it means the same there. The search then starts from more vertices, but finds
+// the same paths for those that pass, since the start is part of what it
+// deduplicates on. The other conditions still limit it. Each condition is read
+// in one way only: a deferred graph predicate never checks one the search took.
 func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
-	var conditions []tree.Expr
+	var conditions, deferred []tree.Expr
 	if p.pattern.Where != nil {
 		conditions = graphConditions(p.pattern.Where.Expr)
 	}
+	checked := make([]bool, len(conditions)) // by a search, in place of the graph predicate
 	for k, path := range p.pattern.Paths {
 		if !path.AnyShortest {
 			continue
 		}
 		position := p.offsets[k]
 		single := len(p.positions[position].vertices) == 1
+		place := func(e tree.Expr) (graphStartPlace, error) {
+			_, subqueries, volatile, err := p.rewriteStart(ctx, k, p.positions[position].vertices[0], "", e)
+			switch {
+			case err != nil:
+				return graphStartElsewhere, err
+			case len(subqueries) > 0:
+				if single && p.movable(subqueries) {
+					return graphStartMoved, nil
+				}
+				return graphStartDeferred, nil
+			case volatile && !single:
+				return graphStartChecked, nil
+			case volatile:
+				return graphStartMoved, nil
+			}
+			return graphStartBoth, nil
+		}
 		var filter graphStartFilter
-		// place reports whether the search takes e, and must be its only place.
-		place := func(e tree.Expr) (moved bool, err error) {
-			_, once, err := p.rewriteStart(ctx, k, p.positions[position].vertices[0], "", e)
-			if err != nil || (once && !single) {
-				return false, err
-			}
-			filter.conditions = append(filter.conditions, e)
-			return once, nil
-		}
 		if path.Source.Where != nil {
-			var err error
-			if filter.moved, err = place(path.Source.Where.Expr); err != nil {
-				return err
+			for _, condition := range graphConditions(path.Source.Where.Expr) {
+				where, err := place(condition)
+				if err != nil {
+					return err
+				}
+				if where == graphStartDeferred {
+					deferred = append(deferred, condition)
+				}
+				filter.add(where, condition)
 			}
 		}
-		kept := conditions[:0:0]
-		for _, condition := range conditions {
+		kept, keptChecked := conditions[:0:0], checked[:0:0]
+		for i, condition := range conditions {
 			// An error means that the condition reads something else.
-			if moved, err := place(condition); err != nil || !moved {
-				kept = append(kept, condition)
+			where, err := place(condition)
+			switch {
+			case err != nil, where == graphStartDeferred, where == graphStartChecked:
+				// It stays in the graph predicate.
+			case where == graphStartMoved:
+				filter.add(where, condition)
+				continue
+			default:
+				// A cheap condition limits the other searches too.
+				filter.add(where, condition)
+				checked[i] = true
 			}
+			kept, keptChecked = append(kept, condition), append(keptChecked, checked[i])
 		}
-		conditions = kept
+		conditions, checked = kept, keptChecked
 		if p.startFilters == nil {
 			p.startFilters = make(map[int]graphStartFilter)
 		}
 		p.startFilters[position] = filter
 	}
-	for _, condition := range conditions {
+	for i, condition := range conditions {
+		if !checked[i] {
+			p.where = graphAnd(p.where, condition)
+		}
+	}
+	for _, condition := range deferred {
 		p.where = graphAnd(p.where, condition)
 	}
 	return nil
 }
 
+// graphStartPlace says where a condition on the start of a search goes.
+type graphStartPlace int
+
+const (
+	graphStartElsewhere graphStartPlace = iota // it reads another variable
+	graphStartDeferred                         // the graph predicate, for a subquery
+	graphStartChecked                          // the branches only
+	graphStartMoved                            // the search only
+	graphStartBoth                             // the search and the branches
+)
+
+func (f *graphStartFilter) add(where graphStartPlace, e tree.Expr) {
+	if where == graphStartMoved || where == graphStartBoth {
+		f.conditions = append(f.conditions, e)
+	}
+	if where == graphStartMoved {
+		f.moved = append(f.moved, e)
+	}
+	if where == graphStartChecked || where == graphStartBoth {
+		f.check = graphAnd(f.check, e)
+	}
+}
+
+// elementPredicate is the predicate the branches evaluate on the element at a
+// position.
+func (p *graphPatternPlanner) elementPredicate(position int, el tree.GraphElement) tree.Expr {
+	if filter, ok := p.startFilters[position]; ok {
+		return filter.check
+	}
+	if el.Where == nil {
+		return nil
+	}
+	return el.Where.Expr
+}
+
 // rewriteStart rewrites a predicate over the scan alias of the start vertex of
-// a path. once reports that it may give another answer when evaluated again.
-func (p *graphPatternPlanner) rewriteStart(ctx context.Context, path int, start *GraphElementTable, alias string, e tree.Expr) (expr tree.Expr, once bool, err error) {
+// a path. subqueries are its subqueries as written, and volatile reports that
+// it may give another answer when evaluated again.
+func (p *graphPatternPlanner) rewriteStart(ctx context.Context, path int, start *GraphElementTable, alias string, e tree.Expr) (expr tree.Expr, subqueries []*tree.Subquery, volatile bool, err error) {
 	scope := newGraphScope(p.domains)
 	if variable := p.pattern.Paths[path].Source.Variable; variable != nil {
 		name := variable.Compare()
 		scope.vars[name] = graphVariable{domain: p.domains[name], alias: alias, table: start}
 	}
-	r := graphExprRewriter{ctx: ctx, variables: p.domains, values: graphBranchValues{ctx: ctx, scope: scope}}
+	r := graphExprRewriter{ctx: ctx, variables: p.domains, values: graphBranchValues{ctx: ctx, scope: scope}, keepSubqueries: true}
 	expr, err = r.rewriteGraphExpr(e)
 	if err == nil && (r.sawAggregate || r.sawWindow) {
 		err = moerr.NewInvalidInput(ctx, "GRAPH_TABLE aggregate in a predicate")
 	}
-	return expr, r.sawSubquery || r.sawVolatile, err
+	return expr, r.subqueries, r.sawVolatile, err
 }
 
 // startFilter builds the filter of the start vertices over their scan alias.
 func (p *graphPatternPlanner) startFilter(ctx context.Context, path int, start *GraphElementTable, alias string) (tree.Expr, error) {
 	var filter tree.Expr
 	for _, condition := range p.startFilters[p.offsets[path]].conditions {
-		expr, _, err := p.rewriteStart(ctx, path, start, alias, condition)
+		expr, _, _, err := p.rewriteStart(ctx, path, start, alias, condition)
 		if err != nil {
 			return nil, err
 		}

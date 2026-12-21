@@ -105,6 +105,27 @@ select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->+(y)
 select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->{2,3}(y) columns (x.id as src, y.id as dst, path_length(p) as hops)) order by src, dst;
 select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->*(y) columns (x.id as src, y.id as dst, path_length(p) as hops)) order by src, dst;
 
+-- a start predicate with a subquery reads the start as a pattern without a quantifier does:
+-- a table of the subquery does not hide it, a name of the subquery does not reach a column
+-- that is no property, and a path that no edge can take still binds it
+select * from graph_table(net match any shortest (a where exists (select 1 from node as `start vertex` where a.id = 1))->*(b) columns (a.id as src, b.id as dst)) order by src, dst;
+select * from graph_table(net match any shortest (a)->*(b) where exists (select 1 from node as `start vertex` where a.id = 1) columns (a.id as src, b.id as dst)) order by src, dst;
+select * from graph_table(net match any shortest (a where exists (select 1 from link l where name = 'a'))->*(b) columns (a.id as src));
+create table firm (id bigint primary key);
+create table human (id bigint primary key);
+create table owns (id bigint primary key, src bigint, dst bigint);
+insert into firm values (1);
+insert into human values (5);
+insert into owns values (1, 5, 1);
+create property graph estate
+    vertex tables (firm as firm key (id) label firm properties (id), human as human key (id) label human properties (id))
+    edge tables (owns as owns key (id) source key (src) references human (id) destination key (dst) references firm (id) label owns no properties);
+select * from graph_table(estate match any shortest (a is firm where exists (select 1 from missing_table))-[is owns]->+(b is human) columns (a.id as src));
+select * from graph_table(estate match any shortest (a is human where exists (select 1 from firm where id = 1))-[is owns]->+(b is firm) columns (a.id as src, b.id as dst));
+-- beside a condition without a subquery, which still limits the search
+select * from graph_table(estate match any shortest (a is firm where a.id = 1 and exists (select 1 from missing_table))-[is owns]->+(b is human) columns (a.id as src));
+select * from graph_table(net match any shortest (a where a.id < 3 and exists (select 1 from node as `start vertex` where a.id = 1))->*(b) columns (a.id as src, b.id as dst)) order by src, dst;
+
 -- rejected by name
 select * from graph_table(net match any shortest (a)->(b) columns (b.id as id));
 select * from graph_table(net match any shortest (a)->*(b)->(c) columns (c.id as id));

@@ -452,8 +452,15 @@ func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssign
 			}
 			local.vars[name] = v
 		}
-		if el.Where != nil && !p.exprs.deferPredicate[position] && !p.startFilters[position].moved {
-			expr, err := local.rewrite(ctx, el.Where.Expr)
+		predicate := p.elementPredicate(position, el)
+		if empty {
+			// No search runs, so no search binds its conditions.
+			for _, moved := range p.startFilters[position].moved {
+				predicate = graphAnd(predicate, moved)
+			}
+		}
+		if predicate != nil && !p.exprs.deferPredicate[position] {
+			expr, err := local.rewrite(ctx, predicate)
 			if err != nil {
 				return err
 			}
