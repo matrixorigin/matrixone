@@ -613,11 +613,12 @@ func TestMergeCTEBitMatrixGrowMovesFirst(t *testing.T) {
 	ctx, cancel := context.WithCancel(p.proc.Ctx)
 	cancel()
 	p.proc.Ctx = ctx
-	before := p.proc.Mp().CurrNB()
+	bytes, allocations := p.proc.Mp().CurrNB(), p.proc.Mp().Stats().NumAlloc.Load()
 	row, err := keys.grow(3, 1<<21)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, row)
-	require.Equal(t, before, p.proc.Mp().CurrNB())
+	require.Equal(t, bytes, p.proc.Mp().CurrNB())
+	require.Equal(t, allocations, p.proc.Mp().Stats().NumAlloc.Load())
 }
 
 // The move to packed keys fits where packed keys alone fit: 4 sources of
