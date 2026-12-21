@@ -24,6 +24,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type clientUpdateContext struct{ CompilerContext }
+
+func (clientUpdateContext) ClientUpdateCounts() bool { return true }
+
 func TestUpdateChangeCountProjection(t *testing.T) {
 	ctx := NewMockCompilerContext(true)
 	for _, sql := range []string{
@@ -34,7 +38,7 @@ func TestUpdateChangeCountProjection(t *testing.T) {
 			stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			p, err := BuildPlan(ctx, stmt, false)
+			p, err := BuildPlan(clientUpdateContext{ctx}, stmt, false)
 			require.NoError(t, err)
 			owners := 0
 			for _, node := range p.GetQuery().Nodes {
@@ -48,5 +52,19 @@ func TestUpdateChangeCountProjection(t *testing.T) {
 			}
 			require.Equal(t, 1, owners)
 		})
+	}
+}
+
+func TestInternalUpdateKeepsMatchedCount(t *testing.T) {
+	ctx := NewMockCompilerContext(true)
+	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, "update nation set n_regionkey=n_regionkey", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	p, err := BuildPlan(ctx, stmt, false)
+	require.NoError(t, err)
+	for _, node := range p.GetQuery().Nodes {
+		if node.NodeType == planpb.Node_LOCK_OP {
+			require.Nil(t, node.UpdateCountCtx)
+		}
 	}
 }
