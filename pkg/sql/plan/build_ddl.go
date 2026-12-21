@@ -2208,6 +2208,9 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	// build index table
 	if len(uniqueIndexInfos) != 0 {
 		err = buildUniqueIndexTable(createTable, uniqueIndexInfos, colMap, pkeyName, ctx)
+		if err == nil {
+			err = markUnicodeCIIndexes(stmt, createTable)
+		}
 		if err != nil {
 			return err
 		}

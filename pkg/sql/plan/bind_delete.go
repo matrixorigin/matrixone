@@ -408,7 +408,7 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 			var leftExpr *plan.Expr
 			var prefixLengths map[string]int
 			if !isSpatialIndexDef(idxDef) {
-				prefixLengths, err = catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+				prefixLengths, err = indexPartTransforms(idxDef)
 				if err != nil {
 					return 0, err
 				}

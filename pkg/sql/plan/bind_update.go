@@ -672,7 +672,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 				}
 				idxTableNodeID := builder.appendNode(idxScanNode, bindCtx)
 
-				prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+				prefixLengths, err := indexPartTransforms(idxDef)
 				if err != nil {
 					return 0, err
 				}
@@ -719,7 +719,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 					newProjNode.ProjectList = append(newProjNode.ProjectList, newUkExpr)
 				} else {
 					partName := catalog.ResolveAlias(idxDef.Parts[0])
-					if prefixLengths[partName] > 0 {
+					if prefixLengths[partName] != 0 {
 						oldColName2Idx[idxTableDef.Name+"."+catalog.IndexTableIndexColName] = int32(len(newProjNode.ProjectList))
 						oldPartPos, ok := oldColName2Idx[alias+"."+partName]
 						if !ok {
@@ -873,7 +873,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 			} else {
 				args := make([]*plan.Expr, len(idxDef.Parts))
 
-				prefixLengths, err = catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+				prefixLengths, err = indexPartTransforms(idxDef)
 				if err != nil {
 					return 0, err
 				}
@@ -1102,7 +1102,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 			newIdx := oldIdx
 
 			idxDef := tableDef.Indexes[j]
-			prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+			prefixLengths, err := indexPartTransforms(idxDef)
 			if err != nil {
 				return 0, err
 			}

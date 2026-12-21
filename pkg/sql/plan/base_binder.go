@@ -2785,6 +2785,21 @@ func (b *baseBinder) bindPreparedNumericAggregateFuncExpr(
 }
 
 func (b *baseBinder) bindFunction(name string, args []*plan.Expr) (*plan.Expr, error) {
+	if len(args) == 2 && (name == "=" || name == "<>" || name == "like") && isCharacterStringType(args[0].Typ.Id) && isCharacterStringType(args[1].Typ.Id) && (b.unicodeCIColumn(args[0]) || b.unicodeCIColumn(args[1])) {
+		if name == "like" {
+			name = "_unicode_ci_like"
+		} else {
+			left, err := unicodeWeight(b.GetContext(), args[0])
+			if err != nil {
+				return nil, err
+			}
+			right, err := unicodeWeight(b.GetContext(), args[1])
+			if err != nil {
+				return nil, err
+			}
+			args = []*Expr{left, right}
+		}
+	}
 	var expression *plan.Expr
 	var domain queryPublicationIntegerDomain
 	var err error

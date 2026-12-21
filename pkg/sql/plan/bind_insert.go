@@ -148,6 +148,9 @@ func (builder *QueryBuilder) makeIndexPartExpr(
 	}
 
 	length := prefixLengths[colName]
+	if length == unicodeCIWeightPart {
+		return unicodeWeight(builder.GetContext(), expr)
+	}
 	if length <= 0 {
 		return expr, nil
 	}
@@ -177,6 +180,9 @@ func (builder *QueryBuilder) makeIndexPartExprFromInputExpr(
 ) (*plan.Expr, error) {
 	expr := DeepCopyExpr(inputExpr)
 	length := prefixLengths[colName]
+	if length == unicodeCIWeightPart {
+		return unicodeWeight(builder.GetContext(), expr)
+	}
 	if length <= 0 {
 		return expr, nil
 	}
@@ -2264,7 +2270,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		}
 		var pkIdxInBat int32
 
-		prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+		prefixLengths, err := indexPartTransforms(idxDef)
 		if err != nil {
 			return 0, err
 		}
@@ -2421,7 +2427,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		// __mo_index_idx_col projection for index columns
 		argsLen := len(idxDef.Parts)
 		var idxIndexColExpr *plan.Expr
-		prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+		prefixLengths, err := indexPartTransforms(idxDef)
 		if err != nil {
 			return 0, err
 		}
@@ -2813,7 +2819,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			idxTableName := idxDef.IndexTableName
 
 			serialIdxPkExpr := func(idxDef *plan.IndexDef) (*plan.Expr, error) {
-				prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+				prefixLengths, err := indexPartTransforms(idxDef)
 				if err != nil {
 					return nil, err
 				}
@@ -3027,7 +3033,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				return 0, err
 			}
 			onList := []*plan.Expr{keyCond}
-			prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+			prefixLengths, err := indexPartTransforms(idxDef)
 			if err != nil {
 				return 0, err
 			}
@@ -3246,7 +3252,7 @@ func hasMaterializedInsertUniqueLockKey(tableDef *TableDef, skipUniqueIdx []bool
 }
 
 func insertUniqueLockKeyPrefixLengths(idxDef *IndexDef, skip bool) (map[string]int, bool, error) {
-	prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+	prefixLengths, err := indexPartTransforms(idxDef)
 	if err != nil {
 		return nil, false, err
 	}
