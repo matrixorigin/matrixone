@@ -676,6 +676,7 @@ func (c *Compile) clear() {
 	for k := range c.materializedReaderIDs {
 		delete(c.materializedReaderIDs, k)
 	}
+	c.serialSinkScans, c.serialSinkScansOf = nil, nil
 	for k := range c.cnLabel {
 		delete(c.cnLabel, k)
 	}
@@ -9685,6 +9686,7 @@ func (c *Compile) compileSinkScanNode(node *plan.Node, curNodeIdx int32) ([]*Sco
 		if source := c.getMaterializedSource(step); source != nil {
 			mergeArg.MaterializedSource = source
 			mergeArg.MaterializedReaderID = c.materializedReaderIDs[[2]int32{step, curNodeIdx}]
+			rs.NodeInfo.Mcpu = c.materializedScanWorkers(node, curNodeIdx)
 		}
 	}
 	c.hasMergeOp = true
