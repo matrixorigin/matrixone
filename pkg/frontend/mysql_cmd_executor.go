@@ -5748,7 +5748,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		if len(cws) > 0 {
 			resetDiagnosticsForStatement(ses, execCtx, input, cws[0].GetAst())
 		}
-		return moerr.NewNotSupported(execCtx.reqCtx, "prepare multi statements")
+		return moerr.NewParseError(execCtx.reqCtx, "prepare multi statements")
 	}
 
 	defer func() {

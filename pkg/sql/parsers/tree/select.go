@@ -408,6 +408,14 @@ var (
 	}
 )
 
+// IntoVariables returns the targets of a top-level SELECT INTO.
+func (node *Select) IntoVariables() []*VarExpr {
+	if clause, ok := node.Select.(*SelectClause); ok && clause != nil {
+		return clause.IntoVars
+	}
+	return nil
+}
+
 // LeftmostSelectClause follows the outer SELECT and its first set operation arm.
 func LeftmostSelectClause(stmt SelectStatement) *SelectClause {
 	for {
@@ -437,6 +445,7 @@ func LeftmostSelectClause(stmt SelectStatement) *SelectClause {
 
 // SelectClause represents a SELECT statement.
 type SelectClause struct {
+	IntoVars []*VarExpr
 	SelectStatement
 	Distinct bool
 	Exprs    SelectExprs
@@ -470,6 +479,15 @@ func (node *SelectClause) Format(ctx *FmtCtx) {
 		}
 	}
 	node.Exprs.Format(ctx)
+	if len(node.IntoVars) > 0 {
+		ctx.WriteString(" into ")
+		for i, v := range node.IntoVars {
+			if i > 0 {
+				ctx.WriteString(", ")
+			}
+			v.Format(ctx)
+		}
+	}
 	if len(node.From.Tables) > 0 {
 		canFrom := true
 		als, ok := node.From.Tables[0].(*AliasedTableExpr)
