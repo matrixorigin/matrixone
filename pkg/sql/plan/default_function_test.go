@@ -1474,3 +1474,128 @@ func TestDefaultFuncReviewP1Regressions(t *testing.T) {
 		require.GreaterOrEqual(t, displayCount, 2, "both UNION branches must project display ENUM values before deduplication")
 	})
 }
+
+func TestDefaultFuncAssignmentBoundaries(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	registerDefaultFuncTestTable(t, mock, "CREATE TABLE special_src (id INT PRIMARY KEY, e ENUM('a','17') DEFAULT '17', s SET('a','17') DEFAULT '17')")
+	registerDefaultFuncTestTable(t, mock, "CREATE TABLE int_dest (a INT, b INT)")
+	for _, name := range []string{"special_src", "int_dest"} {
+		mock.ctxt.tables[name].TableType = catalog.SystemOrdinaryRel
+	}
+	for _, tc := range []struct {
+		name, query string
+		numeric     bool
+	}{
+		{"column", "SELECT e,s FROM special_src UNION ALL SELECT 1,1", false},
+		{"default", "SELECT DEFAULT(e),DEFAULT(s) FROM special_src UNION ALL SELECT 1,1", false},
+		{"reversed", "SELECT 1,1 UNION ALL SELECT (DEFAULT(e)),(DEFAULT(s)) FROM special_src", false},
+		{"derived", "SELECT x,y FROM (SELECT DEFAULT(e) AS x,DEFAULT(s) AS y FROM special_src UNION ALL SELECT 1,1) d", false},
+		{"numeric", "SELECT DEFAULT(e)+0,DEFAULT(s)+0 FROM special_src UNION ALL SELECT 1,1", true},
+	} {
+		for _, insert := range []string{"INSERT", "INSERT IGNORE"} {
+			t.Run(insert+"/"+tc.name, func(t *testing.T) {
+				p, err := buildSingleStmt(mock, t, insert+" INTO int_dest "+tc.query)
+				require.NoError(t, err)
+				u := findFirstUnionAll(resolveQueryPlan(p).GetQuery())
+				require.NotNil(t, u)
+				require.GreaterOrEqual(t, len(u.ProjectList), 2)
+				for _, field := range u.ProjectList[:2] {
+					require.Equal(t, !tc.numeric, types.T(field.Typ.Id).IsMySQLString(), field.String())
+				}
+			})
+		}
+	}
+	for _, tc := range []struct{ name, expr, display string }{
+		{"enum", "e", moEnumCastIndexToValueFun},
+		{"enum default", "DEFAULT(e)", moEnumCastIndexToValueFun},
+		{"set", "s", moSetCastIndexToValueFun},
+		{"set default", "DEFAULT(s)", moSetCastIndexToValueFun},
+	} {
+		t.Run("scalar/"+tc.name, func(t *testing.T) {
+			p, err := buildSingleStmt(mock, t, "INSERT INTO int_dest SELECT (SELECT "+tc.expr+" FROM special_src LIMIT 1),1")
+			require.NoError(t, err)
+			found := false
+			for _, n := range resolveQueryPlan(p).GetQuery().Nodes {
+				for _, expr := range n.ProjectList {
+					found = found || exprContainsFuncName(expr, tc.display)
+				}
+			}
+			require.True(t, found, "a scalar subquery exposes the display value")
+			update, err := buildSingleStmt(mock, t, "UPDATE int_dest SET b=(SELECT "+tc.expr+" FROM special_src LIMIT 1)")
+			require.NoError(t, err)
+			require.True(t, planHasVarcharToIntegerCast(update), "flattening UPDATE must keep the scalar label")
+		})
+	}
+	for _, tc := range []struct {
+		name, query string
+		fromText    bool
+	}{
+		{"field with null", "SELECT e,s FROM special_src UNION ALL SELECT NULL,NULL", false},
+		{"expression with null", "SELECT DEFAULT(e),DEFAULT(s) FROM special_src UNION ALL SELECT NULL,NULL", true},
+		{"grouped defaults", "SELECT DEFAULT(e),DEFAULT(s) FROM special_src GROUP BY DEFAULT(e),DEFAULT(s)", false},
+		{"two fields", "SELECT e,s FROM special_src UNION ALL SELECT e,s FROM special_src", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := buildSingleStmt(mock, t, "INSERT INTO int_dest "+tc.query)
+			require.NoError(t, err)
+			require.Equal(t, tc.fromText, planHasVarcharToIntegerCast(p))
+		})
+	}
+}
+
+func TestDefaultFuncEnumSetFieldIdentity(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	registerDefaultFuncTestTable(t, mock, "CREATE TABLE special_src (id INT PRIMARY KEY, e ENUM('a','17') DEFAULT '17', s SET('a','17') DEFAULT '17')")
+	mock.ctxt.tables["special_src"].TableType = catalog.SystemOrdinaryRel
+	const fields = "SELECT e, s, DEFAULT(e), DEFAULT(s) FROM special_src"
+	for _, tc := range []struct {
+		name, sql string
+		declared  int
+	}{
+		{"direct", fields, 4},
+		{"group", fields + " GROUP BY e, s, DEFAULT(e), DEFAULT(s)", 4},
+		{"single field", fields + " UNION ALL SELECT NULL,NULL,NULL,NULL", 2},
+		{"reversed", "SELECT NULL,NULL,NULL,NULL UNION " + fields, 2},
+		{"two fields", fields + " UNION ALL " + fields, 0},
+		{"typed null", fields + " UNION ALL SELECT CAST(NULL AS SIGNED),NULL+1,1,1", 0},
+		{"scalar", "SELECT (SELECT e FROM special_src), (SELECT s FROM special_src), (SELECT DEFAULT(e) FROM special_src), (SELECT DEFAULT(s) FROM special_src)", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := buildSingleStmt(mock, t, tc.sql)
+			require.NoError(t, err)
+			cols := GetResultColumnsFromPlan(resolveQueryPlan(p))
+			require.Len(t, cols, 4)
+			for i, col := range cols {
+				if i >= tc.declared {
+					require.Nil(t, col.EnumSetResultType, "column %d", i)
+				} else {
+					require.True(t, mysqlSpecialOrderTypesCompatible(col.EnumSetResultType, &mock.ctxt.tables["special_src"].Cols[1+i%2].Typ), "column %d", i)
+				}
+			}
+		})
+	}
+}
+
+func TestDefaultFuncProjectedSetStorage(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	registerDefaultFuncTestTable(t, mock, "CREATE TABLE bitmap_src (id INT PRIMARY KEY, s SET('','17') DEFAULT 1)")
+	mock.ctxt.tables["bitmap_src"].TableType = catalog.SystemOrdinaryRel
+	for _, tc := range []struct {
+		name, query string
+		raw         bool
+	}{
+		{"derived", "SELECT 2,x FROM (SELECT DEFAULT(s) AS x FROM bitmap_src) d UNION ALL SELECT 3,NULL", true},
+		{"nested", "SELECT 4,s FROM bitmap_src UNION ALL (SELECT 5,s FROM bitmap_src UNION ALL SELECT 6,DEFAULT(s) FROM bitmap_src LIMIT 2)", true},
+		{"mixed", "SELECT 7,s FROM bitmap_src UNION ALL (SELECT 8,s FROM bitmap_src UNION ALL SELECT 9,'17' LIMIT 2)", false},
+		{"deduplicated", "SELECT 10,s FROM bitmap_src UNION ALL (SELECT 11,s FROM bitmap_src UNION SELECT 12,DEFAULT(s) FROM bitmap_src LIMIT 2)", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := buildSingleStmt(mock, t, "INSERT INTO bitmap_src "+tc.query)
+			require.NoError(t, err)
+			u := findFirstUnionAll(resolveQueryPlan(p).GetQuery())
+			require.NotNil(t, u)
+			require.Len(t, u.ProjectList, 2)
+			require.Equal(t, tc.raw, isSetPlanType(&u.ProjectList[1].Typ))
+		})
+	}
+}

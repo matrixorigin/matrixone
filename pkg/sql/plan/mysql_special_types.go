@@ -1018,6 +1018,54 @@ func enumValueToIndexArgs(typ *plan.Type, value *plan.Expr) []*plan.Expr {
 	return args
 }
 
+// Bind both column references and DEFAULT(col) with their declared domain.
+// A display wrapper retains the typed operand for consumers that need storage.
+func (b *baseBinder) bindMySQLSpecialValue(value *Expr) (*Expr, error) {
+	if value == nil || !isEnumOrSetPlanType(&value.Typ) {
+		return value, nil
+	}
+	if b.bindRawMySQLSpecialType {
+		return mysqlSpecialNumericValue(value), nil
+	}
+	return makeEnumOrSetDisplayValue(b.GetContext(), value)
+}
+
+func mysqlSpecialNumericValue(value *Expr) *Expr {
+	if isSetPlanType(&value.Typ) {
+		// Numeric consumers must see an ordinary uint64 bitmap.
+		value = DeepCopyExpr(value)
+		value.Typ.Enumvalues = ""
+	}
+	return value
+}
+
+func mysqlSpecialSourceColumn(root tree.Expr) *tree.UnresolvedName {
+	switch source := unwrapParenExpr(root).(type) {
+	case *tree.UnresolvedName:
+		return source
+	case *tree.DefaultFunc:
+		return source.Col
+	}
+	return nil
+}
+
+// Only a direct assignment can consume the declared value. Compound expressions
+// choose their own operand contracts, including explicit display conversions.
+func mysqlSpecialAssignmentValue(root tree.Expr, bound *Expr, target Type) *Expr {
+	if bound == nil || !validMySQLSpecialDisplayCall(bound.GetF()) || mysqlSpecialSourceColumn(root) == nil {
+		return bound
+	}
+	raw := bound.GetF().Args[1]
+	if isEnumOrSetPlanType(&target) {
+		if mysqlSpecialOrderTypesCompatible(&raw.Typ, &target) {
+			return raw
+		}
+	} else if isNumericAssignmentTarget(target) {
+		return mysqlSpecialNumericValue(raw)
+	}
+	return bound
+}
+
 // Only unwrap a display operation that describes the operand's own domain.
 func validMySQLSpecialDisplayCall(fn *plan.Function) bool {
 	if fn == nil || fn.Func == nil || len(fn.Args) < 2 || fn.Args[0] == nil || fn.Args[1] == nil {

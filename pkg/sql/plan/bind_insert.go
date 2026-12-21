@@ -5832,8 +5832,7 @@ func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows
 
 	case *tree.SelectClause, *tree.UnionClause, *tree.ParenSelect:
 		subCtx := NewBindContext(builder, bindCtx)
-		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
-		subCtx.mysqlSpecialProjectionTypes = insertMySQLSpecialProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
+		subCtx.numericProjectionTypes, subCtx.assignmentTargets = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
 		lastNodeID, err = builder.bindSelect(rowsForInsert, subCtx, false)
 		if err != nil {
 			return 0, nil, nil, -1, err
@@ -6200,7 +6199,7 @@ func isNumericAssignmentTarget(typ Type) bool {
 // source expression. Functions and aggregates establish their own numeric
 // consumer contexts independently.
 func useNumericAssignmentContext(typ Type, ignore bool) bool {
-	return isNumericAssignmentTarget(typ) && !(ignore && useIgnoreConversionAssignmentCast(typ))
+	return !isEnumOrSetPlanType(&typ) && isNumericAssignmentTarget(typ) && !(ignore && useIgnoreConversionAssignmentCast(typ))
 }
 
 func isPreparedAssignmentParam(builder *QueryBuilder, expr tree.Expr) bool {
@@ -6211,40 +6210,17 @@ func isPreparedAssignmentParam(builder *QueryBuilder, expr tree.Expr) bool {
 	return ok
 }
 
-func insertProjectionTypes(insertColumns []string, tableDef *plan.TableDef, ignore bool) []Type {
-	// Numeric targets seed numeric context; ENUM targets preserve same-domain
-	// bare columns. A zero Type keeps the default binding path.
-	targets := make([]Type, len(insertColumns))
+func insertProjectionTypes(insertColumns []string, tableDef *plan.TableDef, ignore bool) ([]Type, []*Type) {
+	numeric := make([]Type, len(insertColumns))
+	targets := make([]*Type, len(insertColumns))
 	for i, column := range insertColumns {
-		typ := tableDef.Cols[tableDef.Name2ColIndex[column]].Typ
-		if useNumericAssignmentContext(typ, ignore) || isEnumPlanType(&typ) {
-			targets[i] = typ
+		target := &tableDef.Cols[tableDef.Name2ColIndex[column]].Typ
+		targets[i] = target
+		if useNumericAssignmentContext(*target, ignore) {
+			numeric[i] = *target
 		}
 	}
-	return targets
-}
-
-// insertMySQLSpecialProjectionTypes preserves same-domain SET target metadata
-// for bare column / DEFAULT(col) projections when IGNORE suppresses the numeric
-// projection hint. ENUM targets and non-IGNORE SET targets are already carried
-// by insertProjectionTypes.
-func insertMySQLSpecialProjectionTypes(insertColumns []string, tableDef *plan.TableDef, ignore bool) []Type {
-	if !ignore {
-		return nil
-	}
-	targets := make([]Type, len(insertColumns))
-	hasAny := false
-	for i, column := range insertColumns {
-		typ := tableDef.Cols[tableDef.Name2ColIndex[column]].Typ
-		if isSetPlanType(&typ) && !useNumericAssignmentContext(typ, ignore) {
-			targets[i] = typ
-			hasAny = true
-		}
-	}
-	if !hasAny {
-		return nil
-	}
-	return targets
+	return numeric, targets
 }
 
 // insertIgnoreSuppliedColumnMayYieldNull reports whether the values feeding one

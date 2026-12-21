@@ -283,6 +283,8 @@ CREATE TABLE t_def_set_ign_sel (id INT PRIMARY KEY, s SET('', 'a') DEFAULT 1);
 INSERT INTO t_def_set_ign_sel (id) VALUES (1);
 INSERT IGNORE INTO t_def_set_ign_sel (id, s) SELECT 2, DEFAULT(s) FROM t_def_set_ign_sel WHERE id = 1;
 INSERT IGNORE INTO t_def_set_ign_sel (id, s) SELECT 3, s FROM t_def_set_ign_sel WHERE id = 1 UNION ALL SELECT 4, DEFAULT(s) FROM t_def_set_ign_sel WHERE id = 1 UNION ALL SELECT 5, NULL;
+INSERT INTO t_def_set_ign_sel SELECT 6, x FROM (SELECT DEFAULT(s) AS x FROM t_def_set_ign_sel WHERE id = 1) d UNION ALL SELECT 7, NULL;
+INSERT INTO t_def_set_ign_sel SELECT 8, s FROM t_def_set_ign_sel WHERE id = 1 UNION ALL (SELECT 9, s FROM t_def_set_ign_sel WHERE id = 1 UNION ALL SELECT 10, DEFAULT(s) FROM t_def_set_ign_sel WHERE id = 1 LIMIT 2);
 SELECT id, s, s + 0 FROM t_def_set_ign_sel ORDER BY id;
 DROP TABLE t_def_set_ign_sel;
 
@@ -294,3 +296,38 @@ INSERT IGNORE INTO t_def_set_mix (id, s) SELECT 4, CAST(1 AS UNSIGNED) UNION ALL
 INSERT INTO t_def_set_mix (id, s) SELECT 6, DEFAULT(s) FROM t_def_set_mix WHERE id = 1 UNION ALL SELECT 7, CAST(1 AS UNSIGNED);
 SELECT id, s, s + 0 FROM t_def_set_mix ORDER BY id;
 DROP TABLE t_def_set_mix;
+
+# Direct numeric assignments and arithmetic use stored values. Mixed UNION and scalar results expose labels.
+CREATE TABLE t_def_src (id INT PRIMARY KEY, e ENUM('a','17') DEFAULT '17', s SET('a','17') DEFAULT '17');
+INSERT INTO t_def_src (id) VALUES (1);
+CREATE TABLE t_def_num (id INT PRIMARY KEY, a INT, b INT);
+INSERT INTO t_def_num SELECT 1, e, s FROM t_def_src;
+INSERT INTO t_def_num SELECT 2, DEFAULT(e), DEFAULT(s) FROM t_def_src;
+INSERT INTO t_def_num SELECT 3, e, s FROM t_def_src UNION ALL SELECT 4, 1, 1;
+INSERT INTO t_def_num SELECT 5, DEFAULT(e), DEFAULT(s) FROM t_def_src UNION ALL SELECT 6, 1, 1;
+INSERT INTO t_def_num SELECT 7, 1, 1 UNION ALL SELECT 8, (DEFAULT(e)), (DEFAULT(s)) FROM t_def_src;
+INSERT IGNORE INTO t_def_num SELECT 9, DEFAULT(e), DEFAULT(s) FROM t_def_src UNION ALL SELECT 10, 1, 1;
+INSERT INTO t_def_num SELECT 11, DEFAULT(e)+0, DEFAULT(s)+0 FROM t_def_src UNION ALL SELECT 12, 1, 1;
+INSERT INTO t_def_num SELECT 13, (SELECT e FROM t_def_src), (SELECT s FROM t_def_src);
+INSERT INTO t_def_num SELECT 14, (SELECT DEFAULT(e) FROM t_def_src LIMIT 1), (SELECT DEFAULT(s) FROM t_def_src LIMIT 1);
+INSERT INTO t_def_num SELECT * FROM (SELECT 15, DEFAULT(e), DEFAULT(s) FROM t_def_src UNION ALL SELECT 16, 1, 1) d;
+REPLACE INTO t_def_num SELECT 17, DEFAULT(e), DEFAULT(s) FROM t_def_src UNION SELECT 18, 1, 1;
+PREPARE def_mixed FROM 'INSERT INTO t_def_num SELECT 19, DEFAULT(e), DEFAULT(s) FROM t_def_src UNION ALL SELECT 20, ?, ?';
+SET @def_digit = 1;
+EXECUTE def_mixed USING @def_digit, @def_digit;
+DEALLOCATE PREPARE def_mixed;
+INSERT INTO t_def_num SELECT 21, DEFAULT(e), DEFAULT(s) FROM t_def_src UNION ALL SELECT 22, NULL, NULL;
+INSERT INTO t_def_num SELECT 23, e, s FROM t_def_src UNION ALL SELECT 24, DEFAULT(e), DEFAULT(s) FROM t_def_src;
+INSERT INTO t_def_num SELECT 25, e, s FROM t_def_src UNION ALL SELECT 26, NULL, NULL;
+INSERT INTO t_def_num SELECT 27, NULL, NULL UNION SELECT 28, e, s FROM t_def_src;
+INSERT INTO t_def_num SELECT 29, DEFAULT(e), DEFAULT(s) FROM t_def_src GROUP BY DEFAULT(e), DEFAULT(s);
+INSERT INTO t_def_num SELECT 30, x, y FROM (SELECT e AS x, s AS y FROM t_def_src GROUP BY e, s) d;
+INSERT INTO t_def_num SELECT DISTINCT 31, DEFAULT(e), DEFAULT(s) FROM t_def_src;
+INSERT INTO t_def_num SELECT 32, x, y FROM (SELECT DEFAULT(e) AS x, DEFAULT(s) AS y FROM t_def_src GROUP BY id) d;
+INSERT INTO t_def_num SELECT 33, e, s FROM t_def_src UNION ALL SELECT 34, e, s FROM t_def_src;
+INSERT INTO t_def_num SELECT 35, DEFAULT(e), DEFAULT(s) FROM t_def_src UNION ALL SELECT 36, DEFAULT(e), DEFAULT(s) FROM t_def_src;
+SELECT * FROM t_def_num ORDER BY id;
+UPDATE t_def_num SET a = (SELECT DEFAULT(e) FROM t_def_src), b = (SELECT DEFAULT(s) FROM t_def_src) WHERE id = 1;
+SELECT * FROM t_def_num WHERE id = 1;
+DROP TABLE t_def_num;
+DROP TABLE t_def_src;

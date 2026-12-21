@@ -52,6 +52,21 @@ When a generated column references `DEFAULT(col)`:
     4. Equivalent `DEFAULT` definition: if the original column had an explicit `DEFAULT`, the `ALTER` must explicitly specify an AST-equivalent `DEFAULT` (omitting `DEFAULT` changes the column default and forces `COPY`); if the original column had no explicit `DEFAULT`, the `ALTER` must not add one.
   - Otherwise, `AlterTable_COPY` is enforced.
 
-### 2.4 SET values in INSERT SELECT
+### 2.4 ENUM and SET in expressions and assignments
 
-A SET bitmap identifies members only within its own declaration. For each output column of `UNION ALL`, the planner preserves the bitmap when every non-NULL arm shares the destination declaration. A bare NULL is neutral. For mixed inputs, the planner restores SET labels before resolving the common type. This rule also applies to `INSERT IGNORE`, whose conversion policy belongs to the final assignment. Set operations that remove duplicates keep display semantics.
+A column reference and its `DEFAULT(col)` carry the same declared type. Only the column reference has row-level lineage. The display wrapper retains the typed operand so a numeric operation can consume the ENUM ordinal or SET bitmap. A direct assignment to a matching declaration also retains the stored value. This matters for a SET whose empty member and empty set both display as `''`.
+
+Numeric hints for parameter inference can cross query blocks. Assignment targets belong to the projection writing the row. In particular, an integer destination cannot force the arms of a UNION or the contents of a scalar subquery to emit integers. The final assignment consumes the result field exposed by that query. `IGNORE` affects the final conversion.
+
+For a source with `e ENUM('a','17') DEFAULT '17'` and a row containing `'17'`, the same examples apply to `s SET('a','17') DEFAULT '17'`.
+
+| Input to an integer column | Stored result | Reason |
+| --- | --- | --- |
+| `SELECT DEFAULT(e) FROM src` | 2 | Direct numeric assignment |
+| `SELECT DEFAULT(e) + 0 FROM src UNION ALL SELECT 1` | 2, 1 | Arithmetic consumes the ordinal before UNION |
+| `SELECT DEFAULT(e) FROM src UNION ALL SELECT 1` | 17, 1 | The common result is text |
+| `SELECT (SELECT DEFAULT(e) FROM src)` | 17 | The scalar result exposes its label |
+| `SELECT e FROM src UNION ALL SELECT NULL` | 2, NULL | The only field keeps its declaration |
+| `SELECT DEFAULT(e) FROM src UNION ALL SELECT NULL` | 17, NULL | The expression has no source field for UNION to retain |
+
+For each output position, `UNION ALL` can pass storage into an identical ENUM or SET destination once all value-bearing inputs have proved the same declaration. Bare NULL is neutral. A different declaration, a typed NULL, an ordinary integer or a string requires common-type resolution. Duplicate elimination keeps its display semantics. Result metadata is independent of default inheritance and ordering metadata.

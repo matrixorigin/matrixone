@@ -5353,25 +5353,7 @@ func bindCheckDef(
 // (including a SET member list) is unchanged. Every other root, including an
 // explicitly authored conversion, is returned untouched.
 func bareColumnDisplayRootToStorageRef(astRoot tree.Expr, bound *plan.Expr, colNames []string, colTypes []plan.Type) (*plan.Expr, bool) {
-	name := astRoot
-	for {
-		paren, isParen := name.(*tree.ParenExpr)
-		if !isParen {
-			break
-		}
-		name = paren.Expr
-	}
-	var col *tree.UnresolvedName
-	isDefaultFunc := false
-	switch n := name.(type) {
-	case *tree.UnresolvedName:
-		col = n
-	case *tree.DefaultFunc:
-		col = n.Col
-		isDefaultFunc = true
-	default:
-		return bound, false
-	}
+	col := mysqlSpecialSourceColumn(astRoot)
 	if col == nil || col.NumParts > 1 {
 		return bound, false
 	}
@@ -5389,11 +5371,10 @@ func bareColumnDisplayRootToStorageRef(astRoot tree.Expr, bound *plan.Expr, colN
 	if !validMySQLSpecialDisplayCall(fn) {
 		return bound, false
 	}
-	if fn.Args[1].Typ.Enumvalues != colTypes[index].Enumvalues ||
-		fn.Args[1].Typ.Charset != colTypes[index].Charset || fn.Args[1].Typ.EnumCollation != colTypes[index].EnumCollation {
+	if !mysqlSpecialOrderTypesCompatible(&fn.Args[1].Typ, &colTypes[index]) {
 		return bound, false
 	}
-	if isDefaultFunc {
+	if _, ok := unwrapParenExpr(astRoot).(*tree.DefaultFunc); ok {
 		if fn.Args[1].GetLit() == nil {
 			return bound, false
 		}
@@ -5404,49 +5385,6 @@ func bareColumnDisplayRootToStorageRef(astRoot tree.Expr, bound *plan.Expr, colN
 		}
 	}
 	return DeepCopyExpr(fn.Args[1]), true
-}
-
-// bareEnumSetSourceSharesDeclaration reports whether the bare generated
-// expression root references the owning column with exactly the generated
-// target's ENUM/SET declaration. The raw stored reference then carries the
-// target's semantics directly, preserving bitmaps 0 and 1 unchanged; a
-// differing declaration keeps the displayed label so member mapping stays
-// explicit.
-func bareEnumSetSourceSharesDeclaration(astRoot tree.Expr, target plan.Type, colNames []string, colTypes []plan.Type) bool {
-	if !isEnumOrSetPlanType(&target) {
-		return false
-	}
-	name := astRoot
-	for {
-		paren, isParen := name.(*tree.ParenExpr)
-		if !isParen {
-			break
-		}
-		name = paren.Expr
-	}
-	var col *tree.UnresolvedName
-	switch n := name.(type) {
-	case *tree.UnresolvedName:
-		col = n
-	case *tree.DefaultFunc:
-		col = n.Col
-	default:
-		return false
-	}
-	if col == nil || col.NumParts > 1 {
-		return false
-	}
-	colMatch := col.ColName()
-	for i, c := range colNames {
-		if c != colMatch {
-			continue
-		}
-		if i >= len(colTypes) || !isEnumOrSetPlanType(&colTypes[i]) {
-			return false
-		}
-		return colTypes[i].Id == target.Id && colTypes[i].Enumvalues == target.Enumvalues
-	}
-	return false
 }
 
 func formatCheckConstraintExpr(expr tree.Expr) string {

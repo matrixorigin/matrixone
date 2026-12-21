@@ -107,7 +107,7 @@ func materializedDefaultFuncField(expr *plan.Expr) defaultFuncField {
 }
 
 type OutputColumnProvenance struct {
-	// Result-only field identity retained through internal ANY_VALUE lowering.
+	// Result-only ENUM/SET identity for a typed value without a schema source.
 	// This never restores schema/default source identity for an aggregate.
 	EnumSetResultType *plan.Type
 	// Publication provenance is independent of catalog identity and defaults.
@@ -242,6 +242,10 @@ func (bc *BindContext) outputColumnProvenanceForExpr(expr *plan.Expr) (result Ou
 	}
 	if sourceExpr, ok := transparentOutputSourceExpr(expr); ok {
 		return bc.outputColumnProvenanceForExpr(sourceExpr)
+	}
+	// DEFAULT(col) carries its declaration but has no row-level lineage.
+	if fn := expr.GetF(); validMySQLSpecialDisplayCall(fn) && fn.Args[1].GetLit() != nil {
+		return OutputColumnProvenance{State: ProvenanceNone, EnumSetResultType: &fn.Args[1].Typ}
 	}
 
 	if fn := expr.GetF(); fn != nil && fn.Func != nil {

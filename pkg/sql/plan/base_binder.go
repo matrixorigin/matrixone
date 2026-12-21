@@ -416,7 +416,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		}
 		if b.builder != nil {
 			var rewritten bool
-			expr, rewritten, err = b.builder.rewriteProjectedMySQLSpecialTypeDisplayCast(expr, expr, typ)
+			expr, rewritten, err = b.builder.rewriteProjectedMySQLSpecialTypeDisplayCast(expr, expr, typ, true)
 			if err != nil {
 				return
 			}
@@ -524,24 +524,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		if err != nil {
 			return nil, err
 		}
-		if expr != nil && isEnumOrSetPlanType(&expr.Typ) {
-			if b.bindRawMySQLSpecialType {
-				if isSetPlanType(&expr.Typ) {
-					raw := DeepCopyExpr(expr)
-					raw.Typ.Enumvalues = ""
-					return raw, nil
-				}
-				return expr, nil
-			}
-			preserveSpecialValue := b.mysqlSpecialTargetType != nil &&
-				expr.Typ.Enumvalues == b.mysqlSpecialTargetType.Enumvalues &&
-				((isEnumPlanType(&expr.Typ) && isEnumPlanType(b.mysqlSpecialTargetType)) ||
-					(isSetPlanType(&expr.Typ) && isSetPlanType(b.mysqlSpecialTargetType)))
-			if !preserveSpecialValue {
-				return makeEnumOrSetDisplayValue(b.GetContext(), expr)
-			}
-		}
-		return expr, nil
+		return b.bindMySQLSpecialValue(expr)
 	case *tree.UpdateVal:
 		return &Expr{
 			Expr: &plan.Expr_Lit{
@@ -1120,60 +1103,14 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		}
 	}
 
-	preserveSpecialValue := typ != nil && b.mysqlSpecialTargetType != nil &&
-		((isEnumPlanType(typ) && isEnumPlanType(b.mysqlSpecialTargetType)) ||
-			(isSetPlanType(typ) && isSetPlanType(b.mysqlSpecialTargetType) &&
-				typ.Enumvalues == b.mysqlSpecialTargetType.Enumvalues))
-	// ENUM and SET have distinct storage and display representations. Keep their
-	// display value by default. Numeric and bitwise expression binders explicitly
-	// enable raw storage binding so they follow MySQL's numeric semantics.
-	_, physicalMySQLSpecialRef := b.ctx.physicalMySQLSpecialRefs[astExpr]
-	if !b.bindRawMySQLSpecialType && !physicalMySQLSpecialRef && !preserveSpecialValue && isEnumOrSetPlanType(typ) {
-		if err != nil {
-			errutil.ReportError(b.GetContext(), err)
-			return
-		}
-		// Keep correlation depth on the wrapped reference so an outer
-		// ENUM/SET column resolves through the outer scope instead of
-		// leaking a plain column reference into the subquery scope (#31568).
-		refRelPos, refColPos := relPos, colPos
-		if aggRelPos, aggColPos, ok := b.correlatedFullGroupByAggregateRef(relPos, colPos, col, typ); ok {
-			refRelPos, refColPos = aggRelPos, aggColPos
-		}
-		ref := &Expr{
-			Typ: *typ,
-			Expr: &plan.Expr_Corr{
-				Corr: &plan.CorrColRef{
-					RelPos: refRelPos,
-					ColPos: refColPos,
-					Depth:  depth,
-				},
-			},
-		}
-		if depth == 0 {
-			ref.Expr = &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: relPos,
-					ColPos: colPos,
-					Name:   col,
-				},
-			}
-		}
-		if virtualRead != nil {
-			ref = virtualRead
-		}
-		return makeEnumOrSetDisplayValue(b.GetContext(), ref)
-	}
-
 	if colPos != NotFound {
-		if virtualRead != nil {
-			return virtualRead, nil
-		}
 		expr = &plan.Expr{
 			Typ: *typ,
 		}
 
-		if depth == 0 {
+		if virtualRead != nil {
+			expr = virtualRead
+		} else if depth == 0 {
 			expr.Expr = &plan.Expr_Col{
 				Col: &plan.ColRef{
 					RelPos: relPos,
@@ -1196,8 +1133,12 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		}
 		if err != nil {
 			errutil.ReportError(b.GetContext(), err)
+			return
 		}
-		return
+		if _, physical := b.ctx.physicalMySQLSpecialRefs[astExpr]; physical {
+			return expr, nil
+		}
+		return b.bindMySQLSpecialValue(expr)
 	}
 
 	parent := b.ctx.parentQuery()

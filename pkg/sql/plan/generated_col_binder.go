@@ -95,29 +95,10 @@ func (b *GeneratedColBinder) BindColRef(astExpr *tree.UnresolvedName, _ int32, _
 					},
 				},
 			}
-			// Mirror baseBinder.BindColRef's context-sensitive ENUM/SET binding:
-			// binding a displayed reference adds the label wrapper carrying this
-			// column's own declaration, while a numeric/bitwise context that set
-			// bindRawMySQLSpecialType keeps the stored ordinal/bitmap. A raw SET
-			// reference exposes its physical uint64 bitmap with the member
-			// metadata cleared — the same shape the ordinary physical recovery
-			// produces — so downstream numeric contracts never convert back
-			// through SET semantics; a raw ENUM reference keeps its stored type
-			// and members. The shared function-argument machinery then applies
-			// numeric and boolean-truth contracts afterwards, exactly as in
-			// ordinary SELECT.
-			if !b.displayMySQLSpecialTypes || !isEnumOrSetPlanType(&b.colTypes[i]) {
+			if !b.displayMySQLSpecialTypes {
 				return ref, nil
 			}
-			if b.bindRawMySQLSpecialType {
-				if isSetPlanType(&b.colTypes[i]) {
-					bitmap := DeepCopyExpr(ref)
-					bitmap.Typ.Enumvalues = ""
-					return bitmap, nil
-				}
-				return ref, nil
-			}
-			return makeEnumOrSetDisplayValue(b.GetContext(), ref)
+			return b.bindMySQLSpecialValue(ref)
 		}
 	}
 	return nil, moerr.NewBadFieldErrorf(b.GetContext(), "invalid input: column '%s' does not exist or cannot be referenced by a generated column", astExpr.ColNameOrigin())

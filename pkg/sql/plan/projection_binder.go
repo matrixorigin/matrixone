@@ -133,25 +133,6 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 			// function and aggregate inputs still require their target context.
 			return b.baseBindExpr(astExpr, depth, isRoot)
 		}
-		unwrapped := unwrapParenExpr(astExpr)
-		_, isBareColumn := unwrapped.(*tree.UnresolvedName)
-		_, isDefaultFunc := unwrapped.(*tree.DefaultFunc)
-		if isDefaultFunc {
-			isBareColumn = true
-		}
-		if isBareColumn && isEnumOrSetPlanType(target) && !(isEnumPlanType(target) && b.ctx.isDistinct) {
-			previousTarget := b.mysqlSpecialTargetType
-			b.mysqlSpecialTargetType = target
-			defer func() { b.mysqlSpecialTargetType = previousTarget }()
-		}
-		if isDefaultFunc && !isEnumOrSetPlanType(target) && isNumericAssignmentTarget(*target) {
-			return b.bindWithRawMySQLSpecialTypes(func() (*plan.Expr, error) {
-				return b.baseBindExpr(astExpr, depth, isRoot)
-			})
-		}
-		if isEnumPlanType(target) {
-			return b.baseBindExpr(astExpr, depth, isRoot)
-		}
 		if subquery, ok := scalarSubqueryExpr(astExpr); ok && !subquery.Exists {
 			previousSubqueryTarget := b.numericSubqueryTarget
 			b.numericSubqueryTarget = target

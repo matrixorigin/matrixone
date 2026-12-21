@@ -298,17 +298,14 @@ func (b *OndupUpdateBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool
 }
 
 func (b *OndupUpdateBinder) BindAssignmentExpr(astExpr tree.Expr, target Type) (*plan.Expr, error) {
-	if _, ok := unwrapParenExpr(astExpr).(*tree.DefaultFunc); ok {
-		if isEnumOrSetPlanType(&target) {
-			previousTarget := b.mysqlSpecialTargetType
-			b.mysqlSpecialTargetType = &target
-			defer func() { b.mysqlSpecialTargetType = previousTarget }()
-		} else if isNumericAssignmentTarget(target) {
-			return b.bindWithRawMySQLSpecialTypes(func() (*plan.Expr, error) {
-				return b.BindExpr(astExpr, 0, true)
-			})
-		}
+	expr, err := b.bindAssignmentSource(astExpr, target)
+	if err != nil {
+		return nil, err
 	}
+	return mysqlSpecialAssignmentValue(astExpr, expr, target), nil
+}
+
+func (b *OndupUpdateBinder) bindAssignmentSource(astExpr tree.Expr, target Type) (*plan.Expr, error) {
 	if !useNumericAssignmentContext(target, b.builder.isInsertIgnore) {
 		return b.BindExpr(astExpr, 0, true)
 	}

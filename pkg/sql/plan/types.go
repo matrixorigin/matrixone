@@ -1324,8 +1324,10 @@ type BindContext struct {
 	// boundaries that must preserve output AST categories and bound identity.
 	orderResolution *orderResolutionMetadata
 
-	numericProjectionTypes          []Type
-	mysqlSpecialProjectionTypes     []Type
+	numericProjectionTypes []Type
+	// Only the SELECT writing the row owns its assignment targets. Numeric
+	// inference may propagate into a subquery or set arm independently.
+	assignmentTargets               []*Type
 	numericTableProjectionTypes     map[*tree.Select][]Type
 	numericTableProjectionAmbiguous map[*tree.Select][]bool
 	numericCteByName                map[string]*CTERef
@@ -1493,7 +1495,6 @@ type baseBinder struct {
 	numericParamType                 *Type
 	numericSubqueryTarget            *Type
 	numericFunctionTarget            bool
-	mysqlSpecialTargetType           *Type
 	allowCanonicalNameConstValueCast bool
 	bindRawMySQLSpecialType          bool
 	// suppressDefaultValueBindType prevents a destination column type from

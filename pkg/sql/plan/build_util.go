@@ -1694,11 +1694,9 @@ func bindGeneratedExprAST(
 	// stored reference too, so the bitmap passes through unmodified; string
 	// targets and differing ENUM/SET declarations keep the displayed label
 	// semantics of this repair.
-	if !types.T(typ.Id).IsMySQLString() && !isEnumOrSetPlanType(&typ) ||
-		bareEnumSetSourceSharesDeclaration(astExpr, typ, colNames, colTypes) {
-		if raw, unwrapped := bareColumnDisplayRootToStorageRef(astExpr, planExpr, colNames, colTypes); unwrapped {
-			planExpr = raw
-		}
+	if raw, ok := bareColumnDisplayRootToStorageRef(astExpr, planExpr, colNames, colTypes); ok &&
+		((!types.T(typ.Id).IsMySQLString() && !isEnumOrSetPlanType(&typ)) || mysqlSpecialOrderTypesCompatible(&raw.Typ, &typ)) {
+		planExpr = raw
 	}
 	if err = preservePersistedFormatCompatibility(bindCtx, planExpr); err != nil {
 		return nil, err

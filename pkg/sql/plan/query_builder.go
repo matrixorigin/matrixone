@@ -5014,6 +5014,77 @@ func (builder *QueryBuilder) buildUnion(stmt *tree.UnionClause, astOrderBy tree.
 	return builder.buildUnionWithResultLen(stmt, astOrderBy, astLimit, astRankOption, ctx, isRoot, 0, nil, false, stmt.GeneratedByGroupingSet)
 }
 
+// A transparent derived table may expose a display slot. A matching target
+// can consume the original ordinal or bitmap, even for a SET empty member.
+func (builder *QueryBuilder) projectedAssignmentStorage(expr *Expr, source, target *Type) (*Expr, bool) {
+	if expr.GetCol() == nil || !isEnumOrSetPlanType(target) || !mysqlSpecialOrderTypesCompatible(source, target) {
+		return nil, false
+	}
+	raw, ok := builder.materializeTransparentMySQLSpecialValue(expr)
+	if !ok && isSetPlanType(target) {
+		matches := func(value *Expr) bool {
+			fn := value.GetF()
+			return validMySQLSpecialDisplayCall(fn) && mysqlSpecialOrderTypesCompatible(&fn.Args[1].Typ, target)
+		}
+		if builder.isProjectedDisplayValueExpr(expr, matches, projectedSetAssignment, nil) {
+			raw, ok = builder.materializeProjectedSetBitmap(expr, nil)
+		}
+	}
+	if !ok {
+		return nil, false
+	}
+	raw.Typ = *source
+	raw.Typ.NotNullable = expr.Typ.NotNullable
+	return raw, true
+}
+
+func (builder *QueryBuilder) preserveUnionStorage(nodes []int32, pureNull [][]bool, declarations [][]*Type, column int, target *Type) bool {
+	if !isEnumOrSetPlanType(target) {
+		return false
+	}
+	// Check all arms before changing any. A UINT64 with no declaration
+	// is an integer even though SET uses the same physical representation.
+	values := make([]*Expr, len(nodes))
+	hasValue := false
+	for i, nodeID := range nodes {
+		if pureNull[i][column] {
+			continue
+		}
+		value := builder.qry.Nodes[nodeID].ProjectList[column]
+		if fn := value.GetF(); validMySQLSpecialDisplayCall(fn) {
+			value = fn.Args[1]
+		}
+		if !mysqlSpecialOrderTypesCompatible(&value.Typ, target) &&
+			(value.GetCol() == nil || !mysqlSpecialOrderTypesCompatible(declarations[i][column], target)) {
+			return false
+		}
+		values[i] = value
+		hasValue = true
+	}
+	if !hasValue {
+		return false
+	}
+	for i, value := range values {
+		if value != nil && !isEnumOrSetPlanType(&value.Typ) {
+			raw, ok := builder.projectedAssignmentStorage(value, declarations[i][column], target)
+			if !ok {
+				return false
+			}
+			values[i] = raw
+		}
+	}
+	for i, nodeID := range nodes {
+		fields := builder.qry.Nodes[nodeID].ProjectList
+		if pureNull[i][column] {
+			fields[column].Typ = *DeepCopyType(target)
+			fields[column].Typ.NotNullable = false
+		} else {
+			fields[column] = values[i]
+		}
+	}
+	return true
+}
+
 func (builder *QueryBuilder) buildUnionWithResultLen(
 	stmt *tree.UnionClause,
 	astOrderBy tree.OrderBy,
@@ -5055,16 +5126,6 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	selectStmtLength := len(selectStmts)
 	setProjectionTypes := builder.numericSetProjectionTypes(ctx, selectStmts)
 	allUnionAll := !slices.ContainsFunc(unionTypes, func(op plan.Node_NodeType) bool { return op != plan.Node_UNION_ALL })
-	specialTargets := ctx.mysqlSpecialProjectionTypes
-	if !allUnionAll || distinct {
-		specialTargets = nil
-		setProjectionTypes = slices.Clone(setProjectionTypes)
-		for i := range setProjectionTypes {
-			if isEnumOrSetPlanType(&setProjectionTypes[i]) {
-				setProjectionTypes[i] = Type{}
-			}
-		}
-	}
 	nodes := make([]int32, selectStmtLength)
 	subCtxList := make([]*BindContext, selectStmtLength)
 	var projectLength int
@@ -5072,7 +5133,6 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	for idx, sltStmt := range selectStmts {
 		subCtx := NewBindContext(builder, ctx)
 		subCtx.numericProjectionTypes = setProjectionTypes
-		subCtx.mysqlSpecialProjectionTypes = specialTargets
 		subCtx.normalizeGroupingSetDistinct = distinct && groupingOrderResolve != nil
 		if groupingOrderResolve != nil {
 			subCtx.groupingSetOrderHiddenCount = hiddenResultLen
@@ -5145,52 +5205,11 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	// reset all select's return Projection(type cast up)
 	// we use coalesce function's type check&type cast rule
 	for columnIdx, argsType := range projectTypList {
-		// Keep a storage value through UNION ALL only when every non-NULL
-		// branch has the destination declaration. In particular, an ordinary
-		// UINT64 is not a SET even though it has the same physical type.
-		var target *Type
-		if columnIdx < len(setProjectionTypes) && isEnumOrSetPlanType(&setProjectionTypes[columnIdx]) {
-			target = &setProjectionTypes[columnIdx]
-		} else if columnIdx < len(specialTargets) && isSetPlanType(&specialTargets[columnIdx]) {
-			target = &specialTargets[columnIdx]
-		}
-		if target != nil {
-			matching, hasValue := true, false
-			for i, nodeID := range nodes {
-				if setBranchPureNull[i][columnIdx] {
-					continue
-				}
-				hasValue = true
-				if !mysqlSpecialOrderTypesCompatible(&builder.qry.Nodes[nodeID].ProjectList[columnIdx].Typ, target) {
-					matching = false
-					break
-				}
-			}
-			if matching && hasValue {
-				for i, nodeID := range nodes {
-					if setBranchPureNull[i][columnIdx] {
-						typ := *DeepCopyType(target)
-						typ.NotNullable = false
-						builder.qry.Nodes[nodeID].ProjectList[columnIdx].Typ = typ
-					}
-				}
-				continue
-			}
-			// Undo the destination hint before choosing the common type.
-			// Otherwise a SET bitmap can turn a mixed text/number union numeric.
-			for i, nodeID := range nodes {
-				node := builder.qry.Nodes[nodeID]
-				source := node.ProjectList[columnIdx]
-				if source.Typ.Id != target.Id || !isEnumOrSetPlanType(&source.Typ) || setBranchPureNull[i][columnIdx] {
-					continue
-				}
-				display, displayErr := makeEnumOrSetDisplayValue(builder.GetContext(), source)
-				if displayErr != nil {
-					return 0, displayErr
-				}
-				node.ProjectList[columnIdx] = display
-				argsType[i] = makeTypeByPlan2Expr(display)
-			}
+		// Bind every arm with its own input semantics first. Preserve storage
+		// only for a lossless UNION ALL into the very same declaration.
+		if allUnionAll && !distinct && columnIdx < len(ctx.assignmentTargets) &&
+			builder.preserveUnionStorage(nodes, setBranchPureNull, setBranchOrderTypes, columnIdx, ctx.assignmentTargets[columnIdx]) {
+			continue
 		}
 		// we don't cast null as any type in function
 		// but we will cast null as some target type in union/intersect/minus
@@ -5658,7 +5677,12 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		}
 		var candidate *plan.Type
 		compatible := true
+		valueCount, valueBranch := 0, 0
 		for branchIdx := range subCtxList {
+			if !setBranchPureNull[branchIdx][colIdx] {
+				valueCount++
+				valueBranch = branchIdx
+			}
 			branchType := setBranchOrderTypes[branchIdx][colIdx]
 			if branchType == nil {
 				if colIdx >= len(setBranchPureNull[branchIdx]) || !setBranchPureNull[branchIdx][colIdx] {
@@ -5678,6 +5702,16 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		}
 		if compatible && candidate != nil {
 			ctx.setMySQLSpecialOrderType(int32(colIdx), candidate)
+			// A single field with only bare NULL peers retains its domain.
+			// Two fields or a computed value such as DEFAULT(e) produce text,
+			// even if every arm shares the same definition order.
+			if valueCount == 1 {
+				field := mysqlSpecialTypeFromProvenance(subCtxList[valueBranch].outputColumnProvenanceForProject(int32(colIdx)))
+				if field != nil {
+					field.NotNullable = false
+					ctx.setOutputColumnProvenance(int32(colIdx), OutputColumnProvenance{State: ProvenanceNone, EnumSetResultType: field})
+				}
+			}
 		}
 	}
 	havingBinder := NewHavingBinder(builder, ctx)
@@ -16967,19 +17001,6 @@ func bindProjectionExprWithNumericTarget(
 	astExpr tree.Expr,
 	projectIdx int,
 ) (*plan.Expr, error) {
-	if projectIdx < len(ctx.mysqlSpecialProjectionTypes) {
-		target := ctx.mysqlSpecialProjectionTypes[projectIdx]
-		if target.Id != 0 && !(isEnumPlanType(&target) && ctx.isDistinct) {
-			unwrapped := unwrapParenExpr(astExpr)
-			_, isBareCol := unwrapped.(*tree.UnresolvedName)
-			_, isDefaultFunc := unwrapped.(*tree.DefaultFunc)
-			if isBareCol || isDefaultFunc {
-				previousSpecial := projectionBinder.mysqlSpecialTargetType
-				projectionBinder.mysqlSpecialTargetType = &target
-				defer func() { projectionBinder.mysqlSpecialTargetType = previousSpecial }()
-			}
-		}
-	}
 	if projectIdx < len(ctx.numericProjectionTypes) {
 		target := ctx.numericProjectionTypes[projectIdx]
 		if target.Id != 0 {
@@ -16987,7 +17008,20 @@ func bindProjectionExprWithNumericTarget(
 			defer func() { projectionBinder.numericTargetType = nil }()
 		}
 	}
-	return projectionBinder.BindExpr(astExpr, 0, true)
+	expr, err := projectionBinder.BindExpr(astExpr, 0, true)
+	if err != nil {
+		return nil, err
+	}
+	if !ctx.isDistinct && projectIdx < len(ctx.assignmentTargets) && ctx.assignmentTargets[projectIdx] != nil {
+		target := ctx.assignmentTargets[projectIdx]
+		expr = mysqlSpecialAssignmentValue(astExpr, expr, *target)
+		if isEnumOrSetPlanType(target) {
+			if raw, ok := projectionBinder.builder.projectedAssignmentStorage(expr, ctx.mysqlSpecialOrderTypeForExpr(expr), target); ok {
+				expr = raw
+			}
+		}
+	}
+	return expr, nil
 }
 
 func (builder *QueryBuilder) appendStep(nodeID int32) int32 {
