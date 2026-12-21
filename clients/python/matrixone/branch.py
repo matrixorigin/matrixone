@@ -23,7 +23,7 @@ from collections.abc import Mapping
 from enum import Enum
 
 from .exceptions import BranchError, ConnectionError
-from ._sql_literals import sql_object_name, sql_string_token, sql_literal
+from ._sql_literals import sql_literal, sql_object_name, sql_string_token, string_grammar_token
 from ._utils import get_table_name
 
 
@@ -161,7 +161,15 @@ class BaseBranchManager:
             raise BranchError("keys must be an iterable of scalar primary keys") from exc
         if not keys or any(key is None or isinstance(key, (tuple, list, Mapping)) for key in keys):
             raise BranchError("keys must contain non-null scalar primary keys")
-        clause = ", ".join(sql_literal(key) for key in keys)
+        # PICK accepts literal keys, not the CONVERT expression used for
+        # mode-independent backslashes in ordinary SQL predicates.
+        try:
+            clause = ", ".join(
+                string_grammar_token(key, context="PICK key") if isinstance(key, str) else sql_literal(key)
+                for key in keys
+            )
+        except (TypeError, ValueError) as exc:
+            raise BranchError(str(exc)) from exc
         return self._build_transfer_sql("pick", source_table, target_table, on_conflict, f" keys({clause})")
 
     @staticmethod

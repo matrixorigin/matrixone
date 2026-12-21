@@ -633,3 +633,52 @@ async def test_branch_merge_and_pick_outside_session(client, async_client, kind)
     finally:
         for table in (src, dst):
             client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async'])
+async def test_computed_predicate_preserves_write_scope(client, async_client, kind):
+    owner = client if kind == 'sync' else async_client
+    table = name('computed_scope_')
+
+    class Flags(sa.orm.declarative_base()):
+        __tablename__ = table
+        id = sa.Column(sa.Integer, primary_key=True)
+        x = sa.Column(sa.Integer)
+        y = sa.Column(sa.Integer)
+        marked = sa.Column(sa.Integer)
+        active = sa.orm.column_property(sa.or_(x == 1, y == 1))
+
+    def inactive():
+        return owner.query(Flags).filter_by(active=False)
+
+    client.execute(f'CREATE TABLE {table}(id INT PRIMARY KEY, x INT, y INT, marked INT)')
+    try:
+        client.execute(f'INSERT INTO {table} VALUES (1,1,0,0),(2,0,1,0),(3,0,0,0),(4,1,1,0),(5,NULL,0,0)')
+        assert [r.id for r in await resolve(inactive().all())] == [3]
+        await resolve(inactive().update(marked=1).execute())
+        assert client.execute(f'SELECT id, marked FROM {table} ORDER BY id').rows == [
+            (1, 0), (2, 0), (3, 1), (4, 0), (5, 0)
+        ]
+        await resolve(inactive().delete())
+        assert client.execute(f'SELECT id FROM {table} ORDER BY id').rows == [(1,), (2,), (4,), (5,)]
+    finally:
+        client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async'])
+async def test_pick_string_keys_preserve_exact_values(client, async_client, kind):
+    owner = client if kind == 'sync' else async_client
+    src, dst = name('pick_src_'), name('pick_dst_')
+    keys = [r'c:\new', "O'Reilly", 'trailing\\']
+    try:
+        for table in (src, dst):
+            client.execute(f'CREATE TABLE {table}(k VARCHAR(80) PRIMARY KEY, v INT)')
+        for i, key in enumerate(keys + ['c:new', 'c:\new', 'trailing']):
+            client.execute(f'INSERT INTO {src} VALUES (?, ?)', (key, i))
+        await resolve(owner.branch.pick(src, dst, keys))
+        assert client.execute(f'SELECT k FROM {dst} ORDER BY v').rows == [(key,) for key in keys]
+    finally:
+        for table in (src, dst):
+            client.execute(f'DROP TABLE IF EXISTS {table}')

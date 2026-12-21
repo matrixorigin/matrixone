@@ -176,5 +176,33 @@ def test_join_wildcards_use_their_own_column_types(client):
     score = sa.type_coerce(other.n * 2, PlusOne).label('score')
     assert tuple(q.select('other.*', score).one()) == (1, 4, 'red', 9)
     assert tuple(q.select('items.*', score).one()) == (1, 5, 'red', 9)
+    assert tuple(q.select('ITEMS.*', score).one()) == (1, 5, 'red', 9)
     assert tuple(q.select('*', score).one()) == (1, 5, 'red', 1, 4, 'red', 9)
     assert tuple(q.select('other.*', score, 'items.*').one()) == (1, 4, 'red', 9, 1, 5, 'red')
+
+
+def test_excluded_name_can_be_an_explicit_alias(client):
+    class Renamed(declarative_base()):
+        __table__ = Item.__table__
+        __mapper_args__ = {
+            'exclude_properties': [Item.__table__.c.text],
+            'properties': {'text': Item.__table__.c.n},
+        }
+
+    for fields in [('*',), ('id', 'n AS text'), ('id', 'n as `text`', 'text'), ('*', 'n AS text')]:
+        row = Query(Renamed, client).select(*fields).one()
+        assert (row.id, row.text) == (1, 4)
+
+
+def test_computed_predicate_groups_boolean_logic_before_mutating(client):
+    class Flags(declarative_base()):
+        __table__ = Item.__table__
+        active = column_property(sa.or_(Item.__table__.c.n == 4, Item.__table__.c.text == 'blue'))
+
+    client.execute("INSERT INTO items VALUES (2,0,'blue'), (3,0,'red'), (4,NULL,'red')")
+    assert [row.id for row in client.query(Flags).filter_by(active=None).all()] == [4]
+    assert [row.id for row in client.query(Flags).filter_by(active=False).all()] == [3]
+    client.query(Flags).filter_by(active=False).update(text='edited').execute()
+    assert client.execute("SELECT id FROM items WHERE text='edited'").rows == [(3,)]
+    client.query(Flags).filter_by(active=False).delete()
+    assert client.execute('SELECT id FROM items ORDER BY id').rows == [(1,), (2,), (4,)]

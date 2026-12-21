@@ -65,7 +65,7 @@ async def test_pick_validates_before_dispatch_and_uses_the_selected_executor():
             if manager_cls is AsyncBranchManager:
                 await result
 
-        for invalid in [None, [], '12', {}, [None], [(1, 2)]]:
+        for invalid in [None, [], '12', {}, [None], [(1, 2)], ['valid', 'a\x00b'], [r'c:\$dir']]:
             with pytest.raises(BranchError):
                 await pick(invalid)
         execute.assert_not_called()

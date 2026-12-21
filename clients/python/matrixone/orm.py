@@ -29,6 +29,7 @@ This provides better type safety and integration with SQLAlchemy.
 from __future__ import annotations
 
 import logging
+import re
 from ._query_compilation import (
     conjoin_conditions,
     compile_expression,
@@ -106,6 +107,13 @@ def _model_table_name(model, legacy=False):
         name = sql_identifier(table.name)
         return sql_identifier(table.schema) + '.' + name if table.schema else name
     return getattr(model, '__tablename__', None) or getattr(model, '_table_name', None) or model.__name__.lower()
+
+
+def _is_wildcard(column):
+    if not isinstance(column, str) and not getattr(column, 'is_literal', False):
+        return False
+    token = str(column).strip()
+    return token == '*' or token.endswith('.*')
 
 
 def _computed_attribute(column):
@@ -499,13 +507,24 @@ class Query:
         mapped = self._mapped_columns()
         if mapped is None:
             return [self.model_class(**dict(zip(columns, row))) for row in result.rows]
-        # A result label can be a mapped attribute alias. Physical names
-        # take precedence, including excluded columns returned by SELECT *.
-        attributes = {name: key for key, name in mapped.items()}
-        physical = {col.name for col in table.columns}
-        attributes.update((key, key) for key in mapped if key not in physical)
+        physical = {name: key for key, name in mapped.items()}
+        excluded = {col.name for col in table.columns} - physical.keys()
+        attributes = [physical.get(name, name if name in mapped and name not in excluded else None) for name in columns]
+        # An explicit AS can deliberately name an attribute that shares a
+        # name with an excluded column. Wildcard slots remain physical.
+        fields = self._select_columns
+        if fields and excluded.intersection(mapped):
+            stars = [i for i, field in enumerate(fields) if _is_wildcard(field)]
+            for i, field in enumerate(fields):
+                if not re.search(r'(?i)\s+AS\s+', field):
+                    continue
+                if stars and stars[0] < i < stars[-1]:
+                    raise ValueError('Ambiguous alias between wildcard projections')
+                slot = i if not stars or i < stars[0] else len(columns) - len(fields) + i
+                if 0 <= slot < len(columns) and columns[slot] in mapped:
+                    attributes[slot] = columns[slot]
         return [
-            self.model_class(**{attributes[name]: value for name, value in zip(columns, row) if name in attributes})
+            self.model_class(**{key: value for key, value in zip(attributes, row) if key is not None})
             for row in result.rows
         ]
 
@@ -1183,7 +1202,14 @@ class BaseMatrixOneQuery:
                     raise ValueError(f'Unknown model field: {key}')
         renders = []
         for key, value in kwargs.items():
-            physical_name = self._columns[key].name if self._is_sqlalchemy_model else key
+            mapped = self._columns.get(key)
+            if _computed_attribute(mapped):
+                # Compare the complete expression before compilation. Appending
+                # "= value" to rendered OR/AND changes the rows a write targets.
+                condition = mapped.is_(None) if value is None else mapped == value
+                renders.append(lambda c=condition: self._compile(c, predicate=True))
+                continue
+            physical_name = mapped.name if self._is_sqlalchemy_model else key
             if self._is_sqlalchemy_model:
                 from sqlalchemy.dialects.mysql import dialect
 
@@ -1193,9 +1219,7 @@ class BaseMatrixOneQuery:
                     value = processor(value)
             suffix = ' IS NULL' if value is None else ' = ' + sql_literal(value)
 
-            def render(name=physical_name, suffix=suffix, mapped=self._columns.get(key)):
-                if _computed_attribute(mapped):
-                    return self._compile(mapped) + suffix
+            def render(name=physical_name, suffix=suffix, mapped=mapped):
                 column = sql_identifier(name)
                 if self._is_sqlalchemy_model and (
                     self._table_alias or self._joins or self._source_selectable is not self.model_class.__table__
@@ -1578,23 +1602,30 @@ class BaseMatrixOneQuery:
         if token == '*':
             return sources if any(source is not None for source in sources) else [None]
         parts = identifier_parts(token[:-2], qualified=True)
-        matches = [
-            source
-            for source in sources
-            if getattr(source, 'name', None) == parts[-1]
-            and (len(parts) == 1 or getattr(source, 'schema', None) == parts[0])
-        ]
-        return matches if len(matches) == 1 else [None]
+        # Prefer exact names for case-sensitive servers. A successful query
+        # can also resolve a differently cased qualifier on other servers.
+        exact, folded = [], []
+        for source in sources:
+            name = getattr(source, 'name', None)
+            if name is None:
+                continue
+            actual = (name,) if len(parts) == 1 else (getattr(source, 'schema', None), name)
+            if actual == parts:
+                exact.append(source)
+            elif all(a is not None and a.lower() == b.lower() for a, b in zip(actual, parts)):
+                folded.append(source)
+        matches = exact or folded
+        if len(matches) > 1:
+            raise ValueError('Ambiguous wildcard source')
+        return matches or [None]
 
     def _result_expressions(self, names):
         """Match typed projections to cursor slots without crossing source boundaries."""
         projection = self._select_columns
         stars = {}
         for index, col in enumerate(projection):
-            if isinstance(col, str) or getattr(col, 'is_literal', False):
-                token = str(col).strip()
-                if token == '*' or token.endswith('.*'):
-                    stars[index] = self._wildcard_sources(token)
+            if _is_wildcard(col):
+                stars[index] = self._wildcard_sources(str(col).strip())
         if not stars:
             return projection, False
         expressions = []

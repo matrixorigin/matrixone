@@ -268,6 +268,9 @@ Picking rows by primary key
 Use a client outside an explicit transaction for both MERGE and PICK.
 PICK accepts a nonempty iterable of scalar primary keys. It skips conflicts
 by default. Use ``on_conflict="accept"`` to take the source values.
+Text keys can contain backslashes. The SDK rejects NUL and text containing
+both a backslash and a dollar sign before sending the statement, because the
+PICK grammar cannot reliably represent these values across SQL modes.
 
 .. code-block:: python
 
