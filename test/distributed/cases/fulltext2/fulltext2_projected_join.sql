@@ -75,4 +75,18 @@ select d.id, match(d.body) against('other') as score from (select * from docs or
 -- An unpaginated derived table is served, paginated after the MATCH.
 select q.id, match(q.body) against('other') as score from (select d.id, d.body from docs d join members m on m.k = d.id) q order by q.id limit 1;
 
+-- #35527: the same MATCH selected more than once, with that MATCH in WHERE, is the same score in
+-- every column. A derived table does not read the unrelated float column of the other join side.
+select id, match(body) against('needle') a, match(body) against('needle') b from docs where match(body) against('needle') order by id;
+select id, match(body) against('needle') a, match(body) against('other') w, match(body) against('needle') b, match(body) against('needle') c from docs where match(body) against('needle') order by id;
+create table other(id bigint, n float);
+insert into other values (1,101.5),(2,102.5),(4,104.5);
+select o.id, o.n, d.a, d.b from other o join (select id, match(body) against('needle') a, match(body) against('needle') b from docs where match(body) against('needle')) d on o.id = d.id order by o.id;
+-- The same through an index that covers the query with its INCLUDE column.
+create table covered(id bigint primary key, body text, st int);
+insert into covered values (1,'needle anchor',10),(2,'needle other',20),(3,'anchor other',30),(4,'needle anchor',40),(5,'filler text',50);
+create fulltext2 index ftc on covered(body) include (st);
+alter table covered alter reindex ftc fulltext2 force_sync;
+select id, st, match(body) against('needle') a, match(body) against('needle') b from covered where match(body) against('needle') order by id;
+
 drop database ft2_proj_join;

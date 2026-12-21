@@ -589,21 +589,16 @@ func (builder *QueryBuilder) applyJoinFullTextIndices(nodeID int32, projNode *pl
 
 	indexDefs = append(indexDefs, filter_indexDefs...)
 
-	// Check Equal fulltext_match function
-	ret_proj_node_ids_map := make(map[int32]int32)
-
-	proj_offset := len(filterids)
+	// proj_match_pos[i] is the ft_filters position whose index scan scores projids[i].
+	// Several projections may share one position.
+	proj_match_pos := make([]int32, len(projids))
 	for i, id := range projids {
-
-		eqfid, ok := eqmap[int32(i)]
-		if ok {
+		if eqfid, ok := eqmap[int32(i)]; ok {
 			// equivalent filter found
-			ret_proj_node_ids_map[eqfid] = int32(i)
+			proj_match_pos[i] = eqfid
 		} else {
-			// proj filter not match with filter list so add to ft_filters
-			// and append the corresponding ret_proj_node_ids position
-			ftlen := len(ft_filters)
-			ret_proj_node_ids_map[int32(ftlen)] = int32(i)
+			// no equal filter, so this projection gets an index scan of its own
+			proj_match_pos[i] = int32(len(ft_filters))
 			ft_filters = append(ft_filters, projNode.ProjectList[id])
 			indexDefs = append(indexDefs, proj_indexDefs[i])
 		}
@@ -614,7 +609,6 @@ func (builder *QueryBuilder) applyJoinFullTextIndices(nodeID int32, projNode *pl
 	// map a node id back to, because the expression holding them is rewritten by argument
 	// (served) rather than replaced wholesale. Appending them last keeps the filter/projection
 	// index arithmetic above untouched.
-	extraStart := len(ft_filters)
 	ft_filters = append(ft_filters, wrappedExprs...)
 	indexDefs = append(indexDefs, wrapped_indexDefs...)
 
@@ -743,26 +737,8 @@ func (builder *QueryBuilder) applyJoinFullTextIndices(nodeID int32, projNode *pl
 		// this scan answers ft_filters[i]; wrapped MATCHes equal to it now resolve to its score
 		served[i].nodeID = curr_ftnode_id
 
-		// save the created fulltext node to either filter or projection
-		// check equal fulltext_match() and return node id to correct project position
-		if i >= extraStart {
-			// a wrapped-only match: served[i] above is its whole record
-		} else if i < proj_offset {
-			v, ok := ret_proj_node_ids_map[int32(i)]
-			if ok {
-				// equal fulltext_match() in proj and filter
-				ret_proj_node_ids[v] = curr_ftnode_id
-			}
+		if i < len(ret_filter_node_ids) {
 			ret_filter_node_ids[i] = curr_ftnode_id
-		} else {
-			v, ok := ret_proj_node_ids_map[int32(i)]
-			if ok {
-				// remaining fulltext_match() should have its position from reverse_eqmap too
-				ret_proj_node_ids[v] = curr_ftnode_id
-
-			} else {
-				return -1, nil, nil, nil, moerr.NewInternalError(builder.GetContext(), "Invalid ret_proj_node_ids_map")
-			}
 		}
 
 		curr_ftnode := builder.qry.Nodes[curr_ftnode_id]
@@ -846,6 +822,14 @@ func (builder *QueryBuilder) applyJoinFullTextIndices(nodeID int32, projNode *pl
 		}
 		last_ftnode_pkcol = DeepCopyExpr(curr_ftnode_pkcol)
 
+	}
+
+	for i, pos := range proj_match_pos {
+		if pos < 0 || int(pos) >= len(served) || served[pos].nodeID < 0 {
+			return -1, nil, nil, nil, moerr.NewInternalErrorf(
+				builder.GetContext(), "projected fulltext match %d has no index scan", i)
+		}
+		ret_proj_node_ids[i] = served[pos].nodeID
 	}
 
 	// Determine join structure based on whether scanNode still has non-fulltext filters.

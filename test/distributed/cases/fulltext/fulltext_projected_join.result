@@ -142,4 +142,19 @@ not supported: MATCH() AGAINST() function cannot be replaced by FULLTEXT INDEX a
 select q.id, match(q.body) against('other') as score from (select d.id, d.body from docs d join members m on m.k = d.id) q order by q.id limit 1;
 ➤ id[-5,64,0]  ¦  score[7,5,0]  𝄀
 2  ¦  0.15835625
+select id, match(body) against('needle') a, match(body) against('needle') b from docs where match(body) against('needle') order by id;
+➤ id[-5,64,0]  ¦  a[7,5,0]  ¦  b[7,5,0]  𝄀
+1  ¦  0.049216866  ¦  0.049216866  𝄀
+2  ¦  0.049216866  ¦  0.049216866  𝄀
+4  ¦  0.049216866  ¦  0.049216866
+select id, match(body) against('needle') a, match(body) against('other') w, match(body) against('needle') b, match(body) against('needle') c from docs where match(body) against('needle') order by id;
+➤ id[-5,64,0]  ¦  a[7,5,0]  ¦  w[7,5,0]  ¦  b[7,5,0]  ¦  c[7,5,0]  𝄀
+2  ¦  0.049216866  ¦  0.15835625  ¦  0.049216866  ¦  0.049216866
+create table other(id bigint, n float);
+insert into other values (1,101.5),(2,102.5),(4,104.5);
+select o.id, o.n, d.a, d.b from other o join (select id, match(body) against('needle') a, match(body) against('needle') b from docs where match(body) against('needle')) d on o.id = d.id order by o.id;
+➤ id[-5,64,0]  ¦  n[7,24,0]  ¦  a[7,5,0]  ¦  b[7,5,0]  𝄀
+1  ¦  101.5  ¦  0.049216866  ¦  0.049216866  𝄀
+2  ¦  102.5  ¦  0.049216866  ¦  0.049216866  𝄀
+4  ¦  104.5  ¦  0.049216866  ¦  0.049216866
 drop database ft_proj_join;
