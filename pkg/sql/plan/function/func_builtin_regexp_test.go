@@ -613,3 +613,24 @@ func TestMixedCaseMatchM4A(t *testing.T) {
 		}
 	}
 }
+
+func TestExtendedRegexpPredicates(t *testing.T) {
+	rs := newOpBuiltInRegexp().regMap
+	for _, pat := range []string{"a(?=b)", "a(?!c)", "(?<=a)b", "(?<!c)b", "(?>a)b", "(a)\\1"} {
+		for _, tc := range []struct {
+			str      string
+			ci, want bool
+		}{{"aab", false, true}, {"AAB", true, true}, {"ccc", false, false}} {
+			got, err := rs.matchPredicate(pat, tc.str, tc.ci)
+			require.NoError(t, err, pat)
+			require.Equal(t, tc.want, got, pat)
+		}
+	}
+	ok, err := rs.regularLike("(?>a|ab)c", "abc", "")
+	require.NoError(t, err)
+	require.False(t, ok)
+	_, err = rs.matchPredicate("(?=", "test", false)
+	require.Error(t, err)
+	_, err = rs.matchPredicate("[", "test", false)
+	require.Error(t, err)
+}

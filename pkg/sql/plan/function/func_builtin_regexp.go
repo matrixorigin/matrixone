@@ -20,7 +20,10 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
+
+	"github.com/dlclark/regexp2"
 
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
@@ -547,22 +550,22 @@ func optimizeAnchoredLikeSegments(ctx context.Context, p1 vector.FunctionParamet
 func (op *opBuiltInRegexp) builtInRegMatch(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	_, ci := patternCharset(parameters)
 	return opBinaryStrStrToFixedWithErrorCheck[bool](parameters, result, proc, length, func(v1, v2 string) (bool, error) {
-		reg, err := op.regMap.getRegularMatcherForMatch(v2, ci)
+		matched, err := op.regMap.matchPredicate(v2, v1, ci)
 		if err != nil {
 			return false, err
 		}
-		return reg.MatchString(v1), nil
+		return matched, nil
 	}, selectList)
 }
 
 func (op *opBuiltInRegexp) builtInNotRegMatch(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	_, ci := patternCharset(parameters)
 	return opBinaryStrStrToFixedWithErrorCheck[bool](parameters, result, proc, length, func(v1, v2 string) (bool, error) {
-		reg, err := op.regMap.getRegularMatcherForMatch(v2, ci)
+		matched, err := op.regMap.matchPredicate(v2, v1, ci)
 		if err != nil {
 			return false, err
 		}
-		return !reg.MatchString(v1), nil
+		return !matched, nil
 	}, selectList)
 }
 
@@ -855,7 +858,8 @@ func (op *opBuiltInRegexp) builtInRegexpReplace(parameters []*vector.Vector, res
 }
 
 type regexpSet struct {
-	mp map[string]*regexp.Regexp
+	extended map[string]*regexp2.Regexp
+	mp       map[string]*regexp.Regexp
 }
 
 func (rs *regexpSet) getRegularMatcher(pat string) (*regexp.Regexp, error) {
@@ -879,14 +883,52 @@ func (rs *regexpSet) getRegularMatcher(pat string) (*regexp.Regexp, error) {
 	return reg, nil
 }
 
-func (rs *regexpSet) getRegularMatcherForMatch(pat string, ci bool) (*regexp.Regexp, error) {
+// Keep the linear matcher for ordinary patterns. Only retry unsupported
+// predicate constructs, and bound the backtracking engine's execution time.
+func (rs *regexpSet) matchPredicate(pat, str string, ci bool) (bool, error) {
 	if pat == "" {
-		return nil, moerr.NewRegexpIllegalArgumentNoCtx()
+		return false, moerr.NewRegexpIllegalArgumentNoCtx()
 	}
 	if ci {
 		pat = "(?i)" + pat
 	}
-	return rs.getRegularMatcher(pat)
+	if re := rs.extended[pat]; re != nil {
+		return re.MatchString(str)
+	}
+	reg, err := rs.getRegularMatcher(pat)
+	if err == nil {
+		return reg.MatchString(str), nil
+	}
+	if !extendedPredicateSyntax(pat) {
+		return false, err
+	}
+	re, compileErr := regexp2.Compile(pat, regexp2.RE2)
+	if compileErr != nil {
+		return false, err
+	}
+	re.MatchTimeout = 100 * time.Millisecond
+	if rs.extended == nil || len(rs.extended) >= mapSizeForRegexp {
+		rs.extended = make(map[string]*regexp2.Regexp)
+	}
+	rs.extended[pat] = re
+	return re.MatchString(str)
+}
+
+func extendedPredicateSyntax(pat string) bool {
+	for i := 0; i < len(pat); i++ {
+		if pat[i] == '\\' {
+			i++
+			if i < len(pat) && pat[i] >= '1' && pat[i] <= '9' {
+				return true
+			}
+			continue
+		}
+		if pat[i] == '(' && (strings.HasPrefix(pat[i:], "(?=") || strings.HasPrefix(pat[i:], "(?!") ||
+			strings.HasPrefix(pat[i:], "(?<=") || strings.HasPrefix(pat[i:], "(?<!") || strings.HasPrefix(pat[i:], "(?>")) {
+			return true
+		}
+	}
+	return false
 }
 
 func (rs *regexpSet) regularMatchForLikeOp(pat []byte, str []byte) (match bool, err error) {
@@ -1191,15 +1233,10 @@ func (rs *regexpSet) regularLike(pat string, str string, matchType string) (bool
 	if pat == "" {
 		return false, moerr.NewRegexpIllegalArgumentNoCtx()
 	}
-	rule := fmt.Sprintf("(?%s)%s", mt, pat)
-
-	reg, err := rs.getRegularMatcher(rule)
-	if err != nil {
-		return false, err
+	if mt != "" {
+		pat = "(?" + mt + ")" + pat
 	}
-
-	match := reg.MatchString(str)
-	return match, nil
+	return rs.matchPredicate(pat, str, false)
 }
 
 // Support four arguments:

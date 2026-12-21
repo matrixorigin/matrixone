@@ -615,7 +615,9 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 			}
 		}
 	}
-	if name == "like" && (len(args) == 2 || len(args) == 3) && enumTextOperand(args[0]) && enumTextOperand(args[1]) {
+	explicitRegexp := (name == "reg_match" || name == "not_reg_match") && len(args) == 2 &&
+		args[1].Typ.CollationCoercibilitySet && args[1].Typ.CollationCoercibility == 0
+	if (explicitRegexp || name == "like") && (len(args) == 2 || len(args) == 3) && enumTextOperand(args[0]) && enumTextOperand(args[1]) {
 		selected, found := enumComparisonCollation(args, bindCtx)
 		if found && selected.identity != types.EnumCollationLegacy {
 			converted, err := coerceWeakerBinaryStrings(ctx, args, selected)

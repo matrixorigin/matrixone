@@ -5755,6 +5755,14 @@ func (b *baseBinder) bindNumVal(astExpr *tree.NumVal, typ Type) (*Expr, error) {
 		return returnHexNumExpr(string(bytes), true)
 	case tree.P_char:
 		expr := makePlan2StringConstExprWithType(astExpr.String())
+		if name := astExpr.ExplicitCollation; name != "" {
+			id := types.TextCollationForName(name)
+			if strings.EqualFold(name, "utf8mb4_unicode_ci") {
+				// Use the same matcher as explicit unicode_ci columns.
+				id = types.CharsetUTF8
+			}
+			(stringCollation{identity: uint32(id), rank: 0}).apply(&expr.Typ)
+		}
 		return expr, nil
 	case tree.P_star:
 		expr := makePlan2StringConstExprWithType(astExpr.String())
