@@ -5785,3 +5785,27 @@ func TestLiteralCollateRoundTrip(t *testing.T) {
 		stmt.Free()
 	}
 }
+
+func TestParenthesizedLiteralCollateRoundTrip(t *testing.T) {
+	for _, expr := range []string{"('apple')", "(('apple'))"} {
+		t.Run(expr, func(t *testing.T) {
+			const collation = "utf8mb4_unicode_ci"
+			query := "select 'Apple' regexp " + expr + " collate " + collation
+			checkAndFormat := func(query string) string {
+				stmt, err := ParseOne(t.Context(), query, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				comparison := firstSelectExpr(t, stmt).(*tree.ComparisonExpr)
+				pattern := comparison.Right
+				for nesting := strings.Count(expr, "("); nesting > 0; nesting-- {
+					paren, ok := pattern.(*tree.ParenExpr)
+					require.True(t, ok, "unexpected pattern node %T", pattern)
+					pattern = paren.Expr
+				}
+				require.Equal(t, collation, pattern.(*tree.NumVal).ExplicitCollation)
+				return tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithReplayableComparisonOps())
+			}
+			checkAndFormat(checkAndFormat(query))
+		})
+	}
+}

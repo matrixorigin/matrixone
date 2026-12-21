@@ -303,8 +303,8 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 		}
 		return true, nil
 	}
-	// opt rule #2.2: single char matches _
-	// XXX in UTF8 world, should we do single RUNE matches _?
+	// opt rule #2.2: '_' consumes one character. Binary LIKE uses its
+	// separate byte matcher and never reaches these text fast paths.
 	if n == 1 && pat[0] == '_' {
 		for i := uint64(0); i < uint64(length); i++ {
 			if likeBatchCanceled(ctx, i) {
@@ -312,7 +312,8 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 			}
 			v1, null1 := p1.GetStrValue(i)
 			v1 = specialFnForV(v1)
-			if err := rs.Append(len(v1) == 1, null1); err != nil {
+			_, width := utf8.DecodeRune(v1)
+			if err := rs.Append(width != 0 && width == len(v1), null1); err != nil {
 				return true, err
 			}
 		}
@@ -365,7 +366,8 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 					}
 					v1, null1 := p1.GetStrValue(i)
 					v1 = specialFnForV(v1)
-					if err := rs.Append(len(v1) == len(literal)+1 && bytes.Equal(literal, v1[1:]), null1); err != nil {
+					_, width := utf8.DecodeRune(v1)
+					if err := rs.Append(width != 0 && bytes.Equal(literal, v1[width:]), null1); err != nil {
 						return true, err
 					}
 				}
@@ -395,7 +397,8 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 					}
 					v1, null1 := p1.GetStrValue(i)
 					v1 = specialFnForV(v1)
-					if err := rs.Append(len(v1) == len(prefix)+1 && bytes.Equal(prefix, v1[:len(prefix)]), null1); err != nil {
+					_, width := utf8.DecodeLastRune(v1)
+					if err := rs.Append(width != 0 && bytes.Equal(prefix, v1[:len(v1)-width]), null1); err != nil {
 						return true, err
 					}
 				}
@@ -440,7 +443,8 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 					}
 					v1, null1 := p1.GetStrValue(i)
 					v1 = specialFnForV(v1)
-					if err := rs.Append(len(v1) > 0 && bytes.HasSuffix(v1[:len(v1)-1], suffix), null1); err != nil {
+					_, width := utf8.DecodeLastRune(v1)
+					if err := rs.Append(width != 0 && bytes.HasSuffix(v1[:len(v1)-width], suffix), null1); err != nil {
 						return true, err
 					}
 				}
@@ -455,7 +459,8 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 					}
 					v1, null1 := p1.GetStrValue(i)
 					v1 = specialFnForV(v1)
-					if err := rs.Append(len(v1) > 0 && bytes.HasPrefix(v1[1:], prefix), null1); err != nil {
+					_, width := utf8.DecodeRune(v1)
+					if err := rs.Append(width != 0 && bytes.HasPrefix(v1[width:], prefix), null1); err != nil {
 						return true, err
 					}
 				}
@@ -734,13 +739,14 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 }
 
 func (op *opBuiltInRegexp) builtInRegexpLike(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	_, defaultCI := patternCharset(parameters[:2])
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	p2 := vector.GenerateFunctionStrParameter(parameters[1])
 	rs := vector.MustFunctionResult[bool](result)
 
 	if len(parameters) == 2 {
 		return opBinaryStrStrToFixedWithErrorCheck[bool](parameters, result, proc, length, func(v1, v2 string) (bool, error) {
-			match, err := op.regMap.regularLike(v2, v1, "c")
+			match, err := op.regMap.regularLike(v2, v1, "", defaultCI)
 			return match, err
 		}, selectList)
 	} else if len(parameters) == 3 {
@@ -759,7 +765,7 @@ func (op *opBuiltInRegexp) builtInRegexpLike(parameters []*vector.Vector, result
 					return err
 				}
 			} else {
-				match, err := op.regMap.regularLike(string(pat), string(expr), string(mt))
+				match, err := op.regMap.regularLike(string(pat), string(expr), string(mt), defaultCI)
 				if err != nil {
 					return err
 				}
@@ -1225,8 +1231,8 @@ func (rs *regexpSet) regularInstr(pat string, str string, pos, occurrence int64,
 	return int64(utf8.RuneCountInString(str[:start+matches[occurrence-1][retOption]])) + 1, nil
 }
 
-func (rs *regexpSet) regularLike(pat string, str string, matchType string) (bool, error) {
-	mt, err := getPureMatchType(matchType)
+func (rs *regexpSet) regularLike(pat string, str string, matchType string, defaultCI bool) (bool, error) {
+	mt, err := getPureMatchType(matchType, defaultCI)
 	if err != nil {
 		return false, err
 	}
@@ -1244,9 +1250,12 @@ func (rs *regexpSet) regularLike(pat string, str string, matchType string) (bool
 // c: case sensitive.
 // m: multiple line mode.
 // n: '.' can match line terminator.
-func getPureMatchType(input string) (string, error) {
+func getPureMatchType(input string, defaultCI bool) (string, error) {
 	retstring := ""
 	caseType := ""
+	if defaultCI {
+		caseType = "i"
+	}
 	foundn := false
 	foundm := false
 

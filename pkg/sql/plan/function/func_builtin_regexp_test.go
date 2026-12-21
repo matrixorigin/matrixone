@@ -92,7 +92,7 @@ func Test_BuiltIn_RegularLike(t *testing.T) {
 	}
 
 	for i, c := range cs {
-		match, err := op.regMap.regularLike(c.pat, c.str, c.matchType)
+		match, err := op.regMap.regularLike(c.pat, c.str, c.matchType, false)
 		require.NoError(t, err, i)
 		require.Equal(t, c.expected, match, i)
 	}
@@ -626,7 +626,7 @@ func TestExtendedRegexpPredicates(t *testing.T) {
 			require.Equal(t, tc.want, got, pat)
 		}
 	}
-	ok, err := rs.regularLike("(?>a|ab)c", "abc", "")
+	ok, err := rs.regularLike("(?>a|ab)c", "abc", "", false)
 	require.NoError(t, err)
 	require.False(t, ok)
 	_, err = rs.matchPredicate("(?=", "test", false)
@@ -634,3 +634,77 @@ func TestExtendedRegexpPredicates(t *testing.T) {
 	_, err = rs.matchPredicate("[", "test", false)
 	require.Error(t, err)
 }
+
+func TestLikeUnderscoreConsumesCharacterInBinCollation(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	text := types.T_varchar.ToType()
+	for _, tc := range []struct {
+		pattern string
+		value   string
+	}{
+		{"_", "中"},
+		{"_x", "中x"},
+		{"x_", "x中"},
+		{"%x_", "yx中"},
+		{"_x%", "中xy"},
+	} {
+		t.Run(tc.pattern, func(t *testing.T) {
+			for _, charset := range []uint8{types.CharsetUTF8MB4Bin, types.CharsetBinary} {
+				subject := text
+				subject.Charset = charset
+				for _, constant := range []bool{true, false} {
+					pattern := NewFunctionTestInput(text, []string{tc.pattern, tc.pattern, tc.pattern}, nil)
+					if constant {
+						pattern = NewFunctionTestConstInput(text, []string{tc.pattern}, nil)
+					}
+					check := NewFunctionTestCase(proc, []FunctionTestInput{
+						NewFunctionTestInput(subject, []string{tc.value, "", tc.value}, []bool{false, false, true}),
+						pattern,
+					}, NewFunctionTestResult(types.T_bool.ToType(), false,
+						[]bool{charset == types.CharsetUTF8MB4Bin, false, false}, []bool{false, false, true}),
+						newOpBuiltInRegexp().likeFn)
+					ok, info := check.RunAndFree()
+					require.True(t, ok, "charset %d constant %v: %s", charset, constant, info)
+				}
+			}
+		})
+	}
+}
+
+func TestRegexpLikeUsesEffectiveCollationUnlessOverridden(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	text := types.T_varchar.ToType()
+	for _, tc := range []struct {
+		name    string
+		charset uint8
+		flags   *string
+		want    bool
+	}{
+		{"ci default", types.CharsetUTF8, nil, true},
+		{"cs default", types.CharsetUTF8MB4Bin, nil, false},
+		{"ci newline flag", types.CharsetUTF8, ptrRegexpMatchType("n"), true},
+		{"ci case-sensitive override", types.CharsetUTF8, ptrRegexpMatchType("c"), false},
+		{"cs case-insensitive override", types.CharsetUTF8MB4Bin, ptrRegexpMatchType("i"), true},
+		{"rightmost c", types.CharsetUTF8, ptrRegexpMatchType("ic"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			subject := text
+			subject.Charset = tc.charset
+			args := []FunctionTestInput{
+				NewFunctionTestInput(subject, []string{"AAB"}, nil),
+				NewFunctionTestConstInput(text, []string{"a(?=b)"}, nil),
+			}
+			if tc.flags != nil {
+				args = append(args, NewFunctionTestConstInput(text, []string{*tc.flags}, nil))
+			}
+			check := NewFunctionTestCase(proc, args, NewFunctionTestResult(types.T_bool.ToType(), false, []bool{tc.want}, nil),
+				newOpBuiltInRegexp().builtInRegexpLike)
+			ok, info := check.RunAndFree()
+			require.True(t, ok, info)
+		})
+	}
+}
+
+func ptrRegexpMatchType(s string) *string { return &s }

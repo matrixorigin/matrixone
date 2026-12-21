@@ -12283,7 +12283,7 @@ simple_expr:
 |   simple_expr COLLATE collate_name
     {
         $$ = $1
-        if lit, ok := $1.(*tree.NumVal); ok && lit.ValType == tree.P_char {
+        if lit := parenthesizedCollationLiteral($1); lit != nil {
             switch strings.ToLower($3) {
             case "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_bin", "utf8_general_ci", "utf8_bin":
                 lit.ExplicitCollation = $3
@@ -15857,3 +15857,18 @@ not_keyword:
 //  ZONEMAP
 
 %%
+
+// parenthesizedCollationLiteral finds the literal without dropping AST grouping.
+func parenthesizedCollationLiteral(expr tree.Expr) *tree.NumVal {
+    for {
+        paren, ok := expr.(*tree.ParenExpr)
+        if !ok {
+            break
+        }
+        expr = paren.Expr
+    }
+    if lit, ok := expr.(*tree.NumVal); ok && lit.ValType == tree.P_char {
+        return lit
+    }
+    return nil
+}

@@ -615,9 +615,32 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 			}
 		}
 	}
-	explicitRegexp := (name == "reg_match" || name == "not_reg_match") && len(args) == 2 &&
-		args[1].Typ.CollationCoercibilitySet && args[1].Typ.CollationCoercibility == 0
-	if (explicitRegexp || name == "like") && (len(args) == 2 || len(args) == 3) && enumTextOperand(args[0]) && enumTextOperand(args[1]) {
+	if (name == "reg_match" || name == "not_reg_match" || name == "regexp_like") &&
+		(len(args) == 2 || (name == "regexp_like" && len(args) == 3)) &&
+		enumTextOperand(args[0]) && enumTextOperand(args[1]) {
+		// Match flags are not a collation input. Keep historical defaults when
+		// neither string explicitly selects a collation.
+		operands := args[:2]
+		explicit := func(e *Expr) bool {
+			return e.Typ.CollationCoercibilitySet && e.Typ.CollationCoercibility == 0
+		}
+		if explicit(operands[0]) || explicit(operands[1]) {
+			selected, found := enumComparisonCollation(operands, bindCtx)
+			if found && selected.identity != types.EnumCollationLegacy {
+				converted, err := coerceWeakerBinaryStrings(ctx, operands, selected)
+				if err != nil {
+					return nil, err
+				}
+				converted, err = enumLikeWithCharset(ctx, converted, selected.identity)
+				if err != nil {
+					return nil, err
+				}
+				return append(converted, args[2:]...), nil
+			}
+		}
+		return args, nil
+	}
+	if name == "like" && (len(args) == 2 || len(args) == 3) && enumTextOperand(args[0]) && enumTextOperand(args[1]) {
 		selected, found := enumComparisonCollation(args, bindCtx)
 		if found && selected.identity != types.EnumCollationLegacy {
 			converted, err := coerceWeakerBinaryStrings(ctx, args, selected)

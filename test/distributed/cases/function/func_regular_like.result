@@ -128,3 +128,9 @@ SELECT c REGEXP '^alice$' AS char_ci, t REGEXP '^alice$' AS text_ci, b REGEXP '^
 char_ci    text_ci    char_bin    not_char_ci
 1    1    0    0
 DROP TABLE regexp_subject_collation;
+SELECT 'AAB' COLLATE utf8mb4_unicode_ci REGEXP 'a(?=b)' AS op_ci, REGEXP_LIKE('AAB' COLLATE utf8mb4_unicode_ci, 'a(?=b)') AS fn_ci, REGEXP_LIKE('AAB', 'a(?=b)' COLLATE utf8mb4_unicode_ci, 'n') AS flag_ci, REGEXP_LIKE('AAB', 'a(?=b)' COLLATE utf8mb4_unicode_ci, 'c') AS flag_cs;
+op_ci    fn_ci    flag_ci    flag_cs
+1    1    1    0
+SELECT 'Apple' REGEXP (('apple')) COLLATE utf8mb4_unicode_ci AS paren_ci, '中' COLLATE utf8mb4_bin LIKE '_' AS one_character, '中' COLLATE utf8mb4_bin LIKE '__' AS two_characters;
+paren_ci    one_character    two_characters
+1    1    0

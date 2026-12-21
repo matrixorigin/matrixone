@@ -1598,6 +1598,21 @@ const yyInitialStackSize = 16
 
 //line mysql_sql.y:15858
 
+// parenthesizedCollationLiteral finds the literal without dropping AST grouping.
+func parenthesizedCollationLiteral(expr tree.Expr) *tree.NumVal {
+	for {
+		paren, ok := expr.(*tree.ParenExpr)
+		if !ok {
+			break
+		}
+		expr = paren.Expr
+	}
+	if lit, ok := expr.(*tree.NumVal); ok && lit.ValType == tree.P_char {
+		return lit
+	}
+	return nil
+}
+
 //line yacctab:1
 var yyExca = [...]int{
 	-1, 1,
@@ -29741,7 +29756,7 @@ yydefault:
 //line mysql_sql.y:12284
 		{
 			yyLOCAL = yyDollar[1].exprUnion()
-			if lit, ok := yyDollar[1].exprUnion().(*tree.NumVal); ok && lit.ValType == tree.P_char {
+			if lit := parenthesizedCollationLiteral(yyDollar[1].exprUnion()); lit != nil {
 				switch strings.ToLower(yyDollar[3].str) {
 				case "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_bin", "utf8_general_ci", "utf8_bin":
 					lit.ExplicitCollation = yyDollar[3].str
