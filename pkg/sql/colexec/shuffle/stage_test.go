@@ -57,7 +57,7 @@ func TestShuffleStagesOnlyWhenProducersShareALane(t *testing.T) {
 		// before a small write could take it past that.
 		tail := objectio.BlockMaxRows * shuffleProducerTailBlocksPerBucket / int(tc.holders)
 		require.Equal(t, tail, arg.ctr.shufflePool.producerBatchMaxRows)
-		require.Equal(t, tail-stageWriteRows, arg.ctr.stageFlushRows)
+		require.Equal(t, min(tail, stageRows)-stageWriteRows, arg.ctr.stageFlushRows)
 		arg.freeStages(testutil.NewProcess(t))
 	}
 }
@@ -210,17 +210,48 @@ func TestStageSmallWritesKeepsLargeAndClosedOut(t *testing.T) {
 	require.Empty(t, arg.ctr.sels[3])
 	require.Positive(t, sp.current.Load())
 
-	// Rows staged for a bucket that closes later are dropped, not written.
+	// Rows staged for a bucket that closes later are dropped, not written, and
+	// the stage is freed at once, not when the producer ends.
 	sp.closeConsumer(1, mp)
 	arg.ctr.stageDrain = true
-	arg.takeStagedBatch()
+	arg.takeStagedBatch(proc)
 	require.Nil(t, arg.ctr.pendingBat)
-	require.Zero(t, arg.ctr.stages[1].RowCount())
+	require.Nil(t, arg.ctr.stages[1])
+	require.Zero(t, sp.current.Load())
+	require.Equal(t, int64(len(keys)*8), mp.CurrNB())
 
 	arg.freeStages(proc)
 	require.Zero(t, sp.current.Load())
 	sp.abort(mp)
 	require.Equal(t, int64(len(keys)*8), mp.CurrNB())
+}
+
+// A few wide rows are not a small write: staging them would hold and copy a
+// large payload twice.
+func TestStageSkipsWideRows(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithMPool(t, "", mp)
+	defer proc.Free()
+	arg := stagingShuffle(t, 8, proc)
+	defer arg.ctr.shufflePool.abort(mp)
+	defer arg.freeStages(proc)
+
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), mp)
+	defer bat.Clean(mp)
+	for range 2 {
+		require.NoError(t, vector.AppendBytes(bat.Vecs[0], make([]byte, stageWriteBytes), false, mp))
+	}
+	bat.SetRowCount(2)
+	arg.ctr.sels[1] = []int64{0}
+	arg.ctr.sels[2] = []int64{1}
+	remaining, err := arg.stageSmallWrites(bat, proc)
+	require.NoError(t, err)
+	require.True(t, remaining)
+	require.Nil(t, arg.ctr.stages[1])
+	require.Nil(t, arg.ctr.stages[2])
+	require.Len(t, arg.ctr.sels[1], 1)
+	require.Len(t, arg.ctr.sels[2], 1)
 }
 
 // A batch with a constant column is written as before staging. The pool
@@ -229,7 +260,7 @@ func TestStageSmallWritesKeepsLargeAndClosedOut(t *testing.T) {
 func TestStagedShuffleKeepsConstantColumnsShared(t *testing.T) {
 	const (
 		bucketNum = 8
-		perBucket = stageWriteRows - 28 // small enough to be staged
+		perBucket = stageWriteRows / 2 // small enough to be staged
 		times     = 2
 		valueLen  = 1 << 10
 	)
