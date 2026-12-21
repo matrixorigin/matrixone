@@ -51,6 +51,13 @@ func TestDerivedTableCapturesReferenceInNestedSubquery(t *testing.T) {
 		  where exists (select 1 from region r where r.r_regionkey = o.n_regionkey and r.r_regionkey = a.n_regionkey
 		  and r.r_regionkey <> p.n_nationkey)) g) from nation p where p.n_nationkey = o.n_nationkey)
 		 from nation o`,
+		// an outer GROUP BY key binds to the group tag of the outer block
+		`select o.n_nationkey, (select count(*) from (select a.n_nationkey from nation a
+		  where a.n_nationkey in (select r.n_nationkey from nation r where r.n_nationkey = o.n_nationkey)) g)
+		 from nation o group by o.n_nationkey`,
+		`select o.n_nationkey, (select count(*) from (select a.n_nationkey from nation a
+		  where a.n_nationkey = o.n_nationkey order by 1 limit 3) g)
+		 from nation o group by o.n_nationkey`,
 	} {
 		p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
 		require.NoError(t, err, sql)
@@ -110,6 +117,18 @@ func TestNormalizeDependentDerivedTableCountsSubqueryLevels(t *testing.T) {
 		require.Equal(t, int32(1), local.Depth)
 		require.True(t, ctx.isCorrelated)
 		require.True(t, builder.dependentRelations[5])
+	})
+
+	t.Run("outer grouping column is a capture", func(t *testing.T) {
+		const groupTag int32 = 44
+		outer := &plan.CorrColRef{RelPos: groupTag, Depth: 2}
+		builder := newBuilder(newNodes(newTransparentDerivedEquality(outer, innerTag)))
+		owner := NewBindContext(nil, nil)
+		owner.groupTag = groupTag
+		ctx := NewBindContext(nil, owner)
+		require.NoError(t, builder.normalizeDependentDerivedTable(5, ctx))
+		require.Equal(t, int32(2), outer.Depth)
+		require.True(t, ctx.isCorrelated)
 	})
 
 	t.Run("binder-backed scope forwards one level past the subquery", func(t *testing.T) {

@@ -62,6 +62,16 @@ select o.id, (select count(*) from node a where exists (select 1 from link r whe
 -- derived-where-ref
 select o.id, (select count(*) from (select a.id, a.grp from node a where exists (select 1 from link r where r.dst = o.id and r.src = a.id)) g where g.grp = o.grp) c from node o order by o.id;
 select o.id, (select count(*) from node a where a.grp = o.grp and exists (select 1 from link r where r.dst = o.id and r.src = a.id)) c from node o order by o.id;
+-- An outer GROUP BY key binds to the outer block's group columns.
+-- outer-group-in
+select o.grp, (select count(*) from (select a.id from node a where a.grp in (select r.grp from node r where r.grp = o.grp)) g) c from node o group by o.grp order by o.grp;
+select o.grp, (select count(*) from node a where a.grp in (select r.grp from node r where r.grp = o.grp)) c from node o group by o.grp order by o.grp;
+-- outer-group-exists
+select o.grp, (select count(*) from (select a.id from node a where exists (select 1 from link r where r.dst = o.grp and r.src = a.id)) g) c from node o group by o.grp order by o.grp;
+select o.grp, (select count(*) from node a where exists (select 1 from link r where r.dst = o.grp and r.src = a.id)) c from node o group by o.grp order by o.grp;
+-- outer-group-direct-limit
+select o.grp, (select count(*) from (select a.id from node a where a.grp = o.grp order by a.id limit 1) g) c from node o group by o.grp order by o.grp;
+select o.grp, (select least(count(*), 1) from node a where a.grp = o.grp) c from node o group by o.grp order by o.grp;
 -- A FROM sibling stays out of reach of the derived table's subquery (no LATERAL).
 SELECT o.id, g.id FROM node o, (SELECT a.id FROM node a WHERE EXISTS (SELECT 1 FROM link r WHERE r.dst = o.id AND r.src = a.id)) g;
 -- The same shape in a fixed-length GRAPH_TABLE pattern.

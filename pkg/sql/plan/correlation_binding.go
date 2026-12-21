@@ -1031,13 +1031,7 @@ func (builder *QueryBuilder) normalizeDependentDerivedTable(root int32, ctx *Bin
 				if _, same := ctx.bindingByTag[corr.RelPos]; same {
 					return moerr.NewNYI(builder.GetContext(), "correlated subquery in FROM clause")
 				}
-				found := false
-				for ancestor := ctx.parent; ancestor != nil; ancestor = ancestor.parent {
-					if _, ok := ancestor.bindingByTag[corr.RelPos]; ok {
-						found = true
-						break
-					}
-				}
+				found := ancestorOwnsCorrelation(ctx, corr)
 				if !found && current.nesting > 0 && corr.Depth <= current.nesting {
 					return nil // bound inside the relation
 				}
@@ -1071,6 +1065,22 @@ func (builder *QueryBuilder) normalizeDependentDerivedTable(root int32, ctx *Bin
 	}
 	builder.dependentRelations[root] = true
 	return nil
+}
+
+// ancestorOwnsCorrelation reports whether a context above ctx binds the
+// reference: a FROM binding, or a grouping, aggregate or output column of its
+// query block (an outer GROUP BY key binds to the group tag).
+func ancestorOwnsCorrelation(ctx *BindContext, corr *plan.CorrColRef) bool {
+	for ancestor := ctx.parent; ancestor != nil; ancestor = ancestor.parent {
+		if _, ok := ancestor.bindingByTag[corr.RelPos]; ok {
+			return true
+		}
+		if corr.RelPos > 0 && (corr.RelPos == ancestor.groupTag || corr.RelPos == ancestor.aggregateTag ||
+			corr.RelPos == ancestor.projectTag || corr.RelPos == ancestor.resultTag) {
+			return true
+		}
+	}
+	return false
 }
 
 func (builder *QueryBuilder) bindDependentJoinCondition(e *plan.Expr) (*plan.Expr, error) {

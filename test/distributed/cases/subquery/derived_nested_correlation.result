@@ -245,6 +245,36 @@ select o.id, (select count(*) from node a where a.grp = o.grp and exists (select
 3  ¦  0  𝄀
 4  ¦  0  𝄀
 5  ¦  0
+select o.grp, (select count(*) from (select a.id from node a where a.grp in (select r.grp from node r where r.grp = o.grp)) g) c from node o group by o.grp order by o.grp;
+➤ grp[4,32,0]  ¦  c[-5,64,0]  𝄀
+null  ¦  0  𝄀
+1  ¦  2  𝄀
+2  ¦  2
+select o.grp, (select count(*) from node a where a.grp in (select r.grp from node r where r.grp = o.grp)) c from node o group by o.grp order by o.grp;
+➤ grp[4,32,0]  ¦  c[-5,64,0]  𝄀
+null  ¦  0  𝄀
+1  ¦  2  𝄀
+2  ¦  2
+select o.grp, (select count(*) from (select a.id from node a where exists (select 1 from link r where r.dst = o.grp and r.src = a.id)) g) c from node o group by o.grp order by o.grp;
+➤ grp[4,32,0]  ¦  c[-5,64,0]  𝄀
+null  ¦  0  𝄀
+1  ¦  2  𝄀
+2  ¦  2
+select o.grp, (select count(*) from node a where exists (select 1 from link r where r.dst = o.grp and r.src = a.id)) c from node o group by o.grp order by o.grp;
+➤ grp[4,32,0]  ¦  c[-5,64,0]  𝄀
+null  ¦  0  𝄀
+1  ¦  2  𝄀
+2  ¦  2
+select o.grp, (select count(*) from (select a.id from node a where a.grp = o.grp order by a.id limit 1) g) c from node o group by o.grp order by o.grp;
+➤ grp[4,32,0]  ¦  c[-5,64,0]  𝄀
+null  ¦  0  𝄀
+1  ¦  1  𝄀
+2  ¦  1
+select o.grp, (select least(count(*), 1) from node a where a.grp = o.grp) c from node o group by o.grp order by o.grp;
+➤ grp[4,32,0]  ¦  c[-5,64,0]  𝄀
+null  ¦  0  𝄀
+1  ¦  1  𝄀
+2  ¦  1
 SELECT o.id, g.id FROM node o, (SELECT a.id FROM node a WHERE EXISTS (SELECT 1 FROM link r WHERE r.dst = o.id AND r.src = a.id)) g;
 invalid input: missing FROM-clause entry for table 'o'
 CREATE TABLE gnode (id BIGINT PRIMARY KEY, name VARCHAR(8));
