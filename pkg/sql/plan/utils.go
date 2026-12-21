@@ -9110,7 +9110,11 @@ func DbNameOfObjRef(objRef *ObjectRef) string {
 func doResolveTimeStampInLocation(timeStamp string, loc *time.Location) (ts int64, err error) {
 	const timestampWithOffsetLayout = "2006-01-02 15:04:05.999999999 -07:00"
 	if t, offsetErr := time.Parse(timestampWithOffsetLayout, timeStamp); offsetErr == nil {
-		return t.UTC().UnixNano(), nil
+		utc := t.UTC()
+		if utc.Before(time.Unix(0, math.MinInt64)) || utc.After(time.Unix(0, math.MaxInt64)) {
+			return 0, moerr.NewInternalErrorNoCtxf("input timestamp %q is outside the range representable by UnixNano", timeStamp)
+		}
+		return utc.UnixNano(), nil
 	}
 	if loc == nil {
 		loc = time.Local
@@ -9122,7 +9126,11 @@ func doResolveTimeStampInLocation(timeStamp string, loc *time.Location) (ts int6
 	if err != nil {
 		return 0, moerr.NewInvalidInputNoCtxf("invalid timestamp format: %s", timeStamp)
 	}
-	ts = t.UTC().UnixNano()
+	utc := t.UTC()
+	if utc.Before(time.Unix(0, math.MinInt64)) || utc.After(time.Unix(0, math.MaxInt64)) {
+		return 0, moerr.NewInternalErrorNoCtxf("input timestamp %q is outside the range representable by UnixNano", timeStamp)
+	}
+	ts = utc.UnixNano()
 	return ts, nil
 }
 

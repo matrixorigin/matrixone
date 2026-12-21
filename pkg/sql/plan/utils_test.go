@@ -63,6 +63,13 @@ func TestDoResolveTimeStampInLocationAcceptsExplicitOffset(t *testing.T) {
 	require.Equal(t, time.Date(2026, 11, 1, 6, 30, 0, 0, time.UTC).UnixNano(), got)
 }
 
+func TestDoResolveTimeStampInLocationRejectsExplicitOffsetOutsideUnixNanoRange(t *testing.T) {
+	loc := time.FixedZone("UTC+8", 8*60*60)
+	got, err := doResolveTimeStampInLocation("2999-01-01 00:00:00 +00:00", loc)
+	require.ErrorContains(t, err, "outside the range representable by UnixNano")
+	require.Zero(t, got)
+}
+
 func TestReadDirHiddenPaths(t *testing.T) {
 	ctx := fileservice.WithSQLFileAccess(context.Background(), "sys", "moadmin")
 	root := t.TempDir()
