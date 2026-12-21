@@ -439,6 +439,7 @@ func (exec *txnExecutor) exec(
 	var sqlToken uint64
 	var statementCtx context.Context
 	var cancel context.CancelCauseFunc
+	var batches []*batch.Batch
 	if ownerTxn != nil {
 		statementCtx, cancel = context.WithCancelCause(exec.ctx)
 		var err error
@@ -466,6 +467,12 @@ func (exec *txnExecutor) exec(
 					}
 				}
 			}
+		}
+		if retErr != nil {
+			for _, bat := range batches {
+				bat.Clean(exec.s.mp)
+			}
+			batches = nil
 		}
 		if moerr.MustRollbackTxn(retErr) && ownerTxn != nil {
 			if owner, ok := ownerTxn.(client.DeferredTxnRollback); ok {
@@ -826,16 +833,8 @@ func (exec *txnExecutor) exec(
 		}
 	}
 
-	var batches []*batch.Batch
 	var resultBytes uint64
 	resultLimit := statementOption.MaxResultBytes()
-	defer func() {
-		if retErr != nil {
-			for _, bat := range batches {
-				bat.Clean(exec.s.mp)
-			}
-		}
-	}()
 	err = c.Compile(
 		exec.ctx,
 		pn,

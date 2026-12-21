@@ -1557,6 +1557,7 @@ func (client *txnClient) handleMarkActiveTxnAborted(
 	ctx context.Context,
 ) {
 	defer client.logger.InfoAction("mark active txn aborted task")()
+	var handledObservationAt time.Time
 
 	for {
 		select {
@@ -1564,28 +1565,15 @@ func (client *txnClient) handleMarkActiveTxnAborted(
 			return
 		case <-client.abortC:
 			fn := func() {
+				client.mu.Lock()
 				latest := client.atomic.latestAbortObservation.Load()
-				if latest == nil {
+				if latest == nil || !latest.at.After(handledObservationAt) {
+					client.mu.Unlock()
 					return
 				}
 				observation := *latest
-				client.mu.Lock()
 				barrier := make(chan struct{})
 				client.mu.waitMarkAllActiveAbortedC = barrier
-				cutoff := time.Now()
-				for {
-					current := client.atomic.latestAbortObservation.Load()
-					if current != nil && !current.at.Before(cutoff) {
-						observation = *current
-						break
-					}
-					updated := observation
-					updated.at = cutoff
-					if client.atomic.latestAbortObservation.CompareAndSwap(current, &updated) {
-						observation = updated
-						break
-					}
-				}
 				client.mu.Unlock()
 				defer func() {
 					client.mu.Lock()
@@ -1617,6 +1605,7 @@ func (client *txnClient) handleMarkActiveTxnAborted(
 					fields = append(fields, zap.String("reason", observation.err.Error()))
 				}
 				client.logger.Warn("mark active transactions aborted", fields...)
+				handledObservationAt = observation.at
 				if service, ok := client.lockService.(lockservice.ResumeLockService); ok {
 					if err := service.Resume(); err != nil {
 						client.logger.Error("resume lock service failed", zap.Error(err))

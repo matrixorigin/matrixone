@@ -3083,6 +3083,24 @@ func TestMarkAllActiveTxnAbortedRetainsLatestObservation(t *testing.T) {
 	require.Equal(t, latest, c.atomic.latestAbortObservation.Load().at)
 }
 
+func TestAbortWorkerPreservesObservationTimestamp(t *testing.T) {
+	RunTxnTests(func(tc TxnClient, _ rpc.TxnSender) {
+		client := tc.(*txnClient)
+		observedAt := time.Now().Add(-time.Second)
+		reason := moerr.NewCannotCommitOnInvalidCNNoCtx()
+		client.atomic.latestAbortObservation.Store(&abortObservation{
+			at:  observedAt,
+			err: reason,
+		})
+		client.markAllActiveTxnAborted(abortObservation{at: observedAt, err: reason})
+
+		require.Eventually(t, func() bool {
+			observation := client.atomic.latestAbortObservation.Load()
+			return observation != nil && observation.at.Equal(observedAt)
+		}, time.Second, time.Millisecond)
+	})
+}
+
 func TestMarkAbortedCancelsCauseAwareRunningSQL(t *testing.T) {
 	RunTxnTests(func(tc TxnClient, _ rpc.TxnSender) {
 		ctx, cancel := context.WithCancelCause(context.Background())
