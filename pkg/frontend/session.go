@@ -1373,22 +1373,37 @@ type selectIntoResult struct {
 	types []types.Type
 }
 
-func (ses *Session) GetOutputCallback(execCtx *ExecCtx) func(*batch.Batch, *perfcounter.CounterSet) error {
-	if execCtx != nil {
-		if sel, ok := execCtx.stmt.(*tree.Select); ok && sel != nil && sel.AssignmentTarget() != "" {
-			return func(bat *batch.Batch, crs *perfcounter.CounterSet) error {
-				if bat != nil && bat.RowCount() > 0 && len(bat.Vecs) > 0 {
-					row := make([]any, len(bat.Vecs))
-					if err := extractRowFromEveryVector(execCtx.reqCtx, ses, bat, bat.RowCount()-1, row, false); err != nil {
-						return err
-					}
-					if err := ses.setUserDefinedVarWithType(sel.AssignmentTarget(), row[0], "", userVariableResultType(row[0], bat.Vecs[0], nil)); err != nil {
-						return err
-					}
-				}
-				return ses.outputCallback(ses, execCtx, bat, crs)
+// selectAssignmentOutputCallback binds the assignment to the executed SELECT,
+// not to a PREPARE or EXECUTE wrapper. It keeps the caller's row output path.
+func (ses *Session) selectAssignmentOutputCallback(
+	execCtx *ExecCtx,
+	stmt tree.Statement,
+	fill func(*batch.Batch, *perfcounter.CounterSet) error,
+) func(*batch.Batch, *perfcounter.CounterSet) error {
+	sel, ok := stmt.(*tree.Select)
+	if !ok || sel == nil {
+		return fill
+	}
+	target := sel.AssignmentTarget()
+	if target == "" {
+		return fill
+	}
+	return func(bat *batch.Batch, crs *perfcounter.CounterSet) error {
+		if bat != nil && bat.RowCount() > 0 && len(bat.Vecs) > 0 {
+			row := make([]any, len(bat.Vecs))
+			if err := extractRowFromEveryVector(execCtx.reqCtx, ses, bat, bat.RowCount()-1, row, false); err != nil {
+				return err
+			}
+			if err := ses.setUserDefinedVarWithType(target, row[0], "", userVariableResultType(row[0], bat.Vecs[0], nil)); err != nil {
+				return err
 			}
 		}
+		return fill(bat, crs)
+	}
+}
+
+func (ses *Session) GetOutputCallback(execCtx *ExecCtx) func(*batch.Batch, *perfcounter.CounterSet) error {
+	if execCtx != nil {
 		if st, ok := execCtx.stmt.(*tree.Select); ok && st != nil && len(st.IntoVariables()) > 0 {
 			vars := st.IntoVariables()
 			result := &selectIntoResult{}
@@ -1428,9 +1443,13 @@ func (ses *Session) GetOutputCallback(execCtx *ExecCtx) func(*batch.Batch, *perf
 	}
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	return func(bat *batch.Batch, crs *perfcounter.CounterSet) error {
+	fill := func(bat *batch.Batch, crs *perfcounter.CounterSet) error {
 		return ses.outputCallback(ses, execCtx, bat, crs)
 	}
+	if execCtx == nil {
+		return fill
+	}
+	return ses.selectAssignmentOutputCallback(execCtx, execCtx.stmt, fill)
 }
 
 func (ses *Session) resetDiagnostics() {
