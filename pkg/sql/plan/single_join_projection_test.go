@@ -177,25 +177,50 @@ func TestSingleJoinKeepsMatchMarkerBelow(t *testing.T) {
 	require.NotZero(t, cases)
 }
 
-// Below the SINGLE join, a LEFT join can make the primary key of its right input
-// NULL in a matched row too. That key must not guard the other input's values.
-func TestSingleJoinKeyIgnoresNullableInput(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
-		select n.n_nationkey, (select coalesce(a.x, 7)
-			from (select r_regionkey k, r_regionkey x from tpch.region) a
-			left join (select s_suppkey k, s_name y from tpch.supplier) s on a.k = s.k
-			where a.k <=> n.n_regionkey and coalesce(s.y, 'x') <> 'z') as v
-		from tpch.nation n`)
-	require.NoError(t, err)
-	query := logicPlan.GetQuery()
-	for _, node := range query.Nodes {
-		for _, expr := range node.ProjectList {
-			fn := expr.GetF()
-			if fn == nil || fn.Func.ObjName != "case" {
-				continue
+// Without a strict comparison, only a primary key that every inner row has can prove
+// a match. An outer join below the SINGLE join makes the key of one input NULL.
+func TestSingleJoinPrimaryKeyOfPreservedInput(t *testing.T) {
+	for _, inner := range []string{
+		"tpch.region r left join tpch.supplier s on r.r_regionkey = s.s_suppkey",
+		"tpch.supplier s right join tpch.region r on r.r_regionkey = s.s_suppkey",
+	} {
+		t.Run(inner, func(t *testing.T) {
+			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+				"select n.n_nationkey, (select abs(coalesce(s.s_suppkey, r.r_regionkey)) from "+inner+
+					" where r.r_regionkey <=> n.n_regionkey) as v from tpch.nation n")
+			require.NoError(t, err)
+			query := logicPlan.GetQuery()
+			value := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList[1].GetF()
+			require.NotNil(t, value)
+			require.Equal(t, "case", value.Func.ObjName)
+			require.Contains(t, value.Args[0].GetF().Args[0].GetCol().Name, "r_regionkey")
+		})
+	}
+}
+
+// The guard must not change the type of the value.
+func TestSingleJoinGuardKeepsType(t *testing.T) {
+	for _, value := range []string{"'x'", "1.5", "cast(abs(r.r_regionkey) as char(20))", "cast('2024-01-02' as date)",
+		"concat(r.r_name, 'x')", "coalesce(r.r_name, 'x')", "abs(r.r_regionkey) / 3", "r.r_name like 'A%'"} {
+		t.Run(value, func(t *testing.T) {
+			var types []plan.Type
+			for _, sql := range []string{
+				"select " + value + " from tpch.region r join tpch.supplier s on r.r_regionkey = s.s_suppkey",
+				"select (select " + value + " from tpch.region r join tpch.supplier s on r.r_regionkey = s.s_suppkey where r.r_regionkey = n.n_regionkey) from tpch.nation n",
+			} {
+				logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+				require.NoError(t, err)
+				query := logicPlan.GetQuery()
+				root := query.Nodes[query.Steps[len(query.Steps)-1]]
+				types = append(types, root.ProjectList[0].Typ)
+				for _, node := range query.Nodes {
+					if node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_SINGLE {
+						require.NotEqual(t, plan.Node_PROJECT, query.Nodes[node.Children[1]].NodeType, "the value is computed below the join")
+						require.False(t, root.ProjectList[0].Typ.NotNullable)
+					}
+				}
 			}
-			col := fn.Args[0].GetF().Args[0].GetCol()
-			require.NotContains(t, col.Name, "s_suppkey")
-		}
+			require.True(t, sameValueType(types[0], types[1]), "%v changed to %v", types[0], types[1])
+		})
 	}
 }

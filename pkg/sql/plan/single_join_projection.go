@@ -178,11 +178,18 @@ func (builder *QueryBuilder) visiblePrimaryKey(nodeID int32) *plan.Expr {
 	case plan.Node_FILTER, plan.Node_SORT:
 		return builder.visiblePrimaryKey(node.Children[0])
 	case plan.Node_JOIN:
-		if node.JoinType == plan.Node_INNER {
-			for _, childID := range node.Children {
-				if key := builder.visiblePrimaryKey(childID); key != nil {
-					return key
-				}
+		switch node.JoinType {
+		case plan.Node_INNER, plan.Node_LEFT, plan.Node_RIGHT, plan.Node_SEMI, plan.Node_ANTI, plan.Node_SINGLE, plan.Node_MARK:
+		default:
+			return nil
+		}
+		hidden := joinHiddenChild(node)
+		for i, childID := range node.Children {
+			if i == hidden || nodeNullExtendsChild(node, i) {
+				continue
+			}
+			if key := builder.visiblePrimaryKey(childID); key != nil {
+				return key
 			}
 		}
 	case plan.Node_TABLE_SCAN:
@@ -222,21 +229,37 @@ func (builder *QueryBuilder) guardSingleJoinValues(values map[[2]int32]*plan.Exp
 	}
 }
 
-// nullUnlessMatched returns CASE WHEN matched THEN expr END, or nil if CASE would
-// change the type of expr.
+// nullUnlessMatched returns expr, or NULL if matched is false: CASE WHEN matched
+// THEN expr END. If CASE would change the type of expr, as it does for CHAR, it
+// guards an argument whose NULL makes expr NULL. It returns nil if there is none.
 func (builder *QueryBuilder) nullUnlessMatched(expr, matched *plan.Expr) *plan.Expr {
 	guarded, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "case",
 		[]*plan.Expr{DeepCopyExpr(matched), DeepCopyExpr(expr), makePlan2NullConstExprWithType()})
-	if err != nil {
+	if err == nil && sameValueType(guarded.Typ, expr.Typ) {
+		guarded.Typ = expr.Typ
+		guarded.Typ.NotNullable = false
+		return guarded
+	}
+
+	fn := expr.GetF()
+	if fn == nil || !nullPropagatesThroughDeepScalarConsumer(fn.Func) {
 		return nil
 	}
-	want, got := expr.Typ, guarded.Typ
-	if got.Id != want.Id || got.Width != want.Width || got.Scale != want.Scale ||
-		got.Charset != want.Charset || got.Enumvalues != want.Enumvalues ||
-		got.NumericAttributes != want.NumericAttributes {
-		return nil
+	for i, arg := range fn.Args {
+		if arg.GetT() != nil {
+			continue
+		}
+		if guardedArg := builder.nullUnlessMatched(arg, matched); guardedArg != nil {
+			result := DeepCopyExpr(expr)
+			result.GetF().Args[i] = guardedArg
+			result.Typ.NotNullable = false
+			return result
+		}
 	}
-	guarded.Typ = want
-	guarded.Typ.NotNullable = false
-	return guarded
+	return nil
+}
+
+func sameValueType(a, b plan.Type) bool {
+	return a.Id == b.Id && a.Width == b.Width && a.Scale == b.Scale && a.Charset == b.Charset &&
+		a.Enumvalues == b.Enumvalues && a.NumericAttributes == b.NumericAttributes
 }
