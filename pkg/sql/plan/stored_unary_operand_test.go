@@ -19,6 +19,8 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -62,6 +64,21 @@ func TestStoredUnarySignKeepsCatalogBinding(t *testing.T) {
 
 	_, err := AnalyzeTableDumpBindings(compiler, def, def)
 	require.NoError(t, err)
+}
+
+func TestPartitionUnarySignKeepsCatalogBinding(t *testing.T) {
+	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, `create table t(e enum('a','b'))
+		partition by list (-e) (partition p0 values in (-1), partition p1 values in (-2))`, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	built, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
+	require.NoError(t, err)
+	partition := built.GetDdl().GetCreateTable().GetTableDef().GetPartition()
+	require.Len(t, partition.GetPartitionDefs(), 2)
+	for _, def := range partition.GetPartitionDefs() {
+		// The column is under one sign; the listed value can have its own.
+		require.Contains(t, unarySignOperands(t, def.Def), types.T_int8)
+	}
 }
 
 func TestPersistedBindingRestoresQueryContext(t *testing.T) {
