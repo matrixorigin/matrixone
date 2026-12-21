@@ -2869,9 +2869,16 @@ func (ctr *container) evalAggVector(bat *batch.Batch, proc *process.Process) (er
 			if err != nil {
 				return err
 			}
-			if ctr.aggVecs[i].Vec[j] != nil {
-				ctr.aggVecs[i].Vec[j].CleanOnlyData()
-				if err = ctr.aggVecs[i].Vec[j].UnionBatch(vec, 0, vec.Length(), nil, vecMP); err != nil {
+			// CleanOnlyData keeps a CONSTANT vector constant, and a union into
+			// it would read every row as its first: keep only a FLAT one.
+			kept := ctr.aggVecs[i].Vec[j]
+			if kept != nil && kept.IsConst() {
+				ctr.allocation.FreeVector(proc, kept)
+				ctr.aggVecs[i].Vec[j], kept = nil, nil
+			}
+			if kept != nil {
+				kept.CleanOnlyData()
+				if err = kept.UnionBatch(vec, 0, vec.Length(), nil, vecMP); err != nil {
 					return err
 				}
 			} else {

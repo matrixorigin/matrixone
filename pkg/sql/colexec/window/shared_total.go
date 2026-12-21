@@ -18,12 +18,14 @@ import (
 	"bytes"
 	"context"
 	"sync"
+	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -160,13 +162,26 @@ func (window *Window) abortTotal(err error) {
 // each with the totals, and released after the consumer is done with them. A
 // single growing batch would copy its rows again at every growth.
 type sharedInput struct {
+	// chunks is charged to the allocation as metadata, by its capacity.
 	chunks []*batch.Batch
 	// next is the chunk to emit; chunks before freed are released.
 	next, freed int
+	// chunkHeaders is the metadata charged for the headers of each kept chunk,
+	// zero without an allocation account.
+	chunkHeaders uint64
 	// aggs[i] is the partial aggregate of Aggs[i] over the chunks.
 	aggs []aggexec.AggFuncExec
+	// args is the argument of the aggregate being filled.
+	args [1]*vector.Vector
 	// results[i] is the one value of the total of Aggs[i].
 	results []*vector.Vector
+}
+
+// totalChunkHeaders is the Go memory a kept copy of bat holds outside its
+// vectors' data, which the pool charges: the batch and its vector headers.
+func totalChunkHeaders(bat *batch.Batch) uint64 {
+	return uint64(unsafe.Sizeof(batch.Batch{})) +
+		uint64(len(bat.Vecs))*uint64(unsafe.Sizeof(vector.Vector{})+unsafe.Sizeof((*vector.Vector)(nil)))
 }
 
 // appendTotalInput adds a child batch to this worker's partial aggregates and
@@ -186,23 +201,52 @@ func (ctr *container) appendTotalInput(window *Window, proc *process.Process, in
 		}
 		ctr.total.aggs = aggs
 	}
-	if err := ctr.evalAggVector(input, proc); err != nil {
-		return err
-	}
+	// Each batch's argument is filled as evaluated, CONSTANT or FLAT: a vector
+	// kept across batches would keep the first one's representation.
+	inputs := []*batch.Batch{input}
 	for i, exec := range ctr.total.aggs {
-		if err := aggexec.BulkFillRange(exec, 0, 0, input.RowCount(), ctr.aggVecs[i].Vec); err != nil {
+		vec, err := ctr.aggVecs[i].Executor[0].Eval(proc, inputs, nil)
+		if err != nil {
+			return err
+		}
+		ctr.total.args[0] = vec
+		err = aggexec.BulkFillRange(exec, 0, 0, input.RowCount(), ctr.total.args[:])
+		ctr.total.args[0] = nil
+		if err != nil {
 			return err
 		}
 	}
+	return ctr.keepTotalChunk(proc, input)
+}
+
+// keepTotalChunk keeps a copy of input, charging its headers and its slot in
+// the chunk directory as metadata. A failed chunk is neither kept nor charged;
+// a directory grown for it stays, charged by its capacity.
+func (ctr *container) keepTotalChunk(proc *process.Process, input *batch.Batch) error {
 	mp, err := ctr.allocation.MP(proc)
 	if err != nil {
 		return err
 	}
-	chunk, err := input.Dup(mp)
-	if err != nil {
+	headers := uint64(0)
+	if ctr.allocation.Account != nil {
+		headers = totalChunkHeaders(input)
+	}
+	if err = ctr.allocation.ReserveMetadata(proc, headers); err != nil {
 		return err
 	}
-	ctr.total.chunks = append(ctr.total.chunks, chunk)
+	chunks, err := colexec.GrowAnalyticSlice(ctr.total.chunks, len(ctr.total.chunks)+1, proc, &ctr.allocation)
+	if err != nil {
+		ctr.allocation.ReleaseMetadata(headers)
+		return err
+	}
+	ctr.total.chunks = chunks[:len(chunks)-1]
+	chunk, err := input.Dup(mp)
+	if err != nil {
+		ctr.allocation.ReleaseMetadata(headers)
+		return err
+	}
+	ctr.total.chunks, ctr.total.chunkHeaders = chunks, headers
+	ctr.total.chunks[len(chunks)-1] = chunk
 	return nil
 }
 
@@ -306,6 +350,7 @@ func (ctr *container) releaseEmittedTotals(proc *process.Process) {
 	for ; ctr.total.freed < ctr.total.next; ctr.total.freed++ {
 		ctr.allocation.CleanBatch(proc, ctr.total.chunks[ctr.total.freed])
 		ctr.total.chunks[ctr.total.freed] = nil
+		ctr.allocation.ReleaseMetadata(ctr.total.chunkHeaders)
 	}
 }
 
@@ -313,8 +358,10 @@ func (ctr *container) freeTotal(proc *process.Process) {
 	for _, chunk := range ctr.total.chunks {
 		if chunk != nil {
 			ctr.allocation.CleanBatch(proc, chunk)
+			ctr.allocation.ReleaseMetadata(ctr.total.chunkHeaders)
 		}
 	}
+	ctr.allocation.ReleaseMetadata(colexec.AnalyticSliceBytes(ctr.total.chunks))
 	freeAggs(ctr.total.aggs)
 	for _, vec := range ctr.total.results {
 		if vec != nil {

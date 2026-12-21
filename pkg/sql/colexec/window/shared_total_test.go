@@ -515,3 +515,146 @@ func TestSharedTotalStreamsKeptBatches(t *testing.T) {
 	proc.Free()
 	require.Zero(t, mp.CurrNB())
 }
+
+// totalColumnBatch makes a one-column batch of totalDecimal from vec.
+func totalColumnBatch(vec *vector.Vector) *batch.Batch {
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = vec
+	bat.SetRowCount(vec.Length())
+	return bat
+}
+
+func totalFlat(t testing.TB, mp *mpool.MPool, values ...uint64) *batch.Batch {
+	vec := vector.NewVec(totalDecimal, mp)
+	for _, v := range values {
+		require.NoError(t, vector.AppendFixed(vec, types.Decimal128{B0_63: v}, false, mp))
+	}
+	return totalColumnBatch(vec)
+}
+
+// A child may send a CONSTANT column after a FLAT one or the other way round,
+// as a spilled LEFT JOIN worker does with its NULL rows. The argument of every
+// batch is summed as that batch has it.
+func TestSharedTotalArgumentRepresentationChanges(t *testing.T) {
+	constNull := func(t testing.TB, mp *mpool.MPool) *batch.Batch {
+		return totalColumnBatch(vector.NewConstNull(totalDecimal, 2, mp))
+	}
+	constThree := func(t testing.TB, mp *mpool.MPool) *batch.Batch {
+		vec, err := vector.NewConstFixed(totalDecimal, types.Decimal128{B0_63: 3}, 2, mp)
+		require.NoError(t, err)
+		return totalColumnBatch(vec)
+	}
+	flat := func(t testing.TB, mp *mpool.MPool) *batch.Batch { return totalFlat(t, mp, 2, 5) }
+	for _, tc := range []struct {
+		name  string
+		input []func(testing.TB, *mpool.MPool) *batch.Batch
+		sum   uint64
+	}{
+		{"const-null then flat", []func(testing.TB, *mpool.MPool) *batch.Batch{constNull, flat}, 7},
+		{"flat then const-null", []func(testing.TB, *mpool.MPool) *batch.Batch{flat, constNull}, 7},
+		{"const then flat", []func(testing.TB, *mpool.MPool) *batch.Batch{constThree, flat}, 13},
+		{"flat then const then flat", []func(testing.TB, *mpool.MPool) *batch.Batch{flat, constThree, flat}, 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+			var input []*batch.Batch
+			rows := 0
+			for _, make := range tc.input {
+				bat := make(t, mp)
+				rows += bat.RowCount()
+				input = append(input, bat)
+			}
+			child := colexec.NewMockOperator().WithBatchs(input)
+			arg := totalWindow(aggexec.AggIdOfSum)
+			arg.Total = NewTotalExchange(1)
+			arg.AppendChild(child)
+			require.NoError(t, arg.Prepare(proc))
+			got := 0
+			for {
+				result, err := arg.Call(proc)
+				require.NoError(t, err)
+				if result.Batch == nil {
+					break
+				}
+				for row := range result.Batch.RowCount() {
+					require.Equal(t, types.Decimal128{B0_63: tc.sum}, totalSum(result.Batch.Vecs[1], row))
+					got++
+				}
+			}
+			require.Equal(t, rows, got)
+			arg.Free(proc, false, nil)
+			child.Free(proc, false, nil)
+			proc.Free()
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+}
+
+// evalAggVector reuses its argument vector across batches only while it is
+// FLAT: a union into a kept CONSTANT one would read every row as the first.
+func TestEvalAggVectorAfterConstantBatch(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+	arg := totalWindow(aggexec.AggIdOfSum)
+	require.NoError(t, arg.Prepare(proc))
+	constant := totalColumnBatch(vector.NewConstNull(totalDecimal, 2, mp))
+	flat := totalFlat(t, mp, 2, 5)
+	require.NoError(t, arg.ctr.evalAggVector(constant, proc))
+	require.True(t, arg.ctr.aggVecs[0].Vec[0].IsConstNull())
+	require.NoError(t, arg.ctr.evalAggVector(flat, proc))
+	vec := arg.ctr.aggVecs[0].Vec[0]
+	require.False(t, vec.IsConst())
+	require.Equal(t, 2, vec.Length())
+	require.Equal(t, []types.Decimal128{{B0_63: 2}, {B0_63: 5}}, vector.MustFixedColWithTypeCheck[types.Decimal128](vec))
+	require.NoError(t, arg.ctr.evalAggVector(constant, proc))
+	require.Equal(t, 2, arg.ctr.aggVecs[0].Vec[0].Length())
+
+	arg.Free(proc, false, nil)
+	constant.Clean(mp)
+	flat.Clean(mp)
+	proc.Free()
+	require.Zero(t, mp.CurrNB())
+}
+
+// Every kept chunk charges its headers, and the directory its capacity, to the
+// statement budget. A rejected chunk keeps and charges nothing, and freeing
+// the operator returns the rest.
+func TestSharedTotalChargesKeptChunkHeaders(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+	arg := totalWindow(aggexec.AggIdOfSum)
+	arg.Total = NewTotalExchange(1)
+	require.NoError(t, arg.Prepare(proc))
+	_, generation := openTightBudget(t, arg, proc, 1<<30)
+	ctr := &arg.ctr
+
+	bat := totalFlat(t, mp, 1, 2, 3)
+	defer bat.Clean(mp)
+	headers := totalChunkHeaders(bat)
+	require.NotZero(t, headers)
+	for range 3 {
+		before := generation.Used()
+		require.NoError(t, ctr.appendTotalInput(arg, proc, bat))
+		require.GreaterOrEqual(t, generation.Used()-before, headers)
+	}
+	require.Equal(t, headers, ctr.total.chunkHeaders)
+	require.Len(t, ctr.total.chunks, 3)
+	require.Equal(t, 4, cap(ctr.total.chunks), "the fourth chunk needs no directory growth")
+
+	// Leave room for everything but the fourth chunk's headers.
+	spare := generation.Cap() - generation.Used() - headers + 1
+	require.NoError(t, generation.AcquireAllocationCapacity(spare))
+	before := generation.Used()
+	err := ctr.keepTotalChunk(proc, bat)
+	require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
+	require.Len(t, ctr.total.chunks, 3)
+	require.Equal(t, before, generation.Used(), "a rejected chunk holds no charge")
+	generation.ReleaseAllocationCapacity(spare)
+
+	require.NoError(t, ctr.keepTotalChunk(proc, bat))
+	ctr.freeTotal(proc)
+	require.Nil(t, ctr.total.chunks)
+	arg.Free(proc, false, nil)
+	require.Zero(t, generation.Used())
+}
