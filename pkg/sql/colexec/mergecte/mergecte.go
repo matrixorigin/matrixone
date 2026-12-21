@@ -184,9 +184,13 @@ func (ctr *container) addBatch(proc *process.Process, analyzer process.Analyzer,
 			return false, nil
 		}
 		if ctr.lastQueuedFits(count) {
-			return true, ctr.retryReleased(func() error {
-				return ctr.memory.AppendRows(proc, analyzer, ctr.freeBats, ctr.i-1, src, insertedRows)
-			})
+			index := ctr.i - 1
+			err := ctr.memory.AppendRows(proc, analyzer, ctr.freeBats, index, src, insertedRows)
+			// An append that failed after it began has emptied the slot.
+			if err != nil && ctr.freeBats[index] != nil && ctr.releaseKeys() {
+				err = ctr.memory.AppendRows(proc, analyzer, ctr.freeBats, index, src, insertedRows)
+			}
+			return true, err
 		}
 	}
 	appBat, err := ctr.cacheBatch(proc, analyzer, src, insertedRows)
@@ -366,13 +370,19 @@ func (ctr *container) admitCachedBatch(proc *process.Process, vectors int) error
 }
 
 // retryReleased calls f, and once more if it failed and the key set freed
-// memory that it holds only to go faster. f changes nothing when it fails.
+// memory that it holds only to go faster. f can run again after it failed.
 func (ctr *container) retryReleased(f func() error) error {
 	err := f()
-	if err != nil && ctr.keys != nil && ctr.keys.release() {
+	if err != nil && ctr.releaseKeys() {
 		err = f()
 	}
 	return err
+}
+
+// releaseKeys frees what the key set holds only to go faster, and reports
+// whether it held anything.
+func (ctr *container) releaseKeys() bool {
+	return ctr.keys != nil && ctr.keys.release()
 }
 
 func (ctr *container) bindMemory(proc *process.Process) error {

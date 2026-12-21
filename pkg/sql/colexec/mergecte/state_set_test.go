@@ -786,3 +786,42 @@ func TestMergeCTEDistinctReportsPeakKeyMemory(t *testing.T) {
 	}
 	require.Equal(t, peaks[1]-peaks[0], memory[1]-memory[0], "memory %v, key peaks %v", memory, peaks)
 }
+
+// An append to the last cached batch that fails over the CTE quota empties its
+// slot: the operator reports the quota and does not append again, though the
+// key set freed memory.
+func TestMergeCTEDistinctFailedAppendIsNotRetried(t *testing.T) {
+	for _, quota := range []int64{98_311, 98_312, 114_687, 114_688} {
+		proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+		proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) { return quota, nil })
+		op := NewArgument().WithNodeCnt(1).WithDistinct(true)
+		op.ctr.dedupWorkers, op.ctr.splitRows = 8, 1
+		stopWorkersOnFailure(t, op)
+		require.NoError(t, op.Prepare(proc))
+		add := func(rows int, value func(i int) int64) error {
+			bat := batch.NewWithSize(1)
+			bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+			for i := range rows {
+				require.NoError(t, vector.AppendFixed(bat.Vecs[0], value(i), false, proc.Mp()))
+			}
+			bat.SetRowCount(rows)
+			defer bat.Clean(proc.Mp())
+			_, err := op.ctr.addBatch(proc, op.OpAnalyzer, bat)
+			return err
+		}
+		require.NoError(t, add(8192, func(i int) int64 { return int64(i) }))
+		require.NoError(t, add(4096, func(i int) int64 { return int64(8192 + i) }))
+		_, tables := setTables(op.ctr.keys)
+		require.Equal(t, 8, tables)
+		err := add(4096, func(i int) int64 { return int64(12288 - min(i, 1)*4096) })
+		if quota < 114_688 {
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrCteMemoryQuotaExceeded), "quota %d: %v", quota, err)
+		} else {
+			require.NoError(t, err, "quota %d", quota)
+		}
+		op.Reset(proc, false, nil)
+		op.Free(proc, false, nil)
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB(), "quota %d", quota)
+	}
+}
