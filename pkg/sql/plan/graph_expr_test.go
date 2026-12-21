@@ -192,6 +192,45 @@ func TestGraphExprRewriterLeavesInputUnchanged(t *testing.T) {
 	require.True(t, r.aliases["t"])
 }
 
+// A table name hides a graph variable in its block and the blocks inside it,
+// also after an inner block that declares the same name closes, and no longer
+// once its own block closes.
+func TestGraphExprRewriterShadowsByBlock(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL)
+	for _, c := range []struct {
+		where string
+		err   string
+		kept  []string // left to the subquery
+		read  []string // read from the graph
+	}{
+		{where: "exists (select 1 from t as a where exists (select 1 from u as a where a.x = 1) and a.y = 2) and a.id = 3",
+			kept: []string{"a.x = 1", "a.y = 2"}, read: []string{"a_0.id = 3"}},
+		{where: "exists (select 1 from t as a, u as a where a.y = 2) and exists (select 1 from u where a.id = 4)",
+			kept: []string{"a.y = 2"}, read: []string{"a_0.id = 4"}},
+		{where: "exists (select 1 from t as a where exists (select 1 from u where a.x = 1)) and exists (select 1 from v where a.z = 5)",
+			kept: []string{"a.x = 1"}, read: []string{"a_0.z = 5"}},
+		{where: "exists (select 1 from t as a where exists (select 1 from u as b where element_id(a) = 1))", err: "graph function"},
+	} {
+		stmt := parseGraphStatement(t, compiler, "select * from graph_table(org_graph match (a) where "+c.where+" columns (a.name))")
+		r := graphExprRewriter{variables: map[string]*graphVariableDomain{"a": {}}, values: testGraphValues{}}
+		rewritten, err := r.rewriteGraphExpr(firstGraphTable(t, stmt).Where.Expr)
+		require.Empty(t, r.shadow, c.where)
+		require.Empty(t, r.shadowed, c.where)
+		if c.err != "" {
+			require.ErrorContains(t, err, c.err, c.where)
+			continue
+		}
+		require.NoError(t, err, c.where)
+		text := tree.String(rewritten, 0)
+		for _, kept := range c.kept {
+			require.Contains(t, text, kept, c.where)
+		}
+		for _, read := range c.read {
+			require.Contains(t, text, read, c.where)
+		}
+	}
+}
+
 // An inspection walks the syntax tree itself, so it must put back every node,
 // also those the values replace and those above an error halfway.
 func TestGraphExprRewriterInspectLeavesInputUnchanged(t *testing.T) {

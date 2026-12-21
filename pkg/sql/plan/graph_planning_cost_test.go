@@ -313,6 +313,9 @@ func BenchmarkGraphShortestPlanning(b *testing.B) {
 	for i := 0; i < 1364; i++ {
 		shared = append(shared, "any shortest (a)->+(a)")
 	}
+	// 2,048 nested subqueries, the innermost with 8,192 references.
+	nested := strings.Repeat("exists (select 1 from pgq_employee u where ", 2047) +
+		"exists (select 1 from pgq_employee t where 1 in (" + strings.Repeat("t.id, ", 8191) + "t.id))" + strings.Repeat(")", 2047)
 	for _, c := range []struct {
 		name     string
 		compiler CompilerContext
@@ -323,6 +326,7 @@ func BenchmarkGraphShortestPlanning(b *testing.B) {
 		{"searches=8/conditions=64", split, graphShortestPaths(8, 64)},
 		{"ordinary/balanced=8192", split, "select * from graph_table(split_graph match (a)-[is reports_to]->(b) where " + graphBalancedAnd(0, 8192) + " columns (a.name as n))"},
 		{"ordinary/written=8192", split, "select * from graph_table(split_graph match (a)-[is reports_to]->(b) where " + strings.Join(written, " and ") + " columns (a.name as n))"},
+		{"nested/depth=2048/references=8192", vertices, "select * from graph_table(vertices_only match (a)->(a), any shortest (a)->+(a) where " + nested + " columns (a.name as n))"},
 		{"shared/searches=1364/conditions=8192", vertices, "select * from graph_table(vertices_only match " + strings.Join(shared, ", ") + " where " + strings.Join(volatile, " and ") + " columns (a.name as n))"},
 	} {
 		b.Run(c.name, func(b *testing.B) {

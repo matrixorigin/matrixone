@@ -74,6 +74,9 @@ type graphExprRewriter struct {
 	inColumns bool              // MATCHNUM is available only in COLUMNS
 	inTableFn bool              // inside the arguments of a table function
 	shadow    []map[string]bool // table names of the enclosing subquery blocks
+	// shadowed counts, for each name, the blocks in shadow that declare it,
+	// so that a name is looked up once and not in every enclosing block.
+	shadowed map[string]int
 	aliases   map[string]bool   // every table name any subquery block declares
 	reserved  map[string]bool   // column names the probe keeps free for SQL references
 	// inspect walks an expression in place to see what it reads: every node
@@ -86,11 +89,32 @@ type graphExprRewriter struct {
 	sawVolatile                             bool // a function that can change between calls
 }
 
+// enter opens a subquery block, and leave closes the innermost one.
+func (r *graphExprRewriter) enter(scope map[string]bool) {
+	r.shadow = append(r.shadow, scope)
+}
+
+func (r *graphExprRewriter) leave() {
+	last := len(r.shadow) - 1
+	for name := range r.shadow[last] {
+		if r.shadowed[name]--; r.shadowed[name] == 0 {
+			delete(r.shadowed, name)
+		}
+	}
+	r.shadow = r.shadow[:last]
+}
+
 // hide declares a table name in a subquery block. It shadows a graph variable
 // of the same name inside that block.
 func (r *graphExprRewriter) hide(scope map[string]bool, name string) {
 	name = strings.ToLower(name)
-	scope[name] = true
+	if !scope[name] {
+		scope[name] = true
+		if r.shadowed == nil {
+			r.shadowed = make(map[string]int)
+		}
+		r.shadowed[name]++
+	}
 	if r.aliases == nil {
 		r.aliases = make(map[string]bool)
 	}
@@ -150,10 +174,8 @@ func (r *graphExprRewriter) name(n *tree.UnresolvedName) (tree.Expr, error) {
 		return n, nil
 	}
 	qualifier := graphVariableName(n)
-	for _, scope := range r.shadow {
-		if scope[qualifier] {
-			return n, nil
-		}
+	if r.shadowed[qualifier] > 0 {
+		return n, nil
 	}
 	if _, ok := r.variables[qualifier]; !ok {
 		return n, nil
