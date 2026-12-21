@@ -67,8 +67,8 @@ type container struct {
 	// seenNull does.
 	hashTable hashmap.HashMap
 	seenNull  bool
-	// packed replaces hashTable for a key of several integer columns.
-	packed       *packedKeys
+	// keys replaces hashTable for a key of several integer columns.
+	keys         keySet
 	insertedRows bitmap.Bitmap
 	memory       cteaccount.Accountant
 }
@@ -192,9 +192,9 @@ func (ctr *container) cleanHashTable(mp *mpool.MPool) {
 	ctr.iterator = nil
 	ctr.insertedRows.Free()
 	ctr.seenNull = false
-	if ctr.packed != nil {
-		ctr.packed.free()
-		ctr.packed = nil
+	if ctr.keys != nil {
+		ctr.keys.free()
+		ctr.keys = nil
 	}
 	if ctr.hashTable != nil {
 		ctr.hashTable.Free()
