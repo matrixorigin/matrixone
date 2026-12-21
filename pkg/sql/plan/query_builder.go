@@ -5014,24 +5014,25 @@ func (builder *QueryBuilder) buildUnion(stmt *tree.UnionClause, astOrderBy tree.
 	return builder.buildUnionWithResultLen(stmt, astOrderBy, astLimit, astRankOption, ctx, isRoot, 0, nil, false, stmt.GeneratedByGroupingSet)
 }
 
-// A transparent derived table may expose a display slot. A matching target
-// can consume the original ordinal or bitmap, even for a SET empty member.
+// Preserve the source declaration through transparent projections. For UNION
+// ALL every non-NULL arm must provide storage from that same declaration.
 func (builder *QueryBuilder) projectedAssignmentStorage(expr *Expr, source, target *Type) (*Expr, bool) {
-	if expr.GetCol() == nil || !isEnumOrSetPlanType(target) || !mysqlSpecialOrderTypesCompatible(source, target) {
+	if expr.GetCol() == nil || !canAssignMySQLSpecialStorage(source, target) {
 		return nil, false
 	}
 	raw, ok := builder.materializeTransparentMySQLSpecialValue(expr)
-	if !ok && isSetPlanType(target) {
+	if !ok {
 		matches := func(value *Expr) bool {
 			fn := value.GetF()
-			return validMySQLSpecialDisplayCall(fn) && mysqlSpecialOrderTypesCompatible(&fn.Args[1].Typ, target)
+			return validMySQLSpecialDisplayCall(fn) && mysqlSpecialOrderTypesCompatible(&fn.Args[1].Typ, source)
 		}
-		if builder.isProjectedDisplayValueExpr(expr, matches, projectedSetAssignment, nil) {
-			raw, ok = builder.materializeProjectedSetBitmap(expr, nil)
+		if !builder.isProjectedDisplayValueExpr(expr, matches, projectedStorageAssignment, nil) {
+			return nil, false
 		}
-	}
-	if !ok {
-		return nil, false
+		raw, ok = builder.materializeProjectedStorage(expr, *source, nil)
+		if !ok {
+			return nil, false
+		}
 	}
 	raw.Typ = *source
 	raw.Typ.NotNullable = expr.Typ.NotNullable
@@ -5045,7 +5046,7 @@ func (builder *QueryBuilder) preserveUnionStorage(nodes []int32, pureNull [][]bo
 	// Check all arms before changing any. A UINT64 with no declaration
 	// is an integer even though SET uses the same physical representation.
 	values := make([]*Expr, len(nodes))
-	hasValue := false
+	var source *Type
 	for i, nodeID := range nodes {
 		if pureNull[i][column] {
 			continue
@@ -5054,19 +5055,22 @@ func (builder *QueryBuilder) preserveUnionStorage(nodes []int32, pureNull [][]bo
 		if fn := value.GetF(); validMySQLSpecialDisplayCall(fn) {
 			value = fn.Args[1]
 		}
-		if !mysqlSpecialOrderTypesCompatible(&value.Typ, target) &&
-			(value.GetCol() == nil || !mysqlSpecialOrderTypesCompatible(declarations[i][column], target)) {
+		typ := &value.Typ
+		if !isEnumOrSetPlanType(typ) && value.GetCol() != nil {
+			typ = declarations[i][column]
+		}
+		if !canAssignMySQLSpecialStorage(typ, target) || (source != nil && !mysqlSpecialOrderTypesCompatible(source, typ)) {
 			return false
 		}
+		source = typ
 		values[i] = value
-		hasValue = true
 	}
-	if !hasValue {
+	if source == nil {
 		return false
 	}
 	for i, value := range values {
 		if value != nil && !isEnumOrSetPlanType(&value.Typ) {
-			raw, ok := builder.projectedAssignmentStorage(value, declarations[i][column], target)
+			raw, ok := builder.projectedAssignmentStorage(value, source, target)
 			if !ok {
 				return false
 			}
@@ -5076,7 +5080,7 @@ func (builder *QueryBuilder) preserveUnionStorage(nodes []int32, pureNull [][]bo
 	for i, nodeID := range nodes {
 		fields := builder.qry.Nodes[nodeID].ProjectList
 		if pureNull[i][column] {
-			fields[column].Typ = *DeepCopyType(target)
+			fields[column].Typ = *DeepCopyType(source)
 			fields[column].Typ.NotNullable = false
 		} else {
 			fields[column] = values[i]
@@ -5206,7 +5210,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	// we use coalesce function's type check&type cast rule
 	for columnIdx, argsType := range projectTypList {
 		// Bind every arm with its own input semantics first. Preserve storage
-		// only for a lossless UNION ALL into the very same declaration.
+		// only for a lossless UNION ALL with a single source declaration.
 		if allUnionAll && !distinct && columnIdx < len(ctx.assignmentTargets) &&
 			builder.preserveUnionStorage(nodes, setBranchPureNull, setBranchOrderTypes, columnIdx, ctx.assignmentTargets[columnIdx]) {
 			continue

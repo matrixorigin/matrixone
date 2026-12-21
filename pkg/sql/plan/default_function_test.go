@@ -16,6 +16,7 @@ package plan
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1610,5 +1611,61 @@ func TestDefaultFuncProjectedSetStorage(t *testing.T) {
 			require.Len(t, u.ProjectList, 2)
 			require.Equal(t, tc.raw, isSetPlanType(&u.ProjectList[1].Typ))
 		})
+	}
+}
+
+func TestEnumAssignmentStorage(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	registerDefaultFuncTestTable(t, mock, "CREATE TABLE enum_src (id INT PRIMARY KEY, e ENUM('','sentinel'))")
+	registerDefaultFuncTestTable(t, mock, "CREATE TABLE enum_dst (id INT PRIMARY KEY, e ENUM('sentinel','red'))")
+	for _, name := range []string{"enum_src", "enum_dst"} {
+		mock.ctxt.tables[name].TableType = catalog.SystemOrdinaryRel
+	}
+	source := &mock.ctxt.tables["enum_src"].Cols[1].Typ
+	target := &mock.ctxt.tables["enum_dst"].Cols[1].Typ
+	const first = "SELECT id,e FROM enum_src WHERE id=1"
+	const second = " UNION ALL SELECT id,e FROM enum_src WHERE id>1"
+	const derived = "SELECT id,e FROM ("
+	for _, tc := range []struct {
+		name, query string
+		typed       bool
+	}{
+		{"direct", first + " ON DUPLICATE KEY UPDATE e=VALUES(e)", true},
+		{"projected", derived + first + " LIMIT 1) d", true},
+		{"union", first + second, true},
+		{"union null", "SELECT 0,NULL UNION ALL " + first, true},
+		{"derived union", derived + first + second + ") d", true},
+		{"paginated union", derived + first + second + " ORDER BY id LIMIT 2 OFFSET 1) d", true},
+		{"derived null", derived + first + " UNION ALL SELECT 2,NULL) d", true},
+		{"distinct union", derived + first + " UNION SELECT id,e FROM enum_src) d", false},
+		{"different declarations", first + " UNION ALL SELECT id,e FROM enum_dst", false},
+		{"mixed", derived + first + " UNION ALL SELECT 2,'sentinel') d", false},
+		{"explicit string", "SELECT id,CAST(e AS CHAR) FROM enum_src", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := buildSingleStmt(mock, t, "INSERT INTO enum_dst "+tc.query)
+			require.NoError(t, err)
+			// The typed conversion preserves ordinal zero and maps nonzero
+			// members by their source labels, even if the order differs.
+			require.Equal(t, tc.typed, planHasExpr(p, func(expr *Expr) bool {
+				fn := expr.GetF()
+				return fn != nil && fn.Func.ObjName == moEnumCastValueToIndexFun && len(fn.Args) == 6 &&
+					mysqlSpecialOrderTypesCompatible(&fn.Args[1].Typ, source) &&
+					fn.Args[0].GetLit().GetSval() == target.Enumvalues && fn.Args[4].GetLit().GetSval() == source.Enumvalues
+			}))
+		})
+	}
+	for _, tail := range []string{"", " ORDER BY id LIMIT 2 OFFSET 1"} {
+		p, err := buildSingleStmt(mock, t, "INSERT INTO enum_src "+derived+first+second+tail+") d")
+		require.NoError(t, err)
+		u := findFirstUnionAll(resolveQueryPlan(p).GetQuery())
+		require.NotNil(t, u)
+		// The display column and hidden ordinal can coexist until pruning.
+		require.True(t, slices.ContainsFunc(u.ProjectList, func(field *Expr) bool {
+			return mysqlSpecialOrderTypesCompatible(&field.Typ, source)
+		}), "%s: %v", tail, u.ProjectList)
+		require.False(t, planHasExpr(p, func(expr *Expr) bool {
+			return expr.GetF().GetFunc().GetObjName() == moEnumCastValueToIndexFun
+		}))
 	}
 }

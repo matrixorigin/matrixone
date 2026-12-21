@@ -1049,6 +1049,14 @@ func mysqlSpecialSourceColumn(root tree.Expr) *tree.UnresolvedName {
 	return nil
 }
 
+// ENUM conversion needs the source declaration even across domains: ordinal
+// zero has no label, and nonzero members must be looked up by their labels.
+// SET bitmaps are only interchangeable within the same declaration.
+func canAssignMySQLSpecialStorage(source, target *Type) bool {
+	return isEnumPlanType(source) && isEnumPlanType(target) ||
+		isSetPlanType(source) && mysqlSpecialOrderTypesCompatible(source, target)
+}
+
 // Only a direct assignment can consume the declared value. Compound expressions
 // choose their own operand contracts, including explicit display conversions.
 func mysqlSpecialAssignmentValue(root tree.Expr, bound *Expr, target Type) *Expr {
@@ -1057,7 +1065,7 @@ func mysqlSpecialAssignmentValue(root tree.Expr, bound *Expr, target Type) *Expr
 	}
 	raw := bound.GetF().Args[1]
 	if isEnumOrSetPlanType(&target) {
-		if mysqlSpecialOrderTypesCompatible(&raw.Typ, &target) {
+		if canAssignMySQLSpecialStorage(&raw.Typ, &target) {
 			return raw
 		}
 	} else if isNumericAssignmentTarget(target) {
