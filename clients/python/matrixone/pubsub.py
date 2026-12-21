@@ -176,6 +176,19 @@ class BasePubSubManager:
             return 'SHOW PUBLICATIONS'
         return 'SHOW PUBLICATIONS ILIKE ' + string_grammar_token(pattern)
 
+    def _filtered_publications(self, rows, account, database):
+        publications = []
+        for row in rows:
+            pub = self._row_to_publication(row)
+            if database and pub.database != database:
+                continue
+            if account and not any(
+                target.strip() in ('*', account) for target in (pub.sub_account or '').split(',')
+            ):
+                continue
+            publications.append(pub)
+        return publications
+
     def _filtered_subscriptions(self, rows, pub_account, pub_database):
         subscriptions = [self._row_to_subscription(row) for row in rows]
         return [
@@ -209,7 +222,7 @@ class BasePubSubManager:
             pub_comment=row[4] if len(row) > 4 else None,
             pub_time=row[5] if len(row) > 5 else None,
             sub_time=row[7] if len(row) > 7 else None,
-            status=0,
+            status=row[8] if len(row) > 8 else 0,
         )
 
 
@@ -373,23 +386,7 @@ class PubSubManager(BasePubSubManager):
             sql = "SHOW PUBLICATIONS"
             result = self._get_executor().execute(sql)
 
-            rows = rows_from_result(result)
-            if not rows:
-                return []
-
-            publications = []
-            for row in rows:
-                pub = self._row_to_publication(row)
-
-                # Apply filters
-                if account and account not in pub.sub_account:
-                    continue
-                if database and pub.database != database:
-                    continue
-
-                publications.append(pub)
-
-            return publications
+            return self._filtered_publications(rows_from_result(result), account, database)
 
         except Exception as e:
             raise PubSubError(f"Failed to list publications: {e}") from e
@@ -565,23 +562,7 @@ class AsyncPubSubManager(BasePubSubManager):
             sql = "SHOW PUBLICATIONS"
             result = await self._get_executor().execute(sql)
 
-            rows = rows_from_result(result)
-            if not rows:
-                return []
-
-            publications = []
-            for row in rows:
-                pub = self._row_to_publication(row)
-
-                # Apply filters
-                if account and account not in pub.sub_account:
-                    continue
-                if database and pub.database != database:
-                    continue
-
-                publications.append(pub)
-
-            return publications
+            return self._filtered_publications(rows_from_result(result), account, database)
 
         except Exception as e:
             raise PubSubError(f"Failed to list publications: {e}")
