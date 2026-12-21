@@ -61,10 +61,10 @@ const (
 // packed keys for the same pairs, or the move to packed keys would hold more
 // than an eighth of it besides them, as with many sources of a few targets
 // each, its pairs move to packed keys, which then take all later rows. The
-// move frees the numbering first and each block of rows once it is replayed,
-// so it needs at most an eighth of packed keys and a block more than packed
-// keys alone. Density alone does not decide: a search over a few sources
-// starts with few bits set in each row.
+// move frees the numbering first and then only frees what it holds, so it
+// needs at most an eighth of packed keys more than packed keys alone. Density
+// alone does not decide: a search over a few sources starts with few bits set
+// in each row.
 type bitMatrix struct {
 	proc    *process.Process
 	ctr     *container
@@ -258,15 +258,17 @@ func (k *bitMatrix) sparse(words, directories int64) bool {
 	if total <= bitMatrixFloor {
 		return false
 	}
-	packed := int64(hashtable.StringHashMapCellBytes(uint64(k.pairs)))
-	return total > packed/2 || k.moveCost()+directories > packed/8
+	packed := int64(hashtable.EstimateStringHashMapSize(uint64(k.pairs)))
+	return total > packed/2 || k.moveCost()+8*words+directories > packed/8
 }
 
-// moveCost is what the move to packed keys holds besides them while it
-// replays the pairs, but for a block: the values, the directories of rows and
-// the order of the rows.
+// moveCost is the most the move to packed keys holds besides them while it
+// replays the pairs: the blocks of rows, the values, the directories of rows,
+// and the order of the rows. It frees blocks as it goes, and allocates only
+// the order and a scratch of 24 bytes a block.
 func (k *bitMatrix) moveCost() int64 {
-	size := int64(colexec.AnalyticSliceBytes(k.rows)+colexec.AnalyticSliceBytes(k.rowBlock)) + 4*int64(len(k.rows))
+	size := 8*k.words + int64(colexec.AnalyticSliceBytes(k.rows)+colexec.AnalyticSliceBytes(k.rowBlock)) +
+		4*int64(len(k.rows)) + 24*int64(len(k.blocks)+1)
 	for c := range k.columns {
 		size += 8 * int64(len(k.columns[c].values))
 	}

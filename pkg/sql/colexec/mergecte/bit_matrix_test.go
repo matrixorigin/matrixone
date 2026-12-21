@@ -654,6 +654,35 @@ func TestMergeCTEBitMatrixMoveFitsWherePackedFits(t *testing.T) {
 	}
 }
 
+// Eight sources over 8,192 targets, then sources of 40 high targets each, so
+// that each takes a row of about 1 KiB: blocks of similar density. Through 153
+// batches of 8,192 pairs, packed keys alone fit in 80 MiB of statement memory
+// and account, and so does the bit matrix, whose move holds at most an eighth
+// of packed keys besides them, its blocks included. Before they were not
+// counted, and the move ran out of memory in batch 153. Both keep every pair
+// once.
+func TestMergeCTEBitMatrixSimilarBlocksFitWherePackedFits(t *testing.T) {
+	needExactHash(t)
+	rows := func(start int64) (rows [][2]int64) {
+		for i := start; i < start+8192; i++ {
+			if i < 8*8192 {
+				rows = append(rows, [2]int64{i / 8192, i % 8192})
+				continue
+			}
+			x := i - 8*8192
+			rows = append(rows, [2]int64{8 + x/40, 8190 - x%40})
+		}
+		return rows
+	}
+	for _, batches := range []int64{152, 153} {
+		for _, matrix := range []bool{false, true} {
+			_, kept, err := accountedPairs(t, 80<<20, 80<<20, matrix, rows, batches*8192)
+			require.NoError(t, err, "%d batches, matrix %v", batches, matrix)
+			require.Equal(t, int(batches*8192), kept)
+		}
+	}
+}
+
 // Many sources of four targets each: the directories of rows, not the bits,
 // make the move expensive. 130 batches of 8,192 pairs peak at 64 MiB with
 // packed keys, and so with the bit matrix, which moves early, before its move

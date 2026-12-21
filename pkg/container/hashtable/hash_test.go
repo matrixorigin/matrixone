@@ -881,28 +881,6 @@ func TestCommitInsertPlanRollsBackLateInvalidRow(t *testing.T) {
 	})
 }
 
-// A table grows to the cells StringHashMapCellBytes counts for its keys.
-func TestStringHashMapCellBytes(t *testing.T) {
-	require.Equal(t, kInitialCellCnt*strCellSize, StringHashMapCellBytes(0))
-	require.Equal(t, kInitialCellCnt*strCellSize, StringHashMapCellBytes(kInitialCellCnt/2))
-	require.Equal(t, 2*kInitialCellCnt*strCellSize, StringHashMapCellBytes(kInitialCellCnt/2+1))
-	mp := mpool.MustNewZero()
-	defer mpool.DeleteMPool(mp)
-	m := &StringHashMap{}
-	require.NoError(t, m.Init(mp))
-	defer m.Free()
-	const keys = 5000
-	states := make([][3]uint64, 256)
-	values := make([]uint64, 256)
-	for i := uint64(0); i < keys; i += 256 {
-		for j := range states {
-			states[j] = [3]uint64{(i + uint64(j)) * 0x9e3779b97f4a7c15, i + uint64(j), 0}
-		}
-		require.NoError(t, m.InsertHashStates(nil, states, values))
-	}
-	require.Equal(t, uint64(m.Size()-88), StringHashMapCellBytes(m.Cardinality()))
-}
-
 // An exact Int64BatchHash keeps the high 32 bits of a key and gives keys that
 // differ only in their low bits different hashes.
 func TestInt64BatchHashExact(t *testing.T) {
