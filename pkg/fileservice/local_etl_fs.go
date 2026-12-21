@@ -32,6 +32,7 @@ import (
 
 // LocalETLFS is a FileService implementation backed by local file system and suitable for ETL operations
 type LocalETLFS struct {
+	confined bool
 	name     string
 	rootPath string
 }
@@ -154,6 +155,41 @@ func (l *LocalETLFS) Write(ctx context.Context, vector IOVector) error {
 	return err
 }
 
+func (l *LocalETLFS) openLocal(ctx context.Context, nativePath string) (*os.File, error) {
+	if !l.confined {
+		return os.Open(nativePath)
+	}
+	rel, err := filepath.Rel(l.rootPath, nativePath)
+	if err != nil || !filepath.IsLocal(rel) {
+		return nil, moerr.NewSecureFilePriv(ctx)
+	}
+	f, err := os.OpenInRoot(l.rootPath, rel)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, moerr.NewSecureFilePriv(ctx)
+	}
+	return f, err
+}
+
+func (l *LocalETLFS) statLocal(ctx context.Context, nativePath string) (os.FileInfo, error) {
+	if !l.confined {
+		return os.Stat(nativePath)
+	}
+	root, err := os.OpenRoot(l.rootPath)
+	if err != nil {
+		return nil, moerr.NewSecureFilePriv(ctx)
+	}
+	defer root.Close()
+	rel, err := filepath.Rel(l.rootPath, nativePath)
+	if err != nil || !filepath.IsLocal(rel) {
+		return nil, moerr.NewSecureFilePriv(ctx)
+	}
+	info, err := root.Stat(rel)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, moerr.NewSecureFilePriv(ctx)
+	}
+	return info, err
+}
+
 func (l *LocalETLFS) Read(ctx context.Context, vector *IOVector) error {
 	select {
 	case <-ctx.Done():
@@ -171,7 +207,7 @@ func (l *LocalETLFS) Read(ctx context.Context, vector *IOVector) error {
 	}
 	nativePath := l.toNativeFilePath(path.File)
 
-	_, err = os.Stat(nativePath)
+	_, err = l.statLocal(ctx, nativePath)
 	if os.IsNotExist(err) {
 		return moerr.NewFileNotFoundNoCtx(path.File)
 	}
@@ -187,7 +223,7 @@ func (l *LocalETLFS) Read(ctx context.Context, vector *IOVector) error {
 		if entry.done {
 			continue
 		}
-		if err := readLocalETLEntry(ctx, path.File, nativePath, entry); err != nil {
+		if err := l.readLocalETLEntry(ctx, path.File, nativePath, entry); err != nil {
 			return err
 		}
 	}
@@ -196,8 +232,8 @@ func (l *LocalETLFS) Read(ctx context.Context, vector *IOVector) error {
 
 // A synchronous read closes its descriptor here. A returned reader takes
 // ownership when it is the only stream destination.
-func readLocalETLEntry(ctx context.Context, path, nativePath string, e *IOEntry) (err error) {
-	f, err := os.Open(nativePath)
+func (l *LocalETLFS) readLocalETLEntry(ctx context.Context, path, nativePath string, e *IOEntry) (err error) {
+	f, err := l.openLocal(ctx, nativePath)
 	if os.IsNotExist(err) {
 		return moerr.NewFileNotFoundNoCtx(path)
 	}
@@ -261,7 +297,7 @@ func (l *LocalETLFS) StatFile(ctx context.Context, filePath string) (*DirEntry, 
 	}
 	nativePath := l.toNativeFilePath(path.File)
 
-	stat, err := os.Stat(nativePath)
+	stat, err := l.statLocal(ctx, nativePath)
 	if os.IsNotExist(err) {
 		return nil, moerr.NewFileNotFoundNoCtx(path.File)
 	}
@@ -309,7 +345,7 @@ func (l *LocalETLFS) list(ctx context.Context, dirPath string, includeHidden boo
 		}
 		nativePath := l.toNativeFilePath(path.File)
 
-		f, err := os.Open(nativePath)
+		f, err := l.openLocal(ctx, nativePath)
 		if os.IsNotExist(err) {
 			return
 		}
@@ -381,7 +417,7 @@ func (l *LocalETLFS) NewReader(ctx context.Context, filePath string) (io.ReadClo
 	}
 	nativePath := l.toNativeFilePath(path.File)
 
-	_, err = os.Stat(nativePath)
+	_, err = l.statLocal(ctx, nativePath)
 	if os.IsNotExist(err) {
 		return nil, moerr.NewFileNotFoundNoCtx(path.File)
 	}
@@ -389,7 +425,7 @@ func (l *LocalETLFS) NewReader(ctx context.Context, filePath string) (io.ReadClo
 		return nil, err
 	}
 
-	f, err := os.Open(nativePath)
+	f, err := l.openLocal(ctx, nativePath)
 	if os.IsNotExist(err) {
 		return nil, moerr.NewFileNotFoundNoCtx(path.File)
 	}
