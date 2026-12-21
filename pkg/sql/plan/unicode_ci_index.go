@@ -61,7 +61,7 @@ func unicodeCIIndex(idx *IndexDef) bool {
 	return err == nil && params["key_encoding"] == unicodeCIIndexVersion
 }
 
-// Positive values select a prefix. A negative value is local to the DML
+// Positive values select a prefix. A negative value is local to the planner
 // binder and denotes a full-column weight key. Never persist it as a length.
 const unicodeCIWeightPart = -1
 

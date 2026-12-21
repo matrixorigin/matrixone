@@ -32,6 +32,11 @@ func TestDMLInfoOKPacket(t *testing.T) {
 	require.NoError(t, err)
 	proto := NewMysqlClientProtocol("", 42, ioSession, 1024, getPu("").SV)
 	proto.SetSession(ses)
+	odkuResult := func(foundRows bool) util.RunResult {
+		var result util.RunResult
+		result.SetODKURows(util.ODKURows{Records: 3, Changed: 2, Unchanged: 1}, foundRows)
+		return result
+	}
 	for _, tc := range []struct {
 		sql      string
 		result   util.RunResult
@@ -43,6 +48,10 @@ func TestDMLInfoOKPacket(t *testing.T) {
 		{"insert into t select 1", util.RunResult{AffectRows: 1}, 0, "Records: 1  Duplicates: 0  Warnings: 0"},
 		{"insert into t select 1 where false", util.RunResult{}, 0, "Records: 0  Duplicates: 0  Warnings: 0"},
 		{"insert ignore into t values (1),(1)", util.RunResult{AffectRows: 1}, 1, "Records: 2  Duplicates: 1  Warnings: 1"},
+		{"insert into t values (1),(1),(1) on duplicate key update i=i+1", odkuResult(false), 0, "Records: 3  Duplicates: 2  Warnings: 0"},
+		{"insert into t values (1),(1),(1) on duplicate key update i=i+2", odkuResult(true), 0, "Records: 3  Duplicates: 3  Warnings: 0"},
+		{"insert into t select i from s on duplicate key update i=i+1", odkuResult(false), 0, "Records: 3  Duplicates: 2  Warnings: 0"},
+		{"insert into t select i from s on duplicate key update i=i+2", odkuResult(true), 0, "Records: 3  Duplicates: 2  Warnings: 0"},
 		{"update t set i=2", util.RunResult{AffectRows: 1, Update: &util.UpdateRows{Matched: 2, Changed: 1}}, 0, "Rows matched: 2  Changed: 1  Warnings: 0"},
 		{"update t set i=i", util.RunResult{AffectRows: 2, Update: &util.UpdateRows{Matched: 2}}, 3, "Rows matched: 2  Changed: 0  Warnings: 3"},
 		{"update t set i=0 where false", util.RunResult{}, 0, "Rows matched: 0  Changed: 0  Warnings: 0"},

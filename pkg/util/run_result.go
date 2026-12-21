@@ -18,6 +18,7 @@ type RunResult struct {
 	AffectRows uint64
 	// Update counts are independent of the client's CLIENT_FOUND_ROWS mode.
 	Update *UpdateRows
+	ODKU   *ODKUResult
 }
 
 type UpdateRows struct {
@@ -32,4 +33,28 @@ func (r *RunResult) SetUpdateRows(matched, changed uint64, foundRows bool) {
 	if foundRows {
 		r.AffectRows = matched
 	}
+}
+
+// ODKURows describes the logical actions accepted by the ordered arbiter.
+// Repeated inputs are counted even when they share a final physical write.
+type ODKURows struct {
+	Records, Changed, Unchanged uint64
+}
+
+func (r ODKURows) Affected(foundRows bool) uint64 {
+	affected := r.Records + r.Changed
+	if !foundRows {
+		affected -= r.Unchanged
+	}
+	return affected
+}
+
+type ODKUResult struct {
+	Rows      ODKURows
+	FoundRows bool
+}
+
+func (r *RunResult) SetODKURows(rows ODKURows, foundRows bool) {
+	r.ODKU = &ODKUResult{Rows: rows, FoundRows: foundRows}
+	r.AffectRows = rows.Affected(foundRows)
 }

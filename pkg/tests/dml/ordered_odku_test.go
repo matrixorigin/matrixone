@@ -15,10 +15,13 @@
 package dml
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
 	"math"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,6 +48,15 @@ import (
 	"go.uber.org/zap/buffer"
 	"go.uber.org/zap/zapcore"
 )
+
+type odkuWireConn struct {
+	net.Conn
+	reader io.Reader
+}
+
+func (c *odkuWireConn) Read(p []byte) (int, error) {
+	return c.reader.Read(p)
+}
 
 // Use the MySQL frontend and real transaction/index writers. Unit tests cover
 // the internal ordering/accounting invariants independently.
@@ -117,7 +129,17 @@ func TestODKUSystematicSQL(t *testing.T) {
 					name := fmt.Sprintf("found_rows_%t", foundRows)
 					exec(t, "create table "+name+"(id int primary key, u int unique, v int not null, check(v>=0))")
 					exec(t, "insert into "+name+" values(1,10,2)")
-					dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/odku_systematic?clientFoundRows=%t", cn.GetServiceConfig().CN.Frontend.Port, foundRows)
+					var wire bytes.Buffer
+					network := t.Name()
+					mysqlDriver.RegisterDialContext(network, func(ctx context.Context, addr string) (net.Conn, error) {
+						c, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+						if err != nil {
+							return nil, err
+						}
+						return &odkuWireConn{Conn: c, reader: io.TeeReader(c, &wire)}, nil
+					})
+					defer mysqlDriver.DeregisterDialContext(network)
+					dsn := fmt.Sprintf("dump:111@%s(127.0.0.1:%d)/odku_systematic?clientFoundRows=%t", network, cn.GetServiceConfig().CN.Frontend.Port, foundRows)
 					dd, err := sql.Open("mysql", dsn)
 					require.NoError(t, err)
 					defer dd.Close()
@@ -128,33 +150,49 @@ func TestODKUSystematicSQL(t *testing.T) {
 					if foundRows {
 						noop = 1
 					}
-					check := func(result sql.Result, err error, want int64) {
+					check := func(result sql.Result, err error, want, records, duplicates int64) {
 						t.Helper()
 						require.NoError(t, err)
 						count, err := result.RowsAffected()
 						require.NoError(t, err)
 						require.Equal(t, want, count)
+						header := wire.Next(4)
+						require.Len(t, header, 4)
+						payload := wire.Next(int(header[0]) | int(header[1])<<8 | int(header[2])<<16)
+						info := fmt.Sprintf("Records: %d  Duplicates: %d  Warnings: 0", records, duplicates)
+						require.Len(t, payload, 8+len(info))
+						require.Zero(t, payload[0], "expected an OK packet")
+						require.Equal(t, byte(want), payload[1])
+						require.Equal(t, append([]byte{byte(len(info))}, info...), payload[7:])
+						require.Empty(t, wire.Bytes())
 						require.Equal(t, []string{fmt.Sprint(want)}, rowsFrom(t, client, "select row_count()"))
 					}
+					wire.Reset()
 					result, err := client.ExecContext(ctx, "insert into "+name+" values(1,10,2),(1,10,3),(1,10,3),(2,20,1) on duplicate key update v=values(v)")
-					check(result, err, 3+2*noop)
+					check(result, err, 3+2*noop, 4, 1+2*noop)
+					wire.Reset()
+					result, err = client.ExecContext(ctx, "insert into "+name+" values(1,10,3),(1,10,4),(1,10,3) on duplicate key update v=values(v)")
+					check(result, err, 4+noop, 3, 2+noop)
 					stmt, err := client.PrepareContext(ctx, "insert into "+name+" values(?,?,?),(?,?,?) on duplicate key update v=v+values(v)")
 					require.NoError(t, err)
 					defer stmt.Close()
+					wire.Reset()
 					result, err = stmt.ExecContext(ctx, 1, 10, 0, 1, 10, 1)
-					check(result, err, 2+noop)
+					check(result, err, 2+noop, 2, 1+noop)
 					_, err = stmt.ExecContext(ctx, 1, 10, 0, 1, 10, -10)
 					constraintError(t, err, moerr.ER_CHECK_CONSTRAINT_VIOLATED, "violated")
+					wire.Reset()
 					result, err = stmt.ExecContext(ctx, 1, 10, 0, 2, 20, 0)
-					check(result, err, 2*noop)
+					check(result, err, 2*noop, 2, 2*noop)
 					require.Equal(t, []string{"1|4", "2|1"}, rowsFrom(t, client, "select id,v from "+name+" force index(u) where u in (10,20) order by id"))
 
 					// This table also exercises the direct no-op optimization.
 					direct := name + "_direct"
 					exec(t, "create table "+direct+"(id int primary key, v int not null)")
 					exec(t, "insert into "+direct+" values(1,7)")
+					wire.Reset()
 					result, err = client.ExecContext(ctx, "insert into "+direct+" values(1,7),(1,7) on duplicate key update v=values(v)")
-					check(result, err, 2*noop)
+					check(result, err, 2*noop, 2, 2*noop)
 				})
 			}
 		})

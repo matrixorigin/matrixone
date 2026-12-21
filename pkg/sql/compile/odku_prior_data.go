@@ -45,8 +45,7 @@ func (c *Compile) bindODKUPriorData(owner *preinsertunique.PreInsertUnique) erro
 	}
 	result := &odkuAttemptResult{}
 	c.odkuResult = result
-	owner.PublishAffectedRows = result.publish
-	owner.CountMatchedNoops = c.clientFoundRows
+	owner.PublishODKURows = result.publish
 	if owner.PreInsertCtx.GetOdkuActions().GetPriorData() == nil {
 		return nil
 	}
@@ -119,8 +118,7 @@ func (c *Compile) closeODKUPriorData() error {
 				if owner, ok := op.(*preinsertunique.PreInsertUnique); ok {
 					owner.PriorDataView = nil
 					owner.LockKeys = nil
-					owner.PublishAffectedRows = nil
-					owner.CountMatchedNoops = false
+					owner.PublishODKURows = nil
 				}
 				return nil
 			})

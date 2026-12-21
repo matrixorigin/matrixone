@@ -31,15 +31,24 @@ func dmlOKInfo(stmt tree.Statement, result *util.RunResult, warnings uint16) str
 			return ""
 		}
 		records, duplicates := result.AffectRows, uint64(0)
-		if values, ok := st.Rows.Select.(*tree.ValuesClause); ok {
+		values, isValues := st.Rows.Select.(*tree.ValuesClause)
+		if isValues {
 			if len(values.Rows) <= 1 {
 				return ""
 			}
 			records = uint64(len(values.Rows))
-			if len(st.OnDuplicateUpdate) == 1 && st.OnDuplicateUpdate[0] == nil && records > result.AffectRows {
+			if st.IsIgnore() && records > result.AffectRows {
 				duplicates = records - result.AffectRows
-			} else if result.AffectRows > records {
-				duplicates = result.AffectRows - records
+			}
+		}
+		if result.ODKU != nil {
+			rows := result.ODKU.Rows
+			records, duplicates = rows.Records, rows.Changed
+			// MySQL's INSERT ... SELECT info reports changed duplicates
+			// regardless of CLIENT_FOUND_ROWS; the OK affected count still
+			// includes matched no-ops in that mode.
+			if isValues && result.ODKU.FoundRows {
+				duplicates += rows.Unchanged
 			}
 		}
 		return fmt.Sprintf("Records: %d  Duplicates: %d  Warnings: %d", records, duplicates, warnings)

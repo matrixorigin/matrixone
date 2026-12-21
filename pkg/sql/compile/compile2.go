@@ -681,13 +681,15 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		queryResult.SetUpdateRows(queryResult.AffectRows, runC.updateChanged.Load(), runC.clientFoundRows)
 	}
 	if runC.odkuResult != nil {
-		queryResult.AffectRows, err = runC.odkuResult.result()
+		var rows util2.ODKURows
+		rows, err = runC.odkuResult.result()
 		if err != nil {
 			err = joinAllocationLifecycleErrors(err, finishAllocationAttempt())
 			err = abortSinkAttempt(err)
 			finishCurrentAttempt(false)
 			return nil, err
 		}
+		queryResult.SetODKURows(rows, runC.clientFoundRows)
 	}
 	if c.uid != "mo_logger" &&
 		strings.Contains(strings.ToLower(c.sql), "insert") &&
