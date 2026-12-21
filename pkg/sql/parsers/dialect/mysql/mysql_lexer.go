@@ -290,6 +290,14 @@ func (l *Lexer) Lex(lval *yySymType) int {
 			*l.scanner = snapshot
 		}
 	}
+	// Disambiguate a user-variable target from INTO OUTFILE without
+	// consuming the variable or changing the grammar of nested SELECTs.
+	if typ == INTO {
+		lookahead := *l.scanner
+		if next, _ := lookahead.Scan(); next == AT_ID {
+			typ = INTO_USER_VARIABLE
+		}
+	}
 	if typ == FOR {
 		snapshot := *l.scanner
 		nextTyp, nextStr := l.scanner.Scan()
