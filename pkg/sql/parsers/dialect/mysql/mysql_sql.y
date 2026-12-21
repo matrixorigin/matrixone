@@ -901,6 +901,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <graphHop> graph_hop
 %type <graphHops> graph_hops graph_hops_opt
 %type <graphPath> graph_path
+%type <boolVal> graph_path_search
 %type <graphPaths> graph_paths
 %type <graphQuantifier> graph_quantifier_opt
 %type <tableExpr> graph_table
@@ -8865,13 +8866,27 @@ graph_paths:
     }
 
 graph_path:
-    '(' graph_element ')' graph_hops_opt
+    graph_path_search '(' graph_element ')' graph_hops_opt
     {
-        $$ = tree.GraphPath{Source: $2, Hops: $4}
+        $$ = tree.GraphPath{AnyShortest: $1, Source: $3, Hops: $5}
     }
-|   ident '=' '(' graph_element ')' graph_hops_opt
+|   ident '=' graph_path_search '(' graph_element ')' graph_hops_opt
     {
-        $$ = tree.GraphPath{Variable: $1, Source: $4, Hops: $6}
+        $$ = tree.GraphPath{Variable: $1, AnyShortest: $3, Source: $5, Hops: $7}
+    }
+
+// SHORTEST is not a keyword, so it remains usable as an identifier.
+graph_path_search:
+    {
+        $$ = false
+    }
+|   ANY ident
+    {
+        if $2.Compare() != "shortest" {
+            yylex.Error("expected SHORTEST after ANY in a graph path pattern")
+            goto ret1
+        }
+        $$ = true
     }
 
 graph_element:
