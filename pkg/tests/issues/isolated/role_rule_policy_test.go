@@ -214,6 +214,25 @@ func TestMandatoryRoleRulesAcrossConnections(t *testing.T) {
 		}
 	}
 
+	showFields := func(conn *sql.Conn, want uint64) {
+		t.Helper()
+		var name string
+		var got uint64
+		require.NoError(t, conn.QueryRowContext(ctx, "show session status like 'Com_show_fields'").Scan(&name, &got))
+		require.Equal(t, "Com_show_fields", name)
+		require.Equal(t, want, got)
+	}
+	showFields(reader, 0)
+	showFields(migrationTarget, 0)
+	func() {
+		rows, err := reader.QueryContext(ctx, "show columns from policy_fixture.docs")
+		require.NoError(t, err)
+		defer rows.Close()
+		require.True(t, rows.Next())
+		require.NoError(t, rows.Close())
+	}()
+	showFields(reader, 1)
+
 	exec(reader, "prepare move_doc from 'select id from policy_fixture.docs where id = ?'")
 	native, err := reader.PrepareContext(ctx, "select id from policy_fixture.docs where id = ?")
 	require.NoError(t, err)
@@ -246,6 +265,8 @@ func TestMandatoryRoleRulesAcrossConnections(t *testing.T) {
 		return err
 	}
 	require.NoError(t, replay(destinationID))
+	showFields(migrationTarget, 1)
+	showFields(connect(0, readerLogin), 0)
 	exec(migrationTarget, "set @move_doc_id = 2")
 	for _, stmt := range snapshot.PrepareStmts {
 		selectIDs(migrationTarget, fmt.Sprintf("execute %s using @move_doc_id", stmt.Name), 2)
