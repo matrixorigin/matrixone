@@ -57,7 +57,12 @@ import "math"
 //   - Closing the budget, a generation, or any of its recovery capacities,
 //     releases the generation's slack.
 //   - The ledger's readers (Used, AggregateUsed, the snapshots, peak,
-//     AvailableMemory and RetainedLimit) do not count slack.
+//     AvailableMemory and RetainedLimit) do not count slack. The CN-wide
+//     readers AggregateUsed and the budget's snapshot sync every generation
+//     at one instant (syncAllRecoverySlackLocked). AvailableMemory and
+//     RetainedLimit, advisory limits read while operators grow, sync only
+//     their own generation: another generation's draws since its last sync,
+//     at most one step each, still count as its slack there.
 //
 // Slack is charged to used and aggregateUsed but not to
 // recoveryCapacityUnused, which only floors own.
@@ -194,11 +199,29 @@ func (g *ExecutionResourceGeneration) syncRecoverySlackLocked() {
 	}
 }
 
-// syncRecoverySlackLocked syncs every generation holding slack. b.mu must be
-// held.
-func (b *ExecutionResourceBudget) syncRecoverySlackLocked() {
+// syncAllRecoverySlackLocked syncs every generation holding slack at one
+// instant, for the CN-wide readers: syncing them one after another while
+// others draw would sum balances read at different times. It freezes every
+// balance first, so none changes during the syncs, then unfreezes them unless
+// a lowered cap holds them. A raise that meets a balance frozen here takes
+// the locked path. b.mu must be held.
+func (b *ExecutionResourceBudget) syncAllRecoverySlackLocked() {
+	if len(b.recoverySlackOwners) == 0 {
+		return
+	}
+	owners := make([]*ExecutionResourceGeneration, 0, len(b.recoverySlackOwners))
 	for g := range b.recoverySlackOwners {
+		g.recoverySlackLeft.Or(recoverySlackFrozen)
+		owners = append(owners, g)
+	}
+	for _, g := range owners {
 		g.syncRecoverySlackLocked()
+	}
+	if b.aggregateUsed > b.aggregateCap {
+		return
+	}
+	for _, g := range owners {
+		g.recoverySlackLeft.And(^recoverySlackFrozen)
 	}
 }
 

@@ -468,7 +468,7 @@ func (b *ExecutionResourceBudget) Snapshot() ExecutionResourceBudgetSnapshot {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.syncRecoverySlackLocked()
+	b.syncAllRecoverySlackLocked()
 	return ExecutionResourceBudgetSnapshot{b.aggregateCap, b.committedLocked(), b.spillDiskCap, b.spillDiskUsed, b.spillFDCap, b.spillFDUsed, b.closed}
 }
 
@@ -658,7 +658,7 @@ func (b *ExecutionResourceBudget) AggregateUsed() uint64 {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.syncRecoverySlackLocked()
+	b.syncAllRecoverySlackLocked()
 	return b.committedLocked()
 }
 
@@ -1206,7 +1206,9 @@ func (g *ExecutionResourceGeneration) AvailableMemory() (uint64, error) {
 	if g.closed || b.closed {
 		return 0, ErrExecutionResourceClosed
 	}
-	b.syncRecoverySlackLocked()
+	// A planning hint: other generations' draws since their last sync still
+	// count as recovery slack (execution_recovery_slack.go).
+	g.syncRecoverySlackLocked()
 	used, aggregateUsed := g.committedLocked(), b.committedLocked()
 	if used > g.cap {
 		return 0, ErrExecutionResourceInvalid

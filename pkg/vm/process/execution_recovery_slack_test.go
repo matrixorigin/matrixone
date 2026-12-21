@@ -32,7 +32,7 @@ func requireRecoverySlackLedger(t *testing.T, b *ExecutionResourceBudget, genera
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	requireRecoverySlackLedgerLocked(t, b, generations...)
-	b.syncRecoverySlackLocked()
+	b.syncAllRecoverySlackLocked()
 	requireRecoverySlackLedgerLocked(t, b, generations...)
 }
 
@@ -642,6 +642,48 @@ func TestRecoverySlackRefusesAStepThatReachesTheFrozenBit(t *testing.T) {
 			require.NoError(t, g.AcquireAllocationCapacity(1<<20))
 			g.ReleaseAllocationCapacity(1 << 20)
 		})
+	}
+}
+
+// The CN-wide readers see every generation's draws, and leave the balances
+// drawable; above a lowered cap they leave them frozen.
+func TestRecoverySlackCNReadersSyncEveryGeneration(t *testing.T) {
+	const floor, step = uint64(4 << 10), uint64(64 << 10)
+	budget := MustNewExecutionResourceBudget(1<<20, 1<<20)
+	generations := make([]*ExecutionResourceGeneration, 2)
+	recoveries := make([]*ExecutionRecoveryCapacity, 2)
+	for i := range generations {
+		g, err := budget.OpenGeneration(uint64(i + 1))
+		require.NoError(t, err)
+		defer g.Close()
+		r, err := NewExecutionRecoveryCapacity(g)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, r.Close()) }()
+		require.NoError(t, r.EnsureCapacityInSteps(floor, step))
+		generations[i], recoveries[i] = g, r
+	}
+	for _, r := range recoveries {
+		require.NoError(t, r.EnsureCapacityInSteps(2*floor, step))
+	}
+	for _, g := range generations {
+		require.Equal(t, step-floor, g.recoverySlackLeft.Load(), "both raises drew without the lock")
+	}
+	require.Equal(t, 4*floor, budget.AggregateUsed())
+	require.Equal(t, 4*floor, budget.Snapshot().AggregateUsed)
+	for _, g := range generations {
+		require.Zero(t, g.recoverySlackLeft.Load()&recoverySlackFrozen)
+		require.True(t, g.drawRecoverySlack(1), "the reader left the slack drawable")
+	}
+	requireRecoverySlackLedger(t, budget, generations...)
+
+	budget.mu.Lock()
+	budget.aggregateCap = 4 * floor
+	budget.holdRecoverySlackAboveCapLocked()
+	budget.mu.Unlock()
+	require.Equal(t, 4*floor+2, budget.AggregateUsed())
+	for _, g := range generations {
+		require.NotZero(t, g.recoverySlackLeft.Load()&recoverySlackFrozen,
+			"above the lowered cap the reader keeps the slack frozen")
 	}
 }
 
