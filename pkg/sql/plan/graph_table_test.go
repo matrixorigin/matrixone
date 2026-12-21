@@ -502,20 +502,18 @@ func TestGraphTableAnyShortestPlan(t *testing.T) {
 	} {
 		require.Equal(t, 2, starts(match), match)
 	}
-	// A subquery that binds on its own is evaluated once, in the anchor, the
-	// first source of the recursion. One that reads the start is evaluated
-	// after the search, where a pattern without a quantifier evaluates it.
-	for where, anchored := range map[string]bool{
-		"any shortest (a where a.name in (select name from pgq_person limit 10))-[is reports_to]->*(b)":                                                                              true,
-		"any shortest (a)-[is reports_to]->*(b) where a.name in (select name from pgq_person limit 10) and b.name <> 'y'":                                                            true,
-		"any shortest (a where a.name = (select name from pgq_person limit 1))-[is reports_to]->*(b)":                                                                                true,
-		"any shortest (a where rand() < (select 0.5 from pgq_person limit 1))-[is reports_to]->*(b)":                                                                                 true,
-		"any shortest (a where a.name in (select name from (select name from pgq_person order by name limit 100) first_persons))-[is reports_to]->*(b)":                              true,
-		"any shortest (a where a.name in (select name from pgq_person where exists (select 1 from graph_table(org_graph match (u) columns (u.name as n)) g)))-[is reports_to]->*(b)": false,
-		"any shortest (a where exists (select 1 from pgq_person p where p.name = a.name))-[is reports_to]->*(b)":                                                                     false,
-		"any shortest (a)-[is reports_to]->*(b) where exists (select 1 from pgq_person p where p.name = a.name) and b.name <> 'y'":                                                   false,
-		"any shortest (a where a.name in (select p.name from pgq_person p where p.name <> a.name))-[is reports_to]->*(b)":                                                            false,
-		"any shortest (a where exists (select 1 from pgq_person as `start vertex` where a.name = 'x'))-[is reports_to]->*(b)":                                                        false,
+	// A subquery is evaluated after the search, where a pattern without a
+	// quantifier evaluates it: the anchor, the first source of the recursion,
+	// does not read it.
+	for _, where := range []string{
+		"any shortest (a where a.name in (select name from pgq_person limit 10))-[is reports_to]->*(b)",
+		"any shortest (a)-[is reports_to]->*(b) where a.name in (select name from pgq_person limit 10) and b.name <> 'y'",
+		"any shortest (a where a.name = (select name from pgq_person limit 1))-[is reports_to]->*(b)",
+		"any shortest (a where rand() < (select 0.5 from pgq_person limit 1))-[is reports_to]->*(b)",
+		"any shortest (a where a.name in (select name from pgq_person where exists (select 1 from graph_table(org_graph match (u) columns (u.name as n)) g)))-[is reports_to]->*(b)",
+		"any shortest (a where exists (select 1 from pgq_person p where p.name = a.name))-[is reports_to]->*(b)",
+		"any shortest (a)-[is reports_to]->*(b) where exists (select 1 from pgq_person p where p.name = a.name) and b.name <> 'y'",
+		"any shortest (a where exists (select 1 from pgq_person as `start vertex` where a.name = 'x'))-[is reports_to]->*(b)",
 	} {
 		q, cte := search("split_graph", where+" columns (a.name as a, b.name as b)")
 		persons := 0
@@ -534,7 +532,7 @@ func TestGraphTableAnyShortestPlan(t *testing.T) {
 			}
 		}
 		visit(q.Steps[cte.SourceStep[0]])
-		require.Equal(t, anchored, inAnchor, where)
+		require.False(t, inAnchor, where)
 	}
 }
 

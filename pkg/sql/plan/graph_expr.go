@@ -81,10 +81,6 @@ type graphExprRewriter struct {
 	sawAggregate, sawWindow, sawMatchNumber bool
 	sawSubquery                             bool
 	sawVolatile                             bool // a function that can change between calls
-	// subqueries holds a copy of each subquery outside any other, as written,
-	// if keepSubqueries is set.
-	keepSubqueries bool
-	subqueries     []*tree.Subquery
 }
 
 // hide declares a table name in a subquery block. It shadows a graph variable
@@ -263,10 +259,6 @@ func (r *graphExprRewriter) expr(e tree.Expr) (tree.Expr, error) {
 		return r.funcExpr(v)
 	case *tree.Subquery:
 		r.sawSubquery = true
-		if r.keepSubqueries && len(r.shadow) == 0 {
-			copied := cloneTreeValue(reflect.ValueOf(v), make(map[treeClonePointer]reflect.Value)).Interface().(*tree.Subquery)
-			r.subqueries = append(r.subqueries, copied)
-		}
 		err = r.subquery(v.Select)
 	default:
 		return nil, r.unsupported(e)
