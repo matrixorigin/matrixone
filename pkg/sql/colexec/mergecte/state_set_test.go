@@ -698,3 +698,54 @@ func TestMergeCTEDistinctIntegerKeyAllocations(t *testing.T) {
 	proc.Free()
 	require.Zero(t, proc.Mp().CurrNB())
 }
+
+// When caching the new rows or the recursion marker does not fit, the key set
+// frees what it holds only to go faster and the operator tries again: the
+// budgets one table fits, the split set fits too.
+func TestMergeCTEDistinctCacheRetriesAfterRelease(t *testing.T) {
+	for _, limit := range []int64{800_000, 829_000, 829_279, 829_280, 829_703, 831_000} {
+		proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+		proc.Base.Lim.Size = limit
+		budget, err := proc.GetExecutionResourceBudget()
+		require.NoError(t, err)
+		registry, err := mpool.NewAllocationAccountRegistry(3, 2048)
+		require.NoError(t, err)
+		account, err := registry.OpenWithController(1<<30, budget)
+		require.NoError(t, err)
+		op := NewArgument().WithNodeCnt(1).WithDistinct(true).WithWorkers(8)
+		stopWorkersOnFailure(t, op)
+		require.NoError(t, op.SetAllocationAccount(account))
+		require.NoError(t, op.Prepare(proc))
+		add := func(rows int, value func(i int) int64, null func(i int) bool) {
+			bat := batch.NewWithSize(1)
+			bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+			for i := range rows {
+				require.NoError(t, vector.AppendFixed(bat.Vecs[0], value(i), null(i), proc.Mp()))
+			}
+			bat.SetRowCount(rows)
+			_, err := op.ctr.addBatch(proc, op.OpAnalyzer, bat)
+			require.NoError(t, err, "limit %d", limit)
+			bat.Clean(proc.Mp())
+		}
+		never := func(int) bool { return false }
+		add(8192, func(i int) int64 { return int64(i % 4096) }, never)
+		add(4096, func(i int) int64 { return int64(i) }, never)
+		add(4096, func(i int) int64 { return int64(i) }, never)
+		add(3584, func(i int) int64 { return int64(4096 + i) }, never)
+		add(3584, func(i int) int64 { return int64(7680 + i) }, never)
+		add(8192, func(i int) int64 { return int64(i % 4096) }, func(i int) bool { return i == 0 })
+		require.Equal(t, uint64(11265), keyCount(&op.ctr))
+		rows := 0
+		for _, bat := range op.ctr.bats {
+			rows += bat.RowCount()
+		}
+		require.Equal(t, 11265, rows)
+		_, err = op.ctr.cacheRecursiveBatch(proc)
+		require.NoError(t, err, "limit %d", limit)
+		op.Reset(proc, false, nil)
+		op.Free(proc, false, nil)
+		require.NoError(t, op.ClearAllocationAccount(account))
+		op.Release()
+		proc.Free()
+	}
+}

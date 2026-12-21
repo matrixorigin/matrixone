@@ -43,10 +43,13 @@ func newRowKeys(proc *process.Process, ctr *container) (*rowKeys, error) {
 	k := &rowKeys{set: set, newHasher: newHasher, hashers: []*hashmap.RowHasher{newHasher()}}
 	// Wide keys can hold more scratch than fits once on every worker.
 	// Between large batches the other workers' hashers keep no scratch.
-	set.onRelease = func() {
+	set.onRelease = func() bool {
+		held := false
 		for _, hasher := range k.hashers[1:] {
+			held = held || hasher.Size() > 0
 			hasher.Free()
 		}
+		return held
 	}
 	set.onHashAlone = func() bool {
 		freed := len(k.hashers) > 1
@@ -131,6 +134,8 @@ func (k *rowKeys) size() int64 {
 	}
 	return size
 }
+
+func (k *rowKeys) release() bool { return k.set.release() }
 
 func (k *rowKeys) free() {
 	k.set.free()

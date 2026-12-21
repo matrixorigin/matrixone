@@ -80,7 +80,7 @@ type stateSet[S state] struct {
 	hashAlone   bool
 	onHashAlone func() bool
 	narrow      bool
-	onRelease   func()
+	onRelease   func() bool
 	unsplit     stateTable[S]
 	// The rows, states, tables and values of UnitLimit rows inserted at once.
 	chunkRows   [hashmap.UnitLimit]int32
@@ -179,7 +179,7 @@ func (s *stateSet[S]) settle(err error) bool {
 func (s *stateSet[S]) goNarrow() bool {
 	freed := s.alone() || s.crew != nil || cap(s.states) > 0
 	if s.onRelease != nil {
-		s.onRelease()
+		_ = s.onRelease()
 	}
 	s.narrow = true
 	s.stopCrew()
@@ -190,12 +190,22 @@ func (s *stateSet[S]) goNarrow() bool {
 // idle frees the buffers of batches on all workers while batches come small:
 // the next large batch makes them again.
 func (s *stateSet[S]) idle() {
-	if len(s.tables) > 1 {
-		s.freeScratch()
-		if s.onRelease != nil {
-			s.onRelease()
-		}
+	s.release()
+}
+
+// release frees what the set and its key set hold for batches on all
+// workers, and reports whether it held anything. The next large batch makes
+// it again.
+func (s *stateSet[S]) release() bool {
+	if len(s.tables) == 1 {
+		return false
 	}
+	held := cap(s.states) > 0
+	s.freeScratch()
+	if s.onRelease != nil && s.onRelease() {
+		held = true
+	}
+	return held
 }
 
 // alone makes the set hash on one worker from now on, and releases what the
@@ -464,7 +474,7 @@ func (s *stateSet[S]) undoSplit() {
 	s.stopCrew()
 	s.alone()
 	if s.onRelease != nil {
-		s.onRelease()
+		_ = s.onRelease()
 	}
 	for _, table := range s.tables {
 		if table != nil {

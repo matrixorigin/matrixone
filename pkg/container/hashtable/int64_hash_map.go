@@ -17,6 +17,7 @@ package hashtable
 import (
 	"bytes"
 	"io"
+	"slices"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -251,7 +252,23 @@ func (ht *Int64HashMap) InsertHashes(zValues []int64, hashes, values []uint64) e
 	if len(hashes) == 0 {
 		return nil
 	}
-	if err := ht.ResizeOnDemand(len(hashes)); err != nil {
+	additional := len(hashes)
+	if ht.loadScale > 1 && len(hashes) <= missingProbeRows &&
+		scaledResizeNeeded(ht.elemCnt, uint64(additional), ht.cellCnt, intCellSize, ht.loadScale) {
+		// One of several tables is not the only one near its load limit:
+		// it grows only for the keys it lacks.
+		var missing [missingProbeRows]uint64
+		n := 0
+		for i, hash := range hashes {
+			if (zValues == nil || zValues[i] != 0) && ht.findCell(hash).Mapped == 0 {
+				missing[n] = hash
+				n++
+			}
+		}
+		slices.Sort(missing[:n])
+		additional = len(slices.Compact(missing[:n]))
+	}
+	if err := ht.ResizeOnDemand(additional); err != nil {
 		return err
 	}
 	if len(ht.cells) > 1 {

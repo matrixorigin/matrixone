@@ -220,6 +220,23 @@ func checkedMultiply(a, b uint64) (uint64, bool) {
 	return a * b, true
 }
 
+// missingProbeRows is the most rows for which a table with a load scale counts
+// the keys it lacks before it grows.
+const missingProbeRows = 256
+
+// compareStates orders hash states.
+func compareStates(a, b [3]uint64) int {
+	for i := range a {
+		if a[i] != b[i] {
+			if a[i] < b[i] {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
+}
+
 // scaledResizeNeeded reports whether a table with a load scale, see
 // scaledMaxElemCnt, must grow for additional keys.
 func scaledResizeNeeded(elemCnt, additional, cellCnt, cellSize, scale uint64) bool {

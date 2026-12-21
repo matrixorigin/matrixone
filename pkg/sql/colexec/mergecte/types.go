@@ -74,6 +74,9 @@ type keySet interface {
 	insert(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error
 	// size is the memory the set holds.
 	size() int64
+	// release frees what the set holds only to go faster, and reports
+	// whether it held anything.
+	release() bool
 	free()
 }
 

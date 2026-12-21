@@ -17,6 +17,7 @@ package hashtable
 import (
 	"bytes"
 	"io"
+	"slices"
 	"sync/atomic"
 	"unsafe"
 
@@ -249,7 +250,23 @@ func (ht *StringHashMap) InsertHashStates(zValues []int64, states [][3]uint64, v
 	if len(states) == 0 {
 		return nil
 	}
-	if err := ht.ResizeOnDemand(uint64(len(states))); err != nil {
+	additional := uint64(len(states))
+	if ht.loadScale > 1 && len(states) <= missingProbeRows &&
+		scaledResizeNeeded(ht.elemCnt, additional, ht.cellCnt, strCellSize, ht.loadScale) {
+		// One of several tables is not the only one near its load limit:
+		// it grows only for the keys it lacks.
+		var missing [missingProbeRows][3]uint64
+		n := 0
+		for i := range states {
+			if (zValues == nil || zValues[i] != 0) && ht.findCell(&states[i]).Mapped == 0 {
+				missing[n] = states[i]
+				n++
+			}
+		}
+		slices.SortFunc(missing[:n], compareStates)
+		additional = uint64(len(slices.Compact(missing[:n])))
+	}
+	if err := ht.ResizeOnDemand(additional); err != nil {
 		return err
 	}
 	ht.insertStates(zValues, states, values)

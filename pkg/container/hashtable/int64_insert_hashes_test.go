@@ -96,3 +96,57 @@ func TestLoadScale(t *testing.T) {
 		st.Free()
 	}
 }
+
+// A table with a load scale at its load limit takes keys it holds without
+// growing, and a key it lacks, however many times it comes, needs room for
+// one.
+func TestLoadScaleGrowsOnlyForMissingKeys(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	ht := new(Int64HashMap)
+	require.NoError(t, ht.Init(mp))
+	defer ht.Free()
+	ht.SetLoadScale(8)
+	growths := 0
+	ht.SetResizeAdmission(func(ResizePlan) (ResizeReservation, error) {
+		growths++
+		return nil, nil
+	})
+	limit := scaledMaxElemCnt(ht.cellCnt, intCellSize, 8)
+	hashes := make([]uint64, limit-1)
+	for i := range hashes {
+		hashes[i] = uint64(i) + 1
+	}
+	values := make([]uint64, len(hashes))
+	require.NoError(t, ht.InsertHashes(nil, hashes, values))
+	require.Zero(t, growths)
+	// 32 keys it holds, then a new one twice: room for one.
+	require.NoError(t, ht.InsertHashes(nil, hashes[:32], values[:32]))
+	require.NoError(t, ht.InsertHashes(nil, []uint64{limit, limit}, values[:2]))
+	require.Zero(t, growths)
+	require.Equal(t, limit, ht.Cardinality())
+	// One more new key grows it.
+	require.NoError(t, ht.InsertHashes(nil, []uint64{limit + 1}, values[:1]))
+	require.Equal(t, 1, growths)
+
+	st := new(StringHashMap)
+	require.NoError(t, st.Init(mp))
+	defer st.Free()
+	st.SetLoadScale(8)
+	st.SetResizeAdmission(func(ResizePlan) (ResizeReservation, error) {
+		growths++
+		return nil, nil
+	})
+	growths = 0
+	limit = scaledMaxElemCnt(st.cellCnt, strCellSize, 8)
+	states := make([][3]uint64, limit-1)
+	for i := range states {
+		states[i] = [3]uint64{uint64(i) + 1}
+	}
+	values = make([]uint64, len(states))
+	require.NoError(t, st.InsertHashStates(nil, states, values))
+	require.NoError(t, st.InsertHashStates(nil, states[:32], values[:32]))
+	require.NoError(t, st.InsertHashStates(nil, [][3]uint64{{limit}, {limit}}, values[:2]))
+	require.Zero(t, growths)
+	require.Equal(t, limit, st.Cardinality())
+}

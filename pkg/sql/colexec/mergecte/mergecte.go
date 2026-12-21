@@ -184,7 +184,9 @@ func (ctr *container) addBatch(proc *process.Process, analyzer process.Analyzer,
 			return false, nil
 		}
 		if ctr.lastQueuedFits(count) {
-			return true, ctr.memory.AppendRows(proc, analyzer, ctr.freeBats, ctr.i-1, src, insertedRows)
+			return true, ctr.retryReleased(func() error {
+				return ctr.memory.AppendRows(proc, analyzer, ctr.freeBats, ctr.i-1, src, insertedRows)
+			})
 		}
 	}
 	appBat, err := ctr.cacheBatch(proc, analyzer, src, insertedRows)
@@ -218,7 +220,11 @@ func (ctr *container) cacheBatch(
 		}
 	}
 
-	appBat, err := ctr.memory.CacheBatch(proc, analyzer, &ctr.freeBats, ctr.i, src, insertedRows)
+	var appBat *batch.Batch
+	err := ctr.retryReleased(func() (err error) {
+		appBat, err = ctr.memory.CacheBatch(proc, analyzer, &ctr.freeBats, ctr.i, src, insertedRows)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -356,7 +362,17 @@ func (ctr *container) cacheRecursiveBatch(proc *process.Process) (*batch.Batch, 
 // and the fixed recursive marker payload.
 func (ctr *container) admitCachedBatch(proc *process.Process, vectors int) error {
 	size := uint64(unsafe.Sizeof(batch.Batch{})) + uint64(vectors)*uint64(unsafe.Sizeof(vector.Vector{})+unsafe.Sizeof((*vector.Vector)(nil))) + 128
-	return ctr.directories.ReserveMetadata(proc, size)
+	return ctr.retryReleased(func() error { return ctr.directories.ReserveMetadata(proc, size) })
+}
+
+// retryReleased calls f, and once more if it failed and the key set freed
+// memory that it holds only to go faster. f changes nothing when it fails.
+func (ctr *container) retryReleased(f func() error) error {
+	err := f()
+	if err != nil && ctr.keys != nil && ctr.keys.release() {
+		err = f()
+	}
+	return err
 }
 
 func (ctr *container) bindMemory(proc *process.Process) error {

@@ -45,7 +45,11 @@ func newIntKeys(proc *process.Process, ctr *container) (*intKeys, error) {
 		return nil, err
 	}
 	k := &intKeys{set: set, scratch: sc}
-	set.onRelease = func() { freeScratch(k.scratch, &k.batchNotNull) }
+	set.onRelease = func() bool {
+		held := cap(k.batchNotNull) > 0
+		freeScratch(k.scratch, &k.batchNotNull)
+		return held
+	}
 	return k, nil
 }
 
@@ -152,6 +156,8 @@ func copyValues[T uint8 | uint16 | uint32 | uint64](dst []uint64, values []T, co
 }
 
 func (k *intKeys) size() int64 { return k.set.size() + scratchSize(k.batchNotNull, 8) }
+
+func (k *intKeys) release() bool { return k.set.release() }
 
 func (k *intKeys) free() {
 	k.set.free()
