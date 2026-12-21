@@ -21,6 +21,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
+// keptHasherScratch is the most scratch a hasher but the first keeps between
+// batches.
+const keptHasherScratch = 64 << 10
+
 // rowKeys finds the new rows of a key of any columns. A row is encoded and
 // hashed as the table of strings does it, and its state is inserted.
 type rowKeys struct {
@@ -109,7 +113,15 @@ func (k *rowKeys) insertWide(vecs []*vector.Vector, start, n int, inserted *bitm
 		}
 		return nil
 	}
-	return k.set.insertBatch(n, hash, nil, start, inserted)
+	err := k.set.insertBatch(n, hash, nil, start, inserted)
+	// A worker but the first keeps little key scratch from one batch to the
+	// next: a batch of wide keys would leave it on every worker.
+	for _, hasher := range k.hashers[1:] {
+		if hasher.Size() > keptHasherScratch {
+			hasher.Free()
+		}
+	}
+	return err
 }
 
 func (k *rowKeys) size() int64 {

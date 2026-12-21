@@ -15,6 +15,7 @@
 package mergecte
 
 import (
+	"bytes"
 	"fmt"
 	"math/rand"
 	"sync/atomic"
@@ -580,4 +581,45 @@ func TestMergeCTEDistinctSplitGrowthPeak(t *testing.T) {
 	// and sorted states of 8,192 rows.
 	const batchBuffers = 8192 * (8 + 8 + 1 + 4 + 8)
 	require.LessOrEqual(t, peaks[8], peaks[1]+2*batchBuffers, "peaks %v", peaks)
+}
+
+// After a batch of wide keys on all workers, a hasher but the first keeps
+// little scratch, though the next batches are large too.
+func TestRowKeysWideKeysLeaveLittleScratch(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+	arg.ctr.dedupWorkers, arg.ctr.splitRows = 4, 1
+	stopWorkersOnFailure(t, arg)
+	require.NoError(t, arg.Prepare(proc))
+	wide := bytes.Repeat([]byte("w"), 64<<10)
+	add := func(value func(i int) []byte) {
+		bat := batch.NewWithSize(1)
+		bat.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+		for i := range 8192 {
+			require.NoError(t, vector.AppendBytes(bat.Vecs[0], value(i), false, proc.Mp()))
+		}
+		bat.SetRowCount(8192)
+		_, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat)
+		require.NoError(t, err)
+		bat.Clean(proc.Mp())
+	}
+	short := func(i int) []byte { return fmt.Appendf(nil, "v%d", i%5000) }
+	add(short)
+	// Every share of the rows has a wide key.
+	add(func(i int) []byte {
+		if i%2048 == 0 {
+			return wide
+		}
+		return short(i)
+	})
+	add(short)
+	keys := arg.ctr.keys.(*rowKeys)
+	require.Len(t, keys.hashers, 4)
+	for _, hasher := range keys.hashers[1:] {
+		require.LessOrEqual(t, hasher.Size(), int64(keptHasherScratch))
+	}
+	arg.Free(proc, false, nil)
+	arg.Release()
+	proc.Free()
+	require.Zero(t, proc.Mp().CurrNB())
 }

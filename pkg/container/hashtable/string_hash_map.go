@@ -556,7 +556,11 @@ func (ht *StringHashMap) ResizeOnDemand(n uint64) error {
 	if !scaledResizeNeeded(ht.elemCnt, n, ht.cellCnt, strCellSize, ht.loadScale) {
 		return nil
 	}
-	return ht.resizeOnDemand(n)
+	err := ht.resizeOnDemand(n)
+	if err != nil && fitsWithoutGrowth(ht.loadScale, ht.elemCnt, n, ht.cellCnt) {
+		return nil
+	}
+	return err
 }
 
 func (ht *StringHashMap) resizeOnDemand(additional uint64) error {

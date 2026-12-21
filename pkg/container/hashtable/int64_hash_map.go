@@ -678,7 +678,11 @@ func (ht *Int64HashMap) ResizeOnDemand(cnt int) error {
 	if !scaledResizeNeeded(ht.elemCnt, additional, ht.cellCnt, intCellSize, ht.loadScale) {
 		return nil
 	}
-	return ht.resizeOnDemand(additional)
+	err := ht.resizeOnDemand(additional)
+	if err != nil && fitsWithoutGrowth(ht.loadScale, ht.elemCnt, additional, ht.cellCnt) {
+		return nil
+	}
+	return err
 }
 
 func (ht *Int64HashMap) resizeOnDemand(additional uint64) error {

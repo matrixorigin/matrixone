@@ -18,6 +18,7 @@ import (
 	"math/rand"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/stretchr/testify/require"
 )
@@ -94,5 +95,36 @@ func TestLoadScale(t *testing.T) {
 		require.False(t, st.PlanResize(cells*5/8).Noop)
 		require.Equal(t, want, st.PlanResize(cells*5/8).TargetCellCount)
 		st.Free()
+	}
+}
+
+// A table with a load scale that cannot grow takes keys up to seven eighths of
+// its cells; then it fails as other tables do.
+func TestLoadScaleFillsWhenItCannotGrow(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	for _, scale := range []uint64{1, 8} {
+		ht := new(Int64HashMap)
+		require.NoError(t, ht.Init(mp))
+		ht.SetLoadScale(scale)
+		ht.SetResizeAdmission(func(ResizePlan) (ResizeReservation, error) {
+			return nil, moerr.NewInternalErrorNoCtx("no memory")
+		})
+		limit := ht.cellCnt - ht.cellCnt/8
+		hashes := make([]uint64, limit)
+		for i := range hashes {
+			hashes[i] = uint64(i) + 1
+		}
+		values := make([]uint64, limit)
+		err := ht.InsertHashes(nil, hashes, values)
+		if scale == 1 {
+			require.Error(t, err)
+			require.Zero(t, ht.Cardinality())
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, limit, ht.Cardinality())
+			require.Error(t, ht.InsertHashes(nil, []uint64{limit + 1}, values[:1]))
+		}
+		ht.Free()
 	}
 }

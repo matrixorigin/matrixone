@@ -220,6 +220,14 @@ func checkedMultiply(a, b uint64) (uint64, bool) {
 	return a * b, true
 }
 
+// fitsWithoutGrowth reports whether a table with a load scale, which failed to
+// grow, may take additional keys anyway: up to seven eighths of its cells. The
+// keys of tables that share them never split quite evenly, so one of them can
+// fill up while the others have room, as one table of all their keys would.
+func fitsWithoutGrowth(scale, elemCnt, additional, cellCnt uint64) bool {
+	return scale > 1 && additional <= cellCnt-cellCnt/8 && elemCnt <= cellCnt-cellCnt/8-additional
+}
+
 // scaledResizeNeeded reports whether a table with a load scale, see
 // scaledMaxElemCnt, must grow for additional keys.
 func scaledResizeNeeded(elemCnt, additional, cellCnt, cellSize, scale uint64) bool {
@@ -228,7 +236,10 @@ func scaledResizeNeeded(elemCnt, additional, cellCnt, cellSize, scale uint64) bo
 	// complete incoming batch. Keeping that invariant here makes the no-growth
 	// path a single remaining-capacity comparison. The growth planner still
 	// validates elemCnt+additional overflow before allocating.
-	return additional > scaledMaxElemCnt(cellCnt, cellSize, scale)-elemCnt
+	// A table that took keys without growth, see fitsWithoutGrowth, holds
+	// more than its load limit.
+	limit := scaledMaxElemCnt(cellCnt, cellSize, scale)
+	return elemCnt > limit || additional > limit-elemCnt
 }
 
 func (p ResizePlan) matches(version, cellCnt, blockCellCnt, blockCount uint64) bool {
