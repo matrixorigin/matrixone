@@ -118,7 +118,11 @@ func TestMergeCTEDistinctPackedKeys(t *testing.T) {
 				}
 				for _, shape := range []struct{ rows, nulls int }{{3, 0}, {2*hashmap.UnitLimit + 3, 0}, {8192, 5}, {8192, 2}, {300, 1}} {
 					add(random(shape.rows, shape.nulls))
-					require.NotNil(t, arg.ctr.keys)
+					if len(oids) == 2 {
+						require.NotNil(t, arg.ctr.keys, "a pair may start as a bit matrix")
+					} else {
+						require.IsType(t, &packedKeys{}, arg.ctr.keys)
+					}
 				}
 				// Constant columns, NULL or not.
 				bat := batch.NewWithSize(len(oids))
@@ -189,7 +193,7 @@ func TestMergeCTEDistinctWideNullableKeys(t *testing.T) {
 		bat.Clean(proc.Mp())
 	}
 	add(batchOf(row(null, seven), row(seven, null), row(null, seven)))
-	require.NotNil(t, arg.ctr.keys)
+	require.IsType(t, &packedKeys{}, arg.ctr.keys)
 	add(batchOf(row(seven, null), row(null, null), row(seven, seven), row(null, seven)))
 	add(batchOf(row(null, null), row(seven, seven)))
 	for _, bat := range arg.ctr.bats {
