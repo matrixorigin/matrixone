@@ -84,7 +84,7 @@ func finalMergeGroupBound(n *plan.Node) float64 {
 // have finished (TPC-H Q16 at 32 lanes: 0.89M partial rows, ~70 ms on one
 // core). Each router buffers through its own statement-accounted shuffle, and
 // owners are admitted like the final DISTINCT split: each takes at least
-// 128 MiB of the spill threshold and room in the query memory budget.
+// 128 MiB of the automatic spill target and room in the query memory budget.
 func (c *Compile) tryPartitionFinalMerge(
 	n, child *plan.Node,
 	ss []*Scope,
@@ -93,11 +93,13 @@ func (c *Compile) tryPartitionFinalMerge(
 	hashMode int32,
 	keyNullable bool,
 ) *Scope {
-	const minOwnerSpill = 128 << 20
+	// Only the automatic spill mode splits. An explicit threshold would have to
+	// be divided among the owners, and a hot routing value can leave one owner
+	// with nearly every group and a fraction of the threshold.
 	if c.IsTpQuery() || c.isPrepare || c.ncpu <= 1 || c.addr == "" || len(c.cnList) != 1 ||
 		c.cnList[0].Addr != c.addr || groupingAware || len(n.GroupBy) == 0 ||
 		(len(n.GroupingFlag) != 0 && (len(n.GroupingFlag) != len(n.GroupBy) || slices.Contains(n.GroupingFlag, false))) ||
-		len(n.GroupByHashKey) != 0 || (n.SpillMem != 0 && n.SpillMem < 2*minOwnerSpill) {
+		len(n.GroupByHashKey) != 0 || n.SpillMem != 0 {
 		return nil
 	}
 	if _, expands := plan2.DecodeGroupingSetExpandOption(child.ExtraOptions); expands {
@@ -217,7 +219,6 @@ func (c *Compile) tryPartitionFinalMerge(
 	for _, owner := range owners {
 		arg := constructMergeGroup(n, child, aggs, false)
 		arg.PartialHashMode, arg.PartialKeyNullable = hashMode, keyNullable
-		arg.SpillMem = n.SpillMem / int64(dop)
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		owner.setRootOperator(arg)
 	}

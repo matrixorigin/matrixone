@@ -579,24 +579,26 @@ func (ctr *container) measurePartialWidth(singleGroup bool) error {
 }
 
 // PartialStateTypes returns the aggregate state columns that a keyed partial
-// Group writes after its keys for aggs, as measurePartialWidth counts them for
-// MergeGroup. ok is false when they are not known before execution: a
+// Group writes after its keys for aggs. Group and MergeGroup both execute the
+// list PlanGroupAggregates makes of aggs, which can derive AVG from SUM and
+// COUNT and share one COUNT, and measurePartialWidth builds that list the same
+// way. ok is false when the columns are not known before execution: a
 // user-defined aggregate makes its program at run time.
 func PartialStateTypes(mp *mpool.MPool, aggs []aggexec.AggFuncExecExpression) (typs []types.Type, ok bool, err error) {
-	for _, ag := range aggs {
+	run := aggexec.PlanGroupAggregates(aggs, colexec.RepeatableExpression).Run
+	for _, ag := range run {
 		if ag.GetAggID() == aggexec.AggIdOfUda {
 			return nil, false, nil
 		}
-		args := make([]types.Type, len(ag.GetArgExpressions()))
-		for i, arg := range ag.GetArgExpressions() {
-			args[i] = types.MustTypeFromPlan(arg.Typ)
-		}
-		exec, err := aggexec.MakeGroupAgg(mp, ag.GetAggID(), ag.IsDistinct(), nil, ag.GetExtraConfig(), args...)
-		if err != nil {
-			return nil, false, err
-		}
-		typs = append(typs, exec.PartialTypes()...)
-		exec.Free()
+	}
+	ctr := container{mp: mp}
+	list, err := ctr.makeAggListWithAllocationMode(run, nil, false)
+	if err != nil {
+		return nil, false, err
+	}
+	defer freeAggList(list)
+	for _, ag := range list {
+		typs = append(typs, ag.PartialTypes()...)
 	}
 	return typs, true, nil
 }

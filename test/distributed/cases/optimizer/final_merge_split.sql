@@ -10,7 +10,7 @@ create database final_merge_split_bvt;
 use final_merge_split_bvt;
 create table t (id bigint primary key, k1 int, k2 char(8), k3 varchar(10), d int);
 insert into t select result,
-  if(result % 997 = 0, null, result % 1000),
+  if(result % 97 = 0, null, result % 1000),
   concat('c', result % 300, if((result div 3000) % 2 = 0, '  ', '')),
   concat(if((result div 6000) % 2 = 0, 'K', 'k'), result % 200),
   result % 5000

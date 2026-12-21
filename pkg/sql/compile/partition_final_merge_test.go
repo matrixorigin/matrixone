@@ -60,13 +60,13 @@ func TestPartitionFinalMerge(t *testing.T) {
 		{name: "max dop caps owners", edit: func(c *Compile, _ *plan.Node, _ []*Scope) {
 			c.pn.GetQuery().MaxDop = 2
 		}, route: []int32{0, 1, 2}, owners: 2},
-		{name: "spill threshold caps owners", edit: func(_ *Compile, n *plan.Node, _ []*Scope) {
-			n.SpillMem = 3 * 128 << 20
-		}, route: []int32{0, 1, 2}, owners: 3},
-		{name: "small explicit spill", edit: func(_ *Compile, n *plan.Node, _ []*Scope) {
-			n.SpillMem = 256<<20 - 1
+		{name: "explicit spill threshold", edit: func(_ *Compile, n *plan.Node, _ []*Scope) {
+			n.SpillMem = 2 << 30
 		}},
-		{name: "memory budget caps owners", budget: 3*2*(128<<20) + (64 << 20), route: []int32{0, 1, 2}, owners: 3},
+		// The automatic target is an eighth of the available memory; each owner
+		// needs 128 MiB of it plus two batches.
+		{name: "memory budget caps owners", budget: 3200 << 20, route: []int32{0, 1, 2}, owners: 3},
+		{name: "memory budget leaves one owner", budget: 2 << 30},
 		{name: "ucs collation is payload", edit: func(_ *Compile, n *plan.Node, _ []*Scope) {
 			n.GroupBy[1].Typ.Charset = uint32(types.CharsetUTF8MB4UnicodeCI)
 		}, route: []int32{0, 2}, owners: 8},
@@ -147,7 +147,7 @@ func TestPartitionFinalMerge(t *testing.T) {
 				},
 				GroupingFlag: []bool{true, true, true},
 				Stats:        &plan.Stats{Outcnt: 187_500, HashmapStats: &plan.HashMapStats{}},
-				SpillMem:     2 << 30}
+			}
 			c.pn = &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{
 				StmtType: plan.Query_SELECT, Nodes: []*plan.Node{child, n}}}}
 			ss := newDistinctSetTestScopes(c, 2)
@@ -180,8 +180,7 @@ func TestPartitionFinalMerge(t *testing.T) {
 			require.Len(t, owners, tc.owners)
 			for _, owner := range owners {
 				mg := owner.RootOp.GetOperatorBase().GetChildren(0).(*group.MergeGroup)
-				require.Equal(t, n.SpillMem/int64(tc.owners), mg.SpillMem)
-				require.GreaterOrEqual(t, mg.SpillMem, int64(128<<20))
+				require.Zero(t, mg.SpillMem)
 				require.Equal(t, int32(group.HStr), mg.PartialHashMode)
 				require.True(t, mg.PartialKeyNullable)
 				require.False(t, mg.GroupingAware)
