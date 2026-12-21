@@ -16,6 +16,7 @@ package plan
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -50,6 +51,8 @@ func TestRowOrderingComparisonAdmitsEnumSetLabel(t *testing.T) {
 				fmt.Sprintf("select (cast(concat(val, '0') as unsigned), id) %s (select 100, 2) from %s", op, table),
 				fmt.Sprintf("select (select 1, 2) %s (length(val), id) from %s", op, table),
 				fmt.Sprintf("select (id, length(val)) %s (select 1, 2) from %s", op, table),
+				fmt.Sprintf("select (val, id) %s (select '9', 2) from %s", op, table),
+				fmt.Sprintf("select (val, id) %s (select t.val, 2) from %s t", op, table),
 				fmt.Sprintf("select id from %s where (length(val), id) %s (select 1, 2)", table, op),
 			} {
 				ctx := enumNumericMockContext(t, planpb.Type{Id: int32(types.T_int32)}, valType)
@@ -152,4 +155,124 @@ func TestRowOrderingAllowanceIsLabelDisplayOnly(t *testing.T) {
 	require.True(t, isTemporalIntegerPolicyCast(converted))
 	require.False(t, containsVolatileFunctionImpl(converted, true))
 	check(converted, true)
+}
+
+// Under a numeric CAST, a string function can bind the ordinal instead of the
+// label (#35439). A row admitted for a label must not compare such a value,
+// whichever field or side holds it.
+func TestRowOrderingLabelRowRejectsOrdinalAsText(t *testing.T) {
+	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	ctx := builder.GetContext()
+	bind := func(name string, args ...*Expr) *Expr {
+		t.Helper()
+		expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
+		require.NoError(t, err)
+		return expr
+	}
+	castTo := func(expr *Expr, oid types.T) *Expr {
+		t.Helper()
+		target := oid.ToType()
+		expr, err := appendExplicitCastBeforeExpr(ctx, expr, makePlan2Type(&target))
+		require.NoError(t, err)
+		return expr
+	}
+	number := makePlan2Int64ConstExprWithType
+	for _, tc := range []struct {
+		display string
+		typ     planpb.Type
+	}{
+		{moEnumCastIndexToValueFun, planpb.Type{Id: int32(types.T_enum), Enumvalues: "1,9"}},
+		{moSetCastIndexToValueFun, planpb.Type{Id: int32(types.T_uint64), Enumvalues: "4,8"}},
+	} {
+		column := func() *Expr {
+			return &Expr{Typ: tc.typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 1}}}
+		}
+		label := func() *Expr {
+			return bind(tc.display, makePlan2StringConstExprWithType(tc.typ.Enumvalues), column())
+		}
+		concatOf := func(expr *Expr) *Expr {
+			return castTo(bind("concat", expr, makePlan2StringConstExprWithType("0")), types.T_uint64)
+		}
+		for name, row := range map[string]struct {
+			left, right []*Expr
+			rejected    bool
+		}{
+			"ordinal against label":        {[]*Expr{concatOf(column()), number(0)}, []*Expr{concatOf(label()), number(0)}, true},
+			"label against ordinal":        {[]*Expr{concatOf(label()), number(0)}, []*Expr{concatOf(column()), number(0)}, true},
+			"ordinal in the last field":    {[]*Expr{bind("length", label()), concatOf(column())}, []*Expr{number(1), number(50)}, true},
+			"ordinal next to a label":      {[]*Expr{concatOf(column()), bind("length", label()), number(0)}, []*Expr{number(50), number(0), number(0)}, true},
+			"ordinal cast inside a string": {[]*Expr{bind("length", label()), concatOf(castTo(column(), types.T_uint64))}, []*Expr{number(1), number(50)}, true},
+			"label on both sides":          {[]*Expr{concatOf(label()), number(0)}, []*Expr{concatOf(label()), number(0)}, false},
+			"ordinal compared as a number": {[]*Expr{bind("length", label()), castTo(column(), types.T_uint64)}, []*Expr{number(1), number(5)}, false},
+			"ordinal in arithmetic":        {[]*Expr{bind("length", label()), bind("+", castTo(column(), types.T_uint64), number(1))}, []*Expr{number(1), number(5)}, false},
+		} {
+			left := &Expr{Expr: &planpb.Expr_List{List: &planpb.ExprList{List: row.left}}}
+			_, err := builder.generateRowComparisonWithProjects("<", left, row.right, true)
+			if row.rejected {
+				assert.ErrorContains(t, err, "ENUM or SET ordinal", "%s: %s", tc.display, name)
+			} else {
+				assert.NoError(t, err, "%s: %s", tc.display, name)
+			}
+
+			// The subquery's own select list counts too, behind its references.
+			// Without a label outside, the row takes the ordinary path.
+			if !slices.ContainsFunc(row.left[:len(row.left)-1], containsVolatileFunction) {
+				continue
+			}
+			source := NewBindContext(builder, nil)
+			source.projectTag = builder.genNewBindTag()
+			source.results = row.right
+			_, err = builder.generateRowComparison("<", left, source, false, true)
+			if row.rejected {
+				assert.ErrorContains(t, err, "ENUM or SET ordinal", "%s: %s", tc.display, name)
+			} else {
+				assert.NoError(t, err, "%s: %s", tc.display, name)
+			}
+		}
+	}
+}
+
+// Comparing a string to a decimal converts both operands to DOUBLE, which can
+// issue a warning. Both comparisons of the field must share that conversion,
+// not just the expression below it.
+func TestRowOrderingLabelSharesImplicitConversions(t *testing.T) {
+	enumType := planpb.Type{Id: int32(types.T_enum), Enumvalues: "1,9"}
+	const table = "constraint_test.single_idx_t"
+	for _, sql := range []string{
+		"select (9.0, 0) < (select concat(t.val, 'x'), 1) from " + table + " t",
+		"select (concat(val, 'x'), 0) >= (select 9.0, 1) from " + table,
+		"select (concat(val, 'x'), length(val), 0) < (select 9.0, 0, 1) from " + table,
+	} {
+		ctx := enumNumericMockContext(t, planpb.Type{Id: int32(types.T_int32)}, enumType)
+		memos := make(map[int32]int)
+		unshared := 0
+		var visit func(expr *Expr, shared bool)
+		visit = func(expr *Expr, shared bool) {
+			if expr.AuxId < 0 {
+				memos[expr.AuxId]++
+				shared = true
+			}
+			fn := expr.GetF()
+			if fn == nil {
+				return
+			}
+			if fn.Func.ObjName == "cast" && types.T(expr.Typ.Id) == types.T_float64 && !shared {
+				unshared++
+			}
+			for _, arg := range fn.Args {
+				visit(arg, shared)
+			}
+		}
+		query := buildPlanForEnumNumericQuery(t, ctx, sql)
+		for _, node := range query.Nodes {
+			for _, expr := range node.ProjectList {
+				visit(expr, false)
+			}
+		}
+		require.NotEmpty(t, memos, sql)
+		require.Zero(t, unshared, "a conversion outside the memo runs once per comparison: %s", sql)
+		for id, uses := range memos {
+			require.Equal(t, 2, uses, "memo %d: %s", id, sql)
+		}
+	}
 }

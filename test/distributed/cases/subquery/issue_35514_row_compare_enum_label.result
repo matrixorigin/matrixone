@@ -41,6 +41,27 @@ select (0, 9) < (select 0, cast(concat(t.e, 'x') as unsigned)) as warn_last from
 show warnings;
 ➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
 Warning  ¦  1292  ¦  Truncated incorrect INTEGER value: '9x'
+select (9.0, 0) < (select concat(t.e, 'x'), 1) as warn_implicit from t where id = 1;
+➤ warn_implicit[-6,8,0]  𝄀
+1
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1292  ¦  Truncated incorrect DOUBLE value: '9x'
+select (concat(e, 'x'), 0) >= (select 9.0, 1) as warn_implicit_rev from t where id = 1;
+➤ warn_implicit_rev[-6,8,0]  𝄀
+0
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1292  ¦  Truncated incorrect DOUBLE value: '9x'
+select id, (e, id) < (select '9', 2) as enum_text_lt, (e, id) < (select t.e, 2) as enum_enum_lt,
+(length(e), e) < (select 1, 2) as enum_number_lt
+from t order by id;
+➤ id[4,32,0]  ¦  enum_text_lt[-6,8,0]  ¦  enum_enum_lt[-6,8,0]  ¦  enum_number_lt[-6,8,0]  𝄀
+1  ¦  1  ¦  1  ¦  0  𝄀
+2  ¦  1  ¦  0  ¦  1  𝄀
+3  ¦  null  ¦  null  ¦  null  𝄀
+4  ¦  0  ¦  0  ¦  0  𝄀
+5  ¦  1  ¦  0  ¦  1
 select (concat(e, rand()), id) < (select '9', 2) from t;
 volatile row ordering comparison requires single evaluation is not yet implemented
 drop database issue_35514_row_compare;

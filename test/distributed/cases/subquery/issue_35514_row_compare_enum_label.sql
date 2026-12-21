@@ -33,6 +33,17 @@ show warnings;
 select (0, 9) < (select 0, cast(concat(t.e, 'x') as unsigned)) as warn_last from t where id = 1;
 show warnings;
 
+-- Comparing text with a decimal converts it to DOUBLE, also once per field.
+select (9.0, 0) < (select concat(t.e, 'x'), 1) as warn_implicit from t where id = 1;
+show warnings;
+select (concat(e, 'x'), 0) >= (select 9.0, 1) as warn_implicit_rev from t where id = 1;
+show warnings;
+
+-- A bare ENUM column compares by label with text and by ordinal with a number.
+select id, (e, id) < (select '9', 2) as enum_text_lt, (e, id) < (select t.e, 2) as enum_enum_lt,
+       (length(e), e) < (select 1, 2) as enum_number_lt
+from t order by id;
+
 -- A volatile sibling still prevents repeated evaluation.
 select (concat(e, rand()), id) < (select '9', 2) from t;
 drop database issue_35514_row_compare;
