@@ -271,6 +271,69 @@ func TestGraphTableAnyShortest(t *testing.T) {
 	})
 }
 
+// The CTEs of the searches do not take the name of a relation the query reads:
+// a table, a CTE of the query, or a table that does not exist.
+func TestGraphTableAnyShortestRelationNames(t *testing.T) {
+	walkGraph(t, "pgq_shortest_names", func(ctx context.Context, conn *sql.Conn, _ []string, _ []walkEdge) {
+		const search = "select count(*), min(x) from graph_table(map match any shortest (a is town where a.name = 't1'%s)-[is road]->*(b)%s columns (%s as x)) g"
+		// Each query returns 4|x only if it reads the relation, whose row is x.
+		reads := func(name, x string) map[string]string {
+			read := "(select x from `" + name + "`)"
+			exists := "exists (select 1 from `" + name + "` where x = " + x + ")"
+			return map[string]string{
+				"start filter": fmt.Sprintf(search, " and "+exists, "", x),
+				"graph filter": fmt.Sprintf(search, "", " where "+exists, x),
+				"columns":      fmt.Sprintf(search, "", "", read),
+				"nested":       fmt.Sprintf(search, "", "", "(select max("+x+") from graph_table(map match (u is town) where "+exists+" columns (u.name as z)) q)"),
+				"nested start": fmt.Sprintf(search, " and exists (select 1 from graph_table(map match (u is town) where "+exists+" columns (u.name as z)) q)", "", x),
+				"cte body":     "with c as (select x from `" + name + "`) " + fmt.Sprintf(search, "", "", "(select x from c)"),
+			}
+		}
+		// The name of the search from town, and one in other case.
+		for _, name := range []string{"any shortest 0 from town", "ANY SHORTEST 0 FROM TOWN"} {
+			pgExec(t, ctx, conn, "create table `"+name+"` (x int)", "insert into `"+name+"` values (7)")
+			for shape, query := range reads(name, "7") {
+				t.Run("table "+name+" "+shape, func(t *testing.T) {
+					require.Equal(t, []string{"4|7"}, graphRows(t, ctx, conn, query))
+				})
+			}
+			// A CTE of the query of that name, which hides the table, also
+			// beside another CTE.
+			for shape, query := range reads(name, "8") {
+				cte := "with `" + name + "` as (select 8 as x) " + query
+				if rest, ok := strings.CutPrefix(query, "with "); ok {
+					cte = "with `" + name + "` as (select 8 as x), " + rest
+				}
+				t.Run("cte "+name+" "+shape, func(t *testing.T) {
+					require.Equal(t, []string{"4|8"}, graphRows(t, ctx, conn, cte))
+				})
+			}
+			pgExec(t, ctx, conn, "drop table `"+name+"`")
+			for shape, query := range reads(name, "7") {
+				t.Run("missing "+name+" "+shape, func(t *testing.T) {
+					_, err := conn.ExecContext(ctx, query)
+					require.ErrorContains(t, err, `table "`+strings.ToLower(name)+`" does not exist`)
+				})
+			}
+		}
+		// A start subquery that reads a column named like one of a search: a
+		// search read by mistake gives rows instead of an error.
+		startIn := "select count(*) from graph_table(map match any shortest (a is town where a.name in (select start_0 from `any shortest 0 from town`))-[is road]->*(b) columns (a.name as a)) g"
+		require.Equal(t, []string{"4"}, graphRows(t, ctx, conn, "with `any shortest 0 from town` as (select 't2' as start_0) "+startIn))
+		_, err := conn.ExecContext(ctx, startIn)
+		require.ErrorContains(t, err, `table "any shortest 0 from town" does not exist`)
+		// A later CTE of an enclosing WITH is not in scope in an earlier one,
+		// where it also hides a CTE of its name that the earlier one declares.
+		pgExec(t, ctx, conn, "create table `any shortest 0 from town` (x int)", "insert into `any shortest 0 from town` values (7)")
+		for _, later := range []string{"any shortest 0 from town", "any shortest 0 from town 1", "any shortest 0 from town 2"} {
+			t.Run("later "+later, func(t *testing.T) {
+				require.Equal(t, []string{"4|7"}, graphRows(t, ctx, conn, "with c as (select * from graph_table(map match any shortest (a is town where a.name = 't1')-[is road]->*(b) "+
+					"columns ((select x from pgq_shortest_names.`any shortest 0 from town`) as x)) g), `"+later+"` as (select 1) select count(*), min(x) from c"))
+			})
+		}
+	})
+}
+
 // An edge can be the row of the vertex that it leaves, such as a message with
 // the message it replies to. A search over such edges gives the same paths as
 // one over a copy of them in a table of their own.
