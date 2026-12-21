@@ -227,12 +227,23 @@ func (ctr *container) cacheBatch(
 
 // initHashTable creates the table for rows of the given columns. The table of
 // a single integer is about twice as fast as the one for any row. Several
-// integers skip the encoding as strings.
+// integers skip the encoding as strings, and two start as a bit matrix.
 func (ctr *container) initHashTable(proc *process.Process, vecs []*vector.Vector) error {
+	if useBitMatrix(vecs) && ctr.roomForBitMatrix(proc) {
+		keys, err := newBitMatrix(proc, ctr, vecs)
+		if err != nil {
+			return err
+		}
+		ctr.keys = keys
+		return nil
+	}
 	if usePackedKeys(vecs) {
-		packed, err := newPackedKeys(proc, ctr)
-		ctr.packed = packed
-		return err
+		keys, err := newPackedKeys(proc, ctr)
+		if err != nil {
+			return err
+		}
+		ctr.keys = keys
+		return nil
 	}
 	if len(vecs) == 1 && isIntegerKey(vecs[0].GetType().Oid) {
 		hashTable, err := ctr.allocation.NewIntHashMap(proc)
@@ -286,19 +297,19 @@ func (ctr *container) filterInsertedRows(
 	if err := ctr.insertedRows.InitWithSize(int64(count), proc.Mp()); err != nil {
 		return nil, err
 	}
-	if ctr.hashTable == nil && ctr.packed == nil {
+	if ctr.hashTable == nil && ctr.keys == nil {
 		if err := ctr.initHashTable(proc, keyVecs); err != nil {
 			return nil, err
 		}
 	}
-	if ctr.packed != nil {
-		oldSize := ctr.packed.size()
+	if ctr.keys != nil {
+		oldSize := ctr.keys.size()
 		for i := 0; i < count; i += hashmap.UnitLimit {
-			if err := ctr.packed.insert(keyVecs, i, min(count-i, hashmap.UnitLimit), &ctr.insertedRows); err != nil {
+			if err := ctr.keys.insert(keyVecs, i, min(count-i, hashmap.UnitLimit), &ctr.insertedRows); err != nil {
 				return nil, err
 			}
 		}
-		if allocated := ctr.packed.size() - oldSize; allocated > 0 {
+		if allocated := ctr.keys.size() - oldSize; allocated > 0 {
 			analyzer.Alloc(allocated)
 		}
 		return &ctr.insertedRows, nil
