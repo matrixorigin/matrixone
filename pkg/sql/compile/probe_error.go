@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
+	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -27,6 +28,7 @@ import (
 // build is empty. The flag outlives the operator's Reset, because the scope
 // reads it after the pipeline's cleanup.
 type probeSkipper interface {
+	EmptyBuildSkipsProbe() bool
 	ProbeSkipped() bool
 	ClearProbeSkipped()
 }
@@ -55,7 +57,10 @@ func newProbeErrors(s *Scope) *probeErrors {
 	var joins []probeSkipper
 	op := s.RootOp
 	for {
-		if join, ok := op.(probeSkipper); ok {
+		if op.OpType() == vm.MergeRecursive {
+			return nil // a join reads a recursive probe even without a build
+		}
+		if join, ok := op.(probeSkipper); ok && join.EmptyBuildSkipsProbe() {
 			joins = append(joins, join)
 		}
 		base := op.GetOperatorBase()
@@ -89,7 +94,8 @@ func (p *probeErrors) defers(pre *Scope, err error) bool {
 
 // isValueError reports whether err says that an expression cannot evaluate its
 // input: the numeric, function and invalid-input groups of moerr. A joined
-// error can hide another failure and does not count.
+// error can hide another failure and does not count. Neither does an internal
+// error: some functions report bad input as one, but it can also be a defect.
 func isValueError(err error) bool {
 	code, ok := moerr.GetMoErrCode(err)
 	return ok && code >= moerr.ErrDivByZero && code < moerr.ErrInvalidState

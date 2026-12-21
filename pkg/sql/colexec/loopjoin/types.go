@@ -176,6 +176,12 @@ type LoopJoin struct {
 	vm.OperatorBase
 }
 
+// EmptyBuildSkipsProbe reports whether this join ends without reading its probe
+// input when its build is empty. A recursive probe is still read.
+func (loopJoin *LoopJoin) EmptyBuildSkipsProbe() bool {
+	return loopJoin.JoinType == plan.Node_INNER || loopJoin.JoinType == plan.Node_SEMI
+}
+
 // ProbeSkipped reports whether the last run ended on an empty build without
 // reading the probe input.
 func (loopJoin *LoopJoin) ProbeSkipped() bool { return loopJoin.probeSkipped }

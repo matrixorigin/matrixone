@@ -302,6 +302,13 @@ type HashJoin struct {
 	uniqueRightRows [hashmap.UnitLimit]int64
 }
 
+// EmptyBuildSkipsProbe reports whether this join ends without reading its probe
+// input when its build is empty. A recursive probe is still read.
+func (hashJoin *HashJoin) EmptyBuildSkipsProbe() bool {
+	// TODO: early terminate the probe side for shuffle join
+	return !hashJoin.EmitUnmatchedProbe() && !hashJoin.IsMark() && !hashJoin.IsShuffle && !hashJoin.AsofBuildLeft
+}
+
 // ProbeSkipped reports whether the last run ended on an empty build without
 // reading the probe input.
 func (hashJoin *HashJoin) ProbeSkipped() bool { return hashJoin.probeSkipped }

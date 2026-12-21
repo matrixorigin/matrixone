@@ -120,7 +120,7 @@ func (loopJoin *LoopJoin) Call(proc *process.Process) (vm.CallResult, error) {
 			if err = loopJoin.build(proc, analyzer); err != nil {
 				return result, err
 			}
-			if ctr.mp == nil && (loopJoin.JoinType == plan.Node_INNER || loopJoin.JoinType == plan.Node_SEMI) && !loopJoin.recursiveProbe {
+			if ctr.mp == nil && loopJoin.EmptyBuildSkipsProbe() && !loopJoin.recursiveProbe {
 				loopJoin.probeSkipped = true
 				ctr.state = End
 			} else {

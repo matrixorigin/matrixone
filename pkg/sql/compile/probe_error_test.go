@@ -260,6 +260,14 @@ func TestNewProbeErrors(t *testing.T) {
 	require.False(t, p.defers(feeding(regs[1]), nil))
 
 	require.Nil(t, newProbeErrors(scope(merge.NewArgument())), "no join")
+	left, mark, shuffled := newProbeErrorJoin(true).(*hashjoin.HashJoin), newProbeErrorJoin(true).(*hashjoin.HashJoin), newProbeErrorJoin(true).(*hashjoin.HashJoin)
+	left.JoinType, mark.JoinType, shuffled.IsShuffle = plan.Node_LEFT, plan.Node_MARK, true
+	loopLeft := newProbeErrorJoin(false).(*loopjoin.LoopJoin)
+	loopLeft.JoinType = plan.Node_LEFT
+	for _, join := range []vm.Operator{left, mark, shuffled, loopLeft} {
+		require.Nil(t, newProbeErrors(scope(merge.NewArgument(), join)), "this join always reads its probe")
+	}
+	require.NotNil(t, newProbeErrors(scope(merge.NewArgument(), left, newProbeErrorJoin(true))), "the upper join can skip")
 	require.Nil(t, newProbeErrors(scope(colexec.NewMockOperator(), newProbeErrorJoin(true))), "no receivers")
 	s.LazyPreScopes = true
 	require.Nil(t, newProbeErrors(s))
