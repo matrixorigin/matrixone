@@ -116,6 +116,7 @@ func lateTestCompare(t *testing.T, name string, pos int32, value int32) *pbplan.
 func TestConfigureLateMaterialization(t *testing.T) {
 	intType := types.T_int32.ToType()
 	shortVarchar := types.New(types.T_varchar, 36, 0)
+	blockSizedChar := types.New(types.T_char, 120, 0)
 	wideVarchar := types.New(types.T_varchar, 1024, 0)
 	textType := types.T_text.ToType()
 
@@ -154,6 +155,22 @@ func TestConfigureLateMaterialization(t *testing.T) {
 		require.Equal(t, []int{3}, scan.ctr.lateColumns)
 	})
 
+	t.Run("defers bounded output whose full block payload is large", func(t *testing.T) {
+		scan := &TableScan{
+			Attrs: []string{"filter_col", "small_value", "block_sized_value"},
+			Types: []pbplan.Type{
+				plan.MakePlan2Type(&intType),
+				plan.MakePlan2Type(&shortVarchar),
+				plan.MakePlan2Type(&blockSizedChar),
+			},
+			FilterExprs: []*pbplan.Expr{lateTestCol(0, intType)},
+			ctr:         container{allFilterExecutors: []colexec.ExpressionExecutor{nil}},
+		}
+		scan.configureLateMaterialization()
+		require.Equal(t, []int{0, 1}, scan.ctr.earlyColumns)
+		require.Equal(t, []int{2}, scan.ctr.lateColumns)
+	})
+
 	t.Run("unsupported reference stays eager", func(t *testing.T) {
 		scan := newScan(0)
 		scan.FilterExprs = []*pbplan.Expr{{Expr: &pbplan.Expr_Raw{Raw: &pbplan.RawColRef{}}}}
@@ -161,6 +178,26 @@ func TestConfigureLateMaterialization(t *testing.T) {
 		require.Empty(t, scan.ctr.earlyColumns)
 		require.Empty(t, scan.ctr.lateColumns)
 	})
+}
+
+func TestLateMaterializationCandidateUsesBlockPayload(t *testing.T) {
+	zeroWidth := types.New(types.T_varchar, 0, 0)
+	belowThreshold := types.New(types.T_varchar, 95, 0)
+	atThreshold := types.New(types.T_varchar, 96, 0)
+	charBelow := types.New(types.T_char, 95, 0)
+	charAt := types.New(types.T_char, 96, 0)
+	boundedVarchar255 := types.New(types.T_varchar, 255, 0)
+	boundedBinary255 := types.New(types.T_binary, 255, 0)
+	boundedVarbinary255 := types.New(types.T_varbinary, 255, 0)
+
+	require.False(t, IsLateMaterializationCandidate(plan.MakePlan2Type(&zeroWidth)))
+	require.False(t, IsLateMaterializationCandidate(plan.MakePlan2Type(&belowThreshold)))
+	require.True(t, IsLateMaterializationCandidate(plan.MakePlan2Type(&atThreshold)))
+	require.False(t, IsLateMaterializationCandidate(plan.MakePlan2Type(&charBelow)))
+	require.True(t, IsLateMaterializationCandidate(plan.MakePlan2Type(&charAt)))
+	require.True(t, IsLateMaterializationCandidate(plan.MakePlan2Type(&boundedVarchar255)))
+	require.True(t, IsLateMaterializationCandidate(plan.MakePlan2Type(&boundedBinary255)))
+	require.True(t, IsLateMaterializationCandidate(plan.MakePlan2Type(&boundedVarbinary255)))
 }
 
 func TestLateMaterializationFilterPreservesOriginalSelections(t *testing.T) {
