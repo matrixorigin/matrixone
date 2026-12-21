@@ -82,6 +82,7 @@ func TestMergeCTEDistinctPackedKeys(t *testing.T) {
 		t.Run(fmt.Sprint(oids), func(t *testing.T) {
 			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 			arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+			stopWorkersOnFailure(t, arg)
 			rnd := rand.New(rand.NewSource(1))
 			// The second execution must not remember the rows of the first.
 			for range 2 {
@@ -117,8 +118,11 @@ func TestMergeCTEDistinctPackedKeys(t *testing.T) {
 				}
 				for _, shape := range []struct{ rows, nulls int }{{3, 0}, {2*hashmap.UnitLimit + 3, 0}, {8192, 5}, {8192, 2}, {300, 1}} {
 					add(random(shape.rows, shape.nulls))
-					require.NotNil(t, arg.ctr.keys)
-					require.Nil(t, arg.ctr.hashTable)
+					if len(oids) == 2 {
+						require.NotNil(t, arg.ctr.keys, "a pair may start as a bit matrix")
+					} else {
+						require.IsType(t, &packedKeys{}, arg.ctr.keys)
+					}
 				}
 				// Constant columns, NULL or not.
 				bat := batch.NewWithSize(len(oids))
@@ -156,6 +160,7 @@ func TestMergeCTEDistinctPackedKeys(t *testing.T) {
 func TestMergeCTEDistinctWideNullableKeys(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+	stopWorkersOnFailure(t, arg)
 	require.NoError(t, arg.Prepare(proc))
 	const columns = 10
 	type cell struct {
@@ -188,7 +193,7 @@ func TestMergeCTEDistinctWideNullableKeys(t *testing.T) {
 		bat.Clean(proc.Mp())
 	}
 	add(batchOf(row(null, seven), row(seven, null), row(null, seven)))
-	require.NotNil(t, arg.ctr.keys)
+	require.IsType(t, &packedKeys{}, arg.ctr.keys)
 	add(batchOf(row(seven, null), row(null, null), row(seven, seven), row(null, seven)))
 	add(batchOf(row(null, null), row(seven, seven)))
 	for _, bat := range arg.ctr.bats {
@@ -206,28 +211,31 @@ func TestMergeCTEDistinctWideNullableKeys(t *testing.T) {
 
 // The pairs of a closure: from each source, the vertices reached so far.
 // Dense: 100 sources over 62,000 vertices. Sparse: each source has about one
-// target. One source: a closure from one start over 4,000,000 vertices. With phase, a third column of one value, as in ANY SHORTEST. Same
-// generation: the rows of that recursion over a tree of 4 generations of
-// 1,000 vertices below one root. Reach: everyone reachable from 100 sources
-// over 10,000 vertices of 8 out-edges, step by step, with large ids. Rows: the
-// table for any row; packed: packed keys; matrix: the bit matrix, which moves
-// to packed keys when sparse.
+// target. One source: a closure from one start over 4,000,000 vertices. With
+// phase, a third column of one value, as in ANY SHORTEST. Short: 20 batches
+// from one source. Same generation: the rows of that recursion over a tree of
+// 4 generations of 1,000 vertices below one root. Reach: everyone reachable
+// from 100 sources over 10,000 vertices of 8 out-edges, step by step, with
+// large ids. Rows: the table for any row; packed: packed keys; matrix: the bit
+// matrix, which moves to packed keys when sparse. Serial runs on one worker,
+// parallel on as many as the operator takes.
 func BenchmarkMergeCTEDistinctPairs(b *testing.B) {
 	proc := testutil.NewProc(b)
 	for _, shape := range []struct {
 		name              string
 		sources, vertices int64
 		phase             bool
-		passes            int
+		batches, passes   int
 		generations       int
 	}{
-		{"dense-repeated", 100, 62_000, false, 8, 0},
-		{"dense", 100, 62_000, false, 1, 0},
-		{"sparse", 4_000_000, 4_000_000, false, 1, 0},
-		{"one-source", 1, 4_000_000, false, 1, 0},
-		{"dense-phase", 100, 62_000, true, 1, 0},
-		{"same-generation", 0, 0, false, 1, 4},
-		{"reach", 100, 10000, false, 1, 0},
+		{"dense-repeated", 100, 62_000, false, 600, 8, 0},
+		{"dense", 100, 62_000, false, 600, 1, 0},
+		{"sparse", 4_000_000, 4_000_000, false, 600, 1, 0},
+		{"one-source", 1, 4_000_000, false, 600, 1, 0},
+		{"dense-phase", 100, 62_000, true, 600, 1, 0},
+		{"short", 1, 62_000, false, 20, 1, 0},
+		{"same-generation", 0, 0, false, 0, 1, 4},
+		{"reach", 100, 10000, false, 0, 1, 0},
 	} {
 		rnd := rand.New(rand.NewSource(1))
 		var input []*batch.Batch
@@ -258,7 +266,7 @@ func BenchmarkMergeCTEDistinctPairs(b *testing.B) {
 				bat.SetRowCount(bat.Vecs[0].Length())
 			}
 		} else {
-			for range 600 {
+			for range shape.batches {
 				bat := newBatch()
 				for range 8192 {
 					appendInteger(b, bat.Vecs[0], rnd.Int63n(shape.sources)*0x7654321+3, false, proc.Mp())
@@ -279,39 +287,45 @@ func BenchmarkMergeCTEDistinctPairs(b *testing.B) {
 			tables = tables[:2]
 		}
 		for _, table := range tables {
-			b.Run(shape.name+"/"+table, func(b *testing.B) {
-				arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
-				var size int64
-				for range b.N {
-					require.NoError(b, arg.Prepare(proc))
-					switch table {
-					case "rows":
-						hashTable, err := arg.ctr.allocation.NewHashMap(proc)
+			for _, workers := range []int{1, 0} {
+				name := shape.name + "/" + table + "/serial"
+				if workers == 0 {
+					name = shape.name + "/" + table + "/parallel"
+				}
+				b.Run(name, func(b *testing.B) {
+					arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+					stopWorkersOnFailure(b, arg)
+					arg.ctr.dedupWorkers = workers
+					var size int64
+					for range b.N {
+						require.NoError(b, arg.Prepare(proc))
+						var keys keySet
+						var err error
+						switch table {
+						case "rows":
+							keys, err = newRowKeys(proc, &arg.ctr)
+						case "packed":
+							keys, err = newPackedKeys(proc, &arg.ctr)
+						}
 						require.NoError(b, err)
-						arg.ctr.hashTable, arg.ctr.iterator = hashTable, hashTable.NewIterator()
-					case "packed":
-						keys, err := newPackedKeys(proc, &arg.ctr)
-						require.NoError(b, err)
-						arg.ctr.keys = keys
-					}
-					for range shape.passes {
-						for _, bat := range input {
-							if _, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat); err != nil {
-								b.Fatal(err)
+						if keys != nil {
+							arg.ctr.keys = keys
+						}
+						for range shape.passes {
+							for _, bat := range input {
+								if _, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat); err != nil {
+									b.Fatal(err)
+								}
 							}
 						}
-					}
-					if arg.ctr.keys != nil {
 						size = arg.ctr.keys.size()
-					} else {
-						size = arg.ctr.hashTable.Size()
+						arg.Reset(proc, false, nil)
 					}
-					arg.Reset(proc, false, nil)
-				}
-				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(shape.passes*rows), "ns/row")
-				b.ReportMetric(float64(size)/(1<<20), "MiB")
-				arg.Free(proc, false, nil)
-			})
+					b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(shape.passes*rows), "ns/row")
+					b.ReportMetric(float64(size)/(1<<20), "MiB")
+					arg.Free(proc, false, nil)
+				})
+			}
 		}
 		for _, bat := range input {
 			bat.Clean(proc.Mp())

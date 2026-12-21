@@ -7045,6 +7045,26 @@ func (c *Compile) compileShuffleJoinWithBuildLeft(
 	asofBuildLeft bool,
 ) []*Scope {
 	stageNodes, hasLocalDependency := c.shuffleJoinStageNodes(leftscopes, rightscopes)
+	attachRemoteSources := hasLocalDependency
+	if c.requiresCoordinator(node) {
+		// ensureCoordinatorOnlyFunctions moved both inputs to the coordinator.
+		// Receivers on other CNs would evaluate FOUND_ROWS() or user-level
+		// locks in a rebuilt session that lacks their state. Keep every bucket
+		// on the coordinator; the shuffle build can still spill there. A
+		// SINK_SCAN input still rules out the local shuffle below, and so does
+		// a lazy UNION ALL probe owner: the local shuffle adds the build to the
+		// probe's PreScopes, which it starts only up to its own branches.
+		stageNodes = c.coordinatorStageNodes()
+		_, hasLocalDependency = sinkScanDependencyNode(leftscopes, rightscopes)
+		probeScopes := leftscopes
+		if asofBuildLeft {
+			probeScopes = rightscopes
+		}
+		if len(probeScopes) == 1 && probeScopes[0].LazyPreScopes {
+			hasLocalDependency = true
+		}
+		attachRemoteSources = true
+	}
 	if !hasLocalDependency &&
 		len(stageNodes) == 1 && len(leftscopes) == 1 && len(rightscopes) == 1 &&
 		sameExecutionNode(leftscopes[0].NodeInfo, rightscopes[0].NodeInfo) &&
@@ -7054,7 +7074,7 @@ func (c *Compile) compileShuffleJoinWithBuildLeft(
 			node, left, right, leftscopes, rightscopes, asofBuildLeft)
 	}
 	return c.compileDistributedShuffleJoin(
-		node, left, right, leftscopes, rightscopes, stageNodes, hasLocalDependency, asofBuildLeft)
+		node, left, right, leftscopes, rightscopes, stageNodes, attachRemoteSources, asofBuildLeft)
 }
 
 // canReuseDistributedShuffleJoin reports whether probeScopes already use the
@@ -7125,7 +7145,10 @@ func (c *Compile) compileLocalShuffleJoinWithBuildLeft(
 	}
 	reuse := !asofBuildLeft &&
 		node.Stats.HashmapStats.ShuffleMethod == plan.ShuffleMethod_Reuse
-	bucketNum := len(c.shuffleStageNodes(leftscopes)) * int(node.Stats.Dop)
+	// Every bucket of a local shuffle has its consumer on this CN. Counting
+	// the query workers again would add buckets that no consumer owns when
+	// the caller pinned the join to the coordinator.
+	bucketNum := int(node.Stats.Dop)
 	for i := range probeScopes {
 		probeScopes[i].PreScopes = append(probeScopes[i].PreScopes, buildScopes[i])
 		if !reuse {
@@ -8912,6 +8935,13 @@ func (c *Compile) compileLocalShuffleGroup(node *plan.Node, inputSS []*Scope, no
 
 func (c *Compile) compileShuffleGroup(node *plan.Node, inputSS []*Scope, nodes []*plan.Node) []*Scope {
 	stageNodes := c.shuffleStageNodes(inputSS)
+	if c.groupRequiresCoordinator(node) {
+		// ensureCoordinatorOnlyFunctions moved the input to the coordinator.
+		// Owners on other CNs would evaluate FOUND_ROWS() or user-level locks
+		// in a rebuilt session that lacks their state; the group keeps its
+		// parallel owners on the coordinator instead.
+		stageNodes = c.coordinatorStageNodes()
+	}
 	if node.Stats.HashmapStats.ShuffleMethod == plan.ShuffleMethod_Reuse {
 		currentFirstFlag := c.anal.isFirst
 		for i := range inputSS {
@@ -8988,6 +9018,15 @@ func (c *Compile) compileShuffleGroup(node *plan.Node, inputSS []*Scope, nodes [
 	c.appendPrescopes(shuffleGroups, inputSS, stageNodes)
 	return shuffleGroups
 
+}
+
+// groupRequiresCoordinator reports whether the Group operator itself evaluates
+// a coordinator-only function. compileRestrict and compileProjection move a
+// HAVING or projection that needs the coordinator there after the group.
+func (c *Compile) groupRequiresCoordinator(node *plan.Node) bool {
+	owned := *node
+	owned.FilterList, owned.ProjectList = nil, nil
+	return c.requiresCoordinator(&owned)
 }
 
 func (c *Compile) appendPrescopes(parents, children []*Scope, stageNodes engine.Nodes) {
@@ -9645,7 +9684,8 @@ func (c *Compile) compileRecursiveCte(node *plan.Node, curNodeIdx int32) ([]*Sco
 	mergecteArg := mergecte.NewArgument().
 		WithNodeCnt(len(node.SourceStep) - 1).
 		WithDistinct(node.RecursiveUnionDistinct).
-		WithDedupKeys(node.RecursiveDedupKey)
+		WithDedupKeys(node.RecursiveDedupKey).
+		WithWorkers(c.capFanoutByMaxDop(c.ncpu))
 	mergecteArg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(mergecteArg)
 	c.anal.isFirst = false
@@ -9946,6 +9986,12 @@ func (c *Compile) queryWorkerStageNodes() engine.Nodes {
 		decision,
 	)
 	return c.materializeScheduledWorkers(decision.Workers)
+}
+
+// coordinatorStageNodes places every shuffle receiver on the coordinator, for
+// nodes whose functions read session state only the coordinator has.
+func (c *Compile) coordinatorStageNodes() engine.Nodes {
+	return engine.Nodes{c.materializeScheduledWorker(c.currentCNWorker())}
 }
 
 // shuffleJoinStageNodes keeps the SINK_SCAN producer on its owning CN while
