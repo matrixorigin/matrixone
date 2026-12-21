@@ -1523,6 +1523,20 @@ func isDiagnosticsStatement(stmt tree.Statement) bool {
 	}
 }
 
+// Temporary tables do not end the current transaction. Keep transactional
+// CREATE TABLE for native mode and MO-specific table kinds.
+func requiresClientDDLCommit(ses *Session, stmt tree.Statement) bool {
+	switch t := stmt.(type) {
+	case *tree.TruncateTable:
+		return true
+	case *tree.CreateTable:
+		return !t.Temporary && !t.IsClusterTable && t.Param == nil && t.IcebergParam == nil &&
+			t.MongoDBParam == nil && t.DataStreamParam == nil && t.ForeignParam == nil && t.KafkaParam == nil &&
+			t.SubscriptionOption == nil && !ses.sqlModeHasMatrixOneNative()
+	}
+	return false
+}
+
 func isTopLevelClientStatement(ses *Session, execCtx *ExecCtx, input *UserInput) bool {
 	return ses != nil && execCtx != nil && input != nil &&
 		!input.isInternal() && !execCtx.inMigration && !ses.IsDerivedStmt()
@@ -5795,7 +5809,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		statsInfo.ParseStage.ParseStartTime = beginInstant
 		statsInfo.ParseStage.ParseDuration = time.Duration(ParseDuration.Nanoseconds() / int64(len(cws)))
 
-		// A client TRUNCATE commits even if planning later fails. PREPARE
+		// Implicit-commit DDL commits prior work even if planning later fails. PREPARE
 		// itself must leave the transaction alone.
 		effective := stmt
 		if execute, ok := stmt.(*tree.Execute); ok {
@@ -5803,8 +5817,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 				effective = prepared.PrepareStmt
 			}
 		}
-		_, truncate := effective.(*tree.TruncateTable)
-		execCtx.implicitCommit = truncate && isTopLevelClientStatement(ses, execCtx, currentInput) && !ses.GetIsInternal()
+		execCtx.implicitCommit = requiresClientDDLCommit(ses, effective) && isTopLevelClientStatement(ses, execCtx, currentInput) && !ses.GetIsInternal()
 		th := ses.GetTxnHandler()
 		explicit := execCtx.implicitCommit && th != nil && th.InMultiStmtTransactionMode()
 		// A multi-statement request reuses the process and context.
