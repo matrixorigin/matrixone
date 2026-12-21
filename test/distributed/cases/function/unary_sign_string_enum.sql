@@ -51,7 +51,7 @@ select +t from tt where id = 7;
 select -t from tt where id = 8;
 select +bl from tt where id = 8;
 
--- Stored expressions keep the binding that existing catalogs have (#35513).
+-- Stored expressions keep the binding that existing catalogs have (#35530).
 create table g (id int primary key, e enum('1', '9'), t text,
     d int default (-e),
     ge int generated always as (-e) stored,

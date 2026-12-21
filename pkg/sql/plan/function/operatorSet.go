@@ -1720,24 +1720,14 @@ func unaryMinusMatch(overloads []overload, inputs []types.Type) checkResult {
 			// An ordinal goes up to 65535.
 			return newCheckResultWithCast(3, []types.Type{types.T_int64.ToType()})
 		}
-		if unaryStringOperand(inputs[0].Oid) {
+		if inputs[0].Oid.IsMySQLString() {
+			// Read a string as BIGINT, like binary arithmetic does. TEXT, BLOB,
+			// BINARY and VARBINARY cast to every integer type at the same cost,
+			// so fixedTypeMatch takes the first one, which has 8 bits.
 			return newCheckResultWithCast(3, []types.Type{types.T_int64.ToType()})
 		}
 	}
 	return fixedTypeMatch(overloads, inputs)
-}
-
-// unaryStringOperand reports the string types that a unary sign reads as BIGINT,
-// like binary arithmetic does. TEXT, BLOB, BINARY and VARBINARY cast to every
-// integer type at the same cost, so fixedTypeMatch takes the first one, which
-// has 8 bits.
-func unaryStringOperand(oid types.T) bool {
-	switch oid {
-	case types.T_char, types.T_varchar, types.T_text, types.T_blob, types.T_binary, types.T_varbinary:
-		return true
-	default:
-		return false
-	}
 }
 
 // unaryPlusMatch widens a low-precision float operand to float32 (overload 8) and
@@ -1749,7 +1739,7 @@ func unaryPlusMatch(overloads []overload, inputs []types.Type) checkResult {
 		case types.T_bf16, types.T_float16, types.T_float8, types.T_float4:
 			return newCheckResultWithCast(8, []types.Type{types.T_float32.ToType()})
 		}
-		if unaryStringOperand(inputs[0].Oid) {
+		if inputs[0].Oid.IsMySQLString() {
 			return newCheckResultWithCast(7, []types.Type{types.T_int64.ToType()})
 		}
 	}

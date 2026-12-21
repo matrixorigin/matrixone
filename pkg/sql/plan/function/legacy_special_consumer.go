@@ -396,7 +396,7 @@ type storedUnaryOperandBindingContextKey struct{}
 // from ENUM, TEXT, BLOB, BINARY and VARBINARY in an expression stored with a table
 // (DEFAULT, ON UPDATE, generated column, CHECK, index, partition). DUMP/LOAD
 // binds the SQL text of a stored expression again and requires the same tree,
-// so a wider operand needs a binding era there (#35513). Queries never use it.
+// so a wider operand needs a binding era there (#35530). Queries never use it.
 func WithStoredUnaryOperandBinding(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
