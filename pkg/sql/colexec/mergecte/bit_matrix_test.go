@@ -23,6 +23,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -174,23 +175,25 @@ func (p *pairTester) free() {
 	require.Zero(p.t, p.proc.Mp().CurrNB())
 }
 
-// oneSource fills source 0 with targets 0 to targets-1.
-func (p *pairTester) oneSource(targets int64) {
+// denseSources gives sources 0 to sources-1 all targets 0 to targets-1.
+func (p *pairTester) denseSources(sources, targets int64) {
 	var rows [][2]int64
 	for v := range targets {
-		rows = append(rows, [2]int64{0, v})
-		if len(rows) == 8192 || v == targets-1 {
+		for s := range sources {
+			rows = append(rows, [2]int64{s, v})
+		}
+		if len(rows) >= 8192 || v == targets-1 {
 			require.Equal(p.t, len(rows), p.mustAdd(rows))
 			rows = rows[:0]
 		}
 	}
 }
 
-// farSources returns sources 1 to n with target each, twice.
-func farSources(n, target int64) (rows [][2]int64) {
+// farSources returns n sources from first with target each, twice.
+func farSources(first, n, target int64) (rows [][2]int64) {
 	for range 2 {
 		for s := range n {
-			rows = append(rows, [2]int64{s + 1, target})
+			rows = append(rows, [2]int64{first + s, target})
 		}
 	}
 	return rows
@@ -202,18 +205,31 @@ func farSources(n, target int64) (rows [][2]int64) {
 func TestMergeCTEBitMatrixMovesBeforeGrowing(t *testing.T) {
 	p := newPairTester(t)
 	defer p.free()
-	// Source 0 reaches 200,000 targets: a row of 3,125 words.
-	const targets = 200_000
-	p.oneSource(targets)
+	// Sources 0 to 3 reach 100,000 targets each: rows of 1,563 words.
+	const targets = 100_000
+	p.denseSources(4, targets)
 	keys := p.arg.ctr.keys.(*bitMatrix)
 	require.True(t, keys.packed == nil, "%d words %d pairs %d bytes", keys.words, keys.pairs, keys.size())
-	// 1,000 more sources reach the last target each, twice: 1,000 rows of
-	// 3,125 words for 1,000 pairs. The matrix moves on the way.
-	require.Equal(t, 1000, p.mustAdd(farSources(1000, targets-1)))
+	// 2,000 more sources reach the last target each, twice: 2,000 rows of
+	// 1,563 words for 2,000 pairs. The matrix moves on the way.
+	require.Equal(t, 2000, p.mustAdd(farSources(4, 2000, targets-1)))
 	require.True(t, keys.packed != nil)
 	require.Zero(t, keys.words)
-	require.Equal(t, 0, p.mustAdd([][2]int64{{0, 0}, {0, targets - 1}, {1000, targets - 1}}))
-	require.Equal(t, 2, p.mustAdd([][2]int64{{0, targets}, {1001, 0}, {0, targets}}))
+	require.Equal(t, 0, p.mustAdd([][2]int64{{0, 0}, {3, targets - 1}, {2003, targets - 1}}))
+	require.Equal(t, 2, p.mustAdd([][2]int64{{0, targets}, {2004, 0}, {0, targets}}))
+}
+
+// countdownContext is cancelled from the nth call of Err.
+type countdownContext struct {
+	context.Context
+	n int
+}
+
+func (c *countdownContext) Err() error {
+	if c.n--; c.n <= 0 {
+		return context.Canceled
+	}
+	return nil
 }
 
 // A query cancelled while the pairs move stops with its error and leaves
@@ -221,13 +237,15 @@ func TestMergeCTEBitMatrixMovesBeforeGrowing(t *testing.T) {
 func TestMergeCTEBitMatrixMoveCancelled(t *testing.T) {
 	p := newPairTester(t)
 	defer p.free()
-	const targets = 200_000
-	p.oneSource(targets)
-	ctx, cancel := context.WithCancel(p.proc.Ctx)
+	const targets = 100_000
+	p.denseSources(4, targets)
+	// The move replays about 400,000 pairs, 256 at a time: it is cancelled
+	// after some of them.
+	ctx := &countdownContext{Context: p.proc.Ctx, n: 100}
 	p.proc.Ctx = ctx
-	cancel()
-	_, err := p.add(farSources(1000, targets-1))
+	_, err := p.add(farSources(4, 2000, targets-1))
 	require.ErrorIs(t, err, context.Canceled)
+	require.LessOrEqual(t, ctx.n, 0)
 }
 
 // The values of a column must fit in one allocation: before a column could
@@ -235,15 +253,15 @@ func TestMergeCTEBitMatrixMoveCancelled(t *testing.T) {
 func TestMergeCTEBitMatrixMovesAtNumberLimit(t *testing.T) {
 	p := newPairTester(t)
 	defer p.free()
-	p.oneSource(1000)
+	p.denseSources(1, 1000)
 	keys := p.arg.ctr.keys.(*bitMatrix)
 	// A unit of rows may have as many new values as rows: 1,000 targets and
 	// 200 rows fit, 1,002 targets and 256 rows do not.
 	keys.maxNumbers = 1250
-	require.Equal(t, 100, p.mustAdd(farSources(100, 999)))
+	require.Equal(t, 100, p.mustAdd(farSources(1, 100, 999)))
 	require.Equal(t, 2, p.mustAdd([][2]int64{{0, 1000}, {0, 1001}, {0, 999}}))
 	require.True(t, keys.packed == nil)
-	require.Equal(t, 198, p.mustAdd(farSources(198, 1500)))
+	require.Equal(t, 198, p.mustAdd(farSources(1, 198, 1500)))
 	require.True(t, keys.packed != nil)
 	require.Equal(t, 0, p.mustAdd([][2]int64{{0, 0}, {0, 1000}, {198, 1500}, {50, 999}}))
 }
@@ -412,6 +430,19 @@ func sameGeneration(generations, width int) [][2]int64 {
 		found = next
 	}
 	return rows
+}
+
+// Without an exact integer hash, two integer columns are packed keys.
+func TestMergeCTEBitMatrixNeedsExactHash(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	vecs := []*vector.Vector{vector.NewVec(types.T_int64.ToType(), proc.Mp()), vector.NewVec(types.T_int32.ToType(), proc.Mp())}
+	exact := hashtable.Int64BatchHashExact
+	defer func() { hashtable.Int64BatchHashExact = exact }()
+	hashtable.Int64BatchHashExact = true
+	require.True(t, useBitMatrix(vecs))
+	hashtable.Int64BatchHashExact = false
+	require.False(t, useBitMatrix(vecs))
+	require.True(t, usePackedKeys(vecs))
 }
 
 // Same generation over the rows above gives every pair of each generation.

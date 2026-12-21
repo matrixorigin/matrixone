@@ -52,10 +52,12 @@ const (
 // set most bits of their rows, so a pair takes about a bit instead of a cell
 // of a hash table, and the integer tables that number the values stay small.
 //
-// When the matrix with its numbering would take more memory than packed keys
-// for the same pairs, as with many sources of a few targets each, its pairs
-// move to packed keys, which then take all later rows. Density alone does not
-// decide: a search over a few sources starts with few bits set in each row.
+// When the matrix with its numbering would take more than half the memory of
+// packed keys for the same pairs, as with many sources of a few targets each,
+// its pairs move to packed keys, which then take all later rows. So the move
+// needs at most half a table of packed keys more than packed keys alone.
+// Density alone does not decide: a search over a few sources starts with few
+// bits set in each row.
 type bitMatrix struct {
 	proc    *process.Process
 	ctr     *container
@@ -89,9 +91,11 @@ type numbering struct {
 }
 
 // useBitMatrix reports whether the rows of these columns are deduplicated in
-// a bit matrix: two integer columns.
+// a bit matrix: two integer columns, on a machine whose integer tables tell
+// values apart exactly.
 func useBitMatrix(vecs []*vector.Vector) bool {
-	return len(vecs) == 2 && isIntegerKey(vecs[0].GetType().Oid) && isIntegerKey(vecs[1].GetType().Oid)
+	return hashtable.Int64BatchHashExact && len(vecs) == 2 &&
+		isIntegerKey(vecs[0].GetType().Oid) && isIntegerKey(vecs[1].GetType().Oid)
 }
 
 func newBitMatrix(proc *process.Process, ctr *container, vecs []*vector.Vector) (*bitMatrix, error) {
@@ -197,12 +201,11 @@ func (k *bitMatrix) grow(source, word uint64) ([]uint64, error) {
 	return grown, nil
 }
 
-// sparse reports whether the matrix, with more words, would take more bytes
-// than a table of packed keys grown for its pairs.
+// sparse reports whether the matrix, with more words, would take more than
+// half the bytes of a table of packed keys grown for its pairs.
 func (k *bitMatrix) sparse(more int64) bool {
-	words := k.words + more
-	total := 8*words + k.overhead()
-	return total > bitMatrixFloor && uint64(total) > hashtable.StringHashMapCellBytes(uint64(k.pairs))
+	total := 8*(k.words+more) + k.overhead()
+	return total > bitMatrixFloor && uint64(total) > hashtable.StringHashMapCellBytes(uint64(k.pairs))/2
 }
 
 // overhead is the size of the numbering and of the directories.

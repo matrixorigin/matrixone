@@ -900,3 +900,29 @@ func TestStringHashMapCellBytes(t *testing.T) {
 	}
 	require.Equal(t, uint64(m.Size()-88), StringHashMapCellBytes(m.Cardinality()))
 }
+
+// An exact Int64BatchHash keeps the high 32 bits of a key and gives keys that
+// differ only in their low bits different hashes.
+func TestInt64BatchHashExact(t *testing.T) {
+	if !Int64BatchHashExact {
+		t.Skip("the integer hash of this machine is not exact")
+	}
+	rnd := rand.New(rand.NewSource(1))
+	keys := make([]uint64, 1<<16)
+	hashes := make([]uint64, len(keys))
+	for range 8 {
+		high := rnd.Uint64() &^ 0xffffffff
+		low := rnd.Uint32()
+		for i := range keys {
+			keys[i] = high | uint64(low+uint32(i)*0x9e3779b1)
+		}
+		clear(hashes)
+		Int64BatchHash(toUnsafePointer(&keys[0]), &hashes[0], len(keys))
+		seen := make(map[uint64]bool, len(keys))
+		for i, hash := range hashes {
+			require.Equal(t, keys[i]>>32, hash>>32)
+			require.False(t, seen[hash], "two keys with hash %x", hash)
+			seen[hash] = true
+		}
+	}
+}

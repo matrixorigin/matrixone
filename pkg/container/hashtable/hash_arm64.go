@@ -31,6 +31,7 @@ func aesInt320BatchGenHashStates(data *[5]uint64, states *[3]uint64, length int)
 func init() {
 	if cpu.ARM64.HasCRC32 || (runtime.GOARCH == "arm64" && runtime.GOOS == "darwin") {
 		Int64BatchHash = crc32Int64BatchHash
+		Int64BatchHashExact = true
 	}
 
 	if cpu.ARM64.HasAES || (runtime.GOARCH == "arm64" && runtime.GOOS == "darwin") {
