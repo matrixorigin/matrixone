@@ -76,7 +76,6 @@ def    mo_catalog    mo_user    BASE TABLE    Tae
 def    mo_catalog    mo_user_defined_function    BASE TABLE    Tae
 def    mo_catalog    mo_user_grant    BASE TABLE    Tae
 def    mo_catalog    mo_version    BASE TABLE    Tae
-
 drop database if exists doctrine_dbal_4_3_4;
 create database doctrine_dbal_4_3_4;
 use doctrine_dbal_4_3_4;
