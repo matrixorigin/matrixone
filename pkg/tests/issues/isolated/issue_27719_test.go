@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -125,7 +126,7 @@ func TestIssue27719DropAccountCleansSQLTaskLifecycle(t *testing.T) {
 	readyCtx, readyCancel := context.WithTimeout(ctx, 30*time.Second)
 	defer readyCancel()
 	for i, db := range []*sql.DB{sysDB, sysDBCN2} {
-		require.NoErrorf(t, waitSQLTaskReady(readyCtx, db), "CN%d SQL task readiness", i+1)
+		require.NoErrorf(t, testutil.WaitSQLTaskReady(readyCtx, db), "CN%d SQL task readiness", i+1)
 	}
 	readyCancel()
 
