@@ -264,21 +264,51 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 		formatStrLit(tblName), formatStrLit(ddlStr))
 	// Read the counter at execution time without changing the DDL used for replay.
 	// The default CN-local range is not a stable table option.
-	if tableDef.AutoIncrOffset > 0 && stmt.AtTsExpr == nil && !isSubscription && !tableDef.IsTemporary {
+	if tableDef.AutoIncrOffset > 0 && stmt.AtTsExpr == nil && !isSubscription && !tableDef.IsTemporary && declaredAutoIncrement(ctx.GetContext(), tableDef.Createsql) {
 		for _, col := range tableDef.Cols {
 			if col.Typ.AutoIncr && !col.Hidden {
 				// Zero denotes an unavailable counter. MySQL omits the
 				// table option when the next ID is the default (1).
 				suffix := fmt.Sprintf("concat(' AUTO_INCREMENT=', cast(internal_auto_increment(%s,%s,%s) as varchar(20)))",
 					formatStrLit(dbName), formatStrLit(tblName), formatStrLit(col.Name))
-				sql = fmt.Sprintf("SELECT %s AS `Table`, concat(%s, coalesce(nullif(nullif(%s, ' AUTO_INCREMENT=0'), ' AUTO_INCREMENT=1'), '')) AS `Create Table`",
-					formatStrLit(tblName), formatStrLit(ddlStr), suffix)
+				// Place table options before any PARTITION BY or CLUSTER BY.
+				start := findTopLevelByte(ddlStr, '(')
+				if start < 0 {
+					break
+				}
+				end := findMatchingParen(ddlStr, start)
+				if end <= start {
+					break
+				}
+				sql = fmt.Sprintf("SELECT %s AS `Table`, concat(%s, coalesce(nullif(nullif(%s, ' AUTO_INCREMENT=0'), ' AUTO_INCREMENT=1'), ''),%s) AS `Create Table`",
+					formatStrLit(tblName), formatStrLit(ddlStr[:end+1]), suffix, formatStrLit(ddlStr[end+1:]))
 				break
 			}
 		}
 	}
 
 	return returnByRewriteSQL(ctx, sql, plan.DataDefinition_SHOW_CREATETABLE)
+}
+
+// Restores and clones may seed the allocator from a reserved high-water
+// mark. Only a table option in the original DDL declares a starting value.
+func declaredAutoIncrement(ctx context.Context, ddl string) bool {
+	if ddl == "" {
+		return false
+	}
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, ddl, 1)
+	if err != nil {
+		return false
+	}
+	defer stmt.Free()
+	if ct, ok := stmt.(*tree.CreateTable); ok {
+		for _, o := range ct.Options {
+			if ai, ok := o.(*tree.TableOptionAutoIncrement); ok && ai.Value > 1 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // buildShowCreateView
