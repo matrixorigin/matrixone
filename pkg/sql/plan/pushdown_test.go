@@ -1577,20 +1577,42 @@ func TestSequenceGroupingPublicationEligibility(t *testing.T) {
 		{"setval('s','1') x", false},
 	} {
 		stmt := "select count(*) from (select distinct n_nationkey, " + tc.keys + " from nation) d where x=currval('s')"
-		p, err := runOneStmt(NewMockOptimizer(true), t, stmt)
-		require.NoError(t, err, stmt)
-		q := p.GetQuery()
-		for n := q.Nodes[q.Steps[0]]; ; n = q.Nodes[n.Children[0]] {
-			if n.ExtraOptions == SequencePublication {
-				require.True(t, tc.publish, stmt)
-				require.Len(t, n.ProjectList, 1, stmt)
-				break
-			}
-			if len(n.GroupBy) > 0 {
-				require.False(t, tc.publish, stmt)
-				break
-			}
-			require.Len(t, n.Children, 1, stmt)
+		checkSequenceGroupingPlan(t, stmt, tc.publish)
+	}
+}
+
+func TestSequenceGroupingConsumerEffects(t *testing.T) {
+	for _, tc := range []struct {
+		aggregate, predicate string
+		publish              bool
+	}{
+		{"max(cast(currval('s') as signed))", "x < currval('s')", true},
+		{"max(cast(lastval() as signed))", "x = lastval()", true},
+		{"max(cast(nextval('s') as signed))", "x < currval('s')", false},
+		{"max(cast(setval('s','7') as signed))", "x < currval('s')", false},
+		{"count(*)", "x < currval('s') and nextval('other') is not null", false},
+		{"count(*)", "x = currval(nextval('other'))", false},
+	} {
+		stmt := "select " + tc.aggregate + " from (select distinct n_nationkey, nextval('s') x from nation) d where " + tc.predicate
+		checkSequenceGroupingPlan(t, stmt, tc.publish)
+	}
+}
+
+func checkSequenceGroupingPlan(t *testing.T, stmt string, publish bool) {
+	t.Helper()
+	p, err := runOneStmt(NewMockOptimizer(true), t, stmt)
+	require.NoError(t, err, stmt)
+	q := p.GetQuery()
+	for n := q.Nodes[q.Steps[0]]; ; n = q.Nodes[n.Children[0]] {
+		if n.ExtraOptions == SequencePublication {
+			require.True(t, publish, stmt)
+			require.Len(t, n.ProjectList, 1, stmt)
+			break
 		}
+		if len(n.GroupBy) > 0 {
+			require.False(t, publish, stmt)
+			break
+		}
+		require.Len(t, n.Children, 1, stmt)
 	}
 }

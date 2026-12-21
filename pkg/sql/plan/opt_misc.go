@@ -1252,14 +1252,18 @@ func isScalarAggregate(node *plan.Node) bool {
 }
 
 func hasVolatileGroupingConsumer(node *plan.Node) bool {
+	return groupingConsumerMatches(node, scalarResultMayChangeWhenRepeated)
+}
+
+func groupingConsumerMatches(node *plan.Node, match func(*plan.Expr) bool) bool {
 	// Aggregate IDs may carry DISTINCT flags. Only their arguments run per row.
 	for _, agg := range node.AggList {
-		if agg.GetF() == nil || slices.ContainsFunc(agg.GetF().Args, scalarResultMayChangeWhenRepeated) {
+		if agg.GetF() == nil || slices.ContainsFunc(agg.GetF().Args, match) {
 			return true
 		}
 	}
-	return slices.ContainsFunc(node.FilterList, scalarResultMayChangeWhenRepeated) ||
-		slices.ContainsFunc(node.ProjectList, scalarResultMayChangeWhenRepeated)
+	return slices.ContainsFunc(node.FilterList, match) ||
+		slices.ContainsFunc(node.ProjectList, match)
 }
 
 // A scalar aggregate drains its input. A projection can then evaluate every
@@ -1361,7 +1365,18 @@ func (builder *QueryBuilder) projectUniqueGroups(id, drainRoot int32, single fun
 			if cur == id {
 				break
 			}
-			publish = publish || hasVolatileGroupingConsumer(builder.qry.Nodes[cur])
+			consumer := builder.qry.Nodes[cur]
+			if hasVolatileGroupingConsumer(consumer) {
+				// Materialization finishes the inner writes but preserves input
+				// batch boundaries. A downstream writer could change what a
+				// later batch reads. Only sequence reads may vary here.
+				if groupingConsumerMatches(consumer, func(expr *plan.Expr) bool {
+					return scalarResultMayVary(expr, true)
+				}) {
+					return
+				}
+				publish = true
+			}
 		}
 		if publish {
 			if node.ExtraOptions != "" || requiredCount != 1 || !singleNextvalKey(required) {
