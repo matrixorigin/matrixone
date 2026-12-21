@@ -235,6 +235,7 @@ class Query:
         self._where_conditions = []
         self._where_params = []
         self._joins = []
+        self._join_names = []
         self._group_by_columns = []
         self._having_conditions = []
         self._having_params = []
@@ -312,6 +313,7 @@ class Query:
 
     def join(self, table: str, condition: str) -> "Query":
         """Add JOIN clause"""
+        self._join_names.append(join_name(table))
         self._joins.append(f"JOIN {table} ON {condition}")
         return self
 
@@ -530,7 +532,7 @@ class Query:
         dialect = getattr(result, '_matrixone_dialect', None)
         attributes = projection.attributes(
             columns, self.model_class, mapped, getattr(result, '_matrixone_sources', None),
-            joined=bool(self._joins),
+            joins=self._join_names,
             reserved=dialect.identifier_preparer.reserved_words if dialect is not None else (),
         )
         return [
@@ -1579,7 +1581,7 @@ class BaseMatrixOneQuery:
             ]
         if self._projection or isinstance(self.model_class, str):
             labels = self._projection.labels(slots, names) if self._projection else names
-            return [RowData(row, labels) for row in rows]
+            return RowData.from_rows(rows, labels)
 
         from sqlalchemy import inspect
 

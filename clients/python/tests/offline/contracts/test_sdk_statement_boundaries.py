@@ -127,3 +127,28 @@ def test_pick_preserves_native_literals_without_schema_lookup():
     execute.assert_called_once_with(
         f"data branch pick src into dst keys(1.119, '001', '1000:00:00', '{key}') when conflict skip"
     )
+
+
+def test_numeric_literals_ignore_display_formatting():
+    from decimal import Decimal
+    from enum import IntEnum
+
+    import numpy as np
+
+    from matrixone._sql_literals import sql_literal
+
+    class Code(IntEnum):
+        BLUE = 1
+
+    class Display:
+        def __str__(self):
+            return '1.00'
+
+        def __format__(self, spec):
+            return '1.00'
+
+    for scalar in (int, float, np.uint64, np.float32, np.float64, Decimal):
+        formatted = type('Formatted', (scalar,), {'__str__': Display.__str__, '__format__': Display.__format__})
+        assert sql_literal(formatted(100)) == sql_literal(scalar(100))
+    assert sql_literal(Code.BLUE) == '1'
+    assert sql_literal(np.uint64(2**64 - 1)) == str(2**64 - 1)

@@ -443,3 +443,37 @@ def test_legacy_cursor_label_alone_cannot_authorize_assignment(client, origin):
         query._execute = lambda *args: SimpleNamespace(columns=['id'], rows=[(42,)], _matrixone_sources=[origin])
         with pytest.raises(ValueError, match='unverified'):
             query.one()
+
+
+def test_row_space_aliases_never_replace_exact_labels(client):
+    def read(*cols):
+        return client.query(Item).select(*cols).one()
+
+    label = Item.id.label('user id')
+    row = read(label)
+    assert getattr(row, 'user id') == row.user_id == row[0] == 1
+    for fields in [(label, Item.n.label('user_id')), (Item.n.label('user_id'), label)]:
+        row = read(*fields)
+        assert (getattr(row, 'user id'), row.user_id) == (1, 4)
+    row = read(Item.id.label('a_ b'), Item.n.label('a _b'))
+    assert not hasattr(row, 'a__b')
+    assert tuple(row) == (1, 4)
+    assert read('id AS `user id`').user_id == 1
+
+
+def test_legacy_join_allows_unambiguous_case_variant(client):
+    client.execute("INSERT INTO items VALUES (2, 7, 'blue')")
+    for field in ('ITEMS.id', 'Items.*'):
+        query = Query(Item, client).join('items AS rhs', 'items.id + 1 = rhs.id')
+        assert query.select(field).one().id == 1
+
+
+@pytest.mark.parametrize('target', ['items AS ITEMS', '(SELECT * FROM items) AS ITEMS'])
+def test_legacy_case_variant_requires_an_unambiguous_root(client, target):
+    query = Query(Item, client).join(target, 'items.id + 1 = ITEMS.id').select('ITEMS.id')
+    from types import SimpleNamespace
+
+    # A derived alias can report the physical root table on both sides.
+    query._execute = lambda *args: SimpleNamespace(columns=['id'], rows=[(2,)], _matrixone_sources=[('items', 'id')])
+    with pytest.raises(ValueError, match='JOIN'):
+        query.one()

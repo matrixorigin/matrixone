@@ -234,6 +234,17 @@ def _source_columns(qualifier, sources, raw_names):
     return ([], True) if winner is None else (list(winner.c), False)
 
 
+def _root_qualifier(qualifier, root, joins):
+    if not qualifier:
+        return False
+    name = qualifier[-1]
+    if name == root:
+        return True
+    # A case variant is safe only if no visible or opaque JOIN can own it.
+    folded = root.lower()
+    return name.lower() == folded and all(join and join[1].lower() != folded for join in joins)
+
+
 def _align(columns, names, dialect):
     """Use order if verified, otherwise only uniquely attributable names."""
     if [col.name for col in columns] == list(names):
@@ -294,7 +305,7 @@ class Projection:
             for slot, name in zip(slots, names)
         ]
 
-    def attributes(self, names, model, mapped, sources=None, *, joined=False, reserved=()):
+    def attributes(self, names, model, mapped, sources=None, *, joins=(), reserved=()):
         """Map legacy rows to physical columns or explicitly named properties."""
         table = model.__table__
         physical = {name: key for key, name in mapped.items()}
@@ -317,7 +328,7 @@ class Projection:
             origin = sources[index] if sources is not None else None
             name = field.storage_name(label, origin, reserved)
             # Derived self-joins can report the root table on both sides.
-            if joined and (not field.qualifier or field.qualifier[-1] != table.name):
+            if joins and not _root_qualifier(field.qualifier, table.name, joins):
                 raise ValueError('JOIN projections require root-qualified fields or explicit aliases')
             if origin and origin[0] and origin[0].lower() != table.name.lower():
                 raise ValueError('Cannot map unverified column origin. Use an explicit alias.')
@@ -336,8 +347,25 @@ class Projection:
 class RowData:
     """Preserve positional values, including duplicate result labels."""
 
-    def __init__(self, values, labels):
+    @classmethod
+    def from_rows(cls, rows, labels):
+        # Keep exact labels authoritative. Offer legacy dot access only
+        # when one distinct label maps to an otherwise unused spelling.
+        if not any(' ' in label for label in labels):
+            return [cls(row, labels) for row in rows]
+        names = set(labels)
+        aliases = {}
+        for name in names:
+            alias = name.replace(' ', '_')
+            if alias not in names and alias != '_values':
+                aliases[alias] = name if alias not in aliases else None
+        pairs = [(alias, name) for alias, name in aliases.items() if name is not None]
+        return [cls(row, labels, pairs) for row in rows]
+
+    def __init__(self, values, labels, aliases=()):
         self.__dict__.update(zip(labels, values))
+        for alias, name in aliases:
+            self.__dict__[alias] = self.__dict__[name]
         self._values = values
 
     def __getitem__(self, index):

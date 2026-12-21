@@ -129,7 +129,23 @@ def sql_literal(value):
         return 'NULL'
     if isinstance(value, (bool, np.bool_)):
         return '1' if value else '0'
+    # Render the stored number, never a subclass's display text (e.g. IntEnum).
+    # Retain NumPy precision rather than widening a float32 to Python float.
+    if isinstance(value, (np.integer, np.floating)):
+        if isinstance(value, np.timedelta64):
+            raise TypeError('Unsupported SQL parameter type: timedelta64')
+        value = value.dtype.type(value)
+        if isinstance(value, np.floating) and not np.isfinite(value):
+            raise ValueError('Non-finite SQL numeric parameters are unsupported')
+        return str(value)
+    if isinstance(value, int):
+        return int.__repr__(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError('Non-finite SQL numeric parameters are unsupported')
+        return float.__repr__(value)
     if isinstance(value, Decimal):
+        value = Decimal(value)
         if not value.is_finite():
             raise ValueError('Non-finite SQL numeric parameters are unsupported')
         parts = value.as_tuple()
@@ -141,12 +157,6 @@ def sql_literal(value):
         # Scientific notation is a floating-point token in MatrixOne SQL.
         # Preserve exact decimal comparison/storage without context rounding.
         return format(value, 'f')
-    if isinstance(value, (int, float, np.integer, np.floating)):
-        if isinstance(value, (float, np.floating)):
-            finite = np.isfinite(value) if isinstance(value, np.floating) else math.isfinite(value)
-            if not finite:
-                raise ValueError('Non-finite SQL numeric parameters are unsupported')
-        return str(value)
     if isinstance(value, (bytes, bytearray, memoryview)):
         return "X'%s'" % bytes(value).hex()
     if isinstance(value, timedelta):

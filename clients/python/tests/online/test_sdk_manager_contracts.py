@@ -629,6 +629,14 @@ async def test_branch_merge_and_pick_outside_session(client, async_client, kind)
         client.execute(f'INSERT INTO {src} VALUES (3,30),(4,40)')
         await resolve(owner.branch.pick(src, dst, [3]))
         assert client.execute(f'SELECT * FROM {dst} ORDER BY id').rows == [(1, 10), (2, 20), (3, 30)]
+
+        class DisplayInt(int):
+            def __str__(self):
+                return '1.00'
+
+        client.execute(f'UPDATE {dst} SET v=0')
+        await resolve(owner.branch.pick(src, dst, [DisplayInt(2)], 'accept'))
+        assert client.execute(f'SELECT * FROM {dst} ORDER BY id').rows == [(1, 0), (2, 20), (3, 0)]
         assert (await resolve(owner.execute('SELECT 1'))).scalar() == 1
     finally:
         for table in (src, dst):

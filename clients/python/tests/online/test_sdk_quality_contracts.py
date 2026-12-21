@@ -667,6 +667,10 @@ async def test_projection_identity_with_colliding_names(client, async_client):
                 row = await row
             assert tuple(row) == (1, 1, 104, 111, 1, 4)
             assert (row.k, row.num, row.score) == (1, 4, 111)
+            row = owner.query(Left).select(Left.key.label("user id")).first()
+            if inspect.isawaitable(row):
+                row = await row
+            assert getattr(row, "user id") == row.user_id == 1
             row = owner.query(Left).select("id AS `a b`, n AS a_b", score).first()
             if inspect.isawaitable(row):
                 row = await row
@@ -751,6 +755,12 @@ def test_legacy_projection_uses_root_identity_and_explicit_labels(client):
                     grouped = Query(Root, owner).select(field, sa.func.count(Root.n).label('n')).group_by('id')
                     assert sorted((row.id, row.n) for row in grouped.all()) == [(1, 1), (2, 1)]
                 assert joined(owner).count() == 1
+                # In case-sensitive sessions the server rejects the uppercase
+                # qualifier before the SDK can inspect any cursor metadata.
+                mode = int(owner.execute('SELECT @@lower_case_table_names').scalar())
+                qualifier = table.upper() if mode == 1 else table
+                for field in (f'{qualifier}.id', f'{qualifier}.*'):
+                    assert joined(owner).select(field).one().id == 1
                 assert joined(owner).select(Root.id).scalar() == 1
                 row = joined(owner).one()
                 assert (row.id, row.n) == (1, 4)
