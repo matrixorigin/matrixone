@@ -100,7 +100,13 @@ func (k *rowKeys) insertWide(vecs []*vector.Vector, start, n int, inserted *bitm
 	return k.set.settle(k.set.insertBatch(n, hash, nil, start, inserted))
 }
 
-func (k *rowKeys) size() int64 { return k.set.size() }
+func (k *rowKeys) size() int64 {
+	size := k.set.size()
+	for _, hasher := range k.hashers {
+		size += hasher.Size()
+	}
+	return size
+}
 
 func (k *rowKeys) free() {
 	k.set.free()

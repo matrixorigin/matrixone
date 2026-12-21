@@ -56,6 +56,12 @@ func testSplitKeys(t *testing.T, oids []types.T, splitRows int) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
 	arg.ctr.dedupWorkers, arg.ctr.splitRows = 4, splitRows
+	// Stop the workers of a split set when an assertion fails.
+	defer func() {
+		if t.Failed() {
+			arg.Free(proc, false, nil)
+		}
+	}()
 	rnd := rand.New(rand.NewSource(1))
 	// The second execution must not remember the rows of the first.
 	for range 2 {
@@ -158,6 +164,11 @@ func TestStateSetErrors(t *testing.T) {
 
 	set, err := newStateSet(newTable, sc, 4, 1000)
 	require.NoError(t, err)
+	defer func() {
+		if t.Failed() {
+			set.free()
+		}
+	}()
 	news, err := insert(set, 300, hash)
 	require.NoError(t, err)
 	require.Equal(t, 300, news)
@@ -238,6 +249,11 @@ func TestMergeCTEDistinctRepeatedRowsKeepTableSmall(t *testing.T) {
 				proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 				arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
 				arg.ctr.dedupWorkers, arg.ctr.splitRows = 4, splitRows
+				defer func() {
+					if t.Failed() {
+						arg.Free(proc, false, nil)
+					}
+				}()
 				require.NoError(t, arg.Prepare(proc))
 				bat := batch.NewWithSize(len(oids))
 				for c, oid := range oids {
@@ -265,7 +281,11 @@ func TestMergeCTEDistinctRepeatedRowsKeepTableSmall(t *testing.T) {
 					require.Greater(t, arg.ctr.keys.size(), tableSize)
 				} else {
 					require.Equal(t, 1, tables)
-					require.Equal(t, tableSize, arg.ctr.keys.size())
+					var hashing int64
+					if keys, ok := arg.ctr.keys.(*rowKeys); ok {
+						hashing = keys.hashers[0].Size()
+					}
+					require.Equal(t, tableSize+hashing, arg.ctr.keys.size())
 				}
 				bat.Clean(proc.Mp())
 				arg.Free(proc, false, nil)
@@ -295,6 +315,12 @@ func TestRowKeysHashAloneFreesHashers(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
 	arg.ctr.dedupWorkers, arg.ctr.splitRows = 4, 1
+	// Stop the workers of a split set when an assertion fails.
+	defer func() {
+		if t.Failed() {
+			arg.Free(proc, false, nil)
+		}
+	}()
 	require.NoError(t, arg.Prepare(proc))
 	bat := batch.NewWithSize(1)
 	bat.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
@@ -306,6 +332,13 @@ func TestRowKeysHashAloneFreesHashers(t *testing.T) {
 	require.NoError(t, err)
 	keys := arg.ctr.keys.(*rowKeys)
 	require.Len(t, keys.hashers, 4)
+	// The memory reported counts the workers' hashing scratch.
+	scratch := int64(0)
+	for _, hasher := range keys.hashers {
+		require.Positive(t, hasher.Size())
+		scratch += hasher.Size()
+	}
+	require.Equal(t, keys.set.size()+scratch, keys.size())
 	hashers := keys.hashers[:4]
 	keys.set.alone()
 	require.Len(t, keys.hashers, 1)

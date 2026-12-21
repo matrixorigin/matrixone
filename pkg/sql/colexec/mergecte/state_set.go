@@ -156,11 +156,20 @@ func (s *stateSet[S]) settle(changed bool, err error) (bool, error) {
 	case changed:
 		return false, err
 	}
+	s.goNarrow()
+	return true, nil
+}
+
+// goNarrow makes the set insert UnitLimit rows at a time from now on, and
+// frees what inserting on all workers held. It reports whether it freed
+// anything.
+func (s *stateSet[S]) goNarrow() bool {
+	held := !s.narrow && (len(s.tables) > 1 || !s.hashAlone)
 	s.narrow = true
 	s.alone()
 	s.stopCrew()
 	s.freeScratch()
-	return true, nil
+	return held
 }
 
 // alone makes the set hash on one worker from now on, and releases what the
@@ -181,6 +190,26 @@ func (s *stateSet[S]) insertChunk(states []S, take []int64, start int, inserted 
 	if len(s.tables) == 1 {
 		return insertNew(s.tables[0], states, take, s.values[:len(states)], start, inserted)
 	}
+	keys := s.keys()
+	err := s.insertParts(states, take, start, inserted)
+	if err != nil && s.keys() == keys && s.goNarrow() {
+		// What inserting on all workers held may be what the tables need.
+		err = s.insertParts(states, take, start, inserted)
+	}
+	return err
+}
+
+// keys is the number of keys in the tables.
+func (s *stateSet[S]) keys() uint64 {
+	var keys uint64
+	for _, table := range s.tables {
+		keys += table.cardinality()
+	}
+	return keys
+}
+
+// insertParts is insertChunk on several tables.
+func (s *stateSet[S]) insertParts(states []S, take []int64, start int, inserted *bitmap.Bitmap) error {
 	// Put the rows of each table together, in their order.
 	var next [maxDedupWorkers + 1]int
 	parts := s.chunkParts[:len(states)]
@@ -243,8 +272,10 @@ func (s *stateSet[S]) insertBatch(n int, hash hashRows[S], take []int64, start i
 		return false, err
 	}
 	s.locateTables()
+	keys := s.keys()
 	if err := s.run(true, func(p int) error { return s.insertTable(p, n) }); err != nil {
-		return true, err
+		// A table that failed to grow did not change.
+		return s.keys() != keys, err
 	}
 	for p := range s.tables {
 		for _, row := range s.rows[s.parts[p] : s.parts[p]+s.news[p]] {
@@ -417,6 +448,7 @@ func (s *stateSet[S]) splitTables(n int) (err error) {
 // and frees the split tables, workers and buffers. The set stays on one table.
 func (s *stateSet[S]) undoSplit() {
 	s.stopCrew()
+	s.alone()
 	for _, table := range s.tables {
 		if table != nil {
 			table.free()

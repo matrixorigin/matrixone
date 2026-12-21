@@ -126,24 +126,25 @@ func (k *packedKeys) insertWide(vecs []*vector.Vector, start, n int, inserted *b
 		}
 		findNulls(vecs, start, k.batchHasNull[:n], k.batchNoNull[:n])
 		take = k.batchNoNull[:n]
+		// The rows with a NULL go first, UnitLimit at a time, before the
+		// set's tables change: should one of them fail, the batch can be
+		// inserted again in chunks, which finds the NULL keys already in,
+		// and their rows already marked.
+		for i := 0; i < n; i += hashmap.UnitLimit {
+			hasNull := k.batchHasNull[i:min(n, i+hashmap.UnitLimit)]
+			if !slices.Contains(hasNull, 1) {
+				continue
+			}
+			if err := k.insertNulls(vecs, start+i, hasNull, inserted); err != nil {
+				return k.set.settle(false, err)
+			}
+		}
 	}
 	pack := func(_, from, to int, states [][3]uint64) error {
 		packStates(states[:to-from], vecs, start+from)
 		return nil
 	}
-	if retry, err := k.set.settle(k.set.insertBatch(n, pack, take, start, inserted)); retry || err != nil || take == nil {
-		return retry, err
-	}
-	for i := 0; i < n; i += hashmap.UnitLimit {
-		hasNull := k.batchHasNull[i:min(n, i+hashmap.UnitLimit)]
-		if !slices.Contains(hasNull, 1) {
-			continue
-		}
-		if err := k.insertNulls(vecs, start+i, hasNull, inserted); err != nil {
-			return false, err
-		}
-	}
-	return false, nil
+	return k.set.settle(k.set.insertBatch(n, pack, take, start, inserted))
 }
 
 // packStates writes the packed keys of the rows of vecs from start to states.
