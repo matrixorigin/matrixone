@@ -37,7 +37,7 @@ func TestWriteDecimalResult(t *testing.T) {
 		cmd  CommandType
 		head []byte // of a row packet: the OK byte and the NULL bitmap
 		null []byte
-		// The binary encoder allocates one NULL bitmap for each row.
+		// The binary encoder allocates once for each row, for its first byte.
 		allocsPerRow float64
 	}{
 		{name: "text", cmd: COM_QUERY, null: []byte{0xfb}},
@@ -52,11 +52,15 @@ func TestWriteDecimalResult(t *testing.T) {
 			setSessionAlloc("", NewLeakCheckAllocator())
 			setPu("", pu)
 			conn := &prepareResponseCaptureConn{}
-			ioses, err := NewIOSession(conn, pu, "")
+			allocator := NewLeakCheckAllocator()
+			t.Cleanup(func() { require.True(t, allocator.CheckBalance()) })
+			ioses, err := NewIOSessionWithOptions(conn, pu, "", WithIOSessionAllocator(allocator))
 			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, ioses.Close()) })
 			proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
 			t.Cleanup(proto.Close)
 			ses := NewSession(context.Background(), "", proto, nil)
+			t.Cleanup(ses.Close)
 			ses.SetCmd(tc.cmd)
 			proto.ses = ses
 
@@ -72,6 +76,7 @@ func TestWriteDecimalResult(t *testing.T) {
 			t.Cleanup(func() {
 				bat.Clean(mp)
 				require.Zero(t, mp.CurrNB())
+				mpool.DeleteMPool(mp)
 			})
 			for i, typ := range colTypes {
 				col := new(MysqlColumn)
