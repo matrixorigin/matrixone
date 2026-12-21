@@ -79,6 +79,7 @@ func TestPrepare(t *testing.T) {
 func TestMergeCTEDistinctFiltersAcrossBatchesAndReset(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+	stopWorkersOnFailure(t, arg)
 	analyzer := process.NewAnalyzer(0, false, false, "merge cte distinct test")
 
 	first := makeMergeCTEDistinctBatch(
@@ -831,6 +832,7 @@ func TestMergeCTEDistinctPacksNewRows(t *testing.T) {
 	const batches, rows, newRows = 300, 4096, 40
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+	stopWorkersOnFailure(t, arg)
 	require.NoError(t, arg.Prepare(proc))
 	values := func(from func(i int) int64) *batch.Batch {
 		bat := batch.NewWithSize(1)
@@ -892,6 +894,7 @@ func TestMergeCTEDistinctSkipsDuplicateAnchorBatch(t *testing.T) {
 		makeMergeCTEDistinctBatch(t, proc, []int64{1, 2}, []string{"a", "b"}, []bool{false, false}),
 	}
 	arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+	stopWorkersOnFailure(t, arg)
 	arg.AppendChild(colexec.NewMockOperator().WithBatchs(batches))
 	arg.AppendChild(colexec.NewMockOperator())
 	require.NoError(t, arg.Prepare(proc))
@@ -941,4 +944,15 @@ func setKeys[S state](set *stateSet[S]) uint64 {
 		count += table.cardinality()
 	}
 	return count
+}
+
+// stopWorkersOnFailure stops the workers of the operator's key set when the
+// test fails, which may end it before the operator is freed.
+func stopWorkersOnFailure(tb testing.TB, arg *MergeCTE) {
+	tb.Cleanup(func() {
+		if tb.Failed() && arg.ctr.keys != nil {
+			arg.ctr.keys.free()
+			arg.ctr.keys = nil
+		}
+	})
 }

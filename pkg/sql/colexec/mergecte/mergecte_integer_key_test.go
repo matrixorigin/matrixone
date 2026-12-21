@@ -54,6 +54,7 @@ func testIntegerKey[T comparable](t *testing.T, oid types.T, values []T) {
 	t.Run(oid.String(), func(t *testing.T) {
 		proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 		arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+		stopWorkersOnFailure(t, arg)
 		rnd := rand.New(rand.NewSource(1))
 		// The second execution must not remember the rows of the first.
 		for range 2 {
@@ -136,6 +137,7 @@ func TestMergeCTEDistinctOtherKeys(t *testing.T) {
 	} {
 		proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 		arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+		stopWorkersOnFailure(t, arg)
 		require.NoError(t, arg.Prepare(proc))
 		bat := batch.NewWithSize(len(oids))
 		for i, oid := range oids {
@@ -178,6 +180,7 @@ func BenchmarkMergeCTEDistinctIntegerKey(b *testing.B) {
 		}
 		b.Run(name, func(b *testing.B) {
 			arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+			stopWorkersOnFailure(b, arg)
 			arg.ctr.dedupWorkers = workers
 			for range b.N {
 				require.NoError(b, arg.Prepare(proc))

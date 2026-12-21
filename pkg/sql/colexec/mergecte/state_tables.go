@@ -36,6 +36,8 @@ type stateTable[S state] interface {
 	insert(take []int64, states []S, values []uint64) error
 	// reserve makes room for n more keys.
 	reserve(n uint64) error
+	// setLoadScale makes the table one of scale that share their keys.
+	setLoadScale(scale uint64)
 	// each calls f with the state of every key, until f fails.
 	each(f func(*S) error) error
 	cardinality() uint64
@@ -51,6 +53,8 @@ func (t stringTable) insert(take []int64, states [][3]uint64, values []uint64) e
 }
 
 func (t stringTable) reserve(n uint64) error { return t.t.ResizeOnDemand(n) }
+
+func (t stringTable) setLoadScale(scale uint64) { t.t.SetLoadScale(scale) }
 
 func (t stringTable) each(f func(*[3]uint64) error) error {
 	var it hashtable.StringHashMapIterator
@@ -79,6 +83,8 @@ func (t intTable) insert(take []int64, states []uint64, values []uint64) error {
 }
 
 func (t intTable) reserve(n uint64) error { return t.t.ResizeOnDemand(int(n)) }
+
+func (t intTable) setLoadScale(scale uint64) { t.t.SetLoadScale(scale) }
 
 func (t intTable) each(f func(*uint64) error) error {
 	var it hashtable.Int64HashMapIterator
@@ -123,17 +129,16 @@ func stateBytes[S state]() int64 {
 // take, and marks the new ones in inserted, at start + their index.
 func insertNew[S state](table stateTable[S], states []S, take []int64, values []uint64, start int, inserted *bitmap.Bitmap) error {
 	next := table.cardinality()
-	if err := insertChunks(table, take, states, values); err != nil {
-		return err
-	}
-	// Within the rows, a new key gets the next number.
-	for i, value := range values {
+	done, err := insertChunks(table, take, states, values)
+	// Within the rows, a new key gets the next number. The rows of the
+	// chunks that went in are marked even when a later one failed.
+	for i, value := range values[:done] {
 		if (take == nil || take[i] != 0) && value > next {
 			next++
 			inserted.Add(uint64(start + i))
 		}
 	}
-	return nil
+	return err
 }
 
 // scratch allocates the buffers that grow with the batches, charged to the
@@ -164,8 +169,9 @@ func freeScratch[T any](sc scratch, s *[]T) {
 }
 
 // insertChunks inserts states as table.insert does, UnitLimit at a time, so
-// that a table grows for the new keys of a batch and not for its rows.
-func insertChunks[S state](table stateTable[S], take []int64, states []S, values []uint64) error {
+// that a table grows for the new keys of a batch and not for its rows. It
+// returns how many states it inserted: a chunk goes in whole or not at all.
+func insertChunks[S state](table stateTable[S], take []int64, states []S, values []uint64) (int, error) {
 	for i := 0; i < len(states); i += hashmap.UnitLimit {
 		end := min(len(states), i+hashmap.UnitLimit)
 		var chunk []int64
@@ -173,8 +179,8 @@ func insertChunks[S state](table stateTable[S], take []int64, states []S, values
 			chunk = take[i:end]
 		}
 		if err := table.insert(chunk, states[i:end], values[i:end]); err != nil {
-			return err
+			return i, err
 		}
 	}
-	return nil
+	return len(states), nil
 }

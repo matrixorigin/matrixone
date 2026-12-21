@@ -81,6 +81,7 @@ func TestMergeCTEDistinctPackedKeys(t *testing.T) {
 		t.Run(fmt.Sprint(oids), func(t *testing.T) {
 			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 			arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+			stopWorkersOnFailure(t, arg)
 			rnd := rand.New(rand.NewSource(1))
 			// The second execution must not remember the rows of the first.
 			for range 2 {
@@ -154,6 +155,7 @@ func TestMergeCTEDistinctPackedKeys(t *testing.T) {
 func TestMergeCTEDistinctWideNullableKeys(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+	stopWorkersOnFailure(t, arg)
 	require.NoError(t, arg.Prepare(proc))
 	const columns = 10
 	type cell struct {
@@ -249,6 +251,7 @@ func BenchmarkMergeCTEDistinctPairs(b *testing.B) {
 				}
 				b.Run(name, func(b *testing.B) {
 					arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+					stopWorkersOnFailure(b, arg)
 					arg.ctr.dedupWorkers = workers
 					for range b.N {
 						require.NoError(b, arg.Prepare(proc))

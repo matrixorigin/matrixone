@@ -41,7 +41,9 @@ func newIntKeys(proc *process.Process, ctr *container) (*intKeys, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &intKeys{set: set, scratch: sc}, nil
+	k := &intKeys{set: set, scratch: sc}
+	set.onNarrow = func() { freeScratch(k.scratch, &k.batchNotNull) }
+	return k, nil
 }
 
 // insert adds the n rows of vecs from start and marks the new ones in inserted.
@@ -55,12 +57,8 @@ func (k *intKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.B
 		return nil
 	}
 	nulls := !vec.IsConst() && vec.GetNulls().Any()
-	if k.set.wide(n) {
-		if retry, err := k.insertWide(vec, nulls, start, n, inserted); !retry {
-			return err
-		}
-		// The set no longer inserts on all workers.
-		freeScratch(k.scratch, &k.batchNotNull)
+	if k.set.wide(n) && !k.set.settle(k.insertWide(vec, nulls, start, n, inserted)) {
+		return nil
 	}
 	for i := 0; i < n; i += hashmap.UnitLimit {
 		m := min(n-i, hashmap.UnitLimit)
@@ -78,13 +76,12 @@ func (k *intKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.B
 	return nil
 }
 
-// insertWide adds the rows on all workers of the set at once, and reports
-// whether they are to be inserted again UnitLimit at a time.
-func (k *intKeys) insertWide(vec *vector.Vector, nulls bool, start, n int, inserted *bitmap.Bitmap) (bool, error) {
+// insertWide adds the rows on all workers of the set at once.
+func (k *intKeys) insertWide(vec *vector.Vector, nulls bool, start, n int, inserted *bitmap.Bitmap) error {
 	var take []int64
 	if nulls {
 		if err := growScratch(k.scratch, &k.batchNotNull, n); err != nil {
-			return k.set.settle(false, err)
+			return err
 		}
 		take = k.batchNotNull[:n]
 		k.findNulls(vec, start, take, inserted)
@@ -93,7 +90,7 @@ func (k *intKeys) insertWide(vec *vector.Vector, nulls bool, start, n int, inser
 		hashInts(states[:to-from], vec, start+from)
 		return nil
 	}
-	return k.set.settle(k.set.insertBatch(n, hash, take, start, inserted))
+	return k.set.insertBatch(n, hash, take, start, inserted)
 }
 
 // findNulls sets take to 0 for the rows of vec from start with NULL, 1 for

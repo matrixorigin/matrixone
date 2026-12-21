@@ -17,6 +17,7 @@ package mergecte
 import (
 	"fmt"
 	"math/rand"
+	"sync/atomic"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
@@ -140,10 +141,7 @@ func TestStateSetErrors(t *testing.T) {
 		var err error
 		wide := set.wide(n)
 		if wide {
-			var retry bool
-			if retry, err = set.settle(set.insertBatch(n, hash, nil, 0, &inserted)); retry {
-				wide = false
-			}
+			wide = !set.settle(set.insertBatch(n, hash, nil, 0, &inserted))
 		}
 		if !wide {
 			for i := 0; i < n && err == nil; i += 256 {
@@ -211,7 +209,7 @@ func TestStateSetErrors(t *testing.T) {
 	set, err = newStateSet(newTable, sc, 4, 1)
 	require.NoError(t, err)
 	released := 0
-	set.onHashAlone = func() { released++ }
+	set.onHashAlone = func() bool { released++; return true }
 	news, err = insert(set, 4096, hash)
 	require.NoError(t, err)
 	require.Equal(t, 4096, news)
@@ -353,4 +351,78 @@ func TestRowKeysHashAloneFreesHashers(t *testing.T) {
 	arg.Release()
 	proc.Free()
 	require.Zero(t, proc.Mp().CurrNB())
+}
+
+// failingTable fails its insert number fail, counted down from all of its
+// kind; a failed insert changes nothing.
+type failingTable struct {
+	stateTable[uint64]
+	fail *atomic.Int64
+}
+
+func (t failingTable) insert(take []int64, states []uint64, values []uint64) error {
+	if t.fail.Add(-1) == 0 {
+		return moerr.NewInternalErrorNoCtx("table cannot grow")
+	}
+	return t.stateTable.insert(take, states, values)
+}
+
+// When a table fails in the middle of a batch on all workers, the rows of the
+// keys that went in are marked, and the batch goes in again in chunks, which
+// marks the others: every new key once.
+func TestStateSetPartialBatchRetries(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	sc := scratch{mp: mp, allocation: &colexec.SetOperationAllocation{}}
+	var fail atomic.Int64
+	newTable := func() (stateTable[uint64], error) {
+		table := &hashtable.Int64HashMap{}
+		if err := table.Init(mp); err != nil {
+			return nil, err
+		}
+		return failingTable{intTable{table}, &fail}, nil
+	}
+	set, err := newStateSet(newTable, sc, 4, 1)
+	require.NoError(t, err)
+	defer set.free()
+	var inserted bitmap.Bitmap
+	require.NoError(t, inserted.InitWithSize(8192, mp))
+	defer inserted.Free()
+	// Keys from..from+8191, the first half seen before.
+	hashFrom := func(from int) hashRows[uint64] {
+		return func(_, lo, hi int, states []uint64) error {
+			for i := lo; i < hi; i++ {
+				states[i-lo] = mix64(uint64(from + i))
+			}
+			return nil
+		}
+	}
+	require.True(t, set.wide(8192))
+	require.False(t, set.settle(set.insertBatch(8192, hashFrom(0), nil, 0, &inserted)))
+	require.Equal(t, 8192, inserted.Count())
+
+	inserted.Clear()
+	// Some tables take a chunk or more before one fails.
+	fail.Store(6)
+	require.True(t, set.wide(8192))
+	require.True(t, set.settle(set.insertBatch(8192, hashFrom(4096), nil, 0, &inserted)))
+	require.True(t, set.narrow)
+	partial := inserted.Count()
+	require.Less(t, partial, 4096)
+	hash := hashFrom(4096)
+	for i := 0; i < 8192; i += 256 {
+		var states [256]uint64
+		require.NoError(t, hash(0, i, i+256, states[:]))
+		require.NoError(t, set.insertChunk(states[:], nil, i, &inserted))
+	}
+	require.Equal(t, 4096, inserted.Count())
+	for i := range 4096 {
+		require.False(t, inserted.Contains(uint64(i)))
+		require.True(t, inserted.Contains(uint64(4096+i)))
+	}
+	keys := uint64(0)
+	for _, table := range set.tables {
+		keys += table.cardinality()
+	}
+	require.Equal(t, uint64(8192+4096), keys)
 }

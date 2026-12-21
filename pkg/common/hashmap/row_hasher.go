@@ -70,9 +70,9 @@ func EncodesInPlace(vecs []*vector.Vector) bool {
 	return true
 }
 
-// Size is the memory of the key scratch.
+// Size is the memory of the scratch.
 func (h *RowHasher) Size() int64 {
-	return int64(cap(h.itr.keyBuffer))
+	return int64(StrIteratorCapacity(&h.itr))
 }
 
 // Free releases the key scratch.

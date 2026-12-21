@@ -42,6 +42,8 @@ type Int64HashMap struct {
 
 	version uint64
 	admit   ResizeAdmission
+	// loadScale, when above 1, see SetLoadScale.
+	loadScale uint64
 
 	// hugePages maps cell blocks that fill whole huge pages on them; see
 	// UseHugePages.
@@ -179,6 +181,7 @@ func (ht *Int64HashMap) InitWithAllocation(
 	ht.blockCellCntBits = kInitialCellCntBits
 	ht.cellCntMask = kInitialCellCnt - 1
 	ht.elemCnt = 0
+	ht.loadScale = 0
 	ht.cellCnt = kInitialCellCnt
 	ht.version = 0
 
@@ -654,14 +657,17 @@ func (ht *Int64HashMap) SetResizeAdmission(admit ResizeAdmission) { ht.admit = a
 
 // PlanResize computes growth accounting without allocating or changing the map.
 func (ht *Int64HashMap) PlanResize(cnt uint64) ResizePlan {
-	return newResizePlan(ht.elemCnt, cnt, ht.cellCnt, ht.blockCellCnt(),
+	return newScaledResizePlan(ht.elemCnt, cnt, ht.cellCnt, ht.blockCellCnt(),
 		uint64(len(ht.cells)), intCellSize,
-		maxIntCellCntPerBlock, ht.version)
+		maxIntCellCntPerBlock, ht.version, ht.loadScale)
 }
+
+// SetLoadScale is StringHashMap.SetLoadScale.
+func (ht *Int64HashMap) SetLoadScale(scale uint64) { ht.loadScale = scale }
 
 func (ht *Int64HashMap) ResizeOnDemand(cnt int) error {
 	additional := uint64(cnt)
-	if !resizeNeeded(ht.elemCnt, additional, ht.cellCnt, intCellSize) {
+	if !scaledResizeNeeded(ht.elemCnt, additional, ht.cellCnt, intCellSize, ht.loadScale) {
 		return nil
 	}
 	return ht.resizeOnDemand(additional)

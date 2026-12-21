@@ -46,7 +46,14 @@ func readerRemainingBytes(reader io.Reader) (int64, bool) {
 }
 
 func maxElemCnt(cellCnt, cellSize uint64) uint64 {
-	totalSize := cellCnt * cellSize
+	return scaledMaxElemCnt(cellCnt, cellSize, 1)
+}
+
+// scaledMaxElemCnt is maxElemCnt for one of scale tables that share their keys
+// evenly: it fills its cells as a table scale times its size would, so that
+// together they hold as many keys as one such table.
+func scaledMaxElemCnt(cellCnt, cellSize, scale uint64) uint64 {
+	totalSize := cellCnt * cellSize * max(scale, 1)
 	if totalSize < 64*MB {
 		return cellCnt / 2
 	} else if totalSize < 128*MB {

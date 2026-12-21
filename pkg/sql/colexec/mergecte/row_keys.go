@@ -38,30 +38,30 @@ func newRowKeys(proc *process.Process, ctr *container) (*rowKeys, error) {
 	newHasher := func() *hashmap.RowHasher { return ctr.allocation.NewRowHasher(proc) }
 	k := &rowKeys{set: set, newHasher: newHasher, hashers: []*hashmap.RowHasher{newHasher()}}
 	// Wide keys can hold more scratch than fits once on every worker.
-	set.onHashAlone = func() {
+	set.onHashAlone = func() bool {
+		freed := len(k.hashers) > 1
 		for i, hasher := range k.hashers[1:] {
 			hasher.Free()
 			k.hashers[1+i] = nil
 		}
 		k.hashers = k.hashers[:1]
+		return freed
 	}
 	return k, nil
 }
 
 // insert adds the n rows of vecs from start and marks the new ones in inserted.
 func (k *rowKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
-	if k.set.wide(n) {
-		if retry, err := k.insertWide(vecs, start, n, inserted); !retry {
-			return err
-		}
+	if k.set.wide(n) && !k.set.settle(k.insertWide(vecs, start, n, inserted)) {
+		return nil
 	}
 	// The hasher takes at most UnitLimit rows at a time.
 	for i := 0; i < n; i += hashmap.UnitLimit {
 		m := min(n-i, hashmap.UnitLimit)
 		states, err := k.hashers[0].HashStates(start+i, m, vecs)
-		if err != nil && len(k.hashers) > 1 {
-			// The other workers' scratch may hold what this one needs.
-			k.set.alone()
+		if err != nil && k.set.goNarrow() {
+			// What inserting on all workers held may be what this hasher
+			// needs.
 			states, err = k.hashers[0].HashStates(start+i, m, vecs)
 		}
 		if err != nil {
@@ -74,9 +74,8 @@ func (k *rowKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.B
 	return nil
 }
 
-// insertWide adds the rows on all workers of the set at once, and reports
-// whether they are to be inserted again UnitLimit at a time.
-func (k *rowKeys) insertWide(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) (bool, error) {
+// insertWide adds the rows on all workers of the set at once.
+func (k *rowKeys) insertWide(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
 	if !hashmap.EncodesInPlace(vecs) {
 		// Canonical values are made outside the scratch: one worker at a
 		// time.
@@ -97,7 +96,7 @@ func (k *rowKeys) insertWide(vecs []*vector.Vector, start, n int, inserted *bitm
 		}
 		return nil
 	}
-	return k.set.settle(k.set.insertBatch(n, hash, nil, start, inserted))
+	return k.set.insertBatch(n, hash, nil, start, inserted)
 }
 
 func (k *rowKeys) size() int64 {

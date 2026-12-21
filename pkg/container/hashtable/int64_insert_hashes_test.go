@@ -64,3 +64,35 @@ func TestInt64HashMapInsertHashes(t *testing.T) {
 	require.Equal(t, uint64(len(numbers)), ht.Cardinality())
 	require.NoError(t, ht.InsertHashes(nil, nil, nil))
 }
+
+// A table with a load scale fills its cells as a table that many times its
+// size would: eight tables of a sixteenth of the keys each fit in cells of
+// 16 MiB, at the load of a 128 MiB table, where one table alone would grow.
+func TestLoadScale(t *testing.T) {
+	const cells = 1 << 20
+	require.Equal(t, uint64(cells/2), scaledMaxElemCnt(cells, intCellSize, 1))
+	require.Equal(t, uint64(cells*3/4), scaledMaxElemCnt(cells, intCellSize, 8))
+	require.Equal(t, maxElemCnt(cells, strCellSize), scaledMaxElemCnt(cells, strCellSize, 0))
+
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	for _, scale := range []uint64{1, 8} {
+		ht := new(Int64HashMap)
+		require.NoError(t, ht.Init(mp))
+		ht.SetLoadScale(scale)
+		require.NoError(t, ht.ResizeOnDemand(cells*5/8))
+		want := uint64(cells)
+		if scale == 1 {
+			want *= 2
+		}
+		require.Equal(t, want, ht.cellCnt)
+		ht.Free()
+
+		st := new(StringHashMap)
+		require.NoError(t, st.Init(mp))
+		st.SetLoadScale(scale)
+		require.False(t, st.PlanResize(cells*5/8).Noop)
+		require.Equal(t, want, st.PlanResize(cells*5/8).TargetCellCount)
+		st.Free()
+	}
+}

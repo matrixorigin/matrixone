@@ -79,18 +79,17 @@ func newPackedKeys(proc *process.Process, ctr *container) (*packedKeys, error) {
 	if k.set, err = newStateSet(k.newTable, k.scratch, ctr.dedupWorkers, ctr.splitRows); err != nil {
 		return nil, err
 	}
+	k.set.onNarrow = func() {
+		freeScratch(k.scratch, &k.batchHasNull)
+		freeScratch(k.scratch, &k.batchNoNull)
+	}
 	return k, nil
 }
 
 // insert adds the n rows of vecs from start and marks the new ones in inserted.
 func (k *packedKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
-	if k.set.wide(n) {
-		if retry, err := k.insertWide(vecs, start, n, inserted); !retry {
-			return err
-		}
-		// The set no longer inserts on all workers.
-		freeScratch(k.scratch, &k.batchHasNull)
-		freeScratch(k.scratch, &k.batchNoNull)
+	if k.set.wide(n) && !k.set.settle(k.insertWide(vecs, start, n, inserted)) {
+		return nil
 	}
 	for i := 0; i < n; i += hashmap.UnitLimit {
 		m := min(n-i, hashmap.UnitLimit)
@@ -105,7 +104,13 @@ func (k *packedKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitma
 			return err
 		}
 		if withNull {
-			if err := k.insertNulls(vecs, start+i, k.hasNull[:m], inserted); err != nil {
+			err := k.insertNulls(vecs, start+i, k.hasNull[:m], inserted)
+			if err != nil && k.set.goNarrow() {
+				// What inserting on all workers held may be what the
+				// table needs; the chunk did not go in.
+				err = k.insertNulls(vecs, start+i, k.hasNull[:m], inserted)
+			}
+			if err != nil {
 				return err
 			}
 		}
@@ -113,30 +118,28 @@ func (k *packedKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitma
 	return nil
 }
 
-// insertWide adds the rows on all workers of the set at once, and reports
-// whether they are to be inserted again UnitLimit at a time.
-func (k *packedKeys) insertWide(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) (bool, error) {
+// insertWide adds the rows on all workers of the set at once.
+func (k *packedKeys) insertWide(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
 	var take []int64
 	if mayHaveNulls(vecs) {
 		if err := growScratch(k.scratch, &k.batchHasNull, n); err != nil {
-			return k.set.settle(false, err)
+			return err
 		}
 		if err := growScratch(k.scratch, &k.batchNoNull, n); err != nil {
-			return k.set.settle(false, err)
+			return err
 		}
 		findNulls(vecs, start, k.batchHasNull[:n], k.batchNoNull[:n])
 		take = k.batchNoNull[:n]
 		// The rows with a NULL go first, UnitLimit at a time, before the
-		// set's tables change: should one of them fail, the batch can be
-		// inserted again in chunks, which finds the NULL keys already in,
-		// and their rows already marked.
+		// set's tables change, so that the one table is still whole when
+		// one of them fails.
 		for i := 0; i < n; i += hashmap.UnitLimit {
 			hasNull := k.batchHasNull[i:min(n, i+hashmap.UnitLimit)]
 			if !slices.Contains(hasNull, 1) {
 				continue
 			}
 			if err := k.insertNulls(vecs, start+i, hasNull, inserted); err != nil {
-				return k.set.settle(false, err)
+				return err
 			}
 		}
 	}
@@ -144,7 +147,7 @@ func (k *packedKeys) insertWide(vecs []*vector.Vector, start, n int, inserted *b
 		packStates(states[:to-from], vecs, start+from)
 		return nil
 	}
-	return k.set.settle(k.set.insertBatch(n, pack, take, start, inserted))
+	return k.set.insertBatch(n, pack, take, start, inserted)
 }
 
 // packStates writes the packed keys of the rows of vecs from start to states.

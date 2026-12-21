@@ -90,6 +90,12 @@ func resizeShapeID(version, cells, blockCells, blocks uint64) uint64 {
 }
 
 func newResizePlan(elemCnt, additional, cellCnt, blockCellCnt, blockCount, cellSize, maxCellsPerBlock, version uint64) ResizePlan {
+	return newScaledResizePlan(elemCnt, additional, cellCnt, blockCellCnt, blockCount, cellSize, maxCellsPerBlock, version, 1)
+}
+
+// newScaledResizePlan is newResizePlan for a table with a load scale, see
+// scaledMaxElemCnt.
+func newScaledResizePlan(elemCnt, additional, cellCnt, blockCellCnt, blockCount, cellSize, maxCellsPerBlock, version, scale uint64) ResizePlan {
 	plan := ResizePlan{
 		CurrentCellCount:      cellCnt,
 		CurrentBlockCount:     blockCount,
@@ -111,7 +117,7 @@ func newResizePlan(elemCnt, additional, cellCnt, blockCellCnt, blockCount, cellS
 	plan.TargetCellCount = cellCnt
 	plan.TargetBlockCount = blockCount
 	plan.TargetBlockCellCount = blockCellCnt
-	plan.TargetMaxElemCount = maxElemCnt(cellCnt, cellSize)
+	plan.TargetMaxElemCount = scaledMaxElemCnt(cellCnt, cellSize, scale)
 	plan.ShapeID = resizeShapeID(version, cellCnt, blockCellCnt, blockCount)
 	plan.CurrentShapeID = plan.ShapeID
 	plan.TargetShapeID = plan.ShapeID
@@ -122,7 +128,7 @@ func newResizePlan(elemCnt, additional, cellCnt, blockCellCnt, blockCount, cellS
 		return plan
 	}
 	target := elemCnt + additional
-	currentMaxElemCnt := maxElemCnt(cellCnt, cellSize)
+	currentMaxElemCnt := scaledMaxElemCnt(cellCnt, cellSize, scale)
 	if additional == 0 || target <= currentMaxElemCnt {
 		plan.OldCellCount, plan.NewCellCount = cellCnt, cellCnt
 		plan.OldBlockCount, plan.NewBlockCount = blockCount, blockCount
@@ -134,14 +140,14 @@ func newResizePlan(elemCnt, additional, cellCnt, blockCellCnt, blockCount, cellS
 		plan.Invalid = true
 		return plan
 	}
-	newMaxElemCnt := maxElemCnt(newCellCnt, cellSize)
+	newMaxElemCnt := scaledMaxElemCnt(newCellCnt, cellSize, scale)
 	for newMaxElemCnt < target {
 		if newCellCnt > math.MaxUint64/2 {
 			plan.Invalid = true
 			return plan
 		}
 		newCellCnt <<= 1
-		newMaxElemCnt = maxElemCnt(newCellCnt, cellSize)
+		newMaxElemCnt = scaledMaxElemCnt(newCellCnt, cellSize, scale)
 	}
 	newAlloc, ok := checkedMultiply(newCellCnt, cellSize)
 	if !ok {
@@ -206,13 +212,15 @@ func checkedMultiply(a, b uint64) (uint64, bool) {
 	return a * b, true
 }
 
-func resizeNeeded(elemCnt, additional, cellCnt, cellSize uint64) bool {
+// scaledResizeNeeded reports whether a table with a load scale, see
+// scaledMaxElemCnt, must grow for additional keys.
+func scaledResizeNeeded(elemCnt, additional, cellCnt, cellSize, scale uint64) bool {
 	// Published tables never exceed their load limit: every insert calls this
 	// check before mutating elemCnt, and growth publishes a target sized for the
 	// complete incoming batch. Keeping that invariant here makes the no-growth
 	// path a single remaining-capacity comparison. The growth planner still
 	// validates elemCnt+additional overflow before allocating.
-	return additional > maxElemCnt(cellCnt, cellSize)-elemCnt
+	return additional > scaledMaxElemCnt(cellCnt, cellSize, scale)-elemCnt
 }
 
 func (p ResizePlan) matches(version, cellCnt, blockCellCnt, blockCount uint64) bool {
