@@ -579,3 +579,28 @@ func TestStageSkipsWideBatches(t *testing.T) {
 		bat.Clean(mp)
 	}
 }
+
+// A write whose fixed-width part is over the limit is refused before its
+// varlen values are read.
+func TestStageWriteSizeStopsAtFixedWidth(t *testing.T) {
+	mp := mpool.MustNewZero()
+	vec := vector.NewVec(types.T_varchar.ToType(), mp)
+	defer vec.Free(mp)
+	require.NoError(t, vector.AppendBytes(vec, make([]byte, 64), false, mp))
+	vec.CleanOnlyData()
+	src := vector.NewVec(types.T_varchar.ToType(), mp)
+	defer src.Free(mp)
+	require.NoError(t, vector.AppendBytes(src, nil, true, mp))
+	require.NoError(t, vec.Union(src, []int64{0}, mp))
+	// Its one row is NULL with a stale descriptor and a released area: any read
+	// of it would panic, so this also shows the bytes are never read.
+	dup, err := vec.Dup(mp)
+	require.NoError(t, err)
+	dup.GetNulls().Del(0)
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = dup
+	bat.SetRowCount(1)
+	defer bat.Clean(mp)
+	typeSize := types.T_varchar.ToType().TypeSize()
+	require.Equal(t, typeSize, stageWriteSize(bat, nil, 1, typeSize-1))
+}

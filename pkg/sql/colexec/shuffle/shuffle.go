@@ -589,6 +589,10 @@ func stageWriteSize(bat *batch.Batch, sels []int64, rows, limit int) int {
 	for _, vec := range bat.Vecs {
 		size += rows * vec.GetType().TypeSize()
 	}
+	if size > limit {
+		// Too large already: no need to look at its varlen values.
+		return size
+	}
 	for _, vec := range bat.Vecs {
 		if !vec.GetType().IsVarlen() {
 			continue
