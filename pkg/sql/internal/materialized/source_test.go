@@ -21,6 +21,7 @@ import (
 	"errors"
 	"math"
 	"os"
+	"reflect"
 	"sync"
 	"testing"
 
@@ -47,6 +48,8 @@ type testSpillBudget struct {
 	cap     [3]uint64
 	used    [3]uint64
 	account *mpool.AllocationAccount
+	// rejected, if set, receives one value for each rejected reservation.
+	rejected chan testBudgetKind
 }
 
 type testSpillReservation struct {
@@ -89,6 +92,9 @@ func (b *testSpillBudget) reserve(kind testBudgetKind, size uint64) (*testSpillR
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.used[kind] > b.cap[kind] || size > b.cap[kind]-b.used[kind] {
+		if b.rejected != nil {
+			b.rejected <- kind
+		}
 		return nil, errors.New("test spill budget exceeded")
 	}
 	b.used[kind] += size
@@ -454,6 +460,68 @@ func TestSharedMaterializedSourceBoundsTinyBatchMetadataWithSpill(t *testing.T) 
 	require.Zero(t, memory)
 	require.Zero(t, disk)
 	require.Zero(t, fd)
+	bat.Clean(mp)
+}
+
+// retainedSliceBytes is the backing memory of every slice the source holds.
+// It covers fields added later, which a list of names would miss.
+func retainedSliceBytes(source *Source) (total int) {
+	value := reflect.ValueOf(source).Elem()
+	for i := range value.NumField() {
+		if field := value.Field(i); field.Kind() == reflect.Slice {
+			total += field.Cap() * int(field.Type().Elem().Size())
+		}
+	}
+	return total
+}
+
+// Spilling is there to relieve memory pressure, so the source must not keep
+// anything per spilled record, whether one or several workers read it.
+func TestSharedMaterializedSourceRetainsNothingPerSpilledRecord(t *testing.T) {
+	const records, workers = 4096, 4
+	mp := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(mp)
+	bat := testInt64Batch(t, mp, 1)
+	inputMemory := mp.CurrNB()
+
+	source := newSource(2, sharedMaterializedSourceMaxBytes)
+	source.memoryBatchLimit = 1
+	budget := newTestSpillBudget(math.MaxUint64, math.MaxUint64, 1)
+	var retained int
+	for generation := range 2 { // the second one reuses the source
+		require.NoError(t, source.Begin(mp, budget.config(testSpillFactory(t.TempDir()))))
+		require.NoError(t, source.ShareReader(0, workers))
+		require.NoError(t, source.Append(bat))
+		require.NoError(t, source.Append(bat))
+		require.Equal(t, 1, source.spillBatchCount)
+		if generation == 0 {
+			retained = retainedSliceBytes(source)
+		}
+		memory, _, _ := budget.usage()
+		for range records - 1 {
+			require.NoError(t, source.Append(bat))
+		}
+		source.Finish(nil)
+		require.Equal(t, records, source.spillBatchCount)
+		require.Equal(t, retained, retainedSliceBytes(source))
+		memoryNow, _, _ := budget.usage()
+		require.Equal(t, memory, memoryNow)
+
+		total := 0
+		for worker := range workers + 1 {
+			values, err := readShared(source, worker/workers)
+			require.NoError(t, err)
+			total += len(values)
+			if worker < workers {
+				require.Equal(t, retained, retainedSliceBytes(source), "reading keeps one offset per reader")
+			}
+		}
+		require.Equal(t, 2*(records+1), total)
+		require.LessOrEqual(t, retainedSliceBytes(source), retained, "cleanup")
+		memoryNow, disk, fd := budget.usage()
+		require.Zero(t, memoryNow+disk+fd)
+		require.Equal(t, inputMemory, mp.CurrNB())
+	}
 	bat.Clean(mp)
 }
 
