@@ -126,11 +126,13 @@ func testIntegerKey[T comparable](t *testing.T, oid types.T, values []T) {
 }
 
 // Types whose equal values can differ in their bytes, or that are longer than
-// 8 bytes, and rows of several columns keep the table for any row.
+// 8 bytes, keep the table for any row, alone or with an integer, and so do
+// integers of more than 192 bits together.
 func TestMergeCTEDistinctOtherKeys(t *testing.T) {
 	for _, oids := range [][]types.T{
 		{types.T_float64}, {types.T_float32}, {types.T_varchar}, {types.T_char}, {types.T_decimal64}, {types.T_decimal128},
-		{types.T_int32, types.T_int32}, {types.T_int64, types.T_int64},
+		{types.T_int64, types.T_varchar}, {types.T_float64, types.T_int64},
+		{types.T_int64, types.T_int64, types.T_int64, types.T_int8},
 	} {
 		proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 		arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
