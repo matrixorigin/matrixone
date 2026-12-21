@@ -30,7 +30,7 @@ import (
 
 // newGraphTestCompiler returns a mock compiler whose default database "tpch"
 // holds the given ordinary base tables.
-func newGraphTestCompiler(t *testing.T, ddls ...string) *MockCompilerContext {
+func newGraphTestCompiler(t testing.TB, ddls ...string) *MockCompilerContext {
 	t.Helper()
 	mock := NewMockOptimizer(false, newPlanTestProcess(t))
 	for _, ddl := range ddls {
