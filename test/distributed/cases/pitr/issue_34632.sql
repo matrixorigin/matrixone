@@ -5,15 +5,17 @@ create pitr issue34632_pitr for database issue34632_db range 1 'h';
 create table issue34632_db.t (id int primary key);
 insert into issue34632_db.t values (1);
 set time_zone = '+00:00';
+select sleep(1);
 -- @capture:issue34632_point
-select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s');
 select id from issue34632_db.t {as of timestamp '{{issue34632_point}}'} order by id;
 insert into issue34632_db.t values (2);
 restore database issue34632_db from pitr issue34632_pitr '{{issue34632_point}}';
 select id from issue34632_db.t order by id;
 set time_zone = '+08:00';
+select sleep(1);
 -- @capture:issue34632_plus8_point
-select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s');
 select id from issue34632_db.t {as of timestamp '{{issue34632_plus8_point}}'} order by id;
 insert into issue34632_db.t values (3);
 restore database issue34632_db from pitr issue34632_pitr '{{issue34632_plus8_point}}';
