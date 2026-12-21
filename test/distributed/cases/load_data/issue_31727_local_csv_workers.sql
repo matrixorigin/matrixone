@@ -29,10 +29,10 @@ select count(*) as gzip_pairs from
 create table zstd_rows(k varchar(8), v varchar(16));
 -- A complete frame followed by a truncated second frame header fails the LOAD.
 set @zstd_recovery_marker = 'original session';
-load data infile '$resources/load_data/zipzstd/rows_zst_truncated_second_frame.csv.zst'
+load data infile '$resources/load_data/issue_31727/rows_zst_truncated_second_frame.csv.zst'
 into table zstd_rows fields terminated by ',' lines terminated by '\n' parallel 'true';
 select count(*) as rows_after_server_error from zstd_rows;
-load data local infile '$resources/load_data/zipzstd/rows_zst_truncated_second_frame.csv.zst'
+load data local infile '$resources/load_data/issue_31727/rows_zst_truncated_second_frame.csv.zst'
 into table zstd_rows fields terminated by ',' lines terminated by '\n' parallel 'true';
 -- @session:id=3&user=dump&password=111
 select count(*) as rows_after_local_error from issue_31727_local_csv_workers.zstd_rows;
