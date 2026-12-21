@@ -823,7 +823,7 @@ func sharedBudget(t *testing.T, limit uint64, anchor [][2]int64, held int, then 
 		for col := range bat.Vecs {
 			bat.Vecs[col] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
 			for _, row := range rows {
-				appendInteger(t, bat.Vecs[col], row[col], false, proc.Mp())
+				appendInteger(t, bat.Vecs[col], row[col], row[col] == nullPair, proc.Mp())
 			}
 		}
 		bat.SetRowCount(len(rows))
@@ -861,7 +861,8 @@ func sharedBudget(t *testing.T, limit uint64, anchor [][2]int64, held int, then 
 // account all but full: a unit of a known pair passes. 8,319 sources of four
 // targets each in 64 MiB, then 62.9 MB held: a known pair and a new source
 // pass, although the matrix is then sparse. A move that fits is still made:
-// one pair with about 40 KiB left, besides what the matrix takes, moves.
+// one pair with about 40 KiB left, besides what the matrix takes, moves. A
+// pair with a NULL in the account all but full passes.
 func TestMergeCTEBitMatrixMovesOnlyWhenTheMoveFits(t *testing.T) {
 	needExactHash(t)
 	dense := func(n int64) (rows [][2]int64) {
@@ -892,6 +893,14 @@ func TestMergeCTEBitMatrixMovesOnlyWhenTheMoveFits(t *testing.T) {
 	moved, err := sharedBudget(t, 64<<20, known, 64<<20-80<<10, known)
 	require.NoError(t, err)
 	require.True(t, moved)
+	// Pairs with a NULL only: packed keys still make the table of the pairs
+	// without one, which the move must count.
+	for _, pair := range [][2]int64{{nullPair, 0}, {0, nullPair}, {nullPair, nullPair}} {
+		for _, held := range []int{67038008, 67038009, 67040000} {
+			_, err := sharedBudget(t, 64<<20, [][2]int64{pair}, held, [][2]int64{pair})
+			require.NoError(t, err, "pair %v, held %d", pair, held)
+		}
+	}
 }
 
 // Eight sources over 8,192 targets, then sources of 40 high targets each, so

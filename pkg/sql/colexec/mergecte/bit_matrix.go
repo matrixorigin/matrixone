@@ -317,7 +317,8 @@ func (k *bitMatrix) moveFits() bool {
 // the rows, the scratch and the vectors of the replay, less the tables of the
 // numbering, which it frees first.
 func (k *bitMatrix) moveNeeds() int64 {
-	need := packedPeak(k.pairs-k.nullPairs) + packedPeak(k.nullPairs) +
+	// Packed keys always create the table of the pairs without NULL.
+	need := packedPeak(max(k.pairs-k.nullPairs, 1)) + packedPeak(k.nullPairs) +
 		4*int64(len(k.rows)) + 24*int64(len(k.blocks)+1) + replayBytes
 	for c := range k.columns {
 		if table := k.columns[c].table; table != nil {
