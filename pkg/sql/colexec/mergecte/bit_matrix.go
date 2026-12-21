@@ -15,7 +15,9 @@
 package mergecte
 
 import (
+	"cmp"
 	"math/bits"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
@@ -38,9 +40,11 @@ type keySet interface {
 
 const (
 	// bitMatrixFloor is the size up to which a bit matrix is kept however
-	// sparse it is: a search starts with few pairs over many numbers. With an
-	// allocation account it is at most a 64th of the account's limit.
+	// sparse it is: a search starts with few pairs over many numbers.
 	bitMatrixFloor = 1 << 20
+	// bitMatrixMinLimit is the least limit of an allocation account for a
+	// bit matrix, 64 times its floor. A statement gets at least this much.
+	bitMatrixMinLimit = 64 * bitMatrixFloor
 	// Rows are cut from blocks of 4 KiB, each block twice as large as the
 	// one before up to 1 MiB, so that there are few allocations.
 	firstBlockWords = 512
@@ -55,28 +59,29 @@ const (
 //
 // When the matrix with its numbering would take more than half the memory of
 // packed keys for the same pairs, as with many sources of a few targets each,
-// its pairs move to packed keys, which then take all later rows. So the move
-// needs at most half a table of packed keys more than packed keys alone, or
-// the floor below which the matrix is kept. Density alone does not decide: a
-// search over a few sources starts with few bits set in each row.
+// its pairs move to packed keys, which then take all later rows. The move
+// frees the numbering first and each block of rows once it is replayed, so it
+// needs about the values and a block more than packed keys alone. Density
+// alone does not decide: a search over a few sources starts with few bits set
+// in each row.
 type bitMatrix struct {
 	proc    *process.Process
 	ctr     *container
 	mp      *mpool.MPool
 	columns [2]numbering
-	// rows[a] holds the bits of row a. It is cut from the blocks allocated
-	// from mp, spare is what is left of the last one, and words is the size of
-	// all of them. A row that grows moves to a new place and leaves the old
-	// one unused.
-	rows   [][]uint64
-	blocks [][]uint64
-	spare  []uint64
-	words  int64
-	pairs  int64
+	// rows[a] holds the bits of row a. It is cut from block rowBlock[a] of the
+	// blocks allocated from mp, spare is what is left of the last one, and
+	// words is the size of all of them. A row that grows moves to a new place
+	// and leaves the old one unused.
+	rows     [][]uint64
+	rowBlock []int32
+	blocks   [][]uint64
+	spare    []uint64
+	words    int64
+	pairs    int64
 	// maxNumbers is the most numbers a column can have: its values must fit
 	// in one allocation.
 	maxNumbers uint64
-	floor      int64
 	packed     *packedKeys
 }
 
@@ -94,10 +99,11 @@ type numbering struct {
 
 // useBitMatrix reports whether the rows of these columns are deduplicated in
 // a bit matrix: two integer columns, on a machine whose integer tables tell
-// values apart exactly.
-func useBitMatrix(vecs []*vector.Vector) bool {
-	return hashtable.Int64BatchHashExact && len(vecs) == 2 &&
-		isIntegerKey(vecs[0].GetType().Oid) && isIntegerKey(vecs[1].GetType().Oid)
+// values apart exactly, with an allocation account of no limit (0) or at
+// least bitMatrixMinLimit.
+func useBitMatrix(vecs []*vector.Vector, limit uint64) bool {
+	return hashtable.Int64BatchHashExact && (limit == 0 || limit >= bitMatrixMinLimit) &&
+		len(vecs) == 2 && isIntegerKey(vecs[0].GetType().Oid) && isIntegerKey(vecs[1].GetType().Oid)
 }
 
 func newBitMatrix(proc *process.Process, ctr *container, vecs []*vector.Vector) (*bitMatrix, error) {
@@ -105,10 +111,7 @@ func newBitMatrix(proc *process.Process, ctr *container, vecs []*vector.Vector) 
 	if err != nil {
 		return nil, err
 	}
-	k := &bitMatrix{proc: proc, ctr: ctr, mp: mp, maxNumbers: uint64(mpool.MaxAllocationSize()) / 8, floor: bitMatrixFloor}
-	if limit := ctr.allocation.AccountLimit(); limit > 0 {
-		k.floor = min(k.floor, int64(limit/64))
-	}
+	k := &bitMatrix{proc: proc, ctr: ctr, mp: mp, maxNumbers: uint64(mpool.MaxAllocationSize()) / 8}
 	for c := range k.columns {
 		table, err := ctr.allocation.NewIntHashMap(proc)
 		if err != nil {
@@ -140,6 +143,9 @@ func (k *bitMatrix) insert(vecs []*vector.Vector, start, n int, inserted *bitmap
 	}
 	if count := int(k.columns[0].table.GroupCount()) + 1; count > len(k.rows) {
 		if k.rows, err = colexec.GrowAnalyticSlice(k.rows, count, k.proc, &k.ctr.directories); err != nil {
+			return err
+		}
+		if k.rowBlock, err = colexec.GrowAnalyticSlice(k.rowBlock, count, k.proc, &k.ctr.directories); err != nil {
 			return err
 		}
 	}
@@ -203,6 +209,7 @@ func (k *bitMatrix) grow(source, word uint64) ([]uint64, error) {
 	k.spare = k.spare[length:]
 	copy(grown, row)
 	k.rows[source] = grown
+	k.rowBlock[source] = int32(len(k.blocks) - 1)
 	return grown, nil
 }
 
@@ -210,12 +217,13 @@ func (k *bitMatrix) grow(source, word uint64) ([]uint64, error) {
 // half the bytes of a table of packed keys grown for its pairs.
 func (k *bitMatrix) sparse(more int64) bool {
 	total := 8*(k.words+more) + k.overhead()
-	return total > k.floor && uint64(total) > hashtable.StringHashMapCellBytes(uint64(k.pairs))/2
+	return total > bitMatrixFloor && uint64(total) > hashtable.StringHashMapCellBytes(uint64(k.pairs))/2
 }
 
 // overhead is the size of the numbering and of the directories.
 func (k *bitMatrix) overhead() int64 {
-	size := int64(colexec.AnalyticSliceBytes(k.rows) + colexec.AnalyticSliceBytes(k.blocks))
+	size := int64(colexec.AnalyticSliceBytes(k.rows) + colexec.AnalyticSliceBytes(k.rowBlock) +
+		colexec.AnalyticSliceBytes(k.blocks))
 	for c := range k.columns {
 		if table := k.columns[c].table; table != nil {
 			size += table.Size()
@@ -286,24 +294,68 @@ func (k *bitMatrix) replay(packed *packedKeys) error {
 		rows = 0
 		return err
 	}
+	// The rows of each block, so that a block is freed once they are copied,
+	// and the pairs in it.
+	starts := make([]int32, len(k.blocks)+1)
+	pairs := make([]int, len(k.blocks))
 	for source, row := range k.rows {
-		for w, word := range row {
-			for ; word != 0; word &= word - 1 {
-				target := uint64(w*64 + bits.TrailingZeros64(word))
-				if err := k.columns[0].set(vecs[0], rows, uint64(source)); err != nil {
-					return err
-				}
-				if err := k.columns[1].set(vecs[1], rows, target); err != nil {
-					return err
-				}
-				if rows++; rows == hashmap.UnitLimit {
-					if err := flush(); err != nil {
-						return err
-					}
-				}
+		if len(row) > 0 {
+			starts[k.rowBlock[source]+1]++
+			for _, word := range row {
+				pairs[k.rowBlock[source]] += bits.OnesCount64(word)
 			}
 		}
 	}
+	for b := range k.blocks {
+		starts[b+1] += starts[b]
+	}
+	order, err := colexec.GrowAnalyticSlice[int32](nil, int(starts[len(k.blocks)]), k.proc, &k.ctr.directories)
+	if err != nil {
+		return err
+	}
+	defer k.ctr.directories.ReleaseMetadata(colexec.AnalyticSliceBytes(order))
+	next := slices.Clone(starts)
+	for source, row := range k.rows {
+		if len(row) > 0 {
+			order[next[k.rowBlock[source]]] = int32(source)
+			next[k.rowBlock[source]]++
+		}
+	}
+	// Blocks of few pairs for their size first: they free the most memory
+	// while the packed keys are still small.
+	blocks := make([]int, len(k.blocks))
+	for b := range blocks {
+		blocks[b] = b
+	}
+	slices.SortFunc(blocks, func(x, y int) int {
+		return cmp.Compare(float64(pairs[x])/float64(len(k.blocks[x])), float64(pairs[y])/float64(len(k.blocks[y])))
+	})
+	for _, b := range blocks {
+		block := k.blocks[b]
+		for _, source := range order[starts[b]:starts[b+1]] {
+			for w, word := range k.rows[source] {
+				for ; word != 0; word &= word - 1 {
+					target := uint64(w*64 + bits.TrailingZeros64(word))
+					if err := k.columns[0].set(vecs[0], rows, uint64(source)); err != nil {
+						return err
+					}
+					if err := k.columns[1].set(vecs[1], rows, target); err != nil {
+						return err
+					}
+					if rows++; rows == hashmap.UnitLimit {
+						if err := flush(); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			k.rows[source] = nil
+		}
+		k.mp.Free(types.EncodeSlice(block))
+		k.blocks[b] = nil
+		k.words -= int64(len(block))
+	}
+	k.spare = nil
 	if rows > 0 {
 		return flush()
 	}
@@ -327,10 +379,13 @@ func (k *bitMatrix) free() {
 
 func (k *bitMatrix) freeMatrix() {
 	for _, block := range k.blocks {
-		k.mp.Free(types.EncodeSlice(block))
+		if block != nil {
+			k.mp.Free(types.EncodeSlice(block))
+		}
 	}
-	k.ctr.directories.ReleaseMetadata(colexec.AnalyticSliceBytes(k.rows) + colexec.AnalyticSliceBytes(k.blocks))
-	k.rows, k.blocks, k.spare, k.words = nil, nil, nil, 0
+	k.ctr.directories.ReleaseMetadata(colexec.AnalyticSliceBytes(k.rows) + colexec.AnalyticSliceBytes(k.rowBlock) +
+		colexec.AnalyticSliceBytes(k.blocks))
+	k.rows, k.rowBlock, k.blocks, k.spare, k.words = nil, nil, nil, nil, 0
 	for c := range k.columns {
 		k.columns[c].free(k.mp)
 	}

@@ -228,7 +228,7 @@ func (ctr *container) cacheBatch(
 // a single integer is about twice as fast as the one for any row. Several
 // integers skip the encoding as strings, and two start as a bit matrix.
 func (ctr *container) initHashTable(proc *process.Process, vecs []*vector.Vector) error {
-	if useBitMatrix(vecs) {
+	if useBitMatrix(vecs, ctr.allocation.AccountLimit()) {
 		keys, err := newBitMatrix(proc, ctr, vecs)
 		if err != nil {
 			return err

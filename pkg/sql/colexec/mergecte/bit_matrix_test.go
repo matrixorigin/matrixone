@@ -314,23 +314,13 @@ func TestMergeCTEBitMatrixMovesWhenNumberingGrows(t *testing.T) {
 }
 
 // With an allocation account, the bit matrix, its numbering and the packed
-// keys it moves to are charged to it, and all of it is returned, also when an
-// allocation fails on the way.
+// keys it moves to are charged to it, and all of it is returned, also when the
+// statement's memory runs out on the way.
 func TestMergeCTEBitMatrixAllocationAccount(t *testing.T) {
 	needExactHash(t)
-	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
-	defer proc.Free()
-	// Room for the pairs to move to packed keys past bitMatrixFloor.
-	proc.Base.Lim.Size = 256 << 20
-	budget, err := proc.GetExecutionResourceBudget()
-	require.NoError(t, err)
-	registry, err := mpool.NewAllocationAccountRegistry(64, 2048)
-	require.NoError(t, err)
-	op := NewArgument().WithNodeCnt(1).WithDistinct(true)
-	defer op.Release()
 	rnd := rand.New(rand.NewSource(1))
 	// One value in 50 is NULL, so that NULL pairs move to packed keys too.
-	input := func(sources, targets int64) *batch.Batch {
+	input := func(proc *process.Process, sources, targets int64) *batch.Batch {
 		bat := batch.NewWithSize(2)
 		for c, limit := range []int64{sources, targets} {
 			bat.Vecs[c] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
@@ -341,15 +331,25 @@ func TestMergeCTEBitMatrixAllocationAccount(t *testing.T) {
 		bat.SetRowCount(8192)
 		return bat
 	}
-	// Limits from 32 KiB up fail at different allocations on the way.
-	var limits []uint64
-	for limit := uint64(1 << 15); limit < 1<<25; limit = limit * 5 / 4 {
+	// The account allows a bit matrix. Statement memory from 32 KiB up runs
+	// out at different allocations on the way.
+	var limits []int64
+	for limit := int64(1 << 15); limit < 1<<25; limit = limit * 5 / 4 {
 		limits = append(limits, limit)
 	}
-	for _, limit := range append(limits, 1<<30) {
+	for _, limit := range append(limits, 256<<20) {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
-			account, err := registry.OpenWithController(limit, budget)
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+			defer proc.Free()
+			proc.Base.Lim.Size = limit
+			budget, err := proc.GetExecutionResourceBudget()
 			require.NoError(t, err)
+			registry, err := mpool.NewAllocationAccountRegistry(4, 2048)
+			require.NoError(t, err)
+			account, err := registry.OpenWithController(bitMatrixMinLimit, budget)
+			require.NoError(t, err)
+			op := NewArgument().WithNodeCnt(1).WithDistinct(true)
+			defer op.Release()
 			require.NoError(t, op.SetAllocationAccount(account))
 			defer func() {
 				op.Reset(proc, false, nil)
@@ -361,22 +361,24 @@ func TestMergeCTEBitMatrixAllocationAccount(t *testing.T) {
 			require.NoError(t, op.Prepare(proc))
 			// Dense, then sparse until the pairs move to packed keys.
 			for n := range 40 {
-				bat := input(50, 5000)
+				bat := input(proc, 50, 5000)
 				if n >= 10 {
 					bat.Clean(proc.Mp())
-					bat = input(math.MaxInt32, math.MaxInt32)
+					bat = input(proc, math.MaxInt32, math.MaxInt32)
 				}
 				_, err = op.ctr.addBatch(proc, op.OpAnalyzer, bat)
 				bat.Clean(proc.Mp())
 				op.ctr.bats = op.ctr.bats[:0]
 				if err != nil {
-					require.Less(t, limit, uint64(1<<30), "only a small account runs out: %v", err)
+					require.Less(t, limit, int64(256<<20), "only a small budget runs out: %v", err)
 					require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
 					return
 				}
+				_, matrix := op.ctr.keys.(*bitMatrix)
+				require.True(t, matrix)
 				require.Positive(t, account.Snapshot().Used)
 			}
-			require.Equal(t, uint64(1<<30), limit)
+			require.Equal(t, int64(256<<20), limit)
 			require.True(t, op.ctr.keys.(*bitMatrix).packed != nil)
 		})
 	}
@@ -472,49 +474,104 @@ func TestMergeCTEBitMatrixNeedsExactHash(t *testing.T) {
 	require.Zero(t, proc.Mp().CurrNB())
 }
 
-// With a small account, the matrix moves to packed keys early enough that a
-// search which fits in packed keys still fits: 4,096 pairs (i, i) take a row
-// each, the most memory per pair.
-func TestMergeCTEBitMatrixSmallAccount(t *testing.T) {
-	needExactHash(t)
+// accountedPairs adds the pairs rows gives from 0 to n to a merge cte whose
+// account has the limit, in statement memory, with a bit matrix if allowed
+// or with packed keys. It returns whether a bit matrix moved to packed keys,
+// and the first error.
+func accountedPairs(t *testing.T, limit uint64, statement int64, matrix bool, rows func(start int64) [][2]int64, n int64) (bool, error) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	defer proc.Free()
+	proc.Base.Lim.Size = statement
 	budget, err := proc.GetExecutionResourceBudget()
 	require.NoError(t, err)
 	registry, err := mpool.NewAllocationAccountRegistry(4, 2048)
 	require.NoError(t, err)
-	for _, matrix := range []bool{false, true} {
-		account, err := registry.OpenWithController(1<<20, budget)
-		require.NoError(t, err)
-		op := NewArgument().WithNodeCnt(1).WithDistinct(true)
-		require.NoError(t, op.SetAllocationAccount(account))
-		require.NoError(t, op.Prepare(proc))
-		if !matrix {
-			keys, err := newPackedKeys(proc, &op.ctr)
-			require.NoError(t, err)
-			op.ctr.keys = keys
-		}
-		for start := int64(0); start < 4096; start += 512 {
-			bat := batch.NewWithSize(2)
-			for c := range bat.Vecs {
-				bat.Vecs[c] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
-				for i := start; i < start+512; i++ {
-					appendInteger(t, bat.Vecs[c], i, false, proc.Mp())
-				}
-			}
-			bat.SetRowCount(512)
-			_, err = op.ctr.addBatch(proc, op.OpAnalyzer, bat)
-			bat.Clean(proc.Mp())
-			require.NoError(t, err, "matrix %v", matrix)
-			// Only the keys are kept: the rows are sent.
-			op.ctr.bats = op.ctr.bats[:0]
-			op.ctr.i = 0
-		}
+	account, err := registry.OpenWithController(limit, budget)
+	require.NoError(t, err)
+	op := NewArgument().WithNodeCnt(1).WithDistinct(true)
+	defer op.Release()
+	require.NoError(t, op.SetAllocationAccount(account))
+	defer func() {
 		op.Reset(proc, false, nil)
 		op.Free(proc, false, nil)
 		require.NoError(t, op.ClearAllocationAccount(account))
 		require.Zero(t, account.Snapshot().Used)
-		op.Release()
+	}()
+	require.NoError(t, op.Prepare(proc))
+	if !matrix {
+		keys, err := newPackedKeys(proc, &op.ctr)
+		require.NoError(t, err)
+		op.ctr.keys = keys
+	}
+	for start := int64(0); start < n; {
+		batchRows := rows(start)
+		start += int64(len(batchRows))
+		bat := batch.NewWithSize(2)
+		for c := range bat.Vecs {
+			bat.Vecs[c] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+			for _, row := range batchRows {
+				appendInteger(t, bat.Vecs[c], row[c], false, proc.Mp())
+			}
+		}
+		bat.SetRowCount(len(batchRows))
+		_, err = op.ctr.addBatch(proc, op.OpAnalyzer, bat)
+		bat.Clean(proc.Mp())
+		if err != nil {
+			return false, err
+		}
+		if matrix {
+			_, isMatrix := op.ctr.keys.(*bitMatrix)
+			require.Equal(t, limit >= bitMatrixMinLimit, isMatrix)
+		}
+		// Only the keys are kept: the rows are sent.
+		op.ctr.bats = op.ctr.bats[:0]
+		op.ctr.i = 0
+	}
+	keys, ok := op.ctr.keys.(*bitMatrix)
+	return ok && keys.packed != nil, nil
+}
+
+// An account below bitMatrixMinLimit gets packed keys: pairs (i, i), a row
+// each, fit in a 1 MiB account as packed keys do.
+func TestMergeCTEBitMatrixNeedsLargeAccount(t *testing.T) {
+	needExactHash(t)
+	diagonal := func(start int64) (rows [][2]int64) {
+		for i := start; i < start+512; i++ {
+			rows = append(rows, [2]int64{i, i})
+		}
+		return rows
+	}
+	for _, limit := range []uint64{1 << 20, bitMatrixMinLimit} {
+		_, err := accountedPairs(t, limit, 256<<20, true, diagonal, 4096)
+		require.NoError(t, err)
+	}
+}
+
+// The move to packed keys fits where packed keys alone fit: 4 sources of
+// 200,000 targets each, then sources of the last target until the matrix
+// moves, in an account that packed keys need most of. The move replays the
+// blocks of the far sources first, as they have the fewest pairs for their
+// size; in the order of the blocks it would not fit.
+func TestMergeCTEBitMatrixMoveFitsWherePackedFits(t *testing.T) {
+	needExactHash(t)
+	const targets = 200_000
+	rows := func(start int64) (rows [][2]int64) {
+		if start < 4*targets {
+			for i := start; i < min(start+8192, 4*targets); i++ {
+				rows = append(rows, [2]int64{i % 4, i / 4})
+			}
+			return rows
+		}
+		for i := start; i < start+8192; i++ {
+			rows = append(rows, [2]int64{i, targets - 1})
+		}
+		return rows
+	}
+	const limit = 80 << 20
+	for _, matrix := range []bool{false, true} {
+		moved, err := accountedPairs(t, limit, 512<<20, matrix, rows, 4*targets+3*8192)
+		require.NoError(t, err, "matrix %v", matrix)
+		require.Equal(t, matrix, moved)
 	}
 }
 
