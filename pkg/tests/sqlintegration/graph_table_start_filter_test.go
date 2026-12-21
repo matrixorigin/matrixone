@@ -132,6 +132,21 @@ func TestGraphTableAnyShortestStartFilterScope(t *testing.T) {
 			got := graphRows(t, ctx, conn, fmt.Sprintf(reach, "a.id = 1 and rand() < (select 0.5)"))
 			require.Contains(t, [][]string{{"0"}, {"3"}}, got)
 		}
+		// A search of at least one edge evaluates a subquery only on the starts it
+		// can leave, as a pattern without a quantifier does: vertex 3, which no
+		// edge leaves, would make it return two rows.
+		scalarStart := "(select r.src from chain r where r.src < a.id) = 1"
+		for _, pattern := range []string{"(a where %s)-[is link]->%s(b)", "(a)-[is link]->%[2]s(b) where %[1]s"} {
+			query := "select count(*) from graph_table(line match %s columns (a.id as a)) g"
+			plain := graphRows(t, ctx, conn, fmt.Sprintf(query, fmt.Sprintf(pattern, scalarStart, "{1,1}")))
+			require.Equal(t, []string{"1"}, plain, pattern)
+			for _, quantifier := range []string{"{1,1}", "+"} {
+				require.Equal(t, plain, graphRows(t, ctx, conn, fmt.Sprintf(query, "any shortest "+fmt.Sprintf(pattern, scalarStart, quantifier))), quantifier)
+			}
+			// A path without an edge starts at vertex 3 too.
+			_, err := conn.ExecContext(ctx, fmt.Sprintf(query, "any shortest "+fmt.Sprintf(pattern, scalarStart, "*")))
+			require.ErrorContains(t, err, "more than 1 row", pattern)
+		}
 		pgExec(t, ctx, conn, "delete from node where id = 3")
 
 		// A path no edge can take binds every condition, as a pattern without a
@@ -181,8 +196,10 @@ func TestGraphTableAnyShortestStartFilterScope(t *testing.T) {
 				start = graphRows(t, ctx, conn, "select a from graph_table(bright match (a where "+inSubquery+") columns (a.id as a)) g")
 			}
 			require.Len(t, start, 1, inSubquery)
-			require.Equal(t, []string{start[0] + "|" + map[string]string{"1": "2", "2": "1"}[start[0]]}, enum("any shortest (a where "+inSubquery+")-[is link]->{1,1}(b)"), inSubquery)
 			require.Equal(t, []string{start[0] + "|1", start[0] + "|2"}, enum("any shortest (a where "+inSubquery+")-[is link]->*(b)"), inSubquery)
+			// A search of at least one edge reads the starts as the anchor of a
+			// pattern without a quantifier does.
+			require.Equal(t, enum("(a where "+inSubquery+")-[is link]->{1,1}(b)"), enum("any shortest (a where "+inSubquery+")-[is link]->{1,1}(b)"), inSubquery)
 		}
 		shades := "select distinct a, s from graph_table(bright match %s columns (a.id as a, cast(a.shade as unsigned) as s)) g order by a"
 		// The columns read the stored value, as they do without the condition.
@@ -238,6 +255,19 @@ func TestGraphTableAnyShortestStartFilterScope(t *testing.T) {
 				query := fmt.Sprintf(perRow, fmt.Sprintf(pattern, predicate))
 				want := map[string][]string{"a.id in (select o.id) or rand() < 0": {"1|2", "2|2"}, "a.id = 1 and rand() < (select o.id - 1)": {"1|0", "2|2"}}[predicate]
 				require.Equal(t, want, graphRows(t, ctx, conn, query), query)
+			}
+		}
+
+		// A path no edge can take evaluates no condition, as a pattern without a
+		// quantifier: a scalar subquery of several rows does not fail, and one that
+		// reads the enclosing query with a volatile function is planned.
+		for _, pattern := range []string{"(a is firm where %s)-[is owns]->{1,1}(b)", "(a is firm)-[is owns]->{1,1}(b) where %s"} {
+			for _, shortest := range []string{"", "any shortest "} {
+				query := "select count(*) from graph_table(estate match " + shortest + fmt.Sprintf(pattern, "(select id from node) = 1") + " columns (a.id as a)) g"
+				require.Equal(t, []string{"0"}, graphRows(t, ctx, conn, query), query)
+				query = "select o.id, (select count(*) from graph_table(estate match " + shortest + fmt.Sprintf(pattern, "a.id in (select o.id) or rand() < 0") +
+					" columns (a.id as a)) g) from node o order by o.id"
+				require.Equal(t, []string{"1|0", "2|0"}, graphRows(t, ctx, conn, query), query)
 			}
 		}
 	})

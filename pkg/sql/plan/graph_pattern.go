@@ -103,7 +103,6 @@ type graphPatternPlanner struct {
 	// path search starts with.
 	startFilters map[int]graphStartFilter
 	searches     map[graphSearchKey]*graphSearch
-	keys         map[graphSearchKey]*tree.CTE // the CTEs of startKeys
 	// aliases and reserved are the table and column names the expressions
 	// of the pattern write, which generated names avoid.
 	aliases, reserved map[string]bool
@@ -504,15 +503,15 @@ func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssign
 			return nil, err
 		}
 		if empty {
-			// Nor its conditions with a subquery.
-			keys, err := p.startKeys(ctx, k, current.table)
+			// Nor its conditions with a subquery, which keys of no start bind.
+			keys, err := p.startKeys(ctx, k, current.table, func(string) tree.Expr { return graphFalse() })
 			if err != nil {
 				return nil, err
 			}
 			if keys != nil {
 				// After the searches, whose names it would hide.
 				p.ctes = append(p.ctes, keys)
-				filter = graphAnd(filter, startIn(string(keys.Name.Alias), current.alias, current.table))
+				from = graphJoin(from, tree.NewAliasedTableExpr(graphCTEName(string(keys.Name.Alias)), "", nil), startKeyed(string(keys.Name.Alias), current.alias, current.table))
 			}
 		}
 		count := 0

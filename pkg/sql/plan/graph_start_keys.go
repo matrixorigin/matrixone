@@ -39,7 +39,12 @@ import (
 //	    SELECT v.id AS start_0, v.name AS `a.name` FROM t AS v WHERE <cheap conditions over v>
 //	) AS graph_table
 //	WHERE <conditions with a subquery over graph_table>
-func (p *graphPatternPlanner) startKeys(ctx context.Context, path int, start *GraphElementTable) (*tree.CTE, error) {
+//
+// restrict, if not nil, gives a condition over the alias of the scan of start
+// that the anchor of the search also requires, such as an edge to leave the
+// start by: a subquery reads no start that the search could not start from,
+// as in the anchor of a pattern without a quantifier.
+func (p *graphPatternPlanner) startKeys(ctx context.Context, path int, start *GraphElementTable, restrict func(alias string) tree.Expr) (*tree.CTE, error) {
 	filter := p.startFilters[p.offsets[path]]
 	if len(filter.keyed) == 0 {
 		return nil, nil
@@ -56,9 +61,8 @@ func (p *graphPatternPlanner) startKeys(ctx context.Context, path int, start *Gr
 		}
 		scanned = graphAnd(scanned, expr)
 	}
-	key := graphSearchKey{path: path, start: start}
-	if cte, ok := p.keys[key]; ok {
-		return cte, nil
+	if restrict != nil {
+		scanned = graphAnd(scanned, restrict(scanAlias))
 	}
 	// A scan, a projection and the derived table; a filter and a projection
 	// over it; and the semi-join of the search.
@@ -111,10 +115,6 @@ func (p *graphPatternPlanner) startKeys(ctx context.Context, path int, start *Gr
 	derived := tree.NewAliasedTableExpr(&tree.ParenTableExpr{Expr: &tree.Select{Select: inner}}, plan.alias, nil)
 	outer := &tree.SelectClause{From: &tree.From{Tables: tree.TableExprs{derived}}, Exprs: row, Where: &tree.Where{Type: tree.AstWhere, Expr: where}}
 	cte.Stmt = &tree.Select{Select: outer}
-	if p.keys == nil {
-		p.keys = make(map[graphSearchKey]*tree.CTE)
-	}
-	p.keys[key] = cte
 	return cte, nil
 }
 
@@ -127,20 +127,36 @@ func startKeyed(keys, alias string, start *GraphElementTable) tree.Expr {
 	return on
 }
 
-// startIn keeps the rows of a scan of start whose key the CTE of startKeys
-// holds. It serves a branch of no search, which only binds the CTE.
-func startIn(keys, alias string, start *GraphElementTable) tree.Expr {
-	var left tree.Expr
-	columns := make(tree.SelectExprs, 0, len(start.key))
-	exprs := make(tree.Exprs, len(start.key))
-	for i, column := range start.key {
-		exprs[i] = graphColumn(alias, column)
-		columns = append(columns, tree.SelectExpr{Expr: graphColumn(keys, graphSearchStart(i))})
+// graphFollow takes the edge of a step from the vertex whose scan has an alias,
+// as in the search: it returns the tables, their conditions and the key of the
+// vertex the edge leads to.
+type graphFollow func(tables tree.TableExpr, step graphSearchStep, alias string) (tree.TableExpr, tree.Expr, func(int) tree.Expr, error)
+
+// firstStarts gives the condition that a start, under an alias, has an edge of
+// the first step of a search: its key is among those of the vertices the
+// anchor of the search leaves by that step.
+func (p *graphPatternPlanner) firstStarts(follow graphFollow, start *GraphElementTable, first graphSearchStep) (func(alias string) tree.Expr, error) {
+	const leaving = "first vertex"
+	tables, where, _, err := follow(p.scan(start, leaving), first, leaving)
+	if err != nil {
+		return nil, err
 	}
-	left = exprs[0]
-	if len(exprs) > 1 {
-		left = tree.NewTuple(exprs)
+	clause := &tree.SelectClause{From: &tree.From{Tables: tree.TableExprs{tables}}, Exprs: make(tree.SelectExprs, 0, len(start.key))}
+	for _, column := range start.key {
+		clause.Exprs = append(clause.Exprs, tree.SelectExpr{Expr: graphColumn(leaving, column)})
 	}
-	query := &tree.Select{Select: &tree.SelectClause{From: &tree.From{Tables: tree.TableExprs{tree.NewAliasedTableExpr(graphCTEName(keys), "", nil)}}, Exprs: columns}}
-	return tree.NewComparisonExpr(tree.IN, left, &tree.Subquery{Select: query})
+	if where != nil {
+		clause.Where = &tree.Where{Type: tree.AstWhere, Expr: where}
+	}
+	return func(alias string) tree.Expr {
+		exprs := make(tree.Exprs, len(start.key))
+		for i, column := range start.key {
+			exprs[i] = graphColumn(alias, column)
+		}
+		left := exprs[0]
+		if len(exprs) > 1 {
+			left = tree.NewTuple(exprs)
+		}
+		return tree.NewComparisonExpr(tree.IN, left, &tree.Subquery{Select: &tree.Select{Select: clause}})
+	}, nil
 }

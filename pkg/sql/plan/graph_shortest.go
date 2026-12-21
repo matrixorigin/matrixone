@@ -178,16 +178,9 @@ func (p *graphPatternPlanner) search(ctx context.Context, path int, start *Graph
 	if err != nil {
 		return nil, err
 	}
-	keys, err := p.startKeys(ctx, path, start)
+	cte, err := p.searchCTE(ctx, path, s, startAlias, filter)
 	if err != nil {
 		return nil, err
-	}
-	cte, err := p.searchCTE(ctx, path, s, startAlias, filter, keys)
-	if err != nil {
-		return nil, err
-	}
-	if keys != nil {
-		cte.Stmt.(*tree.Select).With = &tree.With{CTEs: []*tree.CTE{keys}}
 	}
 	p.ctes = append(p.ctes, cte)
 	if p.searches == nil {
@@ -543,8 +536,8 @@ func (s *graphSearch) row(table *GraphElementTable, start, vertex func(key int) 
 }
 
 // searchCTE builds the recursive CTE. filter is the predicate of the start vertex
-// over the scan startAlias, or nil, and keys the CTE of startKeys, or nil.
-func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphSearch, startAlias string, filter tree.Expr, keys *tree.CTE) (*tree.CTE, error) {
+// over the scan startAlias, or nil.
+func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphSearch, startAlias string, filter tree.Expr) (*tree.CTE, error) {
 	hop := &p.pattern.Paths[path].Hops[0]
 	const row, edgeAlias, vertexAlias, arrivalAlias = "r", "e", "v", "w"
 	ends := func(alias string, table *GraphElementTable) func(int) tree.Expr {
@@ -607,6 +600,20 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 		}, nil
 	}
 
+	// An anchor that takes the first edge starts from the vertices it can
+	// leave, and so do the keys of startKeys.
+	var restrict func(alias string) tree.Expr
+	if first := s.first(); first != nil {
+		var err error
+		restrict, err = p.firstStarts(follow, s.start, *first)
+		if err != nil {
+			return nil, err
+		}
+	}
+	keys, err := p.startKeys(ctx, path, s.start, restrict)
+	if err != nil {
+		return nil, err
+	}
 	// The anchor reads the start vertices, of those the keys of startKeys
 	// hold if there are any. They are a key of the start, so the join keeps
 	// each vertex once, and reads them once.
@@ -655,6 +662,9 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 	}
 
 	cte := &tree.CTE{Name: &tree.AliasClause{Alias: tree.Identifier(s.name)}, Stmt: &tree.Select{Select: body}}
+	if keys != nil {
+		cte.Stmt.(*tree.Select).With = &tree.With{CTEs: []*tree.CTE{keys}}
+	}
 	column := func(name string, key bool) {
 		if key {
 			cte.DedupKeys = append(cte.DedupKeys, int32(len(cte.Name.Cols)))
