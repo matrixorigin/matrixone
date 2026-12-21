@@ -59,6 +59,9 @@ type container struct {
 	// keys holds the rows seen so far. It is created with the first rows,
 	// whose types decide its kind.
 	keys keySet
+	// keysPeak is the largest size keys had, of which the analyzer has been
+	// told. Buffers a set frees and makes again count once.
+	keysPeak int64
 	// dedupWorkers and splitRows, when not 0, replace the defaults of the
 	// sets that split their keys over workers.
 	dedupWorkers int
@@ -200,4 +203,5 @@ func (ctr *container) cleanHashTable(mp *mpool.MPool) {
 		ctr.keys.free()
 		ctr.keys = nil
 	}
+	ctr.keysPeak = 0
 }

@@ -311,12 +311,12 @@ func (ctr *container) filterInsertedRows(
 		}
 	}
 	// All rows at once, so that the work of a batch can be split.
-	oldSize := ctr.keys.size()
 	if err := ctr.keys.insert(src.Vecs, 0, count, &ctr.insertedRows); err != nil {
 		return nil, err
 	}
-	if allocated := ctr.keys.size() - oldSize; allocated > 0 {
-		analyzer.Alloc(allocated)
+	if size := ctr.keys.size(); size > ctr.keysPeak {
+		analyzer.Alloc(size - ctr.keysPeak)
+		ctr.keysPeak = size
 	}
 	return &ctr.insertedRows, nil
 }

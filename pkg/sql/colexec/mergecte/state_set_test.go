@@ -749,3 +749,40 @@ func TestMergeCTEDistinctCacheRetriesAfterRelease(t *testing.T) {
 		proc.Free()
 	}
 }
+
+// The operator reports the largest size of its keys as their memory: the
+// buffers that small batches free and large batches make again count once.
+// The rows it caches count the same with any number of workers.
+func TestMergeCTEDistinctReportsPeakKeyMemory(t *testing.T) {
+	proc := testutil.NewProc(t)
+	var memory, peaks [2]int64
+	for k, workers := range []int{1, 4} {
+		op := NewArgument().WithNodeCnt(1).WithDistinct(true)
+		op.ctr.dedupWorkers, op.ctr.splitRows = workers, 1
+		stopWorkersOnFailure(t, op)
+		require.NoError(t, op.Prepare(proc))
+		op.OpAnalyzer.Reset()
+		next := int64(0)
+		for range 6 {
+			for _, rows := range []int{8192, 100} {
+				bat := batch.NewWithSize(1)
+				bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+				for range rows {
+					require.NoError(t, vector.AppendFixed(bat.Vecs[0], next, false, proc.Mp()))
+					next++
+				}
+				bat.SetRowCount(rows)
+				_, err := op.ctr.addBatch(proc, op.OpAnalyzer, bat)
+				require.NoError(t, err)
+				bat.Clean(proc.Mp())
+				peaks[k] = max(peaks[k], op.ctr.keys.size())
+			}
+		}
+		_, tables := setTables(op.ctr.keys)
+		require.Equal(t, workers, tables)
+		memory[k] = op.OpAnalyzer.GetOpStats().MemorySize
+		op.Reset(proc, false, nil)
+		op.Free(proc, false, nil)
+	}
+	require.Equal(t, peaks[1]-peaks[0], memory[1]-memory[0], "memory %v, key peaks %v", memory, peaks)
+}
