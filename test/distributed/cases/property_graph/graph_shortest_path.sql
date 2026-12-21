@@ -105,6 +105,19 @@ select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->+(y)
 select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->{2,3}(y) columns (x.id as src, y.id as dst, path_length(p) as hops)) order by src, dst;
 select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->*(y) columns (x.id as src, y.id as dst, path_length(p) as hops)) order by src, dst;
 
+-- the CTEs of the searches do not hide a relation of their name: a table,
+-- also beside a table named like the next free name, a CTE of the query read
+-- in a nested GRAPH_TABLE, or a table that does not exist
+create table `any shortest 0 from node` (x int);
+insert into `any shortest 0 from node` values (7);
+create table `any shortest 0 from node 1` (x int);
+insert into `any shortest 0 from node 1` values (8);
+select count(*) as n, min(x) as x, max(y) as y from graph_table(net match any shortest (a where a.id = 1 and exists (select 1 from `any shortest 0 from node` where x = 7))->*(b) columns ((select x from `any shortest 0 from node`) as x, (select x from `ANY SHORTEST 0 FROM NODE 1`) as y)) g;
+with `any shortest 0 from node` as (select 9 as x) select count(*) as n, max(x) as x from graph_table(net match any shortest (a where a.id = 1)->*(b) columns ((select max(z) from graph_table(net match (u) where exists (select 1 from `any shortest 0 from node` where x = 9) columns (u.id as z)) q) as x)) g;
+drop table `any shortest 0 from node`;
+drop table `any shortest 0 from node 1`;
+select count(*) from graph_table(net match any shortest (a where a.id = 1)->*(b) columns ((select x from `any shortest 0 from node`) as x)) g;
+
 -- rejected by name
 select * from graph_table(net match any shortest (a)->(b) columns (b.id as id));
 select * from graph_table(net match any shortest (a)->*(b)->(c) columns (c.id as id));

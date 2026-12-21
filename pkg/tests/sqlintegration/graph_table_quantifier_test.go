@@ -271,6 +271,50 @@ func TestGraphTableAnyShortest(t *testing.T) {
 	})
 }
 
+// The CTEs of the searches do not take the name of a relation the query reads:
+// a table, a CTE of the query, or a table that does not exist.
+func TestGraphTableAnyShortestRelationNames(t *testing.T) {
+	walkGraph(t, "pgq_shortest_names", func(ctx context.Context, conn *sql.Conn, _ []string, _ []walkEdge) {
+		const search = "select count(*), min(x) from graph_table(map match any shortest (a is town where a.name = 't1'%s)-[is road]->*(b)%s columns (%s as x)) g"
+		reads := func(name string) map[string]string {
+			read := "(select x from `" + name + "`)"
+			exists := "exists (select 1 from `" + name + "` where x = 7)"
+			return map[string]string{
+				"start filter": fmt.Sprintf(search, " and "+exists, "", "7"),
+				"graph filter": fmt.Sprintf(search, "", " where "+exists, "7"),
+				"columns":      fmt.Sprintf(search, "", "", read),
+				"nested":       fmt.Sprintf(search, "", "", "(select max(7) from graph_table(map match (u is town) where "+exists+" columns (u.name as z)) q)"),
+				"nested start": fmt.Sprintf(search, " and exists (select 1 from graph_table(map match (u is town) where "+exists+" columns (u.name as z)) q)", "", "7"),
+				"cte body":     "with c as (select x from `" + name + "`) " + fmt.Sprintf(search, "", "", "(select x from c)"),
+			}
+		}
+		// The name of the search from town, and one in other case.
+		for _, name := range []string{"any shortest 0 from town", "ANY SHORTEST 0 FROM TOWN"} {
+			pgExec(t, ctx, conn, "create table `"+name+"` (x int)", "insert into `"+name+"` values (7)")
+			for shape, query := range reads(name) {
+				t.Run("table "+name+" "+shape, func(t *testing.T) {
+					require.Equal(t, []string{"4|7"}, graphRows(t, ctx, conn, query))
+				})
+				// A CTE of the query of that name, also beside another one.
+				cte := "with `" + name + "` as (select 7 as x) " + query
+				if rest, ok := strings.CutPrefix(query, "with "); ok {
+					cte = "with `" + name + "` as (select 7 as x), " + rest
+				}
+				t.Run("cte "+name+" "+shape, func(t *testing.T) {
+					require.Equal(t, []string{"4|7"}, graphRows(t, ctx, conn, cte))
+				})
+			}
+			pgExec(t, ctx, conn, "drop table `"+name+"`")
+			for shape, query := range reads(name) {
+				t.Run("missing "+name+" "+shape, func(t *testing.T) {
+					_, err := conn.ExecContext(ctx, query)
+					require.ErrorContains(t, err, `table "`+strings.ToLower(name)+`" does not exist`)
+				})
+			}
+		}
+	})
+}
+
 // An edge can be the row of the vertex that it leaves, such as a message with
 // the message it replies to. A search over such edges gives the same paths as
 // one over a copy of them in a table of their own.
