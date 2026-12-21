@@ -134,7 +134,13 @@ def _datetime_text(value):
             raise ValueError('NaT is not a SQL datetime. Use None for SQL NULL.')
         timestamp = getattr(pd, 'Timestamp', None)
         if timestamp is not None and isinstance(value, timestamp):
-            return timestamp.isoformat(value, sep=' ')
+            if not value.nanosecond:
+                return timestamp.isoformat(value, sep=' ')
+            # Older pandas inserts nanoseconds inside second-resolution
+            # UTC offsets. Split after the six microsecond digits instead.
+            text = datetime.isoformat(value, ' ', timespec='microseconds')
+            end = text.index('.') + 1 + 6
+            return f'{text[:end]}{value.nanosecond:03d}{text[end:]}'
     return datetime.isoformat(value, ' ')
 
 

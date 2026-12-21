@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0.
 """Exercise the public write paths with pandas scalars and no database."""
 
+from datetime import timedelta, timezone
 from unittest.mock import Mock
 
 import pytest
@@ -25,6 +26,37 @@ pd = pytest.importorskip("pandas")
 )
 def test_timestamp_preserves_precision_and_offset(text):
     assert sql_literal(pd.Timestamp(text)) == f"'{text}'"
+
+
+@pytest.mark.parametrize(
+    'offset, micros, nanos, suffix',
+    [
+        (29143, 123456, 789, '.123456789+08:05:43'),
+        (-29143, 123456, 789, '.123456789-08:05:43'),
+        (-1, 0, 1, '.000000001-00:00:01'),
+        (29143, 123456, 0, '.123456+08:05:43'),
+        (29100, 123456, 789, '.123456789+08:05'),
+    ],
+)
+def test_pick_timestamp_keeps_nanoseconds_before_utc_offset(offset, micros, nanos, suffix):
+    stamp = pd.Timestamp(
+        year=1900,
+        month=4,
+        day=2,
+        hour=3,
+        minute=4,
+        second=5,
+        microsecond=micros,
+        nanosecond=nanos,
+        tz=timezone(timedelta(seconds=offset)),
+    )
+    # Do not derive the oracle from pandas: older versions misplace the
+    # nanosecond digits when the UTC offset includes seconds.
+    key = '1900-04-02 03:04:05' + suffix
+    assert sql_literal(stamp) == f"'{key}'"
+    client = Mock()
+    BranchManager(client).pick('events', 'dst', [stamp], 'accept')
+    client.execute.assert_called_once_with(f"data branch pick events into dst keys('{key}') when conflict accept")
 
 
 @pytest.mark.parametrize(
