@@ -38,10 +38,12 @@ import (
 // Only an existential MARK join whose predicates are proven total qualifies
 // (MarkExistenceOnly): IN, ANY and ALL need a three-valued mark, and a
 // predicate other than an equality between the two inputs cannot be grouped.
-// The keys must be columns of one scan, and either its primary key or a
-// single column, the cases where a runtime filter reaches the scan; otherwise
-// the DISTINCT would read the whole subquery. It returns whether it rewrote
-// anything.
+// The rewrite must also deliver the outer keys to the subquery's scan as a
+// runtime filter; otherwise the DISTINCT reads and groups the whole subquery,
+// which costs more than the MARK join. So the keys must be columns of one scan,
+// either its whole primary key or a single column the filter can carry through
+// the DISTINCT, and the join must build on the outer side. It returns whether
+// it rewrote anything.
 func (builder *QueryBuilder) rewriteSmallOuterExistentialMarks(rootID int32) bool {
 	if builder.qry.StmtType != plan.Query_SELECT || builder.compCtx == nil {
 		return false
@@ -73,6 +75,10 @@ func (builder *QueryBuilder) existentialMarkToLeftJoin(node *plan.Node) (int32, 
 		len(node.Children) != 2 || len(node.BindingTags) != 1 || len(node.OnList) == 0 {
 		return 0, nil
 	}
+	// Hints that keep a join left-sided would build on the subquery anyway.
+	if hints := builder.optimizerHints; hints != nil && (hints.disableRightJoin != 0 || hints.joinOrdering != 0) {
+		return 0, nil
+	}
 	outer, inner := builder.qry.Nodes[node.Children[0]], builder.qry.Nodes[node.Children[1]]
 	if outer.Stats == nil || inner.Stats == nil ||
 		outer.Stats.Outcnt >= inner.Stats.Outcnt ||
@@ -91,6 +97,7 @@ func (builder *QueryBuilder) existentialMarkToLeftJoin(node *plan.Node) (int32, 
 	// innerArg[i] is the position of the subquery's operand in OnList[i].
 	innerArg := make([]int, len(node.OnList))
 	groupBy := make([]*plan.Expr, len(node.OnList))
+	outerKeys := make([]*plan.Expr, len(node.OnList))
 	for i, pred := range node.OnList {
 		f := pred.GetF()
 		if f == nil || len(f.Args) != 2 || !IsEqualFunc(f.Func.GetObj()) || isJSONNumericComparisonArgs(f.Args) {
@@ -107,6 +114,7 @@ func (builder *QueryBuilder) existentialMarkToLeftJoin(node *plan.Node) (int32, 
 			return 0, nil
 		}
 		groupBy[i] = DeepCopyExpr(f.Args[innerArg[i]])
+		outerKeys[i] = f.Args[1-innerArg[i]]
 	}
 
 	// The subquery reaches the join only through these keys, so its
@@ -134,12 +142,17 @@ func (builder *QueryBuilder) existentialMarkToLeftJoin(node *plan.Node) (int32, 
 	}
 	scanTag := source.BindingTags[0]
 	keyCols := make(map[int32]bool, len(groupBy))
-	for _, key := range groupBy {
+	for i, key := range groupBy {
 		col := key.GetCol()
 		if col == nil || col.RelPos != scanTag || keyCols[col.ColPos] {
 			return 0, nil
 		}
 		keyCols[col.ColPos] = true
+		// The filter is sent only for an exact encoding of the key pair.
+		if _, ok := builder.exactRuntimeFilterPlanEncoding(
+			makeTypeByPlan2Expr(key), makeTypeByPlan2Expr(outerKeys[i]), false); !ok {
+			return 0, nil
+		}
 	}
 	unique := false
 	if pk, ok := sqlEqualityCompatiblePrimaryKeyColumnPositions(source.TableDef); ok && len(pk) == len(keyCols) {
@@ -154,25 +167,51 @@ func (builder *QueryBuilder) existentialMarkToLeftJoin(node *plan.Node) (int32, 
 
 	build := source.NodeId
 	keys := groupBy
+	// The DISTINCT is planned speculatively, for its estimate: undo removes it.
+	mark := len(builder.qry.Nodes)
+	undo := func() {
+		for _, n := range builder.qry.Nodes[mark:] {
+			for _, tag := range n.BindingTags {
+				delete(builder.tag2NodeID, tag)
+			}
+		}
+		builder.qry.Nodes = builder.qry.Nodes[:mark]
+		builder.ctxByNode = builder.ctxByNode[:mark]
+	}
 	if !unique {
-		// One match per outer row: join the distinct keys.
+		// One match per outer row: join the distinct keys. The filter reaches
+		// the scan through them only on the terms deep runtime filters use.
+		if !areTruncationSafePredicates(source.FilterList) || !areTruncationSafePredicates(source.BlockFilterList) {
+			return 0, nil
+		}
 		groupTag := builder.genNewBindTag()
-		build = builder.appendNode(&plan.Node{
+		agg := &plan.Node{
 			NodeType:    plan.Node_AGG,
 			Children:    []int32{source.NodeId},
 			GroupBy:     groupBy,
 			BindingTags: []int32{groupTag, builder.genNewBindTag()},
 			SpillMem:    builder.aggSpillMem,
-		}, builder.ctxByNode[node.NodeId])
-		builder.determineGroupByHashKey(builder.qry.Nodes[build])
+		}
+		if builder.deepRuntimeFilterGroupKey(agg, &plan.ColRef{RelPos: groupTag, ColPos: 0}) == nil {
+			return 0, nil
+		}
+		build = builder.appendNode(agg, builder.ctxByNode[node.NodeId])
+		builder.determineGroupByHashKey(agg)
 		keys = make([]*plan.Expr, len(groupBy))
 		for i, key := range groupBy {
 			keys[i] = GetColExpr(key.Typ, groupTag, int32(i))
 		}
 	}
+	// The outer side must be the build side, or nothing sends the filter. Its
+	// fan-out aware size also covers the guard that keeps a product off it.
+	if !buildsOnLeftInput(builder.fanoutAwareRows(outer.NodeId), builder.qry.Nodes[build].Stats.Outcnt) {
+		undo()
+		return 0, nil
+	}
 	// A key that matched with `=` is not NULL.
-	mark, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*plan.Expr{DeepCopyExpr(keys[0])})
+	markExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*plan.Expr{DeepCopyExpr(keys[0])})
 	if err != nil {
+		undo()
 		return 0, nil
 	}
 	for i, pred := range node.OnList {
@@ -182,7 +221,7 @@ func (builder *QueryBuilder) existentialMarkToLeftJoin(node *plan.Node) (int32, 
 	node.JoinType = plan.Node_LEFT
 	node.BindingTags = nil
 	node.MarkExistenceOnly = false
-	return markTag, mark
+	return markTag, markExpr
 }
 
 // replaceColumnsInTree substitutes columns in every node of a plan tree.

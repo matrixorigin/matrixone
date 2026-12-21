@@ -26,11 +26,42 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 )
 
-// existentialJoinShapes binds sql over three tables with columns a and b:
-// small (100 rows), big (10M rows) and bigpk (10M rows, primary key a). It returns the plan's join types and
-// whether a join reads the scan of `inner` through an aggregate without
-// aggregate functions, that is, through its distinct keys.
+// existentialJoinShapes binds sql over three tables: small (100 rows), big
+// (10M rows) and bigpk (10M rows, primary key a). Their integer columns a and b
+// and DATETIME column d have rows/10 distinct values, their integer column k 50.
+// It returns the plan's join types and whether a join reads the scan of
+// `inner` through an aggregate without aggregate functions, that is, through
+// its distinct keys.
 func existentialJoinShapes(t *testing.T, sql, inner string) (map[plan.Node_JoinType]int, bool) {
+	shape := existentialPlanShape(t, sql, inner)
+	return shape.joins, shape.distinct
+}
+
+type existentialShape struct {
+	joins    map[plan.Node_JoinType]int
+	distinct bool
+	// filtered: the scan of the subquery's table probes a runtime filter.
+	filtered bool
+	// groups counts aggregates without aggregate functions anywhere in the plan.
+	groups int
+}
+
+// hintedCompilerContext plans with the given optimizer_hints.
+type hintedCompilerContext struct {
+	*fixedStatsCompilerContext
+	hints string
+}
+
+func (ctx *hintedCompilerContext) ResolveVariable(name string, isSystemVar, isGlobalVar bool) (interface{}, error) {
+	if name == "optimizer_hints" {
+		return ctx.hints, nil
+	}
+	return ctx.fixedStatsCompilerContext.ResolveVariable(name, isSystemVar, isGlobalVar)
+}
+
+// existentialPlanShape is existentialJoinShapes with more of the plan, planned
+// with the optimizer hints given, if any.
+func existentialPlanShape(t *testing.T, sql, inner string, hints ...string) existentialShape {
 	mock := NewEmptyCompilerContext(newPlanTestProcess(t))
 	mock.dbs = map[string]bool{"tpch": true}
 	statsCache := NewStatsCache()
@@ -48,16 +79,21 @@ func existentialJoinShapes(t *testing.T, sql, inner string) (map[plan.Node_JoinT
 			Cols: []*plan.ColDef{
 				{Name: "a", Typ: plan.Type{Id: int32(types.T_int64)}},
 				{Name: "b", Typ: plan.Type{Id: int32(types.T_int64)}},
+				{Name: "d", Typ: plan.Type{Id: int32(types.T_datetime)}},
+				{Name: "k", Typ: plan.Type{Id: int32(types.T_int64)}},
 			},
 			Pkey: pkey,
 		}
 		mock.objects[table.name] = &plan.ObjectRef{Obj: int64(id), ObjName: table.name, SchemaName: "tpch"}
 		statsCache.Set(id, &statsinfo.StatsInfo{TableName: table.name, TableCnt: table.rows,
-			NdvMap: map[string]float64{"a": table.rows / 10, "b": table.rows / 10}})
+			NdvMap: map[string]float64{"a": table.rows / 10, "b": table.rows / 10, "d": table.rows / 10, "k": 50}})
 	}
-	ctx := &fixedStatsCompilerContext{statsCacheCompilerContext: &statsCacheCompilerContext{
-		MockCompilerContext: mock, statsCache: statsCache,
+	ctx := &hintedCompilerContext{fixedStatsCompilerContext: &fixedStatsCompilerContext{
+		statsCacheCompilerContext: &statsCacheCompilerContext{MockCompilerContext: mock, statsCache: statsCache},
 	}}
+	if len(hints) > 0 {
+		ctx.hints = hints[0]
+	}
 	stmts, err := mysql.Parse(ctx.GetContext(), sql, 1)
 	require.NoError(t, err)
 	require.Len(t, stmts, 1)
@@ -66,11 +102,18 @@ func existentialJoinShapes(t *testing.T, sql, inner string) (map[plan.Node_JoinT
 	require.NoError(t, err)
 
 	nodes := logicPlan.GetQuery().Nodes
-	joins := make(map[plan.Node_JoinType]int)
+	shape := existentialShape{joins: make(map[plan.Node_JoinType]int)}
+	joins := shape.joins
 	distinct, direct := false, false
 	var walk func(int32)
 	walk = func(id int32) {
 		node := nodes[id]
+		if node.NodeType == plan.Node_TABLE_SCAN && node.TableDef.Name == inner && len(node.RuntimeFilterProbeList) > 0 {
+			shape.filtered = true
+		}
+		if node.NodeType == plan.Node_AGG && len(node.AggList) == 0 {
+			shape.groups++
+		}
 		if node.NodeType == plan.Node_JOIN {
 			joins[node.JoinType]++
 			for _, child := range node.Children {
@@ -98,7 +141,8 @@ func existentialJoinShapes(t *testing.T, sql, inner string) (map[plan.Node_JoinT
 	if direct {
 		joins[directScanJoin]++
 	}
-	return joins, distinct
+	shape.distinct = distinct
+	return shape
 }
 
 // directScanJoin counts joins that read the subquery's scan without anything
@@ -114,9 +158,10 @@ func TestSmallOuterExistsUsesDistinctLeftJoin(t *testing.T) {
 			where s.b = 3 or exists (select 1 from big where big.a = s.a)`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			joins, distinct := existentialJoinShapes(t, sql, "big")
-			require.Zero(t, joins[plan.Node_MARK], "%v", joins)
-			require.True(t, distinct, "big must be joined through its distinct keys: %v", joins)
+			shape := existentialPlanShape(t, sql, "big")
+			require.Zero(t, shape.joins[plan.Node_MARK], "%v", shape.joins)
+			require.True(t, shape.distinct, "big must be joined through its distinct keys: %v", shape.joins)
+			require.True(t, shape.filtered, "the outer keys must filter the scan of big")
 		})
 	}
 }
@@ -124,11 +169,12 @@ func TestSmallOuterExistsUsesDistinctLeftJoin(t *testing.T) {
 // On the primary key every outer row matches at most once: no DISTINCT, and
 // the join reads the scan directly so the outer keys filter it.
 func TestSmallOuterExistsOnPrimaryKeyJoinsTheScan(t *testing.T) {
-	joins, distinct := existentialJoinShapes(t, `select s.a, exists (select 1 from bigpk
+	shape := existentialPlanShape(t, `select s.a, exists (select 1 from bigpk
 		where bigpk.a = s.b) from small s`, "bigpk")
-	require.Zero(t, joins[plan.Node_MARK], "%v", joins)
-	require.False(t, distinct)
-	require.NotZero(t, joins[directScanJoin], "%v", joins)
+	require.Zero(t, shape.joins[plan.Node_MARK], "%v", shape.joins)
+	require.False(t, shape.distinct)
+	require.NotZero(t, shape.joins[directScanJoin], "%v", shape.joins)
+	require.True(t, shape.filtered, "the outer keys must filter the scan of bigpk")
 }
 
 func TestExistentialMarkKeptWhenRewriteDoesNotApply(t *testing.T) {
@@ -140,12 +186,29 @@ func TestExistentialMarkKeptWhenRewriteDoesNotApply(t *testing.T) {
 		// No runtime filter crosses an aggregate on two columns.
 		"two keys, not unique": `select s.a, exists (select 1 from big
 			where big.a = s.a and big.b = s.b) from small s`,
+		// A runtime filter crosses an aggregate only on an integer key, so
+		// DISTINCT would group all of big.
+		"datetime key, not unique": `select s.a, exists (select 1 from big
+			where big.d = s.d) from small s`,
+		// big has 50 distinct k for 100 outer rows: the join would build on
+		// the distinct keys, so the outer keys would filter nothing.
+		"distinct keys fewer than the outer rows": `select s.a, exists (select 1 from big
+			where big.k = s.k) from small s`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			joins, distinct := existentialJoinShapes(t, sql, "big")
-			require.NotZero(t, joins[plan.Node_MARK], "%v", joins)
-			require.False(t, distinct)
+			shape := existentialPlanShape(t, sql, "big")
+			require.NotZero(t, shape.joins[plan.Node_MARK], "%v", shape.joins)
+			require.False(t, shape.distinct)
+			require.Zero(t, shape.groups, "the fallback must not add grouping")
 		})
+	}
+
+	// Hints that keep joins left-sided leave the build on the subquery.
+	for _, hints := range []string{"disableRightJoin=1", "joinOrdering=1"} {
+		shape := existentialPlanShape(t, `select s.a, exists (select 1 from big
+			where big.a = s.a) from small s`, "big", hints)
+		require.NotZero(t, shape.joins[plan.Node_MARK], "%s: %v", hints, shape.joins)
+		require.Zero(t, shape.groups, hints)
 	}
 
 	// A filtering EXISTS is a SEMI join, which the rewrite never sees.
