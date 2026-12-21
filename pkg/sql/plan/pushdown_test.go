@@ -1562,3 +1562,35 @@ func TestFullTextProjectionFilterPushdown(t *testing.T) {
 		})
 	}
 }
+
+func TestSequenceGroupingPublicationEligibility(t *testing.T) {
+	for _, tc := range []struct {
+		keys    string
+		publish bool
+	}{
+		{"nextval('s') x", true},
+		{"cast(nextval('s') as signed) x", true},
+		{"nextval('s') x, currval('other') y", false},
+		{"nextval('s') x, lastval() y", false},
+		{"nextval('s') x, nextval('s') y", false},
+		{"case when n_regionkey>0 then nextval('s') else '0' end x", false},
+		{"setval('s','1') x", false},
+	} {
+		stmt := "select count(*) from (select distinct n_nationkey, " + tc.keys + " from nation) d where x=currval('s')"
+		p, err := runOneStmt(NewMockOptimizer(true), t, stmt)
+		require.NoError(t, err, stmt)
+		q := p.GetQuery()
+		for n := q.Nodes[q.Steps[0]]; ; n = q.Nodes[n.Children[0]] {
+			if n.ExtraOptions == SequencePublication {
+				require.True(t, tc.publish, stmt)
+				require.Len(t, n.ProjectList, 1, stmt)
+				break
+			}
+			if len(n.GroupBy) > 0 {
+				require.False(t, tc.publish, stmt)
+				break
+			}
+			require.Len(t, n.Children, 1, stmt)
+		}
+	}
+}

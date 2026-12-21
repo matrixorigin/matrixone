@@ -2739,7 +2739,10 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 
 		for i, expr := range node.ProjectList {
 			globalRef := [2]int32{projectTag, int32(i)}
-			if !keepKeys && colRefCnt[globalRef] == 0 {
+			// A publication projection has just one required expression
+			// (NEXTVAL or its cast). Plain key columns have already proved
+			// uniqueness and need not be copied to the spillable source.
+			if colRefCnt[globalRef] == 0 && (!keepKeys || (node.ExtraOptions == SequencePublication && expr.GetCol() != nil)) {
 				continue
 			}
 

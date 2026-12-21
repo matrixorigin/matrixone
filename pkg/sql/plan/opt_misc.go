@@ -1294,14 +1294,22 @@ func (builder *QueryBuilder) rewriteEffectlessAggToProject(rootID int32) {
 // any consumer observes the session sequence state.
 const SequencePublication = "sequence_publication"
 
-func containsSequenceWrite(e *plan.Expr) bool {
-	if fn := e.GetF().GetFunc(); fn != nil {
-		id, _ := function.DecodeOverloadID(fn.Obj)
-		if id == function.NEXTVAL || id == function.SETVAL {
-			return true
+// A projection can pair sequence reads with writes in row order. A group
+// evaluates whole vectors instead. Only replace the latter when the sole
+// required expression is a single, unconditional allocation.
+func singleNextvalKey(key *plan.Expr) bool {
+	for fn := key.GetF(); fn != nil && fn.Func != nil; fn = key.GetF() {
+		id, _ := function.DecodeOverloadID(fn.Func.Obj)
+		if id == function.NEXTVAL && len(fn.Args) == 1 {
+			name := fn.Args[0].GetLit()
+			return name != nil && name.Src == nil && name.GetSval() != ""
 		}
+		if id != function.CAST || len(fn.Args) != 2 {
+			return false
+		}
+		key = fn.Args[0]
 	}
-	return slices.ContainsFunc(scalarExprChildren(e), containsSequenceWrite)
+	return false
 }
 
 func (builder *QueryBuilder) projectUniqueGroups(id, drainRoot int32, single func(int32) bool) {
@@ -1323,14 +1331,16 @@ func (builder *QueryBuilder) projectUniqueGroups(id, drainRoot int32, single fun
 	}
 	groupCol := make([]int32, 0, len(node.GroupBy))
 	checked := make(map[[2]int32]groupingKeyInfo)
-	keepKeys := false
+	var required *plan.Expr
+	requiredCount := 0
 	for _, key := range node.GroupBy {
 		info, safe := builder.analyzeGroupingKey(key, input, checked)
 		if !safe {
 			if drainRoot < 0 || key == nil {
 				return
 			}
-			keepKeys = true
+			requiredCount++
+			required = key
 		}
 		if info.column != nil {
 			groupCol = append(groupCol, info.column.ColPos)
@@ -1339,7 +1349,7 @@ func (builder *QueryBuilder) projectUniqueGroups(id, drainRoot int32, single fun
 	if !containsAllPKs(groupCol, scan.TableDef) {
 		return
 	}
-	if keepKeys {
+	if requiredCount > 0 {
 		// Full consumption alone is insufficient. A streaming projection
 		// exposes each batch before later keys run. A volatile consumer
 		// (e.g. CURRVAL after NEXTVAL) can observe that difference.
@@ -1354,7 +1364,7 @@ func (builder *QueryBuilder) projectUniqueGroups(id, drainRoot int32, single fun
 			publish = publish || hasVolatileGroupingConsumer(builder.qry.Nodes[cur])
 		}
 		if publish {
-			if node.ExtraOptions != "" || !slices.ContainsFunc(node.GroupBy, containsSequenceWrite) {
+			if node.ExtraOptions != "" || requiredCount != 1 || !singleNextvalKey(required) {
 				return
 			}
 			node.ExtraOptions = SequencePublication
