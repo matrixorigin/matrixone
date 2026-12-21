@@ -5070,7 +5070,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	for idx, sltStmt := range selectStmts {
 		subCtx := NewBindContext(builder, ctx)
 		subCtx.numericProjectionTypes = setProjectionTypes
-		if !distinct && len(ctx.mysqlSpecialProjectionTypes) > 0 {
+		if allUnionAll && !distinct && len(ctx.mysqlSpecialProjectionTypes) > 0 {
 			subCtx.mysqlSpecialProjectionTypes = ctx.mysqlSpecialProjectionTypes
 		}
 		subCtx.normalizeGroupingSetDistinct = distinct && groupingOrderResolve != nil

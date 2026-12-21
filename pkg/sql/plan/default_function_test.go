@@ -1313,5 +1313,64 @@ func TestDefaultFuncReviewP1Regressions(t *testing.T) {
 		}
 		require.True(t, containsBitmapOne, "INSERT IGNORE SELECT DEFAULT(s) must preserve SET bitmap 1")
 		require.False(t, containsDisplaySet, "INSERT IGNORE SELECT DEFAULT(s) must not convert to display string")
+
+		// UNION ALL keeps same-domain SET bitmap 1 under INSERT IGNORE; distinct UNION converts to display text.
+		pUnionAll, err := buildSingleStmt(mock, t,
+			"INSERT IGNORE INTO set_ign_sel_t (id, s) SELECT 3, DEFAULT(s) FROM set_ign_sel_t WHERE id = 1 UNION ALL SELECT 4, DEFAULT(s) FROM set_ign_sel_t WHERE id = 1")
+		require.NoError(t, err)
+		containsDisplaySet, containsBitmapOne = false, false
+		for _, n := range resolveQueryPlan(pUnionAll).GetQuery().GetNodes() {
+			for _, expr := range n.GetProjectList() {
+				walk(expr)
+			}
+		}
+		require.True(t, containsBitmapOne, "INSERT IGNORE SELECT ... UNION ALL must preserve SET bitmap 1")
+		require.False(t, containsDisplaySet, "INSERT IGNORE SELECT ... UNION ALL must not convert SET to display string")
+
+		pUnionDistinct, err := buildSingleStmt(mock, t,
+			"INSERT IGNORE INTO set_ign_sel_t (id, s) SELECT 5, DEFAULT(s) FROM set_ign_sel_t WHERE id = 1 UNION SELECT 5, DEFAULT(s) FROM set_ign_sel_t WHERE id = 1")
+		require.NoError(t, err)
+		containsDisplaySet = false
+		for _, n := range resolveQueryPlan(pUnionDistinct).GetQuery().GetNodes() {
+			for _, expr := range n.GetProjectList() {
+				walk(expr)
+			}
+		}
+		require.True(t, containsDisplaySet, "INSERT IGNORE SELECT ... UNION must deduplicate SET via display semantics")
+	})
+
+	t.Run("INSERT SELECT UNION deduplicates ENUM via display semantics", func(t *testing.T) {
+		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE enum_union_src (id INT PRIMARY KEY, e ENUM('') DEFAULT '')")
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE enum_union_dst (id INT PRIMARY KEY, e ENUM('') DEFAULT '')")
+		mock.ctxt.tables["enum_union_src"].TableType = catalog.SystemOrdinaryRel
+		mock.ctxt.tables["enum_union_dst"].TableType = catalog.SystemOrdinaryRel
+
+		p, err := buildSingleStmt(mock, t,
+			"INSERT INTO enum_union_dst (id, e) SELECT 13, e FROM enum_union_src WHERE id = 1 UNION SELECT 13, e FROM enum_union_src WHERE id = 4")
+		require.NoError(t, err)
+		var displayCount int
+		var walk func(*planpb.Expr)
+		walk = func(e *planpb.Expr) {
+			if e == nil {
+				return
+			}
+			if fn := e.GetF(); fn != nil {
+				if fn.GetFunc().GetObjName() == moEnumCastIndexToValueFun {
+					displayCount++
+				}
+				for _, arg := range fn.Args {
+					walk(arg)
+				}
+			}
+		}
+		for _, n := range resolveQueryPlan(p).GetQuery().GetNodes() {
+			if n.GetNodeType() == planpb.Node_PROJECT {
+				for _, expr := range n.GetProjectList() {
+					walk(expr)
+				}
+			}
+		}
+		require.GreaterOrEqual(t, displayCount, 2, "both UNION branches must project display ENUM values before deduplication")
 	})
 }
