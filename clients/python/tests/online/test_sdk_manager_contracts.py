@@ -671,7 +671,7 @@ async def test_computed_predicate_preserves_write_scope(client, async_client, ki
 async def test_pick_string_keys_preserve_exact_values(client, async_client, kind):
     owner = client if kind == 'sync' else async_client
     src, dst = name('pick_src_'), name('pick_dst_')
-    keys = [r'c:\new', "O'Reilly", 'trailing\\']
+    keys = [r'c:\new', "O'Reilly", 'trailing\\', '1.119', '1.12']
     try:
         for table in (src, dst):
             client.execute(f'CREATE TABLE {table}(k VARCHAR(80) PRIMARY KEY, v INT)')
@@ -701,6 +701,28 @@ async def test_pick_rejects_binary_key_before_accept_can_replace_text(client, as
         assert client.execute(select).rows == [('0x68656c6c6f', 2), ('hello', 1)]
         await resolve(owner.branch.pick(src, dst, ['hello'], on_conflict='accept'))
         assert client.execute(select).rows == [('0x68656c6c6f', 2), ('hello', 11)]
+    finally:
+        for table in (src, dst):
+            client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async'])
+async def test_pick_rejects_rounding_before_any_row_is_copied(client, async_client, kind):
+    owner = client if kind == 'sync' else async_client
+    src, dst = name('pick_src_'), name('pick_dst_')
+    try:
+        for table in (src, dst):
+            client.execute(f'CREATE TABLE {table}(k DECIMAL(20,2) PRIMARY KEY, v INT)')
+        client.execute(f'INSERT INTO {src} VALUES (1.11,11),(1.12,22)')
+        client.execute(f'INSERT INTO {dst} VALUES (1.11,1),(1.12,2)')
+        select = f'SELECT v FROM {dst} ORDER BY k'
+        for key in (Decimal('1.119'), 1.119, '1.119', '1119e-3'):
+            with pytest.raises(BranchError, match='exactly'):
+                await resolve(owner.branch.pick(src, dst, [Decimal('1.11'), key], 'accept'))
+            assert client.execute(select).rows == [(1,), (2,)]
+        await resolve(owner.branch.pick(src, dst, [Decimal('1.1200')], 'accept'))
+        assert client.execute(select).rows == [(1,), (22,)]
     finally:
         for table in (src, dst):
             client.execute(f'DROP TABLE IF EXISTS {table}')

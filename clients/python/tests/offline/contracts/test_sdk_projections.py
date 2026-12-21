@@ -273,3 +273,21 @@ def test_projection_preserves_quoted_names_and_executable_comment_fields():
     assert projection_fields("'/*!99999 a, */', *") == ["'/*!99999 a, */'", '*']
     with pytest.raises(ValueError, match='Version-dependent'):
         projection_fields('/*!80031 id, */ items.*')
+
+
+def test_legacy_explicit_computed_alias_is_readable(client):
+    for fields in [('id', 'n * 2 AS doubled'), ('*', 'n * 2 AS doubled')]:
+        row = Query(Item, client).select(*fields).one()
+        assert (row.id, row.doubled) == (1, 8)
+    row = Query(Colliding, client).select('*', 'n * 2 AS n').one()
+    assert (row.value, row.n) == (4, 8)
+    assert Query(Colliding, client).select('*').one().n is None
+
+
+def test_unknown_projection_width_cannot_shift_processors(client):
+    from types import SimpleNamespace
+
+    score = sa.type_coerce(Item.id + 10, PlusOne).label('score')
+    result = SimpleNamespace(columns=['id', 'n', 'score'], rows=[(1, 4, 11)])
+    with pytest.raises(ValueError, match='width'):
+        client.query(Item).select('unknown_expansion', score)._materialize(result)

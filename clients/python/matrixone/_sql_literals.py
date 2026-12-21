@@ -239,6 +239,12 @@ def projection_fields(sql):
     return candidates[0]
 
 
+# Match the server's select_option_list before a wildcard. The cursor
+# width check in the ORM remains mandatory for unknown expansions.
+_SELECT_OPTIONS = re.compile(
+    r'(?i)^(?:(?:ALL|DISTINCT(?:ROW)?|HIGH_PRIORITY|STRAIGHT_JOIN|SQL_(?:SMALL_RESULT|BIG_RESULT|'
+    r'BUFFER_RESULT|CALC_FOUND_ROWS|NO_CACHE))\s+)+'
+)
 _COMMENT_VERSION = re.compile(r'[0-9]*')
 _PROJECTION_NAME = r'(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|[\w$]+)'
 _QUALIFIED_STAR = re.compile(rf'(?:({_PROJECTION_NAME})\s*\.\s*)?({_PROJECTION_NAME})\s*\.\s*\*')
@@ -248,7 +254,7 @@ def _projection_field(parts):
     field = ' '.join(parts).strip()
     if field.endswith('*'):
         # Normalize SELECT modifiers and whitespace only in result metadata.
-        field = re.sub(r'(?i)^(?:DISTINCT(?:ROW)?|ALL)\s+', '', field)
+        field = _SELECT_OPTIONS.sub('', field)
         match = _QUALIFIED_STAR.fullmatch(field)
         if match:
             field = '.'.join(name for name in match.groups() if name) + '.*'

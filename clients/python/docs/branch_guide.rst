@@ -266,8 +266,14 @@ Picking rows by primary key
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Use a client outside an explicit transaction for both MERGE and PICK.
+Session-bound PICK fails before starting a transaction or executing SQL.
 PICK accepts a nonempty iterable of scalar primary keys. It skips conflicts
 by default. Use ``on_conflict="accept"`` to take the source values.
+For fractional keys (including numeric text), the SDK reads the source
+primary key type once per batch with SHOW COLUMNS. If a DECIMAL key would
+require rounding, the entire request fails before PICK. Trailing zeros are
+accepted. Keep the schema stable during the check and PICK, which are
+separate statements. Native PICK can round keys on older and current servers.
 Supply text keys as ``str``. Binary keys are rejected because the server
 can interpret the hex literal as a different text key.
 Text keys can contain backslashes. The SDK rejects NUL and text containing

@@ -645,6 +645,8 @@ async def test_projection_identity_with_colliding_names(client, async_client):
         client.execute(f'INSERT INTO {table} VALUES (1, 4)')
         legacy = Query(Left, client).select('id AS `key`', 'n AS `value`').first()
         assert (legacy.key, legacy.value) == (1, 4)
+        computed = Query(Right, client).select('*', 'n * 2 AS n').one()
+        assert (computed.value, computed.n) == (4, 8)
         for owner in (client, async_client):
             row = owner.query(Right).first()
             if inspect.isawaitable(row):
@@ -655,6 +657,11 @@ async def test_projection_identity_with_colliding_names(client, async_client):
             if inspect.isawaitable(row):
                 row = await row
             assert tuple(row) == (1, 1, 104, 111, 1, 4)
+            for star in ('SQL_NO_CACHE *', 'HIGH_PRIORITY SQL_SMALL_RESULT *', '/*! SQL_CALC_FOUND_ROWS */ *'):
+                row = owner.query(Left).select(star, score).first()
+                if inspect.isawaitable(row):
+                    row = await row
+                assert tuple(row) == (1, 104, 111)
             other = sa.orm.aliased(Right, name='rhs')
             query = owner.query(Left).join(other, Left.key == other.id)
             row = query.select('rhs.*', Left.value.label('processed')).first()

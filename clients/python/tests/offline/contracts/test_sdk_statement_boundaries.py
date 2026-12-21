@@ -75,3 +75,59 @@ async def test_pick_validates_before_dispatch_and_uses_the_selected_executor():
         await pick(iter([1, "O'Reilly"]))
         execute.assert_called_once_with("data branch pick db.src into db.dst keys(1, 'O''Reilly') when conflict accept")
     client.execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_pick_scale_is_checked_once_before_dispatch():
+    from decimal import Decimal
+
+    client = SimpleNamespace(_engine=object(), execute=Mock())
+    for cls, execute in [(BranchManager, Mock()), (AsyncBranchManager, AsyncMock())]:
+        manager = cls(client, executor=SimpleNamespace(execute=execute))
+
+        async def pick(keys):
+            result = manager.pick('db.src', 'db.dst', keys, 'accept')
+            if cls is AsyncBranchManager:
+                await result
+
+        for key in [Decimal('1.119'), 1.119, '1.119', '1119e-3', '-.001', '0.0010']:
+            execute.reset_mock()
+            execute.return_value = SimpleNamespace(rows=[('k', 'DECIMAL(20,2)')])
+            with pytest.raises(BranchError, match='exactly'):
+                await pick(iter([1, key]))
+            assert execute.call_count == 1 and execute.call_args[0][0].startswith('SHOW COLUMNS')
+        execute.reset_mock()
+        await pick([Decimal('1.1200'), '112e-2', 1.11])
+        assert execute.call_count == 2
+        for rows in ([], [('k', 'decimal')], [('k', 'int'), ('j', 'int')]):
+            execute.reset_mock()
+            execute.return_value = SimpleNamespace(rows=rows)
+            with pytest.raises(BranchError):
+                await pick(['1.119'])
+            assert execute.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_pick_never_starts_or_commits_a_session_transaction():
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.orm import Session
+
+    client = SimpleNamespace(_engine=object())
+    with Session() as session:
+        manager = BranchManager(client, executor=session)
+        with pytest.raises(BranchError, match='requires a client'):
+            manager.pick('src', 'dst', ['1.119'])
+        assert not session.in_transaction()
+        with session.begin():
+            with pytest.raises(BranchError, match='requires a client'):
+                manager.pick('src', 'dst', [1])
+            assert session.in_transaction()
+    async with AsyncSession() as session:
+        manager = AsyncBranchManager(client, executor=session)
+        with pytest.raises(BranchError, match='requires a client'):
+            await manager.pick('src', 'dst', ['1.119'])
+        assert not session.in_transaction()
+        async with session.begin():
+            with pytest.raises(BranchError, match='requires a client'):
+                await manager.pick('src', 'dst', [1])
+            assert session.in_transaction()

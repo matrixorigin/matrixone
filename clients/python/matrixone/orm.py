@@ -508,12 +508,16 @@ class Query:
         mapped = self._mapped_columns()
         if mapped is None:
             return [self.model_class(**dict(zip(columns, row))) for row in result.rows]
+        # Explicit projections can also name computed properties. A physical
+        # wildcard must never populate one from an excluded column.
+        readable = set(self.model_class.__mapper__.column_attrs.keys())
         physical = {name: key for key, name in mapped.items()}
         excluded = {col.name for col in table.columns} - physical.keys()
-        attributes = [physical.get(name, name if name in mapped and name not in excluded else None) for name in columns]
+        attributes = [physical.get(name, name if name in readable and name not in excluded else None) for name in columns]
         # An explicit AS can deliberately name an attribute that shares a
         # name with an excluded column. Wildcard slots remain physical.
-        if self._select_columns and excluded.intersection(mapped):
+        collisions = {name for name in readable if name in excluded or physical.get(name, name) != name}
+        if self._select_columns and collisions:
             fields = [part for field in self._select_columns for part in projection_fields(field)]
             stars = [i for i, field in enumerate(fields) if _is_wildcard(field)]
             for i, field in enumerate(fields):
@@ -522,7 +526,7 @@ class Query:
                 if stars and stars[0] < i < stars[-1]:
                     raise ValueError('Ambiguous alias between wildcard projections')
                 slot = i if not stars or i < stars[0] else len(columns) - len(fields) + i
-                if 0 <= slot < len(columns) and columns[slot] in mapped:
+                if 0 <= slot < len(columns) and columns[slot] in readable:
                     attributes[slot] = columns[slot]
         return [
             self.model_class(**{key: value for key, value in zip(attributes, row) if key is not None})
@@ -1657,6 +1661,8 @@ class BaseMatrixOneQuery:
             i: self._wildcard_sources(str(col).strip()) for i, col in enumerate(projection) if _is_wildcard(col)
         }
         if not stars:
+            if len(projection) != len(names):
+                raise ValueError('Projection width does not match query result')
             return projection, len(projection) != len(self._select_columns)
         if len(stars) == 1:
             start, sources = next(iter(stars.items()))

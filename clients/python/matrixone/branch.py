@@ -21,10 +21,47 @@ Unified branch management supporting sync/async and client/session executors.
 from typing import Optional, Union, Any, Dict, List, Type, Iterable
 from collections.abc import Mapping
 from enum import Enum
+import re
 
 from .exceptions import BranchError, ConnectionError
 from ._sql_literals import sql_literal, sql_object_name, sql_string_token, string_grammar_token
-from ._utils import get_table_name
+from ._utils import get_table_name, rows_from_result
+
+
+def _pick_scale(key):
+    """Minimum scale for the decimal spelling sent to PICK, ignoring trailing zeros."""
+    if isinstance(key, int):
+        return 0
+    text = str(key).strip()
+    if '.' not in text and 'e' not in text.lower():
+        return 0
+    match = re.fullmatch(r'[+-]?([0-9]*)(?:\.([0-9]*))?(?:[eE]([+-]?[0-9]+))?', text)
+    if not match:
+        return 0
+    whole, fraction, exponent = match.groups()
+    fraction = fraction or ''
+    digits = whole + fraction
+    significant = digits.rstrip('0')
+    if not significant:
+        return 0
+    # Bound exponent parsing even for arbitrary VARCHAR keys. No MatrixOne
+    # DECIMAL can hold more than 76 fractional digits.
+    power = (exponent or '0').lstrip('+-0')
+    if len(power) > 18:
+        return 77 if exponent.startswith('-') else 0
+    shift = int(power or '0') * (-1 if exponent and exponent.startswith('-') else 1)
+    return max(0, len(significant) - len(whole) - shift)
+
+
+def _check_pick_scale(result, scale):
+    rows = rows_from_result(result)
+    if len(rows) != 1 or len(rows[0]) < 2 or not isinstance(rows[0][1], str):
+        raise BranchError('Cannot determine the scalar primary key type for PICK')
+    kind = rows[0][1].lower()
+    if kind.startswith(('decimal', 'numeric')):
+        match = re.fullmatch(r'(?:decimal|numeric)\(\d+,\s*(\d+)\)', kind)
+        if not match or scale > int(match[1]):
+            raise BranchError('PICK key cannot be represented exactly by the DECIMAL primary key')
 
 
 class DiffOutput(str, Enum):
@@ -152,7 +189,14 @@ class BaseBranchManager:
     ) -> str:
         return self._build_transfer_sql("merge", source_table, target_table, on_conflict)
 
-    def _build_pick_sql(self, source_table, target_table, keys, on_conflict):
+    def _prepare_pick(self, source_table, target_table, keys, on_conflict):
+        from sqlalchemy.ext.asyncio import AsyncSession
+        from sqlalchemy.orm import Session
+
+        # Even the metadata read would autobegin a Session transaction.
+        # Never switch executors or commit a caller's pending changes.
+        if isinstance(self.executor, (Session, AsyncSession)):
+            raise BranchError("PICK requires a client outside a session transaction")
         if isinstance(keys, (str, bytes, bytearray, memoryview, Mapping)):
             raise BranchError("keys must be a non-empty iterable of scalar primary keys")
         try:
@@ -174,7 +218,15 @@ class BaseBranchManager:
             )
         except (TypeError, ValueError) as exc:
             raise BranchError(str(exc)) from exc
-        return self._build_transfer_sql("pick", source_table, target_table, on_conflict, f" keys({clause})")
+        sql = self._build_transfer_sql("pick", source_table, target_table, on_conflict, f" keys({clause})")
+        # Both supported servers round fractional literals to the PK scale.
+        # Check once per affected batch, including decimal-looking strings.
+        scale = max(map(_pick_scale, keys))
+        metadata = None
+        if scale:
+            source = sql_object_name(source_table, qualified=True)
+            metadata = f"SHOW COLUMNS FROM {source} WHERE `Key`='PRI'"
+        return sql, metadata, scale
 
     @staticmethod
     def _build_transfer_sql(operation, source_table, target_table, on_conflict, key_clause=""):
@@ -452,9 +504,14 @@ class BranchManager(BaseBranchManager):
         """
         if not self.client._engine:
             raise ConnectionError("Not connected to database")
-        sql = self._build_pick_sql(source_table, target_table, keys, on_conflict)
+        sql, metadata, scale = self._prepare_pick(source_table, target_table, keys, on_conflict)
+        execute = self._get_executor().execute
         try:
-            self._get_executor().execute(sql)
+            if metadata:
+                _check_pick_scale(execute(metadata), scale)
+            execute(sql)
+        except BranchError:
+            raise
         except Exception as e:
             raise BranchError(f"Failed to pick table rows: {e}") from e
 
@@ -823,9 +880,14 @@ class AsyncBranchManager(BaseBranchManager):
         """
         if not self.client._engine:
             raise ConnectionError("Not connected to database")
-        sql = self._build_pick_sql(source_table, target_table, keys, on_conflict)
+        sql, metadata, scale = self._prepare_pick(source_table, target_table, keys, on_conflict)
+        execute = self._get_executor().execute
         try:
-            await self._get_executor().execute(sql)
+            if metadata:
+                _check_pick_scale(await execute(metadata), scale)
+            await execute(sql)
+        except BranchError:
+            raise
         except Exception as e:
             raise BranchError(f"Failed to pick table rows: {e}") from e
 
