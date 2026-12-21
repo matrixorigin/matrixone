@@ -77,11 +77,14 @@ func finalMergeGroupBound(n *plan.Node) float64 {
 }
 
 // tryPartitionFinalMerge replaces the single final MergeGroup of a local
-// multi-lane aggregate by several owners. Each lane's partial Group routes its
-// groups by a hash of the complete key to one owner, so every owner merges a
-// disjoint set of groups and the owners run in parallel. Without it one
-// goroutine merges lanes x groups partial rows after all lanes have finished
-// (TPC-H Q16 at 32 lanes: 0.89M partial rows, ~70 ms on one core).
+// multi-lane aggregate by several owners. The lanes' partial groups go to
+// routers that send each group by a hash of its complete key to one owner, so
+// every owner merges a disjoint set of groups and the owners run in parallel.
+// Without it one goroutine merges lanes x groups partial rows after all lanes
+// have finished (TPC-H Q16 at 32 lanes: 0.89M partial rows, ~70 ms on one
+// core). Each router buffers through its own statement-accounted shuffle, and
+// owners are admitted like the final DISTINCT split: each takes at least
+// 128 MiB of the spill threshold and room in the query memory budget.
 func (c *Compile) tryPartitionFinalMerge(
 	n, child *plan.Node,
 	ss []*Scope,
@@ -90,13 +93,18 @@ func (c *Compile) tryPartitionFinalMerge(
 	hashMode int32,
 	keyNullable bool,
 ) *Scope {
+	const minOwnerSpill = 128 << 20
 	if c.IsTpQuery() || c.isPrepare || c.ncpu <= 1 || c.addr == "" || len(c.cnList) != 1 ||
 		c.cnList[0].Addr != c.addr || groupingAware || len(n.GroupBy) == 0 ||
 		(len(n.GroupingFlag) != 0 && (len(n.GroupingFlag) != len(n.GroupBy) || slices.Contains(n.GroupingFlag, false))) ||
-		len(n.GroupByHashKey) != 0 {
+		len(n.GroupByHashKey) != 0 || (n.SpillMem != 0 && n.SpillMem < 2*minOwnerSpill) {
 		return nil
 	}
 	if _, expands := plan2.DecodeGroupingSetExpandOption(child.ExtraOptions); expands {
+		return nil
+	}
+	q := c.pn.GetQuery()
+	if q == nil || queryMayProduceGroupingSentinels(q) {
 		return nil
 	}
 	keys := finalMergeRouteKeys(n)
@@ -117,38 +125,93 @@ func (c *Compile) tryPartitionFinalMerge(
 	if float64(lanes)*finalMergeGroupBound(n) < finalMergeSplitMinRows {
 		return nil
 	}
-	dop := min(lanes, c.capFanoutByMaxDop(c.ncpu))
+	// An owned shuffle checks the partial schema: keys, then state columns.
+	// Routers buffer up to a block of rows per owner before they hand it over,
+	// where the single merge consumed each partial batch at once. Admit only
+	// fixed-width states, so that the buffers are bounded by the declared
+	// width: an encoded sketch or saved-argument state can take kilobytes per
+	// group (approx_count_distinct, median).
+	states, ok, err := group.PartialStateTypes(c.proc.Mp(), aggs)
+	if err != nil || !ok {
+		return nil
+	}
+	stateWidth := 0
+	for _, typ := range states {
+		if typ.IsVarlen() {
+			return nil
+		}
+		stateWidth += typ.TypeSize()
+	}
+	carriers := make([]plan.Type, len(n.GroupBy))
+	routeNDV := 1.0
+	for i, key := range n.GroupBy {
+		carriers[i] = key.Typ
+	}
+	for _, i := range keys {
+		routeNDV *= n.GroupBy[i].Ndv
+	}
+	width, ok := plan2.MaterializedDeclaredRowSize(carriers)
+	if !ok {
+		return nil
+	}
+	dop := c.localOwnerDop(n.SpillMem, lanes, width+float64(stateWidth), routeNDV)
 	if dop < 2 {
 		return nil
 	}
 
-	owners := c.newScopeListWithNode(dop, len(ss), c.cnList[0])
-	sends := make([]*dispatch.Dispatch, len(ss))
-	for i, s := range ss {
-		send, err := constructLocalDispatchFromScopes(i, owners, s)
-		if err != nil {
-			for _, built := range sends[:i] {
-				built.Release()
-			}
-			ReleaseScopes(owners)
-			return nil
+	// Construct every dispatch before changing an input scope, so that a
+	// refusal leaves the plain merge to the caller.
+	routers := c.newScopeListWithNode(dop, len(ss), c.cnList[0])
+	owners := c.newScopeListWithNode(dop, dop, c.cnList[0])
+	feeds := make([]*dispatch.Dispatch, 0, len(ss))
+	sends := make([]*dispatch.Dispatch, 0, dop)
+	release := func() {
+		for _, d := range append(feeds, sends...) {
+			d.Release()
 		}
-		sends[i] = send
+		ReleaseScopes(routers)
+		ReleaseScopes(owners)
 	}
 	for i, s := range ss {
+		feed, err := constructLocalDispatchFromScopes(i, routers, s)
+		if err != nil {
+			release()
+			return nil
+		}
+		feeds = append(feeds, feed)
+	}
+	for j, router := range routers {
+		send, err := constructLocalDispatchFromScopes(j, owners, router)
+		if err != nil {
+			release()
+			return nil
+		}
+		sends = append(sends, send)
+	}
+
+	// Lanes hand whole partial batches to any router; a router owns its
+	// shuffle pool alone, within the owned pool's holder limit.
+	for i, s := range ss {
+		feeds[i].FuncId = dispatch.SendToAnyLocalFunc
+		feeds[i].SetAnalyzeControl(c.anal.curNodeIdx, false)
+		s.setRootOperator(feeds[i])
+		s.IsEnd = true
+	}
+	routers[0].PreScopes = append(routers[0].PreScopes, ss...)
+	for j, router := range routers {
 		route := shuffle.NewArgument()
 		route.ShuffleType = int32(plan.ShuffleType_Hash)
 		route.ShuffleKeyColumns = append([]int32(nil), keys...)
 		route.BucketNum, route.DrainAllBuckets = int32(dop), true
+		route.OwnedOutput, route.OwnedColumnCount = true, len(n.GroupBy)+len(states)
 		route.SetAnalyzeControl(c.anal.curNodeIdx, false)
-		s.setRootOperator(route)
-		send := sends[i]
-		send.FuncId, send.ShuffleType = dispatch.ShuffleToAllFunc, plan2.ShuffleToRegIndex
-		send.SetAnalyzeControl(c.anal.curNodeIdx, false)
-		s.setRootOperator(send)
-		s.IsEnd = true
+		router.setRootOperator(route)
+		sends[j].FuncId, sends[j].ShuffleType = dispatch.ShuffleToAllFunc, plan2.ShuffleToRegIndex
+		sends[j].SetAnalyzeControl(c.anal.curNodeIdx, false)
+		router.setRootOperator(sends[j])
+		router.IsEnd = true
 	}
-	owners[0].PreScopes = append(owners[0].PreScopes, ss...)
+	owners[0].PreScopes = append(owners[0].PreScopes, routers...)
 
 	currentFirstFlag := c.anal.isFirst
 	for _, owner := range owners {

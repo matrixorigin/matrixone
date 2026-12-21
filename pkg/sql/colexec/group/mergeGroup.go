@@ -578,6 +578,29 @@ func (ctr *container) measurePartialWidth(singleGroup bool) error {
 	return nil
 }
 
+// PartialStateTypes returns the aggregate state columns that a keyed partial
+// Group writes after its keys for aggs, as measurePartialWidth counts them for
+// MergeGroup. ok is false when they are not known before execution: a
+// user-defined aggregate makes its program at run time.
+func PartialStateTypes(mp *mpool.MPool, aggs []aggexec.AggFuncExecExpression) (typs []types.Type, ok bool, err error) {
+	for _, ag := range aggs {
+		if ag.GetAggID() == aggexec.AggIdOfUda {
+			return nil, false, nil
+		}
+		args := make([]types.Type, len(ag.GetArgExpressions()))
+		for i, arg := range ag.GetArgExpressions() {
+			args[i] = types.MustTypeFromPlan(arg.Typ)
+		}
+		exec, err := aggexec.MakeGroupAgg(mp, ag.GetAggID(), ag.IsDistinct(), nil, ag.GetExtraConfig(), args...)
+		if err != nil {
+			return nil, false, err
+		}
+		typs = append(typs, exec.PartialTypes()...)
+		exec.Free()
+	}
+	return typs, true, nil
+}
+
 // validateMergeGroupHashMetadata keeps the serialized hash mode honest before
 // an IntHashMap sees the partial. Its key encoder uses fixed eight-byte slots
 // and trusts both the global NULL marker mode and the combined physical width.
