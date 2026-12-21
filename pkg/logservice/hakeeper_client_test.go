@@ -2056,6 +2056,12 @@ func TestAllocateBatchIDRetriesPrepareClientErrorUntilContextDone(t *testing.T) 
 		hakeeperClientRetryInterval = originalRetryInterval
 	}()
 
+	// The context ends on the third failed attempt, by count rather than by a
+	// tight deadline, so a stalled runner cannot starve the retries. The client
+	// insists on a deadline; this one is only a backstop.
+	const lastAttempt = 3
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
 	attempts := 0
 	newHAKeeperClientFunc = func(
 		context.Context,
@@ -2063,6 +2069,9 @@ func TestAllocateBatchIDRetriesPrepareClientErrorUntilContextDone(t *testing.T) 
 		HAKeeperClientConfig,
 	) (*hakeeperClient, error) {
 		attempts++
+		if attempts == lastAttempt {
+			cancel()
+		}
 		return nil, net.ErrClosed
 	}
 	hakeeperClientRetryInterval = 20 * time.Millisecond
@@ -2071,13 +2080,13 @@ func TestAllocateBatchIDRetriesPrepareClientErrorUntilContextDone(t *testing.T) 
 		cfg: HAKeeperClientConfig{AllocateIDBatch: 2},
 	}
 	c.allocMu.allocIDByKey = make(map[string]*allocID)
-	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Millisecond)
-	defer cancel()
 
+	start := time.Now()
 	_, err := c.AllocateIDByKeyWithBatch(ctx, "x", 2)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.GreaterOrEqual(t, attempts, 2)
-	require.Less(t, attempts, 10)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, lastAttempt, attempts)
+	// Each retry waited out the interval instead of spinning.
+	require.GreaterOrEqual(t, time.Since(start), (lastAttempt-1)*hakeeperClientRetryInterval)
 }
 
 func TestAllocateBatchIDRetriesEOFSendError(t *testing.T) {
