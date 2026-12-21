@@ -157,3 +157,102 @@ func testMergeRandomRuns(t *testing.T, runs int, distinct int64, clustered bool)
 	proc.Free()
 	require.Zero(t, mp.CurrNB())
 }
+
+// TestMergeWideRowsStopsAtOutputLimit merges two runs with short winning
+// ranges of rows of up to 44 MiB. The output must be cut at the row that
+// reaches maxBatchSizeToSend: a larger batch exceeds the memory budget.
+func TestMergeWideRowsStopsAtOutputLimit(t *testing.T) {
+	const blobs = 4
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	mp := proc.Mp()
+	op := &MergeOrder{
+		OrderBySpecs:   []*plan.OrderBySpec{{Expr: newExpression(0, types.T_int64)}},
+		SpillThreshold: 512 << 20,
+	}
+	state := installMergeOrderTestAllocation(t, op, proc, 200<<20)
+	megabytes := map[int64]int{0: 2, 1: 2, 2: 6, 3: 6, 4: 11, 5: 0}
+	payload := make([]byte, 11<<20)
+	runs := [][]int64{{0, 1, 4}, {2, 3, 5}}
+	input := make([]*batch.Batch, 0, len(runs))
+	for _, keys := range runs {
+		bat := batch.NewWithSize(1 + blobs)
+		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+		for i := range blobs {
+			bat.Vecs[1+i] = vector.NewVec(types.T_blob.ToType(), mp)
+		}
+		for _, key := range keys {
+			require.NoError(t, vector.AppendFixed(bat.Vecs[0], key, false, mp))
+			for i := range blobs {
+				require.NoError(t, vector.AppendBytes(bat.Vecs[1+i], payload[:megabytes[key]<<20], false, mp))
+			}
+		}
+		bat.SetRowCount(len(keys))
+		input = append(input, bat)
+	}
+	op.AppendChild(colexec.NewMockOperator().WithBatchs(input))
+	require.NoError(t, op.Prepare(proc))
+	var batches [][]int64
+	for {
+		result, err := vm.Exec(op, proc)
+		require.NoError(t, err)
+		if bat := result.Batch; bat != nil && bat.RowCount() > 0 {
+			keys := slices.Clone(vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0]))
+			for row, key := range keys {
+				for i := range blobs {
+					require.Len(t, bat.Vecs[1+i].GetBytesAt(row), megabytes[key]<<20)
+				}
+			}
+			batches = append(batches, keys)
+		}
+		if result.Status == vm.ExecStop {
+			break
+		}
+	}
+	require.False(t, op.ctr.spilling)
+	require.Equal(t, [][]int64{{0, 1, 2, 3}, {4, 5}}, batches)
+
+	op.Children[0].Free(proc, false, nil)
+	op.Free(proc, false, nil)
+	finalizeMergeOrderTestAllocation(t, op, state)
+	proc.Free()
+	require.Zero(t, mp.CurrNB())
+}
+
+// TestRowBytesIsOutputSize checks that rowBytes adds up to the Size of the
+// batch the rows are copied to, for NULL, inlined, long and constant strings.
+func TestRowBytesIsOutputSize(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	mp := proc.Mp()
+	bat := batch.NewWithSize(3)
+	bat.Vecs[0] = vector.NewVec(types.T_int32.ToType(), mp)
+	bat.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), mp)
+	const rows = 60
+	long := make([]byte, 100)
+	for i := range rows {
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], int32(i), i%7 == 0, mp))
+		require.NoError(t, vector.AppendBytes(bat.Vecs[1], long[:i], i%5 == 0, mp))
+	}
+	var err error
+	bat.Vecs[2], err = vector.NewConstBytes(types.T_varchar.ToType(), long, rows, mp)
+	require.NoError(t, err)
+	bat.SetRowCount(rows)
+
+	merger := newRunMerger(&container{
+		batchList: []*batch.Batch{bat, nil}, indexList: []int64{0, -1},
+	})
+	require.True(t, merger.mayFill)
+	require.Equal(t, rows, merger.pick(0, rows, maxBatchSizeToSend))
+	picked := merger.pendingBytes
+	out := batch.NewWithSize(3)
+	for i := range out.Vecs {
+		out.Vecs[i] = vector.NewVec(*bat.Vecs[i].GetType(), mp)
+	}
+	require.NoError(t, merger.flush(out, mp))
+	require.Equal(t, out.Size(), picked)
+	require.Zero(t, merger.pendingBytes)
+
+	out.Clean(mp)
+	bat.Clean(mp)
+	proc.Free()
+	require.Zero(t, mp.CurrNB())
+}

@@ -267,7 +267,8 @@ func (ctr *container) pickAndSend(proc *process.Process, result *vm.CallResult) 
 		winnerLimit = maxVarlenDrainChunkRows // computeBatchDrainChunk takes no more
 	}
 	last := -1
-	for merger.alive > 0 {
+	outSize, full := 0, false
+	for merger.alive > 0 && !full {
 		run := merger.winner()
 		src := ctr.batchList[run]
 		start := ctr.indexList[run]
@@ -283,12 +284,13 @@ func (ctr *container) pickAndSend(proc *process.Process, result *vm.CallResult) 
 		last = run
 
 		if chunk < minCopiedChunk {
-			chunk = min(chunk, batchSizeCheckInterval-merger.pending)
-			merger.pick(run, chunk)
-			if merger.pending == batchSizeCheckInterval || chunk == remaining {
+			chunk = merger.pick(run, chunk, maxBatchSizeToSend-outSize)
+			full = outSize+merger.pendingBytes >= maxBatchSizeToSend
+			if full || merger.pending == batchSizeCheckInterval || chunk == remaining {
 				if err = merger.flush(ctr.buf, mp); err != nil {
 					return false, err
 				}
+				outSize = ctr.buf.Size()
 			}
 		} else {
 			if err = merger.flush(ctr.buf, mp); err != nil {
@@ -298,12 +300,11 @@ func (ctr *container) pickAndSend(proc *process.Process, result *vm.CallResult) 
 			if err = appendContiguousRows(ctr.buf, src, start, chunk, mp); err != nil {
 				return false, err
 			}
+			outSize = ctr.buf.Size()
+			full = outSize >= maxBatchSizeToSend
 		}
 		wholeLength += chunk
 		ctr.advanceInMemoryBatch(proc, run, chunk)
-		if merger.pending == 0 && ctr.buf.Size() >= maxBatchSizeToSend {
-			break
-		}
 	}
 	if err = merger.flush(ctr.buf, mp); err != nil {
 		return false, err

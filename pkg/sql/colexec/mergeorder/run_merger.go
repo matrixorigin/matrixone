@@ -17,6 +17,7 @@ package mergeorder
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
@@ -46,16 +47,30 @@ type runMerger struct {
 	pendingRuns [batchSizeCheckInterval]int32
 	pendingRows [batchSizeCheckInterval]int64
 	pending     int
-	sources     [batchSizeCheckInterval]*vector.Vector
+	// pendingBytes is the size of the pending rows in the output. It is only
+	// counted if mayFill: all rows together may exceed an output batch.
+	pendingBytes int
+	mayFill      bool
+	sources      [batchSizeCheckInterval]*vector.Vector
 }
 
 func newRunMerger(ctr *container) *runMerger {
 	m := &runMerger{ctr: ctr, nodes: make([]int32, max(1, len(ctr.batchList))), second: noRun}
+	size := 0
 	for _, bat := range ctr.batchList {
-		if bat != nil {
-			m.alive++
+		if bat == nil {
+			continue
+		}
+		m.alive++
+		size += bat.Size()
+		for _, vec := range bat.Vecs {
+			// Size counts a string that these share only once.
+			if vec.GetType().IsVarlen() && (vec.IsConst() || vec.IsDict()) {
+				m.mayFill = true
+			}
 		}
 	}
+	m.mayFill = m.mayFill || size >= maxBatchSizeToSend
 	m.nodes[0] = m.play(1)
 	return m
 }
@@ -121,14 +136,39 @@ func (m *runMerger) runnerUp() int {
 	return int(m.second)
 }
 
-// pick adds the next cnt rows of run to the pending ones, which must have room.
-func (m *runMerger) pick(run, cnt int) {
+// pick adds up to cnt of the next rows of run to the pending ones and returns
+// how many it added. It stops when no more fit into the pending rows, or with
+// the row that makes them at least room bytes.
+func (m *runMerger) pick(run, cnt, room int) int {
+	cnt = min(cnt, batchSizeCheckInterval-m.pending)
 	start := m.ctr.indexList[run]
 	for i := range cnt {
 		m.pendingRuns[m.pending] = int32(run)
 		m.pendingRows[m.pending] = start + int64(i)
 		m.pending++
+		if m.mayFill {
+			m.pendingBytes += rowBytes(m.ctr.batchList[run], int(start)+i)
+			if m.pendingBytes >= room {
+				return i + 1
+			}
+		}
 	}
+	return cnt
+}
+
+// rowBytes returns what row adds to the Size of a batch it is copied to.
+func rowBytes(bat *batch.Batch, row int) int {
+	size := 0
+	for _, vec := range bat.Vecs {
+		typ := vec.GetType()
+		size += typ.TypeSize()
+		if typ.IsVarlen() && !vec.IsNull(uint64(row)) {
+			if n := len(vec.GetBytesAt(row)); n > types.VarlenaInlineSize {
+				size += n
+			}
+		}
+	}
+	return size
 }
 
 // flush appends the pending rows to out.
@@ -146,5 +186,6 @@ func (m *runMerger) flush(out *batch.Batch, mp *mpool.MPool) error {
 		}
 	}
 	m.pending = 0
+	m.pendingBytes = 0
 	return nil
 }
