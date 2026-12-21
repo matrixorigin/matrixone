@@ -279,7 +279,7 @@ func TestGraphShortestConditionReadsCopiesNothing(t *testing.T) {
 }
 
 // A start predicate that fails stops planning before the conditions of the
-// graph predicate take any work beyond being read.
+// graph predicate are read, as on main.
 func TestGraphShortestEarlyErrorIsCheap(t *testing.T) {
 	compiler := newGraphTestCompiler(t, graphEmployeeDDL, graphReportsDDL)
 	registerGraph(t, compiler, graphSplitDecl)
@@ -297,7 +297,7 @@ func TestGraphShortestEarlyErrorIsCheap(t *testing.T) {
 	bytes(64) // warm up
 	got := bytes(8192)
 	t.Logf("%d bytes for 8192 conditions", got)
-	require.Less(t, got, uint64(8192*256), "%d bytes for 8192 conditions", got)
+	require.Less(t, got, uint64(8192*96), "%d bytes for 8192 conditions", got)
 }
 
 func BenchmarkGraphShortestPlanning(b *testing.B) {

@@ -227,10 +227,6 @@ type graphStartFilter struct {
 // also without a search, whatever the shape they were written in: the binder splits a balanced tree in O(n log n) time, a list or nested
 // parentheses in O(n^2).
 func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
-	searches := false
-	for _, path := range p.pattern.Paths {
-		searches = searches || path.AnyShortest
-	}
 	var conditions []tree.Expr
 	if p.pattern.Where != nil {
 		conditions = graphConditions(p.pattern.Where.Expr)
@@ -239,17 +235,23 @@ func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 	byStart := make(map[string][]int)
 	var constants []int
 	var volatile []int // on no variable, and may give another answer each time
-	for i, condition := range conditions {
-		if !searches {
-			break
+	// classify reads the conditions once, after the predicate of the first
+	// search has passed, which may reject the query before.
+	classified := false
+	classify := func() {
+		if classified {
+			return
 		}
-		switch variable, reads := p.conditionReads(ctx, condition); reads {
-		case graphReadsStart:
-			byStart[variable] = append(byStart[variable], i)
-		case graphReadsNothing:
-			constants = append(constants, i)
-		case graphReadsNothingOnce:
-			volatile = append(volatile, i)
+		classified = true
+		for i, condition := range conditions {
+			switch variable, reads := p.conditionReads(ctx, condition); reads {
+			case graphReadsStart:
+				byStart[variable] = append(byStart[variable], i)
+			case graphReadsNothing:
+				constants = append(constants, i)
+			case graphReadsNothingOnce:
+				volatile = append(volatile, i)
+			}
 		}
 	}
 	moved := make([]bool, len(conditions))
@@ -281,6 +283,7 @@ func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 				filter.conditions, filter.moved = []tree.Expr{path.Source.Where.Expr}, moved
 			}
 		}
+		classify()
 		filter.constants = constants
 		var start string
 		var candidates []int
