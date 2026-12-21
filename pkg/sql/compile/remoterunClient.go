@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
@@ -110,6 +111,7 @@ func (s *Scope) remoteRun(c *Compile) (sender *messageSenderOnClient, err error)
 
 		return nil, err
 	}
+	sender.statementProc = s.Proc
 	sender.warningBatch = s.Proc.GetWarningDiagnosticBatch()
 	sender.groupConcat = s.Proc.GroupConcatAttempt()
 
@@ -438,9 +440,10 @@ type messageSenderOnClient struct {
 	mp *mpool.MPool
 
 	// anal was used to merge remote-run's cost analysis information.
-	anal         *AnalyzeModule
-	warningBatch *process.WarningDiagnosticBatch
-	groupConcat  *process.GroupConcatAttempt
+	anal          *AnalyzeModule
+	statementProc *process.Process
+	warningBatch  *process.WarningDiagnosticBatch
+	groupConcat   *process.GroupConcatAttempt
 
 	// message sender and its data receiver.
 	streamSender morpc.Stream
@@ -724,7 +727,7 @@ func (sender *messageSenderOnClient) receiveBatch() (bat *batch.Batch, over bool
 			batchSequence = sequence
 		}
 		if m.IsEndMessage() || len(m.GetErr()) > 0 {
-			err := sender.receiveTerminal(m)
+			err := sender.receiveTerminal(m, true)
 			return nil, err == nil, err
 		}
 
@@ -851,7 +854,7 @@ func (sender *messageSenderOnClient) waitingTheStopResponse() {
 			if message.IsEndMessage() || len(message.GetErr()) > 0 {
 				// The same terminal owns diagnostics on normal and early EOF.
 				// A local stop may suppress cancellation, never a strict cut.
-				if err := sender.receiveTerminal(message); sender.groupConcat != nil && !process.IsCancellation(err) {
+				if err := sender.receiveTerminal(message, false); sender.groupConcat != nil && !process.IsCancellation(err) {
 					sender.drainErr = err
 				}
 				return
@@ -926,11 +929,12 @@ func (sender *messageSenderOnClient) dealRemoteAnalysis(p models.PhyPlan) {
 	sender.anal.AppendRemotePhyPlan(p)
 }
 
-func (sender *messageSenderOnClient) receiveTerminal(m *pipeline.Message) error {
+func (sender *messageSenderOnClient) receiveTerminal(m *pipeline.Message, allowPublishInsertID bool) error {
 	remoteErr, _ := m.TryToGetMoErr()
 	var analysisErr error
 	if data := m.GetAnalyse(); len(data) != 0 {
-		analysisErr = sender.dealRemoteTerminal(data)
+		publishInsertID := allowPublishInsertID && m.IsEndMessage() && len(m.GetErr()) == 0
+		analysisErr = sender.dealRemoteTerminal(data, publishInsertID)
 	} else if sender.warningBatch != nil {
 		analysisErr = moerr.NewInvalidStateNoCtx("remote terminal lacks warning diagnostics")
 	}
@@ -951,7 +955,7 @@ func (sender *messageSenderOnClient) receiveTerminal(m *pipeline.Message) error 
 	return analysisErr
 }
 
-func (sender *messageSenderOnClient) dealRemoteTerminal(data []byte) error {
+func (sender *messageSenderOnClient) dealRemoteTerminal(data []byte, publishInsertID bool) error {
 	sender.terminalMu.Lock()
 	defer sender.terminalMu.Unlock()
 	if sender.terminalSeen {
@@ -993,6 +997,12 @@ func (sender *messageSenderOnClient) dealRemoteTerminal(data []byte) error {
 	}
 	if sender.groupConcat != nil {
 		sender.groupConcat.Report(envelope.GroupConcatCut, envelope.GroupConcatComplete)
+	}
+	if publishInsertID && sender.statementProc != nil && envelope.WrittenInsertIDs != nil {
+		sender.statementProc.PublishWrittenInsertIDs(*envelope.WrittenInsertIDs)
+	}
+	if publishInsertID && sender.statementProc != nil && envelope.FirstGeneratedInsertID != 0 {
+		sender.statementProc.PublishStatementGeneratedIDs(incrservice.GeneratedIDs{First: envelope.FirstGeneratedInsertID})
 	}
 	sender.terminalSeen = true
 	return nil

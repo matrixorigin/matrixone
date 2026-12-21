@@ -46,6 +46,14 @@ func SetAutoIncrementServiceByID(
 	runtime.ServiceRuntime(service).SetGlobalVariables(runtime.AutoIncrementService, v)
 }
 
+// GeneratedIDs describes the generated values in the first user-visible
+// auto-increment column that generated any values in a batch.
+// Both IDs are zero when the batch generated none.
+type GeneratedIDs struct {
+	First uint64
+	Last  uint64
+}
+
 // AutoIncrementService provides data service for the columns of auto-increment.
 // Each CN contains a service instance. Whenever a table containing an auto-increment
 // column is created, the service internally creates a data cache for the auto-increment
@@ -67,7 +75,7 @@ type AutoIncrementService interface {
 	// delete operation is triggered.
 	Delete(ctx context.Context, tableID uint64, txn client.TxnOperator) error
 	// InsertValues inserts auto-column values, using a reset cache owned by txn when present.
-	InsertValues(ctx context.Context, tableID uint64, autoIncrEpoch uint32, txn client.TxnOperator, vecs []*vector.Vector, rows int, estimate int64) (uint64, error)
+	InsertValues(ctx context.Context, tableID uint64, autoIncrEpoch uint32, txn client.TxnOperator, vecs []*vector.Vector, rows int, estimate int64) (GeneratedIDs, error)
 	// CurrentValue return current incr column value.
 	CurrentValue(ctx context.Context, tableID uint64, col string) (uint64, error)
 	// Reload reload auto increment cache.
@@ -122,7 +130,7 @@ type incrTableCache interface {
 	retire()
 	commit()
 	columns() []AutoColumn
-	insertAutoValues(ctx context.Context, tableID uint64, vecs []*vector.Vector, rows int, estimate int64) (uint64, error)
+	insertAutoValues(ctx context.Context, tableID uint64, vecs []*vector.Vector, rows int, estimate int64) (GeneratedIDs, error)
 	currentValue(ctx context.Context, tableID uint64, col string) (uint64, error)
 	getLastAllocateTS(ctx context.Context, colName string) (timestamp.Timestamp, error)
 	adjust(ctx context.Context, cols []AutoColumn) error

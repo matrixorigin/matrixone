@@ -56,6 +56,10 @@ type cacheIdentity struct {
 	username string
 	role     string
 	originIP string
+	// Reauthentication changes the user and database, but the wire protocol
+	// and character set still belong to the original MySQL handshake.
+	capability  uint32
+	collationID int
 }
 
 func cacheIdentityFromClient(client clientInfo) (cacheIdentity, bool) {
@@ -63,11 +67,16 @@ func cacheIdentityFromClient(client clientInfo) (cacheIdentity, bool) {
 	if origin == "" {
 		return cacheIdentity{}, false
 	}
+	// The physical connection supplies the OK-packet shape separately. CN
+	// reauthentication selects the borrower's database on every checkout.
+	capability := client.capability &^ (cacheProtocolMask | frontend.CLIENT_CONNECT_WITH_DB)
 	return cacheIdentity{
-		tenant:   client.Tenant,
-		username: client.username,
-		role:     client.role,
-		originIP: origin,
+		capability:  capability,
+		collationID: client.collationID,
+		tenant:      client.Tenant,
+		username:    client.username,
+		role:        client.role,
+		originIP:    origin,
 	}, true
 }
 
