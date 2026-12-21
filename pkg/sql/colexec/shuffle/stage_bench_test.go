@@ -180,15 +180,20 @@ func wideKeyBatch(mp *mpool.MPool, keys []int64, cols int) *batch.Batch {
 
 // BenchmarkFixedBucketShuffleUnderScan runs dop local shuffles over one pool.
 // Each child "scans" blocks, taking scanWork of CPU per block, and returns
-// rowsPerBlock rows of four columns spread over every bucket. The total input
+// rowsPerBlock rows of cols columns (four by default) spread over every
+// bucket. The total input
 // does not depend on dop, so the ideal wall time falls as 1/dop. The sparse
 // cases are a filtered scan under a range shuffle; the dense one is a scan
 // that keeps every row.
 func BenchmarkFixedBucketShuffleUnderScan(b *testing.B) {
 	for _, tc := range []struct {
-		rowsPerBlock, blocks int
-		scanWork             time.Duration
+		rowsPerBlock, blocks, cols int
+		scanWork                   time.Duration
 	}{
+		// One row per bucket at dop 32, at and past the widest staged batch.
+		{rowsPerBlock: 32, blocks: 2048, cols: 8, scanWork: 33 * time.Microsecond},
+		{rowsPerBlock: 32, blocks: 2048, cols: 9, scanWork: 33 * time.Microsecond},
+		{rowsPerBlock: 32, blocks: 2048, cols: 64, scanWork: 33 * time.Microsecond},
 		{rowsPerBlock: 128, blocks: 8192, scanWork: 33 * time.Microsecond},
 		{rowsPerBlock: 512, blocks: 4096, scanWork: 33 * time.Microsecond},
 		// 63 rows per bucket: below stageWriteRows, but at dop 32 four BIGINT
@@ -197,7 +202,8 @@ func BenchmarkFixedBucketShuffleUnderScan(b *testing.B) {
 		{rowsPerBlock: 8192, blocks: 512},
 	} {
 		for _, dop := range []int{4, 8, 16, 32} {
-			b.Run(fmt.Sprintf("rows=%d/dop=%d", tc.rowsPerBlock, dop), func(b *testing.B) {
+			cols := max(tc.cols, 4)
+			b.Run(fmt.Sprintf("rows=%d/cols=%d/dop=%d", tc.rowsPerBlock, cols, dop), func(b *testing.B) {
 				defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(min(dop, runtime.NumCPU())))
 				var wall, cpu time.Duration
 				for range b.N {
@@ -205,7 +211,7 @@ func BenchmarkFixedBucketShuffleUnderScan(b *testing.B) {
 						keys := mixedKeys(dop, tc.rowsPerBlock/dop, int64(i)<<32)
 						return &repeatChild{
 							MockOperator: colexec.NewMockOperator(),
-							bat:          wideKeyBatch(mp, keys, 4),
+							bat:          wideKeyBatch(mp, keys, cols),
 							times:        tc.blocks / dop,
 							work:         tc.scanWork,
 						}

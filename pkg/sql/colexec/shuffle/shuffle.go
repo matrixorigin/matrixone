@@ -530,6 +530,11 @@ const (
 	stageBytes         = 16 << 10
 	stageMinBytes      = 2 << 10
 	stageProducerBytes = 128 << 10
+	// stageProducerVectors bounds the vectors of a producer's stages: one per
+	// column and bucket. Each is an object to build and a copy per write, so
+	// a wide row would cost more to stage than its bucket lock; such a batch
+	// is written directly. 256 allows 8 columns at 32 buckets.
+	stageProducerVectors = 256
 )
 
 // initStages turns staging on when the pool's producers share one write lane
@@ -544,10 +549,11 @@ func (shuffle *Shuffle) initStages() {
 	}
 	buckets := len(sp.batchSets)
 	limit := min(stageBytes, stageProducerBytes/buckets)
-	if limit < stageMinBytes {
+	if limit < stageMinBytes || stageProducerVectors/buckets < 1 {
 		return
 	}
 	shuffle.ctr.stages = make([]*batch.Batch, buckets)
+	shuffle.ctr.stageMaxColumns = stageProducerVectors / buckets
 	shuffle.ctr.stageAllocated = make([]int64, buckets)
 	shuffle.ctr.stageFlushRows = min(tail, stageRows) - stageWriteRows
 	shuffle.ctr.stageLimit = limit
@@ -556,12 +562,13 @@ func (shuffle *Shuffle) initStages() {
 	shuffle.ctr.stageWriting = -1
 }
 
-// canStage reports whether rows of bat may be staged. A constant vector is
+// canStage reports whether rows of bat may be staged. A batch wider than
+// stageMaxColumns is written directly. A constant vector is
 // copied into a stage as rows sharing one value; copying those into the pool
 // would expand the shared value once per row. A batch with a selection is
 // not compacted. Both are written directly, as before staging.
 func (shuffle *Shuffle) canStage(bat *batch.Batch) bool {
-	if shuffle.ctr.stages == nil || bat.HasSelection() {
+	if shuffle.ctr.stages == nil || bat.HasSelection() || len(bat.Vecs) > shuffle.ctr.stageMaxColumns {
 		return false
 	}
 	for _, vec := range bat.Vecs {
@@ -673,9 +680,9 @@ func (shuffle *Shuffle) stageRows(bucket int, bat *batch.Batch, sels []int64, pr
 		stage = nil
 	}
 	if stage == nil {
-		stage = batch.NewWithSize(len(bat.Vecs))
-		for i, vec := range bat.Vecs {
-			stage.Vecs[i] = vector.NewVec(*vec.GetType(), mp)
+		var err error
+		if stage, err = shuffle.newStage(bat, mp); err != nil {
+			return false, err
 		}
 		shuffle.ctr.stages[bucket] = stage
 	}
@@ -694,6 +701,29 @@ func (shuffle *Shuffle) stageRows(bucket int, bat *batch.Batch, sels []int64, pr
 	}
 	stage.AddRowCount(rows)
 	return true, nil
+}
+
+// newStage returns an empty stage for rows of bat. Its fixed-width storage
+// is allocated once for the rows the stage takes before it is written, at
+// most its byte limit, rather than grown through several allocations.
+func (shuffle *Shuffle) newStage(bat *batch.Batch, mp *mpool.MPool) (*batch.Batch, error) {
+	rowBytes := 0
+	for _, vec := range bat.Vecs {
+		rowBytes += vec.GetType().TypeSize()
+	}
+	rows := shuffle.ctr.stageFlushRows + stageWriteRows
+	if rowBytes > 0 {
+		rows = min(rows, shuffle.ctr.stageLimit/rowBytes)
+	}
+	stage := batch.NewWithSize(len(bat.Vecs))
+	for i, vec := range bat.Vecs {
+		stage.Vecs[i] = vector.NewVec(*vec.GetType(), mp)
+		if err := stage.Vecs[i].PreExtend(rows, mp); err != nil {
+			stage.Clean(mp)
+			return nil, err
+		}
+	}
+	return stage, nil
 }
 
 // sameColumns reports whether rows of bat can be appended to stage.

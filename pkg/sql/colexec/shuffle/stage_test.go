@@ -69,6 +69,8 @@ func TestShuffleStagesOnlyWhenProducersShareALane(t *testing.T) {
 		limit := arg.ctr.stageFlushBytes + arg.ctr.stageWriteBytes
 		require.LessOrEqual(t, int(tc.holders)*limit, stageProducerBytes)
 		require.GreaterOrEqual(t, limit, stageMinBytes)
+		require.LessOrEqual(t, int(tc.holders)*arg.ctr.stageMaxColumns, stageProducerVectors)
+		require.Positive(t, arg.ctr.stageMaxColumns)
 		arg.freeStages(testutil.NewProcess(t))
 	}
 }
@@ -549,4 +551,26 @@ func TestClosingBucketDuringStageWaitKeepsOtherBuckets(t *testing.T) {
 		procs[i].Free()
 	}
 	require.Zero(t, mp.CurrNB())
+}
+
+// A wide batch would need a stage vector per column and bucket; it is written
+// directly instead.
+func TestStageSkipsWideBatches(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithMPool(t, "", mp)
+	defer proc.Free()
+	arg := stagingShuffle(t, 32, proc)
+	defer arg.ctr.shufflePool.abort(mp)
+	require.Equal(t, stageProducerVectors/32, arg.ctr.stageMaxColumns)
+
+	keys := make([]int64, 2)
+	for _, cols := range []int{arg.ctr.stageMaxColumns, arg.ctr.stageMaxColumns + 1} {
+		bat := batch.NewWithSize(cols)
+		for c := range cols {
+			bat.Vecs[c] = testutil.NewInt64Vector(len(keys), types.T_int64.ToType(), mp, false, nil, keys)
+		}
+		bat.SetRowCount(len(keys))
+		require.Equal(t, cols <= arg.ctr.stageMaxColumns, arg.canStage(bat), "cols %d", cols)
+		bat.Clean(mp)
+	}
 }
