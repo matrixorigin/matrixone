@@ -9107,10 +9107,6 @@ func DbNameOfObjRef(objRef *ObjectRef) string {
 	}
 	return objRef.SubscriptionName
 }
-func doResolveTimeStamp(timeStamp string) (ts int64, err error) {
-	return doResolveTimeStampInLocation(timeStamp, time.Local)
-}
-
 func doResolveTimeStampInLocation(timeStamp string, loc *time.Location) (ts int64, err error) {
 	if loc == nil {
 		loc = time.Local
