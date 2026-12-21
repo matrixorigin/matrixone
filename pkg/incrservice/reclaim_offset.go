@@ -110,13 +110,13 @@ func (col *columnCache) reclaimUnusedOffset(persisted uint64, allowUncommitted b
 		}
 		persisted = start - 1
 	}
-	if persisted >= orig {
+	if persisted > orig {
 		return persisted, false
 	}
-	// col.col.Offset is the catalog high-water mark observed when this cache was
-	// opened. A residual equal to that mark means this CN only reclaimed a range
-	// it had just opened. A greater residual proves that this cache consumed
-	// values below it, including the deleted-highest-ID case.
-	authoritative := persisted == 0 || persisted > col.col.Offset
+	// A residual is authoritative only when this cache can prove that it handed
+	// out that exact value. The equality case covers an exhausted local range.
+	// A cache that only prefetched or manually advanced a range has no proof and
+	// therefore remains fail-closed.
+	authoritative := persisted == 0 || (col.hasIssued && persisted == col.lastIssued)
 	return persisted, authoritative
 }

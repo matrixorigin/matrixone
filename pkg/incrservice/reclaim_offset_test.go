@@ -116,12 +116,62 @@ func TestReclaimUnusedOffset(t *testing.T) {
 		// Consuming the local prefix makes the residual an authoritative
 		// high-water mark, including when the highest row was deleted.
 		issuedCol := &columnCache{
-			col:       AutoColumn{ColName: "id", Offset: 0, Step: 1},
-			committed: true,
-			ranges:    &ranges{step: 1, values: []uint64{4, 10001}},
+			col:        AutoColumn{ColName: "id", Offset: 0, Step: 1},
+			committed:  true,
+			hasIssued:  true,
+			lastIssued: 3,
+			ranges:     &ranges{step: 1, values: []uint64{4, 10001}},
 		}
 		got, authoritative = issuedCol.reclaimUnusedOffset(10000, false)
 		require.EqualValues(t, 3, got)
 		require.True(t, authoritative)
+
+		// A later local reservation can sit above an unissued foreign range.
+		// Its reclaimed boundary is not proven by the first local prefix.
+		interleaved := &columnCache{
+			col:        AutoColumn{ColName: "id", Offset: 0, Step: 1},
+			committed:  true,
+			hasIssued:  true,
+			lastIssued: 10000,
+			ranges:     &ranges{step: 1, values: []uint64{40001, 50001}},
+		}
+		got, authoritative = interleaved.reclaimUnusedOffset(50000, false)
+		require.EqualValues(t, 40000, got)
+		require.False(t, authoritative)
+
+		// A foreign manual INSERT or ALTER AUTO_INCREMENT bump is not local
+		// issuance, even when this cache later receives the range above it.
+		foreignBump := &columnCache{
+			col:       AutoColumn{ColName: "id", Offset: 0, Step: 1},
+			committed: true,
+			ranges:    &ranges{step: 1, values: []uint64{32768, 42768}},
+		}
+		got, authoritative = foreignBump.reclaimUnusedOffset(42767, false)
+		require.EqualValues(t, 32767, got)
+		require.False(t, authoritative)
+
+		// Once this cache genuinely issues the entire range, the persisted
+		// boundary is authoritative even though no suffix remains to reclaim.
+		exhausted := &columnCache{
+			col:        AutoColumn{ColName: "id", Offset: 0, Step: 1},
+			committed:  true,
+			hasIssued:  true,
+			lastIssued: 10000,
+			ranges:     &ranges{step: 1},
+		}
+		got, authoritative = exhausted.reclaimUnusedOffset(10000, false)
+		require.EqualValues(t, 10000, got)
+		require.True(t, authoritative)
+
+		// A warmed cache that only prefetched after a foreign reservation must
+		// retain the unresolved boundary.
+		warmed := &columnCache{
+			col:       AutoColumn{ColName: "id", Offset: 10000, Step: 1},
+			committed: true,
+			ranges:    &ranges{step: 1, values: []uint64{10001, 20001}},
+		}
+		got, authoritative = warmed.reclaimUnusedOffset(20000, false)
+		require.EqualValues(t, 10000, got)
+		require.False(t, authoritative)
 	})
 }

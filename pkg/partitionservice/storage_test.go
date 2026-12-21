@@ -31,8 +31,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
 	"github.com/matrixorigin/matrixone/pkg/txn/storage/mem"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -763,5 +765,105 @@ func TestRedefineReconcilesAutoIncrement(t *testing.T) {
 		require.False(t, dropped)
 		require.Empty(t, incr.setCalls)
 		require.Empty(t, incr.discardCalls)
+	})
+}
+
+func TestRedefineRejectsInterleavedNarrowReservation(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), 0)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		store := incrservice.NewMemStore()
+		cnB := incrservice.NewIncrService("cn-b", store, incrservice.Config{
+			CountPerAllocate: 10000,
+			LowCapacity:      -1,
+		})
+		cnA := incrservice.NewIncrService("cn-a", store, incrservice.Config{
+			CountPerAllocate: 30000,
+			LowCapacity:      -1,
+		})
+		defer cnB.Close()
+		defer cnA.Close()
+
+		createTxn, err := tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		require.NoError(t, cnB.Create(ctx, 77, []incrservice.AutoColumn{{
+			TableID:  77,
+			ColName:  "id",
+			ColIndex: 0,
+			Offset:   0,
+			Step:     1,
+		}}, createTxn))
+		require.NoError(t, createTxn.Commit(ctx))
+
+		insert := func(s incrservice.AutoIncrementService, rows int) {
+			vec := vector.NewVec(types.T_int32.ToType())
+			for i := 0; i < rows; i++ {
+				require.NoError(t, vector.AppendFixed[int32](vec, 0, true, mp))
+			}
+			_, err := s.InsertValues(ctx, 77, 0, nil, []*vector.Vector{vec}, rows, 0)
+			require.NoError(t, err)
+		}
+
+		// CN B consumes [1, 10001). CN A then reserves the foreign range
+		// [10001, 40001) without issuing a value. CN B gets [40001, 50001).
+		insert(cnB, 10000)
+		_, err = cnA.CurrentValue(ctx, 77, "id")
+		require.NoError(t, err)
+		insert(cnB, 1)
+
+		ddl := "create table p (id tinyint primary key auto_increment, v int) partition by hash(id) partitions 2"
+		def := &plan.TableDef{
+			TblId:          77,
+			DbName:         "db",
+			Name:           "p",
+			Createsql:      ddl,
+			AutoIncrOffset: 0,
+			Cols: []*plan.ColDef{
+				{Name: "id", Typ: plan.Type{Id: int32(types.T_int8), AutoIncr: true}},
+				{Name: "v", Typ: plan.Type{Id: int32(types.T_int32)}},
+			},
+		}
+		tmpDef := *def
+		tmpDef.TblId = 88
+		stmt := getCreateTableStatement(t, strings.Replace(ddl, "partitions 2", "partitions 4", 1))
+		defer stmt.Free()
+
+		readTxn, err := tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		defer readTxn.Rollback(ctx)
+		wrappedTxn := repartitionEpochTxn{TxnOperator: readTxn, supported: true}
+		var created, dropped bool
+		st := &storage{
+			exec: repartitionTestExecutor{
+				txnOp: wrappedTxn,
+				run: func(sql string, _ executor.StatementOption) (executor.Result, error) {
+					switch {
+					case strings.Contains(sql, "mo_increment_columns"):
+						return makeAutoIncrOffsetResult(t, mp, "id", 0, 50000), nil
+					case strings.HasPrefix(sql, "select cast(coalesce(max("):
+						return makeUint64ScalarResult(t, mp, 0), nil
+					case strings.HasPrefix(strings.ToLower(sql), "create table"):
+						created = true
+					case strings.HasPrefix(strings.ToLower(sql), "drop table"):
+						dropped = true
+					}
+					return executor.Result{}, nil
+				},
+				execRun: func(sql string, _ executor.Options) (executor.Result, error) {
+					return makeAutoIncrOffsetResult(t, mp, "id", 0, 50000), nil
+				},
+			},
+			eng:  repartitionTestEngine{def: def, tmpDef: &tmpDef},
+			incr: cnB,
+		}
+
+		err = st.Redefine(ctx, def.TblId, stmt.PartitionOption, nil)
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "got err=%v", err)
+		require.Contains(t, err.Error(), "unresolved AUTO_INCREMENT reservation")
+		require.False(t, created)
+		require.False(t, dropped)
 	})
 }
