@@ -1206,9 +1206,7 @@ func (g *ExecutionResourceGeneration) AvailableMemory() (uint64, error) {
 	if g.closed || b.closed {
 		return 0, ErrExecutionResourceClosed
 	}
-	// A planning hint: other generations' draws since their last sync still
-	// count as recovery slack (execution_recovery_slack.go).
-	g.syncRecoverySlackLocked()
+	b.syncRecoverySlackLocked()
 	used, aggregateUsed := g.committedLocked(), b.committedLocked()
 	if used > g.cap {
 		return 0, ErrExecutionResourceInvalid

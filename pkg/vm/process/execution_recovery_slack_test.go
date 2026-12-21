@@ -687,6 +687,36 @@ func TestRecoverySlackCNReadersSyncEveryGeneration(t *testing.T) {
 	}
 }
 
+// The advisory readers of one generation see another generation's draws.
+func TestRecoverySlackAdvisoryReadersSeeOtherGenerations(t *testing.T) {
+	const floor, step = uint64(16), uint64(64 << 10)
+	const capacity = floor + step
+	budget := MustNewExecutionResourceBudget(capacity, capacity)
+	drawer, err := budget.OpenGeneration(1)
+	require.NoError(t, err)
+	defer drawer.Close()
+	reader, err := budget.OpenGeneration(2)
+	require.NoError(t, err)
+	defer reader.Close()
+	participant, err := reader.RegisterMemoryGrowthParticipant()
+	require.NoError(t, err)
+	defer participant.Release()
+	recovery, err := NewExecutionRecoveryCapacity(drawer)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, recovery.Close()) }()
+
+	require.NoError(t, recovery.EnsureCapacityInSteps(floor, step))
+	require.NoError(t, recovery.EnsureCapacityInSteps(capacity, step),
+		"the raise drew all the slack without the lock")
+	available, err := reader.AvailableMemory()
+	require.NoError(t, err)
+	require.Zero(t, available)
+	limit, err := participant.RetainedLimit(0)
+	require.NoError(t, err)
+	require.Zero(t, limit)
+	require.Error(t, reader.AcquireAllocationCapacity(1))
+}
+
 // A draw prepared from a read before the cap was lowered cannot complete
 // after it: the freeze changes the balance, so its CAS fails. This holds for
 // each way the cap is lowered.

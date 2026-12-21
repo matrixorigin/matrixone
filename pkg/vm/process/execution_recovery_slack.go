@@ -60,9 +60,10 @@ import "math"
 //     AvailableMemory and RetainedLimit) do not count slack. The CN-wide
 //     readers AggregateUsed and the budget's snapshot sync every generation
 //     at one instant (syncAllRecoverySlackLocked). AvailableMemory and
-//     RetainedLimit, advisory limits read while operators grow, sync only
-//     their own generation: another generation's draws since its last sync,
-//     at most one step each, still count as its slack there.
+//     RetainedLimit, advisory limits read while operators grow, sync every
+//     generation one after another without freezing the balances, so they
+//     do not send raises to the locked path; they are exact when no raise
+//     draws during the read.
 //
 // Slack is charged to used and aggregateUsed but not to
 // recoveryCapacityUnused, which only floors own.
@@ -196,6 +197,16 @@ func (g *ExecutionResourceGeneration) syncRecoverySlackLocked() {
 	}
 	if used := g.committedLocked(); used > g.peakUsed {
 		g.peakUsed = used
+	}
+}
+
+// syncRecoverySlackLocked syncs every generation holding slack, one after
+// another, for the advisory readers AvailableMemory and RetainedLimit: exact
+// when no raise draws meanwhile, and otherwise missing at most the draws made
+// during the read. b.mu must be held.
+func (b *ExecutionResourceBudget) syncRecoverySlackLocked() {
+	for g := range b.recoverySlackOwners {
+		g.syncRecoverySlackLocked()
 	}
 }
 
