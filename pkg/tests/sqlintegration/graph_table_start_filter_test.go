@@ -409,5 +409,22 @@ func TestGraphTableAnyShortestStartFilterPerRow(t *testing.T) {
 			// With at least one edge, a start reaches one vertex less.
 			require.Equal(t, []string{"0|0", "1|1", "2|5", "9|6"}, graphRows(t, ctx, conn, fmt.Sprintf(graph, fmt.Sprintf("any shortest (a where %s)-[is link]->+(b)", condition), "o")), condition)
 		}
+
+		// A volatile edge predicate decides once per edge, also when a start
+		// condition with a subquery only keeps the starts an edge leaves: about
+		// half of 4,096 edges pass rand() < 0.5 (a second evaluation would keep
+		// a quarter, ten standard deviations away).
+		pgExec(t, ctx, conn, "create table long_node (id bigint primary key)", "insert into long_node select result from generate_series(1, 4097) g",
+			"create table long_link (id int primary key, src bigint, dst bigint)", "insert into long_link select result, result, result + 1 from generate_series(1, 4096) g",
+			"create property graph long vertex tables (long_node as node key (id) label node properties (id)) edge tables "+
+				"(long_link as link key (id) source key (src) references node (id) destination key (dst) references node (id) label link no properties)")
+		for _, match := range []string{"any shortest (a where exists (select 1))-[e is link where rand() < 0.5]->{1,1}(b)",
+			"any shortest (a where a.id in (select id from long_node))-[e is link where rand() < 0.5]->{1,1}(b)",
+			"any shortest (a)-[e is link where rand() < 0.5]->{1,1}(b) where exists (select 1)",
+			"any shortest (a where exists (select 1))<-[e is link where rand() < 0.5]-{1,1}(b)"} {
+			var n int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from graph_table(long match "+match+" columns (a.id as a)) g").Scan(&n))
+			require.True(t, n > 1700 && n < 2400, "%s: %d", match, n)
+		}
 	})
 }

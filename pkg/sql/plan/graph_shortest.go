@@ -555,6 +555,8 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 	// edge leads to. An edge without a target is not taken. An edge that is the row
 	// of the vertex itself, such as a message with the message it replies to, needs
 	// no scan of its own.
+	// leaving is set while follow builds the condition of firstStarts.
+	leaving := false
 	follow := func(tables tree.TableExpr, step graphSearchStep, alias string) (tree.TableExpr, tree.Expr, func(int) tree.Expr, error) {
 		from, to := step.endpoints()
 		edge := graphVariable{alias: edgeAlias, table: &step.edge.GraphElementTable}
@@ -575,11 +577,15 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 				edge.domain = p.domains[name]
 				scope.vars[name] = edge
 			}
-			expr, err := scope.rewrite(ctx, hop.Edge.Where.Expr)
+			r := graphExprRewriter{ctx: ctx, variables: scope.domains, values: graphBranchValues{ctx: ctx, scope: scope}}
+			expr, err := r.rewriteGraphExpr(hop.Edge.Where.Expr)
 			if err != nil {
 				return nil, nil, nil, err
 			}
-			where = expr
+			// A volatile predicate is evaluated once per edge, by the search.
+			if !leaving || !r.sawVolatile {
+				where = expr
+			}
 		}
 		if !step.keepsKeys() {
 			arrival := graphVariable{alias: arrivalAlias, table: to.vertex}
@@ -605,7 +611,9 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 	var restrict func(alias string) tree.Expr
 	if first := s.first(); first != nil {
 		var err error
+		leaving = true
 		restrict, err = p.firstStarts(follow, s.start, *first)
+		leaving = false
 		if err != nil {
 			return nil, err
 		}
