@@ -2565,6 +2565,9 @@ func GetForETLWithType(param *tree.ExternParam, prefix string) (res fileservice.
 	if param.ScanType == tree.S3 {
 		fs = nil
 	}
+	if param.LoadFileRoot != "" && !param.Local && param.ScanType != tree.S3 {
+		return fileservice.GetForLoad(param.Ctx, fs, target, param.LoadFileRoot)
+	}
 	return fileservice.GetForETL(param.Ctx, fs, target)
 }
 
