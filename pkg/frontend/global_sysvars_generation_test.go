@@ -126,3 +126,65 @@ func TestGlobalSysVarsRefreshDoesNotAdvanceMutationGeneration(t *testing.T) {
 	value := globalVars.Get(PasswordHistory)
 	require.Equal(t, int64(0), value)
 }
+
+func TestLoginKeepsCatalogSnapshotWhenPublicationIsSkipped(t *testing.T) {
+	ses := newTestSession(t, gomock.NewController(t))
+	defer ses.Close()
+	id := ses.GetTenantInfo().GetTenantID()
+	account := &SystemVariables{mp: map[string]any{"autocommit": int8(0), "time_zone": "SYSTEM"}}
+	mgr := &GlobalSysVarsMgr{accountsGlobalSysVarsMap: map[uint32]*SystemVariables{id: account}}
+	stub := gostub.Stub(&ExeSqlInBgSes, func(context.Context, BackgroundExec, string) ([]ExecResult, error) {
+		// A local SET races a refresh which already sees another CN's commit.
+		account.Set("time_zone", "+03:00")
+		return []ExecResult{newMrsForGlobalSystemVariables([][]interface{}{
+			{"autocommit", "1"}, {"time_zone", "UTC"},
+		})}, nil
+	})
+	t.Cleanup(stub.Reset)
+	login := &SystemVariables{}
+	shared, err := mgr.load(id, ses, t.Context(), nil, login)
+	require.NoError(t, err)
+	require.Same(t, account, shared)
+	require.Equal(t, "+03:00", shared.Get("time_zone"))
+	require.Equal(t, int8(0), shared.Get("autocommit"))
+	require.Equal(t, "UTC", login.Get("time_zone"))
+	require.Equal(t, int8(1), login.Get("autocommit"))
+}
+
+func TestProxyLoginReadsCommittedAccountDefaults(t *testing.T) {
+	stubs := gostub.Stub(&GSysVarsMgr, &GlobalSysVarsMgr{
+		accountsGlobalSysVarsMap: make(map[uint32]*SystemVariables),
+	})
+	t.Cleanup(stubs.Reset)
+	ses := newTestSession(t, gomock.NewController(t))
+	defer ses.Close()
+	eng := &protectedPolicyTargetEngine{}
+	eng.frontier.PhysicalTime = 120
+	pu := getPu(ses.GetService())
+	previous := pu.StorageEngine
+	pu.StorageEngine = eng
+	defer func() { pu.StorageEngine = previous }()
+
+	// CN A still has autocommit off after CN B committed the new settings.
+	ses.gSysVars.Set("autocommit", int8(0))
+	ses.gSysVars.Set("time_zone", "+00:00")
+	stubs.Stub(&ExeSqlInBgSes, func(_ context.Context, bh BackgroundExec, _ string) ([]ExecResult, error) {
+		reader := bh.(*backExec).backSes
+		require.True(t, reader.forcePessimisticRC)
+		require.Equal(t, eng.frontier.Next(), reader.readSnapshot)
+		return []ExecResult{newMrsForGlobalSystemVariables([][]interface{}{
+			{"autocommit", "1"}, {"time_zone", "+08:00"},
+		})}, nil
+	})
+	require.NoError(t, ses.refreshProxyLogin(t.Context()))
+	require.Equal(t, eng.frontier, eng.waited)
+	require.Equal(t, int8(1), ses.GetSessionSysVars().Get("autocommit"))
+	require.False(t, ses.GetTxnHandler().InMultiStmtTransactionMode())
+	require.NotZero(t, ses.GetTxnHandler().GetServerStatus()&SERVER_STATUS_AUTOCOMMIT)
+	_, offset := time.Unix(0, 0).In(ses.GetTimeZone()).Zone()
+	require.Equal(t, 8*60*60, offset)
+
+	// A failed refresh must fail checkout instead of using cached settings.
+	eng.frontier.PhysicalTime = 0
+	require.Error(t, ses.refreshProxyLogin(t.Context()))
+}
