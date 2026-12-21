@@ -60,6 +60,36 @@ func (mergeCTE *MergeCTE) Prepare(proc *process.Process) error {
 	return nil
 }
 
+// checkRecursionDepth counts a round that added rows against
+// cte_max_recursion_depth.
+//
+// A search the planner generates, which deduplicates on DedupKeys, is not
+// limited: no SQL syntax sets the keys, and the generated searches end by
+// themselves, since their keys only take values of table columns and a bounded
+// phase. A row may also stand for no vertex, such as the end of an edge to a
+// vertex that does not exist, and a round of such rows alone is no level of
+// the search. cte_max_memory_bytes and cancellation, which every call of a
+// child checks, still stop a long search.
+func (mergeCTE *MergeCTE) checkRecursionDepth(proc *process.Process) error {
+	if len(mergeCTE.DedupKeys) > 0 {
+		return nil
+	}
+	nextLevel := mergeCTE.ctr.recursiveLevel + 1
+	maxRecursion := moDefaultRecursionMax
+	if resolveFunc := proc.GetResolveVariableFunc(); resolveFunc != nil {
+		if val, err := resolveFunc("cte_max_recursion_depth", true, false); err == nil {
+			if v, ok := val.(int64); ok {
+				maxRecursion = int(v)
+			}
+		}
+	}
+	if nextLevel > maxRecursion {
+		return moerr.NewCheckRecursiveLevel(proc.Ctx)
+	}
+	mergeCTE.ctr.recursiveLevel = nextLevel
+	return nil
+}
+
 func (mergeCTE *MergeCTE) Call(proc *process.Process) (vm.CallResult, error) {
 	analyzer := mergeCTE.OpAnalyzer
 
@@ -126,20 +156,10 @@ func (mergeCTE *MergeCTE) Call(proc *process.Process) (vm.CallResult, error) {
 					hasRecursiveRows := mergeCTE.ctr.hasRecursiveRows
 					mergeCTE.ctr.hasRecursiveRows = false
 					if hasRecursiveRows {
-						nextLevel := mergeCTE.ctr.recursiveLevel + 1
-						maxRecursion := moDefaultRecursionMax
-						if resolveFunc := proc.GetResolveVariableFunc(); resolveFunc != nil {
-							if val, err := resolveFunc("cte_max_recursion_depth", true, false); err == nil {
-								if v, ok := val.(int64); ok {
-									maxRecursion = int(v)
-								}
-							}
-						}
-						if nextLevel > maxRecursion {
+						if err = mergeCTE.checkRecursionDepth(proc); err != nil {
 							result.Status = vm.ExecStop
-							return result, moerr.NewCheckRecursiveLevel(proc.Ctx)
+							return result, err
 						}
-						mergeCTE.ctr.recursiveLevel = nextLevel
 					}
 					if _, err = ctr.addBatch(proc, analyzer, result.Batch); err != nil {
 						result.Status = vm.ExecStop
