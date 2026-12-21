@@ -480,7 +480,7 @@ drop table if exists t_year_notnull;
 create table t_year_notnull (id int, y year not null);
 insert into t_year_notnull values (1, 2024);
 insert into t_year_notnull values (2, null);
-constraint violation: Column 'y' cannot be null
+Column 'y' cannot be null
 select * from t_year_notnull;
 ➤ id[4,32,0]  ¦  y[91,2147483647,0]  𝄀
 1  ¦  2024-01-01

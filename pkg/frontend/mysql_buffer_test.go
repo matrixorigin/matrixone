@@ -261,7 +261,7 @@ func TestMySQLProtocolRead(t *testing.T) {
 	setSessionAlloc("", NewLeakCheckAllocator())
 	cm, err := NewIOSession(tConn, pu, "")
 	assert.Nil(t, err)
-	cm.allowedPacketSize = int(MaxPayloadSize) * 16
+	cm.allowedPacketSize.Store(int64(MaxPayloadSize) * 16)
 	convey.Convey("read small packet < 1MB", t, func() {
 		exceptPayload := make([][]byte, 0)
 		actualPayload := make([][]byte, 0)
@@ -386,7 +386,7 @@ func TestMySQLProtocolReadInBadNetwork(t *testing.T) {
 	setSessionAlloc("", NewLeakCheckAllocator())
 	cm, err := NewIOSession(tConn, pu, "")
 	assert.Nil(t, err)
-	cm.allowedPacketSize = int(MaxPayloadSize) * 16
+	cm.allowedPacketSize.Store(int64(MaxPayloadSize) * 16)
 	convey.Convey("Bad Network: read small packet < 1MB", t, func() {
 		exceptPayload := make([][]byte, 0)
 		actualPayload := make([][]byte, 0)
@@ -511,7 +511,7 @@ func TestMySQLProtocolWriteRows(t *testing.T) {
 		assert.Nil(t, err)
 		cReader, err := NewIOSession(tConn, pu, "")
 		assert.Nil(t, err)
-		cReader.allowedPacketSize = int(MaxPayloadSize) * 16
+		cReader.allowedPacketSize.Store(int64(MaxPayloadSize) * 16)
 		exceptPayload := make([][]byte, 0)
 		actualPayload := make([][]byte, 0)
 		columns := rand.Intn(20) + 1
@@ -559,7 +559,7 @@ func TestMySQLProtocolWriteRows(t *testing.T) {
 			assert.Nil(t, err)
 			cReader, err := NewIOSession(tConn, pu, "")
 			assert.Nil(t, err)
-			cReader.allowedPacketSize = int(MaxPayloadSize) * 16
+			cReader.allowedPacketSize.Store(int64(MaxPayloadSize) * 16)
 			exceptPayload := make([][]byte, 0)
 			actualPayload := make([][]byte, 0)
 			columns := 1024
@@ -603,7 +603,7 @@ func TestMySQLProtocolWriteRows(t *testing.T) {
 			assert.Nil(t, err)
 			cReader, err := NewIOSession(tConn, pu, "")
 			assert.Nil(t, err)
-			cReader.allowedPacketSize = int(MaxPayloadSize) * 16
+			cReader.allowedPacketSize.Store(int64(MaxPayloadSize) * 16)
 			exceptPayload := make([][]byte, 0)
 			actualPayload := make([][]byte, 0)
 			columns := 2
@@ -652,7 +652,7 @@ func TestMySQLProtocolWriteRows(t *testing.T) {
 			assert.Nil(t, err)
 			cReader, err := NewIOSession(tConn, pu, "")
 			assert.Nil(t, err)
-			cReader.allowedPacketSize = int(MaxPayloadSize) * 16
+			cReader.allowedPacketSize.Store(int64(MaxPayloadSize) * 16)
 			exceptPayload := make([][]byte, 0)
 			actualPayload := make([][]byte, 0)
 			columns := 2
@@ -698,7 +698,7 @@ func TestMySQLProtocolWriteRows(t *testing.T) {
 			assert.Nil(t, err)
 			cReader, err := NewIOSession(tConn, pu, "")
 			assert.Nil(t, err)
-			cReader.allowedPacketSize = int(MaxPayloadSize) * 16
+			cReader.allowedPacketSize.Store(int64(MaxPayloadSize) * 16)
 			exceptPayload := make([][]byte, 0)
 			actualPayload := make([][]byte, 0)
 			columns := 1024
@@ -743,7 +743,7 @@ func TestMySQLProtocolWriteRows(t *testing.T) {
 			assert.Nil(t, err)
 			cReader, err := NewIOSession(tConn, pu, "")
 			assert.Nil(t, err)
-			cReader.allowedPacketSize = int(MaxPayloadSize) * 16
+			cReader.allowedPacketSize.Store(int64(MaxPayloadSize) * 16)
 			exceptPayload := make([][]byte, 0)
 			actualPayload := make([][]byte, 0)
 			columns := 2
@@ -793,7 +793,7 @@ func TestMySQLProtocolWriteRows(t *testing.T) {
 			assert.Nil(t, err)
 			cReader, err := NewIOSession(tConn, pu, "")
 			assert.Nil(t, err)
-			cReader.allowedPacketSize = int(MaxPayloadSize) * 16
+			cReader.allowedPacketSize.Store(int64(MaxPayloadSize) * 16)
 			exceptPayload := make([][]byte, 0)
 			actualPayload := make([][]byte, 0)
 			columns := 2
@@ -1793,7 +1793,7 @@ func TestConn_ReadErr(t *testing.T) {
 			resetFunc()
 			conn.Reset()
 
-			conn.allowedPacketSize = int(MaxPayloadSize) * 2
+			conn.allowedPacketSize.Store(int64(MaxPayloadSize) * 2)
 
 			//32MB
 			_, _ = tConn.Write(makePacket(payload4, 4))
@@ -1820,7 +1820,7 @@ func TestConn_ReadErr(t *testing.T) {
 			resetFunc()
 			conn.Reset()
 
-			conn.allowedPacketSize = int(MaxPayloadSize) * 3
+			conn.allowedPacketSize.Store(int64(MaxPayloadSize) * 3)
 
 			readCnt := 0
 			stub1 := gostub.Stub(&ReadOnePayload,
@@ -1854,7 +1854,7 @@ func TestConn_ReadErr(t *testing.T) {
 			resetFunc()
 			conn.Reset()
 
-			conn.allowedPacketSize = int(MaxPayloadSize) * 3
+			conn.allowedPacketSize.Store(int64(MaxPayloadSize) * 3)
 
 			readCnt := 0
 

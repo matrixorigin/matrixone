@@ -35,12 +35,17 @@ type Insert struct {
 	Returning         SelectExprs
 }
 
+// IsIgnore distinguishes INSERT IGNORE from an ON DUPLICATE KEY UPDATE list.
+func (node *Insert) IsIgnore() bool {
+	return len(node.OnDuplicateUpdate) == 1 && node.OnDuplicateUpdate[0] == nil
+}
+
 func (node *Insert) Format(ctx *FmtCtx) {
 	if node.With != nil {
 		node.With.Format(ctx)
 		ctx.WriteByte(' ')
 	}
-	ignore := len(node.OnDuplicateUpdate) == 1 && node.OnDuplicateUpdate[0] == nil
+	ignore := node.IsIgnore()
 	if node.Overwrite {
 		ctx.WriteString("insert overwrite ")
 	} else if ignore {
@@ -85,6 +90,13 @@ func (node *Insert) Format(ctx *FmtCtx) {
 }
 
 func (node *Insert) HasReturning() bool { return len(node.Returning) > 0 }
+
+// ReportsFirstGeneratedID selects ordinary INSERT for first generated ID reporting.
+// Conflict-aware writes can discard a generated candidate before it is stored.
+func (node *Insert) ReportsFirstGeneratedID() bool {
+	return len(node.OnDuplicateUpdate) == 0 && !node.Overwrite &&
+		!node.IsRestore && !node.IsRestoreByTs && !node.HasReturning()
+}
 
 func (node *Insert) GetStatementType() string { return "Insert" }
 func (node *Insert) GetQueryType() string     { return QueryTypeDML }

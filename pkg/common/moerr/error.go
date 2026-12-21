@@ -91,6 +91,7 @@ const (
 	// Group 2: numeric and functions
 	ErrDivByZero                   uint16 = 20200
 	ErrOutOfRange                  uint16 = 20201
+	ErrTruncatedWrongValue         uint16 = 20208
 	ErrDataTruncated               uint16 = 20202
 	ErrInvalidArg                  uint16 = 20203
 	ErrTruncatedWrongValueForField uint16 = 20204
@@ -132,7 +133,13 @@ const (
 
 	ErrInvalidJSONTextInParam uint16 = 20366
 
-	ErrDropNonExistsTable uint16 = 20345
+	ErrDropNonExistsTable    uint16 = 20345
+	ErrBadNullError          uint16 = 20364
+	ErrGeneratedColumnValue  uint16 = 20361
+	ErrUngroupedColumn       uint16 = 20362
+	ErrUnsupportedPS         uint16 = 20367
+	ErrLocalInfileDisabled   uint16 = 20360
+	ErrAggregateWithoutGroup uint16 = 20363
 
 	// Group 4: unexpected state and io errors
 	ErrInvalidState                             uint16 = 20400
@@ -381,6 +388,8 @@ const (
 	// mo-tester wraps it as java.sql.DataTruncation (prepending "Data
 	// truncation: " to the message), which the BVT result files reflect.
 	ErrCastWidthExceeded uint16 = 20907
+	ErrSelectIntoRows    uint16 = 20908
+	ErrSelectIntoColumns uint16 = 20909
 
 	// Group 10: skip list
 	ErrKeyAlreadyExists uint16 = 21001
@@ -443,13 +452,23 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrOutOfRange:                  {ER_DATA_OUT_OF_RANGE, []string{"22003"}, "data out of range: data type %s, %s"},
 	ErrDataTruncated:               {ER_DATA_TOO_LONG, []string{"22001"}, "data truncated: data type %s, %s"},
 	ErrEnumSetValueTruncated:       {WARN_DATA_TRUNCATED, []string{"01000"}, "%s"},
+	ErrSelectIntoRows:              {ER_TOO_MANY_ROWS, []string{"42000"}, "Result consisted of more than one row"},
+	ErrSelectIntoColumns:           {ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT, []string{"21000"}, "The used SELECT statements have a different number of columns"},
 	ErrCastWidthExceeded:           {ER_DATA_TOO_LONG, []string{"22001"}, "%s"},
 	ErrInvalidArg:                  {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid argument %s, bad value %s"},
+	ErrTruncatedWrongValue:         {ER_TRUNCATED_WRONG_VALUE, []string{"22007"}, "Truncated incorrect %-.64s value: '%-.128s'"},
 	ErrTruncatedWrongValueForField: {ER_TRUNCATED_WRONG_VALUE_FOR_FIELD, []string{MySQLDefaultSqlState}, "truncated type %s value %s for column %s, %d"},
 	ErrTooBigPrecision:             {ER_TOO_BIG_PRECISION, []string{"42000", "S1009"}, "Too-big precision %d specified for '%-.192s'. Maximum is %d."},
 	ErrRegexpIllegalArgument:       {ER_REGEXP_ILLEGAL_ARGUMENT, []string{MySQLDefaultSqlState}, "Illegal argument to a regular expression."},
 
 	// Group 3: invalid input
+	ErrLocalInfileDisabled:   {ER_CLIENT_LOCAL_FILES_DISABLED, []string{"42000"}, "Loading local data is disabled; this must be enabled on both the client and server sides"},
+	ErrUnsupportedPS:         {ER_UNSUPPORTED_PS, []string{MySQLDefaultSqlState}, "This command is not supported in the prepared statement protocol yet"},
+	ErrBadNullError:          {ER_BAD_NULL_ERROR, []string{"23000"}, "Column '%-.192s' cannot be null"},
+	ErrGeneratedColumnValue:  {ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN, []string{"HY000"}, "The value specified for generated column '%s' in table '%s' is not allowed."},
+	ErrUngroupedColumn:       {ER_WRONG_FIELD_WITH_GROUP, []string{"42000"}, "SQL syntax error: column %q must appear in the GROUP BY clause or be used in an aggregate function"},
+	ErrAggregateWithoutGroup: {ER_MIX_OF_GROUP_FUNC_AND_FIELDS, []string{"42000"}, "SQL syntax error: column %q must appear in the GROUP BY clause or be used in an aggregate function"},
+
 	ErrBadConfig:            {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid configuration: %s"},
 	ErrInvalidInput:         {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid input: %s"},
 	ErrDupValueInType:       {ER_DUPLICATED_VALUE_IN_TYPE, []string{MySQLDefaultSqlState}, "Column '%-.100s' has duplicated value '%-.64s' in %s"},
@@ -1162,6 +1181,10 @@ func NewInvalidArg(ctx context.Context, arg string, val any) *Error {
 	return newError(ctx, ErrInvalidArg, arg, msg)
 }
 
+func NewTruncatedWrongValue(ctx context.Context, typ, value string) *Error {
+	return newError(ctx, ErrTruncatedWrongValue, typ, value)
+}
+
 func NewTruncatedValueForField(ctx context.Context, t, v, c string, idx int) *Error {
 	return newError(ctx, ErrTruncatedWrongValueForField, t, v, c, idx)
 }
@@ -1253,6 +1276,29 @@ func NewParseError(ctx context.Context, msg string) *Error {
 func NewConstraintViolationf(ctx context.Context, format string, args ...any) *Error {
 	msg := fmt.Sprintf(format, args...)
 	return newError(ctx, ErrConstraintViolation, msg)
+}
+
+func NewLocalInfileDisabled(ctx context.Context) *Error {
+	return newError(ctx, ErrLocalInfileDisabled)
+}
+
+func NewUnsupportedPS(ctx context.Context) *Error {
+	return newError(ctx, ErrUnsupportedPS)
+}
+
+func NewBadNullError(ctx context.Context, column string) *Error {
+	return newError(ctx, ErrBadNullError, column)
+}
+
+func NewGeneratedColumnValue(ctx context.Context, column, table string) *Error {
+	return newError(ctx, ErrGeneratedColumnValue, column, table)
+}
+
+func NewUngroupedColumn(ctx context.Context, column string, hasGroupBy bool) *Error {
+	if hasGroupBy {
+		return newError(ctx, ErrUngroupedColumn, column)
+	}
+	return newError(ctx, ErrAggregateWithoutGroup, column)
 }
 
 func NewConstraintViolation(ctx context.Context, msg string) *Error {
@@ -1953,6 +1999,9 @@ func NewErrWrongNameForIndex(ctx context.Context, k any) *Error {
 func NewErrInvalidDefault(ctx context.Context, k any) *Error {
 	return newError(ctx, ErrInvalidDefault, k)
 }
+
+func NewSelectIntoRows(ctx context.Context) *Error    { return newError(ctx, ErrSelectIntoRows) }
+func NewSelectIntoColumns(ctx context.Context) *Error { return newError(ctx, ErrSelectIntoColumns) }
 
 func NewErrCastWidthExceeded(ctx context.Context, msg string) *Error {
 	return newError(ctx, ErrCastWidthExceeded, msg)

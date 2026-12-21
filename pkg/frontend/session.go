@@ -40,6 +40,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
@@ -318,7 +319,10 @@ type Session struct {
 	// create version
 	createVersion string
 
+	// Both CHANGE USER and Proxy authenticate a replacement session before
+	// publishing it. Only a cached checkout needs a committed account read.
 	deferAuthRestrictedApply bool
+	proxyReauth              bool
 	authStatusRecorded       bool
 	authRestricted           bool
 	authRestrictedEpoch      uint64
@@ -329,35 +333,59 @@ func (ses *Session) GetMySQLParser() *mysql.MySQLParser {
 }
 
 func (ses *Session) InitSystemVariables(ctx context.Context, bh BackgroundExec) error {
-	sv, err := GSysVarsMgr.Get(ses.GetTenantInfo().TenantID, ses, ctx, bh)
+	snapshot := &SystemVariables{}
+	sv, err := GSysVarsMgr.load(ses.GetTenantInfo().TenantID, ses, ctx, bh, snapshot)
 	if err != nil {
 		return err
 	}
-	sessionVars := sv.Clone()
-	// Derive runtime state from the same snapshot that is exposed by @@session.
-	initialAutocommit := sessionVars.Get("autocommit")
-	if initialAutocommit == nil {
-		initialAutocommit = gSysVarsDefs["autocommit"].Default
-	}
-	autocommit, err := valueIsBoolTrue(initialAutocommit)
+	return ses.initializeLoginVariables(ctx, sv, snapshot)
+}
+
+// A cached CN may not have observed SET GLOBAL committed on another CN.
+// Order the independent catalog read after committed writes before sending OK.
+func (ses *Session) refreshProxyLogin(ctx context.Context) error {
+	ctx = defines.AttachAccountId(ctx, ses.GetTenantInfo().GetTenantID())
+	ts, err := accountPolicyReadSnapshot(ctx, ses, ses.getLastCommitTS())
 	if err != nil {
 		return err
+	}
+	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true, readSnapshot: ts})
+	defer bh.Close()
+	return ses.InitSystemVariables(ctx, bh)
+}
+
+// Use one account snapshot for both the SQL variables and transaction mode.
+func (ses *Session) initializeLoginVariables(ctx context.Context, sv, snapshot *SystemVariables) error {
+	value := snapshot.Get("autocommit")
+	if value == nil {
+		value = gSysVarsDefs["autocommit"].Default
+	}
+	on, err := valueIsBoolTrue(value)
+	if err != nil {
+		return err
+	}
+	zone := snapshot.Get("time_zone")
+	if zone == nil {
+		zone = gSysVarsDefs["time_zone"].Default
+	}
+	if err := updateTimeZone(ctx, ses, snapshot, "time_zone", zone); err != nil {
+		// Older releases persisted arbitrary strings. Keep the account
+		// accessible without overwriting the administrator's catalog value.
+		snapshot.Set("time_zone", "SYSTEM")
+		ses.SetTimeZone(time.Local)
 	}
 	ses.mu.Lock()
-	ses.gSysVars = sv
-	ses.sesSysVars = sessionVars
+	ses.gSysVars, ses.sesSysVars = sv, snapshot
+	handler := ses.txnHandler
+	ses.mu.Unlock()
+	if handler != nil {
+		handler.initAutocommit(on)
+	}
 	atomic.StoreInt32(&ses.sqlModeNoAutoValueOnZero, -1)
-
-	// Initialize rewriteEnabled cache.
-	if v := sessionVars.Get("enable_remap_hint"); v != nil {
-		if on, convErr := valueIsBoolTrue(v); convErr == nil {
+	if v := snapshot.Get("enable_remap_hint"); v != nil {
+		if on, err := valueIsBoolTrue(v); err == nil {
 			ses.rewriteEnabled.Store(on)
 		}
-	}
-	txnHandler := ses.txnHandler
-	ses.mu.Unlock()
-	if txnHandler != nil {
-		txnHandler.initAutocommit(autocommit)
 	}
 	return nil
 }
@@ -1337,7 +1365,53 @@ func (ses *Session) GetShowStmtType() ShowStatementType {
 	return ses.showStmtType
 }
 
+// Defer assignment until the entire result has been checked. A second
+// row, even from another batch, must leave the original variables intact.
+type selectIntoResult struct {
+	mu    sync.Mutex
+	row   []any
+	types []types.Type
+}
+
 func (ses *Session) GetOutputCallback(execCtx *ExecCtx) func(*batch.Batch, *perfcounter.CounterSet) error {
+	if execCtx != nil {
+		if st, ok := execCtx.stmt.(*tree.Select); ok && st != nil && len(st.IntoVariables()) > 0 {
+			vars := st.IntoVariables()
+			result := &selectIntoResult{}
+			execCtx.intoResult = result
+			return func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
+				if bat == nil || bat.RowCount() == 0 {
+					return nil
+				}
+				result.mu.Lock()
+				defer result.mu.Unlock()
+				if len(bat.Vecs) != len(vars) {
+					return moerr.NewSelectIntoColumns(execCtx.reqCtx)
+				}
+				if result.row != nil || bat.RowCount() > 1 {
+					return moerr.NewSelectIntoRows(execCtx.reqCtx)
+				}
+				result.row = make([]any, len(vars))
+				if err := extractRowFromEveryVector(execCtx.reqCtx, ses, bat, 0, result.row, false); err != nil {
+					return err
+				}
+				result.types = make([]types.Type, len(vars))
+				for i, vec := range bat.Vecs {
+					// A SELECT row can contain engine values that cannot travel
+					// in the migration snapshot's interface field. Store their
+					// text like SET, keeping NULL and binary values untouched.
+					switch v := result.row[i].(type) {
+					case types.Date, types.MoYear, bytejson.ByteJson, types.Rowid, types.TS:
+						result.row[i] = fmt.Sprint(v)
+					case types.Blockid:
+						result.row[i] = v.String()
+					}
+					result.types[i] = userVariableResultType(result.row[i], vec, nil)
+				}
+				return nil
+			}
+		}
+	}
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
 	return func(bat *batch.Batch, crs *perfcounter.CounterSet) error {
@@ -2085,7 +2159,14 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 	}
 
 	// TO Check password
-	if err = ses.InitSystemVariables(tenantCtx, bh); err != nil {
+	if ses.proxyReauth {
+		// Read account defaults once, before checking login policy and applying
+		// interactive timeouts. The subsequent SET CONNECTION ID only assigns the ID.
+		err = ses.refreshProxyLogin(tenantCtx)
+	} else {
+		err = ses.InitSystemVariables(tenantCtx, bh)
+	}
+	if err != nil {
 		return nil, err
 	}
 

@@ -180,6 +180,7 @@ type selectEffects uint8
 
 const (
 	hasLockingRead selectEffects = 1 << iota
+	hasForUpdate
 	hasExecutionEffectCall
 )
 
@@ -274,6 +275,14 @@ func (l *Lexer) Lex(lval *yySymType) int {
 	lval.pos = l.scanner.Pos
 	l.scanner.LastToken = str
 
+	// Disambiguate a user-variable target from INTO OUTFILE without
+	// consuming the variable or changing the grammar of nested SELECTs.
+	if typ == INTO {
+		lookahead := *l.scanner
+		if next, _ := lookahead.Scan(); next == AT_ID {
+			typ = INTO_USER_VARIABLE
+		}
+	}
 	if typ == FOR {
 		snapshot := *l.scanner
 		nextTyp, nextStr := l.scanner.Scan()
@@ -381,7 +390,11 @@ func (l *Lexer) Error(err string) {
 
 // Called by the locking-clause reductions, including those inside subqueries.
 func (l *Lexer) selectLockType(lockType tree.SelectLockType) tree.SelectLockType {
-	l.recordSelectEffects(hasLockingRead)
+	effects := hasLockingRead
+	if lockType == tree.SelectLockForUpdate {
+		effects |= hasForUpdate
+	}
+	l.recordSelectEffects(effects)
 	return lockType
 }
 
@@ -493,13 +506,18 @@ func (l *Lexer) AppendStmt(stmt tree.Statement) bool {
 		if prepared, ok := query.(*tree.PrepareStmt); ok {
 			query = prepared.Stmt
 		}
-		if sel, ok := query.(*tree.Select); ok {
-			var effects selectEffects
-			for _, effect := range l.effects {
-				effects |= effect.effects
-			}
-			sel.HasLockingRead = effects&hasLockingRead != 0
-			sel.HasExecutionEffectCall = effects&hasExecutionEffectCall != 0
+		var effects selectEffects
+		for _, effect := range l.effects {
+			effects |= effect.effects
+		}
+		switch st := query.(type) {
+		case *tree.Select:
+			st.HasLockingRead = effects&hasLockingRead != 0
+			st.HasExecutionEffectCall = effects&hasExecutionEffectCall != 0
+		case *tree.SetVar:
+			st.HasForUpdate = effects&hasForUpdate != 0
+		case *tree.Do:
+			st.HasForUpdate = effects&hasForUpdate != 0
 		}
 	}
 	l.effects = nil

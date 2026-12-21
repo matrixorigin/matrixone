@@ -996,6 +996,11 @@ func buildCreateTable(
 		if err != nil {
 			return nil, err
 		}
+		// Schema replay returned a private definition. LIKE copies indexes
+		// without the source relationships. CLONE still needs the keys.
+		if cloneStmt == nil {
+			tableDef.Fkeys = nil
+		}
 		recoveredLegacyChecks := !hadStructuredChecks && len(tableDef.Checks) > 0
 		if len(tableDef.Checks) > 0 {
 			if err := requireCheckConstraintProtocol(ctx.GetContext(), ctx.GetProcess()); err != nil {

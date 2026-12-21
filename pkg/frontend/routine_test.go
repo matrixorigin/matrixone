@@ -549,7 +549,7 @@ func TestClientResetRefreshesTransportPacketLimit(t *testing.T) {
 	})
 
 	const oldLimit = 4096
-	protocol.tcpConn.allowedPacketSize = oldLimit
+	protocol.tcpConn.allowedPacketSize.Store(oldLimit)
 	require.NoError(t, old.SetSessionSysVar(t.Context(), "max_allowed_packet", int64(oldLimit)))
 	// The empty catalog result supplies the current server defaults on reset.
 	stubs := gostub.StubFunc(&ExeSqlInBgSes, nil, nil)
@@ -559,7 +559,7 @@ func TestClientResetRefreshesTransportPacketLimit(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, rt.resetClientSession(cancelled, old), context.Canceled)
 	require.Same(t, old, protocol.GetSession())
-	require.Equal(t, oldLimit, protocol.tcpConn.allowedPacketSize)
+	require.Equal(t, int64(oldLimit), protocol.tcpConn.allowedPacketSize.Load())
 
 	require.NoError(t, rt.resetClientSession(t.Context(), old))
 	current := rt.getSession()
@@ -568,7 +568,7 @@ func TestClientResetRefreshesTransportPacketLimit(t *testing.T) {
 	packetSize, err := current.GetSessionSysVar("max_allowed_packet")
 	require.NoError(t, err)
 	require.Greater(t, packetSize.(int64), int64(oldLimit))
-	require.Equal(t, int(packetSize.(int64)), protocol.tcpConn.allowedPacketSize)
+	require.Equal(t, packetSize.(int64), protocol.tcpConn.allowedPacketSize.Load())
 }
 
 func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
@@ -1347,4 +1347,15 @@ func TestMySQLWireSessionInitializationStatus(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestSessionResetExcludesActiveRequest(t *testing.T) {
+	rt := NewRoutine(t.Context(), &testMysqlWriter{}, &config.FrontendParameters{})
+	t.Cleanup(rt.cancelRoutineFunc)
+	require.True(t, rt.setInProcessRequest(true))
+	err := rt.resetSessionWithContext(t.Context(), "", &query.ResetSessionResponse{})
+	require.ErrorIs(t, err, moerr.GetOkExpectedMigrationPreparedState())
+	require.True(t, rt.mc.tryBeginOperation(), "rejected reset must release lifecycle admission")
+	rt.mc.endOperation()
+	require.True(t, rt.setInProcessRequest(false))
 }

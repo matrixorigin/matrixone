@@ -111,7 +111,7 @@ func (col *columnCache) insertAutoValues(
 	tableID uint64,
 	vec *vector.Vector,
 	rows int,
-	txnOp client.TxnOperator) (uint64, error) {
+	txnOp client.TxnOperator) (GeneratedIDs, error) {
 	switch vec.GetType().Oid {
 	case types.T_int8:
 		return insertAutoValues[int8](
@@ -262,7 +262,7 @@ func (col *columnCache) insertAutoValues(
 			},
 			txnOp)
 	default:
-		return 0, moerr.NewInvalidInputf(ctx, "invalid auto_increment type '%v'", vec.GetType().Oid)
+		return GeneratedIDs{}, moerr.NewInvalidInputf(ctx, "invalid auto_increment type '%v'", vec.GetType().Oid)
 	}
 }
 
@@ -567,7 +567,7 @@ func insertAutoValues[T constraints.Integer](
 	max T,
 	col *columnCache,
 	outOfRangeError func(v uint64) error,
-	txnOp client.TxnOperator) (uint64, error) {
+	txnOp client.TxnOperator) (GeneratedIDs, error) {
 	// all values are filled after insert
 	defer func() {
 		vec.SetNulls(nil)
@@ -576,7 +576,7 @@ func insertAutoValues[T constraints.Integer](
 
 	vs := vector.MustFixedColWithTypeCheck[T](vec)
 	autoCount := vec.GetNulls().Count()
-	lastInsertValue := uint64(0)
+	var generated GeneratedIDs
 
 	// has manual values, we reuse skipped auto values, and update cache max value to store
 	var skipped *ranges
@@ -610,7 +610,7 @@ func insertAutoValues[T constraints.Integer](
 				tableID,
 				maxValue,
 				txnOp); err != nil {
-				return 0, err
+				return GeneratedIDs{}, err
 			}
 		}
 	}
@@ -634,12 +634,15 @@ func insertAutoValues[T constraints.Integer](
 				return outOfRangeError(v)
 			}
 			vs[i] = T(v)
-			lastInsertValue = v
+			if generated.First == 0 {
+				generated.First = v
+			}
+			generated.Last = v
 			return nil
 		},
 		txnOp)
 	if err != nil {
-		return 0, err
+		return GeneratedIDs{}, err
 	}
-	return lastInsertValue, err
+	return generated, nil
 }

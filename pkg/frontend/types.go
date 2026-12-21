@@ -921,6 +921,7 @@ type rootSQLSource struct {
 }
 
 type ExecCtx struct {
+	intoResult             *selectIntoResult
 	reqCtx                 context.Context
 	boundUserVariableTypes []userVariableTypeDependency
 	selectExecutionLimit   *selectExecutionLimit
@@ -1672,6 +1673,14 @@ func (ses *Session) applySessionSysVar(name string, prepared sessionSysVarValue)
 	}
 
 	ses.sessionVariablesForWrite().Set(name, val)
+	// Change the transport limit only after the entire SET has validated.
+	if name == "max_allowed_packet" {
+		if resp, ok := ses.GetResponser().(*MysqlResp); ok {
+			if protocol, ok := resp.mysqlRrWr.(*MysqlProtocolImpl); ok {
+				protocol.applySessionPacketSize(val.(int64))
+			}
+		}
+	}
 	if prepared.timeZone != nil {
 		ses.SetTimeZone(prepared.timeZone)
 	}

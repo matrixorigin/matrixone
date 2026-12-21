@@ -120,6 +120,10 @@ select * from foreign01;
 select * from foreign02;
 select * from foreign03;
 select * from foreign04;
+-- The source keeps its FK. The clone accepts an orphan and does not retain a parent dependency.
+insert into foreign02 values (3,'bad',999);
+insert into foreign04 values (3,'clone',999);
+select a,b,c from foreign04 order by a;
 drop table foreign02;
 drop table foreign01;
 drop table foreign04;

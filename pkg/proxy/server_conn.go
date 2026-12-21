@@ -752,13 +752,15 @@ func serverConnCacheClosed(sc ServerConn) bool {
 	return false
 }
 
+const cacheProtocolMask = frontend.CLIENT_PROTOCOL_41 | frontend.CLIENT_TRANSACTIONS |
+	frontend.CLIENT_SESSION_TRACK | frontend.CLIENT_DEPRECATE_EOF
+
 func cacheProtocolShape(capability uint32) uint32 {
 	if capability&frontend.CLIENT_PROTOCOL_41 != 0 {
 		// Protocol 4.1 carries status and warnings regardless of CLIENT_TRANSACTIONS.
 		capability &^= frontend.CLIENT_TRANSACTIONS
 	}
-	return capability & (frontend.CLIENT_PROTOCOL_41 | frontend.CLIENT_TRANSACTIONS |
-		frontend.CLIENT_SESSION_TRACK | frontend.CLIENT_DEPRECATE_EOF)
+	return capability & cacheProtocolMask
 }
 
 func (s *serverConn) cacheProfile() cacheProfile {

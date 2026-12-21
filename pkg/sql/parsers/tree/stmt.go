@@ -146,7 +146,7 @@ var (
 )
 
 func (node *Select) StmtKind() StmtKind {
-	if node.IsPerform {
+	if node.IsPerform || len(node.IntoVariables()) > 0 {
 		return defaultStatusTyp
 	}
 	if node.Ep != nil {

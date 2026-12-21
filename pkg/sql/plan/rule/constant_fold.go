@@ -297,7 +297,15 @@ func (r *ConstantFold) constantFold(expr *plan.Expr, proc *process.Process) *pla
 	// For example, TIMESTAMPADD with DATE input returns DATETIME type (from retType),
 	// but the actual vector type might be DATETIME (after TempSetType) or DATE (before TempSetType)
 	// We should preserve the retType (DATETIME) to ensure consistency
-	expr.Typ = plan.Type{Id: expr.Typ.Id, Scale: vec.GetType().Scale, Width: vec.GetType().Width}
+	typ := plan.Type{Id: expr.Typ.Id, Scale: vec.GetType().Scale, Width: vec.GetType().Width}
+	if types.T(typ.Id).IsMySQLString() {
+		// A folded string still has the expression's charset and coercibility.
+		// In particular CHAR is a VARCHAR with a binary charset.
+		typ.EnumEncoding = expr.Typ.EnumEncoding
+		typ.CollationCoercibility = expr.Typ.CollationCoercibility
+		typ.CollationCoercibilitySet = expr.Typ.CollationCoercibilitySet
+	}
+	expr.Typ = typ
 	expr.Expr = ec
 
 	return expr

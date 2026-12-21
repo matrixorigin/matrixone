@@ -145,54 +145,13 @@ func IsCreateDropSequence(stmt tree.Statement) bool {
 	return false
 }
 
-/*
-NeedToBeCommittedInActiveTransaction checks the statement that need to be committed
-in an active transaction.
-
-Currently, it includes the drop statement, the administration statement ,
-
-	the parameter modification statement.
-*/
+// NeedToBeCommittedInActiveTransaction reports statements whose execution
+// must end an already active transaction.
 func NeedToBeCommittedInActiveTransaction(stmt tree.Statement) bool {
 	if stmt == nil {
 		return false
 	}
-	if set, ok := stmt.(*tree.SetVar); ok {
-		if len(set.Assignments) == 0 {
-			return true
-		}
-		if setsLockWaitTimeoutWithoutAutocommit(set) {
-			return false
-		}
-		for _, assignment := range set.Assignments {
-			if assignment.SetNames || assignment.System && !assignment.IsTransactionReadOnly() {
-				return true
-			}
-		}
-		return false
-	}
 	return IsCreateDropSequence(stmt) || IsAdministrativeStatement(stmt) || isLockTableStatement(stmt)
-}
-
-// A lock-wait timeout can be changed while a transaction is open. A
-// mixed SET that changes autocommit still follows the normal SET policy.
-func setsLockWaitTimeoutWithoutAutocommit(set *tree.SetVar) bool {
-	if set == nil {
-		return false
-	}
-	hasTimeout := false
-	for _, assignment := range set.Assignments {
-		if assignment == nil || !assignment.System {
-			continue
-		}
-		switch canonicalSystemVariableName(assignment.Name) {
-		case "autocommit":
-			return false
-		case "lock_wait_timeout":
-			hasTimeout = true
-		}
-	}
-	return hasTimeout
 }
 
 func isLockTableStatement(stmt tree.Statement) bool {

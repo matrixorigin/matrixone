@@ -54,6 +54,8 @@ type clientInfo struct {
 	database string
 	// capability is the negotiated MySQL capability mask for this login.
 	capability uint32
+	// Collation negotiated during the physical MySQL handshake.
+	collationID int
 	// originIP that client used to communicate with server
 	originIP net.IP
 	// originAddr is the canonical source address, including any IPv6 zone.

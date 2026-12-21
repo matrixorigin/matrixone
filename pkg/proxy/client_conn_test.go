@@ -2770,6 +2770,8 @@ func TestClientConnCachePreservesHandshakeCapabilities(t *testing.T) {
 			labelInfo: label,
 			username:  "u",
 		}
+		loginInfo.capability = deprecateEOF
+		loginInfo.collationID = 45
 		first, firstPeer := handshakeCacheWireBackend(t, deprecateEOF)
 		oldest, oldestPeer := handshakeCacheWireBackend(t, deprecateEOF)
 		wrapped := &protocolMemoryServerConn{ServerConn: first}
@@ -2856,6 +2858,7 @@ func TestClientConnCachePreservesHandshakeCapabilities(t *testing.T) {
 		require.Equal(t, 2, cache.Count())
 		require.Zero(t, checks)
 
+		loginInfo.capability = standard
 		probe, _ := handshakeCacheWireBackend(t, standard)
 		require.False(t, cache.Push(t.Context(), key, probe, false, loginInfo))
 		require.False(t, oldest.cacheClosed())
@@ -2935,7 +2938,10 @@ func TestClientConnCachedLoginSequence(t *testing.T) {
 				label := newLabelInfo(Tenant(frontend.GetDefaultTenant()), nil)
 				key, err := label.getHash()
 				require.NoError(t, err)
-				loginInfo := clientInfo{originIP: net.ParseIP("127.0.0.1"), labelInfo: label, username: "u"}
+				loginInfo := clientInfo{originIP: net.ParseIP("127.0.0.1"), labelInfo: label, username: "u", capability: capabilities, collationID: 45}
+				if tc.authSwitch {
+					loginInfo.capability |= frontend.CLIENT_PLUGIN_AUTH
+				}
 				require.True(t, cache.Push(t.Context(), key, backend, false, loginInfo))
 				cnOK := cacheWireOK(0x0812)
 				replyDone := sendCacheCheckoutReply(peer, c.connID, cnOK)

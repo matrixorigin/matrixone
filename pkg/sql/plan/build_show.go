@@ -1206,7 +1206,7 @@ func buildShowIndex(stmt *tree.ShowIndex, ctx CompilerContext) (*Plan, error) {
 		"`idx`.`comment` as `Index_comment`, " +
 		"`idx`.`algo_params` as `Index_params`, " +
 		"if(`idx`.`is_visible` = 1, 'YES', 'NO') as `Visible`, " +
-		"`idx`.`column_name` as `Expression` " +
+		"cast(NULL as varchar(256)) as `Expression` " +
 		"from `%s`.`mo_indexes` `idx` left join `%s`.`mo_columns` `tcl` " +
 		"on (`idx`.`table_id` = `tcl`.`att_relname_id` and `idx`.`column_name` = `tcl`.`attname`) " +
 		"where `tcl`.`att_database` = %s AND " +
@@ -1253,6 +1253,11 @@ func buildShowIndex(stmt *tree.ShowIndex, ctx CompilerContext) (*Plan, error) {
 
 // TODO: Improve SQL. Currently, Lack of the mata of grants
 func buildShowGrants(stmt *tree.ShowGrants, ctx CompilerContext) (*Plan, error) {
+	// The user-grants rewrite expands every granted role. Reject USING until
+	// we can validate membership and restrict the expansion to the requested roles.
+	if stmt.ShowGrantType == tree.GrantForUser && len(stmt.Roles) > 0 {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "SHOW GRANTS ... USING")
+	}
 
 	ddlType := plan.DataDefinition_SHOW_TARGET
 	if stmt.ShowGrantType == tree.GrantForRole {

@@ -117,7 +117,7 @@ func protectedPolicyFrontier(ctx context.Context, ses *Session) (timestamp.Times
 	return engine.CommittedReadFrontier(ctx, service, pu.StorageEngine)
 }
 
-func protectedPolicyReadSnapshot(ctx context.Context, ses *Session, min timestamp.Timestamp) (timestamp.Timestamp, error) {
+func accountPolicyReadSnapshot(ctx context.Context, ses *Session, min timestamp.Timestamp) (timestamp.Timestamp, error) {
 	frontier, err := protectedPolicyFrontier(ctx, ses)
 	if err != nil {
 		return timestamp.Timestamp{}, err
@@ -244,7 +244,7 @@ func protectedPolicyValueForStatement(ctx context.Context, ses *Session) (string
 			return cached.value, nil
 		}
 	}
-	snapshot, err := protectedPolicyReadSnapshot(ctx, ses, min)
+	snapshot, err := accountPolicyReadSnapshot(ctx, ses, min)
 	if err != nil {
 		return "", err
 	}

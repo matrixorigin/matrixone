@@ -509,6 +509,11 @@ func (bc *BindContext) addUsingColForCrossL2(col string, typ plan.Node_JoinType,
 	return nil, moerr.NewInvalidInputf(bc.binder.GetContext(), "column '%s' specified in USING clause does not exist in left or right table", col)
 }
 
+func matchesBindingDatabase(db, actual string, lower int64) bool {
+	return db == "" || db == actual || db == tree.NewCStr(actual, lower).Compare() ||
+		(slices.Contains(mysql.CaseInsensitiveDbs, actual) && strings.EqualFold(db, actual))
+}
+
 // Resolve only this scope. A different explicit database is a miss so a
 // correlated reference can continue in the enclosing scope.
 func (bc *BindContext) resolveTableBinding(db, table string) *Binding {
@@ -516,9 +521,7 @@ func (bc *BindContext) resolveTableBinding(db, table string) *Binding {
 	if db == "" {
 		return binding
 	}
-	if binding != nil && binding.db != "" &&
-		(db == binding.db || db == tree.NewCStr(binding.db, bc.lower).Compare() ||
-			(slices.Contains(mysql.CaseInsensitiveDbs, binding.db) && strings.EqualFold(db, binding.db))) {
+	if binding != nil && binding.db != "" && matchesBindingDatabase(db, binding.db, bc.lower) {
 		return binding
 	}
 	if bc.remapOption != nil {

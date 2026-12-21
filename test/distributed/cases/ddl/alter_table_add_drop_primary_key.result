@@ -78,7 +78,7 @@ databaseDATABASE 数据库数据库系统    -3.2734929E10
 3782973804u2databasejnwfhui34数据库endfcioc    3.2893235E9
 null    3.782704E14
 alter table pri04 add constraint primary key (col1);
-constraint violation: Column 'col1' cannot be null
+Column 'col1' cannot be null
 show create table pri04;
 Table    Create Table
 pri04    CREATE TABLE `pri04` (\n  `col1` varchar(100) DEFAULT NULL,\n  `col2` float DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
@@ -201,7 +201,7 @@ col1    col2
 a    372893243
 null    2147483647
 alter table pri09 add constraint primary key (col1, col2);
-constraint violation: Column 'col1' cannot be null
+Column 'col1' cannot be null
 show create table pri09;
 Table    Create Table
 pri09    CREATE TABLE `pri09` (\n  `col1` binary(1) DEFAULT NULL,\n  `col2` int unsigned DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
@@ -231,7 +231,7 @@ Field    Type    Null    Key    Default    Extra    Comment
 col1    INT(32)    NO    PRI    null        
 col2    CHAR(1)    NO    PRI    null        
 insert into pri10 (col1, col2) values (1, null);
-constraint violation: Column 'col2' cannot be null
+Column 'col2' cannot be null
 insert into pri10 values (-2, 'p');
 insert into pri10 (col1, col2) values (1, 'a');
 Duplicate entry ('\(1\,a\)'|'\d\w\d{12}') for key '(.*)'

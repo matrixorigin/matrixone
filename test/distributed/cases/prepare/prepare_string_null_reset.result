@@ -81,7 +81,7 @@ insert into required_value values (1, 'seed');
 prepare update_required from 'update required_value set v=? where id=1';
 set @v = null;
 execute update_required using @v;
-constraint violation: Column 'v' cannot be null
+Column 'v' cannot be null
 set @v = 'okay';
 execute update_required using @v;
 select * from required_value;

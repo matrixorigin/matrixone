@@ -162,7 +162,10 @@ func stringResultCollation(name string, args []*Expr, typ *Type) {
 	if !types.T(typ.Id).IsMySQLString() {
 		return
 	}
-	if name == "binary" {
+	// Both CONVERT USING and CHAR USING carry the target charset as
+	// their second argument; CHAR USING adds an internal validation marker.
+	if name == "binary" || name == "char" ||
+		(name == "convert" && (len(args) == 2 || len(args) == 3) && strings.EqualFold(args[1].GetLit().GetSval(), "binary")) {
 		(stringCollation{identity: uint32(types.CharsetBinary), rank: 2}).apply(typ)
 		return
 	}

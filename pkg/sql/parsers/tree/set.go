@@ -21,7 +21,8 @@ import (
 
 type SetVar struct {
 	statementImpl
-	Assignments []*VarAssignmentExpr
+	Assignments  []*VarAssignmentExpr
+	HasForUpdate bool
 }
 
 func (node *SetVar) Format(ctx *FmtCtx) {
