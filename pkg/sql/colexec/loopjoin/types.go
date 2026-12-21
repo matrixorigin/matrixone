@@ -170,8 +170,8 @@ type LoopJoin struct {
 	// recursiveProbe is derived from the operator tree during Prepare. An empty
 	// INNER/SEMI build must still drain a recursive probe until its round marker.
 	recursiveProbe bool
-	// probeSkipped outlives Reset: the scope reads it after the cleanup.
-	probeSkipped bool
+	// probeDecision, if set, learns once per run whether the join skips its probe.
+	probeDecision func(skipped bool)
 
 	vm.OperatorBase
 }
@@ -182,11 +182,15 @@ func (loopJoin *LoopJoin) EmptyBuildSkipsProbe() bool {
 	return loopJoin.JoinType == plan.Node_INNER || loopJoin.JoinType == plan.Node_SEMI
 }
 
-// ProbeSkipped reports whether the last run ended on an empty build without
-// reading the probe input.
-func (loopJoin *LoopJoin) ProbeSkipped() bool { return loopJoin.probeSkipped }
+// OnProbeDecision sets the function that the join calls when its build is known,
+// before it reads any probe input. A failed build is no decision.
+func (loopJoin *LoopJoin) OnProbeDecision(f func(skipped bool)) { loopJoin.probeDecision = f }
 
-func (loopJoin *LoopJoin) ClearProbeSkipped() { loopJoin.probeSkipped = false }
+func (loopJoin *LoopJoin) decideProbe(skipped bool) {
+	if loopJoin.probeDecision != nil {
+		loopJoin.probeDecision(skipped)
+	}
+}
 
 func (loopJoin *LoopJoin) SetAllocationAccount(
 	account *mpool.AllocationAccount,

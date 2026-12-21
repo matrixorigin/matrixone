@@ -271,10 +271,11 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 			}
 
 			if ctr.mp == nil && ctr.spillEngine == nil && hashJoin.EmptyBuildSkipsProbe() && !hashJoin.recursiveProbe {
-				hashJoin.probeSkipped = true
+				hashJoin.decideProbe(true)
 				ctr.state = End
 				continue
 			}
+			hashJoin.decideProbe(false)
 
 			if hashJoin.CanSkipProbe && ctr.mp != nil && ctr.mp.PushedRuntimeFilterIn() && hashJoin.NonEqCond == nil {
 				ctr.skipProbe = true

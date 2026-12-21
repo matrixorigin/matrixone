@@ -586,6 +586,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 	preScopeResultReceiveChan := make(chan scopeRunResult, len(s.PreScopes))
 	startedPreScopeCount := 0
 	probeErrs := newProbeErrors(s)
+	defer probeErrs.release()
 	claimedPreScopes := make([]bool, len(s.PreScopes))
 	// 与聚合结果 channel 分开，wait 不偷取 MergeRun 的最终错误证据。
 	var completions []*lazyBranchCompletion
@@ -655,13 +656,10 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 					err = moerr.NewInternalErrorf(c.proc.Ctx, "unexpected scope Magic %d", scope.Magic)
 					err = cleanScopeTreeWithStartFail(scope, err, c.isPrepare)
 				}
-				probeError := probeErrs.defers(scope, err)
-				if !probeError {
+				if !probeErrs.hold(scope, err) {
 					s.cancelMergeSiblingsOnError(err)
 				}
-				result := newScopeRunResult(err, scope)
-				result.probeError = probeError
-				publishPreScopeResult(i, result)
+				publishPreScopeResult(i, newScopeRunResult(err, scope))
 			})
 
 		// build routine failed.

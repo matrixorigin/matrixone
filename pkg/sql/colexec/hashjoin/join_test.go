@@ -1447,6 +1447,8 @@ func TestAsofBuildLeftEmptyLeftSkipsRightScan(t *testing.T) {
 	tc.arg.LeftTypes = []types.Type{keyType, timeType}
 	tc.arg.RightTypes = []types.Type{keyType, timeType}
 	tc.arg.AsofRightCol = 1
+	var decisions []bool
+	tc.arg.OnProbeDecision(func(skipped bool) { decisions = append(decisions, skipped) })
 	tc.arg.AsofBuildLeft = true
 	tc.arg.NonEqCond = makeAsofCondition(t, timeType, ">=")
 	tc.barg.Conditions = equality[0]
@@ -1472,7 +1474,7 @@ func TestAsofBuildLeftEmptyLeftSkipsRightScan(t *testing.T) {
 	require.Equal(t, vm.ExecStop, result.Status)
 	require.Nil(t, result.Batch)
 	require.Zero(t, probeCalls, "an empty logical left must short-circuit the huge right scan")
-	require.True(t, tc.arg.ProbeSkipped())
+	require.Equal(t, []bool{true}, decisions)
 }
 
 func TestAsofBuildLeftRejectsRecursiveProbeBeforeInput(t *testing.T) {

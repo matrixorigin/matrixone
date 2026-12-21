@@ -17,6 +17,7 @@ package compile
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -29,8 +30,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/intersectall"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/loopjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergetop"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -149,12 +153,38 @@ func newProbeErrorJoin(hash bool) vm.Operator {
 }
 
 type probeErrorCase struct {
-	hash     bool  // hash join, or loop join
-	nonEmpty bool  // the build has rows
-	err      error // of the first partial aggregate
-	probing  bool  // it fails after the join started to probe
-	kill     bool  // the query is canceled while the build runs
-	endless  bool  // a second partial aggregate runs until it is stopped
+	hash     bool   // hash join, or loop join
+	nonEmpty bool   // the build has rows
+	err      error  // of the first partial aggregate
+	probing  bool   // it fails after the join started to probe
+	kill     bool   // the query is canceled while the build runs
+	endless  bool   // a second partial aggregate runs until it is stopped
+	input    string // how the scope reads its probe: a merge, or one of these
+	second   bool   // the second input fails, not the first
+}
+
+const (
+	probeByMerge        = ""
+	probeByMergeTop     = "ordered merge top"
+	probeByIntersectAll = "intersect all" // it reads its second input first
+)
+
+func setProbeErrorInput(root *Scope, input string) {
+	switch input {
+	case probeByMerge:
+		root.setRootOperator(merge.NewArgument())
+	case probeByMergeTop:
+		col := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}
+		root.setRootOperator(mergetop.NewArgument().
+			WithLimit(plan2.MakePlan2Uint64ConstExprWithType(1)).
+			WithFs([]*plan.OrderBySpec{{Expr: col}}).
+			WithOrderedStreams())
+	case probeByIntersectAll:
+		root.setRootOperator(merge.NewArgument().WithPartial(0, 1))
+		op := intersectall.NewArgument()
+		root.setRootOperator(op)
+		op.AppendChild(merge.NewArgument().WithPartial(1, 2))
+	}
 }
 
 func runProbeErrorScope(t *testing.T, tc probeErrorCase) error {
@@ -171,6 +201,9 @@ func runProbeErrorScope(t *testing.T, tc probeErrorCase) error {
 	if tc.endless {
 		probes = append(probes, &endlessProbeOperator{MockOperator: colexec.NewMockOperator()})
 	}
+	if tc.second {
+		slices.Reverse(probes)
+	}
 	root := &Scope{Magic: Merge, NodeInfo: engine.Node{Mcpu: 1}, Proc: c.proc.NewNoContextChildProc(len(probes))}
 	for i, op := range probes {
 		probe := leaf(op)
@@ -180,13 +213,16 @@ func runProbeErrorScope(t *testing.T, tc probeErrorCase) error {
 	ctx, cancel := context.WithTimeout(c.proc.GetTopContext(), 30*time.Second)
 	defer cancel()
 	build := &lateBuildOperator{MockOperator: colexec.NewMockOperator(), nonEmpty: tc.nonEmpty}
-	root.setRootOperator(merge.NewArgument())
+	setProbeErrorInput(root, tc.input)
 	if tc.probing {
 		probed := make(chan struct{})
 		probes[0].(*failingProbeOperator).probed = probed
 		root.setRootOperator(&probedOperator{MockOperator: colexec.NewMockOperator(), probed: probed})
 	} else {
 		build.edge = root.Proc.Reg.MergeReceivers[0]
+		if tc.second {
+			build.edge = root.Proc.Reg.MergeReceivers[1]
+		}
 	}
 	if tc.kill {
 		build.kill = cancel
@@ -228,6 +264,15 @@ func TestProbeErrorWaitsForJoinBuild(t *testing.T) {
 				require.ErrorIs(t, run(probeErrorCase{err: bad, nonEmpty: true, probing: true}), bad, "an error during the probe")
 			}
 			require.ErrorIs(t, run(probeErrorCase{err: bad, kill: true, endless: true}), context.Canceled, "KILL QUERY during the build")
+			for _, input := range []string{probeByMerge, probeByMergeTop, probeByIntersectAll} {
+				for _, second := range []bool{false, true} {
+					tc := probeErrorCase{err: bad, endless: true, input: input, second: second}
+					require.NoError(t, run(tc), "%+v", tc)
+					// The endless input ends only if the failure cancels it.
+					tc.nonEmpty = true
+					require.ErrorIs(t, run(tc), bad, "%+v", tc)
+				}
+			}
 			for _, err := range []error{moerr.NewOOMNoCtx(), moerr.NewInternalErrorNoCtx("broken")} {
 				require.ErrorIs(t, run(probeErrorCase{err: err}), err, "only value errors wait for the build")
 			}
@@ -254,10 +299,10 @@ func TestNewProbeErrors(t *testing.T) {
 	p := newProbeErrors(s)
 	require.NotNil(t, p)
 	regs := s.Proc.Reg.MergeReceivers
-	require.True(t, p.defers(feeding(regs[1]), bad))
-	require.False(t, p.defers(feeding(regs[2]), bad), "the leaf does not read this receiver")
-	require.False(t, p.defers(&Scope{RootOp: colexec.NewMockOperator()}, bad), "a build does not feed the probe")
-	require.False(t, p.defers(feeding(regs[1]), nil))
+	require.True(t, p.hold(feeding(regs[1]), bad))
+	require.False(t, p.hold(feeding(regs[2]), bad), "the leaf does not read this receiver")
+	require.False(t, p.hold(&Scope{RootOp: colexec.NewMockOperator()}, bad), "a build does not feed the probe")
+	require.False(t, p.hold(feeding(regs[1]), nil))
 
 	require.Nil(t, newProbeErrors(scope(merge.NewArgument())), "no join")
 	left, mark, shuffled := newProbeErrorJoin(true).(*hashjoin.HashJoin), newProbeErrorJoin(true).(*hashjoin.HashJoin), newProbeErrorJoin(true).(*hashjoin.HashJoin)
@@ -285,11 +330,53 @@ func TestNewProbeErrors(t *testing.T) {
 		moerr.NewTxnNeedRetryNoCtx(),
 		errors.Join(bad, moerr.NewOOMNoCtx()),
 	} {
-		require.False(t, p.defers(feeding(regs[1]), err), "%v", err)
+		require.False(t, p.hold(feeding(regs[1]), err), "%v", err)
 	}
 
 	// Without a deferring scope every failure is reported.
 	var none *probeErrors
-	require.False(t, none.defers(feeding(regs[1]), bad))
+	require.False(t, none.hold(feeding(regs[1]), bad))
 	require.Equal(t, bad, none.resolve(scopeRunResult{err: bad}).err)
+}
+
+// Two joins above one input: one that skips its probe is enough to drop a
+// failure, and the last one that reads its probe cancels the scope.
+func TestProbeErrorsNestedJoins(t *testing.T) {
+	bad := moerr.NewInvalidArgNoCtx("cast to int", "bad")
+	for _, tc := range []struct {
+		outerSkips, innerSkips, canceled, dropped bool
+	}{
+		{outerSkips: true, dropped: true},
+		{innerSkips: true, dropped: true},
+		{canceled: true},
+	} {
+		c := newLazyUnionAllTestCompile(t)
+		s := &Scope{NodeInfo: engine.Node{Mcpu: 1}, Proc: c.proc.NewNoContextChildProc(1)}
+		inner, outer := newProbeErrorJoin(true), newProbeErrorJoin(false)
+		s.setRootOperator(merge.NewArgument())
+		s.setRootOperator(inner)
+		s.setRootOperator(outer)
+		s.Proc.BuildPipelineContext(context.Background())
+		p := newProbeErrors(s)
+		require.Len(t, p.joins, 2)
+		pre := &Scope{RootOp: connector.NewArgument().WithReg(s.Proc.Reg.MergeReceivers[0])}
+		require.True(t, p.hold(pre, bad))
+
+		p.decide(0, tc.outerSkips) // the outer join decides first
+		require.NoError(t, s.Proc.Ctx.Err())
+		if !tc.outerSkips {
+			p.decide(1, tc.innerSkips)
+		}
+		if tc.canceled {
+			require.ErrorIs(t, context.Cause(s.Proc.Ctx), bad)
+			require.False(t, p.hold(pre, bad), "a later failure cancels as without a join")
+		} else {
+			require.NoError(t, s.Proc.Ctx.Err())
+			require.True(t, p.hold(pre, bad))
+		}
+		result := p.resolve(scopeRunResult{err: bad, scope: pre})
+		require.Equal(t, tc.dropped, result.err == nil)
+		p.release()
+		c.proc.Free()
+	}
 }

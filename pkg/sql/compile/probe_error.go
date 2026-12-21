@@ -16,80 +16,186 @@ package compile
 
 import (
 	"slices"
+	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergetop"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-// probeSkipper is a join that ends without reading its probe input when its
-// build is empty. The flag outlives the operator's Reset, because the scope
-// reads it after the pipeline's cleanup.
+// probeSkipper is a join that can end without reading its probe input when its
+// build is empty.
 type probeSkipper interface {
 	EmptyBuildSkipsProbe() bool
-	ProbeSkipped() bool
-	ClearProbeSkipped()
+	OnProbeDecision(func(skipped bool))
 }
 
-// probeErrors holds the failures of the pre-scopes that feed the probe of a
-// join in this scope. Such a pre-scope, for example a partial aggregate, starts
-// before the join knows whether its build is empty. One worker would run the
-// same operators inside the scope, after the build, and an empty build would
-// skip them. So a failure must not cancel the scope at once: it waits on the
-// pre-scope's edge, where the join meets it if it reads its probe, and is
-// dropped if the join skipped its probe. Only errors about values wait: a
-// canceled query, a memory limit, I/O or a retry stops the scope at once.
+// probeErrors holds the failures of the pre-scopes below the probe of a join in
+// this scope until the join decides. Such a pre-scope, for example a partial
+// aggregate, starts before the join knows whether its build is empty. One worker
+// would run the same operators inside the scope, after the build, and an empty
+// build would skip them. So a join that skips its probe drops the failure, and
+// one that reads it cancels the scope with the failure at once. Only errors
+// about values are held: a canceled query, a memory limit, I/O or a retry
+// cancels the scope without waiting for the join.
 type probeErrors struct {
-	joins     []probeSkipper
-	receivers []*process.WaitRegister
+	joins  []probeSkipper
+	edges  map[*process.WaitRegister][]int // the joins above each receiver
+	cancel func(error) error
+
+	mu        sync.Mutex // the pre-scopes and the join run concurrently
+	decisions []probeDecision
+	held      []heldProbeError
 }
 
-// newProbeErrors returns nil when no join of the scope can skip the scope's
-// receivers.
+type probeDecision uint8
+
+const (
+	probeUndecided probeDecision = iota
+	probeRead
+	probeSkipped
+)
+
+type heldProbeError struct {
+	edge *process.WaitRegister
+	err  error
+}
+
+// newProbeErrors returns nil when no join of the scope can skip an input of the
+// scope. Call release after the scope's run.
 func newProbeErrors(s *Scope) *probeErrors {
 	// A scope with clones runs copies of its operators, and a lazy scope starts
 	// its branches itself.
 	if s.RootOp == nil || s.Proc == nil || s.LazyPreScopes || s.NodeInfo.Mcpu > 1 {
 		return nil
 	}
-	var joins []probeSkipper
-	op := s.RootOp
-	for {
-		if op.OpType() == vm.MergeRecursive {
-			return nil // a join reads a recursive probe even without a build
-		}
-		if join, ok := op.(probeSkipper); ok && join.EmptyBuildSkipsProbe() {
-			joins = append(joins, join)
-		}
-		base := op.GetOperatorBase()
-		if base.NumChildren() == 0 {
-			break
-		}
-		op = base.GetChildren(0)
-	}
-	leaf, ok := op.(*merge.Merge)
-	if !ok || len(joins) == 0 {
+	p := &probeErrors{cancel: s.cancelMergeSiblingsOnError}
+	p.collect(s.RootOp, s.Proc.Reg.MergeReceivers, nil)
+	if len(p.edges) == 0 {
 		return nil
 	}
-	receivers := s.Proc.Reg.MergeReceivers
-	if leaf.Partial {
-		receivers = receivers[leaf.StartIDX:leaf.EndIDX]
+	p.decisions = make([]probeDecision, len(p.joins))
+	for i, join := range p.joins {
+		join.OnProbeDecision(func(skipped bool) { p.decide(i, skipped) })
 	}
-	for _, join := range joins {
-		join.ClearProbeSkipped()
-	}
-	return &probeErrors{joins: joins, receivers: receivers}
+	return p
 }
 
-// defers reports whether the failure of pre has to wait for the join.
-func (p *probeErrors) defers(pre *Scope, err error) bool {
+// collect maps every receiver below op to the joins whose probe it feeds.
+func (p *probeErrors) collect(op vm.Operator, receivers []*process.WaitRegister, above []int) {
+	switch leaf := op.(type) {
+	case *merge.Merge:
+		if leaf.Partial {
+			receivers = receivers[leaf.StartIDX:leaf.EndIDX]
+		}
+		p.addEdges(receivers, above)
+		return
+	case *mergetop.MergeTop:
+		if leaf.OrderedStreams { // it reads the receivers itself
+			p.addEdges(receivers, above)
+			return
+		}
+	}
+	base := op.GetOperatorBase()
+	for i := range base.NumChildren() {
+		joins := above
+		if join, ok := op.(probeSkipper); ok && i == 0 && join.EmptyBuildSkipsProbe() {
+			joins = append(slices.Clone(above), len(p.joins))
+			p.joins = append(p.joins, join)
+		}
+		p.collect(base.GetChildren(i), receivers, joins)
+	}
+}
+
+func (p *probeErrors) addEdges(receivers []*process.WaitRegister, joins []int) {
+	if len(joins) == 0 {
+		return
+	}
+	if p.edges == nil {
+		p.edges = make(map[*process.WaitRegister][]int, len(receivers))
+	}
+	for _, edge := range receivers {
+		p.edges[edge] = joins
+	}
+}
+
+// hold reports whether the failure of pre must not cancel the scope now: a join
+// above it has skipped its probe or can still do so.
+func (p *probeErrors) hold(pre *Scope, err error) bool {
 	if p == nil || !isValueError(err) {
 		return false
 	}
 	conn, ok := pre.RootOp.(*connector.Connector)
-	return ok && slices.Contains(p.receivers, conn.Reg)
+	if !ok || len(p.edges[conn.Reg]) == 0 {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch p.decision(conn.Reg) {
+	case probeRead:
+		return false
+	case probeUndecided:
+		p.held = append(p.held, heldProbeError{edge: conn.Reg, err: err})
+	}
+	return true
+}
+
+// decision combines the joins above edge: one that skips its probe is enough to
+// drop the edge, and all have to read theirs to need it.
+func (p *probeErrors) decision(edge *process.WaitRegister) probeDecision {
+	result := probeRead
+	for _, join := range p.edges[edge] {
+		switch p.decisions[join] {
+		case probeSkipped:
+			return probeSkipped
+		case probeUndecided:
+			result = probeUndecided
+		}
+	}
+	return result
+}
+
+func (p *probeErrors) decide(join int, skipped bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.decisions[join] = probeRead
+	if skipped {
+		p.decisions[join] = probeSkipped
+		return
+	}
+	for _, held := range p.held {
+		if p.decision(held.edge) == probeRead {
+			_ = p.cancel(held.err)
+			return
+		}
+	}
+}
+
+// resolve drops the failure of a pre-scope if a join above it skipped its probe.
+func (p *probeErrors) resolve(result scopeRunResult) scopeRunResult {
+	if p == nil || result.scope == nil || !isValueError(result.err) {
+		return result
+	}
+	if conn, ok := result.scope.RootOp.(*connector.Connector); ok && len(p.edges[conn.Reg]) > 0 {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.decision(conn.Reg) == probeSkipped {
+			result.err = nil
+		}
+	}
+	return result
+}
+
+func (p *probeErrors) release() {
+	if p == nil {
+		return
+	}
+	for _, join := range p.joins {
+		join.OnProbeDecision(nil)
+	}
 }
 
 // isValueError reports whether err says that an expression cannot evaluate its
@@ -99,13 +205,4 @@ func (p *probeErrors) defers(pre *Scope, err error) bool {
 func isValueError(err error) bool {
 	code, ok := moerr.GetMoErrCode(err)
 	return ok && code >= moerr.ErrDivByZero && code < moerr.ErrInvalidState
-}
-
-// resolve drops a deferred failure if a join skipped its probe. Call it only
-// after the scope's own pipeline has ended.
-func (p *probeErrors) resolve(result scopeRunResult) scopeRunResult {
-	if result.probeError && slices.ContainsFunc(p.joins, probeSkipper.ProbeSkipped) {
-		result.err = nil
-	}
-	return result
 }
