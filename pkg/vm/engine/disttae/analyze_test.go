@@ -502,7 +502,7 @@ func TestAnalyzeByteRangeSamplingDomain(t *testing.T) {
 		{Name: "uca", Typ: plan.Type{Id: int32(types.T_varchar), Charset: uint32(types.CharsetUTF8MB4UnicodeCI)}},
 		{Name: "i", Typ: plan.Type{Id: int32(types.T_int64)}},
 	}
-	require.Zero(t, analyzeByteRangeSlots(columns, analyzestats.MustFraction(1, 2)))
+	require.Equal(t, 2048, analyzeByteRangeSlots(columns, analyzestats.MustFraction(1, 2)), "a sample of the blocks is kept too")
 	require.Equal(t, 2048, analyzeByteRangeSlots(columns, analyzestats.MustFraction(1, 1)))
 	require.Zero(t, analyzeByteRangeSlots(columns[1:], analyzestats.MustFraction(1, 1)))
 	many := make([]*plan.ColDef, 32)
@@ -526,5 +526,13 @@ func TestAnalyzeByteRangeSamplingDomain(t *testing.T) {
 	require.Equal(t, uint32(5), d.TableVersion)
 	require.Equal(t, uint64(2), d.SampleRows)
 	require.True(t, d.CompleteSample)
+	require.False(t, d.BlockSample)
 	require.Equal(t, [][]byte{[]byte("a")}, d.Values)
+
+	stats = plan2.NewStatsInfo()
+	require.NoError(t, finalizeAnalyzeColumns(stats, []analyzeColumnState{{name: "v", column: columns[0], tableVersion: 5, typ: types.T_varchar.ToType(), ndv: ndv, distribution: sample, sampleNulls: 1}}, 4, 2, analyzestats.MustFraction(1, 2), false))
+	d = stats.ByteRangeMap["v"]
+	require.NotNil(t, d)
+	require.True(t, d.BlockSample)
+	require.False(t, d.CompleteSample)
 }

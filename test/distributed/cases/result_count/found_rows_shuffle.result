@@ -1,0 +1,38 @@
+drop database if exists found_rows_shuffle;
+create database found_rows_shuffle;
+use found_rows_shuffle;
+create table t(k bigint primary key, v bigint);
+insert into t select result, result % 7 from generate_series(1, 5000000, 1) g;
+select mo_ctl('dn', 'flush', 'found_rows_shuffle.t');
+mo_ctl(dn, flush, found_rows_shuffle.t)
+{\n  "method": "Flush",\n  "result": [\n    {\n      "returnStr": "OK"\n    }\n  ]\n}\n
+select k from t order by k limit 3;
+k
+1
+2
+3
+select count(*) as wrong_groups
+from (select k, max(v + found_rows()) as m from t group by k) g
+where m <> (k % 7) + 3;
+wrong_groups
+0
+select k from t order by k limit 3;
+k
+1
+2
+3
+select count(*) as having_groups
+from (select k, max(v) as m from t group by k having max(v) + found_rows() >= 4) g;
+having_groups
+4285715
+select k from t order by k limit 4;
+k
+1
+2
+3
+4
+select count(b.k) as join_rows
+from t a left join t b on a.k = b.k and a.v + b.v + found_rows() >= 4;
+join_rows
+5000000
+drop database found_rows_shuffle;

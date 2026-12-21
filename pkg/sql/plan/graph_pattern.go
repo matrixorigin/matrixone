@@ -107,7 +107,10 @@ type graphPatternPlanner struct {
 	startFilters map[int]graphStartFilter
 	searches     map[graphSearchKey]*graphSearch
 	ctes         []*tree.CTE // of the searches
-	exprs        *graphExprPlan
+	// relations holds, in lower case, the table names the GRAPH_TABLE reads
+	// and the names of the CTEs made so far, which a new CTE must not take.
+	relations map[string]bool
+	exprs     *graphExprPlan
 }
 
 // graphAssignments maps each named variable to its element table during
