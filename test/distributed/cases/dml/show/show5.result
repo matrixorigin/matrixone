@@ -14,15 +14,15 @@ deptno int unsigned COMMENT '所在部门',
 primary key(empno)
 ) COMMENT='雇员表';
 desc emp;
-Field    Type    Null    Key    Default    Extra    Comment
-empno    INT UNSIGNED(32)    NO    PRI    null    auto_increment    雇员编号
-ename    VARCHAR(15)    YES        null        雇员姓名
-job    VARCHAR(10)    YES        null        雇员职位
-mgr    INT UNSIGNED(32)    YES        null        雇员对应的领导的编号
-hiredate    DATE(0)    YES        null        雇员的雇佣日期
-sal    DECIMAL(7,2)    YES        null        雇员的基本工资
-comm    DECIMAL(7,2)    YES        null        奖金
-deptno    INT UNSIGNED(32)    YES        null        所在部门
+Field    Type    Null    Key    Default    Extra
+empno    INT UNSIGNED(32)    NO    PRI    null    auto_increment
+ename    VARCHAR(15)    YES        null    
+job    VARCHAR(10)    YES        null    
+mgr    INT UNSIGNED(32)    YES        null    
+hiredate    DATE(0)    YES        null    
+sal    DECIMAL(7,2)    YES        null    
+comm    DECIMAL(7,2)    YES        null    
+deptno    INT UNSIGNED(32)    YES        null    
 show columns from emp;
 Field    Type    Null    Key    Default    Extra    Comment
 empno    INT UNSIGNED(32)    NO    PRI    null    auto_increment    雇员编号

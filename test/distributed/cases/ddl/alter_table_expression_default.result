@@ -17,7 +17,7 @@ select * from t_def;
 id    v
 1    mn
 desc t_def;
-Field    Type    Null    Key    Default    Extra    Comment
+Field    Type    Null    Key    Default    Extra
 id    INT(32)    NO    PRI    NULL
 v    VARCHAR(20)    YES        (concat('m', 'n'))
 show create table t_def;
