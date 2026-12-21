@@ -163,6 +163,15 @@ class BaseMetadataManager:
             return f"SELECT * FROM metadata_scan({table_token}, {column_param}) g"
 
     @staticmethod
+    def _scan_columns(columns, distinct_object_name):
+        if isinstance(columns, (str, MetadataColumn)) and columns != '*':
+            columns = [columns]
+        if distinct_object_name and columns is not None:
+            if columns not in (['object_name'], [MetadataColumn.OBJECT_NAME]):
+                raise ValueError('distinct_object_name permits only columns=["object_name"] or columns=None')
+        return columns
+
+    @staticmethod
     def _needs_column_statistics(columns, source_column, distinct):
         if source_column is not None or distinct or columns is None:
             return False
@@ -528,9 +537,7 @@ class MetadataManager(BaseMetadataManager):
             # Get all structured results
             rows = client.metadata.scan("test_db", "users", columns="*")
         """
-        if distinct_object_name and columns is not None:
-            if columns not in (['object_name'], [MetadataColumn.OBJECT_NAME]):
-                raise ValueError('distinct_object_name permits only columns=["object_name"] or columns=None')
+        columns = self._scan_columns(columns, distinct_object_name)
         # Build SQL query
         sql = self._build_metadata_scan_sql(
             dbname, tablename, is_tombstone, indexname, distinct_object_name, source_column
@@ -742,7 +749,7 @@ class AsyncMetadataManager(BaseMetadataManager):
         tablename: str,
         is_tombstone: Optional[bool] = None,
         indexname: Optional[str] = None,
-        columns: Optional[List[Union[MetadataColumn, str]]] = None,
+        columns: Optional[Union[List[Union[MetadataColumn, str]], str]] = None,
         distinct_object_name: Optional[bool] = None,
         source_column: Optional[str] = None,
     ) -> Union[Result, List[MetadataRow]]:
@@ -777,9 +784,7 @@ class AsyncMetadataManager(BaseMetadataManager):
             # Scan specific index
             result = await client.metadata.scan("test_db", "users", indexname="idx_name")
         """
-        if distinct_object_name and columns is not None:
-            if columns not in (['object_name'], [MetadataColumn.OBJECT_NAME]):
-                raise ValueError('distinct_object_name permits only columns=["object_name"] or columns=None')
+        columns = self._scan_columns(columns, distinct_object_name)
         # Build SQL query
         sql = self._build_metadata_scan_sql(
             dbname, tablename, is_tombstone, indexname, distinct_object_name, source_column

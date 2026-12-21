@@ -148,6 +148,19 @@ def _parse_watermark_timestamp(value: Optional[str]) -> Optional[datetime.dateti
         return None
     value = value.strip()
 
+    # SHOW CDC uses Go Time.String(). The numeric offset is authoritative;
+    # abbreviations such as CST alone cannot identify a time zone.
+    shown = re.fullmatch(
+        r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))? ([+-]\d{4}) \S+", value
+    )
+    if shown:
+        stamp, fraction, offset = shown.groups()
+        micros = (fraction or "0")[:6]
+        try:
+            return datetime.datetime.strptime(f"{stamp}.{micros} {offset}", "%Y-%m-%d %H:%M:%S.%f %z")
+        except ValueError:
+            return None
+
     dt: Optional[datetime.datetime] = None
     for candidate in (value, value.replace(" ", "T")):
         try:
@@ -252,6 +265,10 @@ class BaseCDCManager:
         table_mapping: str,
         options: Optional[Dict[str, Any]] = None,
     ) -> str:
+        # Released servers accept these identifiers at creation but cannot
+        # reliably look them up for subsequent SHOW / DROP operations.
+        if isinstance(task_name, str) and "'" in task_name:
+            raise ValueError("CDC task names cannot contain an apostrophe")
         sql_parts = [
             "CREATE CDC",
             sql_object_name(task_name),
@@ -919,7 +936,7 @@ class CDCManager(BaseCDCManager):
         self,
         *,
         task_name: Optional[str] = None,
-        default_threshold: datetime.timedelta = datetime.timedelta(minutes=10),
+        default_threshold: Optional[datetime.timedelta] = None,
         thresholds: Optional[Dict[str, datetime.timedelta]] = None,
     ) -> List[CDCWatermarkInfo]:
         """Find tables whose watermarks lag behind their expected schedule.
@@ -929,16 +946,16 @@ class CDCManager(BaseCDCManager):
 
         * If ``thresholds`` contains an entry for ``task_name.table`` (or just
           ``table`` when ``task_name`` is not provided) that value is used.
-        * Otherwise the task's configured ``Frequency`` option is used plus a
-          10 minute buffer.
-        * If no frequency can be determined the ``default_threshold`` is used.
+        * An explicit default_threshold overrides the task frequency.
+        * Otherwise allow the task frequency plus ten minutes, or ten
+          minutes when no frequency can be determined.
         """
 
         tasks_by_name = {task.task_name: task for task in self.list(task_name)}
         thresholds = thresholds or {}
         now = datetime.datetime.now(datetime.timezone.utc)
 
-        use_frequency = default_threshold == datetime.timedelta(minutes=10)
+        buffer = datetime.timedelta(minutes=10)
 
         def resolve_threshold(task: CDCTaskInfo, table: str) -> datetime.timedelta:
             keys = [f"{task.task_name}.{table}", table]
@@ -946,18 +963,15 @@ class CDCManager(BaseCDCManager):
                 if key in thresholds:
                     return thresholds[key]
 
-            freq = None
-            if task.additional_config:
-                freq = task.additional_config.get("Frequency")
-            if not freq and task.table_mapping:
-                task_options = task.additional_config or {}
-                freq = task_options.get("Frequency")
-            if freq and use_frequency:
+            if default_threshold is not None:
+                return default_threshold
+            freq = (task.additional_config or {}).get("Frequency")
+            if freq:
                 try:
-                    return _parse_frequency_to_timedelta(str(freq)) + datetime.timedelta(minutes=10)
+                    return _parse_frequency_to_timedelta(str(freq)) + buffer
                 except ValueError:
                     pass
-            return default_threshold
+            return buffer
 
         late_watermarks: List[CDCWatermarkInfo] = []
         for mark in self.list_watermarks(task_name):

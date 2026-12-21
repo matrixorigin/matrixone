@@ -145,6 +145,18 @@ select o.id, o.k, (select count(*) from graph_table(chain match (a where a.id in
 select k, count(*), min(n), max(n) from (select o.k, (select count(*) from graph_table(chain match any shortest (a where a.id in (select v from pick p where p.k = o.k or o.k = 9))-[is link]->*(b) columns (a.id as a, b.id as b)) g) as n from outer_row o) r group by k order by k;
 select k, count(*), min(n), max(n) from (select o.k, (select count(*) from graph_table(chain match (a where a.id in (select v from pick p where p.k = o.k or o.k = 9))-[is link]->{0,3}(b) columns (a.id as a, b.id as b)) g) as n from outer_row o) r group by k order by k;
 select k, count(*), min(n), max(n) from (select o.k, (select count(*) from chain_node a join chain_node b on b.id >= a.id where a.id in (select v from pick p where p.k = o.k or o.k = 9)) as n from outer_row o) r group by k order by k;
+-- the CTEs of the searches do not hide a relation of their name: a table,
+-- also beside a table named like the next free name, a CTE of the query read
+-- in a nested GRAPH_TABLE, or a table that does not exist
+create table `any shortest 0 from node` (x int);
+insert into `any shortest 0 from node` values (7);
+create table `any shortest 0 from node 1` (x int);
+insert into `any shortest 0 from node 1` values (8);
+select count(*) as n, min(x) as x, max(y) as y from graph_table(net match any shortest (a where a.id = 1 and exists (select 1 from `any shortest 0 from node` where x = 7))->*(b) columns ((select x from `any shortest 0 from node`) as x, (select x from `ANY SHORTEST 0 FROM NODE 1`) as y)) g;
+with `any shortest 0 from node` as (select 9 as x) select count(*) as n, max(x) as x from graph_table(net match any shortest (a where a.id = 1)->*(b) columns ((select max(z) from graph_table(net match (u) where exists (select 1 from `any shortest 0 from node` where x = 9) columns (u.id as z)) q) as x)) g;
+drop table `any shortest 0 from node`;
+drop table `any shortest 0 from node 1`;
+select count(*) from graph_table(net match any shortest (a where a.id = 1)->*(b) columns ((select x from `any shortest 0 from node`) as x)) g;
 
 -- rejected by name
 select * from graph_table(net match any shortest (a)->(b) columns (b.id as id));

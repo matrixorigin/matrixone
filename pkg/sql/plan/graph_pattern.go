@@ -107,8 +107,11 @@ type graphPatternPlanner struct {
 	// aliases and reserved are the table and column names the expressions
 	// of the pattern write, which generated names avoid.
 	aliases, reserved map[string]bool
-	ctes              []*tree.CTE // of the searches
-	exprs             *graphExprPlan
+	ctes              []*tree.CTE // of the searches and of startKeys
+	// relations holds, in lower case, the table names the GRAPH_TABLE reads
+	// and the names of the CTEs made so far, which a new CTE must not take.
+	relations map[string]bool
+	exprs     *graphExprPlan
 }
 
 // graphAssignments maps each named variable to its element table during

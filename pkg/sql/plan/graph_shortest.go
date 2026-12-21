@@ -17,7 +17,9 @@ package plan
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strconv"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -88,6 +90,48 @@ func (s graphSearchStep) endpoints() (from, to graphEndpoint) {
 // graphSearchName starts the names of the CTEs and their aliases. No table
 // name of the generated query contains a space.
 const graphSearchName = "any shortest "
+
+// searchName names the CTE of a search. The CTEs are visible to every
+// subquery of the GRAPH_TABLE, nested GRAPH_TABLEs included, so the name
+// avoids every table name the GRAPH_TABLE reads, in any case, and the names
+// of the other searches. It also avoids the CTE names of the enclosing WITH
+// clauses: a later CTE of a WITH is not in scope in an earlier one, and there
+// also hides a CTE of its name that the earlier one declares.
+func (p *graphPatternPlanner) searchName(path int, start *GraphElementTable) string {
+	if p.relations == nil {
+		p.relations = make(map[string]bool)
+		visited := make(map[treeClonePointer]reflect.Value)
+		cloneTreeValue(reflect.ValueOf(p.pattern), visited)
+		for key, node := range visited {
+			if key.typ == reflect.TypeFor[*tree.TableName]() {
+				p.relations[strings.ToLower(string(node.Interface().(*tree.TableName).ObjectName))] = true
+			}
+		}
+		block := func(ref *CTERef) {
+			if ref != nil {
+				for name := range ref.blockByName {
+					p.relations[strings.ToLower(name)] = true
+				}
+			}
+		}
+		for frame := p.ctx; frame != nil; frame = frame.parent {
+			for name := range frame.cteByName {
+				p.relations[strings.ToLower(name)] = true
+			}
+			block(frame.cteState.cte)
+		}
+		for region := p.ctx.cteOwnerChain; region != nil; region = region.next {
+			block(region.cte)
+		}
+	}
+	base := graphSearchName + strconv.Itoa(path) + " from " + start.alias
+	name := base
+	for i := 1; p.relations[strings.ToLower(name)]; i++ {
+		name = base + " " + strconv.Itoa(i)
+	}
+	p.relations[strings.ToLower(name)] = true
+	return name
+}
 
 const (
 	graphSearchHops  = "hops"
@@ -348,7 +392,7 @@ func graphConditions(e tree.Expr) []tree.Expr {
 func (p *graphPatternPlanner) newGraphSearch(ctx context.Context, path int, start *GraphElementTable) (*graphSearch, error) {
 	hop := &p.pattern.Paths[path].Hops[0]
 	s := &graphSearch{
-		name:   graphSearchName + strconv.Itoa(path) + " from " + start.alias,
+		name:   p.searchName(path, start),
 		start:  start,
 		tables: []*GraphElementTable{start},
 		number: map[*GraphElementTable]int{start: 0},

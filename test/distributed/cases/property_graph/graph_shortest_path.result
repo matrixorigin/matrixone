@@ -320,6 +320,20 @@ select k, count(*), min(n), max(n) from (select o.k, (select count(*) from chain
 1  ¦  2125  ¦  2  ¦  2  𝄀
 2  ¦  2125  ¦  7  ¦  7  𝄀
 9  ¦  2125  ¦  10  ¦  10
+create table `any shortest 0 from node` (x int);
+insert into `any shortest 0 from node` values (7);
+create table `any shortest 0 from node 1` (x int);
+insert into `any shortest 0 from node 1` values (8);
+select count(*) as n, min(x) as x, max(y) as y from graph_table(net match any shortest (a where a.id = 1 and exists (select 1 from `any shortest 0 from node` where x = 7))->*(b) columns ((select x from `any shortest 0 from node`) as x, (select x from `ANY SHORTEST 0 FROM NODE 1`) as y)) g;
+➤ n[-5,64,0]  ¦  x[4,32,0]  ¦  y[4,32,0]  𝄀
+4  ¦  7  ¦  8
+with `any shortest 0 from node` as (select 9 as x) select count(*) as n, max(x) as x from graph_table(net match any shortest (a where a.id = 1)->*(b) columns ((select max(z) from graph_table(net match (u) where exists (select 1 from `any shortest 0 from node` where x = 9) columns (u.id as z)) q) as x)) g;
+➤ n[-5,64,0]  ¦  x[-5,64,0]  𝄀
+4  ¦  7
+drop table `any shortest 0 from node`;
+drop table `any shortest 0 from node 1`;
+select count(*) from graph_table(net match any shortest (a where a.id = 1)->*(b) columns ((select x from `any shortest 0 from node`) as x)) g;
+SQL parser error: table "any shortest 0 from node" does not exist
 select * from graph_table(net match any shortest (a)->(b) columns (b.id as id));
 not supported: GRAPH_TABLE ANY SHORTEST over anything but one quantified edge pattern
 select * from graph_table(net match any shortest (a)->*(b)->(c) columns (c.id as id));
