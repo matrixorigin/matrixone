@@ -19,7 +19,6 @@ import (
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -224,29 +223,49 @@ func (ctr *container) cacheBatch(
 	return appBat, nil
 }
 
-// initHashTable creates the table for rows of the given columns. The table of
-// a single integer is about twice as fast as the one for any row. Several
-// integers skip the encoding as strings.
+// initHashTable creates the set for rows of the given columns. Integers are
+// not encoded as strings: one integer has a table of integers, several are
+// packed in the states of the table of strings.
 func (ctr *container) initHashTable(proc *process.Process, vecs []*vector.Vector) error {
-	if usePackedKeys(vecs) {
-		packed, err := newPackedKeys(proc, ctr)
-		ctr.packed = packed
-		return err
+	var keys keySet
+	var err error
+	switch {
+	case len(vecs) == 1 && isIntegerKey(vecs[0].GetType().Oid):
+		keys, err = newIntKeys(proc, ctr)
+	case usePackedKeys(vecs):
+		keys, err = newPackedKeys(proc, ctr)
+	default:
+		keys, err = newRowKeys(proc, ctr)
 	}
-	if len(vecs) == 1 && isIntegerKey(vecs[0].GetType().Oid) {
-		hashTable, err := ctr.allocation.NewIntHashMap(proc)
-		if err != nil {
-			return err
-		}
-		ctr.hashTable, ctr.iterator = hashTable, hashTable.NewIterator()
-		return nil
-	}
-	hashTable, err := ctr.allocation.NewHashMap(proc)
 	if err != nil {
 		return err
 	}
-	ctr.hashTable, ctr.iterator = hashTable, hashTable.NewIterator()
+	ctr.keys = keys
 	return nil
+}
+
+// newStringTable returns a function that creates tables of 192-bit states,
+// charged to the operator.
+func (ctr *container) newStringTable(proc *process.Process) func() (stateTable[[3]uint64], error) {
+	return func() (stateTable[[3]uint64], error) {
+		table, err := ctr.allocation.NewHashTable(proc)
+		if err != nil {
+			return nil, err
+		}
+		return stringTable{table}, nil
+	}
+}
+
+// newIntTable returns a function that creates tables of 64-bit states,
+// charged to the operator.
+func (ctr *container) newIntTable(proc *process.Process) func() (stateTable[uint64], error) {
+	return func() (stateTable[uint64], error) {
+		table, err := ctr.allocation.NewIntHashTable(proc)
+		if err != nil {
+			return nil, err
+		}
+		return intTable{table}, nil
+	}
 }
 
 // isIntegerKey reports whether equal values of a type are equal integers of at
@@ -272,52 +291,17 @@ func (ctr *container) filterInsertedRows(
 	if err := ctr.insertedRows.InitWithSize(int64(count), proc.Mp()); err != nil {
 		return nil, err
 	}
-	if ctr.hashTable == nil && ctr.packed == nil {
+	if ctr.keys == nil {
 		if err := ctr.initHashTable(proc, src.Vecs); err != nil {
 			return nil, err
 		}
 	}
-	if ctr.packed != nil {
-		oldSize := ctr.packed.size()
-		for i := 0; i < count; i += hashmap.UnitLimit {
-			if err := ctr.packed.insert(src.Vecs, i, min(count-i, hashmap.UnitLimit), &ctr.insertedRows); err != nil {
-				return nil, err
-			}
-		}
-		if allocated := ctr.packed.size() - oldSize; allocated > 0 {
-			analyzer.Alloc(allocated)
-		}
-		return &ctr.insertedRows, nil
+	// All rows at once, so that the work of a batch can be split.
+	oldSize := ctr.keys.size()
+	if err := ctr.keys.insert(src.Vecs, 0, count, &ctr.insertedRows); err != nil {
+		return nil, err
 	}
-	itr := ctr.iterator
-	oldSize := ctr.hashTable.Size()
-	integerKey := !ctr.hashTable.HasNull()
-	for i := 0; i < count; i += hashmap.UnitLimit {
-		n := count - i
-		if n > hashmap.UnitLimit {
-			n = hashmap.UnitLimit
-		}
-		oldGroupCount := ctr.hashTable.GroupCount()
-		values, notNull, err := itr.Insert(i, n, src.Vecs)
-		if err != nil {
-			return nil, err
-		}
-		nextGroup := oldGroupCount
-		for j, value := range values {
-			if integerKey && notNull[j] == 0 {
-				if !ctr.seenNull {
-					ctr.seenNull = true
-					ctr.insertedRows.Add(uint64(i + j))
-				}
-				continue
-			}
-			if value > nextGroup {
-				nextGroup++
-				ctr.insertedRows.Add(uint64(i + j))
-			}
-		}
-	}
-	if allocated := ctr.hashTable.Size() - oldSize; allocated > 0 {
+	if allocated := ctr.keys.size() - oldSize; allocated > 0 {
 		analyzer.Alloc(allocated)
 	}
 	return &ctr.insertedRows, nil

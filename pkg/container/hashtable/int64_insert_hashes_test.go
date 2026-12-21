@@ -1,0 +1,66 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package hashtable
+
+import (
+	"math/rand"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/stretchr/testify/require"
+)
+
+// InsertHashes numbers the keys as they first come, skips the rows whose
+// zValue is 0, and keeps the numbers as the table grows past one block.
+func TestInt64HashMapInsertHashes(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	ht := new(Int64HashMap)
+	require.NoError(t, ht.Init(mp))
+	defer ht.Free()
+
+	rng := rand.New(rand.NewSource(1))
+	numbers := make(map[uint64]uint64)
+	const batch = 4096
+	hashes := make([]uint64, batch)
+	values := make([]uint64, batch)
+	zValues := make([]int64, batch)
+	for round := range 200 {
+		for i := range hashes {
+			// Few keys, so that they repeat; hash 0 is a key too.
+			hashes[i] = rng.Uint64() % 300_000
+			zValues[i] = int64(rng.Intn(10) % 9)
+		}
+		take := zValues
+		if round%2 == 0 {
+			take = nil
+		}
+		require.NoError(t, ht.InsertHashes(take, hashes, values))
+		for i, hash := range hashes {
+			if take != nil && take[i] == 0 {
+				continue
+			}
+			number, ok := numbers[hash]
+			if !ok {
+				number = uint64(len(numbers) + 1)
+				numbers[hash] = number
+			}
+			require.Equal(t, number, values[i])
+		}
+	}
+	require.Greater(t, len(ht.cells), 1)
+	require.Equal(t, uint64(len(numbers)), ht.Cardinality())
+	require.NoError(t, ht.InsertHashes(nil, nil, nil))
+}

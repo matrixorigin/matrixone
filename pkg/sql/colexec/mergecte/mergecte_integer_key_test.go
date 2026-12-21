@@ -87,7 +87,7 @@ func testIntegerKey[T comparable](t *testing.T, oid types.T, values []T) {
 			vec, err := vector.NewConstFixed(oid.ToType(), values[1], 3, proc.Mp())
 			require.NoError(t, err)
 			add(vec, repeat(key{value: values[1]}, 3))
-			require.IsType(t, &hashmap.IntHashMap{}, arg.ctr.hashTable)
+			require.IsType(t, &intKeys{}, arg.ctr.keys)
 			// More rows than the table takes at once, NULL among them.
 			for _, nulls := range []int{0, 5, 1} {
 				vec = vector.NewVec(oid.ToType(), proc.Mp())
@@ -146,7 +146,7 @@ func TestMergeCTEDistinctOtherKeys(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, added)
 		require.Equal(t, 1, arg.ctr.bats[0].RowCount())
-		require.IsType(t, &hashmap.StrHashMap{}, arg.ctr.hashTable)
+		require.IsType(t, &rowKeys{}, arg.ctr.keys)
 		bat.Clean(proc.Mp())
 		arg.Free(proc, false, nil)
 		arg.Release()
@@ -155,7 +155,8 @@ func TestMergeCTEDistinctOtherKeys(t *testing.T) {
 	}
 }
 
-// A step over a dense graph: 3.9 million rows, 62,000 of them new.
+// A step over a dense graph: 3.9 million rows, 62,000 of them new. Serial runs
+// on one worker, parallel on as many as the operator takes.
 func BenchmarkMergeCTEDistinctIntegerKey(b *testing.B) {
 	const batches, distinct = 476, 62_000
 	proc := testutil.NewProc(b)
@@ -170,17 +171,24 @@ func BenchmarkMergeCTEDistinctIntegerKey(b *testing.B) {
 		input[n].SetRowCount(8192)
 		defer input[n].Clean(proc.Mp())
 	}
-	arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
-	b.ResetTimer()
-	for range b.N {
-		require.NoError(b, arg.Prepare(proc))
-		for _, bat := range input {
-			if _, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat); err != nil {
-				b.Fatal(err)
-			}
+	for _, workers := range []int{1, 0} {
+		name := "serial"
+		if workers == 0 {
+			name = "parallel"
 		}
-		arg.Reset(proc, false, nil)
+		b.Run(name, func(b *testing.B) {
+			arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+			arg.ctr.dedupWorkers = workers
+			for range b.N {
+				require.NoError(b, arg.Prepare(proc))
+				for _, bat := range input {
+					if _, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat); err != nil {
+						b.Fatal(err)
+					}
+				}
+				arg.Reset(proc, false, nil)
+			}
+			arg.Free(proc, false, nil)
+		})
 	}
-	b.StopTimer()
-	arg.Free(proc, false, nil)
 }

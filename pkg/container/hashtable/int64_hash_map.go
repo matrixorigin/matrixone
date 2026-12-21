@@ -232,6 +232,36 @@ func (ht *Int64HashMap) InsertBatch(n int, hashes []uint64, keysPtr unsafe.Point
 	return nil
 }
 
+// InsertHashes inserts keys given by their hashes, as InsertBatch does after
+// hashing, without the rows whose zValue is 0; nil zValues insert all. The
+// caller vouches that equal keys have equal hashes, different keys different
+// ones, and that the low bits spread them.
+func (ht *Int64HashMap) InsertHashes(zValues []int64, hashes, values []uint64) error {
+	if len(hashes) == 0 {
+		return nil
+	}
+	if err := ht.ResizeOnDemand(len(hashes)); err != nil {
+		return err
+	}
+	if len(ht.cells) > 1 {
+		ht.insertBatchPrefetched(zValues, hashes, values[:len(hashes)], probeGroup)
+		return nil
+	}
+	for i, hash := range hashes {
+		if zValues != nil && zValues[i] == 0 {
+			continue
+		}
+		cell := ht.findCell(hash)
+		if cell.Mapped == 0 {
+			ht.elemCnt++
+			cell.Key = hash
+			cell.Mapped = ht.elemCnt
+		}
+		values[i] = cell.Mapped
+	}
+	return nil
+}
+
 func (ht *Int64HashMap) InsertBatchWithRing(n int, zValues []int64, hashes []uint64, keysPtr unsafe.Pointer, values []uint64) error {
 	if n <= 0 {
 		return nil

@@ -16,10 +16,10 @@ package mergecte
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/cteaccount"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -43,7 +43,6 @@ type container struct {
 	allocation  colexec.SetOperationAllocation
 	directories colexec.AnalyticAllocation
 	accounted   bool
-	iterator    hashmap.Iterator
 	buf         *batch.Batch
 	bats        []*batch.Batch
 	curNodeCnt  int32
@@ -57,15 +56,25 @@ type container struct {
 	// to the CTE frontier. It spans all sender Last markers in that round.
 	hasRecursiveRows bool
 	distinct         bool
-	// hashTable holds the rows seen so far. It is created with the first rows,
-	// whose types decide its kind. An integer table does not hold NULL, so
-	// seenNull does.
-	hashTable hashmap.HashMap
-	seenNull  bool
-	// packed replaces hashTable for a key of several integer columns.
-	packed       *packedKeys
+	// keys holds the rows seen so far. It is created with the first rows,
+	// whose types decide its kind.
+	keys keySet
+	// dedupWorkers and splitRows, when not 0, replace the defaults of the
+	// sets that split their keys over workers.
+	dedupWorkers int
+	splitRows    int
 	insertedRows bitmap.Bitmap
 	memory       cteaccount.Accountant
+}
+
+// keySet finds the new rows of a key.
+type keySet interface {
+	// insert adds the n rows of vecs from start and marks the new ones in
+	// inserted, at their index.
+	insert(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error
+	// size is the memory the set holds.
+	size() int64
+	free()
 }
 
 type MergeCTE struct {
@@ -175,16 +184,9 @@ func (mergeCTE *MergeCTE) Free(proc *process.Process, pipelineFailed bool, err e
 }
 
 func (ctr *container) cleanHashTable(mp *mpool.MPool) {
-	hashmap.IteratorClearOwner(ctr.iterator)
-	ctr.iterator = nil
 	ctr.insertedRows.Free()
-	ctr.seenNull = false
-	if ctr.packed != nil {
-		ctr.packed.free()
-		ctr.packed = nil
-	}
-	if ctr.hashTable != nil {
-		ctr.hashTable.Free()
-		ctr.hashTable = nil
+	if ctr.keys != nil {
+		ctr.keys.free()
+		ctr.keys = nil
 	}
 }

@@ -116,8 +116,7 @@ func TestMergeCTEDistinctPackedKeys(t *testing.T) {
 				}
 				for _, shape := range []struct{ rows, nulls int }{{3, 0}, {2*hashmap.UnitLimit + 3, 0}, {8192, 5}, {8192, 2}, {300, 1}} {
 					add(random(shape.rows, shape.nulls))
-					require.NotNil(t, arg.ctr.packed)
-					require.Nil(t, arg.ctr.hashTable)
+					require.IsType(t, &packedKeys{}, arg.ctr.keys)
 				}
 				// Constant columns, NULL or not.
 				bat := batch.NewWithSize(len(oids))
@@ -187,7 +186,7 @@ func TestMergeCTEDistinctWideNullableKeys(t *testing.T) {
 		bat.Clean(proc.Mp())
 	}
 	add(batchOf(row(null, seven), row(seven, null), row(null, seven)))
-	require.NotNil(t, arg.ctr.packed)
+	require.IsType(t, &packedKeys{}, arg.ctr.keys)
 	add(batchOf(row(seven, null), row(null, null), row(seven, seven), row(null, seven)))
 	add(batchOf(row(null, null), row(seven, seven)))
 	for _, bat := range arg.ctr.bats {
@@ -205,23 +204,25 @@ func TestMergeCTEDistinctWideNullableKeys(t *testing.T) {
 
 // The pairs of a closure: from each source, the vertices reached so far.
 // Dense: 100 sources over 62,000 vertices. Sparse: each source has about one
-// target. With phase, a third column of one value, as in ANY SHORTEST.
+// target. With phase, a third column of one value, as in ANY SHORTEST. Short:
+// 20 batches from one source. Serial runs on one worker, parallel on as many
+// as the operator takes.
 func BenchmarkMergeCTEDistinctPairs(b *testing.B) {
-	const batches = 600
 	proc := testutil.NewProc(b)
 	for _, shape := range []struct {
 		name              string
 		sources, vertices int64
 		phase             bool
-		passes            int
+		batches, passes   int
 	}{
-		{"dense-repeated", 100, 62_000, false, 8},
-		{"dense", 100, 62_000, false, 1},
-		{"sparse", 4_000_000, 4_000_000, false, 1},
-		{"dense-phase", 100, 62_000, true, 1},
+		{"dense-repeated", 100, 62_000, false, 600, 8},
+		{"dense", 100, 62_000, false, 600, 1},
+		{"sparse", 4_000_000, 4_000_000, false, 600, 1},
+		{"dense-phase", 100, 62_000, true, 600, 1},
+		{"short", 1, 62_000, false, 20, 1},
 	} {
 		rnd := rand.New(rand.NewSource(1))
-		input := make([]*batch.Batch, batches)
+		input := make([]*batch.Batch, shape.batches)
 		for n := range input {
 			bat := batch.NewWithSize(2)
 			if shape.phase {
@@ -241,27 +242,34 @@ func BenchmarkMergeCTEDistinctPairs(b *testing.B) {
 			input[n] = bat
 		}
 		for _, table := range []string{"rows", "packed"} {
-			b.Run(shape.name+"/"+table, func(b *testing.B) {
-				arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
-				for range b.N {
-					require.NoError(b, arg.Prepare(proc))
-					if table == "rows" {
-						hashTable, err := arg.ctr.allocation.NewHashMap(proc)
-						require.NoError(b, err)
-						arg.ctr.hashTable, arg.ctr.iterator = hashTable, hashTable.NewIterator()
-					}
-					for range shape.passes {
-						for _, bat := range input {
-							if _, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat); err != nil {
-								b.Fatal(err)
+			for _, workers := range []int{1, 0} {
+				name := shape.name + "/" + table + "/serial"
+				if workers == 0 {
+					name = shape.name + "/" + table + "/parallel"
+				}
+				b.Run(name, func(b *testing.B) {
+					arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+					arg.ctr.dedupWorkers = workers
+					for range b.N {
+						require.NoError(b, arg.Prepare(proc))
+						if table == "rows" {
+							keys, err := newRowKeys(proc, &arg.ctr)
+							require.NoError(b, err)
+							arg.ctr.keys = keys
+						}
+						for range shape.passes {
+							for _, bat := range input {
+								if _, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat); err != nil {
+									b.Fatal(err)
+								}
 							}
 						}
+						arg.Reset(proc, false, nil)
 					}
-					arg.Reset(proc, false, nil)
-				}
-				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(shape.passes*batches*8192), "ns/row")
-				arg.Free(proc, false, nil)
-			})
+					b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(shape.passes*shape.batches*8192), "ns/row")
+					arg.Free(proc, false, nil)
+				})
+			}
 		}
 		for _, bat := range input {
 			bat.Clean(proc.Mp())

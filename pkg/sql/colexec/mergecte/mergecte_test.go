@@ -116,19 +116,19 @@ func TestMergeCTEDistinctFiltersAcrossBatchesAndReset(t *testing.T) {
 	require.Len(t, queued, 1)
 	require.Equal(t, 3, queued[0].RowCount())
 	require.Equal(t, []int64{1, 2, 3}, vector.MustFixedColWithTypeCheck[int64](queued[0].Vecs[0]))
-	require.Equal(t, uint64(3), arg.ctr.hashTable.GroupCount())
+	require.Equal(t, uint64(3), keyCount(&arg.ctr))
 	added, err := arg.ctr.addBatch(proc, analyzer, first)
 	require.NoError(t, err)
 	require.False(t, added)
 	require.Equal(t, 3, arg.ctr.bats[0].RowCount())
 
 	arg.Reset(proc, false, nil)
-	require.Nil(t, arg.ctr.hashTable)
+	require.Nil(t, arg.ctr.keys)
 	require.NoError(t, arg.Prepare(proc))
 	queued = add(first)
 	require.Len(t, queued, 1)
 	require.Equal(t, 2, queued[0].RowCount())
-	require.Equal(t, uint64(2), arg.ctr.hashTable.GroupCount())
+	require.Equal(t, uint64(2), keyCount(&arg.ctr))
 
 	first.Clean(proc.Mp())
 	second.Clean(proc.Mp())
@@ -819,7 +819,7 @@ func TestMergeCTEAllocationFailureAndReuse(t *testing.T) {
 			_, err = op.ctr.addBatch(proc, op.OpAnalyzer, second)
 			require.NoError(t, err)
 			require.Equal(t, []int64{3}, vector.MustFixedColWithTypeCheck[int64](op.ctr.bats[0].Vecs[0]))
-			require.Equal(t, uint64(3), op.ctr.hashTable.GroupCount())
+			require.Equal(t, uint64(3), keyCount(&op.ctr))
 			require.Positive(t, account.Snapshot().Used)
 		}()
 	}
@@ -913,4 +913,32 @@ func TestMergeCTEDistinctSkipsDuplicateAnchorBatch(t *testing.T) {
 	arg.Release()
 	proc.Free()
 	require.Zero(t, proc.Mp().CurrNB())
+}
+
+// keyCount returns the number of keys the operator has seen.
+func keyCount(ctr *container) uint64 {
+	var count uint64
+	switch keys := ctr.keys.(type) {
+	case *intKeys:
+		count = setKeys(keys.set)
+		if keys.seenNull {
+			count++
+		}
+	case *rowKeys:
+		count = setKeys(keys.set)
+	case *packedKeys:
+		count = setKeys(keys.set)
+		if keys.nulls != nil {
+			count += keys.nulls.cardinality()
+		}
+	}
+	return count
+}
+
+func setKeys[S state](set *stateSet[S]) uint64 {
+	var count uint64
+	for _, table := range set.tables {
+		count += table.cardinality()
+	}
+	return count
 }
