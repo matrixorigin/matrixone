@@ -17,6 +17,7 @@ package mergecte
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
+	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -42,7 +43,7 @@ func newIntKeys(proc *process.Process, ctr *container) (*intKeys, error) {
 		return nil, err
 	}
 	k := &intKeys{set: set, scratch: sc}
-	set.onNarrow = func() { freeScratch(k.scratch, &k.batchNotNull) }
+	set.onRelease = func() { freeScratch(k.scratch, &k.batchNotNull) }
 	return k, nil
 }
 
@@ -110,11 +111,14 @@ func (k *intKeys) findNulls(vec *vector.Vector, start int, take []int64, inserte
 	}
 }
 
-// hashInts writes the states of the rows of vec from start to states.
+// hashInts writes the states of the rows of vec from start to states: their
+// hashes in the table of integers, which tell values apart.
 func hashInts(states []uint64, vec *vector.Vector, start int) {
-	intValues(states, vec, start)
-	for i, value := range states {
-		states[i] = mix64(value)
+	var values [hashmap.UnitLimit]uint64
+	for i := 0; i < len(states); i += hashmap.UnitLimit {
+		chunk := states[i:min(len(states), i+hashmap.UnitLimit)]
+		intValues(values[:len(chunk)], vec, start+i)
+		hashtable.Int64Hashes(values[:len(chunk)], chunk)
 	}
 }
 

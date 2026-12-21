@@ -111,7 +111,8 @@ func stateWord[S state](s *S) uint64 {
 	case *[3]uint64:
 		return s[0]
 	case *uint64:
-		return *s
+		// The hash of an integer keeps its high bits.
+		return mix64(*s)
 	}
 	return 0
 }

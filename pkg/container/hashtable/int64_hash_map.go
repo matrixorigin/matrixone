@@ -235,6 +235,14 @@ func (ht *Int64HashMap) InsertBatch(n int, hashes []uint64, keysPtr unsafe.Point
 	return nil
 }
 
+// Int64Hashes writes to hashes the hashes under which InsertBatch inserts
+// keys. hashes must be as long as keys, and apart from them.
+func Int64Hashes(keys, hashes []uint64) {
+	if len(keys) > 0 {
+		Int64BatchHash(unsafe.Pointer(&keys[0]), &hashes[0], len(keys))
+	}
+}
+
 // InsertHashes inserts keys given by their hashes, as InsertBatch does after
 // hashing, without the rows whose zValue is 0; nil zValues insert all. The
 // caller vouches that equal keys have equal hashes, different keys different

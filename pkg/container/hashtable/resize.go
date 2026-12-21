@@ -94,8 +94,16 @@ func newResizePlan(elemCnt, additional, cellCnt, blockCellCnt, blockCount, cellS
 }
 
 // newScaledResizePlan is newResizePlan for a table with a load scale, see
-// scaledMaxElemCnt.
+// scaledMaxElemCnt and SetLoadScale.
 func newScaledResizePlan(elemCnt, additional, cellCnt, blockCellCnt, blockCount, cellSize, maxCellsPerBlock, version, scale uint64) ResizePlan {
+	// One of scale tables takes blocks of a scale-th the size, so that it
+	// grows into new blocks, keeping its old ones, when one table of all
+	// their keys would.
+	blockSize := uint64(maxBlockSize)
+	if scale > 1 {
+		blockSize /= scale
+		maxCellsPerBlock /= scale
+	}
 	plan := ResizePlan{
 		CurrentCellCount:      cellCnt,
 		CurrentBlockCount:     blockCount,
@@ -156,10 +164,10 @@ func newScaledResizePlan(elemCnt, additional, cellCnt, blockCellCnt, blockCount,
 	}
 	newBlockCellCnt := newCellCnt
 	newBlockCount := uint64(1)
-	if newAlloc > maxBlockSize {
+	if newAlloc > blockSize {
 		newBlockCellCnt = maxCellsPerBlock
-		newBlockCount = newAlloc / maxBlockSize
-		if newAlloc%maxBlockSize != 0 {
+		newBlockCount = newAlloc / blockSize
+		if newAlloc%blockSize != 0 {
 			newBlockCount++
 		}
 		newCellCnt, ok = checkedMultiply(newBlockCellCnt, newBlockCount)

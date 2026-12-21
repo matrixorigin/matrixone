@@ -79,7 +79,7 @@ func newPackedKeys(proc *process.Process, ctr *container) (*packedKeys, error) {
 	if k.set, err = newStateSet(k.newTable, k.scratch, ctr.dedupWorkers, ctr.splitRows); err != nil {
 		return nil, err
 	}
-	k.set.onNarrow = func() {
+	k.set.onRelease = func() {
 		freeScratch(k.scratch, &k.batchHasNull)
 		freeScratch(k.scratch, &k.batchNoNull)
 	}

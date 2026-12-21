@@ -348,12 +348,29 @@ func TestRowKeysHashAloneFreesHashers(t *testing.T) {
 		scratch += hasher.Size()
 	}
 	require.Equal(t, keys.set.size()+scratch, keys.size())
+	// A small batch frees the other workers' key scratch, not the hashers.
+	small := batch.NewWithSize(1)
+	small.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+	require.NoError(t, vector.AppendBytes(small.Vecs[0], []byte("v1"), false, proc.Mp()))
+	small.SetRowCount(1)
+	sizes := make([]int64, len(keys.hashers))
+	for i, hasher := range keys.hashers {
+		sizes[i] = hasher.Size()
+	}
+	_, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, small)
+	require.NoError(t, err)
+	small.Clean(proc.Mp())
+	require.Len(t, keys.hashers, 4)
+	for i, hasher := range keys.hashers[1:] {
+		require.Less(t, hasher.Size(), sizes[1+i])
+	}
+	require.Zero(t, cap(keys.set.states))
 	hashers := keys.hashers[:4]
 	keys.set.alone()
 	require.Len(t, keys.hashers, 1)
 	require.Nil(t, hashers[1])
 	// Then every batch is hashed alone, and still deduplicated.
-	_, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat)
+	_, err = arg.ctr.addBatch(proc, arg.OpAnalyzer, bat)
 	require.NoError(t, err)
 	require.Len(t, keys.hashers, 1)
 	require.Equal(t, uint64(5000), keyCount(&arg.ctr))
@@ -433,7 +450,8 @@ func TestStateSetPartialBatchRetries(t *testing.T) {
 	require.True(t, set.narrow)
 	var rowsOfFirst []int
 	for i := range 8192 {
-		if set.tableOf(mix64(uint64(8192+i))) == 0 {
+		state := mix64(uint64(8192 + i))
+		if set.tableOf(stateWord(&state)) == 0 {
 			rowsOfFirst = append(rowsOfFirst, i)
 		}
 	}
@@ -487,8 +505,8 @@ func TestMergeCTEDistinctSplitTablesFitOneTable(t *testing.T) {
 		arg.Release()
 		proc.Free()
 	}
-	// Each table has a header of a few dozen bytes besides its cells.
-	require.LessOrEqual(t, sizes[8], sizes[1]+8*64)
+	// Each table has a header and a list of its blocks besides its cells.
+	require.LessOrEqual(t, sizes[8], sizes[1]+4096)
 }
 
 // One worker, as with max_dop = 1, never splits.
@@ -517,4 +535,49 @@ func TestMergeCTEDistinctOneWorkerNeverSplits(t *testing.T) {
 	arg.Release()
 	proc.Free()
 	require.Zero(t, proc.Mp().CurrNB())
+}
+
+// Split tables grow with the peak of one table: consecutive distinct integers,
+// 18 batches, take no more of the operator's account on eight workers than on
+// one, but for the buffers of a batch on all workers.
+func TestMergeCTEDistinctSplitGrowthPeak(t *testing.T) {
+	peaks := make(map[int]uint64)
+	for _, workers := range []int{1, 8} {
+		proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+		proc.Base.Lim.Size = 1 << 30
+		budget, err := proc.GetExecutionResourceBudget()
+		require.NoError(t, err)
+		registry, err := mpool.NewAllocationAccountRegistry(3, 2048)
+		require.NoError(t, err)
+		account, err := registry.OpenWithController(1<<26, budget)
+		require.NoError(t, err)
+		op := NewArgument().WithNodeCnt(1).WithDistinct(true).WithWorkers(workers)
+		stopWorkersOnFailure(t, op)
+		require.NoError(t, op.SetAllocationAccount(account))
+		require.NoError(t, op.Prepare(proc))
+		for from := 0; from < 18*8192; from += 8192 {
+			bat := batch.NewWithSize(1)
+			bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+			for i := range 8192 {
+				require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(from+i), false, proc.Mp()))
+			}
+			bat.SetRowCount(8192)
+			_, err := op.ctr.addBatch(proc, op.OpAnalyzer, bat)
+			require.NoError(t, err)
+			bat.Clean(proc.Mp())
+		}
+		_, tables := setTables(op.ctr.keys)
+		require.Equal(t, workers, tables)
+		peaks[workers] = account.Snapshot().Peak
+		op.Reset(proc, false, nil)
+		op.Free(proc, false, nil)
+		require.NoError(t, op.ClearAllocationAccount(account))
+		require.Zero(t, account.Snapshot().Used)
+		op.Release()
+		proc.Free()
+	}
+	// The buffers of a batch on all workers: states, values, tables, rows
+	// and sorted states of 8,192 rows.
+	const batchBuffers = 8192 * (8 + 8 + 1 + 4 + 8)
+	require.LessOrEqual(t, peaks[8], peaks[1]+2*batchBuffers, "peaks %v", peaks)
 }

@@ -73,13 +73,14 @@ type stateSet[S state] struct {
 	crew *crew
 	// hashAlone tells that hashing on several workers failed, and onHashAlone
 	// releases what those workers held for it and reports whether there was
-	// any. narrow tells that inserting on all workers failed, and onNarrow
-	// releases what the key set held for batches on all workers. unsplit is the one table before
+	// any. narrow tells that inserting on all workers failed. onRelease
+	// frees what the key set holds for batches on all workers; it may hold
+	// it again for the next one. unsplit is the one table before
 	// the split, kept until the first batch is in the split tables.
 	hashAlone   bool
 	onHashAlone func() bool
 	narrow      bool
-	onNarrow    func()
+	onRelease   func()
 	unsplit     stateTable[S]
 	// The rows, states, tables and values of UnitLimit rows inserted at once.
 	chunkRows   [hashmap.UnitLimit]int32
@@ -177,8 +178,8 @@ func (s *stateSet[S]) settle(err error) bool {
 // anything.
 func (s *stateSet[S]) goNarrow() bool {
 	freed := s.alone() || s.crew != nil || cap(s.states) > 0
-	if !s.narrow && s.onNarrow != nil {
-		s.onNarrow()
+	if s.onRelease != nil {
+		s.onRelease()
 	}
 	s.narrow = true
 	s.stopCrew()
@@ -189,10 +190,10 @@ func (s *stateSet[S]) goNarrow() bool {
 // idle frees the buffers of batches on all workers while batches come small:
 // the next large batch makes them again.
 func (s *stateSet[S]) idle() {
-	if len(s.tables) > 1 && cap(s.states) > 0 {
+	if len(s.tables) > 1 {
 		s.freeScratch()
-		if s.onNarrow != nil {
-			s.onNarrow()
+		if s.onRelease != nil {
+			s.onRelease()
 		}
 	}
 }
@@ -344,7 +345,7 @@ func (s *stateSet[S]) hashShare(w, worker, n int, hash hashRows[S], take []int64
 		}
 	case []uint64:
 		for i := range states {
-			part[i] = s.tableOf(states[i])
+			part[i] = s.tableOf(mix64(states[i]))
 		}
 	}
 	for i := range part {
@@ -460,8 +461,8 @@ func (s *stateSet[S]) splitTables(n int) (err error) {
 func (s *stateSet[S]) undoSplit() {
 	s.stopCrew()
 	s.alone()
-	if s.onNarrow != nil {
-		s.onNarrow()
+	if s.onRelease != nil {
+		s.onRelease()
 	}
 	for _, table := range s.tables {
 		if table != nil {

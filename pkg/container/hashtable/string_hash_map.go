@@ -575,8 +575,10 @@ func (ht *StringHashMap) PlanResize(n uint64) ResizePlan {
 }
 
 // SetLoadScale makes the table one of scale tables that share their keys
-// evenly: it fills its cells as a table scale times its size would, so that
-// together they take as many cells as one table of all their keys.
+// evenly: it fills its cells as a table scale times its size would, and its
+// blocks are a scale-th the size, so that together they take as many cells
+// as one table of all their keys, and grow with the same peak. It must be set
+// before the table grows; scale is a power of two.
 func (ht *StringHashMap) SetLoadScale(scale uint64) { ht.loadScale = scale }
 
 // ResizeWithPlan applies a previously computed plan transactionally.

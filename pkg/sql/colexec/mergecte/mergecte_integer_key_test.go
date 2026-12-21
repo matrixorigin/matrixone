@@ -157,41 +157,52 @@ func TestMergeCTEDistinctOtherKeys(t *testing.T) {
 	}
 }
 
-// A step over a dense graph: 3.9 million rows, 62,000 of them new. Serial runs
-// on one worker, parallel on as many as the operator takes.
+// A step over a dense graph: 3.9 million rows, 62,000 of them new. Sequence:
+// 262,144 consecutive integers, all new. Serial runs on one worker, parallel
+// on as many as the operator takes.
 func BenchmarkMergeCTEDistinctIntegerKey(b *testing.B) {
-	const batches, distinct = 476, 62_000
 	proc := testutil.NewProc(b)
-	rnd := rand.New(rand.NewSource(1))
-	input := make([]*batch.Batch, batches)
-	for n := range input {
-		input[n] = batch.NewWithSize(1)
-		input[n].Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
-		for range 8192 {
-			require.NoError(b, vector.AppendFixed(input[n].Vecs[0], rnd.Int63n(distinct)*0x1234567, false, proc.Mp()))
-		}
-		input[n].SetRowCount(8192)
-		defer input[n].Clean(proc.Mp())
-	}
-	for _, workers := range []int{1, 0} {
-		name := "serial"
-		if workers == 0 {
-			name = "parallel"
-		}
-		b.Run(name, func(b *testing.B) {
-			arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
-			stopWorkersOnFailure(b, arg)
-			arg.ctr.dedupWorkers = workers
-			for range b.N {
-				require.NoError(b, arg.Prepare(proc))
-				for _, bat := range input {
-					if _, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat); err != nil {
-						b.Fatal(err)
-					}
-				}
-				arg.Reset(proc, false, nil)
+	for _, shape := range []struct {
+		name    string
+		batches int
+		value   func(rnd *rand.Rand, row int) int64
+	}{
+		{"dense", 476, func(rnd *rand.Rand, _ int) int64 { return rnd.Int63n(62_000) * 0x1234567 }},
+		{"sequence", 32, func(_ *rand.Rand, row int) int64 { return int64(row) }},
+	} {
+		rnd := rand.New(rand.NewSource(1))
+		input := make([]*batch.Batch, shape.batches)
+		for n := range input {
+			input[n] = batch.NewWithSize(1)
+			input[n].Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+			for i := range 8192 {
+				require.NoError(b, vector.AppendFixed(input[n].Vecs[0], shape.value(rnd, n*8192+i), false, proc.Mp()))
 			}
-			arg.Free(proc, false, nil)
-		})
+			input[n].SetRowCount(8192)
+		}
+		for _, workers := range []int{1, 0} {
+			name := shape.name + "/serial"
+			if workers == 0 {
+				name = shape.name + "/parallel"
+			}
+			b.Run(name, func(b *testing.B) {
+				arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+				stopWorkersOnFailure(b, arg)
+				arg.ctr.dedupWorkers = workers
+				for range b.N {
+					require.NoError(b, arg.Prepare(proc))
+					for _, bat := range input {
+						if _, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat); err != nil {
+							b.Fatal(err)
+						}
+					}
+					arg.Reset(proc, false, nil)
+				}
+				arg.Free(proc, false, nil)
+			})
+		}
+		for _, bat := range input {
+			bat.Clean(proc.Mp())
+		}
 	}
 }
