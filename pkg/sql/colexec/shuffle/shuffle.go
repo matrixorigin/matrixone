@@ -594,7 +594,8 @@ func stageWriteSize(bat *batch.Batch, sels []int64, rows, limit int) int {
 		return size
 	}
 	for _, vec := range bat.Vecs {
-		if !vec.GetType().IsVarlen() {
+		// A flat varlen vector without area storage holds only inline values.
+		if !vec.GetType().IsVarlen() || !vec.IsDict() && len(vec.GetArea()) == 0 {
 			continue
 		}
 		for i := range rows {

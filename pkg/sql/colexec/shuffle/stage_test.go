@@ -625,11 +625,34 @@ func TestStagesAreScannedOnlyWhenOneFills(t *testing.T) {
 	arg.takeStagedBatch(proc)
 	require.Nil(t, arg.ctr.pendingBat)
 
-	for !arg.ctr.stageReady {
-		staged, err := arg.stageRows(2, row, nil, proc)
+	// A full stage is not found until the flag says one filled.
+	for range arg.ctr.stageFlushRows {
+		staged, err := arg.stageRows(3, row, nil, proc)
 		require.NoError(t, err)
 		require.True(t, staged)
 	}
+	require.True(t, arg.stageFull(arg.ctr.stages[3]))
+	arg.ctr.stageReady = false
+	arg.takeStagedBatch(proc)
+	require.Nil(t, arg.ctr.pendingBat)
+	arg.ctr.stageReady = true
+	arg.takeStagedBatch(proc)
+	require.Same(t, arg.ctr.stages[3], arg.ctr.pendingBat)
+	arg.ctr.pendingBat = nil
+	arg.stageWritten(proc)
+	arg.takeStagedBatch(proc)
+	require.Nil(t, arg.ctr.pendingBat)
+	require.False(t, arg.ctr.stageReady)
+
+	for range arg.ctr.stageFlushRows {
+		staged, err := arg.stageRows(2, row, nil, proc)
+		require.NoError(t, err)
+		require.True(t, staged)
+		if arg.ctr.stageReady {
+			break
+		}
+	}
+	require.True(t, arg.ctr.stageReady)
 	arg.takeStagedBatch(proc)
 	require.Same(t, arg.ctr.stages[2], arg.ctr.pendingBat)
 	arg.ctr.pendingBat = nil
@@ -643,4 +666,25 @@ func TestStagesAreScannedOnlyWhenOneFills(t *testing.T) {
 	require.Same(t, arg.ctr.stages[1], arg.ctr.pendingBat)
 	arg.ctr.pendingBat = nil
 	arg.ctr.stageWriting = -1
+}
+
+// Only a vector with area storage can hold a value too long for its
+// descriptor, so the rows of other varlen vectors are not read.
+func TestStageWriteSizeReadsOnlyVectorsWithArea(t *testing.T) {
+	mp := mpool.MustNewZero()
+	short := vector.NewVec(types.T_varchar.ToType(), mp)
+	long := vector.NewVec(types.T_varchar.ToType(), mp)
+	require.NoError(t, vector.AppendBytes(short, []byte("short"), false, mp))
+	require.NoError(t, vector.AppendBytes(long, make([]byte, types.VarlenaInlineSize+1), false, mp))
+	require.Empty(t, short.GetArea())
+	require.NotEmpty(t, long.GetArea())
+	bat := batch.NewWithSize(2)
+	bat.Vecs[0], bat.Vecs[1] = short, long
+	bat.SetRowCount(1)
+	defer bat.Clean(mp)
+	typeSize := types.T_varchar.ToType().TypeSize()
+	require.Greater(t, stageWriteSize(bat, nil, 1, 1<<20), 1<<20)
+	bat.Vecs[1] = short
+	require.Equal(t, 2*typeSize, stageWriteSize(bat, nil, 1, 1<<20))
+	bat.Vecs[1] = long
 }
