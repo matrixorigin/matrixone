@@ -309,3 +309,40 @@ def test_legacy_unknown_alias_raises_instead_of_discarding_value(client, alias):
 def test_legacy_renamed_physical_alias_keeps_its_mapper_key(client):
     row = Query(Partial, client).select('id AS id', 'text AS text').one()
     assert (row.key, row.label) == (1, 'red')
+
+
+@pytest.mark.parametrize('field', ['n', '(n)', 'N', 'items.N', '(( items . "N" ))', '(/* keep */ n)'])
+def test_legacy_grouping_and_case_preserve_physical_identity(client, field):
+    row = Query(Colliding, client).select('id', field).one()
+    assert (row.id, row.value, row.n) == (1, 4, None)
+    partial = Query(Partial, client).select('id', field).one()
+    assert partial.key == 1 and not hasattr(partial, 'n')
+
+
+def test_legacy_column_lookup_rejects_unknown_and_ambiguous_names(client):
+    class Mixed(declarative_base()):
+        __tablename__ = 'mixed'
+        id = sa.Column(sa.Integer, primary_key=True)
+        first = sa.Column('Code', sa.Integer)
+        second = sa.Column('CODE', sa.Integer)
+
+    query = Query(Mixed, client)
+    for name in ('Code', 'CODE'):
+        assert query.select(name)._projection_attributes([name], query._mapped_columns()) == [
+            'first' if name == 'Code' else 'second'
+        ]
+    for name in ('code', 'missing'):
+        with pytest.raises(ValueError, match='physical column'):
+            query.select(name)._projection_attributes([name], query._mapped_columns())
+
+
+def test_qualified_wildcard_keeps_unrelated_raw_join_separate(client):
+    query = client.query(Item).join('main.notes AS rhs', 'items.id=rhs.id')
+    assert query._wildcard_sources('main.items.*') == [Item.__table__]
+    assert query._wildcard_sources('rhs.*') == [None]
+    other = client.query(Item).join('other.items', 'items.id=other.items.id')
+    assert other._wildcard_sources('other.items.*') == [None]
+    assert other._wildcard_sources('main.items.*') == [Item.__table__]
+    opaque = client.query(Item).join('(SELECT 1 AS id) rhs', 'items.id=rhs.id')
+    with pytest.raises(ValueError, match='Ambiguous'):
+        opaque._wildcard_sources('main.items.*')

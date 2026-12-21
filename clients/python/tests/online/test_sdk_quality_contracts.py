@@ -645,6 +645,9 @@ async def test_projection_identity_with_colliding_names(client, async_client):
         client.execute(f'INSERT INTO {table} VALUES (1, 4)')
         legacy = Query(Left, client).select('id AS `key`', 'n AS `value`').first()
         assert (legacy.key, legacy.value) == (1, 4)
+        for field in ('n', 'N', '(n)', f'(({table}.N))'):
+            direct = Query(Right, client).select('id', field).one()
+            assert (direct.id, direct.value, direct.n) == (1, 4, None)
         for alias in ('n * 2 AS n', 'n * 2 n'):
             computed = Query(Right, client).select('*', alias).one()
             assert (computed.value, computed.n) == (4, 8)
@@ -666,6 +669,12 @@ async def test_projection_identity_with_colliding_names(client, async_client):
                 f'{database}.{table}.*', f'{table}.*', '*',
             ):
                 row = owner.query(Left).select(star, score).first()
+                if inspect.isawaitable(row):
+                    row = await row
+                assert tuple(row) == (1, 104, 111)
+            for source in (f'{table} AS rhs', f'{database}.{table} rhs'):
+                joined = owner.query(Left).join(source, f'{table}.id = rhs.id')
+                row = joined.select(f'{database}.{table}.*', score).first()
                 if inspect.isawaitable(row):
                     row = await row
                 assert tuple(row) == (1, 104, 111)

@@ -248,12 +248,33 @@ _SELECT_OPTIONS = re.compile(
 _COMMENT_VERSION = re.compile(r'[0-9]*')
 _PROJECTION_NAME = r'(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|[\w$]+)'
 _QUALIFIED_STAR = re.compile(rf'(?:({_PROJECTION_NAME})\s*\.\s*)?({_PROJECTION_NAME})\s*\.\s*\*')
-_COLUMN_REFERENCE = re.compile(rf'(?:{_PROJECTION_NAME}\s*\.\s*){{0,2}}{_PROJECTION_NAME}')
+_COLUMN_REFERENCE = re.compile(
+    rf'(?P<left>(?:\(\s*)*)(?:{_PROJECTION_NAME}\s*\.\s*){{0,2}}'
+    rf'(?P<name>{_PROJECTION_NAME})(?P<right>(?:\s*\))*)'
+)
+_JOIN_NAME = re.compile(
+    rf'(?:({_PROJECTION_NAME})\s*\.\s*)?({_PROJECTION_NAME})(?:\s+(?:AS\s+)?({_PROJECTION_NAME}))?',
+    re.IGNORECASE,
+)
 
 
-def is_column_reference(field):
-    """A bare column is physical. Aliased expressions use the cursor label."""
-    return _COLUMN_REFERENCE.fullmatch(_SELECT_OPTIONS.sub('', field.strip())) is not None
+def column_reference_name(field):
+    """Return the storage name only for a direct, optionally grouped column."""
+    match = _COLUMN_REFERENCE.fullmatch(_SELECT_OPTIONS.sub('', field.strip()))
+    if match is None or match['left'].count('(') != match['right'].count(')'):
+        return None
+    return identifier_parts(match['name'])[0]
+
+
+def join_name(target):
+    """Record the visible name of a simple raw JOIN. Complex SQL stays opaque."""
+    match = _JOIN_NAME.fullmatch(target.strip()) if isinstance(target, str) else None
+    if not match:
+        return None
+    schema, name, alias = match.groups()
+    if alias:
+        return None, identifier_parts(alias)[0]
+    return identifier_parts(schema)[0] if schema else None, identifier_parts(name)[0]
 
 
 def _projection_field(parts):

@@ -41,7 +41,8 @@ from ._query_compilation import (
     normalize_expression,
 )
 from ._sql_literals import (
-    identifier_parts, is_column_reference, projection_fields, sql_identifier, sql_literal, substitute_parameters,
+    column_reference_name, identifier_parts, join_name, projection_fields, sql_identifier, sql_literal,
+    substitute_parameters,
 )
 from .sql_builder import _validate_mutation_clauses
 from copy import copy
@@ -509,32 +510,56 @@ class Query:
         mapped = self._mapped_columns()
         if mapped is None:
             return [self.model_class(**dict(zip(columns, row))) for row in result.rows]
-        # Physical columns and wildcard slots map by storage name. An
-        # expression's cursor label names a readable property, with or
-        # without AS. Never assign an unknown expression to a physical slot.
-        physical = {name: key for key, name in mapped.items()}
-        attributes = [physical.get(name) for name in columns]
-        if self._select_columns:
-            readable = self.model_class.__mapper__.column_attrs
-            fields = [part for field in self._select_columns for part in projection_fields(field)]
-            stars = [i for i, field in enumerate(fields) if _is_wildcard(field)]
-            if len(columns) < len(fields) or (not stars and len(columns) != len(fields)):
-                raise ValueError('Projection width does not match query result')
-            for i, field in enumerate(fields):
-                if _is_wildcard(field) or is_column_reference(field):
-                    continue
-                if stars and stars[0] < i < stars[-1]:
-                    raise ValueError('Ambiguous alias between wildcard projections')
-                slot = i if not stars or i < stars[0] else len(columns) - len(fields) + i
-                label = columns[slot]
-                if label in readable:
-                    attributes[slot] = label
-                elif label not in physical:
-                    raise ValueError(f'Unknown projected model attribute: {label}')
+        attributes = self._projection_attributes(columns, mapped)
         return [
             self.model_class(**{key: value for key, value in zip(attributes, row) if key is not None})
             for row in result.rows
         ]
+
+    def _projection_attributes(self, columns, mapped):
+        # Resolve physical names against the entire declared table, including
+        # excluded columns. Otherwise a case variant can bind to the wrong key.
+        physical = {name: key for key, name in mapped.items()}
+        declared = {col.name for col in self.model_class.__table__.columns}
+        folded = {}
+        for name in declared:
+            folded.setdefault(name.lower(), []).append(name)
+
+        def storage_key(name, *, wildcard=False):
+            if name not in declared:
+                candidates = folded.get(name.lower(), ())
+                if wildcard and not candidates:
+                    return None  # Partial models can omit columns returned by *.
+                if len(candidates) != 1:
+                    raise ValueError(f'Unknown or ambiguous physical column: {name}')
+                name = candidates[0]
+            return physical.get(name)  # None only for an excluded column.
+
+        fields = [part for field in self._select_columns for part in projection_fields(field)] or ['*']
+        stars = [i for i, field in enumerate(fields) if _is_wildcard(field)]
+        if len(columns) < len(fields) or (not stars and len(columns) != len(fields)):
+            raise ValueError('Projection width does not match query result')
+        readable = self.model_class.__mapper__.column_attrs
+        attributes = {}
+        for i, field in enumerate(fields):
+            if _is_wildcard(field):
+                continue
+            name = column_reference_name(field)
+            if stars and stars[0] < i < stars[-1]:
+                if name is not None:
+                    continue  # A physical slot resolves like its wildcard neighbors.
+                raise ValueError('Ambiguous projection between wildcards')
+            slot = i if not stars or i < stars[0] else len(columns) - len(fields) + i
+            label = columns[slot]
+            if name is not None:
+                attributes[slot] = storage_key(name)
+            elif label in readable:
+                attributes[slot] = label
+            elif label in physical:
+                attributes[slot] = physical[label]
+            else:
+                raise ValueError(f'Unknown projected model attribute: {label}')
+        return [attributes[i] if i in attributes else storage_key(name, wildcard=True) for i, name in enumerate(columns)]
 
     def first(self) -> Optional:
         """Execute query and return first result"""
@@ -845,6 +870,7 @@ class BaseMatrixOneQuery:
         self._source_selectable = selectable_of(model_class)
         self._root_selectable = self._source_selectable
         self._joined_selectables = []
+        self._raw_join_names = []
         self._check_projection_sources = False
         self._having_conditions = []
         self._having_params = []
@@ -1120,6 +1146,8 @@ class BaseMatrixOneQuery:
 
         self._append_clause('_joins', render)
         self._joined_selectables.append(right)
+        if right is None:
+            self._raw_join_names.append(join_name(target))
         return self
 
     def innerjoin(self, target, onclause=None) -> "BaseMatrixOneQuery":
@@ -1634,8 +1662,18 @@ class BaseMatrixOneQuery:
             matches = [source for source in implicit if source.name == parts[-1]] or [
                 source for source in implicit if source.name.lower() == parts[-1].lower()
             ]
-            if matches and any(source is None for source in sources):
-                raise ValueError('Ambiguous wildcard source with raw JOIN')
+            if matches:
+                schema, table = (part.lower() for part in parts)
+                for raw in self._raw_join_names:
+                    if raw is None:
+                        raise ValueError('Ambiguous wildcard source with raw JOIN')
+                    raw_schema, raw_table = raw
+                    if raw_table.lower() != table:
+                        continue
+                    if raw_schema is None:
+                        raise ValueError('Ambiguous wildcard source with raw JOIN')
+                    if raw_schema.lower() == schema:
+                        return [None]
         if len(matches) > 1:
             raise ValueError('Ambiguous wildcard source')
         return matches or [None]
