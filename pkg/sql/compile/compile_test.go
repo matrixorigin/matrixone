@@ -3632,9 +3632,10 @@ func TestCompileJoinKeepsCoordinatorOnlyJoinOnCoordinator(t *testing.T) {
 	for _, tc := range []struct {
 		dop             int32
 		coordinatorOnly bool
-	}{{2, false}, {2, true}, {1, true}} {
-		dop, coordinatorOnly := tc.dop, tc.coordinatorOnly
-		t.Run(fmt.Sprintf("dop %d coordinator only %v", dop, coordinatorOnly), func(t *testing.T) {
+		lazyProbe       bool
+	}{{2, false, false}, {2, true, false}, {1, true, false}, {1, true, true}} {
+		dop, coordinatorOnly, lazyProbe := tc.dop, tc.coordinatorOnly, tc.lazyProbe
+		t.Run(fmt.Sprintf("dop %d coordinator only %v lazy probe %v", dop, coordinatorOnly, lazyProbe), func(t *testing.T) {
 			workers := engine.Nodes{
 				{Id: "cn-1", Addr: "cn-1:6001", Mcpu: int(dop)},
 				{Id: "cn-2", Addr: "cn-2:6001", Mcpu: int(dop)},
@@ -3655,6 +3656,11 @@ func TestCompileJoinKeepsCoordinatorOnlyJoinOnCoordinator(t *testing.T) {
 			right := &plan.Node{Stats: &plan.Stats{Dop: dop}}
 			probe := c.ensureCoordinatorOnlyFunctions(node,
 				[]*Scope{newShuffleJoinTestScope(t, workers[1], 1)})
+			if lazyProbe {
+				// A LIMIT over UNION ALL starts only its own branches.
+				probe[0].LazyPreScopes = true
+			}
+			probePreScopes := len(probe[0].PreScopes)
 			build := c.ensureCoordinatorOnlyFunctions(node,
 				[]*Scope{newShuffleJoinTestScope(t, workers[1], 1)})
 
@@ -3685,7 +3691,10 @@ func TestCompileJoinKeepsCoordinatorOnlyJoinOnCoordinator(t *testing.T) {
 				"every join owner must run on the coordinator")
 			require.True(t, node.Stats.HashmapStats.Shuffle,
 				"the plan keeps its shuffle; only the placement changes")
-			if dop == 1 {
+			if lazyProbe {
+				require.Len(t, probe[0].PreScopes, probePreScopes,
+					"a lazy UNION ALL owner must not receive the build it never starts")
+			} else if dop == 1 {
 				require.False(t, scopesContainOperator(result, vm.Dispatch),
 					"inputs that already match the DOP keep the local shuffle")
 			}
