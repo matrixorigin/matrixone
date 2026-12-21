@@ -59,8 +59,8 @@ left(id, -1)    left(str1, 0)
     
 SELECT LEFT(id, '1'+2), LEFT(str1, '1'+'1'), LEFT(str2, '1'+'0') FROM t;
 left(id, 1 + 2)    left(str1, 1 + 1)    left(str2, 1 + 0)
-123    anike1001@g    googood
-123    nitin5438@y    hainghing
+123    an    g
+123    ni    h
 DROP TABLE IF EXISTS t;
 CREATE TABLE t(
 id INT,
