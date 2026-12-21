@@ -613,3 +613,23 @@ async def test_mapped_load_targets_its_schema(client, async_client, kind, server
         client.execute('DROP TABLE IF EXISTS ' + table)
         client.execute('DROP DATABASE IF EXISTS ' + database)
         source.unlink(missing_ok=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async'])
+async def test_branch_merge_and_pick_outside_session(client, async_client, kind):
+    owner = client if kind == 'sync' else async_client
+    src, dst = name('pick_src_'), name('pick_dst_')
+    try:
+        for table in (src, dst):
+            client.execute(f'CREATE TABLE {table}(id INT PRIMARY KEY, v INT)')
+        client.execute(f'INSERT INTO {src} VALUES (1,10),(2,20)')
+        client.execute(f'INSERT INTO {dst} VALUES (1,1)')
+        await resolve(owner.branch.merge_table(src, dst, 'accept'))
+        client.execute(f'INSERT INTO {src} VALUES (3,30),(4,40)')
+        await resolve(owner.branch.pick(src, dst, [3]))
+        assert client.execute(f'SELECT * FROM {dst} ORDER BY id').rows == [(1, 10), (2, 20), (3, 30)]
+        assert (await resolve(owner.execute('SELECT 1'))).scalar() == 1
+    finally:
+        for table in (src, dst):
+            client.execute(f'DROP TABLE IF EXISTS {table}')

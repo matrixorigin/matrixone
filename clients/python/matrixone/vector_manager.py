@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 from ._utils import get_table_name as _extract_table_name
 from .exceptions import QueryError
+from ._sql_literals import sql_literal, sql_object_name, sql_string_token
 
 
 class _VectorManagerBase:
@@ -145,6 +146,15 @@ class _VectorManagerBase:
         return BaseMatrixOneClient()._build_insert_sql(table_name, data)
 
     @staticmethod
+    def _distance_sql(vector_column, query_vector, distance_type):
+        from .sqlalchemy_ext.vector_type import _vector_literal
+
+        function = _VectorManagerBase._distance_function(distance_type)
+        column = sql_object_name(vector_column, qualified=True)
+        vector = sql_string_token(_vector_literal(query_vector), context='Vector')
+        return f"{function}({column}, {vector})"
+
+    @staticmethod
     def _build_similarity_search_sql(
         table_name: str,
         vector_column: str,
@@ -156,16 +166,12 @@ class _VectorManagerBase:
     ) -> str:
         """Build SQL for similarity search."""
         columns = ", ".join(select_columns) if select_columns else "*"
-        vector_str = "[" + ",".join(str(v) for v in query_vector) + "]"
-
-        # Select distance function
-        distance_func = _VectorManagerBase._distance_function(distance_type)
-
-        sql = f"SELECT {columns}, {distance_func}({vector_column}, '{vector_str}') as distance FROM {table_name}"
-
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            raise ValueError('limit must be a non-negative integer')
+        distance = _VectorManagerBase._distance_sql(vector_column, query_vector, distance_type)
+        sql = f"SELECT {columns}, {distance} as distance FROM {table_name}"
         if where_clause:
-            sql += f" WHERE {where_clause}"
-
+            sql += f" WHERE ({where_clause}\n)"
         sql += f" ORDER BY distance LIMIT {limit}"
         return sql
 
@@ -180,18 +186,11 @@ class _VectorManagerBase:
     ) -> str:
         """Build SQL for range search."""
         columns = ", ".join(select_columns) if select_columns else "*"
-        vector_str = "[" + ",".join(str(v) for v in query_vector) + "]"
-
-        sql = f"SELECT {columns}, l2_distance({vector_column}, '{vector_str}') as distance FROM {table_name}"
-
-        distance_condition = f"l2_distance({vector_column}, '{vector_str}') <= {max_distance}"
-
-        if where_clause:
-            sql += f" WHERE {where_clause} AND {distance_condition}"
-        else:
-            sql += f" WHERE {distance_condition}"
-
-        sql += " ORDER BY distance"
+        distance = _VectorManagerBase._distance_sql(vector_column, query_vector, 'l2')
+        sql = f"SELECT {columns}, {distance} as distance FROM {table_name}"
+        # Terminate a trailing line comment before closing the predicate.
+        predicate = f"({where_clause}\n) AND " if where_clause else ""
+        sql += f" WHERE {predicate}{distance} <= {sql_literal(max_distance)} ORDER BY distance"
         return sql
 
     @staticmethod
@@ -378,7 +377,7 @@ class VectorManager(_VectorManagerBase):
     ) -> List[Dict[str, Any]]:
         """Perform vector similarity search."""
         try:
-            table_name = _extract_table_name(table_name)
+            table_name = _extract_table_name(table_name, quoted=True)
             sql = self._build_similarity_search_sql(
                 table_name, vector_column, query_vector, limit, select_columns, where_clause, distance_type
             )
@@ -399,7 +398,7 @@ class VectorManager(_VectorManagerBase):
     ) -> List[Dict[str, Any]]:
         """Perform vector range search."""
         try:
-            table_name = _extract_table_name(table_name)
+            table_name = _extract_table_name(table_name, quoted=True)
             sql = self._build_range_search_sql(
                 table_name, vector_column, query_vector, max_distance, select_columns, where_clause
             )
@@ -740,7 +739,7 @@ class AsyncVectorManager(_VectorManagerBase):
     ) -> List[Dict[str, Any]]:
         """Perform vector similarity search."""
         try:
-            table_name = _extract_table_name(table_name)
+            table_name = _extract_table_name(table_name, quoted=True)
             sql = self._build_similarity_search_sql(
                 table_name, vector_column, query_vector, limit, select_columns, where_clause, distance_type
             )
@@ -761,7 +760,7 @@ class AsyncVectorManager(_VectorManagerBase):
     ) -> List[Dict[str, Any]]:
         """Perform vector range search."""
         try:
-            table_name = _extract_table_name(table_name)
+            table_name = _extract_table_name(table_name, quoted=True)
             sql = self._build_range_search_sql(
                 table_name, vector_column, query_vector, max_distance, select_columns, where_clause
             )

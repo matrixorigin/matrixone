@@ -262,6 +262,19 @@ Compare differences between branches and merge them:
     # Clean up
     client.branch.delete_table_branch('users_branch')
 
+Picking rows by primary key
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use a client outside an explicit transaction for both MERGE and PICK.
+PICK accepts a nonempty iterable of scalar primary keys. It skips conflicts
+by default. Use ``on_conflict="accept"`` to take the source values.
+
+.. code-block:: python
+
+    client.branch.pick("users_branch", "users", keys=[1, 3])
+
+The asynchronous client supports the same arguments with ``await``.
+
 Point-in-Time Branching
 ~~~~~~~~~~~~~~~~~~~~~~~
 
