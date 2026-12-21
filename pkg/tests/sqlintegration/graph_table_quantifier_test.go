@@ -312,6 +312,15 @@ func TestGraphTableAnyShortestRelationNames(t *testing.T) {
 				})
 			}
 		}
+		// A later CTE of an enclosing WITH is not in scope in an earlier one,
+		// where it also hides a CTE of its name that the earlier one declares.
+		pgExec(t, ctx, conn, "create table `any shortest 0 from town` (x int)", "insert into `any shortest 0 from town` values (7)")
+		for _, later := range []string{"any shortest 0 from town", "any shortest 0 from town 1", "any shortest 0 from town 2"} {
+			t.Run("later "+later, func(t *testing.T) {
+				require.Equal(t, []string{"4|7"}, graphRows(t, ctx, conn, "with c as (select * from graph_table(map match any shortest (a is town where a.name = 't1')-[is road]->*(b) "+
+					"columns ((select x from pgq_shortest_names.`any shortest 0 from town`) as x)) g), `"+later+"` as (select 1) select count(*), min(x) from c"))
+			})
+		}
 	})
 }
 
