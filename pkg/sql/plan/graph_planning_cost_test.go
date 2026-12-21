@@ -164,6 +164,44 @@ func TestGraphShortestConstantsPerSearch(t *testing.T) {
 	require.Less(t, float64(constants)/float64(start), 0.75, "%d bytes for conditions on no variable, %d on the start", constants, start)
 }
 
+// A search reads the conditions on its start in the order written, as before
+// they were grouped by what they read: a filter evaluates conditions of the
+// same cost in that order, which decides which error it reports.
+func TestGraphShortestStartFilterOrder(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL, graphReportsDDL)
+	registerGraph(t, compiler, graphSplitDecl)
+	const fails = "length(a.name) + 9223372036854775807 > 0"
+	// order returns, for every scan of the vertices whose filter has the
+	// condition that fails, whether that condition comes first.
+	order := func(where string) []bool {
+		p, err := buildGraphPlan(t, compiler, "select * from graph_table(split_graph match any shortest (a)-[is reports_to]->*(b) where "+where+" columns (a.name as n))")
+		require.NoError(t, err, where)
+		var firsts []bool
+		for _, node := range reachableNodes(p.GetQuery()) {
+			if node.NodeType != pb.Node_TABLE_SCAN || node.TableDef.Name != "pgq_employee" || len(node.FilterList) < 2 {
+				continue
+			}
+			for i, filter := range node.FilterList {
+				if strings.Contains(filter.String(), "9223372036854775807") {
+					firsts = append(firsts, i == 0)
+				}
+			}
+		}
+		require.NotEmpty(t, firsts, where)
+		return firsts
+	}
+	for where, first := range map[string]bool{
+		"1 = 0 and " + fails:                           false,
+		fails + " and 1 = 0":                           true,
+		"rand() < 0 and (" + fails + " or rand() < 0)": false,
+		"(" + fails + " or rand() < 0) and rand() < 0": true,
+	} {
+		for _, got := range order(where) {
+			require.Equal(t, first, got, where)
+		}
+	}
+}
+
 func BenchmarkGraphShortestPlanning(b *testing.B) {
 	split := newGraphTestCompiler(b, graphEmployeeDDL, graphReportsDDL)
 	registerGraph(b, split, graphSplitDecl)
