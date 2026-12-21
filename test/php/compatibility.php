@@ -1,0 +1,74 @@
+<?php
+// Run with PHP 8 + pdo_mysql. Set MO_DSN, MO_USER and MO_PASSWORD for a
+// disposable test instance. The account needs CREATE/DROP DATABASE.
+declare(strict_types=1);
+
+$db = new PDO(getenv('MO_DSN') ?: 'mysql:host=127.0.0.1;port=6001;charset=utf8mb4',
+    getenv('MO_USER') ?: 'root', getenv('MO_PASSWORD'), [
+        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_NUM,
+        PDO::ATTR_EMULATE_PREPARES => true,
+    ]);
+
+function checkValue(mixed $expected, mixed $actual, string $label): void {
+    if ($expected !== $actual) {
+        throw new RuntimeException("$label expected " . json_encode($expected) .
+            " but got " . json_encode($actual));
+    }
+}
+
+function reject(PDO $db, string $sql, string $state, int $code): void {
+    try {
+        $db->exec($sql);
+    } catch (PDOException $e) {
+        checkValue([$state, $code], array_slice($e->errorInfo, 0, 2), $sql);
+        return;
+    }
+    throw new RuntimeException("Unexpected success for $sql");
+}
+
+$name = 'php_compat_' . bin2hex(random_bytes(8));
+$db->exec("CREATE DATABASE $name");
+try {
+    $db->exec("USE $name");
+    $db->exec("CREATE TABLE par(i INT AUTO_INCREMENT PRIMARY KEY, s VARCHAR(24))
+               AUTO_INCREMENT=500 DEFAULT CHARSET=latin1");
+    $db->exec("INSERT INTO par(s) VALUES ('one'), ('two')");
+    $ddl = $db->query("SHOW CREATE TABLE par")->fetchColumn(1);
+    checkValue(1, preg_match('/AUTO_INCREMENT\s*=\s*502\b/i', $ddl), 'next id');
+    checkValue('latin1', $db->query("SELECT character_set_name FROM information_schema.columns
+        WHERE table_schema=database() AND table_name='par' AND column_name='s'")->fetchColumn(), 'charset');
+
+    $db->exec("CREATE TABLE ch(k INT PRIMARY KEY, i INT,
+        CONSTRAINT f FOREIGN KEY(i) REFERENCES par(i) ON DELETE CASCADE)");
+    $db->exec("INSERT INTO ch VALUES(1,500)");
+    checkValue([['i','par','i']], $db->query("SELECT column_name,referenced_table_name,referenced_column_name
+        FROM information_schema.key_column_usage WHERE table_schema=database()
+        AND table_name='ch' AND constraint_name='f'")->fetchAll(), 'foreign key');
+    checkValue(1, $db->exec("DELETE FROM par WHERE i=500"), 'direct deletes');
+    checkValue(0, $db->query("SELECT count(*) FROM ch")->fetchColumn(), 'cascade');
+    $db->exec("CREATE VIEW vt AS SELECT i FROM par");
+    checkValue(['VIEW',null], $db->query("SELECT table_comment,table_collation FROM information_schema.tables
+        WHERE table_schema=database() AND table_name='vt'")->fetch(), 'view');
+
+    $db->exec("CREATE TABLE dc(i INT NOT NULL DEFAULT 3)");
+    $db->exec("INSERT INTO dc VALUES (1)");
+    foreach (['SELECT @v := 3' => 3, 'SELECT @v' => 3, 'SELECT DEFAULT(i) FROM dc LIMIT 1' => 3,
+              'SELECT LAST_INSERT_ID(77)' => 77, 'SELECT LAST_INSERT_ID()' => 77,
+              'SELECT 1/3' => '0.3333'] as $sql => $expected) {
+        checkValue($expected, $db->query($sql)->fetchColumn(), $sql);
+    }
+    reject($db, "SELECT i FROM par ORDER BY 9", '42S22', 1054);
+    reject($db, "SELECT i FROM par GROUP BY 9", '42S22', 1054);
+    $db->exec("ALTER TABLE dc ALTER COLUMN i DROP DEFAULT");
+    reject($db, "INSERT INTO dc VALUES(DEFAULT)", 'HY000', 1364);
+    checkValue([[1]], $db->query("SELECT i FROM dc")->fetchAll(), 'missing default');
+    checkValue(6, count($db->query("DESCRIBE par")->fetch()), 'describe');
+    $db->exec("CREATE TABLE bad(j JSON,n TINYINT,d DATETIME)");
+    reject($db, "INSERT INTO bad(j) VALUES ('bad')", '22032', 3140);
+    reject($db, "INSERT INTO bad(n) VALUES (999)", '22003', 1264);
+    reject($db, "INSERT INTO bad(d) VALUES ('2024-02-31')", '22007', 1292);
+    checkValue(0, $db->query("SELECT count(*) FROM bad")->fetchColumn(), 'invalid inserts');
+} finally {
+    $db->exec("DROP DATABASE $name");
+}

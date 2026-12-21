@@ -456,6 +456,7 @@ type BaseProcess struct {
 	skipConflictIDs           bool
 	// statementInsertIDMu serializes candidate updates across parallel scopes.
 	statementInsertIDMu sync.Mutex
+	explicitInsertID    atomic.Bool
 	// AffectedRows carries the number of rows affected by the previous
 	// statement in the same session, used by the ROW_COUNT() builtin.
 	// It follows MySQL semantics: -1 after a result-set statement (e.g. SELECT),
@@ -761,6 +762,7 @@ func (proc *Process) ResetStatementInsertIDs() {
 	if proc.Base.StatementLastInsertID != nil {
 		atomic.StoreUint64(proc.Base.StatementLastInsertID, 0)
 	}
+	proc.Base.explicitInsertID.Store(false)
 	proc.Base.statementFirstGeneratedID.Store(0)
 	proc.Base.statementWrittenIDs = WrittenInsertIDs{}
 	proc.Base.conflictIDs = conflictInsertIDs{}
@@ -807,6 +809,16 @@ func (proc *Process) GetStatementLastInsertID() uint64 {
 		return atomic.LoadUint64(proc.Base.StatementLastInsertID)
 	}
 	return 0
+}
+
+// SetExplicitInsertID records a LAST_INSERT_ID(expr) side effect separately
+// from auto-increment values and the initial session value (including zero).
+func (proc *Process) SetExplicitInsertID(v uint64) {
+	proc.SetLastInsertID(v)
+	proc.Base.explicitInsertID.Store(true)
+}
+func (proc *Process) HasExplicitInsertID() bool {
+	return proc.Base != nil && proc.Base.explicitInsertID.Load()
 }
 
 func (proc *Process) GetLastInsertID() uint64 {

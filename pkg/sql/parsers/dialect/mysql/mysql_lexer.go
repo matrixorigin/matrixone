@@ -516,7 +516,7 @@ func (l *Lexer) AppendStmt(stmt tree.Statement) bool {
 			l.Error("assignment requires a simple SELECT")
 			return false
 		}
-		sel.AssignmentTarget = l.selectAssignment
+		sel.Select.(*tree.SelectClause).AssignmentTarget = l.selectAssignment
 		l.selectAssignment = ""
 	}
 	l.acceptCalcFoundRows(stmt)

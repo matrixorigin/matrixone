@@ -40,6 +40,27 @@ var tenantUpgEntries = []versions.UpgradeEntry{
 	populateInformationSchemaCollations(),
 	informationSchemaView("COLLATION_CHARACTER_SET_APPLICABILITY", sysview.InformationSchemaCollationCharacterSetApplicabilityDDL),
 	informationSchemaView("COLUMN_STATISTICS", sysview.InformationSchemaColumnStatisticsDDL),
+	constraintView("tables", sysview.InformationSchemaTablesDDL),
+	upgradeKeyColumnUsage(),
+}
+
+// Previous versions installed KEY_COLUMN_USAGE as an empty catalog table.
+// The catalog owns this placeholder. Never replace a populated relation.
+func upgradeKeyColumnUsage() versions.UpgradeEntry {
+	entry := constraintView("key_column_usage", sysview.InformationSchemaKeyColumnUsageDDL)
+	entry.PreSql = "DROP TABLE IF EXISTS information_schema.key_column_usage"
+	entry.CheckFunc = func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
+		exists, _, err := versions.CheckViewDefinition(txn, accountID, sysview.InformationDBConst, "key_column_usage")
+		if err != nil || exists {
+			return exists, err
+		}
+		present, err := versions.CheckTableDataExist(txn, accountID, "SELECT 1 FROM mo_catalog.mo_tables WHERE reldatabase = 'information_schema' AND relname = 'key_column_usage' AND relkind = 'r' LIMIT 1")
+		if err != nil || !present {
+			return false, err
+		}
+		return versions.CheckTableDataExist(txn, accountID, "SELECT 1 FROM information_schema.key_column_usage LIMIT 1")
+	}
+	return entry
 }
 
 func upgradeStatisticsPrefixSubPartView() versions.UpgradeEntry {

@@ -36,7 +36,7 @@ import (
 )
 
 func TestUpgradeEntries(t *testing.T) {
-	require.Len(t, tenantUpgEntries, 15)
+	require.Len(t, tenantUpgEntries, 17)
 	require.Len(t, clusterUpgEntries, 2)
 	require.Equal(t, retireKafkaSinkDaemonTasks.UpgSql, clusterUpgEntries[0].UpgSql)
 	require.Equal(t, catalog.MO_BRANCH_ORIGIN, clusterUpgEntries[1].TableName)
@@ -101,7 +101,7 @@ func TestUpgradeEntries(t *testing.T) {
 	require.Equal(t, "4.0.6", meta.Version)
 	require.Equal(t, "4.0.5", meta.MinUpgradeVersion)
 	require.Equal(t, versions.Yes, meta.UpgradeTenant)
-	require.Equal(t, uint32(12), meta.VersionOffset)
+	require.Equal(t, uint32(13), meta.VersionOffset)
 }
 
 func TestUpgradeColumnCharsetViewIsIdempotent(t *testing.T) {
@@ -304,7 +304,9 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 		case sql == sysview.InformationSchemaCollationsData:
 			mutations = append(mutations, sql)
 			collationsPopulated = true
-		case strings.HasPrefix(sql, "DROP VIEW IF EXISTS"):
+		case strings.HasPrefix(sql, "SELECT 1 FROM mo_catalog.mo_tables WHERE reldatabase = 'information_schema'"):
+			return executor.Result{}, nil
+		case strings.HasPrefix(sql, "DROP VIEW IF EXISTS"), sql == "DROP TABLE IF EXISTS information_schema.key_column_usage":
 			mutations = append(mutations, sql)
 		default:
 			t.Fatalf("unexpected upgrade SQL %s", sql)
@@ -336,6 +338,8 @@ func TestUpgradeV406ViewEntriesReplayIdempotently(t *testing.T) {
 		sysview.InformationSchemaCollationCharacterSetApplicabilityDDL,
 		"DROP VIEW IF EXISTS information_schema.COLUMN_STATISTICS;",
 		sysview.InformationSchemaColumnStatisticsDDL,
+		"DROP VIEW IF EXISTS information_schema.tables", sysview.InformationSchemaTablesDDL,
+		"DROP TABLE IF EXISTS information_schema.key_column_usage", sysview.InformationSchemaKeyColumnUsageDDL,
 	}, mutations)
 
 	// Second full replay is a complete no-op (no historical downgrade or re-creation).

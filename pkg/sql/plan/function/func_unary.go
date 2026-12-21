@@ -7001,7 +7001,7 @@ func SetLastInsertID(ivecs []*vector.Vector, result vector.FunctionResultWrapper
 			if null {
 				v = 0
 			}
-			proc.SetLastInsertID(v)
+			proc.SetExplicitInsertID(v)
 		}
 		if err := rs.Append(v, null); err != nil {
 			return err

@@ -26,7 +26,6 @@ type SelectStatement interface {
 
 // Select represents a SelectStatement with an ORDER and/or LIMIT.
 type Select struct {
-	AssignmentTarget string
 	statementImpl
 	IsPerform      bool
 	Select         SelectStatement
@@ -445,8 +444,16 @@ func LeftmostSelectClause(stmt SelectStatement) *SelectClause {
 }
 
 // SelectClause represents a SELECT statement.
+func (node *Select) AssignmentTarget() string {
+	if clause, ok := node.Select.(*SelectClause); ok {
+		return clause.AssignmentTarget
+	}
+	return ""
+}
+
 type SelectClause struct {
-	IntoVars []*VarExpr
+	AssignmentTarget string
+	IntoVars         []*VarExpr
 	SelectStatement
 	Distinct bool
 	Exprs    SelectExprs
@@ -478,6 +485,10 @@ func (node *SelectClause) Format(ctx *FmtCtx) {
 				ctx.WriteByte(' ')
 			}
 		}
+	}
+	if node.AssignmentTarget != "" {
+		(&VarExpr{Name: node.AssignmentTarget}).Format(ctx)
+		ctx.WriteString(" := ")
 	}
 	node.Exprs.Format(ctx)
 	if len(node.IntoVars) > 0 {

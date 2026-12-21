@@ -35,7 +35,7 @@ func init() {
 		MinUpgradeVersion: "4.0.5",
 		UpgradeCluster:    versions.Yes,
 		UpgradeTenant:     versions.Yes,
-		VersionOffset:     12,
+		VersionOffset:     13,
 	}}
 }
 
