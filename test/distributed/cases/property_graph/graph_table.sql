@@ -160,6 +160,49 @@ select * from graph_table(ownership match (v is firm), (v is human) columns (v.n
 select * from graph_table(business match (p is person where p.id <= 2), (c is company) columns (p.id as id, c.name as name)) order by id, name;
 select * from graph_table(business match (p is person), (c is company) columns (count(*) as pairs));
 
+-- bounded quantifiers: one row per walk of each length
+select * from graph_table(org_graph match (e is person where e.name = 'Alice')-[is reports_to]->{2}(m is person) columns (e.id as id, m.name as manager)) order by id, manager;
+select e.id, m2.name as manager from employee e join employee m1 on m1.id = e.manager_id join employee m2 on m2.id = m1.manager_id where e.name = 'Alice' order by e.id, manager;
+select * from graph_table(org_graph match (e is person where e.id in (2, 8, 11))-[is reports_to]->{1,3}(m is person) columns (e.id as id, m.name as manager)) order by id, manager;
+select e.id, m.name as manager from employee e join employee m on m.id = e.manager_id where e.id in (2, 8, 11)
+    union all select e.id, m2.name from employee e join employee m1 on m1.id = e.manager_id join employee m2 on m2.id = m1.manager_id where e.id in (2, 8, 11)
+    union all select e.id, m3.name from employee e join employee m1 on m1.id = e.manager_id join employee m2 on m2.id = m1.manager_id join employee m3 on m3.id = m2.manager_id where e.id in (2, 8, 11)
+    order by id, manager;
+-- zero edges: both ends are the same vertex
+select * from graph_table(org_graph match (e is person where e.id in (2, 4))->{,1}(m is person) columns (e.id as id, m.id as manager_id)) order by id, manager_id;
+-- either direction, and edges of several tables in one walk
+select * from graph_table(org_graph match (a where a.name = 'Robin')-{2}(b) columns (b.id as id)) order by id;
+select * from graph_table(business match (p is person where p.id = 2)->{1,3}(x) columns (x.name as name)) order by name;
+-- the predicate of a quantified edge holds for every repetition
+select * from graph_table(business match (c is company)-[h is hires where h.since <= 2021]->{1,2}(p) columns (c.name as name, p.id as id)) order by name, id;
+-- hires leads from a company to a person: between two persons only the walk without an edge is left,
+-- and the predicate is still checked
+select * from graph_table(business match (a is person where a.id <= 2)-[h is hires where h.since > 2021]->{,1}(b is person) columns (a.id as a, b.id as b)) order by a;
+select * from graph_table(business match (a is person)-[h is hires where sum(h.since) > 0]->{,1}(b is person) columns (a.id as a, b.id as b));
+select * from graph_table(business match (a is company)-[h is hires where sum(h.since) > 0]->{,1}(b is person) columns (a.id as a, b.id as b));
+select * from graph_table(business match (a is person)-[h is hires where no_such_function(h.since)]->{,1}(b is person) columns (a.id as a, b.id as b));
+prepare hired from 'select * from graph_table(business match (c is company)-[h is hires where h.since <= ?]->{,2}(p) where p.id <= ? columns (c.name as name, p.id as id)) order by name, id';
+set @since = 2021, @most = 9;
+execute hired using @since, @most;
+set @since = 1900;
+execute hired using @since, @most;
+deallocate prepare hired;
+-- a quantified edge beside other paths
+select * from graph_table(org_graph match (a is person where a.id = 2)->{1,2}(m), (m)<-(b is person where b.id = 3) columns (m.name as manager));
+
+-- PATH_LENGTH is the number of edges of a path: fixed for a written-out path,
+-- and different for each walk of a quantified one
+select * from graph_table(org_graph match p = (e is person where e.id in (2, 8))->{,3}(m is person) columns (e.id as id, path_length(p) as edges, m.name as name)) order by id, edges;
+select * from graph_table(org_graph match p = (a where a.id = 2)->(b)->(c), q = (a) columns (path_length(p) as p, path_length(q) as q));
+select * from graph_table(org_graph match p = (e is person where e.id = 2)->{1,3}(m is person) where path_length(p) >= 2 columns (m.name as name)) order by name;
+select * from graph_table(org_graph match p = (e is person)->{1,2}(m is person) columns (max(path_length(p)) as longest, sum(path_length(p)) as edges, count(*) as walks));
+select * from graph_table(org_graph match p = (e is person where e.id = 2)->{1,3}(m is person) where exists (select 1 from employee x where x.id = path_length(p) + 4) columns (path_length(p) as edges, m.name as name)) order by edges;
+-- the closest common manager
+select a_id, b_id, name, edges from (
+    select *, row_number() over (partition by a_id, b_id order by edges) as rn from graph_table(org_graph
+        match p = (a is person where a.id in (2, 3))->{1,3}(m), q = (b is person where b.id = 6)->{,3}(m)
+        columns (a.id as a_id, b.id as b_id, m.name as name, path_length(p) + path_length(q) as edges)) g) t where rn = 1 order by a_id;
+
 -- prepared statements and views
 prepare managers from 'select * from graph_table(org_graph match (e is person where e.name = ?)-[is reports_to]->(m is person) columns (m.name as manager_name)) order by manager_name';
 set @who = 'Alice';
@@ -173,8 +216,11 @@ create view peers as select * from graph_table(org_graph match (a is person)-[is
 select * from peers order by a_id, b_id;
 
 -- constructs outside the supported subset are rejected by name
-select * from graph_table(org_graph match (a is person)-[is reports_to]->{2}(b is person) columns (b.name as name));
-select * from graph_table(org_graph match p = (a is person) columns (a.name as name));
+select * from graph_table(org_graph match (a is person)-[is reports_to]->*(b is person) columns (b.name as name));
+select * from graph_table(org_graph match (a is person)-[is reports_to]->{2,}(b is person) columns (b.name as name));
+select * from graph_table(org_graph match (a is person)-[is reports_to]->{1,11}(b is person) columns (b.name as name));
+select * from graph_table(org_graph match (a is person)-[e is reports_to]->{1,2}(b is person) columns (count(e.id) as edges));
+select * from graph_table(org_graph match p = (a is person) columns (p as name));
 select * from graph_table(org_graph match (a is person)-[is nosuch]->(b is person) columns (b.name as name));
 select * from graph_table(org_graph match (a is person) columns (a.nosuch as x));
 select * from graph_table(nosuch match (a is person) columns (a.name as name));

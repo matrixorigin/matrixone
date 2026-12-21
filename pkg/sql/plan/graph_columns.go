@@ -16,6 +16,8 @@ package plan
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -56,6 +58,7 @@ type graphSlotKind int
 const (
 	graphSlotValue  graphSlotKind = iota // the property value
 	graphSlotExists                      // PROPERTY_EXISTS
+	graphSlotLength                      // PATH_LENGTH; the variable is a path
 )
 
 type graphSlotKey struct {
@@ -92,20 +95,21 @@ func (p *graphPatternPlanner) planExprs(ctx context.Context) error {
 	plan := &graphExprPlan{names: names}
 	p.exprs = plan
 	elements := p.graphElements()
+	if err := p.placeStartFilters(ctx); err != nil {
+		return err
+	}
 	predicates := make([]tree.Expr, len(elements)+1)
 	for i, el := range elements {
-		if el.Where != nil {
+		if el.Where != nil && !p.startFilters[i].moved {
 			predicates[i] = el.Where.Expr
 		}
 	}
-	if g.Where != nil {
-		predicates[len(elements)] = g.Where.Expr
-	}
+	predicates[len(elements)] = p.where
 
 	// The probe leaves references unresolved: it rejects unsupported
 	// constructs by name and records names that generated tables and columns
 	// must avoid when binding subqueries.
-	probe := graphExprRewriter{ctx: ctx, variables: p.domains, values: graphProbeValues{}, reserved: make(map[string]bool)}
+	probe := graphExprRewriter{ctx: ctx, variables: p.domains, values: graphProbeValues{ctx: ctx, paths: p.paths}, reserved: make(map[string]bool)}
 	plan.deferPredicate = make([]bool, len(predicates))
 	for i, e := range predicates {
 		if e == nil {
@@ -114,6 +118,11 @@ func (p *graphPatternPlanner) planExprs(ctx context.Context) error {
 		probe.sawSubquery = false
 		if _, err := probe.rewriteGraphExpr(e); err != nil {
 			return err
+		}
+		if i < len(p.positions) && p.positions[i].repeated {
+			if err := p.checkRepeatedPredicate(ctx, i, elements[i], probe.sawSubquery); err != nil {
+				return err
+			}
 		}
 		plan.deferPredicate[i] = probe.sawSubquery
 		plan.deferred = plan.deferred || probe.sawSubquery
@@ -166,6 +175,47 @@ func (p *graphPatternPlanner) planExprs(ctx context.Context) error {
 		plan.placeholder = plan.uniqueName("graph_match")
 	}
 	return nil
+}
+
+// checkRepeatedPredicate validates the predicate of a quantified edge, which
+// holds for every repetition. The branches evaluate it, and none does when only
+// zero repetitions match, so it is also bound here, as the WHERE clause of a
+// query over one of the edge tables. Nothing of that enters the plan. A
+// subquery would be evaluated over the union of branches, where the repetitions
+// have no names.
+func (p *graphPatternPlanner) checkRepeatedPredicate(ctx context.Context, position int, el tree.GraphElement, subquery bool) error {
+	if subquery {
+		return moerr.NewNotSupported(ctx, "GRAPH_TABLE subquery in the predicate of a quantified edge pattern")
+	}
+	scope := newGraphScope(p.domains)
+	where := NewBindContext(p.builder, p.ctx)
+	where.binder = NewWhereBinder(p.builder, where)
+	if el.Variable != nil {
+		name := el.Variable.Compare()
+		table := &GraphElementTable{}
+		if edges := p.positions[position].edges; len(edges) > 0 {
+			table = &edges[0].GraphElementTable
+		}
+		scope.vars[name] = graphVariable{domain: p.domains[name], alias: name, table: table}
+
+		columns := slices.Sorted(maps.Keys(table.columns))
+		types := make([]*Type, len(columns))
+		for i, column := range columns {
+			typ := table.columns[column].typ
+			types[i] = &typ
+		}
+		binding := NewBinding(p.builder.genNewBindTag(), -1, p.database, name, 0, columns,
+			make([]bool, len(columns)), types, false, make([]string, len(columns)))
+		where.bindings = append(where.bindings, binding)
+		where.bindingByTag[binding.tag] = binding
+		where.bindingByTable[name] = binding
+	}
+	expr, err := scope.rewrite(ctx, el.Where.Expr)
+	if err != nil {
+		return err
+	}
+	_, err = splitAndBindCondition(expr, NoAlias, where)
+	return err
 }
 
 // graphOutputNames names the COLUMNS items. An item without AS gets the name
@@ -221,6 +271,9 @@ func (plan *graphExprPlan) slotValues(ctx context.Context, p *graphPatternPlanne
 
 func (v graphSlotValues) domain(variable string) (*graphVariableDomain, error) {
 	domain, declared := v.planner.domains[variable]
+	if declared && domain.repeated {
+		return nil, graphRepeatedVariableError(v.ctx, variable)
+	}
 	if declared && v.restricted && variable != v.local {
 		return nil, moerr.NewNotSupportedf(v.ctx, "GRAPH_TABLE element predicate referencing another element's variable %s", variable)
 	}
@@ -256,6 +309,13 @@ func (v graphSlotValues) propertyExists(variable, property string) (tree.Expr, e
 	return v.plan.slot(graphSlotKey{kind: graphSlotExists, variable: variable, property: property}), nil
 }
 
+func (v graphSlotValues) pathLength(path string) (tree.Expr, error) {
+	if v.restricted {
+		return nil, graphElementPathError(v.ctx, path)
+	}
+	return v.plan.slot(graphSlotKey{kind: graphSlotLength, variable: path}), nil
+}
+
 func (v graphSlotValues) matchNumber() (tree.Expr, error) {
 	return graphColumn(v.plan.alias, v.plan.matchNumber), nil
 }
@@ -273,8 +333,11 @@ func (plan *graphExprPlan) slot(key graphSlotKey) tree.Expr {
 // Name the slot after its expression when that name is available.
 func (plan *graphExprPlan) slotName(key graphSlotKey) string {
 	base := key.variable + "." + key.property
-	if key.kind == graphSlotExists {
+	switch key.kind {
+	case graphSlotExists:
 		base = "property_exists(" + key.variable + ", " + key.property + ")"
+	case graphSlotLength:
+		base = "path_length(" + key.variable + ")"
 	}
 	return plan.uniqueName(base)
 }
@@ -309,6 +372,8 @@ func (plan *graphExprPlan) branchColumns(ctx context.Context, scope graphScope, 
 		switch slot.key.kind {
 		case graphSlotExists:
 			expr, err = scope.propertyExists(ctx, slot.key.variable, slot.key.property)
+		case graphSlotLength:
+			expr = scope.lengths[slot.key.variable]
 		default:
 			ref := tree.NewUnresolvedName(tree.NewCStr(slot.key.variable, 1), tree.NewCStr(slot.key.property, 1))
 			expr, err = scope.property(ctx, ref)

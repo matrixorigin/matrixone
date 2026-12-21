@@ -590,6 +590,29 @@ func (ctr *container) cleanBatch(proc *process.Process) {
 	ctr.freeRightRowsMatched(proc)
 }
 
+// newRightRowsMatched replaces the bitmap of matched build rows with an empty
+// one for the current build. Each probe worker keeps its own, as large as the
+// build, and those of workers that are done wait for the merger: they count
+// against the statement's memory.
+func (ctr *container) newRightRowsMatched(hashJoin *HashJoin, proc *process.Process) (err error) {
+	ctr.rightRowsMatched.Free()
+	ctr.rightRowsMatched = nil
+	mp := proc.Mp()
+	if hashJoin.allocationAccount != nil {
+		mp, err = mp.WithAccount(
+			hashJoin.allocationAccount,
+			mpool.AllocationOwnerHashBuild,
+			hashJoinAllocationSiteMatchedRows,
+			mpool.AllocationCapacityClassDefault,
+		)
+		if err != nil {
+			return err
+		}
+	}
+	ctr.rightRowsMatched, err = colexec.NewRowBitmap(ctr.rightRowCnt, mp)
+	return err
+}
+
 func (ctr *container) freeRightRowsMatched(proc *process.Process) {
 	ctr.rightRowsMatched.Free()
 	ctr.rightRowsMatched = nil

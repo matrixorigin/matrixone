@@ -311,6 +311,114 @@ select * from graph_table(business match (p is person where p.id <= 2), (c is co
 select * from graph_table(business match (p is person), (c is company) columns (count(*) as pairs));
 ➤ pairs[-5,64,0]  𝄀
 22
+select * from graph_table(org_graph match (e is person where e.name = 'Alice')-[is reports_to]->{2}(m is person) columns (e.id as id, m.name as manager)) order by id, manager;
+➤ id[-5,64,0]  ¦  manager[12,32,0]  𝄀
+2  ¦  Dana  𝄀
+3  ¦  Dana  𝄀
+8  ¦  Pat
+select e.id, m2.name as manager from employee e join employee m1 on m1.id = e.manager_id join employee m2 on m2.id = m1.manager_id where e.name = 'Alice' order by e.id, manager;
+➤ id[-5,64,0]  ¦  manager[12,32,0]  𝄀
+2  ¦  Dana  𝄀
+3  ¦  Dana  𝄀
+8  ¦  Pat
+select * from graph_table(org_graph match (e is person where e.id in (2, 8, 11))-[is reports_to]->{1,3}(m is person) columns (e.id as id, m.name as manager)) order by id, manager;
+➤ id[-5,64,0]  ¦  manager[12,32,0]  𝄀
+2  ¦  Dana  𝄀
+2  ¦  Lee  𝄀
+2  ¦  Robin  𝄀
+8  ¦  Kim  𝄀
+8  ¦  Pat  𝄀
+11  ¦  Sol  𝄀
+11  ¦  Sol  𝄀
+11  ¦  Sol
+select e.id, m.name as manager from employee e join employee m on m.id = e.manager_id where e.id in (2, 8, 11)
+union all select e.id, m2.name from employee e join employee m1 on m1.id = e.manager_id join employee m2 on m2.id = m1.manager_id where e.id in (2, 8, 11)
+union all select e.id, m3.name from employee e join employee m1 on m1.id = e.manager_id join employee m2 on m2.id = m1.manager_id join employee m3 on m3.id = m2.manager_id where e.id in (2, 8, 11)
+order by id, manager;
+➤ id[-5,64,0]  ¦  manager[12,32,0]  𝄀
+2  ¦  Dana  𝄀
+2  ¦  Lee  𝄀
+2  ¦  Robin  𝄀
+8  ¦  Kim  𝄀
+8  ¦  Pat  𝄀
+11  ¦  Sol  𝄀
+11  ¦  Sol  𝄀
+11  ¦  Sol
+select * from graph_table(org_graph match (e is person where e.id in (2, 4))->{,1}(m is person) columns (e.id as id, m.id as manager_id)) order by id, manager_id;
+➤ id[-5,64,0]  ¦  manager_id[-5,64,0]  𝄀
+2  ¦  1  𝄀
+2  ¦  2  𝄀
+4  ¦  4
+select * from graph_table(org_graph match (a where a.name = 'Robin')-{2}(b) columns (b.id as id)) order by id;
+➤ id[-5,64,0]  𝄀
+1  𝄀
+1  𝄀
+1  𝄀
+7
+select * from graph_table(business match (p is person where p.id = 2)->{1,3}(x) columns (x.name as name)) order by name;
+➤ name[12,32,0]  𝄀
+Acme  𝄀
+Acme  𝄀
+Alice  𝄀
+Pat
+select * from graph_table(business match (c is company)-[h is hires where h.since <= 2021]->{1,2}(p) columns (c.name as name, p.id as id)) order by name, id;
+➤ name[12,32,0]  ¦  id[-5,64,0]  𝄀
+Acme  ¦  2  𝄀
+Globex  ¦  2
+select * from graph_table(business match (a is person where a.id <= 2)-[h is hires where h.since > 2021]->{,1}(b is person) columns (a.id as a, b.id as b)) order by a;
+➤ a[-5,64,0]  ¦  b[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2
+select * from graph_table(business match (a is person)-[h is hires where sum(h.since) > 0]->{,1}(b is person) columns (a.id as a, b.id as b));
+SQL syntax error: aggregate function sum not allowed in WHERE clause
+select * from graph_table(business match (a is company)-[h is hires where sum(h.since) > 0]->{,1}(b is person) columns (a.id as a, b.id as b));
+SQL syntax error: aggregate function sum not allowed in WHERE clause
+select * from graph_table(business match (a is person)-[h is hires where no_such_function(h.since)]->{,1}(b is person) columns (a.id as a, b.id as b));
+not supported: function or operator 'no_such_function'
+prepare hired from 'select * from graph_table(business match (c is company)-[h is hires where h.since <= ?]->{,2}(p) where p.id <= ? columns (c.name as name, p.id as id)) order by name, id';
+set @since = 2021, @most = 9;
+execute hired using @since, @most;
+➤ name[12,32,0]  ¦  id[-5,64,0]  𝄀
+Acme  ¦  2  𝄀
+Globex  ¦  2
+set @since = 1900;
+execute hired using @since, @most;
+➤ name[12,32,0]  ¦  id[-5,64,0]
+deallocate prepare hired;
+select * from graph_table(org_graph match (a is person where a.id = 2)->{1,2}(m), (m)<-(b is person where b.id = 3) columns (m.name as manager));
+➤ manager[12,32,0]  𝄀
+Robin
+select * from graph_table(org_graph match p = (e is person where e.id in (2, 8))->{,3}(m is person) columns (e.id as id, path_length(p) as edges, m.name as name)) order by id, edges;
+➤ id[-5,64,0]  ¦  edges[-5,64,0]  ¦  name[12,32,0]  𝄀
+2  ¦  0  ¦  Alice  𝄀
+2  ¦  1  ¦  Robin  𝄀
+2  ¦  2  ¦  Dana  𝄀
+2  ¦  3  ¦  Lee  𝄀
+8  ¦  0  ¦  Alice  𝄀
+8  ¦  1  ¦  Kim  𝄀
+8  ¦  2  ¦  Pat
+select * from graph_table(org_graph match p = (a where a.id = 2)->(b)->(c), q = (a) columns (path_length(p) as p, path_length(q) as q));
+➤ p[-5,64,0]  ¦  q[-5,64,0]  𝄀
+2  ¦  0
+select * from graph_table(org_graph match p = (e is person where e.id = 2)->{1,3}(m is person) where path_length(p) >= 2 columns (m.name as name)) order by name;
+➤ name[12,32,0]  𝄀
+Dana  𝄀
+Lee
+select * from graph_table(org_graph match p = (e is person)->{1,2}(m is person) columns (max(path_length(p)) as longest, sum(path_length(p)) as edges, count(*) as walks));
+➤ longest[-5,64,0]  ¦  edges[3,38,0]  ¦  walks[-5,64,0]  𝄀
+2  ¦  17  ¦  12
+select * from graph_table(org_graph match p = (e is person where e.id = 2)->{1,3}(m is person) where exists (select 1 from employee x where x.id = path_length(p) + 4) columns (path_length(p) as edges, m.name as name)) order by edges;
+➤ edges[-5,64,0]  ¦  name[12,32,0]  𝄀
+1  ¦  Robin  𝄀
+2  ¦  Dana  𝄀
+3  ¦  Lee
+select a_id, b_id, name, edges from (
+select *, row_number() over (partition by a_id, b_id order by edges) as rn from graph_table(org_graph
+match p = (a is person where a.id in (2, 3))->{1,3}(m), q = (b is person where b.id = 6)->{,3}(m)
+columns (a.id as a_id, b.id as b_id, m.name as name, path_length(p) + path_length(q) as edges)) g) t where rn = 1 order by a_id;
+➤ a_id[-5,64,0]  ¦  b_id[-5,64,0]  ¦  name[12,32,0]  ¦  edges[-5,3,0]  𝄀
+2  ¦  6  ¦  Dana  ¦  2  𝄀
+3  ¦  6  ¦  Dana  ¦  2
 prepare managers from 'select * from graph_table(org_graph match (e is person where e.name = ?)-[is reports_to]->(m is person) columns (m.name as manager_name)) order by manager_name';
 set @who = 'Alice';
 execute managers using @who;
@@ -333,10 +441,16 @@ create view peers as select * from graph_table(org_graph match (a is person)-[is
 select * from peers order by a_id, b_id;
 ➤ a_id[-5,64,0]  ¦  b_id[-5,64,0]  ¦  manager[12,32,0]  𝄀
 2  ¦  3  ¦  Robin
-select * from graph_table(org_graph match (a is person)-[is reports_to]->{2}(b is person) columns (b.name as name));
-not supported: GRAPH_TABLE quantified edge patterns
-select * from graph_table(org_graph match p = (a is person) columns (a.name as name));
-not supported: GRAPH_TABLE path variables
+select * from graph_table(org_graph match (a is person)-[is reports_to]->*(b is person) columns (b.name as name));
+not supported: GRAPH_TABLE quantifier * without an upper bound needs ANY SHORTEST: a cycle has infinitely many walks
+select * from graph_table(org_graph match (a is person)-[is reports_to]->{2,}(b is person) columns (b.name as name));
+not supported: GRAPH_TABLE quantifier {2,} without an upper bound needs ANY SHORTEST: a cycle has infinitely many walks
+select * from graph_table(org_graph match (a is person)-[is reports_to]->{1,11}(b is person) columns (b.name as name));
+not supported: GRAPH_TABLE quantifier {1,11}: the upper bound must be at most 10
+select * from graph_table(org_graph match (a is person)-[e is reports_to]->{1,2}(b is person) columns (count(e.id) as edges));
+not supported: GRAPH_TABLE reference to e outside its quantified edge pattern
+select * from graph_table(org_graph match p = (a is person) columns (p as name));
+invalid input: GRAPH_TABLE property reference p must be qualified by a graph variable
 select * from graph_table(org_graph match (a is person)-[is nosuch]->(b is person) columns (b.name as name));
 invalid input: unknown edge label nosuch
 select * from graph_table(org_graph match (a is person) columns (a.nosuch as x));

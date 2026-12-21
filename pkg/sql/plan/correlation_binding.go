@@ -530,6 +530,9 @@ func (builder *QueryBuilder) createDependentQuery() (*Query, error) {
 		}
 	}
 	builder.sinkColRef = sinkColRef
+	if err := builder.remapRecursiveDedupKeys(sinkColRef); err != nil {
+		return nil, err
+	}
 	for id := range builder.positionalSinkScans {
 		n := q.Nodes[id]
 		if n.NodeType != plan.Node_SINK_SCAN || len(n.SourceStep) == 0 {

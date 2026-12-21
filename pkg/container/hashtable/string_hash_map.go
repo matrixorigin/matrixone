@@ -17,6 +17,7 @@ package hashtable
 import (
 	"bytes"
 	"io"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -48,6 +49,10 @@ type StringHashMap struct {
 	// hugePages maps cell blocks that fill whole huge pages on them; see
 	// UseHugePages.
 	hugePages bool
+
+	// filter is built by a reader, see FilteredLookups.
+	filter      atomic.Pointer[missFilter]
+	filterTried atomic.Bool
 }
 
 var (
@@ -73,6 +78,7 @@ func (ht *StringHashMap) cellAt(index uint64) *StringHashMapCell {
 }
 
 func (ht *StringHashMap) Free() {
+	ht.freeMissFilter()
 	ht.freeCells(ht.cells)
 	ht.cells = nil
 	ht.account = nil
@@ -229,6 +235,21 @@ func (ht *StringHashMap) InsertStringBatchWithRing(zValues []int64, states [][3]
 
 	BytesBatchGenHashStates(&keys[0], &states[0], len(keys))
 	ht.insertStates(zValues, states[:len(keys)], values)
+	return nil
+}
+
+// InsertHashStates inserts keys given by their hash states, as the batch
+// inserts do after hashing, without the rows whose zValue is 0; nil zValues
+// insert all. The caller vouches that equal keys have equal states, different
+// keys different ones, and that the first word spreads them.
+func (ht *StringHashMap) InsertHashStates(zValues []int64, states [][3]uint64, values []uint64) error {
+	if len(states) == 0 {
+		return nil
+	}
+	if err := ht.ResizeOnDemand(uint64(len(states))); err != nil {
+		return err
+	}
+	ht.insertStates(zValues, states, values)
 	return nil
 }
 
@@ -467,6 +488,17 @@ func (ht *StringHashMap) prefetchProbeGroup(states [][3]uint64) {
 		addrs[i] = uintptr(unsafe.Pointer(ht.cellAt(states[i][0] & ht.cellCntMask)))
 	}
 	ht.mp.Prefetch(addrs[:len(states)])
+}
+
+// prefetchProbeRows is prefetchProbeGroup for the given rows of states.
+//
+//go:noinline
+func (ht *StringHashMap) prefetchProbeRows(states [][3]uint64, rows []uint16) {
+	var addrs [probeGroup]uintptr
+	for i, row := range rows {
+		addrs[i] = uintptr(unsafe.Pointer(ht.cellAt(states[row][0] & ht.cellCntMask)))
+	}
+	ht.mp.Prefetch(addrs[:len(rows)])
 }
 
 func (ht *StringHashMap) findCell(state *[3]uint64) *StringHashMapCell {

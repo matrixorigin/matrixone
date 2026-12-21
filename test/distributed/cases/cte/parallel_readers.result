@@ -1,0 +1,300 @@
+drop database if exists cte_parallel_readers;
+create database cte_parallel_readers;
+use cte_parallel_readers;
+create table t (id int primary key, k int, v int, s varchar(60));
+insert into t select result, result % 1000, result % 97, concat('value ', result % 5000, ' ', repeat('x', result % 40)) from generate_series(1, 1000000) g;
+analyze table t;
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+cte_parallel_readers.t  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  4  ¦  1000000  ¦  1  ¦  300192  ¦  127  ¦  156699600  ¦  OK  ¦  q=3/10
+explain with x as (select id, k, v, s from t where v < 90) select count(*), sum(a.id), sum(b.c) from x a join (select k, count(*) c from x group by k) b on a.k = b.k;
+-- @regex("Sink Scan", true)
+➤ AP QUERY PLAN ON ONE CN(18 core)[12,-1,0]  𝄀
+Plan 0:  𝄀
+Sink  𝄀
+  ->  Project  𝄀
+        ->  Table Scan on cte_parallel_readers.t  𝄀
+              Filter Cond: (t.v < 90)  𝄀
+              Block Filter Cond: (t.v < 90)  𝄀
+Plan 1:  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: starcount(1), sum(a.id), sum(count(*))  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (a.k = x.k)  𝄀
+              ->  Aggregate  𝄀
+                    Group Key: x.k  𝄀
+                    Aggregate Functions: starcount(1)  𝄀
+                    ->  Sink Scan  𝄀
+                          DataSource: Plan 0  𝄀
+              ->  Sink Scan  𝄀
+                    DataSource: Plan 0
+explain phyplan with x as (select id, k, v, s from t where v < 90) select count(*), sum(a.id), sum(b.c) from x a join (select k, count(*) c from x group by k) b on a.k = b.k;
+-- @regex("(?s)Magic: Merge, mcpu: ([2-9]|[1-9][0-9]+),.*Magic: Merge, mcpu: ([2-9]|[1-9][0-9]+),", true)
+➤ ap query phyplan on one cn(18 core)[12,-1,0]  𝄀
+Scope 1 (Magic: Merge, mcpu: 1, Receiver: [3])  𝄀
+  Pipeline: └── output  𝄀
+                └── projection  𝄀
+                    └── group  𝄀
+                        └── hash join  𝄀
+                            └── merge group  𝄀
+                                └── merge  𝄀
+  PreScopes: {  𝄀
+    Scope 1 (Magic: Merge, mcpu: 8, Receiver: [0])  𝄀
+      Pipeline: └── connect to MergeReceiver [3]  𝄀
+                    └── group  𝄀
+                        └── projection  𝄀
+                            └── merge  𝄀
+      PreScopes: {  𝄀
+        Scope 1 (Magic: Normal, mcpu: 0, Receiver: [])  𝄀
+          PreScopes: {  𝄀
+            Scope 1 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              Pipeline: └── connect to MergeReceiver [3]  𝄀
+                            └── group  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+            Scope 2 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              Pipeline: └── connect to MergeReceiver [3]  𝄀
+                            └── group  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+            Scope 3 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              Pipeline: └── connect to MergeReceiver [3]  𝄀
+                            └── group  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+            Scope 4 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              Pipeline: └── connect to MergeReceiver [3]  𝄀
+                            └── group  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+            Scope 5 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              Pipeline: └── connect to MergeReceiver [3]  𝄀
+                            └── group  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+            Scope 6 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              Pipeline: └── connect to MergeReceiver [3]  𝄀
+                            └── group  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+            Scope 7 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              Pipeline: └── connect to MergeReceiver [3]  𝄀
+                            └── group  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+            Scope 8 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              Pipeline: └── connect to MergeReceiver [3]  𝄀
+                            └── group  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+          }  𝄀
+      }  𝄀
+    Scope 2 (Magic: Merge, mcpu: 1, Receiver: [2])  𝄀
+      Pipeline: └── hash build  𝄀
+                    └── merge  𝄀
+      PreScopes: {  𝄀
+        Scope 1 (Magic: Merge, mcpu: 8, Receiver: [1])  𝄀
+          Pipeline: └── connect to MergeReceiver [2]  𝄀
+                        └── projection  𝄀
+                            └── merge  𝄀
+          PreScopes: {  𝄀
+            Scope 1 (Magic: Normal, mcpu: 0, Receiver: [])  𝄀
+              PreScopes: {  𝄀
+                Scope 1 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+                  Pipeline: └── connect to MergeReceiver [2]  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+                Scope 2 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+                  Pipeline: └── connect to MergeReceiver [2]  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+                Scope 3 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+                  Pipeline: └── connect to MergeReceiver [2]  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+                Scope 4 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+                  Pipeline: └── connect to MergeReceiver [2]  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+                Scope 5 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+                  Pipeline: └── connect to MergeReceiver [2]  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+                Scope 6 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+                  Pipeline: └── connect to MergeReceiver [2]  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+                Scope 7 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+                  Pipeline: └── connect to MergeReceiver [2]  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+                Scope 8 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+                  Pipeline: └── connect to MergeReceiver [2]  𝄀
+                                └── projection  𝄀
+                                    └── merge  𝄀
+              }  𝄀
+          }  𝄀
+      }  𝄀
+  }  𝄀
+Scope 2 (Magic: Merge, mcpu: 1, Receiver: [4])  𝄀
+  Pipeline: └── dispatch to all of MergeReceiver [0, 1]  𝄀
+                └── merge  𝄀
+  PreScopes: {  𝄀
+    Scope 1 (Magic: Remote, mcpu: 8, Receiver: [])  𝄀
+      DataSource: cte_parallel_readers.t[id k v]  𝄀
+      Pipeline: └── connect to MergeReceiver [4]  𝄀
+                    └── projection  𝄀
+                        └── tablescan  𝄀
+      PreScopes: {  𝄀
+        Scope 1 (Magic: Normal, mcpu: 0, Receiver: [])  𝄀
+          PreScopes: {  𝄀
+            Scope 1 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              DataSource: cte_parallel_readers.t[id k v]  𝄀
+              Pipeline: └── connect to MergeReceiver [4]  𝄀
+                            └── projection  𝄀
+                                └── tablescan  𝄀
+            Scope 2 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              DataSource: cte_parallel_readers.t[id k v]  𝄀
+              Pipeline: └── connect to MergeReceiver [4]  𝄀
+                            └── projection  𝄀
+                                └── tablescan  𝄀
+            Scope 3 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              DataSource: cte_parallel_readers.t[id k v]  𝄀
+              Pipeline: └── connect to MergeReceiver [4]  𝄀
+                            └── projection  𝄀
+                                └── tablescan  𝄀
+            Scope 4 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              DataSource: cte_parallel_readers.t[id k v]  𝄀
+              Pipeline: └── connect to MergeReceiver [4]  𝄀
+                            └── projection  𝄀
+                                └── tablescan  𝄀
+            Scope 5 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              DataSource: cte_parallel_readers.t[id k v]  𝄀
+              Pipeline: └── connect to MergeReceiver [4]  𝄀
+                            └── projection  𝄀
+                                └── tablescan  𝄀
+            Scope 6 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              DataSource: cte_parallel_readers.t[id k v]  𝄀
+              Pipeline: └── connect to MergeReceiver [4]  𝄀
+                            └── projection  𝄀
+                                └── tablescan  𝄀
+            Scope 7 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              DataSource: cte_parallel_readers.t[id k v]  𝄀
+              Pipeline: └── connect to MergeReceiver [4]  𝄀
+                            └── projection  𝄀
+                                └── tablescan  𝄀
+            Scope 8 (Magic: Normal, mcpu: 1, Receiver: [])  𝄀
+              DataSource: cte_parallel_readers.t[id k v]  𝄀
+              Pipeline: └── connect to MergeReceiver [4]  𝄀
+                            └── projection  𝄀
+                                └── tablescan  𝄀
+          }  𝄀
+      }  𝄀
+  }
+with x as (select id, k, v, s from t where v < 90) select count(*), sum(a.id), sum(b.c) from x a join (select k, count(*) c from x group by k) b on a.k = b.k;
+➤ count(*)[-5,64,0]  ¦  sum(a.id)[3,32,0]  ¦  sum(b.c)[3,38,0]  𝄀
+927837  ¦  463916762947  ¦  860881635
+with x as (select id, k, v, s from t where v < 90) select a.id, a.s, b.m from x a join (select k, max(v) m from x group by k) b on a.k = b.k and a.v = b.m order by a.s desc, a.id limit 3;
+➤ id[4,32,0]  ¦  s[12,60,0]  ¦  m[4,32,0]  𝄀
+390999  ¦  value 999 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  ¦  89  𝄀
+875999  ¦  value 999 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  ¦  89  𝄀
+445998  ¦  value 998 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  ¦  89
+with x as (select id, k, v, s from t where v < 90) select count(*) from (select id from x limit 10) a, (select count(*) c from x) b where b.c > 10;
+➤ count(*)[-5,64,0]  𝄀
+10
+with x as (select id, k, v, s from t where v < 90) select count(*) from x a where a.v = (select max(v) from x) and not exists (select 1 from x c where c.id = a.id + 97);
+➤ count(*)[-5,64,0]  𝄀
+1
+with x as (select k, v, count(*) c from t group by k, v) select count(*), sum(a.c), min(b.c), max(b.c) from x a join x b on a.k = b.k and a.v = b.v;
+➤ count(*)[-5,64,0]  ¦  sum(a.c)[3,38,0]  ¦  min(b.c)[-5,64,0]  ¦  max(b.c)[-5,64,0]  𝄀
+97000  ¦  1000000  ¦  10  ¦  11
+explain with x as (select id, uuid() u from t where v < 90) select count(*), count(a.id), count(b.m) from x a full outer join (select min(id) m from x) b on a.id < b.m;
+-- @regex("Sink Scan", true)
+➤ AP QUERY PLAN ON ONE CN(18 core)[12,-1,0]  𝄀
+Plan 0:  𝄀
+Sink  𝄀
+  ->  Project  𝄀
+        ->  Project  𝄀
+              ->  Table Scan on cte_parallel_readers.t  𝄀
+                    Filter Cond: (t.v < 90)  𝄀
+                    Block Filter Cond: (t.v < 90)  𝄀
+Plan 1:  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: starcount(1), count(#[0,0]), count(min(x.id))  𝄀
+        ->  Join  𝄀
+              Join Type: FULL OUTER  𝄀
+              Join Cond: (#[0,0] < min(x.id))  𝄀
+              ->  Sink Scan  𝄀
+                    DataSource: Plan 0  𝄀
+              ->  Aggregate  𝄀
+                    Aggregate Functions: min(#[0,0])  𝄀
+                    ->  Sink Scan  𝄀
+                          DataSource: Plan 0
+with x as (select id, uuid() u from t where v < 90) select count(*), count(a.id), count(b.m), max(a.w) from (select id, sum(id) over () w from x) a full outer join (select min(id) m from x) b on a.id < b.m;
+➤ count(*)[-5,64,0]  ¦  count(a.id)[-5,64,0]  ¦  count(b.m)[-5,64,0]  ¦  max(a.w)[3,32,0]  𝄀
+927838  ¦  927837  ¦  1  ¦  463916762947
+with x as (select id, uuid() u from t where v < 90) select count(*), count(a.id), count(b.m) from (select id, count(*) c from x group by id) a full outer join (select min(id) m from x) b on a.id < b.m;
+➤ count(*)[-5,64,0]  ¦  count(a.id)[-5,64,0]  ¦  count(b.m)[-5,64,0]  𝄀
+927838  ¦  927837  ¦  1
+with x as (select id, uuid() u from t where v < 90) select count(*), count(a.id), count(b.m) from x a full outer join (select min(id) m from x) b on a.id < b.m;
+➤ count(*)[-5,64,0]  ¦  count(a.id)[-5,64,0]  ¦  count(b.m)[-5,64,0]  𝄀
+927838  ¦  927837  ¦  1
+prepare p from 'with x as (select id, k, uuid() u from t where v < ?) select count(*), sum(a.id), sum(b.c) from x a join (select k, count(*) c from x group by k) b on a.k = b.k';
+set @v = 90;
+execute p using @v;
+➤ count(*)[-5,64,0]  ¦  sum(a.id)[3,32,0]  ¦  sum(b.c)[3,38,0]  𝄀
+927837  ¦  463916762947  ¦  860881635
+execute p using @v;
+➤ count(*)[-5,64,0]  ¦  sum(a.id)[3,32,0]  ¦  sum(b.c)[3,38,0]  𝄀
+927837  ¦  463916762947  ¦  860881635
+set @v = 3;
+execute p using @v;
+➤ count(*)[-5,64,0]  ¦  sum(a.id)[3,32,0]  ¦  sum(b.c)[3,38,0]  𝄀
+30929  ¦  15464613375  ¦  957019
+deallocate prepare p;
+explain with x as (select id, uuid() u, cast(if(id = 900000, 'x12', '12') as bigint) n from t) select count(*), sum(a.n), max(b.n) from x a join x b on a.id = b.id;
+-- @regex("Sink Scan", true)
+➤ AP QUERY PLAN ON ONE CN(18 core)[12,-1,0]  𝄀
+Plan 0:  𝄀
+Sink  𝄀
+  ->  Project  𝄀
+        ->  Project  𝄀
+              ->  Table Scan on cte_parallel_readers.t  𝄀
+Plan 1:  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: starcount(1), sum(#[0,0]), max(#[0,1])  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (#[0,0] = #[1,0])  𝄀
+              ->  Sink Scan  𝄀
+                    DataSource: Plan 0  𝄀
+              ->  Sink Scan  𝄀
+                    DataSource: Plan 0
+with x as (select id, uuid() u, cast(if(id = 900000, 'x12', '12') as bigint) n from t) select count(*), sum(a.n), max(b.n) from x a join x b on a.id = b.id;
+invalid argument cast to int, bad value x12
+with x as (select id, k, v, s from t where v < 90) select count(*), sum(a.id), sum(b.c) from x a join (select k, count(*) c from x group by k) b on a.k = b.k;
+➤ count(*)[-5,64,0]  ¦  sum(a.id)[3,32,0]  ¦  sum(b.c)[3,38,0]  𝄀
+927837  ¦  463916762947  ¦  860881635
+set optimizer_hints = 'sharedComputation=1';
+with x as (select id, k, v, s from t where v < 90) select count(*), sum(a.id), sum(b.c) from x a join (select k, count(*) c from x group by k) b on a.k = b.k;
+➤ count(*)[-5,64,0]  ¦  sum(a.id)[3,32,0]  ¦  sum(b.c)[3,38,0]  𝄀
+927837  ¦  463916762947  ¦  860881635
+with x as (select id, k, v, s from t where v < 90) select a.id, a.s, b.m from x a join (select k, max(v) m from x group by k) b on a.k = b.k and a.v = b.m order by a.s desc, a.id limit 3;
+➤ id[4,32,0]  ¦  s[12,60,0]  ¦  m[4,32,0]  𝄀
+390999  ¦  value 999 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  ¦  89  𝄀
+875999  ¦  value 999 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  ¦  89  𝄀
+445998  ¦  value 998 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  ¦  89
+with x as (select id, k, v, s from t where v < 90) select count(*) from (select id from x limit 10) a, (select count(*) c from x) b where b.c > 10;
+➤ count(*)[-5,64,0]  𝄀
+10
+with x as (select id, k, v, s from t where v < 90) select count(*) from x a where a.v = (select max(v) from x) and not exists (select 1 from x c where c.id = a.id + 97);
+➤ count(*)[-5,64,0]  𝄀
+1
+with x as (select k, v, count(*) c from t group by k, v) select count(*), sum(a.c), min(b.c), max(b.c) from x a join x b on a.k = b.k and a.v = b.v;
+➤ count(*)[-5,64,0]  ¦  sum(a.c)[3,38,0]  ¦  min(b.c)[-5,64,0]  ¦  max(b.c)[-5,64,0]  𝄀
+97000  ¦  1000000  ¦  10  ¦  11
+set optimizer_hints = '';
+drop database cte_parallel_readers;

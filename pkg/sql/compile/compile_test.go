@@ -3879,7 +3879,15 @@ func TestCompileLocalPreAggregationPhysicalSelection(t *testing.T) {
 					require.True(t, op.NeedEval)
 					require.Equal(t, int32(0), op.GroupBy[0].GetCol().ColPos)
 				}
-				require.Equal(t, tc.targets*int(tc.dop), ownerSlots)
+				targets := tc.targets
+				if tc.remoteSource {
+					targets++ // a source only starts below an owner on its own CN
+				}
+				require.Equal(t, targets*int(tc.dop), ownerSlots)
+				all := requireConnectedScopes(t, owners)
+				for _, input := range inputs {
+					require.Contains(t, all, input)
+				}
 			}
 			afterLocal, err := local.Marshal()
 			require.NoError(t, err)

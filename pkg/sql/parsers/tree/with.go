@@ -38,6 +38,12 @@ func (node *With) GetQueryType() string     { return QueryTypeDQL }
 type CTE struct {
 	Name *AliasClause
 	Stmt Statement
+
+	// DedupKeys holds the positions of the columns by which a recursive UNION
+	// DISTINCT compares rows; empty compares the whole row. The first row of a
+	// key is kept. Only the planner sets it, on CTEs it generates, and it is
+	// deliberately not formatted as SQL.
+	DedupKeys []int32
 }
 
 func (node *CTE) Format(ctx *FmtCtx) {

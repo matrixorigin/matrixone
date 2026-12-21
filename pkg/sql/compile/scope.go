@@ -1144,6 +1144,10 @@ func (s *Scope) ParallelRun(c *Compile) (err error) {
 	case s.IsTbFunc:
 		parallelScope, err = buildLoadParallelRun(s, c)
 
+	// probability 4: several workers read one materialized sink.
+	case s.NodeInfo.Mcpu > 1 && s.materializedSinkScan() != nil:
+		parallelScope, err = buildMaterializedScanParallelRun(s, c)
+
 	// others.
 	default:
 		parallelScope, err = s, nil
@@ -1178,6 +1182,22 @@ func buildLoadParallelRun(s *Scope, c *Compile) (*Scope, error) {
 		}
 	}
 	if err := c.attachRuntimeAllocationOwners([]*Scope{ms}); err != nil {
+		s.discardParallelGeneration(ms)
+		return nil, err
+	}
+	return ms, nil
+}
+
+// buildMaterializedScanParallelRun lets every worker take the next batch of the
+// materialized source that no other worker has taken.
+func buildMaterializedScanParallelRun(s *Scope, c *Compile) (*Scope, error) {
+	scan := s.materializedSinkScan()
+	ms, _ := newParallelScope(s)
+	if err := c.attachRuntimeAllocationOwners([]*Scope{ms}); err != nil {
+		s.discardParallelGeneration(ms)
+		return nil, err
+	}
+	if err := scan.MaterializedSource.ShareReader(scan.MaterializedReaderID, s.NodeInfo.Mcpu); err != nil {
 		s.discardParallelGeneration(ms)
 		return nil, err
 	}
@@ -1522,6 +1542,18 @@ func (s *Scope) handleRuntimeFilters(c *Compile, runtimeFilters []receivedRuntim
 		return nil, nil
 	}
 	return append(runtimeInExprList, blockFilterList...), nil
+}
+
+// materializedSinkScan is the operator that feeds this pipeline from a
+// materialized source, or nil.
+func (s *Scope) materializedSinkScan() *merge.Merge {
+	if s == nil {
+		return nil
+	}
+	if op, ok := vm.GetLeafOp(s.RootOp).(*merge.Merge); ok && op.MaterializedSource != nil {
+		return op
+	}
+	return nil
 }
 
 func (s *Scope) isTableScan() bool {

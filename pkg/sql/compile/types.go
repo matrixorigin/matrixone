@@ -421,6 +421,9 @@ type Compile struct {
 	// cannot store.
 	productL2IgnoredOf    map[*plan.Node]*productl2.Ignored
 	materializedReaderIDs map[[2]int32]int
+	// serialSinkScans caches materializedScanIsSerial for the compiled query.
+	serialSinkScans   map[int32]bool
+	serialSinkScansOf *plan.Query
 
 	// cnLabel is the CN labels which is received from proxy when build connection.
 	cnLabel map[string]string
