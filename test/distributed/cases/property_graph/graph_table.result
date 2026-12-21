@@ -442,9 +442,9 @@ select * from peers order by a_id, b_id;
 ➤ a_id[-5,64,0]  ¦  b_id[-5,64,0]  ¦  manager[12,32,0]  𝄀
 2  ¦  3  ¦  Robin
 select * from graph_table(org_graph match (a is person)-[is reports_to]->*(b is person) columns (b.name as name));
-not supported: GRAPH_TABLE quantifier * without an upper bound: a cycle has infinitely many walks
+not supported: GRAPH_TABLE quantifier * without an upper bound needs ANY SHORTEST: a cycle has infinitely many walks
 select * from graph_table(org_graph match (a is person)-[is reports_to]->{2,}(b is person) columns (b.name as name));
-not supported: GRAPH_TABLE quantifier {2,} without an upper bound: a cycle has infinitely many walks
+not supported: GRAPH_TABLE quantifier {2,} without an upper bound needs ANY SHORTEST: a cycle has infinitely many walks
 select * from graph_table(org_graph match (a is person)-[is reports_to]->{1,11}(b is person) columns (b.name as name));
 not supported: GRAPH_TABLE quantifier {1,11}: the upper bound must be at most 10
 select * from graph_table(org_graph match (a is person)-[e is reports_to]->{1,2}(b is person) columns (count(e.id) as edges));

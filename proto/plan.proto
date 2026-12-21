@@ -1585,6 +1585,12 @@ message Node {
   // its recursive rounds without re-evaluating the declaration.
   bool invocation_shared_cte = 100;
 
+  // RECURSIVE_CTE with recursive_union_distinct only: positions, in the rows
+  // the source steps deliver, of the columns that identify a row. The first
+  // row of a key is kept and later rows of it are dropped, whatever their
+  // other columns hold. Empty compares the whole row.
+  repeated int32 recursive_dedup_key = 101;
+
   reserved "query_publication_output";
 
   // One-based index into Query.query_publication_references.
