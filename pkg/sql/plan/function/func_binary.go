@@ -7101,8 +7101,7 @@ func TimeDiffString(ivecs []*vector.Vector, result vector.FunctionResultWrapper,
 	expr2Param := vector.GenerateFunctionStrParameter(ivecs[1])
 	rs := vector.MustFunctionResult[types.Time](result)
 
-	scale := int32(6) // Use max scale for string inputs
-	rs.TempSetType(types.New(types.T_time, 0, scale))
+	const scale = int32(6) // Parse at full precision. Keep the result scale chosen by the binder.
 
 	for i := uint64(0); i < uint64(length); i++ {
 		if selectList != nil && selectList.Contains(i) {
