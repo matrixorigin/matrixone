@@ -29,7 +29,7 @@ func TestIvfPreSourceOwnsL2Range(t *testing.T) {
 	const probe = "[0,0]"
 	const part = 1
 	ivf := &ivfIndexContext{
-		pushdownEnabled: true, probesAllLists: true,
+		pushdownEnabled: true, nProbe: 2, totalLists: 2,
 		vecCtx:       &vectorSortContext{rankOption: &pb.RankOption{Mode: "pre"}},
 		origFuncName: metric.DistFn_L2Distance,
 		partPos:      part, partType: pb.Type{Id: int32(types.T_array_float32)},
@@ -54,11 +54,11 @@ func TestIvfPreSourceOwnsL2Range(t *testing.T) {
 	strict := makeDistFnFilter("<", ivf.origFuncName, 11, part, probe, f32Lit(2))
 	require.False(t, b.ivfPreSourceOwnsL2Range(ivf, []*pb.Expr{lower, strict}, bounds, false))
 	require.False(t, b.ivfPreSourceOwnsL2Range(ivf, producer, bounds, true))
-	ivf.probesAllLists = false
+	ivf.nProbe = 1
 	require.False(t, b.ivfPreSourceOwnsL2Range(ivf, producer, bounds, false))
 	ivf.params = "{}"
 	require.Equal(t, !gpumode.GpuMode, b.ivfPreSourceOwnsL2Range(ivf, producer, bounds, false))
-	ivf.probesAllLists = true
+	ivf.nProbe = 2
 	ivf.params = `{"quantization":"f16"}`
 	require.False(t, b.ivfPreSourceOwnsL2Range(ivf, producer, bounds, false))
 	ivf.params = "{}"
