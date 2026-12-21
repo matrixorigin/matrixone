@@ -26,6 +26,7 @@ import (
 	"github.com/lni/goutils/leaktest"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
@@ -1439,7 +1440,7 @@ func TestAbortScanDoesNotMarkRestartedGeneration(t *testing.T) {
 		current := restarted.(*txnOperator)
 		require.Same(t, old, current)
 
-		require.False(t, collected[0].markAborted())
+		require.False(t, collected[0].markAborted(nil))
 		require.False(t, txnMarkedAborted(current))
 		result, err := current.WriteAndCommit(ctx, []txn.TxnRequest{newTNRequest(1, 1)})
 		require.NoError(t, err)
@@ -2795,13 +2796,13 @@ func TestDirectAdmissionPublishedAfterAbortScanIsMarked(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("direct admission did not finish after resume")
 	}
-	require.NoError(t, result.err)
-	created := result.op
-	op := created.(*txnOperator)
-	require.True(t, txnMarkedAborted(op))
+	require.Error(t, result.err)
+	var abortErr *moerr.Error
+	require.ErrorAs(t, result.err, &abortErr)
+	require.Equal(t, moerr.ErrCannotCommitOnInvalidCN, abortErr.ErrorCode())
+	require.Nil(t, result.op)
 
 	require.NoError(t, active.Rollback(context.Background()))
-	require.NoError(t, created.Rollback(context.Background()))
 }
 
 func TestQueuedAdmissionPublishedAfterAbortScanIsMarked(t *testing.T) {
@@ -3075,11 +3076,206 @@ func TestMarkAllActiveTxnAbortedRetainsLatestObservation(t *testing.T) {
 	c := &txnClient{abortC: make(chan struct{}, 1)}
 	c.markAllActiveTxnAborted()
 	latest := time.Now().Add(time.Hour)
-	c.atomic.latestAbortAt.Store(&latest)
+	c.atomic.latestAbortObservation.Store(&abortObservation{at: latest})
 	c.markAllActiveTxnAborted()
 
 	require.Len(t, c.abortC, 1)
-	require.Equal(t, latest, *c.atomic.latestAbortAt.Load())
+	require.Equal(t, latest, c.atomic.latestAbortObservation.Load().at)
+}
+
+func TestMarkAbortedCancelsCauseAwareRunningSQL(t *testing.T) {
+	RunTxnTests(func(tc TxnClient, _ rpc.TxnSender) {
+		ctx, cancel := context.WithCancelCause(context.Background())
+		op, err := tc.New(context.Background(), timestamp.Timestamp{})
+		require.NoError(t, err)
+		operator := op.(*txnOperator)
+		token, err := operator.TryEnterRunSqlWithTokenAndSQLCause(cancel, "blocked sql")
+		require.NoError(t, err)
+		reason := moerr.NewCannotCommitOnInvalidCNNoCtx()
+		require.True(t, operator.markAbortedIfGeneration(
+			string(operator.reset.txnID), operator.reset.createAt, reason))
+		select {
+		case <-ctx.Done():
+			require.ErrorIs(t, context.Cause(ctx), reason)
+		case <-time.After(time.Second):
+			t.Fatal("running SQL was not canceled with the invalid-CN cause")
+		}
+		operator.ExitRunSqlWithToken(token)
+		_, err = operator.TryEnterRunSqlWithTokenAndSQLCause(nil, "after abort")
+		require.ErrorIs(t, err, reason)
+		require.ErrorIs(t, operator.checkStatus(false), reason)
+		require.NoError(t, operator.Rollback(context.Background()))
+	})
+}
+
+func TestLocallyAbortedClosedEventDoesNotStartSecondAbortWave(t *testing.T) {
+	runtime.SetupServiceBasedRuntime("", runtime.DefaultRuntime())
+	client := &txnClient{abortC: make(chan struct{}, 1)}
+	client.adjust()
+	client.mu.state = normal
+	op := &txnOperator{}
+	op.reset.txnID = []byte("txn2")
+	op.reset.createAt = time.Now()
+	op.mu.txn.ID = append([]byte(nil), op.reset.txnID...)
+	client.addActiveTxn(op)
+
+	err := moerr.NewCannotCommitOnInvalidCNNoCtx()
+	require.NoError(t, client.closeTxn(context.Background(), op, TxnEvent{
+		Txn:            txn.TxnMeta{ID: op.reset.txnID},
+		Err:            err,
+		LocallyAborted: true,
+	}, nil))
+	require.Empty(t, client.abortC)
+	require.Nil(t, client.atomic.latestAbortObservation.Load())
+}
+
+func TestAbortedCommitShortCircuitsWorkspaceAndDoesNotRollbackTwice(t *testing.T) {
+	RunTxnTests(func(tc TxnClient, _ rpc.TxnSender) {
+		op, err := tc.New(context.Background(), timestamp.Timestamp{})
+		require.NoError(t, err)
+		operator := op.(*txnOperator)
+		workspace := &trackingWorkspace{}
+		operator.AddWorkspace(workspace)
+		reason := moerr.NewCannotCommitOnInvalidCNNoCtx()
+		require.True(t, operator.markAbortedIfGeneration(
+			string(operator.reset.txnID), operator.reset.createAt, reason))
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_, err = operator.WriteAndCommit(ctx, nil)
+		require.ErrorIs(t, err, reason)
+		require.Zero(t, workspace.commitCount)
+		require.Equal(t, 1, workspace.rollbackCount)
+		_, err = operator.WriteAndCommit(ctx, nil)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnClosed))
+		require.Equal(t, 1, workspace.rollbackCount)
+	})
+}
+
+func TestReadOnlyTransactionIsExemptFromLocalAbort(t *testing.T) {
+	RunTxnTests(func(tc TxnClient, _ rpc.TxnSender) {
+		op, err := tc.New(context.Background(), timestamp.Timestamp{})
+		require.NoError(t, err)
+		operator := op.(*txnOperator)
+		operator.mu.Lock()
+		operator.opts.options = operator.opts.options.WithReadOnly()
+		operator.mu.Unlock()
+		ctx, cancel := context.WithCancelCause(context.Background())
+		defer cancel(nil)
+		token, err := operator.TryEnterRunSqlWithTokenAndSQLCause(cancel, "read only sql")
+		require.NoError(t, err)
+		require.False(t, operator.markAbortedIfGeneration(
+			string(operator.reset.txnID), operator.reset.createAt,
+			moerr.NewCannotCommitOnInvalidCNNoCtx()))
+		select {
+		case <-ctx.Done():
+			t.Fatal("read-only SQL was canceled by an invalid-CN observation")
+		default:
+		}
+		require.NoError(t, operator.checkStatus(false))
+		operator.ExitRunSqlWithToken(token)
+		require.NoError(t, operator.Rollback(context.Background()))
+	})
+}
+
+type blockingResumeLockService struct {
+	lockservice.LockService
+	entered chan struct{}
+	release chan struct{}
+	err     error
+}
+
+func (s *blockingResumeLockService) Resume() error {
+	close(s.entered)
+	<-s.release
+	return s.err
+}
+
+func (s *blockingResumeLockService) GetServiceID() string { return "test-service" }
+
+func TestAbortAdmissionWaitsForResumeBeforeOpeningNewTxn(t *testing.T) {
+	RunTxnTests(func(tc TxnClient, _ rpc.TxnSender) {
+		client := tc.(*txnClient)
+		service := &blockingResumeLockService{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		client.lockService = service
+		client.markAllActiveTxnAborted()
+		select {
+		case <-service.entered:
+		case <-time.After(time.Second):
+			t.Fatal("abort worker did not reach Resume")
+		}
+
+		createdC := make(chan txnCreateResult, 1)
+		go func() {
+			created, err := client.New(context.Background(), timestamp.Timestamp{})
+			createdC <- txnCreateResult{op: created, err: err}
+		}()
+		select {
+		case result := <-createdC:
+			t.Fatalf("New bypassed the Resume barrier: %v", result.err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		close(service.release)
+		select {
+		case result := <-createdC:
+			require.NoError(t, result.err)
+			createdOp := result.op.(*txnOperator)
+			createdOp.mu.Lock()
+			createdOp.mu.txn.Mode = txn.TxnMode_Optimistic
+			createdOp.mu.Unlock()
+			require.NoError(t, result.op.Rollback(context.Background()))
+		case <-time.After(time.Second):
+			t.Fatal("New did not open after Resume returned")
+		}
+	})
+}
+
+func TestAbortAdmissionReleasesBarrierWhenResumeFails(t *testing.T) {
+	RunTxnTests(func(tc TxnClient, _ rpc.TxnSender) {
+		client := tc.(*txnClient)
+		active, err := client.New(context.Background(), timestamp.Timestamp{})
+		require.NoError(t, err)
+		activeOp := active.(*txnOperator)
+		activeOp.mu.Lock()
+		activeOp.mu.txn.Mode = txn.TxnMode_Optimistic
+		activeOp.mu.Unlock()
+
+		service := &blockingResumeLockService{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+			err:     moerr.NewBackendClosedNoCtx(),
+		}
+		client.lockService = service
+		client.markAllActiveTxnAborted()
+		select {
+		case <-service.entered:
+		case <-time.After(time.Second):
+			t.Fatal("abort worker did not reach Resume")
+		}
+
+		createdC := make(chan txnCreateResult, 1)
+		go func() {
+			created, err := client.New(context.Background(), timestamp.Timestamp{})
+			createdC <- txnCreateResult{op: created, err: err}
+		}()
+		close(service.release)
+		select {
+		case result := <-createdC:
+			require.NoError(t, result.err)
+			createdOp := result.op.(*txnOperator)
+			createdOp.mu.Lock()
+			createdOp.mu.txn.Mode = txn.TxnMode_Optimistic
+			createdOp.mu.Unlock()
+			require.NoError(t, result.op.Rollback(context.Background()))
+		case <-time.After(time.Second):
+			t.Fatal("New deadlocked after Resume returned an error")
+		}
+
+		require.True(t, moerr.IsMoErrCode(activeOp.checkStatus(false), moerr.ErrCannotCommitOnInvalidCN))
+		require.NoError(t, active.Rollback(context.Background()))
+	})
 }
 
 func BenchmarkTxnClientNewRollbackParallel(b *testing.B) {

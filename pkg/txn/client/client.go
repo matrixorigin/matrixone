@@ -234,8 +234,15 @@ type activeTxnGeneration struct {
 	createAt time.Time
 }
 
-func (g activeTxnGeneration) markAborted() bool {
-	return g.op.addFlagIfGeneration(g.txnID, g.createAt, AbortedFlag)
+func (g activeTxnGeneration) markAborted(reason error) bool {
+	return g.op.markAbortedIfGeneration(g.txnID, g.createAt, reason)
+}
+
+type abortObservation struct {
+	at           time.Time
+	err          error
+	triggerTxnID string
+	serviceID    string
 }
 
 type txnClient struct {
@@ -276,10 +283,9 @@ type txnClient struct {
 		forceSyncCommitTimes atomic.Uint64
 		// activeTxnCount is the total count of active transactions across all shards.
 		activeTxnCount atomic.Int64
-		// latestAbortAt is the newest invalid-CN observation awaiting handling.
-		// Keep the full time.Time so cutoff comparisons retain Go's monotonic
-		// clock component across wall-clock adjustments.
-		latestAbortAt atomic.Pointer[time.Time]
+		// latestAbortObservation is the newest invalid-CN observation awaiting
+		// handling, including its cause and source transaction.
+		latestAbortObservation atomic.Pointer[abortObservation]
 	}
 
 	// activeTxns is sharded to reduce lock contention.
@@ -300,7 +306,7 @@ type txnClient struct {
 		waitMarkAllActiveAbortedC chan struct{}
 	}
 
-	// abortC only carries wakeups. latestAbortAt retains the newest invalid-CN
+	// abortC only carries wakeups. latestAbortObservation retains the newest invalid-CN
 	// observation while the worker is scanning active transactions.
 	abortC      chan struct{}
 	closeCtx    context.Context
@@ -335,11 +341,11 @@ func (client *txnClient) addActiveTxn(op *txnOperator) {
 
 // markTxnAbortedIfObserved is the creator-side half of the abort handshake. If
 // active-map publication wins, the worker scan sees op. If the scan wins,
-// latestAbortAt is already visible here and the creator marks op itself.
+// latestAbortObservation is already visible here and the creator marks op itself.
 func (client *txnClient) markTxnAbortedIfObserved(op *txnOperator) {
-	if latest := client.atomic.latestAbortAt.Load(); latest != nil &&
-		op.reset.createAt.Before(*latest) {
-		op.addFlag(AbortedFlag)
+	if observation := client.atomic.latestAbortObservation.Load(); observation != nil &&
+		op.reset.createAt.Before(observation.at) {
+		op.markAbortedIfGeneration(string(op.reset.txnID), op.reset.createAt, observation.err)
 	}
 }
 
@@ -1255,8 +1261,17 @@ func (client *txnClient) closeTxn(ctx context.Context, txnOp TxnOperator, event 
 	// asynchronous, so correctness does not rely on the closing txn being
 	// observed by the later active-txn traversal. removeActiveTxn uses its
 	// own sharded lock.
-	if moerr.IsMoErrCode(event.Err, moerr.ErrCannotCommitOnInvalidCN) {
-		client.markAllActiveTxnAborted()
+	if moerr.IsMoErrCode(event.Err, moerr.ErrCannotCommitOnInvalidCN) &&
+		!event.LocallyAborted {
+		serviceID := txn.LockService
+		if serviceID == "" && client.lockService != nil {
+			serviceID = client.lockService.GetServiceID()
+		}
+		client.markAllActiveTxnAborted(abortObservation{
+			err:          event.Err,
+			triggerTxnID: hex.EncodeToString(txn.ID),
+			serviceID:    serviceID,
+		})
 	}
 
 	// Remove from sharded map after abort check
@@ -1514,14 +1529,21 @@ func (client *txnClient) getTxnOptions(
 	return options
 }
 
-func (client *txnClient) markAllActiveTxnAborted() {
-	now := time.Now()
+func (client *txnClient) markAllActiveTxnAborted(observations ...abortObservation) {
+	observation := abortObservation{at: time.Now(), err: moerr.NewCannotCommitOnInvalidCNNoCtx()}
+	if len(observations) > 0 {
+		observation = observations[0]
+		if observation.at.IsZero() {
+			observation.at = time.Now()
+		}
+	}
 	for {
-		latest := client.atomic.latestAbortAt.Load()
-		if latest != nil && !latest.Before(now) {
+		latest := client.atomic.latestAbortObservation.Load()
+		if latest != nil && !latest.at.Before(observation.at) {
 			break
 		}
-		if client.atomic.latestAbortAt.CompareAndSwap(latest, &now) {
+		candidate := observation
+		if client.atomic.latestAbortObservation.CompareAndSwap(latest, &candidate) {
 			break
 		}
 	}
@@ -1542,35 +1564,66 @@ func (client *txnClient) handleMarkActiveTxnAborted(
 			return
 		case <-client.abortC:
 			fn := func() {
-				latest := client.atomic.latestAbortAt.Load()
+				latest := client.atomic.latestAbortObservation.Load()
 				if latest == nil {
 					return
 				}
-				from := *latest
+				observation := *latest
 				client.mu.Lock()
-				client.mu.waitMarkAllActiveAbortedC = make(chan struct{})
-				client.mu.Unlock()
-
-				generations := client.collectActiveTxnGenerationsBefore(from)
-				for _, generation := range generations {
-					generation.markAborted()
+				barrier := make(chan struct{})
+				client.mu.waitMarkAllActiveAbortedC = barrier
+				cutoff := time.Now()
+				for {
+					current := client.atomic.latestAbortObservation.Load()
+					if current != nil && !current.at.Before(cutoff) {
+						observation = *current
+						break
+					}
+					updated := observation
+					updated.at = cutoff
+					if client.atomic.latestAbortObservation.CompareAndSwap(current, &updated) {
+						observation = updated
+						break
+					}
 				}
-
-				client.mu.Lock()
-				close(client.mu.waitMarkAllActiveAbortedC)
-				client.mu.waitMarkAllActiveAbortedC = nil
 				client.mu.Unlock()
+				defer func() {
+					client.mu.Lock()
+					close(barrier)
+					if client.mu.waitMarkAllActiveAbortedC == barrier {
+						client.mu.waitMarkAllActiveAbortedC = nil
+					}
+					client.mu.Unlock()
+				}()
+				generations := client.collectActiveTxnGenerationsBefore(observation.at)
+				abortedCount := 0
+				affected := make([]string, 0, 16)
+				for _, generation := range generations {
+					if generation.markAborted(observation.err) {
+						abortedCount++
+						if len(affected) < 16 {
+							affected = append(affected, hex.EncodeToString([]byte(generation.txnID)))
+						}
+					}
+				}
+				fields := []zap.Field{
+					zap.String("serviceID", observation.serviceID),
+					zap.String("triggerTxnID", observation.triggerTxnID),
+					zap.Time("cutoff", observation.at),
+					zap.Int("abortedCount", abortedCount),
+					zap.Strings("affectedTxnIDs", affected),
+				}
+				if observation.err != nil {
+					fields = append(fields, zap.String("reason", observation.err.Error()))
+				}
+				client.logger.Warn("mark active transactions aborted", fields...)
+				if service, ok := client.lockService.(lockservice.ResumeLockService); ok {
+					if err := service.Resume(); err != nil {
+						client.logger.Error("resume lock service failed", zap.Error(err))
+					}
+				}
 			}
 			fn()
-
-			if service, ok := client.lockService.(lockservice.ResumeLockService); ok {
-				if err := service.Resume(); err != nil {
-					client.logger.Error(
-						"resume lock service failed",
-						zap.Error(err),
-					)
-				}
-			}
 		}
 	}
 }

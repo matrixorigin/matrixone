@@ -807,9 +807,7 @@ func TestCleanerPreservesCannotCommitOnActiveTxnQueryError(t *testing.T) {
 			require.Equal(t, committingState, c.beginCommit("inflight"))
 			close(ready)
 
-			require.Eventually(t, func() bool {
-				return a.HasInvalidService("s1")
-			}, time.Second*3, time.Millisecond*10)
+			require.False(t, a.HasInvalidService("s1"))
 			state, exists := c.getCtlState("cannot")
 			require.True(t, exists)
 			require.Equal(t, cannotCommitState, state)

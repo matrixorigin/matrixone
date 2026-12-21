@@ -437,19 +437,36 @@ func (exec *txnExecutor) exec(
 		}
 	}
 	var sqlToken uint64
+	var statementCtx context.Context
+	var cancel context.CancelCauseFunc
 	if ownerTxn != nil {
-		statementCtx, cancel := context.WithCancel(exec.ctx)
+		statementCtx, cancel = context.WithCancelCause(exec.ctx)
 		var err error
-		sqlToken, err = client.TryEnterRunSqlWithTokenAndSQL(ownerTxn, cancel, sql)
+		sqlToken, err = client.TryEnterRunSqlWithTokenAndSQLCause(ownerTxn, cancel, sql)
 		if err != nil {
-			cancel()
+			cancel(err)
 			return executor.Result{}, err
 		}
 		originalCtx := exec.ctx
 		exec.ctx = statementCtx
-		defer func() { cancel(); exec.ctx = originalCtx }()
+		defer func() { cancel(nil); exec.ctx = originalCtx }()
 	}
 	defer func() {
+		if statementCtx != nil && statementCtx.Err() != nil {
+			if cause := context.Cause(statementCtx); cause != nil {
+				if moerr.FindTxnUnknown(retErr) == nil {
+					replace := retErr == nil ||
+						errors.Is(retErr, context.Canceled) ||
+						errors.Is(retErr, context.DeadlineExceeded) ||
+						moerr.IsMoErrCode(retErr, moerr.ErrQueryInterrupted) ||
+						(!errors.Is(cause, context.Canceled) &&
+							!errors.Is(cause, context.DeadlineExceeded))
+					if replace {
+						retErr = cause
+					}
+				}
+			}
+		}
 		if moerr.MustRollbackTxn(retErr) && ownerTxn != nil {
 			if owner, ok := ownerTxn.(client.DeferredTxnRollback); ok {
 				owner.RollbackAfterRunningSQL(retErr)

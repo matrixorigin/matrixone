@@ -833,10 +833,10 @@ func enterFrontendRunSQL(ses *Session, execCtx *ExecCtx) (func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	_, cancel := context.WithCancel(ctx)
-	token, err := client.TryEnterRunSqlWithTokenAndSQL(txnOp, cancel, sqlText)
+	_, cancel := context.WithCancelCause(ctx)
+	token, err := client.TryEnterRunSqlWithTokenAndSQLCause(txnOp, cancel, sqlText)
 	if err != nil {
-		cancel()
+		cancel(err)
 		return func() {}, err
 	}
 	// Legacy TxnOperator implementations may use zero as an opaque/no-op token.
@@ -849,6 +849,6 @@ func enterFrontendRunSQL(ses *Session, execCtx *ExecCtx) (func(), error) {
 		if token != 0 {
 			ses.popRunSQLToken()
 		}
-		cancel()
+		cancel(nil)
 	}, nil
 }

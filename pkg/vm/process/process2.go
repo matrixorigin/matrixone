@@ -268,6 +268,18 @@ func (proc *Process) doPrepareForRunningWithoutPipeline() {
 // just for easy access.
 func GetQueryCtxFromProc(proc *Process) (context.Context, context.CancelFunc) {
 	base := proc.ExecutionContextBase()
+	if base.queryCancel == nil {
+		return base.queryContext, nil
+	}
+	return base.queryContext, func() {
+		base.queryCancel(nil)
+	}
+}
+
+// GetQueryCtxCauseCancelFromProc exposes the query cancellation cause to
+// transaction SQL admission while retaining the legacy getter above.
+func GetQueryCtxCauseCancelFromProc(proc *Process) (context.Context, context.CancelCauseFunc) {
+	base := proc.ExecutionContextBase()
 	return base.queryContext, base.queryCancel
 }
 
@@ -282,11 +294,14 @@ func ReplacePipelineCtx(proc *Process, ctx context.Context, cancel context.Cance
 // GetQueryContextError return error once top context or query context with error.
 func (proc *Process) GetQueryContextError() error {
 	base := proc.ExecutionContextBase()
+	if base.queryContext != nil && base.queryContext.Err() != nil {
+		if cause := context.Cause(base.queryContext); cause != nil {
+			return cause
+		}
+		return base.queryContext.Err()
+	}
 	if base.outerContext != nil && base.outerContext.Err() != nil {
 		return base.outerContext.Err()
-	}
-	if base.queryContext != nil && base.queryContext.Err() != nil {
-		return base.queryContext.Err()
 	}
 	return nil
 }
@@ -300,7 +315,7 @@ func (proc *Process) ResetQueryContext() {
 		return
 	}
 	if proc.Base.sqlContext.queryCancel != nil {
-		proc.Base.sqlContext.queryCancel()
+		proc.Base.sqlContext.queryCancel(nil)
 		proc.Base.sqlContext.queryCancel = nil
 	}
 	proc.ResetGroupConcatInputRowCounters()
@@ -343,7 +358,7 @@ type QueryBaseContext struct {
 	//
 	// Once query was began to run, the query context and query cancel will be refreshed by calling BuildQueryCtx() method.
 	queryContext context.Context
-	queryCancel  context.CancelFunc
+	queryCancel  context.CancelCauseFunc
 
 	// TODO: this is a hack here for resolving pipeline loop of recursive cte.
 	// 	we do a special clean-up for the first return pipeline in this pipeline-loop to get rid of deadlock.
@@ -372,7 +387,7 @@ func (qbCtx *QueryBaseContext) DoSpecialCleanUp(isMergeCTE bool) bool {
 
 // BuildQueryCtx refreshes the query context and cancellation method after the outer context was ready to run the query.
 func (qbCtx *QueryBaseContext) BuildQueryCtx(parent context.Context) context.Context {
-	qbCtx.queryContext, qbCtx.queryCancel = context.WithCancel(parent)
+	qbCtx.queryContext, qbCtx.queryCancel = context.WithCancelCause(parent)
 
 	qbCtx.Lock()
 	qbCtx.pipelineLoopBreak = false

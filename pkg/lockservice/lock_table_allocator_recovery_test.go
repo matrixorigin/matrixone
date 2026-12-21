@@ -51,6 +51,56 @@ type membershipTrackingClient struct {
 	sends     int
 }
 
+func TestCleanCommitStateSkipsActiveTxnProbeWithoutRejectedTombstones(t *testing.T) {
+	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
+		a.getCtl("empty")
+		var calls atomic.Int32
+		a.cleanCommitStateOnce(
+			context.Background(),
+			func(context.Context, string) (bool, [][]byte, error) {
+				calls.Add(1)
+				return false, nil, nil
+			},
+			time.Hour,
+		)
+		require.Zero(t, calls.Load())
+		_, exists := a.ctl.Load("empty")
+		require.False(t, exists)
+	})
+}
+
+func TestCleanCommitStateRetainsOrphanWithoutFencingAndExpiresAfterUnreachableWindow(t *testing.T) {
+	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
+		require.NoError(t, a.client.Close())
+		client := &resetTrackingClient{}
+		a.client = client
+		ctl := a.getCtl("s1")
+		require.Equal(t, cannotCommitState, ctl.tryCannotCommit("orphan"))
+		probe := func(context.Context, string) (bool, [][]byte, error) {
+			return false, nil, moerr.NewBackendCannotConnectNoCtx("s1")
+		}
+
+		a.cleanCommitStateOnce(context.Background(), probe, time.Hour)
+		require.False(t, a.HasInvalidService("s1"))
+		require.Equal(t, int32(1), client.resets.Load())
+		_, err := a.Valid("s1", []byte("healthy"), nil)
+		require.NoError(t, err)
+		a.FinishCommit("s1", []byte("healthy"), nil)
+		_, err = a.Valid("s1", []byte("orphan"), nil)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCannotCommitOrphan))
+
+		a.cleanCommitStateOnce(context.Background(), probe, time.Hour)
+		first, ok := a.ownerAbsentSince.Load("s1")
+		require.True(t, ok)
+		require.WithinDuration(t, time.Now(), first.(time.Time), time.Second)
+
+		a.ownerAbsentSince.Store("s1", time.Now().Add(-2*time.Hour))
+		a.cleanCommitStateOnce(context.Background(), probe, time.Minute)
+		_, err = a.Valid("s1", []byte("orphan"), nil)
+		require.NoError(t, err, "expired cleanup-only unreachable state must release orphan retention")
+	})
+}
+
 func (c *membershipTrackingClient) activeTxnOwnerPresent(ctx context.Context, sid string) (bool, error) {
 	c.checks++
 	return c.inventory.activeTxnOwnerPresent(ctx, sid)
@@ -261,7 +311,7 @@ func TestCleanCommitStateFencesAfterBoundedConnectionFailures(t *testing.T) {
 		)
 
 		require.Equal(t, int32(getActiveTxnMaxAttempts), calls.Load())
-		require.True(t, a.HasInvalidService("s1"))
+		require.False(t, a.HasInvalidService("s1"))
 		_, ok := c.getCtlState("orphan")
 		require.True(t, ok, "unknown service must retain cannot-commit tombstones")
 	})
@@ -313,7 +363,8 @@ func TestCleanCommitStateExpiryDoesNotRequireSuccessfulProbe(t *testing.T) {
 				require.NoError(t, a.client.Close())
 				a.client = &resetTrackingClient{resetErr: moerr.NewBackendClosedNoCtx()}
 				a.getCtl("s1").tryCannotCommit("orphan")
-				a.inactiveService.Store("s1", time.Now().Add(-2*time.Hour))
+				old := time.Now().Add(-2 * time.Hour)
+				a.inactiveService.Store("s1", old)
 				// A service can also have an inactive marker without any ctl.
 				a.inactiveService.Store("marker-only", time.Now().Add(-2*time.Hour))
 				calls := 0
@@ -648,7 +699,7 @@ func TestCleanCommitStateRetriesDeadlineExceeded(t *testing.T) {
 		client := &resetTrackingClient{}
 		require.NoError(t, a.client.Close())
 		a.client = client
-		a.getCtl("s1")
+		a.getCtl("s1").tryCannotCommit("orphan")
 
 		var calls atomic.Int32
 		a.cleanCommitStateOnce(
@@ -661,8 +712,8 @@ func TestCleanCommitStateRetriesDeadlineExceeded(t *testing.T) {
 		)
 
 		require.Equal(t, int32(getActiveTxnMaxAttempts), calls.Load())
-		require.Equal(t, int32(getActiveTxnMaxAttempts), client.resets.Load())
-		require.True(t, a.HasInvalidService("s1"))
+		require.Equal(t, int32(1), client.resets.Load())
+		require.False(t, a.HasInvalidService("s1"))
 	})
 }
 
@@ -690,7 +741,7 @@ func TestCleanCommitStateDoesNotLoopOnUnknownError(t *testing.T) {
 
 func TestCleanCommitStateCannotRefenceAfterResume(t *testing.T) {
 	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
-		a.getCtl("s1")
+		a.getCtl("s1").tryCannotCommit("orphan")
 		a.AddInvalidService("s1")
 
 		entered := make(chan struct{})
@@ -725,7 +776,7 @@ func TestCleanCommitStateCannotRefenceAfterResume(t *testing.T) {
 
 func TestCleanCommitStateHonorsCanceledContext(t *testing.T) {
 	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
-		a.getCtl("s1")
+		a.getCtl("s1").tryCannotCommit("orphan")
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 
@@ -744,7 +795,7 @@ func TestCleanCommitStateHonorsCanceledContext(t *testing.T) {
 
 func TestCleanCommitStateCancellationStopsConnectionRetries(t *testing.T) {
 	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
-		a.getCtl("s1")
+		a.getCtl("s1").tryCannotCommit("orphan")
 		ctx, cancel := context.WithCancel(context.Background())
 
 		var calls atomic.Int32
@@ -773,8 +824,8 @@ func TestCleanCommitStateCancellationStopsConnectionRetries(t *testing.T) {
 
 func TestCleanCommitStateIsolatesServices(t *testing.T) {
 	runLockTableAllocatorTest(t, time.Hour, func(a *lockTableAllocator) {
-		a.getCtl("healthy")
-		a.getCtl("disconnected")
+		a.getCtl("healthy").tryCannotCommit("orphan-healthy")
+		a.getCtl("disconnected").tryCannotCommit("orphan-disconnected")
 
 		var mu sync.Mutex
 		calls := make(map[string]int)
@@ -793,7 +844,7 @@ func TestCleanCommitStateIsolatesServices(t *testing.T) {
 		)
 
 		require.False(t, a.HasInvalidService("healthy"))
-		require.True(t, a.HasInvalidService("disconnected"))
+		require.False(t, a.HasInvalidService("disconnected"))
 		require.Equal(t, 1, calls["healthy"])
 		require.Equal(t, getActiveTxnMaxAttempts, calls["disconnected"])
 	})

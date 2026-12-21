@@ -339,6 +339,9 @@ func (l *lockTableAllocator) markServiceInactiveAtGenerationLocked(
 func (l *lockTableAllocator) markServiceAbsent(serviceID string) {
 	l.inactiveMu.Lock()
 	defer l.inactiveMu.Unlock()
+	if _, inactive := l.inactiveService.Load(serviceID); inactive {
+		return
+	}
 	l.ownerAbsentSince.LoadOrStore(serviceID, time.Now())
 }
 
@@ -1111,6 +1114,7 @@ func (l *lockTableAllocator) cleanCommitStateOnce(
 		ctl.mu.Lock()
 		snapshots[key.(string)] = commitCleanupSnapshot{
 			ctl: ctl, generation: ctl.generation, recoveryEpoch: ctl.recoveryEpoch,
+			hasRejected: len(ctl.rejected) > 0,
 		}
 		ctl.mu.Unlock()
 		return true
@@ -1136,89 +1140,97 @@ func (l *lockTableAllocator) cleanCommitStateOnce(
 		if ctx.Err() != nil {
 			return
 		}
-		if snapshot.ctl == nil {
-			continue
-		}
-
-		for attempt := 1; attempt <= getActiveTxnMaxAttempts; attempt++ {
-			valid, actives, err := getActiveTxnFunc(ctx, sid)
-			if err == nil {
-				if !valid {
-					// A recovery endpoint can have been reassigned to another CN
-					// after a later hot recreate. That CN legitimately replies
-					// Valid=false for this incarnation, but the response came from
-					// the wrong process. Refresh the endpoint once before treating
-					// a successful negative response as authoritative.
-					if attempt == 1 {
-						if l.resetActiveTxnBackend(ctx, sid) == backendResetSucceeded {
-							continue
+		if snapshot.hasRejected {
+			// Probe only controllers that have orphan tombstones. Controllers
+			// without rejected state still reach applyCommitCleanup below.
+			didReset := false
+			for attempt := 1; attempt <= getActiveTxnMaxAttempts; attempt++ {
+				valid, actives, err := getActiveTxnFunc(ctx, sid)
+				if err == nil {
+					if !valid {
+						// A recovery endpoint can have been reassigned to another CN
+						// after a later hot recreate. That CN legitimately replies
+						// Valid=false for this incarnation, but the response came from
+						// the wrong process. Refresh the endpoint once before treating
+						// a successful negative response as authoritative.
+						if attempt == 1 {
+							if l.resetActiveTxnBackend(ctx, sid) == backendResetSucceeded {
+								didReset = true
+								continue
+							}
+							// Reset failure and unsupported reset both leave the
+							// observation tied to a potentially stale endpoint. Its
+							// negative reply is not evidence that the service is inactive.
+							break
 						}
-						// Reset failure and unsupported reset both leave the
-						// observation tied to a potentially stale endpoint. Its
-						// negative reply is not evidence that the service is inactive.
-						break
+						activeTxnMap[sid] = nil
+						l.markServicePresent(sid)
+					} else {
+						m := make(map[string]struct{}, len(actives))
+						for _, txn := range actives {
+							m[util.UnsafeBytesToString(txn)] = struct{}{}
+						}
+						activeTxnMap[sid] = m
+						l.markServicePresent(sid)
 					}
-					activeTxnMap[sid] = nil
-					l.markServicePresent(sid)
-				} else {
-					m := make(map[string]struct{}, len(actives))
-					for _, txn := range actives {
-						m[util.UnsafeBytesToString(txn)] = struct{}{}
+					break
+				}
+
+				// The parent was cancelled while the RPC was in flight. Shutdown must
+				// not reset connections or change admission state based on an
+				// incomplete observation.
+				if ctx.Err() != nil {
+					return
+				}
+				if errors.Is(err, errActiveTxnOwnerAbsent) {
+					// Membership absence is an unknown observation. It may be the
+					// startup gap between allocator admission and HAKeeper's first
+					// inventory publication, so it must not create an inactive fence.
+					l.markServiceAbsent(sid)
+					// A confirmed bind retirement records the fence atomically in
+					// disableTableBindsAtGeneration; existing markers remain intact.
+					// Membership is checked again next sweep. Do not retry/reset an
+					// endpoint that does not exist, or emit the same error each sweep.
+					break
+				}
+
+				if !morpc.IsConnectionError(err) {
+					// The service state is unknown. Leave both the admission state and
+					// cannot-commit tombstones unchanged and retry on the next cycle.
+					l.logger.Error("check active txn state failed",
+						zap.String("serviceID", sid),
+						zap.String("errorType", lockserviceRemoteRPCErrorType(err)),
+						zap.Error(err))
+					break
+				}
+				// Classify and reset after getActiveTxnFunc returns. The production
+				// getter attaches its context cause, and some MORPC failures are only
+				// recognizable through that wrapped error. Resetting inside the getter
+				// can therefore miss exactly the BackendClosed path we are recovering.
+				if !didReset {
+					l.resetActiveTxnBackend(ctx, sid)
+					didReset = true
+				}
+
+				l.logger.Error("get active txn failed",
+					zap.String("serviceID", sid),
+					zap.Int("attempt", attempt),
+					zap.String("errorType", lockserviceRemoteRPCErrorType(err)),
+					zap.Error(err))
+				if attempt == getActiveTxnMaxAttempts {
+					l.markServiceAbsent(sid)
+					continue
+				}
+
+				timer := time.NewTimer(getActiveTxnRetryDelay)
+				select {
+				case <-ctx.Done():
+					if !timer.Stop() {
+						<-timer.C
 					}
-					activeTxnMap[sid] = m
-					l.markServicePresent(sid)
+					return
+				case <-timer.C:
 				}
-				break
-			}
-
-			// The parent was cancelled while the RPC was in flight. Shutdown must
-			// not reset connections or change admission state based on an
-			// incomplete observation.
-			if ctx.Err() != nil {
-				return
-			}
-			if errors.Is(err, errActiveTxnOwnerAbsent) {
-				// Membership absence is an unknown observation. It may be the
-				// startup gap between allocator admission and HAKeeper's first
-				// inventory publication, so it must not create an inactive fence.
-				l.markServiceAbsent(sid)
-				// A confirmed bind retirement records the fence atomically in
-				// disableTableBindsAtGeneration; existing markers remain intact.
-				// Membership is checked again next sweep. Do not retry/reset an
-				// endpoint that does not exist, or emit the same error each sweep.
-				break
-			}
-
-			if !morpc.IsConnectionError(err) {
-				// The service state is unknown. Leave both the admission state and
-				// cannot-commit tombstones unchanged and retry on the next cycle.
-				l.logger.Error("check active txn state failed",
-					zap.String("serviceID", sid), zap.Error(err))
-				break
-			}
-			// Classify and reset after getActiveTxnFunc returns. The production
-			// getter attaches its context cause, and some MORPC failures are only
-			// recognizable through that wrapped error. Resetting inside the getter
-			// can therefore miss exactly the BackendClosed path we are recovering.
-			l.resetActiveTxnBackend(ctx, sid)
-
-			l.logger.Error("get active txn failed",
-				zap.String("serviceID", sid),
-				zap.Int("attempt", attempt),
-				zap.Error(err))
-			if attempt == getActiveTxnMaxAttempts {
-				l.markServiceInactive(sid, snapshot.ctl, snapshot.recoveryEpoch, true)
-				continue
-			}
-
-			timer := time.NewTimer(getActiveTxnRetryDelay)
-			select {
-			case <-ctx.Done():
-				if !timer.Stop() {
-					<-timer.C
-				}
-				return
-			case <-timer.C:
 			}
 		}
 	}
@@ -1254,6 +1266,7 @@ type commitCleanupSnapshot struct {
 	ctl           *commitCtl
 	generation    uint64
 	recoveryEpoch uint64
+	hasRejected   bool
 	inactiveAt    time.Time
 	ownerAbsentAt time.Time
 }

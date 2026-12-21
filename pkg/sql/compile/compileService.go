@@ -15,6 +15,8 @@
 package compile
 
 import (
+	"context"
+
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	txnClient "github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -42,7 +44,7 @@ func markQueryRunning(
 		c.runSqlToken = 0
 		return nil
 	}
-	_, cancel := process.GetQueryCtxFromProc(c.proc)
+	_, cancel := process.GetQueryCtxCauseCancelFromProc(c.proc)
 	sqlText := c.originSQL
 	if sqlText == "" {
 		sqlText = c.sql
@@ -52,13 +54,17 @@ func markQueryRunning(
 		err   error
 	)
 	if rejectionAware {
-		token, err = txnClient.TryEnterRunSqlWithTokenAndSQL(txn, cancel, sqlText)
+		token, err = txnClient.TryEnterRunSqlWithTokenAndSQLCause(txn, cancel, sqlText)
 	} else {
-		token = txn.EnterRunSqlWithTokenAndSQL(cancel, sqlText)
+		var legacyCancel context.CancelFunc
+		if cancel != nil {
+			legacyCancel = func() { cancel(nil) }
+		}
+		token = txn.EnterRunSqlWithTokenAndSQL(legacyCancel, sqlText)
 	}
 	if err != nil {
 		if cancel != nil {
-			cancel()
+			cancel(nil)
 		}
 		c.runSqlToken = 0
 		c.proc.SetBaseProcessRunningStatus(false)

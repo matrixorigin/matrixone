@@ -271,6 +271,7 @@ type txnOperator struct {
 	timestampWaiter     TimestampWaiter
 	terminalCall        atomic.Uint32
 	catalogReadRevision atomic.Uint64
+	abortErrAtomic      atomic.Pointer[txnAbortError]
 
 	mu struct {
 		sync.RWMutex
@@ -290,6 +291,8 @@ type txnOperator struct {
 		lastLockTableBindCheck time.Time
 		lockTableBindChanged   bool
 		flag                   uint32
+		abortErr               error
+		locallyAborted         bool
 	}
 
 	reset struct {
@@ -331,6 +334,10 @@ type txnOperator struct {
 		explicitSnapshot      bool
 		unlockWait            time.Duration
 	}
+}
+
+type txnAbortError struct {
+	err error
 }
 
 // commitDeadlineFallback bounds only TN admission for callers that do not
@@ -388,7 +395,7 @@ const (
 )
 
 type runSQLInfo struct {
-	cancel context.CancelFunc
+	cancel func(error)
 	sql    string
 	start  time.Time
 }
@@ -430,9 +437,17 @@ func (t *runSQLTracker) notifyLocked() {
 }
 
 func (t *runSQLTracker) enterTokenWithSQL(cancel context.CancelFunc, sql string) uint64 {
+	var cancelCause func(error)
+	if cancel != nil {
+		cancelCause = func(error) { cancel() }
+	}
+	return t.enterTokenWithSQLCause(cancelCause, sql)
+}
+
+func (t *runSQLTracker) enterTokenWithSQLCause(cancel func(error), sql string) uint64 {
 	if t.sealed.Load() {
 		if cancel != nil {
-			cancel()
+			cancel(nil)
 		}
 		return 0
 	}
@@ -441,7 +456,7 @@ func (t *runSQLTracker) enterTokenWithSQL(cancel context.CancelFunc, sql string)
 	if t.sealed.Load() {
 		t.mu.Unlock()
 		if cancel != nil {
-			cancel()
+			cancel(nil)
 		}
 		return 0
 	}
@@ -451,7 +466,7 @@ func (t *runSQLTracker) enterTokenWithSQL(cancel context.CancelFunc, sql string)
 		// isolation for stale tokens.
 		t.mu.Unlock()
 		if cancel != nil {
-			cancel()
+			cancel(nil)
 		}
 		return 0
 	}
@@ -519,7 +534,7 @@ func (t *runSQLTracker) sealAndRunWhenDrained(fn func()) {
 		return
 	}
 	t.sealed.Store(true)
-	cancels := make([]context.CancelFunc, 0, len(t.activeTokens))
+	cancels := make([]func(error), 0, len(t.activeTokens))
 	for _, info := range t.activeTokens {
 		if info.cancel != nil {
 			cancels = append(cancels, info.cancel)
@@ -528,7 +543,7 @@ func (t *runSQLTracker) sealAndRunWhenDrained(fn func()) {
 	if len(t.activeTokens) == 0 {
 		t.mu.Unlock()
 		for _, cancel := range cancels {
-			cancel()
+			cancel(nil)
 		}
 		go fn()
 		return
@@ -536,14 +551,23 @@ func (t *runSQLTracker) sealAndRunWhenDrained(fn func()) {
 	t.onDrained = fn
 	t.mu.Unlock()
 	for _, cancel := range cancels {
-		cancel()
+		cancel(nil)
 	}
 }
 
 func (t *runSQLTracker) sealAndCancelAllExcept(skipToken uint64) {
+	cancels := t.sealAndCollectCancelsExcept(skipToken)
+	for _, cancel := range cancels {
+		cancel(nil)
+	}
+}
+
+// sealAndCollectCancelsExcept seals SQL admission and returns the cancellation
+// functions. The caller invokes them after releasing tc.mu.
+func (t *runSQLTracker) sealAndCollectCancelsExcept(skipToken uint64) []func(error) {
 	t.mu.Lock()
 	t.sealed.Store(true)
-	cancels := make([]context.CancelFunc, 0, len(t.activeTokens))
+	cancels := make([]func(error), 0, len(t.activeTokens))
 	for token, info := range t.activeTokens {
 		if token == skipToken {
 			continue
@@ -553,9 +577,7 @@ func (t *runSQLTracker) sealAndCancelAllExcept(skipToken uint64) {
 		}
 	}
 	t.mu.Unlock()
-	for _, cancel := range cancels {
-		cancel()
-	}
+	return cancels
 }
 
 func (t *runSQLTracker) seal() {
@@ -580,7 +602,7 @@ func (t *runSQLTracker) sealForRestart() bool {
 func (t *runSQLTracker) cancelAllExcept(keepToken uint64, skipToken uint64) {
 	t.mu.Lock()
 	t.ensureInitLocked()
-	cancels := make([]context.CancelFunc, 0, len(t.activeTokens))
+	cancels := make([]func(error), 0, len(t.activeTokens))
 	for token, info := range t.activeTokens {
 		if token == keepToken || token == skipToken || info.cancel == nil {
 			continue
@@ -590,7 +612,7 @@ func (t *runSQLTracker) cancelAllExcept(keepToken uint64, skipToken uint64) {
 	t.mu.Unlock()
 
 	for _, cancel := range cancels {
-		cancel()
+		cancel(nil)
 	}
 }
 
@@ -782,6 +804,9 @@ func (tc *txnOperator) initProtectedFields(sealTerminalCall bool) {
 	tc.mu.retry = false
 	tc.mu.lockSeq = 0
 	tc.mu.flag = 0
+	tc.mu.abortErr = nil
+	tc.mu.locallyAborted = false
+	tc.abortErrAtomic.Store(nil)
 	tc.mu.txn = txn.TxnMeta{}
 	tc.mu.lastLockTableBindCheck = time.Time{}
 	tc.mu.lockTableBindChanged = false
@@ -1481,6 +1506,20 @@ func (tc *txnOperator) doWrite(
 		}()
 	}
 	if commit {
+		if abortErr := tc.abortErr(); abortErr != nil {
+			tc.mu.RLock()
+			closed := tc.mu.closed
+			txnID := tc.reset.txnID
+			tc.mu.RUnlock()
+			if closed {
+				return nil, moerr.NewTxnClosedNoCtx(txnID)
+			}
+			rollbackErr := tc.rollback(ctx)
+			if rollbackErr != nil {
+				return nil, errors.Join(abortErr, rollbackErr)
+			}
+			return nil, abortErr
+		}
 		if tc.reset.workspace != nil {
 			var reqs []txn.TxnRequest
 			reqs, err = tc.reset.workspace.Commit(ctx)
@@ -1568,7 +1607,7 @@ func (tc *txnOperator) doWrite(
 
 	if commit {
 		if len(tc.mu.txn.TNShards) > 1 {
-			tc.markAbortedLocked()
+			tc.mu.flag |= AbortedFlag
 			return nil, moerr.NewNotSupported(ctx, errMultiTNTransaction)
 		}
 		if len(tc.mu.txn.TNShards) == 0 { // commit no write handled txn
@@ -1598,7 +1637,7 @@ func (tc *txnOperator) doWrite(
 			}})
 	}
 	if commit && tc.markAbortedLocked() {
-		tc.reset.commitErr = moerr.NewTxnClosedNoCtx(tc.reset.txnID)
+		tc.reset.commitErr = tc.abortErrLocked()
 		return nil, tc.reset.commitErr
 	}
 	var result *rpc.SendResult
@@ -1654,6 +1693,9 @@ func (tc *txnOperator) checkStatus(locked bool) error {
 		defer tc.mu.RUnlock()
 	}
 
+	if !tc.opts.options.ReadOnly() && tc.markAbortedLocked() {
+		return tc.abortErrLocked()
+	}
 	if tc.mu.closed || tc.mu.terminalAction != txnTerminalActionNone {
 		return moerr.NewTxnClosedNoCtx(tc.reset.txnID)
 	}
@@ -2101,12 +2143,17 @@ func (tc *txnOperator) closeLocked(ctx context.Context) {
 			!tc.reset.commitNeedsResolution {
 			tc.mu.txn.Status = txn.TxnStatus_Aborted
 		}
+		eventErr := tc.reset.commitErr
+		if eventErr == nil {
+			eventErr = tc.mu.abortErr
+		}
 		tc.triggerEventLocked(
 			ctx,
 			TxnEvent{
-				Event: ClosedEvent,
-				Txn:   tc.mu.txn,
-				Err:   tc.reset.commitErr,
+				Event:          ClosedEvent,
+				Txn:            tc.mu.txn,
+				Err:            eventErr,
+				LocallyAborted: tc.mu.locallyAborted,
 			})
 	}
 }
@@ -2295,6 +2342,20 @@ func (tc *txnOperator) EnterRunSqlWithTokenAndSQL(cancel context.CancelFunc, sql
 func (tc *txnOperator) TryEnterRunSqlWithTokenAndSQL(cancel context.CancelFunc, sql string) (uint64, error) {
 	token := tc.reset.runSQLTracker.enterTokenWithSQL(cancel, sql)
 	if token == 0 {
+		if err := tc.abortErr(); err != nil {
+			return 0, err
+		}
+		return 0, moerr.NewTxnClosedNoCtx(nil)
+	}
+	return token, nil
+}
+
+func (tc *txnOperator) TryEnterRunSqlWithTokenAndSQLCause(cancel context.CancelCauseFunc, sql string) (uint64, error) {
+	token := tc.reset.runSQLTracker.enterTokenWithSQLCause(cancel, sql)
+	if token == 0 {
+		if err := tc.abortErr(); err != nil {
+			return 0, err
+		}
 		return 0, moerr.NewTxnClosedNoCtx(nil)
 	}
 	return token, nil
@@ -2562,8 +2623,54 @@ func (tc *txnOperator) addFlagIfGeneration(
 	return true
 }
 
+// markAbortedIfGeneration applies a local invalid-CN abort only to the
+// generation observed by the caller. SQL cancellation is collected while tc.mu
+// is held and invoked after unlock, preserving the tc.mu -> tracker.mu order.
+func (tc *txnOperator) markAbortedIfGeneration(
+	txnID string,
+	createAt time.Time,
+	reason error,
+) bool {
+	tc.mu.Lock()
+	if tc.opts.options.ReadOnly() || string(tc.reset.txnID) != txnID ||
+		!tc.reset.createAt.Equal(createAt) {
+		tc.mu.Unlock()
+		return false
+	}
+	tc.mu.flag |= AbortedFlag
+	tc.mu.locallyAborted = true
+	if tc.mu.abortErr == nil {
+		tc.mu.abortErr = reason
+		if reason != nil {
+			candidate := &txnAbortError{err: reason}
+			tc.abortErrAtomic.CompareAndSwap(nil, candidate)
+		}
+	}
+	cancels := tc.reset.runSQLTracker.sealAndCollectCancelsExcept(0)
+	tc.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel(reason)
+	}
+	return true
+}
+
 func (tc *txnOperator) markAbortedLocked() bool {
 	return tc.mu.flag&AbortedFlag != 0
+}
+
+func (tc *txnOperator) abortErrLocked() error {
+	if tc.mu.abortErr != nil {
+		return tc.mu.abortErr
+	}
+	return moerr.NewTxnClosedNoCtx(tc.reset.txnID)
+}
+
+func (tc *txnOperator) abortErr() error {
+	observation := tc.abortErrAtomic.Load()
+	if observation == nil {
+		return nil
+	}
+	return observation.err
 }
 
 func (tc *txnOperator) setWaitActive(v bool) {
