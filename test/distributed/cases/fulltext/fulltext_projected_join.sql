@@ -80,5 +80,11 @@ select id, match(body) against('needle') a, match(body) against('other') w, matc
 create table other(id bigint, n float);
 insert into other values (1,101.5),(2,102.5),(4,104.5);
 select o.id, o.n, d.a, d.b from other o join (select id, match(body) against('needle') a, match(body) against('needle') b from docs where match(body) against('needle')) d on o.id = d.id order by o.id;
+-- Either score column orders a LIMIT.
+create table ranked(id bigint primary key, body text);
+insert into ranked values (1,'needle'),(2,'needle needle needle'),(3,'filler text');
+create fulltext index ftr on ranked(body);
+select id, match(body) against('needle') a, match(body) against('needle') b from ranked where match(body) against('needle') order by a desc limit 1;
+select id, match(body) against('needle') a, match(body) against('needle') b from ranked where match(body) against('needle') order by b desc limit 1;
 
 drop database ft_proj_join;

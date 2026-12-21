@@ -94,3 +94,29 @@ func TestFullTextDuplicateProjectedMatchReadsScore(t *testing.T) {
 		}
 	}
 }
+
+// Ordering by any of the equal score columns bounds the search as ordering by a single one does.
+func TestFullTextDuplicateProjectedMatchKeepsScoreLimit(t *testing.T) {
+	const hello = "match(title, body) against('hello')"
+	const from = " from ft where " + hello + " order by "
+	for _, ft2 := range []bool{false, true} {
+		t.Run(map[bool]string{false: "classic", true: "fulltext2"}[ft2], func(t *testing.T) {
+			limit := func(sql string) *planpb.Expr {
+				query := buildBooleanFullTextPublicPlan(t, sql, ft2, false)
+				var limits []*planpb.Expr
+				for _, node := range booleanFullTextNodes(query, query.Steps[0]) {
+					if isFullTextSearchScan(node) || isFulltext2SearchScan(node) {
+						limits = append(limits, fulltextScanLimit(node))
+					}
+				}
+				require.Len(t, limits, 1)
+				return limits[0]
+			}
+			want := limit("select id, " + hello + " a" + from + "a desc limit 2")
+			require.Equal(t, ft2, want != nil)
+			for _, key := range []string{"a", "b"} {
+				require.Equal(t, want, limit("select id, "+hello+" a, "+hello+" b"+from+key+" desc limit 2"), "order by %s", key)
+			}
+		})
+	}
+}

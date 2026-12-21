@@ -169,4 +169,14 @@ select id, st, match(body) against('needle') a, match(body) against('needle') b 
 1  ¦  10  ¦  0.049216866  ¦  0.049216866  𝄀
 2  ¦  20  ¦  0.049216866  ¦  0.049216866  𝄀
 4  ¦  40  ¦  0.049216866  ¦  0.049216866
+create table ranked(id bigint primary key, body text);
+insert into ranked values (1,'needle'),(2,'needle needle needle'),(3,'filler text');
+create fulltext2 index ftr on ranked(body);
+alter table ranked alter reindex ftr fulltext2 force_sync;
+select id, match(body) against('needle') a, match(body) against('needle') b from ranked where match(body) against('needle') order by a desc limit 1;
+➤ id[-5,64,0]  ¦  a[7,5,0]  ¦  b[7,5,0]  𝄀
+2  ¦  0.04593797  ¦  0.04593797
+select id, match(body) against('needle') a, match(body) against('needle') b from ranked where match(body) against('needle') order by b desc limit 1;
+➤ id[-5,64,0]  ¦  a[7,5,0]  ¦  b[7,5,0]  𝄀
+2  ¦  0.04593797  ¦  0.04593797
 drop database ft2_proj_join;

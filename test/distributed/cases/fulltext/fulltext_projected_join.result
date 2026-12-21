@@ -157,4 +157,13 @@ select o.id, o.n, d.a, d.b from other o join (select id, match(body) against('ne
 1  ¦  101.5  ¦  0.049216866  ¦  0.049216866  𝄀
 2  ¦  102.5  ¦  0.049216866  ¦  0.049216866  𝄀
 4  ¦  104.5  ¦  0.049216866  ¦  0.049216866
+create table ranked(id bigint primary key, body text);
+insert into ranked values (1,'needle'),(2,'needle needle needle'),(3,'filler text');
+create fulltext index ftr on ranked(body);
+select id, match(body) against('needle') a, match(body) against('needle') b from ranked where match(body) against('needle') order by a desc limit 1;
+➤ id[-5,64,0]  ¦  a[7,5,0]  ¦  b[7,5,0]  𝄀
+2  ¦  0.0930244  ¦  0.0930244
+select id, match(body) against('needle') a, match(body) against('needle') b from ranked where match(body) against('needle') order by b desc limit 1;
+➤ id[-5,64,0]  ¦  a[7,5,0]  ¦  b[7,5,0]  𝄀
+2  ¦  0.0930244  ¦  0.0930244
 drop database ft_proj_join;

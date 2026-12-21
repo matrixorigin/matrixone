@@ -88,5 +88,12 @@ insert into covered values (1,'needle anchor',10),(2,'needle other',20),(3,'anch
 create fulltext2 index ftc on covered(body) include (st);
 alter table covered alter reindex ftc fulltext2 force_sync;
 select id, st, match(body) against('needle') a, match(body) against('needle') b from covered where match(body) against('needle') order by id;
+-- Either score column orders a LIMIT.
+create table ranked(id bigint primary key, body text);
+insert into ranked values (1,'needle'),(2,'needle needle needle'),(3,'filler text');
+create fulltext2 index ftr on ranked(body);
+alter table ranked alter reindex ftr fulltext2 force_sync;
+select id, match(body) against('needle') a, match(body) against('needle') b from ranked where match(body) against('needle') order by a desc limit 1;
+select id, match(body) against('needle') a, match(body) against('needle') b from ranked where match(body) against('needle') order by b desc limit 1;
 
 drop database ft2_proj_join;
