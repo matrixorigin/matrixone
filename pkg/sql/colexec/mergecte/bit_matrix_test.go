@@ -478,6 +478,9 @@ func TestMergeCTEBitMatrixNeedsExactHash(t *testing.T) {
 	require.Zero(t, proc.Mp().CurrNB())
 }
 
+// nullPair stands for NULL in the pairs of accountedPairs.
+const nullPair = math.MinInt64
+
 // accountedPairs adds the pairs rows gives from 0 to n to a merge cte whose
 // account has the limit, in statement memory, with a bit matrix if allowed
 // or with packed keys. It returns whether a bit matrix moved to packed keys,
@@ -510,12 +513,13 @@ func accountedPairs(t *testing.T, limit uint64, statement int64, matrix bool, ro
 	}
 	for start := int64(0); start < n; {
 		batchRows := rows(start)
+		batchRows = batchRows[:min(int64(len(batchRows)), n-start)]
 		start += int64(len(batchRows))
 		bat := batch.NewWithSize(2)
 		for c := range bat.Vecs {
 			bat.Vecs[c] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
 			for _, row := range batchRows {
-				appendInteger(t, bat.Vecs[c], row[c], false, proc.Mp())
+				appendInteger(t, bat.Vecs[c], row[c], row[c] == nullPair, proc.Mp())
 			}
 		}
 		bat.SetRowCount(len(batchRows))
@@ -651,6 +655,38 @@ func TestMergeCTEBitMatrixMoveFitsWherePackedFits(t *testing.T) {
 		moved, _, err := accountedPairs(t, limit, 512<<20, matrix, rows, 4*targets+3*8192)
 		require.NoError(t, err, "matrix %v", matrix)
 		require.Equal(t, matrix, moved)
+	}
+}
+
+// The values of a column double before a unit is numbered: the matrix moves
+// before they do when the move would then hold too much. Five sources over
+// many targets, then single rows, NULL sources and source 0 again, through
+// 137 batches; the last row is the 434,175th target, which doubles the values
+// of the targets. With and without it, packed keys alone and the bit matrix
+// fit in 80 MiB of statement memory and account, and keep every pair once.
+func TestMergeCTEBitMatrixValuesGrowFitWherePackedFits(t *testing.T) {
+	needExactHash(t)
+	rows := func(start int64) (rows [][2]int64) {
+		for i := start; i < start+8192; i++ {
+			switch b := i / 8192; {
+			case b < 80:
+				rows = append(rows, [2]int64{i % 5, i / 5})
+			case b < 88:
+				rows = append(rows, [2]int64{i, 0})
+			case b < 100:
+				rows = append(rows, [2]int64{nullPair, i - 88*8192})
+			default:
+				rows = append(rows, [2]int64{0, i - 84*8192})
+			}
+		}
+		return rows
+	}
+	for _, n := range []int64{137*8192 - 1, 137 * 8192} {
+		for _, matrix := range []bool{false, true} {
+			_, kept, err := accountedPairs(t, 80<<20, 80<<20, matrix, rows, n)
+			require.NoError(t, err, "%d rows, matrix %v", n, matrix)
+			require.Equal(t, int(n), kept)
+		}
 	}
 }
 

@@ -161,6 +161,15 @@ func (k *bitMatrix) insert(vecs []*vector.Vector, start, n int, inserted *bitmap
 	if k.packed != nil {
 		return k.packed.insert(vecs, start, n, inserted)
 	}
+	// The values of a column grow before the unit is numbered, by as much as
+	// its rows could ask for. Move before they do if that leaves the matrix
+	// too sparse: the move keeps them.
+	if grow := k.columns[0].growth(n, k.maxNumbers) + k.columns[1].growth(n, k.maxNumbers); grow > 0 && k.sparse(0, grow) {
+		if err := k.convert(); err != nil {
+			return err
+		}
+		return k.packed.insert(vecs, start, n, inserted)
+	}
 	sources, err := k.columns[0].number(vecs[0], start, n, k.mp, k.maxNumbers)
 	if err != nil {
 		return err
@@ -250,16 +259,16 @@ func (k *bitMatrix) grow(source, word uint64) ([]uint64, error) {
 }
 
 // sparse reports whether the matrix, with more words of rows and more bytes
-// of directories, is not worth keeping: it would take more than half the bytes
-// of a table of packed keys grown for its pairs, or its move to packed keys
-// would hold more than an eighth of them besides.
-func (k *bitMatrix) sparse(words, directories int64) bool {
-	total := 8*(k.words+words) + k.overhead() + directories
+// of directories or values, is not worth keeping: it would take more than half
+// the bytes of a table of packed keys grown for its pairs, or its move to
+// packed keys would hold more than an eighth of them besides.
+func (k *bitMatrix) sparse(words, bytes int64) bool {
+	total := 8*(k.words+words) + k.overhead() + bytes
 	if total <= bitMatrixFloor {
 		return false
 	}
 	packed := int64(hashtable.EstimateStringHashMapSize(uint64(k.pairs)))
-	return total > packed/2 || k.moveCost()+8*words+directories > packed/8
+	return total > packed/2 || k.moveCost()+8*words+bytes > packed/8
 }
 
 // moveCost is the most the move to packed keys holds besides them while it
@@ -470,7 +479,7 @@ func (c *numbering) number(vec *vector.Vector, start, n int, mp *mpool.MPool, li
 		return nil, err
 	}
 	if count := int(c.table.GroupCount()) + 1; count > len(c.values) {
-		data, err := mp.ReallocZero(types.EncodeSlice(c.values), 8*min(max(count, 2*len(c.values)), int(limit)), true)
+		data, err := mp.ReallocZero(types.EncodeSlice(c.values), 8*c.grown(count, limit), true)
 		if err != nil {
 			return nil, err
 		}
@@ -486,6 +495,21 @@ func (c *numbering) number(vec *vector.Vector, start, n int, mp *mpool.MPool, li
 		}
 	}
 	return numbers, nil
+}
+
+// grown is the length the values grow to for count numbers: at least twice
+// as long, but not past limit.
+func (c *numbering) grown(count int, limit uint64) int {
+	return min(max(count, 2*len(c.values)), int(limit))
+}
+
+// growth is the most bytes the values grow by when n more rows are numbered.
+func (c *numbering) growth(n int, limit uint64) int64 {
+	count := int(c.table.GroupCount()) + n + 1
+	if count <= len(c.values) {
+		return 0
+	}
+	return 8 * int64(c.grown(count, limit)-len(c.values))
 }
 
 // full reports whether n more values might not get a number below limit.
