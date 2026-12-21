@@ -1770,6 +1770,13 @@ func NewBadFieldError(ctx context.Context, column, table string) *Error {
 	return newError(ctx, ErrBadFieldError, column, table)
 }
 
+// NewBadFieldErrorf keeps the planner diagnostic while reporting MySQL 1054.
+func NewBadFieldErrorf(ctx context.Context, format string, args ...any) *Error {
+	err := NewBadFieldError(ctx, "", "")
+	err.message = fmt.Sprintf(format, args...)
+	return err
+}
+
 func NewWrongDatetimeSpec(ctx context.Context, val string) *Error {
 	return newError(ctx, ErrWrongDatetimeSpec, val)
 }

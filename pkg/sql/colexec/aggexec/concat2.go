@@ -95,6 +95,18 @@ func EncodeGroupConcatOrderedConfig(config []byte, maxLen uint64) []byte {
 	return runtimeConfig
 }
 
+// PreparedGroupConcatLimit returns the limit already captured in the
+// compiled aggregate. Legacy separator-only configurations have no floor.
+func PreparedGroupConcatLimit(config []byte) uint64 {
+	if len(config) >= groupConcatOrderedConfigHeaderSize && bytes.HasPrefix(config, groupConcatOrderedConfigMagic) {
+		return binary.LittleEndian.Uint64(config[len(groupConcatOrderedConfigMagic):])
+	}
+	if len(config) >= groupConcatConfigHeaderSize && bytes.HasPrefix(config, groupConcatConfigMagic) {
+		return binary.LittleEndian.Uint64(config[len(groupConcatConfigMagic):])
+	}
+	return 0
+}
+
 func RefreshGroupConcatConfigMaxLen(config []byte, maxLen uint64) []byte {
 	if len(config) >= groupConcatOrderedConfigHeaderSize &&
 		bytes.Equal(config[:len(groupConcatOrderedConfigMagic)], groupConcatOrderedConfigMagic) {
