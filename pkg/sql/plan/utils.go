@@ -9108,9 +9108,12 @@ func DbNameOfObjRef(objRef *ObjectRef) string {
 	return objRef.SubscriptionName
 }
 func doResolveTimeStamp(timeStamp string) (ts int64, err error) {
-	loc, err := time.LoadLocation("Local")
-	if err != nil {
-		return 0, err
+	return doResolveTimeStampInLocation(timeStamp, time.Local)
+}
+
+func doResolveTimeStampInLocation(timeStamp string, loc *time.Location) (ts int64, err error) {
+	if loc == nil {
+		loc = time.Local
 	}
 	if len(timeStamp) == 0 {
 		return 0, moerr.NewInvalidInputNoCtx("timestamp is empty")

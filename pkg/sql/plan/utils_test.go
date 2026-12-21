@@ -49,6 +49,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestDoResolveTimeStampInLocation(t *testing.T) {
+	loc := time.FixedZone("UTC+8", 8*60*60)
+	got, err := doResolveTimeStampInLocation("2026-12-20 12:00:00", loc)
+	require.NoError(t, err)
+	require.Equal(t, time.Date(2026, 12, 20, 12, 0, 0, 0, loc).UTC().UnixNano(), got)
+}
+
 func TestReadDirHiddenPaths(t *testing.T) {
 	ctx := fileservice.WithSQLFileAccess(context.Background(), "sys", "moadmin")
 	root := t.TempDir()
