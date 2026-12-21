@@ -234,6 +234,11 @@ func statementCanBeExecutedInUncommittedTransaction(
 		//	return false, nil
 		//}
 		return true, nil
+	case *tree.AlterTable:
+		if isAlterTableRename(st) {
+			return false, moerr.NewNotSupported(ctx, "ALTER TABLE RENAME in an active transaction")
+		}
+		return true, nil
 	case *tree.CreateDatabase, *tree.AlterDatabase, *tree.DropDatabase:
 		return true, nil
 	case *tree.AlterSequence:
@@ -370,6 +375,15 @@ func statementCanBeExecutedInUncommittedTransaction(
 	}
 
 	return false, nil
+}
+
+func isAlterTableRename(stmt *tree.AlterTable) bool {
+	for _, option := range stmt.Options {
+		if _, ok := option.(*tree.AlterOptionTableName); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func preparedSQLCanBeExecutedInUncommittedTransaction(

@@ -7734,6 +7734,29 @@ func Test_statement_type(t *testing.T) {
 	})
 }
 
+func TestAlterTableRenameIsRejectedInUncommittedTransaction(t *testing.T) {
+	ctx := context.Background()
+	ses := &Session{feSessionImpl: feSessionImpl{
+		txnHandler: &TxnHandler{optionBits: OPTION_BEGIN},
+	}}
+
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "alter table rn rename to rn2", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	allowed, err := statementCanBeExecutedInUncommittedTransaction(ctx, ses, stmt)
+	require.False(t, allowed)
+	require.EqualError(t, err, "not supported: ALTER TABLE RENAME in an active transaction")
+
+	columnRename, err := parsers.ParseOne(ctx, dialect.MYSQL, "alter table rn rename column a to b", 1)
+	require.NoError(t, err)
+	defer columnRename.Free()
+
+	allowed, err = statementCanBeExecutedInUncommittedTransaction(ctx, ses, columnRename)
+	require.True(t, allowed)
+	require.NoError(t, err)
+}
+
 func TestLockTablesSessionState(t *testing.T) {
 	ses := &Session{}
 
