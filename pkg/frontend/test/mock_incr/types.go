@@ -123,10 +123,10 @@ func (mr *MockAutoIncrementServiceMockRecorder) GetLastAllocateTS(ctx, tableID, 
 }
 
 // InsertValues mocks base method.
-func (m *MockAutoIncrementService) InsertValues(ctx context.Context, tableID uint64, tableVersion uint32, txn client.TxnOperator, vecs []*vector.Vector, rows int, estimate int64) (uint64, error) {
+func (m *MockAutoIncrementService) InsertValues(ctx context.Context, tableID uint64, tableVersion uint32, txn client.TxnOperator, vecs []*vector.Vector, rows int, estimate int64) (incrservice.GeneratedIDs, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "InsertValues", ctx, tableID, tableVersion, txn, vecs, rows, estimate)
-	ret0, _ := ret[0].(uint64)
+	ret0, _ := ret[0].(incrservice.GeneratedIDs)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }

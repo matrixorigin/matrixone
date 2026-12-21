@@ -308,6 +308,12 @@ func guardReadOnlyCommand(ctx context.Context, ses FeSession, stmt tree.Statemen
 	case *tree.Reset:
 		return nil
 	case *tree.CallStmt:
+		// The procedure runs in a separate transaction. A caller's rollback
+		// cannot undo its persistent writes. Read-only calls inherit the guard.
+		if client, ok := ses.(*Session); ok && !client.GetIsInternal() &&
+			client.GetTxnHandler().InMultiStmtTransactionMode() && !readOnlyTxn(client) {
+			return moerr.NewNotSupported(ctx, "CALL in a multi-statement transaction")
+		}
 		if !isIcebergBuiltinProcedure(st) {
 			return nil
 		}

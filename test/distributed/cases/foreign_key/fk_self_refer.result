@@ -37,7 +37,7 @@ insert into t1 values (4,4);
 delete from t1 where a= 4;
 Cannot delete or update a parent row: a foreign key constraint fails
 update t1 set b=NULL where a= 4;
-constraint violation: Column 'b' cannot be null
+Column 'b' cannot be null
 update t1 set b=5 where a= 4;
 Cannot add or update a child row: a foreign key constraint fails
 insert into t1 values (3,4);

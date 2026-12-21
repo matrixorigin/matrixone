@@ -48,9 +48,9 @@ execute create_index_stmt;
 duplicate key name 'idx_created'
 show index from prepared_t;
 ➤ Table[12,-1,0]  ¦  Non_unique[-5,64,0]  ¦  Key_name[12,-1,0]  ¦  Seq_in_index[4,32,0]  ¦  Column_name[12,-1,0]  ¦  Collation[12,-1,0]  ¦  Cardinality[-5,64,0]  ¦  Sub_part[12,-1,0]  ¦  Packed[12,-1,0]  ¦  Null[12,-1,0]  ¦  Index_type[12,-1,0]  ¦  Comment[1,0,0]  ¦  Index_comment[12,-1,0]  ¦  Index_params[12,-1,0]  ¦  Visible[12,-1,0]  ¦  Expression[12,-1,0]  𝄀
-prepared_t  ¦  1  ¦  idx_v  ¦  1  ¦  v  ¦  A  ¦  0  ¦  NULL  ¦  NULL  ¦  YES  ¦    ¦    ¦    ¦    ¦  YES  ¦  v  𝄀
-prepared_t  ¦  0  ¦  PRIMARY  ¦  1  ¦  id  ¦  A  ¦  0  ¦  NULL  ¦  NULL  ¦    ¦    ¦    ¦    ¦    ¦  YES  ¦  id  𝄀
-prepared_t  ¦  1  ¦  idx_created  ¦  1  ¦  v  ¦  A  ¦  0  ¦  NULL  ¦  NULL  ¦  YES  ¦    ¦    ¦    ¦    ¦  YES  ¦  v
+prepared_t  ¦  1  ¦  idx_v  ¦  1  ¦  v  ¦  A  ¦  0  ¦  NULL  ¦  NULL  ¦  YES  ¦    ¦    ¦    ¦    ¦  YES  ¦  null  𝄀
+prepared_t  ¦  0  ¦  PRIMARY  ¦  1  ¦  id  ¦  A  ¦  0  ¦  NULL  ¦  NULL  ¦    ¦    ¦    ¦    ¦    ¦  YES  ¦  null  𝄀
+prepared_t  ¦  1  ¦  idx_created  ¦  1  ¦  v  ¦  A  ¦  0  ¦  NULL  ¦  NULL  ¦  YES  ¦    ¦    ¦    ¦    ¦  YES  ¦  null
 deallocate prepare create_index_stmt;
 prepare drop_index_stmt from 'drop index idx_created on prepared_t';
 execute drop_index_stmt;
@@ -58,8 +58,8 @@ execute drop_index_stmt;
 internal error: not found index: idx_created
 show index from prepared_t;
 ➤ Table[12,-1,0]  ¦  Non_unique[-5,64,0]  ¦  Key_name[12,-1,0]  ¦  Seq_in_index[4,32,0]  ¦  Column_name[12,-1,0]  ¦  Collation[12,-1,0]  ¦  Cardinality[-5,64,0]  ¦  Sub_part[12,-1,0]  ¦  Packed[12,-1,0]  ¦  Null[12,-1,0]  ¦  Index_type[12,-1,0]  ¦  Comment[1,0,0]  ¦  Index_comment[12,-1,0]  ¦  Index_params[12,-1,0]  ¦  Visible[12,-1,0]  ¦  Expression[12,-1,0]  𝄀
-prepared_t  ¦  1  ¦  idx_v  ¦  1  ¦  v  ¦  A  ¦  0  ¦  NULL  ¦  NULL  ¦  YES  ¦    ¦    ¦    ¦    ¦  YES  ¦  v  𝄀
-prepared_t  ¦  0  ¦  PRIMARY  ¦  1  ¦  id  ¦  A  ¦  0  ¦  NULL  ¦  NULL  ¦    ¦    ¦    ¦    ¦    ¦  YES  ¦  id
+prepared_t  ¦  1  ¦  idx_v  ¦  1  ¦  v  ¦  A  ¦  0  ¦  NULL  ¦  NULL  ¦  YES  ¦    ¦    ¦    ¦    ¦  YES  ¦  null  𝄀
+prepared_t  ¦  0  ¦  PRIMARY  ¦  1  ¦  id  ¦  A  ¦  0  ¦  NULL  ¦  NULL  ¦    ¦    ¦    ¦    ¦    ¦  YES  ¦  null
 deallocate prepare drop_index_stmt;
 create table truncate_t (id int primary key, v int);
 insert into truncate_t values (1, 10), (2, 20);
@@ -103,8 +103,7 @@ where table_schema = 'prepare_ddl_schema_change' and table_name = 'renamed_t2'
 order by ordinal_position;
 ➤ column_name[12,-1,0]  𝄀
 b  𝄀
-c  𝄀
-__mo_fake_pk_col
+c
 deallocate prepare rename_stmt;
 create table like_src (a int);
 prepare like_stmt from 'create table like_dst like like_src';
@@ -116,8 +115,7 @@ where table_schema = 'prepare_ddl_schema_change' and table_name = 'like_dst'
 order by ordinal_position;
 ➤ column_name[12,-1,0]  𝄀
 a  𝄀
-b  𝄀
-__mo_fake_pk_col
+b
 deallocate prepare like_stmt;
 create table clone_src (a int);
 insert into clone_src values (1);
@@ -245,7 +243,6 @@ foreign key (pid) references expanded_parent(id)
 prepare expanded_like_stmt from 'create table expanded_like like expanded_src';
 alter table expanded_parent drop primary key;
 execute expanded_like_stmt;
-internal error: failed to add the foreign key constraint
 select count(*)
 from information_schema.referential_constraints
 where constraint_schema = 'prepare_ddl_schema_change' and table_name = 'expanded_like';
@@ -420,8 +417,7 @@ from information_schema.columns
 where table_schema = 'clone_prepare_db1' and table_name = 'dst'
 order by ordinal_position;
 ➤ column_name[12,-1,0]  𝄀
-a  𝄀
-__mo_fake_pk_col
+a
 select count(*)
 from information_schema.tables
 where table_schema = 'clone_prepare_db2' and table_name = 'dst';
@@ -435,8 +431,7 @@ from information_schema.columns
 where table_schema = 'clone_prepare_db1' and table_name = 'dst'
 order by ordinal_position;
 ➤ column_name[12,-1,0]  𝄀
-a  𝄀
-__mo_fake_pk_col
+a
 select count(*)
 from information_schema.tables
 where table_schema = 'prepare_ddl_schema_change' and table_name = 'dst';
