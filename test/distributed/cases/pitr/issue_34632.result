@@ -14,5 +14,15 @@ restore database issue34632_db from pitr issue34632_pitr '{{issue34632_point}}';
 select id from issue34632_db.t order by id;
 ➤ id[4,32,0]  𝄀
 1
+set time_zone = '+08:00';
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
+select id from issue34632_db.t {as of timestamp '{{issue34632_plus8_point}}'} order by id;
+➤ id[4,32,0]  𝄀
+1
+insert into issue34632_db.t values (3);
+restore database issue34632_db from pitr issue34632_pitr '{{issue34632_plus8_point}}';
+select id from issue34632_db.t order by id;
+➤ id[4,32,0]  𝄀
+1
 drop pitr issue34632_pitr;
 drop database issue34632_db;

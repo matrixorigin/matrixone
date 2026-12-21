@@ -11,5 +11,12 @@ select id from issue34632_db.t {as of timestamp '{{issue34632_point}}'} order by
 insert into issue34632_db.t values (2);
 restore database issue34632_db from pitr issue34632_pitr '{{issue34632_point}}';
 select id from issue34632_db.t order by id;
+set time_zone = '+08:00';
+-- @capture:issue34632_plus8_point
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
+select id from issue34632_db.t {as of timestamp '{{issue34632_plus8_point}}'} order by id;
+insert into issue34632_db.t values (3);
+restore database issue34632_db from pitr issue34632_pitr '{{issue34632_plus8_point}}';
+select id from issue34632_db.t order by id;
 drop pitr issue34632_pitr;
 drop database issue34632_db;
