@@ -580,7 +580,10 @@ func (shuffle *Shuffle) canStage(bat *batch.Batch) bool {
 }
 
 // stageWriteSize returns the bytes rows of bat at sels, or its first rows
-// when sels is nil, take once copied, or more than limit once they exceed it.
+// when sels is nil, take in a stage, or more than limit when they cannot be
+// staged. Only rows whose varlen values fit in their descriptors are staged:
+// a longer value needs area storage, which a stage would grow, and keep or
+// rebuild, per varlen column, costing more than the bucket lock it saves.
 func stageWriteSize(bat *batch.Batch, sels []int64, rows, limit int) int {
 	size := 0
 	for _, vec := range bat.Vecs {
@@ -591,16 +594,13 @@ func stageWriteSize(bat *batch.Batch, sels []int64, rows, limit int) int {
 			continue
 		}
 		for i := range rows {
-			if size > limit {
-				return size
-			}
 			row := i
 			if sels != nil {
 				row = int(sels[i])
 			}
 			// A NULL row's descriptor may be stale; the copy skips it too.
-			if !vec.IsNull(uint64(row)) {
-				size += len(vec.GetBytesAt(row))
+			if !vec.IsNull(uint64(row)) && len(vec.GetBytesAt(row)) > types.VarlenaInlineSize {
+				return limit + 1
 			}
 		}
 	}

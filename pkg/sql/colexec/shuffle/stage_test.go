@@ -387,47 +387,52 @@ func TestStageWriteSizeSkipsNullRows(t *testing.T) {
 	defer bat.Clean(mp)
 
 	typeSize := types.T_varchar.ToType().TypeSize()
-	require.Equal(t, 2*typeSize+1, stageWriteSize(bat, nil, 2, 1<<20))
-	require.Equal(t, 2*typeSize+1, stageWriteSize(bat, []int64{0, 1}, 2, 1<<20))
+	require.Equal(t, 2*typeSize, stageWriteSize(bat, nil, 2, 1<<20))
+	require.Equal(t, 2*typeSize, stageWriteSize(bat, []int64{0, 1}, 2, 1<<20))
 }
 
-// Each varlen column keeps its own peak capacity, so wide values that move
-// from column to column can grow a stage far past its rows. A written stage
-// keeps at most twice its limit.
-func TestWrittenStageKeepsBoundedCapacity(t *testing.T) {
-	const cols = 12
+// A value longer than a varlen descriptor holds is never staged, so a stage
+// needs no area storage: it is allocated once and reused across fills, and
+// no column's area can grow it past its limit.
+func TestStageReusesItsStorage(t *testing.T) {
 	mp := mpool.MustNewZero()
 	proc := testutil.NewProcessWithMPool(t, "", mp)
 	defer proc.Free()
-	arg := stagingShuffle(t, 8, proc)
+	arg := stagingShuffle(t, 32, proc)
 	defer arg.ctr.shufflePool.abort(mp)
 	defer arg.freeStages(proc)
 
-	wide := arg.ctr.stageWriteBytes - cols*types.T_varchar.ToType().TypeSize()
-	for round := range 4 * cols {
-		bat := batch.NewWithSize(cols)
-		for c := range cols {
-			bat.Vecs[c] = vector.NewVec(types.T_varchar.ToType(), mp)
-			value := []byte{}
-			if c == round/4 {
-				value = make([]byte, wide)
-			}
-			require.NoError(t, vector.AppendBytes(bat.Vecs[c], value, false, mp))
-		}
+	newRow := func(value []byte) *batch.Batch {
+		bat := batch.NewWithSize(2)
+		bat.Vecs[0] = testutil.NewInt64Vector(1, types.T_int64.ToType(), mp, false, nil, []int64{1})
+		bat.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), mp)
+		require.NoError(t, vector.AppendBytes(bat.Vecs[1], value, false, mp))
 		bat.SetRowCount(1)
-		staged, err := arg.stageRows(1, bat, nil, proc)
-		bat.Clean(mp)
-		require.NoError(t, err)
-		require.True(t, staged)
-		if round%4 == 3 {
-			arg.ctr.stageWriting = 1
-			arg.stageWritten(proc)
-			if stage := arg.ctr.stages[1]; stage != nil {
-				require.Zero(t, stage.RowCount())
-				require.LessOrEqual(t, stage.Allocated(), 2*arg.ctr.stageLimit)
-			}
-			require.Equal(t, arg.ctr.stagedMemory, arg.ctr.shufflePool.current.Load())
+		return bat
+	}
+	long := newRow(make([]byte, types.VarlenaInlineSize+1))
+	defer long.Clean(mp)
+	staged, err := arg.stageRows(1, long, nil, proc)
+	require.NoError(t, err)
+	require.False(t, staged)
+
+	short := newRow(make([]byte, types.VarlenaInlineSize))
+	defer short.Clean(mp)
+	var first *batch.Batch
+	for range 20 {
+		for arg.ctr.stages[1] == nil || arg.ctr.stages[1].Size() < arg.ctr.stageFlushBytes {
+			staged, err := arg.stageRows(1, short, nil, proc)
+			require.NoError(t, err)
+			require.True(t, staged)
 		}
+		stage := arg.ctr.stages[1]
+		if first == nil {
+			first = stage
+		}
+		require.Same(t, first, stage)
+		require.Zero(t, len(stage.Vecs[1].GetArea()))
+		arg.ctr.stageWriting = 1
+		arg.stageWritten(proc)
 	}
 }
 
