@@ -301,6 +301,8 @@ type QueryBuilder struct {
 	// A duplicate-update clause with no possible conflict is bound only for
 	// validation. Its parameters still belong to the prepared statement.
 	odkuValidationParams map[int32]*plan.Expr
+	// Generated PK, UNIQUE and old-row lookups for a single VALUES row.
+	singleRowODKUProbes map[int32]bool
 
 	// A write admitted by its row-local shape cannot fall back to a UDF.
 	roleRuleRowLocalWrite bool

@@ -2426,7 +2426,9 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 		//right joins does not support non equal join for now
 		if node.SingleJoinDistinctKey != nil || builder.optimizerHints != nil && builder.optimizerHints.disableRightJoin != 0 {
 			node.IsRightJoin = false
-		} else if builder.IsEquiJoin(node) && leftChild.Stats.Outcnt*1.2 < rightChild.Stats.Outcnt {
+		} else if builder.IsEquiJoin(node) &&
+			(leftChild.Stats.Outcnt*1.2 < rightChild.Stats.Outcnt || builder.singleRowODKUProbes[nodeID]) {
+			// Build on the incoming row even when the stored key has stale empty-table statistics.
 			node.IsRightJoin = true
 		}
 

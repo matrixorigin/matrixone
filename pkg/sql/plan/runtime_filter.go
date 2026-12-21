@@ -803,7 +803,12 @@ func (builder *QueryBuilder) generateRuntimeFilters(nodeID int32) {
 			boundedDedupPK := node.JoinType == plan.Node_DEDUP && sortOrder == 0 &&
 				probeCol.Name == tableDef.Pkey.PkeyColName &&
 				buildSize <= float64(GetInFilterCardLimitOnPK(sid, leftChild.Stats.TableCnt))
-			if buildSize/probeNdv >= 0.1 && !boundedDedupPK {
+
+			// A single-row conflict lookup also probes a complete stored key.
+			// Keep the exact IN filter even when its NDV is still tiny.
+			pointODKU := node.JoinType == plan.Node_RIGHT && builder.singleRowODKUProbes[nodeID] &&
+				sortOrder == 0 && probeCol.Name == tableDef.Pkey.PkeyColName
+			if buildSize/probeNdv >= 0.1 && !boundedDedupPK && !pointODKU {
 				if !allowSingleton() {
 					return
 				}

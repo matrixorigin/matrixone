@@ -480,3 +480,66 @@ func TestRuntimeFilterForPrimaryKeyPointUpdate(t *testing.T) {
 		require.True(t, buildTags[probe.RuntimeFilterProbeList[0].Tag], "probe must have a matching build")
 	}
 }
+
+func TestSingleRowOnDupTargetsWithStaleStats(t *testing.T) {
+	const insert = "INSERT INTO constraint_test.dept (deptno,dname,loc) "
+	const update = " ON DUPLICATE KEY UPDATE loc = values(loc)"
+	for _, tc := range []struct {
+		name   string
+		source string
+		rows   float64
+		want   bool
+	}{
+		{"empty table", "VALUES (99,'Sales','NY')", 0, true},
+		{"one row", "VALUES (99,'Sales','NY')", 1, true},
+		{"small NDV", "VALUES (99,'Sales','NY')", 10, true},
+		{"batch", "VALUES (99,'Sales','NY'),(100,'Support','CA')", 1, false},
+		{"select", "SELECT deptno,dname,loc FROM constraint_test.dept", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(true)
+			cleanupMockProcess(t, mock.ctxt.GetProcess())
+			ctx := &perTableStatsCompilerContext{MockCompilerContext: &mock.ctxt, statsCache: NewStatsCache()}
+			base := mock.ctxt.tables["dept"]
+			base.Indexes = base.Indexes[:1]
+			index := mock.ctxt.tables[base.Indexes[0].IndexTableName]
+			for _, table := range []*planpb.TableDef{base, index} {
+				stats := NewStatsInfo()
+				stats.TableName, stats.TableCnt = table.Name, tc.rows
+				stats.NdvMap[table.Pkey.PkeyColName] = tc.rows
+				ctx.statsCache.Set(table.TblId, stats)
+			}
+			stmt, err := mysql.ParseOne(t.Context(), insert+tc.source+update, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			built, err := BuildPlan(ctx, stmt, false)
+			require.NoError(t, err)
+			query := built.GetQuery()
+			found := make(map[uint64]int)
+			for id := range cteReachablePlanNodes(query) {
+				join := query.Nodes[id]
+				if join.NodeType != planpb.Node_JOIN || (join.JoinType != planpb.Node_LEFT && join.JoinType != planpb.Node_RIGHT) {
+					continue
+				}
+				side := 1
+				if join.JoinType == planpb.Node_RIGHT {
+					side = 0
+				}
+				probe := query.Nodes[join.Children[side]]
+				if probe.NodeType != planpb.Node_TABLE_SCAN {
+					continue
+				}
+				found[probe.TableDef.TblId]++
+				if tc.want {
+					require.Len(t, probe.RuntimeFilterProbeList, 1)
+					require.Len(t, join.RuntimeFilterBuildList, 1)
+					require.Equal(t, join.RuntimeFilterBuildList[0].Tag, probe.RuntimeFilterProbeList[0].Tag)
+				} else {
+					require.Empty(t, probe.RuntimeFilterProbeList)
+				}
+			}
+			require.Equal(t, 2, found[base.TblId], "primary probe and resolved old row")
+			require.Equal(t, 1, found[index.TblId], "unique probe")
+		})
+	}
+}
