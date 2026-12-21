@@ -614,3 +614,47 @@ def test_mutation_offset_preserves_exact_rows(client, tables):
     assert rows() == [(1, 'first'), (2, 'blue'), (3, None)]
     Query(model, client).order_by('id DESC').limit(1).offset(0).delete()
     assert rows() == [(1, 'first'), (2, 'blue')]
+
+
+@pytest.mark.asyncio
+async def test_projection_identity_with_colliding_names(client, async_client):
+    from matrixone.orm import Query
+
+    table = 'project_' + uuid.uuid4().hex
+
+    class Offset(sa.TypeDecorator):
+        impl = sa.Integer
+        cache_ok = True
+
+        def process_result_value(self, value, dialect):
+            return value + 100
+
+    class Left(declarative_base()):
+        __tablename__ = table
+        key = sa.Column('id', sa.Integer, primary_key=True)
+        value = sa.Column('n', Offset)
+
+    class Right(declarative_base()):
+        __tablename__ = table
+        id = sa.Column(sa.Integer, primary_key=True)
+        value = sa.Column('n', sa.Integer)
+        n = sa.orm.column_property(value * 2)
+
+    client.execute(f'CREATE TABLE {table} (id INT PRIMARY KEY, n INT)')
+    try:
+        client.execute(f'INSERT INTO {table} VALUES (1, 4)')
+        legacy = Query(Left, client).select('id AS `key`', 'n AS `value`').first()
+        assert (legacy.key, legacy.value) == (1, 4)
+        for owner in (client, async_client):
+            row = owner.query(Right).first()
+            if inspect.isawaitable(row):
+                row = await row
+            assert (row.id, row.value, row.n) == (1, 4, 8)
+            other = sa.orm.aliased(Right, name='rhs')
+            query = owner.query(Left).join(other, Left.key == other.id)
+            row = query.select('rhs.*', Left.value.label('processed')).first()
+            if inspect.isawaitable(row):
+                row = await row
+            assert (row.id, row.n, row.processed) == (1, 4, 104)
+    finally:
+        client.execute(f'DROP TABLE IF EXISTS {table}')

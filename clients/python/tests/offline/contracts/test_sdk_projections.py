@@ -138,3 +138,43 @@ def test_distance_bound_applies_to_each_alternative(suffix):
         db.execute('INSERT INTO docs VALUES (1,3),(2,1),(3,0)')
         sql = _VectorManagerBase._build_range_search_sql('docs', 'v', [0], 1, ['id'], 'id=1 OR id=2' + suffix)
         assert db.execute(sql).fetchall() == [(2, 1)]
+
+
+def test_legacy_aliases_preserve_mapped_attribute_names(client):
+    row = Query(Partial, client).select('id AS key', 'text AS label', 'n').one()
+    assert (row.key, row.label) == (1, 'red')
+    assert not hasattr(row, 'n')
+
+
+class Colliding(declarative_base()):
+    __tablename__ = 'items'
+    id = sa.Column(sa.Integer, primary_key=True)
+    value = sa.Column('n', sa.Integer)
+    n = column_property(value * 2)
+
+
+def test_computed_key_can_match_a_different_physical_column(client):
+    for model in (Colliding, sa.orm.aliased(Colliding)):
+        row = client.query(model).one()
+        assert (row.id, row.value, row.n) == (1, 4, 8)
+        fields = (model.id, model.value, model.n)
+        for query in (client.query(model).select(*fields), client.query(*fields)):
+            projected = query.one()
+            assert (projected.id, projected.value, projected.n) == tuple(projected) == (1, 4, 8)
+        assert client.query(model.value).one().n == 4
+
+
+def test_join_wildcards_use_their_own_column_types(client):
+    class Typed(declarative_base()):
+        __tablename__ = 'items'
+        id = sa.Column(sa.Integer, primary_key=True)
+        n = sa.Column(PlusOne)
+        text = sa.Column(sa.String)
+
+    other = sa.orm.aliased(Item, name='other')
+    q = client.query(Typed).join(other, Typed.id == other.id)
+    score = sa.type_coerce(other.n * 2, PlusOne).label('score')
+    assert tuple(q.select('other.*', score).one()) == (1, 4, 'red', 9)
+    assert tuple(q.select('items.*', score).one()) == (1, 5, 'red', 9)
+    assert tuple(q.select('*', score).one()) == (1, 5, 'red', 1, 4, 'red', 9)
+    assert tuple(q.select('other.*', score, 'items.*').one()) == (1, 4, 'red', 9, 1, 5, 'red')

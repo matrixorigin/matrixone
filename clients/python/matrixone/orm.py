@@ -39,7 +39,7 @@ from ._query_compilation import (
     compile_cte,
     normalize_expression,
 )
-from ._sql_literals import sql_identifier, sql_literal, substitute_parameters
+from ._sql_literals import identifier_parts, sql_identifier, sql_literal, substitute_parameters
 from .sql_builder import _validate_mutation_clauses
 from copy import copy
 from typing import Any, Dict, Iterable, List, Optional, TypeVar
@@ -116,12 +116,20 @@ def _computed_attribute(column):
     )
 
 
-def _project(column):
-    # Each fragment compiles independently. Anonymous SQLAlchemy labels can
-    # otherwise collide (anon_1) and have no stable result attribute.
-    if _computed_attribute(column):
-        return column.label(column.key)
+def _project(column, computed_names=()):
+    # Independent fragments can otherwise receive the same anonymous label.
+    if isinstance(column, InstrumentedAttribute) and isinstance(column.property, ColumnProperty):
+        if not isinstance(column.property.expression, Column):
+            return column.label(column.key)
+        # Retain legacy SQL names unless a computed field needs that label.
+        if computed_names and column.name in computed_names and column.key != column.name:
+            return column.label(column.key)
     return normalize_expression(column)
+
+
+def _project_columns(columns):
+    computed = {col.key for col in columns if _computed_attribute(col)}
+    return [_project(col, computed) for col in columns]
 
 
 def create_query(query_type, client, columns, snapshot=None, transaction_wrapper=None):
@@ -151,10 +159,11 @@ def create_query(query_type, client, columns, snapshot=None, transaction_wrapper
                 return query_type(item, client, transaction_wrapper=transaction_wrapper, snapshot=snapshot)
             if model is None:
                 model = item
-            projection.extend(_project(getattr(item, prop.key)) for prop in inspected.mapper.column_attrs)
+            projection.extend(getattr(item, prop.key) for prop in inspected.mapper.column_attrs)
         else:
-            projection.append(_project(item))
+            projection.append(item)
     query = query_type(model, client, transaction_wrapper=transaction_wrapper, snapshot=snapshot)
+    projection = _project_columns(projection)
     query._select_columns = projection
     if model is None:
         expressions = [item for item in projection if not isinstance(item, str)]
@@ -490,7 +499,11 @@ class Query:
         mapped = self._mapped_columns()
         if mapped is None:
             return [self.model_class(**dict(zip(columns, row))) for row in result.rows]
+        # A result label can be a mapped attribute alias. Physical names
+        # take precedence, including excluded columns returned by SELECT *.
         attributes = {name: key for key, name in mapped.items()}
+        physical = {col.name for col in table.columns}
+        attributes.update((key, key) for key in mapped if key not in physical)
         return [
             self.model_class(**{attributes[name]: value for name, value in zip(columns, row) if name in attributes})
             for row in result.rows
@@ -873,7 +886,6 @@ class BaseMatrixOneQuery:
         from sqlalchemy.sql import visitors
         from sqlalchemy.sql.elements import ClauseElement
         from sqlalchemy.sql.selectable import FromClause, ScalarSelect, Select, TableClause
-        from ._sql_literals import identifier_parts
 
         if not (predicate and hasattr(expression, 'compile_for_query')):
             expression = normalize_expression(expression)
@@ -993,7 +1005,7 @@ class BaseMatrixOneQuery:
 
     def select(self, *columns) -> "BaseMatrixOneQuery":
         """Add SELECT columns - SQLAlchemy style"""
-        self._select_columns = [_project(column) for column in columns]
+        self._select_columns = _project_columns(columns)
         return self
 
     def cte(self, name: str, recursive: bool = False) -> CTE:
@@ -1561,56 +1573,94 @@ class BaseMatrixOneQuery:
             return rows[0][0]
         return getattr(rows[0], next(iter(self._columns)))
 
-    def _result_expressions(self, names, by_name):
-        """Align projections with physical result slots before applying processors."""
-        projection = self._select_columns
-        if not projection:
-            return [by_name.get(name) for name in names], False
+    def _wildcard_sources(self, token):
+        sources = [self._root_selectable, *self._joined_selectables]
+        if token == '*':
+            return sources if any(source is not None for source in sources) else [None]
+        parts = identifier_parts(token[:-2], qualified=True)
+        matches = [
+            source
+            for source in sources
+            if getattr(source, 'name', None) == parts[-1]
+            and (len(parts) == 1 or getattr(source, 'schema', None) == parts[0])
+        ]
+        return matches if len(matches) == 1 else [None]
 
-        stars = []
+    def _result_expressions(self, names):
+        """Match typed projections to cursor slots without crossing source boundaries."""
+        projection = self._select_columns
+        stars = {}
         for index, col in enumerate(projection):
             if isinstance(col, str) or getattr(col, 'is_literal', False):
                 token = str(col).strip()
                 if token == '*' or token.endswith('.*'):
-                    stars.append(index)
+                    stars[index] = self._wildcard_sources(token)
         if not stars:
             return projection, False
-
-        # A contiguous group expands to all slots between the fixed prefix
-        # and suffix. Separate groups have no reliable cursor boundary.
-        start, stop = stars[0], stars[-1] + 1
-        if stop - start != len(stars):
-            raise ValueError('Keep wildcard projections together when selecting expressions')
-        end = len(names) - (len(projection) - stop)
-        if end - start < len(stars):
-            raise ValueError('Missing wildcard columns in query result')
-        expanded = [by_name.get(name) for name in names[start:end]]
-        return projection[:start] + expanded + projection[stop:], True
+        expressions = []
+        for index, col in enumerate(projection):
+            if index not in stars:
+                expressions.append(col)
+                continue
+            sources = stars[index]
+            start = len(expressions)
+            if len(stars) == 1 and len(sources) == 1:
+                # The database may have additional columns absent from the model.
+                end = len(names) - (len(projection) - index - 1)
+                if end <= start:
+                    raise ValueError('Missing wildcard columns in query result')
+                source = sources[0]
+                columns = {c.name: c for c in source.c} if source is not None else {}
+                expressions.extend(columns.get(name) for name in names[start:end])
+            else:
+                # A joined * or several wildcards need verified boundaries.
+                if any(source is None for source in sources):
+                    raise ValueError('Cannot determine wildcard boundaries for unmapped sources')
+                expanded = [c for source in sources for c in source.c]
+                if list(names[start:start + len(expanded)]) != [c.name for c in expanded]:
+                    raise ValueError('Wildcard columns do not match the declared sources')
+                expressions.extend(expanded)
+        if len(expressions) != len(names):
+            raise ValueError('Wildcard projection does not match result width')
+        return expressions, True
 
     def _materialize(self, result):
         rows = result.rows if hasattr(result, 'rows') else result.fetchall()
         if not rows:
             return []
         dialect = self._result_dialect(result)
-        attributes = {
-            key if _computed_attribute(column) else column.name: key for key, column in self._columns.items()
-        }
-        by_name = {name: self._columns[key] for name, key in attributes.items()}
+        mapped = not self._select_columns and self._is_sqlalchemy_model
+        if mapped:
+            # Keep one slot per projected property even when the label of a
+            # computed property equals another property's physical column name.
+            expected = [key if _computed_attribute(col) else col.name for key, col in self._columns.items()]
         names = getattr(result, 'columns', None)
         if names is None or callable(names):
             if hasattr(result, 'keys'):
                 names = list(result.keys())
+            elif self._select_columns:
+                names = self._extract_select_columns()
             else:
-                names = (
-                    self._extract_select_columns()
-                    if self._select_columns
-                    else list(by_name)
-                )
+                names = expected if mapped else [col.name for col in self._columns.values()]
         if any(len(row) != len(names) for row in rows):
             raise ValueError('Query result column metadata does not match row width')
-        if not self._select_columns and self._is_sqlalchemy_model and not by_name.keys() <= set(names):
-            raise ValueError('Mapped query result is missing declared columns')
-        expressions, wildcard = self._result_expressions(names, by_name)
+        if self._select_columns:
+            expressions, wildcard = self._result_expressions(names)
+        else:
+            if mapped and list(names) == expected:
+                attributes = list(self._columns)
+            else:
+                # Raw or typed executors may reorder fields or return extra
+                # columns. Match by name only if that mapping is unambiguous.
+                by_name = dict(zip(expected, self._columns)) if mapped else {
+                    col.name: key for key, col in self._columns.items()
+                }
+                if mapped and (
+                    len(by_name) != len(expected) or len(set(names)) != len(names) or not by_name.keys() <= set(names)
+                ):
+                    raise ValueError('Mapped query result is missing declared columns or has ambiguous labels')
+                attributes = [by_name.get(name) for name in names]
+            expressions, wildcard = [self._columns.get(key) for key in attributes], False
         # These buffered builders execute raw SQL, so SQLAlchemy has no typed
         # result metadata. Apply each declared processor exactly once here.
         processors = []
@@ -1647,7 +1697,7 @@ class BaseMatrixOneQuery:
 
             constructor = inspect(self.model_class).mapper.class_ if self._is_sqlalchemy_model else self.model_class
             return [
-                constructor(**{attributes[name]: value for name, value in zip(names, row) if name in attributes})
+                constructor(**{key: value for key, value in zip(attributes, row) if key is not None})
                 for row in rows
             ]
         return [self._create_row_data(row, columns) for row in rows]
