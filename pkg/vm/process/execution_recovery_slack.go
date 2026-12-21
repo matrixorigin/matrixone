@@ -40,9 +40,10 @@ import "math"
 // as before.
 //
 // Slack never displaces required work:
-//   - A generation holds at most one step of slack. It is admitted only when
-//     the ledger admits it as it stands, without a refresh; otherwise the
-//     raise is admitted exactly.
+//   - A generation holds at most one step of slack, and a step of
+//     recoverySlackFrozen or more is never admitted as slack. It is admitted
+//     only when the ledger admits it as it stands, without a refresh;
+//     otherwise the raise is admitted exactly.
 //   - acquireMemoryLocked, the one place memory is charged, releases all
 //     slack before it would reject a request, in whichever order the slack
 //     and the request arrived.
@@ -111,7 +112,9 @@ func (g *ExecutionResourceGeneration) acquireRecoveryCapacityInSteps(size, step 
 				return nil
 			}
 			need := size - left
-			if step == 0 || need > math.MaxUint64-step ||
+			// The balance never holds more than one step, so a step below
+			// recoverySlackFrozen keeps the frozen bit free.
+			if step == 0 || step >= recoverySlackFrozen || need > math.MaxUint64-step ||
 				!g.memoryAdmitsWithoutRefreshLocked(need+step) {
 				break
 			}

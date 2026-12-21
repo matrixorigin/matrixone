@@ -16,6 +16,7 @@ package process
 
 import (
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -614,6 +615,34 @@ func TestRecoverySlackDrawsStopAboveALoweredCap(t *testing.T) {
 		"the locked path found the CN within its cap and unfroze the slack")
 	require.NoError(t, recovery.EnsureCapacityInSteps(floor+2*raise, step))
 	requireRecoverySlackLedger(t, budget, g)
+}
+
+// A step too large for the balance to hold beside the frozen bit is not
+// admitted as slack: the raise is admitted exactly, and closing returns all.
+func TestRecoverySlackRefusesAStepThatReachesTheFrozenBit(t *testing.T) {
+	for _, step := range []uint64{recoverySlackFrozen, math.MaxUint64 - 1} {
+		t.Run(fmt.Sprintf("step=%d", step), func(t *testing.T) {
+			budget := MustNewExecutionResourceBudget(math.MaxUint64, math.MaxUint64)
+			g, err := budget.OpenGeneration(1)
+			require.NoError(t, err)
+			defer g.Close()
+			recovery, err := NewExecutionRecoveryCapacity(g)
+			require.NoError(t, err)
+			require.NoError(t, recovery.EnsureCapacityInSteps(1, step))
+			require.Zero(t, recoverySlack(budget, g))
+			require.Equal(t, uint64(1), g.Used())
+			requireRecoverySlackLedger(t, budget, g)
+
+			require.NoError(t, recovery.Close())
+			require.Zero(t, g.Used())
+			budget.mu.Lock()
+			require.Zero(t, budget.aggregateUsed)
+			require.Zero(t, budget.recoveryCapacityUnused)
+			budget.mu.Unlock()
+			require.NoError(t, g.AcquireAllocationCapacity(1<<20))
+			g.ReleaseAllocationCapacity(1 << 20)
+		})
+	}
 }
 
 // A draw prepared from a read before the cap was lowered cannot complete
