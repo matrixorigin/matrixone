@@ -3165,10 +3165,25 @@ func TestCompileShuffleGroupKeepsCoordinatorOnlyGroupOnCoordinator(t *testing.T)
 			require.NoError(t, err)
 			agg.AggList = []*plan.Expr{maxFn}
 		}},
-		{name: "projection after the group", local: true, place: func(t *testing.T, c *Compile, agg *plan.Node) {
+		{name: "grouping key", local: true, place: func(t *testing.T, c *Compile, agg *plan.Node) {
+			foundRows, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, "found_rows", nil)
+			require.NoError(t, err)
+			agg.GroupBy = append(agg.GroupBy, foundRows)
+		}},
+		// compileProjection and compileRestrict move these to the coordinator
+		// after the group, so the owners keep the distributed shuffle.
+		{name: "projection after the group", place: func(t *testing.T, c *Compile, agg *plan.Node) {
 			foundRows, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, "found_rows", nil)
 			require.NoError(t, err)
 			agg.ProjectList = []*plan.Expr{plan2.DeepCopyExpr(agg.GroupBy[0]), foundRows}
+		}},
+		{name: "having after the group", place: func(t *testing.T, c *Compile, agg *plan.Node) {
+			foundRows, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, "found_rows", nil)
+			require.NoError(t, err)
+			zero := plan2.MakePlan2Int64ConstExprWithType(0)
+			positive, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, ">", []*plan.Expr{foundRows, zero})
+			require.NoError(t, err)
+			agg.FilterList = []*plan.Expr{positive}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

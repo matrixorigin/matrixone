@@ -8921,11 +8921,11 @@ func (c *Compile) compileLocalShuffleGroup(node *plan.Node, inputSS []*Scope, no
 
 func (c *Compile) compileShuffleGroup(node *plan.Node, inputSS []*Scope, nodes []*plan.Node) []*Scope {
 	stageNodes := c.shuffleStageNodes(inputSS)
-	if c.requiresCoordinator(node) {
+	if c.groupRequiresCoordinator(node) {
 		// ensureCoordinatorOnlyFunctions moved the input to the coordinator.
 		// Owners on other CNs would evaluate FOUND_ROWS() or user-level locks
-		// in a rebuilt session that lacks their state; the group and its
-		// projection keep their parallel owners on the coordinator instead.
+		// in a rebuilt session that lacks their state; the group keeps its
+		// parallel owners on the coordinator instead.
 		stageNodes = c.coordinatorStageNodes()
 	}
 	if node.Stats.HashmapStats.ShuffleMethod == plan.ShuffleMethod_Reuse {
@@ -9004,6 +9004,15 @@ func (c *Compile) compileShuffleGroup(node *plan.Node, inputSS []*Scope, nodes [
 	c.appendPrescopes(shuffleGroups, inputSS, stageNodes)
 	return shuffleGroups
 
+}
+
+// groupRequiresCoordinator reports whether the Group operator itself evaluates
+// a coordinator-only function. compileRestrict and compileProjection move a
+// HAVING or projection that needs the coordinator there after the group.
+func (c *Compile) groupRequiresCoordinator(node *plan.Node) bool {
+	owned := *node
+	owned.FilterList, owned.ProjectList = nil, nil
+	return c.requiresCoordinator(&owned)
 }
 
 func (c *Compile) appendPrescopes(parents, children []*Scope, stageNodes engine.Nodes) {

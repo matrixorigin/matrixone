@@ -15,6 +15,10 @@ select count(*) as wrong_groups
 from (select k, max(v + found_rows()) as m from t group by k) g
 where m <> (k % 7) + 3;
 
+select k from t order by k limit 3;
+select count(*) as having_groups
+from (select k, max(v) as m from t group by k having max(v) + found_rows() >= 4) g;
+
 select k from t order by k limit 4;
 select count(b.k) as join_rows
 from t a left join t b on a.k = b.k and a.v + b.v + found_rows() >= 4;
