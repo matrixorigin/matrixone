@@ -300,7 +300,7 @@ func (c *cancelAfterPolls) Err() error {
 	return nil
 }
 
-// A worker notices a cancellation between two chunks of its own rows, and does
+// A worker notices a cancellation between two of its input batches, and does
 // not publish a total of some of them.
 func TestSharedTotalCanceledWhileAggregating(t *testing.T) {
 	for name, newWindow := range map[string]func() *Window{
@@ -324,19 +324,23 @@ func TestSharedTotalCanceledWhileAggregating(t *testing.T) {
 				}
 				input = integerInput(t, mp, values)
 			}
-			for _, bat := range input {
-				require.NoError(t, arg.ctr.appendInput(proc, bat))
-				bat.Clean(mp)
-			}
-			require.NoError(t, arg.ctr.evalAggVector(arg.ctr.bat, proc))
 
 			ctx := &cancelAfterPolls{Context: proc.Ctx, limit: 3, done: make(chan struct{})}
 			parent := proc.Ctx
 			proc.Ctx = ctx
-			state, err := arg.ctr.partialTotal(0, arg, proc, false)
+			var err error
+			added := 0
+			for _, bat := range input {
+				if err == nil {
+					if err = arg.ctr.appendTotalInput(arg, proc, bat); err == nil {
+						added++
+					}
+				}
+				bat.Clean(mp)
+			}
 			require.Error(t, err)
-			require.Nil(t, state)
-			require.Less(t, ctx.polls, chunks, "it stops at the chunk where it was canceled")
+			require.Less(t, added, chunks, "it stops at the batch where it was canceled")
+			require.Len(t, arg.ctr.total.chunks, added)
 			require.Empty(t, arg.Total.partials)
 
 			proc.Ctx = parent
@@ -462,4 +466,52 @@ func BenchmarkSharedTotal(b *testing.B) {
 			}
 		}
 	}
+}
+
+// A worker emits its input batches in order, each once, with the total, and
+// releases each kept copy once the consumer asks for the next batch.
+func TestSharedTotalStreamsKeptBatches(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+	const rows = 4*colexec.DefaultBatchSize + 3
+	input := totalInput(t, mp, 0, rows)
+	var sum uint64
+	for v := range rows {
+		if v%7 != 0 {
+			sum += uint64(v)
+		}
+	}
+	child := colexec.NewMockOperator().WithBatchs(input)
+	arg := totalWindow(aggexec.AggIdOfSum)
+	arg.Total = NewTotalExchange(1)
+	arg.AppendChild(child)
+	require.NoError(t, arg.Prepare(proc))
+
+	next, batches := 0, 0
+	for {
+		result, err := arg.Call(proc)
+		require.NoError(t, err)
+		require.Equal(t, batches, arg.ctr.total.freed, "the batches before the one returned are released")
+		if result.Batch == nil {
+			break
+		}
+		batches++
+		bat := result.Batch
+		require.Len(t, bat.Vecs, 2)
+		for row := range bat.RowCount() {
+			require.Equal(t, next%7 == 0, bat.Vecs[0].IsNull(uint64(row)))
+			if next%7 != 0 {
+				require.Equal(t, uint64(next), vector.GetFixedAtNoTypeCheck[types.Decimal128](bat.Vecs[0], row).B0_63)
+			}
+			require.Equal(t, types.Decimal128{B0_63: sum}, totalSum(bat.Vecs[1], row))
+			next++
+		}
+	}
+	require.Equal(t, rows, next)
+	require.Equal(t, len(input), batches)
+
+	arg.Free(proc, false, nil)
+	child.Free(proc, false, nil)
+	proc.Free()
+	require.Zero(t, mp.CurrNB())
 }

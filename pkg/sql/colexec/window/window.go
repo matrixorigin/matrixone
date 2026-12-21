@@ -388,7 +388,11 @@ func (window *Window) Call(proc *process.Process) (callResult vm.CallResult, cal
 				if result.Batch.IsEmpty() {
 					continue
 				}
-				err = ctr.appendInput(proc, result.Batch)
+				if window.Total != nil {
+					err = ctr.appendTotalInput(window, proc, result.Batch)
+				} else {
+					err = ctr.appendInput(proc, result.Batch)
+				}
 				if err != nil {
 					return result, err
 				}
@@ -397,11 +401,18 @@ func (window *Window) Call(proc *process.Process) (callResult vm.CallResult, cal
 			if err = ctr.shareTotals(window, proc); err != nil {
 				return vm.NewCallResult(), err
 			}
-			ctr.emitOffset = 0
-			ctr.status = emit
-			if ctr.bat == nil || ctr.bat.IsEmpty() {
-				ctr.status = done
+			ctr.status = emitTotal
+		case emitTotal:
+			result := vm.NewCallResult()
+			if result.Batch, err = ctr.emitTotal(proc, analyzer); err != nil {
+				return result, err
 			}
+			if result.Batch == nil {
+				ctr.status = done
+				continue
+			}
+			result.Status = vm.ExecNext
+			return result, nil
 		case receive:
 			result, err := vm.ChildrenCall(window.GetChildren(0), proc, analyzer)
 			if err != nil {
