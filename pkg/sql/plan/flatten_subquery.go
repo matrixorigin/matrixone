@@ -503,6 +503,10 @@ func (builder *QueryBuilder) expressionHasVaryingScalarSubquery(expr *plan.Expr)
 // scalarResultMayChangeWhenRepeated reports whether evaluating the same row
 // again could change the result or repeat a side effect.
 func scalarResultMayChangeWhenRepeated(expr *plan.Expr) bool {
+	return scalarResultMayVary(expr, false)
+}
+
+func scalarResultMayVary(expr *plan.Expr, stableSequenceReads bool) bool {
 	if expr == nil {
 		return true
 	}
@@ -518,7 +522,7 @@ func scalarResultMayChangeWhenRepeated(expr *plan.Expr) bool {
 	case *plan.Expr_T:
 		return item.T == nil
 	case *plan.Expr_Lit:
-		return item.Lit == nil || (item.Lit.Src != nil && scalarResultMayChangeWhenRepeated(item.Lit.Src))
+		return item.Lit == nil || (item.Lit.Src != nil && scalarResultMayVary(item.Lit.Src, stableSequenceReads))
 	case *plan.Expr_Vec:
 		// Constant IN lists can be encoded as an immutable literal vector.
 		return item.Vec == nil
@@ -527,7 +531,7 @@ func scalarResultMayChangeWhenRepeated(expr *plan.Expr) bool {
 			return true
 		}
 		for _, arg := range item.List.List {
-			if scalarResultMayChangeWhenRepeated(arg) {
+			if scalarResultMayVary(arg, stableSequenceReads) {
 				return true
 			}
 		}
@@ -545,15 +549,16 @@ func scalarResultMayChangeWhenRepeated(expr *plan.Expr) bool {
 			return true
 		}
 		overload, ok := function.GetFunctionByIdWithoutError(item.F.Func.Obj)
-		if !ok || overload.CannotFold() {
+		if !ok {
 			return true
 		}
 		functionID, _ := function.DecodeOverloadID(item.F.Func.Obj)
-		if function.HasExecutionSideEffects(functionID) {
+		read := stableSequenceReads && (functionID == function.CURRVAL || functionID == function.LASTVAL)
+		if !read && (overload.CannotFold() || function.HasExecutionSideEffects(functionID)) {
 			return true
 		}
 		for _, arg := range item.F.Args {
-			if scalarResultMayChangeWhenRepeated(arg) {
+			if scalarResultMayVary(arg, stableSequenceReads) {
 				return true
 			}
 		}
