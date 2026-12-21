@@ -139,6 +139,39 @@ type container struct {
 	selectionBacking  []int64
 	selectionOffsets  []int64
 	selectionMetadata *process.ExecutionTransientMemoryReservation
+
+	// stages hold a local producer's small writes per destination bucket, one
+	// batch per bucket reused for the producer's life, so the producer takes
+	// a bucket lock once per staged batch rather than once per input batch
+	// and bucket. Only the producer goroutine touches the stage fields, and it
+	// frees them before it ends.
+	stages []*batch.Batch
+	// A stage is written at stageFlushRows rows or stageFlushBytes bytes; a
+	// stage below both can take any small write, of at most stageWriteBytes.
+	stageFlushRows  int
+	stageFlushBytes int
+	stageWriteBytes int
+	// stageLimit is a stage's byte limit.
+	stageLimit int
+	// stageAllocated is each stage's allocation as last noted; stagedMemory
+	// is their sum, and stagedCounted the part counted in the pool's memory.
+	stageAllocated []int64
+	stagedCounted  int64
+	// stageWriting is the bucket whose stage is the pending batch, or -1.
+	stageWriting int
+	stageCursor  int
+	stagedMemory int64
+	// stageDrain writes partial stages too: the child has ended (childDone)
+	// or a recursive marker (heldLast) waits behind the rows.
+	stageDrain bool
+	// stagesFull lists the buckets whose stages filled and are not written
+	// yet, so the producer looks only at those.
+	stagesFull []int
+	// stageClosedSeen is the pool's closed-bucket count at the producer's
+	// last look for closed stages.
+	stageClosedSeen int32
+	childDone       bool
+	heldLast        *batch.Batch
 }
 
 type directHandoff struct {
