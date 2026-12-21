@@ -28,6 +28,7 @@ This provides better type safety and integration with SQLAlchemy.
 
 from __future__ import annotations
 
+from collections import Counter
 import logging
 import re
 from ._query_compilation import (
@@ -40,7 +41,7 @@ from ._query_compilation import (
     compile_cte,
     normalize_expression,
 )
-from ._sql_literals import identifier_parts, sql_identifier, sql_literal, substitute_parameters
+from ._sql_literals import identifier_parts, projection_fields, sql_identifier, sql_literal, substitute_parameters
 from .sql_builder import _validate_mutation_clauses
 from copy import copy
 from typing import Any, Dict, Iterable, List, Optional, TypeVar
@@ -512,8 +513,8 @@ class Query:
         attributes = [physical.get(name, name if name in mapped and name not in excluded else None) for name in columns]
         # An explicit AS can deliberately name an attribute that shares a
         # name with an excluded column. Wildcard slots remain physical.
-        fields = self._select_columns
-        if fields and excluded.intersection(mapped):
+        if self._select_columns and excluded.intersection(mapped):
+            fields = [part for field in self._select_columns for part in projection_fields(field)]
             stars = [i for i, field in enumerate(fields) if _is_wildcard(field)]
             for i, field in enumerate(fields):
                 if not re.search(r'(?i)\s+AS\s+', field):
@@ -1619,38 +1620,66 @@ class BaseMatrixOneQuery:
             raise ValueError('Ambiguous wildcard source')
         return matches or [None]
 
-    def _result_expressions(self, names):
+    @staticmethod
+    def _wildcard_columns(sources, names, dialect):
+        """Resolve one wildcard against its actual slice of the cursor."""
+        declared = [col for source in sources if source is not None for col in source.c]
+        if [c.name for c in declared] == list(names):
+            return declared
+        # A JOIN may include a raw table or a partial model. Preserve raw
+        # slots and convert only columns with an unambiguous source.
+        counts = Counter(names)
+        declared_counts = Counter(c.name for c in declared)
+        columns = {}
+        for col in declared:
+            if not counts[col.name]:
+                continue
+            if counts[col.name] == declared_counts[col.name] == 1:
+                columns[col.name] = col
+            elif col.type._cached_result_processor(dialect, None) is not None:
+                raise ValueError('Ambiguous wildcard result processor for ' + col.name)
+        return [columns.get(name) for name in names]
+
+    def _result_expressions(self, names, dialect):
         """Match typed projections to cursor slots without crossing source boundaries."""
-        projection = self._select_columns
-        stars = {}
-        for index, col in enumerate(projection):
-            if _is_wildcard(col):
-                stars[index] = self._wildcard_sources(str(col).strip())
+        from sqlalchemy.sql.elements import TextClause
+
+        projection = []
+        for col in self._select_columns:
+            if isinstance(col, (str, TextClause)) or getattr(col, 'is_literal', False):
+                fields = projection_fields(str(col))
+                if len(fields) > 1 or _is_wildcard(fields[0]):
+                    projection.extend(fields)
+                    continue
+            projection.append(col)
+
+        stars = {
+            i: self._wildcard_sources(str(col).strip()) for i, col in enumerate(projection) if _is_wildcard(col)
+        }
         if not stars:
-            return projection, False
+            return projection, len(projection) != len(self._select_columns)
+        if len(stars) == 1:
+            start, sources = next(iter(stars.items()))
+            end = len(names) - (len(projection) - start - 1)
+            if end <= start:
+                raise ValueError('Missing wildcard columns in query result')
+            projection[start:start + 1] = self._wildcard_columns(sources, names[start:end], dialect)
+            return projection, True
+
+        # Several independently expanding fields need verified boundaries.
         expressions = []
         for index, col in enumerate(projection):
             if index not in stars:
                 expressions.append(col)
                 continue
             sources = stars[index]
+            if any(source is None for source in sources):
+                raise ValueError('Cannot determine wildcard boundaries for unmapped sources')
+            expanded = [c for source in sources for c in source.c]
             start = len(expressions)
-            if len(stars) == 1 and len(sources) == 1:
-                # The database may have additional columns absent from the model.
-                end = len(names) - (len(projection) - index - 1)
-                if end <= start:
-                    raise ValueError('Missing wildcard columns in query result')
-                source = sources[0]
-                columns = {c.name: c for c in source.c} if source is not None else {}
-                expressions.extend(columns.get(name) for name in names[start:end])
-            else:
-                # A joined * or several wildcards need verified boundaries.
-                if any(source is None for source in sources):
-                    raise ValueError('Cannot determine wildcard boundaries for unmapped sources')
-                expanded = [c for source in sources for c in source.c]
-                if list(names[start:start + len(expanded)]) != [c.name for c in expanded]:
-                    raise ValueError('Wildcard columns do not match the declared sources')
-                expressions.extend(expanded)
+            if list(names[start:start + len(expanded)]) != [c.name for c in expanded]:
+                raise ValueError('Wildcard columns do not match the declared sources')
+            expressions.extend(expanded)
         if len(expressions) != len(names):
             raise ValueError('Wildcard projection does not match result width')
         return expressions, True
@@ -1676,7 +1705,7 @@ class BaseMatrixOneQuery:
         if any(len(row) != len(names) for row in rows):
             raise ValueError('Query result column metadata does not match row width')
         if self._select_columns:
-            expressions, wildcard = self._result_expressions(names)
+            expressions, use_cursor_names = self._result_expressions(names, dialect)
         else:
             if mapped and list(names) == expected:
                 attributes = list(self._columns)
@@ -1691,7 +1720,7 @@ class BaseMatrixOneQuery:
                 ):
                     raise ValueError('Mapped query result is missing declared columns or has ambiguous labels')
                 attributes = [by_name.get(name) for name in names]
-            expressions, wildcard = [self._columns.get(key) for key in attributes], False
+            expressions, use_cursor_names = [self._columns.get(key) for key in attributes], False
         # These buffered builders execute raw SQL, so SQLAlchemy has no typed
         # result metadata. Apply each declared processor exactly once here.
         processors = []
@@ -1713,7 +1742,7 @@ class BaseMatrixOneQuery:
             )
             for row in rows
         ]
-        if wildcard:
+        if use_cursor_names:
             columns = list(names)
         elif self._select_columns:
             columns = self._extract_select_columns(names)

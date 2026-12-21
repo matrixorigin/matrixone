@@ -161,6 +161,10 @@ class BaseBranchManager:
             raise BranchError("keys must be an iterable of scalar primary keys") from exc
         if not keys or any(key is None or isinstance(key, (tuple, list, Mapping)) for key in keys):
             raise BranchError("keys must contain non-null scalar primary keys")
+        # PICK treats hex literals as their textual spelling on VARCHAR
+        # keys. Without the PK type we cannot safely infer binary semantics.
+        if any(isinstance(key, (bytes, bytearray, memoryview)) for key in keys):
+            raise BranchError("PICK does not support binary keys; pass str for text primary keys")
         # PICK accepts literal keys, not the CONVERT expression used for
         # mode-independent backslashes in ordinary SQL predicates.
         try:

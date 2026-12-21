@@ -206,3 +206,70 @@ def test_computed_predicate_groups_boolean_logic_before_mutating(client):
     assert client.execute("SELECT id FROM items WHERE text='edited'").rows == [(3,)]
     client.query(Flags).filter_by(active=False).delete()
     assert client.execute('SELECT id FROM items ORDER BY id').rows == [(1,), (2,), (4,)]
+
+
+@pytest.mark.parametrize('fragment', [
+    "id AS k, n AS num",
+    "coalesce(NULL, id) AS k, n /* , */ AS num",
+    "CASE WHEN text = 'a,b' THEN 0 ELSE id END AS k, n AS num",
+    "id AS k, n AS num -- , ignored\n",
+])
+def test_raw_fields_do_not_shift_typed_results(client, fragment):
+    score = sa.type_coerce(Item.id + 10, PlusOne).label('score')
+    for fields, expected in [
+        (('*', score, fragment), (1, 4, 'red', 12, 1, 4)),
+        ((fragment, score, 'items.*'), (1, 4, 12, 1, 4, 'red')),
+        ((fragment, score), (1, 4, 12)),
+    ]:
+        row = client.query(Item).select(*fields).one()
+        assert tuple(row) == expected
+        assert (row.k, row.num, row.score) == (1, 4, 12)
+
+
+def test_joined_star_preserves_raw_and_unmapped_columns(client):
+    class Typed(declarative_base()):
+        __tablename__ = 'items'
+        id = sa.Column(sa.Integer, primary_key=True)
+        n = sa.Column(PlusOne)
+        text = sa.Column(sa.String)
+
+    class Brief(declarative_base()):
+        __tablename__ = 'notes'
+        other_id = sa.Column(sa.Integer, primary_key=True)
+
+    client.execute('CREATE TABLE notes(other_id INT PRIMARY KEY, note TEXT)')
+    client.execute("INSERT INTO notes VALUES (1, 'plain')")
+    for target in ('notes', Brief):
+        query = client.query(Typed).join(target, 'items.id = notes.other_id')
+        assert tuple(query.select('*').one()) == (1, 5, 'red', 1, 'plain')
+
+
+def test_raw_wildcard_with_comments_and_commas(client):
+    score = sa.type_coerce(Item.id + 10, PlusOne).label('score')
+    row = client.query(Item).select("items.* /* , */, 'a,b' AS note", score).one()
+    assert tuple(row) == (1, 4, 'red', 'a,b', 12)
+    assert (row.note, row.score) == ('a,b', 12)
+
+
+def test_backslash_in_raw_projection_does_not_shift_processor(client):
+    score = sa.type_coerce(Item.id + 10, PlusOne).label('score')
+    row = client.query(Item).select('*', score, r"'\' AS path, id AS k").one()
+    assert (row.score, row.path, row.k) == (12, chr(92), 1)
+
+
+@pytest.mark.parametrize('star', ['items . *', 'items. /* comment */ *', 'DISTINCT *', 'ALL items.*'])
+def test_wildcard_spelling_preserves_processor_position(client, star):
+    score = sa.type_coerce(Item.id + 10, PlusOne).label('score')
+    assert tuple(client.query(Item).select(star, score).one()) == (1, 4, 'red', 12)
+
+
+def test_projection_preserves_quoted_names_and_executable_comment_fields():
+    from matrixone._sql_literals import projection_fields
+
+    assert projection_fields('db . items . *') == ['db.items.*']
+    assert projection_fields('"a . b" . "items" . *') == ['"a . b"."items".*']
+    assert projection_fields('/*!40101 id, n, */ items.*') == ['id', 'n', 'items.*']
+    assert projection_fields('/*! DISTINCT */ *') == ['*']
+    assert projection_fields("'/*!99999 a, */', *") == ["'/*!99999 a, */'", '*']
+    with pytest.raises(ValueError, match='Version-dependent'):
+        projection_fields('/*!80031 id, */ items.*')

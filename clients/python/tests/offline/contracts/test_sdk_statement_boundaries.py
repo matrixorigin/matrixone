@@ -68,6 +68,9 @@ async def test_pick_validates_before_dispatch_and_uses_the_selected_executor():
         for invalid in [None, [], '12', {}, [None], [(1, 2)], ['valid', 'a\x00b'], [r'c:\$dir']]:
             with pytest.raises(BranchError):
                 await pick(invalid)
+        for binary in (b"hello", bytearray(b"hello"), memoryview(b"hello")):
+            with pytest.raises(BranchError, match="binary"):
+                await pick(["valid", binary])
         execute.assert_not_called()
         await pick(iter([1, "O'Reilly"]))
         execute.assert_called_once_with("data branch pick db.src into db.dst keys(1, 'O''Reilly') when conflict accept")

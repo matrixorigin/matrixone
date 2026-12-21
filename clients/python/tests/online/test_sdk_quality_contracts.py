@@ -650,6 +650,11 @@ async def test_projection_identity_with_colliding_names(client, async_client):
             if inspect.isawaitable(row):
                 row = await row
             assert (row.id, row.value, row.n) == (1, 4, 8)
+            score = sa.type_coerce(Left.key + 10, Offset).label('score')
+            row = owner.query(Left).select(f'/*!40101 id, */ {table} . *', score, 'id AS k, n AS num').first()
+            if inspect.isawaitable(row):
+                row = await row
+            assert tuple(row) == (1, 1, 104, 111, 1, 4)
             other = sa.orm.aliased(Right, name='rhs')
             query = owner.query(Left).join(other, Left.key == other.id)
             row = query.select('rhs.*', Left.value.label('processed')).first()

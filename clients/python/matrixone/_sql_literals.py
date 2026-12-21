@@ -175,6 +175,136 @@ def sql_literal(value):
     return "'%s'" % value.replace("'", "''")
 
 
+def _quoted_or_comment_end(sql, i, modes, *, require_closed=False):
+    """Return the exclusive end of an opaque SQL token, or None for code."""
+    char = sql[i]
+    if char == '$':
+        opener = _DOLLAR_TAG.match(sql, i)
+        if opener:
+            delimiter = opener.group()
+            end = sql.find('$', opener.end())
+            # MatrixOne ends the body at the first dollar, then validates
+            # its tag. Searching for a later matching delimiter differs.
+            if end < 0 or not sql.startswith(delimiter, end):
+                raise ValueError('Unterminated or mismatched SQL dollar string')
+            return end + len(delimiter)
+    if char in ("'", '"', '`'):
+        quote = char
+        i += 1
+        while i < len(sql):
+            identifier = quote == '`' or (quote == '"' and 'ANSI_QUOTES' in modes)
+            if sql[i] == '\\' and not identifier and 'NO_BACKSLASH_ESCAPES' not in modes:
+                i += 2
+            elif sql[i] == quote:
+                i += 1
+                if i < len(sql) and sql[i] == quote:
+                    i += 1
+                else:
+                    break
+            else:
+                i += 1
+        else:
+            if require_closed:
+                raise ValueError('Unterminated quote in projection')
+        return i
+    if (
+        char == '#'
+        or (char == '/' and sql.startswith('//', i))
+        or (char == '-' and sql.startswith('--', i) and (i + 2 == len(sql) or sql[i + 2].isspace()))
+    ):
+        end = sql.find('\n', i)
+        return len(sql) if end < 0 else end
+    if char == '/' and sql.startswith('/*', i) and not sql.startswith('/*!', i):
+        end = sql.find('*/', i + 2)
+        return len(sql) if end < 0 else end + 2
+    return None
+
+
+def projection_fields(sql):
+    """Split a raw SELECT list for result metadata only. Never rewrite the SQL."""
+    if ',' not in sql and '*' not in sql:
+        return [sql]
+    if '\\' not in sql:
+        return _projection_fields(sql, ())
+    # Raw fragments carry no session mode. Never guess a processor slot
+    # when two valid interpretations disagree on projection boundaries.
+    candidates = []
+    for modes in ((), ('NO_BACKSLASH_ESCAPES',)):
+        try:
+            candidates.append(_projection_fields(sql, modes))
+        except ValueError:
+            continue
+    if not candidates or candidates[0] != candidates[-1]:
+        raise ValueError('Cannot determine projection boundaries with backslash escapes')
+    return candidates[0]
+
+
+_COMMENT_VERSION = re.compile(r'[0-9]*')
+_PROJECTION_NAME = r'(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|[\w$]+)'
+_QUALIFIED_STAR = re.compile(rf'(?:({_PROJECTION_NAME})\s*\.\s*)?({_PROJECTION_NAME})\s*\.\s*\*')
+
+
+def _projection_field(parts):
+    field = ' '.join(parts).strip()
+    if field.endswith('*'):
+        # Normalize SELECT modifiers and whitespace only in result metadata.
+        field = re.sub(r'(?i)^(?:DISTINCT(?:ROW)?|ALL)\s+', '', field)
+        match = _QUALIFIED_STAR.fullmatch(field)
+        if match:
+            field = '.'.join(name for name in match.groups() if name) + '.*'
+    return field
+
+
+def _projection_fields(sql, modes):
+    fields, parts = [], []
+    start = depth = i = 0
+    executable = False
+    while i < len(sql):
+        if sql.startswith('/*!', i):
+            # 4.2.9 executes even future guards. Newer servers skip those
+            # above pkg/version.MySQLCompatibilityVersion (80030).
+            guard = _COMMENT_VERSION.match(sql, i + 3).group()
+            version = guard.lstrip('0')
+            if len(version) > 5 or (version and int(version) > 80030):
+                raise ValueError('Version-dependent executable comment in projection')
+            parts.append(sql[start:i])
+            start = i = i + 3 + len(guard)
+            executable = True
+            continue
+        if executable and sql.startswith('*/', i):
+            parts.append(sql[start:i])
+            start = i = i + 2
+            executable = False
+            continue
+        end = _quoted_or_comment_end(sql, i, modes, require_closed=True)
+        if end is not None:
+            if sql[i] in '#/-':
+                # Keep comments in the emitted SQL, but ignore them when
+                # recognizing a wildcard or an explicit result alias.
+                parts.append(sql[start:i])
+                start = end
+            i = end
+            continue
+        if sql[i] == '(':
+            depth += 1
+        elif sql[i] == ')':
+            depth -= 1
+        elif sql[i] == ',' and not depth:
+            parts.append(sql[start:i])
+            fields.append(_projection_field(parts))
+            parts.clear()
+            start = i + 1
+        else:
+            word = _WORD.match(sql, i)
+            if word:
+                i = word.end()
+                continue
+        i += 1
+    parts.append(sql[start:])
+    fields.append(_projection_field(parts))
+    return fields
+
+
 def substitute_parameters(sql, params, *, sql_mode='', qmark_only=False):
     """Render data once; qmark-only builders retain raw SQL modulo expressions."""
     if params is None:
@@ -190,43 +320,8 @@ def substitute_parameters(sql, params, *, sql_mode='', qmark_only=False):
     i = 0
     while i < len(sql):
         char = sql[i]
-        if char == '$':
-            opener = _DOLLAR_TAG.match(sql, i)
-            if opener:
-                delimiter = opener.group()
-                end = sql.find('$', opener.end())
-                # MatrixOne ends the body at the first dollar, then validates
-                # its tag. Searching for a later matching delimiter differs.
-                if end < 0 or not sql.startswith(delimiter, end):
-                    raise ValueError('Unterminated or mismatched SQL dollar string')
-                end += len(delimiter)
-                output.append(sql[i:end])
-                i = end
-                continue
-        if char in ("'", '"', '`'):
-            start, quote = i, char
-            i += 1
-            while i < len(sql):
-                identifier = quote == '`' or (quote == '"' and 'ANSI_QUOTES' in modes)
-                if sql[i] == '\\' and not identifier and 'NO_BACKSLASH_ESCAPES' not in modes:
-                    i += 2
-                elif sql[i] == quote:
-                    i += 1
-                    if i < len(sql) and sql[i] == quote:
-                        i += 1
-                    else:
-                        break
-                else:
-                    i += 1
-            output.append(sql[start:i])
-            continue
-        if (
-            char == '#'
-            or (char == '/' and sql.startswith('//', i))
-            or (char == '-' and sql.startswith('--', i) and (i + 2 == len(sql) or sql[i + 2].isspace()))
-        ):
-            end = sql.find('\n', i)
-            end = len(sql) if end < 0 else end
+        end = _quoted_or_comment_end(sql, i, modes)
+        if end is not None:
             output.append(sql[i:end])
             i = end
             continue
@@ -241,12 +336,6 @@ def substitute_parameters(sql, params, *, sql_mode='', qmark_only=False):
                     raise ValueError('Invalid SQL executable-comment version')
                 output.append(version)
                 i += 5
-            continue
-        if char == '/' and sql.startswith('/*', i):
-            end = sql.find('*/', i + 2)
-            end = len(sql) if end < 0 else end + 2
-            output.append(sql[i:end])
-            i = end
             continue
         if named and char == ':' and (i == 0 or sql[i - 1] != ':'):
             match = _NAME.match(sql, i + 1)
