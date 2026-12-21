@@ -15,6 +15,8 @@
 package mergecte
 
 import (
+	"slices"
+
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
@@ -34,16 +36,26 @@ const packedKeyBits = 192
 // the keys over the table and different keys still have different states.
 //
 // A key with a NULL never equals one without, so such rows have a table of
-// their own. They are hashed as the table of strings hashes its keys.
+// their own. They are hashed as the table of strings hashes its keys. Only the
+// keys without NULL, the many, are split over workers.
 type packedKeys struct {
-	table *hashtable.StringHashMap
+	set *stateSet[[3]uint64]
 	// nulls holds the keys with a NULL, created with the first of them.
-	nulls     *hashtable.StringHashMap
-	newTable  func() (*hashtable.StringHashMap, error)
-	states    [hashmap.UnitLimit][3]uint64
+	nulls    stateTable[[3]uint64]
+	newTable func() (stateTable[[3]uint64], error)
+	scratch  scratch
+	// The states of UnitLimit rows on one table, and 1 or 0 for each row with
+	// or without a NULL; on a split set, for each row of a batch.
+	states       [hashmap.UnitLimit][3]uint64
+	hasNull      [hashmap.UnitLimit]int64
+	noNull       [hashmap.UnitLimit]int64
+	batchHasNull []int64
+	batchNoNull  []int64
+	// nullsDone counts the rows of the last batch on all workers whose NULL
+	// keys are in nulls: inserted again alone, they would only grow it.
+	nullsDone int
+	// The rows with a NULL are inserted UnitLimit at a time.
 	values    [hashmap.UnitLimit]uint64
-	hasNull   [hashmap.UnitLimit]int64
-	noNull    [hashmap.UnitLimit]int64
 	nullKeys  [hashmap.UnitLimit][]byte
 	nullState [hashmap.UnitLimit][3]uint64
 }
@@ -65,17 +77,96 @@ func usePackedKeys(vecs []*vector.Vector) bool {
 }
 
 func newPackedKeys(proc *process.Process, ctr *container) (*packedKeys, error) {
-	k := &packedKeys{newTable: func() (*hashtable.StringHashMap, error) { return ctr.allocation.NewHashTable(proc) }}
+	k := &packedKeys{newTable: ctr.newStringTable(proc), scratch: ctr.newScratch(proc)}
 	var err error
-	if k.table, err = k.newTable(); err != nil {
+	if k.set, err = newStateSet(k.newTable, k.scratch, ctr.dedupWorkers, ctr.splitRows); err != nil {
 		return nil, err
+	}
+	k.set.onRelease = func() bool {
+		held := cap(k.batchHasNull) > 0 || cap(k.batchNoNull) > 0
+		freeScratch(k.scratch, &k.batchHasNull)
+		freeScratch(k.scratch, &k.batchNoNull)
+		return held
 	}
 	return k, nil
 }
 
 // insert adds the n rows of vecs from start and marks the new ones in inserted.
 func (k *packedKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
-	states := k.states[:n]
+	nullsDone := 0
+	if k.set.wide(n) {
+		if !k.set.settle(k.insertWide(vecs, start, n, inserted)) {
+			return nil
+		}
+		nullsDone = k.nullsDone
+	}
+	k.set.idle()
+	for i := 0; i < n; i += hashmap.UnitLimit {
+		m := min(n-i, hashmap.UnitLimit)
+		states := k.states[:m]
+		packStates(states, vecs, start+i)
+		withNull := findNulls(vecs, start+i, k.hasNull[:m], k.noNull[:m])
+		var take []int64
+		if withNull {
+			take = k.noNull[:m]
+		}
+		if err := k.set.insertChunk(states, take, start+i, inserted); err != nil {
+			return err
+		}
+		if withNull && i >= nullsDone && slices.Contains(k.hasNull[:m], 1) {
+			err := k.insertNulls(vecs, start+i, k.hasNull[:m], inserted)
+			if err != nil && k.set.goNarrow() {
+				// What inserting on all workers held may be what the
+				// table needs; the chunk did not go in.
+				err = k.insertNulls(vecs, start+i, k.hasNull[:m], inserted)
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// insertWide adds the rows on all workers of the set at once.
+func (k *packedKeys) insertWide(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
+	var take []int64
+	k.nullsDone = 0
+	if mayHaveNulls(vecs) {
+		if err := growScratch(k.scratch, &k.batchHasNull, n); err != nil {
+			return err
+		}
+		if err := growScratch(k.scratch, &k.batchNoNull, n); err != nil {
+			return err
+		}
+		findNulls(vecs, start, k.batchHasNull[:n], k.batchNoNull[:n])
+		take = k.batchNoNull[:n]
+	}
+	pack := func(_, from, to int, states [][3]uint64) error {
+		packStates(states[:to-from], vecs, start+from)
+		return nil
+	}
+	if err := k.set.insertBatch(n, pack, take, start, inserted); err != nil || take == nil {
+		return err
+	}
+	// The rows with a NULL go in once the split, if this batch made it, can
+	// no longer be undone, and the one table of before it is freed: the
+	// table of keys with a NULL grows where it would on one table.
+	k.set.commit()
+	for i := 0; i < n; i += hashmap.UnitLimit {
+		hasNull := k.batchHasNull[i:min(n, i+hashmap.UnitLimit)]
+		if slices.Contains(hasNull, 1) {
+			if err := k.insertNulls(vecs, start+i, hasNull, inserted); err != nil {
+				return err
+			}
+		}
+		k.nullsDone = i + len(hasNull)
+	}
+	return nil
+}
+
+// packStates writes the packed keys of the rows of vecs from start to states.
+func packStates(states [][3]uint64, vecs []*vector.Vector, start int) {
 	clear(states)
 	offset := 0
 	for _, vec := range vecs {
@@ -85,33 +176,24 @@ func (k *packedKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitma
 		s := &states[i]
 		s[0] = mix64(s[0] + mix64(s[1]^mix64(s[2]^0x9e3779b97f4a7c15)))
 	}
-	withNull := k.findNulls(vecs, start, n)
-	var skip []int64
-	if withNull {
-		skip = k.noNull[:n]
-	}
-	if err := insertNew(k.table, states, skip, k.values[:n], start, inserted); err != nil {
-		return err
-	}
-	if withNull {
-		return k.insertNulls(vecs, start, n, inserted)
-	}
-	return nil
 }
 
-// findNulls sets hasNull and noNull, 1 or 0 for each row, and reports whether
-// any row has a NULL.
-func (k *packedKeys) findNulls(vecs []*vector.Vector, start, n int) bool {
-	any := false
+// mayHaveNulls reports whether a column of vecs has a NULL.
+func mayHaveNulls(vecs []*vector.Vector) bool {
 	for _, vec := range vecs {
 		if vec.IsConstNull() || !vec.IsConst() && vec.GetNulls().Any() {
-			any = true
+			return true
 		}
 	}
-	if !any {
+	return false
+}
+
+// findNulls sets hasNull and noNull, 1 or 0 for each row from start, and
+// reports whether a column has a NULL.
+func findNulls(vecs []*vector.Vector, start int, hasNull, noNull []int64) bool {
+	if !mayHaveNulls(vecs) {
 		return false
 	}
-	hasNull := k.hasNull[:n]
 	clear(hasNull)
 	for _, vec := range vecs {
 		switch {
@@ -129,14 +211,16 @@ func (k *packedKeys) findNulls(vecs []*vector.Vector, start, n int) bool {
 		}
 	}
 	for i, null := range hasNull {
-		k.noNull[i] = 1 - null
+		noNull[i] = 1 - null
 	}
 	return true
 }
 
-// insertNulls adds the rows with a NULL to their own table. A key is a bit for
-// every column that tells whether it is NULL, and the bytes of the other values.
-func (k *packedKeys) insertNulls(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
+// insertNulls adds the rows from start whose hasNull is 1, at most UnitLimit,
+// to their own table. A key is a bit for every column that tells whether it is
+// NULL, and the bytes of the other values.
+func (k *packedKeys) insertNulls(vecs []*vector.Vector, start int, hasNull []int64, inserted *bitmap.Bitmap) error {
+	n := len(hasNull)
 	if k.nulls == nil {
 		var err error
 		if k.nulls, err = k.newTable(); err != nil {
@@ -146,7 +230,7 @@ func (k *packedKeys) insertNulls(vecs []*vector.Vector, start, n int, inserted *
 	keys := k.nullKeys[:n]
 	for i := range keys {
 		keys[i] = keys[i][:0]
-		if k.hasNull[i] == 0 {
+		if hasNull[i] == 0 {
 			keys[i] = append(keys[i], hashtable.StrKeyPadding[:]...)
 			continue
 		}
@@ -169,24 +253,7 @@ func (k *packedKeys) insertNulls(vecs []*vector.Vector, start, n int, inserted *
 	}
 	states := k.nullState[:n]
 	hashtable.BytesBatchGenHashStates(&keys[0], &states[0], n)
-	return insertNew(k.nulls, states, k.hasNull[:n], k.values[:n], start, inserted)
-}
-
-// insertNew inserts the states of the rows whose take is not 0, all with a nil
-// take, and marks the new ones in inserted.
-func insertNew(table *hashtable.StringHashMap, states [][3]uint64, take []int64, values []uint64, start int, inserted *bitmap.Bitmap) error {
-	next := table.Cardinality()
-	if err := table.InsertHashStates(take, states, values); err != nil {
-		return err
-	}
-	// Within the rows, a new key gets the next number.
-	for i, value := range values {
-		if (take == nil || take[i] != 0) && value > next {
-			next++
-			inserted.Add(uint64(start + i))
-		}
-	}
-	return nil
+	return insertNew(k.nulls, states, hasNull, k.values[:n], start, inserted)
 }
 
 // packColumn adds the values of a column of rows start.. at bit offset to the
@@ -246,18 +313,21 @@ func mix64(x uint64) uint64 {
 }
 
 func (k *packedKeys) size() int64 {
-	size := k.table.Size()
+	size := k.set.size() + scratchSize(k.batchHasNull, 8) + scratchSize(k.batchNoNull, 8)
 	if k.nulls != nil {
-		size += k.nulls.Size()
+		size += k.nulls.size()
 	}
 	return size
 }
 
+func (k *packedKeys) release() bool { return k.set.release() }
+
 func (k *packedKeys) free() {
-	for _, table := range []*hashtable.StringHashMap{k.table, k.nulls} {
-		if table != nil {
-			table.Free()
-		}
+	k.set.free()
+	freeScratch(k.scratch, &k.batchHasNull)
+	freeScratch(k.scratch, &k.batchNoNull)
+	if k.nulls != nil {
+		k.nulls.free()
 	}
-	k.table, k.nulls = nil, nil
+	k.nulls = nil
 }

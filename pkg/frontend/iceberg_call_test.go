@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/maintenance"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/model"
 	icebergsql "github.com/matrixorigin/matrixone/pkg/sql/iceberg"
@@ -706,6 +707,63 @@ func TestIcebergMaintenanceProcedureExecutorRunsDispatcher(t *testing.T) {
 	rewritten, err := mrs.GetUint64(context.Background(), 0, 3)
 	if err != nil || rewritten != 2 {
 		t.Fatalf("unexpected rewritten count %d err=%v", rewritten, err)
+	}
+}
+
+func TestIcebergMaintenanceCallDispatchesExplicitRef(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		operation       maintenance.Operation
+		options         string
+		wantRef         string
+		wantRefType     string
+		wantReadOnlyTag bool
+	}{
+		{"lowercase_ref", maintenance.OperationRewriteDataFiles, ", 'ref=audit'", "audit", "branch", false},
+		{"omitted_ref", maintenance.OperationRewriteDataFiles, "", "main", "branch", false},
+		{"mixed_case_data_files", maintenance.OperationRewriteDataFiles, ", 'Ref=audit'", "audit", "branch", false},
+		{"mixed_case_manifests", maintenance.OperationRewriteManifests, ", 'REF=Audit'", "Audit", "branch", false},
+		{"read_only_tag", maintenance.OperationRewriteManifests, ", 'Ref=Release,Ref_Type=tag'", "", "", true},
+		{"allowed_tag_move", maintenance.OperationRewriteManifests, ", 'Ref=Release,Ref_Type=tag,Allow_Tag_Move=YES'", "Release", "tag", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			sql := "CALL iceberg_" + string(tc.operation) + "('ksa_gold.sales.orders'" + tc.options + ")"
+			stmt, err := mysql.ParseOne(ctx, sql, 1)
+			require.NoError(t, err)
+			call, handled, err := parseIcebergBuiltinCall(ctx, stmt.(*tree.CallStmt))
+			require.NoError(t, err)
+			require.True(t, handled)
+
+			var got maintenance.Request
+			executor := IcebergMaintenanceProcedureExecutor{Executor: maintenance.ProcedureExecutor{
+				Resolver: frontendFakeMaintenanceResolver{resolution: maintenance.ProcedureCatalogResolution{
+					CatalogID:    42,
+					Capabilities: api.CatalogCapabilities{BranchTag: true},
+				}},
+				Dispatcher: maintenance.Dispatcher{Runners: map[maintenance.Operation]maintenance.Runner{
+					tc.operation: maintenance.RunnerFunc(func(_ context.Context, req maintenance.Request) (maintenance.Result, error) {
+						got = req
+						return maintenance.Result{SnapshotAfter: "101", CommitID: "commit-1"}, nil
+					}),
+				}},
+			}}
+			results, err := executor.ExecuteParsedIcebergMaintenanceCall(ctx, 7, 11, 22, "stmt-1", call)
+			if tc.wantReadOnlyTag {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "got %v", err)
+				require.ErrorContains(t, err, "tag refs are read-only")
+				require.Empty(t, got.Operation)
+				require.Empty(t, results)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantRef, got.TargetRef)
+			require.Equal(t, tc.wantRefType, got.TargetRefType)
+			require.Len(t, results, 1)
+			status, err := results[0].(*MysqlResultSet).GetString(ctx, 0, 1)
+			require.NoError(t, err)
+			require.Equal(t, "committed", status)
+		})
 	}
 }
 
