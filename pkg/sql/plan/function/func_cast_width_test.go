@@ -640,3 +640,31 @@ func TestJSONToStrWidthEnforcement(t *testing.T) {
 		})
 	}
 }
+
+func TestBinaryWidthM4A(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) { return "STRICT_TRANS_TABLES", nil })
+	for _, oid := range []types.T{types.T_binary, types.T_varbinary} {
+		for _, input := range []string{"猫a", "猫ab", "12345"} {
+			typ := types.New(oid, 4, 0)
+			src := vector.NewVec(types.T_varchar.ToType())
+			defer src.Free(proc.Mp())
+			require.NoError(t, vector.AppendBytes(src, []byte(input), false, proc.Mp()))
+			dst := vector.NewVec(typ)
+			defer dst.Free(proc.Mp())
+			rs := vector.NewFunctionResultWrapper(typ, proc.Mp())
+			defer rs.Free()
+			require.NoError(t, rs.PreExtendAndReset(1))
+			err := NewAssignCast([]*vector.Vector{src, dst}, rs, proc, 1, nil)
+			if len(input) == 4 {
+				require.NoError(t, err)
+				require.Equal(t, input, string(rs.GetResultVector().GetBytesAt(0)))
+				continue
+			}
+			var diagnostic *moerr.Error
+			require.ErrorAs(t, err, &diagnostic)
+			require.EqualValues(t, 1406, diagnostic.MySQLCode())
+			require.Equal(t, "22001", diagnostic.SqlState())
+		}
+	}
+}

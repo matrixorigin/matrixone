@@ -85,7 +85,7 @@ select id from plain where __mo_query = 'select id as ident, name as nm, amount 
 ➤ id[4,32,0]  𝄀
 4
 select id from pushed where __mo_query = 'select id as ident, name as nm, amount as amt, created as c from src' and id > 3;
-invalid input: sql_tvf: query failed: Error 20301 (HY000): invalid input: column id does not exist
+invalid input: sql_tvf: query failed: Error 1054 (42S22): invalid input: column id does not exist
 select id from pushed where __mo_query = 'select id as ID, name as NAME, amount as AMOUNT, created as CREATED from src' and id > 3;
 ➤ id[4,32,0]  𝄀
 4

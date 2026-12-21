@@ -60,12 +60,16 @@ type ivfIndexContext struct {
 	params          string
 	nThread         int64
 	nProbe          int64
-	probesAllLists  bool
+	totalLists      int64
 	pushdownEnabled bool
 
 	// Auto mode support.
 	isAutoMode      bool   // Whether in auto mode
 	initialStrategy string // Initial strategy selected in auto mode ("pre" or "post")
+}
+
+func (ivf *ivfIndexContext) probesAllLists() bool {
+	return ivf.totalLists > 0 && ivf.nProbe >= ivf.totalLists
 }
 
 // shouldUseForceMode determines if force mode (full table scan) should be used
@@ -1296,7 +1300,7 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 		params:          idxDef.IndexAlgoParams,
 		nThread:         nThread.(int64),
 		nProbe:          nProbe,
-		probesAllLists:  totalLists > 0 && nProbe >= totalLists,
+		totalLists:      totalLists,
 		pushdownEnabled: (mode == "pre"),
 
 		// Auto mode fields.
@@ -1640,7 +1644,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	// The explicit PRE producer below copies remainingFilters before ranking.
 	// If it enforces the complete source range, the reader must not round it again.
 	requireCoveredL2 := false
-	var postL2Predicate *plan.Expr
+	var scorePredicate *plan.Expr
 	if builder.ivfPreSourceOwnsL2Range(ivfCtx, remainingFilters, distRange, asyncIndex) {
 		// PRE matches floating keys by numeric equality and reads current IVF
 		// entries. Keep the source sort when either can change row identity.
@@ -1650,7 +1654,22 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		// A projected ORDER BY slot is rewritten to the IVF score below. For
 		// VECF32 its square root can differ from the SQL L2 used by WHERE.
 		requireCoveredL2 = childNode != nil
-		distRange = nil
+		window := fixedIvfL2Window(vecCtx)
+		if requireCoveredL2 && window > 0 && len(includeColumns) == 0 && pushdownFilterSQL == "" {
+			if scalars := ivfPreL2ScalarDomain(ivfCtx, filtersWithoutRange); len(scalars) != 0 {
+				scorePredicate = ivfL2UpperPredicate(ivfCtx, filtersWithoutRange, distRange, asyncIndex)
+				if scorePredicate != nil {
+					remainingFilters = scalars
+					requireCoveredL2 = false
+				}
+			}
+		}
+		// Keep the same scalar membership and probe set across pages. For
+		// larger windows the entries reader also checks the SQL L2 upper
+		// bound before its per-chunk LIMIT. Never repeat a source-side bound.
+		if scorePredicate == nil || window <= maxIvfL2UnfilteredCandidates {
+			distRange = nil
+		}
 	} else if distRange != nil {
 		// An exact WHERE bound needs the current source vector in its original precision.
 		// A quantized or asynchronously maintained entry can straddle that bound.
@@ -1662,9 +1681,9 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		ordinaryPost := ordinaryOrder && !ivfCtx.pushdownEnabled && !ivfCtx.isAutoMode &&
 			!requireCoveredL2 && len(remainingFilters) > 0
 		explicitPost := vecCtx.rankOption.GetMode() == "post" && requireCoveredL2
-		if len(includeColumns) == 0 && (ordinaryPost || explicitPost) && smallIvfPostL2Budget(ivfCtx, remainingFilters) {
-			postL2Predicate = ivfPostL2UpperPredicate(ivfCtx, filtersWithoutRange, distRange, asyncIndex)
-			if postL2Predicate != nil {
+		if len(includeColumns) == 0 && (ordinaryPost || explicitPost) && smallIvfL2Budget(ivfCtx, remainingFilters) {
+			scorePredicate = ivfL2UpperPredicate(ivfCtx, filtersWithoutRange, distRange, asyncIndex)
+			if scorePredicate != nil {
 				distRange = nil
 				requireCoveredL2 = false
 			}
@@ -2096,7 +2115,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		tableFuncNode.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{probeSpec}
 		// Only explicit PRE constrains the exact-key search to a fixed set
 		// of lists. AUTO and the implicit prefilter retain their own policy.
-		tblCfg.FixedPreProbe = vecCtx.rankOption.GetMode() == "pre" && !ivfCtx.probesAllLists &&
+		tblCfg.FixedPreProbe = vecCtx.rankOption.GetMode() == "pre" && !ivfCtx.probesAllLists() &&
 			!docfilter.SupportsBitset(types.T(ivfCtx.pkType.Id).ToType())
 		// Keep both ends of the runtime filter on the same CN message board.
 		// Background entries scans can still use distributed execution.
@@ -2270,7 +2289,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	projNode.Children[0] = sortByID
 
 	f64 := types.T(ivfCtx.partType.Id) == types.T_array_float64
-	needsSQLScore := postL2Predicate != nil
+	needsSQLScore := scorePredicate != nil
 	if !needsSQLScore && projectsIvfOrderScore(projNode, childNode, orderExpr) {
 		needsSQLScore = f64 || ((ordinaryOrder || tblCfg.CoveredScalar != nil) && ivfUsesSourceF32L2(ivfCtx, asyncIndex))
 	}
@@ -2290,9 +2309,9 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		}
 	}
 
-	if postL2Predicate != nil {
-		postL2Predicate.GetF().Args[0] = DeepCopyExpr(projectedScore)
-		tableFuncNode.FilterList = append(tableFuncNode.FilterList, postL2Predicate)
+	if scorePredicate != nil {
+		scorePredicate.GetF().Args[0] = DeepCopyExpr(projectedScore)
+		tableFuncNode.FilterList = append(tableFuncNode.FilterList, scorePredicate)
 	}
 
 	if canIndexOnly {
@@ -2328,15 +2347,22 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	return nodeID, nil
 }
 
-// Removing the entries range makes the reader materialize candidate keys and
-// distances before ivf_search checks the SQL bound. Keep that rewrite within
-// the validated small-page budget, including OFFSET and filtered POST over-fetch.
-func smallIvfPostL2Budget(ivf *ivfIndexContext, residual []*plan.Expr) bool {
-	const maxCandidates = 150
-	ctx := ivf.vecCtx
+// Bound the number of candidates fetched without an entries range, including
+// OFFSET and any filtered POST over-fetch.
+const maxIvfL2UnfilteredCandidates = 150
+
+func fixedIvfL2Window(ctx *vectorSortContext) uint64 {
 	window, ok := getLiteralUint64(ctx.limit)
-	if !ok || window == 0 || window > maxCandidates ||
-		vectorProbeHasRuntimeLiteral(ctx.resultLimit) || vectorProbeHasRuntimeLiteral(ctx.resultOffset) {
+	if !ok || vectorProbeHasRuntimeLiteral(ctx.resultLimit) || vectorProbeHasRuntimeLiteral(ctx.resultOffset) {
+		return 0
+	}
+	return window
+}
+
+func smallIvfL2Budget(ivf *ivfIndexContext, residual []*plan.Expr) bool {
+	ctx := ivf.vecCtx
+	window := fixedIvfL2Window(ctx)
+	if window == 0 || window > maxIvfL2UnfilteredCandidates {
 		return false
 	}
 	// Synchronous POST drops this implied predicate before sizing the reader.
@@ -2344,13 +2370,51 @@ func smallIvfPostL2Budget(ivf *ivfIndexContext, residual []*plan.Expr) bool {
 	if len(residual) == 0 {
 		return true
 	}
-	return calculateOverFetchLimit(window, calculateFilteredPostModeOverFetchFactor(window)) <= maxCandidates
+	return calculateOverFetchLimit(window, calculateFilteredPostModeOverFetchFactor(window)) <= maxIvfL2UnfilteredCandidates
 }
 
-// A single upper bound on the ascending L2 score can only remove a suffix
-// from the selected POST candidates. Compare the SQL F32 score before outer
-// pagination, without reading base vectors or rounding a storage-level bound.
-func ivfPostL2UpperPredicate(ivf *ivfIndexContext, remaining []*plan.Expr, bounds *plan.DistRange, async bool) *plan.Expr {
+// The VARCHAR PRE reader checks exact keys in the selected lists. Avoid
+// building that domain for small scans or near-exhaustive probes: even a
+// full block should save more vector bytes than one PRE membership frame.
+func ivfPreL2ScalarDomain(ivf *ivfIndexContext, filters []*plan.Expr) []*plan.Expr {
+	ctx := ivf.vecCtx
+	scan := ctx.scanNode
+	if types.T(ivf.pkType.Id) != types.T_varchar || len(scan.TableDef.Pkey.Names) != 1 ||
+		!ivfCanReadSourceByName(scan) || len(ctx.sortNode.OrderBy) != 1 ||
+		ivf.nProbe <= 0 || ivf.totalLists <= ivf.nProbe ||
+		!hasKnownScanCardinality(scan.Stats) {
+		return nil
+	}
+	blockBytes := min(scan.Stats.TableCnt, objectio.BlockMaxRows) * float64(ivf.partType.Width) * float64(types.T_float32.FixedLength())
+	if blockBytes*float64(ivf.totalLists-ivf.nProbe)/float64(ivf.totalLists) <= keycodec.MembershipKeyChunkBytes {
+		return nil
+	}
+	// The rewrite moves sibling projections across LIMIT/OFFSET. Only move
+	// passthrough columns and constants: even a nested nextval() must still
+	// run for rows discarded by pagination.
+	for i, expr := range ctx.childNode.ProjectList {
+		if i == int(ctx.orderExpr.GetCol().ColPos) || expr.GetCol() != nil {
+			continue
+		}
+		if lit := expr.GetLit(); lit == nil || lit.Src != nil {
+			return nil
+		}
+	}
+	// Only synchronous entries reach here. A NULL vector is never an IVF
+	// candidate. All remaining scalar filters must qualify keys before Top-K.
+	scalars, _ := removeIvfCandidateImpliedNotNullFilter(filters, scan.BindingTags[0], ivf.partPos)
+	for _, filter := range scalars {
+		if !safeSearchFilter(filter) {
+			return nil
+		}
+	}
+	return scalars
+}
+
+// An upper bound on ascending L2 can only remove a suffix, including
+// after exact scalar qualification in PRE. Compare the SQL F32 score
+// before outer pagination, retaining the original comparison and bound.
+func ivfL2UpperPredicate(ivf *ivfIndexContext, remaining []*plan.Expr, bounds *plan.DistRange, async bool) *plan.Expr {
 	ctx := ivf.vecCtx
 	scan := ctx.scanNode
 	if ctx.hasMembership || ctx.vecArgExpr != nil ||
@@ -2632,7 +2696,7 @@ func (builder *QueryBuilder) ivfPreSourceOwnsL2Range(ivf *ivfIndexContext, filte
 		name, err := q.String()
 		// Explicit quantization previously kept a source sort. A partial
 		// probe can miss every qualifying key in an unprobed list.
-		if err != nil || !strings.EqualFold(name, "float32") || !ivf.probesAllLists {
+		if err != nil || !strings.EqualFold(name, "float32") || !ivf.probesAllLists() {
 			return false
 		}
 	}

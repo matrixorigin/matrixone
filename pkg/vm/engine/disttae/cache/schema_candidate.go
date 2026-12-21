@@ -17,6 +17,7 @@ package cache
 import (
 	"github.com/matrixorigin/matrixone/pkg/compress"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
@@ -39,14 +40,10 @@ func candidateType(p plan.Type) (types.Type, bool) {
 	if int32(oid) != p.Id {
 		return types.Type{}, false
 	}
-	t, ok := oid.TryToType()
-	if !ok {
+	if _, ok := oid.TryToType(); !ok {
 		return types.Type{}, false
 	}
-	t.Width, t.Scale = p.Width, p.Scale
-	t.SetEnumEncoding(p.EnumEncoding)
-	t.SetEnumCollation(p.EnumCollation)
-	return t, true
+	return vector.ProtoTypeToType(p), true
 }
 
 func newCandidateSchema(item *TableItem) *candidateSchema {
