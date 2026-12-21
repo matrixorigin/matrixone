@@ -279,6 +279,42 @@ func isDigestValuesRowKind(k digestTokenKind) bool {
 		k == digestTokRowMulti || k == digestTokRowMultiList
 }
 
+func nextNonCommentTokenID(raw []digestToken, start int) int {
+	for i := start; i < len(raw); i++ {
+		if raw[i].id != COMMENT {
+			return raw[i].id
+		}
+	}
+	return 0
+}
+
+func isSelectListTerminator(tok int) bool {
+	switch tok {
+	case FROM, WHERE, GROUP, HAVING, WINDOW, ORDER, LIMIT, INTO,
+		UNION, INTERSECT, MINUS, EXCEPT, FOR, LOCK:
+		return true
+	default:
+		return false
+	}
+}
+
+func isSelectAliasExprEnd(tok int) bool {
+	switch tok {
+	case ID, QUOTE_ID, INTEGRAL, FLOAT, HEXNUM, BIT_LITERAL,
+		NULL, TRUE, FALSE, END, ')', AT_ID, AT_AT_ID:
+		return true
+	default:
+		return false
+	}
+}
+
+func isSelectItemEnd(tok int) bool {
+	if tok == 0 || tok == ',' || tok == ')' || tok == ';' {
+		return true
+	}
+	return isSelectListTerminator(tok)
+}
+
 func appendReducedDigestItem(items []digestItem, item digestItem, allowListCollapse bool) []digestItem {
 	// Collapse adjacent generic values only inside IN (...) and VALUES (...) lists.
 	if allowListCollapse && item.kind == digestTokValue && len(items) >= 2 && items[len(items)-1].text == "," {
@@ -348,6 +384,7 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestItem {
 	prevPrevLogicTok := 0
 	unaryRun := 0
 	parenStack := make([]digestParenKind, 0, 8)
+	selectListStack := []bool{false}
 	ddlExprStartDepth := 0
 	inDDLClause := len(raw) > 0 && (raw[0].id == CREATE || raw[0].id == ALTER)
 
@@ -355,7 +392,7 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestItem {
 		return len(parenStack) > 0 && parenStack[len(parenStack)-1] != digestParenOther
 	}
 
-	for _, tok := range raw {
+	for i, tok := range raw {
 		logicalTokID := tok.id
 		switch tok.id {
 		case COMMENT:
@@ -380,7 +417,20 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestItem {
 			}
 			items = appendReducedDigestItem(items, digestItem{kind: digestTokValue, text: "?"}, allowListCollapse())
 
-		case STRING, VALUE_ARG, LIST_ARG:
+		case STRING:
+			unaryRun = 0
+			isQuotedAlias := prevLogicTok == AS ||
+				(selectListStack[len(selectListStack)-1] &&
+					isSelectAliasExprEnd(prevLogicTok) &&
+					isSelectItemEnd(nextNonCommentTokenID(raw, i+1)))
+			if isQuotedAlias {
+				items = append(items, digestItem{kind: digestTokIdent, text: quoteDigestIdent(tok.text)})
+				logicalTokID = ID
+			} else {
+				items = appendReducedDigestItem(items, digestItem{kind: digestTokValue, text: "?"}, allowListCollapse())
+			}
+
+		case VALUE_ARG, LIST_ARG:
 			unaryRun = 0
 			items = appendReducedDigestItem(items, digestItem{kind: digestTokValue, text: "?"}, allowListCollapse())
 
@@ -473,10 +523,19 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestItem {
 			}
 		}
 
+		if tok.id == SELECT {
+			selectListStack[len(selectListStack)-1] = true
+		} else if isSelectListTerminator(tok.id) {
+			selectListStack[len(selectListStack)-1] = false
+		}
+
 		if tok.id == '(' {
 			kind := digestParenOther
 			if prevLogicTok == IN {
-				kind = digestParenInList
+				nextTok := nextNonCommentTokenID(raw, i+1)
+				if nextTok != SELECT && nextTok != WITH && nextTok != '(' && nextTok != TABLE {
+					kind = digestParenInList
+				}
 			} else if prevLogicTok == VALUES || prevLogicTok == VALUE {
 				kind = digestParenValuesTuple
 			} else if prevLogicTok == ',' && len(items) >= 3 && isDigestValuesRowKind(items[len(items)-3].kind) {
@@ -484,11 +543,15 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestItem {
 				kind = digestParenValuesTuple
 			}
 			parenStack = append(parenStack, kind)
+			selectListStack = append(selectListStack, false)
 			if inDDLClause && ddlExprStartDepth == 0 && isDDLExprParenPrefix(prevLogicTok) {
 				ddlExprStartDepth = len(parenStack)
 			}
 		} else if tok.id == ')' && len(parenStack) > 0 {
 			parenStack = parenStack[:len(parenStack)-1]
+			if len(selectListStack) > 1 {
+				selectListStack = selectListStack[:len(selectListStack)-1]
+			}
 			if ddlExprStartDepth > 0 && len(parenStack) < ddlExprStartDepth {
 				ddlExprStartDepth = 0
 			}

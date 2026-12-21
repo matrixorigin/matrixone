@@ -71,6 +71,36 @@ func TestComputeStatementDigestTextEquivalenceProperties(t *testing.T) {
 			sqlB: "SELECT * FROM (SELECT 3, 4 FROM t WHERE a IN (5, 6, 7)) AS dt",
 		},
 		{
+			name: "IN subquery inner IN literal list still collapses",
+			sqlA: "SELECT * FROM t WHERE a IN (SELECT b FROM t2 WHERE c IN (1))",
+			sqlB: "SELECT * FROM t WHERE a IN (SELECT b FROM t2 WHERE c IN (2, 3, 4))",
+		},
+		{
+			name: "explicit AS single-quoted SELECT alias matches unquoted alias",
+			sqlA: "SELECT a AS 'alias_col' FROM t",
+			sqlB: "SELECT a AS alias_col FROM t",
+		},
+		{
+			name: "explicit AS double-quoted SELECT alias matches unquoted alias",
+			sqlA: `SELECT a AS "alias_col" FROM t`,
+			sqlB: "SELECT a AS alias_col FROM t",
+		},
+		{
+			name: "implicit single-quoted SELECT alias matches unquoted alias",
+			sqlA: "SELECT a 'alias_col', 1 'num_col' FROM t",
+			sqlB: "SELECT a alias_col, 2 num_col FROM t",
+		},
+		{
+			name: "quoted alias on string literal keeps literal as placeholder and alias as ident",
+			sqlA: "SELECT 'hello' AS 'greeting'",
+			sqlB: "SELECT 'world' AS greeting",
+		},
+		{
+			name: "nested subquery quoted SELECT alias matches unquoted alias",
+			sqlA: "SELECT * FROM (SELECT a 'c1', b AS 'c2' FROM t) AS dt",
+			sqlB: "SELECT * FROM (SELECT a c1, b AS c2 FROM t) AS dt",
+		},
+		{
 			name: "IN list length collapses",
 			sqlA: "SELECT * FROM t WHERE a IN (1)",
 			sqlB: "SELECT * FROM t WHERE a IN (1, 2, 3, 4, 5)",
@@ -174,6 +204,31 @@ func TestComputeStatementDigestTextStructuralDistinction(t *testing.T) {
 			name: "nested SELECT different projection arity",
 			sqlA: "SELECT * FROM (SELECT 1, 2) AS dt",
 			sqlB: "SELECT * FROM (SELECT 1, 2, 3) AS dt",
+		},
+		{
+			name: "IN subquery different projection arity",
+			sqlA: "SELECT * FROM t WHERE (a, b) IN (SELECT 1, 2 FROM t2)",
+			sqlB: "SELECT * FROM t WHERE (a, b) IN (SELECT 1, 2, 3 FROM t2)",
+		},
+		{
+			name: "IN subquery with leading CTE preserves projection arity",
+			sqlA: "SELECT * FROM t WHERE (a, b) IN (WITH c AS (SELECT 1) SELECT 1, 2 FROM c)",
+			sqlB: "SELECT * FROM t WHERE (a, b) IN (WITH c AS (SELECT 1) SELECT 1, 2, 3 FROM c)",
+		},
+		{
+			name: "different explicit quoted SELECT aliases produce different digests",
+			sqlA: "SELECT a AS 'foo' FROM t",
+			sqlB: "SELECT a AS 'bar' FROM t",
+		},
+		{
+			name: "different implicit quoted SELECT aliases produce different digests",
+			sqlA: "SELECT a 'foo' FROM t",
+			sqlB: "SELECT a 'bar' FROM t",
+		},
+		{
+			name: "genuine string literal in WHERE is not treated as alias",
+			sqlA: "SELECT a FROM t WHERE b = 'foo'",
+			sqlB: "SELECT a FROM t WHERE b = 'bar' AND c = 1",
 		},
 		{
 			name: "function call different argument arity",
