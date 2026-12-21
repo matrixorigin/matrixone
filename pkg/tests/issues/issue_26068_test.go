@@ -112,6 +112,17 @@ func TestIssue26068DataBranchDatabaseIdentityLifecycle(t *testing.T) {
 			require.NoError(t, err)
 			defer deleter.Close()
 
+			// The lock assertion requires transactional DDL. In MySQL mode
+			// CREATE TABLE ends the transaction before the deleter starts.
+			var savedMode string
+			require.NoError(t, creator.QueryRowContext(ctx, "select @@session.sql_mode").Scan(&savedMode))
+			_, err = creator.ExecContext(ctx, "set session sql_mode='MATRIXONE_NATIVE'")
+			require.NoError(t, err)
+			defer func() {
+				_, restoreErr := creator.ExecContext(context.Background(), "set session sql_mode=?", savedMode)
+				require.NoError(t, restoreErr)
+			}()
+
 			_, err = creator.ExecContext(ctx, "begin")
 			require.NoError(t, err)
 			creatorOpen := true
