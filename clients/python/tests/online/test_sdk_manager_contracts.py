@@ -708,112 +708,21 @@ async def test_pick_rejects_binary_key_before_accept_can_replace_text(client, as
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', ['sync', 'async'])
-async def test_pick_rejects_rounding_before_any_row_is_copied(client, async_client, kind):
+async def test_pick_matches_native_key_conversion(client, async_client, kind):
     owner = client if kind == 'sync' else async_client
-    src, dst = name('pick_src_'), name('pick_dst_')
+    src, dst, native = (name('pick_decimal_') for _ in range(3))
     try:
-        for table in (src, dst):
-            client.execute(f'CREATE TABLE {table}(k DECIMAL(20,2) PRIMARY KEY, v INT)')
-        client.execute(f'INSERT INTO {src} VALUES (0,33),(1.11,11),(1.12,22)')
-        client.execute(f'INSERT INTO {dst} VALUES (1.11,1),(1.12,2)')
-        select = f'SELECT v FROM {dst} ORDER BY k'
-        for key in (Decimal('1.119'), 1.119, '1.119', '1119e-3', '1.11 9', '1.1+19', '1.119+'):
-            with pytest.raises(BranchError, match='DECIMAL'):
-                await resolve(owner.branch.pick(src, dst, [Decimal('1.11'), key], 'accept'))
-            assert client.execute(select).rows == [(1,), (2,)]
-        await resolve(owner.branch.pick(src, dst, [Decimal('1.1200')], 'accept'))
-        assert client.execute(select).rows == [(1,), (22,)]
-        await resolve(owner.branch.pick(src, dst, ['+1.11', '0E-1'], 'accept'))
-        assert client.execute(select).rows == [(33,), (11,), (22,)]
+        for table in (src, dst, native):
+            client.execute(f'CREATE TABLE {table}(k DECIMAL(8,2) PRIMARY KEY, v INT)')
+        client.execute(f'INSERT INTO {src} VALUES (1.11,10),(1.12,20)')
+        for table in (dst, native):
+            client.execute(f'INSERT INTO {table} VALUES (1.11,110),(1.12,120)')
+        # The server owns rounding. Compare with the same literal in native SQL.
+        client.execute(f'DATA BRANCH PICK {src} INTO {native} KEYS(1.11, 1.119) WHEN CONFLICT ACCEPT')
+        await resolve(owner.branch.pick(src, dst, [Decimal('1.11'), Decimal('1.119')], 'accept'))
+        expected = client.execute(f'SELECT k,v FROM {native} ORDER BY k').rows
+        assert expected[0] == (Decimal('1.11'), 10)
+        assert client.execute(f'SELECT k,v FROM {dst} ORDER BY k').rows == expected
     finally:
-        for table in (src, dst):
-            client.execute(f'DROP TABLE IF EXISTS {table}')
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', ['sync', 'async'])
-async def test_pick_temporal_keys_are_lossless(client, async_client, kind):
-    from datetime import date, datetime, time, timedelta
-
-    owner = client if kind == 'sync' else async_client
-    for typ, key, invalid in [
-        ('DATE', date(2025, 2, 1), datetime(2025, 2, 1, 12, 13, 14)),
-        ('TIME(3)', time(12, 13, 14, 123000), time(12, 13, 14, 123100)),
-        ('TIME(3)', timedelta(milliseconds=-123), timedelta(microseconds=-123100)),
-        ('DATETIME(3)', datetime(2025, 2, 1, 12, 13, 14, 123000), '2025-02-01 12:13:14.1231'),
-        ('TIMESTAMP(0)', '2025-02-01 12:13:14', '2025-02-01 12:13:14.1'),
-    ]:
-        src, dst = name('temporal_src_'), name('temporal_dst_')
-        try:
-            for table, value in [(src, 10), (dst, 20)]:
-                client.execute(f'CREATE TABLE {table}(k {typ} PRIMARY KEY, v INT)')
-                client.execute(f'INSERT INTO {table} VALUES (?, {value})', (key,))
-            with pytest.raises(BranchError, match='temporal'):
-                await resolve(owner.branch.pick(src, dst, [key, invalid], 'accept'))
-            assert client.execute(f'SELECT v FROM {dst}').rows == [(20,)]
-            await resolve(owner.branch.pick(src, dst, [key], 'accept'))
-            assert client.execute(f'SELECT v FROM {dst}').rows == [(10,)]
-        finally:
-            for table in (src, dst):
-                client.execute(f'DROP TABLE IF EXISTS {table}')
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', ['sync', 'async'])
-async def test_pick_only_writes_verified_key_domains(client, async_client, kind):
-    owner = client if kind == 'sync' else async_client
-    cases = [
-        ('BOOLEAN', [0, 1], [2, -1], True),
-        ('TINYINT UNSIGNED', [0, 255], [-1, 256], 255),
-        ('BIT(3)', [0, 7], [8], 7),
-        ('DOUBLE', [1, 2], [1.0], None),
-    ]
-    if os.environ.get('MO_SDK_TARGET') == 'current-source':
-        cases.append(("ENUM('b','a','1')", ['b', 'a', '1'], ['1', '2'], None))
-    for typ, keys, invalid, valid in cases:
-        src, dst = name('domain_src_'), name('domain_dst_')
-        try:
-            for table, offset in [(src, 10), (dst, 20)]:
-                client.execute(f'CREATE TABLE {table}(k {typ} PRIMARY KEY, v INT)')
-                for i, key in enumerate(keys):
-                    client.execute(f'INSERT INTO {table} VALUES (?,?)', (key, offset + i))
-            select = f'SELECT k,v FROM {dst} ORDER BY v'
-            before = client.execute(select).rows
-            for bad in invalid:
-                batch = [bad] if valid is None else [keys[0], bad]
-                with pytest.raises(BranchError):
-                    await resolve(owner.branch.pick(src, dst, batch, 'accept'))
-                assert client.execute(select).rows == before
-            if valid is not None:
-                await resolve(owner.branch.pick(src, dst, [valid], 'accept'))
-                assert client.execute(select).rows == [(before[1][0], 11), before[0]]
-        finally:
-            for table in (src, dst):
-                client.execute(f'DROP TABLE IF EXISTS {table}')
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', ['sync', 'async'])
-async def test_pick_uuid_preserves_identity(client, async_client, kind):
-    owner = client if kind == 'sync' else async_client
-    src, dst = name('uuid_src_'), name('uuid_dst_')
-    key = '01234567-89ab-cdef-0123-456789abcdef'
-    other = '00000000-0000-0000-0000-000000000001'
-    try:
-        for table in (src, dst):
-            client.execute(f'CREATE TABLE {table}(k UUID PRIMARY KEY, v INT)')
-        client.execute(f'INSERT INTO {src} VALUES (?,10),(?,20)', (key, other))
-        client.execute(f'INSERT INTO {dst} VALUES (?,110),(?,120)', (key, other))
-        read = f'SELECT k,v FROM {dst} ORDER BY k'
-        before = client.execute(read).rows
-        for bad in (key + '-', key.replace('-', '--'), key.replace('-', '', 1), key[:-1] + 'z'):
-            with pytest.raises(BranchError, match='UUID'):
-                await resolve(owner.branch.pick(src, dst, [other, bad], 'accept'))
-            assert client.execute(read).rows == before
-        for value in (uuid.UUID(key), key.upper(), key.replace('-', ''), '{' + key + '}', 'urn:uuid:' + key):
-            client.execute(f'UPDATE {dst} SET v=110 WHERE k=?', (key,))
-            await resolve(owner.branch.pick(src, dst, [value], 'accept'))
-            assert client.execute(read).rows == [before[0], (before[1][0], 10)]
-    finally:
-        for table in (src, dst):
+        for table in (src, dst, native):
             client.execute(f'DROP TABLE IF EXISTS {table}')

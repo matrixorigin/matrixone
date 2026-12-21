@@ -265,54 +265,29 @@ Compare differences between branches and merge them:
 Picking rows by primary key
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Use a client outside an explicit transaction for both MERGE and PICK.
-Session-bound PICK fails before starting a transaction or executing SQL.
-PICK accepts a nonempty iterable of scalar primary keys. It skips conflicts
-by default. Use ``on_conflict="accept"`` to take the source values.
-Each batch first reads the source primary key type with one SHOW COLUMNS
-statement. This also applies to integers, which the server can interpret
-as compact dates. Keep the schema stable until PICK completes.
-
-PICK validates all keys before sending a write. A rejected key stops the
-whole batch. Use the following inputs for the source primary key type.
-
-* BOOLEAN accepts Python booleans and the integers 0 and 1.
-* Integer and BIT columns accept integers within the declared range.
-* CHAR and VARCHAR accept strings and decimal integer inputs. The integer
-  1 selects text ``'1'``. Use a string to preserve leading zeros. Boolean
-  inputs are rejected for text keys.
-* UUID accepts a Python UUID, 32 ASCII hexadecimal digits, or the standard
-  8-4-4-4-12 format. The standard form may be enclosed in braces or prefixed
-  by ``urn:uuid:``. Valid strings are sent unchanged. Misplaced separators
-  and incomplete or repeated wrappers reject the entire batch.
-* DECIMAL and temporal types follow the precision rules below.
-
-The helper rejects ENUM, SET, floating-point, binary, composite and
-unrecognized primary keys. For example, native PICK can interpret the
-ENUM label ``'1'`` as the first ordinal and overwrite a different row.
-
-For DATE use a Python date or ``YYYY-MM-DD``. For TIME use a time,
-timedelta or ``[-]HH:MM:SS[.fraction]``. DATETIME and TIMESTAMP accept
-a naive datetime or ``YYYY-MM-DD HH:MM:SS[.fraction]`` in the session
-time zone. Numeric keys, offsets and precision loss reject the entire
-temporal batch. Convert datetime to date explicitly if intended.
-
-For DECIMAL keys, use ordinary decimal or scientific notation. Embedded
-spaces, misplaced signs and values requiring rounding reject the entire
-batch before PICK. Extra trailing zeros are accepted. VARCHAR keys retain
-their original text.
-Native PICK can round keys on older and current servers.
-Binary keys are rejected because the server
-can interpret the hex literal as a different text key.
-Text keys can contain backslashes. The SDK rejects NUL and text containing
-both a backslash and a dollar sign before sending the statement, because the
-PICK grammar cannot reliably represent these values across SQL modes.
+Use a client outside an explicit transaction for MERGE and PICK.
+The synchronous and asynchronous pick methods send one DATA BRANCH PICK
+statement. Pass a nonempty iterable of scalar keys. The SDK quotes names
+and literals without reading the schema or converting keys to the column type.
+It rejects null, binary and composite keys. Text containing NUL or both
+a backslash and a dollar sign cannot be represented safely and is rejected.
 
 .. code-block:: python
 
     client.branch.pick("users_branch", "users", keys=[1, 3])
 
-The asynchronous client supports the same arguments with ``await``.
+Use ``await async_client.branch.pick(...)`` with the asynchronous client.
+
+.. warning::
+
+   MatrixOne determines which rows match. SKIP keeps existing destination
+   rows by default. With ``on_conflict="accept"``, a conversion can overwrite
+   an unintended row. For example, a DECIMAL key can round to another key,
+   and an ENUM string such as '1' can select the first ordinal. Temporal
+   conversions vary by server version. Native PICK may also silently skip
+   conflicts on FLOAT and DOUBLE keys (MatrixOne issue #35428). Verify keys
+   and results before relying on ACCEPT. A successful statement does not
+   guarantee that every input matched a row.
 
 Point-in-Time Branching
 ~~~~~~~~~~~~~~~~~~~~~~~

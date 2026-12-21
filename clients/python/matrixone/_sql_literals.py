@@ -124,20 +124,6 @@ def sql_object_name(name, qualified=False, force=False):
     return '.'.join(sql_identifier(part, force=force) for part in identifier_parts(name, qualified))
 
 
-def timedelta_text(value):
-    # Use signed microseconds: normalized negative days and fractions must
-    # not become complemented fields, rounded floats, or wrapped hours.
-    total_us = (value.days * 86400 + value.seconds) * 1_000_000 + value.microseconds
-    sign = '-' if total_us < 0 else ''
-    seconds, micros = divmod(abs(total_us), 1_000_000)
-    hours, seconds = divmod(seconds, 3600)
-    minutes, seconds = divmod(seconds, 60)
-    value = f'{sign}{hours}:{minutes:02d}:{seconds:02d}'
-    if micros:
-        value += f'.{micros:06d}'
-    return value
-
-
 def sql_literal(value):
     if value is None:
         return 'NULL'
@@ -164,7 +150,16 @@ def sql_literal(value):
     if isinstance(value, (bytes, bytearray, memoryview)):
         return "X'%s'" % bytes(value).hex()
     if isinstance(value, timedelta):
-        value = timedelta_text(value)
+        # Use signed microseconds: normalized negative days and fractions must
+        # not become complemented fields, rounded floats, or wrapped hours.
+        total_us = (value.days * 86400 + value.seconds) * 1_000_000 + value.microseconds
+        sign = '-' if total_us < 0 else ''
+        seconds, micros = divmod(abs(total_us), 1_000_000)
+        hours, seconds = divmod(seconds, 3600)
+        minutes, seconds = divmod(seconds, 60)
+        value = f'{sign}{hours}:{minutes:02d}:{seconds:02d}'
+        if micros:
+            value += f'.{micros:06d}'
     elif isinstance(value, dict):
         value = json.dumps(value, default=_json_scalar, allow_nan=False)
     elif isinstance(value, (list, tuple)):
@@ -319,20 +314,16 @@ def sql_string_token(value, *, context='LOAD') -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def validate_grammar_string(value, context):
-    if not isinstance(value, str):
-        raise TypeError(f'{context} must be a string')
-    if '\x00' in value or ('\\' in value and '$' in value):
-        raise ValueError(f'{context} cannot contain NUL or both backslash and dollar')
-
-
 def string_grammar_token(value, *, context="Fulltext search term"):
     """Render a STRING token for AGAINST/SHOW LIKE/PICK, independent of sql_mode.
 
     NUL and combined backslash/dollar input cannot be represented safely by
     the supported server lexer and are rejected before query execution.
     """
-    validate_grammar_string(value, context)
+    if not isinstance(value, str):
+        raise TypeError(f'{context} must be a string')
+    if '\x00' in value or ('\\' in value and '$' in value):
+        raise ValueError(f'{context} cannot contain NUL or both backslash and dollar')
     if '\\' in value:
         return '$sdk$' + value + '$sdk$'
     return sql_string_token(value)

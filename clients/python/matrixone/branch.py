@@ -18,12 +18,12 @@ MatrixOne Branch Management
 Unified branch management supporting sync/async and client/session executors.
 """
 
+from collections.abc import Mapping
 from typing import Optional, Union, Any, Dict, List, Type, Iterable
 from enum import Enum
 
-from ._pick import pick_keys, render_keys
 from .exceptions import BranchError, ConnectionError
-from ._sql_literals import sql_object_name, sql_string_token
+from ._sql_literals import sql_literal, sql_object_name, sql_string_token, string_grammar_token
 from ._utils import get_table_name
 
 
@@ -153,24 +153,35 @@ class BaseBranchManager:
         source, target, conflict = self._transfer_args(source_table, target_table, on_conflict)
         return f"data branch merge {source} into {target} when conflict {conflict}"
 
-    def _prepare_pick(self, source_table, target_table, keys, on_conflict):
+    def _build_pick_sql(self, source_table, target_table, keys, on_conflict):
         from sqlalchemy.ext.asyncio import AsyncSession
         from sqlalchemy.orm import Session
 
-        # Even the metadata read would autobegin a Session transaction.
-        # Never switch executors or commit a caller's pending changes.
         if isinstance(self.executor, (Session, AsyncSession)):
             raise BranchError("PICK requires a client outside a session transaction")
-        keys = pick_keys(keys)
         source, target, conflict = self._transfer_args(source_table, target_table, on_conflict)
-        # Numeric tokens can also be interpreted as compact dates or times.
-        metadata = f"SHOW COLUMNS FROM {source} WHERE `Key`='PRI'"
+        binary = (bytes, bytearray, memoryview)
+        if isinstance(keys, (str, Mapping, *binary)):
+            raise BranchError("PICK requires a nonempty iterable of scalar keys")
 
-        def build_sql(result):
-            values = render_keys(result, keys)
-            return f"data branch pick {source} into {target} keys({values}) when conflict {conflict}"
+        def literal(key):
+            if isinstance(key, binary):
+                raise BranchError("PICK does not support binary keys")
+            if key is None or isinstance(key, (list, tuple, Mapping)):
+                raise BranchError("PICK requires non-null scalar keys")
+            # KEYS accepts literal tokens, not the CONVERT expression used
+            # for backslashes in ordinary SQL parameters.
+            if isinstance(key, str):
+                return string_grammar_token(key, context="PICK key")
+            return sql_literal(key)
 
-        return metadata, build_sql
+        try:
+            values = ", ".join(literal(key) for key in keys)
+        except (TypeError, ValueError) as exc:
+            raise BranchError(f"Invalid PICK keys: {exc}") from exc
+        if not values:
+            raise BranchError("PICK requires at least one key")
+        return f"data branch pick {source} into {target} keys({values}) when conflict {conflict}"
 
     @staticmethod
     def _transfer_args(source_table, target_table, on_conflict):
@@ -444,15 +455,14 @@ class BranchManager(BaseBranchManager):
     ) -> None:
         """Copy selected scalar primary keys using client-level DATA BRANCH PICK.
 
-        Like MERGE, PICK cannot run in an explicit transaction.
+        Run outside a transaction. MatrixOne converts the keys. With ACCEPT,
+        rounding or coercion can overwrite a different row. See the branch guide.
         """
         if not self.client._engine:
             raise ConnectionError("Not connected to database")
-        metadata, build_sql = self._prepare_pick(source_table, target_table, keys, on_conflict)
-        execute = self._get_executor().execute
+        sql = self._build_pick_sql(source_table, target_table, keys, on_conflict)
         try:
-            result = execute(metadata)
-            execute(build_sql(result))
+            self._get_executor().execute(sql)
         except BranchError:
             raise
         except Exception as e:
@@ -819,15 +829,14 @@ class AsyncBranchManager(BaseBranchManager):
     ) -> None:
         """Copy selected scalar primary keys using client-level DATA BRANCH PICK.
 
-        Like MERGE, PICK cannot run in an explicit transaction.
+        Run outside a transaction. MatrixOne converts the keys. With ACCEPT,
+        rounding or coercion can overwrite a different row. See the branch guide.
         """
         if not self.client._engine:
             raise ConnectionError("Not connected to database")
-        metadata, build_sql = self._prepare_pick(source_table, target_table, keys, on_conflict)
-        execute = self._get_executor().execute
+        sql = self._build_pick_sql(source_table, target_table, keys, on_conflict)
         try:
-            result = await execute(metadata)
-            await execute(build_sql(result))
+            await self._get_executor().execute(sql)
         except BranchError:
             raise
         except Exception as e:
