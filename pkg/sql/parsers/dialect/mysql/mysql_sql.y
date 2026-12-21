@@ -3508,11 +3508,11 @@ explainable_stmt:
 explain_stmt:
     explain_sym unresolved_object_name
     {
-        $$ = &tree.ShowColumns{Table: $2}
+        $$ = &tree.ShowColumns{Describe: true, Table: $2}
     }
 |   explain_sym unresolved_object_name column_name
     {
-        $$ = &tree.ShowColumns{Table: $2, ColName: $3}
+        $$ = &tree.ShowColumns{Describe: true, Table: $2, ColName: $3}
     }
 |   explain_sym FOR CONNECTION INTEGRAL
     {

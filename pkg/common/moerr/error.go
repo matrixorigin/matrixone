@@ -137,6 +137,7 @@ const (
 	ErrBadNullError          uint16 = 20364
 	ErrGeneratedColumnValue  uint16 = 20361
 	ErrUngroupedColumn       uint16 = 20362
+	ErrNoFieldDefault        uint16 = 20368
 	ErrUnsupportedPS         uint16 = 20367
 	ErrLocalInfileDisabled   uint16 = 20360
 	ErrAggregateWithoutGroup uint16 = 20363
@@ -479,6 +480,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrRoleGrantedToSelf:    {ER_ROLE_GRANTED_TO_ITSELF, []string{MySQLDefaultSqlState}, "cannot grant role %s to %s"},
 	ErrDuplicateEntry:       {ER_DUP_ENTRY, []string{"23000"}, "Duplicate entry '%s' for key '%s'"},
 	ErrWrongValueCountOnRow: {ER_WRONG_VALUE_COUNT_ON_ROW, []string{"21S01"}, "Column count doesn't match value count at row %d"},
+	ErrNoFieldDefault:       {ER_NO_DEFAULT_FOR_FIELD, []string{"HY000"}, "Field '%s' doesn't have a default value"},
 	ErrBadFieldError:        {ER_BAD_FIELD_ERROR, []string{"42S22"}, "Unknown column '%s' in '%s'"},
 	ErrWrongDatetimeSpec:    {ER_WRONG_DATETIME_SPEC, []string{MySQLDefaultSqlState}, "wrong date/time format specifier: %s"},
 	ErrUpgrateError:         {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "CN upgrade table or view '%s.%s' under tenant '%s:%d' reports error: %s"},
@@ -1764,6 +1766,10 @@ func NewErrSubqueryNo1Row(ctx context.Context) *Error {
 
 func NewDerivedMustHaveAlias(ctx context.Context) *Error {
 	return newError(ctx, ErrDerivedMustHaveAlias)
+}
+
+func NewNoFieldDefault(ctx context.Context, name string) *Error {
+	return newError(ctx, ErrNoFieldDefault, name)
 }
 
 func NewBadFieldError(ctx context.Context, column, table string) *Error {

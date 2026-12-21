@@ -17388,7 +17388,7 @@ yydefault:
 		var yyLOCAL tree.Statement
 //line mysql_sql.y:3510
 		{
-			yyLOCAL = &tree.ShowColumns{Table: yyDollar[2].unresolvedObjectNameUnion()}
+			yyLOCAL = &tree.ShowColumns{Describe: true, Table: yyDollar[2].unresolvedObjectNameUnion()}
 		}
 		yyVAL.union = yyLOCAL
 	case 427:
@@ -17396,7 +17396,7 @@ yydefault:
 		var yyLOCAL tree.Statement
 //line mysql_sql.y:3514
 		{
-			yyLOCAL = &tree.ShowColumns{Table: yyDollar[2].unresolvedObjectNameUnion(), ColName: yyDollar[3].unresolvedNameUnion()}
+			yyLOCAL = &tree.ShowColumns{Describe: true, Table: yyDollar[2].unresolvedObjectNameUnion(), ColName: yyDollar[3].unresolvedNameUnion()}
 		}
 		yyVAL.union = yyLOCAL
 	case 428:

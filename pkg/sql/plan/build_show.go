@@ -262,6 +262,15 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 	// rendered DDL as data so this parse cannot consume its SQL escapes.
 	sql := fmt.Sprintf("SELECT %s AS `Table`, %s AS `Create Table`",
 		formatStrLit(tblName), formatStrLit(ddlStr))
+	// Read the counter at execution time without changing the DDL used for replay.
+	if stmt.AtTsExpr == nil && !isSubscription && !tableDef.IsTemporary {
+		for _, col := range tableDef.Cols {
+			if col.Typ.AutoIncr && !col.Hidden {
+				sql = fmt.Sprintf("SELECT %s AS `Table`, concat(%s, ' AUTO_INCREMENT=', cast(internal_auto_increment(%s,%s) as varchar(20))) AS `Create Table`", formatStrLit(tblName), formatStrLit(ddlStr), formatStrLit(dbName), formatStrLit(tblName))
+				break
+			}
+		}
+	}
 
 	return returnByRewriteSQL(ctx, sql, plan.DataDefinition_SHOW_CREATETABLE)
 }
@@ -824,11 +833,14 @@ func buildShowColumns(stmt *tree.ShowColumns, ctx CompilerContext) (*Plan, error
 	if accountId == catalog.System_Account {
 		sql.WriteString("tbl.relkind = 'r' and ")
 	}
-	sql.WriteString("col.att_is_auto_increment = 1 THEN 'auto_increment' WHEN col.attr_has_generated = 1 THEN mo_show_visible_bin(col.attr_generated, 6) ELSE '' END AS `Extra`, ")
+	sql.WriteString("col.att_is_auto_increment = 1 THEN 'auto_increment' WHEN col.attr_has_generated = 1 THEN mo_show_visible_bin(col.attr_generated, 6) ELSE '' END AS `Extra` ")
 	if stmt.Full {
-		sql.WriteString("'select,insert,update,references' `Privileges`, ")
+		sql.WriteString(", 'select,insert,update,references' `Privileges` ")
 	}
-	fmt.Fprintf(&sql, "col.att_comment `Comment` FROM %s.mo_columns col left join %s.mo_tables tbl ON col.att_relname_id = tbl.rel_id WHERE col.att_database = %s AND col.att_relname = %s AND ",
+	if !stmt.Describe {
+		sql.WriteString(", col.att_comment `Comment` ")
+	}
+	fmt.Fprintf(&sql, "FROM %s.mo_columns col left join %s.mo_tables tbl ON col.att_relname_id = tbl.rel_id WHERE col.att_database = %s AND col.att_relname = %s AND ",
 		MO_CATALOG_DB_NAME, MO_CATALOG_DB_NAME, sqlquote.String(dbName), sqlquote.String(catalogTblName))
 	// The catalog binder scopes tenant scans, including shared account-0 rows.
 	if accountId == catalog.System_Account {

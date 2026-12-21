@@ -1375,6 +1375,20 @@ type selectIntoResult struct {
 
 func (ses *Session) GetOutputCallback(execCtx *ExecCtx) func(*batch.Batch, *perfcounter.CounterSet) error {
 	if execCtx != nil {
+		if sel, ok := execCtx.stmt.(*tree.Select); ok && sel != nil && sel.AssignmentTarget != "" {
+			return func(bat *batch.Batch, crs *perfcounter.CounterSet) error {
+				if bat != nil && bat.RowCount() > 0 && len(bat.Vecs) > 0 {
+					row := make([]any, len(bat.Vecs))
+					if err := extractRowFromEveryVector(execCtx.reqCtx, ses, bat, bat.RowCount()-1, row, false); err != nil {
+						return err
+					}
+					if err := ses.setUserDefinedVarWithType(sel.AssignmentTarget, row[0], "", userVariableResultType(row[0], bat.Vecs[0], nil)); err != nil {
+						return err
+					}
+				}
+				return ses.outputCallback(ses, execCtx, bat, crs)
+			}
+		}
 		if st, ok := execCtx.stmt.(*tree.Select); ok && st != nil && len(st.IntoVariables()) > 0 {
 			vars := st.IntoVariables()
 			result := &selectIntoResult{}

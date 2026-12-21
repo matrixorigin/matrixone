@@ -960,6 +960,34 @@ func (b *baseBinder) bindBinaryExprWithCurrentContext(astExpr *tree.BinaryExpr, 
 	case tree.MOD:
 		return b.bindFuncExprImplByAstExpr("%", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
 	case tree.DIV:
+		// Exact integer literals have zero input scale. Preserve DECIMAL metadata
+		// in the text and prepared statement protocols.
+		left, lok := astExpr.Left.(*tree.NumVal)
+		right, rok := astExpr.Right.(*tree.NumVal)
+		if lok && rok && left.Kind() == tree.Int && right.Kind() == tree.Int && b.builder != nil && b.builder.compCtx != nil {
+			scale := int32(4)
+			if v, err := b.builder.compCtx.ResolveVariable("div_precision_increment", true, false); err == nil {
+				if n, ok := v.(int64); ok && n >= 0 && n <= 18 {
+					scale = int32(n)
+				}
+			}
+			args := make([]*Expr, 2)
+			for i, node := range []tree.Expr{left, right} {
+				e, err := b.impl.BindExpr(node, depth, false)
+				if err != nil {
+					return nil, err
+				}
+				args[i], err = appendCastBeforeExpr(b.GetContext(), e, Type{Id: int32(types.T_decimal128), Width: 20})
+				if err != nil {
+					return nil, err
+				}
+			}
+			quotient, err := BindFuncExprImplByPlanExpr(b.GetContext(), "/", args)
+			if err != nil {
+				return nil, err
+			}
+			return appendCastBeforeExpr(b.GetContext(), quotient, Type{Id: int32(types.T_decimal128), Width: 20 + scale, Scale: scale})
+		}
 		return b.bindFuncExprImplByAstExpr("/", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
 	case tree.INTEGER_DIV:
 		return b.bindFuncExprImplByAstExpr("div", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
@@ -2728,6 +2756,31 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	if strings.EqualFold(funcName, "default") {
+		if len(astExpr.Exprs) != 1 {
+			return nil, moerr.NewInvalidInput(b.GetContext(), "DEFAULT requires one column")
+		}
+		name, ok := astExpr.Exprs[0].(*tree.UnresolvedName)
+		if !ok || b.ctx == nil || b.builder == nil {
+			return nil, moerr.NewInvalidInput(b.GetContext(), "DEFAULT requires a table column")
+		}
+		expr, err := b.impl.BindColRef(name, depth, false)
+		if err != nil {
+			return nil, err
+		}
+		if ref := expr.GetCol(); ref != nil {
+			if binding := b.ctx.bindingByTag[ref.RelPos]; binding != nil && binding.nodeId >= 0 {
+				def := b.builder.qry.Nodes[binding.nodeId].TableDef
+				if def != nil && ref.ColPos >= 0 && int(ref.ColPos) < len(def.Cols) {
+					col := def.Cols[ref.ColPos]
+					if col.Default != nil {
+						return getDefaultExpr(b.GetContext(), col)
+					}
+				}
+			}
+		}
+		return nil, moerr.NewInvalidInput(b.GetContext(), "DEFAULT requires a table column")
+	}
 	// Both CONVERT USING and CHAR USING can raise conversion warnings.
 	// Enable the plan's attempt-scoped diagnostics even for a plain SELECT.
 	if strings.EqualFold(funcName, "convert") && b.builder != nil && b.builder.qry != nil {

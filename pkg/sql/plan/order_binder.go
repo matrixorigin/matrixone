@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"fmt"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -203,7 +204,7 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 				colPos = -colPos
 			}
 			if colPos < 1 || int(colPos) > b.visibleProjects {
-				return nil, moerr.NewSyntaxErrorf(b.GetContext(), "ORDER BY position %v is not in select list", colPos)
+				return nil, moerr.NewBadFieldError(b.GetContext(), fmt.Sprint(colPos), "order clause")
 			}
 
 			colPos = colPos - 1

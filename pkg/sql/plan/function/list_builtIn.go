@@ -13422,6 +13422,9 @@ var supportedOthersBuiltIns = []FuncNew{
 					return LastInsertID
 				},
 			},
+			{overloadId: 1, args: []types.T{types.T_uint64}, volatile: true, realTimeRelated: true,
+				retType: func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp:   func() executeLogicOfOverload { return SetLastInsertID }},
 		},
 	},
 

@@ -4083,7 +4083,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 							colPos = -colPos
 						}
 						if colPos < 1 || int(colPos) > resultLen {
-							return 0, moerr.NewSyntaxErrorf(builder.GetContext(), "ORDER BY position %v is not in select list", colPos)
+							return 0, moerr.NewBadFieldError(builder.GetContext(), fmt.Sprint(colPos), "order clause")
 						}
 					}
 				}

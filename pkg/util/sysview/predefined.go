@@ -203,20 +203,14 @@ func InformationSchemaColumnsDeclaredMetadataDDL() string {
 }
 
 var (
-	InformationSchemaKeyColumnUsageDDL = "CREATE TABLE information_schema.KEY_COLUMN_USAGE (" +
-		"CONSTRAINT_CATALOG varchar(64)," +
-		"CONSTRAINT_SCHEMA varchar(64)," +
-		"CONSTRAINT_NAME varchar(64)," +
-		"TABLE_CATALOG varchar(64)," +
-		"TABLE_SCHEMA varchar(64)," +
-		"TABLE_NAME varchar(64)," +
-		"COLUMN_NAME varchar(64)," +
-		"ORDINAL_POSITION int unsigned," +
-		"POSITION_IN_UNIQUE_CONSTRAINT int unsigned," +
-		"REFERENCED_TABLE_SCHEMA varchar(64)," +
-		"REFERENCED_TABLE_NAME varchar(64)," +
-		"REFERENCED_COLUMN_NAME varchar(64)" +
-		")"
+	InformationSchemaKeyColumnUsageDDL = `CREATE VIEW information_schema.KEY_COLUMN_USAGE AS
+ SELECT 'def' AS CONSTRAINT_CATALOG, db_name AS CONSTRAINT_SCHEMA,
+ constraint_name AS CONSTRAINT_NAME, 'def' AS TABLE_CATALOG,
+ db_name AS TABLE_SCHEMA, table_name AS TABLE_NAME, column_name AS COLUMN_NAME,
+ row_number() over (partition by db_id,table_id,constraint_name order by column_id) AS ORDINAL_POSITION,
+ row_number() over (partition by db_id,table_id,constraint_name order by column_id) AS POSITION_IN_UNIQUE_CONSTRAINT,
+ refer_db_name AS REFERENCED_TABLE_SCHEMA, refer_table_name AS REFERENCED_TABLE_NAME,
+ refer_column_name AS REFERENCED_COLUMN_NAME FROM mo_catalog.mo_foreign_keys`
 
 	InformationSchemaColumnsDDL = fmt.Sprintf("CREATE VIEW information_schema.COLUMNS AS select "+
 		"'def' as TABLE_CATALOG,"+
@@ -360,10 +354,10 @@ var (
 		"created_time AS CREATE_TIME,"+
 		"if(relkind = 'v', NULL, created_time) AS UPDATE_TIME,"+
 		"if(relkind = 'v', NULL, created_time) AS CHECK_TIME,"+
-		"'utf8mb4_0900_ai_ci' AS TABLE_COLLATION,"+
+		"if(relkind = 'v', NULL, 'utf8mb4_0900_ai_ci') AS TABLE_COLLATION,"+
 		"if(relkind = 'v', NULL, 0) AS CHECKSUM,"+
 		"if(relkind = 'v', NULL, if(partitioned = 0, '', cast('partitioned' as varchar(256)))) AS CREATE_OPTIONS,"+
-		"cast(rel_comment as text) AS TABLE_COMMENT "+
+		"cast(if(relkind = 'v', 'VIEW', rel_comment) as text) AS TABLE_COMMENT "+
 		"FROM mo_catalog.mo_tables tbl "+
 		"WHERE tbl.account_id = current_account_id() and tbl.relname not like '%s' and %s and tbl.relname != '%s' and tbl.relkind != '%s'",
 		catalog.IndexTableNamePrefix+"%", catalog.NonTemporaryTableSQLPredicate("tbl"), catalog.MO_ACCOUNT_LOCK, catalog.SystemPartitionRel)

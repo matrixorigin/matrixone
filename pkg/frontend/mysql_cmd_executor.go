@@ -4851,6 +4851,9 @@ func executeStmtWithResponse(ses *Session,
 	defer ses.SetQueryInProgress(false)
 
 	err = executeStmtWithTxn(ses, nil, execCtx)
+	if _, ok := execCtx.stmt.(*tree.Select); ok && err == nil && execCtx.proc != nil && execCtx.proc.Base != nil {
+		ses.SetLastInsertID(execCtx.proc.GetLastInsertID())
+	}
 	// Deferred Kafka scan progress is OWNED BY THE TRANSACTION terminal
 	// (TxnHandler.Commit/Rollback): a successful statement inside BEGIN /
 	// autocommit=0 must not publish until the enclosing transaction commits,

@@ -195,6 +195,7 @@ type cteEffectBinding struct {
 }
 
 type Lexer struct {
+	selectAssignment      string
 	scanner               *Scanner
 	stmts                 []tree.Statement
 	paramIndex            int
@@ -246,6 +247,7 @@ func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.statementParamStart = 0
 	l.lower = lower
 	l.lastToken = 0
+	l.selectAssignment = ""
 	l.previousToken = 0
 	l.topLevelSemicolonEnds = nil
 	l.sqlMode = sqlMode
@@ -275,6 +277,24 @@ func (l *Lexer) Lex(lval *yySymType) int {
 	lval.pos = l.scanner.Pos
 	l.scanner.LastToken = str
 
+	// Only consume an assignment prefix at the first outer projection.
+	// Let the ordinary expression parser handle the RHS and parameter markers.
+	if typ == AT_ID && l.lastToken == SELECT && (l.previousToken == 0 || l.previousToken == ';') {
+		ahead := *l.scanner
+		if next, _ := ahead.Scan(); next == ASSIGNMENT {
+			l.selectAssignment = str
+			*l.scanner = ahead
+			l.lastToken = ASSIGNMENT
+			return l.Lex(lval)
+		}
+	}
+	if typ == DEFAULT && (l.lastToken == SELECT || l.lastToken == ',' || l.lastToken == '(') {
+		ahead := *l.scanner
+		if next, _ := ahead.Scan(); next == '(' {
+			typ = ID
+			str = "default"
+		}
+	}
 	// Disambiguate a user-variable target from INTO OUTFILE without
 	// consuming the variable or changing the grammar of nested SELECTs.
 	if typ == INTO {
@@ -486,6 +506,19 @@ func (l *Lexer) acceptCalcFoundRows(stmt tree.Statement) {
 
 func (l *Lexer) AppendStmt(stmt tree.Statement) bool {
 	l.stmts = append(l.stmts, stmt) // The parser also frees invalid statements.
+	if l.selectAssignment != "" {
+		sel, ok := stmt.(*tree.Select)
+		if !ok || len(sel.IntoVariables()) != 0 {
+			l.Error("invalid SELECT assignment")
+			return false
+		}
+		if _, ok := sel.Select.(*tree.SelectClause); !ok {
+			l.Error("assignment requires a simple SELECT")
+			return false
+		}
+		sel.AssignmentTarget = l.selectAssignment
+		l.selectAssignment = ""
+	}
 	l.acceptCalcFoundRows(stmt)
 	if l.calcFoundRowsCount != 0 {
 		l.Error("SQL_CALC_FOUND_ROWS is only allowed in the outer SELECT or the first arm of its UNION")

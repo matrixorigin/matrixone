@@ -101,6 +101,7 @@ func NewShowCreateDatabase(i bool, n string) *ShowCreateDatabase {
 
 // SHOW COLUMNS statement.
 type ShowColumns struct {
+	Describe bool
 	showImpl
 	Ext     bool
 	Full    bool

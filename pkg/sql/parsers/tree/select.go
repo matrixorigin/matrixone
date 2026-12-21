@@ -26,6 +26,7 @@ type SelectStatement interface {
 
 // Select represents a SelectStatement with an ORDER and/or LIMIT.
 type Select struct {
+	AssignmentTarget string
 	statementImpl
 	IsPerform      bool
 	Select         SelectStatement

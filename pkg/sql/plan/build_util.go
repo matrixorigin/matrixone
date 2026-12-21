@@ -1586,7 +1586,7 @@ func getDefaultExpr(ctx context.Context, d *plan.ColDef) (*Expr, error) {
 				}},
 			}, nil
 		}
-		return nil, moerr.NewInvalidInputf(ctx, "invalid default value for column '%s'", d.Name)
+		return nil, moerr.NewNoFieldDefault(ctx, d.Name)
 	}
 	if d.Default.Expr == nil {
 		return &Expr{
