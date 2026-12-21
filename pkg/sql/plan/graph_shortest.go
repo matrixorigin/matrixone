@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -281,15 +282,18 @@ func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 			}
 		}
 		filter.constants = constants
+		var start string
 		var candidates []int
 		if variable := path.Source.Variable; variable != nil {
-			candidates = byStart[variable.Compare()]
+			start = variable.Compare()
+			candidates = byStart[start]
 		}
 		if single {
 			// The first search that can take them takes them all.
 			candidates = graphMergePositions(candidates, volatile)
 			volatile = nil
 		}
+		took := false
 		for _, i := range candidates {
 			if moved[i] {
 				continue
@@ -298,7 +302,14 @@ func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 			if taken, once, err := place(conditions[i]); err == nil && taken {
 				filter.taken = append(filter.taken, i)
 				moved[i] = once
+				took = took || once
 			}
+		}
+		if took && start != "" {
+			// Every later search skips what this one moved, also one from
+			// other tables, so it need not read it again. This costs no
+			// more than the loop above.
+			byStart[start] = slices.DeleteFunc(byStart[start], func(i int) bool { return moved[i] })
 		}
 		if p.startFilters == nil {
 			p.startFilters = make(map[int]graphStartFilter)
@@ -428,8 +439,15 @@ func (p *graphPatternPlanner) startFilter(ctx context.Context, path int, start *
 	return graphAndAll(filter), nil
 }
 
-// graphMergePositions merges two ascending lists of positions into a new one.
+// graphMergePositions merges two ascending lists of positions, which it only
+// reads. It returns one of them as is when the other is empty.
 func graphMergePositions(a, b []int) []int {
+	if len(b) == 0 {
+		return a
+	}
+	if len(a) == 0 {
+		return b
+	}
 	merged := make([]int, 0, len(a)+len(b))
 	for len(a) > 0 && len(b) > 0 {
 		if a[0] < b[0] {

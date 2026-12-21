@@ -202,6 +202,62 @@ func TestGraphShortestStartFilterOrder(t *testing.T) {
 	}
 }
 
+// Searches from the same variable do not copy the conditions an earlier one
+// moved: the first search that can take the conditions that may give another
+// answer each time takes them all, and the next ones only skip them.
+func TestGraphShortestSharedStartIsLinear(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL)
+	registerGraph(t, compiler, "create property graph vertices_only vertex tables (pgq_employee as v key (id) label person properties (id, name))")
+	budget := graphPlanBudget{extensions: graphCandidateBudget, branches: graphBranchBudget, nodes: 1 << 30}
+	bytes := func(n int) uint64 {
+		var paths, where []string
+		for i := 0; i < n; i++ {
+			paths = append(paths, "any shortest (a)->+(a)")
+			where = append(where, fmt.Sprintf("a.id + %d > rand()", i))
+		}
+		sql := "select * from graph_table(vertices_only match " + strings.Join(paths, ", ") +
+			" where " + strings.Join(where, " and ") + " columns (a.name as n))"
+		got, err := graphPlanBytes(t, compiler, sql, budget)
+		require.NoError(t, err)
+		return got
+	}
+	bytes(64) // warm up
+	few, many := bytes(1024), bytes(4096)
+	t.Logf("%d bytes for 1024 searches and conditions, %d for 4096", few, many)
+	require.Less(t, float64(many)/float64(few), 5.5, "%d bytes for 1024 searches and conditions, %d for 4096", few, many)
+}
+
+// Two searches from the same variable can start from different tables. One
+// that moves a condition that may give another answer each time does not take
+// from the other the conditions it checks again.
+func TestGraphShortestSharedStartKeepsConditions(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphPersonDDL, graphCompanyDDL, graphOwnsDDL, graphHoldsDDL)
+	registerGraph(t, compiler, graphOwnershipDecl)
+	// count returns the filters that have the given text.
+	count := func(paths, where, text string) int {
+		p, err := buildGraphPlan(t, compiler, "select * from graph_table(ownership match "+paths+" where "+where+" columns (b.name as b, c.name as c))")
+		require.NoError(t, err, paths)
+		n := 0
+		for _, node := range reachableNodes(p.GetQuery()) {
+			for _, filter := range node.FilterList {
+				if strings.Contains(filter.String(), text) {
+					n++
+				}
+			}
+		}
+		return n
+	}
+	for _, paths := range []string{
+		"any shortest (a is human)-[is owns]->+(b), any shortest (a is party)-[is owns]->+(c)",
+		"any shortest (a is party)-[is owns]->+(b), any shortest (a is human)-[is owns]->+(c)",
+	} {
+		stable := count(paths, "a.name <> 'x'", `"x"`)
+		require.Positive(t, stable, paths)
+		require.Equal(t, stable, count(paths, "rand() < 2 and a.name <> 'x'", `"x"`), paths)
+		require.Equal(t, 1, count(paths, "rand() < 2 and a.name <> 'x'", "rand"), paths)
+	}
+}
+
 func BenchmarkGraphShortestPlanning(b *testing.B) {
 	split := newGraphTestCompiler(b, graphEmployeeDDL, graphReportsDDL)
 	registerGraph(b, split, graphSplitDecl)
