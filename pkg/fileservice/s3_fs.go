@@ -50,8 +50,10 @@ type S3FS struct {
 	server     *objectStorageServer
 	rawStorage ObjectStorage
 	// streams is the object storage streams read through, outside the server.
-	streams   ObjectStorage
-	keyPrefix string
+	streams         ObjectStorage
+	keyPrefix       string
+	objectNamespace string
+	lastRange       atomic.Pointer[rangeProbe]
 
 	memCache *MemCache
 	// memCachePostSet is set when the memory cache runs PostSet callbacks in its updates.
@@ -139,6 +141,7 @@ func NewS3FS(
 	fs := &S3FS{
 		name:            args.Name,
 		keyPrefix:       args.KeyPrefix,
+		objectNamespace: args.Endpoint + "\x00" + args.Bucket,
 		perfCounterSets: perfCounterSets,
 		ioMerger:        NewIOMerger(),
 		parallelMode:    args.ParallelMode,
@@ -1054,7 +1057,17 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 	disk, local := s.rawStorage.(*diskObjectStorage)
 	if pathErr == nil {
 		key = cleanObjectPath(path.File)
-		if s.ghosts.exist(key) || s.cacheRetired(path.File) || (rawRanges && !local) {
+		retired := s.ghosts.exist(key) || s.cacheRetired(path.File)
+		if retired || (rawRanges && !local) {
+			defer recordReadTime(ctx, time.Now())
+			if !retired && s.repeatedRange(key, vector) {
+				var handled bool
+				handled, err = s.readRepeatedRange(ctx, vector, path)
+				if handled {
+					returned = true
+					return err
+				}
+			}
 			err = s.readUncached(ctx, vector)
 			returned = true
 			return err
@@ -1089,7 +1102,7 @@ func (s *S3FS) readUncached(ctx context.Context, vector *IOVector) error {
 		s.memCache.prepareDecodeAllocation(vector)
 	}
 	apart := vector.Policy.Any(ColumnPrefetch, ExactRead) && vector.sparse()
-	return s.readStorage(ctx, vector, true, apart, false)
+	return s.readStorageWithStats(ctx, vector, true, apart, false)
 }
 
 // streamEntries returns the entries of vector not done that stream.
@@ -1182,8 +1195,7 @@ func (s *S3FS) readEntries(ctx context.Context, vector *IOVector, key string, pa
 		if memoryHit {
 			return
 		}
-		stats.AddIOAccessTimeConsumption(time.Since(ioStart))
-		metric.FSReadDurationTotal.Observe(time.Since(ioStart).Seconds())
+		recordReadTime(ctx, ioStart)
 	}()
 
 	if err := ctx.Err(); err != nil {
@@ -1545,26 +1557,42 @@ read_disk_cache:
 	}
 
 read_s3:
-	// Count bytes that will be read from S3 (entries that are not done yet)
-	var s3ReadBytes int64
-	for _, entry := range vector.Entries {
-		if !entry.done {
-			s3ReadBytes += entry.Size
-		}
-	}
-	s3ReadStart := time.Now()
-	if err = s.readStorage(ctx, vector, forceMinimalRangeRead, forcePerEntryRangeRead, coldLockRange); err != nil {
+	if err = s.readStorageWithStats(ctx, vector, forceMinimalRangeRead, forcePerEntryRangeRead, coldLockRange); err != nil {
 		return err
 	}
-	metric.FSReadDurationS3Read.Observe(time.Since(s3ReadStart).Seconds())
-	// Record S3 read size (all bytes read from S3)
-	if s3ReadBytes > 0 {
+	return finishCacheUpdates()
+}
+
+func recordReadTime(ctx context.Context, start time.Time) {
+	elapsed := time.Since(start)
+	statistic.StatsInfoFromContext(ctx).AddIOAccessTimeConsumption(elapsed)
+	metric.FSReadDurationTotal.Observe(elapsed.Seconds())
+}
+
+// Count each logical source read once, including uncached reads. readStorage
+// may split sparse requests or retry them internally.
+func (s *S3FS) readStorageWithStats(ctx context.Context, vector *IOVector, minimal, apart, short416 bool) error {
+	var size int64
+	for i := range vector.Entries {
+		if !vector.Entries[i].done {
+			size += vector.Entries[i].Size
+		}
+	}
+	start := time.Now()
+	if err := s.readStorage(ctx, vector, minimal, apart, short416); err != nil {
+		return err
+	}
+	recordSourceRead(ctx, start, size)
+	return nil
+}
+
+func recordSourceRead(ctx context.Context, start time.Time, size int64) {
+	metric.FSReadDurationS3Read.Observe(time.Since(start).Seconds())
+	if size > 0 {
 		perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
-			counter.FileService.S3ReadSize.Add(s3ReadBytes)
+			counter.FileService.S3ReadSize.Add(size)
 		})
 	}
-
-	return finishCacheUpdates()
 }
 
 // recheckPublished reads the entries of vector not done from what a source the read

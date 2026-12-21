@@ -626,7 +626,7 @@ func (d *DiskCache) read(ctx context.Context, vector *IOVector, fill *readDecode
 		LogEvent(ctx, str_update_metrics_end)
 	}()
 
-	path, err := ParsePath(vector.FilePath)
+	path, err := vector.cachePath()
 	if err != nil {
 		return err
 	}
@@ -953,7 +953,7 @@ func (d *DiskCache) Update(
 		return nil
 	}
 
-	path, err := ParsePath(vector.FilePath)
+	path, err := vector.cachePath()
 	if err != nil {
 		return err
 	}

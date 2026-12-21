@@ -367,13 +367,19 @@ func (h *ParquetHandler) openFile(param *ExternalParam, prefetchS3 bool, options
 				ctx:      param.Ctx,
 				param:    param,
 			}
+			if s3, ok := fs.(*fileservice.S3FS); ok {
+				baseReader.versioned, err = s3.OpenCachedReaderAt(param.Ctx, readPath, fileSize)
+				if err != nil {
+					return err
+				}
+			}
 			r = baseReader
 			if len(options) > 0 && param.Extern.ScanType == tree.S3 && len(param.ParquetRowGroupShards) == 0 &&
 				fileSize >= hiveMinIndexedGroupBytes && fileSize <= hiveSmallObjectPrefetchBytes && hasPhysicalParquetAttrs(param) {
 				h.hiveDataReader = &hiveParquetDataReader{ReaderAt: baseReader}
 				r = h.hiveDataReader
 			}
-			if shouldReadAheadParquetRanges(param) {
+			if baseReader.versioned != nil || shouldReadAheadParquetRanges(param) {
 				r = &parquetRangeReadAheadReaderAt{
 					reader:   baseReader,
 					fileSize: fileSize,
@@ -6397,10 +6403,11 @@ func (mp *columnMapper) mapping(page parquet.Page, proc *process.Process, vec *v
 }
 
 type fsReaderAt struct {
-	fs       fileservice.ETLFileService
-	readPath string
-	ctx      context.Context
-	param    *ExternalParam
+	versioned io.ReaderAt
+	fs        fileservice.ETLFileService
+	readPath  string
+	ctx       context.Context
+	param     *ExternalParam
 }
 
 // parquetRangeReadAheadReaderAt coalesces adjacent small ReaderAt calls into a
@@ -6488,6 +6495,13 @@ func (r *fsReaderAt) ReadAt(p []byte, off int64) (n int, err error) {
 	}
 	if r.fs == nil {
 		return 0, moerr.NewInternalError(r.ctx, "parquet reader has no file service")
+	}
+	if r.versioned != nil {
+		n, err = r.versioned.ReadAt(p, off)
+		if n > 0 && r.param != nil {
+			r.param.addParquetProfile(process.ParquetProfileStats{BytesRead: int64(n)})
+		}
+		return n, err
 	}
 	vec := fileservice.IOVector{
 		FilePath: r.readPath,
