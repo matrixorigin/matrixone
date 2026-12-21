@@ -8706,9 +8706,11 @@ func (c *Compile) compileLocalGroupBy(
 	ss []*Scope,
 	ns []*plan.Node,
 ) []*Scope {
-	if c.canOmitLocalPreAggregation(parent, node, ns[node.Children[0]], ss) {
-		// The parent still completes the same key after shuffle. Preserve the
-		// local Group's output schema even when its hash table is unnecessary.
+	input := ns[node.Children[0]]
+	if c.singleOwnerCompletesLocalPreAggregation(parent, node, input, ss) ||
+		c.canOmitLocalPreAggregation(parent, node, input, ss) {
+		// The parent still completes the same key. Preserve the local Group's
+		// output schema even when its hash table is unnecessary.
 		return c.compileProjection(&plan.Node{
 			ProjectList: plan2.DeepCopyExprList(node.GroupBy),
 		}, ss)
@@ -8722,6 +8724,46 @@ func (c *Compile) compileLocalGroupBy(
 	}
 	c.anal.isFirst = false
 	return c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, ss)))
+}
+
+// shuffleGroupHasOneOwner reports whether a normal shuffle would create only one
+// physical aggregate owner. In particular, max_dop=1 on one CN would hash every
+// row into one bucket and add a dispatch/receiver pipeline with no reduction in
+// retained aggregate state.
+func shuffleGroupHasOneOwner(node *plan.Node, stageNodes engine.Nodes) bool {
+	return node.Stats.Dop <= 1 && len(stageNodes) <= 1
+}
+
+// singleOwnerCompletesLocalPreAggregation reports whether parent will run
+// without an exchange on the very scopes that would run local. Both Groups would
+// then hash the same rows by the same key on the same worker, so parent alone is
+// enough, whatever the key shape or the estimated reduction.
+func (c *Compile) singleOwnerCompletesLocalPreAggregation(
+	parent, local, input *plan.Node,
+	ss []*Scope,
+) bool {
+	if !isLocalPreAggregationGroup(parent, local) ||
+		!shuffleGroupHasOneOwner(parent, c.shuffleStageNodes(ss)) ||
+		// Moving the input to the coordinator is an exchange: reduce before it.
+		(c.requiresCoordinator(parent) && !c.scopesRunOnCoordinator(ss)) ||
+		// A PAD SPACE key is compared through a separate physical column. Only
+		// a parent with the same physical key deduplicates like local does.
+		!slices.Equal(local.GroupByHashKey, parent.GroupByHashKey) ||
+		len(local.PhysicalEqualityKeyList) != 0 || len(parent.PhysicalEqualityKeyList) != 0 ||
+		local.ExtraOptions != "" || parent.ExtraOptions != "" ||
+		len(local.OrderBy) != 0 {
+		return false
+	}
+	// The Group directly above an expansion must interpret its grouping flags.
+	if _, expands := plan2.DecodeGroupingSetExpandOption(input.ExtraOptions); expands {
+		return false
+	}
+	for _, s := range ss {
+		if s.RootOp == nil || s.HasPartialResults {
+			return false
+		}
+	}
+	return true
 }
 
 // canOmitLocalPreAggregation chooses only between two physical implementations
@@ -8952,11 +8994,7 @@ func (c *Compile) compileShuffleGroup(node *plan.Node, inputSS []*Scope, nodes [
 		c.anal.isFirst = false
 		return inputSS
 	}
-	// A normal shuffle is useful only when it creates more than one physical
-	// aggregate owner. In particular, max_dop=1 on one CN would otherwise hash
-	// every row into one bucket and add a dispatch/receiver pipeline with no
-	// reduction in retained aggregate state.
-	if node.Stats.Dop <= 1 && len(stageNodes) <= 1 {
+	if shuffleGroupHasOneOwner(node, stageNodes) {
 		return c.compileGroupWithoutShuffle(
 			node,
 			inputSS,
