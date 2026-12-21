@@ -449,7 +449,8 @@ type Transaction struct {
 	//current statement id
 	statementID int
 	//offsets of the txn.writes for statements in a txn.
-	offsets []int
+	offsets    []int
+	savepoints []workspaceSavepoint
 
 	transfer struct {
 		lastTransferred types.TS
@@ -1443,6 +1444,11 @@ func (txn *Transaction) advanceSnapshot(
 // RC should observe the latest committed schema/data at statement start,
 // including the first statement in an explicit transaction.
 func (txn *Transaction) handleRCSnapshot(ctx context.Context, commit bool) (bool, error) {
+	// Skip only automatic refreshes between statements. Lock conflict
+	// retries and commit-time tombstone transfers advance independently.
+	if rr, ok := txn.op.(interface{ RepeatableReads() bool }); ok && rr.RepeatableReads() && txn.statementID > 1 {
+		return false, nil
+	}
 	if !commit {
 		trace.GetService(txn.proc.GetService()).TxnUpdateSnapshot(
 			txn.op, 0, "before execute")

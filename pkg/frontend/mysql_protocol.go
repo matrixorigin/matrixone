@@ -30,6 +30,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"go.uber.org/zap"
 	"golang.org/x/exp/slices"
@@ -2120,12 +2121,10 @@ func (mp *MysqlProtocolImpl) makeOKPayload(affectedRows, lastInsertId uint64, st
 		pos = mp.io.WriteUint16(data, pos, statusFlags)
 	}
 
-	if mp.capability&CLIENT_SESSION_TRACK != 0 {
-		//TODO:implement it
-	} else {
-		//string<lenenc> instead of string<EOF> in the manual of mysql
+	// MySQL net_send_ok length-encodes nonempty info in both modes.
+	// Retain the existing empty-packet layout for negotiated capabilities.
+	if message != "" || mp.capability&CLIENT_SESSION_TRACK == 0 {
 		pos = mp.writeStringLenEnc(data, pos, message)
-		return data[:pos]
 	}
 	return data[:pos]
 }
@@ -2287,16 +2286,31 @@ func setCharacter(column *MysqlColumn) {
 	}
 }
 
+// Keep valid aliases (up to 256 characters) intact. Generated expression
+// labels can be as long as the query and overflow mysqlnd's metadata buffer.
+// Limit those labels to MySQL's 255-byte display prefix on the wire only.
+func wireColumnLabel(s string) string {
+	if len(s) <= 256 || (len(s) <= 256*utf8.UTFMax && utf8.RuneCountInString(s) <= 256) {
+		return s
+	}
+	end := 255
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
+}
+
 // make the column information with the format of column definition41
 func (mp *MysqlProtocolImpl) makeColumnDefinition41Payload(column *MysqlColumn, cmd int) []byte {
+	name, orgName := wireColumnLabel(column.Name()), wireColumnLabel(column.OrgName())
 	space := HeaderOffset + 8*9 + //lenenc bytes of 8 fields
 		21 + //fixed-length fields
 		3 + // catalog "def"
 		len(column.Schema()) +
 		len(column.Table()) +
 		len(column.OrgTable()) +
-		len(column.Name()) +
-		len(column.OrgName()) +
+		len(name) +
+		len(orgName) +
 		len(column.DefaultValue()) +
 		100 // for safe
 
@@ -2316,10 +2330,10 @@ func (mp *MysqlProtocolImpl) makeColumnDefinition41Payload(column *MysqlColumn, 
 	pos = mp.writeStringLenEnc(data, pos, column.OrgTable())
 
 	//lenenc_str     name
-	pos = mp.writeStringLenEnc(data, pos, column.Name())
+	pos = mp.writeStringLenEnc(data, pos, name)
 
 	//lenenc_str     org_name
-	pos = mp.writeStringLenEnc(data, pos, column.OrgName())
+	pos = mp.writeStringLenEnc(data, pos, orgName)
 
 	//lenenc_int     length of fixed-length fields [0c]
 	pos = mp.io.WriteUint8(data, pos, 0x0c)

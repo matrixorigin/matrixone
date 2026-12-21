@@ -4839,7 +4839,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	selectLockMode := lockpb.LockMode_Exclusive
 	if effectiveSelectLockInfo != nil {
 		switch effectiveSelectLockInfo.LockType {
-		case tree.SelectLockForUpdate, tree.SelectLockForShare:
+		case tree.SelectLockForUpdate, tree.SelectLockForUpdateSkipLocked, tree.SelectLockForShare:
 			builder.isForUpdate = true
 			if effectiveSelectLockInfo.LockType == tree.SelectLockForShare {
 				selectLockMode = lockpb.LockMode_Shared
@@ -5004,6 +5004,14 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			isRoot,
 		); err != nil {
 			return
+		}
+		if effectiveSelectLockInfo != nil && effectiveSelectLockInfo.LockType == tree.SelectLockForUpdateSkipLocked {
+			if lockNode == nil || len(lockNode.LockTargets) != 1 || astLimit != nil || lockNode.LockTargets[0].HasPartitionCol {
+				return 0, moerr.NewNotSupported(builder.GetContext(), "SKIP LOCKED requires a single non-partitioned lock target without LIMIT")
+			}
+			lockNode.ExtraOptions = LockSkipLocked
+			lockNode.LockTargets[0].RequireExactRows = true
+			lockNode.LockTargets[0].LockTableAtTheEnd = false
 		}
 		if selectClause.Having != nil {
 			rollupFilter = selectClause.Having.RollupHaving
@@ -11853,3 +11861,6 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 
 	return targets
 }
+
+// LockSkipLocked is the row conflict policy on a LOCK_OP plan node.
+const LockSkipLocked = "skip_locked"

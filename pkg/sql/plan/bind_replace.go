@@ -267,7 +267,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 			if skipUniqueIdx[i] && !needsOldIndexMaintenance {
 				continue
 			}
-			prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+			prefixLengths, err := indexPartTransforms(idxDef)
 			if err != nil {
 				return 0, err
 			}
@@ -280,7 +280,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 
 			if !indexTableStoresSerializedKey(idxDef) {
 				partName := indexPrimaryPartName(idxDef)
-				if prefixLengths[partName] > 0 {
+				if prefixLengths[partName] != 0 {
 					colIdx := tableDef.Name2ColIndex[partName]
 					partExpr := &plan.Expr{
 						Typ: tableDef.Cols[colIdx].Typ,
@@ -313,7 +313,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 							},
 						},
 					}
-					if prefixLengths[partName] > 0 {
+					if prefixLengths[partName] != 0 {
 						args[j], err = builder.makeIndexPartExprFromInputExpr(args[j], partName, prefixLengths)
 						if err != nil {
 							return 0, err
@@ -350,7 +350,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 				if !idxDef.Unique || skipUniqueIdx[i] {
 					continue
 				}
-				prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+				prefixLengths, err := indexPartTransforms(idxDef)
 				if err != nil {
 					return 0, err
 				}
@@ -377,7 +377,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 							},
 						},
 					}
-					if prefixLengths[colName] > 0 {
+					if prefixLengths[colName] != 0 {
 						lExpr, err = builder.makeIndexPartExprFromInputExpr(lExpr, colName, prefixLengths)
 						if err != nil {
 							return 0, err
@@ -427,7 +427,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 				if !idxDef.Unique || skipUniqueIdx[i] {
 					continue
 				}
-				prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+				prefixLengths, err := indexPartTransforms(idxDef)
 				if err != nil {
 					return 0, err
 				}
@@ -454,7 +454,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 							},
 						},
 					}
-					if prefixLengths[colName] > 0 {
+					if prefixLengths[colName] != 0 {
 						lExpr, err = builder.makeIndexPartExprFromInputExpr(lExpr, colName, prefixLengths)
 						if err != nil {
 							return 0, err
@@ -949,12 +949,12 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindReplace(
 		deleteCols := make([]plan.ColRef, 2)
 
 		newIdxPos := colName2Idx[idxDef.IndexTableName+"."+catalog.IndexTableIndexColName]
-		prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+		prefixLengths, err := indexPartTransforms(idxDef)
 		if err != nil {
 			return 0, err
 		}
 		partName := indexPrimaryPartName(idxDef)
-		if indexTableStoresSerializedKey(idxDef) || prefixLengths[partName] > 0 {
+		if indexTableStoresSerializedKey(idxDef) || prefixLengths[partName] != 0 {
 			idxExpr := &plan.Expr{
 				Typ: fullProjList[newIdxPos].Typ,
 				Expr: &plan.Expr_Col{
@@ -1361,14 +1361,14 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 
 		idxTableName := idxDef.IndexTableName
 		colName2Idx[idxTableName+"."+catalog.IndexTablePrimaryColName] = pkPos
-		prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+		prefixLengths, err := indexPartTransforms(idxDef)
 		if err != nil {
 			return 0, nil, nil, err
 		}
 		if !indexTableStoresSerializedKey(idxDef) {
 			partName := indexPrimaryPartName(idxDef)
 			partPos := colName2Idx[tableDef.Name+"."+partName]
-			if prefixLengths[partName] > 0 {
+			if prefixLengths[partName] != 0 {
 				idxExpr, err := builder.makeIndexPartExprFromInputExpr(projList2[partPos], partName, prefixLengths)
 				if err != nil {
 					return 0, nil, nil, err
@@ -1390,7 +1390,7 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 					return 0, nil, nil, moerr.NewInternalError(builder.GetContext(), errMsg)
 				}
 				partName := catalog.ResolveAlias(idxDef.Parts[k])
-				if prefixLengths[partName] > 0 {
+				if prefixLengths[partName] != 0 {
 					args[k], err = builder.makeIndexPartExprFromInputExpr(projList2[colPos], partName, prefixLengths)
 					if err != nil {
 						return 0, nil, nil, err

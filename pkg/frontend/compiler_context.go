@@ -171,6 +171,23 @@ func (tcc *TxnCompilerContext) GetBuildingAlterView() (bool, string, string) {
 	return tcc.buildAlterView, tcc.dbOfView, tcc.nameOfView
 }
 
+// ClientUpdateCounts opts in only for foreground MySQL requests. Background
+// executors use the matched count for internal state transitions.
+func (tcc *TxnCompilerContext) ClientUpdateCounts() bool {
+	if tcc.execCtx == nil || tcc.execCtx.reqCtx == nil || defines.IsInternalExecutor(tcc.execCtx.reqCtx) {
+		return false
+	}
+	ses, ok := tcc.GetSession().(*Session)
+	if !ok || ses == nil || ses.GetIsInternal() {
+		return false
+	}
+	switch tcc.execCtx.stmt.(type) {
+	case *tree.ExplainStmt, *tree.ExplainAnalyze:
+		return false
+	}
+	return true
+}
+
 func (tcc *TxnCompilerContext) GetSession() FeSession {
 	tcc.mu.Lock()
 	defer tcc.mu.Unlock()

@@ -510,6 +510,17 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 		}
 		if fixed {
 			opts = append(opts, txnclient.WithTxnIsolation(pbtxn.TxnIsolation_SI))
+		} else if ses.isolationExplicit.Load() && !ses.GetIsInternal() {
+			level, err := ses.GetSessionSysVar("transaction_isolation")
+			if err != nil {
+				return err
+			}
+			switch level {
+			case "REPEATABLE-READ":
+				opts = append(opts, txnclient.WithRepeatableReads())
+			case "READ-COMMITTED":
+				opts = append(opts, txnclient.WithTxnIsolation(pbtxn.TxnIsolation_RC))
+			}
 		}
 	}
 
@@ -1110,4 +1121,55 @@ func (th *TxnHandler) OptionBitsIsSet(bit uint32) bool {
 	th.mu.Lock()
 	defer th.mu.Unlock()
 	return bitsIsSet(th.optionBits, bit)
+}
+
+type savepointWorkspace interface {
+	CreateSavepoint(string)
+	ReleaseSavepoint(string) bool
+	RollbackToSavepoint(context.Context, string) (bool, bool, error)
+}
+
+func (th *TxnHandler) handleSavepoint(execCtx *ExecCtx) error {
+	th.mu.Lock()
+	defer th.mu.Unlock()
+	var ws savepointWorkspace
+	if th.inActiveTxnUnsafe() {
+		if th.shareTxn {
+			return moerr.NewNotSupported(execCtx.reqCtx, "savepoints in a shared transaction")
+		}
+		ws, _ = th.txnOp.GetWorkspace().(savepointWorkspace)
+		if ws == nil {
+			return moerr.NewNotSupported(execCtx.reqCtx, "savepoints for this workspace")
+		}
+	}
+	var name string
+	switch s := execCtx.stmt.(type) {
+	case *tree.SavePoint:
+		if ws != nil {
+			ws.CreateSavepoint(string(s.Name))
+		}
+		return nil
+	case *tree.ReleaseSavePoint:
+		name = string(s.Name)
+		if ws != nil && ws.ReleaseSavepoint(name) {
+			return nil
+		}
+	case *tree.RollbackToSavePoint:
+		name = string(s.Name)
+		if ws != nil {
+			var found, abort bool
+			err, recovered := ExecuteFuncWithRecover(func() error {
+				var err error
+				found, abort, err = ws.RollbackToSavepoint(th.txnCtx, name)
+				return err
+			})
+			if recovered || abort {
+				return errors.Join(err, th.rollbackUnsafe(execCtx, nil))
+			}
+			if found || err != nil {
+				return err
+			}
+		}
+	}
+	return moerr.NewInvalidInputf(execCtx.reqCtx, "SAVEPOINT %s does not exist", name)
 }

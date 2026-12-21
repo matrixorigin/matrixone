@@ -66,3 +66,13 @@ func TestFormatDedupKeyRejectsMalformedEncodedIdentity(t *testing.T) {
 	})
 	require.Error(t, err)
 }
+
+func TestFormatDedupKeyBinaryWeight(t *testing.T) {
+	pool := mpool.MustNewZero()
+	v := vector.NewVec(types.T_varbinary.ToType())
+	defer v.Free(pool)
+	require.NoError(t, vector.AppendBytes(v, []byte{0x0e, 0xb9, 0x00}, false, pool))
+	got, err := FormatDedupKey(v, 0, []plan.Type{{Id: int32(types.T_varchar)}})
+	require.NoError(t, err)
+	require.Equal(t, "0x0eb900", got)
+}
