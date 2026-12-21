@@ -56,7 +56,12 @@ where table_id=(select rel_id from mo_catalog.mo_tables
 where relname='t' and reldatabase='cagra_f16_cdc')
 and name='ix' and algo_table_type='cagra_index');
 set @q = concat('select distinct tag from `', @stbl, '` order by tag');
-prepare s from @q; execute s; deallocate prepare s;
+prepare s from @q;
+execute s;
+➤ tag[-5,64,0]  𝄀
+0  𝄀
+1
+deallocate prepare s;
 select count(*) from t;
 ➤ count(*)[-5,64,0]  𝄀
 13
