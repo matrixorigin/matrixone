@@ -53,15 +53,16 @@ type streamSink struct {
 	fixedW       int     // fixed pk width; 0 ⇒ varlena
 	err          error
 	stopped      bool
+	sent         bool
 	wantInclude  bool // covered fast path: also carry each doc's INCLUDE values through emit
 	// scoreRange drops a scored doc outside the pushed relevance interval before it is
 	// batched, so out-of-range rows never leave the TVF. nil ⇒ keep everything.
 	scoreRange *ScoreRange
-	// halt is shared by the worker sinks of a parallel stream; set when any of them
-	// must stop. nil on a serial sink.
+	// halt signals cancellation or a peer's failure to every active sink.
 	halt *atomic.Bool
 	// scratch is the walk's reusable per-segment state; each worker sink has its own.
 	scratch segScratch
+	daat    daatScanScratch
 }
 
 // done reports whether the walk feeding this sink should stop.
@@ -145,25 +146,17 @@ func (s *streamSink) flush() {
 	if s.stopped || s.keys == nil || s.keys.N == 0 {
 		return
 	}
-	// Hand the batch to the consumer as a *SearchOutput — the SAME box-free container
-	// SearchInto fills on the LIMIT path, so both share one consumer (Dists is float32,
-	// matching the T_float32 score column). This SearchOutput is producer-owned per batch;
-	// the consumer recycles out.Keys (pooled) after copying and drops Dists/Include.
+	// Detach before calling emit. On success or panic, emit owns Keys. On a
+	// returned error, ownership stays here and the buffer goes back to the pool.
 	out := &vectorindex.SearchOutput{Keys: s.keys, Dists: s.scores, Include: s.includeCols}
+	s.keys, s.scores, s.includeCols = nil, nil, nil
 	if e := s.emit(out); e != nil {
 		s.err = e
 		s.stopped = true
-		PutColumnBuffer(s.keys) // emit didn't hand it off; recycle here
-		s.keys = nil
-		s.includeCols = nil
+		PutColumnBuffer(out.Keys)
 		return
 	}
-	// Ownership of this batch passes to the consumer, which PutColumnBuffers the pk buffer
-	// back once it has copied Data out (the include buffers are not pooled, just dropped);
-	// the sink lazily Gets fresh ones on the next push.
-	s.keys = nil
-	s.scores = nil
-	s.includeCols = nil
+	s.sent = true
 }
 
 // appendPkTo decodes the pk at ord from seg's docmap into k.Data with no boxing: a
@@ -231,8 +224,9 @@ func (s *Segment) streamWAND(clauses []clause, algo ScoreAlgo, gs *globalStats, 
 // with peak Go heap O(one segment), never O(globalN): a pure disjunction of single terms
 // (the ranked-retrieval shape) streams heap-free via streamWAND; an NL phrase via
 // streamPhrase; and a full boolean with MUST/MUST-NOT/mixed-phrase via streamBoolean
-// (each segment's dense evalBoolean, freed before the next). All share the same sink — a
-// uniform emit interface, and no separate paginated copy in the caller.
+// (DAAT for eligible clauses and a serial dense evaluator for the rest).
+// All routes deliver bounded batches. Emit owns Keys on success or panic,
+// and leaves it to the producer to recycle when returning an error.
 func (idx *Index) StreamQuery(pattern []byte, boolean bool, parser string, algo ScoreAlgo, filter *prefilter, wantInclude bool, emit func(out *vectorindex.SearchOutput) error) error {
 	if idx.globalN == 0 {
 		return nil
@@ -271,11 +265,8 @@ func (idx *Index) StreamQuery(pattern []byte, boolean bool, parser string, algo 
 		return idx.streamPhrase(slots, algo, filter, sink)
 	}
 
-	// Boolean, non-disjunctive (MUST / MUST-NOT / mixed phrase): stream each live match
-	// through the sink one segment at a time via evalBoolean. Peak Go heap is O(one
-	// segment) (bounded by its capacity), NOT O(globalN) — so a low-selectivity boolean
-	// (e.g. +common on millions of rows) no longer materializes the whole live corpus as
-	// a top-K sized to globalN before emitting. Ranking is the upstream ORDER BY node's.
+	// Boolean conjunctions and mixed clauses stream their admitted matches.
+	// SQL's ORDER BY node owns any requested result ordering.
 	return idx.streamBoolean(q, algo, filter, sink)
 }
 
@@ -364,31 +355,46 @@ func (idx *Index) streamWorkers() int {
 // emit; a slow consumer blocks the workers. An emit or worker error stops every worker;
 // a worker panic is re-raised by fanOut after the consumer has stopped.
 func (idx *Index) streamSegments(sink *streamSink, workers int, visit func(s *streamSink, si int)) error {
+	serial := workers <= 1 || len(idx.segments) <= 1
 	var halt atomic.Bool
-	stop := make(chan struct{})
+	var stop chan struct{}
 	var stopOnce sync.Once
 	stopAll := func() {
 		stopOnce.Do(func() {
 			halt.Store(true)
-			close(stop)
+			if stop != nil {
+				close(stop)
+			}
 		})
 	}
-	var canceled atomic.Bool
 	if idx.streamDone != nil {
+		if streamCanceled(idx.streamDone) {
+			return errStreamStopped
+		}
+		if !serial {
+			stop = make(chan struct{})
+		}
 		finished := make(chan struct{})
 		defer close(finished)
 		go func() {
 			select {
 			case <-idx.streamDone:
-				canceled.Store(true)
 				stopAll()
 			case <-finished:
 			}
 		}()
+	} else if !serial {
+		stop = make(chan struct{})
 	}
 
-	if workers <= 1 || len(idx.segments) <= 1 {
-		sink.halt = &halt
+	if serial {
+		if idx.streamDone != nil {
+			sink.halt = &halt
+		}
+		defer func() {
+			PutColumnBuffer(sink.keys)
+			sink.keys = nil
+		}()
 		for si := range idx.segments {
 			if sink.done() {
 				break
@@ -398,13 +404,16 @@ func (idx *Index) streamSegments(sink *streamSink, workers int, visit func(s *st
 				return sink.err
 			}
 		}
-		if canceled.Load() {
-			PutColumnBuffer(sink.keys)
-			sink.keys = nil
+		if !streamCanceled(idx.streamDone) {
+			sink.flush()
+		}
+		if sink.err != nil {
+			return sink.err
+		}
+		if streamCanceled(idx.streamDone) {
 			return errStreamStopped
 		}
-		sink.flush()
-		return sink.err
+		return nil
 	}
 
 	batches := make(chan *vectorindex.SearchOutput, workers)
@@ -420,17 +429,24 @@ func (idx *Index) streamSegments(sink *streamSink, workers int, visit func(s *st
 	for w := range sinks {
 		sinks[w] = sink.fork(send, &halt)
 	}
-	order := make([]int, len(idx.segments))
-	for si := range order {
-		order[si] = si
-	}
-
 	var emitErr error
+	var emitPanic any
 	consumed := make(chan struct{})
 	go func() {
 		defer close(consumed)
+		defer func() {
+			if p := recover(); p != nil {
+				emitPanic = p
+				stopAll()
+				// Emit may have already recycled the batch it received.
+				// The queue still owns every batch that never reached emit.
+				for out := range batches {
+					PutColumnBuffer(out.Keys)
+				}
+			}
+		}()
 		for out := range batches {
-			if emitErr != nil || canceled.Load() {
+			if emitErr != nil || streamCanceled(idx.streamDone) {
 				PutColumnBuffer(out.Keys)
 				continue
 			}
@@ -450,7 +466,7 @@ func (idx *Index) streamSegments(sink *streamSink, workers int, visit func(s *st
 				s.keys = nil
 			}
 		}()
-		fanOut(order, workers, func(w, si int) {
+		fanOutSegments(len(idx.segments), workers, func(w, si int) {
 			s := sinks[w]
 			if s.done() {
 				return
@@ -461,10 +477,16 @@ func (idx *Index) streamSegments(sink *streamSink, workers int, visit func(s *st
 			}
 		})
 		for _, s := range sinks {
+			if s.done() {
+				break
+			}
 			s.flush()
 		}
 	}()
 
+	if emitPanic != nil {
+		panic(emitPanic)
+	}
 	if emitErr != nil {
 		return emitErr
 	}
@@ -473,8 +495,17 @@ func (idx *Index) streamSegments(sink *streamSink, workers int, visit func(s *st
 			return s.err
 		}
 	}
-	if canceled.Load() {
+	if streamCanceled(idx.streamDone) {
 		return errStreamStopped
 	}
 	return nil
+}
+
+func streamCanceled(done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
 }
