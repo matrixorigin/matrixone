@@ -800,70 +800,98 @@ func TestMergeCTEBitMatrixLargeDataMoves(t *testing.T) {
 	}
 }
 
-// The room left can shrink between two units as other operators of the
-// statement allocate. A move that no longer fits is not made then: the matrix
-// still serves, and a unit of a known pair passes. One pair in 64 MiB, or
-// 253,952 dense pairs in 80 MiB, then the account all but full.
-func TestMergeCTEBitMatrixStaysWhenTheMoveNoLongerFits(t *testing.T) {
-	needExactHash(t)
-	for _, c := range []struct {
-		limit  uint64
-		anchor int64
-		held   []int
-	}{
-		{64 << 20, 1, []int{67066676, 67066677, 67067904}},
-		{80 << 20, 31 * 8192, []int{66553012, 66553013, 66846720}},
-	} {
-		for _, held := range c.held {
-			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
-			proc.Base.Lim.Size = int64(c.limit)
-			budget, err := proc.GetExecutionResourceBudget()
-			require.NoError(t, err)
-			registry, err := mpool.NewAllocationAccountRegistry(4, 2048)
-			require.NoError(t, err)
-			account, err := registry.OpenWithController(c.limit, budget)
-			require.NoError(t, err)
-			op := NewArgument().WithNodeCnt(1).WithDistinct(true)
-			require.NoError(t, op.SetAllocationAccount(account))
-			require.NoError(t, op.Prepare(proc))
-			add := func(rows [][2]int64) error {
-				bat := batch.NewWithSize(2)
-				for col := range bat.Vecs {
-					bat.Vecs[col] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
-					for _, row := range rows {
-						appendInteger(t, bat.Vecs[col], row[col], false, proc.Mp())
-					}
-				}
-				bat.SetRowCount(len(rows))
-				defer bat.Clean(proc.Mp())
-				_, err := op.ctr.addBatch(proc, op.OpAnalyzer, bat)
-				op.ctr.bats = op.ctr.bats[:0]
-				op.ctr.i = 0
-				return err
+// sharedBudget adds the anchor pairs to a merge cte whose account and statement
+// have the limit, then holds bytes in the same account, as other operators of
+// the statement do, then adds each of then as a unit. It returns whether the
+// pairs moved to packed keys, and the first error of the later units.
+func sharedBudget(t *testing.T, limit uint64, anchor [][2]int64, held int, then ...[][2]int64) (bool, error) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+	proc.Base.Lim.Size = int64(limit)
+	budget, err := proc.GetExecutionResourceBudget()
+	require.NoError(t, err)
+	registry, err := mpool.NewAllocationAccountRegistry(4, 2048)
+	require.NoError(t, err)
+	account, err := registry.OpenWithController(limit, budget)
+	require.NoError(t, err)
+	op := NewArgument().WithNodeCnt(1).WithDistinct(true)
+	defer op.Release()
+	require.NoError(t, op.SetAllocationAccount(account))
+	require.NoError(t, op.Prepare(proc))
+	add := func(rows [][2]int64) error {
+		bat := batch.NewWithSize(2)
+		for col := range bat.Vecs {
+			bat.Vecs[col] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+			for _, row := range rows {
+				appendInteger(t, bat.Vecs[col], row[col], false, proc.Mp())
 			}
-			for start := int64(0); start < c.anchor; start += 8192 {
-				var rows [][2]int64
-				for i := start; i < min(start+8192, c.anchor); i++ {
-					rows = append(rows, [2]int64{i % 5, i / 5})
-				}
-				require.NoError(t, add(rows))
-			}
-			mp, err := op.ctr.allocation.MP(proc)
-			require.NoError(t, err)
-			other, err := mp.Alloc(held, true)
-			require.NoError(t, err)
-			require.NoError(t, add([][2]int64{{0, 0}}), "held %d", held)
-			keys := op.ctr.keys.(*bitMatrix)
-			require.True(t, keys.packed == nil, "held %d", held)
-			mp.Free(other)
-			op.Reset(proc, false, nil)
-			op.Free(proc, false, nil)
-			require.NoError(t, op.ClearAllocationAccount(account))
-			require.Zero(t, account.Snapshot().Used)
-			op.Release()
-			proc.Free()
+		}
+		bat.SetRowCount(len(rows))
+		defer bat.Clean(proc.Mp())
+		_, err := op.ctr.addBatch(proc, op.OpAnalyzer, bat)
+		op.ctr.bats = op.ctr.bats[:0]
+		op.ctr.i = 0
+		return err
+	}
+	for start := 0; start < len(anchor); start += 8192 {
+		require.NoError(t, add(anchor[start:min(start+8192, len(anchor))]))
+	}
+	mp, err := op.ctr.allocation.MP(proc)
+	require.NoError(t, err)
+	other, err := mp.Alloc(held, true)
+	require.NoError(t, err)
+	for _, rows := range then {
+		if err = add(rows); err != nil {
+			break
 		}
 	}
+	keys, _ := op.ctr.keys.(*bitMatrix)
+	moved := keys != nil && keys.packed != nil
+	mp.Free(other)
+	op.Reset(proc, false, nil)
+	op.Free(proc, false, nil)
+	require.NoError(t, op.ClearAllocationAccount(account))
+	require.Zero(t, account.Snapshot().Used)
+	return moved, err
+}
+
+// The room left can shrink between two units as other operators of the
+// statement allocate. No move is made then that no longer fits: the matrix
+// still serves. One pair in 64 MiB, or 253,952 dense pairs in 80 MiB, then the
+// account all but full: a unit of a known pair passes. 8,319 sources of four
+// targets each in 64 MiB, then 62.9 MB held: a known pair and a new source
+// pass, although the matrix is then sparse. A move that fits is still made:
+// one pair with about 40 KiB left, besides what the matrix takes, moves.
+func TestMergeCTEBitMatrixMovesOnlyWhenTheMoveFits(t *testing.T) {
+	needExactHash(t)
+	dense := func(n int64) (rows [][2]int64) {
+		for i := range n {
+			rows = append(rows, [2]int64{i % 5, i / 5})
+		}
+		return rows
+	}
+	known := [][2]int64{{0, 0}}
+	for _, held := range []int{67066676, 67066677, 67067904} {
+		moved, err := sharedBudget(t, 64<<20, known, held, known)
+		require.NoError(t, err, "held %d", held)
+		require.False(t, moved, "held %d", held)
+	}
+	for _, held := range []int{66553012, 66553013, 66846720} {
+		moved, err := sharedBudget(t, 80<<20, dense(31*8192), held, known)
+		require.NoError(t, err, "held %d", held)
+		require.False(t, moved, "held %d", held)
+	}
+	fourTargets := make([][2]int64, 0, 33276)
+	for i := range int64(33276) {
+		fourTargets = append(fourTargets, [2]int64{i / 4, i % 4})
+	}
+	for _, then := range [][2]int64{{0, 0}, {8319, 0}} {
+		_, err := sharedBudget(t, 64<<20, fourTargets, 62900000, [][2]int64{then})
+		require.NoError(t, err, "then %v", then)
+	}
+	moved, err := sharedBudget(t, 64<<20, known, 64<<20-80<<10, known)
+	require.NoError(t, err)
+	require.True(t, moved)
 }
 
 // Eight sources over 8,192 targets, then sources of 40 high targets each, so

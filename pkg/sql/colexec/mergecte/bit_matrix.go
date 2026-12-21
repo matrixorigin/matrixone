@@ -188,7 +188,7 @@ func (k *bitMatrix) insert(vecs []*vector.Vector, start, n int, inserted *bitmap
 	// The values of the new numbers are kept only after a check of what they
 	// add, as the move keeps them. Until then the matrix can still move and
 	// give the unit to packed keys.
-	if grow := k.columns[0].growth(k.maxNumbers) + k.columns[1].growth(k.maxNumbers); grow > 0 && k.sparse(0, grow) {
+	if grow := k.columns[0].growth(k.maxNumbers) + k.columns[1].growth(k.maxNumbers); grow > 0 && k.sparse(0, grow) && k.moveFits() {
 		if err := k.convert(); err != nil {
 			return err
 		}
@@ -202,7 +202,7 @@ func (k *bitMatrix) insert(vecs []*vector.Vector, start, n int, inserted *bitmap
 	if count := int(k.columns[0].table.GroupCount()) + 1; count > len(k.rows) {
 		// The directories grow as GrowAnalyticSlice grows them: at least
 		// twice. Move before they do if that leaves the matrix too sparse.
-		if count > cap(k.rows) && k.sparse(0, int64(max(count, 2*cap(k.rows))-cap(k.rows))*rowEntryBytes) {
+		if count > cap(k.rows) && k.sparse(0, int64(max(count, 2*cap(k.rows))-cap(k.rows))*rowEntryBytes) && k.moveFits() {
 			if err := k.convert(); err != nil {
 				return err
 			}
@@ -237,7 +237,7 @@ func (k *bitMatrix) insert(vecs []*vector.Vector, start, n int, inserted *bitmap
 			inserted.Add(uint64(start + i))
 		}
 	}
-	if k.sparse(0, 0) || k.large() {
+	if (k.sparse(0, 0) || k.large()) && k.moveFits() {
 		return k.convert()
 	}
 	return nil
@@ -257,7 +257,7 @@ func (k *bitMatrix) grow(source, word uint64) ([]uint64, error) {
 		} else {
 			block = max(block, min(2*len(k.blocks[len(k.blocks)-1]), lastBlockWords))
 		}
-		if k.sparse(int64(block), 0) {
+		if k.sparse(int64(block), 0) && k.moveFits() {
 			return nil, k.convert()
 		}
 		data, err := k.mp.Alloc(8*block, true)
@@ -297,14 +297,19 @@ func (k *bitMatrix) sparse(words, bytes int64) bool {
 
 // large reports whether the pairs are large for the memory left: with an
 // allocation account, their packed keys would take more than a quarter of the
-// room left. They then move to packed keys, as large data does. A unit adds
-// at most hashmap.UnitLimit pairs, so between checks their packed tables at
-// most double; but the room can also shrink, as other operators of the
-// statement allocate. So the move is made only if it fits in the room left
-// now; otherwise the matrix, which still serves, stays.
+// room left. They then move to packed keys, as large data does.
 func (k *bitMatrix) large() bool {
 	room, limited := k.ctr.room(k.proc)
-	return limited && uint64(k.packedBytes()) > room/4 && uint64(max(k.moveNeeds(), 0)) <= room
+	return limited && uint64(k.packedBytes()) > room/4
+}
+
+// moveFits reports whether a move to packed keys fits in the room left now.
+// Every move the matrix chooses needs it: the room can shrink between two
+// units as other operators of the statement allocate, and a matrix whose
+// move does not fit still serves. Without an allocation account it fits.
+func (k *bitMatrix) moveFits() bool {
+	room, limited := k.ctr.room(k.proc)
+	return !limited || k.moveNeeds() <= 0 || uint64(k.moveNeeds()) <= room
 }
 
 // moveNeeds is what a move allocates besides what the matrix holds: the
@@ -322,18 +327,22 @@ func (k *bitMatrix) moveNeeds() int64 {
 	return need
 }
 
-// replayBytes bounds the vectors and the bitmap of a replay and the tables'
-// descriptors.
-const replayBytes = 64 << 10
+// replayBytes bounds the vectors and the bitmap of a replay, a unit of rows
+// of two 8-byte columns with their NULLs, and the tables' descriptors.
+const replayBytes = 8 << 10
 
 // packedPeak is the most a table of packed keys takes while it grows to count
-// keys: a table below 4 MiB keeps its old cells while it copies them.
+// keys: a table that grows keeps its old cells while it copies them, unless
+// they fill blocks of 4 MiB, which it reuses.
 func packedPeak(count int64) int64 {
 	if count == 0 {
 		return 0
 	}
 	size := int64(hashtable.EstimateStringHashMapSize(uint64(count)))
-	return size + min(size/2, 4<<20)
+	if size > int64(hashtable.StringHashMapInitialAllocationBytes()) && size <= 4<<20 {
+		size += size / 2
+	}
+	return size
 }
 
 // packedBytes is the size of the tables of packed keys grown for the pairs:
