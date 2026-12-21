@@ -566,41 +566,6 @@ func (c *Cache[K, V]) EvictTo(ctx context.Context, target int64) int64 {
 	return c.evictTo(ctx, target, buf[:0])
 }
 
-// EvictToIfReachable behaves like EvictTo, except it stops before evicting any
-// batch when it cannot show that evicting queued entries can reach target.
-// Used includes active reservations and not-yet-queued inserts, which cannot
-// be evicted.
-func (c *Cache[K, V]) EvictToIfReachable(ctx context.Context, target int64) int64 {
-	var buf [evictBatch]removal[K, V]
-	target = max(target, 0)
-	reads := perfcounter.ScanReads(ctx)
-	for {
-		started := reads.Start()
-		c.evictor.Lock()
-		acquired := reads.Start()
-		used, reachable := c.evictionReachable(target, c.Used)
-		var removed []removal[K, V]
-		done := true
-		if used > target && reachable {
-			removed, used, done = c.evictBatch(target, buf[:0])
-		}
-		finished := reads.Start()
-		c.evictor.Unlock()
-		if reads != nil {
-			reads.RecordEviction(acquired.Sub(started), finished.Sub(acquired))
-		}
-		if len(removed) > 0 {
-			released := reads.Start()
-			c.finishAll(removed)
-			reads.End(perfcounter.EvictionReleaseNS, released)
-			clear(removed)
-		}
-		if done || ctx.Err() != nil {
-			return used
-		}
-	}
-}
-
 // EvictAndReserve charges n bytes to Used within limit and the capacity observed
 // at the start of each locked batch, evicting reachable queued entries if needed.
 // It claims space under the evictor before notifying and releasing removed
@@ -626,6 +591,9 @@ func (c *Cache[K, V]) EvictAndReserve(ctx context.Context, n, limit int64) (rese
 		}
 	}()
 	for pass := 0; ctx.Err() == nil; pass++ {
+		if c.capacity() < n {
+			return false
+		}
 		started := reads.Start()
 		c.evictor.Lock()
 		acquired := reads.Start()

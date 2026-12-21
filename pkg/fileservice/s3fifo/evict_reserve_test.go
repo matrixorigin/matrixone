@@ -16,7 +16,6 @@ package s3fifo
 
 import (
 	"context"
-	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,6 +32,7 @@ func TestEvictAndReserveLimits(t *testing.T) {
 	require.True(t, c.EvictAndReserve(ctx, 0, -1))
 	require.True(t, c.EvictAndReserve(ctx, -1, -2))
 	require.False(t, c.EvictAndReserve(ctx, 3, 2))
+	require.False(t, c.EvictAndReserve(ctx, 3, 4))
 	c.evictor.Unlock()
 	require.Zero(t, c.Used())
 	require.Zero(t, stats.Load(perfcounter.EvictionLockCount))
@@ -110,10 +110,11 @@ func TestEvictAndReserveCapacityShrink(t *testing.T) {
 		name       string
 		shrunk     int64
 		wantEvicts int
+		wantLocks  int64
 		success    bool
 	}{
-		{name: "lower target on the next batch", shrunk: want + 1, wantEvicts: evictBatch + 2, success: true},
-		{name: "reject oversized request on the next batch", shrunk: want - 1, wantEvicts: evictBatch},
+		{name: "lower target on the next batch", shrunk: want + 1, wantEvicts: evictBatch + 2, wantLocks: 2, success: true},
+		{name: "reject oversized request on the next batch", shrunk: want - 1, wantEvicts: evictBatch, wantLocks: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, stats := perfcounter.WithScanReadStats(t.Context())
@@ -139,7 +140,7 @@ func TestEvictAndReserveCapacityShrink(t *testing.T) {
 
 			require.Equal(t, tc.success, c.EvictAndReserve(ctx, want, capacity))
 			require.Equal(t, tc.wantEvicts, removed)
-			require.Equal(t, int64(2), stats.Load(perfcounter.EvictionLockCount))
+			require.Equal(t, tc.wantLocks, stats.Load(perfcounter.EvictionLockCount))
 			require.Zero(t, stats.Load(perfcounter.EvictionRetryCount))
 			if tc.success {
 				require.Equal(t, tc.shrunk, c.Used())
@@ -300,74 +301,4 @@ func TestEvictAndReserveCallbackPanicRollsBack(t *testing.T) {
 	require.True(t, b.freed.Load())
 	require.Zero(t, c.Used())
 	require.Zero(t, misuse.Load())
-}
-
-// Each benchmark value is published once, so its pending charge has one owner.
-type evictReserveBenchmarkValue struct{ pending int64 }
-
-func (*evictReserveBenchmarkValue) Retain()  {}
-func (*evictReserveBenchmarkValue) Release() {}
-
-func BenchmarkEvictAndReserveParallel(b *testing.B) {
-	const capacity = 128
-	for _, atomicEviction := range []bool{false, true} {
-		name := "evict_then_reserve"
-		if atomicEviction {
-			name = "evict_and_reserve"
-		}
-		b.Run(name, func(b *testing.B) {
-			c := New(Options[int, *evictReserveBenchmarkValue]{
-				Capacity: func() int64 { return capacity },
-				Hash:     hashInt,
-				Reserved: func(v *evictReserveBenchmarkValue) int64 { return v.pending },
-				Claim: func(v *evictReserveBenchmarkValue) int64 {
-					pending := v.pending
-					v.pending = 0
-					return pending
-				},
-				// Give other workers a chance to run during the release phase.
-				OnRemove: func(int, *evictReserveBenchmarkValue, int64, uint64, Reason) { runtime.Gosched() },
-			})
-			for i := range capacity {
-				c.Set(i, &evictReserveBenchmarkValue{}, 1)
-			}
-			var seq, retries, rejected atomic.Int64
-			seq.Store(capacity)
-			b.ReportAllocs()
-			b.ResetTimer()
-			b.RunParallel(func(pb *testing.PB) {
-				ctx, stats := perfcounter.WithScanReadStats(context.Background())
-				for pb.Next() {
-					reserved := c.Reserve(1, capacity)
-					if !reserved && atomicEviction {
-						reserved = c.EvictAndReserve(ctx, 1, capacity)
-					} else if !reserved {
-						for pass := 0; !reserved; pass++ {
-							if pass > 0 {
-								stats.Add(perfcounter.EvictionRetryCount, 1)
-							}
-							if c.EvictToIfReachable(ctx, capacity-1) > capacity-1 {
-								break
-							}
-							reserved = c.Reserve(1, capacity)
-						}
-					}
-					if !reserved {
-						rejected.Add(1)
-						continue
-					}
-					if inserted, _ := c.Set(int(seq.Add(1)), &evictReserveBenchmarkValue{pending: 1}, 1); !inserted {
-						b.Error("publishing a unique reserved value failed")
-						c.Unreserve(1)
-					}
-				}
-				retries.Add(stats.Load(perfcounter.EvictionRetryCount))
-			})
-			b.StopTimer()
-			b.ReportMetric(float64(retries.Load())/float64(b.N), "retries/op")
-			b.ReportMetric(float64(rejected.Load())/float64(b.N), "rejected/op")
-			require.Equal(b, int64(capacity), c.Used())
-			require.Zero(b, c.EvictTo(context.Background(), 0))
-		})
-	}
 }

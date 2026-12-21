@@ -89,12 +89,6 @@ func (d *DataCache) Reserve(n, limit int64) bool { return d.c.Reserve(n, limit) 
 
 // EvictAndReserve charges n bytes within both limit and the cache capacity.
 func (d *DataCache) EvictAndReserve(ctx context.Context, n, limit int64) bool {
-	if n <= 0 {
-		return true
-	}
-	if min(limit, d.c.Capacity()) < n {
-		return false
-	}
 	return d.c.EvictAndReserve(ctx, n, limit)
 }
 
