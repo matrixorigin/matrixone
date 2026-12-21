@@ -1261,7 +1261,8 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 	// Count final stored images before the writer fans out to indexes or S3.
 	// RETURNING owns a matched-row spool whose cardinality must not change.
 	var changeCount *plan.UpdateCountCtx
-	if !stmt.HasReturning() && len(dmlCtx.tableDefs) == 1 {
+	client, ok := builder.compCtx.(interface{ ClientUpdateCounts() bool })
+	if ok && client.ClientUpdateCounts() && !stmt.HasReturning() && len(dmlCtx.tableDefs) == 1 {
 		weight, err := builder.updateChangeWeight(dmlCtx.tableDefs[0], dmlCtx.aliases[0],
 			selectNode, selectNodeTag, oldColName2Idx, newColName2Idx)
 		if err != nil {
