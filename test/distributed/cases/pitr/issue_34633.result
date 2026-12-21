@@ -2,14 +2,28 @@ drop pitr if exists issue34633_pitr;
 drop database if exists issue34633_db;
 create database issue34633_db;
 create pitr issue34633_pitr for database issue34633_db range 1 'd';
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
 create table issue34633_db.t (id int primary key);
 insert into issue34633_db.t values (1);
 select date_format(current_timestamp(), '%Y-%m-%d %H:%i:%s');
 insert into issue34633_db.t values (2);
 alter pitr issue34633_pitr range 1 'h';
+show recovery_window for database issue34633_db;
+RecoveryWindowLevel    AccountName    DatabaseName    TableName    RecoveryWindows
+database    sys    issue34633_db    t    []
+insert into issue34633_db.t values (3);
+select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s.%f');
 restore database issue34633_db from pitr issue34633_pitr '{{issue34633_point}}';
 select id from issue34633_db.t order by id;
 ➤ id[4,32,0]  𝄀
 1
+restore database issue34633_db from pitr issue34633_pitr '{{issue34633_new_point}}';
+select id from issue34633_db.t order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+3
+restore database issue34633_db table t from pitr issue34633_pitr '{{issue34633_before_table}}';
+internal error: database 'issue34633_db' table 't' does not exists at timestamp: 2026-01-01 00:00:00
 drop pitr issue34633_pitr;
 drop database issue34633_db;

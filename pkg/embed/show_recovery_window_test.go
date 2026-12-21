@@ -189,24 +189,46 @@ func TestAlterPitrRecoveryWindowMatchesRestore(t *testing.T) {
 		exec("create pitr recovery_window_34635_db for database recovery_window_34635 range 1 'd'")
 		exec("create table recovery_window_34635.after_t (id int primary key)")
 		exec("insert into recovery_window_34635.after_t values (1)")
-		t0 := point()
+		oldPoint := point()
 		exec("insert into recovery_window_34635.after_t values (2)")
 		exec("alter pitr recovery_window_34635_db range 1 'h'")
+		exec("insert into recovery_window_34635.after_t values (3)")
+		newPoint := point()
 
 		windows := readPitrWindows(t, ctx, system,
 			"show recovery_window for database recovery_window_34635",
 			"sys", "after_t", "recovery_window_34635_db")
 		require.Len(t, windows, 1)
-		require.True(t, windows[0].covers(t0), "altered PITR window must include the retained restore point")
+		window := windows[0]
+		require.True(t, window.covers(oldPoint), "altered PITR window must include the retained restore point")
+		require.True(t, window.covers(newPoint), "altered PITR window must include points after ALTER PITR")
 
-		_, err = system.ExecContext(ctx, fmt.Sprintf(
-			"restore database recovery_window_34635 from pitr recovery_window_34635_db '%s'",
-			t0.In(time.Local).Format("2006-01-02 15:04:05.999999")))
-		require.NoError(t, err)
-		var ids string
-		require.NoError(t, system.QueryRowContext(ctx,
-			"select group_concat(id order by id) from recovery_window_34635.after_t").Scan(&ids))
-		require.Equal(t, "1", ids)
+		restore := func(at time.Time, loc *time.Location) error {
+			_, err := system.ExecContext(ctx, fmt.Sprintf(
+				"restore database recovery_window_34635 from pitr recovery_window_34635_db '%s'",
+				at.In(loc).Format("2006-01-02 15:04:05.999999999")))
+			return err
+		}
+		assertIDs := func(want string) {
+			t.Helper()
+			var ids sql.NullString
+			require.NoError(t, system.QueryRowContext(ctx,
+				"select group_concat(id order by id) from recovery_window_34635.after_t").Scan(&ids))
+			if !ids.Valid {
+				ids.String = ""
+			}
+			require.Equal(t, want, ids.String)
+		}
+
+		// The exact SHOW start is an accepted restore boundary. The BVT also
+		// checks that a point before the table entered the window is rejected.
+		require.NoError(t, restore(window.start, time.Local))
+		assertIDs("")
+
+		require.NoError(t, restore(oldPoint, time.Local))
+		assertIDs("1")
+		require.NoError(t, restore(newPoint, time.Local))
+		assertIDs("1,2,3")
 	})
 }
 
