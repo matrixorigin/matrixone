@@ -1528,3 +1528,36 @@ func TestPushdownGeneratedIvfEntriesRank(t *testing.T) {
 		[]float32{1, 2}, vectorindex.RuntimeConfig{Limit: 260}, 0)
 	require.NoError(t, err)
 }
+
+func TestFullTextProjectionFilterPushdown(t *testing.T) {
+	const query = "with hits as (select id, base_id, match(title,body) against('hello') score %s " +
+		"from ft where match(title,body) against('hello') %s) select id, score from hits " +
+		"where locate('open',base_id)>0 %s limit 2"
+	for _, tc := range []struct {
+		name, sibling, window, extra string
+		push                         bool
+	}{
+		{name: "independent column", push: true},
+		{name: "score stays above MATCH", extra: "and score is not null", push: true},
+		{name: "limit", window: "limit 3"},
+		{name: "offset", window: "limit 3 offset 1"},
+		{name: "computed output", sibling: ", rand() r", extra: "and r < 0.5"},
+		{name: "potential conversion error", extra: "and cast(base_id as signed) > 0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := runOneStmt(newIssue24822Optimizer(), t, fmt.Sprintf(query, tc.sibling, tc.window, tc.extra))
+			require.NoError(t, err)
+			q := p.GetQuery()
+			require.Equal(t, 1, countReachableFullTextScans(q))
+			require.Zero(t, countReachableFullTextMatches(q))
+			scan := issue28158FindTableScanUnder(q, q.Steps[0], "ft")
+			require.NotNil(t, scan)
+			if tc.push {
+				require.Len(t, scan.FilterList, 1)
+				require.Equal(t, ">", scan.FilterList[0].GetF().GetFunc().GetObjName())
+			} else {
+				require.Empty(t, scan.FilterList)
+			}
+		})
+	}
+}
