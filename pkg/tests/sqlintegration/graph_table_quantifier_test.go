@@ -276,36 +276,40 @@ func TestGraphTableAnyShortest(t *testing.T) {
 func TestGraphTableAnyShortestRelationNames(t *testing.T) {
 	walkGraph(t, "pgq_shortest_names", func(ctx context.Context, conn *sql.Conn, _ []string, _ []walkEdge) {
 		const search = "select count(*), min(x) from graph_table(map match any shortest (a is town where a.name = 't1'%s)-[is road]->*(b)%s columns (%s as x)) g"
-		reads := func(name string) map[string]string {
+		// Each query returns 4|x only if it reads the relation, whose row is x.
+		reads := func(name, x string) map[string]string {
 			read := "(select x from `" + name + "`)"
-			exists := "exists (select 1 from `" + name + "` where x = 7)"
+			exists := "exists (select 1 from `" + name + "` where x = " + x + ")"
 			return map[string]string{
-				"start filter": fmt.Sprintf(search, " and "+exists, "", "7"),
-				"graph filter": fmt.Sprintf(search, "", " where "+exists, "7"),
+				"start filter": fmt.Sprintf(search, " and "+exists, "", x),
+				"graph filter": fmt.Sprintf(search, "", " where "+exists, x),
 				"columns":      fmt.Sprintf(search, "", "", read),
-				"nested":       fmt.Sprintf(search, "", "", "(select max(7) from graph_table(map match (u is town) where "+exists+" columns (u.name as z)) q)"),
-				"nested start": fmt.Sprintf(search, " and exists (select 1 from graph_table(map match (u is town) where "+exists+" columns (u.name as z)) q)", "", "7"),
+				"nested":       fmt.Sprintf(search, "", "", "(select max("+x+") from graph_table(map match (u is town) where "+exists+" columns (u.name as z)) q)"),
+				"nested start": fmt.Sprintf(search, " and exists (select 1 from graph_table(map match (u is town) where "+exists+" columns (u.name as z)) q)", "", x),
 				"cte body":     "with c as (select x from `" + name + "`) " + fmt.Sprintf(search, "", "", "(select x from c)"),
 			}
 		}
 		// The name of the search from town, and one in other case.
 		for _, name := range []string{"any shortest 0 from town", "ANY SHORTEST 0 FROM TOWN"} {
 			pgExec(t, ctx, conn, "create table `"+name+"` (x int)", "insert into `"+name+"` values (7)")
-			for shape, query := range reads(name) {
+			for shape, query := range reads(name, "7") {
 				t.Run("table "+name+" "+shape, func(t *testing.T) {
 					require.Equal(t, []string{"4|7"}, graphRows(t, ctx, conn, query))
 				})
-				// A CTE of the query of that name, also beside another one.
-				cte := "with `" + name + "` as (select 7 as x) " + query
+			}
+			// A CTE of the query of that name, which hides the table, also
+			// beside another CTE.
+			for shape, query := range reads(name, "8") {
+				cte := "with `" + name + "` as (select 8 as x) " + query
 				if rest, ok := strings.CutPrefix(query, "with "); ok {
-					cte = "with `" + name + "` as (select 7 as x), " + rest
+					cte = "with `" + name + "` as (select 8 as x), " + rest
 				}
 				t.Run("cte "+name+" "+shape, func(t *testing.T) {
-					require.Equal(t, []string{"4|7"}, graphRows(t, ctx, conn, cte))
+					require.Equal(t, []string{"4|8"}, graphRows(t, ctx, conn, cte))
 				})
 			}
 			pgExec(t, ctx, conn, "drop table `"+name+"`")
-			for shape, query := range reads(name) {
+			for shape, query := range reads(name, "7") {
 				t.Run("missing "+name+" "+shape, func(t *testing.T) {
 					_, err := conn.ExecContext(ctx, query)
 					require.ErrorContains(t, err, `table "`+strings.ToLower(name)+`" does not exist`)
