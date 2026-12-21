@@ -34,6 +34,8 @@ type intKeys struct {
 	states       [hashmap.UnitLimit]uint64
 	notNull      [hashmap.UnitLimit]int64
 	batchNotNull []int64
+	// values holds the values of UnitLimit rows, for each worker.
+	values [maxDedupWorkers][hashmap.UnitLimit]uint64
 }
 
 func newIntKeys(proc *process.Process, ctr *container) (*intKeys, error) {
@@ -70,7 +72,7 @@ func (k *intKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.B
 			k.findNulls(vec, start+i, take, inserted)
 		}
 		states := k.states[:m]
-		hashInts(states, vec, start+i)
+		hashInts(states, vec, start+i, &k.values[0])
 		if err := k.set.insertChunk(states, take, start+i, inserted); err != nil {
 			return err
 		}
@@ -88,8 +90,8 @@ func (k *intKeys) insertWide(vec *vector.Vector, nulls bool, start, n int, inser
 		take = k.batchNotNull[:n]
 		k.findNulls(vec, start, take, inserted)
 	}
-	hash := func(_, from, to int, states []uint64) error {
-		hashInts(states[:to-from], vec, start+from)
+	hash := func(w, from, to int, states []uint64) error {
+		hashInts(states[:to-from], vec, start+from, &k.values[w])
 		return nil
 	}
 	return k.set.insertBatch(n, hash, take, start, inserted)
@@ -112,9 +114,9 @@ func (k *intKeys) findNulls(vec *vector.Vector, start int, take []int64, inserte
 }
 
 // hashInts writes the states of the rows of vec from start to states: their
-// hashes in the table of integers, which tell values apart.
-func hashInts(states []uint64, vec *vector.Vector, start int) {
-	var values [hashmap.UnitLimit]uint64
+// hashes in the table of integers, which tell values apart. values is the
+// caller's scratch.
+func hashInts(states []uint64, vec *vector.Vector, start int, values *[hashmap.UnitLimit]uint64) {
 	for i := 0; i < len(states); i += hashmap.UnitLimit {
 		chunk := states[i:min(len(states), i+hashmap.UnitLimit)]
 		intValues(values[:len(chunk)], vec, start+i)

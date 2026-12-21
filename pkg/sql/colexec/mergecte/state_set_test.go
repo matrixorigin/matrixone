@@ -623,3 +623,78 @@ func TestRowKeysWideKeysLeaveLittleScratch(t *testing.T) {
 	proc.Free()
 	require.Zero(t, proc.Mp().CurrNB())
 }
+
+// On split tables, rows of one key repeated within a chunk ask a table for no
+// more room than on all workers: the last batch, the same keys in either
+// order, fits the budget that one table fits.
+func TestMergeCTEDistinctSplitChunksOfRepeatedKeys(t *testing.T) {
+	for _, order := range []func(i int) int64{
+		func(i int) int64 { return int64(i % 8) },
+		func(i int) int64 { return int64(i / 256) },
+	} {
+		proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+		proc.Base.Lim.Size = 800_000
+		budget, err := proc.GetExecutionResourceBudget()
+		require.NoError(t, err)
+		registry, err := mpool.NewAllocationAccountRegistry(3, 2048)
+		require.NoError(t, err)
+		account, err := registry.OpenWithController(1<<30, budget)
+		require.NoError(t, err)
+		op := NewArgument().WithNodeCnt(1).WithDistinct(true).WithWorkers(8)
+		stopWorkersOnFailure(t, op)
+		require.NoError(t, op.SetAllocationAccount(account))
+		require.NoError(t, op.Prepare(proc))
+		add := func(rows int, value func(i int) int64) {
+			bat := batch.NewWithSize(1)
+			bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+			for i := range rows {
+				require.NoError(t, vector.AppendFixed(bat.Vecs[0], value(i), false, proc.Mp()))
+			}
+			bat.SetRowCount(rows)
+			_, err := op.ctr.addBatch(proc, op.OpAnalyzer, bat)
+			require.NoError(t, err)
+			bat.Clean(proc.Mp())
+			// The batches are sent.
+			op.ctr.bats = op.ctr.bats[:0]
+		}
+		add(8192, func(i int) int64 { return int64(i % 4096) })
+		add(4096, func(i int) int64 { return int64(i) })
+		add(4096, func(i int) int64 { return int64(i) })
+		add(8192, func(i int) int64 { return int64(4096 + i) })
+		add(3584, func(i int) int64 { return int64(12288 + i) })
+		_, tables := setTables(op.ctr.keys)
+		require.Equal(t, 8, tables)
+		add(2048, order)
+		require.Equal(t, uint64(15872), keyCount(&op.ctr))
+		op.Reset(proc, false, nil)
+		op.Free(proc, false, nil)
+		require.NoError(t, op.ClearAllocationAccount(account))
+		op.Release()
+		proc.Free()
+	}
+}
+
+// A batch of one key it holds costs a set of one integer no allocation.
+func TestMergeCTEDistinctIntegerKeyAllocations(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+	stopWorkersOnFailure(t, arg)
+	require.NoError(t, arg.Prepare(proc))
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(7), false, proc.Mp()))
+	bat.SetRowCount(1)
+	_, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat)
+	require.NoError(t, err)
+	allocs := testing.AllocsPerRun(100, func() {
+		if _, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat); err != nil {
+			t.Fatal(err)
+		}
+	})
+	require.Zero(t, allocs)
+	bat.Clean(proc.Mp())
+	arg.Free(proc, false, nil)
+	arg.Release()
+	proc.Free()
+	require.Zero(t, proc.Mp().CurrNB())
+}

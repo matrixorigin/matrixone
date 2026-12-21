@@ -253,14 +253,16 @@ func (s *stateSet[S]) insertParts(states []S, take []int64, start int, inserted 
 		}
 		known := table.cardinality()
 		values := s.values[from:to]
-		if err := table.insert(nil, s.chunkStates[from:to], values); err != nil {
-			return err
-		}
-		for i, value := range values {
+		// As on all workers, a share of UnitLimit rows at a time.
+		done, err := insertChunks(table, nil, s.chunkStates[from:to], values, hashmap.UnitLimit/len(s.tables))
+		for i, value := range values[:done] {
 			if value > known {
 				known++
 				inserted.Add(uint64(start + int(s.chunkRows[from+i])))
 			}
+		}
+		if err != nil {
+			return err
 		}
 		from = to
 	}
