@@ -157,6 +157,59 @@ func TestPitrRecoveryWindowMatchesRestore(t *testing.T) {
 	})
 }
 
+func TestAlterPitrRecoveryWindowMatchesRestore(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		system := openRecoveryWindowDB(t, cn.GetServiceConfig().CN.Frontend.Port, "dump")
+		defer system.Close()
+		exec := func(query string) {
+			t.Helper()
+			_, err := system.ExecContext(ctx, query)
+			require.NoError(t, err, query)
+		}
+		point := func() time.Time {
+			var value string
+			require.NoError(t, system.QueryRowContext(ctx, "select now(6)").Scan(&value))
+			at, err := time.Parse("2006-01-02 15:04:05.999999", value)
+			require.NoError(t, err)
+			return at
+		}
+		cleanup := func() {
+			exec("drop pitr if exists recovery_window_34635_db")
+			exec("drop database if exists recovery_window_34635")
+		}
+		cleanup()
+		defer cleanup()
+
+		exec("set time_zone = '+00:00'")
+		exec("create database recovery_window_34635")
+		exec("create pitr recovery_window_34635_db for database recovery_window_34635 range 1 'd'")
+		exec("create table recovery_window_34635.after_t (id int primary key)")
+		exec("insert into recovery_window_34635.after_t values (1)")
+		t0 := point()
+		exec("insert into recovery_window_34635.after_t values (2)")
+		exec("alter pitr recovery_window_34635_db range 1 'h'")
+
+		windows := readPitrWindows(t, ctx, system,
+			"show recovery_window for database recovery_window_34635",
+			"sys", "after_t", "recovery_window_34635_db")
+		require.Len(t, windows, 1)
+		require.True(t, windows[0].covers(t0), "altered PITR window must include the retained restore point")
+
+		_, err = system.ExecContext(ctx, fmt.Sprintf(
+			"restore database recovery_window_34635 from pitr recovery_window_34635_db '%s'",
+			t0.In(time.Local).Format("2006-01-02 15:04:05.999999")))
+		require.NoError(t, err)
+		var ids string
+		require.NoError(t, system.QueryRowContext(ctx,
+			"select group_concat(id order by id) from recovery_window_34635.after_t").Scan(&ids))
+		require.Equal(t, "1", ids)
+	})
+}
+
 func TestTablePitrRecoveryWindowRetainsBoundName(t *testing.T) {
 	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
