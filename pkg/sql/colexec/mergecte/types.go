@@ -82,6 +82,8 @@ type MergeCTE struct {
 
 	NodeCnt  int
 	Distinct bool
+	// Workers, when not 0, bounds the workers that deduplicate the rows.
+	Workers int
 
 	vm.OperatorBase
 }
@@ -132,6 +134,12 @@ func NewArgument() *MergeCTE {
 
 func (mergeCTE *MergeCTE) WithNodeCnt(nodeCnt int) *MergeCTE {
 	mergeCTE.NodeCnt = nodeCnt
+	return mergeCTE
+}
+
+// WithWorkers bounds the workers that deduplicate the rows, as max_dop does.
+func (mergeCTE *MergeCTE) WithWorkers(workers int) *MergeCTE {
+	mergeCTE.Workers = workers
 	return mergeCTE
 }
 

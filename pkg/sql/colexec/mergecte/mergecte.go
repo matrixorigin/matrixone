@@ -53,6 +53,9 @@ func (mergeCTE *MergeCTE) Prepare(proc *process.Process) error {
 		return err
 	}
 	mergeCTE.ctr.distinct = mergeCTE.Distinct
+	if mergeCTE.Workers > 0 && mergeCTE.ctr.dedupWorkers == 0 {
+		mergeCTE.ctr.dedupWorkers = mergeCTE.Workers
+	}
 	return nil
 }
 

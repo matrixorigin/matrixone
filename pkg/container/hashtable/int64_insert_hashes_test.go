@@ -71,7 +71,7 @@ func TestInt64HashMapInsertHashes(t *testing.T) {
 func TestLoadScale(t *testing.T) {
 	const cells = 1 << 20
 	require.Equal(t, uint64(cells/2), scaledMaxElemCnt(cells, intCellSize, 1))
-	require.Equal(t, uint64(cells*3/4), scaledMaxElemCnt(cells, intCellSize, 8))
+	require.Equal(t, uint64(cells*3/4+cells*3/4/16), scaledMaxElemCnt(cells, intCellSize, 8))
 	require.Equal(t, maxElemCnt(cells, strCellSize), scaledMaxElemCnt(cells, strCellSize, 0))
 
 	mp := mpool.MustNewZero()

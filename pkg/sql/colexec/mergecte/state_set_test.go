@@ -353,8 +353,8 @@ func TestRowKeysHashAloneFreesHashers(t *testing.T) {
 	require.Zero(t, proc.Mp().CurrNB())
 }
 
-// failingTable fails its insert number fail, counted down from all of its
-// kind; a failed insert changes nothing.
+// failingTable fails its insert number fail, counted down; a failed insert
+// changes nothing.
 type failingTable struct {
 	stateTable[uint64]
 	fail *atomic.Int64
@@ -368,19 +368,21 @@ func (t failingTable) insert(take []int64, states []uint64, values []uint64) err
 }
 
 // When a table fails in the middle of a batch on all workers, the rows of the
-// keys that went in are marked, and the batch goes in again in chunks, which
-// marks the others: every new key once.
+// keys that went into it are marked, and the batch goes in again in chunks,
+// which marks the others: every new key once.
 func TestStateSetPartialBatchRetries(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
 	sc := scratch{mp: mp, allocation: &colexec.SetOperationAllocation{}}
-	var fail atomic.Int64
+	var fails []*atomic.Int64
 	newTable := func() (stateTable[uint64], error) {
 		table := &hashtable.Int64HashMap{}
 		if err := table.Init(mp); err != nil {
 			return nil, err
 		}
-		return failingTable{intTable{table}, &fail}, nil
+		fail := new(atomic.Int64)
+		fails = append(fails, fail)
+		return failingTable{intTable{table}, fail}, nil
 	}
 	set, err := newStateSet(newTable, sc, 4, 1)
 	require.NoError(t, err)
@@ -388,7 +390,7 @@ func TestStateSetPartialBatchRetries(t *testing.T) {
 	var inserted bitmap.Bitmap
 	require.NoError(t, inserted.InitWithSize(8192, mp))
 	defer inserted.Free()
-	// Keys from..from+8191, the first half seen before.
+	// Keys from..from+8191.
 	hashFrom := func(from int) hashRows[uint64] {
 		return func(_, lo, hi int, states []uint64) error {
 			for i := lo; i < hi; i++ {
@@ -401,28 +403,96 @@ func TestStateSetPartialBatchRetries(t *testing.T) {
 	require.False(t, set.settle(set.insertBatch(8192, hashFrom(0), nil, 0, &inserted)))
 	require.Equal(t, 8192, inserted.Count())
 
+	// All keys new; the first split table takes two chunks, then fails.
 	inserted.Clear()
-	// Some tables take a chunk or more before one fails.
-	fail.Store(6)
+	first := fails[1]
+	first.Store(3)
 	require.True(t, set.wide(8192))
-	require.True(t, set.settle(set.insertBatch(8192, hashFrom(4096), nil, 0, &inserted)))
+	require.True(t, set.settle(set.insertBatch(8192, hashFrom(8192), nil, 0, &inserted)))
 	require.True(t, set.narrow)
-	partial := inserted.Count()
-	require.Less(t, partial, 4096)
-	hash := hashFrom(4096)
+	var rowsOfFirst []int
+	for i := range 8192 {
+		if set.tableOf(mix64(uint64(8192+i))) == 0 {
+			rowsOfFirst = append(rowsOfFirst, i)
+		}
+	}
+	for j, row := range rowsOfFirst {
+		require.Equal(t, j < 2*256, inserted.Contains(uint64(row)), "row %d", row)
+	}
+	hash := hashFrom(8192)
 	for i := 0; i < 8192; i += 256 {
 		var states [256]uint64
 		require.NoError(t, hash(0, i, i+256, states[:]))
 		require.NoError(t, set.insertChunk(states[:], nil, i, &inserted))
 	}
-	require.Equal(t, 4096, inserted.Count())
-	for i := range 4096 {
-		require.False(t, inserted.Contains(uint64(i)))
-		require.True(t, inserted.Contains(uint64(4096+i)))
-	}
+	require.Equal(t, 8192, inserted.Count())
 	keys := uint64(0)
 	for _, table := range set.tables {
 		keys += table.cardinality()
 	}
-	require.Equal(t, uint64(8192+4096), keys)
+	require.Equal(t, uint64(2*8192), keys)
+}
+
+// Split tables take no more cells than one table of the same keys: here eight
+// tables of half a million consecutive integers, at the edge of a growth of
+// one table.
+func TestMergeCTEDistinctSplitTablesFitOneTable(t *testing.T) {
+	const keys = 1 << 19
+	sizes := make(map[int]int64)
+	for _, workers := range []int{1, 8} {
+		proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+		arg := NewArgument().WithNodeCnt(1).WithDistinct(true).WithWorkers(workers)
+		stopWorkersOnFailure(t, arg)
+		require.NoError(t, arg.Prepare(proc))
+		for from := 0; from < keys; from += 8192 {
+			bat := batch.NewWithSize(1)
+			bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+			for i := range 8192 {
+				require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(from+i), false, proc.Mp()))
+			}
+			bat.SetRowCount(8192)
+			_, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat)
+			require.NoError(t, err)
+			bat.Clean(proc.Mp())
+			// Only the cached batches matter here.
+			arg.ctr.bats = arg.ctr.bats[:0]
+		}
+		size, tables := setTables(arg.ctr.keys)
+		require.Equal(t, workers, tables)
+		require.Equal(t, uint64(keys), keyCount(&arg.ctr))
+		sizes[workers] = size
+		arg.Free(proc, false, nil)
+		arg.Release()
+		proc.Free()
+	}
+	// Each table has a header of a few dozen bytes besides its cells.
+	require.LessOrEqual(t, sizes[8], sizes[1]+8*64)
+}
+
+// One worker, as with max_dop = 1, never splits.
+func TestMergeCTEDistinctOneWorkerNeverSplits(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	arg := NewArgument().WithNodeCnt(1).WithDistinct(true).WithWorkers(1)
+	stopWorkersOnFailure(t, arg)
+	require.NoError(t, arg.Prepare(proc))
+	for round := range 4 {
+		bat := batch.NewWithSize(2)
+		for c := range bat.Vecs {
+			bat.Vecs[c] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+			for i := range 8192 {
+				require.NoError(t, vector.AppendFixed(bat.Vecs[c], int64(round*8192+i), false, proc.Mp()))
+			}
+		}
+		bat.SetRowCount(8192)
+		_, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat)
+		require.NoError(t, err)
+		bat.Clean(proc.Mp())
+	}
+	keys := arg.ctr.keys.(*packedKeys)
+	require.Len(t, keys.set.tables, 1)
+	require.Nil(t, keys.set.crew)
+	arg.Free(proc, false, nil)
+	arg.Release()
+	proc.Free()
+	require.Zero(t, proc.Mp().CurrNB())
 }

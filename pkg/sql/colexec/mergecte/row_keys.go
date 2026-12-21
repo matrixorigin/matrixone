@@ -40,6 +40,12 @@ func newRowKeys(proc *process.Process, ctr *container) (*rowKeys, error) {
 	// Wide keys can hold more scratch than fits once on every worker.
 	set.onHashAlone = func() bool {
 		freed := len(k.hashers) > 1
+		// Keep the hasher with the most scratch: the next keys may need it.
+		for i, hasher := range k.hashers {
+			if hasher.Size() > k.hashers[0].Size() {
+				k.hashers[0], k.hashers[i] = hasher, k.hashers[0]
+			}
+		}
 		for i, hasher := range k.hashers[1:] {
 			hasher.Free()
 			k.hashers[1+i] = nil
