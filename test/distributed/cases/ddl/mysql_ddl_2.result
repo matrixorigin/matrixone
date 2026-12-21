@@ -54,7 +54,7 @@ mmysql_ddl_test_t212    CREATE TABLE `mmysql_ddl_test_t212` (\n  `id` int DEFAUL
 create table mmysql_ddl_test_t213 (id int AUTO_INCREMENT) AUTO_INCREMENT = 157472;
 show create table mmysql_ddl_test_t213;
 Table    Create Table
-mmysql_ddl_test_t213    CREATE TABLE `mmysql_ddl_test_t213` (\n  `id` int NOT NULL AUTO_INCREMENT\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin AUTO_INCREMENT=157472
+mmysql_ddl_test_t213    CREATE TABLE `mmysql_ddl_test_t213` (\n  `id` int NOT NULL AUTO_INCREMENT\n) AUTO_INCREMENT=157472 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 create table mmysql_ddl_test_t214 (id int) ROW_FORMAT=DYNAMIC;
 show create table mmysql_ddl_test_t214;
 Table    Create Table
@@ -66,7 +66,7 @@ mmysql_ddl_test_t215    CREATE TABLE `mmysql_ddl_test_t215` (\n  `id` int DEFAUL
 create table if not exists mmysql_ddl_test_t216(id int AUTO_INCREMENT, name varchar(255) CHARACTER SET utf8 COLLATE utf8mb4_general_ci,primary key (id)  USING BTREE) AUTO_INCREMENT=123 engine = 'InnoDB' DEFAULT CHARSET=utf8 COLLATE = utf8mb4_general_ci ROW_FORMAT = COMPACT;
 show create table mmysql_ddl_test_t216;
 Table    Create Table
-mmysql_ddl_test_t216    CREATE TABLE `mmysql_ddl_test_t216` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci AUTO_INCREMENT=123
+mmysql_ddl_test_t216    CREATE TABLE `mmysql_ddl_test_t216` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `name` varchar(255) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) AUTO_INCREMENT=123 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci
 1. unre
 DROP TABLE IF EXISTS `projects`;
 SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 2 near "1. unre
