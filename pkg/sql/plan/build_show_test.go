@@ -20,6 +20,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -369,6 +370,31 @@ func TestCoverage_buildShowTables(t *testing.T) {
 		"show full tables from tpch where Table_type = 'VIEW'",
 	}
 	runTestShouldPass(mock, t, sqls, false, false)
+}
+
+func TestShowCreateSequenceWithoutPersistedDDL(t *testing.T) {
+	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	sequenceStmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "CREATE SEQUENCE seq_empty", 1)
+	require.NoError(t, err)
+	defer sequenceStmt.Free()
+	sequencePlan, err := BuildPlan(mock, sequenceStmt, false, nil)
+	require.NoError(t, err)
+
+	sequenceDef := DeepCopyTableDef(sequencePlan.GetDdl().GetCreateSequence().GetTableDef(), true)
+	sequenceDef.DbName = mock.DefaultDatabase()
+	sequenceDef.TableType = catalog.SystemSequenceRel
+	sequenceDef.Createsql = ""
+	mock.tables[sequenceDef.Name] = sequenceDef
+	mock.objects[sequenceDef.Name] = &ObjectRef{
+		SchemaName: mock.DefaultDatabase(),
+		ObjName:    sequenceDef.Name,
+	}
+
+	showStmt, err := mysql.ParseOne(t.Context(), "SHOW CREATE TABLE seq_empty", 1)
+	require.NoError(t, err)
+	defer showStmt.Free()
+	_, err = BuildPlan(mock, showStmt, false, nil)
+	require.ErrorContains(t, err, "sequence tpch.seq_empty has no create statement")
 }
 
 // Bootstrap discovers catalog tables before the privilege catalogs exist.
