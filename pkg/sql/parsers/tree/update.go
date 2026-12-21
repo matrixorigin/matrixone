@@ -281,6 +281,9 @@ type ExParamConst struct {
 	HivePartitionColTypes []HivePartColType
 }
 
+// A worker that cannot honor the coordinator's generation must reject the scan.
+const ParquetLoadWireFormat = "parquet_load_identity_v1"
+
 const HiveCatalogWireFormat = "hive_catalog_parquet_v1"
 
 // HiveTableRef binds a local read-only alias to a tenant catalog identity.
@@ -319,7 +322,9 @@ type HivePartColType struct {
 }
 
 type ExParam struct {
-	HiveFiles             *HiveScanFiles `json:",omitempty"`
+	// Only files opened for footer planning have a coordinator-owned identity.
+	ParquetLoadIdentities map[string]fileservice.ObjectIdentity `json:",omitempty"`
+	HiveFiles             *HiveScanFiles                        `json:",omitempty"`
 	ExternType            int32
 	JsonData              string
 	JsonBinary            string

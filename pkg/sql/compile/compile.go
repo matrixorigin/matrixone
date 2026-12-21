@@ -4350,7 +4350,7 @@ func (c *Compile) compileExternScanWholeFileFanout(node *plan.Node, param *tree.
 		var remoteCreateSql string
 		if remote {
 			var err error
-			if remoteCreateSql, err = resolvedExternParamJSON(shardParam); err != nil {
+			if remoteCreateSql, err = resolvedShardParamJSON(shardParam, shard.fileList); err != nil {
 				return nil, err
 			}
 		}
@@ -4383,6 +4383,35 @@ func (c *Compile) wholeFileReaderScope(node *plan.Node, shardParam *tree.ExternP
 	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	scope.setRootOperator(op)
 	return scope
+}
+
+// Keep the wire payload proportional to the files assigned to this scope.
+func resolvedShardParamJSON(param *tree.ExternParam, paths []string) (string, error) {
+	if param.ScanType != tree.S3 || param.Format != tree.PARQUET || param.ExternType != int32(plan.ExternType_LOAD) {
+		return resolvedExternParamJSON(param)
+	}
+	shard := *param
+	if len(param.ParquetLoadIdentities) > 0 {
+		shard.ParquetLoadIdentities = make(map[string]fileservice.ObjectIdentity, len(paths))
+		for _, path := range paths {
+			id, ok := param.ParquetLoadIdentities[path]
+			if !ok {
+				return "", moerr.NewInvalidInputNoCtx("missing Parquet LOAD file identity")
+			}
+			shard.ParquetLoadIdentities[path] = id
+		}
+	}
+	// Whole-file workers that bind at open also require a capable receiver.
+	shard.Format = tree.ParquetLoadWireFormat
+	// InitS3Param replays Option on the receiver. Do not let a format
+	// option overwrite the wire marker and silently enable an old worker.
+	shard.Option = nil
+	for i := 0; i+1 < len(param.Option); i += 2 {
+		if !strings.EqualFold(param.Option[i], "format") {
+			shard.Option = append(shard.Option, param.Option[i:i+2]...)
+		}
+	}
+	return resolvedExternParamJSON(&shard)
 }
 
 // resolvedExternParamJSON serializes a compile-time normalized external param
@@ -4525,6 +4554,12 @@ func (c *Compile) compileExternScanParquetRowGroupFanout(
 			strictSqlMode,
 			c.arrowExecutionScope(node, shardParam),
 		)
+		if remote {
+			op.Es.CreateSql, err = resolvedShardParamJSON(shardParam, shard.fileList)
+			if err != nil {
+				return nil, err
+			}
+		}
 		op.Es.ParquetRowGroupShards = shard.rowGroupShards
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		scope.setRootOperator(op)
@@ -4569,17 +4604,30 @@ func (c *Compile) readLoadParquetRowGroupMetadata(
 				return nil, stats, err
 			}
 			openFS, openPath = fs, filePath
-			if size <= 0 {
+			footerReader = &compileParquetFooterReaderAt{fs: fs, readPath: readPath, ctx: ctx}
+			if s3, ok := fs.(*fileservice.S3FS); param.ScanType == tree.S3 && ok && s3.SupportsObjectIdentity() {
+				id, err := s3.StatFileIdentity(ctx, readPath)
+				if err != nil {
+					return nil, stats, err
+				}
+				if size > 0 && size != id.Size {
+					return nil, stats, fileservice.ErrObjectChanged
+				}
+				size = id.Size
+				footerReader.pinned, err = s3.ReaderAtWithIdentity(ctx, readPath, id)
+				if err != nil {
+					return nil, stats, err
+				}
+				if param.ParquetLoadIdentities == nil {
+					param.ParquetLoadIdentities = make(map[string]fileservice.ObjectIdentity, len(fileList))
+				}
+				param.ParquetLoadIdentities[filePath] = id
+			} else if size <= 0 {
 				st, err := fs.StatFile(ctx, readPath)
 				if err != nil {
 					return nil, stats, err
 				}
 				size = st.Size
-			}
-			footerReader = &compileParquetFooterReaderAt{
-				fs:       fs,
-				readPath: readPath,
-				ctx:      ctx,
 			}
 			reader = footerReader
 		}
@@ -4677,6 +4725,7 @@ func compileParquetIsHivePartitionCol(param *tree.ExternParam, colName string) b
 }
 
 type compileParquetFooterReaderAt struct {
+	pinned    io.ReaderAt
 	fs        fileservice.ETLFileService
 	readPath  string
 	ctx       context.Context
@@ -4685,6 +4734,12 @@ type compileParquetFooterReaderAt struct {
 }
 
 func (r *compileParquetFooterReaderAt) ReadAt(p []byte, off int64) (n int, err error) {
+	if r.pinned != nil {
+		n, err = r.pinned.ReadAt(p, off)
+		r.readCalls++
+		r.readBytes += int64(n)
+		return n, err
+	}
 	vec := fileservice.IOVector{
 		FilePath: r.readPath,
 		Policy:   fileservice.SkipFullFilePreloads,
