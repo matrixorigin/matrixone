@@ -42,9 +42,6 @@ const (
 	// bitMatrixFloor is the size up to which a bit matrix is kept however
 	// sparse it is: a search starts with few pairs over many numbers.
 	bitMatrixFloor = 1 << 20
-	// bitMatrixMinRoom is the least room left in an allocation account for
-	// a bit matrix, 64 times its floor. A statement gets at least this much.
-	bitMatrixMinRoom = 64 * bitMatrixFloor
 	// Rows are cut from blocks of 4 KiB, each block twice as large as the
 	// one before up to 1 MiB, so that there are few allocations.
 	firstBlockWords = 512
@@ -97,13 +94,40 @@ type numbering struct {
 	numbers [hashmap.UnitLimit]uint64
 }
 
+// bitMatrixMinRoom is the least memory left to an operator with an allocation
+// account for a bit matrix, 64 times its floor. A statement gets at least this
+// much. Tests lower it.
+var bitMatrixMinRoom uint64 = 64 * bitMatrixFloor
+
 // useBitMatrix reports whether the rows of these columns can be deduplicated
 // in a bit matrix: two integer columns, on a machine whose integer tables tell
-// values apart exactly. The operator also needs bitMatrixMinRoom left in its
-// allocation account, if it has one.
+// values apart exactly.
 func useBitMatrix(vecs []*vector.Vector) bool {
 	return hashtable.Int64BatchHashExact && len(vecs) == 2 &&
 		isIntegerKey(vecs[0].GetType().Oid) && isIntegerKey(vecs[1].GetType().Oid)
+}
+
+// roomForBitMatrix reports whether an operator with an allocation account has
+// bitMatrixMinRoom left in it and in the memory of the statement and the CN.
+// Without an account it has.
+func (ctr *container) roomForBitMatrix(proc *process.Process) bool {
+	room, accounted := ctr.allocation.AccountRoom()
+	if !accounted {
+		return true
+	}
+	if room < bitMatrixMinRoom {
+		return false
+	}
+	budget, err := proc.GetExecutionAllocationBudget()
+	if err != nil {
+		return false
+	}
+	available, ok := budget.(interface{ AvailableMemory() (uint64, error) })
+	if !ok {
+		return false
+	}
+	memory, err := available.AvailableMemory()
+	return err == nil && memory >= bitMatrixMinRoom
 }
 
 func newBitMatrix(proc *process.Process, ctr *container, vecs []*vector.Vector) (*bitMatrix, error) {
@@ -237,6 +261,9 @@ func (k *bitMatrix) overhead() int64 {
 // are freed first: the pairs need only the values. On error the matrix is
 // freed too, and nothing more can be inserted.
 func (k *bitMatrix) convert() error {
+	if err := k.proc.Ctx.Err(); err != nil {
+		return err
+	}
 	for c := range k.columns {
 		k.columns[c].freeTable()
 	}
@@ -304,6 +331,11 @@ func (k *bitMatrix) replay(packed *packedKeys) error {
 	starts := make([]int32, len(k.blocks)+1)
 	pairs := make([]int, len(k.blocks))
 	for source, row := range k.rows {
+		if source%1024 == 0 {
+			if err := k.proc.Ctx.Err(); err != nil {
+				return err
+			}
+		}
 		if len(row) > 0 {
 			starts[k.rowBlock[source]+1]++
 			for _, word := range row {

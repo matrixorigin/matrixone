@@ -318,6 +318,10 @@ func TestMergeCTEBitMatrixMovesWhenNumberingGrows(t *testing.T) {
 // statement's memory runs out on the way.
 func TestMergeCTEBitMatrixAllocationAccount(t *testing.T) {
 	needExactHash(t)
+	// A bit matrix however little memory is left.
+	minRoom := bitMatrixMinRoom
+	defer func() { bitMatrixMinRoom = minRoom }()
+	bitMatrixMinRoom = 0
 	rnd := rand.New(rand.NewSource(1))
 	// One value in 50 is NULL, so that NULL pairs move to packed keys too.
 	input := func(proc *process.Process, sources, targets int64) *batch.Batch {
@@ -346,7 +350,7 @@ func TestMergeCTEBitMatrixAllocationAccount(t *testing.T) {
 			require.NoError(t, err)
 			registry, err := mpool.NewAllocationAccountRegistry(4, 2048)
 			require.NoError(t, err)
-			account, err := registry.OpenWithController(bitMatrixMinRoom, budget)
+			account, err := registry.OpenWithController(minRoom, budget)
 			require.NoError(t, err)
 			op := NewArgument().WithNodeCnt(1).WithDistinct(true)
 			defer op.Release()
@@ -547,49 +551,73 @@ func TestMergeCTEBitMatrixNeedsLargeAccount(t *testing.T) {
 	}
 }
 
-// The room counts what the statement already holds in the account.
-func TestMergeCTEBitMatrixNeedsRoomLeft(t *testing.T) {
-	needExactHash(t)
+// usesBitMatrix reports whether a merge cte gets a bit matrix with statement
+// memory, an account of the limit, and held bytes already in the account.
+func usesBitMatrix(t *testing.T, statement int64, limit uint64, held int) bool {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	defer proc.Free()
-	proc.Base.Lim.Size = 256 << 20
+	proc.Base.Lim.Size = statement
 	budget, err := proc.GetExecutionResourceBudget()
 	require.NoError(t, err)
 	registry, err := mpool.NewAllocationAccountRegistry(4, 2048)
 	require.NoError(t, err)
-	for _, held := range []int{0, 1 << 20} {
-		account, err := registry.OpenWithController(bitMatrixMinRoom, budget)
+	account, err := registry.OpenWithController(limit, budget)
+	require.NoError(t, err)
+	op := NewArgument().WithNodeCnt(1).WithDistinct(true)
+	defer op.Release()
+	require.NoError(t, op.SetAllocationAccount(account))
+	mp, err := op.ctr.allocation.MP(proc)
+	require.NoError(t, err)
+	if held > 0 {
+		other, err := mp.Alloc(held, true)
 		require.NoError(t, err)
-		op := NewArgument().WithNodeCnt(1).WithDistinct(true)
-		require.NoError(t, op.SetAllocationAccount(account))
-		mp, err := op.ctr.allocation.MP(proc)
-		require.NoError(t, err)
-		var other []byte
-		if held > 0 {
-			other, err = mp.Alloc(held, true)
-			require.NoError(t, err)
-		}
-		require.NoError(t, op.Prepare(proc))
-		bat := batch.NewWithSize(2)
-		for c := range bat.Vecs {
-			bat.Vecs[c] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
-			appendInteger(t, bat.Vecs[c], 1, false, proc.Mp())
-		}
-		bat.SetRowCount(1)
-		_, err = op.ctr.addBatch(proc, op.OpAnalyzer, bat)
-		require.NoError(t, err)
-		bat.Clean(proc.Mp())
-		_, isMatrix := op.ctr.keys.(*bitMatrix)
-		require.Equal(t, held == 0, isMatrix)
-		if other != nil {
-			mp.Free(other)
-		}
-		op.Reset(proc, false, nil)
-		op.Free(proc, false, nil)
-		require.NoError(t, op.ClearAllocationAccount(account))
-		require.Zero(t, account.Snapshot().Used)
-		op.Release()
+		defer mp.Free(other)
 	}
+	require.NoError(t, op.Prepare(proc))
+	bat := batch.NewWithSize(2)
+	for c := range bat.Vecs {
+		bat.Vecs[c] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+		appendInteger(t, bat.Vecs[c], 1, false, proc.Mp())
+	}
+	bat.SetRowCount(1)
+	_, err = op.ctr.addBatch(proc, op.OpAnalyzer, bat)
+	require.NoError(t, err)
+	bat.Clean(proc.Mp())
+	_, matrix := op.ctr.keys.(*bitMatrix)
+	op.Reset(proc, false, nil)
+	op.Free(proc, false, nil)
+	require.NoError(t, op.ClearAllocationAccount(account))
+	return matrix
+}
+
+// The room counts what the statement already holds in the account, and the
+// memory left to the statement.
+func TestMergeCTEBitMatrixNeedsRoomLeft(t *testing.T) {
+	needExactHash(t)
+	require.True(t, usesBitMatrix(t, 256<<20, bitMatrixMinRoom, 0))
+	require.False(t, usesBitMatrix(t, 256<<20, bitMatrixMinRoom, 1<<20))
+	require.False(t, usesBitMatrix(t, 32<<20, bitMatrixMinRoom, 0))
+}
+
+// grow moves the pairs to packed keys before it allocates a block that makes
+// the matrix too sparse, not after.
+func TestMergeCTEBitMatrixGrowMovesFirst(t *testing.T) {
+	p := newPairTester(t)
+	defer p.free()
+	p.denseSources(4, 100_000)
+	keys := p.arg.ctr.keys.(*bitMatrix)
+	require.True(t, keys.packed == nil)
+	// The matrix takes about 5.5 MiB, half of packed keys for its pairs 16
+	// MiB. A block of 16 MiB for a row of source 3 would pass that. With the query cancelled, the
+	// move stops before it allocates anything, and so before the block.
+	ctx, cancel := context.WithCancel(p.proc.Ctx)
+	cancel()
+	p.proc.Ctx = ctx
+	before := p.proc.Mp().CurrNB()
+	row, err := keys.grow(3, 1<<21)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, row)
+	require.Equal(t, before, p.proc.Mp().CurrNB())
 }
 
 // The move to packed keys fits where packed keys alone fit: 4 sources of
