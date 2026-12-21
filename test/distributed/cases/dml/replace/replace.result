@@ -240,7 +240,7 @@ drop table if exists t_replace_not_null_after_filter;
 create table t_replace_not_null_after_filter(a int null, id int primary key, u int unique, b int not null);
 insert into t_replace_not_null_after_filter values (0, 1, 100, 1);
 replace into t_replace_not_null_after_filter values (null, 1, 200, 10), (5, 2, 200, null);
-constraint violation: Column 'b' cannot be null
+Column 'b' cannot be null
 select * from t_replace_not_null_after_filter order by id;
 a    id    u    b
 0    1    100    1
