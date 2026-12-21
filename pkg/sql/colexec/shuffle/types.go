@@ -139,6 +139,22 @@ type container struct {
 	selectionBacking  []int64
 	selectionOffsets  []int64
 	selectionMetadata *process.ExecutionTransientMemoryReservation
+
+	// stages hold a local producer's rows per destination bucket until a
+	// staged batch fills, so the producer takes a bucket lock once per staged
+	// batch rather than once per input batch and bucket. Only the producer
+	// goroutine touches the stage fields, and it frees them before it ends.
+	stages []*batch.BatchSet
+	// stagedBat is the staged batch being written to the pool; it is also
+	// pendingBat until the write is done.
+	stagedBat   *batch.Batch
+	stageSpares []*batch.Batch
+	stageCursor int
+	// stageDrain writes partial staged batches too: the child has ended
+	// (childDone) or a recursive marker (heldLast) waits behind the rows.
+	stageDrain bool
+	childDone  bool
+	heldLast   *batch.Batch
 }
 
 type directHandoff struct {
