@@ -7131,7 +7131,10 @@ func (c *Compile) compileLocalShuffleJoinWithBuildLeft(
 	}
 	reuse := !asofBuildLeft &&
 		node.Stats.HashmapStats.ShuffleMethod == plan.ShuffleMethod_Reuse
-	bucketNum := len(c.shuffleStageNodes(leftscopes)) * int(node.Stats.Dop)
+	// Every bucket of a local shuffle has its consumer on this CN. Counting
+	// the query workers again would add buckets that no consumer owns when
+	// the caller pinned the join to the coordinator.
+	bucketNum := int(node.Stats.Dop)
 	for i := range probeScopes {
 		probeScopes[i].PreScopes = append(probeScopes[i].PreScopes, buildScopes[i])
 		if !reuse {

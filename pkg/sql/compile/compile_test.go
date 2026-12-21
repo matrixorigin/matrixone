@@ -3688,6 +3688,26 @@ func TestCompileJoinKeepsCoordinatorOnlyJoinOnCoordinator(t *testing.T) {
 			}
 			require.Equal(t, int(dop)*len(joinCNs), shuffleBuilds,
 				"each bucket keeps a shuffle build, which can spill")
+			var shuffles []*shuffle.Shuffle
+			var collect func(vm.Operator)
+			collect = func(op vm.Operator) {
+				if sh, ok := op.(*shuffle.Shuffle); ok {
+					shuffles = append(shuffles, sh)
+				}
+				for _, child := range op.GetOperatorBase().Children {
+					collect(child)
+				}
+			}
+			for _, s := range requireConnectedScopes(t, result) {
+				if s.RootOp != nil {
+					collect(s.RootOp)
+				}
+			}
+			require.NotEmpty(t, shuffles)
+			for _, sh := range shuffles {
+				require.Equal(t, int32(int(dop)*len(joinCNs)), sh.BucketNum,
+					"every shuffle bucket must have a join owner")
+			}
 			if !coordinatorOnly {
 				require.Len(t, joinCNs, 2, "an ordinary join keeps its shuffle across CNs")
 				return
