@@ -128,3 +128,55 @@ func TestLoadScaleFillsWhenItCannotGrow(t *testing.T) {
 		ht.Free()
 	}
 }
+
+// A table with a load scale past its load limit takes keys it holds without
+// asking to grow, and grows for those it lacks.
+func TestLoadScaleGrowsOnlyForMissingKeys(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	ht := new(Int64HashMap)
+	require.NoError(t, ht.Init(mp))
+	defer ht.Free()
+	ht.SetLoadScale(8)
+	growths := 0
+	refuse := true
+	ht.SetResizeAdmission(func(ResizePlan) (ResizeReservation, error) {
+		growths++
+		if refuse {
+			return nil, moerr.NewInternalErrorNoCtx("no memory")
+		}
+		return nil, nil
+	})
+	limit := ht.cellCnt - ht.cellCnt/8
+	hashes := make([]uint64, limit)
+	for i := range hashes {
+		hashes[i] = uint64(i) + 1
+	}
+	values := make([]uint64, limit)
+	require.NoError(t, ht.InsertHashes(nil, hashes, values))
+	growths = 0
+	for range 100 {
+		require.NoError(t, ht.InsertHashes(nil, hashes[:32], values[:32]))
+	}
+	require.Zero(t, growths)
+	refuse = false
+	require.NoError(t, ht.InsertHashes(nil, []uint64{limit + 1}, values[:1]))
+	require.Equal(t, 1, growths)
+	require.Equal(t, limit+1, ht.Cardinality())
+
+	st := new(StringHashMap)
+	require.NoError(t, st.Init(mp))
+	defer st.Free()
+	st.SetLoadScale(8)
+	st.SetResizeAdmission(func(ResizePlan) (ResizeReservation, error) {
+		return nil, moerr.NewInternalErrorNoCtx("no memory")
+	})
+	states := make([][3]uint64, st.cellCnt-st.cellCnt/8)
+	for i := range states {
+		states[i] = [3]uint64{uint64(i) + 1, 0, 0}
+	}
+	values = make([]uint64, len(states))
+	require.NoError(t, st.InsertHashStates(nil, states, values))
+	require.NoError(t, st.InsertHashStates(nil, states[:32], values[:32]))
+	require.Error(t, st.InsertHashStates(nil, [][3]uint64{{uint64(len(states)) + 1}}, values[:1]))
+}

@@ -249,7 +249,18 @@ func (ht *StringHashMap) InsertHashStates(zValues []int64, states [][3]uint64, v
 	if len(states) == 0 {
 		return nil
 	}
-	if err := ht.ResizeOnDemand(uint64(len(states))); err != nil {
+	additional := uint64(len(states))
+	if ht.loadScale > 1 && scaledResizeNeeded(ht.elemCnt, additional, ht.cellCnt, strCellSize, ht.loadScale) {
+		// A table with a load scale grows only for the keys it lacks: it
+		// may be past its load limit, see fitsWithoutGrowth.
+		additional = 0
+		for i := range states {
+			if (zValues == nil || zValues[i] != 0) && ht.findCell(&states[i]).Mapped == 0 {
+				additional++
+			}
+		}
+	}
+	if err := ht.ResizeOnDemand(additional); err != nil {
 		return err
 	}
 	ht.insertStates(zValues, states, values)

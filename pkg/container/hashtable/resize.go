@@ -239,7 +239,7 @@ func scaledResizeNeeded(elemCnt, additional, cellCnt, cellSize, scale uint64) bo
 	// A table that took keys without growth, see fitsWithoutGrowth, holds
 	// more than its load limit.
 	limit := scaledMaxElemCnt(cellCnt, cellSize, scale)
-	return elemCnt > limit || additional > limit-elemCnt
+	return additional > 0 && (elemCnt > limit || additional > limit-elemCnt)
 }
 
 func (p ResizePlan) matches(version, cellCnt, blockCellCnt, blockCount uint64) bool {
