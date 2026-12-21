@@ -91,19 +91,24 @@ func (g *ExecutionResourceGeneration) drawRecoverySlack(size uint64) bool {
 }
 
 // markRecoverySlackDrawn lists g for the advisory readers' next sync, once
-// per sync: the flag is checked after the draw's CAS and cleared by the
-// reader before its sync, so either the reader's sync sees the draw or the
-// draw lists g again.
+// per sync. The flag is set only together with the listing, and cleared only
+// together with taking the list, both under recoverySlackDrawnMu; so a set
+// flag means g is in the current list. The flag is checked after the draw's
+// CAS and the reader syncs after taking the list, so a completed draw is
+// either seen by a sync that already took g or listed for the next one.
 func (g *ExecutionResourceGeneration) markRecoverySlackDrawn() {
-	if g.recoverySlackDrawn.Load() || !g.recoverySlackDrawn.CompareAndSwap(false, true) {
+	if g.recoverySlackDrawn.Load() {
 		return
 	}
 	b := g.budget
 	b.recoverySlackDrawnMu.Lock()
-	if b.recoverySlackDrawn == nil {
-		b.recoverySlackDrawn = make(map[*ExecutionResourceGeneration]struct{})
+	if !g.recoverySlackDrawn.Load() {
+		if b.recoverySlackDrawn == nil {
+			b.recoverySlackDrawn = make(map[*ExecutionResourceGeneration]struct{})
+		}
+		b.recoverySlackDrawn[g] = struct{}{}
+		g.recoverySlackDrawn.Store(true)
 	}
-	b.recoverySlackDrawn[g] = struct{}{}
 	b.recoverySlackDrawnMu.Unlock()
 }
 
@@ -211,7 +216,9 @@ func (g *ExecutionResourceGeneration) syncRecoverySlackLocked() {
 	g.recoveryCapacityUnused += drawn
 	b.recoveryCapacityUnused += drawn
 	if left == 0 {
+		// Every draw that drained the balance is in drawn: none can follow.
 		delete(b.recoverySlackOwners, g)
+		g.forgetRecoverySlackDrawn()
 	}
 	if used := g.committedLocked(); used > g.peakUsed {
 		g.peakUsed = used
@@ -228,18 +235,24 @@ func (b *ExecutionResourceBudget) syncRecoverySlackLocked() {
 	b.recoverySlackDrawnMu.Lock()
 	drawn := b.recoverySlackDrawn
 	b.recoverySlackDrawn = nil
-	b.recoverySlackDrawnMu.Unlock()
 	for g := range drawn {
 		g.recoverySlackDrawn.Store(false)
+	}
+	b.recoverySlackDrawnMu.Unlock()
+	for g := range drawn {
 		g.syncRecoverySlackLocked()
 	}
 }
 
-// forgetRecoverySlackDrawn unlists a closing generation.
+// forgetRecoverySlackDrawn unlists g once no draw of it can be missing from
+// the ledger: its slack was released, or a sync found it drained. Without
+// this, a generation whose owner never closes it would stay listed until the
+// next advisory read.
 func (g *ExecutionResourceGeneration) forgetRecoverySlackDrawn() {
 	b := g.budget
 	b.recoverySlackDrawnMu.Lock()
 	delete(b.recoverySlackDrawn, g)
+	g.recoverySlackDrawn.Store(false)
 	b.recoverySlackDrawnMu.Unlock()
 }
 
@@ -290,6 +303,7 @@ func (g *ExecutionResourceGeneration) depositRecoverySlackLocked(size uint64) {
 func (g *ExecutionResourceGeneration) releaseRecoverySlackLocked() {
 	granted := g.recoverySlack
 	if granted == 0 {
+		g.forgetRecoverySlackDrawn()
 		return
 	}
 	b := g.budget
@@ -302,6 +316,8 @@ func (g *ExecutionResourceGeneration) releaseRecoverySlackLocked() {
 	g.used -= left
 	b.aggregateUsed -= left
 	delete(b.recoverySlackOwners, g)
+	// Draws after the swap fail, and those before it are in drawn.
+	g.forgetRecoverySlackDrawn()
 	if used := g.committedLocked(); used > g.peakUsed {
 		g.peakUsed = used
 	}

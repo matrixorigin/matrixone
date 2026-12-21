@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -761,6 +762,76 @@ func TestRecoverySlackAdvisoryReadersSkipIdleGenerations(t *testing.T) {
 	require.Empty(t, budget.recoverySlackDrawn, "closing unlists the generation")
 	budget.mu.Unlock()
 	requireRecoverySlackLedger(t, budget, idle...)
+}
+
+// A raise that returned before an advisory read began is counted by that
+// read, while other raises of the same generation draw concurrently.
+func TestRecoverySlackAdvisoryReadersSeeCompletedDraws(t *testing.T) {
+	const raise, step, workers, raises = uint64(16), uint64(64 << 10), 8, 4000
+	budget := MustNewExecutionResourceBudget(1<<30, 1<<30)
+	drawer, err := budget.OpenGeneration(1)
+	require.NoError(t, err)
+	defer drawer.Close()
+	reader, err := budget.OpenGeneration(2)
+	require.NoError(t, err)
+	defer reader.Close()
+
+	var completed atomic.Uint64
+	var wg sync.WaitGroup
+	recoveries := make([]*ExecutionRecoveryCapacity, workers)
+	for i := range recoveries {
+		recoveries[i], err = NewExecutionRecoveryCapacity(drawer)
+		require.NoError(t, err)
+		wg.Add(1)
+		go func(r *ExecutionRecoveryCapacity) {
+			defer wg.Done()
+			for j := uint64(1); j <= raises; j++ {
+				if err := r.EnsureCapacityInSteps(j*raise, step); err != nil {
+					panic(err)
+				}
+				completed.Add(raise)
+			}
+		}(recoveries[i])
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	for reading := true; reading; {
+		select {
+		case <-done:
+			reading = false
+		default:
+		}
+		floors := completed.Load()
+		available, err := reader.AvailableMemory()
+		require.NoError(t, err)
+		require.LessOrEqual(t, available, uint64(1<<30)-floors,
+			"a read missed a raise that returned before it began")
+	}
+	for _, r := range recoveries {
+		require.NoError(t, r.Close())
+	}
+	requireRecoverySlackLedger(t, budget, drawer, reader)
+}
+
+// A generation whose slack was released is unlisted even if its owner never
+// closes it, as a one-shot process does not.
+func TestRecoverySlackDrawnListEndsWithTheSlack(t *testing.T) {
+	const floor, step = uint64(4 << 10), uint64(64 << 10)
+	budget := MustNewExecutionResourceBudget(1<<30, 1<<30)
+	for i := range 32 {
+		g, err := budget.OpenGeneration(uint64(i + 1))
+		require.NoError(t, err)
+		recovery, err := NewExecutionRecoveryCapacity(g)
+		require.NoError(t, err)
+		require.NoError(t, recovery.EnsureCapacityInSteps(floor, step))
+		require.NoError(t, recovery.EnsureCapacityInSteps(2*floor, step))
+		require.NoError(t, recovery.Close())
+	}
+	budget.mu.Lock()
+	defer budget.mu.Unlock()
+	require.Empty(t, budget.recoverySlackDrawn)
+	require.Empty(t, budget.recoverySlackOwners)
+	require.Zero(t, budget.aggregateUsed)
 }
 
 // A draw prepared from a read before the cap was lowered cannot complete

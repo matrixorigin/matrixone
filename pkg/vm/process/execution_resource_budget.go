@@ -1369,7 +1369,6 @@ func (g *ExecutionResourceGeneration) Close() {
 	g.closed = true
 	g.releaseRecoverySlackLocked()
 	g.budget.mu.Unlock()
-	g.forgetRecoverySlackDrawn()
 }
 
 // AcquireAllocationCapacity applies the execution query/CN policy to a physical
