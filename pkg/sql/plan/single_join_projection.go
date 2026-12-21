@@ -145,7 +145,7 @@ func isMatchGuard(fn *plan.Function) bool {
 // canInlineAboveSingleJoin reports whether the whole select list of project can
 // move above the SINGLE joins that NULL-extend it, with a key left to guard its
 // values. If so, it updates the keys of these joins for the inlined projection.
-func canInlineAboveSingleJoin(project *plan.Node, single *singleJoinNulls) bool {
+func (builder *QueryBuilder) canInlineAboveSingleJoin(project *plan.Node, single *singleJoinNulls) bool {
 	var updated [][]*plan.Expr
 	for nulls := single; nulls != nil; nulls = nulls.outer {
 		var keys []*plan.Expr
@@ -163,10 +163,12 @@ func canInlineAboveSingleJoin(project *plan.Node, single *singleJoinNulls) bool 
 		}
 		updated = append(updated, keys)
 	}
-	if single != nil && len(updated[0]) == 0 && slices.ContainsFunc(project.ProjectList, func(expr *plan.Expr) bool {
-		return !nullPropagatesFromColumn(expr)
-	}) {
-		return false
+	if single != nil {
+		for _, expr := range project.ProjectList {
+			if !nullPropagatesFromColumn(expr) && (len(updated[0]) == 0 || !builder.canGuard(expr)) {
+				return false
+			}
+		}
 	}
 	for i, nulls := 0, single; nulls != nil; i, nulls = i+1, nulls.outer {
 		nulls.keys = updated[i]
@@ -211,7 +213,7 @@ func (builder *QueryBuilder) liftAboveSingleJoin(project *plan.Node, single *sin
 			continue
 		}
 		cols, ok := appendColumns(nil, expr)
-		if !ok || builder.nullUnlessMatched(expr, newSubqueryBoolConst(true)) == nil {
+		if !ok || !nullPropagatesFromColumn(expr) && !builder.canGuard(expr) {
 			continue
 		}
 		for _, col := range cols {
@@ -275,6 +277,12 @@ func (builder *QueryBuilder) guardSingleJoinValues(values map[[2]int32]*plan.Exp
 			projMap[ref] = guarded
 		}
 	}
+}
+
+// canGuard reports whether nullUnlessMatched can guard expr. A value that cannot be
+// guarded has to stay below the join.
+func (builder *QueryBuilder) canGuard(expr *plan.Expr) bool {
+	return builder.nullUnlessMatched(expr, newSubqueryBoolConst(true)) != nil
 }
 
 // nullUnlessMatched returns expr, or NULL if matched is false: CASE WHEN matched

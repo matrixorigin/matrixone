@@ -199,6 +199,9 @@ select o.id, char_length((select cast(abs(a.id) as char(20)) from null_ext_a a w
 select o.id, (select abs(d.m) from (select n, min(id) as m from null_ext_a group by n) d where abs(d.n) = o.id * 10) as v from null_ext_o o order by o.id;
 select o.id, (select abs(d.m) from (select n, min(id) as m from null_ext_a group by n) d where coalesce(d.n, 20) = o.id * 10) as v from null_ext_o o order by o.id;
 select o.id, (select abs(coalesce(b.id, a.id)) from null_ext_a a full join null_ext_b b on a.id = b.id where a.id <=> o.id) as v from null_ext_o o order by o.id;
+-- A CHAR result that no CASE can guard.
+select o.id, char_length((select date_add(cast('2024-01-01' as char(10)), interval coalesce(a.n, 1) day) from null_ext_a a where a.id = o.id)) as v from null_ext_o o order by o.id;
+select o.id, char_length((select date_add(cast('2024-01-01' as char(10)), interval coalesce(a.n, 1) day) from null_ext_a a where a.id <=> o.id)) as v from null_ext_o o order by o.id;
 
 -- @case
 -- @desc:ONLY_FULL_GROUP_BY allows inner HAVING to reference an ungrouped outer row

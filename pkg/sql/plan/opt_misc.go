@@ -273,7 +273,7 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 			}
 		}
 
-		if allColRef && !canInlineAboveSingleJoin(node, single) {
+		if allColRef && !builder.canInlineAboveSingleJoin(node, single) {
 			allColRef = false
 			builder.liftAboveSingleJoin(node, single, colRefCnt, projMap)
 		}

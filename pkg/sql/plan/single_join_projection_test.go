@@ -117,6 +117,22 @@ func TestSingleJoinUnmatchedRowIsNull(t *testing.T) {
 	}
 }
 
+// CASE turns the CHAR result into VARCHAR, and date_add has no argument whose NULL is
+// known to make it NULL. The value stays below the join, or it would be wrong.
+func TestSingleJoinKeepsUnguardableValueBelow(t *testing.T) {
+	for _, op := range []string{"=", "<=>"} {
+		t.Run(op, func(t *testing.T) {
+			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+				select (select date_add(cast('2024-01-01' as char(10)), interval coalesce(r.r_regionkey, 1) day)
+					from tpch.region r where r.r_regionkey `+op+` n.n_regionkey) from tpch.nation n`)
+			require.NoError(t, err)
+			query := logicPlan.GetQuery()
+			root := query.Nodes[query.Steps[len(query.Steps)-1]]
+			require.NotNil(t, root.ProjectList[0].GetCol(), "the value is computed above the join without a guard")
+		})
+	}
+}
+
 // A right-sided SINGLE join has its children swapped when the last pass runs, so
 // the null-extended input is child 0. Without a join condition there is no match
 // key, so its projection stays below the join.

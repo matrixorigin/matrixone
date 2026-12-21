@@ -435,6 +435,18 @@ select o.id, (select abs(coalesce(b.id, a.id)) from null_ext_a a full join null_
 2  ¦  2  𝄀
 3  ¦  3  𝄀
 4  ¦  null
+select o.id, char_length((select date_add(cast('2024-01-01' as char(10)), interval coalesce(a.n, 1) day) from null_ext_a a where a.id = o.id)) as v from null_ext_o o order by o.id;
+➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
+1  ¦  10  𝄀
+2  ¦  10  𝄀
+3  ¦  10  𝄀
+4  ¦  null
+select o.id, char_length((select date_add(cast('2024-01-01' as char(10)), interval coalesce(a.n, 1) day) from null_ext_a a where a.id <=> o.id)) as v from null_ext_o o order by o.id;
+➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
+1  ¦  10  𝄀
+2  ¦  10  𝄀
+3  ¦  10  𝄀
+4  ¦  null
 set @@sql_mode = 'ONLY_FULL_GROUP_BY';
 select p.id, exists (select c.corr_key from child_agg c group by c.corr_key having count(*) >= p.id) as ex from parent_agg p order by p.id;
 ➤ id[4,32,0]  ¦  ex[-7,1,0]  𝄀
