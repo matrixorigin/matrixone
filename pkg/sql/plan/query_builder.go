@@ -5055,10 +5055,12 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	selectStmtLength := len(selectStmts)
 	setProjectionTypes := builder.numericSetProjectionTypes(ctx, selectStmts)
 	allUnionAll := !slices.ContainsFunc(unionTypes, func(op plan.Node_NodeType) bool { return op != plan.Node_UNION_ALL })
-	if !allUnionAll {
+	specialTargets := ctx.mysqlSpecialProjectionTypes
+	if !allUnionAll || distinct {
+		specialTargets = nil
 		setProjectionTypes = slices.Clone(setProjectionTypes)
 		for i := range setProjectionTypes {
-			if isEnumPlanType(&setProjectionTypes[i]) {
+			if isEnumOrSetPlanType(&setProjectionTypes[i]) {
 				setProjectionTypes[i] = Type{}
 			}
 		}
@@ -5070,9 +5072,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	for idx, sltStmt := range selectStmts {
 		subCtx := NewBindContext(builder, ctx)
 		subCtx.numericProjectionTypes = setProjectionTypes
-		if allUnionAll && !distinct && len(ctx.mysqlSpecialProjectionTypes) > 0 {
-			subCtx.mysqlSpecialProjectionTypes = ctx.mysqlSpecialProjectionTypes
-		}
+		subCtx.mysqlSpecialProjectionTypes = specialTargets
 		subCtx.normalizeGroupingSetDistinct = distinct && groupingOrderResolve != nil
 		if groupingOrderResolve != nil {
 			subCtx.groupingSetOrderHiddenCount = hiddenResultLen
@@ -5145,13 +5145,16 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	// reset all select's return Projection(type cast up)
 	// we use coalesce function's type check&type cast rule
 	for columnIdx, argsType := range projectTypList {
-		// An INSERT target can carry a same-domain ENUM through UNION ALL
-		// without turning its ordinal into an ordinary integer. Coalescing
-		// those ordinals as SMALLINT would lose both the domain and ordinal 0
-		// before the final assignment. Mixed domains and other set operations
-		// keep the ordinary common-type rules.
-		if columnIdx < len(setProjectionTypes) && isEnumPlanType(&setProjectionTypes[columnIdx]) && allUnionAll {
-			target := &setProjectionTypes[columnIdx]
+		// Keep a storage value through UNION ALL only when every non-NULL
+		// branch has the destination declaration. In particular, an ordinary
+		// UINT64 is not a SET even though it has the same physical type.
+		var target *Type
+		if columnIdx < len(setProjectionTypes) && isEnumOrSetPlanType(&setProjectionTypes[columnIdx]) {
+			target = &setProjectionTypes[columnIdx]
+		} else if columnIdx < len(specialTargets) && isSetPlanType(&specialTargets[columnIdx]) {
+			target = &specialTargets[columnIdx]
+		}
+		if target != nil {
 			matching, hasValue := true, false
 			for i, nodeID := range nodes {
 				if setBranchPureNull[i][columnIdx] {
@@ -5173,12 +5176,12 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				}
 				continue
 			}
-			// A mixed-domain set operation is a text value. Undo the target
-			// hint on ENUM arms before selecting the common type.
+			// Undo the destination hint before choosing the common type.
+			// Otherwise a SET bitmap can turn a mixed text/number union numeric.
 			for i, nodeID := range nodes {
 				node := builder.qry.Nodes[nodeID]
 				source := node.ProjectList[columnIdx]
-				if !isEnumPlanType(&source.Typ) || setBranchPureNull[i][columnIdx] {
+				if source.Typ.Id != target.Id || !isEnumOrSetPlanType(&source.Typ) || setBranchPureNull[i][columnIdx] {
 					continue
 				}
 				display, displayErr := makeEnumOrSetDisplayValue(builder.GetContext(), source)
@@ -6094,7 +6097,9 @@ func (builder *QueryBuilder) numericSetProjectionTypes(ctx *BindContext, stmts [
 	}
 	resolved := append([]Type(nil), ctx.numericProjectionTypes...)
 	for i := 0; i < len(resolved) && i < len(merged); i++ {
-		if !isNumericAssignmentTarget(resolved[i]) || merged[i].incompatible {
+		// SET uses UINT64 storage. Numeric inference would erase its member
+		// declaration before UNION can check the domains of the bound arms.
+		if isSetPlanType(&resolved[i]) || !isNumericAssignmentTarget(resolved[i]) || merged[i].incompatible {
 			continue
 		}
 		if typ, ok := numericTypeFromAstScan(merged[i], &resolved[i]); ok {

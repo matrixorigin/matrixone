@@ -246,7 +246,7 @@ INSERT INTO t_def_str_null (id) VALUES (3);
 SELECT id, a, g FROM t_def_str_null ORDER BY id;
 DROP TABLE t_def_str_null;
 
-# Metadata-only INPLACE ALTER on unrelated column preserves bound generated expression across div_precision_increment changes
+# Metadata-only INPLACE or COPY ALTER on an unrelated column preserves bound generated expression across div_precision_increment changes
 SET @saved_div_inc = @@div_precision_increment;
 SET div_precision_increment = 10;
 CREATE TABLE t_def_div_inplace (id INT PRIMARY KEY, a DECIMAL(10, 2) DEFAULT 1, b DECIMAL(10, 2), note INT, g VARCHAR(64) GENERATED ALWAYS AS (DEFAULT(a) / b) STORED);
@@ -255,6 +255,17 @@ SET div_precision_increment = 0;
 ALTER TABLE t_def_div_inplace MODIFY COLUMN note INT COMMENT 'note', ALGORITHM=INPLACE;
 INSERT INTO t_def_div_inplace (id, b) VALUES (2, 3);
 SELECT id, g FROM t_def_div_inplace ORDER BY id;
+ALTER TABLE t_def_div_inplace MODIFY COLUMN note INT COMMENT 'copy', ALGORITHM=COPY;
+INSERT INTO t_def_div_inplace (id, b) VALUES (3, 3);
+SELECT id, g FROM t_def_div_inplace ORDER BY id;
+ALTER TABLE t_def_div_inplace MODIFY COLUMN a DECIMAL(10,2) DEFAULT 1 COMMENT 'same', ALGORITHM=COPY;
+ALTER TABLE t_def_div_inplace ALTER COLUMN a SET DEFAULT 1.00;
+ALTER TABLE t_def_div_inplace ADD COLUMN c INT FIRST, ALGORITHM=COPY;
+ALTER TABLE t_def_div_inplace MODIFY COLUMN g VARCHAR(64) AS (DEFAULT(a) / b) STORED COMMENT 'same', ALGORITHM=COPY;
+INSERT INTO t_def_div_inplace (id, b) VALUES (4, 3);
+SELECT id, g FROM t_def_div_inplace ORDER BY id;
+ALTER TABLE t_def_div_inplace MODIFY COLUMN g VARCHAR(64) AS (DEFAULT(a) + b) STORED, ALGORITHM=COPY;
+SELECT id, g FROM t_def_div_inplace ORDER BY id;
 SET div_precision_increment = @saved_div_inc;
 DROP TABLE t_def_div_inplace;
 
@@ -262,5 +273,15 @@ DROP TABLE t_def_div_inplace;
 CREATE TABLE t_def_set_ign_sel (id INT PRIMARY KEY, s SET('', 'a') DEFAULT 1);
 INSERT INTO t_def_set_ign_sel (id) VALUES (1);
 INSERT IGNORE INTO t_def_set_ign_sel (id, s) SELECT 2, DEFAULT(s) FROM t_def_set_ign_sel WHERE id = 1;
+INSERT IGNORE INTO t_def_set_ign_sel (id, s) SELECT 3, s FROM t_def_set_ign_sel WHERE id = 1 UNION ALL SELECT 4, DEFAULT(s) FROM t_def_set_ign_sel WHERE id = 1 UNION ALL SELECT 5, NULL;
 SELECT id, s, s + 0 FROM t_def_set_ign_sel ORDER BY id;
 DROP TABLE t_def_set_ign_sel;
+
+# Mixed SET and integer branches use the common character type in either order
+CREATE TABLE t_def_set_mix (id INT PRIMARY KEY, s SET('a','1') DEFAULT 'a');
+INSERT INTO t_def_set_mix VALUES (1, 'a');
+INSERT IGNORE INTO t_def_set_mix (id, s) SELECT 2, s FROM t_def_set_mix WHERE id = 1 UNION ALL SELECT 3, CAST(1 AS UNSIGNED);
+INSERT IGNORE INTO t_def_set_mix (id, s) SELECT 4, CAST(1 AS UNSIGNED) UNION ALL SELECT 5, DEFAULT(s) FROM t_def_set_mix WHERE id = 1;
+INSERT INTO t_def_set_mix (id, s) SELECT 6, DEFAULT(s) FROM t_def_set_mix WHERE id = 1 UNION ALL SELECT 7, CAST(1 AS UNSIGNED);
+SELECT id, s, s + 0 FROM t_def_set_mix ORDER BY id;
+DROP TABLE t_def_set_mix;

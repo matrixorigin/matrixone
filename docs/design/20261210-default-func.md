@@ -37,7 +37,8 @@ In `pkg/sql/plan/query_builder.go` and `pkg/sql/plan/output_column_provenance.go
 When a generated column references `DEFAULT(col)`:
 
 - **Dependency Tracking (`astFindDefaultFunc`)**: `pkg/sql/plan/build_alter_table.go` walks the parsed generated-column AST (including `BinaryExpr`, `UnaryExpr`, `ComparisonExpr` including `Escape`, `ParenExpr`, `CastExpr`, `BitCastExpr`, `CaseExpr`, `FuncExpr`, etc.) to detect `DEFAULT(targetCol)` references.
-- **Rebinding (`rebindGeneratedColumnsWithDefaultFunc`)**: When an `ALTER TABLE` takes `AlterTable_COPY` (e.g. `ALTER COLUMN ... SET/DROP DEFAULT`, or a semantic `MODIFY`/`CHANGE COLUMN`), generated columns containing `DEFAULT(...)` are rebound against the updated `TableDef` so stored generated values are recomputed during the table copy.
+- **COPY replay** preserves the bound expression and remaps ordinary column positions. Repeating the same generated definition, changing a column comment or changing an unrelated default must preserve the original division scale even if the ALTER session uses another `div_precision_increment`.
+- **Default dependencies** are folded into the bound expression. `rebindGeneratedColumnsWithDefaultFunc` checks them against the final schema. A changed default or declaration requires a fresh binding so the copy recomputes stored values and rebuilds affected indexes. Equivalent typed literals keep the previous binding. Table lineage alone does not change the value.
 - **Metadata-Only `INPLACE` vs `COPY` (`ResolveAlterTableAlgorithm`)**:
   - `MODIFY`/`CHANGE COLUMN` on columns *not* referenced by any generated column's `DEFAULT(...)` remains eligible for `AlterTable_INPLACE` under `isInplaceModifyColumn` / `isInplaceChangeColumn`.
   - When `columnChangeAffectsGeneratedDefaultFunc` is true, `AlterTable_INPLACE` is permitted **only** if `alterColumnPreservesDefaultSemantics` strictly proves all of the following:
@@ -46,3 +47,7 @@ When a generated column references `DEFAULT(col)`:
     3. Identical `NullAbility` and `OnUpdate` expressions.
     4. Equivalent `DEFAULT` definition: if the original column had an explicit `DEFAULT`, the `ALTER` must explicitly specify an AST-equivalent `DEFAULT` (omitting `DEFAULT` changes the column default and forces `COPY`); if the original column had no explicit `DEFAULT`, the `ALTER` must not add one.
   - Otherwise, `AlterTable_COPY` is enforced.
+
+### 2.4 SET values in INSERT SELECT
+
+A SET bitmap identifies members only within its own declaration. For each output column of `UNION ALL`, the planner preserves the bitmap when every non-NULL arm shares the destination declaration. A bare NULL is neutral. For mixed inputs, the planner restores SET labels before resolving the common type. This rule also applies to `INSERT IGNORE`, whose conversion policy belongs to the final assignment. Set operations that remove duplicates keep display semantics.

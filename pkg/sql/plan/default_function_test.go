@@ -1238,7 +1238,7 @@ func TestDefaultFuncReviewP1Regressions(t *testing.T) {
 		require.Equal(t, planpb.AlterTable_INPLACE, inplacePlan2.GetDdl().GetAlterTable().GetAlgorithmType())
 	})
 
-	t.Run("metadata-only INPLACE ALTER preserves existing bound generated expression", func(t *testing.T) {
+	t.Run("unrelated ALTER preserves existing bound generated expression", func(t *testing.T) {
 		mock := NewMockOptimizer(false, newPlanTestProcess(t))
 		divInc := int64(10)
 		mock.ctxt.ResolveVariableFunc = func(name string, system, global bool) (any, error) {
@@ -1262,23 +1262,64 @@ func TestDefaultFuncReviewP1Regressions(t *testing.T) {
 		`)
 		origTD := mock.ctxt.tables["gen_div_inplace_t"]
 		require.NotNil(t, origTD)
+		// Resolved catalog columns carry table lineage that a fresh MODIFY
+		// declaration omits and SET DEFAULT can copy into the new literal.
+		FindColumn(origTD.Cols, "a").Typ.Table = origTD.Name
 		origG := FindColumn(origTD.Cols, "g")
 		require.NotNil(t, origG)
 		require.NotNil(t, origG.GeneratedCol)
 		origExpr := DeepCopyExpr(origG.GeneratedCol.Expr)
 
-		// Change session div_precision_increment to 0, then run metadata-only INPLACE ALTER on unrelated column.
 		divInc = 0
-		alterPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_div_inplace_t MODIFY COLUMN note INT COMMENT 'note', ALGORITHM=INPLACE")
-		require.NoError(t, err)
-		require.Equal(t, planpb.AlterTable_INPLACE, alterPlan.GetDdl().GetAlterTable().GetAlgorithmType())
-		copyTD := alterPlan.GetDdl().GetAlterTable().GetCopyTableDef()
-		require.NotNil(t, copyTD)
-		afterG := FindColumn(copyTD.Cols, "g")
-		require.NotNil(t, afterG)
-		require.NotNil(t, afterG.GeneratedCol)
-		require.True(t, proto.Equal(origExpr, afterG.GeneratedCol.Expr),
-			"metadata-only INPLACE ALTER must preserve original bound generated expression")
+		for _, tc := range []struct {
+			clause    string
+			algorithm planpb.AlterTable_AlgorithmType
+		}{
+			{"MODIFY COLUMN note INT COMMENT 'note', ALGORITHM=INPLACE", planpb.AlterTable_INPLACE},
+			{"MODIFY COLUMN note INT COMMENT 'note', ALGORITHM=COPY", planpb.AlterTable_COPY},
+			{"MODIFY COLUMN a DECIMAL(10,2) DEFAULT 1 COMMENT 'same', ALGORITHM=COPY", planpb.AlterTable_COPY},
+			{"MODIFY COLUMN g VARCHAR(64) AS (DEFAULT(a)/b) STORED COMMENT 'same', ALGORITHM=COPY", planpb.AlterTable_COPY},
+			{"ALTER COLUMN note SET DEFAULT 7, ALGORITHM=COPY", planpb.AlterTable_COPY},
+			{"ALTER COLUMN a SET DEFAULT 1.00, ALGORITHM=COPY", planpb.AlterTable_COPY},
+		} {
+			t.Run(tc.clause, func(t *testing.T) {
+				p, err := buildSingleStmt(mock, t, "ALTER TABLE gen_div_inplace_t "+tc.clause)
+				require.NoError(t, err)
+				alter := p.GetDdl().GetAlterTable()
+				require.Equal(t, tc.algorithm, alter.GetAlgorithmType())
+				g := FindColumn(alter.GetCopyTableDef().GetCols(), "g")
+				require.True(t, proto.Equal(origExpr, g.GetGeneratedCol().GetExpr()), "preserve the bound division scale")
+			})
+		}
+	})
+
+	t.Run("INSERT UNION ALL resolves SET domains per column", func(t *testing.T) {
+		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE set_union_t (id INT PRIMARY KEY, s SET('a','1') DEFAULT 'a', e SET('', 'a') DEFAULT 1)")
+		mock.ctxt.tables["set_union_t"].TableType = catalog.SystemOrdinaryRel
+		for _, tc := range []struct {
+			name, insert, left, right string
+		}{
+			{"unsigned", "INSERT IGNORE", "s", "CAST(1 AS UNSIGNED)"},
+			{"reversed default", "INSERT IGNORE", "CAST(1 AS UNSIGNED)", "DEFAULT(s)"},
+			{"other declaration", "INSERT IGNORE", "s", "e"},
+			{"typed null", "INSERT IGNORE", "DEFAULT(s)", "CAST(NULL AS CHAR)"},
+			{"strict default", "INSERT", "DEFAULT(s)", "CAST(1 AS UNSIGNED)"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p, err := buildSingleStmt(mock, t, tc.insert+" INTO set_union_t (id, s, e) "+
+					"SELECT 2, "+tc.left+", NULL FROM set_union_t WHERE id = 1 UNION ALL "+
+					"SELECT 3, "+tc.right+", DEFAULT(e) FROM set_union_t WHERE id = 1")
+				require.NoError(t, err)
+				q := resolveQueryPlan(p).GetQuery()
+				u := findFirstUnionAll(q)
+				require.NotNil(t, u)
+				require.Len(t, u.ProjectList, 3)
+				require.True(t, types.T(u.ProjectList[1].Typ.Id).IsMySQLString(), "mixed SET input needs a character common type")
+				require.True(t, isSetPlanType(&u.ProjectList[2].Typ), "pure NULL is neutral for the matching SET column")
+				require.False(t, u.ProjectList[2].Typ.NotNullable)
+			})
+		}
 	})
 
 	t.Run("INSERT IGNORE SELECT preserves empty-member SET bitmap 1 for DEFAULT(s)", func(t *testing.T) {

@@ -531,7 +531,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 	if err := validateDefaultColumnDependencies(ctx, copyTableDef.Cols); err != nil {
 		return nil, err
 	}
-	reboundGenCols, err := rebindGeneratedColumnsWithDefaultFunc(cctx, copyTableDef, schemaName)
+	reboundGenCols, err := rebindGeneratedColumnsWithDefaultFunc(cctx, tableDef, copyTableDef, schemaName)
 	if err != nil {
 		return nil, err
 	}
@@ -2310,14 +2310,43 @@ func geometryEmptyWKTForSubtype(subtype string) string {
 	}
 }
 
-func rebindGeneratedColumnsWithDefaultFunc(cctx CompilerContext, tableDef *TableDef, schemaName string) ([]string, error) {
+func sameGeneratedBindingType(before, after Type) bool {
+	before.Table, after.Table = "", ""
+	return proto.Equal(&before, &after)
+}
+
+// sameGeneratedDefaultInput compares the metadata DEFAULT(col) reads, not
+// column position, comment or table lineage. Catalog types carry Table, while
+// MODIFY builds a fresh type and SET DEFAULT can copy Table into the literal.
+func sameGeneratedDefaultInput(old, next *ColDef) bool {
+	if old == nil || old.ColId != next.ColId || (old.GeneratedCol == nil) != (next.GeneratedCol == nil) {
+		return false
+	}
+	if !sameGeneratedBindingType(old.Typ, next.Typ) {
+		return false
+	}
+	if proto.Equal(old.Default, next.Default) {
+		return true
+	}
+	// Equivalent literal spellings can produce the same typed value. Keep
+	// expression defaults distinct even when constant folding yielded a literal.
+	left, right := old.Default.GetExpr(), next.Default.GetExpr()
+	if left.GetLit() == nil || right.GetLit() == nil || old.Default.NullAbility != next.Default.NullAbility ||
+		isGeneratedExpressionDefault(old.Default) || isGeneratedExpressionDefault(next.Default) {
+		return false
+	}
+	return sameGeneratedBindingType(left.Typ, right.Typ) && proto.Equal(left.GetLit(), right.GetLit())
+}
+
+func rebindGeneratedColumnsWithDefaultFunc(cctx CompilerContext, original, tableDef *TableDef, schemaName string) ([]string, error) {
 	if tableDef == nil {
 		return nil, nil
 	}
 	ctx := cctx.GetContext()
 	bindCtx := ddlExpressionContext(cctx, ctx)
 	proc := cctx.GetProcess()
-	var rebound []string
+	var rebound, changedDefaults []string
+	var oldByName map[string]*ColDef
 	for _, col := range tableDef.Cols {
 		if col == nil || col.GeneratedCol == nil || col.GeneratedCol.OriginString == "" {
 			continue
@@ -2327,6 +2356,30 @@ func rebindGeneratedColumnsWithDefaultFunc(cctx CompilerContext, tableDef *Table
 		}
 		stmt, expr, ok := parseGeneratedColExprWithDefaultFunc(ctx, col.GeneratedCol.OriginString)
 		if !ok {
+			continue
+		}
+		// COPY already remaps ordinary column references and checks their
+		// types during persisted DDL replay. Only DEFAULT references disappear
+		// from the bound tree. Rebinding an unaffected tree here would replace
+		// its original session semantics (for example, decimal division scale).
+		if oldByName == nil {
+			oldByName = make(map[string]*ColDef, len(original.Cols))
+			for _, old := range original.Cols {
+				if old != nil {
+					oldByName[old.Name] = old
+				}
+			}
+			for _, next := range tableDef.Cols {
+				if next != nil && !sameGeneratedDefaultInput(oldByName[next.Name], next) {
+					changedDefaults = append(changedDefaults, next.Name)
+				}
+			}
+		}
+		old := oldByName[col.Name]
+		if old != nil && old.ColId == col.ColId && old.GeneratedCol != nil &&
+			old.GeneratedCol.OriginString == col.GeneratedCol.OriginString &&
+			!slices.ContainsFunc(changedDefaults, func(name string) bool { return astFindDefaultFunc(expr, name) }) {
+			stmt.Free()
 			continue
 		}
 		genExpr, err := bindGeneratedExprAST(bindCtx, expr, col.Name, col.Typ, tableDef.Cols, schemaName, proc)
