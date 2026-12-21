@@ -21,6 +21,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergecte"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergerecursive"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergetop"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -129,7 +131,7 @@ func (p *probeErrors) hold(pre *Scope, err error) bool {
 		return false
 	}
 	conn, ok := pre.RootOp.(*connector.Connector)
-	if !ok || len(p.edges[conn.Reg]) == 0 {
+	if !ok || len(p.edges[conn.Reg]) == 0 || readsLiveSink(pre) {
 		return false
 	}
 	p.mu.Lock()
@@ -187,6 +189,24 @@ func (p *probeErrors) resolve(result scopeRunResult) scopeRunResult {
 		}
 	}
 	return result
+}
+
+// readsLiveSink reports whether s reads a sink that streams to its readers. The
+// sink runs in another step, blocks when one reader stops, and may also feed the
+// join's build. Only the end of the whole query stops it, so a failed reader
+// cannot wait. A materialized sink has no such dependency.
+func readsLiveSink(s *Scope) bool {
+	live := false
+	_ = vm.HandleAllOp(s.RootOp, func(_, op vm.Operator) error {
+		switch op := op.(type) {
+		case *merge.Merge:
+			live = live || op.SinkScan && op.MaterializedSource == nil
+		case *mergecte.MergeCTE, *mergerecursive.MergeRecursive:
+			live = true
+		}
+		return nil
+	})
+	return live || slices.ContainsFunc(s.PreScopes, readsLiveSink)
 }
 
 func (p *probeErrors) release() {

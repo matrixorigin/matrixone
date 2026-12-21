@@ -33,7 +33,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/intersectall"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/loopjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergecte"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergerecursive"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergetop"
+	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -303,6 +306,23 @@ func TestNewProbeErrors(t *testing.T) {
 	require.False(t, p.hold(feeding(regs[2]), bad), "the leaf does not read this receiver")
 	require.False(t, p.hold(&Scope{RootOp: colexec.NewMockOperator()}, bad), "a build does not feed the probe")
 	require.False(t, p.hold(feeding(regs[1]), nil))
+	for _, tc := range []struct {
+		source vm.Operator
+		held   bool
+	}{
+		{merge.NewArgument(), true},
+		{merge.NewArgument().WithSinkScan(true), false},
+		{&merge.Merge{SinkScan: true, MaterializedSource: &materialized.Source{}}, true},
+		{mergecte.NewArgument(), false},
+		{mergerecursive.NewArgument(), false},
+	} {
+		direct := feeding(regs[1])
+		direct.RootOp.GetOperatorBase().AppendChild(tc.source)
+		nested := feeding(regs[1])
+		nested.PreScopes = []*Scope{{RootOp: tc.source}}
+		require.Equal(t, tc.held, p.hold(direct, bad), "%T", tc.source)
+		require.Equal(t, tc.held, p.hold(nested, bad), "%T below a pre-scope", tc.source)
+	}
 
 	require.Nil(t, newProbeErrors(scope(merge.NewArgument())), "no join")
 	left, mark, shuffled := newProbeErrorJoin(true).(*hashjoin.HashJoin), newProbeErrorJoin(true).(*hashjoin.HashJoin), newProbeErrorJoin(true).(*hashjoin.HashJoin)
