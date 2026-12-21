@@ -208,8 +208,8 @@ func WithTxnMode(value txn.TxnMode) TxnOption {
 // conflict retries available for current reads.
 func WithRepeatableReads() TxnOption {
 	return func(tc *txnOperator) {
-		tc.mu.txn.Isolation = txn.TxnIsolation_RC
-		tc.reset.repeatableReads = true
+		// Preserve SI on clusters already configured with a fixed snapshot.
+		tc.reset.repeatableReads = tc.mu.txn.IsRCIsolation()
 	}
 }
 

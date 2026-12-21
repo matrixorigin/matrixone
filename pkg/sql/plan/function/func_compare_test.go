@@ -298,6 +298,23 @@ func TestOperatorOpBitLeftShiftUint64Fn(t *testing.T) {
 	require.True(t, s, info, tc.info)
 }
 
+func TestNullSafeGeometryDomain(t *testing.T) {
+	null := types.T_any.ToType()
+	for _, oid := range []types.T{types.T_geometry, types.T_geometry32} {
+		g := oid.ToType()
+		g.Width = 4326
+		for _, args := range [][]types.Type{{g, null}, {null, g}} {
+			fn, err := GetFunctionByName(t.Context(), "<=>", args)
+			require.NoError(t, err)
+			targets, cast := fn.ShouldDoImplicitTypeCast()
+			require.True(t, cast)
+			require.Equal(t, []types.Type{g, g}, targets)
+		}
+	}
+	_, err := GetFunctionByName(t.Context(), "<=>", []types.Type{types.T_geometry.ToType(), types.T_geometry32.ToType()})
+	require.Error(t, err, "distinct WKB widths cannot be compared directly")
+}
+
 func TestNullSafeEqualFn(t *testing.T) {
 	// 1 <=> 1 = true
 	// 1 <=> 0 = false

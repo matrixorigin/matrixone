@@ -1,3 +1,5 @@
+-- Verify visibility of concurrent commits under READ COMMITTED.
+set session transaction isolation level read committed;
 drop table if exists test_11;
 create table test_11 (c int primary key,d int);
 Insert into test_11 values(1,1);

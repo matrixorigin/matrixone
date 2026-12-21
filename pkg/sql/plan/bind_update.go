@@ -1262,7 +1262,11 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 	// RETURNING owns a matched-row spool whose cardinality must not change.
 	var changeCount *plan.UpdateCountCtx
 	client, ok := builder.compCtx.(interface{ ClientUpdateCounts() bool })
-	if ok && client.ClientUpdateCounts() && !stmt.HasReturning() && len(dmlCtx.tableDefs) == 1 {
+	// CDC and task leases issue conditional no-op writes over ordinary SQL
+	// connections and use the matched count to check ownership.
+	if ok && client.ClientUpdateCounts() && !stmt.HasReturning() && len(dmlCtx.tableDefs) == 1 &&
+		!strings.EqualFold(dmlCtx.objRefs[0].GetSchemaName(), catalog.MO_CATALOG) &&
+		!strings.EqualFold(dmlCtx.objRefs[0].GetSchemaName(), catalog.MOTaskDB) {
 		weight, err := builder.updateChangeWeight(dmlCtx.tableDefs[0], dmlCtx.aliases[0],
 			selectNode, selectNodeTag, oldColName2Idx, newColName2Idx)
 		if err != nil {

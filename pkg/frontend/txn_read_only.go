@@ -29,22 +29,24 @@ import (
 
 func setTransactionAccessMode(ses *Session, execCtx *ExecCtx, stmt *tree.SetTransaction) error {
 	mode := tree.ACCESS_MODE_NONE
+	var level string
 	for _, item := range stmt.CharacterList {
 		if item.IsLevel && stmt.Session {
-			var level string
 			switch item.Isolation {
 			case tree.ISOLATION_LEVEL_REPEATABLE_READ:
 				level = "REPEATABLE-READ"
 			case tree.ISOLATION_LEVEL_READ_COMMITTED:
 				level = "READ-COMMITTED"
 			default:
-				continue
-			}
-			if err := setSystemVariable(ses, execCtx, "transaction_isolation", level, false); err != nil {
-				return err
+				level = ""
 			}
 		} else if !item.IsLevel {
 			mode = item.Access
+		}
+	}
+	if level != "" {
+		if err := setSystemVariable(ses, execCtx, "transaction_isolation", level, false); err != nil {
+			return err
 		}
 	}
 	if mode == tree.ACCESS_MODE_NONE {
