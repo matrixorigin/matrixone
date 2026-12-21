@@ -36,7 +36,7 @@ import (
 
 // #29903: in one COM_QUERY, statement 1 generates an id and statement 2 inserts
 // an explicit id, waits on a row lock and is retried after the holder commits.
-// LAST_INSERT_ID keeps statement 1's id and statement 2's OK packet reports 0.
+// LAST_INSERT_ID keeps statement 1's id and statement 2's OK packet reports its explicit id.
 func TestIssue29903RetryKeepsEarlierStatementLastInsertID(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -122,7 +122,7 @@ func TestIssue29903RetryKeepsEarlierStatementLastInsertID(t *testing.T) {
 			require.GreaterOrEqual(t, testutil.ToFloat64(v2.TxnStatementRetryCounter), retriesBefore+1)
 		}
 
-		// OK packets: statement 1 reports its id, the retried statement 2 reports 0.
+		// OK packets: statement 1 reports its id, the retried statement 2 reports its explicit id.
 		var ids []int64
 		conflict(func(ctx context.Context) error {
 			return writer.Raw(func(dc any) error {
@@ -135,7 +135,7 @@ func TestIssue29903RetryKeepsEarlierStatementLastInsertID(t *testing.T) {
 				return nil
 			})
 		})
-		require.Equal(t, []int64{1, 0}, ids)
+		require.Equal(t, []int64{1, 100}, ids)
 
 		// LAST_INSERT_ID() in the same COM_QUERY, after the retried statement 2.
 		var lastInsertID int64

@@ -259,6 +259,22 @@ func TestPreparedSetReadsStagedParameterValue(t *testing.T) {
 	requireScalarText(t, scalarSQL(t, ses, wire, "select @a = 25 and @b = 28"), "1")
 }
 
+func TestStagedSetPacketLimit(t *testing.T) {
+	for _, protocol := range []string{"text", "sql_prepare", "binary_prepare"} {
+		t.Run(protocol, func(t *testing.T) {
+			ses, wire := newScalarSQLTestSession(t, 44)
+			conn := ses.GetResponser().(*MysqlResp).mysqlRrWr.(*MysqlProtocolImpl).tcpConn
+			scalarSQL(t, ses, wire, "set session max_allowed_packet = 8192")
+			require.Error(t, runStagedSet(t, ses, wire, protocol, "set session max_allowed_packet = 4096, time_zone = '+20:00'"))
+			require.Equal(t, int64(8192), conn.allowedPacketSize.Load())
+			requireScalarText(t, scalarSQL(t, ses, wire, "select @@session.max_allowed_packet"), "8192")
+			require.NoError(t, runStagedSet(t, ses, wire, protocol, "set session max_allowed_packet = 4096, time_zone = '+02:00'"))
+			require.Equal(t, int64(4096), conn.allowedPacketSize.Load())
+			requireScalarText(t, scalarSQL(t, ses, wire, "select @@session.max_allowed_packet"), "4096")
+		})
+	}
+}
+
 func TestStagedSetTimeZone(t *testing.T) {
 	for _, protocol := range []string{"text", "sql_prepare", "binary_prepare"} {
 		t.Run(protocol, func(t *testing.T) {
@@ -772,6 +788,7 @@ func TestMigrationPinsMultiStatementDefault(t *testing.T) {
 	} {
 		t.Run(packet, func(t *testing.T) {
 			src, wire := newScalarSQLTestSession(t, 59)
+			src.GetResponser().SetU32(CAPABILITY, CLIENT_PROTOCOL_41|CLIENT_MULTI_STATEMENTS)
 			src.gSysVars.Set("lock_wait_timeout", int64(33))
 			rt := &Routine{mc: newMigrateController()}
 			rt.setSession(src)

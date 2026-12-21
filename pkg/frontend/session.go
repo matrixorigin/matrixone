@@ -322,7 +322,10 @@ type Session struct {
 	// create version
 	createVersion string
 
+	// Both CHANGE USER and Proxy authenticate a replacement session before
+	// publishing it. Only a cached checkout needs a committed account read.
 	deferAuthRestrictedApply bool
+	proxyReauth              bool
 	authStatusRecorded       bool
 	authRestricted           bool
 	authRestrictedEpoch      uint64
@@ -333,36 +336,60 @@ func (ses *Session) GetMySQLParser() *mysql.MySQLParser {
 }
 
 func (ses *Session) InitSystemVariables(ctx context.Context, bh BackgroundExec) error {
-	sv, err := GSysVarsMgr.Get(ses.GetTenantInfo().TenantID, ses, ctx, bh)
+	snapshot := &SystemVariables{}
+	sv, err := GSysVarsMgr.load(ses.GetTenantInfo().TenantID, ses, ctx, bh, snapshot)
 	if err != nil {
 		return err
 	}
-	sessionVars := sv.Clone()
-	// Derive runtime state from the same snapshot that is exposed by @@session.
-	initialAutocommit := sessionVars.Get("autocommit")
-	if initialAutocommit == nil {
-		initialAutocommit = gSysVarsDefs["autocommit"].Default
-	}
-	autocommit, err := valueIsBoolTrue(initialAutocommit)
+	return ses.initializeLoginVariables(ctx, sv, snapshot)
+}
+
+// A cached CN may not have observed SET GLOBAL committed on another CN.
+// Order the independent catalog read after committed writes before sending OK.
+func (ses *Session) refreshProxyLogin(ctx context.Context) error {
+	ctx = defines.AttachAccountId(ctx, ses.GetTenantInfo().GetTenantID())
+	ts, err := accountPolicyReadSnapshot(ctx, ses, ses.getLastCommitTS())
 	if err != nil {
 		return err
+	}
+	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true, readSnapshot: ts})
+	defer bh.Close()
+	return ses.InitSystemVariables(ctx, bh)
+}
+
+// Use one account snapshot for both the SQL variables and transaction mode.
+func (ses *Session) initializeLoginVariables(ctx context.Context, sv, snapshot *SystemVariables) error {
+	value := snapshot.Get("autocommit")
+	if value == nil {
+		value = gSysVarsDefs["autocommit"].Default
+	}
+	on, err := valueIsBoolTrue(value)
+	if err != nil {
+		return err
+	}
+	zone := snapshot.Get("time_zone")
+	if zone == nil {
+		zone = gSysVarsDefs["time_zone"].Default
+	}
+	if err := updateTimeZone(ctx, ses, snapshot, "time_zone", zone); err != nil {
+		// Older releases persisted arbitrary strings. Keep the account
+		// accessible without overwriting the administrator's catalog value.
+		snapshot.Set("time_zone", "SYSTEM")
+		ses.SetTimeZone(time.Local)
 	}
 	ses.mu.Lock()
-	ses.gSysVars = sv
-	ses.sesSysVars = sessionVars
+	ses.gSysVars, ses.sesSysVars = sv, snapshot
 	ses.isolationExplicit.Store(false)
+	handler := ses.txnHandler
+	ses.mu.Unlock()
+	if handler != nil {
+		handler.initAutocommit(on)
+	}
 	atomic.StoreInt32(&ses.sqlModeNoAutoValueOnZero, -1)
-
-	// Initialize rewriteEnabled cache.
-	if v := sessionVars.Get("enable_remap_hint"); v != nil {
-		if on, convErr := valueIsBoolTrue(v); convErr == nil {
+	if v := snapshot.Get("enable_remap_hint"); v != nil {
+		if on, err := valueIsBoolTrue(v); err == nil {
 			ses.rewriteEnabled.Store(on)
 		}
-	}
-	txnHandler := ses.txnHandler
-	ses.mu.Unlock()
-	if txnHandler != nil {
-		txnHandler.initAutocommit(autocommit)
 	}
 	return nil
 }
@@ -2090,7 +2117,14 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 	}
 
 	// TO Check password
-	if err = ses.InitSystemVariables(tenantCtx, bh); err != nil {
+	if ses.proxyReauth {
+		// Read account defaults once, before checking login policy and applying
+		// interactive timeouts. The subsequent SET CONNECTION ID only assigns the ID.
+		err = ses.refreshProxyLogin(tenantCtx)
+	} else {
+		err = ses.InitSystemVariables(tenantCtx, bh)
+	}
+	if err != nil {
 		return nil, err
 	}
 

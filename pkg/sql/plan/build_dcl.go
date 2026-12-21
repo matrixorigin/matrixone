@@ -38,6 +38,8 @@ func getPreparePlan(ctx CompilerContext, stmt tree.Statement) (*Plan, *Query, er
 	}
 
 	switch stmt := stmt.(type) {
+	case *tree.ShowWarnings, *tree.ShowErrors:
+		return nil, nil, moerr.NewUnsupportedPS(ctx.GetContext())
 	case *tree.Select, *tree.ParenSelect,
 		*tree.Update, *tree.Delete, *tree.Insert,
 		*tree.ShowDatabases, *tree.ShowTables, *tree.ShowSequences, *tree.ShowColumns,

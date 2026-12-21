@@ -1675,6 +1675,14 @@ func (ses *Session) applySessionSysVar(name string, prepared sessionSysVarValue)
 	if name == "transaction_isolation" {
 		ses.isolationExplicit.Store(true)
 	}
+	// Change the transport limit only after the entire SET has validated.
+	if name == "max_allowed_packet" {
+		if resp, ok := ses.GetResponser().(*MysqlResp); ok {
+			if protocol, ok := resp.mysqlRrWr.(*MysqlProtocolImpl); ok {
+				protocol.applySessionPacketSize(val.(int64))
+			}
+		}
+	}
 	if prepared.timeZone != nil {
 		ses.SetTimeZone(prepared.timeZone)
 	}
