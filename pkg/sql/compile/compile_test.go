@@ -4276,7 +4276,17 @@ func TestMergeSingleOwnerPreAggregationGuards(t *testing.T) {
 		want   bool
 	}{
 		{name: "weak reduction estimate is irrelevant", want: true, change: func(l, _, _ *plan.Node, _ *Scope) { l.Stats.Outcnt = 1 }},
-		{name: "PAD SPACE key of the local side", want: true, change: func(l, _, _ *plan.Node, _ *Scope) { l.GroupByHashKey = []int32{1} }},
+		{name: "PAD SPACE key of the local side", want: true, change: func(l, f, _ *plan.Node, _ *Scope) {
+			// (group key, visible value, canonical value), as the planner emits it
+			for i := int32(1); i < 3; i++ {
+				l.GroupBy = append(l.GroupBy, plan2.DeepCopyExpr(l.GroupBy[0]))
+				l.ProjectList = append(l.ProjectList, plan2.DeepCopyExpr(l.ProjectList[0]))
+				l.ProjectList[i].GetCol().ColPos = i
+				f.GroupBy = append(f.GroupBy, plan2.DeepCopyExpr(f.GroupBy[0]))
+				f.GroupBy[i].GetCol().ColPos = i
+			}
+			l.GroupByHashKey = []int32{0, 2}
+		}},
 		{name: "parallel owners", change: func(_, f, _ *plan.Node, _ *Scope) { f.Stats.Dop = 4 }},
 		{name: "remote source", change: func(_, _, _ *plan.Node, s *Scope) { s.NodeInfo.Addr = "127.0.0.1:18001" }},
 		{name: "partial results", change: func(_, _, _ *plan.Node, s *Scope) { s.HasPartialResults = true }},
