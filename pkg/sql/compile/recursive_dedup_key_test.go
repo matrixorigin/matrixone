@@ -150,11 +150,12 @@ func TestRecursiveDedupKeyFindsShortestPaths(t *testing.T) {
 }
 
 func TestDupMergeCTEKeepsDedup(t *testing.T) {
-	op := mergecte.NewArgument().WithNodeCnt(2).WithDistinct(true).WithDedupKeys([]int32{1, 0})
+	op := mergecte.NewArgument().WithNodeCnt(2).WithDistinct(true).WithDedupKeys([]int32{1, 0}).WithWorkers(3)
 	defer op.Release()
 	dup := dupOperator(op, 0, 1).(*mergecte.MergeCTE)
 	defer dup.Release()
 	require.Equal(t, 2, dup.NodeCnt)
 	require.True(t, dup.Distinct)
 	require.Equal(t, []int32{1, 0}, dup.DedupKeys)
+	require.Equal(t, 3, dup.Workers)
 }
