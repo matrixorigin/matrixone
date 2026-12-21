@@ -16,7 +16,6 @@ package mergeorder
 
 import (
 	"bytes"
-	"container/heap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -80,7 +79,7 @@ func (ctr *container) prepareInMemoryMerge(proc *process.Process, fs []*plan.Ord
 		return err
 	}
 	ctr.indexList = make([]int64, len(ctr.batchList))
-	ctr.initInMemoryHeap()
+	ctr.initMerger()
 	return nil
 }
 
@@ -152,42 +151,6 @@ func computeBatchDrainChunk(src *batch.Batch, start int64, currentSize int, fixe
 	return remaining
 }
 
-type inMemoryMergeHeap struct {
-	ctr   *container
-	items []int
-}
-
-func (h *inMemoryMergeHeap) Len() int {
-	return len(h.items)
-}
-
-func (h *inMemoryMergeHeap) Less(i, j int) bool {
-	left := h.items[i]
-	right := h.items[j]
-	return h.ctr.compareInMemoryRows(left, h.ctr.indexList[left], right, h.ctr.indexList[right]) < 0
-}
-
-func (h *inMemoryMergeHeap) Swap(i, j int) {
-	h.items[i], h.items[j] = h.items[j], h.items[i]
-	h.ctr.inMemoryHeapPos[h.items[i]] = i
-	h.ctr.inMemoryHeapPos[h.items[j]] = j
-}
-
-func (h *inMemoryMergeHeap) Push(x any) {
-	idx := x.(int)
-	h.ctr.inMemoryHeapPos[idx] = len(h.items)
-	h.items = append(h.items, idx)
-}
-
-func (h *inMemoryMergeHeap) Pop() any {
-	old := h.items
-	n := len(old)
-	idx := old[n-1]
-	h.items = old[:n-1]
-	h.ctr.inMemoryHeapPos[idx] = -1
-	return idx
-}
-
 func (ctr *container) compareInMemoryRows(left int, leftRow int64, right int, rightRow int64) int {
 	return ctr.compares.Compare(ctr.orderKeys[left], leftRow, ctr.orderKeys[right], rightRow)
 }
@@ -230,53 +193,43 @@ func (ctr *container) winnerChunk(winner []vector.SQLColumn, start int64, loser 
 	return chunk
 }
 
-func (ctr *container) initInMemoryHeap() {
+func (ctr *container) initMerger() {
 	if len(ctr.batchList) <= 1 {
-		ctr.inMemoryHeap = nil
-		ctr.inMemoryHeapPos = nil
+		ctr.merger = nil
 		return
 	}
-	ctr.inMemoryHeapPos = make([]int, len(ctr.batchList))
-	for i := range ctr.inMemoryHeapPos {
-		ctr.inMemoryHeapPos[i] = -1
-	}
 	ctr.orderKeys = make([][]vector.SQLColumn, len(ctr.batchList))
-	items := make([]int, 0, len(ctr.batchList))
 	for i := range ctr.batchList {
-		if ctr.batchList[i] == nil {
-			continue
+		if ctr.batchList[i] != nil {
+			ctr.orderKeys[i] = vector.AppendSQLColumns(nil, ctr.orderCols[i]...)
 		}
-		ctr.orderKeys[i] = vector.AppendSQLColumns(nil, ctr.orderCols[i]...)
-		ctr.inMemoryHeapPos[i] = len(items)
-		items = append(items, i)
 	}
-	ctr.inMemoryHeap = &inMemoryMergeHeap{ctr: ctr, items: items}
-	heap.Init(ctr.inMemoryHeap)
+	ctr.merger = newRunMerger(ctr)
 }
 
-func (ctr *container) advanceInMemoryBatchByChunk(proc *process.Process, index int, chunk int) error {
+// advanceInMemoryBatch moves run index past its next chunk rows, releases the
+// run at its end, and finds the next winner. No pending row may be of a run
+// that ends.
+func (ctr *container) advanceInMemoryBatch(proc *process.Process, index int, chunk int) {
 	ctr.indexList[index] += int64(chunk)
-	if ctr.indexList[index] < int64(ctr.batchList[index].RowCount()) {
-		heap.Fix(ctr.inMemoryHeap, ctr.inMemoryHeapPos[index])
-		return nil
+	if ctr.indexList[index] >= int64(ctr.batchList[index].RowCount()) {
+		ctr.removeInMemoryBatch(proc, index)
+		ctr.merger.alive--
 	}
-	return ctr.removeInMemoryBatch(proc, index)
+	ctr.merger.replay(index)
 }
 
-func (ctr *container) removeInMemoryBatch(proc *process.Process, index int) error {
+func (ctr *container) removeInMemoryBatch(proc *process.Process, index int) {
 	bat := ctr.batchList[index]
-	cols := ctr.orderCols[index]
 	ctr.spillMemUsage -= int64(bat.Allocated())
-	if ctr.inMemoryHeap != nil {
-		heap.Remove(ctr.inMemoryHeap, ctr.inMemoryHeapPos[index])
-		ctr.orderKeys[index] = nil
-	}
-	freeOrderColumns(proc.GetMPool(), bat, cols)
+	freeOrderColumns(proc.GetMPool(), bat, ctr.orderCols[index])
 	bat.Clean(ctr.residentMP(proc))
 	ctr.batchList[index] = nil
 	ctr.orderCols[index] = nil
+	if ctr.orderKeys != nil {
+		ctr.orderKeys[index] = nil
+	}
 	ctr.indexList[index] = -1
-	return nil
 }
 
 func (ctr *container) pickAndSend(proc *process.Process, result *vm.CallResult) (sendOver bool, err error) {
@@ -301,133 +254,61 @@ func (ctr *container) pickAndSend(proc *process.Process, result *vm.CallResult) 
 		ctr.buf.CleanOnlyData()
 	}
 
+	merger := ctr.merger
+	if merger == nil {
+		ctr.buf.SetRowCount(0)
+		result.Batch = ctr.buf
+		return true, nil
+	}
 	wholeLength := 0
-	nextSizeCheck := batchSizeCheckInterval
 	fixedRowBytes := calcFixedRowBytes(ctr.buf.Vecs)
-	for {
-		if ctr.inMemoryHeap == nil || ctr.inMemoryHeap.Len() == 0 {
-			sendOver = true
-			break
+	winnerLimit := maxWinnerChunkRows
+	if fixedRowBytes == 0 {
+		winnerLimit = maxVarlenDrainChunkRows // computeBatchDrainChunk takes no more
+	}
+	last := -1
+	for merger.alive > 0 {
+		run := merger.winner()
+		src := ctr.batchList[run]
+		start := ctr.indexList[run]
+		remaining := src.RowCount() - int(start)
+		chunk := 1
+		if merger.alive == 1 {
+			chunk = min(remaining, maxDrainChunkRows)
+		} else if run == last {
+			// A run that wins twice may win for long: look for all of its rows
+			// that sort before those of the other runs.
+			chunk = ctr.computeInMemoryWinnerChunk(run, merger.runnerUp(), winnerLimit)
 		}
-		if ctr.inMemoryHeap.Len() == 1 {
-			choice := ctr.inMemoryHeap.items[0]
-			src := ctr.batchList[choice]
-			start := ctr.indexList[choice]
-			chunk := computeBatchDrainChunk(src, start, ctr.buf.Size(), fixedRowBytes)
-			if chunk < 1 {
-				chunk = 1
-			}
-			for j := range ctr.buf.Vecs {
-				err = ctr.buf.Vecs[j].UnionBatch(src.Vecs[j], start, chunk, nil, mp)
-				if err != nil {
+		last = run
+
+		if chunk < minCopiedChunk {
+			chunk = min(chunk, batchSizeCheckInterval-merger.pending)
+			merger.pick(run, chunk)
+			if merger.pending == batchSizeCheckInterval || chunk == remaining {
+				if err = merger.flush(ctr.buf, mp); err != nil {
 					return false, err
 				}
 			}
-			wholeLength += chunk
-			if err = ctr.advanceInMemoryBatchByChunk(proc, choice, chunk); err != nil {
+		} else {
+			if err = merger.flush(ctr.buf, mp); err != nil {
 				return false, err
 			}
-			if ctr.inMemoryHeap.Len() == 0 {
-				sendOver = true
-				break
-			}
-			if ctr.buf.Size() >= maxBatchSizeToSend {
-				break
-			}
-			if wholeLength >= nextSizeCheck {
-				nextSizeCheck = wholeLength + batchSizeCheckInterval
-			}
-			continue
-		}
-		choice := ctr.inMemoryHeap.items[0]
-		if ctr.inMemoryHeap.Len() == 2 {
-			winner := choice
-			loser := ctr.inMemoryHeap.items[1]
-			if ctr.compareInMemoryRows(loser, ctr.indexList[loser], winner, ctr.indexList[winner]) < 0 {
-				winner, loser = loser, winner
-			}
-			choice = winner
-			budgetChunk := computeBatchDrainChunk(ctr.batchList[winner], ctr.indexList[winner], ctr.buf.Size(), fixedRowBytes)
-			if budgetChunk > 1 {
-				chunk := ctr.computeInMemoryWinnerChunk(winner, loser, budgetChunk)
-				if chunk > 1 {
-					for j := range ctr.buf.Vecs {
-						err = ctr.buf.Vecs[j].UnionBatch(ctr.batchList[winner].Vecs[j], ctr.indexList[winner], chunk, nil, mp)
-						if err != nil {
-							return false, err
-						}
-					}
-					wholeLength += chunk
-					if err = ctr.advanceInMemoryBatchByChunk(proc, winner, chunk); err != nil {
-						return false, err
-					}
-					if ctr.inMemoryHeap.Len() == 0 {
-						sendOver = true
-						break
-					}
-					if ctr.buf.Size() >= maxBatchSizeToSend {
-						break
-					}
-					if wholeLength >= nextSizeCheck {
-						nextSizeCheck = wholeLength + batchSizeCheckInterval
-					}
-					continue
-				}
-			}
-		} else {
-			items := ctr.inMemoryHeap.items
-			second := items[1]
-			if len(items) > 2 && ctr.compareInMemoryRows(items[2], ctr.indexList[items[2]], second, ctr.indexList[second]) < 0 {
-				second = items[2]
-			}
-			budgetChunk := computeBatchDrainChunk(ctr.batchList[choice], ctr.indexList[choice], ctr.buf.Size(), fixedRowBytes)
-			if budgetChunk > 1 {
-				chunk := ctr.computeInMemoryWinnerChunk(choice, second, budgetChunk)
-				if chunk > 1 {
-					for j := range ctr.buf.Vecs {
-						err = ctr.buf.Vecs[j].UnionBatch(ctr.batchList[choice].Vecs[j], ctr.indexList[choice], chunk, nil, mp)
-						if err != nil {
-							return false, err
-						}
-					}
-					wholeLength += chunk
-					if err = ctr.advanceInMemoryBatchByChunk(proc, choice, chunk); err != nil {
-						return false, err
-					}
-					if ctr.inMemoryHeap.Len() == 0 {
-						sendOver = true
-						break
-					}
-					if ctr.buf.Size() >= maxBatchSizeToSend {
-						break
-					}
-					if wholeLength >= nextSizeCheck {
-						nextSizeCheck = wholeLength + batchSizeCheckInterval
-					}
-					continue
-				}
+			chunk = min(chunk, max(1, computeBatchDrainChunk(src, start, ctr.buf.Size(), fixedRowBytes)))
+			if err = appendContiguousRows(ctr.buf, src, start, chunk, mp); err != nil {
+				return false, err
 			}
 		}
-
-		if err = appendContiguousRows(ctr.buf, ctr.batchList[choice], ctr.indexList[choice], 1, mp); err != nil {
-			return false, err
-		}
-
-		wholeLength++
-		if err = ctr.advanceInMemoryBatchByChunk(proc, choice, 1); err != nil {
-			return false, err
-		}
-		if ctr.inMemoryHeap.Len() == 0 {
-			sendOver = true
+		wholeLength += chunk
+		ctr.advanceInMemoryBatch(proc, run, chunk)
+		if merger.pending == 0 && ctr.buf.Size() >= maxBatchSizeToSend {
 			break
 		}
-		if wholeLength >= nextSizeCheck {
-			if ctr.buf.Size() >= maxBatchSizeToSend {
-				break
-			}
-			nextSizeCheck = wholeLength + batchSizeCheckInterval
-		}
 	}
+	if err = merger.flush(ctr.buf, mp); err != nil {
+		return false, err
+	}
+	sendOver = merger.alive == 0
 	ctr.buf.SetRowCount(wholeLength)
 	result.Batch = ctr.buf
 	return sendOver, nil
