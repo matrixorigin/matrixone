@@ -164,9 +164,9 @@ type container struct {
 	// stageDrain writes partial stages too: the child has ended (childDone)
 	// or a recursive marker (heldLast) waits behind the rows.
 	stageDrain bool
-	// stageReady is set when a stage fills, so the producer looks for a stage
-	// to write only then.
-	stageReady bool
+	// stagesFull lists the buckets whose stages filled and are not written
+	// yet, so the producer looks only at those.
+	stagesFull []int
 	// stageClosedSeen is the pool's closed-bucket count at the producer's
 	// last look for closed stages.
 	stageClosedSeen int32

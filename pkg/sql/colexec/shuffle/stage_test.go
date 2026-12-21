@@ -483,9 +483,9 @@ func TestStageSkipsWideBatches(t *testing.T) {
 	}
 }
 
-// The producer looks for a stage to write only after one fills or while it
-// drains, not on every input batch: the stages change only when rows are
-// staged.
+// The producer writes the stages listed as they filled, and looks at every
+// stage only while it drains: a stage that did not change is not looked at
+// again.
 func TestStagesAreScannedOnlyWhenOneFills(t *testing.T) {
 	mp := mpool.MustNewZero()
 	proc := testutil.NewProcessWithMPool(t, "", mp)
@@ -496,48 +496,44 @@ func TestStagesAreScannedOnlyWhenOneFills(t *testing.T) {
 
 	row := newKeyBatch(mp, []int64{1})
 	defer row.Clean(mp)
-	staged, err := arg.stageRows(1, row, nil, proc)
-	require.NoError(t, err)
-	require.True(t, staged)
-	require.False(t, arg.ctr.stageReady)
-	arg.takeStagedBatch(proc)
-	require.Nil(t, arg.ctr.pendingBat)
-
-	// A full stage is not found until the flag says one filled.
-	for range arg.ctr.stageFlushRows {
-		staged, err := arg.stageRows(3, row, nil, proc)
+	stage := func(bucket int) {
+		staged, err := arg.stageRows(bucket, row, nil, proc)
 		require.NoError(t, err)
 		require.True(t, staged)
 	}
-	require.True(t, arg.stageFull(arg.ctr.stages[3]))
-	arg.ctr.stageReady = false
+	stage(1)
+	require.Empty(t, arg.ctr.stagesFull)
 	arg.takeStagedBatch(proc)
 	require.Nil(t, arg.ctr.pendingBat)
-	arg.ctr.stageReady = true
+
+	// A full stage that is not listed is not found.
+	for range arg.ctr.stageFlushRows {
+		stage(3)
+	}
+	require.True(t, arg.stageFull(arg.ctr.stages[3]))
+	require.Equal(t, []int{3}, arg.ctr.stagesFull) // listed once, as it filled
+	arg.ctr.stagesFull = nil
+	arg.takeStagedBatch(proc)
+	require.Nil(t, arg.ctr.pendingBat)
+	arg.ctr.stagesFull = []int{3}
 	arg.takeStagedBatch(proc)
 	require.Same(t, arg.ctr.stages[3], arg.ctr.pendingBat)
 	arg.ctr.pendingBat = nil
 	arg.stageWritten(proc)
 	arg.takeStagedBatch(proc)
 	require.Nil(t, arg.ctr.pendingBat)
-	require.False(t, arg.ctr.stageReady)
 
-	for range arg.ctr.stageFlushRows {
-		staged, err := arg.stageRows(2, row, nil, proc)
-		require.NoError(t, err)
-		require.True(t, staged)
-		if arg.ctr.stageReady {
-			break
+	// A hot bucket that fills again is found from the list alone.
+	for range 3 {
+		for len(arg.ctr.stagesFull) == 0 {
+			stage(2)
 		}
+		arg.takeStagedBatch(proc)
+		require.Same(t, arg.ctr.stages[2], arg.ctr.pendingBat)
+		arg.ctr.pendingBat = nil
+		arg.stageWritten(proc)
+		require.Empty(t, arg.ctr.stagesFull)
 	}
-	require.True(t, arg.ctr.stageReady)
-	arg.takeStagedBatch(proc)
-	require.Same(t, arg.ctr.stages[2], arg.ctr.pendingBat)
-	arg.ctr.pendingBat = nil
-	arg.stageWritten(proc)
-	arg.takeStagedBatch(proc)
-	require.Nil(t, arg.ctr.pendingBat)
-	require.False(t, arg.ctr.stageReady)
 
 	arg.ctr.stageDrain = true
 	arg.takeStagedBatch(proc)

@@ -675,6 +675,7 @@ func (shuffle *Shuffle) stageRows(bucket int, bat *batch.Batch, sels []int64, pr
 		shuffle.ctr.stages[bucket] = stage
 	}
 	defer shuffle.noteStage(bucket)
+	wasFull := stage.RowCount() > 0 && shuffle.stageFull(stage)
 	for i, vec := range stage.Vecs {
 		var err error
 		if sels == nil {
@@ -688,8 +689,8 @@ func (shuffle *Shuffle) stageRows(bucket int, bat *batch.Batch, sels []int64, pr
 		vec.SetSorted(false)
 	}
 	stage.AddRowCount(rows)
-	if shuffle.stageFull(stage) {
-		shuffle.ctr.stageReady = true
+	if !wasFull && shuffle.stageFull(stage) {
+		shuffle.ctr.stagesFull = append(shuffle.ctr.stagesFull, bucket)
 	}
 	return true, nil
 }
@@ -736,34 +737,49 @@ func sameColumns(stage, bat *batch.Batch) bool {
 }
 
 // takeStagedBatch makes the next stage to write the pending batch: one that
-// may not take another small write, or any nonempty one while draining.
-// Buckets are visited round robin, and only after a stage filled or while
-// draining.
+// filled, from the buckets stageRows listed as they filled, or, while
+// draining, any nonempty one, visited round robin. Unchanged stages are not
+// looked at again.
 func (shuffle *Shuffle) takeStagedBatch(proc *process.Process) {
-	if !shuffle.ctr.stageReady && !shuffle.ctr.stageDrain {
-		// No stage has filled since the last look: stages change only when
-		// rows are staged.
+	if len(shuffle.ctr.stagesFull) == 0 && !shuffle.ctr.stageDrain {
 		return
 	}
 	shuffle.releaseClosedStages(proc)
 	shuffle.syncStagedMemory()
 	stages := shuffle.ctr.stages
-	for range len(stages) {
-		bucket := shuffle.ctr.stageCursor
-		if stage := stages[bucket]; stage != nil && stage.RowCount() > 0 &&
-			(shuffle.ctr.stageDrain || shuffle.stageFull(stage)) {
-			shuffle.ctr.stageWriting = bucket
-			shuffle.ctr.pendingBat = stage
-			shuffle.ctr.pendingPosition = bucket
-			shuffle.ctr.pendingOffset = 0
-			shuffle.ctr.pendingWholeBucket = true
+	for len(shuffle.ctr.stagesFull) > 0 {
+		last := len(shuffle.ctr.stagesFull) - 1
+		bucket := shuffle.ctr.stagesFull[last]
+		shuffle.ctr.stagesFull = shuffle.ctr.stagesFull[:last]
+		// A listed stage may have been freed since, its bucket closed.
+		if stage := stages[bucket]; stage != nil && stage.RowCount() > 0 {
+			shuffle.writeStage(bucket)
 			return
 		}
+	}
+	if !shuffle.ctr.stageDrain {
+		return
+	}
+	for range len(stages) {
+		bucket := shuffle.ctr.stageCursor
 		if shuffle.ctr.stageCursor++; shuffle.ctr.stageCursor == len(stages) {
 			shuffle.ctr.stageCursor = 0
 		}
+		if stage := stages[bucket]; stage != nil && stage.RowCount() > 0 {
+			shuffle.writeStage(bucket)
+			return
+		}
 	}
-	shuffle.ctr.stageReady = false
+}
+
+// writeStage makes the stage of bucket the pending batch.
+func (shuffle *Shuffle) writeStage(bucket int) {
+	stage := shuffle.ctr.stages[bucket]
+	shuffle.ctr.stageWriting = bucket
+	shuffle.ctr.pendingBat = stage
+	shuffle.ctr.pendingPosition = bucket
+	shuffle.ctr.pendingOffset = 0
+	shuffle.ctr.pendingWholeBucket = true
 }
 
 // stageWritten empties the stage just written, keeping its vectors' capacity
@@ -830,7 +846,7 @@ func (shuffle *Shuffle) freeStages(proc *process.Process) {
 	shuffle.ctr.stageWriting = -1
 	shuffle.ctr.stageCursor = 0
 	shuffle.ctr.stageDrain = false
-	shuffle.ctr.stageReady = false
+	shuffle.ctr.stagesFull = nil
 	shuffle.ctr.stageClosedSeen = 0
 	shuffle.ctr.childDone = false
 	shuffle.ctr.heldLast = nil
