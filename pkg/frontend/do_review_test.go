@@ -615,8 +615,33 @@ func TestMigrationPreservesReadMinimumWithoutUserVariables(t *testing.T) {
 	require.ErrorIs(t, Migrate(t.Context(), dst, req), moerr.GetOkExpectedNotSafeToStartTransfer())
 }
 
+func TestCharResultCharset(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 51)
+	for _, tc := range []struct {
+		expr, value, charset string
+		collation            uint16
+	}{
+		{"char(255)", "\xff", "binary", 63},
+		{"char(65 using BINARY)", "A", "binary", 63},
+		{"char(255 using BINARY)", "\xff", "binary", 63},
+		{"convert('A' using BINARY)", "A", "binary", 63},
+		{"char(65 using utf8mb4)", "A", "utf8mb4", 33},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			packets := scalarSQL(t, ses, wire, "select "+tc.expr)
+			requireScalarText(t, packets, tc.value)
+			def := parsePrepareColumnDefinition(t, packets[1])
+			require.Equal(t, tc.collation, def.charset)
+			requireScalarText(t, scalarSQL(t, ses, wire, "select charset("+tc.expr+")"), tc.charset)
+		})
+	}
+}
+
 func TestDoUserVariablesSurviveConnectionMigration(t *testing.T) {
 	source, wire := newScalarSQLTestSession(t, 47)
+	scalarSQL(t, source, wire, "set @set_date = cast('2026-12-17' as date)")
+	scalarSQL(t, source, wire, "select cast('2026-12-17' as date), char(255) into @d, @raw")
+	scalarSQL(t, source, wire, "select cast('2026' as year), cast('[1]' as json), cast('12:34:56.123' as time(3)) into @y, @j, @tm")
 	scalarSQL(t, source, wire, "do @x := 7, @source_id := connection_id(), @bin := x'ff00', @n := cast(null as decimal(10,2))")
 	source.SetTenantInfo(getDefaultAccount())
 	sourceRoutine := &Routine{mc: newMigrateController()}
@@ -644,7 +669,18 @@ func TestDoUserVariablesSurviveConnectionMigration(t *testing.T) {
 	requireScalarText(t, scalarSQL(t, dst, dstWire, "select @x"), "7")
 	requireScalarText(t, scalarSQL(t, dst, dstWire, "select @source_id <> connection_id()"), "1")
 	requireScalarText(t, scalarSQL(t, dst, dstWire, "select hex(@bin)"), "FF00")
-	for _, name := range []string{"x", "source_id", "bin", "n"} {
+	requireScalarText(t, scalarSQL(t, dst, dstWire, "select @d"), "2026-12-17")
+	requireScalarText(t, scalarSQL(t, dst, dstWire, "select hex(@raw)"), "FF")
+	requireScalarText(t, scalarSQL(t, dst, dstWire, "select @y"), "2026")
+	requireScalarText(t, scalarSQL(t, dst, dstWire, "select @j"), "[1]")
+	requireScalarText(t, scalarSQL(t, dst, dstWire, "select @tm"), "12:34:56.123")
+	date, err := dst.GetUserDefinedVar("d")
+	require.NoError(t, err)
+	control, err := dst.GetUserDefinedVar("set_date")
+	require.NoError(t, err)
+	require.Equal(t, control.Value, date.Value)
+	require.Equal(t, control.Type, date.Type)
+	for _, name := range []string{"x", "source_id", "bin", "n", "d", "raw"} {
 		want, err := source.GetUserDefinedVar(name)
 		require.NoError(t, err)
 		got, err := dst.GetUserDefinedVar(name)
