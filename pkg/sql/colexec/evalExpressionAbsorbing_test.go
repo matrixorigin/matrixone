@@ -610,6 +610,95 @@ func TestAbsorbingAndSharesEagerLHSAcrossAggregateArguments(t *testing.T) {
 	require.Equal(t, mixedWant, evaluate(input, nil))
 }
 
+func TestAbsorbingRepeatSharesEagerCountAcrossAggregateArguments(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	checkExpressionStorageAfterCleanup(t, proc)
+	x := absorbingStringVector(t, proc, []string{"a", "b", "cc", "c"}, nil)
+	y := absorbingStringVector(t, proc, []string{"dd", "ee", "fff", "ggg"}, nil)
+	z := absorbingStringVector(t, proc, []string{"", "a", "", "bb"}, []bool{true, false, false, false})
+	input := absorbingBatch(x, y, z)
+	t.Cleanup(func() { input.Clean(proc.Mp()) })
+
+	makeCount := func() *plan.Expr {
+		repeat := bindTestFunction(t, proc, "repeat", absorbingCol(types.T_varchar.ToType(), 2), absorbingInt64(2))
+		return bindTestFunction(t, proc, "length", repeat)
+	}
+	makeArgument := func(source int32) *plan.Expr {
+		inner := bindTestFunction(t, proc, "repeat", absorbingCol(types.T_varchar.ToType(), source), absorbingInt64(2))
+		outer := bindTestFunction(t, proc, "repeat", inner, makeCount())
+		return bindTestFunction(t, proc, "length", outer)
+	}
+	exprs := []*plan.Expr{makeArgument(0), makeArgument(1)}
+	executors, slots := shareTestExecutors(t, proc, exprs)
+	countRepeatExecutor := func(root ExpressionExecutor) *FunctionExpressionExecutor {
+		length := root.(*FunctionExpressionExecutor)
+		outer := length.parameterExecutor[0].(*FunctionExpressionExecutor)
+		countLength := outer.parameterExecutor[1].(*FunctionExpressionExecutor)
+		return countLength.parameterExecutor[0].(*FunctionExpressionExecutor)
+	}
+	calls := []*int{absorbingCountEval(countRepeatExecutor(executors[0])), absorbingCountEval(countRepeatExecutor(executors[1]))}
+	shared := ShareCommonSubexpressions(exprs, slots)
+	for _, executor := range executors {
+		t.Cleanup(executor.Free)
+	}
+	shared.Specialize(FuseDecimalAggregateArgument)
+	for i, root := range exprs {
+		executors[i] = FuseDecimalAggregateArgument(root, executors[i])
+	}
+
+	evaluate := func(input *batch.Batch, selection *bitmap.Bitmap) [][]string {
+		out := make([][]string, len(executors))
+		for i, executor := range executors {
+			vec, err := executor.Eval(proc, []*batch.Batch{input}, selection)
+			require.NoError(t, err)
+			for row := 0; row < input.RowCount(); row++ {
+				if vec.IsNull(uint64(row)) {
+					out[i] = append(out[i], "NULL")
+					continue
+				}
+				r := row
+				if vec.IsConst() {
+					r = 0
+				}
+				out[i] = append(out[i], vec.RowToString(r))
+			}
+		}
+		return out
+	}
+	totalCalls := func() int { return *calls[0] + *calls[1] }
+	mixedWant := [][]string{{"NULL", "4", "0", "8"}, {"NULL", "8", "0", "24"}}
+	shared.NewBatch()
+	require.Equal(t, mixedWant, evaluate(input, nil))
+	require.Equal(t, 1, totalCalls(), "the eager outer count must be constructed once across both aggregate arguments")
+	require.NotNil(t, shared)
+	require.Len(t, shared.states, 1)
+
+	// A second reader reuses the count memo; a new batch evaluates it once more.
+	require.Equal(t, mixedWant, evaluate(input, nil))
+	require.Equal(t, 1, totalCalls())
+	zeroInput := absorbingBatch(
+		absorbingStringVector(t, proc, []string{"a", "b", "cc", "c"}, nil),
+		absorbingStringVector(t, proc, []string{"dd", "ee", "fff", "ggg"}, nil),
+		absorbingStringVector(t, proc, []string{"", "", "", ""}, nil),
+	)
+	t.Cleanup(func() { zeroInput.Clean(proc.Mp()) })
+	shared.NewBatch()
+	require.Equal(t, [][]string{{"0", "0", "0", "0"}, {"0", "0", "0", "0"}}, evaluate(zeroInput, nil))
+	require.Equal(t, 2, totalCalls(), "all-zero counts still evaluate their shared count once per batch")
+
+	shared.NewBatch()
+	selection := boolSelection([]bool{false, false, true, false})
+	require.Equal(t, [][]string{{"NULL", "NULL", "0", "NULL"}, {"NULL", "NULL", "0", "NULL"}}, evaluate(input, selection))
+	require.Equal(t, 3, totalCalls())
+
+	for _, executor := range executors {
+		executor.ResetForNextQuery()
+	}
+	shared.ResetForNextQuery()
+	shared.NewBatch()
+	require.Equal(t, mixedWant, evaluate(input, nil))
+}
+
 func TestAbsorbingSharingKeepsConditionalDescendantsLazy(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	checkExpressionStorageAfterCleanup(t, proc)
@@ -651,6 +740,20 @@ func TestAbsorbingSharingKeepsConditionalDescendantsLazy(t *testing.T) {
 	one := bindTestFunction(t, proc, "repeat", nested(), absorbingInt64(1))
 	executors, slots = shareTestExecutors(t, proc, []*plan.Expr{zero, one})
 	shared = ShareCommonSubexpressions([]*plan.Expr{zero, one}, slots)
+	for _, executor := range executors {
+		t.Cleanup(executor.Free)
+	}
+	require.Nil(t, shared)
+
+	// An outer count below a conditional ancestor is not an eager occurrence.
+	makeOuter := func() *plan.Expr {
+		count := bindTestFunction(t, proc, "length", nested())
+		return bindTestFunction(t, proc, "repeat", nested(), count)
+	}
+	conditional = bindTestFunction(t, proc, "coalesce", absorbingCol(types.T_varchar.ToType(), 0), makeOuter())
+	eager = makeOuter()
+	executors, slots = shareTestExecutors(t, proc, []*plan.Expr{conditional, eager})
+	shared = ShareCommonSubexpressions([]*plan.Expr{conditional, eager}, slots)
 	for _, executor := range executors {
 		t.Cleanup(executor.Free)
 	}
