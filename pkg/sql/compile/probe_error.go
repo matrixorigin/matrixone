@@ -67,7 +67,8 @@ type heldProbeError struct {
 }
 
 // newProbeErrors returns nil when no join of the scope can skip an input of the
-// scope. Call release after the scope's run.
+// scope, or when an error must not wait. Call it before the pre-scopes start, and
+// release after the scope's run.
 func newProbeErrors(s *Scope) *probeErrors {
 	// A scope with clones runs copies of its operators, and a lazy scope starts
 	// its branches itself.
@@ -76,7 +77,9 @@ func newProbeErrors(s *Scope) *probeErrors {
 	}
 	p := &probeErrors{cancel: s.cancelMergeSiblingsOnError}
 	p.collect(s.RootOp, s.Proc.Reg.MergeReceivers, nil)
-	if len(p.edges) == 0 {
+	// Checked for all pre-scopes together: a shuffle feeder that reads the sink
+	// hangs below one of the scopes that it feeds.
+	if len(p.edges) == 0 || slices.ContainsFunc(s.PreScopes, readsLiveSink) {
 		return nil
 	}
 	p.decisions = make([]probeDecision, len(p.joins))
@@ -131,7 +134,7 @@ func (p *probeErrors) hold(pre *Scope, err error) bool {
 		return false
 	}
 	conn, ok := pre.RootOp.(*connector.Connector)
-	if !ok || len(p.edges[conn.Reg]) == 0 || readsLiveSink(pre) {
+	if !ok || len(p.edges[conn.Reg]) == 0 {
 		return false
 	}
 	p.mu.Lock()

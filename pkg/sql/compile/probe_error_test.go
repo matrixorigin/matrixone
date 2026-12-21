@@ -316,13 +316,13 @@ func TestNewProbeErrors(t *testing.T) {
 		{mergecte.NewArgument(), false},
 		{mergerecursive.NewArgument(), false},
 	} {
-		direct := feeding(regs[1])
-		direct.RootOp.GetOperatorBase().AppendChild(tc.source)
-		nested := feeding(regs[1])
-		nested.PreScopes = []*Scope{{RootOp: tc.source}}
-		require.Equal(t, tc.held, p.hold(direct, bad), "%T", tc.source)
-		require.Equal(t, tc.held, p.hold(nested, bad), "%T below a pre-scope", tc.source)
+		// The scope that reads the sink is not the one that fails.
+		s.PreScopes = []*Scope{feeding(regs[1]), {RootOp: tc.source}}
+		require.Equal(t, tc.held, newProbeErrors(s) != nil, "%T", tc.source)
+		s.PreScopes = []*Scope{feeding(regs[1]), {PreScopes: s.PreScopes[1:]}}
+		require.Equal(t, tc.held, newProbeErrors(s) != nil, "%T below a pre-scope", tc.source)
 	}
+	s.PreScopes = nil
 
 	require.Nil(t, newProbeErrors(scope(merge.NewArgument())), "no join")
 	left, mark, shuffled := newProbeErrorJoin(true).(*hashjoin.HashJoin), newProbeErrorJoin(true).(*hashjoin.HashJoin), newProbeErrorJoin(true).(*hashjoin.HashJoin)
