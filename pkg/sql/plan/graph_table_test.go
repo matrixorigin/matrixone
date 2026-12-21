@@ -384,6 +384,140 @@ func TestGraphTablePathLength(t *testing.T) {
 	}
 }
 
+// A search for shortest paths is a recursive CTE that keeps the first row of
+// every pair of ends.
+func TestGraphTableAnyShortestPlan(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL, graphReportsDDL, graphPersonDDL, graphCompanyDDL, graphOwnsDDL, graphHoldsDDL,
+		"create table pgq_full (id bigint primary key, src bigint not null, dst bigint not null)")
+	registerGraph(t, compiler, graphSplitDecl)
+	registerGraph(t, compiler, graphOwnershipDecl)
+	search := func(graph, match string) (*pb.Query, *pb.Node) {
+		p, err := buildGraphPlan(t, compiler, "select * from graph_table("+graph+" match "+match+")")
+		require.NoError(t, err, match)
+		var found []*pb.Node
+		for _, node := range reachableNodes(p.GetQuery()) {
+			if node.NodeType == pb.Node_RECURSIVE_CTE {
+				found = append(found, node)
+			}
+		}
+		require.Len(t, found, 1, match)
+		return p.GetQuery(), found[0]
+	}
+	// The start, the vertex, and no phase for a lower bound of zero.
+	_, cte := search("split_graph", "p = any shortest (a)-[is reports_to]->*(b) columns (a.name as a, b.name as b, path_length(p) as n)")
+	require.True(t, cte.RecursiveUnionDistinct)
+	require.Len(t, cte.RecursiveDedupKey, 2)
+	require.Len(t, cte.SourceStep, 2)
+	// A lower bound adds the phase, and each direction its own member.
+	_, cte = search("split_graph", "p = any shortest (a)-[is reports_to]-+(b) columns (a.name as a, b.name as b, path_length(p) as n)")
+	require.Len(t, cte.RecursiveDedupKey, 3)
+	require.Len(t, cte.SourceStep, 3)
+	// Persons and companies: the start, the table, the key of each, the phase.
+	q, cte := search("ownership", "any shortest (a is human)-[is owns]->+(b) columns (a.name as a, b.name as b)")
+	require.Len(t, cte.RecursiveDedupKey, 5)
+	// owns from a person, holds from a company, but no edge back to a person.
+	require.Len(t, cte.SourceStep, 3)
+	require.Zero(t, countNodes(q, pb.Node_UNION_ALL))
+
+	// A path of at least one edge starts with the edges that leave the start, if
+	// they are of one table. Otherwise the search starts with the vertices.
+	anchor := func(graph, match string) (joins int) {
+		q, cte := search(graph, match+" columns (a.name as a, b.name as b)")
+		var visit func(id int32)
+		visit = func(id int32) {
+			if q.Nodes[id].NodeType == pb.Node_JOIN {
+				joins++
+			}
+			for _, child := range q.Nodes[id].Children {
+				visit(child)
+			}
+		}
+		visit(q.Steps[cte.SourceStep[0]])
+		return joins
+	}
+	require.Equal(t, 1, anchor("split_graph", "any shortest (a)-[is reports_to]->+(b)"))
+	require.Equal(t, 1, anchor("split_graph", "any shortest (a)<-[is reports_to]-{2,}(b)"))
+	require.Equal(t, 1, anchor("ownership", "any shortest (a is human)-[is owns]->+(b)"))
+	require.Equal(t, 0, anchor("split_graph", "any shortest (a)-[is reports_to]->*(b)"))
+	require.Equal(t, 0, anchor("split_graph", "any shortest (a)-[is reports_to]->{,3}(b)"))
+	require.Equal(t, 0, anchor("split_graph", "any shortest (a)-[is reports_to]-+(b)"))
+
+	// An edge that is the row of the vertex it leaves needs no scan of its own:
+	// one for each of the anchor, the member, and the two ends of the branch.
+	registerGraph(t, compiler, graphOrgDecl)
+	for match, scans := range map[string]int{
+		"any shortest (a)-[is reports_to]->+(b)": 4,
+		"any shortest (a)-[is reports_to]->*(b)": 4,
+		"any shortest (a)<-[is reports_to]-+(b)": 6,
+	} {
+		q, _ := search("org_graph", match+" columns (a.name as a, b.name as b)")
+		require.Equal(t, scans, countNodes(q, pb.Node_TABLE_SCAN), match)
+	}
+
+	// Edges without a target are filtered, if there can be any.
+	registerGraph(t, compiler, `create property graph full_graph
+		vertex tables (pgq_employee as people key (id) label person properties (name))
+		edge tables (pgq_full as reports key (id) source key (src) references people (id)
+			destination key (dst) references people (id) label reports_to no properties)`)
+	for graph, filtered := range map[string]int{"split_graph": 2, "full_graph": 0} {
+		for _, quantifier := range []string{"+", "{2,3}"} {
+			q, _ := search(graph, "any shortest (a where a.name = 'x')-[is reports_to]->"+quantifier+"(b) columns (a.name as a, b.name as b)")
+			found := 0
+			for _, node := range reachableNodes(q) {
+				if node.NodeType == pb.Node_TABLE_SCAN && node.TableDef.Name != "pgq_employee" && len(node.FilterList) > 0 {
+					found++
+				}
+			}
+			require.Equal(t, filtered, found, graph+quantifier)
+		}
+	}
+
+	// Predicates on the start alone also filter the scan the search starts from.
+	starts := func(match string) (filtered int) {
+		q, _ := search("split_graph", match+" columns (a.name as a, b.name as b)")
+		for _, node := range reachableNodes(q) {
+			if node.NodeType == pb.Node_TABLE_SCAN && node.TableDef.Name == "pgq_employee" && len(node.FilterList) > 0 {
+				filtered++
+			}
+		}
+		return filtered
+	}
+	require.Equal(t, 2, starts("any shortest (a where a.name = 'x')-[is reports_to]->*(b)"))
+	require.Equal(t, 2, starts("any shortest (a)-[is reports_to]->*(b) where a.name = 'x'"))
+	require.Equal(t, 3, starts("any shortest (a)-[is reports_to]->*(b) where (a.name = 'x' and b.name = 'y')"))
+	require.Equal(t, 1, starts("any shortest (a)-[is reports_to]->*(b) where b.name = 'y'"))
+	require.Equal(t, 2, starts("any shortest (a where a.name = 'x')-[is reports_to]->+(b)"))
+	// A volatile function and a subquery are evaluated once, at the start.
+	require.Equal(t, 1, starts("any shortest (a where rand() < 0.5 and a.name = 'x')-[is reports_to]->+(b)"))
+	require.Equal(t, 1, starts("any shortest (a where rand() < 0.5 and a.name = 'x')-[is reports_to]-+(b)"))
+	require.Equal(t, 1, starts("any shortest (a where rand() < 0.5 and a.name = 'x')-[is reports_to]->*(b)"))
+	require.Equal(t, 2, starts("any shortest (a)-[is reports_to]->*(b) where rand() < 0.5 and b.name <> 'y'"))
+	for _, where := range []string{
+		"any shortest (a where a.name in (select name from pgq_person limit 10))-[is reports_to]->*(b)",
+		"any shortest (a)-[is reports_to]->*(b) where a.name in (select name from pgq_person limit 10) and b.name <> 'y'",
+	} {
+		q, cte := search("split_graph", where+" columns (a.name as a, b.name as b)")
+		persons := 0
+		for _, node := range reachableNodes(q) {
+			if node.NodeType == pb.Node_TABLE_SCAN && node.TableDef.Name == "pgq_person" {
+				persons++
+			}
+		}
+		require.Equal(t, 1, persons, where)
+		// The anchor, the first source of the recursion, reads it.
+		inAnchor := false
+		var visit func(id int32)
+		visit = func(id int32) {
+			inAnchor = inAnchor || q.Nodes[id].NodeType == pb.Node_TABLE_SCAN && q.Nodes[id].TableDef.Name == "pgq_person"
+			for _, child := range q.Nodes[id].Children {
+				visit(child)
+			}
+		}
+		visit(q.Steps[cte.SourceStep[0]])
+		require.True(t, inAnchor, where)
+	}
+}
+
 // The predicate of a quantified edge is checked like a WHERE clause, also when
 // only walks without an edge can match and no branch evaluates it.
 func TestGraphTableQuantifiedPredicateIsBound(t *testing.T) {
@@ -411,6 +545,9 @@ func TestGraphTableQuantifiedPredicateIsBound(t *testing.T) {
 			require.Error(t, matched)
 			_, unmatched := plan("e is owns where "+predicate, "human")
 			require.EqualError(t, unmatched, matched.Error())
+			// No edge leaves a company, so this search has no step.
+			_, err := buildGraphPlan(t, compiler, "select * from graph_table(estate match any shortest (a is firm)-[e is owns where "+predicate+"]->*(b is firm) columns (a.name as a, b.name as b))")
+			require.EqualError(t, err, matched.Error())
 		})
 	}
 	for _, edge := range []string{
@@ -592,9 +729,18 @@ func TestGraphTableRejectsInvalidPatterns(t *testing.T) {
 		{"unbounded quantifier of a later path", "select * from graph_table(org_graph match (a), (a)-[is reports_to]->*(b) columns (b.name as n))", "quantifier * without an upper bound"},
 		{"non-local element predicate across paths", "select * from graph_table(org_graph match (a), (b where b.name = a.name) columns (b.name as n))", "another element's variable a"},
 		{"vertex and edge variable across paths", "select * from graph_table(org_graph match (a)-[e is reports_to]->(b), (e) columns (b.name as n))", "both a vertex and an edge"},
-		{"unbounded quantifier", "select * from graph_table(org_graph match (a)-[is reports_to]->+(b) columns (b.name as n))", "quantifier + without an upper bound"},
+		{"unbounded quantifier", "select * from graph_table(org_graph match (a)-[is reports_to]->+(b) columns (b.name as n))", "quantifier + without an upper bound needs ANY SHORTEST"},
 		{"quantifier without an upper bound", "select * from graph_table(org_graph match (a)-[is reports_to]->{2,}(b) columns (b.name as n))", "quantifier {2,} without an upper bound"},
 		{"quantifier above the limit", "select * from graph_table(org_graph match (a)-[is reports_to]->{1,11}(b) columns (b.name as n))", "quantifier {1,11}: the upper bound must be at most 10"},
+		{"reversed bounds of a search", "select * from graph_table(org_graph match any shortest (a)-[is reports_to]->{3,2}(b) columns (b.name as n))", "quantifier {3,2}: the upper bound must be at least 1 and at least the lower bound"},
+		{"search with a lower bound above the limit", "select * from graph_table(org_graph match any shortest (a)-[is reports_to]->{11,}(b) columns (b.name as n))", "quantifier {11,}: the lower bound must be at most 10 in ANY SHORTEST"},
+		{"search with both bounds above the limit", "select * from graph_table(org_graph match any shortest (a)-[is reports_to]->{11,20}(b) columns (b.name as n))", "quantifier {11,20}: the lower bound must be at most 10 in ANY SHORTEST"},
+		{"search with a huge lower bound", "select * from graph_table(org_graph match any shortest (a)-[is reports_to]-{1000000000,}(b) columns (b.name as n))", "the lower bound must be at most 10 in ANY SHORTEST"},
+		{"search without a quantifier", "select * from graph_table(org_graph match any shortest (a)-[is reports_to]->(b) columns (b.name as n))", "ANY SHORTEST over anything but one quantified edge pattern"},
+		{"search over two hops", "select * from graph_table(org_graph match any shortest (a)-[is reports_to]->*(b)-[is reports_to]->(c) columns (b.name as n))", "ANY SHORTEST over anything but one quantified edge pattern"},
+		{"search over a vertex", "select * from graph_table(org_graph match any shortest (a) columns (a.name as n))", "ANY SHORTEST over anything but one quantified edge pattern"},
+		{"subquery on the edge of a search", "select * from graph_table(org_graph match any shortest (a)-[e is reports_to where exists (select 1)]->*(b) columns (b.name as n))", "subquery in the predicate of a quantified edge pattern"},
+		{"edge of a search in COLUMNS", "select * from graph_table(org_graph match any shortest (a)-[e is reports_to]->*(b) columns (e.id as n))", "reference to e outside its quantified edge pattern"},
 		{"reversed quantifier", "select * from graph_table(org_graph match (a)-[is reports_to]->{3,2}(b) columns (b.name as n))", "quantifier {3,2}: the upper bound must be at least 1 and at least the lower bound"},
 		{"quantifier of zero", "select * from graph_table(org_graph match (a)-[is reports_to]->{0}(b) columns (b.name as n))", "quantifier {0}: the upper bound must be at least 1"},
 		{"repeated edge in COLUMNS", "select * from graph_table(org_graph match (a)-[e is reports_to]->{1,2}(b) columns (e.id as n))", "reference to e outside its quantified edge pattern"},
@@ -707,5 +853,31 @@ func TestGraphTableIdentifierCase(t *testing.T) {
 			// "Acct" is read, not the "acct" beside it.
 			require.Equal(t, []string{"Acct"}, scanned(sql, mode), "%s (mode %d)", sql, mode)
 		}
+	}
+}
+
+// A search checks a vertex when it leaves it only if the edge key keeps its
+// value in the type of the vertex key.
+func TestGraphKeyKept(t *testing.T) {
+	typ := func(oid types.T, width, scale int32) Type { return Type{Id: int32(oid), Width: width, Scale: scale} }
+	for _, tc := range []struct {
+		from, to Type
+		kept     bool
+	}{
+		{typ(types.T_int64, 64, 0), typ(types.T_int64, 64, 0), true},
+		{typ(types.T_int32, 32, 0), typ(types.T_int64, 64, 0), true},
+		{typ(types.T_uint32, 32, 0), typ(types.T_int64, 64, 0), true},
+		{typ(types.T_uint16, 16, 0), typ(types.T_uint64, 64, 0), true},
+		{typ(types.T_varchar, 16, 0), typ(types.T_varchar, 16, 0), true},
+		{typ(types.T_int64, 64, 0), typ(types.T_int32, 32, 0), false},
+		{typ(types.T_uint64, 64, 0), typ(types.T_int64, 64, 0), false},
+		{typ(types.T_int32, 32, 0), typ(types.T_uint64, 64, 0), false},
+		{typ(types.T_float64, 64, 0), typ(types.T_int64, 64, 0), false},
+		{typ(types.T_int64, 64, 0), typ(types.T_float64, 64, 0), false},
+		{typ(types.T_decimal64, 10, 2), typ(types.T_decimal64, 10, 1), false},
+		{typ(types.T_varchar, 32, 0), typ(types.T_varchar, 16, 0), false},
+		{typ(types.T_char, 16, 0), typ(types.T_varchar, 16, 0), false},
+	} {
+		require.Equal(t, tc.kept, graphKeyKept(tc.from, tc.to), "%v -> %v", tc.from, tc.to)
 	}
 }

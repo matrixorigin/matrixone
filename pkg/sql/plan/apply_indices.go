@@ -1295,6 +1295,14 @@ func containsVolatileFunctionImpl(expr *plan.Expr, allowCandidateAccessIntegerPo
 		if ok && allowCandidateAccessIntegerPolicy && isTemporalIntegerPolicyCast(expr) {
 			unstable, known := function.GetFunctionValueUnstableByID(overloadID)
 			stablePolicy = known && !unstable && !overload.HasRowScopedDiagnostics() && !overload.IsRealTimeRelated()
+		} else if ok && allowCandidateAccessIntegerPolicy && validMySQLSpecialDisplayCall(exprImpl.F) {
+			// The ENUM/SET label display of an operand under its own
+			// declaration maps every ordinal the type admits to its label,
+			// with no session input, clock or diagnostic (#35440). Its legacy
+			// real-time flag keeps folding and cross-execution reuse off;
+			// this lift only moves the call within one execution.
+			unstable, known := function.GetFunctionValueUnstableByID(overloadID)
+			stablePolicy = known && !unstable && !overload.HasRowScopedDiagnostics()
 		}
 		if !ok || (overload.CannotFold() && !stablePolicy) || function.IsTemporalTextDiagnosticCall(expr) {
 			return true

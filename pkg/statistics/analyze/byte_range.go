@@ -158,9 +158,10 @@ func (s *ByteRangeSampler) Distribution(population uint64) *statsinfo.ByteRangeD
 // bounds, truncating a value to 64 bytes preserves membership, including edge
 // equality. This does not extend to strict lower or inclusive upper bounds.
 // The uncertainty margin models uniform row sampling at the analyzed snapshot;
-// it is not a guarantee against stale statistics or adversarial seeded data.
+// it is not a guarantee against stale statistics or adversarial seeded data. A
+// sample of the blocks has no such margin, so it gives no bound.
 func ByteRangeUpper(d *statsinfo.ByteRangeDistribution, lower, upper []byte) (float64, bool) {
-	if d == nil || d.Version != ByteRangeVersion || d.PopulationRows == 0 || d.SampleRows == 0 || d.SampleRows > byteRangeColumnSlots || d.SampleRows > d.PopulationRows || len(d.Values) > int(d.SampleRows) || len(lower) > ByteRangeValueBytes || len(upper) > ByteRangeValueBytes || bytes.Compare(lower, upper) >= 0 || d.CompleteSample && d.SampleRows != d.PopulationRows {
+	if d == nil || d.Version != ByteRangeVersion || d.PopulationRows == 0 || d.SampleRows == 0 || d.SampleRows > byteRangeColumnSlots || d.SampleRows > d.PopulationRows || len(d.Values) > int(d.SampleRows) || len(lower) > ByteRangeValueBytes || len(upper) > ByteRangeValueBytes || bytes.Compare(lower, upper) >= 0 || d.CompleteSample && d.SampleRows != d.PopulationRows || d.BlockSample {
 		return 0, false
 	}
 	for i, v := range d.Values {

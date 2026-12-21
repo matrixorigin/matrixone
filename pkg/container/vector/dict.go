@@ -709,6 +709,8 @@ func dictGather[T any](dst []byte, w *Vector, rs dictRows) {
 		for i, r := range rs.sels {
 			out[i] = table[codes[r]]
 		}
+	case rs.mask != nil && 2*len(out) >= rs.rows:
+		dictGatherDense(out, &table, codes, rs.mask, rs.rows)
 	case rs.mask != nil:
 		words := maskWords(rs.mask, rs.rows)
 		mr := newMaskReader(rs.mask)
@@ -728,6 +730,52 @@ func dictGather[T any](dst []byte, w *Vector, rs dictRows) {
 	default:
 		for i, c := range codes[rs.start:rs.end] {
 			out[i] = table[c]
+		}
+	}
+}
+
+// dictGatherDense writes into out, in order, table[codes[r]] for every row
+// r below rows set in mask, a selection of at least half the rows; out has
+// exactly one slot per selected row.
+//
+// A filter that keeps most rows leaves words with a few holes: only a quarter
+// of the words of a 98% selection are full. A word is therefore written row
+// by row without a branch: every row's value is stored at the next slot, and
+// the slot advances by the row's mask bit, so a rejected row is overwritten
+// by the next selected one. The stores stay inside the 64 slots from the
+// word's first, which must be inside out; the slot past the word's last
+// selected row is the next word's or a later row's, and is rewritten before
+// the gather ends. A full word takes a plain loop; a word too close to the
+// end of out visits its set bits.
+func dictGatherDense[T any](out []T, table *[256]T, codes []uint8, mask *bitmap.Bitmap, rows int) {
+	words := maskWords(mask, rows)
+	mr := newMaskReader(mask)
+	k := 0
+	for i := 0; i < words; i++ {
+		word := selectedWord(&mr, i, rows)
+		base := 64 * i
+		if base+64 <= len(codes) && k+64 <= len(out) {
+			src := (*[64]uint8)(codes[base : base+64])
+			d := (*[64]T)(out[k : k+64])
+			if word == ^uint64(0) {
+				for j := range d {
+					d[j] = table[src[j]]
+				}
+				k += 64
+				continue
+			}
+			// word is not full, so n stays below 64 and n&63 == n.
+			n := 0
+			for j := range src {
+				d[n&63] = table[src[j]]
+				n += int(word>>uint(j)) & 1
+			}
+			k += n
+			continue
+		}
+		for ; word != 0; word &= word - 1 {
+			out[k] = table[codes[base+bits.TrailingZeros64(word)]]
+			k++
 		}
 	}
 }

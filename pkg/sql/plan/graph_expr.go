@@ -80,6 +80,7 @@ type graphExprRewriter struct {
 	// Constructs outside any subquery, which need the union of branches.
 	sawAggregate, sawWindow, sawMatchNumber bool
 	sawSubquery                             bool
+	sawVolatile                             bool // a function that can change between calls
 }
 
 // hide declares a table name in a subquery block. It shadows a graph variable
@@ -288,6 +289,7 @@ func (r *graphExprRewriter) funcExpr(f *tree.FuncExpr) (tree.Expr, error) {
 	case graphFunctions[name]:
 		return nil, moerr.NewNotSupportedf(r.ctx, "GRAPH_TABLE graph function %s", tree.String(f, dialect.MYSQL))
 	}
+	r.sawVolatile = r.sawVolatile || name == "" || function.GetFunctionIsVolatileOrRealTimeRelatedByName(name)
 	// The binder treats an aggregate with OVER as a window function.
 	window := f.WindowSpec != nil || (name != "" && function.GetFunctionIsWinFunByName(name) && !function.GetFunctionIsAggregateByName(name))
 	if len(r.shadow) == 0 {

@@ -15,6 +15,7 @@
 package embed
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"sync"
@@ -29,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
@@ -74,16 +76,13 @@ func TestSQLTaskOwnershipUpgradeFromReleasedCatalog(t *testing.T) {
 	db := recoverySQLClient(t, cn)
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	require.Eventually(t, func() bool {
-		rows, err := db.QueryContext(ctx, "show tasks")
-		if err != nil {
-			return false
-		}
-		defer rows.Close()
-		for rows.Next() {
-		}
-		return rows.Err() == nil
-	}, 30*time.Second, 100*time.Millisecond)
+	waitReady := func(ctx context.Context, db *sql.DB) {
+		t.Helper()
+		readyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		require.NoError(t, testutil.WaitSQLTaskReady(readyCtx, db))
+	}
+	waitReady(ctx, db)
 	for _, statement := range []string{
 		"create database task_upgrade",
 		"use task_upgrade",
@@ -220,6 +219,7 @@ func TestSQLTaskOwnershipUpgradeFromReleasedCatalog(t *testing.T) {
 			require.NoError(t, db.QueryRowContext(ctx, "select count(*) from mo_task.sql_task_run where task_name='existing_task' and status='SUCCESS'").Scan(&count))
 			require.Equal(t, 1+generation, count, "restart must preserve history without repeating the SQL body")
 			if generation == 0 {
+				waitReady(ctx, db)
 				_, err = db.ExecContext(ctx, "execute task existing_task")
 				require.ErrorContains(t, err, "already running")
 				_, err = db.ExecContext(ctx, fmt.Sprintf("alter task existing_task reset runs %d force", oldRunID))

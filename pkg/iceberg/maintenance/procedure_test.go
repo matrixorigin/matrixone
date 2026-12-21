@@ -48,6 +48,46 @@ func TestParseProcedureCalls(t *testing.T) {
 	require.Equal(t, "3", call.Options["retain_last"])
 }
 
+func TestParseProcedureCallOptionCompatibility(t *testing.T) {
+	const target = "ksa_gold.sales.orders"
+	call, err := ParseProcedureCall(ProcedureRewriteDataFiles, target, ` Ref = main, Ref = 'Audit', Flavor = "Compaction=Full", , =ignored `)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"ref": "Audit", "flavor": "Compaction=Full"}, call.Options)
+
+	call, err = ParseProcedureCall(ProcedureRewriteManifests, target, "Ref=")
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"ref": ""}, call.Options)
+	require.Equal(t, "main", TargetRef(call.Options))
+
+	call, err = ParseProcedureCall(ProcedureRewriteManifests, target, "")
+	require.NoError(t, err)
+	require.Nil(t, call.Options)
+}
+
+func TestParseProcedureCallRejectsInvalidOptionKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name, procedure, options string
+		operation                Operation
+		key, message             string
+	}{
+		{"rewrite_conflict", ProcedureRewriteDataFiles, "ref=Private,Ref=", OperationRewriteDataFiles, "ref", "Conflicting spellings"},
+		{"rewrite_conflict_reversed", ProcedureRewriteDataFiles, "Ref=,ref=Private", OperationRewriteDataFiles, "ref", "Conflicting spellings"},
+		{"expire_conflict", ProcedureExpireSnapshots, "Retain_Last=Private,retain_last=4", OperationExpireSnapshots, "retain_last", "Conflicting spellings"},
+		{"manifest_expire_option", ProcedureRewriteManifests, "Retain_Last=Private", OperationRewriteManifests, "retain_last", "Unknown"},
+		{"expire_misspelling", ProcedureExpireSnapshots, "Retain_Lsat=", OperationExpireSnapshots, "retain_lsat", "Unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseProcedureCall(tc.procedure, "ksa_gold.sales.orders", tc.options)
+			var configErr *api.IcebergError
+			require.ErrorAs(t, err, &configErr)
+			require.Equal(t, api.ErrConfigInvalid, configErr.Code)
+			require.Equal(t, map[string]string{"operation": string(tc.operation), "option": tc.key}, configErr.Fields)
+			require.Contains(t, configErr.Message, tc.message)
+			require.NotContains(t, err.Error(), "Private")
+		})
+	}
+}
+
 func TestParseTargetIdentifier(t *testing.T) {
 	target, err := ParseTargetIdentifier("ksa_gold.sales.orders")
 	require.NoError(t, err)
