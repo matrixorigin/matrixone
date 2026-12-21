@@ -64,7 +64,8 @@ func (c *cursor) openRecursive() (*recursiveCursor, error) {
 	}
 	var err error
 	state.kernel, err = openKernel(r.proc, func(p *process.Process, ports []*DemandInput) (vm.Operator, error) {
-		op := mergecte.NewArgument().WithNodeCnt(len(n.SourceStep) - 1).WithDistinct(n.RecursiveUnionDistinct)
+		op := mergecte.NewArgument().WithNodeCnt(len(n.SourceStep) - 1).WithDistinct(n.RecursiveUnionDistinct).
+			WithDedupKeys(n.RecursiveDedupKey)
 		op.SetAnalyzeControl(int(n.NodeId), false)
 		for _, port := range ports {
 			port.SetIdx(int(n.NodeId))

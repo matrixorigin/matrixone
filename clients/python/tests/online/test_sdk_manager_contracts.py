@@ -613,3 +613,149 @@ async def test_mapped_load_targets_its_schema(client, async_client, kind, server
         client.execute('DROP TABLE IF EXISTS ' + table)
         client.execute('DROP DATABASE IF EXISTS ' + database)
         source.unlink(missing_ok=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async'])
+async def test_branch_merge_and_pick_outside_session(client, async_client, kind):
+    owner = client if kind == 'sync' else async_client
+    src, dst = name('pick_src_'), name('pick_dst_')
+    try:
+        for table in (src, dst):
+            client.execute(f'CREATE TABLE {table}(id INT PRIMARY KEY, v INT)')
+        client.execute(f'INSERT INTO {src} VALUES (1,10),(2,20)')
+        client.execute(f'INSERT INTO {dst} VALUES (1,1)')
+        await resolve(owner.branch.merge_table(src, dst, 'accept'))
+        client.execute(f'INSERT INTO {src} VALUES (3,30),(4,40)')
+        await resolve(owner.branch.pick(src, dst, [3]))
+        assert client.execute(f'SELECT * FROM {dst} ORDER BY id').rows == [(1, 10), (2, 20), (3, 30)]
+
+        class DisplayInt(int):
+            def __str__(self):
+                return '1.00'
+
+        client.execute(f'UPDATE {dst} SET v=0')
+        await resolve(owner.branch.pick(src, dst, [DisplayInt(2)], 'accept'))
+        assert client.execute(f'SELECT * FROM {dst} ORDER BY id').rows == [(1, 0), (2, 20), (3, 0)]
+        assert (await resolve(owner.execute('SELECT 1'))).scalar() == 1
+    finally:
+        for table in (src, dst):
+            client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async'])
+async def test_computed_predicate_preserves_write_scope(client, async_client, kind):
+    owner = client if kind == 'sync' else async_client
+    table = name('computed_scope_')
+
+    class Flags(sa.orm.declarative_base()):
+        __tablename__ = table
+        id = sa.Column(sa.Integer, primary_key=True)
+        x = sa.Column(sa.Integer)
+        y = sa.Column(sa.Integer)
+        marked = sa.Column(sa.Integer)
+        active = sa.orm.column_property(sa.or_(x == 1, y == 1))
+
+    def inactive():
+        return owner.query(Flags).filter_by(active=False)
+
+    client.execute(f'CREATE TABLE {table}(id INT PRIMARY KEY, x INT, y INT, marked INT)')
+    try:
+        client.execute(f'INSERT INTO {table} VALUES (1,1,0,0),(2,0,1,0),(3,0,0,0),(4,1,1,0),(5,NULL,0,0)')
+        assert [r.id for r in await resolve(inactive().all())] == [3]
+        await resolve(inactive().update(marked=1).execute())
+        assert client.execute(f'SELECT id, marked FROM {table} ORDER BY id').rows == [
+            (1, 0), (2, 0), (3, 1), (4, 0), (5, 0)
+        ]
+        await resolve(inactive().delete())
+        assert client.execute(f'SELECT id FROM {table} ORDER BY id').rows == [(1,), (2,), (4,), (5,)]
+    finally:
+        client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async'])
+async def test_pick_string_keys_preserve_exact_values(client, async_client, kind):
+    owner = client if kind == 'sync' else async_client
+    src, dst = name('pick_src_'), name('pick_dst_')
+    keys = [r'c:\new', "O'Reilly", 'trailing\\', '1.119', '1.12', '1.11 9', '1.1+19', '1.119+']
+    try:
+        for table in (src, dst):
+            client.execute(f'CREATE TABLE {table}(k VARCHAR(80) PRIMARY KEY, v INT)')
+        for i, key in enumerate(keys + ['c:new', 'c:\new', 'trailing']):
+            client.execute(f'INSERT INTO {src} VALUES (?, ?)', (key, i))
+        await resolve(owner.branch.pick(src, dst, keys))
+        assert client.execute(f'SELECT k FROM {dst} ORDER BY v').rows == [(key,) for key in keys]
+    finally:
+        for table in (src, dst):
+            client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async'])
+async def test_pick_rejects_binary_key_before_accept_can_replace_text(client, async_client, kind):
+    owner = client if kind == 'sync' else async_client
+    src, dst = name('pick_src_'), name('pick_dst_')
+    try:
+        for table in (src, dst):
+            client.execute(f'CREATE TABLE {table}(k VARCHAR(64) PRIMARY KEY, v INT)')
+        client.execute(f"INSERT INTO {src} VALUES ('hello',11),('0x68656c6c6f',22)")
+        client.execute(f"INSERT INTO {dst} VALUES ('hello',1),('0x68656c6c6f',2)")
+        for binary in (b'hello', bytearray(b'hello'), memoryview(b'hello')):
+            with pytest.raises(BranchError, match='binary'):
+                await resolve(owner.branch.pick(src, dst, ['hello', binary], on_conflict='accept'))
+        select = f'SELECT k, v FROM {dst} ORDER BY k'
+        assert client.execute(select).rows == [('0x68656c6c6f', 2), ('hello', 1)]
+        await resolve(owner.branch.pick(src, dst, ['hello'], on_conflict='accept'))
+        assert client.execute(select).rows == [('0x68656c6c6f', 2), ('hello', 11)]
+    finally:
+        for table in (src, dst):
+            client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async'])
+async def test_pick_matches_native_key_conversion(client, async_client, kind):
+    owner = client if kind == 'sync' else async_client
+    src, dst, native = (name('pick_decimal_') for _ in range(3))
+    try:
+        for table in (src, dst, native):
+            client.execute(f'CREATE TABLE {table}(k DECIMAL(8,2) PRIMARY KEY, v INT)')
+        client.execute(f'INSERT INTO {src} VALUES (1.11,10),(1.12,20)')
+        for table in (dst, native):
+            client.execute(f'INSERT INTO {table} VALUES (1.11,110),(1.12,120)')
+        # The server owns rounding. Compare with the same literal in native SQL.
+        client.execute(f'DATA BRANCH PICK {src} INTO {native} KEYS(1.11, 1.119) WHEN CONFLICT ACCEPT')
+        await resolve(owner.branch.pick(src, dst, [Decimal('1.11'), Decimal('1.119')], 'accept'))
+        expected = client.execute(f'SELECT k,v FROM {native} ORDER BY k').rows
+        assert expected[0] == (Decimal('1.11'), 10)
+        assert client.execute(f'SELECT k,v FROM {dst} ORDER BY k').rows == expected
+    finally:
+        for table in (src, dst, native):
+            client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async'])
+async def test_pick_uses_stored_key_not_display_text(client, async_client, kind):
+    from datetime import date, datetime, time
+
+    owner = client if kind == 'sync' else async_client
+    for domain, cls, args, key, other in [
+        ('DATE', date, (2025, 1, 2), '2025-01-02', '2025-02-01'),
+        ('DATETIME', datetime, (2025, 1, 2, 3, 4, 5), '2025-01-02 03:04:05', '2025-01-02 03:04:00'),
+        ('TIME', time, (3, 4, 5), '03:04:05', '03:04:00'),
+        ('UUID', uuid.UUID, ('0' * 31 + '1',), str(uuid.UUID(int=1)), str(uuid.UUID(int=2))),
+    ]:
+        display = type('Display', (cls,), {'__str__': lambda self, text=other: text})
+        src, dst = name('src_'), name('dst_')
+        try:
+            for table, value in ((src, 1), (dst, 2)):
+                client.execute(f'CREATE TABLE {table}(k {domain} PRIMARY KEY, v INT)')
+                client.execute(f'INSERT INTO {table} VALUES (?, ?), (?, ?)', (key, value, other, value))
+            await resolve(owner.branch.pick(src, dst, [display(*args)], 'accept'))
+            assert client.execute(f'SELECT v FROM {dst} ORDER BY k = ? DESC', (key,)).rows == [(1,), (2,)]
+        finally:
+            for table in (src, dst):
+                client.execute(f'DROP TABLE IF EXISTS {table}')
