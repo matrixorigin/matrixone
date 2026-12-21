@@ -291,3 +291,21 @@ def test_unknown_projection_width_cannot_shift_processors(client):
     result = SimpleNamespace(columns=['id', 'n', 'score'], rows=[(1, 4, 11)])
     with pytest.raises(ValueError, match='width'):
         client.query(Item).select('unknown_expansion', score)._materialize(result)
+
+
+@pytest.mark.parametrize('alias', ['n * 2 n', 'n * 2 AS n', 'n * 2 /* label */ "n"', 'CAST(n*2 AS INT) n'])
+def test_legacy_alias_syntax_does_not_change_storage_slot(client, alias):
+    for fields in [('*', alias), (alias, '*'), ('id, n, ' + alias,)]:
+        row = Query(Colliding, client).select(*fields).one()
+        assert (row.id, row.value, row.n) == (1, 4, 8)
+
+
+@pytest.mark.parametrize('alias', ['n*2 AS typo', 'n*2 typo'])
+def test_legacy_unknown_alias_raises_instead_of_discarding_value(client, alias):
+    with pytest.raises(ValueError, match='typo'):
+        Query(Item, client).select('*', alias).one()
+
+
+def test_legacy_renamed_physical_alias_keeps_its_mapper_key(client):
+    row = Query(Partial, client).select('id AS id', 'text AS text').one()
+    assert (row.key, row.label) == (1, 'red')

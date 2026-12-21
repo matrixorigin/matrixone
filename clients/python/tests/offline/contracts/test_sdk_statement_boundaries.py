@@ -72,8 +72,13 @@ async def test_pick_validates_before_dispatch_and_uses_the_selected_executor():
             with pytest.raises(BranchError, match="binary"):
                 await pick(["valid", binary])
         execute.assert_not_called()
+        await pick(iter([1, 2]))
+        execute.assert_called_once_with("data branch pick db.src into db.dst keys(1, 2) when conflict accept")
+        execute.reset_mock()
+        execute.return_value = SimpleNamespace(rows=[('k', 'varchar(64)')])
         await pick(iter([1, "O'Reilly"]))
-        execute.assert_called_once_with("data branch pick db.src into db.dst keys(1, 'O''Reilly') when conflict accept")
+        assert execute.call_count == 2
+        execute.assert_called_with("data branch pick db.src into db.dst keys(1, 'O''Reilly') when conflict accept")
     client.execute.assert_not_called()
 
 
@@ -131,3 +136,39 @@ async def test_pick_never_starts_or_commits_a_session_transaction():
             with pytest.raises(BranchError, match='requires a client'):
                 await manager.pick('src', 'dst', [1])
             assert session.in_transaction()
+
+
+@pytest.mark.parametrize('key', ['1.11 9', '1.1+19', '1.119+', '11 19e-3', '0x10', '1_000', 'NaN'])
+def test_pick_checks_text_against_actual_key_type(key):
+    execute = Mock(return_value=SimpleNamespace(rows=[('k', 'decimal(20,2)')]))
+    manager = BranchManager(SimpleNamespace(_engine=object(), execute=execute))
+    with pytest.raises(BranchError, match='DECIMAL'):
+        manager.pick('src', 'dst', ['1.11', key], 'accept')
+    assert execute.call_count == 1
+    assert execute.call_args[0][0].startswith('SHOW COLUMNS')
+    execute.return_value = SimpleNamespace(rows=[('k', 'varchar(64)')])
+    manager.pick('src', 'dst', [key], 'accept')
+    assert f"keys('{key}')" in execute.call_args[0][0]
+
+
+def test_pick_decimal_precision_is_independent_of_python_context():
+    from decimal import Decimal, localcontext
+
+    execute = Mock(return_value=SimpleNamespace(rows=[('k', 'decimal(38,2)')]))
+    manager = BranchManager(SimpleNamespace(_engine=object(), execute=execute))
+    with localcontext() as ctx:
+        ctx.prec = 3
+        manager.pick('src', 'dst', [Decimal('9' * 36 + '.9900'), '112e-2'])
+        assert execute.call_count == 2
+        for key in ['1e36', '1e-10000', '9' * 36 + '.991']:
+            with pytest.raises(BranchError, match='exactly'):
+                manager.pick('src', 'dst', [key])
+
+
+def test_pick_decimal_renders_the_checked_value():
+    import numpy as np
+
+    execute = Mock(return_value=SimpleNamespace(rows=[('k', 'decimal(20,2) unsigned zerofill')]))
+    manager = BranchManager(SimpleNamespace(_engine=object(), execute=execute))
+    manager.pick('src', 'dst', [np.bool_(True), np.int64(2), '+1.10', '0E-1', '112e-2'])
+    execute.assert_called_with('data branch pick src into dst keys(1.00, 2.00, 1.10, 0, 1.12) when conflict skip')

@@ -222,7 +222,7 @@ def _quoted_or_comment_end(sql, i, modes, *, require_closed=False):
 
 def projection_fields(sql):
     """Split a raw SELECT list for result metadata only. Never rewrite the SQL."""
-    if ',' not in sql and '*' not in sql:
+    if _SIMPLE_IDENTIFIER.fullmatch(sql):
         return [sql]
     if '\\' not in sql:
         return _projection_fields(sql, ())
@@ -248,6 +248,12 @@ _SELECT_OPTIONS = re.compile(
 _COMMENT_VERSION = re.compile(r'[0-9]*')
 _PROJECTION_NAME = r'(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|[\w$]+)'
 _QUALIFIED_STAR = re.compile(rf'(?:({_PROJECTION_NAME})\s*\.\s*)?({_PROJECTION_NAME})\s*\.\s*\*')
+_COLUMN_REFERENCE = re.compile(rf'(?:{_PROJECTION_NAME}\s*\.\s*){{0,2}}{_PROJECTION_NAME}')
+
+
+def is_column_reference(field):
+    """A bare column is physical. Aliased expressions use the cursor label."""
+    return _COLUMN_REFERENCE.fullmatch(_SELECT_OPTIONS.sub('', field.strip())) is not None
 
 
 def _projection_field(parts):

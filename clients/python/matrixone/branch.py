@@ -20,6 +20,7 @@ Unified branch management supporting sync/async and client/session executors.
 
 from typing import Optional, Union, Any, Dict, List, Type, Iterable
 from collections.abc import Mapping
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 import re
 
@@ -28,40 +29,43 @@ from ._sql_literals import sql_literal, sql_object_name, sql_string_token, strin
 from ._utils import get_table_name, rows_from_result
 
 
-def _pick_scale(key):
-    """Minimum scale for the decimal spelling sent to PICK, ignoring trailing zeros."""
-    if isinstance(key, int):
-        return 0
-    text = str(key).strip()
-    if '.' not in text and 'e' not in text.lower():
-        return 0
-    match = re.fullmatch(r'[+-]?([0-9]*)(?:\.([0-9]*))?(?:[eE]([+-]?[0-9]+))?', text)
-    if not match:
-        return 0
-    whole, fraction, exponent = match.groups()
-    fraction = fraction or ''
-    digits = whole + fraction
-    significant = digits.rstrip('0')
-    if not significant:
-        return 0
-    # Bound exponent parsing even for arbitrary VARCHAR keys. No MatrixOne
-    # DECIMAL can hold more than 76 fractional digits.
-    power = (exponent or '0').lstrip('+-0')
-    if len(power) > 18:
-        return 77 if exponent.startswith('-') else 0
-    shift = int(power or '0') * (-1 if exponent and exponent.startswith('-') else 1)
-    return max(0, len(significant) - len(whole) - shift)
-
-
-def _check_pick_scale(result, scale):
+def _pick_literals(result, keys, literals):
+    """Only a known non-decimal PK can bypass decimal validation."""
     rows = rows_from_result(result)
-    if len(rows) != 1 or len(rows[0]) < 2 or not isinstance(rows[0][1], str):
+    if len(rows) != 1 or len(rows[0]) < 2 or not isinstance(rows[0][1], str) or not rows[0][1].strip():
         raise BranchError('Cannot determine the scalar primary key type for PICK')
-    kind = rows[0][1].lower()
-    if kind.startswith(('decimal', 'numeric')):
-        match = re.fullmatch(r'(?:decimal|numeric)\(\d+,\s*(\d+)\)', kind)
-        if not match or scale > int(match[1]):
-            raise BranchError('PICK key cannot be represented exactly by the DECIMAL primary key')
+    kind = rows[0][1].strip().lower()
+    if not kind.startswith(('decimal', 'numeric')):
+        return literals
+    match = re.fullmatch(r'(?:decimal|numeric)\((\d+),\s*(\d+)\)(?: unsigned)?(?: zerofill)?', kind)
+    if not match:
+        raise BranchError('Cannot determine the DECIMAL primary key precision for PICK')
+    precision, scale = map(int, match.groups())
+    # Native PICK tolerates embedded spaces and plus signs, then rounds.
+    # Admit a strict decimal spelling only. Decimal construction and tuple
+    # inspection are exact even when the caller has lowered context precision.
+    if not 0 <= scale <= precision <= 76:
+        raise BranchError('Invalid DECIMAL primary key metadata for PICK')
+    normalized = []
+    for key, literal in zip(keys, literals):
+        text = key.strip() if isinstance(key, str) else literal
+        if not re.fullmatch(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?', text):
+            raise BranchError('Invalid DECIMAL primary key for PICK')
+        try:
+            value = Decimal(text)
+        except InvalidOperation as exc:
+            raise BranchError('Invalid DECIMAL primary key for PICK') from exc
+        if not value.is_finite():
+            raise BranchError('Invalid DECIMAL primary key for PICK')
+        if not value.is_zero():
+            _, digits, exponent = value.as_tuple()
+            excess = -scale - exponent
+            if value.adjusted() >= precision - scale or (excess > 0 and any(digits[-excess:])):
+                raise BranchError('PICK key cannot be represented exactly by the DECIMAL primary key')
+        # Submit the validated value, never a second interpretation of
+        # exponent notation, leading signs or whitespace by the server.
+        normalized.append(format(value, f'.{scale}f') if value else '0')
+    return normalized
 
 
 class DiffOutput(str, Enum):
@@ -187,7 +191,8 @@ class BaseBranchManager:
         target_table: str,
         on_conflict: Union[str, MergeConflictStrategy] = "skip",
     ) -> str:
-        return self._build_transfer_sql("merge", source_table, target_table, on_conflict)
+        source, target, conflict = self._transfer_args(source_table, target_table, on_conflict)
+        return f"data branch merge {source} into {target} when conflict {conflict}"
 
     def _prepare_pick(self, source_table, target_table, keys, on_conflict):
         from sqlalchemy.ext.asyncio import AsyncSession
@@ -212,24 +217,27 @@ class BaseBranchManager:
         # PICK accepts literal keys, not the CONVERT expression used for
         # mode-independent backslashes in ordinary SQL predicates.
         try:
-            clause = ", ".join(
+            literals = [
                 string_grammar_token(key, context="PICK key") if isinstance(key, str) else sql_literal(key)
                 for key in keys
-            )
+            ]
         except (TypeError, ValueError) as exc:
             raise BranchError(str(exc)) from exc
-        sql = self._build_transfer_sql("pick", source_table, target_table, on_conflict, f" keys({clause})")
-        # Both supported servers round fractional literals to the PK scale.
-        # Check once per affected batch, including decimal-looking strings.
-        scale = max(map(_pick_scale, keys))
+        source, target, conflict = self._transfer_args(source_table, target_table, on_conflict)
+        # Integer inputs never need rounding. Text (even nonnumeric text)
+        # cannot be classified safely until we know the primary key type.
         metadata = None
-        if scale:
-            source = sql_object_name(source_table, qualified=True)
+        if not all(isinstance(key, int) for key in keys):
             metadata = f"SHOW COLUMNS FROM {source} WHERE `Key`='PRI'"
-        return sql, metadata, scale
+
+        def build_sql(result):
+            values = _pick_literals(result, keys, literals) if metadata else literals
+            return f"data branch pick {source} into {target} keys({', '.join(values)}) when conflict {conflict}"
+
+        return metadata, build_sql
 
     @staticmethod
-    def _build_transfer_sql(operation, source_table, target_table, on_conflict, key_clause=""):
+    def _transfer_args(source_table, target_table, on_conflict):
         if not source_table or not isinstance(source_table, str):
             raise BranchError("source_table must be a non-empty string")
         if not target_table or not isinstance(target_table, str):
@@ -243,7 +251,7 @@ class BaseBranchManager:
             raise BranchError(f"on_conflict must be 'skip' or 'accept', got '{on_conflict}'")
         source = sql_object_name(source_table, qualified=True)
         target = sql_object_name(target_table, qualified=True)
-        return f"data branch {operation} {source} into {target}{key_clause} when conflict {on_conflict}"
+        return source, target, on_conflict
 
 
 class BranchManager(BaseBranchManager):
@@ -504,12 +512,11 @@ class BranchManager(BaseBranchManager):
         """
         if not self.client._engine:
             raise ConnectionError("Not connected to database")
-        sql, metadata, scale = self._prepare_pick(source_table, target_table, keys, on_conflict)
+        metadata, build_sql = self._prepare_pick(source_table, target_table, keys, on_conflict)
         execute = self._get_executor().execute
         try:
-            if metadata:
-                _check_pick_scale(execute(metadata), scale)
-            execute(sql)
+            result = execute(metadata) if metadata else None
+            execute(build_sql(result))
         except BranchError:
             raise
         except Exception as e:
@@ -880,12 +887,11 @@ class AsyncBranchManager(BaseBranchManager):
         """
         if not self.client._engine:
             raise ConnectionError("Not connected to database")
-        sql, metadata, scale = self._prepare_pick(source_table, target_table, keys, on_conflict)
+        metadata, build_sql = self._prepare_pick(source_table, target_table, keys, on_conflict)
         execute = self._get_executor().execute
         try:
-            if metadata:
-                _check_pick_scale(await execute(metadata), scale)
-            await execute(sql)
+            result = await execute(metadata) if metadata else None
+            await execute(build_sql(result))
         except BranchError:
             raise
         except Exception as e:

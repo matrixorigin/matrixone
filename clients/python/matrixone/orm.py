@@ -30,7 +30,6 @@ from __future__ import annotations
 
 from collections import Counter
 import logging
-import re
 from ._query_compilation import (
     conjoin_conditions,
     compile_expression,
@@ -41,7 +40,9 @@ from ._query_compilation import (
     compile_cte,
     normalize_expression,
 )
-from ._sql_literals import identifier_parts, projection_fields, sql_identifier, sql_literal, substitute_parameters
+from ._sql_literals import (
+    identifier_parts, is_column_reference, projection_fields, sql_identifier, sql_literal, substitute_parameters,
+)
 from .sql_builder import _validate_mutation_clauses
 from copy import copy
 from typing import Any, Dict, Iterable, List, Optional, TypeVar
@@ -508,26 +509,28 @@ class Query:
         mapped = self._mapped_columns()
         if mapped is None:
             return [self.model_class(**dict(zip(columns, row))) for row in result.rows]
-        # Explicit projections can also name computed properties. A physical
-        # wildcard must never populate one from an excluded column.
-        readable = set(self.model_class.__mapper__.column_attrs.keys())
+        # Physical columns and wildcard slots map by storage name. An
+        # expression's cursor label names a readable property, with or
+        # without AS. Never assign an unknown expression to a physical slot.
         physical = {name: key for key, name in mapped.items()}
-        excluded = {col.name for col in table.columns} - physical.keys()
-        attributes = [physical.get(name, name if name in readable and name not in excluded else None) for name in columns]
-        # An explicit AS can deliberately name an attribute that shares a
-        # name with an excluded column. Wildcard slots remain physical.
-        collisions = {name for name in readable if name in excluded or physical.get(name, name) != name}
-        if self._select_columns and collisions:
+        attributes = [physical.get(name) for name in columns]
+        if self._select_columns:
+            readable = self.model_class.__mapper__.column_attrs
             fields = [part for field in self._select_columns for part in projection_fields(field)]
             stars = [i for i, field in enumerate(fields) if _is_wildcard(field)]
+            if len(columns) < len(fields) or (not stars and len(columns) != len(fields)):
+                raise ValueError('Projection width does not match query result')
             for i, field in enumerate(fields):
-                if not re.search(r'(?i)\s+AS\s+', field):
+                if _is_wildcard(field) or is_column_reference(field):
                     continue
                 if stars and stars[0] < i < stars[-1]:
                     raise ValueError('Ambiguous alias between wildcard projections')
                 slot = i if not stars or i < stars[0] else len(columns) - len(fields) + i
-                if 0 <= slot < len(columns) and columns[slot] in readable:
-                    attributes[slot] = columns[slot]
+                label = columns[slot]
+                if label in readable:
+                    attributes[slot] = label
+                elif label not in physical:
+                    raise ValueError(f'Unknown projected model attribute: {label}')
         return [
             self.model_class(**{key: value for key, value in zip(attributes, row) if key is not None})
             for row in result.rows
@@ -1620,6 +1623,19 @@ class BaseMatrixOneQuery:
             elif all(a is not None and a.lower() == b.lower() for a, b in zip(actual, parts)):
                 folded.append(source)
         matches = exact or folded
+        # A successful db.table.* can qualify an unqualified FROM table.
+        # Prefer explicit schemas. A raw JOIN cannot prove source identity.
+        if not matches and len(parts) == 2:
+            implicit = [
+                source for source in sources
+                if source is not None and getattr(source, 'schema', None) is None
+                and getattr(source, 'name', None) is not None
+            ]
+            matches = [source for source in implicit if source.name == parts[-1]] or [
+                source for source in implicit if source.name.lower() == parts[-1].lower()
+            ]
+            if matches and any(source is None for source in sources):
+                raise ValueError('Ambiguous wildcard source with raw JOIN')
         if len(matches) > 1:
             raise ValueError('Ambiguous wildcard source')
         return matches or [None]

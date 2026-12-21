@@ -671,7 +671,7 @@ async def test_computed_predicate_preserves_write_scope(client, async_client, ki
 async def test_pick_string_keys_preserve_exact_values(client, async_client, kind):
     owner = client if kind == 'sync' else async_client
     src, dst = name('pick_src_'), name('pick_dst_')
-    keys = [r'c:\new', "O'Reilly", 'trailing\\', '1.119', '1.12']
+    keys = [r'c:\new', "O'Reilly", 'trailing\\', '1.119', '1.12', '1.11 9', '1.1+19', '1.119+']
     try:
         for table in (src, dst):
             client.execute(f'CREATE TABLE {table}(k VARCHAR(80) PRIMARY KEY, v INT)')
@@ -714,15 +714,17 @@ async def test_pick_rejects_rounding_before_any_row_is_copied(client, async_clie
     try:
         for table in (src, dst):
             client.execute(f'CREATE TABLE {table}(k DECIMAL(20,2) PRIMARY KEY, v INT)')
-        client.execute(f'INSERT INTO {src} VALUES (1.11,11),(1.12,22)')
+        client.execute(f'INSERT INTO {src} VALUES (0,33),(1.11,11),(1.12,22)')
         client.execute(f'INSERT INTO {dst} VALUES (1.11,1),(1.12,2)')
         select = f'SELECT v FROM {dst} ORDER BY k'
-        for key in (Decimal('1.119'), 1.119, '1.119', '1119e-3'):
-            with pytest.raises(BranchError, match='exactly'):
+        for key in (Decimal('1.119'), 1.119, '1.119', '1119e-3', '1.11 9', '1.1+19', '1.119+'):
+            with pytest.raises(BranchError, match='DECIMAL'):
                 await resolve(owner.branch.pick(src, dst, [Decimal('1.11'), key], 'accept'))
             assert client.execute(select).rows == [(1,), (2,)]
         await resolve(owner.branch.pick(src, dst, [Decimal('1.1200')], 'accept'))
         assert client.execute(select).rows == [(1,), (22,)]
+        await resolve(owner.branch.pick(src, dst, ['+1.11', '0E-1'], 'accept'))
+        assert client.execute(select).rows == [(33,), (11,), (22,)]
     finally:
         for table in (src, dst):
             client.execute(f'DROP TABLE IF EXISTS {table}')
