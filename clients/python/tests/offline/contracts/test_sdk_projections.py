@@ -432,3 +432,14 @@ def test_legacy_self_join_requires_root_fields_or_explicit_aliases(client):
     for field in ('rhs.id AS n', other.id.label('n')):
         row = joined().select(Item.id, field).one()
         assert (row.id, row.n) == (1, 2)
+
+
+@pytest.mark.parametrize('origin', [('', 'id()'), ('items', 'n'), ('other', 'id'), ('items', None)])
+def test_legacy_cursor_label_alone_cannot_authorize_assignment(client, origin):
+    from types import SimpleNamespace
+
+    for field in ('id', Item.id, '*'):
+        query = Query(Item, client).select(field)
+        query._execute = lambda *args: SimpleNamespace(columns=['id'], rows=[(42,)], _matrixone_sources=[origin])
+        with pytest.raises(ValueError, match='unverified'):
+            query.one()

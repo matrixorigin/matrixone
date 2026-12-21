@@ -146,8 +146,8 @@ def buffer_result(result_type, result):
     context = getattr(result, 'context', None)
     cursor = getattr(result, 'cursor', None)
     description = getattr(cursor, 'description', None)
-    # PyMySQL releases its field descriptors on fetch. Retain only visible
-    # table names, never driver objects or the connection on the buffer.
+    # Keep names only. A blank table name (expressions or grouped columns)
+    # differs from a driver that supplied no field descriptors at all.
     fields = getattr(getattr(cursor, '_result', None), 'fields', None)
     compiled = getattr(context, 'compiled', None)
     columns = list(result.keys())
@@ -156,7 +156,9 @@ def buffer_result(result_type, result):
     buffered._matrixone_dialect = getattr(context, 'dialect', None)
     buffered._matrixone_description = description
     if isinstance(fields, (tuple, list)) and len(fields) == len(columns):
-        buffered._matrixone_sources = tuple(getattr(field, 'table_name', None) for field in fields)
+        buffered._matrixone_sources = tuple(
+            (getattr(field, 'table_name', None), getattr(field, 'org_name', None)) for field in fields
+        )
     buffered._matrixone_typed = bool(getattr(compiled, '_result_columns', ()))
     return buffered
 

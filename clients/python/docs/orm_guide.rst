@@ -804,6 +804,9 @@ fields explicitly, qualify root columns with the table name or use mapped
 attributes. Use an explicit alias that names a readable model property
 for expressions and fields from other tables. A bare joined wildcard or
 an unlabelled expression with a matching cursor name raises ValueError.
+The SDK checks the returned table and column identity before assigning
+physical values. Use mapped attributes or backticks for column names
+such as ``current_date`` that can also invoke SQL functions.
 
 .. code-block:: python
 

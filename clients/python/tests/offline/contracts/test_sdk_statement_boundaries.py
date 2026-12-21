@@ -221,3 +221,28 @@ def test_pick_accepts_exact_keys_on_both_metadata_formats(kind, keys):
     execute = Mock(return_value=SimpleNamespace(rows=[('k', kind)]))
     BranchManager(SimpleNamespace(_engine=object(), execute=execute)).pick('src', 'dst', keys)
     assert execute.call_count == 2
+
+
+def test_pick_uuid_accepts_only_explicit_wire_formats():
+    from uuid import UUID
+
+    execute = Mock(return_value=SimpleNamespace(rows=[('k', 'UUID(0)')]))
+    manager = BranchManager(SimpleNamespace(_engine=object(), execute=execute))
+    key = '01234567-89ab-cdef-0123-456789abcdef'
+    for value in (UUID(key), key, key.upper(), key.replace('-', ''), '{' + key + '}', 'urn:uuid:' + key):
+        manager.pick('src', 'dst', [value])
+        assert f"keys('{value}')" in execute.call_args[0][0]
+
+
+def test_pick_uuid_punctuation_mutations_never_reach_the_write():
+    execute = Mock(return_value=SimpleNamespace(rows=[('k', 'uuid')]))
+    manager = BranchManager(SimpleNamespace(_engine=object(), execute=execute))
+    key = '01234567-89ab-cdef-0123-456789abcdef'
+    malformed = [key[:i] + '-' + key[i:] for i in range(len(key) + 1)]
+    malformed.extend(key[:i] + key[i + 1:] for i, char in enumerate(key) if char == '-')
+    malformed.extend(['{{' + key + '}}', key.upper() + '}', 'urn:uuid:{' + key + '}', '０' + key[1:]])
+    for bad in malformed:
+        execute.reset_mock()
+        with pytest.raises(BranchError, match='UUID'):
+            manager.pick('src', 'dst', [key, bad], 'accept')
+        execute.assert_called_once_with("SHOW COLUMNS FROM src WHERE `Key`='PRI'")

@@ -527,8 +527,11 @@ class Query:
         mapped = self._mapped_columns()
         if mapped is None:
             return [self.model_class(**dict(zip(columns, row))) for row in result.rows]
+        dialect = getattr(result, '_matrixone_dialect', None)
         attributes = projection.attributes(
-            columns, self.model_class, mapped, getattr(result, '_matrixone_sources', ()), joined=bool(self._joins)
+            columns, self.model_class, mapped, getattr(result, '_matrixone_sources', None),
+            joined=bool(self._joins),
+            reserved=dialect.identifier_preparer.reserved_words if dialect is not None else (),
         )
         return [
             self.model_class(**{key: value for key, value in zip(attributes, row) if key is not None})

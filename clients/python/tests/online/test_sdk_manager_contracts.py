@@ -790,3 +790,30 @@ async def test_pick_only_writes_verified_key_domains(client, async_client, kind)
         finally:
             for table in (src, dst):
                 client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async'])
+async def test_pick_uuid_preserves_identity(client, async_client, kind):
+    owner = client if kind == 'sync' else async_client
+    src, dst = name('uuid_src_'), name('uuid_dst_')
+    key = '01234567-89ab-cdef-0123-456789abcdef'
+    other = '00000000-0000-0000-0000-000000000001'
+    try:
+        for table in (src, dst):
+            client.execute(f'CREATE TABLE {table}(k UUID PRIMARY KEY, v INT)')
+        client.execute(f'INSERT INTO {src} VALUES (?,10),(?,20)', (key, other))
+        client.execute(f'INSERT INTO {dst} VALUES (?,110),(?,120)', (key, other))
+        read = f'SELECT k,v FROM {dst} ORDER BY k'
+        before = client.execute(read).rows
+        for bad in (key + '-', key.replace('-', '--'), key.replace('-', '', 1), key[:-1] + 'z'):
+            with pytest.raises(BranchError, match='UUID'):
+                await resolve(owner.branch.pick(src, dst, [other, bad], 'accept'))
+            assert client.execute(read).rows == before
+        for value in (uuid.UUID(key), key.upper(), key.replace('-', ''), '{' + key + '}', 'urn:uuid:' + key):
+            client.execute(f'UPDATE {dst} SET v=110 WHERE k=?', (key,))
+            await resolve(owner.branch.pick(src, dst, [value], 'accept'))
+            assert client.execute(read).rows == [before[0], (before[1][0], 10)]
+    finally:
+        for table in (src, dst):
+            client.execute(f'DROP TABLE IF EXISTS {table}')

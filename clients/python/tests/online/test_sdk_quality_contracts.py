@@ -647,7 +647,8 @@ async def test_projection_identity_with_colliding_names(client, async_client):
         assert (legacy.key, legacy.value) == (1, 4)
         typed = Query(Right, client).select(Right.id, Right.value, Right.n).one()
         assert (typed.id, typed.value, typed.n) == (1, 4, 8)
-        for field in ('n', 'N', '(n)', f'(({table}.N))'):
+        database = client.execute('SELECT DATABASE()').rows[0][0]
+        for field in ('n', 'N', '(n)', f'(({table}.N))', f'((`{database}`.`{table}`.`n`))'):
             direct = Query(Right, client).select('id', field).one()
             assert (direct.id, direct.value, direct.n) == (1, 4, None)
         for alias in ('n * 2 AS n', 'n * 2 n'):
@@ -655,7 +656,6 @@ async def test_projection_identity_with_colliding_names(client, async_client):
             assert (computed.value, computed.n) == (4, 8)
         with pytest.raises(ValueError, match='typo'):
             Query(Right, client).select('id', 'n * 2 AS typo').one()
-        database = client.execute('SELECT DATABASE()').rows[0][0]
         for owner in (client, async_client):
             row = owner.query(Right).first()
             if inspect.isawaitable(row):
@@ -747,6 +747,9 @@ def test_legacy_projection_uses_root_identity_and_explicit_labels(client):
         client.execute(f'INSERT INTO {table} VALUES (1,4),(2,7)')
         with client.session() as session:
             for owner in (client, session):
+                for field in (Root.id, 'id', '`id`'):
+                    grouped = Query(Root, owner).select(field, sa.func.count(Root.n).label('n')).group_by('id')
+                    assert sorted((row.id, row.n) for row in grouped.all()) == [(1, 1), (2, 1)]
                 assert joined(owner).count() == 1
                 assert joined(owner).select(Root.id).scalar() == 1
                 row = joined(owner).one()
@@ -763,5 +766,30 @@ def test_legacy_projection_uses_root_identity_and_explicit_labels(client):
                     joined(owner).select(Root.id, sa.literal('id')).one()
                 row = joined(owner).select(Root.id, 'rhs.id AS n').one()
                 assert (row.id, row.n) == (1, 2)
+    finally:
+        client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+def test_legacy_requires_column_evidence_for_bare_names(client):
+    from matrixone.orm import Query
+
+    table = 'reserved_' + uuid.uuid4().hex
+
+    class Day(declarative_base()):
+        __tablename__ = table
+        key = sa.Column('current_date', sa.Integer, primary_key=True)
+        val = sa.Column('localtimestamp', sa.Integer)
+
+    client.execute(f'CREATE TABLE {table} (`current_date` INT PRIMARY KEY, `localtimestamp` INT)')
+    try:
+        client.execute(f'INSERT INTO {table} VALUES (1,10),(2,20)')
+        with client.session() as session:
+            for owner in (client, session):
+                for expr in ('current_date', 'CURRENT_DATE', '(localtimestamp)', '((/*group*/ current_date))'):
+                    with pytest.raises(ValueError, match='unverified'):
+                        Query(Day, owner).select('*', expr).all()
+                for fields in [('*',), ('`current_date`', '`localtimestamp`'), (Day.key, Day.val)]:
+                    rows = Query(Day, owner).select(*fields).order_by('`current_date`').all()
+                    assert [(row.key, row.val) for row in rows] == [(1, 10), (2, 20)]
     finally:
         client.execute(f'DROP TABLE IF EXISTS {table}')

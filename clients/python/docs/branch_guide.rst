@@ -281,7 +281,10 @@ whole batch. Use the following inputs for the source primary key type.
 * CHAR and VARCHAR accept strings and decimal integer inputs. The integer
   1 selects text ``'1'``. Use a string to preserve leading zeros. Boolean
   inputs are rejected for text keys.
-* UUID accepts UUID objects and UUID strings.
+* UUID accepts a Python UUID, 32 ASCII hexadecimal digits, or the standard
+  8-4-4-4-12 format. The standard form may be enclosed in braces or prefixed
+  by ``urn:uuid:``. Valid strings are sent unchanged. Misplaced separators
+  and incomplete or repeated wrappers reject the entire batch.
 * DECIMAL and temporal types follow the precision rules below.
 
 The helper rejects ENUM, SET, floating-point, binary, composite and

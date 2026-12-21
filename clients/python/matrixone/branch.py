@@ -19,150 +19,12 @@ Unified branch management supporting sync/async and client/session executors.
 """
 
 from typing import Optional, Union, Any, Dict, List, Type, Iterable
-from collections.abc import Mapping
-from datetime import date
-from decimal import Decimal, InvalidOperation
 from enum import Enum
-from numbers import Integral
-from uuid import UUID
-import re
 
+from ._pick import pick_keys, render_keys
 from .exceptions import BranchError, ConnectionError
-from ._sql_literals import sql_literal, sql_object_name, sql_string_token, string_grammar_token
-from ._utils import get_table_name, rows_from_result
-
-
-_TEMPORAL_TYPE = re.compile(r'(date|time|datetime|timestamp)(?:\(([0-6])\))?')
-_CLOCK = re.compile(r'(-?)([0-9]{1,3}):([0-5][0-9]):([0-5][0-9])(?:\.([0-9]+))?')
-
-
-def _temporal_literal(kind, scale, literal):
-    """Validate the rendered token, including Python date/time and timedelta inputs."""
-    day = ''
-    if not literal.startswith("'") or not literal.endswith("'"):
-        raise ValueError
-    value = literal[1:-1]
-    if kind != 'time':
-        day, sep, value = value.partition(' ')
-        if date.fromisoformat(day).isoformat() != day:
-            raise ValueError
-        if kind == 'date':
-            if sep or scale:
-                raise ValueError
-            return literal
-    clock = _CLOCK.fullmatch(value)
-    if not clock:
-        raise ValueError
-    sign, hours, minutes, seconds, fraction = clock.groups()
-    if kind != 'time' and (sign or len(hours) != 2 or int(hours) > 23):
-        raise ValueError
-    fraction = (fraction or '').rstrip('0')
-    if len(fraction) > scale:
-        raise ValueError
-    prefix = '' if kind == 'time' else day + ' '
-    suffix = '.' + fraction if fraction else ''
-    return f"'{prefix}{sign}{hours.zfill(2)}:{minutes}:{seconds}{suffix}'"
-
-
-# 4.2.9 reports storage bits (including INT(24) for MEDIUMINT), while
-# current servers return SQL type names without display widths.
-_INT_BITS = {'tinyint': 8, 'smallint': 16, 'mediumint': 24, 'int': 32, 'bigint': 64}
-_INTEGER_TYPE = re.compile(r'(tinyint|smallint|mediumint|int|bigint|bit)( unsigned)?(?:\(([0-9]{1,2})\))?')
-
-
-def _integer_literals(match, keys):
-    name, unsigned, width = match.groups()
-    if name == 'bit':
-        bits = int(width or 0)
-        unsigned = True
-        if not 1 <= bits <= 64:
-            raise BranchError('Invalid BIT primary key width for PICK')
-    else:
-        bits = _INT_BITS[name]
-        if name == 'int' and width == '24':
-            bits = 24
-        elif width and int(width) != bits:
-            raise BranchError('Invalid integer primary key width for PICK')
-    bound = 1 << (bits if unsigned else bits - 1)
-    lower = 0 if unsigned else -bound
-    values = []
-    for key in keys:
-        if not isinstance(key, Integral):
-            raise BranchError('PICK requires an integer primary key')
-        value = int(key)
-        if not lower <= value < bound:
-            raise BranchError('PICK requires an in-range integer primary key')
-        values.append(str(value))
-    return values
-
-
-def _pick_literals(result, keys, literals):
-    """Validate the entire batch against the source PK before dispatch."""
-    rows = rows_from_result(result)
-    if len(rows) != 1 or len(rows[0]) < 2 or not isinstance(rows[0][1], str) or not rows[0][1].strip():
-        raise BranchError('Cannot determine the scalar primary key type for PICK')
-    kind = rows[0][1].strip().lower()
-    # A valid SQL literal need not identify the same row in native PICK.
-    # Admit only known key domains. In particular ENUM consumes ordinals
-    # even for quoted labels, and BOOL treats every nonzero number as true.
-    if kind in ('bool', 'boolean', 'bool(0)', 'boolean(0)'):
-        if any(not isinstance(key, Integral) or int(key) not in (0, 1) for key in keys):
-            raise BranchError('PICK requires a boolean or integer 0 or 1')
-        return [str(int(key)) for key in keys]
-    integer = _INTEGER_TYPE.fullmatch(kind)
-    if integer:
-        return _integer_literals(integer, keys)
-    if re.fullmatch(r'(?:var)?char(?:\([0-9]+\))?', kind):
-        if any(isinstance(key, bool) or not isinstance(key, (str, Integral)) for key in keys):
-            raise BranchError('PICK text keys require strings or integers')
-        return literals
-    if kind in ('uuid', 'uuid(0)'):
-        if not all(isinstance(key, (UUID, str)) for key in keys):
-            raise BranchError('PICK requires a UUID or UUID string')
-        try:
-            return [f"'{UUID(str(key))}'" for key in keys]
-        except ValueError as exc:
-            raise BranchError('Invalid UUID primary key for PICK') from exc
-    if kind.startswith(('date', 'time')):
-        temporal = _TEMPORAL_TYPE.fullmatch(kind)
-        if not temporal:
-            raise BranchError('Invalid temporal primary key metadata for PICK')
-        name, scale = temporal.groups()
-        try:
-            return [_temporal_literal(name, int(scale or 0), literal) for literal in literals]
-        except ValueError as exc:
-            raise BranchError(f'Invalid or lossy temporal PICK key for {name.upper()}') from exc
-    if not kind.startswith(('decimal', 'numeric')):
-        raise BranchError('Unsupported primary key type for PICK: ' + kind.split('(')[0])
-    match = re.fullmatch(r'(?:decimal|numeric)\((\d+),\s*(\d+)\)(?: unsigned)?(?: zerofill)?', kind)
-    if not match:
-        raise BranchError('Cannot determine the DECIMAL primary key precision for PICK')
-    precision, scale = map(int, match.groups())
-    # Native PICK tolerates embedded spaces and plus signs, then rounds.
-    # Admit a strict decimal spelling only. Decimal construction and tuple
-    # inspection are exact even when the caller has lowered context precision.
-    if not 0 <= scale <= precision <= 76:
-        raise BranchError('Invalid DECIMAL primary key metadata for PICK')
-    normalized = []
-    for key, literal in zip(keys, literals):
-        text = key.strip() if isinstance(key, str) else literal
-        if not re.fullmatch(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?', text):
-            raise BranchError('Invalid DECIMAL primary key for PICK')
-        try:
-            value = Decimal(text)
-        except InvalidOperation as exc:
-            raise BranchError('Invalid DECIMAL primary key for PICK') from exc
-        if not value.is_finite():
-            raise BranchError('Invalid DECIMAL primary key for PICK')
-        if not value.is_zero():
-            _, digits, exponent = value.as_tuple()
-            excess = -scale - exponent
-            if value.adjusted() >= precision - scale or (excess > 0 and any(digits[-excess:])):
-                raise BranchError('PICK key cannot be represented exactly by the DECIMAL primary key')
-        # Submit the validated value, never a second interpretation of
-        # exponent notation, leading signs or whitespace by the server.
-        normalized.append(format(value, f'.{scale}f') if value else '0')
-    return normalized
+from ._sql_literals import sql_object_name, sql_string_token
+from ._utils import get_table_name
 
 
 class DiffOutput(str, Enum):
@@ -299,34 +161,14 @@ class BaseBranchManager:
         # Never switch executors or commit a caller's pending changes.
         if isinstance(self.executor, (Session, AsyncSession)):
             raise BranchError("PICK requires a client outside a session transaction")
-        if isinstance(keys, (str, bytes, bytearray, memoryview, Mapping)):
-            raise BranchError("keys must be a non-empty iterable of scalar primary keys")
-        try:
-            keys = list(keys)
-        except TypeError as exc:
-            raise BranchError("keys must be an iterable of scalar primary keys") from exc
-        if not keys or any(key is None or isinstance(key, (tuple, list, Mapping)) for key in keys):
-            raise BranchError("keys must contain non-null scalar primary keys")
-        # PICK treats hex literals as their textual spelling on VARCHAR
-        # keys. Without the PK type we cannot safely infer binary semantics.
-        if any(isinstance(key, (bytes, bytearray, memoryview)) for key in keys):
-            raise BranchError("PICK does not support binary keys; pass str for text primary keys")
-        # PICK accepts literal keys, not the CONVERT expression used for
-        # mode-independent backslashes in ordinary SQL predicates.
-        try:
-            literals = [
-                string_grammar_token(key, context="PICK key") if isinstance(key, str) else sql_literal(key)
-                for key in keys
-            ]
-        except (TypeError, ValueError) as exc:
-            raise BranchError(str(exc)) from exc
+        keys = pick_keys(keys)
         source, target, conflict = self._transfer_args(source_table, target_table, on_conflict)
         # Numeric tokens can also be interpreted as compact dates or times.
         metadata = f"SHOW COLUMNS FROM {source} WHERE `Key`='PRI'"
 
         def build_sql(result):
-            values = _pick_literals(result, keys, literals)
-            return f"data branch pick {source} into {target} keys({', '.join(values)}) when conflict {conflict}"
+            values = render_keys(result, keys)
+            return f"data branch pick {source} into {target} keys({values}) when conflict {conflict}"
 
         return metadata, build_sql
 
