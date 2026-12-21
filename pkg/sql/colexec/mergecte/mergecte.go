@@ -66,7 +66,8 @@ func (mergeCTE *MergeCTE) Prepare(proc *process.Process) error {
 // themselves, since their keys only take values of table columns and a bounded
 // phase. A row may also stand for no vertex, such as the end of an edge to a
 // vertex that does not exist, and a round of such rows alone is no level of
-// the search. Memory and cancellation still stop a long search.
+// the search. cte_max_memory_bytes and cancellation, which every call of a
+// child checks, still stop a long search.
 func (mergeCTE *MergeCTE) checkRecursionDepth(proc *process.Process) error {
 	if len(mergeCTE.DedupKeys) > 0 {
 		return nil
@@ -153,11 +154,6 @@ func (mergeCTE *MergeCTE) Call(proc *process.Process) (vm.CallResult, error) {
 					hasRecursiveRows := mergeCTE.ctr.hasRecursiveRows
 					mergeCTE.ctr.hasRecursiveRows = false
 					if hasRecursiveRows {
-						// Another round follows: stop here if the query is cancelled.
-						if err = proc.Ctx.Err(); err != nil {
-							result.Status = vm.ExecStop
-							return result, err
-						}
 						if err = mergeCTE.checkRecursionDepth(proc); err != nil {
 							result.Status = vm.ExecStop
 							return result, err

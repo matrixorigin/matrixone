@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -75,7 +74,7 @@ func TestMergeCTESearchIgnoresRecursionDepth(t *testing.T) {
 	}
 }
 
-// A cancelled query stops a search between rounds, although its children have
+// A cancelled query stops a search within a round, although its children have
 // more rounds to give.
 func TestMergeCTESearchStopsWhenCancelled(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
@@ -84,25 +83,19 @@ func TestMergeCTESearchStopsWhenCancelled(t *testing.T) {
 	defer cancel()
 	proc.Ctx = ctx
 	arg := newSearchDepthCTE(t, proc, true, 2, 3, 4, 5)
-	var rows []int64
-	for range 100 {
-		result, err := vm.Exec(arg, proc)
-		if err != nil {
-			require.ErrorIs(t, err, context.Canceled)
-			// Round 2 has been read but is not sent; round 3 is not read.
-			require.Equal(t, []int64{1, 2}, rows)
-			return
-		}
-		require.NotNil(t, result.Batch, "the search ended without noticing the cancel")
-		if result.Batch.Last() || result.Batch.IsEmpty() {
-			continue
-		}
-		rows = append(rows, vector.MustFixedColWithTypeCheck[int64](result.Batch.Vecs[0])...)
-		if len(rows) == 2 {
+	// The batches are 2, its marker, 3, its marker and so on. Cancel when the
+	// second round has given its rows, before its marker.
+	read := -1
+	arg.Children[1].(*colexec.MockOperator).WithBatchCallback(func(i int) {
+		read = i
+		if i == 2 {
 			cancel()
 		}
-	}
-	t.Fatal("the search did not stop")
+	})
+	rows, err := runMergeCTEDepth(t, arg, proc)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, []int64{1, 2}, rows)
+	require.Equal(t, 2, read)
 }
 
 // cte_max_memory_bytes still limits a search.

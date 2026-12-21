@@ -105,8 +105,8 @@ select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->+(y)
 select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->{2,3}(y) columns (x.id as src, y.id as dst, path_length(p) as hops)) order by src, dst;
 select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->*(y) columns (x.id as src, y.id as dst, path_length(p) as hops)) order by src, dst;
 
--- cte_max_recursion_depth limits recursive CTEs, not searches: the cycle from 1
--- needs three rounds, and the edge 7 -> 99 to a missing vertex one more.
+-- cte_max_recursion_depth limits recursive CTEs, not searches: from 1 the search
+-- takes three rounds to reach 4, and 7 has only an edge to a missing vertex.
 set @old_cte_max_recursion_depth = @@session.cte_max_recursion_depth;
 set session cte_max_recursion_depth = 1;
 select * from graph_table(net match p = any shortest (a where a.id in (1, 7))->*(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
