@@ -2393,8 +2393,8 @@ normal_ident:
         tblNameCStr := yylex.(*Lexer).GetDbOrTblNameCStr($3.Origin())
         $$ = tree.NewUnresolvedName(dbNameCStr, tblNameCStr, $5)
     }
-|   END
-    {
+|   END {
+        yylex.(*Lexer).markDigestToken($<pos>1, ID)
         $$ = tree.NewUnresolvedName(tree.NewCStr($1, 1))
     }
 
@@ -3814,8 +3814,8 @@ update_value:
     {
         $$ = &tree.UpdateExpr{Names: []*tree.UnresolvedName{$1}, Expr: $3}
     }
-|   END '=' expr_or_default
-    {
+|   END '=' expr_or_default {
+        yylex.(*Lexer).markDigestToken($<pos>1, ID)
         $$ = &tree.UpdateExpr{
             Names: []*tree.UnresolvedName{
                 tree.NewUnresolvedName(tree.NewCStr($1, 1)),
@@ -5006,8 +5006,8 @@ ident_or_end:
     {
         $$ = $1
     }
-|   END
-    {
+|   END {
+        yylex.(*Lexer).markDigestToken($<pos>1, ID)
         $$ = tree.NewCStr($1, 1)
     }
 
@@ -7165,8 +7165,8 @@ insert_target_column:
     {
         $$ = tree.NewUnresolvedName(yylex.(*Lexer).GetDbOrTblNameCStr($1.Origin()))
     }
-|   END
-    {
+|   END {
+        yylex.(*Lexer).markDigestToken($<pos>1, ID)
         $$ = tree.NewUnresolvedName(yylex.(*Lexer).GetDbOrTblNameCStr($1))
     }
 |   ident '.' ident
@@ -7234,8 +7234,8 @@ values_list_with_row:
     }
 
 row_value:
-    '(' data_opt ')'
-    {
+    '(' data_opt ')' {
+        yylex.(*Lexer).markDigestList($<pos>1, $<pos>3, $2, digestRow)
         $$ = $2
     }
 
@@ -8798,8 +8798,8 @@ row_constructor_list:
     }
 
 row_constructor:
-    ROW '(' data_values ')'
-    {
+    ROW '(' data_values ')' {
+        yylex.(*Lexer).markDigestList($<pos>2, $<pos>4, $3, digestRow)
         $$ = $3
     }
 
@@ -9294,8 +9294,8 @@ table_alias:
     {
 	    $$ = yylex.(*Lexer).GetDbOrTblName($1.Origin())
     }
-|   STRING
-    {
+|   STRING {
+        yylex.(*Lexer).markDigestToken($<pos>1, ID)
 	    $$ = yylex.(*Lexer).GetDbOrTblName($1)
     }
 
@@ -9312,12 +9312,12 @@ as_name_opt:
     {
         $$ = $2
     }
-|   STRING
-    {
+|   STRING {
+        yylex.(*Lexer).markDigestToken($<pos>1, ID)
         $$ = tree.NewCStr($1, 1)
     }
-|   AS STRING
-    {
+|   AS STRING {
+        yylex.(*Lexer).markDigestToken($<pos>2, ID)
         $$ = tree.NewCStr($2, 1)
     }
 
@@ -9885,8 +9885,8 @@ aggregate_init_value:
     {
         $$ = $1
     }
-|   '-' literal
-    {
+|   '-' literal {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestUnarySign)
         $$ = tree.NewUnaryExpr(tree.UNARY_MINUS, $2)
     }
 
@@ -11445,8 +11445,8 @@ index_column:
             Expr,
         )
     }
-|   END length_opt asc_desc_opt
-    {
+|   END length_opt asc_desc_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, ID)
         // A bare END column name is already accepted at declaration sites
         // (column_def) and by inline primary keys; extend the same name
         // resolution to the unambiguous table-level key position. END stays a block terminator everywhere else.
@@ -13907,8 +13907,8 @@ column_decl_name:
     {
         $$ = $1
     }
-|   END
-    {
+|   END {
+        yylex.(*Lexer).markDigestToken($<pos>1, ID)
         $$ = tree.NewUnresolvedName(tree.NewCStr($1, 1))
     }
 
@@ -13938,12 +13938,12 @@ ident:
 	{
     	$$ = tree.NewCStr($1, 1)
     }
-|   not_keyword
-	{
+|   not_keyword {
+        yylex.(*Lexer).markDigestToken($<pos>1, ID)
 		if rejectSQLModeReservedFunctionName(yylex, $1) { goto ret1 }; $$ = tree.NewCStr($1, 1)
     }
-|   non_reserved_keyword
-	{
+|   non_reserved_keyword {
+        yylex.(*Lexer).markDigestToken($<pos>1, ID)
 		if rejectSQLModeReservedFunctionName(yylex, $1) { goto ret1 }; $$ = tree.NewCStr($1, 1)
     }
 
@@ -14446,12 +14446,12 @@ simple_expr:
     {
         $$ = tree.NewTuple(append($3, $5))
     }
-|   '+'  simple_expr %prec UNARY
-    {
+|   '+'  simple_expr %prec UNARY {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestUnarySign)
         $$ = tree.NewUnaryExpr(tree.UNARY_PLUS, $2)
     }
-|   '-'  simple_expr %prec UNARY
-    {
+|   '-'  simple_expr %prec UNARY {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestUnarySign)
         $$ = tree.NewUnaryExpr(tree.UNARY_MINUS, $2)
     }
 |   '~'  simple_expr
@@ -16121,8 +16121,8 @@ function_call_generic:
             Exprs: tree.Exprs{$3},
         }
     }
-|   VALUES '(' END ')'
-    {
+|   VALUES '(' END ')' {
+        yylex.(*Lexer).markDigestToken($<pos>3, ID)
         // Syntax: VALUES(<column>) in INSERT ... ON DUPLICATE KEY UPDATE
         // resolves the conflicting row's column value. The ON DUPLICATE KEY
         // UPDATE binder owns this accessor, and the bare END keyword resolves
@@ -16528,8 +16528,8 @@ func_type_opt:
     }
 
 tuple_expression:
-    '(' expression_list ')'
-    {
+    '(' expression_list ')' {
+        yylex.(*Lexer).markDigestList($<pos>1, $<pos>3, $2, digestInList)
         $$ = tree.NewTuple($2)
     }
 
@@ -16876,8 +16876,8 @@ literal:
     {
         $$ = tree.NewNumVal(false, "false", false, tree.P_bool)
     }
-|   NULL
-    {
+|   NULL {
+        yylex.(*Lexer).markDigestToken($<pos>1, STRING)
         $$ = tree.NewNumVal("null", "null", false, tree.P_null)
     }
 |   HEXNUM

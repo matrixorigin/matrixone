@@ -4,7 +4,9 @@
 
 `STATEMENT_DIGEST_TEXT(statement)` validates a single SQL statement under the current session `sql_mode`, normalizes MatrixOne's own token stream in MySQL digest style, and enforces `max_digest_length` and MySQL-compatible parse-error disclosure (`3676` vs `3677`).
 
-It reuses MatrixOne's existing `ParseWithSQLMode` and `NewScannerWithSQLMode` without altering how ordinary SQL statements parse or tokenize.
+Digest validation and `ParseWithSQLMode` use the same parser, SQL mode and parse limits. Only digest validation enables a per-parse map keyed by the source byte offset at the end of each token. The grammar records identifier and alias occurrences, literal `NULL`, unary signs and complete literal lists as it builds the AST. The grammar already records top-level delimiters, so a block can contain internal semicolons and the input can have one trailing delimiter.
+
+A second scan with comments uses those offsets to recover original spelling and optimizer hints. This keeps `DATE '2022-01-01'` distinct from a quoted alias and lets a column named `offset` coexist with the `OFFSET` clause. Ordinary statements use the same grammar without recording digest roles.
 
 ---
 
@@ -12,12 +14,12 @@ It reuses MatrixOne's existing `ParseWithSQLMode` and `NewScannerWithSQLMode` wi
 
 MatrixOne's grammar and keyword set differ from MySQL's (and MySQL's own digest output varies across versions). Accordingly, `STATEMENT_DIGEST_TEXT` defines its contract by the following properties rather than byte-for-byte equality with any specific MySQL version:
 
-1. **Equivalence**: Statements that differ only in literal values (including unary signs on numeric literals), `IN (...)` / `VALUES (...)` list lengths, whitespace, ordinary comments, keyword letter case, trailing single semicolon, or identifier quoting style (e.g., unquoted vs backticked vs `ANSI_QUOTES` double-quoted) produce the **same** digest text.
-2. **Structural Distinction**: Statements that differ in SQL structure (clauses, tables/columns, operators, expression shapes, or `SELECT` projection arity) produce **different** digest text.
+1. **Equivalence**: Statements that differ only in literal values (including unary signs on numeric literals), literal `IN (...)` list lengths or counts of repeated literal `VALUES` rows of the same shape, whitespace, ordinary comments, keyword letter case, trailing single semicolon, or identifier quoting style (e.g., unquoted vs backticked vs `ANSI_QUOTES` double-quoted) produce the **same** digest text.
+2. **Structural Distinction**: Before truncation, statements that differ in SQL structure (clauses, tables/columns, operators, expression shapes, or `SELECT` projection arity) produce **different** digest text.
 3. **Readable MySQL-Style Normalization**:
    - Literals normalize to `?` (`TRUE` / `FALSE` and syntactic `NULL` such as `IS [NOT] NULL`, `ON DELETE/UPDATE SET NULL`, and DDL `NULL`/`NOT NULL` column attributes remain keywords).
    - Identifiers are backtick-quoted; keywords are uppercased; user variables normalize to `@?`; system variables normalize scope prefixes (`@@GLOBAL . \`var\``).
-   - `IN (...)` value lists collapse to `IN (...)`; repeated `VALUES` tuples collapse to `( ? ) , ...` or `( ? , ... ) , ...`.
+   - A literal `IN` list collapses to `IN (...)`. Repeated literal `VALUES` tuples collapse to `( ? ) , ...` or `( ? , ... ) , ...`, retaining any `ROW` prefix. Parentheses around literals do not affect classification. A single row stays distinct from repeated rows. Mixed expressions retain their positions and subqueries keep their projection arity.
    - Ordinary comments are stripped; leading optimizer hints (`/*+ ... */` after `SELECT`/`UPDATE`/`INSERT`/`REPLACE`/`DELETE`) are preserved with normalized contents.
    - Differences from MySQL's exact text arising from MatrixOne's own keyword table or lexer rules are expected and acceptable.
 4. **`max_digest_length` & `sql_mode`**:

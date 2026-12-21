@@ -196,6 +196,76 @@ func TestComputeStatementDigestTextEquivalenceProperties(t *testing.T) {
 			sqlModeA: "ANSI_QUOTES",
 			sqlB:     "SELECT `ColA` FROM `TblB`",
 		},
+		{
+			name: "typed literal and quoted projection alias",
+			sqlA: "SELECT DATE '2022-01-01' 'd', TIME '12:34:56' FROM t",
+			sqlB: "SELECT DATE '2023-02-02' d, TIME '11:22:33' FROM t",
+		},
+		{
+			name: "implicit returning alias matches quoted identifier",
+			sqlA: "DELETE FROM t RETURNING a 'foo'",
+			sqlB: "DELETE FROM t RETURNING a `foo`",
+		},
+		{
+			name: "modifier independent of matching table alias",
+			sqlA: "SELECT SQL_NO_CACHE -1 FROM t AS `sql_no_cache`",
+			sqlB: "SELECT SQL_NO_CACHE 1 FROM t AS `sql_no_cache`",
+		},
+		{
+			name: "offset column and clause in the same select",
+			sqlA: "SELECT offset - 1 FROM t LIMIT 2 OFFSET 3",
+			sqlB: "SELECT `offset` - 9 FROM t LIMIT 1 OFFSET 2",
+		},
+		{
+			name: "nested literal parentheses in IN",
+			sqlA: "SELECT a IN (((1)), 2)",
+			sqlB: "SELECT a IN (((1)), 2, 3)",
+		},
+		{
+			name: "wrapped VALUES rows",
+			sqlA: "INSERT INTO t VALUES ((1)), ((2))",
+			sqlB: "INSERT INTO t VALUES ((1)), ((2)), ((3))",
+		},
+		{
+			name: "nested literal parentheses in ROW",
+			sqlA: "INSERT INTO t VALUES ROW(((1)), ((NULL))), ROW(('x'), (-2))",
+			sqlB: "INSERT INTO t VALUES ROW(3,4), ROW(5,6), ROW(7,8)",
+		},
+		{
+			name: "standalone VALUES constructors",
+			sqlA: "VALUES ROW(((1))), ROW((2))",
+			sqlB: "VALUES ROW(3), ROW(4), ROW(5)",
+		},
+		{
+			name: "qualified and unqualified identifiers with comments",
+			sqlA: "SELECT offset, t./* a */offset FROM t 'offset'",
+			sqlB: "SELECT `offset`, `t`.`offset` FROM `t` `offset`",
+		},
+		{
+			name: "bare end column separate from case end",
+			sqlA: "SELECT CASE WHEN end IS NULL THEN -1 ELSE end END FROM t",
+			sqlB: "SELECT CASE WHEN `end` IS NULL THEN 2 ELSE `end` END FROM t",
+		},
+		{
+			name: "contextual asof keyword case",
+			sqlA: "SELECT * FROM l l asof JOIN r ON l.ts >= r.ts",
+			sqlB: "SELECT * FROM l l ASOF JOIN r ON l.ts >= r.ts",
+		},
+		{
+			name: "contextual asof alias",
+			sqlA: "SELECT * FROM l asof JOIN r ON asof.k = r.k",
+			sqlB: "SELECT * FROM l `asof` JOIN r ON `asof`.k = r.k",
+		},
+		{
+			name: "contextual unpivot keyword case",
+			sqlA: "SELECT u.* FROM t unpivot (v FOR k IN (a,b)) u",
+			sqlB: "SELECT u.* FROM t UNPIVOT (v FOR k IN (a,b)) u",
+		},
+		{
+			name: "contextual lock phrase keyword case",
+			sqlA: "SELECT nowait FROM t FOR UPDATE nowait",
+			sqlB: "SELECT `nowait` FROM t FOR UPDATE NOWAIT",
+		},
 	}
 
 	for _, tc := range pairs {
@@ -342,6 +412,36 @@ func TestComputeStatementDigestTextStructuralDistinction(t *testing.T) {
 			sqlB:     `SELECT "ColA" FROM t`,
 			sqlModeB: "ANSI_QUOTES",
 		},
+		{
+			name: "implicit RETURNING alias identity",
+			sqlA: "DELETE FROM t RETURNING a 'foo'",
+			sqlB: "DELETE FROM t RETURNING a 'bar'",
+		},
+		{
+			name: "preserve expression position between literal runs",
+			sqlA: "SELECT a IN (1, 2, b, 3, 4, 5)",
+			sqlB: "SELECT a IN (1, 2, 3, b, 4, 5)",
+		},
+		{
+			name: "parentheses do not hide a computed element",
+			sqlA: "INSERT INTO t VALUES (((1) + 2)), ((3))",
+			sqlB: "INSERT INTO t VALUES ((1)), ((3))",
+		},
+		{
+			name: "preserve position of computed VALUES row",
+			sqlA: "INSERT INTO t VALUES (1),(2),(a),(3),(4),(5)",
+			sqlB: "INSERT INTO t VALUES (1),(2),(3),(a),(4),(5)",
+		},
+		{
+			name: "wrapped user variable is not a literal",
+			sqlA: "SELECT a IN (((@x)), 1)",
+			sqlB: "SELECT a IN (((3)), 1)",
+		},
+		{
+			name: "boolean and bitwise expressions are not literal lists",
+			sqlA: "SELECT a IN ((TRUE), 1), b IN ((~1), 2)",
+			sqlB: "SELECT a IN ((2), 1), b IN ((1), 2)",
+		},
 	}
 
 	for _, tc := range pairs {
@@ -424,6 +524,52 @@ func TestComputeStatementDigestTextFormattingAndOperators(t *testing.T) {
 			sql:  "SELECT @@max_digest_length, @@GLOBAL.max_digest_length",
 			want: "SELECT @@`max_digest_length` , @@GLOBAL . `max_digest_length`",
 		},
+		{
+			name: "compound DDL keeps its column attributes",
+			sql:  "BEGIN SELECT 1; ALTER TABLE t ADD COLUMN a INT NOT NULL; END",
+			want: "BEGIN SELECT ? ; ALTER TABLE `t` ADD COLUMN `a` INT NOT NULL ; END",
+		},
+		{
+			name: "null roles within one block",
+			sql:  "BEGIN CREATE TABLE t (a INT NULL DEFAULT NULL); SELECT NULL IS NOT NULL; END; /* tail */",
+			want: "BEGIN CREATE TABLE `t` ( `a` INT NULL DEFAULT ? ) ; SELECT ? IS NOT NULL ; END",
+		},
+		{
+			name: "date literal",
+			sql:  "SELECT DATE '2022-01-01'",
+			want: "SELECT DATE ?",
+		},
+		{
+			name: "same spelling in distinct roles",
+			sql:  "SELECT SQL_NO_CACHE -1, offset - 1 FROM t AS `sql_no_cache` LIMIT 2 OFFSET 1",
+			want: "SELECT SQL_NO_CACHE ? , `offset` - ? FROM `t` AS `sql_no_cache` LIMIT ? OFFSET ?",
+		},
+		{
+			name: "numeric literal and binary sign in returning",
+			sql:  "DELETE FROM t RETURNING -1, a - -2 'v'",
+			want: "DELETE FROM `t` RETURNING ? , `a` - ? `v`",
+		},
+		{
+			name: "wrapped literals in IN keep adjacent expressions intact",
+			sql:  "SELECT a IN (((-1)), (('x')), (NULL)), ((2)), f((3)) FROM t",
+			want: "SELECT `a` IN (...) , ( ( ? ) ) , `f` ( ( ? ) ) FROM `t`",
+		},
+		{
+			name: "typed literal and same spelled string alias in executable comment",
+			sql:  "SELECT /*!50000 TIMESTAMP '2022-01-01 00:00:00' 'timestamp' */",
+			want: "SELECT TIMESTAMP ? `timestamp`",
+		},
+		{
+			name: "signs on identifiers are retained",
+			sql:  "SELECT -offset, +m FROM t",
+			want: "SELECT - `offset` , + `m` FROM `t`",
+		},
+		{
+			name:    "column nullability in high not mode",
+			sqlMode: "HIGH_NOT_PRECEDENCE",
+			sql:     "BEGIN ALTER TABLE t ADD COLUMN a INT NOT NULL; SELECT NULL IS NOT NULL; END",
+			want:    "BEGIN ALTER TABLE `t` ADD COLUMN `a` INT NOT NULL ; SELECT ? IS NOT NULL ; END",
+		},
 	}
 
 	for _, tc := range cases {
@@ -469,6 +615,9 @@ func TestComputeStatementDigestTextLimitsAndErrors(t *testing.T) {
 		{"comment only", "/* comment */"},
 		{"bare semicolon", ";"},
 		{"multiple semicolons", "SELECT 1;;"},
+		{"leading semicolon", ";SELECT 1"},
+		{"leading compound delimiter", ";BEGIN SELECT 1; END"},
+		{"leading compound delimiter before a trailing delimiter", "/* head */ ; BEGIN SELECT 1; END; -- tail"},
 		{"multi-statement", "SELECT 1; SELECT 2"},
 		{"compound statement with extra trailing semicolon", "BEGIN SELECT 1; END;;"},
 		{"syntax error", "SELECT FROM"},
@@ -481,5 +630,17 @@ func TestComputeStatementDigestTextLimitsAndErrors(t *testing.T) {
 			_, _, err := ComputeStatementDigestText(ctx, tc.sql, "", 1024)
 			require.Error(t, err)
 		})
+	}
+}
+
+func TestComputeStatementDigestTextParseLimits(t *testing.T) {
+	ctx := WithParseLimits(t.Context(), ParseLimits{Input: 128, Tokens: 2, Work: 256})
+	_, _, err := ComputeStatementDigestText(ctx, "SELECT offset FROM t", "", 1024)
+	require.ErrorIs(t, err, ErrParseLimit)
+
+	// The parser still validates input even with digest output disabled.
+	for _, sql := range []string{";BEGIN SELECT 1; END", "SELECT a IN (1, ?)"} {
+		_, _, err := ComputeStatementDigestText(t.Context(), sql, "", 0)
+		require.Error(t, err, sql)
 	}
 }
