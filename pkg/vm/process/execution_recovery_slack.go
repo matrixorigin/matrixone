@@ -61,9 +61,9 @@ import "math"
 //     readers AggregateUsed and the budget's snapshot sync every generation
 //     at one instant (syncAllRecoverySlackLocked). AvailableMemory and
 //     RetainedLimit, advisory limits read while operators grow, sync every
-//     generation one after another without freezing the balances, so they
-//     do not send raises to the locked path; they are exact when no raise
-//     draws during the read.
+//     generation that drew since their last read, one after another without
+//     freezing the balances, so they do not send raises to the locked path;
+//     they are exact when no raise draws during the read.
 //
 // Slack is charged to used and aggregateUsed but not to
 // recoveryCapacityUnused, which only floors own.
@@ -84,9 +84,27 @@ func (g *ExecutionResourceGeneration) drawRecoverySlack(size uint64) bool {
 			return false
 		}
 		if g.recoverySlackLeft.CompareAndSwap(left, left-size) {
+			g.markRecoverySlackDrawn()
 			return true
 		}
 	}
+}
+
+// markRecoverySlackDrawn lists g for the advisory readers' next sync, once
+// per sync: the flag is checked after the draw's CAS and cleared by the
+// reader before its sync, so either the reader's sync sees the draw or the
+// draw lists g again.
+func (g *ExecutionResourceGeneration) markRecoverySlackDrawn() {
+	if g.recoverySlackDrawn.Load() || !g.recoverySlackDrawn.CompareAndSwap(false, true) {
+		return
+	}
+	b := g.budget
+	b.recoverySlackDrawnMu.Lock()
+	if b.recoverySlackDrawn == nil {
+		b.recoverySlackDrawn = make(map[*ExecutionResourceGeneration]struct{})
+	}
+	b.recoverySlackDrawn[g] = struct{}{}
+	b.recoverySlackDrawnMu.Unlock()
 }
 
 // acquireRecoveryCapacityInSteps admits size more bytes of recovery floor. It
@@ -200,14 +218,29 @@ func (g *ExecutionResourceGeneration) syncRecoverySlackLocked() {
 	}
 }
 
-// syncRecoverySlackLocked syncs every generation holding slack, one after
-// another, for the advisory readers AvailableMemory and RetainedLimit: exact
-// when no raise draws meanwhile, and otherwise missing at most the draws made
-// during the read. b.mu must be held.
+// syncRecoverySlackLocked syncs every generation that drew without the lock
+// since the last such sync, one after another, for the advisory readers
+// AvailableMemory and RetainedLimit: exact when no raise draws meanwhile, and
+// otherwise missing at most the draws made during the read. Generations that
+// did not draw cost nothing, so idle queries holding slack do not slow every
+// reader of the CN. b.mu must be held.
 func (b *ExecutionResourceBudget) syncRecoverySlackLocked() {
-	for g := range b.recoverySlackOwners {
+	b.recoverySlackDrawnMu.Lock()
+	drawn := b.recoverySlackDrawn
+	b.recoverySlackDrawn = nil
+	b.recoverySlackDrawnMu.Unlock()
+	for g := range drawn {
+		g.recoverySlackDrawn.Store(false)
 		g.syncRecoverySlackLocked()
 	}
+}
+
+// forgetRecoverySlackDrawn unlists a closing generation.
+func (g *ExecutionResourceGeneration) forgetRecoverySlackDrawn() {
+	b := g.budget
+	b.recoverySlackDrawnMu.Lock()
+	delete(b.recoverySlackDrawn, g)
+	b.recoverySlackDrawnMu.Unlock()
 }
 
 // syncAllRecoverySlackLocked syncs every generation holding slack at one

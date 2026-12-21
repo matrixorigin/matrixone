@@ -273,11 +273,15 @@ type ExecutionResourceBudget struct {
 	recoveryCapacityUnused uint64
 	// recoverySlack is the part of aggregateUsed held by generations as
 	// optional recovery slack, and recoverySlackOwners the generations holding
-	// any; see execution_recovery_slack.go.
-	recoverySlack       uint64
-	recoverySlackOwners map[*ExecutionResourceGeneration]struct{}
-	queryCap            uint64
-	capProvider         func() (uint64, error)
+	// any; recoverySlackDrawn, guarded by recoverySlackDrawnMu, lists the
+	// generations that drew without b.mu since the advisory readers' last
+	// sync. See execution_recovery_slack.go.
+	recoverySlack        uint64
+	recoverySlackOwners  map[*ExecutionResourceGeneration]struct{}
+	recoverySlackDrawnMu sync.Mutex
+	recoverySlackDrawn   map[*ExecutionResourceGeneration]struct{}
+	queryCap             uint64
+	capProvider          func() (uint64, error)
 	// cap cache fields are protected by b.mu. refreshMu serializes only cache
 	// misses/provider calls. refreshEpoch lets a failed admission avoid a second
 	// provider call when another goroutine has already refreshed.
@@ -1003,8 +1007,10 @@ type ExecutionResourceGeneration struct {
 	recoverySlack                                 uint64
 	// recoverySlackLeft is the part of recoverySlack not yet drawn, plus
 	// recoverySlackFrozen while a lowered cap holds draws; raises take from
-	// it without b.mu. See execution_recovery_slack.go.
+	// it without b.mu. recoverySlackDrawn is set while g is listed in the
+	// budget's recoverySlackDrawn. See execution_recovery_slack.go.
 	recoverySlackLeft                                       atomic.Uint64
+	recoverySlackDrawn                                      atomic.Bool
 	reserveCount, rejectCount, reconcileCount, releaseCount uint64
 	peakUsed                                                uint64
 }
@@ -1358,6 +1364,7 @@ func (g *ExecutionResourceGeneration) Close() {
 	g.closed = true
 	g.releaseRecoverySlackLocked()
 	g.budget.mu.Unlock()
+	g.forgetRecoverySlackDrawn()
 }
 
 // AcquireAllocationCapacity applies the execution query/CN policy to a physical
