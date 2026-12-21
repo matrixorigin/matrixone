@@ -17,4 +17,31 @@ select cast(x as signed) as n from (select nextval('s') as x from src) d where x
 select cast(nextval('s') as signed) as n;
 ➤ n[-5,64,0]  𝄀
 20002
+create sequence branch_s start 1;
+select cast(count(distinct currval('branch_s')) as signed) as n
+from (select nextval('branch_s') x from src where k=1
+union all select nextval('branch_s') x from src) d where x is not null;
+➤ n[-5,64,0]  𝄀
+1
+select cast(nextval('branch_s') as signed) as n;
+➤ n[-5,64,0]  𝄀
+10002
+create sequence filter_s start 1;
+select cast(count(distinct currval('filter_s')) as signed) as n
+from (select k from src where nextval('filter_s') is not null) d;
+➤ n[-5,64,0]  𝄀
+1
+create sequence small_s as bigint maxvalue 9000 start 1 no cycle;
+select cast(currval('branch_s') as signed) as n
+from (select nextval('small_s') x from src) d where x is not null limit 1;
+➤ n[-5,64,0]  𝄀
+10002
+create sequence unused_s start 1;
+select cast(count(x) as signed) as n from (select nextval('unused_s') x from src) d
+where currval('branch_s')='0';
+➤ n[-5,64,0]  𝄀
+0
+select cast(nextval('unused_s') as signed) as n;
+➤ n[-5,64,0]  𝄀
+1
 drop database issue35478;

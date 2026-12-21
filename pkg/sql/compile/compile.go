@@ -1502,7 +1502,7 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 
 	hasSequence := plan2.QueryContainsSequenceFunction(qry)
 	if hasSequence {
-		c.sequencePublications = plan2.SequencePublicationPoints(qry)
+		c.sequencePublications = plan2.SequencePublicationPoints(qry, func(name string) string { return function.SequenceRelationName(c.proc, name) })
 		defer func() { c.sequencePublications = nil }()
 	}
 	c.execType = vectorQueryExecType(sequenceExecType(
@@ -1997,6 +1997,15 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 	nodes []*plan.Node,
 	outerUnionAllDemand bool,
 ) ([]*Scope, error) {
+	publish := c.sequencePublications[curNodeIdx]
+	ss, err := c.compilePlanNode(step, curNodeIdx, nodes, outerUnionAllDemand && !publish)
+	if err == nil && publish {
+		ss = c.compileSequencePublication(ss)
+	}
+	return ss, err
+}
+
+func (c *Compile) compilePlanNode(step, curNodeIdx int32, nodes []*plan.Node, outerUnionAllDemand bool) ([]*Scope, error) {
 	start := time.Now()
 	defer func() {
 		v2.TxnStatementCompilePlanScopeHistogram.Observe(time.Since(start).Seconds())
@@ -2115,9 +2124,6 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 			ss = c.compileProjection(node, ss)
 		}
 		ss = c.compileSort(node, ss)
-		if c.sequencePublications[curNodeIdx] {
-			ss = c.compileSequencePublication(ss)
-		}
 		return ss, nil
 	case plan.Node_AGG:
 		if err = preflightPercentileConfigs(node, c.proc); err != nil {
@@ -2128,7 +2134,7 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 		}
 		childNodeID := node.Children[0]
 		childNode := nodes[childNodeID]
-		preserveDistinctOwners := canPreserveParallelUnionDistinctOwners(node, childNode) &&
+		preserveDistinctOwners := !c.sequencePublications[childNodeID] && canPreserveParallelUnionDistinctOwners(node, childNode) &&
 			c.canCompileParallelUnionAllAggregate(node) && !c.canCompileShuffleGroup(node)
 		if preserveDistinctOwners {
 			ss, err = c.compileUnionInput(step, childNodeID, nodes, true)
@@ -6763,7 +6769,7 @@ func (c *Compile) compileParallelUnionAllInput(
 	// TP consumers rely on IsSingleScope and only attach their operator to
 	// the first scope. Keep the ordinary merged input instead of exposing
 	// independent branches that those consumers would silently ignore.
-	if c.IsTpQuery() {
+	if c.IsTpQuery() || c.sequencePublications[nodeID] {
 		return c.compilePlanScope(step, nodeID, nodes)
 	}
 	node := nodes[nodeID]

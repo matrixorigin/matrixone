@@ -16,6 +16,7 @@ package plan
 
 import (
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
@@ -24,32 +25,33 @@ import (
 // use the function id rather than SQL text: a user-defined name or an
 // unresolved/prepared placeholder must not accidentally change placement.
 func ContainsSequenceFunction(expr *planpb.Expr) bool {
-	return sequenceAccess(expr, true, true)
+	return visitSequenceCalls(expr, func(_ int32, _ *planpb.Function) bool { return true })
 }
 
-func sequenceAccess(expr *planpb.Expr, read, write bool) bool {
+func visitSequenceCalls(expr *planpb.Expr, match func(int32, *planpb.Function) bool) bool {
+	found := false
 	if expr == nil {
 		return false
 	}
-	found := false
-	_ = planpb.VisitExprTree(expr, func(candidate *planpb.Expr) error {
-		if found {
+	_ = planpb.VisitExprTree(expr, func(e *planpb.Expr) error {
+		fn := e.GetF()
+		if found || fn == nil || fn.Func == nil {
 			return nil
 		}
-		fn := candidate.GetF()
-		if fn == nil || fn.Func == nil {
-			return nil
-		}
-		fid, _ := function.DecodeOverloadID(fn.Func.Obj & function.DistinctMask)
-		switch fid {
-		case function.NEXTVAL, function.SETVAL:
-			found = write
-		case function.CURRVAL, function.LASTVAL:
-			found = read
+		id, _ := function.DecodeOverloadID(fn.Func.Obj & function.DistinctMask)
+		switch id {
+		case function.NEXTVAL, function.SETVAL, function.CURRVAL, function.LASTVAL:
+			found = match(id, fn)
 		}
 		return nil
 	})
 	return found
+}
+
+func readsSequence(e *planpb.Expr) bool {
+	return visitSequenceCalls(e, func(id int32, _ *planpb.Function) bool {
+		return id == function.CURRVAL || id == function.LASTVAL
+	})
 }
 
 // QueryContainsSequenceFunction reports whether any expression in the bound
@@ -207,46 +209,141 @@ func nodeHasExecutionExpr(node *planpb.Node, match func(*planpb.Expr) bool) bool
 	return anyExecutionExpr(match, IndexSearchScanExprs(node.IndexSearchScan)...)
 }
 
-// SequencePublicationPoints finds projections whose effects are visible to
-// an enclosing observer. Expressions in the same projection retain their
-// existing evaluation order. A shared CTE may have both kinds of readers.
-func SequencePublicationPoints(q *planpb.Query) map[int32]bool {
-	var points map[int32]bool
-	seen := make(map[int32]bool)
-	var visit func(int32, bool)
-	visit = func(id int32, observed bool) {
-		if id < 0 || int(id) >= len(q.Nodes) || q.Nodes[id] == nil {
-			return
+// Literal names use the same case policy as the runtime lookup.
+type sequenceNames map[string]struct{}
+
+func (names *sequenceNames) add(name string) {
+	if *names == nil {
+		*names = make(sequenceNames)
+	}
+	(*names)[name] = struct{}{}
+}
+
+func (reads sequenceNames) observes(writes sequenceNames) bool {
+	if len(reads) == 0 || len(writes) == 0 {
+		return false
+	}
+	for name := range reads {
+		if _, ok := writes[name]; ok || name == "" {
+			return true
 		}
-		if prev, ok := seen[id]; ok && (prev || !observed) {
-			return
-		}
-		seen[id] = observed
-		node := q.Nodes[id]
-		if observed && node.NodeType == planpb.Node_PROJECT && anyExecutionExpr(func(e *planpb.Expr) bool {
-			return sequenceAccess(e, false, true)
-		}, node.ProjectList...) {
-			if points == nil {
-				points = make(map[int32]bool)
+	}
+	return false
+}
+
+// LASTVAL observes even a dynamic writer. CURRVAL requires a proven
+// name match: treating a parameter as a wildcard could exhaust an unrelated
+// sequence under LIMIT. Never specialize a reusable plan to one binding.
+type sequenceAccess struct {
+	reads, writes sequenceNames
+	normalize     func(string) string
+}
+
+func (a *sequenceAccess) collect(expr *planpb.Expr) bool {
+	return visitSequenceCalls(expr, func(fid int32, fn *planpb.Function) bool {
+		name := ""
+		if len(fn.Args) > 0 {
+			if lit := fn.Args[0].GetLit(); lit != nil && lit.Src == nil && lit.GetSval() != "" {
+				name = a.normalize(lit.GetSval())
 			}
-			points[id] = true
 		}
-		observed = observed || nodeHasExecutionExpr(node, func(e *planpb.Expr) bool {
-			return sequenceAccess(e, true, false)
-		})
-		for _, child := range node.Children {
-			visit(child, observed)
+		if fid == function.NEXTVAL || fid == function.SETVAL {
+			a.writes.add(name)
+		} else if fid == function.LASTVAL || name != "" {
+			a.reads.add(name)
 		}
-		if node.NodeType == planpb.Node_SINK_SCAN {
-			for _, step := range node.SourceStep {
+		return false
+	})
+}
+
+func (builder *QueryBuilder) filtersObserveSequence(id int32, filters []*planpb.Expr) bool {
+	if !anyExecutionExpr(readsSequence, filters...) {
+		return false
+	}
+	lower := builder.compCtx.GetLowerCaseTableNames()
+	normalize := func(name string) string {
+		if lower == 1 {
+			return tree.NewCStr(name, 1).Compare()
+		}
+		return name
+	}
+	access := sequenceAccess{normalize: normalize}
+	for _, expr := range filters {
+		access.collect(expr)
+	}
+	_, inputs := sequenceDependencies(builder.qry, []int32{id}, normalize)
+	return access.reads.observes(inputs[id].all)
+}
+
+// SequencePublicationPoints marks the input to a reader, after all of that
+// input's producers (including UNION branches) have converged. Only writes
+// that can still be streaming cross an edge. Reads and writes within one
+// operator retain their existing evaluation order.
+func SequencePublicationPoints(q *planpb.Query, normalize func(string) string) map[int32]bool {
+	points, _ := sequenceDependencies(q, q.Steps, normalize)
+	return points
+}
+
+// A completed branch may emit its first row while a sibling still writes.
+// Remember its writes across local barriers so a fan-in restores the need
+// for a single publication point above all branches.
+type sequenceWrites struct {
+	all, pending sequenceNames
+}
+
+func (names *sequenceNames) include(other sequenceNames) {
+	for name := range other {
+		names.add(name)
+	}
+}
+
+func sequenceDependencies(q *planpb.Query, roots []int32, normalize func(string) string) (map[int32]bool, map[int32]sequenceWrites) {
+	seen := make(map[int32]sequenceWrites)
+	var points map[int32]bool
+	var visit func(int32) sequenceWrites
+	visit = func(id int32) sequenceWrites {
+		if prev, ok := seen[id]; ok {
+			return prev
+		}
+		if id < 0 || int(id) >= len(q.Nodes) || q.Nodes[id] == nil {
+			return sequenceWrites{}
+		}
+		seen[id] = sequenceWrites{}
+		n := q.Nodes[id]
+		access := sequenceAccess{normalize: normalize}
+		nodeHasExecutionExpr(n, access.collect)
+		var out sequenceWrites
+		out.all.include(access.writes)
+		out.pending = access.writes
+		for _, child := range n.Children {
+			input := visit(child)
+			out.all.include(input.all)
+			if access.reads.observes(input.pending) {
+				if points == nil {
+					points = make(map[int32]bool)
+				}
+				points[child] = true
+			} else {
+				out.pending.include(input.pending)
+			}
+		}
+		if len(n.Children) > 1 {
+			out.pending = out.all
+		}
+		if n.NodeType == planpb.Node_SINK_SCAN {
+			for _, step := range n.SourceStep {
 				if step >= 0 && int(step) < len(q.Steps) {
-					visit(q.Steps[step], observed)
+					producer := visit(q.Steps[step])
+					out.all.include(producer.all)
+					out.pending.include(producer.pending)
 				}
 			}
 		}
+		seen[id] = out
+		return out
 	}
-	for _, root := range q.Steps {
-		visit(root, false)
+	for _, root := range roots {
+		visit(root)
 	}
-	return points
+	return points, seen
 }
