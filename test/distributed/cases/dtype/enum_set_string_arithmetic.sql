@@ -47,6 +47,14 @@ select e + @a, @b - s from t where id = 1;
 -- numeric operands keep the integer domain
 select e + id, s * id, e % cast('90000' as unsigned), e + 1.25 from t where id = 1;
 
+-- HEX and BIT literals are exact integers
+select 0x20000000000001 % s, s + 0x20000000000001, e * b'11' from t where id = 1;
+
+-- short strings have their own storage type
+create table short_text (e enum('1','9'), s set('1','9'), v varchar(4) collate utf8mb4_bin, c char(2) collate utf8mb4_bin);
+insert into short_text values ('9', '9', '1.5', '-3');
+select e + v, v % s, c - e, s * c from short_text;
+
 -- stored definitions keep their existing binding (#35513)
 create table g (id int primary key, e enum('1','9'), v varchar(20), a bigint generated always as (e + v) stored, check (e + v < 100));
 insert into g (id, e, v) values (1, '9', '7');

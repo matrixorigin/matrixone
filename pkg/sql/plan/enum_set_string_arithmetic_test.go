@@ -36,7 +36,7 @@ func TestEnumSetArithmeticConvertsStringOperandToDouble(t *testing.T) {
 		"enum": {Id: int32(types.T_enum), Enumvalues: "1,9"},
 		"set":  {Id: int32(types.T_uint64), Enumvalues: "1,9"},
 	}
-	texts := []types.T{types.T_varchar, types.T_char, types.T_text}
+	texts := []types.T{types.T_varchar, types.T_char, types.T_text, types.T_rune4}
 	for name, storage := range storages {
 		for _, text := range texts {
 			for _, op := range []string{"+", "-", "*", "%"} {
@@ -102,6 +102,8 @@ func TestEnumSetArithmeticKeepsOtherOperandTypes(t *testing.T) {
 	}{
 		{planpb.Type{Id: int32(types.T_enum), Enumvalues: "1,9"}, "select n_name + n_regionkey from nation", types.T_int64},
 		{planpb.Type{Id: int32(types.T_uint64), Enumvalues: "1,9"}, "select n_name + cast(n_comment as unsigned) from nation", types.T_uint64},
+		{planpb.Type{Id: int32(types.T_uint64), Enumvalues: "1,9"}, "select 0x20000000000001 % n_name from nation", types.T_uint64},
+		{planpb.Type{Id: int32(types.T_uint64), Enumvalues: "1,9"}, "select n_name * b'11' from nation", types.T_uint64},
 		{planpb.Type{Id: int32(types.T_enum), Enumvalues: "1,9"}, "select cast(n_name as unsigned) + n_comment from nation", types.T_uint64},
 		{planpb.Type{Id: int32(types.T_uint16)}, "select n_name + n_comment from nation", types.T_uint16},
 		{planpb.Type{Id: int32(types.T_uint16)}, "select if(n_nationkey = 1, n_name, n_name) + n_comment from nation", types.T_uint16},

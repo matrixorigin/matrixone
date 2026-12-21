@@ -1188,8 +1188,19 @@ func (b *baseBinder) castStringPeerOfMySQLSpecialType(name string, args []*plan.
 	}
 	for i, arg := range args {
 		peer := args[1-i]
-		if arg == nil || peer == nil || !types.T(arg.Typ.Id).IsMySQLString() || !readsMySQLSpecialStorage(peer) {
+		if arg == nil || peer == nil || !readsMySQLSpecialStorage(peer) {
 			continue
+		}
+		// HEX and BIT literals are strings only in form; they are exact integers.
+		oid := types.T(arg.Typ.Id)
+		if !oid.IsMySQLString() && !oid.IsRune() || isBinaryNumericLiteral(arg) {
+			continue
+		}
+		var err error
+		if oid.IsRune() {
+			if arg, err = runeAsString(b.GetContext(), arg); err != nil {
+				return nil, err
+			}
 		}
 		number, err := appendCastBeforeExpr(b.GetContext(), arg, makeSimplePlan2Type(types.T_float64))
 		if err != nil {
