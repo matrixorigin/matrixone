@@ -57,14 +57,16 @@ const (
 // set most bits of their rows, so a pair takes about a bit instead of a cell
 // of a hash table, and the integer tables that number the values stay small.
 //
-// When the matrix with its numbering would take more than half the memory of
-// packed keys for the same pairs, or the move to packed keys would hold more
-// than an eighth of it besides them, as with many sources of a few targets
-// each, its pairs move to packed keys, which then take all later rows. The
-// move frees the numbering first and then only frees what it holds, so it
-// needs at most an eighth of packed keys more than packed keys alone. Density
-// alone does not decide: a search over a few sources starts with few bits set
-// in each row.
+// The matrix is for small data: with an allocation account, its pairs move to
+// packed keys, which then take all later rows, once their packed keys would
+// take more than a quarter of the memory left (see large). They move as well
+// when the matrix with its numbering would take more than half the memory of
+// packed keys for the same pairs, or the move would hold more than an eighth
+// of it besides them, as with many sources of a few targets each. The move
+// frees the numbering first and then only frees what it holds, so past the
+// first MiB it needs at most an eighth of packed keys more than packed keys
+// alone. Density alone does not decide: a search over a few sources starts
+// with few bits set in each row.
 type bitMatrix struct {
 	proc    *process.Process
 	ctr     *container
@@ -121,23 +123,31 @@ func useBitMatrix(vecs []*vector.Vector) bool {
 // bitMatrixMinRoom left in it and in the memory of the statement and the CN.
 // Without an account it has.
 func (ctr *container) roomForBitMatrix(proc *process.Process) bool {
+	room, limited := ctr.room(proc)
+	return !limited || room >= bitMatrixMinRoom
+}
+
+// room returns how much more an operator with an allocation account may
+// allocate: the least of what is left in the account and in the memory of the
+// statement and the CN. Without an account there is no limit.
+func (ctr *container) room(proc *process.Process) (uint64, bool) {
 	room, accounted := ctr.allocation.AccountRoom()
 	if !accounted {
-		return true
-	}
-	if room < bitMatrixMinRoom {
-		return false
+		return 0, false
 	}
 	budget, err := proc.GetExecutionAllocationBudget()
 	if err != nil {
-		return false
+		return 0, true
 	}
 	available, ok := budget.(interface{ AvailableMemory() (uint64, error) })
 	if !ok {
-		return false
+		return 0, true
 	}
 	memory, err := available.AvailableMemory()
-	return err == nil && memory >= bitMatrixMinRoom
+	if err != nil {
+		return 0, true
+	}
+	return min(room, memory), true
 }
 
 func newBitMatrix(proc *process.Process, ctr *container, vecs []*vector.Vector) (*bitMatrix, error) {
@@ -227,7 +237,7 @@ func (k *bitMatrix) insert(vecs []*vector.Vector, start, n int, inserted *bitmap
 			inserted.Add(uint64(start + i))
 		}
 	}
-	if k.sparse(0, 0) {
+	if k.sparse(0, 0) || k.large() {
 		return k.convert()
 	}
 	return nil
@@ -283,6 +293,17 @@ func (k *bitMatrix) sparse(words, bytes int64) bool {
 	}
 	packed := k.packedBytes()
 	return total > packed/2 || k.moveCost()+8*words+bytes > packed/8
+}
+
+// large reports whether the pairs are large for the memory left: with an
+// allocation account, their packed keys would take more than a quarter of the
+// room left. They then move to packed keys, as large data does, while the
+// move fits: a unit adds at most hashmap.UnitLimit pairs, so their packed
+// tables at most double since the last check, and need at most half of the
+// room, besides the eighth of them the move holds.
+func (k *bitMatrix) large() bool {
+	room, limited := k.ctr.room(k.proc)
+	return limited && uint64(k.packedBytes()) > room/4
 }
 
 // packedBytes is the size of the tables of packed keys grown for the pairs:

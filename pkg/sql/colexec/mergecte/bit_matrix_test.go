@@ -714,6 +714,95 @@ func TestMergeCTEBitMatrixValuesGrowFitWherePackedFits(t *testing.T) {
 	}
 }
 
+// The bit matrix is for small data: once the packed keys of its pairs would
+// take more than a quarter of the memory left, it moves while the move fits.
+// The inputs of the reviews, each with its neighbour, near the peak of packed
+// keys alone: whatever fits with packed keys fits with the bit matrix, and
+// both keep every pair once.
+func TestMergeCTEBitMatrixLargeDataMoves(t *testing.T) {
+	needExactHash(t)
+	run := func(limit uint64, rows func(int64) [][2]int64, n int64) {
+		for _, matrix := range []bool{false, true} {
+			_, kept, err := accountedPairs(t, limit, int64(limit), matrix, rows, n)
+			require.NoError(t, err, "%d rows, matrix %v", n, matrix)
+			require.Equal(t, int(n), kept)
+		}
+	}
+	for _, n := range []int64{173*8192 - 1, 173 * 8192} {
+		run(78<<20, fiveSources(125, 120*8192, -1, nil), n)
+	}
+	fourSources := func(start int64) (rows [][2]int64) {
+		for i := start; i < start+8192; i++ {
+			if i < 96*8192 {
+				rows = append(rows, [2]int64{i % 4, i / 4})
+			} else {
+				rows = append(rows, [2]int64{i, 196607})
+			}
+		}
+		return rows
+	}
+	for _, n := range []int64{96*8192 + 198, 96*8192 + 199} {
+		run(66<<20, fourSources, n)
+	}
+	// The packed table for the pairs doubles at the 524,289th pair, also when
+	// the matrix does not grow.
+	fiveThenFar := func(start int64) (rows [][2]int64) {
+		for i := start; i < start+8192; i++ {
+			if i < 65*8192 {
+				rows = append(rows, [2]int64{i % 5, i / 5})
+			} else {
+				rows = append(rows, [2]int64{i, 106495})
+			}
+		}
+		return rows
+	}
+	for _, n := range []int64{537068, 537069, 66 * 8192} {
+		run(65<<20, fiveThenFar, n)
+	}
+	// The same with the table of the pairs with a NULL, in 77 MiB.
+	for _, n := range []int64{173*8192 + 875, 173*8192 + 876, 174 * 8192} {
+		run(77<<20, fiveSources(125, 120*8192, 173*8192, func(i int64) [2]int64 { return [2]int64{i, 434175} }), n)
+	}
+	// NULL pairs before the boundary of the plain table, in 66 MiB; and a unit
+	// in which both tables grow.
+	nullThenFive := func(nulls, far int64) func(int64) [][2]int64 {
+		return func(start int64) (rows [][2]int64) {
+			for i := start; i < start+8192; i++ {
+				switch {
+				case i < 524288:
+					rows = append(rows, [2]int64{i % 5, i / 5})
+				case i < 524288+nulls:
+					rows = append(rows, [2]int64{nullPair, i - 524288})
+				case i < 540672:
+					x := i - nulls
+					rows = append(rows, [2]int64{x % 5, x / 5})
+				default:
+					rows = append(rows, [2]int64{i, far})
+				}
+			}
+			return rows
+		}
+	}
+	for _, n := range []int64{545337, 545338} {
+		run(66<<20, nullThenFive(8448, 106444), n)
+		run(66<<20, nullThenFive(8193, 106495), n)
+	}
+	// 96 sources over few targets stay below the floor of 1 MiB, in 64.25 MiB.
+	manySources := func(start int64) (rows [][2]int64) {
+		for i := start; i < start+8192; i++ {
+			if i < 65*8192 {
+				rows = append(rows, [2]int64{i % 96, i / 96})
+			} else {
+				rows = append(rows, [2]int64{i, 5546})
+			}
+		}
+		return rows
+	}
+	for _, n := range []int64{616527, 616528} {
+		run(64<<20+256<<10, manySources, n)
+	}
+}
+
 // Eight sources over 8,192 targets, then sources of 40 high targets each, so
 // that each takes a row of about 1 KiB: blocks of similar density. Through 153
 // batches of 8,192 pairs, packed keys alone fit in 80 MiB of statement memory
