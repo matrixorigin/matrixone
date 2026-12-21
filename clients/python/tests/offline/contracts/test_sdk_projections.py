@@ -264,7 +264,7 @@ def test_wildcard_spelling_preserves_processor_position(client, star):
 
 
 def test_projection_preserves_quoted_names_and_executable_comment_fields():
-    from matrixone._sql_literals import projection_fields
+    from matrixone._projection import projection_fields
 
     assert projection_fields('db . items . *') == ['db.items.*']
     assert projection_fields('"a . b" . "items" . *') == ['"a . b"."items".*']
@@ -328,21 +328,49 @@ def test_legacy_column_lookup_rejects_unknown_and_ambiguous_names(client):
 
     query = Query(Mixed, client)
     for name in ('Code', 'CODE'):
-        assert query.select(name)._projection_attributes([name], query._mapped_columns()) == [
+        assert query.select(name)._projection.attributes([name], Mixed, query._mapped_columns()) == [
             'first' if name == 'Code' else 'second'
         ]
     for name in ('code', 'missing'):
         with pytest.raises(ValueError, match='physical column'):
-            query.select(name)._projection_attributes([name], query._mapped_columns())
+            query.select(name)._projection.attributes([name], Mixed, query._mapped_columns())
 
 
 def test_qualified_wildcard_keeps_unrelated_raw_join_separate(client):
-    query = client.query(Item).join('main.notes AS rhs', 'items.id=rhs.id')
-    assert query._wildcard_sources('main.items.*') == [Item.__table__]
-    assert query._wildcard_sources('rhs.*') == [None]
-    other = client.query(Item).join('other.items', 'items.id=other.items.id')
-    assert other._wildcard_sources('other.items.*') == [None]
-    assert other._wildcard_sources('main.items.*') == [Item.__table__]
-    opaque = client.query(Item).join('(SELECT 1 AS id) rhs', 'items.id=rhs.id')
+    from types import SimpleNamespace
+
+    class Typed(declarative_base()):
+        __tablename__ = 'items'
+        id = sa.Column(sa.Integer, primary_key=True)
+        n = sa.Column(PlusOne)
+        text = sa.Column(sa.String)
+
+    def project(target, star):
+        query = client.query(Typed).join(target, 'items.id=rhs.id').select(star)
+        return tuple(query._materialize(SimpleNamespace(columns=['id', 'n', 'text'], rows=[(1, 4, 'red')]))[0])
+
+    assert project('main.notes AS rhs', 'main.items.*') == (1, 5, 'red')
+    assert project('main.notes AS rhs', 'rhs.*') == (1, 4, 'red')
+    assert project('other.items', 'other.items.*') == (1, 4, 'red')
+    assert project('other.items', 'main.items.*') == (1, 5, 'red')
     with pytest.raises(ValueError, match='Ambiguous'):
-        opaque._wildcard_sources('main.items.*')
+        project('(SELECT 1 AS id) rhs', 'main.items.*')
+
+
+def test_projection_parsed_once_across_executions(client, monkeypatch):
+    from matrixone import _projection
+
+    original = _projection.projection_fields
+    calls = []
+
+    def track(sql):
+        calls.append(sql)
+        return original(sql)
+
+    monkeypatch.setattr(_projection, 'projection_fields', track)
+    fragment = 'CAST(id AS INTEGER) AS `a b`, n AS a_b'
+    query = client.query(Item).select('*', sa.type_coerce(Item.n, PlusOne).label('score'), fragment)
+    for row in (query.first(), query.all()[0]):
+        assert (row.score, getattr(row, 'a b'), row.a_b) == (5, 1, 4)
+    assert calls == ['*', fragment]
+    assert query.select(sa.func.sum(Item.n)).first().sum == 4

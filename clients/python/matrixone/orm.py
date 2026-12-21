@@ -28,7 +28,6 @@ This provides better type safety and integration with SQLAlchemy.
 
 from __future__ import annotations
 
-from collections import Counter
 import logging
 from ._query_compilation import (
     conjoin_conditions,
@@ -40,10 +39,8 @@ from ._query_compilation import (
     compile_cte,
     normalize_expression,
 )
-from ._sql_literals import (
-    column_reference_name, identifier_parts, join_name, projection_fields, sql_identifier, sql_literal,
-    substitute_parameters,
-)
+from ._projection import Projection, RowData, join_name
+from ._sql_literals import identifier_parts, sql_identifier, sql_literal, substitute_parameters
 from .sql_builder import _validate_mutation_clauses
 from copy import copy
 from typing import Any, Dict, Iterable, List, Optional, TypeVar
@@ -112,13 +109,6 @@ def _model_table_name(model, legacy=False):
     return getattr(model, '__tablename__', None) or getattr(model, '_table_name', None) or model.__name__.lower()
 
 
-def _is_wildcard(column):
-    if not isinstance(column, str) and not getattr(column, 'is_literal', False):
-        return False
-    token = str(column).strip()
-    return token == '*' or token.endswith('.*')
-
-
 def _computed_attribute(column):
     return (
         isinstance(column, InstrumentedAttribute)
@@ -156,7 +146,7 @@ def create_query(query_type, client, columns, snapshot=None, transaction_wrapper
     if len(columns) == 1 and isinstance(first, CTE):
         query = query_type(None, client, transaction_wrapper=transaction_wrapper, snapshot=snapshot)
         query._table_name = sql_identifier(first.name)
-        query._select_columns = ['*']
+        query._projection = Projection(['*'])
         query._ctes = [first]
         return query
     model = None
@@ -175,7 +165,7 @@ def create_query(query_type, client, columns, snapshot=None, transaction_wrapper
             projection.append(item)
     query = query_type(model, client, transaction_wrapper=transaction_wrapper, snapshot=snapshot)
     projection = _project_columns(projection)
-    query._select_columns = projection
+    query._projection = Projection(projection)
     if model is None:
         expressions = [item for item in projection if not isinstance(item, str)]
         sources = select(*expressions).get_final_froms() if expressions else []
@@ -229,7 +219,7 @@ class Query:
         self.model_class = model_class
         self.client = client
         self.snapshot_name = snapshot_name
-        self._select_columns = []
+        self._projection = Projection()
         self._where_conditions = []
         self._where_params = []
         self._joins = []
@@ -258,11 +248,11 @@ class Query:
         if not columns:
             # Select all columns from the SQLAlchemy model
             if hasattr(self.model_class, "__table__"):
-                self._select_columns = [col.name for col in self.model_class.__table__.columns]
+                self._projection = Projection(col.name for col in self.model_class.__table__.columns)
             else:
-                self._select_columns = []
+                self._projection = Projection()
         else:
-            self._select_columns = [str(col) for col in columns]
+            self._projection = Projection(str(col) for col in columns)
         return self
 
     def filter(self, condition: str, *params) -> "Query":
@@ -462,8 +452,8 @@ class Query:
         builder = MatrixOneSQLBuilder()
 
         # Build SELECT clause
-        if self._select_columns:
-            builder.select(*self._select_columns)
+        if self._projection:
+            builder.select(*self._projection.columns)
         else:
             builder.select_all()
 
@@ -505,61 +495,17 @@ class Query:
         if callable(columns):
             columns = list(result.keys())
         table = getattr(self.model_class, '__table__', None)
-        names = self._select_columns or ([col.name for col in table.columns] if table is not None else [])
+        names = self._projection.columns or ([col.name for col in table.columns] if table is not None else [])
         columns = columns or names
         mapped = self._mapped_columns()
         if mapped is None:
             return [self.model_class(**dict(zip(columns, row))) for row in result.rows]
-        attributes = self._projection_attributes(columns, mapped)
+        projection = self._projection or Projection(['*'])
+        attributes = projection.attributes(columns, self.model_class, mapped)
         return [
             self.model_class(**{key: value for key, value in zip(attributes, row) if key is not None})
             for row in result.rows
         ]
-
-    def _projection_attributes(self, columns, mapped):
-        # Resolve physical names against the entire declared table, including
-        # excluded columns. Otherwise a case variant can bind to the wrong key.
-        physical = {name: key for key, name in mapped.items()}
-        declared = {col.name for col in self.model_class.__table__.columns}
-        folded = {}
-        for name in declared:
-            folded.setdefault(name.lower(), []).append(name)
-
-        def storage_key(name, *, wildcard=False):
-            if name not in declared:
-                candidates = folded.get(name.lower(), ())
-                if wildcard and not candidates:
-                    return None  # Partial models can omit columns returned by *.
-                if len(candidates) != 1:
-                    raise ValueError(f'Unknown or ambiguous physical column: {name}')
-                name = candidates[0]
-            return physical.get(name)  # None only for an excluded column.
-
-        fields = [part for field in self._select_columns for part in projection_fields(field)] or ['*']
-        stars = [i for i, field in enumerate(fields) if _is_wildcard(field)]
-        if len(columns) < len(fields) or (not stars and len(columns) != len(fields)):
-            raise ValueError('Projection width does not match query result')
-        readable = self.model_class.__mapper__.column_attrs
-        attributes = {}
-        for i, field in enumerate(fields):
-            if _is_wildcard(field):
-                continue
-            name = column_reference_name(field)
-            if stars and stars[0] < i < stars[-1]:
-                if name is not None:
-                    continue  # A physical slot resolves like its wildcard neighbors.
-                raise ValueError('Ambiguous projection between wildcards')
-            slot = i if not stars or i < stars[0] else len(columns) - len(fields) + i
-            label = columns[slot]
-            if name is not None:
-                attributes[slot] = storage_key(name)
-            elif label in readable:
-                attributes[slot] = label
-            elif label in physical:
-                attributes[slot] = physical[label]
-            else:
-                raise ValueError(f'Unknown projected model attribute: {label}')
-        return [attributes[i] if i in attributes else storage_key(name, wildcard=True) for i, name in enumerate(columns)]
 
     def first(self) -> Optional:
         """Execute query and return first result"""
@@ -676,7 +622,7 @@ class Query:
             - For model queries, returns the first column value from the model
             - Returns None if no results are found
         """
-        if self._select_columns:
+        if self._projection:
             # Explicit projections can reorder columns or repeat labels. Read
             # by position before model construction loses that distinction.
             query = _first_query(self)
@@ -862,7 +808,7 @@ class BaseMatrixOneQuery:
         self.transaction_wrapper = transaction_wrapper
         self._snapshot_name = snapshot
         self._table_alias = None  # Add table alias support
-        self._select_columns = []
+        self._projection = Projection()
         self._joins = []
         self._where_conditions = []
         self._where_params = []
@@ -1058,7 +1004,7 @@ class BaseMatrixOneQuery:
 
     def select(self, *columns) -> "BaseMatrixOneQuery":
         """Add SELECT columns - SQLAlchemy style"""
-        self._select_columns = _project_columns(columns)
+        self._projection = Projection(_project_columns(columns))
         return self
 
     def cte(self, name: str, recursive: bool = False) -> CTE:
@@ -1302,7 +1248,7 @@ class BaseMatrixOneQuery:
         if self._check_projection_sources:
             from sqlalchemy.sql import select
 
-            expressions = [normalize_expression(col) for col in self._select_columns if not isinstance(col, str)]
+            expressions = [normalize_expression(col) for col in self._projection.columns if not isinstance(col, str)]
             sources = select(*expressions).get_final_froms() if expressions else []
             admitted = [self._source_selectable] + self._joined_selectables
             known = {id(source._deannotate()) for source in admitted if source is not None}
@@ -1329,10 +1275,10 @@ class BaseMatrixOneQuery:
                     # Handle legacy CTE format
                     builder._ctes.append(cte)
 
-        if self._select_columns:
+        if self._projection:
             builder._select_columns = [
                 (self._compile(col, projection=True) if hasattr(col, 'compile') else str(col))
-                for col in self._select_columns
+                for col in self._projection.columns
             ]
         elif self._is_sqlalchemy_model:
             builder._select_columns = [self._compile(_project(column), projection=True) for column in self._columns.values()]
@@ -1378,98 +1324,6 @@ class BaseMatrixOneQuery:
 
         # Parameters are already combined in builder.build() since we added CTEs to builder._ctes
         return sql, params
-
-    def _create_row_data(self, row, select_cols):
-        """Create RowData object for aggregate queries"""
-
-        class RowData:
-            def __init__(self, values, columns):
-                for i, col in enumerate(columns):
-                    if i < len(values):
-                        # Replace spaces with underscores for valid Python attribute names
-                        attr_name = col.replace(" ", "_")
-                        setattr(self, attr_name, values[i])
-                # Also support indexing for backward compatibility
-                self._values = values
-
-            def __getitem__(self, index):
-                return self._values[index]
-
-            def __len__(self):
-                return len(self._values)
-
-        return RowData(row, select_cols)
-
-    def _extract_select_columns(self, result_names=None):
-        """Extract column names from select columns"""
-        select_cols = []
-        for position, col in enumerate(self._select_columns):
-            # Check if this is a SQLAlchemy function with label
-            if hasattr(col, "compile") and hasattr(col, "name") and col.name:
-                # Special handling for DISTINCT function to avoid reserved keyword issues
-                if hasattr(col, "name") and col.name.upper() == "DISTINCT":
-                    # For DISTINCT functions, use the original logic to extract column name
-                    col_str = str(col.compile())
-                    if "(" in col_str and ")" in col_str:
-                        func_name = col_str.split("(")[0].strip()
-                        col_name = col_str.split("(")[1].split(")")[0].strip()
-                        col_name = col_name.strip("'\"")
-                        select_cols.append(f"DISTINCT_{col_name}")
-                    else:
-                        select_cols.append(col.name)
-                else:
-                    # SQLAlchemy function with label - use the label name
-                    select_cols.append(col.name)
-            else:
-                # Convert SQLAlchemy function objects to strings first
-                if hasattr(col, "compile"):
-                    if result_names is not None and position < len(result_names):
-                        select_cols.append(str(result_names[position]))
-                        continue
-                    # Naming a result must never evaluate a callable/default.
-                    col_str = str(col.compile())
-                else:
-                    col_str = str(col)
-
-                if " as " in col_str.lower():
-                    # Handle "column as alias" syntax - use case-insensitive split
-                    parts = col_str.lower().split(" as ")
-                    if len(parts) == 2:
-                        # Find the actual alias in the original string
-                        as_index = col_str.lower().find(" as ")
-                        alias = col_str[as_index + 4 :].strip()
-                        # Remove quotes from alias if present
-                        alias = alias.strip("'\"")
-                        select_cols.append(alias)
-                    else:
-                        # Fallback to original logic
-                        alias = col_str.split(" as ")[-1].strip()
-                        alias = alias.strip("'\"")
-                        select_cols.append(alias)
-                else:
-                    # Handle function calls like "COUNT(id)" or "DISTINCT category"
-                    if "(" in col_str and ")" in col_str:
-                        # Extract the function name and column
-                        func_name = col_str.split("(")[0].strip()
-                        col_name = col_str.split("(")[1].split(")")[0].strip()
-                        # Remove quotes from column name
-                        col_name = col_name.strip("'\"")
-                        # Handle special cases
-                        if func_name.upper() == "DISTINCT":
-                            attr_name = f"DISTINCT_{col_name}"
-                        else:
-                            attr_name = f"{func_name.upper()}_{col_name}"
-                        select_cols.append(attr_name)
-                    else:
-                        # Handle table aliases in column names (e.g., "u.name" -> "name")
-                        if "." in col_str and not col_str.startswith("("):
-                            # Extract column name after the dot for attribute access
-                            col_name = col_str.split(".")[-1]
-                            select_cols.append(col_name)
-                        else:
-                            # For simple column names, use as-is
-                            select_cols.append(col_str)
-        return select_cols
 
     def update(self, **kwargs) -> "BaseMatrixOneQuery":
         """
@@ -1629,127 +1483,16 @@ class BaseMatrixOneQuery:
         rows = self._materialize(result)
         if not rows:
             return None
-        if self._select_columns or isinstance(self.model_class, str):
+        if self._projection or isinstance(self.model_class, str):
             return rows[0][0]
         return getattr(rows[0], next(iter(self._columns)))
-
-    def _wildcard_sources(self, token):
-        sources = [self._root_selectable, *self._joined_selectables]
-        if token == '*':
-            return sources if any(source is not None for source in sources) else [None]
-        parts = identifier_parts(token[:-2], qualified=True)
-        # Prefer exact names for case-sensitive servers. A successful query
-        # can also resolve a differently cased qualifier on other servers.
-        exact, folded = [], []
-        for source in sources:
-            name = getattr(source, 'name', None)
-            if name is None:
-                continue
-            actual = (name,) if len(parts) == 1 else (getattr(source, 'schema', None), name)
-            if actual == parts:
-                exact.append(source)
-            elif all(a is not None and a.lower() == b.lower() for a, b in zip(actual, parts)):
-                folded.append(source)
-        matches = exact or folded
-        # A successful db.table.* can qualify an unqualified FROM table.
-        # Prefer explicit schemas. A raw JOIN cannot prove source identity.
-        if not matches and len(parts) == 2:
-            implicit = [
-                source for source in sources
-                if source is not None and getattr(source, 'schema', None) is None
-                and getattr(source, 'name', None) is not None
-            ]
-            matches = [source for source in implicit if source.name == parts[-1]] or [
-                source for source in implicit if source.name.lower() == parts[-1].lower()
-            ]
-            if matches:
-                schema, table = (part.lower() for part in parts)
-                for raw in self._raw_join_names:
-                    if raw is None:
-                        raise ValueError('Ambiguous wildcard source with raw JOIN')
-                    raw_schema, raw_table = raw
-                    if raw_table.lower() != table:
-                        continue
-                    if raw_schema is None:
-                        raise ValueError('Ambiguous wildcard source with raw JOIN')
-                    if raw_schema.lower() == schema:
-                        return [None]
-        if len(matches) > 1:
-            raise ValueError('Ambiguous wildcard source')
-        return matches or [None]
-
-    @staticmethod
-    def _wildcard_columns(sources, names, dialect):
-        """Resolve one wildcard against its actual slice of the cursor."""
-        declared = [col for source in sources if source is not None for col in source.c]
-        if [c.name for c in declared] == list(names):
-            return declared
-        # A JOIN may include a raw table or a partial model. Preserve raw
-        # slots and convert only columns with an unambiguous source.
-        counts = Counter(names)
-        declared_counts = Counter(c.name for c in declared)
-        columns = {}
-        for col in declared:
-            if not counts[col.name]:
-                continue
-            if counts[col.name] == declared_counts[col.name] == 1:
-                columns[col.name] = col
-            elif col.type._cached_result_processor(dialect, None) is not None:
-                raise ValueError('Ambiguous wildcard result processor for ' + col.name)
-        return [columns.get(name) for name in names]
-
-    def _result_expressions(self, names, dialect):
-        """Match typed projections to cursor slots without crossing source boundaries."""
-        from sqlalchemy.sql.elements import TextClause
-
-        projection = []
-        for col in self._select_columns:
-            if isinstance(col, (str, TextClause)) or getattr(col, 'is_literal', False):
-                fields = projection_fields(str(col))
-                if len(fields) > 1 or _is_wildcard(fields[0]):
-                    projection.extend(fields)
-                    continue
-            projection.append(col)
-
-        stars = {
-            i: self._wildcard_sources(str(col).strip()) for i, col in enumerate(projection) if _is_wildcard(col)
-        }
-        if not stars:
-            if len(projection) != len(names):
-                raise ValueError('Projection width does not match query result')
-            return projection, len(projection) != len(self._select_columns)
-        if len(stars) == 1:
-            start, sources = next(iter(stars.items()))
-            end = len(names) - (len(projection) - start - 1)
-            if end <= start:
-                raise ValueError('Missing wildcard columns in query result')
-            projection[start:start + 1] = self._wildcard_columns(sources, names[start:end], dialect)
-            return projection, True
-
-        # Several independently expanding fields need verified boundaries.
-        expressions = []
-        for index, col in enumerate(projection):
-            if index not in stars:
-                expressions.append(col)
-                continue
-            sources = stars[index]
-            if any(source is None for source in sources):
-                raise ValueError('Cannot determine wildcard boundaries for unmapped sources')
-            expanded = [c for source in sources for c in source.c]
-            start = len(expressions)
-            if list(names[start:start + len(expanded)]) != [c.name for c in expanded]:
-                raise ValueError('Wildcard columns do not match the declared sources')
-            expressions.extend(expanded)
-        if len(expressions) != len(names):
-            raise ValueError('Wildcard projection does not match result width')
-        return expressions, True
 
     def _materialize(self, result):
         rows = result.rows if hasattr(result, 'rows') else result.fetchall()
         if not rows:
             return []
         dialect = self._result_dialect(result)
-        mapped = not self._select_columns and self._is_sqlalchemy_model
+        mapped = not self._projection and self._is_sqlalchemy_model
         if mapped:
             # Keep one slot per projected property even when the label of a
             # computed property equals another property's physical column name.
@@ -1758,14 +1501,17 @@ class BaseMatrixOneQuery:
         if names is None or callable(names):
             if hasattr(result, 'keys'):
                 names = list(result.keys())
-            elif self._select_columns:
-                names = self._extract_select_columns()
+            elif self._projection:
+                names = [getattr(col, 'name', str(col) if isinstance(col, str) else '') for col in self._projection.columns]
             else:
                 names = expected if mapped else [col.name for col in self._columns.values()]
         if any(len(row) != len(names) for row in rows):
             raise ValueError('Query result column metadata does not match row width')
-        if self._select_columns:
-            expressions, use_cursor_names = self._result_expressions(names, dialect)
+        if self._projection:
+            slots = self._projection.bind(
+                names, [self._root_selectable, *self._joined_selectables], self._raw_join_names, dialect
+            )
+            expressions = [slot.expression for slot in slots]
         else:
             if mapped and list(names) == expected:
                 attributes = list(self._columns)
@@ -1780,7 +1526,7 @@ class BaseMatrixOneQuery:
                 ):
                     raise ValueError('Mapped query result is missing declared columns or has ambiguous labels')
                 attributes = [by_name.get(name) for name in names]
-            expressions, use_cursor_names = [self._columns.get(key) for key in attributes], False
+            expressions = [self._columns.get(key) for key in attributes]
         # These buffered builders execute raw SQL, so SQLAlchemy has no typed
         # result metadata. Apply each declared processor exactly once here.
         processors = []
@@ -1795,32 +1541,22 @@ class BaseMatrixOneQuery:
             processors.append(
                 dtype._cached_result_processor(dialect, code) if dtype is not None and not typed else None
             )
-        rows = [
-            tuple(
-                processors[i](value) if i < len(processors) and processors[i] is not None else value
-                for i, value in enumerate(row)
-            )
-            for row in rows
-        ]
-        if use_cursor_names:
-            columns = list(names)
-        elif self._select_columns:
-            columns = self._extract_select_columns(names)
-        elif isinstance(self.model_class, str):
-            columns = getattr(result, 'columns', None)
-            if columns is None or callable(columns):
-                columns = list(result.keys())
-            if not columns or len(columns) != len(rows[0]):
-                raise ValueError('String-table results require complete column metadata')
-        else:
-            from sqlalchemy import inspect
-
-            constructor = inspect(self.model_class).mapper.class_ if self._is_sqlalchemy_model else self.model_class
-            return [
-                constructor(**{key: value for key, value in zip(attributes, row) if key is not None})
+        if any(processor is not None for processor in processors):
+            rows = [
+                tuple(process(value) if process is not None else value for process, value in zip(processors, row))
                 for row in rows
             ]
-        return [self._create_row_data(row, columns) for row in rows]
+        if self._projection or isinstance(self.model_class, str):
+            labels = self._projection.labels(slots, names) if self._projection else names
+            return [RowData(row, labels) for row in rows]
+
+        from sqlalchemy import inspect
+
+        constructor = inspect(self.model_class).mapper.class_ if self._is_sqlalchemy_model else self.model_class
+        return [
+            constructor(**{key: value for key, value in zip(attributes, row) if key is not None})
+            for row in rows
+        ]
 
 
 class MatrixOneQuery(BaseMatrixOneQuery):

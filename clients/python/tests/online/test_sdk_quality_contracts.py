@@ -664,6 +664,11 @@ async def test_projection_identity_with_colliding_names(client, async_client):
             if inspect.isawaitable(row):
                 row = await row
             assert tuple(row) == (1, 1, 104, 111, 1, 4)
+            assert (row.k, row.num, row.score) == (1, 4, 111)
+            row = owner.query(Left).select("id AS `a b`, n AS a_b", score).first()
+            if inspect.isawaitable(row):
+                row = await row
+            assert (getattr(row, "a b"), row.a_b, row.score) == (1, 4, 111)
             for star in (
                 'SQL_NO_CACHE *', 'HIGH_PRIORITY SQL_SMALL_RESULT *', '/*! SQL_CALC_FOUND_ROWS */ *',
                 f'{database}.{table}.*', f'{table}.*', '*',
