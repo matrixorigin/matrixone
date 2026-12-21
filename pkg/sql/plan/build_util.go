@@ -1636,7 +1636,11 @@ func bindGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ pl
 		return nil, err
 	}
 
-	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
+	fmtOpts := []tree.FmtCtxOption{tree.WithSingleQuoteString()}
+	if astContainsDefaultFunc(genAttr.Expr) {
+		fmtOpts = append(fmtOpts, tree.WithQuoteIdentifier())
+	}
+	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, fmtOpts...)
 	fmtCtx.PrintExpr(genAttr.Expr, genAttr.Expr, false)
 	return &plan.GeneratedCol{
 		Expr:         genExpr,

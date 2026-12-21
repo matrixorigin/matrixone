@@ -241,18 +241,19 @@ SELECT id, n, n2, str FROM t_def_enum_num ORDER BY id;
 3  ¦  2  ¦  2  ¦  17  𝄀
 4  ¦  2  ¦  2  ¦  17
 DROP TABLE t_def_enum_num;
-CREATE TABLE t_def_quoted_col (id INT PRIMARY KEY, `with space` INT DEFAULT 5, `minus` INT DEFAULT 5, g INT GENERATED ALWAYS AS (DEFAULT(`with space`)) STORED, g_kw INT GENERATED ALWAYS AS (DEFAULT(`minus`)) STORED);
+CREATE TABLE t_def_quoted_col (id INT PRIMARY KEY, `with space` INT DEFAULT 5, `minus` INT DEFAULT 5, `a-b` INT DEFAULT 5, g INT GENERATED ALWAYS AS (DEFAULT(`with space`)) STORED, g_kw INT GENERATED ALWAYS AS (DEFAULT(`minus`)) STORED, g_mix INT GENERATED ALWAYS AS (`a-b` + DEFAULT(`a-b`)) STORED);
 INSERT INTO t_def_quoted_col (id) VALUES (1);
-SELECT id, `with space`, `minus`, g, g_kw FROM t_def_quoted_col ORDER BY id;
-➤ id[4,32,0]  ¦  with space[4,32,0]  ¦  minus[4,32,0]  ¦  g[4,32,0]  ¦  g_kw[4,32,0]  𝄀
-1  ¦  5  ¦  5  ¦  5  ¦  5
+SELECT id, `with space`, `minus`, `a-b`, g, g_kw, g_mix FROM t_def_quoted_col ORDER BY id;
+➤ id[4,32,0]  ¦  with space[4,32,0]  ¦  minus[4,32,0]  ¦  a-b[4,32,0]  ¦  g[4,32,0]  ¦  g_kw[4,32,0]  ¦  g_mix[4,32,0]  𝄀
+1  ¦  5  ¦  5  ¦  5  ¦  5  ¦  5  ¦  10
 ALTER TABLE t_def_quoted_col ALTER COLUMN `with space` SET DEFAULT 6;
 ALTER TABLE t_def_quoted_col ALTER COLUMN `minus` SET DEFAULT 6;
+ALTER TABLE t_def_quoted_col ALTER COLUMN `a-b` SET DEFAULT 6;
 INSERT INTO t_def_quoted_col (id) VALUES (2);
-SELECT id, `with space`, `minus`, g, g_kw FROM t_def_quoted_col ORDER BY id;
-➤ id[4,32,0]  ¦  with space[4,32,0]  ¦  minus[4,32,0]  ¦  g[4,32,0]  ¦  g_kw[4,32,0]  𝄀
-1  ¦  5  ¦  5  ¦  6  ¦  6  𝄀
-2  ¦  6  ¦  6  ¦  6  ¦  6
+SELECT id, `with space`, `minus`, `a-b`, g, g_kw, g_mix FROM t_def_quoted_col ORDER BY id;
+➤ id[4,32,0]  ¦  with space[4,32,0]  ¦  minus[4,32,0]  ¦  a-b[4,32,0]  ¦  g[4,32,0]  ¦  g_kw[4,32,0]  ¦  g_mix[4,32,0]  𝄀
+1  ¦  5  ¦  5  ¦  5  ¦  6  ¦  6  ¦  11  𝄀
+2  ¦  6  ¦  6  ¦  6  ¦  6  ¦  6  ¦  12
 DROP TABLE t_def_quoted_col;
 CREATE TABLE t_def_enum_gen (
 id INT PRIMARY KEY,

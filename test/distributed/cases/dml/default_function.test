@@ -196,13 +196,14 @@ SELECT id, n, n2, str FROM t_def_enum_num ORDER BY id;
 DROP TABLE t_def_enum_num;
 
 # Generated column with DEFAULT(quoted_col) preserves identifier quoting across ALTER COLUMN SET DEFAULT
-CREATE TABLE t_def_quoted_col (id INT PRIMARY KEY, `with space` INT DEFAULT 5, `minus` INT DEFAULT 5, g INT GENERATED ALWAYS AS (DEFAULT(`with space`)) STORED, g_kw INT GENERATED ALWAYS AS (DEFAULT(`minus`)) STORED);
+CREATE TABLE t_def_quoted_col (id INT PRIMARY KEY, `with space` INT DEFAULT 5, `minus` INT DEFAULT 5, `a-b` INT DEFAULT 5, g INT GENERATED ALWAYS AS (DEFAULT(`with space`)) STORED, g_kw INT GENERATED ALWAYS AS (DEFAULT(`minus`)) STORED, g_mix INT GENERATED ALWAYS AS (`a-b` + DEFAULT(`a-b`)) STORED);
 INSERT INTO t_def_quoted_col (id) VALUES (1);
-SELECT id, `with space`, `minus`, g, g_kw FROM t_def_quoted_col ORDER BY id;
+SELECT id, `with space`, `minus`, `a-b`, g, g_kw, g_mix FROM t_def_quoted_col ORDER BY id;
 ALTER TABLE t_def_quoted_col ALTER COLUMN `with space` SET DEFAULT 6;
 ALTER TABLE t_def_quoted_col ALTER COLUMN `minus` SET DEFAULT 6;
+ALTER TABLE t_def_quoted_col ALTER COLUMN `a-b` SET DEFAULT 6;
 INSERT INTO t_def_quoted_col (id) VALUES (2);
-SELECT id, `with space`, `minus`, g, g_kw FROM t_def_quoted_col ORDER BY id;
+SELECT id, `with space`, `minus`, `a-b`, g, g_kw, g_mix FROM t_def_quoted_col ORDER BY id;
 DROP TABLE t_def_quoted_col;
 
 

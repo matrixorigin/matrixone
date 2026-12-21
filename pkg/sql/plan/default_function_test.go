@@ -929,6 +929,87 @@ func TestDefaultFunctionQuotedColumnOriginAndAlterDefault(t *testing.T) {
 			require.Equal(t, int32(6), copyG.GeneratedCol.Expr.GetLit().GetI32Val())
 		})
 	}
+
+	// Mixed expressions combining ordinary column references (including hyphenated/spaced
+	// identifiers) with DEFAULT(...) must preserve identifier quoting across the whole
+	// persisted OriginString so ALTER COPY reparses and rebinds reliably.
+	for _, tc := range []struct {
+		name       string
+		tableName  string
+		createSQL  string
+		alterSQL   string
+		wantOrigin string
+	}{
+		{
+			name:       "mixed hyphenated column and DEFAULT",
+			tableName:  "t_def_mixed_hyphen",
+			createSQL:  "CREATE TABLE t_def_mixed_hyphen (id INT PRIMARY KEY, `a-b` INT DEFAULT 5, g INT GENERATED ALWAYS AS (`a-b` + DEFAULT(`a-b`)) STORED)",
+			alterSQL:   "ALTER TABLE t_def_mixed_hyphen ALTER COLUMN `a-b` SET DEFAULT 6",
+			wantOrigin: "(`a-b` + default(`a-b`))",
+		},
+		{
+			name:       "mixed spaced column and keyword DEFAULT",
+			tableName:  "t_def_mixed_space_kw",
+			createSQL:  "CREATE TABLE t_def_mixed_space_kw (id INT PRIMARY KEY, `with space` INT DEFAULT 1, `minus` INT DEFAULT 5, g INT GENERATED ALWAYS AS (`with space` + DEFAULT(`minus`)) STORED)",
+			alterSQL:   "ALTER TABLE t_def_mixed_space_kw ALTER COLUMN `minus` SET DEFAULT 6",
+			wantOrigin: "(`with space` + default(`minus`))",
+		},
+		{
+			name:       "mixed ordinary column and DEFAULT",
+			tableName:  "t_def_mixed_ordinary",
+			createSQL:  "CREATE TABLE t_def_mixed_ordinary (id INT PRIMARY KEY, a INT DEFAULT 5, g INT GENERATED ALWAYS AS (a + DEFAULT(a)) STORED)",
+			alterSQL:   "ALTER TABLE t_def_mixed_ordinary ALTER COLUMN a SET DEFAULT 6",
+			wantOrigin: "(`a` + default(`a`))",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registerDefaultFuncTestTable(t, mock, tc.createSQL)
+			td := mock.ctxt.tables[tc.tableName]
+			require.NotNil(t, td)
+			gCol := FindColumn(td.Cols, "g")
+			require.NotNil(t, gCol)
+			require.NotNil(t, gCol.GeneratedCol)
+			require.Equal(t, tc.wantOrigin, gCol.GeneratedCol.OriginString)
+
+			stmt, expr, ok := parseGeneratedColExprWithDefaultFunc(mock.ctxt.GetContext(), gCol.GeneratedCol.OriginString)
+			require.True(t, ok)
+			require.NotNil(t, expr)
+			stmt.Free()
+
+			alterPlan, err := buildSingleStmt(mock, t, tc.alterSQL)
+			require.NoError(t, err, tc.alterSQL)
+			require.Equal(t, planpb.AlterTable_COPY, alterPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+			copyTD := alterPlan.GetDdl().GetAlterTable().GetCopyTableDef()
+			require.NotNil(t, copyTD)
+			copyG := FindColumn(copyTD.Cols, "g")
+			require.NotNil(t, copyG)
+			require.NotNil(t, copyG.GeneratedCol)
+			require.Equal(t, tc.wantOrigin, copyG.GeneratedCol.OriginString)
+			var hasIntLitSix func(*planpb.Expr) bool
+			hasIntLitSix = func(e *planpb.Expr) bool {
+				if e == nil {
+					return false
+				}
+				if lit := e.GetLit(); lit != nil && !lit.Isnull {
+					if v, ok := lit.Value.(*planpb.Literal_I32Val); ok && v.I32Val == 6 {
+						return true
+					}
+					if v, ok := lit.Value.(*planpb.Literal_I64Val); ok && v.I64Val == 6 {
+						return true
+					}
+				}
+				if fn := e.GetF(); fn != nil {
+					for _, arg := range fn.Args {
+						if hasIntLitSix(arg) {
+							return true
+						}
+					}
+				}
+				return false
+			}
+			require.True(t, hasIntLitSix(copyG.GeneratedCol.Expr), copyG.GeneratedCol.Expr.String())
+		})
+	}
 }
 
 func TestDefaultFuncEnumSetGeneratedColumnAndAlterCopy(t *testing.T) {
