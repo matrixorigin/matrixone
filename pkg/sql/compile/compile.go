@@ -804,6 +804,9 @@ type scopeRunResult struct {
 	err            error
 	scope          *Scope
 	recoveredPanic bool
+	// probeError marks the failure of a pre-scope that waits for the join
+	// above it. See probeErrors.
+	probeError bool
 }
 
 func newScopeRunResult(err error, scope *Scope) scopeRunResult {

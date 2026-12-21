@@ -290,6 +290,8 @@ type HashJoin struct {
 	// recursiveProbe is derived from the operator tree during Prepare. An empty
 	// build must still drain a recursive probe until its round marker.
 	recursiveProbe bool
+	// probeSkipped outlives Reset: the scope reads it after the cleanup.
+	probeSkipped bool
 
 	vm.OperatorBase
 
@@ -299,6 +301,12 @@ type HashJoin struct {
 	uniqueLeftRows  [hashmap.UnitLimit]int64
 	uniqueRightRows [hashmap.UnitLimit]int64
 }
+
+// ProbeSkipped reports whether the last run ended on an empty build without
+// reading the probe input.
+func (hashJoin *HashJoin) ProbeSkipped() bool { return hashJoin.probeSkipped }
+
+func (hashJoin *HashJoin) ClearProbeSkipped() { hashJoin.probeSkipped = false }
 
 func (hashJoin *HashJoin) SetAllocationAccount(
 	account *mpool.AllocationAccount,

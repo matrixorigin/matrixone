@@ -121,6 +121,7 @@ func (loopJoin *LoopJoin) Call(proc *process.Process) (vm.CallResult, error) {
 				return result, err
 			}
 			if ctr.mp == nil && (loopJoin.JoinType == plan.Node_INNER || loopJoin.JoinType == plan.Node_SEMI) && !loopJoin.recursiveProbe {
+				loopJoin.probeSkipped = true
 				ctr.state = End
 			} else {
 				if loopJoin.JoinType == plan.Node_OUTER && ctr.mp != nil {

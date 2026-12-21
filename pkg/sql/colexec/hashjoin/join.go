@@ -273,6 +273,7 @@ func (hashJoin *HashJoin) Call(proc *process.Process) (vm.CallResult, error) {
 			if ctr.mp == nil && ctr.spillEngine == nil && !hashJoin.EmitUnmatchedProbe() && !hashJoin.IsMark() && !hashJoin.recursiveProbe {
 				// TODO: early terminate the probe side for shuffle join
 				if !hashJoin.IsShuffle {
+					hashJoin.probeSkipped = true
 					ctr.state = End
 					continue
 				}

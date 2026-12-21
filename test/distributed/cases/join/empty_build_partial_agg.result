@@ -1,0 +1,23 @@
+drop database if exists empty_build_partial_agg;
+create database empty_build_partial_agg;
+use empty_build_partial_agg;
+create table t(id bigint primary key, s varchar(20));
+insert into t select result, if(result = 1, 'bad', cast(result as varchar)) from generate_series(1, 500000) g;
+create table d(k int primary key);
+insert into d select result from generate_series(1, 25) g;
+set max_dop = 1;
+select sum(x) as one_worker from (select id % 1000 g, sum(cast(s as bigint)) x from t group by id % 1000) a join (select k from d where sleep(0.04) = 1) b on a.g = b.k;
+➤ one_worker[3,60,0]  𝄀
+null
+select sum(x) as one_worker from (select id % 1000 g, sum(cast(s as bigint)) x from t group by id % 1000) a join (select k from d where sleep(0.04) = 1) b on a.g < b.k;
+➤ one_worker[3,60,0]  𝄀
+null
+set max_dop = 4;
+select sum(x) as four_workers from (select id % 1000 g, sum(cast(s as bigint)) x from t group by id % 1000) a join (select k from d where sleep(0.04) = 1) b on a.g = b.k;
+➤ four_workers[3,60,0]  𝄀
+null
+select sum(x) as four_workers from (select id % 1000 g, sum(cast(s as bigint)) x from t group by id % 1000) a join (select k from d where sleep(0.04) = 1) b on a.g < b.k;
+➤ four_workers[3,60,0]  𝄀
+null
+set max_dop = 0;
+drop database empty_build_partial_agg;
