@@ -182,10 +182,7 @@ func (p *graphPatternPlanner) search(ctx context.Context, path int, start *Graph
 	if err != nil {
 		return nil, err
 	}
-	if keys != nil {
-		filter = graphAnd(filter, startIn(string(keys.Name.Alias), startAlias, start))
-	}
-	cte, err := p.searchCTE(ctx, path, s, startAlias, filter)
+	cte, err := p.searchCTE(ctx, path, s, startAlias, filter, keys)
 	if err != nil {
 		return nil, err
 	}
@@ -205,6 +202,7 @@ func (p *graphPatternPlanner) search(ctx context.Context, path int, start *Graph
 type graphStartFilter struct {
 	conditions []tree.Expr
 	moved      []tree.Expr // of conditions, those the branches do not check
+	both       []tree.Expr // of conditions, those the branches check too
 	// keyed are the conditions with a subquery, which the search evaluates
 	// through startKeys and the branches do not check.
 	keyed []tree.Expr
@@ -330,6 +328,9 @@ func (f *graphStartFilter) add(where graphStartPlace, e tree.Expr) {
 	}
 	if where == graphStartMoved {
 		f.moved = append(f.moved, e)
+	}
+	if where == graphStartBoth {
+		f.both = append(f.both, e)
 	}
 	if where == graphStartKeyed {
 		f.keyed = append(f.keyed, e)
@@ -542,8 +543,8 @@ func (s *graphSearch) row(table *GraphElementTable, start, vertex func(key int) 
 }
 
 // searchCTE builds the recursive CTE. filter is the predicate of the start vertex
-// over the scan startAlias, or nil.
-func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphSearch, startAlias string, filter tree.Expr) (*tree.CTE, error) {
+// over the scan startAlias, or nil, and keys the CTE of startKeys, or nil.
+func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphSearch, startAlias string, filter tree.Expr, keys *tree.CTE) (*tree.CTE, error) {
 	hop := &p.pattern.Paths[path].Hops[0]
 	const row, edgeAlias, vertexAlias, arrivalAlias = "r", "e", "v", "w"
 	ends := func(alias string, table *GraphElementTable) func(int) tree.Expr {
@@ -606,9 +607,16 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 		}, nil
 	}
 
+	// The anchor reads the start vertices, of those the keys of startKeys
+	// hold if there are any. They are a key of the start, so the join keeps
+	// each vertex once, and reads them once.
+	starts := p.scan(s.start, startAlias)
+	if keys != nil {
+		starts = graphJoin(starts, tree.NewAliasedTableExpr(graphCTEName(string(keys.Name.Alias)), "", nil), startKeyed(string(keys.Name.Alias), startAlias, s.start))
+	}
 	var body tree.SelectStatement
 	if first := s.first(); first != nil {
-		tables, where, end, err := follow(p.scan(s.start, startAlias), *first, startAlias)
+		tables, where, end, err := follow(starts, *first, startAlias)
 		if err != nil {
 			return nil, err
 		}
@@ -617,7 +625,7 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 	} else {
 		body = clause(
 			s.row(s.start, ends(startAlias, s.start), ends(startAlias, s.start), graphInt(0), graphInt(0)),
-			p.scan(s.start, startAlias), filter)
+			starts, filter)
 	}
 
 	next := tree.NewBinaryExpr(tree.PLUS, graphColumn(row, graphSearchHops), graphInt(1))

@@ -493,14 +493,15 @@ func TestGraphTableAnyShortestPlan(t *testing.T) {
 	require.Equal(t, 2, starts("any shortest (a where rand() < 0.5 and a.name = 'x')-[is reports_to]-+(b)"))
 	require.Equal(t, 2, starts("any shortest (a where rand() < 0.5 and a.name = 'x')-[is reports_to]->*(b)"))
 	require.Equal(t, 2, starts("any shortest (a)-[is reports_to]->*(b) where rand() < 0.5 and b.name <> 'y'"))
-	// The conditions beside one with a subquery still limit where it starts.
+	// The conditions beside one with a subquery still limit where it starts,
+	// and the scan whose keys pass the subquery: three filtered scans.
 	for _, match := range []string{
 		"any shortest (a where a.name = 'x' and exists (select 1 from pgq_person p where p.name = a.name))-[is reports_to]->*(b)",
 		"any shortest (a where exists (select 1 from pgq_person p where p.name = a.name))-[is reports_to]->*(b) where a.name = 'x'",
 		"any shortest (a)-[is reports_to]->*(b) where a.name = 'x' and exists (select 1 from pgq_person p where p.name = a.name)",
 		"any shortest (a where a.name = 'x' and exists (select 1 from pgq_person))-[is reports_to]->*(b)",
 	} {
-		require.Equal(t, 2, starts(match), match)
+		require.Equal(t, 3, starts(match), match)
 	}
 	// A condition with a subquery limits where the search starts: the anchor,
 	// the first source of the recursion, reads it, through the keys of the

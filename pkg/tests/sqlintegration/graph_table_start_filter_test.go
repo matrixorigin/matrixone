@@ -213,6 +213,33 @@ func TestGraphTableAnyShortestStartFilterScope(t *testing.T) {
 				require.Equal(t, plain, graphRows(t, ctx, conn, fmt.Sprintf(query, "any shortest (a)-[is link]->*(b) where "+predicate)), name)
 			}
 		}
+
+		// The other conditions on the start come first: a scalar subquery reads
+		// only the starts that pass them, as in a pattern without a quantifier.
+		scalar := "(select l.src from link l where l.src <= a.id) = 1"
+		pairs := "select distinct a, b from graph_table(net match %s columns (a.id as a, b.id as b)) g order by a, b"
+		for _, shape := range []string{"(a where a.name = 'a' and %s)-[is link]->%s(b)", "(a)-[is link]->%[2]s(b) where a.name = 'a' and %[1]s"} {
+			plain := graphRows(t, ctx, conn, fmt.Sprintf(pairs, fmt.Sprintf(shape, scalar, "{0,2}")))
+			require.Equal(t, []string{"1|1", "1|2"}, plain, shape)
+			require.Equal(t, plain, graphRows(t, ctx, conn, fmt.Sprintf(pairs, "any shortest "+fmt.Sprintf(shape, scalar, "*"))), shape)
+			// A start that passes them still has its subquery evaluated.
+			failing := strings.Replace(shape, "'a'", "'b'", 1)
+			_, plainErr := conn.ExecContext(ctx, fmt.Sprintf(pairs, fmt.Sprintf(failing, scalar, "{0,2}")))
+			require.ErrorContains(t, plainErr, "more than 1 row", shape)
+			_, err := conn.ExecContext(ctx, fmt.Sprintf(pairs, "any shortest "+fmt.Sprintf(failing, scalar, "*")))
+			require.ErrorContains(t, err, "more than 1 row", shape)
+		}
+
+		// A condition with a subquery and a volatile function that reads the
+		// enclosing query: each outer row gets its own starts.
+		perRow := "select o.id, (select count(*) from graph_table(net match %s columns (a.id as a)) g) from node o order by o.id"
+		for _, pattern := range []string{"any shortest (a where %s)-[is link]->*(b)", "any shortest (a)-[is link]->*(b) where %s"} {
+			for _, predicate := range []string{"a.id in (select o.id) or rand() < 0", "a.id = 1 and rand() < (select o.id - 1)"} {
+				query := fmt.Sprintf(perRow, fmt.Sprintf(pattern, predicate))
+				want := map[string][]string{"a.id in (select o.id) or rand() < 0": {"1|2", "2|2"}, "a.id = 1 and rand() < (select o.id - 1)": {"1|0", "2|2"}}[predicate]
+				require.Equal(t, want, graphRows(t, ctx, conn, query), query)
+			}
+		}
 	})
 }
 

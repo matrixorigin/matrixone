@@ -36,12 +36,25 @@ import (
 // GRAPH_TABLE that gives its own search that name.
 //
 //	SELECT graph_table.start_0 FROM (
-//	    SELECT v.id AS start_0, v.name AS `a.name` FROM t AS v) AS graph_table
-//	WHERE <conditions over graph_table>
+//	    SELECT v.id AS start_0, v.name AS `a.name` FROM t AS v WHERE <cheap conditions over v>
+//	) AS graph_table
+//	WHERE <conditions with a subquery over graph_table>
 func (p *graphPatternPlanner) startKeys(ctx context.Context, path int, start *GraphElementTable) (*tree.CTE, error) {
-	conditions := p.startFilters[p.offsets[path]].keyed
-	if len(conditions) == 0 {
+	filter := p.startFilters[p.offsets[path]]
+	if len(filter.keyed) == 0 {
 		return nil, nil
+	}
+	const scanAlias = "start vertex"
+	// The conditions without a subquery that may be evaluated again filter the
+	// scan, as they do in the anchor: the subqueries read only the starts that
+	// pass them, as in a pattern without a quantifier.
+	var scanned tree.Expr
+	for _, condition := range filter.both {
+		expr, _, _, err := p.rewriteStart(ctx, path, start, scanAlias, condition)
+		if err != nil {
+			return nil, err
+		}
+		scanned = graphAnd(scanned, expr)
 	}
 	key := graphSearchKey{path: path, start: start}
 	if cte, ok := p.keys[key]; ok {
@@ -63,19 +76,18 @@ func (p *graphPatternPlanner) startKeys(ctx context.Context, path int, start *Gr
 		local = variable.Compare()
 	}
 	r := graphExprRewriter{ctx: ctx, variables: p.domains, values: plan.slotValues(ctx, p, true, local)}
-	var filter tree.Expr
-	for _, condition := range conditions {
+	var where tree.Expr
+	for _, condition := range filter.keyed {
 		expr, err := r.rewriteGraphExpr(condition)
 		if err != nil {
 			return nil, err
 		}
-		filter = graphAnd(filter, expr)
+		where = graphAnd(where, expr)
 	}
 	if len(plan.slots) == 0 {
 		plan.placeholder = plan.uniqueName("graph_match")
 	}
 
-	const scanAlias = "start vertex"
 	scope := newGraphScope(p.domains)
 	if local != "" {
 		scope.vars[local] = graphVariable{domain: p.domains[local], alias: scanAlias, table: start}
@@ -93,8 +105,11 @@ func (p *graphPatternPlanner) startKeys(ctx context.Context, path int, start *Gr
 		cte.Name.Cols = append(cte.Name.Cols, tree.Identifier(graphSearchStart(i)))
 	}
 	inner := &tree.SelectClause{From: &tree.From{Tables: tree.TableExprs{p.scan(start, scanAlias)}}, Exprs: append(keys, slots...)}
+	if scanned != nil {
+		inner.Where = &tree.Where{Type: tree.AstWhere, Expr: scanned}
+	}
 	derived := tree.NewAliasedTableExpr(&tree.ParenTableExpr{Expr: &tree.Select{Select: inner}}, plan.alias, nil)
-	outer := &tree.SelectClause{From: &tree.From{Tables: tree.TableExprs{derived}}, Exprs: row, Where: &tree.Where{Type: tree.AstWhere, Expr: filter}}
+	outer := &tree.SelectClause{From: &tree.From{Tables: tree.TableExprs{derived}}, Exprs: row, Where: &tree.Where{Type: tree.AstWhere, Expr: where}}
 	cte.Stmt = &tree.Select{Select: outer}
 	if p.keys == nil {
 		p.keys = make(map[graphSearchKey]*tree.CTE)
@@ -103,8 +118,17 @@ func (p *graphPatternPlanner) startKeys(ctx context.Context, path int, start *Gr
 	return cte, nil
 }
 
+// startKeyed joins a scan of start with the CTE of startKeys on the key.
+func startKeyed(keys, alias string, start *GraphElementTable) tree.Expr {
+	var on tree.Expr
+	for i, column := range start.key {
+		on = graphAnd(on, tree.NewComparisonExpr(tree.EQUAL, graphColumn(alias, column), graphColumn(keys, graphSearchStart(i))))
+	}
+	return on
+}
+
 // startIn keeps the rows of a scan of start whose key the CTE of startKeys
-// holds.
+// holds. It serves a branch of no search, which only binds the CTE.
 func startIn(keys, alias string, start *GraphElementTable) tree.Expr {
 	var left tree.Expr
 	columns := make(tree.SelectExprs, 0, len(start.key))
