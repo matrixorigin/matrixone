@@ -1,0 +1,518 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package colexec
+
+import (
+	"math"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"github.com/stretchr/testify/require"
+)
+
+func absorbingCol(typ types.Type, position int32) *plan.Expr {
+	return &plan.Expr{Typ: typ.PlanType(), Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: position}}}
+}
+
+func absorbingInt64(value int64) *plan.Expr {
+	return &plan.Expr{Typ: types.T_int64.ToType().PlanType(), Expr: &plan.Expr_Lit{Lit: &plan.Literal{
+		Value: &plan.Literal_I64Val{I64Val: value},
+	}}}
+}
+
+func absorbingBoolVector(t *testing.T, proc *process.Process, values []bool, nulls []bool) *vector.Vector {
+	t.Helper()
+	vec := vector.NewVec(types.T_bool.ToType(), proc.Mp())
+	require.NoError(t, vector.AppendFixedList(vec, values, nulls, proc.Mp()))
+	return vec
+}
+
+func absorbingInt64Vector(t *testing.T, proc *process.Process, values []int64, nulls []bool) *vector.Vector {
+	t.Helper()
+	vec := vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	require.NoError(t, vector.AppendFixedList(vec, values, nulls, proc.Mp()))
+	return vec
+}
+
+func absorbingStringVector(t *testing.T, proc *process.Process, values []string, nulls []bool) *vector.Vector {
+	t.Helper()
+	vec := vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+	for i, value := range values {
+		isNull := nulls != nil && nulls[i]
+		require.NoError(t, vector.AppendBytes(vec, []byte(value), isNull, proc.Mp()))
+	}
+	return vec
+}
+
+func absorbingBatch(vecs ...*vector.Vector) *batch.Batch {
+	input := batch.NewWithSize(len(vecs))
+	copy(input.Vecs, vecs)
+	input.SetRowCount(vecs[0].Length())
+	return input
+}
+
+func absorbingExecutor(t *testing.T, proc *process.Process, expression *plan.Expr) *FunctionExpressionExecutor {
+	t.Helper()
+	executor, err := NewExpressionExecutor(proc, expression)
+	require.NoError(t, err)
+	t.Cleanup(executor.Free)
+	root, ok := executor.(*FunctionExpressionExecutor)
+	require.True(t, ok, "%T", executor)
+	return root
+}
+
+func absorbingCountEval(root *FunctionExpressionExecutor) *int {
+	calls := new(int)
+	original := root.evalFn
+	root.evalFn = func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+		*calls++
+		return original(parameters, result, proc, length)
+	}
+	return calls
+}
+
+func absorbingCheckBool(t *testing.T, result *vector.Vector, values []bool, nulls []bool) {
+	t.Helper()
+	require.Equal(t, len(values), result.Length())
+	for row, value := range values {
+		isNull := nulls != nil && nulls[row]
+		require.Equal(t, isNull, result.IsNull(uint64(row)), "row %d", row)
+		if !isNull {
+			require.Equal(t, value, vector.GetFixedAtNoTypeCheck[bool](result, row), "row %d", row)
+		}
+	}
+}
+
+func absorbingCheckStrings(t *testing.T, result *vector.Vector, values []string, nulls []bool) {
+	t.Helper()
+	require.Equal(t, len(values), result.Length())
+	for row, value := range values {
+		isNull := nulls != nil && nulls[row]
+		require.Equal(t, isNull, result.IsNull(uint64(row)), "row %d", row)
+		if !isNull {
+			require.Equal(t, value, result.GetStringAt(row), "row %d", row)
+		}
+	}
+}
+
+func TestScalarAndSkipsSafeRHSWhenLHSIsAbsorbing(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	checkExpressionStorageAfterCleanup(t, proc)
+	left := absorbingBoolVector(t, proc, []bool{false, false, false, false}, nil)
+	right := absorbingStringVector(t, proc, []string{"a", "bb", "ccc", "dddd"}, nil)
+	input := absorbingBatch(left, right)
+	t.Cleanup(func() { input.Clean(proc.Mp()) })
+	length := bindTestFunction(t, proc, "length", absorbingCol(types.T_varchar.ToType(), 1))
+	rhs := bindTestFunction(t, proc, ">", length, absorbingInt64(0))
+	root := absorbingExecutor(t, proc, bindTestFunction(t, proc, "and", absorbingCol(types.T_bool.ToType(), 0), rhs))
+	calls := absorbingCountEval(root.parameterExecutor[1].(*FunctionExpressionExecutor))
+
+	for iteration := range 2 {
+		if iteration == 1 {
+			require.Zero(t, *calls)
+			root.ResetForNextQuery()
+			// Reset rebinds kernels from the registry, so reinstall the test counter.
+			calls = absorbingCountEval(root.parameterExecutor[1].(*FunctionExpressionExecutor))
+		}
+		result, err := root.Eval(proc, []*batch.Batch{input}, nil)
+		require.NoError(t, err)
+		absorbingCheckBool(t, result, []bool{false, false, false, false}, nil)
+	}
+	partial := boolSelection([]bool{false, true, true, false})
+	result, err := root.Eval(proc, []*batch.Batch{input}, partial)
+	require.NoError(t, err)
+	absorbingCheckBool(t, result, []bool{false, false, false, false}, []bool{true, false, false, true})
+	empty := boolSelection([]bool{false, false, false, false})
+	result, err = root.Eval(proc, []*batch.Batch{input}, empty)
+	require.NoError(t, err)
+	absorbingCheckBool(t, result, make([]bool, 4), []bool{true, true, true, true})
+	require.Zero(t, *calls, "the safe RHS must not be constructed on any absorbing evaluation")
+
+	// A mixed LHS is not absorbing: the RHS runs, and changing between masked,
+	// false, true, and NULL evaluations cannot reuse stale parameter state.
+	vector.MustFixedColNoTypeCheck[bool](left)[0] = true
+	result, err = root.Eval(proc, []*batch.Batch{input}, nil)
+	require.NoError(t, err)
+	absorbingCheckBool(t, result, []bool{true, false, false, false}, nil)
+	left.SetNull(1)
+	result, err = root.Eval(proc, []*batch.Batch{input}, nil)
+	require.NoError(t, err)
+	absorbingCheckBool(t, result, []bool{true, false, false, false}, []bool{false, true, false, false})
+	require.Equal(t, 2, *calls)
+}
+
+func TestScalarAndNullTruthTable(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	checkExpressionStorageAfterCleanup(t, proc)
+	leftValues := []bool{false, false, false, true, true, true, false, false, false}
+	rightValues := []bool{false, true, false, false, true, false, false, true, false}
+	left := absorbingBoolVector(t, proc, leftValues, []bool{false, false, true, false, false, true, true, true, true})
+	right := absorbingBoolVector(t, proc, rightValues, []bool{false, false, true, false, false, true, false, true, true})
+	input := absorbingBatch(left, right)
+	t.Cleanup(func() { input.Clean(proc.Mp()) })
+	root := absorbingExecutor(t, proc, bindTestFunction(t, proc, "and",
+		absorbingCol(types.T_bool.ToType(), 0), absorbingCol(types.T_bool.ToType(), 1)))
+	result, err := root.Eval(proc, []*batch.Batch{input}, nil)
+	require.NoError(t, err)
+	absorbingCheckBool(t, result,
+		[]bool{false, false, false, false, true, false, false, false, false},
+		[]bool{false, false, true, false, false, true, false, true, true})
+}
+
+type absorbingEffectExecutor struct {
+	vec   *vector.Vector
+	calls int
+	name  string
+	order *[]string
+}
+
+func (e *absorbingEffectExecutor) Eval(_ *process.Process, _ []*batch.Batch, _ *bitmap.Bitmap) (*vector.Vector, error) {
+	e.calls++
+	if e.order != nil {
+		*e.order = append(*e.order, e.name)
+	}
+	return e.vec, nil
+}
+func (e *absorbingEffectExecutor) EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, selection *bitmap.Bitmap) (*vector.Vector, error) {
+	return e.Eval(proc, batches, selection)
+}
+func (e *absorbingEffectExecutor) ResetForNextQuery() {}
+func (e *absorbingEffectExecutor) Free()              {}
+func (e *absorbingEffectExecutor) IsColumnExpr() bool { return false }
+func (e *absorbingEffectExecutor) TypeName() string   { return "absorbing effect" }
+
+func TestScalarAndPreservesUnsafeRHSErrorsAndEffects(t *testing.T) {
+	for _, withFailure := range []bool{false, true} {
+		t.Run(map[bool]string{false: "effect", true: "failure"}[withFailure], func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			checkExpressionStorageAfterCleanup(t, proc)
+			left := absorbingBoolVector(t, proc, []bool{false, false}, nil)
+			right := absorbingBoolVector(t, proc, []bool{true, true}, nil)
+			input := absorbingBatch(left, right)
+			t.Cleanup(func() { input.Clean(proc.Mp()) })
+			root := absorbingExecutor(t, proc, bindTestFunction(t, proc, "and",
+				absorbingCol(types.T_bool.ToType(), 0), absorbingCol(types.T_bool.ToType(), 1)))
+			root.parameterExecutor[1].Free()
+			if withFailure {
+				failure := &failingExpressionExecutor{}
+				root.parameterExecutor[1] = failure
+				_, err := root.Eval(proc, []*batch.Batch{input}, nil)
+				require.Error(t, err)
+				require.Equal(t, 1, failure.calls)
+			} else {
+				effect := &absorbingEffectExecutor{vec: right}
+				root.parameterExecutor[1] = effect
+				for range 2 {
+					result, err := root.Eval(proc, []*batch.Batch{input}, nil)
+					require.NoError(t, err)
+					absorbingCheckBool(t, result, []bool{false, false}, nil)
+				}
+				require.Equal(t, 2, effect.calls)
+			}
+		})
+	}
+}
+
+func TestScalarAndPreservesDecimal256ScaleErrors(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	checkExpressionStorageAfterCleanup(t, proc)
+	left := absorbingBoolVector(t, proc, []bool{false, false}, nil)
+	dec0Type := types.New(types.T_decimal256, 65, 0)
+	dec20Type := types.New(types.T_decimal256, 65, 20)
+	dec0 := vector.NewVec(dec0Type, proc.Mp())
+	dec20 := vector.NewVec(dec20Type, proc.Mp())
+	overflow := types.Decimal256{
+		B0_63:    ^uint64(0),
+		B64_127:  ^uint64(0),
+		B128_191: ^uint64(0),
+		B192_255: ^uint64(0) >> 1,
+	}
+	for range 2 {
+		require.NoError(t, vector.AppendFixed(dec0, overflow, false, proc.Mp()))
+		require.NoError(t, vector.AppendFixed(dec20, types.Decimal256{}, false, proc.Mp()))
+	}
+	input := absorbingBatch(left, dec0, dec20)
+	t.Cleanup(func() { input.Clean(proc.Mp()) })
+	comparison := bindTestFunction(t, proc, "=",
+		absorbingCol(dec0Type, 1), absorbingCol(dec20Type, 2))
+	root := absorbingExecutor(t, proc, bindTestFunction(t, proc, "and", absorbingCol(types.T_bool.ToType(), 0), comparison))
+	rhs := root.parameterExecutor[1].(*FunctionExpressionExecutor)
+	require.Equal(t, dec0Type, rhs.parameterTypes[0])
+	require.Equal(t, dec20Type, rhs.parameterTypes[1])
+	require.False(t, dec0.IsConst())
+	require.False(t, dec20.IsConst())
+
+	calls := absorbingCountEval(rhs)
+	reference, eagerErr := rhs.Eval(proc, []*batch.Batch{input}, nil)
+	require.Nil(t, reference)
+	require.Error(t, eagerErr)
+	t.Logf("eager DECIMAL256 comparison error: %v", eagerErr)
+	*calls = 0
+	result, err := root.Eval(proc, []*batch.Batch{input}, nil)
+	t.Logf("AND error=%v, RHS calls=%d", err, *calls)
+	require.EqualError(t, err, eagerErr.Error())
+	require.Nil(t, result)
+	require.Equal(t, 1, *calls)
+	require.False(t, absorbingComparisonTypeDomain(rhs.parameterTypes))
+	require.True(t, numericComparisonTypeDomain(rhs.parameterTypes), "existing no-NULL admission must remain unchanged")
+}
+
+func absorbingNestedRepeatPlan(t *testing.T, proc *process.Process, source *plan.Expr, innerCount int64, outerCount *plan.Expr) *plan.Expr {
+	t.Helper()
+	inner := bindTestFunction(t, proc, "repeat", source, absorbingInt64(innerCount))
+	return bindTestFunction(t, proc, "repeat", inner, outerCount)
+}
+
+func TestZeroCountRepeatSkipsOnlyProvenNonNullSource(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	checkExpressionStorageAfterCleanup(t, proc)
+	values := absorbingInt64Vector(t, proc, []int64{1, 2, 3, 4}, nil)
+	input := absorbingBatch(values)
+	t.Cleanup(func() { input.Clean(proc.Mp()) })
+	cast := bindTestFunction(t, proc, "cast", absorbingCol(types.T_int64.ToType(), 0),
+		&plan.Expr{Typ: types.T_varchar.ToType().PlanType(), Expr: &plan.Expr_T{T: &plan.TargetType{}}})
+	root := absorbingExecutor(t, proc, absorbingNestedRepeatPlan(t, proc, cast, 4096, absorbingInt64(0)))
+	inner := root.parameterExecutor[0].(*FunctionExpressionExecutor)
+	calls := absorbingCountEval(inner)
+
+	for iteration := range 2 {
+		if iteration == 1 {
+			require.Zero(t, *calls)
+			root.ResetForNextQuery()
+			// Reset rebinds kernels from the registry, so reinstall the test counter.
+			calls = absorbingCountEval(inner)
+		}
+		result, err := root.Eval(proc, []*batch.Batch{input}, nil)
+		require.NoError(t, err)
+		absorbingCheckStrings(t, result, []string{"", "", "", ""}, nil)
+	}
+	result, err := root.Eval(proc, []*batch.Batch{input}, boolSelection([]bool{false, true, true, false}))
+	require.NoError(t, err)
+	absorbingCheckStrings(t, result, []string{"", "", "", ""}, []bool{true, false, false, true})
+	result, err = root.Eval(proc, []*batch.Batch{input}, boolSelection([]bool{false, false, false, false}))
+	require.NoError(t, err)
+	absorbingCheckStrings(t, result, make([]string, 4), []bool{true, true, true, true})
+	require.Zero(t, *calls, "the nested REPEAT payload must not be constructed")
+
+	// A nullable nested source is not absorbing: REPEAT(NULL,0) stays NULL.
+	values.SetNull(1)
+	result, err = root.Eval(proc, []*batch.Batch{input}, nil)
+	require.NoError(t, err)
+	absorbingCheckStrings(t, result, []string{"", "", "", ""}, []bool{false, true, false, false})
+	require.Equal(t, 1, *calls)
+
+	// Overflow also makes the nested source NULL and must take the same path.
+	values.GetNulls().Reset()
+	oversizeCast := bindTestFunction(t, proc, "cast", absorbingCol(types.T_int64.ToType(), 0),
+		&plan.Expr{Typ: types.T_varchar.ToType().PlanType(), Expr: &plan.Expr_T{T: &plan.TargetType{}}})
+	oversize := absorbingExecutor(t, proc, absorbingNestedRepeatPlan(t, proc, oversizeCast, math.MaxInt64, absorbingInt64(0)))
+	oversizeCalls := absorbingCountEval(oversize.parameterExecutor[0].(*FunctionExpressionExecutor))
+	result, err = oversize.Eval(proc, []*batch.Batch{input}, nil)
+	require.NoError(t, err)
+	absorbingCheckStrings(t, result, make([]string, 4), []bool{true, true, true, true})
+	require.Equal(t, 1, *oversizeCalls)
+}
+
+func TestRepeatNonzeroVariableCountsAndNullSource(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	checkExpressionStorageAfterCleanup(t, proc)
+	values := absorbingInt64Vector(t, proc, []int64{1, 1, 1, 1}, nil)
+	counts := absorbingInt64Vector(t, proc, []int64{0, 1, 2, 0}, nil)
+	input := absorbingBatch(values, counts)
+	t.Cleanup(func() { input.Clean(proc.Mp()) })
+	cast := bindTestFunction(t, proc, "cast", absorbingCol(types.T_int64.ToType(), 0),
+		&plan.Expr{Typ: types.T_varchar.ToType().PlanType(), Expr: &plan.Expr_T{T: &plan.TargetType{}}})
+	root := absorbingExecutor(t, proc, absorbingNestedRepeatPlan(t, proc, cast, 2, absorbingCol(types.T_int64.ToType(), 1)))
+	calls := absorbingCountEval(root.parameterExecutor[0].(*FunctionExpressionExecutor))
+	result, err := root.Eval(proc, []*batch.Batch{input}, nil)
+	require.NoError(t, err)
+	absorbingCheckStrings(t, result, []string{"", "11", "1111", ""}, nil)
+	require.Equal(t, 1, *calls)
+
+	nullSource := &plan.Expr{Typ: types.T_varchar.ToType().PlanType(), Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}
+	nullRoot := absorbingExecutor(t, proc, bindTestFunction(t, proc, "repeat", nullSource, absorbingInt64(0)))
+	result, err = nullRoot.Eval(proc, []*batch.Batch{input}, nil)
+	require.NoError(t, err)
+	absorbingCheckStrings(t, result, make([]string, 4), []bool{true, true, true, true})
+}
+
+func TestRepeatEvaluationOrderAndSingleEvaluation(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		nullable   bool
+		outerCount int64
+		wantOrder  []string
+		wantValues []string
+		wantNulls  []bool
+		innerCalls int
+	}{
+		{name: "fast zero", outerCount: 0, wantOrder: []string{"source", "count"}, wantValues: []string{"", ""}, innerCalls: 0},
+		{name: "failed nullable proof", nullable: true, outerCount: 0, wantOrder: []string{"source", "inner", "count"}, wantValues: []string{"", ""}, wantNulls: []bool{true, false}, innerCalls: 1},
+		{name: "nonzero", outerCount: 1, wantOrder: []string{"source", "count", "inner"}, wantValues: []string{"1", "2"}, innerCalls: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			checkExpressionStorageAfterCleanup(t, proc)
+			values := absorbingInt64Vector(t, proc, []int64{1, 2}, nil)
+			if test.nullable {
+				values.SetNull(0)
+			}
+			counts := absorbingInt64Vector(t, proc, []int64{test.outerCount, test.outerCount}, nil)
+			input := absorbingBatch(values, counts)
+			t.Cleanup(func() { input.Clean(proc.Mp()) })
+			cast := bindTestFunction(t, proc, "cast", absorbingCol(types.T_int64.ToType(), 0),
+				&plan.Expr{Typ: types.T_varchar.ToType().PlanType(), Expr: &plan.Expr_T{T: &plan.TargetType{}}})
+			root := absorbingExecutor(t, proc, absorbingNestedRepeatPlan(t, proc, cast, 1, absorbingCol(types.T_int64.ToType(), 1)))
+			inner := root.parameterExecutor[0].(*FunctionExpressionExecutor)
+			castExecutor := inner.parameterExecutor[0].(*FunctionExpressionExecutor)
+			order := []string{}
+			sourceCalls := 0
+			castEval := castExecutor.evalFn
+			castExecutor.evalFn = func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+				sourceCalls++
+				order = append(order, "source")
+				return castEval(parameters, result, proc, length)
+			}
+			innerCalls := 0
+			innerEval := inner.evalFn
+			inner.evalFn = func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+				innerCalls++
+				order = append(order, "inner")
+				return innerEval(parameters, result, proc, length)
+			}
+			root.parameterExecutor[1].Free()
+			countEffect := &absorbingEffectExecutor{vec: counts, name: "count", order: &order}
+			root.parameterExecutor[1] = countEffect
+			result, err := root.Eval(proc, []*batch.Batch{input}, nil)
+			require.NoError(t, err)
+			absorbingCheckStrings(t, result, test.wantValues, test.wantNulls)
+			require.Equal(t, test.wantOrder, order)
+			require.Equal(t, 1, sourceCalls, "source arguments must be evaluated exactly once")
+			require.Equal(t, test.innerCalls, innerCalls)
+			require.Equal(t, 1, countEffect.calls)
+		})
+	}
+}
+
+func TestNestedRepeatReusesFoldedSource(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	checkExpressionStorageAfterCleanup(t, proc)
+	counts := absorbingInt64Vector(t, proc, []int64{1, 0, 2}, nil)
+	input := absorbingBatch(counts)
+	t.Cleanup(func() { input.Clean(proc.Mp()) })
+	source := &plan.Expr{Typ: types.T_varchar.ToType().PlanType(), Expr: &plan.Expr_Lit{Lit: &plan.Literal{
+		Value: &plan.Literal_Sval{Sval: "x"},
+	}}}
+	root := absorbingExecutor(t, proc, absorbingNestedRepeatPlan(t, proc, source, 2, absorbingCol(types.T_int64.ToType(), 0)))
+	inner := root.parameterExecutor[0].(*FunctionExpressionExecutor)
+	calls := absorbingCountEval(inner)
+	for range 2 {
+		result, err := root.Eval(proc, []*batch.Batch{input}, nil)
+		require.NoError(t, err)
+		absorbingCheckStrings(t, result, []string{"xx", "", "xxxx"}, nil)
+		require.True(t, inner.folded.canFold)
+		require.Equal(t, 1, *calls, "a folded nested source must not be evaluated again")
+	}
+}
+
+func TestAbsorbingCastSafetyRequiresLosslessIntegerText(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	checkExpressionStorageAfterCleanup(t, proc)
+	for _, test := range []struct {
+		name       string
+		sourceType types.Type
+		targetType types.Type
+		want       bool
+	}{
+		{name: "int64 to default varchar", sourceType: types.T_int64.ToType(), targetType: types.T_varchar.ToType(), want: true},
+		{name: "int64 to unbounded text", sourceType: types.T_int64.ToType(), targetType: types.T_text.ToType(), want: true},
+		{name: "int64 to narrow varchar", sourceType: types.T_int64.ToType(), targetType: types.New(types.T_varchar, 1, 0), want: false},
+		{name: "int64 to tiny text", sourceType: types.T_int64.ToType(), targetType: types.New(types.T_text, 1, 0), want: false},
+		{name: "uint64 to wide char", sourceType: types.T_uint64.ToType(), targetType: types.New(types.T_char, 20, 0), want: true},
+		{name: "float64 to wide varchar", sourceType: types.T_float64.ToType(), targetType: types.T_varchar.ToType(), want: false},
+		{name: "decimal to wide varchar", sourceType: types.New(types.T_decimal64, 10, 2), targetType: types.T_varchar.ToType(), want: false},
+		{name: "int64 to varbinary", sourceType: types.T_int64.ToType(), targetType: types.T_varbinary.ToType(), want: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cast := bindTestFunction(t, proc, "cast", absorbingCol(test.sourceType, 0),
+				&plan.Expr{Typ: test.targetType.PlanType(), Expr: &plan.Expr_T{T: &plan.TargetType{}}})
+			root := absorbingExecutor(t, proc, cast)
+			require.Equal(t, test.want, absorbingExpressionHasNoVisibleEffects(root))
+		})
+	}
+}
+
+func TestAbsorbingExpressionsPreserveFailureAndSharingContracts(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	checkExpressionStorageAfterCleanup(t, proc)
+	left := absorbingBoolVector(t, proc, []bool{false, false}, nil)
+	right := absorbingBoolVector(t, proc, []bool{true, true}, nil)
+	input := absorbingBatch(left, right)
+	t.Cleanup(func() { input.Clean(proc.Mp()) })
+
+	t.Run("failure", func(t *testing.T) {
+		cast := bindTestFunction(t, proc, "cast", absorbingCol(types.T_int64.ToType(), 0),
+			&plan.Expr{Typ: types.T_varchar.ToType().PlanType(), Expr: &plan.Expr_T{T: &plan.TargetType{}}})
+		root := absorbingExecutor(t, proc, absorbingNestedRepeatPlan(t, proc, cast, 2, absorbingInt64(0)))
+		inner := root.parameterExecutor[0].(*FunctionExpressionExecutor)
+		inner.parameterExecutor[0].Free()
+		failure := &failingExpressionExecutor{}
+		inner.parameterExecutor[0] = failure
+		_, err := root.Eval(proc, []*batch.Batch{input}, nil)
+		require.Error(t, err)
+		require.Equal(t, 1, failure.calls)
+	})
+
+	t.Run("common children are not memoized below absorbing parents", func(t *testing.T) {
+		makeLength := func() *plan.Expr {
+			length := bindTestFunction(t, proc, "length", absorbingCol(types.T_varchar.ToType(), 1))
+			return bindTestFunction(t, proc, ">", length, absorbingInt64(0))
+		}
+		first := bindTestFunction(t, proc, "and", absorbingCol(types.T_bool.ToType(), 0), makeLength())
+		second := bindTestFunction(t, proc, "and", absorbingCol(types.T_bool.ToType(), 2), makeLength())
+		executors, slots := shareTestExecutors(t, proc, []*plan.Expr{first, second})
+		shared := ShareCommonSubexpressions([]*plan.Expr{first, second}, slots)
+		// Register only surviving slots even if sharing unexpectedly replaces a root.
+		for _, executor := range executors {
+			t.Cleanup(executor.Free)
+		}
+		require.Nil(t, shared)
+	})
+
+	t.Run("identical roots retain memoization", func(t *testing.T) {
+		first := bindTestFunction(t, proc, "and", absorbingCol(types.T_bool.ToType(), 0), absorbingCol(types.T_bool.ToType(), 1))
+		second := bindTestFunction(t, proc, "and", absorbingCol(types.T_bool.ToType(), 0), absorbingCol(types.T_bool.ToType(), 1))
+		executors, slots := shareTestExecutors(t, proc, []*plan.Expr{first, second})
+		shared := ShareCommonSubexpressions([]*plan.Expr{first, second}, slots)
+		// Sharing frees replaced roots. Register only the surviving slots so
+		// cleanup cannot free an original root a second time.
+		for _, executor := range executors {
+			t.Cleanup(executor.Free)
+		}
+		require.NotNil(t, shared)
+		require.Len(t, shared.states, 1)
+		for _, executor := range executors {
+			result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
+			require.NoError(t, err)
+			absorbingCheckBool(t, result, []bool{false, false}, nil)
+		}
+	})
+}
