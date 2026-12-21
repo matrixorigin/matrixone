@@ -16,8 +16,11 @@ package shuffle
 
 import (
 	"context"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -28,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm"
 	routing "github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -417,8 +421,10 @@ func TestWrittenStageKeepsBoundedCapacity(t *testing.T) {
 			arg.ctr.stageWriting = 1
 			arg.stageWritten(proc)
 			if stage := arg.ctr.stages[1]; stage != nil {
+				require.Zero(t, stage.RowCount())
 				require.LessOrEqual(t, stage.Allocated(), 2*arg.ctr.stageLimit)
 			}
+			require.Equal(t, arg.ctr.stagedMemory, arg.ctr.shufflePool.current.Load())
 		}
 	}
 }
@@ -456,4 +462,91 @@ func TestPendingStageOfClosedBucketIsDropped(t *testing.T) {
 
 	arg.freeStages(proc)
 	require.Zero(t, sp.current.Load())
+}
+
+// producerWaitsForSpace reports whether a local producer is blocked in its
+// select on pool space.
+func producerWaitsForSpace() bool {
+	buf := make([]byte, 1<<20)
+	buf = buf[:runtime.Stack(buf, true)]
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(g, "[select") && strings.Contains(g, "(*Shuffle).runLocalProducer(") &&
+			!strings.Contains(g, "sendDirectBatch") {
+			return true
+		}
+	}
+	return false
+}
+
+// A consumer that closes its bucket while the producer waits to write that
+// bucket's stage must not end the producer before it writes the other
+// buckets' stages.
+func TestClosingBucketDuringStageWaitKeepsOtherBuckets(t *testing.T) {
+	const bucketNum = 8
+	mp := mpool.MustNewZero()
+	pool := NewShufflePool(bucketNum, bucketNum, false)
+	full := keysForBucket(1, bucketNum, objectio.BlockMaxRows)
+	other := keysForBucket(2, bucketNum, 1)
+	procs := make([]*process.Process, bucketNum)
+	args := make([]*Shuffle, bucketNum)
+	for i := range args {
+		procs[i] = testutil.NewProcessWithMPool(t, "", mp)
+		procs[i].BuildPipelineContext(procs[i].Ctx)
+		child := colexec.NewMockOperator()
+		if i == 0 {
+			// Two full batches for bucket 1 use up its ready credits, one row
+			// short of a third leaves a tail, and the last batch stages a row
+			// for buckets 1 and 2. Writing bucket 1's stage then waits.
+			child.WithBatchs([]*batch.Batch{
+				newKeyBatch(mp, full),
+				newKeyBatch(mp, full),
+				newKeyBatch(mp, full[:len(full)-1]),
+				newKeyBatch(mp, []int64{full[0], other[0]}),
+			})
+		}
+		args[i] = newHashShuffle(bucketNum, int32(i), pool, child)
+		require.NoError(t, vm.Prepare(args[i], procs[i]))
+	}
+
+	rows := make([]int, bucketNum)
+	var wg sync.WaitGroup
+	for i := range args {
+		if i == 1 {
+			continue // bucket 1 is never read; it is closed below
+		}
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for {
+				result, err := vm.Exec(args[i], procs[i])
+				require.NoError(t, err)
+				if result.Batch == nil || result.Status == vm.ExecStop {
+					return
+				}
+				rows[i] += result.Batch.RowCount()
+			}
+		}(i)
+	}
+	require.Eventually(t, producerWaitsForSpace, 10*time.Second, time.Millisecond)
+	args[1].Reset(procs[1], false, nil)
+
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("consumers did not finish")
+	}
+	require.Equal(t, 1, rows[2])
+
+	for i, arg := range args {
+		if i != 1 {
+			arg.Reset(procs[i], false, nil)
+		}
+		arg.GetChildren(0).Free(procs[i], false, nil)
+		arg.Free(procs[i], false, nil)
+		arg.Release()
+		procs[i].Free()
+	}
+	require.Zero(t, mp.CurrNB())
 }

@@ -413,6 +413,11 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 			// A wait for space can end because a consumer closed its bucket.
 			shuffle.releaseClosedStages(proc)
 			shuffle.syncStagedMemory()
+			if shuffle.ctr.pendingBat == nil {
+				// The pending write was a closed bucket's stage; other stages
+				// may still hold rows, so pick the next write again.
+				continue
+			}
 		}
 		if shuffle.ctr.pendingBat != nil {
 			start := time.Now()
@@ -505,7 +510,7 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 
 // Staging limits. A stage takes only a small write: fewer than
 // stageWriteRows rows of at most 1/stageWritesPerLock of the stage's byte
-// limit, so a bucket lock moves at least that many writes. A larger
+// limit, so a stage written for its size holds several writes. A larger
 // write already amortizes its bucket lock, and staging it would only copy it
 // twice, so it goes to the pool directly. A stage is written once it could
 // not take another small write within stageRows rows or its byte limit. The
@@ -514,8 +519,10 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 // pool hold at most stageProducerBytes of rows per producer (4 MiB at 32
 // producers) between writes. A written stage keeps its vectors' capacity for
 // the next rows only up to twice its limit (each varlen column keeps its own
-// peak, so capacity can outgrow the rows); beyond that it is freed. A bucket
-// lock now moves tens to hundreds of rows where it moved a few.
+// peak, so capacity can outgrow the rows); beyond that it is freed. So
+// staging holds at most twice stageProducerBytes per producer, counted in the
+// shuffle's memory. A bucket lock now moves tens to hundreds of rows where it
+// moved a few.
 const (
 	stageWritesPerLock = 8
 	stageWriteRows     = 64
@@ -729,7 +736,8 @@ func (shuffle *Shuffle) takeStagedBatch(proc *process.Process) {
 
 // stageWritten empties the stage just written, keeping its vectors' capacity
 // for the bucket's next rows, or frees it when that capacity is more than
-// twice the stage's limit.
+// twice the stage's limit. Allocating a stage per fill would cost more than
+// the bucket lock it saves.
 func (shuffle *Shuffle) stageWritten(proc *process.Process) {
 	bucket := shuffle.ctr.stageWriting
 	if bucket < 0 {
