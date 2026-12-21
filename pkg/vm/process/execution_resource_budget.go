@@ -271,11 +271,13 @@ type ExecutionResourceBudget struct {
 	// continue to reserve it; aggregateUsed alone cannot distinguish it from
 	// bytes already visible in the sampled process working set.
 	recoveryCapacityUnused uint64
-	// recoverySlack is the part of aggregateUsed held by recovery capacities
-	// as optional recovery slack, and recoverySlackOwners the generations of
-	// the capacities holding any; see execution_recovery_slack.go.
+	// recoverySlack is the part of aggregateUsed held by generations as
+	// optional recovery slack, and recoverySlackOwners the generations holding
+	// any; recoverySlackHeld stops lock-free draws while a lowered cap leaves
+	// the CN above it. See execution_recovery_slack.go.
 	recoverySlack       uint64
 	recoverySlackOwners map[*ExecutionResourceGeneration]struct{}
+	recoverySlackHeld   atomic.Bool
 	queryCap            uint64
 	capProvider         func() (uint64, error)
 	// cap cache fields are protected by b.mu. refreshMu serializes only cache
@@ -742,7 +744,7 @@ func (b *ExecutionResourceBudget) refreshAggregateCap(force bool, expectedEpoch 
 		if b.queryCap > cap {
 			b.queryCap = cap
 		}
-		b.reclaimRecoverySlackAboveCapLocked()
+		b.holdRecoverySlackAboveCapLocked()
 	}
 	b.mu.Unlock()
 	return epoch, true, true, providerErr
@@ -817,7 +819,7 @@ func (b *ExecutionResourceBudget) UpdateAggregateCap(cap uint64) error {
 	if b.queryCap > cap {
 		b.queryCap = cap
 	}
-	b.reclaimRecoverySlackAboveCapLocked()
+	b.holdRecoverySlackAboveCapLocked()
 	// GetExecutionResourceBudget installs its provider first, then calls this method
 	// with the ceiling it just resolved. That explicit value is a fresh sample
 	// and can seed the shared cache instead of repeating provider work on the
@@ -910,7 +912,7 @@ func (b *ExecutionResourceBudget) mergeObservedCNCap(inputs ExecutionMemoryCeili
 		if b.queryCap > cap {
 			b.queryCap = cap
 		}
-		b.reclaimRecoverySlackAboveCapLocked()
+		b.holdRecoverySlackAboveCapLocked()
 	}
 	if ceilingErr == nil {
 		b.memoryHeadroomSafety = executionMemoryHeadroomSafety(ceiling)
@@ -989,19 +991,21 @@ func (b *ExecutionResourceBudget) resolveCNCapSample(current ExecutionMemoryCeil
 // A generation's charge is independent from every other generation, even if a
 // caller happens to reuse its numeric ID after the old generation has closed.
 type ExecutionResourceGeneration struct {
-	budget                                                  *ExecutionResourceBudget
-	id                                                      uint64
-	cap                                                     uint64
-	used                                                    uint64
-	closed                                                  bool
-	spillDiskInitialized                                    atomic.Bool
-	spillDiskCap, spillDiskUsed                             uint64
-	spillFDConfiguredCap, spillFDCap, spillFDUsed           uint64
-	memoryGrowthParticipants                                uint64
-	memoryGrowthReportedBytes                               uint64
-	recoveryCapacityUnused                                  uint64
-	recoverySlack                                           uint64
-	recoverySlackHolders                                    map[*ExecutionRecoveryCapacity]struct{}
+	budget                                        *ExecutionResourceBudget
+	id                                            uint64
+	cap                                           uint64
+	used                                          uint64
+	closed                                        bool
+	spillDiskInitialized                          atomic.Bool
+	spillDiskCap, spillDiskUsed                   uint64
+	spillFDConfiguredCap, spillFDCap, spillFDUsed uint64
+	memoryGrowthParticipants                      uint64
+	memoryGrowthReportedBytes                     uint64
+	recoveryCapacityUnused                        uint64
+	recoverySlack                                 uint64
+	// recoverySlackLeft is the part of recoverySlack not yet drawn; raises
+	// take from it without b.mu. See execution_recovery_slack.go.
+	recoverySlackLeft                                       atomic.Uint64
 	reserveCount, rejectCount, reconcileCount, releaseCount uint64
 	peakUsed                                                uint64
 }
@@ -1186,7 +1190,7 @@ func (g *ExecutionResourceGeneration) Used() uint64 {
 	}
 	g.budget.mu.Lock()
 	defer g.budget.mu.Unlock()
-	g.budget.syncRecoverySlackLocked()
+	g.syncRecoverySlackLocked()
 	return g.committedLocked()
 }
 
@@ -1203,8 +1207,7 @@ func (g *ExecutionResourceGeneration) AvailableMemory() (uint64, error) {
 	if g.closed || b.closed {
 		return 0, ErrExecutionResourceClosed
 	}
-	// A planning hint: draws not yet synced may still count as recovery
-	// slack (execution_recovery_slack.go).
+	b.syncRecoverySlackLocked()
 	used, aggregateUsed := g.committedLocked(), b.committedLocked()
 	if used > g.cap {
 		return 0, ErrExecutionResourceInvalid
@@ -1292,7 +1295,7 @@ func (g *ExecutionResourceGeneration) Snapshot() ExecutionResourceGenerationSnap
 	}
 	g.budget.mu.Lock()
 	defer g.budget.mu.Unlock()
-	g.budget.syncRecoverySlackLocked()
+	g.syncRecoverySlackLocked()
 	return ExecutionResourceGenerationSnapshot{
 		ID: g.id, Cap: g.cap, Used: g.committedLocked(), PeakUsed: g.peakUsed,
 		ReserveCount: g.reserveCount, RejectCount: g.rejectCount, ReconcileCount: g.reconcileCount, ReleaseCount: g.releaseCount,
@@ -1354,7 +1357,7 @@ func (g *ExecutionResourceGeneration) Close() {
 	}
 	g.budget.mu.Lock()
 	g.closed = true
-	g.releaseAllRecoverySlackLocked()
+	g.releaseRecoverySlackLocked()
 	g.budget.mu.Unlock()
 }
 
@@ -1390,6 +1393,8 @@ func (g *ExecutionResourceGeneration) ReleaseAllocationCapacity(size uint64) {
 	}
 	b := g.budget
 	b.mu.Lock()
+	// Sync before usage falls, so the peak sees every draw.
+	g.syncRecoverySlackLocked()
 	if g.committedLocked() < size || b.committedLocked() < size {
 		b.mu.Unlock()
 		panic("execution allocation capacity release underflow")
@@ -1475,6 +1480,7 @@ func (r *ExecutionTransientMemoryReservation) Release() bool {
 	}
 	b := r.budget
 	b.mu.Lock()
+	r.generation.syncRecoverySlackLocked()
 	if r.generation.committedLocked() < r.size || b.committedLocked() < r.size {
 		b.mu.Unlock()
 		panic("execution transient memory reservation release underflow")
@@ -1648,6 +1654,7 @@ func (g *ExecutionResourceGeneration) acquireMemoryLocked(
 		observeExecutionResourceBudget("memory", "reject", "query", size)
 		return memoryAdmissionComplete, &ExecutionResourceError{Kind: ExecutionResourceErrorClosed, Requested: size, Used: g.used, Cap: g.cap}
 	}
+	g.syncRecoverySlackLocked()
 	// Recovery slack is optional: release it before any check below rejects
 	// this request.
 	if b.recoverySlack != 0 && !g.memoryFitsLocked(size) {
@@ -1715,10 +1722,7 @@ func (g *ExecutionResourceGeneration) acquireMemoryLocked(
 // into physical allocation ownership. It changes no query/CN charge: the
 // caller already admitted these bytes before retaining state that may need
 // recovery progress.
-func (g *ExecutionResourceGeneration) borrowRecoveryCapacity(
-	c *ExecutionRecoveryCapacity,
-	size uint64,
-) error {
+func (g *ExecutionResourceGeneration) borrowRecoveryCapacity(size uint64) error {
 	if size == 0 {
 		return nil
 	}
@@ -1731,8 +1735,8 @@ func (g *ExecutionResourceGeneration) borrowRecoveryCapacity(
 		b.mu.Unlock()
 		return ErrExecutionResourceClosed
 	}
-	// c's floor includes what it drew from its slack.
-	g.syncRecoverySlackLocked(c)
+	// The floor includes what was drawn from the slack.
+	g.syncRecoverySlackLocked()
 	if size > g.recoveryCapacityUnused || size > b.recoveryCapacityUnused {
 		b.mu.Unlock()
 		return ErrExecutionResourceInvalid
@@ -1754,6 +1758,7 @@ func (g *ExecutionResourceGeneration) returnRecoveryCapacity(size uint64) {
 	}
 	b := g.budget
 	b.mu.Lock()
+	g.syncRecoverySlackLocked()
 	used, aggregateUsed := g.committedLocked(), b.committedLocked()
 	if g.recoveryCapacityUnused > used ||
 		b.recoveryCapacityUnused > aggregateUsed ||
@@ -1778,6 +1783,7 @@ func (g *ExecutionResourceGeneration) releaseRecoveryCapacity(size uint64) {
 	}
 	b := g.budget
 	b.mu.Lock()
+	g.syncRecoverySlackLocked()
 	if size > g.recoveryCapacityUnused ||
 		size > b.recoveryCapacityUnused ||
 		size > g.committedLocked() || size > b.committedLocked() {
