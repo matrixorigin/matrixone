@@ -1500,6 +1500,11 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 		v2.TxnStatementCompileQueryHistogram.Observe(time.Since(start).Seconds())
 	}()
 
+	hasSequence := plan2.QueryContainsSequenceFunction(qry)
+	if hasSequence {
+		c.sequencePublications = plan2.SequencePublicationPoints(qry, c.proc)
+		defer func() { c.sequencePublications = nil }()
+	}
 	c.execType = vectorQueryExecType(sequenceExecType(
 		plan2.GetExecType(c.pn.GetQuery(), c.getHaveDDL(), c.isPrepare), qry), qry)
 	if plan2.HasCapturedExecutionIndexScans(qry) && c.execType != plan2.ExecTypeTP {
@@ -1561,7 +1566,7 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 		steps = append(steps, scopes...)
 	}
 	c.markProductProducerRegions(steps)
-	if err = validateSequenceScopePlacement(qry, toEngineNode(c.currentCNWorker()), steps); err != nil {
+	if err = validateSequenceScopePlacement(hasSequence, toEngineNode(c.currentCNWorker()), steps); err != nil {
 		return nil, err
 	}
 	if err = validateLocalRuntimeFilterTopology(qry, c.compiledLocalRuntimeFilterNodes, steps); err != nil {
@@ -1595,8 +1600,8 @@ func sequenceExecType(execType plan2.ExecType, qry *plan.Query) plan2.ExecType {
 // owned by the initiating coordinator, so every compiled scope (including
 // nested/pre-scopes) must target that same execution node. The primary
 // placement decision remains sequenceExecType + scheduleQueryWorkers.
-func validateSequenceScopePlacement(qry *plan.Query, current engine.Node, scopes []*Scope) error {
-	if !plan2.QueryContainsSequenceFunction(qry) {
+func validateSequenceScopePlacement(hasSequence bool, current engine.Node, scopes []*Scope) error {
+	if !hasSequence {
 		return nil
 	}
 	seen := make(map[*Scope]struct{})
@@ -1992,6 +1997,15 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 	nodes []*plan.Node,
 	outerUnionAllDemand bool,
 ) ([]*Scope, error) {
+	publish := c.sequencePublications[curNodeIdx]
+	ss, err := c.compilePlanNode(step, curNodeIdx, nodes, outerUnionAllDemand && !publish)
+	if err == nil && publish {
+		ss = c.compileSequencePublication(ss)
+	}
+	return ss, err
+}
+
+func (c *Compile) compilePlanNode(step, curNodeIdx int32, nodes []*plan.Node, outerUnionAllDemand bool) ([]*Scope, error) {
 	start := time.Now()
 	defer func() {
 		v2.TxnStatementCompilePlanScopeHistogram.Observe(time.Since(start).Seconds())
@@ -2120,7 +2134,7 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 		}
 		childNodeID := node.Children[0]
 		childNode := nodes[childNodeID]
-		preserveDistinctOwners := canPreserveParallelUnionDistinctOwners(node, childNode) &&
+		preserveDistinctOwners := !c.sequencePublications[childNodeID] && canPreserveParallelUnionDistinctOwners(node, childNode) &&
 			c.canCompileParallelUnionAllAggregate(node) && !c.canCompileShuffleGroup(node)
 		if preserveDistinctOwners {
 			ss, err = c.compileUnionInput(step, childNodeID, nodes, true)
@@ -6755,7 +6769,7 @@ func (c *Compile) compileParallelUnionAllInput(
 	// TP consumers rely on IsSingleScope and only attach their operator to
 	// the first scope. Keep the ordinary merged input instead of exposing
 	// independent branches that those consumers would silently ignore.
-	if c.IsTpQuery() {
+	if c.IsTpQuery() || c.sequencePublications[nodeID] {
 		return c.compilePlanScope(step, nodeID, nodes)
 	}
 	node := nodes[nodeID]
@@ -11412,4 +11426,31 @@ func canUseHashExistenceJoinWithInputs(node, left, right *plan.Node) bool {
 		}
 	}
 	return true
+}
+
+// compileSequencePublication drains all producers on the coordinator before
+// exposing rows to observers. The ordinary materialized source owns memory,
+// spill, cancellation and generation cleanup, including prepared reuse.
+func (c *Compile) compileSequencePublication(ss []*Scope) []*Scope {
+	if c.materializedSources == nil {
+		c.materializedSources = make(map[int32]*materialized.Source)
+	}
+	source := materialized.NewBlockingSource()
+	// CTE steps and DML sources grow up from zero. Vector sources use negative IDs.
+	key := int32(len(c.pn.GetQuery().Steps) + len(c.materializedSources))
+	c.materializedSources[key] = source
+	producer := c.newMergeScope(c.groupShuffleBucketsByCNIfNeeded(ss))
+	send := constructDispatchLocal(true, true, false, false, nil)
+	send.MaterializedSource = source
+	send.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	producer.setRootOperator(send)
+
+	reader := c.newEmptyMergeScope()
+	reader.Proc = c.proc.NewNoContextChildProc(0)
+	reader.PreScopes = []*Scope{producer}
+	scan := merge.NewArgument().WithSinkScan(true)
+	scan.MaterializedSource = source
+	scan.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	reader.setRootOperator(scan)
+	return []*Scope{reader}
 }
