@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/stretchr/testify/require"
 )
 
@@ -42,8 +43,8 @@ func standardBuildBatch(t *testing.T, base int64, mp *mpool.MPool) *batch.Batch 
 }
 
 // appendBuildColumn gathers the same rows whether the build column can be a
-// source set or needs the per-row path (here, a constant batch), and a new
-// binding drops the sources of the old one.
+// source set or needs the per-row path (here, a constant batch), and all
+// workers of a join gather from the same source set.
 func TestAppendBuildColumnSources(t *testing.T) {
 	mp := mpool.MustNewZero()
 	flat0 := standardBuildBatch(t, 0, mp)
@@ -56,13 +57,15 @@ func TestAppendBuildColumnSources(t *testing.T) {
 
 	sels := []int32{3, 8191, 8192, 9000, 0, 7, 8199, 100, 16383, 14}
 	check := func(bats []*batch.Batch, wantSources bool) {
-		ctr := &container{}
-		ctr.bindBuildBatches(bats)
-		sources, err := ctr.buildColumnSources(0)
-		require.NoError(t, err)
+		jm := message.NewJoinMap(message.GroupSels{}, nil, nil, nil, bats, mp)
+		ctr, other := &container{mp: jm, rightBats: bats}, &container{mp: jm, rightBats: bats}
+		sources := jm.ColumnSources(0)
 		require.Equal(t, wantSources, sources != nil)
 		got := vector.NewVec(types.T_int64.ToType(), mp)
 		require.NoError(t, ctr.appendBuildColumn(got, 0, sels, mp))
+		again := vector.NewVec(types.T_int64.ToType(), mp)
+		require.NoError(t, other.appendBuildColumn(again, 0, sels, mp))
+		require.Same(t, sources, jm.ColumnSources(0))
 		want := vector.NewVec(types.T_int64.ToType(), mp)
 		for _, sel := range sels {
 			b, r := locateStandardBuildRow(int64(sel))
@@ -70,30 +73,14 @@ func TestAppendBuildColumnSources(t *testing.T) {
 		}
 		require.Equal(t, want.Length(), got.Length())
 		for i := range sels {
-			require.Equal(t, want.IsNull(uint64(i)), got.IsNull(uint64(i)), "row %d", i)
-			if !want.IsNull(uint64(i)) {
-				require.Equal(t, vector.GetFixedAtNoTypeCheck[int64](want, i), vector.GetFixedAtNoTypeCheck[int64](got, i), "row %d", i)
+			for _, out := range []*vector.Vector{got, again} {
+				require.Equal(t, want.IsNull(uint64(i)), out.IsNull(uint64(i)), "row %d", i)
+				if !want.IsNull(uint64(i)) {
+					require.Equal(t, vector.GetFixedAtNoTypeCheck[int64](want, i), vector.GetFixedAtNoTypeCheck[int64](out, i), "row %d", i)
+				}
 			}
 		}
-		// Rebinding drops the prepared sources but keeps their storage, and
-		// the next binding prepares its own.
-		ctr.bindBuildBatches([]*batch.Batch{bats[1]})
-		require.Len(t, ctr.buildSources, 1)
-		require.Equal(t, sourcesUnprepared, ctr.buildSources[0].state)
-		sources, err = ctr.buildColumnSources(0)
-		require.NoError(t, err)
-		if wantSources {
-			one := vector.NewVec(types.T_int64.ToType(), mp)
-			require.NoError(t, one.UnionFromSources(sources, []int64{0}, []int64{3}, mp))
-			require.Equal(t, int64(100003), vector.GetFixedAtNoTypeCheck[int64](one, 0))
-			one.Free(mp)
-		}
-		// The end of a spill bucket invalidates; Reset and Free release.
-		ctr.cleanHashMap()
-		require.Equal(t, sourcesUnprepared, ctr.buildSources[0].state)
-		ctr.releaseBuildSources()
-		require.Nil(t, ctr.buildSources)
-		ctr.bindBuildBatches(nil)
+		again.Free(mp)
 		got.Free(mp)
 		want.Free(mp)
 	}
