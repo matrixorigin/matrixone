@@ -35,18 +35,28 @@ type graphValues interface {
 	propertyExists(variable, property string) (tree.Expr, error)
 	// matchNumber evaluates MATCHNUM().
 	matchNumber() (tree.Expr, error)
+	// pathLength evaluates PATH_LENGTH(path).
+	pathLength(path string) (tree.Expr, error)
 }
 
 // graphProbeValues leaves every value unresolved. It lets a rewrite validate
 // an expression and find its aggregates, windows and subqueries.
-type graphProbeValues struct{}
+type graphProbeValues struct {
+	ctx   context.Context
+	paths map[string]bool // declared path variables
+}
 
 func (graphProbeValues) property(name *tree.UnresolvedName) (tree.Expr, error) { return name, nil }
 
 func (graphProbeValues) propertyExists(_, _ string) (tree.Expr, error) { return graphBool(true), nil }
 
-func (graphProbeValues) matchNumber() (tree.Expr, error) {
-	return tree.NewNumVal(int64(0), "0", false, tree.P_int64), nil
+func (graphProbeValues) matchNumber() (tree.Expr, error) { return graphInt(0), nil }
+
+func (v graphProbeValues) pathLength(path string) (tree.Expr, error) {
+	if !v.paths[path] {
+		return nil, moerr.NewInvalidInputf(v.ctx, "unknown graph path variable %s", path)
+	}
+	return graphInt(0), nil
 }
 
 // graphExprRewriter rewrites the graph property references of one GRAPH_TABLE
@@ -70,6 +80,7 @@ type graphExprRewriter struct {
 	// Constructs outside any subquery, which need the union of branches.
 	sawAggregate, sawWindow, sawMatchNumber bool
 	sawSubquery                             bool
+	sawVolatile                             bool // a function that can change between calls
 }
 
 // hide declares a table name in a subquery block. It shadows a graph variable
@@ -108,11 +119,11 @@ func (r *graphExprRewriter) rewriteGraphExpr(e tree.Expr) (tree.Expr, error) {
 }
 
 // graphFunctions are the SQL/PGQ and vendor functions over graph elements,
-// matches and paths outside the subset. MATCHNUM and PROPERTY_EXISTS are
-// supported and handled before this check.
+// matches and paths outside the subset. MATCHNUM, PROPERTY_EXISTS and
+// PATH_LENGTH are supported and handled before this check.
 var graphFunctions = map[string]bool{
 	"element_id": true, "vertex_id": true, "edge_id": true, "vertex_equal": true, "edge_equal": true,
-	"element_number": true, "path_length": true, "path_name": true,
+	"element_number": true, "path_name": true,
 }
 
 func (r *graphExprRewriter) unsupported(e tree.NodeFormatter) error {
@@ -264,17 +275,21 @@ func (r *graphExprRewriter) funcExpr(f *tree.FuncExpr) (tree.Expr, error) {
 		name = strings.ToLower(ref.ColName())
 	}
 	switch {
-	case name == "matchnum" || name == "property_exists":
+	case name == "matchnum" || name == "property_exists" || name == "path_length":
 		if err := r.checkTableFunctionArgument(f); err != nil {
 			return nil, err
 		}
-		if name == "matchnum" {
+		switch name {
+		case "matchnum":
 			return r.matchNumber(f)
+		case "path_length":
+			return r.pathLength(f)
 		}
 		return r.propertyExists(f)
 	case graphFunctions[name]:
 		return nil, moerr.NewNotSupportedf(r.ctx, "GRAPH_TABLE graph function %s", tree.String(f, dialect.MYSQL))
 	}
+	r.sawVolatile = r.sawVolatile || name == "" || function.GetFunctionIsVolatileOrRealTimeRelatedByName(name)
 	// The binder treats an aggregate with OVER as a window function.
 	window := f.WindowSpec != nil || (name != "" && function.GetFunctionIsWinFunByName(name) && !function.GetFunctionIsAggregateByName(name))
 	if len(r.shadow) == 0 {
@@ -351,4 +366,20 @@ func (r *graphExprRewriter) propertyExists(f *tree.FuncExpr) (tree.Expr, error) 
 		}
 	}
 	return nil, moerr.NewInvalidInputf(r.ctx, "GRAPH_TABLE %s: PROPERTY_EXISTS takes a graph variable and a property name", tree.String(f, dialect.MYSQL))
+}
+
+// pathLength evaluates PATH_LENGTH(path): the number of edges of the path.
+func (r *graphExprRewriter) pathLength(f *tree.FuncExpr) (tree.Expr, error) {
+	if plainGraphCall(f, 1) {
+		if path, ok := f.Exprs[0].(*tree.UnresolvedName); ok && path.NumParts == 1 && !path.Star {
+			return r.values.pathLength(strings.ToLower(path.ColName()))
+		}
+	}
+	return nil, moerr.NewInvalidInputf(r.ctx, "GRAPH_TABLE %s: PATH_LENGTH takes a path variable", tree.String(f, dialect.MYSQL))
+}
+
+// graphElementPathError rejects a path in an element predicate, which is
+// checked before its path is complete.
+func graphElementPathError(ctx context.Context, path string) error {
+	return moerr.NewNotSupportedf(ctx, "GRAPH_TABLE path_length(%s) in an element predicate", path)
 }

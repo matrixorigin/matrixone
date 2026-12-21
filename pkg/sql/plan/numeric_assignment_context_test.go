@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -662,6 +663,19 @@ func TestPreparedNumericContextUsesInsertSelectTarget(t *testing.T) {
 			paramCount: 2,
 		},
 		{
+			name: "sibling reads enclosing cte before its namesake is declared",
+			sql: "insert into constraint_test.emp (sal, empno) with x as (select ? + ? as v) " +
+				"(with d as (select v from x), x as (select 1 as v) select d.v, x.v from d cross join x)",
+			want:       types.T_decimal64,
+			paramCount: 2,
+		},
+		{
+			name:       "parenthesized cte passthrough",
+			sql:        "insert into constraint_test.emp (sal) (with c as (select ? + ? as x) select x from c)",
+			want:       types.T_decimal64,
+			paramCount: 2,
+		},
+		{
 			name:       "cte passthrough",
 			sql:        "insert into constraint_test.emp (sal) with c as (select ? + ? as x) select x from c",
 			want:       types.T_decimal64,
@@ -874,17 +888,323 @@ func TestSeedNumericSourceTargetKeepsAmbiguousPositionEmpty(t *testing.T) {
 func TestStoreNumericTableProjectionTargetsKeepsConflictAmbiguous(t *testing.T) {
 	decimal72 := planpb.Type{Id: int32(types.T_decimal64), Width: 7, Scale: 2}
 	uint32Type := planpb.Type{Id: int32(types.T_uint32)}
-	targets := make(map[string][]planpb.Type)
-	ambiguous := make(map[string][]bool)
+	source := &tree.Select{}
+	targets := make(map[*tree.Select][]planpb.Type)
+	ambiguous := make(map[*tree.Select][]bool)
 
-	storeNumericTableProjectionTargetsWithMerge(targets, ambiguous, "c", []planpb.Type{decimal72}, false)
-	storeNumericTableProjectionTargetsWithMerge(targets, ambiguous, "c", []planpb.Type{uint32Type}, false)
-	require.Equal(t, planpb.Type{}, targets["c"][0])
-	require.True(t, ambiguous["c"][0])
+	storeNumericTableProjectionTargetsWithMerge(targets, ambiguous, source, []planpb.Type{decimal72}, false)
+	storeNumericTableProjectionTargetsWithMerge(targets, ambiguous, source, []planpb.Type{uint32Type}, false)
+	require.Equal(t, planpb.Type{}, targets[source][0])
+	require.True(t, ambiguous[source][0])
 
-	storeNumericTableProjectionTargetsWithMerge(targets, ambiguous, "c", []planpb.Type{uint32Type}, false)
-	require.Equal(t, planpb.Type{}, targets["c"][0])
-	require.True(t, ambiguous["c"][0])
+	storeNumericTableProjectionTargetsWithMerge(targets, ambiguous, source, []planpb.Type{uint32Type}, false)
+	require.Equal(t, planpb.Type{}, targets[source][0])
+	require.True(t, ambiguous[source][0])
+}
+
+func TestPreparedNumericContextUsesPaginatedValuesCTEProjection(t *testing.T) {
+	const target = "dst_num (i, sal) "
+	const explicit = "(with v(i) as (values row(1)) select v.*, ? + ? as sal from v limit 2)"
+	const implicit = "(with v as (values row(1)) select v.*, ? + ? as sal from v limit 2)"
+	const outerLimit = " limit 1"
+	for _, tc := range []struct {
+		name, sql string
+		physical  bool
+	}{
+		{"explicit", "insert into " + target + explicit, false},
+		{"explicit_outer_limit", "insert into " + target + explicit + outerLimit, false},
+		{"explicit_shadows_physical", "insert into " + target + explicit, true},
+		{"explicit_outer_limit_shadows_physical", "insert into " + target + explicit + outerLimit, true},
+		{"implicit_outer_limit", "insert into " + target + implicit + outerLimit, false},
+		{"implicit_shadows_physical", "insert into " + target + implicit + outerLimit, true},
+		{"replace", "replace into " + target + implicit + outerLimit, true},
+		{"legacy", "insert into " + target + explicit + outerLimit + " on duplicate key update sal = 0", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
+			intType := planpb.Type{Id: int32(types.T_int32)}
+			ddl, err := runOneStmt(optimizer, t, "create table dst_num (i int, sal decimal(7,2))")
+			require.NoError(t, err)
+			dst := ddl.GetDdl().GetCreateTable().GetTableDef()
+			dst.Cols = append(dst.Cols, &planpb.ColDef{
+				Name: catalog.Row_ID, Typ: planpb.Type{Id: int32(types.T_Rowid)}, Hidden: true,
+			})
+			dst.Name2ColIndex = make(map[string]int32, len(dst.Cols))
+			for i, col := range dst.Cols {
+				dst.Name2ColIndex[col.Name] = int32(i)
+			}
+			optimizer.ctxt.tables["dst_num"] = dst
+			optimizer.ctxt.objects["dst_num"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "dst_num"}
+			if tc.physical {
+				optimizer.ctxt.tables["v"] = &planpb.TableDef{
+					Name: "v",
+					Cols: []*planpb.ColDef{{Name: "a", Typ: intType}, {Name: "b", Typ: intType}, {Name: "c", Typ: intType}},
+				}
+				optimizer.ctxt.objects["v"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "v"}
+			}
+			p, err := runOneStmt(optimizer, t, "prepare p from '"+tc.sql+"'")
+			require.NoError(t, err)
+			prepared := p.GetDcl().GetPrepare()
+			require.NotNil(t, prepared)
+			require.Len(t, prepared.GetParamTypes(), 2)
+			got := collectUniquePlanParamTypes(t, prepared.GetPlan())
+			require.Len(t, got, 2)
+			for _, pos := range []int32{0, 1} {
+				require.Contains(t, got, pos)
+				require.Equal(t, int32(types.T_decimal64), got[pos].Id)
+			}
+		})
+	}
+}
+
+func TestPreparedNumericContextUsesPaginatedTableFunctionProjection(t *testing.T) {
+	const target = "dst_num (i, j, sal) "
+	const source = "(with v(i) as (values row(1)) select "
+	const function = "generate_series(1, 1) as g"
+	const joined = " from v cross join " + function
+	const projection = source + "v.*, g.*, ? + ? as sal" + joined + " limit 2)"
+	const outerLimit = " limit 1"
+	for _, tc := range []struct{ name, sql string }{
+		{"no_outer_limit", "insert into " + target + projection},
+		{"outer_limit", "insert into " + target + projection + outerLimit},
+		{"explicit_columns", "insert into " + target + source + "v.i, g.result, ? + ? as sal" + joined + " limit 2)" + outerLimit},
+		{"unqualified_star", "insert into " + target + source + "*, ? + ? as sal" + joined + " limit 2)" + outerLimit},
+		{"column_alias", "insert into " + target + projection + outerLimit},
+		{"comma_join", "insert into " + target + source + "*, ? + ? as sal from v, " + function + " limit 2)" + outerLimit},
+		{"replace", "replace into " + target + projection + outerLimit},
+		{"keyless_odku", "insert into " + target + projection + outerLimit + " on duplicate key update sal = 0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
+			ddl, err := runOneStmt(optimizer, t, "create table dst_num (i int, j int, sal decimal(7,2))")
+			require.NoError(t, err)
+			dst := ddl.GetDdl().GetCreateTable().GetTableDef()
+			dst.Cols = append(dst.Cols, &planpb.ColDef{
+				Name: catalog.Row_ID, Typ: planpb.Type{Id: int32(types.T_Rowid)}, Hidden: true,
+			})
+			dst.Name2ColIndex = make(map[string]int32, len(dst.Cols))
+			for i, col := range dst.Cols {
+				dst.Name2ColIndex[col.Name] = int32(i)
+			}
+			optimizer.ctxt.tables["dst_num"] = dst
+			optimizer.ctxt.objects["dst_num"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "dst_num"}
+
+			var p *Plan
+			if tc.name == "column_alias" {
+				// The TVF grammar accepts a relation alias. Exercise the
+				// binder's column-alias list through the AST it consumes.
+				stmt, parseErr := mysql.ParseOne(t.Context(), tc.sql, 1)
+				require.NoError(t, parseErr)
+				t.Cleanup(stmt.Free)
+				inner := getSelectTree(stmt.(*tree.Insert).Rows)
+				join := inner.Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
+				join.Right.(*tree.AliasedTableExpr).As.Cols = tree.IdentifierList{"x"}
+				sources := collectNumericProjectionSources(join.Right, "", nil)
+				require.Len(t, sources, 1)
+				builder := NewQueryBuilder(planpb.Query_SELECT, optimizer.CurrentContext(), false, false)
+				resolveNumericProjectionSourceOutputs(builder, inner, nil, sources, make(map[*tree.Select]bool))
+				require.Equal(t, []string{"x"}, sources[0].outputNames)
+				p, err = BuildPlan(optimizer.CurrentContext(), &tree.PrepareStmt{Name: "p", Stmt: stmt}, false, nil)
+			} else {
+				p, err = runOneStmt(optimizer, t, "prepare p from '"+tc.sql+"'")
+			}
+			require.NoError(t, err)
+			prepared := p.GetDcl().GetPrepare()
+			require.NotNil(t, prepared)
+			require.Len(t, prepared.GetParamTypes(), 2)
+			got := collectUniquePlanParamTypes(t, prepared.GetPlan())
+			require.Len(t, got, 2)
+			require.Equal(t, []int32{32, 32}, []int32{got[0].Id, got[1].Id})
+		})
+	}
+}
+
+func TestPreparedNumericContextUsesStarVisibleColumns(t *testing.T) {
+	const jsonTable = "json_table('[1]', '$[*]' columns (__mo_filepath int path '$', i int path '$')) as j"
+	const joined = " from " + jsonTable + " cross join (select ? + ? as sal) as d"
+	for _, tc := range []struct{ name, source string }{
+		{"json_qualified", "(select j.*, d.sal, 0" + joined + ")"},
+		{"json_bare", "(select *, 0" + joined + ")"},
+		{"json_explicit", "(select j.i, d.sal, 0" + joined + ")"},
+		{"json_outer_limit", "(select j.*, d.sal, 0" + joined + ") limit 1"},
+		{"json_bare_outer_limit", "(select *, 0" + joined + ") limit 1"},
+		{"json_qualified_page", "(with v as (select 1) select j.*, d.sal, 0" + joined + " limit 2) limit 1"},
+		{"json_bare_page", "(with v as (select 1) select *, 0" + joined + " limit 2) limit 1"},
+		{"derived_alias", "(select j.*, d.sal, 0 from (select 0, 1) as j(__mo_filepath, i) cross join (select ? + ? as sal) as d)"},
+		{"derived_position", "(select j.*, 0 from (select 0, 1, ? + ?) as j(__mo_filepath, i, sal))"},
+		{"derived_position_bare", "(select *, 0 from (select 0 as __mo_filepath, 1 as i, ? + ? as sal) as j)"},
+		{"explicit_hidden", "(select j.__mo_filepath, d.sal, 0" + joined + ")"},
+		{"derived_renamed_visible", "(select j.*, 0 from (select 1 as __mo_filepath, ? + ? as sal) as j(i, sal))"},
+		{"derived_nested_star", "(select q.*, 0 from (select j.*, d.sal" + joined + ") as q(i, sal))"},
+		{"natural_hidden", "(select *, 0 from (select 1 as __mo_filepath, 1 as i) j natural join (select 1 as __mo_filepath, ? + ? as sal) d)"},
+		{"using_hidden", "(select *, 0 from (select 1 as __mo_filepath, 1 as i) j join (select 1 as __mo_filepath, ? + ? as sal) d using (__mo_filepath))"},
+		{"right_using_hidden", "(select *, 0 from (select 1 as __mo_filepath, ? + ? as sal) d right join (select 1 as __mo_filepath, 1 as i) j using (__mo_filepath))"},
+		{"natural_right_hidden", "(select *, 0 from (select 1 as __mo_filepath, ? + ? as sal) d natural right join (select 1 as __mo_filepath, 1 as i) j)"},
+		{"natural_multiple", "(select * from (select 0 as __mo_filepath, 1 as i, ? + ? as sal) j natural join (select 0 as __mo_filepath, 1 as sal, 1 as i, 0 as n) d)"},
+		{"cte_position", "(with c(__mo_filepath, i, sal) as (select 0, 1, ? + ?) select c.*, 0 from c)"},
+		{"values_cte", "(with c(__mo_filepath, i) as (values row(0, 1)) select c.*, d.sal, 0 from c cross join (select ? + ? as sal) as d)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
+			ddl, err := runOneStmt(optimizer, t, "create table dst_num (i int, wide_value decimal(20,4), narrow_value decimal(7,2))")
+			require.NoError(t, err)
+			optimizer.ctxt.tables["dst_num"] = ddl.GetDdl().GetCreateTable().GetTableDef()
+			optimizer.ctxt.objects["dst_num"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "dst_num"}
+
+			sql := "insert into dst_num (i, wide_value, narrow_value) " + tc.source
+			p, err := runOneStmt(optimizer, t, "prepare p from '"+strings.ReplaceAll(sql, "'", "''")+"'")
+			require.NoError(t, err)
+			prepared := p.GetDcl().GetPrepare()
+			require.Len(t, prepared.GetParamTypes(), 2)
+			got := collectUniquePlanParamTypes(t, prepared.GetPlan())
+			require.Len(t, got, 2)
+			require.Equal(t, []int32{33, 33}, []int32{got[0].Id, got[1].Id})
+		})
+	}
+}
+
+func TestPreparedNumericContextUsesPaginationWithDeferredHeadings(t *testing.T) {
+	const inner = `(select h.*, ? + ? as sal from historical {snapshot="daily"} as h limit 2)`
+	const generated = `(with v(i) as (values row(1)) select h.*, ? + ? as sal from historical {snapshot="daily"} as h limit 2) limit 1`
+	const page = "with v as (select 1) (select 0 as __mo_filepath, ? + ? as sal, 1 as n limit 2) limit 1"
+	const aliased = ` from (select h.*, ? + ? as sal, 0 as pad from historical {snapshot="daily"} as h limit 2) as d(__mo_filepath, i, sal, pad) limit 1`
+	const narrow = "(i, wide_value, narrow_value) "
+	const wide = "(narrow_value, wide_value, i) "
+	for _, tc := range []struct {
+		name, sql string
+		oid       int32
+	}{
+		{"generated_page", narrow + generated, 32},
+		{"generated_filepath", wide + page, 33},
+		{"nested_generated_filepath", wide + "(" + page + ") limit 1", 33},
+		{"aliased_qualified_star", narrow + "select d.*" + aliased, 33},
+		{"aliased_bare_star", narrow + "select *" + aliased, 33},
+		{"qualified_star", narrow + "select d.* from " + inner + " as d limit 1", 31},
+		{"unknown_star", narrow + `select d.* from (select h.*, ? + ? as sal from historical {snapshot="daily"} as h) as d`, 31},
+		{"join_with_deferred_leaf", narrow + "select d.* from " + inner + ` as d cross join historical {snapshot="daily"} as other limit 1`, 31},
+		{"join_with_placeholder", narrow + "select d.* from " + inner + " as d cross join dual limit 1", 31},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
+			intType := planpb.Type{Id: int32(types.T_int32)}
+			optimizer.ctxt.tables["historical"] = &planpb.TableDef{
+				Name: "historical",
+				Cols: []*planpb.ColDef{{Name: "i", Typ: intType}, {Name: "j", Typ: intType}},
+			}
+			optimizer.ctxt.objects["historical"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "historical"}
+
+			ddl, err := runOneStmt(optimizer, t, "create table dst_num (i int, wide_value decimal(20,4), narrow_value decimal(7,2))")
+			require.NoError(t, err)
+			optimizer.ctxt.tables["dst_num"] = ddl.GetDdl().GetCreateTable().GetTableDef()
+			optimizer.ctxt.objects["dst_num"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "dst_num"}
+
+			p, err := runOneStmt(optimizer, t, "prepare p from 'insert into dst_num "+tc.sql+"'")
+			require.NoError(t, err)
+			prepared := p.GetDcl().GetPrepare()
+			require.NotNil(t, prepared)
+			require.Len(t, prepared.GetParamTypes(), 2)
+			got := collectUniquePlanParamTypes(t, prepared.GetPlan())
+			require.Len(t, got, 2)
+			require.Equal(t, []int32{tc.oid, tc.oid}, []int32{got[0].Id, got[1].Id})
+		})
+	}
+}
+
+func TestNumericProjectionPageStarHeadings(t *testing.T) {
+	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	builder := NewQueryBuilder(planpb.Query_SELECT, mock.CurrentContext(), true, false)
+	stmt, err := mysql.ParseOne(t.Context(), "with v as (select 1) (select 0 as __mo_filepath, 1 as i limit 2) limit 1", 1)
+	require.NoError(t, err)
+	t.Cleanup(stmt.Free)
+	sel := stmt.(*tree.Select)
+	page, pages, _, ok := ordinaryPaginationWrap(builder, sel, false, nil, sel, nil)
+	require.True(t, ok)
+	names := func() []string {
+		return numericProjectionOutputNames(builder, page, NewBindContext(builder, nil), make(map[*tree.Select]bool))
+	}
+	require.Equal(t, []string{"i"}, names())
+	defer builder.registerSyntheticPages(pages)()
+	require.Equal(t, []string{"__mo_filepath", "i"}, names())
+}
+
+func TestNumericProjectionUsesResolvedCTEOutputNames(t *testing.T) {
+	for _, tc := range []struct {
+		name, definition, from string
+		want                   []string
+	}{
+		{"bare_values", "v as (values row(1, 2), row(3, 4))", "v", []string{"column_0", "column_1"}},
+		{"cte_alias", "v(x, y) as (values row(1, 2))", "v", []string{"x", "y"}},
+		{"table_alias", "v(x, y) as (values row(1, 2))", "(select * from v) as z(p, q)", []string{"p", "q"}},
+		{"values_clause", "v as ((values row(1, 2)))", "v", []string{"column_0", "column_1"}},
+		{"unequal_rows", "v as (values row(1), row(2, 3))", "v", nil},
+		{"cte_alias_arity", "v(x, y) as (values row(1))", "v", nil},
+		{"derived_short_alias", "v as (values row(1, 2))", "(select * from v) as z(p)", []string{"p", "column_1"}},
+		{"cte_hidden_bare", "v as (select * from (select 0, 1) as j(__mo_filepath, i))", "v", []string{"i"}},
+		{"cte_hidden_qualified", "v as (select j.* from (select 0, 1) as j(__MO_FILEPATH, i))", "v", []string{"i"}},
+		{"empty_bare_sibling", "v as (select *, 0 as __mo_filepath from (select 0 as __mo_filepath) as h)", "v", []string{"__mo_filepath"}},
+		{"empty_qualified_sibling", "v as (select h.*, 0 as __mo_filepath from (select 0 as __mo_filepath) as h)", "v", []string{"__mo_filepath"}},
+		{"empty_bare_between", "v as (select 1 as a, *, 2 as b from (select 0 as __mo_filepath) as h)", "v", []string{"a", "b"}},
+		{"unknown_bare_sibling", "v as (select *, 0 as i from nonexistent_table)", "v", nil},
+		{"cte_named_hidden", "v as (select j.__mo_filepath, j.i from (select 0, 1) as j(__mo_filepath, i))", "v", []string{"__mo_filepath", "i"}},
+		{"cte_star_over_partial_alias", "v as (select * from (select 10 as old_key, 1 as i) as d(k))", "v", []string{"k", "i"}},
+		{"cte_star_over_overlong_alias", "v as (select * from (select 1 as i) as d(k, extra))", "v", nil},
+		{"derived_overlong_alias", "v as (values row(1, 2))", "(select * from v) as z(p, q, r)", nil},
+		{"cte_then_short_alias", "v(x, y) as (values row(1, 2))", "(select * from v) as z(p)", []string{"p", "y"}},
+		{"cte_short_list_cannot_be_repaired", "v(x) as (values row(1, 2))", "(select * from v) as z(p, q)", nil},
+		{"unproved_select_cte", "v as (select * from nonexistent_table)", "v", nil},
+		{"qualified_physical", "v as (values row(1))", "tpch.v", []string{"physical"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock.ctxt.tables["v"] = &planpb.TableDef{
+				Name: "v",
+				Cols: []*planpb.ColDef{{Name: "physical", Typ: planpb.Type{Id: int32(types.T_int32)}}},
+			}
+			mock.ctxt.objects["v"] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: "v"}
+			stmt, err := mysql.ParseOne(t.Context(), "with "+tc.definition+" select * from "+tc.from, 1)
+			require.NoError(t, err)
+			t.Cleanup(stmt.Free)
+			builder := NewQueryBuilder(planpb.Query_SELECT, mock.CurrentContext(), false, false)
+			scope := NewBindContext(builder, nil)
+			sel := stmt.(*tree.Select)
+			require.NoError(t, builder.preprocessCte(sel, scope))
+			clause := sel.Select.(*tree.SelectClause)
+			sources := collectNumericProjectionSources(clause.From.Tables[0], "", nil)
+			require.Len(t, sources, 1)
+
+			resolveNumericProjectionSourceOutputs(builder, sel, scope, sources, make(map[*tree.Select]bool))
+			wantNames := tc.want
+			if tc.name == "cte_short_list_cannot_be_repaired" {
+				// The outer aliases specify headings only. The scalar types
+				// remain unknown and the binder must reject the inner CTE.
+				wantNames = []string{"p", "q"}
+				_, err := runOneStmt(mock, t, "with "+tc.definition+" select * from "+tc.from)
+				require.ErrorContains(t, err, "2 columns available but 1 columns specified")
+			}
+			require.Equal(t, wantNames, sources[0].outputNames)
+			require.Equal(t, wantNames != nil, sources[0].outputKnown)
+			if tc.from == "v" {
+				require.Equal(t, tc.want, builder.cteDeclarationOutputNames(scope.findCTE("v"), scope))
+			}
+			binder := NewProjectionBinder(builder, scope, nil)
+			scalar, ok := binder.numericScalarSources(sel, clause, 0, make(map[*tree.Select]bool), nil)
+			require.True(t, ok)
+			require.Len(t, scalar, 1)
+			require.Equal(t, tc.want != nil, scalar[0].known)
+			if scalar[0].known {
+				require.Equal(t, tc.want, scalar[0].cols)
+			}
+			if tc.from != "tpch.v" {
+				binder.ctx = nil
+				scalar, ok = binder.numericScalarSources(sel, clause, 0, make(map[*tree.Select]bool), nil)
+				require.True(t, ok)
+				require.Equal(t, tc.want != nil, scalar[0].known)
+				if scalar[0].known {
+					require.Equal(t, tc.want, scalar[0].cols)
+				}
+			}
+		})
+	}
 }
 
 func TestPreparedNumericContextUsesClusterTableStarVisibility(t *testing.T) {

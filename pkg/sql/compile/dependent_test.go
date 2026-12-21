@@ -280,6 +280,8 @@ func TestDependentNativeStages(t *testing.T) {
 		{"cte_ancestor", `WITH x AS (SELECT N_NATIONKEY FROM NATION) SELECT (SELECT (SELECT COUNT(*) FROM x WHERE x.N_NATIONKEY=n1.N_NATIONKEY) FROM NATION n2 WHERE n2.N_NATIONKEY=n1.N_NATIONKEY) FROM NATION n1`, []string{"1", "1", "1"}},
 		{"recursive_cte", `SELECT (WITH RECURSIVE x(k) AS (SELECT (SELECT n1.N_NATIONKEY) UNION ALL SELECT k+1 FROM x WHERE k<3) SELECT COUNT(*) FROM x) FROM NATION n1`, []string{"3", "2", "1"}},
 		{"recursive_distinct", `SELECT (WITH RECURSIVE x(k) AS (SELECT (SELECT n1.N_NATIONKEY) UNION SELECT k FROM x) SELECT COUNT(*) FROM x) FROM NATION n1`, []string{"1", "1", "1"}},
+		// DedupKeys, set below, keeps the first of the rows that only differ in h.
+		{"recursive_dedup_key", `SELECT (WITH RECURSIVE x(h,k) AS (SELECT 0,(SELECT n1.N_NATIONKEY) UNION SELECT h+1,k%3+1 FROM x) SELECT MAX(h)*10+COUNT(*) FROM x) FROM NATION n1`, []string{"23", "23", "23"}},
 		{"recursive_members", `SELECT (WITH RECURSIVE x(k) AS (SELECT (SELECT n1.N_NATIONKEY) UNION ALL SELECT k+1 FROM x WHERE k<3 UNION ALL SELECT k+2 FROM x WHERE k<2) SELECT COUNT(*) FROM x) FROM NATION n1`, []string{"4", "2", "1"}},
 		{"recursive_empty", `SELECT (WITH RECURSIVE x(k) AS (SELECT (SELECT n1.N_NATIONKEY) WHERE 1=0 UNION ALL SELECT k+1 FROM x WHERE k<3) SELECT COUNT(*) FROM x) FROM NATION n1`, []string{"0", "0", "0"}},
 		{"unselected_scalar", `SELECT (SELECT CASE WHEN n1.N_NATIONKEY>0 THEN 7 ELSE (SELECT n1.N_NATIONKEY FROM NATION n3) END FROM NATION n2 WHERE n2.N_NATIONKEY=n1.N_NATIONKEY) FROM NATION n1`, []string{"7", "7", "7"}},
@@ -302,6 +304,10 @@ func TestDependentNativeStages(t *testing.T) {
 			stmts, err := mysql.Parse(proc.Ctx, tc.sql, 1)
 			require.NoError(t, err)
 			defer stmts[0].Free()
+			if tc.name == "recursive_dedup_key" {
+				scalar := stmts[0].(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr.(*tree.Subquery)
+				scalar.Select.(*tree.ParenSelect).Select.With.CTEs[0].DedupKeys = []int32{1}
+			}
 			query, err := plan2.NewBaseOptimizer(mock.CurrentContext()).Optimize(stmts[0], false, nil)
 			require.NoError(t, err)
 			require.NotNil(t, query.Correlation)

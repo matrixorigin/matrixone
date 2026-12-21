@@ -28,12 +28,14 @@ import (
 // element alias is a distinct identity even when aliases share a base table.
 type PropertyGraph struct {
 	allVertices []*GraphElementTable // declaration order, for MATCH (v)
+	allEdges    []*GraphEdgeTable    // declaration order, for MATCH ()-[e]->()
 	vertices    map[string][]*GraphElementTable
 	edges       map[string][]*GraphEdgeTable
 }
 
 type graphColumnBinding struct {
-	typ Type
+	typ     Type
+	notNull bool
 }
 
 // GraphElementTable is one vertex or edge element table of a graph.
@@ -149,6 +151,7 @@ func bindPropertyGraphLookup(compiler CompilerContext, database string, decl *tr
 			return nil, err
 		}
 		edge := &GraphEdgeTable{GraphElementTable: *t, source: source, destination: destination}
+		g.allEdges = append(g.allEdges, edge)
 		for _, label := range d.Labels {
 			g.edges[string(label.Name)] = append(g.edges[string(label.Name)], edge)
 		}
@@ -197,7 +200,7 @@ func bindGraphElementTable(compiler CompilerContext, database string, d *tree.Gr
 	}
 	for _, col := range def.Cols {
 		if !col.Hidden {
-			t.columns[strings.ToLower(col.Name)] = graphColumnBinding{typ: col.Typ}
+			t.columns[strings.ToLower(col.Name)] = graphColumnBinding{typ: col.Typ, notNull: col.Default != nil && !col.Default.NullAbility}
 		}
 	}
 	for i, pos := range pk {

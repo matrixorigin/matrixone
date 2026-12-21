@@ -936,6 +936,11 @@ func estimateNonEqualitySelectivity(expr *plan.Expr, funcName string, builder *Q
 	}
 	s := w.GetStats()
 	if colRef != nil && len(literals) > 0 {
+		if colFnName == "" {
+			if sel, ok := builder.estimateStringRangeSelectivity([]*plan.Expr{expr}, colRef); ok {
+				return sel
+			}
+		}
 		typeID, hasType := s.DataTypeMap[colRef.Name]
 		minVal, hasMin := s.MinValMap[colRef.Name]
 		maxVal, hasMax := s.MaxValMap[colRef.Name]
@@ -1000,7 +1005,7 @@ func estimateExprSelectivity(expr *plan.Expr, builder *QueryBuilder, s *pb.Stats
 		case "not":
 			ret = clampSelectivity(1-estimateExprSelectivity(exprImpl.F.Args[0], builder, s), 1)
 		case "like":
-			ret = 0.2
+			ret = builder.estimateLikeSelectivity(expr)
 		case "prefix_eq":
 			if containsDynamicParam(expr) {
 				if s != nil {
@@ -1163,6 +1168,11 @@ func estimateConjunctiveRangeSelectivity(
 	w := builder.getStatsInfoByCol(col)
 	if w == nil || w.GetStats() == nil {
 		return 0, false
+	}
+	if colFnName == "" {
+		if sel, ok := builder.estimateStringRangeSelectivity(exprs, col); ok {
+			return sel, true
+		}
 	}
 	stats := w.GetStats()
 	typeID, hasType := stats.DataTypeMap[col.Name]
@@ -2190,6 +2200,61 @@ func sortFilterListByStats(ctx context.Context, nodeID int32, builder *QueryBuil
 	}
 }
 
+// residualFilterRows estimates the rows that pass the filters left above a join
+// and the share of the input they are. Such filters are hard to estimate, so 5%
+// is assumed. "a <> b" alone drops few rows, though: taking it for selective
+// makes a join above it hash its larger input.
+func (builder *QueryBuilder) residualFilterRows(node *plan.Node) (rows, selectivity float64) {
+	input := builder.qry.Nodes[node.Children[0]]
+	if len(node.FilterList) == 0 {
+		return input.Stats.Outcnt * 0.05, 0.05
+	}
+	selectivity = 1
+	for _, filter := range node.FilterList {
+		fn := filter.GetF()
+		if fn == nil || (fn.Func.ObjName != "<>" && fn.Func.ObjName != "!=") {
+			return input.Stats.Outcnt * 0.05, 0.05
+		}
+		selectivity *= estimateExprSelectivity(filter, builder, nil)
+	}
+	selectivity = max(selectivity, 0.05)
+	return builder.uniqueKeyRowBound(node.Children[0]) * selectivity, selectivity
+}
+
+// uniqueKeyRowBound lowers a node's row estimate where INNER joins read a table
+// by a complete unique key: each row of the other input finds at most one row.
+// The ordinary estimate of such a join is as large as the table until runtime
+// filters are planned, after the hash sides are chosen.
+func (builder *QueryBuilder) uniqueKeyRowBound(nodeID int32) float64 {
+	node := builder.qry.Nodes[nodeID]
+	rows := node.Stats.Outcnt
+	switch node.NodeType {
+	case plan.Node_FILTER, plan.Node_PROJECT:
+		if len(node.Children) == 1 {
+			rows = min(rows, builder.uniqueKeyRowBound(node.Children[0]))
+		}
+	case plan.Node_JOIN:
+		if node.JoinType != plan.Node_INNER {
+			break
+		}
+		keys := make(map[int32][]int32, 2)
+		for _, condition := range node.OnList {
+			if ok, first, second := checkStrictJoinPred(condition); ok {
+				keys[first.RelPos] = append(keys[first.RelPos], first.ColPos)
+				keys[second.RelPos] = append(keys[second.RelPos], second.ColPos)
+			}
+		}
+		for i, childID := range node.Children {
+			scan := builder.qry.Nodes[childID]
+			if scan.NodeType == plan.Node_TABLE_SCAN && scan.TableDef != nil && len(scan.BindingTags) > 0 &&
+				scanUniqueOn(scan, keys[scan.BindingTags[0]]) {
+				rows = min(rows, builder.uniqueKeyRowBound(node.Children[1-i]))
+			}
+		}
+	}
+	return rows
+}
+
 // residualInequalityBuildCapacityBound separates join-order cardinality from the
 // capacity envelope used to select a spillable hash-build topology. Residual
 // inequality filters currently use a heuristic 5% selectivity, but != and <>
@@ -2551,13 +2616,13 @@ func ReCalcNodeStats(nodeID int32, builder *QueryBuilder, recursive bool, leafNo
 		}
 
 	case plan.Node_FILTER:
-		//filters which can not push down to scan nodes. hard to estimate selectivity
-		node.Stats.Outcnt = childStats.Outcnt * 0.05
+		rows, selectivity := builder.residualFilterRows(node)
+		node.Stats.Outcnt = rows
 		if node.Stats.Outcnt < 1 {
 			node.Stats.Outcnt = 1
 		}
 		node.Stats.Cost = childStats.Cost
-		node.Stats.Selectivity = 0.05
+		node.Stats.Selectivity = selectivity
 		node.Stats.BlockNum = childStats.BlockNum
 
 	case plan.Node_ASSERT:
@@ -3707,7 +3772,10 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 		//right joins does not support non equal join for now
 		if builder.optimizerHints != nil && builder.optimizerHints.disableRightJoin != 0 {
 			node.IsRightJoin = false
-		} else if builder.IsEquiJoin(node) && leftBuildRows*1.2 < rightChild.Stats.Outcnt {
+		} else if builder.IsEquiJoin(node) &&
+			(leftBuildRows*1.2 < rightChild.Stats.Outcnt || builder.singleRowOnDupProbes[nodeID]) {
+			// Build on the offered row even if the stored table still has
+			// empty-table statistics, so its lookup can filter the scan.
 			node.IsRightJoin = true
 		}
 		// A right-sided join builds its hash table on the left input. Joins on

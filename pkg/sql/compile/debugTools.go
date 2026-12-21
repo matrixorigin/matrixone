@@ -84,6 +84,7 @@ var debugInstructionNames = map[vm.OpType]string{
 	vm.MultiUpdate:             "multi update",
 	vm.PostDml:                 "postdml",
 	vm.TableClone:              "table clone",
+	vm.LookupJoin:              "lookup join",
 }
 
 var debugMagicNames = map[magicType]string{

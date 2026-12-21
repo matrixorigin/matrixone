@@ -16,7 +16,6 @@ package logservice
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
@@ -180,6 +179,23 @@ func TestHAKeeperRestartWithSingleStaleSeedRegainsQuorum(t *testing.T) {
 	}, 10*time.Second, 100*time.Millisecond, "voters 2 and 3 should restore HAKeeper reads")
 }
 
+// Seed the replacement on the same disk without starting the stale replica.
+// StopReplica alone can leave a Dragonboat worker holding the old incarnation
+// (#33980). The caller closes the old host first. The subsequent service
+// restart exercises normal startup with both metadata records on disk.
+func seedReplacementReplica(t *testing.T, cfg Config, old *Service, membership func() (*dragonboat.Membership, error)) {
+	t.Helper()
+	replacement, err := newLogStore(cfg, nil, nil, old.runtime, nil)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, replacement.close()) }()
+	require.NoError(t, replacement.loadMetadata())
+	require.NoError(t, replacement.startReplica(1, 4, nil, true))
+	require.Eventually(t, func() bool {
+		current, readErr := membership()
+		return readErr == nil && len(current.Nodes) == 3 && current.Nodes[4] == replacement.id()
+	}, 5*time.Second, 20*time.Millisecond)
+}
+
 // A replacement can share the old replica's store address while the old
 // metadata record is still on disk. Restart must use the committed membership
 // to start only the replacement, regardless of the record order.
@@ -219,23 +235,15 @@ func TestRestartSkipsReplacedReplicaOnSameStore(t *testing.T) {
 		return err == nil && ok && leaderID == 1
 	}, 5*time.Second, 20*time.Millisecond)
 	require.NoError(t, s1.store.removeReplica(1, 3, membership.ConfigChangeID))
-	if stopErr := s3.store.stopReplicaRaw(1, 3); stopErr != nil {
-		require.True(t, errors.Is(stopErr, dragonboat.ErrShardNotFound),
-			"Raft may stop a replica itself after applying its removal: %v", stopErr)
-	}
+	require.NoError(t, s3.Close())
+	closed[2] = true
 	require.Eventually(t, func() bool {
 		var err error
 		membership, err = readMembership()
 		return err == nil && len(membership.Nodes) == 2 && membership.Nodes[3] == ""
 	}, 10*time.Second, 50*time.Millisecond)
 	require.NoError(t, s1.store.addReplica(1, 4, s3.ID(), membership.ConfigChangeID))
-	require.NoError(t, s3.store.startReplica(1, 4, nil, true))
-	require.Eventually(t, func() bool {
-		current, readErr := readMembership()
-		return readErr == nil && len(current.Nodes) == 3 && current.Nodes[4] == s3.ID()
-	}, 5*time.Second, 20*time.Millisecond)
-	require.NoError(t, s3.Close())
-	closed[2] = true
+	seedReplacementReplica(t, cfg3, s3, readMembership)
 
 	// The gossip view names the replacement at this same service address.
 	// The quorum-backed read, rather than that address, decides which local
@@ -330,9 +338,8 @@ func TestRestartSkipsReplacedNonVotingReplicaOnSameStore(t *testing.T) {
 	membership, err = readMembership()
 	require.NoError(t, err)
 	require.NoError(t, s1.store.removeReplica(1, 3, membership.ConfigChangeID))
-	if stopErr := s3.store.stopReplicaRaw(1, 3); stopErr != nil {
-		require.ErrorIs(t, stopErr, dragonboat.ErrShardNotFound)
-	}
+	require.NoError(t, s3.Close())
+	closed[2] = true
 	require.Eventually(t, func() bool {
 		current, readErr := probeMembership(s1)
 		return readErr == nil && current.NonVotings[3] == ""
@@ -340,13 +347,7 @@ func TestRestartSkipsReplacedNonVotingReplicaOnSameStore(t *testing.T) {
 	membership, err = readMembership()
 	require.NoError(t, err)
 	require.NoError(t, s1.store.addReplica(1, 4, s3.ID(), membership.ConfigChangeID))
-	require.NoError(t, s3.store.startReplica(1, 4, nil, true))
-	require.Eventually(t, func() bool {
-		current, readErr := probeMembership(s1)
-		return readErr == nil && current.Nodes[4] == s3.ID()
-	}, 5*time.Second, 20*time.Millisecond)
-	require.NoError(t, s3.Close())
-	closed[2] = true
+	seedReplacementReplica(t, cfg3, s3, func() (*dragonboat.Membership, error) { return probeMembership(s1) })
 
 	s3b := restartService3(t, cfg3, logger)
 	services[2] = s3b

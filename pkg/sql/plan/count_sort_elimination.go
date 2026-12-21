@@ -20,25 +20,39 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
-// removeUnobservedCountSorts removes a direct, unbounded Sort input to a scalar
-// COUNT. Projection cleanup runs first, so ordinary derived-table aliases need
-// no separate order-demand propagation. Do not cross LIMIT, windows, joins or
+type countSortCandidate struct {
+	agg           *plan.Node
+	consumer      *plan.Node
+	aggInput      *plan.Node
+	child         int
+	sort          *plan.Node
+	soleConsumers []int32
+}
+
+// removeUnobservedCountSorts removes an unbounded Sort input to a scalar COUNT
+// or exact BIGINT SUM. A direct Sort is replaced only on its sole consumer edge.
+// An eligible UNION ALL may instead replace individual input Sorts when the
+// aggregate is its only consumer and every branch's value lineage is safe.
+// Projection cleanup runs first, so ordinary derived-table aliases need no
+// separate order-demand propagation. Do not cross LIMIT, windows, joins or
 // shared producers to search for more Sorts: their consumers have independent
-// contracts. DISTINCT below the Sort remains intact.
+// contracts. DISTINCT below the Sort remains intact. Sort projections are
+// rejected because bypassing them need not preserve positional values.
 //
 // The Sort may also hold the last outside reference to a LEFT JOIN right
 // branch: dropping it would let removeEffectlessLeftJoins prune that branch
 // and discard any runtime error its evaluation would raise. The elimination
 // therefore keeps every binding its OrderBy releases either protected by a
 // surviving reference or owned by a subtree whose pruning is provably free of
-// runtime effects.
+// runtime effects. Ownership analysis across all steps is deferred until an
+// actual projection or UNION ALL candidate needs it.
 func (builder *QueryBuilder) removeUnobservedCountSorts(rootID int32) {
-	if builder.sqlCalcFoundRows {
+	if builder.sqlCalcFoundRows || builder.isForUpdate {
 		return
 	}
 	seen := make(map[int32]bool)
 	producers := make(map[int32]*plan.Node)
-	var candidates []*plan.Node
+	var candidates []countSortCandidate
 	var visit func(int32)
 	visit = func(id int32) {
 		if seen[id] {
@@ -58,31 +72,115 @@ func (builder *QueryBuilder) removeUnobservedCountSorts(rootID int32) {
 		for _, child := range node.Children {
 			visit(child)
 		}
-		if isScalarCountForSortElimination(node) {
-			sort := builder.qry.Nodes[node.Children[0]]
-			if sort.NodeType == plan.Node_SORT && len(sort.Children) == 1 &&
-				sort.Limit == nil && sort.Offset == nil && sort.RankOption == nil &&
-				len(sort.BindingTags) == 0 && len(sort.ProjectList) == 0 &&
-				len(sort.FilterList) == 0 && sort.SampleFunc == nil {
-				candidates = append(candidates, node)
+		if !builder.isScalarCountForSortElimination(node) {
+			return
+		}
+		consumer, edge, inputID := node, 0, node.Children[0]
+		var aggInput *plan.Node
+		var soleConsumers []int32
+		for countSortUnionInputProjection(builder.qry.Nodes[inputID]) {
+			soleConsumers = append(soleConsumers, inputID)
+			if aggInput == nil {
+				aggInput = builder.qry.Nodes[inputID]
+			}
+			consumer = builder.qry.Nodes[inputID]
+			edge = 0
+			inputID = consumer.Children[0]
+		}
+		input := builder.qry.Nodes[inputID]
+		if aggInput == nil {
+			aggInput = input
+		}
+		if countSortPlainInput(input) {
+			candidates = append(candidates, countSortCandidate{agg: node, consumer: consumer, aggInput: aggInput, child: edge, sort: input, soleConsumers: soleConsumers})
+			return
+		}
+		// Rewiring a UNION ALL changes every one of its consumers. Record the
+		// ownership requirements now and prove them only if a Sort is found.
+		union := input
+		if countSortUnionAllInput(union) {
+			unionConsumers := append(append([]int32(nil), soleConsumers...), inputID)
+			for i, branchID := range union.Children {
+				consumer, edge, sortID := union, i, branchID
+				branchConsumers := append([]int32(nil), unionConsumers...)
+				for countSortUnionInputProjection(builder.qry.Nodes[sortID]) {
+					branchConsumers = append(branchConsumers, sortID)
+					consumer = builder.qry.Nodes[sortID]
+					edge = 0
+					sortID = consumer.Children[0]
+				}
+				if sort := builder.qry.Nodes[sortID]; countSortPlainInput(sort) {
+					candidates = append(candidates, countSortCandidate{agg: node, consumer: consumer, aggInput: aggInput, child: edge, sort: sort, soleConsumers: branchConsumers})
+				}
 			}
 		}
 	}
 	visit(rootID)
 
-	proof := countSortValueProof{producers: producers, columns: make(map[[2]int32]bool)}
+	// Direct Sort candidates need no all-step ownership analysis. Build the
+	// consumer map only when a projection or UNION ALL candidate actually needs
+	// it, and build it before any candidate is rewired.
+	var consumers map[int32]int
+	for _, candidate := range candidates {
+		if len(candidate.soleConsumers) == 0 {
+			continue
+		}
+		consumers = make(map[int32]int)
+		reachable := make(map[int32]bool)
+		var countConsumers func(int32)
+		countConsumers = func(id int32) {
+			if reachable[id] {
+				return
+			}
+			reachable[id] = true
+			node := builder.qry.Nodes[id]
+			if node == nil {
+				return
+			}
+			for _, child := range node.Children {
+				consumers[child]++
+				countConsumers(child)
+			}
+		}
+		for _, step := range builder.qry.Steps {
+			consumers[step]++
+			countConsumers(step)
+		}
+		break
+	}
+
+	proof := countSortValueProof{builder: builder, producers: producers, columns: make(map[[2]int32]bool), positionalColumns: make(map[[2]int32]bool)}
 	var released *countSortReleasedBindings
-	for _, agg := range candidates {
-		sort := builder.qry.Nodes[agg.Children[0]]
-		safe := true
+	for _, candidate := range candidates {
+		agg, sort := candidate.agg, candidate.sort
+		safe := candidate.consumer.Children[candidate.child] == sort.NodeId
+		for _, id := range candidate.soleConsumers {
+			if consumers[id] != 1 {
+				safe = false
+				break
+			}
+			owner := builder.qry.Nodes[id]
+			if owner.NodeType != plan.Node_PROJECT {
+				continue
+			}
+			for _, expr := range owner.ProjectList {
+				if !safe || !proof.safePositionalExpr(expr, builder.qry.Nodes[owner.Children[0]]) {
+					safe = false
+					break
+				}
+			}
+		}
 		for _, expr := range agg.AggList {
-			if !proof.safe(expr.GetF().Args[0]) {
+			argSafe := proof.safePositionalExpr(expr.GetF().Args[0], candidate.aggInput)
+			if !safe || !argSafe {
 				safe = false
 				break
 			}
 		}
+		sortChild := builder.qry.Nodes[sort.Children[0]]
 		for _, order := range sort.OrderBy {
-			if order == nil || order.Expr == nil || !countSortKeyTypeIsTotal(order.Expr.Typ) || !proof.safe(order.Expr) {
+			if !safe || order == nil || order.Expr == nil || !countSortKeyTypeIsTotal(order.Expr.Typ) ||
+				!proof.safePositionalExpr(order.Expr, sortChild) {
 				safe = false
 				break
 			}
@@ -98,28 +196,71 @@ func (builder *QueryBuilder) removeUnobservedCountSorts(rootID int32) {
 		if safe {
 			// Rewire only this consumer. A shared Sort is still available to
 			// another consumer that observes its order.
-			agg.Children[0] = sort.Children[0]
+			candidate.consumer.Children[candidate.child] = sort.Children[0]
 			released.recordRemoval(sort)
 		}
 	}
 }
 
-func isScalarCountForSortElimination(node *plan.Node) bool {
+func countSortPlainInput(node *plan.Node) bool {
+	return node.NodeType == plan.Node_SORT && len(node.Children) == 1 && len(node.OrderBy) > 0 &&
+		node.Limit == nil && node.Offset == nil && node.RankOption == nil &&
+		len(node.BindingTags) == 0 && len(node.ProjectList) == 0 && len(node.FilterList) == 0 &&
+		len(node.WinSpecList) == 0 && len(node.LockTargets) == 0 && len(node.SourceStep) == 0 &&
+		len(node.SendMsgList) == 0 && len(node.RecvMsgList) == 0 && node.SampleFunc == nil
+}
+
+// A set-input PROJECT is a positional wrapper or an ordinary alias owner. Keep
+// it in place and rewire only its child after proving its expressions and sole
+// consumer. Tagged and untagged physical forms have the same ordering contract.
+func countSortUnionInputProjection(node *plan.Node) bool {
+	return node.NodeType == plan.Node_PROJECT && len(node.Children) == 1 &&
+		len(node.BindingTags) <= 1 && len(node.ProjectList) > 0 &&
+		node.Limit == nil && node.Offset == nil && node.RankOption == nil && node.SampleFunc == nil &&
+		len(node.FilterList) == 0 && len(node.OrderBy) == 0 && len(node.WinSpecList) == 0 &&
+		len(node.GroupBy) == 0 && len(node.GroupingFlag) == 0 && len(node.AggList) == 0 &&
+		len(node.LockTargets) == 0 && len(node.SourceStep) == 0 &&
+		len(node.SendMsgList) == 0 && len(node.RecvMsgList) == 0
+}
+
+func countSortUnionAllInput(node *plan.Node) bool {
+	return node.NodeType == plan.Node_UNION_ALL && len(node.Children) >= 2 &&
+		len(node.BindingTags) <= 1 && len(node.ProjectList) > 0 &&
+		node.Limit == nil && node.Offset == nil && node.RankOption == nil && node.SampleFunc == nil &&
+		len(node.FilterList) == 0 && len(node.OrderBy) == 0 && len(node.WinSpecList) == 0 &&
+		len(node.GroupBy) == 0 && len(node.GroupingFlag) == 0 && len(node.AggList) == 0 &&
+		len(node.OnList) == 0 && len(node.DedupKeyExprs) == 0 && len(node.PhysicalEqualityKeyList) == 0 &&
+		len(node.LockTargets) == 0 && len(node.TblFuncExprList) == 0 &&
+		len(node.SendMsgList) == 0 && len(node.RecvMsgList) == 0 && len(node.SourceStep) == 0
+}
+
+func (builder *QueryBuilder) isScalarCountForSortElimination(node *plan.Node) bool {
 	if node.NodeType != plan.Node_AGG || len(node.Children) != 1 ||
 		len(node.GroupBy) != 0 || len(node.GroupingFlag) != 0 || len(node.AggList) == 0 ||
-		len(node.FilterList) != 0 || node.Limit != nil || node.Offset != nil || node.RankOption != nil ||
-		node.SampleFunc != nil {
+		len(node.FilterList) != 0 || len(node.OrderBy) != 0 || len(node.WinSpecList) != 0 ||
+		len(node.LockTargets) != 0 || len(node.SourceStep) != 0 || len(node.SendMsgList) != 0 || len(node.RecvMsgList) != 0 ||
+		node.Limit != nil || node.Offset != nil || node.RankOption != nil || node.SampleFunc != nil {
 		return false
 	}
 	for _, expr := range node.AggList {
 		fn := expr.GetF()
-		if fn == nil || fn.Func == nil || len(fn.Args) != 1 ||
-			uint64(fn.Func.Obj)&function.Distinct != 0 ||
-			fn.AggConfig != nil {
+		if fn == nil || fn.Func == nil || len(fn.Args) != 1 || fn.Args[0] == nil ||
+			uint64(fn.Func.Obj)&function.Distinct != 0 || fn.AggConfig != nil {
 			return false
 		}
 		id, _ := function.DecodeOverloadID(fn.Func.Obj)
-		if id != function.COUNT && id != function.STARCOUNT {
+		switch id {
+		case function.COUNT, function.STARCOUNT:
+		case function.SUM:
+			// Only this binding reaches sum128Exec: exact signed BIGINT input and
+			// a DECIMAL(38,0) result. Float rounding and the checked or scaled
+			// accumulators used by other SUM inputs are deliberately excluded.
+			canonical := canonicalBoundFunction(builder.GetContext(), expr, "sum")
+			if !canonical || types.T(fn.Args[0].Typ.Id) != types.T_int64 ||
+				types.T(expr.Typ.Id) != types.T_decimal128 || expr.Typ.Width != 38 || expr.Typ.Scale != 0 {
+				return false
+			}
+		default:
 			return false
 		}
 	}
@@ -134,8 +275,11 @@ func countSortKeyTypeIsTotal(typ plan.Type) bool {
 }
 
 type countSortValueProof struct {
-	producers map[int32]*plan.Node
-	columns   map[[2]int32]bool
+	builder           *QueryBuilder
+	producers         map[int32]*plan.Node
+	columns           map[[2]int32]bool
+	positional        *plan.Node
+	positionalColumns map[[2]int32]bool
 }
 
 // countSortReleasedBindings decides whether removing one candidate Sort could
@@ -229,6 +373,7 @@ func (released *countSortReleasedBindings) recordRemoval(sort *plan.Node) {
 	for _, order := range sort.OrderBy {
 		increaseTagCnt(order.Expr, 1, released.removed)
 	}
+	delete(released.removed, 0)
 }
 
 // eliminationKeepsPrunableBranchesEffectClosed allows the Sort removal only
@@ -241,6 +386,10 @@ func (builder *QueryBuilder) eliminationKeepsPrunableBranchesEffectClosed(
 	for _, order := range sort.OrderBy {
 		increaseTagCnt(order.Expr, 1, sortRefs)
 	}
+	// RelPos=0 is a physical positional reference, not a binding tag. Its
+	// lineage proof above admits only scan/project/sort/UNION ALL nodes, so no
+	// LEFT JOIN pruning decision can depend on this entry.
+	delete(sortRefs, 0)
 	var releasedTags []int32
 	for tag, refs := range sortRefs {
 		protection := released.ancestorProt[tag] - released.removed[tag]
@@ -376,21 +525,39 @@ func countSortPrunableExprListsAreTotal(node *plan.Node) bool {
 	return true
 }
 
-// safe follows aliases and DISTINCT group keys as well as the visible expression.
-// Determinism alone is insufficient: pruning a sort-only cast can suppress its
-// error, and moving COUNT evaluation before the Sort can change volatile calls.
+// safe follows aliases, DISTINCT group keys and UNION ALL inputs as well as the
+// visible expression. Determinism alone is insufficient: pruning a sort-only
+// expression can suppress its error, and moving aggregate evaluation before the
+// Sort can change volatile calls or diagnostics.
 func (proof *countSortValueProof) safe(expr *plan.Expr) bool {
-	if !isTruncationSafeRowExpr(expr) || expr.AuxId < 0 {
+	if expr == nil || expr.AuxId < 0 || expr.PreparedNumeric != nil {
 		return false
 	}
 	if lit := expr.GetLit(); lit != nil {
 		return lit.Src == nil
 	}
 	if fn := expr.GetF(); fn != nil {
-		// isTruncationSafeRowExpr admits only total casts here.
-		return proof.safe(fn.Args[0])
+		if !proof.totalFunction(expr) {
+			return false
+		}
+		id, _ := function.DecodeOverloadID(fn.Func.Obj)
+		for i, arg := range fn.Args {
+			if id == function.CAST && i == 1 && arg.GetT() != nil {
+				continue
+			}
+			if !proof.safe(arg) {
+				return false
+			}
+		}
+		return true
 	}
 	col := expr.GetCol()
+	if col == nil {
+		return false
+	}
+	if col.RelPos == 0 && proof.positional != nil {
+		return proof.safePositionalColumn(proof.positional, col.ColPos)
+	}
 	key := [2]int32{col.RelPos, col.ColPos}
 	if safe, known := proof.columns[key]; known {
 		return safe
@@ -411,7 +578,116 @@ func (proof *countSortValueProof) safe(expr *plan.Expr) bool {
 		// Only group-key outputs are row expressions. Aggregate/window outputs
 		// and materialized/recursive producer boundaries remain conservative.
 		safe = int(col.ColPos) < len(node.GroupBy) && proof.safe(node.GroupBy[col.ColPos])
+	case plan.Node_UNION_ALL:
+		safe = proof.unionAllColumnSafe(node, col.ColPos)
 	}
 	proof.columns[key] = safe
 	return safe
+}
+
+func (proof *countSortValueProof) totalFunction(expr *plan.Expr) bool {
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil {
+		return false
+	}
+	overload, ok := function.GetFunctionByIdWithoutError(fn.Func.Obj)
+	if !ok || overload.CannotFold() || overload.IsRealTimeRelated() {
+		return false
+	}
+	id, _ := function.DecodeOverloadID(fn.Func.Obj)
+	switch id {
+	case function.CAST:
+		return isTruncationSafeRowExpr(expr)
+	case function.PLUS:
+		if len(fn.Args) != 2 ||
+			(!countSortIntegerLiteralIs(fn.Args[0], 0) && !countSortIntegerLiteralIs(fn.Args[1], 0)) {
+			return false
+		}
+		// Rebind the operator and prove the complete declared input domain
+		// cannot overflow. This admits the identity k+0, not general addition.
+		_, total := exactAffineIntegerRange(proof.builder.GetContext(), expr)
+		return total
+	case function.MOD:
+		if len(fn.Args) != 2 || types.T(expr.Typ.Id) != types.T_int64 ||
+			types.T(fn.Args[0].Typ.Id) != types.T_int64 || types.T(fn.Args[1].Typ.Id) != types.T_int64 {
+			return false
+		}
+		divisor, ok := affineIntegerLiteralRange(fn.Args[1])
+		// A positive, source-free constant excludes zero-divisor diagnostics and
+		// the signed -1 edge. Recheck the released overload instead of trusting
+		// the function name or a SQL-text match.
+		return ok && divisor.min > 0 && divisor.min == divisor.max &&
+			canonicalBoundFunction(proof.builder.GetContext(), expr, fn.Func.ObjName)
+	default:
+		return false
+	}
+}
+
+func countSortIntegerLiteralIs(expr *plan.Expr, want int64) bool {
+	value, ok := affineIntegerLiteralRange(expr)
+	return ok && value.min == want && value.max == want
+}
+
+// safePositionalExpr evaluates expr against a physical positional producer.
+// Bound tags, when present, still use the ordinary producer proof.
+func (proof *countSortValueProof) safePositionalExpr(expr *plan.Expr, producer *plan.Node) bool {
+	if producer == nil {
+		return false
+	}
+	previous := proof.positional
+	proof.positional = producer
+	safe := proof.safe(expr)
+	proof.positional = previous
+	return safe
+}
+
+// safePositionalColumn follows physical RelPos=0 references without confusing
+// them with a binding tag. A projected Sort is safe only when the expression at
+// the requested output position is itself safe against the Sort's child.
+func (proof *countSortValueProof) safePositionalColumn(node *plan.Node, pos int32) bool {
+	if node == nil || pos < 0 {
+		return false
+	}
+	key := [2]int32{node.NodeId, pos}
+	if safe, known := proof.positionalColumns[key]; known {
+		return safe
+	}
+	proof.positionalColumns[key] = false
+	safe := false
+	switch node.NodeType {
+	case plan.Node_TABLE_SCAN:
+		safe = node.TableDef != nil && int(pos) < len(node.TableDef.Cols)
+	case plan.Node_PROJECT:
+		if len(node.Children) == 1 && int(pos) < len(node.ProjectList) {
+			safe = proof.safePositionalExpr(node.ProjectList[pos], proof.builder.qry.Nodes[node.Children[0]])
+		}
+	case plan.Node_SORT:
+		if len(node.Children) == 1 {
+			child := proof.builder.qry.Nodes[node.Children[0]]
+			if len(node.ProjectList) == 0 {
+				safe = proof.safePositionalColumn(child, pos)
+			} else if int(pos) < len(node.ProjectList) {
+				safe = proof.safePositionalExpr(node.ProjectList[pos], child)
+			}
+		}
+	case plan.Node_UNION_ALL:
+		safe = proof.unionAllColumnSafe(node, pos)
+	}
+	proof.positionalColumns[key] = safe
+	return safe
+}
+
+// unionAllColumnSafe proves a value expression through every branch. UNION ALL
+// preserves multiplicity but can expose either input's expression, so proving
+// only the left ProjectList would be unsound.
+func (proof *countSortValueProof) unionAllColumnSafe(node *plan.Node, pos int32) bool {
+	if node == nil || pos < 0 || int(pos) >= len(node.ProjectList) {
+		return false
+	}
+	for _, childID := range node.Children {
+		if !proof.safePositionalColumn(proof.builder.qry.Nodes[childID], pos) {
+			return false
+		}
+	}
+	return true
 }

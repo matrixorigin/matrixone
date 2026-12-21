@@ -71,6 +71,9 @@ message ByteRangeDistribution {
   uint64 SampleRows = 8;
   bool CompleteSample = 9;
   repeated bytes Values = 10;
+  // The rows come from a sample of the blocks, so similar values may come
+  // together: not a uniform sample of the rows.
+  bool BlockSample = 11;
 }
 
 // Complete integer-key frequencies from one manual ANALYZE snapshot. The
