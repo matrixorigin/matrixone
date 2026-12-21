@@ -630,11 +630,9 @@ func TestMergeCTEBitMatrixGrowMovesFirst(t *testing.T) {
 	require.Equal(t, allocations, p.proc.Mp().Stats().NumAlloc.Load())
 }
 
-// The move to packed keys fits where packed keys alone fit: 4 sources of
-// 200,000 targets each, then sources of the last target until the matrix
-// moves, in an account that packed keys need most of. The move replays the
-// blocks of the far sources first, as they have the fewest pairs for their
-// size; in the order of the blocks it would not fit.
+// Four sources of 200,000 targets each, then sources of the last target, in an
+// 80 MiB account: with the bit matrix, as with packed keys alone, the pairs
+// fit, and the matrix moves to packed keys on the way.
 func TestMergeCTEBitMatrixMoveFitsWherePackedFits(t *testing.T) {
 	needExactHash(t)
 	const targets = 200_000
@@ -682,19 +680,12 @@ func fiveSources(dense, first, tailRow int64, tail func(i int64) [2]int64) func(
 	}
 }
 
-// The values of a column grow only after the check of what their growth adds
-// to a move: 137 batches whose last row is the 434,175th target, which doubles
-// the values of the targets, with and without that row, in 80 MiB of
-// statement memory and account. Packed keys alone and the bit matrix fit and
-// keep every pair once.
-//
-// The check counts the numbers the unit added, not its rows: with a last pair
-// that is new but of known values, the matrix needs no move, and fits in 76
-// MiB.
-//
-// Packed keys keep the pairs with a NULL in a table of their own: the cost of
-// a move is weighed against both tables. With 173 batches and 96 or 97 rows of
-// new sources of target 434,175, the matrix fits in 80 MiB.
+// Inputs of the reviews near the peak of packed keys alone, with NULL sources:
+// 137 batches whose last row is the 434,175th target, with and without it, in
+// 80 MiB; the same with a last pair that is new but of known values, in 76
+// MiB; 173 batches and 96 or 97 rows of new sources of one target, in 80 MiB.
+// They fit with the bit matrix as with packed keys alone, and keep every pair
+// once.
 func TestMergeCTEBitMatrixValuesGrowFitWherePackedFits(t *testing.T) {
 	needExactHash(t)
 	run := func(limit uint64, rows func(int64) [][2]int64, n int64) {
@@ -723,11 +714,17 @@ func TestMergeCTEBitMatrixLargeDataMoves(t *testing.T) {
 	needExactHash(t)
 	run := func(limit uint64, rows func(int64) [][2]int64, n int64) {
 		for _, matrix := range []bool{false, true} {
-			_, kept, err := accountedPairs(t, limit, int64(limit), matrix, rows, n)
+			moved, kept, err := accountedPairs(t, limit, int64(limit), matrix, rows, n)
 			require.NoError(t, err, "%d rows, matrix %v", n, matrix)
 			require.Equal(t, int(n), kept)
+			require.Equal(t, matrix, moved, "%d rows", n)
 		}
 	}
+	// Control: the same dense pairs in 512 MiB are small data, and stay.
+	moved, kept, err := accountedPairs(t, 512<<20, 512<<20, true, fiveSources(65, 0, -1, nil), 65*8192)
+	require.NoError(t, err)
+	require.Equal(t, 65*8192, kept)
+	require.False(t, moved)
 	for _, n := range []int64{173*8192 - 1, 173 * 8192} {
 		run(78<<20, fiveSources(125, 120*8192, -1, nil), n)
 	}
@@ -803,13 +800,76 @@ func TestMergeCTEBitMatrixLargeDataMoves(t *testing.T) {
 	}
 }
 
+// The room left can shrink between two units as other operators of the
+// statement allocate. A move that no longer fits is not made then: the matrix
+// still serves, and a unit of a known pair passes. One pair in 64 MiB, or
+// 253,952 dense pairs in 80 MiB, then the account all but full.
+func TestMergeCTEBitMatrixStaysWhenTheMoveNoLongerFits(t *testing.T) {
+	needExactHash(t)
+	for _, c := range []struct {
+		limit  uint64
+		anchor int64
+		held   []int
+	}{
+		{64 << 20, 1, []int{67066676, 67066677, 67067904}},
+		{80 << 20, 31 * 8192, []int{66553012, 66553013, 66846720}},
+	} {
+		for _, held := range c.held {
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+			proc.Base.Lim.Size = int64(c.limit)
+			budget, err := proc.GetExecutionResourceBudget()
+			require.NoError(t, err)
+			registry, err := mpool.NewAllocationAccountRegistry(4, 2048)
+			require.NoError(t, err)
+			account, err := registry.OpenWithController(c.limit, budget)
+			require.NoError(t, err)
+			op := NewArgument().WithNodeCnt(1).WithDistinct(true)
+			require.NoError(t, op.SetAllocationAccount(account))
+			require.NoError(t, op.Prepare(proc))
+			add := func(rows [][2]int64) error {
+				bat := batch.NewWithSize(2)
+				for col := range bat.Vecs {
+					bat.Vecs[col] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+					for _, row := range rows {
+						appendInteger(t, bat.Vecs[col], row[col], false, proc.Mp())
+					}
+				}
+				bat.SetRowCount(len(rows))
+				defer bat.Clean(proc.Mp())
+				_, err := op.ctr.addBatch(proc, op.OpAnalyzer, bat)
+				op.ctr.bats = op.ctr.bats[:0]
+				op.ctr.i = 0
+				return err
+			}
+			for start := int64(0); start < c.anchor; start += 8192 {
+				var rows [][2]int64
+				for i := start; i < min(start+8192, c.anchor); i++ {
+					rows = append(rows, [2]int64{i % 5, i / 5})
+				}
+				require.NoError(t, add(rows))
+			}
+			mp, err := op.ctr.allocation.MP(proc)
+			require.NoError(t, err)
+			other, err := mp.Alloc(held, true)
+			require.NoError(t, err)
+			require.NoError(t, add([][2]int64{{0, 0}}), "held %d", held)
+			keys := op.ctr.keys.(*bitMatrix)
+			require.True(t, keys.packed == nil, "held %d", held)
+			mp.Free(other)
+			op.Reset(proc, false, nil)
+			op.Free(proc, false, nil)
+			require.NoError(t, op.ClearAllocationAccount(account))
+			require.Zero(t, account.Snapshot().Used)
+			op.Release()
+			proc.Free()
+		}
+	}
+}
+
 // Eight sources over 8,192 targets, then sources of 40 high targets each, so
-// that each takes a row of about 1 KiB: blocks of similar density. Through 153
-// batches of 8,192 pairs, packed keys alone fit in 80 MiB of statement memory
-// and account, and so does the bit matrix, whose move holds at most an eighth
-// of packed keys besides them, its blocks included. Before they were not
-// counted, and the move ran out of memory in batch 153. Both keep every pair
-// once.
+// that each takes a row of about 1 KiB, through 152 and 153 batches: they fit
+// in 80 MiB of statement memory and account with the bit matrix as with packed
+// keys alone, and keep every pair once.
 func TestMergeCTEBitMatrixSimilarBlocksFitWherePackedFits(t *testing.T) {
 	needExactHash(t)
 	rows := func(start int64) (rows [][2]int64) {
@@ -832,12 +892,9 @@ func TestMergeCTEBitMatrixSimilarBlocksFitWherePackedFits(t *testing.T) {
 	}
 }
 
-// Many sources of four targets each: the directories of rows, not the bits,
-// make the move expensive. 130 batches of 8,192 pairs peak at 64 MiB with
-// packed keys, and so with the bit matrix, which moves early, before its move
-// would cost more than an eighth of packed keys. Without that rule it moved in
-// the last batch and peaked at 69.6 MiB, past this 66 MiB account. Both keep
-// every pair once.
+// Many sources of four targets each, 130 batches of 8,192 pairs: they peak at
+// 64 MiB with packed keys alone, and fit in a 66 MiB account with the bit
+// matrix too, which moves early. Both keep every pair once.
 func TestMergeCTEBitMatrixFourTargetsFitWherePackedFits(t *testing.T) {
 	needExactHash(t)
 	rows := func(start int64) (rows [][2]int64) {

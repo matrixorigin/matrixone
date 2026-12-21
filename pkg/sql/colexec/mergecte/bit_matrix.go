@@ -297,13 +297,43 @@ func (k *bitMatrix) sparse(words, bytes int64) bool {
 
 // large reports whether the pairs are large for the memory left: with an
 // allocation account, their packed keys would take more than a quarter of the
-// room left. They then move to packed keys, as large data does, while the
-// move fits: a unit adds at most hashmap.UnitLimit pairs, so their packed
-// tables at most double since the last check, and need at most half of the
-// room, besides the eighth of them the move holds.
+// room left. They then move to packed keys, as large data does. A unit adds
+// at most hashmap.UnitLimit pairs, so between checks their packed tables at
+// most double; but the room can also shrink, as other operators of the
+// statement allocate. So the move is made only if it fits in the room left
+// now; otherwise the matrix, which still serves, stays.
 func (k *bitMatrix) large() bool {
 	room, limited := k.ctr.room(k.proc)
-	return limited && uint64(k.packedBytes()) > room/4
+	return limited && uint64(k.packedBytes()) > room/4 && uint64(max(k.moveNeeds(), 0)) <= room
+}
+
+// moveNeeds is what a move allocates besides what the matrix holds: the
+// packed tables with the old cells they keep while they grow, the order of
+// the rows, the scratch and the vectors of the replay, less the tables of the
+// numbering, which it frees first.
+func (k *bitMatrix) moveNeeds() int64 {
+	need := packedPeak(k.pairs-k.nullPairs) + packedPeak(k.nullPairs) +
+		4*int64(len(k.rows)) + 24*int64(len(k.blocks)+1) + replayBytes
+	for c := range k.columns {
+		if table := k.columns[c].table; table != nil {
+			need -= table.Size()
+		}
+	}
+	return need
+}
+
+// replayBytes bounds the vectors and the bitmap of a replay and the tables'
+// descriptors.
+const replayBytes = 64 << 10
+
+// packedPeak is the most a table of packed keys takes while it grows to count
+// keys: a table below 4 MiB keeps its old cells while it copies them.
+func packedPeak(count int64) int64 {
+	if count == 0 {
+		return 0
+	}
+	size := int64(hashtable.EstimateStringHashMapSize(uint64(count)))
+	return size + min(size/2, 4<<20)
 }
 
 // packedBytes is the size of the tables of packed keys grown for the pairs:
