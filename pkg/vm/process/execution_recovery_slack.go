@@ -60,10 +60,11 @@ import "math"
 //     AvailableMemory and RetainedLimit) do not count slack. The CN-wide
 //     readers AggregateUsed and the budget's snapshot sync every generation
 //     at one instant (syncAllRecoverySlackLocked). AvailableMemory and
-//     RetainedLimit, advisory limits read while operators grow, sync only
-//     their own generation and count other generations' slack as used
-//     (advisoryCommittedLocked), so they never overstate free memory and do
-//     not scan the CN's generations.
+//     RetainedLimit, advisory limits read while operators grow, read the
+//     undrawn slack from atomics instead (advisoryCommittedLocked): g's
+//     recoverySlackLeft and the CN's recoverySlackLeft, its sum over all
+//     generations, which every draw lowers right after its own CAS. They are
+//     exact in O(1) for every draw that has returned.
 //
 // Slack is charged to used and aggregateUsed but not to
 // recoveryCapacityUnused, which only floors own.
@@ -84,6 +85,7 @@ func (g *ExecutionResourceGeneration) drawRecoverySlack(size uint64) bool {
 			return false
 		}
 		if g.recoverySlackLeft.CompareAndSwap(left, left-size) {
+			g.budget.recoverySlackLeft.Add(-size)
 			return true
 		}
 	}
@@ -113,6 +115,7 @@ func (g *ExecutionResourceGeneration) acquireRecoveryCapacityInSteps(size, step 
 				if !g.recoverySlackLeft.CompareAndSwap(left, left-size) {
 					continue
 				}
+				b.recoverySlackLeft.Add(-size)
 				g.syncRecoverySlackLocked()
 				b.mu.Unlock()
 				return nil
@@ -127,6 +130,7 @@ func (g *ExecutionResourceGeneration) acquireRecoveryCapacityInSteps(size, step 
 			if !g.recoverySlackLeft.CompareAndSwap(left, 0) {
 				continue
 			}
+			b.recoverySlackLeft.Add(-left)
 			g.syncRecoverySlackLocked()
 			charged := need + step
 			b.aggregateUsed += charged
@@ -200,16 +204,18 @@ func (g *ExecutionResourceGeneration) syncRecoverySlackLocked() {
 	}
 }
 
-// advisoryCommittedLocked returns g's and the CN's charged bytes less
-// recovery slack for the advisory readers AvailableMemory and RetainedLimit,
-// in O(1): g's own slack is synced and so exact; other generations' slack,
-// whether drawn yet or not, counts as committed. So these readers never
-// report memory that is not free, at the price of counting up to one step of
-// another generation's undrawn slack, which an admission would reclaim, as
-// used. b.mu must be held.
+// advisoryCommittedLocked returns g's and the CN's charged bytes less their
+// undrawn recovery slack, for the advisory readers AvailableMemory and
+// RetainedLimit, in O(1) and without syncing: used and aggregateUsed count all
+// slack, drawn or not, and the atomics hold what is not yet drawn. The CN
+// total is raised before and lowered after each generation's balance, so it
+// never falls below their sum; a draw still between its two atomic updates
+// is counted as undrawn, and every draw that has returned is counted as
+// drawn. b.mu must be held.
 func (g *ExecutionResourceGeneration) advisoryCommittedLocked() (query, cn uint64) {
-	g.syncRecoverySlackLocked()
-	return g.committedLocked(), g.budget.aggregateUsed - g.recoverySlack
+	b := g.budget
+	return g.used - g.recoverySlackLeft.Load()&^recoverySlackFrozen,
+		b.aggregateUsed - b.recoverySlackLeft.Load()
 }
 
 // syncAllRecoverySlackLocked syncs every generation holding slack at one
@@ -251,6 +257,8 @@ func (g *ExecutionResourceGeneration) depositRecoverySlackLocked(size uint64) {
 	b.recoverySlackOwners[g] = struct{}{}
 	g.recoverySlack += size
 	b.recoverySlack += size
+	// The CN total first, so it never falls below the generations' sum.
+	b.recoverySlackLeft.Add(size)
 	g.recoverySlackLeft.Add(size)
 }
 
@@ -263,6 +271,7 @@ func (g *ExecutionResourceGeneration) releaseRecoverySlackLocked() {
 	}
 	b := g.budget
 	left := g.recoverySlackLeft.Swap(0) &^ recoverySlackFrozen
+	b.recoverySlackLeft.Add(-left)
 	drawn := granted - left
 	g.recoverySlack = 0
 	b.recoverySlack -= granted

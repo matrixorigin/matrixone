@@ -47,6 +47,12 @@ func requireRecoverySlackLedgerLocked(t *testing.T, b *ExecutionResourceBudget, 
 		require.LessOrEqual(t, g.recoverySlack, g.used)
 		require.LessOrEqual(t, g.recoveryCapacityUnused, g.used-g.recoverySlack)
 	}
+	left := uint64(0)
+	for g := range b.recoverySlackOwners {
+		left += g.recoverySlackLeft.Load() &^ recoverySlackFrozen
+	}
+	require.Equal(t, left, b.recoverySlackLeft.Load(),
+		"with no draw in flight, the CN's undrawn slack is its generations' sum")
 	total := uint64(0)
 	for g := range b.recoverySlackOwners {
 		require.NotZero(t, g.recoverySlack)
@@ -767,9 +773,10 @@ func TestRecoverySlackAdvisoryReadersSeeCompletedDraws(t *testing.T) {
 	requireRecoverySlackLedger(t, budget, drawer, reader)
 }
 
-// The advisory readers count another generation's slack as used, so they
-// never overstate free memory, while an admission still reclaims that slack.
-func TestRecoverySlackAdvisoryReadersCountOtherGenerationsSlack(t *testing.T) {
+// The advisory readers count another generation's undrawn slack as free, as
+// it yields to any admission, so a Group's adaptive limit is what it is
+// without the slack.
+func TestRecoverySlackAdvisoryReadersCountOtherGenerationsSlackAsFree(t *testing.T) {
 	const floor, step, capacity = uint64(4 << 10), uint64(64 << 10), uint64(1 << 20)
 	budget := MustNewExecutionResourceBudget(capacity, capacity)
 	holder, err := budget.OpenGeneration(1)
@@ -786,21 +793,24 @@ func TestRecoverySlackAdvisoryReadersCountOtherGenerationsSlack(t *testing.T) {
 	defer func() { require.NoError(t, recovery.Close()) }()
 	require.NoError(t, recovery.EnsureCapacityInSteps(floor, step))
 
-	available, err := reader.AvailableMemory()
-	require.NoError(t, err)
-	require.Equal(t, capacity-floor-step, available)
+	for _, g := range []*ExecutionResourceGeneration{reader, holder} {
+		available, err := g.AvailableMemory()
+		require.NoError(t, err)
+		require.Equal(t, capacity-floor, available)
+	}
 	limit, err := participant.RetainedLimit(0)
 	require.NoError(t, err)
-	require.Equal(t, capacity-floor-step, limit)
+	require.Equal(t, capacity-floor, limit)
 
-	// The holder's own readers see its slack as free, exactly.
-	available, err = holder.AvailableMemory()
+	// A draw is counted as soon as it returns, without a sync.
+	require.NoError(t, recovery.EnsureCapacityInSteps(2*floor, step))
+	available, err := reader.AvailableMemory()
 	require.NoError(t, err)
-	require.Equal(t, capacity-floor, available)
+	require.Equal(t, capacity-2*floor, available)
 
-	require.NoError(t, reader.AcquireAllocationCapacity(capacity-floor),
-		"an admission reclaims the slack the advisory reading counted")
-	reader.ReleaseAllocationCapacity(capacity - floor)
+	require.NoError(t, reader.AcquireAllocationCapacity(capacity-2*floor),
+		"an admission reclaims the slack")
+	reader.ReleaseAllocationCapacity(capacity - 2*floor)
 	requireRecoverySlackLedger(t, budget, holder, reader)
 }
 
