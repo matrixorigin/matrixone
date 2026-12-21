@@ -15,13 +15,13 @@
 package plan
 
 import (
-	"context"
 	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -54,7 +54,7 @@ func TestRowOrderingComparisonAdmitsEnumSetLabel(t *testing.T) {
 				fmt.Sprintf("select id from %s where (length(val), id) %s (select 1, 2)", table, op),
 			} {
 				ctx := enumNumericMockContext(t, planpb.Type{Id: int32(types.T_int32)}, valType)
-				require.NoError(t, buildEnumRowCompareQuery(t, ctx, sql), "%s (%s)", sql, valType.Enumvalues)
+				assert.NoError(t, buildEnumRowCompareQuery(t, ctx, sql), "%s (%s)", sql, valType.Enumvalues)
 			}
 		}
 	}
@@ -76,10 +76,24 @@ func TestRowOrderingComparisonEnumLabelKeepsOtherVolatileInputs(t *testing.T) {
 	}
 }
 
-// The row-ordering guard admits only the label display under the operand's
-// own declaration, and nothing else the guarded lift admits.
+// SQL binding supplies the column's own declaration. Build mismatched calls
+// directly and exercise the guard on a repeated subquery projection.
 func TestRowOrderingAllowanceIsLabelDisplayOnly(t *testing.T) {
-	ctx := context.Background()
+	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	ctx := builder.GetContext()
+	check := func(field *Expr, unsafe bool) {
+		t.Helper()
+		left := &Expr{Expr: &planpb.Expr_List{List: &planpb.ExprList{List: []*Expr{
+			makePlan2StringConstExprWithType("1"), makePlan2Int64ConstExprWithType(0),
+		}}}}
+		_, err := builder.generateRowComparisonWithProjects("<", left, []*Expr{field, makePlan2Int64ConstExprWithType(1)}, true)
+		if unsafe {
+			assert.ErrorContains(t, err, "volatile row ordering comparison", field)
+		} else {
+			assert.NoError(t, err, field)
+		}
+	}
+
 	enumType := planpb.Type{Id: int32(types.T_enum), Enumvalues: "1,9"}
 	column := &Expr{Typ: enumType, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 1}}}
 	for _, tc := range []struct {
@@ -94,7 +108,7 @@ func TestRowOrderingAllowanceIsLabelDisplayOnly(t *testing.T) {
 			[]*Expr{makePlan2StringConstExprWithType(tc.domain), column})
 		require.NoError(t, err)
 		require.True(t, containsVolatileFunction(display), "folding/pushdown admission stays conservative")
-		require.Equal(t, tc.unsafe, containsVolatileFunctionAllowing(display, allowEnumSetLabelDisplay), tc.domain)
+		check(display, tc.unsafe)
 	}
 
 	framed := &Expr{Typ: planpb.Type{Id: int32(types.T_enum), Enumvalues: "2#1:11:9", Charset: types.EnumEncodingFramed},
@@ -103,8 +117,7 @@ func TestRowOrderingAllowanceIsLabelDisplayOnly(t *testing.T) {
 		display, err := BindFuncExprImplByPlanExpr(ctx, moEnumCastIndexToValueFun,
 			[]*Expr{makePlan2StringConstExprWithType(framed.Typ.Enumvalues), framed, makePlan2Int64ConstExprWithType(tag)})
 		require.NoError(t, err)
-		require.Equal(t, tag != int64(types.EnumEncodingFramed),
-			containsVolatileFunctionAllowing(display, allowEnumSetLabelDisplay), "the tag must name the operand's own encoding")
+		check(display, tag != int64(types.EnumEncodingFramed))
 	}
 
 	setColumn := &Expr{Typ: planpb.Type{Id: int32(types.T_uint64), Enumvalues: "a,b"},
@@ -119,7 +132,7 @@ func TestRowOrderingAllowanceIsLabelDisplayOnly(t *testing.T) {
 		display, err := BindFuncExprImplByPlanExpr(ctx, moSetCastIndexToValueFun,
 			[]*Expr{makePlan2StringConstExprWithType(tc.domain), setColumn})
 		require.NoError(t, err)
-		require.Equal(t, tc.unsafe, containsVolatileFunctionAllowing(display, allowEnumSetLabelDisplay), tc.domain)
+		check(display, tc.unsafe)
 	}
 
 	// A temporal integer policy cast stays volatile here: only the guarded
@@ -133,5 +146,5 @@ func TestRowOrderingAllowanceIsLabelDisplayOnly(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, isTemporalIntegerPolicyCast(converted))
 	require.False(t, containsVolatileFunctionImpl(converted, true))
-	require.True(t, containsVolatileFunctionAllowing(converted, allowEnumSetLabelDisplay))
+	check(converted, true)
 }

@@ -1,0 +1,31 @@
+drop database if exists issue_35514_row_compare;
+create database issue_35514_row_compare;
+use issue_35514_row_compare;
+create table t (id int primary key, e enum('1','9'), s set('a','b'));
+insert into t values (1,'9','a,b'), (2,'1','b'), (3,null,null), (4,'9','a');
+set @saved_mode_35514 = @@session.sql_mode;
+set session sql_mode = '';
+insert into t values (5,'x','');
+set session sql_mode = @saved_mode_35514;
+select id, (length(e), id) < (select 1, 2) as len_lt,
+(concat(e, ''), id) < (select '9', 2) as label_lt,
+(length(s), id) >= (select 3, 1) as set_ge
+from t order by id;
+➤ id[4,32,0]  ¦  len_lt[-6,8,0]  ¦  label_lt[-6,8,0]  ¦  set_ge[-6,8,0]  𝄀
+1  ¦  1  ¦  1  ¦  1  𝄀
+2  ¦  0  ¦  1  ¦  0  𝄀
+3  ¦  null  ¦  null  ¦  null  𝄀
+4  ¦  0  ¦  0  ¦  0  𝄀
+5  ¦  1  ¦  1  ¦  0
+select id from t where (select '9', 2) <= (concat(e, ''), id) order by id;
+➤ id[4,32,0]  𝄀
+4
+select (cast(concat(e, '0') as unsigned), id) < (select 100, 2) as cast_lt,
+(id, length(e)) < (select 1, 2) as last_lt,
+(length(e), id) > (select 0, 0 from t where id = 0) as empty_gt
+from t where id = 1;
+➤ cast_lt[-6,8,0]  ¦  last_lt[-6,8,0]  ¦  empty_gt[-6,8,0]  𝄀
+1  ¦  1  ¦  null
+select (concat(e, rand()), id) < (select '9', 2) from t;
+volatile row ordering comparison requires single evaluation is not yet implemented
+drop database issue_35514_row_compare;

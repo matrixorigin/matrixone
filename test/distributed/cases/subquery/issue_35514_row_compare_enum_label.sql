@@ -1,0 +1,29 @@
+-- Row ordering repeats each field except the last (#35514).
+drop database if exists issue_35514_row_compare;
+create database issue_35514_row_compare;
+use issue_35514_row_compare;
+create table t (id int primary key, e enum('1','9'), s set('a','b'));
+insert into t values (1,'9','a,b'), (2,'1','b'), (3,null,null), (4,'9','a');
+
+-- A non-strict insert stores the empty label at ordinal zero.
+set @saved_mode_35514 = @@session.sql_mode;
+set session sql_mode = '';
+insert into t values (5,'x','');
+set session sql_mode = @saved_mode_35514;
+
+-- Equal labels fall through to id. The two rows labelled '9' straddle id 2.
+select id, (length(e), id) < (select 1, 2) as len_lt,
+       (concat(e, ''), id) < (select '9', 2) as label_lt,
+       (length(s), id) >= (select 3, 1) as set_ge
+from t order by id;
+select id from t where (select '9', 2) <= (concat(e, ''), id) order by id;
+
+-- Nested conversion, a label in the last field and an empty subquery.
+select (cast(concat(e, '0') as unsigned), id) < (select 100, 2) as cast_lt,
+       (id, length(e)) < (select 1, 2) as last_lt,
+       (length(e), id) > (select 0, 0 from t where id = 0) as empty_gt
+from t where id = 1;
+
+-- A volatile sibling still prevents repeated evaluation.
+select (concat(e, rand()), id) < (select '9', 2) from t;
+drop database issue_35514_row_compare;
