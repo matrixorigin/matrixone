@@ -145,7 +145,11 @@ func (p *graphPatternPlanner) search(ctx context.Context, path int, start *Graph
 // alone, which limit the vertices the search starts from.
 type graphStartFilter struct {
 	conditions []tree.Expr
-	moved      bool // conditions holds the predicate of the element pattern
+	// constants holds the conditions on no variable that can be evaluated
+	// again. Every search shares the slice and rewrites them one by one,
+	// which copies less than one tree of all of them.
+	constants []tree.Expr
+	moved     bool // conditions holds the predicate of the element pattern
 }
 
 // placeStartFilters finds the predicates on the start of each path search alone:
@@ -166,7 +170,7 @@ type graphStartFilter struct {
 // reads, so that a search only tries those on its start, and the work grows
 // with the product of searches and conditions only for searches that start at
 // the same variable. Those on no variable that can be evaluated again limit
-// every search as one condition. The conditions that stay are joined again as
+// every search, from one list they share. The conditions that stay are joined again as
 // a balanced tree, also without a search, whatever the shape they were written
 // in: the binder splits a balanced tree in O(n log n) time, a list or nested
 // parentheses in O(n^2).
@@ -195,7 +199,6 @@ func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 			volatile = append(volatile, i)
 		}
 	}
-	constant := graphAndAll(constants)
 	moved := make([]bool, len(conditions))
 	for k, path := range p.pattern.Paths {
 		if !path.AnyShortest {
@@ -222,9 +225,7 @@ func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 				return err
 			}
 		}
-		if constant != nil {
-			filter.conditions = append(filter.conditions, constant)
-		}
+		filter.constants = constants
 		var candidates []int
 		if variable := path.Source.Variable; variable != nil {
 			candidates = byStart[variable.Compare()]
@@ -350,14 +351,16 @@ func (p *graphPatternPlanner) rewriteStart(ctx context.Context, path int, start 
 
 // startFilter builds the filter of the start vertices over their scan alias.
 func (p *graphPatternPlanner) startFilter(ctx context.Context, path int, start *GraphElementTable, alias string) (tree.Expr, error) {
-	conditions := p.startFilters[p.offsets[path]].conditions
-	filter := make([]tree.Expr, len(conditions))
-	for i, condition := range conditions {
-		expr, _, err := p.rewriteStart(ctx, path, start, alias, condition)
-		if err != nil {
-			return nil, err
+	placed := p.startFilters[p.offsets[path]]
+	filter := make([]tree.Expr, 0, len(placed.conditions)+len(placed.constants))
+	for _, conditions := range [][]tree.Expr{placed.conditions, placed.constants} {
+		for _, condition := range conditions {
+			expr, _, err := p.rewriteStart(ctx, path, start, alias, condition)
+			if err != nil {
+				return nil, err
+			}
+			filter = append(filter, expr)
 		}
-		filter[i] = expr
 	}
 	return graphAndAll(filter), nil
 }

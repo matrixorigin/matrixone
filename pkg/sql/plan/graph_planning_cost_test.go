@@ -135,6 +135,35 @@ func TestGraphTablePredicateIsBalanced(t *testing.T) {
 	}
 }
 
+// Conditions on no variable are copied into the search from every start table
+// one by one, as the conditions on the start are. They take about half the
+// bytes of conditions on the start of the same size, which are also bound to
+// columns; copied as one tree of all of them, they took about as many.
+func TestGraphShortestConstantsPerSearch(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL, graphReportsDDL)
+	// 128 start tables, of which only v0 has an edge.
+	var vertices []string
+	for i := 0; i < 128; i++ {
+		vertices = append(vertices, fmt.Sprintf("pgq_employee as v%d key (id) label person properties (id, name)", i))
+	}
+	registerGraph(t, compiler, "create property graph wide vertex tables ("+strings.Join(vertices, ", ")+
+		") edge tables (pgq_reports as reports key (id) source key (src) references v0 (id) destination key (dst) references v0 (id) label reports_to no properties)")
+	bytes := func(condition string) uint64 {
+		var where []string
+		for i := 0; i < 256; i++ {
+			where = append(where, fmt.Sprintf(condition, i))
+		}
+		sql := "select * from graph_table(wide match any shortest (a)->+(b) where " + strings.Join(where, " and ") + " columns (b.name as n))"
+		n, err := graphPlanBytes(t, compiler, sql, newGraphPlanBudget())
+		require.NoError(t, err)
+		return n
+	}
+	bytes("%d + 1 + 2 > 0") // warm up
+	constants, start := bytes("%d + 1 + 2 > 0"), bytes("a.id + %d + 2 > 0")
+	t.Logf("%d bytes for conditions on no variable, %d on the start", constants, start)
+	require.Less(t, float64(constants)/float64(start), 0.75, "%d bytes for conditions on no variable, %d on the start", constants, start)
+}
+
 func BenchmarkGraphShortestPlanning(b *testing.B) {
 	split := newGraphTestCompiler(b, graphEmployeeDDL, graphReportsDDL)
 	registerGraph(b, split, graphSplitDecl)
