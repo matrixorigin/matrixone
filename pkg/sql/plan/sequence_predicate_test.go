@@ -178,7 +178,11 @@ func TestSequencePublicationIdentity(t *testing.T) {
 		e.GetF().Args = append([]*plan.Expr{makePlan2StringConstExprWithType("sq")}, args...)
 		return e
 	}
-	viewDB := makePlan2StringConstExprWithType("view_db")
+	// Model remapdb: table resolution points at tpch, while the session
+	// used by unqualified sequence calls remains in caller.
+	ctx := NewMockCompilerContext(true, proc)
+	require.Equal(t, "tpch", ctx.DefaultDatabase())
+	viewDB := makePlan2StringConstExprWithType(ctx.DefaultDatabase())
 	writer := named(function.NEXTVAL, viewDB)
 	reader := named(function.CURRVAL)
 	localReader := named(function.CURRVAL, viewDB)
@@ -194,16 +198,26 @@ func TestSequencePublicationIdentity(t *testing.T) {
 		{writer, localReader, true},
 		{writer, last, true},
 		{named(function.NEXTVAL, makePlan2StringConstExprWithType("caller")), reader, true},
+		{named(function.NEXTVAL), localReader, false},
+		{named(function.NEXTVAL), reader, true},
 		{set(false), localReader, false},
 		{set(false), last, false},
 		{set(true), reader, false},
 		{set(true), localReader, true},
 		{set(true), last, true},
+		{named(function.SETVAL, makePlan2StringConstExprWithType("7"), makePlan2NullConstExprWithType()), reader, false},
+		{named(function.SETVAL, makePlan2NullConstExprWithType()), last, false},
+		{named(function.NEXTVAL, makePlan2NullConstExprWithType()), last, false},
+		// A strict NULL outer call does not suppress effects of its arguments.
+		{named(function.SETVAL, writer, makePlan2NullConstExprWithType()), localReader, true},
+		{named(function.SETVAL, writer, makePlan2NullConstExprWithType()), reader, false},
 	} {
 		q := &plan.Query{Steps: []int32{1}, Nodes: []*plan.Node{
 			{NodeType: plan.Node_PROJECT, ProjectList: []*plan.Expr{tc.writer}},
 			{NodeType: plan.Node_FILTER, Children: []int32{0}, FilterList: []*plan.Expr{tc.reader}},
 		}}
+		builder := &QueryBuilder{compCtx: ctx, qry: q}
+		require.Equal(t, tc.publish, builder.filtersObserveSequence(0, q.Nodes[1].FilterList), "%v -> %v", tc.writer, tc.reader)
 		require.Equal(t, tc.publish, SequencePublicationPoints(q, proc)[0], "%v -> %v", tc.writer, tc.reader)
 	}
 }

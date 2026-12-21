@@ -17,7 +17,6 @@ package plan
 import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -251,6 +250,16 @@ type sequenceLookup struct {
 	normalize func(string) string
 }
 
+// Table remapping can change the compiler's default database. Sequence
+// functions still use the session database unless a view supplies its own.
+func newSequenceLookup(proc *process.Process) sequenceLookup {
+	return sequenceLookup{
+		database:  proc.GetSessionInfo().Database,
+		proc:      proc,
+		normalize: func(name string) string { return function.SequenceRelationName(proc, name) },
+	}
+}
+
 // Inspect constants without modifying a reusable plan or evaluating
 // row-dependent arguments. The executing expression owns diagnostics.
 func (lookup sequenceLookup) constant(arg *planpb.Expr) *planpb.Literal {
@@ -267,46 +276,48 @@ func (lookup sequenceLookup) constant(arg *planpb.Expr) *planpb.Literal {
 	return folded.GetLit()
 }
 
-func (lookup sequenceLookup) name(arg *planpb.Expr) string {
-	if lit := lookup.constant(arg); lit != nil && lit.Src == nil && lit.GetSval() != "" {
-		return lookup.normalize(lit.GetSval())
-	}
-	return ""
-}
-
-// A view carries its defining database as a trailing argument. Unqualified
-// calls outside the view resolve in the session database.
-func (lookup sequenceLookup) key(fid int32, fn *planpb.Function) sequenceKey {
-	if len(fn.Args) == 0 {
-		return sequenceKey{}
-	}
-	name := lookup.name(fn.Args[0])
-	if name == "" {
-		return sequenceKey{}
-	}
-	db := lookup.database
+// An unknown name can still affect LASTVAL. A known NULL argument, or
+// SETVAL with is_called=false, cannot publish any session value.
+func (lookup sequenceLookup) key(fid int32, fn *planpb.Function) (sequenceKey, bool) {
 	dbArg := 1
 	if fid == function.SETVAL {
 		dbArg = 3
 	}
-	if len(fn.Args) > dbArg {
-		db = fn.Args[dbArg].GetLit().GetSval()
+	key := sequenceKey{database: lookup.database}
+	for i, arg := range fn.Args {
+		lit := lookup.constant(arg)
+		if lit == nil || lit.Src != nil {
+			continue
+		}
+		if lit.Isnull {
+			return sequenceKey{}, false
+		}
+		switch i {
+		case 0:
+			if name := lit.GetSval(); name != "" {
+				key.name = lookup.normalize(name)
+			}
+		case dbArg:
+			key.database = lit.GetSval()
+		case 2:
+			if flag, ok := lit.Value.(*planpb.Literal_Bval); ok && !flag.Bval {
+				return sequenceKey{}, false
+			}
+		}
 	}
-	return sequenceKey{database: db, name: name}
+	if key.name == "" {
+		return sequenceKey{}, true
+	}
+	return key, true
 }
 
 func (a *sequenceAccess) collect(expr *planpb.Expr) bool {
 	return visitSequenceCalls(expr, func(fid int32, fn *planpb.Function) bool {
-		// SETVAL(..., false) persists a position but publishes neither
-		// CURRVAL nor LASTVAL. An unproven flag can still publish.
-		if fid == function.SETVAL && len(fn.Args) > 2 {
-			if lit := a.constant(fn.Args[2]); lit != nil && lit.Src == nil {
-				if flag, ok := lit.Value.(*planpb.Literal_Bval); ok && !flag.Bval {
-					return false
-				}
-			}
+		key, active := a.key(fid, fn)
+		if !active {
+			// Arguments can themselves contain independently visible calls.
+			return false
 		}
-		key := a.key(fid, fn)
 		if fid == function.NEXTVAL || fid == function.SETVAL {
 			a.writes.add(key)
 		} else if fid == function.LASTVAL || key.name != "" {
@@ -320,14 +331,7 @@ func (builder *QueryBuilder) filtersObserveSequence(id int32, filters []*planpb.
 	if !anyExecutionExpr(readsSequence, filters...) {
 		return false
 	}
-	lower := builder.compCtx.GetLowerCaseTableNames()
-	normalize := func(name string) string {
-		if lower == 1 {
-			return tree.NewCStr(name, 1).Compare()
-		}
-		return name
-	}
-	lookup := sequenceLookup{database: builder.compCtx.DefaultDatabase(), proc: builder.compCtx.GetProcess(), normalize: normalize}
+	lookup := newSequenceLookup(builder.compCtx.GetProcess())
 	access := sequenceAccess{sequenceLookup: lookup}
 	for _, expr := range filters {
 		access.collect(expr)
@@ -341,11 +345,7 @@ func (builder *QueryBuilder) filtersObserveSequence(id int32, filters []*planpb.
 // that can still be streaming cross an edge. Reads and writes within one
 // operator retain their existing evaluation order.
 func SequencePublicationPoints(q *planpb.Query, proc *process.Process) map[int32]bool {
-	points, _ := sequenceDependencies(q, q.Steps, sequenceLookup{
-		database:  proc.GetSessionInfo().Database,
-		proc:      proc,
-		normalize: func(name string) string { return function.SequenceRelationName(proc, name) },
-	})
+	points, _ := sequenceDependencies(q, q.Steps, newSequenceLookup(proc))
 	return points
 }
 

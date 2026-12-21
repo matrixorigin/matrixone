@@ -34,10 +34,17 @@ insert into src values (1);
 create view v as select nextval('s') x from src;
 use issue35478;
 select cast(count(x) as signed) as n from issue35478_view.v where currval('s')='0';
+set enable_remap_hint = 1;
+/*+ {"remapdb":{"issue35478":"issue35478_view"}} */ select cast(count(x) as signed) as n from v where currval('s')='0';
+set enable_remap_hint = 0;
 use issue35478_view;
 select cast(nextval('s') as signed) as n;
 select cast(count(x) as signed) as n from (select setval('s','900',false) x from src) d where currval('s')='0';
 select cast(count(x) as signed) as n from (select setval('s','700',0) x from src) d where lastval()='0';
 select cast(nextval('s') as signed) as n;
+create sequence untouched start 1;
+select cast(count(x) + count(y) as signed) as n
+from (select setval('s','900',null) x, nextval('untouched') y from src) d where currval('s')='0';
+select cast(nextval('untouched') as signed) as n;
 drop database issue35478_view;
 drop database issue35478;
