@@ -426,12 +426,29 @@ func (s *Scope) Run(c *Compile) (err error) {
 			if ts, ok := vm.GetLeafOp(s.RootOp).(*table_scan.TableScan); ok {
 				ts.ReadPolicy = scanReadPolicy(s.DataSource.node)
 				ts.PreferSmallExtentReads = c.IsTpQuery() && c.lockingReadPlan
+				ts.DictOutput = scanDictOutput(ts, vm.GetLeafOpParent(nil, s.RootOp))
 			}
 			s.ScopeAnalyzer.Stop()
 			_, err = p.RunWithReader(s.DataSource.R, tag, s.Proc)
 		}
 	}
 	return err
+}
+
+// scanDictOutput reports whether the scan may pass dictionary-coded columns
+// up coded: its parent is a group that reads each of them through the
+// dictionary, and the scan outputs its columns as they are read.
+func scanDictOutput(ts *table_scan.TableScan, parent vm.Operator) bool {
+	g, ok := parent.(*group.Group)
+	if !ok || g == nil {
+		return false
+	}
+	for _, e := range ts.ProjectList {
+		if e.GetCol() == nil {
+			return false
+		}
+	}
+	return g.ReadsDictInput()
 }
 
 // scanReadPolicy returns the fileservice policy bits a table scan adds to its reads: the

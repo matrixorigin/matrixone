@@ -909,6 +909,7 @@ type FunctionExpressionExecutor struct {
 	// only selected rows, and scatter the result back to the original row
 	// positions. These buffers are allocated lazily and reused across batches.
 	parameterGather
+	dictEval           dictEval
 	selectedResult     vector.FunctionResultWrapper
 	selectedNullResult *vector.Vector
 
@@ -2226,6 +2227,12 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 		}
 	}
 
+	if rowCount > 0 {
+		if out, ok, err := expr.evalOnDict(proc, rowCount); err != nil || ok {
+			return out, err
+		}
+	}
+
 	if expr.outputFn != nil && !(rowCount > 0 && (expr.hasScalarIntegerArgumentSource() || expr.hasScalarDiagnosticValue())) {
 		// Every row is selected: the callable's output is the result.
 		return expr.outputFn(expr.semanticParameterVectors(expr.parameterResults), proc, rowCount)
@@ -2363,6 +2370,7 @@ func (expr *FunctionExpressionExecutor) Free() {
 		expr.selectedNullResult = nil
 	}
 	expr.parameterGather.free(expr.m)
+	expr.dictEval.free(expr.m)
 	for _, p := range expr.parameterExecutor {
 		if p != nil {
 			p.Free()
