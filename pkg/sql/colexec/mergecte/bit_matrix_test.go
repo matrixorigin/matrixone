@@ -15,6 +15,7 @@
 package mergecte
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"math/rand"
@@ -25,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -116,66 +118,134 @@ func TestMergeCTEDistinctBitMatrix(t *testing.T) {
 	}
 }
 
+// pairTester adds batches of BIGINT pairs to a merge cte and counts the rows
+// it keeps.
+type pairTester struct {
+	t    *testing.T
+	proc *process.Process
+	arg  *MergeCTE
+}
+
+func newPairTester(t *testing.T) *pairTester {
+	p := &pairTester{t: t, proc: testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())}
+	p.arg = NewArgument().WithNodeCnt(1).WithDistinct(true)
+	require.NoError(t, p.arg.Prepare(p.proc))
+	return p
+}
+
+// add returns the number of new rows, and checks that a matrix is never left
+// sparse.
+func (p *pairTester) add(rows [][2]int64) (int, error) {
+	bat := batch.NewWithSize(2)
+	for c := range bat.Vecs {
+		bat.Vecs[c] = vector.NewVec(types.T_int64.ToType(), p.proc.Mp())
+		for _, row := range rows {
+			appendInteger(p.t, bat.Vecs[c], row[c], false, p.proc.Mp())
+		}
+	}
+	bat.SetRowCount(len(rows))
+	defer bat.Clean(p.proc.Mp())
+	count := func() (n int) {
+		for _, b := range p.arg.ctr.bats {
+			n += b.RowCount()
+		}
+		return n
+	}
+	before := count()
+	if _, err := p.arg.ctr.addBatch(p.proc, p.arg.OpAnalyzer, bat); err != nil {
+		return 0, err
+	}
+	if keys := p.arg.ctr.keys.(*bitMatrix); keys.packed == nil {
+		require.False(p.t, keys.sparse(0))
+	}
+	return count() - before, nil
+}
+
+func (p *pairTester) mustAdd(rows [][2]int64) int {
+	n, err := p.add(rows)
+	require.NoError(p.t, err)
+	return n
+}
+
+func (p *pairTester) free() {
+	p.arg.Free(p.proc, false, nil)
+	p.arg.Release()
+	p.proc.Free()
+	require.Zero(p.t, p.proc.Mp().CurrNB())
+}
+
+// oneSource fills source 0 with targets 0 to targets-1.
+func (p *pairTester) oneSource(targets int64) {
+	var rows [][2]int64
+	for v := range targets {
+		rows = append(rows, [2]int64{0, v})
+		if len(rows) == 8192 || v == targets-1 {
+			require.Equal(p.t, len(rows), p.mustAdd(rows))
+			rows = rows[:0]
+		}
+	}
+}
+
+// farSources returns sources 1 to n with target each, twice.
+func farSources(n, target int64) (rows [][2]int64) {
+	for range 2 {
+		for s := range n {
+			rows = append(rows, [2]int64{s + 1, target})
+		}
+	}
+	return rows
+}
+
 // A matrix that would get sparse moves to packed keys before it allocates the
 // row that makes it so, also in the middle of a batch, and the rows after the
 // move are still told apart.
 func TestMergeCTEBitMatrixMovesBeforeGrowing(t *testing.T) {
-	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
-	arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
-	require.NoError(t, arg.Prepare(proc))
-	add := func(rows [][2]int64) int {
-		bat := batch.NewWithSize(2)
-		for c := range bat.Vecs {
-			bat.Vecs[c] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
-			for _, row := range rows {
-				appendInteger(t, bat.Vecs[c], row[c], false, proc.Mp())
-			}
-		}
-		bat.SetRowCount(len(rows))
-		defer bat.Clean(proc.Mp())
-		count := func() (n int) {
-			for _, b := range arg.ctr.bats {
-				n += b.RowCount()
-			}
-			return n
-		}
-		before := count()
-		_, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat)
-		require.NoError(t, err)
-		if keys := arg.ctr.keys.(*bitMatrix); keys.packed == nil {
-			require.False(t, keys.sparse(0))
-		}
-		return count() - before
-	}
+	p := newPairTester(t)
+	defer p.free()
 	// Source 0 reaches 200,000 targets: a row of 3,125 words.
 	const targets = 200_000
-	var rows [][2]int64
-	for v := range int64(targets) {
-		rows = append(rows, [2]int64{0, v})
-		if len(rows) == 8192 || v == targets-1 {
-			require.Equal(t, len(rows), add(rows))
-			rows = rows[:0]
-		}
-	}
-	keys := arg.ctr.keys.(*bitMatrix)
+	p.oneSource(targets)
+	keys := p.arg.ctr.keys.(*bitMatrix)
 	require.True(t, keys.packed == nil, "%d words %d pairs %d bytes", keys.words, keys.pairs, keys.size())
 	// 1,000 more sources reach the last target each, twice: 1,000 rows of
 	// 3,125 words for 1,000 pairs. The matrix moves on the way.
-	rows = rows[:0]
-	for range 2 {
-		for s := range int64(1000) {
-			rows = append(rows, [2]int64{s + 1, targets - 1})
-		}
-	}
-	require.Equal(t, 1000, add(rows))
+	require.Equal(t, 1000, p.mustAdd(farSources(1000, targets-1)))
 	require.True(t, keys.packed != nil)
 	require.Zero(t, keys.words)
-	require.Equal(t, 0, add([][2]int64{{0, 0}, {0, targets - 1}, {1000, targets - 1}}))
-	require.Equal(t, 2, add([][2]int64{{0, targets}, {1001, 0}, {0, targets}}))
-	arg.Free(proc, false, nil)
-	arg.Release()
-	proc.Free()
-	require.Zero(t, proc.Mp().CurrNB())
+	require.Equal(t, 0, p.mustAdd([][2]int64{{0, 0}, {0, targets - 1}, {1000, targets - 1}}))
+	require.Equal(t, 2, p.mustAdd([][2]int64{{0, targets}, {1001, 0}, {0, targets}}))
+}
+
+// A query cancelled while the pairs move stops with its error and leaves
+// nothing allocated.
+func TestMergeCTEBitMatrixMoveCancelled(t *testing.T) {
+	p := newPairTester(t)
+	defer p.free()
+	const targets = 200_000
+	p.oneSource(targets)
+	ctx, cancel := context.WithCancel(p.proc.Ctx)
+	p.proc.Ctx = ctx
+	cancel()
+	_, err := p.add(farSources(1000, targets-1))
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+// The values of a column must fit in one allocation: before a column could
+// get more numbers, the pairs move to packed keys.
+func TestMergeCTEBitMatrixMovesAtNumberLimit(t *testing.T) {
+	p := newPairTester(t)
+	defer p.free()
+	p.oneSource(1000)
+	keys := p.arg.ctr.keys.(*bitMatrix)
+	// A unit of rows may have as many new values as rows: 1,000 targets and
+	// 200 rows fit, 1,002 targets and 256 rows do not.
+	keys.maxNumbers = 1250
+	require.Equal(t, 100, p.mustAdd(farSources(100, 999)))
+	require.Equal(t, 2, p.mustAdd([][2]int64{{0, 1000}, {0, 1001}, {0, 999}}))
+	require.True(t, keys.packed == nil)
+	require.Equal(t, 198, p.mustAdd(farSources(198, 1500)))
+	require.True(t, keys.packed != nil)
+	require.Equal(t, 0, p.mustAdd([][2]int64{{0, 0}, {0, 1000}, {198, 1500}, {50, 999}}))
 }
 
 // Many sources of one of a few targets each take a word of bits and two
@@ -237,12 +307,13 @@ func TestMergeCTEBitMatrixAllocationAccount(t *testing.T) {
 	op := NewArgument().WithNodeCnt(1).WithDistinct(true)
 	defer op.Release()
 	rnd := rand.New(rand.NewSource(1))
+	// One value in 50 is NULL, so that NULL pairs move to packed keys too.
 	input := func(sources, targets int64) *batch.Batch {
 		bat := batch.NewWithSize(2)
 		for c, limit := range []int64{sources, targets} {
 			bat.Vecs[c] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
 			for range 8192 {
-				appendInteger(t, bat.Vecs[c], rnd.Int63n(limit), false, proc.Mp())
+				appendInteger(t, bat.Vecs[c], rnd.Int63n(limit), rnd.Intn(50) == 0, proc.Mp())
 			}
 		}
 		bat.SetRowCount(8192)
@@ -278,6 +349,7 @@ func TestMergeCTEBitMatrixAllocationAccount(t *testing.T) {
 				op.ctr.bats = op.ctr.bats[:0]
 				if err != nil {
 					require.Less(t, limit, uint64(1<<30), "only a small account runs out: %v", err)
+					require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
 					return
 				}
 				require.Positive(t, account.Snapshot().Used)

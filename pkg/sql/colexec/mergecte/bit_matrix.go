@@ -70,7 +70,10 @@ type bitMatrix struct {
 	spare  []uint64
 	words  int64
 	pairs  int64
-	packed *packedKeys
+	// maxNumbers is the most numbers a column can have: its values must fit
+	// in one allocation.
+	maxNumbers uint64
+	packed     *packedKeys
 }
 
 // numbering numbers the values of a column: 1, 2, ... in the order they come,
@@ -96,7 +99,7 @@ func newBitMatrix(proc *process.Process, ctr *container, vecs []*vector.Vector) 
 	if err != nil {
 		return nil, err
 	}
-	k := &bitMatrix{proc: proc, ctr: ctr, mp: mp}
+	k := &bitMatrix{proc: proc, ctr: ctr, mp: mp, maxNumbers: uint64(mpool.MaxAllocationSize()) / 8}
 	for c := range k.columns {
 		table, err := ctr.allocation.NewIntHashMap(proc)
 		if err != nil {
@@ -110,14 +113,19 @@ func newBitMatrix(proc *process.Process, ctr *container, vecs []*vector.Vector) 
 }
 
 func (k *bitMatrix) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
+	if k.packed == nil && (k.columns[0].full(n, k.maxNumbers) || k.columns[1].full(n, k.maxNumbers)) {
+		if err := k.convert(); err != nil {
+			return err
+		}
+	}
 	if k.packed != nil {
 		return k.packed.insert(vecs, start, n, inserted)
 	}
-	sources, err := k.columns[0].number(vecs[0], start, n, k.mp)
+	sources, err := k.columns[0].number(vecs[0], start, n, k.mp, k.maxNumbers)
 	if err != nil {
 		return err
 	}
-	targets, err := k.columns[1].number(vecs[1], start, n, k.mp)
+	targets, err := k.columns[1].number(vecs[1], start, n, k.mp, k.maxNumbers)
 	if err != nil {
 		return err
 	}
@@ -209,17 +217,23 @@ func (k *bitMatrix) overhead() int64 {
 	return size
 }
 
-// convert moves the pairs to packed keys.
+// convert moves the pairs to packed keys. The tables that number the values
+// are freed first: the pairs need only the values. On error the matrix is
+// freed too, and nothing more can be inserted.
 func (k *bitMatrix) convert() error {
+	for c := range k.columns {
+		k.columns[c].freeTable()
+	}
 	packed, err := newPackedKeys(k.proc, k.ctr)
+	if err == nil {
+		if err = k.replay(packed); err != nil {
+			packed.free()
+		}
+	}
+	k.freeMatrix()
 	if err != nil {
 		return err
 	}
-	if err = k.replay(packed); err != nil {
-		packed.free()
-		return err
-	}
-	k.freeMatrix()
 	k.packed = packed
 	return nil
 }
@@ -250,6 +264,9 @@ func (k *bitMatrix) replay(packed *packedKeys) error {
 	}
 	rows := 0
 	flush := func() error {
+		if err := k.proc.Ctx.Err(); err != nil {
+			return err
+		}
 		for _, vec := range vecs {
 			vec.SetLength(rows)
 		}
@@ -265,8 +282,12 @@ func (k *bitMatrix) replay(packed *packedKeys) error {
 		for w, word := range row {
 			for ; word != 0; word &= word - 1 {
 				target := uint64(w*64 + bits.TrailingZeros64(word))
-				k.columns[0].set(vecs[0], rows, uint64(source))
-				k.columns[1].set(vecs[1], rows, target)
+				if err := k.columns[0].set(vecs[0], rows, uint64(source)); err != nil {
+					return err
+				}
+				if err := k.columns[1].set(vecs[1], rows, target); err != nil {
+					return err
+				}
 				if rows++; rows == hashmap.UnitLimit {
 					if err := flush(); err != nil {
 						return err
@@ -308,8 +329,8 @@ func (k *bitMatrix) freeMatrix() {
 }
 
 // number returns the numbers of the values of rows start.. of vec, numbering
-// the new ones.
-func (c *numbering) number(vec *vector.Vector, start, n int, mp *mpool.MPool) ([]uint64, error) {
+// the new ones. There must be room for n more numbers below limit.
+func (c *numbering) number(vec *vector.Vector, start, n int, mp *mpool.MPool, limit uint64) ([]uint64, error) {
 	c.key[0] = vec
 	next := c.table.GroupCount()
 	values, notNull, err := c.iterator.Insert(start, n, c.key[:])
@@ -318,7 +339,7 @@ func (c *numbering) number(vec *vector.Vector, start, n int, mp *mpool.MPool) ([
 		return nil, err
 	}
 	if count := int(c.table.GroupCount()) + 1; count > len(c.values) {
-		data, err := mp.ReallocZero(types.EncodeSlice(c.values), 8*max(count, 2*len(c.values)), true)
+		data, err := mp.ReallocZero(types.EncodeSlice(c.values), 8*min(max(count, 2*len(c.values)), int(limit)), true)
 		if err != nil {
 			return nil, err
 		}
@@ -336,11 +357,15 @@ func (c *numbering) number(vec *vector.Vector, start, n int, mp *mpool.MPool) ([
 	return numbers, nil
 }
 
+// full reports whether n more values might not get a number below limit.
+func (c *numbering) full(n int, limit uint64) bool {
+	return c.table.GroupCount()+uint64(n) >= limit
+}
+
 // set writes the value numbered number at row of vec.
-func (c *numbering) set(vec *vector.Vector, row int, number uint64) {
+func (c *numbering) set(vec *vector.Vector, row int, number uint64) error {
 	if number == 0 {
-		vec.SetNull(uint64(row))
-		return
+		return vec.TrySetNull(uint64(row))
 	}
 	value := c.values[number]
 	switch vec.GetType().TypeSize() {
@@ -353,6 +378,7 @@ func (c *numbering) set(vec *vector.Vector, row int, number uint64) {
 	default:
 		vector.MustFixedColNoTypeCheck[uint64](vec)[row] = value
 	}
+	return nil
 }
 
 func (c *numbering) free(mp *mpool.MPool) {
@@ -360,6 +386,10 @@ func (c *numbering) free(mp *mpool.MPool) {
 		mp.Free(types.EncodeSlice(c.values))
 		c.values = nil
 	}
+	c.freeTable()
+}
+
+func (c *numbering) freeTable() {
 	if c.iterator != nil {
 		hashmap.IteratorClearOwner(c.iterator)
 		c.iterator = nil
