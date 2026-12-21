@@ -165,3 +165,26 @@ func TestConstantFoldKeepsSessionDependentAES(t *testing.T) {
 		})
 	}
 }
+
+func TestConstantFoldPreservesCharResultCollation(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	f, err := function.GetFunctionByName(proc.Ctx, "char", []types.Type{types.T_int64.ToType()})
+	require.NoError(t, err)
+	expr := &plan.Expr{
+		Typ: plan.Type{Id: int32(types.T_varchar), EnumEncoding: uint32(types.CharsetBinary), CollationCoercibility: 2, CollationCoercibilitySet: true},
+		Expr: &plan.Expr_F{F: &plan.Function{
+			Func: &plan.ObjectRef{Obj: f.GetEncodedOverloadID(), ObjName: "char"},
+			Args: []*plan.Expr{{
+				Typ:  plan.Type{Id: int32(types.T_int64)},
+				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 65}}},
+			}},
+		}},
+	}
+	folded := NewConstantFold(false).constantFold(expr, proc)
+	require.NotNil(t, folded.GetLit())
+	require.Equal(t, "A", folded.GetLit().GetSval())
+	require.Equal(t, int32(types.T_varchar), folded.Typ.Id)
+	require.Equal(t, uint32(types.CharsetBinary), folded.Typ.EnumEncoding)
+	require.Equal(t, uint32(2), folded.Typ.CollationCoercibility)
+	require.True(t, folded.Typ.CollationCoercibilitySet)
+}

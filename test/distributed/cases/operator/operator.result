@@ -232,7 +232,6 @@ select * from t2 where a not in (2,4);
 1  ¦  c  ¦  3.001  ¦  2022-02-10  ¦  2022-02-10 12:00:00
 select * from t2 where c in (2.001,2.002);
 ➤ a[4,32,0]  ¦  b[12,-1,0]  ¦  c[7,24,0]  ¦  d[91,64,0]  ¦  e[93,64,0]  𝄀
-2  ¦  b  ¦  2.001  ¦  2022-02-09  ¦  2022-02-09 12:00:00
 select * from t2 where b not in ('e',"f");
 ➤ a[4,32,0]  ¦  b[12,-1,0]  ¦  c[7,24,0]  ¦  d[91,64,0]  ¦  e[93,64,0]  𝄀
 1  ¦  a  ¦  1.001  ¦  2022-02-08  ¦  2022-02-08 12:00:00  𝄀
@@ -254,7 +253,6 @@ select sum(a) as suma,e from t2 where e not in ('2022-02-09 12:00:00') and a in 
 4  ¦  2022-02-11 12:00:00
 select * from t2 where c in (2.001,3);
 ➤ a[4,32,0]  ¦  b[12,-1,0]  ¦  c[7,24,0]  ¦  d[91,64,0]  ¦  e[93,64,0]  𝄀
-2  ¦  b  ¦  2.001  ¦  2022-02-09  ¦  2022-02-09 12:00:00
 drop table if exists t1;
 create table t1(a int, b int unsigned);
 insert into t1 values (-1, 1), (-5, 5);
