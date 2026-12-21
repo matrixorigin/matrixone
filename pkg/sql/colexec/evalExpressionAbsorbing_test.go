@@ -516,3 +516,143 @@ func TestAbsorbingExpressionsPreserveFailureAndSharingContracts(t *testing.T) {
 		}
 	})
 }
+
+func TestAbsorbingAndSharesEagerLHSAcrossAggregateArguments(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	checkExpressionStorageAfterCleanup(t, proc)
+	strings := absorbingStringVector(t, proc, []string{"", "a", "", "bb"}, []bool{true, false, false, false})
+	b1 := absorbingBoolVector(t, proc, []bool{true, false, false, true}, []bool{false, false, true, false})
+	b2 := absorbingBoolVector(t, proc, []bool{false, true, true, false}, []bool{false, false, false, true})
+	input := absorbingBatch(strings, b1, b2)
+	t.Cleanup(func() { input.Clean(proc.Mp()) })
+
+	makeLeft := func() *plan.Expr {
+		repeat := bindTestFunction(t, proc, "repeat", absorbingCol(types.T_varchar.ToType(), 0), absorbingInt64(32))
+		length := bindTestFunction(t, proc, "length", repeat)
+		return bindTestFunction(t, proc, ">", length, absorbingInt64(0))
+	}
+	makeArgument := func(right int32) *plan.Expr {
+		and := bindTestFunction(t, proc, "and", makeLeft(), absorbingCol(types.T_bool.ToType(), right))
+		return bindTestFunction(t, proc, "cast", and,
+			&plan.Expr{Typ: types.T_int64.ToType().PlanType(), Expr: &plan.Expr_T{T: &plan.TargetType{}}})
+	}
+	exprs := []*plan.Expr{makeArgument(1), makeArgument(2)}
+	executors, slots := shareTestExecutors(t, proc, exprs)
+	repeatExecutor := func(root ExpressionExecutor) *FunctionExpressionExecutor {
+		cast := root.(*FunctionExpressionExecutor)
+		and := cast.parameterExecutor[0].(*FunctionExpressionExecutor)
+		comparison := and.parameterExecutor[0].(*FunctionExpressionExecutor)
+		length := comparison.parameterExecutor[0].(*FunctionExpressionExecutor)
+		return length.parameterExecutor[0].(*FunctionExpressionExecutor)
+	}
+	calls := []*int{absorbingCountEval(repeatExecutor(executors[0])), absorbingCountEval(repeatExecutor(executors[1]))}
+	shared := ShareCommonSubexpressions(exprs, slots)
+	for _, executor := range executors {
+		t.Cleanup(executor.Free)
+	}
+	// Match the aggregate consumer's rewrite order, including ineligible fusion.
+	shared.Specialize(FuseDecimalAggregateArgument)
+	for i, root := range exprs {
+		executors[i] = FuseDecimalAggregateArgument(root, executors[i])
+	}
+
+	evaluate := func(input *batch.Batch, selection *bitmap.Bitmap) [][]string {
+		out := make([][]string, len(executors))
+		for i, executor := range executors {
+			vec, err := executor.Eval(proc, []*batch.Batch{input}, selection)
+			require.NoError(t, err)
+			for row := 0; row < input.RowCount(); row++ {
+				if vec.IsNull(uint64(row)) {
+					out[i] = append(out[i], "NULL")
+					continue
+				}
+				r := row
+				if vec.IsConst() {
+					r = 0
+				}
+				out[i] = append(out[i], vec.RowToString(r))
+			}
+		}
+		return out
+	}
+	totalCalls := func() int { return *calls[0] + *calls[1] }
+	mixedWant := [][]string{{"NULL", "0", "0", "1"}, {"0", "1", "0", "NULL"}}
+	shared.NewBatch()
+	require.Equal(t, mixedWant, evaluate(input, nil))
+	require.Equal(t, 1, totalCalls(), "the eager LHS must be constructed once across both aggregate arguments")
+	require.NotNil(t, shared)
+	require.Len(t, shared.states, 1)
+
+	// A second reader in the same batch reuses the memo; a new batch re-evaluates once.
+	require.Equal(t, mixedWant, evaluate(input, nil))
+	require.Equal(t, 1, totalCalls())
+	falseInput := absorbingBatch(
+		absorbingStringVector(t, proc, []string{"", "", "", ""}, nil),
+		absorbingBoolVector(t, proc, []bool{true, true, true, true}, nil),
+		absorbingBoolVector(t, proc, []bool{true, true, true, true}, nil),
+	)
+	t.Cleanup(func() { falseInput.Clean(proc.Mp()) })
+	shared.NewBatch()
+	require.Equal(t, [][]string{{"0", "0", "0", "0"}, {"0", "0", "0", "0"}}, evaluate(falseInput, nil))
+	require.Equal(t, 2, totalCalls(), "all-false AND still evaluates its shared LHS once per batch")
+
+	// Both roots use the same selection, as required by the sharing owner contract.
+	shared.NewBatch()
+	selection := boolSelection([]bool{false, false, true, false})
+	require.Equal(t, [][]string{{"NULL", "NULL", "0", "NULL"}, {"NULL", "NULL", "0", "NULL"}}, evaluate(input, selection))
+	require.Equal(t, 3, totalCalls())
+
+	for _, executor := range executors {
+		executor.ResetForNextQuery()
+	}
+	shared.ResetForNextQuery()
+	shared.NewBatch()
+	require.Equal(t, mixedWant, evaluate(input, nil))
+}
+
+func TestAbsorbingSharingKeepsConditionalDescendantsLazy(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	checkExpressionStorageAfterCleanup(t, proc)
+	makeLeft := func() *plan.Expr {
+		repeat := bindTestFunction(t, proc, "repeat", absorbingCol(types.T_varchar.ToType(), 0), absorbingInt64(32))
+		length := bindTestFunction(t, proc, "length", repeat)
+		return bindTestFunction(t, proc, ">", length, absorbingInt64(0))
+	}
+	and := func(left, right *plan.Expr) *plan.Expr {
+		return bindTestFunction(t, proc, "and", left, right)
+	}
+	boolCol := func(position int32) *plan.Expr { return absorbingCol(types.T_bool.ToType(), position) }
+
+	// An absorbing AND below a conditional ancestor is not an eager occurrence.
+	conditional := bindTestFunction(t, proc, "coalesce", boolCol(1), and(makeLeft(), boolCol(1)))
+	eager := and(makeLeft(), boolCol(2))
+	executors, slots := shareTestExecutors(t, proc, []*plan.Expr{conditional, eager})
+	shared := ShareCommonSubexpressions([]*plan.Expr{conditional, eager}, slots)
+	for _, executor := range executors {
+		t.Cleanup(executor.Free)
+	}
+	require.Nil(t, shared)
+
+	// The same expensive expression on two conditional RHSs must not be shared.
+	first := and(boolCol(1), makeLeft())
+	second := and(boolCol(2), makeLeft())
+	executors, slots = shareTestExecutors(t, proc, []*plan.Expr{first, second})
+	shared = ShareCommonSubexpressions([]*plan.Expr{first, second}, slots)
+	for _, executor := range executors {
+		t.Cleanup(executor.Free)
+	}
+	require.Nil(t, shared)
+
+	// REPEAT's absorbing proof does not make its nested source an eager share.
+	nested := func() *plan.Expr {
+		return bindTestFunction(t, proc, "repeat", absorbingCol(types.T_varchar.ToType(), 0), absorbingInt64(32))
+	}
+	zero := bindTestFunction(t, proc, "repeat", nested(), absorbingInt64(0))
+	one := bindTestFunction(t, proc, "repeat", nested(), absorbingInt64(1))
+	executors, slots = shareTestExecutors(t, proc, []*plan.Expr{zero, one})
+	shared = ShareCommonSubexpressions([]*plan.Expr{zero, one}, slots)
+	for _, executor := range executors {
+		t.Cleanup(executor.Free)
+	}
+	require.Nil(t, shared)
+}

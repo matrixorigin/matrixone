@@ -214,11 +214,13 @@ func (d *shareDiscovery) visit(expr *plan.Expr, slot *ExpressionExecutor, parent
 		parent = index
 	}
 	// A conditional function's arguments decide whether it may be shared,
-	// but are not shared themselves.
+	// but are not normally shared themselves. Absorbing AND is the exception:
+	// its LHS is evaluated unconditionally relative to an eager parent.
 	argumentsEager := eager && !fn.evaluatesArgumentsOnSubsets()
 	size, rows, shareable := 1, false, plainExpressionFunction(fn) && fn.jsonProjection == nil
 	for i, arg := range expr.GetF().Args {
-		n, r, s := d.visit(arg, &fn.parameterExecutor[i], parent, argumentsEager)
+		argumentEager := argumentsEager || (eager && i == 0 && fn.canSkipAndRHS())
+		n, r, s := d.visit(arg, &fn.parameterExecutor[i], parent, argumentEager)
 		if d.exhausted {
 			return 0, false, false
 		}
