@@ -6230,3 +6230,75 @@ func TestGroupConcatRollupOrderByAliasPreservesAggregateSlot(t *testing.T) {
 		})
 	}
 }
+
+func TestGroupConcatRollupExactWrappedAliasIdentity(t *testing.T) {
+	cases := []struct {
+		name      string
+		groupBy   string
+		orderBy   string
+		wantSlots []int32
+	}{
+		{name: "wrapped alias uses hidden branch key", groupBy: "GROUP BY k WITH ROLLUP", orderBy: "HEX(g)", wantSlots: []int32{3}},
+		{name: "visible h alias control", groupBy: "GROUP BY k WITH ROLLUP", orderBy: "h", wantSlots: []int32{2}},
+		{name: "visible g alias control", groupBy: "GROUP BY k WITH ROLLUP", orderBy: "g", wantSlots: []int32{1}},
+		{name: "wrapped alias followed by visible h", groupBy: "GROUP BY k WITH ROLLUP", orderBy: "HEX(g), h", wantSlots: []int32{3, 2}},
+		{name: "fresh unaliased call reuses visible h", groupBy: "GROUP BY k WITH ROLLUP", orderBy: "HEX(GROUP_CONCAT(v))", wantSlots: []int32{2}},
+		{name: "grouping sets share hidden key path", groupBy: "GROUP BY GROUPING SETS ((k), ())", orderBy: "HEX(g)", wantSlots: []int32{3}},
+		{name: "cube shares hidden key path", groupBy: "GROUP BY CUBE(k)", orderBy: "HEX(g)", wantSlots: []int32{3}},
+	}
+
+	newOptimizer := func() *MockOptimizer {
+		mock := NewMockOptimizer(true)
+		mock.ctxt.tables["t"] = &TableDef{
+			TblId:     9001,
+			Name:      "t",
+			TableType: catalog.SystemOrdinaryRel,
+			Cols: []*ColDef{
+				{Name: "k", ColId: 0, Typ: plan.Type{Id: int32(types.T_int32), NotNullable: true}},
+				{Name: "v", ColId: 1, Typ: plan.Type{Id: int32(types.T_varchar), Width: 25}},
+			},
+		}
+		mock.ctxt.objects["t"] = &ObjectRef{Obj: 9001, ObjName: "t", SchemaName: "tpch"}
+		return mock
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logicPlan, err := runOneStmt(newOptimizer(), t,
+				"SELECT k, GROUP_CONCAT(v) AS g, HEX(GROUP_CONCAT(v)) AS h "+
+					"FROM t "+tc.groupBy+" ORDER BY "+tc.orderBy)
+			require.NoError(t, err)
+			query := logicPlan.GetQuery()
+			require.Equal(t, []string{"k", "g", "h"}, query.Headings)
+			// Two visible GROUP_CONCAT calls execute in each ROLLUP branch. A
+			// hidden HEX(g) key must reuse g rather than add a third call and
+			// duplicate warning 1260.
+			require.EqualValues(t, 4, query.WarningExpressionCount)
+			var branches int
+			for _, node := range query.Nodes {
+				if node.NodeType != plan.Node_AGG {
+					continue
+				}
+				branches++
+				calls := 0
+				for _, agg := range node.AggList {
+					if agg.GetF().GetFunc().GetObjName() == NameGroupConcat {
+						calls++
+					}
+				}
+				require.Equal(t, 2, calls)
+			}
+			require.Equal(t, 2, branches)
+
+			sortNodes := collectReachableSortNodes(query)
+			require.Len(t, sortNodes, 1)
+			var gotSlots []int32
+			for _, order := range sortNodes[0].OrderBy {
+				col := order.Expr.GetCol()
+				require.NotNil(t, col)
+				gotSlots = append(gotSlots, col.ColPos)
+			}
+			require.Equal(t, tc.wantSlots, gotSlots)
+		})
+	}
+}

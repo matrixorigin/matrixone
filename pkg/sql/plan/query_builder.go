@@ -8087,7 +8087,7 @@ func prepareGroupingSetOrderByProjects(
 		}
 
 		if !containsGroupingFunction(order.Expr) {
-			matchedSelectExpr, matchesSelect, matchErr := groupingSetOrderMatchesSelectExpr(builder, selectList, order.Expr, aliasCalls)
+			matchedSelectExpr, matchesSelect, forceHidden, matchErr := groupingSetOrderMatchesSelectExpr(builder, selectList, order.Expr, aliasCalls)
 			if matchErr != nil {
 				return nil, nil, nil, matchErr
 			}
@@ -8107,7 +8107,7 @@ func prepareGroupingSetOrderByProjects(
 				}
 				continue
 			}
-			if !groupingSetOrderNeedsHiddenProject(selectList, order.Expr) {
+			if !forceHidden && !groupingSetOrderNeedsHiddenProject(selectList, order.Expr) {
 				continue
 			}
 		}
@@ -8130,24 +8130,36 @@ func groupingSetOrderMatchesSelectExpr(
 	selectList tree.SelectExprs,
 	astExpr tree.Expr,
 	aliasCalls map[*tree.FuncExpr]int32,
-) (tree.Expr, bool, error) {
+) (tree.Expr, bool, bool, error) {
 	qualifiedOrder, err := qualifyGroupingOrderExpr(builder, selectList, astExpr, true)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	if len(aliasCalls) > 0 {
 		if _, bound := orderGroupConcatUsage(qualifiedOrder, aliasCalls); bound {
-			// Bind aliases against the UNION output. Expressions that also
-			// need source columns take the normal hidden-projection path.
-			return nil, false, nil
+			// A bare alias can bind directly to its visible UNION column. A
+			// wrapper such as HEX(g) must stay branch-local because structural
+			// matching could otherwise redirect it to a sibling h projection.
+			if name, ok := unwrapParenExpr(astExpr).(*tree.UnresolvedName); ok && name.NumParts == 1 {
+				for _, selectExpr := range selectList {
+					if selectExpr.As == nil || selectExpr.As.Empty() ||
+						!strings.EqualFold(selectExpr.As.Compare(), name.ColName()) {
+						continue
+					}
+					if orderExprEqual(qualifiedOrder, selectExpr.Expr) {
+						return selectExpr.Expr, true, false, nil
+					}
+				}
+			}
+			return nil, false, true, nil
 		}
 	}
 	for _, selectExpr := range selectList {
 		if orderExprEqual(qualifiedOrder, selectExpr.Expr) {
-			return selectExpr.Expr, true, nil
+			return selectExpr.Expr, true, false, nil
 		}
 	}
-	return nil, false, nil
+	return nil, false, false, nil
 }
 
 // Formatted SQL can lose operator nesting. Compare the complete trees,
