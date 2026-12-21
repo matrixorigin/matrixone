@@ -57,7 +57,10 @@ import (
 // point to a vertex that does not exist. Such a row is kept, but
 // the join with t lets no path continue from it, and the branches join the ends
 // with their tables. Checking a vertex when it is left, and not when an edge
-// reaches it, checks it once and not for every edge that points to it.
+// reaches it, checks it once and not for every edge that points to it. Such a
+// row can make a round of its own, so the search is not limited by
+// cte_max_recursion_depth (see MergeCTE): it ends by itself, when a round
+// reaches no new key.
 //
 // That holds while the key of the edge keeps its value in the type of the
 // vertex key: the same type, or a narrower integer. Otherwise the conversion
