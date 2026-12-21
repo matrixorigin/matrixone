@@ -7050,23 +7050,21 @@ func (c *Compile) compileShuffleJoinWithBuildLeft(
 		// ensureCoordinatorOnlyFunctions moved both inputs to the coordinator.
 		// Receivers on other CNs would evaluate FOUND_ROWS() or user-level
 		// locks in a rebuilt session that lacks their state. Keep every bucket
-		// on the coordinator; the shuffle build can still spill there. A
-		// SINK_SCAN input still rules out the local shuffle below, and so does
-		// a lazy UNION ALL probe owner: the local shuffle adds the build to the
-		// probe's PreScopes, which it starts only up to its own branches.
+		// on the coordinator. A SINK_SCAN input still rules out local shuffle.
 		stageNodes = c.coordinatorStageNodes()
 		_, hasLocalDependency = sinkScanDependencyNode(leftscopes, rightscopes)
-		probeScopes := leftscopes
-		if asofBuildLeft {
-			probeScopes = rightscopes
-		}
-		if len(probeScopes) == 1 && probeScopes[0].LazyPreScopes {
-			hasLocalDependency = true
-		}
 		attachRemoteSources = true
+	}
+	// Local shuffle appends the build to the physical probe's PreScopes.
+	// A lazy UNION ALL starts only its own branches, so the build needs
+	// a separate shuffle receiver to start it.
+	probeScopes := leftscopes
+	if asofBuildLeft {
+		probeScopes = rightscopes
 	}
 	if !hasLocalDependency &&
 		len(stageNodes) == 1 && len(leftscopes) == 1 && len(rightscopes) == 1 &&
+		!probeScopes[0].LazyPreScopes &&
 		sameExecutionNode(leftscopes[0].NodeInfo, rightscopes[0].NodeInfo) &&
 		leftscopes[0].NodeInfo.Mcpu == int(left.Stats.Dop) &&
 		rightscopes[0].NodeInfo.Mcpu == int(right.Stats.Dop) {
@@ -7087,7 +7085,8 @@ func canReuseDistributedShuffleJoin(probeScopes []*Scope, stageNodes engine.Node
 		return false
 	}
 	for i, scope := range probeScopes {
-		if scope == nil || scope.NodeInfo.Mcpu != 1 ||
+		// Reuse also puts the build in the probe's PreScopes.
+		if scope == nil || scope.LazyPreScopes || scope.NodeInfo.Mcpu != 1 ||
 			!sameExecutionNode(scope.NodeInfo, stageNodes[i/dop]) {
 			return false
 		}
