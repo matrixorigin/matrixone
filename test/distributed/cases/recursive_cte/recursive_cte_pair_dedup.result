@@ -1,0 +1,108 @@
+drop database if exists cte_pair_dedup;
+create database cte_pair_dedup;
+use cte_pair_dedup;
+create table v (id bigint primary key, gen int);
+insert into v values (0, 0);
+insert into v select 1000 * g.result + i.result, g.result
+from generate_series(1, 4, 1) g, generate_series(0, 59, 1) i;
+create table par (parent bigint, child bigint);
+insert into par select case when gen = 1 then 0 else 1000 * (gen - 1) + (id % 1000 * 7 + gen) % 60 end, id
+from v where gen > 0;
+with recursive sg(x, y) as (
+select a.child, b.child from par a join par b on a.parent = b.parent
+union
+select a.child, b.child from sg join par a on a.parent = sg.x join par b on b.parent = sg.y
+)
+select count(*), count(distinct x), count(distinct y) from sg;
+➤ count(*)[-5,64,0]  ¦  count(distinct x)[-5,64,0]  ¦  count(distinct y)[-5,64,0]  𝄀
+14400  ¦  240  ¦  240
+select count(*) from (
+with recursive sg(x, y) as (
+select a.child, b.child from par a join par b on a.parent = b.parent
+union
+select a.child, b.child from sg join par a on a.parent = sg.x join par b on b.parent = sg.y
+)
+select x, y from sg
+except
+select a.id, b.id from v a join v b on a.gen = b.gen where a.gen > 0
+) extra;
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from (
+select a.id, b.id from v a join v b on a.gen = b.gen where a.gen > 0
+except
+select x, y from (
+with recursive sg(x, y) as (
+select a.child, b.child from par a join par b on a.parent = b.parent
+union
+select a.child, b.child from sg join par a on a.parent = sg.x join par b on b.parent = sg.y
+)
+select x, y from sg
+) found
+) missing;
+➤ count(*)[-5,64,0]  𝄀
+0
+create table e (src int, dst int);
+insert into e select result, result + 1 from generate_series(0, 19998, 1) g where (result + 1) % 10 != 0;
+with recursive reach(s, t) as (
+select src, dst from e
+union
+select reach.s, e.dst from reach join e on e.src = reach.t
+)
+select count(*), sum(t - s), max(t - s) from reach;
+➤ count(*)[-5,64,0]  ¦  sum(t - s)[3,32,0]  ¦  max(t - s)[4,32,0]  𝄀
+90000  ¦  330000  ¦  9
+select count(*) from (
+with recursive reach(s, t) as (
+select src, dst from e
+union
+select reach.s, e.dst from reach join e on e.src = reach.t
+)
+select s, t from reach
+except
+select a.result, a.result div 10 * 10 + d.result from generate_series(0, 19999, 1) a, generate_series(0, 9, 1) d
+where a.result div 10 * 10 + d.result > a.result
+) extra;
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from (
+select a.result, a.result div 10 * 10 + d.result from generate_series(0, 19999, 1) a, generate_series(0, 9, 1) d
+where a.result div 10 * 10 + d.result > a.result
+except
+select s, t from (
+with recursive reach(s, t) as (
+select src, dst from e
+union
+select reach.s, e.dst from reach join e on e.src = reach.t
+)
+select s, t from reach
+) found
+) missing;
+➤ count(*)[-5,64,0]  𝄀
+0
+with recursive r(a, b) as (
+select cast(null as int), 1
+union
+select a, case when b < 5 then b + 1 else 1 end from r
+)
+select a, b from r order by b;
+➤ a[4,32,0]  ¦  b[-5,64,0]  𝄀
+null  ¦  1  𝄀
+null  ¦  2  𝄀
+null  ¦  3  𝄀
+null  ¦  4  𝄀
+null  ¦  5
+with recursive r(a, b) as (
+select cast(null as bigint), cast(null as int)
+union
+select case when a is null then 1 else a end, b from r
+union
+select a, case when b is null then 7 else b end from r
+)
+select a, b from r order by a, b;
+➤ a[-5,64,0]  ¦  b[4,32,0]  𝄀
+null  ¦  null  𝄀
+null  ¦  7  𝄀
+1  ¦  null  𝄀
+1  ¦  7
+drop database cte_pair_dedup;

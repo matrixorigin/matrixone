@@ -794,3 +794,38 @@ Next Steps
 * Explore :doc:`vector_guide` for vector operations with ORM
 * Learn about :doc:`fulltext_guide` for fulltext search with ORM
 * Check out the :doc:`examples` for comprehensive usage examples
+
+Mapping fields with legacy Query
+--------------------------------
+
+A legacy ``matrixone.orm.Query`` returns instances of its root model.
+A JOIN without a projection reads only that model's columns. When selecting
+fields explicitly, qualify root columns with the table name or use mapped
+attributes. A root qualifier that differs only in case is accepted when
+the joined names are known and unambiguous. Use an explicit alias that
+names a readable model property
+for expressions and fields from other tables. A bare joined wildcard or
+an unlabelled expression with a matching cursor name raises ValueError.
+The SDK checks the returned table and column identity before assigning
+physical values. Use mapped attributes or backticks for column names
+such as ``current_date`` that can also invoke SQL functions.
+
+.. code-block:: python
+
+   from matrixone.orm import Query
+
+   query = Query(User, client).join("users AS manager", "users.manager_id = manager.id")
+   rows = query.select(User.id, "manager.name AS manager_name").all()
+
+Here ``manager_name`` must be a mapped property of ``User``. For rows
+containing arbitrary expressions, use ``client.query(User).select(...)``
+and assign distinct labels for named access. Explicit aliases authorize
+assignment even when another selected field uses the same destination.
+For example, selecting ``manager.id AS id`` after ``User.id`` replaces
+the root id with the manager id. Use separate mapped names to keep both.
+
+For projected rows returned by ``client.query(...).select(...)``, labels
+retain their original spelling. A label such as ``user id`` is also available
+as ``row.user_id`` when that spelling is unambiguous. If the query returns
+both ``user id`` and ``user_id``, use ``getattr(row, "user id")`` for the
+first value and ``row.user_id`` for the second.
