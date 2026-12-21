@@ -139,14 +139,14 @@ func TestMergeCTEDedupKeysKeepFirstRow(t *testing.T) {
 
 		require.NoError(t, arg.Prepare(proc))
 		require.Equal(t, want, runPathRounds(t, arg, proc))
-		require.NotNil(t, arg.ctr.packed, "two integer keys are packed, not the whole row")
+		require.NotNil(t, arg.ctr.keys, "two integer keys are a key set, not the whole row")
 		for _, vec := range arg.ctr.keyVecs[:cap(arg.ctr.keyVecs)] {
 			require.Nil(t, vec, "the operator must not keep its input")
 		}
 
 		arg.Reset(proc, false, nil)
 		require.Nil(t, arg.ctr.hashTable)
-		require.Nil(t, arg.ctr.packed)
+		require.Nil(t, arg.ctr.keys)
 		freeMergeCTEChildren(arg, proc, false)
 	}
 }
