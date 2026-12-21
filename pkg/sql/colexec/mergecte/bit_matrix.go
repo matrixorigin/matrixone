@@ -42,9 +42,9 @@ const (
 	// bitMatrixFloor is the size up to which a bit matrix is kept however
 	// sparse it is: a search starts with few pairs over many numbers.
 	bitMatrixFloor = 1 << 20
-	// bitMatrixMinLimit is the least limit of an allocation account for a
-	// bit matrix, 64 times its floor. A statement gets at least this much.
-	bitMatrixMinLimit = 64 * bitMatrixFloor
+	// bitMatrixMinRoom is the least room left in an allocation account for
+	// a bit matrix, 64 times its floor. A statement gets at least this much.
+	bitMatrixMinRoom = 64 * bitMatrixFloor
 	// Rows are cut from blocks of 4 KiB, each block twice as large as the
 	// one before up to 1 MiB, so that there are few allocations.
 	firstBlockWords = 512
@@ -97,13 +97,13 @@ type numbering struct {
 	numbers [hashmap.UnitLimit]uint64
 }
 
-// useBitMatrix reports whether the rows of these columns are deduplicated in
-// a bit matrix: two integer columns, on a machine whose integer tables tell
-// values apart exactly, with an allocation account of no limit (0) or at
-// least bitMatrixMinLimit.
-func useBitMatrix(vecs []*vector.Vector, limit uint64) bool {
-	return hashtable.Int64BatchHashExact && (limit == 0 || limit >= bitMatrixMinLimit) &&
-		len(vecs) == 2 && isIntegerKey(vecs[0].GetType().Oid) && isIntegerKey(vecs[1].GetType().Oid)
+// useBitMatrix reports whether the rows of these columns can be deduplicated
+// in a bit matrix: two integer columns, on a machine whose integer tables tell
+// values apart exactly. The operator also needs bitMatrixMinRoom left in its
+// allocation account, if it has one.
+func useBitMatrix(vecs []*vector.Vector) bool {
+	return hashtable.Int64BatchHashExact && len(vecs) == 2 &&
+		isIntegerKey(vecs[0].GetType().Oid) && isIntegerKey(vecs[1].GetType().Oid)
 }
 
 func newBitMatrix(proc *process.Process, ctr *container, vecs []*vector.Vector) (*bitMatrix, error) {
@@ -296,6 +296,11 @@ func (k *bitMatrix) replay(packed *packedKeys) error {
 	}
 	// The rows of each block, so that a block is freed once they are copied,
 	// and the pairs in it.
+	scratch := uint64(len(k.blocks)+1) * (4 + 8 + 4 + 8)
+	if err := k.ctr.directories.ReserveMetadata(k.proc, scratch); err != nil {
+		return err
+	}
+	defer k.ctr.directories.ReleaseMetadata(scratch)
 	starts := make([]int32, len(k.blocks)+1)
 	pairs := make([]int, len(k.blocks))
 	for source, row := range k.rows {

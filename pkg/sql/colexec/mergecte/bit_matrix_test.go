@@ -346,7 +346,7 @@ func TestMergeCTEBitMatrixAllocationAccount(t *testing.T) {
 			require.NoError(t, err)
 			registry, err := mpool.NewAllocationAccountRegistry(4, 2048)
 			require.NoError(t, err)
-			account, err := registry.OpenWithController(bitMatrixMinLimit, budget)
+			account, err := registry.OpenWithController(bitMatrixMinRoom, budget)
 			require.NoError(t, err)
 			op := NewArgument().WithNodeCnt(1).WithDistinct(true)
 			defer op.Release()
@@ -521,7 +521,7 @@ func accountedPairs(t *testing.T, limit uint64, statement int64, matrix bool, ro
 		}
 		if matrix {
 			_, isMatrix := op.ctr.keys.(*bitMatrix)
-			require.Equal(t, limit >= bitMatrixMinLimit, isMatrix)
+			require.Equal(t, limit >= bitMatrixMinRoom, isMatrix)
 		}
 		// Only the keys are kept: the rows are sent.
 		op.ctr.bats = op.ctr.bats[:0]
@@ -531,8 +531,8 @@ func accountedPairs(t *testing.T, limit uint64, statement int64, matrix bool, ro
 	return ok && keys.packed != nil, nil
 }
 
-// An account below bitMatrixMinLimit gets packed keys: pairs (i, i), a row
-// each, fit in a 1 MiB account as packed keys do.
+// An account with less room than bitMatrixMinRoom gets packed keys: pairs
+// (i, i), a row each, fit in a 1 MiB account as packed keys do.
 func TestMergeCTEBitMatrixNeedsLargeAccount(t *testing.T) {
 	needExactHash(t)
 	diagonal := func(start int64) (rows [][2]int64) {
@@ -541,9 +541,54 @@ func TestMergeCTEBitMatrixNeedsLargeAccount(t *testing.T) {
 		}
 		return rows
 	}
-	for _, limit := range []uint64{1 << 20, bitMatrixMinLimit} {
+	for _, limit := range []uint64{1 << 20, bitMatrixMinRoom} {
 		_, err := accountedPairs(t, limit, 256<<20, true, diagonal, 4096)
 		require.NoError(t, err)
+	}
+}
+
+// The room counts what the statement already holds in the account.
+func TestMergeCTEBitMatrixNeedsRoomLeft(t *testing.T) {
+	needExactHash(t)
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+	proc.Base.Lim.Size = 256 << 20
+	budget, err := proc.GetExecutionResourceBudget()
+	require.NoError(t, err)
+	registry, err := mpool.NewAllocationAccountRegistry(4, 2048)
+	require.NoError(t, err)
+	for _, held := range []int{0, 1 << 20} {
+		account, err := registry.OpenWithController(bitMatrixMinRoom, budget)
+		require.NoError(t, err)
+		op := NewArgument().WithNodeCnt(1).WithDistinct(true)
+		require.NoError(t, op.SetAllocationAccount(account))
+		mp, err := op.ctr.allocation.MP(proc)
+		require.NoError(t, err)
+		var other []byte
+		if held > 0 {
+			other, err = mp.Alloc(held, true)
+			require.NoError(t, err)
+		}
+		require.NoError(t, op.Prepare(proc))
+		bat := batch.NewWithSize(2)
+		for c := range bat.Vecs {
+			bat.Vecs[c] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+			appendInteger(t, bat.Vecs[c], 1, false, proc.Mp())
+		}
+		bat.SetRowCount(1)
+		_, err = op.ctr.addBatch(proc, op.OpAnalyzer, bat)
+		require.NoError(t, err)
+		bat.Clean(proc.Mp())
+		_, isMatrix := op.ctr.keys.(*bitMatrix)
+		require.Equal(t, held == 0, isMatrix)
+		if other != nil {
+			mp.Free(other)
+		}
+		op.Reset(proc, false, nil)
+		op.Free(proc, false, nil)
+		require.NoError(t, op.ClearAllocationAccount(account))
+		require.Zero(t, account.Snapshot().Used)
+		op.Release()
 	}
 }
 
