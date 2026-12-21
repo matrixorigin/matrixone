@@ -60,8 +60,10 @@ type container struct {
 	// hashTable holds the rows seen so far. It is created with the first rows,
 	// whose types decide its kind. An integer table does not hold NULL, so
 	// seenNull does.
-	hashTable    hashmap.HashMap
-	seenNull     bool
+	hashTable hashmap.HashMap
+	seenNull  bool
+	// packed replaces hashTable for a key of several integer columns.
+	packed       *packedKeys
 	insertedRows bitmap.Bitmap
 	memory       cteaccount.Accountant
 }
@@ -177,6 +179,10 @@ func (ctr *container) cleanHashTable(mp *mpool.MPool) {
 	ctr.iterator = nil
 	ctr.insertedRows.Free()
 	ctr.seenNull = false
+	if ctr.packed != nil {
+		ctr.packed.free()
+		ctr.packed = nil
+	}
 	if ctr.hashTable != nil {
 		ctr.hashTable.Free()
 		ctr.hashTable = nil

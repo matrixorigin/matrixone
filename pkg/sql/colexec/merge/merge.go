@@ -40,7 +40,6 @@ func (merge *Merge) Prepare(proc *process.Process) error {
 	}
 	if merge.MaterializedSource != nil {
 		merge.ctr.receiver = nil
-		merge.ctr.materializedPosition = 0
 		merge.ctr.materializedReleased = false
 		merge.cleanMaterializedBatch(proc)
 		return nil
@@ -58,7 +57,7 @@ func (merge *Merge) Call(proc *process.Process) (vm.CallResult, error) {
 	analyzer := merge.OpAnalyzer
 	if merge.MaterializedSource != nil {
 		merge.cleanMaterializedBatch(proc)
-		bat, end, err := merge.MaterializedSource.Next(proc.Ctx, merge.MaterializedReaderID, merge.ctr.materializedPosition)
+		bat, end, err := merge.MaterializedSource.NextShared(proc.Ctx, merge.MaterializedReaderID)
 		if err != nil {
 			return vm.CancelResult, err
 		}
@@ -67,7 +66,6 @@ func (merge *Merge) Call(proc *process.Process) (vm.CallResult, error) {
 			result.Status = vm.ExecStop
 			return result, nil
 		}
-		merge.ctr.materializedPosition++
 		merge.ctr.materializedBatch = bat
 		result.Batch = bat
 		return result, nil

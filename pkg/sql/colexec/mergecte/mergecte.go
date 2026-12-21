@@ -225,8 +225,14 @@ func (ctr *container) cacheBatch(
 }
 
 // initHashTable creates the table for rows of the given columns. The table of
-// a single integer is about twice as fast as the one for any row.
+// a single integer is about twice as fast as the one for any row. Several
+// integers skip the encoding as strings.
 func (ctr *container) initHashTable(proc *process.Process, vecs []*vector.Vector) error {
+	if usePackedKeys(vecs) {
+		packed, err := newPackedKeys(proc, ctr)
+		ctr.packed = packed
+		return err
+	}
 	if len(vecs) == 1 && isIntegerKey(vecs[0].GetType().Oid) {
 		hashTable, err := ctr.allocation.NewIntHashMap(proc)
 		if err != nil {
@@ -266,10 +272,22 @@ func (ctr *container) filterInsertedRows(
 	if err := ctr.insertedRows.InitWithSize(int64(count), proc.Mp()); err != nil {
 		return nil, err
 	}
-	if ctr.hashTable == nil {
+	if ctr.hashTable == nil && ctr.packed == nil {
 		if err := ctr.initHashTable(proc, src.Vecs); err != nil {
 			return nil, err
 		}
+	}
+	if ctr.packed != nil {
+		oldSize := ctr.packed.size()
+		for i := 0; i < count; i += hashmap.UnitLimit {
+			if err := ctr.packed.insert(src.Vecs, i, min(count-i, hashmap.UnitLimit), &ctr.insertedRows); err != nil {
+				return nil, err
+			}
+		}
+		if allocated := ctr.packed.size() - oldSize; allocated > 0 {
+			analyzer.Alloc(allocated)
+		}
+		return &ctr.insertedRows, nil
 	}
 	itr := ctr.iterator
 	oldSize := ctr.hashTable.Size()
