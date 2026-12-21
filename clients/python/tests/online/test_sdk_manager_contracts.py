@@ -734,3 +734,28 @@ async def test_pick_matches_native_key_conversion(client, async_client, kind):
     finally:
         for table in (src, dst, native):
             client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async'])
+async def test_pick_uses_stored_key_not_display_text(client, async_client, kind):
+    from datetime import date, datetime, time
+
+    owner = client if kind == 'sync' else async_client
+    for domain, cls, args, key, other in [
+        ('DATE', date, (2025, 1, 2), '2025-01-02', '2025-02-01'),
+        ('DATETIME', datetime, (2025, 1, 2, 3, 4, 5), '2025-01-02 03:04:05', '2025-01-02 03:04:00'),
+        ('TIME', time, (3, 4, 5), '03:04:05', '03:04:00'),
+        ('UUID', uuid.UUID, ('0' * 31 + '1',), str(uuid.UUID(int=1)), str(uuid.UUID(int=2))),
+    ]:
+        display = type('Display', (cls,), {'__str__': lambda self, text=other: text})
+        src, dst = name('src_'), name('dst_')
+        try:
+            for table, value in ((src, 1), (dst, 2)):
+                client.execute(f'CREATE TABLE {table}(k {domain} PRIMARY KEY, v INT)')
+                client.execute(f'INSERT INTO {table} VALUES (?, ?), (?, ?)', (key, value, other, value))
+            await resolve(owner.branch.pick(src, dst, [display(*args)], 'accept'))
+            assert client.execute(f'SELECT v FROM {dst} ORDER BY k = ? DESC', (key,)).rows == [(1,), (2,)]
+        finally:
+            for table in (src, dst):
+                client.execute(f'DROP TABLE IF EXISTS {table}')

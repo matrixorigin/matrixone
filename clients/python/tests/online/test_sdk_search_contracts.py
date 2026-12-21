@@ -279,3 +279,23 @@ async def test_range_search_applies_bound_to_whole_filter(client, async_client, 
             assert rows == [{'id': 3, 'distance': 1.0}, {'id': 2, 'distance': 2.0}]
     finally:
         client.execute(f'DROP TABLE {table}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async'])
+async def test_vector_search_qualified_column_and_integer_limit(client, async_client, kind):
+    import numpy as np
+
+    owner = client if kind == 'sync' else async_client
+    db = client.execute('SELECT DATABASE()').scalar()
+    table = name('vec_')
+    client.execute(f'CREATE TABLE {table}(id INT PRIMARY KEY, v VECF32(2))')
+    try:
+        client.execute(f"INSERT INTO {table} VALUES (1,'[4,0]'),(2,'[1,0]')")
+        for column in ('v', f'{table}.v', f'{db}.{table}.v', f'`{db}`.`{table}`.`v`'):
+            args = (f'{db}.{table}', column, [0, 0])
+            near = await resolve(owner.vector_ops.similarity_search(*args, limit=np.int64(1), select_columns=['id']))
+            within = await resolve(owner.vector_ops.range_search(*args, max_distance=2, select_columns=['id']))
+            assert near == within == [{'id': 2, 'distance': 1.0}]
+    finally:
+        client.execute(f'DROP TABLE IF EXISTS {table}')

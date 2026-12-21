@@ -21,7 +21,10 @@ shared SQL generation logic to eliminate code duplication.
 
 from __future__ import annotations
 
+import operator
 from typing import TYPE_CHECKING, Any, Dict, List, Union
+
+import numpy as np
 
 if TYPE_CHECKING:
     from .sqlalchemy_ext import VectorOpType
@@ -29,7 +32,7 @@ if TYPE_CHECKING:
 
 from ._utils import get_table_name as _extract_table_name
 from .exceptions import QueryError
-from ._sql_literals import sql_literal, sql_object_name, sql_string_token
+from ._sql_literals import identifier_parts, sql_identifier, sql_literal, sql_string_token
 
 
 class _VectorManagerBase:
@@ -150,7 +153,8 @@ class _VectorManagerBase:
         from .sqlalchemy_ext.vector_type import _vector_literal
 
         function = _VectorManagerBase._distance_function(distance_type)
-        column = sql_object_name(vector_column, qualified=True)
+        parts = identifier_parts(vector_column, qualified=True, preserve_quoting=True, max_parts=3)
+        column = '.'.join(sql_identifier(part) for part in parts)
         vector = sql_string_token(_vector_literal(query_vector), context='Vector')
         return f"{function}({column}, {vector})"
 
@@ -166,7 +170,13 @@ class _VectorManagerBase:
     ) -> str:
         """Build SQL for similarity search."""
         columns = ", ".join(select_columns) if select_columns else "*"
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        try:
+            # Before Python 3.10 index() can retain an int subclass and
+            # its custom display format. Use the underlying integer.
+            limit = None if isinstance(limit, (bool, np.bool_)) else int.__int__(operator.index(limit))
+        except TypeError:
+            limit = None
+        if limit is None or limit < 0:
             raise ValueError('limit must be a non-negative integer')
         distance = _VectorManagerBase._distance_sql(vector_column, query_vector, distance_type)
         sql = f"SELECT {columns}, {distance} as distance FROM {table_name}"

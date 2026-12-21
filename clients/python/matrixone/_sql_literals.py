@@ -10,7 +10,7 @@ complete SQL string, so substitutions must respect SQL lexical boundaries.
 import json
 import math
 import re
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from uuid import UUID
 from typing import cast
@@ -174,8 +174,16 @@ def sql_literal(value):
         value = json.dumps(value, default=_json_scalar, allow_nan=False)
     elif isinstance(value, (list, tuple)):
         value = json.dumps(value, separators=(',', ':'), default=_json_scalar, allow_nan=False)
-    elif isinstance(value, (date, time, UUID)):
-        value = str(value)
+    # Call the base encoders directly. A display override can produce a
+    # different, valid key. datetime must precede its base class date.
+    elif isinstance(value, datetime):
+        value = datetime.isoformat(value, ' ')
+    elif isinstance(value, date):
+        value = date.isoformat(value)
+    elif isinstance(value, time):
+        value = time.isoformat(value)
+    elif isinstance(value, UUID):
+        value = UUID.__str__(value)
     if not isinstance(value, str):
         raise TypeError('Unsupported SQL parameter type: %s' % type(value).__name__)
     # A quoted backslash has different meanings across NO_BACKSLASH_ESCAPES.

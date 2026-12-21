@@ -152,3 +152,49 @@ def test_numeric_literals_ignore_display_formatting():
         assert sql_literal(formatted(100)) == sql_literal(scalar(100))
     assert sql_literal(Code.BLUE) == '1'
     assert sql_literal(np.uint64(2**64 - 1)) == str(2**64 - 1)
+
+
+def test_temporal_and_uuid_literals_ignore_display_formatting():
+    from datetime import date, datetime, time, timedelta, timezone
+    from uuid import UUID
+
+    from matrixone._sql_literals import sql_literal
+
+    offset = timezone(timedelta(hours=-3, minutes=-30))
+    for cls, args, expected in [
+        (date, (2025, 1, 2), '2025-01-02'),
+        (datetime, (2025, 1, 2, 3, 4, 5, 123, offset), '2025-01-02 03:04:05.000123-03:30'),
+        (time, (3, 4, 5, 123, offset), '03:04:05.000123-03:30'),
+        (timedelta, (0, -1, 1), '-0:00:00.999999'),
+        (UUID, ('0123456789abcdef0123456789abcdef',), '01234567-89ab-cdef-0123-456789abcdef'),
+    ]:
+        display = type('Display', (cls,), {'__str__': lambda self: 'other'})
+        assert sql_literal(display(*args)) == f"'{expected}'"
+
+
+def test_vector_column_and_limit_boundaries():
+    import numpy as np
+
+    from matrixone.vector_manager import _VectorManagerBase
+
+    def build(column, limit):
+        return _VectorManagerBase._build_similarity_search_sql('db.docs', column, [1, 2], limit, ['id'], None, 'l2')
+
+    class DisplayInt(int):
+        def __format__(self, spec):
+            return '100'
+
+    class Count:
+        def __index__(self):
+            return 1
+
+    for value in (1, np.int64(1), np.uint32(1), DisplayInt(1), Count()):
+        sql = build('db.docs.`v.x`', value)
+        assert 'l2_distance(db.docs.`v.x`,' in sql and sql.endswith(' LIMIT 1')
+    assert build('v', 0).endswith(' LIMIT 0')
+    for invalid in (-1, np.int32(-1), True, np.bool_(True), 1.5, '1', None):
+        with pytest.raises(ValueError, match='limit'):
+            build('v', invalid)
+    for column in ('a.b.c.d', 'a..b', 'db.docs.', 'db.`docs`.'):
+        with pytest.raises(ValueError):
+            build(column, 1)
