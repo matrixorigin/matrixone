@@ -30,6 +30,7 @@ func aesInt320BatchGenHashStates(data *[5]uint64, states *[3]uint64, length int)
 func init() {
 	if cpu.X86.HasAVX {
 		Int64BatchHash = crc32Int64BatchHash
+		Int64BatchHashExact = true
 
 		if cpu.X86.HasAES {
 			BytesBatchGenHashStates = aesBytesBatchGenHashStates
