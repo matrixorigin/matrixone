@@ -53,6 +53,7 @@ func (hashJoin *HashJoin) callAsofBuildLeft(proc *process.Process) (vm.CallResul
 			if ctr.mp == nil && ctr.spillEngine == nil {
 				// The preserved logical left side is empty. No ASOF variant can
 				// produce a row, so the huge logical right side need not be read.
+				hashJoin.probeSkipped = true
 				ctr.state = End
 				continue
 			}

@@ -1472,6 +1472,7 @@ func TestAsofBuildLeftEmptyLeftSkipsRightScan(t *testing.T) {
 	require.Equal(t, vm.ExecStop, result.Status)
 	require.Nil(t, result.Batch)
 	require.Zero(t, probeCalls, "an empty logical left must short-circuit the huge right scan")
+	require.True(t, tc.arg.ProbeSkipped())
 }
 
 func TestAsofBuildLeftRejectsRecursiveProbeBeforeInput(t *testing.T) {

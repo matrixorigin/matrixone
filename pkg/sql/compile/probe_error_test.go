@@ -269,6 +269,9 @@ func TestNewProbeErrors(t *testing.T) {
 	}
 	require.NotNil(t, newProbeErrors(scope(merge.NewArgument(), left, newProbeErrorJoin(true))), "the upper join can skip")
 	require.Nil(t, newProbeErrors(scope(colexec.NewMockOperator(), newProbeErrorJoin(true))), "no receivers")
+	asof := newProbeErrorJoin(true).(*hashjoin.HashJoin)
+	asof.JoinType, asof.AsofBuildLeft = plan.Node_ASOF_LEFT, true
+	require.NotNil(t, newProbeErrors(scope(merge.NewArgument(), asof)), "an ASOF join that builds on its left input can skip")
 	s.LazyPreScopes = true
 	require.Nil(t, newProbeErrors(s))
 	s.LazyPreScopes, s.NodeInfo.Mcpu = false, 2
