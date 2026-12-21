@@ -219,11 +219,11 @@ func (names *sequenceNames) add(name string) {
 	(*names)[name] = struct{}{}
 }
 
-func (reads sequenceNames) observes(writes sequenceNames) bool {
-	if len(reads) == 0 || len(writes) == 0 {
+func (names sequenceNames) observes(writes sequenceNames) bool {
+	if len(names) == 0 || len(writes) == 0 {
 		return false
 	}
-	for name := range reads {
+	for name := range names {
 		if _, ok := writes[name]; ok || name == "" {
 			return true
 		}
