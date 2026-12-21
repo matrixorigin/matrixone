@@ -243,13 +243,13 @@ func TestGroupingKeyFilterEvaluation(t *testing.T) {
 func TestPrimaryKeyGroupingMustEvaluateKeys(t *testing.T) {
 	for _, tc := range []struct {
 		key, suffix, aggregate, predicate string
-		group                             bool
+		group, publish                    bool
 	}{
-		{"n_nationkey", "", "count(*)", "k = 2", false},
-		{"n_nationkey", " limit 1", "count(*)", "k = 2", true},
-		{"n_regionkey", "", "count(*)", "k = 2", true},
-		{"n_nationkey", "", "count(*)", "x = currval('s')", true},
-		{"n_nationkey", "", "max(if(x = lastval(), k, 0))", "k = 2", true},
+		{"n_nationkey", "", "count(*)", "k = 2", false, false},
+		{"n_nationkey", " limit 1", "count(*)", "k = 2", true, false},
+		{"n_regionkey", "", "count(*)", "k = 2", true, false},
+		{"n_nationkey", "", "count(*)", "x = currval('s')", false, true},
+		{"n_nationkey", "", "max(if(x = lastval(), k, 0))", "k = 2", false, true},
 	} {
 		stmt := "select " + tc.aggregate + " from (select distinct " + tc.key + " k, nextval('s') x from nation" + tc.suffix + ") d where " + tc.predicate
 		p, err := runOneStmt(NewMockOptimizer(true), t, stmt)
@@ -260,6 +260,7 @@ func TestPrimaryKeyGroupingMustEvaluateKeys(t *testing.T) {
 		for {
 			if containsFilterFunction(n.ProjectList, "nextval") || containsFilterFunction(n.GroupBy, "nextval") {
 				evaluations++
+				require.Equal(t, tc.publish, n.ExtraOptions == SequencePublication, stmt)
 				require.Equal(t, tc.group, n.NodeType == plan.Node_AGG, stmt)
 			}
 			if len(n.Children) == 0 {

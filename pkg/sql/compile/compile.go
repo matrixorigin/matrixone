@@ -1420,6 +1420,11 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
 		ss = c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, ss)))
+		if node.NodeType == plan.Node_PROJECT && node.ExtraOptions == plan2.SequencePublication {
+			source := materialized.NewSource(1)
+			source.RequireCompletionOf([]*materialized.Source{source})
+			ss = c.materializeInput(ss, source)
+		}
 		return ss, nil
 	case plan.Node_AGG:
 		ss, err = c.compilePlanScope(step, node.Children[0], nodes)
@@ -8135,4 +8140,29 @@ func (c *Compile) isCCPRTaskTransaction() bool {
 		}
 	}
 	return false
+}
+
+// materializeInput merges producers into one local, spillable source. The
+// caller defines which producers must finish before its reader may start.
+func (c *Compile) materializeInput(ss []*Scope, source *materialized.Source) []*Scope {
+	if c.materializedSources == nil {
+		c.materializedSources = make(map[int32]*materialized.Source)
+	}
+	// CTE step IDs are below this range. Vector sources use negative IDs.
+	key := int32(len(c.pn.GetQuery().Steps) + len(c.materializedSources))
+	c.materializedSources[key] = source
+	producer := c.newMergeScope(c.groupShuffleBucketsByCNIfNeeded(ss))
+	dispatch := constructDispatchLocal(true, true, false, false, nil)
+	dispatch.MaterializedSource = source
+	dispatch.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	producer.setRootOperator(dispatch)
+	consumer := c.newEmptyMergeScope()
+	consumer.Proc = c.proc.NewNoContextChildProc(0)
+	consumer.PreScopes = []*Scope{producer}
+	reader := merge.NewArgument().WithSinkScan(true)
+	reader.MaterializedSource = source
+	reader.MaterializedReaderID = 0
+	reader.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	consumer.setRootOperator(reader)
+	return []*Scope{consumer}
 }

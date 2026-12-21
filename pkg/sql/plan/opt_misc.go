@@ -1290,6 +1290,20 @@ func (builder *QueryBuilder) rewriteEffectlessAggToProject(rootID int32) {
 	visit(rootID, -1)
 }
 
+// SequencePublication marks unique grouping keys that must finish before
+// any consumer observes the session sequence state.
+const SequencePublication = "sequence_publication"
+
+func containsSequenceWrite(e *plan.Expr) bool {
+	if fn := e.GetF().GetFunc(); fn != nil {
+		id, _ := function.DecodeOverloadID(fn.Obj)
+		if id == function.NEXTVAL || id == function.SETVAL {
+			return true
+		}
+	}
+	return slices.ContainsFunc(scalarExprChildren(e), containsSequenceWrite)
+}
+
 func (builder *QueryBuilder) projectUniqueGroups(id, drainRoot int32, single func(int32) bool) {
 	node := builder.qry.Nodes[id]
 	if len(node.Children) != 1 || len(node.BindingTags) < 2 || node.AggList != nil || node.ProjectList != nil || node.FilterList != nil ||
@@ -1329,6 +1343,7 @@ func (builder *QueryBuilder) projectUniqueGroups(id, drainRoot int32, single fun
 		// Full consumption alone is insufficient. A streaming projection
 		// exposes each batch before later keys run. A volatile consumer
 		// (e.g. CURRVAL after NEXTVAL) can observe that difference.
+		publish := false
 		for cur := drainRoot; ; cur = builder.qry.Nodes[cur].Children[0] {
 			if !single(cur) {
 				return
@@ -1336,9 +1351,13 @@ func (builder *QueryBuilder) projectUniqueGroups(id, drainRoot int32, single fun
 			if cur == id {
 				break
 			}
-			if hasVolatileGroupingConsumer(builder.qry.Nodes[cur]) {
+			publish = publish || hasVolatileGroupingConsumer(builder.qry.Nodes[cur])
+		}
+		if publish {
+			if node.ExtraOptions != "" || !slices.ContainsFunc(node.GroupBy, containsSequenceWrite) {
 				return
 			}
+			node.ExtraOptions = SequencePublication
 		}
 		if builder.groupingProjections == nil {
 			builder.groupingProjections = make(map[*plan.Node]bool)
