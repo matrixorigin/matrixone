@@ -3667,6 +3667,9 @@ func foreignKeyTypesCanMatch(child, parent plan.Type, selfReference bool) bool {
 	if child.Id != parent.Id {
 		return true
 	}
+	if selfReference {
+		return true
+	}
 	oid := types.T(child.Id)
 	if oid == types.T_time {
 		// Precisions 0, 1–2, 3–4 and 5–6 use 0, 1, 2 and 3 fractional bytes.
@@ -3674,7 +3677,7 @@ func foreignKeyTypesCanMatch(child, parent plan.Type, selfReference bool) bool {
 	}
 	// Legacy self FKs can reach row-level validation with the physical table ID.
 	// Keep the existing numeric DECIMAL comparison for those checks.
-	if selfReference || !oid.IsDecimal() || child.Width == parent.Width && child.Scale == parent.Scale {
+	if !oid.IsDecimal() || child.Width == parent.Width && child.Scale == parent.Scale {
 		return true
 	}
 	childBytes, parentBytes := mysqlDecimalPackedBytes(child), mysqlDecimalPackedBytes(parent)

@@ -2168,3 +2168,11 @@ func TestForeignKeyDecimalTypesCanMatch(t *testing.T) {
 		})
 	}
 }
+
+func TestForeignKeySelfReferenceCanMatchDifferentPackedWidths(t *testing.T) {
+	child := plan.Type{Id: int32(types.T_time), Scale: 3}
+	parent := plan.Type{Id: int32(types.T_time), Scale: 0}
+
+	require.True(t, foreignKeyTypesCanMatch(child, parent, true))
+	require.False(t, foreignKeyTypesCanMatch(child, parent, false))
+}
