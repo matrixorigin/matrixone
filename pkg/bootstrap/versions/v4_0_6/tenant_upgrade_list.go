@@ -40,6 +40,23 @@ var tenantUpgEntries = []versions.UpgradeEntry{
 	populateInformationSchemaCollations(),
 	informationSchemaView("COLLATION_CHARACTER_SET_APPLICABILITY", sysview.InformationSchemaCollationCharacterSetApplicabilityDDL),
 	informationSchemaView("COLUMN_STATISTICS", sysview.InformationSchemaColumnStatisticsDDL),
+	upgradeInformationSchemaColumns(),
+}
+
+// Refresh COLUMNS for tenants that already completed the previous v4.0.6 offset.
+func upgradeInformationSchemaColumns() versions.UpgradeEntry {
+	ddl := sysview.InformationSchemaColumnsDeclaredMetadataDDL()
+	return versions.UpgradeEntry{
+		Schema:    sysview.InformationDBConst,
+		TableName: "COLUMNS",
+		UpgType:   versions.MODIFY_VIEW,
+		PreSql:    "DROP VIEW IF EXISTS information_schema.COLUMNS;",
+		UpgSql:    ddl,
+		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
+			exists, definition, err := versions.CheckViewDefinition(txn, accountID, sysview.InformationDBConst, "columns")
+			return exists && definition == ddl, err
+		},
+	}
 }
 
 func upgradeStatisticsPrefixSubPartView() versions.UpgradeEntry {

@@ -84,7 +84,7 @@ func queryPublicationMetadataSQL(view string, def *TableDef) string {
 		fields["ORDINAL_POSITION"] = "cast(ord as int)"
 		fields["IS_NULLABLE"] = "if(is_required=1,'NO','YES')"
 		columnType := queryPublicationColumnTypeSQL("type_bin", "members")
-		fields["DATA_TYPE"] = "split_part(split_part(upper(" + columnType + "),' SRID ',1),'(',1)"
+		fields["DATA_TYPE"] = "lower(split_part(split_part(upper(" + columnType + "),' SRID ',1),'(',1))"
 		fields["COLUMN_TYPE"] = columnType
 		fields["SRS_ID"] = "(case when upper(mo_show_visible_bin(type_bin,3)) like '% SRID %' " +
 			"then cast(split_part(upper(mo_show_visible_bin(type_bin,3)), ' SRID ', 2) as bigint) else NULL end)"

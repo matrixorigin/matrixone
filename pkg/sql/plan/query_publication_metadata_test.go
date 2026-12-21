@@ -177,17 +177,17 @@ func TestQueryPublicationColumnTypeMetadata(t *testing.T) {
 		collation                           uint32
 	}{
 		{name: "empty SET member", typ: types.T_uint64.ToType(), collation: types.EnumCollationUTF8Bin,
-			dataType: "SET", columnType: "SET('')"},
+			dataType: "set", columnType: "SET('')"},
 		{name: "legacy SET", typ: types.T_uint64.ToType(), members: "red,green",
-			dataType: "SET", columnType: "SET('red','green')"},
+			dataType: "set", columnType: "SET('red','green')"},
 		{name: "unsigned integer", typ: types.New(types.T_uint64, 64, 0),
-			dataType: "BIGINT UNSIGNED", columnType: "BIGINT UNSIGNED(64)"},
+			dataType: "bigint unsigned", columnType: "BIGINT UNSIGNED(64)"},
 		{name: "empty ENUM member", typ: types.T_enum.ToType(),
-			dataType: "ENUM", columnType: "ENUM('')"},
+			dataType: "enum", columnType: "ENUM('')"},
 		{name: "geometry", typ: types.T_geometry.ToType(), members: "POINT;SRID=4326",
-			dataType: "POINT", columnType: "POINT SRID 4326"},
+			dataType: "point", columnType: "POINT SRID 4326"},
 		{name: "JSON array", typ: types.T_json.ToType(), members: "array(varchar(20))",
-			dataType: "ARRAY", columnType: "array(varchar(20))"},
+			dataType: "array", columnType: "array(varchar(20))"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.typ.SetEnumCollation(tc.collation)
