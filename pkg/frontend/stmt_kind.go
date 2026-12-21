@@ -16,6 +16,8 @@ package frontend
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -236,7 +238,11 @@ func statementCanBeExecutedInUncommittedTransaction(
 		//}
 		return true, nil
 	case *tree.AlterTable:
-		if isSequenceAlterTableRename(ses, st) {
+		sequenceRename, err := isSequenceAlterTableRename(ctx, ses, st)
+		if err != nil {
+			return false, err
+		}
+		if sequenceRename {
 			return false, moerr.NewNotSupported(ctx, "ALTER TABLE RENAME in an active transaction")
 		}
 		return true, nil
@@ -390,21 +396,64 @@ func isAlterTableRename(stmt *tree.AlterTable) bool {
 	return false
 }
 
-func isSequenceAlterTableRename(ses FeSession, stmt *tree.AlterTable) bool {
+func isSequenceAlterTableRename(ctx context.Context, ses FeSession, stmt *tree.AlterTable) (bool, error) {
 	if ses == nil || !isAlterTableRename(stmt) || stmt.Table == nil {
-		return false
+		return false, nil
 	}
 
-	tcc := ses.GetTxnCompileCtx()
-	if tcc == nil {
-		return false
-	}
 	database := string(stmt.Table.Schema())
 	if database == "" {
-		database = tcc.DefaultDatabase()
+		if tcc := ses.GetTxnCompileCtx(); tcc != nil {
+			database = tcc.DefaultDatabase()
+		} else {
+			database = ses.GetDatabaseName()
+		}
 	}
-	_, tableDef, err := tcc.Resolve(database, string(stmt.Table.Name()), nil, nil)
-	return err == nil && tableDef != nil && tableDef.TableType == catalog.SystemSequenceRel
+	if database == "" {
+		return false, nil
+	}
+
+	if handler := ses.GetTxnHandler(); handler != nil && handler.GetTxn() != nil {
+		tcc := ses.GetTxnCompileCtx()
+		if tcc == nil {
+			return false, moerr.NewInternalError(ctx, "missing compiler context for sequence rename admission")
+		}
+		_, tableDef, err := tcc.Resolve(database, string(stmt.Table.Name()), nil, nil)
+		if err != nil {
+			return false, err
+		}
+		return tableDef != nil && tableDef.TableType == catalog.SystemSequenceRel, nil
+	}
+
+	// The first statement with autocommit disabled has no transaction operator
+	// yet. Resolve the existing relation through a read-only background executor
+	// instead of asking the transaction compiler context to use a nil operator.
+	bh := ses.GetBackgroundExec(ctx)
+	if bh == nil {
+		return false, moerr.NewInternalError(ctx, "missing background executor for sequence rename admission")
+	}
+	defer bh.Close()
+	bh.ClearExecResultSet()
+	query := fmt.Sprintf(
+		"SELECT relkind FROM mo_catalog.mo_tables WHERE reldatabase = '%s' AND relname = '%s' LIMIT 1",
+		strings.ReplaceAll(database, "'", "''"),
+		strings.ReplaceAll(string(stmt.Table.Name()), "'", "''"),
+	)
+	if err := bh.Exec(ctx, query); err != nil {
+		return false, err
+	}
+	results, err := getResultSet(ctx, bh)
+	if err != nil {
+		return false, err
+	}
+	if len(results) == 0 || results[0].GetRowCount() == 0 {
+		return false, nil
+	}
+	relKind, err := results[0].GetString(ctx, 0, 0)
+	if err != nil {
+		return false, err
+	}
+	return relKind == catalog.SystemSequenceRel, nil
 }
 
 func preparedSQLCanBeExecutedInUncommittedTransaction(

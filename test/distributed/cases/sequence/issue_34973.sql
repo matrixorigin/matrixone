@@ -15,6 +15,43 @@ select nextval('rn_first');
 rollback;
 set autocommit = 1;
 
+-- Prepared statements must use the database captured at PREPARE time, not the
+-- database active when EXECUTE starts.
+drop database if exists issue34973_prepare_a;
+drop database if exists issue34973_prepare_b;
+create database issue34973_prepare_a;
+create database issue34973_prepare_b;
+use issue34973_prepare_a;
+create sequence prepared_name as bigint increment by 1 start with 1 no cycle;
+prepare prepared_sequence_rename from 'alter table prepared_name rename to prepared_name_new';
+use issue34973_prepare_b;
+create table prepared_name (id int);
+set autocommit = 0;
+-- @regex("^not supported: ALTER TABLE RENAME in an active transaction$", true)
+execute prepared_sequence_rename;
+rollback;
+set autocommit = 1;
+deallocate prepare prepared_sequence_rename;
+use issue34973_prepare_a;
+select nextval('prepared_name');
+
+use issue34973_prepare_a;
+create table prepared_ordinary (id int);
+prepare prepared_ordinary_rename from 'alter table prepared_ordinary rename to prepared_ordinary_new';
+use issue34973_prepare_b;
+create sequence prepared_ordinary as bigint increment by 1 start with 1 no cycle;
+set autocommit = 0;
+execute prepared_ordinary_rename;
+commit;
+set autocommit = 1;
+deallocate prepare prepared_ordinary_rename;
+use issue34973_prepare_a;
+select * from prepared_ordinary_new;
+drop table prepared_ordinary_new;
+drop database issue34973_prepare_a;
+drop database issue34973_prepare_b;
+use issue34973_seq_rename;
+
 begin;
 -- Keep sequence allocation semantics consistent with ALTER SEQUENCE.
 -- @regex("^not supported: ALTER TABLE RENAME in an active transaction$", true)
