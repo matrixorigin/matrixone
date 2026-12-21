@@ -22,15 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
 )
 
-var rewriteDataFilesControlOptions = map[string]struct{}{
-	"ref":             {},
-	"ref_type":        {},
-	"allow_tag_move":  {},
-	"snapshot_before": {},
-	"idempotency_key": {},
-	"job_id":          {},
-}
-
 type RewriteDataFilesPlanner struct {
 	Catalog api.CatalogRequest
 	Loader  MaintenanceTableMetadataLoader
@@ -96,7 +87,7 @@ func rewriteDataFilesPayload(options map[string]string, snapshot api.Snapshot) m
 		if normalizedKey == "" {
 			continue
 		}
-		if _, skip := rewriteDataFilesControlOptions[normalizedKey]; skip {
+		if _, skip := maintenanceControlOptions[normalizedKey]; skip {
 			continue
 		}
 		if strings.TrimSpace(value) == "" {

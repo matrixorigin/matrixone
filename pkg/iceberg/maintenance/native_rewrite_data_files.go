@@ -620,6 +620,15 @@ func parseRewriteDataFilesSelectionOptions(options map[string]string) (rewriteDa
 		minInputFiles:       defaultRewriteDataFilesMinInputFiles,
 		maxRewriteBytes:     defaultRewriteDataFilesMaxRewriteBytes,
 	}
+	for key := range options {
+		switch key {
+		case "target_file_size", "min_input_files", "max_group_size", "max_rewrite_bytes":
+			continue
+		}
+		if _, control := maintenanceControlOptions[key]; !control {
+			return out, unknownMaintenanceOption(OperationRewriteDataFiles, key)
+		}
+	}
 	if value, ok, err := UintOption(options, "target_file_size"); err != nil {
 		return out, err
 	} else if ok {

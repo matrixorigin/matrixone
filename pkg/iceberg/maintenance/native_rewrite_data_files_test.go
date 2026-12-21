@@ -533,7 +533,7 @@ func TestNativeRewriteDataFilesPlannerReturnsNoOpWhenNoCandidateGroups(t *testin
 	meta := expireMetadata(4)
 	called := false
 
-	plan, err := (NativeRewriteDataFilesPlanner{
+	planner := NativeRewriteDataFilesPlanner{
 		Catalog: api.CatalogRequest{Catalog: model.Catalog{AccountID: 7, CatalogID: 42}},
 		Loader:  MaintenanceTableMetadataLoaderFunc(func(ctx context.Context, req Request) (*api.TableMetadata, error) { return meta, nil }),
 		Selector: RewriteDataFilesSelector{ObjectReader: fakeRewriteManifestObjectReader{
@@ -544,10 +544,18 @@ func TestNativeRewriteDataFilesPlannerReturnsNoOpWhenNoCandidateGroups(t *testin
 			called = true
 			return nil, nil
 		}),
-	}).BuildMaintenanceCommit(context.Background(), rewriteDataFilesRequest("ref=main,target_file_size=100,min_input_files=2"))
+	}
+	const selectionOptions = "Ref=main,Target_File_Size=100,Min_Input_Files=2"
+	plan, err := planner.BuildMaintenanceCommit(t.Context(), rewriteDataFilesRequest(selectionOptions))
 	require.NoError(t, err)
 	require.True(t, plan.NoOp)
 	require.Equal(t, int64(4), plan.NoOpSnapshotID)
+	require.False(t, called)
+
+	plan, err = planner.BuildMaintenanceCommit(t.Context(), rewriteDataFilesRequest(selectionOptions+",Flavor=Compaction"))
+	require.ErrorContains(t, err, "option=flavor")
+	require.Equal(t, string(api.ErrConfigInvalid), api.ErrorCategory(err))
+	require.Nil(t, plan)
 	require.False(t, called)
 }
 
@@ -956,6 +964,18 @@ func TestRewriteDataFilesSelectorValidatesOptionsAndManifestList(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "must not exceed max_rewrite_bytes")
+}
+
+func TestRewriteDataFilesSelectionOptionsFromCall(t *testing.T) {
+	req := rewriteDataFilesRequest("Target_File_Size=100,MIN_INPUT_FILES=3,Max_Group_Size=500,Max_Rewrite_Bytes=1000")
+	options, err := parseRewriteDataFilesSelectionOptions(req.Options)
+	require.NoError(t, err)
+	require.Equal(t, rewriteDataFilesSelectionOptions{
+		targetFileSizeBytes: 100,
+		minInputFiles:       3,
+		maxGroupSizeBytes:   500,
+		maxRewriteBytes:     1000,
+	}, options)
 }
 
 func TestRewriteDataFilesPartitionScopeCanonicalization(t *testing.T) {

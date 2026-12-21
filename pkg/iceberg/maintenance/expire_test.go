@@ -56,6 +56,50 @@ func TestExpireSnapshotsPlannerBuildsCommitPlan(t *testing.T) {
 	require.Equal(t, "3", plan.Attempt.Summary["retain-last"])
 }
 
+func TestExpireSnapshotsPlannerHonorsCaseInsensitiveOptions(t *testing.T) {
+	planner := ExpireSnapshotsPlanner{
+		Loader: MaintenanceTableMetadataLoaderFunc(func(context.Context, Request) (*api.TableMetadata, error) {
+			return expireMetadata(4), nil
+		}),
+		Now:               func() time.Time { return time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC) },
+		DefaultRetainLast: 3,
+	}
+	for _, tc := range []struct {
+		name, options string
+		wantNoOp      bool
+		wantError     bool
+	}{
+		{name: "default", options: "older_than=2026-01-04"},
+		{name: "mixed_case_cutoff", options: "Older_Than=2026-01-04,Retain_Last="},
+		{name: "lowercase_retain_four", options: "older_than=2026-01-04,retain_last=4", wantNoOp: true},
+		{name: "mixed_case_retain_four", options: "older_than=2026-01-04,Retain_Last=4", wantNoOp: true},
+		{name: "lowercase_below_minimum", options: "older_than=2026-01-04,retain_last=2", wantError: true},
+		{name: "mixed_case_below_minimum", options: "older_than=2026-01-04,Retain_Last=2", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := planner.BuildMaintenanceCommit(t.Context(), expireRequest(tc.options))
+			if tc.wantError {
+				require.ErrorContains(t, err, "lower than table retention policy")
+				require.Equal(t, string(api.ErrConfigInvalid), api.ErrorCategory(err))
+				require.Nil(t, plan)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantNoOp, plan.NoOp)
+			if tc.wantNoOp {
+				require.Equal(t, int64(4), plan.NoOpSnapshotID)
+				require.Zero(t, plan.RemovedFileCount)
+				require.Nil(t, plan.Attempt)
+				return
+			}
+			require.NotNil(t, plan.Attempt)
+			require.Len(t, plan.Attempt.Updates, 1)
+			require.Equal(t, "remove-snapshots", plan.Attempt.Updates[0].Type)
+			require.Equal(t, []int64{1}, plan.Attempt.Updates[0].SnapshotIDs)
+		})
+	}
+}
+
 func TestExpireSnapshotsPlannerProtectsRefsAndRetainLast(t *testing.T) {
 	current := int64(4)
 	meta := expireMetadata(current)

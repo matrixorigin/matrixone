@@ -138,8 +138,12 @@ func (e ProcedureExecutor) Execute(ctx context.Context, req ProcedureExecutionRe
 }
 
 func buildDispatchRequest(req ProcedureExecutionRequest, catalog ProcedureCatalogResolution, access ProcedureCatalogAccess) (Request, error) {
-	idempotencyKey := strings.TrimSpace(req.Parsed.Options["idempotency_key"])
-	jobID := strings.TrimSpace(req.Parsed.Options["job_id"])
+	options, err := normalizeProcedureOptions(req.Parsed.Operation, req.Parsed.Options)
+	if err != nil {
+		return Request{}, err
+	}
+	idempotencyKey := strings.TrimSpace(options["idempotency_key"])
+	jobID := strings.TrimSpace(options["job_id"])
 	if idempotencyKey == "" {
 		idempotencyKey = jobID
 	}
@@ -151,9 +155,6 @@ func buildDispatchRequest(req ProcedureExecutionRequest, catalog ProcedureCatalo
 			"target": req.Parsed.Target,
 		})
 	}
-	targetRef := TargetRef(req.Parsed.Options)
-	targetRefType := strings.TrimSpace(req.Parsed.Options["ref_type"])
-	allowTagMove := req.AllowTagMove || boolOption(req.Parsed.Options, "allow_tag_move")
 	return Request{
 		AccountID:           req.AccountID,
 		RoleID:              req.RoleID,
@@ -164,15 +165,15 @@ func buildDispatchRequest(req ProcedureExecutionRequest, catalog ProcedureCatalo
 		ResidencyPolicies:   append([]model.ResidencyPolicy(nil), access.ResidencyPolicies...),
 		Namespace:           req.Parsed.TargetID.Namespace,
 		Table:               req.Parsed.TargetID.Table,
-		TargetRef:           targetRef,
-		TargetRefType:       targetRefType,
-		AllowTagMove:        allowTagMove,
+		TargetRef:           TargetRef(options),
+		TargetRefType:       strings.TrimSpace(options["ref_type"]),
+		AllowTagMove:        req.AllowTagMove || boolOption(options, "allow_tag_move"),
 		CatalogCapabilities: catalog.Capabilities,
-		SnapshotBefore:      strings.TrimSpace(req.Parsed.Options["snapshot_before"]),
+		SnapshotBefore:      strings.TrimSpace(options["snapshot_before"]),
 		JobID:               jobID,
 		IdempotencyKey:      idempotencyKey,
 		Operation:           req.Parsed.Operation,
-		Options:             api.CloneNonEmptyMap(req.Parsed.Options),
+		Options:             options,
 	}, nil
 }
 

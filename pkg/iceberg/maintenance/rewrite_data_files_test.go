@@ -27,7 +27,7 @@ import (
 func TestRewriteDataFilesPlannerBuildsCatalogCommitAction(t *testing.T) {
 	current := int64(4)
 	meta := expireMetadata(current)
-	req := rewriteDataFilesRequest("ref=main,target_file_size=268435456,idempotency_key=ignored-control")
+	req := rewriteDataFilesRequest("Ref=main,Target_File_Size=268435456,Idempotency_Key=ignored-control,Flavor=Compaction")
 	req.IdempotencyKey = "idem-1"
 	plan, err := (RewriteDataFilesPlanner{
 		Catalog: api.CatalogRequest{Catalog: model.Catalog{AccountID: 7, CatalogID: 42}},
@@ -41,9 +41,12 @@ func TestRewriteDataFilesPlannerBuildsCatalogCommitAction(t *testing.T) {
 	require.Len(t, plan.Attempt.Updates, 2)
 	require.Equal(t, "rewrite-data-files", plan.Attempt.Updates[0].Type)
 	require.Equal(t, "s3://warehouse/orders/metadata/snap-4.avro", plan.Attempt.Updates[0].FilePath)
-	require.Equal(t, "4", plan.Attempt.Updates[0].Payload["snapshot_id"])
-	require.Equal(t, "268435456", plan.Attempt.Updates[0].Payload["target_file_size"])
-	require.NotContains(t, plan.Attempt.Updates[0].Payload, "idempotency_key")
+	require.Equal(t, map[string]string{
+		"snapshot_id":      "4",
+		"manifest_list":    "s3://warehouse/orders/metadata/snap-4.avro",
+		"target_file_size": "268435456",
+		"flavor":           "Compaction",
+	}, plan.Attempt.Updates[0].Payload)
 	require.Equal(t, "set-snapshot-summary", plan.Attempt.Updates[1].Type)
 	require.Equal(t, "replace", plan.Attempt.Summary["operation"])
 }
