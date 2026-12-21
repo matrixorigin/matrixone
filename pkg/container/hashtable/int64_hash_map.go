@@ -251,19 +251,7 @@ func (ht *Int64HashMap) InsertHashes(zValues []int64, hashes, values []uint64) e
 	if len(hashes) == 0 {
 		return nil
 	}
-	additional := len(hashes)
-	if ht.loadScale > 1 &&
-		scaledResizeNeeded(ht.elemCnt, uint64(additional), ht.cellCnt, intCellSize, ht.loadScale) {
-		// A table with a load scale grows only for the keys it lacks: it
-		// may be past its load limit, see fitsWithoutGrowth.
-		additional = 0
-		for i, hash := range hashes {
-			if (zValues == nil || zValues[i] != 0) && ht.findCell(hash).Mapped == 0 {
-				additional++
-			}
-		}
-	}
-	if err := ht.ResizeOnDemand(additional); err != nil {
+	if err := ht.ResizeOnDemand(len(hashes)); err != nil {
 		return err
 	}
 	if len(ht.cells) > 1 {
@@ -690,11 +678,7 @@ func (ht *Int64HashMap) ResizeOnDemand(cnt int) error {
 	if !scaledResizeNeeded(ht.elemCnt, additional, ht.cellCnt, intCellSize, ht.loadScale) {
 		return nil
 	}
-	err := ht.resizeOnDemand(additional)
-	if err != nil && fitsWithoutGrowth(ht.loadScale, ht.elemCnt, additional, ht.cellCnt) {
-		return nil
-	}
-	return err
+	return ht.resizeOnDemand(additional)
 }
 
 func (ht *Int64HashMap) resizeOnDemand(additional uint64) error {
