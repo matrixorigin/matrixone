@@ -140,6 +140,7 @@ const (
 
 type Session struct {
 	feSessionImpl
+	showFields atomic.Uint64
 
 	logger     *log.MOLogger
 	logLevel   zapcore.Level

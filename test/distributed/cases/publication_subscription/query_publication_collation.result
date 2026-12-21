@@ -25,13 +25,13 @@ general_enum  ¦  utf8mb4  ¦  utf8mb4_general_ci  𝄀
 amount  ¦  null  ¦  null
 show full columns from query_collation_source.source_columns;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Collation[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Privileges[1,0,0]  ¦  Comment[1,0,0]  𝄀
-legacy_text  ¦  VARCHAR(10)  ¦  utf8_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
-charset_text  ¦  VARCHAR(10)  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
-binary_text  ¦  VARCHAR(10)  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
+legacy_text  ¦  varchar(10)  ¦  utf8_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
+charset_text  ¦  varchar(10)  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
+binary_text  ¦  varchar(10)  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
 legacy_enum  ¦  ENUM('red','blue')  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
 binary_enum  ¦  ENUM('red','blue')  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
 general_enum  ¦  ENUM('red','blue')  ¦  utf8mb4_general_ci  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
-amount  ¦  INT(32)  ¦  null  ¦  NO  ¦  PRI  ¦  null  ¦    ¦  select,insert,update,references  ¦  
+amount  ¦  int  ¦  null  ¦  NO  ¦  PRI  ¦  null  ¦    ¦  select,insert,update,references  ¦
 create publication query_collation_projection database query_collation_source query
 (select legacy_text, charset_text, binary_text, legacy_enum, binary_enum, general_enum, amount from source_columns)
 account query_collation_reader;

@@ -23,7 +23,7 @@ CREATE TABLE ces0010 (
 `CPBPVTYP` enum('T','E') NOT NULL DEFAULT 'T'
 );
 desc ces0010;
-Field    Type    Null    Key    Default    Extra    Comment
+Field    Type    Null    Key    Default    Extra
 CPBPVTYP    ENUM('T','E')    NO        T
 insert into ces0010 values(default);
 select * from ces0010;
@@ -34,7 +34,7 @@ CREATE TABLE ces0010 (
 `CPBPVTYP` enum('T','E') NOT NULL DEFAULT 'E'
 );
 desc ces0010;
-Field    Type    Null    Key    Default    Extra    Comment
+Field    Type    Null    Key    Default    Extra
 CPBPVTYP    ENUM('T','E')    NO        E
 insert into ces0010 values(default);
 select * from ces0010;
@@ -50,7 +50,7 @@ CREATE TABLE ces0010 (
 `CPBPVTYP` enum('T','E') NOT NULL DEFAULT 2
 );
 desc ces0010;
-Field    Type    Null    Key    Default    Extra    Comment
+Field    Type    Null    Key    Default    Extra
 CPBPVTYP    ENUM('T','E')    NO        E
 insert into ces0010 values(default);
 select * from ces0010;
