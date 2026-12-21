@@ -183,18 +183,23 @@ func TestIvfL2UpperBoundPlan(t *testing.T) {
 		wantBudget   uint64
 		readerBound  bool
 		dynamicPage  bool
+		sequence     bool
 		probes       int64
 		width        int32
 		rows         float64
 		wantSearch   bool
 	}{
 		{name: "PRE wide vectors", mode: "pre", quantization: "implicit", width: 1024, rows: 16384, strict: true, wantSearch: true, wantBudget: 4},
+		{name: "PRE sequence before pagination", mode: "pre", quantization: "implicit", width: 1024, rows: 16384, sequence: true},
 		{name: "PRE runtime bound", mode: "pre", quantization: "implicit", width: 1024, rows: 16384, runtimeBound: true},
 		{name: "PRE near-exhaustive", mode: "pre", quantization: "implicit", width: 1024, rows: 16384, probes: 15},
 		{name: "PRE narrow vectors", mode: "pre", quantization: "implicit", width: 128, rows: 16384},
 		{name: "PRE small scan", mode: "pre", quantization: "implicit", width: 1024, rows: 100},
 		{name: "PRE lower bound", mode: "pre", quantization: "implicit", width: 1024, rows: 16384, lower: true},
-		{name: "PRE large window", mode: "pre", quantization: "implicit", width: 1024, rows: 16384, offset: 148},
+		{name: "PRE window 150", mode: "pre", quantization: "implicit", width: 1024, rows: 16384, offset: 147, wantSearch: true, wantBudget: 150},
+		{name: "PRE window 151", mode: "pre", quantization: "implicit", width: 1024, rows: 16384, offset: 148, wantSearch: true, wantBudget: 151, readerBound: true},
+		{name: "PRE deep strict bound", mode: "pre", quantization: "implicit", width: 1024, rows: 16384, offset: 100000, strict: true, wantSearch: true, wantBudget: 100003, readerBound: true},
+		{name: "PRE dynamic offset", mode: "pre", quantization: "implicit", width: 1024, rows: 16384, offset: 148, dynamicPage: true},
 		{name: "inclusive upper bound", wantSearch: true},
 		{name: "exclusive upper bound", strict: true, wantSearch: true},
 		{name: "ordinary upper bound on implicit F32", mode: "ordinary", quantization: "implicit", strict: true, wantSearch: true},
@@ -300,6 +305,16 @@ func TestIvfL2UpperBoundPlan(t *testing.T) {
 				ctx.projNode.ProjectList = append(ctx.projNode.ProjectList, DeepCopyExpr(ctx.orderExpr))
 			}
 
+			if mode == "pre" {
+				sibling := GetColExpr(scan.TableDef.Cols[0].Typ, scan.BindingTags[0], 0)
+				if tc.sequence {
+					sibling, err = BindFuncExprImplByPlanExpr(t.Context(), "nextval", []*pb.Expr{MakePlan2StringConstExprWithType("s")})
+					require.NoError(t, err)
+				}
+				ctx.childNode.ProjectList = append(ctx.childNode.ProjectList, sibling)
+				ctx.projNode.ProjectList = append(ctx.projNode.ProjectList, GetColExpr(sibling.Typ, childTag, 1))
+			}
+
 			business, err := BindFuncExprImplByPlanExpr(t.Context(), "=", []*pb.Expr{
 				GetColExpr(scan.TableDef.Cols[3].Typ, scan.BindingTags[0], 3), MakePlan2Int32ConstExprWithType(7),
 			})
@@ -340,13 +355,24 @@ func TestIvfL2UpperBoundPlan(t *testing.T) {
 			require.NotNil(t, search)
 			require.EqualValues(t, 3, sort.Limit.GetLit().GetU64Val())
 			require.EqualValues(t, offset, sort.Offset.GetLit().GetU64Val())
-			if gpumode.GpuMode || tc.readerBound {
+			if gpumode.GpuMode || (tc.readerBound && mode == "ordinary") {
 				// The ordinary fallback keeps the range inside the entries reader.
 				require.NotNil(t, search.IndexReaderParam.DistRange)
 				require.Empty(t, search.FilterList)
 				return
 			}
-			require.Nil(t, search.IndexReaderParam.DistRange)
+			if tc.readerBound {
+				r := search.IndexReaderParam.DistRange
+				require.NotNil(t, r)
+				require.Equal(t, bound, r.UpperBound)
+				kind := pb.BoundType_INCLUSIVE
+				if tc.strict {
+					kind = pb.BoundType_EXCLUSIVE
+				}
+				require.Equal(t, kind, r.UpperBoundType)
+			} else {
+				require.Nil(t, search.IndexReaderParam.DistRange)
+			}
 			wantBudget := tc.wantBudget
 			if wantBudget == 0 {
 				wantBudget = 20

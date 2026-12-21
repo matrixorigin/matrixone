@@ -1654,7 +1654,8 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		// A projected ORDER BY slot is rewritten to the IVF score below. For
 		// VECF32 its square root can differ from the SQL L2 used by WHERE.
 		requireCoveredL2 = childNode != nil
-		if requireCoveredL2 && len(includeColumns) == 0 && pushdownFilterSQL == "" {
+		window := fixedIvfL2Window(vecCtx)
+		if requireCoveredL2 && window > 0 && len(includeColumns) == 0 && pushdownFilterSQL == "" {
 			if scalars := ivfPreL2ScalarDomain(ivfCtx, filtersWithoutRange); len(scalars) != 0 {
 				scorePredicate = ivfL2UpperPredicate(ivfCtx, filtersWithoutRange, distRange, asyncIndex)
 				if scorePredicate != nil {
@@ -1663,7 +1664,12 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 				}
 			}
 		}
-		distRange = nil
+		// Keep the same scalar membership and probe set across pages. For
+		// larger windows the entries reader also checks the SQL L2 upper
+		// bound before its per-chunk LIMIT. Never repeat a source-side bound.
+		if scorePredicate == nil || window <= maxIvfL2UnfilteredCandidates {
+			distRange = nil
+		}
 	} else if distRange != nil {
 		// An exact WHERE bound needs the current source vector in its original precision.
 		// A quantized or asynchronously maintained entry can straddle that bound.
@@ -2341,15 +2347,22 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	return nodeID, nil
 }
 
-// Removing the entries range makes the reader materialize candidate keys and
-// distances before ivf_search checks the SQL bound. Keep that rewrite within
-// the validated small-page budget, including OFFSET and filtered POST over-fetch.
-func smallIvfL2Budget(ivf *ivfIndexContext, residual []*plan.Expr) bool {
-	const maxCandidates = 150
-	ctx := ivf.vecCtx
+// Bound the number of candidates fetched without an entries range, including
+// OFFSET and any filtered POST over-fetch.
+const maxIvfL2UnfilteredCandidates = 150
+
+func fixedIvfL2Window(ctx *vectorSortContext) uint64 {
 	window, ok := getLiteralUint64(ctx.limit)
-	if !ok || window == 0 || window > maxCandidates ||
-		vectorProbeHasRuntimeLiteral(ctx.resultLimit) || vectorProbeHasRuntimeLiteral(ctx.resultOffset) {
+	if !ok || vectorProbeHasRuntimeLiteral(ctx.resultLimit) || vectorProbeHasRuntimeLiteral(ctx.resultOffset) {
+		return 0
+	}
+	return window
+}
+
+func smallIvfL2Budget(ivf *ivfIndexContext, residual []*plan.Expr) bool {
+	ctx := ivf.vecCtx
+	window := fixedIvfL2Window(ctx)
+	if window == 0 || window > maxIvfL2UnfilteredCandidates {
 		return false
 	}
 	// Synchronous POST drops this implied predicate before sizing the reader.
@@ -2357,7 +2370,7 @@ func smallIvfL2Budget(ivf *ivfIndexContext, residual []*plan.Expr) bool {
 	if len(residual) == 0 {
 		return true
 	}
-	return calculateOverFetchLimit(window, calculateFilteredPostModeOverFetchFactor(window)) <= maxCandidates
+	return calculateOverFetchLimit(window, calculateFilteredPostModeOverFetchFactor(window)) <= maxIvfL2UnfilteredCandidates
 }
 
 // The VARCHAR PRE reader checks exact keys in the selected lists. Avoid
@@ -2369,12 +2382,23 @@ func ivfPreL2ScalarDomain(ivf *ivfIndexContext, filters []*plan.Expr) []*plan.Ex
 	if types.T(ivf.pkType.Id) != types.T_varchar || len(scan.TableDef.Pkey.Names) != 1 ||
 		!ivfCanReadSourceByName(scan) || len(ctx.sortNode.OrderBy) != 1 ||
 		ivf.nProbe <= 0 || ivf.totalLists <= ivf.nProbe ||
-		!hasKnownScanCardinality(scan.Stats) || !smallIvfL2Budget(ivf, nil) {
+		!hasKnownScanCardinality(scan.Stats) {
 		return nil
 	}
 	blockBytes := min(scan.Stats.TableCnt, objectio.BlockMaxRows) * float64(ivf.partType.Width) * float64(types.T_float32.FixedLength())
 	if blockBytes*float64(ivf.totalLists-ivf.nProbe)/float64(ivf.totalLists) <= keycodec.MembershipKeyChunkBytes {
 		return nil
+	}
+	// The rewrite moves sibling projections across LIMIT/OFFSET. Only move
+	// passthrough columns and constants: even a nested nextval() must still
+	// run for rows discarded by pagination.
+	for i, expr := range ctx.childNode.ProjectList {
+		if i == int(ctx.orderExpr.GetCol().ColPos) || expr.GetCol() != nil {
+			continue
+		}
+		if lit := expr.GetLit(); lit == nil || lit.Src != nil {
+			return nil
+		}
 	}
 	// Only synchronous entries reach here. A NULL vector is never an IVF
 	// candidate. All remaining scalar filters must qualify keys before Top-K.
