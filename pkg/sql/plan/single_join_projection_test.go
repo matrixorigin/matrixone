@@ -34,7 +34,7 @@ func TestSingleJoinUnmatchedRowIsNull(t *testing.T) {
 		guarded = iota // CASE WHEN key IS NOT NULL THEN expr END above the join
 		plain          // expr above the join
 		column         // a column of the inner scan
-		below          // expr below the join
+		lifted         // guarded, over a PROJECT that computes nothing but join keys
 	)
 	for _, test := range []struct {
 		name, subquery string
@@ -47,17 +47,21 @@ func TestSingleJoinUnmatchedRowIsNull(t *testing.T) {
 		{"function not known to propagate NULL", "(select abs(r.r_regionkey) " + table, guarded},
 		{"arithmetic", "(select r.r_regionkey + 1 " + table, plain},
 		{"coalesce of columns", "(select coalesce(r.r_name, r.r_comment) " + table, plain},
-		// NULL <=> NULL matches, so only the primary key proves a match.
-		{"NULL-safe comparison", "(select coalesce(r.r_name, 'x') from tpch.region r where r.r_regionkey <=> n.n_regionkey) as v", guarded},
+		// NULL <=> NULL matches, so no column proves a match.
+		{"NULL-safe comparison", "(select coalesce(r.r_name, 'x') from tpch.region r where r.r_regionkey <=> n.n_regionkey) as v", lifted},
 		{"key is not NULL for a missing row", `(select v.x from (select coalesce(r.r_regionkey, 1) k, coalesce(r.r_name, 'x') x
-			from tpch.region r) v where v.k = n.n_regionkey) as v`, guarded},
+			from tpch.region r) v where v.k = n.n_regionkey) as v`, lifted},
 		// The first comparison has no usable key, the second one has.
 		{"later key", `(select r.r_name from tpch.region r
 			where coalesce(r.r_name, 'x') > n.n_name and r.r_regionkey = n.n_regionkey) as v`, column},
 		// Computing the whole key for a missing row could fail.
 		{"computed key", `(select abs(r.r_regionkey) from tpch.region r
 			where r.r_regionkey + abs(coalesce(r.r_regionkey, 5) - 1) = n.n_regionkey) as v`, guarded},
-		{"no condition", "(select coalesce(r.r_name, 'x') from tpch.region r) as v", below},
+		{"no condition", "(select coalesce(r.r_name, 'x') from tpch.region r) as v", lifted},
+		{"aggregate below", `(select abs(d.m) from (select r_name, min(r_regionkey) m, max(r_regionkey) k from tpch.region group by r_name) d
+			where abs(d.k) = n.n_regionkey) as v`, lifted},
+		{"full join below", `(select abs(coalesce(s.s_suppkey, r.r_regionkey)) from tpch.region r
+			full join tpch.supplier s on r.r_regionkey = s.s_suppkey where r.r_regionkey <=> n.n_regionkey) as v`, lifted},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
@@ -74,13 +78,25 @@ func TestSingleJoinUnmatchedRowIsNull(t *testing.T) {
 			}
 			inner := query.Nodes[single.Children[nullChild]]
 
-			if test.want == below {
-				require.NotNil(t, value.GetCol())
+			if test.want == lifted {
 				require.Equal(t, plan.Node_PROJECT, inner.NodeType)
-				return
+				for i, expr := range inner.ProjectList {
+					if expr.GetF() == nil {
+						continue
+					}
+					inCondition := false
+					for _, cond := range single.OnList {
+						for _, arg := range cond.GetF().Args {
+							col := arg.GetCol()
+							inCondition = inCondition || col != nil && int(col.RelPos) == nullChild && int(col.ColPos) == i
+						}
+					}
+					require.True(t, inCondition, "a value is computed below the join")
+				}
+			} else {
+				// No PROJECT hides the inner scan or join from later rules.
+				require.NotEqual(t, plan.Node_PROJECT, inner.NodeType)
 			}
-			// No PROJECT hides the inner scan or join from later rules.
-			require.NotEqual(t, plan.Node_PROJECT, inner.NodeType)
 			if test.want == column {
 				require.NotNil(t, value.GetCol())
 				return
@@ -175,27 +191,6 @@ func TestSingleJoinKeepsMatchMarkerBelow(t *testing.T) {
 		}
 	}
 	require.NotZero(t, cases)
-}
-
-// Without a strict comparison, only a primary key that every inner row has can prove
-// a match. An outer join below the SINGLE join makes the key of one input NULL.
-func TestSingleJoinPrimaryKeyOfPreservedInput(t *testing.T) {
-	for _, inner := range []string{
-		"tpch.region r left join tpch.supplier s on r.r_regionkey = s.s_suppkey",
-		"tpch.supplier s right join tpch.region r on r.r_regionkey = s.s_suppkey",
-	} {
-		t.Run(inner, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-				"select n.n_nationkey, (select abs(coalesce(s.s_suppkey, r.r_regionkey)) from "+inner+
-					" where r.r_regionkey <=> n.n_regionkey) as v from tpch.nation n")
-			require.NoError(t, err)
-			query := logicPlan.GetQuery()
-			value := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList[1].GetF()
-			require.NotNil(t, value)
-			require.Equal(t, "case", value.Func.ObjName)
-			require.Contains(t, value.Args[0].GetF().Args[0].GetCol().Name, "r_regionkey")
-		})
-	}
 }
 
 // The guard must not change the type of the value.

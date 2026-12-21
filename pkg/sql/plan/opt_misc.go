@@ -161,7 +161,7 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 			if nodeNullExtendsChild(node, 0) {
 				nullChild = 0
 			}
-			nulls = builder.newSingleJoinNulls(node, node.Children[nullChild], single)
+			nulls = &singleJoinNulls{keys: builder.singleJoinKeys(node, node.Children[nullChild]), outer: single}
 			childSingle[nullChild] = nulls
 		}
 
@@ -273,7 +273,12 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 			}
 		}
 
-		if allColRef && builder.canInlineAboveSingleJoin(node, single, flag) {
+		if allColRef && !canInlineAboveSingleJoin(node, single) {
+			allColRef = false
+			builder.liftAboveSingleJoin(node, single, colRefCnt, projMap)
+		}
+
+		if allColRef {
 			tag := node.BindingTags[0]
 			for i, proj := range node.ProjectList {
 				projMap[[2]int32{tag, int32(i)}] = proj

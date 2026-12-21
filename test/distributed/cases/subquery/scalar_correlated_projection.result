@@ -417,6 +417,24 @@ select o.id, char_length((select cast(abs(a.id) as char(20)) from null_ext_a a w
 2  ¦  1  𝄀
 3  ¦  1  𝄀
 4  ¦  null
+select o.id, (select abs(d.m) from (select n, min(id) as m from null_ext_a group by n) d where abs(d.n) = o.id * 10) as v from null_ext_o o order by o.id;
+➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  null  𝄀
+3  ¦  3  𝄀
+4  ¦  null
+select o.id, (select abs(d.m) from (select n, min(id) as m from null_ext_a group by n) d where coalesce(d.n, 20) = o.id * 10) as v from null_ext_o o order by o.id;
+➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2  𝄀
+3  ¦  3  𝄀
+4  ¦  null
+select o.id, (select abs(coalesce(b.id, a.id)) from null_ext_a a full join null_ext_b b on a.id = b.id where a.id <=> o.id) as v from null_ext_o o order by o.id;
+➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2  𝄀
+3  ¦  3  𝄀
+4  ¦  null
 set @@sql_mode = 'ONLY_FULL_GROUP_BY';
 select p.id, exists (select c.corr_key from child_agg c group by c.corr_key having count(*) >= p.id) as ex from parent_agg p order by p.id;
 ➤ id[4,32,0]  ¦  ex[-7,1,0]  𝄀
