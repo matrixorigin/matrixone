@@ -65,11 +65,24 @@ try {
 
     $db->exec("CREATE TABLE dc(i INT NOT NULL DEFAULT 3)");
     $db->exec("INSERT INTO dc VALUES (1)");
+    $db->exec('SET SESSION div_precision_increment = 4');
     foreach (['SELECT @v := 3' => 3, 'SELECT @v' => 3, 'SELECT DEFAULT(i) FROM dc LIMIT 1' => 3,
               'SELECT LAST_INSERT_ID(77)' => 77, 'SELECT LAST_INSERT_ID()' => 77,
-              'SELECT 1/3' => '0.3333'] as $sql => $expected) {
+              'SELECT 1/3' => '0.3333', 'SELECT 50/101' => '0.4950'] as $sql => $expected) {
         checkValue($expected, $db->query($sql)->fetchColumn(), $sql);
     }
+    $db->exec("SET @assignment_target = 99");
+    $db->exec("PREPARE assign_stmt FROM 'SELECT @assignment_target := CAST(? AS SIGNED)'");
+    foreach ([12, 27, null] as $value) {
+        $sqlValue = $value ?? 'NULL';
+        $db->exec("SET @assignment_input = $sqlValue");
+        checkValue($value, $db->query("EXECUTE assign_stmt USING @assignment_input")->fetchColumn(),
+            'text EXECUTE assignment result');
+        checkValue($value, $db->query("SELECT @assignment_target")->fetchColumn(),
+            'text EXECUTE stores session variable');
+    }
+    $db->exec("DEALLOCATE PREPARE assign_stmt");
+
     reject($db, "SELECT i FROM par ORDER BY 9", '42S22', 1054);
     reject($db, "SELECT i FROM par GROUP BY 9", '42S22', 1054);
     $db->exec("ALTER TABLE dc ALTER COLUMN i DROP DEFAULT");
