@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -220,5 +221,77 @@ func TestDecimalChainReadsDict(t *testing.T) {
 			require.Nil(t, chain.nodes[i].dictCodes, "per-entry results do not outlive the evaluation")
 		}
 		ex.ResetForNextQuery()
+	}
+}
+
+// TestDecimalChainFallbackLeavesDictOnce: a chunk whose exact result does
+// not fit int64 takes the declared path, which flattens the DICT leaves in
+// place and frees their codes. The chunks after it must not read the codes
+// the int64 path borrowed: with freed memory poisoned, the result still
+// equals the generic one, and the leaves end FLAT.
+func TestDecimalChainFallbackLeavesDictOnce(t *testing.T) {
+	mpool.EnableDebugPoisonOnFree()
+	t.Cleanup(mpool.DisableDebugPoisonOnFree)
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	mp := proc.Mp()
+	ex, err := newTestDecimalAggregateExecutor(proc, decimalChargeTestPlan(t, proc))
+	require.NoError(t, err)
+	t.Cleanup(ex.Free)
+	chain, ok := ex.(*decimalChainExecutor)
+	require.True(t, ok)
+	require.NotNil(t, chain.narrow)
+
+	for _, overflowRow := range []int{0, 2*decimalChainRows + 7, 5 * decimalChainRows} {
+		t.Run(fmt.Sprint("overflow at row ", overflowRow), func(t *testing.T) {
+			r := rand.New(rand.NewSource(71))
+			const rows = 5*decimalChainRows + 9
+			typ := types.New(types.T_decimal64, 15, 2)
+			flat, coded := batch.NewWithSize(3), batch.NewWithSize(3)
+			defer func() { coded.Vecs[0] = nil; flat.Clean(mp); coded.Clean(mp) }()
+			for col := range 3 {
+				flat.Vecs[col] = vector.NewVec(typ, mp)
+				for row := 0; row < rows; row++ {
+					v := int64(r.Intn(10_000_000)) - 5_000_000
+					if col > 0 {
+						v = int64(r.Intn(11))
+					}
+					if row == overflowRow {
+						// 9999999999999.99 * (1 - 0.00) * (1 + 0.10) has a
+						// coefficient past int64 at the result's scale.
+						v = []int64{999_999_999_999_999, 0, 10}[col]
+					}
+					require.NoError(t, vector.AppendFixed(flat.Vecs[col], types.Decimal64(v), false, mp))
+				}
+				coded.Vecs[col] = flat.Vecs[col]
+				if col > 0 {
+					coded.Vecs[col] = vector.NewVec(typ, mp)
+					ok, err := vector.EncodeDict(coded.Vecs[col], flat.Vecs[col], mp)
+					require.NoError(t, err)
+					require.True(t, ok)
+				}
+			}
+			flat.SetRowCount(rows)
+			coded.SetRowCount(rows)
+
+			want, err := chain.root.Eval(proc, []*batch.Batch{flat}, nil)
+			require.NoError(t, err)
+			wantVals := append([]types.Decimal256(nil), vector.MustFixedColNoTypeCheck[types.Decimal256](want)...)
+			_, ok, err := chain.EvalNarrow(proc, []*batch.Batch{coded})
+			require.NoError(t, err)
+			require.False(t, ok, "the int64 path refuses the whole input")
+			require.True(t, coded.Vecs[1].IsDict() && coded.Vecs[2].IsDict(), "a refused int64 evaluation leaves the leaves coded")
+			got, err := ex.Eval(proc, []*batch.Batch{coded}, nil)
+			require.NoError(t, err)
+			require.Equal(t, wantVals, vector.MustFixedColNoTypeCheck[types.Decimal256](got))
+			require.False(t, coded.Vecs[1].IsDict() || coded.Vecs[2].IsDict(), "the declared path reads the leaves FLAT")
+			for i := range chain.inputs {
+				require.Nil(t, chain.inputs[i].dictCodes)
+			}
+			for i := range chain.nodes {
+				require.Nil(t, chain.nodes[i].dictCodes)
+			}
+			ex.ResetForNextQuery()
+		})
 	}
 }

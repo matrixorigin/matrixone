@@ -488,31 +488,54 @@ func (e *decimalChainExecutor) loadLeafVector(p *process.Process, b []*batch.Bat
 	return decimalChainSource(value, v.typ, n), nil
 }
 
-// leafVectors gives every row-aligned leaf its vector, for the declared
-// path: a leaf that delivered int64 coefficients is evaluated again, which
-// for a shared result reuses its evaluation.
+// leafVectors gives every row-aligned leaf its vector in the declared
+// representation, for the declared path. It is the one point where an
+// evaluation leaves the int64 path: what that path borrowed from the leaves
+// is dropped first, because a DICT leaf is flattened here, in place, which
+// frees an owned leaf's codes. A leaf that delivered int64 coefficients is
+// evaluated again, which for a shared result reuses its evaluation.
 func (e *decimalChainExecutor) leafVectors(p *process.Process, b []*batch.Batch, n int) (bool, error) {
+	e.dropNarrowBorrows()
 	for i := range e.inputs {
 		v := &e.inputs[i]
-		if v.constant || v.value != nil {
+		if v.constant {
 			continue
 		}
-		if ok, err := e.loadLeafVector(p, b, v, n); err != nil || !ok {
-			return false, err
+		if v.value == nil {
+			if ok, err := e.loadLeafVector(p, b, v, n); err != nil || !ok {
+				return false, err
+			}
+		}
+		if v.value.IsDict() {
+			if err := v.value.Flatten(); err != nil {
+				return false, err
+			}
 		}
 	}
 	return true, nil
 }
 
-// dropLeaves forgets the borrowed leaf results after an evaluation.
-func (e *decimalChainExecutor) dropLeaves() {
+// dropNarrowBorrows forgets what the int64 path borrowed from the leaf
+// results: DICT codes, the per-entry results computed from them, and int64
+// coefficients.
+func (e *decimalChainExecutor) dropNarrowBorrows() {
 	for i := range e.inputs {
 		if !e.inputs[i].constant {
-			e.inputs[i].value, e.inputs[i].narrowVals, e.inputs[i].dictCodes = nil, nil, nil
+			e.inputs[i].narrowVals, e.inputs[i].dictCodes = nil, nil
 		}
 	}
 	for i := range e.nodes {
 		e.nodes[i].dictCodes = nil
+	}
+}
+
+// dropLeaves forgets the borrowed leaf results after an evaluation.
+func (e *decimalChainExecutor) dropLeaves() {
+	e.dropNarrowBorrows()
+	for i := range e.inputs {
+		if !e.inputs[i].constant {
+			e.inputs[i].value = nil
+		}
 	}
 }
 
@@ -636,10 +659,12 @@ func (e *decimalChainExecutor) Eval(p *process.Process, b []*batch.Batch, select
 	if out, err = e.resultVector(n); err != nil {
 		return nil, err
 	}
+	// Once a chunk takes the declared path, so does the rest: leafVectors has
+	// dropped the int64 path's borrowed state and may have flattened leaves.
 	declared := false
 	for start := 0; start < n; start += decimalChainRows {
 		count := min(decimalChainRows, n-start)
-		if e.narrow != nil {
+		if e.narrow != nil && !declared {
 			last := e.narrow[len(e.nodes)-1][:count]
 			if e.narrowChunk(start, count, last) && function.WidenInt64Chunk(last, out, start) {
 				continue
