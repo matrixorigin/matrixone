@@ -102,6 +102,32 @@ select sum(s) as ss, avg(s) as avs from (select s from special_numeric_empty) d;
 select sum(s) as ss, avg(s) as avs from (select distinct s from special_numeric_empty) d;
 select sum(s) as ss, avg(s) as avs from (select s from special_numeric_empty limit 3) d;
 insert into special_numeric_empty values (4, 2, 2);
+-- A numeric CAST reads only its direct ENUM/SET operand as storage (#35439).
+-- Both labels are '99' on row 4, while the ordinal and bitmap are 2.
+select id, cast((e) as unsigned) as ord_e, cast(concat(e, '0') as unsigned) as label_e,
+       cast(cast(e as char) as signed) as char_e, cast(ifnull(e, '1') as unsigned) as fallback_e,
+       cast(s as unsigned) as bits_s, cast(concat(s, '0') as unsigned) as label_s
+from special_numeric_empty where id >= 3 order by id;
+select cast(if(id = 4, e, 1) as double) as real_e, cast(if(id = 4, e, 1) as decimal(10,0)) as decimal_e,
+       cast(if(id = 4, e, 1) as unsigned) as int_e, cast(ifnull(e, '1') as decimal(10,0)) as fallback_e
+from special_numeric_empty where id = 4;
+select cast(e + concat(e, '0') as unsigned) as mixed_sum, cast(lpad('1', e, '7') as unsigned) as padded,
+       cast(concat(mod(s, s), '0') as unsigned) as nested_mod
+from special_numeric_empty where id = 4;
+-- Each numeric argument keeps its own ordinal or bitmap.
+select cast(format(e, 0) as unsigned) as formatted, cast(sec_to_time(e) as unsigned) as seconds_e,
+       cast(maketime(0, 0, s) as unsigned) as seconds_s, day(date_add('2020-01-01', interval e day)) as day_e
+from special_numeric_empty where id = 4;
+prepare enum_label_cast from 'select cast(concat(e, ?) as unsigned) as n from special_numeric_empty where id = 4';
+set @enum_label_suffix = '0';
+execute enum_label_cast using @enum_label_suffix;
+deallocate prepare enum_label_cast;
+-- Graph properties use the same binding as their base columns.
+drop property graph if exists enum_label_graph;
+create property graph enum_label_graph vertex tables (special_numeric_empty as v key (id) label item properties (id, e));
+select * from graph_table(enum_label_graph match (v is item where v.id = 4)
+       columns (cast(v.e as unsigned) as ord_e, cast(concat(v.e, '0') as unsigned) as label_e));
+drop property graph enum_label_graph;
 select id, cast(s as decimal(10,2)) as decimal_bitmap, cast(s as double) as double_bitmap
 from (select id, s from special_numeric_empty) d order by id;
 select id, cast(s as decimal(10,2)) as decimal_bitmap, cast(s as double) as double_bitmap

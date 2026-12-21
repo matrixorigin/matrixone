@@ -711,6 +711,66 @@ func TestEnumAndSetNumericContractsUseStoredValues(t *testing.T) {
 			sql:  "select n_name = +1 from nation",
 		},
 		{
+			name:        "enum label inside numeric cast",
+			typ:         plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"},
+			sql:         "select cast(concat(n_name, '0') as unsigned) from nation",
+			wantDisplay: true,
+		},
+		{
+			name:        "nested character cast",
+			typ:         plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"},
+			sql:         "select cast(cast(n_name as char) as signed) from nation",
+			wantDisplay: true,
+		},
+		{
+			name:        "string fallback inside numeric cast",
+			typ:         plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"},
+			sql:         "select cast(ifnull(n_name, 'a') as unsigned) from nation",
+			wantDisplay: true,
+		},
+		{
+			name:        "nested arithmetic reads label",
+			typ:         plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"},
+			sql:         "select cast(abs(concat(n_name, '0')) as unsigned) from nation",
+			wantDisplay: true,
+		},
+		{
+			name: "nested numeric cast reads ordinal",
+			typ:  plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"},
+			sql:  "select cast(cast((n_name) as unsigned) as decimal(10,2)) from nation",
+		},
+		{
+			name: "double cast of a selected enum",
+			typ:  plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"},
+			sql:  "select cast(if(n_nationkey = 1, n_name, 1) as double) from nation",
+		},
+		{
+			name: "decimal cast of a selected enum",
+			typ:  plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"},
+			sql:  "select cast(if(n_nationkey = 1, n_name, 1) as decimal(10,0)) from nation",
+		},
+		{
+			name: "numeric argument of a string function",
+			typ:  plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"},
+			sql:  "select cast(lpad('1', n_name, '7') as unsigned) from nation",
+		},
+		{
+			name: "numeric argument of format",
+			typ:  plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"},
+			sql:  "select cast(format(n_name, 0) as unsigned) from nation",
+		},
+		{
+			name:        "set label inside numeric cast",
+			typ:         plan.Type{Id: int32(types.T_uint64), Enumvalues: "a,b,"},
+			sql:         "select cast(length(n_name) as unsigned) from nation",
+			wantDisplay: true,
+		},
+		{
+			name: "set bitmap inside modulo",
+			typ:  plan.Type{Id: int32(types.T_uint64), Enumvalues: "a,b,"},
+			sql:  "select cast(concat(mod(n_name, n_name), '0') as unsigned) from nation",
+		},
+		{
 			name:        "enum explicit string cast control",
 			typ:         plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"},
 			sql:         "select cast(n_name as char) from nation",

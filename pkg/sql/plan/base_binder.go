@@ -245,6 +245,11 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		if err != nil {
 			return
 		}
+		// A nested CAST owns its source domain, even under arithmetic.
+		if b.bindRawMySQLSpecialType && !b.persistedMySQLSpecialBinding() {
+			b.bindRawMySQLSpecialType = false
+			defer func() { b.bindRawMySQLSpecialType = true }()
+		}
 		if types.T(typ.Id).IsDecimal() && !function.LegacyPersistedRadixBinding(b.GetContext()) {
 			// A syntax-owned HEX/BIT operand denotes an unsigned magnitude in
 			// a new explicit DECIMAL cast. Historical stored definitions choose
@@ -355,10 +360,13 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		}
 		parentParamType := b.numericParamType
 		b.numericParamType = nil
-		if b.mysqlSpecialTypeInAst(exprImpl.Expr) && makeTypeByPlan2Type(typ).IsNumeric() {
-			expr, err = b.bindWithRawMySQLSpecialTypes(func() (*Expr, error) {
-				return b.impl.BindExpr(exprImpl.Expr, depth, false)
-			})
+		if makeTypeByPlan2Type(typ).IsNumeric() && b.mysqlSpecialTypeInAst(exprImpl.Expr) {
+			// Let nested expressions bind their own operands, including the
+			// numeric operators that bindNumericExprWithContext can bypass.
+			previousRaw := b.bindRawMySQLSpecialType
+			b.bindRawMySQLSpecialType = b.mysqlSpecialCastReadsStorage(exprImpl.Expr, types.T(typ.Id))
+			expr, err = b.impl.BindExpr(exprImpl.Expr, depth, false)
+			b.bindRawMySQLSpecialType = previousRaw
 		} else if isNumericArithmeticRoot(exprImpl.Expr) ||
 			b.isGenericNumericFunctionRoot(exprImpl.Expr, depth, &typ) {
 			expr, err = b.bindNumericExprWithContext(exprImpl.Expr, depth, &typ)
@@ -3560,6 +3568,42 @@ func (b *baseBinder) bindRowScalarSubqueryComparison(
 	return subqueryExpr, true, nil
 }
 
+// A numeric CAST reads a direct ENUM/SET column as storage. A floating-point
+// or DECIMAL cast also requests the selected branch's number from IF and
+// similar functions. An integer cast parses their string result instead.
+func (b *baseBinder) mysqlSpecialCastReadsStorage(expr tree.Expr, target types.T) bool {
+	if b.persistedMySQLSpecialBinding() {
+		return true
+	}
+	switch src := unwrapParenExpr(expr).(type) {
+	case *tree.UnresolvedName:
+		return true
+	case *tree.FuncExpr:
+		if !target.IsFloat() && !target.IsDecimal() {
+			return false
+		}
+		indexes, ok := numericFunctionResultArgs(numericAstFunctionName(src), len(src.Exprs))
+		for _, i := range indexes {
+			// Keep a string fallback in the display domain.
+			if !b.mysqlSpecialTypeAst(src.Exprs[i]) && !b.mysqlSpecialTypeNumericContext(src.Exprs[i]) {
+				return false
+			}
+		}
+		return ok
+	}
+	return false
+}
+
+// Stored CHECK, generated column, index and partition expressions must
+// keep their original binding when rebound from SQL during dump or restore.
+func (b *baseBinder) persistedMySQLSpecialBinding() bool {
+	switch b.impl.(type) {
+	case *GeneratedColBinder, *PartitionBinder:
+		return true
+	}
+	return false
+}
+
 func (b *baseBinder) bindWithRawMySQLSpecialTypes(bind func() (*Expr, error)) (*Expr, error) {
 	previous := b.bindRawMySQLSpecialType
 	b.bindRawMySQLSpecialType = true
@@ -3795,6 +3839,12 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	// A function inside arithmetic normally binds its own arguments. Value
+	// selectors such as IF and IFNULL forward the arithmetic context.
+	if b.bindRawMySQLSpecialType && !isNumericContextFunction(strings.ToLower(funcName)) && !b.persistedMySQLSpecialBinding() {
+		b.bindRawMySQLSpecialType = false
+		defer func() { b.bindRawMySQLSpecialType = true }()
+	}
 	astExpr, err := b.spreadArgs(astExpr, funcName, depth)
 	if err != nil {
 		return nil, err
@@ -5283,6 +5333,19 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 			b.GetContext(), b.builder, b.ctx, args)
 		if err != nil {
 			return nil, err
+		}
+	}
+	// These numeric operands also accept text, so overload resolution
+	// alone cannot recover the ordinal or bitmap from the display value.
+	// FORMAT's optional locale remains a string.
+	switch name {
+	case "mod", "format", "sec_to_time", "maketime", "interval":
+		if !b.persistedMySQLSpecialBinding() {
+			for i, arg := range args {
+				if name != "format" || i < 2 {
+					args[i], _ = storedMySQLSpecialTypeExpr(arg)
+				}
+			}
 		}
 	}
 	// SERIAL encodes typed values, not their display labels. In particular,

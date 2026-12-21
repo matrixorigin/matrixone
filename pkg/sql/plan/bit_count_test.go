@@ -562,7 +562,9 @@ func TestBitCountSharedImplicitGroupRepresentative(t *testing.T) {
 
 func TestBitCountGroupedHavingBoundReads(t *testing.T) {
 	const selector = "if(e.empno=1,e.sal,cast(e.sal as double))"
-	const predicate = " having length(e.ename) between 1 and 3 and length(e.job)>0"
+	// Exercise a stored ENUM read alongside a SET label read. LENGTH
+	// consumes a label even under numeric BETWEEN bounds.
+	const predicate = " having e.ename between 1 and 3 and length(e.job)>0"
 	for _, tc := range []struct {
 		name, project string
 		shared        bool

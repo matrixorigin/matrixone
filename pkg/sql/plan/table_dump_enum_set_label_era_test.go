@@ -439,14 +439,9 @@ func TestBareSameDeclarationEnumSetTargetKeepsStoredBitmap(t *testing.T) {
 	}
 }
 
-// The persisted CHECK expression under an explicit numeric cast root binds the
-// same raw storage as ordinary SELECT: shared context-sensitive rules resolve
-// the owning column's declared type for the persisted binder, so
-// CAST(CONCAT(e,'0') AS UNSIGNED) consumes the stored ordinal inside the
-// CONCAT subtree and the constraint accepts exactly what the matching SELECT
-// predicate accepts. A plain display reference keeps the label in the same
-// table.
-func TestPersistedCheckNumericCastAlignsWithSelectBinding(t *testing.T) {
+// Stored CHECK expressions retain their original binding for dump verification
+// even though a query now reads the label inside CONCAT (#35439, #35513).
+func TestPersistedCheckNumericCastKeepsOriginalBinding(t *testing.T) {
 	const schema = `create table t (k int primary key, e ENUM('11','22'),
   g VARCHAR(20) generated always as (CAST(e AS CHAR)),
   constraint c1 check (CAST(CONCAT(e,'0') AS UNSIGNED)=220))`
@@ -461,7 +456,7 @@ func TestPersistedCheckNumericCastAlignsWithSelectBinding(t *testing.T) {
 	require.NotEmpty(t, def.Checks, "fixture binds a CHECK constraint")
 	require.Empty(t,
 		generatedColEnumSetFnsForTest(def.Checks[0].Check, moEnumCastIndexToValueFun),
-		"the numeric cast root binds raw storage, matching ordinary SELECT semantics")
+		"the stored CHECK keeps its original ordinal inside CONCAT")
 }
 
 // The persisted-binder type discovery is display-opt-in and ENUM/SET-aware
