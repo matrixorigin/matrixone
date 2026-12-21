@@ -971,6 +971,27 @@ func (b *baseBinder) bindBinaryExprWithCurrentContext(astExpr *tree.BinaryExpr, 
 					scale = int32(n)
 				}
 			}
+			resultType := Type{Id: int32(types.T_decimal128), Width: 20 + scale, Scale: scale}
+			divisor, divisorNegative := integerLiteralMagnitude(right)
+			if divisor.B0_63 != 0 {
+				dividend, dividendNegative := integerLiteralMagnitude(left)
+				// Scaling an integer by up to 18 decimal places is exact in
+				// Decimal128. Divide (and round) only once at the output scale.
+				scaled, err := dividend.Scale(scale)
+				if err != nil {
+					return nil, err
+				}
+				quotient, err := scaled.Div128(divisor)
+				if err != nil {
+					return nil, err
+				}
+				if dividendNegative != divisorNegative {
+					quotient = quotient.Minus()
+				}
+				return MakePlan2Decimal128ExprWithType(quotient, &resultType), nil
+			}
+			// Keep division by zero on the existing path so that evaluation
+			// still observes SQL mode and short-circuit selection.
 			args := make([]*Expr, 2)
 			for i, node := range []tree.Expr{left, right} {
 				e, err := b.impl.BindExpr(node, depth, false)
@@ -986,7 +1007,7 @@ func (b *baseBinder) bindBinaryExprWithCurrentContext(astExpr *tree.BinaryExpr, 
 			if err != nil {
 				return nil, err
 			}
-			return appendCastBeforeExpr(b.GetContext(), quotient, Type{Id: int32(types.T_decimal128), Width: 20 + scale, Scale: scale})
+			return appendCastBeforeExpr(b.GetContext(), quotient, resultType)
 		}
 		return b.bindFuncExprImplByAstExpr("/", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
 	case tree.INTEGER_DIV:
@@ -1003,6 +1024,15 @@ func (b *baseBinder) bindBinaryExprWithCurrentContext(astExpr *tree.BinaryExpr, 
 		return b.bindFuncExprImplByAstExpr(">>", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
 	}
 	return nil, moerr.NewNYIf(b.GetContext(), "'%v' operator", astExpr.Op.ToString())
+}
+
+func integerLiteralMagnitude(literal *tree.NumVal) (types.Decimal128, bool) {
+	v, _ := literal.Uint64()
+	negative := literal.ValType == tree.P_int64 && int64(v) < 0
+	if negative {
+		v = -v
+	}
+	return types.Decimal128{B0_63: v}, negative
 }
 
 func isNumericBinaryOp(op tree.BinaryOp) bool {
