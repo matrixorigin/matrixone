@@ -8,7 +8,7 @@ set time_zone = '+00:00';
 select sleep(1);
 sleep(1)
 0
-select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s');
+select concat(date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s'), ' +00:00');
 select id from issue34632_db.t {as of timestamp '{{issue34632_point}}'} order by id;
 ➤ id[4,32,0]  𝄀
 1
@@ -25,7 +25,7 @@ set time_zone = '+08:00';
 select sleep(1);
 sleep(1)
 0
-select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s');
+select concat(date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s'), ' +08:00');
 select id from issue34632_db.t {as of timestamp '{{issue34632_plus8_point}}'} order by id;
 ➤ id[4,32,0]  𝄀
 1

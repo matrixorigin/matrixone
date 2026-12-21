@@ -9108,6 +9108,10 @@ func DbNameOfObjRef(objRef *ObjectRef) string {
 	return objRef.SubscriptionName
 }
 func doResolveTimeStampInLocation(timeStamp string, loc *time.Location) (ts int64, err error) {
+	const timestampWithOffsetLayout = "2006-01-02 15:04:05.999999999 -07:00"
+	if t, offsetErr := time.Parse(timestampWithOffsetLayout, timeStamp); offsetErr == nil {
+		return t.UTC().UnixNano(), nil
+	}
 	if loc == nil {
 		loc = time.Local
 	}
