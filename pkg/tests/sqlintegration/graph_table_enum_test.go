@@ -16,6 +16,8 @@ package sqlintegration
 
 import (
 	"context"
+	"database/sql"
+	"strings"
 	"testing"
 	"time"
 
@@ -117,10 +119,69 @@ func TestGraphTableEnumInSubqueries(t *testing.T) {
 				nil, []string{"1|a|a|1", "2|b,a|b,a|1", "3|NULL|NULL|1", "21|b|b|1"}},
 		})
 
+		// These shapes have known base-table bugs (#35439, #35440, #31900).
+		// A graph property must give exactly what its base-table column gives,
+		// rows or error, so the graph follows when the base table is fixed.
+		for _, tc := range []struct{ name, graph, base string }{
+			{"a string function inside a numeric CAST (#35439)",
+				graph("bright", "(a)", "a.id as a, cast(concat(a.shade, '0') as unsigned) as n, (select 1) as o"),
+				"select id, cast(concat(shade, '0') as unsigned), 1 from colors"},
+			{"a correlated scalar subquery with a filter returns the ENUM (#35440)",
+				graph("bright", "(a)", "a.id as a, (select a.shade where false) as v"),
+				"select a.id, (select a.shade where false) from colors a"},
+			{"ENUM division (#31900)",
+				graph("bright", "(a)", "a.id as a, (select a.shade / 1) as v"),
+				"select a.id, (select a.shade / 1) from colors a"},
+		} {
+			graphRows, graphErr := tryGraphRows(ctx, conn, tc.graph)
+			baseRows, baseErr := tryGraphRows(ctx, conn, tc.base)
+			if baseErr != nil {
+				require.Error(t, graphErr, tc.name)
+				require.Equal(t, baseErr.Error(), graphErr.Error(), tc.name)
+				continue
+			}
+			require.NoError(t, graphErr, tc.name)
+			require.ElementsMatch(t, baseRows, graphRows, tc.name)
+		}
+
 		// A property is declared with one type in a graph: a table altered
 		// afterwards makes the graph invalid, so no slot mixes ENUM types.
 		graphExec(t, ctx, conn, "alter table more modify shade enum('1','2')")
 		_, err = conn.ExecContext(ctx, graph("wide", "(a)-[is link]->(b)", "b.shade as l, (select 1) as o"))
 		require.ErrorContains(t, err, "inconsistent declared types")
 	})
+}
+
+// tryGraphRows returns the rows of a query as graphRows renders them, or its
+// error.
+func tryGraphRows(ctx context.Context, conn *sql.Conn, query string) ([]string, error) {
+	rows, err := conn.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	values := make([]sql.NullString, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range values {
+		ptrs[i] = &values[i]
+	}
+	out := []string{}
+	for rows.Next() {
+		if err := rows.Scan(ptrs...); err != nil {
+			return nil, err
+		}
+		fields := make([]string, len(values))
+		for i, v := range values {
+			fields[i] = "NULL"
+			if v.Valid {
+				fields[i] = v.String
+			}
+		}
+		out = append(out, strings.Join(fields, "|"))
+	}
+	return out, rows.Err()
 }
