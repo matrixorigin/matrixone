@@ -103,11 +103,11 @@ func (r *versionedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	return int(size), nil
 }
 
-func (v *IOVector) cachePath() (Path, error) {
-	if v.versionedPath != nil {
-		return *v.versionedPath, nil
+func (i *IOVector) cachePath() (Path, error) {
+	if i.versionedPath != nil {
+		return *i.versionedPath, nil
 	}
-	return ParsePath(v.FilePath)
+	return ParsePath(i.FilePath)
 }
 
 func (r *versionedReaderAt) read(buf []byte, off int64, policy Policy) (IOVectorCache, error) {

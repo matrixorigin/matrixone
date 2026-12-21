@@ -27,12 +27,12 @@ import (
 // A range cached by another read may predate a completed peer delete.
 // Validate the bytes of plain buffered ranges before handing them out.
 // Decoded object reads have their own immutable object lifetime.
-func (v *IOVector) plainRanges() bool {
-	if !v.Policy.Any(SkipFullFilePreloads) || v.Policy.Any(ColumnPrefetch, IndexFileObject) || v.Policy&SkipDiskCache == SkipDiskCache || len(v.Caches) != 0 || len(v.Entries) == 0 {
+func (i *IOVector) plainRanges() bool {
+	if !i.Policy.Any(SkipFullFilePreloads) || i.Policy.Any(ColumnPrefetch, IndexFileObject) || i.Policy&SkipDiskCache == SkipDiskCache || len(i.Caches) != 0 || len(i.Entries) == 0 {
 		return false
 	}
-	for i := range v.Entries {
-		e := &v.Entries[i]
+	for j := range i.Entries {
+		e := &i.Entries[j]
 		if e.ToCacheData.Decode != nil || e.hasStreamDestination() {
 			return false
 		}
