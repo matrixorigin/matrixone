@@ -232,8 +232,16 @@ func getExprValueWithPrepareMeta(
 		return v.ColName(), nil
 	}
 
-	return evalScalarExpression(e, ses, execCtx, preparedExpression, false, valueType, isBin...)
+	return evalScalarExpression(e, ses, execCtx, preparedExpression, scalarValue, valueType, isBin...)
 }
+
+type scalarExpressionMode uint8
+
+const (
+	scalarValue scalarExpressionMode = iota
+	scalarDiscard
+	scalarCheckReadOnly
+)
 
 // evalScalarExpression uses SELECT semantics for scalar expressions, including
 // subquery privileges. The SET-only bare name handling stays with its caller.
@@ -242,7 +250,7 @@ func evalScalarExpression(
 	ses *Session,
 	execCtx *ExecCtx,
 	preparedExpression bool,
-	discard bool,
+	mode scalarExpressionMode,
 	valueType *types.Type,
 	isBin ...*bool,
 ) (interface{}, error) {
@@ -278,13 +286,6 @@ func evalScalarExpression(
 		return nil, err
 	}
 
-	output := discardExpressionResult
-	if !discard {
-		ses.ClearResultBatches()
-		defer ses.ClearResultBatches()
-		output = batchFetcher
-	}
-
 	_, isDo := execCtx.stmt.(*tree.Do)
 	tempExecCtx := ExecCtx{
 		reqCtx:       execCtx.reqCtx,
@@ -309,9 +310,30 @@ func evalScalarExpression(
 		tempExecCtx.Close()
 		ses.GetTxnCompileCtx().SetExecCtx(execCtx)
 	}()
+	if mode == scalarCheckReadOnly {
+		// Resolve lock targets in the same database and parameter context as
+		// execution. Planning alone must not consume a pending access mode.
+		tempExecCtx.proc = ses.GetProc()
+		tempExecCtx.input = &UserInput{isSetExpression: true, isPreparedExpression: preparedExpression}
+		compiler := ses.GetTxnCompileCtx()
+		compiler.SetExecCtx(&tempExecCtx)
+		p, err := buildPlanWithPrepareMode(execCtx.reqCtx, ses, compiler, compositedSelect, preparedExpression)
+		if err != nil {
+			return nil, err
+		}
+		return nil, checkTransactionPlan(execCtx.reqCtx, ses, nil, compositedSelect, p)
+	}
+
+	output := discardExpressionResult
+	if mode == scalarValue {
+		ses.ClearResultBatches()
+		defer ses.ClearResultBatches()
+		output = batchFetcher
+	}
+
 	err = executeStmtInSameSession(
 		tempExecCtx.reqCtx, ses, &tempExecCtx, compositedSelect, preparedExpression, isDo, output)
-	if err != nil || discard {
+	if err != nil || mode == scalarDiscard {
 		return nil, err
 	}
 
@@ -1740,9 +1762,7 @@ func setMysqlColumnTypeMetadata(col *MysqlColumn, typ types.Type) {
 	if typ.IsDecimal() {
 		// DECIMAL display length depends on scale and signedness, not just precision.
 		col.SetLength(mysqlDecimalDisplayLength(typ.Width, typ.Scale, col.IsSigned()))
-	} else if typ.Oid == types.T_year {
-		// Keep YEAR metadata consistent with regular query result columns.
-		col.SetLength(uint32(types.MaxVarcharLen))
+
 	} else {
 		setColLength(col, typ.Width)
 	}

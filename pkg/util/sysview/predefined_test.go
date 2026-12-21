@@ -94,6 +94,8 @@ func TestInformationSchemaDeclaredMetadataAndSubPartDDLs(t *testing.T) {
 
 	// New definitions publish label-aware metadata, unbounded generated expressions, and numeric SUB_PART.
 	colsDDL := InformationSchemaColumnsDeclaredMetadataDDL()
+	assert.Contains(t, colsDDL, "and mc.att_is_hidden = 0 and mc.att_relname!=")
+	assert.NotContains(t, InformationSchemaColumnsUTF8MB4DDL(), "and mc.att_is_hidden = 0")
 	assert.Contains(t, colsDDL, "internal_char_length(mc.atttyp, mc.attr_enum) AS CHARACTER_MAXIMUM_LENGTH,")
 	assert.Contains(t, colsDDL, "internal_char_size(mc.atttyp, mc.attr_enum) AS CHARACTER_OCTET_LENGTH,")
 	assert.Contains(t, colsDDL, "internal_numeric_precision(mc.atttyp, mc.attr_enum) AS NUMERIC_PRECISION,")
