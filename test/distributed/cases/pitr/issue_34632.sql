@@ -12,6 +12,8 @@ select id from issue34632_db.t {as of timestamp '{{issue34632_point}}'} order by
 insert into issue34632_db.t values (2);
 restore database issue34632_db from pitr issue34632_pitr '{{issue34632_point}}';
 select id from issue34632_db.t order by id;
+-- @regex("database +¦ +sys +¦ +issue34632_db +¦ +t +¦ +.*[{]'start_time':'[0-9-]+ [0-9:.]+', 'end_time':'[0-9-]+ [0-9:.]+', 'source':'pitr', 'source_name':'issue34632_pitr'[}].*",true)
+show recovery_window for database issue34632_db;
 set time_zone = '+08:00';
 select sleep(1);
 -- @capture:issue34632_plus8_point
