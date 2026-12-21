@@ -15,7 +15,6 @@
 package plan
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -82,25 +81,27 @@ func TestQueryContainsSequenceFunctionIgnoresUnexecutedTableDefaults(t *testing.
 }
 
 func TestSequencePublicationPoints(t *testing.T) {
+	proc := newPlanTestProcess(t)
 	writer := sequenceExprForTest(function.NEXTVAL)
 	reader := sequenceExprForTest(function.LASTVAL)
 	q := &plan.Query{Steps: []int32{0}, Nodes: []*plan.Node{
 		{NodeType: plan.Node_PROJECT, ProjectList: []*plan.Expr{writer, reader}},
 		{NodeType: plan.Node_FILTER, Children: []int32{0}, FilterList: []*plan.Expr{reader}},
 	}}
-	require.Empty(t, SequencePublicationPoints(q, strings.ToLower))
+	require.Empty(t, SequencePublicationPoints(q, proc))
 	q.Steps = []int32{1}
-	require.Equal(t, map[int32]bool{0: true}, SequencePublicationPoints(q, strings.ToLower))
+	require.Equal(t, map[int32]bool{0: true}, SequencePublicationPoints(q, proc))
 	q.Nodes[0].ProjectList = []*plan.Expr{reader}
-	require.Empty(t, SequencePublicationPoints(q, strings.ToLower))
+	require.Empty(t, SequencePublicationPoints(q, proc))
 	q.Nodes[0].ProjectList = []*plan.Expr{sequenceExprForTest(function.SETVAL)}
 	q.Nodes = append(q.Nodes, &plan.Node{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{0}})
 	q.Nodes[1].Children = []int32{2}
 	q.Steps = []int32{0, 1}
-	require.Equal(t, map[int32]bool{2: true}, SequencePublicationPoints(q, strings.ToLower))
+	require.Equal(t, map[int32]bool{2: true}, SequencePublicationPoints(q, proc))
 }
 
 func TestSequencePublicationUsesReaderInput(t *testing.T) {
+	proc := newPlanTestProcess(t)
 	named := func(id int32, name string) *plan.Expr {
 		expr := sequenceExprForTest(id)
 		expr.GetF().Args = []*plan.Expr{makePlan2StringConstExprWithType(name)}
@@ -123,7 +124,7 @@ func TestSequencePublicationUsesReaderInput(t *testing.T) {
 		{sequenceExprForTest(function.CURRVAL), false},
 	} {
 		q.Nodes[3].AggList = []*plan.Expr{tc.reader}
-		points := SequencePublicationPoints(q, strings.ToLower)
+		points := SequencePublicationPoints(q, proc)
 		if tc.publish {
 			require.Equal(t, map[int32]bool{2: true}, points)
 		} else {
@@ -131,14 +132,16 @@ func TestSequencePublicationUsesReaderInput(t *testing.T) {
 		}
 	}
 	q.Nodes[3].AggList = []*plan.Expr{named(function.CURRVAL, "SEQ")}
-	require.Empty(t, SequencePublicationPoints(q, func(s string) string { return s }))
+	points, _ := sequenceDependencies(q, q.Steps, sequenceLookup{normalize: func(s string) string { return s }})
+	require.Empty(t, points)
 	q.Nodes[0].FilterList[0].GetF().Args = []*plan.Expr{GetColExpr(plan.Type{}, 1, 0)}
-	require.Empty(t, SequencePublicationPoints(q, strings.ToLower))
+	require.Empty(t, SequencePublicationPoints(q, proc))
 	q.Nodes[3].AggList = []*plan.Expr{sequenceExprForTest(function.LASTVAL)}
-	require.Equal(t, map[int32]bool{2: true}, SequencePublicationPoints(q, strings.ToLower))
+	require.Equal(t, map[int32]bool{2: true}, SequencePublicationPoints(q, proc))
 }
 
 func TestSequencePublicationAfterBranchLocalReaders(t *testing.T) {
+	proc := newPlanTestProcess(t)
 	reader := sequenceExprForTest(function.LASTVAL)
 	writer := sequenceExprForTest(function.NEXTVAL)
 	q := &plan.Query{Steps: []int32{5}, Nodes: []*plan.Node{
@@ -149,7 +152,7 @@ func TestSequencePublicationAfterBranchLocalReaders(t *testing.T) {
 		{NodeType: plan.Node_UNION_ALL, Children: []int32{1, 3}},
 		{NodeType: plan.Node_AGG, Children: []int32{4}, AggList: []*plan.Expr{reader}},
 	}}
-	require.Equal(t, map[int32]bool{0: true, 2: true, 4: true}, SequencePublicationPoints(q, strings.ToLower))
+	require.Equal(t, map[int32]bool{0: true, 2: true, 4: true}, SequencePublicationPoints(q, proc))
 }
 
 func TestSequenceFilterDependencies(t *testing.T) {
@@ -165,4 +168,42 @@ func TestSequenceFilterDependencies(t *testing.T) {
 	read.GetF().Args[0] = makePlan2StringConstExprWithType("SQ")
 	require.True(t, builder.filtersObserveSequence(0, filters))
 	require.True(t, replaceColRefsIntroducesVolatile(GetColExpr(plan.Type{}, 7, 0), -1, []*plan.Expr{write}))
+}
+
+func TestSequencePublicationIdentity(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	proc.GetSessionInfo().Database = "caller"
+	named := func(id int32, args ...*plan.Expr) *plan.Expr {
+		e := sequenceExprForTest(id)
+		e.GetF().Args = append([]*plan.Expr{makePlan2StringConstExprWithType("sq")}, args...)
+		return e
+	}
+	viewDB := makePlan2StringConstExprWithType("view_db")
+	writer := named(function.NEXTVAL, viewDB)
+	reader := named(function.CURRVAL)
+	localReader := named(function.CURRVAL, viewDB)
+	last := sequenceExprForTest(function.LASTVAL)
+	set := func(called bool) *plan.Expr {
+		return named(function.SETVAL, makePlan2StringConstExprWithType("7"), makePlan2BoolConstExprWithType(called), viewDB)
+	}
+	for _, tc := range []struct {
+		writer, reader *plan.Expr
+		publish        bool
+	}{
+		{writer, reader, false},
+		{writer, localReader, true},
+		{writer, last, true},
+		{named(function.NEXTVAL, makePlan2StringConstExprWithType("caller")), reader, true},
+		{set(false), localReader, false},
+		{set(false), last, false},
+		{set(true), reader, false},
+		{set(true), localReader, true},
+		{set(true), last, true},
+	} {
+		q := &plan.Query{Steps: []int32{1}, Nodes: []*plan.Node{
+			{NodeType: plan.Node_PROJECT, ProjectList: []*plan.Expr{tc.writer}},
+			{NodeType: plan.Node_FILTER, Children: []int32{0}, FilterList: []*plan.Expr{tc.reader}},
+		}}
+		require.Equal(t, tc.publish, SequencePublicationPoints(q, proc)[0], "%v -> %v", tc.writer, tc.reader)
+	}
 }

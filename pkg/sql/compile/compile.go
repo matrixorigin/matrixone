@@ -1502,7 +1502,7 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 
 	hasSequence := plan2.QueryContainsSequenceFunction(qry)
 	if hasSequence {
-		c.sequencePublications = plan2.SequencePublicationPoints(qry, func(name string) string { return function.SequenceRelationName(c.proc, name) })
+		c.sequencePublications = plan2.SequencePublicationPoints(qry, c.proc)
 		defer func() { c.sequencePublications = nil }()
 	}
 	c.execType = vectorQueryExecType(sequenceExecType(

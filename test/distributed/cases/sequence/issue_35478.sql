@@ -1,4 +1,5 @@
 -- The outer observer must see only the final allocation, across batch boundaries.
+drop database if exists issue35478_view;
 drop database if exists issue35478;
 create database issue35478;
 use issue35478;
@@ -25,4 +26,18 @@ create sequence unused_s start 1;
 select cast(count(x) as signed) as n from (select nextval('unused_s') x from src) d
 where currval('branch_s')='0';
 select cast(nextval('unused_s') as signed) as n;
+create database issue35478_view;
+use issue35478_view;
+create sequence s start 1;
+create table src(k bigint primary key);
+insert into src values (1);
+create view v as select nextval('s') x from src;
+use issue35478;
+select cast(count(x) as signed) as n from issue35478_view.v where currval('s')='0';
+use issue35478_view;
+select cast(nextval('s') as signed) as n;
+select cast(count(x) as signed) as n from (select setval('s','900',false) x from src) d where currval('s')='0';
+select cast(count(x) as signed) as n from (select setval('s','700',0) x from src) d where lastval()='0';
+select cast(nextval('s') as signed) as n;
+drop database issue35478_view;
 drop database issue35478;

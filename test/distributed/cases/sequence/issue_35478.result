@@ -1,3 +1,4 @@
+drop database if exists issue35478_view;
 drop database if exists issue35478;
 create database issue35478;
 use issue35478;
@@ -44,4 +45,28 @@ where currval('branch_s')='0';
 select cast(nextval('unused_s') as signed) as n;
 ➤ n[-5,64,0]  𝄀
 1
+create database issue35478_view;
+use issue35478_view;
+create sequence s start 1;
+create table src(k bigint primary key);
+insert into src values (1);
+create view v as select nextval('s') x from src;
+use issue35478;
+select cast(count(x) as signed) as n from issue35478_view.v where currval('s')='0';
+➤ n[-5,64,0]  𝄀
+0
+use issue35478_view;
+select cast(nextval('s') as signed) as n;
+➤ n[-5,64,0]  𝄀
+1
+select cast(count(x) as signed) as n from (select setval('s','900',false) x from src) d where currval('s')='0';
+➤ n[-5,64,0]  𝄀
+0
+select cast(count(x) as signed) as n from (select setval('s','700',0) x from src) d where lastval()='0';
+➤ n[-5,64,0]  𝄀
+0
+select cast(nextval('s') as signed) as n;
+➤ n[-5,64,0]  𝄀
+2
+drop database issue35478_view;
 drop database issue35478;
