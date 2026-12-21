@@ -40,27 +40,27 @@ func TestSequenceRelationNamePolicy(t *testing.T) {
 		proc := newProc(t)
 		defer proc.Free()
 		proc.SetResolveVariableFunc(sequenceCasePolicyResolver(0))
-		require.Equal(t, "MySeq", sequenceRelationName(proc, "MySeq"))
+		require.Equal(t, "MySeq", SequenceRelationName(proc, "MySeq"))
 	})
 
 	t.Run("mode 1 lowercases", func(t *testing.T) {
 		proc := newProc(t)
 		defer proc.Free()
 		proc.SetResolveVariableFunc(sequenceCasePolicyResolver(1))
-		require.Equal(t, "myseq", sequenceRelationName(proc, "MySeq"))
+		require.Equal(t, "myseq", SequenceRelationName(proc, "MySeq"))
 	})
 
 	t.Run("mode 2 keeps the name like CREATE (folding is mode-1-only)", func(t *testing.T) {
 		proc := newProc(t)
 		defer proc.Free()
 		proc.SetResolveVariableFunc(sequenceCasePolicyResolver(2))
-		require.Equal(t, "MySeq", sequenceRelationName(proc, "MySeq"))
+		require.Equal(t, "MySeq", SequenceRelationName(proc, "MySeq"))
 	})
 
 	t.Run("no resolver defaults to the frontend fallback 1", func(t *testing.T) {
 		proc := newProc(t)
 		defer proc.Free()
-		require.Equal(t, "myseq", sequenceRelationName(proc, "MySeq"))
+		require.Equal(t, "myseq", SequenceRelationName(proc, "MySeq"))
 	})
 
 	t.Run("resolver error falls back to mode 1", func(t *testing.T) {
@@ -69,7 +69,7 @@ func TestSequenceRelationNamePolicy(t *testing.T) {
 		proc.SetResolveVariableFunc(func(name string, isSystem, isGlobal bool) (interface{}, error) {
 			return nil, errors.New("sysvar unavailable")
 		})
-		require.Equal(t, "myseq", sequenceRelationName(proc, "MySeq"))
+		require.Equal(t, "myseq", SequenceRelationName(proc, "MySeq"))
 	})
 
 	t.Run("non-int64 value falls back to mode 1", func(t *testing.T) {
@@ -78,12 +78,12 @@ func TestSequenceRelationNamePolicy(t *testing.T) {
 		proc.SetResolveVariableFunc(func(name string, isSystem, isGlobal bool) (interface{}, error) {
 			return "1", nil
 		})
-		require.Equal(t, "myseq", sequenceRelationName(proc, "MySeq"))
+		require.Equal(t, "myseq", SequenceRelationName(proc, "MySeq"))
 	})
 
 	t.Run("empty name stays empty", func(t *testing.T) {
 		proc := newProc(t)
 		defer proc.Free()
-		require.Equal(t, "", sequenceRelationName(proc, ""))
+		require.Equal(t, "", SequenceRelationName(proc, ""))
 	})
 }

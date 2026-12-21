@@ -64,8 +64,9 @@ func (c *cursor) openRecursive() (*recursiveCursor, error) {
 	}
 	var err error
 	state.kernel, err = openKernel(r.proc, func(p *process.Process, ports []*DemandInput) (vm.Operator, error) {
+		// A dependent query runs on one worker, so does its deduplication.
 		op := mergecte.NewArgument().WithNodeCnt(len(n.SourceStep) - 1).WithDistinct(n.RecursiveUnionDistinct).
-			WithDedupKeys(n.RecursiveDedupKey)
+			WithDedupKeys(n.RecursiveDedupKey).WithWorkers(1)
 		op.SetAnalyzeControl(int(n.NodeId), false)
 		for _, port := range ports {
 			port.SetIdx(int(n.NodeId))

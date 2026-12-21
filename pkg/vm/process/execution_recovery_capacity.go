@@ -85,8 +85,9 @@ func (c *ExecutionRecoveryCapacity) EnsureCapacity(target uint64) error {
 
 // EnsureCapacityInSteps raises the floor to target exactly as EnsureCapacity
 // does, for a floor raised often by small amounts. The raise may draw on the
-// generation's recovery slack, and a raise the slack cannot cover may admit
-// up to step more bytes of slack; see execution_recovery_slack.go.
+// generation's recovery slack, without the budget's lock when the slack
+// covers it, and a raise the slack cannot cover may admit up to step more
+// bytes of slack; see execution_recovery_slack.go.
 func (c *ExecutionRecoveryCapacity) EnsureCapacityInSteps(target, step uint64) error {
 	return c.ensureCapacity(target, step)
 }
@@ -107,6 +108,9 @@ func (c *ExecutionRecoveryCapacity) ensureCapacity(target, step uint64) error {
 	var err error
 	if step == 0 {
 		err = c.generation.acquireRecoveryCapacity(delta)
+	} else if c.generation.drawRecoverySlack(delta) {
+		c.capacity = target
+		return nil
 	} else {
 		err = c.generation.acquireRecoveryCapacityInSteps(delta, step)
 	}
