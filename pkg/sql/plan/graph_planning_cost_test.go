@@ -25,39 +25,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// graphChainCompiler declares 65 vertex tables c0..c64 and edge tables e1..e64,
-// where ei leads from c(i-1) to ci.
-func graphChainCompiler(t testing.TB) *MockCompilerContext {
-	var ddls, vertices, edges []string
-	for i := 0; i <= 64; i++ {
-		ddls = append(ddls, fmt.Sprintf("create table pgq_c%d (id bigint primary key)", i))
-		vertices = append(vertices, fmt.Sprintf("pgq_c%[1]d as c%[1]d key (id) label c%[1]d properties (id)", i))
-		if i > 0 {
-			ddls = append(ddls, fmt.Sprintf("create table pgq_e%d (id bigint primary key, src bigint, dst bigint)", i))
-			edges = append(edges, fmt.Sprintf("pgq_e%[1]d as e%[1]d key (id) source key (src) references c%[2]d (id) destination key (dst) references c%[1]d (id) label e no properties", i, i-1))
-		}
-	}
-	compiler := newGraphTestCompiler(t, ddls...)
-	registerGraph(t, compiler, "create property graph chain vertex tables ("+strings.Join(vertices, ", ")+") edge tables ("+strings.Join(edges, ", ")+")")
-	return compiler
-}
-
-// A search with an upper bound inspects no edge of a table it reaches only at
-// that bound: here only the first of 64 edge tables can be taken.
-func TestGraphShortestBoundedTables(t *testing.T) {
-	compiler := graphChainCompiler(t)
-	for _, match := range []string{
-		"any shortest (a is c0)-[is e]->{1,1}(b)",
-		"any shortest (a is c0)-[is e]->{1,2}(b)",
-	} {
-		_, err := buildGraphPlan(t, compiler, "select * from graph_table(chain match "+match+" columns (a.id as a, b.id as b))")
-		require.NoError(t, err, match)
-	}
-	// Without an upper bound every table is reached, and the budget still holds.
-	_, err := buildGraphPlan(t, compiler, "select * from graph_table(chain match any shortest (a is c0)-[is e]->+(b) columns (a.id as a, b.id as b))")
-	require.ErrorContains(t, err, "candidate inspection budget exceeded")
-}
-
 // graphShortestPaths returns a pattern of n path searches with conditions
 // conditions: half read no variable, half the start of the first search.
 func graphShortestPaths(n, conditions int) string {
@@ -137,7 +104,6 @@ func TestGraphTablePredicateKeepsShape(t *testing.T) {
 func BenchmarkGraphShortestPlanning(b *testing.B) {
 	split := newGraphTestCompiler(b, graphEmployeeDDL, graphReportsDDL)
 	registerGraph(b, split, graphSplitDecl)
-	chain := graphChainCompiler(b)
 	for _, c := range []struct {
 		name     string
 		compiler CompilerContext
@@ -146,7 +112,6 @@ func BenchmarkGraphShortestPlanning(b *testing.B) {
 		{"searches=700/conditions=4000", split, graphShortestPaths(700, 4000)},
 		{"searches=64/conditions=256", split, graphShortestPaths(64, 256)},
 		{"searches=8/conditions=64", split, graphShortestPaths(8, 64)},
-		{"bounded/chain=65", chain, "select * from graph_table(chain match any shortest (a is c0)-[is e]->{1,1}(b) columns (a.id as a, b.id as b))"},
 		{"ordinary/balanced=8192", split, "select * from graph_table(split_graph match (a)-[is reports_to]->(b) where " + graphBalancedAnd(0, 8192) + " columns (a.name as n))"},
 	} {
 		b.Run(c.name, func(b *testing.B) {

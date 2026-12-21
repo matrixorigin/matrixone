@@ -163,10 +163,11 @@ type graphStartFilter struct {
 // searched, and evaluates it, on its own.
 //
 // Each condition of the graph predicate is read once for the variables it
-// reads, so that the work does not grow with the product of searches and
-// conditions. A search only tries those on its start. Those on no variable that
-// can be evaluated again limit every search as one condition. If no condition
-// moves, the graph predicate stays as it was written.
+// reads, so that a search only tries those on its start, and the work grows
+// with the product of searches and conditions only for searches that start at
+// the same variable. Those on no variable that can be evaluated again limit
+// every search as one condition. If no condition moves, the graph predicate
+// stays as it was written.
 func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 	searches := false
 	for _, path := range p.pattern.Paths {
@@ -178,7 +179,7 @@ func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 	}
 	byStart := make(map[string][]int)
 	var constants []tree.Expr
-	var once []int // on no variable, and may give another answer each time
+	var volatile []int // on no variable, and may give another answer each time
 	for i, condition := range conditions {
 		switch variable, reads := p.conditionReads(ctx, condition); reads {
 		case graphReadsStart:
@@ -186,7 +187,7 @@ func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 		case graphReadsNothing:
 			constants = append(constants, condition)
 		case graphReadsNothingOnce:
-			once = append(once, i)
+			volatile = append(volatile, i)
 		}
 	}
 	constant := graphAndAll(constants)
@@ -226,8 +227,8 @@ func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 		}
 		if single {
 			// The first search that can take them takes them all.
-			candidates = append(candidates[:len(candidates):len(candidates)], once...)
-			once = nil
+			candidates = append(candidates[:len(candidates):len(candidates)], volatile...)
+			volatile = nil
 		}
 		for _, i := range candidates {
 			if moved[i] {
@@ -395,13 +396,7 @@ func (p *graphPatternPlanner) newGraphSearch(ctx context.Context, path int, star
 		most:   int(hop.Quantifier.Max),
 	}
 	budget := p.builder.graphBudget
-	// The tables are reached breadth-first, so depth is the fewest edges to
-	// each. No path leaves a table at the upper bound.
-	depth := []int{0}
 	for i := 0; i < len(s.tables); i++ {
-		if s.most >= 0 && depth[i] >= s.most {
-			continue
-		}
 		for _, edge := range p.positions[p.offsets[path]+1].edges {
 			for _, reverse := range [...]bool{false, true} {
 				if (reverse && hop.Direction == tree.GraphOutgoing) || (!reverse && hop.Direction == tree.GraphIncoming) {
@@ -419,7 +414,6 @@ func (p *graphPatternPlanner) newGraphSearch(ctx context.Context, path int, star
 				if _, seen := s.number[to.vertex]; !seen {
 					s.number[to.vertex] = len(s.tables)
 					s.tables = append(s.tables, to.vertex)
-					depth = append(depth, depth[i]+1)
 				}
 			}
 		}

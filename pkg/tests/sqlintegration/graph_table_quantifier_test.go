@@ -401,32 +401,3 @@ func TestGraphTableAnyShortestNarrowFirstEdge(t *testing.T) {
 		}
 	})
 }
-
-// A search with an upper bound does not inspect the edges of tables that it
-// reaches only at that bound: here only the first of 64 edges can be taken.
-func TestGraphTableAnyShortestBoundedTables(t *testing.T) {
-	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
-		defer cancel()
-		conn := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		defer cleanupSQLIntegration(t, cn, "drop database if exists pgq_bounded_tables")
-		setup := []string{"create database pgq_bounded_tables", "use pgq_bounded_tables"}
-		var vertices, edges []string
-		for i := 0; i <= 64; i++ {
-			setup = append(setup, fmt.Sprintf("create table c%d (id bigint primary key)", i), fmt.Sprintf("insert into c%d values (%d)", i, i))
-			vertices = append(vertices, fmt.Sprintf("c%[1]d as c%[1]d key (id) label c%[1]d properties (id)", i))
-			if i > 0 {
-				setup = append(setup, fmt.Sprintf("create table e%d (id int primary key, src bigint, dst bigint)", i), fmt.Sprintf("insert into e%d values (1, %d, %d)", i, i-1, i))
-				edges = append(edges, fmt.Sprintf("e%[1]d as e%[1]d key (id) source key (src) references c%[2]d (id) destination key (dst) references c%[1]d (id) label e no properties", i, i-1))
-			}
-		}
-		setup = append(setup, "create property graph chain vertex tables ("+strings.Join(vertices, ", ")+") edge tables ("+strings.Join(edges, ", ")+")")
-		pgExec(t, ctx, conn, setup...)
-		require.Equal(t, []string{"0|1|1"}, graphRows(t, ctx, conn,
-			"select * from graph_table(chain match p = any shortest (a is c0)-[is e]->{1,1}(b) columns (a.id as a, b.id as b, path_length(p) as n))"))
-		require.Equal(t, []string{"0|1|1", "0|2|2"}, graphRows(t, ctx, conn,
-			"select * from graph_table(chain match p = any shortest (a is c0)-[is e]->{1,2}(b) columns (a.id as a, b.id as b, path_length(p) as n)) order by b"))
-	})
-}

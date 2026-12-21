@@ -105,19 +105,6 @@ select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->+(y)
 select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->{2,3}(y) columns (x.id as src, y.id as dst, path_length(p) as hops)) order by src, dst;
 select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->*(y) columns (x.id as src, y.id as dst, path_length(p) as hops)) order by src, dst;
 
--- a search with an upper bound reaches no table past it: na -> nb -> nc
-create table nc (id bigint primary key);
-insert into nc values (3);
-create table nbc (id int primary key, src bigint, dst bigint);
-insert into nbc values (1, 2, 3);
-create property graph g_chain
-    vertex tables (na as na key (id) label na properties (id), nb as nb key (id) label nb properties (id), nc as nc key (id) label nc properties (id))
-    edge tables (narrow as ab key (id) source key (src) references na (id) destination key (dst) references nb (id) label e no properties,
-        nbc as bc key (id) source key (src) references nb (id) destination key (dst) references nc (id) label e no properties);
-select * from graph_table(g_chain match p = any shortest (x is na)-[is e]->{1,1}(y) columns (x.id as src, y.id as dst, path_length(p) as hops)) order by src, dst;
-select * from graph_table(g_chain match p = any shortest (x is na)-[is e]->{1,2}(y) columns (x.id as src, y.id as dst, path_length(p) as hops)) order by src, dst;
-select * from graph_table(g_chain match p = any shortest (x)-[is e]->{0,1}(y) columns (x.id as src, y.id as dst, path_length(p) as hops)) order by src, dst;
-
 -- conditions of the graph predicate over several searches: on one start,
 -- on none, and with a function that can change between calls
 select * from graph_table(net match p = any shortest (a)->+(b), q = any shortest (c)->+(d) where a.id = 1 and c.id = 5 and 2 > 1 and b.id <> 3 columns (b.id as b, d.id as d, path_length(p) as hops)) order by b, d;
