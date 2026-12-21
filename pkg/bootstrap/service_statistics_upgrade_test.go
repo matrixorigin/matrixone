@@ -16,6 +16,7 @@ package bootstrap
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_6"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_7"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_8"
+	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_9"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -63,7 +65,9 @@ func TestPublishedCatalogUpgradeRoutes(t *testing.T) {
 		{name: "query_catalog_before_metrics", offset: 1, route: "4.0.8 4.0.9 4.0.10"},
 		{name: "query_catalog_with_metrics", offset: 2, route: "4.0.8 4.0.9 4.0.10"},
 		{name: "main_with_catalog_repairs", offset: 1, route: "4.0.9 4.0.10"},
-		{name: "already_current", offset: 1, route: "4.0.10"},
+		{name: "main_with_hive_catalogs", offset: 1, route: "4.0.10 4.0.10"},
+		{name: "main_with_desc_index_metadata", offset: 2, route: "4.0.10 4.0.10"},
+		{name: "already_current", offset: 3, route: "4.0.10"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runtime.RunTest("", func(runtime.Runtime) {
@@ -86,7 +90,8 @@ func TestPublishedCatalogUpgradeRoutes(t *testing.T) {
 				s := newServiceForTest("", &memLocker{}, clock.NewHLCClock(func() int64 { return 0 }, 0), nil, exec, func(s *service) { s.initUpgrade() })
 				t.Cleanup(s.stopper.Stop)
 				require.Equal(t, "4.0.10", s.GetFinalVersion())
-				require.Equal(t, int32(1), s.GetFinalVersionOffset())
+				require.Equal(t, int32(3), s.GetFinalVersionOffset())
+				require.Equal(t, uint32(1), v4_0_9.Handler.Metadata().VersionOffset)
 				require.Equal(t, uint32(2), v4_0_8.Handler.Metadata().VersionOffset)
 				require.Equal(t, uint32(67), v4_0_7.Handler.Metadata().VersionOffset)
 				require.Equal(t, uint32(5), v4_0_6.Handler.Metadata().VersionOffset)
@@ -94,7 +99,7 @@ func TestPublishedCatalogUpgradeRoutes(t *testing.T) {
 				require.Len(t, upgrades, len(route)-1)
 				require.Equal(t, len(route) == 1, s.upgrade.finalVersionCompleted.Load())
 				for i, to := range route[1:] {
-					values := fmt.Sprintf("values ('%s', '%s', '4.0.10', 1,", route[i], to)
+					values := fmt.Sprintf("values ('%s', '%s', '4.0.10', 3,", route[i], to)
 					switch to {
 					case "4.0.8":
 						values += fmt.Sprintf(" %d, %d, %d, %d, 0, 0,", versions.StateCreated, versions.Yes, versions.No, i)
@@ -204,6 +209,7 @@ func TestLateTenantUpgradeUsesPersistedVersionAndCachesOnlyCommittedResult(t *te
 
 func TestMaybeUpgradeTenantDoesNotCacheUncommittedOrFailedChecks(t *testing.T) {
 	final := statisticsFinalUpgradeVersion()
+	migrationErr := errors.New("column migration unavailable")
 	for _, test := range []struct {
 		name           string
 		version        string
@@ -237,8 +243,10 @@ func TestMaybeUpgradeTenantDoesNotCacheUncommittedOrFailedChecks(t *testing.T) {
 							latest.Version = test.clusterVersion
 						}
 						return statisticsLatestVersionResult(t, latest, versions.StateReady), nil
-					case strings.HasPrefix(sql, "SELECT tbl.rel_createsql") && test.failUpgrade:
-						return executor.Result{}, moerr.NewInternalErrorNoCtx("view migration unavailable")
+					case test.failUpgrade &&
+						strings.HasPrefix(sql, "SELECT mo_show_visible_bin(atttyp, 2)") &&
+						strings.Contains(sql, "att_relname = 'mo_user_defined_function' and attname = 'sql_mode'"):
+						return executor.Result{}, migrationErr
 					default:
 						return executor.Result{}, fmt.Errorf("unexpected SQL: %s", sql)
 					}
@@ -255,6 +263,8 @@ func TestMaybeUpgradeTenantDoesNotCacheUncommittedOrFailedChecks(t *testing.T) {
 					upgraded, err := b.MaybeUpgradeTenant(t.Context(), fetch, txnOp)
 					if test.ownTxn {
 						require.NoError(t, err)
+					} else if test.failUpgrade {
+						require.ErrorIs(t, err, migrationErr)
 					} else {
 						require.Error(t, err)
 					}

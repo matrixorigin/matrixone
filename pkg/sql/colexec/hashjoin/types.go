@@ -589,6 +589,29 @@ func (ctr *container) cleanBatch(proc *process.Process) {
 	ctr.freeRightRowsMatched(proc)
 }
 
+// newRightRowsMatched replaces the bitmap of matched build rows with an empty
+// one for the current build. Each probe worker keeps its own, as large as the
+// build, and those of workers that are done wait for the merger: they count
+// against the statement's memory.
+func (ctr *container) newRightRowsMatched(hashJoin *HashJoin, proc *process.Process) (err error) {
+	ctr.rightRowsMatched.Free()
+	ctr.rightRowsMatched = nil
+	mp := proc.Mp()
+	if hashJoin.allocationAccount != nil {
+		mp, err = mp.WithAccount(
+			hashJoin.allocationAccount,
+			mpool.AllocationOwnerHashBuild,
+			hashJoinAllocationSiteMatchedRows,
+			mpool.AllocationCapacityClassDefault,
+		)
+		if err != nil {
+			return err
+		}
+	}
+	ctr.rightRowsMatched, err = colexec.NewRowBitmap(ctr.rightRowCnt, mp)
+	return err
+}
+
 func (ctr *container) freeRightRowsMatched(proc *process.Process) {
 	ctr.rightRowsMatched.Free()
 	ctr.rightRowsMatched = nil
@@ -628,6 +651,23 @@ func (ctr *container) cleanEqCondExecutors() {
 	}
 	ctr.eqCondExecs = nil
 	ctr.eqCondVecs = nil
+}
+
+// CanPruneSpillMisses requires the same hash representation on both sides
+// and no observable work for a row that has no matching build key.
+func (hashJoin *HashJoin) CanPruneSpillMisses() bool {
+	if hashJoin.IsRightJoin || hashJoin.ExistenceOnly || (!hashJoin.IsInner() && !hashJoin.IsLeftSemi()) || hashJoin.AsofBuildLeft ||
+		hashJoin.NonEqCond != nil || hashJoin.JoinDiagnostic != nil || hashJoin.OwnsConstantFilterDiagnostics ||
+		len(hashJoin.EqConds) != 2 || len(hashJoin.EqConds[0]) == 0 || len(hashJoin.EqConds[0]) != len(hashJoin.EqConds[1]) {
+		return false
+	}
+	for i, l := range hashJoin.EqConds[0] {
+		r := hashJoin.EqConds[1][i]
+		if l == nil || r == nil || l.GetCol() == nil || r.GetCol() == nil || l.Typ.Id != r.Typ.Id || !types.T(l.Typ.Id).IsInteger() {
+			return false
+		}
+	}
+	return true
 }
 
 func (hashJoin *HashJoin) IsInner() bool {

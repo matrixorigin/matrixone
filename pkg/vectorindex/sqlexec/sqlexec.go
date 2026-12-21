@@ -174,6 +174,29 @@ func (s *SqlProcess) BuildSnapshotTS() int64 {
 	return op.Txn().SnapshotTS.PhysicalTime
 }
 
+// ReadSnapshotTS returns the full timestamp used by index-table reads. Keep the
+// logical component when comparing a load with a committed cache invalidation.
+func (s *SqlProcess) ReadSnapshotTS() (timestamp.Timestamp, bool) {
+	if s == nil {
+		return timestamp.Timestamp{}, false
+	}
+	var op client.TxnOperator
+	switch {
+	case s.Proc != nil:
+		op = s.Proc.GetTxnOperator()
+	case s.SqlCtx != nil:
+		op = s.SqlCtx.TxnOperator
+	}
+	if op == nil {
+		return timestamp.Timestamp{}, false
+	}
+	if ts := s.EffectiveSnapshotTS(); ts != nil {
+		return *ts, true
+	}
+	ts := op.SnapshotTS()
+	return ts, !ts.IsEmpty()
+}
+
 // ApplyScanSnapshot threads a planner-resolved named snapshot onto this SqlProcess and returns
 // the effective historical read timestamp, or nil when the snapshot is not historical relative
 // to the current txn -- in which case nothing is bound and the read proceeds as an ordinary
@@ -476,9 +499,6 @@ func runSql(sqlproc *SqlProcess, sql string, optimizerHints string) (executor.Re
 		// SqlCtx is the background entry point (no frontend session) —
 		// inherits the default IsFrontend=false (i.e. background).
 		opts := executor.Options{}.
-			// All runSql and runSqlWithResult is a part of input sql, can not incr statement.
-			// All these sub-sql's need to be rolled back and retried en masse when they conflict in pessimistic mode
-			WithDisableIncrStatement().
 			WithTxn(sqlctx.Txn()).
 			WithDatabase(sqlproc.executionDatabase("")).
 			WithAccountID(accountId).
@@ -487,6 +507,11 @@ func runSql(sqlproc *SqlProcess, sql string, optimizerHints string) (executor.Re
 			WithIndexRelationPolicy(sqlproc.IndexRelationPolicy).
 			WithIndexMaintenanceSpec(sqlproc.IndexMaintenanceSpec).
 			WithIndexMaintenanceValidator(sqlproc.IndexMaintenanceValidator)
+		// Borrowed transactions must retry with their enclosing statement.
+		// Standalone catalog commands own their statement and need normal RC retries.
+		if opts.HasExistsTxn() {
+			opts = opts.WithDisableIncrStatement()
+		}
 		return exec.Exec(execCtx, sql, opts)
 
 	}

@@ -2581,6 +2581,41 @@ func TestMaterializedViewDistinctIntegerLiteralFallsBack(t *testing.T) {
 	require.Empty(t, refreshSQL)
 }
 
+func TestMaterializedViewIncrementalRejectsPositionalGroupAndEmptyInput(t *testing.T) {
+	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	for _, def := range mock.ctxt.tables {
+		def.DbName = "tpch"
+		def.DbId = 1
+	}
+	for _, tc := range []struct {
+		name   string
+		query  string
+		reason string
+	}{
+		{
+			name:   "positional group",
+			query:  "select count(n_name) as n, 2 as k from nation group by 2",
+			reason: "MV_FAST_UNSUPPORTED_POSITIONAL_GROUP",
+		},
+		{
+			name:   "constant group with no source columns",
+			query:  "select abs(1) as k, count(*) as n from nation group by abs(1)",
+			reason: "MV_FAST_UNSUPPORTED_EXPRESSION_OR_GROUPING",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := runOneStmt(mock, t, "create materialized view mv_fast refresh fast on change as "+tc.query)
+			require.ErrorContains(t, err, tc.reason)
+			p, err := runOneStmt(mock, t, "create materialized view mv_force refresh force on change as "+tc.query)
+			require.NoError(t, err)
+			def := p.GetDdl().GetCreateView().GetTableDef()
+			mv, err := mvdefinition.Decode(mvdefinition.PropertyValue(def, mvdefinition.Property), false)
+			require.NoError(t, err)
+			require.Empty(t, mv.Incremental)
+		})
+	}
+}
+
 func TestMaterializedViewRetractionStrategy(t *testing.T) {
 	for _, tc := range []struct {
 		expr     string
@@ -7262,6 +7297,28 @@ func TestBuildIndexRejectsTextBlobPlainIndex(t *testing.T) {
 		"CREATE TABLE blob_comp_pk_err (b BLOB, id INT, PRIMARY KEY(b, id));",
 	}
 	runTestShouldError(mock, t, sqlerrs)
+}
+
+func TestBuildSecondaryIndexPersistsDeclaredKeyPartOrder(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	logicPlan, err := runOneStmt(mock, t, "CREATE TABLE index_order (id INT PRIMARY KEY, a VARCHAR(12), b INT, c INT, "+
+		"INDEX ordered (a(4) DESC, b ASC, c), UNIQUE INDEX ordered_unique (b ASC, c DESC), INDEX default_order (b))")
+	require.NoError(t, err)
+	indexes := logicPlan.GetDdl().GetCreateTable().GetTableDef().GetIndexes()
+	require.Len(t, indexes, 3)
+	expected := map[string]string{"ordered": "DAA", "ordered_unique": "AD", "default_order": ""}
+	for _, idx := range indexes {
+		var order string
+		if idx.IndexAlgoParams != "" {
+			params, err := catalog.IndexParamsStringToMap(idx.IndexAlgoParams)
+			require.NoError(t, err)
+			order = params[catalog.IndexAlgoParamKeyPartOrder]
+		}
+		require.Equal(t, expected[idx.IndexName], order, idx.IndexName)
+		if idx.IndexName == "ordered" {
+			require.Equal(t, map[string]int{"a": 4}, catalog.IndexPrefixLengthsFromParams(idx.IndexAlgoParams))
+		}
+	}
 }
 
 func TestBuildRegularSecondaryIndexPersistsPrefixLengths(t *testing.T) {

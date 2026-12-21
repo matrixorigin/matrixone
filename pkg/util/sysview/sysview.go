@@ -44,7 +44,7 @@ var (
 		InformationSchemaKeyColumnUsageDDL,
 		InformationSchemaColumnsDDL,
 		InformationSchemaProfilingDDL,
-		InformationSchemaProcesslistDDL,
+		InformationSchemaProcesslistWithIDDDL,
 		InformationSchemaUserPrivilegesDDL,
 		InformationSchemaSchemataDDL,
 		InformationSchemaCharacterSetsDDL,
@@ -56,7 +56,7 @@ var (
 		// The current STATISTICS identity reports retained prefix lengths
 		// as a typed SUB_PART and keeps actual SQL NULL for whole-column
 		// parts (#30935).
-		InformationSchemaStatisticsPrefixSubPartDDL,
+		InformationSchemaStatisticsIndexOrderDDL,
 		InformationSchemaReferentialConstraintsDDL,
 		InformationSchemaCheckConstraintsDDL,
 		InformationSchemaEnginesDDL,

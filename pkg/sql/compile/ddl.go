@@ -1353,7 +1353,8 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 					return err
 				}
 
-				// Avoid modifying slice directly during iteration
+				// Dispatch while the dropped index definitions are still available.
+				dispatchPluginDropIndexes(s, c, dbSource, dbName, tblName, oTableDef, constraintName)
 				oTableDef.Indexes = notDroppedIndex
 				extra.IndexTables = newIndexes
 			}

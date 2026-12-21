@@ -10,6 +10,78 @@ drop database if exists binary_string_function_semantics;
 create database binary_string_function_semantics;
 use binary_string_function_semantics;
 
+-- CAST AS BINARY supplies a BLOB branch without changing the selected text's character semantics.
+create table coalesce_left (id int primary key, txt varchar(20), bin varbinary(20));
+insert into coalesce_left values (1, '中a', _binary'xy'), (2, null, X'E4B8AD61'), (3, null, null);
+select id, hex(left(coalesce(txt, cast(bin as binary)), 1)) as h, if(hex(left(coalesce(txt, cast(bin as binary)), 1)) <=> hex(case when txt is not null then left(txt, 1) else left(cast(bin as binary), 1) end), 1, 0) as same_as_case, charset(left(coalesce(txt, cast(bin as binary)), 1)) as cs, collation(left(coalesce(txt, cast(bin as binary)), 1)) as coll, field(left(coalesce(txt, cast(bin as binary)), 1), '中', X'E4') as pos from coalesce_left order by id;
+select id, hex(left(cast(coalesce(txt, cast(bin as binary)) as binary(4)), 1)) as h from coalesce_left order by id;
+select id, hex(left(x, 1)) as h from (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left limit 3) d order by id;
+-- A scalar LIMIT preserves the selected domain even when the projected result is BLOB.
+select hex(left((select coalesce(txt, cast(bin as binary)) from coalesce_left where id = 1 limit 1), 1)) as text_h, hex(left((select coalesce(txt, cast(bin as binary)) from coalesce_left where id = 2 limit 1), 1)) as binary_h, hex(left((select coalesce(txt, cast(bin as binary)) from coalesce_left where id = 3 limit 1), 1)) as null_h;
+
+-- Window passthrough preserves the same bytes, character count and prefix.
+select id, hex(x) as whole, char_length(x) as chars, hex(left(x, 1)) as first_h from (select id, coalesce(txt, bin) as x from coalesce_left) d order by id;
+select id, hex(x) as whole, char_length(x) as chars, hex(left(x, 1)) as first_h, row_number() over (order by id) as rn from (select id, coalesce(txt, bin) as x from coalesce_left) d order by id;
+-- Exercise window arguments and both kinds of window keys.
+select id, max(char_length(x)) over (partition by id) as chars, row_number() over (partition by char_length(x) order by id) as part_n, row_number() over (order by char_length(x) desc, id) as sort_n from (select id, coalesce(txt, bin) as x from coalesce_left) d order by id;
+-- Both fused window results follow the widened child projection.
+select id, char_length(x) as chars, min(id) over w as lo, max(id) over w as hi from (select id, coalesce(txt, bin) as x from coalesce_left) d window w as (partition by mod(id, 2) order by id rows unbounded preceding) order by id;
+
+-- Check the volatile projection against its own value on every row.
+select count(*) as sampled, count(case when (whole = '' and first = '') or (whole = 'E4B8AD61' and first = 'E4B8AD') then 1 end) as consistent from (select hex(x) as whole, hex(left(x, 1)) as first from (select repeat(coalesce(txt, cast(bin as binary)), if(rand() < 0.5, 0, 1)) x from coalesce_left cross join generate_series(1, 64) g where id = 1) d) pairs;
+-- A nested consumer in a predicate must run before selecting its enclosing arm.
+select char_length(coalesce(nullif(left(coalesce(txt, bin), 1), '中'), 'xyz')) as fallback_len, hex(left(coalesce(case when char_length(coalesce(txt, cast(bin as binary))) = 2 then txt end, cast(bin as binary)), 1)) as picked from coalesce_left where id = 1;
+select hex(left(coalesce(txt, cast(uuid() as binary)), 1)) as uuid_prefix from coalesce_left where id = 1;
+-- A CTE with a materialized derived LIMIT exposes its binary declaration.
+with limited as (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left limit 3) select id, char_length(x) as bytes_n from limited order by id;
+-- TRIM reads its third argument. LPAD consumes characters but returns a byte buffer.
+select id, char_length(trim(both 'a' from coalesce(txt, bin))) as trimmed, char_length(lpad(coalesce(txt, bin), 3, 'z')) as lp, char_length(rpad(coalesce(txt, bin), 3, 'z')) as rp, ord(coalesce(txt, bin)) as code, char_length(quote(coalesce(txt, bin))) as quoted from coalesce_left order by id;
+select id, char_length(insert(coalesce(txt, bin), 2, 1, 'b')) as replaced, char_length(substring(coalesce(txt, bin), 2)) as tail_chars, character_length(rtrim(ltrim(coalesce(txt, bin)))) as trimmed from coalesce_left order by id;
+-- A folded IF with a binary result remains binary when selected by COALESCE.
+select id, char_length(coalesce(bin, if(false, X'ff', '中a'))) as chars from coalesce_left order by id;
+with src as (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left), fwd as (select id, lower(x) as y from src) select id, hex(left(y, 1)) as prefix_h, char_length(y) as chars from fwd order by id;
+-- Storing the bytes discards the execution-local domain.
+drop table if exists stored_mixed_value;
+create table stored_mixed_value as select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left;
+select id, char_length(x) as chars from stored_mixed_value order by id;
+drop table if exists stored_mixed_value;
+
+-- CTAS must preserve the scalar result and its declared capacity.
+create table scalar_blob_slice_hex as select hex(left((select coalesce(txt, cast(bin as binary)) from coalesce_left where id = 1 limit 1), 1)) as h;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'scalar_blob_slice_hex' and column_name = 'h';
+select h from scalar_blob_slice_hex;
+drop table scalar_blob_slice_hex;
+
+-- A transparent projection must keep enough capacity to store the full HEX value.
+create table projected_blob_slice_hex as select id, hex(left(x, 1)) as l, hex(right(reverse(x), 1)) as r, hex(substring(x, 1, 1)) as s, hex(substr(x, 1, 1)) as sub, hex(mid(x, 1, 1)) as m, hex(left(cast(x as binary(4)), 1)) as bytes_h from (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left) d;
+select column_name, data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'projected_blob_slice_hex' and column_name <> 'id' order by column_name;
+select id, l, r, s, sub, m, bytes_h from projected_blob_slice_hex order by id;
+drop table projected_blob_slice_hex;
+
+-- Exercise both sides of the former projection cutoff in CTAS.
+create table projected_blob_hex_depth_7 as select id, hex(left(x, 1)) as h from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left) d) d) d) d) d) d) d) d;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'projected_blob_hex_depth_7' and column_name = 'h';
+select id, h from projected_blob_hex_depth_7 order by id;
+drop table projected_blob_hex_depth_7;
+create table projected_blob_hex_depth_8 as select id, hex(left(x, 1)) as h from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, x from (select id, coalesce(txt, cast(bin as binary)) as x from coalesce_left) d) d) d) d) d) d) d) d) d;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'projected_blob_hex_depth_8' and column_name = 'h';
+select id, h from projected_blob_hex_depth_8 order by id;
+drop table projected_blob_hex_depth_8;
+
+-- Repeated projection references keep distinct mixed-domain and byte-only widths.
+select id, hex(left(x, 1)) as mixed_h, hex(left(b, 1)) as binary_h from (select id, x, coalesce(b, b) as b from (select id, x, coalesce(b, b) as b from (select id, coalesce(txt, cast(bin as binary)) as x, cast(bin as binary) as b from coalesce_left) d) d) d order by id;
+
+-- Binary UPPER keeps its bytes while the outer consumers use the selected character domain.
+select id, hex(right(upper(coalesce(txt, cast(bin as binary))), 1)) as r, hex(substring(ucase(coalesce(txt, cast(bin as binary))), 2, 1)) as s, hex(reverse(to_upper(coalesce(txt, cast(bin as binary))))) as rev from coalesce_left order by id;
+-- UPPER on a declared text value converts case. Binary LOWER and its aliases preserve it.
+select id, hex(right(lower(coalesce(upper(txt), cast(bin as binary))), 1)) as r, hex(substring(lcase(coalesce(upper(txt), cast(bin as binary))), 2, 1)) as s, hex(reverse(to_lower(coalesce(upper(txt), cast(bin as binary))))) as rev from coalesce_left order by id;
+-- A mergeable projection forwards the selected value's domain through UPPER.
+select id, hex(reverse(x)) as rev from (select id, upper(coalesce(txt, cast(bin as binary))) as x from coalesce_left) d order by id;
+-- A materialized projection exposes only the binary declaration.
+select id, hex(left(x, 1)) as h, hex(right(x, 1)) as r from (select id, lower(coalesce(upper(txt), cast(bin as binary))) as x from coalesce_left limit 3) d order by id;
+-- The length expression keeps its own binding even when it contains the same COALESCE.
+select id, hex(left(coalesce(txt, cast(bin as binary)), if(hex(upper(coalesce(txt, cast(bin as binary)))) = 'E4B8AD61', 2, 0))) as h from coalesce_left order by id;
+
 select length('你a'), char_length('你a'), length(X'e4bda061'), char_length(X'e4bda061'),
        ord('你a'), ord(X'e4bda061');
 select hex(left('你a', 1)), hex(left(X'e4bda061', 1)),
@@ -82,7 +154,38 @@ select id, char_length(x), hex(left(x, 1)), hex(reverse(x))
 from (select id, coalesce(txt, bin) x from domains limit 3) d order by id;
 select id, hex(left(coalesce(x, '你a'), 1)), hex(reverse(coalesce(x, '你a')))
 from (select id, coalesce(txt, bin) x from domains limit 3) d order by id;
--- Equal-rank binary columns own conditional declarations before another selector.
+-- A single reference allows LIMIT pushdown and projection inlining.
+select id, hex(left(coalesce(x, invalid_bytes), 1)) as h from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains limit 3) d order by id;
+-- LOWER forwards the projected value to another selector.
+select id, hex(left(coalesce(lower(x), invalid_bytes), 1)) as h from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains limit 3) d order by id;
+-- An intermediate projection can forward a materialized value through LOWER.
+select id, hex(left(coalesce(z, invalid_bytes), 1)) as h from (select id, invalid_bytes, lower(x) as z from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains limit 3) d) e order by id;
+-- Without a materialization boundary the same projection can forward the text domain.
+select id, hex(left(coalesce(z, invalid_bytes), 1)) as h from (select id, invalid_bytes, lower(x) as z from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d) e order by id;
+-- A later COALESCE arm can forward the materialized value through NULLIF.
+select id, hex(substring(coalesce(if(id = 2, '你a', null), z, invalid_bytes), 1, 1)) as h from (select id, invalid_bytes, nullif(ucase(x), X'00') as z from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains limit 3) d) e order by id;
+-- The declaration belongs to the block with LIMIT even if it selects an alias.
+select id, hex(left(coalesce(z, invalid_bytes), 1)) as h from (select id, invalid_bytes, x as z from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d order by id limit 3) e order by id;
+-- Multiple references keep the projection. A separate text arm remains character-aware.
+select id, hex(right(coalesce(if(id = 2, '你a', null), x, invalid_bytes), 2)) as r, hex(substring(coalesce(x, invalid_bytes), 1, 1)) as s, hex(reverse(coalesce(x, invalid_bytes))) as rev from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains limit 3) d order by id;
+-- Without LIMIT the selected text domain can reach the outer consumer.
+select id, hex(left(coalesce(x, invalid_bytes), 1)) as h from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d order by id;
+-- An explicit binary declaration has the same byte semantics after merging.
+select id, hex(left(coalesce(cast(x as binary(4)), invalid_bytes), 1)) as h from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d order by id;
+-- CTAS preserves the capacity of reselected text and the materialized byte bound.
+create table reselected_blob_hex as select id, hex(left(coalesce(x, invalid_bytes), 1)) as h from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'reselected_blob_hex' and column_name = 'h';
+select id, h from reselected_blob_hex order by id;
+drop table reselected_blob_hex;
+create table forwarded_blob_hex as select id, hex(left(coalesce(z, invalid_bytes), 1)) as h from (select id, invalid_bytes, lower(x) as z from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains) d) e;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'forwarded_blob_hex' and column_name = 'h';
+select id, h from forwarded_blob_hex order by id;
+drop table forwarded_blob_hex;
+create table materialized_blob_hex as select id, hex(left(coalesce(x, invalid_bytes), 1)) as h from (select id, invalid_bytes, coalesce(txt, cast(bin as binary)) as x from domains limit 3) d;
+select data_type, character_maximum_length from information_schema.columns where table_schema = database() and table_name = 'materialized_blob_hex' and column_name = 'h';
+select id, h from materialized_blob_hex order by id;
+drop table materialized_blob_hex;
+-- Nested selectors keep the domain of the selected row.
 select id, char_length(coalesce(if(id = 2, bin, txt), '')),
        hex(left(coalesce(if(id = 2, bin, txt), ''), 1)),
        hex(reverse(coalesce(if(id = 2, bin, txt), ''))),
@@ -118,7 +221,7 @@ set @conditional_text = true;
 execute conditional_text_stmt using @conditional_text, @conditional_text;
 deallocate prepare conditional_text_stmt;
 
--- Variables compete as declarations, not weak literals; rebinding observes their current type.
+-- Rebinding a variable can change the declaration without changing a selected text arm.
 set @conditional_peer = _binary '';
 select id, hex(reverse(case when id = 1 then txt else @conditional_peer end)),
        char_length(case when id = 1 then txt else @conditional_peer end)
@@ -229,17 +332,29 @@ select char_length((select coalesce(txt, bin) from domains group by coalesce(txt
        hex(reverse((select coalesce(txt, bin) from domains group by coalesce(txt, bin))));
 select char_length((select coalesce(txt, bin) x from domains where id = 1 having x is not null)),
        hex(left((select coalesce(txt, bin) x from domains where id = 1 having x is not null), 1));
--- A unique-key equality can eliminate scalar grouping, unlike one physical row.
+-- The grouped result exposes its declared binary type.
 create table singleton_domains (id int primary key, txt varchar(16), bin varbinary(16));
 insert into singleton_domains values (1, '你a', null);
 select char_length((select coalesce(txt, bin) from singleton_domains group by coalesce(txt, bin))),
        hex(left((select coalesce(txt, bin) from singleton_domains group by coalesce(txt, bin)), 1));
--- COALESCE text values are not yet carried out of a grouped scalar subquery.
--- @bvt:issue#33016
+-- #33016 A primary-key equality proves the scalar GROUP BY can be eliminated.
 select char_length((select coalesce(txt, bin) from singleton_domains where id = 1 group by coalesce(txt, bin))),
        hex(left((select coalesce(txt, bin) from singleton_domains where id = 1 group by coalesce(txt, bin)), 1));
--- @bvt:issue
+insert into singleton_domains values (2, null, X'E4BDA061');
+select char_length((select coalesce(txt, bin) from singleton_domains where id = 2 group by coalesce(txt, bin))) as byte_len,
+       hex(left((select coalesce(txt, bin) from singleton_domains where id = 2 group by coalesce(txt, bin)), 1)) as byte_h,
+       char_length((select coalesce(txt, bin) from singleton_domains where id = 3 group by coalesce(txt, bin))) as empty_len;
 drop table singleton_domains;
+-- A TIMESTAMP(0) comparison can match two distinct DATETIME(6) keys in one group.
+drop table if exists temporal_domains;
+create table temporal_domains (k datetime(6) primary key, txt varchar(16), bin varbinary(16));
+insert into temporal_domains values ('2024-01-01 00:00:00.100000', '你a', null), ('2024-01-01 00:00:00.200000', '你a', null),
+       ('2024-01-01 00:00:01.100000', null, null), ('2024-01-01 00:00:01.200000', null, null);
+select count(*) as matched from temporal_domains where k = cast('2024-01-01 00:00:00' as timestamp(0));
+select char_length((select coalesce(txt, bin) from temporal_domains where k = cast('2024-01-01 00:00:00' as timestamp(0)) group by coalesce(txt, bin))) as grouped_len;
+select count(*) as matched from temporal_domains where cast('2024-01-01 00:00:01' as timestamp(0)) = k;
+select char_length((select coalesce(txt, bin) from temporal_domains where cast('2024-01-01 00:00:01' as timestamp(0)) = k group by coalesce(txt, bin))) as null_len;
+drop table temporal_domains;
 -- Consuming a conditional declaration preserves its bounded binary family.
 create table declared_conditional_slice as
 select id, left(if(d.x is not null, d.x, _binary 'x'), 1) sliced
@@ -409,7 +524,7 @@ select hex(binary_left), hex(binary_lower), hex(text_replace),
        char_length(binary_left), char_length(binary_lower), char_length(text_replace)
 from binary_function_ctas;
 
--- IF owns its binary declaration before LEFT and both SUBSTRING overloads consume bytes.
+-- Both SUBSTRING overloads follow the folded IF value through LEFT.
 select hex(substring(left(if(false, X'ff', '你好'), 2), 2, 1)) as selected_text,
        hex(substring(left(if(false, X'ff', '你好'), 2), 2)) as selected_text_tail,
        hex(substring(left(if(true, X'e4bda0e5a5bd', '你好'), 2), 2, 1)) as selected_binary;

@@ -28,6 +28,46 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestCatalogSchemaCacheConfig(t *testing.T) {
+	const serviceID = "catalog-schema-cache-config"
+	rt := moruntime.DefaultRuntime()
+	moruntime.SetupServiceBasedRuntime(serviceID, rt)
+	t.Cleanup(func() { moruntime.CompareAndDeleteServiceBasedRuntime(serviceID, rt) })
+	for _, tc := range []struct {
+		name, config string
+		want         uint64
+		bad          bool
+	}{
+		{"omitted", "", 640 << 20, false},
+		{"empty section", "[cn.Engine.catalog-schema-cache]", 640 << 20, false},
+		{"disabled", "[cn.Engine.catalog-schema-cache]\nmemory-budget = 0", 0, false},
+		{"zero bytes", `[cn.Engine.catalog-schema-cache]
+memory-budget = "0MB"`, 0, false},
+		{"override", `[cn.Engine.catalog-schema-cache]
+memory-budget = "512MB"`, 512 << 20, false},
+		{"too small", `[cn.Engine.catalog-schema-cache]
+memory-budget = "512KB"`, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg struct{ CN Config }
+			meta, err := toml.Decode(tc.config, &cfg)
+			require.NoError(t, err)
+			require.Empty(t, meta.Undecoded())
+			cfg.CN.UUID = serviceID
+			defaults := cfg.CN
+			defaults.SetDefaultValue()
+			err = cfg.CN.Validate()
+			if tc.bad {
+				require.ErrorContains(t, err, "memory-budget")
+				return
+			}
+			require.NoError(t, err)
+			require.EqualValues(t, tc.want, cfg.CN.schemaCacheConfig().MemoryBudget)
+			require.Equal(t, defaults.schemaCacheConfig(), cfg.CN.schemaCacheConfig())
+		})
+	}
+}
+
 func TestCatalogUpgradeObjectLimitConfig(t *testing.T) {
 	const serviceID = "catalog-upgrade-limit-config"
 	rt := moruntime.DefaultRuntime()

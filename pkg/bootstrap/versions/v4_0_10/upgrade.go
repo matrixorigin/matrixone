@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 )
 
 type versionHandle struct{}
@@ -34,7 +35,7 @@ func (*versionHandle) Metadata() versions.Version {
 		MinUpgradeVersion:       "4.0.9",
 		UpgradeCluster:          versions.No,
 		UpgradeTenant:           versions.Yes,
-		VersionOffset:           1,
+		VersionOffset:           3,
 		RequiredProtocolVersion: defines.MORPCVersion126,
 	}
 }
@@ -47,7 +48,7 @@ func (*versionHandle) Prepare(_ context.Context, txn executor.TxnExecutor, _ boo
 func (*versionHandle) HandleClusterUpgrade(context.Context, executor.TxnExecutor) error { return nil }
 
 func (*versionHandle) HandleTenantUpgrade(_ context.Context, tenantID int32, txn executor.TxnExecutor) error {
-	entry := versions.UpgradeEntry{
+	hiveCatalogs := versions.UpgradeEntry{
 		Schema:    catalog.MO_CATALOG,
 		TableName: catalog.HiveCatalogs,
 		UpgType:   versions.CREATE_NEW_TABLE,
@@ -56,7 +57,16 @@ func (*versionHandle) HandleTenantUpgrade(_ context.Context, tenantID int32, txn
 			return versions.CheckTableDefinition(txn, accountID, catalog.MO_CATALOG, catalog.HiveCatalogs)
 		},
 	}
-	return entry.Upgrade(txn, uint32(tenantID))
+	for _, entry := range [...]versions.UpgradeEntry{
+		hiveCatalogs,
+		versions.InformationSchemaViewUpgradeEntry("STATISTICS", sysview.InformationSchemaStatisticsIndexOrderDDL, defines.MORPCVersion126),
+		versions.InformationSchemaViewUpgradeEntry("PROCESSLIST", sysview.InformationSchemaProcesslistWithIDDDL, defines.MORPCVersion126),
+	} {
+		if err := entry.Upgrade(txn, uint32(tenantID)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (*versionHandle) HandleCreateFrameworkDeps(executor.TxnExecutor) error {

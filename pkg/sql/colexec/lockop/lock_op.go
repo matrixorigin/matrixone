@@ -265,6 +265,11 @@ func callSkipLocked(
 			accepted.Add(uint64(rowIdx))
 		}
 
+		if accepted.IsEmpty() && !input.Last() && result.Status != vm.ExecStop {
+			// An all-skipped batch must not look like EOF to LIMIT or any other
+			// downstream operator. Pull another candidate batch instead.
+			continue
+		}
 		output, err := input.Dup(proc.Mp())
 		if err != nil {
 			return result, err
@@ -274,12 +279,6 @@ func callSkipLocked(
 			return result, err
 		}
 		result.Batch = output
-		if accepted.IsEmpty() && !input.Last() && result.Status != vm.ExecStop {
-			output.Clean(proc.Mp())
-			// An all-skipped batch must not look like EOF to LIMIT or any other
-			// downstream operator. Pull another candidate batch instead.
-			continue
-		}
 		lockOp.ctr.skipLockedOutput = output
 		return result, nil
 	}
@@ -1575,7 +1574,8 @@ func getRetryWaitDuration(err error, retryState *lockRetryState) (time.Duration,
 	}
 
 	now := time.Now()
-	if isBoundedRetryLockError(err) && retryState.backendRetryDeadline.IsZero() {
+	first := retryState.backendRetryDeadline.IsZero()
+	if isBoundedRetryLockError(err) && first {
 		retryState.backendRetryDeadline = now.Add(defaultMaxWaitTimeOnRetryBackendLock)
 	}
 	if retryState.backendRetryDeadline.IsZero() {
@@ -1596,6 +1596,11 @@ func getRetryWaitDuration(err error, retryState *lockRetryState) (time.Duration,
 			return remaining, true
 		}
 		return lockRetryMemoryBackoff, true
+	}
+	// One immediate attempt on a known replacement. Further changes use
+	// the original deadline and backoff, even if the route keeps moving.
+	if first && err == lockservice.ErrLockRouteRefreshed {
+		return 0, true
 	}
 	if remaining < defaultWaitTimeOnRetryLock {
 		return remaining, true

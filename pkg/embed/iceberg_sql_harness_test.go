@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
@@ -55,12 +56,9 @@ const (
 	embeddedIcebergSnapshotCurrent      int64 = 202
 	embeddedIcebergTimestampCutoff            = int64(1767312000000) // 2026-01-02T00:00:00Z in ms.
 	embeddedIcebergAccountRetryInterval       = 100 * time.Millisecond
-	// CREATE ACCOUNT initializes all tenant system tables, so it can legitimately
-	// take longer than a regular SQL statement on a loaded integration runner.
-	// Keep an outer setup budget separate from each attempt so a slow or lost
-	// response cannot consume the retry budget it is supposed to trigger.
-	embeddedIcebergAccountAttemptTimeout = 10 * time.Second
-	embeddedIcebergAccountCreateTimeout  = 30 * time.Second
+	// CREATE ACCOUNT builds all tenant system tables. A shorter per-attempt
+	// deadline can repeatedly cancel a healthy DDL before it commits.
+	embeddedIcebergAccountCreateTimeout = 30 * time.Second
 )
 
 type embeddedIcebergSQLExecer interface {
@@ -73,128 +71,57 @@ func (f embeddedIcebergSQLExecerFunc) ExecContext(ctx context.Context, stmt stri
 	return f(ctx, stmt, args...)
 }
 
-type embeddedIcebergAccountRetryPolicy struct {
-	attemptTimeout time.Duration
-	retryInterval  time.Duration
-}
-
-func defaultEmbeddedIcebergAccountRetryPolicy() embeddedIcebergAccountRetryPolicy {
-	return embeddedIcebergAccountRetryPolicy{
-		attemptTimeout: embeddedIcebergAccountAttemptTimeout,
-		retryInterval:  embeddedIcebergAccountRetryInterval,
-	}
+func TestCreateEmbeddedIcebergTenantAccountSlowDDL(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		execer := embeddedIcebergSQLExecerFunc(func(ctx context.Context, _ string, _ ...any) (sql.Result, error) {
+			calls++
+			select {
+			case <-time.After(12 * time.Second):
+				return nil, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
+		require.NoError(t, createEmbeddedIcebergTenantAccount(t.Context(), execer, "iceacc_slow"))
+		require.Equal(t, 1, calls)
+	})
 }
 
 func TestCreateEmbeddedIcebergTenantAccountRetriesConnectionErrors(t *testing.T) {
-	var calls int
-	var statement string
-	execer := embeddedIcebergSQLExecerFunc(func(_ context.Context, stmt string, _ ...any) (sql.Result, error) {
-		calls++
-		statement = stmt
-		if calls == 1 {
-			return nil, fmt.Errorf("writeto tcp: connection reset by peer")
-		}
-		return nil, nil
-	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	require.NoError(t, createEmbeddedIcebergTenantAccountWithRetryPolicy(
-		ctx,
-		execer,
-		"iceacc_retry",
-		embeddedIcebergAccountRetryPolicy{
-			attemptTimeout: time.Second,
-		},
-	))
-	require.Equal(t, 2, calls)
-	require.Equal(t, "create account if not exists iceacc_retry admin_name 'admin' identified by '111'", statement)
-}
-
-func TestCreateEmbeddedIcebergTenantAccountRetriesExpiredAttempt(t *testing.T) {
-	var calls int
-	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
-	defer cancel()
-	outerDeadline, ok := ctx.Deadline()
-	require.True(t, ok)
-
-	execer := embeddedIcebergSQLExecerFunc(func(ctx context.Context, _ string, _ ...any) (sql.Result, error) {
-		calls++
-		if calls == 1 {
-			attemptDeadline, ok := ctx.Deadline()
-			require.True(t, ok)
-			require.True(t, attemptDeadline.Before(outerDeadline))
-			return nil, context.DeadlineExceeded
-		}
-		return nil, nil
-	})
-
-	require.NoError(t, createEmbeddedIcebergTenantAccountWithRetryPolicy(
-		ctx,
-		execer,
-		"iceacc_slow_attempt",
-		embeddedIcebergAccountRetryPolicy{
-			attemptTimeout: time.Minute,
-		},
-	))
-	require.Equal(t, 2, calls)
-}
-
-func TestCreateEmbeddedIcebergTenantAccountStopsAtExpiredOuterDeadline(t *testing.T) {
-	var calls int
-	execer := embeddedIcebergSQLExecerFunc(func(context.Context, string, ...any) (sql.Result, error) {
-		calls++
-		return nil, nil
-	})
-
-	ctx, cancel := context.WithDeadline(context.Background(), time.Unix(0, 1))
-	defer cancel()
-	<-ctx.Done()
-	err := createEmbeddedIcebergTenantAccountWithRetryPolicy(
-		ctx,
-		execer,
-		"iceacc_outer_deadline",
-		embeddedIcebergAccountRetryPolicy{
-			attemptTimeout: time.Second,
-		},
-	)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Zero(t, calls)
-}
-
-func TestCreateEmbeddedIcebergTenantAccountRejectsInvalidRetryPolicy(t *testing.T) {
-	var calls int
-	execer := embeddedIcebergSQLExecerFunc(func(context.Context, string, ...any) (sql.Result, error) {
-		calls++
-		return nil, nil
-	})
-
-	tests := []struct {
-		name   string
-		policy embeddedIcebergAccountRetryPolicy
-	}{
-		{
-			name: "non-positive attempt timeout",
-		},
-		{
-			name: "negative retry interval",
-			policy: embeddedIcebergAccountRetryPolicy{
-				attemptTimeout: time.Second,
-				retryInterval:  -time.Nanosecond,
-			},
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			require.Error(t, createEmbeddedIcebergTenantAccountWithRetryPolicy(
-				context.Background(),
-				execer,
-				"iceacc_invalid_policy",
-				test.policy,
-			))
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		execer := embeddedIcebergSQLExecerFunc(func(_ context.Context, stmt string, _ ...any) (sql.Result, error) {
+			calls++
+			require.Equal(t, "create account if not exists iceacc_retry admin_name 'admin' identified by '111'", stmt)
+			if calls == 1 {
+				return nil, fmt.Errorf("writeto tcp: connection reset by peer")
+			}
+			return nil, nil
 		})
-	}
-	require.Zero(t, calls)
+		require.NoError(t, createEmbeddedIcebergTenantAccount(t.Context(), execer, "iceacc_retry"))
+		require.Equal(t, 2, calls)
+	})
+}
+
+func TestCreateEmbeddedIcebergTenantAccountBoundsSetup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		calls := 0
+		execer := embeddedIcebergSQLExecerFunc(func(ctx context.Context, _ string, _ ...any) (sql.Result, error) {
+			calls++
+			if calls == 1 {
+				time.Sleep(time.Second)
+				return nil, context.DeadlineExceeded
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		err := createEmbeddedIcebergTenantAccount(t.Context(), execer, "iceacc_stalled")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, 2, calls)
+		require.Equal(t, embeddedIcebergAccountCreateTimeout, time.Since(start))
+	})
 }
 
 func TestCreateEmbeddedIcebergTenantAccountRejectsNonConnectionErrors(t *testing.T) {
@@ -210,7 +137,8 @@ func TestCreateEmbeddedIcebergTenantAccountRejectsNonConnectionErrors(t *testing
 }
 
 func TestCreateEmbeddedIcebergTenantAccountStopsWhenContextIsCancelled(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	var calls int
 	execer := embeddedIcebergSQLExecerFunc(func(_ context.Context, _ string, _ ...any) (sql.Result, error) {
 		calls++
@@ -220,6 +148,8 @@ func TestCreateEmbeddedIcebergTenantAccountStopsWhenContextIsCancelled(t *testin
 
 	err := createEmbeddedIcebergTenantAccount(ctx, execer, "iceacc_cancelled")
 	require.ErrorIs(t, err, context.Canceled)
+	// A caller that has already stopped must never dispatch another SQL request.
+	require.ErrorIs(t, createEmbeddedIcebergTenantAccount(ctx, execer, "iceacc_cancelled"), context.Canceled)
 	require.Equal(t, 1, calls)
 }
 
@@ -902,9 +832,7 @@ func createEmbeddedIcebergTableWithRefModes(t *testing.T, db *embeddedSQLSession
 func openIcebergTenantTestSQL(t *testing.T, c Cluster, rootDB *sql.DB) *embeddedSQLSession {
 	t.Helper()
 	accountName := fmt.Sprintf("iceacc_%d", time.Now().UnixNano())
-	ctx, cancel := context.WithTimeout(context.Background(), embeddedIcebergAccountCreateTimeout)
-	defer cancel()
-	require.NoError(t, createEmbeddedIcebergTenantAccount(ctx, rootDB, accountName))
+	require.NoError(t, createEmbeddedIcebergTenantAccount(t.Context(), rootDB, accountName))
 	t.Cleanup(func() {
 		cleanupDB := openIcebergRootTestDB(t, c)
 		defer cleanupDB.Close()
@@ -923,51 +851,29 @@ func openIcebergTenantTestSQL(t *testing.T, c Cluster, rootDB *sql.DB) *embedded
 }
 
 func createEmbeddedIcebergTenantAccount(ctx context.Context, db embeddedIcebergSQLExecer, accountName string) error {
-	return createEmbeddedIcebergTenantAccountWithRetryPolicy(
-		ctx,
-		db,
-		accountName,
-		defaultEmbeddedIcebergAccountRetryPolicy(),
-	)
-}
-
-func createEmbeddedIcebergTenantAccountWithRetryPolicy(
-	ctx context.Context,
-	db embeddedIcebergSQLExecer,
-	accountName string,
-	policy embeddedIcebergAccountRetryPolicy,
-) error {
-	if policy.attemptTimeout <= 0 {
-		return fmt.Errorf("create embedded Iceberg tenant account: attempt timeout must be positive")
-	}
-	if policy.retryInterval < 0 {
-		return fmt.Errorf("create embedded Iceberg tenant account: retry interval must not be negative")
-	}
+	ctx, cancel := context.WithTimeout(ctx, embeddedIcebergAccountCreateTimeout)
+	defer cancel()
 
 	stmt := fmt.Sprintf("create account if not exists %s admin_name 'admin' identified by '111'", accountName)
 	for {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return fmt.Errorf("create embedded Iceberg tenant account: %w", ctxErr)
 		}
-		attemptCtx, cancel := context.WithTimeout(ctx, policy.attemptTimeout)
-		_, err := db.ExecContext(attemptCtx, stmt)
-		cancel()
+		_, err := db.ExecContext(ctx, stmt)
 		if err == nil {
 			return nil
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("create embedded Iceberg tenant account: %w (last connection error: %v)", ctxErr, err)
+			return fmt.Errorf("create embedded Iceberg tenant account: %w (last SQL error: %v)", ctxErr, err)
 		}
 		if !morpc.IsConnectionError(err) {
 			return err
 		}
 
-		timer := time.NewTimer(policy.retryInterval)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
-			return fmt.Errorf("create embedded Iceberg tenant account: %w (last connection error: %v)", ctx.Err(), err)
-		case <-timer.C:
+			return fmt.Errorf("create embedded Iceberg tenant account: %w (last SQL error: %v)", ctx.Err(), err)
+		case <-time.After(embeddedIcebergAccountRetryInterval):
 		}
 	}
 }

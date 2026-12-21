@@ -50,6 +50,7 @@ func LoadColumnsData(
 		return
 	}
 	dataMeta = meta.MustGetMeta(objectio.SchemaData)
+	policy = sparseBlockReadPolicy(ctx, location, columns, meta, policy)
 	release, fromCache, err = LoadColumnsDataFromMeta(
 		ctx, dataMeta, columns, typs, fs, location, cacheBat, m, policy,
 	)
@@ -152,6 +153,7 @@ func readColumnsData(
 	}
 	name := location.Name().UnsafeString()
 	dataMeta := meta.MustGetMeta(objectio.SchemaData)
+	policy = sparseBlockReadPolicy(ctx, location, readColumns, meta, policy)
 	ioVectors, err = objectio.ReadOneBlock(
 		ctx, &dataMeta, name, location.ID(), readColumns, readTypes, m, fs, policy, objectio.ShareInFlightArray,
 	)

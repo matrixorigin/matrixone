@@ -1,0 +1,235 @@
+drop database if exists fk_issue_33575;
+create database fk_issue_33575;
+use fk_issue_33575;
+set foreign_key_checks = 1;
+create table p(id binary(4) primary key);
+insert into p values(0x41424344);
+create table c(
+id int primary key,pid varbinary(8),
+constraint fk foreign key(pid) references p(id)
+);
+insert into c values(1,0x41424344);
+insert into c values(2,0x45464748);
+Cannot add or update a child row: a foreign key constraint fails
+select id,hex(pid),length(pid) from c order by id;
+➤ id[4,32,0]  ¦  hex(pid)[12,16,0]  ¦  length(pid)[-5,64,0]  𝄀
+1  ¦  41424344  ¦  4
+select count(*) as surviving_rows from c;
+➤ surviving_rows[-5,64,0]  𝄀
+1
+insert into c values(3,0x41424344),(4,0x45464748);
+Cannot add or update a child row: a foreign key constraint fails
+select id,hex(pid),length(pid) from c order by id;
+➤ id[4,32,0]  ¦  hex(pid)[12,16,0]  ¦  length(pid)[-5,64,0]  𝄀
+1  ¦  41424344  ¦  4
+update c set pid=0x41424344 where id=1;
+update c set pid=0x45464748 where id=1;
+Cannot add or update a child row: a foreign key constraint fails
+select id,hex(pid),length(pid) from c order by id;
+➤ id[4,32,0]  ¦  hex(pid)[12,16,0]  ¦  length(pid)[-5,64,0]  𝄀
+1  ¦  41424344  ¦  4
+insert into c values(5,null);
+select id,hex(pid),length(pid) from c order by id;
+➤ id[4,32,0]  ¦  hex(pid)[12,16,0]  ¦  length(pid)[-5,64,0]  𝄀
+1  ¦  41424344  ¦  4  𝄀
+5  ¦  null  ¦  null
+delete from p where id=0x41424344;
+Cannot delete or update a parent row: a foreign key constraint fails
+update p set id=0x45464748 where id=0x41424344;
+Cannot delete or update a parent row: a foreign key constraint fails
+select hex(id),length(id) from p;
+➤ hex(id)[12,8,0]  ¦  length(id)[-5,64,0]  𝄀
+41424344  ¦  4
+select id,hex(pid),length(pid) from c order by id;
+➤ id[4,32,0]  ¦  hex(pid)[12,16,0]  ¦  length(pid)[-5,64,0]  𝄀
+1  ¦  41424344  ¦  4  𝄀
+5  ¦  null  ¦  null
+select hex(id) from p where id=0x41424344;
+➤ hex(id)[12,8,0]  𝄀
+41424344
+select hex(id) from p force index(primary) where id=0x41424344;
+➤ hex(id)[12,8,0]  𝄀
+41424344
+create table p_nul(id binary(4) primary key);
+insert into p_nul values(0x61);
+create table c_nul(
+id int primary key,pid varbinary(8),
+constraint fk_nul foreign key(pid) references p_nul(id)
+);
+insert into c_nul values(1,0x61000000);
+insert into c_nul values(2,0x61);
+Cannot add or update a child row: a foreign key constraint fails
+insert into c_nul values(3,0x6100000000);
+Cannot add or update a child row: a foreign key constraint fails
+select id,hex(pid),length(pid) from c_nul order by id;
+➤ id[4,32,0]  ¦  hex(pid)[12,16,0]  ¦  length(pid)[-5,64,0]  𝄀
+1  ¦  61000000  ¦  4
+create table p_reverse(id varbinary(8) primary key);
+insert into p_reverse values(0x41424344);
+create table c_reverse(
+id int primary key,pid binary(4),
+constraint fk_reverse foreign key(pid) references p_reverse(id)
+);
+insert into c_reverse values(1,0x41424344);
+insert into c_reverse values(2,0x45464748);
+Cannot add or update a child row: a foreign key constraint fails
+select id,hex(pid),length(pid) from c_reverse order by id;
+➤ id[4,32,0]  ¦  hex(pid)[12,8,0]  ¦  length(pid)[-5,64,0]  𝄀
+1  ¦  41424344  ¦  4
+create table c_reverse_padded(
+id int primary key,pid binary(8),
+constraint fk_reverse_padded foreign key(pid) references p_reverse(id)
+);
+insert into c_reverse_padded values(1,0x41424344);
+Cannot add or update a child row: a foreign key constraint fails
+select count(*) as reverse_padded_rows from c_reverse_padded;
+➤ reverse_padded_rows[-5,64,0]  𝄀
+0
+create table p_exact(id binary(4) primary key);
+insert into p_exact values(0x41424344);
+create table c_exact(
+id int primary key,pid binary(4),
+constraint fk_exact foreign key(pid) references p_exact(id)
+);
+insert into c_exact values(1,0x41424344);
+insert into c_exact values(2,0x45464748);
+Cannot add or update a child row: a foreign key constraint fails
+select id,hex(pid),length(pid) from c_exact order by id;
+➤ id[4,32,0]  ¦  hex(pid)[12,8,0]  ¦  length(pid)[-5,64,0]  𝄀
+1  ¦  41424344  ¦  4
+create table p_alter(id binary(4) primary key);
+insert into p_alter values(0x41424344);
+create table c_alter(id int primary key,pid varbinary(8));
+alter table c_alter add constraint fk_alter foreign key(pid) references p_alter(id);
+insert into c_alter values(1,0x41424344);
+insert into c_alter values(2,0x45464748);
+Cannot add or update a child row: a foreign key constraint fails
+select id,hex(pid),length(pid) from c_alter order by id;
+➤ id[4,32,0]  ¦  hex(pid)[12,16,0]  ¦  length(pid)[-5,64,0]  𝄀
+1  ¦  41424344  ¦  4
+create table p_alter_reverse(id varbinary(8) primary key);
+insert into p_alter_reverse values(0x41424344);
+create table c_alter_reverse(id int primary key,pid binary(4));
+alter table c_alter_reverse add constraint fk_alter_reverse foreign key(pid) references p_alter_reverse(id);
+insert into c_alter_reverse values(1,0x41424344);
+insert into c_alter_reverse values(2,0x45464748);
+Cannot add or update a child row: a foreign key constraint fails
+select id,hex(pid),length(pid) from c_alter_reverse order by id;
+➤ id[4,32,0]  ¦  hex(pid)[12,8,0]  ¦  length(pid)[-5,64,0]  𝄀
+1  ¦  41424344  ¦  4
+create table p_alter_nonempty(id binary(4) primary key);
+insert into p_alter_nonempty values(0x61);
+create table c_alter_nonempty(id int primary key,pid varbinary(8));
+insert into c_alter_nonempty values(1,0x61000000);
+alter table c_alter_nonempty add constraint fk_alter_nonempty foreign key(pid) references p_alter_nonempty(id);
+select count(*) as nonempty_constraint from information_schema.table_constraints
+where table_schema='fk_issue_33575' and table_name='c_alter_nonempty'
+and constraint_name='fk_alter_nonempty' and constraint_type='FOREIGN KEY';
+➤ nonempty_constraint[-5,64,0]  𝄀
+1
+select id,hex(pid),length(pid) from c_alter_nonempty;
+➤ id[4,32,0]  ¦  hex(pid)[12,16,0]  ¦  length(pid)[-5,64,0]  𝄀
+1  ¦  61000000  ¦  4
+create table c_alter_nonempty_orphan(id int primary key,pid varbinary(8));
+insert into c_alter_nonempty_orphan values(1,0x61);
+alter table c_alter_nonempty_orphan add constraint fk_alter_nonempty_orphan foreign key(pid) references p_alter_nonempty(id);
+Cannot add or update a child row: a foreign key constraint fails
+select count(*) as orphan_constraint from information_schema.table_constraints
+where table_schema='fk_issue_33575' and table_name='c_alter_nonempty_orphan'
+and constraint_name='fk_alter_nonempty_orphan' and constraint_type='FOREIGN KEY';
+➤ orphan_constraint[-5,64,0]  𝄀
+0
+select id,hex(pid),length(pid) from c_alter_nonempty_orphan;
+➤ id[4,32,0]  ¦  hex(pid)[12,16,0]  ¦  length(pid)[-5,64,0]  𝄀
+1  ¦  61  ¦  1
+create table p_update_set_null(id binary(4) primary key);
+create table c_update_set_null(
+id int primary key,pid varbinary(8),
+constraint fk_update_set_null foreign key(pid) references p_update_set_null(id) on update set null
+);
+insert into p_update_set_null values(0x41424344);
+insert into c_update_set_null values(1,0x41424344);
+update p_update_set_null set id=0x61 where id=0x41424344;
+select hex(id),length(id) from p_update_set_null;
+➤ hex(id)[12,8,0]  ¦  length(id)[-5,64,0]  𝄀
+61000000  ¦  4
+select id,hex(pid),length(pid),pid is null as is_null from c_update_set_null;
+➤ id[4,32,0]  ¦  hex(pid)[12,16,0]  ¦  length(pid)[-5,64,0]  ¦  is_null[-6,8,0]  𝄀
+1  ¦  null  ¦  null  ¦  1
+create table p_update_cascade(id binary(4) primary key);
+create table c_update_cascade(
+id int primary key,pid varbinary(8),
+constraint fk_update_cascade foreign key(pid) references p_update_cascade(id) on update cascade
+);
+insert into p_update_cascade values(0x41424344);
+insert into c_update_cascade values(1,0x41424344);
+update p_update_cascade set id=0x61 where id=0x41424344;
+not supported: parent foreign key action requires complete child update row closure
+select hex(id),length(id) from p_update_cascade;
+➤ hex(id)[12,8,0]  ¦  length(id)[-5,64,0]  𝄀
+41424344  ¦  4
+select id,hex(pid),length(pid) from c_update_cascade;
+➤ id[4,32,0]  ¦  hex(pid)[12,16,0]  ¦  length(pid)[-5,64,0]  𝄀
+1  ¦  41424344  ¦  4
+create table p_delete_cascade(id binary(4) primary key);
+create table c_delete_cascade(
+id int primary key,pid varbinary(8),
+constraint fk_delete_cascade foreign key(pid) references p_delete_cascade(id) on delete cascade
+);
+insert into p_delete_cascade values(0x61);
+insert into c_delete_cascade values(1,0x61000000);
+delete from p_delete_cascade where id=0x61000000;
+select count(*) as parent_count from p_delete_cascade;
+➤ parent_count[-5,64,0]  𝄀
+0
+select count(*) as child_count from c_delete_cascade;
+➤ child_count[-5,64,0]  𝄀
+0
+create table p_delete_set_null(id binary(4) primary key);
+create table c_delete_set_null(
+id int primary key,pid varbinary(8),
+constraint fk_delete_set_null foreign key(pid) references p_delete_set_null(id) on delete set null
+);
+insert into p_delete_set_null values(0x61);
+insert into c_delete_set_null values(1,0x61000000);
+delete from p_delete_set_null where id=0x61000000;
+select count(*) as parent_count from p_delete_set_null;
+➤ parent_count[-5,64,0]  𝄀
+0
+select id,hex(pid),length(pid),pid is null as is_null from c_delete_set_null;
+➤ id[4,32,0]  ¦  hex(pid)[12,16,0]  ¦  length(pid)[-5,64,0]  ¦  is_null[-6,8,0]  𝄀
+1  ¦  null  ¦  null  ¦  1
+create table p_exact_cascade(id binary(4) primary key);
+create table c_exact_cascade(
+id int primary key,pid binary(4),
+constraint fk_exact_cascade foreign key(pid) references p_exact_cascade(id) on update cascade
+);
+insert into p_exact_cascade values(0x41424344);
+insert into c_exact_cascade values(1,0x41424344);
+update p_exact_cascade set id=0x61 where id=0x41424344;
+select hex(id),length(id) from p_exact_cascade;
+➤ hex(id)[12,8,0]  ¦  length(id)[-5,64,0]  𝄀
+61000000  ¦  4
+select id,hex(pid),length(pid) from c_exact_cascade;
+➤ id[4,32,0]  ¦  hex(pid)[12,8,0]  ¦  length(pid)[-5,64,0]  𝄀
+1  ¦  61000000  ¦  4
+create table p_coll_binary(id binary(4) primary key)
+default charset=utf8mb4 collate=utf8mb4_general_ci;
+create table c_coll_binary(
+id int primary key,pid varbinary(8),
+constraint fk_coll_binary foreign key(pid) references p_coll_binary(id)
+) default charset=utf8mb4 collate=utf8mb4_bin;
+insert into p_coll_binary values(0x61);
+insert into c_coll_binary values(1,0x61000000);
+insert into c_coll_binary values(2,0x61);
+Cannot add or update a child row: a foreign key constraint fails
+select id,hex(pid),length(pid) from c_coll_binary;
+➤ id[4,32,0]  ¦  hex(pid)[12,16,0]  ¦  length(pid)[-5,64,0]  𝄀
+1  ¦  61000000  ¦  4
+create table p_char(id char(4) primary key);
+create table c_char_varbinary(id varbinary(4),constraint fk_char_varbinary foreign key(id) references p_char(id));
+internal error: type of reference column 'id' is not match for column 'id'
+create table p_int(id int primary key);
+create table c_int_varbinary(id varbinary(4),constraint fk_int_varbinary foreign key(id) references p_int(id));
+internal error: type of reference column 'id' is not match for column 'id'
+drop database fk_issue_33575;

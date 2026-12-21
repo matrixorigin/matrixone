@@ -1009,10 +1009,17 @@ var (
 		"SOURCE_LINE int DEFAULT NULL" +
 		")"
 
+	// InformationSchemaProcesslistDDL is the historical v1.2.0 definition.
 	InformationSchemaProcesslistDDL = fmt.Sprintf("CREATE VIEW %s.PROCESSLIST AS "+
 		"select node_id, conn_id, session_id, account, user, host, db, "+
 		"session_start, command, info, txn_id, statement_id, statement_type, "+
 		"query_type, sql_source_type, query_start, client_host, role, proxy_host "+
+		"from PROCESSLIST() A", InformationDBConst)
+
+	InformationSchemaProcesslistWithIDDDL = fmt.Sprintf("CREATE VIEW %s.PROCESSLIST AS "+
+		"select node_id, conn_id, session_id, account, user, host, db, "+
+		"session_start, command, info, txn_id, statement_id, statement_type, "+
+		"query_type, sql_source_type, query_start, client_host, role, proxy_host, conn_id AS ID "+
 		"from PROCESSLIST() A", InformationDBConst)
 
 	InformationSchemaUserPrivilegesDDL = "CREATE TABLE information_schema.USER_PRIVILEGES (" +
@@ -1219,7 +1226,16 @@ var (
 		"`idx`.`ordinal_position`, `idx`.`column_name`, `tcl`.`attnotnull`, `idx`.`algo`, "+
 		"`idx`.`comment`, `idx`.`is_visible`, `tcl`.`att_is_hidden`, `tcl`.`attr_has_generated`, `tcl`.`attr_generated`",
 		catalog.IndexTableNamePrefix, catalog.NonTemporaryTableSQLPredicate("tbl"))
-	// The current definition reports the retained prefix length of each
+	// IndexCollationExpr is shared with SHOW INDEX. Old index definitions
+	// have no key_part_order and retain the default ascending report.
+	// Read the text value and test the suffix starting at the 1-based ordinal.
+	// Use the exact BIGINT argument type for SUBSTRING. Implicit integer
+	// coercion, typed JSON rendering and bounded substring metadata require
+	// admission protocols that are unavailable during fresh bootstrap.
+	IndexCollationExpr = "case when startswith(substring(json_extract_string(nullif(`idx`.`algo_params`, ''), '$." + catalog.IndexAlgoParamKeyPartOrder +
+		"'), cast(`idx`.`ordinal_position` as signed)), 'D') then 'D' else 'A' end"
+
+	// The v4.0.7 definition reports the retained prefix length of each
 	// index part from the canonical mo_indexes.algo_params metadata and
 	// remains SQL NULL when the whole column is indexed (#30935).
 	InformationSchemaStatisticsPrefixSubPartDDL = strings.NewReplacer(
@@ -1228,6 +1244,14 @@ var (
 		"`idx`.`ordinal_position`, `idx`.`column_name`, `tcl`.`attnotnull`,",
 		"`idx`.`ordinal_position`, `idx`.`column_name`, `idx`.`algo_params`, `tcl`.`attnotnull`,",
 	).Replace(InformationSchemaStatisticsDDL)
+
+	// The current definition also reports the declared key part order.
+	InformationSchemaStatisticsIndexOrderDDL = strings.Replace(
+		InformationSchemaStatisticsPrefixSubPartDDL,
+		"'A' AS `COLLATION`,",
+		IndexCollationExpr+" AS `COLLATION`,",
+		1,
+	)
 
 	InformationSchemaReferentialConstraintsDDL = "CREATE VIEW information_schema.REFERENTIAL_CONSTRAINTS AS " +
 		informationSchemaMetadataVisibilityCTE() + "SELECT " +

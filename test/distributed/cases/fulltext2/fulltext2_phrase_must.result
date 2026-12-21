@@ -168,7 +168,7 @@ with fox as (select id, match(body) against('+fox' in boolean mode) as score fro
 qualifying    distinct_scores    tied
 4    3    2
 explain with fox as (select id, match(body) against('+fox' in boolean mode) as score from docs where match(body) against('+fox' in boolean mode)), phrase as (select id, match(body) against('+"quick brown"' in boolean mode) as score from docs where match(body) against('+"quick brown"' in boolean mode)), exhaustive as (select fox.id, cast(fox.score + phrase.score as float) as score from fox join phrase on fox.id = phrase.id), ranked as (select id, match(body) against('+fox +"quick brown"' in boolean mode) as score from docs where match(body) against('+fox +"quick brown"' in boolean mode) order by score desc, id limit 3) select ranked.id, ranked.score = exhaustive.score as same_score from ranked left join exhaustive on ranked.id = exhaustive.id order by ranked.id;
--- @regex("Candidate Limit: 3",true)
+-- @regex("Candidate Limit",false)
 ➤ TP QUERY PLAN[12,-1,0]  𝄀
 Project  𝄀
   ->  Sort  𝄀
@@ -180,7 +180,7 @@ Project  𝄀
                     Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC, mo_fulltext_alias_0.__mo_ft_doc_id INTERNAL  𝄀
                     Limit: 3  𝄀
                     ->  Fulltext Index Scan on ft  𝄀
-                          Fulltext Index: ft, Candidate Limit: 3  𝄀
+                          Fulltext Index: ft  𝄀
               ->  Project  𝄀
                     ->  Join  𝄀
                           Join Type: INNER  𝄀
@@ -198,4 +198,151 @@ with fox as (select id, match(body) against('+fox' in boolean mode) as score fro
 1  ¦  1  𝄀
 5  ¦  1  𝄀
 6  ¦  1
+create table cjk_docs (id bigint primary key, body text not null, status int not null);
+insert into cjk_docs values (1, '北京市 上海市 cloud', 0), (2, '北京市 上海市 cloud one two', 1), (3, '北京市 上海市 one two three four five', 1), (4, '北京市 上海市 cloud one two three four five six seven eight', 1), (5, '北京市 cloud one two three four', 1), (6, '北京市 mixed solo one two three four five six', 1), (7, '北京市 cloud one two three four five six seven eight nine ten eleven', 1), (8, '上海市 cloud', 1), (9, 'filler', 1), (10, '北京市 away one two three four five six seven eight nine ten eleven twelve thirteen', 0);
+create fulltext2 index cjk_ft on cjk_docs (body) include (status) with parser ngram;
+explain select id, match(body) against('+北京' in boolean mode) as score from cjk_docs where match(body) against('+北京' in boolean mode) order by score desc, id limit 2;
+-- @regex("Fulltext Index Scan on cjk_ft", true)
+-- @regex("Candidate Limit", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC, mo_fulltext_alias_0.__mo_ft_doc_id INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Fulltext Index Scan on cjk_ft  𝄀
+              Fulltext Index: cjk_ft
+explain with unbounded as (select id, match(body) against('+北京' in boolean mode) as score from cjk_docs where match(body) against('+北京' in boolean mode)), exhaustive as (select id, score, row_number() over (order by score desc, id) as pos, count(*) over () as qualifying from unbounded), ranked as (select id, match(body) against('+北京' in boolean mode) as score from cjk_docs where match(body) against('+北京' in boolean mode) order by score desc limit 2) select ranked.id, exhaustive.qualifying, ranked.score = exhaustive.score and exhaustive.pos <= 2 as same_score from ranked left join exhaustive on ranked.id = exhaustive.id order by ranked.id;
+-- @regex("Candidate Limit: 2", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: mo_fulltext_alias_0.__mo_ft_doc_id INTERNAL  𝄀
+        ->  Join  𝄀
+              Join Type: LEFT  𝄀
+              Join Cond: (mo_fulltext_alias_0.__mo_ft_doc_id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
+              ->  Sort  𝄀
+                    Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+                    Limit: 2  𝄀
+                    ->  Fulltext Index Scan on cjk_ft  𝄀
+                          Fulltext Index: cjk_ft, Candidate Limit: 2  𝄀
+              ->  Window  𝄀
+                    Window Function: starcount(1)  𝄀
+                    ->  Window  𝄀
+                          Window Function: row_number(); Order By: mo_fulltext_alias_0.__mo_ft_score, mo_fulltext_alias_0.__mo_ft_doc_id  𝄀
+                          ->  Sort  𝄀
+                                Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+                                ->  Fulltext Index Scan on cjk_ft  𝄀
+                                      Fulltext Index: cjk_ft
+with unbounded as (select id, match(body) against('+北京' in boolean mode) as score from cjk_docs where match(body) against('+北京' in boolean mode)), exhaustive as (select id, score, row_number() over (order by score desc, id) as pos, count(*) over () as qualifying from unbounded), ranked as (select id, match(body) against('+北京' in boolean mode) as score from cjk_docs where match(body) against('+北京' in boolean mode) order by score desc limit 2) select ranked.id, exhaustive.qualifying, ranked.score = exhaustive.score and exhaustive.pos <= 2 as same_score from ranked left join exhaustive on ranked.id = exhaustive.id order by ranked.id;
+➤ id[-5,64,0]  ¦  qualifying[-5,64,0]  ¦  same_score[-6,8,0]  𝄀
+1  ¦  8  ¦  1  𝄀
+5  ¦  8  ¦  1
+explain select id, status, match(body) against('+北京 +上海' in boolean mode) as score from cjk_docs where match(body) against('+北京 +上海' in boolean mode) and status = 1 order by score desc, id limit 2;
+-- @regex("Fulltext Index Scan on cjk_ft", true)
+-- @regex("Candidate Limit", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC, mo_fulltext_alias_0.__mo_ft_doc_id INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Fulltext Index Scan on cjk_ft  𝄀
+              Fulltext Index: cjk_ft
+explain with unbounded as (select id, status, match(body) against('+北京 +上海' in boolean mode) as score from cjk_docs where match(body) against('+北京 +上海' in boolean mode)), exhaustive as (select id, score, row_number() over (order by score desc, id) as pos, count(*) over () as qualifying from unbounded where status = 1), ranked as (select id, status, match(body) against('+北京 +上海' in boolean mode) as score from cjk_docs where match(body) against('+北京 +上海' in boolean mode) and status = 1 order by score desc limit 2) select ranked.id, exhaustive.qualifying, ranked.score = exhaustive.score and exhaustive.pos <= 2 as same_score, ranked.status from ranked left join exhaustive on ranked.id = exhaustive.id order by ranked.id;
+-- @regex("Candidate Limit: 2", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: mo_fulltext_alias_0.__mo_ft_doc_id INTERNAL  𝄀
+        ->  Join  𝄀
+              Join Type: LEFT  𝄀
+              Join Cond: (mo_fulltext_alias_0.__mo_ft_doc_id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
+              ->  Sort  𝄀
+                    Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+                    Limit: 2  𝄀
+                    ->  Fulltext Index Scan on cjk_ft  𝄀
+                          Fulltext Index: cjk_ft, Candidate Limit: 2  𝄀
+              ->  Window  𝄀
+                    Window Function: starcount(1)  𝄀
+                    ->  Window  𝄀
+                          Window Function: row_number(); Order By: mo_fulltext_alias_0.__mo_ft_score, mo_fulltext_alias_0.__mo_ft_doc_id  𝄀
+                          ->  Sort  𝄀
+                                Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+                                ->  Fulltext Index Scan on cjk_ft  𝄀
+                                      Fulltext Index: cjk_ft
+with unbounded as (select id, status, match(body) against('+北京 +上海' in boolean mode) as score from cjk_docs where match(body) against('+北京 +上海' in boolean mode)), exhaustive as (select id, score, row_number() over (order by score desc, id) as pos, count(*) over () as qualifying from unbounded where status = 1), ranked as (select id, status, match(body) against('+北京 +上海' in boolean mode) as score from cjk_docs where match(body) against('+北京 +上海' in boolean mode) and status = 1 order by score desc limit 2) select ranked.id, exhaustive.qualifying, ranked.score = exhaustive.score and exhaustive.pos <= 2 as same_score, ranked.status from ranked left join exhaustive on ranked.id = exhaustive.id order by ranked.id;
+➤ id[-5,64,0]  ¦  qualifying[-5,64,0]  ¦  same_score[-6,8,0]  ¦  status[4,32,0]  𝄀
+2  ¦  3  ¦  1  ¦  1  𝄀
+3  ¦  3  ¦  1  ¦  1
+explain select id, match(body) against('+北京 +cloud' in boolean mode) as score from cjk_docs where match(body) against('+北京 +cloud' in boolean mode) order by score desc, id limit 2;
+-- @regex("Fulltext Index Scan on cjk_ft", true)
+-- @regex("Candidate Limit", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC, mo_fulltext_alias_0.__mo_ft_doc_id INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Fulltext Index Scan on cjk_ft  𝄀
+              Fulltext Index: cjk_ft
+explain with unbounded as (select id, match(body) against('+北京 +cloud' in boolean mode) as score from cjk_docs where match(body) against('+北京 +cloud' in boolean mode)), exhaustive as (select id, score, row_number() over (order by score desc, id) as pos, count(*) over () as qualifying from unbounded), ranked as (select id, match(body) against('+北京 +cloud' in boolean mode) as score from cjk_docs where match(body) against('+北京 +cloud' in boolean mode) order by score desc limit 2) select ranked.id, exhaustive.qualifying, ranked.score = exhaustive.score and exhaustive.pos <= 2 as same_score from ranked left join exhaustive on ranked.id = exhaustive.id order by ranked.id;
+-- @regex("Candidate Limit: 2", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: mo_fulltext_alias_0.__mo_ft_doc_id INTERNAL  𝄀
+        ->  Join  𝄀
+              Join Type: LEFT  𝄀
+              Join Cond: (mo_fulltext_alias_0.__mo_ft_doc_id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
+              ->  Sort  𝄀
+                    Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+                    Limit: 2  𝄀
+                    ->  Fulltext Index Scan on cjk_ft  𝄀
+                          Fulltext Index: cjk_ft, Candidate Limit: 2  𝄀
+              ->  Window  𝄀
+                    Window Function: starcount(1)  𝄀
+                    ->  Window  𝄀
+                          Window Function: row_number(); Order By: mo_fulltext_alias_0.__mo_ft_score, mo_fulltext_alias_0.__mo_ft_doc_id  𝄀
+                          ->  Sort  𝄀
+                                Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+                                ->  Fulltext Index Scan on cjk_ft  𝄀
+                                      Fulltext Index: cjk_ft
+with unbounded as (select id, match(body) against('+北京 +cloud' in boolean mode) as score from cjk_docs where match(body) against('+北京 +cloud' in boolean mode)), exhaustive as (select id, score, row_number() over (order by score desc, id) as pos, count(*) over () as qualifying from unbounded), ranked as (select id, match(body) against('+北京 +cloud' in boolean mode) as score from cjk_docs where match(body) against('+北京 +cloud' in boolean mode) order by score desc limit 2) select ranked.id, exhaustive.qualifying, ranked.score = exhaustive.score and exhaustive.pos <= 2 as same_score from ranked left join exhaustive on ranked.id = exhaustive.id order by ranked.id;
+➤ id[-5,64,0]  ¦  qualifying[-5,64,0]  ¦  same_score[-6,8,0]  𝄀
+1  ¦  5  ¦  1  𝄀
+5  ¦  5  ¦  1
+explain select id, match(body) against('+北京 -上海' in boolean mode) as score from cjk_docs where match(body) against('+北京 -上海' in boolean mode) order by score desc, id limit 2;
+-- @regex("Fulltext Index Scan on cjk_ft", true)
+-- @regex("Candidate Limit", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC, mo_fulltext_alias_0.__mo_ft_doc_id INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Fulltext Index Scan on cjk_ft  𝄀
+              Fulltext Index: cjk_ft
+explain with unbounded as (select id, match(body) against('+北京 -上海' in boolean mode) as score from cjk_docs where match(body) against('+北京 -上海' in boolean mode)), exhaustive as (select id, score, row_number() over (order by score desc, id) as pos, count(*) over () as qualifying from unbounded), ranked as (select id, match(body) against('+北京 -上海' in boolean mode) as score from cjk_docs where match(body) against('+北京 -上海' in boolean mode) order by score desc limit 2) select ranked.id, exhaustive.qualifying, ranked.score = exhaustive.score and exhaustive.pos <= 2 as same_score from ranked left join exhaustive on ranked.id = exhaustive.id order by ranked.id;
+-- @regex("Candidate Limit: 2", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: mo_fulltext_alias_0.__mo_ft_doc_id INTERNAL  𝄀
+        ->  Join  𝄀
+              Join Type: LEFT  𝄀
+              Join Cond: (mo_fulltext_alias_0.__mo_ft_doc_id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
+              ->  Sort  𝄀
+                    Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+                    Limit: 2  𝄀
+                    ->  Fulltext Index Scan on cjk_ft  𝄀
+                          Fulltext Index: cjk_ft, Candidate Limit: 2  𝄀
+              ->  Window  𝄀
+                    Window Function: starcount(1)  𝄀
+                    ->  Window  𝄀
+                          Window Function: row_number(); Order By: mo_fulltext_alias_0.__mo_ft_score, mo_fulltext_alias_0.__mo_ft_doc_id  𝄀
+                          ->  Sort  𝄀
+                                Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+                                ->  Fulltext Index Scan on cjk_ft  𝄀
+                                      Fulltext Index: cjk_ft
+with unbounded as (select id, match(body) against('+北京 -上海' in boolean mode) as score from cjk_docs where match(body) against('+北京 -上海' in boolean mode)), exhaustive as (select id, score, row_number() over (order by score desc, id) as pos, count(*) over () as qualifying from unbounded), ranked as (select id, match(body) against('+北京 -上海' in boolean mode) as score from cjk_docs where match(body) against('+北京 -上海' in boolean mode) order by score desc limit 2) select ranked.id, exhaustive.qualifying, ranked.score = exhaustive.score and exhaustive.pos <= 2 as same_score from ranked left join exhaustive on ranked.id = exhaustive.id order by ranked.id;
+➤ id[-5,64,0]  ¦  qualifying[-5,64,0]  ¦  same_score[-6,8,0]  𝄀
+5  ¦  4  ¦  1  𝄀
+6  ¦  4  ¦  1
 drop database fulltext2_phrase_must;

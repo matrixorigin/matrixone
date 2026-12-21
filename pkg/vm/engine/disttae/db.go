@@ -354,7 +354,7 @@ func (e *Engine) init(ctx context.Context) error {
 	e.Lock()
 	defer e.Unlock()
 
-	newcache := cache.NewCatalog()
+	newcache := cache.NewCatalogWithSchemaCache(e.config.schemaCache)
 	e.partitions = make(map[[2]uint64]*logtailreplay.Partition)
 
 	{
@@ -415,7 +415,7 @@ func (e *Engine) init(ctx context.Context) error {
 		return err
 	}
 
-	e.catalog.Store(newcache)
+	e.catalog.Swap(newcache).CloseSchemaCache()
 	return nil
 }
 

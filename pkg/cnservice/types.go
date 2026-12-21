@@ -58,6 +58,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/xcall/remote"
 	"go.uber.org/zap"
 )
@@ -150,7 +151,11 @@ type Config struct {
 		MoTableStatsUseOldImpl         bool          `toml:"mo-table-stats-use-old-impl"`
 		CNTransferTxnLifespanThreshold time.Duration `toml:"cn-transfer-txn-lifespan-threshold"`
 
-		Stats disttae.MoTableStatsConfig `toml:"stats"`
+		Stats       disttae.MoTableStatsConfig `toml:"stats"`
+		SchemaCache struct {
+			// nil means omitted; explicit zero disables decoded schema eviction.
+			MemoryBudget *toml.ByteSize `toml:"memory-budget"`
+		} `toml:"catalog-schema-cache"`
 	}
 
 	// parameters for cn-server related buffer.
@@ -394,6 +399,9 @@ func (c *Config) Validate() error {
 	if c.Engine.Type != EngineDistributedTAE {
 		return moerr.NewBadConfigNoCtx("unsupported CN engine: " + string(c.Engine.Type))
 	}
+	if err := c.schemaCacheConfig().Validate(); err != nil {
+		return err
+	}
 	if c.Cluster.RefreshInterval.Duration == 0 {
 		c.Cluster.RefreshInterval.Duration = time.Second * 10
 	}
@@ -477,7 +485,14 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+func (c *Config) schemaCacheConfig() cache.SchemaCacheConfig {
+	return cache.SchemaCacheConfig{MemoryBudget: *c.Engine.SchemaCache.MemoryBudget}
+}
+
 func (c *Config) setServiceDefaults() string {
+	if c.Engine.SchemaCache.MemoryBudget == nil {
+		c.Engine.SchemaCache.MemoryBudget = new(toml.ByteSize(640 << 20))
+	}
 	foundMachineHost := ""
 	if c.ListenAddress == "" {
 		c.ListenAddress = defaultListenAddress

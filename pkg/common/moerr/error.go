@@ -288,6 +288,17 @@ const (
 	ErrWrongAutoKey    uint16 = 20486
 	// MySQL error 3104 for a foreign key action that writes a generated child key.
 	ErrWrongFkOptionForGeneratedColumn uint16 = 20487
+	// ErrCannotAddForeign reports MySQL error 1215 (ER_CANNOT_ADD_FOREIGN),
+	// including a mutating foreign key on a base column of a STORED generated
+	// column during CREATE TABLE or COPY ALTER.
+	ErrCannotAddForeign uint16 = 20488
+	// ErrCannotAddForeignBaseColStored reports MySQL error 3192
+	// (ER_CANNOT_ADD_FOREIGN_BASE_COL_STORED) when an INPLACE ALTER adds a
+	// mutating foreign key on a base column of a STORED generated column.
+	ErrCannotAddForeignBaseColStored uint16 = 20489
+
+	// DROP COLUMN cannot remove a column referenced by a generated column.
+	ErrDependentByGeneratedColumn uint16 = 20490
 
 	// Group 5: rpc errors
 	//
@@ -686,6 +697,8 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrForeignKeyColumnCannotChange:             {ER_FK_COLUMN_CANNOT_CHANGE, []string{MySQLDefaultSqlState}, "Cannot change column '%-.192s': used in a foreign key constraint '%-.192s'"},
 	ErrFkColumnNotNull:                          {ER_FK_COLUMN_NOT_NULL, []string{MySQLDefaultSqlState}, "Column '%-.192s' cannot be NOT NULL: needed in a foreign key constraint '%-.192s' SET NULL"},
 	ErrWrongFkOptionForGeneratedColumn:          {ER_WRONG_FK_OPTION_FOR_GENERATED_COLUMN, []string{MySQLDefaultSqlState}, MysqlErrorMsgRefer[ER_WRONG_FK_OPTION_FOR_GENERATED_COLUMN].ErrorMsgOrFormat},
+	ErrCannotAddForeign:                         {ER_CANNOT_ADD_FOREIGN, []string{MySQLDefaultSqlState}, "Cannot add foreign key constraint"},
+	ErrCannotAddForeignBaseColStored:            {ER_CANNOT_ADD_FOREIGN_BASE_COL_STORED, []string{MySQLDefaultSqlState}, "Cannot add foreign key on the base column of stored column."},
 	ErrForeignKeyOnPartitioned:                  {ER_FOREIGN_KEY_ON_PARTITIONED, []string{MySQLDefaultSqlState}, "Foreign keys are not yet supported in conjunction with partitioning"},
 	ErrKeyColumnDoesNotExist:                    {ER_KEY_COLUMN_DOES_NOT_EXIST, []string{"42000"}, "Key column '%-.192s' doesn't exist in table"},
 	ErrKeyDoesNotExist:                          {ER_KEY_DOES_NOT_EXIST, []string{"42000"}, "Key '%-.192s' doesn't exist in table '%-.192s'"},
@@ -696,6 +709,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrFkColumnCannotDropChild:                  {ER_FK_COLUMN_CANNOT_DROP_CHILD, []string{MySQLDefaultSqlState}, "Cannot drop column '%-.192s': needed in a foreign key constraint '%-.192s' of table '%-.192s'"},
 	ErrDependentByPartitionFunction:             {ER_DEPENDENT_BY_PARTITION_FUNC, []string{MySQLDefaultSqlState}, "Column '%s' has a partitioning function dependency and cannot be dropped or renamed"},
 	ErrDependentByCheckConstraint:               {ER_DEPENDENT_BY_CHECK_CONSTRAINT, []string{MySQLDefaultSqlState}, "Check constraint '%-.192s' uses column '%-.192s', hence column cannot be dropped or renamed."},
+	ErrDependentByGeneratedColumn:               {ER_DEPENDENT_BY_GENERATED_COLUMN, []string{MySQLDefaultSqlState}, "invalid input: Cannot modify column '%s': generated column '%s' depends on it"},
 	ErrAlterOperationNotSupportedReasonFkRename: {ER_ALTER_OPERATION_NOT_SUPPORTED_REASON_FK_RENAME, []string{MySQLDefaultSqlState}, "Columns participating in a foreign key are renamed"},
 	ErrPrimaryCantHaveNull:                      {ER_PRIMARY_CANT_HAVE_NULL, []string{"42000"}, "All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use UNIQUE instead"},
 	ErrPartitionMgmtOnNonpartitioned:            {ER_PARTITION_MGMT_ON_NONPARTITIONED, []string{MySQLDefaultSqlState}, "Partition management on a not partitioned table is not possible"},
@@ -807,7 +821,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrUniqueKeyNeedAllFieldsInPf:          {ER_UNIQUE_KEY_NEED_ALL_FIELDS_IN_PF, []string{MySQLDefaultSqlState}, "A %-.192s must include all columns in the table's partitioning function"},
 	ErrPartitionMaxvalue:                   {ER_PARTITION_MAXVALUE_ERROR, []string{MySQLDefaultSqlState}, "MAXVALUE can only be used in last partition definition"},
 	ErrRangeNotIncreasing:                  {ER_RANGE_NOT_INCREASING_ERROR, []string{MySQLDefaultSqlState}, "VALUES LESS THAN value must be strictly increasing for each partition"},
-	ErrCheckRecursiveLevel:                 {ErrCheckRecursiveLevel, []string{MySQLDefaultSqlState}, "recursive level out of range"},
+	ErrCheckRecursiveLevel:                 {ER_CTE_MAX_RECURSION_DEPTH, []string{MySQLDefaultSqlState}, "recursive level out of range"},
 	ErrSameNamePartitionField:              {ER_SAME_NAME_PARTITION_FIELD, []string{MySQLDefaultSqlState}, "Duplicate partition field name '%-.192s'"},
 	ErrMaxvalueInValuesIn:                  {ER_MAXVALUE_IN_VALUES_IN, []string{MySQLDefaultSqlState}, "Cannot use MAXVALUE as value in VALUES IN"},
 	ErrRowSinglePartitionField:             {ER_ROW_SINGLE_PARTITION_FIELD_ERROR, []string{MySQLDefaultSqlState}, "Row expressions in VALUES IN only allowed for multi-field column partitioning"},
@@ -2065,6 +2079,14 @@ func NewErrWrongFkOptionForGeneratedColumn(ctx context.Context, action string) *
 	return newError(ctx, ErrWrongFkOptionForGeneratedColumn, action)
 }
 
+func NewErrCannotAddForeign(ctx context.Context) *Error {
+	return newError(ctx, ErrCannotAddForeign)
+}
+
+func NewErrCannotAddForeignBaseColStored(ctx context.Context) *Error {
+	return newError(ctx, ErrCannotAddForeignBaseColStored)
+}
+
 func NewErrTableMustHaveColumns(ctx context.Context) *Error {
 	return newError(ctx, ErrTableMustHaveColumns)
 }
@@ -2083,6 +2105,10 @@ func NewErrFkColumnCannotDrop(ctx context.Context, colName any, fKName any) *Err
 
 func NewErrDependentByCheckConstraint(ctx context.Context, checkName any, colName any) *Error {
 	return newError(ctx, ErrDependentByCheckConstraint, checkName, colName)
+}
+
+func NewErrDependentByGeneratedColumn(ctx context.Context, colName, generatedColName string) *Error {
+	return newError(ctx, ErrDependentByGeneratedColumn, colName, generatedColName)
 }
 
 func NewErrAlterOperationNotSupportedReasonFkRename(ctx context.Context) *Error {

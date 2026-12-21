@@ -75,3 +75,19 @@ WITH RECURSIVE r(n, member_id) AS (
   SELECT 2, 1 FROM r WHERE n = 1
 )
 SELECT n, member_id FROM r LIMIT 1;
+
+-- a table function over the rows of the previous round
+WITH RECURSIVE r(d, n) AS (
+  SELECT CAST(1 AS SIGNED), 0
+  UNION ALL
+  SELECT g.result, x.n + 1 FROM r x JOIN generate_series(x.d, x.d + 1) g ON TRUE WHERE x.n < 2
+)
+SELECT * FROM r ORDER BY n, d;
+-- a JSON tree of any depth
+WITH RECURSIVE r(name, depth, kids) AS (
+  SELECT 'root', 0, CAST('[{"name":"a","kids":[{"name":"b"},{"name":"c","kids":[{"name":"d"}]}]}]' AS JSON)
+  UNION ALL
+  SELECT CAST(json_unquote(json_extract(u.value, '$.name')) AS CHAR(4)), x.depth + 1, json_extract(u.value, '$.kids')
+  FROM r x JOIN unnest(x.kids, '$') u ON TRUE
+)
+SELECT name, depth FROM r ORDER BY depth, name;

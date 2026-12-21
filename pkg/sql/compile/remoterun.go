@@ -614,6 +614,17 @@ func (s *Scope) restoreBinarySetChildren(op vm.Operator) error {
 	if left == nil || left.OpType() != vm.Merge || left.GetOperatorBase().NumChildren() != 0 {
 		return moerr.NewInternalErrorNoCtxf("invalid remote binary set operator %v left input", op.OpType())
 	}
+	if arg, ok := op.(*intersect.Intersect); ok {
+		// A direct connector to the single probe input proves that this
+		// owner can stop it. Shared dispatchers are not private inputs.
+		arg.SharedProbe = true
+		probe := left.(*merge.Merge)
+		if probe.Partial && probe.StartIDX == 0 && probe.EndIDX == 1 &&
+			len(s.PreScopes) > 0 && len(s.Proc.Reg.MergeReceivers) > 0 {
+			conn, ok := s.PreScopes[0].RootOp.(*connector.Connector)
+			arg.SharedProbe = !ok || conn.Reg != s.Proc.Reg.MergeReceivers[0]
+		}
+	}
 	right.GetOperatorBase().SetChild(nil, 0)
 	right.GetOperatorBase().ResetChildren()
 	op.AppendChild(left)
@@ -630,6 +641,9 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 	}
 	if op.OpType() == vm.MembershipCollect {
 		return -1, nil, moerr.NewNotSupportedNoCtx("membership collectors run with their local hash build")
+	}
+	if op.OpType() == vm.LookupJoin {
+		return -1, nil, moerr.NewNotSupportedNoCtx("lookup joins of a recursive CTE run on the coordinator")
 	}
 	opBase := op.GetOperatorBase()
 	in := &pipeline.Instruction{

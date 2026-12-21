@@ -121,8 +121,10 @@ type fusedExpressionExecutor interface {
 }
 
 type memoExpressionState struct {
-	executor ExpressionExecutor
-	cached   *vector.Vector
+	executor    ExpressionExecutor
+	cached      *vector.Vector
+	textRows    textRows
+	hasTextRows bool
 	// narrow caches the executor's EvalNarrow result once narrowDone.
 	narrow     []int64
 	narrowDone bool
@@ -133,6 +135,7 @@ type memoExpressionState struct {
 // clear forgets the cached results, before the owner's next evaluation.
 func (s *memoExpressionState) clear() {
 	s.cached = nil
+	s.textRows = textRows{}
 	s.narrow = nil
 	s.narrowDone = false
 	s.narrowOK = false
@@ -162,6 +165,9 @@ func (expr *memoExpressionExecutor) Eval(
 	result, err := state.executor.Eval(proc, batches, selectList)
 	if err == nil {
 		state.cached = result
+		if state.hasTextRows {
+			state.textRows, _ = executorTextRows(state.executor)
+		}
 	}
 	return result, err
 }
@@ -238,6 +244,7 @@ func (expr *memoRootExpressionExecutor) EvalWithoutResultReusing(
 func (expr *memoRootExpressionExecutor) ResetForNextQuery() {
 	expr.executor.ResetForNextQuery()
 	for _, state := range expr.states {
+		state.clear()
 		state.executor.ResetForNextQuery()
 	}
 }
@@ -433,7 +440,19 @@ func newExpressionExecutorsWithBindings(
 		} else {
 			buildCtx.valueCalls = bindValueCalls(nil, planExprs[i])
 		}
-		executors[i], err = newExpressionExecutorWithAllocation(proc, planExprs[i], selection, buildCtx, scope)
+		src := function.TextRowsSlot(planExprs[i])
+		if src != nil && planExprs[i].GetLit() != nil && planExprs[i].Typ.Id == int32(types.T_bool) {
+			if src.ColPos >= 0 && int(src.ColPos) < i {
+				executors[i] = &textRowsProjection{
+					source: executors[src.ColPos],
+					result: vector.NewFunctionResultWrapper(types.T_bool.ToType(), expressionAllocationMP(proc.Mp(), selection)),
+				}
+				continue
+			}
+			err = moerr.NewInternalErrorNoCtx("invalid text mask sibling")
+		} else {
+			executors[i], err = newExpressionExecutorWithAllocation(proc, planExprs[i], selection, buildCtx, scope)
+		}
 		if err != nil {
 			for j := 0; j < i; j++ {
 				executors[j].Free()
@@ -490,7 +509,8 @@ func newExpressionExecutorWithAllocation(
 		if err != nil {
 			return nil, err
 		}
-		state := &memoExpressionState{executor: executor, refs: 1}
+		_, hasTextRows := executorTextRows(executor)
+		state := &memoExpressionState{executor: executor, refs: 1, hasTextRows: hasTextRows}
 		buildCtx.memos[planExpr.AuxId] = state
 		buildCtx.states = append(buildCtx.states, state)
 		return &memoExpressionExecutor{state: state}, nil
@@ -508,6 +528,7 @@ func newExpressionExecutorWithAllocation(
 		}
 		executor := NewFixedVectorExpressionExecutor(ownerMP, false, vec)
 		executor.isBin = LiteralIsBin(t.Lit)
+		executor.textLiteral = types.StaticStringDomain(typ) == types.StringDomainBinary && function.TextRowSource(planExpr)
 		return executor, nil
 
 	case *plan.Expr_T:
@@ -525,6 +546,9 @@ func newExpressionExecutorWithAllocation(
 			colIndex:   int(t.Col.ColPos),
 			typ:        typ,
 			allocation: selection,
+		}
+		if src := projectedTextColumn(planExpr, typ); src != nil {
+			ce.textColumn = &textRowColumn{pos: int(src.ColPos)}
 		}
 		// [issue#19574]
 		// if < 0, it's special for agg or others.
@@ -731,6 +755,7 @@ func newExpressionExecutorWithAllocation(
 			}
 			executor.SetParameter(i, subExecutor)
 		}
+		executor.bindTextRows(planExpr)
 		if deferDiagnostic {
 			wrapped := &deferredJoinConstantExecutor{
 				executor:  executor,
@@ -752,6 +777,7 @@ func newExpressionExecutorWithAllocation(
 			}
 			return &valuePickExecutor{state: group.state, pick: group.state.pick}, nil
 		}
+		executor.fuseByteRoundTrip(planExpr)
 		return executor, nil
 	}
 
@@ -849,10 +875,12 @@ type FixedVectorExpressionExecutor struct {
 	resultVector      *vector.Vector
 	// isBin records that resultVector is a plan literal spelled as a
 	// hex/bit literal (see LiteralIsBin).
-	isBin bool
+	isBin       bool
+	textLiteral bool
 }
 
 type FunctionExpressionExecutor struct {
+	textRows   *stringSelection
 	m          *mpool.MPool
 	allocation *mpool.MPool
 	// resultType is the declared function return type. Some built-ins refine
@@ -880,13 +908,9 @@ type FunctionExpressionExecutor struct {
 	// partial selection we therefore compact row-aligned parameters, evaluate
 	// only selected rows, and scatter the result back to the original row
 	// positions. These buffers are allocated lazily and reused across batches.
-	selectedParameterResults []*vector.Vector
-	selectedParameterVectors []*vector.Vector
-	// selectedParameterGathers gather variable-length arguments without
-	// copying their payload; see vector.AreaBorrowingGather.
-	selectedParameterGathers []vector.AreaBorrowingGather
-	selectedResult           vector.FunctionResultWrapper
-	selectedNullResult       *vector.Vector
+	parameterGather
+	selectedResult     vector.FunctionResultWrapper
+	selectedNullResult *vector.Vector
 
 	resultVector vector.FunctionResultWrapper
 	// parameters related
@@ -896,10 +920,12 @@ type FunctionExpressionExecutor struct {
 	// kernel through its result wrapper; nil while no argument is binary.
 	argumentIsBin  []bool
 	jsonProjection *jsonProjectionBinding
+	byteRoundTrip  byteRoundTripKind
 	iffNullResults [2]*vector.Vector
 }
 
 type ColumnExpressionExecutor struct {
+	textColumn *textRowColumn
 	mp         *mpool.MPool
 	allocation *mpool.MPool
 	relIndex   int
@@ -1765,6 +1791,8 @@ func (expr *FunctionExpressionExecutor) EvalCase(proc *process.Process, batches 
 			if err != nil {
 				return err
 			}
+		} else if expr.textRows != nil {
+			return expr.recordTextArm(i, remaining, rowCount)
 		}
 	}
 	return err
@@ -1780,6 +1808,9 @@ func (expr *FunctionExpressionExecutor) EvalCoalesce(proc *process.Process, batc
 	for i := range expr.parameterExecutor {
 		expr.parameterResults[i], err = expr.parameterExecutor[i].Eval(proc, batches, remaining)
 		if err != nil {
+			return err
+		}
+		if err = expr.recordTextArm(i, remaining, rowCount); err != nil {
 			return err
 		}
 		// A row stays for the next argument only while this one is NULL.
@@ -1867,6 +1898,72 @@ func isRowAlignedExpressionExecutor(executor ExpressionExecutor) bool {
 	}
 }
 
+type parameterGather struct {
+	selectedParameterResults []*vector.Vector
+	selectedParameterVectors []*vector.Vector
+	// selectedParameterGathers gather variable-length arguments without
+	// copying their payload; see vector.AreaBorrowingGather.
+	selectedParameterGathers []vector.AreaBorrowingGather
+}
+
+func (g *parameterGather) free(mp *mpool.MPool) {
+	for _, parameter := range g.selectedParameterVectors {
+		if parameter != nil {
+			parameter.Free(mp)
+		}
+	}
+	for i := range g.selectedParameterGathers {
+		g.selectedParameterGathers[i].Free(mp)
+	}
+}
+
+func (g *parameterGather) gather(expr *FunctionExpressionExecutor, parameters []*vector.Vector, selectList *bitmap.Bitmap) ([]*vector.Vector, error) {
+	if len(g.selectedParameterResults) == 0 && len(parameters) > 0 {
+		g.selectedParameterResults = make([]*vector.Vector, len(parameters))
+		g.selectedParameterVectors = make([]*vector.Vector, len(parameters))
+		g.selectedParameterGathers = make([]vector.AreaBorrowingGather, len(parameters))
+	}
+	for i, parameter := range parameters {
+		// Constants, folded vectors, and list/vector literals are not row-aligned.
+		// They must be passed through unchanged.
+		rowAligned := isRowAlignedExpressionExecutor(expr.parameterExecutor[i])
+		if rowAligned && !parameter.IsConst() {
+			if parameter.GetType().IsVarlen() {
+				// The kernel reads the compact argument only during the call
+				// below, while parameter is unchanged: borrow its area instead
+				// of copying the selected payload.
+				view, err := g.selectedParameterGathers[i].Gather(parameter, selectList, expr.m)
+				if err != nil {
+					return nil, err
+				}
+				g.selectedParameterResults[i] = view
+				continue
+			}
+			selected := g.selectedParameterVectors[i]
+			if selected == nil {
+				var err error
+				selected, err = newExpressionOffHeapVector(
+					*parameter.GetType(), expr.m,
+				)
+				if err != nil {
+					return nil, err
+				}
+				g.selectedParameterVectors[i] = selected
+			} else {
+				selected.Reset(*parameter.GetType())
+			}
+			if err := selected.UnionByMask(parameter, selectList, expr.m); err != nil {
+				return nil, err
+			}
+			g.selectedParameterResults[i] = selected
+			continue
+		}
+		g.selectedParameterResults[i] = parameter
+	}
+
+	return g.selectedParameterResults, nil
+}
+
 func (expr *FunctionExpressionExecutor) evalSelectedRows(
 	proc *process.Process,
 	rowCount int,
@@ -1881,49 +1978,10 @@ func (expr *FunctionExpressionExecutor) evalSelectedRows(
 	}
 
 	selectedCount := selectedRowCount(selectList, rowCount)
-	if len(expr.selectedParameterResults) == 0 && len(expr.parameterResults) > 0 {
-		expr.selectedParameterResults = make([]*vector.Vector, len(expr.parameterResults))
-		expr.selectedParameterVectors = make([]*vector.Vector, len(expr.parameterResults))
-		expr.selectedParameterGathers = make([]vector.AreaBorrowingGather, len(expr.parameterResults))
+	parameters, err := expr.parameterGather.gather(expr, expr.parameterResults, selectList)
+	if err != nil {
+		return nil, err
 	}
-	for i, parameter := range expr.parameterResults {
-		// Constants, folded vectors, and list/vector literals are not row-aligned.
-		// They must be passed through unchanged.
-		rowAligned := isRowAlignedExpressionExecutor(expr.parameterExecutor[i])
-		if rowAligned && !parameter.IsConst() {
-			if parameter.GetType().IsVarlen() {
-				// The kernel reads the compact argument only during the call
-				// below, while parameter is unchanged: borrow its area instead
-				// of copying the selected payload.
-				view, err := expr.selectedParameterGathers[i].Gather(parameter, selectList, expr.m)
-				if err != nil {
-					return nil, err
-				}
-				expr.selectedParameterResults[i] = view
-				continue
-			}
-			selected := expr.selectedParameterVectors[i]
-			if selected == nil {
-				var err error
-				selected, err = newExpressionOffHeapVector(
-					*parameter.GetType(), expr.m,
-				)
-				if err != nil {
-					return nil, err
-				}
-				expr.selectedParameterVectors[i] = selected
-			} else {
-				selected.Reset(*parameter.GetType())
-			}
-			if err := selected.UnionByMask(parameter, selectList, expr.m); err != nil {
-				return nil, err
-			}
-			expr.selectedParameterResults[i] = selected
-			continue
-		}
-		expr.selectedParameterResults[i] = parameter
-	}
-
 	if expr.selectedResult == nil {
 		expr.selectedResult = vector.NewFunctionResultWrapper(expr.resultType, expr.m)
 	}
@@ -1933,10 +1991,14 @@ func (expr *FunctionExpressionExecutor) evalSelectedRows(
 			return nil, err
 		}
 	}
-	parameters := expr.selectedParameterResults
 	expr.publishArgumentIsBin(expr.selectedResult)
-	if err := expr.evalFn(
-		expr.semanticParameterVectors(parameters), expr.selectedResult, proc, selectedCount); err != nil {
+	parameters = expr.semanticParameterVectors(parameters)
+	if expr.textRows != nil && expr.textRows.source >= 0 {
+		err = expr.evalStringKernel(parameters, expr.selectedResult, proc, selectedCount, selectList)
+	} else {
+		err = expr.evalFn(parameters, expr.selectedResult, proc, selectedCount)
+	}
+	if err != nil {
 		return nil, err
 	}
 	// The full-length result is sized after the call: a call that waits
@@ -2065,6 +2127,9 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 		batches = []*batch.Batch{batch.EmptyForConstFoldBatch}
 	}
 	rowCount := expressionRowCount(batches)
+	if expr.textRows != nil && !expr.folded.canFold {
+		expr.textRows.rows = textRows{}
+	}
 	selectedCount := -1
 	if expr.fid == function.JSON_EXTRACT && selectList != nil && !expr.folded.canFold {
 		for row := 0; row < rowCount; row++ {
@@ -2184,6 +2249,8 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 	parameters = expr.semanticParameterVectors(parameters)
 	if expr.fid == function.IFF && parameters[0] == expr.parameterResults[0] {
 		err = function.IffWithTruth(parameters, expr.resultVector, proc, rowCount, &expr.branchRows)
+	} else if expr.textRows != nil && expr.textRows.source >= 0 {
+		err = expr.evalStringKernel(parameters, expr.resultVector, proc, rowCount, nil)
 	} else {
 		err = expr.evalFn(parameters, expr.resultVector, proc, rowCount)
 	}
@@ -2281,6 +2348,9 @@ func (expr *FunctionExpressionExecutor) Free() {
 		expr.resultVector = nil
 	}
 	expr.freeIffNullResults()
+	if expr.textRows != nil {
+		expr.textRows.free(expr.m)
+	}
 	expr.branchRows.Free()
 	expr.branchScratch.Free()
 	expr.nonNullRows.Free()
@@ -2292,15 +2362,7 @@ func (expr *FunctionExpressionExecutor) Free() {
 		expr.selectedNullResult.Free(expr.m)
 		expr.selectedNullResult = nil
 	}
-	for _, parameter := range expr.selectedParameterVectors {
-		if parameter != nil {
-			parameter.Free(expr.m)
-		}
-	}
-	for i := range expr.selectedParameterGathers {
-		expr.selectedParameterGathers[i].Free(expr.m)
-	}
-
+	expr.parameterGather.free(expr.m)
 	for _, p := range expr.parameterExecutor {
 		if p != nil {
 			p.Free()
@@ -2336,6 +2398,11 @@ func (expr *ColumnExpressionExecutor) Eval(_ *process.Process, batches []*batch.
 			relIndex, len(batches))
 	}
 
+	if expr.textColumn != nil {
+		if err := expr.textColumn.read(batches[relIndex], expr.mp); err != nil {
+			return nil, err
+		}
+	}
 	vec := batches[relIndex].Vecs[expr.colIndex]
 	if vec.IsConstNull() {
 		var err error
@@ -2379,6 +2446,9 @@ func (expr *ColumnExpressionExecutor) Free() {
 	if expr.nullVecCache != nil {
 		expr.nullVecCache.Free(expr.mp)
 		expr.nullVecCache = nil
+	}
+	if expr.textColumn != nil {
+		expr.textColumn.mask.Free()
 	}
 	reuse.Free[ColumnExpressionExecutor](expr, nil)
 }
@@ -3175,7 +3245,14 @@ func GetExprZoneMap(
 		zms[expr.AuxId] = zm
 
 	case *plan.Expr_Col:
-		zms[expr.AuxId] = meta.MustGetColumn(uint16(columnMap[int(t.Col.ColPos)])).ZoneMap()
+		// columnMap has no entry for a column that could not be resolved. Its
+		// zone map is unknown: position 0 would be another column.
+		pos, ok := columnMap[int(t.Col.ColPos)]
+		if !ok {
+			zms[expr.AuxId] = objectio.NewZM(types.T_bool, 0)
+			return zms[expr.AuxId]
+		}
+		zms[expr.AuxId] = meta.MustGetColumn(uint16(pos)).ZoneMap()
 
 	case *plan.Expr_F:
 		kind := function.GetZoneMapEvaluation(t.F)
@@ -3199,7 +3276,12 @@ func GetExprZoneMap(
 			case function.ISNULL:
 				switch exprImpl := args[0].Expr.(type) {
 				case *plan.Expr_Col:
-					nullCnt := meta.MustGetColumn(uint16(columnMap[int(exprImpl.Col.ColPos)])).NullCnt()
+					pos, ok := columnMap[int(exprImpl.Col.ColPos)]
+					if !ok {
+						zms[expr.AuxId].Reset()
+						return zms[expr.AuxId]
+					}
+					nullCnt := meta.MustGetColumn(uint16(pos)).NullCnt()
 					zms[expr.AuxId] = index.SetBool(zms[expr.AuxId], nullCnt > 0)
 					return zms[expr.AuxId]
 				default:
@@ -3209,7 +3291,12 @@ func GetExprZoneMap(
 			case function.ISNOTNULL:
 				switch exprImpl := args[0].Expr.(type) {
 				case *plan.Expr_Col:
-					col := meta.MustGetColumn(uint16(columnMap[int(exprImpl.Col.ColPos)]))
+					pos, ok := columnMap[int(exprImpl.Col.ColPos)]
+					if !ok {
+						zms[expr.AuxId].Reset()
+						return zms[expr.AuxId]
+					}
+					col := meta.MustGetColumn(uint16(pos))
 					var hasValue bool
 					if block, ok := meta.(objectio.BlockHeaderMeta); ok {
 						hasValue = col.NullCnt() < block.BlockHeader().Rows()

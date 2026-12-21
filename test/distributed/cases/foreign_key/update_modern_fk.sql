@@ -229,7 +229,7 @@ create table parent_generated_unique (
 create table child_generated_unique (
     id int primary key,
     parent_id int,
-    u int generated always as (parent_id % 10) stored,
+    u int generated always as (parent_id % 10) virtual,
     unique key uk_generated_unique(u),
     constraint fk_generated_unique foreign key (parent_id)
         references parent_generated_unique(id) on update cascade

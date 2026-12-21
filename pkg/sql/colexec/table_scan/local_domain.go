@@ -24,6 +24,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -345,10 +346,21 @@ func (p *localDomainProbeState) recordRejections(rejected int64) {
 	}
 }
 
+// prepareReaderMembership lets the reader test the join keys before it copies
+// the other columns. A scan without filters has no reader request of its own;
+// it gets one here for as long as a domain is live, and retireReaderMembership
+// removes it. A scan that reads nothing but tested keys keeps the plain read.
 func (tableScan *TableScan) prepareReaderMembership(proc *process.Process) {
 	request := tableScan.ctr.readerFilter
-	if request == nil || request.Select == nil || len(tableScan.ctr.domainProbes) == 0 ||
-		len(tableScan.ctr.allFilterExecutors) == 0 || tableScan.ctr.padCharToFullLength {
+	if len(tableScan.ctr.domainProbes) == 0 || tableScan.ctr.padCharToFullLength {
+		return
+	}
+	unfiltered := request == nil && len(tableScan.ctr.allFilterExecutors) == 0
+	if unfiltered {
+		if len(tableScan.Attrs) != len(tableScan.Types) {
+			return
+		}
+	} else if request == nil || request.Select == nil || len(tableScan.ctr.allFilterExecutors) == 0 {
 		return
 	}
 	needed := make([]bool, len(tableScan.Types))
@@ -372,8 +384,19 @@ func (tableScan *TableScan) prepareReaderMembership(proc *process.Process) {
 			needed[probe.column] = true
 		}
 	}
-	if len(membershipColumns) == 0 {
+	if len(membershipColumns) == 0 || (!unfiltered && len(predicateColumns) == 0) {
 		return
+	}
+	if unfiltered && !slices.Contains(needed, false) {
+		// Every column is a tested key, so there is no copy to save, and
+		// gathering the kept keys costs more than copying the whole column.
+		return
+	}
+	if unfiltered {
+		tableScan.ctr.readerFilter = tableScan.newReaderFilter(proc, tableScan.mp(proc), nil)
+		tableScan.setReaderSelect(proc)
+		tableScan.ctr.domainOnlyReader = true
+		request = tableScan.ctr.readerFilter
 	}
 	slices.Sort(membershipColumns)
 	request.Membership = &engine.ReaderMembershipFilter{
@@ -382,12 +405,24 @@ func (tableScan *TableScan) prepareReaderMembership(proc *process.Process) {
 		// executable chain here rather than relying on earlier logical filters.
 		PredicatesTotal: plan2.LocalDomainPredicatesAreTotal(tableScan.FilterExprs) && plan2.LocalDomainPredicatesAreTotal(tableScan.RuntimeFilterExprs),
 	}
+	if request.Membership.PredicatesTotal && request.Exact != nil {
+		// The membership stage tests the join keys on the cached key column
+		// before any row is copied, and runs the predicates on its survivors
+		// only. The exact program would copy every row its predicates keep and
+		// let the domain drop them afterwards, so park it while the domain is
+		// live. retireReaderMembership restores it.
+		tableScan.ctr.parkedExact, request.Exact = request.Exact, nil
+	}
 	tableScan.ctr.earlyColumns = tableScan.ctr.earlyColumns[:0]
 	tableScan.ctr.lateColumns = tableScan.ctr.lateColumns[:0]
 	for column := range needed {
-		if needed[column] {
+		// A scan without filters reads every column anyway, so one lookup
+		// fetches them all. Its other columns still count as late: only the
+		// kept rows are copied.
+		if needed[column] || unfiltered {
 			tableScan.ctr.earlyColumns = append(tableScan.ctr.earlyColumns, column)
-		} else {
+		}
+		if !needed[column] {
 			tableScan.ctr.lateColumns = append(tableScan.ctr.lateColumns, column)
 		}
 	}
@@ -414,6 +449,40 @@ func (tableScan *TableScan) prepareReaderMembership(proc *process.Process) {
 	}
 }
 
+// A scan without filters tests its domain in the reader only while the domain
+// keeps few enough rows. Testing first saves the whole copy of every untested
+// column, but the key test costs more there than on the copied batch, and the
+// kept rows are gathered value by value. Each untested column therefore raises
+// the share of rows the domain may keep. A varlen column, whose copy is the
+// dearest, allows the largest share at once.
+const (
+	domainOnlyReaderMaxKeep       = 0.25
+	domainOnlyReaderKeepPerColumn = 0.05
+)
+
+// domainOnlyMaxKeep returns the largest share of rows the domain of a scan
+// without filters may keep. Its late columns are the untested ones.
+func (tableScan *TableScan) domainOnlyMaxKeep() float64 {
+	for _, column := range tableScan.ctr.lateColumns {
+		if types.T(tableScan.Types[column].Id).FixedLength() < 0 {
+			return domainOnlyReaderMaxKeep
+		}
+	}
+	return min(domainOnlyReaderMaxKeep, domainOnlyReaderKeepPerColumn*float64(len(tableScan.ctr.lateColumns)))
+}
+
+// domainOnlyReadKeepsTooMany reports whether the reader request of a scan
+// without filters does not pay. The scan then reads plainly and applies its
+// domains to the batch.
+func (tableScan *TableScan) domainOnlyReadKeepsTooMany() bool {
+	if !tableScan.ctr.domainOnlyReader {
+		return false
+	}
+	member := tableScan.ctr.readerFilter.Membership
+	return member.InputRows > 0 &&
+		float64(member.OutputRows) > tableScan.domainOnlyMaxKeep()*float64(member.InputRows)
+}
+
 // retireReaderMembership runs after ReadWithFilter, including empty results.
 // No reader callback or borrowed map is live at this boundary.
 func (tableScan *TableScan) retireReaderMembership(proc *process.Process) {
@@ -424,12 +493,12 @@ func (tableScan *TableScan) retireReaderMembership(proc *process.Process) {
 	bypass := request.Membership.Bypass
 	active := false
 	for i := range tableScan.ctr.domainProbes {
-		if bypass {
+		if bypass && !tableScan.ctr.domainOnlyReader {
 			tableScan.ctr.domainProbes[i].pass = true
 		}
 		active = active || !tableScan.ctr.domainProbes[i].pass
 	}
-	if active {
+	if active && !bypass && !tableScan.domainOnlyReadKeepsTooMany() {
 		return
 	}
 	tableScan.recordReaderMembershipStats()
@@ -438,13 +507,47 @@ func (tableScan *TableScan) retireReaderMembership(proc *process.Process) {
 	}
 	request.FreeMembership(proc.Mp())
 	request.Membership = nil
+	if tableScan.ctr.parkedExact != nil {
+		request.Exact, tableScan.ctr.parkedExact = tableScan.ctr.parkedExact, nil
+	}
 	tableScan.ctr.columnUsesReady = false
 	tableScan.configureLateMaterialization()
+	if tableScan.ctr.domainOnlyReader {
+		// Go back to the plain read. The request holds no cache pins, since
+		// every column it reads is owned.
+		tableScan.endDomainOnlyReader()
+		if bypass {
+			// The last block was read plainly too; its domains are still to
+			// be applied.
+			tableScan.ctr.membershipApplied = false
+		}
+		return
+	}
 	if len(tableScan.ctr.earlyColumns) == 0 {
 		for column := range tableScan.Types {
 			tableScan.ctr.earlyColumns = append(tableScan.ctr.earlyColumns, column)
 		}
 	}
+}
+
+// endDomainOnlyReader drops the request of a scan without filters. The output
+// batch keeps the rows gathered from the last block until the next read.
+func (tableScan *TableScan) endDomainOnlyReader() {
+	if tableScan.ctr.domainOnlyReader {
+		tableScan.ctr.readerFilter, tableScan.ctr.domainOnlyReader = nil, false
+		tableScan.ctr.freeGathered = true
+	}
+}
+
+// cleanOutput empties the output batch for the next read. The first plain read
+// after a domain-only one starts without the gathered rows' memory, which a
+// plain read would not have kept.
+func (tableScan *TableScan) cleanOutput(proc *process.Process) {
+	if tableScan.ctr.freeGathered {
+		tableScan.ctr.freeGathered = false
+		tableScan.ctr.buf.FreeColumns(tableScan.mp(proc))
+	}
+	tableScan.ctr.buf.CleanOnlyData()
 }
 
 func (tableScan *TableScan) recordReaderMembershipStats() {

@@ -112,13 +112,11 @@ func buildMaterializedViewIncrementalBranchPlan(
 	}
 	for _, exprs := range groupExprLists {
 		for _, expr := range exprs {
-			// DISTINCT state replays its grouping expressions in a generated
-			// SELECT. Integer literals would be interpreted there as output
-			// ordinals, so they cannot be represented safely in the delta plan.
-			if selectDistinct {
-				if literal, ok := expr.(*tree.NumVal); ok && literal.Kind() == tree.Int {
-					return nil, nil, ""
-				}
+			// Bare integers are positional GROUP BY references (or DISTINCT
+			// projections that become positional references). The generated
+			// delta SELECT has a different projection.
+			if literal, ok := expr.(*tree.NumVal); ok && literal.Kind() == tree.Int {
+				return nil, nil, ""
 			}
 			if !materializedViewIncrementalScalarSupported(expr) || !collector.collect(expr) {
 				return nil, nil, ""
@@ -286,6 +284,11 @@ func buildMaterializedViewIncrementalBranchPlan(
 	stateExprs = append(stateExprs, "serial_full("+strings.Join(groupKeyArgs, ",")+")")
 
 	spec.SourceColumns = collector.columns()
+	// The delta transport requires at least one source column. A constant
+	// group with count(*) has no source values to encode or decode.
+	if len(spec.SourceColumns) == 0 {
+		return nil, nil, ""
+	}
 	spec.StateColumns = make([]string, len(stateCols))
 	for i := range stateCols {
 		spec.StateColumns[i] = stateCols[i].Name
@@ -369,6 +372,15 @@ func materializedViewIncrementalUnsupportedReason(stmt *tree.Select) string {
 	}
 	if clause.GroupBy != nil && (clause.GroupBy.Cube || clause.GroupBy.Rollup || clause.GroupBy.GroupingSets || clause.GroupBy.Apart) {
 		return "MV_FAST_UNSUPPORTED_GROUPING_SET"
+	}
+	if clause.GroupBy != nil {
+		for _, exprs := range clause.GroupBy.GroupByExprsList {
+			for _, expr := range exprs {
+				if literal, ok := expr.(*tree.NumVal); ok && literal.Kind() == tree.Int {
+					return "MV_FAST_UNSUPPORTED_POSITIONAL_GROUP"
+				}
+			}
+		}
 	}
 	if clause.Where != nil && !materializedViewIncrementalScalarSupported(clause.Where.Expr) {
 		return "MV_FAST_UNSUPPORTED_FILTER_EXPRESSION"

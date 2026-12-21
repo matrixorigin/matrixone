@@ -31,8 +31,6 @@ import "testing"
 //   - 592-609, 619: PL/pgSQL functions.
 //   - 628-629: FOR UPDATE on GRAPH_TABLE.
 
-const pgMyshopEdges = "order_items|wishlist_items|customer_orders|customer_wishlists"
-
 var pgMyshopSetup = []string{
 	"create table products (product_no int primary key, name varchar(32), price decimal(10,0))",
 	"create table customers (customer_id int primary key, name varchar(32), address varchar(32))",
@@ -99,9 +97,12 @@ var pgMyshopCases = []upstreamGraphCase{
 	{ref: "89", sql: "SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.namex AS customer_name))", err: "unknown graph property c.namex"},
 	{ref: "90", sql: "SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers|employees WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.name AS customer_name))", err: "unknown vertex label employees"},
 	{ref: "91", sql: "SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders] COLUMNS (c.name AS customer_name))", err: "syntax error"},
-	{ref: "92", sql: "SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers), (o IS orders) COLUMNS (c.name AS customer_name))", err: "more than one path pattern"},
+	{ref: "92", sql: "SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers), (o IS orders) COLUMNS (c.name AS customer_name))",
+		want: []string{"customer1", "customer1", "customer1", "customer2", "customer2", "customer2", "customer3", "customer3", "customer3"},
+		note: "deviation: PostgreSQL rejects several path patterns; paths that share no variable combine every match of each"},
 	{ref: "93", sql: "SELECT * FROM GRAPH_TABLE (myshop MATCH COLUMNS (1 AS col))", err: "syntax error"},
-	{ref: "94", sql: "SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers)->{1,2}(o IS orders) COLUMNS (c.name AS customer_name))", err: "quantified edge patterns"},
+	{ref: "94", sql: "SELECT customer_name FROM GRAPH_TABLE (myshop MATCH (c IS customers)->{1,2}(o IS orders) COLUMNS (c.name AS customer_name))",
+		want: []string{"customer1", "customer2"}, note: "deviation: PostgreSQL rejects quantifiers; no walk of two edges ends at an order"},
 	{ref: "95", sql: "SELECT * FROM GRAPH_TABLE (myshop MATCH ((c IS customers)->(o IS orders)) COLUMNS (c.name))", err: "syntax error"},
 	{ref: "98", sql: "SELECT * FROM myshop", err: "myshop", note: "a graph is not a table"},
 	{ref: "100", sql: "INSERT INTO myshop VALUES (1)", err: "myshop", note: "a graph is not a table"},
@@ -111,8 +112,8 @@ var pgMyshopCases = []upstreamGraphCase{
 		want: []string{"customer1|unknown-literal|NULL", "customer2|unknown-literal|NULL", "customer3|unknown-literal|NULL"}, note: "pg_typeof columns dropped"},
 	{ref: "139", sql: "SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (c.name))",
 		want: []string{"customer1"}},
-	{ref: "141", sql: "SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[IS " + pgMyshopEdges + "]->(o IS orders) COLUMNS (c.name AS customer_name))",
-		want: []string{"customer1"}, note: "unlabeled edge spelled as every edge label"},
+	{ref: "141", sql: "SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US')-[]->(o IS orders) COLUMNS (c.name AS customer_name))",
+		want: []string{"customer1"}},
 	{ref: "142", sql: "SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers)-[co IS customer_orders]->(o IS orders WHERE o.ordered_when = date '2024-01-02') COLUMNS (c.name, c.address))",
 		want: []string{"customer2|CA"}},
 	{ref: "143", sql: "SELECT * FROM GRAPH_TABLE (myshop MATCH (o IS orders)-[IS customer_orders]->(c IS customers) COLUMNS (c.name, o.ordered_when))"},
@@ -127,8 +128,8 @@ var pgMyshopCases = []upstreamGraphCase{
 	{ref: "151", sql: "SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers)-[IS customer_orders | customer_wishlists ]->(l IS orders | wishlists)-[ IS list_items]->(p IS products) COLUMNS (c.name AS customer_name, p.name AS product_name, l.list_type)) ORDER BY 1, 2, 3",
 		want: pgCustomerLists, ordered: true,
 		note: "deviation: PostgreSQL rejects l.list_type because label lists is not in the label expression; MatrixOne, like Oracle, reads any property of the matched element table"},
-	{ref: "153", sql: "SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers)-[IS " + pgMyshopEdges + "]->(o IS orders) COLUMNS (c.name AS name, o.ordered_when AS ordered_when)) ORDER BY 1",
-		want: []string{"customer1|2024-01-01", "customer2|2024-01-02"}, ordered: true, note: "abbreviated edge spelled as every edge label"},
+	{ref: "153", sql: "SELECT * FROM GRAPH_TABLE (myshop MATCH (c IS customers)->(o IS orders) COLUMNS (c.name AS name, o.ordered_when AS ordered_when)) ORDER BY 1",
+		want: []string{"customer1|2024-01-01", "customer2|2024-01-02"}, ordered: true},
 	{ref: "161", sql: "SELECT * FROM x1, GRAPH_TABLE (myshop MATCH (c IS customers WHERE c.address = 'US' AND c.customer_id = x1.a)-[IS customer_orders]->(o IS orders) COLUMNS (c.name AS customer_name, c.customer_id AS cid))",
 		err: "unknown graph variable x1", note: "lateral references are outside the subset"},
 	{ref: "162", sql: "SELECT x1.a, g.* FROM x1, GRAPH_TABLE (myshop MATCH (x1 IS customers WHERE x1.address = 'US')-[IS customer_orders]->(o IS orders) COLUMNS (x1.name AS customer_name, x1.customer_id AS cid, o.order_id)) g",
