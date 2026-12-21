@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
+	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -64,15 +65,15 @@ func (s *ownedStateSQL) ExecContext(_ context.Context, query string, args ...any
 type ownedStartupStorage struct {
 	taskservice.TaskService
 	catalog    *cdcCatalogStateExecutor
-	firstErr   error
+	failures   []error
 	owner      taskservice.CDCTaskOwner
 	transition taskservice.CDCTaskTransition
 }
 
 func (s *ownedStartupStorage) UpdateOwnedCDCTask(ctx context.Context, owner taskservice.CDCTaskOwner, transition taskservice.CDCTaskTransition, mutate func(context.Context, taskservice.SqlExecutor) error) error {
-	if s.firstErr != nil {
-		err := s.firstErr
-		s.firstErr = nil
+	if len(s.failures) > 0 {
+		err := s.failures[0]
+		s.failures = s.failures[1:]
 		return err
 	}
 	if err := mutate(ctx, &ownedStateSQL{catalog: s.catalog}); err != nil {
@@ -110,7 +111,7 @@ func TestCDCStartupRecoversFromTaskStoreOutage(t *testing.T) {
 	storeErr := db.PingContext(context.Background())
 	require.Error(t, storeErr)
 	catalog := &cdcCatalogStateExecutor{state: cdc.CDCState_Running}
-	storage := &ownedStartupStorage{catalog: catalog, firstErr: &taskservice.CDCTaskStorageError{Err: storeErr}}
+	storage := &ownedStartupStorage{catalog: catalog, failures: []error{&taskservice.CDCTaskStorageError{Err: storeErr}}}
 	exec := &CDCTaskExecutor{
 		spec:          &task.CreateCdcDetails{TaskId: "task", Accounts: []*task.Account{{Id: 1}}},
 		ie:            catalog,
@@ -435,6 +436,165 @@ func TestCDCCompleteRestartPreservesNewerRequest(t *testing.T) {
 			} else {
 				require.Empty(t, service.transitions)
 			}
+		})
+	}
+}
+
+// Resume returns before the replacement starts, so a failure cannot be
+// handed back to the factory's failed-start cleanup.
+func TestCDCResumeFailureHandoff(t *testing.T) {
+	conflict := &taskservice.CDCTaskStorageError{
+		Err: &mysql.MySQLError{Number: moerr.ErrTxnWWConflict}, CommitUnknown: true,
+	}
+	for _, tc := range []struct {
+		name     string
+		failures []error
+		state    string
+		status   task.TaskStatus
+	}{
+		{"single conflict", []error{conflict}, cdc.CDCState_Running, task.TaskStatus_Running},
+		{"retry exhausted", []error{conflict, conflict, conflict}, cdc.CDCState_Restarting, task.TaskStatus_RestartRequested},
+		{"handoff conflict", []error{conflict, conflict, conflict, conflict}, cdc.CDCState_Restarting, task.TaskStatus_RestartRequested},
+		{"permanent failure", []error{errors.New("invalid source")}, cdc.CDCState_Failed, task.TaskStatus_Error},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			catalog := &cdcCatalogStateExecutor{state: cdc.CDCState_Running}
+			storage := &ownedStartupStorage{catalog: catalog, failures: tc.failures}
+			var replacement func(context.Context)
+			exec := &CDCTaskExecutor{
+				spec:         &task.CreateCdcDetails{TaskId: "task", Accounts: []*task.Account{{Id: 1}}},
+				ie:           catalog,
+				taskService:  storage,
+				taskOwner:    taskservice.CDCTaskOwner{DaemonID: 1, Runner: "cn", Key: taskservice.CDCTaskKey{TaskId: "task", AccountId: 1}},
+				stateMachine: NewExecutorStateMachine(),
+				lifecycleTaskScheduler: func(_ string, run func(context.Context)) error {
+					replacement = run
+					return nil
+				},
+			}
+			exec.startFunc = func(ctx context.Context) error {
+				_, err := exec.publishStartupCatalogTransition(ctx, exec.callbackGeneration.Load(), false)
+				if err != nil {
+					require.NoError(t, exec.reportStartupFailure(ctx, err, "", false, false))
+				}
+				return err
+			}
+			for _, transition := range []Transition{TransitionStart, TransitionStartSuccess, TransitionPause, TransitionPauseComplete} {
+				require.NoError(t, exec.stateMachine.Transition(transition))
+			}
+			require.NoError(t, exec.Resume())
+			require.NotNil(t, replacement)
+			replacement(t.Context())
+			require.Equal(t, tc.state, catalog.getState())
+			require.Equal(t, task.TaskStatus_Running, storage.owner.Status)
+			require.Equal(t, "cn", storage.owner.Runner)
+			require.Equal(t, tc.status, storage.transition.Status)
+			require.False(t, storage.transition.ReleaseLease)
+		})
+	}
+}
+
+func TestCDCResumeFailurePublicationFences(t *testing.T) {
+	for _, tc := range []string{"pause", "superseded", "shutdown"} {
+		t.Run(tc, func(t *testing.T) {
+			catalog := &cdcCatalogStateExecutor{state: cdc.CDCState_Running}
+			conflict := moerr.NewTxnNeedRetryNoCtx()
+			storage := &ownedStartupStorage{catalog: catalog, failures: []error{conflict}}
+			exec := &CDCTaskExecutor{taskService: storage, spec: &task.CreateCdcDetails{TaskId: "task"}}
+			ctx, attempt := newCDCStartAttempt(t.Context(), exec.callbackGeneration.Load())
+			attempt.resume = true
+			require.True(t, exec.installStartAttempt(attempt))
+			defer exec.finishStartAttempt(attempt)
+			// Model a control that wins while the guarded write is failing.
+			switch tc {
+			case "pause":
+				catalog.setState(cdc.CDCState_Paused)
+			case "superseded":
+				exec.callbackGeneration.Add(1)
+			case "shutdown":
+				attempt.cancel()
+			}
+			err := exec.reportStartupFailure(ctx, conflict, "", false, false)
+			switch tc {
+			case "pause":
+				var mismatch *cdcCatalogStateConflict
+				require.ErrorAs(t, err, &mismatch)
+				require.Equal(t, cdc.CDCState_Paused, catalog.getState())
+			case "superseded":
+				require.ErrorIs(t, err, conflict)
+			case "shutdown":
+				require.ErrorIs(t, err, context.Canceled)
+			}
+			require.Zero(t, storage.transition)
+		})
+	}
+}
+
+func TestCDCResumeAfterPauseWinsFailedStartup(t *testing.T) {
+	var replacement func(context.Context)
+	exec := &CDCTaskExecutor{
+		spec:         &task.CreateCdcDetails{TaskId: "task", Accounts: []*task.Account{{Id: 1}}},
+		ie:           &captureExecContextIE{},
+		stateMachine: NewExecutorStateMachine(),
+		holdCh:       make(chan int, 1),
+		lifecycleTaskScheduler: func(_ string, run func(context.Context)) error {
+			replacement = run
+			return nil
+		},
+	}
+	require.NoError(t, exec.stateMachine.Transition(TransitionStart))
+	require.NoError(t, exec.stateMachine.SetFailed("resume failed after PAUSE was accepted"))
+	require.NoError(t, exec.Pause())
+	require.Equal(t, StatePaused, exec.stateMachine.State())
+	exec.startFunc = func(context.Context) error {
+		require.Empty(t, exec.holdCh, "the old pause must not stop the replacement")
+		return exec.stateMachine.Transition(TransitionStartSuccess)
+	}
+	require.NoError(t, exec.Resume())
+	require.NotNil(t, replacement)
+	replacement(t.Context())
+	require.Equal(t, StateRunning, exec.stateMachine.State())
+}
+
+func TestCDCPauseFailedResumeFlushMetrics(t *testing.T) {
+	for _, action := range []string{"retry", "cancel"} {
+		t.Run(action, func(t *testing.T) {
+			failed := v2.CdcTaskTotalGauge.WithLabelValues("failed")
+			pausing := v2.CdcTaskTotalGauge.WithLabelValues("pausing")
+			paused := v2.CdcTaskTotalGauge.WithLabelValues("paused")
+			f, p, done := readFrontendGaugeValue(t, failed), readFrontendGaugeValue(t, pausing), readFrontendGaugeValue(t, paused)
+			flushes := 0
+			exec := &CDCTaskExecutor{
+				ie:           &mockLogWatermarksIe{rowCount: 1},
+				spec:         &task.CreateCdcDetails{TaskId: "task", Accounts: []*task.Account{{Id: 1}}},
+				stateMachine: NewExecutorStateMachine(),
+				watermarkUpdater: cdc.NewCDCWatermarkUpdater(t.Name(), &mockLogWatermarksIe{rowCount: 1},
+					cdc.WithCustomizedScheduleJob(func(job *cdc.UpdaterJob) error {
+						flushes++
+						if flushes == 1 {
+							return errors.New("flush unavailable")
+						}
+						job.DoneWithResult(nil)
+						return nil
+					})),
+			}
+			require.NoError(t, exec.stateMachine.Transition(TransitionStart))
+			require.NoError(t, exec.stateMachine.SetFailed("startup conflict"))
+			failed.Inc()
+			require.ErrorContains(t, exec.Pause(), "flush unavailable")
+			require.Equal(t, f, readFrontendGaugeValue(t, failed))
+			require.Equal(t, p+1, readFrontendGaugeValue(t, pausing))
+			require.Equal(t, done, readFrontendGaugeValue(t, paused))
+			if action == "retry" {
+				require.NoError(t, exec.Pause())
+				defer paused.Dec()
+				done++
+			} else {
+				require.NoError(t, exec.Cancel())
+			}
+			require.Equal(t, f, readFrontendGaugeValue(t, failed))
+			require.Equal(t, p, readFrontendGaugeValue(t, pausing))
+			require.Equal(t, done, readFrontendGaugeValue(t, paused))
 		})
 	}
 }

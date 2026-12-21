@@ -175,7 +175,10 @@ func (sm *ExecutorStateMachine) initTransitions() {
 	// From Cancelling
 	sm.addTransition(StateCancelling, TransitionCancelComplete, StateCancelled)
 
-	// From Failed
+	// A durable PauseRequested may have won the lease guard while an
+	// asynchronous resume failed locally. SQL still only admits PAUSE from
+	// a Running daemon.
+	sm.addTransition(StateFailed, TransitionPause, StatePausing)
 	sm.addTransition(StateFailed, TransitionRestart, StateRestarting)
 	sm.addTransition(StateFailed, TransitionCancel, StateCancelling)
 }
