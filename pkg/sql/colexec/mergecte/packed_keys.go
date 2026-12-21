@@ -51,6 +51,9 @@ type packedKeys struct {
 	noNull       [hashmap.UnitLimit]int64
 	batchHasNull []int64
 	batchNoNull  []int64
+	// nullsDone counts the rows of the last batch on all workers whose NULL
+	// keys are in nulls: inserted again alone, they would only grow it.
+	nullsDone int
 	// The rows with a NULL are inserted UnitLimit at a time.
 	values    [hashmap.UnitLimit]uint64
 	nullKeys  [hashmap.UnitLimit][]byte
@@ -90,8 +93,12 @@ func newPackedKeys(proc *process.Process, ctr *container) (*packedKeys, error) {
 
 // insert adds the n rows of vecs from start and marks the new ones in inserted.
 func (k *packedKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
-	if k.set.wide(n) && !k.set.settle(k.insertWide(vecs, start, n, inserted)) {
-		return nil
+	nullsDone := 0
+	if k.set.wide(n) {
+		if !k.set.settle(k.insertWide(vecs, start, n, inserted)) {
+			return nil
+		}
+		nullsDone = k.nullsDone
 	}
 	k.set.idle()
 	for i := 0; i < n; i += hashmap.UnitLimit {
@@ -106,7 +113,7 @@ func (k *packedKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitma
 		if err := k.set.insertChunk(states, take, start+i, inserted); err != nil {
 			return err
 		}
-		if withNull {
+		if withNull && i >= nullsDone && slices.Contains(k.hasNull[:m], 1) {
 			err := k.insertNulls(vecs, start+i, k.hasNull[:m], inserted)
 			if err != nil && k.set.goNarrow() {
 				// What inserting on all workers held may be what the
@@ -124,6 +131,7 @@ func (k *packedKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitma
 // insertWide adds the rows on all workers of the set at once.
 func (k *packedKeys) insertWide(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
 	var take []int64
+	k.nullsDone = 0
 	if mayHaveNulls(vecs) {
 		if err := growScratch(k.scratch, &k.batchHasNull, n); err != nil {
 			return err
@@ -138,12 +146,12 @@ func (k *packedKeys) insertWide(vecs []*vector.Vector, start, n int, inserted *b
 		// one of them fails.
 		for i := 0; i < n; i += hashmap.UnitLimit {
 			hasNull := k.batchHasNull[i:min(n, i+hashmap.UnitLimit)]
-			if !slices.Contains(hasNull, 1) {
-				continue
+			if slices.Contains(hasNull, 1) {
+				if err := k.insertNulls(vecs, start+i, hasNull, inserted); err != nil {
+					return err
+				}
 			}
-			if err := k.insertNulls(vecs, start+i, hasNull, inserted); err != nil {
-				return err
-			}
+			k.nullsDone = i + len(hasNull)
 		}
 	}
 	pack := func(_, from, to int, states [][3]uint64) error {

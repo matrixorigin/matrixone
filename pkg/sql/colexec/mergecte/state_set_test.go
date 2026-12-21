@@ -825,3 +825,64 @@ func TestMergeCTEDistinctFailedAppendIsNotRetried(t *testing.T) {
 		require.Zero(t, proc.Mp().CurrNB(), "quota %d", quota)
 	}
 }
+
+// When the split tables fail a batch after its keys with a NULL went in, the
+// batch goes in again one chunk at a time without them: the table of keys
+// with a NULL keeps the size it has with one worker, and the budget that one
+// worker fits is enough.
+func TestMergeCTEDistinctNullKeysGoInOnce(t *testing.T) {
+	for _, limit := range []uint64{1_572_864, 1_769_472, 1_835_008, 2_097_152} {
+		var nullSizes [2]int64
+		for k, workers := range []int{1, 4} {
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+			proc.Base.Lim.Size = 1 << 30
+			budget, err := proc.GetExecutionResourceBudget()
+			require.NoError(t, err)
+			registry, err := mpool.NewAllocationAccountRegistry(3, 2048)
+			require.NoError(t, err)
+			account, err := registry.OpenWithController(limit, budget)
+			require.NoError(t, err)
+			op := NewArgument().WithNodeCnt(1).WithDistinct(true).WithWorkers(workers)
+			stopWorkersOnFailure(t, op)
+			require.NoError(t, op.SetAllocationAccount(account))
+			require.NoError(t, op.Prepare(proc))
+			type part struct {
+				rows       int
+				from, step int64
+				null       bool
+				second     int64
+			}
+			add := func(parts ...part) {
+				bat := batch.NewWithSize(2)
+				bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+				bat.Vecs[1] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+				rows := 0
+				for _, p := range parts {
+					for i := range p.rows {
+						require.NoError(t, vector.AppendFixed(bat.Vecs[0], p.from+int64(i)*p.step, false, proc.Mp()))
+						require.NoError(t, vector.AppendFixed(bat.Vecs[1], p.second, p.null, proc.Mp()))
+					}
+					rows += p.rows
+				}
+				bat.SetRowCount(rows)
+				_, err := op.ctr.addBatch(proc, op.OpAnalyzer, bat)
+				require.NoError(t, err, "limit %d, workers %d", limit, workers)
+				bat.Clean(proc.Mp())
+			}
+			add(part{rows: 5120, from: 0, step: 1, null: true}, part{rows: 3072, from: 5120, step: 1, second: 1})
+			add(part{rows: 4096, from: 8192, step: 1, second: 1}, part{rows: 1024, from: 5120, second: 1},
+				part{rows: 2817, from: 13312, step: 1, null: true}, part{rows: 255, from: 0, null: true})
+			require.Equal(t, uint64(15105), keyCount(&op.ctr))
+			keys := op.ctr.keys.(*packedKeys)
+			require.Equal(t, uint64(7937), keys.nulls.cardinality())
+			nullSizes[k] = keys.nulls.size()
+			op.Reset(proc, false, nil)
+			op.Free(proc, false, nil)
+			require.NoError(t, op.ClearAllocationAccount(account))
+			require.Zero(t, account.Snapshot().Used)
+			op.Release()
+			proc.Free()
+		}
+		require.Equal(t, nullSizes[0], nullSizes[1], "limit %d", limit)
+	}
+}
