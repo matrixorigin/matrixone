@@ -680,12 +680,27 @@ func (builder *QueryBuilder) canReaggregateRangeScalar(outerID int32, sub *plan.
 	if builder.subtreeContainsAggregate(innerID) {
 		return false
 	}
-	if _, _, err := builder.rangeScalarOuterSource(outerID, ctx, sub.Child != nil); err != nil {
+	outerSource, _, err := builder.rangeScalarOuterSource(outerID, ctx, sub.Child != nil)
+	if err != nil {
 		return false
 	}
 	marker, source, cols, err := builder.rangeScalarInnerSource(innerID)
 	if err != nil {
 		return false
+	}
+	// The join evaluates the subquery for every outer row, also where a CASE or
+	// IF does not select it. Over a derived table, do so only if it cannot fail.
+	if guarded && (outerSource != nil && outerSource.derived || source != nil && source.derived) {
+		for id := sub.NodeId; ; {
+			n := builder.qry.Nodes[id]
+			if !builder.aggregateEvaluationIsTotal(n) {
+				return false
+			}
+			if len(n.Children) == 0 {
+				break
+			}
+			id = n.Children[0]
+		}
 	}
 	aggregates := path.aggNode.AggList
 	if wrapped {

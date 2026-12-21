@@ -169,6 +169,34 @@ func TestCorrelatedAggregateOverDerivedTable(t *testing.T) {
 	}
 }
 
+// The join evaluates the subquery also for outer rows whose CASE does not
+// select it, so a guarded subquery that can fail keeps the dependent plan.
+func TestCorrelatedAggregateOverDerivedTableKeepsUnselectedBranch(t *testing.T) {
+	for _, tc := range []struct {
+		name, aggregate, inner, predicate string
+		dependent                         bool
+	}{
+		{"total", `MAX(i.N_REGIONKEY)`, `NATION`, `i.N_NATIONKEY<=g.N_NATIONKEY`, false},
+		{"total over a derived table", `COUNT(*)`, `(SELECT * FROM NATION WHERE N_REGIONKEY>1)`, `i.N_NATIONKEY<=g.N_NATIONKEY`, false},
+		{"fallible correlation", `MAX(i.N_REGIONKEY)`, `NATION`, `CAST(i.N_NAME AS SIGNED)<=g.N_NATIONKEY`, true},
+		{"fallible filter", `MAX(i.N_REGIONKEY)`, `NATION`, `i.N_NATIONKEY<=g.N_NATIONKEY AND CAST(i.N_NAME AS SIGNED)>0`, true},
+		{"fallible filter of a derived table", `MAX(i.N_REGIONKEY)`, `(SELECT * FROM NATION WHERE CAST(N_NAME AS SIGNED)>1)`, `i.N_NATIONKEY<=g.N_NATIONKEY`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sub := `(SELECT ` + tc.aggregate + ` FROM ` + tc.inner + ` i WHERE ` + tc.predicate + `)`
+			for sql, dependent := range map[string]bool{
+				`SELECT CASE WHEN g.N_NATIONKEY<0 THEN ` + sub + ` ELSE 42 END FROM (SELECT N_NATIONKEY FROM NATION) g`: tc.dependent,
+				`SELECT IF(g.N_NATIONKEY<0,` + sub + `,42) FROM (SELECT N_NATIONKEY FROM NATION) g`:                     tc.dependent,
+				`SELECT ` + sub + ` FROM (SELECT N_NATIONKEY FROM NATION) g`:                                            false,
+			} {
+				p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+				require.NoError(t, err, sql)
+				require.Equal(t, dependent, p.GetQuery().Correlation != nil, sql)
+			}
+		})
+	}
+}
+
 // The reaggregation over a derived table groups by the row identity and the
 // columns a consumer reads, as over the table itself, and not by every column
 // the derived table lists.

@@ -26,6 +26,7 @@ import (
 // Public binding columns and captured CTE transport schemas stay unchanged.
 type scalarCTERowSource struct {
 	root        int32
+	derived     bool // no projection belongs to a CTE
 	marker      *plan.Expr
 	columns     []*plan.Expr
 	aliases     [][2]int32
@@ -55,6 +56,7 @@ func (builder *QueryBuilder) analyzeScalarCTERowSource(root int32, privatePos in
 		return nil
 	}
 	var projects []*plan.Node
+	derived := true
 	id := root
 	var scan *plan.Node
 	for remaining := len(builder.qry.Nodes); remaining > 0; remaining-- {
@@ -70,6 +72,7 @@ func (builder *QueryBuilder) analyzeScalarCTERowSource(root int32, privatePos in
 				return nil
 			}
 		}
+		derived = derived && !builder.localCTERoots[id]
 		switch node.NodeType {
 		case plan.Node_TABLE_SCAN:
 			if len(node.Children) != 0 || len(node.BindingTags) != 1 || node.TableDef == nil || node.TableDef.ViewSql != nil || node.TableDef.TableType == catalog.SystemViewRel {
@@ -114,7 +117,7 @@ func (builder *QueryBuilder) analyzeScalarCTERowSource(root int32, privatePos in
 	if identity == nil || !identity.Hidden || identity.Name != catalog.Row_ID || identity.Typ.Id != int32(types.T_Rowid) {
 		return nil
 	}
-	source := &scalarCTERowSource{root: root, marker: GetColExpr(identity.Typ, scan.BindingTags[0], pos)}
+	source := &scalarCTERowSource{root: root, derived: derived, marker: GetColExpr(identity.Typ, scan.BindingTags[0], pos)}
 	source.aliases = append(source.aliases, [2]int32{scan.BindingTags[0], pos})
 	source.columns = make([]*plan.Expr, len(scan.TableDef.Cols))
 	for i, col := range scan.TableDef.Cols {

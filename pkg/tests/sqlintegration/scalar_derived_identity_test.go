@@ -145,6 +145,21 @@ func TestCorrelatedScalarOverDerivedTable(t *testing.T) {
 			require.ErrorAs(t, err, &serverErr)
 			require.EqualValues(t, 1242, serverErr.Number)
 		})
+		t.Run("unselected branch", func(t *testing.T) {
+			execSQLRequire(t, ctx, db, "create table lowest(k bigint)")
+			execSQLRequire(t, ctx, db, "insert into lowest values(-9223372036854775808)")
+			for _, tables := range [][2]string{
+				{"(select k from uniq where k>0)", "lowest"},
+				{"(select k from uniq where k>0)", "(select k from lowest)"},
+				{"(select k from uniq where k>0)", "(select k from lowest where abs(k)>0)"},
+			} {
+				query := `select case when g.k%s0 then (select max(i.k) from ` + tables[1] + ` i where abs(i.k)<=g.k) else 42 end from ` + tables[0] + ` g`
+				_, got := read(t, fmt.Sprintf(query, "<"))
+				require.Equal(t, []string{"42", "42"}, got)
+				_, err := db.ExecContext(ctx, fmt.Sprintf(query, ">"))
+				require.ErrorContains(t, err, "out of range", "a selected branch must still fail")
+			}
+		})
 		t.Run("statements that store the rows", func(t *testing.T) {
 			const query = `select * from (select k,v from bag) g where (select max(r.v) from inner_rows r where r.k<=g.k)>1`
 			_, want := read(t, query)
