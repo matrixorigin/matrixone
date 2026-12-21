@@ -2600,7 +2600,7 @@ func TestMaterializedViewIncrementalRejectsPositionalGroupAndEmptyInput(t *testi
 		{
 			name:   "constant group with no source columns",
 			query:  "select abs(1) as k, count(*) as n from nation group by abs(1)",
-			reason: "MV_FAST_UNSUPPORTED_EXPRESSION_OR_GROUPING",
+			reason: "materialized view FAST refresh is not supported",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
