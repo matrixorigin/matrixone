@@ -156,22 +156,132 @@ func TestFixedDistinctIndexCollisionsAndFailureCleanup(t *testing.T) {
 		}
 	}
 	for _, k := range keys {
-		dup, err := index.prepare(mp, 0, k)
+		dup, err := index.add(mp, 0, k)
 		require.NoError(t, err)
 		require.False(t, dup)
-		require.NoError(t, index.insert(0, k))
 	}
 	for _, k := range keys {
-		require.True(t, index.lookup(0, k))
-		require.False(t, index.lookup(1, k))
+		_, found := index.find(0, k)
+		require.True(t, found)
+		_, found = index.find(1, k)
+		require.False(t, found)
 	}
 	require.ErrorIs(t, index.ensureCapacityFor(mp, math.MaxUint32), mpool.ErrAllocationAllocatorLimit)
 	// A corrupt full table must return rather than spin indefinitely.
-	for i := range index.slotGroups {
-		index.slotGroups[i] = 0
-		index.slotKeys[i] = uint64(i)
+	for i := range index.slotGroups.size {
+		*index.slotGroups.at(i) = 0
+		*index.slotKeys.at(i) = uint64(i)
 	}
-	require.ErrorIs(t, index.insert(1, 9999), mpool.ErrAllocationAccountInvariant)
+	_, err := index.add(mp, 1, 9999)
+	require.ErrorIs(t, err, mpool.ErrAllocationAccountInvariant)
+}
+
+func TestFixedDistinctIndexQ30AllocationBoundary(t *testing.T) {
+	// At 93,952,410 keys the new slot array is logically 2 GiB. A small
+	// pool should report ordinary pool pressure on the first legal page.
+	// A contiguous allocation hits the size limit instead.
+	mp, err := mpool.NewMPool("distinct-boundary", 3<<20, mpool.NoFixed)
+	require.NoError(t, err)
+	defer mpool.DeleteMPool(mp)
+	idx := distinctFixedIndex{}
+	_, _, err = idx.allocate(mp, 1<<28)
+	require.True(t, mpool.IsRetryableAllocationCapacity(err), "unexpected allocation result: %v", err)
+	require.Zero(t, mp.CurrNB())
+}
+
+func TestFixedDistinctIndexPagedGrowthAndMerge(t *testing.T) {
+	const pageSize = 256
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	src := distinctFixedIndex{groupLimit: 2, pageSize: pageSize}
+	dst := distinctFixedIndex{groupLimit: 2, pageSize: pageSize}
+	defer src.free(mp)
+	defer dst.free(mp)
+
+	// Rehash a paged table and copy an already paged log on the next growth.
+	const n = 2*pageSize + 1
+	for i := range n {
+		if dup, err := src.add(mp, uint16(i%2), uint64(i)); err != nil || dup {
+			t.Fatalf("add %d: duplicate=%v, error=%v", i, dup, err)
+		}
+	}
+	require.Greater(t, len(src.slotGroups.rest), 1)
+	require.Greater(t, len(src.logNext.rest), 1)
+	for _, i := range []int{0, pageSize - 1, pageSize, n - 1} {
+		dup, err := src.add(mp, uint16(i%2), uint64(i))
+		require.NoError(t, err)
+		require.True(t, dup)
+		_, found := src.find(uint16(1-i%2), uint64(i))
+		require.False(t, found)
+	}
+	require.Equal(t, uint32(n), src.count)
+
+	// The target already contains a key from the last page of the source.
+	_, err := dst.add(mp, 1, n-1)
+	require.NoError(t, err)
+	added, err := dst.mergeInto(mp, 1, &src, 0)
+	require.NoError(t, err)
+	require.Equal(t, uint32(pageSize), added)
+	added, err = dst.mergeInto(mp, 1, &src, 0)
+	require.NoError(t, err)
+	require.Zero(t, added)
+	seen := make([]bool, n)
+	require.NoError(t, dst.forEach(1, func(key uint64) error {
+		if key >= n || key%2 != 0 || seen[key] {
+			t.Fatalf("unexpected or repeated key %d", key)
+		}
+		seen[key] = true
+		return nil
+	}))
+	for i := range seen {
+		if seen[i] != (i%2 == 0) {
+			t.Fatalf("wrong membership for %d", i)
+		}
+	}
+}
+
+func TestFixedDistinctIndexPageAllocationFailure(t *testing.T) {
+	const pageSize = 1 << 14
+	// Force a failure partway through the new keys, groups and next links.
+	for _, tc := range []struct {
+		name   string
+		budget int
+		grow   func(*distinctFixedIndex, *mpool.MPool) error
+	}{
+		{"keys", 12, (*distinctFixedIndex).grow},
+		{"groups", 19, (*distinctFixedIndex).grow},
+		{"links", 22, func(idx *distinctFixedIndex, mp *mpool.MPool) error {
+			return idx.ensureLogCapacity(mp, 2*pageSize)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const capacity = 1 << 20
+			mp, err := mpool.NewMPool("distinct-page", capacity, mpool.NoFixed)
+			require.NoError(t, err)
+			defer mpool.DeleteMPool(mp)
+			defer func() { require.Zero(t, mp.CurrNB()) }()
+			idx := distinctFixedIndex{groupLimit: 1, pageSize: pageSize}
+			defer idx.free(mp)
+			require.NoError(t, idx.ensureCapacityFor(mp, pageSize/2))
+			_, err = idx.add(mp, 0, 42)
+			require.NoError(t, err)
+			filler, err := mp.Alloc(capacity-int(mp.CurrNB())-tc.budget*pageSize, true)
+			require.NoError(t, err)
+			before := mp.CurrNB()
+			require.Error(t, tc.grow(&idx, mp))
+			require.Equal(t, before, mp.CurrNB())
+			mp.Free(filler)
+			dup, err := idx.add(mp, 0, 42)
+			require.NoError(t, err)
+			require.True(t, dup)
+			require.NoError(t, tc.grow(&idx, mp))
+			dup, err = idx.add(mp, 0, 43)
+			require.NoError(t, err)
+			require.False(t, dup)
+			require.Equal(t, uint32(2), idx.count)
+		})
+	}
 }
 
 func TestFixedDistinctIndexAllocationFailure(t *testing.T) {

@@ -990,6 +990,22 @@ func (builder *QueryBuilder) buildODKUInput(
 	// A proven singleton needs no numbering operator or restoration sort.
 	// Its ordinal is still materialized in the arbiter's fixed input layout.
 	singleRow := builder.odkuSourceAtMostOne(lastNodeID)
+	// Each stored key can match at most one row. The lookup chain therefore
+	// preserves the singleton bound, including the final resolved-PK lookup.
+	appendLookup := func(scanID int32, cond *plan.Expr) {
+		lastNodeID = builder.appendNode(&plan.Node{
+			NodeType: plan.Node_JOIN,
+			Children: []int32{lastNodeID, scanID},
+			JoinType: plan.Node_LEFT,
+			OnList:   []*plan.Expr{cond},
+		}, bindCtx)
+		if singleRow {
+			if builder.singleRowODKUProbes == nil {
+				builder.singleRowODKUProbes = make(map[int32]bool)
+			}
+			builder.singleRowODKUProbes[lastNodeID] = true
+		}
+	}
 	ordinalExpr := makePlan2Int64ConstExprWithType(1)
 	ordinalType := ordinalExpr.Typ
 	if !singleRow {
@@ -1038,12 +1054,7 @@ func (builder *QueryBuilder) buildODKUInput(
 		if err != nil {
 			return 0, 0, err
 		}
-		lastNodeID = builder.appendNode(&plan.Node{
-			NodeType: plan.Node_JOIN,
-			Children: []int32{lastNodeID, probeScanID},
-			JoinType: plan.Node_LEFT,
-			OnList:   []*plan.Expr{probeCond},
-		}, bindCtx)
+		appendLookup(probeScanID, probeCond)
 		keyExprs = append(keyExprs, inputPK)
 		targetExprs = append(targetExprs, &plan.Expr{
 			Typ: pkTyp, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: probeTag, ColPos: pkColIdx}},
@@ -1126,12 +1137,7 @@ func (builder *QueryBuilder) buildODKUInput(
 		if err != nil {
 			return 0, 0, err
 		}
-		lastNodeID = builder.appendNode(&plan.Node{
-			NodeType: plan.Node_JOIN,
-			Children: []int32{lastNodeID, idxScanID},
-			JoinType: plan.Node_LEFT,
-			OnList:   []*plan.Expr{joinCond},
-		}, bindCtx)
+		appendLookup(idxScanID, joinCond)
 		keyExprs = append(keyExprs, DeepCopyExpr(incomingValExpr))
 		targetExprs = append(targetExprs, &plan.Expr{
 			Typ:  priColTyp,
@@ -1204,7 +1210,7 @@ func (builder *QueryBuilder) buildODKUInput(
 		if err != nil {
 			return 0, 0, err
 		}
-		lastNodeID = builder.appendNode(&plan.Node{NodeType: plan.Node_JOIN, JoinType: plan.Node_LEFT, Children: []int32{lastNodeID, oldScan}, OnList: []*plan.Expr{oldMatch}}, bindCtx)
+		appendLookup(oldScan, oldMatch)
 	}
 
 	projectTag := builder.genNewBindTag()

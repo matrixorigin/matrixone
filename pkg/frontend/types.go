@@ -314,6 +314,8 @@ type PrepareStmt struct {
 
 	compile *compile.Compile
 	Ts      timestamp.Timestamp
+	// This execution high-water mark belongs to the handle, not its cached plan.
+	groupConcatMaxLen uint64
 	// tempTableVersion is the session temporary-table mapping version used to
 	// build PreparePlan and compile.
 	tempTableVersion uint64
