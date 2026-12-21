@@ -9670,7 +9670,8 @@ func (c *Compile) compileRecursiveCte(node *plan.Node, curNodeIdx int32) ([]*Sco
 	mergecteArg := mergecte.NewArgument().
 		WithNodeCnt(len(node.SourceStep) - 1).
 		WithDistinct(node.RecursiveUnionDistinct).
-		WithDedupKeys(node.RecursiveDedupKey)
+		WithDedupKeys(node.RecursiveDedupKey).
+		WithWorkers(c.capFanoutByMaxDop(c.ncpu))
 	mergecteArg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(mergecteArg)
 	c.anal.isFirst = false

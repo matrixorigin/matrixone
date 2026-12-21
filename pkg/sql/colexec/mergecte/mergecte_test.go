@@ -79,6 +79,7 @@ func TestPrepare(t *testing.T) {
 func TestMergeCTEDistinctFiltersAcrossBatchesAndReset(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+	stopWorkersOnFailure(t, arg)
 	analyzer := process.NewAnalyzer(0, false, false, "merge cte distinct test")
 
 	first := makeMergeCTEDistinctBatch(
@@ -116,19 +117,19 @@ func TestMergeCTEDistinctFiltersAcrossBatchesAndReset(t *testing.T) {
 	require.Len(t, queued, 1)
 	require.Equal(t, 3, queued[0].RowCount())
 	require.Equal(t, []int64{1, 2, 3}, vector.MustFixedColWithTypeCheck[int64](queued[0].Vecs[0]))
-	require.Equal(t, uint64(3), arg.ctr.hashTable.GroupCount())
+	require.Equal(t, uint64(3), keyCount(&arg.ctr))
 	added, err := arg.ctr.addBatch(proc, analyzer, first)
 	require.NoError(t, err)
 	require.False(t, added)
 	require.Equal(t, 3, arg.ctr.bats[0].RowCount())
 
 	arg.Reset(proc, false, nil)
-	require.Nil(t, arg.ctr.hashTable)
+	require.Nil(t, arg.ctr.keys)
 	require.NoError(t, arg.Prepare(proc))
 	queued = add(first)
 	require.Len(t, queued, 1)
 	require.Equal(t, 2, queued[0].RowCount())
-	require.Equal(t, uint64(2), arg.ctr.hashTable.GroupCount())
+	require.Equal(t, uint64(2), keyCount(&arg.ctr))
 
 	first.Clean(proc.Mp())
 	second.Clean(proc.Mp())
@@ -819,7 +820,7 @@ func TestMergeCTEAllocationFailureAndReuse(t *testing.T) {
 			_, err = op.ctr.addBatch(proc, op.OpAnalyzer, second)
 			require.NoError(t, err)
 			require.Equal(t, []int64{3}, vector.MustFixedColWithTypeCheck[int64](op.ctr.bats[0].Vecs[0]))
-			require.Equal(t, uint64(3), op.ctr.hashTable.GroupCount())
+			require.Equal(t, uint64(3), keyCount(&op.ctr))
 			require.Positive(t, account.Snapshot().Used)
 		}()
 	}
@@ -831,6 +832,7 @@ func TestMergeCTEDistinctPacksNewRows(t *testing.T) {
 	const batches, rows, newRows = 300, 4096, 40
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+	stopWorkersOnFailure(t, arg)
 	require.NoError(t, arg.Prepare(proc))
 	values := func(from func(i int) int64) *batch.Batch {
 		bat := batch.NewWithSize(1)
@@ -892,6 +894,7 @@ func TestMergeCTEDistinctSkipsDuplicateAnchorBatch(t *testing.T) {
 		makeMergeCTEDistinctBatch(t, proc, []int64{1, 2}, []string{"a", "b"}, []bool{false, false}),
 	}
 	arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+	stopWorkersOnFailure(t, arg)
 	arg.AppendChild(colexec.NewMockOperator().WithBatchs(batches))
 	arg.AppendChild(colexec.NewMockOperator())
 	require.NoError(t, arg.Prepare(proc))
@@ -913,4 +916,61 @@ func TestMergeCTEDistinctSkipsDuplicateAnchorBatch(t *testing.T) {
 	arg.Release()
 	proc.Free()
 	require.Zero(t, proc.Mp().CurrNB())
+}
+
+// keyCount returns the number of keys the operator has seen.
+func keyCount(ctr *container) uint64 {
+	var count uint64
+	keys := ctr.keys
+	if matrix, ok := keys.(*bitMatrix); ok {
+		if matrix.packed == nil {
+			return uint64(matrix.pairs)
+		}
+		keys = matrix.packed
+	}
+	switch keys := keys.(type) {
+	case *intKeys:
+		count = setKeys(keys.set)
+		if keys.seenNull {
+			count++
+		}
+	case *rowKeys:
+		count = setKeys(keys.set)
+	case *packedKeys:
+		count = setKeys(keys.set)
+		if keys.nulls != nil {
+			count += keys.nulls.cardinality()
+		}
+	}
+	return count
+}
+
+func setKeys[S state](set *stateSet[S]) uint64 {
+	var count uint64
+	for _, table := range set.tables {
+		count += table.cardinality()
+	}
+	return count
+}
+
+// usePackedPairs gives a key of two integer columns packed keys, which it
+// would otherwise get only once the bit matrix it starts as moves.
+func usePackedPairs(tb testing.TB, arg *MergeCTE, proc *process.Process, oids []types.T) {
+	if len(oids) != 2 || !isIntegerKey(oids[0]) || !isIntegerKey(oids[1]) {
+		return
+	}
+	keys, err := newPackedKeys(proc, &arg.ctr)
+	require.NoError(tb, err)
+	arg.ctr.keys = keys
+}
+
+// stopWorkersOnFailure stops the workers of the operator's key set when the
+// test fails, which may end it before the operator is freed.
+func stopWorkersOnFailure(tb testing.TB, arg *MergeCTE) {
+	tb.Cleanup(func() {
+		if tb.Failed() && arg.ctr.keys != nil {
+			arg.ctr.keys.free()
+			arg.ctr.keys = nil
+		}
+	})
 }
