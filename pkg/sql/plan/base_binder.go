@@ -403,7 +403,14 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		// ENUM and SET normally bind as their display strings.  An explicit
 		// numeric cast is, however, a numeric operand contract in MySQL and
 		// must start from the stored ordinal/bitmap instead of that string.
-		if makeTypeByPlan2Type(typ).IsNumeric() {
+		// YEAR also takes an integer from ENUM/SET. Use the same recovery
+		// for direct columns and for columns projected by a derived table.
+		storageTarget := typ
+		yearInput := types.T(typ.Id) == types.T_year && !b.persistedMySQLSpecialBinding()
+		if yearInput {
+			storageTarget = makeSimplePlan2Type(types.T_uint64)
+		}
+		if makeTypeByPlan2Type(storageTarget).IsNumeric() {
 			expr, _ = storedMySQLSpecialTypeExpr(expr)
 		} else if types.T(typ.Id) == types.T_bool {
 			// The explicit CAST ... AS BOOL shares the boolean-truth storage
@@ -424,11 +431,18 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		}
 		if b.builder != nil {
 			var rewritten bool
-			expr, rewritten, err = b.builder.rewriteProjectedMySQLSpecialTypeDisplayCast(expr, expr, typ)
+			expr, rewritten, err = b.builder.rewriteProjectedMySQLSpecialTypeDisplayCast(expr, expr, storageTarget)
 			if err != nil {
 				return
 			}
 			if rewritten {
+				return
+			}
+		}
+		if yearInput && isEnumPlanType(&expr.Typ) {
+			// YEAR accepts a SET bitmap directly, but has no ENUM overload.
+			expr, err = appendCastBeforeExpr(b.GetContext(), expr, storageTarget)
+			if err != nil {
 				return
 			}
 		}
@@ -3568,9 +3582,9 @@ func (b *baseBinder) bindRowScalarSubqueryComparison(
 	return subqueryExpr, true, nil
 }
 
-// A numeric CAST reads a direct ENUM/SET column as storage. A floating-point
-// or DECIMAL cast also requests the selected branch's number from IF and
-// similar functions. An integer cast parses their string result instead.
+// IF and NULLIF evaluate the selected value directly for real and decimal
+// consumers. Integer casts parse the aggregated string, as do numeric casts
+// of IFNULL and COALESCE with a string result.
 func (b *baseBinder) mysqlSpecialCastReadsStorage(expr tree.Expr, target types.T) bool {
 	if b.persistedMySQLSpecialBinding() {
 		return true
@@ -3579,19 +3593,51 @@ func (b *baseBinder) mysqlSpecialCastReadsStorage(expr tree.Expr, target types.T
 	case *tree.UnresolvedName:
 		return true
 	case *tree.FuncExpr:
-		if !target.IsFloat() && !target.IsDecimal() {
-			return false
+		switch numericAstFunctionName(src) {
+		case "if", "nullif":
+			return target.IsFloat() || target.IsDecimal()
 		}
-		indexes, ok := numericFunctionResultArgs(numericAstFunctionName(src), len(src.Exprs))
-		for _, i := range indexes {
-			// Keep a string fallback in the display domain.
-			if !b.mysqlSpecialTypeAst(src.Exprs[i]) && !b.mysqlSpecialTypeNumericContext(src.Exprs[i]) {
-				return false
-			}
-		}
-		return ok
 	}
 	return false
+}
+
+// A label and a temporal value have a common string type. Allowing the
+// ordinary temporal overload to win would parse the label as a date and
+// turn the date branch into a packed number in a subsequent numeric cast.
+func (b *baseBinder) bindMySQLSpecialConditionalValues(args []*Expr, indexes []int) error {
+	hasLabel, hasStorage := false, false
+	for _, i := range indexes {
+		hasLabel = hasLabel || validMySQLSpecialDisplayCall(args[i].GetF())
+		hasStorage = hasStorage || (b.bindRawMySQLSpecialType && isEnumOrSetPlanType(&args[i].Typ))
+	}
+	if !hasLabel && !hasStorage {
+		return nil
+	}
+	for _, i := range indexes {
+		typ := makeTypeByPlan2Expr(args[i])
+		width, temporal := temporalDisplayWidthForVarchar(typ)
+		var target Type
+		switch {
+		case hasLabel && typ.Oid == types.T_year:
+			target = makeGeneratedPlan2Type(types.T_varchar, 4, 0, args[i].Typ.NotNullable)
+		case hasLabel && temporal:
+			target = makeGeneratedPlan2Type(types.T_varchar, width, 0, args[i].Typ.NotNullable)
+		case hasStorage && temporal:
+			target = makeGeneratedPlan2Type(types.T_decimal128, 38, max(typ.Scale, 0), args[i].Typ.NotNullable)
+		case hasStorage && typ.Oid == types.T_enum:
+			// The selected ordinal can share a result with a text fallback
+			// without bringing the ENUM's collation into type resolution.
+			target = makeSimplePlan2Type(types.T_uint64)
+		default:
+			continue
+		}
+		var err error
+		args[i], err = appendCastBeforeExpr(b.GetContext(), args[i], target)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Stored CHECK, generated column, index and partition expressions must
@@ -3840,10 +3886,15 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 	}
 	funcName := funcRef.ColName()
 	// A function inside arithmetic normally binds its own arguments. Value
-	// selectors such as IF and IFNULL forward the arithmetic context.
-	if b.bindRawMySQLSpecialType && !isNumericContextFunction(strings.ToLower(funcName)) && !b.persistedMySQLSpecialBinding() {
-		b.bindRawMySQLSpecialType = false
-		defer func() { b.bindRawMySQLSpecialType = true }()
+	// selectors such as IF and NULLIF forward the arithmetic context.
+	if !b.persistedMySQLSpecialBinding() {
+		previousRaw := b.bindRawMySQLSpecialType
+		raw := strings.EqualFold(funcName, "mod") ||
+			(previousRaw && (strings.EqualFold(funcName, "if") || strings.EqualFold(funcName, "nullif")))
+		if raw != previousRaw {
+			b.bindRawMySQLSpecialType = raw
+			defer func() { b.bindRawMySQLSpecialType = previousRaw }()
+		}
 	}
 	astExpr, err := b.spreadArgs(astExpr, funcName, depth)
 	if err != nil {
@@ -5138,6 +5189,10 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 			}
 			var expr *Expr
 			var err error
+			previousRaw := b.bindRawMySQLSpecialType
+			if previousRaw && numericFunctionHasSelectiveContext(name) && !numericFunctionArgKeepsContext(name, idx, len(astArgs)) && !b.persistedMySQLSpecialBinding() {
+				b.bindRawMySQLSpecialType = false
+			}
 			previousSuppressDefaultValueBindType := b.suppressDefaultValueBindType
 			previousInetNtoaNumericLiteralContext := b.inetNtoaNumericLiteralContext
 			if literal, ok := arg.(*tree.NumVal); ok && (literal.ValType == tree.P_int64 || literal.ValType == tree.P_uint64) {
@@ -5192,6 +5247,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 			} else {
 				expr, err = b.impl.BindExpr(arg, depth, false)
 			}
+			b.bindRawMySQLSpecialType = previousRaw
 			b.suppressDefaultValueBindType = previousSuppressDefaultValueBindType
 			b.inetNtoaNumericLiteralContext = previousInetNtoaNumericLiteralContext
 			b.numericParamType = paramType
@@ -5335,11 +5391,16 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 			return nil, err
 		}
 	}
+	if indexes := conditionalValueIndexes(name, len(args)); len(indexes) > 1 && !b.persistedMySQLSpecialBinding() {
+		if err := b.bindMySQLSpecialConditionalValues(args, indexes); err != nil {
+			return nil, err
+		}
+	}
 	// These numeric operands also accept text, so overload resolution
 	// alone cannot recover the ordinal or bitmap from the display value.
 	// FORMAT's optional locale remains a string.
 	switch name {
-	case "mod", "format", "sec_to_time", "maketime", "interval":
+	case "format", "sec_to_time", "maketime", "interval":
 		if !b.persistedMySQLSpecialBinding() {
 			for i, arg := range args {
 				if name != "format" || i < 2 {

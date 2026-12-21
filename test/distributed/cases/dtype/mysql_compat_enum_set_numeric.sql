@@ -111,6 +111,18 @@ from special_numeric_empty where id >= 3 order by id;
 select cast(if(id = 4, e, 1) as double) as real_e, cast(if(id = 4, e, 1) as decimal(10,0)) as decimal_e,
        cast(if(id = 4, e, 1) as unsigned) as int_e, cast(ifnull(e, '1') as decimal(10,0)) as fallback_e
 from special_numeric_empty where id = 4;
+-- YEAR consumes storage. IF resolves its branches according to the numeric consumer.
+select id, cast(cast(e as year) as unsigned) as year_e, cast(cast(s as year) as unsigned) as year_s,
+       cast(if(id = 4, s, date('2020-01-02')) as signed) as label_or_date,
+       cast(ifnull(e, date('2020-01-02')) as signed) as fallback_date
+from special_numeric_empty where id >= 2 order by id;
+select id, cast(cast(e as year) as unsigned) as year_e, cast(cast(s as year) as unsigned) as year_s,
+       cast(cast(cast(s as char) as year) as unsigned) as label_year
+from (select id, e, s from special_numeric_empty order by id limit 4) d where id = 4;
+select id, cast(if(id = 4, e, null) as double) as nullable_e, cast(if(id = 4, e, '1') as decimal(10,0)) as ordinal_e,
+       cast(if(id = 4, s, date('2020-01-02')) as decimal(10,0)) as bits_or_date,
+       cast(mod(if(id = 4, e, 1), 5) as signed) as remainder_e
+from special_numeric_empty where id >= 3 order by id;
 select cast(e + concat(e, '0') as unsigned) as mixed_sum, cast(lpad('1', e, '7') as unsigned) as padded,
        cast(concat(mod(s, s), '0') as unsigned) as nested_mod
 from special_numeric_empty where id = 4;

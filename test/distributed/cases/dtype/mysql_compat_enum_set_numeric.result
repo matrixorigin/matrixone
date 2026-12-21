@@ -151,6 +151,26 @@ cast(if(id = 4, e, 1) as unsigned) as int_e, cast(ifnull(e, '1') as decimal(10,0
 from special_numeric_empty where id = 4;
 real_e    decimal_e    int_e    fallback_e
 2    2    99    99
+select id, cast(cast(e as year) as unsigned) as year_e, cast(cast(s as year) as unsigned) as year_s,
+cast(if(id = 4, s, date('2020-01-02')) as signed) as label_or_date,
+cast(ifnull(e, date('2020-01-02')) as signed) as fallback_date
+from special_numeric_empty where id >= 2 order by id;
+id    year_e    year_s    label_or_date    fallback_date
+2    2002    0    2020    99
+3    null    null    2020    2020
+4    2002    2002    99    99
+select id, cast(cast(e as year) as unsigned) as year_e, cast(cast(s as year) as unsigned) as year_s,
+cast(cast(cast(s as char) as year) as unsigned) as label_year
+from (select id, e, s from special_numeric_empty order by id limit 4) d where id = 4;
+id    year_e    year_s    label_year
+4    2002    2002    1999
+select id, cast(if(id = 4, e, null) as double) as nullable_e, cast(if(id = 4, e, '1') as decimal(10,0)) as ordinal_e,
+cast(if(id = 4, s, date('2020-01-02')) as decimal(10,0)) as bits_or_date,
+cast(mod(if(id = 4, e, 1), 5) as signed) as remainder_e
+from special_numeric_empty where id >= 3 order by id;
+id    nullable_e    ordinal_e    bits_or_date    remainder_e
+3    null    1    20200102    1
+4    2    2    2    2
 select cast(e + concat(e, '0') as unsigned) as mixed_sum, cast(lpad('1', e, '7') as unsigned) as padded,
 cast(concat(mod(s, s), '0') as unsigned) as nested_mod
 from special_numeric_empty where id = 4;

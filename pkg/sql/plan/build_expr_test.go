@@ -750,6 +750,26 @@ func TestEnumAndSetNumericContractsUseStoredValues(t *testing.T) {
 			sql:  "select cast(if(n_nationkey = 1, n_name, 1) as decimal(10,0)) from nation",
 		},
 		{
+			name: "year consumes a set bitmap",
+			typ:  plan.Type{Id: int32(types.T_uint64), Enumvalues: "1,9"},
+			sql:  "select cast(cast(n_name as year) as unsigned) from nation",
+		},
+		{
+			name: "year consumes an enum ordinal",
+			typ:  plan.Type{Id: int32(types.T_enum), Enumvalues: "1,9"},
+			sql:  "select cast(n_name as year) from nation",
+		},
+		{
+			name: "double cast of a nullable enum branch",
+			typ:  plan.Type{Id: int32(types.T_enum), Enumvalues: "1,9"},
+			sql:  "select cast(if(n_nationkey = 1, n_name, null) as double) from nation",
+		},
+		{
+			name: "mod consumes a selected enum ordinal",
+			typ:  plan.Type{Id: int32(types.T_enum), Enumvalues: "1,9"},
+			sql:  "select cast(mod(if(n_nationkey = 1, n_name, 1), 5) as signed) from nation",
+		},
+		{
 			name: "numeric argument of a string function",
 			typ:  plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"},
 			sql:  "select cast(lpad('1', n_name, '7') as unsigned) from nation",
