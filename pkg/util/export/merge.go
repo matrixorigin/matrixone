@@ -405,7 +405,8 @@ func (m *Merge) doMergeFiles(ctx context.Context, files []*FileMeta) error {
 				return err
 			}
 
-			// Check if the first record already exists in the database
+			// Advisory check: WriteRowRecordsContext checks again under the
+			// statement fence before writing any data.
 			existed, err = m.isRecordExisted(ctx, firstLine, m.table, db_holder.GetOrInitDBConn)
 			if err != nil {
 				if err == db_holder.ErrIncompatibleStatementInfoRecord {
@@ -456,7 +457,7 @@ func (m *Merge) doMergeFiles(ctx context.Context, files []*FileMeta) error {
 
 		// sql insert
 		if cacheFileData.Size() > 0 {
-			if err = cacheFileData.Flush(m.table); err != nil {
+			if err = cacheFileData.Flush(ctx, m.table); err != nil {
 				v2.TraceETLMergeWriteFailedCounter.Inc()
 				m.logger.Warn("failed do write",
 					logutil.PathField(fp.FilePath), zap.Error(err))
@@ -715,7 +716,7 @@ func NewCSVReader(
 type Cache interface {
 	Put(*table.Row)
 	Size() int64
-	Flush(*table.Table) error
+	Flush(context.Context, *table.Table) error
 	Reset()
 	IsEmpty() bool
 }
@@ -725,8 +726,8 @@ type SliceCache struct {
 	size int64
 }
 
-func (c *SliceCache) Flush(tbl *table.Table) error {
-	_, err := db_holder.WriteRowRecords(c.m, tbl, MAX_MERGE_INSERT_TIME)
+func (c *SliceCache) Flush(ctx context.Context, tbl *table.Table) error {
+	_, err := db_holder.WriteRowRecordsContext(ctx, c.m, tbl, MAX_MERGE_INSERT_TIME)
 	c.Reset()
 	return err
 }

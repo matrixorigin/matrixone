@@ -17,7 +17,10 @@ package etl
 import (
 	"bytes"
 	"context"
+	"encoding/csv"
+	"io"
 	"strings"
+	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
@@ -224,7 +227,20 @@ func (f *SQLFlusher) FlushBuffer(buf *bytes.Buffer) (int, error) {
 	}
 
 	loadSQL := f.loadSQL(buf.Bytes(), true)
-	_, err = conn.Exec(loadSQL)
+	if db_holder.IsStatementInfo(f.database, f.table) {
+		first, readErr := csv.NewReader(bytes.NewReader(buf.Bytes())).Read()
+		if readErr == io.EOF {
+			return 0, nil
+		}
+		if readErr != nil {
+			return 0, readErr
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		err = db_holder.WriteStatementBatch(ctx, conn, first, f.columns, loadSQL)
+	} else {
+		_, err = conn.Exec(loadSQL)
+	}
 	if err != nil {
 		_ = db_holder.DBConnErrCount.Count()
 	} else {
