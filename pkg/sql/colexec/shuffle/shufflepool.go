@@ -94,6 +94,10 @@ type ShufflePool struct {
 	readyProducers [][]int32
 	batchLocks     []sync.Mutex
 	closed         []bool
+	// closedHint mirrors closed for readers without the bucket lock: a
+	// producer staging rows skips a bucket already closed. It only ever turns
+	// true, so a stale false costs a copy the locked write then drops.
+	closedHint []atomic.Bool
 
 	// Recycle storage is sharded by the local holder bound, not by the global
 	// bucket count. This keeps lookup O(1), gives each concurrent holder two
@@ -177,6 +181,7 @@ func (sp *ShufflePool) initBuckets(selection *mpool.MPool) {
 	sp.readyProducers = make([][]int32, bucketNum)
 	sp.batchLocks = make([]sync.Mutex, bucketNum)
 	sp.closed = make([]bool, bucketNum)
+	sp.closedHint = make([]atomic.Bool, bucketNum)
 	sp.batchWaiters = make([]chan bool, bucketNum)
 	sp.endingWaiters = make([]chan bool, bucketNum)
 	sp.batchPools = make([]shuffleBatchPoolShard, batchPoolShards)
@@ -499,6 +504,7 @@ func (sp *ShufflePool) closeConsumer(bucket int32, m *mpool.MPool) {
 		return
 	}
 	sp.closed[bucket] = true
+	sp.closedHint[bucket].Store(true)
 	ready := len(sp.readyProducers[bucket])
 	for _, set := range sp.batchSets[bucket] {
 		for i := 0; i < set.Length(); i++ {
@@ -648,6 +654,12 @@ func (sp *ShufflePool) batchProducer(buf *batch.Batch) int32 {
 	// Test and defensive callers may insert a fresh batch directly. Preserve
 	// the historical shard choice in that case.
 	return buf.ShuffleIDX
+}
+
+// bucketClosed reports whether the consumer of bucket has closed it, without
+// the bucket lock.
+func (sp *ShufflePool) bucketClosed(bucket int) bool {
+	return sp.closedHint[bucket].Load()
 }
 
 func (sp *ShufflePool) syncBatch(buf *batch.Batch, producer int32) {

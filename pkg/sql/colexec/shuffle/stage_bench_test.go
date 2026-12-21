@@ -26,6 +26,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -157,6 +158,7 @@ func (w *stagedWorkers) close(t testing.TB, failed bool, err error) {
 		w.procs[i].Free()
 	}
 	require.Equal(t, int64(0), w.mp.CurrNB())
+	mpool.DeleteMPool(w.mp)
 }
 
 func processCPU() time.Duration {
@@ -165,28 +167,44 @@ func processCPU() time.Duration {
 	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
 }
 
+// wideKeyBatch returns a batch of keys in column 0 and cols-1 copies of them,
+// as a scan of a few fixed-width columns returns.
+func wideKeyBatch(mp *mpool.MPool, keys []int64, cols int) *batch.Batch {
+	bat := batch.NewWithSize(cols)
+	for c := range cols {
+		bat.Vecs[c] = testutil.NewInt64Vector(len(keys), types.T_int64.ToType(), mp, false, nil, keys)
+	}
+	bat.SetRowCount(len(keys))
+	return bat
+}
+
 // BenchmarkFixedBucketShuffleUnderScan runs dop local shuffles over one pool.
-// Each child "scans" blocks, taking scanWork of CPU per block, and returns a
-// few hundred rows spread over every bucket, as a filtered scan under a range
-// shuffle does. The input is fixed, so the ideal wall time falls as 1/dop.
+// Each child "scans" blocks, taking scanWork of CPU per block, and returns
+// rowsPerBlock rows of four columns spread over every bucket. The total input
+// does not depend on dop, so the ideal wall time falls as 1/dop. The sparse
+// cases are a filtered scan under a range shuffle; the dense one is a scan
+// that keeps every row.
 func BenchmarkFixedBucketShuffleUnderScan(b *testing.B) {
-	const (
-		totalBlocks = 8192
-		scanWork    = 33 * time.Microsecond
-	)
-	for _, perBucket := range []int{4, 16} {
+	for _, tc := range []struct {
+		rowsPerBlock, blocks int
+		scanWork             time.Duration
+	}{
+		{rowsPerBlock: 128, blocks: 8192, scanWork: 33 * time.Microsecond},
+		{rowsPerBlock: 512, blocks: 4096, scanWork: 33 * time.Microsecond},
+		{rowsPerBlock: 8192, blocks: 512},
+	} {
 		for _, dop := range []int{4, 8, 16, 32} {
-			b.Run(fmt.Sprintf("rows-per-bucket=%d/dop=%d", perBucket, dop), func(b *testing.B) {
+			b.Run(fmt.Sprintf("rows=%d/dop=%d", tc.rowsPerBlock, dop), func(b *testing.B) {
 				defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(min(dop, runtime.NumCPU())))
 				var wall, cpu time.Duration
 				for range b.N {
 					w := newStagedWorkers(b, dop, func(i int, mp *mpool.MPool) *repeatChild {
-						keys := mixedKeys(dop, perBucket, int64(i)<<32)
+						keys := mixedKeys(dop, tc.rowsPerBlock/dop, int64(i)<<32)
 						return &repeatChild{
 							MockOperator: colexec.NewMockOperator(),
-							bat:          newKeyBatch(mp, keys),
-							times:        totalBlocks / dop,
-							work:         scanWork,
+							bat:          wideKeyBatch(mp, keys, 4),
+							times:        tc.blocks / dop,
+							work:         tc.scanWork,
 						}
 					})
 					start, cpu0 := time.Now(), processCPU()
@@ -198,7 +216,7 @@ func BenchmarkFixedBucketShuffleUnderScan(b *testing.B) {
 					w.close(b, false, nil)
 				}
 				b.ReportMetric(float64(wall.Microseconds())/1000/float64(b.N), "wall-ms")
-				b.ReportMetric(float64(cpu)/float64(wall), "busy-cores")
+				b.ReportMetric(float64(cpu.Microseconds())/1000/float64(b.N), "cpu-ms")
 			})
 		}
 	}

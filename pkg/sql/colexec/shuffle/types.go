@@ -140,18 +140,23 @@ type container struct {
 	selectionOffsets  []int64
 	selectionMetadata *process.ExecutionTransientMemoryReservation
 
-	// stages hold a local producer's rows per destination bucket until a
-	// staged batch fills, so the producer takes a bucket lock once per staged
-	// batch rather than once per input batch and bucket. Only the producer
-	// goroutine touches the stage fields, and it frees them before it ends.
-	stages []*batch.BatchSet
-	// stagedBat is the staged batch being written to the pool; it is also
-	// pendingBat until the write is done.
-	stagedBat   *batch.Batch
-	stageSpares []*batch.Batch
-	stageCursor int
-	// stageDrain writes partial staged batches too: the child has ended
-	// (childDone) or a recursive marker (heldLast) waits behind the rows.
+	// stages hold a local producer's small writes per destination bucket, one
+	// batch per bucket reused for the producer's life, so the producer takes
+	// a bucket lock once per staged batch rather than once per input batch
+	// and bucket. Only the producer goroutine touches the stage fields, and it
+	// frees them before it ends.
+	stages []*batch.Batch
+	// stageFlushRows is the row count at which a stage is written; a stage
+	// below it can take any small write without exceeding the pool's
+	// per-producer tail size.
+	stageFlushRows int
+	// stageWriting is the bucket whose stage is the pending batch, or -1.
+	stageWriting int
+	stageCursor  int
+	// stagedMemory is the staged bytes counted in the pool's memory.
+	stagedMemory int64
+	// stageDrain writes partial stages too: the child has ended (childDone)
+	// or a recursive marker (heldLast) waits behind the rows.
 	stageDrain bool
 	childDone  bool
 	heldLast   *batch.Batch

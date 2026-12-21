@@ -23,11 +23,13 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	routing "github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 func TestShuffleStagesOnlyWhenProducersShareALane(t *testing.T) {
@@ -51,9 +53,11 @@ func TestShuffleStagesOnlyWhenProducersShareALane(t *testing.T) {
 			continue
 		}
 		require.Len(t, arg.ctr.stages, int(tc.holders))
-		// A stage holds no more than the pool's per-producer tail.
-		require.Equal(t, objectio.BlockMaxRows*shuffleProducerTailBlocksPerBucket/int(tc.holders),
-			arg.ctr.shufflePool.producerBatchMaxRows)
+		// A stage holds no more than the pool's per-producer tail: it is written
+		// before a small write could take it past that.
+		tail := objectio.BlockMaxRows * shuffleProducerTailBlocksPerBucket / int(tc.holders)
+		require.Equal(t, tail, arg.ctr.shufflePool.producerBatchMaxRows)
+		require.Equal(t, tail-stageWriteRows, arg.ctr.stageFlushRows)
 		arg.freeStages(testutil.NewProcess(t))
 	}
 }
@@ -155,4 +159,103 @@ func TestStagedFixedBucketShuffleFreesStagesOnCancel(t *testing.T) {
 	}
 	require.True(t, failed)
 	w.close(t, true, sentinel)
+}
+
+// stagingShuffle returns a shuffle over a fresh pool of holders producers with
+// its stages on, as its producer would have them.
+func stagingShuffle(t *testing.T, holders int32, proc *process.Process) *Shuffle {
+	arg := NewArgument()
+	arg.BucketNum = holders
+	arg.SetShufflePool(NewShufflePool(holders, holders, false))
+	arg.ctr.sels = make([][]int64, holders)
+	arg.initStages()
+	require.NotNil(t, arg.ctr.stages)
+	return arg
+}
+
+func rowRange(from, to int) []int64 {
+	sels := make([]int64, 0, to-from)
+	for i := from; i < to; i++ {
+		sels = append(sels, int64(i))
+	}
+	return sels
+}
+
+// Only small writes are staged: a large one already amortizes its lock and
+// goes to the pool as before. A closed bucket gets nothing, and staged rows
+// count in the pool's memory until they are freed.
+func TestStageSmallWritesKeepsLargeAndClosedOut(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithMPool(t, "", mp)
+	defer proc.Free()
+	arg := stagingShuffle(t, 8, proc)
+	sp := arg.ctr.shufflePool
+	sp.closeConsumer(3, mp)
+
+	keys := make([]int64, 2*stageWriteRows)
+	bat := newKeyBatch(mp, keys)
+	defer bat.Clean(mp)
+	arg.ctr.sels[1] = rowRange(0, 10)
+	arg.ctr.sels[2] = rowRange(10, 10+stageWriteRows)
+	arg.ctr.sels[3] = rowRange(10+stageWriteRows, 20+stageWriteRows)
+
+	remaining, err := arg.stageSmallWrites(bat, proc)
+	require.NoError(t, err)
+	require.True(t, remaining)
+	require.Equal(t, 10, arg.ctr.stages[1].RowCount())
+	require.Empty(t, arg.ctr.sels[1])
+	require.Nil(t, arg.ctr.stages[2])
+	require.Len(t, arg.ctr.sels[2], stageWriteRows)
+	require.Nil(t, arg.ctr.stages[3])
+	require.Empty(t, arg.ctr.sels[3])
+	require.Positive(t, sp.current.Load())
+
+	// Rows staged for a bucket that closes later are dropped, not written.
+	sp.closeConsumer(1, mp)
+	arg.ctr.stageDrain = true
+	arg.takeStagedBatch()
+	require.Nil(t, arg.ctr.pendingBat)
+	require.Zero(t, arg.ctr.stages[1].RowCount())
+
+	arg.freeStages(proc)
+	require.Zero(t, sp.current.Load())
+	sp.abort(mp)
+	require.Equal(t, int64(len(keys)*8), mp.CurrNB())
+}
+
+// A batch with a constant column is written as before staging. The pool
+// copies the constant value once per write; a stage would hold it once per
+// row, and copying the stage into the pool would keep a copy per row.
+func TestStagedShuffleKeepsConstantColumnsShared(t *testing.T) {
+	const (
+		bucketNum = 8
+		perBucket = stageWriteRows - 28 // small enough to be staged
+		times     = 2
+		valueLen  = 1 << 10
+	)
+	w := newStagedWorkers(t, bucketNum, func(i int, mp *mpool.MPool) *repeatChild {
+		keys := mixedKeys(bucketNum, perBucket, int64(i)<<32)
+		bat := newKeyBatch(mp, keys)
+		value, err := vector.NewConstBytes(types.T_varchar.ToType(), make([]byte, valueLen), len(keys), mp)
+		require.NoError(t, err)
+		bat.Vecs = append(bat.Vecs, value)
+		return &repeatChild{MockOperator: colexec.NewMockOperator(), bat: bat, times: times}
+	})
+	require.False(t, w.args[0].canStage(w.children[0].bat))
+	var mu sync.Mutex
+	rows, maxArea := 0, 0
+	errs := w.consume(t, func(_ int, bat *batch.Batch) {
+		mu.Lock()
+		defer mu.Unlock()
+		rows += bat.RowCount()
+		maxArea = max(maxArea, len(bat.Vecs[1].GetArea()))
+	})
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
+	require.Equal(t, bucketNum*bucketNum*perBucket*times, rows)
+	// At most one copy of the value per write: bucketNum producers write each
+	// bucket times times. A copy per row would be perBucket times as much.
+	require.LessOrEqual(t, maxArea, bucketNum*times*valueLen)
+	w.close(t, false, nil)
 }

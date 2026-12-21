@@ -427,7 +427,10 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 				}
 				continue
 			}
-			shuffle.recycleStagedBatch(proc)
+			if shuffle.ctr.stages != nil {
+				shuffle.stageWritten()
+				shuffle.syncStagedMemory()
+			}
 			continue
 		}
 		// Every staged row is in the pool now.
@@ -496,73 +499,147 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 	}
 }
 
+// stageWriteRows is the most rows of one bucket an input batch may give for
+// them to be staged. A larger write already amortizes its bucket lock, and
+// staging it would only copy it twice, so it goes to the pool directly.
+const stageWriteRows = 128
+
 // initStages turns staging on when the pool's producers share one write lane
-// per bucket (more producers than shuffleProducerTailBlocksPerBucket). Each
-// input batch then spreads few rows over many buckets, and every bucket write
-// took the bucket lock that all producers contend for. A stage holds at most
-// producerBatchMaxRows rows per bucket, the per-producer tail bound the pool
-// was already sized for, so the staged rows of all producers stay within
+// per bucket (more producers than shuffleProducerTailBlocksPerBucket). A
+// filtered input batch then spreads few rows over many buckets, and every
+// bucket write took the bucket lock that all producers contend for. A stage
+// holds at most producerBatchMaxRows rows, the per-producer tail size the pool
+// is sized for, so the staged rows of all producers stay within
 // shuffleProducerTailBlocksPerBucket full batches per bucket.
 func (shuffle *Shuffle) initStages() {
 	sp := shuffle.ctr.shufflePool
-	if shuffle.DrainAllBuckets || sp.producerBatchMaxRows >= objectio.BlockMaxRows {
+	tail := sp.producerBatchMaxRows
+	if shuffle.DrainAllBuckets || tail >= objectio.BlockMaxRows || tail < 2*stageWriteRows {
 		return
 	}
-	shuffle.ctr.stages = make([]*batch.BatchSet, len(sp.batchSets))
-	for i := range shuffle.ctr.stages {
-		shuffle.ctr.stages[i] = batch.NewBatchSet(sp.producerBatchMaxRows)
-	}
+	shuffle.ctr.stages = make([]*batch.Batch, len(sp.batchSets))
+	shuffle.ctr.stageFlushRows = tail - stageWriteRows
+	shuffle.ctr.stageWriting = -1
 }
 
-// stageBySels copies the rows of bat at ctr.sels into the stages. It takes no
-// lock and never waits; the producer loop writes the stages that fill.
-func (shuffle *Shuffle) stageBySels(bat *batch.Batch, proc *process.Process) error {
+// canStage reports whether rows of bat may be staged. A constant vector is
+// copied into a stage as rows sharing one value; copying those into the pool
+// would expand the shared value once per row. A batch with a selection is
+// not compacted. Both are written directly, as before staging.
+func (shuffle *Shuffle) canStage(bat *batch.Batch) bool {
+	if shuffle.ctr.stages == nil || bat.HasSelection() {
+		return false
+	}
+	for _, vec := range bat.Vecs {
+		if vec == nil || vec.IsConst() {
+			return false
+		}
+	}
+	return true
+}
+
+// stageSmallWrites stages the small bucket writes of bat at ctr.sels and
+// removes them from ctr.sels, leaving the others to be written directly. It
+// takes no lock and never waits. It reports whether rows remain.
+func (shuffle *Shuffle) stageSmallWrites(bat *batch.Batch, proc *process.Process) (bool, error) {
+	sp := shuffle.ctr.shufflePool
+	remaining := false
 	for bucket, sels := range shuffle.ctr.sels {
 		if len(sels) == 0 {
 			continue
 		}
-		if err := shuffle.stageRows(bucket, bat, sels, proc); err != nil {
-			return err
+		if !sp.bucketClosed(bucket) {
+			staged, err := shuffle.stageRows(bucket, bat, sels, proc)
+			if err != nil {
+				return remaining, err
+			}
+			if !staged {
+				remaining = true
+				continue
+			}
 		}
+		shuffle.ctr.sels[bucket] = sels[:0]
 	}
-	return nil
+	shuffle.syncStagedMemory()
+	return remaining, nil
 }
 
 // stageRows copies the rows of bat at sels, or all of them when sels is nil,
-// into the stage of bucket.
-func (shuffle *Shuffle) stageRows(bucket int, bat *batch.Batch, sels []int64, proc *process.Process) error {
-	var spare *batch.Batch
-	if n := len(shuffle.ctr.stageSpares); n > 0 {
-		spare = shuffle.ctr.stageSpares[n-1]
-	}
-	var consumed bool
-	var err error
+// into the stage of bucket. It stages nothing and reports false for a write
+// of stageWriteRows rows or more, or for rows whose columns differ from those
+// already staged; the caller writes those directly.
+func (shuffle *Shuffle) stageRows(bucket int, bat *batch.Batch, sels []int64, proc *process.Process) (bool, error) {
+	rows := len(sels)
 	if sels == nil {
-		consumed, err = shuffle.ctr.stages[bucket].Append(proc.Mp(), bat, 0, bat.RowCount(), spare)
-	} else {
-		consumed, err = shuffle.ctr.stages[bucket].AppendSels(proc.Mp(), bat, sels, spare)
+		rows = bat.RowCount()
 	}
-	if consumed {
-		shuffle.ctr.stageSpares = shuffle.ctr.stageSpares[:len(shuffle.ctr.stageSpares)-1]
+	if rows >= stageWriteRows {
+		return false, nil
 	}
-	return err
+	mp := proc.Mp()
+	stage := shuffle.ctr.stages[bucket]
+	if stage != nil && !sameColumns(stage, bat) {
+		if stage.RowCount() > 0 {
+			return false, nil
+		}
+		stage.Clean(mp)
+		stage = nil
+	}
+	if stage == nil {
+		stage = batch.NewWithSize(len(bat.Vecs))
+		for i, vec := range bat.Vecs {
+			stage.Vecs[i] = vector.NewVec(*vec.GetType(), mp)
+		}
+		shuffle.ctr.stages[bucket] = stage
+	}
+	for i, vec := range stage.Vecs {
+		var err error
+		if sels == nil {
+			err = vec.UnionBatch(bat.Vecs[i], 0, rows, nil, mp)
+		} else {
+			err = vec.Union(bat.Vecs[i], sels, mp)
+		}
+		if err != nil {
+			return false, err
+		}
+		vec.SetSorted(false)
+	}
+	stage.AddRowCount(rows)
+	return true, nil
 }
 
-// takeStagedBatch makes the next staged batch to write the pending batch: a
-// full one, or any one while draining. Buckets are visited round robin.
+// sameColumns reports whether rows of bat can be appended to stage.
+func sameColumns(stage, bat *batch.Batch) bool {
+	if len(stage.Vecs) != len(bat.Vecs) {
+		return false
+	}
+	for i, vec := range stage.Vecs {
+		if *vec.GetType() != *bat.Vecs[i].GetType() {
+			return false
+		}
+	}
+	return true
+}
+
+// takeStagedBatch makes the next stage to write the pending batch: one that
+// may not take another small write, or any nonempty one while draining.
+// Buckets are visited round robin. The staged rows of a bucket its consumer
+// has closed are dropped.
 func (shuffle *Shuffle) takeStagedBatch() {
 	stages := shuffle.ctr.stages
 	for range len(stages) {
 		bucket := shuffle.ctr.stageCursor
-		set := stages[bucket]
-		if set.ReadyCount() > 0 || (shuffle.ctr.stageDrain && set.Length() > 0) {
-			bat := set.PopFront()
-			shuffle.ctr.stagedBat = bat
-			shuffle.ctr.pendingBat = bat
-			shuffle.ctr.pendingPosition = bucket
-			shuffle.ctr.pendingOffset = 0
-			shuffle.ctr.pendingWholeBucket = true
-			return
+		if stage := stages[bucket]; stage != nil && stage.RowCount() > 0 {
+			if shuffle.ctr.shufflePool.bucketClosed(bucket) {
+				stage.CleanOnlyData()
+			} else if shuffle.ctr.stageDrain || stage.RowCount() >= shuffle.ctr.stageFlushRows {
+				shuffle.ctr.stageWriting = bucket
+				shuffle.ctr.pendingBat = stage
+				shuffle.ctr.pendingPosition = bucket
+				shuffle.ctr.pendingOffset = 0
+				shuffle.ctr.pendingWholeBucket = true
+				return
+			}
 		}
 		if shuffle.ctr.stageCursor++; shuffle.ctr.stageCursor == len(stages) {
 			shuffle.ctr.stageCursor = 0
@@ -570,42 +647,48 @@ func (shuffle *Shuffle) takeStagedBatch() {
 	}
 }
 
-// stageSpareLimit bounds the emptied staged batches a producer keeps to reuse.
-const stageSpareLimit = 2
-
-// recycleStagedBatch keeps the staged batch just written for reuse.
-func (shuffle *Shuffle) recycleStagedBatch(proc *process.Process) {
-	bat := shuffle.ctr.stagedBat
-	if bat == nil {
+// stageWritten empties the stage just written, keeping its vectors' capacity
+// for the bucket's next rows.
+func (shuffle *Shuffle) stageWritten() {
+	if shuffle.ctr.stages == nil {
 		return
 	}
-	shuffle.ctr.stagedBat = nil
-	if len(shuffle.ctr.stageSpares) < stageSpareLimit {
-		bat.CleanOnlyData()
-		shuffle.ctr.stageSpares = append(shuffle.ctr.stageSpares, bat)
-		return
+	if bucket := shuffle.ctr.stageWriting; bucket >= 0 {
+		shuffle.ctr.stageWriting = -1
+		shuffle.ctr.stages[bucket].CleanOnlyData()
 	}
-	bat.Clean(proc.Mp())
 }
 
-// freeStages frees every staged batch, written or not. The producer calls it
-// as it ends, so a canceled or failed producer leaves nothing behind.
-func (shuffle *Shuffle) freeStages(proc *process.Process) {
-	if bat := shuffle.ctr.stagedBat; bat != nil {
-		if shuffle.ctr.pendingBat == bat {
-			shuffle.ctr.pendingBat = nil
+// syncStagedMemory counts the producer's stages in the pool's memory, so the
+// shuffle's reported peak includes them.
+func (shuffle *Shuffle) syncStagedMemory() {
+	var allocated int64
+	for _, stage := range shuffle.ctr.stages {
+		if stage != nil {
+			allocated += int64(stage.Allocated())
 		}
-		bat.Clean(proc.Mp())
-		shuffle.ctr.stagedBat = nil
 	}
-	for _, set := range shuffle.ctr.stages {
-		set.Clean(proc.Mp())
+	shuffle.ctr.shufflePool.addMemory(allocated - shuffle.ctr.stagedMemory)
+	shuffle.ctr.stagedMemory = allocated
+}
+
+// freeStages frees every stage, written or not. The producer calls it as it
+// ends, so a canceled or failed producer leaves nothing behind.
+func (shuffle *Shuffle) freeStages(proc *process.Process) {
+	if shuffle.ctr.stageWriting >= 0 && shuffle.ctr.stages != nil {
+		shuffle.ctr.pendingBat = nil
 	}
-	for _, bat := range shuffle.ctr.stageSpares {
-		bat.Clean(proc.Mp())
+	for _, stage := range shuffle.ctr.stages {
+		if stage != nil {
+			stage.Clean(proc.Mp())
+		}
+	}
+	if shuffle.ctr.stagedMemory != 0 {
+		shuffle.ctr.shufflePool.addMemory(-shuffle.ctr.stagedMemory)
+		shuffle.ctr.stagedMemory = 0
 	}
 	shuffle.ctr.stages = nil
-	shuffle.ctr.stageSpares = nil
+	shuffle.ctr.stageWriting = -1
 	shuffle.ctr.stageCursor = 0
 	shuffle.ctr.stageDrain = false
 	shuffle.ctr.childDone = false
@@ -680,8 +763,11 @@ func (shuffle *Shuffle) takeLockWait() time.Duration {
 }
 
 func (shuffle *Shuffle) enqueueBySels(bat *batch.Batch, proc *process.Process) error {
-	if shuffle.ctr.stages != nil {
-		return shuffle.stageBySels(bat, proc)
+	if shuffle.canStage(bat) {
+		remaining, err := shuffle.stageSmallWrites(bat, proc)
+		if err != nil || !remaining {
+			return err
+		}
 	}
 	shuffle.ctr.pendingBat = bat
 	shuffle.ctr.pendingPosition = 0
@@ -932,8 +1018,15 @@ func (shuffle *Shuffle) routeSingleBucket(bat *batch.Batch, shuffleIdx int32, pr
 }
 
 func (shuffle *Shuffle) enqueueWholeBucket(bat *batch.Batch, shuffleIdx int32, proc *process.Process) error {
-	if shuffle.ctr.stages != nil && bat.RowCount() < shuffle.ctr.shufflePool.producerBatchMaxRows {
-		return shuffle.stageRows(int(shuffleIdx), bat, nil, proc)
+	if shuffle.canStage(bat) {
+		if shuffle.ctr.shufflePool.bucketClosed(int(shuffleIdx)) {
+			return nil
+		}
+		staged, err := shuffle.stageRows(int(shuffleIdx), bat, nil, proc)
+		if err != nil || staged {
+			shuffle.syncStagedMemory()
+			return err
+		}
 	}
 	shuffle.ctr.pendingBat = bat
 	shuffle.ctr.pendingPosition = int(shuffleIdx)
