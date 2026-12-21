@@ -711,6 +711,45 @@ func (a *QCloudSDK) putObject(
 	return nil
 }
 
+func (*QCloudSDK) rangeBackend() string { return "cos" }
+
+func (*QCloudSDK) rangeRetryable() func(error, int) bool {
+	return func(err error, status int) bool {
+		if status >= 400 && status < 500 && status != http.StatusRequestTimeout && status != http.StatusTooManyRequests {
+			return false
+		}
+		return IsRetryableError(err)
+	}
+}
+
+func (a *QCloudSDK) openRangeAttempt(ctx context.Context, key string, start, end int64, expected *ObjectIdentity) (io.ReadCloser, rangeAttemptResponse, error) {
+	opts := &cos.ObjectGetOptions{Range: rangeHeader(start, end)}
+	var version []string
+	if expected != nil {
+		if expected.VersionID != "" {
+			version = []string{url.QueryEscape(expected.VersionID)}
+		} else {
+			headers := make(http.Header)
+			headers.Set("If-Match", expected.ETag)
+			opts.XOptionHeader = &headers
+		}
+	}
+	perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
+		counter.FileService.S3.Get.Add(1)
+	}, a.perfCounterSets...)
+	resp, err := a.client.Object.Get(ctx, key, opts, version...)
+	if err != nil {
+		err = normalizeQCloudContextError(ctx, err)
+		if expected != nil {
+			err = mapQCloudConditionalReadError(err)
+		} else if a.is404(err) || capturedRangeStatus(ctx) == http.StatusNotFound {
+			err = moerr.NewFileNotFoundNoCtx(key)
+		}
+		return nil, rangeAttemptResponse{}, err
+	}
+	return resp.Body, responseRange(resp.StatusCode, resp.Header, "x-cos-version-id", "x-cos-request-id"), nil
+}
+
 func (a *QCloudSDK) getObject(ctx context.Context, key string, min *int64, max *int64) (io.ReadCloser, error) {
 	return a.getObjectWithIdentity(ctx, key, min, max, nil)
 }

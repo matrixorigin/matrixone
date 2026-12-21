@@ -312,15 +312,18 @@ func newTestAWSClient(t *testing.T, srv *httptest.Server) *AwsSDKv2 {
 
 func newTestAWSClientWithTransport(t *testing.T, srv *httptest.Server, transport http.RoundTripper) *AwsSDKv2 {
 	t.Helper()
+	return newTestAWSClientWithRetryer(t, srv, transport, func() aws.Retryer { return aws.NopRetryer{} })
+}
+
+func newTestAWSClientWithRetryer(t *testing.T, srv *httptest.Server, transport http.RoundTripper, retryer func() aws.Retryer) *AwsSDKv2 {
+	t.Helper()
 	httpClient := srv.Client()
 	httpClient.Transport = transport
 	cfg := aws.Config{
 		Region:      "us-east-1",
 		Credentials: aws.NewCredentialsCache(credentials.NewStaticCredentialsProvider("id", "key", "")),
 		HTTPClient:  httpClient,
-		Retryer: func() aws.Retryer {
-			return aws.NopRetryer{}
-		},
+		Retryer:     retryer,
 	}
 	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
 		o.UsePathStyle = true

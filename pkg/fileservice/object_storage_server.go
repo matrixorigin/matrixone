@@ -159,9 +159,12 @@ var memoryAvailable = system.MemoryAvailableIncludingCache
 // fills. A running request is never stopped. Memory is taken only when it fits at once: a foreground take within
 // the budget, a background one also within half of it.
 type objectStorageServer struct {
-	raw    ObjectStorage
-	ops    [opCount]prometheus.Gauge
-	memory [2]prometheus.Gauge
+	raw ObjectStorage
+
+	rangeRecovery   rangeRecoveryConfig
+	rangeRecoveries chan struct{}
+	ops             [opCount]prometheus.Gauge
+	memory          [2]prometheus.Gauge
 
 	// memoryLimit, when set, is the memory budget; otherwise it is measured.
 	memoryLimit int64
@@ -232,6 +235,8 @@ func newObjectStorageServer(raw ObjectStorage, capacity int) *objectStorageServe
 	}
 	g.capacity = max(capacity, 1)
 	g.backgroundMax = g.capacity / 2
+	g.rangeRecovery = defaultRangeRecovery()
+	g.rangeRecoveries = make(chan struct{}, min(8, max(1, g.capacity/4)))
 	g.setName("")
 	return g
 }

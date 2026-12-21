@@ -37,15 +37,17 @@ import (
 // keeps them readable after the file is published or removed, or from buf, which is kept
 // until it is retired and no reader holds it.
 type objectDownload struct {
-	mu       sync.Mutex
-	parts    []downloadPart // the ranges of the object written at once, in order
-	began    chan struct{}  // closed once a part began
-	ended    bool           // no more bytes will be written
-	complete bool           // every byte of the object was written
-	err      error          // the failed read of object storage that ended it, or nil
-	waiters  byteWaiters
-	idle     idleReaders // the readers of the download's source
-	file     *os.File    // closed once the download is retired and no reader holds it
+	mu                sync.Mutex
+	parts             []downloadPart // the ranges of the object written at once, in order
+	began             chan struct{}  // closed once a part began
+	ended             bool           // no more bytes will be written
+	complete          bool           // every byte of the object was written
+	err               error          // the failed read of object storage that ended it, or nil
+	waiters           []byteWaiter
+	foregroundWaiters int
+	rangeAttempt      *rangeBodyAttempt // guarded by mu
+	idle              idleReaders       // the readers of the download's source
+	file              *os.File          // closed once the download is retired and no reader holds it
 	// buf, when set, holds the bytes instead of file; charge bytes of the memory of class
 	// of server g are freed with it.
 	buf         []byte
@@ -260,33 +262,60 @@ func (o *objectDownload) isComplete() bool {
 // byteWaiter waits for the bytes [off, end) of a download, or for its whole object when
 // end is negative.
 type byteWaiter struct {
-	off, end int64
-	ch       chan struct{}
+	off, end   int64
+	ch         chan time.Duration
+	started    time.Time
+	foreground bool
 }
 
-// byteWaiters are the readers waiting for bytes; each is woken once, by closing its ch.
-type byteWaiters []byteWaiter
-
-func (w *byteWaiters) add(off, end int64) chan struct{} {
-	ch := make(chan struct{})
-	*w = append(*w, byteWaiter{off: off, end: end, ch: ch})
-	return ch
+func (o *objectDownload) addWaiterLocked(ctx context.Context, off, end int64) chan time.Duration {
+	w := byteWaiter{
+		off: off, end: end, ch: make(chan time.Duration, 1),
+		started: time.Now(), foreground: requestClassOf(ctx) == foregroundRequest,
+	}
+	o.waiters = append(o.waiters, w)
+	metric.FSFillWaiters.Inc()
+	if w.foreground {
+		o.foregroundWaiters++
+		if o.foregroundWaiters == 1 && o.rangeAttempt != nil {
+			o.rangeAttempt.waitersChangedLocked()
+		}
+	}
+	return w.ch
 }
 
-func (w *byteWaiters) remove(ch chan struct{}) {
-	for i := range *w {
-		if (*w)[i].ch == ch {
-			*w = append((*w)[:i], (*w)[i+1:]...)
-			return
+func (o *objectDownload) oldestForegroundWaitLocked(now time.Time) time.Duration {
+	var oldest time.Time
+	for _, waiter := range o.waiters {
+		if waiter.foreground && (oldest.IsZero() || waiter.started.Before(oldest)) {
+			oldest = waiter.started
+		}
+	}
+	if oldest.IsZero() {
+		return 0
+	}
+	return max(0, now.Sub(oldest))
+}
+
+func (o *objectDownload) finishWaiterLocked(w byteWaiter) {
+	metric.FSFillWaiters.Dec()
+	w.ch <- time.Since(w.started)
+	if w.foreground {
+		o.foregroundWaiters--
+		if o.foregroundWaiters == 0 && o.rangeAttempt != nil {
+			o.rangeAttempt.waitersChangedLocked()
 		}
 	}
 }
 
-func (w *byteWaiters) wakeAll() {
-	for _, x := range *w {
-		close(x.ch)
+func (o *objectDownload) removeWaiterLocked(ch chan time.Duration) {
+	for i, w := range o.waiters {
+		if w.ch == ch {
+			o.finishWaiterLocked(w)
+			o.waiters = slices.Delete(o.waiters, i, i+1)
+			return
+		}
 	}
-	*w = nil
 }
 
 // wakeLocked wakes the readers whose bytes are written.
@@ -294,7 +323,7 @@ func (o *objectDownload) wakeLocked() {
 	keep := o.waiters[:0]
 	for _, w := range o.waiters {
 		if w.end >= 0 && o.availableLocked(w.off) >= w.end {
-			close(w.ch)
+			o.finishWaiterLocked(w)
 		} else {
 			keep = append(keep, w)
 		}
@@ -334,11 +363,15 @@ func (o *objectDownload) begin(part int) {
 
 func (o *objectDownload) advance(part int, n int64) {
 	o.mu.Lock()
+	o.advanceLocked(part, n)
+	o.mu.Unlock()
+}
+
+func (o *objectDownload) advanceLocked(part int, n int64) {
 	o.parts[part].written += n
 	if len(o.waiters) > 0 {
 		o.wakeLocked()
 	}
-	o.mu.Unlock()
 }
 
 // availableLocked returns the end of the written bytes from off, or off when the byte at
@@ -370,7 +403,10 @@ func (o *objectDownload) endWith(complete bool, err error) {
 	o.mu.Lock()
 	if !o.ended {
 		o.ended, o.complete, o.err = true, complete, err
-		o.waiters.wakeAll()
+		for _, w := range o.waiters {
+			o.finishWaiterLocked(w)
+		}
+		o.waiters = nil
 	}
 	o.mu.Unlock()
 }
@@ -400,7 +436,7 @@ func (d *DiskCache) readEntryFrom(ctx context.Context, entry *IOEntry, r io.Read
 // objectReadError returns err as a read of the object at filePath of its own reports it:
 // a short object is an unexpected end of the file.
 func objectReadError(err error, filePath string) error {
-	if errors.Is(err, io.ErrUnexpectedEOF) {
+	if !errors.Is(err, ErrObjectChanged) && isSingleSourceError(err, io.ErrUnexpectedEOF) {
 		return moerr.NewUnexpectedEOFNoCtx(filePath)
 	}
 	return err
@@ -483,24 +519,56 @@ func (o *objectDownload) writtenTo(off, end int64) bool {
 // false when they do not cover end.
 func (o *objectDownload) waitFor(ctx context.Context, off, end int64) (int64, bool) {
 	o.mu.Lock()
-	defer o.mu.Unlock()
 	covered := func() bool { return end >= 0 && o.availableLocked(off) >= end || end < 0 && o.complete }
-	if !covered() && !o.ended {
-		ch := o.waiters.add(off, end)
+	if covered() || o.ended {
+		pos, ok := o.availableLocked(off), covered()
 		o.mu.Unlock()
-		done := o.idle.wait()
-		wait := ReadWaitTrackerFromContext(ctx)
-		start := wait.Start()
-		select {
-		case <-ch:
-		case <-ctx.Done():
-		}
-		wait.Stop(start)
-		done()
-		o.mu.Lock()
-		o.waiters.remove(ch)
+		return pos, ok
 	}
-	return o.availableLocked(off), covered()
+
+	done := o.idle.wait()
+	ch := o.addWaiterLocked(ctx, off, end)
+	o.mu.Unlock()
+	wait := ReadWaitTrackerFromContext(ctx)
+	start := wait.Start()
+	promoted := promotionOf(ctx)
+	var duration time.Duration
+waiting:
+	for {
+		select {
+		case duration = <-ch:
+			break waiting
+		case <-ctx.Done():
+			o.mu.Lock()
+			o.removeWaiterLocked(ch)
+			o.mu.Unlock()
+			// Either removal or the writer has recorded this wait's end.
+			duration = <-ch
+			break waiting
+		case <-promoted:
+			promoted = nil
+			o.mu.Lock()
+			for i := range o.waiters {
+				w := &o.waiters[i]
+				if w.ch == ch && !w.foreground {
+					w.foreground = true
+					o.foregroundWaiters++
+					if o.foregroundWaiters == 1 && o.rangeAttempt != nil {
+						o.rangeAttempt.waitersChangedLocked()
+					}
+					break
+				}
+			}
+			o.mu.Unlock()
+		}
+	}
+	done()
+	wait.Stop(start)
+	metric.FSFillWaiterDuration.Observe(duration.Seconds())
+	o.mu.Lock()
+	pos, ok := o.availableLocked(off), covered()
+	o.mu.Unlock()
+	return pos, ok
 }
 
 // sourceIdleTimeout is how long a read of a cache fill's source may wait for bytes, while
@@ -524,6 +592,12 @@ type idleReader struct {
 	attached int
 	reading  bool
 	timer    *time.Timer
+	deadline time.Time
+
+	// Buffered range attempts keep one deadline through room admission and
+	// retry backoff. Stream readers still time each individual source read.
+	continuous      *rangeRecoveryConfig
+	continuousTimer rangeRecoveryTimer
 }
 
 // newIdleReader returns a context to open the source through and the reader that guards
@@ -589,14 +663,49 @@ func (r *idleReader) armLocked() {
 	if !r.reading || r.attached > 0 {
 		return
 	}
+	if r.continuous != nil {
+		r.deadline = r.continuous.now().Add(sourceIdleTimeout)
+		if r.continuousTimer == nil {
+			r.continuousTimer = r.continuous.after(sourceIdleTimeout, r.checkContinuous)
+		}
+		return
+	}
+	r.deadline = time.Now().Add(sourceIdleTimeout)
 	if r.timer == nil {
-		r.timer = time.AfterFunc(sourceIdleTimeout, func() { r.cancel(errSourceIdle) })
+		r.timer = time.AfterFunc(sourceIdleTimeout, func() {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if !r.deadline.IsZero() && !time.Now().Before(r.deadline) {
+				r.cancel(errSourceIdle)
+			}
+		})
 		return
 	}
 	r.timer.Reset(sourceIdleTimeout)
 }
 
+func (r *idleReader) progress() {
+	r.mu.Lock()
+	r.armLocked()
+	r.mu.Unlock()
+}
+
+func (r *idleReader) checkContinuous() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.continuousTimer = nil
+	if r.deadline.IsZero() {
+		return
+	}
+	if left := r.deadline.Sub(r.continuous.now()); left > 0 {
+		r.continuousTimer = r.continuous.after(left, r.checkContinuous)
+		return
+	}
+	r.cancel(errSourceIdle)
+}
+
 func (r *idleReader) stopLocked() {
+	r.deadline = time.Time{}
 	if r.timer != nil {
 		r.timer.Stop()
 	}
@@ -605,6 +714,9 @@ func (r *idleReader) stopLocked() {
 func (r *idleReader) Close() {
 	r.mu.Lock()
 	r.stopLocked()
+	if r.continuousTimer != nil {
+		r.continuousTimer.Stop()
+	}
 	r.mu.Unlock()
 	r.cancel(nil)
 }
