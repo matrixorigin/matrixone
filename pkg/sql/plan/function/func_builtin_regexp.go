@@ -91,22 +91,39 @@ func (op *opBuiltInRegexp) likeFn(parameters []*vector.Vector, result vector.Fun
 			op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), DefaultEscapeChar, true, false, true), selectList)
 	}
 
+	return op.likeFnDefault(parameters, result, proc, length, selectList, false, false)
+}
+
+// Persisted LIKE plans use the released behavior regardless of the vector
+// charset. Only fresh overloads infer binary or case-insensitive matching.
+func (op *opBuiltInRegexp) legacyLikeFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	if len(parameters) == 3 {
+		return op.likeFnWithEscape(parameters, result, proc, length, selectList, false, false, false)
+	}
+	return op.likeFnDefault(parameters, result, proc, length, selectList, false, true)
+}
+
+func (op *opBuiltInRegexp) likeFnDefault(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList, caseInsensitive, legacyByteEdges bool) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	p2 := vector.GenerateFunctionStrParameter(parameters[1])
 	rs := vector.MustFunctionResult[bool](result)
 
-	// optimize rule for some special case.
 	if parameters[1].IsConst() && !selectList.IgnoreAllRow() && selectList.ShouldEvalAllRow() {
-		canOptimize, err := optimizeRuleForLike(proc.Ctx, p1, p2, rs, length, func(i []byte) []byte {
-			return i
-		})
-		if canOptimize {
+		fold := func(value []byte) []byte { return value }
+		if caseInsensitive {
+			fold = sqlcompat.ToLowerBytes
+			if legacyByteEdges {
+				fold = bytes.ToLower
+			}
+		}
+		optimized, err := optimizeRuleForLike(proc.Ctx, p1, p2, rs, length, fold, legacyByteEdges)
+		if optimized {
 			return err
 		}
 	}
 
 	return opBinaryBytesBytesToFixedWithErrorCheck[bool](parameters, result, proc, length,
-		op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), DefaultEscapeChar, true, false, false), selectList)
+		op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), DefaultEscapeChar, true, caseInsensitive, false), selectList)
 }
 
 // Constant literal and prefix patterns are common for ENUM filters. Compare
@@ -150,20 +167,11 @@ func (op *opBuiltInRegexp) iLikeFn(parameters []*vector.Vector, result vector.Fu
 		return op.likeFnWithEscape(parameters, result, proc, length, selectList, true, false, false)
 	}
 
-	p1 := vector.GenerateFunctionStrParameter(parameters[0])
-	p2 := vector.GenerateFunctionStrParameter(parameters[1])
-	rs := vector.MustFunctionResult[bool](result)
+	return op.likeFnDefault(parameters, result, proc, length, selectList, true, false)
+}
 
-	// optimize rule for some special case.
-	if parameters[1].IsConst() && !selectList.IgnoreAllRow() && selectList.ShouldEvalAllRow() {
-		canOptimize, err := optimizeRuleForLike(proc.Ctx, p1, p2, rs, length, sqlcompat.ToLowerBytes)
-		if canOptimize {
-			return err
-		}
-	}
-
-	return opBinaryBytesBytesToFixedWithErrorCheck[bool](parameters, result, proc, length,
-		op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), DefaultEscapeChar, true, true, false), selectList)
+func (op *opBuiltInRegexp) legacyILikeFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return op.likeFnDefault(parameters, result, proc, length, selectList, true, true)
 }
 
 func (op *opBuiltInRegexp) likeFnWithEscape(
@@ -267,7 +275,21 @@ func likeBatchCanceled(ctx context.Context, row uint64) bool {
 }
 
 func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWrapper[types.Varlena], rs *vector.FunctionResult[bool], length int,
-	specialFnForV func([]byte) []byte) (bool, error) {
+	specialFnForV func([]byte) []byte, legacyByteEdges bool) (bool, error) {
+	firstWidth := func(value []byte) int { _, width := utf8.DecodeRune(value); return width }
+	lastWidth := func(value []byte) int { _, width := utf8.DecodeLastRune(value); return width }
+	if legacyByteEdges {
+		// v4.2.9's fast paths count '_' as one byte. Its non-fast
+		// regexp fallback continues to match characters.
+		byteWidth := func(value []byte) int {
+			if len(value) == 0 {
+				return 0
+			}
+			return 1
+		}
+		firstWidth, lastWidth = byteWidth, byteWidth
+	}
+
 	pat, null := p2.GetStrValue(0)
 	if null {
 		nulls.AddRange(rs.GetResultVector().GetNulls(), 0, uint64(length))
@@ -303,8 +325,7 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 		}
 		return true, nil
 	}
-	// opt rule #2.2: '_' consumes one character. Binary LIKE uses its
-	// separate byte matcher and never reaches these text fast paths.
+	// opt rule #2.2: a single wildcard consumes one text or legacy byte edge.
 	if n == 1 && pat[0] == '_' {
 		for i := uint64(0); i < uint64(length); i++ {
 			if likeBatchCanceled(ctx, i) {
@@ -312,7 +333,7 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 			}
 			v1, null1 := p1.GetStrValue(i)
 			v1 = specialFnForV(v1)
-			_, width := utf8.DecodeRune(v1)
+			width := firstWidth(v1)
 			if err := rs.Append(width != 0 && width == len(v1), null1); err != nil {
 				return true, err
 			}
@@ -366,7 +387,7 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 					}
 					v1, null1 := p1.GetStrValue(i)
 					v1 = specialFnForV(v1)
-					_, width := utf8.DecodeRune(v1)
+					width := firstWidth(v1)
 					if err := rs.Append(width != 0 && bytes.Equal(literal, v1[width:]), null1); err != nil {
 						return true, err
 					}
@@ -397,7 +418,7 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 					}
 					v1, null1 := p1.GetStrValue(i)
 					v1 = specialFnForV(v1)
-					_, width := utf8.DecodeLastRune(v1)
+					width := lastWidth(v1)
 					if err := rs.Append(width != 0 && bytes.Equal(prefix, v1[:len(v1)-width]), null1); err != nil {
 						return true, err
 					}
@@ -443,7 +464,7 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 					}
 					v1, null1 := p1.GetStrValue(i)
 					v1 = specialFnForV(v1)
-					_, width := utf8.DecodeLastRune(v1)
+					width := lastWidth(v1)
 					if err := rs.Append(width != 0 && bytes.HasSuffix(v1[:len(v1)-width], suffix), null1); err != nil {
 						return true, err
 					}
@@ -459,7 +480,7 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 					}
 					v1, null1 := p1.GetStrValue(i)
 					v1 = specialFnForV(v1)
-					_, width := utf8.DecodeRune(v1)
+					width := firstWidth(v1)
 					if err := rs.Append(width != 0 && bytes.HasPrefix(v1[width:], prefix), null1); err != nil {
 						return true, err
 					}

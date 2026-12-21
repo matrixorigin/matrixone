@@ -20,6 +20,8 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -708,3 +710,85 @@ func TestRegexpLikeUsesEffectiveCollationUnlessOverridden(t *testing.T) {
 }
 
 func ptrRegexpMatchType(s string) *string { return &s }
+
+func TestStoredLikeOverloadsKeepReleasedSemantics(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	text := types.T_varchar.ToType()
+	text.Charset = types.CharsetUTF8MB4Bin
+
+	// Generated-column metadata persists the chosen overload ID. Decode a
+	// descriptor with the released slot before exercising it.
+	run := func(t *testing.T, id int64, argsTypes []types.Type, values ...string) []bool {
+		t.Helper()
+		column := &plan.GeneratedCol{
+			IsStored: true,
+			Expr: &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
+				Func: &plan.ObjectRef{Obj: id},
+			}}},
+		}
+		data, err := types.Encode(column)
+		require.NoError(t, err)
+		var decoded plan.GeneratedCol
+		require.NoError(t, types.Decode(data, &decoded))
+
+		v := vector.NewVec(argsTypes[0])
+		defer v.Free(proc.Mp())
+		for _, value := range values[1:] {
+			require.NoError(t, vector.AppendBytes(v, []byte(value), false, proc.Mp()))
+		}
+		pattern, err := vector.NewConstBytes(argsTypes[1], []byte(values[0]), v.Length(), proc.Mp())
+		require.NoError(t, err)
+		defer pattern.Free(proc.Mp())
+		inputs := []*vector.Vector{v, pattern}
+		if len(argsTypes) == 3 {
+			escape, err := vector.NewConstBytes(argsTypes[2], []byte("!"), v.Length(), proc.Mp())
+			require.NoError(t, err)
+			defer escape.Free(proc.Mp())
+			inputs = append(inputs, escape)
+		}
+		out, err := RunFunctionDirectly(proc, decoded.Expr.GetF().Func.Obj, inputs, v.Length())
+		require.NoError(t, err)
+		defer out.Free(proc.Mp())
+		return append([]bool(nil), vector.MustFixedColNoTypeCheck[bool](out)...)
+	}
+
+	for _, tc := range []struct {
+		pattern, multibyte, ascii string
+	}{
+		{"_", "中", "z"},
+		{"_x", "中x", "zx"},
+		{"x_", "x中", "xz"},
+		{"%x_", "yx中", "yxz"},
+		{"_x%", "中xy", "zxy"},
+	} {
+		t.Run(tc.pattern, func(t *testing.T) {
+			for _, operator := range []struct {
+				name         string
+				fid, oldSlot int32
+				newSlot      int32
+			}{
+				{"like", LIKE, 1, 7},
+				{"ilike", ILIKE, 0, 2},
+			} {
+				args := []types.Type{text, text}
+				fresh, err := GetFunctionByName(t.Context(), operator.name, args)
+				require.NoError(t, err)
+				require.Equal(t, encodeOverloadID(operator.fid, operator.newSlot), fresh.GetEncodedOverloadID())
+				require.Equal(t, []bool{false, true}, run(t, encodeOverloadID(operator.fid, operator.oldSlot), args, tc.pattern, tc.multibyte, tc.ascii))
+				require.Equal(t, []bool{true, true}, run(t, fresh.GetEncodedOverloadID(), args, tc.pattern, tc.multibyte, tc.ascii))
+			}
+		})
+	}
+
+	// The released explicit-ESCAPE LIKE path matches text regardless of
+	// vector charset. Newly bound binary LIKE matches bytes instead.
+	binary := text
+	binary.Charset = types.CharsetBinary
+	args := []types.Type{binary, text, text}
+	fresh, err := GetFunctionByName(t.Context(), "like", args)
+	require.NoError(t, err)
+	require.Equal(t, encodeOverloadID(LIKE, 10), fresh.GetEncodedOverloadID())
+	require.Equal(t, []bool{true, true}, run(t, encodeOverloadID(LIKE, 4), args, "_", "中", "z"))
+	require.Equal(t, []bool{false, true}, run(t, fresh.GetEncodedOverloadID(), args, "_", "中", "z"))
+}
