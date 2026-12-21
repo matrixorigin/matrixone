@@ -103,6 +103,14 @@ func (a *SetOperationAllocation) NewHashTable(proc *process.Process) (*hashtable
 
 func (a *SetOperationAllocation) Scratch() ([]uint8, []uint8) { return a.selected[:], a.zeroes[:] }
 
+// AccountLimit returns the limit of the bound account, or 0 without one.
+func (a *SetOperationAllocation) AccountLimit() uint64 {
+	if a.account == nil {
+		return 0
+	}
+	return a.account.Snapshot().Limit
+}
+
 // HasAllocationAccount reports whether an account is bound.
 func (a *SetOperationAllocation) HasAllocationAccount() bool {
 	return a.account != nil

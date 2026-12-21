@@ -35,6 +35,7 @@ import (
 // in, NULL included: first in a bit matrix while dense, then in packed keys
 // after the pairs get sparse, which may happen within a batch.
 func TestMergeCTEDistinctBitMatrix(t *testing.T) {
+	needExactHash(t)
 	for _, oids := range [][2]types.T{
 		{types.T_int64, types.T_int64},
 		{types.T_int8, types.T_uint64},
@@ -128,6 +129,7 @@ type pairTester struct {
 }
 
 func newPairTester(t *testing.T) *pairTester {
+	needExactHash(t)
 	p := &pairTester{t: t, proc: testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())}
 	p.arg = NewArgument().WithNodeCnt(1).WithDistinct(true)
 	require.NoError(t, p.arg.Prepare(p.proc))
@@ -270,6 +272,7 @@ func TestMergeCTEBitMatrixMovesAtNumberLimit(t *testing.T) {
 // numbers per pair, more than packed keys: the pairs move there although no
 // row grows past its first word.
 func TestMergeCTEBitMatrixMovesWhenNumberingGrows(t *testing.T) {
+	needExactHash(t)
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
 	require.NoError(t, arg.Prepare(proc))
@@ -314,6 +317,7 @@ func TestMergeCTEBitMatrixMovesWhenNumberingGrows(t *testing.T) {
 // keys it moves to are charged to it, and all of it is returned, also when an
 // allocation fails on the way.
 func TestMergeCTEBitMatrixAllocationAccount(t *testing.T) {
+	needExactHash(t)
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	defer proc.Free()
 	// Room for the pairs to move to packed keys past bitMatrixFloor.
@@ -432,17 +436,86 @@ func sameGeneration(generations, width int) [][2]int64 {
 	return rows
 }
 
-// Without an exact integer hash, two integer columns are packed keys.
+// needExactHash skips a test of the bit matrix on a machine without it.
+func needExactHash(t testing.TB) {
+	if !hashtable.Int64BatchHashExact {
+		t.Skip("no bit matrix without an exact integer hash")
+	}
+}
+
+// Without an exact integer hash, two integer columns are packed keys, and
+// their pairs are still kept once each.
 func TestMergeCTEBitMatrixNeedsExactHash(t *testing.T) {
-	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
-	vecs := []*vector.Vector{vector.NewVec(types.T_int64.ToType(), proc.Mp()), vector.NewVec(types.T_int32.ToType(), proc.Mp())}
 	exact := hashtable.Int64BatchHashExact
 	defer func() { hashtable.Int64BatchHashExact = exact }()
-	hashtable.Int64BatchHashExact = true
-	require.True(t, useBitMatrix(vecs))
 	hashtable.Int64BatchHashExact = false
-	require.False(t, useBitMatrix(vecs))
-	require.True(t, usePackedKeys(vecs))
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+	require.NoError(t, arg.Prepare(proc))
+	bat := batch.NewWithSize(2)
+	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	bat.Vecs[1] = vector.NewVec(types.T_int32.ToType(), proc.Mp())
+	for _, row := range [][2]int64{{1, 2}, {2, 1}, {1, 2}, {1, 3}} {
+		appendInteger(t, bat.Vecs[0], row[0], false, proc.Mp())
+		appendInteger(t, bat.Vecs[1], row[1], false, proc.Mp())
+	}
+	bat.SetRowCount(4)
+	_, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat)
+	require.NoError(t, err)
+	bat.Clean(proc.Mp())
+	_, packed := arg.ctr.keys.(*packedKeys)
+	require.True(t, packed)
+	require.Equal(t, 3, arg.ctr.bats[0].RowCount())
+	arg.Free(proc, false, nil)
+	arg.Release()
+	proc.Free()
+	require.Zero(t, proc.Mp().CurrNB())
+}
+
+// With a small account, the matrix moves to packed keys early enough that a
+// search which fits in packed keys still fits: 4,096 pairs (i, i) take a row
+// each, the most memory per pair.
+func TestMergeCTEBitMatrixSmallAccount(t *testing.T) {
+	needExactHash(t)
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+	budget, err := proc.GetExecutionResourceBudget()
+	require.NoError(t, err)
+	registry, err := mpool.NewAllocationAccountRegistry(4, 2048)
+	require.NoError(t, err)
+	for _, matrix := range []bool{false, true} {
+		account, err := registry.OpenWithController(1<<20, budget)
+		require.NoError(t, err)
+		op := NewArgument().WithNodeCnt(1).WithDistinct(true)
+		require.NoError(t, op.SetAllocationAccount(account))
+		require.NoError(t, op.Prepare(proc))
+		if !matrix {
+			keys, err := newPackedKeys(proc, &op.ctr)
+			require.NoError(t, err)
+			op.ctr.keys = keys
+		}
+		for start := int64(0); start < 4096; start += 512 {
+			bat := batch.NewWithSize(2)
+			for c := range bat.Vecs {
+				bat.Vecs[c] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+				for i := start; i < start+512; i++ {
+					appendInteger(t, bat.Vecs[c], i, false, proc.Mp())
+				}
+			}
+			bat.SetRowCount(512)
+			_, err = op.ctr.addBatch(proc, op.OpAnalyzer, bat)
+			bat.Clean(proc.Mp())
+			require.NoError(t, err, "matrix %v", matrix)
+			// Only the keys are kept: the rows are sent.
+			op.ctr.bats = op.ctr.bats[:0]
+			op.ctr.i = 0
+		}
+		op.Reset(proc, false, nil)
+		op.Free(proc, false, nil)
+		require.NoError(t, op.ClearAllocationAccount(account))
+		require.Zero(t, account.Snapshot().Used)
+		op.Release()
+	}
 }
 
 // Same generation over the rows above gives every pair of each generation.

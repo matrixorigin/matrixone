@@ -38,7 +38,8 @@ type keySet interface {
 
 const (
 	// bitMatrixFloor is the size up to which a bit matrix is kept however
-	// sparse it is: a search starts with few pairs over many numbers.
+	// sparse it is: a search starts with few pairs over many numbers. With an
+	// allocation account it is at most a 64th of the account's limit.
 	bitMatrixFloor = 1 << 20
 	// Rows are cut from blocks of 4 KiB, each block twice as large as the
 	// one before up to 1 MiB, so that there are few allocations.
@@ -55,9 +56,9 @@ const (
 // When the matrix with its numbering would take more than half the memory of
 // packed keys for the same pairs, as with many sources of a few targets each,
 // its pairs move to packed keys, which then take all later rows. So the move
-// needs at most half a table of packed keys more than packed keys alone.
-// Density alone does not decide: a search over a few sources starts with few
-// bits set in each row.
+// needs at most half a table of packed keys more than packed keys alone, or
+// the floor below which the matrix is kept. Density alone does not decide: a
+// search over a few sources starts with few bits set in each row.
 type bitMatrix struct {
 	proc    *process.Process
 	ctr     *container
@@ -75,6 +76,7 @@ type bitMatrix struct {
 	// maxNumbers is the most numbers a column can have: its values must fit
 	// in one allocation.
 	maxNumbers uint64
+	floor      int64
 	packed     *packedKeys
 }
 
@@ -103,7 +105,10 @@ func newBitMatrix(proc *process.Process, ctr *container, vecs []*vector.Vector) 
 	if err != nil {
 		return nil, err
 	}
-	k := &bitMatrix{proc: proc, ctr: ctr, mp: mp, maxNumbers: uint64(mpool.MaxAllocationSize()) / 8}
+	k := &bitMatrix{proc: proc, ctr: ctr, mp: mp, maxNumbers: uint64(mpool.MaxAllocationSize()) / 8, floor: bitMatrixFloor}
+	if limit := ctr.allocation.AccountLimit(); limit > 0 {
+		k.floor = min(k.floor, int64(limit/64))
+	}
 	for c := range k.columns {
 		table, err := ctr.allocation.NewIntHashMap(proc)
 		if err != nil {
@@ -205,7 +210,7 @@ func (k *bitMatrix) grow(source, word uint64) ([]uint64, error) {
 // half the bytes of a table of packed keys grown for its pairs.
 func (k *bitMatrix) sparse(more int64) bool {
 	total := 8*(k.words+more) + k.overhead()
-	return total > bitMatrixFloor && uint64(total) > hashtable.StringHashMapCellBytes(uint64(k.pairs))/2
+	return total > k.floor && uint64(total) > hashtable.StringHashMapCellBytes(uint64(k.pairs))/2
 }
 
 // overhead is the size of the numbering and of the directories.

@@ -16,8 +16,8 @@ insert into par select case when gen = 1 then 0 else 1000 * (gen - 1) + (id % 10
 from v where gen > 0;
 
 -- Same generation: siblings, and children of a same-generation pair. With one
--- root these are all pairs of one generation below the root: 4 * 60 * 60, and
--- none of them missing or extra.
+-- root these are all pairs of one generation below the root: 4 * 60 * 60,
+-- none of them extra or missing.
 with recursive sg(x, y) as (
     select a.child, b.child from par a join par b on a.parent = b.parent
     union
@@ -34,7 +34,20 @@ select count(*) from (
     select x, y from sg
     except
     select a.id, b.id from v a join v b on a.gen = b.gen where a.gen > 0
-) missing_or_extra;
+) extra;
+
+select count(*) from (
+    select a.id, b.id from v a join v b on a.gen = b.gen where a.gen > 0
+    except
+    select x, y from (
+        with recursive sg(x, y) as (
+            select a.child, b.child from par a join par b on a.parent = b.parent
+            union
+            select a.child, b.child from sg join par a on a.parent = sg.x join par b on b.parent = sg.y
+        )
+        select x, y from sg
+    ) found
+) missing;
 
 -- A closure over 2,000 chains of 10 vertices: 18,000 sources of a few
 -- targets each, sparse enough to move to packed keys. 2,000 * 45 pairs.
@@ -57,7 +70,21 @@ select count(*) from (
     except
     select a.result, a.result div 10 * 10 + d.result from generate_series(0, 19999, 1) a, generate_series(0, 9, 1) d
     where a.result div 10 * 10 + d.result > a.result
-) missing_or_extra;
+) extra;
+
+select count(*) from (
+    select a.result, a.result div 10 * 10 + d.result from generate_series(0, 19999, 1) a, generate_series(0, 9, 1) d
+    where a.result div 10 * 10 + d.result > a.result
+    except
+    select s, t from (
+        with recursive reach(s, t) as (
+            select src, dst from e
+            union
+            select reach.s, e.dst from reach join e on e.src = reach.t
+        )
+        select s, t from reach
+    ) found
+) missing;
 
 -- NULL is a value of its own in each column.
 with recursive r(a, b) as (

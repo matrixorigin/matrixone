@@ -886,8 +886,10 @@ func TestStringHashMapCellBytes(t *testing.T) {
 	require.Equal(t, kInitialCellCnt*strCellSize, StringHashMapCellBytes(0))
 	require.Equal(t, kInitialCellCnt*strCellSize, StringHashMapCellBytes(kInitialCellCnt/2))
 	require.Equal(t, 2*kInitialCellCnt*strCellSize, StringHashMapCellBytes(kInitialCellCnt/2+1))
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
 	m := &StringHashMap{}
-	require.NoError(t, m.Init(mpool.MustNewZero()))
+	require.NoError(t, m.Init(mp))
 	defer m.Free()
 	const keys = 5000
 	states := make([][3]uint64, 256)
