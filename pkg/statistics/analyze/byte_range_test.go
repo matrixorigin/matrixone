@@ -117,6 +117,7 @@ func TestByteRangeHalfOpenContract(t *testing.T) {
 		func(d *statsinfo.ByteRangeDistribution) { d.Values = [][]byte{[]byte("z"), []byte("a")} },
 		func(d *statsinfo.ByteRangeDistribution) { d.Values = [][]byte{bytes.Repeat([]byte("x"), 65)} },
 		func(d *statsinfo.ByteRangeDistribution) { d.CompleteSample = true; d.PopulationRows++ },
+		func(d *statsinfo.ByteRangeDistribution) { d.BlockSample = true },
 	} {
 		bad := *d
 		mutate(&bad)
