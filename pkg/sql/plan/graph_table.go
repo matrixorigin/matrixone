@@ -149,18 +149,26 @@ func checkGraphTableSubset(ctx context.Context, g *tree.GraphTable) error {
 	return nil
 }
 
-// graphMaxRepetitions is the largest upper bound of a quantifier, as in Oracle.
+// graphMaxRepetitions is the largest upper bound of a quantifier, as in Oracle,
+// and the largest lower bound of one in a search for shortest paths.
 const graphMaxRepetitions = 10
 
-// checkGraphQuantifier accepts any quantifier in a search for shortest paths,
-// and bounded ones elsewhere. There every number of repetitions is planned as
-// its own branch, so the bound must be known and small.
+// checkGraphQuantifier accepts a quantifier with any upper bound in a search
+// for shortest paths, and bounded ones elsewhere. There every number of
+// repetitions is planned as its own branch, so the bound must be known and
+// small.
+//
+// The search keeps a vertex apart for every number of edges below the lower
+// bound, so the bound sets how many rounds a single cycle can add. It must be
+// small too: cte_max_recursion_depth does not stop the search.
 func checkGraphQuantifier(ctx context.Context, q *tree.GraphQuantifier, shortest bool) error {
 	switch {
 	case q == nil:
 		return nil
 	case q.Max == 0 || (q.Max > 0 && q.Min > q.Max):
 		return moerr.NewInvalidInputf(ctx, "GRAPH_TABLE quantifier %s: the upper bound must be at least 1 and at least the lower bound", tree.String(q, dialect.MYSQL))
+	case shortest && q.Min > graphMaxRepetitions:
+		return moerr.NewNotSupportedf(ctx, "GRAPH_TABLE quantifier %s: the lower bound must be at most %d in ANY SHORTEST", tree.String(q, dialect.MYSQL), graphMaxRepetitions)
 	case shortest:
 		return nil
 	case q.Max < 0:

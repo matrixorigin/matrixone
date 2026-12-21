@@ -110,12 +110,15 @@ select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->*(y)
 set @old_cte_max_recursion_depth = @@session.cte_max_recursion_depth;
 set session cte_max_recursion_depth = 1;
 select * from graph_table(net match p = any shortest (a where a.id in (1, 7))->*(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
+select * from graph_table(net match p = any shortest (a where a.id = 1)->{10,}(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
 with recursive r (n) as (select 1 union all select n + 1 from r where n < 3) select * from r;
 set session cte_max_recursion_depth = @old_cte_max_recursion_depth;
 
 -- rejected by name
 select * from graph_table(net match any shortest (a)->(b) columns (b.id as id));
 select * from graph_table(net match any shortest (a)->*(b)->(c) columns (c.id as id));
+select * from graph_table(net match any shortest (a)->{11,}(b) columns (b.id as id));
+select * from graph_table(net match any shortest (a)->{11,20}(b) columns (b.id as id));
 select * from graph_table(net match any longest (a)->*(b) columns (b.id as id));
 select * from graph_table(net match (a)->*(b) columns (b.id as id));
 

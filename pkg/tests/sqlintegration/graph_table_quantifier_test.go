@@ -459,7 +459,7 @@ func TestGraphTableAnyShortestBeyondRecursionDepth(t *testing.T) {
 			"create property graph g vertex tables (v as v key (id) label v properties (id)) edge tables (e as e key (id) "+
 				"source key (src) references v (id) destination key (dst) references v (id) label e no properties)",
 			"set cte_max_recursion_depth = 5")
-		for quantifier, want := range map[string]string{"*": "9|8", "+": "9|9", "{2,}": "9|10"} {
+		for quantifier, want := range map[string]string{"*": "9|8", "+": "9|9", "{2,}": "9|10", "{10,}": "9|18", "{1,50}": "9|9"} {
 			require.Equal(t, []string{want}, graphRows(t, ctx, conn, "select count(*), max(n) from graph_table(g match p = any shortest (a where a.id = 1)-[is e]->"+
 				quantifier+"(b) columns (path_length(p) as n)) x"), quantifier)
 		}
