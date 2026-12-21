@@ -5,6 +5,15 @@ create sequence rn as bigint increment by 1 start with 1 no cycle;
 select nextval('rn');
 ➤ nextval(rn)[12,65535,0]  𝄀
 1
+create sequence rn_first as bigint increment by 1 start with 1 no cycle;
+set autocommit = 0;
+alter table rn_first rename to rn_first_new;
+not supported: ALTER TABLE RENAME in an active transaction
+select nextval('rn_first');
+➤ nextval(rn_first)[12,65535,0]  𝄀
+1
+rollback;
+set autocommit = 1;
 begin;
 alter table rn rename to rn2;
 -- @regex("^not supported: ALTER TABLE RENAME in an active transaction$", true)

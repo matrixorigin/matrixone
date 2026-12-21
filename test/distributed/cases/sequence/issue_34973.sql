@@ -6,6 +6,15 @@ create sequence rn as bigint increment by 1 start with 1 no cycle;
 
 select nextval('rn');
 
+create sequence rn_first as bigint increment by 1 start with 1 no cycle;
+set autocommit = 0;
+-- The first statement with autocommit disabled must use the same admission rule.
+-- @regex("^not supported: ALTER TABLE RENAME in an active transaction$", true)
+alter table rn_first rename to rn_first_new;
+select nextval('rn_first');
+rollback;
+set autocommit = 1;
+
 begin;
 -- Keep sequence allocation semantics consistent with ALTER SEQUENCE.
 -- @regex("^not supported: ALTER TABLE RENAME in an active transaction$", true)

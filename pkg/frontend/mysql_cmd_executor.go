@@ -5520,7 +5520,7 @@ func authenticateCanExecuteStatementAndPlan(reqCtx context.Context, ses *Session
 	return stats, nil
 }
 
-func bindSessionDatabaseForStatement(ses *Session, defaultDatabase string) func() {
+func bindSessionDatabaseForStatement(ses FeSession, defaultDatabase string) func() {
 	if defaultDatabase == "" || defaultDatabase == ses.GetDatabaseName() {
 		return func() {}
 	}
@@ -5528,10 +5528,9 @@ func bindSessionDatabaseForStatement(ses *Session, defaultDatabase string) func(
 	compilerCtx := ses.GetTxnCompileCtx()
 	currentCompilerDatabase := compilerCtx.GetDatabase()
 	ses.SetDatabaseName(defaultDatabase)
+	compilerCtx.SetDatabase(defaultDatabase)
 	return func() {
 		ses.SetDatabaseName(currentDatabase)
-		// Replanning can bind the compiler to a prepared statement's database
-		// independently of the active session database.
 		compilerCtx.SetDatabase(currentCompilerDatabase)
 	}
 }
@@ -6276,8 +6275,9 @@ func executeStmtWithWorkspace(ses FeSession,
 		return err
 	}
 
-	//in session migration, the txn forced to be autocommit.
-	//then the txn can be committed.
+	// Read autocommit before transaction admission. With autocommit disabled,
+	// the first statement creates the transaction below, so it has no active
+	// transaction yet at the admission point.
 	if execCtx.inMigration {
 		autocommit = true
 	} else {
@@ -6287,6 +6287,18 @@ func executeStmtWithWorkspace(ses FeSession,
 		}
 	}
 
+	if ses.GetTxnHandler().InActiveTxn() || !autocommit {
+		restoreDatabase := bindSessionDatabaseForStatement(ses, effectiveDefaultDatabase)
+		err = canExecuteStatementInUncommittedTransaction(execCtx.reqCtx, ses, effectiveStmt)
+		restoreDatabase()
+		if err != nil {
+			logStatementStatus(execCtx.reqCtx, ses, effectiveStmt, fail, err)
+			return err
+		}
+	}
+
+	//in session migration, the txn forced to be autocommit.
+	//then the txn can be committed.
 	execCtx.txnOpt.autoCommit = autocommit
 	err = ses.GetTxnHandler().Create(execCtx)
 	if err != nil {
@@ -7411,9 +7423,15 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 			                     <- has active transaction
 		*/
 		if ses.GetTxnHandler().InActiveTxn() {
-			err = canExecuteStatementInUncommittedTransaction(execCtx.reqCtx, ses, stmt)
+			restoreDatabase := bindSessionDatabaseForStatement(
+				ses, execCtx.effectiveTxnDefaultDatabase,
+			)
+			err = canExecuteStatementInUncommittedTransaction(
+				execCtx.reqCtx, ses, execCtx.effectiveTxnStatement,
+			)
+			restoreDatabase()
 			if err != nil {
-				logStatementStatus(execCtx.reqCtx, ses, stmt, fail, err)
+				logStatementStatus(execCtx.reqCtx, ses, execCtx.effectiveTxnStatement, fail, err)
 				return err
 			}
 		}

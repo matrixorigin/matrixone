@@ -7788,6 +7788,7 @@ func TestAlterTableRenameAdmissionInUncommittedTransaction(t *testing.T) {
 	require.True(t, allowed)
 	require.NoError(t, err)
 	require.False(t, isAlterTableRename(columnRename.(*tree.AlterTable)))
+
 }
 
 func TestLockTablesSessionState(t *testing.T) {
