@@ -70,6 +70,8 @@ type graphSlotKey struct {
 type graphSlot struct {
 	key  graphSlotKey
 	name string
+	// stored is set when the slot carries the stored value of an ENUM property.
+	stored bool
 }
 
 func (p *graphPatternPlanner) graphElements() []tree.GraphElement {
@@ -292,14 +294,20 @@ func (v graphSlotValues) property(name *tree.UnresolvedName) (tree.Expr, error) 
 	if err != nil {
 		return nil, err
 	}
-	_, known, err := domain.propertyType(v.ctx, key.property)
+	typ, known, err := domain.propertyType(v.ctx, key.property)
 	if err != nil {
 		return nil, err
 	}
 	if !known {
 		return nil, moerr.NewInvalidInputf(v.ctx, "unknown graph property %s", tree.String(name, dialect.MYSQL))
 	}
-	return v.plan.slot(key), nil
+	slot := v.plan.slot(key)
+	// A graph declares one type per property name, so every branch projects
+	// the same ENUM type.
+	if isEnumPlanType(&typ) {
+		v.plan.slots[v.plan.slotIndex[key]].stored = true
+	}
+	return slot, nil
 }
 
 func (v graphSlotValues) propertyExists(variable, property string) (tree.Expr, error) {
@@ -377,6 +385,9 @@ func (plan *graphExprPlan) branchColumns(ctx context.Context, scope graphScope, 
 		default:
 			ref := tree.NewUnresolvedName(tree.NewCStr(slot.key.variable, 1), tree.NewCStr(slot.key.property, 1))
 			expr, err = scope.property(ctx, ref)
+			if column, ok := expr.(*tree.UnresolvedName); ok && slot.stored {
+				expr = &graphStoredColumn{UnresolvedName: column}
+			}
 		}
 		if err != nil {
 			return nil, err
@@ -408,10 +419,24 @@ func (plan *graphExprPlan) outer(union tree.SelectStatement) *tree.SelectClause 
 		return filtered
 	}
 	for _, slot := range plan.slots {
-		filtered.Exprs = append(filtered.Exprs, tree.SelectExpr{Expr: graphColumn(plan.alias, slot.name), As: tree.NewCStr(slot.name, 1)})
+		var column tree.Expr = graphColumn(plan.alias, slot.name)
+		if slot.stored {
+			column = &graphStoredColumn{UnresolvedName: column.(*tree.UnresolvedName)}
+		}
+		filtered.Exprs = append(filtered.Exprs, tree.SelectExpr{Expr: column, As: tree.NewCStr(slot.name, 1)})
 	}
 	filtered.Exprs = append(filtered.Exprs, tree.SelectExpr{Expr: graphRowNumber(), As: tree.NewCStr(plan.matchNumber, 1)})
 	return &tree.SelectClause{From: from(filtered), Exprs: plan.columns}
+}
+
+// storesEnum reports whether a slot carries the stored value of an ENUM.
+func (plan *graphExprPlan) storesEnum() bool {
+	for _, slot := range plan.slots {
+		if slot.stored {
+			return true
+		}
+	}
+	return false
 }
 
 // graphRowNumber is ROW_NUMBER() OVER (), as the parser builds it.

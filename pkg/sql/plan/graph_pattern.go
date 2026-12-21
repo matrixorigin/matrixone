@@ -180,6 +180,12 @@ func (p *graphPatternPlanner) build() (int32, error) {
 		p.query = clause
 	}
 	if p.exprs.deferred {
+		if union, ok := p.query.(*tree.UnionClause); ok && p.exprs.storesEnum() {
+			if p.builder.graphEnumUnions == nil {
+				p.builder.graphEnumUnions = make(map[*tree.UnionClause]struct{})
+			}
+			p.builder.graphEnumUnions[union] = struct{}{}
+		}
 		p.query = p.exprs.outer(p.query)
 	}
 	query := &tree.Select{Select: p.query}

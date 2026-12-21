@@ -47,6 +47,19 @@ func (n *graphKeyColumn) Accept(v tree.Visitor) (tree.Expr, bool) {
 	return v.Exit(node)
 }
 
+// graphStoredColumn reads an ENUM property column as its stored value. A
+// deferred slot projects it this way, so the derived column the outer query
+// reads keeps the ENUM type: the outer query then shows its label and reads its
+// ordinal in numeric contexts, also from a subquery, as for a base-table ENUM.
+type graphStoredColumn struct {
+	*tree.UnresolvedName
+}
+
+func (n *graphStoredColumn) Accept(v tree.Visitor) (tree.Expr, bool) {
+	node, _ := v.Enter(n)
+	return v.Exit(node)
+}
+
 func (t *GraphElementTable) matchesLabels(labels []*tree.CStr) bool {
 	if len(labels) == 0 {
 		return true

@@ -5139,6 +5139,29 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		}
 	}
 
+	// enumTarget is the ENUM domain a UNION ALL column may keep: an INSERT
+	// target's, or for the branches of a GRAPH_TABLE match, the stored ENUM
+	// slot the branches project.
+	_, graphEnumUnion := builder.graphEnumUnions[stmt]
+	enumTarget := func(columnIdx int) *Type {
+		if columnIdx < len(setProjectionTypes) && isEnumPlanType(&setProjectionTypes[columnIdx]) {
+			return &setProjectionTypes[columnIdx]
+		}
+		if !graphEnumUnion {
+			return nil
+		}
+		for i, nodeID := range nodes {
+			if setBranchPureNull[i][columnIdx] {
+				continue
+			}
+			if typ := builder.qry.Nodes[nodeID].ProjectList[columnIdx].Typ; isEnumPlanType(&typ) {
+				return DeepCopyType(&typ)
+			}
+			return nil
+		}
+		return nil
+	}
+
 	// reset all select's return Projection(type cast up)
 	// we use coalesce function's type check&type cast rule
 	for columnIdx, argsType := range projectTypList {
@@ -5147,8 +5170,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		// those ordinals as SMALLINT would lose both the domain and ordinal 0
 		// before the final assignment. Mixed domains and other set operations
 		// keep the ordinary common-type rules.
-		if columnIdx < len(setProjectionTypes) && isEnumPlanType(&setProjectionTypes[columnIdx]) && allUnionAll {
-			target := &setProjectionTypes[columnIdx]
+		if target := enumTarget(columnIdx); target != nil && allUnionAll {
 			matching, hasValue := true, false
 			for i, nodeID := range nodes {
 				if setBranchPureNull[i][columnIdx] {

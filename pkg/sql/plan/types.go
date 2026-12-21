@@ -416,6 +416,9 @@ type QueryBuilder struct {
 	// base tables. A graph is declared over persistent tables, so such a
 	// reference never binds to a session temporary table of the same name.
 	graphScans map[*tree.TableName]struct{}
+	// graphEnumUnions holds the UNION ALLs of GRAPH_TABLE match branches whose
+	// slots carry stored ENUM values; such a union keeps a shared ENUM type.
+	graphEnumUnions map[*tree.UnionClause]struct{}
 	// graphNames holds the binding names of the GRAPH_TABLE factors written
 	// without an alias, assigned per FROM clause.
 	graphNames        map[*tree.AliasedTableExpr]string

@@ -80,6 +80,10 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		expr = makePlan2NullConstExprWithType()
 		expr.Typ = exprImpl.typ
 		expr.Typ.NotNullable = false
+	case *graphStoredColumn:
+		expr, err = b.bindWithRawMySQLSpecialTypes(func() (*Expr, error) {
+			return b.impl.BindExpr(exprImpl.UnresolvedName, depth, isRoot)
+		})
 	case *graphKeyColumn:
 		if expr, err = b.impl.BindExpr(exprImpl.UnresolvedName, depth, isRoot); err == nil && !isSameColumnType(expr.Typ, exprImpl.typ) {
 			expr, err = appendCastBeforeExpr(b.GetContext(), expr, exprImpl.typ)
