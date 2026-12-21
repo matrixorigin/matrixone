@@ -22,7 +22,6 @@ import (
 	"io"
 	"slices"
 	"strings"
-	"sync"
 
 	"encoding/base64"
 
@@ -34,7 +33,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/crt"
@@ -136,22 +134,7 @@ func (r *CsvReader) Open(param *ExternalParam, proc *process.Process) (fileEmpty
 		}
 	}
 	if param.Extern.ExternType == int32(pbplan.ExternType_LOAD) && codec == tree.ZSTD {
-		var interrupt func()
-		switch {
-		case parallel != nil:
-			interrupt = sync.OnceFunc(parallel.interrupt)
-			parallel.interrupt = interrupt
-		case param.Extern.Local && param.Extern.ScanType != tree.INLINE:
-			pipe := proc.GetLoadLocalReader()
-			interrupt = func() { _ = pipe.CloseWithError(context.Canceled) }
-		case param.Extern.ScanType == tree.INFILE:
-			// The unqualified disk path owns a concurrently closeable file.
-			path, parseErr := fileservice.ParsePath(param.Fileparam.Filepath)
-			if parseErr == nil && path.Service == "" {
-				interrupt = func() { _ = baseReader.Close() }
-			}
-		}
-		r.reader = crt.NewZstdLoadReader(baseReader, interrupt)
+		r.reader = crt.NewZstdLoadReader(baseReader)
 	} else {
 		r.reader, err = crt.GetUnCompressReader(proc, param.Extern.CompressType, param.Fileparam.Filepath, baseReader)
 	}

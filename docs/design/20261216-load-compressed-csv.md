@@ -25,25 +25,29 @@ at most 2N MiB of raw chunks plus 1 MiB capture. Parser scratch and output
 vectors retain their existing charges. Decoding and framing may limit
 throughput. Small and network-bound inputs can keep workers off.
 
-For ZSTD LOAD, every live file decoder reserves 2 MiB of fixed scratch
-plus the low-memory history capacity for its effective frame window,
-rounded up to 8 KiB. The capacity follows klauspost/compress v1.19.0
-and must be reviewed when that dependency changes. The reservations share
-the statement and CN memory ceilings with parser scratch and accounted
-vectors. The first data header is checked after parser and lock validation
-and before optional CSV worker admission. If the workers cannot fit, fewer
-workers or the same decoder with the serial parser can continue. A frame
-that grows history must fit the full new allocation alongside the old one.
-That old charge is released at the next frame boundary or on close.
-If the decoder cannot fit, LOAD returns a resource error and rolls back.
-The fixed reservation also applies to a small ZSTD stream with a data frame.
+For ZSTD LOAD, the first non-skippable frame sets the decoder window limit
+for the entire file. A single-segment frame uses its content size with the
+ZSTD minimum window of 1 KiB. The decoder enforces this limit for both
+ordinary and single-segment frames. A later frame requiring a larger window
+fails the statement even if more memory is available.
+
+After parser and lock validation, reserve decoder capacity once before
+admitting optional CSV workers. Allow 2 MiB for scratch and tables plus
+two history buffers, each twice the window rounded up to 8 KiB. A smaller
+window can still replace a live buffer. This conservative allowance covers
+decoder buffers, not process RSS. Empty and skippable-only streams need no
+decoder. The reservation shares the statement and CN ceilings with vectors
+and parser scratch and is released on close. If the decoder cannot fit,
+LOAD returns 3015 and rolls back. Optional workers can fall back to fewer
+workers or serial parsing with the same decoder.
 
 ## Ownership and failure
 
 Capture the accepted LOCAL pipe or a once-closed raw disk reader before
-constructing the decoder. Cancellation interrupts that input even during
-gzip and ZSTD header reads, including serial ZSTD LOAD. A server reader never
-touches a process upload pipe.
+constructing the decoder. The frontend owns LOCAL upload cancellation and
+draining. The existing parallel reader interrupts blocked input during
+worker execution. The ZSTD decoder installs no cancellation callback.
+A server reader never touches a process upload pipe.
 Join cancellation callbacks and producer/workers before decoder cleanup.
 Normal EOF leaves the upload pipe to the frontend. No new transaction,
 retry or publication boundary. The existing ordered consumer propagates

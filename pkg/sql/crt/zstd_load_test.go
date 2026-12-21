@@ -29,7 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const zstdTestFrameCharge = zstdLoadFixedBytes + zstdHistoryPage
+const zstdTestFrameCharge = 2<<20 + 16<<10
 
 func zstdTestProcess(t *testing.T, budget *process.ExecutionResourceBudget, id uint64) (*process.Process, *process.ExecutionResourceGeneration) {
 	t.Helper()
@@ -86,92 +86,82 @@ func requireZstdBudgetError(t *testing.T, err error) {
 	require.ErrorContains(t, err, "Zstd LOAD decoder memory budget exceeded")
 }
 
-func TestZstdLoadHistoryCapacity(t *testing.T) {
+func TestZstdLoadBudgetBoundaries(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		header zstd.Header
-		want   uint64
-		err    error
+		name             string
+		aggregate, query uint64
 	}{
-		{name: "minimum single segment", header: zstd.Header{SingleSegment: true}, want: 2048},
-		{name: "non-single-segment FCS", header: zstd.Header{HasFCS: true, FrameContentSize: 1 << 40, WindowSize: 1024}, want: 2048},
-		{name: "below low-memory boundary", header: zstd.Header{SingleSegment: true, FrameContentSize: (1 << 21) - 2}, want: (1 << 22) - 4},
-		{name: "at low-memory boundary", header: zstd.Header{SingleSegment: true, FrameContentSize: (1 << 21) - 1}, want: (3 << 20) - 2},
-		{name: "maximum", header: zstd.Header{WindowSize: zstd.MaxWindowSize}, want: zstd.MaxWindowSize + (1 << 20) - 1},
-		{name: "oversized window", header: zstd.Header{WindowSize: zstd.MaxWindowSize + 1}, err: zstd.ErrWindowSizeExceeded},
-		{name: "oversized single segment", header: zstd.Header{SingleSegment: true, FrameContentSize: ^uint64(0)}, err: zstd.ErrDecoderSizeExceeded},
-		{name: "unknown dictionary", header: zstd.Header{WindowSize: 1024, DictionaryID: 1}, err: zstd.ErrUnknownDictionary},
+		{"query minus one", 2 * zstdTestFrameCharge, zstdTestFrameCharge - 1},
+		{"CN minus one", zstdTestFrameCharge - 1, zstdTestFrameCharge - 1},
+		{"exact", zstdTestFrameCharge, zstdTestFrameCharge},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := zstdHistoryCapacity(tc.header)
-			require.ErrorIs(t, err, tc.err)
-			require.Equal(t, tc.want, got)
+			budget := process.MustNewExecutionResourceBudget(tc.aggregate, tc.query)
+			proc, gen := zstdTestProcess(t, budget, 1)
+			raw := zstdTestRawFrame(0, "first")
+			src := &zstdTestSource{Reader: bytes.NewReader(raw), maxRead: 2}
+			r := NewZstdLoadReader(src)
+			t.Cleanup(func() { require.NoError(t, r.Close()) })
+			err := r.Start(proc)
+			require.Equal(t, len(raw)-6, src.Len(), "admission must stop at the frame header")
+			if tc.query < zstdTestFrameCharge {
+				requireZstdBudgetError(t, err)
+				require.Zero(t, gen.Used())
+			} else {
+				require.NoError(t, err)
+				require.NoError(t, r.Start(proc))
+				got, err := io.ReadAll(r)
+				require.NoError(t, err)
+				require.Equal(t, "first", string(got))
+				require.EqualValues(t, zstdTestFrameCharge, gen.Used())
+			}
+			require.NoError(t, r.Close())
+			require.Equal(t, 1, src.closes)
+			require.Zero(t, budget.AggregateUsed())
 		})
 	}
 }
 
-func TestZstdLoadBudgetBoundaries(t *testing.T) {
+func TestZstdLoadFirstWindowLimit(t *testing.T) {
+	// A single-segment frame with 1025 bytes of content in one RLE block.
+	single := []byte{0x28, 0xb5, 0x2f, 0xfd, 0x60, 1, 3, 11, 32, 0, 'x'}
 	for _, tc := range []struct {
-		name string
-		cap  uint64
+		name          string
+		first, second []byte
+		charge        uint64
+		limit         bool
 	}{
-		{"first frame minus one", zstdTestFrameCharge - 1},
-		{"first frame exact", zstdTestFrameCharge},
-		{"growth minus one", zstdTestFrameCharge + zstdHistoryPage - 1},
-		{"growth exact", zstdTestFrameCharge + zstdHistoryPage},
+		{"same", zstdTestRawFrame(0, "a"), zstdTestRawFrame(0, "b"), zstdTestFrameCharge, false},
+		// In low-memory mode decreasing the window from 2 MiB to 1.875 MiB
+		// can still replace the history buffer. Both fit the initial charge.
+		{"smaller", zstdTestRawFrame(88, "a"), zstdTestRawFrame(87, "b"), 10 << 20, false},
+		{"larger window", zstdTestRawFrame(0, "a"), zstdTestRawFrame(1, "b"), zstdTestFrameCharge, true},
+		{"larger single segment", zstdTestRawFrame(0, "a"), single, zstdTestFrameCharge, true},
+		{"single segment first", single, zstdTestRawFrame(1, "b"), zstdTestFrameCharge, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			budget := process.MustNewExecutionResourceBudget(tc.cap, tc.cap)
-			proc, gen := zstdTestProcess(t, budget, 1)
-			// Larger, smaller and equal windows all round to one page.
-			first := zstdTestRawFrame(0, "first")
-			second := zstdTestRawFrame(1, "second")
-			third := zstdTestRawFrame(0, "third")
-			fourth := zstdTestRawFrame(1, "fourth")
-			raw := bytes.Join([][]byte{first, second, third, fourth}, nil)
-			src := &zstdTestSource{Reader: bytes.NewReader(raw), maxRead: 2}
-			r := NewZstdLoadReader(src, nil)
-			t.Cleanup(func() { require.NoError(t, r.Close()) })
-			err := r.Start(proc)
-			require.Equal(t, len(raw)-6, src.Len(), "first admission must stop at the frame header")
-			if tc.cap < zstdTestFrameCharge {
-				requireZstdBudgetError(t, err)
-				require.Zero(t, gen.Used())
-				require.Zero(t, budget.AggregateUsed())
-				return
-			}
+			proc, gen := zstdTestProcess(t, process.MustNewExecutionResourceBudget(32<<20, 32<<20), 1)
+			raw := bytes.Join([][]byte{tc.first, tc.second}, nil)
+			control, err := getUnCompressReader(t.Context(), tree.ZSTD, "", io.NopCloser(bytes.NewReader(raw)))
 			require.NoError(t, err)
-			require.EqualValues(t, zstdTestFrameCharge, gen.Used())
-			read := func(want string) {
-				out := make([]byte, len(want))
-				n, err := r.Read(out)
-				require.NoError(t, err)
-				require.Equal(t, len(out), n)
-				require.Equal(t, want, string(out))
-			}
-			read("first")
-			if tc.cap < zstdTestFrameCharge+zstdHistoryPage {
-				n, err := r.Read(make([]byte, 8))
-				require.Zero(t, n)
-				requireZstdBudgetError(t, err)
-				require.Equal(t, len(second)+len(third)+len(fourth)-6, src.Len(), "growth admission must stop at the next header")
-				require.EqualValues(t, zstdTestFrameCharge, gen.Used())
+			defer control.Close()
+			want, err := io.ReadAll(control)
+			require.NoError(t, err)
+			r := NewZstdLoadReader(io.NopCloser(bytes.NewReader(raw)))
+			t.Cleanup(func() { require.NoError(t, r.Close()) })
+			require.NoError(t, r.Start(proc))
+			require.Equal(t, tc.charge, gen.Used())
+			got, err := io.ReadAll(r)
+			if tc.limit {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+				require.ErrorContains(t, err, "first frame's window limit")
 			} else {
-				read("second")
-				require.Equal(t, tc.cap, gen.Used(), "both history allocations remain charged through the frame")
-				read("third")
-				require.EqualValues(t, zstdTestFrameCharge, gen.Used())
-				read("fourth")
-				require.EqualValues(t, zstdTestFrameCharge, gen.Used())
-				require.Equal(t, tc.cap, gen.Peak())
-				n, err := r.Read(make([]byte, 1))
-				require.Zero(t, n)
-				require.ErrorIs(t, err, io.EOF)
+				require.NoError(t, err)
+				require.Equal(t, want, got)
 			}
+			require.Equal(t, tc.charge, gen.Peak())
 			require.NoError(t, r.Close())
-			require.Equal(t, 1, src.closes)
 			require.Zero(t, gen.Used())
-			require.Zero(t, budget.AggregateUsed())
 		})
 	}
 }
@@ -181,7 +171,7 @@ func TestZstdLoadFraming(t *testing.T) {
 	compressed := compressWith(t, tree.ZSTD, []byte(strings.Repeat("compressed,record\n", 200)))
 	skippable := []byte{0x5f, 0x2a, 0x4d, 0x18, 4, 0, 0, 0, 0x28, 0xb5, 0x2f, 0xfd}
 	rle := []byte{0x28, 0xb5, 0x2f, 0xfd, 0, 0, 5<<3 | 3, 0, 0, 'x'}
-	empty := zstdTestRawFrame(0, "")
+	empty := zstdTestRawFrame(16, "")
 	rawFrame := zstdTestRawFrame(0, "raw")
 	corrupt := bytes.Clone(compressed)
 	corrupt[len(corrupt)-1] ^= 1
@@ -211,7 +201,7 @@ func TestZstdLoadFraming(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := bytes.NewReader(tc.input)
-			r := NewZstdLoadReader(&zstdTestSource{Reader: input, maxRead: 1}, nil)
+			r := NewZstdLoadReader(&zstdTestSource{Reader: input, maxRead: 1})
 			t.Cleanup(func() { require.NoError(t, r.Close()) })
 			err := r.Start(proc)
 			var got []byte
@@ -258,7 +248,7 @@ func TestZstdLoadTerminalSourceError(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			src := &zstdTestSource{Reader: bytes.NewReader(tc.data), terminal: sourceErr, closeErr: closeErr}
-			r := NewZstdLoadReader(src, nil)
+			r := NewZstdLoadReader(src)
 			t.Cleanup(func() { _ = r.Close() })
 			var got []byte
 			err := r.Start(proc)
@@ -293,15 +283,15 @@ func TestZstdLoadSharedBudget(t *testing.T) {
 			}
 			require.NoError(t, gen.AcquireAllocationCapacity(accounted))
 			t.Cleanup(func() { gen.ReleaseAllocationCapacity(accounted) })
-			first := NewZstdLoadReader(io.NopCloser(bytes.NewReader(zstdTestRawFrame(0, "row"))), nil)
+			first := NewZstdLoadReader(io.NopCloser(bytes.NewReader(zstdTestRawFrame(0, "row"))))
 			t.Cleanup(func() { require.NoError(t, first.Close()) })
 			require.NoError(t, first.Start(proc))
-			second := NewZstdLoadReader(io.NopCloser(bytes.NewReader(zstdTestRawFrame(0, "row"))), nil)
+			second := NewZstdLoadReader(io.NopCloser(bytes.NewReader(zstdTestRawFrame(0, "row"))))
 			t.Cleanup(func() { require.NoError(t, second.Close()) })
 			requireZstdBudgetError(t, second.Start(child))
 			require.EqualValues(t, accounted+zstdTestFrameCharge, budget.AggregateUsed())
 			require.NoError(t, first.Close())
-			reopened := NewZstdLoadReader(io.NopCloser(bytes.NewReader(zstdTestRawFrame(0, "row"))), nil)
+			reopened := NewZstdLoadReader(io.NopCloser(bytes.NewReader(zstdTestRawFrame(0, "row"))))
 			t.Cleanup(func() { require.NoError(t, reopened.Close()) })
 			require.NoError(t, reopened.Start(child))
 			require.EqualValues(t, accounted+zstdTestFrameCharge, budget.AggregateUsed())
@@ -313,7 +303,7 @@ func TestZstdLoadSharedBudget(t *testing.T) {
 			start := make(chan struct{})
 			result := make(chan error, 2)
 			for _, contender := range []*process.Process{proc, child} {
-				reader := NewZstdLoadReader(io.NopCloser(bytes.NewReader(zstdTestRawFrame(0, "row"))), nil)
+				reader := NewZstdLoadReader(io.NopCloser(bytes.NewReader(zstdTestRawFrame(0, "row"))))
 				t.Cleanup(func() { require.NoError(t, reader.Close()) })
 				go func() {
 					<-start
@@ -333,56 +323,31 @@ func TestZstdLoadSharedBudget(t *testing.T) {
 }
 
 func TestZstdLoadCancelAroundAdmission(t *testing.T) {
-	for _, phase := range []string{"first header", "before growth", "after growth success", "after growth refusal"} {
+	for _, phase := range []string{"first header", "after admission"} {
 		t.Run(phase, func(t *testing.T) {
-			capacity := uint64(2 * zstdTestFrameCharge)
-			if phase == "after growth refusal" {
-				capacity = zstdTestFrameCharge
-			}
-			budget := process.MustNewExecutionResourceBudget(capacity, capacity)
-			proc, gen := zstdTestProcess(t, budget, 1)
+			proc, gen := zstdTestProcess(t, process.MustNewExecutionResourceBudget(8<<20, 8<<20), 1)
 			ctx, cancel := context.WithCancel(proc.Ctx)
 			defer cancel()
 			proc.Ctx = ctx
-
-			first := zstdTestRawFrame(0, "one")
-			second := zstdTestRawFrame(8, "two")
-			src := &zstdTestSource{Reader: bytes.NewReader(append(bytes.Clone(first), second...))}
+			frame := zstdTestRawFrame(0, "one")
+			src := &zstdTestSource{Reader: bytes.NewReader(frame), onEnd: cancel}
 			if phase == "first header" {
-				src.Reader.Reset(first[:6])
-				src.onEnd = cancel
-			} else if phase == "before growth" {
-				src.Reader.Reset(append(bytes.Clone(first), second[:6]...))
-				src.onEnd = cancel
+				src.Reader.Reset(frame[:6])
 			}
-			r := NewZstdLoadReader(src, nil)
+			r := NewZstdLoadReader(src)
 			t.Cleanup(func() { require.NoError(t, r.Close()) })
 			err := r.Start(proc)
 			if phase == "first header" {
 				require.ErrorIs(t, err, context.Canceled)
-				require.Zero(t, budget.AggregateUsed())
-				return
+				require.Zero(t, gen.Used())
+			} else {
+				require.NoError(t, err)
+				_, err = r.Read(make([]byte, 3))
+				require.ErrorIs(t, err, context.Canceled)
+				require.EqualValues(t, zstdTestFrameCharge, gen.Used())
 			}
-			require.NoError(t, err)
-			admit := r.input.admit
-			called := false
-			r.input.admit = func(bytes uint64) (*process.ExecutionTransientMemoryReservation, error) {
-				called = true
-				token, err := admit(bytes)
-				cancel()
-				return token, err
-			}
-			got := make([]byte, 3)
-			_, err = r.Read(got)
-			require.NoError(t, err)
-			require.Equal(t, "one", string(got))
-			_, err = r.Read(got)
-			require.ErrorIs(t, err, context.Canceled)
-			require.Equal(t, phase != "before growth", called)
-			require.EqualValues(t, zstdTestFrameCharge, gen.Used())
 			require.NoError(t, r.Close())
 			require.Zero(t, gen.Used())
-			require.Zero(t, budget.AggregateUsed())
 		})
 	}
 }

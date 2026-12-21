@@ -185,6 +185,14 @@ func TestCompressedCSVReplayAndErrors(t *testing.T) {
 					}
 				}
 			}
+			if codec == tree.ZSTD {
+				// The wide second frame needs a larger window than the short first one.
+				_, err := read(data)
+				require.ErrorContains(t, err, "first frame's window limit")
+				require.Equal(t, before, budget.Used())
+				// Set an 8 MiB window so replay and checksum handling remain reachable.
+				data = append(zstdCSVTestRawFrame(104, ""), data...)
+			}
 			n, err := read(data)
 			require.NoError(t, err)
 			require.Equal(t, 2*OneBatchMaxRow+3, n)
@@ -201,7 +209,7 @@ func TestCompressedCSVReplayAndErrors(t *testing.T) {
 
 func TestCompressedCSVCancel(t *testing.T) {
 	enableCSVTestWorkers(t)
-	for _, phase := range []string{"gzip-header", "zstd-header-serial", tree.GZIP, tree.ZSTD} {
+	for _, phase := range []string{"gzip-header", tree.GZIP, tree.ZSTD} {
 		t.Run(phase, func(t *testing.T) {
 			proc := localCSVTestProcess(t)
 			defer proc.Free()
@@ -216,9 +224,6 @@ func TestCompressedCSVCancel(t *testing.T) {
 			p.Extern.CompressType = phase
 			if phase == "gzip-header" {
 				p.Extern.CompressType = tree.GZIP
-			} else if phase == "zstd-header-serial" {
-				p.Extern.CompressType = tree.ZSTD
-				proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return int64(0), nil })
 			}
 			r, err := NewCsvReader(p, proc)
 			require.NoError(t, err)
@@ -230,23 +235,6 @@ func TestCompressedCSVCancel(t *testing.T) {
 				require.NoError(t, err)
 				cancel()
 				require.Error(t, <-done)
-				return
-			}
-			if phase == "zstd-header-serial" {
-				empty, err := r.Open(p, proc)
-				require.NoError(t, err)
-				require.False(t, empty)
-				require.Nil(t, r.parallel)
-				b := localCSVTestBatch(proc)
-				defer b.Clean(proc.Mp())
-				go func() { _, e := r.ReadBatch(ctx, b, proc, nil); done <- e }()
-				written := make(chan error, 1)
-				go func() { _, e := pw.Write([]byte{0x28}); written <- e }()
-				require.NoError(t, awaitCompressedCSVResult(t, written))
-				cancel()
-				require.ErrorIs(t, awaitCompressedCSVResult(t, done), context.Canceled)
-				require.NoError(t, r.Close())
-				require.Zero(t, proc.ExecutionResourceSnapshot().Used)
 				return
 			}
 			// Supply a complete member and withhold transport EOF. The
@@ -383,7 +371,7 @@ func TestZstdCSVFirstReadOrder(t *testing.T) {
 	}
 }
 
-func TestZstdCSVLateBudgetError(t *testing.T) {
+func TestZstdCSVLateWindowError(t *testing.T) {
 	enableCSVTestWorkers(t)
 	for _, earlyStop := range []bool{false, true} {
 		name := "late rejection"
@@ -397,8 +385,8 @@ func TestZstdCSVLateBudgetError(t *testing.T) {
 			t.Cleanup(cancel)
 			proc.Ctx = ctx
 			// Two workers and a 128 KiB-window frame fit. Its successor's
-			// 2 MiB window cannot fit alongside the live worker reservation.
-			const capacity = (396+2)*localCSVChunkLimit + 256<<10
+			// 2 MiB window exceeds the limit set by the first frame.
+			const capacity = (396+2)*localCSVChunkLimit + 512<<10
 			// Retain an accounted allocation alongside the reader so that the
 			// test can distinguish its cleanup from unrelated query memory.
 			const accounted = 4096
@@ -462,10 +450,8 @@ func TestZstdCSVLateBudgetError(t *testing.T) {
 					result, err = arg.Call(proc)
 					require.NotEqual(t, vm.ExecStop, result.Status)
 				}
-				var sqlErr *moerr.Error
-				require.ErrorAs(t, err, &sqlErr)
-				require.Equal(t, uint16(3015), sqlErr.MySQLCode())
-				require.ErrorContains(t, err, "Zstd LOAD decoder memory budget exceeded")
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+				require.ErrorContains(t, err, "first frame's window limit")
 				require.NoError(t, awaitCompressedCSVResult(t, written))
 			}
 			require.EqualValues(t, accounted, gen.Used())
@@ -476,7 +462,7 @@ func TestZstdCSVLateBudgetError(t *testing.T) {
 func TestZstdCSVWorkerBudgetBoundary(t *testing.T) {
 	enableCSVTestWorkers(t)
 	const workerCharge = 396 * localCSVChunkLimit
-	const decoderCharge = 2<<20 + 8<<10
+	const decoderCharge = 2<<20 + 16<<10
 	const accounted = 4096
 	for _, workers := range []bool{false, true} {
 		name, capacity := "serial fallback", uint64(workerCharge+decoderCharge+accounted-1)
