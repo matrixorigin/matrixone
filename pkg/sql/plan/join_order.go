@@ -38,6 +38,9 @@ type joinVertex struct {
 	parent              int32
 	selectivityOnParent float64
 	joined              bool
+	// deferred lists dimensions of this vertex that are joined after it has
+	// joined its parent, rather than in its own subtree.
+	deferred []int32
 }
 
 func (builder *QueryBuilder) pushdownSemiAntiJoins(nodeID int32) int32 {
@@ -267,6 +270,7 @@ func (builder *QueryBuilder) determineJoinOrder(nodeID int32) int32 {
 	conds = append(conds, newConds...)
 	leaves, conds = builder.joinRecursiveStep(leaves, conds)
 	vertices := builder.getJoinGraph(leaves, conds)
+	builder.deferUnselectiveDimensions(vertices, conds)
 
 	subTrees := make([]*plan.Node, 0, len(leaves))
 	for i, vertex := range vertices {
@@ -578,6 +582,59 @@ func (builder *QueryBuilder) getJoinGraph(leaves []*plan.Node, conds []*plan.Exp
 	return vertices
 }
 
+// deferUnselectiveDimensions picks dimensions to join after their fact has
+// joined its own parent. A subtree is built before it joins its parent, so a
+// dimension of a dimension is joined with every row of that dimension. When the
+// parent is much smaller than the dimension's distinct join keys, joining the
+// parent first keeps few of the dimension's rows; a sub-dimension that filters
+// nothing then costs less joined afterwards. One that filters is still joined
+// first, since it may reduce the dimension more.
+func (builder *QueryBuilder) deferUnselectiveDimensions(vertices []*joinVertex, conds []*plan.Expr) {
+	tag2Vert := make(map[int32]int32)
+	for i, vertex := range vertices {
+		for _, tag := range builder.enumerateTags(vertex.node.NodeId) {
+			tag2Vert[tag] = int32(i)
+		}
+	}
+	// The most distinct values a dimension has among the keys joining its parent.
+	keyNdv := make(map[int32]float64)
+	for _, cond := range conds {
+		ok, leftCol, rightCol := checkStrictJoinPred(cond)
+		if !ok {
+			continue
+		}
+		left, okLeft := tag2Vert[leftCol.RelPos]
+		right, okRight := tag2Vert[rightCol.RelPos]
+		if !okLeft || !okRight {
+			continue
+		}
+		args := cond.GetF().Args
+		if vertices[left].parent == right {
+			keyNdv[left] = max(keyNdv[left], getExprNdv(args[0], builder))
+		} else if vertices[right].parent == left {
+			keyNdv[right] = max(keyNdv[right], getExprNdv(args[1], builder))
+		}
+	}
+
+	for _, dimension := range slices.Sorted(maps.Keys(keyNdv)) {
+		vertex := vertices[dimension]
+		parentRows := vertices[vertex.parent].node.Stats.Outcnt
+		if parentRows*10 >= keyNdv[dimension] {
+			continue
+		}
+		for _, child := range slices.Sorted(maps.Keys(vertex.children)) {
+			selectivity := vertices[child].selectivityOnParent
+			if selectivity < 0 {
+				selectivity = vertices[child].node.Stats.Selectivity
+			}
+			if selectivity >= 0.99 && !findSelectivityInChildren(child, vertices) &&
+				vertices[child].node.Stats.Outcnt > parentRows*10 {
+				vertex.deferred = append(vertex.deferred, child)
+			}
+		}
+	}
+}
+
 // atMostOneRow reports whether a node provably produces at most one row: an
 // aggregate without grouping keys, read through nodes that only drop or keep
 // rows. Such a relation is unique on every column, so joining it on an
@@ -793,7 +850,7 @@ func (builder *QueryBuilder) buildSubJoinTree(vertices []*joinVertex, vid int32,
 	dimensions := make([]*joinVertex, 0, len(vertex.children))
 	// Equal dimensions, such as scans of one table, keep the order of the query.
 	for _, child := range slices.Sorted(maps.Keys(vertex.children)) {
-		if vertices[child].joined {
+		if vertices[child].joined || slices.Contains(vertex.deferred, child) {
 			continue
 		}
 		conds = builder.buildSubJoinTree(vertices, child, conds)
@@ -802,12 +859,18 @@ func (builder *QueryBuilder) buildSubJoinTree(vertices []*joinVertex, vid int32,
 	slices.SortStableFunc(dimensions, compareJoinVertexStats)
 
 	for _, child := range dimensions {
-
-		children := []int32{vertex.node.NodeId, child.node.NodeId}
 		var nodeID int32
-		nodeID, conds = builder.appendOrderedJoin(children, conds)
-
+		nodeID, conds = builder.appendOrderedJoin([]int32{vertex.node.NodeId, child.node.NodeId}, conds)
 		vertex.node = builder.qry.Nodes[nodeID]
+
+		for _, deferred := range child.deferred {
+			if vertices[deferred].joined {
+				continue
+			}
+			conds = builder.buildSubJoinTree(vertices, deferred, conds)
+			nodeID, conds = builder.appendOrderedJoin([]int32{vertex.node.NodeId, vertices[deferred].node.NodeId}, conds)
+			vertex.node = builder.qry.Nodes[nodeID]
+		}
 	}
 	return conds
 }

@@ -2255,6 +2255,107 @@ func (builder *QueryBuilder) uniqueKeyRowBound(nodeID int32) float64 {
 	return rows
 }
 
+// fewKeysJoinRows bounds an INNER join whose smaller input has far fewer rows
+// than the larger input has distinct join keys: each row of the smaller input
+// matches only the rows that share its key, |L|*|R|/NDV(key) rows in all. The
+// general estimate divides by the smaller input's rows instead, as if its keys
+// covered the larger input's, and keeps nearly all of the larger input.
+//
+// The bound is only as good as the smaller input's row count, so it applies
+// only when a literal LIMIT caps that count. An estimated count can be far too
+// small (a selective filter, a chain of joins), and the bound would carry the
+// error to every join above it.
+//
+// DML plans keep the general estimate: index maintenance sizes its own key
+// filters from it.
+func fewKeysJoinRows(node *plan.Node, builder *QueryBuilder, leftStats, rightStats *plan.Stats) float64 {
+	if builder.qry.StmtType != plan.Query_SELECT {
+		return math.Inf(1)
+	}
+	large, small := 0, 1
+	if leftStats.Outcnt < rightStats.Outcnt {
+		large, small = 1, 0
+	}
+	if !limitCapsRows(node.Children[small], builder) {
+		return math.Inf(1)
+	}
+	stats := [2]*plan.Stats{leftStats, rightStats}
+	largeRows, smallRows := stats[large].Outcnt, stats[small].Outcnt
+	largeTags := make(map[int32]bool)
+	for _, tag := range builder.enumerateTags(node.Children[large]) {
+		largeTags[tag] = true
+	}
+	ndv := 0.0
+	for _, pred := range node.OnList {
+		f := pred.GetF()
+		if f == nil || len(f.Args) != 2 || !IsEqualFunc(f.Func.GetObj()) {
+			continue
+		}
+		for _, arg := range f.Args {
+			if containsOnlyTags(arg, largeTags) {
+				ndv = math.Max(ndv, math.Min(getExprNdv(arg, builder), largeRows))
+			}
+		}
+	}
+	if smallRows < 1 || ndv < smallRows*10 {
+		return math.Inf(1)
+	}
+	return largeRows * smallRows / ndv
+}
+
+// limitCapsRows reports whether a literal LIMIT caps the rows of the subtree
+// at nodeID: the LIMIT is on the subtree's root or below it through nodes that
+// never add rows. An INNER join that reads a table scan by a complete unique
+// key is one: each row of its other input matches at most one scan row.
+func limitCapsRows(nodeID int32, builder *QueryBuilder) bool {
+	for {
+		node := builder.qry.Nodes[nodeID]
+		if node.Limit != nil {
+			if _, ok := literalUint64ForStats(node.Limit, builder); ok {
+				return true
+			}
+		}
+		switch node.NodeType {
+		case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_SORT:
+			if len(node.Children) != 1 {
+				return false
+			}
+			nodeID = node.Children[0]
+		case plan.Node_JOIN:
+			next, ok := uniqueScanJoinInput(node, builder)
+			if !ok {
+				return false
+			}
+			nodeID = next
+		default:
+			return false
+		}
+	}
+}
+
+// uniqueScanJoinInput returns the input of an INNER join whose other input is
+// a table scan read by a complete unique key.
+func uniqueScanJoinInput(node *plan.Node, builder *QueryBuilder) (int32, bool) {
+	if node.JoinType != plan.Node_INNER || len(node.Children) != 2 {
+		return 0, false
+	}
+	keys := make(map[int32][]int32, 2)
+	for _, condition := range node.OnList {
+		if ok, first, second := checkStrictJoinPred(condition); ok {
+			keys[first.RelPos] = append(keys[first.RelPos], first.ColPos)
+			keys[second.RelPos] = append(keys[second.RelPos], second.ColPos)
+		}
+	}
+	for i, childID := range node.Children {
+		scan := builder.qry.Nodes[childID]
+		if scan.NodeType == plan.Node_TABLE_SCAN && scan.TableDef != nil && len(scan.BindingTags) > 0 &&
+			scanUniqueOn(scan, keys[scan.BindingTags[0]]) {
+			return node.Children[1-i], true
+		}
+	}
+	return 0, false
+}
+
 // residualInequalityBuildCapacityBound separates join-order cardinality from the
 // capacity envelope used to select a spillable hash-build topology. Residual
 // inequality filters currently use a heuristic 5% selectivity, but != and <>
@@ -2375,6 +2476,7 @@ func ReCalcNodeStats(nodeID int32, builder *QueryBuilder, recursive bool, leafNo
 				if rows, ok := singleRowEquiJoinRows(node, builder, leftStats, rightStats); ok {
 					outcnt = math.Min(outcnt, rows)
 				}
+				outcnt = math.Min(outcnt, fewKeysJoinRows(node, builder, leftStats, rightStats))
 			}
 			if exact, ok := estimateExactJoinRows(node, builder); ok {
 				outcnt = exact

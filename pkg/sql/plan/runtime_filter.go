@@ -502,6 +502,48 @@ func (builder *QueryBuilder) makeSerializedExactRuntimeFilterPair(
 	return probeSpec, buildSpec, true
 }
 
+// runtimeFilterOnCompositeKey reports whether a join's keys are the columns of
+// the probe scan's composite primary key, so they can filter it as that key.
+func runtimeFilterOnCompositeKey(scan *plan.Node, probeExprs []*plan.Expr) bool {
+	tableDef := scan.TableDef
+	if tableDef == nil || tableDef.Pkey == nil || len(scan.BindingTags) == 0 ||
+		tableDef.Pkey.PkeyColName != catalog.CPrimaryKeyColName ||
+		len(tableDef.Pkey.Names) != len(probeExprs) {
+		return false
+	}
+	for _, expr := range probeExprs {
+		col := serializedRuntimeFilterComponentCol(expr)
+		if col == nil || col.RelPos != scan.BindingTags[0] || col.ColPos < 0 || int(col.ColPos) >= len(tableDef.Cols) ||
+			!slices.Contains(tableDef.Pkey.Names, tableDef.Cols[col.ColPos].Name) {
+			return false
+		}
+	}
+	return true
+}
+
+// runtimeFilterKeySlot picks the one join key that filters a scan when the keys
+// together are not its primary key: a column the scan is sorted on first, else
+// the first key that is a column of the scan. It returns -1 if there is none.
+func runtimeFilterKeySlot(scan *plan.Node, probeExprs []*plan.Expr) int {
+	if scan.TableDef == nil || len(scan.BindingTags) == 0 {
+		return -1
+	}
+	slot := -1
+	for i, expr := range probeExprs {
+		col := expr.GetCol()
+		if col == nil || col.RelPos != scan.BindingTags[0] {
+			continue
+		}
+		if sqlutil.GetSortOrder(scan.TableDef, col.ColPos) == 0 {
+			return i
+		}
+		if slot < 0 {
+			slot = i
+		}
+	}
+	return slot
+}
+
 func (builder *QueryBuilder) generateRuntimeFilters(nodeID int32) {
 	point := &pointRuntimeFilterContext{root: nodeID}
 	builder.generateRuntimeFiltersInTree(nodeID, newDeepRuntimeFilterTree(builder.qry, nodeID), point)
@@ -634,6 +676,23 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 	if probeExprs == nil {
 		return
 	}
+
+	// The build side's key slot that a single-key filter reads.
+	buildSlot := 0
+	if !deep && len(probeExprs) > 1 && !runtimeFilterOnCompositeKey(leftChild, probeExprs) {
+		// A probe row whose value of one key is missing from the build side
+		// cannot match all keys, so one key still filters soundly. DML keeps
+		// its own index-maintenance filters.
+		if builder.qry.StmtType != plan.Query_SELECT {
+			return
+		}
+		buildSlot = runtimeFilterKeySlot(leftChild, probeExprs)
+		if buildSlot < 0 {
+			return
+		}
+		probeExprs = probeExprs[buildSlot : buildSlot+1]
+		buildExprs = buildExprs[buildSlot : buildSlot+1]
+	}
 	if deep {
 		if len(probeExprs) != 1 || probeExprs[0].GetCol() == nil || buildExprs[0].GetCol() == nil {
 			return
@@ -658,11 +717,6 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 
 	if len(probeExprs) > 1 {
 		tableDef := leftChild.TableDef
-		if tableDef == nil || tableDef.Pkey == nil || len(leftChild.BindingTags) == 0 ||
-			tableDef.Pkey.PkeyColName != catalog.CPrimaryKeyColName ||
-			len(tableDef.Pkey.Names) != len(probeExprs) {
-			return
-		}
 		cpkeyPos, ok := tableDef.Name2ColIndex[catalog.CPrimaryKeyColName]
 		if !ok || cpkeyPos < 0 || int(cpkeyPos) >= len(tableDef.Cols) {
 			return
@@ -877,7 +931,7 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 			Expr: &plan.Expr_Col{
 				Col: &plan.ColRef{
 					RelPos: -1,
-					ColPos: 0,
+					ColPos: int32(buildSlot),
 				},
 			},
 		}
