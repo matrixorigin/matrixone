@@ -3083,10 +3083,27 @@ func TestMarkAllActiveTxnAbortedRetainsLatestObservation(t *testing.T) {
 	require.Equal(t, latest, c.atomic.latestAbortObservation.Load().at)
 }
 
-func TestAbortWorkerPreservesObservationTimestamp(t *testing.T) {
+func TestAbortWorkerUsesObservationTimestampForActiveTxnCutoff(t *testing.T) {
 	RunTxnTests(func(tc TxnClient, _ rpc.TxnSender) {
 		client := tc.(*txnClient)
-		observedAt := time.Now().Add(-time.Second)
+		oldTxn, err := client.New(context.Background(), timestamp.Timestamp{})
+		require.NoError(t, err)
+		oldOp := oldTxn.(*txnOperator)
+		defer func() { require.NoError(t, oldTxn.Rollback(context.Background())) }()
+
+		observedAt := oldOp.reset.createAt.Add(time.Nanosecond)
+		newTxn, err := client.New(context.Background(), timestamp.Timestamp{})
+		require.NoError(t, err)
+		defer func() { require.NoError(t, newTxn.Rollback(context.Background())) }()
+		newOp := newTxn.(*txnOperator)
+		require.True(t, oldOp.reset.createAt.Before(observedAt))
+		require.True(t, newOp.reset.createAt.After(observedAt))
+
+		// Hold the old transaction's shard so the worker cannot finish before
+		// the test observes its barrier. This makes the worker execution, rather
+		// than the shared observation pointer, the synchronization point.
+		shard := client.getActiveTxnShard(string(oldOp.reset.txnID))
+		shard.Lock()
 		reason := moerr.NewCannotCommitOnInvalidCNNoCtx()
 		client.atomic.latestAbortObservation.Store(&abortObservation{
 			at:  observedAt,
@@ -3094,10 +3111,23 @@ func TestAbortWorkerPreservesObservationTimestamp(t *testing.T) {
 		})
 		client.markAllActiveTxnAborted(abortObservation{at: observedAt, err: reason})
 
+		// The worker must consume the wakeup and reach its scan before the
+		// cutoff assertions below. Merely reading latestAbortObservation can
+		// succeed before the worker runs.
 		require.Eventually(t, func() bool {
-			observation := client.atomic.latestAbortObservation.Load()
-			return observation != nil && observation.at.Equal(observedAt)
-		}, time.Second, time.Millisecond)
+			client.mu.RLock()
+			defer client.mu.RUnlock()
+			return client.mu.waitMarkAllActiveAbortedC != nil
+		}, 5*time.Second, 10*time.Millisecond)
+		shard.Unlock()
+		require.Eventually(t, func() bool {
+			client.mu.RLock()
+			defer client.mu.RUnlock()
+			return client.mu.waitMarkAllActiveAbortedC == nil
+		}, 5*time.Second, 10*time.Millisecond)
+
+		require.True(t, txnMarkedAborted(oldOp))
+		require.False(t, txnMarkedAborted(newOp))
 	})
 }
 
