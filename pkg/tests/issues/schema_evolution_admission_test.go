@@ -1277,6 +1277,7 @@ func TestQueryPublicationLockGroupAndOrder(t *testing.T) {
 		execSQLRequire(t, ctx, tenantCN0, "create database qp_db")
 		execSQLRequire(t, ctx, tenantCN0, "create table qp_db.z_src (id int primary key, v int)")
 		execSQLRequire(t, ctx, tenantCN0, "create table qp_db.a_src (id int primary key, v int)")
+		waitForAuthCatalogReplay(t, ctx, cluster)
 
 		tenantASrcKey := encodeMoTablesLockKey(tenantID, "qp_db", "a_src")
 		admissionKey := encodeMoTablesLockKey(catalog.System_Account, catalog.MO_CATALOG, catalog.MO_PUBS)
@@ -1339,9 +1340,12 @@ func TestQueryPublicationLockGroupAndOrder(t *testing.T) {
 
 			// After DROP TABLE, ACCOUNT ADD is rejected while pure revocation (ACCOUNT DROP) still succeeds.
 			execSQLRequire(t, ctx, tenantCN0, "drop table qp_db.a_src")
+			waitForAuthCatalogReplay(t, ctx, cluster)
 			_, err = tenantCN1.ExecContext(ctx, "alter publication qp_pub account add qp_lock_sub3")
 			require.ErrorContains(t, err, "query publication result qp_pub is unavailable")
 			execSQLRequire(t, ctx, tenantCN1, "alter publication qp_pub account drop qp_lock_sub2")
+			// CN0 must observe CN1's revocation before taking the catalog snapshot.
+			waitForAuthCatalogReplay(t, ctx, cluster)
 
 			var accountList string
 			require.NoError(t, sysCN0.QueryRowContext(ctx,
