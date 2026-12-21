@@ -10,6 +10,7 @@ complete SQL string, so substitutions must respect SQL lexical boundaries.
 import json
 import math
 import re
+import sys
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from uuid import UUID
@@ -124,6 +125,39 @@ def sql_object_name(name, qualified=False, force=False):
     return '.'.join(sql_identifier(part, force=force) for part in identifier_parts(name, qualified))
 
 
+def _datetime_text(value):
+    # pandas is optional. Its Timestamp stores nanoseconds outside the
+    # datetime fields, and NaT's underlying datetime is year one.
+    if type(value) is not datetime:
+        pd = sys.modules.get('pandas')
+        if value is getattr(pd, 'NaT', None):
+            raise ValueError('NaT is not a SQL datetime. Use None for SQL NULL.')
+        timestamp = getattr(pd, 'Timestamp', None)
+        if timestamp is not None and isinstance(value, timestamp):
+            return timestamp.isoformat(value, sep=' ')
+    return datetime.isoformat(value, ' ')
+
+
+def _timedelta_text(value):
+    # Combine the signed duration before taking its magnitude. For -1 ns
+    # pandas stores -1 microsecond and a positive remainder of 999 ns.
+    total_us = (value.days * 86400 + value.seconds) * 1_000_000 + value.microseconds
+    nanos = 0
+    if type(value) is not timedelta:
+        duration = getattr(sys.modules.get('pandas'), 'Timedelta', None)
+        if duration is not None and isinstance(value, duration):
+            nanos = value.nanoseconds
+    total_ns = total_us * 1000 + nanos
+    sign = '-' if total_ns < 0 else ''
+    seconds, fraction = divmod(abs(total_ns), 1_000_000_000)
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    text = f'{sign}{hours}:{minutes:02d}:{seconds:02d}'
+    if fraction:
+        text += f'.{fraction:09d}' if nanos else f'.{fraction // 1000:06d}'
+    return text
+
+
 def sql_literal(value):
     if value is None:
         return 'NULL'
@@ -160,16 +194,7 @@ def sql_literal(value):
     if isinstance(value, (bytes, bytearray, memoryview)):
         return "X'%s'" % bytes(value).hex()
     if isinstance(value, timedelta):
-        # Use signed microseconds: normalized negative days and fractions must
-        # not become complemented fields, rounded floats, or wrapped hours.
-        total_us = (value.days * 86400 + value.seconds) * 1_000_000 + value.microseconds
-        sign = '-' if total_us < 0 else ''
-        seconds, micros = divmod(abs(total_us), 1_000_000)
-        hours, seconds = divmod(seconds, 3600)
-        minutes, seconds = divmod(seconds, 60)
-        value = f'{sign}{hours}:{minutes:02d}:{seconds:02d}'
-        if micros:
-            value += f'.{micros:06d}'
+        value = _timedelta_text(value)
     elif isinstance(value, dict):
         value = json.dumps(value, default=_json_scalar, allow_nan=False)
     elif isinstance(value, (list, tuple)):
@@ -177,7 +202,7 @@ def sql_literal(value):
     # Call the base encoders directly. A display override can produce a
     # different, valid key. datetime must precede its base class date.
     elif isinstance(value, datetime):
-        value = datetime.isoformat(value, ' ')
+        value = _datetime_text(value)
     elif isinstance(value, date):
         value = date.isoformat(value)
     elif isinstance(value, time):

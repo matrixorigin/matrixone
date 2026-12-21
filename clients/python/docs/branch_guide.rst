@@ -278,6 +278,11 @@ a backslash and a dollar sign cannot be represented safely and is rejected.
 
 Use ``await async_client.branch.pick(...)`` with the asynchronous client.
 
+For pandas inputs, the SDK rejects ``NaT`` before sending the statement.
+It preserves the fractional seconds of ``Timestamp`` and ``Timedelta``
+values, including nanoseconds. MatrixOne converts the literal to the
+precision of the source primary key.
+
 .. warning::
 
    MatrixOne determines which rows match. SKIP keeps existing destination
