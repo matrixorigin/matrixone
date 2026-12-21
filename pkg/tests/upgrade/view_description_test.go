@@ -699,7 +699,14 @@ func testViewColumnsUpgradeRollback(t *testing.T, ctx context.Context, sqlExecut
 func TestViewDescriptionSubscription(t *testing.T) {
 	embed.RunSingleCNBaseClusterTests(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-		defer cancel()
+		defer func() { cancel() }()
+		// Every phase owns its execution budget: a slow runner needs longer than
+		// one budget for all of them. Connections and prepared statements stay
+		// open across the phases.
+		nextPhase := func() {
+			cancel()
+			ctx, cancel = context.WithTimeout(context.Background(), 90*time.Second)
+		}
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		port := cn.GetServiceConfig().CN.Frontend.Port
@@ -850,6 +857,7 @@ func TestViewDescriptionSubscription(t *testing.T) {
 		require.Equal(t, "", publisherTable[3].charset, "binary-family columns render NULL charset in information_schema (#31160)")
 		require.Equal(t, "", publisherTable[3].collation, "binary-family columns render NULL collation in information_schema (#31160)")
 
+		nextPhase() // upgrades of the COLUMNS view
 		testViewColumnsUpgradeRollback(t, ctx, sqlExecutor, tenantID, sysview.InformationSchemaColumnsV58DDL())
 		checkHistoricalColumnsWidth := func() {
 			t.Helper()
@@ -876,6 +884,7 @@ func TestViewDescriptionSubscription(t *testing.T) {
 		}
 		checkHistoricalColumnsWidth()
 
+		nextPhase() // historical Views
 		// The snapshot belongs to the subscriber, but the View's source database
 		// belongs to the publisher. Database existence and relation binding must
 		// use the same account and historical timestamp.
@@ -960,6 +969,7 @@ func TestViewDescriptionSubscription(t *testing.T) {
 			require.NoError(t, rows.Err())
 			require.True(t, found)
 		}()
+		nextPhase() // invalid Views and privileges
 		exec("drop table view_description_pub.bad_src")
 		query := "select character_maximum_length from information_schema.columns where table_schema='subscribed' and table_name='v' and column_name='x'"
 		var width int

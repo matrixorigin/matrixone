@@ -676,6 +676,7 @@ func (c *Compile) clear() {
 	for k := range c.materializedReaderIDs {
 		delete(c.materializedReaderIDs, k)
 	}
+	c.serialSinkScans, c.serialSinkScansOf = nil, nil
 	for k := range c.cnLabel {
 		delete(c.cnLabel, k)
 	}
@@ -7060,10 +7061,12 @@ func canReuseDistributedShuffleJoin(probeScopes []*Scope, stageNodes engine.Node
 	return true
 }
 
+// shuffleStageNodes returns the CNs that receive in a shuffle of scopes: the
+// query workers and every other CN that one of the scopes runs on.
 func (c *Compile) shuffleStageNodes(scopes []*Scope) engine.Nodes {
 	stageNodes := c.queryWorkerStageNodes()
 	if len(stageNodes) > 0 {
-		return stageNodes
+		return appendInputNodes(stageNodes, scopes)
 	}
 	for _, scope := range scopes {
 		found := false
@@ -9627,7 +9630,8 @@ func (c *Compile) compileRecursiveCte(node *plan.Node, curNodeIdx int32) ([]*Sco
 	currentFirstFlag := c.anal.isFirst
 	mergecteArg := mergecte.NewArgument().
 		WithNodeCnt(len(node.SourceStep) - 1).
-		WithDistinct(node.RecursiveUnionDistinct)
+		WithDistinct(node.RecursiveUnionDistinct).
+		WithDedupKeys(node.RecursiveDedupKey)
 	mergecteArg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(mergecteArg)
 	c.anal.isFirst = false
@@ -9682,6 +9686,7 @@ func (c *Compile) compileSinkScanNode(node *plan.Node, curNodeIdx int32) ([]*Sco
 		if source := c.getMaterializedSource(step); source != nil {
 			mergeArg.MaterializedSource = source
 			mergeArg.MaterializedReaderID = c.materializedReaderIDs[[2]int32{step, curNodeIdx}]
+			rs.NodeInfo.Mcpu = c.materializedScanWorkers(node, curNodeIdx)
 		}
 	}
 	c.hasMergeOp = true
@@ -9936,20 +9941,45 @@ func (c *Compile) queryWorkerStageNodes() engine.Nodes {
 // attachShuffleDispatchSource keep that scope local; the following dispatch can
 // still send buckets to hashbuild receivers on the other query workers.
 func (c *Compile) shuffleJoinStageNodes(probeScopes, buildScopes []*Scope) (engine.Nodes, bool) {
-	stageNode, hasSinkScan := sinkScanDependencyNode(probeScopes, buildScopes)
-	if !hasSinkScan {
-		return c.queryWorkerStageNodes(), false
-	}
-	if stageNode.Addr == "" {
-		stageNode = c.materializeScheduledWorker(c.currentCNWorker())
-	}
 	stageNodes := c.queryWorkerStageNodes()
-	for _, node := range stageNodes {
-		if sameExecutionNode(node, stageNode) {
-			return stageNodes, true
+	stageNode, hasLocalSource := sinkScanDependencyNode(probeScopes, buildScopes)
+	if hasLocalSource {
+		if stageNode.Addr == "" {
+			stageNode = c.materializeScheduledWorker(c.currentCNWorker())
+		}
+		stageNodes = appendStageNode(stageNodes, stageNode)
+	}
+	if len(stageNodes) == 0 {
+		return stageNodes, hasLocalSource
+	}
+	workers := len(stageNodes)
+	stageNodes = appendInputNodes(stageNodes, probeScopes, buildScopes)
+	return stageNodes, hasLocalSource || len(stageNodes) > workers
+}
+
+// appendInputNodes adds the CNs that the inputs of a shuffle run on. An input
+// can be bound to a CN that is not a worker, as a literal is to the coordinator.
+// A shuffle source only starts below a receiver on its own CN, so that CN has to
+// receive too.
+func appendInputNodes(stageNodes engine.Nodes, inputs ...[]*Scope) engine.Nodes {
+	for _, scopes := range inputs {
+		for _, s := range scopes {
+			if s.NodeInfo.Id != "" || s.NodeInfo.Addr != "" {
+				stageNodes = appendStageNode(stageNodes, s.NodeInfo)
+			}
 		}
 	}
-	return append(stageNodes, scopeNodeWithMcpu(stageNode, 1)), true
+	return stageNodes
+}
+
+// appendStageNode adds node unless it is there already.
+func appendStageNode(stageNodes engine.Nodes, node engine.Node) engine.Nodes {
+	for _, stageNode := range stageNodes {
+		if sameExecutionNode(stageNode, node) {
+			return stageNodes
+		}
+	}
+	return append(stageNodes, scopeNodeWithMcpu(node, 1))
 }
 
 func sinkScanDependencyNode(scopeLists ...[]*Scope) (engine.Node, bool) {
@@ -10314,22 +10344,26 @@ func shuffleBucketStageNodes(ss []*Scope) engine.Nodes {
 	return stageNodes
 }
 
+// mergeScopesByStageNodes merges the pipelines of each node into one, the stage
+// nodes first. A pipeline can be bound to the coordinator, as a foreign table's
+// scan is, while only other CNs work on the query: its node gets a group too.
 func (c *Compile) mergeScopesByStageNodes(ss []*Scope, stageNodes engine.Nodes) []*Scope {
-	rs := make([]*Scope, 0, len(stageNodes))
-	for i := range stageNodes {
-		cn := stageNodes[i]
-		currentSS := make([]*Scope, 0, cn.Mcpu)
-		for j := range ss {
-			if sameExecutionNode(ss[j].NodeInfo, cn) {
-				currentSS = append(currentSS, ss[j])
-			}
+	nodes := append(engine.Nodes(nil), stageNodes...)
+	groups := make([][]*Scope, len(nodes))
+	for _, s := range ss {
+		i := slices.IndexFunc(nodes, func(node engine.Node) bool { return sameExecutionNode(s.NodeInfo, node) })
+		if i < 0 {
+			i = len(nodes)
+			nodes, groups = append(nodes, s.NodeInfo), append(groups, nil)
 		}
-		if len(currentSS) > 0 {
-			mergeScope := c.newMergeScopeByCN(currentSS, cn)
-			rs = append(rs, mergeScope)
+		groups[i] = append(groups[i], s)
+	}
+	rs := make([]*Scope, 0, len(nodes))
+	for i, group := range groups {
+		if len(group) > 0 {
+			rs = append(rs, c.newMergeScopeByCN(group, nodes[i]))
 		}
 	}
-
 	return rs
 }
 

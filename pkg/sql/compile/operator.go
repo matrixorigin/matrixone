@@ -136,6 +136,7 @@ func mergeReceiverChannelBufferSize(s *Scope) int {
 type operatorDupContext struct {
 	shufflePools       map[*shuffle.Shuffle]*shuffle.ShufflePool
 	hashJoinMailboxes  map[*hashjoin.HashJoin]*hashjoin.BitmapMailbox
+	loopJoinMailboxes  map[*loopjoin.LoopJoin]*hashjoin.BitmapMailbox
 	dedupJoinMailboxes map[*dedupjoin.DedupJoin]*dedupjoin.WorkerJoinMailbox
 	windowTotals       map[*window.Window]*window.TotalExchange
 }
@@ -144,6 +145,7 @@ func newOperatorDupContext() *operatorDupContext {
 	return &operatorDupContext{
 		shufflePools:       make(map[*shuffle.Shuffle]*shuffle.ShufflePool),
 		hashJoinMailboxes:  make(map[*hashjoin.HashJoin]*hashjoin.BitmapMailbox),
+		loopJoinMailboxes:  make(map[*loopjoin.LoopJoin]*hashjoin.BitmapMailbox),
 		dedupJoinMailboxes: make(map[*dedupjoin.DedupJoin]*dedupjoin.WorkerJoinMailbox),
 		windowTotals:       make(map[*window.Window]*window.TotalExchange),
 	}
@@ -283,6 +285,16 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.OwnsConstantFilterDiagnostics = t.OwnsConstantFilterDiagnostics
 		op.JoinMapTag = t.JoinMapTag
 		op.JoinType = t.JoinType
+		if t.JoinType == plan.Node_OUTER && maxParallel > 1 {
+			mailbox := dupCtx.loopJoinMailboxes[t]
+			if mailbox == nil {
+				mailbox = hashjoin.NewBitmapMailbox(maxParallel)
+				dupCtx.loopJoinMailboxes[t] = mailbox
+			}
+			op.Mailbox = mailbox
+			op.NumCPU = uint64(maxParallel)
+			op.IsMerger = (index == 0)
+		}
 		op.MarkPos = t.MarkPos
 		op.SetInfo(&info)
 		return op
@@ -453,7 +465,8 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.SetInfo(&info)
 		return op
 	case vm.MergeCTE:
-		op := mergecte.NewArgument()
+		t := sourceOp.(*mergecte.MergeCTE)
+		op := mergecte.NewArgument().WithNodeCnt(t.NodeCnt).WithDistinct(t.Distinct).WithDedupKeys(t.DedupKeys)
 		op.SetInfo(&info)
 		return op
 	case vm.TableFunction:

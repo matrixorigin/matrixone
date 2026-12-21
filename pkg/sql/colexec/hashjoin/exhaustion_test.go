@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -358,4 +359,62 @@ func BenchmarkRightSemiProbeExhaustion(b *testing.B) {
 			b.ReportMetric(float64(finds)/float64(b.N), "finds/op")
 		})
 	}
+}
+
+// The bitmap of matched build rows counts against the statement's memory: each
+// probe worker has one, as large as the build.
+func TestRightJoinMatchedRowsUseAllocationAccount(t *testing.T) {
+	build := make([]int32, 3*colexec.DefaultBatchSize)
+	for i := range build {
+		build[i] = int32(i)
+	}
+	newCase := func(t *testing.T) joinTestCase {
+		mp := mpool.MustNewZero()
+		t.Cleanup(func() { mpool.DeleteMPool(mp) })
+		typ := types.T_int32.ToType()
+		tc := newTestCaseWithMPool(t, mp, []types.Type{typ}, nil, [][]*plan.Expr{{newExpr(0, typ)}, {newExpr(0, typ)}})
+		t.Cleanup(func() { freeRightExistentialExhaustion(tc) })
+		return tc
+	}
+	t.Run("charged", func(t *testing.T) {
+		tc := newCase(t)
+		account := tc.arg.allocationAccount
+		require.NotNil(t, account)
+		probe := newHashJoinScriptChild([]*batch.Batch{makeInt32Batch(tc.proc, []int32{0})})
+		prepareRightExistentialExhaustion(t, tc, plan.Node_SEMI, makeInt32Batch(tc.proc, build), probe, false)
+		require.NotNil(t, tc.arg.ctr.rightRowsMatched)
+		require.Same(t, account, tc.arg.ctr.rightRowsMatched.MPool().ViewAccount())
+		withBitmap := account.Snapshot().Used
+		// The join frees the bitmap when it stops, not only at Reset.
+		got, _, err := collectRightExistentialExhaustion(tc)
+		require.NoError(t, err)
+		require.Equal(t, []int32{0}, got)
+		require.Nil(t, tc.arg.ctr.rightRowsMatched)
+		// The result batch takes a few bytes; the bitmap had one bit per row.
+		after := account.Snapshot().Used
+		require.Less(t, after, withBitmap)
+		require.Greater(t, withBitmap-after, uint64(len(build)/16))
+	})
+	t.Run("over the limit", func(t *testing.T) {
+		tc := newCase(t)
+		registry, err := mpool.NewAllocationAccountRegistry(1, 16)
+		require.NoError(t, err)
+		account, err := registry.Open(64) // less than the bitmap
+		require.NoError(t, err)
+		require.NoError(t, tc.arg.ClearAllocationAccount(tc.arg.allocationAccount))
+		require.NoError(t, tc.arg.SetAllocationAccount(account))
+		tc.arg.JoinType = plan.Node_SEMI
+		tc.arg.IsRightJoin = true
+		tc.arg.ResultCols = []colexec.ResultPos{colexec.NewResultPos(1, 0)}
+		tc.arg.AppendChild(newHashJoinScriptChild(nil))
+		resetHashBuildChildrenWithBatch(tc.barg, makeInt32Batch(tc.proc, build))
+		require.NoError(t, tc.arg.Prepare(tc.proc))
+		require.NoError(t, tc.barg.Prepare(tc.proc))
+		_, err = vm.Exec(tc.barg, tc.proc)
+		require.NoError(t, err)
+		err = tc.arg.build(tc.arg.OpAnalyzer, tc.proc)
+		require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
+		require.Nil(t, tc.arg.ctr.rightRowsMatched)
+		require.Zero(t, account.Snapshot().Used)
+	})
 }

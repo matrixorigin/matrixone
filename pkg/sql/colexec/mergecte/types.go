@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/cteaccount"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -56,12 +57,18 @@ type container struct {
 	// hasRecursiveRows tracks whether the current recursive round added rows
 	// to the CTE frontier. It spans all sender Last markers in that round.
 	hasRecursiveRows bool
-	distinct         bool
+	// dedupKeys is the operator's DedupKeys. keyVecs is scratch for those
+	// columns of the batch being filtered.
+	dedupKeys []int32
+	keyVecs   []*vector.Vector
+	distinct  bool
 	// hashTable holds the rows seen so far. It is created with the first rows,
 	// whose types decide its kind. An integer table does not hold NULL, so
 	// seenNull does.
-	hashTable    hashmap.HashMap
-	seenNull     bool
+	hashTable hashmap.HashMap
+	seenNull  bool
+	// packed replaces hashTable for a key of several integer columns.
+	packed       *packedKeys
 	insertedRows bitmap.Bitmap
 	memory       cteaccount.Accountant
 }
@@ -71,6 +78,9 @@ type MergeCTE struct {
 
 	NodeCnt  int
 	Distinct bool
+	// DedupKeys holds the positions of the columns Distinct compares; empty
+	// compares the whole row. The first row of a key is kept.
+	DedupKeys []int32
 
 	vm.OperatorBase
 }
@@ -129,6 +139,11 @@ func (mergeCTE *MergeCTE) WithDistinct(distinct bool) *MergeCTE {
 	return mergeCTE
 }
 
+func (mergeCTE *MergeCTE) WithDedupKeys(keys []int32) *MergeCTE {
+	mergeCTE.DedupKeys = keys
+	return mergeCTE
+}
+
 func (mergeCTE *MergeCTE) Release() {
 	if mergeCTE != nil {
 		reuse.Free[MergeCTE](mergeCTE, nil)
@@ -177,6 +192,10 @@ func (ctr *container) cleanHashTable(mp *mpool.MPool) {
 	ctr.iterator = nil
 	ctr.insertedRows.Free()
 	ctr.seenNull = false
+	if ctr.packed != nil {
+		ctr.packed.free()
+		ctr.packed = nil
+	}
 	if ctr.hashTable != nil {
 		ctr.hashTable.Free()
 		ctr.hashTable = nil

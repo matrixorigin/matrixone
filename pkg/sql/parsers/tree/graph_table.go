@@ -19,7 +19,7 @@ import "strconv"
 // GraphTable is the SQL/PGQ GRAPH_TABLE table expression (ISO/IEC 9075-16).
 //
 // The parser keeps some constructs outside the supported subset, such as
-// path variables and quantifiers, so that the binder can reject each one by
+// quantifiers without an upper bound, so that the binder can reject each one by
 // name instead of reporting a syntax error.
 type GraphTable struct {
 	Graph   *CStr
@@ -30,9 +30,10 @@ type GraphTable struct {
 
 // GraphPath is one path pattern: a starting vertex and its hops in written order.
 type GraphPath struct {
-	Variable *CStr // path variable in "p = (...)"
-	Source   GraphElement
-	Hops     []GraphHop
+	Variable    *CStr // path variable in "p = (...)"
+	AnyShortest bool  // ANY SHORTEST: one shortest path per pair of ends
+	Source      GraphElement
+	Hops        []GraphHop
 }
 
 type GraphDirection uint8
@@ -132,6 +133,9 @@ func (p GraphPath) Format(ctx *FmtCtx) {
 	if p.Variable != nil {
 		ctx.WriteIdentifier(Identifier(p.Variable.Origin()))
 		ctx.WriteString(" = ")
+	}
+	if p.AnyShortest {
+		ctx.WriteString("any shortest ")
 	}
 	ctx.WriteByte('(')
 	p.Source.Format(ctx)
