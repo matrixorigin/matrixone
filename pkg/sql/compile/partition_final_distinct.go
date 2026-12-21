@@ -117,7 +117,7 @@ func (c *Compile) tryPartitionFinalDistinct(n, child *plan.Node, ss []*Scope) *S
 	// As for local parallel UNION DISTINCT, never multiply the auto spill
 	// minimum or change an explicit small threshold into independent grants.
 	const minOwnerSpill = 128 << 20
-	if c.IsTpQuery() || c.isPrepare || c.ncpu <= 1 || c.addr == "" || len(c.cnList) != 1 ||
+	if c.IsTpQuery() || c.isPrepare || c.effectiveNCPU() <= 1 || c.addr == "" || len(c.cnList) != 1 ||
 		c.cnList[0].Addr != c.addr || (n.SpillMem != 0 && n.SpillMem < 2*minOwnerSpill) {
 		return nil
 	}
@@ -142,7 +142,7 @@ func (c *Compile) tryPartitionFinalDistinct(n, child *plan.Node, ss []*Scope) *S
 	if n.SpillMem == 0 {
 		capacity = int(float64(c.autoLocalSpillTarget()) / unit)
 	}
-	dop := min(shuffle.MaxOwnedBuckets, c.capFanoutByMaxDop(c.ncpu), lanes, capacity)
+	dop := min(shuffle.MaxOwnedBuckets, c.capFanoutByMaxDop(int(c.effectiveNCPU())), lanes, capacity)
 	if dop < 2 || ndv < float64(dop) {
 		return nil
 	}
