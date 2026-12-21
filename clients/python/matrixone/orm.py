@@ -117,20 +117,31 @@ def _computed_attribute(column):
     )
 
 
-def _project(column, computed_names=()):
-    # Independent fragments can otherwise receive the same anonymous label.
-    if isinstance(column, InstrumentedAttribute) and isinstance(column.property, ColumnProperty):
-        if not isinstance(column.property.expression, Column):
-            return column.label(column.key)
-        # Retain legacy SQL names unless a computed field needs that label.
-        if computed_names and column.name in computed_names and column.key != column.name:
-            return column.label(column.key)
-    return normalize_expression(column)
+def _project(column):
+    return column.label(column.key) if _computed_attribute(column) else normalize_expression(column)
 
 
 def _project_columns(columns):
-    computed = {col.key for col in columns if _computed_attribute(col)}
-    return [_project(col, computed) for col in columns]
+    # A computed key can displace a storage name, whose mapper key can
+    # displace another storage name. Resolve the full chain before compiling.
+    projected = []
+    renamed = {}
+    reserved = set()
+    for index, col in enumerate(columns):
+        projected.append(_project(col))
+        if _computed_attribute(col):
+            reserved.add(col.key)
+        elif isinstance(col, InstrumentedAttribute) and isinstance(col.property, ColumnProperty):
+            if col.name != col.key:
+                renamed.setdefault(col.name, []).append((index, col))
+    pending = list(reserved)
+    while pending:
+        for index, col in renamed.get(pending.pop(), ()):
+            projected[index] = col.label(col.key)
+            if col.key not in reserved:
+                reserved.add(col.key)
+                pending.append(col.key)
+    return projected
 
 
 def create_query(query_type, client, columns, snapshot=None, transaction_wrapper=None):
@@ -252,7 +263,7 @@ class Query:
             else:
                 self._projection = Projection()
         else:
-            self._projection = Projection(str(col) for col in columns)
+            self._projection = Projection(_project_columns(columns))
         return self
 
     def filter(self, condition: str, *params) -> "Query":
@@ -445,6 +456,7 @@ class Query:
         self._offset_count = count
         return self
 
+    @statement_compilation
     def _build_select_sql(self) -> tuple[str, List[Any]]:
         """Build SELECT SQL query using unified SQL builder"""
         from .sql_builder import MatrixOneSQLBuilder
@@ -453,7 +465,11 @@ class Query:
 
         # Build SELECT clause
         if self._projection:
-            builder.select(*self._projection.columns)
+            columns = (
+                compile_expression(col, self.model_class, projection=True) if hasattr(col, 'compile') else str(col)
+                for col in self._projection.columns
+            )
+            builder.select(*columns)
         else:
             builder.select_all()
 
@@ -491,9 +507,12 @@ class Query:
         """Execute query and return all results using mapped attribute names."""
         sql, params = self._build_select_sql()
         result = self._execute(sql, params)
+        if not hasattr(result, 'rows'):
+            from .client import ResultSet
+            from ._query_compilation import buffer_result
+
+            result = buffer_result(ResultSet, result)
         columns = getattr(result, 'columns', None)
-        if callable(columns):
-            columns = list(result.keys())
         table = getattr(self.model_class, '__table__', None)
         names = self._projection.columns or ([col.name for col in table.columns] if table is not None else [])
         columns = columns or names
@@ -501,7 +520,9 @@ class Query:
         if mapped is None:
             return [self.model_class(**dict(zip(columns, row))) for row in result.rows]
         projection = self._projection or Projection(['*'])
-        attributes = projection.attributes(columns, self.model_class, mapped)
+        attributes = projection.attributes(
+            columns, self.model_class, mapped, getattr(result, '_matrixone_sources', ())
+        )
         return [
             self.model_class(**{key: value for key, value in zip(attributes, row) if key is not None})
             for row in result.rows

@@ -728,3 +728,31 @@ async def test_pick_rejects_rounding_before_any_row_is_copied(client, async_clie
     finally:
         for table in (src, dst):
             client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async'])
+async def test_pick_temporal_keys_are_lossless(client, async_client, kind):
+    from datetime import date, datetime, time, timedelta
+
+    owner = client if kind == 'sync' else async_client
+    for typ, key, invalid in [
+        ('DATE', date(2025, 2, 1), datetime(2025, 2, 1, 12, 13, 14)),
+        ('TIME(3)', time(12, 13, 14, 123000), time(12, 13, 14, 123100)),
+        ('TIME(3)', timedelta(milliseconds=-123), timedelta(microseconds=-123100)),
+        ('DATETIME(3)', datetime(2025, 2, 1, 12, 13, 14, 123000), '2025-02-01 12:13:14.1231'),
+        ('TIMESTAMP(0)', '2025-02-01 12:13:14', '2025-02-01 12:13:14.1'),
+    ]:
+        src, dst = name('temporal_src_'), name('temporal_dst_')
+        try:
+            for table, value in [(src, 10), (dst, 20)]:
+                client.execute(f'CREATE TABLE {table}(k {typ} PRIMARY KEY, v INT)')
+                client.execute(f'INSERT INTO {table} VALUES (?, {value})', (key,))
+            with pytest.raises(BranchError, match='temporal'):
+                await resolve(owner.branch.pick(src, dst, [key, invalid], 'accept'))
+            assert client.execute(f'SELECT v FROM {dst}').rows == [(20,)]
+            await resolve(owner.branch.pick(src, dst, [key], 'accept'))
+            assert client.execute(f'SELECT v FROM {dst}').rows == [(10,)]
+        finally:
+            for table in (src, dst):
+                client.execute(f'DROP TABLE IF EXISTS {table}')

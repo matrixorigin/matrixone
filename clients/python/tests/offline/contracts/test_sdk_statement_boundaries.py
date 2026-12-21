@@ -72,8 +72,10 @@ async def test_pick_validates_before_dispatch_and_uses_the_selected_executor():
             with pytest.raises(BranchError, match="binary"):
                 await pick(["valid", binary])
         execute.assert_not_called()
+        execute.return_value = SimpleNamespace(rows=[('k', 'int')])
         await pick(iter([1, 2]))
-        execute.assert_called_once_with("data branch pick db.src into db.dst keys(1, 2) when conflict accept")
+        assert execute.call_count == 2
+        execute.assert_called_with("data branch pick db.src into db.dst keys(1, 2) when conflict accept")
         execute.reset_mock()
         execute.return_value = SimpleNamespace(rows=[('k', 'varchar(64)')])
         await pick(iter([1, "O'Reilly"]))
@@ -172,3 +174,24 @@ def test_pick_decimal_renders_the_checked_value():
     manager = BranchManager(SimpleNamespace(_engine=object(), execute=execute))
     manager.pick('src', 'dst', [np.bool_(True), np.int64(2), '+1.10', '0E-1', '112e-2'])
     execute.assert_called_with('data branch pick src into dst keys(1.00, 2.00, 1.10, 0, 1.12) when conflict skip')
+
+
+@pytest.mark.parametrize('kind,valid,invalid', [
+    ('DATE(0)', '2025-02-01', '2025-02-01 12:13:14'),
+    ('date', '2024-02-29', '2025-02-29'),
+    ('time(3)', '12:34:56.1200', '12:34:56.1201'),
+    ('time', '-12:34:56', '12:34:56.1'),
+    ('datetime(6)', '2025-02-01 10:11:12.123456', '2025-02-01 10:11:12.1234567'),
+    ('timestamp(2)', '2025-02-01 10:11:12.12', '2025-02-01 10:11:12+02:00'),
+])
+def test_pick_validates_entire_temporal_batch(kind, valid, invalid):
+    execute = Mock(return_value=SimpleNamespace(rows=[('k', kind)]))
+    manager = BranchManager(SimpleNamespace(_engine=object(), execute=execute))
+    for bad in (invalid, 20250201, True):
+        execute.reset_mock()
+        with pytest.raises(BranchError, match='temporal'):
+            manager.pick('src', 'dst', [valid, bad], 'accept')
+        execute.assert_called_once_with("SHOW COLUMNS FROM src WHERE `Key`='PRI'")
+    execute.reset_mock()
+    manager.pick('src', 'dst', [valid])
+    assert execute.call_count == 2

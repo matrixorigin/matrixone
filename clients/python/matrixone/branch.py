@@ -20,6 +20,7 @@ Unified branch management supporting sync/async and client/session executors.
 
 from typing import Optional, Union, Any, Dict, List, Type, Iterable
 from collections.abc import Mapping
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 import re
@@ -29,12 +30,53 @@ from ._sql_literals import sql_literal, sql_object_name, sql_string_token, strin
 from ._utils import get_table_name, rows_from_result
 
 
+_TEMPORAL_TYPE = re.compile(r'(date|time|datetime|timestamp)(?:\(([0-6])\))?')
+_CLOCK = re.compile(r'(-?)([0-9]{1,3}):([0-5][0-9]):([0-5][0-9])(?:\.([0-9]+))?')
+
+
+def _temporal_literal(kind, scale, literal):
+    """Validate the rendered token, including Python date/time and timedelta inputs."""
+    day = ''
+    if not literal.startswith("'") or not literal.endswith("'"):
+        raise ValueError
+    value = literal[1:-1]
+    if kind != 'time':
+        day, sep, value = value.partition(' ')
+        if date.fromisoformat(day).isoformat() != day:
+            raise ValueError
+        if kind == 'date':
+            if sep or scale:
+                raise ValueError
+            return literal
+    clock = _CLOCK.fullmatch(value)
+    if not clock:
+        raise ValueError
+    sign, hours, minutes, seconds, fraction = clock.groups()
+    if kind != 'time' and (sign or len(hours) != 2 or int(hours) > 23):
+        raise ValueError
+    fraction = (fraction or '').rstrip('0')
+    if len(fraction) > scale:
+        raise ValueError
+    prefix = '' if kind == 'time' else day + ' '
+    suffix = '.' + fraction if fraction else ''
+    return f"'{prefix}{sign}{hours.zfill(2)}:{minutes}:{seconds}{suffix}'"
+
+
 def _pick_literals(result, keys, literals):
-    """Only a known non-decimal PK can bypass decimal validation."""
+    """Validate the entire batch against the source PK before dispatch."""
     rows = rows_from_result(result)
     if len(rows) != 1 or len(rows[0]) < 2 or not isinstance(rows[0][1], str) or not rows[0][1].strip():
         raise BranchError('Cannot determine the scalar primary key type for PICK')
     kind = rows[0][1].strip().lower()
+    if kind.startswith(('date', 'time')):
+        temporal = _TEMPORAL_TYPE.fullmatch(kind)
+        if not temporal:
+            raise BranchError('Invalid temporal primary key metadata for PICK')
+        name, scale = temporal.groups()
+        try:
+            return [_temporal_literal(name, int(scale or 0), literal) for literal in literals]
+        except ValueError as exc:
+            raise BranchError(f'Invalid or lossy temporal PICK key for {name.upper()}') from exc
     if not kind.startswith(('decimal', 'numeric')):
         return literals
     match = re.fullmatch(r'(?:decimal|numeric)\((\d+),\s*(\d+)\)(?: unsigned)?(?: zerofill)?', kind)
@@ -224,14 +266,11 @@ class BaseBranchManager:
         except (TypeError, ValueError) as exc:
             raise BranchError(str(exc)) from exc
         source, target, conflict = self._transfer_args(source_table, target_table, on_conflict)
-        # Integer inputs never need rounding. Text (even nonnumeric text)
-        # cannot be classified safely until we know the primary key type.
-        metadata = None
-        if not all(isinstance(key, int) for key in keys):
-            metadata = f"SHOW COLUMNS FROM {source} WHERE `Key`='PRI'"
+        # Numeric tokens can also be interpreted as compact dates or times.
+        metadata = f"SHOW COLUMNS FROM {source} WHERE `Key`='PRI'"
 
         def build_sql(result):
-            values = _pick_literals(result, keys, literals) if metadata else literals
+            values = _pick_literals(result, keys, literals)
             return f"data branch pick {source} into {target} keys({', '.join(values)}) when conflict {conflict}"
 
         return metadata, build_sql
@@ -515,7 +554,7 @@ class BranchManager(BaseBranchManager):
         metadata, build_sql = self._prepare_pick(source_table, target_table, keys, on_conflict)
         execute = self._get_executor().execute
         try:
-            result = execute(metadata) if metadata else None
+            result = execute(metadata)
             execute(build_sql(result))
         except BranchError:
             raise
@@ -890,7 +929,7 @@ class AsyncBranchManager(BaseBranchManager):
         metadata, build_sql = self._prepare_pick(source_table, target_table, keys, on_conflict)
         execute = self._get_executor().execute
         try:
-            result = await execute(metadata) if metadata else None
+            result = await execute(metadata)
             await execute(build_sql(result))
         except BranchError:
             raise

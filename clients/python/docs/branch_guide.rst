@@ -269,12 +269,20 @@ Use a client outside an explicit transaction for both MERGE and PICK.
 Session-bound PICK fails before starting a transaction or executing SQL.
 PICK accepts a nonempty iterable of scalar primary keys. It skips conflicts
 by default. Use ``on_conflict="accept"`` to take the source values.
-An integer-only batch executes directly. Other batches require permission
-to read the source primary key type with one SHOW COLUMNS statement.
+Each batch first reads the source primary key type with one SHOW COLUMNS
+statement. This also applies to integers, which the server can interpret
+as compact dates. Keep the schema stable until PICK completes.
+
+For DATE use a Python date or ``YYYY-MM-DD``. For TIME use a time,
+timedelta or ``[-]HH:MM:SS[.fraction]``. DATETIME and TIMESTAMP accept
+a naive datetime or ``YYYY-MM-DD HH:MM:SS[.fraction]`` in the session
+time zone. Numeric keys, offsets and precision loss reject the entire
+temporal batch. Convert datetime to date explicitly if intended.
+
 For DECIMAL keys, use ordinary decimal or scientific notation. Embedded
 spaces, misplaced signs and values requiring rounding reject the entire
 batch before PICK. Extra trailing zeros are accepted. VARCHAR keys retain
-their original text. Keep the schema stable between SHOW COLUMNS and PICK.
+their original text.
 Native PICK can round keys on older and current servers.
 Supply text keys as ``str``. Binary keys are rejected because the server
 can interpret the hex literal as a different text key.

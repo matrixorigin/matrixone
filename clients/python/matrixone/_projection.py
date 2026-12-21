@@ -6,6 +6,7 @@ import re
 from collections import Counter
 from typing import NamedTuple, Optional
 
+from sqlalchemy import Column
 from sqlalchemy.sql.elements import TextClause
 from sqlalchemy.sql.functions import FunctionElement
 
@@ -41,7 +42,7 @@ _COMMENT_VERSION = re.compile(r'[0-9]*')
 _PROJECTION_NAME = r'(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|[\w$]+)'
 _QUALIFIED_STAR = re.compile(rf'(?:({_PROJECTION_NAME})\s*\.\s*)?({_PROJECTION_NAME})\s*\.\s*\*')
 _COLUMN_REFERENCE = re.compile(
-    rf'(?P<left>(?:\(\s*)*)(?:{_PROJECTION_NAME}\s*\.\s*){{0,2}}'
+    rf'(?P<left>(?:\(\s*)*)(?P<prefix>(?:{_PROJECTION_NAME}\s*\.\s*){{0,2}})'
     rf'(?P<name>{_PROJECTION_NAME})(?P<right>(?:\s*\))*)'
 )
 _JOIN_NAME = re.compile(
@@ -50,15 +51,26 @@ _JOIN_NAME = re.compile(
 )
 
 
-def column_reference_name(field):
-    """Return the storage name only for a direct, optionally grouped column."""
-    match = _COLUMN_REFERENCE.fullmatch(_SELECT_OPTIONS.sub('', field.strip()))
+def _column_reference(field):
+    """Identify direct columns and tokens that require cursor confirmation."""
+    field = _SELECT_OPTIONS.sub('', field.strip())
+    # Unaliased string literals can have the same cursor label as a model
+    # key. An explicit alias following the closing quote is intentional.
+    token = field.lstrip('( \n\t\r')
+    if token.startswith(("'", '"', '$')):
+        end = _quoted_or_comment_end(token, 0, ())
+        if end and not token[end:].strip(') \n\t\r'):
+            if not token.startswith('"'):
+                return None, True
+            return token[1:end - 1].replace('""', '"'), True
+    match = _COLUMN_REFERENCE.fullmatch(field)
     if match is None or match['left'].count('(') != match['right'].count(')'):
-        return None
+        return None, False
     name = match['name']
+    needs_source = not match['prefix'] and (name.isdigit() or name.lower() in ('null', 'true', 'false'))
     if name[0] in ('"', '`'):
-        return name[1:-1].replace(name[0] * 2, name[0])
-    return name
+        name = name[1:-1].replace(name[0] * 2, name[0])
+    return name, needs_source
 
 
 def join_name(target):
@@ -136,6 +148,7 @@ def _projection_fields(sql, modes):
 class _Field(NamedTuple):
     expression: object = None
     storage: Optional[str] = None
+    needs_source: bool = False
     star: Optional[tuple] = None  # () is *, (table,) and (schema, table) are qualified.
 
 
@@ -149,7 +162,7 @@ def _fields(column):
     elif getattr(column, 'is_literal', False):
         sql = column.name
     else:
-        yield _Field(expression=column)
+        yield _Field(expression=column, storage=column.name if isinstance(column, Column) else None)
         return
     parts = projection_fields(sql)
     for part in parts:
@@ -158,7 +171,7 @@ def _fields(column):
         elif part.endswith('.*'):
             yield _Field(star=identifier_parts(part[:-2], qualified=True))
         else:
-            yield _Field(column if len(parts) == 1 else None, column_reference_name(part))
+            yield _Field(column if len(parts) == 1 else None, *_column_reference(part))
 
 
 def _source_columns(qualifier, sources, raw_names):
@@ -253,7 +266,7 @@ class Projection:
             for slot, name in zip(slots, names)
         ]
 
-    def attributes(self, names, model, mapped):
+    def attributes(self, names, model, mapped, sources=()):
         """Map legacy rows to physical columns or explicitly named properties."""
         table = model.__table__
         physical = {name: key for key, name in mapped.items()}
@@ -264,7 +277,11 @@ class Projection:
             folded.setdefault(name.lower(), []).append(name)
         slots = self.bind(names, [table])
         attributes = []
-        for field, label in zip(slots, names):
+        for index, (field, label) in enumerate(zip(slots, names)):
+            # Double quotes can delimit a literal even on a server that
+            # accepted SET sql_mode='ANSI_QUOTES'. Only trust this cursor.
+            if field.needs_source and (len(sources) != len(names) or not sources[index]):
+                raise ValueError('Cannot map unverified literal or quoted column. Use backticks or an explicit alias.')
             name = field.storage
             if name is None:
                 if label not in readable and label not in physical:

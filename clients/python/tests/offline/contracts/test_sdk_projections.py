@@ -374,3 +374,35 @@ def test_projection_parsed_once_across_executions(client, monkeypatch):
         assert (row.score, getattr(row, 'a b'), row.a_b) == (5, 1, 4)
     assert calls == ['*', fragment]
     assert query.select(sa.func.sum(Item.n)).first().sum == 4
+
+
+def test_implicit_labels_resolve_the_whole_rename_chain(client):
+    from itertools import permutations
+
+    class Chain(declarative_base()):
+        __tablename__ = 'items'
+        other = sa.Column('id', sa.Integer, primary_key=True)
+        id = sa.Column('n', sa.Integer)
+        n = column_property(id * 2)
+
+    for model in (Chain, sa.orm.aliased(Chain, name='c')):
+        for fields in permutations([model.other, model.id, model.n]):
+            for query in (client.query(*fields), client.query(model).select(*fields)):
+                row = query.first()
+                assert (row.other, row.id, row.n) == (1, 4, 8)
+                assert tuple(row) == tuple(getattr(row, col.key) for col in fields)
+        assert client.query(model.id).first().n == 4
+
+
+def test_legacy_unverified_double_quotes_cannot_replace_model_keys(client):
+    with pytest.raises(ValueError, match='unverified'):
+        Query(Item, client).select('*', '(("ID"))').one()
+    assert Query(Item, client).select('*', '`ID`').one().id == 1
+
+
+def test_legacy_mapped_projection_compiles_storage_and_computed_keys(client):
+    for fields in [(Colliding.id, Colliding.value, Colliding.n), ('id', Colliding.n, Colliding.value)]:
+        row = Query(Colliding, client).select(*fields).one()
+        assert (row.id, row.value, row.n) == (1, 4, 8)
+    row = Query(Colliding, client).select(Colliding.value).one()
+    assert row.value == 4 and row.n is None

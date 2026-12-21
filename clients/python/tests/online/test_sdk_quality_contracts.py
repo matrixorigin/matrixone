@@ -645,6 +645,8 @@ async def test_projection_identity_with_colliding_names(client, async_client):
         client.execute(f'INSERT INTO {table} VALUES (1, 4)')
         legacy = Query(Left, client).select('id AS `key`', 'n AS `value`').first()
         assert (legacy.key, legacy.value) == (1, 4)
+        typed = Query(Right, client).select(Right.id, Right.value, Right.n).one()
+        assert (typed.id, typed.value, typed.n) == (1, 4, 8)
         for field in ('n', 'N', '(n)', f'(({table}.N))'):
             direct = Query(Right, client).select('id', field).one()
             assert (direct.id, direct.value, direct.n) == (1, 4, None)
@@ -689,5 +691,39 @@ async def test_projection_identity_with_colliding_names(client, async_client):
             if inspect.isawaitable(row):
                 row = await row
             assert (row.id, row.n, row.processed) == (1, 4, 104)
+    finally:
+        client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+def test_legacy_projection_verifies_column_origin_on_actual_connection(client):
+    from matrixone.orm import Query
+
+    table = 'quoted_' + uuid.uuid4().hex
+
+    class Item(declarative_base()):
+        __tablename__ = table
+        id = sa.Column(sa.Integer, primary_key=True)
+
+    client.execute(f'CREATE TABLE {table} (id INT PRIMARY KEY)')
+    try:
+        client.execute(f'INSERT INTO {table} VALUES (1)')
+        with client.session() as session:
+            previous = session.execute('SELECT @@sql_mode').scalar()
+            try:
+                for mode in ('', 'ANSI_QUOTES'):
+                    session.execute('SET sql_mode=?', (mode,))
+                    actual = session.execute(f'SELECT "ID" FROM {table}').scalar()
+                    query = Query(Item, session).select('*', '("ID")')
+                    if actual == 1:
+                        assert query.one().id == 1
+                    else:
+                        assert actual == 'ID'
+                        with pytest.raises(ValueError, match='unverified'):
+                            query.one()
+                    with pytest.raises(ValueError, match='unverified'):
+                        Query(Item, session).select('*', "'id'").one()
+                    assert Query(Item, session).select('*', '`ID`').one().id == 1
+            finally:
+                session.execute('SET sql_mode=?', (previous,))
     finally:
         client.execute(f'DROP TABLE IF EXISTS {table}')
