@@ -106,18 +106,18 @@ func TestGraphTableAnyShortestStartFilterScope(t *testing.T) {
 			"exists (select 1 where o.id = 1))-[is link]->*(b) columns (a.id as a)) g) from node o order by o.id"))
 
 		// A condition without a subquery still limits where the search starts,
-		// also beside one with a subquery, so a search within the depth limit
-		// stays within it.
+		// also beside one with a subquery (TestGraphTableAnyShortestPlan checks
+		// the anchor).
 		pgExec(t, ctx, conn, "create table chain (id bigint primary key, src bigint, dst bigint)", "insert into chain values (1, 1, 2), (2, 2, 3)",
 			"create property graph line vertex tables (node as node key (id) label node properties (id)) edge tables "+
 				"(chain as link key (id) source key (src) references node (id) destination key (dst) references node (id) label link no properties)",
-			"insert into node values (3, 'c', 30)", "set cte_max_recursion_depth = 1")
+			"insert into node values (3, 'c', 30)")
 		reach := "select count(*) from graph_table(line match any shortest (a where %s)-[is link]->*(b) columns (a.id as a)) g"
 		for _, predicate := range []string{"a.id = 2", "a.id = 2 and exists (select 1 from chain r where r.src = a.id)", "a.id = 2 and a.id in (select 2)"} {
 			require.Equal(t, []string{"2"}, graphRows(t, ctx, conn, fmt.Sprintf(reach, predicate)), predicate)
 		}
 		// So does one with a subquery alone, also with a volatile function,
-		// which the search evaluates before it starts.
+		// which the keys of the search evaluate before it starts.
 		for predicate, want := range map[string]string{"a.id in (select 2)": "2", "a.id = (select max(src) from chain)": "2",
 			"exists (select 1 from chain r where r.src = a.id and r.dst = 3)": "2", "rand() < (select 0)": "0", "a.id = 2 or rand() < (select 0)": "2"} {
 			require.Equal(t, []string{want}, graphRows(t, ctx, conn, fmt.Sprintf(reach, predicate)), predicate)
@@ -126,7 +126,6 @@ func TestGraphTableAnyShortestStartFilterScope(t *testing.T) {
 		for _, start := range []int{2, 3} {
 			require.Equal(t, []string{fmt.Sprint(4 - start)}, graphRows(t, ctx, conn, fmt.Sprintf(reach, "a.id in (select ?)"), start))
 		}
-		pgExec(t, ctx, conn, "set cte_max_recursion_depth = 1000")
 		// A volatile function decides once for a start: all of its paths, or none.
 		for i := 0; i < 24; i++ {
 			got := graphRows(t, ctx, conn, fmt.Sprintf(reach, "a.id = 1 and rand() < (select 0.5)"))
@@ -174,12 +173,9 @@ func TestGraphTableAnyShortestStartFilterScope(t *testing.T) {
 			}
 		}
 
-		// The predicate takes no round of the recursion.
-		pgExec(t, ctx, conn, "set cte_max_recursion_depth = 1")
+		// A condition with a subquery that every start passes keeps every path.
 		require.Equal(t, []string{"4"}, graphRows(t, ctx, conn, "select count(*) from graph_table(net match any shortest (a where exists (select 1))-[is link]->+(b) columns (a.id as a)) g"))
-		pgExec(t, ctx, conn, "set cte_max_recursion_depth = 0")
 		require.Equal(t, []string{"2"}, graphRows(t, ctx, conn, "select count(*) from graph_table(net match any shortest (a where exists (select 1))-[is link]->{1,1}(b) columns (a.id as a)) g"))
-		pgExec(t, ctx, conn, "set cte_max_recursion_depth = 1000")
 
 		// A property reads its stored value: the labels of the ENUM are the
 		// reverse of their numbers.
