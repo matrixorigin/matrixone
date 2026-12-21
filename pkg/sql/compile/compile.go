@@ -6938,13 +6938,11 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 		return c.compileBuildSideForBroadcastJoin(node, rs, buildScopes)
 	}
 	if hasODKUParentLookup(node) || containsStatementInvariantDiagnosticInList(c.proc, node.OnList) ||
-		c.joinNeedsLocalWindow(node, probeScopes, buildScopes) || c.requiresCoordinator(node) {
+		c.joinNeedsLocalWindow(node, probeScopes, buildScopes) {
 		// Keep WINDOW local: it has no remote encoding. The same local
 		// stage also gives statement-invariant ON diagnostics a single owner.
 		// Neither shuffle nor parallel copies may independently evaluate
-		// those diagnostic operands. Coordinator-only functions (FOUND_ROWS(),
-		// user-level locks) read state that a remote CN's session lacks, so
-		// a shuffle must not send their join back to the query workers.
+		// those diagnostic operands.
 		if !c.scopesRunOnCoordinator(probeScopes) {
 			probeScopes = []*Scope{c.newMergeScope(probeScopes)}
 		}
@@ -7033,6 +7031,14 @@ func (c *Compile) compileShuffleJoinWithBuildLeft(
 	asofBuildLeft bool,
 ) []*Scope {
 	stageNodes, hasLocalDependency := c.shuffleJoinStageNodes(leftscopes, rightscopes)
+	if c.requiresCoordinator(node) {
+		// ensureCoordinatorOnlyFunctions moved both inputs to the coordinator.
+		// Receivers on other CNs would evaluate FOUND_ROWS() or user-level
+		// locks in a rebuilt session that lacks their state. Keep every bucket
+		// on the coordinator; the shuffle build can still spill there.
+		stageNodes = engine.Nodes{c.materializeScheduledWorker(c.currentCNWorker())}
+		hasLocalDependency = true
+	}
 	if !hasLocalDependency &&
 		len(stageNodes) == 1 && len(leftscopes) == 1 && len(rightscopes) == 1 &&
 		sameExecutionNode(leftscopes[0].NodeInfo, rightscopes[0].NodeInfo) &&

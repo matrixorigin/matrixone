@@ -3656,17 +3656,30 @@ func TestCompileJoinKeepsCoordinatorOnlyJoinOnCoordinator(t *testing.T) {
 			result := c.compileJoin(node, left, right, probe, build)
 
 			joinCNs := map[string]bool{}
+			shuffleBuilds := 0
 			for _, s := range requireConnectedScopes(t, result) {
-				if s.RootOp != nil && s.RootOp.OpType() == vm.HashJoin {
+				if s.RootOp == nil {
+					continue
+				}
+				switch s.RootOp.OpType() {
+				case vm.HashJoin:
 					joinCNs[s.NodeInfo.Addr] = true
+				case vm.HashBuild:
+					if s.RootOp.(*hashbuild.HashBuild).IsShuffle {
+						shuffleBuilds++
+					}
 				}
 			}
+			require.Equal(t, int(dop)*len(joinCNs), shuffleBuilds,
+				"each bucket keeps a shuffle build, which can spill")
 			if !coordinatorOnly {
 				require.Len(t, joinCNs, 2, "an ordinary join keeps its shuffle across CNs")
 				return
 			}
 			require.Equal(t, map[string]bool{c.addr: true}, joinCNs,
 				"every join owner must run on the coordinator")
+			require.True(t, node.Stats.HashmapStats.Shuffle,
+				"the plan keeps its shuffle; only the placement changes")
 		})
 	}
 }
