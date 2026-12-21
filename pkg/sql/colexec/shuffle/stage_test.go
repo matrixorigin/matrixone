@@ -309,9 +309,7 @@ func TestStagedShuffleKeepsConstantColumnsShared(t *testing.T) {
 	w.close(t, false, nil)
 }
 
-// A value longer than a varlen descriptor holds is never staged, so a stage
-// needs no area storage: it is allocated once and reused across fills, and
-// no column's area can grow it past its limit.
+// A stage is allocated once and reused across fills.
 func TestStageReusesItsStorage(t *testing.T) {
 	mp := mpool.MustNewZero()
 	proc := testutil.NewProcessWithMPool(t, "", mp)
@@ -320,34 +318,25 @@ func TestStageReusesItsStorage(t *testing.T) {
 	defer arg.ctr.shufflePool.abort(mp)
 	defer arg.freeStages(proc)
 
-	newRow := func(value []byte) *batch.Batch {
-		bat := batch.NewWithSize(2)
-		bat.Vecs[0] = testutil.NewInt64Vector(1, types.T_int64.ToType(), mp, false, nil, []int64{1})
-		bat.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), mp)
-		require.NoError(t, vector.AppendBytes(bat.Vecs[1], value, false, mp))
-		bat.SetRowCount(1)
-		return bat
-	}
-	long := newRow(make([]byte, types.VarlenaInlineSize+1))
-	defer long.Clean(mp)
-	require.False(t, arg.canStage(long))
-
-	short := newRow(make([]byte, types.VarlenaInlineSize))
-	defer short.Clean(mp)
-	require.True(t, arg.canStage(short))
+	row := newKeyBatch(mp, []int64{1})
+	defer row.Clean(mp)
+	require.True(t, arg.canStage(row))
 	var first *batch.Batch
 	for range 20 {
-		for arg.ctr.stages[1] == nil || arg.ctr.stages[1].Size() < arg.ctr.stageFlushBytes {
-			staged, err := arg.stageRows(1, short, nil, proc)
+		for range arg.ctr.stageFlushRows + stageWriteRows {
+			staged, err := arg.stageRows(1, row, nil, proc)
 			require.NoError(t, err)
 			require.True(t, staged)
+			if arg.stageFull(arg.ctr.stages[1]) {
+				break
+			}
 		}
 		stage := arg.ctr.stages[1]
+		require.True(t, arg.stageFull(stage))
 		if first == nil {
 			first = stage
 		}
 		require.Same(t, first, stage)
-		require.Zero(t, len(stage.Vecs[1].GetArea()))
 		arg.ctr.stageWriting = 1
 		arg.stageWritten(proc)
 	}
@@ -560,57 +549,26 @@ func TestStagesAreScannedOnlyWhenOneFills(t *testing.T) {
 	arg.ctr.stageWriting = -1
 }
 
-// Admission reads no rows: a batch with a varlen vector is staged only when
-// every such vector is flat and has no area storage, so all of its values are
-// inline. A vector with area storage, even one only left over from rows since
-// removed, or a dictionary, sends the batch to the pool directly.
-func TestStageAdmitsVarlenByStructure(t *testing.T) {
+// Only fixed-width batches are staged: a varlen value would be copied per
+// row twice, for a lock that may not be contended. Admission reads no rows,
+// so a NULL row with a stale descriptor is never read.
+func TestStageAdmitsFixedWidthOnly(t *testing.T) {
 	mp := mpool.MustNewZero()
 	proc := testutil.NewProcessWithMPool(t, "", mp)
 	defer proc.Free()
 	arg := stagingShuffle(t, 8, proc)
 	defer arg.ctr.shufflePool.abort(mp)
 
-	newBatch := func(values ...[]byte) *batch.Batch {
-		bat := batch.NewWithSize(1)
-		bat.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), mp)
-		for _, v := range values {
-			require.NoError(t, vector.AppendBytes(bat.Vecs[0], v, false, mp))
-		}
-		bat.SetRowCount(len(values))
-		return bat
-	}
-	short := newBatch([]byte("short"), []byte("also short"))
-	defer short.Clean(mp)
-	require.True(t, arg.canStage(short))
+	fixed := newKeyBatch(mp, []int64{1, 2})
+	defer fixed.Clean(mp)
+	require.True(t, arg.canStage(fixed))
 
-	long := newBatch([]byte("short"), make([]byte, types.VarlenaInlineSize+1))
-	defer long.Clean(mp)
-	require.False(t, arg.canStage(long))
-
-	// Removing the long row leaves its bytes in the area: still refused.
-	require.NoError(t, long.Vecs[0].ShrinkByRows([]int64{0}, mp))
-	long.SetRowCount(1)
-	require.NotEmpty(t, long.Vecs[0].GetArea())
-	require.False(t, arg.canStage(long))
-
-	// A NULL row with a stale descriptor and no area is admitted without
-	// reading it, which would panic.
-	vec := vector.NewVec(types.T_varchar.ToType(), mp)
-	defer vec.Free(mp)
-	require.NoError(t, vector.AppendBytes(vec, make([]byte, 64), false, mp))
-	vec.CleanOnlyData()
-	src := vector.NewVec(types.T_varchar.ToType(), mp)
-	defer src.Free(mp)
-	require.NoError(t, vector.AppendBytes(src, nil, true, mp))
-	require.NoError(t, vec.Union(src, []int64{0}, mp))
-	dup, err := vec.Dup(mp)
-	require.NoError(t, err)
-	stale := batch.NewWithSize(1)
-	stale.Vecs[0] = dup
-	stale.SetRowCount(1)
-	defer stale.Clean(mp)
-	require.Empty(t, dup.GetArea())
-	require.True(t, arg.canStage(stale))
-	require.Equal(t, types.T_varchar.ToType().TypeSize(), stageWriteSize(stale, 1))
+	text := batch.NewWithSize(2)
+	text.Vecs[0] = testutil.NewInt64Vector(1, types.T_int64.ToType(), mp, false, nil, []int64{1})
+	text.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), mp)
+	require.NoError(t, vector.AppendBytes(text.Vecs[1], []byte("short"), false, mp))
+	text.SetRowCount(1)
+	defer text.Clean(mp)
+	require.False(t, arg.canStage(text))
+	require.Equal(t, 8, stageWriteSize(fixed, 1))
 }

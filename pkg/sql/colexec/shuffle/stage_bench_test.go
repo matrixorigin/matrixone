@@ -189,7 +189,11 @@ func BenchmarkFixedBucketShuffleUnderScan(b *testing.B) {
 	for _, tc := range []struct {
 		rowsPerBlock, blocks, cols int
 		scanWork                   time.Duration
+		solo                       bool
 	}{
+		// One producer with input, whole batches to another bucket: the lock
+		// is not contended, so staging only adds a copy.
+		{rowsPerBlock: 25, blocks: 32768, solo: true},
 		// One row per bucket at dop 32, at and past the widest staged batch.
 		{rowsPerBlock: 32, blocks: 2048, cols: 8, scanWork: 33 * time.Microsecond},
 		{rowsPerBlock: 32, blocks: 2048, cols: 9, scanWork: 33 * time.Microsecond},
@@ -203,11 +207,23 @@ func BenchmarkFixedBucketShuffleUnderScan(b *testing.B) {
 	} {
 		for _, dop := range []int{4, 8, 16, 32} {
 			cols := max(tc.cols, 4)
-			b.Run(fmt.Sprintf("rows=%d/cols=%d/dop=%d", tc.rowsPerBlock, cols, dop), func(b *testing.B) {
+			name := fmt.Sprintf("rows=%d/cols=%d/dop=%d", tc.rowsPerBlock, cols, dop)
+			if tc.solo {
+				name = fmt.Sprintf("solo/rows=%d/cols=%d/dop=%d", tc.rowsPerBlock, cols, dop)
+			}
+			b.Run(name, func(b *testing.B) {
 				defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(min(dop, runtime.NumCPU())))
 				var wall, cpu time.Duration
 				for range b.N {
 					w := newStagedWorkers(b, dop, func(i int, mp *mpool.MPool) *repeatChild {
+						if tc.solo {
+							child := &repeatChild{MockOperator: colexec.NewMockOperator()}
+							if i == 0 {
+								keys := keysForBucket(1, uint64(dop), tc.rowsPerBlock)
+								child.bat, child.times = wideKeyBatch(mp, keys, cols), tc.blocks
+							}
+							return child
+						}
 						keys := mixedKeys(dop, tc.rowsPerBlock/dop, int64(i)<<32)
 						return &repeatChild{
 							MockOperator: colexec.NewMockOperator(),

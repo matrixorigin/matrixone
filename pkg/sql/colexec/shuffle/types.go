@@ -169,8 +169,11 @@ type container struct {
 	// stageReady is set when a stage fills, so the producer looks for a stage
 	// to write only then.
 	stageReady bool
-	childDone  bool
-	heldLast   *batch.Batch
+	// stageClosedSeen is the pool's closed-bucket count at the producer's
+	// last look for closed stages.
+	stageClosedSeen int32
+	childDone       bool
+	heldLast        *batch.Batch
 }
 
 type directHandoff struct {

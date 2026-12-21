@@ -564,8 +564,7 @@ func (shuffle *Shuffle) initStages() {
 
 // canStage reports whether rows of bat may be staged, in O(columns) and
 // without reading rows. A batch wider than stageMaxColumns is written
-// directly, and so is one with a varlen vector that has area storage or a
-// dictionary. A constant vector is
+// directly, and so is one with a varlen column. A constant vector is
 // copied into a stage as rows sharing one value; copying those into the pool
 // would expand the shared value once per row. A batch with a selection is
 // not compacted. Both are written directly, as before staging.
@@ -577,19 +576,19 @@ func (shuffle *Shuffle) canStage(bat *batch.Batch) bool {
 		if vec == nil || vec.IsConst() {
 			return false
 		}
-		// Only a flat varlen vector without area storage is known to hold
-		// inline values alone; any other could need area storage in a stage,
-		// which would grow, and be kept or rebuilt, per column.
-		if vec.GetType().IsVarlen() && (vec.IsDict() || len(vec.GetArea()) > 0) {
+		// Fixed-width rows only. A varlen value is copied per row, with its
+		// descriptor and any area bytes, so staging copies it twice for a
+		// lock that may not even be contended; and its area would grow, and
+		// be kept or rebuilt, per column.
+		if vec.GetType().IsVarlen() {
 			return false
 		}
 	}
 	return true
 }
 
-// stageWriteSize returns the bytes rows of bat take in a stage. canStage has
-// already refused any batch whose varlen values could need area storage, so
-// a row takes exactly its descriptors and fixed-width values.
+// stageWriteSize returns the bytes rows of bat take in a stage. canStage
+// admits fixed-width columns only, so a row takes exactly their widths.
 func stageWriteSize(bat *batch.Batch, rows int) int {
 	size := 0
 	for _, vec := range bat.Vecs {
@@ -600,10 +599,16 @@ func stageWriteSize(bat *batch.Batch, rows int) int {
 
 // releaseClosedStages frees the stages of buckets whose consumers have
 // closed, before the producer stages or writes more, a stage that is the
-// pending write included. A closed bucket takes no more rows, so its staged
+// pending write included. It looks at the buckets only when one closed since
+// its last look. A closed bucket takes no more rows, so its staged
 // rows and capacity have no use.
 func (shuffle *Shuffle) releaseClosedStages(proc *process.Process) {
 	sp := shuffle.ctr.shufflePool
+	closed := sp.closedCount.Load()
+	if closed == shuffle.ctr.stageClosedSeen {
+		return
+	}
+	shuffle.ctr.stageClosedSeen = closed
 	for bucket, stage := range shuffle.ctr.stages {
 		if stage == nil || !sp.bucketClosed(bucket) {
 			continue
@@ -834,6 +839,7 @@ func (shuffle *Shuffle) freeStages(proc *process.Process) {
 	shuffle.ctr.stageCursor = 0
 	shuffle.ctr.stageDrain = false
 	shuffle.ctr.stageReady = false
+	shuffle.ctr.stageClosedSeen = 0
 	shuffle.ctr.childDone = false
 	shuffle.ctr.heldLast = nil
 }

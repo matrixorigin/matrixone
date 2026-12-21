@@ -98,6 +98,9 @@ type ShufflePool struct {
 	// producer staging rows skips a bucket already closed. It only ever turns
 	// true, so a stale false costs a copy the locked write then drops.
 	closedHint []atomic.Bool
+	// closedCount counts the buckets closed so far, so a producer can tell in
+	// one load whether any closed since it last looked.
+	closedCount atomic.Int32
 
 	// Recycle storage is sharded by the local holder bound, not by the global
 	// bucket count. This keeps lookup O(1), gives each concurrent holder two
@@ -505,6 +508,7 @@ func (sp *ShufflePool) closeConsumer(bucket int32, m *mpool.MPool) {
 	}
 	sp.closed[bucket] = true
 	sp.closedHint[bucket].Store(true)
+	sp.closedCount.Add(1)
 	ready := len(sp.readyProducers[bucket])
 	for _, set := range sp.batchSets[bucket] {
 		for i := 0; i < set.Length(); i++ {
