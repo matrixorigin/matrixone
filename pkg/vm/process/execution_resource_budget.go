@@ -1009,8 +1009,13 @@ type ExecutionResourceGeneration struct {
 	// recoverySlackFrozen while a lowered cap holds draws; raises take from
 	// it without b.mu. recoverySlackDrawn is set while g is listed in the
 	// budget's recoverySlackDrawn. See execution_recovery_slack.go.
-	recoverySlackLeft                                       atomic.Uint64
+	recoverySlackLeft atomic.Uint64
+	// recoverySlackDrawn is read on every lock-free draw but written about
+	// once per read, so it sits on its own cache line, away from the
+	// balance the draws write.
+	_                                                       [64]byte
 	recoverySlackDrawn                                      atomic.Bool
+	_                                                       [64]byte
 	reserveCount, rejectCount, reconcileCount, releaseCount uint64
 	peakUsed                                                uint64
 }
