@@ -7735,19 +7735,50 @@ func Test_statement_type(t *testing.T) {
 }
 
 func TestAlterTableRenameAdmissionInUncommittedTransaction(t *testing.T) {
+	ctrl := gomock.NewController(t)
 	ctx := context.Background()
-	ses := &Session{feSessionImpl: feSessionImpl{
-		txnHandler: &TxnHandler{optionBits: OPTION_BEGIN},
-	}}
+	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+	storage := mock_frontend.NewMockEngine(ctrl)
+	database := mock_frontend.NewMockDatabase(ctrl)
+	sequence := mock_frontend.NewMockRelation(ctrl)
+	ordinary := mock_frontend.NewMockRelation(ctrl)
+
+	storage.EXPECT().Database(gomock.Any(), "mo_catalog", txnOp).Return(database, nil).Times(2)
+	database.EXPECT().Relation(gomock.Any(), "rn", nil).Return(sequence, nil)
+	database.EXPECT().Relation(gomock.Any(), "ordinary", nil).Return(ordinary, nil)
+	sequence.EXPECT().GetTableDef(gomock.Any()).Return(&plan0.TableDef{
+		Name:      "rn",
+		TableType: catalog.SystemSequenceRel,
+	})
+	sequence.EXPECT().GetTableID(gomock.Any()).Return(uint64(1))
+	ordinary.EXPECT().GetTableDef(gomock.Any()).Return(&plan0.TableDef{
+		Name:      "ordinary",
+		TableType: catalog.SystemOrdinaryRel,
+	})
+	ordinary.EXPECT().GetTableID(gomock.Any()).Return(uint64(2))
+
+	ses, _ := newObservedProtocolSession()
+	ses.txnHandler = InitTxnHandler("", storage, ctx, txnOp)
+	ses.txnHandler.SetOptionBits(OPTION_BEGIN)
+	ses.txnCompileCtx = InitTxnCompilerContext("mo_catalog")
+	ses.txnCompileCtx.SetExecCtx(&ExecCtx{reqCtx: ctx, ses: ses})
 
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "alter table rn rename to rn2", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
 
 	allowed, err := statementCanBeExecutedInUncommittedTransaction(ctx, ses, stmt)
+	require.False(t, allowed)
+	require.ErrorContains(t, err, "ALTER TABLE RENAME in an active transaction")
+	require.True(t, isAlterTableRename(stmt.(*tree.AlterTable)))
+
+	ordinaryRename, err := parsers.ParseOne(ctx, dialect.MYSQL, "alter table ordinary rename to ordinary2", 1)
+	require.NoError(t, err)
+	defer ordinaryRename.Free()
+
+	allowed, err = statementCanBeExecutedInUncommittedTransaction(ctx, ses, ordinaryRename)
 	require.True(t, allowed)
 	require.NoError(t, err)
-	require.True(t, isAlterTableRename(stmt.(*tree.AlterTable)))
 
 	columnRename, err := parsers.ParseOne(ctx, dialect.MYSQL, "alter table rn rename column a to b", 1)
 	require.NoError(t, err)
