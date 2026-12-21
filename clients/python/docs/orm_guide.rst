@@ -794,3 +794,27 @@ Next Steps
 * Explore :doc:`vector_guide` for vector operations with ORM
 * Learn about :doc:`fulltext_guide` for fulltext search with ORM
 * Check out the :doc:`examples` for comprehensive usage examples
+
+Mapping fields with legacy Query
+--------------------------------
+
+A legacy ``matrixone.orm.Query`` returns instances of its root model.
+A JOIN without a projection reads only that model's columns. When selecting
+fields explicitly, qualify root columns with the table name or use mapped
+attributes. Use an explicit alias that names a readable model property
+for expressions and fields from other tables. A bare joined wildcard or
+an unlabelled expression with a matching cursor name raises ValueError.
+
+.. code-block:: python
+
+   from matrixone.orm import Query
+
+   query = Query(User, client).join("users AS manager", "users.manager_id = manager.id")
+   rows = query.select(User.id, "manager.name AS manager_name").all()
+
+Here ``manager_name`` must be a mapped property of ``User``. For rows
+containing arbitrary expressions, use ``client.query(User).select(...)``
+and assign distinct labels for named access. Explicit aliases authorize
+assignment even when another selected field uses the same destination.
+For example, selecting ``manager.id AS id`` after ``User.id`` replaces
+the root id with the manager id. Use separate mapped names to keep both.

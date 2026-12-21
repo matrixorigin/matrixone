@@ -23,6 +23,8 @@ from collections.abc import Mapping
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from enum import Enum
+from numbers import Integral
+from uuid import UUID
 import re
 
 from .exceptions import BranchError, ConnectionError
@@ -62,12 +64,65 @@ def _temporal_literal(kind, scale, literal):
     return f"'{prefix}{sign}{hours.zfill(2)}:{minutes}:{seconds}{suffix}'"
 
 
+# 4.2.9 reports storage bits (including INT(24) for MEDIUMINT), while
+# current servers return SQL type names without display widths.
+_INT_BITS = {'tinyint': 8, 'smallint': 16, 'mediumint': 24, 'int': 32, 'bigint': 64}
+_INTEGER_TYPE = re.compile(r'(tinyint|smallint|mediumint|int|bigint|bit)( unsigned)?(?:\(([0-9]{1,2})\))?')
+
+
+def _integer_literals(match, keys):
+    name, unsigned, width = match.groups()
+    if name == 'bit':
+        bits = int(width or 0)
+        unsigned = True
+        if not 1 <= bits <= 64:
+            raise BranchError('Invalid BIT primary key width for PICK')
+    else:
+        bits = _INT_BITS[name]
+        if name == 'int' and width == '24':
+            bits = 24
+        elif width and int(width) != bits:
+            raise BranchError('Invalid integer primary key width for PICK')
+    bound = 1 << (bits if unsigned else bits - 1)
+    lower = 0 if unsigned else -bound
+    values = []
+    for key in keys:
+        if not isinstance(key, Integral):
+            raise BranchError('PICK requires an integer primary key')
+        value = int(key)
+        if not lower <= value < bound:
+            raise BranchError('PICK requires an in-range integer primary key')
+        values.append(str(value))
+    return values
+
+
 def _pick_literals(result, keys, literals):
     """Validate the entire batch against the source PK before dispatch."""
     rows = rows_from_result(result)
     if len(rows) != 1 or len(rows[0]) < 2 or not isinstance(rows[0][1], str) or not rows[0][1].strip():
         raise BranchError('Cannot determine the scalar primary key type for PICK')
     kind = rows[0][1].strip().lower()
+    # A valid SQL literal need not identify the same row in native PICK.
+    # Admit only known key domains. In particular ENUM consumes ordinals
+    # even for quoted labels, and BOOL treats every nonzero number as true.
+    if kind in ('bool', 'boolean', 'bool(0)', 'boolean(0)'):
+        if any(not isinstance(key, Integral) or int(key) not in (0, 1) for key in keys):
+            raise BranchError('PICK requires a boolean or integer 0 or 1')
+        return [str(int(key)) for key in keys]
+    integer = _INTEGER_TYPE.fullmatch(kind)
+    if integer:
+        return _integer_literals(integer, keys)
+    if re.fullmatch(r'(?:var)?char(?:\([0-9]+\))?', kind):
+        if any(isinstance(key, bool) or not isinstance(key, (str, Integral)) for key in keys):
+            raise BranchError('PICK text keys require strings or integers')
+        return literals
+    if kind in ('uuid', 'uuid(0)'):
+        if not all(isinstance(key, (UUID, str)) for key in keys):
+            raise BranchError('PICK requires a UUID or UUID string')
+        try:
+            return [f"'{UUID(str(key))}'" for key in keys]
+        except ValueError as exc:
+            raise BranchError('Invalid UUID primary key for PICK') from exc
     if kind.startswith(('date', 'time')):
         temporal = _TEMPORAL_TYPE.fullmatch(kind)
         if not temporal:
@@ -78,7 +133,7 @@ def _pick_literals(result, keys, literals):
         except ValueError as exc:
             raise BranchError(f'Invalid or lossy temporal PICK key for {name.upper()}') from exc
     if not kind.startswith(('decimal', 'numeric')):
-        return literals
+        raise BranchError('Unsupported primary key type for PICK: ' + kind.split('(')[0])
     match = re.fullmatch(r'(?:decimal|numeric)\((\d+),\s*(\d+)\)(?: unsigned)?(?: zerofill)?', kind)
     if not match:
         raise BranchError('Cannot determine the DECIMAL primary key precision for PICK')

@@ -727,3 +727,41 @@ def test_legacy_projection_verifies_column_origin_on_actual_connection(client):
                 session.execute('SET sql_mode=?', (previous,))
     finally:
         client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+def test_legacy_projection_uses_root_identity_and_explicit_labels(client):
+    from matrixone.orm import Query
+
+    table = 'origin_' + uuid.uuid4().hex
+
+    class Root(declarative_base()):
+        __tablename__ = table
+        id = sa.Column(sa.Integer, primary_key=True)
+        n = sa.Column(sa.Integer)
+
+    def joined(owner):
+        return Query(Root, owner).join(f'{table} rhs', f'{table}.id + 1 = rhs.id')
+
+    client.execute(f'CREATE TABLE {table}(id INT PRIMARY KEY, n INT)')
+    try:
+        client.execute(f'INSERT INTO {table} VALUES (1,4),(2,7)')
+        with client.session() as session:
+            for owner in (client, session):
+                assert joined(owner).count() == 1
+                assert joined(owner).select(Root.id).scalar() == 1
+                row = joined(owner).one()
+                assert (row.id, row.n) == (1, 4)
+                for field in ('*', 'rhs.*', f'{table}.*, rhs.ID', f'{table}.*, (rhs.n)'):
+                    with pytest.raises(ValueError, match='JOIN'):
+                        joined(owner).select(field).one()
+                # A derived table can report the root's table name in
+                # cursor metadata. Its SQL qualifier still identifies rhs.
+                derived = Query(Root, owner).join(f'(SELECT * FROM {table}) rhs', f'{table}.id + 1 = rhs.id')
+                with pytest.raises(ValueError, match='JOIN'):
+                    derived.select(f'{table}.*, rhs.ID').one()
+                with pytest.raises(ValueError, match='unverified'):
+                    joined(owner).select(Root.id, sa.literal('id')).one()
+                row = joined(owner).select(Root.id, 'rhs.id AS n').one()
+                assert (row.id, row.n) == (1, 2)
+    finally:
+        client.execute(f'DROP TABLE IF EXISTS {table}')

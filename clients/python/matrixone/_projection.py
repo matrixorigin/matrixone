@@ -7,7 +7,7 @@ from collections import Counter
 from typing import NamedTuple, Optional
 
 from sqlalchemy import Column
-from sqlalchemy.sql.elements import TextClause
+from sqlalchemy.sql.elements import Label, TextClause
 from sqlalchemy.sql.functions import FunctionElement
 
 from ._sql_literals import _SIMPLE_IDENTIFIER, _WORD, _quoted_or_comment_end, identifier_parts
@@ -42,35 +42,34 @@ _COMMENT_VERSION = re.compile(r'[0-9]*')
 _PROJECTION_NAME = r'(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|[\w$]+)'
 _QUALIFIED_STAR = re.compile(rf'(?:({_PROJECTION_NAME})\s*\.\s*)?({_PROJECTION_NAME})\s*\.\s*\*')
 _COLUMN_REFERENCE = re.compile(
-    rf'(?P<left>(?:\(\s*)*)(?P<prefix>(?:{_PROJECTION_NAME}\s*\.\s*){{0,2}})'
+    rf'(?P<left>(?:\(\s*)*)(?P<prefix>(?:{_PROJECTION_NAME}\s*\.\s*)?(?P<table>{_PROJECTION_NAME})\s*\.\s*)?'
     rf'(?P<name>{_PROJECTION_NAME})(?P<right>(?:\s*\))*)'
 )
 _JOIN_NAME = re.compile(
     rf'(?:({_PROJECTION_NAME})\s*\.\s*)?({_PROJECTION_NAME})(?:\s+(?:AS\s+)?({_PROJECTION_NAME}))?',
     re.IGNORECASE,
 )
+_ALIAS = re.compile(rf'\s({_PROJECTION_NAME})$')
 
 
-def _column_reference(field):
-    """Identify direct columns and tokens that require cursor confirmation."""
-    field = _SELECT_OPTIONS.sub('', field.strip())
-    # Unaliased string literals can have the same cursor label as a model
-    # key. An explicit alias following the closing quote is intentional.
-    token = field.lstrip('( \n\t\r')
-    if token.startswith(("'", '"', '$')):
-        end = _quoted_or_comment_end(token, 0, ())
-        if end and not token[end:].strip(') \n\t\r'):
-            if not token.startswith('"'):
-                return None, True
-            return token[1:end - 1].replace('""', '"'), True
-    match = _COLUMN_REFERENCE.fullmatch(field)
-    if match is None or match['left'].count('(') != match['right'].count(')'):
-        return None, False
-    name = match['name']
-    needs_source = not match['prefix'] and (name.isdigit() or name.lower() in ('null', 'true', 'false'))
+def _unquote(name):
     if name[0] in ('"', '`'):
-        name = name[1:-1].replace(name[0] * 2, name[0])
-    return name, needs_source
+        return name[1:-1].replace(name[0] * 2, name[0])
+    return name
+
+
+def _raw_field(sql, expression):
+    """A cursor label alone never authorizes assignment to a model key."""
+    sql = _SELECT_OPTIONS.sub('', sql.strip())
+    match = _COLUMN_REFERENCE.fullmatch(sql)
+    if match and match['left'].count('(') == match['right'].count(')'):
+        name = match['name']
+        prefix = match['prefix']
+        source = _unquote(match['table']) if prefix else None
+        ambiguous = not prefix and (name.startswith('"') or name.isdigit() or name.lower() in ('null', 'true', 'false'))
+        return _Field(expression, storage=_unquote(name), source=source, needs_source=ambiguous)
+    alias = _ALIAS.search(sql)
+    return _Field(expression, alias=_unquote(alias[1]) if alias else None)
 
 
 def join_name(target):
@@ -148,6 +147,8 @@ def _projection_fields(sql, modes):
 class _Field(NamedTuple):
     expression: object = None
     storage: Optional[str] = None
+    source: Optional[str] = None
+    alias: Optional[str] = None
     needs_source: bool = False
     star: Optional[tuple] = None  # () is *, (table,) and (schema, table) are qualified.
 
@@ -162,7 +163,10 @@ def _fields(column):
     elif getattr(column, 'is_literal', False):
         sql = column.name
     else:
-        yield _Field(expression=column, storage=column.name if isinstance(column, Column) else None)
+        if isinstance(column, Column):
+            yield _Field(column, storage=column.name, source=getattr(column.table, 'name', None))
+        else:
+            yield _Field(column, alias=column.name if isinstance(column, Label) else None)
         return
     parts = projection_fields(sql)
     for part in parts:
@@ -171,7 +175,7 @@ def _fields(column):
         elif part.endswith('.*'):
             yield _Field(star=identifier_parts(part[:-2], qualified=True))
         else:
-            yield _Field(column if len(parts) == 1 else None, *_column_reference(part))
+            yield _raw_field(part, column if len(parts) == 1 else None)
 
 
 def _source_columns(qualifier, sources, raw_names):
@@ -249,7 +253,8 @@ class Projection:
             if width < 1 or (stars > 1 and (opaque or list(actual) != [c.name for c in columns])):
                 raise ValueError('Cannot determine wildcard boundaries for query result')
             if dialect is None:
-                slots.extend(_Field(storage=name, star=field.star) for name in actual)
+                source = field.star[-1] if field.star else None
+                slots.extend(_Field(storage=name, source=source, star=field.star) for name in actual)
             else:
                 slots.extend(_Field(expression=col) for col in _align(columns, actual, dialect))
         if len(slots) != len(names):
@@ -266,7 +271,7 @@ class Projection:
             for slot, name in zip(slots, names)
         ]
 
-    def attributes(self, names, model, mapped, sources=()):
+    def attributes(self, names, model, mapped, sources=(), *, joined=False):
         """Map legacy rows to physical columns or explicitly named properties."""
         table = model.__table__
         physical = {name: key for key, name in mapped.items()}
@@ -278,16 +283,21 @@ class Projection:
         slots = self.bind(names, [table])
         attributes = []
         for index, (field, label) in enumerate(zip(slots, names)):
-            # Double quotes can delimit a literal even on a server that
-            # accepted SET sql_mode='ANSI_QUOTES'. Only trust this cursor.
-            if field.needs_source and (len(sources) != len(names) or not sources[index]):
-                raise ValueError('Cannot map unverified literal or quoted column. Use backticks or an explicit alias.')
+            # The visible table alias distinguishes self-joins. An explicit
+            # label is the only way to map a foreign field onto this model.
+            origin = sources[index] if len(sources) == len(names) else None
+            if field.needs_source and not origin:
+                raise ValueError('Cannot map unverified quoted column. Use backticks or an explicit alias.')
             name = field.storage
             if name is None:
+                if field.alias != label or field.alias is None:
+                    raise ValueError('Cannot map unverified expression. Use an explicit alias.')
                 if label not in readable and label not in physical:
                     raise ValueError(f'Unknown projected model attribute: {label}')
                 attributes.append(label if label in readable else physical[label])
                 continue
+            if joined and (field.source != table.name or (origin and origin != table.name)):
+                raise ValueError('JOIN projections require root-qualified fields or explicit aliases')
             if name not in declared:
                 candidates = folded.get(name.lower(), ())
                 if field.star is not None and not candidates:

@@ -40,6 +40,7 @@ from ._query_compilation import (
     normalize_expression,
 )
 from ._projection import Projection, RowData, join_name
+from ._utils import rows_from_result
 from ._sql_literals import identifier_parts, sql_identifier, sql_literal, substitute_parameters
 from .sql_builder import _validate_mutation_clauses
 from copy import copy
@@ -256,14 +257,16 @@ class Query:
 
     def select(self, *columns) -> "Query":
         """Select specific columns"""
-        if not columns:
-            # Select all columns from the SQLAlchemy model
-            if hasattr(self.model_class, "__table__"):
-                self._projection = Projection(col.name for col in self.model_class.__table__.columns)
-            else:
-                self._projection = Projection()
-        else:
-            self._projection = Projection(_project_columns(columns))
+        # Legacy queries assign physical slots directly. Do not turn a
+        # foreign column into an apparent user alias during disambiguation.
+        fields = []
+        for col in columns:
+            if _computed_attribute(col) and col.class_ is not self.model_class:
+                raise ValueError('JOIN computed properties require an explicit alias')
+            fields.append(_project(col))
+        if not fields and hasattr(self.model_class, '__table__'):
+            fields = list(self.model_class.__table__.columns)
+        self._projection = Projection(fields)
         return self
 
     def filter(self, condition: str, *params) -> "Query":
@@ -456,22 +459,26 @@ class Query:
         self._offset_count = count
         return self
 
+    def _read_projection(self):
+        if self._projection:
+            return self._projection
+        table = getattr(self.model_class, '__table__', None)
+        if self._joins and table is not None:
+            return Projection([sql_identifier(table.name) + '.*'])
+        return Projection(['*'])
+
     @statement_compilation
-    def _build_select_sql(self) -> tuple[str, List[Any]]:
+    def _build_select_sql(self, projection=None) -> tuple[str, List[Any]]:
         """Build SELECT SQL query using unified SQL builder"""
         from .sql_builder import MatrixOneSQLBuilder
 
         builder = MatrixOneSQLBuilder()
 
-        # Build SELECT clause
-        if self._projection:
-            columns = (
-                compile_expression(col, self.model_class, projection=True) if hasattr(col, 'compile') else str(col)
-                for col in self._projection.columns
-            )
-            builder.select(*columns)
-        else:
-            builder.select_all()
+        columns = (
+            compile_expression(col, self.model_class, projection=True) if hasattr(col, 'compile') else str(col)
+            for col in (projection or self._read_projection()).columns
+        )
+        builder.select(*columns)
 
         # Build FROM clause with snapshot
         builder.from_table(_model_table_name(self.model_class, legacy=True), self.snapshot_name)
@@ -505,7 +512,8 @@ class Query:
 
     def all(self) -> List:
         """Execute query and return all results using mapped attribute names."""
-        sql, params = self._build_select_sql()
+        projection = self._read_projection()
+        sql, params = self._build_select_sql(projection)
         result = self._execute(sql, params)
         if not hasattr(result, 'rows'):
             from .client import ResultSet
@@ -519,9 +527,8 @@ class Query:
         mapped = self._mapped_columns()
         if mapped is None:
             return [self.model_class(**dict(zip(columns, row))) for row in result.rows]
-        projection = self._projection or Projection(['*'])
         attributes = projection.attributes(
-            columns, self.model_class, mapped, getattr(result, '_matrixone_sources', ())
+            columns, self.model_class, mapped, getattr(result, '_matrixone_sources', ()), joined=bool(self._joins)
         )
         return [
             self.model_class(**{key: value for key, value in zip(attributes, row) if key is not None})
@@ -648,7 +655,7 @@ class Query:
             # by position before model construction loses that distinction.
             query = _first_query(self)
             sql, params = query._build_select_sql()
-            rows = query._execute(sql, params).rows
+            rows = rows_from_result(query._execute(sql, params))
             return rows[0][0] if rows else None
 
         result = self.first()
@@ -680,8 +687,8 @@ class Query:
     def count(self) -> int:
         """Execute query and return count of results"""
         sql, params = self._build_select_sql()
-        result = self._execute(_count_sql(sql), params)
-        return result.rows[0][0] if result.rows else 0
+        rows = rows_from_result(self._execute(_count_sql(sql), params))
+        return rows[0][0] if rows else 0
 
     def insert(self, **kwargs) -> "Query":
         """Start INSERT operation"""

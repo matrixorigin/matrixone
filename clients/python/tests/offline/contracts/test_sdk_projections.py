@@ -406,3 +406,29 @@ def test_legacy_mapped_projection_compiles_storage_and_computed_keys(client):
         assert (row.id, row.value, row.n) == (1, 4, 8)
     row = Query(Colliding, client).select(Colliding.value).one()
     assert row.value == 4 and row.n is None
+
+
+def test_legacy_expressions_need_an_explicit_destination(client):
+    for expression in (sa.literal('id'), sa.bindparam('v', 'id'), sa.literal_column("'id'"), "'id'"):
+        with pytest.raises(ValueError, match='unverified'):
+            Query(Item, client).select(Item.id, expression).one()
+    row = Query(Item, client).select(Item.id, sa.literal('id').label('text')).one()
+    assert (row.id, row.text) == (1, 'id')
+
+
+def test_legacy_self_join_requires_root_fields_or_explicit_aliases(client):
+    client.execute("INSERT INTO items VALUES (2, 7, 'blue')")
+
+    def joined():
+        return Query(Item, client).join('items rhs', 'items.id + 1 = rhs.id')
+
+    assert joined().one().id == 1
+    for field in ('*', 'rhs.*', 'items.*, rhs.ID', 'items.*, (rhs.n)'):
+        with pytest.raises(ValueError, match='JOIN'):
+            joined().select(field).one()
+    other = sa.orm.aliased(Item, name='rhs')
+    with pytest.raises(ValueError, match='JOIN'):
+        joined().select(Item.id, other.id).one()
+    for field in ('rhs.id AS n', other.id.label('n')):
+        row = joined().select(Item.id, field).one()
+        assert (row.id, row.n) == (1, 2)

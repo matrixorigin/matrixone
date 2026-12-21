@@ -273,6 +273,21 @@ Each batch first reads the source primary key type with one SHOW COLUMNS
 statement. This also applies to integers, which the server can interpret
 as compact dates. Keep the schema stable until PICK completes.
 
+PICK validates all keys before sending a write. A rejected key stops the
+whole batch. Use the following inputs for the source primary key type.
+
+* BOOLEAN accepts Python booleans and the integers 0 and 1.
+* Integer and BIT columns accept integers within the declared range.
+* CHAR and VARCHAR accept strings and decimal integer inputs. The integer
+  1 selects text ``'1'``. Use a string to preserve leading zeros. Boolean
+  inputs are rejected for text keys.
+* UUID accepts UUID objects and UUID strings.
+* DECIMAL and temporal types follow the precision rules below.
+
+The helper rejects ENUM, SET, floating-point, binary, composite and
+unrecognized primary keys. For example, native PICK can interpret the
+ENUM label ``'1'`` as the first ordinal and overwrite a different row.
+
 For DATE use a Python date or ``YYYY-MM-DD``. For TIME use a time,
 timedelta or ``[-]HH:MM:SS[.fraction]``. DATETIME and TIMESTAMP accept
 a naive datetime or ``YYYY-MM-DD HH:MM:SS[.fraction]`` in the session
@@ -284,7 +299,7 @@ spaces, misplaced signs and values requiring rounding reject the entire
 batch before PICK. Extra trailing zeros are accepted. VARCHAR keys retain
 their original text.
 Native PICK can round keys on older and current servers.
-Supply text keys as ``str``. Binary keys are rejected because the server
+Binary keys are rejected because the server
 can interpret the hex literal as a different text key.
 Text keys can contain backslashes. The SDK rejects NUL and text containing
 both a backslash and a dollar sign before sending the statement, because the

@@ -756,3 +756,37 @@ async def test_pick_temporal_keys_are_lossless(client, async_client, kind):
         finally:
             for table in (src, dst):
                 client.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async'])
+async def test_pick_only_writes_verified_key_domains(client, async_client, kind):
+    owner = client if kind == 'sync' else async_client
+    cases = [
+        ('BOOLEAN', [0, 1], [2, -1], True),
+        ('TINYINT UNSIGNED', [0, 255], [-1, 256], 255),
+        ('BIT(3)', [0, 7], [8], 7),
+        ('DOUBLE', [1, 2], [1.0], None),
+    ]
+    if os.environ.get('MO_SDK_TARGET') == 'current-source':
+        cases.append(("ENUM('b','a','1')", ['b', 'a', '1'], ['1', '2'], None))
+    for typ, keys, invalid, valid in cases:
+        src, dst = name('domain_src_'), name('domain_dst_')
+        try:
+            for table, offset in [(src, 10), (dst, 20)]:
+                client.execute(f'CREATE TABLE {table}(k {typ} PRIMARY KEY, v INT)')
+                for i, key in enumerate(keys):
+                    client.execute(f'INSERT INTO {table} VALUES (?,?)', (key, offset + i))
+            select = f'SELECT k,v FROM {dst} ORDER BY v'
+            before = client.execute(select).rows
+            for bad in invalid:
+                batch = [bad] if valid is None else [keys[0], bad]
+                with pytest.raises(BranchError):
+                    await resolve(owner.branch.pick(src, dst, batch, 'accept'))
+                assert client.execute(select).rows == before
+            if valid is not None:
+                await resolve(owner.branch.pick(src, dst, [valid], 'accept'))
+                assert client.execute(select).rows == [(before[1][0], 11), before[0]]
+        finally:
+            for table in (src, dst):
+                client.execute(f'DROP TABLE IF EXISTS {table}')

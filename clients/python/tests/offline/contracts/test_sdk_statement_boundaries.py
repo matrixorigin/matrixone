@@ -195,3 +195,29 @@ def test_pick_validates_entire_temporal_batch(kind, valid, invalid):
     execute.reset_mock()
     manager.pick('src', 'dst', [valid])
     assert execute.call_count == 2
+
+
+@pytest.mark.parametrize('kind,bad', [
+    ('boolean', 2), ('BOOL(0)', -1), ('boolean', 'yes'), ('boolean', 1.0),
+    ("enum('b','a','1')", '1'), ('SET(0)', '1'), ('future_type', 1),
+    ('float', 1), ('DOUBLE(0)', 1), ('binary(32)', '1'), ('bit(3)', 8), ('uuid', 10**31),
+    ('tinyint unsigned', -1), ('INT(24)', 8388608), ('bigint unsigned(64)', 2**64),
+    ('int', 1.0), ('int', '01'), ('varchar(32)', 1.25), ('varchar(32)', True),
+])
+def test_pick_rejects_ambiguous_key_types_before_writing(kind, bad):
+    execute = Mock(return_value=SimpleNamespace(rows=[('k', kind)]))
+    manager = BranchManager(SimpleNamespace(_engine=object(), execute=execute))
+    with pytest.raises(BranchError):
+        manager.pick('src', 'dst', [1, bad], 'accept')
+    execute.assert_called_once_with("SHOW COLUMNS FROM src WHERE `Key`='PRI'")
+
+
+@pytest.mark.parametrize('kind,keys', [
+    ('BOOL(0)', [False, True, 0, 1]), ('boolean', [0, 1]),
+    ('INT(24)', [-8388608, 8388607]), ('bigint unsigned(64)', [0, 2**64 - 1]),
+    ('tinyint unsigned', [0, 255]), ('bit(3)', [0, 7]),
+])
+def test_pick_accepts_exact_keys_on_both_metadata_formats(kind, keys):
+    execute = Mock(return_value=SimpleNamespace(rows=[('k', kind)]))
+    BranchManager(SimpleNamespace(_engine=object(), execute=execute)).pick('src', 'dst', keys)
+    assert execute.call_count == 2
