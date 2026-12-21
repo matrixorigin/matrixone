@@ -348,6 +348,7 @@ func TestNewProbeErrors(t *testing.T) {
 		moerr.NewOOMNoCtx(),
 		moerr.NewInternalErrorNoCtx("broken"),
 		moerr.NewTxnNeedRetryNoCtx(),
+		moerr.NewInvalidInputNoCtx("truncated sharding read batch"),
 		errors.Join(bad, moerr.NewOOMNoCtx()),
 	} {
 		require.False(t, p.hold(feeding(regs[1]), err), "%v", err)

@@ -222,10 +222,10 @@ func (p *probeErrors) release() {
 }
 
 // isValueError reports whether err says that an expression cannot evaluate its
-// input: the numeric, function and invalid-input groups of moerr. A joined
-// error can hide another failure and does not count. Neither does an internal
-// error: some functions report bad input as one, but it can also be a defect.
+// input: the numeric and function group of moerr. The invalid-input group does
+// not count, because readers and spill files report damaged data with it. Neither
+// does an internal error, nor a joined error, which can hide another failure.
 func isValueError(err error) bool {
 	code, ok := moerr.GetMoErrCode(err)
-	return ok && code >= moerr.ErrDivByZero && code < moerr.ErrInvalidState
+	return ok && code >= moerr.ErrDivByZero && code < moerr.ErrBadConfig
 }
