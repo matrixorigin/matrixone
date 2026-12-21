@@ -36,9 +36,17 @@ func statementTestRow(id string) []string {
 	return row
 }
 
-func expectStatementFence(mock sqlmock.Sqlmock, row []string, exists bool) {
+func expectStatementLock(mock sqlmock.Sqlmock, row []string, replay bool) {
 	mock.ExpectBegin()
-	mock.ExpectExec(regexp.QuoteMeta(fmt.Sprintf("INSERT INTO system.statement_export_fence (shard, generation) VALUES (%d, 1) ON DUPLICATE KEY UPDATE generation = generation + 1", statementFenceShard(row[0])))).WillReturnResult(sqlmock.NewResult(0, 1))
+	mode := "write"
+	if replay {
+		mode = "replay"
+	}
+	mock.ExpectQuery(regexp.QuoteMeta(fmt.Sprintf("SELECT mo_ctl('cn','STATEMENTEXPORTLOCK','%d:%s')", statementFenceShard(row[0]), mode))).WillReturnRows(sqlmock.NewRows([]string{"lock"}).AddRow("OK"))
+}
+
+func expectStatementFence(mock sqlmock.Sqlmock, row []string, exists bool) {
+	expectStatementLock(mock, row, true)
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT EXISTS(SELECT 1 FROM `system`.statement_info WHERE statement_id = ? AND status = ? AND request_at = ? AND account_id = ?)")).WithArgs(row[0], row[16], row[13], uint32(42)).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(exists))
 }
 
@@ -50,7 +58,7 @@ func TestStatementBatchCommitReplyLost(t *testing.T) {
 	tbl := &table.Table{Database: "system", Table: "statement_info"}
 	load := "LOAD DATA INLINE"
 	failure := errors.New("commit reply lost")
-	expectStatementFence(mock, row, false)
+	expectStatementLock(mock, row, false)
 	mock.ExpectExec(load).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit().WillReturnError(failure)
 	require.ErrorIs(t, WriteStatementBatch(t.Context(), db, row, load), failure)
@@ -158,7 +166,7 @@ func TestStatementFenceSharedShard(t *testing.T) {
 	require.NoError(t, err)
 	defer db.Close()
 	for _, row := range [][]string{first, second} {
-		expectStatementFence(mock, row, false)
+		expectStatementLock(mock, row, false)
 		mock.ExpectExec("LOAD DATA INLINE").WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectCommit()
 		require.NoError(t, WriteStatementBatch(t.Context(), db, row, "LOAD DATA INLINE"))
@@ -173,7 +181,7 @@ func TestStatementWriteRowRecordsPreservesFallback(t *testing.T) {
 	row := statementTestRow("first")
 	row[8] = "a'b\\c"
 	original := append([]string(nil), row...)
-	expectStatementFence(mock, row, false)
+	expectStatementLock(mock, row, false)
 	failure := errors.New("load failed")
 	mock.ExpectExec("LOAD DATA INLINE").WillReturnError(failure)
 	mock.ExpectRollback()
@@ -188,13 +196,13 @@ func TestStatementWriteRowRecordsPreservesFallback(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
-func TestStatementFenceMissingSchema(t *testing.T) {
+func TestStatementFenceLockUnavailable(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
 	defer db.Close()
-	failure := errors.New("table does not exist")
+	failure := errors.New("lock unavailable")
 	mock.ExpectBegin()
-	mock.ExpectExec("INSERT INTO system.statement_export_fence").WillReturnError(failure)
+	mock.ExpectQuery("SELECT mo_ctl").WillReturnError(failure)
 	mock.ExpectRollback()
 	require.ErrorIs(t, WriteStatementBatch(t.Context(), db, statementTestRow("first"), "LOAD DATA INLINE"), failure)
 	require.NoError(t, mock.ExpectationsWereMet())

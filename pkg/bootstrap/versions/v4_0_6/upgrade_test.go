@@ -30,8 +30,7 @@ import (
 
 func TestUpgradeEntries(t *testing.T) {
 	require.Len(t, tenantUpgEntries, 5)
-	require.Len(t, clusterUpgEntries, 2)
-	require.Equal(t, createStatementExportFence.UpgSql, clusterUpgEntries[1].UpgSql)
+	require.Len(t, clusterUpgEntries, 1)
 	require.Equal(t, retireKafkaSinkDaemonTasks.UpgSql, clusterUpgEntries[0].UpgSql)
 	require.Equal(t, mongodb.TableConnections, tenantUpgEntries[0].TableName)
 	require.Equal(t, mongodb.TableMappings, tenantUpgEntries[1].TableName)
@@ -61,7 +60,7 @@ func TestUpgradeEntries(t *testing.T) {
 	require.Equal(t, "4.0.6", meta.Version)
 	require.Equal(t, "4.0.5", meta.MinUpgradeVersion)
 	require.Equal(t, versions.Yes, meta.UpgradeTenant)
-	require.Equal(t, uint32(6), meta.VersionOffset)
+	require.Equal(t, uint32(5), meta.VersionOffset)
 }
 
 func TestEnsureInformationSchemaCharacterSetsTableIsIdempotent(t *testing.T) {

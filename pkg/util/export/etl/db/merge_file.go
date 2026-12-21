@@ -125,7 +125,11 @@ func writeMergeFile(ctx context.Context, conn *sql.Conn, tbl *table.Table, row [
 			return err
 		}
 		queryCtx, cancel := context.WithTimeoutCause(ctx, timeout, moerr.CauseWriteRowRecords)
-		exists, err := lockStatementBatch(queryCtx, tx, row)
+		err = lockStatementBatch(queryCtx, tx, row, true)
+		var exists bool
+		if err == nil {
+			exists, err = isStatementRecordExisted(queryCtx, tx, row)
+		}
 		cancel()
 		if err != nil {
 			sqlFailed = true

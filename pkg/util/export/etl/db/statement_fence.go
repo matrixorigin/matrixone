@@ -24,8 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
 
-const StatementFenceTable = "statement_export_fence"
-const CreateStatementFenceSQL = "CREATE TABLE IF NOT EXISTS system." + StatementFenceTable + " (shard INT UNSIGNED PRIMARY KEY, generation BIGINT UNSIGNED NOT NULL)"
 const statementFenceShards = 256
 
 func IsStatementInfo(database, table string) bool {
@@ -38,21 +36,22 @@ func statementFenceShard(id string) uint32 {
 	return h.Sum32() % statementFenceShards
 }
 
-// lockStatementBatch serializes copies of a batch using its first statement ID.
-// The fence rows are created lazily and bounded by statementFenceShards. A real
-// write is necessary: a read-only lock cannot prevent conflicting SI commits.
-// The existence check runs after the write, in the same transaction as the LOADs.
-// All exporters and ETL workers must use this protocol. Drain legacy writers
-// and their in-flight transactions before relying on it after an upgrade.
-func lockStatementBatch(ctx context.Context, tx *sql.Tx, first []string) (bool, error) {
+// lockStatementBatch acquires a transaction-scoped lock for the first ID.
+// Live writers acquire this before LOAD; recovery acquires it before checking
+// visibility. A live batch is attempted once and handed to CSV on any error.
+// All writers and recovery workers must participate. Drain legacy writers and
+// their in-flight transactions before relying on this protocol after upgrade.
+func lockStatementBatch(ctx context.Context, tx *sql.Tx, first []string, replay bool) error {
 	if len(first) <= 16 || first[0] == "" {
-		return false, moerr.NewInvalidInput(ctx, "invalid statement_info first row")
+		return moerr.NewInvalidInput(ctx, "invalid statement_info first row")
 	}
-	query := fmt.Sprintf("INSERT INTO system.%s (shard, generation) VALUES (%d, 1) ON DUPLICATE KEY UPDATE generation = generation + 1", StatementFenceTable, statementFenceShard(first[0]))
-	if _, err := tx.ExecContext(ctx, query); err != nil {
-		return false, err
+	mode := "write"
+	if replay {
+		mode = "replay"
 	}
-	return isStatementRecordExisted(ctx, tx, first)
+	query := fmt.Sprintf("SELECT mo_ctl('cn','STATEMENTEXPORTLOCK','%d:%s')", statementFenceShard(first[0]), mode)
+	var result string
+	return tx.QueryRowContext(ctx, query).Scan(&result)
 }
 
 func isStatementRecordExisted(ctx context.Context, tx interface {
@@ -76,8 +75,7 @@ func WriteStatementBatch(ctx context.Context, db *sql.DB, first []string, loadSQ
 		return err
 	}
 	defer tx.Rollback()
-	exists, err := lockStatementBatch(ctx, tx, first)
-	if err != nil || exists {
+	if err := lockStatementBatch(ctx, tx, first, false); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, loadSQL); err != nil {
