@@ -83,22 +83,56 @@ func TestGraphShortestPlacementIsLinear(t *testing.T) {
 	require.Less(t, float64(many)/float64(few), 2.0, "%d bytes for 16 searches, %d for 64", few, many)
 }
 
-// A pattern without a path search keeps its predicate as written: a balanced
-// tree of conditions is not rebuilt into a list, which the binder splits in
-// quadratic time.
-func TestGraphTablePredicateKeepsShape(t *testing.T) {
+// graphNestedAnd returns n conditions joined by AND, inside depth parentheses.
+func graphNestedAnd(n, depth int) string {
+	var conditions []string
+	for i := 0; i < n; i++ {
+		conditions = append(conditions, fmt.Sprintf("b.name <> 'x%d'", i))
+	}
+	return strings.Repeat("(", depth) + strings.Join(conditions, " and ") + strings.Repeat(")", depth)
+}
+
+// graphWrappedAnd returns n conditions joined one at a time, each AND in
+// parentheses of its own.
+func graphWrappedAnd(n int) string {
+	e := "b.name <> 'x0'"
+	for i := 1; i < n; i++ {
+		e = fmt.Sprintf("(%s and b.name <> 'x%d')", e, i)
+	}
+	return e
+}
+
+// The graph predicate is joined again as a balanced tree, which the binder
+// splits in O(n log n) time, whatever its shape: a balanced tree, nested
+// parentheses, or a list with every AND in parentheses. Also when it has a
+// search and no condition moves.
+func TestGraphTablePredicateIsBalanced(t *testing.T) {
 	compiler := newGraphTestCompiler(t, graphEmployeeDDL, graphReportsDDL)
 	registerGraph(t, compiler, graphSplitDecl)
-	bytes := func(conditions int) uint64 {
-		sql := "select * from graph_table(split_graph match (a)-[is reports_to]->(b) where " + graphBalancedAnd(0, conditions) + " columns (a.name as n))"
-		n, err := graphPlanBytes(t, compiler, sql, newGraphPlanBudget())
-		require.NoError(t, err)
-		return n
+	for _, match := range []string{"(a)-[is reports_to]->(b)", "any shortest (a)-[is reports_to]->*(b)"} {
+		bytes := func(where string) uint64 {
+			sql := "select * from graph_table(split_graph match " + match + " where " + where + " columns (a.name as n))"
+			n, err := graphPlanBytes(t, compiler, sql, newGraphPlanBudget())
+			require.NoError(t, err)
+			return n
+		}
+		bytes(graphBalancedAnd(0, 64)) // warm up
+		for _, c := range []struct {
+			name      string
+			few, many string
+			growth    float64 // allowed for the larger input
+		}{
+			// 4 times the conditions.
+			{"balanced", graphBalancedAnd(0, 2048), graphBalancedAnd(0, 8192), 6},
+			{"wrapped", graphWrappedAnd(1024), graphWrappedAnd(4096), 6},
+			// The same conditions inside 8 times the parentheses.
+			{"nested", graphNestedAnd(512, 1024), graphNestedAnd(512, 8192), 1.5},
+		} {
+			few, many := bytes(c.few), bytes(c.many)
+			t.Logf("%s %s: %d bytes, then %d", match, c.name, few, many)
+			require.Less(t, float64(many)/float64(few), c.growth, "%s %s: %d bytes, then %d", match, c.name, few, many)
+		}
 	}
-	bytes(64) // warm up
-	few, many := bytes(2048), bytes(8192)
-	t.Logf("%d bytes for 2048 conditions, %d for 8192", few, many)
-	require.Less(t, float64(many)/float64(few), 6.0, "%d bytes for 2048 conditions, %d for 8192", few, many)
 }
 
 func BenchmarkGraphShortestPlanning(b *testing.B) {

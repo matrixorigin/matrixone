@@ -166,21 +166,26 @@ type graphStartFilter struct {
 // reads, so that a search only tries those on its start, and the work grows
 // with the product of searches and conditions only for searches that start at
 // the same variable. Those on no variable that can be evaluated again limit
-// every search as one condition. If no condition moves, the graph predicate
-// stays as it was written.
+// every search as one condition. The conditions that stay are joined again as
+// a balanced tree, also without a search, whatever the shape they were written
+// in: the binder splits a balanced tree in O(n log n) time, a list or nested
+// parentheses in O(n^2).
 func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 	searches := false
 	for _, path := range p.pattern.Paths {
 		searches = searches || path.AnyShortest
 	}
 	var conditions []tree.Expr
-	if p.pattern.Where != nil && searches {
+	if p.pattern.Where != nil {
 		conditions = graphConditions(p.pattern.Where.Expr)
 	}
 	byStart := make(map[string][]int)
 	var constants []tree.Expr
 	var volatile []int // on no variable, and may give another answer each time
 	for i, condition := range conditions {
+		if !searches {
+			break
+		}
 		switch variable, reads := p.conditionReads(ctx, condition); reads {
 		case graphReadsStart:
 			byStart[variable] = append(byStart[variable], i)
@@ -192,7 +197,6 @@ func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 	}
 	constant := graphAndAll(constants)
 	moved := make([]bool, len(conditions))
-	anyMoved := false
 	for k, path := range p.pattern.Paths {
 		if !path.AnyShortest {
 			continue
@@ -236,19 +240,13 @@ func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 			}
 			// An error means that the condition reads something else.
 			if once, err := place(conditions[i]); err == nil && once {
-				moved[i], anyMoved = true, true
+				moved[i] = true
 			}
 		}
 		if p.startFilters == nil {
 			p.startFilters = make(map[int]graphStartFilter)
 		}
 		p.startFilters[position] = filter
-	}
-	if !anyMoved {
-		if p.pattern.Where != nil {
-			p.where = p.pattern.Where.Expr
-		}
-		return nil
 	}
 	kept := make([]tree.Expr, 0, len(conditions))
 	for i, condition := range conditions {
