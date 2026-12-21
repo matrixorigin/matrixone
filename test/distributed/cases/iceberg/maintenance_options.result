@@ -1,0 +1,6 @@
+call iceberg_rewrite_manifests('dist_iceberg_opts.sales.orders', 'retain_last=3');
+invalid configuration: ICEBERG_CONFIG_INVALID: Unknown Iceberg maintenance option [operation=rewrite_manifests, option=retain_last]
+call iceberg_expire_snapshots('dist_iceberg_opts.sales.orders', 'Retain_Lsat=3');
+invalid configuration: ICEBERG_CONFIG_INVALID: Unknown Iceberg maintenance option [operation=expire_snapshots, option=retain_lsat]
+call iceberg_rewrite_data_files('dist_iceberg_opts.sales.orders', 'ref=Audit,Ref=main');
+invalid configuration: ICEBERG_CONFIG_INVALID: Conflicting spellings of Iceberg maintenance option [operation=rewrite_data_files, option=ref]
