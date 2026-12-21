@@ -31,13 +31,18 @@ $name = 'php_compat_' . bin2hex(random_bytes(8));
 $db->exec("CREATE DATABASE $name");
 try {
     $db->exec("USE $name");
-    $db->exec("CREATE TABLE par(i INT AUTO_INCREMENT PRIMARY KEY, s VARCHAR(24))
+    $db->exec("CREATE TABLE par(i INT AUTO_INCREMENT PRIMARY KEY, s VARCHAR(24),
+               utf8_s VARCHAR(24) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin,
+               utf8_ci VARCHAR(24) COLLATE utf8mb4_general_ci)
                AUTO_INCREMENT=500 DEFAULT CHARSET=latin1");
     $db->exec("INSERT INTO par(s) VALUES ('one'), ('two')");
     $ddl = $db->query("SHOW CREATE TABLE par")->fetchColumn(1);
     checkValue(1, preg_match('/AUTO_INCREMENT\s*=\s*502\b/i', $ddl), 'next id');
-    checkValue('latin1', $db->query("SELECT character_set_name FROM information_schema.columns
-        WHERE table_schema=database() AND table_name='par' AND column_name='s'")->fetchColumn(), 'charset');
+    checkValue([['s', 'latin1', 'latin1_swedish_ci'], ['utf8_s', 'utf8mb4', 'utf8mb4_bin'],
+                 ['utf8_ci', 'utf8mb4', 'utf8mb4_general_ci']],
+        $db->query("SELECT column_name,character_set_name,collation_name FROM information_schema.columns
+        WHERE table_schema=database() AND table_name='par' AND column_name IN ('s','utf8_s','utf8_ci')
+        ORDER BY ordinal_position")->fetchAll(), 'inherited and explicit column charset');
 
     $db->exec("CREATE TABLE ai_mixed(IdNew INT AUTO_INCREMENT PRIMARY KEY, val INT) AUTO_INCREMENT=500");
     $db->exec("INSERT INTO ai_mixed(val) VALUES (1), (2)");

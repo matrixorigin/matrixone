@@ -1019,11 +1019,17 @@ func builtInInternalCharacterSet(parameters []*vector.Vector, result vector.Func
 			if typ.Oid == types.T_varchar || typ.Oid == types.T_char ||
 				typ.Oid == types.T_blob || typ.Oid == types.T_text || typ.Oid == types.T_datalink {
 				selector := int64(typ.Scale)
-				if len(parameters) == 2 && (typ.Oid == types.T_char || typ.Oid == types.T_varchar || typ.Oid == types.T_text) {
+				if selector == 0 && len(parameters) == 2 && (typ.Oid == types.T_char || typ.Oid == types.T_varchar || typ.Oid == types.T_text) {
 					raw, isNull := vector.GenerateFunctionStrParameter(parameters[1]).GetStrValue(i)
 					var extra api.SchemaExtra
 					if !isNull && len(raw) > 0 && extra.Unmarshal(raw) == nil && extra.EnumUnsupportedDefault != nil && strings.EqualFold(extra.EnumUnsupportedDefault.Charset, "latin1") {
-						selector = 1001
+						// Only inherit the table charset when the column has no
+						// explicit collation in its stored scale or charset.
+						if typ.Charset == types.CharsetUTF8 {
+							selector = int64(types.CharsetUTF8)
+						} else {
+							selector = 1001
+						}
 					}
 				}
 				if err := rs.Append(selector, false); err != nil {
