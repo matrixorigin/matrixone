@@ -20,8 +20,6 @@ import (
 	"sync"
 	"testing"
 
-	db_holder "github.com/matrixorigin/matrixone/pkg/util/export/etl/db"
-	"github.com/matrixorigin/matrixone/pkg/util/export/table"
 	ie "github.com/matrixorigin/matrixone/pkg/util/internalExecutor"
 	"github.com/stretchr/testify/require"
 )
@@ -83,7 +81,7 @@ func TestInitSchemaByInnerExecutor(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var wg sync.WaitGroup
-			wg.Add(2 + len(tables) + len(views))
+			wg.Add(1 + len(tables) + len(views))
 			err := InitSchemaByInnerExecutor(tt.args.ctx, newDummyExecutorFactory(tt.args.ch))
 			require.Equal(t, nil, err)
 			go func() {
@@ -149,11 +147,5 @@ func TestGetSchemaForAccount(t *testing.T) {
 			//}
 			//require.Equal(t, true, found)
 		})
-	}
-}
-
-func TestStatementFenceNotExported(t *testing.T) {
-	for _, tbl := range table.GetAllTables() {
-		require.NotEqual(t, db_holder.StatementFenceTable, tbl.GetName())
 	}
 }

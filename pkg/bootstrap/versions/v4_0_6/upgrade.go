@@ -30,13 +30,12 @@ var Handler *versionHandle
 func init() {
 	// Offset 11 refreshes constraint metadata. Offset 12 installs the
 	// collation and column statistics metadata for existing accounts.
-	// Offset 13 installs the statement export fence.
 	Handler = &versionHandle{metadata: versions.Version{
 		Version:           "4.0.6",
 		MinUpgradeVersion: "4.0.5",
 		UpgradeCluster:    versions.Yes,
 		UpgradeTenant:     versions.Yes,
-		VersionOffset:     13,
+		VersionOffset:     12,
 	}}
 }
 

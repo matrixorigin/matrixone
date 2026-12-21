@@ -29,7 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Run against a disposable MatrixOne cluster with the statement fence schema
+// Run against a disposable MatrixOne cluster with the transaction fence protocol
 // and a DSN for its internal mo_logger user.
 // The test uses unique statement IDs and removes its own rows on completion.
 func TestStatementFenceIntegration(t *testing.T) {
@@ -77,9 +77,7 @@ func TestStatementFenceIntegration(t *testing.T) {
 		tx, err := db.BeginTx(ctx, nil)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = tx.Rollback() })
-		exists, err := lockStatementBatch(ctx, tx, row)
-		require.NoError(t, err)
-		require.False(t, exists)
+		require.NoError(t, lockStatementBatch(ctx, tx, row, false))
 		_, err = tx.ExecContext(ctx, load(row))
 		require.NoError(t, err)
 		return tx
@@ -118,7 +116,7 @@ func TestStatementFenceIntegration(t *testing.T) {
 		require.NoError(t, merge(ctx, row, eof))
 		count(t, row, 1)
 	})
-	t.Run("recovery then live", func(t *testing.T) {
+	t.Run("concurrent CSV recoveries", func(t *testing.T) {
 		row := newRow(t, uuid.NewString())
 		reached, release := make(chan struct{}), make(chan struct{})
 		done := make(chan error, 1)
@@ -140,12 +138,27 @@ func TestStatementFenceIntegration(t *testing.T) {
 			t.Fatal(ctx.Err())
 		}
 		live := make(chan error, 1)
-		go func() { live <- WriteStatementBatch(ctx, db, row, load(row)) }()
+		go func() { live <- merge(ctx, row, eof) }()
 		awaitBlocked(t, live)
 		close(release)
 		require.NoError(t, <-done)
 		require.NoError(t, <-live)
 		count(t, row, 1)
+	})
+	t.Run("different shards proceed independently", func(t *testing.T) {
+		first := newRow(t, uuid.NewString())
+		id := uuid.NewString()
+		for statementFenceShard(id) == statementFenceShard(first[0]) {
+			id = uuid.NewString()
+		}
+		second := newRow(t, id)
+		tx := hold(t, first)
+		writeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		require.NoError(t, WriteStatementBatch(writeCtx, db, second, load(second)))
+		count(t, second, 1)
+		require.NoError(t, tx.Commit())
+		count(t, first, 1)
 	})
 	t.Run("different batches sharing a shard", func(t *testing.T) {
 		first := newRow(t, uuid.NewString())

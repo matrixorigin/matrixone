@@ -255,8 +255,7 @@ func TestSQLFlusherStatementFence(t *testing.T) {
 	defer stubs.Reset()
 	row := "first,,,,42,,,,,,,,,2026-01-01 12:00:00.000000,,,Success\n"
 	mock.ExpectBegin()
-	mock.ExpectExec("INSERT INTO system.statement_export_fence").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectQuery("SELECT EXISTS").WithArgs("first", "Success", "2026-01-01 12:00:00.000000", uint32(42)).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+	mock.ExpectQuery("SELECT mo_ctl").WillReturnRows(sqlmock.NewRows([]string{"lock"}).AddRow("OK"))
 	mock.ExpectExec("LOAD DATA INLINE").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 	f := NewSQLFlusher(&table.Table{Database: "system", Table: "statement_info"})
