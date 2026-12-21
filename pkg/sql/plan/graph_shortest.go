@@ -577,14 +577,16 @@ func (p *graphPatternPlanner) searchCTE(ctx context.Context, path int, s *graphS
 				edge.domain = p.domains[name]
 				scope.vars[name] = edge
 			}
-			r := graphExprRewriter{ctx: ctx, variables: scope.domains, values: graphBranchValues{ctx: ctx, scope: scope}}
-			expr, err := r.rewriteGraphExpr(hop.Edge.Where.Expr)
-			if err != nil {
-				return nil, nil, nil, err
-			}
-			// A volatile predicate is evaluated once per edge, by the search.
-			if !leaving || !r.sawVolatile {
-				where = expr
+			// A volatile condition is evaluated once per edge, by the search.
+			for _, condition := range graphConditions(hop.Edge.Where.Expr) {
+				r := graphExprRewriter{ctx: ctx, variables: scope.domains, values: graphBranchValues{ctx: ctx, scope: scope}}
+				expr, err := r.rewriteGraphExpr(condition)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				if !leaving || !r.sawVolatile {
+					where = graphAnd(where, expr)
+				}
 			}
 		}
 		if !step.keepsKeys() {

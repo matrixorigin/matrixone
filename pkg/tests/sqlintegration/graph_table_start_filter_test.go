@@ -147,6 +147,18 @@ func TestGraphTableAnyShortestStartFilterScope(t *testing.T) {
 			_, err := conn.ExecContext(ctx, fmt.Sprintf(query, "any shortest "+fmt.Sprintf(pattern, scalarStart, "*")))
 			require.ErrorContains(t, err, "more than 1 row", pattern)
 		}
+		// Nor on the starts whose edges fail the edge predicate, also beside a
+		// volatile condition of it: vertex 2 has an edge, but not to 2.
+		pgExec(t, ctx, conn, "create property graph dline vertex tables (node as node key (id) label node properties (id)) edge tables "+
+			"(chain as link key (id) source key (src) references node (id) destination key (dst) references node (id) label link properties (dst))")
+		edgeStart := "(select r.src from chain r where r.src <= a.id) = 1"
+		for _, pattern := range []string{"(a where %s)-[e is link where e.dst = 2 and rand() < 1]->%s(b)", "(a)-[e is link where e.dst = 2 and rand() < 1]->%[2]s(b) where %[1]s"} {
+			query := "select count(*) from graph_table(dline match %s columns (a.id as a)) g"
+			require.Equal(t, []string{"1"}, graphRows(t, ctx, conn, fmt.Sprintf(query, fmt.Sprintf(pattern, edgeStart, "{1,1}"))), pattern)
+			for _, quantifier := range []string{"{1,1}", "+"} {
+				require.Equal(t, []string{"1"}, graphRows(t, ctx, conn, fmt.Sprintf(query, "any shortest "+fmt.Sprintf(pattern, edgeStart, quantifier))), quantifier)
+			}
+		}
 		pgExec(t, ctx, conn, "delete from node where id = 3")
 
 		// A path no edge can take binds every condition, as a pattern without a

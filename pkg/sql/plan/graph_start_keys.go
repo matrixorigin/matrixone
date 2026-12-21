@@ -134,8 +134,8 @@ type graphFollow func(tables tree.TableExpr, step graphSearchStep, alias string)
 
 // firstStarts gives the condition that a start, under an alias, has an edge of
 // the first step of a search: its key is among those of the vertices the
-// anchor of the search leaves by that step. A volatile edge predicate is left
-// to the anchor, which evaluates it once per edge; any edge then counts.
+// anchor of the search leaves by that step. A volatile condition of the edge
+// predicate is left to the anchor, which evaluates it once per edge.
 func (p *graphPatternPlanner) firstStarts(follow graphFollow, start *GraphElementTable, first graphSearchStep) (func(alias string) tree.Expr, error) {
 	const leaving = "first vertex"
 	tables, where, _, err := follow(p.scan(start, leaving), first, leaving)
