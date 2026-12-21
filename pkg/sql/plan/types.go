@@ -1687,8 +1687,7 @@ type Binding struct {
 	mysqlSpecialCanonicalTypes []*plan.Type
 	// outputColumnProvenance is aligned with cols and carries planner-local
 	// source or pure-NULL output identity. It is never serialized into the plan.
-	outputColumnProvenance     []OutputColumnProvenance
-	mergeableDerivedProjection bool
+	outputColumnProvenance []OutputColumnProvenance
 	// lower case
 	colIdByName    map[string]int32
 	isClusterTable bool

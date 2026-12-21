@@ -99,6 +99,9 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		)
 	`)
 
+	// The catalog restores NOT NULL from the persisted default descriptor.
+	mock.ctxt.tables["def_t"] = tableDumpDDLCatalog(mock.ctxt.tables["def_t"])
+
 	// View over def_t
 	viewData, err := json.Marshal(ViewData{
 		Stmt:            "CREATE VIEW v_def_t AS SELECT a, nn, a + 1 AS expr_col FROM def_t",
@@ -144,7 +147,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 				Name: "c",
 				Typ:  planpb.Type{Id: int32(typID), NotNullable: true, AutoIncr: true},
 			}
-			expr, err := resolveColumnDefaultFuncExpr(ctx, col, "c", "tpch", proc, false, "", "")
+			expr, err := resolveColumnDefaultFuncExpr(ctx, col, "c", "tpch", proc)
 			require.NoError(t, err, typID.String())
 			require.False(t, expr.Typ.AutoIncr)
 			require.NotNil(t, expr.GetLit(), typID.String())
@@ -154,7 +157,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 			Name: "c",
 			Typ:  planpb.Type{Id: int32(types.T_varchar), NotNullable: true, AutoIncr: true},
 		}
-		_, err = resolveColumnDefaultFuncExpr(ctx, badCol, "c", "tpch", proc, false, "", "")
+		_, err = resolveColumnDefaultFuncExpr(ctx, badCol, "c", "tpch", proc)
 		require.Error(t, err)
 	})
 
@@ -176,36 +179,94 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadFieldError))
 	})
 
-	t.Run("mergeable derived table and CTE resolve base default, non-mergeable or computed report 1364", func(t *testing.T) {
+	t.Run("derived fields inherit source defaults or use the materialized result type", func(t *testing.T) {
 		for _, sql := range []string{
 			"SELECT DEFAULT(a) FROM (SELECT a FROM def_t) dt",
 			"SELECT DEFAULT(a) FROM (SELECT a FROM (SELECT a FROM def_t) d1) d2",
 			"WITH cte AS (SELECT a FROM def_t) SELECT DEFAULT(a) FROM cte",
-		} {
-			p, err := runOneStmt(mock, t, sql)
-			require.NoError(t, err, sql)
-			require.NotNil(t, p)
-		}
-
-		for _, sql := range []string{
-			"SELECT DEFAULT(nn) FROM def_t",
-			"SELECT DEFAULT(gen) FROM def_t",
-			"SELECT DEFAULT(col) FROM (SELECT 1 AS col) dt",
-			"SELECT DEFAULT(a) FROM (SELECT a + 1 AS a FROM def_t) dt",
-			"SELECT DEFAULT(a) FROM (SELECT a FROM def_t LIMIT 1) dt",
+			"SELECT DEFAULT(x) FROM (SELECT a AS x FROM def_t LIMIT 1) dt",
 			"SELECT DEFAULT(a) FROM (SELECT a FROM (SELECT a FROM def_t LIMIT 1) d1) d2",
 			"SELECT DEFAULT(a) FROM (SELECT DISTINCT a FROM def_t) dt",
 			"SELECT DEFAULT(a) FROM (SELECT a FROM def_t GROUP BY a) dt",
 			"SELECT DEFAULT(a) FROM (SELECT a FROM def_t HAVING a > 0) dt",
 			"SELECT DEFAULT(a) FROM (SELECT a FROM def_t HAVING 1 = 1) dt",
-			"SELECT DEFAULT(a) FROM (SELECT MAX(a) AS a FROM def_t) dt",
 			"SELECT DEFAULT(a) FROM (SELECT a, ROW_NUMBER() OVER () AS rn FROM def_t) dt",
-			"SELECT DEFAULT(a) FROM (SELECT a FROM def_t UNION ALL SELECT a FROM def_t) dt",
-			"WITH RECURSIVE cte AS (SELECT a FROM def_t UNION ALL SELECT a + 1 FROM cte WHERE a < 10) SELECT DEFAULT(a) FROM cte",
+		} {
+			p, err := buildSingleStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+			q := resolveQueryPlan(p).GetQuery()
+			expr := q.Nodes[q.Steps[len(q.Steps)-1]].ProjectList[0]
+			require.Equal(t, int32(types.T_int32), expr.Typ.Id, sql)
+			require.Equal(t, int32(42), expr.GetLit().GetI32Val(), sql)
+		}
+
+		for _, tc := range []struct {
+			sql  string
+			null bool
+		}{
+			{"SELECT DEFAULT(col) FROM (SELECT 1 AS col) dt", false},
+			{"SELECT DEFAULT(x) FROM (SELECT x FROM (SELECT 1 AS x) d1) dt", false},
+			{"SELECT DEFAULT(x) FROM (SELECT COUNT(*) AS x FROM def_t) dt", false},
+			{"SELECT DEFAULT(x) FROM (SELECT nn AS x FROM def_t UNION ALL SELECT nn FROM def_t) dt", false},
+			{"SELECT DEFAULT(a) FROM (SELECT MAX(a) AS a FROM def_t) dt", true},
+			{"SELECT DEFAULT(x) FROM (SELECT SUM(nn) AS x FROM def_t) dt", true},
+			{"SELECT DEFAULT(x) FROM (SELECT MAX(1) AS x FROM def_t) dt", true},
+			{"SELECT DEFAULT(x) FROM (SELECT nn AS x FROM def_t UNION ALL SELECT a FROM def_t) dt", true},
+			{"SELECT DEFAULT(a) FROM (SELECT a + 1 AS a FROM def_t LIMIT 1) dt", true},
+			{"SELECT DEFAULT(a) FROM (SELECT a FROM def_t UNION ALL SELECT a FROM def_t) dt", true},
+			{"SELECT DEFAULT(gen) FROM (SELECT gen FROM def_t LIMIT 1) dt", true},
+			{"SELECT DEFAULT(expr_def) FROM (SELECT expr_def FROM def_t LIMIT 1) dt", true},
+			{"WITH RECURSIVE cte AS (SELECT a FROM def_t UNION ALL SELECT a + 1 FROM cte WHERE a < 10) SELECT DEFAULT(a) FROM cte", true},
+			{"WITH RECURSIVE cte AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM cte WHERE x < 2) SELECT DEFAULT(x) FROM cte", true},
+		} {
+			t.Run(tc.sql, func(t *testing.T) {
+				p, err := buildSingleStmt(mock, t, tc.sql)
+				require.NoError(t, err)
+				q := resolveQueryPlan(p).GetQuery()
+				expr := q.Nodes[q.Steps[len(q.Steps)-1]].ProjectList[0]
+				require.NotNil(t, expr.GetLit(), expr.String())
+				require.Equal(t, tc.null, expr.GetLit().Isnull, expr.String())
+				if !tc.null {
+					require.True(t, proto.Equal(expr.GetLit(), makePlan2Int64ConstExprWithType(0).GetLit()) ||
+						proto.Equal(expr.GetLit(), makePlan2Int32ConstExprWithType(0).GetLit()), expr.String())
+				}
+			})
+		}
+		for _, sql := range []string{
+			"SELECT DEFAULT(nn) FROM def_t",
+			"SELECT DEFAULT(gen) FROM def_t",
+			"SELECT DEFAULT(nn) FROM (SELECT nn FROM def_t LIMIT 1) dt",
+			"SELECT DEFAULT(x) FROM (SELECT MIN(nn) AS x FROM def_t) dt",
+			"SELECT DEFAULT(a) FROM (SELECT a + 1 AS a FROM def_t) dt",
+			"SELECT DEFAULT(x) FROM (SELECT 1 AS x FROM def_t) dt",
+			"SELECT DEFAULT(x) FROM (SELECT a + 1 AS x FROM (SELECT a FROM def_t LIMIT 1) t) dt",
 		} {
 			_, err := runOneStmt(mock, t, sql)
 			require.Error(t, err, sql)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForField), "sql=%s err=%v", sql, err)
+		}
+	})
+
+	t.Run("materialized string functions follow strict mode", func(t *testing.T) {
+		proc := newPlanTestProcess(t)
+		opt := NewMockOptimizer(false, proc)
+		for _, mode := range []string{"STRICT_TRANS_TABLES", ""} {
+			proc.SetResolveVariableFunc(func(name string, system, global bool) (any, error) {
+				if name == "sql_mode" {
+					return mode, nil
+				}
+				return nil, nil
+			})
+			p, err := buildSingleStmt(opt, t, "SELECT DEFAULT(x), DEFAULT(y), DEFAULT(z), DEFAULT(k) "+
+				"FROM (SELECT CONCAT('a','b') x, CAST('a' AS CHAR) y, 'a' z, IFNULL(NULL,'b') k) dt")
+			require.NoError(t, err)
+			q := resolveQueryPlan(p).GetQuery()
+			fields := q.Nodes[q.Steps[len(q.Steps)-1]].ProjectList
+			require.Len(t, fields, 4)
+			for i, field := range fields {
+				require.NotNil(t, field.GetLit())
+				require.Equal(t, i < 2 && mode != "", field.GetLit().Isnull, "mode=%s column=%d", mode, i)
+			}
 		}
 	})
 
@@ -231,14 +292,14 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		proc := mock.ctxt.GetProcess()
 		tsNullCol := mock.ctxt.tables["def_t"].Cols[9]
 		require.Equal(t, "ts_def", tsNullCol.Name)
-		tsNullExpr, err := resolveColumnDefaultFuncExpr(ctx, tsNullCol, "ts_def", "tpch", proc, false, "", "")
+		tsNullExpr, err := resolveColumnDefaultFuncExpr(ctx, tsNullCol, "ts_def", "tpch", proc)
 		require.NoError(t, err)
 		require.NotNil(t, tsNullExpr.GetLit())
 		require.True(t, tsNullExpr.GetLit().Isnull)
 
 		tsNNCol := mock.ctxt.tables["def_t"].Cols[10]
 		require.Equal(t, "ts_nn_def", tsNNCol.Name)
-		tsNNExpr, err := resolveColumnDefaultFuncExpr(ctx, tsNNCol, "ts_nn_def", "tpch", proc, false, "", "")
+		tsNNExpr, err := resolveColumnDefaultFuncExpr(ctx, tsNNCol, "ts_nn_def", "tpch", proc)
 		require.NoError(t, err)
 		require.NotNil(t, tsNNExpr.GetLit())
 		require.False(t, tsNNExpr.GetLit().Isnull)
@@ -273,7 +334,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		} {
 			_, err := runOneStmt(mock, t, sql)
 			require.Error(t, err, sql)
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForViewField), "sql=%s err=%v", sql, err)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForField), "sql=%s err=%v", sql, err)
 		}
 
 		// Nested view: v2_def_t -> v_def_t -> def_t
@@ -302,11 +363,11 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		require.NoError(t, err)
 		_, err = runOneStmt(mock, t, "SELECT DEFAULT(nn) FROM v2_def_t")
 		require.Error(t, err)
-		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForViewField))
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForField))
 
-		// View-internal queries against base table or non-mergeable derived table must report 1364, not 1423.
+		// A view definition reports the missing default of its input field.
 		vInnerDerivedData, err := json.Marshal(ViewData{
-			Stmt:            "CREATE VIEW v_inner_dt AS SELECT DEFAULT(a) AS x FROM (SELECT a FROM def_t LIMIT 1) dt",
+			Stmt:            "CREATE VIEW v_inner_dt AS SELECT DEFAULT(nn) AS x FROM (SELECT nn FROM def_t LIMIT 1) dt",
 			DefaultDatabase: "tpch",
 			SecurityType:    "DEFINER",
 		})
@@ -349,7 +410,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		require.Error(t, err)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForField))
 
-		// View wrapping non-mergeable derived table (1423) and non-mergeable view (1423 / 1364).
+		// A view preserves the source default across either LIMIT boundary.
 		for _, vDef := range []struct {
 			name string
 			stmt string
@@ -377,12 +438,10 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 				delete(mock.ctxt.objects, name)
 			})
 			_, err = runOneStmt(mock, t, "SELECT DEFAULT(a) FROM "+name)
-			require.Error(t, err, name)
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForViewField), "view=%s err=%v", name, err)
+			require.NoError(t, err, name)
 		}
 		_, err = runOneStmt(mock, t, "SELECT DEFAULT(a) FROM (SELECT a FROM v_limit) dt")
-		require.Error(t, err)
-		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForField))
+		require.NoError(t, err)
 	})
 
 	t.Run("hidden column and UpdateBinder qualifier rejection", func(t *testing.T) {

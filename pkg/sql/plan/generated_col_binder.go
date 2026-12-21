@@ -173,5 +173,5 @@ func (b *GeneratedColBinder) BindDefaultFunc(astExpr *tree.UnresolvedName, _ int
 	if targetCol.GeneratedCol != nil {
 		return nil, moerr.NewInvalidInputf(b.GetContext(), "generated column cannot refer to generated column '%s' in DEFAULT()", astExpr.ColNameOrigin())
 	}
-	return resolveColumnDefaultFuncExpr(b.GetContext(), targetCol, astExpr.ColNameOrigin(), b.ownerDb, b.proc, false, "", "")
+	return resolveColumnDefaultFuncExpr(b.GetContext(), targetCol, astExpr.ColNameOrigin(), b.ownerDb, b.proc)
 }

@@ -43,9 +43,9 @@ SELECT id, a, b, nn FROM t_def_func WHERE id = 2;
 CREATE VIEW v_def_func AS SELECT a, b, nn, a + 1 AS calc_a FROM t_def_func;
 SELECT DEFAULT(a), DEFAULT(b) FROM v_def_func LIMIT 1;
 
---error 1423
+--error 1364
 SELECT DEFAULT(nn) FROM v_def_func;
---error 1423
+--error 1364
 SELECT DEFAULT(calc_a) FROM v_def_func;
 
 # Mergeable derived table and simple CTE resolve base column default
@@ -53,36 +53,45 @@ SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func) dt LIMIT 1;
 SELECT DEFAULT(a) FROM (SELECT a FROM (SELECT a FROM t_def_func) d1) d2 LIMIT 1;
 WITH cte AS (SELECT a FROM t_def_func) SELECT DEFAULT(a) FROM cte LIMIT 1;
 
-# Non-mergeable derived tables and computed/literal projections report 1364
---error 1364
-SELECT DEFAULT(col) FROM (SELECT 1 AS col) dt;
+# A merged expression has no field. A materialized projection inherits an
+# ordinary source default or uses the new field's type and nullability.
 --error 1364
 SELECT DEFAULT(a) FROM (SELECT a + 1 AS a FROM t_def_func) dt;
 --error 1364
-SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func LIMIT 1) dt;
+SELECT DEFAULT(x) FROM (SELECT 1 AS x FROM t_def_func) dt;
 --error 1364
+SELECT DEFAULT(nn) FROM (SELECT nn FROM t_def_func LIMIT 1) dt;
+SELECT DEFAULT(col) AS result FROM (SELECT 1 AS col) AS t;
+SELECT DEFAULT(x), DEFAULT(y), LENGTH(DEFAULT(z)), DEFAULT(n) FROM (SELECT 1 AS x, 1.23 AS y, 'hi' AS z, NULL AS n) dt;
+SET @saved_default_mode = @@sql_mode;
+SET sql_mode = 'STRICT_TRANS_TABLES';
+SELECT DEFAULT(x) IS NULL, DEFAULT(y) IS NULL, DEFAULT(z) IS NULL, DEFAULT(k) IS NULL FROM (SELECT CONCAT('a','b') x, CAST('a' AS CHAR) y, 'a' z, IFNULL(NULL,'b') k) dt;
+SET sql_mode = '';
+SELECT DEFAULT(x) IS NULL, DEFAULT(y) IS NULL, DEFAULT(z) IS NULL, DEFAULT(k) IS NULL FROM (SELECT CONCAT('a','b') x, CAST('a' AS CHAR) y, 'a' z, IFNULL(NULL,'b') k) dt;
+SET sql_mode = @saved_default_mode;
+SELECT DEFAULT(a), DEFAULT(expr_col), DEFAULT(gen_col), DEFAULT(x), DEFAULT(y) FROM (SELECT a, expr_col, gen_col, a + 1 AS x, nn + 1 AS y FROM t_def_func LIMIT 1) dt;
 SELECT DEFAULT(a) FROM (SELECT DISTINCT a FROM t_def_func) dt;
---error 1364
 SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func GROUP BY a) dt;
---error 1364
 SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func HAVING a > 0) dt;
---error 1364
 SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func HAVING 1 = 1) dt;
+SELECT DEFAULT(a), DEFAULT(n), DEFAULT(x), DEFAULT(y) FROM (SELECT MAX(a) AS a, COUNT(*) AS n, SUM(nn) AS x, MAX(1) AS y FROM t_def_func) dt;
 --error 1364
-SELECT DEFAULT(a) FROM (SELECT MAX(a) AS a FROM t_def_func) dt;
+SELECT DEFAULT(x) FROM (SELECT MIN(nn) AS x FROM t_def_func) dt;
 --error 1364
-SELECT DEFAULT(a) FROM (SELECT a, ROW_NUMBER() OVER () AS rn FROM t_def_func) dt;
---error 1364
-SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func UNION ALL SELECT a FROM t_def_func) dt;
+SELECT DEFAULT(x) FROM (SELECT nn AS x FROM t_def_func) dt;
+SELECT DEFAULT(a), DEFAULT(rn) FROM (SELECT a, ROW_NUMBER() OVER () AS rn FROM t_def_func) dt;
+SELECT DEFAULT(a), DEFAULT(nn) FROM (SELECT a, nn FROM t_def_func UNION ALL SELECT a, nn FROM t_def_func) dt;
+SELECT DEFAULT(x) FROM (SELECT x FROM (SELECT 1 AS x) d1) d2;
+WITH RECURSIVE cte AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM cte WHERE x < 2) SELECT DEFAULT(x) FROM cte;
+PREPARE derived_def FROM 'SELECT DEFAULT(x) FROM (SELECT a AS x FROM t_def_func LIMIT 1) dt';
+EXECUTE derived_def;
+DEALLOCATE PREPARE derived_def;
 
-# Views over non-mergeable derived table and non-mergeable views
+# Transparent view and derived wrappers retain the materialized field.
 CREATE VIEW v_dt_limit AS SELECT a FROM (SELECT a FROM t_def_func LIMIT 1) dt;
---error 1423
 SELECT DEFAULT(a) FROM v_dt_limit;
 CREATE VIEW v_limit AS SELECT a FROM t_def_func LIMIT 1;
---error 1423
 SELECT DEFAULT(a) FROM v_limit;
---error 1364
 SELECT DEFAULT(a) FROM (SELECT a FROM v_limit) dt;
 DROP VIEW v_dt_limit;
 DROP VIEW v_limit;

@@ -107,7 +107,7 @@ func (b *UpdateBinder) BindDefaultFunc(astExpr *tree.UnresolvedName, depth int32
 				if b.builder != nil && b.builder.compCtx != nil {
 					proc = b.builder.compCtx.GetProcess()
 				}
-				return resolveColumnDefaultFuncExpr(b.GetContext(), c, astExpr.ColNameOrigin(), "", proc, false, "", "")
+				return resolveColumnDefaultFuncExpr(b.GetContext(), c, astExpr.ColNameOrigin(), "", proc)
 			}
 		}
 		return nil, moerr.NewBadFieldError(b.GetContext(), astExpr.ColNameOrigin(), "field list")

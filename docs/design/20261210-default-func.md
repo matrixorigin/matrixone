@@ -13,24 +13,28 @@ This document records the design contracts and boundary invariants for **`DEFAUL
 `baseBinder.BindDefaultFunc` (`pkg/sql/plan/base_binder.go`, delegating to `resolveColumnDefaultFuncExpr`) resolves `DEFAULT(col)` at bind time against catalog column metadata without registering a row-level column reference:
 
 - Hidden columns (e.g. `__mo_rowid`) are rejected with `ER_BAD_FIELD_ERROR`.
-- Generated columns (`col.GeneratedCol != nil`) have no default value and are rejected with `ER_NO_DEFAULT_FOR_FIELD` (or `ER_NO_DEFAULT_FOR_VIEW_FIELD` when resolved through a view).
+- Generated columns (`col.GeneratedCol != nil`) have no default value and are rejected with `ER_NO_DEFAULT_FOR_FIELD`.
 - General expression defaults (`isDefaultFuncExpressionDefault`, e.g. `DEFAULT (expr)` or `DEFAULT (CURRENT_TIMESTAMP)`) are rejected with error `3773` (`ER_DEFAULT_AS_VAL_GENERATED`).
 - Bare `CURRENT_TIMESTAMP` defaults (`isTemporalNowDefault` on `DATETIME`/`TIMESTAMP`/`DATE`/`TIME` columns without a parenthesized expression default) resolve to typed `NULL` when nullable (`!col.Typ.NotNullable && col.Default.NullAbility`) or to the implicit temporal zero default (`temporalZeroDefaultExpr`) when `NOT NULL`.
 - `AUTO_INCREMENT` columns without an explicit `DEFAULT` (`col.Typ.AutoIncr`) resolve to the implicit typed zero value (`autoIncrImplicitDefaultExpr`) rather than failing with `ER_NO_DEFAULT_FOR_FIELD`.
-- Other `NOT NULL` columns without an explicit `DEFAULT` clause are rejected with `ER_NO_DEFAULT_FOR_FIELD` / `ER_NO_DEFAULT_FOR_VIEW_FIELD`.
+- Other `NOT NULL` columns without an explicit `DEFAULT` clause are rejected with `ER_NO_DEFAULT_FOR_FIELD`.
 - Columns with an explicit non-expression `DEFAULT` or nullable columns without an explicit `DEFAULT` resolve to the bound default expression (or typed `NULL`).
 
 ### 2.2 Derived Projections (Subqueries, CTEs, and Views)
 
-In `pkg/sql/plan/query_builder.go` and `pkg/sql/plan/output_column_provenance.go`, derived tables, CTEs, and views carry per-column `OutputColumnProvenance`:
+A column reference in `DEFAULT(col)` names a field. Its default is independent of the data in the current row. `OutputColumnProvenance` tracks the original field and the kind of field produced by a materialized query block separately. A transparent outer projection preserves both facts. This policy is independent of CTAS default inheritance.
 
-1. **Mergeable Derived Projections (`isMergeableDerivedSubquery`)**:
-   - A derived projection is eligible to pass column provenance through only when it has no `GROUP BY` / `GROUPING SETS`, aggregates, window functions, `DISTINCT`, `LIMIT`/`OFFSET`, `HAVING`, `RankOption`, set operations (`UNION`/`INTERSECT`/`MINUS`), or `RECURSIVE_SCAN`/`SINK_SCAN`/`VALUE_SCAN`.
-   - When non-mergeable (`!mergeableDerived`), every output column marks `BlockDefaultFunc = true`, which propagates across outer projections via `outputColumnProvenanceForExpr` so wrapping a non-mergeable subquery in an outer mergeable subquery or view cannot restore `DEFAULT(col)`.
-2. **Single-Source Provenance (`ProvenanceSingleSource`)**:
-   - Even when the derived boundary is mergeable or is a view (`isView || resolvedBinding.mergeableDerivedProjection`), `BindDefaultFunc` requires `prov.State == ProvenanceSingleSource && prov.Source != nil && !prov.BlockDefaultFunc`.
-   - Computed expressions (e.g. `SELECT a + 1 AS a`, literals `SELECT 1 AS col`, or `SELECT DEFAULT(a) AS a`) do not have `ProvenanceSingleSource` and therefore reject `DEFAULT(col)`.
-   - View diagnostics use `ER_NO_DEFAULT_FOR_VIEW_FIELD` (`viewDb`, `viewName`), while non-view derived projections use `ER_NO_DEFAULT_FOR_FIELD`.
+| Projection | Field used by `DEFAULT` | Example result |
+| --- | --- | --- |
+| Direct column, including aliases and views | The declared default survives `LIMIT`, `DISTINCT`, grouping by that column and window projections. A non-nullable source without a default keeps that restriction. | For `a INT DEFAULT 41`, projecting `a` with `LIMIT 1` yields default `41` even when the row contains `17`. |
+| Computed expression in a mergeable query | There is no field to read. | `SELECT a + 1 AS x FROM t` gives error 1364 for `DEFAULT(x)`. |
+| New materialized field | A nullable result has typed `NULL`. A non-nullable result has its type's implicit value. This also applies to materialized generated and expression-default columns. | `SELECT DEFAULT(col) FROM (SELECT 1 AS col) t` returns `0`. Adding `LIMIT 1` to a projection of nullable `a + 1` gives `NULL`. |
+| Set operation or recursive CTE | A set operation defines a new field with the common result type. Recursive CTE fields are nullable. | Two non-nullable integers in `UNION ALL` give `0`. A nullable arm gives `NULL`. |
+| Aggregate | An empty input can make the aggregate nullable. `MIN` and `MAX` of a direct field retain a missing-default flag. | `COUNT(*)` gives `0`, `SUM` gives `NULL` and `MIN` on a non-nullable column without a default raises 1364. |
+
+Strict SQL mode makes materialized string operations such as `CONCAT`, `LOWER` and explicit character casts nullable even for non-NULL arguments. String literals and conditional expressions keep their inferred nullability.
+
+Missing defaults in SELECT report `ER_NO_DEFAULT_FOR_FIELD` (1364) through views as well. A merged alias refers to the source field, while a materialized alias names the result field.
 
 ### 2.3 Generated Columns & `ALTER TABLE` (`COPY` vs `INPLACE`)
 

@@ -6542,6 +6542,11 @@ func (builder *QueryBuilder) bindRecursiveCte(
 	ctx.sinkTag = initCtx.sinkTag
 	//5.0 add initial statement as table binding into the ctx of main query
 	initCtx.clearOutputColumnProvenance()
+	// Recursive result fields are nullable for DEFAULT, even when the
+	// executor can prove that the seed and recursive steps never emit NULL.
+	for i := range initCtx.outputColumnProvenance {
+		initCtx.outputColumnProvenance[i] = OutputColumnProvenance{State: ProvenanceNone, DefaultFuncField: defaultFuncNullableField}
+	}
 	err = builder.addBinding(initLastNodeID, *cteRef.ast.Name, ctx, "")
 	if err != nil {
 		return
@@ -18957,6 +18962,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		colIsHidden = make([]bool, colLength)
 		types = make([]*plan.Type, colLength)
 		defaultVals = make([]string, colLength)
+		materialized := !isMergeableDerivedSubquery(node, subCtx)
 		for i, col := range headings {
 			if i < len(alias.Cols) {
 				cols[i] = string(alias.Cols[i])
@@ -18987,6 +18993,9 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 				outputColumnProvenance = make([]OutputColumnProvenance, colLength)
 			}
 			outputColumnProvenance[i] = subCtx.outputColumnProvenanceForProject(int32(i))
+			if materialized && outputColumnProvenance[i].DefaultFuncField == defaultFuncNoField {
+				outputColumnProvenance[i].DefaultFuncField = materializedDefaultFuncField(projects[i])
+			}
 			if id := outputColumnProvenance[i].IntegerPrecisionID; id != 0 && builder.integerPrecision != nil {
 				if subCtx.integerPrecision != nil && subCtx.integerPrecision != builder.integerPrecision {
 					id = builder.integerPrecision.importID(subCtx.integerPrecision.graph, id)
@@ -19012,13 +19021,6 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		binding.mysqlSpecialOrderTypes = mysqlSpecialOrderTypes
 		binding.mysqlSpecialCanonicalTypes = mysqlSpecialCanonicalTypes
 		binding.outputColumnProvenance = outputColumnProvenance
-		mergeableDerived := isMergeableDerivedSubquery(node, subCtx)
-		binding.mergeableDerivedProjection = mergeableDerived
-		if !mergeableDerived {
-			for i := range binding.outputColumnProvenance {
-				binding.outputColumnProvenance[i].BlockDefaultFunc = true
-			}
-		}
 		if colLength > 0 && len(subCtx.projectSemanticKeys) >= colLength {
 			if ctx.orderResolution == nil {
 				ctx.orderResolution = &orderResolutionMetadata{}
@@ -20168,7 +20170,7 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 }
 
 func isMergeableDerivedSubquery(node *plan.Node, subCtx *BindContext) bool {
-	if node == nil || subCtx == nil {
+	if node == nil || subCtx == nil || len(subCtx.bindings) == 0 {
 		return false
 	}
 	if len(subCtx.groups) > 0 || subCtx.isGroupingSet {

@@ -501,7 +501,6 @@ func (b *OndupUpdateBinder) BindDefaultFunc(astExpr *tree.UnresolvedName, _ int3
 		astExpr.ColNameOrigin(),
 		b.tableDef.DbName,
 		proc,
-		false, "", "",
 	)
 }
 

@@ -15835,30 +15835,13 @@ func (b *baseBinder) BindDefaultFunc(astExpr *tree.UnresolvedName, depth int32) 
 			displayCol,
 			resolvedBinding.virtualTimestampTable.DbName,
 			proc,
-			false, "", "",
 		)
 	}
 
 	if resolvedBinding.nodeId >= 0 && b.builder != nil && int(resolvedBinding.nodeId) < len(b.builder.qry.Nodes) {
 		node := b.builder.qry.Nodes[resolvedBinding.nodeId]
-		subCtx := b.builder.ctxByNode[resolvedBinding.nodeId]
-		viewPath := node.ViewPath
-		if len(viewPath) == 0 && subCtx != nil {
-			viewPath = subCtx.viewPath
-		}
-		outerViewDepth := len(b.ctx.viewPath)
-		isView := len(viewPath) > outerViewDepth
-		var viewDb, viewName string
-		if isView {
-			viewStep := viewPath[outerViewDepth]
-			viewDb, viewName = viewStep.DatabaseName, viewStep.ViewName
-		}
-
 		if node.TableDef != nil {
 			if node.NodeType != plan.Node_TABLE_SCAN || int(colPos) >= len(node.TableDef.Cols) {
-				if isView {
-					return nil, moerr.NewNoDefaultForViewField(b.GetContext(), viewDb, viewName)
-				}
 				return nil, moerr.NewNoDefaultForField(b.GetContext(), displayCol)
 			}
 			colDef := node.TableDef.Cols[colPos]
@@ -15871,45 +15854,48 @@ func (b *baseBinder) BindDefaultFunc(astExpr *tree.UnresolvedName, depth int32) 
 				displayCol,
 				node.TableDef.DbName,
 				proc,
-				isView, viewDb, viewName,
 			)
 		}
 
-		if isView || resolvedBinding.mergeableDerivedProjection {
-			noDefaultErr := func() error {
-				if isView {
-					return moerr.NewNoDefaultForViewField(b.GetContext(), viewDb, viewName)
-				}
-				return moerr.NewNoDefaultForField(b.GetContext(), displayCol)
-			}
-			if int(colPos) >= len(resolvedBinding.outputColumnProvenance) {
-				return nil, noDefaultErr()
-			}
-			prov := resolvedBinding.outputColumnProvenance[colPos]
-			if prov.State != ProvenanceSingleSource || prov.Source == nil || prov.BlockDefaultFunc {
-				return nil, noDefaultErr()
-			}
-			srcCol := &plan.ColDef{
-				Name:    displayCol,
-				Typ:     prov.Source.Metadata.Typ,
-				Default: prov.Source.Metadata.Default,
-			}
-			if prov.Source.Metadata.SourceNotNullable {
-				srcCol.Typ.NotNullable = true
-			}
-			if prov.Source.Metadata.IsGenerated {
-				srcCol.GeneratedCol = &plan.GeneratedCol{}
-			}
-			return resolveColumnDefaultFuncExpr(
-				b.GetContext(),
-				srcCol,
-				displayCol,
-				prov.Source.Metadata.OwnerDb,
-				proc,
-				isView, viewDb, viewName,
-			)
+		if int(colPos) >= len(resolvedBinding.outputColumnProvenance) {
+			return nil, moerr.NewNoDefaultForField(b.GetContext(), displayCol)
 		}
-		return nil, moerr.NewNoDefaultForField(b.GetContext(), displayCol)
+		prov := resolvedBinding.outputColumnProvenance[colPos]
+		hasSource := prov.State == ProvenanceSingleSource && prov.Source != nil
+		// An ordinary projected column retains its declared default (including
+		// NOT NULL without a default). Computed fields and generated values
+		// only acquire a default when a query block materializes them.
+		if !hasSource || (prov.DefaultFuncField != defaultFuncNoField && (prov.Source.Metadata.IsGenerated ||
+			isDefaultFuncExpressionDefault(prov.Source.Metadata.Default, prov.Source.Metadata.Typ))) {
+			switch prov.DefaultFuncField {
+			case defaultFuncNullableField:
+				return typedNullExpr(*resolvedBinding.types[colPos]), nil
+			case defaultFuncStrictStringField:
+				if function.StrictSqlModeForAssignment(proc) {
+					return typedNullExpr(*resolvedBinding.types[colPos]), nil
+				}
+				fallthrough
+			case defaultFuncNotNullField:
+				if expr, ok := implicitGeneratedColFillExpr(b.GetContext(), *resolvedBinding.types[colPos]); ok {
+					return expr, nil
+				}
+			}
+			return nil, moerr.NewNoDefaultForField(b.GetContext(), displayCol)
+		}
+		meta := prov.Source.Metadata
+		if prov.DefaultFuncField == defaultFuncNoField && meta.Name != "" {
+			displayCol = meta.Name
+		}
+		srcCol := &plan.ColDef{Name: displayCol, Typ: meta.Typ, Default: meta.Default}
+		if meta.SourceNotNullable {
+			srcCol.Typ.NotNullable = true
+		}
+		if meta.IsGenerated {
+			srcCol.GeneratedCol = &plan.GeneratedCol{}
+		}
+		return resolveColumnDefaultFuncExpr(
+			b.GetContext(), srcCol, displayCol, meta.OwnerDb, proc,
+		)
 	}
 
 	return nil, moerr.NewNoDefaultForField(b.GetContext(), displayCol)
@@ -15921,17 +15907,9 @@ func resolveColumnDefaultFuncExpr(
 	displayColName string,
 	ownerDb string,
 	proc *process.Process,
-	isView bool,
-	viewDb, viewName string,
 ) (*plan.Expr, error) {
-	noDefaultErr := func() error {
-		if isView {
-			return moerr.NewNoDefaultForViewField(ctx, viewDb, viewName)
-		}
-		return moerr.NewNoDefaultForField(ctx, displayColName)
-	}
 	if col == nil || col.GeneratedCol != nil {
-		return nil, noDefaultErr()
+		return nil, moerr.NewNoDefaultForField(ctx, displayColName)
 	}
 	if isDefaultFuncExpressionDefault(col.Default, col.Typ) {
 		return nil, moerr.NewDefaultAsValGenerated(ctx)
@@ -15947,7 +15925,7 @@ func resolveColumnDefaultFuncExpr(
 			return autoIncrImplicitDefaultExpr(ctx, col.Typ)
 		}
 		if col.Typ.NotNullable || (col.Default != nil && !col.Default.NullAbility) {
-			return nil, noDefaultErr()
+			return nil, moerr.NewNoDefaultForField(ctx, displayColName)
 		}
 		return typedNullExpr(col.Typ), nil
 	}
@@ -16153,6 +16131,5 @@ func resolveTableDefColumnDefaultFuncExpr(
 		astExpr.ColNameOrigin(),
 		tableDef.DbName,
 		proc,
-		false, "", "",
 	)
 }

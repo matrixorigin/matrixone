@@ -188,7 +188,6 @@ const (
 	ErrDupValueInType         uint16 = 20354
 	ErrUnsupportedPS          uint16 = 20355
 	ErrNoDefaultForField      uint16 = 20356
-	ErrNoDefaultForViewField  uint16 = 20357
 	ErrDefaultAsValGenerated  uint16 = 20358
 
 	// Group 4: unexpected state and io errors
@@ -635,7 +634,6 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrAESInvalidIV:                        {ER_AES_INVALID_IV, []string{"HY000"}, "The initialization vector supplied to %s is too short. Must be at least %d bytes long"},
 	ErrUserLockWrongName:                   {ER_USER_LOCK_WRONG_NAME, []string{"42000"}, "Incorrect user-level lock name '%-.192s'."},
 	ErrNoDefaultForField:                   {ER_NO_DEFAULT_FOR_FIELD, []string{MySQLDefaultSqlState}, "Field '%-.192s' doesn't have a default value"},
-	ErrNoDefaultForViewField:               {ER_NO_DEFAULT_FOR_VIEW_FIELD, []string{MySQLDefaultSqlState}, "Field of view '%-.192s.%-.192s' underlying table doesn't have a default value"},
 	ErrDefaultAsValGenerated:               {ER_DEFAULT_AS_VAL_GENERATED, []string{MySQLDefaultSqlState}, "DEFAULT function cannot be used with default value expressions"},
 
 	// Group 4: unexpected state or file io error
@@ -2230,10 +2228,6 @@ func NewCantExecuteInReadOnlyTransaction(ctx context.Context) *Error {
 
 func NewNoDefaultForField(ctx context.Context, field string) *Error {
 	return newError(ctx, ErrNoDefaultForField, field)
-}
-
-func NewNoDefaultForViewField(ctx context.Context, db, view string) *Error {
-	return newError(ctx, ErrNoDefaultForViewField, db, view)
 }
 
 func NewDefaultAsValGenerated(ctx context.Context) *Error {
