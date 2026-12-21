@@ -5715,3 +5715,48 @@ func TestDoExpressions(t *testing.T) {
 		require.Error(t, err, invalid)
 	}
 }
+
+func TestCharUsingBuildsConvertExpr(t *testing.T) {
+	stmt, err := ParseOne(t.Context(), "select char(65, 66 using utf8mb4)", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	convert, ok := firstSelectExpr(t, stmt).(*tree.FuncExpr)
+	require.True(t, ok)
+	require.Equal(t, "convert", convert.FuncName.Origin())
+	require.Len(t, convert.Exprs, 3)
+	char, ok := convert.Exprs[0].(*tree.FuncExpr)
+	require.True(t, ok)
+	require.Equal(t, "char", char.FuncName.Origin())
+	require.Len(t, char.Exprs, 2)
+	require.Equal(t, "utf8mb4", convert.Exprs[1].(*tree.NumVal).String())
+
+	for _, rendered := range []string{
+		tree.String(stmt, dialect.MYSQL),
+		tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString()),
+		tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithQuoteString(true)),
+	} {
+		require.Contains(t, rendered, "char(65, 66 using utf8mb4)")
+		reparsed, err := ParseOne(t.Context(), rendered, 1)
+		require.NoError(t, err, rendered)
+		require.Len(t, firstSelectExpr(t, reparsed).(*tree.FuncExpr).Exprs, 3)
+		reparsed.Free()
+	}
+}
+
+func TestSelectIntoUserVariables(t *testing.T) {
+	stmt, err := ParseOne(t.Context(), "select id, total into @i, @t from bills where id = 1 order by id limit 1", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	vars := stmt.(*tree.Select).IntoVariables()
+	require.Len(t, vars, 2)
+	require.Equal(t, "i", vars[0].Name)
+	require.Equal(t, "t", vars[1].Name)
+	sql := tree.String(stmt, dialect.MYSQL)
+	again, err := ParseOne(t.Context(), sql, 1)
+	require.NoError(t, err, sql)
+	defer again.Free()
+	require.Len(t, again.(*tree.Select).IntoVariables(), 2)
+	_, err = ParseOne(t.Context(), "select (select 1 into @x)", 1)
+	require.Error(t, err)
+}

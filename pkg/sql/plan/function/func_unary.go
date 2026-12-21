@@ -5029,8 +5029,11 @@ func Binary(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *p
 	return opUnaryBytesToBytes(ivecs, result, proc, length, doBinary, selectList)
 }
 
-func Charset(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func Charset(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	r := proc.GetSessionInfo().GetCharset()
+	if ivecs[0].GetType().Charset == types.CharsetBinary {
+		r = "binary"
+	}
 	return opNoneParamToBytes(result, proc, length, func() []byte {
 		return functionUtil.QuickStrToBytes(r)
 	})

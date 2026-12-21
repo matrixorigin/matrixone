@@ -464,7 +464,7 @@ func hasSensitiveEvaluation(expr *plan.Expr, discarding bool) bool {
 		if e.F == nil || e.F.Func == nil {
 			return true
 		}
-		if function.EvaluationCountMatters(e.F.Func.Obj) && !(discarding && discardableGenerator(e.F)) {
+		if function.EvaluationCountMatters(e.F.Func.Obj, e.F.Args...) && !(discarding && discardableGenerator(e.F)) {
 			return true
 		}
 		args = e.F.Args

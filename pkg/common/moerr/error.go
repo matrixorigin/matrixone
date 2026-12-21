@@ -388,6 +388,8 @@ const (
 	// mo-tester wraps it as java.sql.DataTruncation (prepending "Data
 	// truncation: " to the message), which the BVT result files reflect.
 	ErrCastWidthExceeded uint16 = 20907
+	ErrSelectIntoRows    uint16 = 20908
+	ErrSelectIntoColumns uint16 = 20909
 
 	// Group 10: skip list
 	ErrKeyAlreadyExists uint16 = 21001
@@ -450,6 +452,8 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrOutOfRange:                  {ER_DATA_OUT_OF_RANGE, []string{"22003"}, "data out of range: data type %s, %s"},
 	ErrDataTruncated:               {ER_DATA_TOO_LONG, []string{"22001"}, "data truncated: data type %s, %s"},
 	ErrEnumSetValueTruncated:       {WARN_DATA_TRUNCATED, []string{"01000"}, "%s"},
+	ErrSelectIntoRows:              {ER_TOO_MANY_ROWS, []string{"42000"}, "Result consisted of more than one row"},
+	ErrSelectIntoColumns:           {ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT, []string{"21000"}, "The used SELECT statements have a different number of columns"},
 	ErrCastWidthExceeded:           {ER_DATA_TOO_LONG, []string{"22001"}, "%s"},
 	ErrInvalidArg:                  {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid argument %s, bad value %s"},
 	ErrTruncatedWrongValue:         {ER_TRUNCATED_WRONG_VALUE, []string{"22007"}, "Truncated incorrect %-.64s value: '%-.128s'"},
@@ -1995,6 +1999,9 @@ func NewErrWrongNameForIndex(ctx context.Context, k any) *Error {
 func NewErrInvalidDefault(ctx context.Context, k any) *Error {
 	return newError(ctx, ErrInvalidDefault, k)
 }
+
+func NewSelectIntoRows(ctx context.Context) *Error    { return newError(ctx, ErrSelectIntoRows) }
+func NewSelectIntoColumns(ctx context.Context) *Error { return newError(ctx, ErrSelectIntoColumns) }
 
 func NewErrCastWidthExceeded(ctx context.Context, msg string) *Error {
 	return newError(ctx, ErrCastWidthExceeded, msg)
