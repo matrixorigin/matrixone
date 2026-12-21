@@ -201,6 +201,18 @@ func TestGraphTableAnyShortestStartFilterScope(t *testing.T) {
 		require.Empty(t, graphRows(t, ctx, conn, fmt.Sprintf(impossible, "", "")))
 		_, err = conn.ExecContext(ctx, fmt.Sprintf(impossible, "", "from missing_table"))
 		require.ErrorContains(t, err, "missing_table")
+
+		// A CTE of the query named like a CTE the search makes is the one the
+		// subquery reads, as in a pattern without a quantifier.
+		for _, name := range []string{"any shortest 0 from node", "any shortest 0 starts from node", "ANY SHORTEST 0 FROM NODE"} {
+			query := "with `" + name + "` as (select 2 as x) select distinct a, b from graph_table(net match %s columns (a.id as a, b.id as b)) g order by a, b"
+			for _, predicate := range []string{"a.id in (select x from `" + name + "`)", "exists (select 1 from `" + name + "` where x = a.id) or rand() < 0"} {
+				plain := graphRows(t, ctx, conn, fmt.Sprintf(query, "(a where "+predicate+")-[is link]->{0,2}(b)"))
+				require.Equal(t, []string{"2|1", "2|2"}, plain, name)
+				require.Equal(t, plain, graphRows(t, ctx, conn, fmt.Sprintf(query, "any shortest (a where "+predicate+")-[is link]->*(b)")), name)
+				require.Equal(t, plain, graphRows(t, ctx, conn, fmt.Sprintf(query, "any shortest (a)-[is link]->*(b) where "+predicate)), name)
+			}
+		}
 	})
 }
 

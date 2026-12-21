@@ -98,6 +98,12 @@ const graphSearchName = "any shortest "
 // clauses: a later CTE of a WITH is not in scope in an earlier one, and there
 // also hides a CTE of its name that the earlier one declares.
 func (p *graphPatternPlanner) searchName(path int, start *GraphElementTable) string {
+	return p.relationName(graphSearchName + strconv.Itoa(path) + " from " + start.alias)
+}
+
+// relationName returns base, or base with a number after it, as a name that
+// no relation the GRAPH_TABLE reads or makes has.
+func (p *graphPatternPlanner) relationName(base string) string {
 	if p.relations == nil {
 		p.relations = make(map[string]bool)
 		visited := make(map[treeClonePointer]reflect.Value)
@@ -124,7 +130,6 @@ func (p *graphPatternPlanner) searchName(path int, start *GraphElementTable) str
 			block(region.cte)
 		}
 	}
-	base := graphSearchName + strconv.Itoa(path) + " from " + start.alias
 	name := base
 	for i := 1; p.relations[strings.ToLower(name)]; i++ {
 		name = base + " " + strconv.Itoa(i)

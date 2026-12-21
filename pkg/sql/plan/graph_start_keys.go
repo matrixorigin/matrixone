@@ -85,7 +85,7 @@ func (p *graphPatternPlanner) startKeys(ctx context.Context, path int, start *Gr
 		return nil, err
 	}
 	var keys, row tree.SelectExprs
-	cte := &tree.CTE{Name: &tree.AliasClause{Alias: tree.Identifier(graphSearchName + strconv.Itoa(path) + " starts from " + start.alias)}}
+	cte := &tree.CTE{Name: &tree.AliasClause{Alias: tree.Identifier(p.relationName(graphSearchName + strconv.Itoa(path) + " starts from " + start.alias))}}
 	for i, column := range start.key {
 		name := plan.uniqueName(graphSearchStart(i))
 		keys = append(keys, tree.SelectExpr{Expr: graphColumn(scanAlias, column), As: tree.NewCStr(name, 1)})
