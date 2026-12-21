@@ -3627,9 +3627,12 @@ func TestCompileShuffleJoinDistributesSinkScanHashbuild(t *testing.T) {
 // A join whose ON list needs the coordinator must not shuffle its inputs back
 // out to the query workers after ensureCoordinatorOnlyFunctions merged them.
 func TestCompileJoinKeepsCoordinatorOnlyJoinOnCoordinator(t *testing.T) {
-	const dop = int32(2)
-	for _, coordinatorOnly := range []bool{false, true} {
-		t.Run(fmt.Sprintf("coordinator only %v", coordinatorOnly), func(t *testing.T) {
+	for _, tc := range []struct {
+		dop             int32
+		coordinatorOnly bool
+	}{{2, false}, {2, true}, {1, true}} {
+		dop, coordinatorOnly := tc.dop, tc.coordinatorOnly
+		t.Run(fmt.Sprintf("dop %d coordinator only %v", dop, coordinatorOnly), func(t *testing.T) {
 			workers := engine.Nodes{
 				{Id: "cn-1", Addr: "cn-1:6001", Mcpu: int(dop)},
 				{Id: "cn-2", Addr: "cn-2:6001", Mcpu: int(dop)},
@@ -3680,6 +3683,10 @@ func TestCompileJoinKeepsCoordinatorOnlyJoinOnCoordinator(t *testing.T) {
 				"every join owner must run on the coordinator")
 			require.True(t, node.Stats.HashmapStats.Shuffle,
 				"the plan keeps its shuffle; only the placement changes")
+			if dop == 1 {
+				require.False(t, scopesContainOperator(result, vm.Dispatch),
+					"inputs that already match the DOP keep the local shuffle")
+			}
 		})
 	}
 }

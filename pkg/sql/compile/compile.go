@@ -7031,13 +7031,16 @@ func (c *Compile) compileShuffleJoinWithBuildLeft(
 	asofBuildLeft bool,
 ) []*Scope {
 	stageNodes, hasLocalDependency := c.shuffleJoinStageNodes(leftscopes, rightscopes)
+	attachRemoteSources := hasLocalDependency
 	if c.requiresCoordinator(node) {
 		// ensureCoordinatorOnlyFunctions moved both inputs to the coordinator.
 		// Receivers on other CNs would evaluate FOUND_ROWS() or user-level
 		// locks in a rebuilt session that lacks their state. Keep every bucket
-		// on the coordinator; the shuffle build can still spill there.
+		// on the coordinator; the shuffle build can still spill there. Only a
+		// SINK_SCAN input still rules out the local shuffle below.
 		stageNodes = engine.Nodes{c.materializeScheduledWorker(c.currentCNWorker())}
-		hasLocalDependency = true
+		_, hasLocalDependency = sinkScanDependencyNode(leftscopes, rightscopes)
+		attachRemoteSources = true
 	}
 	if !hasLocalDependency &&
 		len(stageNodes) == 1 && len(leftscopes) == 1 && len(rightscopes) == 1 &&
@@ -7048,7 +7051,7 @@ func (c *Compile) compileShuffleJoinWithBuildLeft(
 			node, left, right, leftscopes, rightscopes, asofBuildLeft)
 	}
 	return c.compileDistributedShuffleJoin(
-		node, left, right, leftscopes, rightscopes, stageNodes, hasLocalDependency, asofBuildLeft)
+		node, left, right, leftscopes, rightscopes, stageNodes, attachRemoteSources, asofBuildLeft)
 }
 
 // canReuseDistributedShuffleJoin reports whether probeScopes already use the
