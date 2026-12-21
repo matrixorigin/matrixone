@@ -385,33 +385,52 @@ func (m *clientGCManager) triggerCreateAtGenerationState(
 ) (*backendCreateState, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return m.triggerCreateAtGenerationLocked(c, backend, generation)
+	return m.triggerCreateAtGenerationLocked(c, backend, generation, false)
 }
 
-// triggerCreateAtGenerationLocked admits at most one queued or in-flight
-// factory call for a remote generation. The caller must hold c.mu.
+// triggerCreateAtGenerationLocked coalesces creation per remote generation.
+// Only competing exclusive stream lookups may request parallel expansion.
+// The caller must hold c.mu.
 func (m *clientGCManager) triggerCreateAtGenerationLocked(
 	c *client,
 	backend string,
 	generation *backendGeneration,
+	expand bool,
 ) (*backendCreateState, bool) {
 	if generation == nil || c.mu.closing || c.mu.closed ||
 		c.mu.backendGeneration[backend] != generation ||
 		!c.canCreateLocked(backend) {
 		return nil, false
 	}
-	if pending := c.mu.creating[backend]; pending != nil {
-		// An existing request for this generation already represents the
-		// caller's demand. A different generation must never be coalesced.
-		return pending, pending.generation == generation
+	head := c.mu.creating[backend]
+	if head != nil {
+		if head.generation != generation || !expand || head.assignments == 0 {
+			return head, head.generation == generation
+		}
+		// One successful create can satisfy only one exclusive stream. Split
+		// waiters across the two completions so both can drive the next round
+		// without resetting any caller's cumulative wait budget.
+		if head.second != nil {
+			claim := head
+			if head.second.assignments < head.assignments {
+				claim = head.second
+			}
+			claim.assignments++
+			return claim, true
+		}
+		// Reserve room for both claims without borrowing draining capacity.
+		if len(c.mu.backends[backend])+1 >= c.options.maxBackendsPerHost {
+			return head, true
+		}
 	}
-	pending := newBackendCreateState(generation)
-	c.mu.creating[backend] = pending
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if m.stopping {
-		c.releaseBackendCreateLocked(backend, pending)
 		return nil, false
+	}
+	pending := newBackendCreateState(generation)
+	if expand {
+		pending.assignments = 1
 	}
 	select {
 	case m.createC <- createRequest{
@@ -419,11 +438,19 @@ func (m *clientGCManager) triggerCreateAtGenerationLocked(
 		backend: backend,
 		state:   pending,
 	}:
+		// Workers must acquire c.mu before acting on the queued claim.
+		if head == nil {
+			c.mu.creating[backend] = pending
+		} else {
+			head.second = pending
+		}
 		return pending, true
 	default:
-		c.releaseBackendCreateLocked(backend, pending)
-		// Channel is full: release the exact claim so the caller can surface
-		// local backpressure and a later operation can retry admission.
+		// Optional expansion must never turn a waitable create into a
+		// queue-full error. No new claim was published.
+		if head != nil {
+			return head, true
+		}
 		m.createDropCounter.Inc()
 		m.logger.Debug("create channel full, skipping",
 			zap.String("backend", backend),
