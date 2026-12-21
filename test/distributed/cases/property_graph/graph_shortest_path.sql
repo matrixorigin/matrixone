@@ -145,6 +145,15 @@ select o.id, o.k, (select count(*) from graph_table(chain match (a where a.id in
 select k, count(*), min(n), max(n) from (select o.k, (select count(*) from graph_table(chain match any shortest (a where a.id in (select v from pick p where p.k = o.k or o.k = 9))-[is link]->*(b) columns (a.id as a, b.id as b)) g) as n from outer_row o) r group by k order by k;
 select k, count(*), min(n), max(n) from (select o.k, (select count(*) from graph_table(chain match (a where a.id in (select v from pick p where p.k = o.k or o.k = 9))-[is link]->{0,3}(b) columns (a.id as a, b.id as b)) g) as n from outer_row o) r group by k order by k;
 select k, count(*), min(n), max(n) from (select o.k, (select count(*) from chain_node a join chain_node b on b.id >= a.id where a.id in (select v from pick p where p.k = o.k or o.k = 9)) as n from outer_row o) r group by k order by k;
+-- cte_max_recursion_depth limits recursive CTEs, not searches: from 1 the search
+-- takes three rounds to reach 4, and 7 has only an edge to a missing vertex.
+set @old_cte_max_recursion_depth = @@session.cte_max_recursion_depth;
+set session cte_max_recursion_depth = 1;
+select * from graph_table(net match p = any shortest (a where a.id in (1, 7))->*(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
+select * from graph_table(net match p = any shortest (a where a.id = 1)->{10,}(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
+with recursive r (n) as (select 1 union all select n + 1 from r where n < 3) select * from r;
+set session cte_max_recursion_depth = @old_cte_max_recursion_depth;
+
 -- the CTEs of the searches do not hide a relation of their name: a table,
 -- also beside a table named like the next free name, a CTE of the query read
 -- in a nested GRAPH_TABLE, or a table that does not exist
@@ -161,6 +170,8 @@ select count(*) from graph_table(net match any shortest (a where a.id = 1)->*(b)
 -- rejected by name
 select * from graph_table(net match any shortest (a)->(b) columns (b.id as id));
 select * from graph_table(net match any shortest (a)->*(b)->(c) columns (c.id as id));
+select * from graph_table(net match any shortest (a)->{11,}(b) columns (b.id as id));
+select * from graph_table(net match any shortest (a)->{11,20}(b) columns (b.id as id));
 select * from graph_table(net match any longest (a)->*(b) columns (b.id as id));
 select * from graph_table(net match (a)->*(b) columns (b.id as id));
 
