@@ -51,5 +51,33 @@ select b.id from q b
 where b.val > (select avg(x.k) from bag_rows x where x.k <= b.id)
   and b.id < (select count(*) from bag_rows x where x.k <= b.id) order by b.id;
 
+-- @case
+-- @desc:a derived table keeps its duplicate rows, like the table it reads (#35484)
+-- @label:bvt
+select b.k, b.v,
+       (select max(v) from bag_rows x where x.k <= b.k) as m,
+       (select count(*) from bag_rows x where x.k <= b.k) as c
+from (select v, k from bag_rows) b order by b.k, b.v;
+select b.k, b.v,
+       (select max(v) from bag_rows x where x.k <= b.k) as m,
+       (select count(*) from bag_rows x where x.k <= b.k) as c
+from (select * from (select * from bag_rows where v > 0) d) b order by b.k, b.v;
+select b.k, b.v,
+       (select max(v) from bag_rows x where x.k <= b.k) as m,
+       (select count(*) from bag_rows x where x.k <= b.k) as c
+from (select k, v from bag_rows union all select k, v from bag_rows where k = 2) b order by b.k, b.v;
+select b.k, b.v,
+       (select max(v) from bag_rows x where x.k <= b.k) as m,
+       (select count(*) from bag_rows x where x.k <= b.k) as c
+from (select k, max(v) as v from bag_rows group by k) b order by b.k, b.v;
+select b.k, b.v,
+       (select max(v) from bag_rows x where x.k <= b.k) as m,
+       (select count(*) from bag_rows x where x.k <= b.k) as c
+from (select k, v from bag_rows order by k desc, v limit 2) b order by b.k, b.v;
+select b.k, b.v from (select k, v from bag_rows) b
+where (select max(v) from bag_rows x where x.k <= b.k) = 10 and b.v > (select avg(x.k) from bag_rows x where x.k <= b.k)
+order by b.k, b.v;
+select b.k, (select max(x.v) from (select v, k from bag_rows where k > 0) x where x.k <= b.k) as m from bag_rows b order by b.k;
+
 -- @teardown
 drop database test_scalar_cte_row_identity;

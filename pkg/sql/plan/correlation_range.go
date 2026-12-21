@@ -264,12 +264,14 @@ func (builder *QueryBuilder) rangeGroupPositions(n *plan.Node, refs map[[2]int32
 	if !synthetic || len(n.GroupingFlag) != 0 || len(n.PhysicalEqualityKeyList) != 0 {
 		return nil, size
 	}
-	marker := builder.findPreservedOuterRowIDColRef(n.NodeId)
-	if marker == nil || marker.GetCol().RelPos != n.BindingTags[0] {
+	// Projection cleanup has run: the identity a derived table or a CTE forwards
+	// goes by the scan's name here and not by the group tag.
+	identity := groupColumnPosition(n.GroupBy, builder.findPreservedOuterRowIDColRef(n.NodeId))
+	if identity < 0 {
 		return nil, size
 	}
 	positions := make([]int32, size)
-	positions[marker.GetCol().ColPos] = 1
+	positions[identity] = 1
 	for _, alias := range aliases {
 		if alias.groupPos < 0 || alias.groupPos >= size {
 			return nil, size
@@ -315,6 +317,20 @@ func (builder *QueryBuilder) rangeGroupPositions(n *plan.Node, refs map[[2]int32
 		hash.ShuffleColIdx = positions[hash.ShuffleColIdx]
 	}
 	return positions, next
+}
+
+// groupColumnPosition returns the position of the column expr in groupBy, or -1.
+func groupColumnPosition(groupBy []*plan.Expr, expr *plan.Expr) int32 {
+	want := expr.GetCol()
+	if want == nil {
+		return -1
+	}
+	for i, group := range groupBy {
+		if col := group.GetCol(); col != nil && col.RelPos == want.RelPos && col.ColPos == want.ColPos {
+			return int32(i)
+		}
+	}
+	return -1
 }
 
 // existentialAggregateNeedsDependent checks the filter-to-root paths used by

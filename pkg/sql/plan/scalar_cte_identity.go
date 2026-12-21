@@ -20,8 +20,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
-// scalarCTERowSource stages native identity forwarding. Analysis is read-only;
-// the range-aggregate owner publishes these private columns after admission.
+// scalarCTERowSource stages native identity forwarding through the projections
+// of an inline CTE or a derived table. Analysis is read-only; the
+// range-aggregate owner publishes these private columns after admission.
 // Public binding columns and captured CTE transport schemas stay unchanged.
 type scalarCTERowSource struct {
 	root        int32
@@ -44,16 +45,16 @@ func (source *scalarCTERowSource) publish() {
 	}
 }
 
-// analyzeScalarCTERowSource admits only inline CTE projections that preserve
-// individual native table rows. A visible primary key or a row-id-looking name
-// is not a substitute for the scan's authoritative hidden Row_ID. privatePos,
-// when nonnegative, reserves the outer binding's first private group position.
+// analyzeScalarCTERowSource admits only projections, of an inline CTE or a
+// derived table, that preserve individual native table rows. A visible primary
+// key or a row-id-looking name is not a substitute for the scan's authoritative
+// hidden Row_ID. privatePos, when nonnegative, reserves the outer binding's
+// first private group position.
 func (builder *QueryBuilder) analyzeScalarCTERowSource(root int32, privatePos int) *scalarCTERowSource {
 	if builder.isForUpdate {
 		return nil
 	}
 	var projects []*plan.Node
-	hasCTE := false
 	id := root
 	var scan *plan.Node
 	for remaining := len(builder.qry.Nodes); remaining > 0; remaining-- {
@@ -69,7 +70,6 @@ func (builder *QueryBuilder) analyzeScalarCTERowSource(root int32, privatePos in
 				return nil
 			}
 		}
-		hasCTE = hasCTE || builder.localCTERoots[id]
 		switch node.NodeType {
 		case plan.Node_TABLE_SCAN:
 			if len(node.Children) != 0 || len(node.BindingTags) != 1 || node.TableDef == nil || node.TableDef.ViewSql != nil || node.TableDef.TableType == catalog.SystemViewRel {
@@ -102,7 +102,7 @@ func (builder *QueryBuilder) analyzeScalarCTERowSource(root int32, privatePos in
 		}
 		id = node.Children[0]
 	}
-	if scan == nil || !hasCTE || len(projects) == 0 ||
+	if scan == nil || len(projects) == 0 ||
 		!builder.cteSubtreeIsDeterministic(root, make(map[int32]bool)) {
 		return nil
 	}

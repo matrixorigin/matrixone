@@ -4284,14 +4284,7 @@ func (builder *QueryBuilder) findPreservedOuterRowIDColRef(nodeID int32) *plan.E
 			return nil
 		}
 		marker := builder.findPreservedOuterRowIDColRef(join.Children[0])
-		if marker == nil || marker.GetCol() == nil {
-			return nil
-		}
-		pos := marker.GetCol().ColPos
-		if pos < 0 || int(pos) >= len(node.GroupBy) ||
-			node.GroupBy[pos].GetCol() == nil ||
-			node.GroupBy[pos].GetCol().RelPos != marker.GetCol().RelPos ||
-			node.GroupBy[pos].GetCol().ColPos != pos {
+		if groupColumnPosition(node.GroupBy, marker) < 0 {
 			return nil
 		}
 		return marker

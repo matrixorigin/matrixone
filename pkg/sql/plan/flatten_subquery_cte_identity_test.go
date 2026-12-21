@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -117,6 +118,82 @@ func TestCorrelatedAggregateWithoutCTEIdentityUsesCompleteRelation(t *testing.T)
 			require.NotNil(t, p.GetQuery().Correlation)
 			require.NoError(t, p.GetQuery().ValidateCorrelation())
 		})
+	}
+}
+
+// Issue 35484: a derived table whose rows are rows of one table forwards its
+// row identity like an inline CTE. Any other derived table keeps the dependent
+// plan, which evaluates the subquery once per outer row.
+func TestCorrelatedAggregateOverDerivedTable(t *testing.T) {
+	for _, tc := range []struct {
+		name, source string
+		dependent    bool
+	}{
+		{"filtered", `SELECT N_NATIONKEY,N_REGIONKEY FROM NATION WHERE N_REGIONKEY=1`, false},
+		{"renamed", `SELECT N_REGIONKEY AS N_NATIONKEY,N_NATIONKEY AS N_REGIONKEY FROM NATION`, false},
+		{"no key", `SELECT N_REGIONKEY AS N_NATIONKEY FROM NATION`, false},
+		{"nested", `SELECT * FROM (SELECT * FROM NATION WHERE N_NATIONKEY>1) d WHERE d.N_REGIONKEY=1`, false},
+		{"ordered", `SELECT N_NATIONKEY FROM NATION ORDER BY N_REGIONKEY`, false},
+		{"computed", `SELECT N_NATIONKEY,N_REGIONKEY+1 AS N_REGIONKEY FROM NATION`, true},
+		{"volatile filter", `SELECT N_NATIONKEY FROM NATION WHERE rand()>0`, true},
+		{"limit", `SELECT N_NATIONKEY FROM NATION ORDER BY N_NATIONKEY LIMIT 2`, true},
+		{"distinct", `SELECT DISTINCT N_NATIONKEY FROM NATION`, true},
+		{"grouped", `SELECT N_NATIONKEY FROM NATION GROUP BY N_NATIONKEY`, true},
+		{"join", `SELECT a.N_NATIONKEY FROM NATION a JOIN NATION b ON a.N_REGIONKEY=b.N_REGIONKEY`, true},
+		{"left join", `SELECT a.N_NATIONKEY FROM NATION a LEFT JOIN NATION b ON a.N_REGIONKEY=b.N_NATIONKEY`, true},
+		{"semi join", `SELECT N_NATIONKEY FROM NATION WHERE N_REGIONKEY IN (SELECT R_REGIONKEY FROM REGION)`, true},
+		{"union all", `SELECT N_NATIONKEY FROM NATION UNION ALL SELECT N_NATIONKEY FROM NATION`, true},
+		{"window", `SELECT ROW_NUMBER() OVER (ORDER BY N_REGIONKEY) AS N_NATIONKEY FROM NATION`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, sql := range []string{
+				`SELECT COUNT(*) FROM (` + tc.source + `) g
+				 WHERE (SELECT MAX(r.R_REGIONKEY) FROM REGION r WHERE r.R_REGIONKEY<=g.N_NATIONKEY)=1`,
+				`SELECT (SELECT MAX(g.N_NATIONKEY) FROM (` + tc.source + `) g WHERE g.N_NATIONKEY<=r.R_REGIONKEY) FROM REGION r`,
+				`WITH RECURSIVE w(k) AS (SELECT g.N_NATIONKEY FROM (` + tc.source + `) g
+				   WHERE (SELECT MAX(r.R_REGIONKEY) FROM REGION r WHERE r.R_REGIONKEY<=g.N_NATIONKEY)=1
+				 UNION SELECT n.N_REGIONKEY FROM w JOIN NATION n ON n.N_NATIONKEY=w.k) SELECT COUNT(*) FROM w`,
+			} {
+				p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+				require.NoError(t, err, sql)
+				q := p.GetQuery()
+				require.Equal(t, tc.dependent, q.Correlation != nil, sql)
+				if tc.dependent {
+					require.NoError(t, q.ValidateCorrelation())
+				} else {
+					assertReachablePlanHasNoCorrelatedExpr(t, q)
+				}
+				require.Len(t, q.Headings, 1, "the identity must stay private")
+			}
+		})
+	}
+}
+
+// The reaggregation over a derived table groups by the row identity and the
+// columns a consumer reads, as over the table itself, and not by every column
+// the derived table lists.
+func TestCorrelatedAggregateOverDerivedTablePrunesGroups(t *testing.T) {
+	for _, source := range []string{
+		`NATION`,
+		`(SELECT N_NATIONKEY,N_REGIONKEY,N_NAME,N_COMMENT FROM NATION)`,
+		`(SELECT * FROM (SELECT * FROM NATION) d)`,
+	} {
+		p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `SELECT g.N_NAME FROM `+source+` g
+			WHERE g.N_REGIONKEY>1 AND (SELECT MAX(r.R_REGIONKEY) FROM REGION r WHERE r.R_REGIONKEY<=g.N_NATIONKEY)=1`)
+		require.NoError(t, err)
+		var groups []string
+		for _, n := range reachableFlattenSubqueryNodes(p.GetQuery()) {
+			if n.NodeType == planpb.Node_AGG {
+				for _, group := range n.GroupBy {
+					name := group.GetCol().Name
+					groups = append(groups, name[strings.LastIndex(name, ".")+1:])
+				}
+			}
+		}
+		require.Contains(t, groups, catalog.Row_ID, source)
+		require.Contains(t, groups, "n_name", source)
+		require.NotContains(t, groups, "n_comment", source)
+		require.NotContains(t, groups, "n_regionkey", source)
 	}
 }
 
