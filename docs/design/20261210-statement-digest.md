@@ -4,7 +4,7 @@
 
 `STATEMENT_DIGEST_TEXT(statement)` validates a single SQL statement under the current session `sql_mode`, normalizes MatrixOne's own token stream in MySQL digest style, and enforces `max_digest_length` and MySQL-compatible parse-error disclosure (`3676` vs `3677`).
 
-Digest validation and `ParseWithSQLMode` use the same parser, SQL mode and parse limits. Only digest validation enables a per-parse map keyed by the source byte offset at the end of each token. The grammar records identifier and alias occurrences, literal `NULL`, unary signs and complete literal lists as it builds the AST. The grammar already records top-level delimiters, so a block can contain internal semicolons and the input can have one trailing delimiter.
+Digest validation and `ParseWithSQLMode` use the same parser, SQL mode and parse limits. Only digest validation enables a per-parse map keyed by the source byte offset at the end of each token. The grammar records identifiers and aliases, literal `NULL`, signs on numeric literals, complete literal lists and statement hint positions as it builds the AST. It also tracks typed temporal literals and signed numbers by expression identity during parsing. The grammar already records top-level delimiters, so a block can contain internal semicolons and the input can have one trailing delimiter.
 
 A second scan with comments uses those offsets to recover original spelling and optimizer hints. This keeps `DATE '2022-01-01'` distinct from a quoted alias and lets a column named `offset` coexist with the `OFFSET` clause. Ordinary statements use the same grammar without recording digest roles.
 
@@ -19,8 +19,8 @@ MatrixOne's grammar and keyword set differ from MySQL's (and MySQL's own digest 
 3. **Readable MySQL-Style Normalization**:
    - Literals normalize to `?` (`TRUE` / `FALSE` and syntactic `NULL` such as `IS [NOT] NULL`, `ON DELETE/UPDATE SET NULL`, and DDL `NULL`/`NOT NULL` column attributes remain keywords).
    - Identifiers are backtick-quoted; keywords are uppercased; user variables normalize to `@?`; system variables normalize scope prefixes (`@@GLOBAL . \`var\``).
-   - A literal `IN` list collapses to `IN (...)`. Repeated literal `VALUES` tuples collapse to `( ? ) , ...` or `( ? , ... ) , ...`, retaining any `ROW` prefix. Parentheses around literals do not affect classification. A single row stays distinct from repeated rows. Mixed expressions retain their positions and subqueries keep their projection arity.
-   - Ordinary comments are stripped; leading optimizer hints (`/*+ ... */` after `SELECT`/`UPDATE`/`INSERT`/`REPLACE`/`DELETE`) are preserved with normalized contents.
+   - A literal `IN` list collapses to `IN (...)`. Repeated literal `VALUES` rows of equal width retain one placeholder per column and any `ROW` prefix, as in `ROW ( ? , ? ) , ...`. Parentheses around literals do not affect classification or numeric sign normalization. Lists accept `DATE`, `TIME` and `TIMESTAMP` literals. Calls such as `DATE(expr)` keep their expression structure. A single row stays distinct from repeated rows. Mixed expressions retain their positions and subqueries keep their projection arity.
+   - The digest retains and normalizes a leading optimizer hint (`/*+ ... */`) only after the keyword that opens a `SELECT`, `UPDATE`, `INSERT`, `REPLACE` or `DELETE` statement. It drops ordinary comments and hint-shaped comments elsewhere, including after scalar function names.
    - Differences from MySQL's exact text arising from MatrixOne's own keyword table or lexer rules are expected and acceptable.
 4. **`max_digest_length` & `sql_mode`**:
    - When `max_digest_length == 0`, `STATEMENT_DIGEST_TEXT` returns `NULL`.

@@ -25,10 +25,10 @@ import (
 
 // Digest-only roles use negative IDs, distinct from scanner tokens.
 const (
-	digestUnarySign = -iota - 1
+	digestNumericSign = -iota - 1
 	digestInList
 	digestRow
-	digestMultiColumnRow
+	digestHintPrefix
 	digestDelimiter
 	digestKeyword
 )
@@ -40,17 +40,71 @@ type digestToken struct {
 	text string
 }
 
-// Keyed by the end offset of the token, just like yySymType.pos. An identifier
-// and a keyword with identical spelling can occur in the same statement.
-// Only a digest parse allocates this map. Ordinary parsing builds the same AST.
+// Only a digest parse allocates these annotations. Token positions are end
+// offsets (yySymType.pos). Expression identity distinguishes a typed literal
+// such as DATE '2022-01-01' from a DATE(...) call with the same AST shape.
+type digestRoles struct {
+	tokens   map[int]digestRole
+	literals map[tree.Expr]digestLiteralKind
+}
+
 type digestRole struct {
 	id      int
 	listEnd int // end of the closing parenthesis for a complete literal list
+	width   int // number of columns in a literal row
 }
+
+type digestLiteralKind uint8
+
+const (
+	digestNonLiteral digestLiteralKind = iota
+	digestValue
+	digestNumber
+)
 
 func (l *Lexer) markDigestToken(pos, id int) {
 	if l.digestRoles != nil {
-		l.digestRoles[pos] = digestRole{id: id}
+		l.digestRoles.tokens[pos] = digestRole{id: id}
+	}
+}
+
+func (l *Lexer) markDigestLiteral(expr tree.Expr, kind digestLiteralKind) {
+	if l.digestRoles == nil {
+		return
+	}
+	if l.digestRoles.literals == nil {
+		l.digestRoles.literals = make(map[tree.Expr]digestLiteralKind)
+	}
+	l.digestRoles.literals[expr] = kind
+}
+
+func (l *Lexer) markDigestSign(pos int, signed, operand tree.Expr) {
+	if l.digestRoles == nil || l.digestRoles.literalKind(operand) != digestNumber {
+		return
+	}
+	l.markDigestToken(pos, digestNumericSign)
+	// Record each reduction once, so an outer sign need not walk the chain.
+	l.markDigestLiteral(signed, digestNumber)
+}
+
+func (r *digestRoles) literalKind(expr tree.Expr) digestLiteralKind {
+	for {
+		switch e := expr.(type) {
+		case *tree.ParenExpr:
+			expr = e.Expr
+		case *tree.UnaryExpr, *tree.FuncExpr:
+			return r.literals[e]
+		case *tree.NumVal:
+			switch e.ValType {
+			case tree.P_int64, tree.P_uint64, tree.P_float64, tree.P_decimal, tree.P_hexnum, tree.P_bit:
+				return digestNumber
+			case tree.P_null, tree.P_char:
+				return digestValue
+			}
+			return digestNonLiteral
+		default:
+			return digestNonLiteral
+		}
 	}
 }
 
@@ -61,46 +115,17 @@ func (l *Lexer) markDigestList(open, close int, exprs tree.Exprs, id int) {
 	// Collapsing runs within a mixed list would erase the position of
 	// intervening expressions. Subqueries never reduce through these rules.
 	for _, expr := range exprs {
-		if !isDigestListLiteral(expr) {
+		if l.digestRoles.literalKind(expr) == digestNonLiteral {
 			return
 		}
 	}
-	if id == digestRow && len(exprs) > 1 {
-		id = digestMultiColumnRow
-	}
-	l.digestRoles[open] = digestRole{id: id, listEnd: close}
-}
-
-func isDigestListLiteral(expr tree.Expr) bool {
-	signed := false
-	for {
-		switch e := expr.(type) {
-		case *tree.ParenExpr:
-			expr = e.Expr
-		case *tree.UnaryExpr:
-			if e.Op != tree.UNARY_PLUS && e.Op != tree.UNARY_MINUS {
-				return false
-			}
-			signed = true
-			expr = e.Expr
-		case *tree.NumVal:
-			switch e.ValType {
-			case tree.P_int64, tree.P_uint64, tree.P_float64, tree.P_decimal, tree.P_hexnum, tree.P_bit:
-				return true
-			case tree.P_null, tree.P_char:
-				return !signed
-			}
-			return false
-		default:
-			return false
-		}
-	}
+	l.digestRoles.tokens[open] = digestRole{id: id, listEnd: close, width: len(exprs)}
 }
 
 // ComputeStatementDigestText validates one statement and normalizes the source
 // tokens using the roles recorded by the same grammar that built the AST.
 func ComputeStatementDigestText(ctx context.Context, sql string, sqlMode string, maxDigestLength int) (string, bool, error) {
-	roles := make(map[int]digestRole)
+	roles := &digestRoles{tokens: make(map[int]digestRole)}
 	stmts, err := ParseWithSQLMode(context.WithValue(ctx, digestRolesKey{}, roles), sql, 1, sqlMode)
 	if err != nil {
 		return "", false, err
@@ -146,7 +171,7 @@ func ComputeStatementDigestText(ctx context.Context, sql string, sqlMode string,
 			return "", false, moerr.NewParseError(ctx, "parameter markers are not supported in digest function")
 		}
 		if tok == COMMENT {
-			if isOptimizerHintPrefixToken(prev) && isOptimizerHintComment(val) {
+			if prev == digestHintPrefix && isOptimizerHintComment(val) {
 				items = append(items, digestToken{COMMENT, normalizeOptimizerHint(val, flags)})
 				prev = COMMENT
 			}
@@ -155,21 +180,22 @@ func ComputeStatementDigestText(ctx context.Context, sql string, sqlMode string,
 		if terminated {
 			return "", false, moerr.NewParseError(ctx, "digest function requires a single SQL statement")
 		}
-		prev = tok
 		if scanner.Pos <= listEnd {
 			continue
 		}
-		if role, ok := roles[scanner.Pos]; ok {
-			switch role.id {
-			case digestDelimiter:
-				terminated = true
-				continue
-			case digestUnarySign:
-				val = string(rune(tok))
-			}
+		if role, ok := roles.tokens[scanner.Pos]; ok {
 			tok, listEnd = role.id, role.listEnd
+			if tok == digestRow {
+				val = "( ?" + strings.Repeat(" , ?", role.width-1) + " )"
+			}
 		}
-		if maxDigestLength == 0 {
+		// Even an omitted sign closes the statement's hint position.
+		prev = tok
+		if tok == digestDelimiter {
+			terminated = true
+			continue
+		}
+		if tok == digestNumericSign || maxDigestLength == 0 {
 			continue
 		}
 		items = appendDigestToken(items, tok, val)
@@ -182,15 +208,6 @@ func ComputeStatementDigestText(ctx context.Context, sql string, sqlMode string,
 
 func isOptimizerHintComment(comment string) bool {
 	return strings.HasPrefix(comment, "/*+") && strings.HasSuffix(comment, "*/")
-}
-
-func isOptimizerHintPrefixToken(tok int) bool {
-	switch tok {
-	case SELECT, UPDATE, INSERT, REPLACE, DELETE:
-		return true
-	default:
-		return false
-	}
 }
 
 func quoteDigestIdent(ident string) string {
@@ -273,25 +290,13 @@ func isHintSuffixedNumericLiteral(s string) bool {
 
 func appendDigestToken(items []digestToken, id int, text string) []digestToken {
 	switch id {
-	case digestUnarySign:
-		// Keep signs on non-numeric expressions. Numeric tokens below consume
-		// only signs reduced by the grammar as unary, never binary operators.
-	case INTEGRAL, FLOAT, HEXNUM, BIT_LITERAL, DECIMAL_VALUE:
-		for len(items) > 0 && items[len(items)-1].id == digestUnarySign {
-			items = items[:len(items)-1]
-		}
-		text = "?"
-	case STRING:
+	case INTEGRAL, FLOAT, HEXNUM, BIT_LITERAL, DECIMAL_VALUE, STRING:
 		text = "?"
 	case ID, QUOTE_ID:
 		text = quoteDigestIdent(text)
 	case digestInList:
 		text = "(...)"
-	case digestRow, digestMultiColumnRow:
-		text = "( ? )"
-		if id == digestMultiColumnRow {
-			text = "( ? , ... )"
-		}
+	case digestRow:
 		if n := len(items); n > 0 && items[n-1].id == ROW {
 			items = items[:n-1]
 			text = "ROW " + text
@@ -349,7 +354,7 @@ func renderDigestItems(items []digestToken, maxDigestLength int) string {
 		item := items[i]
 		// Collapse a whole VALUES sequence only when all rows have the
 		// same literal shape. A computed row must retain its position.
-		if (item.id == digestRow || item.id == digestMultiColumnRow) && (i == 0 || items[i-1].id != ',') {
+		if item.id == digestRow && (i == 0 || items[i-1].id != ',') {
 			last := i
 			for last+2 < len(items) && items[last+1].id == ',' && items[last+2] == item {
 				last += 2

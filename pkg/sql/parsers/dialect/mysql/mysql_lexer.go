@@ -212,7 +212,7 @@ func Parse(ctx context.Context, sql string, lower int64) ([]tree.Statement, erro
 func ParseWithSQLMode(ctx context.Context, sql string, lower int64, sqlMode string) (statements []tree.Statement, err error) {
 	lexer := NewLexerWithSQLMode(dialect.MYSQL, sql, lower, ParseSQLModeFlags(sqlMode))
 	defer PutScanner(lexer.scanner)
-	lexer.digestRoles, _ = ctx.Value(digestRolesKey{}).(map[int]digestRole)
+	lexer.digestRoles, _ = ctx.Value(digestRolesKey{}).(*digestRoles)
 	if limits, ok := ctx.Value(parseLimitsKey{}).(ParseLimits); ok {
 		if cause := context.Cause(ctx); cause != nil {
 			return nil, cause
@@ -383,7 +383,7 @@ type Lexer struct {
 	tableParenStack       []bool
 	lastClosedTableParen  bool
 	topLevelSemicolonEnds []int
-	digestRoles           map[int]digestRole
+	digestRoles           *digestRoles
 	sqlMode               SQLModeFlags
 	parseFirst            bool
 	stopLexing            bool

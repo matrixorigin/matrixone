@@ -266,6 +266,76 @@ func TestComputeStatementDigestTextEquivalenceProperties(t *testing.T) {
 			sqlA: "SELECT nowait FROM t FOR UPDATE nowait",
 			sqlB: "SELECT `nowait` FROM t FOR UPDATE NOWAIT",
 		},
+		{
+			name: "parenthesized numeric sign",
+			sqlA: "SELECT -((1))",
+			sqlB: "SELECT +((2))",
+		},
+		{
+			name: "nested numeric signs with parentheses",
+			sqlA: "SELECT -(-1), -((+2.5)), + - ((0x11)), - /*c*/ (0b10)",
+			sqlB: "SELECT (2), ((3.5)), ((0x12)), (0b11)",
+		},
+		{
+			name: "date literal IN list",
+			sqlA: "SELECT a IN (DATE '2022-01-01', DATE '2022-02-02') FROM t",
+			sqlB: "SELECT a IN (DATE '2022-01-01', DATE '2022-02-02', DATE '2022-03-03') FROM t",
+		},
+		{
+			name: "date literal VALUES rows",
+			sqlA: "INSERT INTO t VALUES (DATE '2022-01-01'), (DATE '2022-02-02')",
+			sqlB: "INSERT INTO t VALUES (DATE '2022-01-01'), (DATE '2022-02-02'), (DATE '2022-03-03')",
+		},
+		{
+			name: "parenthesized time literals",
+			sqlA: "SELECT a IN (((TIME '12:00:00')), TIME '13:00:00')",
+			sqlB: "SELECT a IN (TIME '14:00:00')",
+		},
+		{
+			name: "timestamp literal constructors",
+			sqlA: "VALUES ROW(TIMESTAMP '2022-01-01 12:00:00',1), ROW(TIMESTAMP '2022-01-02 12:00:00',2)",
+			sqlB: "VALUES ROW(TIMESTAMP '2022-01-01 12:00:00',1), ROW(TIMESTAMP '2022-01-02 12:00:00',2), ROW(TIMESTAMP '2022-01-03 12:00:00',3)",
+		},
+		{
+			name: "hint after a numeric sign is outside the statement hint slot",
+			sqlA: "SELECT - /*+ NO_INDEX(t) */ (1)",
+			sqlB: "SELECT (2)",
+		},
+		{
+			name: "scalar INSERT hint",
+			sqlA: "SELECT INSERT /*+ MAX_EXECUTION_TIME(1000) */ ('abc', 1, 1, 'z')",
+			sqlB: "SELECT INSERT('abc', 1, 1, 'z')",
+		},
+		{
+			name: "scalar REPLACE hint",
+			sqlA: "SELECT REPLACE /*+ NO_INDEX(t) */ ('abc','a','b')",
+			sqlB: "SELECT REPLACE('abc','a','b')",
+		},
+		{
+			name: "locking clause hint",
+			sqlA: "SELECT a FROM t FOR UPDATE /*+ NO_INDEX(t) */",
+			sqlB: "SELECT a FROM t FOR UPDATE",
+		},
+		{
+			name: "duplicate key action hint",
+			sqlA: "INSERT INTO t VALUES (1) ON DUPLICATE KEY UPDATE /*+ NO_INDEX(t) */ a=1",
+			sqlB: "INSERT INTO t VALUES (2) ON DUPLICATE KEY UPDATE a=2",
+		},
+		{
+			name: "primary index hint",
+			sqlA: "SELECT a FROM t FORCE INDEX FOR ORDER BY (primary) ORDER BY a",
+			sqlB: "SELECT a FROM t FORCE INDEX FOR ORDER BY (`primary`) ORDER BY a",
+		},
+		{
+			name: "primary last in index list",
+			sqlA: "SELECT a FROM t USE INDEX (i, primary)",
+			sqlB: "SELECT a FROM t USE INDEX (i, `primary`)",
+		},
+		{
+			name: "primary first in index list",
+			sqlA: "SELECT a FROM t IGNORE INDEX (primary, i)",
+			sqlB: "SELECT a FROM t IGNORE INDEX (`primary`, i)",
+		},
 	}
 
 	for _, tc := range pairs {
@@ -442,6 +512,81 @@ func TestComputeStatementDigestTextStructuralDistinction(t *testing.T) {
 			sqlA: "SELECT a IN ((TRUE), 1), b IN ((~1), 2)",
 			sqlB: "SELECT a IN ((2), 1), b IN ((1), 2)",
 		},
+		{
+			name: "derived VALUES column count",
+			sqlA: "SELECT * FROM (VALUES ROW(1,2)) AS v",
+			sqlB: "SELECT * FROM (VALUES ROW(1,2,3)) AS v",
+		},
+		{
+			name: "repeated VALUES column count",
+			sqlA: "INSERT INTO t VALUES (1,2),(3,4)",
+			sqlB: "INSERT INTO t VALUES (1,2,3),(4,5,6)",
+		},
+		{
+			name: "mixed VALUES row widths",
+			sqlA: "VALUES ROW(1,2), ROW(3,4,5)",
+			sqlB: "VALUES ROW(1,2), ROW(3,4)",
+		},
+		{
+			name: "DATE calls in IN list",
+			sqlA: "SELECT a IN (DATE('2022-01-01'), DATE('2022-01-02'))",
+			sqlB: "SELECT a IN (DATE('2022-01-01'))",
+		},
+		{
+			name: "TIME calls in VALUES rows",
+			sqlA: "INSERT INTO t VALUES (TIME('12:00:00')), (TIME('13:00:00'))",
+			sqlB: "INSERT INTO t VALUES (TIME('12:00:00')), (TIME('13:00:00')), (TIME('14:00:00'))",
+		},
+		{
+			name: "typed literal vs function",
+			sqlA: "SELECT a IN (TIMESTAMP '2022-01-01 12:00:00', 1)",
+			sqlB: "SELECT a IN (TIMESTAMP('2022-01-01 12:00:00'), 1)",
+		},
+		{
+			name: "sign on parenthesized expression",
+			sqlA: "SELECT -(1+2)",
+			sqlB: "SELECT +(1+2)",
+		},
+		{
+			name: "sign on parenthesized column",
+			sqlA: "SELECT -((a)) FROM t",
+			sqlB: "SELECT +((a)) FROM t",
+		},
+		{
+			name: "sign on function",
+			sqlA: "SELECT -(abs(1))",
+			sqlB: "SELECT +(abs(1))",
+		},
+		{
+			name: "binary sign before parentheses",
+			sqlA: "SELECT a - ((1)) FROM t",
+			sqlB: "SELECT a + ((1)) FROM t",
+		},
+		{
+			name: "INSERT statement hint",
+			sqlA: "INSERT /*+ NO_INDEX(t) */ INTO t VALUES (1)",
+			sqlB: "INSERT INTO t VALUES (1)",
+		},
+		{
+			name: "REPLACE statement hint",
+			sqlA: "REPLACE /*+ NO_INDEX(t) */ INTO t VALUES (1)",
+			sqlB: "REPLACE INTO t VALUES (1)",
+		},
+		{
+			name: "UPDATE statement hint",
+			sqlA: "UPDATE /*+ NO_INDEX(t) */ t SET a=1",
+			sqlB: "UPDATE t SET a=1",
+		},
+		{
+			name: "DELETE statement hint",
+			sqlA: "DELETE /*+ NO_INDEX(t) */ FROM t",
+			sqlB: "DELETE FROM t",
+		},
+		{
+			name: "WITH statement hint",
+			sqlA: "WITH v AS (SELECT /*+ NO_INDEX(t) */ 1) SELECT * FROM v",
+			sqlB: "WITH v AS (SELECT 1) SELECT * FROM v",
+		},
 	}
 
 	for _, tc := range pairs {
@@ -569,6 +714,21 @@ func TestComputeStatementDigestTextFormattingAndOperators(t *testing.T) {
 			sqlMode: "HIGH_NOT_PRECEDENCE",
 			sql:     "BEGIN ALTER TABLE t ADD COLUMN a INT NOT NULL; SELECT NULL IS NOT NULL; END",
 			want:    "BEGIN ALTER TABLE `t` ADD COLUMN `a` INT NOT NULL ; SELECT ? IS NOT NULL ; END",
+		},
+		{
+			name: "explicit VALUES width",
+			sql:  "VALUES ROW(1,2,3),ROW(4,5,6)",
+			want: "VALUES ROW ( ? , ? , ? ) , ...",
+		},
+		{
+			name: "unary parentheses retained",
+			sql:  "SELECT -((1)), a - (+2), -('abc') FROM t",
+			want: "SELECT ( ( ? ) ) , `a` - ( ? ) , - ( ? ) FROM `t`",
+		},
+		{
+			name: "primary key constraint",
+			sql:  "CREATE TABLE t (a INT PRIMARY KEY)",
+			want: "CREATE TABLE `t` ( `a` INT PRIMARY KEY )",
 		},
 	}
 

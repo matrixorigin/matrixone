@@ -3755,8 +3755,8 @@ update_stmt:
     }
 
 update_no_with_stmt:
-    UPDATE priority_opt ignore_opt table_reference SET update_list where_expression_opt order_by_opt limit_opt returning_clause_opt
-    {
+    UPDATE priority_opt ignore_opt table_reference SET update_list where_expression_opt order_by_opt limit_opt returning_clause_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         // Single-table syntax
         $$ = &tree.Update{
             Tables: tree.TableExprs{$4},
@@ -3769,8 +3769,8 @@ update_no_with_stmt:
             Returning: $10,
         }
     }
-|    UPDATE priority_opt ignore_opt table_references SET update_list where_expression_opt returning_clause_opt
-    {
+|    UPDATE priority_opt ignore_opt table_references SET update_list where_expression_opt returning_clause_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         // Multiple-table syntax
         $$ = &tree.Update{
             Tables: tree.TableExprs{$4},
@@ -3782,8 +3782,8 @@ update_no_with_stmt:
             MultiTable: true,
         }
     }
-|    UPDATE priority_opt ignore_opt table_reference SET update_list FROM table_references where_expression_opt returning_clause_opt
-    {
+|    UPDATE priority_opt ignore_opt table_reference SET update_list FROM table_references where_expression_opt returning_clause_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         // PostgreSQL-style UPDATE target SET ... FROM source_tables WHERE ...
         // The target table is kept in Tables; FROM-clause sources are stored
         // separately in From so the binder/planner can treat them as read-only
@@ -6481,8 +6481,8 @@ delete_stmt:
     }
 
 delete_without_using_stmt:
-    DELETE priority_opt quick_opt ignore_opt FROM table_name partition_clause_opt as_opt_id where_expression_opt order_by_opt limit_opt returning_clause_opt
-    {
+    DELETE priority_opt quick_opt ignore_opt FROM table_name partition_clause_opt as_opt_id where_expression_opt order_by_opt limit_opt returning_clause_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         // Single-Table Syntax
         t := &tree.AliasedTableExpr {
             Expr: $6,
@@ -6502,8 +6502,8 @@ delete_without_using_stmt:
             Returning: $12,
         }
     }
-|    DELETE priority_opt quick_opt ignore_opt table_name_wild_list FROM table_references where_expression_opt returning_clause_opt
-    {
+|    DELETE priority_opt quick_opt ignore_opt table_name_wild_list FROM table_references where_expression_opt returning_clause_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         // Multiple-Table Syntax
         $$ = &tree.Delete{
             Tables: $5,
@@ -6517,8 +6517,8 @@ delete_without_using_stmt:
     }
 
 delete_with_using_stmt:
-    DELETE priority_opt quick_opt ignore_opt FROM table_name_wild_list USING table_references where_expression_opt returning_clause_opt
-    {
+    DELETE priority_opt quick_opt ignore_opt FROM table_name_wild_list USING table_references where_expression_opt returning_clause_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         // Multiple-Table Syntax
         $$ = &tree.Delete{
             Tables: $6,
@@ -6593,8 +6593,8 @@ replace_priority_opt:
 |    DELAYED
 
 replace_stmt:
-    REPLACE replace_priority_opt into_table_name partition_clause_opt replace_data returning_clause_opt
-    {
+    REPLACE replace_priority_opt into_table_name partition_clause_opt replace_data returning_clause_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         rep := $5
         if intoErr := tree.ValidateSelectIntoNotAllowed(rep.Rows); intoErr != "" {
             yylex.Error(intoErr)
@@ -6692,24 +6692,24 @@ insert_stmt:
 // '(' unless the preceding INTO clause carries a column list, because the
 // grammar cannot tell a parenthesized subquery from an INTO column list.
 multi_insert_stmt:
-    INSERT ALL multi_insert_into_list select_stmt
-    {
+    INSERT ALL multi_insert_into_list select_stmt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         if intoErr := tree.ValidateSelectIntoNotAllowed($4); intoErr != "" {
             yylex.Error(intoErr)
             goto ret1
         }
         $$ = &tree.MultiInsert{Targets: $3, Source: $4}
     }
-|   INSERT ALL multi_insert_when_list multi_insert_else_opt select_stmt
-    {
+|   INSERT ALL multi_insert_when_list multi_insert_else_opt select_stmt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         if intoErr := tree.ValidateSelectIntoNotAllowed($5); intoErr != "" {
             yylex.Error(intoErr)
             goto ret1
         }
         $$ = &tree.MultiInsert{Whens: $3, Else: $4, Source: $5}
     }
-|   INSERT FIRST multi_insert_when_list multi_insert_else_opt select_stmt
-    {
+|   INSERT FIRST multi_insert_when_list multi_insert_else_opt select_stmt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         if intoErr := tree.ValidateSelectIntoNotAllowed($5); intoErr != "" {
             yylex.Error(intoErr)
             goto ret1
@@ -6771,8 +6771,8 @@ multi_insert_into:
     }
 
 insert_no_with_stmt:
-    INSERT into_table_name insert_partition_clause_opt insert_data on_duplicate_key_update_opt returning_clause_opt
-    {
+    INSERT into_table_name insert_partition_clause_opt insert_data on_duplicate_key_update_opt returning_clause_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         ins := $4
         if intoErr := tree.ValidateSelectIntoNotAllowed(ins.Rows); intoErr != "" {
             yylex.Error(intoErr)
@@ -6794,8 +6794,8 @@ insert_no_with_stmt:
         ins.Returning = $6
         $$ = ins
     }
-|   INSERT OVERWRITE into_table_name insert_partition_clause_opt insert_data returning_clause_opt
-    {
+|   INSERT OVERWRITE into_table_name insert_partition_clause_opt insert_data returning_clause_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         ins := $5
         if ins.RowAlias != nil {
             yylex.Error("INSERT OVERWRITE does not support a row alias")
@@ -6817,8 +6817,8 @@ insert_no_with_stmt:
         ins.Returning = $6
         $$ = ins
     }
-|   INSERT IGNORE into_table_name insert_partition_clause_opt insert_data returning_clause_opt
-    {
+|   INSERT IGNORE into_table_name insert_partition_clause_opt insert_data returning_clause_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         ins := $5
         if intoErr := tree.ValidateSelectIntoNotAllowed(ins.Rows); intoErr != "" {
             yylex.Error(intoErr)
@@ -6837,8 +6837,8 @@ insert_no_with_stmt:
         ins.Returning = $6
         $$ = ins
     }
-|   INSERT IGNORE into_table_name insert_partition_clause_opt insert_data on_duplicate_key_update returning_clause_opt
-    {
+|   INSERT IGNORE into_table_name insert_partition_clause_opt insert_data on_duplicate_key_update returning_clause_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         ins := $5
         if intoErr := tree.ValidateSelectIntoNotAllowed(ins.Rows); intoErr != "" {
             yylex.Error(intoErr)
@@ -8342,8 +8342,8 @@ union_op:
     }
 
 simple_select_clause:
-    SELECT select_options_opt select_expression_list select_into_param_opt from_opt where_expression_opt group_by_opt having_opt window_clause_opt
-    {
+    SELECT select_options_opt select_expression_list select_into_param_opt from_opt where_expression_opt group_by_opt having_opt window_clause_opt {
+        yylex.(*Lexer).markDigestToken($<pos>1, digestHintPrefix)
         $$ = &tree.SelectClause{
             Distinct: tree.QuerySpecOptionDistinct & $2 != 0,
             Exprs: $3,
@@ -9266,12 +9266,12 @@ index_name_list:
 	{
 		$$ = append($1, $3.Compare())
 	}
-|	PRIMARY
-	{
+|	PRIMARY {
+		yylex.(*Lexer).markDigestToken($<pos>1, ID)
 		$$ = []string{$1}
 	}
-|	index_name_list ',' PRIMARY
-	{
+|	index_name_list ',' PRIMARY {
+		yylex.(*Lexer).markDigestToken($<pos>3, ID)
 		$$ = append($1, $3)
 	}
 
@@ -9886,8 +9886,8 @@ aggregate_init_value:
         $$ = $1
     }
 |   '-' literal {
-        yylex.(*Lexer).markDigestToken($<pos>1, digestUnarySign)
         $$ = tree.NewUnaryExpr(tree.UNARY_MINUS, $2)
+        yylex.(*Lexer).markDigestSign($<pos>1, $$, $2)
     }
 
 func_name:
@@ -14447,12 +14447,12 @@ simple_expr:
         $$ = tree.NewTuple(append($3, $5))
     }
 |   '+'  simple_expr %prec UNARY {
-        yylex.(*Lexer).markDigestToken($<pos>1, digestUnarySign)
         $$ = tree.NewUnaryExpr(tree.UNARY_PLUS, $2)
+        yylex.(*Lexer).markDigestSign($<pos>1, $$, $2)
     }
 |   '-'  simple_expr %prec UNARY {
-        yylex.(*Lexer).markDigestToken($<pos>1, digestUnarySign)
         $$ = tree.NewUnaryExpr(tree.UNARY_MINUS, $2)
+        yylex.(*Lexer).markDigestSign($<pos>1, $$, $2)
     }
 |   '~'  simple_expr
     {
@@ -16336,8 +16336,7 @@ function_call_keyword:
             Exprs: tree.Exprs{charExpr, charset},
         }
     }
-|   DATE STRING
-    {
+|   DATE STRING {
         val := tree.NewNumVal($2, $2, false, tree.P_char)
         name := tree.NewUnresolvedColName($1)
         $$ = &tree.FuncExpr{
@@ -16345,9 +16344,9 @@ function_call_keyword:
             FuncName: tree.NewCStr($1, 1),
             Exprs: tree.Exprs{val},
         }
+        yylex.(*Lexer).markDigestLiteral($$, digestValue)
     }
-|   TIME STRING
-    {
+|   TIME STRING {
         val := tree.NewNumVal($2, $2, false, tree.P_char)
         name := tree.NewUnresolvedColName($1)
         $$ = &tree.FuncExpr{
@@ -16355,6 +16354,7 @@ function_call_keyword:
             FuncName: tree.NewCStr($1, 1),
             Exprs: tree.Exprs{val},
         }
+        yylex.(*Lexer).markDigestLiteral($$, digestValue)
     }
 |   INSERT '(' expression_list_opt ')'
     {
@@ -16385,8 +16385,7 @@ function_call_keyword:
             Exprs: $3,
         }
     }
-|   TIMESTAMP STRING
-    {
+|   TIMESTAMP STRING {
         val := tree.NewNumVal($2, $2, false, tree.P_char)
         name := tree.NewUnresolvedColName($1)
         $$ = &tree.FuncExpr{
@@ -16394,6 +16393,7 @@ function_call_keyword:
             FuncName: tree.NewCStr($1, 1),
             Exprs: tree.Exprs{val},
         }
+        yylex.(*Lexer).markDigestLiteral($$, digestValue)
     }
 |   BITMAP_BIT_POSITION '(' expression_list_opt ')'
     {
