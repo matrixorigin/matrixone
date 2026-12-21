@@ -28,14 +28,14 @@ import (
 var Handler *versionHandle
 
 func init() {
-	// Keep the released offset. The COLUMNS refresh runs when an earlier
-	// catalog goes through the 4.0.6 upgrade handler.
+	// Bump the released offset to install the statement export fence on
+	// existing 4.0.6 clusters.
 	Handler = &versionHandle{metadata: versions.Version{
 		Version:           "4.0.6",
 		MinUpgradeVersion: "4.0.5",
 		UpgradeCluster:    versions.Yes,
 		UpgradeTenant:     versions.Yes,
-		VersionOffset:     5,
+		VersionOffset:     6,
 	}}
 }
 

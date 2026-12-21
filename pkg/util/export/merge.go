@@ -369,14 +369,7 @@ func (m *Merge) doMergeFiles(ctx context.Context, files []*FileMeta) error {
 			return err
 		}
 		if first != nil {
-			done, err := db_holder.IsRecordExisted(ctx, first, m.table, db_holder.GetOrInitDBConn)
-			if err != nil {
-				v2.TraceETLMergeExistFailedCounter.Inc()
-				return err
-			}
-			if done {
-				v2.TraceETLMergeExistCounter.Inc()
-			} else if err := db_holder.WriteMergeFile(ctx, m.table, first, read, MAX_MERGE_INSERT_TIME); err != nil {
+			if err := db_holder.WriteMergeFile(ctx, m.table, first, read, MAX_MERGE_INSERT_TIME); err != nil {
 				v2.TraceETLMergeWriteFailedCounter.Inc()
 				return err
 			}
