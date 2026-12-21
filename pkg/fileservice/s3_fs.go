@@ -1050,21 +1050,26 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 	}()
 	path, pathErr := parseFilePathAtService(vector.FilePath, s.name)
 	var key string
+	rawRanges := s.diskCache != nil && vector.plainRanges()
+	disk, local := s.rawStorage.(*diskObjectStorage)
 	if pathErr == nil {
 		key = cleanObjectPath(path.File)
-		if s.ghosts.exist(key) || s.cacheRetired(path.File) {
+		if s.ghosts.exist(key) || s.cacheRetired(path.File) || (rawRanges && !local) {
 			err = s.readUncached(ctx, vector)
 			returned = true
 			return err
 		}
 	}
 	err = s.readEntries(ctx, vector, key, pathErr, &count)
+	if err == nil && rawRanges && local {
+		err = disk.checkRawRanges(ctx, vector, s.pathToKey(path.File), s.diskCache)
+	}
 	returned = true
 	return err
 }
 
 // readUncached reads the entries of vector from object storage alone, for an object being
-// deleted: it reads no cache, joins and starts no fill, and caches nothing.
+// deleted or a range without a verifiable source. It joins and starts no fill.
 func (s *S3FS) readUncached(ctx context.Context, vector *IOVector) error {
 	if err := ctx.Err(); err != nil {
 		return err
