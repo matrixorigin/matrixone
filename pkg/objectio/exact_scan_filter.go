@@ -264,6 +264,7 @@ func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
 		stats.Selection = kept
 		return stats, nil
 	}
+	keepDict := DictOutput(ctx)
 	for i := range destinations {
 		if stats.Applied && out.skips(i) {
 			continue
@@ -272,12 +273,20 @@ func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
 			return stats, err
 		}
 		dm := exactDestinationMP(destinations[i], mp)
+		view := &state.views[i]
+		// Under WithDictOutput a DICT column keeps its codes: the 1-byte
+		// codes are compacted and the dictionary is copied.
+		coded := keepDict && count > 0 && view.IsDict() && destinations[i].Length() == 0
 		switch {
 		case count == 0:
+		case coded && kept == nil:
+			_, err = vector.CopyDict(destinations[i], view, dm)
+		case coded:
+			_, err = vector.CopyDictByMask(destinations[i], view, kept, dm)
 		case kept == nil:
-			err = destinations[i].UnionBatch(&state.views[i], 0, n, nil, dm)
+			err = destinations[i].UnionBatch(view, 0, n, nil, dm)
 		default:
-			err = destinations[i].UnionByMask(&state.views[i], kept, dm)
+			err = destinations[i].UnionByMask(view, kept, dm)
 		}
 		if err != nil {
 			return stats, err

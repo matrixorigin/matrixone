@@ -120,6 +120,27 @@ func (v *Vector) DictEntries(view *Vector) {
 	}
 }
 
+// DictFixedEntries returns the dictionary of the DICT vector v of a
+// fixed-size type: entry c is the value of code c. It allocates nothing and
+// is valid while v's dictionary is.
+func DictFixedEntries[T types.FixedSizeT](v *Vector) []T {
+	ndv := dictNdv(v.area)
+	if ndv == 0 {
+		return nil
+	}
+	return viewAs[T](v.area[dictHeaderSize:], ndv)
+}
+
+// DictVarlenaEntries is DictFixedEntries for a DICT vector of a varlen
+// type: it returns the entries' descriptors and the area they point into.
+func DictVarlenaEntries(v *Vector) ([]types.Varlena, []byte) {
+	ndv := dictNdv(v.area)
+	if ndv == 0 {
+		return nil, v.area
+	}
+	return viewAs[types.Varlena](v.area[dictHeaderSize:], ndv), v.area
+}
+
 // dictFixedAt reads row i of a DICT vector of a fixed-size type.
 func dictFixedAt[T any](v *Vector, i int) T {
 	code := v.data[i]
@@ -445,6 +466,86 @@ func CopyDict(dst, src *Vector, mp *mpool.MPool) (bool, error) {
 	dst.length = n
 	dst.sorted = src.sorted
 	return true, nil
+}
+
+// CopyDictByMask is CopyDict for the rows of src set in mask: dst becomes an
+// owned DICT vector of mp holding, in order, the codes and NULLs of the
+// selected rows and the whole dictionary of src. Only the 1-byte codes move;
+// no row is expanded. Unlike CopyDict it keeps a larger buffer of dst, so a
+// scan destination reused block after block allocates once. It reports
+// false, leaving dst unchanged, when src is not DICT.
+func CopyDictByMask(dst, src *Vector, mask *bitmap.Bitmap, mp *mpool.MPool) (bool, error) {
+	if src.class < DICT {
+		return false, nil
+	}
+	if err := dst.checkMP(mp); err != nil {
+		return false, err
+	}
+	if dst.length != 0 {
+		return false, moerr.NewInternalErrorNoCtx("CopyDictByMask into a vector that holds rows")
+	}
+	// The codes are a FLAT uint8 column: compact them with the FLAT gather,
+	// whose full words and runs are block copies.
+	rows := src.length
+	cnt := selectedCount(mask, rows)
+	hasNull := !src.nsp.IsEmpty()
+	typ := dst.typ
+	dst.typ, dst.class = types.T_uint8.ToType(), FLAT
+	dst.nsp.Clear()
+	err := extendWithBitmaps(dst, cnt, mp, hasNull)
+	if err == nil {
+		gatherFixedByMask[uint8](dst, src, mask, rows, 0, cnt)
+		if hasNull {
+			unionNullsByMask(dst, src, mask, rows, 0)
+		}
+		dst.setLengthAfterExtend(cnt)
+	}
+	dst.typ = typ
+	if err != nil {
+		dst.length = 0
+		return false, err
+	}
+	if cap(dst.area) < len(src.area) {
+		mp.Free(dst.area)
+		if dst.area, err = mp.Alloc(len(src.area), true); err != nil {
+			dst.length = 0
+			return false, err
+		}
+	}
+	dst.area = dst.area[:len(src.area)]
+	copy(dst.area, src.area)
+	dst.typ = src.typ
+	dst.class = DICT
+	dst.sorted = false
+	return true, nil
+}
+
+// shrinkDictByRows is ShrinkByRows for an owned DICT vector: its codes, which
+// its pool owns, shrink in place and its dictionary stays. A borrowed DICT
+// vector's codes belong to the cache, so it is flattened instead.
+func (v *Vector) shrinkDictByRows(sels []int64) {
+	codes := v.data[:v.length]
+	for i, sel := range sels {
+		codes[i] = codes[sel]
+	}
+	nulls.FilterInPlaceOrdered(&v.nsp, sels)
+	v.length = len(sels)
+}
+
+// shrinkDictByMask is ShrinkByMask for an owned DICT vector, as
+// shrinkDictByRows.
+func (v *Vector) shrinkDictByMask(sels *bitmap.Bitmap, negate bool, offset uint64) {
+	codes := v.data[:v.length]
+	length := sels.Count()
+	if !negate {
+		keepFixedByMask(codes, sels, offset)
+		nulls.FilterByMaskInPlaceWithOffset(&v.nsp, sels, false, offset)
+		v.length = length
+	} else if length > 0 {
+		removeFixedByMask(codes, sels, offset)
+		nulls.FilterByMaskInPlaceWithOffset(&v.nsp, sels, true, offset)
+		v.length -= length
+	}
 }
 
 // ---------------------------------------------------------------------------
