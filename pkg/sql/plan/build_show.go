@@ -207,9 +207,19 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 	// captures those identities from the same successful catalog lookups
 	// that supplied the REFERENCES clauses, so the captured set can never
 	// diverge from the rendered spellings and no second resolution runs.
-	ddlStr, _, fkParentRefs, dbDefaultRef, err := ConstructCreateTableSQLWithDependencies(ctx, tableDef, snapshot)
-	if err != nil {
-		return nil, err
+	var ddlStr string
+	var fkParentRefs []*ObjectRef
+	var dbDefaultRef *ObjectRef
+	if tableDef.TableType == catalog.SystemSequenceRel {
+		if tableDef.Createsql == "" {
+			return nil, moerr.NewInternalErrorf(ctx.GetContext(), "sequence %s.%s has no create statement", dbName, tblName)
+		}
+		ddlStr = tableDef.Createsql
+	} else {
+		ddlStr, _, fkParentRefs, dbDefaultRef, err = ConstructCreateTableSQLWithDependencies(ctx, tableDef, snapshot)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	sql := "SELECT %s AS `Table`, %s AS `Create Table`"
@@ -463,9 +473,6 @@ func buildShowTables(stmt *tree.ShowTables, ctx CompilerContext) (*Plan, error) 
 	}
 
 	sql += showSubscriptionTablePredicate(sub)
-
-	// Do not show sequences.
-	sql += fmt.Sprintf(" and relkind != '%s'", catalog.SystemSequenceRel)
 
 	// Order by relname
 	sql += fmt.Sprintf(" ORDER BY %s", catalog.SystemRelAttr_Name)
