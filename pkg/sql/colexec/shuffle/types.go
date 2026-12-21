@@ -166,6 +166,9 @@ type container struct {
 	// stageDrain writes partial stages too: the child has ended (childDone)
 	// or a recursive marker (heldLast) waits behind the rows.
 	stageDrain bool
+	// stageReady is set when a stage fills, so the producer looks for a stage
+	// to write only then.
+	stageReady bool
 	childDone  bool
 	heldLast   *batch.Batch
 }

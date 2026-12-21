@@ -704,7 +704,15 @@ func (shuffle *Shuffle) stageRows(bucket int, bat *batch.Batch, sels []int64, pr
 		vec.SetSorted(false)
 	}
 	stage.AddRowCount(rows)
+	if shuffle.stageFull(stage) {
+		shuffle.ctr.stageReady = true
+	}
 	return true, nil
+}
+
+// stageFull reports whether stage may not take another small write.
+func (shuffle *Shuffle) stageFull(stage *batch.Batch) bool {
+	return stage.RowCount() >= shuffle.ctr.stageFlushRows || stage.Size() >= shuffle.ctr.stageFlushBytes
 }
 
 // newStage returns an empty stage for rows of bat. Its fixed-width storage
@@ -745,16 +753,21 @@ func sameColumns(stage, bat *batch.Batch) bool {
 
 // takeStagedBatch makes the next stage to write the pending batch: one that
 // may not take another small write, or any nonempty one while draining.
-// Buckets are visited round robin.
+// Buckets are visited round robin, and only after a stage filled or while
+// draining.
 func (shuffle *Shuffle) takeStagedBatch(proc *process.Process) {
+	if !shuffle.ctr.stageReady && !shuffle.ctr.stageDrain {
+		// No stage has filled since the last look: stages change only when
+		// rows are staged.
+		return
+	}
 	shuffle.releaseClosedStages(proc)
 	shuffle.syncStagedMemory()
 	stages := shuffle.ctr.stages
 	for range len(stages) {
 		bucket := shuffle.ctr.stageCursor
-		if stage := stages[bucket]; stage != nil && stage.RowCount() > 0 && (shuffle.ctr.stageDrain ||
-			stage.RowCount() >= shuffle.ctr.stageFlushRows ||
-			stage.Size() >= shuffle.ctr.stageFlushBytes) {
+		if stage := stages[bucket]; stage != nil && stage.RowCount() > 0 &&
+			(shuffle.ctr.stageDrain || shuffle.stageFull(stage)) {
 			shuffle.ctr.stageWriting = bucket
 			shuffle.ctr.pendingBat = stage
 			shuffle.ctr.pendingPosition = bucket
@@ -766,6 +779,7 @@ func (shuffle *Shuffle) takeStagedBatch(proc *process.Process) {
 			shuffle.ctr.stageCursor = 0
 		}
 	}
+	shuffle.ctr.stageReady = false
 }
 
 // stageWritten empties the stage just written, keeping its vectors' capacity
@@ -832,6 +846,7 @@ func (shuffle *Shuffle) freeStages(proc *process.Process) {
 	shuffle.ctr.stageWriting = -1
 	shuffle.ctr.stageCursor = 0
 	shuffle.ctr.stageDrain = false
+	shuffle.ctr.stageReady = false
 	shuffle.ctr.childDone = false
 	shuffle.ctr.heldLast = nil
 }

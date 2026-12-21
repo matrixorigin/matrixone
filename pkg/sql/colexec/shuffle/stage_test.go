@@ -604,3 +604,43 @@ func TestStageWriteSizeStopsAtFixedWidth(t *testing.T) {
 	typeSize := types.T_varchar.ToType().TypeSize()
 	require.Equal(t, typeSize, stageWriteSize(bat, nil, 1, typeSize-1))
 }
+
+// The producer looks for a stage to write only after one fills or while it
+// drains, not on every input batch: the stages change only when rows are
+// staged.
+func TestStagesAreScannedOnlyWhenOneFills(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithMPool(t, "", mp)
+	defer proc.Free()
+	arg := stagingShuffle(t, 8, proc)
+	defer arg.ctr.shufflePool.abort(mp)
+	defer arg.freeStages(proc)
+
+	row := newKeyBatch(mp, []int64{1})
+	defer row.Clean(mp)
+	staged, err := arg.stageRows(1, row, nil, proc)
+	require.NoError(t, err)
+	require.True(t, staged)
+	require.False(t, arg.ctr.stageReady)
+	arg.takeStagedBatch(proc)
+	require.Nil(t, arg.ctr.pendingBat)
+
+	for !arg.ctr.stageReady {
+		staged, err := arg.stageRows(2, row, nil, proc)
+		require.NoError(t, err)
+		require.True(t, staged)
+	}
+	arg.takeStagedBatch(proc)
+	require.Same(t, arg.ctr.stages[2], arg.ctr.pendingBat)
+	arg.ctr.pendingBat = nil
+	arg.stageWritten(proc)
+	arg.takeStagedBatch(proc)
+	require.Nil(t, arg.ctr.pendingBat)
+	require.False(t, arg.ctr.stageReady)
+
+	arg.ctr.stageDrain = true
+	arg.takeStagedBatch(proc)
+	require.Same(t, arg.ctr.stages[1], arg.ctr.pendingBat)
+	arg.ctr.pendingBat = nil
+	arg.ctr.stageWriting = -1
+}
