@@ -106,7 +106,18 @@ func (builder *QueryBuilder) updateChangeWeight(table *TableDef, alias string, s
 		}
 		args := []*Expr{GetColExpr(source.ProjectList[old].Typ, tag, old),
 			GetColExpr(source.ProjectList[next].Typ, tag, next)}
-		if col.Typ.Id == int32(types.T_char) {
+		switch types.T(col.Typ.Id) {
+		case types.T_geometry, types.T_geometry32:
+			// SQL equality does not accept geometry. Compare the stored
+			// bytes without changing the value or losing SQL NULL.
+			for i, arg := range args {
+				raw, err := appendCastBeforeExpr(ctx, arg, makeSimplePlan2Type(types.T_blob))
+				if err != nil {
+					return nil, err
+				}
+				args[i] = raw
+			}
+		case types.T_char:
 			for i, arg := range args {
 				trimmed, err := BindFuncExprImplByPlanExpr(ctx, "rtrim", []*Expr{arg})
 				if err != nil {

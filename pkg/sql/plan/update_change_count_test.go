@@ -68,3 +68,29 @@ func TestInternalUpdateKeepsMatchedCount(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdateChangeCountGeometry(t *testing.T) {
+	for _, typ := range []types.T{types.T_geometry, types.T_geometry32} {
+		t.Run(typ.String(), func(t *testing.T) {
+			ctx := NewMockCompilerContext(true)
+			for _, col := range ctx.tables["nation"].Cols {
+				if col.Name == "n_comment" {
+					col.Typ = makeSimplePlan2Type(typ)
+				}
+			}
+			stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL,
+				"update nation set n_comment=st_geomfromtext('POINT(1 2)') where n_nationkey=1", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			p, err := BuildPlan(clientUpdateContext{ctx}, stmt, false)
+			require.NoError(t, err)
+			owners := 0
+			for _, node := range p.GetQuery().Nodes {
+				if node.NodeType == planpb.Node_LOCK_OP && node.UpdateCountCtx != nil {
+					owners++
+				}
+			}
+			require.Equal(t, 1, owners)
+		})
+	}
+}
