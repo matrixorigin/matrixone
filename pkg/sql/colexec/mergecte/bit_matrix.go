@@ -62,11 +62,13 @@ const (
 // take more than a quarter of the memory left (see large). They move as well,
 // past the first MiB, when the matrix with its numbering would take more
 // memory than packed keys for the same pairs, as with many sources of a few
-// targets each. Any move is made only if it fits in the memory left (see
-// moveFits); it frees the numbering first and each block once replayed.
-// Neither density nor a share of packed keys below their size decides: a
-// search over a few sources starts with as many pairs as targets, whose
-// numbering alone costs half of packed keys, and few bits set in each row.
+// targets each, or when its rows would take more than a quarter of packed
+// keys (see sparse). Any move is made only if it fits in the memory left (see
+// moveFits), and before the matrix grows into the room its move needs (see
+// lastChance); it frees the numbering first and each block once replayed.
+// Density alone does not decide, nor the numbering: a search over a few
+// sources starts with as many pairs as targets, whose numbering alone costs
+// half of packed keys, and few bits set in each row.
 type bitMatrix struct {
 	proc    *process.Process
 	ctr     *container
@@ -177,6 +179,14 @@ func (k *bitMatrix) insert(vecs []*vector.Vector, start, n int, inserted *bitmap
 	if k.packed != nil {
 		return k.packed.insert(vecs, start, n, inserted)
 	}
+	// The room left may have shrunk since the last unit: large data moves
+	// before the unit can take the room its move needs.
+	if k.large() && k.moveFits() {
+		if err := k.convert(); err != nil {
+			return err
+		}
+		return k.packed.insert(vecs, start, n, inserted)
+	}
 	sources, err := k.columns[0].number(vecs[0], start, n)
 	if err != nil {
 		return err
@@ -188,7 +198,7 @@ func (k *bitMatrix) insert(vecs []*vector.Vector, start, n int, inserted *bitmap
 	// The values of the new numbers are kept only after a check of what they
 	// add, as the move keeps them. Until then the matrix can still move and
 	// give the unit to packed keys.
-	if grow := k.columns[0].growth(k.maxNumbers) + k.columns[1].growth(k.maxNumbers); grow > 0 && k.sparse(0, grow) && k.moveFits() {
+	if grow := k.columns[0].growth(k.maxNumbers) + k.columns[1].growth(k.maxNumbers); grow > 0 && (k.sparse(0, 0, grow) && k.moveFits() || k.lastChance(grow)) {
 		if err := k.convert(); err != nil {
 			return err
 		}
@@ -202,7 +212,8 @@ func (k *bitMatrix) insert(vecs []*vector.Vector, start, n int, inserted *bitmap
 	if count := int(k.columns[0].table.GroupCount()) + 1; count > len(k.rows) {
 		// The directories grow as GrowAnalyticSlice grows them: at least
 		// twice. Move before they do if that leaves the matrix too sparse.
-		if count > cap(k.rows) && k.sparse(0, int64(max(count, 2*cap(k.rows))-cap(k.rows))*rowEntryBytes) && k.moveFits() {
+		directories := int64(max(count, 2*cap(k.rows))-cap(k.rows)) * rowEntryBytes
+		if count > cap(k.rows) && (k.sparse(0, directories, 0) && k.moveFits() || k.lastChance(directories)) {
 			if err := k.convert(); err != nil {
 				return err
 			}
@@ -237,7 +248,7 @@ func (k *bitMatrix) insert(vecs []*vector.Vector, start, n int, inserted *bitmap
 			inserted.Add(uint64(start + i))
 		}
 	}
-	if (k.sparse(0, 0) || k.large()) && k.moveFits() {
+	if (k.sparse(0, 0, 0) || k.large()) && k.moveFits() {
 		return k.convert()
 	}
 	return nil
@@ -257,7 +268,7 @@ func (k *bitMatrix) grow(source, word uint64) ([]uint64, error) {
 		} else {
 			block = max(block, min(2*len(k.blocks[len(k.blocks)-1]), lastBlockWords))
 		}
-		if k.sparse(int64(block), 0) && k.moveFits() {
+		if k.sparse(int64(block), 0, 0) && k.moveFits() || k.lastChance(8*int64(block)) {
 			return nil, k.convert()
 		}
 		data, err := k.mp.Alloc(8*block, true)
@@ -282,12 +293,21 @@ func (k *bitMatrix) grow(source, word uint64) ([]uint64, error) {
 	return grown, nil
 }
 
-// sparse reports whether the matrix, with more words of rows and more bytes
-// of directories or values, is not worth keeping: past the first MiB, it would
-// take more bytes than the tables of packed keys grown for its pairs.
-func (k *bitMatrix) sparse(words, bytes int64) bool {
-	total := 8*(k.words+words) + k.overhead() + bytes
-	return total > bitMatrixFloor && total > k.packedBytes()
+// sparse reports whether the matrix, with more words of rows, bytes of
+// directories and bytes of values, is not worth keeping past the first MiB:
+// it would take more bytes than the tables of packed keys grown for its
+// pairs, or its rows and their directories, which a move holds while it
+// builds packed keys, more than a quarter of them. The tables that number
+// the values do not count in that quarter: a move frees them first, and a
+// search from a few sources starts with about as many values as pairs.
+func (k *bitMatrix) sparse(words, directories, values int64) bool {
+	total := 8*(k.words+words) + k.overhead() + directories + values
+	if total <= bitMatrixFloor {
+		return false
+	}
+	packed := k.packedBytes()
+	rows := 8*(k.words+words) + int64(colexec.AnalyticSliceBytes(k.rows)+colexec.AnalyticSliceBytes(k.rowBlock)) + directories
+	return total > packed || rows > packed/4
 }
 
 // large reports whether the pairs are large for the memory left: with an
@@ -296,6 +316,17 @@ func (k *bitMatrix) sparse(words, bytes int64) bool {
 func (k *bitMatrix) large() bool {
 	room, limited := k.ctr.room(k.proc)
 	return limited && uint64(k.packedBytes()) > room/4
+}
+
+// lastChance reports whether the matrix must move before it grows by bytes:
+// the move fits in the room left now, but would not after the growth.
+func (k *bitMatrix) lastChance(bytes int64) bool {
+	room, limited := k.ctr.room(k.proc)
+	if !limited {
+		return false
+	}
+	need := max(k.moveNeeds(), 0)
+	return uint64(need) <= room && room-uint64(need) < uint64(bytes)
 }
 
 // moveFits reports whether a move to packed keys fits in the room left now.

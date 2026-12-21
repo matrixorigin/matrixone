@@ -159,7 +159,7 @@ func (p *pairTester) add(rows [][2]int64) (int, error) {
 		return 0, err
 	}
 	if keys := p.arg.ctr.keys.(*bitMatrix); keys.packed == nil {
-		require.False(p.t, keys.sparse(0, 0))
+		require.False(p.t, keys.sparse(0, 0, 0))
 	}
 	return count() - before, nil
 }
@@ -895,6 +895,28 @@ func TestMergeCTEBitMatrixMovesOnlyWhenTheMoveFits(t *testing.T) {
 	moved, err := sharedBudget(t, 64<<20, known, 64<<20-80<<10, known)
 	require.NoError(t, err)
 	require.True(t, moved)
+	// Two sources over 65,536 targets and 768 sources of the last one, then
+	// 55 to 58 MiB held, then more sources of the last target, each a row of
+	// 8 KiB: the matrix moves before its rows take the room its move needs.
+	var twoSources [][2]int64
+	for i := range int64(131072) {
+		twoSources = append(twoSources, [2]int64{i % 2, i / 2})
+	}
+	far := func(first, n int64) (rows [][2]int64) {
+		for s := first; s < first+n; s++ {
+			rows = append(rows, [2]int64{s, 65535})
+		}
+		return rows
+	}
+	twoSources = append(twoSources, far(2, 768)...)
+	for _, c := range []struct{ held, sources int64 }{{55 << 20, 1633}, {56 << 20, 1632}, {56 << 20, 1633}, {58 << 20, 1633}} {
+		var then [][][2]int64
+		for start := int64(0); start < c.sources; start += 256 {
+			then = append(then, far(770+start, min(256, c.sources-start)))
+		}
+		_, err := sharedBudget(t, 80<<20, twoSources, int(c.held), then...)
+		require.NoError(t, err, "held %d MiB, %d sources", c.held>>20, c.sources)
+	}
 	// Pairs with a NULL only: packed keys still make the table of the pairs
 	// without one, which the move must count.
 	for _, pair := range [][2]int64{{nullPair, 0}, {0, nullPair}, {nullPair, nullPair}} {
