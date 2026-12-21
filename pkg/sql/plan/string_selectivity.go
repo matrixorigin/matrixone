@@ -94,11 +94,12 @@ func (s stringStats) interval(lower, upper stringBound, guess float64) (float64,
 	if lower.set {
 		var side int
 		from, side, known = position(lower.value)
-		outside = side > 0
+		outside = side == aboveAll
 	}
 	if upper.set {
 		at, side, ok := position(upper.value)
-		to, outside, known = at, outside || side < 0, known && ok
+		empty := side == belowAll || side == atMinimum && !upper.inclusive
+		to, outside, known = at, outside || empty, known && ok
 	}
 	least := minStringRangeSelectivity
 	if !outside && !known {
@@ -184,9 +185,16 @@ func sampledInterval(d *pb.ByteRangeDistribution, lower, upper stringBound, gues
 	return least / rows
 }
 
+// Where a string is provably among the values of a column.
+const (
+	belowAll  = -2 // lower than every value
+	atMinimum = -1 // no higher than every value
+	inside    = 0
+	aboveAll  = 1 // higher than every value
+)
+
 // position returns a function that estimates the fraction of the values that are
-// not NULL and lower than a string. Its side is -1 if the string is provably
-// lower than all values and 1 if provably higher. known is false if the
+// not NULL and lower than a string, and its side. known is false if the
 // statistics cannot place the string at all. resolves reports whether the
 // difference of two positions is meaningful, too, or only a position itself.
 func (s stringStats) position() (position func(value []byte) (at float64, side int, known bool), resolves bool) {
@@ -198,10 +206,9 @@ func (s stringStats) position() (position func(value []byte) (at float64, side i
 	low, high := storedStringPrefix(minValue), storedStringPrefix(maxValue)
 	between := func(value []byte) (float64, bool) {
 		// A string with the kept prefix of the minimum or the maximum may be
-		// anywhere among the values with that prefix. Only that prefix of the
-		// minimum itself is known to be no higher than every value.
+		// anywhere among the values with that prefix.
 		cut := value[:min(len(value), storedStringPrefixBytes)]
-		known := bytes.Equal(value, low) || !bytes.Equal(cut, low) && !bytes.Equal(cut, high)
+		known := !bytes.Equal(cut, low) && !bytes.Equal(cut, high)
 		return interpolateString(cut, low, high), known
 	}
 	if h := s.stats.ShuffleRangeMap[s.col.Name]; h != nil && len(h.StringResult) > 0 {
@@ -217,12 +224,15 @@ func (s stringStats) position() (position func(value []byte) (at float64, side i
 		// round to a lower or higher number is lower or higher than all values.
 		switch prefix := float64(stringPrefix64(value)); {
 		case prefix < minValue:
-			return 0, -1, true
+			return 0, belowAll, true
 		case prefix > maxValue:
-			return 1, 1, true
+			return 1, aboveAll, true
+		case bytes.Equal(value, low):
+			// The minimum begins with the string.
+			return 0, atMinimum, true
 		}
 		at, known := between(value)
-		return at, 0, known
+		return at, inside, known
 	}, resolves
 }
 

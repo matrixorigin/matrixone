@@ -61,8 +61,10 @@ func (c stringColumn) builder(t *testing.T) (*QueryBuilder, *pb.StatsInfo) {
 		for i := 1; i < 100; i++ {
 			h.StringResult = append(h.StringResult, stringPrefix64([]byte(sorted[i*len(sorted)/100])))
 		}
-		h.StringResult = slices.Compact(h.StringResult) // as ANALYZE keeps them
-		stats.ShuffleRangeMap["v"] = h
+		// ANALYZE keeps no histogram with a repeated boundary.
+		if len(slices.Compact(slices.Clone(h.StringResult))) == len(h.StringResult) {
+			stats.ShuffleRangeMap["v"] = h
+		}
 	}
 	if c.sampled {
 		d := &pb.ByteRangeDistribution{Version: analyzestats.ByteRangeVersion, TypeId: uint32(c.typ.Id), TableVersion: 5, ColumnSeqnum: 3,
@@ -206,6 +208,11 @@ func TestStringSelectivityFromMinMax(t *testing.T) {
 	split.nulls = 990000
 	require.InDelta(t, defaultLikeSelectivity/100, split.selectivity(t, "like prefix1%"), 1e-9, "of the values")
 	split.nulls = 0
+	// No value is lower than the minimum, so [a, b) is empty.
+	edge := stringColumn{values: []string{"b", "z"}, nulls: 198, overlap: -1}
+	require.InDelta(t, minStringRangeSelectivity/100, edge.selectivity(t, "like a%"), 1e-12)
+	require.InDelta(t, minStringRangeSelectivity/100, edge.selectivity(t, "< b"), 1e-12)
+	require.Greater(t, edge.selectivity(t, "<= b"), minStringRangeSelectivity/100)
 	require.Equal(t, minStringRangeSelectivity, split.selectivity(t, "> prefixa"), "above the maximum")
 	require.Equal(t, minStringRangeSelectivity, split.selectivity(t, "< prefix"), "below the minimum")
 }
