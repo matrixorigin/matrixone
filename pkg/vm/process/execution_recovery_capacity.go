@@ -17,6 +17,7 @@ package process
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 )
@@ -32,6 +33,12 @@ type ExecutionRecoveryCapacity struct {
 	capacity   uint64
 	borrowed   uint64
 	closed     bool
+
+	// slackLeft is the recovery slack this capacity's raises may still draw
+	// without b.mu, and slackGranted, guarded by b.mu, what the ledger counts
+	// as its slack; see execution_recovery_slack.go.
+	slackLeft    atomic.Uint64
+	slackGranted uint64
 }
 
 func NewExecutionRecoveryCapacity(
@@ -84,9 +91,10 @@ func (c *ExecutionRecoveryCapacity) EnsureCapacity(target uint64) error {
 }
 
 // EnsureCapacityInSteps raises the floor to target exactly as EnsureCapacity
-// does, for a floor raised often by small amounts. The raise may draw on the
-// generation's recovery slack, and a raise the slack cannot cover may admit
-// up to step more bytes of slack; see execution_recovery_slack.go.
+// does, for a floor raised often by small amounts. The raise may draw on this
+// capacity's recovery slack without the budget's lock, and a raise the slack
+// cannot cover may admit up to step more bytes of slack; see
+// execution_recovery_slack.go.
 func (c *ExecutionRecoveryCapacity) EnsureCapacityInSteps(target, step uint64) error {
 	return c.ensureCapacity(target, step)
 }
@@ -107,8 +115,11 @@ func (c *ExecutionRecoveryCapacity) ensureCapacity(target, step uint64) error {
 	var err error
 	if step == 0 {
 		err = c.generation.acquireRecoveryCapacity(delta)
+	} else if c.drawRecoverySlack(delta) {
+		c.capacity = target
+		return nil
 	} else {
-		err = c.generation.acquireRecoveryCapacityInSteps(delta, step)
+		err = c.generation.acquireRecoveryCapacityInSteps(c, delta, step)
 	}
 	if err != nil {
 		return errors.Join(mpool.ErrAllocationAccountCapacity, err)
@@ -142,7 +153,7 @@ func (c *ExecutionRecoveryCapacity) AcquireAllocationCapacity(size uint64) error
 		}
 		c.capacity += delta
 	}
-	if err := c.generation.borrowRecoveryCapacity(size); err != nil {
+	if err := c.generation.borrowRecoveryCapacity(c, size); err != nil {
 		if errors.Is(err, ErrExecutionResourceClosed) {
 			return errors.Join(mpool.ErrAllocationAccountSealed, err)
 		}
@@ -194,6 +205,8 @@ func (c *ExecutionRecoveryCapacity) TrimUnusedCapacity() (uint64, error) {
 	if c.borrowed > c.capacity {
 		return 0, mpool.ErrAllocationAccountInvariant
 	}
+	// The slack served the raises of the phase that ended.
+	c.generation.releaseRecoverySlack(c)
 	unused := c.capacity - c.borrowed
 	if unused != 0 {
 		c.generation.releaseRecoveryCapacity(unused)
@@ -202,9 +215,9 @@ func (c *ExecutionRecoveryCapacity) TrimUnusedCapacity() (uint64, error) {
 	return c.capacity, nil
 }
 
-// Close releases the recovery floor only after all physical borrowers have
-// returned it, and the generation's recovery slack. A failed close keeps
-// ownership intact for terminal diagnostics.
+// Close releases the recovery floor and slack only after all physical
+// borrowers have returned the floor. A failed close keeps ownership intact
+// for terminal diagnostics.
 func (c *ExecutionRecoveryCapacity) Close() error {
 	if c == nil {
 		return nil
@@ -217,11 +230,12 @@ func (c *ExecutionRecoveryCapacity) Close() error {
 	if c.borrowed != 0 {
 		return mpool.ErrAllocationAccountLive
 	}
+	// Releasing the slack first moves what was drawn from it to the floor
+	// ledger, which the release of c.capacity below then finds there.
+	c.generation.releaseRecoverySlack(c)
 	if c.capacity != 0 {
 		c.generation.releaseRecoveryCapacity(c.capacity)
 	}
-	// Slack serves the floors being raised; a later raise refills it.
-	c.generation.releaseRecoverySlack()
 	c.capacity = 0
 	c.generation = nil
 	c.closed = true

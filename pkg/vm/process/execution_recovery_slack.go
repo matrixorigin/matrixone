@@ -21,35 +21,60 @@ import "math"
 // A recovery floor which grows in many small raises, such as the group
 // operator's (one per input chunk that adds groups), would take the full
 // admission path for each raise: the cap and memory-sample checks under b.mu,
-// and four metric updates. A generation may instead hold optional recovery
-// slack: bytes charged to its query and CN ledger that no floor owns. A raise
-// which fits in the slack moves bytes from the slack to the floor under b.mu
-// alone, and the floor itself stays exact.
+// and four metric updates. A recovery capacity may instead hold optional
+// recovery slack: bytes charged to its generation's query and CN ledger that
+// no floor owns. A raise which fits in that slack moves bytes from the slack
+// to the floor with one atomic operation on the recovery capacity, without
+// b.mu, and the floor itself stays exact. b.mu is CN-wide: when every raise
+// took it, the group workers of one statement queued on it (TPC-H Q18 at 32
+// cores: 0.8 s of lock wait per statement).
+//
+// The ledger learns of draws lazily. slackLeft is what is left of a recovery
+// capacity's slack; slackGranted, guarded by b.mu, is what the ledger still
+// counts as its slack. Syncing a holder under b.mu moves the difference, the
+// bytes drawn since the last sync, from slack to floor. Only the owner draws,
+// under c.mu; everything else that changes slackLeft holds b.mu. A draw that
+// races a sync is seen by the next sync, and a draw that races a release
+// fails and takes the locked path.
 //
 // Slack never displaces required work:
-//   - A generation holds at most one step of slack. It is admitted only when
-//     the ledger admits it as it stands, without a refresh; otherwise the
-//     raise is admitted exactly.
+//   - A recovery capacity holds at most one step of slack. It is admitted
+//     only when the ledger admits it as it stands, without a refresh;
+//     otherwise the raise is admitted exactly.
 //   - acquireMemoryLocked, the one place memory is charged, releases all
 //     slack before it would reject a request, in whichever order the slack
 //     and the request arrived.
-//   - A raise draws on slack only while the CN is within its cap, which a
-//     lowered cap can leave it above. A draw adds no charged bytes, so the
-//     memory sample, which bounds their growth, needs no new check.
-//   - Closing a generation, or any of its recovery capacities, releases its
-//     slack.
-//   - The ledger's readers (Used, AggregateUsed, the snapshots, peak,
-//     AvailableMemory and RetainedLimit) do not count slack.
+//   - Slack is admitted only while the CN is within its cap, and a cap
+//     lowered below the CN's usage releases all of it. A draw adds no charged
+//     bytes, so the memory sample, which bounds their growth, needs no new
+//     check.
+//   - Closing the budget or a generation releases the slack it holds;
+//     closing or trimming a recovery capacity releases that capacity's.
+//   - The ledger's readers (Used, AggregateUsed, the snapshots,
+//     AvailableMemory and RetainedLimit) sync every holder first and do not
+//     count slack. Peak usage is raised at every sync; between two syncs it
+//     can miss at most the step each holder drew.
 //
 // Slack is charged to used and aggregateUsed but not to
-// recoveryCapacityUnused, which only floors own. All slack state is guarded
-// by b.mu.
+// recoveryCapacityUnused, which only floors own. The ledger's slack state is
+// guarded by b.mu.
 
-// acquireRecoveryCapacityInSteps admits size more bytes of recovery floor. It
-// draws on g's recovery slack first. When the slack falls short, it admits
-// the shortfall plus step more bytes of slack if the ledger admits both as it
-// stands; otherwise it admits size exactly, as acquireRecoveryCapacity does.
-func (g *ExecutionResourceGeneration) acquireRecoveryCapacityInSteps(size, step uint64) error {
+// drawRecoverySlack moves size bytes of c's slack to its floor without b.mu.
+// c.mu must be held. It fails when the slack is short or was released.
+func (c *ExecutionRecoveryCapacity) drawRecoverySlack(size uint64) bool {
+	left := c.slackLeft.Load()
+	return size <= left && c.slackLeft.CompareAndSwap(left, left-size)
+}
+
+// acquireRecoveryCapacityInSteps admits size more bytes of floor for c, whose
+// mu the caller holds. It draws on c's recovery slack first. When the slack
+// falls short, it admits the shortfall plus step more bytes of slack if the
+// ledger admits both as it stands; otherwise it admits size exactly, as
+// acquireRecoveryCapacity does.
+func (g *ExecutionResourceGeneration) acquireRecoveryCapacityInSteps(
+	c *ExecutionRecoveryCapacity,
+	size, step uint64,
+) error {
 	if size == 0 {
 		return nil
 	}
@@ -62,21 +87,24 @@ func (g *ExecutionResourceGeneration) acquireRecoveryCapacityInSteps(size, step 
 	// until releases bring it back (UpdateAggregateCap); the exact path
 	// below applies that, after releasing the slack.
 	if !b.closed && !g.closed && b.aggregateUsed <= b.aggregateCap {
-		if size <= g.recoverySlack {
-			g.drawRecoverySlackLocked(size)
+		left := c.slackLeft.Load()
+		if size <= left {
+			c.slackLeft.Store(left - size)
+			g.syncRecoverySlackLocked(c)
 			b.mu.Unlock()
 			return nil
 		}
-		need := size - g.recoverySlack
+		need := size - left
 		if step != 0 && need <= math.MaxUint64-step &&
 			g.memoryAdmitsWithoutRefreshLocked(need+step) {
 			charged := need + step
-			g.drawRecoverySlackLocked(g.recoverySlack)
+			c.slackLeft.Store(0)
+			g.syncRecoverySlackLocked(c)
 			b.aggregateUsed += charged
 			g.used += charged
 			g.recoveryCapacityUnused += need
 			b.recoveryCapacityUnused += need
-			g.depositRecoverySlackLocked(step)
+			g.depositRecoverySlackLocked(c, step)
 			g.reserveCount++
 			if used := g.committedLocked(); used > g.peakUsed {
 				g.peakUsed = used
@@ -118,28 +146,45 @@ func (g *ExecutionResourceGeneration) memoryAdmitsWithoutRefreshLocked(size uint
 	return g.memoryFitsLocked(size)
 }
 
-// drawRecoverySlackLocked moves size bytes of g's slack to a recovery floor.
-// They stay charged, and now count as used. b.mu must be held.
-func (g *ExecutionResourceGeneration) drawRecoverySlackLocked(size uint64) {
-	if size == 0 {
+// syncRecoverySlackLocked moves the bytes c drew from its slack since the
+// last sync from g's slack to g's floors. They stay charged, and now count as
+// used. b.mu must be held.
+func (g *ExecutionResourceGeneration) syncRecoverySlackLocked(c *ExecutionRecoveryCapacity) {
+	left := c.slackLeft.Load()
+	drawn := c.slackGranted - left
+	if drawn == 0 {
 		return
 	}
 	b := g.budget
-	g.recoverySlack -= size
-	b.recoverySlack -= size
-	g.recoveryCapacityUnused += size
-	b.recoveryCapacityUnused += size
-	if g.recoverySlack == 0 {
-		delete(b.recoverySlackOwners, g)
+	c.slackGranted = left
+	g.recoverySlack -= drawn
+	b.recoverySlack -= drawn
+	g.recoveryCapacityUnused += drawn
+	b.recoveryCapacityUnused += drawn
+	if left == 0 {
+		g.forgetRecoverySlackHolderLocked(c)
 	}
 	if used := g.committedLocked(); used > g.peakUsed {
 		g.peakUsed = used
 	}
 }
 
+// syncRecoverySlackLocked syncs every holder of recovery slack. b.mu must be
+// held.
+func (b *ExecutionResourceBudget) syncRecoverySlackLocked() {
+	for g := range b.recoverySlackOwners {
+		for c := range g.recoverySlackHolders {
+			g.syncRecoverySlackLocked(c)
+		}
+	}
+}
+
 // depositRecoverySlackLocked records size bytes, already charged to g, as
-// slack. b.mu must be held.
-func (g *ExecutionResourceGeneration) depositRecoverySlackLocked(size uint64) {
+// c's slack. c must hold no slack. b.mu must be held.
+func (g *ExecutionResourceGeneration) depositRecoverySlackLocked(
+	c *ExecutionRecoveryCapacity,
+	size uint64,
+) {
 	if size == 0 {
 		return
 	}
@@ -147,44 +192,86 @@ func (g *ExecutionResourceGeneration) depositRecoverySlackLocked(size uint64) {
 	if b.recoverySlackOwners == nil {
 		b.recoverySlackOwners = make(map[*ExecutionResourceGeneration]struct{})
 	}
+	if g.recoverySlackHolders == nil {
+		g.recoverySlackHolders = make(map[*ExecutionRecoveryCapacity]struct{})
+	}
 	b.recoverySlackOwners[g] = struct{}{}
+	g.recoverySlackHolders[c] = struct{}{}
+	c.slackGranted = size
+	c.slackLeft.Store(size)
 	g.recoverySlack += size
 	b.recoverySlack += size
 }
 
-// releaseRecoverySlackLocked returns all of g's slack to the budget. b.mu must
-// be held.
-func (g *ExecutionResourceGeneration) releaseRecoverySlackLocked() {
-	size := g.recoverySlack
-	if size == 0 {
+// releaseRecoverySlackLocked moves what c drew to g's floors and returns the
+// rest of c's slack to the budget. b.mu must be held.
+func (g *ExecutionResourceGeneration) releaseRecoverySlackLocked(c *ExecutionRecoveryCapacity) {
+	granted := c.slackGranted
+	if granted == 0 {
 		return
 	}
 	b := g.budget
-	g.recoverySlack = 0
-	b.recoverySlack -= size
-	g.used -= size
-	b.aggregateUsed -= size
+	left := c.slackLeft.Swap(0)
+	drawn := granted - left
+	c.slackGranted = 0
+	g.recoverySlack -= granted
+	b.recoverySlack -= granted
+	g.recoveryCapacityUnused += drawn
+	b.recoveryCapacityUnused += drawn
+	g.used -= left
+	b.aggregateUsed -= left
+	g.forgetRecoverySlackHolderLocked(c)
+	if used := g.committedLocked(); used > g.peakUsed {
+		g.peakUsed = used
+	}
+	if left == 0 {
+		return
+	}
 	g.releaseCount++
-	delete(b.recoverySlackOwners, g)
-	observeExecutionResourceBudget("recovery_memory", "release", "query", size)
-	observeExecutionResourceBudget("recovery_memory", "release", "cn", size)
-	observeExecutionResourceBudget("memory", "release", "query", size)
-	observeExecutionResourceBudget("memory", "release", "cn", size)
+	observeExecutionResourceBudget("recovery_memory", "release", "query", left)
+	observeExecutionResourceBudget("recovery_memory", "release", "cn", left)
+	observeExecutionResourceBudget("memory", "release", "query", left)
+	observeExecutionResourceBudget("memory", "release", "cn", left)
 }
 
-// releaseRecoverySlack returns all of g's slack to the budget.
-func (g *ExecutionResourceGeneration) releaseRecoverySlack() {
+// releaseRecoverySlack returns c's slack to the budget.
+func (g *ExecutionResourceGeneration) releaseRecoverySlack(c *ExecutionRecoveryCapacity) {
 	b := g.budget
 	b.mu.Lock()
-	g.releaseRecoverySlackLocked()
+	g.releaseRecoverySlackLocked(c)
 	b.mu.Unlock()
+}
+
+// releaseAllRecoverySlackLocked returns the slack of every recovery capacity
+// of g. b.mu must be held.
+func (g *ExecutionResourceGeneration) releaseAllRecoverySlackLocked() {
+	for c := range g.recoverySlackHolders {
+		g.releaseRecoverySlackLocked(c)
+	}
 }
 
 // reclaimRecoverySlackLocked releases the slack of every generation. b.mu must
 // be held.
 func (b *ExecutionResourceBudget) reclaimRecoverySlackLocked() {
 	for g := range b.recoverySlackOwners {
-		g.releaseRecoverySlackLocked()
+		g.releaseAllRecoverySlackLocked()
+	}
+}
+
+// reclaimRecoverySlackAboveCapLocked releases all slack when a lowered cap
+// leaves the CN above it, so no raise draws on slack there. b.mu must be held.
+func (b *ExecutionResourceBudget) reclaimRecoverySlackAboveCapLocked() {
+	if b.aggregateUsed > b.aggregateCap {
+		b.reclaimRecoverySlackLocked()
+	}
+}
+
+// forgetRecoverySlackHolderLocked unlists c, which holds no slack any more.
+// b.mu must be held.
+func (g *ExecutionResourceGeneration) forgetRecoverySlackHolderLocked(c *ExecutionRecoveryCapacity) {
+	delete(g.recoverySlackHolders, c)
+	if len(g.recoverySlackHolders) == 0 {
+		delete(g.budget.recoverySlackOwners, g)
 	}
 }
 
