@@ -107,7 +107,7 @@ func (p *graphPatternPlanner) startKeys(ctx context.Context, path int, start *Gr
 // holds.
 func startIn(keys, alias string, start *GraphElementTable) tree.Expr {
 	var left tree.Expr
-	var columns tree.SelectExprs
+	columns := make(tree.SelectExprs, 0, len(start.key))
 	exprs := make(tree.Exprs, len(start.key))
 	for i, column := range start.key {
 		exprs[i] = graphColumn(alias, column)

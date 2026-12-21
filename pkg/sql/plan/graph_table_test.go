@@ -504,14 +504,14 @@ func TestGraphTableAnyShortestPlan(t *testing.T) {
 	}
 	// A condition with a subquery limits where the search starts: the anchor,
 	// the first source of the recursion, reads it, through the keys of the
-	// start that pass it. One with a volatile function is evaluated after the
-	// search, where a pattern without a quantifier evaluates it.
+	// start that pass it, also with a volatile function, which those keys
+	// evaluate once per start.
 	for where, anchor := range map[string]bool{
 		"any shortest (a where a.name in (select name from pgq_person limit 10))-[is reports_to]->*(b)":                                                                              true,
 		"any shortest (a where a.name in (select name from (select name from pgq_person order by name limit 10) first))-[is reports_to]->*(b)":                                       true,
 		"any shortest (a)-[is reports_to]->*(b) where a.name in (select name from pgq_person limit 10) and b.name <> 'y'":                                                            true,
 		"any shortest (a where a.name = (select name from pgq_person limit 1))-[is reports_to]->*(b)":                                                                                true,
-		"any shortest (a where rand() < (select 0.5 from pgq_person limit 1))-[is reports_to]->*(b)":                                                                                 false,
+		"any shortest (a where rand() < (select 0.5 from pgq_person limit 1))-[is reports_to]->*(b)":                                                                                 true,
 		"any shortest (a where a.name in (select name from pgq_person where exists (select 1 from graph_table(org_graph match (u) columns (u.name as n)) g)))-[is reports_to]->*(b)": true,
 		"any shortest (a where exists (select 1 from pgq_person p where p.name = a.name))-[is reports_to]->*(b)":                                                                     true,
 		"any shortest (a)-[is reports_to]->*(b) where exists (select 1 from pgq_person p where p.name = a.name) and b.name <> 'y'":                                                   true,
@@ -531,6 +531,12 @@ func TestGraphTableAnyShortestPlan(t *testing.T) {
 			inAnchor = inAnchor || q.Nodes[id].NodeType == pb.Node_TABLE_SCAN && q.Nodes[id].TableDef.Name == "pgq_person"
 			for _, child := range q.Nodes[id].Children {
 				visit(child)
+			}
+			// A CTE evaluated once, such as one with a volatile function.
+			if q.Nodes[id].NodeType == pb.Node_SINK_SCAN {
+				for _, step := range q.Nodes[id].SourceStep {
+					visit(q.Steps[step])
+				}
 			}
 		}
 		visit(q.Steps[cte.SourceStep[0]])
@@ -914,24 +920,31 @@ func (c *graphCountingCompiler) Resolve(dbName string, tableName string, snapsho
 }
 
 // A start condition with a nested GRAPH_TABLE is planned once at each level:
-// the work grows with the depth, not with a power of it.
+// the work grows with the depth, not with a power of it. That holds also when
+// the start has several tables, each of which a search starts from.
 func TestGraphTableAnyShortestNestedStartPlanning(t *testing.T) {
-	compiler := &graphCountingCompiler{MockCompilerContext: newGraphTestCompiler(t, graphEmployeeDDL), name: "org_graph"}
-	registerGraph(t, compiler.MockCompilerContext, graphOrgDecl)
-	nested := func(depth int) string {
-		inner := "select 1"
-		for level := depth; level > 0; level-- {
-			inner = fmt.Sprintf("select 1 from graph_table(org_graph match any shortest (v%d where exists (%s))-[is reports_to]->{1,1}(b%d) columns (v%d.name as z)) t%d",
-				level, inner, level, level, level)
+	for _, tc := range []struct{ graph, start, edge string }{
+		{"org_graph", "", "reports_to"},
+		{"ownership", " is party", "owns"},
+	} {
+		compiler := &graphCountingCompiler{MockCompilerContext: newGraphTestCompiler(t, graphEmployeeDDL, graphPersonDDL, graphCompanyDDL, graphOwnsDDL, graphHoldsDDL), name: tc.graph}
+		registerGraph(t, compiler.MockCompilerContext, graphOrgDecl)
+		registerGraph(t, compiler.MockCompilerContext, graphOwnershipDecl)
+		nested := func(depth int) string {
+			inner := "select 1"
+			for level := depth; level > 0; level-- {
+				inner = fmt.Sprintf("select 1 from graph_table(%s match any shortest (v%d%s where exists (%s))-[is %s]->{1,1}(b%d) columns (v%d.name as z)) t%d",
+					tc.graph, level, tc.start, inner, tc.edge, level, level, level)
+			}
+			return inner
 		}
-		return inner
+		resolved := func(depth int) int {
+			compiler.resolved = 0
+			_, err := buildGraphPlan(t, compiler, nested(depth))
+			require.NoError(t, err, depth)
+			return compiler.resolved
+		}
+		two, four, eight := resolved(2), resolved(4), resolved(8)
+		require.Equal(t, 2*(four-two), eight-four, "%s: %d, %d, %d", tc.graph, two, four, eight)
 	}
-	resolved := func(depth int) int {
-		compiler.resolved = 0
-		_, err := buildGraphPlan(t, compiler, nested(depth))
-		require.NoError(t, err, depth)
-		return compiler.resolved
-	}
-	two, four, eight := resolved(2), resolved(4), resolved(8)
-	require.Equal(t, 2*(four-two), eight-four, "%d, %d, %d", two, four, eight)
 }

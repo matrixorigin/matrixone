@@ -116,14 +116,21 @@ func TestGraphTableAnyShortestStartFilterScope(t *testing.T) {
 		for _, predicate := range []string{"a.id = 2", "a.id = 2 and exists (select 1 from chain r where r.src = a.id)", "a.id = 2 and a.id in (select 2)"} {
 			require.Equal(t, []string{"2"}, graphRows(t, ctx, conn, fmt.Sprintf(reach, predicate)), predicate)
 		}
-		// One with a subquery alone filters the paths after the search.
-		pgExec(t, ctx, conn, "set cte_max_recursion_depth = 1000")
-		for _, predicate := range []string{"a.id in (select 2)", "a.id = (select max(src) from chain)", "exists (select 1 from chain r where r.src = a.id and r.dst = 3)"} {
-			require.Equal(t, []string{"2"}, graphRows(t, ctx, conn, fmt.Sprintf(reach, predicate)), predicate)
+		// So does one with a subquery alone, also with a volatile function,
+		// which the search evaluates before it starts.
+		for predicate, want := range map[string]string{"a.id in (select 2)": "2", "a.id = (select max(src) from chain)": "2",
+			"exists (select 1 from chain r where r.src = a.id and r.dst = 3)": "2", "rand() < (select 0)": "0", "a.id = 2 or rand() < (select 0)": "2"} {
+			require.Equal(t, []string{want}, graphRows(t, ctx, conn, fmt.Sprintf(reach, predicate)), predicate)
 		}
 		// Also with a parameter of a prepared statement.
 		for _, start := range []int{2, 3} {
 			require.Equal(t, []string{fmt.Sprint(4 - start)}, graphRows(t, ctx, conn, fmt.Sprintf(reach, "a.id in (select ?)"), start))
+		}
+		pgExec(t, ctx, conn, "set cte_max_recursion_depth = 1000")
+		// A volatile function decides once for a start: all of its paths, or none.
+		for i := 0; i < 24; i++ {
+			got := graphRows(t, ctx, conn, fmt.Sprintf(reach, "a.id = 1 and rand() < (select 0.5)"))
+			require.Contains(t, [][]string{{"0"}, {"3"}}, got)
 		}
 		pgExec(t, ctx, conn, "delete from node where id = 3")
 

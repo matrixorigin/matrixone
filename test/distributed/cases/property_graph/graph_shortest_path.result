@@ -288,8 +288,8 @@ insert into chain_link values (1, 1, 2), (2, 2, 3), (3, 3, 4);
 insert into pick values (1, 3), (2, 1), (2, 2), (5, 4);
 insert into outer_row select result, case result % 4 when 0 then 0 when 1 then 1 when 2 then 2 else 9 end from generate_series(1, 8500) g;
 create property graph chain
-    vertex tables (chain_node as node key (id) label node properties (id))
-    edge tables (chain_link as link key (id) source key (src) references node (id) destination key (dst) references node (id) label link no properties);
+vertex tables (chain_node as node key (id) label node properties (id))
+edge tables (chain_link as link key (id) source key (src) references node (id) destination key (dst) references node (id) label link no properties);
 select o.id, o.k, (select count(*) from graph_table(chain match any shortest (a where a.id in (select v from pick p where exists (select 1 where p.k = o.k)) or exists (select 1 where o.k = 9))-[is link]->*(b) columns (a.id as a)) g) as n from outer_row o where o.id <= 4 order by o.id;
 ➤ id[4,32,0]  ¦  k[4,32,0]  ¦  n[-5,64,0]  𝄀
 1  ¦  1  ¦  2  𝄀

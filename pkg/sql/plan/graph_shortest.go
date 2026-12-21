@@ -181,12 +181,13 @@ type graphStartFilter struct {
 // A condition with a subquery is evaluated by the query of startKeys, as a
 // pattern without a quantifier evaluates it after its branches, and the search
 // starts from the keys that query returns. Its names resolve as written there,
-// and never reach a scan of the start table. One with a subquery and a volatile
-// function goes to the graph predicate instead, which is evaluated once per
-// match after the search: the search then starts from more vertices, but finds
-// the same paths for those that pass, since the start is part of what it
-// deduplicates on. Each condition is read in one way only: a deferred graph
-// predicate never checks one the search took.
+// and never reach a scan of the start table. That query reads each start once,
+// so a volatile function in it is evaluated once per start too. When the start
+// has several tables, each with a search of its own, the condition goes to the
+// graph predicate instead, which binds it once: the searches then start from
+// more vertices, but find the same paths for those that pass, since the start
+// is part of what they deduplicate on. Each condition is read in one way only:
+// a deferred graph predicate never checks one the search took.
 func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 	var conditions, deferred []tree.Expr
 	if p.pattern.Where != nil {
@@ -204,10 +205,10 @@ func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 			switch {
 			case err != nil:
 				return graphStartElsewhere, err
-			case subquery && volatile:
-				return graphStartDeferred, nil
-			case subquery:
+			case subquery && single:
 				return graphStartKeyed, nil
+			case subquery:
+				return graphStartDeferred, nil
 			case volatile && !single:
 				return graphStartChecked, nil
 			case volatile:
@@ -267,7 +268,7 @@ type graphStartPlace int
 
 const (
 	graphStartElsewhere graphStartPlace = iota // it reads another variable
-	graphStartDeferred                         // the graph predicate, for a subquery
+	graphStartDeferred                         // the graph predicate, for a subquery of several tables
 	graphStartChecked                          // the branches only
 	graphStartMoved                            // the search only
 	graphStartKeyed                            // the search only, through startKeys
