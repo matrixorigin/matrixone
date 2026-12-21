@@ -1977,8 +1977,13 @@ func (builder *QueryBuilder) generateRowComparisonWithSource(
 
 		case "<", "<=", ">", ">=":
 			if guardVolatile {
+				// unwindTupleComparison evaluates every field but the last
+				// more than once. The ENUM/SET label display under its own
+				// declaration returns the same label for the same ordinal
+				// within one execution, so repeating it is safe (#35514).
 				for i := 0; i < len(childList)-1; i++ {
-					if containsVolatileFunction(childList[i]) || containsVolatileFunction(projects[i]) {
+					if containsVolatileFunctionAllowing(childList[i], allowEnumSetLabelDisplay) ||
+						containsVolatileFunctionAllowing(projects[i], allowEnumSetLabelDisplay) {
 						return nil, moerr.NewNYI(builder.GetContext(),
 							"volatile row ordering comparison requires single evaluation")
 					}
