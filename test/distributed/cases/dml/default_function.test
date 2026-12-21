@@ -227,3 +227,40 @@ SELECT id, e, g, g_int, g_concat, g_null, g_set FROM t_def_enum_gen ORDER BY id;
 --error 3105
 INSERT INTO t_def_enum_gen (id) VALUES (1) ON DUPLICATE KEY UPDATE g_int = DEFAULT(e);
 DROP TABLE t_def_enum_gen;
+
+
+# String 'null' vs SQL NULL default change forces COPY and recomputes STORED generated rows in both directions
+CREATE TABLE t_def_str_null (id INT PRIMARY KEY, a VARCHAR(20) DEFAULT 'null', g VARCHAR(20) GENERATED ALWAYS AS (COALESCE(DEFAULT(a), 'is_null')) STORED);
+INSERT INTO t_def_str_null (id) VALUES (1);
+ALTER TABLE t_def_str_null MODIFY COLUMN a VARCHAR(20) DEFAULT 'null' COMMENT 'keep', ALGORITHM=INPLACE;
+SELECT id, a, g FROM t_def_str_null ORDER BY id;
+--error 1846
+ALTER TABLE t_def_str_null MODIFY COLUMN a VARCHAR(20) DEFAULT NULL, ALGORITHM=INPLACE;
+ALTER TABLE t_def_str_null MODIFY COLUMN a VARCHAR(20) DEFAULT NULL;
+INSERT INTO t_def_str_null (id) VALUES (2);
+SELECT id, a, g FROM t_def_str_null ORDER BY id;
+--error 1846
+ALTER TABLE t_def_str_null MODIFY COLUMN a VARCHAR(20) DEFAULT 'null', ALGORITHM=INPLACE;
+ALTER TABLE t_def_str_null MODIFY COLUMN a VARCHAR(20) DEFAULT 'null';
+INSERT INTO t_def_str_null (id) VALUES (3);
+SELECT id, a, g FROM t_def_str_null ORDER BY id;
+DROP TABLE t_def_str_null;
+
+# Metadata-only INPLACE ALTER on unrelated column preserves bound generated expression across div_precision_increment changes
+SET @saved_div_inc = @@div_precision_increment;
+SET div_precision_increment = 10;
+CREATE TABLE t_def_div_inplace (id INT PRIMARY KEY, a DECIMAL(10, 2) DEFAULT 1, b DECIMAL(10, 2), note INT, g VARCHAR(64) GENERATED ALWAYS AS (DEFAULT(a) / b) STORED);
+INSERT INTO t_def_div_inplace (id, b) VALUES (1, 3);
+SET div_precision_increment = 0;
+ALTER TABLE t_def_div_inplace MODIFY COLUMN note INT COMMENT 'note', ALGORITHM=INPLACE;
+INSERT INTO t_def_div_inplace (id, b) VALUES (2, 3);
+SELECT id, g FROM t_def_div_inplace ORDER BY id;
+SET div_precision_increment = @saved_div_inc;
+DROP TABLE t_def_div_inplace;
+
+# INSERT IGNORE ... SELECT preserves empty-member SET('', 'a') DEFAULT 1 bitmap
+CREATE TABLE t_def_set_ign_sel (id INT PRIMARY KEY, s SET('', 'a') DEFAULT 1);
+INSERT INTO t_def_set_ign_sel (id) VALUES (1);
+INSERT IGNORE INTO t_def_set_ign_sel (id, s) SELECT 2, DEFAULT(s) FROM t_def_set_ign_sel WHERE id = 1;
+SELECT id, s, s + 0 FROM t_def_set_ign_sel ORDER BY id;
+DROP TABLE t_def_set_ign_sel;

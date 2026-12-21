@@ -5070,6 +5070,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	for idx, sltStmt := range selectStmts {
 		subCtx := NewBindContext(builder, ctx)
 		subCtx.numericProjectionTypes = setProjectionTypes
+		if !distinct && len(ctx.mysqlSpecialProjectionTypes) > 0 {
+			subCtx.mysqlSpecialProjectionTypes = ctx.mysqlSpecialProjectionTypes
+		}
 		subCtx.normalizeGroupingSetDistinct = distinct && groupingOrderResolve != nil
 		if groupingOrderResolve != nil {
 			subCtx.groupingSetOrderHiddenCount = hiddenResultLen
@@ -16956,10 +16959,15 @@ func bindProjectionExprWithNumericTarget(
 ) (*plan.Expr, error) {
 	if projectIdx < len(ctx.mysqlSpecialProjectionTypes) {
 		target := ctx.mysqlSpecialProjectionTypes[projectIdx]
-		if target.Id != 0 {
-			previousSpecial := projectionBinder.mysqlSpecialTargetType
-			projectionBinder.mysqlSpecialTargetType = &target
-			defer func() { projectionBinder.mysqlSpecialTargetType = previousSpecial }()
+		if target.Id != 0 && !(isEnumPlanType(&target) && ctx.isDistinct) {
+			unwrapped := unwrapParenExpr(astExpr)
+			_, isBareCol := unwrapped.(*tree.UnresolvedName)
+			_, isDefaultFunc := unwrapped.(*tree.DefaultFunc)
+			if isBareCol || isDefaultFunc {
+				previousSpecial := projectionBinder.mysqlSpecialTargetType
+				projectionBinder.mysqlSpecialTargetType = &target
+				defer func() { projectionBinder.mysqlSpecialTargetType = previousSpecial }()
+			}
 		}
 	}
 	if projectIdx < len(ctx.numericProjectionTypes) {

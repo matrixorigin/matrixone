@@ -8786,9 +8786,6 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 		if err := validateDefaultColumnDependencies(ctx.GetContext(), alterTable.CopyTableDef.Cols); err != nil {
 			return nil, err
 		}
-		if _, err := rebindGeneratedColumnsWithDefaultFunc(ctx, alterTable.CopyTableDef, databaseName); err != nil {
-			return nil, err
-		}
 		alterTable.Actions = append(alterTable.Actions, &plan.AlterTable_Action{
 			Action: &plan.AlterTable_Action_AlterReplaceDef{
 				AlterReplaceDef: &plan.AlterReplaceDef{},

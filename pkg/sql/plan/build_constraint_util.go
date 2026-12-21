@@ -549,6 +549,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 	case *tree.SelectClause, *tree.UnionClause, *tree.ParenSelect:
 		subCtx := NewBindContext(builder, bindCtx)
 		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
+		subCtx.mysqlSpecialProjectionTypes = insertMySQLSpecialProjectionTypes(insertColumns, tableDef)
 		info.rootId, err = builder.bindSelect(stmt.Rows, subCtx, false)
 		if err != nil {
 			return false, nil, nil, err

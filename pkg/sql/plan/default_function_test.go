@@ -19,6 +19,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -1192,4 +1193,125 @@ func TestDefaultFuncEnumSetGeneratedColumnAndAlterCopy(t *testing.T) {
 	_, err = buildSingleStmt(mock, t, "INSERT INTO gen_enum_num_def_t (id) VALUES (1) ON DUPLICATE KEY UPDATE g_int = DEFAULT(e)")
 	require.Error(t, err)
 	require.ErrorContains(t, err, "generated column")
+}
+
+func TestDefaultFuncReviewP1Regressions(t *testing.T) {
+	t.Run("string literal null vs SQL NULL default forces COPY both directions", func(t *testing.T) {
+		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+
+		registerDefaultFuncTestTable(t, mock, `
+			CREATE TABLE gen_str_null_t (
+				id INT PRIMARY KEY,
+				a VARCHAR(20) DEFAULT 'null',
+				g VARCHAR(20) GENERATED ALWAYS AS (COALESCE(DEFAULT(a), 'is_null')) STORED
+			)
+		`)
+		// Changing 'null' -> NULL must reject INPLACE and force COPY.
+		_, err := buildSingleStmt(mock, t, "ALTER TABLE gen_str_null_t MODIFY COLUMN a VARCHAR(20) DEFAULT NULL, ALGORITHM=INPLACE")
+		require.Error(t, err)
+		copyPlan1, err := buildSingleStmt(mock, t, "ALTER TABLE gen_str_null_t MODIFY COLUMN a VARCHAR(20) DEFAULT NULL")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_COPY, copyPlan1.GetDdl().GetAlterTable().GetAlgorithmType())
+
+		// Unchanged default with COMMENT-only MODIFY stays INPLACE.
+		inplacePlan1, err := buildSingleStmt(mock, t, "ALTER TABLE gen_str_null_t MODIFY COLUMN a VARCHAR(20) DEFAULT 'null' COMMENT 'keep', ALGORITHM=INPLACE")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_INPLACE, inplacePlan1.GetDdl().GetAlterTable().GetAlgorithmType())
+
+		// Reverse direction: SQL NULL -> 'null' must reject INPLACE and force COPY.
+		registerDefaultFuncTestTable(t, mock, `
+			CREATE TABLE gen_null_str_t (
+				id INT PRIMARY KEY,
+				a VARCHAR(20) DEFAULT NULL,
+				g VARCHAR(20) GENERATED ALWAYS AS (COALESCE(DEFAULT(a), 'is_null')) STORED
+			)
+		`)
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_null_str_t MODIFY COLUMN a VARCHAR(20) DEFAULT 'null', ALGORITHM=INPLACE")
+		require.Error(t, err)
+		copyPlan2, err := buildSingleStmt(mock, t, "ALTER TABLE gen_null_str_t MODIFY COLUMN a VARCHAR(20) DEFAULT 'null'")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_COPY, copyPlan2.GetDdl().GetAlterTable().GetAlgorithmType())
+
+		// Unchanged NULL default with COMMENT-only MODIFY stays INPLACE.
+		inplacePlan2, err := buildSingleStmt(mock, t, "ALTER TABLE gen_null_str_t MODIFY COLUMN a VARCHAR(20) DEFAULT NULL COMMENT 'keep', ALGORITHM=INPLACE")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_INPLACE, inplacePlan2.GetDdl().GetAlterTable().GetAlgorithmType())
+	})
+
+	t.Run("metadata-only INPLACE ALTER preserves existing bound generated expression", func(t *testing.T) {
+		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		divInc := int64(10)
+		mock.ctxt.ResolveVariableFunc = func(name string, system, global bool) (any, error) {
+			if system && name == "div_precision_increment" {
+				return divInc, nil
+			}
+			if system && name == "sql_mode" {
+				return "", nil
+			}
+			return nil, moerr.NewInternalErrorNoCtx("var not found")
+		}
+
+		registerDefaultFuncTestTable(t, mock, `
+			CREATE TABLE gen_div_inplace_t (
+				id INT PRIMARY KEY,
+				a DECIMAL(10, 2) DEFAULT 1,
+				b DECIMAL(10, 2),
+				note INT,
+				g VARCHAR(64) GENERATED ALWAYS AS (DEFAULT(a) / b) STORED
+			)
+		`)
+		origTD := mock.ctxt.tables["gen_div_inplace_t"]
+		require.NotNil(t, origTD)
+		origG := FindColumn(origTD.Cols, "g")
+		require.NotNil(t, origG)
+		require.NotNil(t, origG.GeneratedCol)
+		origExpr := DeepCopyExpr(origG.GeneratedCol.Expr)
+
+		// Change session div_precision_increment to 0, then run metadata-only INPLACE ALTER on unrelated column.
+		divInc = 0
+		alterPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_div_inplace_t MODIFY COLUMN note INT COMMENT 'note', ALGORITHM=INPLACE")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_INPLACE, alterPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+		copyTD := alterPlan.GetDdl().GetAlterTable().GetCopyTableDef()
+		require.NotNil(t, copyTD)
+		afterG := FindColumn(copyTD.Cols, "g")
+		require.NotNil(t, afterG)
+		require.NotNil(t, afterG.GeneratedCol)
+		require.True(t, proto.Equal(origExpr, afterG.GeneratedCol.Expr),
+			"metadata-only INPLACE ALTER must preserve original bound generated expression")
+	})
+
+	t.Run("INSERT IGNORE SELECT preserves empty-member SET bitmap 1 for DEFAULT(s)", func(t *testing.T) {
+		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE set_ign_sel_t (id INT PRIMARY KEY, s SET('', 'a') DEFAULT 1)")
+		mock.ctxt.tables["set_ign_sel_t"].TableType = catalog.SystemOrdinaryRel
+
+		p, err := buildSingleStmt(mock, t, "INSERT IGNORE INTO set_ign_sel_t (id, s) SELECT 2, DEFAULT(s) FROM set_ign_sel_t WHERE id = 1")
+		require.NoError(t, err)
+		var containsDisplaySet, containsBitmapOne bool
+		var walk func(*planpb.Expr)
+		walk = func(e *planpb.Expr) {
+			if e == nil {
+				return
+			}
+			if lit := e.GetLit(); lit != nil && !lit.Isnull && isSetPlanType(&e.Typ) && lit.GetU64Val() == 1 {
+				containsBitmapOne = true
+			}
+			if fn := e.GetF(); fn != nil {
+				if fn.GetFunc().GetObjName() == moSetCastIndexToValueFun {
+					containsDisplaySet = true
+				}
+				for _, arg := range fn.Args {
+					walk(arg)
+				}
+			}
+		}
+		for _, n := range resolveQueryPlan(p).GetQuery().GetNodes() {
+			for _, expr := range n.GetProjectList() {
+				walk(expr)
+			}
+		}
+		require.True(t, containsBitmapOne, "INSERT IGNORE SELECT DEFAULT(s) must preserve SET bitmap 1")
+		require.False(t, containsDisplaySet, "INSERT IGNORE SELECT DEFAULT(s) must not convert to display string")
+	})
 }

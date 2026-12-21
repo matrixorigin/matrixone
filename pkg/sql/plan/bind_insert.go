@@ -5833,6 +5833,7 @@ func (builder *QueryBuilder) initInsertReplaceStmt(bindCtx *BindContext, astRows
 	case *tree.SelectClause, *tree.UnionClause, *tree.ParenSelect:
 		subCtx := NewBindContext(builder, bindCtx)
 		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef, builder.isInsertIgnore)
+		subCtx.mysqlSpecialProjectionTypes = insertMySQLSpecialProjectionTypes(insertColumns, tableDef)
 		lastNodeID, err = builder.bindSelect(rowsForInsert, subCtx, false)
 		if err != nil {
 			return 0, nil, nil, -1, err
@@ -6219,6 +6220,25 @@ func insertProjectionTypes(insertColumns []string, tableDef *plan.TableDef, igno
 		if useNumericAssignmentContext(typ, ignore) || isEnumPlanType(&typ) {
 			targets[i] = typ
 		}
+	}
+	return targets
+}
+
+// insertMySQLSpecialProjectionTypes preserves same-domain ENUM/SET target
+// metadata for bare column / DEFAULT(col) projections even when IGNORE
+// suppresses the numeric projection hint.
+func insertMySQLSpecialProjectionTypes(insertColumns []string, tableDef *plan.TableDef) []Type {
+	targets := make([]Type, len(insertColumns))
+	hasAny := false
+	for i, column := range insertColumns {
+		typ := tableDef.Cols[tableDef.Name2ColIndex[column]].Typ
+		if isEnumOrSetPlanType(&typ) {
+			targets[i] = typ
+			hasAny = true
+		}
+	}
+	if !hasAny {
+		return nil
 	}
 	return targets
 }

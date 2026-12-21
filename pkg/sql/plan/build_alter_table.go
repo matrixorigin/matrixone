@@ -2447,13 +2447,59 @@ func alterColumnPreservesDefaultSemantics(
 	return defaultAstExprEquals(ctx, oCol.Default.OriginString, nDefaultAttr.Expr)
 }
 
+func formatDefaultAstCanonical(expr tree.Expr) string {
+	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithQuoteIdentifier())
+	fmtCtx.PrintExpr(expr, expr, false)
+	return fmtCtx.String()
+}
+
+func defaultLiteralKind(valType tree.P_TYPE) int {
+	switch valType {
+	case tree.P_null, tree.P_nulltext:
+		return 1
+	case tree.P_char, tree.P_ScoreBinary:
+		return 2
+	case tree.P_bool:
+		return 3
+	case tree.P_hexnum:
+		return 4
+	case tree.P_bit:
+		return 5
+	default:
+		return 6
+	}
+}
+
+func defaultAstLiteralKindsMatch(a, b tree.Expr) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	switch lhs := a.(type) {
+	case *tree.ParenExpr:
+		rhs, ok := b.(*tree.ParenExpr)
+		return ok && defaultAstLiteralKindsMatch(lhs.Expr, rhs.Expr)
+	case *tree.NumVal:
+		rhs, ok := b.(*tree.NumVal)
+		return ok && defaultLiteralKind(lhs.ValType) == defaultLiteralKind(rhs.ValType)
+	case *tree.StrVal:
+		_, ok := b.(*tree.StrVal)
+		return ok
+	case *tree.UnaryExpr:
+		rhs, ok := b.(*tree.UnaryExpr)
+		return ok && lhs.Op == rhs.Op && defaultAstLiteralKindsMatch(lhs.Expr, rhs.Expr)
+	default:
+		// If the other side is a literal/paren while lhs is not, fail closed.
+		switch b.(type) {
+		case *tree.ParenExpr, *tree.NumVal, *tree.StrVal, *tree.UnaryExpr:
+			return false
+		}
+		return true
+	}
+}
+
 func defaultAstExprEquals(ctx context.Context, oOrigin string, nAstExpr tree.Expr) bool {
 	if oOrigin == "" || nAstExpr == nil {
 		return false
-	}
-	nStr := tree.String(nAstExpr, dialect.MYSQL)
-	if oOrigin == nStr {
-		return true
 	}
 	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "SELECT "+oOrigin, 1)
 	if err != nil {
@@ -2468,7 +2514,11 @@ func defaultAstExprEquals(ctx context.Context, oOrigin string, nAstExpr tree.Exp
 	if !ok || len(sc.Exprs) != 1 {
 		return false
 	}
-	return tree.String(sc.Exprs[0].Expr, dialect.MYSQL) == nStr
+	oExpr := sc.Exprs[0].Expr
+	if !defaultAstLiteralKindsMatch(oExpr, nAstExpr) {
+		return false
+	}
+	return formatDefaultAstCanonical(oExpr) == formatDefaultAstCanonical(nAstExpr)
 }
 
 func generatedColReferencesDefaultOf(ctx context.Context, origin string, colName string) bool {
