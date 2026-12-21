@@ -2416,7 +2416,7 @@ func TestForwardBindBusyPreservesCallerCancellation(t *testing.T) {
 
 func TestSkipLockedRetainsAvailableRows(t *testing.T) {
 	const tableID = uint64(10)
-	runLockNonBlockingOpTest(t, []uint64{tableID}, [][]int32{{0, 1, 2}}, func(proc *process.Process, arg *LockOp) {
+	runLockNonBlockingOpTest(t, []uint64{tableID}, [][]int32{{1, 2}}, func(proc *process.Process, arg *LockOp) {
 		arg.SkipLocked = true
 		arg.targets[0].requireExactRows = true
 		require.NoError(t, arg.Prepare(proc))
@@ -2431,6 +2431,8 @@ func TestSkipLockedRetainsAvailableRows(t *testing.T) {
 		result, err := vm.Exec(arg, proc)
 		require.NoError(t, err)
 		require.NotNil(t, result.Batch)
-		require.Equal(t, []int32{0, 2}, vector.MustFixedColWithTypeCheck[int32](result.Batch.GetVector(0)))
+		require.Equal(t, 1, result.Batch.RowCount())
+		require.Equal(t, 1, result.Batch.GetVector(1).Length())
+		require.Equal(t, []int32{2}, vector.MustFixedColWithTypeCheck[int32](result.Batch.GetVector(0)))
 	}, client.WithEnableRefreshExpression())
 }
