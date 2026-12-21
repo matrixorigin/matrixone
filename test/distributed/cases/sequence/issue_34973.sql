@@ -16,4 +16,34 @@ select nextval('rn');
 alter table rn rename to rn2;
 select nextval('rn2');
 
+-- Ordinary table renames remain valid in an active transaction.
+drop table if exists rename_table_in_txn;
+drop table if exists rename_table_in_txn_new;
+create table rename_table_in_txn (id int);
+insert into rename_table_in_txn values (1);
+begin;
+alter table rename_table_in_txn rename to rename_table_in_txn_new;
+commit;
+select * from rename_table_in_txn_new;
+drop table rename_table_in_txn_new;
+
+-- Temporary table renames remain transaction-local and roll back with the transaction.
+create temporary table temp_rename_in_txn (id int);
+insert into temp_rename_in_txn values (2);
+begin;
+alter table temp_rename_in_txn rename to temp_rename_in_txn_new;
+rollback;
+select * from temp_rename_in_txn;
+drop temporary table temp_rename_in_txn;
+
+-- A combined rename ALTER keeps the existing ordinary-table behavior.
+drop table if exists combined_rename_in_txn;
+drop table if exists combined_rename_in_txn_new;
+create table combined_rename_in_txn (id int, value int);
+begin;
+alter table combined_rename_in_txn rename to combined_rename_in_txn_new, rename column id to marker;
+commit;
+select marker from combined_rename_in_txn_new;
+drop table combined_rename_in_txn_new;
+
 drop database issue34973_seq_rename;

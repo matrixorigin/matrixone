@@ -17,6 +17,7 @@ package frontend
 import (
 	"context"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -235,7 +236,7 @@ func statementCanBeExecutedInUncommittedTransaction(
 		//}
 		return true, nil
 	case *tree.AlterTable:
-		if isAlterTableRename(st) {
+		if isSequenceAlterTableRename(ses, st) {
 			return false, moerr.NewNotSupported(ctx, "ALTER TABLE RENAME in an active transaction")
 		}
 		return true, nil
@@ -378,12 +379,32 @@ func statementCanBeExecutedInUncommittedTransaction(
 }
 
 func isAlterTableRename(stmt *tree.AlterTable) bool {
+	if stmt == nil {
+		return false
+	}
 	for _, option := range stmt.Options {
 		if _, ok := option.(*tree.AlterOptionTableName); ok {
 			return true
 		}
 	}
 	return false
+}
+
+func isSequenceAlterTableRename(ses FeSession, stmt *tree.AlterTable) bool {
+	if ses == nil || !isAlterTableRename(stmt) || stmt.Table == nil {
+		return false
+	}
+
+	tcc := ses.GetTxnCompileCtx()
+	if tcc == nil {
+		return false
+	}
+	database := string(stmt.Table.Schema())
+	if database == "" {
+		database = tcc.DefaultDatabase()
+	}
+	_, tableDef, err := tcc.Resolve(database, string(stmt.Table.Name()), nil, nil)
+	return err == nil && tableDef != nil && tableDef.TableType == catalog.SystemSequenceRel
 }
 
 func preparedSQLCanBeExecutedInUncommittedTransaction(
