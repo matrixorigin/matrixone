@@ -174,6 +174,10 @@ type Session struct {
 	ddlVersion      atomic.Uint64
 	hasLockedTables atomic.Bool
 
+	// The compatibility default of @@transaction_isolation does not imply
+	// an override of the cluster's transaction policy.
+	isolationExplicit atomic.Bool
+
 	prepareStmts map[string]*PrepareStmt
 	lastStmtId   uint32
 
@@ -346,6 +350,7 @@ func (ses *Session) InitSystemVariables(ctx context.Context, bh BackgroundExec) 
 	ses.mu.Lock()
 	ses.gSysVars = sv
 	ses.sesSysVars = sessionVars
+	ses.isolationExplicit.Store(false)
 	atomic.StoreInt32(&ses.sqlModeNoAutoValueOnZero, -1)
 
 	// Initialize rewriteEnabled cache.

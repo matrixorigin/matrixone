@@ -1178,6 +1178,8 @@ func canonicalSystemVariableName(name string) string {
 	switch name {
 	case "innodb_lock_wait_timeout":
 		return "lock_wait_timeout"
+	case "tx_isolation":
+		return "transaction_isolation"
 	case "tx_read_only":
 		return "transaction_read_only"
 	default:

@@ -502,6 +502,17 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 		}
 		if fixed {
 			opts = append(opts, txnclient.WithTxnIsolation(pbtxn.TxnIsolation_SI))
+		} else if ses.isolationExplicit.Load() && !ses.GetIsInternal() {
+			level, err := ses.GetSessionSysVar("transaction_isolation")
+			if err != nil {
+				return err
+			}
+			switch level {
+			case "REPEATABLE-READ":
+				opts = append(opts, txnclient.WithTxnIsolation(pbtxn.TxnIsolation_SI))
+			case "READ-COMMITTED":
+				opts = append(opts, txnclient.WithTxnIsolation(pbtxn.TxnIsolation_RC))
+			}
 		}
 	}
 

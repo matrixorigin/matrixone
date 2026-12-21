@@ -1672,6 +1672,9 @@ func (ses *Session) applySessionSysVar(name string, prepared sessionSysVarValue)
 	}
 
 	ses.sessionVariablesForWrite().Set(name, val)
+	if name == "transaction_isolation" {
+		ses.isolationExplicit.Store(true)
+	}
 	if prepared.timeZone != nil {
 		ses.SetTimeZone(prepared.timeZone)
 	}
