@@ -1101,8 +1101,12 @@ func TestODKUSystematicSQL(t *testing.T) {
 		t.Run("explicit secondary key assignments rotate keys and preserve statement atomicity", func(t *testing.T) {
 			exec(t, "create table direct_key (id int primary key,u int unique,v int)")
 			exec(t, "insert into direct_key values (1,10,1),(4,40,4)")
-			_, err := conn.ExecContext(ctx, "insert into direct_key values (1,10,2) on duplicate key update id=2")
-			require.ErrorContains(t, err, "update primary key on duplicate")
+			affected(t, 2, "insert into direct_key values (1,10,2) on duplicate key update id=2")
+			require.Equal(t, []string{"2|10|1"}, rows(t, "select id,u,v from direct_key force index(u) where u=10"))
+			_, err := conn.ExecContext(ctx, "insert into direct_key values (2,10,2) on duplicate key update id=4")
+			require.ErrorContains(t, err, "Duplicate entry")
+			require.Equal(t, []string{"2|10|1", "4|40|4"}, rows(t, "select id,u,v from direct_key order by id"))
+			affected(t, 2, "insert into direct_key values (3,10,2) on duplicate key update id=1")
 
 			upsert := "insert into direct_key values (?,?,?),(?,?,?) on duplicate key update u=values(u),v=values(v)"
 			affected(t, 3, upsert, 1, 20, 2, 2, 10, 3)
