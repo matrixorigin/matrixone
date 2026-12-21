@@ -391,7 +391,7 @@ func (r *router) Route(ctx context.Context, sid string, c clientInfo, filter fun
 		return candidates[0], nil
 	}
 
-	s := r.rebalancer.connManager.selectOne(c.hash, candidates)
+	s := r.rebalancer.connManager.selectWithResources(c.hash, candidates, r.rebalancer.resources.snapshot())
 	if s == nil {
 		return nil, ErrNoAvailableCNServers
 	}
@@ -449,9 +449,14 @@ func (r *router) routeForTransfer(
 
 	var cns []*CNServer
 	var sourceEligible bool
+	plan := plannedMove(ctx)
+	var pool []string
 	var tierCount int
 	err = visitPreferredCNs(ctx, working, c, func(cn *metadata.CNService) {
 		tierCount++
+		if plan != nil {
+			pool = append(pool, cn.ServiceID)
+		}
 		sourceEligible = sourceEligible || source.matches(cn.ServiceID, cn.SQLAddress)
 		if pluginTarget == nil && !source.excludes(cn.ServiceID, cn.SQLAddress, filter) {
 			cns = append(cns, cnForClient(c, cn))
@@ -463,6 +468,12 @@ func (r *router) routeForTransfer(
 	if sourceEligible && (source.typ == transferByEvacuation ||
 		source.typ == transferByRebalance && tierCount == 1) {
 		return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
+	if plan != nil {
+		if !sourceEligible || source.cn == nil || source.cn.uuid != plan.source || recommended != nil {
+			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
+		}
+		return r.routeMove(plan, c, cns, pool, nil)
 	}
 	if pluginTarget != nil {
 		return pluginTarget, nil
@@ -559,7 +570,7 @@ func (r *router) connect(
 	)
 	if err != nil {
 		// Connection failed, remove the placeholder that was added in selectOne.
-		r.rebalancer.connManager.selectOneFailed(cn.hash, cn.uuid)
+		r.rebalancer.connManager.cancelSelection(cn)
 		// Only Route-selected session connects feed back into the breaker, and
 		// only timeout/overload-like failures should be classified as
 		// temporarily unhealthy. Hard dial failures (ECONNREFUSED, etc.) keep
@@ -605,7 +616,7 @@ func (r *router) connect(
 	if err != nil {
 		_ = sc.Close()
 		// Handshake failed, remove the placeholder that was added in selectOne.
-		r.rebalancer.connManager.selectOneFailed(cn.hash, cn.uuid)
+		r.rebalancer.connManager.cancelSelection(cn)
 		if accountHealth && isTimeoutErr(err) {
 			// A handshake timeout (most commonly an overloaded CN stuck on
 			// login/session creation) marks the CN temporarily unhealthy.

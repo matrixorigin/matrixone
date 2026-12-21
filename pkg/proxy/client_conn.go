@@ -1173,6 +1173,7 @@ skipConnCache:
 			return nil, err
 		}
 		// We have to set connection ID after cn is returned.
+		cn.loadUser = c.clientInfo.username
 		cn.connID = c.connID
 
 		// Set the salt value of cn server.
@@ -1204,6 +1205,9 @@ skipConnCache:
 			)
 		}
 		if err != nil {
+			if cn.reservation != nil {
+				cn.reservation.cancelSelection(cn)
+			}
 			if cause := operationContextCause(ctx); cause != nil {
 				return nil, cause
 			}

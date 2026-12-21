@@ -102,7 +102,13 @@ func newProxyHandler(
 
 	// Create the MO cluster. It starts private background tasks immediately, so
 	// keep local ownership until the complete handler has been constructed.
-	mc := clusterservice.NewMOCluster(cfg.UUID, haKeeperClient, cfg.Cluster.RefreshInterval.Duration)
+	clusterClient := haKeeperClient
+	var resources *resourceClient
+	if cfg.resourceAwareEnabled() {
+		resources = &resourceClient{ProxyHAKeeperClient: haKeeperClient}
+		clusterClient = resources
+	}
+	mc := clusterservice.NewMOCluster(cfg.UUID, clusterClient, cfg.Cluster.RefreshInterval.Duration)
 	constructed := false
 	var pluginClient *rpcPlugin
 	var queryClient client.QueryClient
@@ -137,6 +143,9 @@ func newProxyHandler(
 		withRebalancerInterval(cfg.RebalanceInterval.Duration),
 		withRebalancerTolerance(cfg.RebalanceTolerance),
 	)
+	if cfg.loadAwareEnabled() {
+		opts = append(opts, withLoadBalancing(resources))
+	}
 	if cfg.RebalanceDisabled {
 		opts = append(opts, withRebalancerDisabled())
 	}
