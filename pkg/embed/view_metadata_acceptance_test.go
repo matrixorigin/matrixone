@@ -16,6 +16,7 @@ package embed
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -65,16 +66,32 @@ func TestViewMetadataMatchesSelectAfterSourceDDL(t *testing.T) {
 			"select column_name, column_type from information_schema.columns where table_schema = 'app' and table_name = 'v_nested' order by ordinal_position")
 		require.Equal(t, descCols, nestedCols)
 
-		// 4. SELECT * from v_star and metadata agree on the frozen star columns (a, b) with updated type varchar(50).
+		// 4. SELECT from v, v_nested, and v_star must report the post-DDL column definitions
+		// (matching DESC / SHOW COLUMNS / information_schema.COLUMNS) and read values wider than varchar(10).
 		starCols := queryTwoCols(t, tenantDB,
 			"select column_name, column_type from information_schema.columns where table_schema = 'app' and table_name = 'v_star' order by ordinal_position")
 		require.Equal(t, [][2]string{{"a", "int"}, {"b", "varchar(50)"}}, starCols)
 
+		const wideVal = "hello_wider_than_original_varchar10"
+		mustExecAcceptance(t, tenantDB, fmt.Sprintf("insert into app.t (a, b) values (2, '%s')", wideVal))
+
+		for i, viewName := range []string{"app.v", "app.v_nested", "app.v_star"} {
+			selectProtoCols := querySelectProtoColumnTypes(t, tenantDB, "select * from "+viewName+" order by a")
+			require.Equal(t, [][2]string{{"a", "int"}, {"b", "varchar"}}, selectProtoCols,
+				"SELECT protocol column metadata for %s must match post-DDL column names and types", viewName)
+
+			ctasTable := fmt.Sprintf("app.ctas_check_%d", i)
+			mustExecAcceptance(t, tenantDB, fmt.Sprintf("create table %s as select * from %s", ctasTable, viewName))
+			ctasCols := queryTwoCols(t, tenantDB, "desc "+ctasTable)
+			require.Equal(t, descCols, ctasCols,
+				"SELECT derived column definitions for %s must match post-DDL metadata (including varchar(50) width)", viewName)
+		}
+
 		var a int
 		var b string
-		require.NoError(t, tenantDB.QueryRow("select * from app.v_star").Scan(&a, &b))
-		require.Equal(t, 1, a)
-		require.Equal(t, "hello", b)
+		require.NoError(t, tenantDB.QueryRow("select * from app.v_star where a = 2").Scan(&a, &b))
+		require.Equal(t, 2, a)
+		require.Equal(t, wideVal, b)
 
 		// 5. Uncommitted view in explicit transaction is visible to DESC before COMMIT.
 		tx, err := tenantDB.Begin()
@@ -193,12 +210,9 @@ func runStandaloneEmbedAcceptance(t *testing.T, fn func(t *testing.T, port int))
 	require.NoError(t, CloseBaseClusterTests())
 	require.NoError(t, CloseSingleCNBaseClusterTests())
 	// Use a short temp dir prefix so CN unix socket paths stay within macOS's
-	// 104-byte sockaddr_un limit, and remove it after the cluster closes.
+	// 104-byte sockaddr_un limit, and remove it only after cluster close completes.
 	dataPath, err := os.MkdirTemp("", "mo-vm-")
 	require.NoError(t, err)
-	defer func() {
-		require.NoError(t, os.RemoveAll(dataPath))
-	}()
 
 	cluster, err := NewCluster(
 		WithTesting(),
@@ -208,9 +222,18 @@ func runStandaloneEmbedAcceptance(t *testing.T, fn func(t *testing.T, port int))
 			c.options.dataPath = dataPath
 		},
 	)
-	require.NoError(t, err)
+	if err != nil {
+		if cluster == nil || closeComplete(cluster, err) {
+			err = errors.Join(err, os.RemoveAll(dataPath))
+		}
+		require.NoError(t, err)
+	}
 	defer func() {
-		require.NoError(t, cluster.Close())
+		closeErr := cluster.Close()
+		if closeComplete(cluster, closeErr) {
+			closeErr = errors.Join(closeErr, os.RemoveAll(dataPath))
+		}
+		require.NoError(t, closeErr)
 	}()
 	require.NoError(t, cluster.Start())
 
@@ -232,6 +255,24 @@ func mustExecAcceptance(t *testing.T, db *sql.DB, query string) {
 	t.Helper()
 	_, err := db.Exec(query)
 	require.NoError(t, err, query)
+}
+
+func querySelectProtoColumnTypes(t *testing.T, db *sql.DB, query string) [][2]string {
+	t.Helper()
+	rows, err := db.Query(query)
+	require.NoError(t, err, query)
+	defer rows.Close()
+
+	colTypes, err := rows.ColumnTypes()
+	require.NoError(t, err)
+	out := make([][2]string, 0, len(colTypes))
+	for _, ct := range colTypes {
+		out = append(out, [2]string{ct.Name(), strings.ToLower(ct.DatabaseTypeName())})
+	}
+	for rows.Next() {
+	}
+	require.NoError(t, rows.Err())
+	return out
 }
 
 func queryTwoCols(t *testing.T, db *sql.DB, query string) [][2]string {
