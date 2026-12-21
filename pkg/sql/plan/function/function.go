@@ -343,6 +343,9 @@ func GetAggFunctionNameByID(overloadID int64) string {
 func DeduceNotNullable(overloadID int64, args []*plan.Expr) bool {
 	fid, _ := DecodeOverloadID(overloadID & DistinctMask)
 	switch fid {
+	case DATABASE:
+		// DATABASE and its SCHEMA alias can observe an unset default database.
+		return false
 	case DIV, INTEGER_DIV, MOD:
 		// A zero divisor produces NULL even when both operands are NOT NULL.
 		// STRICT describes NULL-input propagation, not a non-NULL output proof.
