@@ -69,8 +69,6 @@ func TestShuffleStagesOnlyWhenProducersShareALane(t *testing.T) {
 		limit := arg.ctr.stageFlushBytes + arg.ctr.stageWriteBytes
 		require.LessOrEqual(t, int(tc.holders)*limit, stageProducerBytes)
 		require.GreaterOrEqual(t, limit, stageMinBytes)
-		require.LessOrEqual(t, int(tc.holders)*arg.ctr.stageMaxColumns, stageProducerVectors)
-		require.Positive(t, arg.ctr.stageMaxColumns)
 		arg.freeStages(testutil.NewProcess(t))
 	}
 }
@@ -290,7 +288,6 @@ func TestStagedShuffleKeepsConstantColumnsShared(t *testing.T) {
 		bat.Vecs = append(bat.Vecs, value)
 		return &repeatChild{MockOperator: colexec.NewMockOperator(), bat: bat, times: times}
 	})
-	require.False(t, w.args[0].canStage(w.children[0].bat))
 	var mu sync.Mutex
 	rows, maxArea := 0, 0
 	errs := w.consume(t, func(_ int, bat *batch.Batch) {
@@ -464,24 +461,24 @@ func TestClosingBucketDuringStageWaitKeepsOtherBuckets(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 }
 
-// A wide batch would need a stage vector per column and bucket; it is written
-// directly instead.
+// Staging copies each column once more, so a batch wider than
+// stageMaxColumns is written directly: its copy would cost more than the
+// bucket lock it saves.
 func TestStageSkipsWideBatches(t *testing.T) {
 	mp := mpool.MustNewZero()
 	proc := testutil.NewProcessWithMPool(t, "", mp)
 	defer proc.Free()
 	arg := stagingShuffle(t, 32, proc)
 	defer arg.ctr.shufflePool.abort(mp)
-	require.Equal(t, stageProducerVectors/32, arg.ctr.stageMaxColumns)
 
 	keys := make([]int64, 2)
-	for _, cols := range []int{arg.ctr.stageMaxColumns, arg.ctr.stageMaxColumns + 1} {
+	for _, cols := range []int{stageMaxColumns, stageMaxColumns + 1} {
 		bat := batch.NewWithSize(cols)
 		for c := range cols {
 			bat.Vecs[c] = testutil.NewInt64Vector(len(keys), types.T_int64.ToType(), mp, false, nil, keys)
 		}
 		bat.SetRowCount(len(keys))
-		require.Equal(t, cols <= arg.ctr.stageMaxColumns, arg.canStage(bat), "cols %d", cols)
+		require.Equal(t, cols <= stageMaxColumns, arg.canStage(bat), "cols %d", cols)
 		bat.Clean(mp)
 	}
 }
@@ -562,6 +559,16 @@ func TestStageAdmitsFixedWidthOnly(t *testing.T) {
 	fixed := newKeyBatch(mp, []int64{1, 2})
 	defer fixed.Clean(mp)
 	require.True(t, arg.canStage(fixed))
+
+	// A constant column, fixed-width too, is written directly.
+	constant, err := vector.NewConstFixed(types.T_int64.ToType(), int64(7), 2, mp)
+	require.NoError(t, err)
+	withConst := batch.NewWithSize(2)
+	withConst.Vecs[0] = testutil.NewInt64Vector(2, types.T_int64.ToType(), mp, false, nil, []int64{1, 2})
+	withConst.Vecs[1] = constant
+	withConst.SetRowCount(2)
+	defer withConst.Clean(mp)
+	require.False(t, arg.canStage(withConst))
 
 	text := batch.NewWithSize(2)
 	text.Vecs[0] = testutil.NewInt64Vector(1, types.T_int64.ToType(), mp, false, nil, []int64{1})

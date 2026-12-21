@@ -194,9 +194,9 @@ func BenchmarkFixedBucketShuffleUnderScan(b *testing.B) {
 		// One producer with input, whole batches to another bucket: the lock
 		// is not contended, so staging only adds a copy.
 		{rowsPerBlock: 25, blocks: 32768, solo: true},
-		// One row per bucket at dop 32, at and past the widest staged batch.
-		{rowsPerBlock: 32, blocks: 2048, cols: 8, scanWork: 33 * time.Microsecond},
-		{rowsPerBlock: 32, blocks: 2048, cols: 9, scanWork: 33 * time.Microsecond},
+		// One row per bucket at dop 32, at and past the widest staged batch (4).
+		{rowsPerBlock: 32, blocks: 2048, cols: 4, scanWork: 33 * time.Microsecond},
+		{rowsPerBlock: 32, blocks: 2048, cols: 5, scanWork: 33 * time.Microsecond},
 		{rowsPerBlock: 32, blocks: 2048, cols: 64, scanWork: 33 * time.Microsecond},
 		{rowsPerBlock: 128, blocks: 8192, scanWork: 33 * time.Microsecond},
 		{rowsPerBlock: 512, blocks: 4096, scanWork: 33 * time.Microsecond},

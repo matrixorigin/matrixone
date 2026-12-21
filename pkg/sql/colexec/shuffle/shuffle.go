@@ -508,33 +508,26 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 	}
 }
 
-// Staging limits. A stage takes only a small write: fewer than
-// stageWriteRows rows of at most 1/stageWritesPerLock of the stage's byte
-// limit, so a stage written for its size holds several writes. A larger
-// write already amortizes its bucket lock, and staging it would only copy it
-// twice, so it goes to the pool directly. A stage is written once it could
-// not take another small write within stageRows rows or its byte limit. The
-// byte limit is a producer's stageProducerBytes shared by its buckets, at
-// most stageBytes; below stageMinBytes staging stays off. So the stages of a
-// pool hold at most stageProducerBytes of rows per producer (4 MiB at 32
-// producers) between writes. A written stage keeps its vectors' capacity for
-// the next rows only up to twice its limit (each varlen column keeps its own
-// peak, so capacity can outgrow the rows); beyond that it is freed. So
-// staging holds at most twice stageProducerBytes per producer, counted in the
-// shuffle's memory. A bucket lock now moves tens to hundreds of rows where it
-// moved a few.
+// Staging limits. A stage takes only a small write of a narrow, fixed-width
+// batch: at most stageMaxColumns columns, fewer than stageWriteRows rows, and
+// at most 1/stageWritesPerLock of the stage's byte limit. Staging copies each
+// column once more, so a wider or larger write would cost more than the
+// bucket lock it saves; it goes to the pool directly. A stage is written once
+// it could not take another small write within stageRows rows or its byte
+// limit. The byte limit is a producer's stageProducerBytes shared by its
+// buckets, at most stageBytes; below stageMinBytes staging stays off. So the
+// stages of a pool hold at most stageProducerBytes of rows per producer (4 MiB
+// at 32 producers), and a written stage keeps at most twice its limit in
+// capacity, counted in the shuffle's memory. A bucket lock now moves tens to
+// hundreds of rows where it moved a few.
 const (
+	stageMaxColumns    = 4
 	stageWritesPerLock = 8
 	stageWriteRows     = 64
 	stageRows          = 256
 	stageBytes         = 16 << 10
 	stageMinBytes      = 2 << 10
 	stageProducerBytes = 128 << 10
-	// stageProducerVectors bounds the vectors of a producer's stages: one per
-	// column and bucket. Each is an object to build and a copy per write, so
-	// a wide row would cost more to stage than its bucket lock; such a batch
-	// is written directly. 256 allows 8 columns at 32 buckets.
-	stageProducerVectors = 256
 )
 
 // initStages turns staging on when the pool's producers share one write lane
@@ -549,11 +542,10 @@ func (shuffle *Shuffle) initStages() {
 	}
 	buckets := len(sp.batchSets)
 	limit := min(stageBytes, stageProducerBytes/buckets)
-	if limit < stageMinBytes || stageProducerVectors/buckets < 1 {
+	if limit < stageMinBytes {
 		return
 	}
 	shuffle.ctr.stages = make([]*batch.Batch, buckets)
-	shuffle.ctr.stageMaxColumns = stageProducerVectors / buckets
 	shuffle.ctr.stageAllocated = make([]int64, buckets)
 	shuffle.ctr.stageFlushRows = min(tail, stageRows) - stageWriteRows
 	shuffle.ctr.stageLimit = limit
@@ -569,7 +561,7 @@ func (shuffle *Shuffle) initStages() {
 // would expand the shared value once per row. A batch with a selection is
 // not compacted. Both are written directly, as before staging.
 func (shuffle *Shuffle) canStage(bat *batch.Batch) bool {
-	if shuffle.ctr.stages == nil || bat.HasSelection() || len(bat.Vecs) > shuffle.ctr.stageMaxColumns {
+	if shuffle.ctr.stages == nil || bat.HasSelection() || len(bat.Vecs) > stageMaxColumns {
 		return false
 	}
 	for _, vec := range bat.Vecs {

@@ -153,8 +153,6 @@ type container struct {
 	stageWriteBytes int
 	// stageLimit is a stage's byte limit.
 	stageLimit int
-	// stageMaxColumns is the widest batch that is staged.
-	stageMaxColumns int
 	// stageAllocated is each stage's allocation as last noted; stagedMemory
 	// is their sum, and stagedCounted the part counted in the pool's memory.
 	stageAllocated []int64
