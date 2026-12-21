@@ -16,6 +16,8 @@ package hashjoin
 
 import (
 	"slices"
+
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -476,16 +478,23 @@ func TestShuffleFullOuterSpillTracksBuildMatchesWithoutRightOrientation(t *testi
 	require.Nil(t, buildResult.Batch)
 
 	resultRows := 0
+	var bitmaps []*bitmap.Bitmap // each spilled bucket gets its own
 	for {
 		result, err := vm.Exec(tc.arg, tc.proc)
 		require.NoError(t, err)
 		if result.Batch != nil {
 			resultRows += result.Batch.RowCount()
 		}
+		if m := tc.arg.ctr.rightRowsMatched; m != nil && !slices.Contains(bitmaps, m) {
+			bitmaps = append(bitmaps, m)
+			// The bitmap counts against the statement's memory.
+			require.Same(t, tc.arg.allocationAccount, m.MPool().ViewAccount())
+		}
 		if result.Status == vm.ExecStop {
 			break
 		}
 	}
+	require.Greater(t, len(bitmaps), 1, "the bitmaps of the spilled buckets")
 
 	// Half of each side overlaps: left-only + matched + right-only.
 	require.Equal(t, rows+rows/2, resultRows)
