@@ -44,4 +44,10 @@ select cid,
        (select count(*) from docs where match(body) against('ready') and docs.id >= cat.cid) as c
 from cat order by cid;
 
+-- #35522: an outer row without a match returns NULL, not the projected constant.
+create table outer_ids(id bigint primary key);
+insert into outer_ids values (1), (4), (5);
+select o.id, (select 5 from docs where match(body) against('ready') and docs.id = o.id) as v from outer_ids o order by o.id;
+select o.id, (select if(o.id = 2, docs.id, 0) from docs where match(body) against('ready') and docs.id = o.id) as v from outer_ids o order by o.id;
+
 drop database fulltext_scalar_subquery;

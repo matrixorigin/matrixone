@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -754,4 +755,126 @@ func TestUniqueDiagnosticsSurviveOptimizerRewrites(t *testing.T) {
 			require.Equal(t, int32(0), consumer.Children[0], "without the consumer the PK LEFT JOIN is removable")
 		})
 	}
+}
+
+// A SINGLE join returns NULL for the subquery's columns when an outer row has no
+// match. An expression that can turn NULL into a value must stay below the join,
+// or an unmatched row gets that value instead of NULL (#35522).
+func TestSingleJoinKeepsComputedProjectionBelow(t *testing.T) {
+	const from = `from tpch.region r join tpch.supplier s on r.r_regionkey = s.s_suppkey
+		where r.r_regionkey = n.n_regionkey) as v from tpch.nation n`
+	const fromTable = `from tpch.region r where r.r_regionkey = n.n_regionkey) as v from tpch.nation n`
+	tests := []struct {
+		name   string
+		sql    string
+		inline bool
+	}{
+		{name: "literal over a join", sql: "select n.n_nationkey, (select 5 " + from},
+		{name: "null-tolerant expression over a join", sql: "select n.n_nationkey, (select coalesce(r.r_name, 'x') " + from},
+		{name: "null-tolerant expression over a table", sql: "select n.n_nationkey, (select coalesce(r.r_name, 'x') " + fromTable},
+		{name: "null-tolerant argument", sql: "select n.n_nationkey, (select coalesce(r.r_regionkey, 1) + 1 " + fromTable},
+		// NULL + 1 is NULL. Below the join it would also run for the inner
+		// rows that match nothing, and could overflow there.
+		{name: "null-propagating expression", inline: true, sql: "select n.n_nationkey, (select r.r_regionkey + 1 " + fromTable},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
+			require.NoError(t, err)
+			query := logicPlan.GetQuery()
+			root := query.Nodes[query.Steps[len(query.Steps)-1]]
+			require.Equal(t, plan.Node_PROJECT, root.NodeType)
+			if test.inline {
+				require.NotNil(t, root.ProjectList[1].GetF(), "the expression runs on matched rows only")
+				return
+			}
+
+			// Follow the subquery's value from the result down to the join.
+			node, pos := root, int32(1)
+			for node.NodeType != plan.Node_JOIN {
+				col := node.ProjectList[pos].GetCol()
+				require.NotNil(t, col, "%s computes the value above the SINGLE join", node.NodeType)
+				node, pos = query.Nodes[node.Children[col.RelPos]], col.ColPos
+			}
+			require.Equal(t, plan.Node_SINGLE, node.JoinType)
+			col := node.ProjectList[pos].GetCol()
+			require.NotNil(t, col)
+			require.True(t, nodeNullExtendsChild(node, int(col.RelPos)))
+		})
+	}
+}
+
+// A right-sided SINGLE join has its children swapped when the last pass runs, so
+// the null-extended input is child 0.
+func TestSingleJoinProjectionFollowsNullExtendedChild(t *testing.T) {
+	for _, rightJoin := range []bool{false, true} {
+		t.Run(fmt.Sprintf("right=%v", rightJoin), func(t *testing.T) {
+			outer := &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 11}}}
+			inner := &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 12}}}
+			join := &plan.Node{NodeId: 6, NodeType: plan.Node_JOIN, JoinType: plan.Node_SINGLE, Children: []int32{2, 5}}
+			if rightJoin {
+				join.IsRightJoin = true
+				join.Children = []int32{5, 2}
+			}
+			project := func(id, child, tag int32) *plan.Node {
+				return &plan.Node{NodeId: id, NodeType: plan.Node_PROJECT, BindingTags: []int32{tag}, Children: []int32{child},
+					ProjectList: []*plan.Expr{newSubqueryBoolConst(true)}}
+			}
+			builder := &QueryBuilder{qry: &plan.Query{Nodes: []*plan.Node{
+				{NodeId: 0, NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{1}},
+				{NodeId: 1, NodeType: plan.Node_FILTER, Children: []int32{0}},
+				project(2, 1, 11),
+				{NodeId: 3, NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{2}},
+				{NodeId: 4, NodeType: plan.Node_FILTER, Children: []int32{3}},
+				project(5, 4, 12),
+				join,
+				{NodeId: 7, NodeType: plan.Node_PROJECT, BindingTags: []int32{13}, Children: []int32{6}, ProjectList: []*plan.Expr{outer, inner}},
+			}}}
+			refs := make(map[[2]int32]int)
+			builder.countColRefs(7, refs)
+			builder.removeSimpleProjections(7, plan.Node_UNKNOWN, false, refs)
+
+			want := []int32{1, 5}
+			if rightJoin {
+				want = []int32{5, 1}
+			}
+			require.Equal(t, want, join.Children, "only the projection of the null-extended child stays")
+			top := builder.qry.Nodes[7].ProjectList
+			require.NotNil(t, top[0].GetLit())
+			require.NotNil(t, top[1].GetCol())
+		})
+	}
+}
+
+// The match marker of a lifted correlated projection must stay below the join too:
+// above it, the marker is always true and the CASE cannot tell a missing row.
+func TestSingleJoinKeepsMatchMarkerBelow(t *testing.T) {
+	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+		select n.n_nationkey, (select if(n.n_nationkey = 1, r.r_regionkey, 0)
+			from tpch.region r join tpch.supplier s on r.r_regionkey = s.s_suppkey
+			where r.r_regionkey = n.n_regionkey) as v
+		from tpch.nation n`)
+	require.NoError(t, err)
+
+	cases := 0
+	var visit func(expr *plan.Expr)
+	visit = func(expr *plan.Expr) {
+		fn := expr.GetF()
+		if fn == nil {
+			return
+		}
+		if fn.Func.ObjName == "case" {
+			cases++
+			require.Nil(t, fn.Args[0].GetLit(), "the match marker is a constant")
+		}
+		for _, arg := range fn.Args {
+			visit(arg)
+		}
+	}
+	for _, node := range logicPlan.GetQuery().Nodes {
+		for _, expr := range node.ProjectList {
+			visit(expr)
+		}
+	}
+	require.NotZero(t, cases)
 }

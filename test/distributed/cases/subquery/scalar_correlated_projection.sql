@@ -168,6 +168,27 @@ select p.id, (with x as (select max(c.v) as m from child_agg c where c.corr_key 
 from parent_agg p order by p.id;
 
 -- @case
+-- @desc:issue #35522 - an unmatched outer row returns NULL, not the projected constant
+-- @label:bvt
+create table null_ext_a (id bigint primary key, n bigint);
+create table null_ext_b (id bigint primary key);
+create table null_ext_o (id bigint primary key);
+insert into null_ext_a values (1, 10), (2, null), (3, 30);
+insert into null_ext_b values (1), (2);
+insert into null_ext_o values (1), (2), (3), (4);
+select o.id, (select 5 from null_ext_a a join null_ext_b b on a.id = b.id where a.id = o.id) as v from null_ext_o o order by o.id;
+select o.id, (select coalesce(a.n, 7) from null_ext_a a join null_ext_b b on a.id = b.id where a.id = o.id) as v from null_ext_o o order by o.id;
+-- A NULL-tolerant expression over one table must not be evaluated above the join either.
+select o.id, (select coalesce(a.n, 7) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
+-- The match marker of a lifted correlated projection stays below the join.
+select o.id, (select if(o.id = 1, a.id, 0) from null_ext_a a join null_ext_b b on a.id = b.id where a.id = o.id) as v from null_ext_o o order by o.id;
+-- The filter must see the NULL.
+select o.id from null_ext_o o where (select 5 from null_ext_a a join null_ext_b b on a.id = b.id where a.id = o.id) is null order by o.id;
+-- No outer row selects the smallest id, so the subtraction must not run for it.
+insert into null_ext_a values (-9223372036854775808, 0);
+select o.id, (select a.id - 1 from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
+
+-- @case
 -- @desc:ONLY_FULL_GROUP_BY allows inner HAVING to reference an ungrouped outer row
 -- @label:bvt
 set @@sql_mode = 'ONLY_FULL_GROUP_BY';
