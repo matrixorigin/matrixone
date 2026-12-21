@@ -87,7 +87,9 @@ set @stbl = (select index_table_name from mo_catalog.mo_indexes
                     where relname='t' and reldatabase='cagra_f16_cdc')
       and name='ix' and algo_table_type='cagra_index');
 set @q = concat('select distinct tag from `', @stbl, '` order by tag');
-prepare s from @q; execute s; deallocate prepare s;
+prepare s from @q;
+execute s;
+deallocate prepare s;
 
 -- Row count: 10 initial + 5 inserts (100,105,300,700,800) - 2 deletes
 -- (105,3) = 13. Confirms id=3 and id=105 are gone.
