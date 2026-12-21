@@ -260,6 +260,7 @@ func dictCompactCodes(vec *vector.Vector, table *[256]uint32, mul uint32) bool {
 	if vec.HasNull() {
 		return false
 	}
+	// typeswitch:partial only one-rune keys have a compact code; wider runes take the hash path
 	switch vec.GetType().Oid {
 	case types.T_rune1:
 		for c, r := range vector.DictFixedEntries[types.Rune1](vec) {
