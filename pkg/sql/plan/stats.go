@@ -1351,7 +1351,7 @@ func estimateScanFilterBlockSelectivity(expr *plan.Expr, tableDef *plan.TableDef
 	col := extractColRefInFilter(expr)
 	pruning = estimateColumnBlockSelectivity(expr, tableDef, s, col)
 	fn := expr.GetF().GetFunc().GetObjName()
-	if pruning >= 1 || fn != "and" && fn != "or" {
+	if pruning >= 1 || fn != "and" && fn != "or" && fn != "between" && fn != "in_range" {
 		return pruning, pruning
 	}
 	if col == nil || tableDef == nil || col.ColPos < 0 || int(col.ColPos) >= len(tableDef.Cols) {
