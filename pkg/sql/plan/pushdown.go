@@ -1250,6 +1250,13 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 				cantPushdown = append(cantPushdown, filter)
 				continue
 			}
+			// Set operands use positional references. Substitution must not
+			// copy an allocation into a filter as well as its projection.
+			if replaceColRefsIntroducesVolatile(filter, -1, leftChild.ProjectList) ||
+				replaceColRefsIntroducesVolatile(filter, -1, rightChild.ProjectList) {
+				cantPushdown = append(cantPushdown, filter)
+				continue
+			}
 			left, right := filter, filter
 			if fullTextProjectsMatch(leftChild.ProjectList) {
 				left = fullTextProjectedScoreAsBool(builder.GetContext(), DeepCopyExpr(filter), -1, leftChild.ProjectList)
@@ -1300,6 +1307,13 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		}
 		projectTag := node.BindingTags[0]
 
+		// A reader belongs to this query block even when it does not
+		// reference a projected column. Keep its conjunction together:
+		// a sibling predicate might otherwise prune required allocations.
+		if builder.filtersObserveSequence(nodeID, filters) {
+			cantPushdown = append(cantPushdown, filters...)
+			filters = nil
+		}
 		projectsMatch := fullTextProjectsMatch(node.ProjectList)
 		for _, filter := range filters {
 			if projectsMatch {

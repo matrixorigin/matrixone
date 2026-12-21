@@ -3148,6 +3148,83 @@ func TestCompileShuffleGroupKeepsNormalShuffleAcrossCNsAtDopOne(t *testing.T) {
 		result[0].PreScopes[0].RootOp.GetOperatorBase().GetChildren(0))
 }
 
+// Remote CNs rebuild the session without coordinator-only state such as
+// FOUND_ROWS(), so a group that needs the coordinator must not place its
+// owners on other CNs after ensureCoordinatorOnlyFunctions merged its input.
+func TestCompileShuffleGroupKeepsCoordinatorOnlyGroupOnCoordinator(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		place func(t *testing.T, c *Compile, agg *plan.Node)
+		local bool
+	}{
+		{name: "plain group keeps the distributed shuffle", place: func(*testing.T, *Compile, *plan.Node) {}},
+		{name: "aggregate argument", local: true, place: func(t *testing.T, c *Compile, agg *plan.Node) {
+			foundRows, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, "found_rows", nil)
+			require.NoError(t, err)
+			maxFn, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, "max", []*plan.Expr{foundRows})
+			require.NoError(t, err)
+			agg.AggList = []*plan.Expr{maxFn}
+		}},
+		{name: "grouping key", local: true, place: func(t *testing.T, c *Compile, agg *plan.Node) {
+			foundRows, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, "found_rows", nil)
+			require.NoError(t, err)
+			agg.GroupBy = append(agg.GroupBy, foundRows)
+		}},
+		// compileProjection and compileRestrict move these to the coordinator
+		// after the group, so the owners keep the distributed shuffle.
+		{name: "projection after the group", place: func(t *testing.T, c *Compile, agg *plan.Node) {
+			foundRows, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, "found_rows", nil)
+			require.NoError(t, err)
+			agg.ProjectList = []*plan.Expr{plan2.DeepCopyExpr(agg.GroupBy[0]), foundRows}
+		}},
+		{name: "having after the group", place: func(t *testing.T, c *Compile, agg *plan.Node) {
+			foundRows, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, "found_rows", nil)
+			require.NoError(t, err)
+			zero := plan2.MakePlan2Int64ConstExprWithType(0)
+			positive, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, ">", []*plan.Expr{foundRows, zero})
+			require.NoError(t, err)
+			agg.FilterList = []*plan.Expr{positive}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCompileForShuffleGroupTest(t)
+			c.addr = "cn-1:6001"
+			c.execType = plan2.ExecTypeAP_MULTICN
+			c.cnList = engine.Nodes{
+				{Id: "cn-1", Addr: "cn-1:6001", Mcpu: 4},
+				{Id: "cn-2", Addr: "cn-2:6001", Mcpu: 4},
+			}
+			aggNode, nodes := newShuffleGroupTestNodes(4)
+			tc.place(t, c, aggNode)
+			scope := newShuffleGroupInputScope(t, 1)
+			scope.NodeInfo = c.cnList[1]
+			scope.NodeInfo.Mcpu = 1
+
+			inputs := c.ensureCoordinatorOnlyFunctions(aggNode, []*Scope{scope})
+			result := c.compileShuffleGroup(aggNode, inputs, nodes)
+
+			owners := map[string]int{}
+			all := requireConnectedScopes(t, result)
+			require.Contains(t, all, scope, "the input must stay attached below the owners")
+			for _, s := range all {
+				if g, ok := s.RootOp.(*group.Group); ok && g.NeedEval {
+					owners[s.NodeInfo.Addr]++
+				}
+			}
+			if !tc.local {
+				require.Len(t, owners, 2,
+					"a group without coordinator-only functions keeps one owner per CN")
+				return
+			}
+			require.Equal(t, map[string]int{c.addr: int(aggNode.Stats.Dop)}, owners,
+				"every aggregate owner runs on the coordinator, which keeps the DOP")
+			for _, s := range result {
+				require.Equal(t, c.addr, s.NodeInfo.Addr)
+			}
+		})
+	}
+}
+
 func TestCompileShuffleGroupSupportsOrderedGroupConcat(t *testing.T) {
 	c := newCompileForShuffleGroupTest(t)
 	c.proc.SetResolveVariableFunc(func(name string, system, global bool) (interface{}, error) {
@@ -3559,6 +3636,107 @@ func TestCompileShuffleJoinDistributesSinkScanHashbuild(t *testing.T) {
 					require.True(t, checkPipelineStandaloneExecutableAtRemote(scope),
 						"the remote CN bucket group must own every local receiver targeted by its dispatch")
 				}
+			}
+		})
+	}
+}
+
+// A join whose ON list needs the coordinator must not shuffle its inputs back
+// out to the query workers after ensureCoordinatorOnlyFunctions merged them.
+func TestCompileJoinKeepsCoordinatorOnlyJoinOnCoordinator(t *testing.T) {
+	for _, tc := range []struct {
+		dop             int32
+		coordinatorOnly bool
+		lazyProbe       bool
+		lazyBuild       bool
+	}{{2, false, false, false}, {2, true, false, false}, {1, true, false, false},
+		{1, true, true, false}, {1, true, false, true}} {
+		dop, coordinatorOnly, lazyProbe, lazyBuild := tc.dop, tc.coordinatorOnly, tc.lazyProbe, tc.lazyBuild
+		t.Run(fmt.Sprintf("dop %d coordinator only %v lazy probe %v lazy build %v",
+			dop, coordinatorOnly, lazyProbe, lazyBuild), func(t *testing.T) {
+			workers := engine.Nodes{
+				{Id: "cn-1", Addr: "cn-1:6001", Mcpu: int(dop)},
+				{Id: "cn-2", Addr: "cn-2:6001", Mcpu: int(dop)},
+			}
+			c := newCompileForShuffleJoinTest(t, workers)
+			c.execType = plan2.ExecTypeAP_MULTICN
+			node := newShuffleJoinTestNode(dop)
+			node.Stats.HashmapStats.ShuffleMethod = plan.ShuffleMethod_Normal
+			if coordinatorOnly {
+				foundRows, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, "found_rows", nil)
+				require.NoError(t, err)
+				zero := plan2.MakePlan2Int64ConstExprWithType(0)
+				positive, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, ">", []*plan.Expr{foundRows, zero})
+				require.NoError(t, err)
+				node.OnList = append(node.OnList, positive)
+			}
+			left := &plan.Node{Stats: &plan.Stats{Dop: dop}}
+			right := &plan.Node{Stats: &plan.Stats{Dop: dop}}
+			probe := c.ensureCoordinatorOnlyFunctions(node,
+				[]*Scope{newShuffleJoinTestScope(t, workers[1], 1)})
+			if lazyProbe {
+				// A LIMIT over UNION ALL starts only its own branches.
+				probe[0].LazyPreScopes = true
+			}
+			probePreScopes := len(probe[0].PreScopes)
+			build := c.ensureCoordinatorOnlyFunctions(node,
+				[]*Scope{newShuffleJoinTestScope(t, workers[1], 1)})
+			// A lazy build owner is started by the join itself.
+			build[0].LazyPreScopes = lazyBuild
+
+			result := c.compileJoin(node, left, right, probe, build)
+
+			joinCNs := map[string]bool{}
+			shuffleBuilds := 0
+			for _, s := range requireConnectedScopes(t, result) {
+				if s.RootOp == nil {
+					continue
+				}
+				switch s.RootOp.OpType() {
+				case vm.HashJoin:
+					joinCNs[s.NodeInfo.Addr] = true
+				case vm.HashBuild:
+					if s.RootOp.(*hashbuild.HashBuild).IsShuffle {
+						shuffleBuilds++
+					}
+				}
+			}
+			require.Equal(t, int(dop)*len(joinCNs), shuffleBuilds,
+				"each bucket keeps a shuffle build, which can spill")
+			var shuffles []*shuffle.Shuffle
+			var collect func(vm.Operator)
+			collect = func(op vm.Operator) {
+				if sh, ok := op.(*shuffle.Shuffle); ok {
+					shuffles = append(shuffles, sh)
+				}
+				for _, child := range op.GetOperatorBase().Children {
+					collect(child)
+				}
+			}
+			for _, s := range requireConnectedScopes(t, result) {
+				if s.RootOp != nil {
+					collect(s.RootOp)
+				}
+			}
+			require.NotEmpty(t, shuffles)
+			for _, sh := range shuffles {
+				require.Equal(t, int32(int(dop)*len(joinCNs)), sh.BucketNum,
+					"every shuffle bucket must have a join owner")
+			}
+			if !coordinatorOnly {
+				require.Len(t, joinCNs, 2, "an ordinary join keeps its shuffle across CNs")
+				return
+			}
+			require.Equal(t, map[string]bool{c.addr: true}, joinCNs,
+				"every join owner must run on the coordinator")
+			require.True(t, node.Stats.HashmapStats.Shuffle,
+				"the plan keeps its shuffle; only the placement changes")
+			if lazyProbe {
+				require.Len(t, probe[0].PreScopes, probePreScopes,
+					"a lazy UNION ALL owner must not receive the build it never starts")
+			} else if dop == 1 {
+				require.False(t, scopesContainOperator(result, vm.Dispatch),
+					"inputs that already match the DOP keep the local shuffle")
 			}
 		})
 	}
