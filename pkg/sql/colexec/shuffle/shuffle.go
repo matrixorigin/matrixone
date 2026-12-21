@@ -409,6 +409,11 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 		if shuffle.ctr.pendingBat == nil && shuffle.ctr.stages != nil {
 			shuffle.takeStagedBatch(proc)
 		}
+		if shuffle.ctr.pendingBat != nil && shuffle.ctr.stages != nil {
+			// A wait for space can end because a consumer closed its bucket.
+			shuffle.releaseClosedStages(proc)
+			shuffle.syncStagedMemory()
+		}
 		if shuffle.ctr.pendingBat != nil {
 			start := time.Now()
 			done, waiter, err := shuffle.flushPending(proc)
@@ -428,7 +433,7 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 				continue
 			}
 			if shuffle.ctr.stages != nil {
-				shuffle.stageWritten()
+				shuffle.stageWritten(proc)
 			}
 			continue
 		}
@@ -499,16 +504,20 @@ func (shuffle *Shuffle) runLocalProducer(proc *process.Process) {
 }
 
 // Staging limits. A stage takes only a small write: fewer than
-// stageWriteRows rows of at most a quarter of the stage's byte limit. A larger
+// stageWriteRows rows of at most 1/stageWritesPerLock of the stage's byte
+// limit, so a bucket lock moves at least that many writes. A larger
 // write already amortizes its bucket lock, and staging it would only copy it
 // twice, so it goes to the pool directly. A stage is written once it could
 // not take another small write within stageRows rows or its byte limit. The
 // byte limit is a producer's stageProducerBytes shared by its buckets, at
 // most stageBytes; below stageMinBytes staging stays off. So the stages of a
 // pool hold at most stageProducerBytes of rows per producer (4 MiB at 32
-// producers), and about twice that in vector capacity, while a bucket lock
-// moves tens to hundreds of rows where it moved a few.
+// producers) between writes. A written stage keeps its vectors' capacity for
+// the next rows only up to twice its limit (each varlen column keeps its own
+// peak, so capacity can outgrow the rows); beyond that it is freed. A bucket
+// lock now moves tens to hundreds of rows where it moved a few.
 const (
+	stageWritesPerLock = 8
 	stageWriteRows     = 64
 	stageRows          = 256
 	stageBytes         = 16 << 10
@@ -534,8 +543,9 @@ func (shuffle *Shuffle) initStages() {
 	shuffle.ctr.stages = make([]*batch.Batch, buckets)
 	shuffle.ctr.stageAllocated = make([]int64, buckets)
 	shuffle.ctr.stageFlushRows = min(tail, stageRows) - stageWriteRows
-	shuffle.ctr.stageWriteBytes = limit / 4
-	shuffle.ctr.stageFlushBytes = limit - limit/4
+	shuffle.ctr.stageLimit = limit
+	shuffle.ctr.stageWriteBytes = limit / stageWritesPerLock
+	shuffle.ctr.stageFlushBytes = limit - limit/stageWritesPerLock
 	shuffle.ctr.stageWriting = -1
 }
 
@@ -574,23 +584,36 @@ func stageWriteSize(bat *batch.Batch, sels []int64, rows, limit int) int {
 			if sels != nil {
 				row = int(sels[i])
 			}
-			size += len(vec.GetBytesAt(row))
+			// A NULL row's descriptor may be stale; the copy skips it too.
+			if !vec.IsNull(uint64(row)) {
+				size += len(vec.GetBytesAt(row))
+			}
 		}
 	}
 	return size
 }
 
 // releaseClosedStages frees the stages of buckets whose consumers have
-// closed, before the producer stages or writes more. A closed bucket takes no
-// more rows, so its staged rows and capacity have no use.
+// closed, before the producer stages or writes more, a stage that is the
+// pending write included. A closed bucket takes no more rows, so its staged
+// rows and capacity have no use.
 func (shuffle *Shuffle) releaseClosedStages(proc *process.Process) {
 	sp := shuffle.ctr.shufflePool
 	for bucket, stage := range shuffle.ctr.stages {
-		if stage != nil && sp.bucketClosed(bucket) {
-			stage.Clean(proc.Mp())
-			shuffle.ctr.stages[bucket] = nil
-			shuffle.noteStage(bucket)
+		if stage == nil || !sp.bucketClosed(bucket) {
+			continue
 		}
+		if bucket == shuffle.ctr.stageWriting {
+			// The pending write is this stage: drop it, unwritten.
+			shuffle.ctr.stageWriting = -1
+			shuffle.ctr.pendingBat = nil
+			shuffle.ctr.pendingPosition = 0
+			shuffle.ctr.pendingOffset = 0
+			shuffle.ctr.pendingWholeBucket = false
+		}
+		stage.Clean(proc.Mp())
+		shuffle.ctr.stages[bucket] = nil
+		shuffle.noteStage(bucket)
 	}
 }
 
@@ -705,12 +728,23 @@ func (shuffle *Shuffle) takeStagedBatch(proc *process.Process) {
 }
 
 // stageWritten empties the stage just written, keeping its vectors' capacity
-// for the bucket's next rows.
-func (shuffle *Shuffle) stageWritten() {
-	if bucket := shuffle.ctr.stageWriting; bucket >= 0 {
-		shuffle.ctr.stageWriting = -1
-		shuffle.ctr.stages[bucket].CleanOnlyData()
+// for the bucket's next rows, or frees it when that capacity is more than
+// twice the stage's limit.
+func (shuffle *Shuffle) stageWritten(proc *process.Process) {
+	bucket := shuffle.ctr.stageWriting
+	if bucket < 0 {
+		return
 	}
+	shuffle.ctr.stageWriting = -1
+	stage := shuffle.ctr.stages[bucket]
+	if stage.Allocated() > 2*shuffle.ctr.stageLimit {
+		stage.Clean(proc.Mp())
+		shuffle.ctr.stages[bucket] = nil
+	} else {
+		stage.CleanOnlyData()
+	}
+	shuffle.noteStage(bucket)
+	shuffle.syncStagedMemory()
 }
 
 // noteStage records the stage of bucket's current allocation, for

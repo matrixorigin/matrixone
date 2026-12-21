@@ -359,3 +359,101 @@ func TestStagedShuffleKeepsConstantColumnsShared(t *testing.T) {
 	require.LessOrEqual(t, maxArea, bucketNum*times*valueLen)
 	w.close(t, false, nil)
 }
+
+// A NULL varlen row may keep a stale descriptor whose bytes are gone; the
+// copy skips it, and so must a write's measure.
+func TestStageWriteSizeSkipsNullRows(t *testing.T) {
+	mp := mpool.MustNewZero()
+	vec := vector.NewVec(types.T_varchar.ToType(), mp)
+	defer vec.Free(mp)
+	require.NoError(t, vector.AppendBytes(vec, make([]byte, 64), false, mp))
+	vec.CleanOnlyData()
+	src := vector.NewVec(types.T_varchar.ToType(), mp)
+	defer src.Free(mp)
+	require.NoError(t, vector.AppendBytes(src, nil, true, mp))
+	require.NoError(t, vector.AppendBytes(src, []byte("y"), false, mp))
+	require.NoError(t, vec.Union(src, []int64{0, 1}, mp))
+	dup, err := vec.Dup(mp)
+	require.NoError(t, err)
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = dup
+	bat.SetRowCount(2)
+	defer bat.Clean(mp)
+
+	typeSize := types.T_varchar.ToType().TypeSize()
+	require.Equal(t, 2*typeSize+1, stageWriteSize(bat, nil, 2, 1<<20))
+	require.Equal(t, 2*typeSize+1, stageWriteSize(bat, []int64{0, 1}, 2, 1<<20))
+}
+
+// Each varlen column keeps its own peak capacity, so wide values that move
+// from column to column can grow a stage far past its rows. A written stage
+// keeps at most twice its limit.
+func TestWrittenStageKeepsBoundedCapacity(t *testing.T) {
+	const cols = 12
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithMPool(t, "", mp)
+	defer proc.Free()
+	arg := stagingShuffle(t, 8, proc)
+	defer arg.ctr.shufflePool.abort(mp)
+	defer arg.freeStages(proc)
+
+	wide := arg.ctr.stageWriteBytes - cols*types.T_varchar.ToType().TypeSize()
+	for round := range 4 * cols {
+		bat := batch.NewWithSize(cols)
+		for c := range cols {
+			bat.Vecs[c] = vector.NewVec(types.T_varchar.ToType(), mp)
+			value := []byte{}
+			if c == round/4 {
+				value = make([]byte, wide)
+			}
+			require.NoError(t, vector.AppendBytes(bat.Vecs[c], value, false, mp))
+		}
+		bat.SetRowCount(1)
+		staged, err := arg.stageRows(1, bat, nil, proc)
+		bat.Clean(mp)
+		require.NoError(t, err)
+		require.True(t, staged)
+		if round%4 == 3 {
+			arg.ctr.stageWriting = 1
+			arg.stageWritten(proc)
+			if stage := arg.ctr.stages[1]; stage != nil {
+				require.LessOrEqual(t, stage.Allocated(), 2*arg.ctr.stageLimit)
+			}
+		}
+	}
+}
+
+// A stage that is the pending write is dropped, not written, once its bucket
+// closes, as a wait for pool space can end because of that close.
+func TestPendingStageOfClosedBucketIsDropped(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithMPool(t, "", mp)
+	defer proc.Free()
+	arg := stagingShuffle(t, 8, proc)
+	sp := arg.ctr.shufflePool
+	defer sp.abort(mp)
+
+	small := newKeyBatch(mp, make([]int64, 10))
+	defer small.Clean(mp)
+	for _, bucket := range []int{1, 2} {
+		staged, err := arg.stageRows(bucket, small, nil, proc)
+		require.NoError(t, err)
+		require.True(t, staged)
+	}
+	arg.ctr.stageDrain = true
+	arg.takeStagedBatch(proc)
+	require.Equal(t, 1, arg.ctr.stageWriting)
+	require.Same(t, arg.ctr.stages[1], arg.ctr.pendingBat)
+
+	sp.closeConsumer(1, mp)
+	arg.releaseClosedStages(proc)
+	arg.syncStagedMemory()
+	require.Nil(t, arg.ctr.pendingBat)
+	require.Equal(t, -1, arg.ctr.stageWriting)
+	require.Nil(t, arg.ctr.stages[1])
+	require.NotNil(t, arg.ctr.stages[2])
+	require.Equal(t, arg.ctr.stagedMemory, sp.current.Load())
+
+	arg.freeStages(proc)
+	require.Zero(t, sp.current.Load())
+}
