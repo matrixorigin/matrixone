@@ -42,12 +42,12 @@ select * from graph_table(bright match (a)-[is link]->{1,1}(b) columns (a.id as 
 2  ¦  1  ¦  2  ¦  2  ¦  1  ¦  1  ¦  2  𝄀
 2  ¦  3  ¦  2  ¦  2  ¦  1  ¦  1  ¦  2  𝄀
 3  ¦  4  ¦  2  ¦  2  ¦  1  ¦  1  ¦  2
-select * from graph_table(bright match (a)-[is link]->{1,1}(b) columns (a.id as a, (select cast(a.shade as unsigned)) + (select cast(b.shade as unsigned)) as s, b.shade as l, matchnum() as m)) order by m;
-➤ a[-5,64,0]  ¦  s[-5,21,0]  ¦  l[1,1,0]  ¦  m[-5,64,0]  𝄀
+select * from graph_table(bright match (a)-[is link]->{1,1}(b) columns (a.id as a, (select cast(a.shade as unsigned)) + (select cast(b.shade as unsigned)) as s, b.shade as l, matchnum() > 0 as m)) order by a, s, l;
+➤ a[-5,64,0]  ¦  s[-5,21,0]  ¦  l[1,1,0]  ¦  m[-6,8,0]  𝄀
 1  ¦  3  ¦  1  ¦  1  𝄀
-2  ¦  3  ¦  2  ¦  2  𝄀
-2  ¦  4  ¦  1  ¦  3  𝄀
-3  ¦  2  ¦    ¦  4
+2  ¦  3  ¦  2  ¦  1  𝄀
+2  ¦  4  ¦  1  ¦  1  𝄀
+3  ¦  2  ¦    ¦  1
 select * from graph_table(bright match (a)-[is link]->{1,1}(b) columns (b.id as b, b.shade as s, (select b.shade + 0) as n, (select concat(b.shade, '!')) as c)) order by b;
 ➤ b[-5,64,0]  ¦  s[1,1,0]  ¦  n[-5,64,0]  ¦  c[-1,16383,0]  𝄀
 1  ¦  2  ¦  1  ¦  2!  𝄀

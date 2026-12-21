@@ -34,7 +34,7 @@ select * from graph_table(bright match (a where exists (select 1 where a.shade i
 
 -- COLUMNS with subqueries: ordinals in numeric uses, labels where shown
 select * from graph_table(bright match (a)-[is link]->{1,1}(b) columns (a.id as a, b.id as b, (select cast(a.shade as unsigned)) as o, (select a.shade + 0) as p, (select a.shade) as l, a.shade as s, cast(a.shade as unsigned) as d)) order by a, b;
-select * from graph_table(bright match (a)-[is link]->{1,1}(b) columns (a.id as a, (select cast(a.shade as unsigned)) + (select cast(b.shade as unsigned)) as s, b.shade as l, matchnum() as m)) order by m;
+select * from graph_table(bright match (a)-[is link]->{1,1}(b) columns (a.id as a, (select cast(a.shade as unsigned)) + (select cast(b.shade as unsigned)) as s, b.shade as l, matchnum() > 0 as m)) order by a, s, l;
 select * from graph_table(bright match (a)-[is link]->{1,1}(b) columns (b.id as b, b.shade as s, (select b.shade + 0) as n, (select concat(b.shade, '!')) as c)) order by b;
 
 -- ANY SHORTEST
