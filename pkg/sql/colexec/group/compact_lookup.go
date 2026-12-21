@@ -33,6 +33,9 @@ type compactGroupLookup struct {
 	codes    []uint32
 	inserted [hashmap.UnitLimit]uint8
 	eligible bool
+	// dictCodes maps each dictionary entry of the two DICT key columns of
+	// the batch being read to its part of the compact code.
+	dictCodes [2][256]uint32
 }
 
 func compactGroupExpressions(exprs []*plan.Expr) bool {
@@ -124,7 +127,7 @@ func (ctr *container) previewCompactGroups(vecs []*vector.Vector, start, count i
 	}
 	clear(lookup.codes[:count])
 	for col, vec := range vecs {
-		if !compactColumnCodes(vec, start, lookup.codes[:count], col == 0) {
+		if !compactColumnCodes(vec, start, lookup.codes[:count], col == 0, &lookup.dictCodes[col]) {
 			return groupInsertPreview{}, false, nil
 		}
 	}
@@ -144,6 +147,11 @@ func (ctr *container) previewCompactGroups(vecs []*vector.Vector, start, count i
 // Keep the tuple loop out of the shared dispatcher so its extra live values
 // do not enlarge the stack/register requirements of one-column lookups.
 func (lookup *compactGroupLookup) previewFlatTuple(vecs []*vector.Vector, start, count int) (groupInsertPreview, bool, error) {
+	if vecs[0].IsDict() && vecs[1].IsDict() {
+		if preview, ok, handled := lookup.previewDictTuple(vecs, start, count); handled {
+			return preview, ok, nil
+		}
+	}
 	left, _ := vector.MustVarlenaRawData(vecs[0])
 	right, _ := vector.MustVarlenaRawData(vecs[1])
 	allHit := true
@@ -177,6 +185,11 @@ func (lookup *compactGroupLookup) previewFlatTuple(vecs []*vector.Vector, start,
 // code makes a code that is masked into range and invalidates the whole
 // chunk once the pass is over, so nothing it computed is used.
 func (lookup *compactGroupLookup) previewRuneTuple(vecs []*vector.Vector, start, count int) (groupInsertPreview, bool, error) {
+	if vecs[0].IsDict() && vecs[1].IsDict() {
+		if preview, ok, handled := lookup.previewDictTuple(vecs, start, count); handled {
+			return preview, ok, nil
+		}
+	}
 	left := vector.MustFixedColNoTypeCheck[types.Rune1](vecs[0])[start : start+count]
 	right := vector.MustFixedColNoTypeCheck[types.Rune1](vecs[1])[start : start+count]
 	codes, values, ids := lookup.codes[:count], lookup.values[:count], lookup.ids
@@ -207,10 +220,86 @@ func (lookup *compactGroupLookup) previewRuneTuple(vecs []*vector.Vector, start,
 	return groupInsertPreview{values: values, inserted: lookup.inserted[:count], existingOnly: true}, true, nil
 }
 
+// previewDictTuple is previewFlatTuple and previewRuneTuple for two
+// NULL-free DICT key columns of one of their types, read through their
+// dictionaries: each entry's compact code is computed once, so a row costs
+// two table loads. handled is false, and nothing is written, when a column
+// has NULLs or an entry has no compact code; the caller then reads the rows.
+func (lookup *compactGroupLookup) previewDictTuple(vecs []*vector.Vector, start, count int) (preview groupInsertPreview, ok, handled bool) {
+	left, right := &lookup.dictCodes[0], &lookup.dictCodes[1]
+	if !dictCompactCodes(vecs[0], left, compactCharDomain) || !dictCompactCodes(vecs[1], right, 1) {
+		return groupInsertPreview{}, false, false
+	}
+	lc := vecs[0].DictCodes()[start : start+count]
+	rc := vecs[1].DictCodes()[start : start+count]
+	codes, values, ids := lookup.codes[:count], lookup.values[:count], lookup.ids
+	rc = rc[:len(lc)]
+	codes = codes[:len(lc)]
+	values = values[:len(lc)]
+	missed := false
+	for i := range lc {
+		code := left[lc[i]] + right[rc[i]]
+		codes[i] = code
+		id := ids[code]
+		values[i] = id
+		missed = missed || id == 0
+	}
+	lookup.eligible = true
+	if missed {
+		return groupInsertPreview{}, false, true
+	}
+	return groupInsertPreview{values: values, inserted: lookup.inserted[:count], existingOnly: true}, true, true
+}
+
+// dictCompactCodes sets table[c] to the compact code, times mul, of entry c
+// of vec, a DICT Rune1 or CHAR vector, the code previewRuneTuple or
+// previewFlatTuple gives its value. It reports false when vec has NULLs or
+// an entry has no compact code. Codes past the dictionary keep whatever they
+// held: a NULL-free DICT vector has none.
+func dictCompactCodes(vec *vector.Vector, table *[256]uint32, mul uint32) bool {
+	if vec.HasNull() {
+		return false
+	}
+	switch vec.GetType().Oid {
+	case types.T_rune1:
+		for c, r := range vector.DictFixedEntries[types.Rune1](vec) {
+			code := uint32(r[0] + 1)
+			if code >= compactCharDomain-1 {
+				return false
+			}
+			table[c] = code * mul
+		}
+	case types.T_char:
+		entries, _ := vector.DictVarlenaEntries(vec)
+		for c := range entries {
+			code, ok := compactInlineCharCode(&entries[c])
+			if !ok {
+				return false
+			}
+			table[c] = code * mul
+		}
+	default:
+		return false
+	}
+	return true
+}
+
 // compactColumnCodes sets codes (first column) or appends to them (second
 // column) the compact codes of the rows of vec from start. It returns false
 // when a row has no compact code.
-func compactColumnCodes(vec *vector.Vector, start int, codes []uint32, first bool) bool {
+func compactColumnCodes(vec *vector.Vector, start int, codes []uint32, first bool, dict *[256]uint32) bool {
+	if vec.IsDict() && dictCompactCodes(vec, dict, 1) {
+		// Read through the dictionary: each entry's code is computed once.
+		rows := vec.DictCodes()[start : start+len(codes)]
+		for i, c := range rows {
+			if first {
+				codes[i] = dict[c]
+			} else {
+				codes[i] = codes[i]*compactCharDomain + dict[c]
+			}
+		}
+		return true
+	}
 	if vec.GetType().Oid == types.T_rune1 {
 		// A Rune1 holds one slot: its code point, or RuneFill (-1) for the
 		// empty string. Adding one codes them as compactInlineCharCode
