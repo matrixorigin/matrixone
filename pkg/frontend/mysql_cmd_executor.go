@@ -4955,10 +4955,10 @@ func executeStmtWithWorkspace(ses FeSession,
 	case *tree.RollbackTransaction:
 		execCtx.txnOpt.byRollback = true
 		return nil
-	case *tree.SavePoint, *tree.ReleaseSavePoint:
-		return nil
-	case *tree.RollbackToSavePoint:
-		return moerr.NewInternalError(execCtx.reqCtx, "savepoint has not been implemented yet. please rollback the transaction.")
+	case *tree.SavePoint, *tree.ReleaseSavePoint, *tree.RollbackToSavePoint:
+		// Control statements have no new workspace entry to finish or undo.
+		finishTxn = false
+		return th.handleSavepoint(execCtx)
 	}
 
 	//in session migration, the txn forced to be autocommit.

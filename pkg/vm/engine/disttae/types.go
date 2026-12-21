@@ -449,7 +449,8 @@ type Transaction struct {
 	//current statement id
 	statementID int
 	//offsets of the txn.writes for statements in a txn.
-	offsets []int
+	offsets    []int
+	savepoints []workspaceSavepoint
 
 	transfer struct {
 		lastTransferred types.TS
