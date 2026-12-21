@@ -39,6 +39,11 @@ type localLockTableProxy struct {
 		holders              map[string]*sharedOps // key: row
 		currentHolder        map[string][]byte
 		pendingRemoteHolders map[string][]byte // nil value means a pending last-holder unlock
+		// cachedTxnEntries tracks every proxy registration, including entries
+		// waiting for the leader RPC. The count is keyed by transaction ID so
+		// route decisions do not scan unrelated rows or transactions.
+		cachedTxnEntries map[string]int
+		cachedEntries    int
 	}
 }
 
@@ -67,6 +72,7 @@ func newLockTableProxy(
 	lp.mu.holders = make(map[string]*sharedOps)
 	lp.mu.currentHolder = make(map[string][]byte)
 	lp.mu.pendingRemoteHolders = make(map[string][]byte)
+	lp.mu.cachedTxnEntries = make(map[string]int)
 	return lp
 }
 
@@ -183,7 +189,7 @@ func (lp *localLockTableProxy) lock(
 	}
 	v, ok := lp.mu.holders[key]
 	if !ok {
-		v = &sharedOps{proxy: lp}
+		v = &sharedOps{proxy: lp, key: key}
 		lp.mu.holders[key] = v
 	}
 
@@ -364,6 +370,7 @@ func (lp *localLockTableProxy) detachCachedGrants(
 	rows := keys.slice()
 	defer rows.unref()
 	var detached []string
+	var directDetached []string
 	var settled []string
 	canDetach := true
 	rows.iter(func(row []byte) bool {
@@ -381,6 +388,15 @@ func (lp *localLockTableProxy) detachCachedGrants(
 					detached = append(detached, key)
 					return true
 				}
+				if replacement != nil && lp.isRemoteHolderLocked(key, txn.txnID) &&
+					lp.allDirectOwnerHoldersLocked(v, txn, bind) {
+					// The owner already holds every surviving reader directly.
+					// Drop this representative's cache registration and let its
+					// owner request wait for those direct readers. No cache-only
+					// survivor may be detached this way.
+					directDetached = append(directDetached, key)
+					return true
+				}
 				if replacement != nil && !lp.isRemoteHolderLocked(key, txn.txnID) &&
 					h.hasProxyOwnerKey(bind.Table, key) {
 					settled = append(settled, key)
@@ -396,7 +412,16 @@ func (lp *localLockTableProxy) detachCachedGrants(
 		return false
 	}
 	for _, key := range detached {
+		if v := lp.mu.holders[key]; v != nil {
+			v.remove(txn)
+		}
 		delete(lp.mu.holders, key)
+		delete(lp.mu.currentHolder, key)
+	}
+	for _, key := range directDetached {
+		if v := lp.mu.holders[key]; v != nil {
+			v.remove(txn)
+		}
 		delete(lp.mu.currentHolder, key)
 	}
 	for _, key := range settled {
@@ -452,12 +477,25 @@ func (lp *localLockTableProxy) hasCachedGrant(txn *activeTxn, rows [][]byte, gra
 func (lp *localLockTableProxy) hasAnyCachedGrant(txn *activeTxn) bool {
 	lp.mu.RLock()
 	defer lp.mu.RUnlock()
-	for _, v := range lp.mu.holders {
-		if _, held := v.lastExcept(txn); held {
-			return true
+	own := lp.mu.cachedTxnEntries[string(txn.txnID)]
+	return lp.mu.cachedEntries > own
+}
+
+// allDirectOwnerHoldersLocked reports whether every cache survivor has a
+// confirmed direct owner grant for this row. The proxy mutex must be held.
+func (lp *localLockTableProxy) allDirectOwnerHoldersLocked(
+	ops *sharedOps, representative *activeTxn, bind pb.LockTable,
+) bool {
+	for _, survivor := range ops.txns {
+		if survivor == representative {
+			continue
+		}
+		h := survivor.lockHolders[bind.Group]
+		if !h.hasProxyOwnerKey(bind.Table, ops.key) {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 func (lp *localLockTableProxy) unlock(
@@ -684,16 +722,42 @@ func (lp *localLockTableProxy) getBind() pb.LockTable {
 }
 
 func (lp *localLockTableProxy) close(reason closeReason) {
+	lp.mu.Lock()
+	// Keep holder state for transactions that still need to release the
+	// original proxy, but retire the transaction membership index with the
+	// table. No later route decision may observe stale cache entries.
+	clear(lp.mu.cachedTxnEntries)
+	lp.mu.cachedEntries = 0
+	lp.mu.Unlock()
 	lp.remote.close(reason)
 }
 
 var errSharedLockRetry = moerr.NewTxnNeedRetryNoCtx()
+
+func (lp *localLockTableProxy) addCachedRegistrationLocked(txn *activeTxn) {
+	txnID := string(txn.txnID)
+	lp.mu.cachedTxnEntries[txnID]++
+	lp.mu.cachedEntries++
+}
+
+func (lp *localLockTableProxy) removeCachedRegistrationLocked(txn *activeTxn) {
+	txnID := string(txn.txnID)
+	if count := lp.mu.cachedTxnEntries[txnID]; count > 0 {
+		if count == 1 {
+			delete(lp.mu.cachedTxnEntries, txnID)
+		} else {
+			lp.mu.cachedTxnEntries[txnID] = count - 1
+		}
+		lp.mu.cachedEntries--
+	}
+}
 
 type sharedOps struct {
 	// Published before the leader refreshes the binding. Followers can check
 	// admission without taking the leader's transaction mutex.
 	rejected atomic.Bool
 	proxy    *localLockTableProxy
+	key      string
 	result   pb.Result
 	txns     []*activeTxn
 	waiters  []*waiter
@@ -745,6 +809,8 @@ func (s *sharedOps) done(r pb.Result, err error, logger *log.MOLogger) {
 		if retain {
 			s.txns[kept] = s.txns[idx]
 			kept++
+		} else if s.proxy != nil {
+			s.proxy.removeCachedRegistrationLocked(s.txns[idx])
 		}
 		s.waiters[idx] = nil
 	}
@@ -836,6 +902,9 @@ func (s *sharedOps) add(
 
 	s.txns = append(s.txns, txn)
 	s.waiters = append(s.waiters, w)
+	if s.proxy != nil {
+		s.proxy.addCachedRegistrationLocked(txn)
+	}
 	return w
 }
 
@@ -852,6 +921,9 @@ func (s *sharedOps) remove(txn *activeTxn) bool {
 			newWaiters = append(newWaiters, s.waiters[idx])
 		} else {
 			found = true
+			if s.proxy != nil {
+				s.proxy.removeCachedRegistrationLocked(txn)
+			}
 		}
 	}
 	clear(s.txns[len(newTxns):])
@@ -881,6 +953,9 @@ func (s *sharedOps) rollbackRegistration(txn *activeTxn, representative bool) bo
 }
 
 func (s *sharedOps) removeAt(i int) {
+	if s.proxy != nil {
+		s.proxy.removeCachedRegistrationLocked(s.txns[i])
+	}
 	s.txns = slices.Delete(s.txns, i, i+1)
 	s.waiters = slices.Delete(s.waiters, i, i+1)
 	s.pruneOwnerAttempts()
