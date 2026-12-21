@@ -94,7 +94,7 @@ func (ag *aggState) insertFixedArg(mp *mpool.MPool, group uint16, value uint64) 
 	if ag.argCnt[group] == math.MaxUint32 {
 		return mpool.ErrAllocationAllocatorLimit
 	}
-	duplicate, err := ag.distinctIndex.prepare(mp, group, value)
+	duplicate, err := ag.distinctIndex.add(mp, group, value)
 	if duplicate {
 		return arenaskl.ErrRecordExists
 	}
@@ -114,7 +114,7 @@ func (ag *aggState) insertFixedArg(mp *mpool.MPool, group uint16, value uint64) 
 		}
 		return err
 	}
-	return ag.distinctIndex.insert(group, value)
+	return nil
 }
 
 // ensureArgCapacity relocates before Add can poison Arena.Size on failure.

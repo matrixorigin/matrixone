@@ -38,14 +38,78 @@ const (
 	distinctFixedIndexEmptyGroup      = math.MaxUint16
 )
 
+// 2^27 is the largest power of two of uint64 values that fits in a
+// single MPool allocation. Keep the original flat layout up to this
+// point. Beyond it, a logical column spans equal-sized MPool pages.
+const distinctMaxPageSize = 1 << 27
+
+type distinctColumn[T uint64 | int32 | uint16] struct {
+	first []T
+	rest  [][]T
+	size  int
+}
+
+func makeDistinctColumn[T uint64 | int32 | uint16](mp *mpool.MPool, n, pageSize int) (distinctColumn[T], error) {
+	var c distinctColumn[T]
+	if pageSize == 0 {
+		pageSize = distinctMaxPageSize
+	}
+	if n <= 0 || n&(n-1) != 0 || pageSize < 0 || pageSize&(pageSize-1) != 0 {
+		return c, mpool.ErrAllocationAccountInvalid
+	}
+	first, err := mpool.MakeSlice[T](min(n, pageSize), mp, true)
+	if err != nil {
+		return c, err
+	}
+	c.first = first
+	c.size = n
+	if n > pageSize {
+		c.rest = make([][]T, n/pageSize-1)
+		for i := range c.rest {
+			c.rest[i], err = mpool.MakeSlice[T](pageSize, mp, true)
+			if err != nil {
+				c.free(mp)
+				return c, err
+			}
+		}
+	}
+	return c, nil
+}
+
+func (c *distinctColumn[T]) at(i int) *T {
+	if uint(i) < uint(len(c.first)) {
+		return &c.first[i]
+	}
+	pageSize := uint(len(c.first))
+	return &c.rest[uint(i)/pageSize-1][uint(i)%pageSize]
+}
+
+func (c *distinctColumn[T]) copyFrom(src *distinctColumn[T]) {
+	copy(c.first, src.first)
+	for i, page := range src.rest {
+		copy(c.rest[i], page)
+	}
+}
+
+func (c *distinctColumn[T]) free(mp *mpool.MPool) {
+	mpool.FreeSlice(mp, c.first)
+	for _, page := range c.rest {
+		mpool.FreeSlice(mp, page)
+	}
+	*c = distinctColumn[T]{}
+}
+
 type distinctFixedIndex struct {
-	slotKeys   []uint64
-	slotGroups []uint16
+	slotKeys   distinctColumn[uint64]
+	slotGroups distinctColumn[uint16]
 	groupHead  []int32
-	logKeys    []uint64
-	logNext    []int32
+	logKeys    distinctColumn[uint64]
+	logNext    distinctColumn[int32]
 	count      uint32
 	groupLimit int
+	// Zero uses the allocator limit. Tests use smaller powers of two to
+	// exercise rehashing and partial allocation failures without GiB of RAM.
+	pageSize int
 }
 
 func distinctFixedIndexWidth(
@@ -95,56 +159,45 @@ func distinctFixedHash(group uint64, key uint64) uint64 {
 	return x ^ (x >> 31)
 }
 
-func (index *distinctFixedIndex) lookup(group uint16, key uint64) bool {
-	if index == nil || len(index.slotKeys) == 0 ||
-		len(index.slotKeys) != len(index.slotGroups) {
-		return false
-	}
-	mask := uint64(len(index.slotKeys) - 1)
-	for probes, slot := 0, distinctFixedHash(uint64(group), key)&mask; probes < len(index.slotGroups); probes, slot = probes+1, (slot+1)&mask {
-		storedGroup := index.slotGroups[slot]
-		if storedGroup == distinctFixedIndexEmptyGroup {
-			return false
+// find returns the matching slot or the first empty slot. A healthy table
+// always has free space. Bound the probe even for a corrupt, full table.
+func (index *distinctFixedIndex) find(group uint16, key uint64) (int, bool) {
+	n := index.slotGroups.size
+	mask := n - 1
+	for probes, slot := 0, int(distinctFixedHash(uint64(group), key))&mask; probes < n; probes, slot = probes+1, (slot+1)&mask {
+		stored := *index.slotGroups.at(slot)
+		if stored == distinctFixedIndexEmptyGroup {
+			return slot, false
 		}
-		if storedGroup == group && index.slotKeys[slot] == key {
-			return true
+		if stored == group && *index.slotKeys.at(slot) == key {
+			return slot, true
 		}
 	}
-	// A valid index always leaves an empty slot because ensureCapacityFor keeps
-	// the load below 70%.  Treat a fully occupied/corrupt table as a miss; the
-	// subsequent insertion path returns the controlled invariant error instead
-	// of spinning forever.
-	return false
+	return -1, false
 }
 
 func (index *distinctFixedIndex) allocate(
 	mp *mpool.MPool,
 	slots int,
-) ([]uint64, []uint16, error) {
-	if slots <= 0 || slots&(slots-1) != 0 {
-		return nil, nil, mpool.ErrAllocationAccountInvalid
-	}
-	if int64(slots) > mpool.MaxAllocationSize()/8 {
-		return nil, nil, mpool.ErrAllocationAllocatorLimit
-	}
-	var (
-		keys   []uint64
-		groups []uint16
-		err    error
-	)
-	keys, err = mpool.MakeSlice[uint64](slots, mp, true)
+) (keys distinctColumn[uint64], groups distinctColumn[uint16], err error) {
+	keys, err = makeDistinctColumn[uint64](mp, slots, index.pageSize)
 	if err != nil {
-		return nil, nil, err
+		return
 	}
-	groups, err = mpool.MakeSlice[uint16](slots, mp, true)
+	groups, err = makeDistinctColumn[uint16](mp, slots, index.pageSize)
 	if err != nil {
-		mpool.FreeSlice(mp, keys)
-		return nil, nil, err
+		keys.free(mp)
+		return
 	}
-	for i := range groups {
-		groups[i] = distinctFixedIndexEmptyGroup
+	for i := range groups.first {
+		groups.first[i] = distinctFixedIndexEmptyGroup
 	}
-	return keys, groups, nil
+	for _, page := range groups.rest {
+		for i := range page {
+			page[i] = distinctFixedIndexEmptyGroup
+		}
+	}
+	return
 }
 
 func (index *distinctFixedIndex) allocateGroupHeads(
@@ -176,10 +229,10 @@ func (index *distinctFixedIndex) ensureLogCapacity(
 	mp *mpool.MPool,
 	required uint64,
 ) error {
-	if required <= uint64(cap(index.logKeys)) {
+	if required <= uint64(index.logKeys.size) {
 		return nil
 	}
-	capacity := uint64(cap(index.logKeys))
+	capacity := uint64(index.logKeys.size)
 	if capacity == 0 {
 		capacity = distinctFixedIndexInitialSlots
 	}
@@ -189,33 +242,20 @@ func (index *distinctFixedIndex) ensureLogCapacity(
 		}
 		capacity *= 2
 	}
-	if capacity > uint64(mpool.MaxAllocationSize()/8) {
-		return mpool.ErrAllocationAllocatorLimit
-	}
-	var (
-		keys []uint64
-		next []int32
-		err  error
-	)
-	keys, err = mpool.MakeSlice[uint64](int(capacity), mp, true)
+	keys, err := makeDistinctColumn[uint64](mp, int(capacity), index.pageSize)
 	if err != nil {
 		return err
 	}
-	next, err = mpool.MakeSlice[int32](int(capacity), mp, true)
+	next, err := makeDistinctColumn[int32](mp, int(capacity), index.pageSize)
 	if err != nil {
-		mpool.FreeSlice(mp, keys)
+		keys.free(mp)
 		return err
 	}
-	copy(keys, index.logKeys)
-	copy(next, index.logNext)
-	oldKeys, oldNext := index.logKeys, index.logNext
+	keys.copyFrom(&index.logKeys)
+	next.copyFrom(&index.logNext)
+	index.logKeys.free(mp)
+	index.logNext.free(mp)
 	index.logKeys, index.logNext = keys, next
-	if cap(oldKeys) > 0 {
-		mpool.FreeSlice(mp, oldKeys)
-	}
-	if cap(oldNext) > 0 {
-		mpool.FreeSlice(mp, oldNext)
-	}
 	return nil
 }
 
@@ -223,34 +263,18 @@ func (index *distinctFixedIndex) free(mp *mpool.MPool) {
 	if index == nil {
 		return
 	}
-	if cap(index.slotKeys) > 0 {
-		mpool.FreeSlice(mp, index.slotKeys)
-	}
-	if cap(index.slotGroups) > 0 {
-		mpool.FreeSlice(mp, index.slotGroups)
-	}
-	if cap(index.groupHead) > 0 {
-		mpool.FreeSlice(mp, index.groupHead)
-	}
-	if cap(index.logKeys) > 0 {
-		mpool.FreeSlice(mp, index.logKeys)
-	}
-	if cap(index.logNext) > 0 {
-		mpool.FreeSlice(mp, index.logNext)
-	}
-	index.slotKeys = nil
-	index.slotGroups = nil
-	index.groupHead = nil
-	index.logKeys = nil
-	index.logNext = nil
-	index.count = 0
-	index.groupLimit = 0
+	index.slotKeys.free(mp)
+	index.slotGroups.free(mp)
+	mpool.FreeSlice(mp, index.groupHead)
+	index.logKeys.free(mp)
+	index.logNext.free(mp)
+	*index = distinctFixedIndex{}
 }
 
 func (index *distinctFixedIndex) grow(
 	mp *mpool.MPool,
 ) error {
-	oldSlots := len(index.slotKeys)
+	oldSlots := index.slotKeys.size
 	if oldSlots == 0 {
 		initial := distinctFixedIndexInitialSlots
 		if index.groupLimit > 0 && index.groupLimit < 64 {
@@ -261,8 +285,8 @@ func (index *distinctFixedIndex) grow(
 			return err
 		}
 		if err = index.allocateGroupHeads(mp); err != nil {
-			mpool.FreeSlice(mp, newKeys)
-			mpool.FreeSlice(mp, newGroups)
+			newKeys.free(mp)
+			newGroups.free(mp)
 			return err
 		}
 		index.slotKeys = newKeys
@@ -276,28 +300,24 @@ func (index *distinctFixedIndex) grow(
 	if err != nil {
 		return err
 	}
-	mask := uint64(len(newKeys) - 1)
-	for oldSlot, oldGroup := range index.slotGroups {
+	mask := newKeys.size - 1
+	for oldSlot := range oldSlots {
+		oldGroup := *index.slotGroups.at(oldSlot)
 		if oldGroup == distinctFixedIndexEmptyGroup {
 			continue
 		}
-		oldKey := index.slotKeys[oldSlot]
-		for slot := distinctFixedHash(uint64(oldGroup), oldKey) & mask; ; slot = (slot + 1) & mask {
-			if newGroups[slot] == distinctFixedIndexEmptyGroup {
-				newGroups[slot] = oldGroup
-				newKeys[slot] = oldKey
+		oldKey := *index.slotKeys.at(oldSlot)
+		for slot := int(distinctFixedHash(uint64(oldGroup), oldKey)) & mask; ; slot = (slot + 1) & mask {
+			if *newGroups.at(slot) == distinctFixedIndexEmptyGroup {
+				*newGroups.at(slot) = oldGroup
+				*newKeys.at(slot) = oldKey
 				break
 			}
 		}
 	}
-	oldKeys, oldGroups := index.slotKeys, index.slotGroups
+	index.slotKeys.free(mp)
+	index.slotGroups.free(mp)
 	index.slotKeys, index.slotGroups = newKeys, newGroups
-	if cap(oldKeys) > 0 {
-		mpool.FreeSlice(mp, oldKeys)
-	}
-	if cap(oldGroups) > 0 {
-		mpool.FreeSlice(mp, oldGroups)
-	}
 	return nil
 }
 
@@ -315,13 +335,13 @@ func (index *distinctFixedIndex) ensureCapacityFor(
 		return mpool.ErrAllocationAllocatorLimit
 	}
 	required := uint64(index.count) + extra
-	if len(index.slotKeys) == 0 {
+	if index.slotKeys.size == 0 {
 		if err := index.grow(mp); err != nil {
 			return err
 		}
 	}
 	for required*distinctFixedIndexLoadDenominator >=
-		uint64(len(index.slotKeys))*distinctFixedIndexLoadNumerator {
+		uint64(index.slotKeys.size)*distinctFixedIndexLoadNumerator {
 		if err := index.grow(mp); err != nil {
 			return err
 		}
@@ -329,47 +349,35 @@ func (index *distinctFixedIndex) ensureCapacityFor(
 	return index.ensureLogCapacity(mp, required)
 }
 
-// prepare checks for an existing key and ensures one free slot for a new key.
-// The slot is not published until insert, so a later skiplist allocation
-// failure cannot leave the acceleration index ahead of the source of truth.
-func (index *distinctFixedIndex) prepare(
-	mp *mpool.MPool,
-	group uint16,
-	key uint64,
-) (bool, error) {
-	if index.lookup(group, key) {
+// add checks for duplicates before reserving space. Reuse the probe slot
+// unless growth rehashed the table, and publish only after both the hash
+// table and the per-group log can accept the key.
+func (index *distinctFixedIndex) add(mp *mpool.MPool, group uint16, key uint64) (duplicate bool, err error) {
+	if index == nil || index.slotGroups.size != index.slotKeys.size {
+		return false, mpool.ErrAllocationAccountInvariant
+	}
+	n := index.slotKeys.size
+	slot, found := index.find(group, key)
+	if found {
 		return true, nil
 	}
 	if err := index.ensureCapacityFor(mp, 1); err != nil {
 		return false, err
 	}
+	if n != index.slotKeys.size {
+		slot, _ = index.find(group, key)
+	}
+	if slot < 0 || int(group) >= len(index.groupHead) ||
+		int(index.count) >= index.logKeys.size || index.logKeys.size != index.logNext.size {
+		return false, mpool.ErrAllocationAccountInvariant
+	}
+	*index.slotGroups.at(slot) = group
+	*index.slotKeys.at(slot) = key
+	*index.logKeys.at(int(index.count)) = key
+	*index.logNext.at(int(index.count)) = index.groupHead[group]
+	index.groupHead[group] = int32(index.count)
+	index.count++
 	return false, nil
-}
-
-func (index *distinctFixedIndex) insert(group uint16, key uint64) error {
-	if index == nil || len(index.slotKeys) == 0 ||
-		len(index.slotKeys) != len(index.slotGroups) ||
-		int(group) >= len(index.groupHead) ||
-		uint64(index.count) >= uint64(len(index.logKeys)) ||
-		len(index.logKeys) != len(index.logNext) {
-		return mpool.ErrAllocationAccountInvariant
-	}
-	mask := uint64(len(index.slotKeys) - 1)
-	for probes, slot := 0, distinctFixedHash(uint64(group), key)&mask; probes < len(index.slotGroups); probes, slot = probes+1, (slot+1)&mask {
-		if index.slotGroups[slot] == distinctFixedIndexEmptyGroup {
-			index.slotGroups[slot] = group
-			index.slotKeys[slot] = key
-			index.logKeys[index.count] = key
-			index.logNext[index.count] = index.groupHead[group]
-			index.groupHead[group] = int32(index.count)
-			index.count++
-			return nil
-		}
-		if index.slotGroups[slot] == group && index.slotKeys[slot] == key {
-			return nil
-		}
-	}
-	return mpool.ErrAllocationAccountInvariant
 }
 
 func (index *distinctFixedIndex) forEach(group uint16, fn func(uint64) error) error {
@@ -377,25 +385,25 @@ func (index *distinctFixedIndex) forEach(group uint16, fn func(uint64) error) er
 		return nil
 	}
 	if index == nil || fn == nil || int(group) >= len(index.groupHead) ||
-		len(index.logKeys) != len(index.logNext) {
+		index.logKeys.size != index.logNext.size {
 		return mpool.ErrAllocationAccountInvalid
 	}
 	visited := uint32(0)
 	if index.groupHead[group] < -1 {
 		return mpool.ErrAllocationAccountInvariant
 	}
-	for pos := index.groupHead[group]; pos >= 0; pos = index.logNext[pos] {
+	for pos := index.groupHead[group]; pos >= 0; pos = *index.logNext.at(int(pos)) {
 		if visited >= index.count {
 			return mpool.ErrAllocationAccountInvariant
 		}
 		visited++
-		if int(pos) >= len(index.logKeys) {
+		if int(pos) >= index.logKeys.size {
 			return mpool.ErrAllocationAccountInvariant
 		}
-		if index.logNext[pos] < -1 {
+		if *index.logNext.at(int(pos)) < -1 {
 			return mpool.ErrAllocationAccountInvariant
 		}
-		if err := fn(index.logKeys[pos]); err != nil {
+		if err := fn(*index.logKeys.at(int(pos))); err != nil {
 			return err
 		}
 	}
@@ -414,7 +422,7 @@ func (index *distinctFixedIndex) mergeInto(
 	if index == nil || source == nil ||
 		int(targetGroup) >= index.groupLimit ||
 		int(sourceGroup) >= source.groupLimit ||
-		len(source.logKeys) != len(source.logNext) {
+		source.logKeys.size != source.logNext.size {
 		return 0, mpool.ErrAllocationAccountInvariant
 	}
 	// An empty source has never needed to allocate its optional index columns.
@@ -427,25 +435,22 @@ func (index *distinctFixedIndex) mergeInto(
 	}
 	var added uint32
 	visited := uint32(0)
-	for pos := source.groupHead[sourceGroup]; pos >= 0; pos = source.logNext[pos] {
+	for pos := source.groupHead[sourceGroup]; pos >= 0; pos = *source.logNext.at(int(pos)) {
 		if visited >= source.count {
 			return added, mpool.ErrAllocationAccountInvariant
 		}
 		visited++
-		if int(pos) >= len(source.logKeys) {
+		if int(pos) >= source.logKeys.size {
 			return added, mpool.ErrAllocationAccountInvariant
 		}
-		value := source.logKeys[pos]
-		duplicate, err := index.prepare(
+		value := *source.logKeys.at(int(pos))
+		duplicate, err := index.add(
 			mp, targetGroup, value)
 		if err != nil {
 			return added, err
 		}
 		if duplicate {
 			continue
-		}
-		if err := index.insert(targetGroup, value); err != nil {
-			return added, err
 		}
 		added++
 	}
