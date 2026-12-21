@@ -46,6 +46,9 @@ const (
 	// one before up to 1 MiB, so that there are few allocations.
 	firstBlockWords = 512
 	lastBlockWords  = 1 << 17
+	// rowEntryBytes is the size of a row in the directories: a slice header
+	// and a block number.
+	rowEntryBytes = 24 + 4
 )
 
 // bitMatrix finds the new rows of a key of two integer columns. The values of
@@ -55,12 +58,13 @@ const (
 // of a hash table, and the integer tables that number the values stay small.
 //
 // When the matrix with its numbering would take more than half the memory of
-// packed keys for the same pairs, as with many sources of a few targets each,
-// its pairs move to packed keys, which then take all later rows. The move
-// frees the numbering first and each block of rows once it is replayed, so it
-// needs about the values and a block more than packed keys alone. Density
-// alone does not decide: a search over a few sources starts with few bits set
-// in each row.
+// packed keys for the same pairs, or the move to packed keys would hold more
+// than an eighth of it besides them, as with many sources of a few targets
+// each, its pairs move to packed keys, which then take all later rows. The
+// move frees the numbering first and each block of rows once it is replayed,
+// so it needs at most an eighth of packed keys and a block more than packed
+// keys alone. Density alone does not decide: a search over a few sources
+// starts with few bits set in each row.
 type bitMatrix struct {
 	proc    *process.Process
 	ctr     *container
@@ -166,6 +170,14 @@ func (k *bitMatrix) insert(vecs []*vector.Vector, start, n int, inserted *bitmap
 		return err
 	}
 	if count := int(k.columns[0].table.GroupCount()) + 1; count > len(k.rows) {
+		// The directories grow as GrowAnalyticSlice grows them: at least
+		// twice. Move before they do if that leaves the matrix too sparse.
+		if count > cap(k.rows) && k.sparse(0, int64(max(count, 2*cap(k.rows))-cap(k.rows))*rowEntryBytes) {
+			if err := k.convert(); err != nil {
+				return err
+			}
+			return k.packed.insert(vecs, start, n, inserted)
+		}
 		if k.rows, err = colexec.GrowAnalyticSlice(k.rows, count, k.proc, &k.ctr.directories); err != nil {
 			return err
 		}
@@ -192,7 +204,7 @@ func (k *bitMatrix) insert(vecs []*vector.Vector, start, n int, inserted *bitmap
 			inserted.Add(uint64(start + i))
 		}
 	}
-	if k.sparse(0) {
+	if k.sparse(0, 0) {
 		return k.convert()
 	}
 	return nil
@@ -212,7 +224,7 @@ func (k *bitMatrix) grow(source, word uint64) ([]uint64, error) {
 		} else {
 			block = max(block, min(2*len(k.blocks[len(k.blocks)-1]), lastBlockWords))
 		}
-		if k.sparse(int64(block)) {
+		if k.sparse(int64(block), 0) {
 			return nil, k.convert()
 		}
 		data, err := k.mp.Alloc(8*block, true)
@@ -237,11 +249,28 @@ func (k *bitMatrix) grow(source, word uint64) ([]uint64, error) {
 	return grown, nil
 }
 
-// sparse reports whether the matrix, with more words, would take more than
-// half the bytes of a table of packed keys grown for its pairs.
-func (k *bitMatrix) sparse(more int64) bool {
-	total := 8*(k.words+more) + k.overhead()
-	return total > bitMatrixFloor && uint64(total) > hashtable.StringHashMapCellBytes(uint64(k.pairs))/2
+// sparse reports whether the matrix, with more words of rows and more bytes
+// of directories, is not worth keeping: it would take more than half the bytes
+// of a table of packed keys grown for its pairs, or its move to packed keys
+// would hold more than an eighth of them besides.
+func (k *bitMatrix) sparse(words, directories int64) bool {
+	total := 8*(k.words+words) + k.overhead() + directories
+	if total <= bitMatrixFloor {
+		return false
+	}
+	packed := int64(hashtable.StringHashMapCellBytes(uint64(k.pairs)))
+	return total > packed/2 || k.moveCost()+directories > packed/8
+}
+
+// moveCost is what the move to packed keys holds besides them while it
+// replays the pairs, but for a block: the values, the directories of rows and
+// the order of the rows.
+func (k *bitMatrix) moveCost() int64 {
+	size := int64(colexec.AnalyticSliceBytes(k.rows)+colexec.AnalyticSliceBytes(k.rowBlock)) + 4*int64(len(k.rows))
+	for c := range k.columns {
+		size += 8 * int64(len(k.columns[c].values))
+	}
+	return size
 }
 
 // overhead is the size of the numbering and of the directories.

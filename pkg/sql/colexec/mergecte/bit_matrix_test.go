@@ -159,7 +159,7 @@ func (p *pairTester) add(rows [][2]int64) (int, error) {
 		return 0, err
 	}
 	if keys := p.arg.ctr.keys.(*bitMatrix); keys.packed == nil {
-		require.False(p.t, keys.sparse(0))
+		require.False(p.t, keys.sparse(0, 0))
 	}
 	return count() - before, nil
 }
@@ -481,8 +481,8 @@ func TestMergeCTEBitMatrixNeedsExactHash(t *testing.T) {
 // accountedPairs adds the pairs rows gives from 0 to n to a merge cte whose
 // account has the limit, in statement memory, with a bit matrix if allowed
 // or with packed keys. It returns whether a bit matrix moved to packed keys,
-// and the first error.
-func accountedPairs(t *testing.T, limit uint64, statement int64, matrix bool, rows func(start int64) [][2]int64, n int64) (bool, error) {
+// the number of rows kept, and the first error.
+func accountedPairs(t *testing.T, limit uint64, statement int64, matrix bool, rows func(start int64) [][2]int64, n int64) (bool, int, error) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	defer proc.Free()
 	proc.Base.Lim.Size = statement
@@ -502,6 +502,7 @@ func accountedPairs(t *testing.T, limit uint64, statement int64, matrix bool, ro
 		require.Zero(t, account.Snapshot().Used)
 	}()
 	require.NoError(t, op.Prepare(proc))
+	kept := 0
 	if !matrix {
 		keys, err := newPackedKeys(proc, &op.ctr)
 		require.NoError(t, err)
@@ -521,18 +522,21 @@ func accountedPairs(t *testing.T, limit uint64, statement int64, matrix bool, ro
 		_, err = op.ctr.addBatch(proc, op.OpAnalyzer, bat)
 		bat.Clean(proc.Mp())
 		if err != nil {
-			return false, err
+			return false, kept, err
 		}
 		if matrix {
 			_, isMatrix := op.ctr.keys.(*bitMatrix)
 			require.Equal(t, limit >= bitMatrixMinRoom, isMatrix)
 		}
 		// Only the keys are kept: the rows are sent.
+		for _, b := range op.ctr.bats {
+			kept += b.RowCount()
+		}
 		op.ctr.bats = op.ctr.bats[:0]
 		op.ctr.i = 0
 	}
 	keys, ok := op.ctr.keys.(*bitMatrix)
-	return ok && keys.packed != nil, nil
+	return ok && keys.packed != nil, kept, nil
 }
 
 // An account with less room than bitMatrixMinRoom gets packed keys: pairs
@@ -546,8 +550,9 @@ func TestMergeCTEBitMatrixNeedsLargeAccount(t *testing.T) {
 		return rows
 	}
 	for _, limit := range []uint64{1 << 20, bitMatrixMinRoom} {
-		_, err := accountedPairs(t, limit, 256<<20, true, diagonal, 4096)
+		_, kept, err := accountedPairs(t, limit, 256<<20, true, diagonal, 4096)
 		require.NoError(t, err)
+		require.Equal(t, 4096, kept)
 	}
 }
 
@@ -643,8 +648,31 @@ func TestMergeCTEBitMatrixMoveFitsWherePackedFits(t *testing.T) {
 	}
 	const limit = 80 << 20
 	for _, matrix := range []bool{false, true} {
-		moved, err := accountedPairs(t, limit, 512<<20, matrix, rows, 4*targets+3*8192)
+		moved, _, err := accountedPairs(t, limit, 512<<20, matrix, rows, 4*targets+3*8192)
 		require.NoError(t, err, "matrix %v", matrix)
+		require.Equal(t, matrix, moved)
+	}
+}
+
+// Many sources of four targets each: the directories of rows, not the bits,
+// make the move expensive. 130 batches of 8,192 pairs peak at 64 MiB with
+// packed keys, and so with the bit matrix, which moves early, before its move
+// would cost more than an eighth of packed keys. Without that rule it moved in
+// the last batch and peaked at 69.6 MiB, past this 66 MiB account. Both keep
+// every pair once.
+func TestMergeCTEBitMatrixFourTargetsFitWherePackedFits(t *testing.T) {
+	needExactHash(t)
+	rows := func(start int64) (rows [][2]int64) {
+		for i := start; i < start+8192; i++ {
+			rows = append(rows, [2]int64{i / 4 * 0x9e3779b1, i % 4})
+		}
+		return rows
+	}
+	const pairs = 130 * 8192
+	for _, matrix := range []bool{false, true} {
+		moved, kept, err := accountedPairs(t, 66<<20, 512<<20, matrix, rows, pairs)
+		require.NoError(t, err, "matrix %v", matrix)
+		require.Equal(t, pairs, kept)
 		require.Equal(t, matrix, moved)
 	}
 }
