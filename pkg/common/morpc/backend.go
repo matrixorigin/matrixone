@@ -209,6 +209,7 @@ type remoteBackend struct {
 		state          int32
 		readLoopActive bool
 		locked         bool
+		capacity       *backendCapacity
 	}
 
 	mu struct {
@@ -526,6 +527,27 @@ func (rb *remoteBackend) Unlock() {
 		panic("backend is not locked")
 	}
 	rb.stateMu.locked = false
+	if capacity := rb.stateMu.capacity; capacity != nil {
+		rb.stateMu.capacity = nil
+		if rb.admissionAvailable() && !rb.LastActiveTime().IsZero() {
+			capacity.notify()
+		}
+	}
+}
+
+// Recheck the lock when subscribing so a return between selection and
+// registration cannot be lost. Unlock never needs the client lock.
+func (rb *remoteBackend) watchUnlock(capacity *backendCapacity) {
+	rb.stateMu.Lock()
+	defer rb.stateMu.Unlock()
+	if !rb.admissionAvailable() || rb.LastActiveTime().IsZero() {
+		return
+	}
+	if rb.stateMu.locked {
+		rb.stateMu.capacity = capacity
+	} else {
+		capacity.notify()
+	}
 }
 
 func (rb *remoteBackend) Locked() bool {

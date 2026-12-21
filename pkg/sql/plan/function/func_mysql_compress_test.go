@@ -20,13 +20,16 @@ import (
 	"compress/zlib"
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
+	"hash/crc32"
 	"io"
 	"math/rand"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	releasedflate "github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/flate"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -56,6 +59,40 @@ func legacyMatrixOneUncompress(data []byte, limit int) ([]byte, error) {
 		return nil, err
 	}
 	return new(mysqlDecompressor).readLegacy(data[4:], int(size))
+}
+
+// Golden values from Go 1.26.4 compress/zlib plus MySQL framing. Comparing
+// only decoded values misses changes to generated columns and index keys.
+func TestMySQLCompressStableBytes(t *testing.T) {
+	var c mysqlCompressor
+	random := make([]byte, 1<<18)
+	_, err := rand.New(rand.NewSource(1)).Read(random)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		input []byte
+		size  int
+		crc   uint32
+	}{
+		{[]byte("Hello"), 21, 0x16499627},
+		{[]byte{0x1f}, 18, 0xe00e203c},
+		{bytes.Repeat([]byte("A"), 40000), 70, 0xef291ff8},
+		{random, 262239, 0xb85c6db7},
+		{bytes.Repeat([]byte("MatrixOne"), 1<<17), 2331, 0xe922bba3},
+	} {
+		frame, err := c.compress(tc.input, types.MaxBlobLen)
+		require.NoError(t, err)
+		require.Len(t, frame, tc.size)
+		require.Equal(t, tc.crc, crc32.ChecksumIEEE(frame))
+	}
+	frame, err := c.compress([]byte("Hello"), types.MaxBlobLen)
+	require.NoError(t, err)
+	require.Equal(t, "05000000789cf248cdc9c907040000ffff058c01f5", hex.EncodeToString(frame))
+	// Frames produced by other zlib encoders must remain readable.
+	other, err := hex.DecodeString("05000000789c000500faff48656c6c6f0300058c01f5")
+	require.NoError(t, err)
+	decoded, err := mysqlUncompress(other, types.MaxBlobLen)
+	require.NoError(t, err)
+	require.Equal(t, "Hello", string(decoded))
 }
 
 func TestMySQLCompressFormatAndRoundTrip(t *testing.T) {
@@ -139,7 +176,7 @@ func (w compressFailWriter) Write([]byte) (int, error) {
 
 func TestMySQLCompressFailuresAreBounded(t *testing.T) {
 	wantErr := errors.New("write failed")
-	require.ErrorIs(t, writeZlibCompressed(zlib.NewWriter(compressFailWriter{err: wantErr}), []byte("value")), wantErr)
+	require.ErrorIs(t, writeDeflateStream(releasedflate.NewWriter(compressFailWriter{err: wantErr}), []byte("value")), wantErr)
 
 	var zeroLimit mysqlCompressBuffer
 	written, err := zeroLimit.Write(nil)
