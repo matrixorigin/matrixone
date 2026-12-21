@@ -577,7 +577,7 @@ func (s *storage) prepareRedefineAutoIncrement(
 
 		name := sqlcompat.ToLower(col.ColName)
 		colType := types.T(def.Cols[col.ColIndex].Typ.Id)
-		sourceOffset, reclaimed := incrservice.ReclaimUnusedOffset(
+		sourceOffset, authoritative := incrservice.ReclaimUnusedOffset(
 			svc,
 			def.TblId,
 			def.GetAutoIncrEpoch(),
@@ -586,7 +586,7 @@ func (s *storage) prepareRedefineAutoIncrement(
 			sourceOffsets[name],
 			txnOp,
 		)
-		if limit, bounded := autoIncrTypeMax(colType); bounded && !reclaimed && sourceOffset >= limit && sourceMax < limit {
+		if limit, bounded := autoIncrTypeMax(colType); bounded && !authoritative && sourceOffset >= limit && sourceMax < limit {
 			return nil, moerr.NewNotSupportedf(
 				ctx,
 				"cannot redefine partitions for table %q: unresolved AUTO_INCREMENT reservation on column %q would exhaust %s",

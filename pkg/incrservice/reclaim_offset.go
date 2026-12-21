@@ -20,9 +20,10 @@ import (
 )
 
 // ReclaimUnusedOffset returns the source high-water mark while a DDL holds the
-// source table lock, along with whether the returned value is an authoritative
-// local high-water mark (either persisted == 0 or a contiguous unused suffix
-// ending at persisted was reclaimed from this CN's matching-epoch cache).
+// source table lock, along with whether local cache state proves that values
+// below the returned mark were issued. A cache opened on a CN with no local
+// issuance can reclaim its own suffix, but it does not make the lower residual
+// authoritative because another CN may still own that reservation.
 // It never opens or mutates any cache.
 func ReclaimUnusedOffset(
 	svc AutoIncrementService,
@@ -109,5 +110,13 @@ func (col *columnCache) reclaimUnusedOffset(persisted uint64, allowUncommitted b
 		}
 		persisted = start - 1
 	}
-	return persisted, persisted < orig
+	if persisted >= orig {
+		return persisted, false
+	}
+	// col.col.Offset is the catalog high-water mark observed when this cache was
+	// opened. A residual equal to that mark means this CN only reclaimed a range
+	// it had just opened. A greater residual proves that this cache consumed
+	// values below it, including the deleted-highest-ID case.
+	authoritative := persisted == 0 || persisted > col.col.Offset
+	return persisted, authoritative
 }

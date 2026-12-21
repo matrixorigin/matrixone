@@ -254,6 +254,14 @@ func TestHashKeyPartitionGrowthCrossCNTinyIntReservation(t *testing.T) {
 			return db.QueryRowContext(ctx, "select count(*) from "+dbName+"."+tbl).Scan(&cnt) == nil
 		}, 15*time.Second, 50*time.Millisecond, "table %s.%s not visible on peer CN", dbName, tbl)
 	}
+	showTableStatus := func(db *sql.DB, tbl string) {
+		t.Helper()
+		rows, err := db.QueryContext(ctx, fmt.Sprintf("show table status from %s like '%s'", dbName, tbl))
+		require.NoError(t, err)
+		defer rows.Close()
+		require.True(t, rows.Next(), "SHOW TABLE STATUS did not return %s.%s", dbName, tbl)
+		require.NoError(t, rows.Err())
+	}
 
 	// 1. Empty signed TINYINT created on CN A; resize on CN B must fail before
 	// replacing the source table so CN A can still allocate id = 1.
@@ -279,6 +287,22 @@ func TestHashKeyPartitionGrowthCrossCNTinyIntReservation(t *testing.T) {
 	require.NoError(t, cnA.QueryRowContext(ctx, "select id from "+dbName+".tiny_empty where v = 10").Scan(&firstID))
 	require.EqualValues(t, 1, firstID)
 
+	// SHOW TABLE STATUS warms CN B's allocator without issuing an ID. The
+	// resize must still reject the unresolved reservation and leave CN A able
+	// to issue the first value.
+	_, err = cnA.ExecContext(ctx,
+		"create table "+dbName+".tiny_show (id tinyint auto_increment primary key, v int) partition by hash(id) partitions 2")
+	require.NoError(t, err)
+	waitTableVisible(cnB, "tiny_show")
+	showTableStatus(cnB, "tiny_show")
+	_, err = cnB.ExecContext(ctx, "alter table "+dbName+".tiny_show add partition partitions 2")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "unresolved AUTO_INCREMENT reservation")
+	_, err = cnA.ExecContext(ctx, "insert into "+dbName+".tiny_show (v) values (10)")
+	require.NoError(t, err)
+	require.NoError(t, cnA.QueryRowContext(ctx, "select id from "+dbName+".tiny_show where v = 10").Scan(&firstID))
+	require.EqualValues(t, 1, firstID)
+
 	// 2. Deleted-highest TINYINT control: insert 1..3 on CN A, delete 3;
 	// cross-CN resize on CN B rejects without replacing source, and next insert
 	// on CN A allocates 4 (never reusing 3).
@@ -290,6 +314,7 @@ func TestHashKeyPartitionGrowthCrossCNTinyIntReservation(t *testing.T) {
 	_, err = cnA.ExecContext(ctx, "delete from "+dbName+".tiny_del where id = 3")
 	require.NoError(t, err)
 	waitTableVisible(cnB, "tiny_del")
+	showTableStatus(cnB, "tiny_del")
 
 	_, err = cnB.ExecContext(ctx, "alter table "+dbName+".tiny_del add partition partitions 2")
 	require.Error(t, err)
@@ -311,6 +336,7 @@ func TestHashKeyPartitionGrowthCrossCNTinyIntReservation(t *testing.T) {
 	_, err = cnA.ExecContext(ctx, "delete from "+dbName+".int_del where id = 3")
 	require.NoError(t, err)
 	waitTableVisible(cnB, "int_del")
+	showTableStatus(cnB, "int_del")
 
 	_, err = cnB.ExecContext(ctx, "alter table "+dbName+".int_del add partition partitions 2")
 	require.NoError(t, err)

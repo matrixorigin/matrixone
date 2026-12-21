@@ -100,5 +100,28 @@ func TestReclaimUnusedOffset(t *testing.T) {
 		got, reclaimed = termCol.reclaimUnusedOffset(math.MaxUint64, false)
 		require.True(t, reclaimed)
 		require.EqualValues(t, uint64(math.MaxUint64-3), got)
+
+		// A second CN can open a cache at the persisted offset and reclaim the
+		// range it just reserved. That does not prove that the residual belongs
+		// to an issued value on this CN.
+		remoteCol := &columnCache{
+			col:       AutoColumn{ColName: "id", Offset: 10000, Step: 1},
+			committed: true,
+			ranges:    &ranges{step: 1, values: []uint64{10001, 20001}},
+		}
+		got, authoritative := remoteCol.reclaimUnusedOffset(20000, false)
+		require.EqualValues(t, 10000, got)
+		require.False(t, authoritative)
+
+		// Consuming the local prefix makes the residual an authoritative
+		// high-water mark, including when the highest row was deleted.
+		issuedCol := &columnCache{
+			col:       AutoColumn{ColName: "id", Offset: 0, Step: 1},
+			committed: true,
+			ranges:    &ranges{step: 1, values: []uint64{4, 10001}},
+		}
+		got, authoritative = issuedCol.reclaimUnusedOffset(10000, false)
+		require.EqualValues(t, 3, got)
+		require.True(t, authoritative)
 	})
 }
