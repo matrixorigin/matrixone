@@ -103,8 +103,12 @@ type graphPatternPlanner struct {
 	// path search starts with.
 	startFilters map[int]graphStartFilter
 	searches     map[graphSearchKey]*graphSearch
-	ctes         []*tree.CTE // of the searches
-	exprs        *graphExprPlan
+	keys         map[graphSearchKey]*tree.CTE // the CTEs of startKeys
+	// aliases and reserved are the table and column names the expressions
+	// of the pattern write, which generated names avoid.
+	aliases, reserved map[string]bool
+	ctes              []*tree.CTE // of the searches
+	exprs             *graphExprPlan
 }
 
 // graphAssignments maps each named variable to its element table during
@@ -495,6 +499,18 @@ func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssign
 		}
 		if err := bind(pattern.Source, current, offset); err != nil {
 			return nil, err
+		}
+		if empty {
+			// Nor its conditions with a subquery.
+			keys, err := p.startKeys(ctx, k, current.table)
+			if err != nil {
+				return nil, err
+			}
+			if keys != nil {
+				// After the searches, whose names it would hide.
+				p.ctes = append(p.ctes, keys)
+				filter = graphAnd(filter, startIn(string(keys.Name.Alias), current.alias, current.table))
+			}
 		}
 		count := 0
 		for _, step := range assigned.hops {

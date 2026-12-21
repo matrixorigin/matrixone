@@ -129,9 +129,19 @@ func (p *graphPatternPlanner) search(ctx context.Context, path int, start *Graph
 	if err != nil {
 		return nil, err
 	}
+	keys, err := p.startKeys(ctx, path, start)
+	if err != nil {
+		return nil, err
+	}
+	if keys != nil {
+		filter = graphAnd(filter, startIn(string(keys.Name.Alias), startAlias, start))
+	}
 	cte, err := p.searchCTE(ctx, path, s, startAlias, filter)
 	if err != nil {
 		return nil, err
+	}
+	if keys != nil {
+		cte.Stmt.(*tree.Select).With = &tree.With{CTEs: []*tree.CTE{keys}}
 	}
 	p.ctes = append(p.ctes, cte)
 	if p.searches == nil {
@@ -146,6 +156,9 @@ func (p *graphPatternPlanner) search(ctx context.Context, path int, start *Graph
 type graphStartFilter struct {
 	conditions []tree.Expr
 	moved      []tree.Expr // of conditions, those the branches do not check
+	// keyed are the conditions with a subquery, which the search evaluates
+	// through startKeys and the branches do not check.
+	keyed []tree.Expr
 	// check is what the branches evaluate on the start in place of the
 	// predicate of its element pattern.
 	check tree.Expr
@@ -165,14 +178,15 @@ type graphStartFilter struct {
 // start. It stays in place when the start has several tables, each of which is
 // searched, and evaluates it, on its own.
 //
-// A condition with a subquery goes to the graph predicate, which a pattern
-// without a quantifier also evaluates after its subqueries: the names in them
-// resolve as written there, and never reach a scan of the start table. It
-// reads no other variable, so it means the same there. The search then starts
-// from more vertices, but finds the same paths for those that pass, since the
-// start is part of what it deduplicates on. The other conditions still limit
-// it. Each condition is read in one way only: a deferred graph predicate never
-// checks one the search took.
+// A condition with a subquery is evaluated by the query of startKeys, as a
+// pattern without a quantifier evaluates it after its branches, and the search
+// starts from the keys that query returns. Its names resolve as written there,
+// and never reach a scan of the start table. One with a subquery and a volatile
+// function goes to the graph predicate instead, which is evaluated once per
+// match after the search: the search then starts from more vertices, but finds
+// the same paths for those that pass, since the start is part of what it
+// deduplicates on. Each condition is read in one way only: a deferred graph
+// predicate never checks one the search took.
 func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 	var conditions, deferred []tree.Expr
 	if p.pattern.Where != nil {
@@ -190,8 +204,10 @@ func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 			switch {
 			case err != nil:
 				return graphStartElsewhere, err
-			case subquery:
+			case subquery && volatile:
 				return graphStartDeferred, nil
+			case subquery:
+				return graphStartKeyed, nil
 			case volatile && !single:
 				return graphStartChecked, nil
 			case volatile:
@@ -219,7 +235,7 @@ func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 			switch {
 			case err != nil, where == graphStartDeferred, where == graphStartChecked:
 				// It stays in the graph predicate.
-			case where == graphStartMoved:
+			case where == graphStartMoved, where == graphStartKeyed:
 				filter.add(where, condition)
 				continue
 			default:
@@ -254,6 +270,7 @@ const (
 	graphStartDeferred                         // the graph predicate, for a subquery
 	graphStartChecked                          // the branches only
 	graphStartMoved                            // the search only
+	graphStartKeyed                            // the search only, through startKeys
 	graphStartBoth                             // the search and the branches
 )
 
@@ -263,6 +280,9 @@ func (f *graphStartFilter) add(where graphStartPlace, e tree.Expr) {
 	}
 	if where == graphStartMoved {
 		f.moved = append(f.moved, e)
+	}
+	if where == graphStartKeyed {
+		f.keyed = append(f.keyed, e)
 	}
 	if where == graphStartChecked || where == graphStartBoth {
 		f.check = graphAnd(f.check, e)

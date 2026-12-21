@@ -279,6 +279,47 @@ select * from graph_table(net match any shortest (a where a.id < 3 and exists (s
 1  ¦  2  𝄀
 1  ¦  3  𝄀
 1  ¦  4
+create table chain_node (id bigint primary key);
+create table chain_link (id int primary key, src bigint, dst bigint);
+create table pick (k int, v bigint);
+create table outer_row (id int primary key, k int);
+insert into chain_node values (1), (2), (3), (4);
+insert into chain_link values (1, 1, 2), (2, 2, 3), (3, 3, 4);
+insert into pick values (1, 3), (2, 1), (2, 2), (5, 4);
+insert into outer_row select result, case result % 4 when 0 then 0 when 1 then 1 when 2 then 2 else 9 end from generate_series(1, 8500) g;
+create property graph chain
+    vertex tables (chain_node as node key (id) label node properties (id))
+    edge tables (chain_link as link key (id) source key (src) references node (id) destination key (dst) references node (id) label link no properties);
+select o.id, o.k, (select count(*) from graph_table(chain match any shortest (a where a.id in (select v from pick p where exists (select 1 where p.k = o.k)) or exists (select 1 where o.k = 9))-[is link]->*(b) columns (a.id as a)) g) as n from outer_row o where o.id <= 4 order by o.id;
+➤ id[4,32,0]  ¦  k[4,32,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  1  ¦  2  𝄀
+2  ¦  2  ¦  7  𝄀
+3  ¦  9  ¦  10  𝄀
+4  ¦  0  ¦  0
+select o.id, o.k, (select count(*) from graph_table(chain match (a where a.id in (select v from pick p where exists (select 1 where p.k = o.k)) or exists (select 1 where o.k = 9))-[is link]->{0,3}(b) columns (a.id as a)) g) as n from outer_row o where o.id <= 4 order by o.id;
+➤ id[4,32,0]  ¦  k[4,32,0]  ¦  n[-5,64,0]  𝄀
+1  ¦  1  ¦  2  𝄀
+2  ¦  2  ¦  7  𝄀
+3  ¦  9  ¦  10  𝄀
+4  ¦  0  ¦  0
+select k, count(*), min(n), max(n) from (select o.k, (select count(*) from graph_table(chain match any shortest (a where a.id in (select v from pick p where p.k = o.k or o.k = 9))-[is link]->*(b) columns (a.id as a, b.id as b)) g) as n from outer_row o) r group by k order by k;
+➤ k[4,32,0]  ¦  count(*)[-5,64,0]  ¦  min(n)[-5,64,0]  ¦  max(n)[-5,64,0]  𝄀
+0  ¦  2125  ¦  0  ¦  0  𝄀
+1  ¦  2125  ¦  2  ¦  2  𝄀
+2  ¦  2125  ¦  7  ¦  7  𝄀
+9  ¦  2125  ¦  10  ¦  10
+select k, count(*), min(n), max(n) from (select o.k, (select count(*) from graph_table(chain match (a where a.id in (select v from pick p where p.k = o.k or o.k = 9))-[is link]->{0,3}(b) columns (a.id as a, b.id as b)) g) as n from outer_row o) r group by k order by k;
+➤ k[4,32,0]  ¦  count(*)[-5,64,0]  ¦  min(n)[-5,64,0]  ¦  max(n)[-5,64,0]  𝄀
+0  ¦  2125  ¦  0  ¦  0  𝄀
+1  ¦  2125  ¦  2  ¦  2  𝄀
+2  ¦  2125  ¦  7  ¦  7  𝄀
+9  ¦  2125  ¦  10  ¦  10
+select k, count(*), min(n), max(n) from (select o.k, (select count(*) from chain_node a join chain_node b on b.id >= a.id where a.id in (select v from pick p where p.k = o.k or o.k = 9)) as n from outer_row o) r group by k order by k;
+➤ k[4,32,0]  ¦  count(*)[-5,64,0]  ¦  min(n)[-5,64,0]  ¦  max(n)[-5,64,0]  𝄀
+0  ¦  2125  ¦  0  ¦  0  𝄀
+1  ¦  2125  ¦  2  ¦  2  𝄀
+2  ¦  2125  ¦  7  ¦  7  𝄀
+9  ¦  2125  ¦  10  ¦  10
 select * from graph_table(net match any shortest (a)->(b) columns (b.id as id));
 not supported: GRAPH_TABLE ANY SHORTEST over anything but one quantified edge pattern
 select * from graph_table(net match any shortest (a)->*(b)->(c) columns (c.id as id));

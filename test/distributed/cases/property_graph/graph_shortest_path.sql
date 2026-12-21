@@ -126,6 +126,26 @@ select * from graph_table(estate match any shortest (a is human where exists (se
 select * from graph_table(estate match any shortest (a is firm where a.id = 1 and exists (select 1 from missing_table))-[is owns]->+(b is human) columns (a.id as src));
 select * from graph_table(net match any shortest (a where a.id < 3 and exists (select 1 from node as `start vertex` where a.id = 1))->*(b) columns (a.id as src, b.id as dst)) order by src, dst;
 
+-- a start predicate that reads the enclosing query gives each of its rows its own starts:
+-- none, some or all, also two subqueries down, and for more rows than one batch holds;
+-- on a chain the patterns find what plain SQL finds, where b is reachable from a if b.id >= a.id
+create table chain_node (id bigint primary key);
+create table chain_link (id int primary key, src bigint, dst bigint);
+create table pick (k int, v bigint);
+create table outer_row (id int primary key, k int);
+insert into chain_node values (1), (2), (3), (4);
+insert into chain_link values (1, 1, 2), (2, 2, 3), (3, 3, 4);
+insert into pick values (1, 3), (2, 1), (2, 2), (5, 4);
+insert into outer_row select result, case result % 4 when 0 then 0 when 1 then 1 when 2 then 2 else 9 end from generate_series(1, 8500) g;
+create property graph chain
+    vertex tables (chain_node as node key (id) label node properties (id))
+    edge tables (chain_link as link key (id) source key (src) references node (id) destination key (dst) references node (id) label link no properties);
+select o.id, o.k, (select count(*) from graph_table(chain match any shortest (a where a.id in (select v from pick p where exists (select 1 where p.k = o.k)) or exists (select 1 where o.k = 9))-[is link]->*(b) columns (a.id as a)) g) as n from outer_row o where o.id <= 4 order by o.id;
+select o.id, o.k, (select count(*) from graph_table(chain match (a where a.id in (select v from pick p where exists (select 1 where p.k = o.k)) or exists (select 1 where o.k = 9))-[is link]->{0,3}(b) columns (a.id as a)) g) as n from outer_row o where o.id <= 4 order by o.id;
+select k, count(*), min(n), max(n) from (select o.k, (select count(*) from graph_table(chain match any shortest (a where a.id in (select v from pick p where p.k = o.k or o.k = 9))-[is link]->*(b) columns (a.id as a, b.id as b)) g) as n from outer_row o) r group by k order by k;
+select k, count(*), min(n), max(n) from (select o.k, (select count(*) from graph_table(chain match (a where a.id in (select v from pick p where p.k = o.k or o.k = 9))-[is link]->{0,3}(b) columns (a.id as a, b.id as b)) g) as n from outer_row o) r group by k order by k;
+select k, count(*), min(n), max(n) from (select o.k, (select count(*) from chain_node a join chain_node b on b.id >= a.id where a.id in (select v from pick p where p.k = o.k or o.k = 9)) as n from outer_row o) r group by k order by k;
+
 -- rejected by name
 select * from graph_table(net match any shortest (a)->(b) columns (b.id as id));
 select * from graph_table(net match any shortest (a)->*(b)->(c) columns (c.id as id));

@@ -125,6 +125,14 @@ func (p *graphPatternPlanner) planExprs(ctx context.Context) error {
 		plan.deferPredicate[i] = probe.sawSubquery
 		plan.deferred = plan.deferred || probe.sawSubquery
 	}
+	// The conditions of startKeys are evaluated in a query of their own.
+	for _, position := range slices.Sorted(maps.Keys(p.startFilters)) {
+		for _, e := range p.startFilters[position].keyed {
+			if _, err := probe.rewriteGraphExpr(e); err != nil {
+				return err
+			}
+		}
+	}
 	probe.sawAggregate, probe.sawSubquery, probe.inColumns = false, false, true
 	for _, col := range g.Columns {
 		if _, err := probe.rewriteGraphExpr(col.Expr); err != nil {
@@ -132,6 +140,7 @@ func (p *graphPatternPlanner) planExprs(ctx context.Context) error {
 		}
 	}
 	plan.deferred = plan.deferred || probe.sawAggregate || probe.sawWindow || probe.sawSubquery || probe.sawMatchNumber
+	p.aliases, p.reserved = probe.aliases, maps.Clone(probe.reserved)
 	if !plan.deferred {
 		return nil
 	}

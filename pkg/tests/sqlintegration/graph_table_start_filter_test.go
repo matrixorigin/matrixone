@@ -86,17 +86,21 @@ func TestGraphTableAnyShortestStartFilterScope(t *testing.T) {
 		}
 
 		// A subquery that reads the enclosing query through a subquery of its
-		// own fails as in a pattern without a quantifier, and as in plain SQL
-		// over a derived table.
-		for _, pattern := range []string{"any shortest (a %s)-[is link]->*(b)", "any shortest (a %s)-[is link]->{1,1}(b)", "(a %s)-[is link]->{1,1}(b)"} {
+		// own: the one start with an edge to o reaches two vertices with any
+		// number of edges, and one with exactly one, as in plain SQL over a
+		// derived table.
+		for pattern, want := range map[string][]string{
+			"any shortest (a %s)-[is link]->*(b)":     {"1|2", "2|2"},
+			"any shortest (a %s)-[is link]->+(b)":     {"1|2", "2|2"},
+			"any shortest (a %s)-[is link]->{1,1}(b)": {"1|1", "2|1"},
+			"(a %s)-[is link]->{1,1}(b)":              {"1|1", "2|1"},
+		} {
 			for _, predicate := range []string{"where exists (select 1 from link r where r.dst = o.id and r.src = a.id)", "where a.id in (select src from link r where r.dst = o.id)"} {
 				query := "select o.id, (select count(*) from graph_table(net match " + fmt.Sprintf(pattern, predicate) + " columns (a.id as a)) g) from node o order by o.id"
-				_, err := conn.ExecContext(ctx, query)
-				require.ErrorContains(t, err, "derived correlation has no capture", query)
+				require.Equal(t, want, graphRows(t, ctx, conn, query), query)
 			}
 		}
-		_, err = conn.ExecContext(ctx, "select o.id, (select count(*) from (select a.id from node a where exists (select 1 from link r where r.dst = o.id and r.src = a.id)) g) from node o")
-		require.ErrorContains(t, err, "derived correlation has no capture")
+		require.Equal(t, []string{"1|1", "2|1"}, graphRows(t, ctx, conn, "select o.id, (select count(*) from (select a.id from node a where exists (select 1 from link r where r.dst = o.id and r.src = a.id)) g) from node o order by o.id"))
 		// A subquery that reads the enclosing query directly works.
 		require.Equal(t, []string{"1|4", "2|0"}, graphRows(t, ctx, conn, "select o.id, (select count(*) from graph_table(net match any shortest (a where "+
 			"exists (select 1 where o.id = 1))-[is link]->*(b) columns (a.id as a)) g) from node o order by o.id"))
@@ -161,18 +165,21 @@ func TestGraphTableAnyShortestStartFilterScope(t *testing.T) {
 			require.Equal(t, []string{"1|2"}, enum(fmt.Sprintf(match, "{1,1}")), match)
 			require.Equal(t, []string{"1|1", "1|2"}, enum(fmt.Sprintf(match, "*")), match)
 		}
-		// One with a subquery is evaluated where a pattern without a quantifier
-		// evaluates it, and gives its answer, as do the columns beside it.
-		for _, inSubquery := range []string{"exists (select 1 where cast(a.shade as unsigned) = 1)", "cast(a.shade as unsigned) = (select 1)",
-			"cast(a.shade as unsigned) in (select 1 union all select 3)"} {
-			plain := enum("(a where " + inSubquery + ")-[is link]->{1,1}(b)")
-			require.Len(t, plain, 1, inSubquery)
-			require.Equal(t, plain, enum("any shortest (a where "+inSubquery+")-[is link]->{1,1}(b)"), inSubquery)
-			start := strings.Split(plain[0], "|")[0]
-			require.Equal(t, []string{start + "|1", start + "|2"}, enum("any shortest (a where "+inSubquery+")-[is link]->*(b)"), inSubquery)
+		// One with a subquery also reads it, as the base table does. Inside the
+		// subquery it reads what a pattern without a quantifier reads there.
+		for inSubquery, correlated := range map[string]bool{"exists (select 1 where cast(a.shade as unsigned) = 1)": true,
+			"cast(a.shade as unsigned) = (select 1)": false, "cast(a.shade as unsigned) in (select 1 union all select 3)": false} {
+			start := graphRows(t, ctx, conn, "select id from colors a where "+inSubquery)
+			if correlated {
+				start = graphRows(t, ctx, conn, "select a from graph_table(bright match (a where "+inSubquery+") columns (a.id as a)) g")
+			}
+			require.Len(t, start, 1, inSubquery)
+			require.Equal(t, []string{start[0] + "|" + map[string]string{"1": "2", "2": "1"}[start[0]]}, enum("any shortest (a where "+inSubquery+")-[is link]->{1,1}(b)"), inSubquery)
+			require.Equal(t, []string{start[0] + "|1", start[0] + "|2"}, enum("any shortest (a where "+inSubquery+")-[is link]->*(b)"), inSubquery)
 		}
 		shades := "select distinct a, s from graph_table(bright match %s columns (a.id as a, cast(a.shade as unsigned) as s)) g order by a"
-		require.Equal(t, graphRows(t, ctx, conn, fmt.Sprintf(shades, "(a where exists (select 1))-[is link]->{1,1}(b)")),
+		// The columns read the stored value, as they do without the condition.
+		require.Equal(t, graphRows(t, ctx, conn, fmt.Sprintf(shades, "(a)-[is link]->{1,1}(b)")),
 			graphRows(t, ctx, conn, fmt.Sprintf(shades, "any shortest (a where exists (select 1))-[is link]->{1,1}(b)")))
 
 		// A nested GRAPH_TABLE does not bind the variables of this one: e.src
@@ -280,6 +287,51 @@ func TestGraphTableAnyShortestStartFilterNames(t *testing.T) {
 			require.ErrorContains(t, plainErr, "privilege", predicate)
 			_, err := reader.ExecContext(ctx, fmt.Sprintf(query, "any shortest (a where "+predicate+")-[is link]->*(b)"))
 			require.EqualError(t, err, plainErr.Error(), predicate)
+		}
+	})
+}
+
+// A start condition that reads the enclosing query gives each of its rows the
+// starts of that row: none, some or all of them, also when it reads the row
+// two subqueries down. A chain has one walk between two vertices, so every
+// quantifier finds what plain SQL finds. graph_shortest_path.sql has more
+// outer rows than one batch holds.
+func TestGraphTableAnyShortestStartFilterPerRow(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+		defer cancel()
+		conn := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		defer cleanupSQLIntegration(t, cn, "drop database if exists pgq_start_rows")
+		pgExec(t, ctx, conn, "create database pgq_start_rows", "use pgq_start_rows",
+			"create table node (id bigint primary key)", "insert into node values (1), (2), (3), (4)",
+			"create table link (id int primary key, src bigint, dst bigint)", "insert into link values (1, 1, 2), (2, 2, 3), (3, 3, 4)",
+			// The starts of each group: none of group 0, one of group 1, two of
+			// group 2, and every vertex for group 9.
+			"create table pick (k int, v bigint)", "insert into pick values (1, 3), (2, 1), (2, 2), (5, 4)",
+			"create table o (id int primary key, k int)", "insert into o values (1, 0), (2, 1), (3, 2), (4, 9)",
+			"create property graph chain vertex tables (node as node key (id) label node properties (id)) edge tables "+
+				"(link as link key (id) source key (src) references node (id) destination key (dst) references node (id) label link no properties)")
+		conditions := []string{
+			"a.id in (select v from pick p where p.k = o.k or o.k = 9)",
+			"exists (select 1 from pick p where p.v = a.id and (p.k = o.k or o.k = 9))",
+			// Two subqueries down.
+			"a.id in (select v from pick p where exists (select 1 where p.k = o.k)) or exists (select 1 where o.k = 9)",
+			"a.id in (select v from pick p where p.v in (select v from pick q where q.k = o.k or o.k = 9))",
+		}
+		// Plain SQL: on a chain, b is reachable from a when b.id >= a.id.
+		plain := "select o.k, (select count(*) from node a join node b on b.id >= a.id where %s) from %s o order by o.id"
+		graph := "select o.k, (select count(*) from graph_table(chain match %s columns (a.id as a, b.id as b)) g) from %s o order by o.id"
+		want := []string{"0|0", "1|2", "2|7", "9|10"}
+		for _, condition := range conditions {
+			require.Equal(t, want, graphRows(t, ctx, conn, fmt.Sprintf(plain, condition, "o")), condition)
+			for _, pattern := range []string{"any shortest (a where %s)-[is link]->*(b)", "(a where %s)-[is link]->{0,3}(b)", "any shortest (a)-[is link]->*(b) where %s"} {
+				match := fmt.Sprintf(pattern, condition)
+				require.Equal(t, want, graphRows(t, ctx, conn, fmt.Sprintf(graph, match, "o")), match)
+			}
+			// With at least one edge, a start reaches one vertex less.
+			require.Equal(t, []string{"0|0", "1|1", "2|5", "9|6"}, graphRows(t, ctx, conn, fmt.Sprintf(graph, fmt.Sprintf("any shortest (a where %s)-[is link]->+(b)", condition), "o")), condition)
 		}
 	})
 }
