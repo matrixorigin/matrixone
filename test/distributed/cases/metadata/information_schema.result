@@ -119,8 +119,8 @@ c_set set('a', 'b')
 select column_name, data_type
 from information_schema.columns
 where table_schema = 'information_schema_data_type_case'
-  and table_name = 'type_probe'
-  and column_name not like '__mo%'
+and table_name = 'type_probe'
+and column_name not like '__mo%'
 order by ordinal_position;
 column_name    data_type
 c_tiny    tinyint
@@ -151,8 +151,8 @@ c_set    set
 select column_name, data_type, column_type
 from information_schema.columns
 where table_schema = 'information_schema_data_type_case'
-  and table_name = 'type_probe'
-  and column_name in ('c_bool', 'c_tiny_unsigned', 'c_small_unsigned', 'c_int_unsigned', 'c_big_unsigned')
+and table_name = 'type_probe'
+and column_name in ('c_bool', 'c_tiny_unsigned', 'c_small_unsigned', 'c_int_unsigned', 'c_big_unsigned')
 order by ordinal_position;
 column_name    data_type    column_type
 c_tiny_unsigned    tinyint    TINYINT UNSIGNED(8)
