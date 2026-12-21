@@ -49,6 +49,7 @@ func (mergeCTE *MergeCTE) Prepare(proc *process.Process) error {
 
 	mergeCTE.ctr.curNodeCnt = int32(mergeCTE.NodeCnt)
 	mergeCTE.ctr.status = sendInitial
+	mergeCTE.ctr.dedupKeys = mergeCTE.DedupKeys
 	if err := mergeCTE.ctr.bindMemory(proc); err != nil {
 		return err
 	}
@@ -306,16 +307,29 @@ func (ctr *container) filterInsertedRows(
 	analyzer process.Analyzer,
 ) (*bitmap.Bitmap, error) {
 	count := src.RowCount()
+	keyVecs := src.Vecs
+	if len(ctr.dedupKeys) > 0 {
+		keyVecs = ctr.keyVecs[:0]
+		for _, pos := range ctr.dedupKeys {
+			if pos < 0 || int(pos) >= len(src.Vecs) {
+				return nil, moerr.NewInternalErrorf(proc.Ctx,
+					"recursive CTE dedup key %d is outside a row of %d columns", pos, len(src.Vecs))
+			}
+			keyVecs = append(keyVecs, src.Vecs[pos])
+		}
+		ctr.keyVecs = keyVecs
+		defer clear(keyVecs)
+	}
 	if err := ctr.insertedRows.InitWithSize(int64(count), proc.Mp()); err != nil {
 		return nil, err
 	}
 	if ctr.keys == nil {
-		if err := ctr.initHashTable(proc, src.Vecs); err != nil {
+		if err := ctr.initHashTable(proc, keyVecs); err != nil {
 			return nil, err
 		}
 	}
 	// All rows at once, so that the work of a batch can be split.
-	if err := ctr.keys.insert(src.Vecs, 0, count, &ctr.insertedRows); err != nil {
+	if err := ctr.keys.insert(keyVecs, 0, count, &ctr.insertedRows); err != nil {
 		return nil, err
 	}
 	if size := ctr.keys.size(); size > ctr.keysPeak {

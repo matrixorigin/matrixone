@@ -55,7 +55,11 @@ type container struct {
 	// hasRecursiveRows tracks whether the current recursive round added rows
 	// to the CTE frontier. It spans all sender Last markers in that round.
 	hasRecursiveRows bool
-	distinct         bool
+	// dedupKeys is the operator's DedupKeys. keyVecs is scratch for those
+	// columns of the batch being filtered.
+	dedupKeys []int32
+	keyVecs   []*vector.Vector
+	distinct  bool
 	// keys holds the rows seen so far. It is created with the first rows,
 	// whose types decide its kind.
 	keys keySet
@@ -90,6 +94,9 @@ type MergeCTE struct {
 	Distinct bool
 	// Workers, when not 0, bounds the workers that deduplicate the rows.
 	Workers int
+	// DedupKeys holds the positions of the columns Distinct compares; empty
+	// compares the whole row. The first row of a key is kept.
+	DedupKeys []int32
 
 	vm.OperatorBase
 }
@@ -151,6 +158,11 @@ func (mergeCTE *MergeCTE) WithWorkers(workers int) *MergeCTE {
 
 func (mergeCTE *MergeCTE) WithDistinct(distinct bool) *MergeCTE {
 	mergeCTE.Distinct = distinct
+	return mergeCTE
+}
+
+func (mergeCTE *MergeCTE) WithDedupKeys(keys []int32) *MergeCTE {
+	mergeCTE.DedupKeys = keys
 	return mergeCTE
 }
 
