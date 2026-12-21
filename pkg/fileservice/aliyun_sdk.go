@@ -585,12 +585,10 @@ func (a *AliyunSDK) openRangeAttempt(ctx context.Context, key string, start, end
 	}
 	headers := map[string]string{oss.HTTPHeaderRange: rangeHeader(start, end), oss.HTTPHeaderOssRangeBehavior: "standard"}
 	var params map[string]interface{}
-	if expected != nil {
-		if expected.VersionID != "" {
-			params = map[string]interface{}{"versionId": expected.VersionID}
-		} else {
-			headers[oss.HTTPHeaderIfMatch] = expected.ETag
-		}
+	if ifMatch, versionID := rangeAttemptCondition(expected); ifMatch != "" {
+		headers[oss.HTTPHeaderIfMatch] = ifMatch
+	} else if versionID != "" {
+		params = map[string]interface{}{"versionId": versionID}
 	}
 	perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
 		counter.FileService.S3.Get.Add(1)

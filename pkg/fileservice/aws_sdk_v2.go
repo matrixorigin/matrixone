@@ -824,12 +824,10 @@ func (*AwsSDKv2) rangeRetryable() func(error, int) bool {
 
 func (a *AwsSDKv2) openRangeAttempt(ctx context.Context, key string, start, end int64, expected *ObjectIdentity) (io.ReadCloser, rangeAttemptResponse, error) {
 	params := &s3.GetObjectInput{Bucket: &a.bucket, Key: &key, Range: ptrTo(rangeHeader(start, end))}
-	if expected != nil {
-		if expected.VersionID != "" {
-			params.VersionId = &expected.VersionID
-		} else {
-			params.IfMatch = &expected.ETag
-		}
+	if ifMatch, versionID := rangeAttemptCondition(expected); ifMatch != "" {
+		params.IfMatch = &ifMatch
+	} else if versionID != "" {
+		params.VersionId = &versionID
 	}
 	perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
 		counter.FileService.S3.Get.Add(1)

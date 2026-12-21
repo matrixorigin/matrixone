@@ -195,13 +195,9 @@ func (r rangeAttemptResponse) validate(start, end int64, expected *ObjectIdentit
 	return identity, nil
 }
 
-func strongRangeIdentity(i ObjectIdentity) bool {
-	if i.VersionID != "" {
-		return true
-	}
+func strongETag(tag string) bool {
 	// Only one quoted, nonempty entity tag can pin a Conditional GET. In
 	// particular, weak tags, wildcards and comma-separated tag lists cannot.
-	tag := i.ETag
 	if len(tag) < 3 || tag[0] != '"' || tag[len(tag)-1] != '"' {
 		return false
 	}
@@ -211,6 +207,26 @@ func strongRangeIdentity(i ObjectIdentity) bool {
 		}
 	}
 	return true
+}
+
+func strongRangeIdentity(i ObjectIdentity) bool {
+	return i.VersionID != "" || strongETag(i.ETag)
+}
+
+// rangeAttemptCondition chooses the request validator for a range retry or
+// recovery attempt. Prefer a strong ETag via If-Match so ordinary retries on
+// versioned buckets stay within GetObject permissions; fall back to VersionID
+// only when no strong ETag is available (for example, version-only or weak-ETag
+// responses). Response validation still checks VersionID, ETag, and Size before
+// publishing resumed bytes.
+func rangeAttemptCondition(expected *ObjectIdentity) (ifMatch, versionID string) {
+	if expected == nil {
+		return "", ""
+	}
+	if strongETag(expected.ETag) {
+		return expected.ETag, ""
+	}
+	return "", expected.VersionID
 }
 
 type rangeRecoveryTimer interface{ Stop() bool }

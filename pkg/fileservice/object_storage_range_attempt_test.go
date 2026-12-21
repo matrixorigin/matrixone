@@ -100,6 +100,31 @@ func (b *rangeHTTPPartialBody) Read(p []byte) (int, error) {
 	}
 }
 
+func TestRangeAttemptCondition(t *testing.T) {
+	cases := []struct {
+		name        string
+		expected    *ObjectIdentity
+		wantIfMatch string
+		wantVersion string
+	}{
+		{name: "nil"},
+		{name: "strong_etag_only", expected: &ObjectIdentity{ETag: `"abc"`}, wantIfMatch: `"abc"`},
+		{name: "version_only", expected: &ObjectIdentity{VersionID: "v1"}, wantVersion: "v1"},
+		{name: "version_and_strong_etag", expected: &ObjectIdentity{ETag: `"abc"`, VersionID: "v1"}, wantIfMatch: `"abc"`},
+		{name: "version_and_weak_etag", expected: &ObjectIdentity{ETag: `W/"abc"`, VersionID: "v1"}, wantVersion: "v1"},
+		{name: "version_and_wildcard_etag", expected: &ObjectIdentity{ETag: `*`, VersionID: "v1"}, wantVersion: "v1"},
+		{name: "version_and_etag_list", expected: &ObjectIdentity{ETag: `"a", "b"`, VersionID: "v1"}, wantVersion: "v1"},
+		{name: "weak_etag_only", expected: &ObjectIdentity{ETag: `W/"abc"`}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ifMatch, versionID := rangeAttemptCondition(tc.expected)
+			require.Equal(t, tc.wantIfMatch, ifMatch)
+			require.Equal(t, tc.wantVersion, versionID)
+		})
+	}
+}
+
 func TestBufferedRangeRecoveryHTTP(t *testing.T) {
 	const (
 		data    = "0123456789abcdefghij"
@@ -110,7 +135,7 @@ func TestBufferedRangeRecoveryHTTP(t *testing.T) {
 	)
 	for _, backend := range []string{"aws", "cos", "minio", "oss"} {
 		t.Run(backend, func(t *testing.T) {
-			for _, mode := range []string{"etag", "version", "precondition_failed", "deleted_version", "ignored_range",
+			for _, mode := range []string{"etag", "version", "version_and_etag", "version_and_weak_etag", "precondition_failed", "deleted_version", "ignored_range",
 				"start_conflict", "length_conflict", "size_conflict", "etag_conflict", "version_conflict", "no_identity", "weak_identity"} {
 				t.Run(mode, func(t *testing.T) {
 					ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -118,7 +143,8 @@ func TestBufferedRangeRecoveryHTTP(t *testing.T) {
 					stalls := mode != "ignored_range" && mode != "start_conflict" && mode != "length_conflict"
 					withoutIdentity := mode == "no_identity" || mode == "weak_identity"
 					resumable := stalls && !withoutIdentity
-					versioned := mode == "version" || mode == "version_conflict" || mode == "deleted_version"
+					versioned := mode == "version" || mode == "version_and_etag" || mode == "version_and_weak_etag" || mode == "version_conflict" || mode == "deleted_version"
+					expectVersionParam := mode == "version" || mode == "deleted_version" || mode == "version_and_weak_etag"
 					versionHeader := "x-amz-version-id"
 					requestID := "x-amz-request-id"
 					switch backend {
@@ -138,12 +164,26 @@ func TestBufferedRangeRecoveryHTTP(t *testing.T) {
 						lo, total, status := start, len(data), http.StatusPartialContent
 						replyTag, replyVersion := etag, version
 						switch mode {
-						case "no_identity", "version":
+						case "no_identity", "version", "deleted_version":
 							replyTag = ""
-						case "weak_identity":
+						case "weak_identity", "version_and_weak_etag":
 							replyTag = "W/" + etag
 						}
 						if call == 2 {
+							if (mode == "version_and_etag" || mode == "version_conflict") && r.URL.Query().Get("versionId") != "" {
+								// Simulate a GetObject-only IAM policy that rejects versioned requests.
+								w.Header().Set("Content-Type", "application/xml")
+								w.WriteHeader(http.StatusForbidden)
+								_, _ = io.WriteString(w, "<Error><Code>AccessDenied</Code><Message>GetObjectVersion denied</Message></Error>")
+								return
+							}
+							if mode == "version_and_weak_etag" && r.Header.Get("If-Match") != "" {
+								// Weak tags fail HTTP If-Match strong comparison even when unchanged.
+								w.Header().Set("Content-Type", "application/xml")
+								w.WriteHeader(http.StatusPreconditionFailed)
+								_, _ = io.WriteString(w, "<Error><Code>PreconditionFailed</Code><Message>weak etag</Message></Error>")
+								return
+							}
 							lo += 3
 							switch mode {
 							case "precondition_failed", "deleted_version":
@@ -247,7 +287,7 @@ func TestBufferedRangeRecoveryHTTP(t *testing.T) {
 						second := receiveRangeTest(t, seen)
 						require.Equal(t, "bytes=7-13", second.Header.Get("Range"))
 						require.NotEqual(t, first.RemoteAddr, second.RemoteAddr, "stalled connection must not be reused")
-						if versioned {
+						if expectVersionParam {
 							require.Equal(t, version, second.URL.Query().Get("versionId"))
 							require.Empty(t, second.Header.Get("If-Match"))
 						} else {
@@ -258,7 +298,7 @@ func TestBufferedRangeRecoveryHTTP(t *testing.T) {
 					}
 					err = receiveRangeTest(t, ready)
 					switch mode {
-					case "etag", "version", "no_identity", "weak_identity":
+					case "etag", "version", "version_and_etag", "version_and_weak_etag", "no_identity", "weak_identity":
 						require.NoError(t, err)
 						require.Equal(t, data[start:end], string(buf))
 					case "ignored_range", "start_conflict", "length_conflict":
@@ -470,6 +510,7 @@ func TestBufferedRangeTransientHTTP(t *testing.T) {
 		t.Run(backend, func(t *testing.T) {
 			cases := []string{
 				"open_503", "open_429", "open_reset", "body_eof", "body_version_reset",
+				"body_version_only_reset", "body_version_weak_etag_reset",
 				"body_no_identity", "body_zero_no_identity", "not_found", "forbidden", "bad_request", "truncated_bad_request",
 			}
 			switch backend {
@@ -494,7 +535,8 @@ func TestBufferedRangeTransientHTTP(t *testing.T) {
 					}
 					truncatedWithCode := strings.HasPrefix(name, "open_truncated_")
 					bodyFailure := strings.HasPrefix(name, "body_")
-					versioned := name == "body_version_reset"
+					versioned := name == "body_version_reset" || name == "body_version_only_reset" || name == "body_version_weak_etag_reset"
+					expectVersionParam := name == "body_version_only_reset" || name == "body_version_weak_etag_reset"
 					noIdentity := name == "body_no_identity" || name == "body_zero_no_identity"
 					bodyBytes := prefix
 					if name == "body_zero_no_identity" {
@@ -532,11 +574,27 @@ func TestBufferedRangeTransientHTTP(t *testing.T) {
 							_, _ = fmt.Fprintf(w, "<Error><Code>%s</Code><Message>%s</Message></Error>", code, message)
 							return
 						}
+						if !first && name == "body_version_reset" && r.URL.Query().Get("versionId") != "" {
+							w.Header().Set("Content-Type", "application/xml")
+							w.WriteHeader(http.StatusForbidden)
+							_, _ = io.WriteString(w, "<Error><Code>AccessDenied</Code><Message>GetObjectVersion denied</Message></Error>")
+							return
+						}
+						if !first && name == "body_version_weak_etag_reset" && r.Header.Get("If-Match") != "" {
+							w.Header().Set("Content-Type", "application/xml")
+							w.WriteHeader(http.StatusPreconditionFailed)
+							_, _ = io.WriteString(w, "<Error><Code>PreconditionFailed</Code><Message>weak etag</Message></Error>")
+							return
+						}
 						offset := start
 						if !first && bodyFailure {
 							offset += bodyBytes
 						}
-						if !noIdentity || !first {
+						switch {
+						case name == "body_version_only_reset":
+						case name == "body_version_weak_etag_reset":
+							w.Header().Set("ETag", "W/"+etag)
+						case !noIdentity || !first:
 							w.Header().Set("ETag", etag)
 						}
 						if versioned {
@@ -656,13 +714,15 @@ func TestBufferedRangeTransientHTTP(t *testing.T) {
 						offset += bodyBytes
 					}
 					require.Equal(t, rangeHeader(int64(offset), end), second.Header.Get("Range"))
-					if versioned {
+					if expectVersionParam {
 						require.Equal(t, version, second.URL.Query().Get("versionId"))
 						require.Empty(t, second.Header.Get("If-Match"))
 					} else if bodyFailure && bodyBytes > 0 {
 						require.Equal(t, etag, second.Header.Get("If-Match"))
+						require.Empty(t, second.URL.Query().Get("versionId"))
 					} else {
 						require.Empty(t, second.Header.Get("If-Match"))
+						require.Empty(t, second.URL.Query().Get("versionId"))
 					}
 					require.NoError(t, receiveRangeTest(t, done))
 					require.Equal(t, data[start:end], string(buf))
@@ -953,9 +1013,11 @@ func TestBufferedRangeOSSCredentialRefreshFailure(t *testing.T) {
 
 func TestBufferedRangePinsIdentityThroughZeroByteRecovery503(t *testing.T) {
 	const v1, v2 = "0123456789", "abcdefghij"
-	for _, versioned := range []bool{false, true} {
-		t.Run(fmt.Sprintf("versioned_%t", versioned), func(t *testing.T) {
+	for _, mode := range []string{"etag", "version_and_etag", "version_only", "version_and_weak_etag"} {
+		t.Run(mode, func(t *testing.T) {
 			const version = "v1+id"
+			versioned := mode != "etag"
+			expectVersionParam := mode == "version_only" || mode == "version_and_weak_etag"
 			var calls atomic.Int64
 			requests := make(chan *http.Request, 4)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -965,9 +1027,35 @@ func TestBufferedRangePinsIdentityThroughZeroByteRecovery503(t *testing.T) {
 					if versioned {
 						w.Header().Set("x-amz-version-id", version)
 					}
-					writeRangeHTTP(w, v1, 0)
+					switch mode {
+					case "version_only":
+						w.Header().Set("Last-Modified", time.Unix(1, 0).UTC().Format(http.TimeFormat))
+						w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(v1)-1, len(v1)))
+						w.Header().Set("Content-Length", strconv.Itoa(len(v1)))
+						w.WriteHeader(http.StatusPartialContent)
+					case "version_and_weak_etag":
+						w.Header().Set("ETag", `W/"fixture"`)
+						w.Header().Set("Last-Modified", time.Unix(1, 0).UTC().Format(http.TimeFormat))
+						w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(v1)-1, len(v1)))
+						w.Header().Set("Content-Length", strconv.Itoa(len(v1)))
+						w.WriteHeader(http.StatusPartialContent)
+					default:
+						writeRangeHTTP(w, v1, 0)
+					}
 					w.(http.Flusher).Flush()
 					<-r.Context().Done()
+					return
+				}
+				if mode == "version_and_etag" && r.URL.Query().Get("versionId") != "" {
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = io.WriteString(w, "<Error><Code>AccessDenied</Code><Message>GetObjectVersion denied</Message></Error>")
+					return
+				}
+				if expectVersionParam && r.Header.Get("If-Match") != "" {
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusPreconditionFailed)
+					_, _ = io.WriteString(w, "<Error><Code>PreconditionFailed</Code><Message>unexpected If-Match</Message></Error>")
 					return
 				}
 				if call == 2 {
@@ -975,12 +1063,23 @@ func TestBufferedRangePinsIdentityThroughZeroByteRecovery503(t *testing.T) {
 					_, _ = io.WriteString(w, "<Error><Code>SlowDown</Code></Error>")
 					return
 				}
-				if !versioned && r.Header.Get("If-Match") == `"fixture"` {
+				if mode == "etag" && r.Header.Get("If-Match") == `"fixture"` {
 					w.WriteHeader(http.StatusPreconditionFailed)
 					return
 				}
-				if versioned && r.URL.Query().Get("versionId") == version {
+				if expectVersionParam && r.URL.Query().Get("versionId") == version {
 					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if mode == "version_and_etag" && r.Header.Get("If-Match") == `"fixture"` {
+					// Even if the replacement object has the same strong ETag, the
+					// changed VersionID must still be rejected before publishing.
+					w.Header().Set("ETag", `"fixture"`)
+					w.Header().Set("x-amz-version-id", "v2")
+					w.Header().Set("Content-Range", "bytes 0-9/10")
+					w.Header().Set("Content-Length", strconv.Itoa(len(v2)))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = io.WriteString(w, v2)
 					return
 				}
 				w.Header().Set("ETag", `"v2"`)
@@ -1012,10 +1111,12 @@ func TestBufferedRangePinsIdentityThroughZeroByteRecovery503(t *testing.T) {
 			for i := 0; i < 2; i++ {
 				req := receiveRangeTest(t, requests)
 				require.Equal(t, "bytes=0-9", req.Header.Get("Range"))
-				if versioned {
+				if expectVersionParam {
 					require.Equal(t, version, req.URL.Query().Get("versionId"))
+					require.Empty(t, req.Header.Get("If-Match"))
 				} else {
 					require.Equal(t, `"fixture"`, req.Header.Get("If-Match"))
+					require.Empty(t, req.URL.Query().Get("versionId"))
 				}
 			}
 			got := receiveRangeTest(t, read)

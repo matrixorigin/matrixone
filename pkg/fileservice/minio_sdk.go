@@ -903,13 +903,11 @@ func (a *MinioSDK) minioRangeResponseHandler(open *rangeOpen, requestErr *error)
 func (a *MinioSDK) openRangeAttempt(ctx context.Context, key string, start, end int64, expected *ObjectIdentity) (io.ReadCloser, rangeAttemptResponse, error) {
 	options := minio.GetObjectOptions{}
 	options.Set("Range", rangeHeader(start, end))
-	if expected != nil {
-		if expected.VersionID != "" {
-			options.VersionID = expected.VersionID
-		} else {
-			// SetMatchETag adds quotes. Preserve the strong tag verbatim.
-			options.Set("If-Match", expected.ETag)
-		}
+	if ifMatch, versionID := rangeAttemptCondition(expected); ifMatch != "" {
+		// SetMatchETag adds quotes. Preserve the strong tag verbatim.
+		options.Set("If-Match", ifMatch)
+	} else if versionID != "" {
+		options.VersionID = versionID
 	}
 	perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
 		counter.FileService.S3.Get.Add(1)

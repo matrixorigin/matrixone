@@ -725,14 +725,12 @@ func (*QCloudSDK) rangeRetryable() func(error, int) bool {
 func (a *QCloudSDK) openRangeAttempt(ctx context.Context, key string, start, end int64, expected *ObjectIdentity) (io.ReadCloser, rangeAttemptResponse, error) {
 	opts := &cos.ObjectGetOptions{Range: rangeHeader(start, end)}
 	var version []string
-	if expected != nil {
-		if expected.VersionID != "" {
-			version = []string{url.QueryEscape(expected.VersionID)}
-		} else {
-			headers := make(http.Header)
-			headers.Set("If-Match", expected.ETag)
-			opts.XOptionHeader = &headers
-		}
+	if ifMatch, versionID := rangeAttemptCondition(expected); ifMatch != "" {
+		headers := make(http.Header)
+		headers.Set("If-Match", ifMatch)
+		opts.XOptionHeader = &headers
+	} else if versionID != "" {
+		version = []string{url.QueryEscape(versionID)}
 	}
 	perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
 		counter.FileService.S3.Get.Add(1)
