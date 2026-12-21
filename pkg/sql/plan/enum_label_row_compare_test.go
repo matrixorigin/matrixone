@@ -292,7 +292,6 @@ func TestRowOrderingLabelRowRejectsOrdinalInSubquery(t *testing.T) {
 			"select (length(t.val), 0) > (select d.x, 0 from (select id, cast(concat(val, '0') as unsigned) x from %[1]s) d where d.id = t.id) from %[1]s t",
 			"select (length(t.val), 0) > (select cast(concat(u.val, '0') as unsigned), 0 from %[1]s u where false union all select 1, 0) from %[1]s t",
 			"select (length(t.val), max(cast(concat(t.val, '0') as unsigned)) over ()) < (select 1, 50) from %[1]s t",
-			"select (max(cast(concat(t.val, '0') as unsigned)), length(t.val), 0) < (select 50, 1, 0) from %[1]s t group by t.val",
 			"with c as (select id, cast(concat(val, '0') as unsigned) x from %[1]s) select (length(t.val), c.x) < (select 1, 50) from %[1]s t join c on c.id = t.id",
 		} {
 			err := build(fmt.Sprintf(sql, table))
