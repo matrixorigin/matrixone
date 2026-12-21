@@ -61,6 +61,7 @@ func (c stringColumn) builder(t *testing.T) (*QueryBuilder, *pb.StatsInfo) {
 		for i := 1; i < 100; i++ {
 			h.StringResult = append(h.StringResult, stringPrefix64([]byte(sorted[i*len(sorted)/100])))
 		}
+		h.StringResult = slices.Compact(h.StringResult) // as ANALYZE keeps them
 		stats.ShuffleRangeMap["v"] = h
 	}
 	if c.sampled {
@@ -201,6 +202,10 @@ func TestStringSelectivityFromMinMax(t *testing.T) {
 	require.Equal(t, defaultStringRangeSelectivity, split.selectivity(t, "< prefix5"))
 	require.Equal(t, defaultLikeSelectivity, split.selectivity(t, "like prefix1%"))
 	require.Equal(t, defaultStringRangeSelectivity, split.selectivity(t, "> prefix99"))
+	require.Equal(t, defaultStringRangeSelectivity, split.selectivity(t, "< prefix5 and < prefix6"), "one interval")
+	split.nulls = 990000
+	require.InDelta(t, defaultLikeSelectivity/100, split.selectivity(t, "like prefix1%"), 1e-9, "of the values")
+	split.nulls = 0
 	require.Equal(t, minStringRangeSelectivity, split.selectivity(t, "> prefixa"), "above the maximum")
 	require.Equal(t, minStringRangeSelectivity, split.selectivity(t, "< prefix"), "below the minimum")
 }
@@ -215,9 +220,19 @@ func twoPrefixes() []string {
 }
 
 func TestStringSelectivityFromHistogram(t *testing.T) {
-	split := stringColumn{values: twoPrefixes(), overlap: 0.1}
-	require.InDelta(t, 0.5, split.selectivity(t, "< prefix5"), 0.02)
-	require.InDelta(t, 0.5, split.selectivity(t, "like prefix1%"), 0.02)
+	// The minimum and the maximum keep the same 6 bytes, the histogram all 8.
+	var split []string
+	for _, prefix := range []string{"prefix1", "prefix9"} {
+		for _, last := range "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmn" {
+			for range 100 {
+				split = append(split, prefix+string(last))
+			}
+		}
+	}
+	histogram := stringColumn{values: split, overlap: 0.1}
+	require.InDelta(t, 0.5, histogram.selectivity(t, "< prefix5"), 0.02)
+	require.InDelta(t, 0.5, histogram.selectivity(t, "like prefix1%"), 0.02)
+	require.InDelta(t, 0.36, histogram.selectivity(t, "< prefix1a"), 0.02) // 36 of the 100 values
 	column := stringColumn{values: numberedNames(9999), overlap: 0.1}
 	require.InDelta(t, 0.555, column.selectivity(t, "> n5"), 0.02)
 	require.InDelta(t, 0.111, column.selectivity(t, "like n2%"), 0.02)

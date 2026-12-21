@@ -101,7 +101,10 @@ func (s stringStats) interval(lower, upper stringBound, guess float64) (float64,
 		to, outside, known = at, outside || side < 0, known && ok
 	}
 	least := minStringRangeSelectivity
-	if !outside && (!known || !resolves && lower.set && upper.set) {
+	if !outside && !known {
+		return guess * s.notNull(), true
+	}
+	if !outside && !resolves && lower.set && upper.set {
 		return 0, false
 	}
 	if !outside && !resolves {
