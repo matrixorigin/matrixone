@@ -517,7 +517,7 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 			}
 			switch level {
 			case "REPEATABLE-READ":
-				opts = append(opts, txnclient.WithTxnIsolation(pbtxn.TxnIsolation_SI))
+				opts = append(opts, txnclient.WithRepeatableReads())
 			case "READ-COMMITTED":
 				opts = append(opts, txnclient.WithTxnIsolation(pbtxn.TxnIsolation_RC))
 			}

@@ -58,6 +58,34 @@ func TestIssue30245LockingReadRetriesBeforeLimit(t *testing.T) {
 		require.NoError(t, db.QueryRowContext(ctx,
 			"select rel_id from mo_catalog.mo_tables where reldatabase=? and relname='t'", database).Scan(&tableID))
 
+		t.Run("repeatable consistent reads", func(t *testing.T) {
+			reader, err := db.Conn(ctx)
+			require.NoError(t, err)
+			defer reader.Close()
+			var saved string
+			require.NoError(t, reader.QueryRowContext(ctx, "select @@transaction_isolation").Scan(&saved))
+			defer func() {
+				_, err := reader.ExecContext(ctx, fmt.Sprintf("set session transaction_isolation='%s'", saved))
+				require.NoError(t, err)
+			}()
+			_, err = reader.ExecContext(ctx, "set session transaction isolation level repeatable read")
+			require.NoError(t, err)
+			tx, err := reader.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			defer tx.Rollback()
+			const q = "select count(*) from " + table + " where id='rr_probe'"
+			var n int
+			require.NoError(t, tx.QueryRowContext(ctx, q).Scan(&n))
+			require.Zero(t, n)
+			execSQLRequire(t, ctx, db, "insert into "+table+" values ('rr_probe', 1)")
+			require.NoError(t, tx.QueryRowContext(ctx, q).Scan(&n))
+			require.Zero(t, n)
+			require.NoError(t, tx.Commit())
+			require.NoError(t, reader.QueryRowContext(ctx, q).Scan(&n))
+			require.Equal(t, 1, n)
+			execSQLRequire(t, ctx, db, "delete from "+table+" where id='rr_probe'")
+		})
+
 		for index, tc := range []struct {
 			name         string
 			suffix       string
