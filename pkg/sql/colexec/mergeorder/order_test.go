@@ -1464,47 +1464,6 @@ func TestComputeWinnerChunkFallbackToOne(t *testing.T) {
 	require.Equal(t, 1, ctr.computeWinnerChunk(root, second, 3))
 }
 
-func TestComputeBatchDrainChunkFixedWidth(t *testing.T) {
-	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
-	defer func() {
-		proc.Free()
-		require.Equal(t, int64(0), proc.Mp().CurrNB())
-	}()
-
-	src := batch.NewWithSize(1)
-	values := make([]int64, 100)
-	for i := range values {
-		values[i] = int64(i)
-	}
-	src.Vecs[0] = testutil.NewVector(100, types.T_int64.ToType(), proc.Mp(), false, values)
-	src.SetRowCount(100)
-	defer src.Clean(proc.Mp())
-
-	require.Equal(t, 100, computeBatchDrainChunk(src, 0, 0, calcFixedRowBytes(src.Vecs)))
-	require.Equal(t, 1, computeBatchDrainChunk(src, 0, maxBatchSizeToSend-1, calcFixedRowBytes(src.Vecs)))
-}
-
-func TestComputeBatchDrainChunkVarlen(t *testing.T) {
-	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
-	defer func() {
-		proc.Free()
-		require.Equal(t, int64(0), proc.Mp().CurrNB())
-	}()
-
-	src := batch.NewWithSize(1)
-	values := make([]string, 100)
-	for i := range values {
-		values[i] = fmt.Sprintf("v-%d", i)
-	}
-	src.Vecs[0] = testutil.NewVector(100, types.T_varchar.ToType(), proc.Mp(), false, values)
-	src.SetRowCount(100)
-	defer src.Clean(proc.Mp())
-
-	chunk := computeBatchDrainChunk(src, 0, 0, calcFixedRowBytes(src.Vecs))
-	require.Greater(t, chunk, 0)
-	require.LessOrEqual(t, chunk, maxVarlenDrainChunkRows)
-}
-
 func TestComputeInMemoryWinnerChunkThreeRuns(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	defer func() {

@@ -40,6 +40,10 @@ type runMerger struct {
 	ctr   *container
 	nodes []int32
 	alive int
+	// A row takes fixedBytes in the output, plus its strings that are not
+	// inlined in the columns varlenCols.
+	fixedBytes int
+	varlenCols []int
 	// second is the run whose row follows the winner's, or noRun when it is not
 	// known. It stays the same for as long as the winner does.
 	second int32
@@ -47,30 +51,27 @@ type runMerger struct {
 	pendingRuns [batchSizeCheckInterval]int32
 	pendingRows [batchSizeCheckInterval]int64
 	pending     int
-	// pendingBytes is the size of the pending rows in the output. It is only
-	// counted if mayFill: all rows together may exceed an output batch.
+	// pendingBytes is what the pending rows add to the Size of the output.
 	pendingBytes int
-	mayFill      bool
 	sources      [batchSizeCheckInterval]*vector.Vector
 }
 
 func newRunMerger(ctr *container) *runMerger {
 	m := &runMerger{ctr: ctr, nodes: make([]int32, max(1, len(ctr.batchList))), second: noRun}
-	size := 0
 	for _, bat := range ctr.batchList {
 		if bat == nil {
 			continue
 		}
-		m.alive++
-		size += bat.Size()
-		for _, vec := range bat.Vecs {
-			// Size counts a string that these share only once.
-			if vec.GetType().IsVarlen() && (vec.IsConst() || vec.IsDict()) {
-				m.mayFill = true
+		if m.alive == 0 {
+			for i, vec := range bat.Vecs {
+				m.fixedBytes += vec.GetType().TypeSize()
+				if vec.GetType().IsVarlen() {
+					m.varlenCols = append(m.varlenCols, i)
+				}
 			}
 		}
+		m.alive++
 	}
-	m.mayFill = m.mayFill || size >= maxBatchSizeToSend
 	m.nodes[0] = m.play(1)
 	return m
 }
@@ -136,39 +137,70 @@ func (m *runMerger) runnerUp() int {
 	return int(m.second)
 }
 
-// pick adds up to cnt of the next rows of run to the pending ones and returns
-// how many it added. It stops when no more fit into the pending rows, or with
-// the row that makes them at least room bytes.
-func (m *runMerger) pick(run, cnt, room int) int {
-	cnt = min(cnt, batchSizeCheckInterval-m.pending)
+// fit returns how many of the next cnt rows of run to take, and their size in
+// the output: all of them, or up to the row that reaches room bytes. The rows
+// are measured one by one. An average row size, or the Size of the run, would
+// miss wide rows and strings that several rows of the run share.
+func (m *runMerger) fit(run, cnt, room int) (rows, size int) {
+	if len(m.varlenCols) == 0 {
+		if cnt*m.fixedBytes > room {
+			cnt = min(cnt, max(1, (room+m.fixedBytes-1)/m.fixedBytes))
+		}
+		return cnt, cnt * m.fixedBytes
+	}
+	start := int(m.ctr.indexList[run])
+	vecs := m.ctr.batchList[run].Vecs
+	size = cnt * m.fixedBytes
+	for _, col := range m.varlenCols {
+		size += longStringBytes(vecs[col], start, cnt)
+	}
+	if size <= room {
+		return cnt, size
+	}
+	size = 0
+	for rows < cnt && (rows == 0 || size < room) {
+		size += m.fixedBytes
+		for _, col := range m.varlenCols {
+			size += longStringBytes(vecs[col], start+rows, 1)
+		}
+		rows++
+	}
+	return rows, size
+}
+
+// longStringBytes returns the total length of the strings in cnt rows of vec
+// that are not inlined.
+func longStringBytes(vec *vector.Vector, start, cnt int) int {
+	size := 0
+	if vec.IsConst() || vec.IsDict() || vec.HasNull() {
+		for row := start; row < start+cnt; row++ {
+			if !vec.IsNull(uint64(row)) {
+				if n := len(vec.GetBytesAt(row)); n > types.VarlenaInlineSize {
+					size += n
+				}
+			}
+		}
+		return size
+	}
+	values := vector.MustFixedColNoTypeCheck[types.Varlena](vec)[start : start+cnt]
+	for i := range values {
+		if !values[i].IsSmall() {
+			_, n := values[i].OffsetLen()
+			size += int(n)
+		}
+	}
+	return size
+}
+
+// pick adds the next cnt rows of run, of size bytes, to the pending ones.
+func (m *runMerger) pick(run, cnt, size int) {
 	start := m.ctr.indexList[run]
 	for i := range cnt {
 		m.pendingRuns[m.pending] = int32(run)
 		m.pendingRows[m.pending] = start + int64(i)
 		m.pending++
-		if m.mayFill {
-			m.pendingBytes += rowBytes(m.ctr.batchList[run], int(start)+i)
-			if m.pendingBytes >= room {
-				return i + 1
-			}
-		}
 	}
-	return cnt
-}
-
-// rowBytes returns what row adds to the Size of a batch it is copied to.
-func rowBytes(bat *batch.Batch, row int) int {
-	size := 0
-	for _, vec := range bat.Vecs {
-		typ := vec.GetType()
-		size += typ.TypeSize()
-		if typ.IsVarlen() && !vec.IsNull(uint64(row)) {
-			if n := len(vec.GetBytesAt(row)); n > types.VarlenaInlineSize {
-				size += n
-			}
-		}
-	}
-	return size
+	m.pendingBytes += size
 }
 
 // flush appends the pending rows to out.

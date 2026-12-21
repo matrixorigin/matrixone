@@ -95,62 +95,6 @@ func (ctr *container) generateCompares(fs []*plan.OrderBySpec) (err error) {
 	return err
 }
 
-func calcFixedRowBytes(vecs []*vector.Vector) int {
-	rowBytes := 0
-	for _, vec := range vecs {
-		typ := vec.GetType()
-		if typ.IsVarlen() {
-			return 0
-		}
-		rowBytes += typ.TypeSize()
-	}
-	if rowBytes < 1 {
-		return 0
-	}
-	return rowBytes
-}
-
-func computeBatchDrainChunk(src *batch.Batch, start int64, currentSize int, fixedRowBytes int) int {
-	remaining := src.RowCount() - int(start)
-	if remaining <= 0 {
-		return 0
-	}
-	budget := maxBatchSizeToSend - currentSize
-	if budget <= 0 {
-		return 0
-	}
-
-	if fixedRowBytes > 0 {
-		maxByBudget := budget / fixedRowBytes
-		if maxByBudget < 1 {
-			maxByBudget = 1
-		}
-		if maxByBudget > maxDrainChunkRows {
-			maxByBudget = maxDrainChunkRows
-		}
-		if maxByBudget < remaining {
-			return maxByBudget
-		}
-		return remaining
-	}
-
-	avgRowBytes := src.Size() / max(1, src.RowCount())
-	if avgRowBytes < 1 {
-		avgRowBytes = 1
-	}
-	maxByBudget := budget / avgRowBytes
-	if maxByBudget < 1 {
-		maxByBudget = 1
-	}
-	if maxByBudget > maxVarlenDrainChunkRows {
-		maxByBudget = maxVarlenDrainChunkRows
-	}
-	if maxByBudget < remaining {
-		return maxByBudget
-	}
-	return remaining
-}
-
 func (ctr *container) compareInMemoryRows(left int, leftRow int64, right int, rightRow int64) int {
 	return ctr.compares.Compare(ctr.orderKeys[left], leftRow, ctr.orderKeys[right], rightRow)
 }
@@ -261,11 +205,6 @@ func (ctr *container) pickAndSend(proc *process.Process, result *vm.CallResult) 
 		return true, nil
 	}
 	wholeLength := 0
-	fixedRowBytes := calcFixedRowBytes(ctr.buf.Vecs)
-	winnerLimit := maxWinnerChunkRows
-	if fixedRowBytes == 0 {
-		winnerLimit = maxVarlenDrainChunkRows // computeBatchDrainChunk takes no more
-	}
 	last := -1
 	outSize, full := 0, false
 	for merger.alive > 0 && !full {
@@ -279,29 +218,30 @@ func (ctr *container) pickAndSend(proc *process.Process, result *vm.CallResult) 
 		} else if run == last {
 			// A run that wins twice may win for long: look for all of its rows
 			// that sort before those of the other runs.
-			chunk = ctr.computeInMemoryWinnerChunk(run, merger.runnerUp(), winnerLimit)
+			chunk = ctr.computeInMemoryWinnerChunk(run, merger.runnerUp(), maxWinnerChunkRows)
 		}
 		last = run
 
-		if chunk < minCopiedChunk {
-			chunk = merger.pick(run, chunk, maxBatchSizeToSend-outSize)
-			full = outSize+merger.pendingBytes >= maxBatchSizeToSend
-			if full || merger.pending == batchSizeCheckInterval || chunk == remaining {
-				if err = merger.flush(ctr.buf, mp); err != nil {
-					return false, err
-				}
-				outSize = ctr.buf.Size()
-			}
-		} else {
+		copied := chunk >= minCopiedChunk
+		if !copied {
+			chunk = min(chunk, batchSizeCheckInterval-merger.pending)
+		}
+		room := maxBatchSizeToSend - outSize - merger.pendingBytes
+		chunk, size := merger.fit(run, chunk, room)
+		full = size >= room
+		if !copied {
+			merger.pick(run, chunk, size)
+		}
+		if copied || full || merger.pending == batchSizeCheckInterval || chunk == remaining {
 			if err = merger.flush(ctr.buf, mp); err != nil {
 				return false, err
 			}
-			chunk = min(chunk, max(1, computeBatchDrainChunk(src, start, ctr.buf.Size(), fixedRowBytes)))
-			if err = appendContiguousRows(ctr.buf, src, start, chunk, mp); err != nil {
-				return false, err
+			if copied {
+				if err = appendContiguousRows(ctr.buf, src, start, chunk, mp); err != nil {
+					return false, err
+				}
 			}
 			outSize = ctr.buf.Size()
-			full = outSize >= maxBatchSizeToSend
 		}
 		wholeLength += chunk
 		ctr.advanceInMemoryBatch(proc, run, chunk)

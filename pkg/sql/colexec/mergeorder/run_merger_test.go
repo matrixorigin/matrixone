@@ -158,10 +158,46 @@ func testMergeRandomRuns(t *testing.T, runs int, distinct int64, clustered bool)
 	require.Zero(t, mp.CurrNB())
 }
 
-// TestMergeWideRowsStopsAtOutputLimit merges two runs with short winning
-// ranges of rows of up to 44 MiB. The output must be cut at the row that
-// reaches maxBatchSizeToSend: a larger batch exceeds the memory budget.
+// TestMergeWideRowsStopsAtOutputLimit merges two runs of wide rows. The output
+// must be cut at the row that reaches maxBatchSizeToSend: a larger batch
+// exceeds the memory budget.
 func TestMergeWideRowsStopsAtOutputLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		budget    int64
+		runs      [2][]int64
+		megabytes []int // of each blob of the row with that key
+		constant  bool  // the blobs of a run are constant vectors
+		want      [][]int64
+	}{{
+		name:      "short ranges",
+		budget:    200 << 20,
+		runs:      [2][]int64{{0, 1, 4}, {2, 3, 5}},
+		megabytes: []int{2, 2, 6, 6, 11, 0},
+		want:      [][]int64{{0, 1, 2, 3}, {4, 5}},
+	}, {
+		name:      "long range with a narrow first row",
+		budget:    184 << 20,
+		runs:      [2][]int64{{0, 1, 11}, {2, 3, 4, 5, 6, 7, 8, 9, 10}},
+		megabytes: []int{4, 4, 0, 2, 3, 3, 7, 0, 0, 0, 0, 0},
+		want:      [][]int64{{0, 1, 2, 3, 4, 5}, {6, 7, 8, 9, 10, 11}},
+	}, {
+		name:      "strings shared by the rows of a run",
+		budget:    120 << 20,
+		runs:      [2][]int64{{0, 1, 4}, {2, 3, 5}},
+		megabytes: []int{7, 7, 1, 1, 7, 1},
+		constant:  true,
+		want:      [][]int64{{0, 1, 2, 3}, {4, 5}},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, mergeWideRows(t, tc.budget, tc.runs, tc.megabytes, tc.constant))
+		})
+	}
+}
+
+// mergeWideRows merges runs of rows with a key and four blobs and returns the
+// keys of each output batch.
+func mergeWideRows(t *testing.T, budget int64, runs [2][]int64, megabytes []int, constant bool) [][]int64 {
 	const blobs = 4
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	mp := proc.Mp()
@@ -169,21 +205,23 @@ func TestMergeWideRowsStopsAtOutputLimit(t *testing.T) {
 		OrderBySpecs:   []*plan.OrderBySpec{{Expr: newExpression(0, types.T_int64)}},
 		SpillThreshold: 512 << 20,
 	}
-	state := installMergeOrderTestAllocation(t, op, proc, 200<<20)
-	megabytes := map[int64]int{0: 2, 1: 2, 2: 6, 3: 6, 4: 11, 5: 0}
-	payload := make([]byte, 11<<20)
-	runs := [][]int64{{0, 1, 4}, {2, 3, 5}}
+	state := installMergeOrderTestAllocation(t, op, proc, uint64(budget))
+	payload := make([]byte, slices.Max(megabytes)<<20)
 	input := make([]*batch.Batch, 0, len(runs))
 	for _, keys := range runs {
 		bat := batch.NewWithSize(1 + blobs)
 		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
-		for i := range blobs {
-			bat.Vecs[1+i] = vector.NewVec(types.T_blob.ToType(), mp)
-		}
-		for _, key := range keys {
-			require.NoError(t, vector.AppendFixed(bat.Vecs[0], key, false, mp))
-			for i := range blobs {
-				require.NoError(t, vector.AppendBytes(bat.Vecs[1+i], payload[:megabytes[key]<<20], false, mp))
+		require.NoError(t, vector.AppendFixedList(bat.Vecs[0], keys, nil, mp))
+		for i := 1; i <= blobs; i++ {
+			if constant {
+				vec, err := vector.NewConstBytes(types.T_blob.ToType(), payload[:megabytes[keys[0]]<<20], len(keys), mp)
+				require.NoError(t, err)
+				bat.Vecs[i] = vec
+				continue
+			}
+			bat.Vecs[i] = vector.NewVec(types.T_blob.ToType(), mp)
+			for _, key := range keys {
+				require.NoError(t, vector.AppendBytes(bat.Vecs[i], payload[:megabytes[key]<<20], false, mp))
 			}
 		}
 		bat.SetRowCount(len(keys))
@@ -198,8 +236,8 @@ func TestMergeWideRowsStopsAtOutputLimit(t *testing.T) {
 		if bat := result.Batch; bat != nil && bat.RowCount() > 0 {
 			keys := slices.Clone(vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0]))
 			for row, key := range keys {
-				for i := range blobs {
-					require.Len(t, bat.Vecs[1+i].GetBytesAt(row), megabytes[key]<<20)
+				for i := 1; i <= blobs; i++ {
+					require.Len(t, bat.Vecs[i].GetBytesAt(row), megabytes[key]<<20)
 				}
 			}
 			batches = append(batches, keys)
@@ -209,18 +247,19 @@ func TestMergeWideRowsStopsAtOutputLimit(t *testing.T) {
 		}
 	}
 	require.False(t, op.ctr.spilling)
-	require.Equal(t, [][]int64{{0, 1, 2, 3}, {4, 5}}, batches)
 
 	op.Children[0].Free(proc, false, nil)
 	op.Free(proc, false, nil)
 	finalizeMergeOrderTestAllocation(t, op, state)
 	proc.Free()
 	require.Zero(t, mp.CurrNB())
+	return batches
 }
 
-// TestRowBytesIsOutputSize checks that rowBytes adds up to the Size of the
-// batch the rows are copied to, for NULL, inlined, long and constant strings.
-func TestRowBytesIsOutputSize(t *testing.T) {
+// TestFitIsOutputSize checks that fit returns the Size of the batch the rows
+// are copied to, for NULL, inlined, long and constant strings, and that it
+// stops with the row that reaches the limit.
+func TestFitIsOutputSize(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	mp := proc.Mp()
 	bat := batch.NewWithSize(3)
@@ -240,16 +279,28 @@ func TestRowBytesIsOutputSize(t *testing.T) {
 	merger := newRunMerger(&container{
 		batchList: []*batch.Batch{bat, nil}, indexList: []int64{0, -1},
 	})
-	require.True(t, merger.mayFill)
-	require.Equal(t, rows, merger.pick(0, rows, maxBatchSizeToSend))
-	picked := merger.pendingBytes
+	taken, size := merger.fit(0, rows, maxBatchSizeToSend)
+	require.Equal(t, rows, taken)
+	merger.pick(0, taken, size)
 	out := batch.NewWithSize(3)
 	for i := range out.Vecs {
 		out.Vecs[i] = vector.NewVec(*bat.Vecs[i].GetType(), mp)
 	}
 	require.NoError(t, merger.flush(out, mp))
-	require.Equal(t, out.Size(), picked)
+	require.Equal(t, out.Size(), size)
 	require.Zero(t, merger.pendingBytes)
+
+	// The first row takes 4 + 24 + 24 + 100 bytes.
+	for room, want := range map[int]int{0: 1, 1: 1, 152: 1, 153: 2} {
+		taken, _ = merger.fit(0, rows, room)
+		require.Equal(t, want, taken, room)
+	}
+	fixed := &runMerger{fixedBytes: 10}
+	for room, want := range map[int]int{0: 1, 1: 1, 10: 1, 11: 2, 1000: rows} {
+		taken, size = fixed.fit(0, rows, room)
+		require.Equal(t, want, taken, room)
+		require.Equal(t, 10*want, size)
+	}
 
 	out.Clean(mp)
 	bat.Clean(mp)
