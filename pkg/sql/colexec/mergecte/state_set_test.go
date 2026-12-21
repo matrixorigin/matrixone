@@ -107,8 +107,10 @@ func testSplitKeys(t *testing.T, oids []types.T, splitRows int) {
 	require.Zero(t, proc.Mp().CurrNB())
 }
 
-// A failure on a worker fails the batch, and the set can still be freed; so
-// can a set whose split could not create its tables.
+// A split that cannot create its tables keeps the one table with all its keys,
+// and the set goes on with it alone. Hashing that fails on several workers is
+// done again alone, after the workers' scratch is released; a failure alone
+// fails the batch. The set can still be freed.
 func TestStateSetErrors(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
@@ -126,36 +128,69 @@ func TestStateSetErrors(t *testing.T) {
 	}
 	var inserted bitmap.Bitmap
 	require.NoError(t, inserted.InitWithSize(8192, mp))
+	// insert adds keys 0..n-1 and returns how many were new.
+	insert := func(set *stateSet[uint64], n int, hash hashRows[uint64]) (int, error) {
+		inserted.Clear()
+		var err error
+		if set.split(n) {
+			err = set.insertSplit(n, hash, nil, 0, &inserted)
+		} else {
+			for i := 0; i < n && err == nil; i += 256 {
+				states := make([]uint64, min(n-i, 256))
+				if err = hash(0, i, i+len(states), states); err == nil {
+					err = set.insertOne(states, nil, i, &inserted)
+				}
+			}
+		}
+		return inserted.Count(), err
+	}
 	hash := func(_, from, to int, states []uint64) error {
 		for i := from; i < to; i++ {
-			states[i] = mix64(uint64(i))
+			states[i-from] = mix64(uint64(i))
 		}
 		return nil
 	}
 
-	// The split fails: the one table goes on alone.
-	set, err := newStateSet(newTable, sc, 4, 1)
+	set, err := newStateSet(newTable, sc, 4, 1000)
 	require.NoError(t, err)
-	require.NoError(t, set.insert(8192, hash, nil, 0, &inserted))
+	news, err := insert(set, 300, hash)
+	require.NoError(t, err)
+	require.Equal(t, 300, news)
+	// The split fails on its second table: the keys seen stay seen.
+	news, err = insert(set, 8192, hash)
+	require.NoError(t, err)
+	require.Equal(t, 8192-300, news)
 	require.Len(t, set.tables, 1)
 	require.Equal(t, 1, set.workers)
-	require.Equal(t, 8192, inserted.Count())
+	require.Equal(t, uint64(8192), set.tables[0].cardinality())
+	require.Nil(t, set.states)
+	require.Nil(t, set.crew)
 	set.free()
-	inserted.Clear()
 
 	tables = 10
 	set, err = newStateSet(newTable, sc, 4, 1)
 	require.NoError(t, err)
-	require.NoError(t, set.insert(8192, hash, nil, 0, &inserted))
-	require.Len(t, set.tables, 4)
-	require.Equal(t, 8192, inserted.Count())
-	failing := func(w, from, to int, states []uint64) error {
-		if w == 2 {
+	released := 0
+	set.onHashAlone = func() { released++ }
+	failed := false
+	failOnce := func(w, from, to int, states []uint64) error {
+		if w == 2 && !failed {
+			failed = true
 			return moerr.NewInternalErrorNoCtx("hash failed")
 		}
 		return hash(w, from, to, states)
 	}
-	require.ErrorContains(t, set.insert(8192, failing, nil, 0, &inserted), "hash failed")
+	news, err = insert(set, 8192, failOnce)
+	require.NoError(t, err)
+	require.Len(t, set.tables, 4)
+	require.Equal(t, 8192, news)
+	require.True(t, set.hashAlone)
+	require.Equal(t, 1, released)
+	failing := func(w, from, to int, states []uint64) error {
+		return moerr.NewInternalErrorNoCtx("hash failed")
+	}
+	_, err = insert(set, 8192, failing)
+	require.ErrorContains(t, err, "hash failed")
 	set.free()
 	inserted.Free()
 	require.Zero(t, mp.CurrNB())

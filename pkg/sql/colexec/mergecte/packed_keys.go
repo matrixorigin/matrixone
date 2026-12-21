@@ -44,9 +44,13 @@ type packedKeys struct {
 	nulls    stateTable[[3]uint64]
 	newTable func() (stateTable[[3]uint64], error)
 	scratch  scratch
-	// 1 or 0 for each row of a batch with or without a NULL.
-	hasNull []int64
-	noNull  []int64
+	// The states of UnitLimit rows on one table, and 1 or 0 for each row with
+	// or without a NULL; on a split set, for each row of a batch.
+	states       [hashmap.UnitLimit][3]uint64
+	hasNull      [hashmap.UnitLimit]int64
+	noNull       [hashmap.UnitLimit]int64
+	batchHasNull []int64
+	batchNoNull  []int64
 	// The rows with a NULL are inserted UnitLimit at a time.
 	values    [hashmap.UnitLimit]uint64
 	nullKeys  [hashmap.UnitLimit][]byte
@@ -80,29 +84,55 @@ func newPackedKeys(proc *process.Process, ctr *container) (*packedKeys, error) {
 
 // insert adds the n rows of vecs from start and marks the new ones in inserted.
 func (k *packedKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
-	if err := growScratch(k.scratch, &k.hasNull, n); err != nil {
-		return err
+	if k.set.split(n) {
+		return k.insertSplit(vecs, start, n, inserted)
 	}
-	if err := growScratch(k.scratch, &k.noNull, n); err != nil {
-		return err
+	for i := 0; i < n; i += hashmap.UnitLimit {
+		m := min(n-i, hashmap.UnitLimit)
+		states := k.states[:m]
+		packStates(states, vecs, start+i)
+		withNull := findNulls(vecs, start+i, k.hasNull[:m], k.noNull[:m])
+		var take []int64
+		if withNull {
+			take = k.noNull[:m]
+		}
+		if err := k.set.insertOne(states, take, start+i, inserted); err != nil {
+			return err
+		}
+		if withNull {
+			if err := k.insertNulls(vecs, start+i, k.hasNull[:m], inserted); err != nil {
+				return err
+			}
+		}
 	}
-	withNull := k.findNulls(vecs, start, n)
+	return nil
+}
+
+// insertSplit adds the rows to a split set, all at once.
+func (k *packedKeys) insertSplit(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
 	var take []int64
-	if withNull {
-		take = k.noNull[:n]
+	if mayHaveNulls(vecs) {
+		if err := growScratch(k.scratch, &k.batchHasNull, n); err != nil {
+			return err
+		}
+		if err := growScratch(k.scratch, &k.batchNoNull, n); err != nil {
+			return err
+		}
+		findNulls(vecs, start, k.batchHasNull[:n], k.batchNoNull[:n])
+		take = k.batchNoNull[:n]
 	}
 	pack := func(_, from, to int, states [][3]uint64) error {
-		packStates(states[from:to], vecs, start+from)
+		packStates(states[:to-from], vecs, start+from)
 		return nil
 	}
-	if err := k.set.insert(n, pack, take, start, inserted); err != nil {
+	if err := k.set.insertSplit(n, pack, take, start, inserted); err != nil {
 		return err
 	}
-	if !withNull {
+	if take == nil {
 		return nil
 	}
 	for i := 0; i < n; i += hashmap.UnitLimit {
-		hasNull := k.hasNull[i:min(n, i+hashmap.UnitLimit)]
+		hasNull := k.batchHasNull[i:min(n, i+hashmap.UnitLimit)]
 		if !slices.Contains(hasNull, 1) {
 			continue
 		}
@@ -126,19 +156,22 @@ func packStates(states [][3]uint64, vecs []*vector.Vector, start int) {
 	}
 }
 
-// findNulls sets hasNull and noNull, 1 or 0 for each row, and reports whether
-// any row has a NULL.
-func (k *packedKeys) findNulls(vecs []*vector.Vector, start, n int) bool {
-	any := false
+// mayHaveNulls reports whether a column of vecs has a NULL.
+func mayHaveNulls(vecs []*vector.Vector) bool {
 	for _, vec := range vecs {
 		if vec.IsConstNull() || !vec.IsConst() && vec.GetNulls().Any() {
-			any = true
+			return true
 		}
 	}
-	if !any {
+	return false
+}
+
+// findNulls sets hasNull and noNull, 1 or 0 for each row from start, and
+// reports whether a column has a NULL.
+func findNulls(vecs []*vector.Vector, start int, hasNull, noNull []int64) bool {
+	if !mayHaveNulls(vecs) {
 		return false
 	}
-	hasNull := k.hasNull[:n]
 	clear(hasNull)
 	for _, vec := range vecs {
 		switch {
@@ -156,7 +189,7 @@ func (k *packedKeys) findNulls(vecs []*vector.Vector, start, n int) bool {
 		}
 	}
 	for i, null := range hasNull {
-		k.noNull[i] = 1 - null
+		noNull[i] = 1 - null
 	}
 	return true
 }
@@ -267,8 +300,8 @@ func (k *packedKeys) size() int64 {
 
 func (k *packedKeys) free() {
 	k.set.free()
-	freeScratch(k.scratch, &k.hasNull)
-	freeScratch(k.scratch, &k.noNull)
+	freeScratch(k.scratch, &k.batchHasNull)
+	freeScratch(k.scratch, &k.batchNoNull)
 	if k.nulls != nil {
 		k.nulls.free()
 	}

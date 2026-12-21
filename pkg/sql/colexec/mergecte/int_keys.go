@@ -16,6 +16,7 @@ package mergecte
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -27,8 +28,11 @@ type intKeys struct {
 	set      *stateSet[uint64]
 	scratch  scratch
 	seenNull bool
-	// notNull is 1 or 0 for each row of a batch without or with NULL.
-	notNull []int64
+	// The states of UnitLimit rows on one table, and 1 or 0 for each row
+	// without or with NULL; on a split set, for each row of a batch.
+	states       [hashmap.UnitLimit]uint64
+	notNull      [hashmap.UnitLimit]int64
+	batchNotNull []int64
 }
 
 func newIntKeys(proc *process.Process, ctr *container) (*intKeys, error) {
@@ -50,33 +54,60 @@ func (k *intKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.B
 		}
 		return nil
 	}
-	var take []int64
-	if !vec.IsConst() && vec.GetNulls().Any() {
-		if err := growScratch(k.scratch, &k.notNull, n); err != nil {
+	nulls := !vec.IsConst() && vec.GetNulls().Any()
+	if k.set.split(n) {
+		var take []int64
+		if nulls {
+			if err := growScratch(k.scratch, &k.batchNotNull, n); err != nil {
+				return err
+			}
+			take = k.batchNotNull[:n]
+			k.findNulls(vec, start, take, inserted)
+		}
+		hash := func(_, from, to int, states []uint64) error {
+			hashInts(states[:to-from], vec, start+from)
+			return nil
+		}
+		return k.set.insertSplit(n, hash, take, start, inserted)
+	}
+	for i := 0; i < n; i += hashmap.UnitLimit {
+		m := min(n-i, hashmap.UnitLimit)
+		var take []int64
+		if nulls {
+			take = k.notNull[:m]
+			k.findNulls(vec, start+i, take, inserted)
+		}
+		states := k.states[:m]
+		hashInts(states, vec, start+i)
+		if err := k.set.insertOne(states, take, start+i, inserted); err != nil {
 			return err
 		}
-		take = k.notNull[:n]
-		nulls := vec.GetNulls()
-		for i := range take {
-			take[i] = 1
-			if nulls.Contains(uint64(start + i)) {
-				take[i] = 0
-				if !k.seenNull {
-					k.seenNull = true
-					inserted.Add(uint64(start + i))
-				}
+	}
+	return nil
+}
+
+// findNulls sets take to 0 for the rows of vec from start with NULL, 1 for
+// the others, and marks the first NULL ever in inserted.
+func (k *intKeys) findNulls(vec *vector.Vector, start int, take []int64, inserted *bitmap.Bitmap) {
+	nulls := vec.GetNulls()
+	for i := range take {
+		take[i] = 1
+		if nulls.Contains(uint64(start + i)) {
+			take[i] = 0
+			if !k.seenNull {
+				k.seenNull = true
+				inserted.Add(uint64(start + i))
 			}
 		}
 	}
-	hash := func(_, from, to int, states []uint64) error {
-		states = states[from:to]
-		intValues(states, vec, start+from)
-		for i, value := range states {
-			states[i] = mix64(value)
-		}
-		return nil
+}
+
+// hashInts writes the states of the rows of vec from start to states.
+func hashInts(states []uint64, vec *vector.Vector, start int) {
+	intValues(states, vec, start)
+	for i, value := range states {
+		states[i] = mix64(value)
 	}
-	return k.set.insert(n, hash, take, start, inserted)
 }
 
 // intValues writes the values of the rows of vec from start to dst, their
@@ -110,5 +141,5 @@ func (k *intKeys) size() int64 { return k.set.size() }
 
 func (k *intKeys) free() {
 	k.set.free()
-	freeScratch(k.scratch, &k.notNull)
+	freeScratch(k.scratch, &k.batchNotNull)
 }
