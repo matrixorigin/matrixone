@@ -6156,13 +6156,12 @@ func TestWireColumnLabel(t *testing.T) {
 		for _, cmd := range []int{int(COM_QUERY), int(COM_STMT_PREPARE)} {
 			data := proto.makeColumnDefinition41Payload(col, cmd)[HeaderOffset:]
 			pos := 0
-			for i := 0; i < 4; i++ {
-				readPrepareLenEncString(t, data, &pos)
-			}
-			for i := 0; i < 2; i++ {
-				if got := readPrepareLenEncString(t, data, &pos); got != tc.want {
-					t.Fatalf("got %q, want %q", got, tc.want)
+			for i := 0; i < 6; i++ {
+				got, next, ok := proto.readStringLenEnc(data, pos)
+				if !ok || (i >= 4 && got != tc.want) {
+					t.Fatalf("field %d: got %q, want %q", i, got, tc.want)
 				}
+				pos = next
 			}
 			if col.Name() != tc.label || col.OrgName() != tc.label {
 				t.Fatal("modified column metadata")
