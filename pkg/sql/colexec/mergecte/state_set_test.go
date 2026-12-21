@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -884,5 +885,101 @@ func TestMergeCTEDistinctNullKeysGoInOnce(t *testing.T) {
 			proc.Free()
 		}
 		require.Equal(t, nullSizes[0], nullSizes[1], "limit %d", limit)
+	}
+}
+
+// budgetOperator prepares a distinct operator on workers, charged to an
+// account of limit bytes, and returns a function that adds a batch to it.
+func budgetOperator(t *testing.T, limit uint64, workers int, keys ...int32) (*MergeCTE, *process.Process, func(*batch.Batch) error) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	proc.Base.Lim.Size = 1 << 30
+	budget, err := proc.GetExecutionResourceBudget()
+	require.NoError(t, err)
+	registry, err := mpool.NewAllocationAccountRegistry(3, 2048)
+	require.NoError(t, err)
+	account, err := registry.OpenWithController(limit, budget)
+	require.NoError(t, err)
+	op := NewArgument().WithNodeCnt(1).WithDistinct(true).WithWorkers(workers).WithDedupKeys(keys)
+	stopWorkersOnFailure(t, op)
+	require.NoError(t, op.SetAllocationAccount(account))
+	require.NoError(t, op.Prepare(proc))
+	t.Cleanup(func() {
+		op.Reset(proc, false, nil)
+		op.Free(proc, false, nil)
+		require.NoError(t, op.ClearAllocationAccount(account))
+		require.Zero(t, account.Snapshot().Used)
+		op.Release()
+		proc.Free()
+	})
+	return op, proc, func(bat *batch.Batch) error {
+		defer bat.Clean(proc.Mp())
+		_, err := op.ctr.addBatch(proc, op.OpAnalyzer, bat)
+		return err
+	}
+}
+
+// When the batch that splits the table fails, the table of keys with a NULL
+// has not changed: the one table grows within the budget it grows in with one
+// worker, whether the batch adds the first key with a NULL or one more.
+func TestMergeCTEDistinctFailedSplitLeavesNullKeys(t *testing.T) {
+	for _, nullsBefore := range []int{0, 2048} {
+		limit := uint64(1_589_248)
+		if nullsBefore > 0 {
+			limit = 1_785_856
+		}
+		for _, workers := range []int{1, 4} {
+			op, proc, add := budgetOperator(t, limit, workers)
+			pairs := func(rows int, value func(i int) (int64, int64, bool)) *batch.Batch {
+				bat := batch.NewWithSize(2)
+				bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+				bat.Vecs[1] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+				for i := range rows {
+					a, b, null := value(i)
+					require.NoError(t, vector.AppendFixed(bat.Vecs[0], a, false, proc.Mp()))
+					require.NoError(t, vector.AppendFixed(bat.Vecs[1], b, null, proc.Mp()))
+				}
+				bat.SetRowCount(rows)
+				return bat
+			}
+			require.NoError(t, add(pairs(4096, func(i int) (int64, int64, bool) {
+				if i < nullsBefore {
+					return int64(100_000 + i), 0, true
+				}
+				return 0, 1, false
+			})))
+			require.NoError(t, add(pairs(8192, func(i int) (int64, int64, bool) { return int64(i), 1, false })))
+			require.NoError(t, add(pairs(4096, func(i int) (int64, int64, bool) {
+				return int64(8192 + i), 1, i == 4095
+			})), "%d keys with a NULL before, %d workers", nullsBefore, workers)
+			require.Equal(t, uint64(12288+nullsBefore), keyCount(&op.ctr))
+		}
+	}
+}
+
+// When the batch that splits the table fails, the one table hashes the rows
+// again without the scratch the batch grew for a long key.
+func TestRowKeysFailedSplitFreesHasherScratch(t *testing.T) {
+	for _, workers := range []int{1, 4} {
+		op, proc, add := budgetOperator(t, 1_589_248, workers, 1)
+		strs := func(rows int, value func(i int) string) *batch.Batch {
+			bat := batch.NewWithSize(2)
+			bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+			bat.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+			for i := range rows {
+				require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(i), false, proc.Mp()))
+				require.NoError(t, vector.AppendBytes(bat.Vecs[1], []byte(value(i)), false, proc.Mp()))
+			}
+			bat.SetRowCount(rows)
+			return bat
+		}
+		require.NoError(t, add(strs(4096, func(int) string { return "0" })))
+		require.NoError(t, add(strs(8192, func(i int) string { return fmt.Sprint(i) })))
+		require.NoError(t, add(strs(4096, func(i int) string {
+			if i == 1024 {
+				return fmt.Sprintf("%016384d", 8192+i)
+			}
+			return fmt.Sprint(8192 + i)
+		})), "%d workers", workers)
+		require.Equal(t, uint64(12288), keyCount(&op.ctr))
 	}
 }

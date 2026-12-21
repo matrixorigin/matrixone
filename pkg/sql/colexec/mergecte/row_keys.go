@@ -66,6 +66,9 @@ func newRowKeys(proc *process.Process, ctr *container) (*rowKeys, error) {
 		k.hashers = k.hashers[:1]
 		return freed
 	}
+	// The batch that failed to split hashed all its rows at once, the one
+	// table hashes them again a chunk at a time.
+	set.onUndo = func() { k.hashers[0].Free() }
 	return k, nil
 }
 

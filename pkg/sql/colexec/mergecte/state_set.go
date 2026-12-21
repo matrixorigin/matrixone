@@ -76,11 +76,13 @@ type stateSet[S state] struct {
 	// any. narrow tells that inserting on all workers failed. onRelease
 	// frees what the key set holds for batches on all workers; it may hold
 	// it again for the next one. unsplit is the one table before
-	// the split, kept until the first batch is in the split tables.
+	// the split, kept until the first batch is in the split tables. onUndo
+	// frees what the key set grew for a split that is undone.
 	hashAlone   bool
 	onHashAlone func() bool
 	narrow      bool
 	onRelease   func() bool
+	onUndo      func()
 	unsplit     stateTable[S]
 	// The rows, states, tables and values of UnitLimit rows inserted at once.
 	chunkRows   [hashmap.UnitLimit]int32
@@ -159,10 +161,7 @@ func (s *stateSet[S]) wide(n int) bool {
 func (s *stateSet[S]) settle(err error) bool {
 	switch {
 	case err == nil:
-		if s.unsplit != nil {
-			s.unsplit.free()
-			s.unsplit = nil
-		}
+		s.commit()
 		return false
 	case s.unsplit != nil:
 		// The first batch after the split: the one table has not changed.
@@ -171,6 +170,15 @@ func (s *stateSet[S]) settle(err error) bool {
 		s.goNarrow()
 	}
 	return true
+}
+
+// commit frees the one table of before the split, once a batch is in the
+// split tables: a failure from then on no longer undoes the split.
+func (s *stateSet[S]) commit() {
+	if s.unsplit != nil {
+		s.unsplit.free()
+		s.unsplit = nil
+	}
 }
 
 // goNarrow makes the set insert UnitLimit rows at a time from now on, and
@@ -475,6 +483,9 @@ func (s *stateSet[S]) undoSplit() {
 	s.alone()
 	if s.onRelease != nil {
 		_ = s.onRelease()
+	}
+	if s.onUndo != nil {
+		s.onUndo()
 	}
 	for _, table := range s.tables {
 		if table != nil {

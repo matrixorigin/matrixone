@@ -141,24 +141,28 @@ func (k *packedKeys) insertWide(vecs []*vector.Vector, start, n int, inserted *b
 		}
 		findNulls(vecs, start, k.batchHasNull[:n], k.batchNoNull[:n])
 		take = k.batchNoNull[:n]
-		// The rows with a NULL go first, UnitLimit at a time, before the
-		// set's tables change, so that the one table is still whole when
-		// one of them fails.
-		for i := 0; i < n; i += hashmap.UnitLimit {
-			hasNull := k.batchHasNull[i:min(n, i+hashmap.UnitLimit)]
-			if slices.Contains(hasNull, 1) {
-				if err := k.insertNulls(vecs, start+i, hasNull, inserted); err != nil {
-					return err
-				}
-			}
-			k.nullsDone = i + len(hasNull)
-		}
 	}
 	pack := func(_, from, to int, states [][3]uint64) error {
 		packStates(states[:to-from], vecs, start+from)
 		return nil
 	}
-	return k.set.insertBatch(n, pack, take, start, inserted)
+	if err := k.set.insertBatch(n, pack, take, start, inserted); err != nil || take == nil {
+		return err
+	}
+	// The rows with a NULL go in once the split, if this batch made it, can
+	// no longer be undone, and the one table of before it is freed: the
+	// table of keys with a NULL grows where it would on one table.
+	k.set.commit()
+	for i := 0; i < n; i += hashmap.UnitLimit {
+		hasNull := k.batchHasNull[i:min(n, i+hashmap.UnitLimit)]
+		if slices.Contains(hasNull, 1) {
+			if err := k.insertNulls(vecs, start+i, hasNull, inserted); err != nil {
+				return err
+			}
+		}
+		k.nullsDone = i + len(hasNull)
+	}
+	return nil
 }
 
 // packStates writes the packed keys of the rows of vecs from start to states.
