@@ -21,9 +21,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -769,15 +771,19 @@ func TestRedefineReconcilesAutoIncrement(t *testing.T) {
 }
 
 func TestRedefineRejectsInterleavedNarrowReservation(t *testing.T) {
-	ctx := defines.AttachAccountId(t.Context(), 0)
+	ctx, cancel := context.WithTimeoutCause(defines.AttachAccountId(t.Context(), 0), time.Minute, moerr.NewInternalErrorNoCtx("test"))
+	defer cancel()
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
+
+	runtime.SetupServiceBasedRuntime("cn-b", runtime.DefaultRuntime())
+	runtime.SetupServiceBasedRuntime("cn-a", runtime.DefaultRuntime())
 
 	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
 		store := incrservice.NewMemStore()
 		cnB := incrservice.NewIncrService("cn-b", store, incrservice.Config{
 			CountPerAllocate: 10000,
-			LowCapacity:      -1,
+			LowCapacity:      100,
 		})
 		cnA := incrservice.NewIncrService("cn-a", store, incrservice.Config{
 			CountPerAllocate: 30000,
@@ -798,26 +804,29 @@ func TestRedefineRejectsInterleavedNarrowReservation(t *testing.T) {
 		require.NoError(t, createTxn.Commit(ctx))
 
 		insert := func(s incrservice.AutoIncrementService, rows int) {
-			vec := vector.NewVec(types.T_int32.ToType())
+			vec := vector.NewVec(types.T_int16.ToType())
+			defer vec.Free(mp)
 			for i := 0; i < rows; i++ {
-				require.NoError(t, vector.AppendFixed[int32](vec, 0, true, mp))
+				require.NoError(t, vector.AppendFixed[int16](vec, 0, true, mp))
 			}
 			_, err := s.InsertValues(ctx, 77, 0, nil, []*vector.Vector{vec}, rows, 0)
 			require.NoError(t, err)
 		}
 
-		// CN B consumes [1, 10001). CN A then reserves the foreign range
-		// [10001, 40001) without issuing a value. CN B gets [40001, 50001).
-		insert(cnB, 10000)
+		// CN B consumes [1, 9900), leaving 101 > LowCapacity(100) so it has not
+		// preallocated yet. CN A then reserves the foreign range [10001, 40001)
+		// without issuing a value. CN B consumes its remaining 101 IDs, crossing
+		// LowCapacity and preallocating [40001, 50001) without issuing above 10000.
+		insert(cnB, 9899)
 		_, err = cnA.CurrentValue(ctx, 77, "id")
 		require.NoError(t, err)
-		// A zero-row insert still exercises the cache preallocation path while
-		// proving that an unissued range does not become local issuance.
-		_, err = cnB.InsertValues(ctx, 77, 0, nil,
-			[]*vector.Vector{vector.NewVec(types.T_int32.ToType())}, 0, 0)
-		require.NoError(t, err)
+		insert(cnB, 101)
+		require.Eventually(t, func() bool {
+			reclaimed, authoritative := incrservice.ReclaimUnusedOffset(cnB, 77, 0, "id", 0, 50000, nil)
+			return reclaimed == 40000 && !authoritative
+		}, 5*time.Second, 10*time.Millisecond)
 
-		ddl := "create table p (id tinyint primary key auto_increment, v int) partition by hash(id) partitions 2"
+		ddl := "create table p (id smallint primary key auto_increment, v int) partition by hash(id) partitions 2"
 		def := &plan.TableDef{
 			TblId:          77,
 			DbName:         "db",
@@ -825,7 +834,7 @@ func TestRedefineRejectsInterleavedNarrowReservation(t *testing.T) {
 			Createsql:      ddl,
 			AutoIncrOffset: 0,
 			Cols: []*plan.ColDef{
-				{Name: "id", Typ: plan.Type{Id: int32(types.T_int8), AutoIncr: true}},
+				{Name: "id", Typ: plan.Type{Id: int32(types.T_int16), AutoIncr: true}},
 				{Name: "v", Typ: plan.Type{Id: int32(types.T_int32)}},
 			},
 		}
