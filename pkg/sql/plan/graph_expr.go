@@ -431,7 +431,12 @@ func (r *graphExprRewriter) propertyExists(f *tree.FuncExpr) (tree.Expr, error) 
 		element, ok1 := f.Exprs[0].(*tree.UnresolvedName)
 		property, ok2 := f.Exprs[1].(*tree.UnresolvedName)
 		if ok1 && ok2 && element.NumParts == 1 && property.NumParts == 1 && !element.Star && !property.Star {
-			return r.values.propertyExists(strings.ToLower(element.ColName()), strings.ToLower(property.ColName()))
+			// An inspection reads only the variable.
+			name := ""
+			if !r.inspect {
+				name = strings.ToLower(property.ColName())
+			}
+			return r.values.propertyExists(strings.ToLower(element.ColName()), name)
 		}
 	}
 	return nil, r.fail(func() error {
@@ -443,7 +448,12 @@ func (r *graphExprRewriter) propertyExists(f *tree.FuncExpr) (tree.Expr, error) 
 func (r *graphExprRewriter) pathLength(f *tree.FuncExpr) (tree.Expr, error) {
 	if plainGraphCall(f, 1) {
 		if path, ok := f.Exprs[0].(*tree.UnresolvedName); ok && path.NumParts == 1 && !path.Star {
-			return r.values.pathLength(strings.ToLower(path.ColName()))
+			// An inspection ends at a path, whatever its name.
+			name := ""
+			if !r.inspect {
+				name = strings.ToLower(path.ColName())
+			}
+			return r.values.pathLength(name)
 		}
 	}
 	return nil, r.fail(func() error {

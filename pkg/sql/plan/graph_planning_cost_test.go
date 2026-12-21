@@ -283,21 +283,28 @@ func TestGraphShortestConditionReadsCopiesNothing(t *testing.T) {
 func TestGraphShortestConditionReadsSkipsMessages(t *testing.T) {
 	compiler := newGraphTestCompiler(t, graphEmployeeDDL)
 	payload := strings.Repeat("x", 1<<16)
-	for _, c := range []struct{ name, where string }{
-		{"graph function", "a.id > 0 or element_id('" + payload + "') = 1"},
-		{"unknown path", "a.id > 0 or path_length(" + payload + ") = 1"},
+	// Raw bytes that are no UTF-8 grow when lowercased.
+	raw := strings.Repeat("\xe9", 1<<16)
+	for _, c := range []struct {
+		name, where string
+		reads       graphConditionReads
+	}{
+		{"graph function", "a.id > 0 or element_id('" + payload + "') = 1", graphReadsOther},
+		{"unknown path", "a.id > 0 or path_length(" + payload + ") = 1", graphReadsOther},
+		{"path of raw bytes", "a.id > 0 or path_length(" + raw + ") = 1", graphReadsOther},
+		{"property of raw bytes", "a.id > 0 or property_exists(a, " + raw + ")", graphReadsStart},
 	} {
 		stmt := parseGraphStatement(t, compiler, "select * from graph_table(org_graph match (a) where "+c.where+" columns (a.name))")
 		condition := firstGraphTable(t, stmt).Where.Expr
 		p := &graphPatternPlanner{domains: map[string]*graphVariableDomain{"a": {}}}
 		ctx := context.Background()
 		_, reads := p.conditionReads(ctx, condition)
-		require.Equal(t, graphReadsOther, reads, c.name)
+		require.Equal(t, c.reads, reads, c.name)
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
 		p.conditionReads(ctx, condition)
 		runtime.ReadMemStats(&after)
-		require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(len(payload)), "the message was built: %s", c.name)
+		require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(len(payload)), "a name or message was built: %s", c.name)
 	}
 }
 
