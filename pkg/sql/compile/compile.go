@@ -7038,12 +7038,16 @@ func (c *Compile) compileShuffleJoinWithBuildLeft(
 		// locks in a rebuilt session that lacks their state. Keep every bucket
 		// on the coordinator; the shuffle build can still spill there. A
 		// SINK_SCAN input still rules out the local shuffle below, and so does
-		// a lazy UNION ALL owner: the local shuffle adds the build to its
-		// PreScopes, which it starts only up to its own branches.
+		// a lazy UNION ALL probe owner: the local shuffle adds the build to the
+		// probe's PreScopes, which it starts only up to its own branches.
 		stageNodes = c.coordinatorStageNodes()
 		_, hasLocalDependency = sinkScanDependencyNode(leftscopes, rightscopes)
-		for _, s := range append(leftscopes[:len(leftscopes):len(leftscopes)], rightscopes...) {
-			hasLocalDependency = hasLocalDependency || s.LazyPreScopes
+		probeScopes := leftscopes
+		if asofBuildLeft {
+			probeScopes = rightscopes
+		}
+		if len(probeScopes) == 1 && probeScopes[0].LazyPreScopes {
+			hasLocalDependency = true
 		}
 		attachRemoteSources = true
 	}

@@ -3633,9 +3633,12 @@ func TestCompileJoinKeepsCoordinatorOnlyJoinOnCoordinator(t *testing.T) {
 		dop             int32
 		coordinatorOnly bool
 		lazyProbe       bool
-	}{{2, false, false}, {2, true, false}, {1, true, false}, {1, true, true}} {
-		dop, coordinatorOnly, lazyProbe := tc.dop, tc.coordinatorOnly, tc.lazyProbe
-		t.Run(fmt.Sprintf("dop %d coordinator only %v lazy probe %v", dop, coordinatorOnly, lazyProbe), func(t *testing.T) {
+		lazyBuild       bool
+	}{{2, false, false, false}, {2, true, false, false}, {1, true, false, false},
+		{1, true, true, false}, {1, true, false, true}} {
+		dop, coordinatorOnly, lazyProbe, lazyBuild := tc.dop, tc.coordinatorOnly, tc.lazyProbe, tc.lazyBuild
+		t.Run(fmt.Sprintf("dop %d coordinator only %v lazy probe %v lazy build %v",
+			dop, coordinatorOnly, lazyProbe, lazyBuild), func(t *testing.T) {
 			workers := engine.Nodes{
 				{Id: "cn-1", Addr: "cn-1:6001", Mcpu: int(dop)},
 				{Id: "cn-2", Addr: "cn-2:6001", Mcpu: int(dop)},
@@ -3663,6 +3666,8 @@ func TestCompileJoinKeepsCoordinatorOnlyJoinOnCoordinator(t *testing.T) {
 			probePreScopes := len(probe[0].PreScopes)
 			build := c.ensureCoordinatorOnlyFunctions(node,
 				[]*Scope{newShuffleJoinTestScope(t, workers[1], 1)})
+			// A lazy build owner is started by the join itself.
+			build[0].LazyPreScopes = lazyBuild
 
 			result := c.compileJoin(node, left, right, probe, build)
 
