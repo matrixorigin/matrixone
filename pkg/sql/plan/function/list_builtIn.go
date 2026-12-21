@@ -13129,6 +13129,17 @@ var supportedOthersBuiltIns = []FuncNew{
 					return builtInInternalAutoIncrement
 				},
 			},
+			{
+				overloadId: 1,
+				volatile:   true,
+				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_uint64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return builtInInternalAutoIncrement
+				},
+			},
 		},
 	},
 

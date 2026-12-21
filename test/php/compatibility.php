@@ -39,6 +39,13 @@ try {
     checkValue('latin1', $db->query("SELECT character_set_name FROM information_schema.columns
         WHERE table_schema=database() AND table_name='par' AND column_name='s'")->fetchColumn(), 'charset');
 
+    $db->exec("CREATE TABLE ai_mixed(IdNew INT AUTO_INCREMENT PRIMARY KEY, val INT) AUTO_INCREMENT=500");
+    $db->exec("INSERT INTO ai_mixed(val) VALUES (1), (2)");
+    $ddl = $db->query("SHOW CREATE TABLE ai_mixed")->fetchColumn(1);
+    checkValue(1, preg_match('/AUTO_INCREMENT\s*=\s*502\b/i', $ddl), 'mixed-case allocator key');
+    $db->exec("INSERT INTO ai_mixed(val) VALUES (3)");
+    checkValue('502', $db->lastInsertId(), 'mixed-case generated id');
+
     $db->exec("CREATE TABLE ch(k INT PRIMARY KEY, i INT,
         CONSTRAINT f FOREIGN KEY(i) REFERENCES par(i) ON DELETE CASCADE)");
     $db->exec("INSERT INTO ch VALUES(1,500)");

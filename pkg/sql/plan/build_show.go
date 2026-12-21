@@ -267,7 +267,12 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 	if tableDef.AutoIncrOffset > 0 && stmt.AtTsExpr == nil && !isSubscription && !tableDef.IsTemporary {
 		for _, col := range tableDef.Cols {
 			if col.Typ.AutoIncr && !col.Hidden {
-				sql = fmt.Sprintf("SELECT %s AS `Table`, concat(%s, ' AUTO_INCREMENT=', cast(internal_auto_increment(%s,%s) as varchar(20))) AS `Create Table`", formatStrLit(tblName), formatStrLit(ddlStr), formatStrLit(dbName), formatStrLit(tblName))
+				// Zero denotes an unavailable counter. MySQL omits the
+				// table option when the next ID is the default (1).
+				suffix := fmt.Sprintf("concat(' AUTO_INCREMENT=', cast(internal_auto_increment(%s,%s,%s) as varchar(20)))",
+					formatStrLit(dbName), formatStrLit(tblName), formatStrLit(col.Name))
+				sql = fmt.Sprintf("SELECT %s AS `Table`, concat(%s, coalesce(nullif(nullif(%s, ' AUTO_INCREMENT=0'), ' AUTO_INCREMENT=1'), '')) AS `Create Table`",
+					formatStrLit(tblName), formatStrLit(ddlStr), suffix)
 				break
 			}
 		}

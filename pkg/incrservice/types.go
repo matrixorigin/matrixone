@@ -78,6 +78,9 @@ type AutoIncrementService interface {
 	InsertValues(ctx context.Context, tableID uint64, autoIncrEpoch uint32, txn client.TxnOperator, vecs []*vector.Vector, rows int, estimate int64) (GeneratedIDs, error)
 	// CurrentValue return current incr column value.
 	CurrentValue(ctx context.Context, tableID uint64, col string) (uint64, error)
+	// PeekCurrentValue returns a local next value or the next unreserved store
+	// value without reserving a range or creating a cache.
+	PeekCurrentValue(ctx context.Context, tableID uint64, autoIncrEpoch uint32, txnOp client.TxnOperator, col string) (uint64, error)
 	// Reload reload auto increment cache.
 	Reload(ctx context.Context, tableID uint64) error
 	// SetOffset sets the offset of an auto-increment column and refreshes local cache.

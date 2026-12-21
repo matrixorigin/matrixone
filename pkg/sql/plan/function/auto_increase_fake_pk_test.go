@@ -61,3 +61,17 @@ func TestGetTableAutoIncrCol(t *testing.T) {
 		})
 	}
 }
+
+func TestShowAutoIncrementUsesVisibleAllocatorKey(t *testing.T) {
+	auto := plan.Type{AutoIncr: true}
+	def := &plan.TableDef{Cols: []*plan.ColDef{
+		{Name: catalog.FakePrimaryKeyColName, Typ: auto, Hidden: true},
+		{Name: "idnew", OriginName: "IdNew", Typ: auto},
+		{Name: "plain"},
+	}}
+	require.True(t, hasVisibleAutoIncrColumn(def, "idnew"))
+	require.False(t, hasVisibleAutoIncrColumn(def, "IdNew"))
+	require.False(t, hasVisibleAutoIncrColumn(def, catalog.FakePrimaryKeyColName))
+	require.False(t, hasVisibleAutoIncrColumn(def, "plain"))
+	require.False(t, hasVisibleAutoIncrColumn(nil, "idnew"))
+}

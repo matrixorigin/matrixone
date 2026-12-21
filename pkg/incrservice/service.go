@@ -18,6 +18,8 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -304,6 +306,111 @@ func (s *service) CurrentValue(
 	}
 	defer ts.release()
 	return ts.currentValue(ctx, tableID, col)
+}
+
+// PeekCurrentValue never turns a metadata read into range allocation.
+func (s *service) PeekCurrentValue(
+	ctx context.Context,
+	tableID uint64,
+	autoIncrEpoch uint32,
+	txnOp client.TxnOperator,
+	col string,
+) (uint64, error) {
+	var key privateResetKey
+	if txnOp != nil {
+		key = privateResetKey{txnID: string(txnOp.Txn().ID), tableID: tableID}
+	}
+	s.mu.Lock()
+	if s.mu.closed {
+		s.mu.Unlock()
+		return 0, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	if _, gone := s.mu.destroyed[tableID]; gone {
+		s.mu.Unlock()
+		return 0, nil
+	}
+	cache := s.mu.private[key]
+	if cache == nil {
+		cache = s.mu.tables[tableID]
+		if cache != nil && cache.epoch() > autoIncrEpoch {
+			s.mu.Unlock()
+			return 0, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+		if cache != nil && cache.epoch() != autoIncrEpoch {
+			cache = nil
+		}
+	}
+	if cache != nil {
+		cache.acquire()
+		defer cache.release()
+	}
+	generation := s.startGenerationBuildLocked(tableID)
+	s.builders.Add(1)
+	s.mu.Unlock()
+	defer s.builders.Done()
+	defer s.finishGenerationBuild(tableID)
+
+	// The ALTER reset already captured its transaction's catalog columns.
+	// Never call load(), which builds the private cache and allocates.
+	if private, ok := cache.(*lazyPrivateTableCache); ok {
+		private.mu.Lock()
+		loaded := private.mu.cache
+		if loaded != nil {
+			loaded.acquire()
+			defer loaded.release()
+		}
+		private.mu.Unlock()
+		cache = loaded
+		if cache == nil {
+			return nextUnreservedAutoValue(private.cols, col), nil
+		}
+	}
+	if c, ok := cache.(*tableCache); ok {
+		for _, ac := range c.cols {
+			if strings.EqualFold(ac.ColName, col) {
+				cc := c.getColumnCache(ac.ColName)
+				cc.Lock()
+				v := cc.ranges.current()
+				if v == 0 && cc.terminal {
+					v = cc.terminalValue
+				}
+				retired := cc.retired
+				cc.Unlock()
+				if retired {
+					return 0, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+				}
+				if v != 0 {
+					return v, nil
+				}
+				break
+			}
+		}
+	}
+
+	// Read with the same snapshot as SHOW, including transaction-local DDL.
+	cols, err := s.store.GetColumns(ctx, tableID, txnOp)
+	if err != nil {
+		return 0, err
+	}
+	s.mu.Lock()
+	stale := s.mu.closed || s.mu.generation[tableID] != generation
+	s.mu.Unlock()
+	if stale {
+		return 0, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	return nextUnreservedAutoValue(cols, col), nil
+}
+
+func nextUnreservedAutoValue(cols []AutoColumn, name string) uint64 {
+	for _, col := range cols {
+		if strings.EqualFold(col.ColName, name) {
+			if col.Step != 0 && col.Offset <= math.MaxUint64-col.Step {
+				return col.Offset + col.Step
+			}
+			return 0
+		}
+	}
+	return 0
 }
 
 func (s *service) Reload(

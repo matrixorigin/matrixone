@@ -79,6 +79,21 @@ func (mr *MockAutoIncrementServiceMockRecorder) CurrentValue(ctx, tableID, col i
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CurrentValue", reflect.TypeOf((*MockAutoIncrementService)(nil).CurrentValue), ctx, tableID, col)
 }
 
+// PeekCurrentValue mocks base method.
+func (m *MockAutoIncrementService) PeekCurrentValue(ctx context.Context, tableID uint64, autoIncrEpoch uint32, txnOp client.TxnOperator, col string) (uint64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "PeekCurrentValue", ctx, tableID, autoIncrEpoch, txnOp, col)
+	ret0, _ := ret[0].(uint64)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// PeekCurrentValue indicates an expected call of PeekCurrentValue.
+func (mr *MockAutoIncrementServiceMockRecorder) PeekCurrentValue(ctx, tableID, autoIncrEpoch, txnOp, col interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PeekCurrentValue", reflect.TypeOf((*MockAutoIncrementService)(nil).PeekCurrentValue), ctx, tableID, autoIncrEpoch, txnOp, col)
+}
+
 // Delete mocks base method.
 func (m *MockAutoIncrementService) Delete(ctx context.Context, tableID uint64, txn client.TxnOperator) error {
 	m.ctrl.T.Helper()

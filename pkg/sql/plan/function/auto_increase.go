@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
@@ -31,6 +32,10 @@ func builtInInternalAutoIncrement(parameters []*vector.Vector, result vector.Fun
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	p2 := vector.GenerateFunctionStrParameter(parameters[1])
 	rs := vector.MustFunctionResult[uint64](result)
+	var wantedColumn vector.FunctionParameterWrapper[types.Varlena]
+	if len(parameters) == 3 {
+		wantedColumn = vector.GenerateFunctionStrParameter(parameters[2])
+	}
 
 	eng := proc.Ctx.Value(defines.EngineKey{}).(engine.Engine)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -54,7 +59,28 @@ func builtInInternalAutoIncrement(parameters []*vector.Vector, result vector.Fun
 		if err != nil {
 			return moerr.NewInvalidInputf(proc.Ctx, "Table '%s' does not exist in database '%s'", tableName, dbName)
 		}
-		autoIncrCol := getTableAutoIncrCol(relation.GetTableDef(proc.Ctx))
+		tableDef := relation.GetTableDef(proc.Ctx)
+		// SHOW CREATE supplies the visible allocator column name explicitly.
+		// Unlike the legacy two-argument form, this must not reserve a range.
+		if wantedColumn != nil {
+			column, isNull := wantedColumn.GetStrValue(i)
+			if isNull || !hasVisibleAutoIncrColumn(tableDef, string(column)) {
+				if err := rs.Append(0, true); err != nil {
+					return err
+				}
+				continue
+			}
+			value, err := incrservice.GetAutoIncrementService(proc.GetService()).PeekCurrentValue(
+				proc.Ctx, relation.GetTableID(proc.Ctx), tableDef.GetAutoIncrEpoch(), proc.GetTxnOperator(), string(column))
+			if err != nil {
+				return err
+			}
+			if err := rs.Append(value, false); err != nil {
+				return err
+			}
+			continue
+		}
+		autoIncrCol := getTableAutoIncrCol(tableDef)
 		if autoIncrCol != "" {
 			tableID := relation.GetTableID(proc.Ctx)
 			autoIncrement, err := getCurrentValue(
@@ -76,6 +102,18 @@ func builtInInternalAutoIncrement(parameters []*vector.Vector, result vector.Fun
 		}
 	}
 	return nil
+}
+
+func hasVisibleAutoIncrColumn(tableDef *plan.TableDef, name string) bool {
+	if tableDef == nil || tableDef.GetViewSql().GetView() != "" {
+		return false
+	}
+	for _, col := range tableDef.Cols {
+		if col != nil && col.Name == name && !col.Hidden && col.Typ.AutoIncr {
+			return true
+		}
+	}
+	return false
 }
 
 func getTableAutoIncrCol(tableDef *plan.TableDef) string {

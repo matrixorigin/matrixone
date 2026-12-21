@@ -197,6 +197,12 @@ func (m *MockAutoIncrementService) CurrentValue(
 	return 0, nil
 }
 
+func (m *MockAutoIncrementService) PeekCurrentValue(
+	ctx context.Context, tableID uint64, _ uint32, _ client.TxnOperator, col string,
+) (uint64, error) {
+	return m.CurrentValue(ctx, tableID, col)
+}
+
 // Reload reloads auto-increment cache
 func (m *MockAutoIncrementService) Reload(ctx context.Context, tableID uint64) error {
 	// No-op for mock
