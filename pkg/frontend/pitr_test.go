@@ -170,6 +170,12 @@ func TestDoResolveTimeStampUsesSessionLocation(t *testing.T) {
 	require.Equal(t, time.Date(2026, 12, 20, 12, 0, 0, 0, loc).UTC().UnixNano(), got)
 }
 
+func TestDoResolveTimeStampAcceptsExplicitOffset(t *testing.T) {
+	got, err := doResolveTimeStampInLocation("2026-11-01 01:30:00 -05:00", time.FixedZone("UTC+8", 8*60*60))
+	require.NoError(t, err)
+	require.Equal(t, time.Date(2026, 11, 1, 6, 30, 0, 0, time.UTC).UnixNano(), got)
+}
+
 func TestRestorePitrRejectsTimestampOutsideUnixNanoRangeBeforeWork(t *testing.T) {
 	ses, bh, ctx := newPitrLifecycleTestSession(t)
 	_, err := doRestorePitr(ctx, ses, &tree.RestorePitr{

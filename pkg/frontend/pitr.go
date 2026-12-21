@@ -2319,6 +2319,15 @@ func doResolveTimeStamp(timeStamp string) (ts int64, err error) {
 }
 
 func doResolveTimeStampInLocation(timeStamp string, loc *time.Location) (ts int64, err error) {
+	const timestampWithOffsetLayout = "2006-01-02 15:04:05.999999999 -07:00"
+	if t, offsetErr := time.Parse(timestampWithOffsetLayout, timeStamp); offsetErr == nil {
+		utc := t.UTC()
+		if utc.Before(time.Unix(0, math.MinInt64)) || utc.After(time.Unix(0, math.MaxInt64)) {
+			err = moerr.NewInternalErrorNoCtxf("input timestamp %q is outside the range representable by UnixNano", timeStamp)
+			return
+		}
+		return utc.UnixNano(), nil
+	}
 	if loc == nil {
 		loc = time.Local
 	}

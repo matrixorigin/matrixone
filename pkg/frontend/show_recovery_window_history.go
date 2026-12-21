@@ -326,11 +326,51 @@ func appendRecoveryPolicyWindows(items []pitrItem, name recoveryTableName, table
 		from, to := max(start, policy.start), min(end, policy.end)
 		if from <= to {
 			items = append(items, pitrItem{
-				start: time.Unix(0, from).In(loc).Format(nsTimeFormat),
-				end:   time.Unix(0, to).In(loc).Format(nsTimeFormat),
+				start: formatRecoveryWindowTimestamp(from, loc),
+				end:   formatRecoveryWindowTimestamp(to, loc),
 				name:  policy.pitrName,
 			})
 		}
 	}
 	return items
+}
+
+func formatRecoveryWindowTimestamp(ts int64, loc *time.Location) string {
+	t := time.Unix(0, ts).In(loc)
+	if isAmbiguousRecoveryWindowTimestamp(t, loc) {
+		return t.Format(nsTimeFormat + " -07:00")
+	}
+	return t.Format(nsTimeFormat)
+}
+
+func isAmbiguousRecoveryWindowTimestamp(t time.Time, loc *time.Location) bool {
+	if loc == nil {
+		return false
+	}
+
+	_, currentOffset := t.Zone()
+	offsets := map[int]struct{}{currentOffset: {}}
+	for _, delta := range []time.Duration{
+		-48 * time.Hour, -36 * time.Hour, -24 * time.Hour, -12 * time.Hour,
+		-6 * time.Hour, -3 * time.Hour, -time.Hour, time.Hour, 3 * time.Hour,
+		6 * time.Hour, 12 * time.Hour, 24 * time.Hour, 36 * time.Hour, 48 * time.Hour,
+	} {
+		_, offset := t.Add(delta).In(loc).Zone()
+		offsets[offset] = struct{}{}
+	}
+
+	wall := time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
+	for offset := range offsets {
+		candidate := wall.Add(-time.Duration(offset) * time.Second)
+		if candidate.Equal(t.UTC()) {
+			continue
+		}
+		local := candidate.In(loc)
+		if local.Year() == t.Year() && local.Month() == t.Month() && local.Day() == t.Day() &&
+			local.Hour() == t.Hour() && local.Minute() == t.Minute() && local.Second() == t.Second() &&
+			local.Nanosecond() == t.Nanosecond() {
+			return true
+		}
+	}
+	return false
 }

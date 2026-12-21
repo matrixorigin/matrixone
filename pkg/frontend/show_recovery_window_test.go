@@ -42,6 +42,23 @@ func TestAppendRecoveryPolicyWindowsUsesSessionTimeZone(t *testing.T) {
 	require.Equal(t, "2026-12-20 20:00:01", items[0].end)
 }
 
+func TestFormatRecoveryWindowTimestampDisambiguatesFallBack(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+
+	first := time.Date(2026, 11, 1, 5, 30, 0, 0, time.UTC).UnixNano()
+	second := time.Date(2026, 11, 1, 6, 30, 0, 0, time.UTC).UnixNano()
+	require.Equal(t, "2026-11-01 01:30:00 -04:00", formatRecoveryWindowTimestamp(first, loc))
+	require.Equal(t, "2026-11-01 01:30:00 -05:00", formatRecoveryWindowTimestamp(second, loc))
+
+	parsedFirst, err := doResolveTimeStampInLocation(formatRecoveryWindowTimestamp(first, loc), loc)
+	require.NoError(t, err)
+	require.Equal(t, first, parsedFirst)
+	parsedSecond, err := doResolveTimeStampInLocation(formatRecoveryWindowTimestamp(second, loc), loc)
+	require.NoError(t, err)
+	require.Equal(t, second, parsedSecond)
+}
+
 type recoveryWindowExecRecorder struct {
 	backgroundExecTest
 }
