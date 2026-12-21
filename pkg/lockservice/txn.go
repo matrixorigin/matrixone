@@ -39,9 +39,6 @@ type tableLockHolder struct {
 	tableKeys   map[uint64]*cowSlice
 	tableBinds  map[uint64]pb.LockTable
 	proxyRoutes map[uint64]proxyRoute
-	// proxyOwnerKeys records row keys confirmed as direct owner grants for a
-	// transaction that also used the local proxy cache.
-	proxyOwnerKeys map[uint64]map[string]struct{}
 	// uncertainLockKeys contains rows recorded only because a remote Lock
 	// response failed. They remain in tableKeys for conservative cleanup, but
 	// do not prove that this transaction holds the row for deadlock detection.
@@ -731,10 +728,6 @@ func (txn *activeTxn) removeClosedLockTable(
 	}
 	delete(h.tableKeys, table)
 	delete(h.tableBinds, table)
-	delete(h.proxyOwnerKeys, table)
-	if len(h.proxyOwnerKeys) == 0 {
-		h.proxyOwnerKeys = nil
-	}
 	delete(h.uncertainLockKeys, table)
 	if len(h.uncertainLockKeys) == 0 {
 		h.uncertainLockKeys = nil
@@ -1099,31 +1092,6 @@ func (txn *activeTxn) getID() []byte {
 	txn.RLock()
 	defer txn.RUnlock()
 	return txn.txnID
-}
-
-func (h *tableLockHolder) recordProxyOwnerKeys(table uint64, rows [][]byte) {
-	if h == nil || len(rows) == 0 {
-		return
-	}
-	if h.proxyOwnerKeys == nil {
-		h.proxyOwnerKeys = make(map[uint64]map[string]struct{})
-	}
-	keys := h.proxyOwnerKeys[table]
-	if keys == nil {
-		keys = make(map[string]struct{}, len(rows))
-		h.proxyOwnerKeys[table] = keys
-	}
-	for _, row := range rows {
-		keys[string(row)] = struct{}{}
-	}
-}
-
-func (h *tableLockHolder) hasProxyOwnerKey(table uint64, key string) bool {
-	if h == nil || h.proxyOwnerKeys == nil {
-		return false
-	}
-	_, ok := h.proxyOwnerKeys[table][key]
-	return ok
 }
 
 func (txn *activeTxn) getHoldLocksLocked(group uint32) *tableLockHolder {
