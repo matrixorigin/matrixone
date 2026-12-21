@@ -316,6 +316,12 @@ func TestGraphTableAnyShortestRelationNames(t *testing.T) {
 				})
 			}
 		}
+		// A start subquery that reads a column named like one of a search: a
+		// search read by mistake gives rows instead of an error.
+		startIn := "select count(*) from graph_table(map match any shortest (a is town where a.name in (select start_0 from `any shortest 0 from town`))-[is road]->*(b) columns (a.name as a)) g"
+		require.Equal(t, []string{"4"}, graphRows(t, ctx, conn, "with `any shortest 0 from town` as (select 't2' as start_0) "+startIn))
+		_, err := conn.ExecContext(ctx, startIn)
+		require.ErrorContains(t, err, `table "any shortest 0 from town" does not exist`)
 		// A later CTE of an enclosing WITH is not in scope in an earlier one,
 		// where it also hides a CTE of its name that the earlier one declares.
 		pgExec(t, ctx, conn, "create table `any shortest 0 from town` (x int)", "insert into `any shortest 0 from town` values (7)")
