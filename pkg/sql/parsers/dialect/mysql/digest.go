@@ -16,6 +16,7 @@ package mysql
 
 import (
 	"context"
+	"reflect"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -37,6 +38,7 @@ const (
 	digestTokKeyword digestTokenKind = iota + 1
 	digestTokIdent
 	digestTokValue
+	digestTokListValue
 	digestTokValueList
 	digestTokInList
 	digestTokRowSingle
@@ -48,8 +50,9 @@ const (
 )
 
 type digestItem struct {
-	kind digestTokenKind
-	text string
+	kind   digestTokenKind
+	text   string
+	hasRow bool
 }
 
 type digestToken struct {
@@ -80,6 +83,9 @@ func ComputeStatementDigestText(ctx context.Context, sql string, sqlMode string,
 		return "", false, moerr.NewParseError(ctx, "digest function requires a non-empty SQL statement")
 	}
 
+	_, isCompound := stmts[0].(*tree.CompoundStmt)
+	astIdents := collectASTIdentifiers(stmts[0])
+
 	flags := ParseSQLModeFlags(sqlMode)
 	scanner := NewScannerWithSQLMode(dialect.MYSQL, sql, flags)
 	defer PutScanner(scanner)
@@ -108,8 +114,8 @@ func ComputeStatementDigestText(ctx context.Context, sql string, sqlMode string,
 			if hintSlotOpen && isOptimizerHintComment(val) {
 				rawTokens = append(rawTokens, digestToken{id: COMMENT, text: val})
 				prevNonCommentTok = COMMENT
+				hintSlotOpen = false
 			}
-			hintSlotOpen = false
 			continue
 		}
 		rawTokens = append(rawTokens, digestToken{id: tok, text: val})
@@ -117,16 +123,23 @@ func ComputeStatementDigestText(ctx context.Context, sql string, sqlMode string,
 		hintSlotOpen = isOptimizerHintPrefixToken(tok)
 	}
 
-	// Strip a single trailing semicolon; reject empty or multi-semicolon inputs.
+	// Strip a single trailing semicolon; reject empty inputs or extra top-level
+	// statement separators (while allowing internal semicolons in CompoundStmt).
 	if len(rawTokens) > 0 && rawTokens[len(rawTokens)-1].id == ';' {
 		rawTokens = rawTokens[:len(rawTokens)-1]
 	}
 	if len(rawTokens) == 0 {
 		return "", false, moerr.NewParseError(ctx, "digest function requires a non-empty SQL statement")
 	}
-	for _, tok := range rawTokens {
-		if tok.id == ';' {
+	if isCompound {
+		if rawTokens[len(rawTokens)-1].id == ';' {
 			return "", false, moerr.NewParseError(ctx, "digest function requires a single SQL statement")
+		}
+	} else {
+		for _, tok := range rawTokens {
+			if tok.id == ';' {
+				return "", false, moerr.NewParseError(ctx, "digest function requires a single SQL statement")
+			}
 		}
 	}
 
@@ -134,8 +147,84 @@ func ComputeStatementDigestText(ctx context.Context, sql string, sqlMode string,
 		return "", true, nil
 	}
 
-	items := normalizeDigestTokens(rawTokens, flags)
+	items := normalizeDigestTokens(rawTokens, flags, astIdents)
 	return renderDigestItems(items, maxDigestLength), false, nil
+}
+
+func collectASTIdentifiers(stmt tree.Statement) map[string]struct{} {
+	idents := make(map[string]struct{})
+	if stmt == nil {
+		return idents
+	}
+	var walk func(v reflect.Value)
+	walk = func(v reflect.Value) {
+		if !v.IsValid() {
+			return
+		}
+		if v.CanInterface() {
+			switch n := v.Interface().(type) {
+			case tree.Identifier:
+				if s := string(n); s != "" {
+					idents[strings.ToLower(s)] = struct{}{}
+				}
+				return
+			case tree.UnrestrictedIdentifier:
+				if s := string(n); s != "" {
+					idents[strings.ToLower(s)] = struct{}{}
+				}
+				return
+			case *tree.UnresolvedName:
+				if n == nil {
+					return
+				}
+				for i := 0; i < n.NumParts && i < len(n.CStrParts); i++ {
+					if p := n.CStrParts[i].Compare(); p != "" {
+						idents[p] = struct{}{}
+					}
+				}
+				return
+			}
+		}
+		switch v.Kind() {
+		case reflect.Pointer, reflect.Interface:
+			if !v.IsNil() {
+				walk(v.Elem())
+			}
+		case reflect.Slice, reflect.Array:
+			for i := 0; i < v.Len(); i++ {
+				walk(v.Index(i))
+			}
+		case reflect.Struct:
+			t := v.Type()
+			for i := 0; i < v.NumField(); i++ {
+				if t.Field(i).IsExported() {
+					walk(v.Field(i))
+				}
+			}
+		}
+	}
+	walk(reflect.ValueOf(stmt))
+	return idents
+}
+
+func isCoreClauseKeyword(tok int) bool {
+	switch tok {
+	case SELECT, FROM, WHERE, GROUP, HAVING, ORDER, BY, LIMIT, OFFSET,
+		INSERT, INTO, VALUES, UPDATE, SET, DELETE, REPLACE,
+		CREATE, ALTER, DROP, TABLE, INDEX, VIEW, DATABASE, SCHEMA,
+		JOIN, INNER, LEFT, RIGHT, OUTER, CROSS, NATURAL, STRAIGHT_JOIN, ON, USING,
+		UNION, INTERSECT, MINUS, EXCEPT, ALL, DISTINCT, DISTINCTROW,
+		AS, IN, IS, LIKE, ILIKE, REGEXP, BETWEEN, EXISTS,
+		CASE, WHEN, THEN, ELSE, END,
+		AND, OR, XOR, NOT, NULL, TRUE, FALSE,
+		DEFAULT, PRIMARY, FOREIGN, KEY, REFERENCES, CHECK, CONSTRAINT,
+		WITH, RECURSIVE, WINDOW, OVER, PARTITION,
+		BEGIN, COMMIT, ROLLBACK, FOR, LOCK,
+		ASC, DESC, NULLS, FIRST, LAST:
+		return true
+	default:
+		return false
+	}
 }
 
 func isOptimizerHintComment(comment string) bool {
@@ -177,7 +266,7 @@ func isUnarySignPrefixToken(tok int) bool {
 		HIGH_PRIORITY, STRAIGHT_JOIN,
 		SQL_SMALL_RESULT, SQL_BIG_RESULT, SQL_BUFFER_RESULT,
 		SQL_CALC_FOUND_ROWS, SQL_NO_CACHE,
-		WHERE, HAVING, ON, SET, VALUES, VALUE,
+		WHERE, HAVING, ON, SET,
 		CASE, WHEN, THEN, ELSE, BETWEEN, LIKE, ILIKE, REGEXP,
 		DIV, MOD, INTERVAL, DEFAULT, BY:
 		return true
@@ -288,6 +377,17 @@ func nextNonCommentTokenID(raw []digestToken, start int) int {
 	return 0
 }
 
+func isSubqueryAfterOpenParen(raw []digestToken, openParenIdx int) bool {
+	for i := openParenIdx + 1; i < len(raw); i++ {
+		tok := raw[i].id
+		if tok == COMMENT || tok == '(' {
+			continue
+		}
+		return tok == SELECT || tok == WITH || tok == TABLE
+	}
+	return false
+}
+
 func isSelectListTerminator(tok int) bool {
 	switch tok {
 	case FROM, WHERE, GROUP, HAVING, WINDOW, ORDER, LIMIT, INTO,
@@ -300,7 +400,7 @@ func isSelectListTerminator(tok int) bool {
 
 func isSelectAliasExprEnd(tok int) bool {
 	switch tok {
-	case ID, QUOTE_ID, INTEGRAL, FLOAT, HEXNUM, BIT_LITERAL,
+	case ID, QUOTE_ID, INTEGRAL, FLOAT, HEXNUM, BIT_LITERAL, STRING,
 		NULL, TRUE, FALSE, END, ')', AT_ID, AT_AT_ID:
 		return true
 	default:
@@ -315,11 +415,19 @@ func isSelectItemEnd(tok int) bool {
 	return isSelectListTerminator(tok)
 }
 
+func isStandaloneListElemStart(items []digestItem) bool {
+	if len(items) == 0 {
+		return false
+	}
+	last := items[len(items)-1]
+	return last.kind == digestTokPunct && (last.text == "(" || last.text == ",")
+}
+
 func appendReducedDigestItem(items []digestItem, item digestItem, allowListCollapse bool) []digestItem {
-	// Collapse adjacent generic values only inside IN (...) and VALUES (...) lists.
-	if allowListCollapse && item.kind == digestTokValue && len(items) >= 2 && items[len(items)-1].text == "," {
+	// Collapse adjacent complete literal elements only inside IN (...) and VALUES (...) lists.
+	if allowListCollapse && item.kind == digestTokListValue && len(items) >= 2 && items[len(items)-1].text == "," {
 		prev := items[len(items)-2].kind
-		if prev == digestTokValue {
+		if prev == digestTokListValue {
 			items[len(items)-2] = digestItem{kind: digestTokValueList, text: "? , ..."}
 			return items[:len(items)-1]
 		}
@@ -330,47 +438,63 @@ func appendReducedDigestItem(items []digestItem, item digestItem, allowListColla
 
 	// Collapse parenthesized value lists:
 	//   IN (?) / IN (?, ...) -> IN (...)
-	//   VALUES (?) / VALUES (?, ...) repeated tuples -> (...) , ...
+	//   VALUES [ROW](?) / VALUES [ROW](?, ...) repeated tuples -> [ROW](...) , ...
 	if allowListCollapse && item.kind == digestTokPunct && item.text == ")" && len(items) >= 2 && items[len(items)-2].text == "(" {
 		inner := items[len(items)-1].kind
-		if inner == digestTokValue || inner == digestTokValueList {
+		if inner == digestTokListValue || inner == digestTokValueList {
 			// Check for `IN (...)`
 			if len(items) >= 3 && items[len(items)-3].kind == digestTokKeyword && items[len(items)-3].text == "IN" {
 				items = items[:len(items)-2]
 				return append(items, digestItem{kind: digestTokInList, text: "(...)"})
 			}
 
-			// Row tuple inside VALUES or tuple list
+			// Row tuple inside VALUES [ROW] (...) or tuple list
+			openIdx := len(items) - 2
+			hasRow := false
+			prefixIdx := openIdx - 1
+			if prefixIdx >= 0 && items[prefixIdx].kind == digestTokKeyword && items[prefixIdx].text == "ROW" {
+				hasRow = true
+				prefixIdx--
+			}
+
 			isValuesTuple := false
-			if len(items) >= 3 {
-				before := items[len(items)-3]
+			if prefixIdx >= 0 {
+				before := items[prefixIdx]
 				if before.kind == digestTokKeyword && (before.text == "VALUES" || before.text == "VALUE") {
 					isValuesTuple = true
-				} else if before.text == "," && len(items) >= 4 && isDigestValuesRowKind(items[len(items)-4].kind) {
+				} else if before.text == "," && prefixIdx-1 >= 0 && isDigestValuesRowKind(items[prefixIdx-1].kind) {
 					isValuesTuple = true
 				}
 			}
 
 			if isValuesTuple {
-				items = items[:len(items)-2]
+				cutIdx := openIdx
+				if hasRow {
+					cutIdx = openIdx - 1
+				}
+				items = items[:cutIdx]
+				rowPrefix := ""
+				if hasRow {
+					rowPrefix = "ROW "
+				}
 				rowKind := digestTokRowSingle
-				rowText := "( ? )"
+				rowText := rowPrefix + "( ? )"
 				if inner == digestTokValueList {
 					rowKind = digestTokRowMulti
-					rowText = "( ? , ... )"
+					rowText = rowPrefix + "( ? , ... )"
 				}
 				if len(items) >= 2 && items[len(items)-1].text == "," {
-					prevRow := items[len(items)-2].kind
-					if rowKind == digestTokRowSingle && (prevRow == digestTokRowSingle || prevRow == digestTokRowSingleList) {
-						items[len(items)-2] = digestItem{kind: digestTokRowSingleList, text: "( ? ) , ..."}
+					prevRow := items[len(items)-2]
+					if rowKind == digestTokRowSingle && prevRow.hasRow == hasRow && (prevRow.kind == digestTokRowSingle || prevRow.kind == digestTokRowSingleList) {
+						items[len(items)-2] = digestItem{kind: digestTokRowSingleList, text: rowPrefix + "( ? ) , ...", hasRow: hasRow}
 						return items[:len(items)-1]
 					}
-					if rowKind == digestTokRowMulti && (prevRow == digestTokRowMulti || prevRow == digestTokRowMultiList) {
-						items[len(items)-2] = digestItem{kind: digestTokRowMultiList, text: "( ? , ... ) , ..."}
+					if rowKind == digestTokRowMulti && prevRow.hasRow == hasRow && (prevRow.kind == digestTokRowMulti || prevRow.kind == digestTokRowMultiList) {
+						items[len(items)-2] = digestItem{kind: digestTokRowMultiList, text: rowPrefix + "( ? , ... ) , ...", hasRow: hasRow}
 						return items[:len(items)-1]
 					}
 				}
-				return append(items, digestItem{kind: rowKind, text: rowText})
+				return append(items, digestItem{kind: rowKind, text: rowText, hasRow: hasRow})
 			}
 		}
 	}
@@ -378,7 +502,7 @@ func appendReducedDigestItem(items []digestItem, item digestItem, allowListColla
 	return append(items, item)
 }
 
-func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestItem {
+func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags, astIdents map[string]struct{}) []digestItem {
 	items := make([]digestItem, 0, len(raw))
 	prevLogicTok := 0
 	prevPrevLogicTok := 0
@@ -390,6 +514,16 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestItem {
 
 	allowListCollapse := func() bool {
 		return len(parenStack) > 0 && parenStack[len(parenStack)-1] != digestParenOther
+	}
+
+	makeValueItem := func(idx int) digestItem {
+		if allowListCollapse() && isStandaloneListElemStart(items) {
+			nextTok := nextNonCommentTokenID(raw, idx+1)
+			if nextTok == ',' || nextTok == ')' {
+				return digestItem{kind: digestTokListValue, text: "?"}
+			}
+		}
+		return digestItem{kind: digestTokValue, text: "?"}
 	}
 
 	for i, tok := range raw {
@@ -415,7 +549,7 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestItem {
 				items = items[:len(items)-unaryRun]
 				unaryRun = 0
 			}
-			items = appendReducedDigestItem(items, digestItem{kind: digestTokValue, text: "?"}, allowListCollapse())
+			items = appendReducedDigestItem(items, makeValueItem(i), allowListCollapse())
 
 		case STRING:
 			unaryRun = 0
@@ -427,19 +561,19 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestItem {
 				items = append(items, digestItem{kind: digestTokIdent, text: quoteDigestIdent(tok.text)})
 				logicalTokID = ID
 			} else {
-				items = appendReducedDigestItem(items, digestItem{kind: digestTokValue, text: "?"}, allowListCollapse())
+				items = appendReducedDigestItem(items, makeValueItem(i), allowListCollapse())
 			}
 
 		case VALUE_ARG, LIST_ARG:
 			unaryRun = 0
-			items = appendReducedDigestItem(items, digestItem{kind: digestTokValue, text: "?"}, allowListCollapse())
+			items = appendReducedDigestItem(items, makeValueItem(i), allowListCollapse())
 
 		case NULL:
 			unaryRun = 0
 			if isSyntacticNullContext(prevPrevLogicTok, prevLogicTok, inDDLClause, len(parenStack), ddlExprStartDepth) {
 				items = append(items, digestItem{kind: digestTokKeyword, text: "NULL"})
 			} else {
-				items = appendReducedDigestItem(items, digestItem{kind: digestTokValue, text: "?"}, allowListCollapse())
+				items = appendReducedDigestItem(items, makeValueItem(i), allowListCollapse())
 			}
 
 		case TRUE:
@@ -515,8 +649,32 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestItem {
 		default:
 			unaryRun = 0
 			if tok.id == ')' {
+				// Unwrap parenthesized single literal inside an IN value list, e.g. IN ((1), 2).
+				if len(parenStack) >= 2 &&
+					parenStack[len(parenStack)-1] == digestParenOther &&
+					parenStack[len(parenStack)-2] == digestParenInList &&
+					len(items) >= 3 &&
+					items[len(items)-2].text == "(" &&
+					items[len(items)-1].kind == digestTokValue &&
+					isStandaloneListElemStart(items[:len(items)-2]) {
+					nextTok := nextNonCommentTokenID(raw, i+1)
+					if nextTok == ',' || nextTok == ')' {
+						items = items[:len(items)-2]
+						items = appendReducedDigestItem(items, digestItem{kind: digestTokListValue, text: "?"}, true)
+						break
+					}
+				}
 				items = appendReducedDigestItem(items, digestItem{kind: digestTokPunct, text: ")"}, allowListCollapse())
 			} else if tok.text != "" {
+				nextTok := nextNonCommentTokenID(raw, i+1)
+				if !isCoreClauseKeyword(tok.id) &&
+					!((tok.id == VALUE || tok.id == ROW) && nextTok == '(') {
+					if _, isIdent := astIdents[strings.ToLower(tok.text)]; isIdent {
+						items = append(items, digestItem{kind: digestTokIdent, text: quoteDigestIdent(tok.text)})
+						logicalTokID = ID
+						break
+					}
+				}
 				items = append(items, digestItem{kind: digestTokKeyword, text: strings.ToUpper(tok.text)})
 			} else if tok.id > 0 && tok.id < 256 {
 				items = append(items, digestItem{kind: digestTokPunct, text: string(byte(tok.id))})
@@ -525,6 +683,7 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestItem {
 
 		if tok.id == SELECT {
 			selectListStack[len(selectListStack)-1] = true
+			inDDLClause = false
 		} else if isSelectListTerminator(tok.id) {
 			selectListStack[len(selectListStack)-1] = false
 		}
@@ -532,12 +691,20 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestItem {
 		if tok.id == '(' {
 			kind := digestParenOther
 			if prevLogicTok == IN {
-				nextTok := nextNonCommentTokenID(raw, i+1)
-				if nextTok != SELECT && nextTok != WITH && nextTok != '(' && nextTok != TABLE {
+				if !isSubqueryAfterOpenParen(raw, i) {
 					kind = digestParenInList
 				}
 			} else if prevLogicTok == VALUES || prevLogicTok == VALUE {
 				kind = digestParenValuesTuple
+			} else if prevLogicTok == ROW {
+				// items ends with: [..., prefix, "ROW", "("]
+				if len(items) >= 3 {
+					beforeRow := items[len(items)-3]
+					if (beforeRow.kind == digestTokKeyword && (beforeRow.text == "VALUES" || beforeRow.text == "VALUE")) ||
+						(beforeRow.text == "," && len(items) >= 4 && isDigestValuesRowKind(items[len(items)-4].kind)) {
+						kind = digestParenValuesTuple
+					}
+				}
 			} else if prevLogicTok == ',' && len(items) >= 3 && isDigestValuesRowKind(items[len(items)-3].kind) {
 				// items ends with: [..., rowTuple, ",", "("]
 				kind = digestParenValuesTuple

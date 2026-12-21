@@ -101,6 +101,46 @@ func TestComputeStatementDigestTextEquivalenceProperties(t *testing.T) {
 			sqlB: "SELECT * FROM (SELECT a c1, b AS c2 FROM t) AS dt",
 		},
 		{
+			name: "implicit quoted alias after string literal matches unquoted alias",
+			sqlA: "SELECT 'x' 'foo'",
+			sqlB: "SELECT 'y' foo",
+		},
+		{
+			name: "nonreserved keywords value and m match backticked column names",
+			sqlA: "SELECT value + 1, m FROM t",
+			sqlB: "SELECT `value` + 2, `m` FROM t",
+		},
+		{
+			name: "IN list with parenthesized literal collapses length",
+			sqlA: "SELECT a IN ((1), 2)",
+			sqlB: "SELECT a IN ((1), 2, 3)",
+		},
+		{
+			name: "VALUES ROW tuple list collapses length",
+			sqlA: "INSERT INTO t VALUES ROW(1), ROW(2)",
+			sqlB: "INSERT INTO t VALUES ROW(1), ROW(2), ROW(3)",
+		},
+		{
+			name: "VALUES ROW multi-column tuple list collapses length",
+			sqlA: "INSERT INTO t VALUES ROW(1, 'a'), ROW(2, 'b')",
+			sqlB: "INSERT INTO t VALUES ROW(3, 'x'), ROW(4, 'y'), ROW(5, 'z')",
+		},
+		{
+			name: "CTAS value-position NULL normalizes like literal",
+			sqlA: "CREATE TABLE t AS SELECT NULL",
+			sqlB: "CREATE TABLE t AS SELECT 1",
+		},
+		{
+			name: "ordinary comment before optimizer hint preserves hint",
+			sqlA: "SELECT /* ordinary */ /*+ MAX_EXECUTION_TIME(1000) */ 1",
+			sqlB: "SELECT /*+ MAX_EXECUTION_TIME(2000) */ 2",
+		},
+		{
+			name: "compound statement with internal semicolons normalizes",
+			sqlA: "BEGIN SELECT 1; SELECT 2; END",
+			sqlB: "BEGIN SELECT 3; SELECT 4; END;",
+		},
+		{
 			name: "IN list length collapses",
 			sqlA: "SELECT * FROM t WHERE a IN (1)",
 			sqlB: "SELECT * FROM t WHERE a IN (1, 2, 3, 4, 5)",
@@ -224,6 +264,26 @@ func TestComputeStatementDigestTextStructuralDistinction(t *testing.T) {
 			name: "different implicit quoted SELECT aliases produce different digests",
 			sqlA: "SELECT a 'foo' FROM t",
 			sqlB: "SELECT a 'bar' FROM t",
+		},
+		{
+			name: "different implicit quoted aliases after string literal produce different digests",
+			sqlA: "SELECT 'x' 'foo'",
+			sqlB: "SELECT 'x' 'bar'",
+		},
+		{
+			name: "binary operators after nonreserved column name value are preserved",
+			sqlA: "SELECT value + 1 FROM t",
+			sqlB: "SELECT value - 1 FROM t",
+		},
+		{
+			name: "IN list preserves position of non-literal expression elements",
+			sqlA: "SELECT a IN (1, 2 + 3, 4, 5)",
+			sqlB: "SELECT a IN (1, 2, 3 + 4, 5)",
+		},
+		{
+			name: "nested parenthesized subquery inside IN preserves projection arity",
+			sqlA: "SELECT * FROM t WHERE (a, b) IN ((SELECT 1, 2 FROM t2))",
+			sqlB: "SELECT * FROM t WHERE (a, b) IN ((SELECT 1, 2, 3 FROM t2))",
 		},
 		{
 			name: "genuine string literal in WHERE is not treated as alias",
@@ -410,6 +470,7 @@ func TestComputeStatementDigestTextLimitsAndErrors(t *testing.T) {
 		{"bare semicolon", ";"},
 		{"multiple semicolons", "SELECT 1;;"},
 		{"multi-statement", "SELECT 1; SELECT 2"},
+		{"compound statement with extra trailing semicolon", "BEGIN SELECT 1; END;;"},
 		{"syntax error", "SELECT FROM"},
 		{"parameter marker", "SELECT ?"},
 		{"parameter marker in WHERE", "SELECT * FROM t WHERE a = ?"},
