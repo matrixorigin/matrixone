@@ -1,0 +1,211 @@
+name: S3 no-cache isolated timing
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths: [.github/workflows/s3-no-cache-1221.yml]
+permissions:
+  contents: read
+jobs:
+  main:
+    name: Shanghai live S3 main
+    if: github.repository == 'matrixorigin/matrixone'
+    runs-on: amd64-mo-shanghai-ut-safe
+    environment: ci
+    timeout-minutes: 60
+    outputs:
+      live_outcome: ${{ steps.live_s3.outcome }}
+      case_results: ${{ steps.live_s3.outputs.case_results }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      GOPROXY: http://goproxy.goproxy.svc.cluster.local|https://goproxy.cn|direct
+      CGO_ENABLED: '1'
+    steps:
+      - name: Verify Shanghai runner isolation
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_NAME" == amd64-mo-shanghai-ut-safe-*-runner-* && "$(uname -m)" == x86_64 ]]
+          for path in /var/run/secrets/kubernetes.io/serviceaccount/token /var/run/docker.sock /run/containerd/containerd.sock; do
+            if [[ -e "$path" || -L "$path" ]]; then
+              echo "::error::Unexpected privileged mount on Shanghai runner: $path"
+              exit 1
+            fi
+          done
+      - name: Checkout the exact post-commit revision
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          ref: 5fce783c8805975bbb8943ee44570002e03166ed
+          persist-credentials: false
+      - name: Verify S3 driver failure contracts
+        run: python3 -m unittest discover -s .github/ci -p test_s3_post_commit.py
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        timeout-minutes: 10
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Set up CMake
+        uses: matrixorigin/CI/actions/setup-cmake@79d51833cb3c11f559a15c74b189cc51d1d1fe62
+      - name: Restore or build native dependencies
+        id: native
+        uses: ./.github/actions/s3-native
+        timeout-minutes: 28
+      - name: Compile only the fileservice tests
+        timeout-minutes: 20
+        env:
+          NATIVE_FINGERPRINT: ${{ steps.native.outputs.fingerprint }}
+        run: |
+          set -euo pipefail
+          [[ "$NATIVE_FINGERPRINT" =~ ^[a-f0-9]{64}$ ]]
+          export CGO_CFLAGS="-I$PWD/thirdparties/install/include -DMO_S3_NATIVE_${NATIVE_FINGERPRINT}=1"
+          export CGO_LDFLAGS="-L$PWD/thirdparties/install/lib -lusearch_c -Wl,-rpath,$PWD/thirdparties/install/lib -lm"
+          go test -mod=readonly -vet=off -tags matrixone_test -c -o "$RUNNER_TEMP/s3-post-commit-fileservice.test" ./pkg/fileservice
+      - name: "Live S3: object operations, streaming upload, prefix tree"
+        id: live_s3
+        timeout-minutes: 9
+        env:
+          IDC_ENDPOINT: ${{ secrets.S3ENDPOINT }}
+          IDC_REGION: ${{ secrets.S3REGION }}
+          IDC_BUCKET: ${{ secrets.S3BUCKET }}
+          IDC_KEY: ${{ secrets.S3APIKEY }}
+          IDC_SECRET: ${{ secrets.S3APISECRET }}
+        run: python3 .github/ci/s3_post_commit.py "$RUNNER_TEMP/s3-post-commit-fileservice.test"
+
+  dev:
+    name: Shanghai live S3 dev
+    if: github.repository == 'matrixorigin/matrixone'
+    runs-on: amd64-mo-shanghai-ut-safe
+    environment: ci
+    timeout-minutes: 60
+    outputs:
+      live_outcome: ${{ steps.live_s3.outcome }}
+      case_results: ${{ steps.live_s3.outputs.case_results }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      GOPROXY: http://goproxy.goproxy.svc.cluster.local|https://goproxy.cn|direct
+      CGO_ENABLED: '1'
+    steps:
+      - name: Verify Shanghai runner isolation
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_NAME" == amd64-mo-shanghai-ut-safe-*-runner-* && "$(uname -m)" == x86_64 ]]
+          for path in /var/run/secrets/kubernetes.io/serviceaccount/token /var/run/docker.sock /run/containerd/containerd.sock; do
+            if [[ -e "$path" || -L "$path" ]]; then
+              echo "::error::Unexpected privileged mount on Shanghai runner: $path"
+              exit 1
+            fi
+          done
+      - name: Checkout the exact post-commit revision
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          ref: 0263744e065f4a7d4506f9911c01162af8ccee28
+          persist-credentials: false
+      - name: Verify S3 driver failure contracts
+        run: python3 -m unittest discover -s .github/ci -p test_s3_post_commit.py
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        timeout-minutes: 10
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Set up CMake
+        uses: matrixorigin/CI/actions/setup-cmake@79d51833cb3c11f559a15c74b189cc51d1d1fe62
+      - name: Restore or build native dependencies
+        id: native
+        uses: ./.github/actions/s3-native
+        timeout-minutes: 28
+      - name: Compile only the fileservice tests
+        timeout-minutes: 20
+        env:
+          NATIVE_FINGERPRINT: ${{ steps.native.outputs.fingerprint }}
+        run: |
+          set -euo pipefail
+          [[ "$NATIVE_FINGERPRINT" =~ ^[a-f0-9]{64}$ ]]
+          export CGO_CFLAGS="-I$PWD/cgo -I$PWD/thirdparties/install/include -DMO_S3_NATIVE_${NATIVE_FINGERPRINT}=1"
+          export CGO_LDFLAGS="-L$PWD/cgo -lmo -Wl,-rpath,$PWD/cgo -L$PWD/thirdparties/install/lib -lusearch_c -Wl,-rpath,$PWD/thirdparties/install/lib -lm"
+          go test -mod=readonly -vet=off -tags matrixone_test -c -o "$RUNNER_TEMP/s3-post-commit-fileservice.test" ./pkg/fileservice
+      - name: "Live S3: object operations, streaming upload, prefix tree"
+        id: live_s3
+        timeout-minutes: 9
+        env:
+          IDC_ENDPOINT: ${{ secrets.S3ENDPOINT }}
+          IDC_REGION: ${{ secrets.S3REGION }}
+          IDC_BUCKET: ${{ secrets.S3BUCKET }}
+          IDC_KEY: ${{ secrets.S3APIKEY }}
+          IDC_SECRET: ${{ secrets.S3APISECRET }}
+        run: python3 .github/ci/s3_post_commit.py "$RUNNER_TEMP/s3-post-commit-fileservice.test"
+
+  classify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Exercise notification without network
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          os.environ.update(COMMIT_AUTHOR_LOGIN="alice", WECHAT_QE_S3_MENTION_MAP='{"alice":"demo"}')
+          def render(outcome, state):
+              os.environ.update(LIVE_OUTCOME=outcome, CASE_RESULTS=json.dumps(dict(basic=state, streaming_write="PASS", tree="PASS")) if state else "")
+              try:
+                  cases = json.loads(os.environ.get("CASE_RESULTS", ""))
+              except ValueError:
+                  cases = None
+              names = ("basic", "streaming_write", "tree")
+              valid_states = ("PASS", "FAIL", "SKIP", "NOT RUN", "NO RESULT", "MULTIPLE RESULTS")
+              if not isinstance(cases, dict) or any(cases.get(name) not in valid_states for name in names):
+                  detail = "无用例结果，请查看 Actions 的失败步骤"
+              else:
+                  failed = [f"{name} ({cases[name]})" for name in names if cases[name] != "PASS"]
+                  detail = "、".join(failed) if failed else "三项用例通过，但整体校验失败，请查看 Actions"
+              outcome = os.environ.get("LIVE_OUTCOME")
+              case_failure = False
+              if outcome == "success":
+                  title = "CI 收尾异常"
+                  detail = "真实 S3 测试已通过，请检查后置步骤"
+              elif outcome == "skipped":
+                  title = "CI 准备失败"
+                  detail = "真实 S3 测试未启动，请检查环境或编译步骤"
+              elif outcome == "failure" and isinstance(cases, dict) and all(
+                      cases.get(name) in valid_states for name in names) and any(
+                      cases[name] == "FAIL" for name in names):
+                  title = "真实 S3 用例失败"
+                  case_failure = True
+              else:
+                  title = "执行或校验异常"
+              branch = os.environ["GITHUB_REF_NAME"]
+              commit = os.environ["GITHUB_SHA"]
+              repo_url = f'https://github.com/{os.environ["GITHUB_REPOSITORY"]}'
+              run_url = f'{repo_url}/actions/runs/{os.environ["GITHUB_RUN_ID"]}/attempts/{os.environ["GITHUB_RUN_ATTEMPT"]}'
+              author = os.environ.get("COMMIT_AUTHOR_LOGIN", "").casefold()
+              # Missing or malformed configuration disables mentions, not the alert.
+              try:
+                  mapping = json.loads(os.environ.get("WECHAT_QE_S3_MENTION_MAP", ""))
+              except ValueError:
+                  mapping = None
+              matches = [userid for login, userid in mapping.items() if login.casefold() == author] if author and isinstance(mapping, dict) else []
+              userid = matches[0] if len(matches) == 1 else None
+              mentions = ""
+              # This is an inline mention in the markdown message, never a group-wide ping.
+              if (case_failure and isinstance(userid, str) and userid.casefold() != "all"
+                      and re.fullmatch(r"[A-Za-z0-9_.-][A-Za-z0-9_.@-]{0,63}", userid)):
+                  mentions = f"<@{userid}>"
+    
+              link = f"[查看 CI]({run_url})"
+              content = (
+                  f"**S3 Post-Commit {title}**\n"
+                  f"> 分支：`{branch}`\n> 提交：`{commit[:12]}`\n> 失败详情：{detail}\n\n"
+                  + (f"{mentions} · " if mentions else "")
+                  + link
+              )
+              payload = {"msgtype": "markdown", "markdown": {"content": content}}
+              return content
+          for outcome, state, expected in [
+              ("success","PASS","CI 收尾异常"), ("skipped","","CI 准备失败"),
+              ("failure","FAIL","真实 S3 用例失败"), ("failure","PASS","执行或校验异常"),
+              ("failure","SKIP","执行或校验异常"), ("failure","","执行或校验异常")]:
+              msg = render(outcome,state)
+              assert expected in msg and ("<@demo>" in msg) == (state=="FAIL") and "[查看 CI]" in msg
+              print(expected, "PASS")
+          PY
