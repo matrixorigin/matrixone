@@ -3189,7 +3189,9 @@ func TestCompileShuffleGroupKeepsCoordinatorOnlyGroupOnCoordinator(t *testing.T)
 			result := c.compileShuffleGroup(aggNode, inputs, nodes)
 
 			owners := map[string]int{}
-			for _, s := range requireConnectedScopes(t, result) {
+			all := requireConnectedScopes(t, result)
+			require.Contains(t, all, scope, "the input must stay attached below the owners")
+			for _, s := range all {
 				if g, ok := s.RootOp.(*group.Group); ok && g.NeedEval {
 					owners[s.NodeInfo.Addr]++
 				}
@@ -3199,8 +3201,8 @@ func TestCompileShuffleGroupKeepsCoordinatorOnlyGroupOnCoordinator(t *testing.T)
 					"a group without coordinator-only functions keeps one owner per CN")
 				return
 			}
-			require.Equal(t, map[string]int{c.addr: 1}, owners,
-				"every aggregate owner must run on the coordinator")
+			require.Equal(t, map[string]int{c.addr: int(aggNode.Stats.Dop)}, owners,
+				"every aggregate owner runs on the coordinator, which keeps the DOP")
 			for _, s := range result {
 				require.Equal(t, c.addr, s.NodeInfo.Addr)
 			}

@@ -7038,7 +7038,7 @@ func (c *Compile) compileShuffleJoinWithBuildLeft(
 		// locks in a rebuilt session that lacks their state. Keep every bucket
 		// on the coordinator; the shuffle build can still spill there. Only a
 		// SINK_SCAN input still rules out the local shuffle below.
-		stageNodes = engine.Nodes{c.materializeScheduledWorker(c.currentCNWorker())}
+		stageNodes = c.coordinatorStageNodes()
 		_, hasLocalDependency = sinkScanDependencyNode(leftscopes, rightscopes)
 		attachRemoteSources = true
 	}
@@ -8908,19 +8908,14 @@ func (c *Compile) compileLocalShuffleGroup(node *plan.Node, inputSS []*Scope, no
 }
 
 func (c *Compile) compileShuffleGroup(node *plan.Node, inputSS []*Scope, nodes []*plan.Node) []*Scope {
+	stageNodes := c.shuffleStageNodes(inputSS)
 	if c.requiresCoordinator(node) {
 		// ensureCoordinatorOnlyFunctions moved the input to the coordinator.
-		// A shuffle would place owners on every query worker, whose rebuilt
-		// session lacks coordinator-only state (FOUND_ROWS(), user-level
-		// locks), so the group and its projection stay there as well.
-		return c.compileGroupWithoutShuffle(
-			node,
-			inputSS,
-			nodes,
-			plan2.RequiresSingleStageDistinctAgg(node),
-		)
+		// Owners on other CNs would evaluate FOUND_ROWS() or user-level locks
+		// in a rebuilt session that lacks their state; the group and its
+		// projection keep their parallel owners on the coordinator instead.
+		stageNodes = c.coordinatorStageNodes()
 	}
-	stageNodes := c.shuffleStageNodes(inputSS)
 	if node.Stats.HashmapStats.ShuffleMethod == plan.ShuffleMethod_Reuse {
 		currentFirstFlag := c.anal.isFirst
 		for i := range inputSS {
@@ -9955,6 +9950,12 @@ func (c *Compile) queryWorkerStageNodes() engine.Nodes {
 		decision,
 	)
 	return c.materializeScheduledWorkers(decision.Workers)
+}
+
+// coordinatorStageNodes places every shuffle receiver on the coordinator, for
+// nodes whose functions read session state only the coordinator has.
+func (c *Compile) coordinatorStageNodes() engine.Nodes {
+	return engine.Nodes{c.materializeScheduledWorker(c.currentCNWorker())}
 }
 
 // shuffleJoinStageNodes keeps the SINK_SCAN producer on its owning CN while
