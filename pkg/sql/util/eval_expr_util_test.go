@@ -601,7 +601,7 @@ func TestSetInsertValueRejectsZeroTemporalInStrictNoZeroDateMode(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			canInsert, err := tc.call()
 			require.False(t, canInsert)
-			require.Error(t, err)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTruncatedWrongValue))
 		})
 	}
 }

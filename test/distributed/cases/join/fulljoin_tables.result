@@ -66,18 +66,56 @@ insert into pl values (1,'a'),(10,'b'),(20,'c'),(2,'d');
 drop table if exists ref;
 create table ref(a int, label varchar(5));
 insert into ref values (1,'R1'),(3,'R3'),(15,'R15'),(20,'R20'),(99,'R99');
-select 'part_hash'  as tag; select * from ph full outer join ref on ph.a = ref.a order by ph.a, ref.a;
+select 'part_hash'  as tag;
 ➤ tag[12,-1,0]  𝄀
 part_hash
-select 'part_range' as tag; select * from pr full outer join ref on pr.a = ref.a order by pr.a, ref.a;
+select * from ph full outer join ref on ph.a = ref.a order by ph.a, ref.a;
+➤ a[4,32,0]  ¦  v[12,5,0]  ¦  a[4,32,0]  ¦  label[12,5,0]  𝄀
+null  ¦  n  ¦  null  ¦  null  𝄀
+null  ¦  null  ¦  3  ¦  R3  𝄀
+null  ¦  null  ¦  15  ¦  R15  𝄀
+null  ¦  null  ¦  20  ¦  R20  𝄀
+null  ¦  null  ¦  99  ¦  R99  𝄀
+1  ¦  a  ¦  1  ¦  R1  𝄀
+2  ¦  b  ¦  null  ¦  null  𝄀
+5  ¦  c  ¦  null  ¦  null  𝄀
+7  ¦  d  ¦  null  ¦  null
+select 'part_range' as tag;
 ➤ tag[12,-1,0]  𝄀
 part_range
-select 'part_key'   as tag; select * from pk full outer join ref on pk.a = ref.a order by pk.a, ref.a;
+select * from pr full outer join ref on pr.a = ref.a order by pr.a, ref.a;
+➤ a[4,32,0]  ¦  v[12,5,0]  ¦  a[4,32,0]  ¦  label[12,5,0]  𝄀
+null  ¦  null  ¦  3  ¦  R3  𝄀
+null  ¦  null  ¦  20  ¦  R20  𝄀
+null  ¦  null  ¦  99  ¦  R99  𝄀
+1  ¦  a  ¦  1  ¦  R1  𝄀
+5  ¦  b  ¦  null  ¦  null  𝄀
+15  ¦  c  ¦  15  ¦  R15  𝄀
+25  ¦  d  ¦  null  ¦  null
+select 'part_key'   as tag;
 ➤ tag[12,-1,0]  𝄀
 part_key
-select 'part_list'  as tag; select * from pl full outer join ref on pl.a = ref.a order by pl.a, ref.a;
+select * from pk full outer join ref on pk.a = ref.a order by pk.a, ref.a;
+➤ a[4,32,0]  ¦  v[12,5,0]  ¦  a[4,32,0]  ¦  label[12,5,0]  𝄀
+null  ¦  null  ¦  15  ¦  R15  𝄀
+null  ¦  null  ¦  20  ¦  R20  𝄀
+null  ¦  null  ¦  99  ¦  R99  𝄀
+1  ¦  a  ¦  1  ¦  R1  𝄀
+2  ¦  b  ¦  null  ¦  null  𝄀
+3  ¦  c  ¦  3  ¦  R3  𝄀
+4  ¦  d  ¦  null  ¦  null
+select 'part_list'  as tag;
 ➤ tag[12,-1,0]  𝄀
 part_list
+select * from pl full outer join ref on pl.a = ref.a order by pl.a, ref.a;
+➤ a[4,32,0]  ¦  v[12,5,0]  ¦  a[4,32,0]  ¦  label[12,5,0]  𝄀
+null  ¦  null  ¦  3  ¦  R3  𝄀
+null  ¦  null  ¦  15  ¦  R15  𝄀
+null  ¦  null  ¦  99  ¦  R99  𝄀
+1  ¦  a  ¦  1  ¦  R1  𝄀
+2  ¦  d  ¦  null  ¦  null  𝄀
+10  ¦  b  ¦  null  ¦  null  𝄀
+20  ¦  c  ¦  20  ¦  R20
 select 'part_full_part' as tag;
 ➤ tag[12,-1,0]  𝄀
 part_full_part
@@ -222,8 +260,8 @@ null  ¦  null  ¦  null  ¦  7  ¦  c_other  𝄀
 6  ¦  lone body  ¦  null  ¦  null  ¦  null
 show index from ft_src where key_name = 'ftidx';
 ➤ Table[12,-1,0]  ¦  Non_unique[-5,64,0]  ¦  Key_name[12,-1,0]  ¦  Seq_in_index[4,32,0]  ¦  Column_name[12,-1,0]  ¦  Collation[12,-1,0]  ¦  Cardinality[-5,64,0]  ¦  Sub_part[12,-1,0]  ¦  Packed[12,-1,0]  ¦  Null[12,-1,0]  ¦  Index_type[12,-1,0]  ¦  Comment[1,0,0]  ¦  Index_comment[12,-1,0]  ¦  Index_params[12,-1,0]  ¦  Visible[12,-1,0]  ¦  Expression[12,-1,0]  𝄀
-ft_src  ¦  1  ¦  ftidx  ¦  1  ¦  body  ¦  A  ¦  0  ¦  NULL  ¦  NULL  ¦  YES  ¦  fulltext  ¦    ¦    ¦    ¦  YES  ¦  body  𝄀
-ft_src  ¦  1  ¦  ftidx  ¦  2  ¦  title  ¦  A  ¦  0  ¦  NULL  ¦  NULL  ¦  YES  ¦  fulltext  ¦    ¦    ¦    ¦  YES  ¦  title
+ft_src  ¦  1  ¦  ftidx  ¦  1  ¦  body  ¦  A  ¦  0  ¦  NULL  ¦  NULL  ¦  YES  ¦  fulltext  ¦    ¦    ¦    ¦  YES  ¦  null  𝄀
+ft_src  ¦  1  ¦  ftidx  ¦  2  ¦  title  ¦  A  ¦  0  ¦  NULL  ¦  NULL  ¦  YES  ¦  fulltext  ¦    ¦    ¦    ¦  YES  ¦  null
 select 'ft_match_standalone' as tag;
 ➤ tag[12,-1,0]  𝄀
 ft_match_standalone

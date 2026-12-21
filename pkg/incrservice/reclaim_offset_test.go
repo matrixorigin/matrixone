@@ -71,7 +71,7 @@ func TestReclaimUnusedOffset(t *testing.T) {
 		vec := newTestVector[int8](3, types.T_int8.ToType(), nil, nil)
 		last, err := svc.InsertValues(ctx, 10, 0, nil, []*vector.Vector{vec}, 3, 3)
 		require.NoError(t, err)
-		require.EqualValues(t, 3, last)
+		require.Equal(t, GeneratedIDs{First: 1, Last: 3}, last)
 		got, reclaimed = ReclaimUnusedOffset(svc, 10, 0, "id", 0, 10000, nil)
 		require.True(t, reclaimed)
 		require.EqualValues(t, 3, got)
@@ -98,7 +98,7 @@ func TestReclaimUnusedOffset(t *testing.T) {
 			ranges:        &ranges{step: 1, values: []uint64{math.MaxUint64 - 2, math.MaxUint64}},
 		}
 		got, reclaimed = termCol.reclaimUnusedOffset(math.MaxUint64, false)
-		require.True(t, reclaimed)
+		require.False(t, reclaimed)
 		require.EqualValues(t, uint64(math.MaxUint64-3), got)
 
 		// A second CN can open a cache at the persisted offset and reclaim the

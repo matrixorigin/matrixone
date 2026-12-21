@@ -811,7 +811,11 @@ func TestRedefineRejectsInterleavedNarrowReservation(t *testing.T) {
 		insert(cnB, 10000)
 		_, err = cnA.CurrentValue(ctx, 77, "id")
 		require.NoError(t, err)
-		insert(cnB, 1)
+		// A zero-row insert still exercises the cache preallocation path while
+		// proving that an unissued range does not become local issuance.
+		_, err = cnB.InsertValues(ctx, 77, 0, nil,
+			[]*vector.Vector{vector.NewVec(types.T_int32.ToType())}, 0, 0)
+		require.NoError(t, err)
 
 		ddl := "create table p (id tinyint primary key auto_increment, v int) partition by hash(id) partitions 2"
 		def := &plan.TableDef{
