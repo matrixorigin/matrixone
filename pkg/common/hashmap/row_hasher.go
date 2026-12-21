@@ -58,6 +58,18 @@ func (h *RowHasher) HashStates(start, count int, vecs []*vector.Vector) ([][3]ui
 	return itr.strHashStates[:count], nil
 }
 
+// EncodesInPlace reports whether rows of these columns are encoded straight
+// into the key scratch. Other columns, such as strings of a Unicode collation
+// or JSON, are first canonicalized into values of their own.
+func EncodesInPlace(vecs []*vector.Vector) bool {
+	for _, vec := range vecs {
+		if !vec.GetType().IsFixedLen() && !isFlatRawStringHashKey(vec) && !isFlatCharStringHashKey(vec) {
+			return false
+		}
+	}
+	return true
+}
+
 // Free releases the key scratch.
 func (h *RowHasher) Free() {
 	h.itr.releaseScratch()

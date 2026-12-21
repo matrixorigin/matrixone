@@ -134,10 +134,9 @@ func TestStateSetErrors(t *testing.T) {
 		var err error
 		wide := set.wide(n)
 		if wide {
-			var changed bool
-			if changed, err = set.insertBatch(n, hash, nil, 0, &inserted); err != nil && !changed {
-				set.alone()
-				wide, err = false, nil
+			var retry bool
+			if retry, err = set.settle(set.insertBatch(n, hash, nil, 0, &inserted)); retry {
+				wide = false
 			}
 		}
 		if !wide {
@@ -174,10 +173,6 @@ func TestStateSetErrors(t *testing.T) {
 	set.free()
 
 	tables = 10
-	set, err = newStateSet(newTable, sc, 4, 1)
-	require.NoError(t, err)
-	released := 0
-	set.onHashAlone = func() { released++ }
 	failed := false
 	failOnce := func(w, from, to int, states []uint64) error {
 		if w == 2 && !failed {
@@ -186,12 +181,42 @@ func TestStateSetErrors(t *testing.T) {
 		}
 		return hash(w, from, to, states)
 	}
+	// The first batch after the split fails: back to the one table, whole.
+	set, err = newStateSet(newTable, sc, 4, 1000)
+	require.NoError(t, err)
+	_, err = insert(set, 300, hash)
+	require.NoError(t, err)
 	news, err = insert(set, 8192, failOnce)
 	require.NoError(t, err)
+	require.Equal(t, 8192-300, news)
+	require.Len(t, set.tables, 1)
+	require.Nil(t, set.unsplit)
+	require.Nil(t, set.crew)
+	require.Equal(t, uint64(8192), set.tables[0].cardinality())
+	set.free()
+
+	// A later batch fails before it changes a table: the set stays split,
+	// frees the workers' buffers and inserts in chunks from then on.
+	set, err = newStateSet(newTable, sc, 4, 1)
+	require.NoError(t, err)
+	released := 0
+	set.onHashAlone = func() { released++ }
+	news, err = insert(set, 4096, hash)
+	require.NoError(t, err)
+	require.Equal(t, 4096, news)
 	require.Len(t, set.tables, 4)
-	require.Equal(t, 8192, news)
-	require.True(t, set.hashAlone)
+	require.Nil(t, set.unsplit)
+	failed = false
+	news, err = insert(set, 8192, failOnce)
+	require.NoError(t, err)
+	require.Equal(t, 8192-4096, news)
+	require.Len(t, set.tables, 4)
+	require.True(t, set.narrow)
 	require.Equal(t, 1, released)
+	require.Nil(t, set.states)
+	require.Nil(t, set.crew)
+	require.Equal(t, uint64(8192), set.tables[0].cardinality()+set.tables[1].cardinality()+
+		set.tables[2].cardinality()+set.tables[3].cardinality())
 	failing := func(w, from, to int, states []uint64) error {
 		return moerr.NewInternalErrorNoCtx("hash failed")
 	}
@@ -202,40 +227,67 @@ func TestStateSetErrors(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 }
 
-// A batch of one key repeated grows no table: the rows are inserted in
-// chunks, so a table makes room for the new keys of a chunk, not for all rows
-// of the batch.
+// A batch of one key repeated grows no table, on one table or split: the
+// rows are inserted in chunks, so a table makes room for the new keys of a
+// chunk, not for all rows of the batch. The memory reported counts the
+// buffers of a split set too.
 func TestMergeCTEDistinctRepeatedRowsKeepTableSmall(t *testing.T) {
 	for _, oids := range [][]types.T{{types.T_int64}, {types.T_int64, types.T_int64}, {types.T_varchar}} {
-		t.Run(fmt.Sprint(oids), func(t *testing.T) {
-			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
-			arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
-			require.NoError(t, arg.Prepare(proc))
-			bat := batch.NewWithSize(len(oids))
-			for c, oid := range oids {
-				bat.Vecs[c] = vector.NewVec(oid.ToType(), proc.Mp())
-				for range 8192 {
-					if oid == types.T_varchar {
-						require.NoError(t, vector.AppendBytes(bat.Vecs[c], []byte("v"), false, proc.Mp()))
-					} else {
-						appendInteger(t, bat.Vecs[c], 7, false, proc.Mp())
+		for _, splitRows := range []int{1 << 20, 1} {
+			t.Run(fmt.Sprint(oids, splitRows), func(t *testing.T) {
+				proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+				arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+				arg.ctr.dedupWorkers, arg.ctr.splitRows = 4, splitRows
+				require.NoError(t, arg.Prepare(proc))
+				bat := batch.NewWithSize(len(oids))
+				for c, oid := range oids {
+					bat.Vecs[c] = vector.NewVec(oid.ToType(), proc.Mp())
+					for range 8192 {
+						if oid == types.T_varchar {
+							require.NoError(t, vector.AppendBytes(bat.Vecs[c], []byte("v"), false, proc.Mp()))
+						} else {
+							appendInteger(t, bat.Vecs[c], 7, false, proc.Mp())
+						}
 					}
 				}
-			}
-			bat.SetRowCount(8192)
-			require.NoError(t, arg.ctr.initHashTable(proc, bat.Vecs))
-			empty := arg.ctr.keys.size()
-			_, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat)
-			require.NoError(t, err)
-			require.Equal(t, 1, arg.ctr.bats[0].RowCount())
-			require.Equal(t, empty, arg.ctr.keys.size())
-			bat.Clean(proc.Mp())
-			arg.Free(proc, false, nil)
-			arg.Release()
-			proc.Free()
-			require.Zero(t, proc.Mp().CurrNB())
-		})
+				bat.SetRowCount(8192)
+				require.NoError(t, arg.ctr.initHashTable(proc, bat.Vecs))
+				empty, _ := setTables(arg.ctr.keys)
+				for range 2 {
+					_, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat)
+					require.NoError(t, err)
+				}
+				require.Equal(t, 1, arg.ctr.bats[0].RowCount())
+				tableSize, tables := setTables(arg.ctr.keys)
+				require.Equal(t, int64(tables)*empty, tableSize)
+				if splitRows == 1 {
+					require.Equal(t, 4, tables)
+					require.Greater(t, arg.ctr.keys.size(), tableSize)
+				} else {
+					require.Equal(t, 1, tables)
+					require.Equal(t, tableSize, arg.ctr.keys.size())
+				}
+				bat.Clean(proc.Mp())
+				arg.Free(proc, false, nil)
+				arg.Release()
+				proc.Free()
+				require.Zero(t, proc.Mp().CurrNB())
+			})
+		}
 	}
+}
+
+// setTables returns the memory and the number of the tables of a key set.
+func setTables(keys keySet) (int64, int) {
+	switch keys := keys.(type) {
+	case *intKeys:
+		return keys.set.tableSize(), len(keys.set.tables)
+	case *packedKeys:
+		return keys.set.tableSize(), len(keys.set.tables)
+	case *rowKeys:
+		return keys.set.tableSize(), len(keys.set.tables)
+	}
+	return 0, 0
 }
 
 // Hashing alone frees the other workers' hashers and drops them.

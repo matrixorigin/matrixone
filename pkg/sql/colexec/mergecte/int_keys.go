@@ -56,11 +56,11 @@ func (k *intKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.B
 	}
 	nulls := !vec.IsConst() && vec.GetNulls().Any()
 	if k.set.wide(n) {
-		changed, err := k.insertWide(vec, nulls, start, n, inserted)
-		if err == nil || changed {
+		if retry, err := k.insertWide(vec, nulls, start, n, inserted); !retry {
 			return err
 		}
-		k.set.alone()
+		// The set no longer inserts on all workers.
+		freeScratch(k.scratch, &k.batchNotNull)
 	}
 	for i := 0; i < n; i += hashmap.UnitLimit {
 		m := min(n-i, hashmap.UnitLimit)
@@ -79,12 +79,12 @@ func (k *intKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.B
 }
 
 // insertWide adds the rows on all workers of the set at once, and reports
-// whether it changed a table.
+// whether they are to be inserted again UnitLimit at a time.
 func (k *intKeys) insertWide(vec *vector.Vector, nulls bool, start, n int, inserted *bitmap.Bitmap) (bool, error) {
 	var take []int64
 	if nulls {
 		if err := growScratch(k.scratch, &k.batchNotNull, n); err != nil {
-			return false, err
+			return k.set.settle(false, err)
 		}
 		take = k.batchNotNull[:n]
 		k.findNulls(vec, start, take, inserted)
@@ -93,7 +93,7 @@ func (k *intKeys) insertWide(vec *vector.Vector, nulls bool, start, n int, inser
 		hashInts(states[:to-from], vec, start+from)
 		return nil
 	}
-	return k.set.insertBatch(n, hash, take, start, inserted)
+	return k.set.settle(k.set.insertBatch(n, hash, take, start, inserted))
 }
 
 // findNulls sets take to 0 for the rows of vec from start with NULL, 1 for
@@ -147,7 +147,7 @@ func copyValues[T uint8 | uint16 | uint32 | uint64](dst []uint64, values []T, co
 	}
 }
 
-func (k *intKeys) size() int64 { return k.set.size() }
+func (k *intKeys) size() int64 { return k.set.size() + scratchSize(k.batchNotNull, 8) }
 
 func (k *intKeys) free() {
 	k.set.free()

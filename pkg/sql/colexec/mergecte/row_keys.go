@@ -51,11 +51,9 @@ func newRowKeys(proc *process.Process, ctr *container) (*rowKeys, error) {
 // insert adds the n rows of vecs from start and marks the new ones in inserted.
 func (k *rowKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
 	if k.set.wide(n) {
-		changed, err := k.insertWide(vecs, start, n, inserted)
-		if err == nil || changed {
+		if retry, err := k.insertWide(vecs, start, n, inserted); !retry {
 			return err
 		}
-		k.set.alone()
 	}
 	// The hasher takes at most UnitLimit rows at a time.
 	for i := 0; i < n; i += hashmap.UnitLimit {
@@ -77,8 +75,13 @@ func (k *rowKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.B
 }
 
 // insertWide adds the rows on all workers of the set at once, and reports
-// whether it changed a table.
+// whether they are to be inserted again UnitLimit at a time.
 func (k *rowKeys) insertWide(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) (bool, error) {
+	if !hashmap.EncodesInPlace(vecs) {
+		// Canonical values are made outside the scratch: one worker at a
+		// time.
+		k.set.alone()
+	}
 	if !k.set.hashAlone {
 		for len(k.hashers) < len(k.set.tables) {
 			k.hashers = append(k.hashers, k.newHasher())
@@ -94,7 +97,7 @@ func (k *rowKeys) insertWide(vecs []*vector.Vector, start, n int, inserted *bitm
 		}
 		return nil
 	}
-	return k.set.insertBatch(n, hash, nil, start, inserted)
+	return k.set.settle(k.set.insertBatch(n, hash, nil, start, inserted))
 }
 
 func (k *rowKeys) size() int64 { return k.set.size() }

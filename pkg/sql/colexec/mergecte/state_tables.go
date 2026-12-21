@@ -36,8 +36,8 @@ type stateTable[S state] interface {
 	insert(take []int64, states []S, values []uint64) error
 	// reserve makes room for n more keys.
 	reserve(n uint64) error
-	// each calls f with the state of every key.
-	each(f func(*S)) error
+	// each calls f with the state of every key, until f fails.
+	each(f func(*S) error) error
 	cardinality() uint64
 	size() int64
 	free()
@@ -52,7 +52,7 @@ func (t stringTable) insert(take []int64, states [][3]uint64, values []uint64) e
 
 func (t stringTable) reserve(n uint64) error { return t.t.ResizeOnDemand(n) }
 
-func (t stringTable) each(f func(*[3]uint64)) error {
+func (t stringTable) each(f func(*[3]uint64) error) error {
 	var it hashtable.StringHashMapIterator
 	it.Init(t.t)
 	for range t.t.Cardinality() {
@@ -60,7 +60,9 @@ func (t stringTable) each(f func(*[3]uint64)) error {
 		if err != nil {
 			return err
 		}
-		f(&cell.HashState)
+		if err := f(&cell.HashState); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -78,7 +80,7 @@ func (t intTable) insert(take []int64, states []uint64, values []uint64) error {
 
 func (t intTable) reserve(n uint64) error { return t.t.ResizeOnDemand(int(n)) }
 
-func (t intTable) each(f func(*uint64)) error {
+func (t intTable) each(f func(*uint64) error) error {
 	var it hashtable.Int64HashMapIterator
 	it.Init(t.t)
 	for range t.t.Cardinality() {
@@ -86,7 +88,9 @@ func (t intTable) each(f func(*uint64)) error {
 		if err != nil {
 			return err
 		}
-		f(&cell.Key)
+		if err := f(&cell.Key); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -104,6 +108,15 @@ func stateWord[S state](s *S) uint64 {
 		return *s
 	}
 	return 0
+}
+
+// stateBytes is the size of a state.
+func stateBytes[S state]() int64 {
+	var s S
+	if _, ok := any(s).(uint64); ok {
+		return 8
+	}
+	return 24
 }
 
 // insertNew inserts the states of the rows whose take is not 0, all with a nil
@@ -139,6 +152,9 @@ func growScratch[T any](sc scratch, s *[]T, n int) error {
 	*s = next
 	return nil
 }
+
+// scratchSize is the memory of *s.
+func scratchSize[T any](s []T, elem int64) int64 { return int64(cap(s)) * elem }
 
 func freeScratch[T any](sc scratch, s *[]T) {
 	if cap(*s) > 0 {

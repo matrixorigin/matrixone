@@ -31,6 +31,9 @@ const (
 	parallelRows = 4096
 	// maxDedupWorkers bounds the tables, and so the workers, of one set.
 	maxDedupWorkers = 8
+	// maxSplitKeys is the most keys a table may hold to be split: moving
+	// more would cost more than splitting can win back soon.
+	maxSplitKeys = 1 << 22
 	// moveBatch is the number of keys a worker moves at once in a split.
 	moveBatch = 256
 	// skipRow is the table of a row not to insert.
@@ -45,9 +48,11 @@ type hashRows[S state] func(w, from, to int, states []S) error
 // rows UnitLimit at a time, with buffers of that size, into one table. Once
 // splitRows rows have been inserted, its keys move to one table per worker,
 // and every large batch is inserted by all workers at once: each hashes a
-// share of the rows and then inserts the rows of its table. When that cannot
-// start, for want of memory for the larger buffers it needs, the batch is
-// inserted UnitLimit rows at a time after all, each row into its table. A key's table is chosen by the
+// share of the rows and then inserts the rows of its table. The one table is
+// kept until the first such batch is in. If that batch fails, the set goes
+// back to the one table; if a later one fails before it changes a table, as
+// for want of memory for its larger buffers, the set frees them and inserts
+// every batch UnitLimit rows at a time from then on, each row into its table. A key's table is chosen by the
 // high bits of the first word of its state, as the tables index their cells
 // by the low bits. The rows of a key keep their order, so the first of them is
 // the one marked new, as on one table.
@@ -61,12 +66,17 @@ type stateSet[S state] struct {
 	// crew inserts into the tables once there are several.
 	crew *crew
 	// hashAlone tells that hashing on several workers failed, and onHashAlone
-	// releases what those workers held for it.
+	// releases what those workers held for it. narrow tells that inserting
+	// on all workers failed. unsplit is the one table before the split, kept
+	// until the first batch is in the split tables.
 	hashAlone   bool
 	onHashAlone func()
-	// The rows, states and values of UnitLimit rows inserted at once.
+	narrow      bool
+	unsplit     stateTable[S]
+	// The rows, states, tables and values of UnitLimit rows inserted at once.
 	chunkRows   [hashmap.UnitLimit]int32
 	chunkStates [hashmap.UnitLimit]S
+	chunkParts  [hashmap.UnitLimit]uint8
 	values      [hashmap.UnitLimit]uint64
 
 	// The buffers of a batch on several tables, which grow with the batches:
@@ -115,16 +125,42 @@ func newStateSet[S state](
 // as from the batch on which the set splits.
 func (s *stateSet[S]) wide(n int) bool {
 	s.inserted += n
-	if n < parallelRows {
+	if n < parallelRows || s.narrow {
 		return false
 	}
-	if len(s.tables) == 1 && s.workers > 1 && s.inserted >= s.splitRows {
+	if len(s.tables) == 1 && s.workers > 1 && s.inserted >= s.splitRows &&
+		s.tables[0].cardinality() <= maxSplitKeys {
 		if err := s.splitTables(n); err != nil {
 			// The one table is still whole: go on with it alone.
 			s.workers = 1
 		}
 	}
 	return len(s.tables) > 1
+}
+
+// settle ends a batch inserted on all workers, which changed a table or not
+// and failed or not, and reports whether the batch is to be inserted again
+// UnitLimit rows at a time.
+func (s *stateSet[S]) settle(changed bool, err error) (bool, error) {
+	switch {
+	case err == nil:
+		if s.unsplit != nil {
+			s.unsplit.free()
+			s.unsplit = nil
+		}
+		return false, nil
+	case s.unsplit != nil:
+		// The first batch after the split: the one table has not changed.
+		s.undoSplit()
+		return true, nil
+	case changed:
+		return false, err
+	}
+	s.narrow = true
+	s.alone()
+	s.stopCrew()
+	s.freeScratch()
+	return true, nil
 }
 
 // alone makes the set hash on one worker from now on, and releases what the
@@ -145,25 +181,43 @@ func (s *stateSet[S]) insertChunk(states []S, take []int64, start int, inserted 
 	if len(s.tables) == 1 {
 		return insertNew(s.tables[0], states, take, s.values[:len(states)], start, inserted)
 	}
-	for p, table := range s.tables {
-		k := 0
-		for i := range states {
-			if (take == nil || take[i] != 0) && int(s.tableOf(stateWord(&states[i]))) == p {
-				s.chunkRows[k], s.chunkStates[k] = int32(i), states[i]
-				k++
-			}
+	// Put the rows of each table together, in their order.
+	var next [maxDedupWorkers + 1]int
+	parts := s.chunkParts[:len(states)]
+	for i := range states {
+		parts[i] = skipRow
+		if take == nil || take[i] != 0 {
+			parts[i] = s.tableOf(stateWord(&states[i]))
+			next[parts[i]+1]++
 		}
-		next := table.cardinality()
-		values := s.values[:k]
-		if err := table.insert(nil, s.chunkStates[:k], values); err != nil {
+	}
+	for p := range s.tables {
+		next[p+1] += next[p]
+	}
+	for i, p := range parts {
+		if p != skipRow {
+			s.chunkRows[next[p]], s.chunkStates[next[p]] = int32(i), states[i]
+			next[p]++
+		}
+	}
+	from := 0
+	for p, table := range s.tables {
+		to := next[p]
+		if from == to {
+			continue
+		}
+		known := table.cardinality()
+		values := s.values[from:to]
+		if err := table.insert(nil, s.chunkStates[from:to], values); err != nil {
 			return err
 		}
 		for i, value := range values {
-			if value > next {
-				next++
-				inserted.Add(uint64(start + int(s.chunkRows[i])))
+			if value > known {
+				known++
+				inserted.Add(uint64(start + int(s.chunkRows[from+i])))
 			}
 		}
+		from = to
 	}
 	return nil
 }
@@ -331,32 +385,24 @@ func (s *stateSet[S]) run(parallel bool, f func(p int) error) error {
 	return nil
 }
 
-// splitTables moves the keys of the one table to a table per worker and makes
-// room for a batch of n rows. Every key is new in its table. When it fails,
-// the one table is kept and all else is freed.
+// splitTables copies the keys of the one table to a table per worker and makes
+// room for a batch of n rows. Every key is new in its table. The one table is
+// kept in unsplit. When it fails, the one table is kept and all else is freed.
 func (s *stateSet[S]) splitTables(n int) (err error) {
 	old := s.tables[0]
-	tables := make([]stateTable[S], s.workers)
-	s.tables = tables
+	s.tables = make([]stateTable[S], s.workers)
+	s.unsplit = old
 	defer func() {
 		if err != nil {
-			s.stopCrew()
-			for _, table := range tables {
-				if table != nil {
-					table.free()
-				}
-			}
-			s.tables = []stateTable[S]{old}
-			s.freeScratch()
-			s.counts, s.parts, s.news, s.errs = nil, nil, nil, nil
+			s.undoSplit()
 		}
 	}()
 	s.counts = make([][maxDedupWorkers]int, s.workers)
 	s.parts = make([]int, s.workers)
 	s.news = make([]int, s.workers)
 	s.errs = make([]error, s.workers)
-	for p := range tables {
-		if tables[p], err = s.newTable(); err != nil {
+	for p := range s.tables {
+		if s.tables[p], err = s.newTable(); err != nil {
 			return err
 		}
 	}
@@ -364,11 +410,23 @@ func (s *stateSet[S]) splitTables(n int) (err error) {
 		return err
 	}
 	s.crew = newCrew(s.workers)
-	if err = s.run(true, func(p int) error { return s.moveKeys(old, p) }); err != nil {
-		return err
+	return s.run(true, func(p int) error { return s.moveKeys(old, p) })
+}
+
+// undoSplit goes back to the one table, which has not changed since the split,
+// and frees the split tables, workers and buffers. The set stays on one table.
+func (s *stateSet[S]) undoSplit() {
+	s.stopCrew()
+	for _, table := range s.tables {
+		if table != nil {
+			table.free()
+		}
 	}
-	old.free()
-	return nil
+	s.tables = []stateTable[S]{s.unsplit}
+	s.unsplit = nil
+	s.freeScratch()
+	s.counts, s.parts, s.news, s.errs = nil, nil, nil, nil
+	s.workers = 1
 }
 
 // moveKeys inserts the keys of old that belong to table p.
@@ -381,26 +439,36 @@ func (s *stateSet[S]) moveKeys(old stateTable[S], p int) error {
 	var states [moveBatch]S
 	var values [moveBatch]uint64
 	n := 0
-	var err error
-	if eachErr := old.each(func(state *S) {
-		if err != nil || int(s.tableOf(stateWord(state))) != p {
-			return
+	if err := old.each(func(state *S) error {
+		if int(s.tableOf(stateWord(state))) != p {
+			return nil
 		}
 		states[n] = *state
-		if n++; n == moveBatch {
-			err = table.insert(nil, states[:n], values[:n])
-			n = 0
+		if n++; n < moveBatch {
+			return nil
 		}
-	}); eachErr != nil {
-		return eachErr
-	}
-	if err != nil {
+		n = 0
+		return table.insert(nil, states[:], values[:])
+	}); err != nil {
 		return err
 	}
 	return table.insert(nil, states[:n], values[:n])
 }
 
+// size is the memory of the tables and of the buffers that grow with the
+// batches.
 func (s *stateSet[S]) size() int64 {
+	size := s.tableSize()
+	if s.unsplit != nil {
+		size += s.unsplit.size()
+	}
+	elem := stateBytes[S]()
+	return size + scratchSize(s.states, elem) + scratchSize(s.splitValues, 8) +
+		scratchSize(s.part, 1) + scratchSize(s.rows, 4) + scratchSize(s.sorted, elem)
+}
+
+// tableSize is the memory of the tables.
+func (s *stateSet[S]) tableSize() int64 {
 	var size int64
 	for _, table := range s.tables {
 		if table != nil {
@@ -419,6 +487,10 @@ func (s *stateSet[S]) stopCrew() {
 
 func (s *stateSet[S]) free() {
 	s.stopCrew()
+	if s.unsplit != nil {
+		s.unsplit.free()
+		s.unsplit = nil
+	}
 	for _, table := range s.tables {
 		if table != nil {
 			table.free()
