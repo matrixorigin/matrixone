@@ -22,11 +22,18 @@ import (
 	"testing"
 )
 
+type booleanDDLContext struct{ CompilerContext }
+
+func (booleanDDLContext) MySQLDDLCompat() bool { return true }
+
 func TestMySQLBooleanColumn(t *testing.T) {
 	ctx := NewMockOptimizer(false).CurrentContext()
 	stmts, err := mysql.Parse(ctx.GetContext(), "create table t (a boolean, b bool, c tinyint(1), g bool as (c > 0) stored)", 1)
 	require.NoError(t, err)
 	stmt := stmts[0].(*tree.CreateTable)
+	_, defaultAlias := mysqlBooleanColumn(ctx, stmt.Defs[0].(*tree.ColumnTableDef))
+	require.False(t, defaultAlias)
+	ctx = booleanDDLContext{ctx}
 	for i, item := range stmt.Defs {
 		col := item.(*tree.ColumnTableDef)
 		typ, ok := mysqlBooleanColumn(ctx, col)

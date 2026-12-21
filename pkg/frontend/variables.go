@@ -1600,6 +1600,14 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Type:              InitSystemVariableBoolType(defines.TaskLeaseSnapshotSysVar),
 		Default:           int8(0),
 	},
+	// Keep schema and commit semantics stable unless a client opts in.
+	"mo_mysql_ddl_compat": {
+		Name:    "mo_mysql_ddl_compat",
+		Scope:   ScopeSession,
+		Dynamic: true,
+		Type:    InitSystemVariableBoolType("mo_mysql_ddl_compat"),
+		Default: int8(0),
+	},
 	//whether TN does primary key uniqueness check against transaction's workspace or not.
 	"mo_pk_check_by_dn": {
 		Name:              "mo_pk_check_by_dn",

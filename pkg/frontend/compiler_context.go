@@ -171,6 +171,15 @@ func (tcc *TxnCompilerContext) GetBuildingAlterView() (bool, string, string) {
 	return tcc.buildAlterView, tcc.dbOfView, tcc.nameOfView
 }
 
+// MySQLDDLCompat is session-local and is never inherited by background SQL.
+func (tcc *TxnCompilerContext) MySQLDDLCompat() bool {
+	if tcc.execCtx == nil {
+		return false
+	}
+	ses, ok := tcc.GetSession().(*Session)
+	return ok && ses.mysqlDDLCompat()
+}
+
 // ClientUpdateCounts opts in only for foreground MySQL requests. Background
 // executors use the matched count for internal state transitions.
 func (tcc *TxnCompilerContext) ClientUpdateCounts() bool {

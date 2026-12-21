@@ -1547,6 +1547,18 @@ func isDiagnosticsStatement(stmt tree.Statement) bool {
 
 // Temporary tables do not end the current transaction. Keep transactional
 // CREATE TABLE for native mode and MO-specific table kinds.
+func (ses *Session) mysqlDDLCompat() bool {
+	if ses == nil || ses.GetIsInternal() || ses.sqlModeHasMatrixOneNative() {
+		return false
+	}
+	value, err := ses.GetSessionSysVar("mo_mysql_ddl_compat")
+	if err != nil {
+		return false
+	}
+	enabled, err := valueIsBoolTrue(value)
+	return err == nil && enabled
+}
+
 func requiresClientDDLCommit(ses *Session, stmt tree.Statement) bool {
 	switch t := stmt.(type) {
 	case *tree.TruncateTable:
@@ -1554,7 +1566,7 @@ func requiresClientDDLCommit(ses *Session, stmt tree.Statement) bool {
 	case *tree.CreateTable:
 		return !t.Temporary && !t.IsClusterTable && t.Param == nil && t.IcebergParam == nil &&
 			t.MongoDBParam == nil && t.DataStreamParam == nil && t.ForeignParam == nil && t.KafkaParam == nil &&
-			t.SubscriptionOption == nil && !ses.sqlModeHasMatrixOneNative()
+			t.SubscriptionOption == nil && ses.mysqlDDLCompat()
 	}
 	return false
 }

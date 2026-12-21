@@ -7596,6 +7596,10 @@ func TestPreparedCloneSQLUsesRemappedDefaultDatabase(t *testing.T) {
 
 func TestClientDDLCommitBoundary(t *testing.T) {
 	ses, wire := newScalarSQLTestSession(t, 80)
+	if requiresClientDDLCommit(ses, &tree.CreateTable{}) {
+		t.Fatal("default CREATE must stay transactional")
+	}
+	scalarSQL(t, ses, wire, "set session mo_mysql_ddl_compat=1")
 	for _, tc := range []struct {
 		stmt tree.Statement
 		want bool
