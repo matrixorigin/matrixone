@@ -3114,17 +3114,19 @@ func TestAbortWorkerUsesObservationTimestampForActiveTxnCutoff(t *testing.T) {
 		// The worker must consume the wakeup and reach its scan before the
 		// cutoff assertions below. Merely reading latestAbortObservation can
 		// succeed before the worker runs.
-		require.Eventually(t, func() bool {
+		workerStarted := assert.Eventually(t, func() bool {
 			client.mu.RLock()
 			defer client.mu.RUnlock()
 			return client.mu.waitMarkAllActiveAbortedC != nil
 		}, 5*time.Second, 10*time.Millisecond)
 		shard.Unlock()
-		require.Eventually(t, func() bool {
+		require.True(t, workerStarted)
+		workerFinished := assert.Eventually(t, func() bool {
 			client.mu.RLock()
 			defer client.mu.RUnlock()
 			return client.mu.waitMarkAllActiveAbortedC == nil
 		}, 5*time.Second, 10*time.Millisecond)
+		require.True(t, workerFinished)
 
 		require.True(t, txnMarkedAborted(oldOp))
 		require.False(t, txnMarkedAborted(newOp))
