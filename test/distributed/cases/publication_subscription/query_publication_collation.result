@@ -31,7 +31,7 @@ binary_text  ¦  varchar(10)  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦
 legacy_enum  ¦  ENUM('red','blue')  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
 binary_enum  ¦  ENUM('red','blue')  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
 general_enum  ¦  ENUM('red','blue')  ¦  utf8mb4_general_ci  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
-amount  ¦  int  ¦  null  ¦  NO  ¦  PRI  ¦  null  ¦    ¦  select,insert,update,references  ¦
+amount  ¦  int  ¦  null  ¦  NO  ¦  PRI  ¦  null  ¦    ¦  select,insert,update,references
 create publication query_collation_projection database query_collation_source query
 (select legacy_text, charset_text, binary_text, legacy_enum, binary_enum, general_enum, amount from source_columns)
 account query_collation_reader;

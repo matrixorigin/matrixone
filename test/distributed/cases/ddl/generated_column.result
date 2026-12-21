@@ -221,7 +221,7 @@ desc t17;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  𝄀
 a  ¦  int  ¦  YES  ¦    ¦  null  ¦    𝄀
 b  ¦  int  ¦  YES  ¦    ¦  null  ¦    𝄀
-c  ¦  int  ¦  YES  ¦    ¦  null  ¦
+c  ¦  int  ¦  YES  ¦    ¦  null
 create table t18 (a int, b int, c int not null generated always as (a + b) stored);
 desc t18;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  𝄀
@@ -269,7 +269,7 @@ desc t23;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  𝄀
 a  ¦  int  ¦  YES  ¦    ¦  null  ¦    𝄀
 c  ¦  int  ¦  YES  ¦    ¦  null  ¦  STORED GENERATED  𝄀
-b  ¦  int  ¦  YES  ¦    ¦  null  ¦
+b  ¦  int  ¦  YES  ¦    ¦  null
 create table t24_fail (a int, c int generated always as (d + 1) stored, d int generated always as (a + 1) stored);
 invalid input: generated column 'c' cannot refer to generated column 'd' defined later
 create table t24_self_fail (a int generated always as (a + 1) stored);
