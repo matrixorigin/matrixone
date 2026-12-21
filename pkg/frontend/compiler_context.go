@@ -412,6 +412,13 @@ func (tcc *TxnCompilerContext) GetDatabaseCreateSql(dbName string, snapshot *pla
 	return database.GetCreateSql(tempCtx), nil
 }
 
+func (tcc *TxnCompilerContext) LoadFileRoot() string {
+	if pu := getPuIfPresent(tcc.GetSession().GetService()); pu != nil && pu.SV != nil {
+		return pu.SV.SecureFilePriv
+	}
+	return ""
+}
+
 func (tcc *TxnCompilerContext) GetConfig(varName string, dbName string, tblName string) (string, error) {
 	switch varName {
 	case "unique_check_on_autoincr":
