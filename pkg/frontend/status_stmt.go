@@ -60,6 +60,37 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 	ep := ses.GetExportConfig()
 	switch st := execCtx.stmt.(type) {
 	case *tree.Select:
+		if vars := st.IntoVariables(); len(vars) > 0 {
+			if len(plan2.GetResultColumnsFromPlan(execCtx.cw.Plan())) != len(vars) {
+				return moerr.NewSelectIntoColumns(execCtx.reqCtx)
+			}
+			result := execCtx.intoResult
+			if result == nil {
+				return moerr.NewInternalError(execCtx.reqCtx, "missing SELECT INTO collector")
+			}
+			if execCtx.runResult, err = execCtx.runner.Run(0); err != nil {
+				return err
+			}
+			if execCtx.runResult == nil {
+				execCtx.runResult = &util.RunResult{}
+			}
+			result.mu.Lock()
+			defer result.mu.Unlock()
+			if result.row == nil {
+				execCtx.runResult.AffectRows = 0
+				warnings := ses.NewWarningDiagnosticBatch()
+				warnings.AddWarning(moerr.ER_SP_FETCH_NO_DATA, func() string { return "No data - zero rows fetched, selected, or processed" })
+				ses.PublishWarningDiagnosticBatch(warnings)
+				return nil
+			}
+			for i, v := range vars {
+				if err = ses.setUserDefinedVarWithType(v.Name, result.row[i], execCtx.sqlOfStmt, result.types[i]); err != nil {
+					return err
+				}
+			}
+			execCtx.runResult.AffectRows = 1
+			return nil
+		}
 		if st.IsPerform {
 			queryResultFinalized := false
 			defer func() {
