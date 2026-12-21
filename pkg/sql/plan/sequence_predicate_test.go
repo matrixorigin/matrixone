@@ -79,3 +79,22 @@ func TestQueryContainsSequenceFunctionIgnoresUnexecutedTableDefaults(t *testing.
 	qry.Nodes[0].ProjectList = []*plan.Expr{defaultExpr}
 	require.True(t, QueryContainsSequenceFunction(qry))
 }
+
+func TestSequencePublicationPoints(t *testing.T) {
+	writer := sequenceExprForTest(function.NEXTVAL)
+	reader := sequenceExprForTest(function.CURRVAL)
+	q := &plan.Query{Steps: []int32{0}, Nodes: []*plan.Node{
+		{NodeType: plan.Node_PROJECT, ProjectList: []*plan.Expr{writer, reader}},
+		{NodeType: plan.Node_FILTER, Children: []int32{0}, FilterList: []*plan.Expr{reader}},
+	}}
+	require.Empty(t, SequencePublicationPoints(q))
+	q.Steps = []int32{1}
+	require.Equal(t, map[int32]bool{0: true}, SequencePublicationPoints(q))
+	q.Nodes[0].ProjectList = []*plan.Expr{reader}
+	require.Empty(t, SequencePublicationPoints(q))
+	q.Nodes[0].ProjectList = []*plan.Expr{sequenceExprForTest(function.SETVAL)}
+	q.Nodes = append(q.Nodes, &plan.Node{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{0}})
+	q.Nodes[1].Children = []int32{2}
+	q.Steps = []int32{0, 1}
+	require.Equal(t, map[int32]bool{0: true}, SequencePublicationPoints(q))
+}

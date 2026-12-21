@@ -24,6 +24,10 @@ import (
 // use the function id rather than SQL text: a user-defined name or an
 // unresolved/prepared placeholder must not accidentally change placement.
 func ContainsSequenceFunction(expr *planpb.Expr) bool {
+	return sequenceAccess(expr, true, true)
+}
+
+func sequenceAccess(expr *planpb.Expr, read, write bool) bool {
 	if expr == nil {
 		return false
 	}
@@ -38,8 +42,10 @@ func ContainsSequenceFunction(expr *planpb.Expr) bool {
 		}
 		fid, _ := function.DecodeOverloadID(fn.Func.Obj & function.DistinctMask)
 		switch fid {
-		case function.NEXTVAL, function.SETVAL, function.CURRVAL, function.LASTVAL:
-			found = true
+		case function.NEXTVAL, function.SETVAL:
+			found = write
+		case function.CURRVAL, function.LASTVAL:
+			found = read
 		}
 		return nil
 	})
@@ -199,4 +205,48 @@ func nodeHasExecutionExpr(node *planpb.Node, match func(*planpb.Expr) bool) bool
 		return true
 	}
 	return anyExecutionExpr(match, IndexSearchScanExprs(node.IndexSearchScan)...)
+}
+
+// SequencePublicationPoints finds projections whose effects are visible to
+// an enclosing observer. Expressions in the same projection retain their
+// existing evaluation order. A shared CTE may have both kinds of readers.
+func SequencePublicationPoints(q *planpb.Query) map[int32]bool {
+	var points map[int32]bool
+	seen := make(map[int32]bool)
+	var visit func(int32, bool)
+	visit = func(id int32, observed bool) {
+		if id < 0 || int(id) >= len(q.Nodes) || q.Nodes[id] == nil {
+			return
+		}
+		if prev, ok := seen[id]; ok && (prev || !observed) {
+			return
+		}
+		seen[id] = observed
+		node := q.Nodes[id]
+		if observed && node.NodeType == planpb.Node_PROJECT && anyExecutionExpr(func(e *planpb.Expr) bool {
+			return sequenceAccess(e, false, true)
+		}, node.ProjectList...) {
+			if points == nil {
+				points = make(map[int32]bool)
+			}
+			points[id] = true
+		}
+		observed = observed || nodeHasExecutionExpr(node, func(e *planpb.Expr) bool {
+			return sequenceAccess(e, true, false)
+		})
+		for _, child := range node.Children {
+			visit(child, observed)
+		}
+		if node.NodeType == planpb.Node_SINK_SCAN {
+			for _, step := range node.SourceStep {
+				if step >= 0 && int(step) < len(q.Steps) {
+					visit(q.Steps[step], observed)
+				}
+			}
+		}
+	}
+	for _, root := range q.Steps {
+		visit(root, false)
+	}
+	return points
 }
