@@ -207,3 +207,154 @@ func TestPushdownInfoSchemaColumnsDatabaseFilterBelowApply(t *testing.T) {
 	rightScan := builder.qry.Nodes[rightScanID]
 	require.Len(t, rightScan.FilterList, 1, "DATABASE() filter must also push into right UNION_ALL arm")
 }
+
+func TestPushdownInfoSchemaColumnsDatabaseFilterBelowInnerJoin(t *testing.T) {
+	ctx := NewMockCompilerContext(true, nil)
+	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
+	builder.skipStats = true
+	addNode := func(n *planpb.Node) int32 {
+		n.NodeId = int32(len(builder.qry.Nodes))
+		n.Stats = &planpb.Stats{}
+		builder.qry.Nodes = append(builder.qry.Nodes, n)
+		for _, tag := range n.BindingTags {
+			builder.tag2NodeID[tag] = n.NodeId
+		}
+		return n.NodeId
+	}
+
+	viewPath := []*planpb.ViewStep{{DatabaseName: "information_schema", ViewName: "COLUMNS"}}
+	tableDef := &planpb.TableDef{
+		Name: "mo_tables",
+		Cols: []*planpb.ColDef{{Name: "reldatabase", Typ: planpb.Type{Id: int32(types.T_varchar)}}},
+	}
+
+	leftScanTag := builder.genNewBindTag()
+	leftScanID := addNode(&planpb.Node{
+		NodeType:    planpb.Node_TABLE_SCAN,
+		TableDef:    tableDef,
+		BindingTags: []int32{leftScanTag},
+		ViewPath:    viewPath,
+	})
+	rightFuncTag := builder.genNewBindTag()
+	rightFuncID := addNode(&planpb.Node{
+		NodeType: planpb.Node_FUNCTION_SCAN,
+		TableDef: &planpb.TableDef{
+			TableType: "func_table",
+			TblFunc:   &planpb.TableFunction{Name: ViewColumnsFunctionName},
+			Cols:      tableDef.Cols,
+		},
+		BindingTags: []int32{rightFuncTag},
+		ViewPath:    viewPath,
+	})
+	applyID := addNode(&planpb.Node{
+		NodeType: planpb.Node_APPLY,
+		Children: []int32{leftScanID, rightFuncID},
+		ViewPath: viewPath,
+	})
+	leftProjTag := builder.genNewBindTag()
+	leftProjID := addNode(&planpb.Node{
+		NodeType:    planpb.Node_PROJECT,
+		Children:    []int32{applyID},
+		BindingTags: []int32{leftProjTag},
+		ProjectList: []*planpb.Expr{{
+			Typ:  planpb.Type{Id: int32(types.T_varchar)},
+			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: leftScanTag, ColPos: 0}},
+		}},
+		ViewPath: viewPath,
+	})
+
+	rightScanTag := builder.genNewBindTag()
+	rightScanID := addNode(&planpb.Node{
+		NodeType:    planpb.Node_TABLE_SCAN,
+		TableDef:    tableDef,
+		BindingTags: []int32{rightScanTag},
+		ViewPath:    viewPath,
+	})
+	rightProjTag := builder.genNewBindTag()
+	rightProjID := addNode(&planpb.Node{
+		NodeType:    planpb.Node_PROJECT,
+		Children:    []int32{rightScanID},
+		BindingTags: []int32{rightProjTag},
+		ProjectList: []*planpb.Expr{{
+			Typ:  planpb.Type{Id: int32(types.T_varchar)},
+			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: rightScanTag, ColPos: 0}},
+		}},
+		ViewPath: viewPath,
+	})
+
+	unionTag := builder.genNewBindTag()
+	unionID := addNode(&planpb.Node{
+		NodeType:    planpb.Node_UNION_ALL,
+		Children:    []int32{leftProjID, rightProjID},
+		BindingTags: []int32{unionTag},
+		ViewPath:    viewPath,
+	})
+
+	viewProjTag := builder.genNewBindTag()
+	viewProjID := addNode(&planpb.Node{
+		NodeType:    planpb.Node_PROJECT,
+		Children:    []int32{unionID},
+		BindingTags: []int32{viewProjTag},
+		ProjectList: []*planpb.Expr{{
+			Typ: planpb.Type{Id: int32(types.T_varchar), Width: 256},
+			Expr: &planpb.Expr_F{F: &planpb.Function{
+				Func: &planpb.ObjectRef{ObjName: "cast"},
+				Args: []*planpb.Expr{
+					{
+						Typ:  planpb.Type{Id: int32(types.T_varchar)},
+						Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: unionTag, ColPos: 0}},
+					},
+					{Typ: planpb.Type{Id: int32(types.T_varchar), Width: 256}},
+				},
+			}},
+		}},
+		ViewPath: viewPath,
+	})
+
+	otherTag := builder.genNewBindTag()
+	otherID := addNode(&planpb.Node{
+		NodeType:    planpb.Node_TABLE_SCAN,
+		TableDef:    &planpb.TableDef{Name: "pos_filter", Cols: []*planpb.ColDef{{Name: "pos", Typ: planpb.Type{Id: int32(types.T_int32)}}}},
+		BindingTags: []int32{otherTag},
+	})
+
+	joinID := addNode(&planpb.Node{
+		NodeType: planpb.Node_JOIN,
+		JoinType: planpb.Node_INNER,
+		Children: []int32{viewProjID, otherID},
+	})
+
+	mkDBFilter := func(tag int32) *planpb.Expr {
+		return &planpb.Expr{
+			Typ: planpb.Type{Id: int32(types.T_bool)},
+			Expr: &planpb.Expr_F{F: &planpb.Function{
+				Func: &planpb.ObjectRef{Obj: function.EncodeOverloadID(function.EQUAL, 0), ObjName: "="},
+				Args: []*planpb.Expr{
+					{
+						Typ:  planpb.Type{Id: int32(types.T_varchar), Width: 256},
+						Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: tag, ColPos: 0}},
+					},
+					{
+						Typ: planpb.Type{Id: int32(types.T_varchar)},
+						Expr: &planpb.Expr_F{F: &planpb.Function{
+							Func: &planpb.ObjectRef{Obj: function.EncodeOverloadID(function.DATABASE, 0), ObjName: "database"},
+						}},
+					},
+				},
+			}},
+		}
+	}
+
+	// Non-inner joins and non-COLUMNS inputs must not bypass the join barrier.
+	leftJoinNode := &planpb.Node{NodeType: planpb.Node_JOIN, JoinType: planpb.Node_LEFT, Children: []int32{viewProjID, otherID}}
+	require.False(t, builder.canPushInfoSchemaColumnsDatabaseFilter(leftJoinNode, mkDBFilter(viewProjTag)))
+	require.False(t, builder.canPushInfoSchemaColumnsDatabaseFilter(builder.qry.Nodes[joinID], mkDBFilter(otherTag)))
+
+	_, cantPush := builder.pushdownFilters(joinID, []*planpb.Expr{mkDBFilter(viewProjTag)}, true)
+	require.Empty(t, cantPush, "DATABASE() equality filter must push past INNER JOIN, PROJECT, UNION_ALL, and APPLY")
+
+	leftScan := builder.qry.Nodes[leftScanID]
+	require.Len(t, leftScan.FilterList, 1, "DATABASE() filter must reach left input before APPLY")
+	rightScan := builder.qry.Nodes[rightScanID]
+	require.Len(t, rightScan.FilterList, 1, "DATABASE() filter must also push into right UNION_ALL arm")
+}

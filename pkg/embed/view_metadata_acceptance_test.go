@@ -17,6 +17,7 @@ package embed
 import (
 	"database/sql"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -173,17 +174,45 @@ func TestInformationSchemaColumnsBindsOnlyFilteredViews(t *testing.T) {
 		require.Len(t, warnings, 1)
 		require.Contains(t, warnings[0], "db1.v_broken")
 		require.NotContains(t, warnings[0], "db2.v_broken2")
+
+		// 4. Inner join with DATABASE() schema filter must push past JOIN and bind only db1 views.
+		mustExecAcceptance(t, tenantDB, "create table db1.pos_filter (pos int)")
+		mustExecAcceptance(t, tenantDB, "insert into db1.pos_filter values (1), (2)")
+		cols = queryTwoCols(t, tenantDB,
+			"select c.table_name, c.column_name from information_schema.columns c join db1.pos_filter p on c.ordinal_position = p.pos where c.table_schema = database() and c.table_name like 'v_%' order by c.table_name, c.ordinal_position")
+		require.Equal(t, [][2]string{{"v_good", "a"}, {"v_good", "b"}}, cols)
+		warnings = queryWarnings(t, tenantDB)
+		require.Len(t, warnings, 1)
+		require.Contains(t, warnings[0], "db1.v_broken")
+		require.NotContains(t, warnings[0], "db2.v_broken2")
 	})
 }
 
 func runStandaloneEmbedAcceptance(t *testing.T, fn func(t *testing.T, port int)) {
 	t.Helper()
-	cluster, err := NewCluster(WithCNCount(1))
+	require.NoError(t, CloseBaseClusterTests())
+	require.NoError(t, CloseSingleCNBaseClusterTests())
+	// Use a short temp dir prefix so CN unix socket paths stay within macOS's
+	// 104-byte sockaddr_un limit, and remove it after the cluster closes.
+	dataPath, err := os.MkdirTemp("", "mo-vm-")
 	require.NoError(t, err)
-	require.NoError(t, cluster.Start())
+	defer func() {
+		require.NoError(t, os.RemoveAll(dataPath))
+	}()
+
+	cluster, err := NewCluster(
+		WithTesting(),
+		WithTestAdmissionContext(t.Context()),
+		WithCNCount(1),
+		func(c *cluster) {
+			c.options.dataPath = dataPath
+		},
+	)
+	require.NoError(t, err)
 	defer func() {
 		require.NoError(t, cluster.Close())
 	}()
+	require.NoError(t, cluster.Start())
 
 	svc, err := cluster.GetCNService(0)
 	require.NoError(t, err)

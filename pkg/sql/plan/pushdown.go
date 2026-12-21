@@ -346,6 +346,39 @@ func inInformationSchemaColumns(node *plan.Node) bool {
 	return strings.EqualFold(owner.GetDatabaseName(), INFORMATION_SCHEMA) && strings.EqualFold(owner.GetViewName(), "columns")
 }
 
+func unwrapColOrCastCol(e *plan.Expr) *plan.ColRef {
+	if e == nil {
+		return nil
+	}
+	if col := e.GetCol(); col != nil {
+		return col
+	}
+	fn := e.GetF()
+	if fn != nil && fn.Func.GetObjName() == "cast" && len(fn.Args) == 2 {
+		return fn.Args[0].GetCol()
+	}
+	return nil
+}
+
+func extractDatabaseEqCol(filter *plan.Expr) *plan.ColRef {
+	eq := filter.GetF()
+	if len(eq.GetArgs()) != 2 || !IsEqualFunc(eq.Func.GetObj()) {
+		return nil
+	}
+	isDatabaseFn := func(e *plan.Expr) bool {
+		fn := e.GetF()
+		return fn != nil && len(fn.Args) == 0 && fn.Func.GetObj() == function.EncodeOverloadID(function.DATABASE, 0)
+	}
+	lhs, rhs := eq.Args[0], eq.Args[1]
+	if isDatabaseFn(lhs) {
+		return unwrapColOrCastCol(rhs)
+	}
+	if isDatabaseFn(rhs) {
+		return unwrapColOrCastCol(lhs)
+	}
+	return nil
+}
+
 // isInfoSchemaColumnsDatabaseEqFilter matches `col = DATABASE()` and
 // `cast(col as ...) = DATABASE()` predicates on information_schema.COLUMNS so
 // they can push past UNION ALL and APPLY before mo_view_columns binds views
@@ -354,23 +387,46 @@ func (builder *QueryBuilder) isInfoSchemaColumnsDatabaseEqFilter(node *plan.Node
 	if !inInformationSchemaColumns(node) || builder.containsStatementInvariantFilterDiagnostic(filter) {
 		return false
 	}
-	eq := filter.GetF()
-	if len(eq.GetArgs()) != 2 || !IsEqualFunc(eq.Func.GetObj()) {
+	return extractDatabaseEqCol(filter) != nil
+}
+
+// canPushInfoSchemaColumnsDatabaseFilter allows a single-input `col = DATABASE()`
+// predicate on information_schema.COLUMNS to push past an inner join so it can
+// reach the view's UNION ALL and APPLY nodes before mo_view_columns binds views
+// outside the current database.
+func (builder *QueryBuilder) canPushInfoSchemaColumnsDatabaseFilter(node *plan.Node, filter *plan.Expr) bool {
+	if node.NodeType != plan.Node_JOIN || node.JoinType != plan.Node_INNER ||
+		builder.containsStatementInvariantFilterDiagnostic(filter) {
 		return false
 	}
-	lhs, rhs := eq.Args[0], eq.Args[1]
-	isDatabaseFn := func(e *plan.Expr) bool {
-		fn := e.GetF()
-		return fn != nil && len(fn.Args) == 0 && fn.Func.GetObj() == function.EncodeOverloadID(function.DATABASE, 0)
+	col := extractDatabaseEqCol(filter)
+	if col == nil {
+		return false
 	}
-	isColOrCastCol := func(e *plan.Expr) bool {
-		if e.GetCol() != nil {
-			return true
+	id, ok := builder.tag2NodeID[col.RelPos]
+	if !ok {
+		return false
+	}
+	target := builder.qry.Nodes[id]
+	for target.NodeType == plan.Node_PROJECT {
+		if len(target.Children) != 1 || len(target.BindingTags) != 1 || target.BindingTags[0] != col.RelPos ||
+			target.Limit != nil || target.Offset != nil {
+			return false
 		}
-		fn := e.GetF()
-		return fn != nil && fn.Func.GetObjName() == "cast" && len(fn.Args) == 2 && fn.Args[0].GetCol() != nil
+		if col.ColPos < 0 || int(col.ColPos) >= len(target.ProjectList) {
+			return false
+		}
+		nextCol := unwrapColOrCastCol(target.ProjectList[col.ColPos])
+		if nextCol == nil {
+			return false
+		}
+		col = nextCol
+		target = builder.qry.Nodes[target.Children[0]]
 	}
-	return (isDatabaseFn(lhs) && isColOrCastCol(rhs)) || (isDatabaseFn(rhs) && isColOrCastCol(lhs))
+	return target.NodeType == plan.Node_UNION_ALL &&
+		len(target.BindingTags) == 1 &&
+		col.RelPos == target.BindingTags[0] &&
+		inInformationSchemaColumns(target)
 }
 
 func passesTablesColumn(node *plan.Node, column *plan.Expr) bool {
@@ -956,7 +1012,9 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 			}
 			if builder.filterPushdownBarrier(filter) {
 				singleInput := joinSides[i] == JoinSideLeft || joinSides[i] == JoinSideRight
-				if !singleInput || !builder.canPushTablesDatabaseFilter(node, filter) {
+				if !singleInput ||
+					(!builder.canPushTablesDatabaseFilter(node, filter) &&
+						!builder.canPushInfoSchemaColumnsDatabaseFilter(node, filter)) {
 					cantPushdown = append(cantPushdown, filter)
 					continue
 				}
