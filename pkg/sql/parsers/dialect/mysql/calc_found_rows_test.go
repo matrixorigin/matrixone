@@ -31,6 +31,9 @@ func TestSelectCalcFoundRowsOptionPlacement(t *testing.T) {
 		"(select sql_calc_found_rows 1) union select 2",
 		"prepare s from 'select sql_calc_found_rows 1'",
 		"explain select sql_calc_found_rows 1",
+		// COM_STMT_PREPARE wraps the original SQL with this unquoted PREPARE.
+		"prepare __mo_stmt_id_1 from explain analyze select sql_calc_found_rows 1 limit 1",
+		"prepare __mo_stmt_id_1 from explain analyze select sql_calc_found_rows 1 union all select 2",
 		"begin select sql_calc_found_rows 1; select sql_calc_found_rows 2; end",
 		"begin if 1 then select sql_calc_found_rows 1; else select sql_calc_found_rows 2; end if; end",
 		"begin while 0 do select sql_calc_found_rows 1; end while; end",
@@ -49,6 +52,8 @@ func TestSelectCalcFoundRowsOptionPlacement(t *testing.T) {
 		{"insert into d select (select sql_calc_found_rows 1)", "SQL_CALC_FOUND_ROWS"},
 		{"insert into d select 1 union all select sql_calc_found_rows 2", "SQL_CALC_FOUND_ROWS"},
 		{"select 1 union select sql_calc_found_rows 2", "SQL_CALC_FOUND_ROWS"},
+		{"prepare __mo_stmt_id_1 from explain analyze select 1 union all select sql_calc_found_rows 2", "SQL_CALC_FOUND_ROWS"},
+		{"prepare __mo_stmt_id_1 from explain analyze select sql_calc_found_rows 1 union all select sql_calc_found_rows 2", "SQL_CALC_FOUND_ROWS"},
 		{"select (select sql_calc_found_rows 1)", "SQL_CALC_FOUND_ROWS"},
 		{"select all distinct 1", "ALL and DISTINCT"},
 		{"select all distinct sql_calc_found_rows 1", "ALL and DISTINCT"},

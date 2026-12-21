@@ -3438,6 +3438,12 @@ unlock_table_stmt:
 
 prepareable_stmt:
     create_stmt
+|   EXPLAIN ANALYZE select_stmt
+    {
+        $$ = tree.MakeExplainStmt($3, []tree.OptionElem{
+            tree.MakeOptionElem(tree.AnalyzeOption, "NULL"),
+        })
+    }
 |   alter_stmt
 |   insert_stmt
 |   replace_stmt
@@ -3512,7 +3518,12 @@ explain_stmt:
     }
 |   explain_sym unresolved_object_name column_name
     {
-        $$ = &tree.ShowColumns{Describe: true, Table: $2, ColName: $3}
+        name := $3.ColNameOrigin()
+        $$ = &tree.ShowColumns{Describe: true, Table: $2, ColName: $3, Like: tree.NewComparisonExpr(tree.ILIKE, nil, tree.NewNumVal(name, name, false, tree.P_char))}
+    }
+|   explain_sym unresolved_object_name STRING
+    {
+        $$ = &tree.ShowColumns{Describe: true, Table: $2, Like: tree.NewComparisonExpr(tree.ILIKE, nil, tree.NewNumVal($3, $3, false, tree.P_char))}
     }
 |   explain_sym FOR CONNECTION INTEGRAL
     {

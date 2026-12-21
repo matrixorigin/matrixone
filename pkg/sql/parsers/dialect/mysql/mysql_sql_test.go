@@ -5716,6 +5716,22 @@ func TestDoExpressions(t *testing.T) {
 	}
 }
 
+func TestDescribeColumnFilter(t *testing.T) {
+	for sql, pattern := range map[string]string{
+		"describe m id": "id",
+		"desc m 'am%'":  "am%",
+	} {
+		stmt, err := ParseOne(context.Background(), sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		require.True(t, stmt.(*tree.ShowColumns).Describe, sql)
+		filter := stmt.(*tree.ShowColumns).Like
+		require.NotNil(t, filter)
+		require.Equal(t, tree.ILIKE, filter.Op)
+		require.Equal(t, pattern, filter.Right.(*tree.NumVal).String())
+	}
+}
+
 func TestCharUsingBuildsConvertExpr(t *testing.T) {
 	stmt, err := ParseOne(t.Context(), "select char(65, 66 using utf8mb4)", 1)
 	require.NoError(t, err)

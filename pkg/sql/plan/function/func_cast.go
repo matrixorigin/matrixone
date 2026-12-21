@@ -7542,7 +7542,19 @@ func strToStr(
 			}
 			// check the length.
 			s := convertByteSliceToString(v)
-			if (toType.Oid == types.T_char || toType.Oid == types.T_varchar) && utf8.RuneCountInString(s) > destLen {
+			if allowTrailingSpaceTrim && (toType.Oid == types.T_binary || toType.Oid == types.T_varbinary) {
+				if len(v) > destLen {
+					if strictStringWidth {
+						return formatDataTruncationError(ctx, from.GetSourceVector(), totype, fmt.Sprintf("Src length %v is larger than Dest length %v", len(v), destLen), reportDataTooLong)
+					}
+					if warnings := proc.GetWarningDiagnosticBatch(); warnings != nil {
+						warnings.AddWarning(moerr.WARN_DATA_TRUNCATED, func() string {
+							return "Data truncated for binary assignment"
+						})
+					}
+					v = v[:destLen]
+				}
+			} else if (toType.Oid == types.T_char || toType.Oid == types.T_varchar) && utf8.RuneCountInString(s) > destLen {
 				// CHAR/VARCHAR over-length handling:
 				//   - trailing-space exemption: when the excess runes are all
 				//     trailing spaces, accept by truncating even in strict mode
@@ -8592,7 +8604,7 @@ func formatCastError(ctx context.Context, vec *vector.Vector, typ types.Type, ex
 }
 
 // formatDataTruncationError preserves the legacy internal-error contract for
-// generic casts and reports 1406 only for CHAR/VARCHAR DML assignment casts.
+// generic casts and reports 1406 only for character and binary DML assignment casts.
 func formatDataTruncationError(
 	ctx context.Context,
 	vec *vector.Vector,
@@ -8601,7 +8613,7 @@ func formatDataTruncationError(
 	assignment ...bool,
 ) error {
 	if len(assignment) == 0 || !assignment[0] ||
-		(typ.Oid != types.T_char && typ.Oid != types.T_varchar) {
+		(typ.Oid != types.T_char && typ.Oid != types.T_varchar && typ.Oid != types.T_binary && typ.Oid != types.T_varbinary) {
 		return formatCastError(ctx, vec, typ, extraInfo)
 	}
 	var errStr string

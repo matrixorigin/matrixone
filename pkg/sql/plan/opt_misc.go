@@ -1467,6 +1467,10 @@ func (builder *QueryBuilder) optimizeLikeExpr(nodeID int32) {
 		expr := node.FilterList[i]
 		fun := expr.GetF()
 		if fun != nil && fun.Func.ObjName == "like" {
+			// A byte prefix is not a necessary condition for a case-insensitive LIKE.
+			if len(fun.Args) > 0 && fun.Args[0].Typ.EnumEncoding == uint32(types.CharsetUTF8) {
+				continue
+			}
 			// Explicit ESCAPE changes how wildcard bytes are interpreted. Keep
 			// the original predicate intact instead of applying the two-argument
 			// prefix rewrite with its hard-coded default escape semantics.
