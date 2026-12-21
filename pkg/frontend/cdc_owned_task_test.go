@@ -580,14 +580,14 @@ func TestCDCPauseFailedResumeFlushMetrics(t *testing.T) {
 			}
 			require.NoError(t, exec.stateMachine.Transition(TransitionStart))
 			require.NoError(t, exec.stateMachine.SetFailed("startup conflict"))
-			failed.Inc()
+			require.Equal(t, f+1, readFrontendGaugeValue(t, failed))
 			require.ErrorContains(t, exec.Pause(), "flush unavailable")
 			require.Equal(t, f, readFrontendGaugeValue(t, failed))
 			require.Equal(t, p+1, readFrontendGaugeValue(t, pausing))
 			require.Equal(t, done, readFrontendGaugeValue(t, paused))
 			if action == "retry" {
 				require.NoError(t, exec.Pause())
-				defer paused.Dec()
+				defer func() { require.NoError(t, exec.Cancel()) }()
 				done++
 			} else {
 				require.NoError(t, exec.Cancel())
@@ -595,6 +595,36 @@ func TestCDCPauseFailedResumeFlushMetrics(t *testing.T) {
 			require.Equal(t, f, readFrontendGaugeValue(t, failed))
 			require.Equal(t, p, readFrontendGaugeValue(t, pausing))
 			require.Equal(t, done, readFrontendGaugeValue(t, paused))
+		})
+	}
+}
+
+func TestCDCRunningGaugeRequiresPublication(t *testing.T) {
+	gauge := v2.CdcTaskTotalGauge.WithLabelValues("running")
+	for _, control := range []Transition{TransitionPause, TransitionCancel, TransitionRestart, TransitionStartFail} {
+		t.Run(control.String(), func(t *testing.T) {
+			before := readFrontendGaugeValue(t, gauge)
+			for _, published := range []bool{false, true} {
+				sm := NewExecutorStateMachine()
+				require.NoError(t, sm.Transition(TransitionStart))
+				require.NoError(t, sm.Transition(TransitionStartSuccess))
+				require.Equal(t, before, readFrontendGaugeValue(t, gauge))
+				if published {
+					sm.publishRunningMetrics()
+					require.Equal(t, before+1, readFrontendGaugeValue(t, gauge))
+				}
+				if control == TransitionStartFail {
+					require.NoError(t, sm.SetFailed("startup failed"))
+				} else {
+					require.NoError(t, sm.Transition(control))
+				}
+				// Late publication must not revive the old running count.
+				sm.publishRunningMetrics()
+				require.Equal(t, before, readFrontendGaugeValue(t, gauge))
+				if sm.CanTransition(TransitionCancel) {
+					require.NoError(t, sm.Transition(TransitionCancel))
+				}
+			}
 		})
 	}
 }

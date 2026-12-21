@@ -662,7 +662,6 @@ func (exec *CDCTaskExecutor) Start(rootCtx context.Context) (err error) {
 				}
 
 				// Metrics: task failed
-				v2.CdcTaskTotalGauge.WithLabelValues("failed").Inc()
 				v2.CdcTaskErrorCounter.WithLabelValues("start_failed", "false").Inc()
 			}
 
@@ -850,8 +849,7 @@ func (exec *CDCTaskExecutor) Start(rootCtx context.Context) (err error) {
 
 	// Metrics and readiness follow the guarded catalog transition. An in-process
 	// restart enables callbacks only after taskservice completes its daemon CAS.
-	v2.CdcTaskTotalGauge.WithLabelValues("running").Inc()
-	v2.CdcTaskStateChangeCounter.WithLabelValues("starting", "running").Inc()
+	exec.stateMachine.publishRunningMetrics()
 
 	if restartReady {
 		eventCDCExecutorRestartReady.InfoLazy(func() []zap.Field {
@@ -902,7 +900,6 @@ func (exec *CDCTaskExecutor) Resume() error {
 			return
 		}
 		// Metrics: task resumed
-		v2.CdcTaskTotalGauge.WithLabelValues("paused").Dec()
 		v2.CdcTaskStateChangeCounter.WithLabelValues("paused", "starting").Inc()
 
 		logutil.Info(
@@ -1022,7 +1019,7 @@ func (exec *CDCTaskExecutor) Restart() error {
 		exec.callbackMu.Unlock()
 		return moerr.NewInternalErrorf(context.Background(), "cannot restart: %v", err)
 	}
-	exec.recordLeavingFailedMetrics(stateBeforeRestart, StateRestarting)
+	recordLeavingFailedTransition(stateBeforeRestart, StateRestarting)
 	generation := exec.callbackGeneration.Add(1)
 	// Complete the lifecycle/generation critical section before performing
 	// potentially slow cleanup or waiting for the replacement. Existing table
@@ -1212,14 +1209,6 @@ func (exec *CDCTaskExecutor) Pause() error {
 		if err := exec.stateMachine.Transition(TransitionPause); err != nil {
 			return moerr.NewInternalErrorf(context.Background(), "cannot pause: %v", err)
 		}
-		// ForceFlush may fail and leave the task pausing across retries.
-		// Move the gauges exactly once, on the state transition.
-		if state == StateRunning {
-			v2.CdcTaskTotalGauge.WithLabelValues("running").Dec()
-		} else if state == StateFailed {
-			v2.CdcTaskTotalGauge.WithLabelValues("failed").Dec()
-		}
-		v2.CdcTaskTotalGauge.WithLabelValues("pausing").Inc()
 		v2.CdcTaskStateChangeCounter.WithLabelValues(cdcTaskMetricStateLabel(state), "pausing").Inc()
 		// A Resume goroutine may still be waiting for the previous Start to
 		// unwind. Fence it before pause completion so it cannot revive the task
@@ -1303,8 +1292,6 @@ func (exec *CDCTaskExecutor) Pause() error {
 		return moerr.NewInternalErrorf(context.Background(), "cannot complete pause: %v", err)
 	}
 
-	v2.CdcTaskTotalGauge.WithLabelValues("pausing").Dec()
-	v2.CdcTaskTotalGauge.WithLabelValues("paused").Inc()
 	v2.CdcTaskStateChangeCounter.WithLabelValues("pausing", "paused").Inc()
 
 	logutil.Info(
@@ -1333,9 +1320,8 @@ func (exec *CDCTaskExecutor) Cancel() error {
 	// have reached Cancelled.
 	exec.callbackGeneration.Add(1)
 	exec.cancelLifecycleContext()
-	exec.recordLeavingFailedMetrics(stateBeforeCancel, StateCancelling)
+	recordLeavingFailedTransition(stateBeforeCancel, StateCancelling)
 	if stateBeforeCancel == StatePausing {
-		v2.CdcTaskTotalGauge.WithLabelValues("pausing").Dec()
 		v2.CdcTaskStateChangeCounter.WithLabelValues("pausing", "cancelling").Inc()
 	}
 
@@ -1363,7 +1349,6 @@ func (exec *CDCTaskExecutor) Cancel() error {
 
 		// Metrics: task cancelled
 		if wasRunning {
-			v2.CdcTaskTotalGauge.WithLabelValues("running").Dec()
 			v2.CdcTaskStateChangeCounter.WithLabelValues("running", "cancelled").Inc()
 		}
 
@@ -1468,11 +1453,10 @@ func (exec *CDCTaskExecutor) cancelAndDrain() error {
 	return cancelErr
 }
 
-func (exec *CDCTaskExecutor) recordLeavingFailedMetrics(fromState ExecutorState, toState ExecutorState) {
+func recordLeavingFailedTransition(fromState ExecutorState, toState ExecutorState) {
 	if fromState != StateFailed {
 		return
 	}
-	v2.CdcTaskTotalGauge.WithLabelValues("failed").Dec()
 	v2.CdcTaskStateChangeCounter.WithLabelValues("failed", cdcTaskMetricStateLabel(toState)).Inc()
 }
 
@@ -2406,10 +2390,8 @@ func (exec *CDCTaskExecutor) failTaskForPermanentTableError(ctx context.Context,
 	}
 
 	if wasRunning {
-		v2.CdcTaskTotalGauge.WithLabelValues("running").Dec()
 		v2.CdcTaskStateChangeCounter.WithLabelValues("running", "failed").Inc()
 	}
-	v2.CdcTaskTotalGauge.WithLabelValues("failed").Inc()
 	v2.CdcTaskErrorCounter.WithLabelValues("permanent_table_error", "false").Inc()
 
 	logutil.Error(
