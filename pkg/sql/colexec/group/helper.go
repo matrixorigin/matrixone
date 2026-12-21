@@ -1656,14 +1656,21 @@ func (ctr *container) needAdaptiveSpillForGrowth(
 }
 
 func (ctr *container) shouldSpill(opAnalyzer process.Analyzer) (bool, error) {
-	return ctr.shouldSpillAtBoundary(opAnalyzer, true)
+	return ctr.shouldSpillAtBoundary(opAnalyzer, true, false)
 }
 
-func (ctr *container) shouldSpillAtBoundary(opAnalyzer process.Analyzer, refresh bool) (bool, error) {
+func (ctr *container) shouldSpillAtBoundary(opAnalyzer process.Analyzer, refresh, finalBuild bool) (bool, error) {
 	if !ctr.canSpill() {
 		return false, nil
 	}
 	staticSpill := ctr.needSpill(opAnalyzer)
+	// A final build can avoid the entire spill/reload round trip while it
+	// fits its live share. After the first spill even the last prefix must
+	// be written at EOF. Keep the original target then, and for partial
+	// output, merge and reload.
+	if finalBuild && ctr.autoSpill && ctr.memoryGrowthParticipant != nil && !ctr.isSpilling() {
+		staticSpill = false
+	}
 	if !refresh {
 		adaptiveSpill, err := ctr.needAdaptiveSpillForChunk(opAnalyzer, 0)
 		return staticSpill || adaptiveSpill, err

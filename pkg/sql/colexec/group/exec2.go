@@ -910,7 +910,7 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 		// records. Use the existing chunk check between normal-sized input
 		// boundaries: growth and the hard ledger still check every allocation.
 		refresh := uint64(bat.RowCount()) >= colexec.DefaultBatchSize-inputRowBase%colexec.DefaultBatchSize
-		needSpill, err := group.ctr.shouldSpillAtBoundary(group.OpAnalyzer, refresh)
+		needSpill, err := group.ctr.shouldSpillAtBoundary(group.OpAnalyzer, refresh, group.NeedEval)
 		if err != nil {
 			return false, err
 		}
@@ -924,7 +924,7 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 					proc, group.OpAnalyzer); err != nil {
 					return false, err
 				}
-				needSpill, err = group.ctr.shouldSpill(group.OpAnalyzer)
+				needSpill, err = group.ctr.shouldSpillAtBoundary(group.OpAnalyzer, true, group.NeedEval)
 				if err != nil {
 					return false, err
 				}

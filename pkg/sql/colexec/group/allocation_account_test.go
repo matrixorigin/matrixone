@@ -749,6 +749,30 @@ func TestGroupAdaptiveSpillChunkChecksReuseTheLastLimit(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, spill)
 	require.Equal(t, int64(4), checks(), "the per-batch check always asks")
+
+	// Model a static estimate smaller than this operator's live share.
+	// The same byte limit is binding when configured explicitly.
+	buf, err := mp.Alloc(32<<10, true)
+	require.NoError(t, err)
+	defer mp.Free(buf)
+	ctr.spillMem = 16 << 10
+	require.Greater(t, ctr.memUsed(), ctr.spillMem)
+	spill, err = ctr.shouldSpillAtBoundary(analyzer, true, true)
+	require.NoError(t, err)
+	require.False(t, spill, "automatic aggregation can use its live share")
+	spill, err = ctr.shouldSpill(analyzer)
+	require.NoError(t, err)
+	require.True(t, spill, "merge and reload keep the original target")
+	ctr.currentSpillBkt = []*spillBucket{{}}
+	spill, err = ctr.shouldSpillAtBoundary(analyzer, true, true)
+	require.NoError(t, err)
+	require.True(t, spill, "the rest of a spilled build is flushed at EOF")
+	ctr.currentSpillBkt = nil
+	ctr.releaseMemoryGrowthParticipant()
+	ctr.setSpillMem(16 << 10)
+	spill, err = ctr.shouldSpillAtBoundary(analyzer, true, true)
+	require.NoError(t, err)
+	require.True(t, spill, "explicit threshold still applies")
 }
 
 // The recovery floor is charged to the shared hard budget, so it reserves
