@@ -208,8 +208,10 @@ func TestMergeCTEDistinctWideNullableKeys(t *testing.T) {
 // Dense: 100 sources over 62,000 vertices. Sparse: each source has about one
 // target. One source: a closure from one start over 4,000,000 vertices. With phase, a third column of one value, as in ANY SHORTEST. Same
 // generation: the rows of that recursion over a tree of 4 generations of
-// 1,000 vertices below one root. Rows: the table for any row; packed: packed
-// keys; matrix: the bit matrix, which moves to packed keys when sparse.
+// 1,000 vertices below one root. Reach: everyone reachable from 100 sources
+// over 10,000 vertices of 8 out-edges, step by step, with large ids. Rows: the
+// table for any row; packed: packed keys; matrix: the bit matrix, which moves
+// to packed keys when sparse.
 func BenchmarkMergeCTEDistinctPairs(b *testing.B) {
 	proc := testutil.NewProc(b)
 	for _, shape := range []struct {
@@ -225,6 +227,7 @@ func BenchmarkMergeCTEDistinctPairs(b *testing.B) {
 		{"one-source", 1, 4_000_000, false, 1, 0},
 		{"dense-phase", 100, 62_000, true, 1, 0},
 		{"same-generation", 0, 0, false, 1, 4},
+		{"reach", 100, 10000, false, 1, 0},
 	} {
 		rnd := rand.New(rand.NewSource(1))
 		var input []*batch.Batch
@@ -239,8 +242,13 @@ func BenchmarkMergeCTEDistinctPairs(b *testing.B) {
 			input = append(input, bat)
 			return bat
 		}
-		if shape.generations > 0 {
-			rows := sameGeneration(shape.generations, 1000)
+		if shape.generations > 0 || shape.name == "reach" {
+			var rows [][2]int64
+			if shape.name == "reach" {
+				rows = reach(int(shape.sources), int(shape.vertices), 8, 0)
+			} else {
+				rows = sameGeneration(shape.generations, 1000)
+			}
 			for start := 0; start < len(rows); start += 8192 {
 				bat := newBatch()
 				for _, row := range rows[start:min(start+8192, len(rows))] {

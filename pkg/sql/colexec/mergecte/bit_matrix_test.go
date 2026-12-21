@@ -212,13 +212,14 @@ func TestMergeCTEBitMatrixMovesBeforeGrowing(t *testing.T) {
 	p.denseSources(4, targets)
 	keys := p.arg.ctr.keys.(*bitMatrix)
 	require.True(t, keys.packed == nil, "%d words %d pairs %d bytes", keys.words, keys.pairs, keys.size())
-	// 2,000 more sources reach the last target each, twice: 2,000 rows of
-	// 1,563 words for 2,000 pairs. The matrix moves on the way.
-	require.Equal(t, 2000, p.mustAdd(farSources(4, 2000, targets-1)))
+	// 4,000 more sources reach the last target each, twice: 4,000 rows of
+	// 1,563 words for 4,000 pairs, past the 32 MiB of packed keys. The matrix
+	// moves on the way.
+	require.Equal(t, 4000, p.mustAdd(farSources(4, 4000, targets-1)))
 	require.True(t, keys.packed != nil)
 	require.Zero(t, keys.words)
-	require.Equal(t, 0, p.mustAdd([][2]int64{{0, 0}, {3, targets - 1}, {2003, targets - 1}}))
-	require.Equal(t, 2, p.mustAdd([][2]int64{{0, targets}, {2004, 0}, {0, targets}}))
+	require.Equal(t, 0, p.mustAdd([][2]int64{{0, 0}, {3, targets - 1}, {4003, targets - 1}}))
+	require.Equal(t, 2, p.mustAdd([][2]int64{{0, targets}, {4004, 0}, {0, targets}}))
 }
 
 // countdownContext is cancelled from the nth call of Err.
@@ -245,7 +246,7 @@ func TestMergeCTEBitMatrixMoveCancelled(t *testing.T) {
 	// after some of them.
 	ctx := &countdownContext{Context: p.proc.Ctx, n: 100}
 	p.proc.Ctx = ctx
-	_, err := p.add(farSources(4, 2000, targets-1))
+	_, err := p.add(farSources(4, 4000, targets-1))
 	require.ErrorIs(t, err, context.Canceled)
 	require.LessOrEqual(t, ctx.n, 0)
 }
@@ -616,14 +617,15 @@ func TestMergeCTEBitMatrixGrowMovesFirst(t *testing.T) {
 	p.denseSources(4, 100_000)
 	keys := p.arg.ctr.keys.(*bitMatrix)
 	require.True(t, keys.packed == nil)
-	// The matrix takes about 5.5 MiB, half of packed keys for its pairs 16
-	// MiB. A block of 16 MiB for a row of source 3 would pass that. With the query cancelled, the
-	// move stops before it allocates anything, and so before the block.
+	// The matrix takes about 5.5 MiB, packed keys for its pairs 32 MiB. A
+	// block of 32 MiB for a row of source 3 would pass that. With the query
+	// cancelled, the move stops before it allocates anything, and so before
+	// the block.
 	ctx, cancel := context.WithCancel(p.proc.Ctx)
 	cancel()
 	p.proc.Ctx = ctx
 	bytes, allocations := p.proc.Mp().CurrNB(), p.proc.Mp().Stats().NumAlloc.Load()
-	row, err := keys.grow(3, 1<<21)
+	row, err := keys.grow(3, 1<<22)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, row)
 	require.Equal(t, bytes, p.proc.Mp().CurrNB())
@@ -947,6 +949,65 @@ func TestMergeCTEBitMatrixFourTargetsFitWherePackedFits(t *testing.T) {
 		require.Equal(t, pairs, kept)
 		require.Equal(t, matrix, moved)
 	}
+}
+
+// reach returns the rows a recursive CTE of everyone reachable from sources
+// gives merge cte, in order: the pairs (s, s), then in each step the pairs of
+// each new pair's target with its out-neighbours, the first limit of them
+// unless limit is 0. The graph has vertices with degree random out-edges each,
+// and large ids, as person ids are.
+func reach(sources, vertices, degree, limit int) [][2]int64 {
+	rnd := rand.New(rand.NewSource(1))
+	id := func(v int) int64 { return 33_000_000_000_000 + int64(v)*7919 }
+	edges := make([][]int, vertices)
+	for v := range edges {
+		for range degree {
+			edges[v] = append(edges[v], rnd.Intn(vertices))
+		}
+	}
+	seen := make(map[[2]int]bool)
+	var rows [][2]int64
+	var found [][2]int
+	for s := range sources {
+		rows = append(rows, [2]int64{id(s), id(s)})
+		seen[[2]int{s, s}] = true
+		found = append(found, [2]int{s, s})
+	}
+	for len(found) > 0 && (limit == 0 || len(rows) < limit) {
+		var next [][2]int
+		for _, p := range found {
+			for _, w := range edges[p[1]] {
+				rows = append(rows, [2]int64{id(p[0]), id(w)})
+				if !seen[[2]int{p[0], w}] {
+					seen[[2]int{p[0], w}] = true
+					next = append(next, [2]int{p[0], w})
+				}
+			}
+		}
+		found = next
+	}
+	return rows
+}
+
+// Reach from 100 sources over 20,000 vertices of 10 out-edges starts with
+// about as many pairs as targets past the first MiB, then gets dense: the
+// matrix keeps it, through its first 2,000,000 rows, and every pair once.
+func TestMergeCTEBitMatrixKeepsReach(t *testing.T) {
+	needExactHash(t)
+	p := newPairTester(t)
+	defer p.free()
+	rows := reach(100, 20000, 10, 2_000_000)
+	distinct := make(map[[2]int64]bool)
+	kept := 0
+	for start := 0; start < len(rows); start += 8192 {
+		batch := rows[start:min(start+8192, len(rows))]
+		for _, row := range batch {
+			distinct[row] = true
+		}
+		kept += p.mustAdd(batch)
+	}
+	require.Equal(t, len(distinct), kept)
+	require.True(t, p.arg.ctr.keys.(*bitMatrix).packed == nil, "reach stays a matrix")
 }
 
 // Same generation over the rows above gives every pair of each generation.

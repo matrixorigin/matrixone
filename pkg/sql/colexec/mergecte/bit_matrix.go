@@ -59,14 +59,14 @@ const (
 //
 // The matrix is for small data: with an allocation account, its pairs move to
 // packed keys, which then take all later rows, once their packed keys would
-// take more than a quarter of the memory left (see large). They move as well
-// when the matrix with its numbering would take more than half the memory of
-// packed keys for the same pairs, or the move would hold more than an eighth
-// of it besides them, as with many sources of a few targets each. The move
-// frees the numbering first and then only frees what it holds, so past the
-// first MiB it needs at most an eighth of packed keys more than packed keys
-// alone. Density alone does not decide: a search over a few sources starts
-// with few bits set in each row.
+// take more than a quarter of the memory left (see large). They move as well,
+// past the first MiB, when the matrix with its numbering would take more
+// memory than packed keys for the same pairs, as with many sources of a few
+// targets each. Any move is made only if it fits in the memory left (see
+// moveFits); it frees the numbering first and each block once replayed.
+// Neither density nor a share of packed keys below their size decides: a
+// search over a few sources starts with as many pairs as targets, whose
+// numbering alone costs half of packed keys, and few bits set in each row.
 type bitMatrix struct {
 	proc    *process.Process
 	ctr     *container
@@ -283,16 +283,11 @@ func (k *bitMatrix) grow(source, word uint64) ([]uint64, error) {
 }
 
 // sparse reports whether the matrix, with more words of rows and more bytes
-// of directories or values, is not worth keeping: it would take more than half
-// the bytes of a table of packed keys grown for its pairs, or its move to
-// packed keys would hold more than an eighth of them besides.
+// of directories or values, is not worth keeping: past the first MiB, it would
+// take more bytes than the tables of packed keys grown for its pairs.
 func (k *bitMatrix) sparse(words, bytes int64) bool {
 	total := 8*(k.words+words) + k.overhead() + bytes
-	if total <= bitMatrixFloor {
-		return false
-	}
-	packed := k.packedBytes()
-	return total > packed/2 || k.moveCost()+8*words+bytes > packed/8
+	return total > bitMatrixFloor && total > k.packedBytes()
 }
 
 // large reports whether the pairs are large for the memory left: with an
@@ -354,19 +349,6 @@ func (k *bitMatrix) packedBytes() int64 {
 		size += hashtable.EstimateStringHashMapSize(uint64(k.nullPairs))
 	}
 	return int64(size)
-}
-
-// moveCost is the most the move to packed keys holds besides them while it
-// replays the pairs: the blocks of rows, the values, the directories of rows,
-// and the order of the rows. It frees blocks as it goes, and allocates only
-// the order and a scratch of 24 bytes a block.
-func (k *bitMatrix) moveCost() int64 {
-	size := 8*k.words + int64(colexec.AnalyticSliceBytes(k.rows)+colexec.AnalyticSliceBytes(k.rowBlock)) +
-		4*int64(len(k.rows)) + 24*int64(len(k.blocks)+1)
-	for c := range k.columns {
-		size += 8 * int64(len(k.columns[c].values))
-	}
-	return size
 }
 
 // overhead is the size of the numbering and of the directories.
