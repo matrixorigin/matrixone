@@ -949,9 +949,38 @@ func isBitwiseBinaryOp(op tree.BinaryOp) bool {
 	}
 }
 
+// Emulated prepared statements send quoted parameters as SQL literals.
+// Only consume complete decimal strings here. Prefix conversions need warning
+// handling and nonliteral VARCHAR operands retain their existing overload.
+func quotedDecimalOperand(expr tree.Expr) (*tree.NumVal, bool) {
+	n, ok := expr.(*tree.NumVal)
+	if !ok || n.ValType != tree.P_char {
+		return nil, false
+	}
+	value := strings.TrimSpace(n.String())
+	for _, c := range value {
+		if (c < '0' || c > '9') && c != '+' && c != '-' && c != '.' && c != 'e' && c != 'E' {
+			return nil, false
+		}
+	}
+	f, err := strconv.ParseFloat(value, 64)
+	if err != nil {
+		return nil, false
+	}
+	return tree.NewNumVal(f, value, false, tree.P_float64), true
+}
+
 func (b *baseBinder) bindBinaryExprWithCurrentContext(astExpr *tree.BinaryExpr, depth int32) (*Expr, error) {
 	switch astExpr.Op {
 	case tree.PLUS:
+		if left, ok := quotedDecimalOperand(astExpr.Left); ok {
+			if right, ok := quotedDecimalOperand(astExpr.Right); ok && b.builder != nil && b.builder.queryPublication == nil {
+				proc := b.builder.compCtx.GetProcess()
+				if proc != nil && proc.Base != nil && !proc.GetSessionInfo().MatrixOneNativeMode {
+					return b.bindFuncExprImplByAstExpr("+", []tree.Expr{left, right}, depth)
+				}
+			}
+		}
 		return b.bindFuncExprImplByAstExpr("+", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
 	case tree.MINUS:
 		return b.bindFuncExprImplByAstExpr("-", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
