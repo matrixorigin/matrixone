@@ -520,10 +520,23 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_collate_t RENAME COLUMN a TO b")
 		require.Error(t, err)
 
-		// RENAME COLUMN must reject renaming a column referenced only via DEFAULT(col).
-		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_def_only_t (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (DEFAULT(a) + 1) STORED)")
-		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_def_only_t RENAME COLUMN a TO b")
-		require.Error(t, err)
+		// A folded DEFAULT has no ColRef, but still depends on the old name.
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_def_only_t (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (DEFAULT(a) + 1) STORED, c INT)")
+		for _, clause := range []string{
+			"RENAME COLUMN a TO b",
+			"CHANGE COLUMN a b INT DEFAULT 9",
+			"CHANGE COLUMN a b INT DEFAULT 5, ALGORITHM=COPY",
+		} {
+			_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_def_only_t "+clause)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrDependentByGeneratedColumn), "%s: %v", clause, err)
+		}
+		change, err := buildSingleStmt(mock, t, "ALTER TABLE gen_def_only_t CHANGE COLUMN a a INT DEFAULT 9")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_COPY, change.GetDdl().GetAlterTable().GetAlgorithmType())
+		changed := change.GetDdl().GetAlterTable().GetCopyTableDef()
+		require.Contains(t, changed.Cols[1].GeneratedCol.Expr.String(), "i32val:9")
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_def_only_t CHANGE COLUMN c d INT")
+		require.NoError(t, err)
 		require.False(t, generatedColReferencesDefaultOf(mock.ctxt.GetContext(), "a + 1", "a"))
 		require.False(t, generatedColReferencesDefaultOf(mock.ctxt.GetContext(), "", "a"))
 

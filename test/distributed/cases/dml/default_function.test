@@ -126,6 +126,20 @@ ALTER TABLE t_gen_def_mod MODIFY COLUMN a INT DEFAULT 6;
 SELECT a, g FROM t_gen_def_mod WHERE g = 7;
 DROP TABLE t_gen_def_mod;
 
+# CHANGE must protect a folded DEFAULT dependency and still allow a same-name change.
+CREATE TABLE t_gen_change (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (DEFAULT(a) + 1) STORED, c INT);
+INSERT INTO t_gen_change (a) VALUES (7);
+--error 3108
+ALTER TABLE t_gen_change CHANGE COLUMN a b INT DEFAULT 9;
+--error 3108
+ALTER TABLE t_gen_change CHANGE COLUMN a b INT DEFAULT 5, ALGORITHM=COPY;
+SELECT a, g FROM t_gen_change;
+ALTER TABLE t_gen_change CHANGE COLUMN a a INT DEFAULT 9;
+ALTER TABLE t_gen_change CHANGE COLUMN c d INT;
+INSERT INTO t_gen_change (d) VALUES (2);
+SELECT a, g, d FROM t_gen_change ORDER BY a;
+DROP TABLE t_gen_change;
+
 # COLLATE over DEFAULT(col) in generated column: rebind and RENAME COLUMN guard
 CREATE TABLE t_gen_collate (a VARCHAR(8) DEFAULT 'x', g VARCHAR(8) GENERATED ALWAYS AS (DEFAULT(a) COLLATE utf8mb4_bin) STORED);
 INSERT INTO t_gen_collate (a) VALUES ('k');

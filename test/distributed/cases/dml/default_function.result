@@ -187,6 +187,23 @@ SELECT a, g FROM t_gen_def_mod WHERE g = 7;
 ➤ a[4,32,0]  ¦  g[4,32,0]  𝄀
 1  ¦  7
 DROP TABLE t_gen_def_mod;
+CREATE TABLE t_gen_change (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (DEFAULT(a) + 1) STORED, c INT);
+INSERT INTO t_gen_change (a) VALUES (7);
+ALTER TABLE t_gen_change CHANGE COLUMN a b INT DEFAULT 9;
+invalid input: Cannot modify column 'a': generated column 'g' depends on it
+ALTER TABLE t_gen_change CHANGE COLUMN a b INT DEFAULT 5, ALGORITHM=COPY;
+invalid input: Cannot modify column 'a': generated column 'g' depends on it
+SELECT a, g FROM t_gen_change;
+➤ a[4,32,0]  ¦  g[4,32,0]  𝄀
+7  ¦  6
+ALTER TABLE t_gen_change CHANGE COLUMN a a INT DEFAULT 9;
+ALTER TABLE t_gen_change CHANGE COLUMN c d INT;
+INSERT INTO t_gen_change (d) VALUES (2);
+SELECT a, g, d FROM t_gen_change ORDER BY a;
+➤ a[4,32,0]  ¦  g[4,32,0]  ¦  d[4,32,0]  𝄀
+7  ¦  10  ¦  null  𝄀
+9  ¦  10  ¦  2
+DROP TABLE t_gen_change;
 CREATE TABLE t_gen_collate (a VARCHAR(8) DEFAULT 'x', g VARCHAR(8) GENERATED ALWAYS AS (DEFAULT(a) COLLATE utf8mb4_bin) STORED);
 INSERT INTO t_gen_collate (a) VALUES ('k');
 SELECT a, g FROM t_gen_collate;
