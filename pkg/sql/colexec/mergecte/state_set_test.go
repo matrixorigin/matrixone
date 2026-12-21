@@ -132,13 +132,19 @@ func TestStateSetErrors(t *testing.T) {
 	insert := func(set *stateSet[uint64], n int, hash hashRows[uint64]) (int, error) {
 		inserted.Clear()
 		var err error
-		if set.split(n) {
-			err = set.insertSplit(n, hash, nil, 0, &inserted)
-		} else {
+		wide := set.wide(n)
+		if wide {
+			var changed bool
+			if changed, err = set.insertBatch(n, hash, nil, 0, &inserted); err != nil && !changed {
+				set.alone()
+				wide, err = false, nil
+			}
+		}
+		if !wide {
 			for i := 0; i < n && err == nil; i += 256 {
 				states := make([]uint64, min(n-i, 256))
 				if err = hash(0, i, i+len(states), states); err == nil {
-					err = set.insertOne(states, nil, i, &inserted)
+					err = set.insertChunk(states, nil, i, &inserted)
 				}
 			}
 		}
@@ -230,4 +236,36 @@ func TestMergeCTEDistinctRepeatedRowsKeepTableSmall(t *testing.T) {
 			require.Zero(t, proc.Mp().CurrNB())
 		})
 	}
+}
+
+// Hashing alone frees the other workers' hashers and drops them.
+func TestRowKeysHashAloneFreesHashers(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+	arg.ctr.dedupWorkers, arg.ctr.splitRows = 4, 1
+	require.NoError(t, arg.Prepare(proc))
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+	for i := range 8192 {
+		require.NoError(t, vector.AppendBytes(bat.Vecs[0], fmt.Appendf(nil, "v%d", i%1000), false, proc.Mp()))
+	}
+	bat.SetRowCount(8192)
+	_, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat)
+	require.NoError(t, err)
+	keys := arg.ctr.keys.(*rowKeys)
+	require.Len(t, keys.hashers, 4)
+	hashers := keys.hashers[:4]
+	keys.set.alone()
+	require.Len(t, keys.hashers, 1)
+	require.Nil(t, hashers[1])
+	// Then every batch is hashed alone, and still deduplicated.
+	_, err = arg.ctr.addBatch(proc, arg.OpAnalyzer, bat)
+	require.NoError(t, err)
+	require.Len(t, keys.hashers, 1)
+	require.Equal(t, uint64(1000), keyCount(&arg.ctr))
+	bat.Clean(proc.Mp())
+	arg.Free(proc, false, nil)
+	arg.Release()
+	proc.Free()
+	require.Zero(t, proc.Mp().CurrNB())
 }

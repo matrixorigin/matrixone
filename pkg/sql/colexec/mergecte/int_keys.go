@@ -55,20 +55,12 @@ func (k *intKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.B
 		return nil
 	}
 	nulls := !vec.IsConst() && vec.GetNulls().Any()
-	if k.set.split(n) {
-		var take []int64
-		if nulls {
-			if err := growScratch(k.scratch, &k.batchNotNull, n); err != nil {
-				return err
-			}
-			take = k.batchNotNull[:n]
-			k.findNulls(vec, start, take, inserted)
+	if k.set.wide(n) {
+		changed, err := k.insertWide(vec, nulls, start, n, inserted)
+		if err == nil || changed {
+			return err
 		}
-		hash := func(_, from, to int, states []uint64) error {
-			hashInts(states[:to-from], vec, start+from)
-			return nil
-		}
-		return k.set.insertSplit(n, hash, take, start, inserted)
+		k.set.alone()
 	}
 	for i := 0; i < n; i += hashmap.UnitLimit {
 		m := min(n-i, hashmap.UnitLimit)
@@ -79,11 +71,29 @@ func (k *intKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.B
 		}
 		states := k.states[:m]
 		hashInts(states, vec, start+i)
-		if err := k.set.insertOne(states, take, start+i, inserted); err != nil {
+		if err := k.set.insertChunk(states, take, start+i, inserted); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// insertWide adds the rows on all workers of the set at once, and reports
+// whether it changed a table.
+func (k *intKeys) insertWide(vec *vector.Vector, nulls bool, start, n int, inserted *bitmap.Bitmap) (bool, error) {
+	var take []int64
+	if nulls {
+		if err := growScratch(k.scratch, &k.batchNotNull, n); err != nil {
+			return false, err
+		}
+		take = k.batchNotNull[:n]
+		k.findNulls(vec, start, take, inserted)
+	}
+	hash := func(_, from, to int, states []uint64) error {
+		hashInts(states[:to-from], vec, start+from)
+		return nil
+	}
+	return k.set.insertBatch(n, hash, take, start, inserted)
 }
 
 // findNulls sets take to 0 for the rows of vec from start with NULL, 1 for

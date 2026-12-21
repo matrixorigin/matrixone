@@ -84,8 +84,12 @@ func newPackedKeys(proc *process.Process, ctr *container) (*packedKeys, error) {
 
 // insert adds the n rows of vecs from start and marks the new ones in inserted.
 func (k *packedKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
-	if k.set.split(n) {
-		return k.insertSplit(vecs, start, n, inserted)
+	if k.set.wide(n) {
+		changed, err := k.insertWide(vecs, start, n, inserted)
+		if err == nil || changed {
+			return err
+		}
+		k.set.alone()
 	}
 	for i := 0; i < n; i += hashmap.UnitLimit {
 		m := min(n-i, hashmap.UnitLimit)
@@ -96,7 +100,7 @@ func (k *packedKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitma
 		if withNull {
 			take = k.noNull[:m]
 		}
-		if err := k.set.insertOne(states, take, start+i, inserted); err != nil {
+		if err := k.set.insertChunk(states, take, start+i, inserted); err != nil {
 			return err
 		}
 		if withNull {
@@ -108,15 +112,16 @@ func (k *packedKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitma
 	return nil
 }
 
-// insertSplit adds the rows to a split set, all at once.
-func (k *packedKeys) insertSplit(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
+// insertWide adds the rows on all workers of the set at once, and reports
+// whether it changed a table.
+func (k *packedKeys) insertWide(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) (bool, error) {
 	var take []int64
 	if mayHaveNulls(vecs) {
 		if err := growScratch(k.scratch, &k.batchHasNull, n); err != nil {
-			return err
+			return false, err
 		}
 		if err := growScratch(k.scratch, &k.batchNoNull, n); err != nil {
-			return err
+			return false, err
 		}
 		findNulls(vecs, start, k.batchHasNull[:n], k.batchNoNull[:n])
 		take = k.batchNoNull[:n]
@@ -125,11 +130,8 @@ func (k *packedKeys) insertSplit(vecs []*vector.Vector, start, n int, inserted *
 		packStates(states[:to-from], vecs, start+from)
 		return nil
 	}
-	if err := k.set.insertSplit(n, pack, take, start, inserted); err != nil {
-		return err
-	}
-	if take == nil {
-		return nil
+	if changed, err := k.set.insertBatch(n, pack, take, start, inserted); err != nil || take == nil {
+		return changed, err
 	}
 	for i := 0; i < n; i += hashmap.UnitLimit {
 		hasNull := k.batchHasNull[i:min(n, i+hashmap.UnitLimit)]
@@ -137,10 +139,10 @@ func (k *packedKeys) insertSplit(vecs []*vector.Vector, start, n int, inserted *
 			continue
 		}
 		if err := k.insertNulls(vecs, start+i, hasNull, inserted); err != nil {
-			return err
+			return true, err
 		}
 	}
-	return nil
+	return true, nil
 }
 
 // packStates writes the packed keys of the rows of vecs from start to states.

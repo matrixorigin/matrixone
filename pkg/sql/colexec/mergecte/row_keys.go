@@ -39,8 +39,9 @@ func newRowKeys(proc *process.Process, ctr *container) (*rowKeys, error) {
 	k := &rowKeys{set: set, newHasher: newHasher, hashers: []*hashmap.RowHasher{newHasher()}}
 	// Wide keys can hold more scratch than fits once on every worker.
 	set.onHashAlone = func() {
-		for _, hasher := range k.hashers[1:] {
+		for i, hasher := range k.hashers[1:] {
 			hasher.Free()
+			k.hashers[1+i] = nil
 		}
 		k.hashers = k.hashers[:1]
 	}
@@ -49,19 +50,35 @@ func newRowKeys(proc *process.Process, ctr *container) (*rowKeys, error) {
 
 // insert adds the n rows of vecs from start and marks the new ones in inserted.
 func (k *rowKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
-	if !k.set.split(n) {
-		// The hasher takes at most UnitLimit rows at a time.
-		for i := 0; i < n; i += hashmap.UnitLimit {
-			states, err := k.hashers[0].HashStates(start+i, min(n-i, hashmap.UnitLimit), vecs)
-			if err != nil {
-				return err
-			}
-			if err := k.set.insertOne(states, nil, start+i, inserted); err != nil {
-				return err
-			}
+	if k.set.wide(n) {
+		changed, err := k.insertWide(vecs, start, n, inserted)
+		if err == nil || changed {
+			return err
 		}
-		return nil
+		k.set.alone()
 	}
+	// The hasher takes at most UnitLimit rows at a time.
+	for i := 0; i < n; i += hashmap.UnitLimit {
+		m := min(n-i, hashmap.UnitLimit)
+		states, err := k.hashers[0].HashStates(start+i, m, vecs)
+		if err != nil && len(k.hashers) > 1 {
+			// The other workers' scratch may hold what this one needs.
+			k.set.alone()
+			states, err = k.hashers[0].HashStates(start+i, m, vecs)
+		}
+		if err != nil {
+			return err
+		}
+		if err := k.set.insertChunk(states, nil, start+i, inserted); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// insertWide adds the rows on all workers of the set at once, and reports
+// whether it changed a table.
+func (k *rowKeys) insertWide(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) (bool, error) {
 	if !k.set.hashAlone {
 		for len(k.hashers) < len(k.set.tables) {
 			k.hashers = append(k.hashers, k.newHasher())
@@ -77,7 +94,7 @@ func (k *rowKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.B
 		}
 		return nil
 	}
-	return k.set.insertSplit(n, hash, nil, start, inserted)
+	return k.set.insertBatch(n, hash, nil, start, inserted)
 }
 
 func (k *rowKeys) size() int64 { return k.set.size() }

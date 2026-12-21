@@ -41,11 +41,13 @@ const (
 // Several workers call it at once, each with its own number w and rows.
 type hashRows[S state] func(w, from, to int, states []S) error
 
-// stateSet deduplicates keys given by their hash states. It starts as one
-// table, into which its key set inserts UnitLimit rows at a time. Once
+// stateSet deduplicates keys given by their hash states. Its key set inserts
+// rows UnitLimit at a time, with buffers of that size, into one table. Once
 // splitRows rows have been inserted, its keys move to one table per worker,
-// and every large batch is inserted by all workers: each hashes a share of the
-// rows and then inserts the rows of its table. A key's table is chosen by the
+// and every large batch is inserted by all workers at once: each hashes a
+// share of the rows and then inserts the rows of its table. When that cannot
+// start, for want of memory for the larger buffers it needs, the batch is
+// inserted UnitLimit rows at a time after all, each row into its table. A key's table is chosen by the
 // high bits of the first word of its state, as the tables index their cells
 // by the low bits. The rows of a key keep their order, so the first of them is
 // the one marked new, as on one table.
@@ -62,8 +64,10 @@ type stateSet[S state] struct {
 	// releases what those workers held for it.
 	hashAlone   bool
 	onHashAlone func()
-	// values are those of UnitLimit rows inserted into the one table.
-	values [hashmap.UnitLimit]uint64
+	// The rows, states and values of UnitLimit rows inserted at once.
+	chunkRows   [hashmap.UnitLimit]int32
+	chunkStates [hashmap.UnitLimit]S
+	values      [hashmap.UnitLimit]uint64
 
 	// The buffers of a batch on several tables, which grow with the batches:
 	// its states, each row's table, and its rows and states by table.
@@ -107,11 +111,14 @@ func newStateSet[S state](
 	}, nil
 }
 
-// split reports whether a batch of n rows goes to several tables, which it
-// does from the batch on which the set splits.
-func (s *stateSet[S]) split(n int) bool {
+// wide reports whether a batch of n rows is inserted by all workers at once,
+// as from the batch on which the set splits.
+func (s *stateSet[S]) wide(n int) bool {
 	s.inserted += n
-	if len(s.tables) == 1 && s.workers > 1 && s.inserted >= s.splitRows && n >= parallelRows {
+	if n < parallelRows {
+		return false
+	}
+	if len(s.tables) == 1 && s.workers > 1 && s.inserted >= s.splitRows {
 		if err := s.splitTables(n); err != nil {
 			// The one table is still whole: go on with it alone.
 			s.workers = 1
@@ -120,58 +127,77 @@ func (s *stateSet[S]) split(n int) bool {
 	return len(s.tables) > 1
 }
 
-// insertOne inserts at most UnitLimit states into the one table, as
-// insertNew does.
-func (s *stateSet[S]) insertOne(states []S, take []int64, start int, inserted *bitmap.Bitmap) error {
-	return insertNew(s.tables[0], states, take, s.values[:len(states)], start, inserted)
-}
-
-// insertSplit hashes n rows and inserts the states of those whose take is not
-// 0, all with a nil take, into the tables. It marks the rows of new keys in
-// inserted, at start + their index; of the rows of one key, the first.
-func (s *stateSet[S]) insertSplit(n int, hash hashRows[S], take []int64, start int, inserted *bitmap.Bitmap) error {
-	if err := s.grow(n); err != nil {
-		return err
-	}
-	// A small batch is inserted by this goroutine alone, table by table.
-	parallel := n >= parallelRows
-	hashShares := func(parallel bool) error {
-		return s.run(parallel, func(w int) error {
-			// Alone, every share is hashed with the scratch of the first
-			// worker.
-			worker := 0
-			if parallel {
-				worker = w
-			}
-			return s.hashShare(w, worker, n, hash, take)
-		})
-	}
-	hashParallel := parallel && !s.hashAlone
-	err := hashShares(hashParallel)
-	if err != nil && hashParallel {
-		// The workers' scratch did not fit: hash alone from now on.
+// alone makes the set hash on one worker from now on, and releases what the
+// others held for it.
+func (s *stateSet[S]) alone() {
+	if !s.hashAlone {
 		s.hashAlone = true
 		if s.onHashAlone != nil {
 			s.onHashAlone()
 		}
-		err = hashShares(false)
 	}
-	if err != nil {
-		return err
+}
+
+// insertChunk inserts at most UnitLimit states whose take is not 0, all with
+// a nil take, each into its table, and marks the new ones in inserted, at
+// start + their index.
+func (s *stateSet[S]) insertChunk(states []S, take []int64, start int, inserted *bitmap.Bitmap) error {
+	if len(s.tables) == 1 {
+		return insertNew(s.tables[0], states, take, s.values[:len(states)], start, inserted)
+	}
+	for p, table := range s.tables {
+		k := 0
+		for i := range states {
+			if (take == nil || take[i] != 0) && int(s.tableOf(stateWord(&states[i]))) == p {
+				s.chunkRows[k], s.chunkStates[k] = int32(i), states[i]
+				k++
+			}
+		}
+		next := table.cardinality()
+		values := s.values[:k]
+		if err := table.insert(nil, s.chunkStates[:k], values); err != nil {
+			return err
+		}
+		for i, value := range values {
+			if value > next {
+				next++
+				inserted.Add(uint64(start + int(s.chunkRows[i])))
+			}
+		}
+	}
+	return nil
+}
+
+// insertBatch hashes n rows on all workers and inserts the states of those
+// whose take is not 0, all with a nil take, into the tables. It marks the rows
+// of new keys in inserted, at start + their index; of the rows of one key, the
+// first. It reports whether it changed a table, which it does not when it
+// fails before inserting.
+func (s *stateSet[S]) insertBatch(n int, hash hashRows[S], take []int64, start int, inserted *bitmap.Bitmap) (bool, error) {
+	if err := s.grow(n); err != nil {
+		return false, err
+	}
+	// Alone, every share is hashed with the scratch of the first worker.
+	hashParallel := !s.hashAlone
+	if err := s.run(hashParallel, func(w int) error {
+		worker := 0
+		if hashParallel {
+			worker = w
+		}
+		return s.hashShare(w, worker, n, hash, take)
+	}); err != nil {
+		return false, err
 	}
 	s.locateTables()
-	if !parallel {
-		s.scatter(n)
-	}
-	if err := s.run(parallel, func(p int) error { return s.insertTable(p, n, parallel) }); err != nil {
-		return err
+	if err := s.run(true, func(p int) error { return s.insertTable(p, n) }); err != nil {
+		return true, err
 	}
 	for p := range s.tables {
 		for _, row := range s.rows[s.parts[p] : s.parts[p]+s.news[p]] {
 			inserted.Add(uint64(start + int(row)))
 		}
 	}
-	return nil
+	return true, nil
 }
 
 // grow makes room for a batch of n rows on several tables.
@@ -205,9 +231,12 @@ func (s *stateSet[S]) tableOf(word uint64) uint8 {
 }
 
 // hashShare hashes share w of the n rows, as the given worker, and finds their
-// tables.
+// tables. A share is whole UnitLimit rows but the last, so that a key set
+// hashes the chunks it would hash alone.
 func (s *stateSet[S]) hashShare(w, worker, n int, hash hashRows[S], take []int64) error {
-	from, to := w*n/len(s.tables), (w+1)*n/len(s.tables)
+	chunks := (n + hashmap.UnitLimit - 1) / hashmap.UnitLimit
+	from := min(n, w*chunks/len(s.tables)*hashmap.UnitLimit)
+	to := min(n, (w+1)*chunks/len(s.tables)*hashmap.UnitLimit)
 	if err := hash(worker, from, to, s.states[from:to]); err != nil {
 		return err
 	}
@@ -248,35 +277,21 @@ func (s *stateSet[S]) locateTables() {
 	}
 }
 
-// scatter puts the rows of every table in its place, in one pass.
-func (s *stateSet[S]) scatter(n int) {
-	next := s.news
-	copy(next, s.parts)
-	for i, p := range s.part[:n] {
-		if p != skipRow {
-			s.rows[next[p]], s.sorted[next[p]] = int32(i), s.states[i]
-			next[p]++
-		}
-	}
-}
-
-// insertTable inserts the rows of table p, in their order, and moves the rows
-// of its new keys to the front of its rows, their number in news[p]. With
-// find, it first finds its rows; otherwise they were scattered.
-func (s *stateSet[S]) insertTable(p, n int, find bool) error {
+// insertTable finds the rows of table p and inserts them, in their order, and
+// moves the rows of its new keys to the front of its rows, their number in
+// news[p].
+func (s *stateSet[S]) insertTable(p, n int) error {
 	from := s.parts[p]
 	to := from
 	for _, count := range s.counts[p][:len(s.tables)] {
 		to += count
 	}
 	rows, sorted := s.rows[from:to], s.sorted[from:to]
-	if find {
-		k := 0
-		for i, part := range s.part[:n] {
-			if int(part) == p {
-				rows[k], sorted[k] = int32(i), s.states[i]
-				k++
-			}
+	k := 0
+	for i, part := range s.part[:n] {
+		if int(part) == p {
+			rows[k], sorted[k] = int32(i), s.states[i]
+			k++
 		}
 	}
 	table := s.tables[p]
