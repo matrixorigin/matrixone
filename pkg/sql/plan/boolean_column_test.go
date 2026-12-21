@@ -24,7 +24,7 @@ import (
 
 func TestMySQLBooleanColumn(t *testing.T) {
 	ctx := NewMockOptimizer(false).CurrentContext()
-	stmts, err := mysql.Parse(ctx.GetContext(), "create table t (a boolean, b bool, c tinyint(1))", 1)
+	stmts, err := mysql.Parse(ctx.GetContext(), "create table t (a boolean, b bool, c tinyint(1), g bool as (c > 0) stored)", 1)
 	require.NoError(t, err)
 	stmt := stmts[0].(*tree.CreateTable)
 	for i, item := range stmt.Defs {

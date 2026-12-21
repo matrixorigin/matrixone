@@ -1504,6 +1504,13 @@ func mysqlBooleanColumn(ctx CompilerContext, col *tree.ColumnTableDef) (Type, bo
 	if !strings.EqualFold(name, "bool") && !strings.EqualFold(name, "boolean") {
 		return Type{}, false
 	}
+	// Generated expressions retain their native output type so that SHOW
+	// replay and ALTER COPY can rebind inherited boolean predicates.
+	for _, attr := range col.Attributes {
+		if _, generated := attr.(*tree.AttributeGeneratedAlways); generated {
+			return Type{}, false
+		}
+	}
 	if defines.IsInternalExecutor(ctx.GetContext()) {
 		return Type{}, false
 	}
