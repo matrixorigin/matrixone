@@ -34,10 +34,9 @@ func buildEnumRowCompareQuery(t *testing.T, ctx *MockCompilerContext, sql string
 	return err
 }
 
-// A row-ordering comparison with a subquery evaluates every field but the
-// last more than once. A field that reads an ENUM/SET label binds the label
-// display call, which carries a legacy volatile flag but returns the same
-// label for the same ordinal within one execution, so it may repeat (#35514).
+// Row ordering uses each field before the last twice. The ENUM/SET label
+// display is stable for one ordinal and declaration despite its legacy
+// volatile flag (#35514).
 func TestRowOrderingComparisonAdmitsEnumSetLabel(t *testing.T) {
 	enumType := planpb.Type{Id: int32(types.T_enum), Enumvalues: "1,9"}
 	framedType := planpb.Type{Id: int32(types.T_enum), Enumvalues: "2#1:11:9", Charset: types.EnumEncodingFramed}
@@ -70,10 +69,16 @@ func TestRowOrderingComparisonEnumLabelKeepsOtherVolatileInputs(t *testing.T) {
 		"select (concat(val, nextval('row_cmp_seq')), id) <= (select '9', 2) from " + table,
 		"select (select '9', 2) > (concat(val, rand()), id) from " + table,
 		"select (length(val), id) >= (select rand(), 2) from " + table,
+		"select (llm_chat('echo', '', '', '', concat(val, '')), id) < (select '9', 2) from " + table,
+		"select (vector_dims(llm_embedding('echo', '', '', '', concat(val, ''))), id) < (select 1, 2) from " + table,
+		"select (length(val), llm_chat('echo', '', '', '', cast(id as char)), id) < (select 1, '9', 2) from " + table,
 	} {
 		ctx := enumNumericMockContext(t, planpb.Type{Id: int32(types.T_int32)}, enumType)
 		require.ErrorContains(t, buildEnumRowCompareQuery(t, ctx, sql), "volatile row ordering comparison", sql)
 	}
+	ctx := enumNumericMockContext(t, planpb.Type{Id: int32(types.T_int32)}, enumType)
+	require.NoError(t, buildEnumRowCompareQuery(t, ctx,
+		"select (length(val), llm_chat('echo', '', '', '', concat(val, ''))) < (select 1, '9') from "+table))
 }
 
 // SQL binding supplies the column's own declaration. Build mismatched calls

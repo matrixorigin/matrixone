@@ -24,6 +24,15 @@ select (cast(concat(e, '0') as unsigned), id) < (select 100, 2) as cast_lt,
        (length(e), id) > (select 0, 0 from t where id = 0) as empty_gt
 from t where id = 1;
 
+-- The correlated cast reads '90' for label '9' (ordinal 2 would give '20').
+select (50, 0) < (select cast(concat(t.e, '0') as unsigned), 1) as cast_gt_50 from t where id = 1;
+
+-- The repeated field and the last field each issue one conversion warning.
+select (9, 0) < (select cast(concat(t.e, 'x') as unsigned), 1) as warn_lt from t where id = 1;
+show warnings;
+select (0, 9) < (select 0, cast(concat(t.e, 'x') as unsigned)) as warn_last from t where id = 1;
+show warnings;
+
 -- A volatile sibling still prevents repeated evaluation.
 select (concat(e, rand()), id) < (select '9', 2) from t;
 drop database issue_35514_row_compare;

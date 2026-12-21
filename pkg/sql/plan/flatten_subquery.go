@@ -1934,6 +1934,38 @@ func (builder *QueryBuilder) generateRowComparisonWithProjects(
 	return builder.generateRowComparisonWithSource(op, child, projects, guardVolatile, nil)
 }
 
+// unwindTupleComparison copies each field before the last into both a strict
+// comparison and an equality. For rows admitted by the label exception, share
+// each computed field across those copies. Even a deterministic wrapper such
+// as CAST(CONCAT(e, 'x') AS UNSIGNED) can issue a warning per evaluation.
+func (builder *QueryBuilder) prepareLabelRowFields(fields []*plan.Expr) ([]*plan.Expr, error) {
+	var result []*plan.Expr
+	for i, field := range fields[:len(fields)-1] {
+		if containsVolatileFunctionAllowing(field, rowOrderingLabel) {
+			return nil, moerr.NewNYI(builder.GetContext(),
+				"volatile row ordering comparison requires single evaluation")
+		}
+		if field.GetF() == nil || field.AuxId < 0 {
+			continue
+		}
+		id, err := (&baseBinder{builder: builder, sysCtx: builder.GetContext()}).allocateVolatileExprMemoID()
+		if err != nil {
+			return nil, err
+		}
+		// Keep the memo local to this comparison. DeepCopyExpr preserves it.
+		if result == nil {
+			result = slices.Clone(fields)
+		}
+		memo := *field
+		memo.AuxId = id
+		result[i] = &memo
+	}
+	if result == nil {
+		return fields, nil
+	}
+	return result, nil
+}
+
 func (builder *QueryBuilder) generateRowComparisonWithSource(
 	op string,
 	child *plan.Expr,
@@ -1976,17 +2008,18 @@ func (builder *QueryBuilder) generateRowComparisonWithSource(
 			return combinePlanExprsBalanced(builder.GetContext(), logicalOp, comparisons)
 
 		case "<", "<=", ">", ">=":
-			if guardVolatile {
-				// unwindTupleComparison evaluates every field but the last
-				// more than once. The ENUM/SET label display under its own
-				// declaration returns the same label for the same ordinal
-				// within one execution, so repeating it is safe (#35514).
-				for i := 0; i < len(childList)-1; i++ {
-					if containsVolatileFunctionAllowing(childList[i], allowEnumSetLabelDisplay) ||
-						containsVolatileFunctionAllowing(projects[i], allowEnumSetLabelDisplay) {
-						return nil, moerr.NewNYI(builder.GetContext(),
-							"volatile row ordering comparison requires single evaluation")
-					}
+			// Only reconsider rows the ordinary volatility check rejects (#35514).
+			last := len(childList) - 1
+			if guardVolatile && (slices.ContainsFunc(childList[:last], containsVolatileFunction) ||
+				slices.ContainsFunc(projects[:last], containsVolatileFunction)) {
+				var err error
+				childList, err = builder.prepareLabelRowFields(childList)
+				if err != nil {
+					return nil, err
+				}
+				projects, err = builder.prepareLabelRowFields(projects)
+				if err != nil {
+					return nil, err
 				}
 			}
 			nonEqOp := op[:1] // <= -> <, >= -> >

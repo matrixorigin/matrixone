@@ -26,6 +26,21 @@ select (cast(concat(e, '0') as unsigned), id) < (select 100, 2) as cast_lt,
 from t where id = 1;
 ➤ cast_lt[-6,8,0]  ¦  last_lt[-6,8,0]  ¦  empty_gt[-6,8,0]  𝄀
 1  ¦  1  ¦  null
+select (50, 0) < (select cast(concat(t.e, '0') as unsigned), 1) as cast_gt_50 from t where id = 1;
+➤ cast_gt_50[-6,8,0]  𝄀
+1
+select (9, 0) < (select cast(concat(t.e, 'x') as unsigned), 1) as warn_lt from t where id = 1;
+➤ warn_lt[-6,8,0]  𝄀
+1
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1292  ¦  Truncated incorrect INTEGER value: '9x'
+select (0, 9) < (select 0, cast(concat(t.e, 'x') as unsigned)) as warn_last from t where id = 1;
+➤ warn_last[-6,8,0]  𝄀
+0
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1292  ¦  Truncated incorrect INTEGER value: '9x'
 select (concat(e, rand()), id) < (select '9', 2) from t;
 volatile row ordering comparison requires single evaluation is not yet implemented
 drop database issue_35514_row_compare;

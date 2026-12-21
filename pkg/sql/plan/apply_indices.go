@@ -1277,28 +1277,24 @@ func containsVolatileFunction(expr *plan.Expr) bool {
 	return containsVolatileFunctionImpl(expr, false)
 }
 
-// volatileAllowance names the execution-stable calls a caller may treat as
-// non-volatile although their overloads cannot fold. Every other input of an
-// admitted call is still checked.
-type volatileAllowance uint8
+// A volatility policy applies to the whole expression, including the
+// arguments of calls admitted as execution-stable.
+type volatilityPolicy uint8
 
 const (
-	// allowTemporalIntegerPolicy admits a temporal integer policy cast.
-	allowTemporalIntegerPolicy volatileAllowance = 1 << iota
-	// allowEnumSetLabelDisplay admits the ENUM/SET label display of an
-	// operand under its own declaration (validMySQLSpecialDisplayCall).
-	allowEnumSetLabelDisplay
+	strictVolatility volatilityPolicy = iota
+	guardedScalarLift
+	rowOrderingLabel
 )
 
 func containsVolatileFunctionImpl(expr *plan.Expr, allowCandidateAccessIntegerPolicy bool) bool {
-	allow := volatileAllowance(0)
 	if allowCandidateAccessIntegerPolicy {
-		allow = allowTemporalIntegerPolicy | allowEnumSetLabelDisplay
+		return containsVolatileFunctionAllowing(expr, guardedScalarLift)
 	}
-	return containsVolatileFunctionAllowing(expr, allow)
+	return containsVolatileFunctionAllowing(expr, strictVolatility)
 }
 
-func containsVolatileFunctionAllowing(expr *plan.Expr, allow volatileAllowance) bool {
+func containsVolatileFunctionAllowing(expr *plan.Expr, policy volatilityPolicy) bool {
 	if expr == nil {
 		return true
 	}
@@ -1313,23 +1309,28 @@ func containsVolatileFunctionAllowing(expr *plan.Expr, allow volatileAllowance) 
 		overloadID := exprImpl.F.Func.Obj & function.DistinctMask
 		overload, ok := function.GetFunctionByIdWithoutError(overloadID)
 		stablePolicy := false
-		if ok && allow&allowTemporalIntegerPolicy != 0 && isTemporalIntegerPolicyCast(expr) {
+		if ok && policy == guardedScalarLift && isTemporalIntegerPolicyCast(expr) {
 			unstable, known := function.GetFunctionValueUnstableByID(overloadID)
 			stablePolicy = known && !unstable && !overload.HasRowScopedDiagnostics() && !overload.IsRealTimeRelated()
-		} else if ok && allow&allowEnumSetLabelDisplay != 0 && validMySQLSpecialDisplayCall(exprImpl.F) {
+		} else if ok && (policy == guardedScalarLift || policy == rowOrderingLabel) && validMySQLSpecialDisplayCall(exprImpl.F) {
 			// The ENUM/SET label display of an operand under its own
 			// declaration maps every ordinal the type admits to its label,
 			// with no session input, clock or diagnostic (#35440). Its legacy
 			// real-time flag keeps folding and cross-execution reuse off;
-			// this lift only moves the call within one execution.
+			// both rewrites operate within one execution.
 			unstable, known := function.GetFunctionValueUnstableByID(overloadID)
 			stablePolicy = known && !unstable && !overload.HasRowScopedDiagnostics()
 		}
 		if !ok || (overload.CannotFold() && !stablePolicy) || function.IsTemporalTextDiagnosticCall(expr) {
 			return true
 		}
+		// Some external calls (e.g. llm_chat) have no volatility flag.
+		// Require positive proof for every other call in a newly admitted row.
+		if policy == rowOrderingLabel && !stablePolicy && !isProvenPureScalarFunction(exprImpl.F) {
+			return true
+		}
 		for _, arg := range exprImpl.F.Args {
-			if containsVolatileFunctionAllowing(arg, allow) {
+			if containsVolatileFunctionAllowing(arg, policy) {
 				return true
 			}
 		}
@@ -1338,27 +1339,27 @@ func containsVolatileFunctionAllowing(expr *plan.Expr, allow volatileAllowance) 
 			return true
 		}
 		for _, item := range exprImpl.List.List {
-			if containsVolatileFunctionAllowing(item, allow) {
+			if containsVolatileFunctionAllowing(item, policy) {
 				return true
 			}
 		}
 	case *plan.Expr_W:
 		window := exprImpl.W
-		if window == nil || containsVolatileFunctionAllowing(window.WindowFunc, allow) {
+		if window == nil || containsVolatileFunctionAllowing(window.WindowFunc, policy) {
 			return true
 		}
 		for _, expr := range window.PartitionBy {
-			if containsVolatileFunctionAllowing(expr, allow) {
+			if containsVolatileFunctionAllowing(expr, policy) {
 				return true
 			}
 		}
 		for _, orderBy := range window.OrderBy {
-			if containsVolatileFunctionAllowing(orderBy.GetExpr(), allow) {
+			if containsVolatileFunctionAllowing(orderBy.GetExpr(), policy) {
 				return true
 			}
 		}
 		for _, bound := range []*plan.FrameBound{window.GetFrame().GetStart(), window.GetFrame().GetEnd()} {
-			if value := bound.GetVal(); value != nil && containsVolatileFunctionAllowing(value, allow) {
+			if value := bound.GetVal(); value != nil && containsVolatileFunctionAllowing(value, policy) {
 				return true
 			}
 		}
