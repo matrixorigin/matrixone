@@ -1990,61 +1990,64 @@ func readsEnumSetOrdinalAsText(expr *plan.Expr, numericConsumer bool) bool {
 }
 
 // shareRowFieldOperands makes the strict and the equality comparison of one
-// field evaluate their largest common expressions once. It runs after binding,
-// so the implicit conversions of the comparison, which can issue a warning per
-// evaluation, are shared as well. Only the collation helpers around ENUM text
-// differ between the two; they issue no diagnostics.
+// field evaluate each computed operand once. It runs after binding, so the
+// implicit conversions of the comparison, which can issue a warning per
+// evaluation, are shared as well.
+//
+// Only corresponding whole operands are paired. An equal expression elsewhere,
+// such as in a branch of IF, can hold values for a subset of the rows.
 func (builder *QueryBuilder) shareRowFieldOperands(strict, equal *plan.Expr) error {
-	var computed []*plan.Expr
-	var collect func(expr *plan.Expr)
-	collect = func(expr *plan.Expr) {
-		if fn := expr.GetF(); fn != nil {
-			computed = append(computed, expr)
-			for _, arg := range fn.Args {
-				collect(arg)
-			}
-		}
+	strictOperands, equalOperands := comparisonOperandSlots(strict), comparisonOperandSlots(equal)
+	if len(strictOperands) != 2 || len(equalOperands) != 2 {
+		return moerr.NewNYI(builder.GetContext(),
+			"volatile row ordering comparison requires single evaluation")
 	}
-	collect(strict)
-
-	var share func(expr *plan.Expr) error
-	share = func(expr *plan.Expr) error {
-		fn := expr.GetF()
-		if fn == nil || expr.AuxId < 0 {
-			return nil
+	for i := range strictOperands {
+		left, right := *strictOperands[i], *equalOperands[i]
+		// An ENUM column compared with a literal reads its label in the strict
+		// comparison and its ordinal in the equality, with nothing to share.
+		if left.GetF() == nil || right.GetF() == nil {
+			continue
 		}
-		for _, candidate := range computed {
-			// A candidate shared before has its memo ID, which is not part of
-			// the comparison.
-			id := candidate.AuxId
-			candidate.AuxId = 0
-			same := exprStructuralEqual(candidate, expr)
-			candidate.AuxId = id
-			if !same {
-				continue
-			}
-			if id >= 0 {
-				var err error
-				if id, err = (&baseBinder{builder: builder, sysCtx: builder.GetContext()}).allocateVolatileExprMemoID(); err != nil {
-					return err
-				}
-				candidate.AuxId = id
-			}
-			expr.AuxId = id
-			return nil
-		}
-		if fn.Func.GetObjName() == "cast" {
+		if !exprStructuralEqual(left, right) {
 			return moerr.NewNYI(builder.GetContext(),
 				"volatile row ordering comparison requires single evaluation")
 		}
-		for _, arg := range fn.Args {
-			if err := share(arg); err != nil {
-				return err
-			}
+		if left.AuxId < 0 {
+			continue
 		}
+		id, err := (&baseBinder{builder: builder, sysCtx: builder.GetContext()}).allocateVolatileExprMemoID()
+		if err != nil {
+			return err
+		}
+		for _, slot := range []**plan.Expr{strictOperands[i], equalOperands[i]} {
+			memo := **slot
+			memo.AuxId = id
+			*slot = &memo
+		}
+	}
+	return nil
+}
+
+// comparisonOperandSlots returns the operands of a bound comparison, below the
+// helpers that compare ENUM text by collation. The helpers evaluate their
+// arguments for every row and issue no diagnostics.
+func comparisonOperandSlots(comparison *plan.Expr) []**plan.Expr {
+	fn := comparison.GetF()
+	if fn == nil || len(fn.Args) != 2 {
 		return nil
 	}
-	return share(equal)
+	if compare := fn.Args[0].GetF(); compare != nil && compare.Func.GetObjName() == "_enum_general_ci_compare" {
+		fn = compare
+	}
+	slots := make([]**plan.Expr, len(fn.Args))
+	for i := range fn.Args {
+		slots[i] = &fn.Args[i]
+		if key := fn.Args[i].GetF(); key != nil && key.Func.GetObjName() == "_enum_general_ci_key" {
+			slots[i] = &key.Args[0]
+		}
+	}
+	return slots
 }
 
 func (builder *QueryBuilder) generateRowComparisonWithSource(

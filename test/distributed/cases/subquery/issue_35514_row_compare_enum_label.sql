@@ -44,6 +44,11 @@ select id, (e, id) < (select '9', 2) as enum_text_lt, (e, id) < (select t.e, 2) 
        (length(e), e) < (select 1, 2) as enum_number_lt
 from t order by id;
 
+-- The right operand also occurs in a branch computed for some rows only.
+select id, (if(concat(e, '') = '1', length(e), 1), 0) < (select length(t.e), 1) as branch_enum,
+       (case when concat(s, '') = 'b' then length(s) else 1 end, 0) < (select length(t.s), 1) as branch_set
+from t order by id;
+
 -- A volatile sibling still prevents repeated evaluation.
 select (concat(e, rand()), id) < (select '9', 2) from t;
 drop database issue_35514_row_compare;

@@ -62,6 +62,15 @@ from t order by id;
 3  ¦  null  ¦  null  ¦  null  𝄀
 4  ¦  0  ¦  0  ¦  0  𝄀
 5  ¦  1  ¦  0  ¦  1
+select id, (if(concat(e, '') = '1', length(e), 1), 0) < (select length(t.e), 1) as branch_enum,
+(case when concat(s, '') = 'b' then length(s) else 1 end, 0) < (select length(t.s), 1) as branch_set
+from t order by id;
+➤ id[4,32,0]  ¦  branch_enum[-6,8,0]  ¦  branch_set[-6,8,0]  𝄀
+1  ¦  1  ¦  1  𝄀
+2  ¦  1  ¦  1  𝄀
+3  ¦  null  ¦  null  𝄀
+4  ¦  1  ¦  1  𝄀
+5  ¦  0  ¦  0
 select (concat(e, rand()), id) < (select '9', 2) from t;
 volatile row ordering comparison requires single evaluation is not yet implemented
 drop database issue_35514_row_compare;

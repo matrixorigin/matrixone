@@ -242,6 +242,10 @@ func TestRowOrderingLabelSharesImplicitConversions(t *testing.T) {
 		"select (9.0, 0) < (select concat(t.val, 'x'), 1) from " + table + " t",
 		"select (concat(val, 'x'), 0) >= (select 9.0, 1) from " + table,
 		"select (concat(val, 'x'), length(val), 0) < (select 9.0, 0, 1) from " + table,
+		// The right operand also occurs in a branch of the left one, which
+		// only computes it for the selected rows.
+		"select (if(concat(val, '') = '1', length(val), 1), 0) < (select length(t.val), 1) from " + table + " t",
+		"select (case when id = 1 then concat(val, '') else '1' end, 0) >= (select concat(t.val, ''), 1) from " + table + " t",
 	} {
 		ctx := enumNumericMockContext(t, planpb.Type{Id: int32(types.T_int32)}, enumType)
 		memos := make(map[int32]int)
@@ -249,6 +253,7 @@ func TestRowOrderingLabelSharesImplicitConversions(t *testing.T) {
 		var visit func(expr *Expr, shared bool)
 		visit = func(expr *Expr, shared bool) {
 			if expr.AuxId < 0 {
+				require.False(t, shared, "a memo below another expression's memo can cover fewer rows: %s", sql)
 				memos[expr.AuxId]++
 				shared = true
 			}

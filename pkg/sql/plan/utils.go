@@ -2256,8 +2256,6 @@ func unwindTupleComparison(
 	}
 
 	if share != nil {
-		// The equality still refers to the caller's expressions.
-		eqExpr = DeepCopyExpr(eqExpr)
 		if err = share(expr, eqExpr); err != nil {
 			return nil, err
 		}
