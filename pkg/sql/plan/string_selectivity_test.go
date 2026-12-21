@@ -195,9 +195,29 @@ func TestStringSelectivityFromMinMax(t *testing.T) {
 			require.LessOrEqual(t, got, want[1])
 		})
 	}
+	// The minimum and the maximum keep the same 6 bytes, prefix. A bound with
+	// that prefix may be anywhere among the values, so it keeps the guess.
+	split := stringColumn{values: twoPrefixes(), overlap: -1}
+	require.Equal(t, defaultStringRangeSelectivity, split.selectivity(t, "< prefix5"))
+	require.Equal(t, defaultLikeSelectivity, split.selectivity(t, "like prefix1%"))
+	require.Equal(t, defaultStringRangeSelectivity, split.selectivity(t, "> prefix99"))
+	require.Equal(t, minStringRangeSelectivity, split.selectivity(t, "> prefixa"), "above the maximum")
+	require.Equal(t, minStringRangeSelectivity, split.selectivity(t, "< prefix"), "below the minimum")
+}
+
+// twoPrefixes has as many values prefix1 as prefix9.
+func twoPrefixes() []string {
+	values := make([]string, 10000)
+	for i := range values {
+		values[i] = []string{"prefix1", "prefix9"}[i%2]
+	}
+	return values
 }
 
 func TestStringSelectivityFromHistogram(t *testing.T) {
+	split := stringColumn{values: twoPrefixes(), overlap: 0.1}
+	require.InDelta(t, 0.5, split.selectivity(t, "< prefix5"), 0.02)
+	require.InDelta(t, 0.5, split.selectivity(t, "like prefix1%"), 0.02)
 	column := stringColumn{values: numberedNames(9999), overlap: 0.1}
 	require.InDelta(t, 0.555, column.selectivity(t, "> n5"), 0.02)
 	require.InDelta(t, 0.111, column.selectivity(t, "like n2%"), 0.02)
