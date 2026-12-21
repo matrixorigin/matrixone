@@ -197,6 +197,7 @@ func rowRange(from, to int) []int64 {
 // count in the pool's memory until they are freed.
 func TestStageSmallWritesKeepsLargeAndClosedOut(t *testing.T) {
 	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
 	proc := testutil.NewProcessWithMPool(t, "", mp)
 	defer proc.Free()
 	arg := stagingShuffle(t, 8, proc)
@@ -242,6 +243,7 @@ func TestStageSmallWritesKeepsLargeAndClosedOut(t *testing.T) {
 // that goes to other buckets only.
 func TestStageOfClosedBucketIsFreedBeforeNextWrite(t *testing.T) {
 	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
 	proc := testutil.NewProcessWithMPool(t, "", mp)
 	defer proc.Free()
 	arg := stagingShuffle(t, 8, proc)
@@ -309,6 +311,7 @@ func TestStagedShuffleKeepsConstantColumnsShared(t *testing.T) {
 // A stage is allocated once and reused across fills.
 func TestStageReusesItsStorage(t *testing.T) {
 	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
 	proc := testutil.NewProcessWithMPool(t, "", mp)
 	defer proc.Free()
 	arg := stagingShuffle(t, 32, proc)
@@ -343,6 +346,7 @@ func TestStageReusesItsStorage(t *testing.T) {
 // closes, as a wait for pool space can end because of that close.
 func TestPendingStageOfClosedBucketIsDropped(t *testing.T) {
 	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
 	proc := testutil.NewProcessWithMPool(t, "", mp)
 	defer proc.Free()
 	arg := stagingShuffle(t, 8, proc)
@@ -394,6 +398,7 @@ func producerWaitsForSpace() bool {
 func TestClosingBucketDuringStageWaitKeepsOtherBuckets(t *testing.T) {
 	const bucketNum = 8
 	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
 	pool := NewShufflePool(bucketNum, bucketNum, false)
 	full := keysForBucket(1, bucketNum, objectio.BlockMaxRows)
 	other := keysForBucket(2, bucketNum, 1)
@@ -466,6 +471,7 @@ func TestClosingBucketDuringStageWaitKeepsOtherBuckets(t *testing.T) {
 // bucket lock it saves.
 func TestStageSkipsWideBatches(t *testing.T) {
 	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
 	proc := testutil.NewProcessWithMPool(t, "", mp)
 	defer proc.Free()
 	arg := stagingShuffle(t, 32, proc)
@@ -488,6 +494,7 @@ func TestStageSkipsWideBatches(t *testing.T) {
 // again.
 func TestStagesAreScannedOnlyWhenOneFills(t *testing.T) {
 	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
 	proc := testutil.NewProcessWithMPool(t, "", mp)
 	defer proc.Free()
 	arg := stagingShuffle(t, 8, proc)
@@ -547,6 +554,7 @@ func TestStagesAreScannedOnlyWhenOneFills(t *testing.T) {
 // so a NULL row with a stale descriptor is never read.
 func TestStageAdmitsFixedWidthOnly(t *testing.T) {
 	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
 	proc := testutil.NewProcessWithMPool(t, "", mp)
 	defer proc.Free()
 	arg := stagingShuffle(t, 8, proc)
