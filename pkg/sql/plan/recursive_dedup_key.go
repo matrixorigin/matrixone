@@ -36,7 +36,9 @@ import (
 //
 // A round joins only the rows the round before kept, so the first row of a
 // (src, dst) pair has the fewest hops. Which of several rows of one round is
-// kept is not defined. The recursion ends when a round finds no new key.
+// kept is not defined. The recursion ends when a round finds no new key, and
+// cte_max_recursion_depth does not limit it: the lowering must build keys that
+// take finitely many values.
 
 // recursiveDedupKeys checks the DedupKeys of a recursive CTE of columns
 // columns and returns the positions its RECURSIVE_CTE node carries.
