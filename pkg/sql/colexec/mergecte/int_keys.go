@@ -25,17 +25,19 @@ import (
 // different states. NULL is not in the table; seenNull tells whether it came.
 type intKeys struct {
 	set      *stateSet[uint64]
+	scratch  scratch
 	seenNull bool
 	// notNull is 1 or 0 for each row of a batch without or with NULL.
 	notNull []int64
 }
 
 func newIntKeys(proc *process.Process, ctr *container) (*intKeys, error) {
-	set, err := newStateSet(ctr.newIntTable(proc), ctr.dedupWorkers, ctr.splitRows)
+	sc := ctr.newScratch(proc)
+	set, err := newStateSet(ctr.newIntTable(proc), sc, ctr.dedupWorkers, ctr.splitRows)
 	if err != nil {
 		return nil, err
 	}
-	return &intKeys{set: set}, nil
+	return &intKeys{set: set, scratch: sc}, nil
 }
 
 // insert adds the n rows of vecs from start and marks the new ones in inserted.
@@ -50,8 +52,8 @@ func (k *intKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.B
 	}
 	var take []int64
 	if !vec.IsConst() && vec.GetNulls().Any() {
-		if len(k.notNull) < n {
-			k.notNull = make([]int64, n)
+		if err := growScratch(k.scratch, &k.notNull, n); err != nil {
+			return err
 		}
 		take = k.notNull[:n]
 		nulls := vec.GetNulls()
@@ -106,4 +108,7 @@ func copyValues[T uint8 | uint16 | uint32 | uint64](dst []uint64, values []T, co
 
 func (k *intKeys) size() int64 { return k.set.size() }
 
-func (k *intKeys) free() { k.set.free() }
+func (k *intKeys) free() {
+	k.set.free()
+	freeScratch(k.scratch, &k.notNull)
+}

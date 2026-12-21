@@ -43,6 +43,7 @@ type packedKeys struct {
 	// nulls holds the keys with a NULL, created with the first of them.
 	nulls    stateTable[[3]uint64]
 	newTable func() (stateTable[[3]uint64], error)
+	scratch  scratch
 	// 1 or 0 for each row of a batch with or without a NULL.
 	hasNull []int64
 	noNull  []int64
@@ -69,9 +70,9 @@ func usePackedKeys(vecs []*vector.Vector) bool {
 }
 
 func newPackedKeys(proc *process.Process, ctr *container) (*packedKeys, error) {
-	k := &packedKeys{newTable: ctr.newStringTable(proc)}
+	k := &packedKeys{newTable: ctr.newStringTable(proc), scratch: ctr.newScratch(proc)}
 	var err error
-	if k.set, err = newStateSet(k.newTable, ctr.dedupWorkers, ctr.splitRows); err != nil {
+	if k.set, err = newStateSet(k.newTable, k.scratch, ctr.dedupWorkers, ctr.splitRows); err != nil {
 		return nil, err
 	}
 	return k, nil
@@ -79,9 +80,11 @@ func newPackedKeys(proc *process.Process, ctr *container) (*packedKeys, error) {
 
 // insert adds the n rows of vecs from start and marks the new ones in inserted.
 func (k *packedKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
-	if len(k.hasNull) < n {
-		k.hasNull = make([]int64, n)
-		k.noNull = make([]int64, n)
+	if err := growScratch(k.scratch, &k.hasNull, n); err != nil {
+		return err
+	}
+	if err := growScratch(k.scratch, &k.noNull, n); err != nil {
+		return err
 	}
 	withNull := k.findNulls(vecs, start, n)
 	var take []int64
@@ -264,6 +267,8 @@ func (k *packedKeys) size() int64 {
 
 func (k *packedKeys) free() {
 	k.set.free()
+	freeScratch(k.scratch, &k.hasNull)
+	freeScratch(k.scratch, &k.noNull)
 	if k.nulls != nil {
 		k.nulls.free()
 	}

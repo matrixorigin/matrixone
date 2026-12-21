@@ -256,6 +256,11 @@ func (ctr *container) newStringTable(proc *process.Process) func() (stateTable[[
 	}
 }
 
+// newScratch returns the allocator of buffers that grow with the batches.
+func (ctr *container) newScratch(proc *process.Process) scratch {
+	return scratch{mp: proc.Mp(), allocation: &ctr.allocation}
+}
+
 // newIntTable returns a function that creates tables of 64-bit states,
 // charged to the operator.
 func (ctr *container) newIntTable(proc *process.Process) func() (stateTable[uint64], error) {

@@ -31,7 +31,7 @@ type rowKeys struct {
 }
 
 func newRowKeys(proc *process.Process, ctr *container) (*rowKeys, error) {
-	set, err := newStateSet(ctr.newStringTable(proc), ctr.dedupWorkers, ctr.splitRows)
+	set, err := newStateSet(ctr.newStringTable(proc), ctr.newScratch(proc), ctr.dedupWorkers, ctr.splitRows)
 	if err != nil {
 		return nil, err
 	}
@@ -41,6 +41,8 @@ func newRowKeys(proc *process.Process, ctr *container) (*rowKeys, error) {
 
 // insert adds the n rows of vecs from start and marks the new ones in inserted.
 func (k *rowKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
+	// A hasher has no scratch until its worker hashes, which a worker but
+	// the first does only once the set has split.
 	for len(k.hashers) < k.set.workers {
 		k.hashers = append(k.hashers, k.newHasher())
 	}

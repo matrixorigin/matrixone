@@ -16,7 +16,10 @@ package mergecte
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 )
 
 // state is the hash state of a key: 192 bits for the table of strings, 64
@@ -107,7 +110,7 @@ func stateWord[S state](s *S) uint64 {
 // take, and marks the new ones in inserted, at start + their index.
 func insertNew[S state](table stateTable[S], states []S, take []int64, values []uint64, start int, inserted *bitmap.Bitmap) error {
 	next := table.cardinality()
-	if err := table.insert(take, states, values); err != nil {
+	if err := insertChunks(table, take, states, values); err != nil {
 		return err
 	}
 	// Within the rows, a new key gets the next number.
@@ -115,6 +118,46 @@ func insertNew[S state](table stateTable[S], states []S, take []int64, values []
 		if (take == nil || take[i] != 0) && value > next {
 			next++
 			inserted.Add(uint64(start + i))
+		}
+	}
+	return nil
+}
+
+// scratch allocates the buffers that grow with the batches, charged to the
+// operator as its tables are.
+type scratch struct {
+	mp         *mpool.MPool
+	allocation *colexec.SetOperationAllocation
+}
+
+// growScratch makes *s at least n long.
+func growScratch[T any](sc scratch, s *[]T, n int) error {
+	next, err := colexec.GrowSetOperationSlice(*s, n, sc.mp, sc.allocation)
+	if err != nil {
+		return err
+	}
+	*s = next
+	return nil
+}
+
+func freeScratch[T any](sc scratch, s *[]T) {
+	if cap(*s) > 0 {
+		mpool.FreeSlice(sc.mp, *s)
+	}
+	*s = nil
+}
+
+// insertChunks inserts states as table.insert does, UnitLimit at a time, so
+// that a table grows for the new keys of a batch and not for its rows.
+func insertChunks[S state](table stateTable[S], take []int64, states []S, values []uint64) error {
+	for i := 0; i < len(states); i += hashmap.UnitLimit {
+		end := min(len(states), i+hashmap.UnitLimit)
+		var chunk []int64
+		if take != nil {
+			chunk = take[i:end]
+		}
+		if err := table.insert(chunk, states[i:end], values[i:end]); err != nil {
+			return err
 		}
 	}
 	return nil

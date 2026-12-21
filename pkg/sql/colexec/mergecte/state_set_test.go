@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -110,6 +111,8 @@ func testSplitKeys(t *testing.T, oids []types.T, splitRows int) {
 // can a set whose split could not create its tables.
 func TestStateSetErrors(t *testing.T) {
 	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	sc := scratch{mp: mp, allocation: &colexec.SetOperationAllocation{}}
 	tables := 0
 	newTable := func() (stateTable[uint64], error) {
 		if tables++; tables == 3 {
@@ -130,13 +133,18 @@ func TestStateSetErrors(t *testing.T) {
 		return nil
 	}
 
-	set, err := newStateSet(newTable, 4, 1)
+	// The split fails: the one table goes on alone.
+	set, err := newStateSet(newTable, sc, 4, 1)
 	require.NoError(t, err)
-	require.Error(t, set.insert(8192, hash, nil, 0, &inserted))
+	require.NoError(t, set.insert(8192, hash, nil, 0, &inserted))
+	require.Len(t, set.tables, 1)
+	require.Equal(t, 1, set.workers)
+	require.Equal(t, 8192, inserted.Count())
 	set.free()
+	inserted.Clear()
 
 	tables = 10
-	set, err = newStateSet(newTable, 4, 1)
+	set, err = newStateSet(newTable, sc, 4, 1)
 	require.NoError(t, err)
 	require.NoError(t, set.insert(8192, hash, nil, 0, &inserted))
 	require.Len(t, set.tables, 4)
@@ -151,4 +159,40 @@ func TestStateSetErrors(t *testing.T) {
 	set.free()
 	inserted.Free()
 	require.Zero(t, mp.CurrNB())
+}
+
+// A batch of one key repeated grows no table: the rows are inserted in
+// chunks, so a table makes room for the new keys of a chunk, not for all rows
+// of the batch.
+func TestMergeCTEDistinctRepeatedRowsKeepTableSmall(t *testing.T) {
+	for _, oids := range [][]types.T{{types.T_int64}, {types.T_int64, types.T_int64}, {types.T_varchar}} {
+		t.Run(fmt.Sprint(oids), func(t *testing.T) {
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+			arg := NewArgument().WithNodeCnt(1).WithDistinct(true)
+			require.NoError(t, arg.Prepare(proc))
+			bat := batch.NewWithSize(len(oids))
+			for c, oid := range oids {
+				bat.Vecs[c] = vector.NewVec(oid.ToType(), proc.Mp())
+				for range 8192 {
+					if oid == types.T_varchar {
+						require.NoError(t, vector.AppendBytes(bat.Vecs[c], []byte("v"), false, proc.Mp()))
+					} else {
+						appendInteger(t, bat.Vecs[c], 7, false, proc.Mp())
+					}
+				}
+			}
+			bat.SetRowCount(8192)
+			require.NoError(t, arg.ctr.initHashTable(proc, bat.Vecs))
+			empty := arg.ctr.keys.size()
+			_, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat)
+			require.NoError(t, err)
+			require.Equal(t, 1, arg.ctr.bats[0].RowCount())
+			require.Equal(t, empty, arg.ctr.keys.size())
+			bat.Clean(proc.Mp())
+			arg.Free(proc, false, nil)
+			arg.Release()
+			proc.Free()
+			require.Zero(t, proc.Mp().CurrNB())
+		})
+	}
 }
