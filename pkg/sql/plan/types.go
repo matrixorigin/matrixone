@@ -1339,6 +1339,10 @@ type BindContext struct {
 	bindingByTag   map[int32]*Binding //rel_pos
 	bindingByTable map[string]*Binding
 	bindingByCol   map[string]*Binding
+	// recursiveRef is the binding of the recursive CTE's reference to itself
+	// when the FROM item of this context contains it. Its columns are not in
+	// bindingByCol; see bindingOfColumn.
+	recursiveRef *Binding
 	// outerUsingCols maps an unqualified column name to the ordered list of
 	// leaf tables whose values must be COALESCEd to produce the merged value.
 	// Only populated when the column has been merged through at least one

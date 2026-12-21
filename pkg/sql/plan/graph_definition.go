@@ -28,6 +28,7 @@ import (
 // element alias is a distinct identity even when aliases share a base table.
 type PropertyGraph struct {
 	allVertices []*GraphElementTable // declaration order, for MATCH (v)
+	allEdges    []*GraphEdgeTable    // declaration order, for MATCH ()-[e]->()
 	vertices    map[string][]*GraphElementTable
 	edges       map[string][]*GraphEdgeTable
 }
@@ -149,6 +150,7 @@ func bindPropertyGraphLookup(compiler CompilerContext, database string, decl *tr
 			return nil, err
 		}
 		edge := &GraphEdgeTable{GraphElementTable: *t, source: source, destination: destination}
+		g.allEdges = append(g.allEdges, edge)
 		for _, label := range d.Labels {
 			g.edges[string(label.Name)] = append(g.edges[string(label.Name)], edge)
 		}

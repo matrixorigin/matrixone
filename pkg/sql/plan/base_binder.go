@@ -977,7 +977,7 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		table = deferred.binding.table
 		col = deferred.binding.cols[colPos]
 	} else if len(table) == 0 {
-		if binding, ok := b.ctx.bindingByCol[col]; ok {
+		if binding, ok := b.ctx.bindingOfColumn(col); ok {
 			if binding != nil {
 				resolvedBinding = binding
 				relPos = binding.tag
@@ -3040,7 +3040,7 @@ func (b *baseBinder) numericColumnTypeInContext(
 	col := astExpr.ColName()
 	table := astExpr.TblName()
 	if table == "" {
-		if binding, ok := ctx.bindingByCol[col]; ok {
+		if binding, ok := ctx.bindingOfColumn(col); ok {
 			if binding == nil {
 				return Type{}, false, true
 			}

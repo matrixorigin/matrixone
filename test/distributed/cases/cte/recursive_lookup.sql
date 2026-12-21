@@ -6,11 +6,13 @@ create table reply(id bigint primary key, up bigint, kind varchar(10));
 create table edge(src bigint, dst bigint, w int, primary key(src, dst));
 create table child(parent bigint, id bigint) cluster by parent;
 create table name(id varchar(20) primary key, up varchar(20));
+create table vertex(id bigint primary key, kind int);
 insert into reply select result, if(result % 1000 = 0, null, result - 1), concat('k', result % 3) from generate_series(1, 120000) g;
 insert into edge select result, result * 7 % 120000, result % 5 from generate_series(1, 120000) g;
 insert into edge select result, result * 11 % 120000 + 120000, 9 from generate_series(1, 120000) g;
 insert into child select if(result % 10 = 0, null, result % 50000), result from generate_series(1, 120000) g;
 insert into name select concat('n', result), concat('n', result div 3) from generate_series(1, 120000) g;
+insert into vertex select result, result % 3 from generate_series(1, 50000) g;
 -- @regex("returnStr.*OK",true)
 select mo_ctl('dn', 'flush', 'recursive_lookup.reply');
 -- @regex("returnStr.*OK",true)
@@ -46,7 +48,15 @@ with recursive r(v, d) as (select 5, 0 union all select e.dst, r.d + 1 from r jo
 with recursive r(v, d) as (select 35, 0 union all select e.dst, r.d + 1 from r join edge e on e.src = r.v and e.dst > r.v where r.d < 6) select * from r order by d, v;
 -- UNION DISTINCT over a cycle, two lookups in one member, two recursive members
 with recursive r(v) as (select 5 union select e.dst from r join edge e on e.src = r.v and e.w < 9) select count(*), sum(v) from r;
+-- @regex("lookup join", true)
+explain phyplan with recursive r(v, d) as (select 5, 0 union all select t.up, r.d + 1 from r, edge e, reply t where e.src = r.v and t.id = e.dst and r.d < 4) select * from r;
 with recursive r(v, d) as (select 5, 0 union all select t.up, r.d + 1 from r, edge e, reply t where e.src = r.v and t.id = e.dst and r.d < 4) select * from r order by d, v;
+-- a recursion that starts from a whole table joins the tables before it
+with recursive r(v, d) as (select id, 0 from reply union all select t.up, r.d + 1 from r, edge e, reply t where e.src = r.v and t.id = e.dst and r.d < 2) select d, count(*), sum(v) from r group by d order by d;
+-- a small table on both ends of the lookup
+-- @regex("lookup join", true)
+explain phyplan with recursive r(v, d) as (select cast(5 as signed), 0 union all select b.id, r.d + 1 from r, vertex a, edge e, vertex b where a.id = r.v and a.kind > 0 and e.src = a.id and b.id = e.dst and r.d < 6) select * from r;
+with recursive r(v, d) as (select cast(5 as signed), 0 union all select b.id, r.d + 1 from r, vertex a, edge e, vertex b where a.id = r.v and a.kind > 0 and e.src = a.id and b.id = e.dst and r.d < 6) select * from r order by d, v;
 with recursive r(v, d) as (select 7, 0 union all select e.dst, r.d + 1 from r join edge e on e.src = r.v where r.d < 2 union all select c.id, r.d + 1 from r join child c on c.parent = r.v where r.d < 2) select * from r order by d, v;
 -- a first step with many keys, and more steps than lookups pay off for
 with recursive r(v, d) as (select id, 0 from reply union all select t.up, r.d + 1 from r join reply t on t.id = r.v where r.d < 3) select d, count(*), sum(v) from r group by d order by d;
