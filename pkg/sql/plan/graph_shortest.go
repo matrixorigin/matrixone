@@ -421,9 +421,11 @@ func (v *graphConditionValues) matchNumber() (tree.Expr, error) {
 	return graphInt(0), nil
 }
 
-func (v *graphConditionValues) pathLength(path string) (tree.Expr, error) {
+// pathLength ends the inspection: no search can take a condition on a path,
+// and the rewrite that places the condition checks the path.
+func (v *graphConditionValues) pathLength(string) (tree.Expr, error) {
 	v.other = true
-	return v.graphProbeValues.pathLength(path)
+	return nil, errGraphInspect
 }
 
 // rewriteStart rewrites a predicate over the scan alias of the start vertex of

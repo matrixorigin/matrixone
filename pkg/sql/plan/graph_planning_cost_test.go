@@ -283,17 +283,22 @@ func TestGraphShortestConditionReadsCopiesNothing(t *testing.T) {
 func TestGraphShortestConditionReadsSkipsMessages(t *testing.T) {
 	compiler := newGraphTestCompiler(t, graphEmployeeDDL)
 	payload := strings.Repeat("x", 1<<16)
-	stmt := parseGraphStatement(t, compiler, "select * from graph_table(org_graph match (a) where a.id > 0 or element_id('"+payload+"') = 1 columns (a.name))")
-	condition := firstGraphTable(t, stmt).Where.Expr
-	p := &graphPatternPlanner{domains: map[string]*graphVariableDomain{"a": {}}}
-	ctx := context.Background()
-	_, reads := p.conditionReads(ctx, condition)
-	require.Equal(t, graphReadsOther, reads)
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	p.conditionReads(ctx, condition)
-	runtime.ReadMemStats(&after)
-	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(len(payload)), "the message was built")
+	for _, c := range []struct{ name, where string }{
+		{"graph function", "a.id > 0 or element_id('" + payload + "') = 1"},
+		{"unknown path", "a.id > 0 or path_length(" + payload + ") = 1"},
+	} {
+		stmt := parseGraphStatement(t, compiler, "select * from graph_table(org_graph match (a) where "+c.where+" columns (a.name))")
+		condition := firstGraphTable(t, stmt).Where.Expr
+		p := &graphPatternPlanner{domains: map[string]*graphVariableDomain{"a": {}}}
+		ctx := context.Background()
+		_, reads := p.conditionReads(ctx, condition)
+		require.Equal(t, graphReadsOther, reads, c.name)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		p.conditionReads(ctx, condition)
+		runtime.ReadMemStats(&after)
+		require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(len(payload)), "the message was built: %s", c.name)
+	}
 }
 
 // A search takes a condition that reads no variable but gives another answer
@@ -318,10 +323,11 @@ func TestGraphShortestRunOnceConditionIsNotRewrittenTwice(t *testing.T) {
 	bytes(64, graph) // warm up
 	inGraph, inStart := bytes(4096, graph), bytes(4096, own)
 	t.Logf("%d bytes in the graph predicate, %d in the start's own", inGraph, inStart)
-	// The graph predicate is also read to find what it reads, a read that
-	// copies nothing and keeps no names, so it costs no more than the start's
-	// own predicate.
-	require.Less(t, inGraph, inStart+inStart/4, "%d bytes in the graph predicate, %d in the start's own", inGraph, inStart)
+	// The graph predicate is read to find what it reads, a read that copies
+	// nothing and keeps no names, and is not rewritten again to see whether
+	// the search takes it. The start's own predicate is: the graph predicate
+	// costs less than half of that.
+	require.Less(t, inGraph, inStart/2, "%d bytes in the graph predicate, %d in the start's own", inGraph, inStart)
 }
 
 // A start predicate that fails stops planning before the conditions of the
