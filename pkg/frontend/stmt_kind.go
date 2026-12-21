@@ -227,7 +227,7 @@ func statementCanBeExecutedInUncommittedTransaction(
 
 	switch st := stmt.(type) {
 	//ddl statement
-	case *tree.CreateTable, *tree.CreateIndex, *tree.CreateView, *tree.CreatePropertyGraph, *tree.AlterView, *tree.AlterTable,
+	case *tree.CreateTable, *tree.CreateIndex, *tree.CreateView, *tree.CreatePropertyGraph, *tree.AlterView,
 		*tree.CreateHiveCatalog, *tree.DropHiveCatalog, *tree.CreateIcebergCatalog, *tree.AlterIcebergCatalog, *tree.DropIcebergCatalog:
 		// CTAS is allowed in explicit transactions now because its internal
 		// INSERT ... SELECT is executed in the same txn as CREATE TABLE.
