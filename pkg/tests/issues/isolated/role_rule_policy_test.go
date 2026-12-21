@@ -230,6 +230,7 @@ func TestMandatoryRoleRulesAcrossConnections(t *testing.T) {
 		defer rows.Close()
 		require.True(t, rows.Next())
 		require.NoError(t, rows.Close())
+		require.NoError(t, rows.Err())
 	}()
 	showFields(reader, 1)
 
