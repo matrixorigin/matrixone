@@ -169,8 +169,20 @@ func TestStringSelectivityOfFewValues(t *testing.T) {
 	require.InDelta(t, 1.0/3, sampled.selectivity(t, "> PROMO TIN"), 1e-6)
 	// Without the sample nothing shows that a sixth has the prefix. The histogram
 	// of overlapping blocks must not make it look rare.
-	for _, overlap := range []float64{-1, 0.9} {
-		blind := stringColumn{values: values, overlap: overlap}
+	// Values that differ in their first 8 bytes give the histogram distinct
+	// boundaries.
+	distinct := make([]string, len(values))
+	for i, v := range values {
+		distinct[i] = fmt.Sprintf("%.5s%03d", v, i)
+	}
+	for _, blind := range []stringColumn{
+		{values: values, overlap: -1},
+		{values: distinct, overlap: 0.9},
+	} {
+		if blind.overlap >= 0 {
+			_, stats := blind.builder(t)
+			require.NotNil(t, stats.ShuffleRangeMap["v"])
+		}
 		require.Equal(t, defaultLikeSelectivity, blind.selectivity(t, "like PROMO%"))
 		require.GreaterOrEqual(t, blind.selectivity(t, "> PROMO TIN"), minStringPositionSelectivity)
 	}
@@ -228,7 +240,7 @@ func twoPrefixes() []string {
 
 func TestStringSelectivityFromHistogram(t *testing.T) {
 	// The minimum and the maximum keep the same 6 bytes, the histogram all 8.
-	var split []string
+	split := make([]string, 0, 10000)
 	for _, prefix := range []string{"prefix1", "prefix9"} {
 		for _, last := range "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmn" {
 			for range 100 {
