@@ -61,6 +61,7 @@ func (k *rowKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.B
 	if k.set.wide(n) && !k.set.settle(k.insertWide(vecs, start, n, inserted)) {
 		return nil
 	}
+	k.set.idle()
 	// The hasher takes at most UnitLimit rows at a time.
 	for i := 0; i < n; i += hashmap.UnitLimit {
 		m := min(n-i, hashmap.UnitLimit)

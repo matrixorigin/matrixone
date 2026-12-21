@@ -60,6 +60,7 @@ func (k *intKeys) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.B
 	if k.set.wide(n) && !k.set.settle(k.insertWide(vec, nulls, start, n, inserted)) {
 		return nil
 	}
+	k.set.idle()
 	for i := 0; i < n; i += hashmap.UnitLimit {
 		m := min(n-i, hashmap.UnitLimit)
 		var take []int64

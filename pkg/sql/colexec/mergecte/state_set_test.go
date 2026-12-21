@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -74,9 +75,14 @@ func testSplitKeys(t *testing.T, oids []types.T, splitRows int) {
 			for c, oid := range oids {
 				bat.Vecs[c] = vector.NewVec(oid.ToType(), proc.Mp())
 				for range rows {
-					// Few values, so that keys repeat within and across
-					// batches, and some NULLs.
-					v, null := rnd.Int63n(40), rnd.Intn(50) == 0
+					// Enough keys for the set to split, few enough that
+					// they repeat within and across batches, and some
+					// NULLs.
+					values := int64(3)
+					if c == 0 {
+						values = 3000
+					}
+					v, null := rnd.Int63n(values), rnd.Intn(50) == 0
 					if oid == types.T_varchar {
 						require.NoError(t, vector.AppendBytes(bat.Vecs[c], fmt.Appendf(nil, "v%d", v), null, proc.Mp()))
 					} else {
@@ -98,6 +104,9 @@ func testSplitKeys(t *testing.T, oids []types.T, splitRows int) {
 			bat.Clean(proc.Mp())
 		}
 		require.Equal(t, uint64(len(want)), keyCount(&arg.ctr))
+		if _, tables := setTables(arg.ctr.keys); splitRows == 1 {
+			require.Equal(t, 4, tables)
+		}
 		var got []string
 		for _, bat := range arg.ctr.bats {
 			for i := range bat.RowCount() {
@@ -167,13 +176,14 @@ func TestStateSetErrors(t *testing.T) {
 			set.free()
 		}
 	}()
-	news, err := insert(set, 300, hash)
+	// Enough keys on the one table to split it.
+	news, err := insert(set, 4096, hash)
 	require.NoError(t, err)
-	require.Equal(t, 300, news)
+	require.Equal(t, 4096, news)
 	// The split fails on its second table: the keys seen stay seen.
 	news, err = insert(set, 8192, hash)
 	require.NoError(t, err)
-	require.Equal(t, 8192-300, news)
+	require.Equal(t, 8192-4096, news)
 	require.Len(t, set.tables, 1)
 	require.Equal(t, 1, set.workers)
 	require.Equal(t, uint64(8192), set.tables[0].cardinality())
@@ -193,11 +203,11 @@ func TestStateSetErrors(t *testing.T) {
 	// The first batch after the split fails: back to the one table, whole.
 	set, err = newStateSet(newTable, sc, 4, 1000)
 	require.NoError(t, err)
-	_, err = insert(set, 300, hash)
+	_, err = insert(set, 4096, hash)
 	require.NoError(t, err)
 	news, err = insert(set, 8192, failOnce)
 	require.NoError(t, err)
-	require.Equal(t, 8192-300, news)
+	require.Equal(t, 8192-4096, news)
 	require.Len(t, set.tables, 1)
 	require.Nil(t, set.unsplit)
 	require.Nil(t, set.crew)
@@ -210,15 +220,17 @@ func TestStateSetErrors(t *testing.T) {
 	require.NoError(t, err)
 	released := 0
 	set.onHashAlone = func() bool { released++; return true }
-	news, err = insert(set, 4096, hash)
+	_, err = insert(set, 4096, hash)
 	require.NoError(t, err)
-	require.Equal(t, 4096, news)
+	news, err = insert(set, 6144, hash)
+	require.NoError(t, err)
+	require.Equal(t, 6144-4096, news)
 	require.Len(t, set.tables, 4)
 	require.Nil(t, set.unsplit)
 	failed = false
 	news, err = insert(set, 8192, failOnce)
 	require.NoError(t, err)
-	require.Equal(t, 8192-4096, news)
+	require.Equal(t, 8192-6144, news)
 	require.Len(t, set.tables, 4)
 	require.True(t, set.narrow)
 	require.Equal(t, 1, released)
@@ -236,10 +248,9 @@ func TestStateSetErrors(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 }
 
-// A batch of one key repeated grows no table, on one table or split: the
-// rows are inserted in chunks, so a table makes room for the new keys of a
-// chunk, not for all rows of the batch. The memory reported counts the
-// buffers of a split set too.
+// A batch of one key repeated grows no table: the rows are inserted in
+// chunks, so a table makes room for the new keys of a chunk, not for all rows
+// of the batch; and it is not split, however many rows come.
 func TestMergeCTEDistinctRepeatedRowsKeepTableSmall(t *testing.T) {
 	for _, oids := range [][]types.T{{types.T_int64}, {types.T_int64, types.T_int64}, {types.T_varchar}} {
 		for _, splitRows := range []int{1 << 20, 1} {
@@ -274,17 +285,14 @@ func TestMergeCTEDistinctRepeatedRowsKeepTableSmall(t *testing.T) {
 				require.Equal(t, 1, arg.ctr.bats[0].RowCount())
 				tableSize, tables := setTables(arg.ctr.keys)
 				require.Equal(t, int64(tables)*empty, tableSize)
-				if splitRows == 1 {
-					require.Equal(t, 4, tables)
-					require.Greater(t, arg.ctr.keys.size(), tableSize)
-				} else {
-					require.Equal(t, 1, tables)
-					var hashing int64
-					if keys, ok := arg.ctr.keys.(*rowKeys); ok {
-						hashing = keys.hashers[0].Size()
-					}
-					require.Equal(t, tableSize+hashing, arg.ctr.keys.size())
+				// One key never fills the cells of the tables a split
+				// would make, so the set stays on one table.
+				require.Equal(t, 1, tables)
+				var hashing int64
+				if keys, ok := arg.ctr.keys.(*rowKeys); ok {
+					hashing = keys.hashers[0].Size()
 				}
+				require.Equal(t, tableSize+hashing, arg.ctr.keys.size())
 				bat.Clean(proc.Mp())
 				arg.Free(proc, false, nil)
 				arg.Release()
@@ -323,11 +331,14 @@ func TestRowKeysHashAloneFreesHashers(t *testing.T) {
 	bat := batch.NewWithSize(1)
 	bat.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
 	for i := range 8192 {
-		require.NoError(t, vector.AppendBytes(bat.Vecs[0], fmt.Appendf(nil, "v%d", i%1000), false, proc.Mp()))
+		require.NoError(t, vector.AppendBytes(bat.Vecs[0], fmt.Appendf(nil, "v%d", i%5000), false, proc.Mp()))
 	}
 	bat.SetRowCount(8192)
-	_, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat)
-	require.NoError(t, err)
+	// The first batch fills the one table, the second splits it.
+	for range 2 {
+		_, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat)
+		require.NoError(t, err)
+	}
 	keys := arg.ctr.keys.(*rowKeys)
 	require.Len(t, keys.hashers, 4)
 	// The memory reported counts the workers' hashing scratch.
@@ -342,10 +353,10 @@ func TestRowKeysHashAloneFreesHashers(t *testing.T) {
 	require.Len(t, keys.hashers, 1)
 	require.Nil(t, hashers[1])
 	// Then every batch is hashed alone, and still deduplicated.
-	_, err = arg.ctr.addBatch(proc, arg.OpAnalyzer, bat)
+	_, err := arg.ctr.addBatch(proc, arg.OpAnalyzer, bat)
 	require.NoError(t, err)
 	require.Len(t, keys.hashers, 1)
-	require.Equal(t, uint64(1000), keyCount(&arg.ctr))
+	require.Equal(t, uint64(5000), keyCount(&arg.ctr))
 	bat.Clean(proc.Mp())
 	arg.Free(proc, false, nil)
 	arg.Release()
@@ -399,9 +410,19 @@ func TestStateSetPartialBatchRetries(t *testing.T) {
 			return nil
 		}
 	}
-	require.True(t, set.wide(8192))
-	require.False(t, set.settle(set.insertBatch(8192, hashFrom(0), nil, 0, &inserted)))
+	// The first batch fills the one table, the second splits it.
+	require.False(t, set.wide(8192))
+	hash0 := hashFrom(0)
+	for i := 0; i < 8192; i += 256 {
+		var states [256]uint64
+		require.NoError(t, hash0(0, i, i+256, states[:]))
+		require.NoError(t, set.insertChunk(states[:], nil, i, &inserted))
+	}
 	require.Equal(t, 8192, inserted.Count())
+	inserted.Clear()
+	require.True(t, set.wide(8192))
+	require.False(t, set.settle(set.insertBatch(8192, hash0, nil, 0, &inserted)))
+	require.Zero(t, inserted.Count())
 
 	// All keys new; the first split table takes two chunks, then fails.
 	inserted.Clear()
@@ -417,7 +438,8 @@ func TestStateSetPartialBatchRetries(t *testing.T) {
 		}
 	}
 	for j, row := range rowsOfFirst {
-		require.Equal(t, j < 2*256, inserted.Contains(uint64(row)), "row %d", row)
+		// A split table takes its rows a share of UnitLimit at a time.
+		require.Equal(t, j < 2*hashmap.UnitLimit/4, inserted.Contains(uint64(row)), "row %d", row)
 	}
 	hash := hashFrom(8192)
 	for i := 0; i < 8192; i += 256 {

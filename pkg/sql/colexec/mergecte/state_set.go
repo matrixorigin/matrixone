@@ -61,6 +61,8 @@ type hashRows[S state] func(w, from, to int, states []S) error
 // by the low bits. The rows of a key keep their order, so the first of them is
 // the one marked new, as on one table.
 type stateSet[S state] struct {
+	// emptySize is the memory of a new table.
+	emptySize int64
 	newTable  func() (stateTable[S], error)
 	scratch   scratch
 	tables    []stateTable[S]
@@ -72,7 +74,7 @@ type stateSet[S state] struct {
 	// hashAlone tells that hashing on several workers failed, and onHashAlone
 	// releases what those workers held for it and reports whether there was
 	// any. narrow tells that inserting on all workers failed, and onNarrow
-	// releases what the key set held for it. unsplit is the one table before
+	// releases what the key set held for batches on all workers. unsplit is the one table before
 	// the split, kept until the first batch is in the split tables.
 	hashAlone   bool
 	onHashAlone func() bool
@@ -121,6 +123,7 @@ func newStateSet[S state](
 		return nil, err
 	}
 	return &stateSet[S]{
+		emptySize: table.size(),
 		newTable:  newTable,
 		scratch:   sc,
 		tables:    []stateTable[S]{table},
@@ -136,8 +139,11 @@ func (s *stateSet[S]) wide(n int) bool {
 	if n < parallelRows || s.narrow {
 		return false
 	}
+	// The table must have grown to the cells of all the new tables, which
+	// start with a few cells each.
 	if len(s.tables) == 1 && s.workers > 1 && s.inserted >= s.splitRows &&
-		s.tables[0].cardinality() <= maxSplitKeys {
+		s.tables[0].cardinality() <= maxSplitKeys &&
+		s.tables[0].size() >= int64(s.workers)*s.emptySize {
 		if err := s.splitTables(n); err != nil {
 			// The one table is still whole: go on with it alone.
 			s.workers = 1
@@ -178,6 +184,17 @@ func (s *stateSet[S]) goNarrow() bool {
 	s.stopCrew()
 	s.freeScratch()
 	return freed
+}
+
+// idle frees the buffers of batches on all workers while batches come small:
+// the next large batch makes them again.
+func (s *stateSet[S]) idle() {
+	if len(s.tables) > 1 && cap(s.states) > 0 {
+		s.freeScratch()
+		if s.onNarrow != nil {
+			s.onNarrow()
+		}
+	}
 }
 
 // alone makes the set hash on one worker from now on, and releases what the
@@ -375,7 +392,9 @@ func (s *stateSet[S]) insertTable(p, n int) error {
 	table := s.tables[p]
 	next := table.cardinality()
 	values := s.splitValues[from:to]
-	done, err := insertChunks(table, nil, sorted, values)
+	// A table takes a share of UnitLimit rows at a time, so that together
+	// the tables make room for as many rows at once as one table would.
+	done, err := insertChunks(table, nil, sorted, values, hashmap.UnitLimit/len(s.tables))
 	news := 0
 	for i, value := range values[:done] {
 		if value > next {
