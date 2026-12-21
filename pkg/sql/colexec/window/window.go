@@ -58,6 +58,14 @@ var (
 	ewmKeySize = int(unsafe.Sizeof(ewm.KeyVal{}))
 )
 
+// The Go header sizes a kept OVER () total chunk is charged for: its batch,
+// and per column a vector plus the slot that points at it. They live here for
+// the same reason as the EWM factors above.
+const (
+	batchHeaderSize  = uint64(unsafe.Sizeof(batch.Batch{}))
+	vectorHeaderSize = uint64(unsafe.Sizeof(vector.Vector{}) + unsafe.Sizeof((*vector.Vector)(nil)))
+)
+
 // A Window call can spend a long time inside one frame evaluation, especially
 // for running frames whose aggregate work is quadratic in the partition size.
 // Keep the cancellation polling overhead bounded while still allowing KILL

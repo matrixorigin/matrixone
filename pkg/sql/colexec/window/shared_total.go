@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"sync"
-	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -180,8 +179,7 @@ type sharedInput struct {
 // totalChunkHeaders is the Go memory a kept copy of bat holds outside its
 // vectors' data, which the pool charges: the batch and its vector headers.
 func totalChunkHeaders(bat *batch.Batch) uint64 {
-	return uint64(unsafe.Sizeof(batch.Batch{})) +
-		uint64(len(bat.Vecs))*uint64(unsafe.Sizeof(vector.Vector{})+unsafe.Sizeof((*vector.Vector)(nil)))
+	return batchHeaderSize + uint64(len(bat.Vecs))*vectorHeaderSize
 }
 
 // appendTotalInput adds a child batch to this worker's partial aggregates and
