@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -182,7 +183,7 @@ func TestGraphExprRewriterLeavesInputUnchanged(t *testing.T) {
 		columns (a.name))`)
 	where := firstGraphTable(t, stmt).Where.Expr
 	before := tree.String(where, 0)
-	r := graphExprRewriter{variables: map[string]*graphVariableDomain{"a": {}}, values: testGraphValues{}}
+	r := graphExprRewriter{variables: map[string]*graphVariableDomain{"a": {}}, values: testGraphValues{}, aliases: map[string]bool{}}
 	rewritten, err := r.rewriteGraphExpr(where)
 	require.NoError(t, err)
 	require.Equal(t, before, tree.String(where, 0))
@@ -241,7 +242,8 @@ func TestGraphExprRewriterInspectLeavesInputUnchanged(t *testing.T) {
 	}{
 		{"case when a.name like 'A%' then a.id between 1 and 9 else exists (select 1 from t where t.c = a.id) end", ""},
 		{"not (a.id in (select c from t where t.c = a.id) or property_exists(a, name) or abs(a.id) + rand() > 0)", ""},
-		{"(a.id > 0 or (a.name = 'x' and element_id(a) = 1))", "graph function"},
+		// An inspection needs only to know that it failed, not the message.
+		{"(a.id > 0 or (a.name = 'x' and element_id(a) = 1))", "inspection failed"},
 		{"cast(a.id as signed) > 0 or (a.id in (select c from t where t.c = a.id) and path_length(p) > 2)", "unknown graph path variable"},
 		{"a.id between 1 and path_length(p) + a.id", "unknown graph path variable"},
 	} {
@@ -257,4 +259,29 @@ func TestGraphExprRewriterInspectLeavesInputUnchanged(t *testing.T) {
 		}
 		require.Equal(t, before, tree.String(where, 0), c.where)
 	}
+}
+
+// Only the name of a graph variable can shadow one, so a subquery block keeps
+// no other name, and the set of every alias exists only for the caller that
+// asks for it.
+func TestGraphExprRewriterHidesOnlyVariables(t *testing.T) {
+	r := graphExprRewriter{variables: map[string]*graphVariableDomain{"a": {}}}
+	scope := map[string]bool{}
+	r.enter(scope)
+	for i := 0; i < 64; i++ {
+		r.hide(scope, fmt.Sprintf("T%d", i))
+	}
+	require.Empty(t, scope)
+	require.Empty(t, r.shadowed)
+	require.Nil(t, r.aliases)
+	r.hide(scope, "A")
+	r.hide(scope, "a")
+	require.Equal(t, map[string]bool{"a": true}, scope)
+	require.Equal(t, map[string]int{"a": 1}, r.shadowed)
+	r.leave()
+	require.Empty(t, r.shadowed)
+
+	probe := graphExprRewriter{variables: r.variables, aliases: map[string]bool{}}
+	probe.hide(map[string]bool{}, "T1")
+	require.Equal(t, map[string]bool{"t1": true}, probe.aliases)
 }

@@ -278,6 +278,52 @@ func TestGraphShortestConditionReadsCopiesNothing(t *testing.T) {
 	require.Less(t, allocs, 16.0)
 }
 
+// A condition that cannot be placed on a start is found without formatting it
+// into an error message, however large it is.
+func TestGraphShortestConditionReadsSkipsMessages(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL)
+	payload := strings.Repeat("x", 1<<16)
+	stmt := parseGraphStatement(t, compiler, "select * from graph_table(org_graph match (a) where a.id > 0 or element_id('"+payload+"') = 1 columns (a.name))")
+	condition := firstGraphTable(t, stmt).Where.Expr
+	p := &graphPatternPlanner{domains: map[string]*graphVariableDomain{"a": {}}}
+	ctx := context.Background()
+	_, reads := p.conditionReads(ctx, condition)
+	require.Equal(t, graphReadsOther, reads)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	p.conditionReads(ctx, condition)
+	runtime.ReadMemStats(&after)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(len(payload)), "the message was built")
+}
+
+// A search takes a condition that reads no variable but gives another answer
+// each time without rewriting it a second time to see, so a wide subquery is
+// walked as often as on main.
+func TestGraphShortestRunOnceConditionIsNotRewrittenTwice(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL)
+	registerGraph(t, compiler, "create property graph vertices_only vertex tables (pgq_employee as v key (id) label person properties (id, name))")
+	bytes := func(n int, where string) uint64 {
+		var tables []string
+		for i := 0; i < n; i++ {
+			tables = append(tables, fmt.Sprintf("pgq_employee t%d", i))
+		}
+		sub := "exists (select 1 from " + strings.Join(tables, ", ") + ")"
+		sql := strings.ReplaceAll(where, "SUB", sub)
+		got, err := graphPlanBytes(t, compiler, sql, newGraphPlanBudget())
+		require.NoError(t, err)
+		return got
+	}
+	graph := "select * from graph_table(vertices_only match (a)->(a), any shortest (a)->+(a) where SUB columns (a.name as n))"
+	own := "select * from graph_table(vertices_only match (a)->(a), any shortest (a where SUB)->+(a) where 1 = 1 columns (a.name as n))"
+	bytes(64, graph) // warm up
+	inGraph, inStart := bytes(4096, graph), bytes(4096, own)
+	t.Logf("%d bytes in the graph predicate, %d in the start's own", inGraph, inStart)
+	// The graph predicate is also read to find what it reads, a read that
+	// copies nothing and keeps no names, so it costs no more than the start's
+	// own predicate.
+	require.Less(t, inGraph, inStart+inStart/4, "%d bytes in the graph predicate, %d in the start's own", inGraph, inStart)
+}
+
 // A start predicate that fails stops planning before the conditions of the
 // graph predicate are read, as on main.
 func TestGraphShortestEarlyErrorIsCheap(t *testing.T) {

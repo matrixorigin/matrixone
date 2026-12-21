@@ -235,6 +235,10 @@ func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 	byStart := make(map[string][]int)
 	var constants []int
 	var volatile []int // on no variable, and may give another answer each time
+	// once marks the conditions in volatile. A search takes one of them
+	// without rewriting it to see: it reads no variable, path or match, so
+	// its rewrite succeeds for every search.
+	var once []bool
 	// classify reads the conditions once, after the predicate of the first
 	// search has passed, which may reject the query before.
 	classified := false
@@ -243,6 +247,7 @@ func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 			return
 		}
 		classified = true
+		once = make([]bool, len(conditions))
 		for i, condition := range conditions {
 			switch variable, reads := p.conditionReads(ctx, condition); reads {
 			case graphReadsStart:
@@ -251,6 +256,7 @@ func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 				constants = append(constants, i)
 			case graphReadsNothingOnce:
 				volatile = append(volatile, i)
+				once[i] = true
 			}
 		}
 	}
@@ -301,11 +307,18 @@ func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 			if moved[i] {
 				continue
 			}
-			// An error means that the condition reads something else.
-			if taken, once, err := place(conditions[i]); err == nil && taken {
+			taken, readOnce := true, true
+			if !once[i] {
+				// An error means that the condition reads something else.
+				var err error
+				if taken, readOnce, err = place(conditions[i]); err != nil {
+					taken = false
+				}
+			}
+			if taken {
 				filter.taken = append(filter.taken, i)
-				moved[i] = once
-				took = took || once
+				moved[i] = readOnce
+				took = took || readOnce
 			}
 		}
 		if took && start != "" {
