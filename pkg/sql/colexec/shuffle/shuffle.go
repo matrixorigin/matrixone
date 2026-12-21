@@ -562,8 +562,10 @@ func (shuffle *Shuffle) initStages() {
 	shuffle.ctr.stageWriting = -1
 }
 
-// canStage reports whether rows of bat may be staged. A batch wider than
-// stageMaxColumns is written directly. A constant vector is
+// canStage reports whether rows of bat may be staged, in O(columns) and
+// without reading rows. A batch wider than stageMaxColumns is written
+// directly, and so is one with a varlen vector that has area storage or a
+// dictionary. A constant vector is
 // copied into a stage as rows sharing one value; copying those into the pool
 // would expand the shared value once per row. A batch with a selection is
 // not compacted. Both are written directly, as before staging.
@@ -575,39 +577,23 @@ func (shuffle *Shuffle) canStage(bat *batch.Batch) bool {
 		if vec == nil || vec.IsConst() {
 			return false
 		}
+		// Only a flat varlen vector without area storage is known to hold
+		// inline values alone; any other could need area storage in a stage,
+		// which would grow, and be kept or rebuilt, per column.
+		if vec.GetType().IsVarlen() && (vec.IsDict() || len(vec.GetArea()) > 0) {
+			return false
+		}
 	}
 	return true
 }
 
-// stageWriteSize returns the bytes rows of bat at sels, or its first rows
-// when sels is nil, take in a stage, or more than limit when they cannot be
-// staged. Only rows whose varlen values fit in their descriptors are staged:
-// a longer value needs area storage, which a stage would grow, and keep or
-// rebuild, per varlen column, costing more than the bucket lock it saves.
-func stageWriteSize(bat *batch.Batch, sels []int64, rows, limit int) int {
+// stageWriteSize returns the bytes rows of bat take in a stage. canStage has
+// already refused any batch whose varlen values could need area storage, so
+// a row takes exactly its descriptors and fixed-width values.
+func stageWriteSize(bat *batch.Batch, rows int) int {
 	size := 0
 	for _, vec := range bat.Vecs {
 		size += rows * vec.GetType().TypeSize()
-	}
-	if size > limit {
-		// Too large already: no need to look at its varlen values.
-		return size
-	}
-	for _, vec := range bat.Vecs {
-		// A flat varlen vector without area storage holds only inline values.
-		if !vec.GetType().IsVarlen() || !vec.IsDict() && len(vec.GetArea()) == 0 {
-			continue
-		}
-		for i := range rows {
-			row := i
-			if sels != nil {
-				row = int(sels[i])
-			}
-			// A NULL row's descriptor may be stale; the copy skips it too.
-			if !vec.IsNull(uint64(row)) && len(vec.GetBytesAt(row)) > types.VarlenaInlineSize {
-				return limit + 1
-			}
-		}
 	}
 	return size
 }
@@ -672,7 +658,7 @@ func (shuffle *Shuffle) stageRows(bucket int, bat *batch.Batch, sels []int64, pr
 	if rows >= stageWriteRows {
 		return false, nil
 	}
-	if limit := shuffle.ctr.stageWriteBytes; stageWriteSize(bat, sels, rows, limit) > limit {
+	if stageWriteSize(bat, rows) > shuffle.ctr.stageWriteBytes {
 		return false, nil
 	}
 	mp := proc.Mp()
