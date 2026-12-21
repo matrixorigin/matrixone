@@ -355,13 +355,13 @@ const (
 // Rewriting a condition that reads no variable, path or match fails for every
 // search or for none.
 func (p *graphPatternPlanner) conditionReads(ctx context.Context, e tree.Expr) (variable string, reads graphConditionReads) {
-	values := &graphConditionValues{graphProbeValues: graphProbeValues{ctx: ctx, paths: p.paths}, variables: make(map[string]bool)}
+	values := &graphConditionValues{graphProbeValues: graphProbeValues{ctx: ctx, paths: p.paths}}
 	r := graphExprRewriter{ctx: ctx, variables: p.domains, values: values}
-	if _, err := r.rewriteGraphExpr(e); err != nil || r.sawAggregate || r.sawWindow || values.other || len(values.variables) > 1 {
+	if err := r.inspectGraphExpr(e); err != nil || r.sawAggregate || r.sawWindow || values.other {
 		return "", graphReadsOther
 	}
-	for name := range values.variables {
-		return name, graphReadsStart
+	if values.variable != "" {
+		return values.variable, graphReadsStart
 	}
 	if r.sawSubquery || r.sawVolatile {
 		return "", graphReadsNothingOnce
@@ -369,24 +369,34 @@ func (p *graphPatternPlanner) conditionReads(ctx context.Context, e tree.Expr) (
 	return "", graphReadsNothing
 }
 
-// graphConditionValues records the graph variables an expression reads.
+// graphConditionValues records the graph variable an expression reads.
 type graphConditionValues struct {
 	graphProbeValues
-	variables map[string]bool
-	other     bool // a name that is no property reference, a path, or the match
+	variable string // the first graph variable it reads
+	// other is a name that is no property reference, a path, the match or a
+	// second graph variable.
+	other bool
+}
+
+func (v *graphConditionValues) read(variable string) {
+	if v.variable == "" {
+		v.variable = variable
+	} else if v.variable != variable {
+		v.other = true
+	}
 }
 
 func (v *graphConditionValues) property(name *tree.UnresolvedName) (tree.Expr, error) {
 	if name.Star || name.NumParts != 2 {
 		v.other = true
 	} else {
-		v.variables[graphVariableName(name)] = true
+		v.read(graphVariableName(name))
 	}
 	return name, nil
 }
 
 func (v *graphConditionValues) propertyExists(variable, _ string) (tree.Expr, error) {
-	v.variables[variable] = true
+	v.read(variable)
 	return graphBool(true), nil
 }
 

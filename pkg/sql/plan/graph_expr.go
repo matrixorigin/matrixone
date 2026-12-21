@@ -76,6 +76,9 @@ type graphExprRewriter struct {
 	shadow    []map[string]bool // table names of the enclosing subquery blocks
 	aliases   map[string]bool   // every table name any subquery block declares
 	reserved  map[string]bool   // column names the probe keeps free for SQL references
+	// inspect walks an expression in place to see what it reads: every node
+	// is put back as it was, also after an error.
+	inspect bool
 
 	// Constructs outside any subquery, which need the union of branches.
 	sawAggregate, sawWindow, sawMatchNumber bool
@@ -116,6 +119,14 @@ func (r *graphExprRewriter) rewriteGraphExpr(e tree.Expr) (tree.Expr, error) {
 		}
 	}
 	return rewritten, err
+}
+
+// inspectGraphExpr walks e in place, without the copy a rewrite takes, for
+// what the values and the rewriter's flags record. It leaves e unchanged.
+func (r *graphExprRewriter) inspectGraphExpr(e tree.Expr) error {
+	r.inspect = true
+	_, err := r.expr(e)
+	return err
 }
 
 // graphFunctions are the SQL/PGQ and vendor functions over graph elements,
@@ -174,7 +185,17 @@ func (r *graphExprRewriter) each(exprs []tree.Expr) error {
 	return nil
 }
 
+// expr rewrites e. When inspecting, it returns e itself, so that its parent
+// keeps it.
 func (r *graphExprRewriter) expr(e tree.Expr) (tree.Expr, error) {
+	rewritten, err := r.rewrite(e)
+	if r.inspect {
+		return e, err
+	}
+	return rewritten, err
+}
+
+func (r *graphExprRewriter) rewrite(e tree.Expr) (tree.Expr, error) {
 	var err error
 	switch v := e.(type) {
 	case nil:

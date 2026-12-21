@@ -191,3 +191,31 @@ func TestGraphExprRewriterLeavesInputUnchanged(t *testing.T) {
 	require.True(t, r.sawSubquery)
 	require.True(t, r.aliases["t"])
 }
+
+// An inspection walks the syntax tree itself, so it must put back every node,
+// also those the values replace and those above an error halfway.
+func TestGraphExprRewriterInspectLeavesInputUnchanged(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL)
+	for _, c := range []struct {
+		where string
+		err   string
+	}{
+		{"case when a.name like 'A%' then a.id between 1 and 9 else exists (select 1 from t where t.c = a.id) end", ""},
+		{"not (a.id in (select c from t where t.c = a.id) or property_exists(a, name) or abs(a.id) + rand() > 0)", ""},
+		{"(a.id > 0 or (a.name = 'x' and element_id(a) = 1))", "graph function"},
+		{"cast(a.id as signed) > 0 or (a.id in (select c from t where t.c = a.id) and path_length(p) > 2)", "unknown graph path variable"},
+		{"a.id between 1 and path_length(p) + a.id", "unknown graph path variable"},
+	} {
+		stmt := parseGraphStatement(t, compiler, "select * from graph_table(org_graph match (a) where "+c.where+" columns (a.name))")
+		where := firstGraphTable(t, stmt).Where.Expr
+		before := tree.String(where, 0)
+		r := graphExprRewriter{variables: map[string]*graphVariableDomain{"a": {}}, values: testGraphValues{}}
+		err := r.inspectGraphExpr(where)
+		if c.err == "" {
+			require.NoError(t, err, c.where)
+		} else {
+			require.ErrorContains(t, err, c.err, c.where)
+		}
+		require.Equal(t, before, tree.String(where, 0), c.where)
+	}
+}

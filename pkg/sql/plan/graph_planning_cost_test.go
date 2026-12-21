@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 	"strings"
@@ -258,9 +259,60 @@ func TestGraphShortestSharedStartKeepsConditions(t *testing.T) {
 	}
 }
 
+// Finding what a condition reads does not copy it: the search that takes it
+// copies it again, and a condition that stays copies nothing on main.
+func TestGraphShortestConditionReadsCopiesNothing(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL)
+	var names []string
+	for i := 0; i < 4096; i++ {
+		names = append(names, fmt.Sprintf("'x%d'", i))
+	}
+	stmt := parseGraphStatement(t, compiler, "select * from graph_table(org_graph match (a) where a.name in ("+strings.Join(names, ", ")+") columns (a.name))")
+	condition := firstGraphTable(t, stmt).Where.Expr
+	p := &graphPatternPlanner{domains: map[string]*graphVariableDomain{"a": {}}}
+	ctx := context.Background()
+	variable, reads := p.conditionReads(ctx, condition)
+	require.Equal(t, "a", variable)
+	require.Equal(t, graphReadsStart, reads)
+	allocs := testing.AllocsPerRun(10, func() { p.conditionReads(ctx, condition) })
+	require.Less(t, allocs, 16.0)
+}
+
+// A start predicate that fails stops planning before the conditions of the
+// graph predicate take any work beyond being read.
+func TestGraphShortestEarlyErrorIsCheap(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL, graphReportsDDL)
+	registerGraph(t, compiler, graphSplitDecl)
+	bytes := func(n int) uint64 {
+		var where []string
+		for i := 0; i < n; i++ {
+			where = append(where, fmt.Sprintf("a.name <> 'x%d'", i))
+		}
+		sql := "select * from graph_table(split_graph match any shortest (a where a.missing = 0)-[is reports_to]->*(b) where " +
+			strings.Join(where, " and ") + " columns (a.name as n))"
+		got, err := graphPlanBytes(t, compiler, sql, newGraphPlanBudget())
+		require.ErrorContains(t, err, "a.missing")
+		return got
+	}
+	bytes(64) // warm up
+	got := bytes(8192)
+	t.Logf("%d bytes for 8192 conditions", got)
+	require.Less(t, got, uint64(8192*256), "%d bytes for 8192 conditions", got)
+}
+
 func BenchmarkGraphShortestPlanning(b *testing.B) {
 	split := newGraphTestCompiler(b, graphEmployeeDDL, graphReportsDDL)
 	registerGraph(b, split, graphSplitDecl)
+	vertices := newGraphTestCompiler(b, graphEmployeeDDL)
+	registerGraph(b, vertices, "create property graph vertices_only vertex tables (pgq_employee as v key (id) label person properties (id, name))")
+	var written, shared, volatile []string
+	for i := 0; i < 8192; i++ {
+		written = append(written, fmt.Sprintf("a.name <> 'x%d'", i))
+		volatile = append(volatile, fmt.Sprintf("a.id + %d > rand()", i))
+	}
+	for i := 0; i < 1364; i++ {
+		shared = append(shared, "any shortest (a)->+(a)")
+	}
 	for _, c := range []struct {
 		name     string
 		compiler CompilerContext
@@ -270,6 +322,8 @@ func BenchmarkGraphShortestPlanning(b *testing.B) {
 		{"searches=64/conditions=256", split, graphShortestPaths(64, 256)},
 		{"searches=8/conditions=64", split, graphShortestPaths(8, 64)},
 		{"ordinary/balanced=8192", split, "select * from graph_table(split_graph match (a)-[is reports_to]->(b) where " + graphBalancedAnd(0, 8192) + " columns (a.name as n))"},
+		{"ordinary/written=8192", split, "select * from graph_table(split_graph match (a)-[is reports_to]->(b) where " + strings.Join(written, " and ") + " columns (a.name as n))"},
+		{"shared/searches=1364/conditions=8192", vertices, "select * from graph_table(vertices_only match " + strings.Join(shared, ", ") + " where " + strings.Join(volatile, " and ") + " columns (a.name as n))"},
 	} {
 		b.Run(c.name, func(b *testing.B) {
 			stmt, err := mysql.ParseOne(c.compiler.GetContext(), c.sql, 1)
