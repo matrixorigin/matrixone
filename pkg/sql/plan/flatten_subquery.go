@@ -973,7 +973,7 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 				if err != nil {
 					return 0, nil, err
 				}
-				newExpr, err := builder.generateRowComparisonWithProjects(subquery.Op, subquery.Child, projects, true)
+				newExpr, err := builder.generateRowComparisonWithProjects(subquery.Op, subquery.Child, projects, true, subCtx)
 				return nodeID, newExpr, err
 			}
 			retExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "case", []*plan.Expr{
@@ -1090,7 +1090,7 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		if subquery.Child != nil {
 			if finalizeProjection {
 				newExpr, err := builder.generateRowComparisonWithProjects(
-					subquery.Op, subquery.Child, postJoinProjections, true)
+					subquery.Op, subquery.Child, postJoinProjections, true, subCtx)
 				if err != nil {
 					return 0, nil, err
 				}
@@ -1111,7 +1111,7 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 			if err != nil {
 				return 0, nil, err
 			}
-			newExpr, err := builder.generateRowComparisonWithProjects(subquery.Op, subquery.Child, projects, true)
+			newExpr, err := builder.generateRowComparisonWithProjects(subquery.Op, subquery.Child, projects, true, subCtx)
 			return nodeID, newExpr, err
 		}
 
@@ -1922,7 +1922,7 @@ func (builder *QueryBuilder) generateRowComparison(op string, child *plan.Expr, 
 	for i := range projects {
 		projects[i] = getProjectExpr(i, ctx, strip)
 	}
-	return builder.generateRowComparisonWithSource(op, child, projects, guardVolatile, ctx)
+	return builder.generateRowComparisonWithSource(op, child, projects, guardVolatile, ctx, ctx)
 }
 
 func (builder *QueryBuilder) generateRowComparisonWithProjects(
@@ -1930,8 +1930,9 @@ func (builder *QueryBuilder) generateRowComparisonWithProjects(
 	child *plan.Expr,
 	projects []*plan.Expr,
 	guardVolatile bool,
+	subquery *BindContext,
 ) (*plan.Expr, error) {
-	return builder.generateRowComparisonWithSource(op, child, projects, guardVolatile, nil)
+	return builder.generateRowComparisonWithSource(op, child, projects, guardVolatile, nil, subquery)
 }
 
 // checkLabelRowFields admits a row whose fields before the last read an
@@ -1987,6 +1988,27 @@ func readsEnumSetOrdinalAsText(expr *plan.Expr, numericConsumer bool) bool {
 	return slices.ContainsFunc(args, func(arg *plan.Expr) bool {
 		return readsEnumSetOrdinalAsText(arg, numericConsumer)
 	})
+}
+
+// subqueryReadsEnumSetOrdinalAsText applies the check to the subquery's own
+// expressions, since the compared projects can be mere references to them. It
+// does not follow references into derived tables: such a column has the wrong
+// value for every consumer (#35439).
+func subqueryReadsEnumSetOrdinalAsText(ctx *BindContext) bool {
+	if ctx == nil {
+		return false
+	}
+	reads := func(expr *plan.Expr) bool {
+		return readsEnumSetOrdinalAsText(expr, true)
+	}
+	argumentReads := func(expr *plan.Expr) bool {
+		if window := expr.GetW(); window != nil {
+			expr = window.WindowFunc
+		}
+		return slices.ContainsFunc(expr.GetF().GetArgs(), reads)
+	}
+	return slices.ContainsFunc(ctx.results, reads) || slices.ContainsFunc(ctx.groups, reads) ||
+		slices.ContainsFunc(ctx.aggregates, argumentReads) || slices.ContainsFunc(ctx.windows, argumentReads)
 }
 
 // shareRowFieldOperands makes the strict and the equality comparison of one
@@ -2056,6 +2078,7 @@ func (builder *QueryBuilder) generateRowComparisonWithSource(
 	projects []*plan.Expr,
 	guardVolatile bool,
 	source *BindContext,
+	subquery *BindContext, // only inspected; nil if projects do not come from a subquery
 ) (*plan.Expr, error) {
 	bindComparison := func(left, right *plan.Expr) (*plan.Expr, error) {
 		args, err := rewriteEnumTextPredicate(builder.GetContext(), op, []*plan.Expr{left, right}, source)
@@ -2103,10 +2126,7 @@ func (builder *QueryBuilder) generateRowComparisonWithSource(
 				if err := builder.checkLabelRowFields(projects); err != nil {
 					return nil, err
 				}
-				// Projects can be references to the subquery's select list.
-				if source != nil && slices.ContainsFunc(source.results, func(result *plan.Expr) bool {
-					return readsEnumSetOrdinalAsText(result, true)
-				}) {
+				if subqueryReadsEnumSetOrdinalAsText(subquery) {
 					return nil, moerr.NewNYI(builder.GetContext(),
 						"row ordering comparison with an ENUM or SET ordinal inside a non-numeric expression")
 				}
@@ -4302,7 +4322,7 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAgg(
 			}
 			projects[i] = GetColExpr(aggExprs[aggregatePos].Typ, newAggTag, aggregatePos)
 		}
-		retExpr, err := builder.generateRowComparisonWithProjects(subquery.Op, subquery.Child, projects, true)
+		retExpr, err := builder.generateRowComparisonWithProjects(subquery.Op, subquery.Child, projects, true, subCtx)
 		return nodeID, retExpr, err
 	}
 

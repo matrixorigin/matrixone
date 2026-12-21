@@ -17,6 +17,7 @@ package plan
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -94,7 +95,7 @@ func TestRowOrderingAllowanceIsLabelDisplayOnly(t *testing.T) {
 		left := &Expr{Expr: &planpb.Expr_List{List: &planpb.ExprList{List: []*Expr{
 			makePlan2StringConstExprWithType("1"), makePlan2Int64ConstExprWithType(0),
 		}}}}
-		_, err := builder.generateRowComparisonWithProjects("<", left, []*Expr{field, makePlan2Int64ConstExprWithType(1)}, true)
+		_, err := builder.generateRowComparisonWithProjects("<", left, []*Expr{field, makePlan2Int64ConstExprWithType(1)}, true, nil)
 		if unsafe {
 			assert.ErrorContains(t, err, "volatile row ordering comparison", field)
 		} else {
@@ -207,7 +208,7 @@ func TestRowOrderingLabelRowRejectsOrdinalAsText(t *testing.T) {
 			"ordinal in arithmetic":        {[]*Expr{bind("length", label()), bind("+", castTo(column(), types.T_uint64), number(1))}, []*Expr{number(1), number(5)}, false},
 		} {
 			left := &Expr{Expr: &planpb.Expr_List{List: &planpb.ExprList{List: row.left}}}
-			_, err := builder.generateRowComparisonWithProjects("<", left, row.right, true)
+			_, err := builder.generateRowComparisonWithProjects("<", left, row.right, true, nil)
 			if row.rejected {
 				assert.ErrorContains(t, err, "ENUM or SET ordinal", "%s: %s", tc.display, name)
 			} else {
@@ -278,6 +279,44 @@ func TestRowOrderingLabelSharesImplicitConversions(t *testing.T) {
 		require.Zero(t, unshared, "a conversion outside the memo runs once per comparison: %s", sql)
 		for id, uses := range memos {
 			require.Equal(t, 2, uses, "memo %d: %s", id, sql)
+		}
+	}
+}
+
+// The compared projects of a subquery over a table are references to its own
+// select list, aggregates or groups. The ordinal check has to see those.
+func TestRowOrderingLabelRowRejectsOrdinalInSubquery(t *testing.T) {
+	const table = "constraint_test.single_idx_t"
+	for _, valType := range []planpb.Type{
+		{Id: int32(types.T_enum), Enumvalues: "1,9"},
+		{Id: int32(types.T_uint64), Enumvalues: "1,9"},
+	} {
+		build := func(sql string) error {
+			ctx := enumNumericMockContext(t, planpb.Type{Id: int32(types.T_int32)}, valType)
+			return buildEnumRowCompareQuery(t, ctx, sql)
+		}
+		probe := "select cast(concat(val, '0') as unsigned) from " + table
+		ctx := enumNumericMockContext(t, planpb.Type{Id: int32(types.T_int32)}, valType)
+		ordinal := !strings.Contains(buildPlanForEnumNumericQuery(t, ctx, probe).String(), "cast_index_to")
+		for _, sql := range []string{
+			"select (length(t.val), 0) > (select cast(concat(u.val, '0') as unsigned), 0 from %[1]s u where u.id = t.id) from %[1]s t",
+			"select (length(t.val), 0) > (select max(cast(concat(u.val, '0') as unsigned)), 0 from %[1]s u where u.id = t.id) from %[1]s t",
+			"select (length(t.val), 0) > (select max(cast(concat(u.val, '0') as unsigned)), 0 from %[1]s u) from %[1]s t",
+			"select (length(t.val), 0) > (select cast(concat(u.val, '0') as unsigned), 0 from %[1]s u limit 1) from %[1]s t",
+		} {
+			err := build(fmt.Sprintf(sql, table))
+			if ordinal {
+				assert.ErrorContains(t, err, "ENUM or SET ordinal", sql)
+			} else { // #35439 is fixed: both sides read the label
+				assert.NoError(t, err, sql)
+			}
+		}
+		for _, sql := range []string{
+			"select (length(t.val), 0) > (select cast(u.val as unsigned), 0 from %[1]s u where u.id = t.id) from %[1]s t",
+			"select (length(t.val), 0) > (select max(length(u.val)), 0 from %[1]s u where u.id = t.id) from %[1]s t",
+			"select (length(t.val), 0) > (select count(u.val), 0 from %[1]s u) from %[1]s t",
+		} {
+			assert.NoError(t, build(fmt.Sprintf(sql, table)), sql)
 		}
 	}
 }
