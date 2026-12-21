@@ -18,14 +18,16 @@ from generate_series(0, 599999) g;
 -- Keep the row count and NDV independent of flush timing.
 -- @ignore:7,8,10
 analyze table t(id, k1, k2, k3, d) fullscan;
-select count(*) as group_count, sum(cd) as distinct_sum, sum(n) as total_rows, sum(s) as d_sum
-from (select k1, k2, k3, count(distinct d) as cd, count(*) as n, sum(d) as s from t group by k1, k2, k3) g;
-select count(*) as total_rows, sum(d) as d_sum, count(distinct k1, rtrim(k2), k3) as key_count,
-  count(distinct rtrim(k2), k3) as null_key_count from t where k1 is not null or rtrim(k2) is not null;
+-- As in TPC-H Q16, the only aggregate is count(distinct), so the final stage
+-- merges fixed-width counts.
+select count(*) as group_count, sum(cd) as distinct_sum
+from (select k1, k2, k3, count(distinct d) as cd from t group by k1, k2, k3) g;
+select count(*) as total_rows, count(distinct k1, rtrim(k2), k3) as key_count,
+  count(distinct rtrim(k2), k3) as null_key_count from t;
 select count(*) as null_k1_groups from (select distinct rtrim(k2), k3 from t where k1 is null) g;
 -- Every group holds both spellings of its CHAR key; NULL keys form one group
 -- per remaining key, and K/k spellings of k3 share all other keys.
-select k1, rtrim(k2) as k2, k3, count(distinct d) as cd, count(*) as n, min(id), max(id)
-from t where k1 is null or k1 in (2, 4) group by k1, k2, k3 order by k1, k2, k3, min(id) limit 12;
-select rtrim(k2) as k2, k3, count(distinct d) as cd, count(*) as n, min(id) from t where k1 = 6 group by k1, k2, k3 order by k3, min(id) limit 6;
+select k1, rtrim(k2) as k2, k3, count(distinct d) as cd
+from t where k1 is null or k1 in (2, 4) group by k1, k2, k3 order by k1, k2, hex(k3) limit 12;
+select rtrim(k2) as k2, k3, count(distinct d) as cd from t where k1 = 6 group by k1, k2, k3 order by hex(k3), k2;
 drop database final_merge_split_bvt;

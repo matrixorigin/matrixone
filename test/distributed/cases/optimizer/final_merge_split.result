@@ -11,38 +11,38 @@ from generate_series(0, 599999) g;
 analyze table t(id, k1, k2, k3, d) fullscan;
 ➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
 final_merge_split_bvt.t  ¦  FULLSCAN  ¦  SNAPSHOT_VISIBLE_V1  ¦  5  ¦  600000  ¦  1  ¦  600000  ¦  91  ¦  110400000  ¦  OK  ¦  q=1/1
-select count(*) as group_count, sum(cd) as distinct_sum, sum(n) as total_rows, sum(s) as d_sum
-from (select k1, k2, k3, count(distinct d) as cd, count(*) as n, sum(d) as s from t group by k1, k2, k3) g;
-➤ group_count[-5,64,0]  ¦  distinct_sum[3,38,0]  ¦  total_rows[3,38,0]  ¦  d_sum[3,54,0]  𝄀
-6602  ¦  30602  ¦  600000  ¦  1499700000
-select count(*) as total_rows, sum(d) as d_sum, count(distinct k1, rtrim(k2), k3) as key_count,
-count(distinct rtrim(k2), k3) as null_key_count from t where k1 is not null or rtrim(k2) is not null;
-➤ total_rows[-5,64,0]  ¦  d_sum[3,32,0]  ¦  key_count[-5,64,0]  ¦  null_key_count[-5,64,0]  𝄀
-600000  ¦  1499700000  ¦  6000  ¦  1200
+select count(*) as group_count, sum(cd) as distinct_sum
+from (select k1, k2, k3, count(distinct d) as cd from t group by k1, k2, k3) g;
+➤ group_count[-5,64,0]  ¦  distinct_sum[3,38,0]  𝄀
+6602  ¦  30602
+select count(*) as total_rows, count(distinct k1, rtrim(k2), k3) as key_count,
+count(distinct rtrim(k2), k3) as null_key_count from t;
+➤ total_rows[-5,64,0]  ¦  key_count[-5,64,0]  ¦  null_key_count[-5,64,0]  𝄀
+600000  ¦  6000  ¦  1200
 select count(*) as null_k1_groups from (select distinct rtrim(k2), k3 from t where k1 is null) g;
 ➤ null_k1_groups[-5,64,0]  𝄀
 602
-select k1, rtrim(k2) as k2, k3, count(distinct d) as cd, count(*) as n, min(id), max(id)
-from t where k1 is null or k1 in (2, 4) group by k1, k2, k3 order by k1, k2, k3, min(id) limit 12;
-➤ k1[4,32,0]  ¦  k2[12,8,0]  ¦  k3[12,10,0]  ¦  cd[-5,64,0]  ¦  n[-5,64,0]  ¦  min(id)[-5,64,0]  ¦  max(id)[-5,64,0]  𝄀
-null  ¦  c0  ¦  K0  ¦  1  ¦  1  ¦  0  ¦  0  𝄀
-null  ¦  c0  ¦  k0  ¦  1  ¦  1  ¦  598200  ¦  598200  𝄀
-null  ¦  c0  ¦  k100  ¦  1  ¦  1  ¦  299100  ¦  299100  𝄀
-null  ¦  c1  ¦  K1  ¦  1  ¦  1  ¦  132601  ¦  132601  𝄀
-null  ¦  c1  ¦  k101  ¦  1  ¦  1  ¦  431701  ¦  431701  𝄀
-null  ¦  c10  ¦  k10  ¦  1  ¦  1  ¦  129610  ¦  129610  𝄀
-null  ¦  c10  ¦  k110  ¦  1  ¦  1  ¦  428710  ¦  428710  𝄀
-null  ¦  c100  ¦  K0  ¦  1  ¦  1  ¦  398800  ¦  398800  𝄀
-null  ¦  c100  ¦  K100  ¦  1  ¦  1  ¦  99700  ¦  99700  𝄀
-null  ¦  c101  ¦  K1  ¦  1  ¦  1  ¦  531401  ¦  531401  𝄀
-null  ¦  c101  ¦  K101  ¦  1  ¦  1  ¦  232301  ¦  232301  𝄀
-null  ¦  c102  ¦  K102  ¦  1  ¦  1  ¦  364902  ¦  364902
-select rtrim(k2) as k2, k3, count(distinct d) as cd, count(*) as n, min(id) from t where k1 = 6 group by k1, k2, k3 order by k3, min(id) limit 6;
-➤ k2[12,8,0]  ¦  k3[12,10,0]  ¦  cd[-5,64,0]  ¦  n[-5,64,0]  ¦  min(id)[-5,64,0]  𝄀
-c6  ¦  K6  ¦  5  ¦  100  ¦  6  𝄀
-c106  ¦  K6  ¦  5  ¦  100  ¦  1006  𝄀
-c206  ¦  K6  ¦  5  ¦  100  ¦  2006  𝄀
-c6  ¦  k6  ¦  5  ¦  100  ¦  6006  𝄀
-c106  ¦  k6  ¦  5  ¦  100  ¦  7006  𝄀
-c206  ¦  k6  ¦  5  ¦  100  ¦  8006
+select k1, rtrim(k2) as k2, k3, count(distinct d) as cd
+from t where k1 is null or k1 in (2, 4) group by k1, k2, k3 order by k1, k2, hex(k3) limit 12;
+➤ k1[4,32,0]  ¦  k2[12,8,0]  ¦  k3[12,10,0]  ¦  cd[-5,64,0]  𝄀
+null  ¦  c0  ¦  K0  ¦  1  𝄀
+null  ¦  c0  ¦  k0  ¦  1  𝄀
+null  ¦  c0  ¦  k100  ¦  1  𝄀
+null  ¦  c1  ¦  K1  ¦  1  𝄀
+null  ¦  c1  ¦  k101  ¦  1  𝄀
+null  ¦  c10  ¦  k10  ¦  1  𝄀
+null  ¦  c10  ¦  k110  ¦  1  𝄀
+null  ¦  c100  ¦  K0  ¦  1  𝄀
+null  ¦  c100  ¦  K100  ¦  1  𝄀
+null  ¦  c101  ¦  K1  ¦  1  𝄀
+null  ¦  c101  ¦  K101  ¦  1  𝄀
+null  ¦  c102  ¦  K102  ¦  1
+select rtrim(k2) as k2, k3, count(distinct d) as cd from t where k1 = 6 group by k1, k2, k3 order by hex(k3), k2;
+➤ k2[12,8,0]  ¦  k3[12,10,0]  ¦  cd[-5,64,0]  𝄀
+c106  ¦  K6  ¦  5  𝄀
+c206  ¦  K6  ¦  5  𝄀
+c6  ¦  K6  ¦  5  𝄀
+c106  ¦  k6  ¦  5  𝄀
+c206  ¦  k6  ¦  5  𝄀
+c6  ¦  k6  ¦  5
 drop database final_merge_split_bvt;
