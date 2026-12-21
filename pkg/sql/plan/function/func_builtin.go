@@ -41,6 +41,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/geo"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -1017,7 +1018,15 @@ func builtInInternalCharacterSet(parameters []*vector.Vector, result vector.Func
 			}
 			if typ.Oid == types.T_varchar || typ.Oid == types.T_char ||
 				typ.Oid == types.T_blob || typ.Oid == types.T_text || typ.Oid == types.T_datalink {
-				if err := rs.Append(int64(typ.Scale), false); err != nil {
+				selector := int64(typ.Scale)
+				if len(parameters) == 2 && (typ.Oid == types.T_char || typ.Oid == types.T_varchar || typ.Oid == types.T_text) {
+					raw, isNull := vector.GenerateFunctionStrParameter(parameters[1]).GetStrValue(i)
+					var extra api.SchemaExtra
+					if !isNull && len(raw) > 0 && extra.Unmarshal(raw) == nil && extra.EnumUnsupportedDefault != nil && strings.EqualFold(extra.EnumUnsupportedDefault.Charset, "latin1") {
+						selector = 1001
+					}
+				}
+				if err := rs.Append(selector, false); err != nil {
 					return err
 				}
 				continue

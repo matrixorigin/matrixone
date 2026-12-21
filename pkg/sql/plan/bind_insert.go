@@ -3946,7 +3946,7 @@ func (builder *QueryBuilder) buildValueScan(
 				defaultFuncBinder.builder = builder
 				funcBinder = defaultFuncBinder
 			}
-			for _, r := range stmt.Rows {
+			for rowIdx, r := range stmt.Rows {
 				if nv, ok := r[i].(*tree.NumVal); ok && builder.isInsertIgnore {
 					expr, handled, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(nv, col.Typ)
 					if err != nil {
@@ -3960,6 +3960,16 @@ func (builder *QueryBuilder) buildValueScan(
 				if nv, ok := r[i].(*tree.NumVal); ok && !isEnumOrSetPlanType(&col.Typ) && !isTypedArrayPlanType(&col.Typ) {
 					expr, err := MakeInsertValueConstExpr(proc, nv, &colTyp, builder.isInsertIgnore)
 					if err != nil {
+						if !builder.isInsertIgnore {
+							switch {
+							case colTyp.Oid.IsInteger() && moerr.IsMoErrCode(err, moerr.ErrOutOfRange):
+								return 0, moerr.NewColumnValueError(builder.GetContext(), moerr.ErrColumnRange, col.Name, rowIdx+1)
+							case colTyp.Oid == types.T_json && moerr.IsMoErrCode(err, moerr.ErrInvalidInput):
+								return 0, moerr.NewColumnValueError(builder.GetContext(), moerr.ErrColumnJSON, col.Name, rowIdx+1)
+							case colTyp.Oid == types.T_datetime && moerr.IsMoErrCode(err, moerr.ErrInvalidInput):
+								return 0, moerr.NewColumnValueError(builder.GetContext(), moerr.ErrColumnDatetime, col.Name, rowIdx+1)
+							}
+						}
 						return 0, err
 					}
 					if expr != nil {

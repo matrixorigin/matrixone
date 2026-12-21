@@ -245,7 +245,9 @@ func statementResultColumns(stmt tree.Statement, p *plan.Plan) []*plan2.ColDef {
 		return cols
 	}
 	names := []string{"Field", "Type", "Null", "Key", "Default", "Extra", "Comment"}
-	if len(cols) != len(names) {
+	if len(cols) == 6 {
+		names = names[:6]
+	} else if len(cols) != len(names) {
 		names = []string{"Field", "Type", "Collation", "Null", "Key", "Default", "Extra", "Privileges", "Comment"}
 	}
 	cols = make([]*plan2.ColDef, len(names))
