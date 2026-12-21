@@ -1716,18 +1716,41 @@ func unaryMinusMatch(overloads []overload, inputs []types.Type) checkResult {
 			// subtraction. The temporal-to-FLOAT64 cast preserves its numeric
 			// calendar representation and session-time-zone interpretation.
 			return newCheckResultWithCast(5, []types.Type{types.T_float64.ToType()})
+		case types.T_enum:
+			// An ordinal goes up to 65535.
+			return newCheckResultWithCast(3, []types.Type{types.T_int64.ToType()})
+		}
+		if unaryStringOperand(inputs[0].Oid) {
+			return newCheckResultWithCast(3, []types.Type{types.T_int64.ToType()})
 		}
 	}
 	return fixedTypeMatch(overloads, inputs)
 }
 
-// unaryPlusMatch widens a low-precision float operand to float32 (overload 8); every
-// other type keeps its existing unary-plus overload.
+// unaryStringOperand reports the string types that a unary sign reads as BIGINT,
+// like binary arithmetic does. TEXT, BLOB, BINARY and VARBINARY cast to every
+// integer type at the same cost, so fixedTypeMatch takes the first one, which
+// has 8 bits.
+func unaryStringOperand(oid types.T) bool {
+	switch oid {
+	case types.T_char, types.T_varchar, types.T_text, types.T_blob, types.T_binary, types.T_varbinary:
+		return true
+	default:
+		return false
+	}
+}
+
+// unaryPlusMatch widens a low-precision float operand to float32 (overload 8) and
+// a string operand to BIGINT (overload 7); every other type keeps its existing
+// unary-plus overload.
 func unaryPlusMatch(overloads []overload, inputs []types.Type) checkResult {
 	if len(inputs) == 1 {
 		switch inputs[0].Oid {
 		case types.T_bf16, types.T_float16, types.T_float8, types.T_float4:
 			return newCheckResultWithCast(8, []types.Type{types.T_float32.ToType()})
+		}
+		if unaryStringOperand(inputs[0].Oid) {
+			return newCheckResultWithCast(7, []types.Type{types.T_int64.ToType()})
 		}
 	}
 	return fixedTypeMatch(overloads, inputs)

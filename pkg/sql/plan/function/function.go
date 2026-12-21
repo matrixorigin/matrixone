@@ -772,6 +772,10 @@ func getFunctionByName(
 			check = legacy
 		}
 	}
+	if (r.fid == UNARY_MINUS || r.fid == UNARY_PLUS) && len(args) == 1 && storedUnaryOperandBinding(ctx) &&
+		(args[0].Oid == types.T_enum || unaryStringOperand(args[0].Oid)) {
+		check = fixedTypeMatch(f.Overloads, args)
+	}
 	if r.fid == MINUS && signedUnsignedSubtraction(ctx, args) {
 		check = newCheckResultWithCast(3, integerDomainOperands(args))
 	}

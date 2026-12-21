@@ -389,3 +389,21 @@ func legacyIncompleteTemporalCheck(ctx context.Context, id int32, overloads []ov
 	}
 	return fixedTypeMatch(overloads[:count], inputs), true
 }
+
+type storedUnaryOperandBindingContextKey struct{}
+
+// WithStoredUnaryOperandBinding keeps the 8-bit operand that a unary sign takes
+// from ENUM, TEXT, BLOB, BINARY and VARBINARY in an expression stored with a table
+// (DEFAULT, ON UPDATE, generated column, CHECK, index, partition). DUMP/LOAD
+// binds the SQL text of a stored expression again and requires the same tree,
+// so a wider operand needs a binding era there (#35513). Queries never use it.
+func WithStoredUnaryOperandBinding(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, storedUnaryOperandBindingContextKey{}, true)
+}
+
+func storedUnaryOperandBinding(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(storedUnaryOperandBindingContextKey{}) != nil
+}
