@@ -44,11 +44,14 @@ func absorbingComparisonTypeDomain(parameters []types.Type) bool {
 // RepeatableExpression: repeatability alone does not make an error, warning,
 // volatile value, or runtime call safe to skip. The admitted calls are the
 // audited, deterministic string/numeric operations used by the absorbing
-// proofs below. Unknown executors and wrappers fail closed.
+// proofs below. Unknown executors and wrappers fail closed. Memo wrappers are
+// unwrapped so sharing an admitted proof input does not disable absorption.
 func absorbingExpressionHasNoVisibleEffects(executor ExpressionExecutor) bool {
 	switch source := executor.(type) {
 	case fusedExpressionExecutor:
 		return absorbingExpressionHasNoVisibleEffects(source.genericRoot())
+	case *memoExpressionExecutor:
+		return absorbingExpressionHasNoVisibleEffects(source.state.executor)
 	case *FixedVectorExpressionExecutor:
 		return true
 	case *ColumnExpressionExecutor:
