@@ -676,6 +676,7 @@ func (c *Compile) clear() {
 	for k := range c.materializedReaderIDs {
 		delete(c.materializedReaderIDs, k)
 	}
+	c.serialSinkScans, c.serialSinkScansOf = nil, nil
 	for k := range c.cnLabel {
 		delete(c.cnLabel, k)
 	}
@@ -9629,7 +9630,8 @@ func (c *Compile) compileRecursiveCte(node *plan.Node, curNodeIdx int32) ([]*Sco
 	currentFirstFlag := c.anal.isFirst
 	mergecteArg := mergecte.NewArgument().
 		WithNodeCnt(len(node.SourceStep) - 1).
-		WithDistinct(node.RecursiveUnionDistinct)
+		WithDistinct(node.RecursiveUnionDistinct).
+		WithDedupKeys(node.RecursiveDedupKey)
 	mergecteArg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(mergecteArg)
 	c.anal.isFirst = false
@@ -9684,6 +9686,7 @@ func (c *Compile) compileSinkScanNode(node *plan.Node, curNodeIdx int32) ([]*Sco
 		if source := c.getMaterializedSource(step); source != nil {
 			mergeArg.MaterializedSource = source
 			mergeArg.MaterializedReaderID = c.materializedReaderIDs[[2]int32{step, curNodeIdx}]
+			rs.NodeInfo.Mcpu = c.materializedScanWorkers(node, curNodeIdx)
 		}
 	}
 	c.hasMergeOp = true

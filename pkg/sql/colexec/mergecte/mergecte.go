@@ -50,6 +50,7 @@ func (mergeCTE *MergeCTE) Prepare(proc *process.Process) error {
 
 	mergeCTE.ctr.curNodeCnt = int32(mergeCTE.NodeCnt)
 	mergeCTE.ctr.status = sendInitial
+	mergeCTE.ctr.dedupKeys = mergeCTE.DedupKeys
 	if err := mergeCTE.ctr.bindMemory(proc); err != nil {
 		return err
 	}
@@ -225,8 +226,14 @@ func (ctr *container) cacheBatch(
 }
 
 // initHashTable creates the table for rows of the given columns. The table of
-// a single integer is about twice as fast as the one for any row.
+// a single integer is about twice as fast as the one for any row. Several
+// integers skip the encoding as strings.
 func (ctr *container) initHashTable(proc *process.Process, vecs []*vector.Vector) error {
+	if usePackedKeys(vecs) {
+		packed, err := newPackedKeys(proc, ctr)
+		ctr.packed = packed
+		return err
+	}
 	if len(vecs) == 1 && isIntegerKey(vecs[0].GetType().Oid) {
 		hashTable, err := ctr.allocation.NewIntHashMap(proc)
 		if err != nil {
@@ -263,13 +270,38 @@ func (ctr *container) filterInsertedRows(
 	analyzer process.Analyzer,
 ) (*bitmap.Bitmap, error) {
 	count := src.RowCount()
+	keyVecs := src.Vecs
+	if len(ctr.dedupKeys) > 0 {
+		keyVecs = ctr.keyVecs[:0]
+		for _, pos := range ctr.dedupKeys {
+			if pos < 0 || int(pos) >= len(src.Vecs) {
+				return nil, moerr.NewInternalErrorf(proc.Ctx,
+					"recursive CTE dedup key %d is outside a row of %d columns", pos, len(src.Vecs))
+			}
+			keyVecs = append(keyVecs, src.Vecs[pos])
+		}
+		ctr.keyVecs = keyVecs
+		defer clear(keyVecs)
+	}
 	if err := ctr.insertedRows.InitWithSize(int64(count), proc.Mp()); err != nil {
 		return nil, err
 	}
-	if ctr.hashTable == nil {
-		if err := ctr.initHashTable(proc, src.Vecs); err != nil {
+	if ctr.hashTable == nil && ctr.packed == nil {
+		if err := ctr.initHashTable(proc, keyVecs); err != nil {
 			return nil, err
 		}
+	}
+	if ctr.packed != nil {
+		oldSize := ctr.packed.size()
+		for i := 0; i < count; i += hashmap.UnitLimit {
+			if err := ctr.packed.insert(keyVecs, i, min(count-i, hashmap.UnitLimit), &ctr.insertedRows); err != nil {
+				return nil, err
+			}
+		}
+		if allocated := ctr.packed.size() - oldSize; allocated > 0 {
+			analyzer.Alloc(allocated)
+		}
+		return &ctr.insertedRows, nil
 	}
 	itr := ctr.iterator
 	oldSize := ctr.hashTable.Size()
@@ -280,7 +312,7 @@ func (ctr *container) filterInsertedRows(
 			n = hashmap.UnitLimit
 		}
 		oldGroupCount := ctr.hashTable.GroupCount()
-		values, notNull, err := itr.Insert(i, n, src.Vecs)
+		values, notNull, err := itr.Insert(i, n, keyVecs)
 		if err != nil {
 			return nil, err
 		}

@@ -381,6 +381,10 @@ func (b *sqlJSONPlanBuilder) addNodeDetails(item *sqlJSONNode, node *plan.Node) 
 			mode = "DISTINCT"
 		}
 		item.Expressions = []string{"recursive_union_mode=" + mode}
+		if len(node.RecursiveDedupKey) > 0 {
+			item.Expressions = append(item.Expressions,
+				"recursive_dedup_key="+strings.Join(recursiveDedupKeyColumns(node), ", "))
+		}
 	case plan.Node_SAMPLE:
 		item.Expressions, err = sqlJSONSampleExpressions(b.ctx, node.SampleFunc)
 		if err != nil {

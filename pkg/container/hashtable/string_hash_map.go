@@ -238,6 +238,21 @@ func (ht *StringHashMap) InsertStringBatchWithRing(zValues []int64, states [][3]
 	return nil
 }
 
+// InsertHashStates inserts keys given by their hash states, as the batch
+// inserts do after hashing, without the rows whose zValue is 0; nil zValues
+// insert all. The caller vouches that equal keys have equal states, different
+// keys different ones, and that the first word spreads them.
+func (ht *StringHashMap) InsertHashStates(zValues []int64, states [][3]uint64, values []uint64) error {
+	if len(states) == 0 {
+		return nil
+	}
+	if err := ht.ResizeOnDemand(uint64(len(states))); err != nil {
+		return err
+	}
+	ht.insertStates(zValues, states, values)
+	return nil
+}
+
 // insertStates inserts the hashed keys, without the rows whose zValue is 0. A
 // large table loads the cells ahead of the probes, as in
 // Int64HashMap.InsertBatch.

@@ -92,6 +92,15 @@ func (a *SetOperationAllocation) NewIntHashMap(proc *process.Process) (*hashmap.
 	return hashmap.NewIntHashMapWithAllocation(false, proc.Mp(), a.hash)
 }
 
+// NewHashTable returns a table of hash states, charged as the hash maps are.
+func (a *SetOperationAllocation) NewHashTable(proc *process.Process) (*hashtable.StringHashMap, error) {
+	table := &hashtable.StringHashMap{}
+	if err := table.InitWithAllocation(proc.Mp(), a.hash); err != nil {
+		return nil, err
+	}
+	return table, nil
+}
+
 func (a *SetOperationAllocation) Scratch() ([]uint8, []uint8) { return a.selected[:], a.zeroes[:] }
 
 // HasAllocationAccount reports whether an account is bound.
