@@ -146,14 +146,18 @@ type container struct {
 	// and bucket. Only the producer goroutine touches the stage fields, and it
 	// frees them before it ends.
 	stages []*batch.Batch
-	// stageFlushRows is the row count at which a stage is written; a stage
-	// below it can take any small write without exceeding the pool's
-	// per-producer tail size.
-	stageFlushRows int
+	// A stage is written at stageFlushRows rows or stageFlushBytes bytes; a
+	// stage below both can take any small write, of at most stageWriteBytes.
+	stageFlushRows  int
+	stageFlushBytes int
+	stageWriteBytes int
+	// stageAllocated is each stage's allocation as last noted; stagedMemory
+	// is their sum, and stagedCounted the part counted in the pool's memory.
+	stageAllocated []int64
+	stagedCounted  int64
 	// stageWriting is the bucket whose stage is the pending batch, or -1.
 	stageWriting int
 	stageCursor  int
-	// stagedMemory is the staged bytes counted in the pool's memory.
 	stagedMemory int64
 	// stageDrain writes partial stages too: the child has ended (childDone)
 	// or a recursive marker (heldLast) waits behind the rows.

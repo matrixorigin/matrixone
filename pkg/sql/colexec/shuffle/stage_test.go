@@ -43,6 +43,8 @@ func TestShuffleStagesOnlyWhenProducersShareALane(t *testing.T) {
 		{holders: shuffleProducerTailBlocksPerBucket + 1, staged: true},
 		{holders: 32, staged: true},
 		{holders: 32, drainAll: true},
+		// Too many buckets to share a producer's staging budget.
+		{holders: 128},
 	} {
 		arg := NewArgument()
 		arg.DrainAllBuckets = tc.drainAll
@@ -58,6 +60,11 @@ func TestShuffleStagesOnlyWhenProducersShareALane(t *testing.T) {
 		tail := objectio.BlockMaxRows * shuffleProducerTailBlocksPerBucket / int(tc.holders)
 		require.Equal(t, tail, arg.ctr.shufflePool.producerBatchMaxRows)
 		require.Equal(t, min(tail, stageRows)-stageWriteRows, arg.ctr.stageFlushRows)
+		// A stage below its flush size takes at most one more small write, so
+		// a producer's stages stay within its budget.
+		limit := arg.ctr.stageFlushBytes + arg.ctr.stageWriteBytes
+		require.LessOrEqual(t, int(tc.holders)*limit, stageProducerBytes)
+		require.GreaterOrEqual(t, limit, stageMinBytes)
 		arg.freeStages(testutil.NewProcess(t))
 	}
 }
@@ -201,6 +208,7 @@ func TestStageSmallWritesKeepsLargeAndClosedOut(t *testing.T) {
 
 	remaining, err := arg.stageSmallWrites(bat, proc)
 	require.NoError(t, err)
+	arg.syncStagedMemory()
 	require.True(t, remaining)
 	require.Equal(t, 10, arg.ctr.stages[1].RowCount())
 	require.Empty(t, arg.ctr.sels[1])
@@ -240,7 +248,7 @@ func TestStageSkipsWideRows(t *testing.T) {
 	bat.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), mp)
 	defer bat.Clean(mp)
 	for range 2 {
-		require.NoError(t, vector.AppendBytes(bat.Vecs[0], make([]byte, stageWriteBytes), false, mp))
+		require.NoError(t, vector.AppendBytes(bat.Vecs[0], make([]byte, arg.ctr.stageWriteBytes), false, mp))
 	}
 	bat.SetRowCount(2)
 	arg.ctr.sels[1] = []int64{0}
@@ -252,6 +260,67 @@ func TestStageSkipsWideRows(t *testing.T) {
 	require.Nil(t, arg.ctr.stages[2])
 	require.Len(t, arg.ctr.sels[1], 1)
 	require.Len(t, arg.ctr.sels[2], 1)
+}
+
+// A write's size is its own rows' bytes, so short rows elsewhere in the batch
+// do not let one wide value into a stage.
+func TestStageMeasuresEachWrite(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithMPool(t, "", mp)
+	defer proc.Free()
+	arg := stagingShuffle(t, 8, proc)
+	defer arg.ctr.shufflePool.abort(mp)
+	defer arg.freeStages(proc)
+
+	const short = stageWriteRows - 1
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), mp)
+	defer bat.Clean(mp)
+	require.NoError(t, vector.AppendBytes(bat.Vecs[0], make([]byte, 2*arg.ctr.stageWriteBytes), false, mp))
+	for range short {
+		require.NoError(t, vector.AppendBytes(bat.Vecs[0], []byte{1}, false, mp))
+	}
+	bat.SetRowCount(short + 1)
+	arg.ctr.sels[1] = []int64{0}
+	arg.ctr.sels[2] = rowRange(1, short+1)
+	remaining, err := arg.stageSmallWrites(bat, proc)
+	require.NoError(t, err)
+	require.True(t, remaining)
+	require.Nil(t, arg.ctr.stages[1])
+	require.Len(t, arg.ctr.sels[1], 1)
+	require.Equal(t, short, arg.ctr.stages[2].RowCount())
+}
+
+// A producer frees a closed bucket's stage before its next write, even one
+// that goes to other buckets only.
+func TestStageOfClosedBucketIsFreedBeforeNextWrite(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithMPool(t, "", mp)
+	defer proc.Free()
+	arg := stagingShuffle(t, 8, proc)
+	sp := arg.ctr.shufflePool
+	require.True(t, sp.hold())
+
+	small := newKeyBatch(mp, make([]int64, 10))
+	defer small.Clean(mp)
+	arg.ctr.sels[1] = rowRange(0, 10)
+	_, err := arg.stageSmallWrites(small, proc)
+	require.NoError(t, err)
+	require.NotNil(t, arg.ctr.stages[1])
+
+	sp.closeConsumer(1, mp)
+	large := newKeyBatch(mp, make([]int64, stageWriteRows))
+	defer large.Clean(mp)
+	clear(arg.ctr.sels)
+	arg.ctr.sels[2] = rowRange(0, stageWriteRows)
+	require.NoError(t, arg.enqueueBySels(large, proc))
+	require.Nil(t, arg.ctr.stages[1])
+	require.Zero(t, arg.ctr.stagedMemory)
+	require.Nil(t, arg.ctr.pendingBat)
+
+	arg.freeStages(proc)
+	sp.release(mp, true)
+	require.Zero(t, mp.CurrNB()-int64(small.Allocated()+large.Allocated()))
 }
 
 // A batch with a constant column is written as before staging. The pool

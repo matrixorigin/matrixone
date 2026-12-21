@@ -191,6 +191,8 @@ func BenchmarkFixedBucketShuffleUnderScan(b *testing.B) {
 	}{
 		{rowsPerBlock: 128, blocks: 8192, scanWork: 33 * time.Microsecond},
 		{rowsPerBlock: 512, blocks: 4096, scanWork: 33 * time.Microsecond},
+		// 63 rows per bucket at dop 32: the largest write that is staged.
+		{rowsPerBlock: 2016, blocks: 2048, scanWork: 33 * time.Microsecond},
 		{rowsPerBlock: 8192, blocks: 512},
 	} {
 		for _, dop := range []int{4, 8, 16, 32} {
