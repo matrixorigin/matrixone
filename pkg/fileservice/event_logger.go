@@ -16,13 +16,17 @@ package fileservice
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 )
 
@@ -97,7 +101,61 @@ func (e *eventLogger) emit(ev stringRef, args ...any) {
 	last.args = append(last.args, args...)
 }
 
+// Bound trace formatting and synchronous writes even during an outage.
+// Each class has its own process-wide budget so an ordinary slow read
+// cannot consume the next timeout or failure sample.
+var slowS3Reads = newSlowReadSampler()
+
+type slowReadSampler struct {
+	start                                        time.Time
+	ordinary, severe, failed, canceled, deadline slowReadBudget
+}
+
+type slowReadBudget struct {
+	class      string
+	suppressed prometheus.Counter
+	next       atomic.Int64
+}
+
+func newSlowReadSampler() *slowReadSampler {
+	budget := func(class string) slowReadBudget {
+		return slowReadBudget{class: class, suppressed: metric.FSSlowReadLogsSuppressed.WithLabelValues(class)}
+	}
+	return &slowReadSampler{
+		start:    time.Now(),
+		ordinary: budget("ordinary"),
+		severe:   budget("severe"),
+		failed:   budget("error"),
+		canceled: budget("canceled"),
+		deadline: budget("deadline"),
+	}
+}
+
+func (s *slowReadSampler) budget(elapsed time.Duration, err error) *slowReadBudget {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return &s.deadline
+	case errors.Is(err, context.Canceled):
+		return &s.canceled
+	case err != nil:
+		return &s.failed
+	case elapsed >= 5*time.Second:
+		return &s.severe
+	default:
+		return &s.ordinary
+	}
+}
+
+func (b *slowReadBudget) allow(sinceStart time.Duration) bool {
+	next := b.next.Load()
+	return sinceStart.Nanoseconds() >= next && b.next.CompareAndSwap(next, (sinceStart+100*time.Millisecond).Nanoseconds())
+}
+
 func LogSlowEvent(ctx context.Context, threshold time.Duration) {
+	logSlowEvent(ctx, threshold, nil, nil)
+}
+
+func logSlowEvent(ctx context.Context, threshold time.Duration, sampler *slowReadSampler, readErr error) {
 	v := ctx.Value(EventLoggerKey)
 	if v == nil {
 		return
@@ -122,8 +180,23 @@ func LogSlowEvent(ctx context.Context, threshold time.Duration) {
 		logger.mu.Unlock()
 	}()
 
-	if time.Since(logger.begin) < threshold {
+	now := time.Now()
+	elapsed := now.Sub(logger.begin)
+	if elapsed < threshold {
 		return
+	}
+
+	class := zap.Skip()
+	if sampler != nil {
+		if readErr == nil {
+			readErr = ctx.Err()
+		}
+		budget := sampler.budget(elapsed, readErr)
+		if !budget.allow(now.Sub(sampler.start)) {
+			budget.suppressed.Inc()
+			return
+		}
+		class = zap.String("class", budget.class)
 	}
 
 	reads := perfcounter.ScanReads(ctx)
@@ -147,6 +220,8 @@ func LogSlowEvent(ctx context.Context, threshold time.Duration) {
 	}
 
 	logutil.Info("slow event",
+		class,
+		zap.Duration("elapsed", elapsed),
 		zap.String("events", buf.String()),
 		zap.Int("dropped-events", logger.dropped),
 	)
