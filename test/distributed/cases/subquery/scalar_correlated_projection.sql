@@ -178,15 +178,17 @@ insert into null_ext_b values (1), (2);
 insert into null_ext_o values (1), (2), (3), (4);
 select o.id, (select 5 from null_ext_a a join null_ext_b b on a.id = b.id where a.id = o.id) as v from null_ext_o o order by o.id;
 select o.id, (select coalesce(a.n, 7) from null_ext_a a join null_ext_b b on a.id = b.id where a.id = o.id) as v from null_ext_o o order by o.id;
--- A NULL-tolerant expression over one table must not be evaluated above the join either.
+-- A NULL-tolerant expression over one table is NULL for an unmatched row too.
 select o.id, (select coalesce(a.n, 7) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
--- The match marker of a lifted correlated projection stays below the join.
+-- The match marker of a lifted correlated projection must be NULL as well.
 select o.id, (select if(o.id = 1, a.id, 0) from null_ext_a a join null_ext_b b on a.id = b.id where a.id = o.id) as v from null_ext_o o order by o.id;
 -- The filter must see the NULL.
 select o.id from null_ext_o o where (select 5 from null_ext_a a join null_ext_b b on a.id = b.id where a.id = o.id) is null order by o.id;
--- No outer row selects the smallest id, so the subtraction must not run for it.
+-- No outer row selects the smallest id, so no expression may fail on it.
 insert into null_ext_a values (-9223372036854775808, 0);
 select o.id, (select a.id - 1 from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
+select o.id, (select abs(a.id) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
+select o.id, (select coalesce(a.id - 1, 7) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
 
 -- @case
 -- @desc:ONLY_FULL_GROUP_BY allows inner HAVING to reference an ungrouped outer row

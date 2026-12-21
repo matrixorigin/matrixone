@@ -15,7 +15,6 @@
 package plan
 
 import (
-	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -129,43 +128,52 @@ func countNodeColRefs(node *plan.Node, colRefCnt map[[2]int32]int) {
 
 // removeSimpleProjections On top of each subquery or view it has a PROJECT node, which interrupts optimizer rules such as join order.
 func (builder *QueryBuilder) removeSimpleProjections(nodeID int32, parentType plan.Node_NodeType, flag bool, colRefCnt map[[2]int32]int) (int32, map[[2]int32]*plan.Expr) {
-	return builder.removeSimpleProjectionsUnder(nodeID, parentType, false, flag, false, colRefCnt)
+	return builder.removeSimpleProjectionsUnder(nodeID, parentType, false, flag, nil, colRefCnt)
 }
 
 // removeSimpleProjectionsUnder is removeSimpleProjections with matchAbove: the parent is a
 // PROJECT whose select list calls fulltext_match, a column pass-through PROJECT with
 // matchAbove, or a SORT with matchAbove under a PROJECT. The PROJECT that calls
 // fulltext_match can be the fulltext rewrite boundary for a scan below this node
-// (resolveFullTextIndexPath).
-//
-// underSingle: a SINGLE join above returns NULL for this node's columns when an outer row has
-// no match. An expression that can turn these NULLs into a value, such as a literal or COALESCE,
-// must stay below that join. One that only propagates them may still move above it, where it is
-// evaluated for matched rows only and cannot fail on an inner row that no outer row selects.
-func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentType plan.Node_NodeType, matchAbove bool, flag bool, underSingle bool, colRefCnt map[[2]int32]int) (int32, map[[2]int32]*plan.Expr) {
+// (resolveFullTextIndexPath). single is not nil below the NULL-extended side of a SINGLE join.
+func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentType plan.Node_NodeType, matchAbove bool, flag bool, single *singleJoinNulls, colRefCnt map[[2]int32]int) (int32, map[[2]int32]*plan.Expr) {
 	node := builder.qry.Nodes[nodeID]
 	if node.NodeType == plan.Node_SINK {
-		return builder.removeSimpleProjectionsUnder(node.Children[0], plan.Node_UNKNOWN, false, flag, underSingle, colRefCnt)
+		return builder.removeSimpleProjectionsUnder(node.Children[0], plan.Node_UNKNOWN, false, flag, single, colRefCnt)
 	}
 	projMap := make(map[[2]int32]*plan.Expr)
+	// For a SINGLE join: the expressions inlined from its NULL-extended child, and
+	// a key of that child that is NULL exactly when the outer row has no match.
+	var nullExtended map[[2]int32]*plan.Expr
+	var matchKey *plan.Expr
 
 	switch node.NodeType {
 	case plan.Node_JOIN:
 		leftFlag := flag || node.JoinType == plan.Node_RIGHT || node.JoinType == plan.Node_OUTER
 		rightFlag := flag || node.JoinType == plan.Node_LEFT || node.JoinType == plan.Node_OUTER ||
 			node.JoinType == plan.Node_ASOF_LEFT
-		single := node.JoinType == plan.Node_SINGLE
+		childSingle := [2]*singleJoinNulls{single, single}
+		nullChild := -1
+		if node.JoinType == plan.Node_SINGLE {
+			nullChild = 1
+			if nodeNullExtendsChild(node, 0) {
+				nullChild = 0
+			}
+			matchKey = builder.singleJoinMatchKey(node, node.Children[nullChild])
+			childSingle[nullChild] = &singleJoinNulls{matchKey: matchKey, outer: single}
+		}
 
-		newChildID, childProjMap := builder.removeSimpleProjectionsUnder(node.Children[0], plan.Node_JOIN, false, leftFlag,
-			underSingle || (single && nodeNullExtendsChild(node, 0)), colRefCnt)
+		newChildID, childProjMap := builder.removeSimpleProjectionsUnder(node.Children[0], plan.Node_JOIN, false, leftFlag, childSingle[0], colRefCnt)
 		node.Children[0] = newChildID
+		if nullChild == 0 {
+			nullExtended = childProjMap
+		}
 		for ref, expr := range childProjMap {
 			projMap[ref] = expr
 		}
 
 		origRightID := node.Children[1]
-		newChildID, childProjMap = builder.removeSimpleProjectionsUnder(node.Children[1], plan.Node_JOIN, false, rightFlag,
-			underSingle || (single && nodeNullExtendsChild(node, 1)), colRefCnt)
+		newChildID, childProjMap = builder.removeSimpleProjectionsUnder(node.Children[1], plan.Node_JOIN, false, rightFlag, childSingle[1], colRefCnt)
 		// When OldColCaptureList is set, the build-side (right child) PROJECT
 		// contains NULL placeholder slots that the DEDUP JOIN writes captured
 		// values into at runtime. Removing this PROJECT would lose those
@@ -177,6 +185,9 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 			childProjMap = nil
 		}
 		node.Children[1] = newChildID
+		if nullChild == 1 {
+			nullExtended = childProjMap
+		}
 		for ref, expr := range childProjMap {
 			projMap[ref] = expr
 		}
@@ -185,7 +196,7 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 		childMatchAbove := node.NodeType == plan.Node_PROJECT &&
 			(exprListCallsFullTextMatch(node.ProjectList) || (matchAbove && isColumnPassThroughProject(node)))
 		for i, childID := range node.Children {
-			newChildID, childProjMap := builder.removeSimpleProjectionsUnder(childID, node.NodeType, childMatchAbove, false, false, colRefCnt)
+			newChildID, childProjMap := builder.removeSimpleProjectionsUnder(childID, node.NodeType, childMatchAbove, false, nil, colRefCnt)
 			node.Children[i] = newChildID
 			for ref, expr := range childProjMap {
 				projMap[ref] = expr
@@ -194,7 +205,7 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 
 	case plan.Node_MULTI_UPDATE:
 		for i, childID := range node.Children {
-			newChildID, childProjMap := builder.removeSimpleProjectionsUnder(childID, node.NodeType, false, true, underSingle, colRefCnt)
+			newChildID, childProjMap := builder.removeSimpleProjectionsUnder(childID, node.NodeType, false, true, single, colRefCnt)
 			node.Children[i] = newChildID
 			for ref, expr := range childProjMap {
 				projMap[ref] = expr
@@ -211,7 +222,7 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 			childParentType = plan.Node_UNKNOWN
 		}
 		for i, childID := range node.Children {
-			newChildID, childProjMap := builder.removeSimpleProjectionsUnder(childID, childParentType, false, true, underSingle, colRefCnt)
+			newChildID, childProjMap := builder.removeSimpleProjectionsUnder(childID, childParentType, false, true, single, colRefCnt)
 			node.Children[i] = newChildID
 			for ref, expr := range childProjMap {
 				projMap[ref] = expr
@@ -226,7 +237,7 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 		}
 		childMatchAbove := node.NodeType == plan.Node_SORT && parentType == plan.Node_PROJECT && matchAbove
 		for i, childID := range node.Children {
-			newChildID, childProjMap := builder.removeSimpleProjectionsUnder(childID, childParentType, childMatchAbove, flag, underSingle, colRefCnt)
+			newChildID, childProjMap := builder.removeSimpleProjectionsUnder(childID, childParentType, childMatchAbove, flag, single, colRefCnt)
 			node.Children[i] = newChildID
 			for ref, expr := range childProjMap {
 				projMap[ref] = expr
@@ -235,6 +246,18 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 	}
 
 	replaceColumnsForNode(node, projMap)
+	// The join condition reads the inner rows themselves. Only the nodes above
+	// the join see NULLs in place of a missing row.
+	if len(nullExtended) > 0 && matchKey != nil {
+		key := replaceColumnsForExpr(DeepCopyExpr(matchKey), projMap)
+		for ref, expr := range nullExtended {
+			if !nullPropagatesFromColumn(expr) {
+				if guarded := builder.nullUnlessMatched(expr, key); guarded != nil {
+					projMap[ref] = guarded
+				}
+			}
+		}
+	}
 	if node.NodeType == plan.Node_APPLY && len(node.Children) == 2 {
 		// Correlated function arguments consume the left sibling's output,
 		// rather than the function node's own children.
@@ -242,14 +265,10 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 		replaceColumnsForExprList(right.TblFuncExprList, projMap)
 	}
 
-	if builder.canRemoveProject(parentType, node, matchAbove) {
+	if builder.canRemoveProject(parentType, node, matchAbove) && builder.canInlineAboveSingleJoin(node, single) {
 		allColRef := true
 		tag := node.BindingTags[0]
 		for i, proj := range node.ProjectList {
-			if underSingle && !nullPropagatesFromColumn(proj) {
-				allColRef = false
-				break
-			}
 			refCnt := colRefCnt[[2]int32{tag, int32(i)}]
 			if flag || refCnt > 1 {
 				if proj.GetCol() == nil && (proj.GetLit() == nil || flag) {
@@ -270,19 +289,6 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 	}
 
 	return nodeID, projMap
-}
-
-// nullPropagatesFromColumn reports whether expr is proven to be NULL when every
-// column it reads is NULL.
-func nullPropagatesFromColumn(expr *plan.Expr) bool {
-	switch impl := expr.Expr.(type) {
-	case *plan.Expr_Col:
-		return true
-	case *plan.Expr_F:
-		return nullPropagatesThroughDeepScalarConsumer(impl.F.Func) &&
-			slices.ContainsFunc(impl.F.Args, nullPropagatesFromColumn)
-	}
-	return false
 }
 
 func increaseRefCntForExprList(exprs []*plan.Expr, inc int, colRefCnt map[[2]int32]int) {

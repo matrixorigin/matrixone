@@ -35,6 +35,16 @@ from small_lookup s
 order by s.id;
 
 -- @case
+-- @desc: a computed value keeps the scan as the direct RF probe and is NULL without a match (#35522)
+-- @label:bvt
+explain select s.id, (select coalesce(b.v, 7) from big_pk b where b.id = s.lookup_id) as scalar_v
+from small_lookup s
+order by s.id;
+select s.id, (select coalesce(b.v, 7) from big_pk b where b.id = s.lookup_id) as scalar_v
+from small_lookup s
+order by s.id;
+
+-- @case
 -- @desc: leading cluster-key RF prunes ranges while a non-PK row filter preserves exact semantics
 -- @label:bvt
 create table big_cluster(id bigint, cluster_key bigint, v bigint) cluster by(cluster_key);
