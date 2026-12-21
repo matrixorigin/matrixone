@@ -1,0 +1,388 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package mergecte
+
+import (
+	"math/bits"
+
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
+)
+
+// keySet holds the keys of the rows seen so far.
+type keySet interface {
+	// insert adds the n rows of vecs from start, at most hashmap.UnitLimit,
+	// and marks the new ones in inserted.
+	insert(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error
+	size() int64
+	free()
+}
+
+const (
+	// bitMatrixFloor is the size up to which a bit matrix is kept however
+	// sparse it is: a search starts with few pairs over many numbers.
+	bitMatrixFloor = 1 << 20
+	// Rows are cut from blocks of 4 KiB, each block twice as large as the
+	// one before up to 1 MiB, so that there are few allocations.
+	firstBlockWords = 512
+	lastBlockWords  = 1 << 17
+)
+
+// bitMatrix finds the new rows of a key of two integer columns. The values of
+// each column are numbered densely in the order they come, NULL as 0, and a
+// pair of numbers (a, b) is bit b of row a. Few sources over many vertices
+// set most bits of their rows, so a pair takes about a bit instead of a cell
+// of a hash table, and the integer tables that number the values stay small.
+//
+// When the matrix with its numbering would take more memory than packed keys
+// for the same pairs, as with many sources of a few targets each, its pairs
+// move to packed keys, which then take all later rows. Density alone does not
+// decide: a search over a few sources starts with few bits set in each row.
+type bitMatrix struct {
+	proc    *process.Process
+	ctr     *container
+	mp      *mpool.MPool
+	columns [2]numbering
+	// rows[a] holds the bits of row a. It is cut from the blocks allocated
+	// from mp, spare is what is left of the last one, and words is the size of
+	// all of them. A row that grows moves to a new place and leaves the old
+	// one unused.
+	rows   [][]uint64
+	blocks [][]uint64
+	spare  []uint64
+	words  int64
+	pairs  int64
+	packed *packedKeys
+}
+
+// numbering numbers the values of a column: 1, 2, ... in the order they come,
+// 0 for NULL.
+type numbering struct {
+	typ      types.Type
+	table    *hashmap.IntHashMap
+	iterator hashmap.Iterator
+	key      [1]*vector.Vector
+	// values[n] is the value numbered n, as the bits of its type.
+	values  []uint64
+	numbers [hashmap.UnitLimit]uint64
+}
+
+// useBitMatrix reports whether the rows of these columns are deduplicated in
+// a bit matrix: two integer columns.
+func useBitMatrix(vecs []*vector.Vector) bool {
+	return len(vecs) == 2 && isIntegerKey(vecs[0].GetType().Oid) && isIntegerKey(vecs[1].GetType().Oid)
+}
+
+func newBitMatrix(proc *process.Process, ctr *container, vecs []*vector.Vector) (*bitMatrix, error) {
+	mp, err := ctr.allocation.MP(proc)
+	if err != nil {
+		return nil, err
+	}
+	k := &bitMatrix{proc: proc, ctr: ctr, mp: mp}
+	for c := range k.columns {
+		table, err := ctr.allocation.NewIntHashMap(proc)
+		if err != nil {
+			k.free()
+			return nil, err
+		}
+		k.columns[c].table, k.columns[c].iterator = table, table.NewIterator()
+		k.columns[c].typ = *vecs[c].GetType()
+	}
+	return k, nil
+}
+
+func (k *bitMatrix) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
+	if k.packed != nil {
+		return k.packed.insert(vecs, start, n, inserted)
+	}
+	sources, err := k.columns[0].number(vecs[0], start, n, k.mp)
+	if err != nil {
+		return err
+	}
+	targets, err := k.columns[1].number(vecs[1], start, n, k.mp)
+	if err != nil {
+		return err
+	}
+	if count := int(k.columns[0].table.GroupCount()) + 1; count > len(k.rows) {
+		if k.rows, err = colexec.GrowAnalyticSlice(k.rows, count, k.proc, &k.ctr.directories); err != nil {
+			return err
+		}
+	}
+	for i, source := range sources {
+		target := targets[i]
+		word := target / 64
+		row := k.rows[source]
+		if word >= uint64(len(row)) {
+			if row, err = k.grow(source, word); err != nil {
+				return err
+			}
+			if row == nil {
+				// The matrix got sparse and became packed keys.
+				return k.packed.insert(vecs, start+i, n-i, inserted)
+			}
+		}
+		if bit := uint64(1) << (target % 64); row[word]&bit == 0 {
+			row[word] |= bit
+			k.pairs++
+			inserted.Add(uint64(start + i))
+		}
+	}
+	if k.sparse(0) {
+		return k.convert()
+	}
+	return nil
+}
+
+// grow makes row source long enough for word, and returns it. Unless the
+// matrix would get too sparse: then it moves to packed keys and returns nil.
+func (k *bitMatrix) grow(source, word uint64) ([]uint64, error) {
+	row := k.rows[source]
+	// At least twice as long, so that the space a row leaves behind is less
+	// than its own.
+	length := int(max(word+1, 2*uint64(len(row))))
+	if length > len(k.spare) {
+		block := length
+		if len(k.blocks) == 0 {
+			block = max(block, firstBlockWords)
+		} else {
+			block = max(block, min(2*len(k.blocks[len(k.blocks)-1]), lastBlockWords))
+		}
+		if k.sparse(int64(block)) {
+			return nil, k.convert()
+		}
+		data, err := k.mp.Alloc(8*block, true)
+		if err != nil {
+			return nil, err
+		}
+		k.spare = types.DecodeSlice[uint64](data)
+		clear(k.spare)
+		if k.blocks, err = colexec.GrowAnalyticSlice(k.blocks, len(k.blocks)+1, k.proc, &k.ctr.directories); err != nil {
+			k.mp.Free(data)
+			k.spare = nil
+			return nil, err
+		}
+		k.blocks[len(k.blocks)-1] = k.spare
+		k.words += int64(block)
+	}
+	grown := k.spare[:length:length]
+	k.spare = k.spare[length:]
+	copy(grown, row)
+	k.rows[source] = grown
+	return grown, nil
+}
+
+// sparse reports whether the matrix, with more words, would take more bytes
+// than a table of packed keys grown for its pairs.
+func (k *bitMatrix) sparse(more int64) bool {
+	words := k.words + more
+	total := 8*words + k.overhead()
+	return total > bitMatrixFloor && uint64(total) > hashtable.StringHashMapCellBytes(uint64(k.pairs))
+}
+
+// overhead is the size of the numbering and of the directories.
+func (k *bitMatrix) overhead() int64 {
+	size := int64(colexec.AnalyticSliceBytes(k.rows) + colexec.AnalyticSliceBytes(k.blocks))
+	for c := range k.columns {
+		if table := k.columns[c].table; table != nil {
+			size += table.Size()
+		}
+		size += 8 * int64(len(k.columns[c].values))
+	}
+	return size
+}
+
+// convert moves the pairs to packed keys.
+func (k *bitMatrix) convert() error {
+	packed, err := newPackedKeys(k.proc, k.ctr)
+	if err != nil {
+		return err
+	}
+	if err = k.replay(packed); err != nil {
+		packed.free()
+		return err
+	}
+	k.freeMatrix()
+	k.packed = packed
+	return nil
+}
+
+// replay inserts every pair of the matrix into packed, as rows of the types of
+// the columns.
+func (k *bitMatrix) replay(packed *packedKeys) error {
+	mp := k.mp
+	var vecs [2]*vector.Vector
+	var inserted bitmap.Bitmap
+	defer func() {
+		for _, vec := range vecs {
+			if vec != nil {
+				vec.Free(mp)
+			}
+		}
+		inserted.Free()
+	}()
+	if err := inserted.InitWithSize(hashmap.UnitLimit, mp); err != nil {
+		return err
+	}
+	for c := range vecs {
+		vecs[c] = vector.NewVec(k.columns[c].typ, mp)
+		if err := vecs[c].PreExtend(hashmap.UnitLimit, mp); err != nil {
+			return err
+		}
+		vecs[c].SetLength(hashmap.UnitLimit)
+	}
+	rows := 0
+	flush := func() error {
+		for _, vec := range vecs {
+			vec.SetLength(rows)
+		}
+		err := packed.insert(vecs[:], 0, rows, &inserted)
+		for _, vec := range vecs {
+			vec.CleanOnlyData()
+			vec.SetLength(hashmap.UnitLimit)
+		}
+		rows = 0
+		return err
+	}
+	for source, row := range k.rows {
+		for w, word := range row {
+			for ; word != 0; word &= word - 1 {
+				target := uint64(w*64 + bits.TrailingZeros64(word))
+				k.columns[0].set(vecs[0], rows, uint64(source))
+				k.columns[1].set(vecs[1], rows, target)
+				if rows++; rows == hashmap.UnitLimit {
+					if err := flush(); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	if rows > 0 {
+		return flush()
+	}
+	return nil
+}
+
+func (k *bitMatrix) size() int64 {
+	if k.packed != nil {
+		return k.packed.size()
+	}
+	return 8*k.words + k.overhead()
+}
+
+func (k *bitMatrix) free() {
+	k.freeMatrix()
+	if k.packed != nil {
+		k.packed.free()
+		k.packed = nil
+	}
+}
+
+func (k *bitMatrix) freeMatrix() {
+	for _, block := range k.blocks {
+		k.mp.Free(types.EncodeSlice(block))
+	}
+	k.ctr.directories.ReleaseMetadata(colexec.AnalyticSliceBytes(k.rows) + colexec.AnalyticSliceBytes(k.blocks))
+	k.rows, k.blocks, k.spare, k.words = nil, nil, nil, 0
+	for c := range k.columns {
+		k.columns[c].free(k.mp)
+	}
+}
+
+// number returns the numbers of the values of rows start.. of vec, numbering
+// the new ones.
+func (c *numbering) number(vec *vector.Vector, start, n int, mp *mpool.MPool) ([]uint64, error) {
+	c.key[0] = vec
+	next := c.table.GroupCount()
+	values, notNull, err := c.iterator.Insert(start, n, c.key[:])
+	c.key[0] = nil
+	if err != nil {
+		return nil, err
+	}
+	if count := int(c.table.GroupCount()) + 1; count > len(c.values) {
+		data, err := mp.ReallocZero(types.EncodeSlice(c.values), 8*max(count, 2*len(c.values)), true)
+		if err != nil {
+			return nil, err
+		}
+		c.values = types.DecodeSlice[uint64](data)
+	}
+	numbers := c.numbers[:n]
+	for i, value := range values {
+		// The value of a NULL row is not a number.
+		numbers[i] = value * uint64(notNull[i])
+		if numbers[i] > next {
+			next++
+			c.values[next] = rawValue(vec, start+i)
+		}
+	}
+	return numbers, nil
+}
+
+// set writes the value numbered number at row of vec.
+func (c *numbering) set(vec *vector.Vector, row int, number uint64) {
+	if number == 0 {
+		vec.SetNull(uint64(row))
+		return
+	}
+	value := c.values[number]
+	switch vec.GetType().TypeSize() {
+	case 1:
+		vector.MustFixedColNoTypeCheck[uint8](vec)[row] = uint8(value)
+	case 2:
+		vector.MustFixedColNoTypeCheck[uint16](vec)[row] = uint16(value)
+	case 4:
+		vector.MustFixedColNoTypeCheck[uint32](vec)[row] = uint32(value)
+	default:
+		vector.MustFixedColNoTypeCheck[uint64](vec)[row] = value
+	}
+}
+
+func (c *numbering) free(mp *mpool.MPool) {
+	if c.values != nil {
+		mp.Free(types.EncodeSlice(c.values))
+		c.values = nil
+	}
+	if c.iterator != nil {
+		hashmap.IteratorClearOwner(c.iterator)
+		c.iterator = nil
+	}
+	if c.table != nil {
+		c.table.Free()
+		c.table = nil
+	}
+}
+
+// rawValue returns the bits of the value at row of vec.
+func rawValue(vec *vector.Vector, row int) uint64 {
+	if vec.IsConst() {
+		row = 0
+	}
+	switch vec.GetType().TypeSize() {
+	case 1:
+		return uint64(vector.MustFixedColNoTypeCheck[uint8](vec)[row])
+	case 2:
+		return uint64(vector.MustFixedColNoTypeCheck[uint16](vec)[row])
+	case 4:
+		return uint64(vector.MustFixedColNoTypeCheck[uint32](vec)[row])
+	default:
+		return vector.MustFixedColNoTypeCheck[uint64](vec)[row]
+	}
+}

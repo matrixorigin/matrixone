@@ -62,6 +62,16 @@ var (
 
 func StringHashMapInitialAllocationBytes() uint64 { return kInitialCellCnt * strCellSize }
 
+// StringHashMapCellBytes returns the bytes of the cells of a table grown to
+// hold n keys.
+func StringHashMapCellBytes(n uint64) uint64 {
+	cells := uint64(kInitialCellCnt)
+	for maxElemCnt(cells, strCellSize) < n {
+		cells *= 2
+	}
+	return cells * strCellSize
+}
+
 func init() {
 	strCellSize = uint64(unsafe.Sizeof(StringHashMapCell{}))
 	maxStrCellCntPerBlock = maxBlockSize / strCellSize
