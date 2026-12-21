@@ -1586,7 +1586,7 @@ func getDefaultExpr(ctx context.Context, d *plan.ColDef) (*Expr, error) {
 				}},
 			}, nil
 		}
-		return nil, moerr.NewNoFieldDefault(ctx, d.Name)
+		return nil, moerr.WithMySQLDiagnostic(moerr.NewInvalidInputf(ctx, "invalid default value for column '%s'", d.Name), moerr.ER_NO_DEFAULT_FOR_FIELD, "HY000")
 	}
 	if d.Default.Expr == nil {
 		return &Expr{

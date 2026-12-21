@@ -15,7 +15,6 @@
 package plan
 
 import (
-	"fmt"
 	"strconv"
 	"strings"
 
@@ -58,7 +57,7 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 				reusesProjection = true
 				colPos, _ := numVal.Int64()
 				if colPos < 1 || int(colPos) > len(b.selectList) {
-					return nil, moerr.NewBadFieldError(b.GetContext(), fmt.Sprint(colPos), "group clause")
+					return nil, moerr.WithMySQLDiagnostic(moerr.NewSyntaxErrorf(b.GetContext(), "GROUP BY position %v is not in select list", colPos), moerr.ER_BAD_FIELD_ERROR, "42S22")
 				}
 
 				astExpr = b.selectList[colPos-1].Expr

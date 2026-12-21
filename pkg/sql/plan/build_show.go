@@ -263,7 +263,8 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 	sql := fmt.Sprintf("SELECT %s AS `Table`, %s AS `Create Table`",
 		formatStrLit(tblName), formatStrLit(ddlStr))
 	// Read the counter at execution time without changing the DDL used for replay.
-	if stmt.AtTsExpr == nil && !isSubscription && !tableDef.IsTemporary {
+	// The default CN-local range is not a stable table option.
+	if tableDef.AutoIncrOffset > 0 && stmt.AtTsExpr == nil && !isSubscription && !tableDef.IsTemporary {
 		for _, col := range tableDef.Cols {
 			if col.Typ.AutoIncr && !col.Hidden {
 				sql = fmt.Sprintf("SELECT %s AS `Table`, concat(%s, ' AUTO_INCREMENT=', cast(internal_auto_increment(%s,%s) as varchar(20))) AS `Create Table`", formatStrLit(tblName), formatStrLit(ddlStr), formatStrLit(dbName), formatStrLit(tblName))

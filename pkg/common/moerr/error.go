@@ -137,10 +137,6 @@ const (
 	ErrBadNullError          uint16 = 20364
 	ErrGeneratedColumnValue  uint16 = 20361
 	ErrUngroupedColumn       uint16 = 20362
-	ErrColumnJSON            uint16 = 20369
-	ErrColumnRange           uint16 = 20370
-	ErrColumnDatetime        uint16 = 20371
-	ErrNoFieldDefault        uint16 = 20368
 	ErrUnsupportedPS         uint16 = 20367
 	ErrLocalInfileDisabled   uint16 = 20360
 	ErrAggregateWithoutGroup uint16 = 20363
@@ -483,10 +479,6 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrRoleGrantedToSelf:    {ER_ROLE_GRANTED_TO_ITSELF, []string{MySQLDefaultSqlState}, "cannot grant role %s to %s"},
 	ErrDuplicateEntry:       {ER_DUP_ENTRY, []string{"23000"}, "Duplicate entry '%s' for key '%s'"},
 	ErrWrongValueCountOnRow: {ER_WRONG_VALUE_COUNT_ON_ROW, []string{"21S01"}, "Column count doesn't match value count at row %d"},
-	ErrColumnJSON:           {ER_INVALID_JSON_TEXT, []string{"22032"}, "Invalid JSON text for column '%s' at row %d"},
-	ErrColumnRange:          {ER_WARN_DATA_OUT_OF_RANGE, []string{"22003"}, "Out of range value for column '%s' at row %d"},
-	ErrColumnDatetime:       {ER_TRUNCATED_WRONG_VALUE, []string{"22007"}, "Incorrect datetime value for column '%s' at row %d"},
-	ErrNoFieldDefault:       {ER_NO_DEFAULT_FOR_FIELD, []string{"HY000"}, "Field '%s' doesn't have a default value"},
 	ErrBadFieldError:        {ER_BAD_FIELD_ERROR, []string{"42S22"}, "Unknown column '%s' in '%s'"},
 	ErrWrongDatetimeSpec:    {ER_WRONG_DATETIME_SPEC, []string{MySQLDefaultSqlState}, "wrong date/time format specifier: %s"},
 	ErrUpgrateError:         {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "CN upgrade table or view '%s.%s' under tenant '%s:%d' reports error: %s"},
@@ -1774,14 +1766,6 @@ func NewDerivedMustHaveAlias(ctx context.Context) *Error {
 	return newError(ctx, ErrDerivedMustHaveAlias)
 }
 
-func NewColumnValueError(ctx context.Context, code uint16, name string, row int) *Error {
-	return newError(ctx, code, name, row)
-}
-
-func NewNoFieldDefault(ctx context.Context, name string) *Error {
-	return newError(ctx, ErrNoFieldDefault, name)
-}
-
 func NewBadFieldError(ctx context.Context, column, table string) *Error {
 	return newError(ctx, ErrBadFieldError, column, table)
 }
@@ -2182,4 +2166,17 @@ func NewCantExecuteInReadOnlyTransaction(ctx context.Context) *Error {
 
 func NewCantChangeTxCharacteristics(ctx context.Context) *Error {
 	return newError(ctx, ErrCantChangeTxn)
+}
+
+// WithMySQLDiagnostic retains the engine code and message for internal
+// consumers while using the context-specific MySQL wire diagnostic.
+func WithMySQLDiagnostic(err error, code uint16, state string) error {
+	e, ok := err.(*Error)
+	if !ok {
+		return err
+	}
+	copyErr := *e
+	copyErr.mysqlCode = code
+	copyErr.sqlState = state
+	return &copyErr
 }

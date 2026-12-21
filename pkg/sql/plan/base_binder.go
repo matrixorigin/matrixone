@@ -931,13 +931,13 @@ func (b *baseBinder) bindBinaryExpr(astExpr *tree.BinaryExpr, depth int32, isRoo
 			if isNumericBinaryOp(astExpr.Op) && b.numericParamType == nil {
 				return b.bindNumericExprWithDefaultContext(astExpr, depth, b.defaultNumericOuterType())
 			}
-			return b.bindBinaryExprWithCurrentContext(astExpr, depth)
+			return b.bindBinaryExprWithCurrentContext(astExpr, depth, isRoot)
 		})
 	}
 	if isNumericBinaryOp(astExpr.Op) && b.numericParamType == nil {
 		return b.bindNumericExprWithDefaultContext(astExpr, depth, b.defaultNumericOuterType())
 	}
-	return b.bindBinaryExprWithCurrentContext(astExpr, depth)
+	return b.bindBinaryExprWithCurrentContext(astExpr, depth, isRoot)
 }
 
 func isBitwiseBinaryOp(op tree.BinaryOp) bool {
@@ -949,7 +949,7 @@ func isBitwiseBinaryOp(op tree.BinaryOp) bool {
 	}
 }
 
-func (b *baseBinder) bindBinaryExprWithCurrentContext(astExpr *tree.BinaryExpr, depth int32) (*Expr, error) {
+func (b *baseBinder) bindBinaryExprWithCurrentContext(astExpr *tree.BinaryExpr, depth int32, isRoot bool) (*Expr, error) {
 	switch astExpr.Op {
 	case tree.PLUS:
 		return b.bindFuncExprImplByAstExpr("+", []tree.Expr{astExpr.Left, astExpr.Right}, depth)
@@ -964,7 +964,7 @@ func (b *baseBinder) bindBinaryExprWithCurrentContext(astExpr *tree.BinaryExpr, 
 		// in the text and prepared statement protocols.
 		left, lok := astExpr.Left.(*tree.NumVal)
 		right, rok := astExpr.Right.(*tree.NumVal)
-		if lok && rok && left.Kind() == tree.Int && right.Kind() == tree.Int && b.builder != nil && b.builder.compCtx != nil {
+		if isRoot && lok && rok && left.Kind() == tree.Int && right.Kind() == tree.Int && b.builder != nil && b.builder.compCtx != nil {
 			scale := int32(4)
 			if v, err := b.builder.compCtx.ResolveVariable("div_precision_increment", true, false); err == nil {
 				if n, ok := v.(int64); ok && n >= 0 && n <= 18 {
@@ -1130,7 +1130,7 @@ func (b *baseBinder) bindNumericExprWithoutNewContext(astExpr tree.Expr, depth i
 
 func (b *baseBinder) bindNumericExprWithCurrentContext(astExpr tree.Expr, depth int32) (*Expr, error) {
 	if binary, ok := astExpr.(*tree.BinaryExpr); ok {
-		return b.bindBinaryExprWithCurrentContext(binary, depth)
+		return b.bindBinaryExprWithCurrentContext(binary, depth, false)
 	}
 	if unary, ok := astExpr.(*tree.UnaryExpr); ok {
 		return b.bindUnaryExprWithCurrentContext(unary, depth)
