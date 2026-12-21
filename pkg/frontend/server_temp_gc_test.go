@@ -57,9 +57,10 @@ func (s *fakeSession) SetSessionRoutineStatus(status string) error { return nil 
 
 type stubExecutor struct {
 	executor.SQLExecutor
-	query func() executor.Result
-	drops []string
-	drop  func(context.Context) error
+	query         func() executor.Result
+	drops         []string
+	dropCaseModes []int64
+	drop          func(context.Context) error
 }
 
 func (e *stubExecutor) Exec(ctx context.Context, sql string, opts executor.Options) (executor.Result, error) {
@@ -67,6 +68,7 @@ func (e *stubExecutor) Exec(ctx context.Context, sql string, opts executor.Optio
 		return e.query(), nil
 	}
 	e.drops = append(e.drops, sql)
+	e.dropCaseModes = append(e.dropCaseModes, opts.LowerCaseTableNames())
 	if e.drop != nil {
 		return executor.Result{}, e.drop(ctx)
 	}
@@ -118,14 +120,14 @@ func TestCleanOrphanTempTables(t *testing.T) {
 	const local, peer = "cn-gc-local", "cn_gc_PEER"
 	active, orphan := uuid.New(), uuid.New()
 	plain := defines.GenTempTableNameForCN(local, orphan, "db", "plain")
-	quoted := defines.GenTempTableNameForCN(local, orphan, "db`name", "quoted`name")
+	quoted := defines.GenTempTableNameForCN(local, orphan, "Db`Name", "Quoted`Name")
 	legacy := defines.GenTempTableName(orphan, "db", "legacy")
 	exec := &stubExecutor{}
 	rm := newTempGCRoutineManager(t, local, exec)
 	exec.query = func() executor.Result {
 		// A session published during candidate discovery must be observed.
 		rm.sessionManager.AddSession(&fakeSession{id: active.String(), tenant: "sys"})
-		return buildResult([]string{"db", "db", "db", "db`name", "db", "db", "db"}, []string{
+		return buildResult([]string{"db", "db", "db", "Db`Name", "db", "db", "db"}, []string{
 			defines.GenTempTableNameForCN(local, active, "db", "live"),
 			defines.GenTempTableNameForCN(peer, uuid.New(), "db", "peer"),
 			plain, quoted, legacy, "permanent", defines.GenTempTableName(orphan, "db", "cn$bad_alias"),
@@ -133,8 +135,8 @@ func TestCleanOrphanTempTables(t *testing.T) {
 	}
 	require.NoError(t, rm.cleanOrphanTempTables())
 	require.Len(t, exec.drops, 3)
-	for i, want := range [][2]string{{"db", plain}, {"db`name", quoted}, {"db", legacy}} {
-		stmts, err := parsers.Parse(t.Context(), dialect.MYSQL, exec.drops[i], 0)
+	for i, want := range [][2]string{{"db", plain}, {"Db`Name", quoted}, {"db", legacy}} {
+		stmts, err := parsers.Parse(t.Context(), dialect.MYSQL, exec.drops[i], exec.dropCaseModes[i])
 		require.NoError(t, err, exec.drops[i])
 		require.Len(t, stmts, 1)
 		drop := stmts[0].(*tree.DropTable)

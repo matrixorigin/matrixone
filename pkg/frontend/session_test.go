@@ -2214,6 +2214,7 @@ func TestSessionCloseDropsTemporaryTablesAsOwningTenant(t *testing.T) {
 	)
 	require.Equal(t, uint32(42), exec.opts.AccountID())
 	require.True(t, exec.opts.HasAccountID())
+	require.Equal(t, int64(0), exec.opts.LowerCaseTableNames())
 	statementOpts := exec.opts.StatementOption()
 	require.True(t, statementOpts.HasAccountID())
 	require.Equal(t, uint32(42), statementOpts.AccountID())

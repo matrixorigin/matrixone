@@ -2173,7 +2173,10 @@ func tempTableSQLExecutor(ctx context.Context, service string) (executor.SQLExec
 func dropPhysicalTempTable(
 	ctx context.Context, exec executor.SQLExecutor, opts executor.Options, db, name string,
 ) error {
-	res, err := exec.Exec(ctx, "DROP TABLE IF EXISTS "+sqlquote.QualifiedIdent(db, name), opts)
+	// These are stored catalog names. Preserve their spelling during parsing.
+	lowerCaseTableNames := int64(0)
+	res, err := exec.Exec(ctx, "DROP TABLE IF EXISTS "+sqlquote.QualifiedIdent(db, name),
+		opts.WithLowerCaseTableNames(&lowerCaseTableNames))
 	if err != nil {
 		return err
 	}

@@ -85,19 +85,23 @@ func TestTemporaryTableGCProtectsOriginalConnections(t *testing.T) {
 
 	// Leave two committed physical tables behind when their real SQL session
 	// closes by removing its cleanup aliases after the CREATEs commit.
+	exec(localConn, "set global lower_case_table_names = 0")
 	orphanConn := openTempGCConnection(t, ctx, local, "dump")
+	var caseMode int
+	require.NoError(t, orphanConn.QueryRowContext(ctx, "select @@lower_case_table_names").Scan(&caseMode))
+	require.Zero(t, caseMode)
 	exec(orphanConn, "use "+schema)
 	orphanSession, manager := tempGCOwner(t, ctx, local, orphanConn)
 	orphanID := orphanSession.GetUUIDString()
 	orphanNames := make([]string, 0, 2)
-	for _, alias := range []string{"orphan_t", "orphan`t"} {
+	for _, alias := range []string{"orphan_t", "Orphan`T"} {
 		exec(orphanConn, "create temporary table "+sqlquote.Ident(alias)+"(v int)")
 		physical, exists := orphanSession.GetTempTable(schema, alias)
 		require.True(t, exists, alias)
 		orphanNames = append(orphanNames, physical)
 		orphanSession.RemoveTempTable(schema, alias)
 	}
-	require.Contains(t, orphanNames[1], "`")
+	require.Contains(t, orphanNames[1], "Orphan`T")
 	require.NoError(t, orphanConn.Close())
 	waitTempGCOwnerGone(t, manager, orphanID)
 
