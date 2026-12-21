@@ -6938,11 +6938,13 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 		return c.compileBuildSideForBroadcastJoin(node, rs, buildScopes)
 	}
 	if hasODKUParentLookup(node) || containsStatementInvariantDiagnosticInList(c.proc, node.OnList) ||
-		c.joinNeedsLocalWindow(node, probeScopes, buildScopes) {
+		c.joinNeedsLocalWindow(node, probeScopes, buildScopes) || c.requiresCoordinator(node) {
 		// Keep WINDOW local: it has no remote encoding. The same local
 		// stage also gives statement-invariant ON diagnostics a single owner.
 		// Neither shuffle nor parallel copies may independently evaluate
-		// those diagnostic operands.
+		// those diagnostic operands. Coordinator-only functions (FOUND_ROWS(),
+		// user-level locks) read state that a remote CN's session lacks, so
+		// a shuffle must not send their join back to the query workers.
 		if !c.scopesRunOnCoordinator(probeScopes) {
 			probeScopes = []*Scope{c.newMergeScope(probeScopes)}
 		}
@@ -8897,6 +8899,18 @@ func (c *Compile) compileLocalShuffleGroup(node *plan.Node, inputSS []*Scope, no
 }
 
 func (c *Compile) compileShuffleGroup(node *plan.Node, inputSS []*Scope, nodes []*plan.Node) []*Scope {
+	if c.requiresCoordinator(node) {
+		// ensureCoordinatorOnlyFunctions moved the input to the coordinator.
+		// A shuffle would place owners on every query worker, whose rebuilt
+		// session lacks coordinator-only state (FOUND_ROWS(), user-level
+		// locks), so the group and its projection stay there as well.
+		return c.compileGroupWithoutShuffle(
+			node,
+			inputSS,
+			nodes,
+			plan2.RequiresSingleStageDistinctAgg(node),
+		)
+	}
 	stageNodes := c.shuffleStageNodes(inputSS)
 	if node.Stats.HashmapStats.ShuffleMethod == plan.ShuffleMethod_Reuse {
 		currentFirstFlag := c.anal.isFirst
