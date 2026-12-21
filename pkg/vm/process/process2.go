@@ -268,11 +268,12 @@ func (proc *Process) doPrepareForRunningWithoutPipeline() {
 // just for easy access.
 func GetQueryCtxFromProc(proc *Process) (context.Context, context.CancelFunc) {
 	base := proc.ExecutionContextBase()
-	if base.queryCancel == nil {
+	cancel := base.queryCancel
+	if cancel == nil {
 		return base.queryContext, nil
 	}
 	return base.queryContext, func() {
-		base.queryCancel(nil)
+		cancel(nil)
 	}
 }
 

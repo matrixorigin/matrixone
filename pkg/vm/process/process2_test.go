@@ -129,6 +129,26 @@ func TestBuildPipelineContext(t *testing.T) {
 	assert.Error(t, proc.Ctx.Err())
 }
 
+func TestGetQueryCtxFromProcCapturesQueryGeneration(t *testing.T) {
+	proc := &Process{
+		Base: &BaseProcess{
+			sqlContext: QueryBaseContext{outerContext: context.Background()},
+		},
+	}
+
+	first := proc.Base.GetContextBase().BuildQueryCtx(context.Background())
+	_, cancelFirst := GetQueryCtxFromProc(proc)
+	second := proc.Base.GetContextBase().BuildQueryCtx(context.Background())
+	_, cancelSecond := GetQueryCtxFromProc(proc)
+
+	cancelFirst()
+	require.Error(t, first.Err())
+	require.NoError(t, second.Err())
+
+	cancelSecond()
+	require.Error(t, second.Err())
+}
+
 func TestNewBatchFromSrcWithUntypedNull(t *testing.T) {
 	proc := NewTopProcess(context.Background(), mpool.MustNewZero(), nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	src := batch.NewWithSize(1)
