@@ -32,8 +32,8 @@ func TestJoinMapColumnSourcesShared(t *testing.T) {
 	const consumers, rows = 8, 100
 	mp := mpool.MustNewZero()
 	int64Type := types.T_int64.ToType()
-	var bats []*batch.Batch
-	for b := range 3 {
+	bats := make([]*batch.Batch, 3)
+	for b := range bats {
 		bat := batch.NewWithSize(2)
 		bat.Vecs[0] = vector.NewVec(int64Type, mp)
 		for i := range rows {
@@ -48,7 +48,7 @@ func TestJoinMapColumnSourcesShared(t *testing.T) {
 		}
 		require.NoError(t, err)
 		bat.SetRowCount(rows)
-		bats = append(bats, bat)
+		bats[b] = bat
 	}
 	jm := NewJoinMap(GroupSels{}, nil, nil, nil, bats, mp)
 	jm.IncRef(consumers)
