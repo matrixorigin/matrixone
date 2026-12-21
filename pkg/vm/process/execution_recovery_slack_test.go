@@ -400,6 +400,66 @@ func TestRecoverySlackIsHeldPerRecoveryCapacity(t *testing.T) {
 	requireRecoverySlackLedger(t, budget, g)
 }
 
+// A raise whose own slack is short and whose step cannot be admitted uses the
+// slack its generation's other recovery capacities have not drawn. Those bytes
+// are already charged, so the raise succeeds even when the memory sample has
+// no room for anything new, as when slack was held per generation.
+func TestRecoverySlackIsSharedUnderPressure(t *testing.T) {
+	const floor, raise, step = uint64(4 << 10), uint64(16), uint64(64 << 10)
+	budget := MustNewExecutionResourceBudget(1<<30, 1<<30)
+	available := uint64(1 << 30)
+	now := time.Unix(1, 0)
+	budget.memoryHeadroomProvider = func() (uint64, bool) { return available, true }
+	budget.memoryHeadroomSafety = 100
+	budget.memoryHeadroomTTL = time.Second
+	budget.memoryHeadroomNow = func() time.Time { return now }
+	g, err := budget.OpenGeneration(1)
+	require.NoError(t, err)
+	defer g.Close()
+	holder, err := NewExecutionRecoveryCapacity(g)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, holder.Close()) }()
+	raiser, err := NewExecutionRecoveryCapacity(g)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, raiser.Close()) }()
+
+	// Cache a sample, then let the holder take a step of slack.
+	require.NoError(t, g.AcquireAllocationCapacity(1))
+	g.ReleaseAllocationCapacity(1)
+	require.NoError(t, holder.EnsureCapacityInSteps(floor, step))
+	require.Equal(t, step, recoverySlack(budget, g))
+	budget.mu.Lock()
+	charged := budget.aggregateUsed
+	budget.mu.Unlock()
+
+	// The process has no room left, and the cached sample has expired.
+	available = 0
+	now = now.Add(2 * time.Second)
+	require.NoError(t, raiser.EnsureCapacityInSteps(raise, step),
+		"the raise uses the holder's slack")
+	capacity, _ := raiser.Snapshot()
+	require.Equal(t, raise, capacity)
+	require.Equal(t, step-raise, recoverySlack(budget, g))
+	budget.mu.Lock()
+	require.Equal(t, charged, budget.aggregateUsed, "nothing new was charged")
+	budget.mu.Unlock()
+	require.Zero(t, g.Snapshot().RejectCount)
+	require.Equal(t, floor+raise, g.Used())
+	requireRecoverySlackLedger(t, budget, g)
+
+	// Both capacities still draw what is left.
+	require.NoError(t, holder.EnsureCapacityInSteps(floor+raise, step))
+	require.NoError(t, raiser.EnsureCapacityInSteps(2*raise, step))
+	require.Equal(t, step-3*raise, recoverySlack(budget, g))
+	requireRecoverySlackLedger(t, budget, g)
+
+	// More than all the slack still fails, as the exact raise does.
+	require.Error(t, raiser.EnsureCapacityInSteps(2*raise+step, step))
+	capacity, _ = raiser.Snapshot()
+	require.Equal(t, 2*raise, capacity)
+	requireRecoverySlackLedger(t, budget, g)
+}
+
 // A raise that its slack covers does not take the budget's lock.
 func TestRecoverySlackDrawTakesNoBudgetLock(t *testing.T) {
 	const floor, step = uint64(4 << 10), uint64(64 << 10)

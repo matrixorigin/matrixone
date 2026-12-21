@@ -1203,7 +1203,8 @@ func (g *ExecutionResourceGeneration) AvailableMemory() (uint64, error) {
 	if g.closed || b.closed {
 		return 0, ErrExecutionResourceClosed
 	}
-	b.syncRecoverySlackLocked()
+	// A planning hint: draws not yet synced may still count as recovery
+	// slack (execution_recovery_slack.go).
 	used, aggregateUsed := g.committedLocked(), b.committedLocked()
 	if used > g.cap {
 		return 0, ErrExecutionResourceInvalid
