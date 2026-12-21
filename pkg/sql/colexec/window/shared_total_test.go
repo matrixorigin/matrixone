@@ -558,10 +558,10 @@ func TestSharedTotalArgumentRepresentationChanges(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mp := mpool.MustNewZero()
 			proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
-			var input []*batch.Batch
+			input := make([]*batch.Batch, 0, len(tc.input))
 			rows := 0
-			for _, make := range tc.input {
-				bat := make(t, mp)
+			for _, build := range tc.input {
+				bat := build(t, mp)
 				rows += bat.RowCount()
 				input = append(input, bat)
 			}
