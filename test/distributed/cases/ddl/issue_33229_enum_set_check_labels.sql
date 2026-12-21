@@ -62,16 +62,17 @@ create table b2 (s SET('') , g SET('a','b') generated always as (s) stored);
 insert into b2 (s) values ('');
 select s+0 as s_ord, g+0 as g_ord from b2;
 
--- CHECK and SELECT agree under the numeric cast root
+-- Stored CHECK still sees the ordinal under CONCAT, so it rejects 220 (#35513).
 create table b3 (e ENUM('11','22'), k int primary key, constraint c3 check (CAST(CONCAT(e,'0') AS UNSIGNED)=220));
 insert into b3 (k,e) values (1,'22');
 select count(*) as rows_rejected from b3;
 select count(*) as matched from b3 where CAST(CONCAT(e,'0') AS UNSIGNED)=220;
 
--- accepted control aligned with SELECT
+-- CHECK accepts 20. The query reads the label, so both the projection and filter see 220 (#35439).
 create table b4 (e ENUM('11','22'), k int primary key, constraint c4 check (CAST(CONCAT(e,'0') AS UNSIGNED)=20));
 insert into b4 (k,e) values (1,'22');
-select k, e, CAST(CONCAT(e,'0') AS UNSIGNED) as p from b4 where CAST(CONCAT(e,'0') AS UNSIGNED)=20;
+select k, e, CAST(CONCAT(e,'0') AS UNSIGNED) as p from b4 where CAST(CONCAT(e,'0') AS UNSIGNED)=220;
+select count(*) as ordinal_matches from b4 where CAST(CONCAT(e,'0') AS UNSIGNED)=20;
 
 -- label CHECK control
 create table b5 (e ENUM('11','22'), k int primary key, constraint c5 check (e='22'));

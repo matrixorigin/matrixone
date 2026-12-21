@@ -66,9 +66,12 @@ matched
 0
 create table b4 (e ENUM('11','22'), k int primary key, constraint c4 check (CAST(CONCAT(e,'0') AS UNSIGNED)=20));
 insert into b4 (k,e) values (1,'22');
-select k, e, CAST(CONCAT(e,'0') AS UNSIGNED) as p from b4 where CAST(CONCAT(e,'0') AS UNSIGNED)=20;
+select k, e, CAST(CONCAT(e,'0') AS UNSIGNED) as p from b4 where CAST(CONCAT(e,'0') AS UNSIGNED)=220;
 k    e    p
-1    22    20
+1    22    220
+select count(*) as ordinal_matches from b4 where CAST(CONCAT(e,'0') AS UNSIGNED)=20;
+ordinal_matches
+0
 create table b5 (e ENUM('11','22'), k int primary key, constraint c5 check (e='22'));
 insert into b5 (k,e) values (1,'22');
 insert into b5 (k,e) values (2,'11');
