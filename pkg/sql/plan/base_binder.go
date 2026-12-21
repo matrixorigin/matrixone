@@ -3462,7 +3462,7 @@ func (b *baseBinder) bindQuantifiedComparison(left, right *Expr, kind plan.Subqu
 			}
 			id = n.Children[0]
 		}
-		return b.builder.generateRowComparisonWithSource(op, left, []*Expr{right}, true, inner, inner)
+		return b.builder.generateRowComparisonWithSource(op, left, []*Expr{right}, true, inner)
 	}
 
 	sub.Typ = kind

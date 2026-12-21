@@ -16,7 +16,6 @@ package plan
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
 
@@ -95,7 +94,7 @@ func TestRowOrderingAllowanceIsLabelDisplayOnly(t *testing.T) {
 		left := &Expr{Expr: &planpb.Expr_List{List: &planpb.ExprList{List: []*Expr{
 			makePlan2StringConstExprWithType("1"), makePlan2Int64ConstExprWithType(0),
 		}}}}
-		_, err := builder.generateRowComparisonWithProjects("<", left, []*Expr{field, makePlan2Int64ConstExprWithType(1)}, true, nil)
+		_, err := builder.generateRowComparisonWithProjects("<", left, []*Expr{field, makePlan2Int64ConstExprWithType(1)}, true)
 		if unsafe {
 			assert.ErrorContains(t, err, "volatile row ordering comparison", field)
 		} else {
@@ -208,22 +207,7 @@ func TestRowOrderingLabelRowRejectsOrdinalAsText(t *testing.T) {
 			"ordinal in arithmetic":        {[]*Expr{bind("length", label()), bind("+", castTo(column(), types.T_uint64), number(1))}, []*Expr{number(1), number(5)}, false},
 		} {
 			left := &Expr{Expr: &planpb.Expr_List{List: &planpb.ExprList{List: row.left}}}
-			_, err := builder.generateRowComparisonWithProjects("<", left, row.right, true, nil)
-			if row.rejected {
-				assert.ErrorContains(t, err, "ENUM or SET ordinal", "%s: %s", tc.display, name)
-			} else {
-				assert.NoError(t, err, "%s: %s", tc.display, name)
-			}
-
-			// The subquery's own select list counts too, behind its references.
-			// Without a label outside, the row takes the ordinary path.
-			if !slices.ContainsFunc(row.left[:len(row.left)-1], containsVolatileFunction) {
-				continue
-			}
-			source := NewBindContext(builder, nil)
-			source.projectTag = builder.genNewBindTag()
-			source.results = row.right
-			_, err = builder.generateRowComparison("<", left, source, false, true)
+			_, err := builder.generateRowComparisonWithProjects("<", left, row.right, true)
 			if row.rejected {
 				assert.ErrorContains(t, err, "ENUM or SET ordinal", "%s: %s", tc.display, name)
 			} else {
@@ -283,8 +267,8 @@ func TestRowOrderingLabelSharesImplicitConversions(t *testing.T) {
 	}
 }
 
-// The compared projects of a subquery over a table are references to its own
-// select list, aggregates or groups. The ordinal check has to see those.
+// A compared field can be a reference to a value computed elsewhere in the plan.
+// The ordinal check has to see it on either side of the comparison.
 func TestRowOrderingLabelRowRejectsOrdinalInSubquery(t *testing.T) {
 	const table = "constraint_test.single_idx_t"
 	for _, valType := range []planpb.Type{
@@ -303,6 +287,13 @@ func TestRowOrderingLabelRowRejectsOrdinalInSubquery(t *testing.T) {
 			"select (length(t.val), 0) > (select max(cast(concat(u.val, '0') as unsigned)), 0 from %[1]s u where u.id = t.id) from %[1]s t",
 			"select (length(t.val), 0) > (select max(cast(concat(u.val, '0') as unsigned)), 0 from %[1]s u) from %[1]s t",
 			"select (length(t.val), 0) > (select cast(concat(u.val, '0') as unsigned), 0 from %[1]s u limit 1) from %[1]s t",
+			"select ((select cast(concat(u.val, '0') as unsigned) from %[1]s u where u.id = t.id), 0) < (select length(t.val), 0) from %[1]s t",
+			"select (length(t.val), (select cast(concat(u.val, '0') as unsigned) from %[1]s u where u.id = t.id)) < (select 1, 50) from %[1]s t",
+			"select (length(t.val), 0) > (select d.x, 0 from (select id, cast(concat(val, '0') as unsigned) x from %[1]s) d where d.id = t.id) from %[1]s t",
+			"select (length(t.val), 0) > (select cast(concat(u.val, '0') as unsigned), 0 from %[1]s u where false union all select 1, 0) from %[1]s t",
+			"select (length(t.val), max(cast(concat(t.val, '0') as unsigned)) over ()) < (select 1, 50) from %[1]s t",
+			"select (max(cast(concat(t.val, '0') as unsigned)), length(t.val), 0) < (select 50, 1, 0) from %[1]s t group by t.val",
+			"with c as (select id, cast(concat(val, '0') as unsigned) x from %[1]s) select (length(t.val), c.x) < (select 1, 50) from %[1]s t join c on c.id = t.id",
 		} {
 			err := build(fmt.Sprintf(sql, table))
 			if ordinal {

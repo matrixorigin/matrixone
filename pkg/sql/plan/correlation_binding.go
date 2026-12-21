@@ -673,7 +673,7 @@ func (builder *QueryBuilder) bindDependentSubquery(sub *plan.SubqueryRef, statem
 			op = "="
 		}
 		var err error
-		call.Comparison, err = builder.generateRowComparisonWithProjects(op, left, rhs, false, nil)
+		call.Comparison, err = builder.generateRowComparisonWithProjects(op, left, rhs, false)
 		if err != nil {
 			return nil, err
 		}
