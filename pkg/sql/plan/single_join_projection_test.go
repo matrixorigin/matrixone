@@ -33,6 +33,7 @@ func TestSingleJoinUnmatchedRowIsNull(t *testing.T) {
 	const (
 		guarded = iota // CASE WHEN key IS NOT NULL THEN expr END above the join
 		plain          // expr above the join
+		column         // a column of the inner scan
 		below          // expr below the join
 	)
 	for _, test := range []struct {
@@ -46,11 +47,17 @@ func TestSingleJoinUnmatchedRowIsNull(t *testing.T) {
 		{"function not known to propagate NULL", "(select abs(r.r_regionkey) " + table, guarded},
 		{"arithmetic", "(select r.r_regionkey + 1 " + table, plain},
 		{"coalesce of columns", "(select coalesce(r.r_name, r.r_comment) " + table, plain},
-		// NULL <=> NULL matches, so a matched row can have a NULL key.
-		{"no key", "(select coalesce(r.r_name, 'x') from tpch.region r where r.r_regionkey <=> n.n_regionkey) as v", below},
-		{"no condition", "(select coalesce(r.r_name, 'x') from tpch.region r) as v", below},
+		// NULL <=> NULL matches, so only the primary key proves a match.
+		{"NULL-safe comparison", "(select coalesce(r.r_name, 'x') from tpch.region r where r.r_regionkey <=> n.n_regionkey) as v", guarded},
 		{"key is not NULL for a missing row", `(select v.x from (select coalesce(r.r_regionkey, 1) k, coalesce(r.r_name, 'x') x
-			from tpch.region r) v where v.k = n.n_regionkey) as v`, below},
+			from tpch.region r) v where v.k = n.n_regionkey) as v`, guarded},
+		// The first comparison has no usable key, the second one has.
+		{"later key", `(select r.r_name from tpch.region r
+			where coalesce(r.r_name, 'x') > n.n_name and r.r_regionkey = n.n_regionkey) as v`, column},
+		// Computing the whole key for a missing row could fail.
+		{"computed key", `(select abs(r.r_regionkey) from tpch.region r
+			where r.r_regionkey + abs(coalesce(r.r_regionkey, 5) - 1) = n.n_regionkey) as v`, guarded},
+		{"no condition", "(select coalesce(r.r_name, 'x') from tpch.region r) as v", below},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
@@ -74,6 +81,10 @@ func TestSingleJoinUnmatchedRowIsNull(t *testing.T) {
 			}
 			// No PROJECT hides the inner scan or join from later rules.
 			require.NotEqual(t, plan.Node_PROJECT, inner.NodeType)
+			if test.want == column {
+				require.NotNil(t, value.GetCol())
+				return
+			}
 			require.NotNil(t, value.GetF())
 			if test.want == plain {
 				require.NotEqual(t, "case", value.GetF().Func.ObjName)
@@ -83,6 +94,7 @@ func TestSingleJoinUnmatchedRowIsNull(t *testing.T) {
 			require.False(t, value.Typ.NotNullable)
 			matched := value.GetF().Args[0].GetF()
 			require.Equal(t, "isnotnull", matched.Func.ObjName)
+			require.NotNil(t, matched.Args[0].GetCol(), "the guard reads a column and computes nothing")
 			key := single.ProjectList[matched.Args[0].GetCol().ColPos].GetCol()
 			require.Equal(t, int32(nullChild), key.RelPos, "the key comes from the NULL-extended child")
 		})
@@ -106,7 +118,7 @@ func TestSingleJoinWithoutKeyKeepsProjectionOfNullChild(t *testing.T) {
 				return &plan.Node{NodeId: id, NodeType: plan.Node_PROJECT, BindingTags: []int32{tag}, Children: []int32{child},
 					ProjectList: []*plan.Expr{newSubqueryBoolConst(true)}}
 			}
-			builder := &QueryBuilder{qry: &plan.Query{Nodes: []*plan.Node{
+			builder := &QueryBuilder{compCtx: NewMockOptimizer(false, newPlanTestProcess(t)).CurrentContext(), qry: &plan.Query{Nodes: []*plan.Node{
 				{NodeId: 0, NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{1}},
 				{NodeId: 1, NodeType: plan.Node_FILTER, Children: []int32{0}},
 				project(2, 1, 11),
@@ -163,4 +175,27 @@ func TestSingleJoinKeepsMatchMarkerBelow(t *testing.T) {
 		}
 	}
 	require.NotZero(t, cases)
+}
+
+// Below the SINGLE join, a LEFT join can make the primary key of its right input
+// NULL in a matched row too. That key must not guard the other input's values.
+func TestSingleJoinKeyIgnoresNullableInput(t *testing.T) {
+	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+		select n.n_nationkey, (select coalesce(a.x, 7)
+			from (select r_regionkey k, r_regionkey x from tpch.region) a
+			left join (select s_suppkey k, s_name y from tpch.supplier) s on a.k = s.k
+			where a.k <=> n.n_regionkey and coalesce(s.y, 'x') <> 'z') as v
+		from tpch.nation n`)
+	require.NoError(t, err)
+	query := logicPlan.GetQuery()
+	for _, node := range query.Nodes {
+		for _, expr := range node.ProjectList {
+			fn := expr.GetF()
+			if fn == nil || fn.Func.ObjName != "case" {
+				continue
+			}
+			col := fn.Args[0].GetF().Args[0].GetCol()
+			require.NotContains(t, col.Name, "s_suppkey")
+		}
+	}
 }

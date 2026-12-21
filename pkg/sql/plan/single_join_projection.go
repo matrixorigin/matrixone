@@ -27,37 +27,37 @@ import (
 // NULL into a value would give an unmatched row that value instead of NULL.
 //
 // Such an expression is inlined as CASE WHEN key IS NOT NULL THEN expr END, where
-// key is an inner column that every match proves to be not NULL. It is not
-// computed below the join instead: there it would also run, and could fail, for
-// inner rows that no outer row selects, and its PROJECT would hide the scan from
-// the runtime filter of a right-sided SINGLE join. The PROJECT stays only when the
-// join has no such key.
+// key is an inner column that is not NULL in any matched row. It is not computed
+// below the join instead: there it would also run, and could fail, for inner rows
+// that no outer row selects, and its PROJECT would hide the scan from the runtime
+// filter of a right-sided SINGLE join. The PROJECT stays only when there is no key.
 
 // singleJoinNulls describes the SINGLE joins whose NULL-extended side holds a node.
 type singleJoinNulls struct {
-	// matchKey is the join's match key, or nil if it has none.
-	matchKey *plan.Expr
+	// keys are inner columns that are not NULL in any row the join matches. An
+	// inlined projection must leave at least one of them usable.
+	keys []*plan.Expr
+	// conditional is false when the join has no condition. It then reads every
+	// inner row, so computing a value below it runs for no additional rows.
+	conditional bool
 	// outer is the next SINGLE join above, or nil.
 	outer *singleJoinNulls
 }
 
-// singleJoinMatchKey returns a column of the NULL-extended child that is not NULL
-// in every row the join matches: one that a comparison in the join condition reads
-// through functions that only propagate NULL. It returns nil if there is none.
-func (builder *QueryBuilder) singleJoinMatchKey(join *plan.Node, childID int32) *plan.Expr {
+func (builder *QueryBuilder) newSingleJoinNulls(join *plan.Node, childID int32, outer *singleJoinNulls) *singleJoinNulls {
+	nulls := &singleJoinNulls{conditional: len(join.OnList) > 0, outer: outer}
 	tags := builder.enumerateTags(childID)
 	for _, cond := range join.OnList {
-		fn := cond.GetF()
-		if fn == nil || !isStrictComparison(fn.Func) {
-			continue
-		}
-		for _, arg := range fn.Args {
-			if key := nullPropagatingColumn(arg, tags); key != nil {
-				return key
+		if fn := cond.GetF(); fn != nil && isStrictComparison(fn.Func) {
+			for _, arg := range fn.Args {
+				nulls.keys = appendNullPropagatingColumns(nulls.keys, arg)
 			}
 		}
 	}
-	return nil
+	nulls.keys = slices.DeleteFunc(nulls.keys, func(key *plan.Expr) bool {
+		return !slices.Contains(tags, key.GetCol().RelPos)
+	})
+	return nulls
 }
 
 func isStrictComparison(fn *plan.ObjectRef) bool {
@@ -70,24 +70,33 @@ func isStrictComparison(fn *plan.ObjectRef) bool {
 	return false
 }
 
-// nullPropagatingColumn returns a column of tags whose NULL makes expr NULL.
-func nullPropagatingColumn(expr *plan.Expr, tags []int32) *plan.Expr {
+// joinHiddenChild returns the child whose columns are not visible above the join,
+// or -1. Nothing inlined from it can reach a SINGLE join above.
+func joinHiddenChild(join *plan.Node) int {
+	switch join.JoinType {
+	case plan.Node_SEMI, plan.Node_ANTI, plan.Node_MARK:
+		if join.IsRightJoin {
+			return 0
+		}
+		return 1
+	}
+	return -1
+}
+
+// appendNullPropagatingColumns appends the columns whose NULL alone makes expr
+// NULL. None of them is NULL when expr is not.
+func appendNullPropagatingColumns(cols []*plan.Expr, expr *plan.Expr) []*plan.Expr {
 	switch impl := expr.Expr.(type) {
 	case *plan.Expr_Col:
-		if slices.Contains(tags, impl.Col.RelPos) {
-			return expr
-		}
+		cols = append(cols, expr)
 	case *plan.Expr_F:
-		if !nullPropagatesThroughDeepScalarConsumer(impl.F.Func) {
-			return nil
-		}
-		for _, arg := range impl.F.Args {
-			if col := nullPropagatingColumn(arg, tags); col != nil {
-				return col
+		if nullPropagatesThroughDeepScalarConsumer(impl.F.Func) {
+			for _, arg := range impl.F.Args {
+				cols = appendNullPropagatingColumns(cols, arg)
 			}
 		}
 	}
-	return nil
+	return cols
 }
 
 // nullPropagatesFromColumn reports whether expr is proven to be NULL when every
@@ -109,34 +118,115 @@ func nullPropagatesFromColumn(expr *plan.Expr) bool {
 }
 
 // canInlineAboveSingleJoin reports whether the select list of project can move
-// above the SINGLE joins that NULL-extend it without giving an unmatched row a value.
-func (builder *QueryBuilder) canInlineAboveSingleJoin(project *plan.Node, single *singleJoinNulls) bool {
-	for ; single != nil; single = single.outer {
-		if key := single.matchKey.GetCol(); key != nil && slices.Contains(project.BindingTags, key.RelPos) &&
-			!nullPropagatesFromColumn(project.ProjectList[key.ColPos]) {
-			// Inlined, the key itself would not be NULL for an unmatched row.
+// above the SINGLE joins that NULL-extend it without giving an unmatched row a
+// value. If so, it updates the keys of these joins for the inlined projection.
+// nullable: another join below the nearest SINGLE join can NULL-extend project too.
+func (builder *QueryBuilder) canInlineAboveSingleJoin(project *plan.Node, single *singleJoinNulls, nullable bool) bool {
+	if single == nil {
+		return true
+	}
+	guard := false
+	for _, expr := range project.ProjectList {
+		if nullPropagatesFromColumn(expr) {
+			continue
+		}
+		guard = true
+		if builder.nullUnlessMatched(expr, newSubqueryBoolConst(true)) == nil {
 			return false
 		}
-		for _, expr := range project.ProjectList {
-			if !nullPropagatesFromColumn(expr) &&
-				(single.matchKey == nil || builder.nullUnlessMatched(expr, single.matchKey) == nil) {
-				return false
+	}
+
+	var updated [][]*plan.Expr
+	for nulls := single; nulls != nil; nulls = nulls.outer {
+		var keys []*plan.Expr
+		for _, key := range nulls.keys {
+			if col := key.GetCol(); slices.Contains(project.BindingTags, col.RelPos) {
+				// Test a column the key reads, not the key: computing the key for a
+				// missing row could fail.
+				keys = appendNullPropagatingColumns(keys, project.ProjectList[col.ColPos])
+			} else {
+				keys = append(keys, key)
 			}
 		}
+		if len(keys) == 0 && !guard && len(nulls.keys) == 0 {
+			updated = append(updated, nil)
+			continue
+		}
+		// Rows of the outer joins can lack a match in the nearest one, so only that
+		// one can rely on a stored column that is never NULL.
+		if len(keys) == 0 && nulls == single && nulls.conditional && !nullable {
+			if key := builder.visiblePrimaryKey(project.Children[0]); key != nil {
+				keys = append(keys, key)
+			}
+		}
+		if len(keys) == 0 {
+			return false
+		}
+		updated = append(updated, keys)
+	}
+	for i, nulls := 0, single; nulls != nil; i, nulls = i+1, nulls.outer {
+		nulls.keys = updated[i]
 	}
 	return true
 }
 
-// nullUnlessMatched returns CASE WHEN key IS NOT NULL THEN expr END, or nil if
-// CASE would change the type of expr.
-func (builder *QueryBuilder) nullUnlessMatched(expr, key *plan.Expr) *plan.Expr {
-	ctx := builder.GetContext()
-	matched, err := BindFuncExprImplByPlanExpr(ctx, "isnotnull", []*plan.Expr{DeepCopyExpr(key)})
-	if err != nil {
-		return nil
+// visiblePrimaryKey returns the primary key of a table scan that every row of the
+// node reads and whose columns are visible above the node, or nil.
+func (builder *QueryBuilder) visiblePrimaryKey(nodeID int32) *plan.Expr {
+	node := builder.qry.Nodes[nodeID]
+	switch node.NodeType {
+	case plan.Node_FILTER, plan.Node_SORT:
+		return builder.visiblePrimaryKey(node.Children[0])
+	case plan.Node_JOIN:
+		if node.JoinType == plan.Node_INNER {
+			for _, childID := range node.Children {
+				if key := builder.visiblePrimaryKey(childID); key != nil {
+					return key
+				}
+			}
+		}
+	case plan.Node_TABLE_SCAN:
+		if node.TableDef == nil || node.TableDef.Pkey == nil || len(node.BindingTags) == 0 {
+			return nil
+		}
+		for i, col := range node.TableDef.Cols {
+			if col.Name == node.TableDef.Pkey.PkeyColName {
+				return GetColExpr(col.Typ, node.BindingTags[0], int32(i))
+			}
+		}
 	}
-	guarded, err := BindFuncExprImplByPlanExpr(ctx, "case",
-		[]*plan.Expr{matched, DeepCopyExpr(expr), makePlan2NullConstExprWithType()})
+	return nil
+}
+
+// guardSingleJoinValues makes the values inlined from the NULL-extended child of a
+// SINGLE join NULL for an unmatched row.
+func (builder *QueryBuilder) guardSingleJoinValues(values map[[2]int32]*plan.Expr, nulls *singleJoinNulls, projMap map[[2]int32]*plan.Expr) {
+	if len(nulls.keys) == 0 {
+		return
+	}
+	var matched *plan.Expr
+	for ref, expr := range values {
+		if nullPropagatesFromColumn(expr) {
+			continue
+		}
+		if matched == nil {
+			var err error
+			matched, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*plan.Expr{DeepCopyExpr(nulls.keys[0])})
+			if err != nil {
+				return
+			}
+		}
+		if guarded := builder.nullUnlessMatched(expr, matched); guarded != nil {
+			projMap[ref] = guarded
+		}
+	}
+}
+
+// nullUnlessMatched returns CASE WHEN matched THEN expr END, or nil if CASE would
+// change the type of expr.
+func (builder *QueryBuilder) nullUnlessMatched(expr, matched *plan.Expr) *plan.Expr {
+	guarded, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "case",
+		[]*plan.Expr{DeepCopyExpr(matched), DeepCopyExpr(expr), makePlan2NullConstExprWithType()})
 	if err != nil {
 		return nil
 	}

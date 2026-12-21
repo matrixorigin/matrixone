@@ -189,6 +189,11 @@ insert into null_ext_a values (-9223372036854775808, 0);
 select o.id, (select a.id - 1 from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
 select o.id, (select abs(a.id) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
 select o.id, (select coalesce(a.id - 1, 7) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
+select o.id, (select abs(a.id) from null_ext_a a where a.id <=> o.id) as v from null_ext_o o order by o.id;
+select o.id, (select coalesce(a.id - 1, 7) from null_ext_a a where a.id <=> o.id) as v from null_ext_o o order by o.id;
+-- The join key must not be computed for an unmatched row: it would overflow there.
+select o.id, (select abs(a.id) from null_ext_a a where a.id + abs(coalesce(a.id, -9223372036854775807) - 1) = o.id and a.id > 0) as v from null_ext_o o order by o.id;
+select o.id, (select coalesce(a.n, 7) from null_ext_a a where coalesce(a.n, 7) > o.id and a.id = o.id) as v from null_ext_o o order by o.id;
 
 -- @case
 -- @desc:ONLY_FULL_GROUP_BY allows inner HAVING to reference an ungrouped outer row

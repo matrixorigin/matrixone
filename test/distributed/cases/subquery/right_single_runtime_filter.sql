@@ -45,6 +45,14 @@ from small_lookup s
 order by s.id;
 
 -- @case
+-- @desc: the order of the join conditions does not cost the RF (#35522)
+-- @label:bvt
+explain select s.id, (select b.v from big_pk b
+              where coalesce(b.v, 0) > s.min_v and b.id = s.lookup_id) as scalar_v
+from small_lookup s
+order by s.id;
+
+-- @case
 -- @desc: leading cluster-key RF prunes ranges while a non-PK row filter preserves exact semantics
 -- @label:bvt
 create table big_cluster(id bigint, cluster_key bigint, v bigint) cluster by(cluster_key);

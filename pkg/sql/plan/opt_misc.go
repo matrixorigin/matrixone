@@ -142,10 +142,9 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 		return builder.removeSimpleProjectionsUnder(node.Children[0], plan.Node_UNKNOWN, false, flag, single, colRefCnt)
 	}
 	projMap := make(map[[2]int32]*plan.Expr)
-	// For a SINGLE join: the expressions inlined from its NULL-extended child, and
-	// a key of that child that is NULL exactly when the outer row has no match.
+	// For a SINGLE join: the expressions inlined from its NULL-extended child.
 	var nullExtended map[[2]int32]*plan.Expr
-	var matchKey *plan.Expr
+	var nulls *singleJoinNulls
 
 	switch node.NodeType {
 	case plan.Node_JOIN:
@@ -153,14 +152,17 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 		rightFlag := flag || node.JoinType == plan.Node_LEFT || node.JoinType == plan.Node_OUTER ||
 			node.JoinType == plan.Node_ASOF_LEFT
 		childSingle := [2]*singleJoinNulls{single, single}
+		if hidden := joinHiddenChild(node); hidden >= 0 {
+			childSingle[hidden] = nil
+		}
 		nullChild := -1
 		if node.JoinType == plan.Node_SINGLE {
 			nullChild = 1
 			if nodeNullExtendsChild(node, 0) {
 				nullChild = 0
 			}
-			matchKey = builder.singleJoinMatchKey(node, node.Children[nullChild])
-			childSingle[nullChild] = &singleJoinNulls{matchKey: matchKey, outer: single}
+			nulls = builder.newSingleJoinNulls(node, node.Children[nullChild], single)
+			childSingle[nullChild] = nulls
 		}
 
 		newChildID, childProjMap := builder.removeSimpleProjectionsUnder(node.Children[0], plan.Node_JOIN, false, leftFlag, childSingle[0], colRefCnt)
@@ -248,15 +250,8 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 	replaceColumnsForNode(node, projMap)
 	// The join condition reads the inner rows themselves. Only the nodes above
 	// the join see NULLs in place of a missing row.
-	if len(nullExtended) > 0 && matchKey != nil {
-		key := replaceColumnsForExpr(DeepCopyExpr(matchKey), projMap)
-		for ref, expr := range nullExtended {
-			if !nullPropagatesFromColumn(expr) {
-				if guarded := builder.nullUnlessMatched(expr, key); guarded != nil {
-					projMap[ref] = guarded
-				}
-			}
-		}
+	if len(nullExtended) > 0 {
+		builder.guardSingleJoinValues(nullExtended, nulls, projMap)
 	}
 	if node.NodeType == plan.Node_APPLY && len(node.Children) == 2 {
 		// Correlated function arguments consume the left sibling's output,
@@ -265,7 +260,7 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 		replaceColumnsForExprList(right.TblFuncExprList, projMap)
 	}
 
-	if builder.canRemoveProject(parentType, node, matchAbove) && builder.canInlineAboveSingleJoin(node, single) {
+	if builder.canRemoveProject(parentType, node, matchAbove) {
 		allColRef := true
 		tag := node.BindingTags[0]
 		for i, proj := range node.ProjectList {
@@ -278,7 +273,7 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 			}
 		}
 
-		if allColRef {
+		if allColRef && builder.canInlineAboveSingleJoin(node, single, flag) {
 			tag := node.BindingTags[0]
 			for i, proj := range node.ProjectList {
 				projMap[[2]int32{tag, int32(i)}] = proj
