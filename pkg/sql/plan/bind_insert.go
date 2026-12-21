@@ -1824,14 +1824,9 @@ func (builder *QueryBuilder) validateUnusedODKU(
 		builder.odkuValidationParams = previousParams
 		builder.qry.Steps = previousSteps
 	}()
-	updates, _, _, err := builder.bindOnDuplicateAssignments(bindCtx, tableDef, scanTag, selectTag, assignments)
+	_, _, _, err := builder.bindOnDuplicateAssignments(bindCtx, tableDef, scanTag, selectTag, assignments)
 	if err != nil {
 		return err
-	}
-	for _, name := range tableDef.Pkey.Names {
-		if _, ok := updates[name]; ok {
-			return moerr.NewUnsupportedDML(builder.GetContext(), "update primary key on duplicate")
-		}
 	}
 	dependencies := NewGetParamRule()
 	for _, node := range builder.qry.Nodes[firstNewNode:] {
@@ -1985,17 +1980,6 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			updateExprs[col.Name] = genExpr
 			orderedNames = append(orderedNames, col.Name)
 			orderedExprs = append(orderedExprs, genExpr)
-		}
-	}
-
-	for _, part := range tableDef.Pkey.Names {
-		if _, ok := updateExprs[part]; ok {
-			// Generated columns are auto-recomputed, not explicitly updated by the user.
-			// Allow them in PK even though they appear in updateExprs.
-			if idx, exists := tableDef.Name2ColIndex[part]; exists && tableDef.Cols[idx].GeneratedCol != nil {
-				continue
-			}
-			return 0, moerr.NewUnsupportedDML(builder.GetContext(), "update primary key on duplicate")
 		}
 	}
 
