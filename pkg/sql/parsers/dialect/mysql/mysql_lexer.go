@@ -256,6 +256,7 @@ func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.cteEffects = nil
 	l.cteBindings = nil
 	l.calcFoundRowsCount = 0
+	l.pendingSkipLocked = false
 }
 
 func (l *Lexer) HasSQLMode(flag SQLModeFlag) bool {

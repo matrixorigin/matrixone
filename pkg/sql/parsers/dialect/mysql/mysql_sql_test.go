@@ -5677,3 +5677,18 @@ func TestDoExpressions(t *testing.T) {
 		require.Error(t, err, invalid)
 	}
 }
+
+func TestForUpdateSkipLocked(t *testing.T) {
+	sql := "select locked from t for update skip locked; select * from t for update"
+	stmts, err := Parse(context.Background(), sql, 1)
+	require.NoError(t, err)
+	require.Len(t, stmts, 2)
+	defer stmts[0].Free()
+	defer stmts[1].Free()
+	require.Equal(t, tree.SelectLockForUpdateSkipLocked, stmts[0].(*tree.Select).SelectLockInfo.LockType)
+	require.Equal(t, tree.SelectLockForUpdate, stmts[1].(*tree.Select).SelectLockInfo.LockType)
+	for _, suffix := range []string{"skip", "skip other", "skip `locked`", "skip locked extra"} {
+		_, err := ParseOne(context.Background(), "select * from t for update "+suffix, 1)
+		require.Error(t, err, suffix)
+	}
+}

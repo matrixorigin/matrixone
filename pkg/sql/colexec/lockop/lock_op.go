@@ -197,13 +197,25 @@ func lockAvailableRows(bat *batch.Batch, proc *process.Process, op *LockOp, anal
 	if len(op.targets) != 1 || !op.targets[0].requireExactRows || op.targets[0].lockTable {
 		return moerr.NewNotSupported(proc.Ctx, "SKIP LOCKED requires exact row locks")
 	}
+	target := op.targets[0]
+	pk := target.primaryColumnIndexInBatch
+	refresh := target.refreshTimestampIndexInBatch
+	// The refresh vector starts empty and performLock appends only for
+	// successful rows. Window only the input key, never that output vector.
+	one := batch.NewWithSize(len(bat.Vecs))
+	one.SetRowCount(1)
+	if refresh >= 0 {
+		one.SetVector(refresh, bat.GetVector(refresh))
+	}
 	keep := make([]int64, 0, bat.RowCount())
 	for i := 0; i < bat.RowCount(); i++ {
-		one, err := bat.Window(i, i+1)
+		key, err := bat.GetVector(pk).Window(i, i+1)
 		if err != nil {
 			return err
 		}
+		one.SetVector(pk, key)
 		err = performLock(one, proc, op, analyzer, 0)
+		key.Free(proc.Mp())
 		if moerr.IsMoErrCode(err, moerr.ErrLockConflict) {
 			continue
 		}
@@ -213,7 +225,14 @@ func lockAvailableRows(bat *batch.Batch, proc *process.Process, op *LockOp, anal
 		keep = append(keep, int64(i))
 	}
 	if len(keep) != bat.RowCount() {
-		bat.Shrink(keep, false)
+		seen := make(map[*vector.Vector]bool, len(bat.Vecs))
+		for idx, v := range bat.Vecs {
+			if int32(idx) != refresh && v != nil && !seen[v] {
+				v.Shrink(keep, false)
+				seen[v] = true
+			}
+		}
+		bat.SetRowCount(len(keep))
 	}
 	return nil
 }
