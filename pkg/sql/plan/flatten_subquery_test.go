@@ -2497,6 +2497,33 @@ func TestWrappedCorrelatedScalarProjectionIsEvaluatedAfterJoin(t *testing.T) {
 	require.ErrorContains(t, err, "wrapped correlated scalar projection cannot be safely decorrelated")
 }
 
+func TestCorrelatedScalarProjectionKeepsGuardedInnerExpression(t *testing.T) {
+	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
+		SELECT (SELECT CASE WHEN n.n_regionkey = 0 THEN abs(r.r_regionkey - 1) ELSE 7 END
+		          FROM region r WHERE r.r_regionkey + 1 = n.n_regionkey)
+		  FROM nation n`)
+	require.NoError(t, err)
+	query := logicPlan.GetQuery()
+	assertReachablePlanHasNoCorrelatedExpr(t, query)
+
+	var guarded, predicateKey bool
+	for _, node := range reachableFlattenSubqueryNodes(query) {
+		for _, expr := range node.ProjectList {
+			if fn := expr.GetF(); fn != nil && fn.Func.ObjName == "case" {
+				guarded = guarded || exprContainsFunc(expr, "-")
+			}
+		}
+		if node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_SINGLE {
+			for _, expr := range query.Nodes[node.Children[1]].ProjectList {
+				require.False(t, exprContainsFunc(expr, "-"), "inner projection evaluates the guarded subtraction")
+				predicateKey = predicateKey || exprContainsFunc(expr, "+")
+			}
+		}
+	}
+	require.True(t, guarded, "subtraction must remain inside the lifted CASE")
+	require.True(t, predicateKey, "the computed correlation key must still be projected")
+}
+
 func TestMixedCorrelatedScalarProjectionUsesPerOuterLimit(t *testing.T) {
 	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
 		SELECT n.n_nationkey,

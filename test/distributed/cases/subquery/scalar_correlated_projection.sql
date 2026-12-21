@@ -36,6 +36,14 @@ select t1.*, (select t1.a from t2 where t2.d > t1.a order by t2.d limit 1) as x 
 select (select t1.a from t2 where t2.d > t1.a limit 2) as x from t1 where t1.a = 11;
 select (select t1.a from t2 where t2.d > t1.a limit 2) as x from t1 where t1.a = 1;
 
+-- Only the selected branch may evaluate the inner subtraction (#35499).
+create table branch_input (id bigint primary key, val varchar(10));
+insert into branch_input values (-9223372036854775808, 'x'), (5, 'xx');
+select (select if(length(t.val) = 2, u.id - 1, 7) from branch_input u where u.id = t.id) as v from branch_input t order by t.id;
+select (select case when t.id < 0 and length(u.val) = 1 then 9 else u.id - 1 end from branch_input u where u.id = t.id) as v from branch_input t order by t.id;
+-- Selecting the same subtraction at the minimum BIGINT must still fail.
+select (select if(length(t.val) = 1, u.id - 1, 7) from branch_input u where u.id = t.id) as v from branch_input t;
+
 -- @case
 -- @desc:wrapped outer references are evaluated after correlated scalar matching
 -- @label:bvt

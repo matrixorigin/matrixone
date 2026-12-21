@@ -1398,12 +1398,7 @@ func (builder *QueryBuilder) normalizeCorrelatedScalarProjection(
 				if !hasCorrCol(node.ProjectList[i]) {
 					continue
 				}
-				liftedResult := builder.pullupThroughProj(
-					ctx, node, ctx.projectTag, DeepCopyExpr(node.ProjectList[i]))
-				liftedResult, stillCorrelated := decreaseDepth(liftedResult)
-				if stillCorrelated {
-					return unsafe()
-				}
+				liftedResult := builder.liftScalarProjection(ctx, node, DeepCopyExpr(node.ProjectList[i]))
 
 				marker := newSubqueryBoolConst(true)
 				node.ProjectList[i] = marker
@@ -1446,6 +1441,28 @@ func (builder *QueryBuilder) normalizeCorrelatedScalarProjection(
 		}
 		nodeID = node.Children[0]
 	}
+}
+
+// liftScalarProjection exports only inner columns. Even an inner-only function
+// can fail, so it must stay under the match guard and any IF or CASE branch
+// in the lifted result. Correlated predicates still project computed keys.
+func (builder *QueryBuilder) liftScalarProjection(ctx *BindContext, node *plan.Node, expr *plan.Expr) *plan.Expr {
+	var args []*plan.Expr
+	switch e := expr.Expr.(type) {
+	case *plan.Expr_Col:
+		return builder.pullupThroughProj(ctx, node, ctx.projectTag, expr)
+	case *plan.Expr_Corr:
+		// normalizeCorrelatedScalarProjection has verified depth one.
+		expr.Expr = &plan.Expr_Col{Col: &plan.ColRef{RelPos: e.Corr.RelPos, ColPos: e.Corr.ColPos}}
+	case *plan.Expr_F:
+		args = e.F.Args
+	case *plan.Expr_List:
+		args = e.List.List
+	}
+	for i, arg := range args {
+		args[i] = builder.liftScalarProjection(ctx, node, arg)
+	}
+	return expr
 }
 
 func (builder *QueryBuilder) finalizeCorrelatedScalarProjections(
