@@ -1409,6 +1409,20 @@ func Test_ConnClose(t *testing.T) {
 	assert.NotNil(t, err)
 }
 
+type errCaptureMysqlWriter struct {
+	*testMysqlWriter
+	errCode  uint16
+	errState string
+	errMsg   string
+}
+
+func (w *errCaptureMysqlWriter) WriteERR(code uint16, state, msg string) error {
+	w.errCode = code
+	w.errState = state
+	w.errMsg = msg
+	return nil
+}
+
 func TestConn_CheckAllowedPacketSize(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -1416,14 +1430,21 @@ func TestConn_CheckAllowedPacketSize(t *testing.T) {
 	ses := newTestSession(t, ctrl)
 	defer ses.Close()
 
+	writer := &errCaptureMysqlWriter{
+		testMysqlWriter: &testMysqlWriter{mod: 1},
+	}
 	ses.respr = &MysqlResp{
-		mysqlRrWr: &testMysqlWriter{mod: 1},
+		mysqlRrWr: writer,
 	}
 
 	conn := &Conn{}
 	conn.SetSession(ses)
 	err := conn.CheckAllowedPacketSize(5)
-	assert.NotNil(t, err)
+	require.Error(t, err)
+	expected := moerr.MysqlErrorMsgRefer[moerr.ER_NET_PACKET_TOO_LARGE]
+	require.Equal(t, expected.ErrorCode, writer.errCode)
+	require.Equal(t, expected.SqlStates[0], writer.errState)
+	require.Equal(t, expected.ErrorMsgOrFormat, writer.errMsg)
 }
 
 func makeHead(dlen int, seq uint8) []byte {
