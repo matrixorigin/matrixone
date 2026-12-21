@@ -680,6 +680,7 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 				table := "stage_" + parser
 				const stage = "stage://sql_file_access_stage/"
 				link := func(name string) string { return sqlquote.String(stage + name + ".json") }
+				maintenanceStarted := time.Now()
 				mustExec(t, tenant, "create table "+table+" (id bigint primary key, fpath datalink, sibling text)")
 				defer func() { _, _ = tenant.Exec("drop table if exists " + table) }()
 				mustExec(t, tenant, "insert into "+table+" values (1,"+link("build")+",NULL)")
@@ -718,12 +719,14 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 				}
 				require.NoError(t, tx.Commit())
 				waitTail(beforeUpdate)
+				maintenanceSeconds := time.Since(maintenanceStarted).Seconds()
 
 				terms := []string{"buildleaf", "insertleaf", "updateleaf", "oldleaf"}
 				if parser == fulltext2.ParserJSONValue {
 					assertMatches := func() {
 						t.Helper()
 						query := "select count(*), coalesce(min(id),0) from " + table + " where match(fpath,sibling) against(? in natural language mode)"
+						queryStarted := time.Now()
 						for i, term := range terms {
 							var count, id int64
 							require.NoError(t, tenant.QueryRowContext(t.Context(), query, term).Scan(&count, &id), term)
@@ -734,6 +737,11 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 							require.Equal(t, int64(1), count, term)
 							require.Equal(t, int64(i+1), id, term)
 						}
+						querySeconds := time.Since(queryStarted).Seconds()
+						var indexBytes int64
+						meta := sqlquote.QualifiedIdent(dbName, indexTable("ftv2_meta"))
+						require.NoError(t, tenant.QueryRow("select coalesce(sum(filesize),0) from "+meta).Scan(&indexBytes))
+						t.Logf("FULLTEXT2 acceptance parser=%s query_count=%d query_seconds=%.6f qps=%.2f maintenance_seconds=%.6f index_size_bytes=%d", parser, len(terms), querySeconds, float64(len(terms))/querySeconds, maintenanceSeconds, indexBytes)
 					}
 					assertMatches()
 					mustExec(t, tenant, "alter table "+table+" alter reindex stage_ftidx fulltext2 force_sync")
@@ -747,6 +755,7 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 				// Probe the persisted tuple terms directly. MATCH tokenizes query text,
 				// and JSON extraction from the source DATALINK would read its URL.
 				cfg := fulltext2.TableConfig{DbName: dbName, IndexTable: store, MetadataTable: indexTable("ftv2_meta"), Parser: parser}
+				probeStarted := time.Now()
 				require.NoError(t, indexExec.ExecTxn(tailCtx, func(tx executor.TxnExecutor) error {
 					mp, err := mpool.NewMPool("stage_json_probe", 0, mpool.NoFixed)
 					if err != nil {
@@ -779,6 +788,11 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 					}
 					return nil
 				}, indexOpts))
+				probeSeconds := time.Since(probeStarted).Seconds()
+				var indexBytes int64
+				meta := sqlquote.QualifiedIdent(dbName, cfg.MetadataTable)
+				require.NoError(t, tenant.QueryRow("select coalesce(sum(filesize),0) from "+meta).Scan(&indexBytes))
+				t.Logf("FULLTEXT2 acceptance parser=%s query_count=%d query_seconds=%.6f qps=%.2f maintenance_seconds=%.6f index_size_bytes=%d", parser, len(terms), probeSeconds, float64(len(terms))/probeSeconds, maintenanceSeconds, indexBytes)
 
 				rows, err := tenant.QueryContext(t.Context(), "show index ignored from "+table)
 				require.NoError(t, err)
