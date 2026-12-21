@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 
+	db_holder "github.com/matrixorigin/matrixone/pkg/util/export/etl/db"
 	"github.com/matrixorigin/matrixone/pkg/util/export/table"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -326,6 +327,9 @@ func InitSchemaByInnerExecutor(ctx context.Context, ieFactory func() ie.Internal
 	}()
 	instant := time.Now()
 
+	if err := mustExec(db_holder.CreateStatementFenceSQL); err != nil {
+		return err
+	}
 	for _, tbl := range tables {
 		if err := mustExec(tbl.ToCreateSql(ctx, true)); err != nil {
 			return err

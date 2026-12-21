@@ -37,7 +37,8 @@ import (
 
 func TestUpgradeEntries(t *testing.T) {
 	require.Len(t, tenantUpgEntries, 15)
-	require.Len(t, clusterUpgEntries, 2)
+	require.Len(t, clusterUpgEntries, 3)
+	require.Equal(t, createStatementExportFence.UpgSql, clusterUpgEntries[2].UpgSql)
 	require.Equal(t, retireKafkaSinkDaemonTasks.UpgSql, clusterUpgEntries[0].UpgSql)
 	require.Equal(t, catalog.MO_BRANCH_ORIGIN, clusterUpgEntries[1].TableName)
 	require.Equal(t, versions.CREATE_NEW_TABLE, clusterUpgEntries[1].UpgType)
@@ -101,7 +102,7 @@ func TestUpgradeEntries(t *testing.T) {
 	require.Equal(t, "4.0.6", meta.Version)
 	require.Equal(t, "4.0.5", meta.MinUpgradeVersion)
 	require.Equal(t, versions.Yes, meta.UpgradeTenant)
-	require.Equal(t, uint32(12), meta.VersionOffset)
+	require.Equal(t, uint32(13), meta.VersionOffset)
 }
 
 func TestUpgradeColumnCharsetViewIsIdempotent(t *testing.T) {

@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	db_holder "github.com/matrixorigin/matrixone/pkg/util/export/etl/db"
 )
 
 // retiredKafkaSinkTaskCode is the wire value formerly assigned to
@@ -31,6 +32,17 @@ const retiredKafkaSinkTaskCode = 4
 var clusterUpgEntries = []versions.UpgradeEntry{
 	retireKafkaSinkDaemonTasks,
 	createBranchRestoreOrigins,
+	createStatementExportFence,
+}
+
+var createStatementExportFence = versions.UpgradeEntry{
+	Schema:    "system",
+	TableName: db_holder.StatementFenceTable,
+	UpgType:   versions.CREATE_NEW_TABLE,
+	UpgSql:    db_holder.CreateStatementFenceSQL,
+	CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
+		return versions.CheckTableDefinition(txn, accountID, "system", db_holder.StatementFenceTable)
+	},
 }
 
 var createBranchRestoreOrigins = versions.UpgradeEntry{

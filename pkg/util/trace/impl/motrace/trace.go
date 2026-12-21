@@ -179,6 +179,11 @@ func InitSchemaWithTxn(ctx context.Context, txn executor.TxnExecutor) error {
 	}()
 
 	instant := time.Now()
+	res, err := txn.Exec(db_holder.CreateStatementFenceSQL, executor.StatementOption{})
+	if err != nil {
+		return err
+	}
+	res.Close()
 	for _, tbl := range tables {
 		_, err = txn.Exec(tbl.ToCreateSql(ctx, true), executor.StatementOption{})
 		if err != nil {
