@@ -6330,6 +6330,10 @@ func (c *Compile) compileDelete(node *plan.Node, ss []*Scope) ([]*Scope, error) 
 }
 
 func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
+	skipLocked := node.ExtraOptions == plan2.LockSkipLocked
+	if skipLocked && !c.proc.GetTxnOperator().Txn().IsPessimistic() {
+		return nil, moerr.NewNotSupported(c.proc.Ctx, "SKIP LOCKED requires pessimistic transactions")
+	}
 	_, publisherSnapshotCheck := defines.QueryPublicationSourcePublisher(c.proc.Ctx)
 	if publisherSnapshotCheck {
 		if len(node.LockTargets) != 1 {
@@ -6375,7 +6379,7 @@ func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 	// The publisher snapshot check uses a statement-context marker. Keep
 	// the lock operator on the coordinator where that context is available.
 	if !c.IsTpQuery() || len(ss) > 1 || len(c.pn.GetQuery().Steps) > 1 ||
-		(publisherSnapshotCheck && !sameExecutionAddr(ss[0].NodeInfo.Addr, c.addr)) {
+		((publisherSnapshotCheck || skipLocked) && !sameExecutionAddr(ss[0].NodeInfo.Addr, c.addr)) {
 		rs := c.newMergeScope(ss)
 		ss = []*Scope{rs}
 	}
@@ -6385,6 +6389,7 @@ func (c *Compile) compileLock(node *plan.Node, ss []*Scope) ([]*Scope, error) {
 	if err != nil {
 		return nil, err
 	}
+	lockOpArg.SkipLocked = skipLocked
 	lockOpArg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	ss[0].doSetRootOperator(lockOpArg)
 	c.anal.isFirst = false

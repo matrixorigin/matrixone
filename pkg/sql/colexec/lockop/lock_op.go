@@ -170,7 +170,14 @@ func callNonBlocking(
 		}
 		if !result.Batch.IsEmpty() {
 			lockOp.ctr.lockCount += int64(result.Batch.RowCount())
-			if err := performLock(result.Batch, proc, lockOp, analyzer, -1); err != nil {
+			if lockOp.SkipLocked {
+				if err := lockAvailableRows(result.Batch, proc, lockOp, analyzer); err != nil {
+					return result, err
+				}
+				if result.Batch.IsEmpty() {
+					continue
+				}
+			} else if err := performLock(result.Batch, proc, lockOp, analyzer, -1); err != nil {
 				return result, err
 			}
 		}
@@ -182,6 +189,33 @@ func callNonBlocking(
 		// forward batches from the outdated snapshot. An early-stopping parent
 		// such as LIMIT may otherwise never call us again to observe the error.
 	}
+}
+
+// A fast-fail batch cannot identify which keys it acquired. Probe one
+// exact row at a time, preserving row order and propagating all other errors.
+func lockAvailableRows(bat *batch.Batch, proc *process.Process, op *LockOp, analyzer process.Analyzer) error {
+	if len(op.targets) != 1 || !op.targets[0].requireExactRows || op.targets[0].lockTable {
+		return moerr.NewNotSupported(proc.Ctx, "SKIP LOCKED requires exact row locks")
+	}
+	keep := make([]int64, 0, bat.RowCount())
+	for i := 0; i < bat.RowCount(); i++ {
+		one, err := bat.Window(i, i+1)
+		if err != nil {
+			return err
+		}
+		err = performLock(one, proc, op, analyzer, 0)
+		if moerr.IsMoErrCode(err, moerr.ErrLockConflict) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		keep = append(keep, int64(i))
+	}
+	if len(keep) != bat.RowCount() {
+		bat.Shrink(keep, false)
+	}
+	return nil
 }
 
 func mergeableLockTargets(left, right lockTarget) bool {
@@ -346,6 +380,7 @@ func performLock(
 		}
 		opts := DefaultLockOptions(lockOp.ctr.parker)
 		opts.requireExactRows = target.requireExactRows
+		opts.skipLocked = lockOp.SkipLocked
 		locked, defChanged, refreshTS, err := doLock(
 			proc.Ctx,
 			lockOp.engine,
@@ -821,6 +856,9 @@ func doLock(
 		Group:            opts.group,
 		SnapShotTs:       txnOp.CreateTS(),
 		BypassLocalProxy: txnOp.TxnOptions().CatalogMaintenance(),
+	}
+	if opts.skipLocked {
+		options.Policy = lock.WaitPolicy_FastFail
 	}
 	if opts.requireExactRows {
 		options = options.WithExactRows()
@@ -1554,6 +1592,7 @@ func (lockOp *LockOp) CopyToPipelineTarget() []*pipeline.LockTarget {
 // CopyTargetsFrom creates a deep copy of targets from another LockOp.
 // This is used by dupOperator to avoid sharing targets slice during parallel execution.
 func (lockOp *LockOp) CopyTargetsFrom(src *LockOp) {
+	lockOp.SkipLocked = src.SkipLocked
 	if len(src.targets) == 0 {
 		lockOp.targets = nil
 		return

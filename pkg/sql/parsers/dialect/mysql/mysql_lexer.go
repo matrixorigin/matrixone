@@ -210,6 +210,7 @@ type Lexer struct {
 	cteEffects            map[string]selectEffects
 	cteBindings           []cteEffectBinding
 	calcFoundRowsCount    int
+	pendingSkipLocked     bool
 }
 
 // reservedKeywordsAfterAS lists tokens that represent reserved keywords
@@ -274,6 +275,19 @@ func (l *Lexer) Lex(lval *yySymType) int {
 	lval.pos = l.scanner.Pos
 	l.scanner.LastToken = str
 
+	// LOCKED remains a valid identifier outside this contextual suffix.
+	if typ == UPDATE && l.lastToken == FOR {
+		snapshot := *l.scanner
+		if skip, _ := l.scanner.Scan(); skip == CONFLICT_SKIP {
+			if token, word := l.scanner.Scan(); token == ID && strings.EqualFold(word, "locked") && l.scanner.Pos >= len(word) && strings.EqualFold(l.scanner.buf[l.scanner.Pos-len(word):l.scanner.Pos], "locked") {
+				l.pendingSkipLocked = true
+				lval.pos = l.scanner.Pos
+			}
+		}
+		if !l.pendingSkipLocked {
+			*l.scanner = snapshot
+		}
+	}
 	if typ == FOR {
 		snapshot := *l.scanner
 		nextTyp, nextStr := l.scanner.Scan()
@@ -382,6 +396,10 @@ func (l *Lexer) Error(err string) {
 // Called by the locking-clause reductions, including those inside subqueries.
 func (l *Lexer) selectLockType(lockType tree.SelectLockType) tree.SelectLockType {
 	l.recordSelectEffects(hasLockingRead)
+	if l.pendingSkipLocked && lockType == tree.SelectLockForUpdate {
+		l.pendingSkipLocked = false
+		return tree.SelectLockForUpdateSkipLocked
+	}
 	return lockType
 }
 
