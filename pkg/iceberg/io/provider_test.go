@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
 )
 
@@ -360,6 +361,70 @@ func TestScopedProviderRequiresResidencyValidator(t *testing.T) {
 	}
 	if _, _, err := provider.Resolve(ctx, scope); err == nil || !strings.Contains(err.Error(), "ICEBERG_RESIDENCY_DENIED") {
 		t.Fatalf("expected missing residency validator to fail closed, got %v", err)
+	}
+}
+
+type trackedReadBuffer struct {
+	fscache.Data
+	payload  []byte
+	releases int
+}
+
+func (b *trackedReadBuffer) Release() {
+	b.releases++
+	// Make a result that still aliases the released buffer observable.
+	clear(b.payload)
+}
+
+type trackedReadFS struct {
+	fileservice.ETLFileService
+	buffer *trackedReadBuffer
+	err    error
+}
+
+func (s *trackedReadFS) Read(_ context.Context, vec *fileservice.IOVector) error {
+	vec.Entries[0].Data = s.buffer.payload
+	vec.Entries[0].CachedData = s.buffer
+	return s.err
+}
+
+func TestProviderObjectReaderReleasesReadBuffer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"success", nil},
+		{"partial read", errors.New("read interrupted")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := &trackedReadBuffer{payload: []byte("abc")}
+			reader := ProviderObjectReader{
+				Provider: ScopedProvider{FileService: &trackedReadFS{buffer: buf, err: tc.err}},
+				ScopeForLocation: func(location string) ObjectScope {
+					return ObjectScope{
+						CatalogID:       1,
+						StorageLocation: location,
+						Endpoint:        "s3.us-east-1.amazonaws.com",
+						Region:          "us-east-1",
+						Bucket:          "warehouse",
+						Principal:       "external",
+					}
+				},
+			}
+			got, err := reader.Read(t.Context(), "data.bin", 0, 3)
+			if buf.releases != 1 {
+				t.Fatalf("released read buffer %d times, want 1 (read error %v)", buf.releases, err)
+			}
+			if tc.err != nil {
+				if err == nil || got != nil {
+					t.Fatalf("failed read returned %q, %v", got, err)
+				}
+				return
+			}
+			if err != nil || string(got) != "abc" {
+				t.Fatalf("read after buffer release returned %q, %v", got, err)
+			}
+		})
 	}
 }
 
