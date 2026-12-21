@@ -233,9 +233,9 @@ func (p *ExecutionMemoryGrowthParticipant) RetainedLimit(
 	p.reported = current
 
 	// Recovery slack yields to any admission that needs its bytes, so the
-	// pools below do not count it.
-	b.syncRecoverySlackLocked()
-	queryUsed, cnUsed := g.committedLocked(), b.committedLocked()
+	// pools below do not count this generation's; see advisoryCommittedLocked
+	// for other generations'.
+	queryUsed, cnUsed := g.advisoryCommittedLocked()
 	queryParticipantBytes := min(queryUsed, g.memoryGrowthReportedBytes)
 	queryFixed := queryUsed - queryParticipantBytes
 	queryPool := uint64(0)

@@ -718,52 +718,6 @@ func TestRecoverySlackAdvisoryReadersSeeOtherGenerations(t *testing.T) {
 	require.Error(t, reader.AcquireAllocationCapacity(1))
 }
 
-// The advisory readers sync only generations that drew since their last
-// read; a closed generation is unlisted.
-func TestRecoverySlackAdvisoryReadersSkipIdleGenerations(t *testing.T) {
-	const floor, step = uint64(4 << 10), uint64(64 << 10)
-	budget := MustNewExecutionResourceBudget(1<<30, 1<<30)
-	idle := make([]*ExecutionResourceGeneration, 8)
-	for i := range idle {
-		g, err := budget.OpenGeneration(uint64(i + 10))
-		require.NoError(t, err)
-		defer g.Close()
-		r, err := NewExecutionRecoveryCapacity(g)
-		require.NoError(t, err)
-		defer func() { require.NoError(t, r.Close()) }()
-		require.NoError(t, r.EnsureCapacityInSteps(floor, step))
-		idle[i] = g
-	}
-	drawer, err := budget.OpenGeneration(1)
-	require.NoError(t, err)
-	recovery, err := NewExecutionRecoveryCapacity(drawer)
-	require.NoError(t, err)
-	require.NoError(t, recovery.EnsureCapacityInSteps(floor, step))
-	budget.mu.Lock()
-	require.Empty(t, budget.recoverySlackDrawn, "slack admitted on the locked path is already synced")
-	budget.mu.Unlock()
-
-	require.NoError(t, recovery.EnsureCapacityInSteps(2*floor, step))
-	budget.mu.Lock()
-	require.Len(t, budget.recoverySlackDrawn, 1, "only the generation that drew is listed")
-	budget.mu.Unlock()
-	available, err := drawer.AvailableMemory()
-	require.NoError(t, err)
-	require.Equal(t, uint64(1<<30)-uint64(len(idle))*floor-2*floor, available)
-	budget.mu.Lock()
-	require.Empty(t, budget.recoverySlackDrawn)
-	require.False(t, drawer.recoverySlackDrawn.Load())
-	budget.mu.Unlock()
-
-	require.NoError(t, recovery.EnsureCapacityInSteps(3*floor, step))
-	require.NoError(t, recovery.Close())
-	drawer.Close()
-	budget.mu.Lock()
-	require.Empty(t, budget.recoverySlackDrawn, "closing unlists the generation")
-	budget.mu.Unlock()
-	requireRecoverySlackLedger(t, budget, idle...)
-}
-
 // A raise that returned before an advisory read began is counted by that
 // read, while other raises of the same generation draw concurrently.
 func TestRecoverySlackAdvisoryReadersSeeCompletedDraws(t *testing.T) {
@@ -813,25 +767,41 @@ func TestRecoverySlackAdvisoryReadersSeeCompletedDraws(t *testing.T) {
 	requireRecoverySlackLedger(t, budget, drawer, reader)
 }
 
-// A generation whose slack was released is unlisted even if its owner never
-// closes it, as a one-shot process does not.
-func TestRecoverySlackDrawnListEndsWithTheSlack(t *testing.T) {
-	const floor, step = uint64(4 << 10), uint64(64 << 10)
-	budget := MustNewExecutionResourceBudget(1<<30, 1<<30)
-	for i := range 32 {
-		g, err := budget.OpenGeneration(uint64(i + 1))
-		require.NoError(t, err)
-		recovery, err := NewExecutionRecoveryCapacity(g)
-		require.NoError(t, err)
-		require.NoError(t, recovery.EnsureCapacityInSteps(floor, step))
-		require.NoError(t, recovery.EnsureCapacityInSteps(2*floor, step))
-		require.NoError(t, recovery.Close())
-	}
-	budget.mu.Lock()
-	defer budget.mu.Unlock()
-	require.Empty(t, budget.recoverySlackDrawn)
-	require.Empty(t, budget.recoverySlackOwners)
-	require.Zero(t, budget.aggregateUsed)
+// The advisory readers count another generation's slack as used, so they
+// never overstate free memory, while an admission still reclaims that slack.
+func TestRecoverySlackAdvisoryReadersCountOtherGenerationsSlack(t *testing.T) {
+	const floor, step, capacity = uint64(4 << 10), uint64(64 << 10), uint64(1 << 20)
+	budget := MustNewExecutionResourceBudget(capacity, capacity)
+	holder, err := budget.OpenGeneration(1)
+	require.NoError(t, err)
+	defer holder.Close()
+	reader, err := budget.OpenGeneration(2)
+	require.NoError(t, err)
+	defer reader.Close()
+	participant, err := reader.RegisterMemoryGrowthParticipant()
+	require.NoError(t, err)
+	defer participant.Release()
+	recovery, err := NewExecutionRecoveryCapacity(holder)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, recovery.Close()) }()
+	require.NoError(t, recovery.EnsureCapacityInSteps(floor, step))
+
+	available, err := reader.AvailableMemory()
+	require.NoError(t, err)
+	require.Equal(t, capacity-floor-step, available)
+	limit, err := participant.RetainedLimit(0)
+	require.NoError(t, err)
+	require.Equal(t, capacity-floor-step, limit)
+
+	// The holder's own readers see its slack as free, exactly.
+	available, err = holder.AvailableMemory()
+	require.NoError(t, err)
+	require.Equal(t, capacity-floor, available)
+
+	require.NoError(t, reader.AcquireAllocationCapacity(capacity-floor),
+		"an admission reclaims the slack the advisory reading counted")
+	reader.ReleaseAllocationCapacity(capacity - floor)
+	requireRecoverySlackLedger(t, budget, holder, reader)
 }
 
 // A draw prepared from a read before the cap was lowered cannot complete

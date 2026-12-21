@@ -273,15 +273,11 @@ type ExecutionResourceBudget struct {
 	recoveryCapacityUnused uint64
 	// recoverySlack is the part of aggregateUsed held by generations as
 	// optional recovery slack, and recoverySlackOwners the generations holding
-	// any; recoverySlackDrawn, guarded by recoverySlackDrawnMu, lists the
-	// generations that drew without b.mu since the advisory readers' last
-	// sync. See execution_recovery_slack.go.
-	recoverySlack        uint64
-	recoverySlackOwners  map[*ExecutionResourceGeneration]struct{}
-	recoverySlackDrawnMu sync.Mutex
-	recoverySlackDrawn   map[*ExecutionResourceGeneration]struct{}
-	queryCap             uint64
-	capProvider          func() (uint64, error)
+	// any; see execution_recovery_slack.go.
+	recoverySlack       uint64
+	recoverySlackOwners map[*ExecutionResourceGeneration]struct{}
+	queryCap            uint64
+	capProvider         func() (uint64, error)
 	// cap cache fields are protected by b.mu. refreshMu serializes only cache
 	// misses/provider calls. refreshEpoch lets a failed admission avoid a second
 	// provider call when another goroutine has already refreshed.
@@ -1007,15 +1003,9 @@ type ExecutionResourceGeneration struct {
 	recoverySlack                                 uint64
 	// recoverySlackLeft is the part of recoverySlack not yet drawn, plus
 	// recoverySlackFrozen while a lowered cap holds draws; raises take from
-	// it without b.mu. recoverySlackDrawn is set while g is listed in the
-	// budget's recoverySlackDrawn. See execution_recovery_slack.go.
-	recoverySlackLeft atomic.Uint64
-	// recoverySlackDrawn is read on every lock-free draw but written about
-	// once per read, so it sits on its own cache line, away from the
-	// balance the draws write.
-	_                                                       [64]byte
-	recoverySlackDrawn                                      atomic.Bool
-	_                                                       [64]byte
+	// it without b.mu. See
+	// execution_recovery_slack.go.
+	recoverySlackLeft                                       atomic.Uint64
 	reserveCount, rejectCount, reconcileCount, releaseCount uint64
 	peakUsed                                                uint64
 }
@@ -1217,8 +1207,7 @@ func (g *ExecutionResourceGeneration) AvailableMemory() (uint64, error) {
 	if g.closed || b.closed {
 		return 0, ErrExecutionResourceClosed
 	}
-	b.syncRecoverySlackLocked()
-	used, aggregateUsed := g.committedLocked(), b.committedLocked()
+	used, aggregateUsed := g.advisoryCommittedLocked()
 	if used > g.cap {
 		return 0, ErrExecutionResourceInvalid
 	}
