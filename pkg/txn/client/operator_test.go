@@ -80,6 +80,21 @@ func TestUnlockAfterFailedFirstLockAttempt(t *testing.T) {
 	})
 }
 
+func TestCommitAfterFailedFirstLockUsesCleanupResolver(t *testing.T) {
+	runOperatorTests(t, func(ctx context.Context, tc *txnOperator, _ *testTxnSender) {
+		service := &rollbackCleanupTestService{}
+		tc.lockService = service
+		tc.reset.workspace = &trackingWorkspace{readonly: true}
+		key := tc.AddWaitLock(42, [][]byte{[]byte("row")}, lock.LockOptions{})
+		tc.RemoveWaitLock(key)
+		require.NoError(t, tc.unlock(ctx))
+		service.mu.Lock()
+		defer service.mu.Unlock()
+		require.Equal(t, tc.mu.txn.ID, service.resolvedTxnID)
+		require.Empty(t, service.unlockedTxnID)
+	}, WithUserTxn())
+}
+
 func (s *trackingUnlockLockService) Unlock(context.Context, []byte, timestamp.Timestamp, ...lock.ExtraMutation) error {
 	s.unlockCount++
 	return s.unlockErr

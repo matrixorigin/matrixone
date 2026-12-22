@@ -2006,7 +2006,7 @@ func (tc *txnOperator) trimResponses(result *rpc.SendResult, err error) (*rpc.Se
 func (tc *txnOperator) unlock(ctx context.Context) error {
 	tc.lockAdmissionClosed.Store(true)
 	readOnlyWithoutLocks := tc.reset.workspace != nil &&
-		tc.reset.workspace.Readonly() && len(tc.mu.lockTables) == 0 && !tc.mu.lockServiceTouched
+		tc.reset.workspace.Readonly() && len(tc.mu.lockTables) == 0
 	if !tc.reset.commitNeedsResolution && (readOnlyWithoutLocks || tc.inRollback()) {
 		if resolver, ok := tc.lockService.(lockservice.RollbackCleanupResolver); ok {
 			internal := !tc.opts.options.UserTxn()
@@ -2027,7 +2027,7 @@ func (tc *txnOperator) unlock(ctx context.Context) error {
 			}
 			return err
 		}
-		if readOnlyWithoutLocks {
+		if readOnlyWithoutLocks && !tc.mu.lockServiceTouched {
 			return nil
 		}
 	}
