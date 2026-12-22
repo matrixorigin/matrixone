@@ -15,7 +15,6 @@
 package external
 
 import (
-	"fmt"
 	"math"
 	"math/big"
 	"strconv"
@@ -379,7 +378,8 @@ func (l *columnLoader) load(vec *vector.Vector, line []csvparser.Field, rowIdx i
 		if err := appendFieldText(vec, "", mp); err != nil {
 			return err
 		}
-		message := fmt.Sprintf("Data truncated for column '%s' at row %d", l.colName, rowIdx+1)
+		// The reader's row index is relative to the current batch or chunk.
+		message := "Data truncated for column '" + l.colName + "'"
 		process.AppendWarningBatch(proc, 1, []uint16{moerr.WARN_DATA_TRUNCATED}, []string{message})
 		return nil
 	}
