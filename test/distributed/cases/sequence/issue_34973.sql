@@ -70,6 +70,26 @@ deallocate prepare qualified_rename;
 begin;
 execute missing_stmt;
 rollback;
+use issue34973_prepare_a;
+create sequence mapped_seq;
+create table issue34973_prepare_b.mapped_seq (id int);
+create sequence issue34973_prepare_b.mapped_table;
+create table mapped_table (id int);
+set enable_remap_hint = 1;
+set remap_rewrites = '{"remapdb":{"issue34973_prepare_a":"issue34973_prepare_b"}}';
+prepare mapped_ok from 'alter table mapped_seq rename to mapped_new';
+prepare mapped_reject from 'alter table mapped_table rename to mapped_bad';
+begin;
+execute mapped_ok;
+commit;
+select * from issue34973_prepare_b.mapped_new;
+begin;
+execute mapped_reject;
+rollback;
+deallocate prepare mapped_ok;
+deallocate prepare mapped_reject;
+set remap_rewrites = '';
+set enable_remap_hint = 0;
 drop database issue34973_prepare_a;
 drop database issue34973_prepare_b;
 use issue34973_seq_rename;
@@ -114,4 +134,28 @@ commit;
 select marker from combined_rename_in_txn_new;
 drop table combined_rename_in_txn_new;
 
+create table prior_write (id int);
+create sequence swap_name;
+begin;
+insert into prior_write values (1);
+-- @session:id=1
+use issue34973_seq_rename;
+drop sequence swap_name;
+create table swap_name (id int);
+-- @session
+alter table swap_name rename to swapped;
+commit;
+select * from swapped;
+prepare swap_rename from 'alter table swapped rename to swapped_again';
+begin;
+insert into prior_write values (2);
+-- @session:id=2
+use issue34973_seq_rename;
+drop table swapped;
+create sequence swapped;
+-- @session
+execute swap_rename;
+commit;
+select * from prior_write order by id;
+deallocate prepare swap_rename;
 drop database issue34973_seq_rename;

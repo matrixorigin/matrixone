@@ -17,7 +17,6 @@ package frontend
 import (
 	"context"
 
-	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -225,24 +224,15 @@ func statementCanBeExecutedInUncommittedTransaction(
 	stmt tree.Statement,
 ) (bool, error) {
 
-	return statementAllowedInTxn(ctx, ses, stmt, "")
-}
-
-func statementAllowedInTxn(ctx context.Context, ses FeSession, stmt tree.Statement, defaultDatabase string) (bool, error) {
 	switch st := stmt.(type) {
 	//ddl statement
-	case *tree.CreateTable, *tree.CreateIndex, *tree.CreateView, *tree.CreatePropertyGraph, *tree.AlterView,
+	case *tree.CreateTable, *tree.CreateIndex, *tree.CreateView, *tree.CreatePropertyGraph, *tree.AlterView, *tree.AlterTable,
 		*tree.CreateHiveCatalog, *tree.DropHiveCatalog, *tree.CreateIcebergCatalog, *tree.AlterIcebergCatalog, *tree.DropIcebergCatalog:
 		// CTAS is allowed in explicit transactions now because its internal
 		// INSERT ... SELECT is executed in the same txn as CREATE TABLE.
 		//if createTblStmt, ok := stmt.(*tree.CreateTable); ok && createTblStmt.IsAsSelect {
 		//	return false, nil
 		//}
-		return true, nil
-	case *tree.AlterTable:
-		if err := checkSequenceRename(ctx, ses, st, defaultDatabase); err != nil {
-			return false, err
-		}
 		return true, nil
 	case *tree.CreateDatabase, *tree.AlterDatabase, *tree.DropDatabase:
 		return true, nil
@@ -324,11 +314,12 @@ func statementAllowedInTxn(ctx context.Context, ses FeSession, stmt tree.Stateme
 		}
 		return preparedSQLCanBeExecutedInUncommittedTransaction(ctx, ses, prepareSQL)
 	case *tree.Execute:
-		effective, database, err := effectiveStatementForTxn(ctx, ses, st)
+		preName := string(st.Name)
+		preStmt, err := ses.GetPrepareStmt(ctx, preName)
 		if err != nil {
 			return false, err
 		}
-		return statementAllowedInTxn(ctx, ses, effective, database)
+		return statementCanBeExecutedInUncommittedTransaction(ctx, ses, preStmt.PrepareStmt)
 	case *tree.Deallocate, *tree.Reset:
 		return true, nil
 	case *tree.LockTableStmt, *tree.UnLockTableStmt:
@@ -379,43 +370,6 @@ func statementAllowedInTxn(ctx context.Context, ses FeSession, stmt tree.Stateme
 	}
 
 	return false, nil
-}
-
-func isAlterTableRename(stmt *tree.AlterTable) bool {
-	if stmt == nil {
-		return false
-	}
-	for _, option := range stmt.Options {
-		if _, ok := option.(*tree.AlterOptionTableName); ok {
-			return true
-		}
-	}
-	return false
-}
-
-func checkSequenceRename(ctx context.Context, ses FeSession, stmt *tree.AlterTable, defaultDatabase string) error {
-	if ses == nil || !isAlterTableRename(stmt) || stmt.Table == nil {
-		return nil
-	}
-	tcc := ses.GetTxnCompileCtx()
-	if tcc == nil {
-		return moerr.NewInternalError(ctx, "missing compiler context for sequence rename admission")
-	}
-	database := string(stmt.Table.Schema())
-	if database == "" {
-		database = defaultDatabase
-	}
-	if database == "" {
-		database = tcc.DefaultDatabase()
-	}
-	_, tableDef, err := tcc.Resolve(database, string(stmt.Table.Name()), nil, nil)
-	if err != nil {
-		return err
-	}
-	if tableDef != nil && tableDef.TableType == catalog.SystemSequenceRel {
-		return moerr.NewNotSupported(ctx, "ALTER TABLE RENAME in an active transaction")
-	}
-	return nil
 }
 
 func preparedSQLCanBeExecutedInUncommittedTransaction(

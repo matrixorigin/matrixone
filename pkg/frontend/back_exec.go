@@ -592,7 +592,7 @@ func doComQueryInBack(
 			                     <- has active transaction
 		*/
 		if backSes.GetTxnHandler().InActiveTxn() {
-			err = canExecuteStatementInUncommittedTransaction(execCtx.reqCtx, backSes, stmt, "")
+			err = canExecuteStatementInUncommittedTransaction(execCtx.reqCtx, backSes, stmt)
 			if err != nil {
 				return err
 			}

@@ -1602,7 +1602,7 @@ func TestSetTransactionDoesNotFinishExistingTransaction(t *testing.T) {
 			stmt, err := mysql.ParseOne(ctx, sql, 1)
 			require.NoError(t, err)
 			if handler.InActiveTxn() {
-				if err = canExecuteStatementInUncommittedTransaction(ctx, ses, stmt, ""); err != nil {
+				if err = canExecuteStatementInUncommittedTransaction(ctx, ses, stmt); err != nil {
 					return err
 				}
 			}
@@ -5387,7 +5387,7 @@ func TestPrepareReplacementRemovesPreviousStatementBeforeTxnCheck(t *testing.T) 
 			require.NoError(t, ses.SetPrepareStmt(ctx, "stmt1", previous))
 
 			removePrepareStmtForReplacement(ses, testCase.stmt)
-			err := canExecuteStatementInUncommittedTransaction(ctx, ses, testCase.stmt, "")
+			err := canExecuteStatementInUncommittedTransaction(ctx, ses, testCase.stmt)
 			if testCase.txnCheckErr {
 				require.Error(t, err)
 			} else {
@@ -7646,7 +7646,7 @@ func Test_statement_type(t *testing.T) {
 
 		convey.So(IsDDL(&tree.CreateTable{}), convey.ShouldBeTrue)
 		convey.So(IsDDL(&tree.AlterSequence{}), convey.ShouldBeTrue)
-		err := canExecuteStatementInUncommittedTransaction(context.Background(), ses, &tree.AlterSequence{}, "")
+		err := canExecuteStatementInUncommittedTransaction(context.Background(), ses, &tree.AlterSequence{})
 		convey.So(moerr.IsMoErrCode(err, moerr.ErrNotSupported), convey.ShouldBeTrue)
 		convey.So(isImplicitCommitStatement(&tree.TruncateTable{}), convey.ShouldBeTrue)
 		convey.So(isImplicitCommitStatement(&tree.RenameTable{}), convey.ShouldBeTrue)
@@ -7814,55 +7814,40 @@ func TestAlterTableRenameAdmissionInUncommittedTransaction(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	allowed, err := statementCanBeExecutedInUncommittedTransaction(ctx, ses, stmt)
-	require.False(t, allowed)
-	require.ErrorContains(t, err, "ALTER TABLE RENAME in an active transaction")
-	require.True(t, isAlterTableRename(stmt.(*tree.AlterTable)))
+	execCtx := &ExecCtx{reqCtx: ctx, ses: ses, effectiveTxnDefaultDatabase: "mo_catalog"}
+	require.NoError(t, canExecuteStatementInUncommittedTransaction(ctx, ses, stmt))
+	require.ErrorContains(t, checkSequenceRename(ses, execCtx, stmt), "ALTER TABLE RENAME in an active transaction")
 
-	// Binary execution may already expose the inner AST. SQL EXECUTE,
-	// including a background session, must recover the same binding.
-	ses.txnCompileCtx.SetDatabase("execute_db")
 	ses.prepareStmts = map[string]*PrepareStmt{
-		"rename_seq": {Name: "rename_seq", PrepareStmt: stmt, defaultDatabase: "mo_catalog"},
+		"rename_seq": {Name: "rename_seq", PrepareStmt: stmt, defaultDatabase: "source"},
+		"pick":       {Name: "pick", PrepareStmt: &tree.DataBranchPick{}},
 	}
+	require.ErrorContains(t, canExecuteStatementInUncommittedTransaction(ctx, ses, &tree.Execute{Name: "pick"}), "unclassified statement appears in uncommitted transaction")
+	ses.txnCompileCtx.SetDatabase("execute_db")
 	back := &backSession{}
 	back.upstream = ses
 	back.txnCompileCtx = ses.txnCompileCtx
-	for _, admission := range []struct {
-		session  FeSession
-		stmt     tree.Statement
-		database string
-	}{
-		{ses, stmt, "mo_catalog"},
-		{ses, &tree.Execute{Name: "rename_seq"}, ""},
-		{back, &tree.Execute{Name: "rename_seq"}, ""},
-	} {
+	back.txnHandler = InitTxnHandler("", storage, ctx, txnOp)
+	for _, session := range []FeSession{ses, back} {
+		effective, db, err := effectiveStatementForTxn(ctx, session, &tree.Execute{Name: "rename_seq"})
+		require.NoError(t, err)
+		execCtx.effectiveTxnDefaultDatabase = db
+		execCtx.remapDb = map[string]string{"source": "mo_catalog"}
 		storage.EXPECT().Database(gomock.Any(), "mo_catalog", txnOp).Return(database, nil)
 		database.EXPECT().Relation(gomock.Any(), "rn", nil).Return(sequence, nil)
 		sequence.EXPECT().GetTableDef(gomock.Any()).Return(&plan0.TableDef{Name: "rn", TableType: catalog.SystemSequenceRel})
 		sequence.EXPECT().GetTableID(gomock.Any()).Return(uint64(1))
-		err = canExecuteStatementInUncommittedTransaction(ctx, admission.session, admission.stmt, admission.database)
-		require.ErrorContains(t, err, "ALTER TABLE RENAME in an active transaction")
+		require.ErrorContains(t, checkSequenceRename(session, execCtx, effective), "ALTER TABLE RENAME in an active transaction")
 		require.Equal(t, "execute_db", ses.txnCompileCtx.GetDatabase())
 	}
-	ses.txnCompileCtx.SetDatabase("mo_catalog")
-
 	ordinaryRename, err := parsers.ParseOne(ctx, dialect.MYSQL, "alter table ordinary rename to ordinary2", 1)
 	require.NoError(t, err)
 	defer ordinaryRename.Free()
-
-	allowed, err = statementCanBeExecutedInUncommittedTransaction(ctx, ses, ordinaryRename)
-	require.True(t, allowed)
-	require.NoError(t, err)
-
+	require.NoError(t, checkSequenceRename(ses, execCtx, ordinaryRename))
 	columnRename, err := parsers.ParseOne(ctx, dialect.MYSQL, "alter table rn rename column a to b", 1)
 	require.NoError(t, err)
 	defer columnRename.Free()
-
-	allowed, err = statementCanBeExecutedInUncommittedTransaction(ctx, ses, columnRename)
-	require.True(t, allowed)
-	require.NoError(t, err)
-	require.False(t, isAlterTableRename(columnRename.(*tree.AlterTable)))
+	require.NoError(t, checkSequenceRename(ses, execCtx, columnRename))
 }
 
 func TestLockTablesSessionState(t *testing.T) {
@@ -7922,10 +7907,10 @@ func TestCanExecuteDataBranchMergePickInUncommittedTransaction(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, stmtCase.allowed, can)
 				if stmtCase.allowed {
-					require.NoError(t, canExecuteStatementInUncommittedTransaction(context.TODO(), ses, stmtCase.stmt, ""))
+					require.NoError(t, canExecuteStatementInUncommittedTransaction(context.TODO(), ses, stmtCase.stmt))
 					return
 				}
-				err = canExecuteStatementInUncommittedTransaction(context.TODO(), ses, stmtCase.stmt, "")
+				err = canExecuteStatementInUncommittedTransaction(context.TODO(), ses, stmtCase.stmt)
 				require.Error(t, err)
 				require.Contains(t, err.Error(), dataBranchMergePickTxnErrorInfo())
 			})

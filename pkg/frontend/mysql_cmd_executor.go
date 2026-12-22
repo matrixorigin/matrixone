@@ -5644,10 +5644,9 @@ func canExecuteStatementInUncommittedTransaction(
 	reqCtx context.Context,
 	ses FeSession,
 	stmt tree.Statement,
-	defaultDatabase string,
 ) error {
 
-	can, err := statementAllowedInTxn(reqCtx, ses, stmt, defaultDatabase)
+	can, err := statementCanBeExecutedInUncommittedTransaction(reqCtx, ses, stmt)
 	if err != nil {
 		return err
 	}
@@ -6090,6 +6089,42 @@ func abortStagedReturning(execCtx *ExecCtx, cause error) error {
 	return errors.Join(cause, execCtx.returning.stagedSaver.Abort(execCtx))
 }
 
+// Check the object on the statement snapshot, including the binding captured
+// by PREPARE. Qualified database names have already been rewritten in the AST.
+func checkSequenceRename(ses FeSession, execCtx *ExecCtx, stmt tree.Statement) error {
+	alter, ok := stmt.(*tree.AlterTable)
+	if !ok || alter.Table == nil {
+		return nil
+	}
+	handler := ses.GetTxnHandler()
+	if handler.IsShareTxn() {
+		if owner := upstreamUserSession(ses); owner != nil {
+			handler = owner.GetTxnHandler()
+		}
+	}
+	if !handler.InMultiStmtTransactionMode() {
+		return nil
+	}
+	for _, option := range alter.Options {
+		if _, rename := option.(*tree.AlterOptionTableName); !rename {
+			continue
+		}
+		db := string(alter.Table.Schema())
+		if db == "" {
+			db = effectiveDefaultDatabaseWithRemap(ses, execCtx, execCtx.effectiveTxnDefaultDatabase)
+		}
+		_, def, err := ses.GetTxnCompileCtx().Resolve(db, string(alter.Table.Name()), nil, nil)
+		if err != nil {
+			return err
+		}
+		if def != nil && def.TableType == catalog.SystemSequenceRel {
+			return moerr.NewNotSupported(execCtx.reqCtx, "ALTER TABLE RENAME in an active transaction")
+		}
+		break
+	}
+	return nil
+}
+
 func executeStmtWithTxn(ses FeSession,
 	statsArr *statistic.StatsArray,
 	execCtx *ExecCtx,
@@ -6128,7 +6163,12 @@ func executeStmtWithTxn(ses FeSession,
 			return resolveErr
 		}
 		admissionCtx := *execCtx
-		admissionCtx.effectiveTxnDefaultDatabase = database
+		if database != "" {
+			admissionCtx.effectiveTxnDefaultDatabase = database
+		}
+		if err = checkSequenceRename(ses, &admissionCtx, effective); err != nil {
+			return err
+		}
 		if err = checkFrontendIndexTargetWithCatalog(&admissionCtx, effective); err != nil {
 			return err
 		}
@@ -6206,7 +6246,13 @@ func executeStmtWithWorkspace(ses FeSession,
 			ses.Error(execCtx.reqCtx, "recover from panic before finishTxnFunc", zap.Error(err))
 		}
 		if finishTxnOnReturn {
-			err = finishTxnFunc(ses, err, execCtx)
+			// A rejected first rename owns the transaction. Preserve the error
+			// while rolling it back, unlike a successful explicit ROLLBACK.
+			if err != nil && execCtx.txnOpt.byRollback {
+				err = rollbackTxnFunc(ses, err, execCtx)
+			} else {
+				err = finishTxnFunc(ses, err, execCtx)
+			}
 		}
 		cleanupRetiredTempTablesAfterTxn(ses, execCtx)
 	}()
@@ -6317,19 +6363,6 @@ func executeStmtWithWorkspace(ses FeSession,
 	if err != nil {
 		return err
 	}
-	// The first rename with autocommit off needs the new transaction's
-	// snapshot and session temporary aliases. Active transactions were
-	// already checked in doComQuery before entering the workspace.
-	if alter, ok := effectiveStmt.(*tree.AlterTable); ok && !autocommit &&
-		!execCtx.txnOpt.activeTxnAtStart {
-		if err = checkSequenceRename(execCtx.reqCtx, ses, alter, effectiveDefaultDatabase); err != nil {
-			// We own this new transaction and have not called StartStatement.
-			// Roll it back in full while preserving the admission error.
-			finishTxnOnReturn = false
-			execCtx.txnOpt.byRollback = true
-			return rollbackTxnFunc(ses, err, execCtx)
-		}
-	}
 	// A statement that started without an active transaction could only run
 	// the name check at the earlier admission point. Resolve existing target
 	// kinds now, before a workspace statement or frontend side effect starts.
@@ -6439,6 +6472,12 @@ func executeStmtWithIncrStmt(ses FeSession,
 		return txnOp.GetWorkspace().IncrStatementID(newCtx, false)
 	})
 	if err != nil || hasRecovered {
+		return err
+	}
+	// IncrStatementID advances the RC snapshot. Derived statements borrow
+	// this boundary and run the same check in executeStmtWithTxn.
+	if err = checkSequenceRename(ses, execCtx, execCtx.effectiveTxnStatement); err != nil {
+		execCtx.txnOpt.byRollback = !execCtx.txnOpt.activeTxnAtStart
 		return err
 	}
 	// Frontend statements have no physical Compile to establish their workspace
@@ -7425,13 +7464,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 			                     <- has active transaction
 		*/
 		if ses.GetTxnHandler().InActiveTxn() {
-			if resolveErr != nil {
-				logStatementStatus(execCtx.reqCtx, ses, stmt, fail, resolveErr)
-				return resolveErr
-			}
-			err = canExecuteStatementInUncommittedTransaction(
-				execCtx.reqCtx, ses, effectiveStmt, effectiveDefaultDatabase,
-			)
+			err = canExecuteStatementInUncommittedTransaction(execCtx.reqCtx, ses, stmt)
 			if err != nil {
 				logStatementStatus(execCtx.reqCtx, ses, stmt, fail, err)
 				return err
