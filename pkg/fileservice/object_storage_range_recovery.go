@@ -48,7 +48,16 @@ type rangeAttemptStorage interface {
 
 var errRangeOpenTimeout = moerr.NewInternalErrorNoCtx("fileservice: range response stalled during open")
 
-var errRangeAuxiliaryTimeout = fmt.Errorf("auxiliary response: %w", errRangeOpenTimeout)
+// Auxiliary requests share the open timeout but use the SDK's retry policy.
+type rangeAuxiliaryTimeout struct{}
+
+func (rangeAuxiliaryTimeout) Error() string {
+	return "auxiliary response: " + errRangeOpenTimeout.Error()
+}
+
+func (rangeAuxiliaryTimeout) Unwrap() error { return errRangeOpenTimeout }
+
+var errRangeAuxiliaryTimeout = rangeAuxiliaryTimeout{}
 
 type rangeOpenKey struct{}
 
