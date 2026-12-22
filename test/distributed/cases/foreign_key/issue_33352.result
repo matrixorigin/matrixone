@@ -1,0 +1,141 @@
+drop database if exists issue_33352;
+drop database if exists issue_33352_peer;
+create database issue_33352;
+create database issue_33352_peer;
+use issue_33352_peer;
+create table p(id int primary key, V int unique);
+create table c(id int primary key, V int, constraint fk_mixed foreign key(V) references p(V));
+use issue_33352;
+create table p(id int, V1 int, v2 int, primary key(id), unique key uk_p(V1, v2));
+create table c(id int primary key, C1 int, c2 int,
+constraint fk_mixed foreign key(C1, c2) references p(V1, v2));
+insert into p values(1,10,100),(2,20,200);
+insert into c values(1,10,100);
+alter table c rename column `C1` to `ChildA`, algorithm=copy;
+select constraint_name,constraint_id,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_mixed'
+order by constraint_id;
+➤ constraint_name[12,5000,0]  ¦  constraint_id[-5,64,0]  ¦  column_name[12,256,0]  ¦  refer_column_name[12,256,0]  𝄀
+fk_mixed  ¦  1  ¦  ChildA  ¦  v1  𝄀
+fk_mixed  ¦  2  ¦  c2  ¦  v2
+alter table p rename column `V1` to `ParentA`, algorithm=copy;
+alter table c rename column c2 to `ChildB`, algorithm=copy;
+alter table p rename column v2 to `ParentB`, algorithm=copy;
+alter table c rename column `ChildA` to `ChildFinal`, algorithm=copy;
+alter table p rename column `ParentA` to `ParentFinal`, algorithm=copy;
+select constraint_name,constraint_id,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_mixed'
+order by constraint_id;
+➤ constraint_name[12,5000,0]  ¦  constraint_id[-5,64,0]  ¦  column_name[12,256,0]  ¦  refer_column_name[12,256,0]  𝄀
+fk_mixed  ¦  1  ¦  ChildFinal  ¦  ParentFinal  𝄀
+fk_mixed  ¦  2  ¦  ChildB  ¦  ParentB
+select constraint_name,ordinal_position,column_name,referenced_column_name
+from information_schema.key_column_usage
+where constraint_schema='issue_33352' and constraint_name='fk_mixed'
+order by ordinal_position;
+➤ constraint_name[12,64,0]  ¦  ordinal_position[4,32,0]  ¦  column_name[12,64,0]  ¦  referenced_column_name[12,64,0]  𝄀
+fk_mixed  ¦  1  ¦  ChildFinal  ¦  ParentFinal  𝄀
+fk_mixed  ¦  2  ¦  ChildB  ¦  ParentB
+show create table c;
+➤ Table[12,1,0]  ¦  Create Table[12,264,0]  𝄀
+c  ¦  CREATE TABLE `c` (
+  `id` int NOT NULL,
+  `ChildFinal` int DEFAULT NULL,
+  `ChildB` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `fk_mixed` FOREIGN KEY (`ChildFinal`,`ChildB`) REFERENCES `p` (`ParentFinal`,`ParentB`) ON DELETE RESTRICT ON UPDATE RESTRICT
+)
+select id,`ChildFinal`,`ChildB` from c order by id;
+➤ id[4,32,0]  ¦  ChildFinal[4,32,0]  ¦  ChildB[4,32,0]  𝄀
+1  ¦  10  ¦  100
+insert into c values(2,20,200);
+insert into c values(3,999,999);
+Cannot add or update a child row: a foreign key constraint fails
+delete from p where id=1;
+Cannot delete or update a parent row: a foreign key constraint fails
+select id,`ChildFinal`,`ChildB` from c order by id;
+➤ id[4,32,0]  ¦  ChildFinal[4,32,0]  ¦  ChildB[4,32,0]  𝄀
+1  ¦  10  ¦  100  𝄀
+2  ¦  20  ¦  200
+create table p_lower(id int primary key, v int unique);
+create table c_lower(id int primary key, v int,
+constraint fk_lower foreign key(v) references p_lower(v));
+alter table p_lower rename column v to pv, algorithm=copy;
+select constraint_name,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_lower';
+➤ constraint_name[12,5000,0]  ¦  column_name[12,256,0]  ¦  refer_column_name[12,256,0]  𝄀
+fk_lower  ¦  v  ¦  pv
+alter table c_lower rename column v to cv, algorithm=copy;
+select constraint_name,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_lower';
+➤ constraint_name[12,5000,0]  ¦  column_name[12,256,0]  ¦  refer_column_name[12,256,0]  𝄀
+fk_lower  ¦  cv  ¦  pv
+create table p_change(id int primary key, v int unique);
+create table c_change(id int primary key, v int,
+constraint fk_change_lower foreign key(v) references p_change(v));
+alter table c_change change V cv int, algorithm=copy;
+alter table p_change change V pv int, algorithm=copy;
+select constraint_name,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_change_lower';
+➤ constraint_name[12,5000,0]  ¦  column_name[12,256,0]  ¦  refer_column_name[12,256,0]  𝄀
+fk_change_lower  ¦  cv  ¦  pv
+create table p_change_mixed(id int primary key, V int unique);
+create table c_change_mixed(id int primary key, V int,
+constraint fk_change_mixed foreign key(V) references p_change_mixed(V));
+alter table c_change_mixed change V `ChildChange` int, algorithm=copy;
+select constraint_name,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_change_mixed';
+➤ constraint_name[12,5000,0]  ¦  column_name[12,256,0]  ¦  refer_column_name[12,256,0]  𝄀
+fk_change_mixed  ¦  ChildChange  ¦  v
+alter table p_change_mixed change V `ParentChange` int, algorithm=copy;
+alter table c_change_mixed change `ChildChange` `ChildFinal` int, algorithm=copy;
+alter table p_change_mixed change `ParentChange` `ParentFinal` int, algorithm=copy;
+select constraint_name,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_change_mixed';
+➤ constraint_name[12,5000,0]  ¦  column_name[12,256,0]  ¦  refer_column_name[12,256,0]  𝄀
+fk_change_mixed  ¦  ChildFinal  ¦  ParentFinal
+create table rb_p(id int primary key, V int unique);
+create table rb_c(id int primary key, V int, orphan int,
+constraint fk_rb_keep foreign key(V) references rb_p(V));
+insert into rb_p values(1,10);
+insert into rb_c values(1,10,999);
+alter table rb_c rename column V to cv,
+add constraint fk_rb_bad foreign key(orphan) references rb_p(id), algorithm=copy;
+Cannot add or update a child row: a foreign key constraint fails
+select constraint_name,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and table_name='rb_c'
+order by constraint_name;
+➤ constraint_name[12,5000,0]  ¦  column_name[12,256,0]  ¦  refer_column_name[12,256,0]  𝄀
+fk_rb_keep  ¦  v  ¦  v
+select count(*) as bad_constraint_count from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_rb_bad';
+➤ bad_constraint_count[-5,64,0]  𝄀
+0
+show create table rb_c;
+➤ Table[12,4,0]  ¦  Create Table[12,225,0]  𝄀
+rb_c  ¦  CREATE TABLE `rb_c` (
+  `id` int NOT NULL,
+  `V` int DEFAULT NULL,
+  `orphan` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `fk_rb_keep` FOREIGN KEY (`V`) REFERENCES `rb_p` (`V`) ON DELETE RESTRICT ON UPDATE RESTRICT
+)
+select db_name,table_name,constraint_name,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352_peer' and table_name='c' and constraint_name='fk_mixed';
+➤ db_name[12,5000,0]  ¦  table_name[12,5000,0]  ¦  constraint_name[12,5000,0]  ¦  column_name[12,256,0]  ¦  refer_column_name[12,256,0]  𝄀
+issue_33352_peer  ¦  c  ¦  fk_mixed  ¦  v  ¦  v
+drop database issue_33352;
+drop database issue_33352_peer;
+select count(*) as remaining_fk_count from mo_catalog.mo_foreign_keys
+where db_name in ('issue_33352','issue_33352_peer');
+➤ remaining_fk_count[-5,64,0]  𝄀
+0

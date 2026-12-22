@@ -1,0 +1,110 @@
+-- Issue #33352: COPY column renames keep FK catalog names current across case conventions.
+drop database if exists issue_33352;
+drop database if exists issue_33352_peer;
+create database issue_33352;
+create database issue_33352_peer;
+use issue_33352_peer;
+create table p(id int primary key, V int unique);
+create table c(id int primary key, V int, constraint fk_mixed foreign key(V) references p(V));
+
+use issue_33352;
+create table p(id int, V1 int, v2 int, primary key(id), unique key uk_p(V1, v2));
+create table c(id int primary key, C1 int, c2 int,
+    constraint fk_mixed foreign key(C1, c2) references p(V1, v2));
+insert into p values(1,10,100),(2,20,200);
+insert into c values(1,10,100);
+
+-- Child-only COPY RENAME updates only its ordinal positions in the catalog.
+alter table c rename column `C1` to `ChildA`, algorithm=copy;
+select constraint_name,constraint_id,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_mixed'
+order by constraint_id;
+
+-- Parent-only completion and repeated renames preserve composite positions and origin case.
+alter table p rename column `V1` to `ParentA`, algorithm=copy;
+alter table c rename column c2 to `ChildB`, algorithm=copy;
+alter table p rename column v2 to `ParentB`, algorithm=copy;
+alter table c rename column `ChildA` to `ChildFinal`, algorithm=copy;
+alter table p rename column `ParentA` to `ParentFinal`, algorithm=copy;
+select constraint_name,constraint_id,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_mixed'
+order by constraint_id;
+select constraint_name,ordinal_position,column_name,referenced_column_name
+from information_schema.key_column_usage
+where constraint_schema='issue_33352' and constraint_name='fk_mixed'
+order by ordinal_position;
+show create table c;
+select id,`ChildFinal`,`ChildB` from c order by id;
+insert into c values(2,20,200);
+--ERROR 1452 (23000): Cannot add or update a child row: a foreign key constraint fails
+insert into c values(3,999,999);
+--ERROR 1451 (23000): Cannot delete or update a parent row: a foreign key constraint fails
+delete from p where id=1;
+select id,`ChildFinal`,`ChildB` from c order by id;
+
+-- A lowercase declaration is the parent-only and lowercase RENAME control.
+create table p_lower(id int primary key, v int unique);
+create table c_lower(id int primary key, v int,
+    constraint fk_lower foreign key(v) references p_lower(v));
+alter table p_lower rename column v to pv, algorithm=copy;
+select constraint_name,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_lower';
+alter table c_lower rename column v to cv, algorithm=copy;
+select constraint_name,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_lower';
+
+-- CHANGE resolves a differently-cased reference to a lowercase declaration.
+create table p_change(id int primary key, v int unique);
+create table c_change(id int primary key, v int,
+    constraint fk_change_lower foreign key(v) references p_change(v));
+alter table c_change change V cv int, algorithm=copy;
+alter table p_change change V pv int, algorithm=copy;
+select constraint_name,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_change_lower';
+
+-- A genuinely mixed declaration and repeated CHANGE use the same catalog contract.
+create table p_change_mixed(id int primary key, V int unique);
+create table c_change_mixed(id int primary key, V int,
+    constraint fk_change_mixed foreign key(V) references p_change_mixed(V));
+alter table c_change_mixed change V `ChildChange` int, algorithm=copy;
+select constraint_name,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_change_mixed';
+alter table p_change_mixed change V `ParentChange` int, algorithm=copy;
+alter table c_change_mixed change `ChildChange` `ChildFinal` int, algorithm=copy;
+alter table p_change_mixed change `ParentChange` `ParentFinal` int, algorithm=copy;
+select constraint_name,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_change_mixed';
+
+-- A failed COPY rolls back the rename, the new constraint, and prior FK metadata.
+create table rb_p(id int primary key, V int unique);
+create table rb_c(id int primary key, V int, orphan int,
+    constraint fk_rb_keep foreign key(V) references rb_p(V));
+insert into rb_p values(1,10);
+insert into rb_c values(1,10,999);
+--ERROR 1452 (23000): Cannot add or update a child row: a foreign key constraint fails
+alter table rb_c rename column V to cv,
+    add constraint fk_rb_bad foreign key(orphan) references rb_p(id), algorithm=copy;
+select constraint_name,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and table_name='rb_c'
+order by constraint_name;
+select count(*) as bad_constraint_count from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_rb_bad';
+show create table rb_c;
+
+-- The peer schema, table, and identically-named constraint remain untouched.
+select db_name,table_name,constraint_name,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352_peer' and table_name='c' and constraint_name='fk_mixed';
+
+drop database issue_33352;
+drop database issue_33352_peer;
+select count(*) as remaining_fk_count from mo_catalog.mo_foreign_keys
+where db_name in ('issue_33352','issue_33352_peer');

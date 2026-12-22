@@ -8638,6 +8638,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 			updateSqls = append(updateSqls,
 				getSqlForRenameColumn(tableDef.DbName,
 					alterTable.TableDef.Name,
+					oldColName,
 					oldColNameOrigin,
 					newColNameOrigin)...)
 

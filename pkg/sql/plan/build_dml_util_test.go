@@ -271,6 +271,35 @@ func TestGetSqlForAddFkEscapesCatalogValues(t *testing.T) {
 	)
 }
 
+func TestFkCatalogRenameColumnMatchesNormalizedAndOriginCase(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		oldName       string
+		oldNameOrigin string
+		newName       string
+		wantSet       string
+		wantColumn    string
+		wantRefer     string
+	}{
+		{
+			name: "initial mixed-case declaration", oldName: "v", oldNameOrigin: "V", newName: "pv",
+			wantSet: "set column_name = 'pv'", wantColumn: "column_name in ('v', 'V')", wantRefer: "refer_column_name in ('v', 'V')",
+		},
+		{
+			name: "repeated origin-case rename", oldName: "childa", oldNameOrigin: "ChildA", newName: "ChildB",
+			wantSet: "set column_name = 'ChildB'", wantColumn: "column_name in ('childa', 'ChildA')", wantRefer: "refer_column_name in ('childa', 'ChildA')",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sqls := getSqlForRenameColumn("db", "table", tc.oldName, tc.oldNameOrigin, tc.newName)
+			require.Len(t, sqls, 2)
+			require.Contains(t, sqls[0], tc.wantSet)
+			require.Contains(t, sqls[0], tc.wantColumn)
+			require.Contains(t, sqls[1], tc.wantRefer)
+		})
+	}
+}
+
 func TestFkCatalogMutationSqlEscapesIdentifiers(t *testing.T) {
 	const (
 		db         = `db'name\part`
@@ -296,7 +325,7 @@ func TestFkCatalogMutationSqlEscapesIdentifiers(t *testing.T) {
 	require.Equal(t, []string{
 		"update `mo_catalog`.`mo_foreign_keys` set column_name = 'new\\'name\\\\part' where db_name = 'db\\'name\\\\part' and table_name = 'table\\'name\\\\part' and column_name = 'old\\'name\\\\part' ; ",
 		"update `mo_catalog`.`mo_foreign_keys` set refer_column_name = 'new\\'name\\\\part' where refer_db_name = 'db\\'name\\\\part' and refer_table_name = 'table\\'name\\\\part' and refer_column_name = 'old\\'name\\\\part' ; ",
-	}, getSqlForRenameColumn(db, table, oldName, newName))
+	}, getSqlForRenameColumn(db, table, oldName, oldName, newName))
 	require.Equal(t,
 		"select count(*) > 0 from `mo_catalog`.`mo_foreign_keys` where refer_db_name = 'db\\'name\\\\part' and db_name != 'db\\'name\\\\part' "+
 			"and refer_table_name in (select relname from `mo_catalog`.`mo_tables` "+
