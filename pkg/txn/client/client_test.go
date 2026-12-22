@@ -3246,6 +3246,20 @@ func TestAbortedCommitShortCircuitsWorkspaceAndDoesNotRollbackTwice(t *testing.T
 }
 
 func TestAbortedCommitPreservesSingleRollbackOwnerWithDeferredRollback(t *testing.T) {
+	testSingleRollbackOwner(t, (*txnOperator).Commit, true, moerr.ErrCannotCommitOnInvalidCN)
+}
+
+func TestPublicRollbackPreservesSingleRollbackOwnerWithDeferredRollback(t *testing.T) {
+	t.Run("deferred first", func(t *testing.T) {
+		testSingleRollbackOwner(t, (*txnOperator).Rollback, true, moerr.ErrTxnClosed)
+	})
+	t.Run("public first", func(t *testing.T) {
+		testSingleRollbackOwner(t, (*txnOperator).Rollback, false, 0)
+	})
+}
+
+func testSingleRollbackOwner(t *testing.T, terminal func(*txnOperator, context.Context) error, deferredFirst bool, wantErr uint16) {
+	t.Helper()
 	RunTxnTests(func(tc TxnClient, _ rpc.TxnSender) {
 		op, err := tc.New(context.Background(), timestamp.Timestamp{})
 		require.NoError(t, err)
@@ -3268,13 +3282,12 @@ func TestAbortedCommitPreservesSingleRollbackOwnerWithDeferredRollback(t *testin
 		token, err := operator.TryEnterRunSqlWithTokenAndSQLCause(sqlCancel, "select sleep(30)")
 		require.NoError(t, err)
 
-		// Commit claims the terminal call and blocks waiting for the running SQL
-		// token to drain.
-		commitErrC := make(chan error, 1)
+		// Wait until the public terminal call is blocked on the SQL token.
+		result := make(chan error, 1)
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			commitErrC <- operator.Commit(ctx)
+			result <- terminal(operator, ctx)
 		}()
 		require.Eventually(t, func() bool {
 			return operator.terminalCall.Load() == uint32(txnTerminalCallActive) &&
@@ -3285,25 +3298,39 @@ func TestAbortedCommitPreservesSingleRollbackOwnerWithDeferredRollback(t *testin
 		require.True(t, operator.markAbortedIfGeneration(
 			string(operator.reset.txnID), operator.reset.createAt, reason))
 
-		// While Commit is still waiting on the SQL token, the fenced SQL
-		// schedules deferred rollback and then exits the token, releasing both
-		// paths concurrently.
-		operator.RollbackAfterRunningSQL(reason)
+		if deferredFirst {
+			operator.RollbackAfterRunningSQL(reason)
+			require.Equal(t, uint32(txnTerminalCallActive), operator.terminalCall.Load())
+		}
 		operator.ExitRunSqlWithToken(token)
 
-		// Hold deferred rollback inside workspace.Rollback (before tc.mu.closed
-		// is set) and verify Commit returns the fence error without starting a
-		// second rollback.
 		select {
 		case <-workspace.started:
 		case <-time.After(2 * time.Second):
-			t.Fatal("deferred rollback did not start")
+			t.Fatal("rollback did not start")
 		}
-		select {
-		case commitErr := <-commitErrC:
-			require.ErrorIs(t, commitErr, reason)
-		case <-time.After(2 * time.Second):
-			t.Fatal("Commit did not return while deferred rollback owned cleanup")
+		if deferredFirst {
+			// The public waiter must yield even before deferred cleanup closes the txn.
+			select {
+			case err := <-result:
+				if wantErr == moerr.ErrCannotCommitOnInvalidCN {
+					require.ErrorIs(t, err, reason)
+				} else {
+					require.True(t, moerr.IsMoErrCode(err, wantErr))
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("public call did not yield to deferred rollback")
+			}
+		} else {
+			// Public Rollback must own cleanup before it touches the workspace.
+			operator.mu.RLock()
+			action := operator.mu.terminalAction
+			operator.mu.RUnlock()
+			require.Equal(t, txnTerminalActionRollbackAfterRunningSQL, action)
+			operator.RollbackAfterRunningSQL(reason)
+			require.Equal(t, uint32(txnTerminalCallActive), operator.terminalCall.Load())
+			releaseRollback()
+			require.NoError(t, <-result)
 		}
 
 		releaseRollback()

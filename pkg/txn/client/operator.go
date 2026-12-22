@@ -1218,24 +1218,23 @@ func (tc *txnOperator) Rollback(ctx context.Context) (err error) {
 	return tc.rollback(ctx)
 }
 
-// rollback is the cleanup implementation for a terminal-call owner. It is
-// intentionally private: deferred running-SQL cleanup and commit-failure
-// cleanup already own the terminal transition and must not re-enter the public
-// ownership gate.
-func (tc *txnOperator) rollback(ctx context.Context) (err error) {
+// A public terminal call can wait for SQL while that SQL schedules its own
+// rollback. Claim cleanup under the same lock as the deferred scheduler.
+func (tc *txnOperator) rollback(ctx context.Context) error {
 	tc.mu.Lock()
-	ownsTerminalOutcome := !tc.mu.closed &&
-		(tc.mu.terminalOutcome == txnTerminalOutcomeNone ||
-			tc.mu.terminalOutcome == txnTerminalOutcomePending)
-	if ownsTerminalOutcome && tc.mu.terminalOutcome == txnTerminalOutcomeNone {
-		tc.mu.terminalOutcome = txnTerminalOutcomePending
+	if tc.mu.closed || tc.mu.terminalAction != txnTerminalActionNone {
+		tc.mu.Unlock()
+		return moerr.NewTxnClosedNoCtx(nil)
 	}
+	tc.mu.terminalAction = txnTerminalActionRollbackAfterRunningSQL
+	tc.mu.terminalOutcome = txnTerminalOutcomePending
 	tc.mu.Unlock()
+	return tc.finishRollback(ctx)
+}
 
-	err = tc.rollbackOwned(ctx)
-	if !ownsTerminalOutcome {
-		return err
-	}
+// finishRollback runs only for the owner that set the pending outcome.
+func (tc *txnOperator) finishRollback(ctx context.Context) error {
+	err := tc.rollbackOwned(ctx)
 	outcome := txnTerminalOutcomeFailed
 	if err == nil && tc.LastBoundedUnlockStatus() != lockservice.BoundedUnlockFailed {
 		outcome = txnTerminalOutcomeSucceeded
@@ -1248,7 +1247,7 @@ func (tc *txnOperator) rollback(ctx context.Context) (err error) {
 
 // rollbackOwned attempts every cleanup layer even if an earlier layer fails.
 // Its returned error is the authoritative input to the generation outcome.
-// If it panics or exits abnormally, rollback leaves the outcome pending and
+// If it panics or exits abnormally, finishRollback leaves the outcome pending and
 // RestartTxn remains conservatively sealed.
 func (tc *txnOperator) rollbackOwned(ctx context.Context) (err error) {
 	tc.reset.rollbackCounter.addEnter()
@@ -1521,7 +1520,7 @@ func (tc *txnOperator) doWrite(
 			tc.mu.terminalOutcome = txnTerminalOutcomePending
 			tc.reset.commitErr = abortErr
 			tc.mu.Unlock()
-			rollbackErr := tc.rollback(ctx)
+			rollbackErr := tc.finishRollback(ctx)
 			if rollbackErr != nil {
 				return nil, errors.Join(abortErr, rollbackErr)
 			}
@@ -2229,13 +2228,14 @@ func (tc *txnOperator) scheduleRollbackAfterRunningSQL(waitErr error) {
 	tc.mu.terminalAction = txnTerminalActionRollbackAfterRunningSQL
 	tc.mu.terminalOutcome = txnTerminalOutcomePending
 	tc.reset.commitErr = waitErr
-	tc.terminalCall.Store(uint32(txnTerminalCallSealed))
+	// Keep an active waiter visible to RestartTxn until its final defer.
+	tc.terminalCall.CompareAndSwap(uint32(txnTerminalCallIdle), uint32(txnTerminalCallSealed))
 	tc.mu.Unlock()
 
 	tc.reset.runSQLTracker.sealAndRunWhenDrained(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), runningSQLWaitTimeout)
 		defer cancel()
-		if err := tc.rollback(ctx); err != nil {
+		if err := tc.finishRollback(ctx); err != nil {
 			tc.logger.Error("rollback after running SQL wait failed",
 				util.TxnIDField(tc.getTxnMeta(false)),
 				zap.Error(waitErr),
@@ -2523,11 +2523,9 @@ func (tc *txnOperator) releaseTerminalCall() {
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
 	next := txnTerminalCallIdle
-	if tc.mu.closed {
+	if tc.mu.closed || tc.mu.terminalAction != txnTerminalActionNone {
 		next = txnTerminalCallSealed
 	}
-	// A running-SQL timeout changes active to sealed before scheduling its
-	// deferred rollback owner. In that case this CAS deliberately does nothing.
 	tc.terminalCall.CompareAndSwap(
 		uint32(txnTerminalCallActive),
 		uint32(next),
