@@ -35,10 +35,9 @@ const (
 	fill        = 1
 	end         = 2
 	flush       = 3
-	nextWindow  = 4
-	nextBatch   = 5
-	firstWindow = 6
-	interval    = 7
+	nextBatch   = 4
+	firstWindow = 5
+	interval    = 6
 )
 
 type container struct {
@@ -57,9 +56,11 @@ type container struct {
 	partSet []func(v, w *vector.Vector, sel int64, length int) error
 	partOut []*vector.Vector
 
-	tsExe colexec.ExpressionExecutor
-	tsVec []*vector.Vector
-	tsOid types.T
+	tsExe                          colexec.ExpressionExecutor
+	tsVec                          []*vector.Vector
+	tsOid                          types.T
+	fixedStep                      bool
+	startVecInBatch, endVecInBatch bool
 
 	startExe colexec.ExpressionExecutor
 	startVec *vector.Vector
@@ -84,8 +85,8 @@ type container struct {
 	preVecIdx int
 	preRowIdx int
 
-	nextLeft  types.Datetime
-	nextRight types.Datetime
+	nextLeft   types.Datetime
+	slidePhase types.Datetime
 	// zeroWindow marks the dedicated bucket for MySQL's 0000-00-00 temporal
 	// sentinel. It must not enter regular modulo/arithmetic window math, where
 	// its internal value (-1) would alias the valid 0001-01-01 epoch (0).
@@ -100,9 +101,6 @@ type container struct {
 	// currently being accumulated belongs to; -1 before the first window.
 	partIdx int
 	partRow int
-	// partEnd mirrors `end` but for one partition: its rows are exhausted, so
-	// windows keep sliding until they pass the partition's last value.
-	partEnd bool
 	// breakVecIdx / breakRowIdx hold the first row of the next partition, the
 	// row the restart re-anchors on.
 	breakVecIdx int
@@ -166,6 +164,10 @@ func (timeWin TimeWin) TypeName() string {
 	return opName
 }
 
+func (timeWin *TimeWin) timestampWindow() bool {
+	return types.T(timeWin.TsType.Id) == types.T_timestamp
+}
+
 func NewArgument() *TimeWin {
 	return reuse.Alloc[TimeWin](nil)
 }
@@ -179,16 +181,13 @@ func (timeWin *TimeWin) Release() {
 func (timeWin *TimeWin) Reset(proc *process.Process, pipelineFailed bool, err error) {
 	ctr := &timeWin.ctr
 	ctr.resetExes()
-	// The last flushed batch and the aggregate executors belong to the finished
-	// generation. In the sliding path the batch owns its aggregate prefix (the
-	// boundaries belong to their expression executors and the partition keys to
-	// partOut); in the interval path every vector is a buffer that outlives the
-	// batch, so only the reference is dropped. Aggregates cannot be rewound
-	// once Flush has run (see makeAggExecutors), so they are discarded here and
-	// rebuilt by Prepare. The tsVec/aggVec/partVec buffers stay allocated: with
-	// the cursors back at zero the next generation reuses them from index 0.
+	// Sliding batches own flushed aggregates. Interval batches borrow them
+	// from the reusable input buffers. Both own any TIMESTAMP boundaries.
+	// Prepare rebuilds aggregate executors because Flush cannot be rewound.
 	if timeWin.EndExpr == nil {
 		ctr.freeFlushedAggVecs(proc.Mp())
+	} else {
+		ctr.freeTimestampBoundaries(proc.Mp())
 	}
 	ctr.bat = nil
 	ctr.freeAgg()
@@ -278,9 +277,7 @@ func (ctr *container) resetExes() {
 }
 
 // resetParam rewinds every piece of per-generation state, so a Reset/Prepare
-// cycle starts from the same blank slate as a fresh operator. Any cursor left
-// over from the previous run would either read stale buffered rows or, worse,
-// route receive into nextWindow with window bounds that no longer exist.
+// cycle starts from the same blank slate as a fresh operator.
 func (ctr *container) resetParam(timeWin *TimeWin) {
 	if timeWin.EndExpr != nil {
 		ctr.status = interval
@@ -292,6 +289,8 @@ func (ctr *container) resetParam(timeWin *TimeWin) {
 	ctr.group = -1
 	ctr.wStart = nil
 	ctr.wEnd = nil
+	ctr.startVecInBatch = false
+	ctr.endVecInBatch = false
 
 	ctr.curVecIdx = 0
 	ctr.curRowIdx = 0
@@ -300,7 +299,7 @@ func (ctr *container) resetParam(timeWin *TimeWin) {
 	ctr.left = 0
 	ctr.right = 0
 	ctr.nextLeft = 0
-	ctr.nextRight = 0
+	ctr.slidePhase = 0
 	ctr.zeroWindow = false
 	ctr.withoutFill = false
 	ctr.last = false
@@ -308,7 +307,6 @@ func (ctr *container) resetParam(timeWin *TimeWin) {
 
 	ctr.partIdx = -1
 	ctr.partRow = 0
-	ctr.partEnd = false
 	ctr.breakVecIdx = 0
 	ctr.breakRowIdx = 0
 	ctr.partLastVal = 0
@@ -343,6 +341,14 @@ func (ctr *container) freeExes() {
 func (ctr *container) freeBatch(mp *mpool.MPool) {
 	if ctr.bat != nil {
 		ctr.bat.Clean(mp)
+	}
+	if ctr.startVecInBatch {
+		ctr.startVec = nil
+		ctr.startVecInBatch = false
+	}
+	if ctr.endVecInBatch {
+		ctr.endVec = nil
+		ctr.endVecInBatch = false
 	}
 }
 
@@ -384,16 +390,18 @@ func (ctr *container) freeVector(mp *mpool.MPool) {
 
 	ctr.freePartOut(mp)
 
-	// calRes only ever hands the *cast results* of these two to the output
-	// batch; the datetime staging vectors themselves are owned here and were
-	// never released before.
+	// DATETIME windows use these as staging vectors and hand only cast results to
+	// the output batch. TIMESTAMP windows can attach them directly to the output
+	// batch; freeBatch/freeFlushedAggVecs clear the ownership flag in that case.
 	if ctr.startVec != nil {
 		ctr.startVec.Free(mp)
 		ctr.startVec = nil
+		ctr.startVecInBatch = false
 	}
 	if ctr.endVec != nil {
 		ctr.endVec.Free(mp)
 		ctr.endVec = nil
+		ctr.endVecInBatch = false
 	}
 }
 

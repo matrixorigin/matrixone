@@ -374,6 +374,12 @@ const (
 	ErrTooManyParameter                    uint16 = 20824
 	ErrCteMemoryQuotaExceeded              uint16 = 20825
 
+	ErrOnlyOnRangeListPartition     uint16 = 20833
+	ErrAddPartitionNoNewPartition   uint16 = 20834
+	ErrCoalesceOnlyOnHashPartition  uint16 = 20835
+	ErrCoalescePartitionNoPartition uint16 = 20836
+	ErrDropLastPartition            uint16 = 20837
+
 	// Group 9: streaming
 	ErrUnsupportedOption   uint16 = 20901
 	ErrInvalidValue        uint16 = 20902
@@ -693,13 +699,19 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrUniqueKeyNeedAllFieldsInPf:          {ER_UNIQUE_KEY_NEED_ALL_FIELDS_IN_PF, []string{MySQLDefaultSqlState}, "A %-.192s must include all columns in the table's partitioning function"},
 	ErrPartitionMaxvalue:                   {ER_PARTITION_MAXVALUE_ERROR, []string{MySQLDefaultSqlState}, "MAXVALUE can only be used in last partition definition"},
 	ErrRangeNotIncreasing:                  {ER_RANGE_NOT_INCREASING_ERROR, []string{MySQLDefaultSqlState}, "VALUES LESS THAN value must be strictly increasing for each partition"},
-	ErrCheckRecursiveLevel:                 {ErrCheckRecursiveLevel, []string{MySQLDefaultSqlState}, "recursive level out of range"},
+	ErrCheckRecursiveLevel:                 {ER_CTE_MAX_RECURSION_DEPTH, []string{MySQLDefaultSqlState}, "recursive level out of range"},
 	ErrSameNamePartitionField:              {ER_SAME_NAME_PARTITION_FIELD, []string{MySQLDefaultSqlState}, "Duplicate partition field name '%-.192s'"},
 	ErrMaxvalueInValuesIn:                  {ER_MAXVALUE_IN_VALUES_IN, []string{MySQLDefaultSqlState}, "Cannot use MAXVALUE as value in VALUES IN"},
 	ErrRowSinglePartitionField:             {ER_ROW_SINGLE_PARTITION_FIELD_ERROR, []string{MySQLDefaultSqlState}, "Row expressions in VALUES IN only allowed for multi-field column partitioning"},
 	ErrTooManyPartitionFuncFields:          {ER_TOO_MANY_PARTITION_FUNC_FIELDS_ERROR, []string{MySQLDefaultSqlState}, "Too many fields in '%-.192s'"},
 	ErrTooManyParameter:                    {ER_PS_MANY_PARAM, []string{MySQLDefaultSqlState}, "Prepared statement contains too many placeholders"},
 	ErrCteMemoryQuotaExceeded:              {ErrCteMemoryQuotaExceeded, []string{MySQLDefaultSqlState}, "recursive CTE memory quota exceeded on this CN: projected %d bytes, query limit %d bytes; increase @@cte_max_memory_bytes or rewrite the query to converge"},
+
+	ErrOnlyOnRangeListPartition:     {ER_ONLY_ON_RANGE_LIST_PARTITION, []string{MySQLDefaultSqlState}, "%s PARTITION can only be used on RANGE/LIST partitions"},
+	ErrAddPartitionNoNewPartition:   {ER_ADD_PARTITION_NO_NEW_PARTITION, []string{MySQLDefaultSqlState}, "At least one partition must be added"},
+	ErrCoalesceOnlyOnHashPartition:  {ER_COALESCE_ONLY_ON_HASH_PARTITION, []string{MySQLDefaultSqlState}, "COALESCE PARTITION can only be used on HASH/KEY partitions"},
+	ErrCoalescePartitionNoPartition: {ER_COALESCE_PARTITION_NO_PARTITION, []string{MySQLDefaultSqlState}, "At least one partition must be coalesced"},
+	ErrDropLastPartition:            {ER_DROP_LAST_PARTITION, []string{MySQLDefaultSqlState}, "Cannot remove all partitions, use DROP TABLE instead"},
 
 	// Group 9: streaming
 	ErrUnsupportedOption:   {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "unsupported option %s"},
@@ -1926,6 +1938,26 @@ func NewErrRowSinglePartitionField(ctx context.Context) *Error {
 
 func NewErrTooManyPartitionFuncFields(ctx context.Context, k any) *Error {
 	return newError(ctx, ErrTooManyPartitionFuncFields, k)
+}
+
+func NewErrOnlyOnRangeListPartition(ctx context.Context, operation string) *Error {
+	return newError(ctx, ErrOnlyOnRangeListPartition, operation)
+}
+
+func NewErrAddPartitionNoNewPartition(ctx context.Context) *Error {
+	return newError(ctx, ErrAddPartitionNoNewPartition)
+}
+
+func NewErrCoalesceOnlyOnHashPartition(ctx context.Context) *Error {
+	return newError(ctx, ErrCoalesceOnlyOnHashPartition)
+}
+
+func NewErrCoalescePartitionNoPartition(ctx context.Context) *Error {
+	return newError(ctx, ErrCoalescePartitionNoPartition)
+}
+
+func NewErrDropLastPartition(ctx context.Context) *Error {
+	return newError(ctx, ErrDropLastPartition)
 }
 
 func NewErrTooManyPartitions(ctx context.Context) *Error {
