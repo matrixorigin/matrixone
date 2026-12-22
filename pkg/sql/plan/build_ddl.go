@@ -2939,6 +2939,12 @@ func checkFulltextEngineConflict(indexInfos []*tree.FullTextIndex, existedIndexe
 
 func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.UniqueIndex, colMap map[string]*ColDef, pkeyName string, ctx CompilerContext) error {
 	for _, indexInfo := range indexInfos {
+		// Standalone CREATE UNIQUE INDEX can supply expressions without a column name.
+		for _, part := range indexInfo.KeyParts {
+			if part == nil || part.Expr != nil || part.ColName == nil {
+				return moerr.NewNotSupported(ctx.GetContext(), "unique expression indexes")
+			}
+		}
 		indexDef := &plan.IndexDef{}
 		indexDef.Unique = true
 		indexDef.Visible = indexInfo.IndexOption == nil || indexInfo.IndexOption.Visible != tree.VISIBLE_TYPE_INVISIBLE
