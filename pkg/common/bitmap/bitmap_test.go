@@ -392,3 +392,14 @@ func TestBitmapExternalStorageUnmarshal(t *testing.T) {
 	)
 	require.Error(t, err)
 }
+
+func TestWordRespectsLogicalLength(t *testing.T) {
+	bm := newBm(65)
+	bm.Add(63)
+	bm.Add(64)
+	bm.data[1] |= 2 // Padding beyond the logical end must not be visible.
+	require.Equal(t, uint64(1)<<63, bm.Word(0))
+	require.Equal(t, uint64(1), bm.Word(1))
+	require.Zero(t, bm.Word(2))
+	require.Zero(t, newBm(0).Word(0))
+}
