@@ -569,6 +569,7 @@ insert into t1 values (1),(2);
 create view v_name as select * from t1;
 create publication pubname7 database db7 account test_tenant_1 comment 'publication to test_tenant_1 tenant';
 CREATE SEQUENCE seq_id INCREMENT BY 1 MAXVALUE 1000 START with 1;
+drop publication if exists pub_seq;
 create publication pub_seq database db7 table seq_id account test_tenant_1;
 internal error: table 'seq_id' not exists
 create publication pub_seq database db7 table t1,seq_id account test_tenant_1;
