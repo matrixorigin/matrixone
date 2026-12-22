@@ -2024,10 +2024,20 @@ func (c *Compile) compilePlanNode(step, curNodeIdx int32, nodes []*plan.Node, ou
 	node := nodes[curNodeIdx]
 
 	if c.canUseLiteralLimitZeroFastPath(node) {
-		// optimize for limit 0
-		rs := c.newEmptyMergeScope()
-		rs.Proc = c.proc.NewNoContextChildProc(0)
-		return c.compileLimit(node, []*Scope{rs}), nil
+		firstStep := int32(c.firstStepToCompile(c.pn.GetQuery()))
+		if !c.readsRunningStep(nodes, curNodeIdx, firstStep, recursiveReader) {
+			// optimize for limit 0
+			rs := c.newEmptyMergeScope()
+			rs.Proc = c.proc.NewNoContextChildProc(0)
+			// The steps that the dropped subtree reads from still run and send
+			// to its readers: receive and drop what they send, and run nothing
+			// above the readers.
+			if rs.PreScopes, err = c.compileSinkScanDrains(nodes, curNodeIdx, firstStep); err != nil {
+				ReleaseScopes([]*Scope{rs})
+				return nil, err
+			}
+			return c.compileLimit(node, []*Scope{rs}), nil
+		}
 	}
 
 	qualifiedIVFIndex := false
@@ -2613,6 +2623,82 @@ func (c *Compile) canUseLiteralLimitZeroFastPath(node *plan.Node) bool {
 	}
 	cval, ok := cExpr.Lit.Value.(*plan.Literal_U64Val)
 	return ok && cval.U64Val == 0
+}
+
+// recursiveReader and sinkScanReader select the readers that readsRunningStep
+// looks for.
+func recursiveReader(node *plan.Node) bool {
+	return node.NodeType == plan.Node_RECURSIVE_SCAN || node.NodeType == plan.Node_RECURSIVE_CTE
+}
+
+func sinkScanReader(node *plan.Node) bool {
+	return node.NodeType == plan.Node_SINK_SCAN
+}
+
+// readsRunningStep reports whether node nodeID, or a node below it, is a reader
+// that a step of the query sends to while it runs: a node that compileSinkScan
+// gave an edge from a step that is compiled (from firstStep on) and not
+// materialized.
+func (c *Compile) readsRunningStep(nodes []*plan.Node, nodeID int32, firstStep int32, reader func(*plan.Node) bool) bool {
+	if nodeID < 0 || int(nodeID) >= len(nodes) {
+		return false
+	}
+	node := nodes[nodeID]
+	if reader(node) && c.receivesFromRunningStep(node, nodeID, firstStep) {
+		return true
+	}
+	for _, child := range node.Children {
+		if c.readsRunningStep(nodes, child, firstStep, reader) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Compile) receivesFromRunningStep(node *plan.Node, nodeID int32, firstStep int32) bool {
+	for _, step := range node.SourceStep {
+		if step >= firstStep && c.getNodeReg(step, nodeID) != nil && len(c.materializedSinkScanNodes[step]) < 2 {
+			return true
+		}
+	}
+	return false
+}
+
+// compileSinkScanDrains compiles each sink scan below node nodeID that a
+// running step sends to as a scope of its own, with nothing above it: it
+// receives until the step ends and drops what it receives. LIMIT 0 drops the
+// subtree of such readers, but their steps run anyway and would block for good
+// on an edge that nobody reads. A recursion inside the subtree is never
+// dropped, see readsRunningStep.
+func (c *Compile) compileSinkScanDrains(nodes []*plan.Node, nodeID int32, firstStep int32) ([]*Scope, error) {
+	var drains []*Scope
+	var walk func(int32) error
+	walk = func(id int32) error {
+		if id < 0 || int(id) >= len(nodes) {
+			return nil
+		}
+		node := nodes[id]
+		if sinkScanReader(node) && c.receivesFromRunningStep(node, id, firstStep) {
+			c.setAnalyzeCurrent(nil, int(id))
+			ss, err := c.compileSinkScanNode(node, id)
+			if err != nil {
+				return err
+			}
+			drains = append(drains, ss...)
+			return nil
+		}
+		for _, child := range node.Children {
+			if err := walk(child); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walk(nodeID); err != nil {
+		ReleaseScopes(drains)
+		return nil, err
+	}
+	return drains, nil
 }
 
 func (c *Compile) ownsFoundRows(node *plan.Node) bool {
