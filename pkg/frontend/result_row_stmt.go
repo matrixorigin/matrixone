@@ -138,6 +138,9 @@ func getSelectColumnsAndResultColumns(ctx context.Context, cw ComputationWrapper
 
 // executeResultRowStmt run the statemet that responses result rows
 func executeResultRowStmt(ses *Session, execCtx *ExecCtx) (err error) {
+	if _, ok := execCtx.stmt.(*tree.ShowColumns); ok {
+		ses.showFields.Add(1)
+	}
 	var columns []interface{}
 	var colDefs []*plan2.ColDef
 	ses.EnterFPrint(FPResultRowStmt)

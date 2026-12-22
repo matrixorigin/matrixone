@@ -5724,7 +5724,7 @@ func TestDescribeColumnFilter(t *testing.T) {
 		stmt, err := ParseOne(context.Background(), sql, 1)
 		require.NoError(t, err)
 		defer stmt.Free()
-		require.True(t, stmt.(*tree.ShowColumns).Describe, sql)
+		require.IsType(t, &tree.ShowColumns{}, stmt, sql)
 		filter := stmt.(*tree.ShowColumns).Like
 		require.NotNil(t, filter)
 		require.Equal(t, tree.ILIKE, filter.Op)
@@ -5790,5 +5790,14 @@ func TestProjectionAssignmentRoundTrip(t *testing.T) {
 	for _, bad := range []string{"select @v := 1 into @other", "select @v := 1 union select 2", "select @v :="} {
 		_, err := ParseOne(t.Context(), bad, 1)
 		require.Error(t, err, bad)
+	}
+}
+
+func TestPreparedDescribeColumns(t *testing.T) {
+	for _, sql := range []string{"desc m", "describe m amount", "desc m 'am%'"} {
+		stmt, err := ParseOne(t.Context(), "prepare st from "+sql, 1)
+		require.NoError(t, err)
+		require.IsType(t, &tree.ShowColumns{}, stmt.(*tree.PrepareStmt).Stmt)
+		stmt.Free()
 	}
 }

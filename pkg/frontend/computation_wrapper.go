@@ -952,7 +952,7 @@ func initExecuteStmtParamWithResolverInSession(
 	if preparedDDLNeedsCatalogRefresh(prepareStmt.PrepareStmt) {
 		change = true
 	}
-	// SHOW rewrites embed subscription publication metadata into their SQL,
+	// SHOW STATUS embeds session counters. Other SHOW rewrites embed subscription publication metadata into their SQL,
 	// without recording it as a schema dependency. Rebuild at execution so
 	// allowlist and published-table changes are checked in the current txn.
 	if preparedShowNeedsCatalogRefresh(prepareStmt.PrepareStmt) {
@@ -1279,7 +1279,7 @@ func preparedDDLNeedsCatalogRefresh(stmt tree.Statement) bool {
 func preparedShowNeedsCatalogRefresh(stmt tree.Statement) bool {
 	switch authorizationStatement(stmt).(type) {
 	case *tree.ShowCreateDatabase, *tree.ShowCreateTable, *tree.ShowCreateView,
-		*tree.ShowTables, *tree.ShowColumns, *tree.ShowTableStatus, *tree.ShowIndex,
+		*tree.ShowStatus, *tree.ShowTables, *tree.ShowColumns, *tree.ShowTableStatus, *tree.ShowIndex,
 		*tree.ShowTableNumber, *tree.ShowColumnNumber, *tree.ShowTableValues:
 		return true
 	default:

@@ -505,19 +505,19 @@ TRANSACTIONS  ¦  VARCHAR(3)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
 XA  ¦  VARCHAR(3)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
 SAVEPOINTS  ¦  VARCHAR(3)  ¦  YES  ¦    ¦  null  ¦    ¦  
 DESC `information_schema`.`key_column_usage` ;
-➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  𝄀
-constraint_catalog  ¦  VARCHAR(3)  ¦  NO  ¦    ¦  null  ¦    𝄀
-constraint_schema  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    𝄀
-constraint_name  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    𝄀
-table_catalog  ¦  VARCHAR(3)  ¦  NO  ¦    ¦  null  ¦    𝄀
-table_schema  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    𝄀
-table_name  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    𝄀
-column_name  ¦  VARCHAR(256)  ¦  NO  ¦    ¦  null  ¦    𝄀
-ordinal_position  ¦  BIGINT(0)  ¦  NO  ¦    ¦  null  ¦    𝄀
-position_in_unique_constraint  ¦  BIGINT(0)  ¦  NO  ¦    ¦  null  ¦    𝄀
-referenced_table_schema  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    𝄀
-referenced_table_name  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    𝄀
-referenced_column_name  ¦  VARCHAR(256)  ¦  NO  ¦    ¦  null  ¦  
+➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
+constraint_catalog  ¦  VARCHAR(3)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+constraint_schema  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+constraint_name  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+table_catalog  ¦  VARCHAR(3)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+table_schema  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+table_name  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+column_name  ¦  VARCHAR(256)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+ordinal_position  ¦  BIGINT(0)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+position_in_unique_constraint  ¦  BIGINT(0)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+referenced_table_schema  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+referenced_table_name  ¦  VARCHAR(5000)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+referenced_column_name  ¦  VARCHAR(256)  ¦  NO  ¦    ¦  null  ¦    ¦  
 DESC `information_schema`.`keywords` ;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 WORD  ¦  VARCHAR(64)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
@@ -687,15 +687,15 @@ Password_reuse_time  ¦  SMALLINT UNSIGNED(16)  ¦  YES  ¦    ¦  null  ¦    �
 Password_require_current  ¦  VARCHAR(10)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
 User_attributes  ¦  JSON(0)  ¦  YES  ¦    ¦  null  ¦    ¦  
 DESC `system_metrics`.`metric` ;
-➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  𝄀
-metric_name  ¦  VARCHAR(1024)  ¦  YES  ¦    ¦  sys  ¦    𝄀
-collecttime  ¦  DATETIME(6)  ¦  NO  ¦    ¦  null  ¦    𝄀
-value  ¦  DOUBLE(0)  ¦  YES  ¦    ¦  0.0  ¦    𝄀
-node  ¦  VARCHAR(1024)  ¦  YES  ¦    ¦  monolithic  ¦    𝄀
-role  ¦  VARCHAR(1024)  ¦  YES  ¦    ¦  monolithic  ¦    𝄀
-account  ¦  VARCHAR(1024)  ¦  YES  ¦    ¦  sys  ¦    𝄀
-account_id  ¦  INT UNSIGNED(32)  ¦  YES  ¦    ¦  0  ¦    𝄀
-type  ¦  VARCHAR(1024)  ¦  NO  ¦    ¦  null  ¦  
+➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
+metric_name  ¦  VARCHAR(1024)  ¦  YES  ¦    ¦  sys  ¦    ¦  metric name, like: sql_statement_total, server_connections, process_cpu_percent, sys_memory_used, ...  𝄀
+collecttime  ¦  DATETIME(6)  ¦  NO  ¦    ¦  null  ¦    ¦  metric data collect time  𝄀
+value  ¦  DOUBLE(0)  ¦  YES  ¦    ¦  0.0  ¦    ¦  metric value  𝄀
+node  ¦  VARCHAR(1024)  ¦  YES  ¦    ¦  monolithic  ¦    ¦  mo node uuid  𝄀
+role  ¦  VARCHAR(1024)  ¦  YES  ¦    ¦  monolithic  ¦    ¦  mo node role, like: CN, DN, LOG  𝄀
+account  ¦  VARCHAR(1024)  ¦  YES  ¦    ¦  sys  ¦    ¦  account name  𝄀
+account_id  ¦  INT UNSIGNED(32)  ¦  YES  ¦    ¦  0  ¦    ¦  account id  𝄀
+type  ¦  VARCHAR(1024)  ¦  NO  ¦    ¦  null  ¦    ¦  sql type, like: insert, select, ...
 DESC `system_metrics`.`server_connections` ;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 collecttime  ¦  DATETIME(6)  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
