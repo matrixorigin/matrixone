@@ -259,7 +259,7 @@ func (tbl *txnTable) AnalyzeTable(
 		}
 		workers, sessionDOP := 1, -1
 		scanCPU := min(system.GoMaxProcs(), runtime.GOMAXPROCS(0))
-		if stmt != nil && stmt.Base != nil && len(states) == 1 && analyzeParallelFixedType(states[0].typ.Oid) && !request.FullScan && request.MaxDistinctValues >= analyzestats.SampleSketchCapacity {
+		if stmt != nil && stmt.Base != nil && len(states) == 1 && analyzeParallelBatchBytes(states[0].typ) > 0 && !request.FullScan && request.MaxDistinctValues >= analyzestats.SampleSketchCapacity {
 			if resolve := stmt.GetResolveVariableFunc(); resolve != nil {
 				v, e := resolve("max_dop", true, false)
 				if e != nil {
@@ -278,7 +278,7 @@ func (tbl *txnTable) AnalyzeTable(
 				if blockCount > 0 && selected[0].block.IsMemBlk() {
 					blockCount--
 				}
-				workers, held, e = admitAnalyzeWorkers(ctx, scanCPU, sessionDOP, blockCount, reserve, &memo)
+				workers, held, e = admitAnalyzeColumn(ctx, states[0].typ, scanCPU, sessionDOP, blockCount, reserve, &memo)
 				if e != nil {
 					return nil, e
 				}
@@ -373,10 +373,26 @@ func analyzeScanReadContext(ctx context.Context, tableDef *plan.TableDef, column
 // row witness set and overlapping old/new backing storage during growth.
 const analyzeSketchCharge = 4 << 20
 
-// Keep admission limited to tested fixed-width readers. In particular, do
-// not let IsDecimal expand this path to DECIMAL128/256 or affect NDV bounds.
-func analyzeParallelFixedType(t types.T) bool {
-	return t.IsInteger() || t == types.T_decimal64
+const analyzeFixedBatchBytes = 512 << 10
+
+// Wider strings are scanned serially: 8 workers would hold up to 8 blocks.
+const analyzeParallelMaxChars = 1024
+
+// analyzeParallelBatchBytes bounds the memory of one worker's reader batch, or
+// returns 0 for a type that is scanned serially. Strings need a declared width:
+// without one, a single block has no useful bound.
+func analyzeParallelBatchBytes(t types.Type) uint64 {
+	const minimum = analyzeFixedBatchBytes
+	switch {
+	case t.Oid.IsInteger(), t.Oid == types.T_decimal64, t.Oid.IsDateRelate():
+		return minimum
+	case t.Oid == types.T_char || t.Oid == types.T_varchar:
+		if t.Width <= 0 || t.Width > analyzeParallelMaxChars {
+			return 0
+		}
+		return max(minimum, objectio.BlockMaxRows*uint64(types.VarlenaSize+4*t.Width))
+	}
+	return 0
 }
 
 type analyzeMemoryAdmission func(uint64) (*process.ExecutionTransientMemoryReservation, error)
@@ -410,7 +426,27 @@ func (c *analyzeDecisionCache) release() {
 	c.held = nil
 }
 
-func admitAnalyzeWorkers(ctx context.Context, cpu, dop, blocks int, reserve analyzeMemoryAdmission, memo *analyzeDecisionCache) (int, *process.ExecutionTransientMemoryReservation, error) {
+// admitAnalyzeColumn picks the number of workers for a column. Only integers
+// and DECIMAL64 need a reservation to be scanned at all. Every other type may
+// fall back to one worker without one, and keeps the row decisions that later
+// columns use.
+func admitAnalyzeColumn(ctx context.Context, typ types.Type, cpu, dop, blocks int, reserve analyzeMemoryAdmission, memo *analyzeDecisionCache) (int, *process.ExecutionTransientMemoryReservation, error) {
+	batch := analyzeParallelBatchBytes(typ)
+	if typ.Oid.IsInteger() || typ.Oid == types.T_decimal64 {
+		return admitAnalyzeWorkers(ctx, cpu, dop, blocks, batch, reserve, memo)
+	}
+	n, held, err := admitAnalyzeWorkers(ctx, cpu, dop, blocks, batch, reserve, &analyzeDecisionCache{})
+	if errors.Is(err, process.ErrExecutionResourceAdmission) {
+		return 1, nil, nil
+	}
+	if err == nil && n == 1 {
+		held.Release()
+		held = nil
+	}
+	return n, held, err
+}
+
+func admitAnalyzeWorkers(ctx context.Context, cpu, dop, blocks int, workerBatch uint64, reserve analyzeMemoryAdmission, memo *analyzeDecisionCache) (int, *process.ExecutionTransientMemoryReservation, error) {
 	n := max(1, min(cpu, 8, blocks/16))
 	if dop > 0 {
 		n = min(n, dop)
@@ -428,7 +464,7 @@ func admitAnalyzeWorkers(ctx context.Context, cpu, dop, blocks int, reserve anal
 			// Probe headroom for reader batches without holding a second charge
 			// against the same buffers during execution. This isn't a hard RSS cap.
 			var headroom *process.ExecutionTransientMemoryReservation
-			headroom, err = reserve(uint64(n) * 512 << 10)
+			headroom, err = reserve(uint64(n) * workerBatch)
 			if err == nil {
 				headroom.Release()
 				return n, r, nil
@@ -721,6 +757,9 @@ func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *proces
 		p := &parts[i]
 		typ := states[0].typ
 		p.s = []analyzeColumnState{{name: states[0].name, seqnum: states[0].seqnum, typ: typ, ndv: analyzestats.NewNDVAccumulator(defaultAnalyzeDistinctValues), zoneMap: index.NewZM(typ.Oid, typ.Scale)}}
+		if d := states[0].distribution; d != nil {
+			p.s[0].distribution = d.NewPart()
+		}
 		shard := data.DataSlice(lo, hi)
 		memo := analyzeDecisionShard(decisions, lo, hi)
 		g.Go(func() error {
@@ -739,6 +778,11 @@ func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *proces
 		s := p.s[0]
 		if err := states[0].ndv.Merge(s.ndv); err != nil {
 			return 0, 0, err
+		}
+		if d := states[0].distribution; d != nil {
+			if err := d.Merge(s.distribution); err != nil {
+				return 0, 0, err
+			}
 		}
 		rows += p.rows
 		bytes += p.bytes

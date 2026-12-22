@@ -65,12 +65,12 @@ func TestAnalyzeParallelVisibilityAndFailure(t *testing.T) {
 		}
 		// Use the minimum 32 regular persisted blocks required for two workers.
 		svc := cn.RawService().(cnservice.Service)
-		exec("create table " + table + "(id int primary key, v int)")
-		exec("insert into " + table + " select result, if(result=262144,99,result%4) from generate_series(1,262144) g")
+		exec("create table " + table + "(id int primary key, v int, d date, c char(12), s varchar(20))")
+		exec("insert into " + table + " select result, if(result=262144,99,result%4), date_add('2020-01-01', interval result%700 day), concat('c', result%5), if(result%9=0,null,concat('s', result)) from generate_series(1,262144) g")
 		exec("select mo_ctl('dn','flush','" + table + "')")
 		exec("delete from " + table + " where id=262144")
 		exec("select mo_ctl('dn','flush','" + table + "')")
-		exec("insert into " + table + " values (262145,77),(262146,null)")
+		exec("insert into " + table + " values (262145,77,'2030-01-01','x','last'),(262146,null,null,null,null)")
 		stats := func() [4]int {
 			t.Helper()
 			var v [4]int
@@ -86,6 +86,23 @@ func TestAnalyzeParallelVisibilityAndFailure(t *testing.T) {
 		exec("set session max_dop=2")
 		exec(analyze)
 		require.Equal(t, want, stats())
+
+		// Dates and strings: the statistics must not depend on the workers.
+		for _, column := range []string{"d", "c", "s"} {
+			columnStats := func(dop int) (values string) {
+				exec(fmt.Sprintf("set session max_dop=%d", dop))
+				exec("analyze table " + table + "(" + column + ")")
+				path := "'$." + column + "'"
+				err := conn.QueryRowContext(ctx, "select concat_ws('/', json_extract(ndv_map,"+path+"), json_extract(null_cnt_map,"+path+"), json_extract(size_map,"+path+"), json_extract(min_val_map,"+path+"), json_extract(max_val_map,"+path+")) from table_stats('"+table+"','get','normal') g").Scan(&values)
+				require.NoError(t, err)
+				return values
+			}
+			serial := columnStats(1)
+			require.NotEmpty(t, serial)
+			require.Equal(t, serial, columnStats(2), column)
+		}
+		exec("set session max_dop=2")
+		exec(analyze)
 
 		// Give the previous publication a distinguishable marker. Only a
 		// real parallel worker can trigger this failure after opening a reader.

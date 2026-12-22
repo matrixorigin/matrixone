@@ -45,7 +45,7 @@ func TestAnalyzeCacheYieldsToScan(t *testing.T) {
 		require.NoError(t, cache.allocate(blocks, g.ReserveTransientMemory))
 		require.Equal(t, blocks != 4096, cache.held != nil)
 		require.Equal(t, uint64(len(cache.rows))*2048, g.Snapshot().Used)
-		workers, r, err := admitAnalyzeWorkers(t.Context(), 1, 1, blocks, g.ReserveTransientMemory, &cache)
+		workers, r, err := admitAnalyzeWorkers(t.Context(), 1, 1, blocks, analyzeFixedBatchBytes, g.ReserveTransientMemory, &cache)
 		require.NoError(t, err)
 		require.Equal(t, 1, workers)
 		require.Equal(t, blocks == 16, cache.held != nil)
@@ -53,6 +53,46 @@ func TestAnalyzeCacheYieldsToScan(t *testing.T) {
 		cache.release()
 		require.Zero(t, g.Snapshot().Used)
 		require.Zero(t, budget.AggregateUsed())
+	}
+}
+
+func TestAdmitAnalyzeColumn(t *testing.T) {
+	varchar := types.New(types.T_varchar, 44, 0)
+	for _, test := range []struct {
+		name    string
+		typ     types.Type
+		limit   uint64
+		workers int
+		fails   bool
+	}{
+		{"date", types.T_date.ToType(), 64 << 20, 8, false},
+		{"varchar", varchar, 64 << 20, 8, false},
+		{"varchar with room for two workers", varchar, 16 << 20, 2, false},
+		{"varchar without memory", varchar, 1 << 20, 1, false},
+		{"date without memory", types.T_date.ToType(), 1 << 20, 1, false},
+		{"integer without memory", types.T_int32.ToType(), 1 << 20, 0, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			budget := process.MustNewExecutionResourceBudget(test.limit, test.limit)
+			g, err := budget.OpenGeneration(1)
+			require.NoError(t, err)
+			var cache analyzeDecisionCache
+			require.NoError(t, cache.allocate(256, g.ReserveTransientMemory))
+			memoized := cache.held != nil
+			workers, held, err := admitAnalyzeColumn(t.Context(), test.typ, 8, 0, 256, g.ReserveTransientMemory, &cache)
+			require.Equal(t, test.fails, err != nil)
+			require.Equal(t, test.workers, workers)
+			require.Equal(t, test.workers > 1, held != nil)
+			require.Equal(t, memoized && !test.fails, cache.held != nil, "row decisions stay for later columns")
+			held.Release()
+			cache.release()
+			require.Zero(t, g.Snapshot().Used)
+		})
+	}
+	for _, typ := range []types.Type{
+		types.T_text.ToType(), types.New(types.T_varchar, 65535, 0), types.New(types.T_decimal128, 38, 2),
+	} {
+		require.Zero(t, analyzeParallelBatchBytes(typ), typ.String())
 	}
 }
 
