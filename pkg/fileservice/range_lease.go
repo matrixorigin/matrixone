@@ -50,18 +50,35 @@ func (i ObjectIdentity) Validate() error {
 	return nil
 }
 
-// forCurrentRead selects one condition for all ranges of a current-object
-// read. A version-specific GET can require extra permissions. Prefer a
-// single strong ETag, keeping the full identity for planning and cache keys.
-// A suspended bucket's null version can be overwritten in place.
-func (i ObjectIdentity) forCurrentRead() (ObjectIdentity, error) {
-	tag := strings.TrimSpace(i.ETag)
-	if tag != "" && tag != "*" && !strings.HasPrefix(tag, "W/") && !strings.Contains(tag, ",") {
+// currentReadIdentity selects one condition for every range of a current
+// object. Prefer If-Match to avoid requiring version-read permissions.
+// Keep the original identity for planning and cache keys.
+func (s *S3FS) currentReadIdentity(i ObjectIdentity) (ObjectIdentity, error) {
+	_, minio := s.rawStorage.(*MinioSDK)
+	if singleStrongETag(i.ETag, minio) {
 		i.VersionID = ""
 	} else if i.VersionID == "" || i.VersionID == "null" {
+		// A suspended bucket's null version can be overwritten in place.
 		return ObjectIdentity{}, moerr.NewInvalidInputNoCtx("conditional read requires a strong object validator")
 	}
 	return i, i.Validate()
+}
+
+// RFC 9110 §8.8.3 allows commas inside an opaque tag. MinIO strips the
+// quotes on HEAD and restores them on GET. Other adapters send the value
+// verbatim, so an unquoted comma there could select multiple validators.
+func singleStrongETag(tag string, minio bool) bool {
+	if !minio && len(tag) >= 2 && tag[0] == '"' && tag[len(tag)-1] == '"' {
+		tag = tag[1 : len(tag)-1]
+	} else if tag == "" || tag == "*" || strings.HasPrefix(tag, "W/") || (!minio && strings.Contains(tag, ",")) {
+		return false
+	}
+	for j := 0; j < len(tag); j++ {
+		if tag[j] < 0x21 || tag[j] == '"' || tag[j] == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // ObjectIdentityFileService is the optional backend capability beneath a

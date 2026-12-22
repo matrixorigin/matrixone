@@ -41,14 +41,17 @@ func TestParquetLoadFooterIdentityOnRemoteWorker(t *testing.T) {
 		} else {
 			gets.Add(1)
 			// A current-object reader has no permission to read historical versions.
-			if r.URL.Query().Has("versionId") || r.Header.Get("If-Match") != `"abc"` {
+			if r.URL.Query().Has("versionId") || r.Header.Get("If-Match") != `"generation,1"` {
 				unsafeGets.Add(1)
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
 		}
-		w.Header().Set("ETag", `"abc"`)
-		w.Header().Set("X-Amz-Version-Id", "original")
+		w.Header().Set("ETag", `"generation,1"`)
+		// Check both versioned and unversioned objects in one LOAD.
+		if r.URL.Path != "/bucket/other.parquet" {
+			w.Header().Set("X-Amz-Version-Id", "original")
+		}
 		http.ServeContent(w, r, "data.parquet", time.Time{}, bytes.NewReader(data))
 	}))
 	t.Cleanup(server.Close)
@@ -69,6 +72,8 @@ func TestParquetLoadFooterIdentityOnRemoteWorker(t *testing.T) {
 	require.Positive(t, gets.Load())
 	require.Zero(t, unsafeGets.Load())
 	require.Len(t, input.ParquetLoadIdentities, 2)
+	require.Empty(t, input.ParquetLoadIdentities[paths[1]].VersionID)
+	require.Equal(t, `"generation,1"`, input.ParquetLoadIdentities[paths[1]].ETag)
 	wire, err := resolvedShardParamJSON(input, paths[:1])
 	require.NoError(t, err)
 	// A legacy worker replays InitS3Param before it validates the format.
@@ -100,7 +105,7 @@ func TestParquetLoadFooterIdentityOnRemoteWorker(t *testing.T) {
 	require.Len(t, worker.Es.Extern.ParquetLoadIdentities, 1)
 	id := worker.Es.Extern.ParquetLoadIdentities[paths[0]]
 	require.Equal(t, "original", id.VersionID)
-	require.Equal(t, `"abc"`, id.ETag)
+	require.Equal(t, `"generation,1"`, id.ETag)
 	_, err = resolvedShardParamJSON(input, []string{"missing"})
 	require.Error(t, err)
 }

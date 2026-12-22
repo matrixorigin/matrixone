@@ -39,7 +39,7 @@ func (s *S3FS) ReaderAtWithIdentity(ctx context.Context, file string, id ObjectI
 	if err != nil {
 		return nil, err
 	}
-	id, err = id.forCurrentRead()
+	id, err = s.currentReadIdentity(id)
 	if err != nil {
 		return nil, err
 	}
