@@ -258,8 +258,16 @@ func drainIndexCdcTaskConsumer(
 	key := iscp.NewJobRuntimeKey(accountID, tableID, jobName, jobID)
 	logutil.Infof("drain index cdc task consumer: accountID=%d tableID=%d jobName=%s jobID=%d", accountID, tableID, jobName, jobID)
 	readyCtx, cancel := context.WithTimeout(c.proc.Ctx, iscpDrainReadyTimeout)
+	// The retry timer and readiness deadline can fire on the same tick.
+	// The context timer may not have published Err yet. Check the current
+	// window's absolute deadline before another lookup or drain admission.
+	readinessExpired := func() bool {
+		deadline, ok := readyCtx.Deadline()
+		return readyCtx.Err() != nil || (ok && !time.Now().Before(deadline))
+	}
 	defer cancel()
 	var runnerCN string
+	var pendingRunner bool
 	fencedRunners := make(map[string]struct{})
 	fencedTargets := newISCPDrainTargetSet()
 	txnOp := c.proc.GetTxnOperator()
@@ -343,30 +351,34 @@ func drainIndexCdcTaskConsumer(
 		return cause
 	}
 	for {
-		if readyCtx.Err() != nil {
+		if readinessExpired() {
 			return cleanupAfterFailure(notReadyErr(), nil)
 		}
-		// The daemon-task assignment is independent of the DDL transaction.
-		// Use a fresh internal transaction on every attempt so a runner handoff
-		// after the DDL snapshot can be observed.
-		runnerCN, err = iscpGetTaskRunnerFunc(readyCtx, c.proc.GetService(), nil)
-		if err != nil {
-			if readyCtx.Err() != nil {
+		// A task handoff does not stop the previous owner's consumers. Keep
+		// retrying the observed owner until it drains, even if its address is
+		// missing or the RPC installed a fence but could not confirm quiescence.
+		if !pendingRunner {
+			// Read the assignment in a fresh transaction after each successful drain.
+			runnerCN, err = iscpGetTaskRunnerFunc(readyCtx, c.proc.GetService(), nil)
+			if err != nil {
+				if readinessExpired() {
+					return cleanupAfterFailure(notReadyErr(), nil)
+				}
+				return cleanupAfterFailure(err, nil)
+			}
+			if readinessExpired() {
 				return cleanupAfterFailure(notReadyErr(), nil)
 			}
-			return cleanupAfterFailure(err, nil)
-		}
-		if readyCtx.Err() != nil {
-			return cleanupAfterFailure(notReadyErr(), nil)
-		}
-		if runnerCN == "" {
-			runnerCN = c.proc.GetService()
-		}
-		// A successful drain is not the ownership linearization point: the daemon
-		// task can move while the request is in flight. Converge only after a
-		// fresh runner read observes an owner this DDL already fenced.
-		if _, ok := fencedRunners[runnerCN]; ok {
-			break
+			if runnerCN == "" {
+				runnerCN = c.proc.GetService()
+			}
+			// A successful drain is not the ownership linearization point: the daemon
+			// task can move while the request is in flight. Converge only after a
+			// fresh runner read observes an owner this DDL already fenced.
+			if _, ok := fencedRunners[runnerCN]; ok {
+				break
+			}
+			pendingRunner = true
 		}
 
 		var target iscpDrainTarget
@@ -395,13 +407,18 @@ func drainIndexCdcTaskConsumer(
 			}
 			queryAddress, addressErr := iscpGetCNQueryAddress(readyCtx, c.proc.GetService(), runnerCN)
 			if addressErr != nil {
-				if readyCtx.Err() != nil {
+				if readinessExpired() {
 					return cleanupAfterFailure(notReadyErr(), nil)
 				}
 				return cleanupAfterFailure(addressErr, nil)
 			}
-			if readyCtx.Err() != nil {
+			if readinessExpired() {
 				return cleanupAfterFailure(notReadyErr(), nil)
+			}
+			if queryAddress == "" {
+				// No RPC was sent on this attempt. Preserve any earlier fences.
+				waitForISCPReadiness(readyCtx)
+				continue
 			}
 			target = iscpDrainTarget{
 				runnerCN:     runnerCN,
@@ -423,21 +440,16 @@ func drainIndexCdcTaskConsumer(
 				// retryable not-ready error. Track and renew that pending fence
 				// while waiting for the executor generation to publish.
 				addFencedTarget(target)
-				if readyCtx.Err() != nil {
+				if readinessExpired() {
 					return cleanupAfterFailure(notReadyErr(), nil)
 				}
-				timer := time.NewTimer(iscpDrainRetryInterval)
-				select {
-				case <-readyCtx.Done():
-					timer.Stop()
-					return cleanupAfterFailure(notReadyErr(), nil)
-				case <-timer.C:
-				}
+				waitForISCPReadiness(readyCtx)
 				continue
 			}
 		}
 
 		fencedRunners[runnerCN] = struct{}{}
+		pendingRunner = false
 		addFencedTarget(target)
 
 		// Start a new bounded readiness generation after every successful drain.
@@ -668,6 +680,17 @@ func (l iscpJobFenceLease) Stop() {
 	}
 }
 
+func waitForISCPReadiness(ctx context.Context) {
+	timer := time.NewTimer(iscpDrainRetryInterval)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+}
+
+// An empty address with no error means the cluster snapshot has not published
+// the runner yet. Retry the same owner until it drains or readiness expires.
 func getCNQueryAddress(ctx context.Context, service string, cnUUID string) (string, error) {
 	cluster, err := clusterservice.GetMOClusterWithContext(ctx, service)
 	if err != nil {
@@ -687,7 +710,7 @@ func getCNQueryAddress(ctx context.Context, service string, cnUUID string) (stri
 		return "", err
 	}
 	if queryAddress == "" {
-		return "", moerr.NewInternalErrorf(ctx, "cannot find query address for CN %s", cnUUID)
+		cluster.ForceRefresh(false)
 	}
 	return queryAddress, nil
 }
