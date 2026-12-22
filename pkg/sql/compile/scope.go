@@ -606,6 +606,16 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 	startedPreScopeCount := 0
 	probeErrs := newProbeErrors(s, c.addr)
 	defer probeErrs.release()
+	// Which scopes read a running sink is read here, before any of them runs:
+	// a running scope changes its own topology, so it must not be walked later.
+	readsSink := readsLiveSink(s)
+	var branchReadsSink []bool
+	if s.LazyPreScopes {
+		branchReadsSink = make([]bool, len(s.PreScopes))
+		for i, branch := range s.PreScopes {
+			branchReadsSink[i] = readsLiveSink(branch)
+		}
+	}
 	var buildFailed atomic.Bool
 	claimedPreScopes := make([]bool, len(s.PreScopes))
 	// 与聚合结果 channel 分开，wait 不偷取 MergeRun 的最终错误证据。
@@ -654,7 +664,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 		// initialization here would rebuild DOP clones' filters concurrently.
 		if initErr := s.initLazyPreScope(scope, c); initErr != nil {
 			initErr = cleanScopeTreeWithStartFail(scope, initErr, c.isPrepare)
-			s.cancelStepsOnError(c, initErr)
+			s.cancelStepsOnError(c, readsSink, initErr)
 			publishPreScopeResult(i, newScopeRunResult(initErr, scope))
 			return initErr
 		}
@@ -680,7 +690,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 					buildFailed.Store(true)
 				}
 				if !probeErrs.hold(scope, err) {
-					s.cancelStepsOnError(c, err)
+					s.cancelStepsOnError(c, readsSink, err)
 				}
 				publishPreScopeResult(i, newScopeRunResult(err, scope))
 			})
@@ -689,7 +699,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 		if submitPreScope != nil {
 			wg.Done() // this is necessary, because the submitPreScope may panic.
 			submitPreScope = cleanScopeTreeWithStartFail(scope, submitPreScope, c.isPrepare)
-			s.cancelStepsOnError(c, submitPreScope)
+			s.cancelStepsOnError(c, readsSink, submitPreScope)
 			publishPreScopeResult(i, newScopeRunResult(submitPreScope, scope))
 		}
 		return submitPreScope
@@ -784,7 +794,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 
 	err = s.ParallelRun(c)
 	if err != nil {
-		return s.cancelStepsOnError(c, err)
+		return s.cancelStepsOnError(c, readsSink, err)
 	}
 	// Lazy UNION ALL may activate more branches while ParallelRun consumes its
 	// input. Count only scopes actually submitted in this execution generation;
@@ -796,7 +806,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 		// retired last: a started one may still fail, and then the producer must
 		// not have run on.
 		for i := range claimedPreScopes {
-			if claimedPreScopes[i] && readsLiveSink(s.PreScopes[i]) {
+			if claimedPreScopes[i] && branchReadsSink[i] {
 				retireUnstarted()
 				break
 			}
@@ -819,14 +829,14 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 		case result := <-preScopeResultReceiveChan:
 			err := probeErrs.resolve(result).err
 			if err != nil {
-				return s.cancelStepsOnError(c, err)
+				return s.cancelStepsOnError(c, readsSink, err)
 			}
 			preScopeCount--
 
 		case result := <-notifyMessageResultReceiveChan:
 			result.clean(s.Proc, cleanupContext())
 			if result.err != nil {
-				return s.cancelStepsOnError(c, result.err)
+				return s.cancelStepsOnError(c, readsSink, result.err)
 			}
 			remoteScopeCount--
 		}
@@ -875,8 +885,9 @@ func (s *Scope) cancelMergeSiblingsOnError(err error) error {
 // are canceled here already, and not only when Compile.runOnce gets err: the
 // query must not wait for a step, or report its later error instead. Such an err
 // always fails the query, because probeErrors holds none next to a running sink.
-func (s *Scope) cancelStepsOnError(c *Compile, err error) error {
-	if err != nil && !process.IsPipelineCancellationError(err) && readsLiveSink(s) {
+// readsSink is readsLiveSink(s), read before s started.
+func (s *Scope) cancelStepsOnError(c *Compile, readsSink bool, err error) error {
+	if err != nil && !process.IsPipelineCancellationError(err) && readsSink {
 		for _, root := range c.scopes {
 			if root.Proc != nil && root.Proc.Cancel != nil {
 				root.Proc.Cancel(err)
