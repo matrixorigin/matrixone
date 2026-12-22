@@ -7136,6 +7136,20 @@ func TestInsertRowAliasSourceColumns(t *testing.T) {
 	alias, err = resolveInsertAlias(ctx, stmt, def)
 	require.NoError(t, err)
 	require.Equal(t, map[string]string{"i": "id", "x": "v"}, alias.columns)
+
+	scopes := []map[string]interface{}{{"x": 99}}
+	ctx = context.WithValue(ctx, defines.InSp{}, true)
+	ctx = context.WithValue(ctx, defines.VarScopeKey{}, &scopes)
+	b = NewOndupUpdateBinder(ctx, nil, &BindContext{insertAlias: alias}, 10, 20, def)
+	qualified, err := b.BindExpr(tree.NewUnresolvedName(tree.NewCStr("n", 1), tree.NewCStr("x", 1)), 0, true)
+	require.NoError(t, err)
+	require.NotNil(t, qualified.GetCol())
+	require.Equal(t, int32(20), qualified.GetCol().RelPos)
+	require.Equal(t, int32(2), qualified.GetCol().ColPos)
+	bare, err := b.BindExpr(tree.NewUnresolvedColName("x"), 0, true)
+	require.NoError(t, err)
+	require.NotNil(t, bare.GetV())
+	require.Equal(t, "x", bare.GetV().Name)
 }
 
 func TestInsertRowAliasGeneratedDefaults(t *testing.T) {
