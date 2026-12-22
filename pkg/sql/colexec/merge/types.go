@@ -132,8 +132,7 @@ func (merge *Merge) Reset(proc *process.Process, pipelineFailed bool, err error)
 	if merge.ctr.receiver == nil {
 		_ = merge.Prepare(proc)
 	}
-	if !merge.ctr.receiver.WaitingEndWithTimeout(process.PipelineCleanupWaitTimeout) &&
-		!merge.waitSinkEnd(proc, pipelineFailed) {
+	if !merge.waitEnd(proc, pipelineFailed) {
 		state := merge.ctr.receiver.State()
 		process.WarnPipelineCleanupf(
 			proc,
@@ -149,23 +148,21 @@ func (merge *Merge) Reset(proc *process.Process, pipelineFailed bool, err error)
 	}
 }
 
-// sinkEndCheckInterval is how often waitSinkEnd checks the query context.
+// sinkEndCheckInterval is how often waitEnd checks the query context.
 var sinkEndCheckInterval = time.Second
 
-// waitSinkEnd goes on receiving after a CTE reader stopped normally, such as
-// below a LIMIT, until the CTE's step ends. That step runs on and would block
-// for good once nobody receives; the query waits for it anyway. After a failure
-// the query cancels that step instead, and a killed query ends the wait.
-func (merge *Merge) waitSinkEnd(proc *process.Process, pipelineFailed bool) bool {
+// waitEnd receives until the inputs end, for at most the cleanup timeout. A
+// CTE reader that stopped normally, such as below a LIMIT, gets that timeout
+// from its last batch instead: the CTE's step runs on, would block for good
+// once nobody receives, and the query waits for it anyway. A killed query ends
+// that wait. After a failure the query cancels the step instead.
+func (merge *Merge) waitEnd(proc *process.Process, pipelineFailed bool) bool {
 	if !merge.SinkScan || pipelineFailed {
-		return false
+		return merge.ctr.receiver.WaitingEndWithTimeout(process.PipelineCleanupWaitTimeout)
 	}
-	for proc.GetQueryContextError() == nil {
-		if merge.ctr.receiver.WaitingEndWithTimeout(sinkEndCheckInterval) {
-			return true
-		}
-	}
-	return false
+	return merge.ctr.receiver.WaitingEndWhileReceiving(
+		process.PipelineCleanupWaitTimeout, sinkEndCheckInterval,
+		func() bool { return proc.GetQueryContextError() != nil })
 }
 
 func (merge *Merge) Free(proc *process.Process, pipelineFailed bool, err error) {

@@ -754,6 +754,37 @@ func (receiver *PipelineSignalReceiver) WaitingEndWithTimeout(timeout time.Durat
 	}
 }
 
+// WaitingEndWhileReceiving is WaitingEndWithTimeout for a sender that may run
+// on for long: the timeout counts from the last batch received, not from the
+// start. A sender that keeps sending is received to its end; one that sends
+// nothing for timeout is given up like in WaitingEndWithTimeout. It also gives
+// up once stop reports true, which it checks at least every interval.
+func (receiver *PipelineSignalReceiver) WaitingEndWhileReceiving(
+	timeout, interval time.Duration, stop func() bool) bool {
+	last := time.Now()
+	for {
+		wait := timeout - time.Since(last)
+		if wait <= 0 || stop() {
+			return false
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.TODO(), min(wait, interval))
+		if len(receiver.regs) > 0 {
+			receiver.regs[0] = reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(cleanupCtx.Done())}
+		}
+		receiver.usrCtx = cleanupCtx
+		for receiver.alive != 0 && cleanupCtx.Err() == nil {
+			if bat, _ := receiver.GetNextBatch(nil); bat != nil {
+				last = time.Now()
+			}
+		}
+		cancel()
+		if receiver.alive == 0 {
+			return true
+		}
+		receiver.releaseCurrent()
+	}
+}
+
 func (receiver *PipelineSignalReceiver) listenToSingleEntry() (chosen int, v PipelineSignal) {
 	select {
 	case <-receiver.usrCtx.Done():
