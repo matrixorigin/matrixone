@@ -2252,8 +2252,9 @@ func (c *Compile) compilePlanNode(step, curNodeIdx int32, nodes []*plan.Node, ou
 		return ss, nil
 	case plan.Node_JOIN:
 		leftNode := nodes[node.Children[0]]
-		if canPreserveParallelUnionAllBranches(leftNode) &&
-			(node.JoinType == plan.Node_INNER || c.canPartitionMembershipBranches(node)) {
+		unionProbe := canPreserveParallelUnionAllBranches(leftNode)
+		membership := unionProbe && c.canPartitionMembershipBranches(node)
+		if membership || (unionProbe && node.JoinType == plan.Node_INNER) {
 			left, err = c.compileParallelUnionAllInput(step, node.Children[0], nodes)
 		} else {
 			left, err = c.compilePlanScope(step, node.Children[0], nodes)
@@ -2277,6 +2278,11 @@ func (c *Compile) compilePlanNode(step, curNodeIdx int32, nodes []*plan.Node, ou
 
 		c.setAnalyzeCurrent(left, int(curNodeIdx))
 		c.setAnalyzeCurrent(right, int(curNodeIdx))
+		// Count physical feeders, not UNION ALL arms. The general shuffle
+		// merge leaves all inputs separate if any has multiple workers.
+		if membership && len(left) > int(node.Stats.Dop) {
+			left = []*Scope{c.newMergeScope(left)}
+		}
 		left = c.ensureCoordinatorOnlyFunctions(node, left)
 		right = c.ensureCoordinatorOnlyFunctions(node, right)
 		if node.JoinType == plan.Node_L2 {
