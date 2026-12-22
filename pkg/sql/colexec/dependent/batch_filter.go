@@ -124,7 +124,8 @@ func (c *cursor) selectBatch(filters []*plan.Expr, mask *bitmap.Bitmap) error {
 
 // evalBatchFilter sets mask to the input rows that pass filter. Intermediate
 // results, such as the values of a cast, cover the whole batch: at most 8192
-// rows, and only until it returns.
+// rows, and only until it returns. copyInput falls back to single rows if there
+// is no memory for them.
 func (c *cursor) evalBatchFilter(filter *plan.Expr, mask *bitmap.Bitmap) error {
 	if err := visitInputColumns(filter, func(col *plan.ColRef) error {
 		if col.ColPos < 0 || int(col.ColPos) >= len(c.input.Vecs) {

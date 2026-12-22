@@ -1205,6 +1205,8 @@ type cursor struct {
 	input        *batch.Batch
 	output       *batch.Batch
 	row          int
+	// rowByRow is set for an input whose batch filters ran out of memory.
+	rowByRow     bool
 	expr         int
 	frame        *colexec.DependentExpressionFrame
 	eof          bool
@@ -1409,6 +1411,7 @@ func (t *pullTask) step(ctx context.Context) (vm.ContinuationStep, error) {
 			}
 			c.input = nil
 			c.row = 0
+			c.rowByRow = false
 			if c.template.node.NodeType == plan.Node_SINK_SCAN || c.template.node.NodeType == plan.Node_RECURSIVE_SCAN {
 				child, err := c.readSource(ctx)
 				if err != nil || child != nil {
@@ -1485,7 +1488,7 @@ func (t *pullTask) step(ctx context.Context) (vm.ContinuationStep, error) {
 		}
 		// A reducer may stop after one row. Never advance past its demand
 		// or bypass the offset, limit and found-rows state below.
-		if c.template.direct != nil && !r.existenceOnly &&
+		if c.template.direct != nil && !c.rowByRow && !r.existenceOnly &&
 			c.template.bounds == nil && !c.template.countFoundRows && c.row == 0 &&
 			c.input.RowCount() <= t.maxRows && !c.input.HasSelection() {
 			if err := c.copyInput(); err != nil {
@@ -1651,6 +1654,11 @@ func (c *cursor) copyInput() error {
 	if filtered {
 		defer mask.Free()
 		if err := c.selectBatch(roots[:filters], &mask); err != nil {
+			if mpool.IsRetryableAllocationCapacity(err) {
+				// Nothing is consumed yet, and single rows need less memory.
+				c.rowByRow = true
+				return nil
+			}
 			return err
 		}
 		rows = mask.Count()
