@@ -362,9 +362,48 @@ The same check runs over graphbench, JOB and TPC-H, each query twice: no
 second run may be slower than the first beyond noise, and its result must be
 the same.
 
+### 10.1 Prototype results
+
 A prototype of the signature, the in-memory cache and its use in
 `calcScanStats` and `ReCalcNodeStats` (no persistence, no session variable,
-always on) is on branch `fengttt:proto-plan-feedback` for this test.
+always on, 64-bit hash) is on branch `fengttt:proto-plan-feedback`. It ran the
+test on SF10, server on 8 cores, with the BI 11 planner fixes (#35703) applied:
+
+- First run: 285 ms, TP, result 12,446. Recorded the three CTE-copy joins
+  (619 → 10,048 persons; 1,945 → 143,080 friendships; 310 → 5,895,612
+  friend-of-friend pairs), the date-range filter above them (15 → 2,329,237)
+  and the closing join (15 → 37,338). All three CTE copies share one
+  signature, so one observation corrects all of them.
+- Second and later runs: 84–95 ms (3.2× faster; DuckDB 18 ms), dop 8, same
+  result. The runtime filters, admitted now on the corrected sizes, cut the
+  friendship scan from 982,314 to 145,787 rows and the person scan from
+  68,673 to 18,373. Nothing more was recorded: every estimate was then
+  within the threshold.
+- China, never run: 272 ms on its first run, without corrections (another
+  literal), then 76–82 ms once its own were learned.
+- The India query rewritten with its CTE joins in reverse order and
+  `'India' = Country.name`: 107 ms on its first run. It found the
+  corrections learned from the original text.
+
+The prototype also showed three things the implementation must do:
+
+1. **Compute signatures during planning, and carry them to the executed
+   plan.** Recomputing one from the executed plan gave a different hash, and
+   nothing was ever applied: the planner names a column `id` while it plans,
+   and `city.id` after column remapping, and node ids change. The prototype
+   strips qualifiers, which a self-join can confuse. The implementation
+   resolves each column to (table occurrence, seqnum) while binding tags are
+   still known, and stores the signature on the node.
+2. **Exclude internal statements and default statistics.** Internal SELECTs
+   on small system tables were recorded hundreds of times: a table without
+   statistics is estimated at exactly 1,000 rows, against an actual 0–3. Such
+   observations change no plan. Statements of the internal executor,
+   system databases, and estimates that came from default statistics are not
+   recorded.
+3. **Memoize the lookup.** Planning BI 11 recomputes a node's statistics
+   dozens of times, and each computed a signature again. Section 8 already
+   memoizes by the node's set of leaves and conditions; this is required, not
+   an optimization.
 
 ## 11. Open questions
 
