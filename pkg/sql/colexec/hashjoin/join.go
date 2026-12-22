@@ -629,7 +629,7 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 	if ctr.mp == nil {
 		return
 	}
-	ctr.bindBuildBatches(ctr.mp.GetBatches())
+	ctr.rightBats = ctr.mp.GetBatches()
 	ctr.buildAreaChecked = false
 	ctr.checkBuildArea = false
 	ctr.rightRowCnt = ctr.mp.GetRowCount()
@@ -718,7 +718,7 @@ func (hashJoin *HashJoin) getSpilledInputBatch(proc *process.Process, analyzer p
 						ctr.cleanAsofIndexes(proc)
 						ctr.cleanAsofBuildLeftState(proc)
 						ctr.mp = jm
-						ctr.bindBuildBatches(jm.GetBatches())
+						ctr.rightBats = jm.GetBatches()
 						ctr.rightRowCnt = jm.GetRowCount()
 						ctr.probeHashOnPK = hashJoin.HashOnPK || ctr.mp.HashOnUnique()
 						if hashJoin.EmitUnmatchedBuild() && ctr.rightRowCnt > 0 {
@@ -1774,10 +1774,8 @@ func (ctr *container) appendMarkForEmptyBuildBucket(marker *vector.Vector, proc 
 // appendBuildColumn appends build column `column` of the build rows sels, in
 // order, with one many-source gather per bounded chunk.
 func (ctr *container) appendBuildColumn(dst *vector.Vector, column int32, sels []int32, resMP *mpool.MPool) error {
-	sources, err := ctr.buildColumnSources(column)
-	if err != nil {
-		return err
-	}
+	sources := ctr.mp.ColumnSources(int(column))
+	var err error
 	// Gather in chunks through fixed stack arrays, so a gather allocates
 	// nothing that outlives it.
 	var batches, rows [hashmap.UnitLimit]int64
@@ -1799,75 +1797,6 @@ func (ctr *container) appendBuildColumn(dst *vector.Vector, column int32, sels [
 		sels = sels[n:]
 	}
 	return nil
-}
-
-// bindBuildBatches makes bats the build batches the probe reads, and drops
-// the gather sources prepared for the previous ones.
-func (ctr *container) bindBuildBatches(bats []*batch.Batch) {
-	ctr.rightBats = bats
-	ctr.invalidateBuildSources()
-}
-
-// invalidateBuildSources drops every prepared column, and the vectors it
-// borrows, but keeps the arrays: the next build side (a later spill bucket)
-// reuses them. releaseBuildSources gives them up.
-func (ctr *container) invalidateBuildSources() {
-	for i := range ctr.buildSources {
-		e := &ctr.buildSources[i]
-		e.sources.Reset()
-		e.state = sourcesUnprepared
-	}
-}
-
-func (ctr *container) releaseBuildSources() {
-	ctr.buildSources = nil
-}
-
-// buildColumnSources returns column column of the build batches prepared for
-// gathers, or nil when a gather from it needs the general path (see
-// vector.RowSources.Add). The build batches do not change while they are
-// bound, so each column is prepared once per binding, on first use, in
-// arrays the operator keeps until Reset or Free.
-func (ctr *container) buildColumnSources(column int32) (*vector.RowSources, error) {
-	if len(ctr.rightBats) == 0 || column < 0 {
-		return nil, nil
-	}
-	if n := len(ctr.rightBats[0].Vecs); len(ctr.buildSources) < n {
-		ctr.buildSources = append(ctr.buildSources, make([]buildColumnSources, n-len(ctr.buildSources))...)
-	}
-	if int(column) >= len(ctr.buildSources) {
-		return nil, nil
-	}
-	e := &ctr.buildSources[column]
-	if e.state == sourcesUnprepared {
-		e.state = sourcesGeneral
-		for _, bat := range ctr.rightBats {
-			if int(column) >= len(bat.Vecs) {
-				e.sources.Reset()
-				return nil, nil
-			}
-			if !e.sources.Add(bat.Vecs[column]) {
-				e.sources.Reset()
-				return nil, nil
-			}
-		}
-		e.state = sourcesReady
-	}
-	if e.state != sourcesReady {
-		return nil, nil
-	}
-	return &e.sources, nil
-}
-
-const (
-	sourcesUnprepared uint8 = iota
-	sourcesReady
-	sourcesGeneral
-)
-
-type buildColumnSources struct {
-	sources vector.RowSources
-	state   uint8
 }
 
 // locateBuildRows sets batches[i] and rows[i] to the build batch and the row
@@ -2152,11 +2081,7 @@ func (ctr *container) appendBuildPayloadRows(hashJoin *HashJoin, proc *process.P
 			if rp.Rel == 0 {
 				continue
 			}
-			sources, err := ctr.buildColumnSources(rp.Pos)
-			if err != nil {
-				return 0, err
-			}
-			if sources != nil {
+			if sources := ctr.mp.ColumnSources(int(rp.Pos)); sources != nil {
 				if err := ctr.resBat.Vecs[j].UnionFromSources(sources, rightRows[:matched], selections, resMP); err != nil {
 					return 0, err
 				}

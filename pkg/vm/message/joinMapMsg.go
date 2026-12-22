@@ -237,6 +237,11 @@ type JoinMap struct {
 	payloadCheckLimit   int64
 	payloadColumnChecks []uint8
 
+	// columnSources[c] is column c of batches prepared for gathers, once for
+	// all consumers; see ColumnSources.
+	columnSourcesOnce sync.Once
+	columnSources     []columnSources
+
 	// A resident JoinMap may be broadcast to multiple consumers, but a spill
 	// payload is move-only. Keep the complete payload behind one lock so files
 	// and the producer budget generation cannot be claimed by different
@@ -576,6 +581,43 @@ func (jm *JoinMap) BuildPayloadExceeds(column int, limit int64) bool {
 	return jm.payloadColumnChecks[column] == exceeds
 }
 
+type columnSources struct {
+	once    sync.Once
+	sources *vector.RowSources
+}
+
+// ColumnSources returns one column of the retained batches prepared for
+// gathers, or nil when a gather from it needs the general path (see
+// vector.RowSources.Add). The first consumer that asks prepares the column and
+// the others share it: it takes a few words per batch, and the batches do not
+// change once the map is published. A caller must hold its JoinMap reference
+// while it uses the result.
+func (jm *JoinMap) ColumnSources(column int) *vector.RowSources {
+	if jm == nil || column < 0 {
+		return nil
+	}
+	jm.columnSourcesOnce.Do(func() {
+		if len(jm.batches) != 0 {
+			jm.columnSources = make([]columnSources, len(jm.batches[0].Vecs))
+		}
+	})
+	if column >= len(jm.columnSources) {
+		return nil
+	}
+	c := &jm.columnSources[column]
+	c.once.Do(func() {
+		vecs := make([]*vector.Vector, len(jm.batches))
+		for i, bat := range jm.batches {
+			if column >= len(bat.Vecs) {
+				return
+			}
+			vecs[i] = bat.Vecs[column]
+		}
+		c.sources, _ = vector.NewRowSources(vecs)
+	})
+	return c.sources
+}
+
 // SetBatchRowEnds transfers the allocation-accounted directory to the map
 // before broadcast. It is immutable after publication.
 func (jm *JoinMap) SetBatchRowEnds(ends []int64) {
@@ -796,6 +838,7 @@ func (jm *JoinMap) FreeMemory() {
 		jm.ownedPool = nil
 	}
 	jm.payloadColumnChecks = nil
+	jm.columnSources = nil
 	mpool.FreeSlice(jm.mpool, jm.batchRowEnds)
 	jm.batchRowEnds = nil
 	jm.valid = false

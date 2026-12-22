@@ -259,6 +259,8 @@ type FeTxnOption struct {
 	// transaction created to execute the SET statement itself.
 	activeTxnAtStart      bool
 	activeTxnAtStartKnown bool
+	// Capture the effective SELECT before planning can rewrite its expressions.
+	sessionReadOnlyProbe bool
 	// forcePessimisticObjectLifecycle marks lifecycle statements whose owning
 	// transaction must be both pessimistic and RC.
 	forcePessimisticObjectLifecycle bool
@@ -290,6 +292,7 @@ func (opt *FeTxnOption) Close() {
 	opt.byRollback = false
 	opt.activeTxnAtStart = false
 	opt.activeTxnAtStartKnown = false
+	opt.sessionReadOnlyProbe = false
 	opt.forcePessimisticObjectLifecycle = false
 	opt.forcePessimisticLifecycleMode = false
 	opt.implicitCommitBefore = false
@@ -681,6 +684,8 @@ func (th *TxnHandler) inActiveTxnUnsafe() bool {
 // option bits decide the actual behaviour
 func (th *TxnHandler) Create(execCtx *ExecCtx) error {
 	var err error
+	execCtx.txnOpt.sessionReadOnlyProbe = execCtx.txnOpt.activeTxnAtStartKnown &&
+		!execCtx.txnOpt.activeTxnAtStart && isSessionReadOnlyProbe(execCtx.effectiveTxnStatement)
 	th.mu.Lock()
 	defer th.mu.Unlock()
 
@@ -953,10 +958,16 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 	// shared explicit transactions keep their configured semantics and are
 	// validated by the quota checker instead.
 	selectedIsolation, hasSelectedIsolation, consumeNextTxnIsolation := th.txnIsolationUnsafe(
-		statementConsumesNextTxnIsolation(execCtx.stmt, execCtx.txnOpt.autoCommit),
+		!execCtx.txnOpt.sessionReadOnlyProbe &&
+			statementConsumesNextTxnIsolation(execCtx.stmt, execCtx.txnOpt.autoCommit),
 	)
 	backSes, forceBackgroundPessimistic := execCtx.ses.(*backSession)
 	if execCtx.txnOpt.forcePessimisticObjectLifecycle ||
+		// The statement export writer requests RC for its explicit transaction.
+		// Only the internal logger's one-shot override changes the txn mode;
+		// ordinary RC sessions retain their configured mode.
+		(execCtx.txnOpt.byBegin && accountID == 0 && userName == "mo_logger" &&
+			consumeNextTxnIsolation && selectedIsolation == pbtxn.TxnIsolation_RC) ||
 		(forceBackgroundPessimistic && backSes.forcePessimisticRC) {
 		// DROP, CREATE OR REPLACE VIEW, and object-scoped GRANT must
 		// participate in one catalog-row lock protocol even when the deployment
@@ -1374,7 +1385,7 @@ func needToFinishTransactionAtStatementEnd(execCtx *ExecCtx) bool {
 	if execCtx == nil {
 		return false
 	}
-	if execCtx.txnOpt.implicitCommitBefore {
+	if execCtx.txnOpt.implicitCommitBefore || execCtx.txnOpt.sessionReadOnlyProbe {
 		return true
 	}
 	if statementContainsTransactionCharacteristic(execCtx.stmt) {
@@ -1398,6 +1409,37 @@ func needToFinishTransactionAtStatementEnd(execCtx *ExecCtx) bool {
 		return true
 	}
 	return false
+}
+
+// Connector/J reads the session access mode before sending a write. Like SET,
+// this metadata probe must neither start a user transaction nor consume its
+// pending isolation level. A query that also reads data is a regular SELECT.
+func isSessionReadOnlyProbe(stmt tree.Statement) bool {
+	sel, ok := stmt.(*tree.Select)
+	if !ok || sel.IsPerform || sel.With != nil || sel.TimeWindow != nil || sel.RankOption != nil ||
+		len(sel.OrderBy) != 0 || sel.Limit != nil || sel.SelectLockInfo != nil ||
+		sel.Ep != nil || len(sel.IntoVars) != 0 {
+		return false
+	}
+	clause, ok := sel.Select.(*tree.SelectClause)
+	if !ok || len(clause.Exprs) != 1 || clause.Option != tree.QuerySpecOptionNone ||
+		clause.Where != nil || clause.GroupBy != nil || clause.Having != nil || len(clause.Windows) != 0 {
+		return false
+	}
+	v, ok := clause.Exprs[0].Expr.(*tree.VarExpr)
+	if !ok || !v.System || v.Global || !isTransactionReadOnlySystemVariable(v.Name) {
+		return false
+	}
+	// The MySQL parser represents an omitted FROM by a single unnamed table.
+	if clause.From == nil || len(clause.From.Tables) != 1 {
+		return false
+	}
+	aliased, ok := clause.From.Tables[0].(*tree.AliasedTableExpr)
+	if !ok {
+		return false
+	}
+	table, ok := aliased.Expr.(*tree.TableName)
+	return ok && table.ObjectName == ""
 }
 
 // transactionIsolationAssignmentScope returns the transaction-characteristic
