@@ -209,10 +209,13 @@ func TestLoadAwareExpansionUsesColdCNWithCapacity(t *testing.T) {
 func TestLoadAwareMovesSkipCNWithOpenBreaker(t *testing.T) {
 	for _, tc := range []struct {
 		name, blocked, healthy string
-		active                 bool
+		hotActive, peerActive  int
+		noImprovement          bool
 	}{
-		{name: "active/blocked-first", blocked: "b", healthy: "c", active: true},
-		{name: "active/healthy-first", blocked: "c", healthy: "b", active: true},
+		{name: "active/blocked-first", blocked: "b", healthy: "c", hotActive: 2},
+		{name: "active/healthy-first", blocked: "c", healthy: "b", hotActive: 2},
+		{name: "active/blocked-minimum", blocked: "b", healthy: "c", hotActive: 3, peerActive: 1},
+		{name: "active/no-improvement", blocked: "b", healthy: "c", hotActive: 2, peerActive: 1, noImprovement: true},
 		{name: "idle/blocked-first", blocked: "b", healthy: "c"},
 		{name: "idle/healthy-first", blocked: "c", healthy: "b"},
 	} {
@@ -229,28 +232,25 @@ func TestLoadAwareMovesSkipCNWithOpenBreaker(t *testing.T) {
 			withLoadBalancing(nil, health)(r)
 			router := newRouter(nil, r, m, true, withCNHealthChecker(health)).(*router)
 
-			ids := []string{hot, tc.blocked, tc.healthy}
+			peerTotal := 2
+			if tc.noImprovement {
+				peerTotal = 3
+			}
+			ids, p := registeredLoadPool(t, r, map[string]int{hot: 4, tc.blocked: peerTotal, tc.healthy: peerTotal},
+				map[string]int{hot: tc.hotActive, tc.healthy: tc.peerActive}, minRequests)
 			id := poolKey(ids)
-			p := newPoolLoad(ids)
-			for node, total := range map[string]int{hot: 4, tc.blocked: 2, tc.healthy: 2} {
-				for i := range total {
-					cn := &CNServer{uuid: node, hash: "g"}
-					tu := &tunnel{cc: &clientConn{}, rebalancer: r, rebalancePolicy: RebalancePolicyActive, ctx: t.Context()}
-					tu.mu.started = true
-					tu.mu.sc = &mockServerConn{cn: cn}
-					m.connect(cn, tu)
-					if tc.active && node == hot && i < 2 {
-						tu.completed.Store(minRequests)
-					}
-				}
-			}
-			for _, s := range m.loadSessions(m.rebalanceCutoff()) {
-				p.add(s, minRequests)
-			}
 
 			var plan *loadMove
 			history := r.balancePool(id, p, poolHistory{}, minRequests)
-			if tc.active {
+			if tc.noImprovement {
+				require.Equal(t, poolHistory{}, history)
+				require.Empty(t, q)
+				for _, s := range p.sessions {
+					require.Nil(t, s.t.activeMove.Load())
+				}
+				return
+			}
+			if tc.hotActive > 0 {
 				require.Equal(t, tc.healthy, history.cold)
 				// An elapsed breaker cooldown still needs a login probe.
 				clock.advance(health.baseCooldown)
@@ -292,6 +292,64 @@ func TestLoadAwareMovesSkipCNWithOpenBreaker(t *testing.T) {
 			require.Nil(t, dest)
 		})
 	}
+}
+
+func TestLoadAwareIdleMovesSkipPressuredCN(t *testing.T) {
+	for _, tc := range []struct {
+		name, pressured, cool string
+	}{
+		{name: "pressured-first", pressured: "b", cool: "c"},
+		{name: "cool-first", pressured: "c", cool: "b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const source = "a"
+			const minRequests = 2
+			now := time.Now()
+			cool := resourceSample{advanced: now, cpu: lowPressure, memory: lowPressure}
+			pressured := resourceSample{advanced: now, cpu: sustainedPressure, memory: lowPressure}
+			snapshot := resourceSnapshot{source: cool, tc.pressured: pressured, tc.cool: cool}
+			resources := &resourceClient{}
+			resources.latest.Store(&snapshot)
+
+			m := newConnManager()
+			q := make(chan transferRequest, 1)
+			r := &rebalancer{connManager: m, interval: time.Minute, queue: q, tolerance: .3}
+			r.tunnelDeliver = newTunnelDeliver(q, runtime.DefaultRuntime().Logger(), m)
+			withLoadBalancing(resources, nil)(r)
+			ids, p := registeredLoadPool(t, r, map[string]int{source: 4, tc.pressured: 2, tc.cool: 2}, nil, minRequests)
+
+			r.balancePool(poolKey(ids), p, poolHistory{}, minRequests)
+			require.Len(t, q, 1)
+			plan := (<-q).move
+			require.NotNil(t, plan)
+			require.False(t, plan.active)
+			require.Equal(t, source, plan.source)
+			require.Equal(t, tc.cool, plan.target)
+		})
+	}
+}
+
+func registeredLoadPool(t *testing.T, r *rebalancer, totals, active map[string]int, minRequests uint64) ([]string, *poolLoad) {
+	t.Helper()
+	ids := make([]string, 0, len(totals))
+	for node, total := range totals {
+		ids = append(ids, node)
+		for i := range total {
+			cn := &CNServer{uuid: node, hash: "g"}
+			tu := &tunnel{cc: &clientConn{}, rebalancer: r, rebalancePolicy: RebalancePolicyActive, ctx: t.Context()}
+			tu.mu.started = true
+			tu.mu.sc = &mockServerConn{cn: cn}
+			r.connManager.connect(cn, tu)
+			if i < active[node] {
+				tu.completed.Store(minRequests)
+			}
+		}
+	}
+	p := newPoolLoad(ids)
+	for _, s := range r.connManager.loadSessions(r.connManager.rebalanceCutoff()) {
+		p.add(s, minRequests)
+	}
+	return ids, p
 }
 
 func TestLoadAwareNoBorrowedReservation(t *testing.T) {
