@@ -95,7 +95,7 @@ func newPrefetchBuildFixture(t *testing.T, objectCount, blocksPerObject int) *pr
 		}, false))
 		objects = append(objects, stats)
 
-		var blks []objectio.BlockInfo
+		blks := make([]objectio.BlockInfo, 0, len(written))
 		for i, b := range written {
 			loc := objectio.BuildLocation(name, b.GetExtent(), rows, uint16(i))
 			blks = append(blks, objectio.BlockInfo{
