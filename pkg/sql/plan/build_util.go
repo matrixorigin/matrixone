@@ -482,7 +482,7 @@ func buildDefaultExprForColumn(col *tree.ColumnTableDef, typ plan.Type, proc *pr
 		}
 	}
 	if planExpr == nil {
-		binder := NewDefaultBinder(proc.Ctx, nil, nil, binderType, nil)
+		binder := NewDefaultBinder(catalogFormatContext(proc.Ctx), nil, nil, binderType, nil)
 		planExpr, err = binder.BindExpr(semanticExpr, 0, false)
 	}
 	if err != nil {
@@ -835,7 +835,7 @@ func buildOnUpdate(col *tree.ColumnTableDef, typ plan.Type, proc *process.Proces
 		return nil, nil
 	}
 
-	binder := NewDefaultBinder(proc.Ctx, nil, nil, typ, nil)
+	binder := NewDefaultBinder(catalogFormatContext(proc.Ctx), nil, nil, typ, nil)
 	planExpr, err := binder.BindExpr(expr, 0, false)
 	if err != nil {
 		return nil, err
@@ -1197,7 +1197,7 @@ func bindGeneratedExpr(ast tree.Expr, typ plan.Type, existingCols []*ColDef, ctx
 		colTypes[i].NotNullable = false
 	}
 
-	binder := NewGeneratedColBinder(ctx, colNames, colTypes)
+	binder := NewGeneratedColBinder(catalogFormatContext(ctx), colNames, colTypes)
 	planExpr, err := binder.BindExpr(ast, 0, false)
 	if err != nil {
 		return nil, err

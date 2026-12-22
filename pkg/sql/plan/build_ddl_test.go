@@ -3164,3 +3164,33 @@ func TestSessionDatabaseNullability(t *testing.T) {
 		})
 	}
 }
+
+func TestFormatCatalogUsesReleasedSlots(t *testing.T) {
+	ctx := NewMockCompilerContext(false)
+	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
+		"create table t(a decimal(10,2), g varchar(40) generated always as (lower(format(a,1))) stored, check(format(a,1,'en_US') <> ''))", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	built, err := BuildPlan(ctx, stmt, false)
+	require.NoError(t, err)
+	data, err := built.Marshal()
+	require.NoError(t, err)
+	var restored plan.Plan
+	require.NoError(t, restored.Unmarshal(data))
+	table := restored.GetDdl().GetCreateTable().GetTableDef()
+	require.Len(t, table.Checks, 1)
+	for slot, expr := range []*Expr{FindColumn(table.Cols, "g").GeneratedCol.Expr, table.Checks[0].Check} {
+		found := false
+		require.NoError(t, visitPlanExprTree(expr, func(node *Expr) error {
+			fn := node.GetF()
+			id, idx := function.DecodeOverloadID(fn.GetFunc().GetObj())
+			if id == function.FORMAT {
+				found = true
+				require.EqualValues(t, slot, idx)
+				require.Equal(t, int32(types.T_varchar), fn.Args[0].Typ.Id)
+			}
+			return nil
+		}))
+		require.True(t, found)
+	}
+}

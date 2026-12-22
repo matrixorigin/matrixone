@@ -26,6 +26,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
+func formatOverload(id, arity int, fn executeLogicOfOverload) overload {
+	return overload{
+		overloadId: id,
+		args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar}[:arity],
+		retType:    func([]types.Type) types.Type { return types.T_varchar.ToType() },
+		newOp:      func() executeLogicOfOverload { return fn },
+	}
+}
+
 func jsonConstructorSupportsType(oid types.T) bool {
 	switch oid {
 	case types.T_any,
@@ -796,26 +805,10 @@ var supportedStringBuiltIns = []FuncNew{
 		checkFn:    formatCheck,
 
 		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_varchar.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return FormatWith2Args
-				},
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_varchar.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return FormatWith3Args
-				},
-			},
+			formatOverload(0, 2, FormatWith2Args),
+			formatOverload(1, 3, FormatWith3Args),
+			formatOverload(2, 2, formatExact),
+			formatOverload(3, 3, formatExact),
 		},
 	},
 
