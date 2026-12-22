@@ -17,10 +17,47 @@ package frontend
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
+
+func TestAppendRecoveryPolicyWindowsUsesSessionTimeZone(t *testing.T) {
+	loc := time.FixedZone("UTC+8", 8*60*60)
+	items := appendRecoveryPolicyWindows(nil,
+		recoveryTableName{db: "db", table: "t"},
+		recoveryTableIdentity{database: 1, physical: 2},
+		time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC).UnixNano(),
+		time.Date(2026, 12, 20, 12, 0, 1, 0, time.UTC).UnixNano(),
+		[]recoveryPolicy{{
+			tableRecoveryWindow: tableRecoveryWindow{level: "account"},
+			start:               time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC).UnixNano(),
+			end:                 time.Date(2026, 12, 20, 12, 0, 1, 0, time.UTC).UnixNano(),
+		}},
+		loc,
+	)
+	require.Len(t, items, 1)
+	require.Equal(t, "2026-12-20 20:00:00", items[0].start)
+	require.Equal(t, "2026-12-20 20:00:01", items[0].end)
+}
+
+func TestFormatRecoveryWindowTimestampDisambiguatesFallBack(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+
+	first := time.Date(2026, 11, 1, 5, 30, 0, 0, time.UTC).UnixNano()
+	second := time.Date(2026, 11, 1, 6, 30, 0, 0, time.UTC).UnixNano()
+	require.Equal(t, "2026-11-01 01:30:00 -04:00", formatRecoveryWindowTimestamp(first, loc))
+	require.Equal(t, "2026-11-01 01:30:00 -05:00", formatRecoveryWindowTimestamp(second, loc))
+
+	parsedFirst, err := doResolveTimeStampInLocation(formatRecoveryWindowTimestamp(first, loc), loc)
+	require.NoError(t, err)
+	require.Equal(t, first, parsedFirst)
+	parsedSecond, err := doResolveTimeStampInLocation(formatRecoveryWindowTimestamp(second, loc), loc)
+	require.NoError(t, err)
+	require.Equal(t, second, parsedSecond)
+}
 
 type recoveryWindowExecRecorder struct {
 	backgroundExecTest
