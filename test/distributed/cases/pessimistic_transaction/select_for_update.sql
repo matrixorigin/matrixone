@@ -1,3 +1,5 @@
+-- Verify visibility of concurrent commits under READ COMMITTED.
+set session transaction isolation level read committed;
 create table su_01(c1 int not null,c2 varchar(25),c3 int,primary key(c1),unique index u1(c2));
 insert into su_01 values(1,'results',20),(2,'plo',50),(3,'kelly',60),(4,'yellow',70);
 -- pk , one rows lock, lock and unlock row update/delete/insert/truncate/alter/drop

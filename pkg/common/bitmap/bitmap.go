@@ -325,6 +325,19 @@ func (n *Bitmap) Remove(row uint64) {
 	n.data[row>>6] &^= (uint64(1) << (row & 0x3F))
 }
 
+// Word returns the 64 bits starting at index*64, zero-padded past Len.
+func (n *Bitmap) Word(index uint64) uint64 {
+	length := uint64(n.logicalLen())
+	if index >= (length+63)/64 {
+		return 0
+	}
+	word := n.data[index]
+	if remaining := length - index*64; remaining < 64 {
+		word &= (uint64(1) << remaining) - 1
+	}
+	return word
+}
+
 // Contains returns true if the row is contained in the Bitmap
 func (n *Bitmap) Contains(row uint64) bool {
 	if row >= uint64(n.logicalLen()) {

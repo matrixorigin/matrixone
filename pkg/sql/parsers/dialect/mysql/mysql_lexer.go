@@ -211,6 +211,7 @@ type Lexer struct {
 	cteEffects            map[string]selectEffects
 	cteBindings           []cteEffectBinding
 	calcFoundRowsCount    int
+	pendingSkipLocked     bool
 }
 
 // reservedKeywordsAfterAS lists tokens that represent reserved keywords
@@ -256,6 +257,7 @@ func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.cteEffects = nil
 	l.cteBindings = nil
 	l.calcFoundRowsCount = 0
+	l.pendingSkipLocked = false
 }
 
 func (l *Lexer) HasSQLMode(flag SQLModeFlag) bool {
@@ -284,6 +286,19 @@ func (l *Lexer) Lex(lval *yySymType) int {
 		}
 	}
 
+	// LOCKED remains a valid identifier outside this contextual suffix.
+	if typ == UPDATE && l.lastToken == FOR {
+		snapshot := *l.scanner
+		if skip, _ := l.scanner.Scan(); skip == CONFLICT_SKIP {
+			if token, word := l.scanner.Scan(); token == ID && strings.EqualFold(word, "locked") && l.scanner.Pos >= len(word) && strings.EqualFold(l.scanner.buf[l.scanner.Pos-len(word):l.scanner.Pos], "locked") {
+				l.pendingSkipLocked = true
+				lval.pos = l.scanner.Pos
+			}
+		}
+		if !l.pendingSkipLocked {
+			*l.scanner = snapshot
+		}
+	}
 	// Disambiguate a user-variable target from INTO OUTFILE without
 	// consuming the variable or changing the grammar of nested SELECTs.
 	if typ == INTO {
@@ -404,6 +419,10 @@ func (l *Lexer) selectLockType(lockType tree.SelectLockType) tree.SelectLockType
 		effects |= hasForUpdate
 	}
 	l.recordSelectEffects(effects)
+	if l.pendingSkipLocked && lockType == tree.SelectLockForUpdate {
+		l.pendingSkipLocked = false
+		return tree.SelectLockForUpdateSkipLocked
+	}
 	return lockType
 }
 

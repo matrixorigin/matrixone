@@ -1688,6 +1688,9 @@ func (ses *Session) applySessionSysVar(name string, prepared sessionSysVarValue)
 	}
 
 	ses.sessionVariablesForWrite().Set(name, val)
+	if name == "transaction_isolation" {
+		ses.isolationExplicit.Store(true)
+	}
 	// Change the transport limit only after the entire SET has validated.
 	if name == "max_allowed_packet" {
 		if resp, ok := ses.GetResponser().(*MysqlResp); ok {
