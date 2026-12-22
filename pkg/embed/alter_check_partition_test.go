@@ -461,6 +461,13 @@ func TestAlterCheckSnapshotVisibility(t *testing.T) {
 		alterCheckExec(t, ctx, ddl, "DROP DATABASE IF EXISTS "+db)
 		alterCheckExec(t, ctx, ddl, "CREATE DATABASE "+db)
 		defer func() { _, _ = ddl.ExecContext(context.WithoutCancel(ctx), "DROP DATABASE IF EXISTS "+db) }()
+		t.Run("stored_enum_truth", func(t *testing.T) {
+			table := db + ".enum_truth"
+			alterCheckExec(t, ctx, ddl, "CREATE TABLE "+table+" (e ENUM('0','1'), CONSTRAINT c CHECK (e) NOT ENFORCED)")
+			alterCheckExec(t, ctx, ddl, "INSERT INTO "+table+" VALUES ('0'), (NULL)")
+			alterCheckExec(t, ctx, ddl, "ALTER TABLE "+table+" ALTER CHECK c ENFORCED, ALGORITHM=INPLACE")
+			alterCheckExec(t, ctx, ddl, "INSERT INTO "+table+" VALUES ('0'), (NULL)")
+		})
 		for _, tc := range []struct {
 			name, clauses string
 		}{
@@ -646,6 +653,8 @@ func TestAlterCheckColdCN(t *testing.T) {
 				require.ErrorContains(t, err, "out of range")
 				alterCheckExec(t, ctx, b, fmt.Sprintf("INSERT INTO %s VALUES (%d, 1)", table, tc.limit))
 				alterCheckExec(t, ctx, b, fmt.Sprintf("DELETE FROM %s WHERE id=%d", table, tc.limit))
+				_, err = b.ExecContext(ctx, "INSERT INTO "+table+" (a) VALUES (1)")
+				require.ErrorContains(t, err, "out of range")
 				waitAlterCheckCommit(t, ctx, cnB, cnA)
 				alterCheckExec(t, ctx, a, "ALTER TABLE "+table+" ALTER CHECK c ENFORCED, AUTO_INCREMENT=20, ALGORITHM=COPY")
 				waitAlterCheckCommit(t, ctx, cnA, cnB)
@@ -888,17 +897,22 @@ type demandCollisionStore struct {
 	paused   atomic.Bool
 }
 
-func (s *demandCollisionStore) Allocate(ctx context.Context, tableID uint64, name string, count int, txn client.TxnOperator) (uint64, uint64, timestamp.Timestamp, error) {
-	from, to, ts, err := s.IncrValueStore.Allocate(ctx, tableID, name, count, txn)
+func (s *demandCollisionStore) AllocateBatch(ctx context.Context, tableID uint64, name string, plan func(uint64, uint64) (uint64, error), txn client.TxnOperator) (timestamp.Timestamp, error) {
+	var reserved uint64
+	ts, err := s.IncrValueStore.AllocateBatch(ctx, tableID, name, func(offset, step uint64) (uint64, error) {
+		next, err := plan(offset, step)
+		reserved = next
+		return next, err
+	}, txn)
 	if err == nil && tableID == s.tableID.Load() && name == "id" && s.paused.CompareAndSwap(false, true) {
-		s.reserved <- from
+		s.reserved <- reserved
 		select {
 		case <-s.release:
 		case <-ctx.Done():
-			return 0, 0, timestamp.Timestamp{}, ctx.Err()
+			return timestamp.Timestamp{}, ctx.Err()
 		}
 	}
-	return from, to, ts, err
+	return ts, err
 }
 
 func TestAlterCheckDemandManualPKCollision(t *testing.T) {
@@ -934,6 +948,7 @@ func TestAlterCheckDemandManualPKCollision(t *testing.T) {
 		var tableID uint64
 		require.NoError(t, a.QueryRowContext(ctx, "SELECT rel_id FROM mo_catalog.mo_tables WHERE reldatabase=? AND relname='t'", db).Scan(&tableID))
 		store.tableID.Store(tableID)
+		waitAlterCheckCommit(t, ctx, cnA, cnB)
 		done := make(chan error, 1)
 		var inserting sync.WaitGroup
 		inserting.Add(1)
@@ -944,6 +959,8 @@ func TestAlterCheckDemandManualPKCollision(t *testing.T) {
 		}()
 		defer func() { release(); inserting.Wait() }()
 		select {
+		case err := <-done:
+			t.Fatalf("insert completed before reservation barrier: %v", err)
 		case id := <-store.reserved:
 			require.Equal(t, uint64(1), id)
 		case <-ctx.Done():

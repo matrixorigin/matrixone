@@ -3173,11 +3173,11 @@ type pausedAllocationResultStore struct {
 	release chan struct{}
 }
 
-func (s *pausedAllocationResultStore) Allocate(ctx context.Context, tableID uint64, name string, count int, txn client.TxnOperator) (uint64, uint64, timestamp.Timestamp, error) {
-	from, to, ts, err := s.IncrValueStore.Allocate(ctx, tableID, name, count, txn)
+func (s *pausedAllocationResultStore) AllocateBatch(ctx context.Context, tableID uint64, name string, plan func(uint64, uint64) (uint64, error), txn client.TxnOperator) (timestamp.Timestamp, error) {
+	ts, err := s.IncrValueStore.AllocateBatch(ctx, tableID, name, plan, txn)
 	close(s.started)
 	<-s.release
-	return from, to, ts, err
+	return ts, err
 }
 
 func TestServiceCloseFlushesDeferredDelete(t *testing.T) {

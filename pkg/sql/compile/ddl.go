@@ -585,7 +585,7 @@ func reindexSpecifiedParams(stmt tree.Statement, indexName string) map[string]st
 // validateInplaceCheckEnforcement checks only predicates that change from NOT
 // ENFORCED to ENFORCED. The query runs in the ALTER transaction while the
 // table DDL lock is held, so a failure leaves the original exception list
-// untouched. COALESCE makes SQL NULL pass, as required by MySQL CHECK rules.
+// untouched. Bind the same stored expression used by DML.
 func (c *Compile) validateInplaceCheckEnforcement(
 	dbName, tableName string,
 	oldDef, newDef *plan.TableDef,
@@ -598,6 +598,9 @@ func (c *Compile) validateInplaceCheckEnforcement(
 		if check == nil || oldDef.CheckEnforced(check.Name) || !newDef.CheckEnforced(check.Name) {
 			continue
 		}
+		if check.Check == nil {
+			return moerr.NewInternalErrorf(c.proc.Ctx, "missing expression for CHECK constraint %q", check.Name)
+		}
 		// The no-wait RC table lock does not necessarily advance the
 		// statement snapshot. Validate against the lock-held frontier.
 		if !snapshotAdvanced && !oldDef.GetIsTemporary() {
@@ -606,17 +609,11 @@ func (c *Compile) validateInplaceCheckEnforcement(
 			}
 			snapshotAdvanced = true
 		}
-		if check.OriginSql == "" {
-			return moerr.NewInternalErrorf(c.proc.Ctx,
-				"CHECK constraint '%s' has no SQL expression for INPLACE validation", check.Name)
-		}
-		query := fmt.Sprintf(
-			"SELECT 1 FROM %s WHERE NOT COALESCE((%s), TRUE) LIMIT 1",
-			quoteAlterCopyTableName(dbName, tableName), check.OriginSql,
-		)
-		result, err := c.runSqlWithResultAndOptions(
-			query, NoAccountId, executor.StatementOption{}.WithDisableLog(),
-		)
+		query := fmt.Sprintf("SELECT 1 FROM %s WHERE TRUE LIMIT 1", quoteAlterCopyTableName(dbName, tableName))
+		opts := executor.StatementOption{}.WithDisableLog().WithCatalogCheck(&executor.CatalogCheck{
+			Columns: newDef.Cols, Predicates: []*plan.Expr{check.Check},
+		})
+		result, err := c.runSqlWithResultAndOptions(query, NoAccountId, opts)
 		if err != nil {
 			return err
 		}

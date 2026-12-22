@@ -472,31 +472,39 @@ func (col *columnCache) allocate(
 ) (uint64, uint64, timestamp.Timestamp, error) {
 	var from, to uint64
 	var allocateAt timestamp.Timestamp
+	err := col.retryAllocation(func() error {
+		var err error
+		from, to, allocateAt, err = col.allocator.allocate(ctx, tableID, col.col.ColName, count, txnOp)
+		return err
+	})
+	return from, to, allocateAt, err
+}
+
+func (col *columnCache) retryAllocation(allocate func() error) error {
 	var err error
-	for i := 0; i < maxRetryTimes; i++ {
-		from, to, allocateAt, err = col.allocator.allocate(
-			ctx,
-			tableID,
-			col.col.ColName,
-			count,
-			txnOp)
+	for range maxRetryTimes {
+		err = allocate()
 		col.allocateCount.Add(1)
 		if err == nil {
-			break
+			return nil
 		}
-
-		col.logger.Error("allocator increment value failed",
-			zap.Error(err),
-			zap.Uint64("table", col.col.TableID),
-			zap.String("col", col.col.ColName))
-		// Retry only a known aborted transaction. A retired generation,
-		// rollback failure or uncertain commit must reach the caller.
-		if !moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) &&
-			!moerr.IsMoErrCode(err, moerr.ErrTxnWWConflict) {
+		col.logger.Error("allocator increment value failed", zap.Error(err), zap.Uint64("table", col.col.TableID), zap.String("col", col.col.ColName))
+		// Only a known abort is safe to retry. Never replay an uncertain commit.
+		if !moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) && !moerr.IsMoErrCode(err, moerr.ErrTxnWWConflict) {
 			break
 		}
 	}
-	return from, to, allocateAt, err
+	return err
+}
+
+func (col *columnCache) allocateDemand(ctx context.Context, tableID uint64, plan func(uint64, uint64) (uint64, error), txnOp client.TxnOperator) (timestamp.Timestamp, error) {
+	var ts timestamp.Timestamp
+	err := col.retryAllocation(func() error {
+		var err error
+		ts, err = col.allocator.allocateBatch(ctx, tableID, col.col.ColName, plan, txnOp)
+		return err
+	})
+	return ts, err
 }
 
 func (col *columnCache) maybeAllocate(ctx context.Context, tableID uint64, txnOp client.TxnOperator) error {
@@ -746,16 +754,25 @@ func insertDemandValues[T constraints.Integer](
 		return nil
 	}
 	if autoCount == len(vs) {
-		from, to, ts, err := col.allocate(ctx, tableID, len(vs), txnOp)
+		// Validate the entire range against the locked offset before persisting it.
+		var first, stride uint64
+		plan := func(offset, step uint64) (uint64, error) {
+			if step == 0 {
+				return 0, moerr.NewInvalidState(ctx, "zero auto-increment step")
+			}
+			if offset > limit || uint64(autoCount) > (limit-offset)/step {
+				return 0, outOfRangeError(limit + 1)
+			}
+			first, stride = offset+step, step
+			return offset + uint64(autoCount)*step, nil
+		}
+		ts, err := col.allocateDemand(ctx, tableID, plan, txnOp)
 		if err != nil {
 			return err
 		}
 		col.Lock()
 		defer col.Unlock()
-		for i, v := 0, from; i < len(vs); i, v = i+1, v+col.col.Step {
-			if v == 0 || v >= to {
-				return apply(i, 0, timestamp.Timestamp{})
-			}
+		for i, v := 0, first; i < autoCount; i, v = i+1, v+stride {
 			if err := apply(i, v, ts); err != nil {
 				return err
 			}
@@ -809,8 +826,7 @@ func insertDemandValues[T constraints.Integer](
 		}
 		return offset, nil
 	}
-	ts, err := col.allocator.allocateBatch(ctx, tableID, col.col.ColName, plan, txnOp)
-	col.allocateCount.Add(1)
+	ts, err := col.allocateDemand(ctx, tableID, plan, txnOp)
 	if err != nil {
 		return err
 	}

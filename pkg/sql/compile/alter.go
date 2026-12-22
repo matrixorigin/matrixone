@@ -1704,7 +1704,7 @@ func (c *Compile) checkGeneratedDecimalValues(
 		"COUNT(CASE WHEN FALSE THEN 1 END) FROM " + sqlquote.QualifiedIdent(db, table)
 	lower := int64(0)
 	options := executor.StatementOption{}.WithLowerCaseTableNames(&lower).
-		WithGeneratedDecimalCheck(&executor.GeneratedDecimalCheck{Columns: def.Cols, Predicates: predicates})
+		WithCatalogCheck(&executor.CatalogCheck{Columns: def.Cols, Predicates: predicates})
 	result, err := c.runSqlWithResultAndOptions(sql, NoAccountId, options)
 	if err != nil {
 		c.proc.Error(c.proc.Ctx, "evaluate generated decimal assignments",
