@@ -145,3 +145,28 @@ def test_rank_preserves_identifier_and_mode():
     sql = client.execute.call_args.args[0]
     assert "l2_distance(`order`, '[1,0]')" in sql
     assert sql.endswith("LIMIT 2 BY RANK WITH OPTION 'mode=post'")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_pinecone_batch_and_stored_distance(asynchronous):
+    client = AsyncClient() if asynchronous else Client()
+    client._vector = (AsyncVectorManager if asynchronous else VectorManager)(client)
+    schema = ResultSet([], [('ilike', '', '', 'PRI'), ('distance',), ('_distance_0',), ('v.x',)])
+    result = ResultSet(['ilike', '_distance_1', '_distance_0', 'distance'], [('a', 'near', 9, 0.25)])
+    client.execute = (AsyncMock if asynchronous else Mock)(side_effect=[schema, ResultSet([], []), schema, result])
+    index = PineconeCompatibleIndex(client, 'items', 'v.x')
+    data = [{'ilike': 'a', 'distance': 'near', '_distance_0': 9, 'v.x': [1.0]}]
+    if asynchronous:
+        index._get_index_info_async = AsyncMock(return_value={'metric': 'l2'})
+        await index.batch_insert_async(data)
+        response = await index.query_async([1.0])
+    else:
+        index._get_index_info = Mock(return_value={'metric': 'l2'})
+        index.batch_insert(data)
+        response = index.query([1.0])
+    calls = client.execute.call_args_list
+    assert '(`ilike`, `distance`, `_distance_0`, `v.x`)' in calls[1].args[0]
+    assert '`distance` AS `_distance_1`' in calls[-1].args[0]
+    assert response.matches[0].metadata == {'distance': 'near', '_distance_0': 9}
+    assert response.matches[0].score == 0.25
