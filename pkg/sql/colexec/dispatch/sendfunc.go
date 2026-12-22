@@ -95,12 +95,15 @@ func (ctr *container) removeIdxReceiver(idx int) {
 // common sender: send to all LocalReceiver
 func sendToAllLocalFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) (bool, error) {
 	queryDone, err := ap.ctr.sp.SendBatch(proc.Ctx, pSpool.SendToAllLocal, bat, nil)
-	if queryDone || err != nil {
+	if err != nil {
 		return queryDone, err
+	}
+	if queryDone {
+		return true, process.ResolvePipelineSendError(proc, ap.LocalRegs...)
 	}
 	for i, reg := range ap.LocalRegs {
 		if !reg.SendData(proc.Ctx, ap.ctr.sp, i) {
-			return true, nil
+			return true, process.ResolvePipelineSendError(proc, ap.LocalRegs[i:]...)
 		}
 	}
 	return false, nil
@@ -154,18 +157,12 @@ func sendBatToIndex(ap *Dispatch, proc *process.Process, bat *batch.Batch, shuff
 }
 
 func sendBatToIndexOutcome(ap *Dispatch, proc *process.Process, bat *batch.Batch, shuffleIndex uint32) (bool, error) {
-	var queryDone bool
-	var err error
-
 	for i := range ap.LocalRegs {
 		batIndex := uint32(ap.ShuffleRegIdxLocal[i])
 		if shuffleIndex == batIndex {
-			queryDone, err = ap.ctr.sp.SendBatch(proc.Ctx, i, bat, nil)
+			queryDone, err := sendStrictLocalShuffle(ap, proc, bat, i)
 			if err != nil || queryDone {
 				return queryDone, err
-			}
-			if !onlyOneRegToDealThis(i, ap, proc) {
-				return false, context.Canceled
 			}
 			break
 		}
@@ -212,22 +209,15 @@ func sendBatToIndexOutcome(ap *Dispatch, proc *process.Process, bat *batch.Batch
 	return false, nil
 }
 
-func sendBatToLocalMatchedReg(ap *Dispatch, proc *process.Process, bat *batch.Batch, regIndex uint32) error {
+func sendBatToLocalMatchedReg(ap *Dispatch, proc *process.Process, bat *batch.Batch, regIndex uint32) (bool, error) {
 	localRegsCnt := uint32(ap.ctr.localRegsCnt)
 	for i := range ap.LocalRegs {
 		batIndex := uint32(ap.ShuffleRegIdxLocal[i])
 		if regIndex%localRegsCnt == batIndex%localRegsCnt {
-			queryDone, err := ap.ctr.sp.SendBatch(proc.Ctx, i, bat, nil)
-			if err != nil || queryDone {
-				return err
-			}
-			if !onlyOneRegToDealThis(i, ap, proc) {
-				return context.Canceled
-			}
-			break
+			return sendStrictLocalShuffle(ap, proc, bat, i)
 		}
 	}
-	return nil
+	return false, nil
 }
 
 func sendBatToMultiMatchedReg(ap *Dispatch, proc *process.Process, bat *batch.Batch, shuffleIndex uint32) error {
@@ -280,17 +270,28 @@ func sendBatToMultiMatchedRegOutcome(ap *Dispatch, proc *process.Process, bat *b
 	for i := range ap.LocalRegs {
 		batIndex := uint32(ap.ShuffleRegIdxLocal[i])
 		if shuffleIndex%localRegsCnt == batIndex%localRegsCnt {
-			queryDone, err := ap.ctr.sp.SendBatch(proc.Ctx, i, bat, nil)
-			if err != nil || queryDone {
-				return queryDone, err
-			}
-			if !onlyOneRegToDealThis(i, ap, proc) {
-				return false, context.Canceled
-			}
-			break
+			return sendStrictLocalShuffle(ap, proc, bat, i)
 		}
 	}
 
+	return false, nil
+}
+
+func sendStrictLocalShuffle(ap *Dispatch, proc *process.Process, bat *batch.Batch, i int) (bool, error) {
+	queryDone, err := ap.ctr.sp.SendBatch(proc.Ctx, i, bat, nil)
+	if err != nil {
+		return queryDone, err
+	}
+	reg := ap.LocalRegs[i]
+	if queryDone {
+		return true, process.ResolvePipelineSendError(proc, reg)
+	}
+	if !reg.SendData(proc.Ctx, ap.ctr.sp, i) {
+		if err = process.ResolvePipelineSendError(proc, reg); err == nil {
+			err = context.Canceled
+		}
+		return false, err
+	}
 	return false, nil
 }
 
@@ -311,7 +312,7 @@ func shuffleToAllFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) (bo
 	if ap.ShuffleType == plan2.ShuffleToRegIndex {
 		return sendBatToIndexOutcome(ap, proc, bat, uint32(bat.ShuffleIDX))
 	} else if ap.ShuffleType == plan2.ShuffleToLocalMatchedReg {
-		return false, sendBatToLocalMatchedReg(ap, proc, bat, uint32(bat.ShuffleIDX))
+		return sendBatToLocalMatchedReg(ap, proc, bat, uint32(bat.ShuffleIDX))
 	} else {
 		return sendBatToMultiMatchedRegOutcome(ap, proc, bat, uint32(bat.ShuffleIDX))
 	}
