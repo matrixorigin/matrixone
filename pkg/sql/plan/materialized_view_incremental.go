@@ -122,7 +122,9 @@ func buildMaterializedViewIncrementalBranchPlan(
 				return nil, nil, ""
 			}
 			sql := materializedViewIncrementalExprSQL(expr)
-			groupBySQL[strings.ToLower(sql)] = len(groups)
+			// Keep literal bytes intact. Lowercasing the formatted SQL makes
+			// distinct binary literals appear to be the same group expression.
+			groupBySQL[sql] = len(groups)
 			groups = append(groups, materializedViewIncrementalGroup{Expression: sql})
 		}
 	}
@@ -184,7 +186,7 @@ func buildMaterializedViewIncrementalBranchPlan(
 		// branch state to the already-bound target columns rather than a later
 		// branch's incidental alias.
 		outputName := outputCols[i].Name
-		if groupIdx, found := groupBySQL[strings.ToLower(materializedViewIncrementalExprSQL(selectExpr.Expr))]; found {
+		if groupIdx, found := groupBySQL[materializedViewIncrementalExprSQL(selectExpr.Expr)]; found {
 			if spec.Groups[groupIdx].OutputColumn != "" {
 				return nil, nil, ""
 			}

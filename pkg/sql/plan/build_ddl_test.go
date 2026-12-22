@@ -2581,6 +2581,28 @@ func TestMaterializedViewDistinctIntegerLiteralFallsBack(t *testing.T) {
 	require.Empty(t, refreshSQL)
 }
 
+func TestMaterializedViewIncrementalPreservesBinaryGroupLiterals(t *testing.T) {
+	outputCols := []*ColDef{
+		{Name: "label", Typ: Type{Id: int32(types.T_varbinary)}},
+		{Name: "n", Typ: Type{Id: int32(types.T_int64)}},
+	}
+	for _, tc := range []struct {
+		name, query string
+		eligible    bool
+	}{
+		{name: "same literal", query: "select coalesce(k, _binary 'A') label, count(*) n from events group by coalesce(k, _binary 'A')", eligible: true},
+		{name: "different binary literal", query: "select coalesce(k, _binary 'A') label, count(*) n from events group by coalesce(k, _binary 'a')"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.query, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			spec, _, _ := buildMaterializedViewIncrementalPlan(stmt.(*tree.Select), outputCols, "__state")
+			require.Equal(t, tc.eligible, spec != nil)
+		})
+	}
+}
+
 func TestMaterializedViewIncrementalRejectsPositionalGroupAndEmptyInput(t *testing.T) {
 	mock := NewMockOptimizer(true, newPlanTestProcess(t))
 	for _, def := range mock.ctxt.tables {
