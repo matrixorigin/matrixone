@@ -122,7 +122,10 @@ func writeStatementBatch(ctx context.Context, db *sql.DB, first []string, column
 	if err != nil {
 		return err
 	}
-	tx, err := db.BeginTx(ctx, nil)
+	// The one-shot isolation option also identifies the internal logger's
+	// explicit fence transaction to the frontend. It must use pessimistic RC
+	// even when the CN default is optimistic/SI.
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return err
 	}

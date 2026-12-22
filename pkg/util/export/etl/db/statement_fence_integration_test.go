@@ -89,7 +89,7 @@ func TestStatementFenceIntegration(t *testing.T) {
 	}
 	eof := func() ([]string, error) { return nil, nil }
 	hold := func(t *testing.T, row []string) *sql.Tx {
-		tx, err := db.BeginTx(ctx, nil)
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = tx.Rollback() })
 		key, err := statementRecordKey(row, tbl.Columns)
