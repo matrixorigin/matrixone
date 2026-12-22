@@ -33,9 +33,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/gossip"
 	querypb "github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
@@ -212,6 +217,93 @@ func TestUpdateStats(t *testing.T) {
 		}, WithApproxObjectNumUpdater(func() int64 {
 			return 10
 		}))
+	})
+
+	t.Run("persisted object", func(t *testing.T) {
+		runTest(t, func(ctx context.Context, e *Engine) {
+			columnType := types.T_int64.ToType()
+			typ, err := columnType.Marshal()
+			require.NoError(t, err)
+			rowIDType := types.T_Rowid.ToType()
+			rowID, err := rowIDType.Marshal()
+			require.NoError(t, err)
+			const seqnum = 3
+			did, tid := insertTable(t, e, 1000, 1001, "test-db", "events")
+			item := e.catalog.Load().GetTableByName(0, did, "events")
+			cache.InitTableItemWithColumns(item, cache.Columns{
+				{Name: "event_id", Num: 1, Seqnum: seqnum, Typ: typ},
+				{Name: catalog.Row_ID, Num: 2, Seqnum: objectio.SEQNUM_ROWID, Typ: rowID, IsHidden: 1},
+			})
+
+			fs, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			e.fs = fs
+			bat := batch.NewWithSize(1)
+			bat.Vecs[0] = vector.NewVec(columnType)
+			defer bat.Clean(e.mp)
+			values := []int64{10, 20, 30}
+			require.NoError(t, vector.AppendFixedList(bat.Vecs[0], values, nil, e.mp))
+			bat.SetRowCount(len(values))
+			id := objectio.NewObjectid()
+			writer, err := ioutil.NewBlockWriterNew(fs, objectio.BuildObjectNameWithObjectID(&id), 0, []uint16{seqnum}, false)
+			require.NoError(t, err)
+			_, err = writer.WriteBatch(bat)
+			require.NoError(t, err)
+			_, _, err = writer.Sync(ctx)
+			require.NoError(t, err)
+
+			key := statsinfo.StatsInfoKey{DatabaseID: did, TableID: tid}
+			// A TN commit can be ahead of the CN wall clock. At its logical
+			// timestamp the new object must count, and a later drop must not.
+			created := types.BuildTS(time.Now().Add(time.Hour).UnixNano(), 7)
+			ahead := logtailreplay.NewPartitionState("", true, tid, false)
+			ahead.UpdateDuration(types.TS{}, types.MaxTs())
+			obj := objectio.ObjectEntry{ObjectStats: writer.GetObjectStats(), CreateTime: created}
+			require.NoError(t, ahead.HandleObjectEntry(ctx, nil, obj, false))
+			ahead.UpdateAppliedTo(created)
+			current := plan2.NewStatsInfo()
+			updated, _ := e.globalStats.executeStatsUpdate(ctx, ahead, key, current)
+			require.True(t, updated)
+			require.Equal(t, float64(len(values)), current.TableCnt)
+			require.EqualValues(t, 1, current.AccurateObjectNumber)
+
+			obj.DeleteTime = created.Next()
+			require.NoError(t, ahead.HandleObjectEntry(ctx, nil, obj, false))
+			ahead.UpdateAppliedTo(obj.DeleteTime)
+			empty := plan2.NewStatsInfo()
+			updated, _ = e.globalStats.executeStatsUpdate(ctx, ahead, key, empty)
+			require.True(t, updated)
+			require.Zero(t, empty.TableCnt)
+			require.Zero(t, empty.AccurateObjectNumber)
+			require.Equal(t, "events", empty.TableName)
+
+			// Explicit snapshots still see the object before the drop.
+			historical := plan2.NewStatsInfo()
+			req := newUpdateStatsRequest(item.TableDef, ahead, fs, created, 1, historical)
+			_, err = CollectAndCalculateStats(ctx, req, e.globalStats.concurrentExecutor)
+			require.NoError(t, err)
+			require.Equal(t, current, historical)
+
+			// A drop ahead of the CN clock must also hide an older object
+			// that the wall clock alone would still consider visible.
+			older := logtailreplay.NewPartitionState("", true, tid, false)
+			older.UpdateDuration(types.TS{}, types.MaxTs())
+			obj.CreateTime = types.BuildTS(1, 0)
+			obj.DeleteTime = types.TS{}
+			require.NoError(t, older.HandleObjectEntry(ctx, nil, obj, false))
+			beforeDrop := plan2.NewStatsInfo()
+			updated, _ = e.globalStats.executeStatsUpdate(ctx, older, key, beforeDrop)
+			require.True(t, updated)
+			require.Equal(t, float64(len(values)), beforeDrop.TableCnt)
+			obj.DeleteTime = created
+			require.NoError(t, older.HandleObjectEntry(ctx, nil, obj, false))
+			older.UpdateAppliedTo(obj.DeleteTime)
+			afterDrop := plan2.NewStatsInfo()
+			updated, _ = e.globalStats.executeStatsUpdate(ctx, older, key, afterDrop)
+			require.True(t, updated)
+			require.Zero(t, afterDrop.TableCnt)
+		})
 	})
 }
 
