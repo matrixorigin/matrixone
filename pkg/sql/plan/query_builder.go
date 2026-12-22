@@ -10034,7 +10034,7 @@ func (builder *QueryBuilder) analyzeTransparentCorrelatedDerivedTable(
 		}
 		return true
 
-	case plan.Node_UNION, plan.Node_UNION_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL, plan.Node_MINUS:
+	case plan.Node_UNION, plan.Node_UNION_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL, plan.Node_MINUS, plan.Node_MINUS_ALL:
 		if len(node.Children) != 2 || len(node.FilterList) > 0 || len(node.BlockFilterList) > 0 {
 			return false
 		}

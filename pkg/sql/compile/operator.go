@@ -357,8 +357,9 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.HashKey = sourceOp.(*minus.Minus).HashKey
 		op.SetInfo(&info)
 		return op
-	case vm.IntersectAll:
+	case vm.IntersectAll, vm.MinusAll:
 		op := intersectall.NewArgument()
+		op.Except = sourceOp.(*intersectall.IntersectAll).Except
 		op.HashKey = sourceOp.(*intersectall.IntersectAll).HashKey
 		op.SetInfo(&info)
 		return op
