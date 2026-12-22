@@ -904,6 +904,9 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 				}
 			}
 			if sortOrder != 0 {
+				if keyBound == 0 {
+					buildSize = builder.runtimeFilterBuildRows(node)
+				}
 				if buildSize/probeNdv >= 0.1*probeNdv/leftChild.Stats.TableCnt {
 					if keyBound == 0 {
 						builder.recordDeleteIndexCostRejection(node, leftChild)
@@ -987,6 +990,23 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 		}
 		return
 	}
+}
+
+// runtimeFilterBuildRows is the build size that decides whether an exact
+// filter on a column the probe is not sorted by pays: the larger of the join's
+// hashmap size and the build rows join ordering estimated
+// (QueryBuilder.capacityRows). Such a filter prunes no blocks, so it pays only
+// by rejecting rows, and it takes its scan from the join's build domain, which
+// rejects the same rows for less. Admitted on too small an estimate, it costs
+// more than it saves: JOB 7c's cast_info.movie_id filter, admitted for 6,666
+// build rows (ordering: 53,297; actual 14,194), took the scan from 134 ms to
+// 550 ms. A filter on a sort key prunes blocks, and keeps the final estimate.
+func (builder *QueryBuilder) runtimeFilterBuildRows(join *plan.Node) float64 {
+	rows := join.Stats.HashmapStats.HashmapSize
+	if len(join.Children) == 2 {
+		rows = max(rows, builder.capacityRows[builder.qry.Nodes[join.Children[1]]])
+	}
+	return rows
 }
 
 // exactRuntimeFilterExpectedToPass reports whether the planner expects a join's
