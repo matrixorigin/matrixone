@@ -17,6 +17,7 @@ package cdc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -955,35 +956,29 @@ func TestTableChangeStream_StaleRead_NoRetryWithStartTs(t *testing.T) {
 	require.Equal(t, 0, h.Sinker().ResetCountSnapshot(), "sinker reset should not occur on fatal stale read")
 }
 
-func TestTableChangeStream_StaleReadRetry_WatermarkUpdateFailure(t *testing.T) {
-	ctx, cancel := context.WithTimeoutCause(context.Background(), 2*time.Second, moerr.CauseFinishTxnOp)
-	defer cancel()
-
-	failureErr := moerr.NewInternalError(ctx, "inject update failure")
-	updater := newWatermarkUpdaterStub().
-		withUpdateError(func(int) error { return failureErr })
-
-	h := newTableStreamHarness(
-		t,
-		withHarnessNoFull(true),
-		withHarnessWatermarkUpdater(updater, nil),
-	)
-	defer h.Close()
-
-	zero := types.TS{}
-	_, _ = updater.GetOrAddCommitted(context.Background(), h.Stream().watermarkKey, &zero)
-
-	staleErr := moerr.NewErrStaleReadNoCtx("db1", "t1")
-	h.SetCollectError(staleErr)
-
-	ar := h.NewActiveRoutine()
-	err := h.RunStream(ar)
-
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "stale read recovery failed to update watermark")
-	require.False(t, h.Stream().GetRetryable(), "watermark update failure should not be retryable")
-	require.Equal(t, int32(1), updater.updateCalls.Load(), "UpdateWatermarkOnly should be invoked exactly once")
-	require.Len(t, h.CollectCallsSnapshot(), 1)
+func TestTableChangeStreamHistoryGapPreservesCheckpoint(t *testing.T) {
+	for _, noFull := range []bool{false, true} {
+		t.Run(fmt.Sprintf("noFull=%t", noFull), func(t *testing.T) {
+			updater := newWatermarkUpdaterStub()
+			updater.setSkipRemove(true)
+			h := newTableStreamHarness(t, withHarnessNoFull(noFull), withHarnessWatermarkUpdater(updater, nil))
+			defer h.Close()
+			h.stream.maxRetryCount = 1
+			from := types.BuildTS(10, 0)
+			updater.watermarks[updater.keyString(h.stream.watermarkKey)] = from
+			h.SetGetSnapshotTS(func(client.TxnOperator) timestamp.Timestamp { return timestamp.Timestamp{PhysicalTime: 100} })
+			failure := moerr.NewErrStaleReadNoCtx("db1", "t1")
+			h.SetCollectError(failure)
+			require.ErrorIs(t, h.RunStream(h.NewActiveRoutine()), failure)
+			calls := h.CollectCallsSnapshot()
+			require.Len(t, calls, 2)
+			for _, call := range calls {
+				require.Equal(t, from, call.from)
+			}
+			require.Zero(t, updater.updateCalls.Load())
+			require.False(t, h.Stream().GetRetryable())
+		})
+	}
 }
 
 func TestTableChangeStream_StaleReadRetry_MultipleAttempts(t *testing.T) {
@@ -996,8 +991,8 @@ func TestTableChangeStream_StaleReadRetry_MultipleAttempts(t *testing.T) {
 	)
 	defer h.Close()
 
-	zero := types.TS{}
-	_, _ = updater.GetOrAddCommitted(context.Background(), h.Stream().watermarkKey, &zero)
+	from := types.BuildTS(10, 0)
+	updater.watermarks[updater.keyString(h.stream.watermarkKey)] = from
 
 	var collectCount atomic.Int32
 	h.SetCollectFactory(func(fromTs, toTs types.TS) (engine.ChangesHandle, error) {
@@ -1025,7 +1020,7 @@ func TestTableChangeStream_StaleReadRetry_MultipleAttempts(t *testing.T) {
 	errCh, done := h.RunStreamAsync(ar)
 
 	require.Eventually(t, func() bool {
-		return collectCount.Load() >= 4
+		return collectCount.Load() >= 4 && updater.updateCalls.Load() > 0
 	}, 2*time.Second, 10*time.Millisecond, "expected multiple stale read retries before success")
 
 	done()
@@ -1041,7 +1036,9 @@ func TestTableChangeStream_StaleReadRetry_MultipleAttempts(t *testing.T) {
 	}
 
 	require.GreaterOrEqual(t, collectCount.Load(), int32(4))
-	require.GreaterOrEqual(t, updater.updateCalls.Load(), int32(3))
+	for _, call := range h.CollectCallsSnapshot()[:4] {
+		require.Equal(t, from, call.from)
+	}
 	require.True(t, h.Stream().GetRetryable(), "successful recovery should keep retryable flag true")
 	require.Equal(t, 3, h.Sinker().ResetCountSnapshot(), "sinker should reset for each stale read")
 }
