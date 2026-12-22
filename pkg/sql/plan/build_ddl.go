@@ -2566,7 +2566,7 @@ type materializedViewIncrementalDescription = mvdefinition.Incremental
 type materializedViewIncrementalBranch = mvdefinition.Branch
 
 func materializedViewRefreshSQL(stmt *tree.Select) string {
-	return tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithQuoteIdentifier())
+	return tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithQuoteIdentifier(), tree.WithPreserveBinaryHexLiterals())
 }
 
 func isMaterializedViewStar(expr tree.Expr) bool {

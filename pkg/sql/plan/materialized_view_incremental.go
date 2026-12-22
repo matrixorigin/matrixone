@@ -475,7 +475,7 @@ func materializedViewRefreshSQLWithStateForMode(
 }
 
 func materializedViewIncrementalExprSQL(expr tree.Expr) string {
-	return tree.StringWithOpts(expr, dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithQuoteIdentifier())
+	return tree.StringWithOpts(expr, dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithQuoteIdentifier(), tree.WithPreserveBinaryHexLiterals())
 }
 
 func materializedViewIncrementalFunctionName(fn *tree.FuncExpr) string {

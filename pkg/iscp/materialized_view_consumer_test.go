@@ -182,6 +182,28 @@ func TestMaterializedViewRefreshAtSourcesPreservesStringLiterals(t *testing.T) {
 		query)
 }
 
+func TestMaterializedViewRefreshAtSourcesPreservesBinaryHex(t *testing.T) {
+	for _, tc := range []struct {
+		name, literal string
+		binary        bool
+	}{
+		{name: "binary", literal: "_binary 0x31", binary: true},
+		{name: "numeric", literal: "0x31"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query, err := materializedViewRefreshAtSources(
+				"select id, inet_ntoa("+tc.literal+") ip from src",
+				[]TableInfo{{DBName: "db", TableName: "src"}}, types.BuildTS(100, 7))
+			require.NoError(t, err)
+			if tc.binary {
+				require.Contains(t, query, "_binary 0x31")
+			} else {
+				require.NotContains(t, query, "_binary 0x31")
+			}
+		})
+	}
+}
+
 func TestMaterializedViewRefreshSourceValidation(t *testing.T) {
 	ts := types.BuildTS(100, 7)
 	tests := []struct {

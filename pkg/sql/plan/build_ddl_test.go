@@ -2208,6 +2208,36 @@ func TestMaterializedViewRefreshSQLIsReparseable(t *testing.T) {
 	require.IsType(t, &tree.UnresolvedName{}, reparsedClause.Exprs[0].Expr)
 }
 
+func TestMaterializedViewRefreshSQLPreservesBinaryHex(t *testing.T) {
+	for _, tc := range []struct {
+		name, literal string
+		binary        bool
+	}{
+		{name: "binary", literal: "_binary 0x31", binary: true},
+		{name: "numeric", literal: "0x31"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
+				"create materialized view mv refresh complete on demand as select id, inet_ntoa("+tc.literal+") ip from src", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			refreshSQL := materializedViewRefreshSQL(stmt.(*tree.CreateView).AsSource)
+			expr := stmt.(*tree.CreateView).AsSource.Select.(*tree.SelectClause).Exprs[1].Expr
+			incrementalSQL := materializedViewIncrementalExprSQL(expr)
+			if tc.binary {
+				require.Contains(t, refreshSQL, "_binary 0x31")
+				require.Contains(t, incrementalSQL, "_binary 0x31")
+			} else {
+				require.NotContains(t, refreshSQL, "_binary 0x31")
+				require.NotContains(t, incrementalSQL, "_binary 0x31")
+			}
+			reparsed, err := parsers.ParseOne(t.Context(), dialect.MYSQL, refreshSQL, 1)
+			require.NoError(t, err)
+			reparsed.Free()
+		})
+	}
+}
+
 func TestBuildMaterializedViewRefreshModes(t *testing.T) {
 	property := func(def *plan.TableDef, key string) string {
 		d, err := mvdefinition.Decode(mvdefinition.PropertyValue(def, mvdefinition.Property), false)

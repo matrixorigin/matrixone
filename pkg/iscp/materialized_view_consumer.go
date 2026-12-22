@@ -506,7 +506,7 @@ func materializedViewRefreshAtSourcesWithBoundary(query string, sources []TableI
 			return "", moerr.NewInternalErrorNoCtxf("materialized view source %q not found in refresh query", key.table)
 		}
 	}
-	return tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString()), nil
+	return tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString(), tree.WithPreserveBinaryHexLiterals()), nil
 }
 
 type materializedViewNoFallback struct{ error }
