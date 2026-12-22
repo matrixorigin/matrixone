@@ -2382,6 +2382,9 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		groupTag := node.BindingTags[0]
 		aggregateTag := node.BindingTags[1]
 
+		// Projection cleanup can inline the projection whose binding tag a scalar
+		// reaggregation reuses, which renames this node's own HAVING refs too.
+		builder.normalizeScalarReaggFilters(nodeID, groupTag, node.FilterList)
 		// HAVING is evaluated inside the aggregate node, so its output refs are
 		// consumers even when the outer projection does not expose them.
 		for _, expr := range node.FilterList {
@@ -3466,6 +3469,9 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 					colRefCnt[ref] = 1
 				}
 			}
+		}
+		for _, key := range node.RecursiveDedupKey {
+			colRefCnt[[2]int32{tag, key}]++
 		}
 
 		for i, expr := range node.ProjectList {
@@ -4760,6 +4766,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		}
 		rootID = builder.pushDownJoinCounts(rootID)
 		rootID = builder.aggPushDown(rootID)
+		builder.rewriteSmallOuterExistentialMarks(rootID)
 		ReCalcNodeStats(rootID, builder, true, false, true)
 		rootID = builder.determineJoinOrder(rootID)
 		if err = builder.checkPlanningCanceled(); err != nil {
@@ -4942,6 +4949,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 	// after createQuery can translate pre-prune positions into the materialized
 	// sink's post-prune layout.
 	builder.sinkColRef = sinkColRef
+	if err = builder.remapRecursiveDedupKeys(sinkColRef); err != nil {
+		return nil, err
+	}
 	for nodeID := range builder.positionalSinkScans {
 		node := builder.qry.Nodes[nodeID]
 		if node.NodeType != plan.Node_SINK_SCAN || len(node.SourceStep) == 0 {
@@ -6499,6 +6509,10 @@ func (builder *QueryBuilder) bindRecursiveCte(
 	}
 	builder.recursiveCTEOwners[nodeID] = cteRef
 	builder.qry.Nodes[nodeID].RecursiveUnionDistinct = distinct
+	builder.qry.Nodes[nodeID].RecursiveDedupKey, err = builder.recursiveDedupKeys(cteRef, distinct, len(projects))
+	if err != nil {
+		return 0, nil, err
+	}
 	setMaterializedProjectionNullability(builder.qry.Nodes[nodeID], recursiveNotNullable)
 	builder.qry.Nodes[nodeID].Limit, err = recursiveCTEPrefixLimit(builder.GetContext(), limitExpr, offsetExpr)
 	if err != nil {
@@ -9474,6 +9488,9 @@ func (builder *QueryBuilder) bindCte(
 		}
 	}
 	isR := len(stmts) > 0
+	if !isR && len(cteRef.ast.DedupKeys) > 0 {
+		return 0, moerr.NewInternalError(builder.GetContext(), "recursive CTE dedup keys on a CTE that does not recurse")
+	}
 
 	if !isR {
 		bodyForBinding := fullBody
@@ -19805,7 +19822,11 @@ func (builder *QueryBuilder) ResolveTsHint(tsExpr *tree.AtTimeStamp) (snapshot *
 			}
 		} else if tsExpr.Type == tree.ASOFTIMESTAMP {
 			var ts int64
-			if ts, err = doResolveTimeStamp(lit.Sval); err != nil {
+			loc := time.Local
+			if proc := builder.compCtx.GetProcess(); proc != nil && proc.GetSessionInfo() != nil && proc.GetSessionInfo().TimeZone != nil {
+				loc = proc.GetSessionInfo().TimeZone
+			}
+			if ts, err = doResolveTimeStampInLocation(lit.Sval, loc); err != nil {
 				return
 			}
 			if err = builder.validateTimestampHint(ts, lit.Sval, false); err != nil {

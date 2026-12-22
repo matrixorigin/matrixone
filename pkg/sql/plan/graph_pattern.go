@@ -59,13 +59,14 @@ type graphPathAssignment struct {
 // the edge is traversed from its declared destination to its declared source.
 // A quantified hop contributes one graphPathHop per repetition, of which only
 // the last reaches the destination pattern, or a single one without an edge for
-// zero repetitions.
+// zero repetitions. A path search is a single hop, also without an edge.
 type graphPathHop struct {
 	hop         int // index of the hop in its path pattern
 	edge        *GraphEdgeTable
 	destination *GraphElementTable
 	reverse     bool
 	last        bool
+	search      *graphSearch
 }
 
 // length is the number of edges of the path.
@@ -97,6 +98,18 @@ type graphPatternPlanner struct {
 	offsets   []int           // first position of each path
 	domains   map[string]*graphVariableDomain
 	paths     map[string]bool // declared path variables
+	where     tree.Expr       // the graph predicate, without the moved conditions
+	// conditions is the graph predicate split at its ANDs, to which the
+	// start filters refer by position.
+	conditions []tree.Expr
+	// startFilters holds, by the position of its start vertex, the predicates a
+	// path search starts with.
+	startFilters map[int]graphStartFilter
+	searches     map[graphSearchKey]*graphSearch
+	ctes         []*tree.CTE // of the searches
+	// relations holds, in lower case, the table names the GRAPH_TABLE reads
+	// and the names of the CTEs made so far, which a new CTE must not take.
+	relations map[string]bool
 	exprs     *graphExprPlan
 }
 
@@ -175,7 +188,11 @@ func (p *graphPatternPlanner) build() (int32, error) {
 	if p.exprs.deferred {
 		p.query = p.exprs.outer(p.query)
 	}
-	id, _, err := p.builder.buildTable(&tree.Select{Select: p.query}, p.ctx, nil)
+	query := &tree.Select{Select: p.query}
+	if len(p.ctes) > 0 {
+		query.With = &tree.With{IsRecursive: true, CTEs: p.ctes}
+	}
+	id, _, err := p.builder.buildTable(query, p.ctx, nil)
 	return id, err
 }
 
@@ -187,6 +204,10 @@ func (p *graphPatternPlanner) reserveBranchNodes(ctx context.Context, paths []gr
 	cost := 1 + 2*len(paths)
 	for _, path := range paths {
 		cost += 4 * path.length()
+		if len(path.hops) > 0 && path.hops[0].search != nil {
+			// Two joins, with the search and with the end it reaches.
+			cost += 4
+		}
 	}
 	if p.query != nil {
 		cost++
@@ -264,6 +285,21 @@ func (p *graphPatternPlanner) walk(ctx context.Context, done []graphPathAssignme
 		}
 		return err
 	}
+	if pattern.AnyShortest {
+		search, err := p.search(ctx, len(done), start)
+		if err != nil {
+			return err
+		}
+		for _, table := range search.tables {
+			if !search.reaches(table) {
+				continue
+			}
+			if err := arrive(graphPathHop{hop: hopIndex, destination: table, search: search}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	least, most := graphRepetitions(hop)
 	if count == 0 && least == 0 {
 		if err := arrive(graphPathHop{hop: hopIndex, destination: current}); err != nil {
@@ -338,6 +374,9 @@ func graphAnd(a, b tree.Expr) tree.Expr {
 	if a == nil {
 		return b
 	}
+	if b == nil {
+		return a
+	}
 	return tree.NewAndExpr(a, b)
 }
 
@@ -383,23 +422,22 @@ func graphScanAlias(el tree.GraphElement, table *GraphElementTable, position str
 	return base + "_" + position
 }
 
+// scan reads the table of an element.
+func (p *graphPatternPlanner) scan(table *GraphElementTable, alias string) tree.TableExpr {
+	p.builder.recordGraphAccess(p.ctx, p.database, table.table)
+	name := tree.NewTableName(tree.Identifier(table.table),
+		tree.ObjectNamePrefix{ExplicitSchema: true, SchemaName: tree.Identifier(p.database)}, nil)
+	if p.builder.graphScans == nil {
+		p.builder.graphScans = make(map[*tree.TableName]struct{})
+	}
+	p.builder.graphScans[name] = struct{}{}
+	return tree.NewAliasedTableExpr(name, alias, nil)
+}
+
 // lower builds one relational branch for a complete assignment. When empty is
 // set, the branch only types the output and returns no rows.
 func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssignment, empty bool) (*tree.SelectClause, error) {
 	g := p.pattern
-	scan := func(table *GraphElementTable, alias string) tree.TableExpr {
-		p.builder.recordGraphAccess(p.ctx, p.database, table.table)
-		name := tree.NewTableName(tree.Identifier(table.table),
-			tree.ObjectNamePrefix{ExplicitSchema: true, SchemaName: tree.Identifier(p.database)}, nil)
-		if p.builder.graphScans == nil {
-			p.builder.graphScans = make(map[*tree.TableName]struct{})
-		}
-		p.builder.graphScans[name] = struct{}{}
-		return tree.NewAliasedTableExpr(name, alias, nil)
-	}
-	join := func(left, right tree.TableExpr, on tree.Expr) tree.TableExpr {
-		return &tree.JoinTableExpr{JoinType: tree.JOIN_TYPE_INNER, Left: left, Right: right, Cond: &tree.OnJoinCond{Expr: on}}
-	}
 	scope := newGraphScope(p.domains)
 	var filter tree.Expr
 	if empty {
@@ -420,7 +458,7 @@ func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssign
 			}
 			local.vars[name] = v
 		}
-		if el.Where != nil && !p.exprs.deferPredicate[position] {
+		if el.Where != nil && !p.exprs.deferPredicate[position] && !p.startFilters[position].moved {
 			expr, err := local.rewrite(ctx, el.Where.Expr)
 			if err != nil {
 				return err
@@ -449,10 +487,10 @@ func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssign
 		current, reuse := vertex(pattern.Source, assigned.start, strconv.Itoa(offset))
 		switch {
 		case from == nil:
-			from = scan(current.table, current.alias)
+			from = p.scan(current.table, current.alias)
 		case !reuse:
 			// The filter of a variable shared with an earlier path connects them.
-			from = &tree.JoinTableExpr{JoinType: tree.JOIN_TYPE_CROSS, Left: from, Right: scan(current.table, current.alias)}
+			from = &tree.JoinTableExpr{JoinType: tree.JOIN_TYPE_CROSS, Left: from, Right: p.scan(current.table, current.alias)}
 		}
 		if err := bind(pattern.Source, current, offset); err != nil {
 			return nil, err
@@ -464,6 +502,20 @@ func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssign
 			}
 			hop := &pattern.Hops[step.hop]
 			at := offset + 2*step.hop + 1
+			if step.search != nil {
+				alias := graphPathAlias(k)
+				next, reuse := vertex(hop.Destination, step.destination, strconv.Itoa(at+1))
+				from = graphJoin(from, tree.NewAliasedTableExpr(graphCTEName(step.search.name), alias, nil), step.search.departure(alias, current))
+				if arrival := step.search.arrival(alias, next); reuse {
+					filter = graphAnd(filter, arrival)
+				} else {
+					from = graphJoin(from, p.scan(next.table, next.alias), arrival)
+				}
+				if err := bind(hop.Destination, next, at+1); err != nil {
+					return nil, err
+				}
+				continue
+			}
 			if step.edge == nil {
 				// Zero repetitions: both ends are the same vertex.
 				if err := bind(hop.Destination, current, at+1); err != nil {
@@ -510,19 +562,19 @@ func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssign
 				filter = graphAnd(filter, graphEndpointCondition(left, current, edge))
 			case edge.table.table == "":
 				if !reuse {
-					from = join(from, scan(next.table, next.alias), graphFalse())
+					from = graphJoin(from, p.scan(next.table, next.alias), graphFalse())
 				}
 			case reuse:
 				// Both ends are scanned already. Keeping both equalities together
 				// lets the optimizer filter the edge scan.
 				on := graphAnd(graphEndpointCondition(left, current, edge), graphEndpointCondition(right, next, edge))
-				from = join(from, scan(edge.table, edge.alias), on)
+				from = graphJoin(from, p.scan(edge.table, edge.alias), on)
 			default:
 				if !shareLeft {
-					from = join(from, scan(edge.table, edge.alias), graphEndpointCondition(left, current, edge))
+					from = graphJoin(from, p.scan(edge.table, edge.alias), graphEndpointCondition(left, current, edge))
 				}
 				if !shareRight {
-					from = join(from, scan(next.table, next.alias), graphEndpointCondition(right, next, edge))
+					from = graphJoin(from, p.scan(next.table, next.alias), graphEndpointCondition(right, next, edge))
 				}
 			}
 			if hop.Direction == tree.GraphEither && step.reverse && current.table == next.table {
@@ -542,11 +594,15 @@ func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssign
 	scope.lengths = make(map[string]tree.Expr)
 	for k, assigned := range paths {
 		if variable := g.Paths[k].Variable; variable != nil {
+			if len(assigned.hops) > 0 && assigned.hops[0].search != nil {
+				scope.lengths[variable.Compare()] = graphColumn(graphPathAlias(k), graphSearchHops)
+				continue
+			}
 			scope.lengths[variable.Compare()] = graphInt(assigned.length())
 		}
 	}
-	if g.Where != nil && !p.exprs.deferPredicate[len(p.exprs.deferPredicate)-1] {
-		expr, err := scope.rewrite(ctx, g.Where.Expr)
+	if p.where != nil && !p.exprs.deferPredicate[len(p.exprs.deferPredicate)-1] {
+		expr, err := scope.rewrite(ctx, p.where)
 		if err != nil {
 			return nil, err
 		}

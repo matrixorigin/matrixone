@@ -23,6 +23,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -61,7 +62,7 @@ func TestIssue31303TaskNameInjectionCannotCrossTenant(t *testing.T) {
 	require.NoError(t, waitSystemBootstrap(ctx, sysDB))
 	readyCtx, readyCancel := context.WithTimeout(ctx, 30*time.Second)
 	defer readyCancel()
-	require.NoError(t, waitSQLTaskReady(readyCtx, sysDB))
+	require.NoError(t, testutil.WaitSQLTaskReady(readyCtx, sysDB))
 
 	// sys account owns the secret task.
 	const (

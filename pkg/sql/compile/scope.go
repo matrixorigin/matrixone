@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -295,6 +296,7 @@ func refreshGroupConcatExprMaxLen(
 
 func (s *Scope) resetForReuse(c *Compile) (err error) {
 	s.resourceExecutedLocally = false
+	s.buildFailed = false
 
 	if err = vm.HandleAllOp(s.RootOp, func(parentOp vm.Operator, op vm.Operator) error {
 		switch op := op.(type) {
@@ -426,12 +428,29 @@ func (s *Scope) Run(c *Compile) (err error) {
 			if ts, ok := vm.GetLeafOp(s.RootOp).(*table_scan.TableScan); ok {
 				ts.ReadPolicy = scanReadPolicy(s.DataSource.node)
 				ts.PreferSmallExtentReads = c.IsTpQuery() && c.lockingReadPlan
+				ts.DictOutput = scanDictOutput(ts, vm.GetLeafOpParent(nil, s.RootOp))
 			}
 			s.ScopeAnalyzer.Stop()
 			_, err = p.RunWithReader(s.DataSource.R, tag, s.Proc)
 		}
 	}
 	return err
+}
+
+// scanDictOutput reports whether the scan may pass dictionary-coded columns
+// up coded: its parent is a group that reads each of them through the
+// dictionary, and the scan outputs its columns as they are read.
+func scanDictOutput(ts *table_scan.TableScan, parent vm.Operator) bool {
+	g, ok := parent.(*group.Group)
+	if !ok || g == nil {
+		return false
+	}
+	for _, e := range ts.ProjectList {
+		if e.GetCol() == nil {
+			return false
+		}
+	}
+	return g.ReadsDictInput()
 }
 
 // scanReadPolicy returns the fileservice policy bits a table scan adds to its reads: the
@@ -585,6 +604,9 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 	var wg sync.WaitGroup
 	preScopeResultReceiveChan := make(chan scopeRunResult, len(s.PreScopes))
 	startedPreScopeCount := 0
+	probeErrs := newProbeErrors(s, c.addr)
+	defer probeErrs.release()
+	var buildFailed atomic.Bool
 	claimedPreScopes := make([]bool, len(s.PreScopes))
 	// 与聚合结果 channel 分开，wait 不偷取 MergeRun 的最终错误证据。
 	var completions []*lazyBranchCompletion
@@ -654,7 +676,12 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 					err = moerr.NewInternalErrorf(c.proc.Ctx, "unexpected scope Magic %d", scope.Magic)
 					err = cleanScopeTreeWithStartFail(scope, err, c.isPrepare)
 				}
-				s.cancelMergeSiblingsOnError(err)
+				if s.isBuildFailure(scope, err, c.addr) {
+					buildFailed.Store(true)
+				}
+				if !probeErrs.hold(scope, err) {
+					s.cancelMergeSiblingsOnError(err)
+				}
 				publishPreScopeResult(i, newScopeRunResult(err, scope))
 			})
 
@@ -731,6 +758,10 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 		}()
 		// should wait all the notify-message-routine and preScopes done.
 		wg.Wait()
+		s.buildFailed = buildFailed.Load()
+		for range len(preScopeResultReceiveChan) {
+			preScopeResultReceiveChan <- probeErrs.resolve(<-preScopeResultReceiveChan)
+		}
 		if len(notifyMessageResultReceiveChan) > 0 {
 			cleanupContext()
 		}
@@ -756,7 +787,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 	// receive and check error from pre-scopes and remote scopes.
 	if remoteScopeCount == 0 {
 		for i := 0; i < preScopeCount; i++ {
-			result := <-preScopeResultReceiveChan
+			result := probeErrs.resolve(<-preScopeResultReceiveChan)
 			if err = result.err; err != nil {
 				return err
 			}
@@ -767,7 +798,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 	for {
 		select {
 		case result := <-preScopeResultReceiveChan:
-			err := result.err
+			err := probeErrs.resolve(result).err
 			if err != nil {
 				return s.cancelMergeSiblingsOnError(err)
 			}

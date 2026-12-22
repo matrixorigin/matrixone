@@ -84,6 +84,11 @@ def _event_fields(event: object) -> Optional[Tuple[str, str, str]]:
     return action, package, test
 
 
+# ValueError covers invalid UTF-8, malformed JSON and Python's integer
+# conversion limit. Excessive nesting raises RecursionError instead.
+DECODE_ERRORS = (ValueError, RecursionError)
+
+
 def decode_event(raw_line: bytes) -> object:
     return json.loads(raw_line.decode("utf-8"))
 
@@ -95,7 +100,7 @@ def emit_analyzer_input(report_path: Path) -> None:
         for raw_line in report:
             try:
                 event = decode_event(raw_line)
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except DECODE_ERRORS:
                 continue
             if isinstance(event, dict):
                 sys.stdout.buffer.write(raw_line)
@@ -111,7 +116,7 @@ def validate(report_path: Path, require_complete: bool = False) -> Validation:
         for line_number, raw_line in enumerate(report, 1):
             try:
                 event = decode_event(raw_line)
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except DECODE_ERRORS:
                 result.malformed += 1
                 continue
 

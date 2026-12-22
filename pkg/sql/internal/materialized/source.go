@@ -40,7 +40,8 @@ import (
 // the query MPool and bounded before later batches spill to a query-scoped file.
 // The last producer/reader release reclaims both forms of storage.
 type Source struct {
-	mu sync.Mutex
+	blocking bool
+	mu       sync.Mutex
 
 	notify chan struct{}
 	mp     *mpool.MPool
@@ -160,6 +161,14 @@ const CTEHashBuildScanOption = "cte_reuse_hash_build_scan"
 
 func NewSource(readerCount int) *Source {
 	return newSource(readerCount, sharedMaterializedSourceMaxBytes)
+}
+
+// NewBlockingSource holds the first row until all producers finish. A failed
+// producer must not publish even a prefix of its result.
+func NewBlockingSource() *Source {
+	s := NewSource(1)
+	s.blocking = true
+	return s
 }
 
 func newSource(readerCount int, memoryLimit int64) *Source {
@@ -374,8 +383,35 @@ func (s *Source) ReaderMP() *mpool.MPool {
 func (s *Source) HasRecord(position int) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return position >= 0 && (position < len(s.batches) ||
+	return (!s.blocking || s.done && s.err == nil) && position >= 0 && (position < len(s.batches) ||
 		position >= s.spillStartPosition && position < s.spillStartPosition+s.spillBatchCount)
+}
+
+// lockReader returns with mu held on success. A blocking reader waits for
+// terminal success even when the producer has already spilled its first rows.
+func (s *Source) lockReader(ctx context.Context, readerID int) error {
+	for {
+		s.mu.Lock()
+		if !s.active || readerID < 0 || readerID >= len(s.readerReleased) || s.readerReleased[readerID] {
+			s.mu.Unlock()
+			return moerr.NewInternalErrorNoCtx("invalid materialized sink reader")
+		}
+		if !s.blocking || s.done && s.err == nil {
+			return nil
+		}
+		if s.done {
+			err := s.err
+			s.mu.Unlock()
+			return err
+		}
+		notify := s.notify
+		s.mu.Unlock()
+		select {
+		case <-notify:
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+	}
 }
 
 func (s *Source) Next(ctx context.Context, readerID, position int) (bat *batch.Batch, end bool, err error) {
@@ -383,10 +419,8 @@ func (s *Source) Next(ctx context.Context, readerID, position int) (bat *batch.B
 		return nil, true, moerr.NewInternalErrorNoCtx("nil materialized sink source")
 	}
 	for {
-		s.mu.Lock()
-		if readerID < 0 || readerID >= len(s.readerReleased) || s.readerReleased[readerID] {
-			s.mu.Unlock()
-			return nil, true, moerr.NewInternalErrorNoCtx("invalid materialized sink reader")
+		if err := s.lockReader(ctx, readerID); err != nil {
+			return nil, true, err
 		}
 		if position >= 0 && position < len(s.batches) {
 			bat, err = cloneMaterializedBatch(s.batches[position], s.mp, s.allocation)
@@ -470,10 +504,8 @@ func (s *Source) NextShared(ctx context.Context, readerID int) (bat *batch.Batch
 		return nil, true, moerr.NewInternalErrorNoCtx("nil materialized sink source")
 	}
 	for {
-		s.mu.Lock()
-		if !s.active || readerID < 0 || readerID >= len(s.readerReleased) || s.readerReleased[readerID] {
-			s.mu.Unlock()
-			return nil, true, moerr.NewInternalErrorNoCtx("invalid materialized sink reader")
+		if err := s.lockReader(ctx, readerID); err != nil {
+			return nil, true, err
 		}
 		position := s.readerNext[readerID]
 		if position < len(s.batches) && s.readerWorkers[readerID] == 1 {

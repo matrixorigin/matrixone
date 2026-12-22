@@ -1,0 +1,323 @@
+drop database if exists pgq_shortest;
+create database pgq_shortest;
+use pgq_shortest;
+create table node (id bigint primary key, name varchar(16));
+create table link (id bigint primary key, src bigint, dst bigint, weight int);
+insert into node values (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e'), (6, 'f'), (7, 'g');
+insert into link values (1, 1, 2, 1), (2, 2, 3, 1), (3, 3, 1, 1), (4, 3, 4, 9), (5, 4, 4, 1), (6, 5, 6, 1), (7, 5, 6, 1), (8, 7, 99, 1);
+create property graph net
+vertex tables (node as node key (id) label node properties (id, name))
+edge tables (link as link key (id)
+source key (src) references node (id)
+destination key (dst) references node (id)
+label link properties (weight));
+select * from graph_table(net match p = any shortest (a)->+(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
+➤ src[-5,64,0]  ¦  dst[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+1  ¦  1  ¦  3  𝄀
+1  ¦  2  ¦  1  𝄀
+1  ¦  3  ¦  2  𝄀
+1  ¦  4  ¦  3  𝄀
+2  ¦  1  ¦  2  𝄀
+2  ¦  2  ¦  3  𝄀
+2  ¦  3  ¦  1  𝄀
+2  ¦  4  ¦  2  𝄀
+3  ¦  1  ¦  1  𝄀
+3  ¦  2  ¦  2  𝄀
+3  ¦  3  ¦  3  𝄀
+3  ¦  4  ¦  1  𝄀
+4  ¦  4  ¦  1  𝄀
+5  ¦  6  ¦  1
+with recursive reach (src, dst, hops) as (
+select src, dst, 1 from graph_table(net match (a)->(b) columns (a.id as src, b.id as dst)) g
+union
+select r.src, g.dst, r.hops + 1 from reach r join graph_table(net match (a)->(b) columns (a.id as src, b.id as dst)) g on g.src = r.dst where r.hops < 7
+) select src, dst, min(hops) as hops from reach group by src, dst order by src, dst;
+➤ src[-5,64,0]  ¦  dst[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+1  ¦  1  ¦  3  𝄀
+1  ¦  2  ¦  1  𝄀
+1  ¦  3  ¦  2  𝄀
+1  ¦  4  ¦  3  𝄀
+2  ¦  1  ¦  2  𝄀
+2  ¦  2  ¦  3  𝄀
+2  ¦  3  ¦  1  𝄀
+2  ¦  4  ¦  2  𝄀
+3  ¦  1  ¦  1  𝄀
+3  ¦  2  ¦  2  𝄀
+3  ¦  3  ¦  3  𝄀
+3  ¦  4  ¦  1  𝄀
+4  ¦  4  ¦  1  𝄀
+5  ¦  6  ¦  1
+select * from graph_table(net match p = any shortest (a where a.id in (3, 5, 7))->*(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
+➤ src[-5,64,0]  ¦  dst[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+3  ¦  1  ¦  1  𝄀
+3  ¦  2  ¦  2  𝄀
+3  ¦  3  ¦  0  𝄀
+3  ¦  4  ¦  1  𝄀
+5  ¦  5  ¦  0  𝄀
+5  ¦  6  ¦  1  𝄀
+7  ¦  7  ¦  0
+select * from graph_table(net match any shortest (a where a.name = 'd')<-[is link]-+(b) columns (b.name as name)) order by name;
+➤ name[12,16,0]  𝄀
+a  𝄀
+b  𝄀
+c  𝄀
+d
+select id, min(peer) as component from graph_table(net match any shortest (a)-*(b) columns (a.id as id, b.id as peer)) g group by id order by id;
+➤ id[-5,64,0]  ¦  component[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  1  𝄀
+4  ¦  1  𝄀
+5  ¦  5  𝄀
+6  ¦  5  𝄀
+7  ¦  7
+select * from graph_table(net match p = any shortest (a)->+(a) columns (a.id as id, path_length(p) as hops)) order by id;
+➤ id[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+1  ¦  3  𝄀
+2  ¦  3  𝄀
+3  ¦  3  𝄀
+4  ¦  1
+select * from graph_table(net match p = any shortest (a where a.id = 1)->{2,}(b) columns (b.id as dst, path_length(p) as hops)) order by dst;
+➤ dst[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+1  ¦  3  𝄀
+2  ¦  4  𝄀
+3  ¦  2  𝄀
+4  ¦  3
+select * from graph_table(net match p = any shortest (a where a.id = 1)->{,2}(b) columns (b.id as dst, path_length(p) as hops)) order by dst;
+➤ dst[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+1  ¦  0  𝄀
+2  ¦  1  𝄀
+3  ¦  2
+select * from graph_table(net match any shortest (a where a.id = 1)-[e where e.weight < 5]->*(b) columns (b.id as dst)) order by dst;
+➤ dst[-5,64,0]  𝄀
+1  𝄀
+2  𝄀
+3
+select * from graph_table(net match p = any shortest (a)->+(b) where a.id in (select max(id) from node where id < 4) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by dst;
+➤ src[-5,64,0]  ¦  dst[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+3  ¦  1  ¦  1  𝄀
+3  ¦  2  ¦  2  𝄀
+3  ¦  3  ¦  3  𝄀
+3  ¦  4  ¦  1
+select * from graph_table(net match any shortest (a where exists (select 1 from link v where v.src = a.id and v.weight = 9))->*(b) columns (a.id as src, b.id as dst)) order by dst;
+➤ src[-5,64,0]  ¦  dst[-5,64,0]  𝄀
+3  ¦  1  𝄀
+3  ¦  2  𝄀
+3  ¦  3  𝄀
+3  ¦  4
+select * from graph_table(net match p = any shortest (a where a.id = 1)->*(b), (b)->(c where c.id = 4) columns (b.id as id, path_length(p) as hops)) order by id;
+➤ id[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+3  ¦  2  𝄀
+4  ¦  3
+select * from graph_table(net match p = any shortest (a)->+(b) columns (count(*) as pairs, max(path_length(p)) as diameter));
+➤ pairs[-5,64,0]  ¦  diameter[-5,64,0]  𝄀
+14  ¦  3
+select * from graph_table(net match p = any shortest (a)->*(b) where a.name = 'b' and path_length(p) >= 2 columns (b.name as name)) order by name;
+➤ name[12,16,0]  𝄀
+a  𝄀
+d
+prepare reach from 'select * from graph_table(net match p = any shortest (a where a.name = ?)->*(b) columns (b.name as name, path_length(p) as hops)) order by name';
+set @who = 'b';
+execute reach using @who;
+➤ name[12,16,0]  ¦  hops[-5,64,0]  𝄀
+a  ¦  2  𝄀
+b  ¦  0  𝄀
+c  ¦  1  𝄀
+d  ¦  2
+set @who = 'e';
+execute reach using @who;
+➤ name[12,16,0]  ¦  hops[-5,64,0]  𝄀
+e  ¦  0  𝄀
+f  ¦  1
+deallocate prepare reach;
+create view reachable as select * from graph_table(net match p = any shortest (a)->+(b) columns (a.name as src, b.name as dst, path_length(p) as hops));
+select * from reachable where src = 'c' order by dst;
+➤ src[12,16,0]  ¦  dst[12,16,0]  ¦  hops[-5,64,0]  𝄀
+c  ¦  a  ¦  1  𝄀
+c  ¦  b  ¦  2  𝄀
+c  ¦  c  ¦  3  𝄀
+c  ¦  d  ¦  1
+create table team (id int, region varbinary(8), primary key (id, region));
+create table member (id bigint primary key, node_id bigint, team_id int, team_region varbinary(8));
+insert into team values (1, 'eu'), (1, 'us');
+insert into member values (1, 4, 1, 'eu'), (2, 6, 1, 'eu'), (3, 6, 1, 'us');
+create property graph org
+vertex tables (
+node as node key (id) label node properties (id, name),
+team as team key (id, region) label team properties (region))
+edge tables (
+link as link key (id) source key (src) references node (id) destination key (dst) references node (id) label link no properties,
+member as member key (id) source key (node_id) references node (id) destination key (team_id, team_region) references team (id, region) label member no properties);
+select * from graph_table(org match p = any shortest (a is node)->+(t is team) columns (a.name as name, t.region as region, path_length(p) as hops)) order by name, region;
+➤ name[12,16,0]  ¦  region[-3,8,0]  ¦  hops[-5,64,0]  𝄀
+a  ¦  eu  ¦  4  𝄀
+b  ¦  eu  ¦  3  𝄀
+c  ¦  eu  ¦  2  𝄀
+d  ¦  eu  ¦  1  𝄀
+e  ¦  eu  ¦  2  𝄀
+e  ¦  us  ¦  2  𝄀
+f  ¦  eu  ¦  1  𝄀
+f  ¦  us  ¦  1
+select * from graph_table(org match p = any shortest (a is node where a.name = 'a')-*(b is node) columns (b.name as name, path_length(p) as hops)) order by name;
+➤ name[12,16,0]  ¦  hops[-5,64,0]  𝄀
+a  ¦  0  𝄀
+b  ¦  1  𝄀
+c  ¦  1  𝄀
+d  ¦  2  𝄀
+e  ¦  5  𝄀
+f  ¦  4
+create table fractional (id int primary key, src double, dst double);
+insert into fractional values (1, 1, 2.125), (2, 2, 3), (3, 2.5, 1);
+create table integral (id int primary key, src double, dst double);
+insert into integral values (1, 1, 2.0), (2, 2, 3), (3, 3.0, 1);
+create property graph g_fractional
+vertex tables (node as node key (id) label node properties (id))
+edge tables (fractional as e key (id) source key (src) references node (id) destination key (dst) references node (id) label e no properties);
+create property graph g_integral
+vertex tables (node as node key (id) label node properties (id))
+edge tables (integral as e key (id) source key (src) references node (id) destination key (dst) references node (id) label e no properties);
+select * from graph_table(g_fractional match p = any shortest (a where a.id <= 3)-[is e]->*(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
+➤ src[-5,64,0]  ¦  dst[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+1  ¦  1  ¦  0  𝄀
+2  ¦  2  ¦  0  𝄀
+2  ¦  3  ¦  1  𝄀
+3  ¦  3  ¦  0
+select a, b, min(n) as hops from graph_table(g_fractional match p = (a where a.id <= 3)-[is e]->{0,3}(b) columns (a.id as a, b.id as b, path_length(p) as n)) g group by a, b order by a, b;
+➤ a[-5,64,0]  ¦  b[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+1  ¦  1  ¦  0  𝄀
+2  ¦  2  ¦  0  𝄀
+2  ¦  3  ¦  1  𝄀
+3  ¦  3  ¦  0
+select * from graph_table(g_fractional match p = any shortest (a)-[is e]-+(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
+➤ src[-5,64,0]  ¦  dst[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+2  ¦  2  ¦  2  𝄀
+2  ¦  3  ¦  1  𝄀
+3  ¦  2  ¦  1  𝄀
+3  ¦  3  ¦  2
+select * from graph_table(g_integral match p = any shortest (a)-[is e]->+(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
+➤ src[-5,64,0]  ¦  dst[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+1  ¦  1  ¦  3  𝄀
+1  ¦  2  ¦  1  𝄀
+1  ¦  3  ¦  2  𝄀
+2  ¦  1  ¦  2  𝄀
+2  ¦  2  ¦  3  𝄀
+2  ¦  3  ¦  1  𝄀
+3  ¦  1  ¦  1  𝄀
+3  ¦  2  ¦  2  𝄀
+3  ¦  3  ¦  3
+select * from graph_table(g_integral match p = any shortest (a where a.id <= 3)<-[is e]-*(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
+➤ src[-5,64,0]  ¦  dst[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+1  ¦  1  ¦  0  𝄀
+1  ¦  2  ¦  2  𝄀
+1  ¦  3  ¦  1  𝄀
+2  ¦  1  ¦  1  𝄀
+2  ¦  2  ¦  0  𝄀
+2  ¦  3  ¦  2  𝄀
+3  ¦  1  ¦  2  𝄀
+3  ¦  2  ¦  1  𝄀
+3  ¦  3  ¦  0
+create table na (id bigint primary key);
+insert into na values (1);
+create table nb (id bigint primary key);
+insert into nb values (2), (2147483647), (2147483648);
+create table narrow (id int primary key, src int, dst int);
+insert into narrow values (1, 1, 2);
+create table nbb (id int primary key, src bigint, dst bigint);
+insert into nbb values (1, 2, 2147483647), (2, 2, 2147483648);
+create property graph g_narrow
+vertex tables (na as na key (id) label na properties (id), nb as nb key (id) label nb properties (id))
+edge tables (narrow as ab key (id) source key (src) references na (id) destination key (dst) references nb (id) label e no properties,
+nbb as bb key (id) source key (src) references nb (id) destination key (dst) references nb (id) label e no properties);
+select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->+(y) columns (x.id as src, y.id as dst, path_length(p) as hops)) order by src, dst;
+➤ src[-5,64,0]  ¦  dst[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+1  ¦  2  ¦  1  𝄀
+1  ¦  2147483647  ¦  2  𝄀
+1  ¦  2147483648  ¦  2
+select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->{2,3}(y) columns (x.id as src, y.id as dst, path_length(p) as hops)) order by src, dst;
+➤ src[-5,64,0]  ¦  dst[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+1  ¦  2147483647  ¦  2  𝄀
+1  ¦  2147483648  ¦  2
+select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->*(y) columns (x.id as src, y.id as dst, path_length(p) as hops)) order by src, dst;
+➤ src[-5,64,0]  ¦  dst[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+1  ¦  1  ¦  0  𝄀
+1  ¦  2  ¦  1  𝄀
+1  ¦  2147483647  ¦  2  𝄀
+1  ¦  2147483648  ¦  2
+set @old_cte_max_recursion_depth = @@session.cte_max_recursion_depth;
+set session cte_max_recursion_depth = 1;
+select * from graph_table(net match p = any shortest (a where a.id in (1, 7))->*(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
+➤ src[-5,64,0]  ¦  dst[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+1  ¦  1  ¦  0  𝄀
+1  ¦  2  ¦  1  𝄀
+1  ¦  3  ¦  2  𝄀
+1  ¦  4  ¦  3  𝄀
+7  ¦  7  ¦  0
+select * from graph_table(net match p = any shortest (a where a.id = 1)->{10,}(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
+➤ src[-5,64,0]  ¦  dst[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+1  ¦  1  ¦  12  𝄀
+1  ¦  2  ¦  10  𝄀
+1  ¦  3  ¦  11  𝄀
+1  ¦  4  ¦  10
+with recursive r (n) as (select 1 union all select n + 1 from r where n < 3) select * from r;
+recursive level out of range
+set session cte_max_recursion_depth = @old_cte_max_recursion_depth;
+create table `any shortest 0 from node` (x int);
+insert into `any shortest 0 from node` values (7);
+create table `any shortest 0 from node 1` (x int);
+insert into `any shortest 0 from node 1` values (8);
+select count(*) as n, min(x) as x, max(y) as y from graph_table(net match any shortest (a where a.id = 1 and exists (select 1 from `any shortest 0 from node` where x = 7))->*(b) columns ((select x from `any shortest 0 from node`) as x, (select x from `ANY SHORTEST 0 FROM NODE 1`) as y)) g;
+➤ n[-5,64,0]  ¦  x[4,32,0]  ¦  y[4,32,0]  𝄀
+4  ¦  7  ¦  8
+with `any shortest 0 from node` as (select 9 as x) select count(*) as n, max(x) as x from graph_table(net match any shortest (a where a.id = 1)->*(b) columns ((select max(z) from graph_table(net match (u) where exists (select 1 from `any shortest 0 from node` where x = 9) columns (u.id as z)) q) as x)) g;
+➤ n[-5,64,0]  ¦  x[-5,64,0]  𝄀
+4  ¦  7
+drop table `any shortest 0 from node`;
+drop table `any shortest 0 from node 1`;
+select count(*) from graph_table(net match any shortest (a where a.id = 1)->*(b) columns ((select x from `any shortest 0 from node`) as x)) g;
+SQL parser error: table "any shortest 0 from node" does not exist
+select * from graph_table(net match p = any shortest (a)->+(b), q = any shortest (c)->+(d) where a.id = 1 and c.id = 5 and 2 > 1 and b.id <> 3 columns (b.id as b, d.id as d, path_length(p) as hops)) order by b, d;
+➤ b[-5,64,0]  ¦  d[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+1  ¦  6  ¦  3  𝄀
+2  ¦  6  ¦  1  𝄀
+4  ¦  6  ¦  3
+select * from graph_table(net match p = any shortest (a)->+(b), q = any shortest (c)->+(d) where a.id = 1 and c.id = 5 and 1 = 0 columns (b.id as b, d.id as d)) order by b, d;
+➤ b[-5,64,0]  ¦  d[-5,64,0]
+select * from graph_table(net match p = any shortest (a)->+(b), q = any shortest (c)->+(d) where a.id = 1 and rand() < 2 and c.id = 5 columns (b.id as b, d.id as d)) order by b, d;
+➤ b[-5,64,0]  ¦  d[-5,64,0]  𝄀
+1  ¦  6  𝄀
+2  ¦  6  𝄀
+3  ¦  6  𝄀
+4  ¦  6
+select * from graph_table(net match any shortest ()->+(b) where 2 > 1 and b.id > 5 columns (b.id as b)) order by b;
+➤ b[-5,64,0]  𝄀
+6
+select count(*) from graph_table(net match any shortest (a)->*(b) where 1 = 0 and a.id + 9223372036854775807 > 0 columns (a.id as x)) g;
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from graph_table(net match any shortest (a)->*(b) where null and a.id + 9223372036854775807 > 0 columns (a.id as x)) g;
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from graph_table(net match any shortest (a)->*(b) where rand() < 0 and (a.id + 9223372036854775807 > 0 or rand() < 0) columns (a.id as x)) g;
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from graph_table(net match any shortest (a)->*(b) where a.id + 9223372036854775807 > 0 and 1 = 0 columns (a.id as x)) g;
+➤ count(*)[-5,64,0]  𝄀
+0
+select * from graph_table(net match (a)->(b) where ((a.id > 1 and a.id < 5) and (b.id > 1 and b.id < 9)) and (a.name <> 'x' and 2 > 1) columns (a.id as a, b.id as b)) order by a, b;
+➤ a[-5,64,0]  ¦  b[-5,64,0]  𝄀
+2  ¦  3  𝄀
+3  ¦  4  𝄀
+4  ¦  4
+select * from graph_table(net match any shortest (a)->(b) columns (b.id as id));
+not supported: GRAPH_TABLE ANY SHORTEST over anything but one quantified edge pattern
+select * from graph_table(net match any shortest (a)->*(b)->(c) columns (c.id as id));
+not supported: GRAPH_TABLE ANY SHORTEST over anything but one quantified edge pattern
+select * from graph_table(net match any shortest (a)->{11,}(b) columns (b.id as id));
+not supported: GRAPH_TABLE quantifier {11,}: the lower bound must be at most 10 in ANY SHORTEST
+select * from graph_table(net match any shortest (a)->{11,20}(b) columns (b.id as id));
+not supported: GRAPH_TABLE quantifier {11,20}: the lower bound must be at most 10 in ANY SHORTEST
+select * from graph_table(net match any longest (a)->*(b) columns (b.id as id));
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. expected SHORTEST after ANY in a graph path pattern at line 1 column 47 near " longest (a)->*(b) columns (b.id as id));";
+select * from graph_table(net match (a)->*(b) columns (b.id as id));
+not supported: GRAPH_TABLE quantifier * without an upper bound needs ANY SHORTEST: a cycle has infinitely many walks
+drop database pgq_shortest;

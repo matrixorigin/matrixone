@@ -34,6 +34,19 @@ func (n *graphPropertyNull) Accept(v tree.Visitor) (tree.Expr, bool) {
 	return v.Exit(node)
 }
 
+// graphKeyColumn is a column that holds the key of a vertex in another type. It
+// binds to the column converted to the type of the vertex key, so that a row of
+// a search has the type of the vertex key whichever edge reached the vertex.
+type graphKeyColumn struct {
+	*tree.UnresolvedName
+	typ Type
+}
+
+func (n *graphKeyColumn) Accept(v tree.Visitor) (tree.Expr, bool) {
+	node, _ := v.Enter(n)
+	return v.Exit(node)
+}
+
 func (t *GraphElementTable) matchesLabels(labels []*tree.CStr) bool {
 	if len(labels) == 0 {
 		return true

@@ -30,9 +30,10 @@ type GraphTable struct {
 
 // GraphPath is one path pattern: a starting vertex and its hops in written order.
 type GraphPath struct {
-	Variable *CStr // path variable in "p = (...)"
-	Source   GraphElement
-	Hops     []GraphHop
+	Variable    *CStr // path variable in "p = (...)"
+	AnyShortest bool  // ANY SHORTEST: one shortest path per pair of ends
+	Source      GraphElement
+	Hops        []GraphHop
 }
 
 type GraphDirection uint8
@@ -132,6 +133,9 @@ func (p GraphPath) Format(ctx *FmtCtx) {
 	if p.Variable != nil {
 		ctx.WriteIdentifier(Identifier(p.Variable.Origin()))
 		ctx.WriteString(" = ")
+	}
+	if p.AnyShortest {
+		ctx.WriteString("any shortest ")
 	}
 	ctx.WriteByte('(')
 	p.Source.Format(ctx)

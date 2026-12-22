@@ -80,6 +80,10 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		expr = makePlan2NullConstExprWithType()
 		expr.Typ = exprImpl.typ
 		expr.Typ.NotNullable = false
+	case *graphKeyColumn:
+		if expr, err = b.impl.BindExpr(exprImpl.UnresolvedName, depth, isRoot); err == nil && !isSameColumnType(expr.Typ, exprImpl.typ) {
+			expr, err = appendCastBeforeExpr(b.GetContext(), expr, exprImpl.typ)
+		}
 	case *tree.NumVal:
 		expr, err = b.bindNumVal(exprImpl, b.numValDefaultBindType(exprImpl))
 	case *tree.TimeUnitExpr:
@@ -5298,7 +5302,10 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 	if rewriteErr != nil {
 		return nil, rewriteErr
 	}
-	args = rewrittenArgs
+	args, rewriteErr = b.castStringPeerOfMySQLSpecialType(name, rewrittenArgs)
+	if rewriteErr != nil {
+		return nil, rewriteErr
+	}
 	var numericInLeft *Expr
 	if b.ctx != nil {
 		if isMixedNumericInList(name, args) {

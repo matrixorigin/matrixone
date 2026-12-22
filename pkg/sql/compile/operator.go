@@ -465,7 +465,9 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.SetInfo(&info)
 		return op
 	case vm.MergeCTE:
-		op := mergecte.NewArgument()
+		t := sourceOp.(*mergecte.MergeCTE)
+		op := mergecte.NewArgument().WithNodeCnt(t.NodeCnt).WithDistinct(t.Distinct).WithDedupKeys(t.DedupKeys).
+			WithWorkers(t.Workers)
 		op.SetInfo(&info)
 		return op
 	case vm.TableFunction:
@@ -687,6 +689,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.LocalDomainProbes = t.LocalDomainProbes
 		op.ReadPolicy = t.ReadPolicy
 		op.PreferSmallExtentReads = t.PreferSmallExtentReads
+		op.DictOutput = t.DictOutput
 		op.SetInfo(&info)
 		return op
 	case vm.ValueScan:

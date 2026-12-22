@@ -954,10 +954,11 @@ func analyzeValueWidth(typ types.Type, raw []byte, isNull bool) uint64 {
 	return width
 }
 
-// A block-cluster sample is not a uniform row sample. Distribute the budget
-// across the entire selected schema before splitting it into column passes.
+// Distribute the budget across the entire selected schema before splitting it
+// into column passes. A sample of the blocks is kept too, marked as such: it is
+// not a uniform sample of the rows.
 func analyzeByteRangeSlots(columns []*plan.ColDef, blocks analyzestats.Fraction) int {
-	if blocks.Denominator == 0 || blocks.Numerator != blocks.Denominator {
+	if blocks.Denominator == 0 {
 		return 0
 	}
 	eligible := 0
@@ -1011,6 +1012,7 @@ func finalizeAnalyzeColumns(
 			d.CollationVersion = state.column.Typ.CollationVersion
 			d.ColumnSeqnum = uint32(state.column.Seqnum)
 			d.TableVersion = state.tableVersion
+			d.BlockSample = blockSample.Numerator != blockSample.Denominator
 			if stats.ByteRangeMap == nil {
 				stats.ByteRangeMap = make(map[string]*pbstats.ByteRangeDistribution)
 			}

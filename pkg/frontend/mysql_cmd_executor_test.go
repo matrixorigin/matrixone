@@ -5902,6 +5902,7 @@ func TestRefreshStatementScopedSessionInfo(t *testing.T) {
 	ses.SetTenantInfo(killTestIdentity("sys", 0, "root", 0, "moadmin"))
 	refreshStatementScopedSessionInfo(ses, proc)
 	require.Equal(t, "sys", proc.Base.SessionInfo.Account)
+	require.Same(t, ses.GetTimeZone(), proc.Base.SessionInfo.TimeZone)
 	require.Equal(t, "root", proc.Base.SessionInfo.User)
 	require.Equal(t, "moadmin", proc.Base.SessionInfo.Role)
 	// Statements within one request reuse proc, including prepared EXECUTE.
@@ -5918,8 +5919,11 @@ func TestRefreshStatementScopedSessionInfo(t *testing.T) {
 	require.Empty(t, proc.Base.SessionInfo.Role)
 
 	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "ANSI_QUOTES"))
+	updatedTimeZone := time.FixedZone("UTC+8", 8*60*60)
+	ses.timeZone = updatedTimeZone
 	refreshStatementScopedSessionInfo(ses, proc)
 	require.False(t, proc.Base.SessionInfo.MatrixOneNativeMode)
+	require.Same(t, updatedTimeZone, proc.Base.SessionInfo.TimeZone)
 	require.Equal(t, uint64(1), proc.Base.SessionInfo.AutoIncrementIncrement)
 	require.Equal(t, uint64(1), proc.Base.SessionInfo.AutoIncrementOffset)
 
@@ -7732,6 +7736,50 @@ func Test_statement_type(t *testing.T) {
 		convey.So(NeedToBeCommittedInActiveTransaction(&tree.CreateAccount{}), convey.ShouldBeTrue)
 		convey.So(NeedToBeCommittedInActiveTransaction(nil), convey.ShouldBeFalse)
 	})
+}
+
+func TestAlterTableRenameAdmissionRollsBackNewTxn(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	ses := newTestSession(t, ctrl)
+	defer ses.Close()
+	require.NoError(t, ses.SetSessionSysVar(ctx, "autocommit", int64(0)))
+	require.NoError(t, ses.SetSessionSysVar(ctx, "mo_rollback_txn_on_error", int64(0)))
+	ses.SetDatabaseName("mo_catalog")
+
+	op := newTestTxnOp()
+	op.meta = txn.TxnMeta{ID: []byte{1, 2, 3, 4}, Status: txn.TxnStatus_Active}
+	client := mock_frontend.NewMockTxnClient(ctrl)
+	client.EXPECT().New(gomock.Any(), gomock.Any(), gomock.Any()).Return(op, nil)
+	pu := getPu(ses.GetService())
+	previous := pu.TxnClient
+	defer func() { pu.TxnClient = previous }()
+	pu.TxnClient = client
+	storage := mock_frontend.NewMockEngine(ctrl)
+	storage.EXPECT().New(gomock.Any(), op).Return(nil)
+	storage.EXPECT().Hints().Return(engine.Hints{CommitOrRollbackTimeout: time.Second}).AnyTimes()
+	handler := ses.GetTxnHandler()
+	handler.storage = storage
+	handler.initAutocommit(false)
+	require.False(t, handler.InActiveTxn())
+
+	sql := "alter table rn rename to rn2"
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	execCtx := &ExecCtx{
+		reqCtx: ctx, stmt: stmt, ses: ses, proc: ses.GetProc(),
+		input: &UserInput{sql: sql}, sqlOfStmt: sql,
+	}
+	ses.GetTxnCompileCtx().SetExecCtx(execCtx)
+	execCtx.txnOpt.activeTxnAtStartKnown = true
+	require.NoError(t, handler.Create(execCtx))
+	require.True(t, handler.InActiveTxn())
+	err = finishTxnFunc(ses, compile.ErrSequenceRenameInTxn, execCtx)
+	require.ErrorIs(t, err, compile.ErrSequenceRenameInTxn)
+	require.Equal(t, 1, op.rollbackCalls)
+	require.False(t, handler.InActiveTxn())
+	require.Nil(t, handler.GetTxn())
 }
 
 func TestLockTablesSessionState(t *testing.T) {

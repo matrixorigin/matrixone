@@ -95,20 +95,21 @@ func (p *graphPatternPlanner) planExprs(ctx context.Context) error {
 	plan := &graphExprPlan{names: names}
 	p.exprs = plan
 	elements := p.graphElements()
+	if err := p.placeStartFilters(ctx); err != nil {
+		return err
+	}
 	predicates := make([]tree.Expr, len(elements)+1)
 	for i, el := range elements {
-		if el.Where != nil {
+		if el.Where != nil && !p.startFilters[i].moved {
 			predicates[i] = el.Where.Expr
 		}
 	}
-	if g.Where != nil {
-		predicates[len(elements)] = g.Where.Expr
-	}
+	predicates[len(elements)] = p.where
 
 	// The probe leaves references unresolved: it rejects unsupported
 	// constructs by name and records names that generated tables and columns
 	// must avoid when binding subqueries.
-	probe := graphExprRewriter{ctx: ctx, variables: p.domains, values: graphProbeValues{ctx: ctx, paths: p.paths}, reserved: make(map[string]bool)}
+	probe := graphExprRewriter{ctx: ctx, variables: p.domains, values: graphProbeValues{ctx: ctx, paths: p.paths}, reserved: make(map[string]bool), aliases: make(map[string]bool)}
 	plan.deferPredicate = make([]bool, len(predicates))
 	for i, e := range predicates {
 		if e == nil {
