@@ -3957,7 +3957,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		ctx.aliasMap[name] = &aliasItem{idx: int32(i)}
 		ctx.aliasFrequency[name]++
 	}
-	if groupingOrderResolve != nil {
+	if groupingOrderResolve != nil && !distinct {
 		// The branch distinguishes explicit aliases from display headings and
 		// records their positions after star expansion. Preserve that precedence
 		// and frequency while exposing only references to materialized values.
@@ -4041,6 +4041,22 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		// ORDER BY so ordinary expressions use the same projected-column-only
 		// rules as a non-rewritten SELECT DISTINCT.
 		ctx.isDistinct = distinct
+		if groupingOrderResolve != nil && distinct {
+			// The branch's direct-column lookup uses AST keys that retain the
+			// original identifier spelling. Build comparison-name keys for
+			// rebinding ORDER BY against the visible projection.
+			branchCtx := subCtxList[0]
+			columns := make(map[string]int32, len(branchCtx.projectColByAst))
+			for _, field := range branchCtx.projectByAst {
+				if pos, ok := branchCtx.projectColByAst[windowExprAstKey(field.ast)]; ok && pos == field.pos {
+					key := windowExprAstKey(normalizeOrderExprIdentifiers(field.ast))
+					if _, exists := columns[key]; !exists {
+						columns[key] = pos
+					}
+				}
+			}
+			branchCtx.projectColByAst = columns
+		}
 		orderBinder := NewOrderBinder(projectionBinder, nil)
 		orderBys = make([]*plan.OrderBySpec, 0, len(astOrderBy))
 
@@ -4139,6 +4155,34 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				)
 				if bindErr != nil {
 					return 0, bindErr
+				}
+			case groupingOrderResolve != nil && distinct:
+				// Bind ordinary DISTINCT sort keys with the original source scope.
+				// The UNION headings alone cannot distinguish explicit aliases
+				// from source columns, including source columns omitted from the
+				// select list. OrderBinder enforces the original clause precedence.
+				branchCtx := subCtxList[0]
+				branchProjectionBinder := NewProjectionBinder(builder, branchCtx, NewHavingBinder(builder, branchCtx))
+				branchOrderBinder := NewOrderBinder(branchProjectionBinder, nil)
+				branchOrderBinder.visibleProjects = resultLen
+				expr, err = branchOrderBinder.BindExpr(normalizeOrderExprIdentifiers(order.Expr))
+				if err != nil {
+					return 0, err
+				}
+				// The bound expression reads materialized branch projections.
+				// Keep scalar operations intact and redirect only those references
+				// to the corresponding visible UNION outputs.
+				err = visitPlanExprTree(expr, func(e *plan.Expr) error {
+					if col := e.GetCol(); col != nil {
+						if col.RelPos != branchCtx.projectTag || col.ColPos < 0 || int(col.ColPos) >= resultLen {
+							return moerr.NewInternalError(builder.GetContext(), "DISTINCT grouping order expression escaped visible projection")
+						}
+						*e = *GetColExpr(ctx.projects[col.ColPos].Typ, ctx.projectTag, col.ColPos)
+					}
+					return nil
+				})
+				if err != nil {
+					return 0, err
 				}
 			default:
 				// On the grouping-set path a positional ORDER BY may only address
@@ -8048,7 +8092,7 @@ type groupingSetOrderResolution struct {
 	// bindDistinct[i] is true when a DISTINCT grouping-related ORDER BY entry
 	// must be resolved after the first generated grouping-set branch is fully
 	// bound. Binding there preserves source relation identity and normal
-	// AliasBeforeColumn semantics; textual pre-binding comparison cannot safely
+	// DISTINCT source-column precedence; textual pre-binding comparison cannot safely
 	// distinguish same-named columns from different self-join inputs.
 	bindDistinct []bool
 }
@@ -8225,11 +8269,12 @@ func prepareGroupingSetOrderByProjects(
 			continue
 		}
 
-		rootExpr := order.Expr
 		if distinct {
-			rootExpr = unwrapParenExpr(rootExpr)
+			resolve.bindDistinct[i] = containsGroupingFunction(order.Expr)
+			continue
 		}
-		if name, ok := rootExpr.(*tree.UnresolvedName); ok && !name.Star && name.NumParts == 1 {
+
+		if name, ok := order.Expr.(*tree.UnresolvedName); ok && !name.Star && name.NumParts == 1 {
 			for _, item := range selectList {
 				if item.As != nil && !item.As.Empty() && item.As.Compare() == name.ColName() {
 					// Let the branch detect ambiguity among explicit aliases and
@@ -8243,13 +8288,6 @@ func prepareGroupingSetOrderByProjects(
 				continue
 			}
 		}
-		if distinct {
-			if containsGroupingFunction(order.Expr) {
-				resolve.bindDistinct[i] = true
-			}
-			continue
-		}
-
 		if !containsGroupingFunction(order.Expr) {
 			matchedSelectExpr, matchesSelect, forceHidden, matchErr := groupingSetOrderMatchesSelectExpr(builder, selectList, order.Expr, aliasCalls)
 			if matchErr != nil {
@@ -8352,27 +8390,27 @@ func orderExprEqual(left, right tree.Expr) bool {
 	if reflect.DeepEqual(left, right) {
 		return true
 	}
-	normalizeIdentifiers := func(expr tree.Expr) tree.Expr {
-		normalized := cloneTreeExpr(expr)
-		walkGroupingSetOrderByExpr(normalized, func(node tree.Expr) bool {
-			if fn, ok := node.(*tree.FuncExpr); ok && fn.FuncName != nil {
-				fn.FuncName = tree.NewCStr(fn.FuncName.Compare(), 0)
-			}
-			name, ok := node.(*tree.UnresolvedName)
-			if !ok {
-				return true
-			}
-			for i := 0; i < name.NumParts; i++ {
-				if name.CStrParts[i] != nil {
-					name.CStrParts[i] = tree.NewCStr(name.CStrParts[i].Compare(), 0)
-				}
-			}
-			return true
-		})
-		return normalized
-	}
+	return reflect.DeepEqual(normalizeOrderExprIdentifiers(left), normalizeOrderExprIdentifiers(right))
+}
 
-	return reflect.DeepEqual(normalizeIdentifiers(left), normalizeIdentifiers(right))
+func normalizeOrderExprIdentifiers(expr tree.Expr) tree.Expr {
+	normalized := cloneTreeExpr(expr)
+	walkGroupingSetOrderByExpr(normalized, func(node tree.Expr) bool {
+		if fn, ok := node.(*tree.FuncExpr); ok && fn.FuncName != nil {
+			fn.FuncName = tree.NewCStr(fn.FuncName.Compare(), 0)
+		}
+		name, ok := node.(*tree.UnresolvedName)
+		if !ok {
+			return true
+		}
+		for i := 0; i < name.NumParts; i++ {
+			if name.CStrParts[i] != nil {
+				name.CStrParts[i] = tree.NewCStr(name.CStrParts[i].Compare(), 0)
+			}
+		}
+		return true
+	})
+	return normalized
 }
 
 func groupingSetOrderNeedsHiddenProject(selectList tree.SelectExprs, astExpr tree.Expr) bool {

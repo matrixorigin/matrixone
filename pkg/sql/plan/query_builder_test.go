@@ -6545,6 +6545,108 @@ func TestGroupConcatGroupingSetOrderMaterializedAliasPrecedence(t *testing.T) {
 	requireGroupingSetMaterializedOrder(t, p.GetQuery(), 1, 2, 0, 0)
 }
 
+func TestGroupConcatGroupingSetDistinctSourcePrecedence(t *testing.T) {
+	for _, alias := range []string{"K", "`K`"} {
+		for _, ref := range []string{"k", "K"} {
+			for _, tc := range []struct {
+				name     string
+				distinct string
+				pos      int32
+			}{
+				{name: "ordinary", pos: 0},
+				{name: "distinct", distinct: "DISTINCT ", pos: 1},
+			} {
+				t.Run(tc.name+"/"+alias+"/"+ref, func(t *testing.T) {
+					p, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+						"SELECT "+tc.distinct+"LENGTH(GROUP_CONCAT(v)) AS "+alias+", t.k "+
+							"FROM t GROUP BY t.k WITH ROLLUP ORDER BY "+ref+" + 1")
+					require.NoError(t, err)
+					require.Equal(t, []string{"K", "k"}, p.GetQuery().Headings)
+					requireGroupingSetMaterializedOrder(t, p.GetQuery(), 1, 0, 0, tc.pos)
+				})
+			}
+		}
+	}
+
+	// The source column retains precedence even when its visible heading is
+	// an alias or the colliding explicit alias is itself ambiguous.
+	for _, tc := range []struct {
+		name      string
+		selectSQL string
+		groupBy   string
+		headings  []string
+		perBranch int
+	}{
+		{"renamed mixed-case source", "LENGTH(GROUP_CONCAT(v)) AS K, t.K AS source_k", "t.K", []string{"K", "source_k"}, 1},
+		{"duplicate aliases", "LENGTH(GROUP_CONCAT(v)) AS K, t.k, LENGTH(GROUP_CONCAT(v)) + 1 AS k", "t.k", []string{"K", "k", "k"}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+				"SELECT DISTINCT "+tc.selectSQL+" FROM t GROUP BY "+tc.groupBy+" WITH ROLLUP ORDER BY k + 1")
+			require.NoError(t, err)
+			require.Equal(t, tc.headings, p.GetQuery().Headings)
+			requireGroupingSetMaterializedOrder(t, p.GetQuery(), tc.perBranch, 0, 0, 1)
+		})
+	}
+
+	for _, groupBy := range []string{"GROUP BY t.k", "GROUP BY t.k WITH ROLLUP"} {
+		t.Run(groupBy, func(t *testing.T) {
+			_, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+				"SELECT DISTINCT LENGTH(GROUP_CONCAT(v)) AS K FROM t "+groupBy+" ORDER BY k + 1")
+			require.ErrorContains(t, err, "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
+
+			p, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+				"SELECT DISTINCT LENGTH(GROUP_CONCAT(v)) AS K FROM t "+groupBy+" ORDER BY k")
+			require.NoError(t, err)
+			require.EqualValues(t, 0, firstSortColPos(t, p))
+
+			// An expression that exactly matches a visible projection remains
+			// orderable even when its input column is not directly selected.
+			p, err = runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+				"SELECT DISTINCT LENGTH(GROUP_CONCAT(v)) AS K, t.k + 1 AS score FROM t "+groupBy+" ORDER BY k + 1")
+			require.NoError(t, err)
+			require.EqualValues(t, 1, firstSortColPos(t, p))
+
+			for _, orderBy := range []string{"g", "G + 1"} {
+				_, err = runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+					"SELECT DISTINCT LENGTH(GROUP_CONCAT(v)) AS G, LENGTH(GROUP_CONCAT(v)) + 1 AS g "+
+						"FROM t "+groupBy+" ORDER BY "+orderBy)
+				require.ErrorContains(t, err, "Column 'g' in order clause is ambiguous")
+			}
+		})
+	}
+
+	// GROUPING-containing order expressions retain their source identity and
+	// can reuse an exact visible expression, but must reject unselected inputs.
+	p, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+		"SELECT DISTINCT LENGTH(GROUP_CONCAT(v)) AS K, GROUPING(k) + k FROM t "+
+			"GROUP BY t.k WITH ROLLUP ORDER BY GROUPING(k) + k")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, firstSortColPos(t, p))
+	_, err = runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+		"SELECT DISTINCT LENGTH(GROUP_CONCAT(v)) AS K, GROUPING(k) FROM t "+
+			"GROUP BY t.k WITH ROLLUP ORDER BY GROUPING(k) + k")
+	require.ErrorContains(t, err, "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
+
+	for _, tc := range []struct {
+		alias, heading, ref string
+	}{
+		{alias: "G", heading: "G", ref: "g"},
+		{alias: "G", heading: "G", ref: "G"},
+		{alias: "`My_G`", heading: "My_G", ref: "MY_G"},
+		{alias: "`My_G`", heading: "My_G", ref: "`My_G`"},
+	} {
+		t.Run("volatile/"+tc.ref, func(t *testing.T) {
+			p, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+				"SELECT DISTINCT LENGTH(GROUP_CONCAT(v)) + RAND() AS "+tc.alias+
+					" FROM t GROUP BY t.k WITH ROLLUP ORDER BY "+tc.ref+" + 1")
+			require.NoError(t, err)
+			require.Equal(t, []string{tc.heading}, p.GetQuery().Headings)
+			requireGroupingSetMaterializedOrder(t, p.GetQuery(), 1, 2, 0, 0)
+		})
+	}
+}
+
 func requireGroupingSetMaterializedOrder(t *testing.T, query *plan.Query, perBranch, wantRand, keyIndex int, wantPos int32) {
 	t.Helper()
 	requireGroupConcatGroupingSetCalls(t, query, perBranch)
