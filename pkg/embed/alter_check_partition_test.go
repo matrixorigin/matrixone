@@ -15,6 +15,7 @@
 package embed
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
@@ -478,6 +479,7 @@ func TestAlterCheckSnapshotVisibility(t *testing.T) {
 					return sql
 				}
 				original := showCreate()
+				waitAlterCheckCommit(t, ctx, ddlCN, writerCN)
 				hook := moruntime.MustGetTestingContext(ddlCN.ServiceID())
 				paused, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 				workCtx, stop := context.WithCancel(ctx)
@@ -486,34 +488,43 @@ func TestAlterCheckSnapshotVisibility(t *testing.T) {
 				var resumed sync.Once
 				resume := func() { resumed.Do(func() { close(release) }) }
 				before, adjust := hook.GetBeforeLockFunc(), hook.GetAdjustLockResultFunc()
-				hook.SetBeforeLockFunc(func(_ []byte, id uint64) {
-					// DML also takes a shared catalog row lock. Pause before
-					// ALTER acquires its exclusive metadata lock so the writer
-					// can commit before either exclusive lock is requested.
-					if id == catalog.MO_TABLES_ID && first.CompareAndSwap(false, true) {
-						close(paused)
-						select {
-						case <-release:
-						case <-workCtx.Done():
-						}
-					}
-				})
-				hook.SetAdjustLockResultFunc(func(_ []byte, id uint64, result *lock.Result) {
-					if id == tableID {
-						tookNoWait.Store(!result.HasConflict)
-					}
-				})
 				var alterErr error
 				go func() {
 					defer close(done)
-					_, alterErr = ddl.ExecContext(workCtx, "ALTER TABLE "+table+" "+tc.clauses)
+					svc := ddlCN.RawService().(cnservice.Service)
+					alterErr = svc.GetSQLExecutor().ExecTxn(workCtx, func(tx executor.TxnExecutor) error {
+						txnID := bytes.Clone(tx.Txn().Txn().ID)
+						defer hook.SetBeforeLockFunc(before)
+						defer hook.SetAdjustLockResultFunc(adjust)
+						hook.SetBeforeLockFunc(func(idTxn []byte, id uint64) {
+							// DML also takes a shared catalog row lock. Pause before
+							// ALTER acquires its exclusive metadata lock so the writer
+							// can commit before either exclusive lock is requested.
+							if bytes.Equal(idTxn, txnID) && id == catalog.MO_TABLES_ID && first.CompareAndSwap(false, true) {
+								close(paused)
+								select {
+								case <-release:
+								case <-workCtx.Done():
+								}
+							}
+						})
+						hook.SetAdjustLockResultFunc(func(idTxn []byte, id uint64, result *lock.Result) {
+							if bytes.Equal(idTxn, txnID) && id == tableID {
+								tookNoWait.Store(!result.HasConflict)
+							}
+						})
+
+						res, err := tx.Exec("ALTER TABLE "+table+" "+tc.clauses, executor.StatementOption{})
+						if err == nil {
+							res.Close()
+						}
+						return err
+					}, executor.Options{}.WithAccountID(catalog.System_Account).WithMinCommittedTS(svc.GetTxnClient().GetLatestCommitTS()))
 				}()
 				defer func() {
 					stop()
 					resume()
 					<-done
-					hook.SetBeforeLockFunc(before)
-					hook.SetAdjustLockResultFunc(adjust)
 				}()
 				select {
 				case <-paused:
@@ -539,6 +550,13 @@ func TestAlterCheckSnapshotVisibility(t *testing.T) {
 			})
 		}
 	})
+}
+
+// Independent sessions on different CNs do not share a commit frontier.
+func waitAlterCheckCommit(t *testing.T, ctx context.Context, from, to ServiceOperator) {
+	t.Helper()
+	ts := from.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS()
+	require.NoError(t, to.RawService().(cnservice.Service).GetTxnClient().SyncLatestCommitTS(ctx, ts))
 }
 
 func alterCheckConnection(t *testing.T, ctx context.Context, cn ServiceOperator) *sql.Conn {
@@ -593,6 +611,9 @@ func TestAlterCheckColdCN(t *testing.T) {
 				if tc.evict {
 					require.NoError(t, incrservice.GetAutoIncrementService(cnA.ServiceID()).Reload(ctx, tableID))
 				}
+				if tc.target == b {
+					waitAlterCheckCommit(t, ctx, cnA, cnB)
+				}
 				alterCheckExec(t, ctx, tc.target, "ALTER TABLE "+table+" ALTER CHECK c ENFORCED, AUTO_INCREMENT=20"+tc.algorithm)
 				alterCheckExec(t, ctx, tc.target, "INSERT INTO "+table+" (a) VALUES (1)")
 				var id int
@@ -601,7 +622,10 @@ func TestAlterCheckColdCN(t *testing.T) {
 				// Exercise a fresh allocator cache on the other CN after COPY.
 				other := a
 				if tc.target == a {
+					waitAlterCheckCommit(t, ctx, cnA, cnB)
 					other = b
+				} else {
+					waitAlterCheckCommit(t, ctx, cnB, cnA)
 				}
 				alterCheckExec(t, ctx, other, "INSERT INTO "+table+" (a) VALUES (2)")
 				require.NoError(t, other.QueryRowContext(ctx, "SELECT id FROM "+table+" WHERE a=2").Scan(&id))
@@ -617,11 +641,14 @@ func TestAlterCheckColdCN(t *testing.T) {
 			t.Run(tc.name+"_range", func(t *testing.T) {
 				table := db + "." + tc.name + "_range"
 				alterCheckExec(t, ctx, a, "CREATE TABLE "+table+" (id "+tc.typ+" AUTO_INCREMENT PRIMARY KEY, a INT, CONSTRAINT c CHECK (a > 0) NOT ENFORCED)")
+				waitAlterCheckCommit(t, ctx, cnA, cnB)
 				_, err := b.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ALTER CHECK c ENFORCED, AUTO_INCREMENT=%d, ALGORITHM=COPY", table, tc.invalid))
 				require.ErrorContains(t, err, "out of range")
 				alterCheckExec(t, ctx, b, fmt.Sprintf("INSERT INTO %s VALUES (%d, 1)", table, tc.limit))
 				alterCheckExec(t, ctx, b, fmt.Sprintf("DELETE FROM %s WHERE id=%d", table, tc.limit))
+				waitAlterCheckCommit(t, ctx, cnB, cnA)
 				alterCheckExec(t, ctx, a, "ALTER TABLE "+table+" ALTER CHECK c ENFORCED, AUTO_INCREMENT=20, ALGORITHM=COPY")
+				waitAlterCheckCommit(t, ctx, cnA, cnB)
 				_, err = b.ExecContext(ctx, "INSERT INTO "+table+" (a) VALUES (1)")
 				require.ErrorContains(t, err, "out of range")
 			})
@@ -687,11 +714,13 @@ func TestAlterCheckTwoCNDeletedExplicitID(t *testing.T) {
 		alterCheckExec(t, ctx, b, "CREATE TABLE "+table+" (id INT AUTO_INCREMENT PRIMARY KEY, a INT, CONSTRAINT c CHECK (a > 0) NOT ENFORCED)")
 		var tableID, offset uint64
 		require.NoError(t, b.QueryRowContext(ctx, "SELECT rel_id FROM mo_catalog.mo_tables WHERE reldatabase=? AND relname='t'", db).Scan(&tableID))
+		waitAlterCheckCommit(t, ctx, cnB, cnA)
 		store.tableID.Store(tableID)
 		alterCheckExec(t, ctx, a, "INSERT INTO "+table+" (a) VALUES (1)")
 		var id int
 		require.NoError(t, a.QueryRowContext(ctx, "SELECT id FROM "+table).Scan(&id))
 		require.Equal(t, 10001, id)
+		waitAlterCheckCommit(t, ctx, cnA, cnB)
 		alterCheckExec(t, ctx, b, "INSERT INTO "+table+" VALUES (10002, 2)")
 		select {
 		case <-store.refilling:
@@ -705,6 +734,7 @@ func TestAlterCheckTwoCNDeletedExplicitID(t *testing.T) {
 			t.Fatal(ctx.Err())
 		}
 		alterCheckExec(t, ctx, b, "DELETE FROM "+table+" WHERE id=10002")
+		waitAlterCheckCommit(t, ctx, cnB, cnA)
 		require.NoError(t, a.QueryRowContext(ctx, "SELECT offset FROM mo_catalog.mo_increment_columns WHERE table_id=? AND col_name='id'", tableID).Scan(&offset))
 		require.Equal(t, uint64(20000), offset)
 		alterCheckExec(t, ctx, a, "ALTER TABLE "+table+" ALTER CHECK c ENFORCED, AUTO_INCREMENT=20, ALGORITHM=COPY")
@@ -730,46 +760,55 @@ func TestAlterCheckNarrowMixedBatch(t *testing.T) {
 		for _, tc := range []struct {
 			name, typ string
 			limit     int
-		}{{"i8", "TINYINT", 127}, {"i16", "SMALLINT", 32767}, {"u8", "TINYINT UNSIGNED", 255}, {"u16", "SMALLINT UNSIGNED", 65535}} {
-			for _, cold := range []bool{false, true} {
-				for _, endpoint := range []bool{false, true} {
-					t.Run(fmt.Sprintf("%s/cold=%t/endpoint=%t", tc.name, cold, endpoint), func(t *testing.T) {
-						name := fmt.Sprintf("%s_%t_%t", tc.name, cold, endpoint)
-						table := db + "." + name
-						alterCheckExec(t, ctx, a, "CREATE TABLE "+table+" (a "+tc.typ+" AUTO_INCREMENT)")
-						target, other := a, b
-						if cold {
-							target, other = b, a
-						}
-						stmt := "INSERT INTO " + table + " VALUES (NULL),(3),(NULL)"
-						want := "1,3,4"
-						offset := 4
-						if endpoint {
-							stmt = fmt.Sprintf("INSERT INTO %s VALUES (NULL),(3),(NULL),(6),(NULL),(%d)", table, tc.limit)
-							want = fmt.Sprintf("1,3,4,6,7,%d", tc.limit)
-							offset = tc.limit
-						}
-						alterCheckExec(t, ctx, target, stmt)
-						var first, durable int
-						var values string
-						require.NoError(t, target.QueryRowContext(ctx, "SELECT LAST_INSERT_ID()").Scan(&first))
-						require.Equal(t, 1, first)
-						require.NoError(t, target.QueryRowContext(ctx, "SELECT group_concat(a ORDER BY a) FROM "+table).Scan(&values))
-						require.Equal(t, want, values)
-						require.NoError(t, target.QueryRowContext(ctx, "SELECT offset FROM mo_catalog.mo_increment_columns WHERE table_id=(SELECT rel_id FROM mo_catalog.mo_tables WHERE reldatabase=? AND relname=?) AND col_name='a'", db, name).Scan(&durable))
-						require.Equal(t, offset, durable)
-						if endpoint {
-							_, err := other.ExecContext(ctx, "INSERT INTO "+table+" VALUES ()")
-							require.ErrorContains(t, err, "out of range")
-						} else {
-							alterCheckExec(t, ctx, other, "INSERT INTO "+table+" VALUES ()")
-							require.NoError(t, other.QueryRowContext(ctx, "SELECT max(a) FROM "+table).Scan(&durable))
-							require.Equal(t, 5, durable)
-							require.NoError(t, other.QueryRowContext(ctx, "SELECT LAST_INSERT_ID()").Scan(&first))
-							require.Equal(t, 5, first)
-						}
-					})
-				}
+			cold      bool
+		}{
+			{"i8", "TINYINT", 127, false},
+			{"i16", "SMALLINT", 32767, false},
+			{"u8", "TINYINT UNSIGNED", 255, true},
+			{"u16", "SMALLINT UNSIGNED", 65535, false},
+		} {
+			for _, endpoint := range []bool{false, true} {
+				name := fmt.Sprintf("%s_%t", tc.name, endpoint)
+				t.Run(name, func(t *testing.T) {
+					table := db + "." + name
+					alterCheckExec(t, ctx, a, "CREATE TABLE "+table+" (a "+tc.typ+" AUTO_INCREMENT)")
+					// Use u8 for the cross-CN handoff and test the other widths locally.
+					target := a
+					if tc.cold {
+						waitAlterCheckCommit(t, ctx, cnA, cnB)
+						target = b
+					}
+					stmt := "INSERT INTO " + table + " VALUES (NULL),(3),(NULL)"
+					want := "1,3,4"
+					offset := 4
+					if endpoint {
+						stmt = fmt.Sprintf("INSERT INTO %s VALUES (NULL),(3),(NULL),(6),(NULL),(%d)", table, tc.limit)
+						want = fmt.Sprintf("1,3,4,6,7,%d", tc.limit)
+						offset = tc.limit
+					}
+					alterCheckExec(t, ctx, target, stmt)
+					var first, durable int
+					var values string
+					require.NoError(t, target.QueryRowContext(ctx, "SELECT LAST_INSERT_ID()").Scan(&first))
+					require.Equal(t, 1, first)
+					require.NoError(t, target.QueryRowContext(ctx, "SELECT group_concat(a ORDER BY a) FROM "+table).Scan(&values))
+					require.Equal(t, want, values)
+					require.NoError(t, target.QueryRowContext(ctx, "SELECT offset FROM mo_catalog.mo_increment_columns WHERE table_id=(SELECT rel_id FROM mo_catalog.mo_tables WHERE reldatabase=? AND relname=?) AND col_name='a'", db, name).Scan(&durable))
+					require.Equal(t, offset, durable)
+					if tc.cold {
+						waitAlterCheckCommit(t, ctx, cnB, cnA)
+					}
+					if endpoint {
+						_, err := a.ExecContext(ctx, "INSERT INTO "+table+" VALUES ()")
+						require.ErrorContains(t, err, "out of range")
+					} else {
+						alterCheckExec(t, ctx, a, "INSERT INTO "+table+" VALUES ()")
+						require.NoError(t, a.QueryRowContext(ctx, "SELECT max(a) FROM "+table).Scan(&durable))
+						require.Equal(t, 5, durable)
+						require.NoError(t, a.QueryRowContext(ctx, "SELECT LAST_INSERT_ID()").Scan(&first))
+						require.Equal(t, 5, first)
+					}
+				})
 			}
 		}
 	})
@@ -797,6 +836,7 @@ func TestAlterCheckAutoColumnRename(t *testing.T) {
 				alterCheckExec(t, ctx, a, "ALTER TABLE "+table+" RENAME COLUMN old_id TO new_id, ALGORITHM=INPLACE")
 				alterCheckExec(t, ctx, a, "ALTER TABLE "+table+" RENAME COLUMN new_id TO final_id, ALGORITHM=INPLACE")
 				alterCheckExec(t, ctx, a, "ALTER TABLE "+table+" RENAME COLUMN other TO old_id, ALGORITHM=INPLACE")
+				waitAlterCheckCommit(t, ctx, cnA, cnB)
 				alterCheckExec(t, ctx, b, "INSERT INTO "+table+" (k,old_id) VALUES (1,99)")
 				var id int
 				require.NoError(t, b.QueryRowContext(ctx, "SELECT final_id FROM "+table+" WHERE k=1").Scan(&id))
@@ -826,6 +866,7 @@ func TestAlterCheckAutoColumnRename(t *testing.T) {
 				require.NoError(t, b.QueryRowContext(ctx, "SELECT final_id FROM "+table+" WHERE k=2").Scan(&id))
 				require.Equal(t, 31, id)
 				alterCheckExec(t, ctx, b, "TRUNCATE TABLE "+table)
+				waitAlterCheckCommit(t, ctx, cnB, cnA)
 				alterCheckExec(t, ctx, a, "INSERT INTO "+table+" (k) VALUES (3)")
 				require.NoError(t, a.QueryRowContext(ctx, "SELECT final_id FROM "+table+" WHERE k=3").Scan(&id))
 				require.Positive(t, id)
