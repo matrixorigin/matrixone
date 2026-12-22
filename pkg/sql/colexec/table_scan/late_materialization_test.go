@@ -141,6 +141,23 @@ func TestConfigureLateMaterialization(t *testing.T) {
 		}
 	}
 
+	t.Run("filtered top N defers narrow payload alongside statement text", func(t *testing.T) {
+		scan := newScan(0)
+		scan.TopValueMsgTag = 1
+		scan.Attrs = []string{"user", "statement_id", "statement", "account", "rows_read"}
+		scan.Types = append(scan.Types, plan.MakePlan2Type(&intType))
+		scan.RuntimeFilterExprs = []*pbplan.Expr{lateTestCol(3, wideVarchar)}
+		scan.configureLateMaterialization()
+		require.Equal(t, []int{0, 3}, scan.ctr.earlyColumns)
+		require.Equal(t, []int{1, 2, 4}, scan.ctr.lateColumns)
+
+		// Without a wide output, don't introduce a second read phase.
+		scan.Types[2] = plan.MakePlan2Type(&shortVarchar)
+		scan.configureLateMaterialization()
+		require.Empty(t, scan.ctr.earlyColumns)
+		require.Empty(t, scan.ctr.lateColumns)
+	})
+
 	t.Run("defers only wide output columns", func(t *testing.T) {
 		scan := newScan(0)
 		scan.configureLateMaterialization()
