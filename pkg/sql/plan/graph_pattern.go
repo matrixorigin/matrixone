@@ -111,7 +111,7 @@ type graphPatternPlanner struct {
 	// and the names of the CTEs made so far, which a new CTE must not take.
 	relations map[string]bool
 	// aliases holds, in lower case, the table aliases and CTE names that the
-	// subqueries of the GRAPH_TABLE declare.
+	// subqueries of the GRAPH_TABLE declare, and the qualifiers of its names.
 	aliases map[string]bool
 	// start is the alias of the scan of the start vertex in the searches.
 	start string

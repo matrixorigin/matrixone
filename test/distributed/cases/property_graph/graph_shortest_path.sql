@@ -107,6 +107,7 @@ select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->*(y)
 -- a table or CTE a start condition's subquery declares does not hide the start
 select * from graph_table(net match p = any shortest (a where exists (select 1 from node as `start vertex` where a.id = 1))->*(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
 select * from graph_table(net match p = any shortest (a where exists (with `start vertex` as (select 1 as id) select 1 from `start vertex` where a.id = `start vertex`.id))->*(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
+select * from graph_table(net match p = any shortest (a where exists (select 1 from node as `start vertex` where `start vertex 1`.id = 1))->*(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
 
 -- cte_max_recursion_depth limits recursive CTEs, not searches: from 1 the search
 -- takes three rounds to reach 4, and 7 has only an edge to a missing vertex.

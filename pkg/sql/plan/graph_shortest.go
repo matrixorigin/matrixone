@@ -114,8 +114,9 @@ func (p *graphPatternPlanner) searchName(path int, start *GraphElementTable) str
 
 // startAlias names the scan of the start vertex in the searches, which a
 // moved start condition reads. A table its subquery reads or declares under
-// that name would hide the scan, so the name avoids every table name and
-// alias in the GRAPH_TABLE.
+// that name would hide the scan, and a column qualified by that name would read
+// it, so the name avoids every table name, alias and qualifier in the
+// GRAPH_TABLE.
 func (p *graphPatternPlanner) startAlias() string {
 	if p.start == "" {
 		p.collectNames()
@@ -145,6 +146,11 @@ func (p *graphPatternPlanner) collectNames() {
 			case reflect.TypeFor[*tree.CTE]():
 				if name := node.Interface().(*tree.CTE).Name; name != nil {
 					p.aliases[strings.ToLower(string(name.Alias))] = true
+				}
+			case reflect.TypeFor[*tree.UnresolvedName]():
+				// A qualifier of no table must stay an error.
+				if table := node.Interface().(*tree.UnresolvedName).TblName(); table != "" {
+					p.aliases[strings.ToLower(table)] = true
 				}
 			}
 		}
