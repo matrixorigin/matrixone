@@ -943,7 +943,7 @@ func DeepCopyQuery(qry *plan.Query) *plan.Query {
 			continue
 		}
 		copy := &plan.LocalRuntimeFilterDomain{SourceScanNodeId: domain.SourceScanNodeId,
-			SourceColumnName: domain.SourceColumnName, KeyType: domain.KeyType}
+			SourceColumnName: domain.SourceColumnName, KeyType: domain.KeyType, BuildRows: domain.BuildRows}
 		if domain.Targets != nil {
 			copy.Targets = make([]*plan.LocalRuntimeFilterTarget, len(domain.Targets))
 		}
