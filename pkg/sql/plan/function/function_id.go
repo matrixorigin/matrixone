@@ -771,6 +771,7 @@ const (
 	JSON_MERGE_PATCH             = 547
 	JSON_MERGE_PRESERVE          = 548
 	JSON_OVERLAPS                = 549
+	INTERNAL_JSON_MEMBER_OF      = 578
 	JSON_DEPTH                   = 584
 
 	// vec{bf16,f16,int8}_from_base64: decode a base64 payload of the narrow type's
@@ -1170,6 +1171,7 @@ var functionIdRegister = map[string]int32{
 	"json_merge_patch":               JSON_MERGE_PATCH,
 	"json_merge_preserve":            JSON_MERGE_PRESERVE,
 	"json_overlaps":                  JSON_OVERLAPS,
+	"member of":                      INTERNAL_JSON_MEMBER_OF,
 	"json_depth":                     JSON_DEPTH,
 	"onnx_run":                       ONNX_RUN,
 	"json_keys":                      JSON_KEYS,

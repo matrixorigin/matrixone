@@ -1,0 +1,54 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package function
+
+import (
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/stretchr/testify/require"
+)
+
+func runJSONMemberOfCase(t *testing.T, inputs []FunctionTestInput, expected FunctionTestResult) {
+	t.Helper()
+	proc := testutil.NewProcess(t)
+	testCase := NewFunctionTestCase(proc, inputs, expected, jsonMemberOf)
+	succeed, message := testCase.Run()
+	require.True(t, succeed, message)
+}
+
+func TestJSONMemberOfScalarAndNullSemantics(t *testing.T) {
+	runJSONMemberOfCase(t,
+		[]FunctionTestInput{
+			NewFunctionTestInput(types.T_int64.ToType(), []int64{17, 7, 17}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`[23,"abc",17,"ab",10]`}, nil),
+		},
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1, 0, 1}, nil))
+
+	runJSONMemberOfCase(t,
+		[]FunctionTestInput{
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"17", "ab", "null"}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`[17,"ab",null]`}, nil),
+		},
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 1, 0}, nil))
+
+	runJSONMemberOfCase(t,
+		[]FunctionTestInput{
+			NewFunctionTestInput(types.T_int64.ToType(), []int64{0, 17, 0}, []bool{true, false, false}),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{`[17]`, `null`, `null`}, []bool{false, true, false}),
+		},
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 0, 0}, []bool{true, true, false}))
+}
