@@ -665,31 +665,6 @@ func TestAlterCheckColdCN(t *testing.T) {
 	})
 }
 
-// Wrap the real SQL store for just the issuing CN. The initial allocation
-// and manual minimum update are real transactions; only the optional refill
-// following the explicit insert is held and failed before touching the store.
-type alterCheckRefillStore struct {
-	incrservice.IncrValueStore
-	tableID                    atomic.Uint64
-	refilling, release, failed chan struct{}
-	once                       sync.Once
-}
-
-func (s *alterCheckRefillStore) Allocate(ctx context.Context, tableID uint64, col string, count int, txn client.TxnOperator) (uint64, uint64, timestamp.Timestamp, error) {
-	if tableID == s.tableID.Load() && col == "id" {
-		s.once.Do(func() {
-			close(s.refilling)
-			select {
-			case <-s.release:
-			case <-ctx.Done():
-			}
-			close(s.failed)
-		})
-		return 0, 0, timestamp.Timestamp{}, fmt.Errorf("controlled optional refill failure")
-	}
-	return s.IncrValueStore.Allocate(ctx, tableID, col, count, txn)
-}
-
 func TestAlterCheckTwoCNDeletedExplicitID(t *testing.T) {
 	RunBaseClusterTests(t, func(cluster Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
@@ -698,58 +673,46 @@ func TestAlterCheckTwoCNDeletedExplicitID(t *testing.T) {
 		require.NoError(t, err)
 		cnB, err := cluster.GetCNService(1)
 		require.NoError(t, err)
-		a := alterCheckConnection(t, ctx, cnA)
-		raw := cnB.RawService().(cnservice.Service)
-		sid := cnB.ServiceID()
-		sqlStore, err := incrservice.NewSQLStore(raw.GetSQLExecutor(), lockservice.GetLockServiceByServiceID(sid), raw.GetTxnClient().WaitLogTailAppliedAt)
-		require.NoError(t, err)
-		store := &alterCheckRefillStore{IncrValueStore: sqlStore, refilling: make(chan struct{}), release: make(chan struct{}), failed: make(chan struct{})}
-		original := incrservice.GetAutoIncrementService(sid)
-		replacement := incrservice.NewIncrService(sid, store, incrservice.Config{CountPerAllocate: 10000})
-		incrservice.SetAutoIncrementServiceByID(sid, replacement)
-		var released sync.Once
-		release := func() { released.Do(func() { close(store.release) }) }
-		defer func() {
-			release()
-			incrservice.SetAutoIncrementServiceByID(sid, original)
-			replacement.Close()
-		}()
-		b := alterCheckConnection(t, ctx, cnB)
+		a, b := alterCheckConnection(t, ctx, cnA), alterCheckConnection(t, ctx, cnB)
 		const db = "alter_check_two_cn"
 		const table = db + ".t"
+		const offsetSQL = "SELECT offset FROM mo_catalog.mo_increment_columns WHERE table_id=? AND col_name='id'"
 		alterCheckExec(t, ctx, b, "DROP DATABASE IF EXISTS "+db)
 		alterCheckExec(t, ctx, b, "CREATE DATABASE "+db)
-		defer func() { release(); _, _ = a.ExecContext(context.WithoutCancel(ctx), "DROP DATABASE IF EXISTS "+db) }()
+		defer func() { _, _ = a.ExecContext(context.WithoutCancel(ctx), "DROP DATABASE IF EXISTS "+db) }()
 		alterCheckExec(t, ctx, b, "CREATE TABLE "+table+" (id INT AUTO_INCREMENT PRIMARY KEY, a INT, CONSTRAINT c CHECK (a > 0) NOT ENFORCED)")
 		var tableID, offset uint64
 		require.NoError(t, b.QueryRowContext(ctx, "SELECT rel_id FROM mo_catalog.mo_tables WHERE reldatabase=? AND relname='t'", db).Scan(&tableID))
+		require.NoError(t, b.QueryRowContext(ctx, offsetSQL, tableID).Scan(&offset))
+		require.Equal(t, uint64(10000), offset)
 		waitAlterCheckCommit(t, ctx, cnB, cnA)
-		store.tableID.Store(tableID)
 		alterCheckExec(t, ctx, a, "INSERT INTO "+table+" (a) VALUES (1)")
 		var id int
 		require.NoError(t, a.QueryRowContext(ctx, "SELECT id FROM "+table).Scan(&id))
 		require.Equal(t, 10001, id)
-		waitAlterCheckCommit(t, ctx, cnA, cnB)
-		alterCheckExec(t, ctx, b, "INSERT INTO "+table+" VALUES (10002, 2)")
-		select {
-		case <-store.refilling:
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		}
-		release()
-		select {
-		case <-store.failed:
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		}
-		alterCheckExec(t, ctx, b, "DELETE FROM "+table+" WHERE id=10002")
-		waitAlterCheckCommit(t, ctx, cnB, cnA)
-		require.NoError(t, a.QueryRowContext(ctx, "SELECT offset FROM mo_catalog.mo_increment_columns WHERE table_id=? AND col_name='id'", tableID).Scan(&offset))
+		require.NoError(t, a.QueryRowContext(ctx, offsetSQL, tableID).Scan(&offset))
 		require.Equal(t, uint64(20000), offset)
+		waitAlterCheckCommit(t, ctx, cnA, cnB)
+
+		// Exceed both CNs' reserved ranges so the explicit insert advances
+		// the durable minimum and synchronously refills CN B's cache.
+		alterCheckExec(t, ctx, b, "INSERT INTO "+table+" VALUES (25000, 2)")
+		require.NoError(t, b.QueryRowContext(ctx, offsetSQL, tableID).Scan(&offset))
+		require.Equal(t, uint64(35000), offset)
+		res, err := b.ExecContext(ctx, "DELETE FROM "+table+" WHERE id=25000")
+		require.NoError(t, err)
+		deleted, err := res.RowsAffected()
+		require.NoError(t, err)
+		require.EqualValues(t, 1, deleted)
+		waitAlterCheckCommit(t, ctx, cnB, cnA)
+		require.NoError(t, a.QueryRowContext(ctx, "SELECT max(id) FROM "+table).Scan(&id))
+		require.Equal(t, 10001, id)
+		require.NoError(t, a.QueryRowContext(ctx, offsetSQL, tableID).Scan(&offset))
+		require.Equal(t, uint64(35000), offset)
 		alterCheckExec(t, ctx, a, "ALTER TABLE "+table+" ALTER CHECK c ENFORCED, AUTO_INCREMENT=20, ALGORITHM=COPY")
 		alterCheckExec(t, ctx, a, "INSERT INTO "+table+" (a) VALUES (3)")
 		require.NoError(t, a.QueryRowContext(ctx, "SELECT id FROM "+table+" WHERE a=3").Scan(&id))
-		require.Greater(t, id, 20000, "COPY must retain the durable high-water mark")
+		require.Greater(t, id, 35000, "COPY must retain the durable high-water mark")
 	})
 }
 
