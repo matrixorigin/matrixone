@@ -1663,7 +1663,8 @@ func constructHashJoin(node, left *plan.Node, left_types, right_types []types.Ty
 	if node.JoinType == plan.Node_ASOF || node.JoinType == plan.Node_ASOF_LEFT {
 		arg.HashOnPK = false
 	}
-	arg.CanSkipProbe = node.JoinType == plan.Node_SEMI && !node.IsRightJoin && left.NodeType == plan.Node_TABLE_SCAN
+	arg.CanSkipProbe = node.JoinType == plan.Node_SEMI && !node.IsRightJoin && left.NodeType == plan.Node_TABLE_SCAN &&
+		runtimeFiltersCoverJoinKeys(node.RuntimeFilterBuildList, len(eqConds))
 	arg.EmitCompressedRowCount = node.EmitCompressedRowCount
 	arg.IsShuffle = node.Stats.HashmapStats != nil && node.Stats.HashmapStats.Shuffle
 	arg.SpillThreshold = node.SpillMem
@@ -3625,6 +3626,27 @@ func constructValueScan(proc *process.Process, node *plan.Node, allocations ...*
 	op.RowsetData = rowsetData
 
 	return op, nil
+}
+
+// runtimeFiltersCoverJoinKeys reports whether a join's runtime filters test
+// all of its keyCount equality keys, so that a probe row an exact filter keeps
+// has a match on the build side. A SEMI join skips its probe only then: a
+// filter on one key of several keeps rows that match that key alone. A filter
+// on a serialized multi-column key is built only over every key of the join.
+func runtimeFiltersCoverJoinKeys(specs []*plan.RuntimeFilterSpec, keyCount int) bool {
+	if keyCount <= 1 {
+		return true
+	}
+	for _, spec := range specs {
+		key := spec.GetBuildExpr()
+		if key == nil {
+			key = spec.GetExpr()
+		}
+		if key == nil || key.GetF() == nil {
+			return false
+		}
+	}
+	return true
 }
 
 func extraJoinConditions(exprs []*plan.Expr) (*plan.Expr, []*plan.Expr) {

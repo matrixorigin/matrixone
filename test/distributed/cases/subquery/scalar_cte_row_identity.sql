@@ -40,5 +40,16 @@ select b.k,
        (select count(distinct v) from bag_rows x where x.k <= b.k) as cd
 from q b order by b.k;
 
+-- @case
+-- @desc:a filter compares a CTE column with the correlated aggregate
+-- @label:bvt
+with q as (select * from bag_rows)
+select b.k, b.v from q b
+where b.v > (select avg(x.k) from bag_rows x where x.k <= b.k) order by b.k, b.v;
+with a as (select * from bag_rows), q(val, id) as (select v, k from a)
+select b.id from q b
+where b.val > (select avg(x.k) from bag_rows x where x.k <= b.id)
+  and b.id < (select count(*) from bag_rows x where x.k <= b.id) order by b.id;
+
 -- @teardown
 drop database test_scalar_cte_row_identity;

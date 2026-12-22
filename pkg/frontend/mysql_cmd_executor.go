@@ -6151,30 +6151,41 @@ func effectiveStatementForTxn(
 	ses FeSession,
 	stmt tree.Statement,
 ) (tree.Statement, string, error) {
+	effective, prepared, err := resolveTxnStatement(ctx, ses, stmt)
+	if prepared == nil {
+		return effective, "", err
+	}
+	return effective, prepared.defaultDatabase, err
+}
+
+// Keep the binding together with the innermost saved AST so background
+// EXECUTE can restore the same database and remap without another lookup.
+func resolveTxnStatement(
+	ctx context.Context,
+	ses FeSession,
+	stmt tree.Statement,
+) (tree.Statement, *PrepareStmt, error) {
 	seen := make(map[string]struct{})
-	defaultDatabase := ""
+	var binding *PrepareStmt
 	for {
 		execute, ok := stmt.(*tree.Execute)
 		if !ok {
-			return stmt, defaultDatabase, nil
+			return stmt, binding, nil
 		}
 		name := strings.ToLower(string(execute.Name))
 		if _, ok = seen[name]; ok {
-			return nil, "", moerr.NewInternalError(ctx, "cyclic prepared EXECUTE reference")
+			return nil, nil, moerr.NewInternalError(ctx, "cyclic prepared EXECUTE reference")
 		}
 		seen[name] = struct{}{}
 		prepared, err := ses.GetPrepareStmt(ctx, name)
 		if err != nil {
-			return nil, "", err
+			return nil, nil, err
 		}
 		if prepared == nil || prepared.PrepareStmt == nil {
-			return nil, "", moerr.NewInternalError(ctx, "prepared statement has no executable statement")
+			return nil, nil, moerr.NewInternalError(ctx, "prepared statement has no executable statement")
 		}
 		stmt = prepared.PrepareStmt
-		// Unqualified names in the saved AST were bound against this database.
-		// Admission must resolve them exactly like the prepared plan, regardless
-		// of the session database when EXECUTE runs.
-		defaultDatabase = prepared.defaultDatabase
+		binding = prepared
 	}
 }
 

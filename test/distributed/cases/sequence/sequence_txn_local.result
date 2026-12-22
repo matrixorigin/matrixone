@@ -288,7 +288,13 @@ not supported: ALTER SEQUENCE in an active transaction
 rollback;
 deallocate prepare alter_s;
 set autocommit=0;
+select @@session.transaction_read_only as session_ro;
+session_ro
+0
 alter sequence s increment by 2;
+select @@session.tx_read_only as session_ro;
+session_ro
+0
 alter sequence s increment by 3;
 -- @regex("^not supported: ALTER SEQUENCE in an active transaction$", true)
 not supported: ALTER SEQUENCE in an active transaction
@@ -297,6 +303,13 @@ set session lock_wait_timeout = 1;
 select nextval('s');
 -- @regex("^Lock wait timeout exceeded; try restarting transaction$", true)
 Lock wait timeout exceeded; try restarting transaction
+rollback;
+select @@session.transaction_read_only as session_ro from s;
+session_ro
+0
+alter sequence s increment by 3;
+-- @regex("^not supported: ALTER SEQUENCE in an active transaction$", true)
+not supported: ALTER SEQUENCE in an active transaction
 rollback;
 set autocommit=1;
 select last_seq_num, is_called from s;

@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -295,6 +296,7 @@ func refreshGroupConcatExprMaxLen(
 
 func (s *Scope) resetForReuse(c *Compile) (err error) {
 	s.resourceExecutedLocally = false
+	s.buildFailed = false
 
 	if err = vm.HandleAllOp(s.RootOp, func(parentOp vm.Operator, op vm.Operator) error {
 		switch op := op.(type) {
@@ -602,6 +604,9 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 	var wg sync.WaitGroup
 	preScopeResultReceiveChan := make(chan scopeRunResult, len(s.PreScopes))
 	startedPreScopeCount := 0
+	probeErrs := newProbeErrors(s, c.addr)
+	defer probeErrs.release()
+	var buildFailed atomic.Bool
 	claimedPreScopes := make([]bool, len(s.PreScopes))
 	// 与聚合结果 channel 分开，wait 不偷取 MergeRun 的最终错误证据。
 	var completions []*lazyBranchCompletion
@@ -671,7 +676,12 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 					err = moerr.NewInternalErrorf(c.proc.Ctx, "unexpected scope Magic %d", scope.Magic)
 					err = cleanScopeTreeWithStartFail(scope, err, c.isPrepare)
 				}
-				s.cancelMergeSiblingsOnError(err)
+				if s.isBuildFailure(scope, err, c.addr) {
+					buildFailed.Store(true)
+				}
+				if !probeErrs.hold(scope, err) {
+					s.cancelMergeSiblingsOnError(err)
+				}
 				publishPreScopeResult(i, newScopeRunResult(err, scope))
 			})
 
@@ -748,6 +758,10 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 		}()
 		// should wait all the notify-message-routine and preScopes done.
 		wg.Wait()
+		s.buildFailed = buildFailed.Load()
+		for range len(preScopeResultReceiveChan) {
+			preScopeResultReceiveChan <- probeErrs.resolve(<-preScopeResultReceiveChan)
+		}
 		if len(notifyMessageResultReceiveChan) > 0 {
 			cleanupContext()
 		}
@@ -773,7 +787,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 	// receive and check error from pre-scopes and remote scopes.
 	if remoteScopeCount == 0 {
 		for i := 0; i < preScopeCount; i++ {
-			result := <-preScopeResultReceiveChan
+			result := probeErrs.resolve(<-preScopeResultReceiveChan)
 			if err = result.err; err != nil {
 				return err
 			}
@@ -784,7 +798,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 	for {
 		select {
 		case result := <-preScopeResultReceiveChan:
-			err := result.err
+			err := probeErrs.resolve(result).err
 			if err != nil {
 				return s.cancelMergeSiblingsOnError(err)
 			}

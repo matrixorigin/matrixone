@@ -16,6 +16,7 @@ package iscp
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -218,6 +220,56 @@ func TestFulltext2WriterIgnoresInvalidJSON(t *testing.T) {
 	w.ignored = nil
 	err := w.Insert(ctx, []any{int64(3), []byte(`{bad`)})
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrIndexInvalidJSON), "%v", err)
+}
+
+func TestFulltext2WriterDatalinkIgnoredErrors(t *testing.T) {
+	const suffix = "stage://docs/"
+	w, g := newTestFulltext2IgnoredWriter(t, types.T_int64, fulltext2.ParserJSON)
+	w.textPos = []int32{1, 2}
+	w.textTypes = []int32{int32(types.T_datalink), int32(types.T_varchar)}
+	w.datalinkResolver = func(_ context.Context, url string) ([]byte, error) {
+		switch url {
+		case suffix + "valid.json":
+			return []byte(`{"a":"valid"}`), nil
+		case suffix + "malformed.json":
+			return []byte("{bad"), nil
+		case suffix + "timeout.json":
+			return nil, context.DeadlineExceeded
+		default:
+			return nil, moerr.NewFileNotFoundNoCtx(url)
+		}
+	}
+	ctx := t.Context()
+	missing := []any{int64(1), suffix + "missing.json", nil}
+	malformed := []any{int64(2), suffix + "malformed.json", nil}
+	timeout := []any{int64(3), suffix + "timeout.json", nil}
+	w.setIgnored(nil)
+	for _, tc := range []struct {
+		row  []any
+		code uint16
+	}{{missing, moerr.ErrIndexDatalink}, {malformed, moerr.ErrIndexInvalidJSON}} {
+		err := w.Insert(ctx, tc.row)
+		require.True(t, moerr.IsMoErrCode(err, tc.code), "%v", err)
+	}
+	require.True(t, w.Empty())
+	w.setIgnored(g)
+	require.NoError(t, w.Insert(ctx, []any{int64(1), suffix + "valid.json", nil}))
+	require.Len(t, writerCdc(t, w).Events, 1)
+	w.Reset()
+	require.NoError(t, w.Upsert(ctx, missing))
+	require.NoError(t, w.Insert(ctx, malformed))
+	require.Equal(t, context.DeadlineExceeded, w.Upsert(ctx, timeout))
+	require.Equal(t, int64(2), g.count)
+	want := fulltext2.NewCdc(int32(types.T_int64))
+	want.Delete(int64(1))
+	require.Equal(t, want.Events, writerCdc(t, w).Events, "the permanently bad upsert removes the previous postings")
+
+	sqls, _ := captureIgnoredSql(t)
+	require.NoError(t, g.flush(ctx, "", nil, "ft2"))
+	joined := strings.Join(*sqls, ";")
+	require.Contains(t, joined, fmt.Sprintf("(1, %d, ", moerr.ErrIndexDatalink))
+	require.Contains(t, joined, fmt.Sprintf("(2, %d, ", moerr.ErrIndexInvalidJSON))
+	require.NotContains(t, joined, "(3, ")
 }
 
 // A native primary key is recorded as the SQL string the tracker writes.
