@@ -2166,3 +2166,231 @@ func TestBufferedRangeMinioMalformed206MetadataNotRetried(t *testing.T) {
 		})
 	}
 }
+
+func TestBufferedRangeCaseInsensitiveContentRangeUnit(t *testing.T) {
+	t.Run("validate_unit_parsing", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			contentRange string
+			wantOK       bool
+		}{
+			{name: "lowercase_bytes", contentRange: "bytes 4-13/20", wantOK: true},
+			{name: "titlecase_Bytes", contentRange: "Bytes 4-13/20", wantOK: true},
+			{name: "uppercase_BYTES", contentRange: "BYTES 4-13/20", wantOK: true},
+			{name: "mixedcase_bYtEs", contentRange: "bYtEs 4-13/20", wantOK: true},
+			{name: "non_bytes_unit", contentRange: "items 4-13/20", wantOK: false},
+			{name: "unicode_long_s_rejected", contentRange: "byte\u017f 4-13/20", wantOK: false},
+			{name: "missing_space", contentRange: "Bytes4-13/20", wantOK: false},
+			{name: "double_space", contentRange: "Bytes  4-13/20", wantOK: false},
+			{name: "wrong_start_still_rejected", contentRange: "Bytes 5-13/20", wantOK: false},
+			{name: "short_span_still_rejected", contentRange: "Bytes 4-12/20", wantOK: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				resp := rangeAttemptResponse{
+					status:        http.StatusPartialContent,
+					contentRange:  tc.contentRange,
+					contentLength: 10,
+					etag:          `"v1"`,
+				}
+				id, err := resp.validate(4, 14, nil)
+				if !tc.wantOK {
+					require.Error(t, err)
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, ObjectIdentity{ETag: `"v1"`, Size: 20}, id)
+			})
+		}
+	})
+
+	t.Run("aws_http_206_with_capitalized_Bytes_unit", func(t *testing.T) {
+		ctx := context.Background()
+		const data = "0123456789abcdefghij"
+		var calls atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			if gotRange := r.Header.Get("Range"); gotRange != "bytes=4-13" {
+				t.Errorf("unexpected Range header %q", gotRange)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("ETag", `"v1"`)
+			w.Header().Set("Content-Range", "Bytes 4-13/20")
+			w.Header().Set("Content-Length", "10")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.WriteString(w, data[4:14])
+		}))
+		t.Cleanup(srv.Close)
+
+		fs, _, _ := newPrefetchRangeFS(t, 0, len(data))
+		fs.server.raw = rangeHTTPTestSDK(t, "aws", srv, srv.Client().Transport)
+		newRangeTestClock(fs.server)
+
+		got := receiveRangeTest(t, startRangeTestRead(ctx, fs, 4, 10))
+		assertRangeReleased(t, fs)
+		flushPublishers(fs)
+		require.NoError(t, got.err)
+		require.Equal(t, data[4:14], string(got.data))
+		require.EqualValues(t, 1, calls.Load())
+	})
+}
+
+func TestBufferedRangeResetsOpenRetryAllowanceAfterValid206(t *testing.T) {
+	ctx := context.Background()
+	const data = "0123456789abcdefghij"
+
+	t.Run("aws_two_503s_then_truncated_206_then_503_on_resume_succeeds", func(t *testing.T) {
+		var calls atomic.Int64
+		var resumeIfMatch []string
+		var resumeRanges []string
+		var mu sync.Mutex
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		releaseFirstOnce := sync.OnceFunc(func() { close(releaseFirst) })
+		defer releaseFirstOnce()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			call := calls.Add(1)
+			if call == 1 {
+				close(firstEntered)
+				select {
+				case <-releaseFirst:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			if call >= 4 {
+				mu.Lock()
+				resumeIfMatch = append(resumeIfMatch, r.Header.Get("If-Match"))
+				resumeRanges = append(resumeRanges, r.Header.Get("Range"))
+				mu.Unlock()
+			}
+			switch call {
+			case 1, 2, 4:
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, "<Error><Code>SlowDown</Code><Message>slow down</Message></Error>")
+			case 3:
+				// Valid 206 with strong ETag, but stream truncates after 4 bytes.
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					t.Errorf("ResponseWriter does not implement http.Hijacker")
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				conn, rw, err := hj.Hijack()
+				if err != nil {
+					t.Errorf("hijack failed: %v", err)
+					return
+				}
+				_, _ = fmt.Fprintf(rw, "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: Bytes 4-13/20\r\nContent-Length: 10\r\nConnection: close\r\n\r\n%s", data[4:8])
+				_ = rw.Flush()
+				_ = conn.Close()
+			case 5:
+				w.Header().Set("ETag", `"v1"`)
+				w.Header().Set("Content-Range", "bytes 8-13/20")
+				w.Header().Set("Content-Length", "6")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = io.WriteString(w, data[8:14])
+			default:
+				t.Errorf("unexpected extra call %d", call)
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		var waits atomic.Int64
+		fs, _, _ := newPrefetchRangeFS(t, 0, len(data))
+		fs.server.raw = rangeHTTPTestSDK(t, "aws", srv, srv.Client().Transport)
+		newRangeTestClock(fs.server)
+		fs.server.rangeRecovery.wait = func(ctx context.Context, _ time.Duration) error {
+			waits.Add(1)
+			return ctx.Err()
+		}
+
+		r1 := startRangeTestRead(ctx, fs, 4, 10)
+		receiveRangeTest(t, firstEntered)
+		r2 := startRangeTestRead(ctx, fs, 8, 6)
+		waitRangeReaders(t, fs, 2)
+		releaseFirstOnce()
+
+		got1, got2 := receiveRangeTest(t, r1), receiveRangeTest(t, r2)
+		assertRangeReleased(t, fs)
+		flushPublishers(fs)
+
+		require.NoError(t, got1.err)
+		require.NoError(t, got2.err)
+		require.Equal(t, data[4:14], string(got1.data))
+		require.Equal(t, data[8:14], string(got2.data))
+		require.EqualValues(t, 5, calls.Load())
+		require.EqualValues(t, 4, waits.Load())
+		mu.Lock()
+		require.Equal(t, []string{`"v1"`, `"v1"`}, resumeIfMatch)
+		require.Equal(t, []string{"bytes=8-13", "bytes=8-13"}, resumeRanges)
+		mu.Unlock()
+	})
+
+	t.Run("aws_three_503s_without_valid_206_still_exhausts_open_allowance", func(t *testing.T) {
+		var calls atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, "<Error><Code>SlowDown</Code><Message>slow down</Message></Error>")
+		}))
+		t.Cleanup(srv.Close)
+
+		fs, _, _ := newPrefetchRangeFS(t, 0, len(data))
+		fs.server.raw = rangeHTTPTestSDK(t, "aws", srv, srv.Client().Transport)
+		newRangeTestClock(fs.server)
+		fs.server.rangeRecovery.wait = func(ctx context.Context, _ time.Duration) error {
+			return ctx.Err()
+		}
+
+		got := receiveRangeTest(t, startRangeTestRead(ctx, fs, 4, 10))
+		assertRangeReleased(t, fs)
+		require.Error(t, got.err)
+		require.EqualValues(t, 3, calls.Load(), "without an accepted 206, AWS open retries must stop at DefaultMaxAttempts")
+	})
+
+	t.Run("total_fill_retry_budget_still_caps_repeated_resumes", func(t *testing.T) {
+		var calls atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			call := calls.Add(1)
+			if call%2 == 1 {
+				// Repeatedly accept a 206 with zero bytes and truncate immediately.
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					t.Errorf("ResponseWriter does not implement http.Hijacker")
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				conn, rw, err := hj.Hijack()
+				if err != nil {
+					t.Errorf("hijack failed: %v", err)
+					return
+				}
+				_, _ = fmt.Fprintf(rw, "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 4-13/20\r\nContent-Length: 10\r\nConnection: close\r\n\r\n")
+				_ = rw.Flush()
+				_ = conn.Close()
+				return
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, "<Error><Code>SlowDown</Code><Message>slow down</Message></Error>")
+		}))
+		t.Cleanup(srv.Close)
+
+		fs, _, _ := newPrefetchRangeFS(t, 0, len(data))
+		fs.server.raw = rangeHTTPTestSDK(t, "aws", srv, srv.Client().Transport)
+		newRangeTestClock(fs.server)
+		fs.server.rangeRecovery.wait = func(ctx context.Context, _ time.Duration) error {
+			return ctx.Err()
+		}
+
+		got := receiveRangeTest(t, startRangeTestRead(ctx, fs, 4, 10))
+		assertRangeReleased(t, fs)
+		require.Error(t, got.err)
+		require.EqualValues(t, maxRetryAttemps, calls.Load(), "fill-wide maxRetryAttemps budget must remain strictly enforced")
+	})
+}

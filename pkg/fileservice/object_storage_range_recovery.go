@@ -40,7 +40,9 @@ var errAttemptStalled = moerr.NewInternalErrorNoCtx("fileservice: range attempt 
 type rangeAttemptStorage interface {
 	openRangeAttempt(ctx context.Context, key string, start, end int64, expected *ObjectIdentity) (io.ReadCloser, rangeAttemptResponse, error)
 	rangeBackend() string
-	// The predicate owns the SDK's retry allowance for one fill.
+	// The predicate owns the SDK's retry allowance for one open; the caller
+	// resets it after accepting a valid 206 while preserving the fill's total
+	// retry budget.
 	rangeRetryable() func(error, int) bool
 }
 
@@ -166,13 +168,14 @@ func (r rangeAttemptResponse) validate(start, end int64, expected *ObjectIdentit
 	if r.status != http.StatusPartialContent {
 		return ObjectIdentity{}, moerr.NewInternalErrorNoCtxf("fileservice: bounded GET returned HTTP %d, expected 206", r.status)
 	}
-	value, prefix := strings.CutPrefix(r.contentRange, "bytes ")
+	unit, value, hasUnit := strings.Cut(r.contentRange, " ")
 	span, size, slash := strings.Cut(value, "/")
 	lo, hi, dash := strings.Cut(span, "-")
 	first, firstErr := strconv.ParseUint(lo, 10, 63)
 	last, lastErr := strconv.ParseUint(hi, 10, 63)
 	total, sizeErr := strconv.ParseUint(size, 10, 63)
-	if !prefix || !slash || !dash || firstErr != nil || lastErr != nil || sizeErr != nil ||
+	if !hasUnit || len(unit) != len("bytes") || !strings.EqualFold(unit, "bytes") || !slash || !dash ||
+		firstErr != nil || lastErr != nil || sizeErr != nil ||
 		int64(first) != start || last < first || last >= total {
 		return ObjectIdentity{}, moerr.NewInternalErrorNoCtxf("fileservice: invalid Content-Range %q for [%d,%d)", r.contentRange, start, end)
 	}
@@ -432,6 +435,10 @@ func (f *bufferedRangeRead) readAttempt(ctx, closing context.Context, idle *idle
 		return err, transient
 	}
 	f.finishRecovery(ctx, nil)
+	// Accepting a valid 206 completes this open request. Reset any per-open
+	// SDK retry allowance (such as AWS/MinIO SlowDown retries) for subsequent
+	// conditional reopens while preserving the fill's total retry budget.
+	f.retryable = nil
 	if f.expected == nil {
 		f.expected = &identity
 	}
