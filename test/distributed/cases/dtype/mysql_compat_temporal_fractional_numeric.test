@@ -117,6 +117,72 @@ update boundary_double set a=8385959.999999;
 update boundary_double set t5=a, t6=a;
 select a, t5, t6 from boundary_double;
 
+-- Preserve original DECIMAL digits until TIME validates fields and applies carry.
+-- DECIMAL(12,6) exercises DECIMAL64; DECIMAL(20,6) exercises DECIMAL128.
+create table carry_dec (
+    id int, d64 decimal(12,6), d128 decimal(20,6),
+    t64_0 time(0), t128_0 time(0),
+    t64_1 time(1), t128_1 time(1),
+    t64_6 time(6), t128_6 time(6)
+);
+insert into carry_dec (id, d64, d128) values
+    (1, 235959.500000, 235959.500000),
+    (2, -235959.500000, -235959.500000),
+    (3, 235959.499999, 235959.499999),
+    (4, 101010.999999, 101010.999999),
+    (5, null, null);
+update carry_dec set t64_0=d64, t128_0=d128, t64_1=d64, t128_1=d128,
+    t64_6=d64, t128_6=d128;
+select id, d64, d128, t64_0, t128_0, t64_1, t128_1, t64_6, t128_6
+from carry_dec order by id;
+create table carry_dec_target (t time(0));
+insert into carry_dec_target select d128 from carry_dec where id=1;
+select t from carry_dec_target;
+
+-- Truncation mode discards the fraction instead of allowing a rounding carry.
+set sql_mode = 'STRICT_TRANS_TABLES,TIME_TRUNCATE_FRACTIONAL';
+create table truncate_carry (
+    id int, d64 decimal(12,6), d128 decimal(20,6), b double,
+    t64 time(0), t128 time(0), tb time(0)
+);
+insert into truncate_carry (id, d64, d128, b) values
+    (1, 235959.500000, 235959.500000, 235959.500000),
+    (2, -235959.500000, -235959.500000, -235959.500000);
+update truncate_carry set t64=d64, t128=d128, tb=b;
+select id, d64, d128, b, t64, t128, tb from truncate_carry order by id;
+set sql_mode = 'STRICT_TRANS_TABLES';
+
+-- Original invalid seconds/minutes remain errors and failed writes are atomic.
+create table invalid_original_dec (id int, d decimal(20,6), t time(0));
+insert into invalid_original_dec (id, d) values
+    (1, 235959.500000), (2, 235960.500000),
+    (3, -235959.500000), (4, 236000.500000);
+update invalid_original_dec set t=d;
+select id, d, t from invalid_original_dec order by id;
+update invalid_original_dec set t=d where id=4;
+select id, d, t from invalid_original_dec order by id;
+create table invalid_original_target (t time(0));
+insert into invalid_original_target values ('00:00:01');
+insert into invalid_original_target select d from invalid_original_dec order by id;
+select t from invalid_original_target;
+
+-- The exact maximum succeeds, but a carry beyond either signed endpoint fails.
+create table carry_max (d decimal(20,6), t time(0));
+insert into carry_max (d) values (8385959.000000);
+update carry_max set t=d;
+select d, t from carry_max;
+create table carry_overflow (
+    id int, d decimal(20,6), b double, td time(0), tb time(0)
+);
+insert into carry_overflow (id, d, b) values
+    (1, 8385959.999999, 8385959.999999),
+    (2, -8385959.999999, -8385959.999999);
+update carry_overflow set td=d where id=1;
+update carry_overflow set td=d where id=2;
+update carry_overflow set tb=b where id=1;
+update carry_overflow set tb=b where id=2;
+select id, d, b, td, tb from carry_overflow order by id;
+
 -- Official TIME(6)/DOUBLE positive and negative matches (#32672).
 create table cmp_time (a time(6));
 insert into cmp_time values ('11:22:33'), ('11:22:33.123'),
