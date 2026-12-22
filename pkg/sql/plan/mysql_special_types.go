@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -1109,18 +1110,25 @@ func sameMySQLSpecialLabel(left string, leftType *plan.Type, right string, right
 	if left == right {
 		return true
 	}
-	for _, typ := range []*plan.Type{leftType, rightType} {
-		identity := typ.EnumCollation
-		if isSetPlanType(typ) || identity == 0 {
-			identity = types.EnumCollationGeneralCI
-		}
-		leftKey, leftErr := types.EnumMemberKey(identity, left)
-		rightKey, rightErr := types.EnumMemberKey(identity, right)
-		if leftErr != nil || rightErr != nil || leftKey != rightKey {
-			return false
-		}
+	leftCollation, rightCollation := mysqlSpecialLabelCollation(leftType), mysqlSpecialLabelCollation(rightType)
+	return sameLabelIn(leftCollation, left, right) &&
+		(leftCollation == rightCollation || sameLabelIn(rightCollation, left, right))
+}
+
+func mysqlSpecialLabelCollation(typ *plan.Type) uint32 {
+	if isSetPlanType(typ) || typ.EnumCollation == 0 {
+		return types.EnumCollationGeneralCI
 	}
-	return true
+	return typ.EnumCollation
+}
+
+func sameLabelIn(identity uint32, left, right string) bool {
+	if identity == types.EnumCollationGeneralCI {
+		return collation.EqualGeneralCI([]byte(left), []byte(right))
+	}
+	leftKey, leftErr := types.EnumMemberKey(identity, left)
+	rightKey, rightErr := types.EnumMemberKey(identity, right)
+	return leftErr == nil && rightErr == nil && leftKey == rightKey
 }
 
 // enumEqualityKey keeps error ordinal zero distinct from an empty member.
