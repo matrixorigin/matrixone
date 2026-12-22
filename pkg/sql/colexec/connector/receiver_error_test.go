@@ -17,6 +17,7 @@ package connector
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -34,11 +35,13 @@ func TestConnectorCallReceiverOutcome(t *testing.T) {
 		edgeErr    error
 		beforeCall bool
 		stop       bool
+		end        bool
 	}{
 		{name: "failed before admission", edgeErr: cause, beforeCall: true},
 		{name: "failed at handoff", edgeErr: cause},
 		{name: "declared stop-shaped failure", edgeErr: process.ErrPipelineStopped},
 		{name: "certified stop", stop: true},
+		{name: "normal end at handoff", end: true},
 		{name: "healthy"},
 	} {
 		t.Run(outcome.name, func(t *testing.T) {
@@ -64,6 +67,8 @@ func TestConnectorCallReceiverOutcome(t *testing.T) {
 				defer stop(nil)
 				proc.Ctx = ctx
 				child.WithBatchCallback(func(int) { stop(process.ErrPipelineStopped) })
+			case outcome.end:
+				child.WithBatchCallback(func(int) { require.True(t, reg.SendEnd()) })
 			}
 
 			result, err := conn.Call(proc)
@@ -72,6 +77,13 @@ func TestConnectorCallReceiverOutcome(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
+			if outcome.end {
+				require.Equal(t, vm.ExecNext, result.Status)
+				result, err = conn.Call(proc)
+				require.NoError(t, err)
+				require.Equal(t, vm.ExecStop, result.Status)
+				return
+			}
 			if outcome.stop {
 				if result.Status != vm.ExecStop {
 					result, err = conn.Call(proc)
@@ -91,6 +103,73 @@ func TestConnectorCallReceiverOutcome(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, received)
 			require.Equal(t, 1, received.RowCount())
+		})
+	}
+}
+
+func TestConnectorFlushReceiverOutcome(t *testing.T) {
+	cause := moerr.NewInternalErrorNoCtx("receiver failed during flush")
+	for _, tc := range []struct {
+		name    string
+		edgeErr error
+		cancel  error
+		wantErr error
+	}{
+		{name: "normal end"},
+		{name: "receiver error", edgeErr: cause, wantErr: cause},
+		{name: "receiver error before certified stop", edgeErr: cause, cancel: process.ErrPipelineStopped, wantErr: cause},
+		{name: "receiver error before cancellation", edgeErr: cause, cancel: context.Canceled, wantErr: cause},
+		{name: "sender cancellation cause", cancel: cause, wantErr: cause},
+		{name: "sender cancellation", cancel: context.Canceled, wantErr: context.Canceled},
+		{name: "sender deadline", cancel: context.DeadlineExceeded, wantErr: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			ctx, cancel := context.WithCancelCause(proc.Ctx)
+			defer cancel(nil)
+			proc.Ctx = ctx
+			reg := process.NewPipelineEdge(1, 1)
+			bat := mergeTestBatch(t, proc, 0, 1, false)
+			child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat})
+			defer child.Free(proc, false, nil)
+			child.WithEndOfDataCallback(func() {
+				// Publish after the capacity gate, before flushing the pending row.
+				if tc.edgeErr != nil {
+					require.True(t, reg.SendError(tc.edgeErr))
+				}
+				switch tc.cancel {
+				case nil:
+					if tc.edgeErr == nil {
+						require.True(t, reg.SendEnd())
+					}
+				case context.DeadlineExceeded:
+					expired, release := context.WithDeadlineCause(ctx, time.Time{}, cause)
+					t.Cleanup(release)
+					proc.Ctx = expired
+				default:
+					cancel(tc.cancel)
+				}
+			})
+			conn := NewArgument().WithReg(reg)
+			defer conn.Release()
+			conn.MergeSmallBatches = true
+			conn.AppendChild(child)
+			require.NoError(t, conn.Prepare(proc))
+			defer conn.Reset(proc, true, context.Canceled)
+
+			result, err := conn.Call(proc)
+			require.NoError(t, err)
+			require.Same(t, batch.EmptyBatch, result.Batch)
+			require.Empty(t, reg.Ch2, "the row should still be pending")
+
+			result, err = conn.Call(proc)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, vm.ExecStop, result.Status)
+			require.Same(t, batch.EmptyBatch, result.Batch)
 		})
 	}
 }

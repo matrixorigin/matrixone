@@ -47,6 +47,7 @@ func TestDispatchCallStrictLocalReceiverOutcome(t *testing.T) {
 			}{
 				{name: "execution error", edgeErr: cause},
 				{name: "declared stop-shaped failure", edgeErr: process.ErrPipelineStopped},
+				{name: "execution error before certified stop", edgeErr: cause, stop: true},
 				{name: "certified stop", stop: true},
 				{name: "healthy"},
 			} {
@@ -70,10 +71,10 @@ func TestDispatchCallStrictLocalReceiverOutcome(t *testing.T) {
 					defer d.Reset(proc, true, context.Canceled)
 
 					queryCtx := proc.Ctx
-					switch {
-					case outcome.edgeErr != nil:
+					if outcome.edgeErr != nil {
 						require.True(t, reg.SendError(outcome.edgeErr))
-					case outcome.stop:
+					}
+					if outcome.stop {
 						ctx, stop := context.WithCancelCause(queryCtx)
 						defer stop(nil)
 						proc.Ctx = ctx
