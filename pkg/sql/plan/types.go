@@ -723,6 +723,11 @@ type QueryBuilder struct {
 	// estimate: too small a filter passes most of what it should reject.
 	capacityRows map[*plan.Node]float64
 
+	// runtimeFilterScans holds, for each join whose runtime filter scaled a
+	// scan of its probe input, that scan and the rows it was scaled to. The
+	// join's estimate then must not apply the build side's filtering again.
+	runtimeFilterScans map[*plan.Node]runtimeFilterScan
+
 	// groupingSetCandidates are internally generated UNION ALL branches whose
 	// common input can be shared after CTE reuse has established any nested
 	// producer boundaries.
