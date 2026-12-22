@@ -656,6 +656,9 @@ func (bc *BindContext) addUsingCol(col string, typ plan.Node_JoinType, left, rig
 
 	leftCoalesce := left.outerUsingCols[col]
 	rightCoalesce := right.outerUsingCols[col]
+	if err := bc.checkUsingMemberLists(col, leftBinding, leftCoalesce, rightBinding, rightCoalesce); err != nil {
+		return nil, err
+	}
 
 	chosen, chosenCoalesce := leftBinding, leftCoalesce
 	if typ == plan.Node_RIGHT {
@@ -708,6 +711,44 @@ func (bc *BindContext) addUsingCol(col string, typ plan.Node_JoinType, left, rig
 	expr, err := BindFuncExprImplByPlanExpr(bc.binder.GetContext(), "=", []*plan.Expr{leftEq, rightEq})
 
 	return expr, err
+}
+
+// checkUsingMemberLists rejects a USING column whose sides are ENUM or SET
+// columns with member lists that number a label differently. The equality
+// compares stored ordinals and bitmaps, so it would match different labels.
+// Comparing labels instead costs the join its index lookup and runtime filter.
+// A side merged by a prior FULL OUTER JOIN ... USING(col) stands for all its
+// arms. A View may still be defined with such a join, so that one an earlier
+// version created can be described, dumped and restored; reading it fails.
+func (bc *BindContext) checkUsingMemberLists(col string, left *Binding, leftArms []string, right *Binding, rightArms []string) error {
+	columns := make([]*plan.Type, 0, 2)
+	operand := func(binding *Binding, arms []string) string {
+		if len(arms) < 2 {
+			columns = append(columns, binding.types[binding.colIdByName[col]])
+			return binding.table + "." + col
+		}
+		names := make([]string, len(arms))
+		for i, table := range arms {
+			arm := bc.bindingByTable[table]
+			columns = append(columns, arm.types[arm.colIdByName[col]])
+			names[i] = table + "." + col
+		}
+		return "coalesce(" + strings.Join(names, ", ") + ")"
+	}
+	leftName, rightName := operand(left, leftArms), operand(right, rightArms)
+	for i, typ := range columns {
+		for _, other := range columns[:i] {
+			if isEnumOrSetPlanType(typ) && isEnumOrSetPlanType(other) && !sameMySQLSpecialMemberNumbering(typ, other) {
+				if _, viewBinding := bc.builder.compCtx.(persistentRelationResolver); viewBinding {
+					return nil
+				}
+				return moerr.NewNotSupportedf(bc.binder.GetContext(),
+					"JOIN USING or NATURAL JOIN on column '%s', whose ENUM or SET member lists differ; use ON %s = %s",
+					col, leftName, rightName)
+			}
+		}
+	}
+	return nil
 }
 
 // buildUsingEqOperand returns the operand for one side of a USING equality.

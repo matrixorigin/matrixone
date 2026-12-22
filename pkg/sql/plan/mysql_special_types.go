@@ -1068,6 +1068,66 @@ func mysqlSpecialOrderTypesCompatible(left, right *plan.Type) bool {
 		left.Charset == right.Charset && left.EnumCollation == right.EnumCollation
 }
 
+// sameMySQLSpecialMemberNumbering reports whether equal stored values of two
+// ENUM or SET columns mean equal labels: every member the lists share by
+// position is the same label, so one list may only append members to the other.
+func sameMySQLSpecialMemberNumbering(left, right *plan.Type) bool {
+	if left.Id == right.Id && left.Enumvalues == right.Enumvalues && left.Charset == right.Charset {
+		return true
+	}
+	members := func(typ *plan.Type) ([]string, bool) {
+		if isSetPlanType(typ) {
+			return types.DecodeSetValues(typ.Enumvalues), true
+		}
+		decoded, err := types.DecodeEnumMembers(typ.Enumvalues, typ.GetEnumEncoding())
+		return decoded, err == nil
+	}
+	leftMembers, leftOK := members(left)
+	rightMembers, rightOK := members(right)
+	if !leftOK || !rightOK {
+		// An unreadable list is reported where its labels are read.
+		return true
+	}
+	if left.Id != right.Id {
+		// The third member of an ENUM is stored as 3, which in a SET is its
+		// first two members together.
+		enumMembers, setMembers := leftMembers, rightMembers
+		if isSetPlanType(left) {
+			enumMembers, setMembers = rightMembers, leftMembers
+		}
+		if len(enumMembers) > 2 && len(setMembers) > 1 {
+			return false
+		}
+	}
+	for i := range min(len(leftMembers), len(rightMembers)) {
+		if !sameMySQLSpecialLabel(leftMembers[i], left, rightMembers[i], right) {
+			return false
+		}
+	}
+	return true
+}
+
+// sameMySQLSpecialLabel compares two members in the collations of both columns.
+// The type of a SET does not record its collation; its labels then count as
+// equal regardless of case, as in the default collation.
+func sameMySQLSpecialLabel(left string, leftType *plan.Type, right string, rightType *plan.Type) bool {
+	if left == right {
+		return true
+	}
+	for _, typ := range []*plan.Type{leftType, rightType} {
+		identity := typ.EnumCollation
+		if isSetPlanType(typ) || identity == 0 {
+			identity = types.EnumCollationGeneralCI
+		}
+		leftKey, leftErr := types.EnumMemberKey(identity, left)
+		rightKey, rightErr := types.EnumMemberKey(identity, right)
+		if leftErr != nil || rightErr != nil || leftKey != rightKey {
+			return false
+		}
+	}
+	return true
+}
+
 // enumEqualityKey keeps error ordinal zero distinct from an empty member.
 // Equivalent declared labels share their first ordinal, as they do in ENUM
 // grouping and DISTINCT. The common unique-domain case uses the raw ordinal.

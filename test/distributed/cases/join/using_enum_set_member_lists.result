@@ -1,0 +1,128 @@
+drop database if exists using_enum_set;
+create database using_enum_set;
+use using_enum_set;
+create table a (id int primary key, e enum('red','blue'), s set('x','y'));
+create table b (id int primary key, e enum('blue','red'), s set('y','x'));
+create table same_list (id int primary key, e enum('red','blue'), s set('x','y'));
+create table appended (id int primary key, e enum('red','blue','green'), s set('x','y','z'));
+create table other_case (id int primary key, e enum('Red','BLUE'), s set('X','Y'));
+create table inserted (id int primary key, e enum('green','red','blue'));
+create table numbers (id int primary key, e int);
+insert into a values (1,'red','x'),(2,'blue','x,y'),(3,null,null);
+insert into b values (1,'red','x'),(2,'blue','x,y'),(3,null,null);
+insert into same_list select * from a;
+insert into appended values (1,'red','x'),(2,'blue','x,y'),(4,'green','z');
+insert into other_case values (1,'Red','X'),(2,'BLUE','X,Y');
+insert into inserted values (1,'red'),(2,'blue');
+insert into numbers values (1,1),(2,2);
+select a.id, b.id from a join b using (e);
+not supported: JOIN USING or NATURAL JOIN on column 'e', whose ENUM or SET member lists differ; use ON a.e = b.e
+select a.id, b.id from a join b using (s);
+not supported: JOIN USING or NATURAL JOIN on column 's', whose ENUM or SET member lists differ; use ON a.s = b.s
+select a.id, b.id from b join a using (e);
+not supported: JOIN USING or NATURAL JOIN on column 'e', whose ENUM or SET member lists differ; use ON b.e = a.e
+select a.id from a join b using (id, e);
+not supported: JOIN USING or NATURAL JOIN on column 'e', whose ENUM or SET member lists differ; use ON a.e = b.e
+select id from a natural join b;
+not supported: JOIN USING or NATURAL JOIN on column 'e', whose ENUM or SET member lists differ; use ON a.e = b.e
+select a.id from a left join b using (e);
+not supported: JOIN USING or NATURAL JOIN on column 'e', whose ENUM or SET member lists differ; use ON a.e = b.e
+select a.id from a right join b using (e);
+not supported: JOIN USING or NATURAL JOIN on column 'e', whose ENUM or SET member lists differ; use ON a.e = b.e
+select e from a full join b using (e);
+not supported: JOIN USING or NATURAL JOIN on column 'e', whose ENUM or SET member lists differ; use ON a.e = b.e
+select id from a natural left join b;
+not supported: JOIN USING or NATURAL JOIN on column 'e', whose ENUM or SET member lists differ; use ON a.e = b.e
+select a.id from a join inserted using (e);
+not supported: JOIN USING or NATURAL JOIN on column 'e', whose ENUM or SET member lists differ; use ON a.e = inserted.e
+select count(*) from a full join appended using (e) join b using (e);
+not supported: JOIN USING or NATURAL JOIN on column 'e', whose ENUM or SET member lists differ; use ON coalesce(a.e, appended.e) = b.e
+prepare p1 from 'select a.id from a join b using (e)';
+not supported: JOIN USING or NATURAL JOIN on column 'e', whose ENUM or SET member lists differ; use ON a.e = b.e
+select a.id, b.id from a join b on a.e = b.e order by a.id;
+➤ id[4,32,0]  ¦  id[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2
+select a.id, b.id from a join b on a.s = b.s order by a.id;
+➤ id[4,32,0]  ¦  id[4,32,0]  𝄀
+1  ¦  1
+select a.id from a join b using (id) where a.e = b.e order by a.id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+select a.id, t.id from a join same_list t using (e) order by a.id;
+➤ id[4,32,0]  ¦  id[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2
+select a.id, t.id from a join same_list t using (s) order by a.id;
+➤ id[4,32,0]  ¦  id[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2
+select id, e, s from a natural join same_list order by id;
+➤ id[4,32,0]  ¦  e[1,4,0]  ¦  s[1,3,0]  𝄀
+1  ¦  red  ¦  x  𝄀
+2  ¦  blue  ¦  x,y
+select a.id, t.id from a join appended t using (e) order by a.id;
+➤ id[4,32,0]  ¦  id[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2
+select a.id, t.id from appended t join a using (s) order by a.id;
+➤ id[4,32,0]  ¦  id[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2
+select e, a.id, t.id from a full join appended t using (e) order by e, a.id, t.id;
+➤ e[12,65535,0]  ¦  id[4,32,0]  ¦  id[4,32,0]  𝄀
+null  ¦  3  ¦  null  𝄀
+blue  ¦  2  ¦  2  𝄀
+green  ¦  null  ¦  4  𝄀
+red  ¦  1  ¦  1
+select a.id, t.id from a join other_case t using (e) order by a.id;
+➤ id[4,32,0]  ¦  id[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2
+select a.id, t.id from a join numbers t using (e) order by a.id;
+➤ id[4,32,0]  ¦  id[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2
+select x.id, y.id from (select * from a) x join (select * from b) y using (e) order by x.id;
+➤ id[4,32,0]  ¦  id[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2
+create table set2 (id int primary key, e set('red','blue'));
+create table set3 (id int primary key, e set('red','blue','green'));
+insert into set2 values (1,'red'),(2,'blue'),(3,'red,blue');
+insert into set3 values (1,'red'),(2,'blue'),(3,'red,blue'),(4,'green');
+select a.id, t.id from a join set2 t using (e) order by a.id;
+➤ id[4,32,0]  ¦  id[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2
+select x.id, t.id from appended x join set3 t using (e) order by x.id;
+not supported: JOIN USING or NATURAL JOIN on column 'e', whose ENUM or SET member lists differ; use ON x.e = t.e
+create view v as select a.id, a.e from a join b using (e);
+create view v2 as select id from v;
+show create view v;
+➤ View[12,1,0]  ¦  Create View[12,58,0]  ¦  character_set_client[12,7,0]  ¦  collation_connection[12,18,0]  𝄀
+v  ¦  create view v as select a.id, a.e from a join b using (e);  ¦  utf8mb4  ¦  utf8mb4_general_ci
+desc v;
+➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
+id  ¦  int  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀
+e  ¦  enum('red','blue')  ¦  YES  ¦    ¦  null  ¦    ¦  
+select * from v;
+not supported: JOIN USING or NATURAL JOIN on column 'e', whose ENUM or SET member lists differ; use ON a.e = b.e
+select * from v2;
+not supported: JOIN USING or NATURAL JOIN on column 'e', whose ENUM or SET member lists differ; use ON a.e = b.e
+create or replace view v as select a.id, a.e from a join b on a.e = b.e;
+select * from v2 order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+create table bin1 (id int, e enum('red','blue') collate utf8mb4_bin);
+create table bin2 (id int, e enum('Red','BLUE') collate utf8mb4_bin);
+insert into bin1 values (1,'red');
+insert into bin2 values (1,'Red');
+select count(*) from bin1 join bin2 using (e);
+not supported: JOIN USING or NATURAL JOIN on column 'e', whose ENUM or SET member lists differ; use ON bin1.e = bin2.e
+select count(*) from bin1 join bin2 on bin1.e = bin2.e;
+➤ count(*)[-5,64,0]  𝄀
+0
+drop database using_enum_set;
