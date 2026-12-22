@@ -219,3 +219,47 @@ run_plan_race_shards example.org/fixture/plan`, "bash", tools)
 		})
 	}
 }
+
+func TestCoverageClusterPackages(t *testing.T) {
+	tools, err := filepath.Abs("ut_tools.bash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	const module = "github.com/matrixorigin/matrixone"
+	for name, src := range map[string]string{
+		"go.mod":                  "module " + module + "\n\ngo 1.24\n",
+		"pkg/embed/embed.go":      "package embed",
+		"pkg/embed/embed_test.go": "package embed",
+		"pkg/testutil/clusteradmission/admission.go": "package clusteradmission",
+		"pkg/helper/helper.go":                       "package helper\nimport _ \"" + module + "/pkg/embed\"",
+		"pkg/consumer/consumer_test.go":              "//go:build matrixone_test\n\npackage consumer_test\nimport _ \"" + module + "/pkg/helper\"",
+		"pkg/service/service_test.go":                "package service\nimport _ \"" + module + "/pkg/testutil/clusteradmission\"",
+		"pkg/light/light_test.go":                    "package light",
+	} {
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(src+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(scope string) (string, error) {
+		cmd := exec.Command("bash", "-c", `source "$1"; TAGS=matrixone_test GO_MODULE_MODE=-mod=readonly list_embedded_cluster_test_packages "$2"`, "bash", tools, scope)
+		cmd.Dir = root
+		cmd.Env = append(os.Environ(), "GOWORK=off")
+		out, err := cmd.Output()
+		return strings.TrimSpace(string(out)), err
+	}
+	want := strings.Join([]string{module + "/pkg/consumer", module + "/pkg/embed", module + "/pkg/service"}, "\n")
+	if got, err := run("./..."); err != nil || got != want {
+		t.Fatalf("full scope: %q, %v", got, err)
+	}
+	if got, err := run("./pkg/consumer"); err != nil || got != module+"/pkg/consumer" {
+		t.Fatalf("partial scope: %q, %v", got, err)
+	}
+	if _, err := run("./missing"); err == nil {
+		t.Fatal("lost discovery failure")
+	}
+}
