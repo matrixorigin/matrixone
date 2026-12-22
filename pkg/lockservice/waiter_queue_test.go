@@ -76,14 +76,21 @@ func TestIterTxns(t *testing.T) {
 
 		q.put(w1, w2, w3)
 
-		var values [][]byte
-		v := 0
-		q.iter(func(w *waiter) bool {
-			values = append(values, w.txn.TxnID)
-			v++
-			return v < 2
+		lock := Lock{waiters: q}
+		var got []string
+		lock.IterWaiters(func(txn pb.WaitTxn) bool {
+			got = append(got, string(txn.TxnID))
+			return len(got) < 2
 		})
-		assert.Equal(t, [][]byte{[]byte("w1"), []byte("w2")}, values)
+		assert.Equal(t, []string{"w1", "w2"}, got)
+
+		// An early stop must leave the entire queue visible to the next observer.
+		got = nil
+		lock.IterWaiters(func(txn pb.WaitTxn) bool {
+			got = append(got, string(txn.TxnID))
+			return true
+		})
+		assert.Equal(t, []string{"w1", "w2", "w3"}, got)
 	})
 }
 

@@ -240,7 +240,7 @@ func (preInsertUnique *PreInsertUnique) publishODKUAction(proc *process.Process,
 	}
 	if inserting {
 		if prefix := int(owner) - rows.origins.RowCount(); prefix > 0 {
-			if err = rows.appendNullOrigins(proc, preInsertUnique.ctr.actions.nullImage, prefix); err != nil {
+			if err = rows.appendNullOrigins(proc, prefix); err != nil {
 				return -1, 0, err
 			}
 		}
@@ -431,7 +431,7 @@ func (preInsertUnique *PreInsertUnique) appendODKUImages(proc *process.Process, 
 	}
 	if image == a.snapshot {
 		if prefix := owner - rows.origins.RowCount(); prefix > 0 {
-			if err := rows.appendNullOrigins(proc, a.nullImage, prefix); err != nil {
+			if err := rows.appendNullOrigins(proc, prefix); err != nil {
 				return err
 			}
 		}
@@ -443,7 +443,7 @@ func (preInsertUnique *PreInsertUnique) appendODKUImages(proc *process.Process, 
 		}
 		rows.origins.AddRowCount(count)
 	} else if rows.origins.RowCount() != 0 {
-		if err := rows.appendNullOrigins(proc, a.nullImage, count); err != nil {
+		if err := rows.appendNullOrigins(proc, count); err != nil {
 			return err
 		}
 	}
@@ -451,18 +451,12 @@ func (preInsertUnique *PreInsertUnique) appendODKUImages(proc *process.Process, 
 	return nil
 }
 
-func (rows *odkuActionRows) appendNullOrigins(proc *process.Process, nullImage *batch.Batch, count int) error {
-	for i, dst := range rows.origins.Vecs {
+func (rows *odkuActionRows) appendNullOrigins(proc *process.Process, count int) error {
+	for _, dst := range rows.origins.Vecs {
 		if err := context.Cause(proc.Ctx); err != nil {
 			return err
 		}
-		var err error
-		if count == 1 {
-			err = dst.UnionNull(proc.Mp())
-		} else {
-			err = dst.UnionMulti(nullImage.Vecs[i], 0, count, proc.Mp())
-		}
-		if err != nil {
+		if err := vector.AppendMultiFixed(dst, 0, true, count, proc.Mp()); err != nil {
 			return err
 		}
 	}
