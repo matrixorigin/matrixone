@@ -74,9 +74,13 @@ update nhf set v = '[55,55,55,55]' where a = 1;
 update ni8 set v = '[55,55,55,55]' where a = 1;
 update nu8 set v = '[55,55,55,55]' where a = 1;
 select sleep(30);
+-- @wait_expect(2, 120)
 select a from nbf order by l2_distance(v,'[1,1,1,1]') limit 3;
+-- @wait_expect(2, 120)
 select a from nhf order by l2_distance(v,'[1,1,1,1]') limit 3;
+-- @wait_expect(2, 120)
 select a from ni8 order by l2_distance(v,'[1,1,1,1]') limit 3;
+-- @wait_expect(2, 120)
 select a from nu8 order by l2_distance(v,'[1,1,1,1]') limit 3;
 
 drop table nbf;
