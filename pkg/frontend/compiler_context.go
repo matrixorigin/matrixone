@@ -271,11 +271,11 @@ func (tcc *TxnCompilerContext) ClientProgramName() string {
 	if ses == nil {
 		return ""
 	}
-	resp := ses.GetResponser()
-	if resp == nil {
+	resp, ok := ses.GetResponser().(*MysqlResp)
+	if !ok || resp == nil {
 		return ""
 	}
-	if proto, ok := resp.MysqlRrWr().(*MysqlProtocolImpl); ok {
+	if proto, ok := resp.MysqlRrWr().(*MysqlProtocolImpl); ok && proto != nil {
 		return proto.GetConnectAttrs()["program_name"]
 	}
 	return ""
