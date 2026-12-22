@@ -83,3 +83,18 @@ func TestMemberOfSyntaxErrors(t *testing.T) {
 		require.Error(t, err, input)
 	}
 }
+
+func TestMemberIdentifierAndExecutableComment(t *testing.T) {
+	for _, sql := range []string{
+		"select member(1)",
+		"select 1 /*!80000 member of (x) */",
+		"select 1 /*!80000 member (x) */",
+		"select x /*!80000 member FROM t */",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := ParseOne(context.Background(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+		})
+	}
+}

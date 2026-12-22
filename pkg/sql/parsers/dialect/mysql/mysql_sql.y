@@ -795,6 +795,7 @@ func sqlTaskInt64(v any) int64 {
 %type <parenTableExpr> table_subquery
 %type <str> inner_join straight_join outer_join natural_join apply_type dedup_join
 %type <funcType> func_type_opt
+%type <str> generic_function_name
 %type <funcExpr> function_call_generic
 %type <funcExpr> function_call_keyword
 %type <funcExpr> function_call_nonkeyword
@@ -13196,8 +13197,12 @@ std_dev_pop:
 |   STDDEV
 |   STDDEV_POP
 
+generic_function_name:
+    ID
+|   MEMBER
+
 function_call_generic:
-    ID '(' expression_list_opt ')'
+    generic_function_name '(' expression_list_opt ')'
     {
         name := tree.NewUnresolvedColName($1)
         $$ = &tree.FuncExpr{
