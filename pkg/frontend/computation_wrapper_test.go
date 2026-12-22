@@ -68,7 +68,7 @@ func TestShowResultMetadata(t *testing.T) {
 		sql   string
 		names []string
 	}{
-		{"show columns from nation", []string{"Field", "Type", "Null", "Key", "Default", "Extra", "Comment"}},
+		{"show columns from nation", []string{"Field", "Type", "Null", "Key", "Default", "Extra"}},
 		{"show full columns from nation", []string{"Field", "Type", "Collation", "Null", "Key", "Default", "Extra", "Privileges", "Comment"}},
 	} {
 		cw := build(tc.sql)
@@ -626,7 +626,7 @@ func TestPreparedDDLNeedsCatalogRefresh(t *testing.T) {
 func TestPreparedShowNeedsCatalogRefresh(t *testing.T) {
 	for _, stmt := range []tree.Statement{
 		&tree.ShowCreateDatabase{}, &tree.ShowCreateTable{}, &tree.ShowCreateView{},
-		&tree.ShowTables{}, &tree.ShowColumns{}, &tree.ShowTableStatus{}, &tree.ShowIndex{},
+		&tree.ShowStatus{}, &tree.ShowTables{}, &tree.ShowColumns{}, &tree.ShowTableStatus{}, &tree.ShowIndex{},
 		&tree.ShowTableNumber{}, &tree.ShowColumnNumber{}, &tree.ShowTableValues{},
 	} {
 		require.True(t, preparedShowNeedsCatalogRefresh(stmt), "%T", stmt)
@@ -1591,4 +1591,14 @@ func TestRebuildPreparedShowRefreshesAdmission(t *testing.T) {
 		})
 		require.NoError(t, err)
 	}
+}
+
+func TestSessionShowFieldsIndependent(t *testing.T) {
+	first, second := &Session{}, &Session{}
+	compiler := &TxnCompilerContext{execCtx: &ExecCtx{ses: first}}
+	require.Zero(t, compiler.SessionShowFields())
+	first.showFields.Add(3)
+	require.Equal(t, uint64(3), compiler.SessionShowFields())
+	compiler.execCtx.ses = second
+	require.Zero(t, compiler.SessionShowFields())
 }

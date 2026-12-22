@@ -952,6 +952,54 @@ func TestFoundRowsProxyMigration(t *testing.T) {
 	}
 }
 
+func TestShowFieldsProxyMigration(t *testing.T) {
+	stubSeededRoleRuleCache(t)
+	const name = "Com_show_fields"
+	check := func(ses *Session, wire *testConn, want string) {
+		t.Helper()
+		packets := scalarSQL(t, ses, wire, "show session status like 'Com_show_fields'")
+		require.Len(t, packets, 6, "a two-column status result contains one text row")
+		row := append([]byte{byte(len(name))}, name...)
+		row = append(row, byte(len(want)))
+		row = append(row, want...)
+		require.Equal(t, row, packets[4])
+	}
+
+	source, sourceWire := newScalarSQLTestSession(t, 64)
+	// The old protocol can migrate zero but refuses a counter it cannot carry.
+	payload, err := exportMigrationSnapshot(source, false)
+	require.NoError(t, err)
+	require.Empty(t, payload)
+	// Seed the source status independently of the table-catalog path.
+	source.showFields.Store(2)
+	_, err = exportMigrationSnapshot(source, false)
+	require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+	check(source, sourceWire, "2")
+	source.SetTenantInfo(getDefaultAccount())
+	source.ruleCache = &roleRuleCache{}
+
+	rt := &Routine{mc: newMigrateController()}
+	rt.setSession(source)
+	exported := &query.MigrateConnFromResponse{}
+	require.NoError(t, rt.migrateConnectionFromWithContext(t.Context(), &query.MigrateConnFromRequest{UserDefinedVarsSupported: true}, exported))
+	req := &query.MigrateConnToRequest{ConnID: 65, RoleState: exported.RoleState, UserDefinedVars: exported.UserDefinedVars}
+	data, err := req.Marshal()
+	require.NoError(t, err)
+	var decoded query.MigrateConnToRequest
+	require.NoError(t, decoded.Unmarshal(data))
+
+	destination, destinationWire := newScalarSQLTestSession(t, 65)
+	check(destination, destinationWire, "0")
+	destination.SetTenantInfo(getDefaultAccount())
+	destination.ruleCache = &roleRuleCache{}
+	require.NoError(t, Migrate(t.Context(), destination, &decoded))
+	destination.SetTenantInfo(nil)
+	check(destination, destinationWire, "2")
+
+	fresh, freshWire := newScalarSQLTestSession(t, 66)
+	check(fresh, freshWire, "0")
+}
+
 func TestFoundRowsBinaryPreparedMetadata(t *testing.T) {
 	ses, wire := newScalarSQLTestSession(t, 64)
 	// The fixed part follows six short length-encoded strings.

@@ -91,7 +91,8 @@ func TestGetSelectColumnsKeepsShowColumnsBehavior(t *testing.T) {
 		columnCount       int
 		thirdMetadataName string
 	}{
-		{name: "regular", columnCount: 7, thirdMetadataName: "Null"},
+		{name: "regular", columnCount: 6, thirdMetadataName: "Null"},
+		{name: "catalog", columnCount: 7, thirdMetadataName: "Null"},
 		{name: "full", columnCount: 9, thirdMetadataName: "Collation"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
