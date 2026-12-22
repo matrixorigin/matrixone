@@ -11,18 +11,22 @@ set autocommit = 0;
 -- The first statement with autocommit disabled must use the same admission rule.
 -- @regex("^not supported: ALTER TABLE RENAME in an active transaction$", true)
 alter table rn_first rename to rn_first_new;
+-- SET TRANSACTION fails if the rejected rename left a transaction open.
+set transaction isolation level read committed;
 select nextval('rn_first');
 rollback;
 set autocommit = 1;
 
--- Prepared statements must use the database captured at PREPARE time, not the
--- database active when EXECUTE starts.
+select nextval('rn_first');
 create temporary table rn_first (id int);
 set autocommit = 0;
 alter table rn_first rename to shadow_new;
 rollback;
 set autocommit = 1;
 drop temporary table rn_first;
+
+-- Prepared statements must use the database captured at PREPARE time, not the
+-- database active when EXECUTE starts.
 drop database if exists issue34973_prepare_a;
 drop database if exists issue34973_prepare_b;
 create database issue34973_prepare_a;

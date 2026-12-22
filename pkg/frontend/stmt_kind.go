@@ -225,6 +225,10 @@ func statementCanBeExecutedInUncommittedTransaction(
 	stmt tree.Statement,
 ) (bool, error) {
 
+	return statementAllowedInTxn(ctx, ses, stmt, "")
+}
+
+func statementAllowedInTxn(ctx context.Context, ses FeSession, stmt tree.Statement, defaultDatabase string) (bool, error) {
 	switch st := stmt.(type) {
 	//ddl statement
 	case *tree.CreateTable, *tree.CreateIndex, *tree.CreateView, *tree.CreatePropertyGraph, *tree.AlterView,
@@ -236,7 +240,7 @@ func statementCanBeExecutedInUncommittedTransaction(
 		//}
 		return true, nil
 	case *tree.AlterTable:
-		if err := checkSequenceRename(ctx, ses, st, ""); err != nil {
+		if err := checkSequenceRename(ctx, ses, st, defaultDatabase); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -320,12 +324,11 @@ func statementCanBeExecutedInUncommittedTransaction(
 		}
 		return preparedSQLCanBeExecutedInUncommittedTransaction(ctx, ses, prepareSQL)
 	case *tree.Execute:
-		preName := string(st.Name)
-		preStmt, err := ses.GetPrepareStmt(ctx, preName)
+		effective, database, err := effectiveStatementForTxn(ctx, ses, st)
 		if err != nil {
 			return false, err
 		}
-		return statementCanBeExecutedInUncommittedTransaction(ctx, ses, preStmt.PrepareStmt)
+		return statementAllowedInTxn(ctx, ses, effective, database)
 	case *tree.Deallocate, *tree.Reset:
 		return true, nil
 	case *tree.LockTableStmt, *tree.UnLockTableStmt:

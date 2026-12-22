@@ -5644,9 +5644,10 @@ func canExecuteStatementInUncommittedTransaction(
 	reqCtx context.Context,
 	ses FeSession,
 	stmt tree.Statement,
+	defaultDatabase string,
 ) error {
 
-	can, err := statementCanBeExecutedInUncommittedTransaction(reqCtx, ses, stmt)
+	can, err := statementAllowedInTxn(reqCtx, ses, stmt, defaultDatabase)
 	if err != nil {
 		return err
 	}
@@ -6322,7 +6323,11 @@ func executeStmtWithWorkspace(ses FeSession,
 	if alter, ok := effectiveStmt.(*tree.AlterTable); ok && !autocommit &&
 		!execCtx.txnOpt.activeTxnAtStart {
 		if err = checkSequenceRename(execCtx.reqCtx, ses, alter, effectiveDefaultDatabase); err != nil {
-			return err
+			// We own this new transaction and have not called StartStatement.
+			// Roll it back in full while preserving the admission error.
+			finishTxnOnReturn = false
+			execCtx.txnOpt.byRollback = true
+			return rollbackTxnFunc(ses, err, execCtx)
 		}
 	}
 	// A statement that started without an active transaction could only run
@@ -7424,13 +7429,9 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 				logStatementStatus(execCtx.reqCtx, ses, stmt, fail, resolveErr)
 				return resolveErr
 			}
-			// Only a prepared rename needs the captured database. Keep the
-			// original statement for all other transaction admission checks.
-			if alter, ok := effectiveStmt.(*tree.AlterTable); ok && effectiveDefaultDatabase != "" && isAlterTableRename(alter) {
-				err = checkSequenceRename(execCtx.reqCtx, ses, alter, effectiveDefaultDatabase)
-			} else {
-				err = canExecuteStatementInUncommittedTransaction(execCtx.reqCtx, ses, stmt)
-			}
+			err = canExecuteStatementInUncommittedTransaction(
+				execCtx.reqCtx, ses, effectiveStmt, effectiveDefaultDatabase,
+			)
 			if err != nil {
 				logStatementStatus(execCtx.reqCtx, ses, stmt, fail, err)
 				return err
