@@ -1277,7 +1277,24 @@ func containsVolatileFunction(expr *plan.Expr) bool {
 	return containsVolatileFunctionImpl(expr, false)
 }
 
+// A volatility policy applies to the whole expression, including the
+// arguments of calls admitted as execution-stable.
+type volatilityPolicy uint8
+
+const (
+	strictVolatility volatilityPolicy = iota
+	guardedScalarLift
+	rowOrderingLabel
+)
+
 func containsVolatileFunctionImpl(expr *plan.Expr, allowCandidateAccessIntegerPolicy bool) bool {
+	if allowCandidateAccessIntegerPolicy {
+		return containsVolatileFunctionAllowing(expr, guardedScalarLift)
+	}
+	return containsVolatileFunctionAllowing(expr, strictVolatility)
+}
+
+func containsVolatileFunctionAllowing(expr *plan.Expr, policy volatilityPolicy) bool {
 	if expr == nil {
 		return true
 	}
@@ -1292,23 +1309,28 @@ func containsVolatileFunctionImpl(expr *plan.Expr, allowCandidateAccessIntegerPo
 		overloadID := exprImpl.F.Func.Obj & function.DistinctMask
 		overload, ok := function.GetFunctionByIdWithoutError(overloadID)
 		stablePolicy := false
-		if ok && allowCandidateAccessIntegerPolicy && isTemporalIntegerPolicyCast(expr) {
+		if ok && policy == guardedScalarLift && isTemporalIntegerPolicyCast(expr) {
 			unstable, known := function.GetFunctionValueUnstableByID(overloadID)
 			stablePolicy = known && !unstable && !overload.HasRowScopedDiagnostics() && !overload.IsRealTimeRelated()
-		} else if ok && allowCandidateAccessIntegerPolicy && validMySQLSpecialDisplayCall(exprImpl.F) {
+		} else if ok && (policy == guardedScalarLift || policy == rowOrderingLabel) && validMySQLSpecialDisplayCall(exprImpl.F) {
 			// The ENUM/SET label display of an operand under its own
 			// declaration maps every ordinal the type admits to its label,
 			// with no session input, clock or diagnostic (#35440). Its legacy
 			// real-time flag keeps folding and cross-execution reuse off;
-			// this lift only moves the call within one execution.
+			// both rewrites operate within one execution.
 			unstable, known := function.GetFunctionValueUnstableByID(overloadID)
 			stablePolicy = known && !unstable && !overload.HasRowScopedDiagnostics()
 		}
 		if !ok || (overload.CannotFold() && !stablePolicy) || function.IsTemporalTextDiagnosticCall(expr) {
 			return true
 		}
+		// Some external calls (e.g. llm_chat) have no volatility flag.
+		// Require positive proof for every other call in a newly admitted row.
+		if policy == rowOrderingLabel && !stablePolicy && !isProvenPureScalarFunction(exprImpl.F) {
+			return true
+		}
 		for _, arg := range exprImpl.F.Args {
-			if containsVolatileFunctionImpl(arg, allowCandidateAccessIntegerPolicy) {
+			if containsVolatileFunctionAllowing(arg, policy) {
 				return true
 			}
 		}
@@ -1317,27 +1339,27 @@ func containsVolatileFunctionImpl(expr *plan.Expr, allowCandidateAccessIntegerPo
 			return true
 		}
 		for _, item := range exprImpl.List.List {
-			if containsVolatileFunctionImpl(item, allowCandidateAccessIntegerPolicy) {
+			if containsVolatileFunctionAllowing(item, policy) {
 				return true
 			}
 		}
 	case *plan.Expr_W:
 		window := exprImpl.W
-		if window == nil || containsVolatileFunctionImpl(window.WindowFunc, allowCandidateAccessIntegerPolicy) {
+		if window == nil || containsVolatileFunctionAllowing(window.WindowFunc, policy) {
 			return true
 		}
 		for _, expr := range window.PartitionBy {
-			if containsVolatileFunctionImpl(expr, allowCandidateAccessIntegerPolicy) {
+			if containsVolatileFunctionAllowing(expr, policy) {
 				return true
 			}
 		}
 		for _, orderBy := range window.OrderBy {
-			if containsVolatileFunctionImpl(orderBy.GetExpr(), allowCandidateAccessIntegerPolicy) {
+			if containsVolatileFunctionAllowing(orderBy.GetExpr(), policy) {
 				return true
 			}
 		}
 		for _, bound := range []*plan.FrameBound{window.GetFrame().GetStart(), window.GetFrame().GetEnd()} {
-			if value := bound.GetVal(); value != nil && containsVolatileFunctionImpl(value, allowCandidateAccessIntegerPolicy) {
+			if value := bound.GetVal(); value != nil && containsVolatileFunctionAllowing(value, policy) {
 				return true
 			}
 		}
