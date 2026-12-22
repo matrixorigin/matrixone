@@ -2144,3 +2144,40 @@ func TestUpdateCDCTaskBranchesInSqlMock(t *testing.T) {
 		require.NoError(t, storage.Close())
 	})
 }
+
+func TestCDCRestartWaitsForPauseCompletion(t *testing.T) {
+	for _, status := range []task.TaskStatus{task.TaskStatus_PauseRequested, task.TaskStatus_Paused, task.TaskStatus_Running} {
+		t.Run(status.String(), func(t *testing.T) {
+			storage, mock := newMockStorage(t)
+			d := newCdcInfo(t)
+			d.TaskStatus = status
+			mock.ExpectBegin()
+			const update = "update mo_catalog.mo_cdc_task set state=? where task_id=?"
+			mock.ExpectExec(update).WithArgs("restarting", d.Metadata.ID).WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectQuery(selectDaemonTask + " order by task_id").WillReturnRows(newDaemonTaskRows(t, d))
+			if status == task.TaskStatus_PauseRequested {
+				mock.ExpectRollback()
+			} else {
+				mock.ExpectExec(updateDaemonTaskState+buildDaemonTaskWhereClause(newConditions(WithTaskStatusCond(status)))).
+					WithArgs(task.TaskStatus_RestartRequested, d.ID).WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectCommit()
+			}
+			n, err := storage.UpdateCDCTask(t.Context(), task.TaskStatus_RestartRequested,
+				func(ctx context.Context, _ task.TaskStatus, keys map[CDCTaskKey]struct{}, tx SqlExecutor) (int, error) {
+					keys[CDCTaskKey{AccountId: uint64(d.Details.AccountID), TaskId: d.Metadata.ID}] = struct{}{}
+					_, err := tx.ExecContext(ctx, update, "restarting", d.Metadata.ID)
+					return 1, err
+				})
+			if status == task.TaskStatus_PauseRequested {
+				require.ErrorContains(t, err, "while pause is pending")
+				require.Zero(t, n)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, 2, n)
+			}
+			mock.ExpectClose()
+			require.NoError(t, storage.Close())
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}

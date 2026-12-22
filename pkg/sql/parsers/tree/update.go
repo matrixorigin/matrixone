@@ -249,6 +249,8 @@ const (
 )
 
 type ExParamConst struct {
+	// Carried with the LOAD plan so preflight and execution use the same root.
+	LoadFileRoot  string `json:",omitempty"`
 	ScanType      int
 	FileSize      int64
 	FileStartOff  int64

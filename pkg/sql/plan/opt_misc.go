@@ -1252,14 +1252,18 @@ func isScalarAggregate(node *plan.Node) bool {
 }
 
 func hasVolatileGroupingConsumer(node *plan.Node) bool {
+	return groupingConsumerMatches(node, scalarResultMayChangeWhenRepeated)
+}
+
+func groupingConsumerMatches(node *plan.Node, match func(*plan.Expr) bool) bool {
 	// Aggregate IDs may carry DISTINCT flags. Only their arguments run per row.
 	for _, agg := range node.AggList {
-		if agg.GetF() == nil || slices.ContainsFunc(agg.GetF().Args, scalarResultMayChangeWhenRepeated) {
+		if agg.GetF() == nil || slices.ContainsFunc(agg.GetF().Args, match) {
 			return true
 		}
 	}
-	return slices.ContainsFunc(node.FilterList, scalarResultMayChangeWhenRepeated) ||
-		slices.ContainsFunc(node.ProjectList, scalarResultMayChangeWhenRepeated)
+	return slices.ContainsFunc(node.FilterList, match) ||
+		slices.ContainsFunc(node.ProjectList, match)
 }
 
 // A scalar aggregate drains its input. A projection can then evaluate every
@@ -1290,6 +1294,28 @@ func (builder *QueryBuilder) rewriteEffectlessAggToProject(rootID int32) {
 	visit(rootID, -1)
 }
 
+// SequencePublication marks unique grouping keys that must finish before
+// any consumer observes the session sequence state.
+const SequencePublication = "sequence_publication"
+
+// A projection can pair sequence reads with writes in row order. A group
+// evaluates whole vectors instead. Only replace the latter when the sole
+// required expression is a single, unconditional allocation.
+func singleNextvalKey(key *plan.Expr) bool {
+	for fn := key.GetF(); fn != nil && fn.Func != nil; fn = key.GetF() {
+		id, _ := function.DecodeOverloadID(fn.Func.Obj)
+		if id == function.NEXTVAL && len(fn.Args) == 1 {
+			name := fn.Args[0].GetLit()
+			return name != nil && name.Src == nil && name.GetSval() != ""
+		}
+		if id != function.CAST || len(fn.Args) != 2 {
+			return false
+		}
+		key = fn.Args[0]
+	}
+	return false
+}
+
 func (builder *QueryBuilder) projectUniqueGroups(id, drainRoot int32, single func(int32) bool) {
 	node := builder.qry.Nodes[id]
 	if len(node.Children) != 1 || len(node.BindingTags) < 2 || node.AggList != nil || node.ProjectList != nil || node.FilterList != nil ||
@@ -1309,14 +1335,16 @@ func (builder *QueryBuilder) projectUniqueGroups(id, drainRoot int32, single fun
 	}
 	groupCol := make([]int32, 0, len(node.GroupBy))
 	checked := make(map[[2]int32]groupingKeyInfo)
-	keepKeys := false
+	var required *plan.Expr
+	requiredCount := 0
 	for _, key := range node.GroupBy {
 		info, safe := builder.analyzeGroupingKey(key, input, checked)
 		if !safe {
 			if drainRoot < 0 || key == nil {
 				return
 			}
-			keepKeys = true
+			requiredCount++
+			required = key
 		}
 		if info.column != nil {
 			groupCol = append(groupCol, info.column.ColPos)
@@ -1325,10 +1353,11 @@ func (builder *QueryBuilder) projectUniqueGroups(id, drainRoot int32, single fun
 	if !containsAllPKs(groupCol, scan.TableDef) {
 		return
 	}
-	if keepKeys {
+	if requiredCount > 0 {
 		// Full consumption alone is insufficient. A streaming projection
 		// exposes each batch before later keys run. A volatile consumer
 		// (e.g. CURRVAL after NEXTVAL) can observe that difference.
+		publish := false
 		for cur := drainRoot; ; cur = builder.qry.Nodes[cur].Children[0] {
 			if !single(cur) {
 				return
@@ -1336,9 +1365,24 @@ func (builder *QueryBuilder) projectUniqueGroups(id, drainRoot int32, single fun
 			if cur == id {
 				break
 			}
-			if hasVolatileGroupingConsumer(builder.qry.Nodes[cur]) {
+			consumer := builder.qry.Nodes[cur]
+			if hasVolatileGroupingConsumer(consumer) {
+				// Materialization finishes the inner writes but preserves input
+				// batch boundaries. A downstream writer could change what a
+				// later batch reads. Only sequence reads may vary here.
+				if groupingConsumerMatches(consumer, func(expr *plan.Expr) bool {
+					return scalarResultMayVary(expr, true)
+				}) {
+					return
+				}
+				publish = true
+			}
+		}
+		if publish {
+			if node.ExtraOptions != "" || requiredCount != 1 || !singleNextvalKey(required) {
 				return
 			}
+			node.ExtraOptions = SequencePublication
 		}
 		if builder.groupingProjections == nil {
 			builder.groupingProjections = make(map[*plan.Node]bool)
@@ -1467,6 +1511,10 @@ func (builder *QueryBuilder) optimizeLikeExpr(nodeID int32) {
 		expr := node.FilterList[i]
 		fun := expr.GetF()
 		if fun != nil && fun.Func.ObjName == "like" {
+			// A byte prefix is not a necessary condition for a case-insensitive LIKE.
+			if len(fun.Args) > 0 && fun.Args[0].Typ.EnumEncoding == uint32(types.CharsetUTF8) {
+				continue
+			}
 			// Explicit ESCAPE changes how wildcard bytes are interpreted. Keep
 			// the original predicate intact instead of applying the two-argument
 			// prefix rewrite with its hard-coded default escape semantics.

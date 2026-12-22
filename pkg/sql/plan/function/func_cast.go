@@ -4097,6 +4097,22 @@ func packedDatetimeDecimal64(v types.Datetime, toType types.Type) (types.Decimal
 }
 
 func packedDatetimeDecimal128(v types.Datetime, toType types.Type) (types.Decimal128, error) {
+	if v >= types.ZeroDatetime && toType.Width > 0 && toType.Width <= 38 && toType.Scale >= 0 && toType.Scale <= 38 {
+		// The packed calendar value has at most 15 digits (Year returns uint16)
+		// and the fractional part has six, so this coefficient fits Decimal128.
+		// Unlike Decimal64's parser, Parse128 does not round these input digits.
+		// Scaling this exact coefficient therefore preserves its rounding.
+		coefficient, _ := (types.Decimal128{B0_63: uint64(packedDatetimeInt64(v))}).Mul128(
+			types.Decimal128{B0_63: types.MicroSecsPerSec})
+		coefficient, _ = coefficient.Add64(types.Decimal64(v.MicroSec()))
+		result, err := coefficient.Scale(toType.Scale - 6)
+		limit, _ := (types.Decimal128{B0_63: 1}).Scale(toType.Width)
+		if err == nil && result.Less(limit) {
+			return result, nil
+		}
+	}
+	// Preserve the parser's exact error, including the original value and
+	// width/scale handling, for overflow or unsupported internal inputs.
 	return types.ParseDecimal128(packedDatetimeDecimalString(v), toType.Width, toType.Scale)
 }
 
@@ -7542,7 +7558,19 @@ func strToStr(
 			}
 			// check the length.
 			s := convertByteSliceToString(v)
-			if (toType.Oid == types.T_char || toType.Oid == types.T_varchar) && utf8.RuneCountInString(s) > destLen {
+			if allowTrailingSpaceTrim && (toType.Oid == types.T_binary || toType.Oid == types.T_varbinary) {
+				if len(v) > destLen {
+					if strictStringWidth {
+						return formatDataTruncationError(ctx, from.GetSourceVector(), totype, fmt.Sprintf("Src length %v is larger than Dest length %v", len(v), destLen), reportDataTooLong)
+					}
+					if warnings := proc.GetWarningDiagnosticBatch(); warnings != nil {
+						warnings.AddWarning(moerr.WARN_DATA_TRUNCATED, func() string {
+							return "Data truncated for binary assignment"
+						})
+					}
+					v = v[:destLen]
+				}
+			} else if (toType.Oid == types.T_char || toType.Oid == types.T_varchar) && utf8.RuneCountInString(s) > destLen {
 				// CHAR/VARCHAR over-length handling:
 				//   - trailing-space exemption: when the excess runes are all
 				//     trailing spaces, accept by truncating even in strict mode
@@ -8592,7 +8620,7 @@ func formatCastError(ctx context.Context, vec *vector.Vector, typ types.Type, ex
 }
 
 // formatDataTruncationError preserves the legacy internal-error contract for
-// generic casts and reports 1406 only for CHAR/VARCHAR DML assignment casts.
+// generic casts and reports 1406 only for character and binary DML assignment casts.
 func formatDataTruncationError(
 	ctx context.Context,
 	vec *vector.Vector,
@@ -8601,7 +8629,7 @@ func formatDataTruncationError(
 	assignment ...bool,
 ) error {
 	if len(assignment) == 0 || !assignment[0] ||
-		(typ.Oid != types.T_char && typ.Oid != types.T_varchar) {
+		(typ.Oid != types.T_char && typ.Oid != types.T_varchar && typ.Oid != types.T_binary && typ.Oid != types.T_varbinary) {
 		return formatCastError(ctx, vec, typ, extraInfo)
 	}
 	var errStr string

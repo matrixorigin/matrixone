@@ -266,9 +266,7 @@ func PlanColsToExeCols(planCols []*plan.ColDef) []TableDef {
 			alg = compress.Lz4
 		}
 		colTyp := col.GetTyp()
-		attrType := types.New(types.T(colTyp.GetId()), colTyp.GetWidth(), colTyp.GetScale())
-		attrType.SetEnumEncoding(colTyp.GetEnumEncoding())
-		attrType.SetEnumCollation(colTyp.GetEnumCollation())
+		attrType := vector.ProtoTypeToType(colTyp)
 		exeCols[i] = &AttributeDef{
 			Attr: Attribute{
 				Name:          col.GetOriginCaseName(),
