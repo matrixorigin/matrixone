@@ -469,9 +469,11 @@ func (l *Lexer) acceptCalcFoundRows(stmt tree.Statement) {
 		return
 	}
 	query := stmt
+	// COM_STMT_PREPARE can wrap an EXPLAIN ANALYZE statement.
+	if prepared, ok := query.(*tree.PrepareStmt); ok {
+		query = prepared.Stmt
+	}
 	switch wrapped := query.(type) {
-	case *tree.PrepareStmt:
-		query = wrapped.Stmt
 	case *tree.ExplainStmt:
 		query = wrapped.Statement
 	case *tree.ExplainAnalyze:

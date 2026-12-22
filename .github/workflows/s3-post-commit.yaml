@@ -15,6 +15,7 @@ jobs:
     environment: ci
     timeout-minutes: 60
     outputs:
+      live_outcome: ${{ steps.live_s3.outcome }}
       case_results: ${{ steps.live_s3.outputs.case_results }}
     defaults:
       run:
@@ -45,8 +46,7 @@ jobs:
         timeout-minutes: 10
         with:
           go-version-file: go.mod
-          cache: true
-          cache-dependency-path: go.sum
+          cache: false
       - name: Set up CMake
         uses: matrixorigin/CI/actions/setup-cmake@79d51833cb3c11f559a15c74b189cc51d1d1fe62
       - name: Restore or build native dependencies
@@ -89,6 +89,7 @@ jobs:
         env:
           QE_WEBHOOK: ${{ secrets.WECHAT_QE_S3_BOT_WEBHOOK }}
           WECHAT_QE_S3_MENTION_MAP: ${{ secrets.WECHAT_QE_S3_MENTION_MAP }}
+          LIVE_OUTCOME: ${{ needs.s3.outputs.live_outcome }}
           CASE_RESULTS: ${{ needs.s3.outputs.case_results }}
           COMMIT_AUTHOR_LOGIN: ${{ github.event.head_commit.author.username }}
         run: |
@@ -121,6 +122,21 @@ jobs:
           else:
               failed = [f"{name} ({cases[name]})" for name in names if cases[name] != "PASS"]
               detail = "、".join(failed) if failed else "三项用例通过，但整体校验失败，请查看 Actions"
+          outcome = os.environ.get("LIVE_OUTCOME")
+          case_failure = False
+          if outcome == "success":
+              title = "CI 收尾异常"
+              detail = "真实 S3 测试已通过，请检查后置步骤"
+          elif outcome == "skipped":
+              title = "CI 准备失败"
+              detail = "真实 S3 测试未启动，请检查环境或编译步骤"
+          elif outcome == "failure" and isinstance(cases, dict) and all(
+                  cases.get(name) in valid_states for name in names) and any(
+                  cases[name] == "FAIL" for name in names):
+              title = "真实 S3 用例失败"
+              case_failure = True
+          else:
+              title = "执行或校验异常"
           branch = os.environ["GITHUB_REF_NAME"]
           commit = os.environ["GITHUB_SHA"]
           repo_url = f'https://github.com/{os.environ["GITHUB_REPOSITORY"]}'
@@ -135,13 +151,13 @@ jobs:
           userid = matches[0] if len(matches) == 1 else None
           mentions = ""
           # This is an inline mention in the markdown message, never a group-wide ping.
-          if (isinstance(userid, str) and userid.casefold() != "all"
+          if (case_failure and isinstance(userid, str) and userid.casefold() != "all"
                   and re.fullmatch(r"[A-Za-z0-9_.-][A-Za-z0-9_.@-]{0,63}", userid)):
               mentions = f"<@{userid}>"
 
           link = f"[查看 CI]({run_url})"
           content = (
-              f"**S3 Post-Commit 检查失败**\n"
+              f"**S3 Post-Commit {title}**\n"
               f"> 分支：`{branch}`\n> 提交：`{commit[:12]}`\n> 失败详情：{detail}\n\n"
               + (f"{mentions} · " if mentions else "")
               + link

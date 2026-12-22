@@ -19,6 +19,7 @@ import (
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
 
 // ExecutorState represents the state of a CDCTaskExecutor
@@ -129,6 +130,7 @@ func (t Transition) String() string {
 type ExecutorStateMachine struct {
 	mu           sync.RWMutex
 	currentState ExecutorState
+	countedState ExecutorState // StateIdle means this executor owns no gauge increment
 	transitions  map[ExecutorState]map[Transition]ExecutorState
 	errorMessage string // Store error message when in StateFailed
 }
@@ -175,7 +177,10 @@ func (sm *ExecutorStateMachine) initTransitions() {
 	// From Cancelling
 	sm.addTransition(StateCancelling, TransitionCancelComplete, StateCancelled)
 
-	// From Failed
+	// A durable PauseRequested may have won the lease guard while an
+	// asynchronous resume failed locally. SQL still only admits PAUSE from
+	// a Running daemon.
+	sm.addTransition(StateFailed, TransitionPause, StatePausing)
 	sm.addTransition(StateFailed, TransitionRestart, StateRestarting)
 	sm.addTransition(StateFailed, TransitionCancel, StateCancelling)
 }
@@ -203,7 +208,7 @@ func (sm *ExecutorStateMachine) Transition(t Transition) error {
 	}
 
 	oldState := sm.currentState
-	sm.currentState = nextState
+	sm.setStateLocked(nextState)
 
 	// Clear error message when leaving Failed state
 	if oldState == StateFailed && nextState != StateFailed {
@@ -211,6 +216,33 @@ func (sm *ExecutorStateMachine) Transition(t Transition) error {
 	}
 
 	return nil
+}
+
+// setStateLocked releases only a gauge this executor actually published.
+// Running is provisional until the catalog transaction succeeds. A pause,
+// cancel or restart can win during publication and must not debit another task.
+func (sm *ExecutorStateMachine) setStateLocked(next ExecutorState) {
+	if sm.countedState != StateIdle {
+		v2.CdcTaskTotalGauge.WithLabelValues(cdcTaskMetricStateLabel(sm.countedState)).Dec()
+		sm.countedState = StateIdle
+	}
+	sm.currentState = next
+	switch next {
+	case StateFailed, StatePausing, StatePaused:
+		sm.countedState = next
+		v2.CdcTaskTotalGauge.WithLabelValues(cdcTaskMetricStateLabel(next)).Inc()
+	}
+}
+
+func (sm *ExecutorStateMachine) publishRunningMetrics() {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if sm.currentState != StateRunning || sm.countedState == StateRunning {
+		return
+	}
+	sm.countedState = StateRunning
+	v2.CdcTaskTotalGauge.WithLabelValues("running").Inc()
+	v2.CdcTaskStateChangeCounter.WithLabelValues("starting", "running").Inc()
 }
 
 // MustTransition attempts to transition and panics on error
@@ -248,7 +280,7 @@ func (sm *ExecutorStateMachine) SetFailed(errMsg string) error {
 
 	switch sm.currentState {
 	case StateStarting, StateRunning:
-		sm.currentState = StateFailed
+		sm.setStateLocked(StateFailed)
 		sm.errorMessage = errMsg
 		return nil
 	}
