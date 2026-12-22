@@ -7617,3 +7617,31 @@ func TestPreparedCloneSQLUsesRemappedDefaultDatabase(t *testing.T) {
 	require.True(t, parsed.CreateTable.Table.ExplicitSchema)
 	require.Equal(t, "source_db", ses.GetTxnCompileCtx().GetDatabase())
 }
+
+func TestClientDDLCommitBoundary(t *testing.T) {
+	ses, wire := newScalarSQLTestSession(t, 80)
+	if requiresClientDDLCommit(ses, &tree.CreateTable{}) {
+		t.Fatal("default CREATE must stay transactional")
+	}
+	scalarSQL(t, ses, wire, "set session mo_mysql_ddl_compat=1")
+	for _, tc := range []struct {
+		stmt tree.Statement
+		want bool
+	}{
+		{&tree.TruncateTable{}, true},
+		{&tree.CreateTable{}, true},
+		{&tree.CreateTable{Temporary: true}, false},
+		{&tree.CreateTable{IsClusterTable: true}, false},
+		{&tree.CreateTable{Param: &tree.ExternParam{}}, false},
+		{&tree.PrepareStmt{}, false},
+		{&tree.Insert{}, false},
+	} {
+		if requiresClientDDLCommit(ses, tc.stmt) != tc.want {
+			t.Fatalf("unexpected commit boundary for %#v", tc.stmt)
+		}
+	}
+	scalarSQL(t, ses, wire, "set sql_mode='MATRIXONE_NATIVE'")
+	if requiresClientDDLCommit(ses, &tree.CreateTable{}) {
+		t.Fatal("native CREATE must stay transactional")
+	}
+}

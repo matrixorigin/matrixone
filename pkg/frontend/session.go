@@ -176,6 +176,10 @@ type Session struct {
 	ddlVersion      atomic.Uint64
 	hasLockedTables atomic.Bool
 
+	// The compatibility default of @@transaction_isolation does not imply
+	// an override of the cluster's transaction policy.
+	isolationExplicit atomic.Bool
+
 	prepareStmts map[string]*PrepareStmt
 	lastStmtId   uint32
 
@@ -377,6 +381,7 @@ func (ses *Session) initializeLoginVariables(ctx context.Context, sv, snapshot *
 	}
 	ses.mu.Lock()
 	ses.gSysVars, ses.sesSysVars = sv, snapshot
+	ses.isolationExplicit.Store(false)
 	handler := ses.txnHandler
 	ses.mu.Unlock()
 	if handler != nil {

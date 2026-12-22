@@ -395,7 +395,6 @@ col3 VARCHAR(30) NOT NULL,
 col4 BIGINT default 30
 );
 insert into indup_07 values(22,'11','33',1), (23,'22','55',2),(24,'66','77',1),(25,'99','88',1),(22,'11','33',1) on duplicate key update col1=col1+col2;
-unsupported DML: update primary key on duplicate
 select * from indup_07;
 [unknown result because it is related to issue#4423]
 insert into indup_07 values(24,'1','1',100) on duplicate key update col1=2147483649;

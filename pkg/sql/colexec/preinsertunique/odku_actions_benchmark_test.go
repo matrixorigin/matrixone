@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	resultutil "github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/stretchr/testify/require"
 )
 
@@ -129,7 +130,7 @@ func BenchmarkODKUBulkActions(b *testing.B) {
 			}
 			input.SetRowCount(tc.rows)
 			var affected uint64
-			arg.PublishAffectedRows = func(n uint64) error { affected = n; return nil }
+			arg.PublishODKURows = func(n resultutil.ODKURows) error { affected = n.Affected(false); return nil }
 			b.ReportAllocs()
 			for b.Loop() {
 				child.WithBatchs([]*batch.Batch{input})
