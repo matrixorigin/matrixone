@@ -113,8 +113,11 @@ all: init usearch xxhash jemalloc pbitmap onnxruntime tinycc
 # restored from a cache or another worktree needs none of them.
 # A downloaded file that is there but outdated is left to the download script,
 # which verifies it and names the missing curl itself.
-# $(CXX) counts only when it was set: otherwise CMake looks for these itself.
-CXX_CANDIDATES=$(if $(filter default undefined,$(origin CXX)),c++ g++ clang++,$(firstword $(CXX)))
+# The compilers that can build usearch: CMake looks for one itself unless CC or
+# CXX is set. A quoted command is not checked.
+command=$(if $(findstring ",$(1))$(findstring ',$(1))$(findstring \,$(1)),,$(firstword $(1)))
+CC_CANDIDATES=$(if $(filter default undefined,$(origin CC)),cc gcc clang,$(call command,$(CC)))
+CXX_CANDIDATES=$(if $(filter default undefined,$(origin CXX)),c++ g++ clang++,$(call command,$(CXX)))
 # The prerequisites that make Make rebuild a library, for its rule and the check.
 USEARCH_DEPS=install/include/fp16.h install/include/stringzilla/stringzilla.h
 PBITMAP_DEPS=$(PBITMAP_TAR)
@@ -130,7 +133,7 @@ check-tools:
 		case " $$apt " in *" $$3 "*) ;; *) apt="$$apt $$3" ;; esac; \
 	}; \
 	need() { have "$$1" || add "$$1" "$${2-$$1}" "$${3-$$1}"; }; \
-	need_cc() { need "$(firstword $(CC))" "" build-essential; }; \
+	need_compiler() { [ $$# -eq 0 ] || have "$$@" || add "$$1" "" build-essential; }; \
 	builds() { \
 		[ -n "$$1" ] || return 1; \
 		lib=$$2; shift 2; [ -e "$$lib" ] || return 0; \
@@ -138,12 +141,14 @@ check-tools:
 		return 1; \
 	}; \
 	if builds "$(call requested,usearch install/include/usearch.h)" install/include/usearch.h $(USEARCH_DEPS); then \
-		need cmake; need_cc; \
-		have $(CXX_CANDIDATES) || add "$(firstword $(CXX_CANDIDATES))" "" build-essential; \
+		need cmake; need_compiler $(CC_CANDIDATES); need_compiler $(CXX_CANDIDATES); \
 	fi; \
-	if builds "$(call requested,jemalloc install/lib/libjemalloc.a)" install/lib/libjemalloc.a; then need bzip2; need shasum perl perl; need_cc; fi; \
-	if builds "$(call requested,tinycc install/lib/$(TINYCC_LIB))" install/lib/$(TINYCC_LIB) $(TINYCC_DEPS); then need patch; need shasum perl perl; need_cc; fi; \
-	if builds "$(call requested,pbitmap install/lib/libpbitmap.a)" install/lib/libpbitmap.a $(PBITMAP_DEPS); then need_cc; fi; \
+	if builds "$(call requested,jemalloc install/lib/libjemalloc.a)" install/lib/libjemalloc.a; then \
+		case "$$(tar --version 2>/dev/null)" in bsdtar*) ;; *) need bzip2 ;; esac; \
+		need shasum perl perl; need_compiler $(call command,$(CC)); \
+	fi; \
+	if builds "$(call requested,tinycc install/lib/$(TINYCC_LIB))" install/lib/$(TINYCC_LIB) $(TINYCC_DEPS); then need patch; need shasum perl perl; need_compiler $(call command,$(CC)); fi; \
+	if builds "$(call requested,pbitmap install/lib/libpbitmap.a)" install/lib/libpbitmap.a $(PBITMAP_DEPS); then need_compiler $(call command,$(CC)); fi; \
 	if [ -n "$(call requested,onnxruntime)" ] && [ ! -f "install/lib/$(ONNX_LIB)" ] && [ ! -f "$(ONNX_PREBUILT_DIR)/$(ONNX_LIB)" ]; then \
 		need "$${MO_DOWNLOAD_CURL_BIN:-curl}" curl curl; \
 	fi; \
