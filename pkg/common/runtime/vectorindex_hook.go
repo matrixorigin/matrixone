@@ -23,19 +23,18 @@ import (
 // at init and the query-service handler (mo_ctl SetVectorIndexFreshnessInterval) invokes it,
 // so the query service does not import pkg/vectorindex/cache -- that edge closes a test import
 // cycle through catalog/fileservice. nil until the cache package is linked into the binary.
-var vectorIndexStaleCheckIntervalSetter func(time.Duration)
+var vectorIndexStaleCheckIntervalSetter func(time.Duration) bool
 
 // RegisterVectorIndexStaleCheckIntervalSetter is called once by the cache package's init.
-func RegisterVectorIndexStaleCheckIntervalSetter(fn func(time.Duration)) {
+func RegisterVectorIndexStaleCheckIntervalSetter(fn func(time.Duration) bool) {
 	vectorIndexStaleCheckIntervalSetter = fn
 }
 
-// SetVectorIndexStaleCheckInterval applies the override if the cache is linked; reports false otherwise
-// (e.g. a component built without the cache). d<=0 restores the default cadence.
+// SetVectorIndexStaleCheckInterval reports whether the linked cache accepted
+// the override. A missing or closed cache rejects it. d<=0 restores the default cadence.
 func SetVectorIndexStaleCheckInterval(d time.Duration) bool {
 	if vectorIndexStaleCheckIntervalSetter != nil {
-		vectorIndexStaleCheckIntervalSetter(d)
-		return true
+		return vectorIndexStaleCheckIntervalSetter(d)
 	}
 	return false
 }

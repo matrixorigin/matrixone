@@ -56,7 +56,7 @@ var methodVersions = map[pb.CmdMethod]int64{
 	// Cache reuse must revalidate against a CN that understands the refresh
 	// request; older protocol versions fail closed and route a fresh backend.
 	pb.CmdMethod_RefreshSessionAuth:              defines.MORPCVersion14,
-	pb.CmdMethod_SetVectorIndexFreshnessInterval: defines.MORPCVersion15,
+	pb.CmdMethod_SetVectorIndexFreshnessInterval: defines.MORPCMinVersion,
 	pb.CmdMethod_GOMAXPROCS:                      defines.MORPCVersion3,
 	pb.CmdMethod_GOMEMLIMIT:                      defines.MORPCVersion3,
 	pb.CmdMethod_FileServiceCache:                defines.MORPCVersion3,

@@ -44,6 +44,9 @@ const minFreshnessInterval = time.Second
 // every CN (mirrors handleSyncCommit) so whichever CN serves the query and whichever hosts the CDC
 // consumer both sweep at the new cadence. The change takes effect immediately (the receiving CN
 // re-arms its cache ticker); it is process-local and not persisted, so a CN restart reverts.
+// At the 1s minimum, each CN checks every second instead of the default every
+// ~10 minutes. Each sweep may read metadata for every loaded index, so use this
+// override only while the extra freshness is needed.
 func handleSetVectorIndexFreshnessInterval(
 	proc *process.Process,
 	service serviceType,

@@ -27,13 +27,16 @@ func TestStaleCheckInterval(t *testing.T) {
 	for i := 1; i <= 4; i++ {
 		require.Equal(t, i == 4, c.shouldCheckStale())
 	}
-	c.SetStaleCheckInterval(time.Second)
+	require.True(t, c.SetStaleCheckInterval(time.Second))
 	require.Equal(t, time.Second, c.tickInterval())
 	require.True(t, c.shouldCheckStale())
 	c.Once()
-	c.SetStaleCheckInterval(0)
+	require.True(t, c.SetStaleCheckInterval(0))
 	require.Equal(t, VectorIndexCacheTTL/2, c.tickInterval())
-	c.SetStaleCheckInterval(time.Millisecond)
+	require.True(t, c.SetStaleCheckInterval(time.Millisecond))
+	require.Equal(t, time.Second, c.tickInterval())
+	c.Destroy()
+	require.False(t, c.SetStaleCheckInterval(2*time.Second))
 	require.Equal(t, time.Second, c.tickInterval())
 }
 
@@ -48,7 +51,7 @@ func TestStaleCheckIntervalRearmsLiveTicker(t *testing.T) {
 	entry := newVectorIndexSearch(&staleCheckProbe{})
 	require.NoError(t, entry.Load(nil))
 	c.IndexMap.Store("warm", entry)
-	c.SetStaleCheckInterval(time.Second)
+	require.True(t, c.SetStaleCheckInterval(time.Second))
 	require.Eventually(t, entry.stale.Load, 5*time.Second, 20*time.Millisecond)
 	require.Eventually(t, func() bool {
 		_, ok := c.IndexMap.Load("warm")

@@ -685,18 +685,18 @@ type VectorIndexCache struct {
 }
 
 func init() {
-	moruntime.RegisterVectorIndexStaleCheckIntervalSetter(func(d time.Duration) {
-		Cache.SetStaleCheckInterval(d)
+	moruntime.RegisterVectorIndexStaleCheckIntervalSetter(func(d time.Duration) bool {
+		return Cache.SetStaleCheckInterval(d)
 	})
 }
 
 // SetStaleCheckInterval changes the sweep cadence without changing the entry TTL.
 // Serialize with serve and shutdown so a concurrent first use cannot lose a reset.
-func (c *VectorIndexCache) SetStaleCheckInterval(d time.Duration) {
+func (c *VectorIndexCache) SetStaleCheckInterval(d time.Duration) bool {
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
 	if c.exited.Load() {
-		return
+		return false
 	}
 	if d <= 0 {
 		d = 0
@@ -707,6 +707,7 @@ func (c *VectorIndexCache) SetStaleCheckInterval(d time.Duration) {
 	if c.started.Load() {
 		c.ticker.Reset(c.tickInterval())
 	}
+	return true
 }
 
 func (c *VectorIndexCache) tickInterval() time.Duration {
