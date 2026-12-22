@@ -2265,9 +2265,11 @@ func (builder *QueryBuilder) uniqueKeyRowBound(nodeID int32) float64 {
 // underestimate (a skewed key, a chain of joins), the bound carries the error
 // to every join above it. Join ordering compares whole subtrees by these
 // counts, so it keeps the general estimate: an ordering built on a compounded
-// underestimate can read a large input with no filter at all. The decisions
-// made after ordering (build side, shuffle, runtime filters, aggregation
-// placement) use the bound; each of them reads one join's inputs.
+// underestimate can read a large input with no filter at all. So do the
+// rewrites before it, which shape its input, including the order of the inputs
+// of INNER joins. The side recorded for an outer, SEMI or ANTI join, and the
+// decisions made after ordering (build side, shuffle, runtime filters,
+// aggregation placement) use the bound; each of them reads one join's inputs.
 //
 // DML plans keep the general estimate: index maintenance sizes its own key
 // filters from it.
@@ -3863,6 +3865,20 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 	if node.JoinType != plan.Node_ASOF && node.JoinType != plan.Node_ASOF_LEFT &&
 		builder.hasRecursiveScan(builder.qry.Nodes[node.Children[1]]) {
 		node.Children[0], node.Children[1] = node.Children[1], node.Children[0]
+	}
+}
+
+// determineJoinSides runs determineBuildAndProbeSide on each join below
+// nodeID whose children it may swap (INNER and FULL OUTER) when swapping is
+// true, and on each other join when it is false.
+func (builder *QueryBuilder) determineJoinSides(nodeID int32, swapping bool) {
+	node := builder.qry.Nodes[nodeID]
+	for _, child := range node.Children {
+		builder.determineJoinSides(child, swapping)
+	}
+	if node.NodeType == plan.Node_JOIN &&
+		(node.JoinType == plan.Node_INNER || node.JoinType == plan.Node_OUTER) == swapping {
+		builder.determineBuildAndProbeSide(nodeID, false)
 	}
 }
 

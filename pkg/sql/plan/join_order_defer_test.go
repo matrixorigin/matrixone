@@ -243,3 +243,24 @@ func TestRuntimeFilterProbesMostSelectiveFirst(t *testing.T) {
 	builder.orderRuntimeFilterProbes()
 	require.Equal(t, []*plan.RuntimeFilterSpec{strong, weak}, scan.RuntimeFilterProbeList)
 }
+
+// The first build-side pass swaps the inputs of INNER joins, which join
+// ordering reads, on the ordering's estimates; the other joins only record a
+// side, on the bound. determineJoinSides keeps the two apart.
+func TestDetermineJoinSidesSplitsByJoinKind(t *testing.T) {
+	setup := func() *QueryBuilder {
+		builder := graphPlanBuilder(t, plan.Node_SEMI, 450_000, 450_000)
+		builder.qry.Nodes[0].Stats.Outcnt = 10 // the INNER join swaps its inputs
+		return builder
+	}
+
+	builder := setup()
+	builder.determineJoinSides(5, false)
+	require.Equal(t, []int32{0, 1}, builder.qry.Nodes[2].Children, "INNER join left alone")
+	require.True(t, builder.qry.Nodes[5].IsRightJoin, "SEMI join builds on its left input")
+
+	builder = setup()
+	builder.determineJoinSides(5, true)
+	require.Equal(t, []int32{1, 0}, builder.qry.Nodes[2].Children, "INNER join swapped")
+	require.False(t, builder.qry.Nodes[5].IsRightJoin, "SEMI join left alone")
+}
