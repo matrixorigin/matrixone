@@ -319,3 +319,51 @@ func TestShowPitrPreservesTenantRouting(t *testing.T) {
 		}
 	})
 }
+
+func TestShowCollationTextAndPreparedFilters(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		read := func(t *testing.T, rows *sql.Rows, err error) [][7]string {
+			t.Helper()
+			require.NoError(t, err)
+			defer rows.Close()
+			var result [][7]string
+			for rows.Next() {
+				var row [7]string
+				require.NoError(t, rows.Scan(&row[0], &row[1], &row[2], &row[3], &row[4], &row[5], &row[6]))
+				result = append(result, row)
+			}
+			require.NoError(t, rows.Err())
+			return result
+		}
+		for _, tc := range []struct {
+			query string
+			want  [][7]string
+		}{
+			{"show collation like '%bin' where Charset = 'utf8mb4'", [][7]string{
+				{"utf8mb4_0900_bin", "utf8mb4", "309", "", "Yes", "1", "NO PAD"},
+				{"utf8mb4_bin", "utf8mb4", "46", "", "Yes", "1", "NO PAD"},
+			}},
+			{"show collation where Collation = 'utf8mb4_0900_ai_ci'", [][7]string{
+				{"utf8mb4_0900_ai_ci", "utf8mb4", "255", "Yes", "Yes", "0", "NO PAD"},
+			}},
+			{"show collation like '%bin' where Collation = 'utf8mb4_0900_ai_ci'", nil},
+		} {
+			t.Run(tc.query, func(t *testing.T) {
+				rows, err := db.QueryContext(ctx, tc.query)
+				require.ElementsMatch(t, tc.want, read(t, rows, err))
+				stmt, err := db.PrepareContext(ctx, tc.query)
+				require.NoError(t, err)
+				defer stmt.Close()
+				rows, err = stmt.QueryContext(ctx)
+				require.ElementsMatch(t, tc.want, read(t, rows, err))
+			})
+		}
+	})
+}

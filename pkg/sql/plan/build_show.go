@@ -1084,15 +1084,20 @@ func showTableStatusProjection(autoIncr string, publishedViews bool, owners map[
 // Native prepares need a plan even though text SHOW COLLATION is handled by the frontend.
 func buildShowCollation(stmt *tree.ShowCollation, ctx CompilerContext) (*Plan, error) {
 	const sql = "SELECT COLLATION_NAME AS `Collation`, CHARACTER_SET_NAME AS `Charset`, ID AS `Id`, " +
-		"IS_DEFAULT AS `Default`, IS_COMPILED AS `Compiled`, SORTLEN AS `Sortlen`, PAD_ATTRIBUTE AS `Pad_attribute` FROM information_schema.COLLATIONS"
+		"CASE WHEN COLLATION_NAME = 'utf8mb4_0900_ai_ci' AND IS_DEFAULT = 'YES' THEN 'Yes' ELSE IS_DEFAULT END AS `Default`, " +
+		"IS_COMPILED AS `Compiled`, SORTLEN AS `Sortlen`, PAD_ATTRIBUTE AS `Pad_attribute` FROM information_schema.COLLATIONS"
 	const typ = plan.DataDefinition_SHOW_TARGET
-	if stmt.Where != nil {
-		return returnByWhereAndBaseSQL(ctx, sql, stmt.Where, typ)
-	}
 	if stmt.Like != nil {
 		like := *stmt.Like
-		like.Left = tree.NewUnresolvedColName("collation_name")
-		return returnByLikeAndSQL(ctx, sql, &like, typ)
+		like.Left = tree.NewUnresolvedColName("collation")
+		where := &tree.Where{Type: "where", Expr: &like}
+		if stmt.Where != nil {
+			where.Expr = &tree.AndExpr{Left: &like, Right: stmt.Where.Expr}
+		}
+		return returnByWhereAndBaseSQL(ctx, sql, where, typ)
+	}
+	if stmt.Where != nil {
+		return returnByWhereAndBaseSQL(ctx, sql, stmt.Where, typ)
 	}
 	return returnByRewriteSQL(ctx, sql, typ)
 }

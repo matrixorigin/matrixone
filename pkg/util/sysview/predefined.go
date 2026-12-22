@@ -450,17 +450,19 @@ var (
 		"and tbl.relname != '" + catalog.MO_ACCOUNT_LOCK + "' and " + catalog.NonTemporaryTableSQLPredicate("tbl") +
 		" and (tbl.partitioned = 0 or pt.primary_table_id is not null)"
 
-	// Match only a trailing clause. An unqualified CHECK OPTION defaults to CASCADED.
+	// AS and WITH may abut parentheses. Capture those delimiters so replacing
+	// the header and trailing CHECK OPTION does not discard part of the SELECT.
+	viewCheckBoundary = "(?:[[:space:]]+|([)]))"
 	viewCheckSuffix   = "[[:space:]]+check[[:space:]]+option[[:space:]]*;?[[:space:]]*$"
-	viewCheckPattern  = "[[:space:]]+with([[:space:]]+(local|cascaded))?" + viewCheckSuffix
-	viewHeaderPattern = "^[[:space:]]*(create|alter)[[:space:]]+(`([^`]|``)*`|[^`])*?[[:space:]]as[[:space:]]+"
+	viewCheckPattern  = viewCheckBoundary + "with(?:[[:space:]]+(?:local|cascaded))?" + viewCheckSuffix
+	viewHeaderPattern = "^[[:space:]]*(?:create|alter)[[:space:]]+(?:`(?:[^`]|``)*`|[^`])*?(?:[[:space:]]|[)])as(?:[[:space:]]+|([(]))"
 
 	InformationSchemaViewsDDL = "CREATE VIEW information_schema.VIEWS AS " +
 		"SELECT 'def' AS `TABLE_CATALOG`," +
 		"tbl.reldatabase AS `TABLE_SCHEMA`," +
 		"tbl.relname AS `TABLE_NAME`," +
-		"regexp_replace(nullif(tbl.rel_createsql, ''), '(?is)" + viewHeaderPattern + "|" + viewCheckPattern + "|;[[:space:]]*$', '') AS `VIEW_DEFINITION`," +
-		"case when regexp_like(tbl.rel_createsql, '(?i)[[:space:]]+with[[:space:]]+local" + viewCheckSuffix + "') then 'LOCAL' " +
+		"regexp_replace(nullif(tbl.rel_createsql, ''), '(?is)" + viewHeaderPattern + "|" + viewCheckPattern + "|;[[:space:]]*$', '$1$2') AS `VIEW_DEFINITION`," +
+		"case when regexp_like(tbl.rel_createsql, '(?i)" + viewCheckBoundary + "with[[:space:]]+local" + viewCheckSuffix + "') then 'LOCAL' " +
 		"when regexp_like(tbl.rel_createsql, '(?i)" + viewCheckPattern + "') then 'CASCADED' else 'NONE' end AS `CHECK_OPTION`," +
 		"'YES' AS `IS_UPDATABLE`," +
 		"usr.user_name + '@' + usr.user_host AS `DEFINER`," +
