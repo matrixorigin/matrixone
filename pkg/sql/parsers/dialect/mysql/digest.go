@@ -97,39 +97,86 @@ func (l *Lexer) markDigestSign(pos int, signed, operand tree.Expr) {
 	l.markDigestLiteral(signed, digestNumber)
 }
 
-func (r *digestRoles) literalKind(expr tree.Expr) digestLiteralKind {
+func unwrapDigestParens(expr tree.Expr) tree.Expr {
 	for {
-		switch e := expr.(type) {
-		case *tree.ParenExpr:
-			expr = e.Expr
-		case *tree.UnaryExpr, *tree.FuncExpr:
-			return r.literals[e]
-		case *tree.NumVal:
-			switch e.ValType {
-			case tree.P_int64, tree.P_uint64, tree.P_float64, tree.P_decimal, tree.P_hexnum, tree.P_bit:
-				return digestNumber
-			case tree.P_null, tree.P_char, tree.P_ScoreBinary, tree.P_ScoreBinaryHexnum:
-				return digestValue
-			}
-			return digestNonLiteral
-		default:
-			return digestNonLiteral
+		paren, ok := expr.(*tree.ParenExpr)
+		if !ok {
+			return expr
 		}
+		expr = paren.Expr
 	}
 }
 
+func (r *digestRoles) literalKind(expr tree.Expr) digestLiteralKind {
+	switch e := unwrapDigestParens(expr).(type) {
+	case *tree.UnaryExpr, *tree.FuncExpr:
+		return r.literals[e]
+	case *tree.NumVal:
+		switch e.ValType {
+		case tree.P_int64, tree.P_uint64, tree.P_float64, tree.P_decimal, tree.P_hexnum, tree.P_bit:
+			return digestNumber
+		case tree.P_null, tree.P_char, tree.P_ScoreBinary, tree.P_ScoreBinaryHexnum:
+			return digestValue
+		}
+	}
+	return digestNonLiteral
+}
+
+func (r *digestRoles) literalRowWidth(exprs tree.Exprs) int {
+	for _, expr := range exprs {
+		if r.literalKind(expr) == digestNonLiteral {
+			return 0
+		}
+	}
+	return len(exprs)
+}
+
+// A scalar has width one. Only an IN list can contain literal rows as
+// elements. Treating tuples as scalar literals would hide nested row shapes.
+func (r *digestRoles) literalInWidth(expr tree.Expr) int {
+	expr = unwrapDigestParens(expr)
+	if row, ok := expr.(*tree.Tuple); ok {
+		return r.literalRowWidth(row.Exprs)
+	}
+	if r.literalKind(expr) == digestNonLiteral {
+		return 0
+	}
+	return 1
+}
+
 func (l *Lexer) markDigestList(open, close int, exprs tree.Exprs, id int) {
-	if l.digestRoles == nil || len(exprs) == 0 {
+	r := l.digestRoles
+	if r == nil || len(exprs) == 0 {
 		return
 	}
 	// Collapsing runs within a mixed list would erase the position of
 	// intervening expressions. Subqueries never reduce through these rules.
-	for _, expr := range exprs {
-		if l.digestRoles.literalKind(expr) == digestNonLiteral {
-			return
+	var width int
+	if id == digestInList {
+		for i, expr := range exprs {
+			n := r.literalInWidth(expr)
+			if n == 0 || (i > 0 && n != width) {
+				return
+			}
+			width = n
 		}
+	} else {
+		width = r.literalRowWidth(exprs)
 	}
-	l.digestRoles.tokens[open] = digestRole{id: id, listEnd: close, width: len(exprs)}
+	if width > 0 {
+		r.tokens[open] = digestRole{id: id, listEnd: close, width: width}
+	}
+}
+
+func (role digestRole) listText() string {
+	if role.id == digestInList && role.width == 1 {
+		return "(...)"
+	}
+	row := "( ?" + strings.Repeat(" , ?", role.width-1) + " )"
+	if role.id == digestInList {
+		return "( " + row + " , ... )"
+	}
+	return row
 }
 
 // ComputeStatementDigestText validates one statement and normalizes the source
@@ -195,8 +242,8 @@ func ComputeStatementDigestText(ctx context.Context, sql string, sqlMode string,
 		}
 		if role, ok := roles.tokens[scanner.Pos]; ok {
 			tok, listEnd = role.id, role.listEnd
-			if tok == digestRow {
-				val = "( ?" + strings.Repeat(" , ?", role.width-1) + " )"
+			if listEnd != 0 {
+				val = role.listText()
 			}
 		}
 		// Even an omitted sign closes the statement's hint position.
@@ -304,8 +351,6 @@ func appendDigestToken(items []digestToken, id int, text string) []digestToken {
 		text = "?"
 	case ID, QUOTE_ID:
 		text = quoteDigestIdent(text)
-	case digestInList:
-		text = "(...)"
 	case digestRow:
 		if n := len(items); n > 0 && items[n-1].id == ROW {
 			items = items[:n-1]

@@ -381,6 +381,21 @@ func TestComputeStatementDigestTextEquivalenceProperties(t *testing.T) {
 			sqlA: "SELECT * FROM t FOR ICEBERG SNAPSHOT '123'",
 			sqlB: "SELECT * FROM t FOR ICEBERG SNAPSHOT '456'",
 		},
+		{
+			name: "literal row IN list length",
+			sqlA: "SELECT (a,b) IN ((1,2),(3,4)) FROM t",
+			sqlB: "SELECT (a,b) IN ((1,2),(3,4),(5,6)) FROM t",
+		},
+		{
+			name: "single literal row and parenthesized rows",
+			sqlA: "SELECT (a,b) NOT IN (((-1, NULL)))",
+			sqlB: "SELECT (a,b) NOT IN ((DATE '2022-01-01', (_binary 'x')), ((3), +4))",
+		},
+		{
+			name: "explicit literal rows",
+			sqlA: "SELECT (a,b) IN (ROW(1,2))",
+			sqlB: "SELECT (a,b) IN (ROW(3,4), ROW(5,6))",
+		},
 	}
 
 	for _, tc := range pairs {
@@ -657,6 +672,46 @@ func TestComputeStatementDigestTextStructuralDistinction(t *testing.T) {
 			sqlA: "CREATE SEQUENCE s MINVALUE -1",
 			sqlB: "CREATE SEQUENCE s MAXVALUE -1",
 		},
+		{
+			name: "collation names",
+			sqlA: "SELECT 'a' COLLATE 'utf8mb4_bin' = 'A'",
+			sqlB: "SELECT 'a' COLLATE 'utf8mb4_general_ci' = 'A'",
+		},
+		{
+			name: "literal row width in IN",
+			sqlA: "SELECT (a,b) IN ((1,2),(3,4))",
+			sqlB: "SELECT (a,b) IN ((1,2,3),(4,5,6))",
+		},
+		{
+			name: "inconsistent row width in IN",
+			sqlA: "SELECT (a,b) IN ((1,2),(3,4))",
+			sqlB: "SELECT (a,b) IN ((1,2),(3,4,5))",
+		},
+		{
+			name: "scalar among rows in IN",
+			sqlA: "SELECT (a,b) IN ((1,2),3)",
+			sqlB: "SELECT (a,b) IN ((1,2),(3,4))",
+		},
+		{
+			name: "computed row position in IN",
+			sqlA: "SELECT (a,b) IN ((1,2),(3,c),(4,5),(6,7))",
+			sqlB: "SELECT (a,b) IN ((1,2),(3,4),(5,c),(6,7))",
+		},
+		{
+			name: "computed column position in IN",
+			sqlA: "SELECT (a,b) IN ((1,2),(3+4,5))",
+			sqlB: "SELECT (a,b) IN ((1,2),(3,4+5))",
+		},
+		{
+			name: "nested row width in IN",
+			sqlA: "SELECT (a,b) IN (((1,2),3))",
+			sqlB: "SELECT (a,b) IN (((1,2,3),4))",
+		},
+		{
+			name: "tuple in VALUES column",
+			sqlA: "INSERT INTO t VALUES ((1,2)), ((3,4))",
+			sqlB: "INSERT INTO t VALUES ((1,2,3)), ((4,5,6))",
+		},
 	}
 
 	for _, tc := range pairs {
@@ -820,6 +875,21 @@ func TestComputeStatementDigestTextFormattingAndOperators(t *testing.T) {
 			sql:  "CREATE SEQUENCE s MINVALUE -10 MAXVALUE 10 START WITH -1",
 			want: "CREATE SEQUENCE `s` MINVALUE ? MAXVALUE ? START WITH ?",
 		},
+		{
+			name: "quoted collation between values",
+			sql:  "SELECT 'a' COLLATE 'utf8mb4_bin' = 'A'",
+			want: "SELECT ? COLLATE `utf8mb4_bin` = ?",
+		},
+		{
+			name: "binary operator and collation name",
+			sql:  "SELECT BINARY 'a', 'b' COLLATE binary",
+			want: "SELECT BINARY ? , ? COLLATE `binary`",
+		},
+		{
+			name: "literal row list and scalar list",
+			sql:  "SELECT (a,b) IN ((1,2),(3,4)), c IN (5,6) FROM t",
+			want: "SELECT ( `a` , `b` ) IN ( ( ? , ? ) , ... ) , `c` IN (...) FROM `t`",
+		},
 	}
 
 	for _, tc := range cases {
@@ -851,6 +921,13 @@ func TestComputeStatementDigestTextNameAndSequenceOptions(t *testing.T) {
 		{"SELECT * FROM t FOR ICEBERG REF ", "flush", ""},
 		{"SHOW ICEBERG TABLES IN NAMESPACE ", "sales", ""},
 		{"DROP USER ", "alice", ""},
+		{"SELECT 'a' COLLATE ", "utf8mb4_bin", " = 'A'"},
+		{"SET NAMES utf8mb4 COLLATE ", "utf8mb4_bin", ""},
+		{"CREATE TABLE t (a INT) COLLATE=", "utf8mb4_bin", ""},
+		{"SELECT 'a' COLLATE ", "binary", ""},
+		{"CREATE TABLE t (a INT) COLLATE=", "binary", ""},
+		{"CREATE TABLE t (a INT) COLLATE=", "graph", ""},
+		{"ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4 COLLATE ", "binary", ""},
 		{"CREATE ACCOUNT a ADMIN_NAME ", "alice", " IDENTIFIED BY 'secret'"},
 		{"RESTORE CLUSTER {SNAPSHOT = ", "snap_a", "}"},
 		{"SELECT * FROM t {SNAPSHOT = ", "snap_a", "}"},

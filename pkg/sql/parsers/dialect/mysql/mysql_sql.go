@@ -31665,27 +31665,24 @@ yydefault:
 	case 1599:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL *tree.UsernameRecord
-//line mysql_sql.y:10878
+//line mysql_sql.y:10879
 		{
-			yylex.(*Lexer).markDigestNames(yyDollar[1].pos)
 			yyLOCAL = &tree.UsernameRecord{Username: yyDollar[1].str, Hostname: "%"}
 		}
 		yyVAL.union = yyLOCAL
 	case 1600:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		var yyLOCAL *tree.UsernameRecord
-//line mysql_sql.y:10882
+//line mysql_sql.y:10883
 		{
-			yylex.(*Lexer).markDigestNames(yyDollar[1].pos, yyDollar[3].pos)
 			yyLOCAL = &tree.UsernameRecord{Username: yyDollar[1].str, Hostname: yyDollar[3].str}
 		}
 		yyVAL.union = yyLOCAL
 	case 1601:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL *tree.UsernameRecord
-//line mysql_sql.y:10886
+//line mysql_sql.y:10887
 		{
-			yylex.(*Lexer).markDigestNames(yyDollar[1].pos)
 			yylex.(*Lexer).markDigestToken(yyDollar[2].pos, digestUserHost)
 			yyLOCAL = &tree.UsernameRecord{Username: yyDollar[1].str, Hostname: yyDollar[2].str}
 		}
@@ -31740,9 +31737,16 @@ yydefault:
 		yyVAL.union = yyLOCAL
 	case 1607:
 		yyDollar = yyS[yypt-1 : yypt+1]
-//line mysql_sql.y:10925
+//line mysql_sql.y:10924
 		{
 			yyVAL.str = yyDollar[1].cstrUnion().Compare()
+		}
+	case 1608:
+		yyDollar = yyS[yypt-1 : yypt+1]
+//line mysql_sql.y:10925
+		{
+			yylex.(*Lexer).markDigestNames(yyDollar[1].pos)
+			yyVAL.str = yyDollar[1].str
 		}
 	case 1609:
 		yyDollar = yyS[yypt-4 : yypt+1]
@@ -35557,11 +35561,19 @@ yydefault:
 		{
 			yyVAL.str = yylex.(*Lexer).rewriteMergeName(yyDollar[1].str)
 		}
+	case 1992:
+		yyDollar = yyS[yypt-1 : yypt+1]
+//line mysql_sql.y:13374
+		{
+			yylex.(*Lexer).markDigestNames(yyDollar[1].pos)
+			yyVAL.str = yyDollar[1].str
+		}
 	case 1993:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.CharsetNameOrigin
-//line mysql_sql.y:13384
+//line mysql_sql.y:13383
 		{
+			yylex.(*Lexer).markDigestNames(yyDollar[1].pos)
 			yyLOCAL = tree.CharsetNameOrigin{Kind: tree.CharsetNameBare, Value: yyDollar[1].str}
 		}
 		yyVAL.union = yyLOCAL
@@ -35576,16 +35588,18 @@ yydefault:
 	case 1995:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.CharsetNameOrigin
-//line mysql_sql.y:13392
+//line mysql_sql.y:13391
 		{
+			yylex.(*Lexer).markDigestNames(yyDollar[1].pos)
 			yyLOCAL = tree.CharsetNameOrigin{Kind: tree.CharsetNameString, Value: yylex.(*Lexer).rewriteMergeName(yyDollar[1].str)}
 		}
 		yyVAL.union = yyLOCAL
 	case 1996:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		var yyLOCAL tree.CharsetNameOrigin
-//line mysql_sql.y:13396
+//line mysql_sql.y:13395
 		{
+			yylex.(*Lexer).markDigestNames(yyDollar[1].pos)
 			yyLOCAL = tree.CharsetNameOrigin{Kind: tree.CharsetNameBare, Value: yyDollar[1].str}
 		}
 		yyVAL.union = yyLOCAL
@@ -35621,6 +35635,13 @@ yydefault:
 //line mysql_sql.y:13415
 		{
 			yyVAL.str = yylex.(*Lexer).rewriteMergeName(yyDollar[1].str)
+		}
+	case 2001:
+		yyDollar = yyS[yypt-1 : yypt+1]
+//line mysql_sql.y:13416
+		{
+			yylex.(*Lexer).markDigestNames(yyDollar[1].pos)
+			yyVAL.str = yyDollar[1].str
 		}
 	case 2002:
 		yyDollar = yyS[yypt-1 : yypt+1]

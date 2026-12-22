@@ -10875,16 +10875,16 @@ user_spec:
     }
 
 user_name:
-    name_string {
-        yylex.(*Lexer).markDigestNames($<pos>1)
+    name_string
+    {
         $$ = &tree.UsernameRecord{Username: $1, Hostname: "%"}
     }
-|   name_string '@' name_string {
-        yylex.(*Lexer).markDigestNames($<pos>1, $<pos>3)
+|   name_string '@' name_string
+    {
         $$ = &tree.UsernameRecord{Username: $1, Hostname: $3}
     }
-|   name_string AT_ID {
-        yylex.(*Lexer).markDigestNames($<pos>1)
+|   name_string AT_ID
+    {
         yylex.(*Lexer).markDigestToken($<pos>2, digestUserHost)
         $$ = &tree.UsernameRecord{Username: $1, Hostname: $2}
     }
@@ -10921,11 +10921,11 @@ user_identified:
     }
 
 name_string:
-    ident
-    {
-    	$$ = $1.Compare()
+    ident { $$ = $1.Compare() }
+|   STRING {
+        yylex.(*Lexer).markDigestNames($<pos>1)
+        $$ = $1
     }
-|   STRING
 
 create_role_stmt:
     CREATE ROLE not_exists_opt role_spec_list
@@ -13371,7 +13371,7 @@ row_format_options:
 
 charset_name:
     name_string { $$ = yylex.(*Lexer).rewriteMergeName($1) }
-|   BINARY
+|   BINARY { yylex.(*Lexer).markDigestNames($<pos>1); $$ = $1 }
 
 // table_charset_name captures the authored charset/collate name together
 // with the grammar alternative that produced it: the CREATE-side table
@@ -13380,20 +13380,20 @@ charset_name:
 // exactly as before, backtick identifiers re-quoted, string literals
 // escaped - instead of a bare token the parser cannot consume back.
 table_charset_name:
-      table_charset_bare_ident
-    {
+      table_charset_bare_ident {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = tree.CharsetNameOrigin{Kind: tree.CharsetNameBare, Value: $1}
     }
 |   QUOTE_ID
     {
         $$ = tree.CharsetNameOrigin{Kind: tree.CharsetNameBacktick, Value: yylex.(*Lexer).rewriteMergeName(tree.NewCStr($1, 1).Compare())}
     }
-|   STRING
-    {
+|   STRING {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = tree.CharsetNameOrigin{Kind: tree.CharsetNameString, Value: yylex.(*Lexer).rewriteMergeName($1)}
     }
-|   BINARY
-    {
+|   BINARY {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = tree.CharsetNameOrigin{Kind: tree.CharsetNameBare, Value: $1}
     }
 
@@ -13413,7 +13413,7 @@ table_charset_bare_ident:
 
 collate_name:
     name_string { $$ = yylex.(*Lexer).rewriteMergeName($1) }
-|   BINARY
+|   BINARY { yylex.(*Lexer).markDigestNames($<pos>1); $$ = $1 }
 
 table_name_list:
     table_name
