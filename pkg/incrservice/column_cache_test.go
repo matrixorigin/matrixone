@@ -954,3 +954,59 @@ func checkNarrowGolden[T constraints.Integer](t *testing.T, typ types.T, limit T
 		require.ErrorContains(t, err, overflow)
 	})
 }
+
+func TestNarrowRejectedBatchCandidate(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		offset, step uint64
+		rows         int
+		want         string
+	}{
+		{"past_limit", 253, 1, 1, "value 254"},
+		{"cross_limit", 124, 2, 2, "value 128"},
+		{"skip_limit", 125, 2, 2, "value 129"},
+		{"wrap", math.MaxUint64, 1, 1, "value 128"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runServiceTests(t, 2, func(ctx context.Context, services []*service, ops []client.TxnOperator) {
+				col := AutoColumn{TableID: 1, ColName: "id", Step: tc.step, Offset: tc.offset, onDemand: true}
+				require.NoError(t, services[0].Create(ctx, 1, []AutoColumn{col}, ops[0]))
+				require.NoError(t, ops[0].Commit(ctx))
+				require.NoError(t, ops[1].Rollback(ctx))
+				mp := mpool.MustNewZero()
+				defer mpool.DeleteMPool(mp)
+				v := vector.NewVec(types.T_int8.ToType())
+				defer v.Free(mp)
+				for _, s := range services {
+					v.CleanOnlyData()
+					for range tc.rows {
+						require.NoError(t, vector.AppendFixed(v, int8(0), true, mp))
+					}
+					_, err := s.InsertValues(ctx, 1, 0, nil, []*vector.Vector{v}, tc.rows, 0)
+					require.ErrorContains(t, err, tc.want)
+					cols, err := s.store.GetColumns(ctx, 1, nil)
+					require.NoError(t, err)
+					require.Equal(t, tc.offset, cols[0].Offset)
+				}
+			})
+		})
+	}
+}
+
+func TestExplicitInsertReservesCloneOffset(t *testing.T) {
+	runColumnCacheTests(t, 10000, 1, func(ctx context.Context, c *columnCache) {
+		// A private cache has no background refill to mask a missing reservation.
+		c.committed = false
+		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
+		v := vector.NewVec(types.T_int32.ToType())
+		defer v.Free(mp)
+		require.NoError(t, vector.AppendFixed(v, int32(40000), false, mp))
+		ids, err := c.insertAutoValues(ctx, 0, v, 1, nil)
+		require.NoError(t, err)
+		require.Zero(t, ids.First)
+		cols, err := c.allocator.(*allocator).store.GetColumns(ctx, 0, nil)
+		require.NoError(t, err)
+		require.Equal(t, uint64(50000), cols[0].Offset)
+	})
+}

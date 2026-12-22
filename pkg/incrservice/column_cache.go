@@ -689,11 +689,9 @@ func insertAutoValues[T constraints.Integer](
 			}
 		}
 	}
-	// An explicit-only insert has already advanced the durable minimum.
-	// Refilling the cache can stay asynchronous and must not gate this write.
-	if autoCount > 0 {
-		col.preAllocate(ctx, tableID, rows, txnOp)
-	}
+	// A clone reads the durable offset immediately after an explicit insert.
+	// Finish refilling an exhausted range before returning from this write.
+	col.preAllocate(ctx, tableID, rows, txnOp)
 	err := col.applyAutoValues(
 		ctx,
 		tableID,
@@ -761,7 +759,15 @@ func insertDemandValues[T constraints.Integer](
 				return 0, moerr.NewInvalidState(ctx, "zero auto-increment step")
 			}
 			if offset > limit || uint64(autoCount) > (limit-offset)/step {
-				return 0, outOfRangeError(limit + 1)
+				// Report the first rejected candidate, without consuming the
+				// valid prefix or advancing the counter on a failed batch.
+				if offset < limit {
+					offset += (limit - offset) / step * step
+				}
+				if offset > math.MaxUint64-step {
+					return 0, outOfRangeError(0)
+				}
+				return 0, outOfRangeError(offset + step)
 			}
 			first, stride = offset+step, step
 			return offset + uint64(autoCount)*step, nil
