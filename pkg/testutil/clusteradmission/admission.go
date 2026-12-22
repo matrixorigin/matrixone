@@ -48,10 +48,10 @@ var processAdmission = newManagerWithSlots(
 func init() {
 	// Only the process-wide manager uses the runner's shared lock.
 	if os.Getenv("MO_COVERAGE_ADMISSION_EVENTS") == "1" {
-		// Write an exact go test output record. A missing record falls
-		// back to the ordinary package deadline.
+		// Frame each record in one write. go test -json splits stdout by
+		// line, and another goroutine may have left a partial line.
 		processAdmission.report = func(state string) {
-			_, _ = os.Stdout.WriteString("MO_CLUSTER_ADMISSION " + state + "\n")
+			_, _ = os.Stdout.WriteString("\nMO_CLUSTER_ADMISSION " + state + "\n")
 		}
 	}
 }

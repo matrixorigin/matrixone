@@ -473,3 +473,22 @@ func TestCoverageAdmissionEvents(t *testing.T) {
 		})
 	}
 }
+
+func TestCoverageAdmissionRecordBoundaries(t *testing.T) {
+	const probe = "MO_ADMISSION_RECORD_PROBE"
+	if os.Getenv(probe) == "1" {
+		_, err := os.Stdout.WriteString("progress...")
+		require.NoError(t, err)
+		lease, err := Acquire(t.Context())
+		require.NoError(t, err)
+		_, err = os.Stdout.WriteString("closing...")
+		require.NoError(t, err)
+		require.NoError(t, lease.Release())
+		return
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCoverageAdmissionRecordBoundaries$", "-test.timeout=15s")
+	cmd.Env = append(os.Environ(), probe+"=1", "MO_COVERAGE_ADMISSION_EVENTS=1", "TMPDIR="+t.TempDir())
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+	require.Contains(t, string(out), "progress...\nMO_CLUSTER_ADMISSION held\nclosing...\nMO_CLUSTER_ADMISSION idle\n")
+}
