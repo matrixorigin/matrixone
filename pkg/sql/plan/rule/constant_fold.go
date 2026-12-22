@@ -188,6 +188,9 @@ func (r *ConstantFold) constantFold(expr *plan.Expr, proc *process.Process) *pla
 	}
 	isVec := false
 	for i := range fn.Args {
+		if i == 0 && function.PreserveFormatCast(fn) {
+			continue
+		}
 		fn.Args[i] = r.constantFold(fn.Args[i], proc)
 		isVec = isVec || fn.Args[i].GetVec() != nil
 	}

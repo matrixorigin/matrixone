@@ -809,6 +809,9 @@ var supportedStringBuiltIns = []FuncNew{
 			formatOverload(1, 3, FormatWith3Args),
 			formatOverload(2, 2, formatExact),
 			formatOverload(3, 3, formatExact),
+			// Execution only. Released catalog expressions cast FLOAT directly to VARCHAR.
+			formatOverload(4, 2, formatFloat32),
+			formatOverload(5, 3, formatFloat32),
 		},
 	},
 

@@ -364,19 +364,20 @@ SET @format_scale_28508 = 2;
 EXECUTE format_domain_stmt_28508 USING @format_decimal_28508, @format_scale_28508, @format_float_28508, @format_scale_28508, @format_text_28508, @format_scale_28508;
 DEALLOCATE PREPARE format_domain_stmt_28508;
 
--- Catalog expressions retain legacy rounding and string-vector compatibility.
+-- Catalog expressions retain the released VARCHAR layout and recover numeric rounding.
 DROP TABLE IF EXISTS format_catalog_28508;
 CREATE TABLE format_catalog_28508(
     a BIGINT,
     d DECIMAL(6,1),
     g VARCHAR(30) GENERATED ALWAYS AS (FORMAT(d, 0, 'en_US')) STORED,
+    txt VARCHAR(30) GENERATED ALWAYS AS (FORMAT(CAST(d AS CHAR), 0)) STORED,
     v VARCHAR(30) DEFAULT (FORMAT(2.5, 0)),
     CHECK (FORMAT(a, 0) = '1')
 );
 INSERT INTO format_catalog_28508(a, d) VALUES (1, 2.5);
-SELECT a, g, v, FORMAT(d, 0) AS direct_format FROM format_catalog_28508;
+SELECT a, g, txt, v, FORMAT(d, 0) AS direct_format FROM format_catalog_28508;
 UPDATE format_catalog_28508 SET d = 3.5 WHERE a = 1;
-SELECT a, g, v, FORMAT(d, 0) AS direct_format FROM format_catalog_28508;
+SELECT a, g, txt, v, FORMAT(d, 0) AS direct_format FROM format_catalog_28508;
 DROP TABLE format_catalog_28508;
 
 -- Preserve integers across the double precision boundary on insert and recompute.
@@ -392,3 +393,25 @@ SELECT id, a, g, FORMAT(a, 0) AS direct_format, h FROM format_stored_35624 ORDER
 UPDATE format_stored_35624 SET a = 9007199254740995 WHERE id = 3;
 SELECT id, a, g, FORMAT(a, 0) AS direct_format, h FROM format_stored_35624 ORDER BY id;
 DROP TABLE format_stored_35624;
+
+-- A lossy cast can both admit a bad CHECK value and collapse distinct unique keys.
+DROP TABLE IF EXISTS format_money_35624;
+CREATE TABLE format_money_35624(
+    id INT PRIMARY KEY,
+    a DECIMAL(18,2),
+    expected VARCHAR(40),
+    f FLOAT,
+    g VARCHAR(40) GENERATED ALWAYS AS (FORMAT(a, 2)) STORED,
+    h VARCHAR(40) GENERATED ALWAYS AS (FORMAT(f, 1, 'de_DE')) STORED,
+    UNIQUE KEY uk_g(g),
+    CONSTRAINT check_money CHECK (FORMAT(a, 2) = expected)
+);
+INSERT INTO format_money_35624(id, a, expected, f) VALUES (1, 9007199254740993.00, '9,007,199,254,740,992.00', 1.15);
+INSERT INTO format_money_35624(id, a, expected, f) VALUES (1, 9007199254740993.00, '9,007,199,254,740,993.00', 1.15), (2, 9007199254740992.00, '9,007,199,254,740,992.00', -1.15);
+INSERT INTO format_money_35624(id, a, expected, f) VALUES (3, 100000000000000.01, '100,000,000,000,000.01', 2.35), (4, 1234567890123456.78, '1,234,567,890,123,456.78', 1.25);
+UPDATE format_money_35624 SET a = 9999999999999999.99 WHERE id = 2;
+UPDATE format_money_35624 SET a = 9999999999999999.99, expected = '9,999,999,999,999,999.99' WHERE id = 2;
+SELECT id, g, FORMAT(a, 2) AS direct_dec, h, FORMAT(f, 1, 'de_DE') AS direct_float FROM format_money_35624 ORDER BY id;
+INSERT INTO format_money_35624(id, a, expected, f) SELECT id + 4, a - 1.00, '9,007,199,254,740,992.00', f FROM format_money_35624 WHERE id = 1;
+SELECT id, g, h FROM format_money_35624 WHERE g = '9,007,199,254,740,992.00';
+DROP TABLE format_money_35624;

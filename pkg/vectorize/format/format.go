@@ -33,6 +33,7 @@ const (
 	formatRoundHalfEven formatRoundingMode = iota
 	// formatRoundHalfUp is the mode used by MySQL's exact DECIMAL/INTEGER path.
 	formatRoundHalfUp
+	formatRoundHalfEven32
 )
 
 // GetNumberFormat formats a string-domain value. The caller may pass a numeric
@@ -47,6 +48,13 @@ func GetNumberFormat(number, scale, locale string) (string, error) {
 // GetNumberFormat while retaining exact half-up rounding.
 func GetNumberFormatExact(number, scale, locale string) (string, error) {
 	return getFormatFunctionWithLocaleMode(locale)(number, scale, formatRoundHalfUp)
+}
+
+// GetNumberFormatFloat32 formats the shortest text emitted by a FLOAT cast.
+// Parse it at the original precision before widening for rounding, just as
+// the query binder does before converting FLOAT to VARCHAR.
+func GetNumberFormatFloat32(number, scale, locale string) (string, error) {
+	return getFormatFunctionWithLocaleMode(locale)(number, scale, formatRoundHalfEven32)
 }
 
 type formatModeFunc func(string, string, formatRoundingMode) (string, error)
@@ -272,8 +280,12 @@ func formatWithGrouping(
 	if len(number) == 0 {
 		return "", nil
 	}
-	if mode == formatRoundHalfEven {
-		return formatApproximateWithGrouping(number, scale, comma, decimalPoint, primaryGroupSize, secondaryGroupSize)
+	if mode != formatRoundHalfUp {
+		bitSize := 64
+		if mode == formatRoundHalfEven32 {
+			bitSize = 32
+		}
+		return formatApproximateWithGrouping(number, scale, comma, decimalPoint, primaryGroupSize, secondaryGroupSize, bitSize)
 	}
 
 	decimals := parseFormatScale(scale)
@@ -336,7 +348,7 @@ func formatWithGrouping(
 func formatApproximateWithGrouping(
 	number, scale string,
 	comma, decimalPoint []byte,
-	primaryGroupSize, secondaryGroupSize int,
+	primaryGroupSize, secondaryGroupSize, bitSize int,
 ) (string, error) {
 	decimals := parseFormatScale(scale)
 	_, _, _, _, token, ok := parseFormatNumber(number)
@@ -344,7 +356,7 @@ func formatApproximateWithGrouping(
 		return renderFormattedNumber("0", "", false, decimals, comma, decimalPoint, primaryGroupSize, secondaryGroupSize), nil
 	}
 
-	value, err := strconv.ParseFloat(token, 64)
+	value, err := strconv.ParseFloat(token, bitSize)
 	if err != nil || math.IsInf(value, 0) {
 		if math.IsInf(value, 1) {
 			integer, fraction, negative := maxFloatComponents(false)

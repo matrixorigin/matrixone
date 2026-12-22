@@ -5732,6 +5732,10 @@ func formatExact(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ 
 	return formatStrings(ivecs, result, length, format.GetNumberFormatExact)
 }
 
+func formatFloat32(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, _ *FunctionSelectList) error {
+	return formatStrings(ivecs, result, length, format.GetNumberFormatFloat32)
+}
+
 func formatStrings(ivecs []*vector.Vector, result vector.FunctionResultWrapper, length int, render func(string, string, string) (string, error)) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	numbers := vector.GenerateFunctionStrParameter(ivecs[0])

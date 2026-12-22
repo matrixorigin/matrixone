@@ -3187,6 +3187,8 @@ func TestFormatCatalogUsesReleasedSlots(t *testing.T) {
 			if id == function.FORMAT {
 				found = true
 				require.EqualValues(t, slot, idx)
+				_, actual := function.DecodeOverloadID(function.ExecutionOverloadID(fn))
+				require.EqualValues(t, slot+2, actual)
 				require.Equal(t, int32(types.T_varchar), fn.Args[0].Typ.Id)
 			}
 			return nil
@@ -3195,10 +3197,21 @@ func TestFormatCatalogUsesReleasedSlots(t *testing.T) {
 	}
 }
 
-func TestFormatCatalogIntegerExecution(t *testing.T) {
+func TestFormatCatalogNumericExecution(t *testing.T) {
 	ctx := NewMockCompilerContext(false)
 	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"create table t(a bigint unsigned, s varchar(30), g varchar(40) generated always as (format(a,0)) stored, h varchar(40) generated always as (format(a,2,'de_DE')) stored, v varchar(40) generated always as (format(s,0)) stored)", 1)
+		`create table t(
+			a bigint unsigned, s varchar(30), m decimal(38,2), f float, d double,
+			g varchar(60) generated always as (format(a,0)) stored,
+			h varchar(60) generated always as (format(a,2,'de_DE')) stored,
+			v varchar(60) generated always as (format(s,0)) stored,
+			m2 varchar(60) generated always as (format(m,2)) stored,
+			m3 varchar(60) generated always as (format(m,2,'de_DE')) stored,
+			f2 varchar(60) generated always as (format(f,1)) stored,
+			f3 varchar(60) generated always as (format(f,1,'de_DE')) stored,
+			d2 varchar(60) generated always as (format(d,1)) stored,
+			txt varchar(60) generated always as (format(cast(m as char),2)) stored
+		)`, 1)
 	require.NoError(t, err)
 	defer stmt.Free()
 	built, err := BuildPlan(ctx, stmt, false)
@@ -3211,7 +3224,12 @@ func TestFormatCatalogIntegerExecution(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
 		stored, executed int32
-	}{{"g", 0, 2}, {"h", 1, 3}, {"v", 0, 0}} {
+	}{
+		{"g", 0, 2}, {"h", 1, 3}, {"v", 0, 0},
+		{"m2", 0, 2}, {"m3", 1, 3},
+		{"f2", 0, 4}, {"f3", 1, 5},
+		{"d2", 0, 0}, {"txt", 0, 0},
+	} {
 		expr := FindColumn(table.Cols, tc.name).GeneratedCol.Expr
 		found := false
 		require.NoError(t, visitPlanExprTree(expr, func(node *Expr) error {
@@ -3222,7 +3240,7 @@ func TestFormatCatalogIntegerExecution(t *testing.T) {
 				require.Equal(t, tc.stored, slot)
 				fid, actual := function.DecodeOverloadID(function.ExecutionOverloadID(fn))
 				require.Equal(t, id, fid)
-				require.Equal(t, tc.executed, actual)
+				require.Equal(t, tc.executed, actual, tc.name)
 				_, stored := function.DecodeOverloadID(fn.GetFunc().GetObj())
 				require.Equal(t, tc.stored, stored)
 			}
@@ -3230,4 +3248,55 @@ func TestFormatCatalogIntegerExecution(t *testing.T) {
 		}))
 		require.True(t, found)
 	}
+}
+
+func TestFormatCatalogLegacyTextCasts(t *testing.T) {
+	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
+		`create table t(m decimal(18,2),
+			g varchar(80) generated always as (concat(format(m,2),format(cast(m as char),2))) stored,
+			check(format(cast(m as char),2) <> ''))`, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	built, err := BuildPlan(NewMockCompilerContext(false), stmt, false)
+	require.NoError(t, err)
+	stored := built.GetDdl().GetCreateTable().GetTableDef()
+	expressions := func(table *TableDef) []*Expr {
+		return []*Expr{FindColumn(table.Cols, "g").GeneratedCol.Expr, table.Checks[0].Check}
+	}
+	// Simulate the released catalog, which did not distinguish the two
+	// numeric-to-VARCHAR casts or record their collation coercibility.
+	for _, expr := range expressions(stored) {
+		require.NoError(t, visitPlanExprTree(expr, func(node *Expr) error {
+			node.Typ.CollationCoercibilitySet = false
+			node.Typ.CollationCoercibility = 0
+			if fn := node.GetF(); fn.GetFunc().GetObj() == function.EncodeOverloadID(function.CAST, 1) {
+				fn.Func.Obj = function.EncodeOverloadID(function.CAST, 0)
+			}
+			return nil
+		}))
+	}
+	slots := func(table *TableDef) []int32 {
+		var result []int32
+		for _, expr := range expressions(table) {
+			require.NoError(t, visitPlanExprTree(expr, func(node *Expr) error {
+				if id, slot := function.DecodeOverloadID(function.ExecutionOverloadID(node.GetF())); id == function.FORMAT {
+					result = append(result, slot)
+				}
+				return nil
+			}))
+		}
+		return result
+	}
+	owned := CloneTableDefForPlan(stored, true)
+	require.NoError(t, MigrateLegacyCatalogTableDef(t.Context(), owned))
+	require.Equal(t, []int32{2, 0, 0}, slots(owned))
+	require.Equal(t, []int32{2, 2, 2}, slots(stored))
+	require.NoError(t, MigrateLegacyCatalogTableDef(t.Context(), owned))
+	require.Equal(t, []int32{2, 0, 0}, slots(owned))
+
+	// A declaration with a different scale cannot authorize a rewrite.
+	stored.Checks[0].OriginSql = "format(cast(m as char),1) <> ''"
+	owned = CloneTableDefForPlan(stored, true)
+	require.NoError(t, MigrateLegacyCatalogTableDef(t.Context(), owned))
+	require.Equal(t, []int32{2, 0, 2}, slots(owned))
 }

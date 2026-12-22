@@ -152,6 +152,25 @@ func TestExactFormatHandlesScientificAndRoundingBoundaries(t *testing.T) {
 	}
 }
 
+func TestFormatFloat32RestoresCastPrecision(t *testing.T) {
+	for _, tc := range []struct {
+		number, locale, asFloat, asText string
+	}{
+		{"1.15", "en_US", "1.1", "1.2"},
+		{"-1.15", "de_DE", "-1,1", "-1,2"},
+		{"2.35", "en_US", "2.3", "2.4"},
+		{"1.25", "en_US", "1.2", "1.2"},
+		{"1.5E+15", "en_US", "1,500,000,014,041,088.0", "1,500,000,000,000,000.0"},
+	} {
+		got, err := GetNumberFormatFloat32(tc.number, "1", tc.locale)
+		require.NoError(t, err)
+		require.Equal(t, tc.asFloat, got, tc.number)
+		text, err := GetNumberFormat(tc.number, "1", tc.locale)
+		require.NoError(t, err)
+		require.Equal(t, tc.asText, text, tc.number)
+	}
+}
+
 func TestApproximateFormatConvertsThroughFloat64(t *testing.T) {
 	tests := []struct {
 		name   string

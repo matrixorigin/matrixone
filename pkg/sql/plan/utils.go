@@ -1547,6 +1547,9 @@ func ConstantFold(bat *batch.Batch, expr *plan.Expr, proc *process.Process, varA
 	}
 	isVec := false
 	for i := range fn.Args {
+		if i == 0 && function.PreserveFormatCast(fn) {
+			continue
+		}
 		foldExpr, errFold := ConstantFold(bat, fn.Args[i], proc, varAndParamIsConst, foldInExpr)
 		if errFold != nil {
 			return nil, errFold
@@ -3561,6 +3564,9 @@ func ReplaceFoldExpr(proc *process.Process, expr *Expr, exes *[]colexec.Expressi
 		return true, nil
 	} else {
 		for i, canFold := range argFold {
+			if i == 0 && function.PreserveFormatCast(fn) {
+				continue
+			}
 			if canFold {
 				fn.Args[i], err = ConstantFold(batch.EmptyForConstFoldBatch, fn.Args[i], proc, false, true)
 				if err != nil {

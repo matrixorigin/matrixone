@@ -2761,6 +2761,21 @@ func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bo
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	// FORMAT consumes the argument's own domain. In VALUES, DEFAULT and
+	// ON UPDATE, applying a VARCHAR destination to a decimal literal here
+	// would turn it into text before overload selection.
+	if strings.EqualFold(funcName, "format") {
+		switch binder := b.impl.(type) {
+		case *DefaultBinder:
+			saved := binder.typ
+			binder.typ = Type{}
+			defer func() { binder.typ = saved }()
+		case *ReplaceValueBinder:
+			saved := binder.typ
+			binder.typ = Type{}
+			defer func() { binder.typ = saved }()
+		}
+	}
 	// Both CONVERT USING and CHAR USING can raise conversion warnings.
 	// Enable the plan's attempt-scoped diagnostics even for a plain SELECT.
 	if strings.EqualFold(funcName, "convert") && b.builder != nil && b.builder.qry != nil {
@@ -4264,6 +4279,17 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		}
 
 	case "format":
+		// A numeric-to-text CAST already present here is the user's. Give it
+		// the released explicit CAST slot so execution can distinguish it
+		// from the VARCHAR conversion inserted below for numeric arguments.
+		if len(args) > 0 && args[0].Typ.Id == int32(types.T_varchar) {
+			if cast := catalogImplicitCast(args[0]); cast != nil && makeTypeByPlan2Expr(cast.Args[0]).IsNumeric() {
+				args[0], err = appendExplicitCastBeforeExpr(ctx, cast.Args[0], args[0].Typ)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
 		// A FLOAT converted directly to its shortest string loses the binary32
 		// value before rounding. Widen it exactly, as MySQL does, before the
 		// usual VARCHAR conversion (e.g. FLOAT 1.15 is just below the tie).
