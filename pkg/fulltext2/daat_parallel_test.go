@@ -214,7 +214,7 @@ func TestDAATCanceledDFDoesNotPublish(t *testing.T) {
 	}
 	built := buildDAATTestSegment(t, ParserDefault, docs)
 	for _, seg := range []*Segment{built, loadDAATTestSegment(t, built)} {
-		idx := NewIndex([]*Segment{seg, &Segment{}}, map[any]int64{int64(0): 1})
+		idx := NewIndex([]*Segment{seg, {}}, map[any]int64{int64(0): 1})
 		gs := idx.newGlobalStats()
 		gs.parallelPhraseDF = true
 		idx.threadsSearch = 2
