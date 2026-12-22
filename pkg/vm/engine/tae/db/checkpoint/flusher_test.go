@@ -17,6 +17,7 @@ package checkpoint
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -28,12 +29,14 @@ import (
 
 func Test_RestartFlusher(t *testing.T) {
 	var cfg FlushCfg
+	cfg.EarlyTableFlushCheck = time.Millisecond
 	cfg.ForceFlushTimeout = time.Millisecond * 7
 	cfg.ForceFlushCheckInterval = time.Millisecond * 9
 	cfg.FlushInterval = time.Millisecond * 11
 	cfg.CronPeriod = time.Millisecond * 2
 	f := NewFlusher(
 		nil, nil, nil, nil, false,
+		WithEarlyTableFlushCheck(cfg.EarlyTableFlushCheck),
 		WithFlusherInterval(cfg.FlushInterval),
 		WithFlusherCronPeriod(cfg.CronPeriod),
 		WithFlusherForceTimeout(cfg.ForceFlushTimeout),
@@ -61,6 +64,61 @@ func Test_RestartFlusher(t *testing.T) {
 	assert.False(t, f.IsNoop())
 	fCfg = f.GetCfg()
 	assert.Equal(t, cfg, fCfg)
+}
+
+func TestEarlyTableFlushCheck(t *testing.T) {
+	const retry = time.Second
+	const probe = 50 * time.Millisecond
+	for _, tc := range []struct {
+		name                 string
+		early, cleanAt, want time.Duration
+		requests             int
+	}{
+		{"disabled", 0, time.Millisecond, retry, 1},
+		{"clean", probe, 0, 0, 0},
+		{"fast", probe, time.Millisecond, probe, 1},
+		{"still_dirty", probe, 2 * probe, retry, 1},
+		{"probe_once", probe, retry + time.Millisecond, 2 * retry, 2},
+		{"late_probe", 2 * retry, time.Millisecond, retry, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				collector := &timedFlushCollector{cleanAt: start.Add(tc.cleanAt)}
+				queue := newFlushRequestQueue()
+				f := &flushImpl{sourcer: collector, flushRequestQ: queue}
+				WithFlusherForceCheckInterval(retry)(f)
+				WithEarlyTableFlushCheck(tc.early)(f)
+				assert.NoError(t, f.FlushTable(t.Context(), 1, 2, types.BuildTS(42, 0)))
+				assert.Equal(t, tc.want, time.Since(start))
+				assert.Len(t, queue.items, tc.requests)
+			})
+		})
+	}
+	t.Run("cancel_during_probe", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+			defer cancel()
+			queue := newFlushRequestQueue()
+			f := &flushImpl{sourcer: &stalledCheckpointFlushCollector{}, flushRequestQ: queue}
+			WithFlusherForceCheckInterval(retry)(f)
+			WithEarlyTableFlushCheck(probe)(f)
+			assert.ErrorIs(t, f.FlushTable(ctx, 1, 2, types.BuildTS(42, 0)), context.DeadlineExceeded)
+			assert.Equal(t, time.Millisecond, time.Since(start))
+			assert.Len(t, queue.items, 1)
+		})
+	})
+}
+
+type timedFlushCollector struct {
+	stalledCheckpointFlushCollector
+	cleanAt time.Time
+}
+
+func (c *timedFlushCollector) ScanInRangePruned(from, to types.TS) *logtail.DirtyTreeEntry {
+	c.empty = !time.Now().Before(c.cleanAt)
+	return c.stalledCheckpointFlushCollector.ScanInRangePruned(from, to)
 }
 
 func TestShouldScheduleStalledCheckpointFlush(t *testing.T) {

@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -934,6 +935,8 @@ func (sinker *Sinker) cleanupRunOnFailure(ctx context.Context, errp *error, comp
 }
 
 func (sinker *Sinker) clearInMemoryStaged() {
+	sinker.staged.inMemStats.CurrentCnt = 0
+	sinker.staged.inMemStats.CurrentBytes = 0
 	sinker.staged.inMemory = sinker.staged.inMemory[:0]
 	sinker.staged.inMemoryBounds = sinker.staged.inMemoryBounds[:0]
 	sinker.staged.inMemorySize = 0
@@ -946,9 +949,7 @@ func (sinker *Sinker) cleanupInMemoryStaged() {
 			sinker.staged.inMemory[i] = nil
 		}
 	}
-	sinker.staged.inMemory = sinker.staged.inMemory[:0]
-	sinker.staged.inMemoryBounds = sinker.staged.inMemoryBounds[:0]
-	sinker.staged.inMemorySize = 0
+	sinker.clearInMemoryStaged()
 }
 
 func (sinker *Sinker) trySortInMemoryStaged(ctx context.Context) error {
@@ -1061,6 +1062,32 @@ func (sinker *Sinker) drainPipeline() error {
 	return sinker.pipe.result.getError()
 }
 
+// A single sorted block needs no merge. Check before sorting, which
+// invalidates the vector's disjoint-area flag even for a permutation.
+// WriteOwned may supply broadcast constants or shared varlen payloads
+// that still need the merge path to materialize the logical rows.
+func (sinker *Sinker) canSpillSingleBlock() bool {
+	if sinker.pipe.enabled || sinker.config.dedupAll || len(sinker.staged.inMemory) != 1 {
+		return false
+	}
+	for _, v := range sinker.staged.inMemory[0].Vecs {
+		if v.IsConst() || v.NeedDup() {
+			return false
+		}
+		area := len(v.GetArea())
+		if area == 0 || v.VarlenaAreaIsDisjoint() {
+			continue
+		}
+		// Byte-bounded runs copy an oversized row with UnionOne, which
+		// clears the disjoint flag. A single live value occupying the
+		// entire owned area needs no further materialization.
+		if v.Length() != 1 || vector.VarlenaPayloadSize(v, 0) != int64(area) {
+			return false
+		}
+	}
+	return true
+}
+
 func (sinker *Sinker) trySpill(ctx context.Context) error {
 	// Sorted merge output stays local while W runs. A pipeline output clone
 	// must not outlive W without its own data credit; use streaming IO for this
@@ -1099,14 +1126,13 @@ func (sinker *Sinker) trySpill(ctx context.Context) error {
 	}()
 	defer sinker.cleanupInMemoryStaged()
 
-	// sort all in memory data
+	needsMerge := sinker.schema.sortKeyIdx != -1 && !sinker.canSpillSingleBlock()
 	sortStart := time.Now()
 	if err := sinker.trySortInMemoryStaged(ctx); err != nil {
 		return err
 	}
 
-	// merge sort
-	if sinker.schema.sortKeyIdx != -1 {
+	if needsMerge {
 		if sinker.config.dedupAll {
 			fSinker := sinker.getStageFileSinker()
 			defer sinker.resetFileSinker()
@@ -1154,13 +1180,11 @@ func (sinker *Sinker) trySpill(ctx context.Context) error {
 		for i := range sinker.staged.inMemory {
 			sinker.staged.inMemory[i] = nil
 		}
-		sinker.staged.inMemory = sinker.staged.inMemory[:0]
-		sinker.staged.inMemoryBounds = sinker.staged.inMemoryBounds[:0]
-		sinker.staged.inMemorySize = 0
+		sinker.clearInMemoryStaged()
 		return sinker.pipelineSubmit(ctx, jobData)
 	}
 
-	// no sort key: spill directly (sync path)
+	// No sort key or a single materialized, sorted block.
 	fSinker := sinker.getStageFileSinker()
 	defer sinker.resetFileSinker()
 	if fs, ok := fSinker.(*FSinkerImpl); ok && workspace != nil {
@@ -1917,9 +1941,9 @@ func (sinker *Sinker) SyncAndTakeResults(ctx context.Context) ([]objectio.Object
 // transferring ownership to the caller. The sinker's staged area is cleared.
 func (sinker *Sinker) TakeStagedBatches() []*batch.Batch {
 	bats := sinker.staged.inMemory
+	sinker.clearInMemoryStaged()
 	sinker.staged.inMemory = nil
 	sinker.staged.inMemoryBounds = nil
-	sinker.staged.inMemorySize = 0
 	return bats
 }
 
