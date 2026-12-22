@@ -825,7 +825,9 @@ const workerStartupLimit = time.Minute
 var errWorkerExited = errors.New("Python worker exited before it listened")
 
 // waitForWorkerPort returns when a worker listens on port, or with
-// errWorkerExited as soon as exited is closed.
+// errWorkerExited as soon as exited is closed. A connection does not prove that
+// the worker answered it: another process can own the port, so an exit already
+// seen comes first.
 func waitForWorkerPort(port int, exited <-chan struct{}, limit time.Duration) error {
 	timeout := time.NewTimer(limit)
 	defer timeout.Stop()
@@ -834,7 +836,15 @@ func waitForWorkerPort(port int, exited <-chan struct{}, limit time.Duration) er
 	for {
 		connection, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(port), 100*time.Millisecond)
 		if err == nil {
-			return connection.Close()
+			_ = connection.Close()
+		}
+		select {
+		case <-exited:
+			return errWorkerExited
+		default:
+		}
+		if err == nil {
+			return nil
 		}
 		select {
 		case <-exited:
@@ -1039,10 +1049,16 @@ func TestWaitForWorkerPort(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	port := listener.Addr().(*net.TCPAddr).Port
-	require.NoError(t, waitForWorkerPort(port, nil, time.Minute))
-	require.NoError(t, listener.Close())
+	defer listener.Close()
 
-	// Nothing listens on the port from here on.
+	// The listener answers in both cases; only the exit differs.
+	exit := make(chan struct{})
+	require.NoError(t, waitForWorkerPort(port, exit, time.Minute))
+	close(exit)
+	require.ErrorIs(t, waitForWorkerPort(port, exit, time.Minute), errWorkerExited)
+
+	// Nothing can listen on port 0, so no connection succeeds from here on.
+	port = 0
 	start := func(source string) (*exec.Cmd, <-chan struct{}) {
 		cmd := exec.Command(python, "-c", source)
 		if runtime.GOOS != "windows" {
