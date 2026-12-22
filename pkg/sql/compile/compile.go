@@ -871,10 +871,11 @@ func (c *Compile) preferPrimaryScopeResult(current, candidate scopeRunResult) sc
 	return candidate
 }
 
-// preferDrainingStep arbitrates between the errors of two steps. A step that
-// drains another one lets it run on, and it can then fail and report first. The
-// error of the draining step is still the one of the query: without the drain
-// the other step would not have come that far.
+// preferDrainingStep arbitrates between the errors of two steps when a drain had
+// started before the first error arrived. A step that drains another one lets it
+// run on, and it can then fail and report first. The error of the draining step
+// is still the one of the query: without the drain the other step would not have
+// come that far.
 func (c *Compile) preferDrainingStep(current, candidate scopeRunResult) scopeRunResult {
 	if current.err != nil && candidate.err != nil &&
 		candidate.scope.drainsOtherSteps() && !current.scope.drainsOtherSteps() &&
@@ -1134,6 +1135,7 @@ func (c *Compile) runOnce() (quiesced bool, err error) {
 	}
 
 	c.stepsReturned.Store(false)
+	c.crossStepDrained.Store(false)
 
 	// Publish every dispatch receiver that will execute on this CN before any
 	// scope goroutine starts. Remote consumers can otherwise notify while a
@@ -1175,6 +1177,7 @@ func (c *Compile) runOnce() (quiesced bool, err error) {
 		}
 
 		var resultToThrowOut scopeRunResult
+		drainedBeforeError := false
 		primaryRemaining := 0
 		for _, root := range c.scopes {
 			if !c.auxiliaryProductScopes[root] {
@@ -1198,6 +1201,7 @@ func (c *Compile) runOnce() (quiesced bool, err error) {
 
 			// cancel this query if the first error occurs.
 			if e != nil && resultToThrowOut.err == nil {
+				drainedBeforeError = c.crossStepDrained.Load()
 
 				// cancel all scope tree.
 				for j := range c.scopes {
@@ -1206,7 +1210,11 @@ func (c *Compile) runOnce() (quiesced bool, err error) {
 					}
 				}
 			}
-			resultToThrowOut = c.preferDrainingStep(resultToThrowOut, result)
+			if drainedBeforeError {
+				resultToThrowOut = c.preferDrainingStep(resultToThrowOut, result)
+			} else {
+				resultToThrowOut = c.preferPrimaryScopeResult(resultToThrowOut, result)
+			}
 		}
 		close(errC)
 		c.stepsReturned.Store(true)

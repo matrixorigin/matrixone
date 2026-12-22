@@ -427,6 +427,8 @@ type Compile struct {
 	// runs any more. See drainCrossStepInputs.
 	crossStepDrains sync.WaitGroup
 	stepsReturned   atomic.Bool
+	// crossStepDrained tells whether this run has started a drain.
+	crossStepDrained atomic.Bool
 
 	materializedSinkScanNodes map[int32][]int32
 	sequencePublications      map[int32]bool

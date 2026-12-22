@@ -723,10 +723,17 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 			if cause == nil {
 				cause = context.Canceled
 			}
+			retire := retireUnstarted
+			if err != nil && !process.IsPipelineCancellationError(process.UnwrapPipelineFailure(err)) {
+				// A branch failed after a normal stop had canceled this scope.
+				retire = func(scope *Scope, cause error) error {
+					return cleanScopeTreeWithStartFail(scope, cause, c.isPrepare)
+				}
+			}
 			for i := range claimedPreScopes {
 				if !claimedPreScopes[i] {
 					claimedPreScopes[i] = true
-					cleanupErr := retireUnstarted(s.PreScopes[i], cause)
+					cleanupErr := retire(s.PreScopes[i], cause)
 					if err == nil && cleanupErr != nil && !process.IsPipelineCancellationError(cleanupErr) {
 						err = cleanupErr
 					}
@@ -938,6 +945,7 @@ func (c *Compile) drainCrossStepInputs(tree *Scope) bool {
 		return false
 	}
 	receiver := process.InitPipelineSignalReceiverFromProcess(tree.Proc, inputs)
+	c.crossStepDrained.Store(true)
 	c.crossStepDrains.Add(1)
 	go func() {
 		defer c.crossStepDrains.Done()
