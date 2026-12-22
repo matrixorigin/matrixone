@@ -31,6 +31,7 @@ import (
 // each tick, so departed pools cannot accumulate.
 type loadBalancer struct {
 	history map[string]poolHistory
+	health  *cnHealthChecker
 }
 
 type poolHistory struct {
@@ -38,9 +39,9 @@ type poolHistory struct {
 	cooldown  time.Time
 }
 
-func withLoadBalancing(resources *resourceClient) rebalancerOption {
+func withLoadBalancing(resources *resourceClient, health *cnHealthChecker) rebalancerOption {
 	return func(r *rebalancer) {
-		r.load = &loadBalancer{}
+		r.load = &loadBalancer{health: health}
 		r.resources = resources
 		r.connManager.pending = make(map[string]int)
 	}
@@ -72,7 +73,7 @@ func poolKey(ids []string) string {
 
 // Pool membership is computed before excluding the previous backend.
 func (r *router) routeMove(plan *loadMove, c clientInfo, cns []*CNServer, ids []string, filter func(string) bool) (*CNServer, error) {
-	if !time.Now().After(plan.until) && poolKey(ids) == plan.pool && !r.rebalancer.avoidMove(plan.source, plan.target) && r.health.canReuseCachedCN(plan.target) {
+	if !time.Now().After(plan.until) && poolKey(ids) == plan.pool && !r.rebalancer.avoidMove(plan.source, plan.target) && r.health.canRouteWithoutProbe(plan.target) {
 		for _, cn := range cns {
 			if cn.uuid == plan.target && (filter == nil || !filter(cn.addr)) {
 				cn.hash = c.hash
@@ -190,12 +191,13 @@ func (r *rebalancer) balancePools(ctx context.Context, pass *rebalancePass) {
 	r.load.history = next
 }
 
-func extremes(counts map[string]int) (hot, cold string) {
+func extremes(counts map[string]int, eligibleCold func(string) bool) (hot, cold string) {
 	for id, n := range counts {
 		if hot == "" || n > counts[hot] || n == counts[hot] && id < hot {
 			hot = id
 		}
-		if cold == "" || n < counts[cold] || n == counts[cold] && id < cold {
+		if (cold == "" || n < counts[cold] || n == counts[cold] && id < cold) &&
+			(eligibleCold == nil || eligibleCold(id)) {
 			cold = id
 		}
 	}
@@ -220,7 +222,7 @@ func (r *rebalancer) balancePool(id string, p *poolLoad, prev poolHistory, minRe
 			return poolHistory{}
 		}
 	}
-	hot, cold := extremes(p.active)
+	hot, cold := extremes(p.active, nil)
 	if p.active[hot]-p.active[cold] >= 2 {
 		cold = r.activeDestination(p, limits, hot, p.active[cold], minRequests)
 		if cold == "" {
@@ -240,8 +242,8 @@ func (r *rebalancer) balancePool(id string, p *poolLoad, prev poolHistory, minRe
 	// Idle moves must strictly improve pool counts without increasing
 	// per-label skew. Account for each reservation before picking the next.
 	const maxMoves = 8
-	hot, cold = extremes(p.total)
-	if r.avoidMove(hot, cold) {
+	hot, cold = extremes(p.total, r.load.health.canRouteWithoutProbe)
+	if cold == "" || r.avoidMove(hot, cold) {
 		return poolHistory{}
 	}
 	budget := min(maxMoves, (p.total[hot]-p.total[cold])/2)
@@ -273,7 +275,8 @@ func (r *rebalancer) activeDestination(p *poolLoad, limits map[LabelHash]int, ho
 	// Break ties only among cold CNs that can accept an active session.
 	var target string
 	for id, active := range p.active {
-		if active != coldCount || target != "" && id >= target || r.avoidMove(hot, id) {
+		if active != coldCount || target != "" && id >= target ||
+			!r.load.health.canRouteWithoutProbe(id) || r.avoidMove(hot, id) {
 			continue
 		}
 		for h := range hotGroups {

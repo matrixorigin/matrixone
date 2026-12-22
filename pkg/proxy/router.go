@@ -227,18 +227,10 @@ func withSessionAllocator(allocator frontend.Allocator) routeOption {
 	}
 }
 
-// withCNHealthCheckDisabled disables the CN health circuit breaker.
-func withCNHealthCheckDisabled() routeOption {
+func withCNHealthChecker(health *cnHealthChecker) routeOption {
 	return func(r *router) {
-		r.healthDisabled = true
-	}
-}
-
-// withCNHealthCheckCooldown sets the base and max cooldown of the CN health
-// circuit breaker.
-func withCNHealthCheckCooldown(base, max time.Duration) routeOption {
-	return func(r *router) {
-		r.healthOpts = append(r.healthOpts, withCNHealthCooldown(base, max))
+		r.health = health
+		r.healthDisabled = health == nil
 	}
 }
 
@@ -277,7 +269,7 @@ func newRouter(
 	if rt.authTimeout == 0 { // for test
 		rt.authTimeout = defaultAuthTimeout / 3
 	}
-	if !rt.healthDisabled {
+	if rt.health == nil && !rt.healthDisabled {
 		rt.health = newCNHealthChecker(rt.healthOpts...)
 	}
 	return rt
@@ -505,7 +497,7 @@ func (r *router) CanReuseCachedCN(cn *CNServer, client clientInfo) bool {
 	if cn == nil {
 		return true
 	}
-	if !r.health.canReuseCachedCN(cn.uuid) || r.moCluster == nil {
+	if !r.health.canRouteWithoutProbe(cn.uuid) || r.moCluster == nil {
 		return false
 	}
 

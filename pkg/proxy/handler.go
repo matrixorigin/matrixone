@@ -137,6 +137,19 @@ func newProxyHandler(
 		return nil, err
 	}
 
+	// Share the router's breaker with load balancing before the rebalancer starts.
+	var health *cnHealthChecker
+	if test {
+		health = newCNHealthChecker()
+	} else if !cfg.CNHealthCheckDisabled {
+		health = newCNHealthChecker(
+			withCNHealthCooldown(cfg.CNHealthCheckBaseCooldown.Duration, cfg.CNHealthCheckMaxCooldown.Duration),
+			withCNHealthFailThreshold(cfg.CNHealthCheckFailThreshold),
+			// The probe slot must outlive a full connect and auth attempt.
+			withCNHealthProbeWindow(cfg.ConnectTimeout.Duration+cfg.AuthTimeout.Duration),
+		)
+	}
+
 	// Create the rebalancer.
 	var opts []rebalancerOption
 	opts = append(opts,
@@ -144,7 +157,7 @@ func newProxyHandler(
 		withRebalancerTolerance(cfg.RebalanceTolerance),
 	)
 	if cfg.loadAwareEnabled() {
-		opts = append(opts, withLoadBalancing(resources))
+		opts = append(opts, withLoadBalancing(resources, health))
 	}
 	if cfg.RebalanceDisabled {
 		opts = append(opts, withRebalancerDisabled())
@@ -161,27 +174,14 @@ func newProxyHandler(
 	var ru Router
 	if test {
 		ru = newRouter(mc, re, re.connManager, false,
-			withSessionAllocator(sessionAllocator))
+			withSessionAllocator(sessionAllocator),
+			withCNHealthChecker(health))
 	} else {
-		routerOpts := []routeOption{
+		ru = newRouter(mc, re, sw, false,
 			withSessionAllocator(sessionAllocator),
 			withConnectTimeout(cfg.ConnectTimeout.Duration),
 			withAuthTimeout(cfg.AuthTimeout.Duration),
-			withCNHealthCheckCooldown(
-				cfg.CNHealthCheckBaseCooldown.Duration,
-				cfg.CNHealthCheckMaxCooldown.Duration,
-			),
-			withCNHealthCheckFailThreshold(cfg.CNHealthCheckFailThreshold),
-			// A legitimate half-open probe may take up to connect timeout + auth
-			// timeout, so the probe slot lifetime must be at least that long.
-			withCNHealthCheckProbeWindow(
-				cfg.ConnectTimeout.Duration + cfg.AuthTimeout.Duration,
-			),
-		}
-		if cfg.CNHealthCheckDisabled {
-			routerOpts = append(routerOpts, withCNHealthCheckDisabled())
-		}
-		ru = newRouter(mc, re, sw, false, routerOpts...)
+			withCNHealthChecker(health))
 	}
 
 	// Decorate the router if plugin is enabled.

@@ -113,7 +113,7 @@ func TestResourceRouting(t *testing.T) {
 	rt.SetGlobalVariables(runtime.ClusterService, mc)
 	m := newConnManager()
 	re := &rebalancer{connManager: m, resources: rc, queue: make(chan transferRequest, 4), interval: time.Second, tolerance: .3}
-	withLoadBalancing(rc)(re)
+	withLoadBalancing(rc, nil)(re)
 	re.tunnelDeliver = newTunnelDeliver(re.queue, rt.Logger(), m)
 	r := newRouter(mc, re, newMockSQLWorker(), true).(*router)
 	c := clientInfo{labelInfo: labelInfo{Tenant: "tenant"}}

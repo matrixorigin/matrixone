@@ -64,7 +64,7 @@ func TestLoadAwareRegistration(t *testing.T) {
 	q := make(chan transferRequest, 1)
 	r := &rebalancer{connManager: m, interval: time.Second, queue: q, tolerance: .3}
 	r.tunnelDeliver = newTunnelDeliver(q, runtime.DefaultRuntime().Logger(), m)
-	withLoadBalancing(nil)(r)
+	withLoadBalancing(nil, nil)(r)
 	source := &CNServer{uuid: "a", hash: "g"}
 	tu := &tunnel{cc: &clientConn{}, rebalancer: r, rebalancePolicy: RebalancePolicyActive, ctx: t.Context()}
 	tu.mu.sc = &mockServerConn{cn: source}
@@ -109,7 +109,7 @@ func TestLoadAwareHotSessions(t *testing.T) {
 	q := make(chan transferRequest, 1)
 	r := &rebalancer{connManager: m, interval: time.Second, queue: q, tolerance: .3}
 	r.tunnelDeliver = newTunnelDeliver(q, runtime.DefaultRuntime().Logger(), m)
-	withLoadBalancing(nil)(r)
+	withLoadBalancing(nil, nil)(r)
 	ids := []string{"b", "a"}
 	id := poolKey(ids)
 	p := newPoolLoad(ids)
@@ -158,7 +158,7 @@ func TestLoadAwareExpansionUsesColdCNWithCapacity(t *testing.T) {
 			q := make(chan transferRequest, 1)
 			r := &rebalancer{connManager: m, interval: time.Minute, queue: q, tolerance: .3}
 			r.tunnelDeliver = newTunnelDeliver(q, runtime.DefaultRuntime().Logger(), m)
-			withLoadBalancing(nil)(r)
+			withLoadBalancing(nil, nil)(r)
 
 			// An expansion from two to three CNs puts the per-group limit
 			// at four. Both old CNs are at the limit, so the count pass
@@ -202,6 +202,94 @@ func TestLoadAwareExpansionUsesColdCNWithCapacity(t *testing.T) {
 			}
 			require.Equal(t, 1, moves)
 			require.Empty(t, q)
+		})
+	}
+}
+
+func TestLoadAwareMovesSkipCNWithOpenBreaker(t *testing.T) {
+	for _, tc := range []struct {
+		name, blocked, healthy string
+		active                 bool
+	}{
+		{name: "active/blocked-first", blocked: "b", healthy: "c", active: true},
+		{name: "active/healthy-first", blocked: "c", healthy: "b", active: true},
+		{name: "idle/blocked-first", blocked: "b", healthy: "c"},
+		{name: "idle/healthy-first", blocked: "c", healthy: "b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const hot = "a"
+			const minRequests = 2
+			clock := newFakeClock()
+			health := newTestBreaker(clock)
+			health.fail(tc.blocked)
+			m := newConnManager()
+			q := make(chan transferRequest, 1)
+			r := &rebalancer{connManager: m, interval: time.Minute, queue: q, tolerance: .3}
+			r.tunnelDeliver = newTunnelDeliver(q, runtime.DefaultRuntime().Logger(), m)
+			withLoadBalancing(nil, health)(r)
+			router := newRouter(nil, r, m, true, withCNHealthChecker(health)).(*router)
+
+			ids := []string{hot, tc.blocked, tc.healthy}
+			id := poolKey(ids)
+			p := newPoolLoad(ids)
+			for node, total := range map[string]int{hot: 4, tc.blocked: 2, tc.healthy: 2} {
+				for i := range total {
+					cn := &CNServer{uuid: node, hash: "g"}
+					tu := &tunnel{cc: &clientConn{}, rebalancer: r, rebalancePolicy: RebalancePolicyActive, ctx: t.Context()}
+					tu.mu.started = true
+					tu.mu.sc = &mockServerConn{cn: cn}
+					m.connect(cn, tu)
+					if tc.active && node == hot && i < 2 {
+						tu.completed.Store(minRequests)
+					}
+				}
+			}
+			for _, s := range m.loadSessions(m.rebalanceCutoff()) {
+				p.add(s, minRequests)
+			}
+
+			var plan *loadMove
+			history := r.balancePool(id, p, poolHistory{}, minRequests)
+			if tc.active {
+				require.Equal(t, tc.healthy, history.cold)
+				// An elapsed breaker cooldown still needs a login probe.
+				clock.advance(health.baseCooldown)
+				history = r.balancePool(id, p, history, minRequests)
+				require.False(t, history.cooldown.IsZero())
+				for _, s := range p.sessions {
+					if move := s.t.activeMove.Load(); move != nil {
+						require.Nil(t, plan)
+						plan = move
+					}
+				}
+				require.Empty(t, q)
+			} else {
+				require.Len(t, q, 1)
+				plan = (<-q).move
+				clock.advance(health.baseCooldown)
+			}
+			require.NotNil(t, plan)
+			require.Equal(t, tc.healthy, plan.target)
+
+			// Migration planning leaves the recovery slot available for login.
+			require.False(t, health.canRouteWithoutProbe(tc.blocked))
+			probes, busy := health.pick([]*CNServer{{uuid: tc.blocked, addr: tc.blocked + "-addr"}})
+			require.False(t, busy)
+			require.Len(t, probes, 1)
+			health.reportSuccess(probes[0])
+			require.True(t, health.canRouteWithoutProbe(tc.blocked))
+
+			// If the selected target trips after planning, the router must
+			// still refuse the move.
+			candidates := []*CNServer{{uuid: tc.healthy}}
+			dest, err := router.routeMove(plan, clientInfo{}, candidates, ids, nil)
+			require.NoError(t, err)
+			require.NotNil(t, dest)
+			m.cancelSelection(dest)
+			health.fail(tc.healthy)
+			dest, err = router.routeMove(plan, clientInfo{}, candidates, ids, nil)
+			require.Error(t, err)
+			require.Nil(t, dest)
 		})
 	}
 }

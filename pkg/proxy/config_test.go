@@ -243,6 +243,7 @@ func TestLoadAwareConfig(t *testing.T) {
 		{"disabled", "load-aware = false", false, false},
 		{"resources off", "resource-aware = false", true, false},
 		{"master off", "load-aware = false\nresource-aware = true", false, false},
+		{"health off", "cn-health-check-disabled = true", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var cfg Config
@@ -273,7 +274,7 @@ func TestLoadAwareConfig(t *testing.T) {
 			runtime.SetupServiceBasedRuntime(cfg.UUID, rt)
 			st := stopper.NewStopper("test-load-aware", stopper.WithLogger(rt.Logger().RawLogger()))
 			defer st.Stop()
-			h, err := newProxyHandler(t.Context(), rt, cfg, st, nil, &mockHAKeeperClient{}, true)
+			h, err := newProxyHandler(t.Context(), rt, cfg, st, nil, &mockHAKeeperClient{}, false)
 			require.NoError(t, err)
 			defer h.closeDependencies()
 			defer h.moCluster.Close()
@@ -282,6 +283,11 @@ func TestLoadAwareConfig(t *testing.T) {
 			require.Equal(t, "true", items["config.resourceaware"].DefaultValue)
 			require.Equal(t, tc.enabled, h.rebalancer.load != nil)
 			require.Equal(t, tc.enabled, h.rebalancer.connManager.pending != nil)
+			health := h.router.(*router).health
+			require.Equal(t, cfg.CNHealthCheckDisabled, health == nil)
+			if h.rebalancer.load != nil {
+				require.True(t, health == h.rebalancer.load.health)
+			}
 		})
 	}
 	_, err := btoml.Decode(`load-aware = "false"`, &Config{})
