@@ -226,7 +226,7 @@ func (builder *QueryBuilder) aggregateDomainFilters(
 	if demandSafe {
 		outerFilters = append(outerFilters, demand)
 	}
-	if !builder.correlatedSetValueDomainInputSafe(root, columns, true, outerFilters) {
+	if !builder.correlatedSetValueDomainInputSafe(root, columns, aggregateSetDomain, outerFilters) {
 		return nil, nil, false
 	}
 	return outerTags, outerFilters, true
