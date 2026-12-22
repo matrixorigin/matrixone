@@ -6319,9 +6319,9 @@ func executeStmtWithWorkspace(ses FeSession,
 	// The first rename with autocommit off needs the new transaction's
 	// snapshot and session temporary aliases. Active transactions were
 	// already checked in doComQuery before entering the workspace.
-	if rename, ok := effectiveStmt.(*tree.AlterTable); ok && !autocommit &&
+	if alter, ok := effectiveStmt.(*tree.AlterTable); ok && !autocommit &&
 		!execCtx.txnOpt.activeTxnAtStart {
-		if err = checkSequenceRename(execCtx.reqCtx, ses, rename, effectiveDefaultDatabase); err != nil {
+		if err = checkSequenceRename(execCtx.reqCtx, ses, alter, effectiveDefaultDatabase); err != nil {
 			return err
 		}
 	}
@@ -7424,10 +7424,12 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 				logStatementStatus(execCtx.reqCtx, ses, stmt, fail, resolveErr)
 				return resolveErr
 			}
-			if alter, ok := effectiveStmt.(*tree.AlterTable); ok {
+			// Only a prepared rename needs the captured database. Keep the
+			// original statement for all other transaction admission checks.
+			if alter, ok := effectiveStmt.(*tree.AlterTable); ok && effectiveDefaultDatabase != "" && isAlterTableRename(alter) {
 				err = checkSequenceRename(execCtx.reqCtx, ses, alter, effectiveDefaultDatabase)
 			} else {
-				err = canExecuteStatementInUncommittedTransaction(execCtx.reqCtx, ses, effectiveStmt)
+				err = canExecuteStatementInUncommittedTransaction(execCtx.reqCtx, ses, stmt)
 			}
 			if err != nil {
 				logStatementStatus(execCtx.reqCtx, ses, stmt, fail, err)
