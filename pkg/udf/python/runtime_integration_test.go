@@ -15,11 +15,9 @@
 package python
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -27,7 +25,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -849,74 +846,53 @@ func waitForWorkerPort(port int, exited <-chan struct{}, limit time.Duration) er
 	}
 }
 
-// workerOutput copies the output of a worker to the test's output and keeps the
-// first maxWorkerOutput bytes for the failure message. The pipe ends when the worker does, so closed tells
-// that it exited without reaping it: until Wait, its process group ID cannot be
-// reused, and stopRealWorker can signal the group safely.
-const maxWorkerOutput = 64 << 10
-
-type workerOutput struct {
-	mu     sync.Mutex
-	text   bytes.Buffer
-	closed chan struct{}
-}
-
-// Write never fails: an error would end the copy and make a running worker look
-// like one that exited.
-func (o *workerOutput) Write(p []byte) (int, error) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.text.Write(p[:min(len(p), maxWorkerOutput-o.text.Len())])
-	_, _ = os.Stdout.Write(p)
-	return len(p), nil
-}
-
-func (o *workerOutput) String() string {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.text.String()
-}
-
-func startWithOutput(cmd *exec.Cmd) (*workerOutput, error) {
+// startWithExitSignal starts cmd and returns a channel that is closed when the
+// process ends. The process holds the write end of a pipe that nothing uses, so
+// the pipe ends with it, or with the last child that inherited it. Unlike a
+// Wait in the background, this does not reap the process: until stopRealWorker
+// does, its process group ID cannot be reused and is safe to signal.
+func startWithExitSignal(t testing.TB, cmd *exec.Cmd) <-chan struct{} {
+	t.Helper()
 	reader, writer, err := os.Pipe()
-	if err != nil {
-		return nil, err
-	}
-	cmd.Stdout, cmd.Stderr = writer, writer
+	require.NoError(t, err)
+	cmd.ExtraFiles = []*os.File{writer}
 	err = cmd.Start()
 	_ = writer.Close()
 	if err != nil {
 		_ = reader.Close()
-		return nil, err
+		require.NoError(t, err)
 	}
-	output := &workerOutput{closed: make(chan struct{})}
+	exited := make(chan struct{})
 	go func() {
-		defer close(output.closed)
-		defer reader.Close()
-		_, _ = io.Copy(output, reader)
+		defer close(exited)
+		_, _ = reader.Read(make([]byte, 1))
 	}()
-	return output, nil
+	t.Cleanup(func() {
+		_ = reader.Close()
+		<-exited
+	})
+	// Own cleanup before readiness can fail; Fatal also runs test cleanups.
+	t.Cleanup(func() { stopRealWorker(cmd) })
+	return exited
 }
 
 func startRealWorker(t testing.TB, python, workerPath string, port int) *exec.Cmd {
 	t.Helper()
 	cmd := exec.Command(python, workerPath, "--address=grpc+tcp://127.0.0.1:"+strconv.Itoa(port))
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
 	cmd.Env = append(os.Environ(), "PYTHONUNBUFFERED=1")
 	if runtime.GOOS != "windows" {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	}
-	output, err := startWithOutput(cmd)
-	require.NoError(t, err)
-	// Own cleanup before readiness can fail; Fatal also runs test cleanups.
-	t.Cleanup(func() { stopRealWorker(cmd) })
-	if err := waitForWorkerPort(port, output.closed, workerStartupLimit); err != nil {
+	exited := startWithExitSignal(t, cmd)
+	if err := waitForWorkerPort(port, exited, workerStartupLimit); err != nil {
+		// The signal does not change the status of a worker that has exited.
+		stopRealWorker(cmd)
 		if errors.Is(err, errWorkerExited) {
-			// Not a bare Wait: a worker that only closed its output still runs.
-			// The status of one that exited stays its own.
-			stopRealWorker(cmd)
 			err = fmt.Errorf("%w: %s", err, cmd.ProcessState)
 		}
-		t.Fatalf("%v\nworker output:\n%s", err, output)
+		t.Fatal(err)
 	}
 	return cmd
 }
@@ -1067,51 +1043,23 @@ func TestWaitForWorkerPort(t *testing.T) {
 	require.NoError(t, listener.Close())
 
 	// Nothing listens on the port from here on.
-	start := func(source string) (*exec.Cmd, *workerOutput) {
+	start := func(source string) (*exec.Cmd, <-chan struct{}) {
 		cmd := exec.Command(python, "-c", source)
 		if runtime.GOOS != "windows" {
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		}
-		output, err := startWithOutput(cmd)
-		require.NoError(t, err)
-		t.Cleanup(func() { stopRealWorker(cmd) })
-		return cmd, output
+		return cmd, startWithExitSignal(t, cmd)
 	}
 
 	// The end of the worker, not the limit, ends the wait.
-	dead, output := start("import sys; print('no such module', file=sys.stderr); sys.exit(3)")
-	require.ErrorIs(t, waitForWorkerPort(port, output.closed, time.Hour), errWorkerExited)
+	dead, exited := start("raise SystemExit(3)")
+	require.ErrorIs(t, waitForWorkerPort(port, exited, time.Hour), errWorkerExited)
 	stopRealWorker(dead)
 	require.Equal(t, 3, dead.ProcessState.ExitCode())
-	require.Contains(t, output.String(), "no such module")
 
-	// A worker that closes its output and hangs cannot hang the test.
-	silent, output := start("import os, time; os.close(1); os.close(2); time.sleep(3600)")
-	require.ErrorIs(t, waitForWorkerPort(port, output.closed, time.Hour), errWorkerExited)
-	stopRealWorker(silent)
-	require.NotNil(t, silent.ProcessState)
-
-	_, output = start("import time; time.sleep(3600)")
-	err = waitForWorkerPort(port, output.closed, 50*time.Millisecond)
+	_, exited = start("import time; time.sleep(3600)")
+	err = waitForWorkerPort(port, exited, 50*time.Millisecond)
 	require.ErrorContains(t, err, "is running but did not listen within 50ms")
-}
-
-func TestWorkerOutputOutlivesStdout(t *testing.T) {
-	stdout := os.Stdout
-	closed, err := os.CreateTemp(t.TempDir(), "stdout")
-	require.NoError(t, err)
-	require.NoError(t, closed.Close())
-	os.Stdout = closed
-	defer func() { os.Stdout = stdout }()
-
-	var output workerOutput
-	text := bytes.Repeat([]byte("x"), maxWorkerOutput-1)
-	for range 3 {
-		n, err := output.Write(text)
-		require.NoError(t, err)
-		require.Equal(t, len(text), n)
-	}
-	require.Len(t, output.String(), maxWorkerOutput)
 }
 
 // multiValueInvocation makes invocation a call of value valueIndex (1-based)
