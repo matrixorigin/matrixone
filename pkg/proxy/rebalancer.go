@@ -17,6 +17,7 @@ package proxy
 import (
 	"context"
 	"math"
+	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
@@ -38,8 +39,10 @@ const (
 type rebalancer struct {
 	load      *loadBalancer
 	resources *resourceClient
-	stopper   *stopper.Stopper
-	logger    *log.MOLogger
+	// The router publishes its breaker after the rebalance worker starts.
+	health  atomic.Pointer[cnHealthChecker]
+	stopper *stopper.Stopper
+	logger  *log.MOLogger
 	// diagnosticLogger aggregates repeated backend connection failures across
 	// all connections owned by this proxy.
 	diagnosticLogger *logutil.RateLimitedLogger

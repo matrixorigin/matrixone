@@ -180,3 +180,67 @@ func TestLoadAwareNoBorrowedReservation(t *testing.T) {
 	m.cancelSelection(cn)
 	require.Empty(t, m.pending)
 }
+
+func TestLoadAwareDestinationHealth(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		unhealthy string
+		healthy   string
+	}{
+		{name: "unhealthy CN first", unhealthy: "b", healthy: "c"},
+		{name: "healthy CN first", unhealthy: "c", healthy: "b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("active", func(t *testing.T) {
+				testLoadAwareDestinationHealth(t, tc.unhealthy, tc.healthy, true)
+			})
+			t.Run("idle", func(t *testing.T) {
+				testLoadAwareDestinationHealth(t, tc.unhealthy, tc.healthy, false)
+			})
+		})
+	}
+}
+
+func testLoadAwareDestinationHealth(t *testing.T, unhealthy, healthy string, active bool) {
+	m := newConnManager()
+	q := make(chan transferRequest, 1)
+	r := &rebalancer{connManager: m, interval: time.Minute, tolerance: .3}
+	r.tunnelDeliver = newTunnelDeliver(q, runtime.DefaultRuntime().Logger(), m)
+	withLoadBalancing(nil)(r)
+	rt := newRouter(nil, r, m, true, withCNHealthCheckFailThreshold(1),
+		withCNHealthCheckCooldown(time.Minute, time.Minute)).(*router)
+	rt.health.fail(unhealthy)
+
+	ids := []string{"a", unhealthy, healthy}
+	id := poolKey(ids)
+	p := newPoolLoad(ids)
+	for _, hash := range []LabelHash{"g1", "g2"} {
+		cn := &CNServer{uuid: "a", hash: hash}
+		tu := &tunnel{ctx: t.Context(), cc: &clientConn{}, rebalancePolicy: RebalancePolicyActive}
+		tu.mu.started = true
+		tu.mu.sc = &mockServerConn{cn: cn}
+		m.connect(cn, tu)
+		if active {
+			tu.completed.Store(2)
+		}
+	}
+	for _, s := range m.loadSessions(m.rebalanceCutoff()) {
+		p.add(s, 2)
+	}
+
+	history := r.balancePool(id, p, poolHistory{}, 2)
+	if active {
+		require.Equal(t, healthy, history.cold)
+		r.balancePool(id, p, history, 2)
+		var targets []string
+		for _, s := range p.sessions {
+			if plan := s.t.activeMove.Load(); plan != nil {
+				targets = append(targets, plan.target)
+			}
+		}
+		require.Equal(t, []string{healthy}, targets)
+	} else {
+		require.Len(t, q, 1)
+		require.Equal(t, healthy, (<-q).move.target)
+	}
+}

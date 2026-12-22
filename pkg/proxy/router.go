@@ -247,6 +247,9 @@ func newRouter(
 	if !rt.healthDisabled {
 		rt.health = newCNHealthChecker(rt.healthOpts...)
 	}
+	if r != nil && r.load != nil {
+		r.health.Store(rt.health)
+	}
 	return rt
 }
 

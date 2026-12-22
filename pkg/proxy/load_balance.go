@@ -190,12 +190,13 @@ func (r *rebalancer) balancePools(ctx context.Context, pass *rebalancePass) {
 	r.load.history = next
 }
 
-func extremes(counts map[string]int) (hot, cold string) {
+func (r *rebalancer) extremes(counts map[string]int) (hot, cold string) {
+	health := r.health.Load()
 	for id, n := range counts {
 		if hot == "" || n > counts[hot] || n == counts[hot] && id < hot {
 			hot = id
 		}
-		if cold == "" || n < counts[cold] || n == counts[cold] && id < cold {
+		if (cold == "" || n < counts[cold] || n == counts[cold] && id < cold) && health.canReuseCachedCN(id) {
 			cold = id
 		}
 	}
@@ -212,9 +213,10 @@ func (r *rebalancer) activeDestination(p *poolLoad, limits map[LabelHash]int, so
 
 	// Apply the UUID tie-break only to equally cold CNs that can take an
 	// active session without exceeding its label group's limit.
+	health := r.health.Load()
 	var target string
 	for id, n := range p.active {
-		if n != minActive || (target != "" && id >= target) || r.avoidMove(source, id) {
+		if n != minActive || (target != "" && id >= target) || !health.canReuseCachedCN(id) || r.avoidMove(source, id) {
 			continue
 		}
 		for h := range groups {
@@ -245,7 +247,10 @@ func (r *rebalancer) balancePool(id string, p *poolLoad, prev poolHistory, minRe
 			return poolHistory{}
 		}
 	}
-	hot, cold := extremes(p.active)
+	hot, cold := r.extremes(p.active)
+	if cold == "" {
+		return poolHistory{}
+	}
 	if p.active[hot]-p.active[cold] >= 2 {
 		cold = r.activeDestination(p, limits, hot, p.active[cold], minRequests)
 		if cold == "" {
@@ -265,8 +270,8 @@ func (r *rebalancer) balancePool(id string, p *poolLoad, prev poolHistory, minRe
 	// Idle moves must strictly improve pool counts without increasing
 	// per-label skew. Account for each reservation before picking the next.
 	const maxMoves = 8
-	hot, cold = extremes(p.total)
-	if r.avoidMove(hot, cold) {
+	hot, cold = r.extremes(p.total)
+	if cold == "" || r.avoidMove(hot, cold) {
 		return poolHistory{}
 	}
 	budget := min(maxMoves, (p.total[hot]-p.total[cold])/2)
