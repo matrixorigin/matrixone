@@ -3745,6 +3745,271 @@ func TestProxyConcurrentPromotionsDuringPendingHandoff(t *testing.T) {
 	}
 }
 
+func TestProxyNormalUnlockDuringBindingRefresh(t *testing.T) {
+	const table = uint64(37)
+	type siblingAdmissionKey struct{}
+	for _, cancelUnlock := range []bool{false, true} {
+		name := "refresh"
+		if cancelUnlock {
+			name = "cancel-and-retry"
+		}
+		t.Run(name, func(t *testing.T) {
+			siblingAdmitted, resumeSibling := make(chan struct{}), make(chan struct{})
+			allowSibling := sync.OnceFunc(func() { close(resumeSibling) })
+			runLockServiceTests(t, []string{"owner", "client"}, func(alloc *lockTableAllocator, ss []*service) {
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				owner, client := ss[0], ss[1]
+				client.cfg.EnableRemoteLocalProxy = true
+				rows := newTestRows(1, 2)
+				seed, leader, upgrader, probe := newTestTxnID(1), newTestTxnID(2), newTestTxnID(3), newTestTxnID(4)
+				shared, exclusive := newTestRowSharedOptions(), newTestRowExclusiveOptions()
+				_, err := owner.Lock(ctx, table, rows, seed, shared)
+				require.NoError(t, err)
+				require.NoError(t, owner.UnlockWithContext(ctx, seed, timestamp.Timestamp{}))
+				for _, id := range [][]byte{leader, upgrader} {
+					for _, row := range rows {
+						_, err := client.Lock(ctx, table, [][]byte{row}, id, shared)
+						require.NoError(t, err)
+					}
+				}
+				bypass := shared
+				bypass.BypassLocalProxy = true
+				_, err = client.Lock(ctx, table, rows, upgrader, bypass)
+				require.NoError(t, err)
+
+				proxy := client.tableGroups.get(0, table).(*localLockTableProxy)
+				local := owner.tableGroups.get(0, table).(*localLockTable)
+				remote := proxy.remote.(*remoteLockTable)
+				entry := client.activeTxnHolder.lookupClosingTxn(upgrader)
+				txn := entry.txn
+				require.NotNil(t, txn)
+				func() {
+					proxy.mu.RLock()
+					defer proxy.mu.RUnlock()
+					for _, row := range rows {
+						require.Equal(t, leader, proxy.mu.currentHolder[string(row)])
+						require.True(t, proxy.hasDirectOwnerConfirmedLocked(txn, string(row)))
+					}
+				}()
+
+				// Gate the real transport and the refresh acknowledgement. On a
+				// failed assertion, resume the RPC without publishing a new bind.
+				require.NoError(t, client.remote.keeper.Close())
+				oldBind := proxy.getBind()
+				newBind := oldBind
+				newBind.Version++
+				epoch := client.allocatorStateSnapshot()
+				entered, resumeLeader := make(chan struct{}), make(chan struct{})
+				published, finishLeader := make(chan struct{}), make(chan struct{})
+				allowLeader := sync.OnceFunc(func() { close(resumeLeader) })
+				finishRefresh := sync.OnceFunc(func() { close(finishLeader) })
+				notifyPublished := sync.OnceFunc(func() { close(published) })
+				var publish, failed, refreshed atomic.Bool
+				var exclusiveCalls, upgraderReleases atomic.Int32
+				rpcClient, bindHandler := remote.client, remote.allocatorBindChangedHandler
+				remote.client = &forwardTestClient{
+					Client: rpcClient,
+					send: func(rpcCtx context.Context, req *pb.Request) (*pb.Response, error) {
+						switch req.Method {
+						case pb.Method_Unlock:
+							if string(req.Unlock.TxnID) == string(upgrader) {
+								upgraderReleases.Add(1)
+							}
+							if string(req.Unlock.TxnID) == string(leader) && failed.CompareAndSwap(false, true) {
+								close(entered)
+								select {
+								case <-resumeLeader:
+								case <-rpcCtx.Done():
+									return nil, rpcCtx.Err()
+								}
+								if publish.Load() {
+									alloc.mu.Lock()
+									alloc.mu.lockTables[oldBind.Group][table] = newBind
+									alloc.mu.Unlock()
+									owner.handleBindChanged(newBind)
+									return nil, io.ErrUnexpectedEOF
+								}
+							}
+						case pb.Method_Lock:
+							if req.Lock.Options.Mode == pb.LockMode_Exclusive {
+								exclusiveCalls.Add(1)
+							}
+						case pb.Method_GetBind:
+							resp, err := rpcClient.Send(rpcCtx, req)
+							if err == nil && resp.GetBind.LockTable.Equal(newBind) &&
+								resp.GetBind.AllocatorID == epoch.id && resp.GetBind.AllocatorVersion == epoch.version {
+								refreshed.Store(true)
+							}
+							return resp, err
+						}
+						return rpcClient.Send(rpcCtx, req)
+					},
+				}
+				remote.allocatorBindChangedHandler = func(source string, old, next pb.LockTable, allocator, request allocatorState) error {
+					err := bindHandler(source, old, next, allocator, request)
+					if source == "remote-bind-refresh" && err == nil && next.Equal(newBind) {
+						notifyPublished()
+						<-finishLeader
+					}
+					return err
+				}
+				var workers sync.WaitGroup
+				defer func() {
+					cancel()
+					allowSibling()
+					allowLeader()
+					finishRefresh()
+					workers.Wait()
+					remote.client, remote.allocatorBindChangedHandler = rpcClient, bindHandler
+				}()
+				start := func(fn func() error) <-chan error {
+					done := make(chan error, 1)
+					workers.Go(func() { done <- fn() })
+					return done
+				}
+				await := func(ch <-chan struct{}) {
+					t.Helper()
+					select {
+					case <-ch:
+					case <-ctx.Done():
+						t.Fatal("operation did not reach its gate")
+					}
+				}
+				result := func(ch <-chan error) error {
+					t.Helper()
+					select {
+					case err := <-ch:
+						return err
+					case <-ctx.Done():
+						t.Fatal("operation did not return")
+						return ctx.Err()
+					}
+				}
+				waitRelease := func(previous <-chan struct{}) <-chan struct{} {
+					t.Helper()
+					var done <-chan struct{}
+					require.Eventually(t, func() bool {
+						proxy.mu.RLock()
+						defer proxy.mu.RUnlock()
+						done = proxy.mu.releaseDone
+						return proxy.mu.releaseBusy && done != nil && done != previous
+					}, 3*time.Second, time.Millisecond)
+					return done
+				}
+
+				l := start(func() error { return client.UnlockWithContext(ctx, leader, timestamp.Timestamp{}) })
+				await(entered)
+				func() {
+					proxy.mu.RLock()
+					defer proxy.mu.RUnlock()
+					require.True(t, proxy.mu.releaseBusy)
+					require.Len(t, proxy.mu.handoffDone, 2)
+					require.Len(t, proxy.mu.pendingRemoteHolders, 2)
+				}()
+				a := start(func() error {
+					_, err := client.Lock(ctx, table, rows[:1], upgrader, exclusive)
+					return err
+				})
+				require.Eventually(t, func() bool {
+					if !txn.TryLock() {
+						return false
+					}
+					defer txn.Unlock()
+					return txn.handoffWaiters == 1 && txn.remoteInFlight == 0
+				}, 3*time.Second, time.Millisecond)
+				require.Zero(t, exclusiveCalls.Load())
+				b := start(func() error {
+					_, err := client.Lock(context.WithValue(ctx, siblingAdmissionKey{}, true), table, rows[1:], upgrader, exclusive)
+					return err
+				})
+				await(siblingAdmitted)
+				unlockCtx, cancelWait := context.WithCancel(ctx)
+				defer cancelWait()
+				u := start(func() error {
+					if cancelUnlock {
+						return client.UnlockWithContext(unlockCtx, upgrader, timestamp.Timestamp{})
+					}
+					return client.Unlock(ctx, upgrader, timestamp.Timestamp{})
+				})
+				require.ErrorIs(t, result(a), ErrTxnNotFound)
+				waiting := waitRelease(nil)
+				allowSibling()
+				// B must reject the closing generation before L is permitted to
+				// enter binding publication. Otherwise the three-way cycle hangs.
+				require.ErrorIs(t, result(b), ErrTxnNotFound)
+				require.Zero(t, exclusiveCalls.Load())
+				require.Zero(t, upgraderReleases.Load())
+				if cancelUnlock {
+					cancelWait()
+					require.ErrorIs(t, result(u), context.Canceled)
+					current := client.activeTxnHolder.lookupClosingTxn(upgrader)
+					require.Same(t, txn, current.txn)
+					require.Equal(t, entry.generation, current.generation)
+					func() {
+						txn.Lock()
+						defer txn.Unlock()
+						require.True(t, txn.closing.Load())
+						require.False(t, txn.hasPendingRemoteWork())
+						require.NotNil(t, txn.lockHolders[0].tableKeys[table])
+					}()
+					require.ErrorIs(t, client.unlockUnknownCommit(ctx, upgrader, timestamp.Timestamp{}), ErrLockTimeout)
+					u = start(func() error { return client.UnlockWithContext(ctx, upgrader, timestamp.Timestamp{}) })
+				}
+				publish.Store(true)
+				allowLeader()
+				await(published)
+				require.True(t, refreshed.Load())
+				require.Equal(t, epoch, client.allocatorStateSnapshot())
+				require.Equal(t, newBind, client.tableGroups.get(0, table).getBind())
+				// Retirement wakes the old subscription, but the target cannot
+				// send its own release until L acknowledges the handoff.
+				await(waiting)
+				waitRelease(waiting)
+				require.Zero(t, upgraderReleases.Load())
+				finishRefresh()
+				require.NoError(t, result(l))
+				require.NoError(t, result(u))
+				require.Positive(t, upgraderReleases.Load())
+				require.False(t, client.activeTxnHolder.hasActiveTxn(leader))
+				require.False(t, client.activeTxnHolder.hasActiveTxn(upgrader))
+				func() {
+					proxy.mu.RLock()
+					defer proxy.mu.RUnlock()
+					require.True(t, proxy.mu.closed)
+					require.False(t, proxy.mu.releaseBusy)
+					require.Nil(t, proxy.mu.releaseDone)
+					require.Empty(t, proxy.mu.handoffDone)
+					require.Empty(t, proxy.mu.pendingRemoteHolders)
+					require.Empty(t, proxy.mu.holders)
+					require.Empty(t, proxy.mu.currentHolder)
+					require.Empty(t, proxy.mu.directOwnerConfirmed)
+					require.Empty(t, proxy.mu.cachedTxnEntries)
+					require.Zero(t, proxy.mu.cachedEntries)
+				}()
+				for _, row := range rows {
+					checkLock(t, local, row, nil, nil, nil)
+				}
+				locked, err := client.Lock(ctx, table, rows[:1], probe, shared)
+				require.NoError(t, err)
+				require.Equal(t, newBind, locked.LockedOn)
+				require.NoError(t, client.UnlockWithContext(ctx, probe, timestamp.Timestamp{}))
+			}, WithWait(func(ctx context.Context) error {
+				if ctx.Value(siblingAdmissionKey{}) == nil {
+					return nil
+				}
+				close(siblingAdmitted)
+				select {
+				case <-resumeSibling:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}))
+		})
+	}
+}
+
 func TestProxyUnlockBindingRefresh(t *testing.T) {
 	const table = uint64(35)
 	for _, tc := range []struct {

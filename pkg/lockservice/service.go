@@ -551,10 +551,33 @@ func (s *service) unlockTransactionWithContext(
 		return nil
 	}
 	binds := txn.lockTableBindsLocked()
-	if err := txn.closeWithContextInternal(ctx, txnID, commitTS, func(group uint32, table uint64) (lockTable, error) {
-		return s.getLockTable(ctx, group, table)
-	}, s.logger, false, mode, mutations...); err != nil {
-		return err
+	for {
+		err := txn.closeWithContextInternal(ctx, txnID, commitTS, func(group uint32, table uint64) (lockTable, error) {
+			return s.getLockTable(ctx, group, table)
+		}, s.logger, false, mode, mutations...)
+		busy, waiting := err.(proxyReleaseBusy)
+		if !waiting {
+			if err != nil {
+				return err
+			}
+			break
+		}
+		// The source closure admission remains held and closing forbids new
+		// grants. Let admitted Lock callers reject this generation and release
+		// bindChangeMu before the busy proxy's owner refreshes its binding.
+		txn.Unlock()
+		select {
+		case <-busy.done:
+		case <-ctx.Done():
+		}
+		txn.Lock()
+		if entry.generation != txn.generation || !bytes.Equal(txn.txnID, txnID) {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Re-read the remaining ledger, including the original proxy routes.
 	}
 	s.reduceCanMoveGroupTables(binds)
 	s.deadlockDetector.txnClosed(txnID)

@@ -664,6 +664,11 @@ func (txn *activeTxn) closeWithContextInternal(
 				ants.Submit(fn(table, cs, l))
 			} else {
 				fn(table, cs, l)()
+				if _, busy := firstErr.(proxyReleaseBusy); busy && !release {
+					// Leave the contended table in the ledger and let the service
+					// wait with closure admission held but txn.Lock released.
+					return firstErr
+				}
 			}
 		}
 	}

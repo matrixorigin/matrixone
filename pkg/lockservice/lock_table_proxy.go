@@ -34,13 +34,12 @@ type localLockTableProxy struct {
 	serviceID string
 	logger    *log.MOLogger
 
-	// Serialize releases through their owner acknowledgements. A pending
-	// handoff target must not unlock before the source's RPC has finished.
-	// Only releaseLocks acquires this mutex, after txn.Lock and before lp.mu.
-	releaseMu sync.Mutex
-
 	mu struct {
 		sync.RWMutex
+		// Serialize releases through their owner acknowledgements. A pending
+		// handoff target must not unlock before the source's RPC has finished.
+		releaseBusy          bool
+		releaseDone          chan struct{}         // allocated only on contention
 		holders              map[string]*sharedOps // key: row
 		currentHolder        map[string][]byte
 		pendingRemoteHolders map[string][]byte // nil value means a pending last-holder unlock
@@ -626,6 +625,14 @@ func (lp *localLockTableProxy) unlockWithContext(
 	return lp.releaseLocks(ctx, txn, ls, commitTS, false)
 }
 
+// A normal closer must wait outside txn.Lock so a previously admitted
+// Lock can observe closing and release bindChangeMu before an owner refresh.
+type proxyReleaseBusy struct {
+	done <-chan struct{}
+}
+
+func (proxyReleaseBusy) Error() string { return "proxy release in progress" }
+
 func (lp *localLockTableProxy) releaseLocks(
 	ctx context.Context,
 	txn *activeTxn,
@@ -634,21 +641,31 @@ func (lp *localLockTableProxy) releaseLocks(
 	tryLock bool,
 ) error {
 	if tryLock {
-		if !lp.releaseMu.TryLock() {
-			return ErrLockTimeout
-		}
-	} else {
-		lp.releaseMu.Lock()
-	}
-	defer lp.releaseMu.Unlock()
-
-	if tryLock {
 		if !lp.mu.TryLock() {
 			return ErrLockTimeout
 		}
 	} else {
 		lp.mu.Lock()
 	}
+	if lp.mu.releaseBusy {
+		if tryLock {
+			lp.mu.Unlock()
+			return ErrLockTimeout
+		}
+		if lp.mu.releaseDone == nil {
+			lp.mu.releaseDone = make(chan struct{})
+		}
+		done := lp.mu.releaseDone
+		lp.mu.Unlock()
+		return proxyReleaseBusy{done: done}
+	}
+	lp.mu.releaseBusy = true
+	defer func() {
+		lp.finishHandoffsLocked()
+		lp.mu.releaseBusy = false
+		lp.notifyReleaseWaitersLocked()
+		lp.mu.Unlock()
+	}()
 
 	rows := ls.slice()
 	defer rows.unref()
@@ -780,8 +797,6 @@ func (lp *localLockTableProxy) releaseLocks(
 		}
 		lp.mu.Lock()
 	}
-	defer lp.mu.Unlock()
-	defer lp.finishHandoffsLocked()
 
 	// close retires the membership and confirmation indices, but keeps the
 	// old cohorts for their transactions' original-route unlocks. Finish
@@ -827,12 +842,19 @@ func (lp *localLockTableProxy) releaseLocks(
 	return nil
 }
 
-// releaseMu serializes handoff RPCs, so all active notifications belong to
+// The release gate serializes handoff RPCs, so all active notifications belong to
 // the same release attempt. Close can retire them before that attempt returns.
 func (lp *localLockTableProxy) finishHandoffsLocked() {
 	for row, done := range lp.mu.handoffDone {
 		close(done)
 		delete(lp.mu.handoffDone, row)
+	}
+}
+
+func (lp *localLockTableProxy) notifyReleaseWaitersLocked() {
+	if lp.mu.releaseDone != nil {
+		close(lp.mu.releaseDone)
+		lp.mu.releaseDone = nil
 	}
 }
 
@@ -886,6 +908,9 @@ func (lp *localLockTableProxy) close(reason closeReason) {
 		lp.mu.retired = nil
 	}
 	lp.finishHandoffsLocked()
+	// Wake closers on retirement, but keep the gate owned by the active
+	// release. A retry on this original route must still wait for its RPC.
+	lp.notifyReleaseWaitersLocked()
 	clear(lp.mu.cachedTxnEntries)
 	lp.mu.cachedEntries = 0
 	clear(lp.mu.directOwnerConfirmed)
