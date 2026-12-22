@@ -472,7 +472,7 @@ func doComQueryInBack(
 	// from a frontend *Session. See mysql_cmd_executor.go for the
 	// matching note on the mysql client SQL path.
 	proc.Base.IsFrontend = true
-	//!!!does not init sequence in the background exec
+	initProcedureSequenceState(execCtx.reqCtx, backSes, proc)
 	if backSes.tenant != nil {
 		proc.Base.SessionInfo.Account = backSes.tenant.GetTenant()
 		proc.Base.SessionInfo.Role = backSes.tenant.GetDefaultRole()
@@ -632,6 +632,7 @@ func doComQueryInBack(
 		if input.procedureStatement {
 			publishProcedureInsertID(backSes, execCtx)
 		}
+		publishProcedureSequenceState(execCtx.reqCtx, backSes, stmt, proc)
 		if _, ok := stmt.(*tree.CallStmt); ok {
 			if err = appendNestedCallResults(execCtx.reqCtx, backSes, execCtx.results); err != nil {
 				return err
@@ -641,6 +642,47 @@ func doComQueryInBack(
 	} // end of for
 
 	return nil
+}
+
+func procedureBodyContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	inProcedure, _ := ctx.Value(defines.InSp{}).(bool)
+	return inProcedure
+}
+
+func initProcedureSequenceState(ctx context.Context, backSes *backSession, proc *process.Process) {
+	if !procedureBodyContext(ctx) {
+		return
+	}
+	proc.InitSeq()
+	if owner := upstreamUserSession(backSes); owner != nil {
+		owner.CopySeqToProc(proc)
+	}
+}
+
+func publishProcedureSequenceState(ctx context.Context, backSes *backSession, stmt tree.Statement, proc *process.Process) {
+	if !procedureBodyContext(ctx) {
+		return
+	}
+	// A nested CALL publishes its body statements through their own processes.
+	// The outer process still holds the pre-CALL value and must not overwrite it.
+	if _, ok := stmt.(*tree.CallStmt); ok {
+		return
+	}
+	owner := upstreamUserSession(backSes)
+	if owner == nil {
+		return
+	}
+	info := proc.GetSessionInfo()
+	if len(info.SeqDeleteKeys) != 0 {
+		owner.DeleteSeqValues(proc)
+	}
+	if len(info.SeqAddValues) != 0 {
+		owner.AddSeqValues(proc)
+	}
+	owner.SetSeqLastValue(proc)
 }
 
 func refreshBackgroundStatementScopedSessionInfo(backSes *backSession, input *UserInput, proc *process.Process) {

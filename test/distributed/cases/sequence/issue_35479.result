@@ -1,0 +1,98 @@
+drop database if exists issue35479;
+create database issue35479;
+use issue35479;
+create sequence s as bigint start with 1 no cycle;
+create sequence other_s as bigint start with 1 no cycle;
+create sequence previous_s as bigint start with 1 no cycle;
+create sequence direct_s as bigint start with 1 no cycle;
+create procedure p_next() 'begin select nextval(''s''); end';
+create procedure p_previous() 'begin select currval(''previous_s''); select lastval(); end';
+create procedure p_multi() 'begin select nextval(''s''); select nextval(''s''); select nextval(''other_s''); select currval(''s''); select currval(''other_s''); select lastval(); end';
+select nextval('previous_s') as n;
+➤ n[12,65535,0]  𝄀
+1
+select nextval('direct_s') as n;
+➤ n[12,65535,0]  𝄀
+1
+select currval('direct_s') as n;
+➤ n[12,65535,0]  𝄀
+1
+call p_previous();
+➤ currval(previous_s)[12,65535,0]  𝄀
+1
+select currval('previous_s') as curr_previous, lastval() as last_val;
+➤ curr_previous[12,65535,0]  ¦  last_val[12,65535,0]  𝄀
+1  ¦  1
+call p_next();
+➤ nextval(s)[12,65535,0]  𝄀
+1
+select currval('s') as curr_s, lastval() as last_val;
+➤ curr_s[12,65535,0]  ¦  last_val[12,65535,0]  𝄀
+1  ¦  1
+select last_seq_num,is_called from s;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  1
+call p_next();
+➤ nextval(s)[12,65535,0]  𝄀
+2
+select currval('s') as curr_s, lastval() as last_val;
+➤ curr_s[12,65535,0]  ¦  last_val[12,65535,0]  𝄀
+2  ¦  2
+select last_seq_num,is_called from s;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+2  ¦  1
+call p_multi();
+➤ nextval(s)[12,65535,0]  𝄀
+3
+select currval('s') as curr_s, currval('other_s') as curr_other, lastval() as last_val;
+➤ curr_s[12,65535,0]  ¦  curr_other[12,65535,0]  ¦  last_val[12,65535,0]  𝄀
+4  ¦  1  ¦  1
+select last_seq_num,is_called from s;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+4  ¦  1
+select last_seq_num,is_called from other_s;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  1
+select nextval('s') as n;
+➤ n[12,65535,0]  𝄀
+5
+select currval('s') as curr_s, lastval() as last_val;
+➤ curr_s[12,65535,0]  ¦  last_val[12,65535,0]  𝄀
+5  ¦  5
+use issue35479;
+select currval('s');
+internal error: Currvalue of s in current session is not initialized
+select lastval();
+internal error: Last value of current session is not initialized.
+select nextval('s') as n;
+➤ n[12,65535,0]  𝄀
+6
+select currval('s') as curr_s, lastval() as last_val;
+➤ curr_s[12,65535,0]  ¦  last_val[12,65535,0]  𝄀
+6  ¦  6
+select currval('s') as curr_s, lastval() as last_val;
+➤ curr_s[12,65535,0]  ¦  last_val[12,65535,0]  𝄀
+5  ¦  5
+select nextval('s') as n;
+➤ n[12,65535,0]  𝄀
+7
+select currval('s') as curr_s, lastval() as last_val;
+➤ curr_s[12,65535,0]  ¦  last_val[12,65535,0]  𝄀
+7  ¦  7
+create sequence bounded_s as bigint minvalue 0 start with 1 maxvalue 1 no cycle;
+create procedure p_bounded() 'begin select nextval(''bounded_s''); end';
+call p_bounded();
+➤ nextval(bounded_s)[12,65535,0]  𝄀
+1
+select currval('bounded_s') as curr_s, lastval() as last_val;
+➤ curr_s[12,65535,0]  ¦  last_val[12,65535,0]  𝄀
+1  ¦  1
+call p_bounded();
+internal error: Reached maximum value of sequence bounded_s
+select currval('bounded_s') as curr_s, lastval() as last_val;
+➤ curr_s[12,65535,0]  ¦  last_val[12,65535,0]  𝄀
+1  ¦  1
+select last_seq_num,is_called from bounded_s;
+➤ last_seq_num[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+1  ¦  1
+drop database issue35479;
