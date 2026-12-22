@@ -2598,6 +2598,16 @@ func TestMaterializedViewIncrementalRejectsPositionalGroupAndEmptyInput(t *testi
 			reason: "MV_FAST_UNSUPPORTED_POSITIONAL_GROUP",
 		},
 		{
+			name:   "unary plus positional group",
+			query:  "select count(n_name) as n, 2 as k from nation group by +2",
+			reason: "MV_FAST_UNSUPPORTED_POSITIONAL_GROUP",
+		},
+		{
+			name:   "parenthesized unary plus positional group",
+			query:  "select count(n_name) as n, 2 as k from nation group by (+2)",
+			reason: "MV_FAST_UNSUPPORTED_POSITIONAL_GROUP",
+		},
+		{
 			name:   "constant group with no source columns",
 			query:  "select abs(1) as k, count(*) as n from nation group by abs(1)",
 			reason: "materialized view FAST refresh is not supported",

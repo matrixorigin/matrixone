@@ -112,10 +112,10 @@ func buildMaterializedViewIncrementalBranchPlan(
 	}
 	for _, exprs := range groupExprLists {
 		for _, expr := range exprs {
-			// Bare integers are positional GROUP BY references (or DISTINCT
-			// projections that become positional references). The generated
+			// GROUP BY integer ordinals (or DISTINCT projections that become
+			// positional references) select a projection. The generated
 			// delta SELECT has a different projection.
-			if literal, ok := expr.(*tree.NumVal); ok && literal.Kind() == tree.Int {
+			if _, ok := groupByOrdinalNumVal(expr); ok {
 				return nil, nil, ""
 			}
 			if !materializedViewIncrementalScalarSupported(expr) || !collector.collect(expr) {
@@ -376,7 +376,7 @@ func materializedViewIncrementalUnsupportedReason(stmt *tree.Select) string {
 	if clause.GroupBy != nil {
 		for _, exprs := range clause.GroupBy.GroupByExprsList {
 			for _, expr := range exprs {
-				if literal, ok := expr.(*tree.NumVal); ok && literal.Kind() == tree.Int {
+				if _, ok := groupByOrdinalNumVal(expr); ok {
 					return "MV_FAST_UNSUPPORTED_POSITIONAL_GROUP"
 				}
 			}
