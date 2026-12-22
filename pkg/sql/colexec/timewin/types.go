@@ -35,10 +35,9 @@ const (
 	fill        = 1
 	end         = 2
 	flush       = 3
-	nextWindow  = 4
-	nextBatch   = 5
-	firstWindow = 6
-	interval    = 7
+	nextBatch   = 4
+	firstWindow = 5
+	interval    = 6
 )
 
 type container struct {
@@ -60,6 +59,7 @@ type container struct {
 	tsExe                          colexec.ExpressionExecutor
 	tsVec                          []*vector.Vector
 	tsOid                          types.T
+	fixedStep                      bool
 	startVecInBatch, endVecInBatch bool
 
 	startExe colexec.ExpressionExecutor
@@ -277,9 +277,7 @@ func (ctr *container) resetExes() {
 }
 
 // resetParam rewinds every piece of per-generation state, so a Reset/Prepare
-// cycle starts from the same blank slate as a fresh operator. Any cursor left
-// over from the previous run would either read stale buffered rows or, worse,
-// route receive into nextWindow with window bounds that no longer exist.
+// cycle starts from the same blank slate as a fresh operator.
 func (ctr *container) resetParam(timeWin *TimeWin) {
 	if timeWin.EndExpr != nil {
 		ctr.status = interval

@@ -17,6 +17,7 @@ package timewin
 import (
 	"bytes"
 	"context"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -115,6 +116,12 @@ func (timeWin *TimeWin) Prepare(proc *process.Process) (err error) {
 	}
 
 	ctr.tsOid = types.T(timeWin.TsType.Id)
+	ctr.fixedStep = ctr.tsOid != types.T_timestamp
+	if !ctr.fixedStep {
+		_, fixed := function.FixedTimestampWindowOffset(proc.GetSessionInfo().TimeZone)
+		// Keep the checked timestamp path for intervals beyond the time domain.
+		ctr.fixedStep = fixed && timeWin.Interval <= types.Datetime(types.TimestampMaxValue)
+	}
 	ctr.resetParam(timeWin)
 
 	// Must match plan.BuildTimeWindowLayout: aggregates, then the boundaries,
@@ -194,11 +201,7 @@ func (timeWin *TimeWin) Call(proc *process.Process) (vm.CallResult, error) {
 				continue
 			}
 
-			if ctr.curVecIdx == 0 && ctr.curRowIdx == 0 {
-				ctr.status = firstWindow
-			} else {
-				ctr.status = nextWindow
-			}
+			ctr.status = firstWindow
 
 		case firstWindow:
 
@@ -206,12 +209,6 @@ func (timeWin *TimeWin) Call(proc *process.Process) (vm.CallResult, error) {
 				return result, err
 			}
 			ctr.status = fill
-
-		case nextWindow:
-
-			if err = ctr.nextWindow(timeWin, proc); err != nil {
-				return result, err
-			}
 
 		case nextBatch:
 			if ctr.curVecIdx < ctr.i-1 {
@@ -241,7 +238,9 @@ func (timeWin *TimeWin) Call(proc *process.Process) (vm.CallResult, error) {
 					ctr.status = flush
 					break
 				}
-				ctr.status = nextWindow
+				if err = ctr.advanceWindows(timeWin, proc, 1); err != nil {
+					return result, err
+				}
 				break
 			}
 
@@ -450,7 +449,7 @@ func (ctr *container) windowStart(value, interval types.Datetime, proc *process.
 // nominal label still determines the end and the pre-aggregate boundaries.
 func (ctr *container) setWindow(left types.Datetime, t *TimeWin, proc *process.Process) {
 	ctr.left = left
-	if ctr.tsOid != types.T_timestamp {
+	if ctr.fixedStep {
 		ctr.right = left + t.Interval
 		ctr.nextLeft = left + t.Sliding
 		return
@@ -466,7 +465,7 @@ func (ctr *container) setWindow(left types.Datetime, t *TimeWin, proc *process.P
 }
 
 func (ctr *container) skipEmptyWindows(val types.Datetime, t *TimeWin, proc *process.Process) {
-	if ctr.tsOid != types.T_timestamp {
+	if ctr.fixedStep {
 		ctr.setWindow(ctr.left+((val-ctr.right)/t.Sliding+1)*t.Sliding, t, proc)
 		return
 	}
@@ -476,11 +475,22 @@ func (ctr *container) skipEmptyWindows(val types.Datetime, t *TimeWin, proc *pro
 	ctr.setWindow(types.Datetime(left), t, proc)
 }
 
-func (ctr *container) nextWindow(t *TimeWin, proc *process.Process) error {
+// advanceWindows closes the current window and opens the next group. Only
+// proven empty windows on a fixed grid can be advanced more than one at a time.
+func (ctr *container) advanceWindows(t *TimeWin, proc *process.Process, count int) error {
 	emit := !ctr.withoutFill || t.GapFill
 	if emit {
+		if count > 1 {
+			ctr.wStart = slices.Grow(ctr.wStart, count)
+			ctr.wEnd = slices.Grow(ctr.wEnd, count)
+		}
 		ctr.wStart = append(ctr.wStart, ctr.left)
 		ctr.wEnd = append(ctr.wEnd, ctr.right)
+		for i := 1; i < count; i++ {
+			ctr.wStart = append(ctr.wStart, ctr.nextLeft)
+			ctr.wEnd = append(ctr.wEnd, ctr.nextLeft+t.Interval)
+			ctr.nextLeft += t.Sliding
+		}
 	}
 
 	ctr.setWindow(ctr.nextLeft, t, proc)
@@ -490,22 +500,24 @@ func (ctr *container) nextWindow(t *TimeWin, proc *process.Process) error {
 	ctr.status = fill
 
 	if emit {
-		ctr.partitionWindows++
-		if err := ctr.accountGapFillWindow(t); err != nil {
+		if err := ctr.accountGapFillWindows(t, int64(count)); err != nil {
 			return err
 		}
 		// The completed window belongs to this batch. At capacity the
 		// replacement executors provide group zero for the next window.
 		if len(ctr.wStart) >= maxTimeWindowRows {
 			ctr.status = flush
+			count--
+		}
+		if count == 0 {
 			return nil
 		}
 		for _, ag := range ctr.aggs {
-			if err := ag.GroupGrow(1); err != nil {
+			if err := ag.GroupGrow(count); err != nil {
 				return err
 			}
 		}
-		ctr.group++
+		ctr.group += count
 	}
 	return nil
 }
@@ -516,11 +528,8 @@ func (ctr *container) firstWindow(t *TimeWin, proc *process.Process) error {
 		if t.GapFill && ctr.partitionCount > maxGapFillPartitions {
 			return moerr.NewInvalidInputNoCtx("GAPFILL partition limit exceeded")
 		}
-		ctr.partitionWindows = 1
-	} else {
-		ctr.partitionWindows++
 	}
-	if err := ctr.accountGapFillWindow(t); err != nil {
+	if err := ctr.accountGapFillWindows(t, 1); err != nil {
 		return err
 	}
 	val := ctr.windowValue(ctr.curVecIdx, ctr.curRowIdx)
@@ -529,7 +538,7 @@ func (ctr *container) firstWindow(t *TimeWin, proc *process.Process) error {
 		ctr.left, ctr.right, ctr.nextLeft = val, val, val
 	} else {
 		left := ctr.windowStart(val, t.Interval, proc)
-		if ctr.tsOid == types.T_timestamp {
+		if !ctr.fixedStep {
 			civil := types.Timestamp(left).ToDatetime(proc.GetSessionInfo().TimeZone)
 			ctr.slidePhase = (civil - civil%t.Interval) % t.Sliding
 		}
@@ -642,18 +651,28 @@ func (ctr *container) fillRows(t *TimeWin, proc *process.Process) error {
 			ctr.wEnd = append(ctr.wEnd, ctr.right)
 			ctr.status = flush
 		} else {
-			ctr.status = nextWindow
+			return ctr.advanceWindows(t, proc, 1)
 		}
 	case outRange:
+		if !ctr.withoutFill || t.Sliding <= 0 {
+			return ctr.advanceWindows(t, proc, 1)
+		}
 		val := ctr.windowValue(ctr.curVecIdx, ctr.curRowIdx)
-		if ctr.withoutFill && !t.GapFill && t.Sliding > 0 && val >= ctr.right {
+		if !t.GapFill {
 			ctr.skipEmptyWindows(val, t, proc)
 			ctr.curVecIdx = ctr.preVecIdx
 			ctr.curRowIdx = ctr.preRowIdx
 			ctr.status = fill
 			return nil
 		}
-		ctr.status = nextWindow
+		// Only windows ending at or before val are known empty. Stop at the
+		// batch boundary so downstream LIMIT can stop pulling.
+		count := 1
+		if ctr.fixedStep {
+			empty := (val-ctr.right)/t.Sliding + 1
+			count = int(min(empty, types.Datetime(maxTimeWindowRows-len(ctr.wStart))))
+		}
+		return ctr.advanceWindows(t, proc, count)
 	default:
 		ctr.lastVal = ctr.windowValue(ctr.curVecIdx, cnt-1)
 		ctr.status = nextBatch
@@ -669,17 +688,21 @@ const (
 	maxGapFillRowsTotal        = 10_000_000
 )
 
-func (ctr *container) accountGapFillWindow(timeWin *TimeWin) error {
+func (ctr *container) accountGapFillWindows(timeWin *TimeWin, count int64) error {
 	if !timeWin.GapFill {
 		return nil
 	}
-	if ctr.partitionWindows > maxGapFillRowsPerPartition {
-		return moerr.NewInvalidInputNoCtx("GAPFILL generated row limit exceeded for a partition")
-	}
-	ctr.gapFillWindows++
-	if ctr.gapFillWindows > maxGapFillRowsTotal {
+	// Report the first limit a one-window-at-a-time scan would hit.
+	partLeft := maxGapFillRowsPerPartition - ctr.partitionWindows
+	totalLeft := maxGapFillRowsTotal - ctr.gapFillWindows
+	if count > min(partLeft, totalLeft) {
+		if partLeft <= totalLeft {
+			return moerr.NewInvalidInputNoCtx("GAPFILL generated row limit exceeded for a partition")
+		}
 		return moerr.NewInvalidInputNoCtx("GAPFILL generated total row limit exceeded")
 	}
+	ctr.partitionWindows += count
+	ctr.gapFillWindows += count
 	return nil
 }
 

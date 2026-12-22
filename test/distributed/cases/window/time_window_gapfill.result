@@ -97,4 +97,10 @@ from (select _wstart as ws, sum(value) as v from readings where pump = 'dense'
 interval(ts, 2, second) sliding(1, second) gapfill(partition) fill(prev)) w;
 ➤ buckets[-5,64,0]  ¦  starts[-5,64,0]  ¦  total[3,38,0]
 8196  ¦  8196  ¦  16391
+insert into readings values ('sparse', '2026-01-01 00:00:00', 7), ('sparse', '2026-02-01 00:00:00', 9);
+select count(*) as buckets, sum(v) as total
+from (select _wstart, sum(value) as v from readings where pump = 'sparse'
+interval(ts, 1, second) gapfill(partition) fill(prev) limit 2) w;
+➤ buckets[-5,64,0]  ¦  total[3,38,0]
+2  ¦  14
 drop database time_window_gapfill_bvt;

@@ -310,14 +310,19 @@ func TestGapFillAcrossResultBatches(t *testing.T) {
 
 func TestGapFillResourceAccountingLimits(t *testing.T) {
 	arg := &TimeWin{GapFill: true}
-	ctr := container{partitionWindows: maxGapFillRowsPerPartition + 1}
-	require.ErrorContains(t, ctr.accountGapFillWindow(arg), "partition")
+	ctr := container{partitionWindows: maxGapFillRowsPerPartition - 1}
+	require.ErrorContains(t, ctr.accountGapFillWindows(arg, 2), "partition")
 
-	ctr = container{gapFillWindows: maxGapFillRowsTotal}
-	require.ErrorContains(t, ctr.accountGapFillWindow(arg), "total")
+	ctr = container{gapFillWindows: maxGapFillRowsTotal - 1}
+	require.ErrorContains(t, ctr.accountGapFillWindows(arg, 2), "total")
 
 	ctr = container{partitionWindows: maxGapFillRowsPerPartition - 1, gapFillWindows: maxGapFillRowsTotal - 1}
-	require.NoError(t, ctr.accountGapFillWindow(arg))
+	require.NoError(t, ctr.accountGapFillWindows(arg, 1))
+	require.ErrorContains(t, ctr.accountGapFillWindows(arg, 1), "partition")
+
+	// Both limits are crossed in one batch. The total runs out first.
+	ctr = container{partitionWindows: maxGapFillRowsPerPartition - 2, gapFillWindows: maxGapFillRowsTotal - 1}
+	require.ErrorContains(t, ctr.accountGapFillWindows(arg, 3), "total")
 }
 
 // A single partition must behave exactly like the unpartitioned operator.
