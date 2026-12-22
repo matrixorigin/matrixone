@@ -107,7 +107,46 @@ endif
 
 all: init usearch xxhash jemalloc pbitmap onnxruntime tinycc
 
-init:
+# Everything below waits on init, so a missing tool is reported here, before any
+# parallel job starts and buries the error in its output. Only the tools of the
+# artifacts still to be built are required: an install/ restored from a cache or
+# another worktree needs none of them.
+# $(CXX) counts only when it was set: otherwise CMake looks for these itself.
+CXX_CANDIDATES=$(if $(filter default undefined,$(origin CXX)),c++ g++ clang++,$(firstword $(CXX)))
+check-tools:
+	@missing=; brew=; apt=; \
+	have() { for c in "$$@"; do command -v "$$c" >/dev/null 2>&1 && return 0; done; return 1; }; \
+	add() { \
+		case " $$missing " in *" $$1 "*) return 0 ;; esac; \
+		missing="$${missing:+$$missing }$$1"; brew="$$brew$${2:+ $$2}"; \
+		case " $$apt " in *" $$3 "*) ;; *) apt="$$apt $$3" ;; esac; \
+	}; \
+	need() { have "$$1" || add "$$1" "$${2-$$1}" "$${3-$$1}"; }; \
+	need_cc() { need "$(firstword $(CC))" "" build-essential; }; \
+	if [ ! -e install/include/usearch.h ]; then \
+		need cmake; need_cc; \
+		have $(CXX_CANDIDATES) || add "$(firstword $(CXX_CANDIDATES))" "" build-essential; \
+	fi; \
+	if [ ! -e install/lib/libjemalloc.a ]; then need bzip2; need shasum perl perl; need_cc; fi; \
+	if [ ! -e install/lib/$(TINYCC_LIB) ]; then need patch; need shasum perl perl; need_cc; fi; \
+	if [ ! -e install/lib/libpbitmap.a ]; then need_cc; fi; \
+	if [ ! -e "install/lib/$(ONNX_LIB)" ] && [ ! -r "$(ONNX_PREBUILT_DIR)/$(ONNX_LIB)" ]; then \
+		need "$${MO_DOWNLOAD_CURL_BIN:-curl}" curl curl; \
+	fi; \
+	[ -n "$$missing" ] || exit 0; \
+	{ \
+		echo "missing build tools: $$missing"; \
+		if [ "$(UNAME_S)" = darwin ]; then \
+			[ -z "$$brew" ] || echo "  install with: brew install$$brew"; \
+			case "$$apt " in *" build-essential "*) echo "  install the compiler with: xcode-select --install" ;; esac; \
+		else \
+			echo "  on Debian/Ubuntu, install with: sudo apt install$$apt"; \
+		fi; \
+		echo '  see "Prerequisites" in BUILD.md'; \
+	} >&2; \
+	exit 1
+
+init: check-tools
 	mkdir -p install
 	mkdir -p install/include install/lib
 
@@ -260,4 +299,4 @@ test-download:
 clean:
 	rm -rf install $(USEARCH_DIR) $(STRINGZILLA_DIR) $(FP16_DIR) $(JEMALLOC_DIR) $(PBITMAP_DIR) $(TINYCC_DIR)
 
-.PHONY: usearch stringzilla fp16 init jemalloc pbitmap onnxruntime tinycc test-download
+.PHONY: usearch stringzilla fp16 init check-tools jemalloc pbitmap onnxruntime tinycc test-download
