@@ -1,0 +1,128 @@
+drop database if exists enum_set_string_arithmetic;
+create database enum_set_string_arithmetic;
+use enum_set_string_arithmetic;
+create table t (id int primary key, e enum('1','9'), s set('1','9'), v varchar(20), c char(20), x text);
+insert into t values
+(1, '9', '9', '90000', '90000', '90000'),
+(2, '9', '1,9', '-3', '-3', '-3'),
+(3, '1', '9', '1.5', '1.5', '1.5'),
+(4, '9', '9', '7', '7', '7'),
+(5, '9', '9', null, null, null),
+(6, null, null, '90000', '90000', '90000');
+select id, e + v, v + e, e - v, v - e, e * v, v * e, e % v, v % e from t order by id;
+➤ id[4,32,0]  ¦  e + v[8,53,31]  ¦  v + e[8,53,31]  ¦  e - v[8,53,31]  ¦  v - e[8,53,31]  ¦  e * v[8,53,31]  ¦  v * e[8,53,31]  ¦  e % v[8,53,31]  ¦  v % e[8,53,31]  𝄀
+1  ¦  90002.0  ¦  90002.0  ¦  -89998.0  ¦  89998.0  ¦  180000.0  ¦  180000.0  ¦  2.0  ¦  0.0  𝄀
+2  ¦  -1.0  ¦  -1.0  ¦  5.0  ¦  -5.0  ¦  -6.0  ¦  -6.0  ¦  2.0  ¦  -1.0  𝄀
+3  ¦  2.5  ¦  2.5  ¦  -0.5  ¦  0.5  ¦  1.5  ¦  1.5  ¦  1.0  ¦  0.5  𝄀
+4  ¦  9.0  ¦  9.0  ¦  -5.0  ¦  5.0  ¦  14.0  ¦  14.0  ¦  2.0  ¦  1.0  𝄀
+5  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+6  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null
+select id, e + c, c - e, e * x, x % e from t order by id;
+➤ id[4,32,0]  ¦  e + c[8,53,31]  ¦  c - e[8,53,31]  ¦  e * x[8,53,31]  ¦  x % e[8,53,31]  𝄀
+1  ¦  90002.0  ¦  89998.0  ¦  180000.0  ¦  0.0  𝄀
+2  ¦  -1.0  ¦  -5.0  ¦  -6.0  ¦  -1.0  𝄀
+3  ¦  2.5  ¦  0.5  ¦  1.5  ¦  0.5  𝄀
+4  ¦  9.0  ¦  5.0  ¦  14.0  ¦  1.0  𝄀
+5  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+6  ¦  null  ¦  null  ¦  null  ¦  null
+select id, s + v, v + s, s - v, v - s, s * v, v * s, s % v, v % s from t order by id;
+➤ id[4,32,0]  ¦  s + v[8,53,31]  ¦  v + s[8,53,31]  ¦  s - v[8,53,31]  ¦  v - s[8,53,31]  ¦  s * v[8,53,31]  ¦  v * s[8,53,31]  ¦  s % v[8,53,31]  ¦  v % s[8,53,31]  𝄀
+1  ¦  90002.0  ¦  90002.0  ¦  -89998.0  ¦  89998.0  ¦  180000.0  ¦  180000.0  ¦  2.0  ¦  0.0  𝄀
+2  ¦  0.0  ¦  0.0  ¦  6.0  ¦  -6.0  ¦  -9.0  ¦  -9.0  ¦  0.0  ¦  -0.0  𝄀
+3  ¦  3.5  ¦  3.5  ¦  0.5  ¦  -0.5  ¦  3.0  ¦  3.0  ¦  0.5  ¦  1.5  𝄀
+4  ¦  9.0  ¦  9.0  ¦  -5.0  ¦  5.0  ¦  14.0  ¦  14.0  ¦  2.0  ¦  1.0  𝄀
+5  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+6  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null
+select id, s + c, c - s, s * x, x % s from t order by id;
+➤ id[4,32,0]  ¦  s + c[8,53,31]  ¦  c - s[8,53,31]  ¦  s * x[8,53,31]  ¦  x % s[8,53,31]  𝄀
+1  ¦  90002.0  ¦  89998.0  ¦  180000.0  ¦  0.0  𝄀
+2  ¦  0.0  ¦  -6.0  ¦  -9.0  ¦  -0.0  𝄀
+3  ¦  3.5  ¦  -0.5  ¦  3.0  ¦  1.5  𝄀
+4  ¦  9.0  ¦  5.0  ¦  14.0  ¦  1.0  𝄀
+5  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+6  ¦  null  ¦  null  ¦  null  ¦  null
+select e + '90000', '-1.5' * e, s - '90000', '2.5' % s from t where id = 1;
+➤ e + 90000[8,53,31]  ¦  -1.5 * e[8,53,31]  ¦  s - 90000[8,53,31]  ¦  2.5 % s[8,53,31]  𝄀
+90002.0  ¦  -3.0  ¦  -89998.0  ¦  0.5
+select e + '7abc', s + '1e2', e + '', s * null from t where id = 1;
+➤ e + 7abc[8,53,31]  ¦  s + 1e2[8,53,31]  ¦  e + [8,53,31]  ¦  s * null[0,2147483647,0]  𝄀
+9.0  ¦  102.0  ¦  2.0  ¦  null
+select e % concat(v, '0'), concat(v, '') + s, substring(v, 1, 2) - e from t where id = 1;
+➤ e % concat(v, 0)[8,53,31]  ¦  concat(v, ) + s[8,53,31]  ¦  substring(v, 1, 2) - e[8,53,31]  𝄀
+2.0  ¦  90002.0  ¦  88.0
+select id from t where e + v = 90002 order by id;
+➤ id[4,32,0]  𝄀
+1
+select id from t where v % s = 0 order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+select sum(e + v), max(v - s) from t;
+➤ sum(e + v)[8,53,31]  ¦  max(v - s)[8,53,31]  𝄀
+90012.5  ¦  89998.0
+select id, e + v as total from t order by total desc, id;
+➤ id[4,32,0]  ¦  total[8,53,31]  𝄀
+1  ¦  90002.0  𝄀
+4  ¦  9.0  𝄀
+3  ¦  2.5  𝄀
+2  ¦  -1.0  𝄀
+5  ¦  null  𝄀
+6  ¦  null
+select a.id, b.id from t a join t b on a.e + b.v = 90002 order by a.id, b.id;
+➤ id[4,32,0]  ¦  id[4,32,0]  𝄀
+1  ¦  1  𝄀
+1  ¦  6  𝄀
+2  ¦  1  𝄀
+2  ¦  6  𝄀
+4  ¦  1  𝄀
+4  ¦  6  𝄀
+5  ¦  1  𝄀
+5  ¦  6
+select cast(e + v as signed), (e + v) * 2, e + v + s from t where id = 1;
+➤ cast(e + v as signed)[-5,64,0]  ¦  (e + v) * 2[8,53,31]  ¦  e + v + s[8,53,31]  𝄀
+90002  ¦  180004.0  ¦  90004.0
+select id, if(id > 0, e, 1) + v, nullif(e, 1) % v, v - coalesce(s, 1) from t order by id;
+➤ id[4,32,0]  ¦  if(id > 0, e, 1) + v[8,53,31]  ¦  nullif(e, 1) % v[8,53,31]  ¦  v - coalesce(s, 1)[8,53,31]  𝄀
+1  ¦  90002.0  ¦  2.0  ¦  89998.0  𝄀
+2  ¦  -1.0  ¦  2.0  ¦  -6.0  𝄀
+3  ¦  2.5  ¦  null  ¦  -0.5  𝄀
+4  ¦  9.0  ¦  2.0  ¦  5.0  𝄀
+5  ¦  null  ¦  null  ¦  null  𝄀
+6  ¦  null  ¦  null  ¦  89999.0
+prepare p from 'select e + ?, ? - s from t where id = 1';
+set @a = '90000', @b = '-1.5', @c = 70000, @d = null;
+execute p using @a, @a;
+➤ t.e + ?[8,53,31]  ¦  ? - t.s[8,53,31]  𝄀
+90002.0  ¦  89998.0
+execute p using @b, @b;
+➤ t.e + ?[8,53,31]  ¦  ? - t.s[3,40,1]  𝄀
+0.5  ¦  -3.5
+execute p using @c, @c;
+➤ t.e + ?[-5,64,0]  ¦  ? - t.s[-5,64,0]  𝄀
+70002  ¦  69998
+execute p using @d, @d;
+➤ t.e + ?[5,16,0]  ¦  ? - t.s[-5,64,0]  𝄀
+null  ¦  null
+deallocate prepare p;
+select e + @a, @b - s from t where id = 1;
+➤ e + @a[8,53,31]  ¦  @b - s[8,53,31]  𝄀
+90002.0  ¦  -3.5
+select e + id, s * id, e % cast('90000' as unsigned), e + 1.25 from t where id = 1;
+➤ e + id[-5,64,0]  ¦  s * id[-5,30,0]  ¦  e % cast(90000 as unsigned)[-5,64,0]  ¦  e + 1.25[3,38,2]  𝄀
+3  ¦  2  ¦  2  ¦  3.25
+select 0x20000000000001 % s, s + 0x20000000000001, e * b'11' from t where id = 1;
+➤ 0x20000000000001 % s[-5,64,0]  ¦  s + 0x20000000000001[-5,64,0]  ¦  e * 0b11[5,16,0]  𝄀
+1  ¦  9007199254740995  ¦  6
+create table short_text (e enum('1','9'), s set('1','9'), v varchar(4) collate utf8mb4_bin, c char(2) collate utf8mb4_bin);
+insert into short_text values ('9', '9', '1.5', '-3');
+select e + v, v % s, c - e, s * c from short_text;
+➤ e + v[8,53,31]  ¦  v % s[8,53,31]  ¦  c - e[8,53,31]  ¦  s * c[8,53,31]  𝄀
+3.5  ¦  1.5  ¦  -5.0  ¦  -6.0
+create table g (id int primary key, e enum('1','9'), v varchar(20), a bigint generated always as (e + v) stored, check (e + v < 100));
+insert into g (id, e, v) values (1, '9', '7');
+insert into g (id, e, v) values (2, '9', '90000');
+Data truncation: data out of range: data type uint16, value '90000'
+select * from g;
+➤ id[4,32,0]  ¦  e[1,1,0]  ¦  v[12,20,0]  ¦  a[-5,64,0]  𝄀
+1  ¦  9  ¦  7  ¦  9
+drop database enum_set_string_arithmetic;

@@ -275,6 +275,39 @@ drop table `any shortest 0 from node`;
 drop table `any shortest 0 from node 1`;
 select count(*) from graph_table(net match any shortest (a where a.id = 1)->*(b) columns ((select x from `any shortest 0 from node`) as x)) g;
 SQL parser error: table "any shortest 0 from node" does not exist
+select * from graph_table(net match p = any shortest (a)->+(b), q = any shortest (c)->+(d) where a.id = 1 and c.id = 5 and 2 > 1 and b.id <> 3 columns (b.id as b, d.id as d, path_length(p) as hops)) order by b, d;
+➤ b[-5,64,0]  ¦  d[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+1  ¦  6  ¦  3  𝄀
+2  ¦  6  ¦  1  𝄀
+4  ¦  6  ¦  3
+select * from graph_table(net match p = any shortest (a)->+(b), q = any shortest (c)->+(d) where a.id = 1 and c.id = 5 and 1 = 0 columns (b.id as b, d.id as d)) order by b, d;
+➤ b[-5,64,0]  ¦  d[-5,64,0]
+select * from graph_table(net match p = any shortest (a)->+(b), q = any shortest (c)->+(d) where a.id = 1 and rand() < 2 and c.id = 5 columns (b.id as b, d.id as d)) order by b, d;
+➤ b[-5,64,0]  ¦  d[-5,64,0]  𝄀
+1  ¦  6  𝄀
+2  ¦  6  𝄀
+3  ¦  6  𝄀
+4  ¦  6
+select * from graph_table(net match any shortest ()->+(b) where 2 > 1 and b.id > 5 columns (b.id as b)) order by b;
+➤ b[-5,64,0]  𝄀
+6
+select count(*) from graph_table(net match any shortest (a)->*(b) where 1 = 0 and a.id + 9223372036854775807 > 0 columns (a.id as x)) g;
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from graph_table(net match any shortest (a)->*(b) where null and a.id + 9223372036854775807 > 0 columns (a.id as x)) g;
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from graph_table(net match any shortest (a)->*(b) where rand() < 0 and (a.id + 9223372036854775807 > 0 or rand() < 0) columns (a.id as x)) g;
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from graph_table(net match any shortest (a)->*(b) where a.id + 9223372036854775807 > 0 and 1 = 0 columns (a.id as x)) g;
+➤ count(*)[-5,64,0]  𝄀
+0
+select * from graph_table(net match (a)->(b) where ((a.id > 1 and a.id < 5) and (b.id > 1 and b.id < 9)) and (a.name <> 'x' and 2 > 1) columns (a.id as a, b.id as b)) order by a, b;
+➤ a[-5,64,0]  ¦  b[-5,64,0]  𝄀
+2  ¦  3  𝄀
+3  ¦  4  𝄀
+4  ¦  4
 select * from graph_table(net match any shortest (a)->(b) columns (b.id as id));
 not supported: GRAPH_TABLE ANY SHORTEST over anything but one quantified edge pattern
 select * from graph_table(net match any shortest (a)->*(b)->(c) columns (c.id as id));
