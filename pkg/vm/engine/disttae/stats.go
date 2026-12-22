@@ -37,7 +37,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/logtail"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
-	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/queryservice/client"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -162,6 +161,18 @@ type updateStatsRequest struct {
 	// "auto": use default sampling logic (default)
 	// "full": force full scan (no sampling)
 	samplingMode string
+}
+
+// latestStatsTS is for current partition metadata only. The CN wall clock
+// can lag the TN commit timestamp of an already applied create or drop.
+// Scanning before that watermark could publish a spurious empty table or
+// count a retired object. ObjectEntry.Visible includes the create timestamp.
+func latestStatsTS(ps *logtailreplay.PartitionState) types.TS {
+	now := types.BuildTS(time.Now().UnixNano(), 0)
+	if applied := ps.GetAppliedTo(); applied.GT(&now) {
+		return applied
+	}
+	return now
 }
 
 func newUpdateStatsRequest(
@@ -1728,13 +1739,12 @@ func (gs *GlobalStats) refreshStatsWithMode(
 	}
 
 	// Create update request with custom sampling mode
-	now := timestamp.Timestamp{PhysicalTime: time.Now().UnixNano()}
 	req := &updateStatsRequest{
 		statsInfo:       stats,
 		tableDef:        tableDef,
 		partitionState:  ps,
 		fs:              gs.engine.fs,
-		ts:              types.TimestampToTS(now),
+		ts:              latestStatsTS(ps),
 		approxObjectNum: approxObjectNum,
 		samplingMode:    samplingMode,
 	}
@@ -1842,13 +1852,12 @@ func (gs *GlobalStats) publishAnalyzedStats(
 	if lastActualObjectCnt := gs.GetBaseObjectCnt(key); lastActualObjectCnt > 0 {
 		approxObjectNum = lastActualObjectCnt
 	}
-	now := timestamp.Timestamp{PhysicalTime: time.Now().UnixNano()}
 	req := &updateStatsRequest{
 		statsInfo:       metadata,
 		tableDef:        tableDef,
 		partitionState:  ps,
 		fs:              gs.engine.fs,
-		ts:              types.TimestampToTS(now),
+		ts:              latestStatsTS(ps),
 		approxObjectNum: approxObjectNum,
 		samplingMode:    "auto",
 	}
@@ -2203,13 +2212,11 @@ func (gs *GlobalStats) executeStatsUpdate(ctx context.Context, ps *logtailreplay
 		approxObjectNum = lastActualObjectCnt
 	}
 
-	// the time used to init stats info is not need to be too precise.
-	now := timestamp.Timestamp{PhysicalTime: time.Now().UnixNano()}
 	req := newUpdateStatsRequest(
 		tableDef,
 		ps,
 		gs.engine.fs,
-		types.TimestampToTS(now),
+		latestStatsTS(ps),
 		approxObjectNum,
 		stats,
 	)
