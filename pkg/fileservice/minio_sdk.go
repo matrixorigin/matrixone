@@ -708,6 +708,11 @@ func (*MinioSDK) rangeRetryable() func(error, int) bool {
 			return true
 		}
 		if status == 0 {
+			// A successful bucket location response can stall before the
+			// SDK issues the range GET. Charge it to this open's budget.
+			if errors.Is(err, errRangeAuxiliaryTimeout) {
+				return takeSDKRetry()
+			}
 			var apiErr minio.ErrorResponse
 			if !errors.As(err, &apiErr) {
 				if !minioRetryableNetworkError(err) {

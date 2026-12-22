@@ -41,6 +41,7 @@ import (
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tencentyun/cos-go-sdk-v5"
 )
@@ -868,9 +869,13 @@ func TestBufferedRangeMinioStalledProviderError(t *testing.T) {
 		{"initial", http.StatusBadRequest, "SlowDown"},
 		{"conditional", http.StatusForbidden, "ExpiredToken"},
 		{"location", http.StatusServiceUnavailable, ""},
+		{"location_ok", http.StatusOK, ""},
+		{"location_exhausted", http.StatusOK, ""},
 		{"exhausted", http.StatusBadRequest, "SlowDown"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			location := strings.HasPrefix(tc.name, "location")
+			exhausted := strings.HasSuffix(tc.name, "exhausted")
 			fs, _, _ := newPrefetchRangeFS(t, 0, len(data))
 			clock := newRangeTestClock(fs.server)
 			var waits, calls atomic.Int64
@@ -911,10 +916,10 @@ func TestBufferedRangeMinioStalledProviderError(t *testing.T) {
 					}
 					n--
 				}
-				if n > 1 && tc.name != "exhausted" {
+				if n > 1 && !exhausted {
 					return http.DefaultTransport.RoundTrip(req)
 				}
-				if tc.name == "location" && !req.URL.Query().Has("location") {
+				if location && !req.URL.Query().Has("location") {
 					t.Error("expected bucket location lookup")
 				}
 				header := make(http.Header)
@@ -932,17 +937,21 @@ func TestBufferedRangeMinioStalledProviderError(t *testing.T) {
 				}, nil
 			})
 			raw := rangeHTTPTestSDK(t, "minio", srv, transport).(*MinioSDK)
-			if tc.name == "location" {
+			if location {
 				raw.options.Region = ""
 				require.NoError(t, raw.newClients())
 			}
 			fs.server.raw = raw
 			got := receiveRangeTest(t, startRangeTestRead(t.Context(), fs, 0, int64(len(data))))
-			if tc.name == "exhausted" {
-				var provider minio.ErrorResponse
-				require.ErrorAs(t, got.err, &provider)
-				require.Equal(t, tc.code, provider.Code)
-				require.Equal(t, tc.status, provider.StatusCode)
+			if exhausted {
+				if location {
+					require.ErrorIs(t, got.err, errRangeOpenTimeout)
+				} else {
+					var provider minio.ErrorResponse
+					require.ErrorAs(t, got.err, &provider)
+					require.Equal(t, tc.code, provider.Code)
+					require.Equal(t, tc.status, provider.StatusCode)
+				}
 				require.EqualValues(t, minio.MaxRetry, calls.Load())
 				require.EqualValues(t, minio.MaxRetry-1, waits.Load())
 			} else {
@@ -2327,12 +2336,45 @@ func TestBufferedRangeMinioMalformed206MetadataNotRetried(t *testing.T) {
 	}
 }
 
+func TestBufferedRangeWildcardResumeAtEOF(t *testing.T) {
+	const data = "0123456789"
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			assert.Equal(t, "bytes=0-15", r.Header.Get("Range"))
+			writeRangeHTTP(w, data, 0)
+			_, _ = io.WriteString(w, data[:3])
+		case 2:
+			assert.Equal(t, "bytes=3-15", r.Header.Get("Range"))
+			assert.Equal(t, `"fixture"`, r.Header.Get("If-Match"))
+			w.Header().Set("ETag", `"fixture"`)
+			w.Header().Set("Content-Range", "bytes 3-9/*")
+			w.Header().Set("Content-Length", "7")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.WriteString(w, data[3:])
+		default:
+			t.Error("unexpected additional range request")
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	fs, _, _ := newPrefetchRangeFS(t, 16, len(data))
+	fs.server.raw = rangeHTTPTestSDK(t, "aws", srv, srv.Client().Transport)
+	require.Equal(t, data[9:], string(readRangeOf(t, fs, 0, 9, 1)))
+	require.EqualValues(t, 2, calls.Load())
+	assertRangeReleased(t, fs)
+}
+
 func TestRangeAttemptUnknownTotal(t *testing.T) {
 	resp := rangeAttemptResponse{
 		status: http.StatusPartialContent, contentRange: "bytes 4-13/*", contentLength: 10, etag: `""`,
 	}
 	known := &ObjectIdentity{ETag: `""`, Size: 20}
-	unknown, err := resp.validate(4, 14, known)
+	resumed, err := resp.validate(4, 14, known)
+	require.NoError(t, err)
+	require.Equal(t, *known, resumed)
+	unknown, err := resp.validate(4, 14, nil)
 	require.NoError(t, err)
 	require.EqualValues(t, -1, unknown.Size)
 	for _, span := range []string{"bytes 5-14/*", "bytes 4-12/*", "bytes 4-14/*", "bytes 4-13/**"} {
@@ -2344,6 +2386,20 @@ func TestRangeAttemptUnknownTotal(t *testing.T) {
 	resp.contentRange = "bytes 4-13/*"
 	resp.contentLength = 9
 	_, err = resp.validate(4, 14, nil)
+	require.Error(t, err)
+
+	// A wildcard must still match the pinned EOF, length and validator.
+	known.Size = 14
+	_, err = resp.validate(4, 16, known)
+	require.Error(t, err)
+	resp.contentLength = 10
+	resp.etag = `"changed"`
+	_, err = resp.validate(4, 16, known)
+	require.ErrorIs(t, err, ErrObjectChanged)
+	resp.etag = known.ETag
+	resp.contentRange = "bytes 4-15/*"
+	resp.contentLength = 12
+	_, err = resp.validate(4, 16, known)
 	require.Error(t, err)
 
 	// A resume cannot shorten the range already promised by a wildcard.

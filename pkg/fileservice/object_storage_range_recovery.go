@@ -48,6 +48,8 @@ type rangeAttemptStorage interface {
 
 var errRangeOpenTimeout = moerr.NewInternalErrorNoCtx("fileservice: range response stalled during open")
 
+var errRangeAuxiliaryTimeout = fmt.Errorf("auxiliary response: %w", errRangeOpenTimeout)
+
 type rangeOpenKey struct{}
 
 // rangeOpen tracks SDK work between HTTP response headers and the handoff
@@ -90,11 +92,15 @@ func (o *rangeOpen) roundTrip(req *http.Request, transport http.RoundTripper) (*
 			b := &rangeOpeningBody{ReadCloser: resp.Body, open: o}
 			o.active = b
 			resp.Body = b
+			var timeout error = errRangeOpenTimeout
+			if !target && resp.StatusCode == http.StatusOK {
+				timeout = errRangeAuxiliaryTimeout
+			}
 			b.timer = o.config.after(o.config.noBytes, func() {
 				o.mu.Lock()
 				defer o.mu.Unlock()
 				if !o.stopped && o.active == b {
-					o.cancel(errRangeOpenTimeout)
+					o.cancel(timeout)
 				}
 			})
 			o.mu.Unlock()
@@ -199,6 +205,11 @@ func (r rangeAttemptResponse) validate(start, end int64, expected *ObjectIdentit
 	if version == "null" {
 		// A null version can be overwritten when bucket versioning is suspended.
 		version = ""
+	}
+	// A conditional resume may omit the total. Keep the EOF pinned by
+	// the earlier response and verify the same identity below.
+	if total < 0 && expected != nil && strongRangeIdentity(*expected) {
+		total = expected.Size
 	}
 	identity := ObjectIdentity{ETag: r.etag, VersionID: version, Size: total}
 	if expected != nil && (total >= 0 && expected.Size >= 0 && total != expected.Size ||
@@ -428,7 +439,7 @@ func (f *bufferedRangeRead) readAttempt(ctx, closing context.Context, idle *idle
 		// MinIO can recover the provider code from headers even when
 		// the watchdog interrupts the error body. Keep it for the SDK budget.
 		if !isRetryableMinioRangeError(err) {
-			err = errRangeOpenTimeout
+			err = cause
 		}
 	}
 	openErr := err
@@ -603,7 +614,7 @@ func (f *bufferedRangeRead) canRetry(ctx, closing context.Context, storage range
 	}
 	// A stalled error body still has a usable HTTP status. Only the
 	// attempt was canceled, so let the provider apply its retry budget.
-	if errors.Is(err, errRangeOpenTimeout) && status < 400 {
+	if errors.Is(err, errRangeOpenTimeout) && status < 400 && !errors.Is(err, errRangeAuxiliaryTimeout) {
 		return false
 	}
 	if status > 0 && status < 400 && status != http.StatusPartialContent {
