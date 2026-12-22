@@ -105,6 +105,15 @@ select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->+(y)
 select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->{2,3}(y) columns (x.id as src, y.id as dst, path_length(p) as hops)) order by src, dst;
 select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->*(y) columns (x.id as src, y.id as dst, path_length(p) as hops)) order by src, dst;
 
+-- cte_max_recursion_depth limits recursive CTEs, not searches: from 1 the search
+-- takes three rounds to reach 4, and 7 has only an edge to a missing vertex.
+set @old_cte_max_recursion_depth = @@session.cte_max_recursion_depth;
+set session cte_max_recursion_depth = 1;
+select * from graph_table(net match p = any shortest (a where a.id in (1, 7))->*(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
+select * from graph_table(net match p = any shortest (a where a.id = 1)->{10,}(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
+with recursive r (n) as (select 1 union all select n + 1 from r where n < 3) select * from r;
+set session cte_max_recursion_depth = @old_cte_max_recursion_depth;
+
 -- the CTEs of the searches do not hide a relation of their name: a table,
 -- also beside a table named like the next free name, a CTE of the query read
 -- in a nested GRAPH_TABLE, or a table that does not exist
@@ -118,9 +127,26 @@ drop table `any shortest 0 from node`;
 drop table `any shortest 0 from node 1`;
 select count(*) from graph_table(net match any shortest (a where a.id = 1)->*(b) columns ((select x from `any shortest 0 from node`) as x)) g;
 
+-- conditions of the graph predicate over several searches: on one start,
+-- on none, and with a function that can change between calls
+select * from graph_table(net match p = any shortest (a)->+(b), q = any shortest (c)->+(d) where a.id = 1 and c.id = 5 and 2 > 1 and b.id <> 3 columns (b.id as b, d.id as d, path_length(p) as hops)) order by b, d;
+select * from graph_table(net match p = any shortest (a)->+(b), q = any shortest (c)->+(d) where a.id = 1 and c.id = 5 and 1 = 0 columns (b.id as b, d.id as d)) order by b, d;
+select * from graph_table(net match p = any shortest (a)->+(b), q = any shortest (c)->+(d) where a.id = 1 and rand() < 2 and c.id = 5 columns (b.id as b, d.id as d)) order by b, d;
+select * from graph_table(net match any shortest ()->+(b) where 2 > 1 and b.id > 5 columns (b.id as b)) order by b;
+-- a false condition stops a search before a condition on its start that
+-- would fail, in either order
+select count(*) from graph_table(net match any shortest (a)->*(b) where 1 = 0 and a.id + 9223372036854775807 > 0 columns (a.id as x)) g;
+select count(*) from graph_table(net match any shortest (a)->*(b) where null and a.id + 9223372036854775807 > 0 columns (a.id as x)) g;
+select count(*) from graph_table(net match any shortest (a)->*(b) where rand() < 0 and (a.id + 9223372036854775807 > 0 or rand() < 0) columns (a.id as x)) g;
+select count(*) from graph_table(net match any shortest (a)->*(b) where a.id + 9223372036854775807 > 0 and 1 = 0 columns (a.id as x)) g;
+-- a pattern without a search keeps its predicate as written
+select * from graph_table(net match (a)->(b) where ((a.id > 1 and a.id < 5) and (b.id > 1 and b.id < 9)) and (a.name <> 'x' and 2 > 1) columns (a.id as a, b.id as b)) order by a, b;
+
 -- rejected by name
 select * from graph_table(net match any shortest (a)->(b) columns (b.id as id));
 select * from graph_table(net match any shortest (a)->*(b)->(c) columns (c.id as id));
+select * from graph_table(net match any shortest (a)->{11,}(b) columns (b.id as id));
+select * from graph_table(net match any shortest (a)->{11,20}(b) columns (b.id as id));
 select * from graph_table(net match any longest (a)->*(b) columns (b.id as id));
 select * from graph_table(net match (a)->*(b) columns (b.id as id));
 
