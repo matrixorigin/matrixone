@@ -34,6 +34,11 @@ type localLockTableProxy struct {
 	serviceID string
 	logger    *log.MOLogger
 
+	// Serialize releases through their owner acknowledgements. A pending
+	// handoff target must not unlock before the source's RPC has finished.
+	// Only releaseLocks acquires this mutex, after txn.Lock and before lp.mu.
+	releaseMu sync.Mutex
+
 	mu struct {
 		sync.RWMutex
 		holders              map[string]*sharedOps // key: row
@@ -528,23 +533,31 @@ func (lp *localLockTableProxy) releaseLocks(
 	tryLock bool,
 ) error {
 	if tryLock {
+		if !lp.releaseMu.TryLock() {
+			return ErrLockTimeout
+		}
+	} else {
+		lp.releaseMu.Lock()
+	}
+	defer lp.releaseMu.Unlock()
+
+	if tryLock {
 		if !lp.mu.TryLock() {
 			return ErrLockTimeout
 		}
 	} else {
 		lp.mu.Lock()
 	}
-	defer lp.mu.Unlock()
 
 	rows := ls.slice()
 	defer rows.unref()
 
 	type holderUpdate struct {
 		row                      string
+		cohort                   *sharedOps
 		replaceWith              []byte
 		keepRemoteHolder         bool
 		clearPendingRemoteHolder bool
-		nextPendingRemoteHolder  []byte
 	}
 
 	skipped := 0
@@ -572,20 +585,20 @@ func (lp *localLockTableProxy) releaseLocks(
 				// being skipped, otherwise the owner retains a finished txn until
 				// orphan cleanup.
 				if lp.isPendingRemoteHolderLocked(row, txn.txnID) {
+					// Restore the original representative, which is still
+					// registered and cannot release while this RPC runs.
+					// Choosing a third reader could race its ledger rollback
+					// and introduce another uncertain owner on a lost reply.
 					remoteMutations = append(remoteMutations, pb.ExtraMutation{
 						Key:       key,
-						ReplaceTo: replacement,
+						ReplaceTo: lp.mu.currentHolder[row],
 					})
-					nextPending := replacement
-					if bytes.Equal(nextPending, lp.mu.currentHolder[row]) {
-						nextPending = nil
-					}
 					updates = append(updates, holderUpdate{
 						row:                      row,
+						cohort:                   v,
 						replaceWith:              lp.mu.currentHolder[row],
 						keepRemoteHolder:         true,
-						clearPendingRemoteHolder: len(nextPending) == 0,
-						nextPendingRemoteHolder:  nextPending,
+						clearPendingRemoteHolder: true,
 					})
 					return true
 				}
@@ -603,6 +616,7 @@ func (lp *localLockTableProxy) releaseLocks(
 				}
 				updates = append(updates, holderUpdate{
 					row:              row,
+					cohort:           v,
 					replaceWith:      lp.mu.currentHolder[row],
 					keepRemoteHolder: true,
 				})
@@ -637,6 +651,7 @@ func (lp *localLockTableProxy) releaseLocks(
 				})
 			updates = append(updates, holderUpdate{
 				row:                      row,
+				cohort:                   v,
 				replaceWith:              remoteReplacement,
 				clearPendingRemoteHolder: true,
 			})
@@ -644,21 +659,30 @@ func (lp *localLockTableProxy) releaseLocks(
 		return true
 	})
 
-	// all skipped
+	// The owner RPC can synchronously refresh the binding and close this
+	// proxy. Pending handoffs pin their cohort and last-holder releases
+	// route new admissions to the owner while lp.mu is dropped.
 	var err error
-	if unlocker, ok := lp.remote.(contextUnlocker); ok {
-		if skipped != n {
+	if skipped != n {
+		lp.mu.Unlock()
+		if unlocker, ok := lp.remote.(contextUnlocker); ok {
 			err = unlocker.unlockWithContext(ctx, txn, ls, commitTS, remoteMutations...)
+		} else {
+			lp.remote.unlock(txn, ls, commitTS, remoteMutations...)
 		}
-	} else if skipped != n {
-		lp.remote.unlock(txn, ls, commitTS, remoteMutations...)
+		lp.mu.Lock()
 	}
+	defer lp.mu.Unlock()
+
+	// close retires the membership and confirmation indices, but keeps the
+	// old cohorts for their transactions' original-route unlocks. Finish
+	// those acknowledgements even if close ran during this RPC; removing a
+	// registration from an already-retired index is idempotent.
 	if err != nil {
 		_, deferred := err.(resolverUnlockDeferred)
 		if deferred || moerr.IsMoErrCode(err, moerr.ErrLockNeedUpgrade) {
 			// No handoff was sent, or the owner rejected it during staging.
-			// Only undo
-			// markers created by this attempt, since earlier sends may have
+			// Only undo markers created by this attempt, since earlier sends may have
 			// completed remotely even when their replies were lost.
 			for _, row := range newPending {
 				delete(lp.mu.pendingRemoteHolders, row)
@@ -669,7 +693,9 @@ func (lp *localLockTableProxy) releaseLocks(
 
 	for _, update := range updates {
 		v := lp.mu.holders[update.row]
-		if v == nil || !v.remove(txn) {
+		// An owner-routed follower release can race detachment of a cohort
+		// with independent owner grants. Do not update a replacement cohort.
+		if v != update.cohort || !v.remove(txn) {
 			continue
 		}
 		if update.keepRemoteHolder || len(update.replaceWith) > 0 {
@@ -683,8 +709,6 @@ func (lp *localLockTableProxy) releaseLocks(
 		}
 		if update.clearPendingRemoteHolder {
 			delete(lp.mu.pendingRemoteHolders, update.row)
-		} else if len(update.nextPendingRemoteHolder) > 0 {
-			lp.mu.pendingRemoteHolders[update.row] = update.nextPendingRemoteHolder
 		}
 	}
 	rows.iter(func(key []byte) bool {

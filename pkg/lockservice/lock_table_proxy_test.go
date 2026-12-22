@@ -17,6 +17,7 @@ package lockservice
 import (
 	"context"
 	"errors"
+	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -3123,6 +3124,212 @@ func TestProxyCachedGrantMembershipPromotion(t *testing.T) {
 	}
 }
 
+func TestProxyUnlockBindingRefresh(t *testing.T) {
+	const table = uint64(35)
+	for _, tc := range []struct {
+		name          string
+		resolver      bool
+		pendingTarget bool
+	}{
+		{name: "last-holder"},
+		{name: "resolver-handoff", resolver: true},
+		{name: "pending-handoff-target", pendingTarget: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runLockServiceTests(t, []string{"owner", "client"}, func(alloc *lockTableAllocator, ss []*service) {
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				owner, client := ss[0], ss[1]
+				client.cfg.EnableRemoteLocalProxy = true
+				rows := newTestRows(1)
+				seed, leader, follower, probe := newTestTxnID(1), newTestTxnID(2), newTestTxnID(3), newTestTxnID(4)
+				shared := newTestRowSharedOptions()
+				_, err := owner.Lock(ctx, table, rows, seed, shared)
+				require.NoError(t, err)
+				require.NoError(t, owner.unlockWithContext(ctx, seed, timestamp.Timestamp{}))
+
+				_, err = client.Lock(ctx, table, rows, leader, shared)
+				require.NoError(t, err)
+				proxy := client.tableGroups.get(0, table).(*localLockTableProxy)
+				remote := proxy.remote.(*remoteLockTable)
+				if tc.resolver || tc.pendingTarget {
+					_, err = client.Lock(ctx, table, rows, follower, shared)
+					require.NoError(t, err)
+				}
+
+				releasing := leader
+				third := newTestTxnID(5)
+				ledgerErr := errors.New("third reader ledger append failed")
+				var thirdErr error
+				var finishThird func()
+				if tc.pendingTarget {
+					// The first handoff was applied, but its acknowledgement was
+					// lost. Exercise the pending representative's own release.
+					lost := errors.New("handoff response lost")
+					proxy.remote = &unlockAfterApplyErrorTable{lockTable: remote, err: lost}
+					err := client.unlockUnknownCommit(ctx, leader, timestamp.Timestamp{})
+					proxy.remote = remote
+					require.ErrorIs(t, err, lost)
+					proxy.mu.RLock()
+					pending := proxy.mu.pendingRemoteHolders[string(rows[0])]
+					proxy.mu.RUnlock()
+					require.Equal(t, follower, pending)
+					releasing = follower
+
+					// Register a third reader while the first handoff is
+					// pending. Its ledger append will fail during the
+					// target's release RPC.
+					reader := client.activeTxnHolder.getActiveTxn(third, true, "")
+					require.NotNil(t, reader)
+					entered, release := make(chan struct{}), make(chan struct{})
+					done := make(chan error, 1)
+					reader.Lock()
+					reader.beforeLockAdded = func([]byte, [][]byte) error {
+						close(entered)
+						<-release
+						return ledgerErr
+					}
+					reader.Unlock()
+					go func() {
+						_, err := client.Lock(ctx, table, rows, third, shared)
+						done <- err
+					}()
+					finishThird = sync.OnceFunc(func() {
+						close(release)
+						thirdErr = <-done
+						reader.Lock()
+						reader.beforeLockAdded = nil
+						reader.Unlock()
+					})
+					defer finishThird()
+					select {
+					case <-entered:
+					case <-ctx.Done():
+						finishThird()
+						t.Fatal("third reader did not reach its ledger append")
+					}
+				}
+
+				oldBind := proxy.getBind()
+				newBind := oldBind
+				newBind.Version++
+				epoch := client.allocatorStateSnapshot()
+				rpcClient := remote.client
+				var failedUnlock, refreshed, staged, restored bool
+				var competingReleaseErr error
+				remote.client = &forwardTestClient{
+					Client: rpcClient,
+					send: func(rpcCtx context.Context, req *pb.Request) (*pb.Response, error) {
+						switch req.Method {
+						case pb.Method_Unlock:
+							if !failedUnlock {
+								failedUnlock = true
+								if tc.pendingTarget {
+									if !proxy.mu.TryRLock() {
+										cancel()
+										return nil, rpcCtx.Err()
+									}
+									proxy.mu.RUnlock()
+									restored = len(req.Unlock.Mutations) == 1 &&
+										string(req.Unlock.Mutations[0].ReplaceTo) == string(leader)
+									finishThird()
+								}
+								if tc.resolver {
+									// A resolver visiting the selected target must
+									// yield until this handoff is acknowledged.
+									competingReleaseErr = client.unlockUnknownCommit(ctx, follower, timestamp.Timestamp{})
+								}
+								// Publish the new binding only when the old proxy
+								// sends Unlock, so its own refresh must retire it.
+								alloc.mu.Lock()
+								alloc.mu.lockTables[oldBind.Group][table] = newBind
+								alloc.mu.Unlock()
+								owner.handleBindChanged(newBind)
+								return nil, io.ErrUnexpectedEOF
+							}
+						case pb.Method_GetBind:
+							// Bound the regression itself: if Unlock still
+							// holds the proxy mutex, returning the new bind
+							// would deadlock before the context can be checked.
+							if !proxy.mu.TryRLock() {
+								cancel()
+								return nil, rpcCtx.Err()
+							}
+							_, staged = proxy.mu.pendingRemoteHolders[string(rows[0])]
+							proxy.mu.RUnlock()
+							resp, err := rpcClient.Send(rpcCtx, req)
+							if err == nil {
+								refreshed = resp.GetBind.LockTable.Equal(newBind) &&
+									resp.GetBind.AllocatorID == epoch.id &&
+									resp.GetBind.AllocatorVersion == epoch.version
+							}
+							return resp, err
+						}
+						return rpcClient.Send(rpcCtx, req)
+					},
+				}
+
+				if tc.resolver {
+					resolverCtx := context.WithValue(ctx, resolverContextKey{}, client.unknownCommitResolver)
+					err = client.unlockUnknownCommit(resolverCtx, releasing, timestamp.Timestamp{})
+				} else {
+					err = client.unlockWithContext(ctx, releasing, timestamp.Timestamp{})
+				}
+				remote.client = rpcClient
+				if tc.pendingTarget {
+					finishThird()
+				}
+				require.NoError(t, err)
+				if tc.pendingTarget {
+					require.True(t, restored, "pending target must restore the original representative")
+					require.ErrorIs(t, thirdErr, ledgerErr)
+				}
+				require.True(t, failedUnlock)
+				if tc.resolver {
+					require.ErrorIs(t, competingReleaseErr, ErrLockTimeout)
+				}
+				require.True(t, staged, "handoff must be staged before the RPC")
+				require.True(t, refreshed, "GetBind must return the new version in the same allocator epoch")
+				require.False(t, client.activeTxnHolder.hasActiveTxn(releasing))
+				next := client.tableGroups.get(0, table)
+				require.NotSame(t, proxy, next)
+				require.Equal(t, newBind, next.getBind())
+				require.Equal(t, epoch, client.allocatorStateSnapshot())
+
+				func() {
+					proxy.mu.RLock()
+					defer proxy.mu.RUnlock()
+					require.True(t, proxy.mu.closed)
+					require.Zero(t, proxy.mu.cachedEntries)
+					require.Empty(t, proxy.mu.cachedTxnEntries)
+					require.Empty(t, proxy.mu.directOwnerConfirmed)
+					require.Empty(t, proxy.mu.pendingRemoteHolders)
+				}()
+
+				if tc.resolver {
+					require.NoError(t, client.unlockWithContext(ctx, follower, timestamp.Timestamp{}))
+				}
+				if tc.pendingTarget {
+					require.NoError(t, client.unlockUnknownCommit(ctx, leader, timestamp.Timestamp{}))
+					require.NoError(t, client.unlockWithContext(ctx, third, timestamp.Timestamp{}))
+				}
+				func() {
+					proxy.mu.RLock()
+					defer proxy.mu.RUnlock()
+					require.Empty(t, proxy.mu.holders)
+					require.Empty(t, proxy.mu.currentHolder)
+					require.Empty(t, proxy.mu.pendingRemoteHolders)
+				}()
+				// The new proxy can cache a fresh grant on the same row.
+				result, err := client.Lock(ctx, table, rows, probe, shared)
+				require.NoError(t, err)
+				require.Equal(t, newBind, result.LockedOn)
+				require.NoError(t, client.unlockWithContext(ctx, probe, timestamp.Timestamp{}))
+			})
+		})
+	}
+}
+
 func TestProxyCachedRegistrationIndexLifecycle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -3165,19 +3372,26 @@ func TestProxyCachedRegistrationIndexLifecycle(t *testing.T) {
 	}
 	locked := make(chan error, 1)
 	go func() { locked <- lock(proxy, inFlight, rows, shared) }()
+	var started bool
 	select {
 	case <-remote.started:
+		started = true
 	case <-ctx.Done():
-		t.Fatal("shared registration did not reach the owner")
 	}
 	proxy.mu.RLock()
-	require.Equal(t, 1, proxy.mu.cachedEntries, "in-flight registration must be indexed")
-	require.Equal(t, 1, proxy.mu.cachedTxnEntries[string(inFlight.txnID)])
+	entries := proxy.mu.cachedEntries
+	txnEntries := proxy.mu.cachedTxnEntries[string(inFlight.txnID)]
 	proxy.mu.RUnlock()
-	require.True(t, proxy.hasAnyCachedGrant(inFlight), "the caller's in-flight registration is indexed")
-	require.False(t, proxy.hasAnyCachedGrant(peer))
+	inFlightCached := proxy.hasAnyCachedGrant(inFlight)
+	peerCached := proxy.hasAnyCachedGrant(peer)
 	close(remote.release)
-	require.NoError(t, <-locked)
+	err := <-locked
+	require.True(t, started, "shared registration did not reach the owner")
+	require.NoError(t, err)
+	require.Equal(t, 1, entries, "in-flight registration must be indexed")
+	require.Equal(t, 1, txnEntries)
+	require.True(t, inFlightCached, "the caller's in-flight registration is indexed")
+	require.False(t, peerCached)
 
 	// Exercise membership and direct confirmations through real proxy lock
 	// and unlock entry points, including removal of a mixed-route follower.
@@ -3233,19 +3447,23 @@ func TestProxyCachedRegistrationIndexLifecycle(t *testing.T) {
 	remote.started = make(chan struct{}, 1)
 	remote.release = make(chan struct{})
 	go func() { locked <- lock(proxy, direct, rows, bypass) }()
+	started = false
 	select {
 	case <-remote.started:
+		started = true
 	case <-ctx.Done():
-		t.Fatal("direct request did not reach the owner")
 	}
 	tables := &lockTableHolders{service: "local", logger: getLogger(""), holders: make(map[uint32]*lockTableHolder)}
 	tables.set(0, remote.bind.Table, proxy)
 	nextBind := remote.bind
 	nextBind.Version++
 	next := newLockTableProxy("local", &immediateProxyLockTable{bind: nextBind}, getLogger("")).(*localLockTableProxy)
-	require.Same(t, next, tables.set(0, nextBind.Table, next))
+	installed := tables.set(0, nextBind.Table, next)
 	close(remote.release)
-	require.NoError(t, <-locked)
+	err = <-locked
+	require.True(t, started, "direct request did not reach the owner")
+	require.Same(t, next, installed)
+	require.NoError(t, err)
 	proxy.mu.RLock()
 	require.Zero(t, proxy.mu.cachedEntries)
 	require.Empty(t, proxy.mu.cachedTxnEntries)
