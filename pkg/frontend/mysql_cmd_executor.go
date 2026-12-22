@@ -5080,6 +5080,9 @@ func refreshStatementScopedSessionInfo(ses FeSession, proc *process.Process) {
 	if proc == nil || proc.Base == nil {
 		return
 	}
+	if ses != nil {
+		proc.Base.SessionInfo.TimeZone = ses.GetTimeZone()
+	}
 	// Refresh the authenticated snapshot at every statement boundary, including
 	// later statements within a COM_QUERY and prepared EXECUTE.
 	proc.Base.SessionInfo.Account, proc.Base.SessionInfo.User, proc.Base.SessionInfo.Role = "", "", ""
