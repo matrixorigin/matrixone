@@ -804,7 +804,9 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 
 		t0 := time.Now()
 		LogEvent(ctx, str_read_vector_Caches_begin)
-		err := readCache(ctx, cache, vector)
+		// Deferred cache updates must see the final Read error. On failure
+		// Data may still contain caller scratch, even for a non-empty entry.
+		err = readCache(ctx, cache, vector)
 		LogEvent(ctx, str_read_vector_Caches_end)
 		metric.FSReadDurationReadVectorCache.Observe(time.Since(t0).Seconds())
 		if err != nil {
@@ -820,7 +822,7 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 			}
 			t0 := time.Now()
 			LogEvent(ctx, str_update_vector_Caches_begin)
-			err = cache.Update(ctx, vector, false)
+			_ = cache.Update(ctx, vector, false)
 			LogEvent(ctx, str_update_vector_Caches_end)
 			metric.FSReadDurationUpdateVectorCache.Observe(time.Since(t0).Seconds())
 		}()
@@ -903,7 +905,8 @@ read_disk_cache:
 	}
 	if s.diskCache != nil {
 
-		opened, err := s.readDiskCache(ctx, vector, readMode == s3ReadAfterSkippedFill, beforeFullFileRead)
+		var opened bool
+		opened, err = s.readDiskCache(ctx, vector, readMode == s3ReadAfterSkippedFill, beforeFullFileRead)
 		openedFullFile = openedFullFile || opened
 		if err != nil {
 			decodeScope.finishDiskFill()
@@ -940,7 +943,7 @@ read_disk_cache:
 				}
 				t0 := time.Now()
 				LogEvent(ctx, str_update_disk_cache_Caches_begin)
-				err = s.diskCache.updateAfterRead(ctx, vector, s.asyncUpdate, read.version())
+				_ = s.diskCache.updateAfterRead(ctx, vector, s.asyncUpdate, read.version())
 				LogEvent(ctx, str_update_disk_cache_Caches_end)
 				metric.FSReadDurationUpdateDiskCache.Observe(time.Since(t0).Seconds())
 			}(source)
@@ -1245,6 +1248,22 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 	entries, min, max := batch.entries, batch.start, batch.end
 	plan := batch.sparsePlan()
 
+	bufferedOnly := !batch.hasWriters
+	for i := range batch.entries {
+		entry := &batch.entries[i]
+		if !entry.done && entry.hasStreamDestination() {
+			bufferedOnly = false
+			break
+		}
+	}
+
+	// Only a bounded, private batch can be replayed before any callback runs.
+	var watchBody bool
+	switch s.rawStorage.(type) {
+	case *QCloudSDK, *AwsSDKv2, *MinioSDK, *AliyunSDK:
+		watchBody = bufferedOnly && max != nil
+	}
+
 	var contentBytes []byte
 	load := func(readCtx context.Context, start, end *int64, window []s3ReadSpan, content *[]byte) error {
 		t0 := time.Now()
@@ -1261,6 +1280,11 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 			// One lookahead byte distinguishes a complete small object from a prefix.
 			fetchEnd = ptrTo(*end + 1)
 		}
+		var cancel context.CancelCauseFunc
+		if watchBody {
+			readCtx, cancel = context.WithCancelCause(readCtx)
+			defer cancel(nil)
+		}
 		reader, err := getReader(readCtx, start, fetchEnd, false)
 		if err != nil {
 			if *start >= 0 && (fetchEnd == nil || *start < *fetchEnd) && isHTTPRangeNotSatisfiable(err) {
@@ -1268,24 +1292,34 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 			}
 			return err
 		}
+		var src io.Reader = reader
+		if watchBody {
+			// Start after admission and headers, and cover the SDK's drain on Close.
+			var timer *time.Timer
+			src, timer = watchBufferedRead(reader, cancel)
+			defer timer.Stop()
+		}
 		defer reader.Close()
 		tStart := time.Now()
 		LogEvent(readCtx, str_io_readall_begin)
 		if len(window) > 1 {
-			err = readSparseWindow(readCtx, reader, window, file)
+			err = readSparseWindow(readCtx, src, window, file)
 			if err == nil {
 				bytesRead = *end - *start
 			}
 		} else {
-			var src io.Reader = reader
 			if cachePrefix != nil {
-				src = io.LimitReader(reader, *fetchEnd)
+				src = io.LimitReader(src, *fetchEnd)
 			}
 			*content, err = io.ReadAll(src)
 			bytesRead = int64(len(*content))
 		}
 		LogEvent(readCtx, str_io_readall_end, bytesRead)
 		metric.FSReadDurationIOReadAll.Observe(time.Since(tStart).Seconds())
+		if watchBody && readCtx.Err() != nil && context.Cause(readCtx) == errBufferedReadStalled &&
+			(err == nil || errors.Is(err, context.Canceled)) {
+			return errBufferedReadStalled
+		}
 		if err == nil && end != nil && s.diskCache != nil {
 			// Only completed buffered reads measure storage latency.
 			s.diskCache.downloads.rangeCost.observe(bytesRead, time.Since(t0))
@@ -1313,39 +1347,41 @@ func (s *S3FS) readBatch(ctx context.Context, file string, batch readBatch,
 			content, dataOffset = &span.data, span.start
 		}
 		if *content == nil && !(prefetchedSparseWindows && span != nil) {
-			if err := load(ctx, start, end, window, content); err != nil {
+			if err := retryStalledRead(ctx, func() error {
+				*content = nil // A retry can return 416 without writing any bytes.
+				return load(ctx, start, end, window, content)
+			}); err != nil {
 				return nil, err
 			}
 		}
 		return entry.sliceExtent(*content, dataOffset, file)
 	}
-	bufferedOnly := !batch.hasWriters
-	for i := range batch.entries {
-		entry := &batch.entries[i]
-		if !entry.done && (entry.WriterForRead != nil || entry.ReadCloserForRead != nil) {
-			bufferedOnly = false
-			break
-		}
-	}
 	if bufferedOnly && len(plan.cuts) > 0 {
 		// Sparse windows have disjoint spans. Fetch them together so object-store
 		// latency is paid once per batch instead of once per window. The planner
 		// caps each batch at eight windows, and entry callbacks remain serial.
-		group, groupCtx := errgroup.WithContext(ctx)
-		group.SetLimit(maxSparseRangeReads)
-		start := 0
-		for i := 0; i <= len(plan.cuts); i++ {
-			end := len(plan.spans)
-			if i < len(plan.cuts) {
-				end = plan.cuts[i]
+		if err := retryStalledRead(ctx, func() error {
+			// Retry all windows together. A previous attempt may have filled
+			// some of them before another stalled.
+			for i := range plan.spans {
+				plan.spans[i].data = nil
 			}
-			window := plan.spans[start:end]
-			group.Go(func() error {
-				return load(groupCtx, &window[0].start, &window[len(window)-1].end, window, &window[0].data)
-			})
-			start = end
-		}
-		if err := group.Wait(); err != nil {
+			group, groupCtx := errgroup.WithContext(ctx)
+			group.SetLimit(maxSparseRangeReads)
+			start := 0
+			for i := 0; i <= len(plan.cuts); i++ {
+				end := len(plan.spans)
+				if i < len(plan.cuts) {
+					end = plan.cuts[i]
+				}
+				window := plan.spans[start:end]
+				group.Go(func() error {
+					return load(groupCtx, &window[0].start, &window[len(window)-1].end, window, &window[0].data)
+				})
+				start = end
+			}
+			return group.Wait()
+		}); err != nil {
 			return err
 		}
 		prefetchedSparseWindows = true

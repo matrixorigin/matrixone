@@ -231,6 +231,29 @@ func TestCompileWindowKeepsDistributedShuffleJoinTreesStandalone(t *testing.T) {
 	}
 }
 
+func TestTimeWindowFillPlacement(t *testing.T) {
+	nodes := engine.Nodes{{Id: "local", Addr: "local:6001", Mcpu: 2}, {Id: "other", Addr: "other:6001", Mcpu: 2}}
+	c := newCompileForShuffleJoinTest(t, nodes)
+	node := &plan.Node{NodeType: plan.Node_FILL, FillType: plan.Node_PREV}
+	input := c.newMergeScope([]*Scope{newRemoteMergeInputForTest(c, nodes[1], 0)})
+	result := c.compileFill(node, []*Scope{input})
+	require.Len(t, result, 1)
+	require.Same(t, input, result[0])
+	require.Equal(t, vm.Fill, result[0].RootOp.OpType())
+
+	for _, n := range []int{1, 2} {
+		inputs := make([]*Scope, n)
+		for i := range inputs {
+			inputs[i] = newRemoteMergeInputForTest(c, nodes[1], 0)
+		}
+		result = c.compileFill(node, inputs)
+		require.Len(t, result, 1)
+		require.NotSame(t, inputs[0], result[0])
+		require.Equal(t, c.currentCNWorker().Addr, result[0].NodeInfo.Addr)
+		require.Equal(t, vm.Fill, result[0].RootOp.OpType())
+	}
+}
+
 func newRemoteMergeInputForTest(c *Compile, node engine.Node, receivers int) *Scope {
 	s := &Scope{
 		Magic:    Remote,

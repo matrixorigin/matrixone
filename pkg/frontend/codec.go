@@ -28,7 +28,7 @@ var (
 	errorLenOfWrittenNotEqLenOfData = moerr.NewInternalError(context.Background(), "len of written != len of the data")
 	// ErrPacketTooLarge identifies a MySQL packet rejected before its payload
 	// is decoded. Callers can use errors.Is to translate it to the protocol's
-	// ER_SERVER_NET_PACKET_TOO_LARGE response.
+	// ER_NET_PACKET_TOO_LARGE response.
 	ErrPacketTooLarge = moerr.NewInvalidInputNoCtx("mysql packet too large")
 )
 

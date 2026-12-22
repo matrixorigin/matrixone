@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -678,7 +679,7 @@ func TestBuildCreateTablePersistsStatementCanonicalSQL(t *testing.T) {
 				tableDef := p.GetDdl().GetCreateTable().GetTableDef()
 				require.Equal(t, test.wantTmp[i], tableDef.GetTableType() == catalog.SystemTemporaryTable)
 				require.False(t, tableDef.GetIsTemporary())
-				require.Equal(t, canonicalCreateTableSQL(createStmt), tableDefCreateSQL(tableDef))
+				require.Equal(t, createStmt.ReplaySQL(), tableDefCreateSQL(tableDef))
 			}
 		})
 	}
@@ -1635,6 +1636,40 @@ func TestCreateTableAsSelectWithTemporalFractionalSeconds(t *testing.T) {
 	}
 }
 
+func TestCreateTableAsSelectTimeWindowBoundaryType(t *testing.T) {
+	tests := []struct {
+		name     string
+		castType string
+		oid      types.T
+		scale    int32
+	}{
+		{name: "date", castType: "date", oid: types.T_datetime, scale: 0},
+		{name: "datetime scale zero", castType: "datetime", oid: types.T_datetime, scale: 0},
+		{name: "datetime scale six", castType: "datetime(6)", oid: types.T_datetime, scale: 6},
+		{name: "timestamp scale three", castType: "timestamp(3)", oid: types.T_timestamp, scale: 3},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			sql := "create table tw_rollup as " +
+				"select _wstart as ws, _wend as we, count(*) as c " +
+				"from (select 1 as k, cast('2026-01-01 00:00:01.123456' as " + test.castType + ") as event_ts) src " +
+				"group by k interval(event_ts, 1, minute)"
+			plan, err := buildSingleStmt(mock, t, sql)
+			require.NoError(t, err)
+
+			cols := plan.GetDdl().GetCreateTable().GetTableDef().GetCols()
+			require.GreaterOrEqual(t, len(cols), 3)
+			for _, idx := range []int{0, 1} {
+				require.Equal(t, int32(test.oid), cols[idx].Typ.Id, cols[idx].Name)
+				require.Equal(t, test.scale, cols[idx].Typ.Scale, cols[idx].Name)
+				require.Equal(t, idx == 1 || test.oid == types.T_timestamp, cols[idx].Default.NullAbility, cols[idx].Name)
+			}
+		})
+	}
+}
+
 func TestCreateTableAsSelectKeepsNonTemporalLiteralNotNull(t *testing.T) {
 	mock := NewMockOptimizer(false)
 	plan, err := buildSingleStmt(mock, t, "create table ctas_literal as select 1 as n")
@@ -2078,6 +2113,79 @@ func TestBuildCreatePitr(t *testing.T) {
 		assert.Error(t, err)
 		assert.Nil(t, plan)
 	})
+}
+
+func TestBuildPartitionResizeSQL(t *testing.T) {
+	const add = "add partition partitions "
+	const coalesce = "coalesce partition "
+	for _, tc := range []struct {
+		name, action, method string
+		delta, count         uint64
+		errno                uint16
+	}{
+		{"hash", add, "hash (a) partitions 4", 2, 6, 0},
+		{"implicit default", add, "hash (a)", 2, 3, 0},
+		{"explicit hash list", add, "hash (a) (partition custom, partition p0)", 2, 4, 0},
+		{"explicit key list", add, "key (a) (partition alpha, partition beta)", 2, 4, 0},
+		{"explicit hash list collision", add, "hash (a) (partition custom, partition p2)", 2, 0, moerr.ER_SAME_NAME_PARTITION},
+		{"explicit key list case-insensitive collision", add, "key (a) (partition custom, partition P3)", 2, 0, moerr.ER_SAME_NAME_PARTITION},
+		{"key", add, "key (a) partitions 2", 1, 3, 0},
+		{"linear hash", add, "linear hash (a) partitions 3", 2, 5, 0},
+		{"linear key", add, "linear key (a) partitions 3", 2, 5, 0},
+		{"zero", add, "hash (a) partitions 4", 0, 0, moerr.ER_ADD_PARTITION_NO_NEW_PARTITION},
+		{"overflow", add, "hash (a) partitions 4", ^uint64(0), 0, moerr.ER_TOO_MANY_PARTITIONS_ERROR},
+		{"limit", add, "hash (a) partitions 4", 8189, 0, moerr.ER_TOO_MANY_PARTITIONS_ERROR},
+		{"range", add, "range (a) (partition p0 values less than (10))", 2, 0, moerr.ER_PARTITIONS_MUST_BE_DEFINED_ERROR},
+		{"list", add, "list (a) (partition p0 values in (1))", 2, 0, moerr.ER_PARTITIONS_MUST_BE_DEFINED_ERROR},
+		{"unpartitioned", add, "", 2, 0, moerr.ER_PARTITION_MGMT_ON_NONPARTITIONED},
+		{"exact limit", add, "hash (a) partitions 4", 8188, 8192, 0},
+		{"coalesce hash", coalesce, "hash (a) partitions 6", 2, 4, 0},
+		{"coalesce key", coalesce, "key (a) partitions 2", 1, 1, 0},
+		{"coalesce linear key", coalesce, "linear key (a) partitions 4", 2, 2, 0},
+		{"coalesce linear hash", coalesce, "linear hash (a) partitions 4", 1, 3, 0},
+		{"coalesce explicit", coalesce, "hash (a) (partition custom, partition p0)", 1, 1, 0},
+		{"coalesce zero", coalesce, "hash (a) partitions 4", 0, 0, moerr.ER_COALESCE_PARTITION_NO_PARTITION},
+		{"coalesce all", coalesce, "key (a) partitions 4", 4, 0, moerr.ER_DROP_LAST_PARTITION},
+		{"coalesce overflow", coalesce, "hash (a) partitions 2", ^uint64(0), 0, moerr.ER_DROP_LAST_PARTITION},
+		{"coalesce range", coalesce, "range (a) (partition p0 values less than (10))", 1, 0, moerr.ER_COALESCE_ONLY_ON_HASH_PARTITION},
+		{"coalesce list", coalesce, "list (a) (partition p0 values in (1))", 1, 0, moerr.ER_COALESCE_ONLY_ON_HASH_PARTITION},
+		{"coalesce unpartitioned", coalesce, "", 1, 0, moerr.ER_PARTITION_MGMT_ON_NONPARTITIONED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			create := "create table t1 (a int)"
+			if tc.method != "" {
+				create += " partition by " + tc.method
+			}
+			ctx := NewMockCompilerContext(false)
+			ctx.objects["t1"] = &plan.ObjectRef{ObjName: "t1"}
+			ctx.tables["t1"] = &plan.TableDef{Name: "t1", Createsql: create}
+			sql := "alter table t1 " + tc.action + strconv.FormatUint(tc.delta, 10)
+			alter, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			defer alter.Free()
+			built, err := BuildPlan(ctx, alter, false)
+			if tc.errno != 0 {
+				var sqlErr *moerr.Error
+				require.ErrorAs(t, err, &sqlErr)
+				require.Equal(t, tc.errno, sqlErr.MySQLCode())
+				require.Equal(t, "HY000", sqlErr.SqlState())
+				return
+			}
+			require.NoError(t, err)
+			qry := built.GetDdl().GetAlterTable()
+			require.Equal(t, plan.AlterPartitionType_RedefinePartitionTables, qry.AlterPartition.AlterType)
+			repartition, err := parsers.ParseOne(t.Context(), dialect.MYSQL, qry.RawSQL, 1)
+			require.NoError(t, err)
+			defer repartition.Free()
+			opt := repartition.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionRedefinePartitionClause)
+			require.Equal(t, tc.count, opt.PartitionOption.PartBy.Num)
+			require.Contains(t, tree.String(opt, dialect.MYSQL), strings.Split(tc.method, " (")[0])
+			if strings.Contains(tc.method, "(partition ") {
+				require.Len(t, opt.PartitionOption.Partitions, int(tc.count))
+				require.Contains(t, tc.method, "(partition "+string(opt.PartitionOption.Partitions[0].Name)+",")
+			}
+		})
+	}
 }
 
 func TestConstructAddedPartitionDefsErrors(t *testing.T) {
@@ -2939,4 +3047,114 @@ func TestCheckNoNeedCastTemporalScalePrecision(t *testing.T) {
 	require.True(t, checkNoNeedCast(dt6, dt0, &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Datetimeval{Datetimeval: int64(dtExact)}}}}))
 	require.False(t, checkNoNeedCast(dt6, dt0, &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Datetimeval{Datetimeval: int64(dtFrac)}}}}))
 	require.True(t, checkNoNeedCast(dt0, dt3, &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Datetimeval{Datetimeval: int64(dtExact)}}}}))
+}
+
+func TestCompoundPartitionDMLProjection(t *testing.T) {
+	for _, method := range []string{"hash", "linear hash"} {
+		t.Run(method, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			build := func(sql string) *plan.Plan {
+				t.Helper()
+				stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				built, err := BuildPlan(mock.CurrentContext(), stmt, false)
+				require.NoError(t, err, sql)
+				return built
+			}
+			def := build("create table route_t(x int,y int,a bigint,z int,b bigint) partition by " + method + "(abs(a)+abs(b)) partitions 3").GetDdl().GetCreateTable().TableDef
+			require.Equal(t, []int32{2, 4}, partitionColumns(def))
+			def.TblId = 34361
+			def.TableType = catalog.SystemOrdinaryRel
+			def.Cols = append(def.Cols, &plan.ColDef{Name: catalog.Row_ID, OriginName: catalog.Row_ID, Hidden: true, Typ: plan.Type{Id: int32(types.T_Rowid)}, Default: &plan.Default{}})
+			def.Name2ColIndex = make(map[string]int32)
+			for i, c := range def.Cols {
+				c.ColId = uint64(i)
+				def.Name2ColIndex[c.Name] = int32(i)
+			}
+			mock.ctxt.tables[def.Name] = def
+			mock.ctxt.objects[def.Name] = &plan.ObjectRef{Obj: int64(def.TblId), SchemaName: "tpch", ObjName: def.Name}
+			mock.ctxt.id2name[def.TblId] = def.Name
+			check := func(sql string, locking bool) *plan.UpdateCtx {
+				t.Helper()
+				var dml *plan.UpdateCtx
+				var locked bool
+				for _, node := range build(sql).GetQuery().Nodes {
+					for _, lock := range node.LockTargets {
+						if lock.TableId == def.TblId {
+							locked = true
+							require.False(t, lock.HasPartitionCol, sql)
+						}
+					}
+					if node.NodeType == plan.Node_MULTI_UPDATE {
+						dml = node.UpdateCtxList[0]
+					}
+				}
+				if locking {
+					require.True(t, locked, sql)
+				}
+				return dml
+			}
+			require.Nil(t, check("select x from route_t where a=7 for update", true))
+			del := check("delete from route_t where a=7", true)
+			require.NotNil(t, del)
+			require.Len(t, del.PartitionCols, 2)
+			require.Equal(t, int32(0), del.PartitionCols[0].ColPos)
+			require.Equal(t, int32(1), del.PartitionCols[1].ColPos)
+			insertPlan := build("insert into route_t(b,a) values(4,7)").GetQuery()
+			var insertNode *plan.Node
+			var insertCtx *plan.UpdateCtx
+			for _, node := range insertPlan.Nodes {
+				if node.NodeType == plan.Node_INSERT {
+					insertNode = node
+				}
+				if node.NodeType == plan.Node_MULTI_UPDATE && len(node.UpdateCtxList) > 0 {
+					insertCtx = node.UpdateCtxList[0]
+				}
+			}
+			if insertNode != nil {
+				require.NotNil(t, insertNode.InsertCtx)
+				require.Greater(t, len(insertNode.ProjectList), 4)
+			} else {
+				require.NotNil(t, insertCtx)
+				require.Greater(t, len(insertCtx.InsertCols), 4)
+			}
+			update := check("update route_t set x=3 where a=7", false)
+			require.NotNil(t, update)
+			require.Empty(t, update.PartitionCols)
+			require.Greater(t, len(update.InsertCols), 4)
+			require.NotEqual(t, update.InsertCols[2], update.InsertCols[4])
+			move := check("update route_t set b=b+1 where a=7", true)
+			require.NotNil(t, move)
+			require.Len(t, move.PartitionCols, 2)
+			require.Equal(t, move.InsertCols[2].ColPos, move.PartitionCols[0].ColPos)
+			require.NotEqual(t, move.InsertCols[4].ColPos, move.PartitionCols[1].ColPos)
+		})
+	}
+}
+
+func TestSessionDatabaseNullability(t *testing.T) {
+	for _, database := range []string{"", "tpch"} {
+		t.Run("database="+database, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			mock.ctxt.SetDefaultDatabase(database)
+			const selectSQL = "select database() as d, schema() as s, " +
+				"concat('db=', database()) as c, ifnull(database(), 'none') as i, " +
+				"coalesce(schema(), 'none') as f, coalesce(schema(), null) as n"
+			wantNullable := []bool{true, true, true, false, false, true}
+			query, err := buildSingleStmt(mock, t, selectSQL)
+			require.NoError(t, err)
+			columns := GetResultColumnsFromPlan(query)
+			require.Len(t, columns, len(wantNullable))
+			for i, nullable := range wantNullable {
+				require.Equal(t, !nullable, columns[i].Typ.NotNullable, columns[i].Name)
+			}
+			ctas, err := buildSingleStmt(mock, t, "create table tpch.ctas_session_database as "+selectSQL)
+			require.NoError(t, err)
+			columns = ctas.GetDdl().GetCreateTable().GetTableDef().GetCols()
+			for i, nullable := range wantNullable {
+				require.Equal(t, nullable, columns[i].GetDefault().GetNullAbility(), columns[i].Name)
+			}
+		})
+	}
 }

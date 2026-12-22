@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
@@ -130,7 +131,11 @@ func TestDropPartitions(t *testing.T) {
 			assert.NoError(t, s.Create(ctx, tableID, stmt, txnOp))
 			require.NoError(t, txnOp.Commit(ctx))
 
-			require.Error(t, s.DropPartitions(ctx, tableID, nil, txnOp))
+			err := s.DropPartitions(ctx, tableID, []string{"p0"}, txnOp)
+			var sqlErr *moerr.Error
+			require.ErrorAs(t, err, &sqlErr)
+			require.Equal(t, moerr.ER_ONLY_ON_RANGE_LIST_PARTITION, sqlErr.MySQLCode())
+			require.Equal(t, "HY000", sqlErr.SqlState())
 		},
 	)
 }
