@@ -102,13 +102,56 @@ const graphSearchName = "any shortest "
 // clauses: a later CTE of a WITH is not in scope in an earlier one, and there
 // also hides a CTE of its name that the earlier one declares.
 func (p *graphPatternPlanner) searchName(path int, start *GraphElementTable) string {
+	p.collectNames()
+	base := graphSearchName + strconv.Itoa(path) + " from " + start.alias
+	name := base
+	for i := 1; p.relations[strings.ToLower(name)]; i++ {
+		name = base + " " + strconv.Itoa(i)
+	}
+	p.relations[strings.ToLower(name)] = true
+	return name
+}
+
+// startAlias names the scan of the start vertex in the searches, which a
+// moved start condition reads. A table its subquery reads or declares under
+// that name would hide the scan, and a column qualified by that name would read
+// it, so the name avoids every table name, alias and qualifier in the
+// GRAPH_TABLE.
+func (p *graphPatternPlanner) startAlias() string {
+	if p.start == "" {
+		p.collectNames()
+		const base = "start vertex"
+		name := base
+		for i := 1; p.relations[strings.ToLower(name)] || p.aliases[strings.ToLower(name)]; i++ {
+			name = base + " " + strconv.Itoa(i)
+		}
+		p.start = name
+	}
+	return p.start
+}
+
+// collectNames collects, once, the names that generated names must avoid.
+func (p *graphPatternPlanner) collectNames() {
 	if p.relations == nil {
 		p.relations = make(map[string]bool)
+		p.aliases = make(map[string]bool)
 		visited := make(map[treeClonePointer]reflect.Value)
 		cloneTreeValue(reflect.ValueOf(p.pattern), visited)
 		for key, node := range visited {
-			if key.typ == reflect.TypeFor[*tree.TableName]() {
+			switch key.typ {
+			case reflect.TypeFor[*tree.TableName]():
 				p.relations[strings.ToLower(string(node.Interface().(*tree.TableName).ObjectName))] = true
+			case reflect.TypeFor[*tree.AliasedTableExpr]():
+				p.aliases[strings.ToLower(string(node.Interface().(*tree.AliasedTableExpr).As.Alias))] = true
+			case reflect.TypeFor[*tree.CTE]():
+				if name := node.Interface().(*tree.CTE).Name; name != nil {
+					p.aliases[strings.ToLower(string(name.Alias))] = true
+				}
+			case reflect.TypeFor[*tree.UnresolvedName]():
+				// A qualifier of no table must stay an error.
+				if table := node.Interface().(*tree.UnresolvedName).TblName(); table != "" {
+					p.aliases[strings.ToLower(table)] = true
+				}
 			}
 		}
 		block := func(ref *CTERef) {
@@ -128,13 +171,6 @@ func (p *graphPatternPlanner) searchName(path int, start *GraphElementTable) str
 			block(region.cte)
 		}
 	}
-	base := graphSearchName + strconv.Itoa(path) + " from " + start.alias
-	name := base
-	for i := 1; p.relations[strings.ToLower(name)]; i++ {
-		name = base + " " + strconv.Itoa(i)
-	}
-	p.relations[strings.ToLower(name)] = true
-	return name
 }
 
 const (
@@ -171,8 +207,7 @@ func (p *graphPatternPlanner) search(ctx context.Context, path int, start *Graph
 	if err := p.builder.graphBudget.charge(ctx, &p.builder.graphBudget.nodes, s.nodes(), "plan node"); err != nil {
 		return nil, err
 	}
-	// Subqueries of the start filter must not declare a table of this name.
-	const startAlias = "start vertex"
+	startAlias := p.startAlias()
 	filter, err := p.startFilter(ctx, path, start, startAlias)
 	if err != nil {
 		return nil, err
