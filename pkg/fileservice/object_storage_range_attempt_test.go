@@ -876,6 +876,9 @@ func TestBufferedRangeMinioStalledProviderError(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			location := strings.HasPrefix(tc.name, "location")
 			exhausted := strings.HasSuffix(tc.name, "exhausted")
+			readerReady := make(chan struct{})
+			release := sync.OnceFunc(func() { close(readerReady) })
+			defer release()
 			fs, _, _ := newPrefetchRangeFS(t, 0, len(data))
 			clock := newRangeTestClock(fs.server)
 			var waits, calls atomic.Int64
@@ -927,6 +930,7 @@ func TestBufferedRangeMinioStalledProviderError(t *testing.T) {
 				return &http.Response{
 					Request: req, StatusCode: tc.status, Header: header,
 					Body: io.NopCloser(readerFunc(func([]byte) (int, error) {
+						<-readerReady
 						clock.advance(fs.server.rangeRecovery.noBytes)
 						if err := req.Context().Err(); err != nil {
 							return 0, err
@@ -942,7 +946,13 @@ func TestBufferedRangeMinioStalledProviderError(t *testing.T) {
 				require.NoError(t, raw.newClients())
 			}
 			fs.server.raw = raw
-			got := receiveRangeTest(t, startRangeTestRead(t.Context(), fs, 0, int64(len(data))))
+			read := startRangeTestRead(t.Context(), fs, 0, int64(len(data)))
+			if exhausted {
+				// Repeated timeouts can cross the idle deadline before the reader registers.
+				waitRangeReaders(t, fs, 1)
+			}
+			release()
+			got := receiveRangeTest(t, read)
 			if exhausted {
 				if location {
 					require.ErrorIs(t, got.err, errRangeOpenTimeout)
