@@ -15,6 +15,7 @@
 package external
 
 import (
+	"fmt"
 	"math"
 	"math/big"
 	"strconv"
@@ -59,6 +60,7 @@ type columnLoader struct {
 
 	trim, isSet, enumOrSet, isBit, esqlTemporal  bool
 	emptyNumericAsZero, numericPrefix, stageText bool
+	rejectZeroWidth, truncateZeroWidth           bool
 	// staged non-strict temporal text that does not parse is replaced by
 	// zeroText, the column type's zero value
 	stagedTemporalCheck func(string) (any, error)
@@ -208,8 +210,15 @@ func newColumnLoader(key columnLoaderKey, param *ExternalParam) *columnLoader {
 	// rejected instead of silently truncated, matching strict assignment casts
 	// (cast_strict) and MySQL's "Data too long" behavior. LOCAL / non-strict
 	// loads keep the lenient (truncate) behavior.
-	if checkLineStrict(param) && isString && col.Typ.Width > 0 {
+	strict := checkLineStrict(param)
+	if strict && isString && col.Typ.Width > 0 {
 		l.strictWidth = col.Typ.Width
+	}
+	// CSV LOAD enforces a declared zero width even when a staged vector
+	// uses VARCHAR as its physical type.
+	if isString && col.Typ.Width == 0 && key.externType == int32(plan.ExternType_LOAD) && key.format == tree.CSV {
+		l.rejectZeroWidth = strict
+		l.truncateZeroWidth = !strict
 	}
 
 	// roundInteger classifies when integer assignment may use the exact
@@ -361,9 +370,18 @@ func (l *columnLoader) load(vec *vector.Vector, line []csvparser.Field, rowIdx i
 	if l.truncateWidth > 0 {
 		field.Val = truncateLoadDataStringValue(field.Val, l.truncateWidth)
 	}
-	// Uses rune count, like strToStr.
-	if l.strictWidth > 0 && utf8.RuneCountInString(field.Val) > int(l.strictWidth) {
+	// Positive widths use rune count, like strToStr.
+	if (l.rejectZeroWidth && field.Val != "") ||
+		(l.strictWidth > 0 && utf8.RuneCountInString(field.Val) > int(l.strictWidth)) {
 		return moerr.NewInternalErrorf(param.Ctx, "Data too long for column '%s' at row %d", l.colName, rowIdx+1)
+	}
+	if l.truncateZeroWidth && field.Val != "" {
+		if err := appendFieldText(vec, "", mp); err != nil {
+			return err
+		}
+		message := fmt.Sprintf("Data truncated for column '%s' at row %d", l.colName, rowIdx+1)
+		process.AppendWarningBatch(proc, 1, []uint16{moerr.WARN_DATA_TRUNCATED}, []string{message})
+		return nil
 	}
 	if l.stageText {
 		return appendFieldText(vec, field.Val, mp)
