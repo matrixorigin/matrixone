@@ -136,6 +136,9 @@ type Config struct {
 		ReservedWALEntryCount  uint64        `toml:"reserved-WAL-entry-count"`
 		OverallFlushMemControl uint64        `toml:"overall-flush-mem-control"`
 		MetadataCheckInterval  toml.Duration `toml:"metadata-check-interval"`
+
+		// In-process override for embedded tests. Zero keeps the TAE default.
+		EarlyTableFlushCheck time.Duration `toml:"-" json:"-"`
 	}
 
 	GCCfg struct {

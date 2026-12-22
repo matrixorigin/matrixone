@@ -15,6 +15,7 @@
 package aggexec
 
 import (
+	"math/bits"
 	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -164,16 +165,31 @@ func (exec *sumAvgExec[T, A]) bulkFillFloatSingleGroup(groupIndex int, vec *vect
 		count = int64(n)
 	default:
 		nulls := vec.GetNulls().GetBitmap()
-		for i, value := range vals {
-			if nulls.Contains(uint64(i)) {
+		// Walk non-NULL rows in input order. Join fanout often produces
+		// entire words of repeated NULL or non-NULL values.
+		for start := 0; start < n; start += 64 {
+			block := vals[start:min(start+64, n)]
+			valid := ^nulls.Word(uint64(start / 64))
+			valid &= ^uint64(0) >> (64 - len(block))
+			if valid == 0 {
 				continue
 			}
 			if count == 0 {
-				localSum = T(value)
-			} else {
-				localSum += T(value)
+				localSum = T(block[bits.TrailingZeros64(valid)])
+				count++
+				valid &= valid - 1
 			}
-			count++
+			if valid == ^uint64(0) {
+				for _, value := range block {
+					localSum += T(value)
+				}
+				count += 64
+				continue
+			}
+			count += int64(bits.OnesCount64(valid))
+			for ; valid != 0; valid &= valid - 1 {
+				localSum += T(block[bits.TrailingZeros64(valid)])
+			}
 		}
 		if count == 0 {
 			return nil

@@ -142,6 +142,8 @@ func (s *store) newTAEStorage(
 		GlobalMinCount:         s.cfg.Ckp.GlobalMinCount,
 		ReservedWALEntryCount:  s.cfg.Ckp.ReservedWALEntryCount,
 		OverallFlushMemControl: s.cfg.Ckp.OverallFlushMemControl,
+
+		EarlyTableFlushCheck: s.cfg.Ckp.EarlyTableFlushCheck,
 	}
 
 	gcCfg := &options.GCCfg{
