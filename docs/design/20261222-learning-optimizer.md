@@ -67,18 +67,24 @@ same rows.
 
 ### 3.1 Expression signature
 
-For a node, the signature is the hash of:
+For a node, the signature is the hash of two sorted lists:
 
-- the set of base tables in its subtree, each by table id and table version
-  (a DDL that changes the table gives it new signatures);
-- for each base table, its scan filters in canonical form: columns by
-  column seqnum (not position), functions by name and overload, literals by
-  value, the filters sorted;
-- the join conditions inside the subtree, canonicalized the same way,
-  each equality ordered by (table id, seqnum), the set sorted;
-- for an aggregation, its group-by expressions;
-- the node kind: scan, join subtree or aggregation.
+- the multiset of base tables in its subtree, each by table id and table
+  version (a DDL that changes the table gives it new signatures). A self-join
+  lists its table once per occurrence;
+- the set of predicates the subtree applies, in canonical form: columns by
+  table occurrence and column seqnum (not position), functions by name and
+  overload, literals by value, the arguments of `=`, `AND` and `OR` sorted.
+  Scan filters, FILTER nodes and the conditions of INNER joins are all
+  predicates on the product of the tables, and are listed the same way. The
+  conditions of other joins are tagged with the join type, since moving them
+  changes the rows;
+- for an aggregation, its group-by expressions and the node kind.
 
+Treating scan filters and inner join conditions alike makes the signature
+independent of where the planner put a predicate: a filter still above the
+join while statistics are first computed, pushed into the scan later, or
+turned into a join condition by equality deduction, names the same rows.
 Two plans that join the same tables under the same conditions and filters,
 in any order, give the same signature for the same set of rows. A subtree
 that join ordering only considers, and never executes, gets a signature too,
@@ -301,9 +307,7 @@ slower on the first run of each query.
    table function lists entries. This measures how many errors real workloads
    have and what recording costs, without changing any plan.
 2. **Apply corrections** for scans, joins and aggregations, with EXPLAIN
-   marking. Benchmark: run graphbench, JOB and TPC-H twice on one server and
-   compare the second runs with feedback against without. Target: bi-11 gets
-   the correct build side on its second run.
+   marking. Passes the test cases of section 10.
 3. **Persistence** in `mo_catalog.mo_plan_feedback`, with loading, periodic
    reload, invalidation and size limits. Upgrade adds the table to existing
    accounts.
@@ -313,7 +317,56 @@ slower on the first run of each query.
    literals that were never executed. This overlaps with planned base
    statistics; whichever comes first, the other uses it.
 
-## 10. Open questions
+## 10. Test cases
+
+Every phase is judged on queries whose bad plan is caused by an estimate the
+first execution measures. The first is LDBC BI 11 at SF10, country India,
+2012-09-28 to 2013-01-10: a triangle count over three copies of one CTE,
+persons of a country joined with their friendships in a date range.
+
+First run, estimates against the rows the execution saw (option 1 and 2 of
+the BI 11 planner fixes applied):
+
+- `Country.name = 'India'` through `City` to `Person`: 619 against 10,048
+  persons (skew: no most-common-values statistics);
+- `Person_knows_Person.creationDate` in range: 5.9% against 26.7% of rows
+  (block zone maps overlap, the histogram is uniform);
+- one CTE copy, persons ⋈ friendships ⋈ persons: 1,945 against 143,080;
+- two CTE copies joined on the middle person: 310 against 2.3 million.
+
+The plan builds the hash table of the top join on the 2.3-million-row input,
+and the estimates keep the query on one core (TP).
+
+The test, run in one server process:
+
+1. Run BI 11 once with `plan_feedback = on` and an empty cache. The plan and
+   time match `plan_feedback = off`. The four nodes above are recorded:
+   each misses by at least 4×.
+2. Run it again. EXPLAIN shows those nodes as learned, each within 2× of the
+   first run's actual rows; nodes that were already right are unchanged.
+3. The second plan builds on the smaller input of the top join and is not
+   TP. It is faster than the first run, and its result is the same.
+4. Run BI 11 with other parameters (country China). Its scan of `Country` has
+   another literal and finds no correction. Its plan is the first run's plan,
+   until phase 4.
+5. Run a query that joins the same tables with the same predicates in another
+   written order. It finds the same corrections: the signatures do not depend
+   on join order or on where a predicate is written.
+
+Unit tests cover the signature (join order, predicate placement, equality
+deduction, self-joins, other join types), the recording filter (thresholds,
+early-terminated nodes, runtime-filtered scans, DML), and the bounds applied
+to a correction.
+
+The same check runs over graphbench, JOB and TPC-H, each query twice: no
+second run may be slower than the first beyond noise, and its result must be
+the same.
+
+A prototype of the signature, the in-memory cache and its use in
+`calcScanStats` and `ReCalcNodeStats` (no persistence, no session variable,
+always on) is on branch `fengttt:proto-plan-feedback` for this test.
+
+## 11. Open questions
 
 - Partially executed nodes: which operators can stop early besides LIMIT, a
   join with an empty build side and a short-circuited SEMI/ANTI? The compile
