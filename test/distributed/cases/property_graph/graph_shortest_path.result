@@ -243,6 +243,18 @@ select * from graph_table(g_narrow match p = any shortest (x is na)-[is e]->*(y)
 1  ¦  2  ¦  1  𝄀
 1  ¦  2147483647  ¦  2  𝄀
 1  ¦  2147483648  ¦  2
+select * from graph_table(net match p = any shortest (a where exists (select 1 from node as `start vertex` where a.id = 1))->*(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
+➤ src[-5,64,0]  ¦  dst[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+1  ¦  1  ¦  0  𝄀
+1  ¦  2  ¦  1  𝄀
+1  ¦  3  ¦  2  𝄀
+1  ¦  4  ¦  3
+select * from graph_table(net match p = any shortest (a where exists (with `start vertex` as (select 1 as id) select 1 from `start vertex` where a.id = `start vertex`.id))->*(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
+➤ src[-5,64,0]  ¦  dst[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+1  ¦  1  ¦  0  𝄀
+1  ¦  2  ¦  1  𝄀
+1  ¦  3  ¦  2  𝄀
+1  ¦  4  ¦  3
 set @old_cte_max_recursion_depth = @@session.cte_max_recursion_depth;
 set session cte_max_recursion_depth = 1;
 select * from graph_table(net match p = any shortest (a where a.id in (1, 7))->*(b) columns (a.id as src, b.id as dst, path_length(p) as hops)) order by src, dst;
