@@ -109,10 +109,16 @@ all: init usearch xxhash jemalloc pbitmap onnxruntime tinycc
 
 # Everything below waits on init, so a missing tool is reported here, before any
 # parallel job starts and buries the error in its output. Only the tools of the
-# artifacts still to be built are required: an install/ restored from a cache or
-# another worktree needs none of them.
+# requested libraries that Make is going to build are required: an install/
+# restored from a cache or another worktree needs none of them.
 # $(CXX) counts only when it was set: otherwise CMake looks for these itself.
 CXX_CANDIDATES=$(if $(filter default undefined,$(origin CXX)),c++ g++ clang++,$(firstword $(CXX)))
+# The prerequisites that make Make rebuild a library, for its rule and the check.
+USEARCH_DEPS=install/include/fp16.h install/include/stringzilla/stringzilla.h
+PBITMAP_DEPS=$(PBITMAP_TAR)
+TINYCC_DEPS=$(TINYCC_TAR) tinycc-xcall.patch
+# $(call requested,names): not empty if this run was asked for one of the names.
+requested=$(filter all check-tools $(1),$(or $(MAKECMDGOALS),all))
 check-tools:
 	@missing=; brew=; apt=; \
 	have() { for c in "$$@"; do command -v "$$c" >/dev/null 2>&1 && return 0; done; return 1; }; \
@@ -123,14 +129,21 @@ check-tools:
 	}; \
 	need() { have "$$1" || add "$$1" "$${2-$$1}" "$${3-$$1}"; }; \
 	need_cc() { need "$(firstword $(CC))" "" build-essential; }; \
-	if [ ! -e install/include/usearch.h ]; then \
+	builds() { \
+		[ -n "$$1" ] || return 1; \
+		lib=$$2; shift 2; [ -e "$$lib" ] || return 0; \
+		for dep in "$$@"; do [ -e "$$dep" ] && [ ! "$$dep" -nt "$$lib" ] || return 0; done; \
+		return 1; \
+	}; \
+	if builds "$(call requested,usearch install/include/usearch.h)" install/include/usearch.h $(USEARCH_DEPS); then \
 		need cmake; need_cc; \
 		have $(CXX_CANDIDATES) || add "$(firstword $(CXX_CANDIDATES))" "" build-essential; \
 	fi; \
-	if [ ! -e install/lib/libjemalloc.a ]; then need bzip2; need shasum perl perl; need_cc; fi; \
-	if [ ! -e install/lib/$(TINYCC_LIB) ]; then need patch; need shasum perl perl; need_cc; fi; \
-	if [ ! -e install/lib/libpbitmap.a ]; then need_cc; fi; \
-	if [ ! -e "install/lib/$(ONNX_LIB)" ] && [ ! -r "$(ONNX_PREBUILT_DIR)/$(ONNX_LIB)" ]; then \
+	if builds "$(call requested,jemalloc install/lib/libjemalloc.a)" install/lib/libjemalloc.a; then need bzip2; need shasum perl perl; need_cc; fi; \
+	if builds "$(call requested,tinycc install/lib/$(TINYCC_LIB))" install/lib/$(TINYCC_LIB) $(TINYCC_DEPS); then need patch; need shasum perl perl; need_cc; fi; \
+	if builds "$(call requested,pbitmap install/lib/libpbitmap.a)" install/lib/libpbitmap.a $(PBITMAP_DEPS); then need_cc; fi; \
+	if [ -n "$(call requested,onnxruntime)" ] && [ ! -r "$(ONNX_PREBUILT_DIR)/$(ONNX_LIB)" ] && \
+		! echo "$(ONNX_SHA256)  install/lib/$(ONNX_LIB)" | { sha256sum -c - || shasum -a 256 -c -; } >/dev/null 2>&1; then \
 		need "$${MO_DOWNLOAD_CURL_BIN:-curl}" curl curl; \
 	fi; \
 	[ -n "$$missing" ] || exit 0; \
@@ -183,7 +196,7 @@ ifeq ($(UNAME_S),linux)
 	USEARCH_CMAKE_FLAG += -DUSEARCH_USE_OPENMP=1
 endif
 
-install/include/usearch.h: install/include/fp16.h install/include/stringzilla/stringzilla.h | init
+install/include/usearch.h: $(USEARCH_DEPS) | init
 	rm -rf $(USEARCH_DIR)
 	mkdir -p $(USEARCH_DIR)
 	tar zxf $(USEARCH_TAR) -C $(USEARCH_DIR) --strip-components=1
@@ -222,7 +235,7 @@ endif
 # -march=armv8-a on arm64.
 pbitmap: install/lib/libpbitmap.a
 
-install/lib/libpbitmap.a: $(PBITMAP_TAR) | init
+install/lib/libpbitmap.a: $(PBITMAP_DEPS) | init
 	rm -rf $(PBITMAP_DIR)
 	mkdir -p $(PBITMAP_DIR)
 	tar xzf $(PBITMAP_TAR) -C $(PBITMAP_DIR) --strip-components=1
@@ -258,7 +271,7 @@ TINYCC_LIB=libtcc.so
 endif
 tinycc: install/lib/$(TINYCC_LIB)
 
-install/lib/$(TINYCC_LIB): $(TINYCC_TAR) tinycc-xcall.patch | init
+install/lib/$(TINYCC_LIB): $(TINYCC_DEPS) | init
 	@actual="$$(shasum -a 256 $(TINYCC_TAR) | awk '{print $$1}')"; \
 	if [ "$$actual" != "$(TINYCC_SHA256)" ]; then \
 		echo "tinycc tarball checksum mismatch: $$actual" >&2; \
