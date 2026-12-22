@@ -476,6 +476,7 @@ func newPauseRestartExecutor(t *testing.T) *CDCTaskExecutor {
 	exec := newCancelDrainExecutor(t)
 	exec.spec.Accounts = []*task.Account{{Id: 1}}
 	exec.ie = &captureCDCExecutor{}
+	bindOwnedCatalogTest(exec, exec.ie)
 	exec.startFunc = func(context.Context) error {
 		return exec.stateMachine.Transition(TransitionStartSuccess)
 	}

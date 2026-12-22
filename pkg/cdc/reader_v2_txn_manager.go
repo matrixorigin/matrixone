@@ -136,11 +136,14 @@ func (tm *TransactionManager) BeginTransaction(ctx context.Context, fromTs, toTs
 	return nil
 }
 
-// CommitTransaction commits the current transaction
-// Key steps (ORDER MATTERS):
-// 1. Send COMMIT to sinker
-// 2. Update watermark (persistent proof)
-// 3. Mark tracker as committed (memory state)
+// bufferProgress is shared by committed transactions and rounds without a
+// transaction. A successful buffer operation is not a durable checkpoint.
+func (tm *TransactionManager) bufferProgress(ctx context.Context, end *types.TS) error {
+	return tm.watermarkUpdater.UpdateWatermarkOnly(ctx, tm.watermarkKey, end)
+}
+
+// CommitTransaction consumes the transaction once the sink confirms COMMIT.
+// A subsequent checkpoint failure cannot be repaired with ROLLBACK.
 func (tm *TransactionManager) CommitTransaction(ctx context.Context) error {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
@@ -193,29 +196,16 @@ func (tm *TransactionManager) CommitTransaction(ctx context.Context) error {
 		return err
 	}
 
-	// Step 2: Update watermark (persistent proof of success)
-	// This MUST happen BEFORE marking tracker as committed
-	if err := tm.watermarkUpdater.UpdateWatermarkOnly(
-		ctx,
-		tm.watermarkKey,
-		&toTs,
-	); err != nil {
-		logutil.Error(
-			"cdc.txn_manager.update_watermark_failed",
-			zap.String("task-id", tm.taskId),
-			zap.Uint64("account-id", tm.accountId),
-			zap.String("db", tm.dbName),
-			zap.String("table", tm.tableName),
-			zap.String("to-ts", toTs.ToString()),
-			zap.Error(err),
-		)
-		// Note: UpdateWatermarkOnly always returns nil (eventual consistency)
-		// But we log it anyway for monitoring
+	tracker := tm.tracker
+	tm.tracker = nil
+	tracker.MarkCommit()
+	if err := tm.bufferProgress(ctx, &toTs); err != nil {
+		if fromTs.IsEmpty() {
+			return &snapshotCommitError{cause: err, end: toTs}
+		}
+		return err
 	}
-
-	// Step 3: Mark tracker as committed (memory state sync)
-	tm.tracker.MarkCommit()
-	tm.tracker.MarkWatermarkUpdated()
+	tracker.MarkWatermarkUpdated()
 
 	logutil.Debug(
 		"cdc.txn_manager.commit_success",
@@ -225,9 +215,6 @@ func (tm *TransactionManager) CommitTransaction(ctx context.Context) error {
 		zap.String("table", tm.tableName),
 		zap.String("to-ts", toTs.ToString()),
 	)
-
-	// Release the completed tracker after publishing the checkpoint.
-	tm.tracker = nil
 
 	return nil
 }

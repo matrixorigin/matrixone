@@ -440,6 +440,11 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 			s.cancelRun()
 			return
 		case <-s.tick.C:
+			// A ready tick can win the select after cancellation. Do not admit another round.
+			if streamCtx.Err() != nil {
+				s.cancelRun()
+				return
+			}
 			logutil.Debug(
 				"cdc.table_stream.tick",
 				zap.String("table", s.tableInfo.String()),

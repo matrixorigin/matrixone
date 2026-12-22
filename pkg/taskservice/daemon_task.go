@@ -852,7 +852,7 @@ func (r *taskRunner) startDaemonTaskWorker() error {
 	if err := r.stopper.RunNamedTask("handle-daemon-tasks", r.handleTask); err != nil {
 		return err
 	}
-	if err := r.stopper.RunNamedTask("daemon-tasks-heartbeat", r.sendHeartbeat); err != nil {
+	if err := r.daemonHeartbeat.RunNamedTask("daemon-tasks-heartbeat", r.sendHeartbeat); err != nil {
 		return err
 	}
 	return nil

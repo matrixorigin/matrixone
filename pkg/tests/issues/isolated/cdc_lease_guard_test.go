@@ -23,6 +23,7 @@ import (
 	"time"
 
 	mysqlDriver "github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -310,6 +311,34 @@ func TestOwnedCDCTaskLeaseGuardsCatalog(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
 	owner.Status = task.TaskStatus_RestartRequested
+	// A delayed RESTART from CN1 must not erase a diagnostic recorded after
+	// CN2 took ownership, even when both see the same restart admission.
+	rows[0] = waitTask(owner.Status, owner.Runner)
+	const marker = "N:unconfirmed snapshot commit"
+	result, err = first.RawService().(cnservice.Service).GetSQLExecutor().Exec(ctx,
+		"insert into mo_catalog.mo_cdc_watermark values(0, '"+taskID+"', 'db', 't', '0-0', '"+marker+"')", executor.Options{}.WithAccountID(0))
+	require.NoError(t, err)
+	result.Close()
+	clearErrors := func(c context.Context, tx taskservice.SqlExecutor) error {
+		if err := setState("restarting")(c, tx); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(c, cdc.CDCSQLBuilder.ClearTaskTableErrorsSQL(0, taskID))
+		return err
+	}
+	checkMarker := func(want string) {
+		t.Helper()
+		var got string
+		require.NoError(t, db.QueryRowContext(ctx, "select err_msg from mo_catalog.mo_cdc_watermark where account_id=0 and task_id=? and db_name='db' and table_name='t'", taskID).Scan(&got))
+		require.Equal(t, want, got)
+	}
+	stale := owner
+	stale.Runner = first.ServiceID()
+	keepRestart := taskservice.CDCTaskTransition{Status: owner.Status}
+	require.ErrorAs(t, ts.UpdateOwnedCDCTask(ctx, stale, keepRestart, clearErrors), &mismatch)
+	checkMarker(marker)
+	require.NoError(t, ts.UpdateOwnedCDCTask(ctx, owner, keepRestart, clearErrors))
+	checkMarker("")
 	started := time.Now().Truncate(time.Second)
 	require.NoError(t, ts.UpdateOwnedCDCTask(ctx, owner,
 		taskservice.CDCTaskTransition{Status: task.TaskStatus_Running, StartedAt: started}, setState("running")))
