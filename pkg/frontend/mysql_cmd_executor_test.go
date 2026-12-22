@@ -2515,6 +2515,20 @@ func TestRefreshStatementScopedSessionInfo(t *testing.T) {
 	require.True(t, proc.Base.SessionInfo.MatrixOneNativeMode)
 }
 
+func TestRefreshStatementDatabase(t *testing.T) {
+	ctx := defines.AttachAccountId(context.TODO(), catalog.System_Account)
+	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
+	ses := NewSession(ctx, "", &internalProtocol{}, nil)
+	defer ses.Close()
+	proc := &process.Process{Base: &process.BaseProcess{}}
+
+	for _, db := range []string{"", "db1", "db2", ""} {
+		ses.SetDatabaseName(db)
+		refreshStatementScopedSessionInfo(ses, proc)
+		require.Equal(t, db, proc.GetSessionInfo().GetDatabase())
+	}
+}
+
 func TestRefreshStatementRoleIdentity(t *testing.T) {
 	ctx := defines.AttachAccountId(context.TODO(), catalog.System_Account)
 	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))

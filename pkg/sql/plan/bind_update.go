@@ -236,7 +236,6 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 
 		tableDef := dmlCtx.tableDefs[i]
 		colOffsets[i] = int32(len(selectList))
-		useColInPartExpr := make(map[string]bool)
 
 		// append  table.* to project list
 		for _, col := range tableDef.Cols {
@@ -284,12 +283,6 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 					continue
 				}
 				return 0, moerr.NewGeneratedColumnValue(builder.compCtx.GetContext(), colName, tableDef.Name)
-			}
-
-			if !dmlCtx.updatePartCol[i] {
-				if _, ok := useColInPartExpr[colName]; ok {
-					dmlCtx.updatePartCol[i] = true
-				}
 			}
 
 			for _, colDef := range tableDef.Cols {
@@ -610,6 +603,20 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 			}
 		}
 
+		// Moving a row also moves its partition-local index entries, even
+		// when the indexed values themselves are unchanged.
+		for _, ordinal := range partitionColumns(tableDef) {
+			if ordinal < 0 || int(ordinal) >= len(tableDef.Cols) {
+				return 0, moerr.NewInternalErrorf(builder.GetContext(), "invalid UPDATE partition column %d", ordinal)
+			}
+			if _, changed := newColName2Idx[alias+"."+tableDef.Cols[ordinal].Name]; changed {
+				dmlCtx.updatePartCol[i] = true
+				if len(tableDef.Indexes) > 0 {
+					updatePkOrUk = true
+				}
+			}
+		}
+
 		idxNeedUpdate[i] = make([]bool, len(tableDef.Indexes))
 
 		for j, idxDef := range tableDef.Indexes {
@@ -878,7 +885,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 		alias := dmlCtx.aliases[i]
 
 		for j, idxDef := range tableDef.Indexes {
-			if !pkNeedUpdate[i] && !idxNeedUpdate[i][j] {
+			if !pkNeedUpdate[i] && !idxNeedUpdate[i][j] && !dmlCtx.updatePartCol[i] {
 				continue
 			}
 
@@ -1079,10 +1086,34 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 			})
 		}
 
+		// InsertCols describes the new image. Retain the old routing inputs
+		// separately only when a key change can move the row.
+		var oldPartitionCols []plan.ColRef
+		if dmlCtx.updatePartCol[i] {
+			positions := partitionColumns(tableDef)
+			oldPartitionCols = make([]plan.ColRef, 0, len(positions))
+			for _, ordinal := range positions {
+				name := alias + "." + tableDef.Cols[ordinal].Name
+				pos := finalColName2Idx[name]
+				if name == alias+"."+tableDef.Pkey.PkeyColName {
+					pos = oldPkPos
+				} else if _, changed := newColName2Idx[name]; changed {
+					old, ok := oldColName2Idx[name]
+					if !ok {
+						return 0, moerr.NewInternalErrorf(builder.GetContext(), "UPDATE cannot locate old partition column %s", name)
+					}
+					pos = int32(len(finalProjList))
+					finalProjList = append(finalProjList, GetColExpr(selectNode.ProjectList[old].Typ, selectNodeTag, old))
+				}
+				oldPartitionCols = append(oldPartitionCols, plan.ColRef{RelPos: finalProjTag, ColPos: pos})
+			}
+		}
+
 		updateCtxList = append(updateCtxList, &plan.UpdateCtx{
-			ObjRef:     dmlCtx.objRefs[i],
-			TableDef:   tableDef,
-			InsertCols: insertCols,
+			ObjRef:        dmlCtx.objRefs[i],
+			TableDef:      tableDef,
+			InsertCols:    insertCols,
+			PartitionCols: oldPartitionCols,
 			DeleteCols: []plan.ColRef{
 				{
 					RelPos: finalProjTag,
@@ -1116,7 +1147,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 		}
 
 		for j, idxNode := range idxScanNodes[i] {
-			if !pkNeedUpdate[i] && !idxNeedUpdate[i][j] {
+			if !pkNeedUpdate[i] && !idxNeedUpdate[i][j] && !dmlCtx.updatePartCol[i] {
 				continue
 			}
 
