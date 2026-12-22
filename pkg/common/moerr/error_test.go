@@ -100,6 +100,13 @@ func TestNew_MyErrorCode(t *testing.T) {
 	)
 }
 
+func TestCheckRecursiveLevelUsesMySQLCTELimitCode(t *testing.T) {
+	err := NewCheckRecursiveLevel(context.Background())
+	require.Equal(t, ErrCheckRecursiveLevel, err.ErrorCode())
+	require.Equal(t, ER_CTE_MAX_RECURSION_DEPTH, err.MySQLCode())
+	require.Equal(t, MySQLDefaultSqlState, err.SqlState())
+}
+
 func TestFKRowIsReferencedMySQLError(t *testing.T) {
 	err := NewErrFKRowIsReferenced(context.Background())
 	require.Equal(t, ErrFKRowIsReferenced, err.ErrorCode())
