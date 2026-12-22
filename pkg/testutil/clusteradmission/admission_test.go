@@ -423,3 +423,53 @@ func startAdmissionHolder(t *testing.T, path string, slots int) {
 		return err == nil
 	}, 15*time.Second, 5*time.Millisecond, "admission helper did not become ready")
 }
+
+func TestCoverageAdmissionEvents(t *testing.T) {
+	for _, slots := range []int{1, 2} {
+		t.Run(strconv.Itoa(slots), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "cluster.lock")
+			owner := newManagerWithSlots(path, time.Millisecond, slots)
+			other := newManagerWithSlots(path, time.Millisecond, slots)
+			var events []string
+			owner.report = func(event string) { events = append(events, event) }
+			first, err := owner.acquire(context.Background())
+			require.NoError(t, err)
+			defer first.Release()
+			second, err := owner.acquire(context.Background())
+			require.NoError(t, err)
+			defer second.Release()
+			require.NoError(t, first.Release())
+			require.Equal(t, []string{"held"}, events)
+
+			// Cancel on the first contention event instead of relying on a timer.
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			other.report = func(event string) {
+				events = append(events, event)
+				if event == "waiting" {
+					cancel()
+				}
+			}
+			_, err = other.acquireRunnerExclusive(ctx)
+			require.ErrorIs(t, err, context.Canceled)
+			require.NoError(t, second.Release())
+			require.Equal(t, []string{"held", "waiting", "idle", "idle"}, events)
+
+			blocker, err := owner.acquireRunnerExclusive(context.Background())
+			require.NoError(t, err)
+			defer blocker.Release()
+			other.report = func(event string) {
+				events = append(events, event)
+				if event == "waiting" {
+					require.NoError(t, blocker.Release())
+				}
+			}
+			ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			next, err := other.acquire(ctx)
+			require.NoError(t, err)
+			require.NoError(t, next.Release())
+			require.Equal(t, []string{"held", "waiting", "idle", "held", "idle"}, events[4:])
+		})
+	}
+}

@@ -45,6 +45,17 @@ var processAdmission = newManagerWithSlots(
 	admissionSlotsFromEnv(),
 )
 
+func init() {
+	// Only the process-wide manager uses the runner's shared lock.
+	if os.Getenv("MO_COVERAGE_ADMISSION_EVENTS") == "1" {
+		// Write an exact go test output record. A missing record falls
+		// back to the ordinary package deadline.
+		processAdmission.report = func(state string) {
+			_, _ = os.Stdout.WriteString("MO_CLUSTER_ADMISSION " + state + "\n")
+		}
+	}
+}
+
 func admissionSlotsFromEnv() int {
 	value := os.Getenv(admissionSlotsEnv)
 	if value == "" {
@@ -110,6 +121,8 @@ type manager struct {
 	exclusiveFixture bool
 	cleanupPending   bool
 	closeFn          func(*flock.Flock) error
+	report           func(string)
+	waiting          bool
 }
 
 func newManager(path string, delay time.Duration) *manager {
@@ -165,6 +178,15 @@ func (m *manager) acquireRunnerExclusive(ctx context.Context) (*Lease, error) {
 	return m.acquireFixture(ctx, true)
 }
 
+// Only emit a wait on actual contention. The same attempt may wait for the
+// exclusive intent and then the guard. All transitions run under m.mu.
+func (m *manager) reportWait() {
+	if m.report != nil && !m.waiting {
+		m.waiting = true
+		m.report("waiting")
+	}
+}
+
 func (m *manager) acquireFixture(ctx context.Context, exclusive bool) (*Lease, error) {
 	if ctx == nil {
 		return nil, moerr.NewInvalidInputNoCtx("cluster admission requires a context")
@@ -204,7 +226,13 @@ func (m *manager) acquireFixture(ctx context.Context, exclusive bool) (*Lease, e
 	}
 	if err == nil {
 		m.exclusiveFixture = exclusive
+		if m.report != nil {
+			m.report("held")
+		}
+	} else if m.waiting {
+		m.report("idle")
 	}
+	m.waiting = false
 	return lease, err
 }
 
@@ -260,6 +288,7 @@ func (m *manager) acquireExclusiveGuard(ctx context.Context) (*Lease, error) {
 				err,
 			)
 		}
+		m.reportWait()
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -280,6 +309,7 @@ func (m *manager) acquireSlot(ctx context.Context) (*Lease, error) {
 			return nil, err
 		}
 		if pending {
+			m.reportWait()
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -334,6 +364,7 @@ func (m *manager) acquireSlot(ctx context.Context) (*Lease, error) {
 				err,
 			)
 		}
+		m.reportWait()
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -391,6 +422,9 @@ func (m *manager) finishRelease() error {
 	m.exclusiveFixture = false
 	m.generation++
 	m.cleanupPending = false
+	if m.report != nil {
+		m.report("idle")
+	}
 	return nil
 }
 
@@ -417,6 +451,7 @@ func (m *manager) acquireExclusiveIntent(ctx context.Context) (*os.File, error) 
 		if !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EACCES) {
 			return nil, errors.Join(moerr.NewInternalErrorNoCtxf("acquire exclusive test cluster intent %s", path), err, file.Close())
 		}
+		m.reportWait()
 		select {
 		case <-ctx.Done():
 			return nil, errors.Join(ctx.Err(), file.Close())
