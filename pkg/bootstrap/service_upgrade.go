@@ -85,7 +85,7 @@ type newerCatalogError struct{ error }
 func checkReadyCatalog(current, target versions.Version) error {
 	if current.IsReady() && (versions.Compare(current.Version, target.Version) > 0 ||
 		(current.Version == target.Version && current.VersionOffset > target.VersionOffset)) {
-		return &newerCatalogError{fmt.Errorf("cannot start CN for catalog %s offset %d on newer catalog %s offset %d",
+		return &newerCatalogError{moerr.NewInvalidStateNoCtxf("cannot start CN for catalog %s offset %d on newer catalog %s offset %d",
 			target.Version, target.VersionOffset, current.Version, current.VersionOffset)}
 	}
 	return nil
@@ -137,6 +137,7 @@ func (s *service) checkStartupCatalog(ctx context.Context) error {
 			if s.upgrade.repairReadyTenants {
 				for _, id := range ids {
 					if err := v4_0_6.RepairTenantInformationSchema(txn, uint32(id)); err != nil {
+						s.logger.Error("failed to repair tenant information_schema", zap.Int32("tenant", id), zap.Error(err))
 						return err
 					}
 				}

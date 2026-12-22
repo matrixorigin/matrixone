@@ -285,7 +285,7 @@ func RepairTenantInformationSchema(txn executor.TxnExecutor, id uint32) error {
 	for _, entry := range tenantUpgEntries {
 		if entry.Schema == sysview.InformationDBConst {
 			if err := entry.Upgrade(txn, id); err != nil {
-				return fmt.Errorf("repair information_schema for tenant %d: %w", id, err)
+				return err
 			}
 		}
 	}
