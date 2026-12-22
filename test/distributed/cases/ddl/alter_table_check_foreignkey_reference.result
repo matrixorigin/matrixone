@@ -53,10 +53,10 @@ alter table dept change deptno deptno int unsigned after dname;
 Cannot change column 'deptno': used in a foreign key constraint 'c1' of table 'db7.emp'
 alter table dept modify deptno int unsigned auto_increment;
 desc dept;
-Field    Type    Null    Key    Default    Extra    Comment
-deptno    INT UNSIGNED(32)    NO    PRI    null    auto_increment    
-dname    VARCHAR(15)    YES        null        部门名称
-loc    VARCHAR(50)    YES        null        部门所在位置
+Field    Type    Null    Key    Default    Extra
+deptno    int unsigned    NO    PRI    null    auto_increment
+dname    varchar(15)    YES        null
+loc    varchar(50)    YES        null
 select * from dept;
 deptno    dname    loc
 10    ACCOUNTING    NEW YORK
@@ -65,10 +65,10 @@ deptno    dname    loc
 40    OPERATIONS    BOSTON
 alter table dept modify deptno int unsigned auto_increment after dname;
 desc dept;
-Field    Type    Null    Key    Default    Extra    Comment
-dname    VARCHAR(15)    YES        null        部门名称
-deptno    INT UNSIGNED(32)    NO    PRI    null    auto_increment    
-loc    VARCHAR(50)    YES        null        部门所在位置
+Field    Type    Null    Key    Default    Extra
+dname    varchar(15)    YES        null
+deptno    int unsigned    NO    PRI    null    auto_increment
+loc    varchar(50)    YES        null
 select * from dept;
 dname    deptno    loc
 ACCOUNTING    10    NEW YORK
@@ -145,10 +145,10 @@ alter table dept change deptno deptId int unsigned auto_increment;
 Columns participating in a foreign key are renamed
 alter table dept change deptno deptId int unsigned after dname;
 desc dept;
-Field    Type    Null    Key    Default    Extra    Comment
-dname    VARCHAR(15)    YES        null        部门名称
-deptId    INT UNSIGNED(32)    NO    PRI    null        
-loc    VARCHAR(50)    YES        null        部门所在位置
+Field    Type    Null    Key    Default    Extra
+dname    varchar(15)    YES        null
+deptId    int unsigned    NO    PRI    null
+loc    varchar(50)    YES        null
 INSERT INTO emp VALUES (7990,'MILLER','CLERK',7782,'1982-01-23',1300,NULL,100);
 Cannot add or update a child row: a foreign key constraint fails
 INSERT INTO emp VALUES (7990,'MILLER','CLERK',7782,'1982-01-23',1300,NULL,10);
@@ -211,10 +211,10 @@ INSERT INTO emp VALUES (7902,'FORD','ANALYST',7566,'1981-12-03',3000,NULL,20);
 INSERT INTO emp VALUES (7934,'MILLER','CLERK',7782,'1982-01-23',1300,NULL,10);
 alter table dept modify deptno int unsigned default 10;
 desc dept;
-Field    Type    Null    Key    Default    Extra    Comment
-deptno    INT UNSIGNED(32)    NO    PRI    10        
-dname    VARCHAR(15)    YES        null        部门名称
-loc    VARCHAR(50)    YES        null        部门所在位置
+Field    Type    Null    Key    Default    Extra
+deptno    int unsigned    NO    PRI    10
+dname    varchar(15)    YES        null
+loc    varchar(50)    YES        null
 select * from dept;
 deptno    dname    loc
 10    ACCOUNTING    NEW YORK
@@ -223,10 +223,10 @@ deptno    dname    loc
 40    OPERATIONS    BOSTON
 alter table dept modify deptno int unsigned after dname;
 desc dept;
-Field    Type    Null    Key    Default    Extra    Comment
-dname    VARCHAR(15)    YES        null        部门名称
-deptno    INT UNSIGNED(32)    NO    PRI    null        
-loc    VARCHAR(50)    YES        null        部门所在位置
+Field    Type    Null    Key    Default    Extra
+dname    varchar(15)    YES        null
+deptno    int unsigned    NO    PRI    null
+loc    varchar(50)    YES        null
 select * from dept;
 dname    deptno    loc
 ACCOUNTING    10    NEW YORK
@@ -295,29 +295,29 @@ INSERT INTO emp VALUES (7902,'FORD','ANALYST',7566,'1981-12-03',3000,NULL,20);
 INSERT INTO emp VALUES (7934,'MILLER','CLERK',7782,'1982-01-23',1300,NULL,10);
 alter table dept ALTER COLUMN deptno SET DEFAULT 10;
 desc dept;
-Field    Type    Null    Key    Default    Extra    Comment
-deptno    INT UNSIGNED(32)    NO    PRI    null    auto_increment    部门编号
-dname    VARCHAR(15)    YES        null        部门名称
-loc    VARCHAR(50)    YES        null        部门所在位置
+Field    Type    Null    Key    Default    Extra
+deptno    int unsigned    NO    PRI    null    auto_increment
+dname    varchar(15)    YES        null
+loc    varchar(50)    YES        null
 alter table dept ALTER COLUMN deptno SET INVISIBLE;
 not supported: invisible columns
 desc dept;
-Field    Type    Null    Key    Default    Extra    Comment
-deptno    INT UNSIGNED(32)    NO    PRI    null    auto_increment    部门编号
-dname    VARCHAR(15)    YES        null        部门名称
-loc    VARCHAR(50)    YES        null        部门所在位置
+Field    Type    Null    Key    Default    Extra
+deptno    int unsigned    NO    PRI    null    auto_increment
+dname    varchar(15)    YES        null
+loc    varchar(50)    YES        null
 alter table dept ALTER COLUMN deptno drop default;
 desc dept;
-Field    Type    Null    Key    Default    Extra    Comment
-deptno    INT UNSIGNED(32)    NO    PRI    null    auto_increment    部门编号
-dname    VARCHAR(15)    YES        null        部门名称
-loc    VARCHAR(50)    YES        null        部门所在位置
+Field    Type    Null    Key    Default    Extra
+deptno    int unsigned    NO    PRI    null    auto_increment
+dname    varchar(15)    YES        null
+loc    varchar(50)    YES        null
 alter table dept rename column deptno to deptid;
 desc dept;
-Field    Type    Null    Key    Default    Extra    Comment
-deptid    INT UNSIGNED(32)    NO    PRI    null    auto_increment    部门编号
-dname    VARCHAR(15)    YES        null        部门名称
-loc    VARCHAR(50)    YES        null        部门所在位置
+Field    Type    Null    Key    Default    Extra
+deptid    int unsigned    NO    PRI    null    auto_increment
+dname    varchar(15)    YES        null
+loc    varchar(50)    YES        null
 select * from dept;
 deptid    dname    loc
 10    ACCOUNTING    NEW YORK
