@@ -49,6 +49,12 @@ select id, (if(concat(e, '') = '1', length(e), 1), 0) < (select length(t.e), 1) 
        (case when concat(s, '') = 'b' then length(s) else 1 end, 0) < (select length(t.s), 1) as branch_set
 from t order by id;
 
+-- Filters and window keys can use the ordinal of a bare column.
+select id, (length(e), 2) < (select count(*), 1 from t u where u.e = 1) as filter_number,
+       (length(e), 0) < (select count(*), 1 from t u where u.e = '9') as filter_text,
+       (length(e), row_number() over (order by e, id)) < (select 1, 4) as window_order
+from t order by id;
+
 -- A volatile sibling still prevents repeated evaluation.
 select (concat(e, rand()), id) < (select '9', 2) from t;
 drop database issue_35514_row_compare;

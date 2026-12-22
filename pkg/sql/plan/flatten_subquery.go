@@ -1970,6 +1970,11 @@ func readsEnumSetOrdinalAsText(expr *plan.Expr, numericConsumer bool) bool {
 			return readsEnumSetOrdinalAsText(item, false)
 		})
 	}
+	if dependent := expr.GetDependent(); dependent != nil {
+		return slices.ContainsFunc(dependent.Inputs, readsEnumSetOrdinalAsTextInValue) ||
+			slices.ContainsFunc(dependent.Lhs, readsEnumSetOrdinalAsTextInValue) ||
+			predicateReadsEnumSetOrdinalAsText(dependent.Comparison)
+	}
 	fn := expr.GetF()
 	if fn == nil || fn.Func == nil || validMySQLSpecialDisplayCall(fn) {
 		return false
@@ -1989,24 +1994,60 @@ func readsEnumSetOrdinalAsText(expr *plan.Expr, numericConsumer bool) bool {
 	})
 }
 
-// planReadsEnumSetOrdinalAsText applies the check to every value computed in
-// the plan so far. A compared field can be a reference to a subquery, a derived
-// table, a set operation, an aggregate or a window; all of them are plan nodes
-// by now. Tracing one reference to its source is not worth the code until
-// #35439 removes such ordinals, so any of them keeps the row rejected.
-func (builder *QueryBuilder) planReadsEnumSetOrdinalAsText() bool {
-	reads := func(expr *plan.Expr) bool {
+// predicateReadsEnumSetOrdinalAsText is the check for a filter or join
+// condition. A direct comparison of an ENUM/SET column uses its ordinal
+// correctly: the binder converts the other operand to match.
+func predicateReadsEnumSetOrdinalAsText(expr *plan.Expr) bool {
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil {
 		return readsEnumSetOrdinalAsText(expr, true)
 	}
+	switch fn.Func.ObjName {
+	case "and", "or", "xor", "not", "istrue", "isnottrue", "isfalse", "isnotfalse":
+		return slices.ContainsFunc(fn.Args, predicateReadsEnumSetOrdinalAsText)
+	case "=", "<=>", "<>", "!=", "<", "<=", ">", ">=", "between", "in", "not_in",
+		"isnull", "is_null", "isnotnull", "is_not_null":
+		return slices.ContainsFunc(fn.Args, func(arg *plan.Expr) bool {
+			if list := arg.GetList(); list != nil {
+				return slices.ContainsFunc(list.List, readsEnumSetOrdinalAsTextInValue)
+			}
+			return readsEnumSetOrdinalAsTextInValue(arg)
+		})
+	default:
+		return readsEnumSetOrdinalAsText(expr, true)
+	}
+}
+
+func readsEnumSetOrdinalAsTextInValue(expr *plan.Expr) bool {
+	return readsEnumSetOrdinalAsText(expr, true)
+}
+
+// planReadsEnumSetOrdinalAsText applies the check to the plan built so far. A
+// compared field can refer to a subquery, a derived table, a set operation, an
+// aggregate or a window. Its value depends on what these compute and also on
+// the filters, join conditions and sort keys that select and order their rows.
+// All of them are plan nodes by now. Tracing one field to its sources is not
+// worth the code, so any such ordinal keeps the row rejected.
+func (builder *QueryBuilder) planReadsEnumSetOrdinalAsText() bool {
+	value := readsEnumSetOrdinalAsTextInValue
+	orderReads := func(orderBy *plan.OrderBySpec) bool {
+		return value(orderBy.GetExpr())
+	}
 	argumentReads := func(expr *plan.Expr) bool {
-		if window := expr.GetW(); window != nil {
-			expr = window.WindowFunc
+		window := expr.GetW()
+		if window == nil {
+			return slices.ContainsFunc(expr.GetF().GetArgs(), value)
 		}
-		return slices.ContainsFunc(expr.GetF().GetArgs(), reads)
+		return slices.ContainsFunc(window.WindowFunc.GetF().GetArgs(), value) ||
+			slices.ContainsFunc(window.PartitionBy, value) || slices.ContainsFunc(window.OrderBy, orderReads)
 	}
 	return slices.ContainsFunc(builder.qry.Nodes, func(node *plan.Node) bool {
-		return slices.ContainsFunc(node.ProjectList, reads) || slices.ContainsFunc(node.GroupBy, reads) ||
-			slices.ContainsFunc(node.AggList, argumentReads) || slices.ContainsFunc(node.WinSpecList, argumentReads)
+		return slices.ContainsFunc(node.ProjectList, value) || slices.ContainsFunc(node.GroupBy, value) ||
+			slices.ContainsFunc(node.TblFuncExprList, value) || slices.ContainsFunc(node.TimeWindowPartitionBy, value) ||
+			slices.ContainsFunc(node.OrderBy, orderReads) ||
+			slices.ContainsFunc(node.AggList, argumentReads) || slices.ContainsFunc(node.WinSpecList, argumentReads) ||
+			slices.ContainsFunc(node.FilterList, predicateReadsEnumSetOrdinalAsText) ||
+			slices.ContainsFunc(node.OnList, predicateReadsEnumSetOrdinalAsText)
 	})
 }
 

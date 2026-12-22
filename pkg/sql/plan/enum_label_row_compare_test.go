@@ -292,6 +292,14 @@ func TestRowOrderingLabelRowRejectsOrdinalInSubquery(t *testing.T) {
 			"select (length(t.val), 0) > (select d.x, 0 from (select id, cast(concat(val, '0') as unsigned) x from %[1]s) d where d.id = t.id) from %[1]s t",
 			"select (length(t.val), 0) > (select cast(concat(u.val, '0') as unsigned), 0 from %[1]s u where false union all select 1, 0) from %[1]s t",
 			"select (length(t.val), max(cast(concat(t.val, '0') as unsigned)) over ()) < (select 1, 50) from %[1]s t",
+			// Inputs that choose or order the rows behind a compared value.
+			"select (length(t.val), row_number() over (order by cast(concat(t.val, '0') as unsigned))) < (select 1, 2) from %[1]s t",
+			"select (length(t.val), count(*) over (partition by cast(concat(t.val, '0') as unsigned))) < (select 1, 2) from %[1]s t",
+			"select (length(t.val), 0) < (select count(*), 1 from %[1]s u where cast(concat(u.val, '0') as unsigned) > 50) from %[1]s t",
+			"select (length(t.val), 0) < (select count(*), 1 from %[1]s u where u.id = t.id and (u.val = '9' or cast(concat(u.val, '0') as unsigned) > 50)) from %[1]s t",
+			"select (length(t.val), 0) < (select u.id, 1 from %[1]s u order by cast(concat(u.val, '0') as unsigned) limit 1) from %[1]s t",
+			"select (length(t.val), 0) < (select count(*), 1 from %[1]s u join %[1]s v on cast(concat(u.val, '0') as unsigned) = v.id) from %[1]s t",
+			"select (length(t.val), 0) < (select count(*), 1 from %[1]s u group by u.id having max(cast(concat(u.val, '0') as unsigned)) > 50 limit 1) from %[1]s t",
 			"with c as (select id, cast(concat(val, '0') as unsigned) x from %[1]s) select (length(t.val), c.x) < (select 1, 50) from %[1]s t join c on c.id = t.id",
 		} {
 			err := build(fmt.Sprintf(sql, table))
@@ -305,6 +313,13 @@ func TestRowOrderingLabelRowRejectsOrdinalInSubquery(t *testing.T) {
 			"select (length(t.val), 0) > (select cast(u.val as unsigned), 0 from %[1]s u where u.id = t.id) from %[1]s t",
 			"select (length(t.val), 0) > (select max(length(u.val)), 0 from %[1]s u where u.id = t.id) from %[1]s t",
 			"select (length(t.val), 0) > (select count(u.val), 0 from %[1]s u) from %[1]s t",
+			"select (length(t.val), row_number() over (partition by t.val order by t.val)) < (select 1, 2) from %[1]s t",
+			"select (length(t.val), row_number() over (order by cast(t.val as unsigned), t.val + 1)) < (select 1, 2) from %[1]s t",
+			"select (length(t.val), 0) < (select count(*), 1 from %[1]s u where u.val = 1 and u.val + 1 > 1) from %[1]s t",
+			"select (length(t.val), 0) < (select count(*), 1 from %[1]s u where not (u.val = '9' or u.val is null)) from %[1]s t",
+			"select (length(t.val), 0) < (select count(*), 1 from %[1]s u where u.val in ('1', '9') and concat(u.val, '') like '9%%') from %[1]s t",
+			"select (length(t.val), 0) < (select u.id, 1 from %[1]s u order by u.val limit 1) from %[1]s t",
+			"select (length(t.val), 0) < (select count(*), 1 from %[1]s u join %[1]s v on u.val = v.val) from %[1]s t",
 		} {
 			assert.NoError(t, build(fmt.Sprintf(sql, table)), sql)
 		}

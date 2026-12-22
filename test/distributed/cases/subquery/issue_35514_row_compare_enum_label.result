@@ -71,6 +71,16 @@ from t order by id;
 3  ¦  null  ¦  null  𝄀
 4  ¦  1  ¦  1  𝄀
 5  ¦  0  ¦  0
+select id, (length(e), 2) < (select count(*), 1 from t u where u.e = 1) as filter_number,
+(length(e), 0) < (select count(*), 1 from t u where u.e = '9') as filter_text,
+(length(e), row_number() over (order by e, id)) < (select 1, 4) as window_order
+from t order by id;
+➤ id[4,32,0]  ¦  filter_number[-6,8,0]  ¦  filter_text[-6,8,0]  ¦  window_order[-6,8,0]  𝄀
+1  ¦  0  ¦  1  ¦  0  𝄀
+2  ¦  0  ¦  1  ¦  1  𝄀
+3  ¦  null  ¦  null  ¦  null  𝄀
+4  ¦  0  ¦  1  ¦  0  𝄀
+5  ¦  1  ¦  1  ¦  1
 select (concat(e, rand()), id) < (select '9', 2) from t;
 volatile row ordering comparison requires single evaluation is not yet implemented
 drop database issue_35514_row_compare;
