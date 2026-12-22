@@ -562,7 +562,7 @@ func remapLocalRuntimeFilterDomains(q *planpb.Query, oldNodes []*planpb.Node) {
 			continue
 		}
 		domain := &planpb.LocalRuntimeFilterDomain{SourceScanNodeId: source,
-			SourceColumnName: hint.SourceColumnName, KeyType: hint.KeyType}
+			SourceColumnName: hint.SourceColumnName, KeyType: hint.KeyType, BuildRows: hint.BuildRows}
 		for _, target := range hint.Targets {
 			if target == nil {
 				continue
