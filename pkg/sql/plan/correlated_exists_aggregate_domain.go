@@ -138,7 +138,7 @@ func (builder *QueryBuilder) aggregatePullupSafety(subID int32, kind plan.Subque
 		innerID = input.Children[0]
 	}
 	if requireTotalInput {
-		errorFree = errorFree && builder.correlatedSetValueDomainInputSafe(innerID, nil, true, nil)
+		errorFree = errorFree && builder.correlatedSetValueDomainInputSafe(innerID, nil, aggregateSetDomain, nil)
 	} else if !errorFree {
 		repeatable = repeatable && !builder.scalarSubqueryPlanMayVary(innerID)
 	}
