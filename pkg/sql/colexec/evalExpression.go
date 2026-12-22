@@ -923,6 +923,9 @@ type FunctionExpressionExecutor struct {
 	jsonProjection *jsonProjectionBinding
 	byteRoundTrip  byteRoundTripKind
 	iffNullResults [2]*vector.Vector
+	// absorbedParameter is an executor-owned, non-NULL placeholder for a
+	// proven-unobservable AND RHS or zero-count REPEAT source.
+	absorbedParameter *vector.Vector
 }
 
 type ColumnExpressionExecutor struct {
@@ -2111,14 +2114,19 @@ func (expr *FunctionExpressionExecutor) removeNullRows(selectList *bitmap.Bitmap
 
 // evaluatesArgumentsOnSubsets reports whether Eval may evaluate an argument
 // on fewer rows than it was given: the branches of IFF, CASE, COALESCE and
-// JSON ELT. Every other function evaluates each argument on its own rows and
-// selection. Keep in step with Eval's dispatch below.
+// JSON ELT, or a proven-absorbing AND/REPEAT argument. Every other function
+// evaluates each argument on its own rows and selection. Keep in step with
+// Eval's dispatch below.
 func (expr *FunctionExpressionExecutor) evaluatesArgumentsOnSubsets() bool {
 	switch expr.fid {
 	case function.IFF, function.CASE, function.COALESCE:
 		return true
 	case function.ELT:
 		return int32(expr.overloadID) == 1
+	case function.AND:
+		return expr.canSkipAndRHS()
+	case function.REPEAT:
+		return expr.canSkipRepeatSource()
 	}
 	return false
 }
@@ -2178,6 +2186,14 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 		if err != nil {
 			return nil, err
 		}
+	} else if expr.canSkipAndRHS() {
+		if err = expr.evalAbsorbingAnd(proc, batches, selectList); err != nil {
+			return nil, err
+		}
+	} else if expr.canSkipRepeatSource() {
+		if err = expr.evalAbsorbingRepeat(proc, batches, selectList); err != nil {
+			return nil, err
+		}
 	} else {
 		for i := range expr.parameterExecutor {
 			expr.parameterResults[i], err = expr.parameterExecutor[i].Eval(proc, batches, selectList)
@@ -2187,6 +2203,20 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 		}
 	}
 
+	return expr.evalWithParameters(proc, batches, selectList, selectedCount, rowCount)
+}
+
+// evalWithParameters owns the normal post-parameter evaluation path. An
+// absorbing proof may call it with exactly the parameters it has already
+// evaluated, rather than repeating those arguments on a fallback.
+func (expr *FunctionExpressionExecutor) evalWithParameters(
+	proc *process.Process,
+	batches []*batch.Batch,
+	selectList *bitmap.Bitmap,
+	selectedCount int,
+	rowCount int,
+) (*vector.Vector, error) {
+	var err error
 	if expr.strict && rowCount > 0 {
 		if hasConstNull(expr.parameterResults) {
 			return expr.makeNullResult(rowCount)
@@ -2371,6 +2401,10 @@ func (expr *FunctionExpressionExecutor) Free() {
 	}
 	expr.parameterGather.free(expr.m)
 	expr.dictEval.free(expr.m)
+	if expr.absorbedParameter != nil {
+		expr.absorbedParameter.Free(expr.m)
+		expr.absorbedParameter = nil
+	}
 	for _, p := range expr.parameterExecutor {
 		if p != nil {
 			p.Free()
