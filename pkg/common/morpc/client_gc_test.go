@@ -1484,6 +1484,87 @@ func TestStreamExpansionClaims(t *testing.T) {
 	}
 }
 
+// Use the worker queue as a barrier. A burst must be able to fill a third
+// slot without completing either earlier dial or blocking unrelated work.
+func TestStreamExpansionBurst(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit int
+	}{
+		{"host bound", 3},
+		{"last slot", 4},
+		{"worker bound", 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newQueuedStreamClient(t, 8, newTestBackendFactory(),
+				WithClientMaxBackendPerHost(tc.limit), WithClientParallelStreamExpansion(),
+				WithClientInitBackends([]string{"peer"}, []int{1}))
+			b, _, err := c.getBackendForOperation("peer", true, nil)
+			require.NoError(t, err)
+			defer b.Unlock()
+			miss := func() *backendCreateState {
+				t.Helper()
+				_, wait, err := c.getBackendForOperation("peer", true, nil)
+				require.ErrorIs(t, err, ErrBackendCreating)
+				require.NotNil(t, wait.state)
+				return wait.state
+			}
+			first, second := miss(), miss()
+			require.NotSame(t, first, second)
+			require.Len(t, c.gcManager.createC, 2)
+			<-c.gcManager.createC
+			<-c.gcManager.createC
+			// No third dial until both initial claims have been shared.
+			require.Same(t, first, miss())
+			require.Same(t, second, miss())
+			require.Empty(t, c.gcManager.createC)
+
+			// A queued request for another remote takes precedence.
+			_, other, err := c.getBackendForOperation("other", true, nil)
+			require.ErrorIs(t, err, ErrBackendCreating)
+			require.Same(t, first, miss())
+			require.Len(t, c.gcManager.createC, 1)
+			require.Same(t, other.state, (<-c.gcManager.createC).state)
+			third := miss()
+			if tc.limit == 3 {
+				require.Same(t, second, third)
+				require.Empty(t, c.gcManager.createC)
+				return
+			}
+			require.Len(t, c.gcManager.createC, 1)
+			require.Same(t, third, (<-c.gcManager.createC).state)
+			for range 6 {
+				miss()
+			}
+			require.Empty(t, c.gcManager.createC)
+			if tc.limit == 8 {
+				require.NoError(t, c.CloseBackendFor("peer"))
+				for _, claim := range []*backendCreateState{first, second, third} {
+					require.True(t, backendCreateDone(claim))
+				}
+				require.False(t, backendCreateDone(other.state))
+				return
+			}
+
+			// Expire the middle entry. A late delivery cannot detach the tail.
+			require.True(t, c.expireBackendCreateQueue("peer", second))
+			_, err = c.createBackendForClaimedState("peer", false, second, true)
+			require.Error(t, err)
+			require.False(t, backendCreateDone(first))
+			require.False(t, backendCreateDone(third))
+			created, err := c.createBackendForClaimedState("peer", false, third, true)
+			require.NoError(t, err)
+			require.True(t, backendCreateDone(third))
+			got, _, err := c.getBackendForOperation("peer", true, nil)
+			require.NoError(t, err)
+			defer got.Unlock()
+			require.Same(t, created, got)
+			require.NoError(t, c.CloseBackendFor("peer"))
+			require.True(t, backendCreateDone(first))
+		})
+	}
+}
+
 // The caller whose creation succeeds has already canceled. Its sibling must
 // use the published backend even if its own worker never makes progress.
 func TestStreamExpansionSiblingPublication(t *testing.T) {

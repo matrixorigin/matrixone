@@ -44,6 +44,9 @@ const (
 	// backendCreateWorkerCount is a process-wide hard bound on concurrent
 	// factory.Create calls admitted through automatic backend creation.
 	backendCreateWorkerCount = 4
+
+	// A single busy remote generation must not occupy all factory workers.
+	maxStreamCreatesPerRemote = backendCreateWorkerCount - 1
 )
 
 var (
@@ -403,30 +406,39 @@ func (m *clientGCManager) triggerCreateAtGenerationLocked(
 		return nil, false
 	}
 	head := c.mu.creating[backend]
+	tail, least := head, head
+	count := 0
 	if head != nil {
 		if head.generation != generation || !expand || head.assignments == 0 {
 			return head, head.generation == generation
 		}
-		// One successful create can satisfy only one exclusive stream. Split
-		// waiters across the two completions so both can drive the next round
-		// without resetting any caller's cumulative wait budget.
-		if head.second != nil {
-			claim := head
-			if head.second.assignments < head.assignments {
-				claim = head.second
+		// One successful create can satisfy only one exclusive stream.
+		// Balance misses across the pending claims without borrowing the
+		// extra host slot reserved for a draining connection.
+		for claim := head; claim != nil; claim = claim.next {
+			count++
+			tail = claim
+			if claim.assignments < least.assignments {
+				least = claim
 			}
-			claim.assignments++
-			return claim, true
 		}
-		// Reserve room for both claims without borrowing draining capacity.
-		if len(c.mu.backends[backend])+1 >= c.options.maxBackendsPerHost {
-			return head, true
+		if count >= maxStreamCreatesPerRemote ||
+			len(c.mu.backends[backend])+count >= c.options.maxBackendsPerHost ||
+			(count >= 2 && least.assignments == 1) {
+			least.assignments++
+			return least, true
 		}
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if m.stopping {
 		return nil, false
+	}
+	// A third dial is opportunistic. Both earlier claims must have been
+	// shared, and queued work for other callers takes precedence.
+	if count >= 2 && len(m.createC) != 0 {
+		least.assignments++
+		return least, true
 	}
 	pending := newBackendCreateState(generation)
 	if expand {
@@ -442,14 +454,15 @@ func (m *clientGCManager) triggerCreateAtGenerationLocked(
 		if head == nil {
 			c.mu.creating[backend] = pending
 		} else {
-			head.second = pending
+			tail.next = pending
 		}
 		return pending, true
 	default:
 		// Optional expansion must never turn a waitable create into a
 		// queue-full error. No new claim was published.
-		if head != nil {
-			return head, true
+		if least != nil {
+			least.assignments++
+			return least, true
 		}
 		m.createDropCounter.Inc()
 		m.logger.Debug("create channel full, skipping",

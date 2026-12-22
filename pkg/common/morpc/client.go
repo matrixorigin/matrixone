@@ -274,10 +274,9 @@ func WithClientAutoCreateQueueWaitTimeout(timeout time.Duration) ClientOption {
 	}
 }
 
-// WithClientParallelStreamExpansion allows a second factory worker to help
-// expand a busy pool for concurrent exclusive streams. Cold starts and shared
-// requests still coalesce. Exclusive waiters can reuse returned connections
-// while either create is pending. Both workers use the normal queue and deadlines.
+// WithClientParallelStreamExpansion allows concurrent exclusive streams to
+// expand a busy pool in parallel. Cold starts and shared requests still
+// coalesce. All claims use the normal queue, deadlines and pool wakeups.
 func WithClientParallelStreamExpansion() ClientOption {
 	return func(c *client) {
 		c.options.parallelStreamExpansion = true
@@ -1457,7 +1456,7 @@ func (c *client) releaseBackendCreate(backend string, state *backendCreateState)
 const maxBackendGenerationEntries = 4096
 
 type backendGeneration struct {
-	// Shared by both creates and all waiting exclusive streams. Only the
+	// Shared by all creates and all waiting exclusive streams. Only the
 	// client lock replaces this pointer. Backends retain no client or waiter.
 	capacity *backendCapacity
 }
@@ -1518,11 +1517,11 @@ func (w backendCreateWait) publishedBy(deadline time.Time) bool {
 }
 
 type backendCreateState struct {
-	// Protected by client.mu. Only the head may have a second claim. Each
+	// Protected by client.mu. Claims for one generation form a short list. Each
 	// claim has its own worker, deadlines, completion and error. A nonzero
 	// assignments count marks an expansion claim. It counts exclusive
 	// lookups for balancing, not live waiters.
-	second      *backendCreateState
+	next        *backendCreateState
 	assignments uint64
 
 	generation *backendGeneration
@@ -1597,32 +1596,37 @@ func (c *client) hasBackendCreateLocked(
 	backend string,
 	state *backendCreateState,
 ) bool {
-	head := c.mu.creating[backend]
-	return state != nil && head != nil && (head == state || head.second == state) &&
-		c.mu.backendGeneration[backend] == state.generation
+	if state == nil || c.mu.backendGeneration[backend] != state.generation {
+		return false
+	}
+	for claim := c.mu.creating[backend]; claim != nil; claim = claim.next {
+		if claim == state {
+			return true
+		}
+	}
+	return false
 }
 
 // detachBackendCreateLocked removes only the exact claim. A late worker from
 // a reset or expired queue entry must never complete its replacement.
 func (c *client) detachBackendCreateLocked(backend string, state *backendCreateState) bool {
-	head := c.mu.creating[backend]
-	if head == nil || state == nil {
-		return false
-	}
-	switch state {
-	case head:
-		if head.second == nil {
-			delete(c.mu.creating, backend)
-		} else {
-			c.mu.creating[backend] = head.second
-			head.second = nil
+	var prev *backendCreateState
+	for claim := c.mu.creating[backend]; claim != nil; claim = claim.next {
+		if claim != state {
+			prev = claim
+			continue
 		}
-	case head.second:
-		head.second = nil
-	default:
-		return false
+		if prev != nil {
+			prev.next = claim.next
+		} else if claim.next != nil {
+			c.mu.creating[backend] = claim.next
+		} else {
+			delete(c.mu.creating, backend)
+		}
+		claim.next = nil
+		return true
 	}
-	return true
+	return false
 }
 
 func (c *client) releaseBackendCreateLocked(
