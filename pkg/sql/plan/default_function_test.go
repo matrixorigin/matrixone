@@ -1586,6 +1586,24 @@ func TestDefaultFuncAssignmentBoundaries(t *testing.T) {
 	}
 }
 
+func TestDefaultFuncEnumSetStringArithmetic(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	registerDefaultFuncTestTable(t, mock, "CREATE TABLE arithmetic_src (id INT, s SET('1','9') DEFAULT '9', e ENUM('1','9') DEFAULT '9', v VARCHAR(20))")
+	for _, expr := range []string{
+		"DEFAULT(s) + v", "v - DEFAULT(s)", "IF(id = 1, DEFAULT(s), s) * v",
+		"DEFAULT(e) + v", "v - DEFAULT(e)", "IF(id = 1, DEFAULT(e), e) * v",
+	} {
+		t.Run(expr, func(t *testing.T) {
+			p, err := buildSingleStmt(mock, t, "SELECT "+expr+" FROM arithmetic_src")
+			require.NoError(t, err)
+			q := resolveQueryPlan(p).GetQuery()
+			result := q.Nodes[q.Steps[len(q.Steps)-1]].ProjectList[0]
+			require.Equal(t, types.T_float64, types.T(result.Typ.Id))
+			require.False(t, containsEnumOrSetDisplayValue(result))
+		})
+	}
+}
+
 func TestDefaultFuncEnumSetFieldIdentity(t *testing.T) {
 	mock := NewMockOptimizer(false, newPlanTestProcess(t))
 	registerDefaultFuncTestTable(t, mock, "CREATE TABLE special_src (id INT PRIMARY KEY, e ENUM('a','17') DEFAULT '17', s SET('a','17') DEFAULT '17')")

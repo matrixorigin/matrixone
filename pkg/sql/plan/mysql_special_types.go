@@ -1025,14 +1025,19 @@ func (b *baseBinder) bindMySQLSpecialValue(value *Expr) (*Expr, error) {
 		return value, nil
 	}
 	if b.bindRawMySQLSpecialType {
-		return mysqlSpecialNumericValue(value), nil
+		if b.bindsStoredMySQLSpecialTypeExpr() {
+			return mysqlSpecialNumericValue(value), nil
+		}
+		// Keep the declaration until overload selection. SET + VARCHAR,
+		// for example, needs it to convert the string to DOUBLE.
+		return value, nil
 	}
 	return makeEnumOrSetDisplayValue(b.GetContext(), value)
 }
 
 func mysqlSpecialNumericValue(value *Expr) *Expr {
 	if isSetPlanType(&value.Typ) {
-		// Numeric consumers must see an ordinary uint64 bitmap.
+		// Stored numeric expressions and assignments use a plain uint64 bitmap.
 		value = DeepCopyExpr(value)
 		value.Typ.Enumvalues = ""
 	}
@@ -1402,14 +1407,21 @@ func readsMySQLSpecialStorage(expr *plan.Expr) bool {
 	return false
 }
 
+// Rebinding stored expressions must preserve both the physical SET bitmap
+// and the original operand conversions for existing table definitions.
+func (b *baseBinder) bindsStoredMySQLSpecialTypeExpr() bool {
+	switch b.impl.(type) {
+	case *GeneratedColBinder, *PartitionBinder, *DefaultBinder:
+		return true
+	}
+	return false
+}
+
 // castStringPeerOfMySQLSpecialType converts the string operand of +, -, *, %
 // and MOD to DOUBLE when the other operand reads a stored ENUM or SET value,
 // as MySQL does. Overload resolution would otherwise convert the string to the
 // ENUM's uint16 ordinal or the SET's uint64 bitmap and reject valid numbers
 // that do not fit it (#35512).
-//
-// Stored definitions keep their existing binding: DUMP and LOAD verify them by
-// binding their SQL again, and an existing definition must keep its meaning.
 func (b *baseBinder) castStringPeerOfMySQLSpecialType(name string, args []*plan.Expr) ([]*plan.Expr, error) {
 	if len(args) != 2 {
 		return args, nil
@@ -1419,8 +1431,7 @@ func (b *baseBinder) castStringPeerOfMySQLSpecialType(name string, args []*plan.
 	default:
 		return args, nil
 	}
-	switch b.impl.(type) {
-	case *GeneratedColBinder, *PartitionBinder, *DefaultBinder:
+	if b.bindsStoredMySQLSpecialTypeExpr() {
 		return args, nil
 	}
 	for i, arg := range args {
