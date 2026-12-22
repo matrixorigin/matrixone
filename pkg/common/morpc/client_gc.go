@@ -18,6 +18,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -188,6 +189,11 @@ type clientGCManager struct {
 	// Channels for coordinating GC tasks
 	gcInactiveC chan gcInactiveRequest
 	createC     chan createRequest
+
+	// Count from admission through worker completion, including dequeued
+	// requests waiting for the client lock and stale factory calls after reset.
+	outstandingCreates atomic.Int64
+
 	// gcIdleIntervalC carries live ticker resets for an active manager. Capacity
 	// one coalesces rapid config updates to the newest interval.
 	gcIdleIntervalC chan time.Duration
@@ -388,7 +394,7 @@ func (m *clientGCManager) triggerCreateAtGenerationState(
 ) (*backendCreateState, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return m.triggerCreateAtGenerationLocked(c, backend, generation, false)
+	return m.triggerCreateAtGenerationLocked(c, backend, generation, false, nil)
 }
 
 // triggerCreateAtGenerationLocked coalesces creation per remote generation.
@@ -399,6 +405,7 @@ func (m *clientGCManager) triggerCreateAtGenerationLocked(
 	backend string,
 	generation *backendGeneration,
 	expand bool,
+	prior *backendCreateState,
 ) (*backendCreateState, bool) {
 	if generation == nil || c.mu.closing || c.mu.closed ||
 		c.mu.backendGeneration[backend] != generation ||
@@ -422,9 +429,14 @@ func (m *clientGCManager) triggerCreateAtGenerationLocked(
 				least = claim
 			}
 		}
+		// Keep the first wave at two. A waiter that missed out on a
+		// published backend can establish sustained demand. Once a second
+		// destination is known, keep both at two even between bursts. A
+		// running dial cannot be preempted when that destination resumes.
+		sustained := prior != nil && prior.generation == generation && prior.published
 		if count >= maxStreamCreatesPerRemote ||
 			len(c.mu.backends[backend])+count >= c.options.maxBackendsPerHost ||
-			(count >= 2 && least.assignments == 1) {
+			(count >= 2 && (len(c.mu.backends) != 1 || least.assignments == 1 || !sustained)) {
 			least.assignments++
 			return least, true
 		}
@@ -434,11 +446,16 @@ func (m *clientGCManager) triggerCreateAtGenerationLocked(
 	if m.stopping {
 		return nil, false
 	}
-	// A third dial is opportunistic. Both earlier claims must have been
-	// shared, and queued work for other callers takes precedence.
-	if count >= 2 && len(m.createC) != 0 {
-		least.assignments++
-		return least, true
+	// With c.mu held, our two pending claims still own their reservations.
+	// Borrow a third only if they are the manager's entire outstanding work.
+	// A later competitor can use the next completion without a third refill.
+	if count >= 2 {
+		if len(m.createC) != 0 || !m.outstandingCreates.CompareAndSwap(2, 3) {
+			least.assignments++
+			return least, true
+		}
+	} else {
+		m.outstandingCreates.Add(1)
 	}
 	pending := newBackendCreateState(generation)
 	if expand {
@@ -458,6 +475,7 @@ func (m *clientGCManager) triggerCreateAtGenerationLocked(
 		}
 		return pending, true
 	default:
+		m.outstandingCreates.Add(-1)
 		// Optional expansion must never turn a waitable create into a
 		// queue-full error. No new claim was published.
 		if least != nil {
@@ -598,11 +616,7 @@ func (m *clientGCManager) runCreateLoop(updateQueueGauge bool) {
 			_, registered := m.clients[req.c]
 			stopping := m.stopping
 			m.mu.RUnlock()
-			if stopping {
-				req.c.releaseBackendCreate(req.backend, req.state)
-				return
-			}
-			if registered {
+			if registered && !stopping {
 				// Factory.Create may perform DNS and network I/O. The bookkeeping
 				// path validates the captured generation both before and after that
 				// I/O without holding c.mu, so targeted reset remains responsive.
@@ -624,6 +638,10 @@ func (m *clientGCManager) runCreateLoop(updateQueueGauge bool) {
 				}
 			} else {
 				req.c.releaseBackendCreate(req.backend, req.state)
+			}
+			m.outstandingCreates.Add(-1)
+			if stopping {
+				return
 			}
 		}
 	}
@@ -744,6 +762,7 @@ func (m *clientGCManager) drainCreateQueue() {
 		select {
 		case req := <-m.createC:
 			req.c.releaseBackendCreate(req.backend, req.state)
+			m.outstandingCreates.Add(-1)
 		default:
 			return
 		}

@@ -1190,7 +1190,7 @@ func (c *client) getBackendForOperation(
 	// another dial or switch the caller to another worker's deadline.
 	if resume == nil || !c.hasBackendCreateLocked(backend, resume) {
 		var queued bool
-		resume, queued = c.gcManager.triggerCreateAtGenerationLocked(c, backend, generation, expand)
+		resume, queued = c.gcManager.triggerCreateAtGenerationLocked(c, backend, generation, expand, resume)
 		if !queued {
 			// Never bypass the process-wide worker bound with a synchronous dial.
 			return nil, backendCreateWait{}, ErrBackendCreateQueueFull
@@ -1297,6 +1297,7 @@ func (c *client) tryCreate(backend string) bool {
 		backend,
 		c.backendGenerationLocked(backend),
 		false,
+		nil,
 	)
 	return ok
 }
@@ -1426,8 +1427,9 @@ func (c *client) createBackendForClaimedState(
 		b.Lock()
 	}
 
-	// Add to pool with proper bookkeeping (same as existing creation path)
+	// A waiter that loses this publication can request further expansion.
 	c.mu.backends[backend] = append(c.mu.backends[backend], b)
+	state.published = true
 
 	// Initialize ops if needed (same as existing creation path)
 	if c.mu.ops[backend] == nil {
@@ -1546,6 +1548,7 @@ type backendCreateState struct {
 	// setting it, so local invalidation remains distinct from factory evidence.
 	factoryErr    error
 	queueTimedOut bool
+	published     bool // protected by client.mu
 }
 
 func newBackendCreateState(generation *backendGeneration) *backendCreateState {

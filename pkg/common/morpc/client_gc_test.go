@@ -304,6 +304,7 @@ func TestGlobalClientGC_CreateWorkersBoundFactoryConcurrency(t *testing.T) {
 	require.Equal(t, int32(backendCreateWorkerCount), factory.active.Load())
 	require.Equal(t, int32(backendCreateWorkerCount), factory.max.Load())
 	require.Len(t, mgr.createC, len(backends)-backendCreateWorkerCount)
+	require.Equal(t, int64(len(backends)), mgr.outstandingCreates.Load())
 	require.Empty(t, factory.entered)
 
 	close(factory.release)
@@ -316,7 +317,7 @@ func TestGlobalClientGC_CreateWorkersBoundFactoryConcurrency(t *testing.T) {
 				return false
 			}
 		}
-		return true
+		return mgr.outstandingCreates.Load() == 0
 	}, 5*time.Second, time.Millisecond)
 	require.Equal(t, int32(backendCreateWorkerCount), factory.max.Load())
 }
@@ -350,6 +351,7 @@ func TestGlobalClientGC_StopDrainsQueuedCreateState(t *testing.T) {
 	// The manager has no running workers. stop must still drain the request and
 	// close its exact completion state before replacing the channels.
 	mgr.stop()
+	require.Zero(t, mgr.outstandingCreates.Load())
 	require.True(t, backendCreateDone(state))
 	client.mu.Lock()
 	require.Nil(t, client.mu.creating["queued"])
@@ -373,21 +375,10 @@ func TestGlobalClientGC_DropsCreateQueuedBeforeBackendReset(t *testing.T) {
 		mgr.stop()
 		require.NoError(t, client.Close())
 	}()
-	mgr.register(client)
-
-	client.mu.Lock()
-	staleGeneration := client.backendGenerationLocked("b1")
-	staleState := newBackendCreateState(staleGeneration)
-	client.mu.creating["b1"] = staleState
-	client.mu.Unlock()
-	// Reset removes the captured token. Inject a request that was admitted before
-	// reset directly into the worker queue, then use another remote as a FIFO barrier.
+	// Admit before reset, but start workers only after the queued claim is stale.
+	require.True(t, triggerCreateForTest(mgr, client, "b1"))
 	require.NoError(t, client.CloseBackendFor("b1"))
-	mgr.createC <- createRequest{
-		c:       client,
-		backend: "b1",
-		state:   staleState,
-	}
+	mgr.register(client)
 	require.True(t, triggerCreateForTest(mgr, client, "barrier"))
 	select {
 	case <-factory.created:
@@ -429,16 +420,11 @@ func TestGlobalClientGC_StopGateRejectsDequeuedRegisteredCreate(t *testing.T) {
 	c := rc.(*client)
 	defer func() { require.NoError(t, c.Close()) }()
 
+	require.True(t, triggerCreateForTest(mgr, c, "remote"))
 	c.mu.Lock()
-	generation := c.backendGenerationLocked("remote")
-	state := newBackendCreateState(generation)
-	c.mu.creating["remote"] = state
+	state := c.mu.creating["remote"]
 	c.mu.Unlock()
-	mgr.createC <- createRequest{
-		c:       c,
-		backend: "remote",
-		state:   state,
-	}
+	require.NotNil(t, state)
 
 	// Force the exact stop race deterministically: the worker dequeues while
 	// stopC is still open, then blocks on m.mu until stop publication closes
@@ -465,6 +451,7 @@ func TestGlobalClientGC_StopGateRejectsDequeuedRegisteredCreate(t *testing.T) {
 		t.Fatal("stopped manager did not release the exact create state")
 	}
 	mgr.wg.Wait()
+	require.Zero(t, mgr.outstandingCreates.Load())
 	require.Zero(t, factory.attempts.Load(),
 		"factory work must not start after stop publication")
 	select {
@@ -889,8 +876,9 @@ func TestGlobalClientGC_TriggerCreateReturnValue(t *testing.T) {
 	client.mu.Unlock()
 	require.Nil(t, pending)
 
-	queued := <-mgr.createC
-	queued.c.releaseBackendCreate(queued.backend, queued.state)
+	require.Equal(t, int64(1), mgr.outstandingCreates.Load())
+	mgr.drainCreateQueue()
+	require.Zero(t, mgr.outstandingCreates.Load())
 	require.True(t, triggerCreateForTest(mgr, client, "b2"))
 }
 
@@ -1484,8 +1472,7 @@ func TestStreamExpansionClaims(t *testing.T) {
 	}
 }
 
-// Use the worker queue as a barrier. A burst must be able to fill a third
-// slot without completing either earlier dial or blocking unrelated work.
+// Use the worker queue as a barrier so admission never depends on dial timing.
 func TestStreamExpansionBurst(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -1497,70 +1484,99 @@ func TestStreamExpansionBurst(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newQueuedStreamClient(t, 8, newTestBackendFactory(),
-				WithClientMaxBackendPerHost(tc.limit), WithClientParallelStreamExpansion(),
-				WithClientInitBackends([]string{"peer"}, []int{1}))
-			b, _, err := c.getBackendForOperation("peer", true, nil)
-			require.NoError(t, err)
-			defer b.Unlock()
-			miss := func() *backendCreateState {
+				WithClientMaxBackendPerHost(tc.limit), WithClientParallelStreamExpansion())
+			m := c.gcManager
+			miss := func(prior *backendCreateState) *backendCreateState {
 				t.Helper()
-				_, wait, err := c.getBackendForOperation("peer", true, nil)
+				_, wait, err := c.getBackendForOperation("peer", true, prior)
 				require.ErrorIs(t, err, ErrBackendCreating)
 				require.NotNil(t, wait.state)
 				return wait.state
 			}
-			first, second := miss(), miss()
-			require.NotSame(t, first, second)
-			require.Len(t, c.gcManager.createC, 2)
-			<-c.gcManager.createC
-			<-c.gcManager.createC
-			// No third dial until both initial claims have been shared.
-			require.Same(t, first, miss())
-			require.Same(t, second, miss())
-			require.Empty(t, c.gcManager.createC)
+			take := func(want *backendCreateState) createRequest {
+				t.Helper()
+				require.NotEmpty(t, m.createC)
+				req := <-m.createC
+				require.Same(t, want, req.state)
+				return req
+			}
+			finish := func(req createRequest) (Backend, error) {
+				defer m.outstandingCreates.Add(-1)
+				return req.c.createBackendForClaimedState(req.backend, false, req.state, true)
+			}
 
-			// A queued request for another remote takes precedence.
+			// A competitor takes the published backend before our waiter resumes.
+			prior := miss(nil)
+			b, err := finish(take(prior))
+			require.NoError(t, err)
+			b.Lock()
+			defer b.Unlock()
+			first, second := miss(nil), miss(nil)
+			require.NotSame(t, first, second)
+			r1, r2 := take(first), take(second)
+			require.Same(t, first, miss(prior))
+			require.Same(t, second, miss(prior))
+			// Even a large initial wave of fresh callers cannot take a third slot.
+			require.Same(t, first, miss(nil))
+			require.Empty(t, m.createC)
+
 			_, other, err := c.getBackendForOperation("other", true, nil)
 			require.ErrorIs(t, err, ErrBackendCreating)
-			require.Same(t, first, miss())
-			require.Len(t, c.gcManager.createC, 1)
-			require.Same(t, other.state, (<-c.gcManager.createC).state)
-			third := miss()
-			if tc.limit == 3 {
-				require.Same(t, second, third)
-				require.Empty(t, c.gcManager.createC)
-				return
-			}
-			require.Len(t, c.gcManager.createC, 1)
-			require.Same(t, third, (<-c.gcManager.createC).state)
-			for range 6 {
-				miss()
-			}
-			require.Empty(t, c.gcManager.createC)
-			if tc.limit == 8 {
-				require.NoError(t, c.CloseBackendFor("peer"))
-				for _, claim := range []*backendCreateState{first, second, third} {
-					require.True(t, backendCreateDone(claim))
-				}
-				require.False(t, backendCreateDone(other.state))
-				return
-			}
-
-			// Expire the middle entry. A late delivery cannot detach the tail.
-			require.True(t, c.expireBackendCreateQueue("peer", second))
-			_, err = c.createBackendForClaimedState("peer", false, second, true)
+			require.Same(t, second, miss(prior))
+			foreign := take(other.state)
+			// An empty queue is insufficient. The other worker is still busy,
+			// even if its generation is reset before it returns.
+			require.Empty(t, m.createC)
+			require.Same(t, first, miss(prior))
+			require.NoError(t, c.CloseBackendFor("other"))
+			require.Same(t, second, miss(prior))
+			require.Empty(t, m.createC)
+			_, err = finish(foreign)
 			require.Error(t, err)
-			require.False(t, backendCreateDone(first))
-			require.False(t, backendCreateDone(third))
-			created, err := c.createBackendForClaimedState("peer", false, third, true)
+			// The other destination can be between bursts. Keep its two
+			// slots available even after its worker has finished.
+			_, next, err := c.getBackendForOperation("other", true, nil)
+			require.ErrorIs(t, err, ErrBackendCreating)
+			_, err = finish(take(next.state))
 			require.NoError(t, err)
-			require.True(t, backendCreateDone(third))
-			got, _, err := c.getBackendForOperation("peer", true, nil)
-			require.NoError(t, err)
-			defer got.Unlock()
-			require.Same(t, created, got)
+			require.Equal(t, int64(2), m.outstandingCreates.Load())
+			require.Same(t, first, miss(prior))
+			require.Empty(t, m.createC)
+			require.NoError(t, c.CloseBackendFor("other"))
+			third := miss(prior)
+			pending := []createRequest{r1, r2}
+			switch tc.limit {
+			case 3:
+				require.Same(t, second, third)
+			case 4:
+				// Expire the middle claim. A stale delivery cannot detach the tail.
+				r3 := take(third)
+				require.True(t, c.expireBackendCreateQueue("peer", second))
+				_, err = finish(r2)
+				require.Error(t, err)
+				require.False(t, backendCreateDone(first))
+				require.False(t, backendCreateDone(third))
+				created, err := finish(r3)
+				require.NoError(t, err)
+				got, _, err := c.getBackendForOperation("peer", true, nil)
+				require.NoError(t, err)
+				defer got.Unlock()
+				require.Same(t, created, got)
+				pending = pending[:1]
+			case 8:
+				pending = append(pending, take(third))
+				for range 6 {
+					miss(prior)
+				}
+			}
+			require.Empty(t, m.createC)
 			require.NoError(t, c.CloseBackendFor("peer"))
-			require.True(t, backendCreateDone(first))
+			for _, req := range pending {
+				require.True(t, backendCreateDone(req.state))
+				_, err = finish(req)
+				require.Error(t, err)
+			}
+			require.Zero(t, m.outstandingCreates.Load())
 		})
 	}
 }
