@@ -592,43 +592,11 @@ To prevent deadlocks:
 - Private methods (`rollbackLocked`) assume lock is already held
 - No nested mutex acquisitions
 
-#### 6. StaleRead Recovery Mechanism
+#### 6. Recovering from unavailable change history
 
-**What is StaleRead**:
+If a read reports stale history or a missing file, CDC retries from the last checkpoint with bounded backoff. The end of the interval can advance. The start stays fixed until processing succeeds. This preserves deletes that a newer full snapshot would omit.
 
-StaleRead occurs when requested data is not yet available at the requested timestamp. This can happen when:
-- Data is being written but not yet committed
-- System is catching up after a delay
-- Transaction timestamps are ahead of actual data availability
-
-**Recovery Strategy**:
-
-The system implements automatic StaleRead recovery:
-
-1. **Detection**: `moerr.ErrStaleRead` is caught during processing
-2. **Recovery Attempt**: `handleStaleRead()` is called
-3. **Watermark Reset**: If possible, watermark is reset to allow retry
-4. **Success**: If recovery succeeds, error is swallowed, processing continues
-5. **Failure**: If recovery fails, error is returned (non-retryable)
-
-**Recovery Conditions**:
-
-- **Recoverable**: `startTs` is not set OR `noFull` is true
-  - System can reset watermark and retry
-- **Non-Recoverable**: `startTs` is set AND `noFull` is false
-  - Cannot reset watermark (startTs is fixed)
-  - Error is fatal, requires manual intervention
-
-**Example Flow**:
-
-```
-1. Read data at timestamp T
-2. StaleRead error: data not available at T
-3. handleStaleRead() called
-4. If recoverable: Reset watermark, return nil (success)
-5. Stream continues, retries with new watermark
-6. If non-recoverable: Return error, stream stops
-```
+A fixed start timestamp with full copy enabled retains its immediate failure behavior. If retries are exhausted, the reader reports the failure and retains the checkpoint. Check source history availability before resuming.
 
 #### 7. Control Signal Handling
 
@@ -914,43 +882,11 @@ To prevent deadlocks:
 - Private methods (`rollbackLocked`) assume lock is already held
 - No nested mutex acquisitions
 
-### 6. StaleRead Recovery Mechanism
+### 6. Recovering from unavailable change history
 
-**What is StaleRead**:
+If a read reports stale history or a missing file, CDC retries from the last checkpoint with bounded backoff. The end of the interval can advance. The start stays fixed until processing succeeds. This preserves deletes that a newer full snapshot would omit.
 
-StaleRead occurs when requested data is not yet available at the requested timestamp. This can happen when:
-- Data is being written but not yet committed
-- System is catching up after a delay
-- Transaction timestamps are ahead of actual data availability
-
-**Recovery Strategy**:
-
-The system implements automatic StaleRead recovery:
-
-1. **Detection**: `moerr.ErrStaleRead` is caught during processing
-2. **Recovery Attempt**: `handleStaleRead()` is called
-3. **Watermark Reset**: If possible, watermark is reset to allow retry
-4. **Success**: If recovery succeeds, error is swallowed, processing continues
-5. **Failure**: If recovery fails, error is returned (non-retryable)
-
-**Recovery Conditions**:
-
-- **Recoverable**: `startTs` is not set OR `noFull` is true
-  - System can reset watermark and retry
-- **Non-Recoverable**: `startTs` is set AND `noFull` is false
-  - Cannot reset watermark (startTs is fixed)
-  - Error is fatal, requires manual intervention
-
-**Example Flow**:
-
-```
-1. Read data at timestamp T
-2. StaleRead error: data not available at T
-3. handleStaleRead() called
-4. If recoverable: Reset watermark, return nil (success)
-5. Stream continues, retries with new watermark
-6. If non-recoverable: Return error, stream stops
-```
+A fixed start timestamp with full copy enabled retains its immediate failure behavior. If retries are exhausted, the reader reports the failure and retains the checkpoint. Check source history availability before resuming.
 
 ### 7. Control Signal Handling
 

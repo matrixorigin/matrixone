@@ -483,7 +483,7 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 					s.retryable = false
 				}
 			}
-			if s.retryCount > s.maxRetryCount && s.lastErrorType == targetBeginBusyErrorType {
+			if s.retryCount > s.maxRetryCount && (s.lastErrorType == targetBeginBusyErrorType || isHistoryReadError(err)) {
 				// Persist exhaustion as terminal so the table detector cannot
 				// reset this retry budget by creating a replacement reader.
 				s.retryable = false
@@ -549,6 +549,10 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 					v2.CdcTableStreamRetryCounter.WithLabelValues(tableLabel, errType, "failed").Inc()
 				}
 				return
+			}
+
+			if isHistoryReadError(err) {
+				s.sinker.Reset()
 			}
 
 			// If BEGIN failed before the tracker became active, cleanup had
@@ -810,19 +814,11 @@ func (s *TableChangeStream) processOneRound(ctx context.Context, ar *ActiveRouti
 	cleanupRollbackErr := s.cleanupRollbackErr
 	s.stateMu.Unlock()
 
-	// Handle StaleRead error
-	if moerr.IsMoErrCode(err, moerr.ErrStaleRead) || moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
-		recoveryErr := s.handleStaleRead(ctx, txnOp)
-		// If recovery succeeded (nil), mark as retryable and continue
-		if recoveryErr == nil {
-			// Recovery succeeded - mark as retryable for scheduler to retry
-			s.stateMu.Lock()
-			s.retryable = true
-			s.stateMu.Unlock()
-			return nil // Swallow error, continue processing
-		}
-		// Recovery failed - return error (will be marked non-retryable in determineRetryable)
-		return recoveryErr
+	// A newer snapshot cannot replay intervening deletes. Leave the checkpoint
+	// intact and let the normal retry loop reopen the same change interval.
+	if isHistoryReadError(err) && !s.noFull && !s.startTs.IsEmpty() {
+		return moerr.NewInternalErrorf(ctx, "CDC tableChangeStream %s stale read with startTs %s set, cannot recover: %v",
+			s.tableInfo.String(), s.startTs.ToString(), err)
 	}
 
 	// If cleanup failed with rollback error, mark as non-retryable but return original error
@@ -993,12 +989,8 @@ func (s *TableChangeStream) determineRetryable(err error) bool {
 		return false
 	}
 
-	// StaleRead/FileNotFound errors are retryable if recovery is possible
-	if moerr.IsMoErrCode(err, moerr.ErrStaleRead) || moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
-		// If startTs is set and noFull is false, StaleRead is fatal (handled in handleStaleRead)
-		// If handleStaleRead returns nil, recovery succeeded (retryable)
-		// If handleStaleRead returns error, recovery failed (non-retryable)
-		return false // Will be updated in handleStaleRead, but default to false for safety
+	if isHistoryReadError(err) {
+		return true
 	}
 
 	// Table relation errors (table truncated, etc.) are retryable
@@ -1100,7 +1092,7 @@ func (s *TableChangeStream) classifyErrorType(err error) string {
 	}
 
 	// StaleRead/FileNotFound errors - fast retry (usually resolves quickly)
-	if moerr.IsMoErrCode(err, moerr.ErrStaleRead) || moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+	if isHistoryReadError(err) {
 		return "stale_read"
 	}
 
@@ -1548,57 +1540,8 @@ func (s *TableChangeStream) onWatermarkAdvanced() {
 	).Set(float64(now.Unix()))
 }
 
-// handleStaleRead handles StaleRead error by resetting watermark
-// Returns error with retryable flag determined by recoverability
-func (s *TableChangeStream) handleStaleRead(ctx context.Context, txnOp client.TxnOperator) error {
-	// If startTs is set and noFull is false, StaleRead is fatal (non-retryable)
-	if !s.noFull && !s.startTs.IsEmpty() {
-		return moerr.NewInternalErrorf(
-			ctx,
-			"CDC tableChangeStream %s stale read with startTs %s set, cannot recover",
-			s.tableInfo.String(),
-			s.startTs.ToString(),
-		)
-	}
-
-	// Reset sinker
-	s.sinker.Reset()
-
-	// Determine reset watermark
-	watermark := s.startTs
-	if s.noFull && txnOp != nil {
-		watermark = types.TimestampToTS(txnOp.SnapshotTS())
-	}
-
-	// Update watermark
-	if err := s.watermarkUpdater.UpdateWatermarkOnly(ctx, s.watermarkKey, &watermark); err != nil {
-		logutil.Error(
-			"cdc.table_stream.update_watermark_only_failed",
-			zap.String("table", s.tableInfo.String()),
-			zap.String("watermark", watermark.ToString()),
-			zap.Error(err),
-		)
-		// Recovery failed - non-retryable
-		return moerr.NewInternalErrorf(
-			ctx,
-			"CDC tableChangeStream %s stale read recovery failed to update watermark: %v",
-			s.tableInfo.String(),
-			err,
-		)
-	}
-
-	logutil.Info(
-		"cdc.table_stream.reset_watermark_on_stale_read",
-		zap.String("table", s.tableInfo.String()),
-		zap.String("watermark", watermark.ToString()),
-	)
-
-	// Force next interval
-	s.forceNextInterval(DefaultFrequency)
-
-	// Recovery succeeded - return nil to swallow error
-	// retryable will be set to true in processOneRound
-	return nil
+func isHistoryReadError(err error) bool {
+	return moerr.IsMoErrCode(err, moerr.ErrStaleRead) || moerr.IsMoErrCode(err, moerr.ErrFileNotFound)
 }
 
 // GetRetryable returns the retryable flag in a thread-safe way
