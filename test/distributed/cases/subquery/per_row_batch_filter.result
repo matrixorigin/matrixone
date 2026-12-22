@@ -62,4 +62,40 @@ select g.id from (select id, shade from node where shade > 1) g where (select ma
 select count(*) from (select id from node where shade > 1) g where exists (select max(r.src) from link r where r.src > g.id having max(r.src) > 4);
 ➤ count(*)[-5,64,0]  𝄀
 3
+create table many (id int primary key, a bigint, b int, c smallint unsigned);
+insert into many select result, if(result % 7 = 0, null, result), if(result % 5 = 0, null, 301 - result), result % 3 from generate_series(1, 300) g;
+select count(*), count(m), sum(m) from (select g.id, (select max(r.src) from link r where r.src <= g.id) m from (select id from many where id <= 128) g) x;
+➤ count(*)[-5,64,0]  ¦  count(m)[-5,64,0]  ¦  sum(m)[3,38,0]  𝄀
+128  ¦  128  ¦  629
+select count(*), count(m), sum(m) from (select g.id, (select max(r.src) from link r where r.src <= g.id) m from (select id from many where id <= 129) g) x;
+➤ count(*)[-5,64,0]  ¦  count(m)[-5,64,0]  ¦  sum(m)[3,38,0]  𝄀
+129  ¦  129  ¦  634
+select count(*), count(m), sum(m) from (select g.id, (select max(r.src) from link r where r.src <= g.id) m from (select id from many where a >= 2 and b > 1) g) x;
+➤ count(*)[-5,64,0]  ¦  count(m)[-5,64,0]  ¦  sum(m)[3,38,0]  𝄀
+205  ¦  205  ¦  1018
+select g.id, (select count(*) from many r where r.b <= g.id) c1, (select sum(r.id) from many r where r.a > g.id and r.b >= g.id and r.c <> g.id) c2 from (select * from node) g order by g.id;
+➤ id[-5,64,0]  ¦  c1[-5,64,0]  ¦  c2[3,38,0]  𝄀
+1  ¦  0  ¦  20523  𝄀
+2  ¦  1  ¦  20525  𝄀
+3  ¦  2  ¦  30634  𝄀
+4  ¦  3  ¦  30332  𝄀
+5  ¦  4  ¦  30035
+select g.id, (select count(*) from many r where r.id between 128 and 129 and r.b >= g.id) c1, (select count(*) from many r where r.c = g.small) c2 from (select * from node) g order by g.id;
+➤ id[-5,64,0]  ¦  c1[-5,64,0]  ¦  c2[-5,64,0]  𝄀
+1  ¦  2  ¦  100  𝄀
+2  ¦  2  ¦  0  𝄀
+3  ¦  2  ¦  0  𝄀
+4  ¦  2  ¦  0  𝄀
+5  ¦  2  ¦  0
+create table late_edge (id int primary key, v bigint);
+insert into late_edge select result, if(result = 200, 9223372036854775807, result) from generate_series(1, 300) g;
+select g.id, (select count(*) from late_edge r where r.id < 200 and r.v + 1 > g.id) c from (select * from node) g order by g.id;
+➤ id[-5,64,0]  ¦  c[-5,64,0]  𝄀
+1  ¦  199  𝄀
+2  ¦  198  𝄀
+3  ¦  197  𝄀
+4  ¦  196  𝄀
+5  ¦  195
+select g.id, (select count(*) from late_edge r where r.id <= 200 and r.v + 1 > g.id) c from (select * from node) g order by g.id;
+Data truncation: data out of range: data type int64, (9223372036854775807 + 1)
 drop database per_row_batch_filter;

@@ -173,100 +173,73 @@ func TestBatchFiltersMatchRowFilters(t *testing.T) {
 	}
 }
 
-// Filtering a large batch in parts must keep the same rows as filtering single
-// rows, and must not need more memory: a query that fits its memory limit row
-// by row must fit it here too.
-func TestLargeBatchFilters(t *testing.T) {
+// The intermediate results of a batch filter are freed with every batch, and
+// a query without enough memory for them gets the usual error and keeps none.
+func TestBatchFilterMemory(t *testing.T) {
 	const rows = 8192
-	proc := testutil.NewProcessWithOwnedMPool(t, t.Name(), mpool.MustNewZero())
-	defer proc.Free()
-	mp := proc.Mp()
-	arg := vector.NewVec(types.T_int64.ToType(), mp)
-	defer arg.Free(mp)
-	require.NoError(t, vector.AppendFixed(arg, int64(4), false, mp))
-	input := batch.NewWithSize(4)
-	defer input.Clean(mp)
-	var err error
-	for i, oid := range []types.T{types.T_int64, types.T_int32, types.T_int64, types.T_varchar} {
-		input.Vecs[i] = vector.NewVec(oid.ToType(), mp)
-	}
-	input.Vecs[2], err = vector.NewConstFixed(types.T_int64.ToType(), int64(7), rows, mp)
-	require.NoError(t, err)
-	for i := range rows {
-		require.NoError(t, vector.AppendFixed(input.Vecs[0], int64(i), i%5 == 0, mp))
-		require.NoError(t, vector.AppendFixed(input.Vecs[1], int32(rows-i), i%7 == 0, mp))
-		require.NoError(t, vector.AppendBytes(input.Vecs[3], []byte("payload longer than an inline value"), false, mp))
-	}
-	input.SetRowCount(rows)
-
-	col, slot := filterCol(types.T_int64, 0), filterSlot(types.T_int64)
-	wide := filterCast(t, filterCol(types.T_int32, 1), types.T_int64)
-	compare := func(name string, args ...*plan.Expr) *plan.Expr { return filterFunc(t, name, types.T_bool, args...) }
 	for _, tc := range []struct {
-		name    string
-		filters []*plan.Expr
+		name  string
+		limit uint64
+		full  bool
 	}{
-		{"constant keeps few", []*plan.Expr{compare("<", col, filterInt64(4))}},
-		{"cast keeps none", []*plan.Expr{compare("<", wide, filterInt64(0))}},
-		{"cast keeps few", []*plan.Expr{compare("<", wide, slot)}},
-		{"cast keeps most", []*plan.Expr{compare(">", wide, slot)}},
-		{"few rows left for a cast", []*plan.Expr{compare("<", col, slot), compare(">", wide, filterInt64(0))}},
-		{"conjunction of casts", []*plan.Expr{compare("and", compare("<", wide, slot), compare(">", wide, filterInt64(1)))}},
-		{"constant input", []*plan.Expr{compare("=", filterCol(types.T_int64, 2), filterInt64(7)), compare(">", col, filterInt64(8000))}},
+		{"enough memory", 1 << 20, false},
+		{"limit reached", 32 << 10, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			payload := filterCol(types.T_varchar, 3)
-			node := &plan.Node{NodeType: plan.Node_FILTER, FilterList: tc.filters, ProjectList: []*plan.Expr{col, payload}}
-			run := func(batched bool) (kept []int64, peak uint64) {
-				// The budget keeps its peak, so every run needs its own.
-				proc := testutil.NewProcessWithOwnedMPool(t, t.Name(), mpool.MustNewZero())
-				defer proc.Free()
-				child, err := proc.NewDependentProcess(1, []*vector.Vector{arg}, 1)
-				require.NoError(t, err)
-				defer child.CloseDependentProcess()
-				budget, err := child.GetExecutionResourceBudget()
-				require.NoError(t, err)
-				registry, err := mpool.NewAllocationAccountRegistry(1, 1<<12)
-				require.NoError(t, err)
-				account, err := registry.OpenWithController(1<<30, budget)
-				require.NoError(t, err)
-				defer func() {
-					account.Seal()
-					_, err := registry.Finalize(account)
-					require.NoError(t, err)
-				}()
-				allocation, err := proc.Mp().WithAccount(account, mpool.AllocationOwnerDependent, 64, mpool.AllocationCapacityClassDefault)
-				require.NoError(t, err)
-				nt := &nodeTemplate{node: node}
-				require.NoError(t, nt.compileExpressions(proc.Ctx, append(append([]*plan.Expr(nil), tc.filters...), col, payload)))
-				require.NotNil(t, nt.direct)
-				if !batched {
-					nt.direct = nil
-				}
-				r := &region{template: &regionTemplate{owner: 1}, execution: &Execution{allocation: allocation}, proc: child, budget: budget}
-				c := &cursor{region: r, template: nt, input: input, eof: true}
-				r.cursors = []*cursor{c}
-				before := budget.Used()
-				task := &pullTask{cursor: c, maxRows: rows}
-				require.NoError(t, vm.RunContinuation(child.Ctx, budget, task, nil))
-				if task.result != nil {
-					for i := range task.result.RowCount() {
-						require.Equal(t, "payload longer than an inline value", string(task.result.Vecs[1].GetBytesAt(i)))
-						if task.result.Vecs[0].IsNull(uint64(i)) {
-							kept = append(kept, -1)
-						} else {
-							kept = append(kept, vector.GetFixedAtNoTypeCheck[int64](task.result.Vecs[0], i))
-						}
-					}
-				}
-				require.NoError(t, r.close(nil))
-				require.Equal(t, before, budget.Used())
-				return kept, budget.Peak() - before
+			proc := testutil.NewProcessWithOwnedMPool(t, t.Name(), mpool.MustNewZero())
+			defer proc.Free()
+			mp := proc.Mp()
+			input := batch.NewWithSize(1)
+			defer input.Clean(mp)
+			input.Vecs[0] = vector.NewVec(types.T_int32.ToType(), mp)
+			for i := range rows {
+				require.NoError(t, vector.AppendFixed(input.Vecs[0], int32(i), false, mp))
 			}
-			want, rowPeak := run(false)
-			got, batchPeak := run(true)
-			require.Equal(t, want, got)
-			require.LessOrEqual(t, batchPeak, rowPeak)
+			input.SetRowCount(rows)
+			budget, err := proc.GetExecutionResourceBudget()
+			require.NoError(t, err)
+			registry, err := mpool.NewAllocationAccountRegistry(1, 1<<10)
+			require.NoError(t, err)
+			account, err := registry.OpenWithController(tc.limit, budget)
+			require.NoError(t, err)
+			defer func() {
+				account.Seal()
+				_, err := registry.Finalize(account)
+				require.NoError(t, err)
+			}()
+			allocation, err := mp.WithAccount(account, mpool.AllocationOwnerDependent, 64, mpool.AllocationCapacityClassDefault)
+			require.NoError(t, err)
+
+			col := filterCol(types.T_int32, 0)
+			wide := filterCast(t, col, types.T_int64)
+			node := &plan.Node{NodeType: plan.Node_FILTER, ProjectList: []*plan.Expr{col}, FilterList: []*plan.Expr{
+				filterFunc(t, ">=", types.T_bool, wide, filterInt64(0)),
+				filterFunc(t, "<", types.T_bool, wide, filterInt64(0)),
+			}}
+			nt := &nodeTemplate{node: node}
+			require.NoError(t, nt.compileExpressions(proc.Ctx, append(append([]*plan.Expr(nil), node.FilterList...), col)))
+			require.NotNil(t, nt.direct)
+			before := budget.Used()
+			r := &region{template: &regionTemplate{}, execution: &Execution{allocation: allocation}, proc: proc, budget: budget}
+			c := &cursor{region: r, template: nt, eof: true}
+			r.cursors = []*cursor{c}
+			var peak uint64
+			for i := range 3 {
+				c.input, c.row = input, 0
+				err := vm.RunContinuation(proc.Ctx, budget, &pullTask{cursor: c, maxRows: rows}, nil)
+				require.Equal(t, before, budget.Used())
+				if tc.full {
+					require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
+					break
+				}
+				require.NoError(t, err)
+				if i == 0 {
+					peak = budget.Peak()
+				}
+				require.Equal(t, peak, budget.Peak())
+			}
+			require.NoError(t, r.close(nil))
+			require.Equal(t, before, budget.Used())
 		})
 	}
 }
