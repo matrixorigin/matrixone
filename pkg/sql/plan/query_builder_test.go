@@ -6592,6 +6592,157 @@ func TestGroupConcatGroupingSetOrderScalarWrappersMaterializeAlias(t *testing.T)
 	}
 }
 
+func TestGroupConcatGroupingSetOrderSpecialStorage(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		typ  plan.Type
+	}{
+		{"enum-empty", plan.Type{Id: int32(types.T_enum), Enumvalues: ",9,2"}},
+		{"enum", plan.Type{Id: int32(types.T_enum), Enumvalues: "9,2"}},
+		{"set", plan.Type{Id: int32(types.T_uint64), Enumvalues: "9,2"}},
+		{"set-empty", plan.Type{Id: int32(types.T_uint64), Enumvalues: ",9,2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newMock := func() *MockOptimizer {
+				mock := newGroupConcatGroupingSetOptimizer()
+				mock.ctxt.tables["t"].Cols[0].Name = "e"
+				mock.ctxt.tables["t"].Cols[0].Typ = tc.typ
+				return mock
+			}
+			for _, groupBy := range []string{"GROUP BY e WITH ROLLUP", "GROUP BY GROUPING SETS ((e), ())", "GROUP BY CUBE(e)"} {
+				for _, order := range []struct{ selectCol, expr string }{
+					{"e", "ABS(e)"}, {"t.e", "ABS(t.e)"}, {"e AS ea", "ABS(ea)"},
+					{"e", "e + 0"}, {"e", "CAST(e AS SIGNED)"}, {"e", "CAST(e AS DOUBLE)"},
+					{"e", "e = 2"}, {"e", "e IN (1, 2)"}, {"e", "NOT e"},
+					{"e", "CASE WHEN e THEN 1 ELSE 0 END"},
+				} {
+					t.Run(groupBy+"/"+order.expr, func(t *testing.T) {
+						p, err := runOneStmt(newMock(), t, "SELECT "+order.selectCol+", GROUP_CONCAT(v) AS g FROM t "+groupBy+" ORDER BY "+order.expr)
+						require.NoError(t, err)
+						query := p.GetQuery()
+						requireGroupConcatGroupingSetCalls(t, query, 1)
+						sorts := collectReachableSortNodes(query)
+						require.Len(t, sorts, 1)
+						require.Len(t, sorts[0].OrderBy, 1)
+						require.NotNil(t, sorts[0].OrderBy[0].Expr.GetCol())
+						require.EqualValues(t, 2, sorts[0].OrderBy[0].Expr.GetCol().ColPos)
+						var branches int
+						for _, node := range query.Nodes {
+							if node.NodeType != plan.Node_UNION_ALL {
+								continue
+							}
+							for _, child := range node.Children {
+								projects := query.Nodes[child].ProjectList
+								require.Len(t, projects, 3)
+								raw := false
+								require.NoError(t, visitPlanExprTree(projects[2], func(expr *plan.Expr) error {
+									if fn := expr.GetF(); fn != nil {
+										if fn.Func.ObjName == "cast" && len(fn.Args) > 0 {
+											require.False(t, types.T(fn.Args[0].Typ.Id).IsMySQLString() && makeTypeByPlan2Type(expr.Typ).IsNumeric(),
+												"numeric sort must not cast a display string: %s", expr)
+										}
+									}
+									if expr.GetCol() != nil && expr.Typ.Id == tc.typ.Id {
+										raw = true
+									}
+									return nil
+								}))
+								require.True(t, raw, "numeric key must consume storage: %s", projects[2])
+								branches++
+							}
+						}
+						require.Equal(t, 2, branches)
+					})
+				}
+				for _, order := range []struct{ projection, expr, fn string }{
+					{"GROUP_CONCAT(v)", "CONCAT(e, 'x')", "concat"},
+					{"GROUP_CONCAT(v)", "LOWER(e)", "lower"},
+					{"GROUP_CONCAT(v)", "LENGTH(e)", "length"},
+					{"LENGTH(GROUP_CONCAT(v)) + RAND()", "ABS(g)", "abs"},
+				} {
+					t.Run(groupBy+"/"+order.expr, func(t *testing.T) {
+						p, err := runOneStmt(newMock(), t, "SELECT e, "+order.projection+" AS g FROM t "+groupBy+" ORDER BY "+order.expr)
+						require.NoError(t, err)
+						query := p.GetQuery()
+						require.Equal(t, []string{"e", "g"}, query.Headings)
+						requireGroupConcatGroupingSetCalls(t, query, 1)
+						sorts := collectReachableSortNodes(query)
+						require.Len(t, sorts, 1)
+						key := sorts[0].OrderBy[0].Expr
+						require.Equal(t, order.fn, key.GetF().GetFunc().GetObjName())
+						randCalls := 0
+						branches := 0
+						for _, node := range query.Nodes {
+							if node.NodeType != plan.Node_UNION_ALL {
+								continue
+							}
+							for _, child := range node.Children {
+								projects := query.Nodes[child].ProjectList
+								require.Len(t, projects, 2)
+								require.NoError(t, visitPlanExprTree(projects[1], func(expr *plan.Expr) error {
+									if expr.GetF().GetFunc().GetObjName() == "rand" {
+										randCalls++
+									}
+									return nil
+								}))
+								branches++
+							}
+						}
+						require.Equal(t, 2, branches)
+						if order.fn == "abs" {
+							require.Equal(t, 2, randCalls)
+							require.EqualValues(t, 1, key.GetF().Args[0].GetCol().ColPos)
+						} else {
+							require.Equal(t, 0, randCalls)
+							require.EqualValues(t, 0, key.GetF().Args[0].GetCol().ColPos)
+						}
+					})
+				}
+			}
+			t.Run("DISTINCT", func(t *testing.T) {
+				p, err := runOneStmt(newMock(), t, "SELECT DISTINCT e, GROUP_CONCAT(v) AS g FROM t GROUP BY e WITH ROLLUP ORDER BY ABS(e)")
+				require.NoError(t, err)
+				require.Equal(t, []string{"e", "g"}, p.GetQuery().Headings)
+				requireGroupConcatGroupingSetCalls(t, p.GetQuery(), 1)
+				require.True(t, hasAggAboveUnionAll(p))
+				query := p.GetQuery()
+				for _, node := range query.Nodes {
+					if node.NodeType == plan.Node_UNION_ALL {
+						require.Len(t, node.ProjectList, 3)
+					}
+				}
+				rawPayloadAggs := 0
+				for _, node := range query.Nodes {
+					if node.NodeType == plan.Node_AGG && len(node.GroupBy) == 3 && len(node.AggList) == 0 {
+						require.Equal(t, []int32{0, 1}, node.GroupByHashKey,
+							"raw shadow must not participate in visible DISTINCT equality")
+						rawPayloadAggs++
+					}
+				}
+				require.Equal(t, 3, rawPayloadAggs)
+				sorts := collectReachableSortNodes(query)
+				require.Len(t, sorts, 1)
+				abs := sorts[0].OrderBy[0].Expr
+				if col := abs.GetCol(); col != nil {
+					orderProject := query.Nodes[sorts[0].Children[0]]
+					abs = orderProject.ProjectList[col.ColPos]
+				}
+				require.Equal(t, "abs", abs.GetF().GetFunc().GetObjName())
+				raw := false
+				require.NoError(t, visitPlanExprTree(abs, func(expr *plan.Expr) error {
+					if col := expr.GetCol(); col != nil {
+						require.EqualValues(t, 2, col.ColPos, "ABS must read the storage shadow")
+						require.True(t, types.T(expr.Typ.Id).IsInteger())
+						raw = true
+					}
+					return nil
+				}))
+				require.True(t, raw)
+			})
+		})
+	}
+}
+
 // Ignore duplicate-elimination aggregates when counting grouping branches.
 func requireGroupConcatGroupingSetCalls(t *testing.T, query *plan.Query, perBranch int) {
 	t.Helper()
