@@ -4087,6 +4087,20 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				if qualifyErr != nil {
 					return 0, qualifyErr
 				}
+				// As in OrderBinder, a fresh GROUP_CONCAT sort expression may
+				// reuse an exact visible expression. Match after source qualification
+				// and before binding, which would allocate another aggregate slot.
+				if uses, bound := orderGroupConcatUsage(qualifiedOrderExpr, branchCtx.groupConcatByExpr); uses && !bound {
+					for _, field := range branchCtx.projectByAst {
+						if field.pos >= 0 && int(field.pos) < resultLen && orderExprEqual(qualifiedOrderExpr, field.ast) {
+							expr = GetColExpr(ctx.projects[field.pos].Typ, ctx.projectTag, field.pos)
+							break
+						}
+					}
+					if expr != nil {
+						break
+					}
+				}
 				branchProjectionBinder := NewProjectionBinder(builder, branchCtx, NewHavingBinder(builder, branchCtx))
 				branchExpr, bindErr := branchProjectionBinder.BindExpr(qualifiedOrderExpr, 0, true)
 				if bindErr != nil {
@@ -8246,9 +8260,7 @@ func groupingSetOrderMatchesSelectExpr(
 	}
 	if len(aliasCalls) > 0 {
 		if _, bound := orderGroupConcatUsage(qualifiedOrder, aliasCalls); bound {
-			// A bare alias can bind directly to its visible UNION column. A
-			// wrapper such as HEX(g) must stay branch-local because structural
-			// matching could otherwise redirect it to a sibling h projection.
+			// A bare alias can bind directly to its visible UNION column.
 			if name, ok := unwrapParenExpr(astExpr).(*tree.UnresolvedName); ok && name.NumParts == 1 {
 				for _, selectExpr := range selectList {
 					if selectExpr.As == nil || selectExpr.As.Empty() ||
@@ -8260,7 +8272,25 @@ func groupingSetOrderMatchesSelectExpr(
 					}
 				}
 			}
-			return nil, false, true, nil
+			// Preserve an explicit aggregate alias's branch slot when its
+			// wrapper matches a structurally identical sibling projection.
+			// A computed alias must instead be read from the UNION output to
+			// avoid repeating scalar evaluations (for example RAND()).
+			for _, selectExpr := range selectList {
+				if !orderExprEqual(qualifiedOrder, selectExpr.Expr) {
+					continue
+				}
+				allDirect := true
+				walkOrderGroupConcats(qualifiedOrder, func(fn *tree.FuncExpr) {
+					if pos, ok := aliasCalls[fn]; ok && unwrapParenExpr(selectList[pos].Expr) != fn {
+						allDirect = false
+					}
+				})
+				return nil, false, allDirect, nil
+			}
+			// With no sibling match, bind the wrapper against the materialized
+			// visible columns unless its own expression requires a branch key.
+			return nil, false, false, nil
 		}
 	}
 	for _, selectExpr := range selectList {
@@ -8327,6 +8357,13 @@ func groupingSetOrderNeedsHiddenProject(selectList tree.SelectExprs, astExpr tre
 			// subquery while its outer source scope is still available.
 			needsHidden = true
 			return false
+		case *tree.FuncExpr:
+			// Fresh aggregate and window calls need the original branch scope,
+			// even when every column named by their arguments is visible.
+			if typedExpr.WindowSpec != nil || (typedExpr.FuncName != nil && function.GetFunctionIsAggregateByName(typedExpr.FuncName.Compare())) {
+				needsHidden = true
+				return false
+			}
 		case *tree.UnresolvedName:
 			if typedExpr.Star {
 				return true

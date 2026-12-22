@@ -6288,24 +6288,9 @@ func TestGroupConcatRollupExactWrappedAliasIdentity(t *testing.T) {
 		{name: "cube shares hidden key path", groupBy: "GROUP BY CUBE(k)", orderBy: "HEX(g)", wantSlots: []int32{3}},
 	}
 
-	newOptimizer := func() *MockOptimizer {
-		mock := NewMockOptimizer(true)
-		mock.ctxt.tables["t"] = &TableDef{
-			TblId:     9001,
-			Name:      "t",
-			TableType: catalog.SystemOrdinaryRel,
-			Cols: []*ColDef{
-				{Name: "k", ColId: 0, Typ: plan.Type{Id: int32(types.T_int32), NotNullable: true}},
-				{Name: "v", ColId: 1, Typ: plan.Type{Id: int32(types.T_varchar), Width: 25}},
-			},
-		}
-		mock.ctxt.objects["t"] = &ObjectRef{Obj: 9001, ObjName: "t", SchemaName: "tpch"}
-		return mock
-	}
-
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(newOptimizer(), t,
+			logicPlan, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
 				"SELECT k, GROUP_CONCAT(v) AS g, HEX(GROUP_CONCAT(v)) AS h "+
 					"FROM t "+tc.groupBy+" ORDER BY "+tc.orderBy)
 			require.NoError(t, err)
@@ -6340,6 +6325,151 @@ func TestGroupConcatRollupExactWrappedAliasIdentity(t *testing.T) {
 				gotSlots = append(gotSlots, col.ColPos)
 			}
 			require.Equal(t, tc.wantSlots, gotSlots)
+		})
+	}
+}
+
+func newGroupConcatGroupingSetOptimizer() *MockOptimizer {
+	mock := NewMockOptimizer(true)
+	mock.ctxt.tables["t"] = &TableDef{
+		TblId:     9001,
+		Name:      "t",
+		TableType: catalog.SystemOrdinaryRel,
+		Cols: []*ColDef{
+			{Name: "k", ColId: 0, Typ: plan.Type{Id: int32(types.T_int32), NotNullable: true}},
+			{Name: "v", ColId: 1, Typ: plan.Type{Id: int32(types.T_varchar), Width: 25}},
+		},
+	}
+	mock.ctxt.objects["t"] = &ObjectRef{Obj: 9001, ObjName: "t", SchemaName: "tpch"}
+	return mock
+}
+
+func TestGroupConcatGroupingSetDistinctOrderReusesProjection(t *testing.T) {
+	const score = "GROUPING(k) + LENGTH(GROUP_CONCAT(v))"
+	for _, groupBy := range []string{
+		"GROUP BY k WITH ROLLUP",
+		"GROUP BY GROUPING SETS ((k), ())",
+		"GROUP BY CUBE(k)",
+	} {
+		for _, orderBy := range []string{score, "score"} {
+			t.Run(groupBy+" ORDER BY "+orderBy, func(t *testing.T) {
+				p, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+					"SELECT DISTINCT k, "+score+" AS score FROM t "+groupBy+" ORDER BY "+orderBy)
+				require.NoError(t, err)
+				require.Equal(t, []string{"k", "score"}, p.GetQuery().Headings)
+				require.Equal(t, int32(1), firstSortColPos(t, p))
+				require.True(t, hasAggAboveUnionAll(p))
+				requireGroupConcatGroupingSetCalls(t, p.GetQuery(), 1)
+			})
+		}
+	}
+
+	// A fresh ORDER BY call with no matching visible expression must still
+	// have an independent aggregate slot and warning in each branch.
+	p, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+		"SELECT k, GROUP_CONCAT(v) AS g FROM t GROUP BY k WITH ROLLUP ORDER BY "+score)
+	require.NoError(t, err)
+	requireGroupConcatGroupingSetCalls(t, p.GetQuery(), 2)
+	_, err = runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+		"SELECT DISTINCT k, GROUP_CONCAT(v) AS g FROM t GROUP BY k WITH ROLLUP ORDER BY "+score)
+	require.ErrorContains(t, err, "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
+
+	// Reusing the selected score must leave a separate selected GROUP_CONCAT
+	// call intact, even when the two aggregate calls have identical arguments.
+	p, err = runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+		"SELECT DISTINCT k, "+score+" AS score, GROUP_CONCAT(v) AS independent "+
+			"FROM t GROUP BY k WITH ROLLUP ORDER BY "+score)
+	require.NoError(t, err)
+	require.Equal(t, int32(1), firstSortColPos(t, p))
+	requireGroupConcatGroupingSetCalls(t, p.GetQuery(), 2)
+
+	// When a wrapper includes an alias and a fresh aggregate whose argument
+	// is visible, it still needs that fresh aggregate bound in each branch.
+	p, err = runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+		"SELECT k, GROUP_CONCAT(v) AS g FROM t GROUP BY k WITH ROLLUP "+
+			"ORDER BY LENGTH(g) + LENGTH(GROUP_CONCAT(k))")
+	require.NoError(t, err)
+	requireGroupConcatGroupingSetCalls(t, p.GetQuery(), 2)
+}
+
+// Ignore duplicate-elimination aggregates when counting grouping branches.
+func requireGroupConcatGroupingSetCalls(t *testing.T, query *plan.Query, perBranch int) {
+	t.Helper()
+	require.EqualValues(t, 2*perBranch, query.WarningExpressionCount)
+	branches := 0
+	for _, node := range query.Nodes {
+		calls := 0
+		for _, agg := range node.AggList {
+			if agg.GetF().GetFunc().GetObjName() == NameGroupConcat {
+				calls++
+			}
+		}
+		if calls > 0 {
+			require.Equal(t, perBranch, calls)
+			branches++
+		}
+	}
+	require.Equal(t, 2, branches)
+}
+
+func TestGroupConcatGroupingSetOrderUsesMaterializedVolatileAlias(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		groupBy     string
+		extraSelect string
+		headings    []string
+		perBranch   int
+	}{
+		{name: "rollup", groupBy: "GROUP BY k WITH ROLLUP", headings: []string{"k", "g"}, perBranch: 1},
+		{name: "grouping sets", groupBy: "GROUP BY GROUPING SETS ((k), ())", headings: []string{"k", "g"}, perBranch: 1},
+		{name: "cube", groupBy: "GROUP BY CUBE(k)", headings: []string{"k", "g"}, perBranch: 1},
+		{
+			name:        "structurally matching sibling computes its own RAND",
+			groupBy:     "GROUP BY k WITH ROLLUP",
+			extraSelect: ", LENGTH(GROUP_CONCAT(v)) + RAND() + 1 AS h",
+			headings:    []string{"k", "g", "h"},
+			perBranch:   2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+				"SELECT k, LENGTH(GROUP_CONCAT(v)) + RAND() AS g"+tc.extraSelect+" FROM t "+tc.groupBy+" ORDER BY g + 1")
+			require.NoError(t, err)
+			query := p.GetQuery()
+			require.Equal(t, tc.headings, query.Headings)
+			requireGroupConcatGroupingSetCalls(t, query, tc.perBranch)
+
+			// The visible alias is evaluated once in each grouping branch.
+			var randCalls int
+			countRand := func(expr *plan.Expr) error {
+				if expr.GetF().GetFunc().GetObjName() == "rand" {
+					randCalls++
+				}
+				return nil
+			}
+			for _, node := range query.Nodes {
+				for _, project := range node.ProjectList {
+					require.NoError(t, visitPlanExprTree(project, countRand))
+				}
+				for _, order := range node.OrderBy {
+					require.NoError(t, visitPlanExprTree(order.Expr, countRand))
+				}
+			}
+			require.Equal(t, 2*tc.perBranch, randCalls)
+
+			sortNodes := collectReachableSortNodes(query)
+			require.Len(t, sortNodes, 1)
+			require.Len(t, sortNodes[0].OrderBy, 1)
+			key := sortNodes[0].OrderBy[0].Expr
+			require.Equal(t, "+", key.GetF().GetFunc().GetObjName())
+			var cols []int32
+			require.NoError(t, visitPlanExprTree(key, func(expr *plan.Expr) error {
+				if col := expr.GetCol(); col != nil {
+					cols = append(cols, col.ColPos)
+				}
+				return nil
+			}))
+			require.Equal(t, []int32{1}, cols)
 		})
 	}
 }
