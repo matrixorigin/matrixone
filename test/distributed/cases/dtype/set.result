@@ -154,7 +154,7 @@ select * from set01 order by id;
 4  ¦  red,blue  𝄀
 5  ¦  null
 insert into set01 values (6, 'yellow');
-internal error: convert to MySQL set failed: item yellow is not in set [red,green,blue]
+Data truncated for SET value "yellow"
 drop table if exists set02;
 create table set02 as select colors from set01;
 show create table set02;
