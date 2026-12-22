@@ -2450,6 +2450,7 @@ func float64ToOthers(proc *process.Process,
 	source vector.FunctionParameterWrapper[float64],
 	toType types.Type, result vector.FunctionResultWrapper, length int, mode castMode, strictStringWidth ...bool) error {
 	ctx := proc.Ctx
+	// typeswitch:partial only TIME is supported; other temporal conversions remain unsupported.
 	switch toType.Oid {
 	case types.T_bool:
 		rs := vector.MustFunctionResult[bool](result)
