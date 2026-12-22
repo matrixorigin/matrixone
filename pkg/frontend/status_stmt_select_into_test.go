@@ -101,6 +101,20 @@ func TestExecuteStatusStmtSelectIntoAssignsUserVariable(t *testing.T) {
 	require.Equal(t, int64(7), value.Value)
 }
 
+func TestExecuteStatusStmtSelectIntoNilRunResultReportsAffectedRows(t *testing.T) {
+	stmt := &tree.Select{IntoVars: []*tree.VarExpr{{Name: "out"}}}
+	ses, execCtx := newSelectIntoStatusTestContext(stmt, &statusStmtTestRunner{})
+	execCtx.selectInto = newSelectIntoUserVariables(stmt.IntoVars)
+	seedSelectIntoCollector(execCtx.selectInto, int64(7))
+
+	require.NoError(t, executeStatusStmt(ses, execCtx))
+	require.NotNil(t, execCtx.runResult)
+	require.Equal(t, uint64(1), execCtx.runResult.AffectRows)
+	value, err := ses.GetUserDefinedVar("out")
+	require.NoError(t, err)
+	require.Equal(t, int64(7), value.Value)
+}
+
 func TestExecuteStatusStmtSelectIntoEmptyResultReportsZeroAffectedRows(t *testing.T) {
 	stmt := &tree.Select{IntoVars: []*tree.VarExpr{{Name: "out"}}}
 	ses, execCtx := newSelectIntoStatusTestContext(stmt, &statusStmtTestRunner{result: &util.RunResult{AffectRows: 9}})
@@ -129,6 +143,26 @@ func TestExecuteStatusStmtSelectIntoRejectsInvalidOrFailedExecution(t *testing.T
 		stmt := &tree.Select{IntoVars: []*tree.VarExpr{{Name: "out"}}}
 		ses, execCtx := newSelectIntoStatusTestContext(stmt, &statusStmtTestRunner{err: errors.New("runner failed")})
 		require.ErrorContains(t, executeStatusStmt(ses, execCtx), "runner failed")
+		require.Nil(t, execCtx.runResult)
+	})
+
+	t.Run("runner error with affected rows", func(t *testing.T) {
+		stmt := &tree.Select{IntoVars: []*tree.VarExpr{{Name: "out"}}}
+		runnerErr := errors.New("runner failed")
+		ses, execCtx := newSelectIntoStatusTestContext(stmt, &statusStmtTestRunner{
+			result: &util.RunResult{AffectRows: 9},
+			err:    runnerErr,
+		})
+		require.NoError(t, ses.SetUserDefinedVar("out", int64(3), "set @out = 3"))
+		execCtx.selectInto = newSelectIntoUserVariables(stmt.IntoVars)
+		seedSelectIntoCollector(execCtx.selectInto, int64(7))
+
+		require.ErrorIs(t, executeStatusStmt(ses, execCtx), runnerErr)
+		require.NotNil(t, execCtx.runResult)
+		require.Equal(t, uint64(0), execCtx.runResult.AffectRows)
+		value, err := ses.GetUserDefinedVar("out")
+		require.NoError(t, err)
+		require.Equal(t, int64(3), value.Value)
 	})
 
 	t.Run("collector not initialized", func(t *testing.T) {
@@ -160,6 +194,20 @@ func TestExecuteStatusStmtInBackSelectIntoAssignsUserVariable(t *testing.T) {
 	require.Equal(t, int64(7), value.Value)
 }
 
+func TestExecuteStatusStmtInBackSelectIntoNilRunResultReportsAffectedRows(t *testing.T) {
+	stmt := &tree.Select{IntoVars: []*tree.VarExpr{{Name: "out"}}}
+	backSes, upstream, execCtx := newBackSelectIntoStatusTestContext(t, stmt, &statusStmtTestRunner{})
+	execCtx.selectInto = newSelectIntoUserVariables(stmt.IntoVars)
+	seedSelectIntoCollector(execCtx.selectInto, int64(7))
+
+	require.NoError(t, executeStatusStmtInBack(backSes, execCtx))
+	require.NotNil(t, execCtx.runResult)
+	require.Equal(t, uint64(1), execCtx.runResult.AffectRows)
+	value, err := upstream.GetUserDefinedVar("out")
+	require.NoError(t, err)
+	require.Equal(t, int64(7), value.Value)
+}
+
 func TestExecuteStatusStmtInBackSelectIntoEmptyResultReportsZeroAffectedRows(t *testing.T) {
 	stmt := &tree.Select{IntoVars: []*tree.VarExpr{{Name: "out"}}}
 	backSes, _, execCtx := newBackSelectIntoStatusTestContext(t, stmt, &statusStmtTestRunner{result: &util.RunResult{AffectRows: 9}})
@@ -181,6 +229,39 @@ func TestExecuteStatusStmtInBackSelectIntoRejectsInvalidOrFailedExecution(t *tes
 		stmt := &tree.Select{IntoVars: []*tree.VarExpr{{Name: "out"}}}
 		backSes, _, execCtx := newBackSelectIntoStatusTestContext(t, stmt, &statusStmtTestRunner{err: errors.New("runner failed")})
 		require.ErrorContains(t, executeStatusStmtInBack(backSes, execCtx), "runner failed")
+		require.Nil(t, execCtx.runResult)
+	})
+
+	t.Run("runner error with affected rows", func(t *testing.T) {
+		stmt := &tree.Select{IntoVars: []*tree.VarExpr{{Name: "out"}}}
+		runnerErr := errors.New("runner failed")
+		backSes, upstream, execCtx := newBackSelectIntoStatusTestContext(t, stmt, &statusStmtTestRunner{
+			result: &util.RunResult{AffectRows: 9},
+			err:    runnerErr,
+		})
+		require.NoError(t, upstream.SetUserDefinedVar("out", int64(3), "set @out = 3"))
+		execCtx.selectInto = newSelectIntoUserVariables(stmt.IntoVars)
+		seedSelectIntoCollector(execCtx.selectInto, int64(7))
+
+		require.ErrorIs(t, executeStatusStmtInBack(backSes, execCtx), runnerErr)
+		require.NotNil(t, execCtx.runResult)
+		require.Equal(t, uint64(0), execCtx.runResult.AffectRows)
+		value, err := upstream.GetUserDefinedVar("out")
+		require.NoError(t, err)
+		require.Equal(t, int64(3), value.Value)
+	})
+
+	t.Run("runner error without into", func(t *testing.T) {
+		stmt := &tree.Select{}
+		runnerErr := errors.New("runner failed")
+		backSes, _, execCtx := newBackSelectIntoStatusTestContext(t, stmt, &statusStmtTestRunner{
+			result: &util.RunResult{AffectRows: 9},
+			err:    runnerErr,
+		})
+
+		require.ErrorIs(t, executeStatusStmtInBack(backSes, execCtx), runnerErr)
+		require.NotNil(t, execCtx.runResult)
+		require.Equal(t, uint64(9), execCtx.runResult.AffectRows)
 	})
 
 	t.Run("collector not initialized", func(t *testing.T) {
