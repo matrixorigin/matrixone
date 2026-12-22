@@ -41853,8 +41853,9 @@ yydefault:
 	case 2635:
 		yyDollar = yyS[yypt-2 : yypt+1]
 		var yyLOCAL tree.Statement
-//line mysql_sql.y:17859
+//line mysql_sql.y:17858
 		{
+			yylex.(*Lexer).markDigestOrderBy(yyDollar[2].selectUnion().OrderBy)
 			yyDollar[2].selectUnion().IsPerform = true
 			if intoErr := tree.ValidatePerformSelectIntoPlacement(yyDollar[2].selectUnion()); intoErr != "" {
 				yylex.Error(intoErr)

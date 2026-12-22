@@ -17856,8 +17856,8 @@ do_expression:
     }
 
 perform_stmt:
-    PERFORM perform_select
-    {
+    PERFORM perform_select {
+        yylex.(*Lexer).markDigestOrderBy($2.OrderBy)
         $2.IsPerform = true
         if intoErr := tree.ValidatePerformSelectIntoPlacement($2); intoErr != "" {
             yylex.Error(intoErr)
