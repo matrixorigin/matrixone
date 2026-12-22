@@ -156,6 +156,9 @@ func (builder *QueryBuilder) makeIndexPartExpr(
 	}
 
 	length := prefixLengths[colName]
+	if length == unicodeCIWeightPart {
+		return unicodeWeight(builder.GetContext(), expr)
+	}
 	if length <= 0 {
 		return expr, nil
 	}
@@ -185,6 +188,9 @@ func (builder *QueryBuilder) makeIndexPartExprFromInputExpr(
 ) (*plan.Expr, error) {
 	expr := DeepCopyExpr(inputExpr)
 	length := prefixLengths[colName]
+	if length == unicodeCIWeightPart {
+		return unicodeWeight(builder.GetContext(), expr)
+	}
 	if length <= 0 {
 		return expr, nil
 	}
@@ -1843,14 +1849,9 @@ func (builder *QueryBuilder) validateUnusedODKU(
 		builder.odkuValidationParams = previousParams
 		builder.qry.Steps = previousSteps
 	}()
-	updates, _, _, err := builder.bindOnDuplicateAssignments(bindCtx, tableDef, scanTag, selectTag, assignments)
+	_, _, _, err := builder.bindOnDuplicateAssignments(bindCtx, tableDef, scanTag, selectTag, assignments)
 	if err != nil {
 		return err
-	}
-	for _, name := range tableDef.Pkey.Names {
-		if _, ok := updates[name]; ok {
-			return moerr.NewUnsupportedDML(builder.GetContext(), "update primary key on duplicate")
-		}
 	}
 	dependencies := NewGetParamRule()
 	for _, node := range builder.qry.Nodes[firstNewNode:] {
@@ -2004,17 +2005,6 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			updateExprs[col.Name] = genExpr
 			orderedNames = append(orderedNames, col.Name)
 			orderedExprs = append(orderedExprs, genExpr)
-		}
-	}
-
-	for _, part := range tableDef.Pkey.Names {
-		if _, ok := updateExprs[part]; ok {
-			// Generated columns are auto-recomputed, not explicitly updated by the user.
-			// Allow them in PK even though they appear in updateExprs.
-			if idx, exists := tableDef.Name2ColIndex[part]; exists && tableDef.Cols[idx].GeneratedCol != nil {
-				continue
-			}
-			return 0, moerr.NewUnsupportedDML(builder.GetContext(), "update primary key on duplicate")
 		}
 	}
 
@@ -2282,7 +2272,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		}
 		var pkIdxInBat int32
 
-		prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+		prefixLengths, err := indexPartTransforms(idxDef)
 		if err != nil {
 			return 0, err
 		}
@@ -2439,7 +2429,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		// __mo_index_idx_col projection for index columns
 		argsLen := len(idxDef.Parts)
 		var idxIndexColExpr *plan.Expr
-		prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+		prefixLengths, err := indexPartTransforms(idxDef)
 		if err != nil {
 			return 0, err
 		}
@@ -2831,7 +2821,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			idxTableName := idxDef.IndexTableName
 
 			serialIdxPkExpr := func(idxDef *plan.IndexDef) (*plan.Expr, error) {
-				prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+				prefixLengths, err := indexPartTransforms(idxDef)
 				if err != nil {
 					return nil, err
 				}
@@ -3045,7 +3035,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				return 0, err
 			}
 			onList := []*plan.Expr{keyCond}
-			prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+			prefixLengths, err := indexPartTransforms(idxDef)
 			if err != nil {
 				return 0, err
 			}
@@ -3264,7 +3254,7 @@ func hasMaterializedInsertUniqueLockKey(tableDef *TableDef, skipUniqueIdx []bool
 }
 
 func insertUniqueLockKeyPrefixLengths(idxDef *IndexDef, skip bool) (map[string]int, bool, error) {
-	prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+	prefixLengths, err := indexPartTransforms(idxDef)
 	if err != nil {
 		return nil, false, err
 	}

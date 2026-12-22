@@ -96,6 +96,9 @@ func enumDefaultForTable(ctx CompilerContext, table *plan.TableDef) (enumDDLDefa
 }
 
 func getTableDDLColumnType(ctx CompilerContext, col *tree.ColumnTableDef, table *plan.TableDef) (plan.Type, error) {
+	if alias, ok := mysqlBooleanColumn(ctx, col); ok {
+		return alias, nil
+	}
 	decl, ok := col.Type.(*tree.T)
 	if !ok || (decl.InternalType.Oid != uint32(defines.MYSQL_TYPE_ENUM) && decl.InternalType.Oid != uint32(defines.MYSQL_TYPE_SET)) {
 		return getTypeFromAst(ctx.GetContext(), col.Type)
