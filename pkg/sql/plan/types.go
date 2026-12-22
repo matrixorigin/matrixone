@@ -586,14 +586,15 @@ type BindContext struct {
 	boundCtes map[string]*CTERef
 	headings  []string
 
-	groupTag     int32
-	aggregateTag int32
-	projectTag   int32
-	resultTag    int32
-	sinkTag      int32
-	windowTag    int32
-	timeTag      int32
-	sampleTag    int32
+	groupTag         int32
+	aggregateTag     int32
+	projectTag       int32
+	resultTag        int32
+	sinkTag          int32
+	windowTag        int32
+	timeTag          int32
+	timeBoundaryType *plan.Type
+	sampleTag        int32
 
 	groups     []*plan.Expr
 	aggregates []*plan.Expr
