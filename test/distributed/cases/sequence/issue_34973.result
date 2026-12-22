@@ -25,6 +25,14 @@ set autocommit = 1;
 select nextval('rn_first');
 ➤ nextval(rn_first)[12,65535,0]  𝄀
 3
+create sequence implicit_seq;
+set autocommit = 0;
+rename table implicit_seq to implicit_new;
+rollback;
+set autocommit = 1;
+select nextval('implicit_new');
+➤ nextval(implicit_new)[12,65535,0]  𝄀
+1
 create temporary table rn_first (id int);
 set autocommit = 0;
 alter table rn_first rename to shadow_new;

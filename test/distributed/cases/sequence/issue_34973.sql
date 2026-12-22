@@ -21,6 +21,12 @@ rollback;
 set autocommit = 1;
 
 select nextval('rn_first');
+create sequence implicit_seq;
+set autocommit = 0;
+rename table implicit_seq to implicit_new;
+rollback;
+set autocommit = 1;
+select nextval('implicit_new');
 create temporary table rn_first (id int);
 set autocommit = 0;
 alter table rn_first rename to shadow_new;

@@ -1057,7 +1057,9 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 	// before taking the table lock: retaining it in an explicit transaction
 	// would block the autonomous NEXTVAL allocator. Lock conflicts below
 	// retry with a fresh relation before any rename request is applied.
-	if !isTemp && alterTableHasRename(qry) {
+	// Standalone RENAME TABLE runs ALTER subscopes with its own implicit
+	// commit boundary, even when the session has autocommit disabled.
+	if !isTemp && alterTableHasRename(qry) && c.pn.GetDdl().GetRenameTable() == nil {
 		if err := checkSequenceRenameTxn(c.proc.Ctx, c.proc.GetTxnOperator(), rel); err != nil {
 			return err
 		}
