@@ -188,10 +188,10 @@ show create table enum01;
 Table    Create Table
 enum01    CREATE TABLE `enum01` (\n  `col1` enum('red','blue','green') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,\n  `col2` blob DEFAULT NULL,\n  `col3` json DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 desc enum01;
-Field    Type    Null    Key    Default    Extra    Comment
+Field    Type    Null    Key    Default    Extra
 col1    ENUM('red','blue','green')    YES        null
-col2    BLOB(0)    YES        null
-col3    JSON(0)    YES        null
+col2    blob    YES        null
+col3    json(0)    YES        null
 drop snapshot sp03;
 drop database db03;
 drop database db04;
