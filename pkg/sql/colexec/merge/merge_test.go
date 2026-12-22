@@ -20,6 +20,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -87,6 +89,82 @@ func TestMergePreservesQueryTerminalOverLateEdgeFailure(t *testing.T) {
 				}
 			}
 			t.Fatal("merge returned buffered data without reporting the query terminal")
+		})
+	}
+}
+
+// A CTE reader that stopped early, such as below a LIMIT, must receive until
+// the CTE's step ends, however long that takes; otherwise the step blocks for
+// good. After a failure, for other readers and for a killed query, Reset gives
+// up after the cleanup timeout as before.
+func TestMergeResetWaitsForSinkEnd(t *testing.T) {
+	oldTimeout, oldInterval := process.PipelineCleanupWaitTimeout, sinkEndCheckInterval
+	process.PipelineCleanupWaitTimeout, sinkEndCheckInterval = 10*time.Millisecond, 10*time.Millisecond
+	defer func() { process.PipelineCleanupWaitTimeout, sinkEndCheckInterval = oldTimeout, oldInterval }()
+
+	for _, test := range []struct {
+		name     string
+		sinkScan bool
+		failed   bool
+		kill     bool
+		waits    bool
+	}{
+		{name: "sink scan after a normal stop", sinkScan: true, waits: true},
+		{name: "sink scan after a failure", sinkScan: true, failed: true},
+		{name: "other reader", sinkScan: false},
+		{name: "killed query", sinkScan: true, kill: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			queryCtx := proc.Base.GetContextBase().BuildQueryCtx(proc.GetTopContext())
+			_, cancelQuery := process.GetQueryCtxFromProc(proc)
+			proc.BuildPipelineContext(queryCtx)
+			defer cancelQuery()
+			edge := process.NewPipelineEdge(1, 0)
+			proc.Reg.MergeReceivers = []*process.WaitRegister{edge}
+			merge := NewArgument().WithSinkScan(test.sinkScan)
+			defer merge.Release()
+			require.NoError(t, merge.Prepare(proc))
+			// Pipeline.Cleanup cancels the pipeline before Reset.
+			proc.Cancel(process.ErrPipelineStopped)
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				merge.Reset(proc, test.failed, nil)
+			}()
+			if test.kill {
+				time.Sleep(50 * time.Millisecond)
+				cancelQuery()
+			}
+			if !test.waits {
+				select {
+				case <-done:
+				case <-time.After(20 * time.Second):
+					t.Fatal("Reset did not give up")
+				}
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			// The step sends for longer than the cleanup timeout and several
+			// check intervals.
+			for range 5 {
+				time.Sleep(30 * time.Millisecond)
+				require.True(t, edge.SendDataDirect(ctx, batch.NewWithSize(0), proc.Mp()))
+			}
+			select {
+			case <-done:
+				t.Fatal("Reset returned before the step ended")
+			default:
+			}
+			edge.SendEnd()
+			select {
+			case <-done:
+			case <-time.After(20 * time.Second):
+				t.Fatal("Reset did not return after the step ended")
+			}
+			require.Empty(t, edge.Ch2)
 		})
 	}
 }

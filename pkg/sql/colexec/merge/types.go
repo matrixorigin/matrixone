@@ -15,6 +15,8 @@
 package merge
 
 import (
+	"time"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -130,7 +132,8 @@ func (merge *Merge) Reset(proc *process.Process, pipelineFailed bool, err error)
 	if merge.ctr.receiver == nil {
 		_ = merge.Prepare(proc)
 	}
-	if !merge.ctr.receiver.WaitingEndWithTimeout(process.PipelineCleanupWaitTimeout) {
+	if !merge.ctr.receiver.WaitingEndWithTimeout(process.PipelineCleanupWaitTimeout) &&
+		!merge.waitSinkEnd(proc, pipelineFailed) {
 		state := merge.ctr.receiver.State()
 		process.WarnPipelineCleanupf(
 			proc,
@@ -144,6 +147,25 @@ func (merge *Merge) Reset(proc *process.Process, pipelineFailed bool, err error)
 			pipelineFailed,
 			err)
 	}
+}
+
+// sinkEndCheckInterval is how often waitSinkEnd checks the query context.
+var sinkEndCheckInterval = time.Second
+
+// waitSinkEnd goes on receiving after a CTE reader stopped normally, such as
+// below a LIMIT, until the CTE's step ends. That step runs on and would block
+// for good once nobody receives; the query waits for it anyway. After a failure
+// the query cancels that step instead, and a killed query ends the wait.
+func (merge *Merge) waitSinkEnd(proc *process.Process, pipelineFailed bool) bool {
+	if !merge.SinkScan || pipelineFailed {
+		return false
+	}
+	for proc.GetQueryContextError() == nil {
+		if merge.ctr.receiver.WaitingEndWithTimeout(sinkEndCheckInterval) {
+			return true
+		}
+	}
+	return false
 }
 
 func (merge *Merge) Free(proc *process.Process, pipelineFailed bool, err error) {
