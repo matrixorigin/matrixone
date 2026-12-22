@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -29,8 +30,9 @@ import (
 // directly selected columns; it never falls back to the input-table scope.
 type distinctOrderBinder struct {
 	baseBinder
-	projectColBySource         map[[2]int32]int32
-	projectMergedUsingBySource map[string]int32
+	projectColBySource         map[[2]int32][]SelectField
+	projectMergedUsingBySource map[string][]SelectField
+	sourceProjects             []*plan.Expr
 }
 
 var errDistinctOrderNotProjected = moerr.NewInternalErrorNoCtx("DISTINCT ORDER BY expression is not available from the projection")
@@ -45,35 +47,42 @@ func newDistinctOrderBinder(projectionBinder *ProjectionBinder) *distinctOrderBi
 	b.impl = b
 	if b.ctx.normalizeGroupingSetDistinct {
 		// A generated grouping-set branch retains its source bindings.
-		// Index directly selected columns and merged USING columns by their
-		// bound source identities, preserving the first projection of each.
-		b.projectColBySource = make(map[[2]int32]int32, len(b.ctx.projectColByAst))
-		b.projectMergedUsingBySource = make(map[string]int32)
-		for _, field := range b.ctx.projectByAst {
-			if key, ok := b.mergedUsingColumnIdentity(field.ast); ok {
-				if _, exists := b.projectMergedUsingBySource[key]; !exists {
-					b.projectMergedUsingBySource[key] = field.pos
+		// Only directly selected columns, including syntactic merged USING
+		// columns recorded during unfolding, participate in source lookup.
+		b.sourceProjects = b.ctx.projects
+		// The generated branch normalizes each visible slot through a separate
+		// reference to the materialized projection. Compare the expressions that
+		// produced those slots, while they still carry the group-output identity.
+		if nodeID, ok := b.builder.tag2NodeID[b.ctx.projectTag]; ok {
+			node := b.builder.qry.Nodes[nodeID]
+			if node.NodeType == plan.Node_PROJECT && len(node.Children) == 1 {
+				input := b.builder.qry.Nodes[node.Children[0]]
+				if input.NodeType == plan.Node_PROJECT && len(input.ProjectList) >= len(b.ctx.projects) {
+					b.sourceProjects = input.ProjectList
 				}
-				continue
 			}
+		}
+		b.projectColBySource = make(map[[2]int32][]SelectField, len(b.ctx.projectColByAst))
+		b.projectMergedUsingBySource = make(map[string][]SelectField)
+		for _, field := range b.ctx.projectByAst {
 			pos, direct := b.ctx.projectColByAst[windowExprAstKey(field.ast)]
 			if !direct || pos != field.pos {
 				continue
 			}
-			key, ok := b.sourceColumnIdentity(field.ast)
-			if !ok {
+			if key, ok := b.mergedUsingColumnIdentity(field.ast); ok {
+				b.projectMergedUsingBySource[key] = append(b.projectMergedUsingBySource[key], field)
 				continue
 			}
-			if _, exists := b.projectColBySource[key]; !exists {
-				b.projectColBySource[key] = pos
+			if key, ok := b.sourceColumnIdentity(field.ast); ok {
+				b.projectColBySource[key] = append(b.projectColBySource[key], field)
 			}
 		}
 	}
 	return b
 }
 
-// Resolve a source column in the nearest matching binding scope. Explicit
-// database qualifiers must match the database of the resolved binding.
+// Resolve a source column with the same qualified-table and enclosing-scope
+// rules as baseBinder.resolveColRef.
 func (b *distinctOrderBinder) sourceColumnIdentity(expr tree.Expr) ([2]int32, bool) {
 	name, ok := unwrapParenExpr(expr).(*tree.UnresolvedName)
 	if !ok || name.Star || name.NumParts < 1 || name.NumParts > 3 {
@@ -81,6 +90,9 @@ func (b *distinctOrderBinder) sourceColumnIdentity(expr tree.Expr) ([2]int32, bo
 	}
 	col := name.ColName()
 	for ctx := b.ctx; ctx != nil; ctx = ctx.parent {
+		if ctx != b.ctx && ctx.binder == nil {
+			continue
+		}
 		var binding *Binding
 		if name.NumParts == 1 {
 			var found bool
@@ -92,7 +104,7 @@ func (b *distinctOrderBinder) sourceColumnIdentity(expr tree.Expr) ([2]int32, bo
 				return [2]int32{}, false
 			}
 		} else {
-			binding = ctx.resolveTableBinding(name.DbName(), name.TblName())
+			binding = b.resolveTableBinding(ctx, name.DbName(), name.TblName())
 			if binding == nil {
 				continue
 			}
@@ -191,22 +203,18 @@ func (b *distinctOrderBinder) projectColPosition(astExpr *tree.UnresolvedName, i
 	if err != nil {
 		return 0, err
 	}
-	if b.projectColBySource != nil {
-		if key, ok := b.mergedUsingColumnIdentity(qualified); ok {
-			if pos, selected := b.projectMergedUsingBySource[key]; selected {
-				return pos, nil
-			}
-			return 0, errDistinctOrderNotProjected
-		}
-		if key, ok := b.sourceColumnIdentity(qualified); ok {
-			if pos, selected := b.projectColBySource[key]; selected {
-				return pos, nil
-			}
-			return 0, errDistinctOrderNotProjected
-		}
-	}
+	// Exact AST identity takes precedence over source equivalence: two
+	// grouping-set slots can represent the same input but be nulled independently.
 	if pos, ok := b.ctx.projectColByAst[windowExprAstKey(qualified)]; ok {
 		return pos, nil
+	}
+	if b.projectColBySource != nil {
+		if key, ok := b.mergedUsingColumnIdentity(qualified); ok {
+			return b.sourceProjectPosition(qualified, b.projectMergedUsingBySource[key])
+		}
+		if key, ok := b.sourceColumnIdentity(qualified); ok {
+			return b.sourceProjectPosition(qualified, b.projectColBySource[key])
+		}
 	}
 	if b.projectColBySource != nil {
 		// Retain comparison-name matching for directly selected ASTs that
@@ -219,6 +227,50 @@ func (b *distinctOrderBinder) projectColPosition(astExpr *tree.UnresolvedName, i
 		}
 	}
 	return 0, errDistinctOrderNotProjected
+}
+
+// Source spelling equivalence alone cannot identify an independently nulled
+// grouping-set output. Prefer the resolved group slot, then the matching AST
+// spelling, and accept an otherwise ambiguous source only for equal projections.
+func (b *distinctOrderBinder) sourceProjectPosition(qualified tree.Expr, fields []SelectField) (int32, error) {
+	if len(fields) == 0 {
+		return 0, errDistinctOrderNotProjected
+	}
+	if groupPos, grouped := b.ctx.groupByAst[windowExprAstKey(qualified)]; grouped {
+		groupExpr, err := b.groupedColumnRef(groupPos, 0)
+		if err != nil {
+			return 0, err
+		}
+		for _, field := range fields {
+			if reflect.DeepEqual(b.sourceProjects[field.pos], groupExpr) {
+				return field.pos, nil
+			}
+		}
+		return 0, errDistinctOrderNotProjected
+	}
+	if len(fields) == 1 {
+		return fields[0].pos, nil
+	}
+
+	// Identifier case can differ while the qualification still identifies
+	// one particular group expression.
+	var matching []SelectField
+	for _, field := range fields {
+		if orderExprEqual(qualified, field.ast) {
+			matching = append(matching, field)
+		}
+	}
+	if len(matching) > 0 {
+		fields = matching
+	}
+
+	first := fields[0].pos
+	for _, field := range fields[1:] {
+		if !reflect.DeepEqual(b.sourceProjects[first], b.sourceProjects[field.pos]) {
+			return 0, errDistinctOrderNotProjected
+		}
+	}
+	return first, nil
 }
 
 func (b *distinctOrderBinder) projectColRef(pos int32) (*plan.Expr, error) {

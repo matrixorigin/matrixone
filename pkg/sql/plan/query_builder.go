@@ -9548,6 +9548,7 @@ func appendSelectList(
 		return nil, err
 	}
 	for _, selectExpr := range exprs {
+		start := len(selectList)
 		switch expr := selectExpr.Expr.(type) {
 		case tree.UnqualifiedStar:
 			cols, names, err := ctx.unfoldStar(builder.GetContext(), "", "", accountId == catalog.System_Account)
@@ -9663,6 +9664,22 @@ func appendSelectList(
 				Expr: newExpr,
 				As:   selectExpr.As,
 			})
+		}
+		if ctx.normalizeGroupingSetDistinct {
+			// Qualification of a bare merged USING column and unqualified
+			// star expansion emit COALESCE directly. Record these origins
+			// before preprocessing loses the distinction from a user function.
+			switch unwrapParenExpr(selectExpr.Expr).(type) {
+			case tree.UnqualifiedStar, *tree.UnresolvedName:
+				for i := start; i < len(selectList); i++ {
+					if _, merged := selectList[i].Expr.(*tree.FuncExpr); merged {
+						key := windowExprAstKey(selectList[i].Expr)
+						if _, exists := ctx.projectColByAst[key]; !exists {
+							ctx.projectColByAst[key] = int32(i)
+						}
+					}
+				}
+			}
 		}
 	}
 	return selectList, nil

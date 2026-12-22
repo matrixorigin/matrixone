@@ -6395,7 +6395,12 @@ func TestGroupConcatGroupingSetDistinctOrderReusesProjection(t *testing.T) {
 // Ignore duplicate-elimination aggregates when counting grouping branches.
 func requireGroupConcatGroupingSetCalls(t *testing.T, query *plan.Query, perBranch int) {
 	t.Helper()
-	require.EqualValues(t, 2*perBranch, query.WarningExpressionCount)
+	requireGroupConcatGroupingBranches(t, query, perBranch, 2)
+}
+
+func requireGroupConcatGroupingBranches(t *testing.T, query *plan.Query, perBranch, wantBranches int) {
+	t.Helper()
+	require.EqualValues(t, wantBranches*perBranch, query.WarningExpressionCount)
 	branches := 0
 	for _, node := range query.Nodes {
 		calls := 0
@@ -6409,7 +6414,7 @@ func requireGroupConcatGroupingSetCalls(t *testing.T, query *plan.Query, perBran
 			branches++
 		}
 	}
-	require.Equal(t, 2, branches)
+	require.Equal(t, wantBranches, branches)
 }
 
 func TestGroupConcatGroupingSetOrderUsesMaterializedVolatileAlias(t *testing.T) {
@@ -6669,10 +6674,33 @@ func TestGroupConcatGroupingSetDistinctQualifiedSourceIdentity(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
+		orderBy string
+		wantPos int32
+	}{
+		{"t.k + 1", 1},
+		{"k + 1", 1},
+		{"d.t.k + 1", 0},
+		{"t.K + 1", 1},
+		{"d.t.K + 1", 0},
+	} {
+		t.Run("distinct group slots/"+tc.orderBy, func(t *testing.T) {
+			mock := newGroupConcatGroupingSetOptimizer()
+			mock.ctxt.dbs["d"] = true
+			mock.ctxt.objects["t"].SchemaName = "d"
+			p, err := runOneStmt(mock, t,
+				"SELECT DISTINCT d.t.k, t.k, LENGTH(GROUP_CONCAT(v)) AS n FROM d.t "+
+					"GROUP BY GROUPING SETS ((1), (2)) ORDER BY "+tc.orderBy)
+			require.NoError(t, err)
+			requireGroupingSetMaterializedOrder(t, p.GetQuery(), 1, 0, 0, tc.wantPos)
+		})
+	}
+
+	for _, tc := range []struct {
 		name, sql, wantErr string
 	}{
 		{"wrong database", "SELECT DISTINCT d.t.k, LENGTH(GROUP_CONCAT(v)) FROM d.t GROUP BY d.t.k WITH ROLLUP ORDER BY other.t.k + 1", "missing FROM-clause entry"},
 		{"wrong table", "SELECT DISTINCT d.t.k, LENGTH(GROUP_CONCAT(v)) FROM d.t GROUP BY d.t.k WITH ROLLUP ORDER BY other_tbl.k + 1", "missing FROM-clause entry"},
+		{"unselected group slot", "SELECT DISTINCT d.t.k, t.K, LENGTH(GROUP_CONCAT(v)) FROM d.t GROUP BY GROUPING SETS ((1), (2), (t.k)) ORDER BY t.k + 1", "for SELECT DISTINCT, ORDER BY expressions must appear in select list"},
 		{"unselected source", "SELECT DISTINCT LENGTH(GROUP_CONCAT(v)) FROM d.t GROUP BY d.t.k WITH ROLLUP ORDER BY d.t.k + 1", "for SELECT DISTINCT, ORDER BY expressions must appear in select list"},
 		{"ambiguous self join", "SELECT DISTINCT t1.k, LENGTH(GROUP_CONCAT(t1.v)) FROM d.t AS t1, d.t AS t2 GROUP BY t1.k WITH ROLLUP ORDER BY k + 1", "ambiguous"},
 	} {
@@ -6738,10 +6766,55 @@ func TestGroupConcatGroupingSetDistinctUsingIdentity(t *testing.T) {
 		})
 	}
 
+	// The two syntactically distinct group keys have independent nulling
+	// positions even though they evaluate the same source columns.
+	for _, grouping := range []struct {
+		groupBy  string
+		branches int
+	}{
+		{"GROUPING SETS ((1), (2))", 2},
+		{"1, 2 WITH ROLLUP", 3},
+		{"CUBE(1, 2)", 4},
+	} {
+		for _, tc := range []struct {
+			name, selectList string
+			wantPos          int32
+		}{
+			{"computed first", "COALESCE(d.u1.id, d.u2.id) AS computed_id, id", 1},
+			{"merged first", "id, COALESCE(d.u1.id, d.u2.id) AS computed_id", 0},
+			{"parenthesized merged", "COALESCE(d.u1.id, d.u2.id) AS computed_id, (id)", 1},
+		} {
+			t.Run(grouping.groupBy+"/"+tc.name, func(t *testing.T) {
+				p, err := runOneStmt(newOptimizer(), t, "SELECT DISTINCT "+tc.selectList+", "+aggregate+
+					" FROM "+fullJoin+" GROUP BY "+grouping.groupBy+" ORDER BY id + 1")
+				require.NoError(t, err)
+				requireGroupConcatGroupingBranches(t, p.GetQuery(), 1, grouping.branches)
+				requireGroupingSetSortOperand(t, p.GetQuery(), 0, tc.wantPos)
+			})
+		}
+	}
+	t.Run("computed before star", func(t *testing.T) {
+		p, err := runOneStmt(newOptimizer(), t, "SELECT DISTINCT COALESCE(d.u1.id, d.u2.id) AS computed_id, *, "+aggregate+
+			" FROM "+fullJoin+" GROUP BY GROUPING SETS ((1, 3), (2, 3)) ORDER BY id + 1")
+		require.NoError(t, err)
+		require.Equal(t, []string{"computed_id", "id", "v", "n"}, p.GetQuery().Headings)
+		requireGroupingSetMaterializedOrder(t, p.GetQuery(), 1, 0, 0, 1)
+	})
+	for _, groupBy := range []string{"1 WITH ROLLUP", "GROUPING SETS ((1), ())", "CUBE(1)"} {
+		t.Run("derived/"+groupBy, func(t *testing.T) {
+			p, err := runOneStmt(newOptimizer(), t,
+				"SELECT DISTINCT d.s.id, LENGTH(GROUP_CONCAT(s.v)) AS n "+
+					"FROM (SELECT id, v FROM d.u1) AS s GROUP BY "+groupBy+" ORDER BY id + 1")
+			require.NoError(t, err)
+			requireGroupingSetMaterializedOrder(t, p.GetQuery(), 1, 0, 0, 0)
+		})
+	}
+
 	const distinctErr = "for SELECT DISTINCT, ORDER BY expressions must appear in select list"
 	for _, tc := range []struct {
 		name, selectList, from, groupBy, orderBy, wantErr string
 	}{
+		{"explicit coalesce only", "COALESCE(d.u1.id, d.u2.id) AS computed_id, " + aggregate, fullJoin, "1 WITH ROLLUP", "id + 1", distinctErr},
 		{"unselected merged", "u1.id, " + aggregate, fullJoin, "1 WITH ROLLUP", "id + 1", distinctErr},
 		{"unselected left", "id, " + aggregate, fullJoin, "1 WITH ROLLUP", "u1.id + 1", distinctErr},
 		{"unselected right", "id, " + aggregate, fullJoin, "1 WITH ROLLUP", "u2.id + 1", distinctErr},
@@ -6759,8 +6832,9 @@ func TestGroupConcatGroupingSetDistinctUsingIdentity(t *testing.T) {
 
 func TestGroupingSetDistinctOuterSourceIdentity(t *testing.T) {
 	builder, outer := genBuilderAndCtx()
+	outer.binder = NewWhereBinder(builder, outer)
 	inner := NewBindContext(builder, outer)
-	binder := &distinctOrderBinder{baseBinder: baseBinder{ctx: inner}}
+	binder := &distinctOrderBinder{baseBinder: baseBinder{ctx: inner, builder: builder}}
 
 	for _, parts := range [][]string{{"a"}, {"bind_select", "a"}, {"select_test", "bind_select", "a"}} {
 		names := make([]*tree.CStr, len(parts))
@@ -6791,6 +6865,25 @@ func TestGroupingSetDistinctOuterSourceIdentity(t *testing.T) {
 	require.False(t, ok)
 	_, ok = binder.sourceColumnIdentity(tree.NewUnresolvedName(tree.NewCStr("wrong_db", 1), tree.NewCStr(local.table, 1), tree.NewCStr("a", 1)))
 	require.False(t, ok)
+
+	t.Run("derived shadows qualified outer table", func(t *testing.T) {
+		local.db = ""
+		key, ok := binder.sourceColumnIdentity(tree.NewUnresolvedName(
+			tree.NewCStr("select_test", 1), tree.NewCStr(local.table, 1), tree.NewCStr("a", 1)))
+		require.True(t, ok)
+		require.Equal(t, [2]int32{local.tag, 0}, key)
+	})
+
+	t.Run("inactive enclosing scope", func(t *testing.T) {
+		middle := NewBindContext(builder, outer)
+		middle.bindingByTable[local.table] = &local
+		child := NewBindContext(builder, middle)
+		binder := &distinctOrderBinder{baseBinder: baseBinder{ctx: child, builder: builder}}
+		key, ok := binder.sourceColumnIdentity(tree.NewUnresolvedName(
+			tree.NewCStr(local.table, 1), tree.NewCStr("a", 1)))
+		require.True(t, ok)
+		require.Equal(t, [2]int32{outer.bindings[0].tag, 0}, key)
+	})
 }
 
 func TestGroupConcatGroupingSetDistinctComputedIdentity(t *testing.T) {
@@ -6838,7 +6931,11 @@ func requireGroupingSetMaterializedOrder(t *testing.T, query *plan.Query, perBra
 		}
 	}
 	require.Equal(t, wantRand, randCalls)
+	requireGroupingSetSortOperand(t, query, keyIndex, wantPos)
+}
 
+func requireGroupingSetSortOperand(t *testing.T, query *plan.Query, keyIndex int, wantPos int32) {
+	t.Helper()
 	sortNodes := collectReachableSortNodes(query)
 	require.Len(t, sortNodes, 1)
 	require.Len(t, sortNodes[0].OrderBy, keyIndex+1)
