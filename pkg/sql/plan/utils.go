@@ -2225,7 +2225,13 @@ func constantFoldWithPreparedExactSource(
 	return expr, nil
 }
 
-func unwindTupleComparison(ctx context.Context, nonEqOp, op string, leftExprs, rightExprs []*plan.Expr, idx int) (*plan.Expr, error) {
+// unwindTupleComparison expands a row ordering comparison. Each field before the
+// last occurs in a strict and in an equality comparison; share, if set, receives
+// both bound comparisons before they are combined.
+func unwindTupleComparison(
+	ctx context.Context, nonEqOp, op string, leftExprs, rightExprs []*plan.Expr, idx int,
+	share func(strict, equal *plan.Expr) error,
+) (*plan.Expr, error) {
 	if idx == len(leftExprs)-1 {
 		return BindFuncExprImplByPlanExpr(ctx, op, []*plan.Expr{
 			leftExprs[idx],
@@ -2249,7 +2255,13 @@ func unwindTupleComparison(ctx context.Context, nonEqOp, op string, leftExprs, r
 		return nil, err
 	}
 
-	tailExpr, err := unwindTupleComparison(ctx, nonEqOp, op, leftExprs, rightExprs, idx+1)
+	if share != nil {
+		if err = share(expr, eqExpr); err != nil {
+			return nil, err
+		}
+	}
+
+	tailExpr, err := unwindTupleComparison(ctx, nonEqOp, op, leftExprs, rightExprs, idx+1, share)
 	if err != nil {
 		return nil, err
 	}
