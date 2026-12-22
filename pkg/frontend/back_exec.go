@@ -607,13 +607,19 @@ func doComQueryInBack(
 		execCtx.proc = proc
 		execCtx.ses = backSes
 		execCtx.cws = cws
-		effectiveStmt, defaultDatabase, resolveErr := effectiveStatementForTxn(execCtx.reqCtx, backSes, stmt)
+		effectiveStmt, prepared, resolveErr := resolveTxnStatement(execCtx.reqCtx, backSes, stmt)
 		if resolveErr != nil {
 			return resolveErr
 		}
-		admissionCtx := *execCtx
-		admissionCtx.effectiveTxnDefaultDatabase = defaultDatabase
-		if err = checkFrontendIndexTargetWithCatalog(&admissionCtx, effectiveStmt); err != nil {
+		// Background EXECUTE bypasses the protocol's statement remap.
+		// Reset it for each statement, including those following EXECUTE.
+		execCtx.remapDb = nil
+		execCtx.effectiveTxnDefaultDatabase = ""
+		if prepared != nil {
+			execCtx.remapDb = prepared.remapDb
+			execCtx.effectiveTxnDefaultDatabase = prepared.defaultDatabase
+		}
+		if err = checkFrontendIndexTargetWithCatalog(execCtx, effectiveStmt); err != nil {
 			return err
 		}
 		err = executeStmtWithTxn(backSes, statsArr, execCtx)
