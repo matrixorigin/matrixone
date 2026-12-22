@@ -952,7 +952,7 @@ func TestDeduceNotNullableForZeroDivisorFunctions(t *testing.T) {
 
 func TestDeduceNotNullableForUnixTimeAndDateFormat(t *testing.T) {
 	notNull := &plan.Expr{Typ: plan.Type{NotNullable: true}}
-	for _, fid := range []int32{FROM_UNIXTIME, DATE_FORMAT} {
+	for _, fid := range []int32{DATABASE, FROM_UNIXTIME, DATE_FORMAT} {
 		fn := allSupportedFunctions[fid]
 		require.NotEmpty(t, fn.Overloads)
 		for _, overload := range fn.Overloads {
