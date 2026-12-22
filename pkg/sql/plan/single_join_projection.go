@@ -86,6 +86,19 @@ func joinHiddenChild(join *plan.Node) int {
 	return -1
 }
 
+// nullPropagatingArgs returns the arguments of fn whose NULL alone makes fn NULL.
+func nullPropagatingArgs(fn *plan.Function) []*plan.Expr {
+	if !nullPropagatesThroughDeepScalarConsumer(fn.Func) {
+		return nil
+	}
+	switch fid, _ := function.DecodeOverloadID(fn.Func.GetObj()); fid {
+	case function.CAST, function.CAST_STRICT:
+		// The second argument only gives the target type. Its value is not read.
+		return fn.Args[:1]
+	}
+	return fn.Args
+}
+
 // appendNullPropagatingColumns appends the columns whose NULL alone makes expr
 // NULL. None of them is NULL when expr is not.
 func appendNullPropagatingColumns(cols []*plan.Expr, expr *plan.Expr) []*plan.Expr {
@@ -93,10 +106,8 @@ func appendNullPropagatingColumns(cols []*plan.Expr, expr *plan.Expr) []*plan.Ex
 	case *plan.Expr_Col:
 		cols = append(cols, expr)
 	case *plan.Expr_F:
-		if nullPropagatesThroughDeepScalarConsumer(impl.F.Func) {
-			for _, arg := range impl.F.Args {
-				cols = appendNullPropagatingColumns(cols, arg)
-			}
+		for _, arg := range nullPropagatingArgs(impl.F) {
+			cols = appendNullPropagatingColumns(cols, arg)
 		}
 	}
 	return cols
@@ -117,8 +128,7 @@ func nullPropagatesFromColumn(expr *plan.Expr) bool {
 		case function.CASE:
 			return isMatchGuard(impl.F)
 		}
-		return nullPropagatesThroughDeepScalarConsumer(impl.F.Func) &&
-			slices.ContainsFunc(impl.F.Args, nullPropagatesFromColumn)
+		return slices.ContainsFunc(nullPropagatingArgs(impl.F), nullPropagatesFromColumn)
 	}
 	return false
 }
@@ -136,8 +146,10 @@ func isMatchGuard(fn *plan.Function) bool {
 		return false
 	}
 	missing := fn.Args[2]
-	if cast := missing.GetF(); cast != nil && len(cast.Args) > 0 && nullPropagatesThroughDeepScalarConsumer(cast.Func) {
-		missing = cast.Args[0]
+	if cast := missing.GetF(); cast != nil {
+		if args := nullPropagatingArgs(cast); len(args) > 0 {
+			missing = args[0]
+		}
 	}
 	return missing.GetLit() != nil && missing.GetLit().Isnull
 }
@@ -298,13 +310,10 @@ func (builder *QueryBuilder) nullUnlessMatched(expr, matched *plan.Expr) *plan.E
 	}
 
 	fn := expr.GetF()
-	if fn == nil || !nullPropagatesThroughDeepScalarConsumer(fn.Func) {
+	if fn == nil {
 		return nil
 	}
-	for i, arg := range fn.Args {
-		if arg.GetT() != nil {
-			continue
-		}
+	for i, arg := range nullPropagatingArgs(fn) {
 		if guardedArg := builder.nullUnlessMatched(arg, matched); guardedArg != nil {
 			result := DeepCopyExpr(expr)
 			result.GetF().Args[i] = guardedArg

@@ -57,6 +57,9 @@ func TestSingleJoinUnmatchedRowIsNull(t *testing.T) {
 		// Computing the whole key for a missing row could fail.
 		{"computed key", `(select abs(r.r_regionkey) from tpch.region r
 			where r.r_regionkey + abs(coalesce(r.r_regionkey, 5) - 1) = n.n_regionkey) as v`, guarded},
+		// The second argument of a cast only gives a type, so its NULL proves nothing.
+		{"type argument in a key", "(select abs(r.r_regionkey) from tpch.region r where cast_strict(1, r.r_regionkey) = n.n_regionkey) as v", lifted},
+		{"type argument in a value", "(select cast_strict(7, r.r_regionkey) " + table, guarded},
 		{"no condition", "(select coalesce(r.r_name, 'x') from tpch.region r) as v", lifted},
 		{"aggregate below", `(select abs(d.m) from (select r_name, min(r_regionkey) m, max(r_regionkey) k from tpch.region group by r_name) d
 			where abs(d.k) = n.n_regionkey) as v`, lifted},

@@ -447,6 +447,18 @@ select o.id, char_length((select date_add(cast('2024-01-01' as char(10)), interv
 2  ¦  10  𝄀
 3  ¦  10  𝄀
 4  ¦  null
+select o.id, (select abs(a.id) from null_ext_a a where cast_strict(1, cast(a.n as char(10))) = o.id and a.id = 2) as v from null_ext_o o order by o.id;
+➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
+1  ¦  2  𝄀
+2  ¦  null  𝄀
+3  ¦  null  𝄀
+4  ¦  null
+select o.id, (select cast_strict(7, cast(a.n as char(10))) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
+➤ id[-5,64,0]  ¦  v[1,10,0]  𝄀
+1  ¦  7  𝄀
+2  ¦  7  𝄀
+3  ¦  7  𝄀
+4  ¦  null
 set @@sql_mode = 'ONLY_FULL_GROUP_BY';
 select p.id, exists (select c.corr_key from child_agg c group by c.corr_key having count(*) >= p.id) as ex from parent_agg p order by p.id;
 ➤ id[4,32,0]  ¦  ex[-7,1,0]  𝄀
