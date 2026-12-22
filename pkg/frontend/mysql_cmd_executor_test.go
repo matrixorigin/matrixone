@@ -7734,6 +7734,53 @@ func Test_statement_type(t *testing.T) {
 	})
 }
 
+func TestAlterTableRenameAdmissionRollsBackNewTxn(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	ses := newTestSession(t, ctrl)
+	defer ses.Close()
+	require.NoError(t, ses.SetSessionSysVar(ctx, "autocommit", int64(0)))
+	require.NoError(t, ses.SetSessionSysVar(ctx, "mo_rollback_txn_on_error", int64(0)))
+	ses.SetDatabaseName("mo_catalog")
+
+	op := newTestTxnOp()
+	op.meta = txn.TxnMeta{ID: []byte{1, 2, 3, 4}, Status: txn.TxnStatus_Active}
+	client := mock_frontend.NewMockTxnClient(ctrl)
+	client.EXPECT().New(gomock.Any(), gomock.Any(), gomock.Any()).Return(op, nil)
+	pu := getPu(ses.GetService())
+	previous := pu.TxnClient
+	defer func() { pu.TxnClient = previous }()
+	pu.TxnClient = client
+	storage := mock_frontend.NewMockEngine(ctrl)
+	storage.EXPECT().New(gomock.Any(), op).Return(nil)
+	storage.EXPECT().Hints().Return(engine.Hints{CommitOrRollbackTimeout: time.Second}).AnyTimes()
+	database := mock_frontend.NewMockDatabase(ctrl)
+	sequence := mock_frontend.NewMockRelation(ctrl)
+	storage.EXPECT().Database(gomock.Any(), "mo_catalog", op).Return(database, nil)
+	database.EXPECT().Relation(gomock.Any(), "rn", nil).Return(sequence, nil)
+	sequence.EXPECT().GetTableDef(gomock.Any()).Return(&plan0.TableDef{Name: "rn", TableType: catalog.SystemSequenceRel})
+	sequence.EXPECT().GetTableID(gomock.Any()).Return(uint64(1))
+	handler := ses.GetTxnHandler()
+	handler.storage = storage
+	handler.initAutocommit(false)
+	require.False(t, handler.InActiveTxn())
+
+	sql := "alter table rn rename to rn2"
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	execCtx := &ExecCtx{
+		reqCtx: ctx, stmt: stmt, ses: ses, proc: ses.GetProc(),
+		input: &UserInput{sql: sql}, sqlOfStmt: sql,
+	}
+	ses.GetTxnCompileCtx().SetExecCtx(execCtx)
+	err = executeStmtWithWorkspace(ses, nil, execCtx)
+	require.ErrorContains(t, err, "ALTER TABLE RENAME in an active transaction")
+	require.Equal(t, 1, op.rollbackCalls)
+	require.False(t, handler.InActiveTxn())
+	require.Nil(t, handler.GetTxn())
+}
+
 func TestAlterTableRenameAdmissionInUncommittedTransaction(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ctx := context.Background()

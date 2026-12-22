@@ -12,12 +12,10 @@ set autocommit = 0;
 -- @regex("^not supported: ALTER TABLE RENAME in an active transaction$", true)
 alter table rn_first rename to rn_first_new;
 select nextval('rn_first');
--- End any transaction left by SET so the rename must create its own.
+-- Repeat after rollback and verify that neither issued value is reused.
 rollback;
 -- @regex("^not supported: ALTER TABLE RENAME in an active transaction$", true)
 alter table rn_first rename to rn_first_new;
--- SET TRANSACTION fails if the rejected rename left a transaction open.
-set transaction isolation level read committed;
 select nextval('rn_first');
 rollback;
 set autocommit = 1;

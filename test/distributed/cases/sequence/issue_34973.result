@@ -17,7 +17,6 @@ rollback;
 alter table rn_first rename to rn_first_new;
 -- @regex("^not supported: ALTER TABLE RENAME in an active transaction$", true)
 not supported: ALTER TABLE RENAME in an active transaction
-set transaction isolation level read committed;
 select nextval('rn_first');
 ➤ nextval(rn_first)[12,65535,0]  𝄀
 2
