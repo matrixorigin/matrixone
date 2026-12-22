@@ -6089,42 +6089,6 @@ func abortStagedReturning(execCtx *ExecCtx, cause error) error {
 	return errors.Join(cause, execCtx.returning.stagedSaver.Abort(execCtx))
 }
 
-// Check the object on the statement snapshot, including the binding captured
-// by PREPARE. Qualified database names have already been rewritten in the AST.
-func checkSequenceRename(ses FeSession, execCtx *ExecCtx, stmt tree.Statement) error {
-	alter, ok := stmt.(*tree.AlterTable)
-	if !ok || alter.Table == nil {
-		return nil
-	}
-	handler := ses.GetTxnHandler()
-	if handler.IsShareTxn() {
-		if owner := upstreamUserSession(ses); owner != nil {
-			handler = owner.GetTxnHandler()
-		}
-	}
-	if !handler.InMultiStmtTransactionMode() {
-		return nil
-	}
-	for _, option := range alter.Options {
-		if _, rename := option.(*tree.AlterOptionTableName); !rename {
-			continue
-		}
-		db := string(alter.Table.Schema())
-		if db == "" {
-			db = effectiveDefaultDatabaseWithRemap(ses, execCtx, execCtx.effectiveTxnDefaultDatabase)
-		}
-		_, def, err := ses.GetTxnCompileCtx().Resolve(db, string(alter.Table.Name()), nil, nil)
-		if err != nil {
-			return err
-		}
-		if def != nil && def.TableType == catalog.SystemSequenceRel {
-			return moerr.NewNotSupported(execCtx.reqCtx, "ALTER TABLE RENAME in an active transaction")
-		}
-		break
-	}
-	return nil
-}
-
 func executeStmtWithTxn(ses FeSession,
 	statsArr *statistic.StatsArray,
 	execCtx *ExecCtx,
@@ -6163,12 +6127,7 @@ func executeStmtWithTxn(ses FeSession,
 			return resolveErr
 		}
 		admissionCtx := *execCtx
-		if database != "" {
-			admissionCtx.effectiveTxnDefaultDatabase = database
-		}
-		if err = checkSequenceRename(ses, &admissionCtx, effective); err != nil {
-			return err
-		}
+		admissionCtx.effectiveTxnDefaultDatabase = database
 		if err = checkFrontendIndexTargetWithCatalog(&admissionCtx, effective); err != nil {
 			return err
 		}
@@ -6189,30 +6148,41 @@ func effectiveStatementForTxn(
 	ses FeSession,
 	stmt tree.Statement,
 ) (tree.Statement, string, error) {
+	effective, prepared, err := resolveTxnStatement(ctx, ses, stmt)
+	if prepared == nil {
+		return effective, "", err
+	}
+	return effective, prepared.defaultDatabase, err
+}
+
+// Keep the binding together with the innermost saved AST so background
+// EXECUTE can restore the same database and remap without another lookup.
+func resolveTxnStatement(
+	ctx context.Context,
+	ses FeSession,
+	stmt tree.Statement,
+) (tree.Statement, *PrepareStmt, error) {
 	seen := make(map[string]struct{})
-	defaultDatabase := ""
+	var binding *PrepareStmt
 	for {
 		execute, ok := stmt.(*tree.Execute)
 		if !ok {
-			return stmt, defaultDatabase, nil
+			return stmt, binding, nil
 		}
 		name := strings.ToLower(string(execute.Name))
 		if _, ok = seen[name]; ok {
-			return nil, "", moerr.NewInternalError(ctx, "cyclic prepared EXECUTE reference")
+			return nil, nil, moerr.NewInternalError(ctx, "cyclic prepared EXECUTE reference")
 		}
 		seen[name] = struct{}{}
 		prepared, err := ses.GetPrepareStmt(ctx, name)
 		if err != nil {
-			return nil, "", err
+			return nil, nil, err
 		}
 		if prepared == nil || prepared.PrepareStmt == nil {
-			return nil, "", moerr.NewInternalError(ctx, "prepared statement has no executable statement")
+			return nil, nil, moerr.NewInternalError(ctx, "prepared statement has no executable statement")
 		}
 		stmt = prepared.PrepareStmt
-		// Unqualified names in the saved AST were bound against this database.
-		// Admission must resolve them exactly like the prepared plan, regardless
-		// of the session database when EXECUTE runs.
-		defaultDatabase = prepared.defaultDatabase
+		binding = prepared
 	}
 }
 
@@ -6246,13 +6216,7 @@ func executeStmtWithWorkspace(ses FeSession,
 			ses.Error(execCtx.reqCtx, "recover from panic before finishTxnFunc", zap.Error(err))
 		}
 		if finishTxnOnReturn {
-			// A rejected first rename owns the transaction. Preserve the error
-			// while rolling it back, unlike a successful explicit ROLLBACK.
-			if err != nil && execCtx.txnOpt.byRollback {
-				err = rollbackTxnFunc(ses, err, execCtx)
-			} else {
-				err = finishTxnFunc(ses, err, execCtx)
-			}
+			err = finishTxnFunc(ses, err, execCtx)
 		}
 		cleanupRetiredTempTablesAfterTxn(ses, execCtx)
 	}()
@@ -6472,12 +6436,6 @@ func executeStmtWithIncrStmt(ses FeSession,
 		return txnOp.GetWorkspace().IncrStatementID(newCtx, false)
 	})
 	if err != nil || hasRecovered {
-		return err
-	}
-	// IncrStatementID advances the RC snapshot. Derived statements borrow
-	// this boundary and run the same check in executeStmtWithTxn.
-	if err = checkSequenceRename(ses, execCtx, execCtx.effectiveTxnStatement); err != nil {
-		execCtx.txnOpt.byRollback = !execCtx.txnOpt.activeTxnAtStart
 		return err
 	}
 	// Frontend statements have no physical Compile to establish their workspace

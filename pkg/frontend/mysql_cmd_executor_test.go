@@ -7754,12 +7754,6 @@ func TestAlterTableRenameAdmissionRollsBackNewTxn(t *testing.T) {
 	storage := mock_frontend.NewMockEngine(ctrl)
 	storage.EXPECT().New(gomock.Any(), op).Return(nil)
 	storage.EXPECT().Hints().Return(engine.Hints{CommitOrRollbackTimeout: time.Second}).AnyTimes()
-	database := mock_frontend.NewMockDatabase(ctrl)
-	sequence := mock_frontend.NewMockRelation(ctrl)
-	storage.EXPECT().Database(gomock.Any(), "mo_catalog", op).Return(database, nil)
-	database.EXPECT().Relation(gomock.Any(), "rn", nil).Return(sequence, nil)
-	sequence.EXPECT().GetTableDef(gomock.Any()).Return(&plan0.TableDef{Name: "rn", TableType: catalog.SystemSequenceRel})
-	sequence.EXPECT().GetTableID(gomock.Any()).Return(uint64(1))
 	handler := ses.GetTxnHandler()
 	handler.storage = storage
 	handler.initAutocommit(false)
@@ -7774,80 +7768,14 @@ func TestAlterTableRenameAdmissionRollsBackNewTxn(t *testing.T) {
 		input: &UserInput{sql: sql}, sqlOfStmt: sql,
 	}
 	ses.GetTxnCompileCtx().SetExecCtx(execCtx)
-	err = executeStmtWithWorkspace(ses, nil, execCtx)
-	require.ErrorContains(t, err, "ALTER TABLE RENAME in an active transaction")
+	execCtx.txnOpt.activeTxnAtStartKnown = true
+	require.NoError(t, handler.Create(execCtx))
+	require.True(t, handler.InActiveTxn())
+	err = finishTxnFunc(ses, compile.ErrSequenceRenameInTxn, execCtx)
+	require.ErrorIs(t, err, compile.ErrSequenceRenameInTxn)
 	require.Equal(t, 1, op.rollbackCalls)
 	require.False(t, handler.InActiveTxn())
 	require.Nil(t, handler.GetTxn())
-}
-
-func TestAlterTableRenameAdmissionInUncommittedTransaction(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ctx := context.Background()
-	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
-	storage := mock_frontend.NewMockEngine(ctrl)
-	database := mock_frontend.NewMockDatabase(ctrl)
-	sequence := mock_frontend.NewMockRelation(ctrl)
-	ordinary := mock_frontend.NewMockRelation(ctrl)
-
-	storage.EXPECT().Database(gomock.Any(), "mo_catalog", txnOp).Return(database, nil).Times(2)
-	database.EXPECT().Relation(gomock.Any(), "rn", nil).Return(sequence, nil)
-	database.EXPECT().Relation(gomock.Any(), "ordinary", nil).Return(ordinary, nil)
-	sequence.EXPECT().GetTableDef(gomock.Any()).Return(&plan0.TableDef{
-		Name:      "rn",
-		TableType: catalog.SystemSequenceRel,
-	})
-	sequence.EXPECT().GetTableID(gomock.Any()).Return(uint64(1))
-	ordinary.EXPECT().GetTableDef(gomock.Any()).Return(&plan0.TableDef{
-		Name:      "ordinary",
-		TableType: catalog.SystemOrdinaryRel,
-	})
-	ordinary.EXPECT().GetTableID(gomock.Any()).Return(uint64(2))
-
-	ses, _ := newObservedProtocolSession()
-	ses.txnHandler = InitTxnHandler("", storage, ctx, txnOp)
-	ses.txnHandler.SetOptionBits(OPTION_BEGIN)
-	ses.txnCompileCtx = InitTxnCompilerContext("mo_catalog")
-	ses.txnCompileCtx.SetExecCtx(&ExecCtx{reqCtx: ctx, ses: ses})
-
-	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "alter table rn rename to rn2", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-
-	execCtx := &ExecCtx{reqCtx: ctx, ses: ses, effectiveTxnDefaultDatabase: "mo_catalog"}
-	require.NoError(t, canExecuteStatementInUncommittedTransaction(ctx, ses, stmt))
-	require.ErrorContains(t, checkSequenceRename(ses, execCtx, stmt), "ALTER TABLE RENAME in an active transaction")
-
-	ses.prepareStmts = map[string]*PrepareStmt{
-		"rename_seq": {Name: "rename_seq", PrepareStmt: stmt, defaultDatabase: "source"},
-		"pick":       {Name: "pick", PrepareStmt: &tree.DataBranchPick{}},
-	}
-	require.ErrorContains(t, canExecuteStatementInUncommittedTransaction(ctx, ses, &tree.Execute{Name: "pick"}), "unclassified statement appears in uncommitted transaction")
-	ses.txnCompileCtx.SetDatabase("execute_db")
-	back := &backSession{}
-	back.upstream = ses
-	back.txnCompileCtx = ses.txnCompileCtx
-	back.txnHandler = InitTxnHandler("", storage, ctx, txnOp)
-	for _, session := range []FeSession{ses, back} {
-		effective, db, err := effectiveStatementForTxn(ctx, session, &tree.Execute{Name: "rename_seq"})
-		require.NoError(t, err)
-		execCtx.effectiveTxnDefaultDatabase = db
-		execCtx.remapDb = map[string]string{"source": "mo_catalog"}
-		storage.EXPECT().Database(gomock.Any(), "mo_catalog", txnOp).Return(database, nil)
-		database.EXPECT().Relation(gomock.Any(), "rn", nil).Return(sequence, nil)
-		sequence.EXPECT().GetTableDef(gomock.Any()).Return(&plan0.TableDef{Name: "rn", TableType: catalog.SystemSequenceRel})
-		sequence.EXPECT().GetTableID(gomock.Any()).Return(uint64(1))
-		require.ErrorContains(t, checkSequenceRename(session, execCtx, effective), "ALTER TABLE RENAME in an active transaction")
-		require.Equal(t, "execute_db", ses.txnCompileCtx.GetDatabase())
-	}
-	ordinaryRename, err := parsers.ParseOne(ctx, dialect.MYSQL, "alter table ordinary rename to ordinary2", 1)
-	require.NoError(t, err)
-	defer ordinaryRename.Free()
-	require.NoError(t, checkSequenceRename(ses, execCtx, ordinaryRename))
-	columnRename, err := parsers.ParseOne(ctx, dialect.MYSQL, "alter table rn rename column a to b", 1)
-	require.NoError(t, err)
-	defer columnRename.Free()
-	require.NoError(t, checkSequenceRename(ses, execCtx, columnRename))
 }
 
 func TestLockTablesSessionState(t *testing.T) {
