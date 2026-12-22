@@ -1384,7 +1384,7 @@ func (builder *QueryBuilder) applyForceIndexHintToScan(scanNode *plan.Node, requ
 				continue
 			}
 			builder.protectedScans[scanNode.NodeId]++
-			if requirement.scope == forceIndexForOrder && encodedOrderMatchesSQLOrder(requirement.columns...) {
+			if requirement.scope == forceIndexForOrder && !unicodeCIIndex(idxDef) && encodedOrderMatchesSQLOrder(requirement.columns...) {
 				idxNode := builder.qry.Nodes[idxNodeID]
 				idxNode.OrderBy = []*plan.OrderBySpec{{
 					Expr: GetColExpr(idxNode.TableDef.Cols[0].Typ, idxNode.BindingTags[0], 0),
@@ -2385,7 +2385,7 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexCandidates(nodeID
 	indexes := make([]*IndexDef, 0, len(node.TableDef.Indexes))
 	spatialIndexes := make([]*IndexDef, 0, len(node.TableDef.Indexes))
 	for i := range node.TableDef.Indexes {
-		if !node.TableDef.Indexes[i].TableExist || !catalog.IsRegularIndexAlgo(node.TableDef.Indexes[i].IndexAlgo) {
+		if unicodeCIIndex(node.TableDef.Indexes[i]) || !node.TableDef.Indexes[i].TableExist || !catalog.IsRegularIndexAlgo(node.TableDef.Indexes[i].IndexAlgo) {
 			continue
 		}
 		if isSpatialIndexDef(node.TableDef.Indexes[i]) {
@@ -2875,7 +2875,7 @@ func (builder *QueryBuilder) applyBoundedUniqueKeySetExhaustive(indexes []*Index
 // regularIndexColumnMap describes the values available in a regular index scan.
 // Build it from index and primary-key parts, independently of base-table width.
 func (builder *QueryBuilder) regularIndexColumnMap(idxDef *IndexDef, node *plan.Node, idxTag int32, idxTable *plan.TableDef) (map[[2]int32]*plan.Expr, error) {
-	prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+	partTransforms, err := indexPartTransforms(idxDef)
 	if err != nil {
 		return nil, err
 	}
@@ -2887,8 +2887,8 @@ func (builder *QueryBuilder) regularIndexColumnMap(idxDef *IndexDef, node *plan.
 	}
 	for i, part := range idxDef.Parts {
 		name := catalog.ResolveAlias(part)
-		if prefixLengths[name] > 0 {
-			// A prefix key cannot represent the complete base value. A full
+		if partTransforms[name] != 0 {
+			// A prefix or collation weight is not the original value. A full
 			// PK component, if present, is mapped from the stored PK below.
 			continue
 		}

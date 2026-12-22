@@ -757,7 +757,9 @@ var predefinedFunids = map[int]int{
 	COLLATION_UTF8_BIN_COMPARE:  658,
 	MO_LOGTAIL_APPLIED_TIME:     659,
 	MO_INDEX_SUB_PART:           623,
-	FUNCTION_END_NUMBER:         660,
+	UNICODE_CI_KEY:              660,
+	UNICODE_CI_LIKE:             661,
+	FUNCTION_END_NUMBER:         662,
 }
 
 func Test_funids(t *testing.T) {

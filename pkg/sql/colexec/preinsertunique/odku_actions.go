@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/odkueval"
+	"github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -56,7 +57,7 @@ type odkuActions struct {
 	inputDone           bool
 	targetReady         bool
 	target              int64
-	logicalAffected     uint64
+	actionCounts        util.ODKURows
 	countPublished      bool
 }
 
@@ -842,7 +843,7 @@ func (preInsertUnique *PreInsertUnique) claimInserts(proc *process.Process, owne
 		}
 		if n > 0 {
 			preInsertUnique.ctr.lastOrdinal = odkuSourceOrdinalAt(a.source.Vecs[c.SourceOrdinal.GetCol().ColPos], a.sourceRow+n-1)
-			a.logicalAffected += uint64(n)
+			a.actionCounts.Records += uint64(n)
 			return n, nil
 		}
 	}
@@ -883,7 +884,7 @@ func (preInsertUnique *PreInsertUnique) claimDirectInserts(proc *process.Process
 			return 0, err
 		}
 		ord := odkuSourceOrdinalAt(ordinals, end)
-		if !prior.IsNull(uint64(end)) || ord <= last || uint64(end-start) >= math.MaxUint64-a.logicalAffected {
+		if !prior.IsNull(uint64(end)) || ord <= last || uint64(end-start) >= math.MaxUint64-a.actionCounts.Affected(true) {
 			break
 		}
 		if err := odkueval.EvaluateDirectNotNullChecksAt(a.insertChecks, a.proposed, c.InputColumns, end, proc); err != nil {
@@ -917,13 +918,18 @@ func (preInsertUnique *PreInsertUnique) claimDirectInserts(proc *process.Process
 func (preInsertUnique *PreInsertUnique) finishODKUAction(proc *process.Process, weight uint64) error {
 	a, c := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions
 	preInsertUnique.ctr.lastOrdinal = vector.GetFixedAtNoTypeCheck[int64](a.source.Vecs[c.SourceOrdinal.GetCol().ColPos], a.sourceRow)
-	if weight == 0 && preInsertUnique.CountMatchedNoops {
-		weight = 1
-	}
-	if a.logicalAffected > math.MaxUint64-weight {
+	// Check the maximum possible affected count (with CLIENT_FOUND_ROWS)
+	// before recording an accepted row and an optional changed duplicate.
+	if a.actionCounts.Affected(true) > math.MaxUint64-max(1, weight) {
 		return moerr.NewInternalError(proc.Ctx, "ODKU affected row count overflow")
 	}
-	a.logicalAffected += weight
+	a.actionCounts.Records++
+	switch weight {
+	case 0:
+		a.actionCounts.Unchanged++
+	case 2:
+		a.actionCounts.Changed++
+	}
 	return nil
 }
 
@@ -1152,8 +1158,8 @@ func (preInsertUnique *PreInsertUnique) callODKUActions(proc *process.Process) (
 			if rows == nil || a.finalRow == rows.images.RowCount() {
 				if preInsertUnique.ctr.buf.IsEmpty() {
 					if !a.countPublished {
-						if preInsertUnique.PublishAffectedRows != nil {
-							if err := preInsertUnique.PublishAffectedRows(a.logicalAffected); err != nil {
+						if preInsertUnique.PublishODKURows != nil {
+							if err := preInsertUnique.PublishODKURows(a.actionCounts); err != nil {
 								return vm.CancelResult, err
 							}
 						}

@@ -2456,3 +2456,26 @@ func TestForwardBindBusyPreservesCallerCancellation(t *testing.T) {
 	_, err := lockWithRetry(ctx, lockSvc, 1, nil, txnID, opts, txnOp, nil, nil, LockOptions{}, types.Type{})
 	require.ErrorIs(t, err, context.Canceled)
 }
+
+func TestSkipLockedRetainsAvailableRows(t *testing.T) {
+	const tableID = uint64(10)
+	runLockNonBlockingOpTest(t, []uint64{tableID}, [][]int32{{1, 2}}, func(proc *process.Process, arg *LockOp) {
+		arg.SkipLocked = true
+		arg.targets[0].requireExactRows = true
+		require.NoError(t, arg.Prepare(proc))
+		arg.ctr.hasNewVersionInRange = testFunc
+		arg.ctr.parker.Reset()
+		arg.ctr.parker.EncodeInt32(1)
+		key := arg.ctr.parker.Bytes()
+		owner := []byte("other-owner")
+		_, err := proc.GetLockService().Lock(proc.Ctx, tableID, [][]byte{key}, owner, lock.LockOptions{})
+		require.NoError(t, err)
+		defer func() { require.NoError(t, proc.GetLockService().Unlock(proc.Ctx, owner, timestamp.Timestamp{})) }()
+		result, err := vm.Exec(arg, proc)
+		require.NoError(t, err)
+		require.NotNil(t, result.Batch)
+		require.Equal(t, 1, result.Batch.RowCount())
+		require.Equal(t, 1, result.Batch.GetVector(1).Length())
+		require.Equal(t, []int32{2}, vector.MustFixedColWithTypeCheck[int32](result.Batch.GetVector(0)))
+	}, client.WithEnableRefreshExpression())
+}
