@@ -309,7 +309,9 @@ func parseTableDumpExpression(ctx context.Context, origin, mode string) (tree.St
 	return stmt, expr, visitor, nil
 }
 
-type tableDumpBindingMode uint32
+// tableDumpBindingMode is an internal compatibility-era bitmask. Keep room for
+// independently developed eras without silently aliasing a newer upstream flag.
+type tableDumpBindingMode uint64
 
 const (
 	tableDumpBindingCurrent tableDumpBindingMode = iota
@@ -344,6 +346,8 @@ const (
 	tableDumpBindingLegacyTemporalSelector          tableDumpBindingMode = 1 << 28
 	tableDumpBindingReleasedJSONType                tableDumpBindingMode = 1 << 29
 	tableDumpBindingPreDatetimeFractionalComparison tableDumpBindingMode = 1 << 30
+	tableDumpBindingLegacyBinary                    tableDumpBindingMode = 1 << 32
+	tableDumpBindingV42Binary                       tableDumpBindingMode = 1 << 33
 )
 
 // The ENUM/SET display-label era changed how generated and CHECK expressions
@@ -626,6 +630,15 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		bindCtx = function.WithV42TableDumpBinding(bindCtx)
 	}
 	mode &^= tableDumpBindingReleasedRandomBytes
+	if mode&(tableDumpBindingLegacyBinary|tableDumpBindingV42Binary) != 0 {
+		bindCtx = function.WithLegacyBinaryForTableDump(bindCtx)
+		if mode&tableDumpBindingV42Binary != 0 {
+			// v4.2 used an ordinary assignment cast and omitted the modern
+			// binary metadata. Pre-PR main used overload 0 without those changes.
+			bindCtx = function.WithV42TableDumpBinding(bindCtx)
+		}
+		mode &^= tableDumpBindingLegacyBinary | tableDumpBindingV42Binary
+	}
 	if mode&tableDumpBindingLegacyClock != 0 {
 		bindCtx = context.WithValue(bindCtx, tableDumpLegacyClockKey{}, true)
 		mode &^= tableDumpBindingLegacyClock
@@ -2101,6 +2114,13 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			} else if visit.hasPower {
 				for _, mode := range modes {
 					modes = append(modes, mode|tableDumpBindingPrePowerNullResults)
+				}
+			}
+			if containsLegacyBinary(want) {
+				// Overload 0 has two complete historical shapes: pre-PR main and
+				// v4.2. Prove each independently; fresh bindings keep their cheap path.
+				for _, mode := range slices.Clone(modes) {
+					modes = append(modes, mode|tableDumpBindingLegacyBinary, mode|tableDumpBindingV42Binary)
 				}
 			}
 			if visit.hasRadixCast {
