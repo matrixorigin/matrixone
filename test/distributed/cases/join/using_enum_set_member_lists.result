@@ -130,4 +130,23 @@ not supported: JOIN USING or NATURAL JOIN on column 'e', whose ENUM or SET lists
 select count(*) from bin1 join bin2 on bin1.e = bin2.e;
 ➤ count(*)[-5,64,0]  𝄀
 0
+create table short1 (e enum('red'), s set(''));
+create table blue2 (e enum('red','blue'), s set('','blue'));
+create table green2 (e enum('red','green'), s set('','green'));
+insert into blue2 values ('blue','blue');
+insert into green2 values ('green','green');
+select count(*) from short1 full join blue2 using (e) join green2 using (e);
+not supported: JOIN USING or NATURAL JOIN on column 'e', whose ENUM or SET lists differ in members or order; use ON coalesce(short1.e, blue2.e) = green2.e
+select count(*) from blue2 full join short1 using (e) join green2 using (e);
+not supported: JOIN USING or NATURAL JOIN on column 'e', whose ENUM or SET lists differ in members or order; use ON coalesce(blue2.e, short1.e) = green2.e
+select count(*) from short1 full join blue2 using (s) join green2 using (s);
+not supported: JOIN USING or NATURAL JOIN on column 's', whose ENUM or SET lists differ in members or order; use ON coalesce(short1.s, blue2.s) = green2.s
+select count(*) from blue2 full join short1 using (s) join green2 using (s);
+not supported: JOIN USING or NATURAL JOIN on column 's', whose ENUM or SET lists differ in members or order; use ON coalesce(blue2.s, short1.s) = green2.s
+select count(*) from short1 full join blue2 using (e) join blue2 x using (e);
+➤ count(*)[-5,64,0]  𝄀
+1
+select count(*) from short1 full join blue2 using (s) join blue2 x using (s);
+➤ count(*)[-5,64,0]  𝄀
+1
 drop database using_enum_set;

@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -1071,13 +1072,25 @@ func mysqlSpecialOrderTypesCompatible(left, right *plan.Type) bool {
 
 // sameMemberNumberings reports whether every column on the left numbers its
 // labels like every column on the right. The columns of one side already agree
-// with each other. In one collation equal labels are transitive, so the longest
-// list then speaks for its side, and a chain of joins reads each list once. In
-// different collations it does not: 'red' and 'Red' agree in general_ci, but
-// only one of them is equal to 'Red' in utf8mb4_bin.
+// with each other, which keeps long chains of joins cheap:
+//   - A column declared like one on the other side needs no comparison.
+//   - For ENUM columns of one collation, the longest list speaks for its side,
+//     because equal labels are transitive then. In different collations they are
+//     not: 'red' and 'Red' agree in general_ci, but only one of them is equal to
+//     'Red' in utf8mb4_bin.
 func sameMemberNumberings(left, right []*plan.Type) bool {
-	if len(left)+len(right) > 2 && oneLabelCollation(left[0], left, right) {
-		left, right = longestMemberList(left), longestMemberList(right)
+	var undecided []*plan.Type
+	for _, r := range right {
+		if !slices.ContainsFunc(left, func(l *plan.Type) bool { return sameMemberDeclaration(l, r) }) {
+			undecided = append(undecided, r)
+		}
+	}
+	if len(undecided) == 0 {
+		return true
+	}
+	right = undecided
+	if len(left)+len(right) > 2 && enumsOfOneCollation(left[0], left, right) {
+		left, right = longestEnum(left), longestEnum(right)
 	}
 	for _, l := range left {
 		for _, r := range right {
@@ -1089,11 +1102,15 @@ func sameMemberNumberings(left, right []*plan.Type) bool {
 	return true
 }
 
-func oneLabelCollation(first *plan.Type, sides ...[]*plan.Type) bool {
+func sameMemberDeclaration(left, right *plan.Type) bool {
+	return left.Id == right.Id && left.Charset == right.Charset &&
+		left.EnumCollation == right.EnumCollation && left.Enumvalues == right.Enumvalues
+}
+
+func enumsOfOneCollation(first *plan.Type, sides ...[]*plan.Type) bool {
 	for _, side := range sides {
 		for _, typ := range side {
-			if !isEnumOrSetPlanType(typ) || typ.Id != first.Id ||
-				mysqlSpecialLabelCollation(typ) != mysqlSpecialLabelCollation(first) {
+			if !isEnumPlanType(typ) || mysqlSpecialLabelCollation(typ) != mysqlSpecialLabelCollation(first) {
 				return false
 			}
 		}
@@ -1101,18 +1118,18 @@ func oneLabelCollation(first *plan.Type, sides ...[]*plan.Type) bool {
 	return true
 }
 
-func longestMemberList(columns []*plan.Type) []*plan.Type {
+func longestEnum(columns []*plan.Type) []*plan.Type {
 	longest, most := 0, -1
 	for i, typ := range columns {
-		if count := mysqlSpecialMemberCount(typ); count > most {
+		if count := enumMemberCount(typ); count > most {
 			longest, most = i, count
 		}
 	}
 	return columns[longest : longest+1]
 }
 
-// mysqlSpecialMemberCount counts the members without decoding them.
-func mysqlSpecialMemberCount(typ *plan.Type) int {
+// enumMemberCount counts the members without decoding them.
+func enumMemberCount(typ *plan.Type) int {
 	if typ.GetEnumEncoding() == types.EnumEncodingFramed {
 		count, _, _ := strings.Cut(typ.Enumvalues, "#")
 		n, _ := strconv.Atoi(count)

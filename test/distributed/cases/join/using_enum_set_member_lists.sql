@@ -76,4 +76,17 @@ insert into bin1 values (1,'red');
 insert into bin2 values (1,'Red');
 select count(*) from bin1 join bin2 using (e);
 select count(*) from bin1 join bin2 on bin1.e = bin2.e;
+
+-- a column merged by FULL JOIN stands for all its tables, also for the longer list
+create table short1 (e enum('red'), s set(''));
+create table blue2 (e enum('red','blue'), s set('','blue'));
+create table green2 (e enum('red','green'), s set('','green'));
+insert into blue2 values ('blue','blue');
+insert into green2 values ('green','green');
+select count(*) from short1 full join blue2 using (e) join green2 using (e);
+select count(*) from blue2 full join short1 using (e) join green2 using (e);
+select count(*) from short1 full join blue2 using (s) join green2 using (s);
+select count(*) from blue2 full join short1 using (s) join green2 using (s);
+select count(*) from short1 full join blue2 using (e) join blue2 x using (e);
+select count(*) from short1 full join blue2 using (s) join blue2 x using (s);
 drop database using_enum_set;

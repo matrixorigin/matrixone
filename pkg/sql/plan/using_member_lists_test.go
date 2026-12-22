@@ -68,13 +68,17 @@ func TestSameMemberNumberingsOfMergedColumns(t *testing.T) {
 		framed, encoding, err := types.EncodeEnumMembers(members)
 		require.NoError(t, err)
 		legacy := strings.Join(members, ",")
+		set := legacy
+		if legacy == "" {
+			set = "," // as EncodeSetValues keeps one empty member
+		}
 		columns = append(columns,
 			&plan.Type{Id: int32(types.T_enum), Enumvalues: framed, Charset: encoding, EnumCollation: types.EnumCollationGeneralCI},
 			&plan.Type{Id: int32(types.T_enum), Enumvalues: legacy, EnumCollation: types.EnumCollationGeneralCI},
 			&plan.Type{Id: int32(types.T_enum), Enumvalues: framed, Charset: encoding, EnumCollation: types.EnumCollationUTF8Bin},
-			&plan.Type{Id: int32(types.T_uint64), Enumvalues: legacy})
+			&plan.Type{Id: int32(types.T_uint64), Enumvalues: set})
 	}
-	labels := []string{"a", "A", "b", "ab"}
+	labels := []string{"a", "A", "b", ""}
 	for _, first := range labels {
 		add([]string{first})
 		for _, second := range labels {
@@ -120,6 +124,21 @@ func TestSameMemberNumberingsOfMergedColumns(t *testing.T) {
 	}
 	require.Greater(t, accepted, 1000)
 	require.Greater(t, rejected, 1000)
+}
+
+func TestSameMemberNumberingsOfSetWithEmptyMember(t *testing.T) {
+	set := func(members ...string) *plan.Type {
+		values, err := types.EncodeSetValues(members)
+		require.NoError(t, err)
+		return &plan.Type{Id: int32(types.T_uint64), Enumvalues: values}
+	}
+	short, red, blue := set(""), set("", "red"), set("", "blue")
+	for _, left := range [][]*plan.Type{{short, red}, {red, short}} {
+		require.False(t, sameMemberNumberings(left, []*plan.Type{blue}))
+		require.False(t, sameMemberNumberings([]*plan.Type{blue}, left))
+		require.True(t, sameMemberNumberings(left, []*plan.Type{red}))
+		require.True(t, sameMemberNumberings([]*plan.Type{red}, left))
+	}
 }
 
 func TestSameMemberNumberingsInMixedCollations(t *testing.T) {

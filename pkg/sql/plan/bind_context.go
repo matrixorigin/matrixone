@@ -721,6 +721,9 @@ func (bc *BindContext) addUsingCol(col string, typ plan.Node_JoinType, left, rig
 // View may still be defined with such a join, so that one an earlier version
 // created can be described, dumped and restored; reading it fails.
 func (bc *BindContext) checkUsingMemberLists(col string, left *Binding, leftArms []string, right *Binding, rightArms []string) error {
+	if err := bc.builder.checkPlanningCanceled(); err != nil {
+		return err
+	}
 	leftBindings := bc.usingArms(left, leftArms)
 	rightBindings := bc.usingArms(right, rightArms)
 	if sameMemberNumberings(usingTypes(col, leftBindings), usingTypes(col, rightBindings)) {
