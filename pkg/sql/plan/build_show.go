@@ -116,6 +116,17 @@ func buildShowCreateDatabase(stmt *tree.ShowCreateDatabase,
 	return returnByRewriteSQL(ctx, sqlStr, plan.DataDefinition_SHOW_CREATEDATABASE)
 }
 
+// mysqldump emits ordinary INSERTs for sequence storage rows, which cannot
+// restore allocation state. It requests SHOW FIELDS even with --no-create-info.
+func checkSequenceDump(ctx CompilerContext, def *TableDef) error {
+	if def.TableType == catalog.SystemSequenceRel {
+		if client, ok := ctx.(interface{ ClientProgramName() string }); ok && client.ClientProgramName() == "mysqldump" {
+			return moerr.NewNotSupported(ctx.GetContext(), "mysqldump cannot preserve sequence state; use mo-dump instead")
+		}
+	}
+	return nil
+}
+
 func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Plan, error) {
 	var err error
 	tblName := stmt.Name.GetTableName()
@@ -164,6 +175,9 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 	}
 	if err = checkShowRewriteMetadata(ctx, stmt.RewriteOption, dbName, tblName, tableDef,
 		snapshot == nil && sub == nil && obj.GetPubInfo() == nil); err != nil {
+		return nil, err
+	}
+	if err = checkSequenceDump(ctx, tableDef); err != nil {
 		return nil, err
 	}
 	if IsPropertyGraph(tableDef) {
@@ -754,6 +768,9 @@ func buildShowColumns(stmt *tree.ShowColumns, ctx CompilerContext, isPrepareStmt
 		return nil, moerr.NewNoSuchTable(ctx.GetContext(), dbName, tblName)
 	}
 	if err = checkShowRewriteMetadata(ctx, stmt.RewriteOption, dbName, tblName, tableDef, obj.GetPubInfo() == nil); err != nil {
+		return nil, err
+	}
+	if err = checkSequenceDump(ctx, tableDef); err != nil {
 		return nil, err
 	}
 	catalogTblName := tblName

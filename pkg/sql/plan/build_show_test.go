@@ -372,6 +372,44 @@ func TestCoverage_buildShowTables(t *testing.T) {
 	runTestShouldPass(mock, t, sqls, false, false)
 }
 
+type dumpClientContext struct {
+	CompilerContext
+	program string
+}
+
+func (ctx dumpClientContext) ClientProgramName() string { return ctx.program }
+
+func TestSequenceDumpMetadata(t *testing.T) {
+	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	def := mock.tables["nation"]
+	def.TableType = catalog.SystemSequenceRel
+	def.Createsql = "CREATE SEQUENCE nation"
+	for _, tc := range []struct {
+		program string
+		sql     string
+		reject  bool
+	}{
+		{"mysqldump", "show create table nation", true},
+		{"mysqldump", "show fields from nation", true},
+		{"mysqldump", "show create table region", false},
+		{"mysqldump", "show fields from region", false},
+		{"mo-dump", "show create table nation", false},
+		{"", "show fields from nation", false},
+	} {
+		t.Run(tc.program+"/"+tc.sql, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			_, err = BuildPlan(dumpClientContext{mock, tc.program}, stmt, false, nil)
+			if tc.reject {
+				require.ErrorContains(t, err, "mysqldump cannot preserve sequence state; use mo-dump instead")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestShowCreateSequenceWithoutPersistedDDL(t *testing.T) {
 	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
 	sequenceStmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "CREATE SEQUENCE seq_empty", 1)
