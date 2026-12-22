@@ -17,6 +17,7 @@ package hashtable
 import (
 	"bytes"
 	"io"
+	"slices"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -42,6 +43,8 @@ type Int64HashMap struct {
 
 	version uint64
 	admit   ResizeAdmission
+	// loadScale, when above 1, see SetLoadScale.
+	loadScale uint64
 
 	// hugePages maps cell blocks that fill whole huge pages on them; see
 	// UseHugePages.
@@ -179,6 +182,7 @@ func (ht *Int64HashMap) InitWithAllocation(
 	ht.blockCellCntBits = kInitialCellCntBits
 	ht.cellCntMask = kInitialCellCnt - 1
 	ht.elemCnt = 0
+	ht.loadScale = 0
 	ht.cellCnt = kInitialCellCnt
 	ht.version = 0
 
@@ -221,6 +225,60 @@ func (ht *Int64HashMap) InsertBatch(n int, hashes []uint64, keysPtr unsafe.Point
 		return nil
 	}
 	for i, hash := range hashes {
+		cell := ht.findCell(hash)
+		if cell.Mapped == 0 {
+			ht.elemCnt++
+			cell.Key = hash
+			cell.Mapped = ht.elemCnt
+		}
+		values[i] = cell.Mapped
+	}
+	return nil
+}
+
+// Int64Hashes writes to hashes the hashes under which InsertBatch inserts
+// keys. hashes must be as long as keys, and apart from them.
+func Int64Hashes(keys, hashes []uint64) {
+	if len(keys) > 0 {
+		Int64BatchHash(unsafe.Pointer(&keys[0]), &hashes[0], len(keys))
+	}
+}
+
+// InsertHashes inserts keys given by their hashes, as InsertBatch does after
+// hashing, without the rows whose zValue is 0; nil zValues insert all. The
+// caller vouches that equal keys have equal hashes, different keys different
+// ones, and that the low bits spread them.
+func (ht *Int64HashMap) InsertHashes(zValues []int64, hashes, values []uint64) error {
+	if len(hashes) == 0 {
+		return nil
+	}
+	additional := len(hashes)
+	if ht.loadScale > 1 && len(hashes) <= missingProbeRows &&
+		scaledResizeNeeded(ht.elemCnt, uint64(additional), ht.cellCnt, intCellSize, ht.loadScale) {
+		// One of several tables is not the only one near its load limit:
+		// it grows only for the keys it lacks.
+		var missing [missingProbeRows]uint64
+		n := 0
+		for i, hash := range hashes {
+			if (zValues == nil || zValues[i] != 0) && ht.findCell(hash).Mapped == 0 {
+				missing[n] = hash
+				n++
+			}
+		}
+		slices.Sort(missing[:n])
+		additional = len(slices.Compact(missing[:n]))
+	}
+	if err := ht.ResizeOnDemand(additional); err != nil {
+		return err
+	}
+	if len(ht.cells) > 1 {
+		ht.insertBatchPrefetched(zValues, hashes, values[:len(hashes)], probeGroup)
+		return nil
+	}
+	for i, hash := range hashes {
+		if zValues != nil && zValues[i] == 0 {
+			continue
+		}
 		cell := ht.findCell(hash)
 		if cell.Mapped == 0 {
 			ht.elemCnt++
@@ -624,14 +682,17 @@ func (ht *Int64HashMap) SetResizeAdmission(admit ResizeAdmission) { ht.admit = a
 
 // PlanResize computes growth accounting without allocating or changing the map.
 func (ht *Int64HashMap) PlanResize(cnt uint64) ResizePlan {
-	return newResizePlan(ht.elemCnt, cnt, ht.cellCnt, ht.blockCellCnt(),
+	return newScaledResizePlan(ht.elemCnt, cnt, ht.cellCnt, ht.blockCellCnt(),
 		uint64(len(ht.cells)), intCellSize,
-		maxIntCellCntPerBlock, ht.version)
+		maxIntCellCntPerBlock, ht.version, ht.loadScale)
 }
+
+// SetLoadScale is StringHashMap.SetLoadScale.
+func (ht *Int64HashMap) SetLoadScale(scale uint64) { ht.loadScale = scale }
 
 func (ht *Int64HashMap) ResizeOnDemand(cnt int) error {
 	additional := uint64(cnt)
-	if !resizeNeeded(ht.elemCnt, additional, ht.cellCnt, intCellSize) {
+	if !scaledResizeNeeded(ht.elemCnt, additional, ht.cellCnt, intCellSize, ht.loadScale) {
 		return nil
 	}
 	return ht.resizeOnDemand(additional)

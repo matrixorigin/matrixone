@@ -15,8 +15,10 @@
 package plan
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 // ContainsSequenceFunction reports whether expr contains a bound sequence
@@ -24,26 +26,33 @@ import (
 // use the function id rather than SQL text: a user-defined name or an
 // unresolved/prepared placeholder must not accidentally change placement.
 func ContainsSequenceFunction(expr *planpb.Expr) bool {
+	return visitSequenceCalls(expr, func(_ int32, _ *planpb.Function) bool { return true })
+}
+
+func visitSequenceCalls(expr *planpb.Expr, match func(int32, *planpb.Function) bool) bool {
+	found := false
 	if expr == nil {
 		return false
 	}
-	found := false
-	_ = planpb.VisitExprTree(expr, func(candidate *planpb.Expr) error {
-		if found {
+	_ = planpb.VisitExprTree(expr, func(e *planpb.Expr) error {
+		fn := e.GetF()
+		if found || fn == nil || fn.Func == nil {
 			return nil
 		}
-		fn := candidate.GetF()
-		if fn == nil || fn.Func == nil {
-			return nil
-		}
-		fid, _ := function.DecodeOverloadID(fn.Func.Obj & function.DistinctMask)
-		switch fid {
+		id, _ := function.DecodeOverloadID(fn.Func.Obj & function.DistinctMask)
+		switch id {
 		case function.NEXTVAL, function.SETVAL, function.CURRVAL, function.LASTVAL:
-			found = true
+			found = match(id, fn)
 		}
 		return nil
 	})
 	return found
+}
+
+func readsSequence(e *planpb.Expr) bool {
+	return visitSequenceCalls(e, func(id int32, _ *planpb.Function) bool {
+		return id == function.CURRVAL || id == function.LASTVAL
+	})
 }
 
 // QueryContainsSequenceFunction reports whether any expression in the bound
@@ -199,4 +208,207 @@ func nodeHasExecutionExpr(node *planpb.Node, match func(*planpb.Expr) bool) bool
 		return true
 	}
 	return anyExecutionExpr(match, IndexSearchScanExprs(node.IndexSearchScan)...)
+}
+
+// Literal names use the same case policy as the runtime lookup.
+type sequenceKey struct {
+	database, name string
+}
+
+type sequenceNames map[sequenceKey]struct{}
+
+func (names *sequenceNames) add(name sequenceKey) {
+	if *names == nil {
+		*names = make(sequenceNames)
+	}
+	(*names)[name] = struct{}{}
+}
+
+func (names sequenceNames) observes(writes sequenceNames) bool {
+	if len(names) == 0 || len(writes) == 0 {
+		return false
+	}
+	for name := range names {
+		if _, ok := writes[name]; ok || name == (sequenceKey{}) {
+			return true
+		}
+	}
+	return false
+}
+
+// LASTVAL observes even a dynamic writer. CURRVAL requires a proven
+// name match: treating a parameter as a wildcard could exhaust an unrelated
+// sequence under LIMIT. Never specialize a reusable plan to one binding.
+type sequenceAccess struct {
+	reads, writes sequenceNames
+	sequenceLookup
+}
+
+type sequenceLookup struct {
+	proc      *process.Process
+	database  string
+	normalize func(string) string
+}
+
+// Table remapping can change the compiler's default database. Sequence
+// functions still use the session database unless a view supplies its own.
+func newSequenceLookup(proc *process.Process) sequenceLookup {
+	return sequenceLookup{
+		database:  proc.GetSessionInfo().Database,
+		proc:      proc,
+		normalize: func(name string) string { return function.SequenceRelationName(proc, name) },
+	}
+}
+
+// Inspect constants without modifying a reusable plan or evaluating
+// row-dependent arguments. The executing expression owns diagnostics.
+func (lookup sequenceLookup) constant(arg *planpb.Expr) *planpb.Literal {
+	if lit := arg.GetLit(); lit != nil {
+		return lit
+	}
+	if lookup.proc == nil || !function.IsFoldCandidate(arg, false) {
+		return nil
+	}
+	folded, err := ConstantFold(batch.EmptyForConstFoldBatch, DeepCopyExpr(arg), lookup.proc, false, true)
+	if err != nil {
+		return nil
+	}
+	return folded.GetLit()
+}
+
+// An unknown name can still affect LASTVAL. A known NULL argument, or
+// SETVAL with is_called=false, cannot publish any session value.
+func (lookup sequenceLookup) key(fid int32, fn *planpb.Function) (sequenceKey, bool) {
+	dbArg := 1
+	if fid == function.SETVAL {
+		dbArg = 3
+	}
+	key := sequenceKey{database: lookup.database}
+	for i, arg := range fn.Args {
+		lit := lookup.constant(arg)
+		if lit == nil || lit.Src != nil {
+			continue
+		}
+		if lit.Isnull {
+			return sequenceKey{}, false
+		}
+		switch i {
+		case 0:
+			if name := lit.GetSval(); name != "" {
+				key.name = lookup.normalize(name)
+			}
+		case dbArg:
+			key.database = lit.GetSval()
+		case 2:
+			if flag, ok := lit.Value.(*planpb.Literal_Bval); ok && !flag.Bval {
+				return sequenceKey{}, false
+			}
+		}
+	}
+	if key.name == "" {
+		return sequenceKey{}, true
+	}
+	return key, true
+}
+
+func (a *sequenceAccess) collect(expr *planpb.Expr) bool {
+	return visitSequenceCalls(expr, func(fid int32, fn *planpb.Function) bool {
+		key, active := a.key(fid, fn)
+		if !active {
+			// Arguments can themselves contain independently visible calls.
+			return false
+		}
+		if fid == function.NEXTVAL || fid == function.SETVAL {
+			a.writes.add(key)
+		} else if fid == function.LASTVAL || key.name != "" {
+			a.reads.add(key)
+		}
+		return false
+	})
+}
+
+func (builder *QueryBuilder) filtersObserveSequence(id int32, filters []*planpb.Expr) bool {
+	if !anyExecutionExpr(readsSequence, filters...) {
+		return false
+	}
+	lookup := newSequenceLookup(builder.compCtx.GetProcess())
+	access := sequenceAccess{sequenceLookup: lookup}
+	for _, expr := range filters {
+		access.collect(expr)
+	}
+	_, inputs := sequenceDependencies(builder.qry, []int32{id}, lookup)
+	return access.reads.observes(inputs[id].all)
+}
+
+// SequencePublicationPoints marks the input to a reader, after all of that
+// input's producers (including UNION branches) have converged. Only writes
+// that can still be streaming cross an edge. Reads and writes within one
+// operator retain their existing evaluation order.
+func SequencePublicationPoints(q *planpb.Query, proc *process.Process) map[int32]bool {
+	points, _ := sequenceDependencies(q, q.Steps, newSequenceLookup(proc))
+	return points
+}
+
+// A completed branch may emit its first row while a sibling still writes.
+// Remember its writes across local barriers so a fan-in restores the need
+// for a single publication point above all branches.
+type sequenceWrites struct {
+	all, pending sequenceNames
+}
+
+func (names *sequenceNames) include(other sequenceNames) {
+	for name := range other {
+		names.add(name)
+	}
+}
+
+func sequenceDependencies(q *planpb.Query, roots []int32, lookup sequenceLookup) (map[int32]bool, map[int32]sequenceWrites) {
+	seen := make(map[int32]sequenceWrites)
+	var points map[int32]bool
+	var visit func(int32) sequenceWrites
+	visit = func(id int32) sequenceWrites {
+		if prev, ok := seen[id]; ok {
+			return prev
+		}
+		if id < 0 || int(id) >= len(q.Nodes) || q.Nodes[id] == nil {
+			return sequenceWrites{}
+		}
+		seen[id] = sequenceWrites{}
+		n := q.Nodes[id]
+		access := sequenceAccess{sequenceLookup: lookup}
+		nodeHasExecutionExpr(n, access.collect)
+		var out sequenceWrites
+		out.all.include(access.writes)
+		out.pending = access.writes
+		for _, child := range n.Children {
+			input := visit(child)
+			out.all.include(input.all)
+			if access.reads.observes(input.pending) {
+				if points == nil {
+					points = make(map[int32]bool)
+				}
+				points[child] = true
+			} else {
+				out.pending.include(input.pending)
+			}
+		}
+		if len(n.Children) > 1 {
+			out.pending = out.all
+		}
+		if n.NodeType == planpb.Node_SINK_SCAN {
+			for _, step := range n.SourceStep {
+				if step >= 0 && int(step) < len(q.Steps) {
+					producer := visit(q.Steps[step])
+					out.all.include(producer.all)
+					out.pending.include(producer.pending)
+				}
+			}
+		}
+		seen[id] = out
+		return out
+	}
+	for _, root := range roots {
+		visit(root)
+	}
+	return points, seen
 }

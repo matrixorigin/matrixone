@@ -61,6 +61,41 @@ func TestProcedureExecutorBuildsDispatcherRequest(t *testing.T) {
 	require.Equal(t, "sales", recorder.inserted[0].Namespace)
 }
 
+func TestBuildDispatchRequestNormalizesParsedOptions(t *testing.T) {
+	original := map[string]string{
+		" Ref ":           "Audit",
+		"Ref_Type":        "tag",
+		"Allow_Tag_Move":  "true",
+		"Snapshot_Before": "42",
+		"Idempotency_Key": "JobKey",
+		"Job_ID":          "JobA",
+	}
+	req := ProcedureExecutionRequest{
+		StatementID: "stmt-1",
+		Parsed:      ParsedCall{Operation: OperationRewriteManifests, Options: original},
+	}
+	dispatch, err := buildDispatchRequest(req, ProcedureCatalogResolution{}, ProcedureCatalogAccess{})
+	require.NoError(t, err)
+	require.Equal(t, "Audit", dispatch.TargetRef)
+	require.Equal(t, "tag", dispatch.TargetRefType)
+	require.True(t, dispatch.AllowTagMove)
+	require.Equal(t, "42", dispatch.SnapshotBefore)
+	require.Equal(t, "JobA", dispatch.JobID)
+	require.Equal(t, "JobKey", dispatch.IdempotencyKey)
+	require.Equal(t, map[string]string{
+		"ref": "Audit", "ref_type": "tag", "allow_tag_move": "true",
+		"snapshot_before": "42", "idempotency_key": "JobKey", "job_id": "JobA",
+	}, dispatch.Options)
+	dispatch.Options["job_id"] = "changed"
+	require.Equal(t, "JobA", original["Job_ID"])
+	require.NotContains(t, original, "job_id")
+
+	original["ref"] = "main"
+	_, err = buildDispatchRequest(req, ProcedureCatalogResolution{}, ProcedureCatalogAccess{})
+	require.ErrorContains(t, err, "option=ref")
+	require.Equal(t, string(api.ErrConfigInvalid), api.ErrorCategory(err))
+}
+
 func TestProcedureExecutorAllowsSystemAccountZero(t *testing.T) {
 	parsed, err := ParseProcedureCall(ProcedureRewriteManifests, "ksa_gold.sales.orders", "ref=main,idempotency_key=idem-1")
 	require.NoError(t, err)

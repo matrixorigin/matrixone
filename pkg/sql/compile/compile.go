@@ -1500,6 +1500,11 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 		v2.TxnStatementCompileQueryHistogram.Observe(time.Since(start).Seconds())
 	}()
 
+	hasSequence := plan2.QueryContainsSequenceFunction(qry)
+	if hasSequence {
+		c.sequencePublications = plan2.SequencePublicationPoints(qry, c.proc)
+		defer func() { c.sequencePublications = nil }()
+	}
 	c.execType = vectorQueryExecType(sequenceExecType(
 		plan2.GetExecType(c.pn.GetQuery(), c.getHaveDDL(), c.isPrepare), qry), qry)
 	if plan2.HasCapturedExecutionIndexScans(qry) && c.execType != plan2.ExecTypeTP {
@@ -1561,7 +1566,7 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 		steps = append(steps, scopes...)
 	}
 	c.markProductProducerRegions(steps)
-	if err = validateSequenceScopePlacement(qry, toEngineNode(c.currentCNWorker()), steps); err != nil {
+	if err = validateSequenceScopePlacement(hasSequence, toEngineNode(c.currentCNWorker()), steps); err != nil {
 		return nil, err
 	}
 	if err = validateLocalRuntimeFilterTopology(qry, c.compiledLocalRuntimeFilterNodes, steps); err != nil {
@@ -1595,8 +1600,8 @@ func sequenceExecType(execType plan2.ExecType, qry *plan.Query) plan2.ExecType {
 // owned by the initiating coordinator, so every compiled scope (including
 // nested/pre-scopes) must target that same execution node. The primary
 // placement decision remains sequenceExecType + scheduleQueryWorkers.
-func validateSequenceScopePlacement(qry *plan.Query, current engine.Node, scopes []*Scope) error {
-	if !plan2.QueryContainsSequenceFunction(qry) {
+func validateSequenceScopePlacement(hasSequence bool, current engine.Node, scopes []*Scope) error {
+	if !hasSequence {
 		return nil
 	}
 	seen := make(map[*Scope]struct{})
@@ -1992,6 +1997,15 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 	nodes []*plan.Node,
 	outerUnionAllDemand bool,
 ) ([]*Scope, error) {
+	publish := c.sequencePublications[curNodeIdx]
+	ss, err := c.compilePlanNode(step, curNodeIdx, nodes, outerUnionAllDemand && !publish)
+	if err == nil && publish {
+		ss = c.compileSequencePublication(ss)
+	}
+	return ss, err
+}
+
+func (c *Compile) compilePlanNode(step, curNodeIdx int32, nodes []*plan.Node, outerUnionAllDemand bool) ([]*Scope, error) {
 	start := time.Now()
 	defer func() {
 		v2.TxnStatementCompilePlanScopeHistogram.Observe(time.Since(start).Seconds())
@@ -2120,7 +2134,7 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 		}
 		childNodeID := node.Children[0]
 		childNode := nodes[childNodeID]
-		preserveDistinctOwners := canPreserveParallelUnionDistinctOwners(node, childNode) &&
+		preserveDistinctOwners := !c.sequencePublications[childNodeID] && canPreserveParallelUnionDistinctOwners(node, childNode) &&
 			c.canCompileParallelUnionAllAggregate(node) && !c.canCompileShuffleGroup(node)
 		if preserveDistinctOwners {
 			ss, err = c.compileUnionInput(step, childNodeID, nodes, true)
@@ -2128,13 +2142,14 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 			c.canCompileParallelUnionAllAggregate(node) {
 			ss, err = c.compileParallelUnionAllInput(step, childNodeID, nodes)
 		} else if isLocalPreAggregationGroup(node, childNode) {
-			ss, err = c.compileLocalPreAggregationScope(step, curNodeIdx, nodes)
+			ss, node, err = c.compileLocalPreAggregationScope(step, curNodeIdx, nodes)
 		} else {
 			ss, err = c.compilePlanScope(step, childNodeID, nodes)
 		}
 		if err != nil {
 			return nil, err
 		}
+		childNode = nodes[node.Children[0]]
 		groupInfo := constructGroup(c.proc.Ctx, node, childNode, false, 0, c.proc)
 		defer groupInfo.Release()
 		distinctRequiresSingleStage := plan2.RequiresSingleStageDistinctAgg(node)
@@ -6755,7 +6770,7 @@ func (c *Compile) compileParallelUnionAllInput(
 	// TP consumers rely on IsSingleScope and only attach their operator to
 	// the first scope. Keep the ordinary merged input instead of exposing
 	// independent branches that those consumers would silently ignore.
-	if c.IsTpQuery() {
+	if c.IsTpQuery() || c.sequencePublications[nodeID] {
 		return c.compilePlanScope(step, nodeID, nodes)
 	}
 	node := nodes[nodeID]
@@ -7031,8 +7046,26 @@ func (c *Compile) compileShuffleJoinWithBuildLeft(
 	asofBuildLeft bool,
 ) []*Scope {
 	stageNodes, hasLocalDependency := c.shuffleJoinStageNodes(leftscopes, rightscopes)
+	attachRemoteSources := hasLocalDependency
+	if c.requiresCoordinator(node) {
+		// ensureCoordinatorOnlyFunctions moved both inputs to the coordinator.
+		// Receivers on other CNs would evaluate FOUND_ROWS() or user-level
+		// locks in a rebuilt session that lacks their state. Keep every bucket
+		// on the coordinator. A SINK_SCAN input still rules out local shuffle.
+		stageNodes = c.coordinatorStageNodes()
+		_, hasLocalDependency = sinkScanDependencyNode(leftscopes, rightscopes)
+		attachRemoteSources = true
+	}
+	// Local shuffle appends the build to the physical probe's PreScopes.
+	// A lazy UNION ALL starts only its own branches, so the build needs
+	// a separate shuffle receiver to start it.
+	probeScopes := leftscopes
+	if asofBuildLeft {
+		probeScopes = rightscopes
+	}
 	if !hasLocalDependency &&
 		len(stageNodes) == 1 && len(leftscopes) == 1 && len(rightscopes) == 1 &&
+		!probeScopes[0].LazyPreScopes &&
 		sameExecutionNode(leftscopes[0].NodeInfo, rightscopes[0].NodeInfo) &&
 		leftscopes[0].NodeInfo.Mcpu == int(left.Stats.Dop) &&
 		rightscopes[0].NodeInfo.Mcpu == int(right.Stats.Dop) {
@@ -7040,7 +7073,7 @@ func (c *Compile) compileShuffleJoinWithBuildLeft(
 			node, left, right, leftscopes, rightscopes, asofBuildLeft)
 	}
 	return c.compileDistributedShuffleJoin(
-		node, left, right, leftscopes, rightscopes, stageNodes, hasLocalDependency, asofBuildLeft)
+		node, left, right, leftscopes, rightscopes, stageNodes, attachRemoteSources, asofBuildLeft)
 }
 
 // canReuseDistributedShuffleJoin reports whether probeScopes already use the
@@ -7053,7 +7086,8 @@ func canReuseDistributedShuffleJoin(probeScopes []*Scope, stageNodes engine.Node
 		return false
 	}
 	for i, scope := range probeScopes {
-		if scope == nil || scope.NodeInfo.Mcpu != 1 ||
+		// Reuse also puts the build in the probe's PreScopes.
+		if scope == nil || scope.LazyPreScopes || scope.NodeInfo.Mcpu != 1 ||
 			!sameExecutionNode(scope.NodeInfo, stageNodes[i/dop]) {
 			return false
 		}
@@ -7111,7 +7145,10 @@ func (c *Compile) compileLocalShuffleJoinWithBuildLeft(
 	}
 	reuse := !asofBuildLeft &&
 		node.Stats.HashmapStats.ShuffleMethod == plan.ShuffleMethod_Reuse
-	bucketNum := len(c.shuffleStageNodes(leftscopes)) * int(node.Stats.Dop)
+	// Every bucket of a local shuffle has its consumer on this CN. Counting
+	// the query workers again would add buckets that no consumer owns when
+	// the caller pinned the join to the coordinator.
+	bucketNum := int(node.Stats.Dop)
 	for i := range probeScopes {
 		probeScopes[i].PreScopes = append(probeScopes[i].PreScopes, buildScopes[i])
 		if !reuse {
@@ -8643,21 +8680,27 @@ func isIdentityGroupByProjection(node *plan.Node) bool {
 	return true
 }
 
+// compileLocalPreAggregationScope compiles the input of the parent Group nodeID.
+// It returns the parent to compile on it, which is a merged node when a separate
+// local Group would only repeat the parent's work.
 func (c *Compile) compileLocalPreAggregationScope(
 	step int32,
 	nodeID int32,
 	nodes []*plan.Node,
-) ([]*Scope, error) {
+) ([]*Scope, *plan.Node, error) {
 	parent := nodes[nodeID]
 	nodeID = parent.Children[0]
 	node := nodes[nodeID]
 	ss, err := c.compilePlanScope(step, node.Children[0], nodes)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	c.setAnalyzeCurrent(ss, int(nodeID))
 	ss = c.ensureCoordinatorOnlyFunctions(node, ss)
-	return c.compileLocalGroupBy(node, parent, ss, nodes), nil
+	if merged := c.mergeSingleOwnerPreAggregation(parent, node, nodes[node.Children[0]], ss); merged != nil {
+		return ss, merged, nil
+	}
+	return c.compileLocalGroupBy(node, parent, ss, nodes), parent, nil
 }
 
 // compileLocalGroupBy performs only the duplicate-reduction half of a logical
@@ -8685,6 +8728,50 @@ func (c *Compile) compileLocalGroupBy(
 	}
 	c.anal.isFirst = false
 	return c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, ss)))
+}
+
+// shuffleGroupHasOneOwner reports whether a normal shuffle would create only one
+// physical aggregate owner. In particular, max_dop=1 on one CN would hash every
+// row into one bucket and add a dispatch/receiver pipeline with no reduction in
+// retained aggregate state.
+func shuffleGroupHasOneOwner(node *plan.Node, stageNodes engine.Nodes) bool {
+	return node.Stats.Dop <= 1 && len(stageNodes) <= 1
+}
+
+// mergeSingleOwnerPreAggregation returns parent reading the input of local
+// directly, or nil when both Groups are needed. Without an exchange both would
+// hash the same rows on the same worker, whatever the key shape or the estimated
+// reduction. The merged Group evaluates the keys of local itself, so computed
+// keys stay in the statement memory budget, and it keeps their physical hash key
+// (PAD SPACE strings compare through a separate column).
+func (c *Compile) mergeSingleOwnerPreAggregation(
+	parent, local, input *plan.Node,
+	ss []*Scope,
+) *plan.Node {
+	if !isLocalPreAggregationGroup(parent, local) ||
+		len(local.PhysicalEqualityKeyList) != 0 || len(parent.PhysicalEqualityKeyList) != 0 ||
+		local.ExtraOptions != "" || parent.ExtraOptions != "" ||
+		len(local.OrderBy) != 0 ||
+		// Moving the input to the coordinator is an exchange: reduce before it.
+		(c.requiresCoordinator(parent) && !c.scopesRunOnCoordinator(ss)) {
+		return nil
+	}
+	if _, expands := plan2.DecodeGroupingSetExpandOption(input.ExtraOptions); expands {
+		return nil
+	}
+	for _, s := range ss {
+		if s.HasPartialResults {
+			return nil
+		}
+	}
+	if parent.Stats.Dop > 1 || !shuffleGroupHasOneOwner(parent, c.shuffleStageNodes(ss)) {
+		return nil
+	}
+	merged := *parent // the plan can be reused: do not change it
+	merged.Children = local.Children
+	merged.GroupBy = local.GroupBy
+	merged.GroupByHashKey = local.GroupByHashKey
+	return &merged
 }
 
 // canOmitLocalPreAggregation chooses only between two physical implementations
@@ -8814,6 +8901,10 @@ func (c *Compile) compileMergeGroup(
 		if final := c.tryPartitionFinalDistinct(node, ns[node.Children[0]], ss); final != nil {
 			return []*Scope{final}
 		}
+		if final := c.tryPartitionFinalMerge(
+			node, ns[node.Children[0]], ss, aggs, groupingAware, hashMode, keyNullable); final != nil {
+			return []*Scope{final}
+		}
 		ss = c.mergeShuffleScopesIfNeeded(ss, false)
 		rs := c.newMergeScope(ss)
 
@@ -8898,6 +8989,13 @@ func (c *Compile) compileLocalShuffleGroup(node *plan.Node, inputSS []*Scope, no
 
 func (c *Compile) compileShuffleGroup(node *plan.Node, inputSS []*Scope, nodes []*plan.Node) []*Scope {
 	stageNodes := c.shuffleStageNodes(inputSS)
+	if c.groupRequiresCoordinator(node) {
+		// ensureCoordinatorOnlyFunctions moved the input to the coordinator.
+		// Owners on other CNs would evaluate FOUND_ROWS() or user-level locks
+		// in a rebuilt session that lacks their state; the group keeps its
+		// parallel owners on the coordinator instead.
+		stageNodes = c.coordinatorStageNodes()
+	}
 	if node.Stats.HashmapStats.ShuffleMethod == plan.ShuffleMethod_Reuse {
 		currentFirstFlag := c.anal.isFirst
 		for i := range inputSS {
@@ -8908,11 +9006,7 @@ func (c *Compile) compileShuffleGroup(node *plan.Node, inputSS []*Scope, nodes [
 		c.anal.isFirst = false
 		return inputSS
 	}
-	// A normal shuffle is useful only when it creates more than one physical
-	// aggregate owner. In particular, max_dop=1 on one CN would otherwise hash
-	// every row into one bucket and add a dispatch/receiver pipeline with no
-	// reduction in retained aggregate state.
-	if node.Stats.Dop <= 1 && len(stageNodes) <= 1 {
+	if shuffleGroupHasOneOwner(node, stageNodes) {
 		return c.compileGroupWithoutShuffle(
 			node,
 			inputSS,
@@ -8974,6 +9068,15 @@ func (c *Compile) compileShuffleGroup(node *plan.Node, inputSS []*Scope, nodes [
 	c.appendPrescopes(shuffleGroups, inputSS, stageNodes)
 	return shuffleGroups
 
+}
+
+// groupRequiresCoordinator reports whether the Group operator itself evaluates
+// a coordinator-only function. compileRestrict and compileProjection move a
+// HAVING or projection that needs the coordinator there after the group.
+func (c *Compile) groupRequiresCoordinator(node *plan.Node) bool {
+	owned := *node
+	owned.FilterList, owned.ProjectList = nil, nil
+	return c.requiresCoordinator(&owned)
 }
 
 func (c *Compile) appendPrescopes(parents, children []*Scope, stageNodes engine.Nodes) {
@@ -9631,7 +9734,8 @@ func (c *Compile) compileRecursiveCte(node *plan.Node, curNodeIdx int32) ([]*Sco
 	mergecteArg := mergecte.NewArgument().
 		WithNodeCnt(len(node.SourceStep) - 1).
 		WithDistinct(node.RecursiveUnionDistinct).
-		WithDedupKeys(node.RecursiveDedupKey)
+		WithDedupKeys(node.RecursiveDedupKey).
+		WithWorkers(c.capFanoutByMaxDop(c.ncpu))
 	mergecteArg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(mergecteArg)
 	c.anal.isFirst = false
@@ -9932,6 +10036,12 @@ func (c *Compile) queryWorkerStageNodes() engine.Nodes {
 		decision,
 	)
 	return c.materializeScheduledWorkers(decision.Workers)
+}
+
+// coordinatorStageNodes places every shuffle receiver on the coordinator, for
+// nodes whose functions read session state only the coordinator has.
+func (c *Compile) coordinatorStageNodes() engine.Nodes {
+	return engine.Nodes{c.materializeScheduledWorker(c.currentCNWorker())}
 }
 
 // shuffleJoinStageNodes keeps the SINK_SCAN producer on its owning CN while
@@ -11366,4 +11476,31 @@ func canUseHashExistenceJoinWithInputs(node, left, right *plan.Node) bool {
 		}
 	}
 	return true
+}
+
+// compileSequencePublication drains all producers on the coordinator before
+// exposing rows to observers. The ordinary materialized source owns memory,
+// spill, cancellation and generation cleanup, including prepared reuse.
+func (c *Compile) compileSequencePublication(ss []*Scope) []*Scope {
+	if c.materializedSources == nil {
+		c.materializedSources = make(map[int32]*materialized.Source)
+	}
+	source := materialized.NewBlockingSource()
+	// CTE steps and DML sources grow up from zero. Vector sources use negative IDs.
+	key := int32(len(c.pn.GetQuery().Steps) + len(c.materializedSources))
+	c.materializedSources[key] = source
+	producer := c.newMergeScope(c.groupShuffleBucketsByCNIfNeeded(ss))
+	send := constructDispatchLocal(true, true, false, false, nil)
+	send.MaterializedSource = source
+	send.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	producer.setRootOperator(send)
+
+	reader := c.newEmptyMergeScope()
+	reader.Proc = c.proc.NewNoContextChildProc(0)
+	reader.PreScopes = []*Scope{producer}
+	scan := merge.NewArgument().WithSinkScan(true)
+	scan.MaterializedSource = source
+	scan.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	reader.setRootOperator(scan)
+	return []*Scope{reader}
 }
