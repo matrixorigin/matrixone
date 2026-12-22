@@ -66,6 +66,8 @@ type columnCache struct {
 	allocateCount    atomic.Uint64
 	committed        bool
 	retired          bool
+	// Only demand batches use this gate. It is independent of cache lifecycle locks.
+	demandTurn chan struct{}
 }
 
 func newColumnCache(
@@ -86,6 +88,9 @@ func newColumnCache(
 		overflow:  col.Offset == math.MaxUint64,
 		ranges:    &ranges{step: col.Step, values: make([]uint64, 0, 1)},
 		committed: committed,
+	}
+	if col.onDemand {
+		item.demandTurn = make(chan struct{}, 1)
 	}
 	item.preAllocate(ctx, tableID, cfg.CountPerAllocate, txnOp)
 	item.Lock()
@@ -319,7 +324,7 @@ func (col *columnCache) applyAutoValues(
 	rows int,
 	skipped *ranges,
 	filter func(i int) bool,
-	apply func(int, uint64) error,
+	apply func(int, uint64, timestamp.Timestamp) error,
 	txnOp client.TxnOperator) error {
 	cul := col.concurrencyApply.Load()
 	col.concurrencyApply.Add(1)
@@ -348,10 +353,11 @@ func (col *columnCache) applyAutoValues(
 		}
 		if skipped != nil &&
 			skipped.left() > 0 {
-			value := skipped.next()
-			if err := apply(i, value); err != nil {
+			value := skipped.current()
+			if err := apply(i, value, skipped.oldestAllocateAt()); err != nil {
 				return err
 			}
+			skipped.next()
 			col.recordIssuedLocked(value)
 			continue
 		}
@@ -360,8 +366,9 @@ func (col *columnCache) applyAutoValues(
 			return err
 		}
 		if overflow {
-			return apply(i, 0)
+			return apply(i, 0, timestamp.Timestamp{})
 		}
+		allocatedAt := col.oldestAllocateAtLocked()
 		value := col.ranges.next()
 		if value == 0 && col.terminal {
 			value = col.terminalValue
@@ -370,7 +377,7 @@ func (col *columnCache) applyAutoValues(
 			col.terminalTS = timestamp.Timestamp{}
 			col.overflow = true
 		}
-		if err := apply(i, value); err != nil {
+		if err := apply(i, value, allocatedAt); err != nil {
 			return err
 		}
 		col.recordIssuedLocked(value)
@@ -393,6 +400,9 @@ func (col *columnCache) preAllocate(
 	tableID uint64,
 	count int,
 	txnOp client.TxnOperator) {
+	if col.col.onDemand {
+		return
+	}
 	col.Lock()
 	defer col.Unlock()
 	if col.retired {
@@ -448,11 +458,18 @@ func (col *columnCache) allocateLocked(
 	if col.cfg.CountPerAllocate > count {
 		count = col.cfg.CountPerAllocate
 	}
-	n := int(col.concurrencyApply.Load() - beforeApplyCount)
-	if n == 0 {
-		n = 1
-	}
+	n := max(1, int(col.concurrencyApply.Load()-beforeApplyCount))
+	from, to, allocateAt, err := col.allocate(ctx, tableID, count*n, txnOp)
+	col.applyAllocateLocked(from, to, allocateAt, err)
+	return err
+}
 
+func (col *columnCache) allocate(
+	ctx context.Context,
+	tableID uint64,
+	count int,
+	txnOp client.TxnOperator,
+) (uint64, uint64, timestamp.Timestamp, error) {
 	var from, to uint64
 	var allocateAt timestamp.Timestamp
 	var err error
@@ -461,7 +478,7 @@ func (col *columnCache) allocateLocked(
 			ctx,
 			tableID,
 			col.col.ColName,
-			count*n,
+			count,
 			txnOp)
 		col.allocateCount.Add(1)
 		if err == nil {
@@ -472,12 +489,20 @@ func (col *columnCache) allocateLocked(
 			zap.Error(err),
 			zap.Uint64("table", col.col.TableID),
 			zap.String("col", col.col.ColName))
+		// Retry only a known aborted transaction. A retired generation,
+		// rollback failure or uncertain commit must reach the caller.
+		if !moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) &&
+			!moerr.IsMoErrCode(err, moerr.ErrTxnWWConflict) {
+			break
+		}
 	}
-	col.applyAllocateLocked(from, to, allocateAt, err)
-	return err
+	return from, to, allocateAt, err
 }
 
 func (col *columnCache) maybeAllocate(ctx context.Context, tableID uint64, txnOp client.TxnOperator) error {
+	if col.col.onDemand {
+		return nil
+	}
 	col.Lock()
 	committed := col.committed
 	low := col.ranges.left() <= col.cfg.LowCapacity && !col.terminal
@@ -595,6 +620,30 @@ func insertAutoValues[T constraints.Integer](
 	vs := vector.MustFixedColWithTypeCheck[T](vec)
 	autoCount := vec.GetNulls().Count()
 	var generated GeneratedIDs
+	var oldest timestamp.Timestamp
+	apply := func(i int, v uint64, allocatedAt timestamp.Timestamp) error {
+		if v > uint64(max) || v == 0 {
+			return outOfRangeError(v)
+		}
+		vs[i] = T(v)
+		if generated.First == 0 {
+			generated.First = v
+			oldest = allocatedAt
+		} else if allocatedAt.Less(oldest) {
+			oldest = allocatedAt
+		}
+		generated.Last = v
+		return nil
+	}
+	if col.col.onDemand {
+		if err := insertDemandValues(ctx, tableID, vs[:rows], vec.GetNulls(), uint64(max), col, apply, outOfRangeError, txnOp); err != nil {
+			return GeneratedIDs{}, err
+		}
+		if !col.col.isInternal {
+			generated.recordAllocation(col.col.ColIndex, oldest)
+		}
+		return generated, nil
+	}
 
 	// has manual values, we reuse skipped auto values, and update cache max value to store
 	var skipped *ranges
@@ -632,7 +681,11 @@ func insertAutoValues[T constraints.Integer](
 			}
 		}
 	}
-	col.preAllocate(ctx, tableID, rows, txnOp)
+	// An explicit-only insert has already advanced the durable minimum.
+	// Refilling the cache can stay asynchronous and must not gate this write.
+	if autoCount > 0 {
+		col.preAllocate(ctx, tableID, rows, txnOp)
+	}
 	err := col.applyAutoValues(
 		ctx,
 		tableID,
@@ -646,21 +699,144 @@ func insertAutoValues[T constraints.Integer](
 			}
 			return filter
 		},
-		func(i int, v uint64) error {
-			if v > uint64(max) ||
-				v == 0 {
-				return outOfRangeError(v)
-			}
-			vs[i] = T(v)
-			if generated.First == 0 {
-				generated.First = v
-			}
-			generated.Last = v
-			return nil
-		},
+		apply,
 		txnOp)
 	if err != nil {
 		return GeneratedIDs{}, err
 	}
+	if !col.col.isInternal {
+		generated.recordAllocation(col.col.ColIndex, oldest)
+	}
 	return generated, nil
+}
+
+// Demand allocations have no speculative suffix. Serialize manual minimum
+// updates with generated batches and plan mixed rows from the locked durable
+// offset, excluding future explicit IDs without skipping their row-order effects.
+func insertDemandValues[T constraints.Integer](
+	ctx context.Context,
+	tableID uint64,
+	vs []T,
+	nsp *nulls.Nulls,
+	limit uint64,
+	col *columnCache,
+	apply func(int, uint64, timestamp.Timestamp) error,
+	outOfRangeError func(uint64) error,
+	txnOp client.TxnOperator,
+) error {
+	select {
+	case col.demandTurn <- struct{}{}:
+		defer func() { <-col.demandTurn }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := col.checkDemand(ctx); err != nil {
+		return err
+	}
+
+	autoCount := nsp.Count()
+	if autoCount == 0 {
+		var minimum T
+		for _, v := range vs {
+			minimum = max(minimum, v)
+		}
+		if minimum > 0 {
+			return col.allocator.updateMinValue(ctx, tableID, col.col.ColName, uint64(minimum), txnOp)
+		}
+		return nil
+	}
+	if autoCount == len(vs) {
+		from, to, ts, err := col.allocate(ctx, tableID, len(vs), txnOp)
+		if err != nil {
+			return err
+		}
+		col.Lock()
+		defer col.Unlock()
+		for i, v := 0, from; i < len(vs); i, v = i+1, v+col.col.Step {
+			if v == 0 || v >= to {
+				return apply(i, 0, timestamp.Timestamp{})
+			}
+			if err := apply(i, v, ts); err != nil {
+				return err
+			}
+			col.recordIssuedLocked(v)
+		}
+		return nil
+	}
+
+	// The allocator can continue after the caller cancels and frees its
+	// vector. Copy the input, and publish generated IDs only after the
+	// store commits the plan (which it may recompute on a retry).
+	type row struct {
+		value uint64
+		auto  bool
+	}
+	rows := make([]row, len(vs))
+	manuals := roaring64.NewBitmap()
+	for i, v := range vs {
+		if nulls.Contains(nsp, uint64(i)) {
+			rows[i].auto = true
+		} else if v > 0 {
+			rows[i].value = uint64(v)
+			manuals.Add(uint64(v))
+		}
+	}
+	generated := make([]uint64, autoCount)
+	plan := func(offset, step uint64) (uint64, error) {
+		if step == 0 {
+			return 0, moerr.NewInvalidState(ctx, "zero auto-increment step")
+		}
+		next := 0
+		for _, row := range rows {
+			if !row.auto {
+				offset = max(offset, row.value)
+				continue
+			}
+			for {
+				if offset > math.MaxUint64-step {
+					return 0, outOfRangeError(0)
+				}
+				offset += step
+				if offset > limit {
+					return 0, outOfRangeError(offset)
+				}
+				if !manuals.Contains(offset) {
+					break
+				}
+			}
+			generated[next] = offset
+			next++
+		}
+		return offset, nil
+	}
+	ts, err := col.allocator.allocateBatch(ctx, tableID, col.col.ColName, plan, txnOp)
+	col.allocateCount.Add(1)
+	if err != nil {
+		return err
+	}
+	col.Lock()
+	defer col.Unlock()
+	next := 0
+	for i, row := range rows {
+		if row.auto {
+			if err := apply(i, generated[next], ts); err != nil {
+				return err
+			}
+			col.recordIssuedLocked(generated[next])
+			next++
+		}
+	}
+	return nil
+}
+
+func (col *columnCache) checkDemand(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	col.RLock()
+	defer col.RUnlock()
+	if col.retired {
+		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	return nil
 }

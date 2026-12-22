@@ -582,6 +582,59 @@ func reindexSpecifiedParams(stmt tree.Statement, indexName string) map[string]st
 	return m
 }
 
+// validateInplaceCheckEnforcement checks only predicates that change from NOT
+// ENFORCED to ENFORCED. The query runs in the ALTER transaction while the
+// table DDL lock is held, so a failure leaves the original exception list
+// untouched. COALESCE makes SQL NULL pass, as required by MySQL CHECK rules.
+func (c *Compile) validateInplaceCheckEnforcement(
+	dbName, tableName string,
+	oldDef, newDef *plan.TableDef,
+) error {
+	if oldDef == nil || newDef == nil {
+		return nil
+	}
+	snapshotAdvanced := false
+	for _, check := range newDef.Checks {
+		if check == nil || oldDef.CheckEnforced(check.Name) || !newDef.CheckEnforced(check.Name) {
+			continue
+		}
+		// The no-wait RC table lock does not necessarily advance the
+		// statement snapshot. Validate against the lock-held frontier.
+		if !snapshotAdvanced && !oldDef.GetIsTemporary() {
+			if err := c.advanceIndexDDLSnapshot(); err != nil {
+				return err
+			}
+			snapshotAdvanced = true
+		}
+		if check.OriginSql == "" {
+			return moerr.NewInternalErrorf(c.proc.Ctx,
+				"CHECK constraint '%s' has no SQL expression for INPLACE validation", check.Name)
+		}
+		query := fmt.Sprintf(
+			"SELECT 1 FROM %s WHERE NOT COALESCE((%s), TRUE) LIMIT 1",
+			quoteAlterCopyTableName(dbName, tableName), check.OriginSql,
+		)
+		result, err := c.runSqlWithResultAndOptions(
+			query, NoAccountId, executor.StatementOption{}.WithDisableLog(),
+		)
+		if err != nil {
+			return err
+		}
+		violated := false
+		result.ReadRows(func(rows int, _ []*vector.Vector) bool {
+			violated = rows > 0
+			return false
+		})
+		result.Close()
+		if violated {
+			return moerr.NewConstraintViolationf(
+				c.proc.Ctx, "Check constraint '%s' is violated", check.Name,
+			)
+		}
+	}
+	return nil
+}
+
 func (s *Scope) AlterTableInplace(c *Compile) error {
 	qry := s.Plan.GetDdl().GetAlterTable()
 	dbName := qry.Database
@@ -781,6 +834,14 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 	}
 
 	var hasUpdateConstraints bool
+	checkDef := oTableDef
+	if qry.GetCopyTableDef() != nil {
+		checkDef = plan2.DeepCopyTableDef(qry.GetCopyTableDef(), true)
+	}
+	// CHECK metadata is carried separately from the engine constraint bytes.
+	// This flag also repairs legacy tables whose planner header was recovered
+	// from Createsql but whose SchemaExtra has no structured CHECK list yet.
+	checkMetadataChanged := extra != nil && len(extra.GetChecks()) == 0 && len(qry.GetTableDef().GetChecks()) > 0
 	var hasDefReplace bool
 
 	removeRefChildTbls := make(map[string]uint64)
@@ -1200,6 +1261,11 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 					return err
 				}
 			}
+		case *plan.AlterTable_Action_DisableCheck:
+			// Apply disable actions to the same final definition used for
+			// validation and publication, including older serialized plans.
+			checkDef.SetCheckEnforced(act.DisableCheck, false)
+			checkMetadataChanged = true
 		case *plan.AlterTable_Action_AlterComment:
 			reqs = append(reqs, api.NewUpdateCommentReq(
 				did, tid,
@@ -1227,6 +1293,18 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 				"invalid alter table action: %s",
 				action.String(),
 			)
+		}
+	}
+
+	if !slices.Equal(qry.GetTableDef().NotEnforcedChecks(), checkDef.NotEnforcedChecks()) {
+		checkMetadataChanged = true
+	}
+	if checkMetadataChanged {
+		hasUpdateConstraints = true
+		if err := c.validateInplaceCheckEnforcement(
+			dbName, tblName, qry.GetTableDef(), checkDef,
+		); err != nil {
+			return err
 		}
 	}
 
@@ -1292,7 +1370,7 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 	if hasDefReplace {
 		// replace def take the very first place
 		reqs = append([]*api.AlterTableReq{
-			api.NewReplaceDefReq(did, tid, qry.GetCopyTableDef()),
+			api.NewReplaceDefReq(did, tid, checkDef),
 		}, reqs...)
 	}
 
@@ -1301,7 +1379,12 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 		if err != nil {
 			return err
 		}
-		reqs = append(reqs, api.NewUpdateConstraintReq(did, tid, string(ct)))
+		req := api.NewUpdateConstraintReq(did, tid, string(ct))
+		if checkMetadataChanged {
+			req.GetUpdateCstr().Checks = checkDef.Checks
+			req.GetUpdateCstr().NotEnforcedChecks = checkDef.NotEnforcedChecks()
+		}
+		reqs = append(reqs, req)
 	}
 
 	renamed := false
@@ -2825,7 +2908,7 @@ func (s *Scope) CreateIndex(c *Compile) error {
 	return nil
 }
 
-// advanceIndexDDLSnapshot closes the gap between index DDL planning and its
+// advanceIndexDDLSnapshot closes the gap between read-dependent DDL planning and its
 // base-table scan for pessimistic RC transactions when the TN advertises the
 // ordered barrier. Old peers retain the previous snapshot behavior during a
 // rolling upgrade. The caller holds the catalog-owner and definition locks.

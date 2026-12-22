@@ -23,12 +23,14 @@ import (
 
 	"github.com/lni/goutils/leaktest"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/exp/constraints"
@@ -354,7 +356,7 @@ func TestOverflow(t *testing.T) {
 					1,
 					nil,
 					func(i int) bool { return false },
-					func(i int, u uint64) error {
+					func(i int, u uint64, _ timestamp.Timestamp) error {
 						require.Equal(t, uint64(0), u)
 						return nil
 					},
@@ -381,7 +383,7 @@ func TestOverflowWithInit(t *testing.T) {
 					1,
 					nil,
 					func(i int) bool { return false },
-					func(i int, u uint64) error {
+					func(i int, u uint64, _ timestamp.Timestamp) error {
 						require.Equal(t, uint64(0), u)
 						return nil
 					},
@@ -417,7 +419,7 @@ func TestMergeAllocate(t *testing.T) {
 							batch,
 							nil,
 							func(i int) bool { return false },
-							func(i int, u uint64) error {
+							func(i int, u uint64, _ timestamp.Timestamp) error {
 								added.Add(1)
 								return nil
 							},
@@ -581,9 +583,17 @@ func TestOldestAllocateAtFollowsConsumableRange(t *testing.T) {
 
 			assert.Equal(t, ts1, cc.ranges.oldestAllocateAt(),
 				"prefetch must retain the timestamp of the range still issuing values")
-			assert.Equal(t, uint64(1), cc.ranges.next())
-			assert.Equal(t, uint64(2), cc.ranges.next())
-			assert.Equal(t, uint64(3), cc.ranges.next())
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			vec := vector.NewVec(types.T_uint64.ToType())
+			defer vec.Free(mp)
+			for i := 0; i < 4; i++ {
+				require.NoError(t, vector.AppendFixed(vec, uint64(0), true, mp))
+			}
+			ids, err := cc.insertAutoValues(context.Background(), 100, vec, 4, nil)
+			require.NoError(t, err)
+			require.Equal(t, []uint64{1, 2, 3, 4}, vector.MustFixedColWithTypeCheck[uint64](vec))
+			require.Equal(t, ts1, ids.AllocationTimestamps[0])
 			assert.Equal(t, ts2, cc.ranges.oldestAllocateAt(),
 				"timestamp should advance after the older range is exhausted")
 		},
@@ -653,4 +663,294 @@ func TestWrappedAllocationPreservesAllTerminalValues(t *testing.T) {
 	require.Equal(t, uint64(math.MaxUint64-1), cc.ranges.next())
 	require.True(t, cc.terminal)
 	require.Equal(t, uint64(math.MaxUint64), cc.terminalValue)
+}
+
+func TestNarrowAutoColumnDemandAllocation(t *testing.T) {
+	sid := ""
+	runtime.RunTest(sid, func(rt runtime.Runtime) {
+		runAllocatorTests(t, func(a valueAllocator) {
+			ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+			store := a.(*allocator).store
+			col := AutoColumn{TableID: 1, ColName: "id", Step: 1, onDemand: true}
+			require.NoError(t, store.Create(ctx, 1, []AutoColumn{col}, nil))
+			cfg := Config{}
+			cfg.adjust()
+			cache, err := newColumnCache(ctx, sid, 1, col, cfg, true, a, nil)
+			require.NoError(t, err)
+			checkOffset := func(want uint64) {
+				t.Helper()
+				cols, err := store.GetColumns(ctx, 1, nil)
+				require.NoError(t, err)
+				require.Len(t, cols, 1)
+				require.Equal(t, want, cols[0].Offset)
+			}
+			checkOffset(0)
+			cache.preAllocate(ctx, 1, 10000, nil)
+			checkOffset(0)
+			typ := types.T_int8.ToType()
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			vec := vector.NewVec(typ)
+			defer vec.Free(mp)
+			require.NoError(t, vector.AppendFixed(vec, int8(0), true, mp))
+			require.NoError(t, vector.AppendFixed(vec, int8(0), true, mp))
+			ids, err := cache.insertAutoValues(ctx, 1, vec, 2, nil)
+			require.NoError(t, err)
+			require.Equal(t, GeneratedIDs{First: 1, Last: 2}, ids)
+			checkOffset(2)
+			manual := vector.NewVec(typ)
+			defer manual.Free(mp)
+			require.NoError(t, vector.AppendFixed(manual, int8(60), false, mp))
+			ids, err = cache.insertAutoValues(ctx, 1, manual, 1, nil)
+			require.NoError(t, err)
+			require.Empty(t, ids)
+			checkOffset(60)
+
+			cols, err := store.GetColumns(ctx, 1, nil)
+			require.NoError(t, err)
+			cold, err := newColumnCache(ctx, sid, 1, cols[0], cfg, true, a, nil)
+			require.NoError(t, err)
+			checkOffset(60)
+			last := vector.NewVec(typ)
+			defer last.Free(mp)
+			require.NoError(t, vector.AppendFixed(last, int8(0), true, mp))
+			ids, err = cold.insertAutoValues(ctx, 1, last, 1, nil)
+			require.NoError(t, err)
+			require.Equal(t, GeneratedIDs{First: 61, Last: 61}, ids)
+			checkOffset(61)
+
+			// A subsequent store reservation can begin below a previous
+			// range's exclusive end after a transaction-local rewind.
+			require.NoError(t, store.ForceSetOffset(ctx, 1, "id", 0, nil))
+			mixed := vector.NewVec(typ)
+			defer mixed.Free(mp)
+			require.NoError(t, vector.AppendFixed(mixed, int8(0), true, mp))
+			require.NoError(t, vector.AppendFixed(mixed, int8(1), false, mp))
+			require.NoError(t, vector.AppendFixed(mixed, int8(0), true, mp))
+			ids, err = cold.insertAutoValues(ctx, 1, mixed, 3, nil)
+			require.NoError(t, err)
+			require.Equal(t, []int8{2, 1, 3}, vector.MustFixedColWithTypeCheck[int8](mixed))
+			require.Equal(t, GeneratedIDs{First: 2, Last: 3}, ids)
+			checkOffset(3)
+
+			// Alternating generated runs must preserve input order even
+			// when each run reaches an explicit ID in the same batch.
+			require.NoError(t, store.ForceSetOffset(ctx, 1, "id", 0, nil))
+			mixed.CleanOnlyData()
+			for _, v := range []int8{0, 1, 0, 3, 0, 5, 0, 7} {
+				require.NoError(t, vector.AppendFixed(mixed, v, v == 0, mp))
+			}
+			ids, err = cold.insertAutoValues(ctx, 1, mixed, 8, nil)
+			require.NoError(t, err)
+			require.Equal(t, []int8{2, 1, 4, 3, 6, 5, 8, 7}, vector.MustFixedColWithTypeCheck[int8](mixed))
+			require.Equal(t, GeneratedIDs{First: 2, Last: 8}, ids)
+			checkOffset(8)
+		})
+	})
+}
+
+type countingDemandStore struct {
+	IncrValueStore
+	allocations atomic.Int64
+	updates     atomic.Int64
+	reads       atomic.Int64
+}
+
+func (s *countingDemandStore) Allocate(ctx context.Context, tableID uint64, name string, count int, txn client.TxnOperator) (uint64, uint64, timestamp.Timestamp, error) {
+	s.allocations.Add(1)
+	return s.IncrValueStore.Allocate(ctx, tableID, name, count, txn)
+}
+
+func (s *countingDemandStore) UpdateMinValue(ctx context.Context, tableID uint64, name string, minimum uint64, txn client.TxnOperator) error {
+	s.updates.Add(1)
+	return s.IncrValueStore.UpdateMinValue(ctx, tableID, name, minimum, txn)
+}
+
+func (s *countingDemandStore) AllocateBatch(ctx context.Context, tableID uint64, name string, plan func(uint64, uint64) (uint64, error), txn client.TxnOperator) (timestamp.Timestamp, error) {
+	s.allocations.Add(1)
+	return s.IncrValueStore.AllocateBatch(ctx, tableID, name, plan, txn)
+}
+
+func (s *countingDemandStore) GetColumns(ctx context.Context, tableID uint64, txn client.TxnOperator) ([]AutoColumn, error) {
+	s.reads.Add(1)
+	return s.IncrValueStore.GetColumns(ctx, tableID, txn)
+}
+
+func TestNarrowAutoColumnDenseExplicit(t *testing.T) {
+	for _, mode := range []string{"warm", "rebuilt", "private"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Run("tinyint", func(t *testing.T) {
+				checkMixedBatch[int8](t, mode, types.T_int8, 124, false)
+			})
+			t.Run("tinyint_unsigned", func(t *testing.T) {
+				checkMixedBatch[uint8](t, mode, types.T_uint8, 252, false)
+			})
+			t.Run("smallint", func(t *testing.T) {
+				checkMixedBatch[int16](t, mode, types.T_int16, 4095, false)
+			})
+			t.Run("smallint_unsigned", func(t *testing.T) {
+				checkMixedBatch[uint16](t, mode, types.T_uint16, 4095, false)
+			})
+		})
+	}
+}
+
+func TestNarrowAutoColumnAlternatingBatch(t *testing.T) {
+	for _, mode := range []string{"warm", "rebuilt", "private"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Run("tinyint", func(t *testing.T) {
+				checkMixedBatch[int8](t, mode, types.T_int8, 62, true)
+			})
+			t.Run("tinyint_unsigned", func(t *testing.T) {
+				checkMixedBatch[uint8](t, mode, types.T_uint8, 126, true)
+			})
+			t.Run("smallint", func(t *testing.T) {
+				checkMixedBatch[int16](t, mode, types.T_int16, 2048, true)
+			})
+			t.Run("smallint_unsigned", func(t *testing.T) {
+				checkMixedBatch[uint16](t, mode, types.T_uint16, 2048, true)
+			})
+		})
+	}
+}
+
+func checkMixedBatch[T constraints.Integer](t *testing.T, mode string, typ types.T, count int, alternating bool) {
+	runServiceTests(t, 2, func(ctx context.Context, services []*service, ops []client.TxnOperator) {
+		a, b := services[0], services[1]
+		wrapped := &countingDemandStore{IncrValueStore: a.store}
+		a.store = wrapped
+		a.allocator.(*allocator).store = wrapped
+		col := AutoColumn{TableID: 1, ColName: "id", Step: 1, onDemand: true}
+		require.NoError(t, a.Create(ctx, 1, []AutoColumn{col}, ops[0]))
+		var txn client.TxnOperator
+		if mode == "private" {
+			txn = ops[0]
+		} else {
+			require.NoError(t, ops[0].Commit(ctx))
+		}
+		if mode == "rebuilt" {
+			require.NoError(t, a.Reload(ctx, 1))
+		}
+		require.NoError(t, ops[1].Rollback(ctx))
+		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
+		vec := vector.NewVec(typ.ToType())
+		defer vec.Free(mp)
+		var first, last uint64
+		want := make([]T, 0, 2*count)
+		if alternating {
+			first, last = 2, uint64(2*count)
+			for i := 1; i <= count; i++ {
+				require.NoError(t, vector.AppendFixed(vec, T(0), true, mp))
+				require.NoError(t, vector.AppendFixed(vec, T(2*i-1), false, mp))
+				want = append(want, T(2*i), T(2*i-1))
+			}
+		} else {
+			first, last = uint64(count+1), uint64(count+1)
+			require.NoError(t, vector.AppendFixed(vec, T(0), true, mp))
+			want = append(want, T(first))
+			for i := 1; i <= count; i++ {
+				require.NoError(t, vector.AppendFixed(vec, T(i), false, mp))
+				want = append(want, T(i))
+			}
+		}
+		ids, err := a.InsertValues(ctx, 1, 0, txn, []*vector.Vector{vec}, len(want), 0)
+		require.NoError(t, err)
+		require.Equal(t, GeneratedIDs{First: first, Last: last}, ids)
+		require.Equal(t, want, vector.MustFixedColWithTypeCheck[T](vec))
+		require.Equal(t, int64(1), wrapped.allocations.Load())
+		require.Zero(t, wrapped.updates.Load())
+		require.LessOrEqual(t, wrapped.allocations.Load()+wrapped.updates.Load()+wrapped.reads.Load(), int64(4))
+		cols, err := a.store.GetColumns(ctx, 1, txn)
+		require.NoError(t, err)
+		require.Equal(t, last, cols[0].Offset)
+		if txn != nil {
+			require.NoError(t, txn.Commit(ctx))
+		}
+		vec.CleanOnlyData()
+		require.NoError(t, vector.AppendFixed(vec, T(0), true, mp))
+		ids, err = b.InsertValues(ctx, 1, 0, nil, []*vector.Vector{vec}, 1, 0)
+		require.NoError(t, err)
+		require.Equal(t, last+1, ids.First)
+	})
+}
+
+func TestNarrowAutoColumnMixedBatchStepAndOffset(t *testing.T) {
+	runServiceTests(t, 2, func(ctx context.Context, services []*service, ops []client.TxnOperator) {
+		a, b := services[0], services[1]
+		col := AutoColumn{TableID: 1, ColName: "id", Step: 2, Offset: 5, onDemand: true}
+		require.NoError(t, a.Create(ctx, 1, []AutoColumn{col}, ops[0]))
+		require.NoError(t, ops[0].Commit(ctx))
+		require.NoError(t, ops[1].Rollback(ctx))
+		require.NoError(t, a.Reload(ctx, 1))
+		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
+		vec := vector.NewVec(types.T_int16.ToType())
+		defer vec.Free(mp)
+		for _, v := range []int16{0, 7, 0, 12, 0, 13, 0, 19, 0} {
+			require.NoError(t, vector.AppendFixed(vec, v, v == 0, mp))
+		}
+		ids, err := a.InsertValues(ctx, 1, 0, nil, []*vector.Vector{vec}, 9, 0)
+		require.NoError(t, err)
+		require.Equal(t, GeneratedIDs{First: 9, Last: 21}, ids)
+		require.Equal(t, []int16{9, 7, 11, 12, 14, 13, 16, 19, 21}, vector.MustFixedColWithTypeCheck[int16](vec))
+		cols, err := a.store.GetColumns(ctx, 1, nil)
+		require.NoError(t, err)
+		require.Equal(t, uint64(21), cols[0].Offset)
+		vec.CleanOnlyData()
+		require.NoError(t, vector.AppendFixed(vec, int16(0), true, mp))
+		ids, err = b.InsertValues(ctx, 1, 0, nil, []*vector.Vector{vec}, 1, 0)
+		require.NoError(t, err)
+		require.Equal(t, uint64(23), ids.First)
+	})
+}
+
+func TestNarrowAutoColumnMixedBatchGolden(t *testing.T) {
+	t.Run("tinyint", func(t *testing.T) {
+		checkNarrowGolden[int8](t, types.T_int8, math.MaxInt8, "value 128")
+	})
+	t.Run("tinyint_unsigned", func(t *testing.T) {
+		checkNarrowGolden[uint8](t, types.T_uint8, math.MaxUint8, "value 256")
+	})
+	t.Run("smallint", func(t *testing.T) {
+		checkNarrowGolden[int16](t, types.T_int16, math.MaxInt16, "value 32768")
+	})
+	t.Run("smallint_unsigned", func(t *testing.T) {
+		checkNarrowGolden[uint16](t, types.T_uint16, math.MaxUint16, "value 65536")
+	})
+}
+
+func checkNarrowGolden[T constraints.Integer](t *testing.T, typ types.T, limit T, overflow string) {
+	runServiceTests(t, 2, func(ctx context.Context, services []*service, ops []client.TxnOperator) {
+		a, b := services[0], services[1]
+		wrapped := &countingDemandStore{IncrValueStore: a.store}
+		a.store = wrapped
+		a.allocator.(*allocator).store = wrapped
+		col := AutoColumn{TableID: 1, ColName: "id", Step: 1, onDemand: true}
+		require.NoError(t, a.Create(ctx, 1, []AutoColumn{col}, ops[0]))
+		defer func() { _ = ops[0].Rollback(ctx) }()
+		require.NoError(t, ops[1].Rollback(ctx))
+		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
+		vec := vector.NewVec(typ.ToType())
+		defer vec.Free(mp)
+		for _, v := range []T{0, 3, 0, 6, 0, limit} {
+			require.NoError(t, vector.AppendFixed(vec, v, v == 0, mp))
+		}
+		ids, err := a.InsertValues(ctx, 1, 0, ops[0], []*vector.Vector{vec}, 6, 0)
+		require.NoError(t, err)
+		require.Equal(t, GeneratedIDs{First: 1, Last: 7}, ids)
+		require.Equal(t, []T{1, 3, 4, 6, 7, limit}, vector.MustFixedColWithTypeCheck[T](vec))
+		require.Equal(t, int64(1), wrapped.allocations.Load())
+		require.Zero(t, wrapped.updates.Load())
+		cols, err := a.store.GetColumns(ctx, 1, ops[0])
+		require.NoError(t, err)
+		require.Equal(t, uint64(limit), cols[0].Offset)
+		require.NoError(t, ops[0].Commit(ctx))
+		vec.CleanOnlyData()
+		require.NoError(t, vector.AppendFixed(vec, T(0), true, mp))
+		_, err = b.InsertValues(ctx, 1, 0, nil, []*vector.Vector{vec}, 1, 0)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "%v", err)
+		require.ErrorContains(t, err, overflow)
+	})
 }

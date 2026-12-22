@@ -40,6 +40,7 @@ import (
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	catalogplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/catalog"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
+	"github.com/matrixorigin/matrixone/pkg/iscp"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
@@ -1725,6 +1726,16 @@ func (c *Compile) checkGeneratedDecimalValues(
 	return diff, nil
 }
 
+func alterCopyTargetTableName(qry *plan.AlterTable) string {
+	name := qry.GetTableDef().GetName()
+	for _, action := range qry.GetActions() {
+		if rename := action.GetAlterName(); rename != nil && rename.GetNewName() != "" {
+			name = rename.GetNewName()
+		}
+	}
+	return name
+}
+
 func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	cleanup := newAlterCopyAutoIncrementCleanup(c)
 	publicationStarted := false
@@ -2223,6 +2234,50 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		}
 	}
 
+	// A COPY replacement first takes the source name so the drop and lineage
+	// transfer remain atomic. Apply RENAME TO only after that publication. The
+	// rename is transaction-owned, so a collision or any later failure restores
+	// the original source relation during rollback.
+	finalTableName := alterCopyTargetTableName(qry)
+	if finalTableName != tblName {
+		databaseID := newRel.GetDBID(c.proc.Ctx)
+		req := api.NewRenameTableReq(databaseID, newRel.GetTableID(c.proc.Ctx), tblName, finalTableName)
+		if err = newRel.AlterTable(c.proc.Ctx, nil, []*api.AlterTableReq{req}); err != nil {
+			return err
+		}
+		if !plan2.IsFkBannedDatabase(qry.Database) {
+			for _, sql := range plan2.GetSqlForRenameTable(qry.Database, tblName, finalTableName) {
+				if err = c.runSql(sql); err != nil {
+					return err
+				}
+			}
+		}
+		if err = iscp.RenameSrcTable(c.proc.Ctx, c.proc.GetService(), c.proc.GetTxnOperator(),
+			databaseID, newRel.GetTableID(c.proc.Ctx), tblName, finalTableName); err != nil {
+			return err
+		}
+		if err = idxcron.RenameSrcTable(c.proc.Ctx, c.proc.GetService(), c.proc.GetTxnOperator(),
+			databaseID, newRel.GetTableID(c.proc.Ctx), tblName, finalTableName); err != nil {
+			return err
+		}
+	}
+
+	// RenameAsReplacement updates only the logical replacement relation. COPY
+	// also creates partition relations under the temporary UUID name, so move
+	// their physical names and catalog metadata in this same transaction. This
+	// runs for ordinary partitioned COPY as well as COPY with RENAME TO.
+	if ps := c.proc.GetPartitionService(); ps.Enabled() && features.IsPartitioned(qry.TableDef.FeatureFlag) {
+		if err = ps.Rename(
+			c.proc.Ctx,
+			newRel.GetTableID(c.proc.Ctx),
+			qry.CopyTableDef.Name,
+			finalTableName,
+			c.proc.GetTxnOperator(),
+		); err != nil {
+			return err
+		}
+	}
+
 	newTableDef := newRel.CopyTableDef(c.proc.Ctx)
 	//--------------------------------------------------------------------------------------------------------------
 	{
@@ -2428,6 +2483,7 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 		)
 	}
 
+	svc := incrservice.GetAutoIncrementService(c.proc.GetService())
 	sourceOffsets := make(map[string]uint64)
 	if len(sourceNames) > 0 {
 		sql := fmt.Sprintf(
@@ -2459,7 +2515,6 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 	}
 
 	tableID := newRel.GetTableID(c.proc.Ctx)
-	svc := incrservice.GetAutoIncrementService(c.proc.GetService())
 	for _, col := range autoCols {
 		if err := c.proc.Ctx.Err(); err != nil {
 			return err
@@ -2514,6 +2569,24 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 	return nil
 }
 
+func stripPartitionAlterInplaceRenames(
+	options []tree.AlterTableOption,
+) (remaining []tree.AlterTableOption, hasExecutable bool) {
+	remaining = make([]tree.AlterTableOption, 0, len(options))
+	for _, opt := range options {
+		switch opt.(type) {
+		case *tree.AlterOptionTableName:
+			continue
+		case *tree.AlterOptionAlgorithm, *tree.AlterOptionLock:
+			remaining = append(remaining, opt)
+		default:
+			remaining = append(remaining, opt)
+			hasExecutable = true
+		}
+	}
+	return remaining, hasExecutable
+}
+
 func (s *Scope) AlterTable(c *Compile) (err error) {
 	if s.ScopeAnalyzer == nil {
 		s.ScopeAnalyzer = NewScopeAnalyzer()
@@ -2548,59 +2621,83 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 				return err
 			}
 
+			var renameActions []*plan.AlterTableName
+			for _, ac := range qry.Actions {
+				if ac == nil {
+					continue
+				}
+				if value, ok := ac.Action.(*plan.AlterTable_Action_AlterName); ok && value.AlterName != nil {
+					renameActions = append(renameActions, value.AlterName)
+				}
+			}
+			applyPartitionRenames := func() error {
+				for _, rn := range renameActions {
+					if err := ps.Rename(
+						c.proc.Ctx,
+						qry.TableDef.TblId,
+						rn.OldName,
+						rn.NewName,
+						c.proc.GetTxnOperator(),
+					); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+
 			// alter all partition tables
 			if qry.RawSQL == "" {
-				for _, ac := range qry.Actions {
-					if _, ok := ac.Action.(*plan.AlterTable_Action_AlterName); ok {
-						value := ac.Action.(*plan.AlterTable_Action_AlterName)
-						return ps.Rename(
-							c.proc.Ctx,
-							qry.TableDef.TblId,
-							value.AlterName.OldName,
-							value.AlterName.NewName,
-							c.proc.GetTxnOperator(),
-						)
-					}
+				if len(renameActions) > 0 {
+					return applyPartitionRenames()
 				}
 
 				panic("missing RawSQL for alter partition tables")
 			}
 
-			metadata, err := ps.GetPartitionMetadata(
-				c.proc.Ctx,
-				qry.TableDef.TblId,
-				c.proc.Base.TxnOperator,
-			)
-			if err != nil {
-				return err
-			}
-
-			st, _ := parsers.ParseOne(
+			st, err := parsers.ParseOne(
 				c.proc.Ctx,
 				dialect.MYSQL,
 				qry.RawSQL,
 				c.getLower(),
 			)
-			stmt := st.(*tree.AlterTable)
+			if err != nil {
+				return err
+			}
+			stmt, ok := st.(*tree.AlterTable)
+			if !ok {
+				return moerr.NewInternalError(c.proc.Ctx, "invalid alter table statement for partition replay")
+			}
 			table := stmt.Table
 			stmt.PartitionOption = nil
-			for _, p := range metadata.Partitions {
-				stmt.Table = tree.NewTableName(
-					tree.Identifier(p.PartitionTableName),
-					table.ObjectNamePrefix,
-					table.AtTsExpr,
+			remainingOpts, hasExecutable := stripPartitionAlterInplaceRenames(stmt.Options)
+			if hasExecutable {
+				stmt.Options = remainingOpts
+				metadata, err := ps.GetPartitionMetadata(
+					c.proc.Ctx,
+					qry.TableDef.TblId,
+					c.proc.Base.TxnOperator,
 				)
-				sql := tree.StringWithOpts(
-					stmt,
-					dialect.MYSQL,
-					tree.WithQuoteIdentifier(),
-					tree.WithSingleQuoteString(),
-				)
-				if err := c.runSql(sql); err != nil {
+				if err != nil {
 					return err
 				}
+				for _, p := range metadata.Partitions {
+					stmt.Table = tree.NewTableName(
+						tree.Identifier(p.PartitionTableName),
+						table.ObjectNamePrefix,
+						table.AtTsExpr,
+					)
+					sql := tree.StringWithOpts(
+						stmt,
+						dialect.MYSQL,
+						tree.WithQuoteIdentifier(),
+						tree.WithSingleQuoteString(),
+					)
+					if err := c.runSql(sql); err != nil {
+						return err
+					}
+				}
 			}
-			return nil
+			return applyPartitionRenames()
 		}
 	}
 	// Partition metadata changes bypass doAlterTable. TRUNCATE only replaces

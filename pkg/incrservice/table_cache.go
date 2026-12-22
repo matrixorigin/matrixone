@@ -147,14 +147,19 @@ func (c *tableCache) insertAutoValues(
 		}
 
 		vec := vecs[col.ColIndex]
-		if ids, err := cc.insertAutoValues(ctx, tableID, vec, rows, txnOp); err != nil {
+		ids, err := cc.insertAutoValues(ctx, tableID, vec, rows, txnOp)
+		if err != nil {
 			return GeneratedIDs{}, err
-		} else if generated.First == 0 && !col.isInternal {
+		}
+		for index, ts := range ids.AllocationTimestamps {
+			generated.recordAllocation(index, ts)
+		}
+		if generated.First == 0 && !col.isInternal {
 			// Keep the generated IDs from the first visible auto-increment
 			// column that generates values. isInternal comes from table
 			// metadata so a visible column named __mo_fake_pk_col can still
 			// publish its IDs, and allocator-owned fake keys never do (#29903).
-			generated = ids
+			generated.First, generated.Last = ids.First, ids.Last
 		}
 	}
 	return generated, nil
@@ -249,6 +254,10 @@ func (c *tableCache) adjust(
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for idx := range c.cols {
+		if c.cols[idx].onDemand {
+			// No speculative range to carry across a reset. Preserve the durable offset.
+			continue
+		}
 		v, err := c.mu.cols[c.cols[idx].ColName].current(ctx)
 		if err != nil {
 			return err

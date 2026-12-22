@@ -28,10 +28,12 @@ import (
 	"github.com/lni/goutils/leaktest"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
 	"github.com/stretchr/testify/assert"
@@ -197,6 +199,14 @@ func (a *countingAllocator) updateMinValue(context.Context, uint64, string, uint
 func (a *countingAllocator) forceSetOffset(context.Context, uint64, string, uint64, client.TxnOperator) error {
 	return nil
 }
+
+func (a *countingAllocator) allocateBatch(context.Context, uint64, string, func(uint64, uint64) (uint64, error), client.TxnOperator) (timestamp.Timestamp, error) {
+	return timestamp.Timestamp{}, nil
+}
+
+func (a *countingAllocator) retainTable(uint64)    {}
+func (a *countingAllocator) releaseTable(uint64)   {}
+func (a *countingAllocator) tableBusy(uint64) bool { return false }
 
 func (a *countingAllocator) close() {}
 
@@ -2153,4 +2163,1276 @@ func TestInsertValuesReportsFirstGeneratedUserColumn(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, GeneratedIDs{First: 22, Last: 22}, last, "first explicit: the later generated column")
 		})
+}
+
+func TestServiceCurrentValue(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+	mem := NewMemStore()
+	require.NoError(t, mem.Create(ctx, 1, []AutoColumn{
+		{TableID: 1, ColName: "id", Step: 1, Offset: 100},
+	}, nil))
+	s := NewIncrService("", mem, Config{CountPerAllocate: 10, LowCapacity: 1})
+	defer s.Close()
+
+	check := func(want uint64) {
+		t.Helper()
+		byName, err := s.CurrentValue(ctx, 1, "id")
+		require.NoError(t, err)
+		require.Equal(t, want, byName)
+		byIndex, err := s.CurrentValueByIndex(ctx, 1, 0)
+		require.NoError(t, err)
+		require.Equal(t, want, byIndex)
+	}
+	check(101)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	input := vector.NewVec(types.T_int32.ToType())
+	defer input.Free(mp)
+	require.NoError(t, vector.AppendFixed(input, int32(0), true, mp))
+	ids, err := s.InsertValues(ctx, 1, 0, nil, []*vector.Vector{input}, 1, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 101, ids.Last)
+	check(102)
+	cols, err := mem.GetColumns(ctx, 1, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 110, cols[0].Offset)
+}
+
+func TestServiceConcurrentColdCurrentValue(t *testing.T) {
+	ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+	defer cancel()
+	mem := NewMemStore()
+	store := &blockingAllocateStore{IncrValueStore: mem}
+	s := NewIncrService("", store, Config{CountPerAllocate: 10, LowCapacity: 1}).(*service)
+	defer s.Close()
+	const offset = uint64(math.MaxInt32 - 12)
+	require.NoError(t, mem.Create(ctx, 2, []AutoColumn{
+		{TableID: 2, ColName: "id", Offset: offset, Step: 1},
+	}, nil))
+
+	type result struct {
+		value uint64
+		err   error
+	}
+	started, release := store.blockNext()
+	defer release()
+	leader := make(chan result, 1)
+	go func() {
+		v, err := s.CurrentValueByIndex(ctx, 2, 0)
+		leader <- result{v, err}
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+
+	followerCtx := &observedDoneContext{Context: ctx, observed: make(chan struct{})}
+	follower := make(chan result, 1)
+	go func() {
+		v, err := s.CurrentValue(followerCtx, 2, "id")
+		follower <- result{v, err}
+	}()
+	select {
+	case <-followerCtx.observed:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	epochCtx := &observedDoneContext{Context: ctx, observed: make(chan struct{})}
+	epochResult := make(chan error, 1)
+	go func() {
+		_, err := s.GetLastAllocateTS(epochCtx, 2, 0, nil, "id")
+		epochResult <- err
+	}()
+	select {
+	case <-epochCtx.observed:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	cancelCtx, cancelFollower := context.WithCancel(ctx)
+	defer cancelFollower()
+	waitCtx := &observedDoneContext{Context: cancelCtx, observed: make(chan struct{})}
+	canceled := make(chan error, 1)
+	go func() {
+		_, err := s.CurrentValueByIndex(waitCtx, 2, 0)
+		canceled <- err
+	}()
+	select {
+	case <-waitCtx.observed:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	cancelFollower()
+	select {
+	case err := <-canceled:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-ctx.Done():
+		t.Fatal("canceled follower did not return while allocation was blocked")
+	}
+	select {
+	case got := <-leader:
+		t.Fatalf("leader returned before allocation release: %+v", got)
+	default:
+	}
+
+	release()
+	for _, ch := range []chan result{leader, follower} {
+		select {
+		case got := <-ch:
+			require.NoError(t, got.err)
+			require.Equal(t, offset+1, got.value)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	select {
+	case err := <-epochResult:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	cols, err := mem.GetColumns(ctx, 2, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, math.MaxInt32-2, cols[0].Offset)
+
+	require.NoError(t, s.Reload(ctx, 2))
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	vec := vector.NewVec(types.T_int32.ToType())
+	defer vec.Free(mp)
+	require.NoError(t, vector.AppendFixed(vec, int32(0), true, mp))
+	ids, err := s.InsertValues(ctx, 2, 0, nil, []*vector.Vector{vec}, 1, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, math.MaxInt32-1, ids.Last)
+	require.EqualValues(t, math.MaxInt32-1, vector.MustFixedColWithTypeCheck[int32](vec)[0])
+}
+
+func TestServiceEpochlessColdReaderSupersededByInsert(t *testing.T) {
+	for _, mode := range []string{
+		"by-index", "by-name", "winner-error", "winner-canceled", "reader-canceled",
+		"reload", "delete", "close", "explicit-zero", "stale-epoch",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+			defer cancel()
+			mem := NewMemStore()
+			failing := &failingGetColumnsStore{IncrValueStore: mem}
+			store := &blockingGetColumnsStore{IncrValueStore: failing}
+			s := NewIncrService("", store, Config{CountPerAllocate: 10, LowCapacity: 1}).(*service)
+			defer s.Close()
+			require.NoError(t, mem.Create(ctx, 1, []AutoColumn{
+				{TableID: 1, ColName: "id", ColIndex: 0, Step: 1, Offset: 100},
+			}, nil))
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			input := vector.NewVec(types.T_int32.ToType())
+			defer input.Free(mp)
+			require.NoError(t, vector.AppendFixed(input, int32(0), true, mp))
+
+			var workers sync.WaitGroup
+			defer func() { cancel(); workers.Wait() }()
+			await := func(ch <-chan struct{}) {
+				t.Helper()
+				select {
+				case <-ch:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			checkOffset := func(want uint64) {
+				t.Helper()
+				cols, err := mem.GetColumns(ctx, 1, nil)
+				require.NoError(t, err)
+				require.Len(t, cols, 1)
+				require.Equal(t, want, cols[0].Offset)
+			}
+
+			readerCtx, cancelReader := context.WithCancel(ctx)
+			defer cancelReader()
+			started, release := store.blockNext()
+			type result struct {
+				value uint64
+				err   error
+			}
+			reader := make(chan result, 1)
+			workers.Go(func() {
+				var r result
+				switch mode {
+				case "by-name":
+					r.value, r.err = s.CurrentValue(readerCtx, 1, "id")
+				case "explicit-zero":
+					_, r.err = s.GetLastAllocateTS(readerCtx, 1, 0, nil, "id")
+				case "stale-epoch":
+					_, r.err = s.GetLastAllocateTS(readerCtx, 1, 7, nil, "id")
+				default:
+					r.value, r.err = s.CurrentValueByIndex(readerCtx, 1, 0)
+				}
+				reader <- r
+			})
+			await(started)
+			checkOffset(100)
+
+			epoch := uint32(1)
+			if mode == "stale-epoch" {
+				epoch = 8
+			}
+			insert := func(insertCtx context.Context) (GeneratedIDs, error) {
+				return s.InsertValues(insertCtx, 1, epoch, nil, []*vector.Vector{input}, 1, 0)
+			}
+			var closeDone chan struct{}
+			switch mode {
+			case "winner-error":
+				buildErr := errors.New("winning GetColumns failed")
+				failing.failWith(buildErr)
+				_, err := insert(ctx)
+				require.ErrorIs(t, err, buildErr)
+				failing.failWith(nil)
+				checkOffset(100)
+			case "winner-canceled":
+				winnerCtx, cancelWinner := context.WithCancel(ctx)
+				defer cancelWinner()
+				winnerStarted, _ := store.blockNext()
+				winner := make(chan error, 1)
+				workers.Go(func() {
+					_, err := insert(winnerCtx)
+					winner <- err
+				})
+				await(winnerStarted)
+				checkOffset(100)
+				close(release)
+				// The reader must relinquish its build before the winner exits.
+				require.Eventually(t, func() bool {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					return s.mu.generationBuilds[1] == 1
+				}, 5*time.Second, time.Millisecond)
+				cancelWinner()
+				select {
+				case err := <-winner:
+					require.ErrorIs(t, err, context.Canceled)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			default:
+				ids, err := insert(ctx)
+				require.NoError(t, err)
+				require.EqualValues(t, 101, ids.Last)
+				checkOffset(110)
+				switch mode {
+				case "reader-canceled":
+					cancelReader()
+				case "reload":
+					require.NoError(t, s.Reload(ctx, 1))
+				case "delete":
+					s.stopper.Stop()
+					client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+						op, err := tc.New(ctx, timestamp.Timestamp{})
+						require.NoError(t, err)
+						require.NoError(t, s.Delete(ctx, 1, op))
+						require.NoError(t, op.Commit(ctx))
+					})
+					s.destroyTablesOnce(ctx)
+					checkOffset(110) // Physical deletion must wait for the displaced reader.
+				case "close":
+					closeDone = make(chan struct{})
+					workers.Go(func() { s.Close(); close(closeDone) })
+					require.Eventually(t, func() bool {
+						s.mu.Lock()
+						defer s.mu.Unlock()
+						return s.mu.closed
+					}, 5*time.Second, time.Millisecond)
+					select {
+					case <-closeDone:
+						t.Fatal("Close returned before the displaced reader finished")
+					default:
+					}
+				}
+			}
+			if mode != "winner-canceled" {
+				close(release)
+			}
+			select {
+			case got := <-reader:
+				switch mode {
+				case "winner-error", "winner-canceled":
+					require.NoError(t, got.err)
+					require.EqualValues(t, 101, got.value)
+				case "reader-canceled":
+					require.ErrorIs(t, got.err, context.Canceled)
+				case "reload", "delete", "close", "explicit-zero", "stale-epoch":
+					require.True(t, moerr.IsMoErrCode(got.err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", got.err)
+				default:
+					require.NoError(t, got.err)
+					require.EqualValues(t, 102, got.value)
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if closeDone != nil {
+				await(closeDone)
+			}
+			checkOffset(110)
+			s.mu.Lock()
+			builds, generations, pending := len(s.mu.committedBuilds), len(s.mu.generation), len(s.mu.generationBuilds)
+			s.mu.Unlock()
+			require.Zero(t, builds)
+			require.Zero(t, generations)
+			require.Zero(t, pending)
+			if mode == "reload" || mode == "delete" {
+				require.Nil(t, s.getTableCache(1))
+			}
+			if mode == "delete" {
+				s.destroyTablesOnce(ctx)
+				cols, err := mem.GetColumns(ctx, 1, nil)
+				require.NoError(t, err)
+				require.Empty(t, cols)
+			}
+		})
+	}
+}
+
+func TestServiceColdBuildWaiterInvalidation(t *testing.T) {
+	for _, mode := range []string{"reload", "close", "cancel leader"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+			defer cancel()
+			mem := NewMemStore()
+			store := &blockingGetColumnsStore{IncrValueStore: mem}
+			s := NewIncrService("", store, Config{CountPerAllocate: 10}).(*service)
+			defer s.Close()
+			require.NoError(t, mem.Create(ctx, 1, []AutoColumn{{TableID: 1, ColName: "id", Step: 1}}, nil))
+			started, release := store.blockNext()
+			var closeDone chan struct{}
+			defer func() {
+				if closeDone != nil {
+					<-closeDone
+				}
+			}()
+			leaderCtx, cancelLeader := context.WithCancel(ctx)
+			defer cancelLeader()
+			leader := make(chan error, 1)
+			go func() {
+				_, err := s.CurrentValueByIndex(leaderCtx, 1, 0)
+				leader <- err
+			}()
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			waitCtx := &observedDoneContext{Context: ctx, observed: make(chan struct{})}
+			follower := make(chan error, 1)
+			go func() {
+				_, err := s.CurrentValueByIndex(waitCtx, 1, 0)
+				follower <- err
+			}()
+			select {
+			case <-waitCtx.observed:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			switch mode {
+			case "reload":
+				require.NoError(t, s.Reload(ctx, 1))
+			case "close":
+				closeDone = make(chan struct{})
+				go func() {
+					s.Close()
+					close(closeDone)
+				}()
+			case "cancel leader":
+				cancelLeader()
+			}
+			select {
+			case err := <-follower:
+				if mode == "close" {
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+				} else {
+					require.NoError(t, err)
+				}
+			case <-ctx.Done():
+				t.Fatal("follower did not wake after build invalidation or cancellation")
+			}
+			close(release)
+			select {
+			case err := <-leader:
+				if mode == "cancel leader" {
+					require.ErrorIs(t, err, context.Canceled)
+				} else {
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			cols, err := mem.GetColumns(ctx, 1, nil)
+			require.NoError(t, err)
+			if mode == "close" {
+				require.Zero(t, cols[0].Offset)
+			} else {
+				require.EqualValues(t, 10, cols[0].Offset)
+			}
+			s.mu.Lock()
+			builds, generations, pending := len(s.mu.committedBuilds), len(s.mu.generation), len(s.mu.generationBuilds)
+			s.mu.Unlock()
+			require.Zero(t, builds)
+			require.Zero(t, generations)
+			require.Zero(t, pending)
+		})
+	}
+}
+
+func TestNarrowAutoColumnCurrentValue(t *testing.T) {
+	runServiceTests(t, 2, func(ctx context.Context, services []*service, ops []client.TxnOperator) {
+		a, b := services[0], services[1]
+		col := AutoColumn{TableID: 1, ColName: "id", Step: 1, Offset: 19, onDemand: true}
+		require.NoError(t, a.Create(ctx, 1, []AutoColumn{col}, ops[0]))
+		check := func(s *service, want uint64) {
+			t.Helper()
+			next, err := s.CurrentValue(ctx, 1, "id")
+			require.NoError(t, err)
+			require.Equal(t, want, next)
+			next, err = s.CurrentValueByIndex(ctx, 1, col.ColIndex)
+			require.NoError(t, err)
+			require.Equal(t, want, next)
+		}
+		check(a, 20)
+		require.NoError(t, ops[0].Commit(ctx))
+		check(a, 20)
+		check(b, 20)
+		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
+		input := vector.NewVec(types.T_int8.ToType())
+		defer input.Free(mp)
+		require.NoError(t, vector.AppendFixed(input, int8(0), true, mp))
+		ids, err := b.InsertValues(ctx, 1, 0, nil, []*vector.Vector{input}, 1, 0)
+		require.NoError(t, err)
+		require.Equal(t, GeneratedIDs{First: 20, Last: 20}, ids)
+		check(a, 21)
+		check(b, 21)
+		require.NoError(t, a.Reload(ctx, 1))
+		check(a, 21)
+		require.NoError(t, ops[1].Rollback(ctx))
+	})
+}
+
+// A controllable manual minimum update that has entered the allocator but
+// hasn't changed the durable offset. Each test installs it before any work.
+type demandManualStore struct {
+	IncrValueStore
+	started chan struct{}
+	release chan struct{}
+	fail    error
+}
+
+func (s *demandManualStore) UpdateMinValue(ctx context.Context, tableID uint64, name string, value uint64, txn client.TxnOperator) error {
+	if value == 60 {
+		close(s.started)
+		select {
+		case <-s.release:
+			if s.fail != nil {
+				return s.fail
+			}
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+	}
+	return s.IncrValueStore.UpdateMinValue(ctx, tableID, name, value, txn)
+}
+
+func TestNarrowAutoColumnManualTransition(t *testing.T) {
+	for _, rebuilt := range []bool{false, true} {
+		for _, mode := range []string{"error", "cancel", "success"} {
+			t.Run(fmt.Sprintf("rebuilt=%t/%s", rebuilt, mode), func(t *testing.T) {
+				runServiceTests(t, 2, func(ctx context.Context, services []*service, ops []client.TxnOperator) {
+					a, b := services[0], services[1]
+					injected := errors.New("manual update failed before write")
+					wrapped := &demandManualStore{IncrValueStore: a.store, started: make(chan struct{}), release: make(chan struct{})}
+					if mode == "error" {
+						wrapped.fail = injected
+					}
+					a.allocator.(*allocator).store = wrapped
+					col := AutoColumn{TableID: 1, ColName: "id", Step: 1, onDemand: true}
+					require.NoError(t, a.Create(ctx, 1, []AutoColumn{col}, ops[0]))
+					require.NoError(t, ops[0].Commit(ctx))
+					require.NoError(t, ops[1].Rollback(ctx))
+					if rebuilt {
+						require.NoError(t, a.Reload(ctx, 1))
+					}
+					manualCtx, cancel := context.WithCancel(ctx)
+					defer cancel()
+					mp := mpool.MustNewZero()
+					defer mpool.DeleteMPool(mp)
+					manual, generated, second := vector.NewVec(types.T_uint16.ToType()), vector.NewVec(types.T_uint16.ToType()), vector.NewVec(types.T_uint16.ToType())
+					defer manual.Free(mp)
+					defer generated.Free(mp)
+					defer second.Free(mp)
+					require.NoError(t, vector.AppendFixed(manual, uint16(60), false, mp))
+					require.NoError(t, vector.AppendFixed(generated, uint16(0), true, mp))
+					require.NoError(t, vector.AppendFixed(second, uint16(0), true, mp))
+					manualDone := make(chan error, 1)
+					var workers sync.WaitGroup
+					var release sync.Once
+					defer func() {
+						cancel()
+						release.Do(func() { close(wrapped.release) })
+						workers.Wait()
+					}()
+					workers.Add(1)
+					go func() {
+						defer workers.Done()
+						_, err := a.InsertValues(manualCtx, 1, 0, nil, []*vector.Vector{manual}, 1, 0)
+						manualDone <- err
+					}()
+					select {
+					case <-wrapped.started:
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+					}
+					cc := a.getTableCache(1).(*tableCache).getColumnCache("id")
+					// The manual transition owns the demand turn while its
+					// store call is pending, but must leave the mutex available.
+					require.True(t, cc.TryLock())
+					cc.Unlock()
+					require.Len(t, cc.demandTurn, 1)
+					genDone := make(chan error, 1)
+					workers.Add(1)
+					go func() {
+						defer workers.Done()
+						_, err := a.InsertValues(ctx, 1, 0, nil, []*vector.Vector{generated}, 1, 0)
+						genDone <- err
+					}()
+					// A separate CN can generate while A's minimum is in flight.
+					ids, err := b.InsertValues(ctx, 1, 0, nil, []*vector.Vector{second}, 1, 0)
+					require.NoError(t, err)
+					require.Equal(t, uint64(1), ids.First)
+					if mode == "cancel" {
+						cancel()
+						require.ErrorIs(t, <-manualDone, context.Canceled)
+					} else {
+						release.Do(func() { close(wrapped.release) })
+						err := <-manualDone
+						if mode == "error" {
+							require.ErrorIs(t, err, injected)
+						} else {
+							require.NoError(t, err)
+						}
+					}
+					require.NoError(t, <-genDone)
+					want := uint16(2)
+					if mode == "success" {
+						want = 61
+					}
+					require.Equal(t, want, vector.MustFixedColWithTypeCheck[uint16](generated)[0])
+					next, err := a.CurrentValue(ctx, 1, "id")
+					require.NoError(t, err)
+					require.Equal(t, uint64(want)+1, next)
+				})
+			})
+		}
+	}
+}
+
+func TestNarrowAutoColumnConcurrentCurrentValue(t *testing.T) {
+	for _, committed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("committed=%t", committed), func(t *testing.T) {
+			runServiceTests(t, 1, func(ctx context.Context, services []*service, ops []client.TxnOperator) {
+				s, op := services[0], ops[0]
+				col := AutoColumn{TableID: 1, ColName: "id", Step: 1, onDemand: true}
+				require.NoError(t, s.Create(ctx, 1, []AutoColumn{col}, op))
+				if committed {
+					require.NoError(t, op.Commit(ctx))
+					op = nil
+				} else {
+					defer func() { require.NoError(t, op.Rollback(ctx)) }()
+				}
+				initial, err := s.store.GetColumns(ctx, 1, op)
+				require.NoError(t, err)
+				require.Zero(t, initial[0].Offset)
+				mp := mpool.MustNewZero()
+				defer mpool.DeleteMPool(mp)
+				vec := vector.NewVec(types.T_uint16.ToType())
+				defer vec.Free(mp)
+				stop, started := make(chan struct{}), make(chan struct{})
+				reader := make(chan error, 1)
+				go func() {
+					var last uint64
+					close(started)
+					for {
+						select {
+						case <-stop:
+							reader <- nil
+							return
+						default:
+						}
+						next, err := s.CurrentValue(ctx, 1, "id")
+						if err != nil || next < last || next == 0 {
+							reader <- fmt.Errorf("CurrentValue %d after %d: %v", next, last, err)
+							return
+						}
+						last = next
+						next, err = s.CurrentValueByIndex(ctx, 1, col.ColIndex)
+						if err != nil || next < last || next == 0 {
+							reader <- fmt.Errorf("CurrentValueByIndex %d after %d: %v", next, last, err)
+							return
+						}
+						last = next
+					}
+				}()
+				defer func() {
+					close(stop)
+					require.NoError(t, <-reader)
+				}()
+				<-started
+				for i := uint16(1); i <= 20; i++ {
+					vec.CleanOnlyData()
+					require.NoError(t, vector.AppendFixed(vec, 2*i, false, mp))
+					_, err := s.InsertValues(ctx, 1, 0, op, []*vector.Vector{vec}, 1, 0)
+					require.NoError(t, err)
+					vec.CleanOnlyData()
+					require.NoError(t, vector.AppendFixed(vec, uint16(0), true, mp))
+					ids, err := s.InsertValues(ctx, 1, 0, op, []*vector.Vector{vec}, 1, 0)
+					require.NoError(t, err)
+					require.Equal(t, uint64(2*i+1), ids.First)
+				}
+				require.Zero(t, initial[0].Offset, "GetColumns must return an owned snapshot")
+				next, err := s.CurrentValue(ctx, 1, "id")
+				require.NoError(t, err)
+				require.Equal(t, uint64(42), next)
+			})
+		})
+	}
+}
+
+type timestampedDemandStore struct {
+	IncrValueStore
+	clock int64
+}
+
+func (s *timestampedDemandStore) Allocate(ctx context.Context, tableID uint64, name string, count int, txn client.TxnOperator) (uint64, uint64, timestamp.Timestamp, error) {
+	from, to, _, err := s.IncrValueStore.Allocate(ctx, tableID, name, count, txn)
+	s.clock++
+	return from, to, timestamp.Timestamp{PhysicalTime: s.clock}, err
+}
+
+func (s *timestampedDemandStore) AllocateBatch(ctx context.Context, tableID uint64, name string, plan func(uint64, uint64) (uint64, error), txn client.TxnOperator) (timestamp.Timestamp, error) {
+	_, err := s.IncrValueStore.AllocateBatch(ctx, tableID, name, plan, txn)
+	s.clock++
+	return timestamp.Timestamp{PhysicalTime: s.clock}, err
+}
+
+func TestNarrowAutoColumnBatchAllocationTimestamp(t *testing.T) {
+	runServiceTests(t, 1, func(ctx context.Context, services []*service, ops []client.TxnOperator) {
+		s := services[0]
+		s.allocator.(*allocator).store = &timestampedDemandStore{IncrValueStore: s.store, clock: 100}
+		col := AutoColumn{TableID: 1, ColName: "id", Step: 1, ColIndex: 1, onDemand: true}
+		require.NoError(t, s.Create(ctx, 1, []AutoColumn{col}, ops[0]))
+		require.NoError(t, ops[0].Commit(ctx))
+		require.NoError(t, s.Reload(ctx, 1))
+		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
+		vec := vector.NewVec(types.T_uint16.ToType())
+		defer vec.Free(mp)
+		// Both generated runs consume one locked batch reservation. Its
+		// committed timestamp must be recorded for the generated column.
+		require.NoError(t, vector.AppendFixed(vec, uint16(0), true, mp))
+		require.NoError(t, vector.AppendFixed(vec, uint16(3), false, mp))
+		require.NoError(t, vector.AppendFixed(vec, uint16(0), true, mp))
+		ids, err := s.InsertValues(ctx, 1, 0, nil, []*vector.Vector{nil, vec}, 3, 0)
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), ids.First)
+		require.Equal(t, uint64(4), ids.Last)
+		require.Equal(t, timestamp.Timestamp{PhysicalTime: 101}, ids.AllocationTimestamps[1])
+		require.Equal(t, []uint16{1, 3, 4}, vector.MustFixedColWithTypeCheck[uint16](vec))
+
+		// The next input batch requires its own reservation, not the previous
+		// (already exhausted) range's timestamp.
+		vec.CleanOnlyData()
+		require.NoError(t, vector.AppendFixed(vec, uint16(0), true, mp))
+		ids, err = s.InsertValues(ctx, 1, 0, nil, []*vector.Vector{nil, vec}, 1, 0)
+		require.NoError(t, err)
+		require.Equal(t, uint64(5), ids.First)
+		require.Equal(t, timestamp.Timestamp{PhysicalTime: 102}, ids.AllocationTimestamps[1])
+	})
+}
+
+// Observe the waiter's context select after the warm cache has been acquired.
+type demandWaitContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (ctx *demandWaitContext) Done() <-chan struct{} {
+	ctx.once.Do(func() { close(ctx.waiting) })
+	return ctx.Context.Done()
+}
+
+func TestNarrowAutoColumnCanceledWaiter(t *testing.T) {
+	runServiceTests(t, 1, func(ctx context.Context, services []*service, ops []client.TxnOperator) {
+		s := services[0]
+		store := &demandManualStore{IncrValueStore: s.store, started: make(chan struct{}), release: make(chan struct{})}
+		s.allocator.(*allocator).store = store
+		col := AutoColumn{TableID: 1, ColName: "id", Step: 1, onDemand: true}
+		require.NoError(t, s.Create(ctx, 1, []AutoColumn{col}, ops[0]))
+		require.NoError(t, ops[0].Commit(ctx))
+
+		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
+		manual, generated := vector.NewVec(types.T_uint16.ToType()), vector.NewVec(types.T_uint16.ToType())
+		defer manual.Free(mp)
+		defer generated.Free(mp)
+		require.NoError(t, vector.AppendFixed(manual, uint16(60), false, mp))
+		require.NoError(t, vector.AppendFixed(generated, uint16(0), true, mp))
+
+		ownerDone, waiterDone := make(chan error, 1), make(chan error, 1)
+		waitCtx, cancel := context.WithCancel(ctx)
+		waiter := &demandWaitContext{Context: waitCtx, waiting: make(chan struct{})}
+		var workers sync.WaitGroup
+		var once sync.Once
+		release := func() { once.Do(func() { close(store.release) }) }
+		defer func() { cancel(); release(); workers.Wait() }()
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			_, err := s.InsertValues(ctx, 1, 0, nil, []*vector.Vector{manual}, 1, 0)
+			ownerDone <- err
+		}()
+		select {
+		case <-store.started:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			_, err := s.InsertValues(waiter, 1, 0, nil, []*vector.Vector{generated}, 1, 10000)
+			waiterDone <- err
+		}()
+		guard, stop := context.WithTimeout(ctx, 3*time.Second)
+		defer stop()
+		select {
+		case <-waiter.waiting:
+		case <-guard.Done():
+			t.Fatal("waiter did not reach cancellable admission")
+		}
+		cancel()
+		select {
+		case err := <-waiterDone:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-guard.Done():
+			t.Fatal("canceled waiter remained blocked behind the store RPC")
+		}
+		select {
+		case err := <-ownerDone:
+			t.Fatalf("owner returned before release: %v", err)
+		default:
+		}
+		cols, err := s.store.GetColumns(ctx, 1, nil)
+		require.NoError(t, err)
+		require.Zero(t, cols[0].Offset)
+		release()
+		require.NoError(t, <-ownerDone)
+		generated.CleanOnlyData()
+		require.NoError(t, vector.AppendFixed(generated, uint16(0), true, mp))
+		ids, err := s.InsertValues(ctx, 1, 0, nil, []*vector.Vector{generated}, 1, 0)
+		require.NoError(t, err)
+		require.Equal(t, uint64(61), ids.First)
+	})
+}
+
+// Hold an accepted action before it touches the durable row, even if the
+// caller has already canceled. The test releases it before closing the service.
+type deleteDemandStore struct {
+	IncrValueStore
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *deleteDemandStore) block() {
+	s.once.Do(func() {
+		close(s.started)
+		<-s.release
+	})
+}
+
+func (s *deleteDemandStore) Allocate(ctx context.Context, tableID uint64, name string, count int, txn client.TxnOperator) (uint64, uint64, timestamp.Timestamp, error) {
+	s.block()
+	return s.IncrValueStore.Allocate(ctx, tableID, name, count, txn)
+}
+
+func (s *deleteDemandStore) UpdateMinValue(ctx context.Context, tableID uint64, name string, value uint64, txn client.TxnOperator) error {
+	s.block()
+	return s.IncrValueStore.UpdateMinValue(ctx, tableID, name, value, txn)
+}
+
+func (s *deleteDemandStore) AllocateBatch(ctx context.Context, tableID uint64, name string, plan func(uint64, uint64) (uint64, error), txn client.TxnOperator) (timestamp.Timestamp, error) {
+	s.block()
+	return s.IncrValueStore.AllocateBatch(ctx, tableID, name, plan, txn)
+}
+
+func TestNarrowAutoColumnConcurrentDelete(t *testing.T) {
+	for _, mode := range []string{"allocate", "manual", "mixed"} {
+		for _, canceled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/canceled=%t", mode, canceled), func(t *testing.T) {
+				runServiceTests(t, 2, func(ctx context.Context, services []*service, ops []client.TxnOperator) {
+					s := services[0]
+					// Drive the real cleanup pass explicitly, independent of
+					// the timer and the surrounding package's test order.
+					s.stopper.Stop()
+					wrapped := &deleteDemandStore{IncrValueStore: s.store, started: make(chan struct{}), release: make(chan struct{})}
+					s.allocator.(*allocator).store = wrapped
+					col := AutoColumn{TableID: 1, ColName: "id", Step: 1, onDemand: true}
+					require.NoError(t, s.Create(ctx, 1, []AutoColumn{col}, ops[0]))
+					require.NoError(t, ops[0].Commit(ctx))
+					mp := mpool.MustNewZero()
+					defer mpool.DeleteMPool(mp)
+					vec := vector.NewVec(types.T_int16.ToType())
+					defer vec.Free(mp)
+					if mode != "manual" {
+						require.NoError(t, vector.AppendFixed(vec, int16(0), true, mp))
+					}
+					if mode != "allocate" {
+						require.NoError(t, vector.AppendFixed(vec, int16(7), false, mp))
+					}
+					insertCtx, cancel := context.WithCancel(ctx)
+					var releaseOnce sync.Once
+					release := func() { releaseOnce.Do(func() { close(wrapped.release) }) }
+					done := make(chan error, 1)
+					var worker sync.WaitGroup
+					defer func() { cancel(); release(); worker.Wait() }()
+					rows := vec.Length()
+					worker.Go(func() {
+						_, err := s.InsertValues(insertCtx, 1, 0, nil, []*vector.Vector{vec}, rows, 0)
+						done <- err
+					})
+					select {
+					case <-wrapped.started:
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+					}
+					if canceled {
+						cancel()
+						select {
+						case err := <-done:
+							require.ErrorIs(t, err, context.Canceled)
+						case <-ctx.Done():
+							t.Fatal(ctx.Err())
+						}
+						// The caller has dropped its pin, but the worker
+						// still owns the durable record.
+						worker.Wait()
+						require.NoError(t, s.Reload(ctx, 1))
+					}
+					require.NoError(t, s.Delete(ctx, 1, ops[1]))
+					require.NoError(t, ops[1].Commit(ctx))
+					s.destroyTablesOnce(ctx)
+					cols, err := s.store.GetColumns(ctx, 1, nil)
+					require.NoError(t, err)
+					require.Len(t, cols, 1, "delete overtook a live allocator action")
+					_, err = s.InsertValues(ctx, 1, 0, nil, nil, 0, 0)
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%v", err)
+					release()
+					if !canceled {
+						select {
+						case err := <-done:
+							require.NoError(t, err)
+						case <-ctx.Done():
+							t.Fatal(ctx.Err())
+						}
+					}
+					worker.Wait()
+					// The existing allocator close barrier drains accepted
+					// callbacks, including those whose caller has canceled.
+					s.allocator.close()
+					require.False(t, s.allocator.tableBusy(1))
+					s.destroyTablesOnce(ctx)
+					cols, err = s.store.GetColumns(ctx, 1, nil)
+					require.NoError(t, err)
+					require.Empty(t, cols)
+					_, err = s.InsertValues(ctx, 1, 0, nil, nil, 0, 0)
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%v", err)
+				})
+			})
+		}
+	}
+}
+
+// The physical counter is the shared generation boundary. A peer that has
+// not entered the store yet must observe retirement, including queued work.
+func TestNarrowAutoColumnPeerConcurrentDelete(t *testing.T) {
+	for _, mode := range []string{"allocate", "manual", "mixed"} {
+		for _, warm := range []bool{false, true} {
+			for _, canceled := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/warm=%t/canceled=%t", mode, warm, canceled), func(t *testing.T) {
+					runServiceTests(t, 2, func(ctx context.Context, services []*service, ops []client.TxnOperator) {
+						a, b := services[0], services[1]
+						b.stopper.Stop()
+						col := AutoColumn{TableID: 1, ColName: "id", Step: 1, onDemand: true}
+						require.NoError(t, a.Create(ctx, 1, []AutoColumn{col}, ops[0]))
+						require.NoError(t, ops[0].Commit(ctx))
+						if warm {
+							value, err := b.CurrentValue(ctx, 1, "id")
+							require.NoError(t, err)
+							require.Equal(t, uint64(1), value)
+						}
+						wrapped := &deleteDemandStore{IncrValueStore: a.store, started: make(chan struct{}), release: make(chan struct{})}
+						allocator := a.allocator.(*allocator)
+						allocator.store = wrapped
+						mp := mpool.MustNewZero()
+						defer mpool.DeleteMPool(mp)
+						vec := vector.NewVec(types.T_int16.ToType())
+						defer vec.Free(mp)
+						if mode != "manual" {
+							require.NoError(t, vector.AppendFixed(vec, int16(0), true, mp))
+						}
+						if mode != "allocate" {
+							require.NoError(t, vector.AppendFixed(vec, int16(7), false, mp))
+						}
+						insertCtx, cancel := context.WithCancel(ctx)
+						defer cancel()
+						done := make(chan error, 1)
+						var worker sync.WaitGroup
+						var releaseOnce sync.Once
+						release := func() { releaseOnce.Do(func() { close(wrapped.release) }) }
+						defer func() { release(); worker.Wait() }()
+						worker.Go(func() {
+							_, err := a.InsertValues(insertCtx, 1, 0, nil, []*vector.Vector{vec}, vec.Length(), 0)
+							done <- err
+						})
+						select {
+						case <-wrapped.started:
+						case <-ctx.Done():
+							t.Fatal(ctx.Err())
+						}
+
+						// All three action types are accepted while the first
+						// action is held before its store call.
+						queuedCtx, cancelQueued := context.WithCancel(ctx)
+						defer cancelQueued()
+						queued := make(chan error, 3)
+						for _, kind := range []string{"allocate", "manual", "mixed"} {
+							act := action{ctx: queuedCtx, accountID: catalog.System_Account, tableID: 1, col: "id", count: 1, minValue: 9,
+								actionType: allocType, applyAllocate: func(_, _ uint64, _ timestamp.Timestamp, err error) { queued <- err }}
+							switch kind {
+							case "manual":
+								act.actionType = updateType
+								act.applyUpdate = func(err error) { queued <- err }
+							case "mixed":
+								act.plan = func(offset, step uint64) (uint64, error) { return offset + step, nil }
+							}
+							require.NoError(t, allocator.enqueue(queuedCtx, act))
+						}
+						if canceled {
+							cancel()
+							cancelQueued()
+							require.ErrorIs(t, <-done, context.Canceled)
+							worker.Wait()
+						}
+						require.NoError(t, b.Delete(ctx, 1, ops[1]))
+						require.NoError(t, ops[1].Commit(ctx))
+						b.destroyTablesOnce(ctx)
+						cols, err := b.store.GetColumns(ctx, 1, nil)
+						require.NoError(t, err)
+						require.Empty(t, cols)
+						release()
+						if !canceled {
+							err := <-done
+							require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+						}
+						worker.Wait()
+						for range 3 {
+							select {
+							case err := <-queued:
+								if canceled {
+									require.ErrorIs(t, err, context.Canceled)
+								} else {
+									require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+								}
+							case <-ctx.Done():
+								t.Fatal(ctx.Err())
+							}
+						}
+						allocator.close()
+						require.False(t, allocator.tableBusy(1))
+						require.NoError(t, a.Reload(ctx, 1))
+						for _, s := range services {
+							_, err := s.InsertValues(ctx, 1, 0, nil, nil, 0, 0)
+							require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%v", err)
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+type pausedAllocationResultStore struct {
+	IncrValueStore
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *pausedAllocationResultStore) Allocate(ctx context.Context, tableID uint64, name string, count int, txn client.TxnOperator) (uint64, uint64, timestamp.Timestamp, error) {
+	from, to, ts, err := s.IncrValueStore.Allocate(ctx, tableID, name, count, txn)
+	close(s.started)
+	<-s.release
+	return from, to, ts, err
+}
+
+func TestServiceCloseFlushesDeferredDelete(t *testing.T) {
+	runServiceTests(t, 2, func(ctx context.Context, services []*service, ops []client.TxnOperator) {
+		s, peer := services[0], services[1]
+		s.stopper.Stop()
+		col := AutoColumn{TableID: 1, ColName: "id", Step: 1, onDemand: true}
+		require.NoError(t, s.Create(ctx, 1, []AutoColumn{col}, ops[0]))
+		require.NoError(t, ops[0].Commit(ctx))
+
+		wrapped := &pausedAllocationResultStore{IncrValueStore: s.store, started: make(chan struct{}), release: make(chan struct{})}
+		s.allocator.(*allocator).store = wrapped
+		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
+		vec := vector.NewVec(types.T_int16.ToType())
+		defer vec.Free(mp)
+		require.NoError(t, vector.AppendFixed(vec, int16(0), true, mp))
+		insertCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(wrapped.release) }) }
+		defer release()
+		insertDone := make(chan error, 1)
+		go func() {
+			_, err := s.InsertValues(insertCtx, 1, 0, nil, []*vector.Vector{vec}, 1, 0)
+			insertDone <- err
+		}()
+		select {
+		case <-wrapped.started:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		cancel()
+		require.ErrorIs(t, <-insertDone, context.Canceled)
+		require.NoError(t, s.Delete(ctx, 1, ops[1]))
+		require.NoError(t, ops[1].Commit(ctx))
+		s.destroyTablesOnce(ctx)
+		cols, err := peer.store.GetColumns(ctx, 1, nil)
+		require.NoError(t, err)
+		require.Len(t, cols, 1)
+		require.Equal(t, uint64(1), cols[0].Offset)
+
+		closed := make(chan struct{})
+		go func() { s.Close(); close(closed) }()
+		defer func() { release(); <-closed }()
+		require.Eventually(t, func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return s.mu.closed
+		}, time.Second, time.Millisecond)
+		select {
+		case <-closed:
+			t.Fatal("Close returned with an outstanding callback")
+		default:
+		}
+		release()
+		select {
+		case <-closed:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		cols, err = peer.store.GetColumns(ctx, 1, nil)
+		require.NoError(t, err)
+		require.Empty(t, cols)
+	})
+}
+
+type pausePrivateTxnIdentity struct {
+	client.TxnOperator
+	armed   atomic.Bool
+	started chan struct{}
+	resume  chan struct{}
+}
+
+func (op *pausePrivateTxnIdentity) Txn() txn.TxnMeta {
+	if op.armed.CompareAndSwap(true, false) {
+		close(op.started)
+		<-op.resume
+	}
+	return op.TxnOperator.Txn()
+}
+
+func TestPrivateMemStoreCanceledWriteRollback(t *testing.T) {
+	for _, mode := range []string{"mixed", "manual"} {
+		t.Run(mode, func(t *testing.T) {
+			client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+				ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+				defer cancel()
+				store := NewMemStore()
+				s := NewIncrService("", store, Config{}).(*service)
+				defer s.Close()
+				op, err := tc.New(ctx, timestamp.Timestamp{})
+				require.NoError(t, err)
+				wrapped := &pausePrivateTxnIdentity{TxnOperator: op, started: make(chan struct{}), resume: make(chan struct{})}
+				var resumeOnce sync.Once
+				resume := func() { resumeOnce.Do(func() { close(wrapped.resume) }) }
+				defer resume()
+				op.AppendEventCallback(client.ClosedEvent, client.NewTxnEventCallback(
+					func(context.Context, client.TxnOperator, client.TxnEvent, any) error { resume(); return nil }))
+				require.NoError(t, s.Create(ctx, 1, []AutoColumn{{TableID: 1, ColName: "id", Step: 1, onDemand: true}}, wrapped))
+				// Keep table 2 committed but cold. Its wide column must
+				// preallocate on the worker paused in table 1's Txn().
+				require.NoError(t, store.Create(ctx, 2, []AutoColumn{{TableID: 2, ColName: "id", Step: 1}}, nil))
+				mp := mpool.MustNewZero()
+				defer mpool.DeleteMPool(mp)
+				vec := vector.NewVec(types.T_int16.ToType())
+				defer vec.Free(mp)
+				if mode == "mixed" {
+					require.NoError(t, vector.AppendFixed(vec, int16(0), true, mp))
+				}
+				require.NoError(t, vector.AppendFixed(vec, int16(3), false, mp))
+				insertCtx, stop := context.WithCancel(ctx)
+				defer stop()
+				wrapped.armed.Store(true)
+				done := make(chan error, 1)
+				go func() {
+					_, err := s.InsertValues(insertCtx, 1, 0, op, []*vector.Vector{vec}, vec.Length(), 0)
+					done <- err
+				}()
+				select {
+				case <-wrapped.started:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				stop()
+				require.ErrorIs(t, <-done, context.Canceled)
+				readCtx, cancelRead := context.WithCancel(ctx)
+				defer cancelRead()
+				readDone := make(chan error, 1)
+				var value uint64
+				go func() {
+					var err error
+					value, err = s.CurrentValueByIndex(readCtx, 2, 0)
+					readDone <- err
+				}()
+				require.Eventually(t, func() bool {
+					return s.allocator.tableBusy(2)
+				}, time.Second, time.Millisecond)
+				rolledBack := make(chan error, 1)
+				go func() { rolledBack <- op.Rollback(ctx) }()
+				select {
+				case err := <-rolledBack:
+					require.NoError(t, err)
+				case <-ctx.Done():
+					t.Fatal("rollback blocked on private allocator")
+				}
+				select {
+				case err := <-readDone:
+					require.NoError(t, err)
+					require.Equal(t, uint64(1), value)
+				case <-ctx.Done():
+					t.Fatal("cold CurrentValueByIndex blocked on rollback")
+				}
+				closed := make(chan struct{})
+				go func() { s.Close(); close(closed) }()
+				select {
+				case <-closed:
+				case <-ctx.Done():
+					t.Fatal("Close blocked after rollback and cold read")
+				}
+				require.False(t, s.allocator.tableBusy(1))
+				cols, err := store.GetColumns(ctx, 1, nil)
+				require.NoError(t, err)
+				require.Empty(t, cols)
+				cols, err = store.GetColumns(ctx, 2, nil)
+				require.NoError(t, err)
+				require.Len(t, cols, 1)
+				require.Positive(t, cols[0].Offset)
+			})
+		})
+	}
+}
+
+func TestMemStoreDeleteRetiresPrivateCounter(t *testing.T) {
+	runServiceTests(t, 3, func(ctx context.Context, services []*service, ops []client.TxnOperator) {
+		a, b := services[0], services[1]
+		b.stopper.Stop()
+		col := AutoColumn{TableID: 1, ColName: "id", Step: 1, onDemand: true}
+		require.NoError(t, a.Create(ctx, 1, []AutoColumn{col}, ops[0]))
+		require.NoError(t, ops[0].Commit(ctx))
+		// Model a transaction-local copy of the old physical generation.
+		require.NoError(t, a.store.ForceSetOffset(ctx, 1, "id", 9, ops[2]))
+		require.NoError(t, b.Delete(ctx, 1, ops[1]))
+		require.NoError(t, ops[1].Commit(ctx))
+		b.destroyTablesOnce(ctx)
+		err := a.store.UpdateMinValue(ctx, 1, "id", 10, ops[2])
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+		require.NoError(t, ops[2].Commit(ctx))
+		cols, err := b.store.GetColumns(ctx, 1, nil)
+		require.NoError(t, err)
+		require.Empty(t, cols)
+	})
+}
+
+// A first private offset write and physical retirement must leave neither
+// a resurrectable counter nor an empty transaction map before ClosedEvent.
+func TestMemStoreConcurrentFirstOffsetAndDelete(t *testing.T) {
+	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 10*time.Second)
+		defer cancel()
+		// The callback is registered and the first map is already
+		// observable when prepareTxnMap returns. It must contain the
+		// cloned table even before the offset mutation starts.
+		store := NewMemStore().(*memStore)
+		op, err := tc.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		require.NoError(t, store.Create(ctx, 1, []AutoColumn{{TableID: 1, ColName: "id", Step: 1}}, nil))
+		key, err := store.prepareTxnMap(ctx, op, 1, false)
+		require.NoError(t, err)
+		store.Lock()
+		cols := append([]AutoColumn(nil), store.uncommitted[key][1]...)
+		store.Unlock()
+		require.Len(t, cols, 1)
+		_, err = store.Delete(ctx, 1, timestamp.Timestamp{})
+		require.NoError(t, err)
+		store.Lock()
+		entries := len(store.uncommitted)
+		store.Unlock()
+		require.Zero(t, entries)
+		require.NoError(t, op.Commit(ctx))
+
+		for _, force := range []bool{false, true} {
+			for range 20 {
+				store := NewMemStore().(*memStore)
+				op, err := tc.New(ctx, timestamp.Timestamp{})
+				require.NoError(t, err)
+				require.NoError(t, store.Create(ctx, 1, []AutoColumn{{TableID: 1, ColName: "id", Step: 1}}, nil))
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				var writeErr, deleteErr error
+				wg.Go(func() {
+					<-start
+					if force {
+						writeErr = store.ForceSetOffset(ctx, 1, "id", 9, op)
+					} else {
+						writeErr = store.SetOffset(ctx, 1, "id", 9, op)
+					}
+				})
+				wg.Go(func() {
+					<-start
+					_, deleteErr = store.Delete(ctx, 1, timestamp.Timestamp{})
+				})
+				close(start)
+				wg.Wait()
+				require.NoError(t, deleteErr)
+				require.True(t, writeErr == nil || moerr.IsMoErrCode(writeErr, moerr.ErrTxnNeedRetryWithDefChanged), "%v", writeErr)
+				store.Lock()
+				entries := len(store.uncommitted)
+				store.Unlock()
+				require.Zero(t, entries)
+				require.NoError(t, op.Commit(ctx))
+				cols, err := store.GetColumns(ctx, 1, nil)
+				require.NoError(t, err)
+				require.Empty(t, cols)
+			}
+		}
+	})
 }

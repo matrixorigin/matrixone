@@ -829,7 +829,10 @@ func (exec *txnExecutor) rollback(err error) error {
 	if exec.opts.ExistsTxn() {
 		return err
 	}
-	return errors.Join(err, exec.opts.Txn().Rollback(exec.ctx))
+	if rbErr := exec.opts.Txn().Rollback(exec.ctx); rbErr != nil {
+		return errors.Join(err, rbErr)
+	}
+	return err
 }
 
 func (exec *txnExecutor) getDatabase() string {
