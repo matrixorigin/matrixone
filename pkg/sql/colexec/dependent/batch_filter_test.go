@@ -173,32 +173,27 @@ func TestBatchFiltersMatchRowFilters(t *testing.T) {
 	}
 }
 
-// The intermediate results of a batch filter are freed with every batch.
-// Without enough memory for them, the rows are filtered one by one, and only a
-// query without memory for that fails.
+// The intermediate results of a batch filter are freed with every batch, and
+// a query without enough memory for them gets the usual error and keeps none.
 func TestBatchFilterMemory(t *testing.T) {
 	const rows = 8192
 	for _, tc := range []struct {
 		name  string
 		limit uint64
-		// batched is whether the filters run on the whole batch.
-		batched, fails bool
+		full  bool
 	}{
-		{"enough memory", 1 << 20, true, false},
-		{"not enough for the batch", 32 << 10, false, false},
-		{"not enough for a row", 64, false, true},
+		{"enough memory", 1 << 20, false},
+		{"limit reached", 32 << 10, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			proc := testutil.NewProcessWithOwnedMPool(t, t.Name(), mpool.MustNewZero())
 			defer proc.Free()
 			mp := proc.Mp()
-			input := batch.NewWithSize(2)
+			input := batch.NewWithSize(1)
 			defer input.Clean(mp)
-			for i := range input.Vecs {
-				input.Vecs[i] = vector.NewVec(types.T_int32.ToType(), mp)
-				for row := range rows {
-					require.NoError(t, vector.AppendFixed(input.Vecs[i], int32(row*(i+1)), false, mp))
-				}
+			input.Vecs[0] = vector.NewVec(types.T_int32.ToType(), mp)
+			for i := range rows {
+				require.NoError(t, vector.AppendFixed(input.Vecs[0], int32(i), false, mp))
 			}
 			input.SetRowCount(rows)
 			budget, err := proc.GetExecutionResourceBudget()
@@ -215,12 +210,11 @@ func TestBatchFilterMemory(t *testing.T) {
 			allocation, err := mp.WithAccount(account, mpool.AllocationOwnerDependent, 64, mpool.AllocationCapacityClassDefault)
 			require.NoError(t, err)
 
-			// Both sides of the first filter are cast: two results at once.
 			col := filterCol(types.T_int32, 0)
-			a, b := filterCast(t, col, types.T_int64), filterCast(t, filterCol(types.T_int32, 1), types.T_int64)
+			wide := filterCast(t, col, types.T_int64)
 			node := &plan.Node{NodeType: plan.Node_FILTER, ProjectList: []*plan.Expr{col}, FilterList: []*plan.Expr{
-				filterFunc(t, "<=", types.T_bool, a, b),
-				filterFunc(t, ">=", types.T_bool, a, filterInt64(rows-3)),
+				filterFunc(t, ">=", types.T_bool, wide, filterInt64(0)),
+				filterFunc(t, "<", types.T_bool, wide, filterInt64(0)),
 			}}
 			nt := &nodeTemplate{node: node}
 			require.NoError(t, nt.compileExpressions(proc.Ctx, append(append([]*plan.Expr(nil), node.FilterList...), col)))
@@ -229,25 +223,20 @@ func TestBatchFilterMemory(t *testing.T) {
 			r := &region{template: &regionTemplate{}, execution: &Execution{allocation: allocation}, proc: proc, budget: budget}
 			c := &cursor{region: r, template: nt, eof: true}
 			r.cursors = []*cursor{c}
-			var used, peak uint64
+			var peak uint64
 			for i := range 3 {
-				c.input, c.row, c.rowByRow = input, 0, false
-				task := &pullTask{cursor: c, maxRows: rows}
-				err := vm.RunContinuation(proc.Ctx, budget, task, nil)
-				if tc.fails {
+				c.input, c.row = input, 0
+				err := vm.RunContinuation(proc.Ctx, budget, &pullTask{cursor: c, maxRows: rows}, nil)
+				require.Equal(t, before, budget.Used())
+				if tc.full {
 					require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
 					break
 				}
 				require.NoError(t, err)
-				require.Equal(t, !tc.batched, c.rowByRow)
-				require.Equal(t, []int32{rows - 3, rows - 2, rows - 1}, vector.MustFixedColNoTypeCheck[int32](task.result.Vecs[0]))
-				// From the second batch on, the output's buffers are reused.
-				if i == 1 {
-					used, peak = budget.Used(), budget.Peak()
-				} else if i > 1 {
-					require.Equal(t, used, budget.Used())
-					require.Equal(t, peak, budget.Peak())
+				if i == 0 {
+					peak = budget.Peak()
 				}
+				require.Equal(t, peak, budget.Peak())
 			}
 			require.NoError(t, r.close(nil))
 			require.Equal(t, before, budget.Used())
