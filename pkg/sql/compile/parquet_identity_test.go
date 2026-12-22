@@ -16,8 +16,11 @@ package compile
 
 import (
 	"bytes"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -108,4 +111,88 @@ func TestParquetLoadFooterIdentityOnRemoteWorker(t *testing.T) {
 	require.Equal(t, `"generation,1"`, id.ETag)
 	_, err = resolvedShardParamJSON(input, []string{"missing"})
 	require.Error(t, err)
+}
+
+func TestParquetLoadReusesDiscoveryIdentity(t *testing.T) {
+	data := writeCompileInt32ParquetWithRowGroups(t, []int32{1, 2, 3, 4}, 2)
+	for _, provider := range []string{"amazon", "minio"} {
+		t.Run(provider, func(t *testing.T) {
+			var heads, gets atomic.Int32
+			var incomplete, replaced atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !strings.HasSuffix(r.URL.Path, ".parquet") {
+					w.Header().Set("Content-Type", "application/xml")
+					fmt.Fprint(w, "<ListBucketResult><Name>bucket</Name><IsTruncated>false</IsTruncated>")
+					for _, name := range []string{"a.parquet", "b.parquet"} {
+						fmt.Fprintf(w, "<Contents><Key>%s</Key><Size>%d</Size>", name, len(data))
+						if !incomplete.Load() || name == "a.parquet" {
+							fmt.Fprintf(w, `<ETag>"id,%s"</ETag>`, name)
+						}
+						fmt.Fprint(w, "</Contents>")
+					}
+					fmt.Fprint(w, "</ListBucketResult>")
+					return
+				}
+				tag := `"id,` + path.Base(r.URL.Path) + `"`
+				if r.Method == http.MethodHead {
+					heads.Add(1)
+				} else {
+					gets.Add(1)
+					if r.Header.Get("If-Match") != tag || r.URL.Query().Has("versionId") {
+						t.Errorf("unexpected condition for %s: %q", r.URL.Path, r.Header.Get("If-Match"))
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+				}
+				if replaced.Load() {
+					tag = `"changed"`
+				}
+				w.Header().Set("ETag", tag)
+				w.Header().Set("Last-Modified", "Mon, 21 Dec 2026 00:00:00 GMT")
+				http.ServeContent(w, r, "data.parquet", time.Time{}, bytes.NewReader(data))
+			}))
+			t.Cleanup(server.Close)
+			c := NewMockCompile(t)
+			node := &plan.Node{ExternScan: &plan.ExternScan{Type: int32(plan.ExternType_LOAD)}}
+			param := &tree.ExternParam{
+				ExParamConst: tree.ExParamConst{ScanType: tree.S3, Format: tree.PARQUET, Filepath: "*.parquet"},
+				ExParam: tree.ExParam{
+					Ctx:     fileservice.WithSQLFileAccess(t.Context(), "sys", "moadmin"),
+					S3Param: &tree.S3Parameter{Provider: provider, Endpoint: server.URL, Region: "us-east-1", Bucket: "bucket", APIKey: "fixture", APISecret: "fixture"},
+				},
+			}
+			paths, sizes, err := c.getExternalFileListAndSize(node, param)
+			require.NoError(t, err)
+			require.Len(t, paths, 2)
+			groups, _, err := c.readLoadParquetRowGroupMetadata(node, param, paths, sizes)
+			require.NoError(t, err)
+			require.Len(t, groups, 4)
+			require.Positive(t, gets.Load())
+			require.Zero(t, heads.Load())
+
+			// A change after listing must fail, even before the first footer GET.
+			replaced.Store(true)
+			_, _, err = c.readLoadParquetRowGroupMetadata(node, param, paths, sizes)
+			require.Error(t, err)
+			require.Zero(t, heads.Load())
+			replaced.Store(false)
+
+			// An omitted ETag must never authorize an unguarded request.
+			incomplete.Store(true)
+			paths, sizes, err = c.getExternalFileListAndSize(node, param)
+			require.NoError(t, err)
+			_, _, err = c.readLoadParquetRowGroupMetadata(node, param, paths, sizes)
+			require.NoError(t, err)
+			require.Positive(t, heads.Load())
+
+			// A direct file uses the size check's HEAD for the footer too.
+			param.Filepath = "a.parquet"
+			heads.Store(0)
+			require.NoError(t, plan2.StatFile(param))
+			param.Ctx = fileservice.WithSQLFileAccess(t.Context(), "sys", "moadmin")
+			_, _, err = c.readLoadParquetRowGroupMetadata(node, param, []string{param.Filepath}, []int64{param.FileSize})
+			require.NoError(t, err)
+			require.EqualValues(t, 1, heads.Load())
+		})
+	}
 }

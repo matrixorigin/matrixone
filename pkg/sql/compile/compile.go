@@ -2917,7 +2917,7 @@ func (c *Compile) getExternalFileListAndSize(node *plan.Node, param *tree.Extern
 		// here matches the one param.FileSize was summed over.  A pattern that
 		// matched a single file was already rewritten to that file's path.
 		if plan2.LoadMayListFiles(param) {
-			fileList, fileSize, err = plan2.ReadDir(param)
+			fileList, fileSize, err = plan2.ReadLoadDir(param)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -4606,9 +4606,12 @@ func (c *Compile) readLoadParquetRowGroupMetadata(
 			openFS, openPath = fs, filePath
 			footerReader = &compileParquetFooterReaderAt{fs: fs, readPath: readPath, ctx: ctx}
 			if s3, ok := fs.(*fileservice.S3FS); param.ScanType == tree.S3 && ok && s3.SupportsObjectIdentity() {
-				id, err := s3.StatFileIdentity(ctx, readPath)
-				if err != nil {
-					return nil, stats, err
+				id, found := param.ParquetLoadIdentities[filePath]
+				if !found {
+					id, err = s3.StatFileIdentity(ctx, readPath)
+					if err != nil {
+						return nil, stats, err
+					}
 				}
 				if size > 0 && size != id.Size {
 					return nil, stats, fileservice.ErrObjectChanged

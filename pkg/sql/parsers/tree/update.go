@@ -322,7 +322,7 @@ type HivePartColType struct {
 }
 
 type ExParam struct {
-	// Only files opened for footer planning have a coordinator-owned identity.
+	// Object identities captured by LOAD during file discovery or footer planning.
 	ParquetLoadIdentities map[string]fileservice.ObjectIdentity `json:",omitempty"`
 	HiveFiles             *HiveScanFiles                        `json:",omitempty"`
 	ExternType            int32

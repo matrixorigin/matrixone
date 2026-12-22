@@ -300,6 +300,7 @@ func (a *AwsSDKv2) List(
 				if !yield(&DirEntry{
 					Name: *obj.Key,
 					Size: *obj.Size,
+					etag: aws.ToString(obj.ETag),
 				}, nil) {
 					break loop1
 				}

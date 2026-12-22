@@ -436,6 +436,7 @@ func (s *S3FS) List(ctx context.Context, dirPath string) iter.Seq2[*DirEntry, er
 					Name:  name,
 					IsDir: false,
 					Size:  entry.Size,
+					etag:  entry.etag,
 				}, nil) {
 					break
 				}

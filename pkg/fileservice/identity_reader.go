@@ -32,6 +32,23 @@ func (s *S3FS) SupportsObjectIdentity() bool {
 	return ok
 }
 
+// ListedObjectIdentity uses only a single strong ETag from LIST. Providers
+// that omit it or use an ambiguous representation still need a HEAD.
+func (s *S3FS) ListedObjectIdentity(entry *DirEntry) (ObjectIdentity, bool) {
+	tag := entry.etag
+	if len(tag) < 2 || tag[0] != '"' || tag[len(tag)-1] != '"' || !singleStrongETag(tag, false) {
+		return ObjectIdentity{}, false
+	}
+	if _, ok := s.rawStorage.(*MinioSDK); ok {
+		// Like StatObject, the MinIO GET API expects the unquoted value.
+		tag = tag[1 : len(tag)-1]
+		if !singleStrongETag(tag, true) {
+			return ObjectIdentity{}, false
+		}
+	}
+	return ObjectIdentity{ETag: tag, Size: entry.Size}, true
+}
+
 // ReaderAtWithIdentity binds all ranges to the same generation, even without
 // a disk cache. Path-only cache entries cannot satisfy this contract.
 func (s *S3FS) ReaderAtWithIdentity(ctx context.Context, file string, id ObjectIdentity) (io.ReaderAt, error) {

@@ -3364,6 +3364,16 @@ func StatFile(param *tree.ExternParam) error {
 		return err
 	}
 	defer CloseETLWithType(param, filePath, fs)
+	if s3, ok := fs.(*fileservice.S3FS); ok && param.ScanType == tree.S3 && param.Format == tree.PARQUET && s3.SupportsObjectIdentity() {
+		id, err := s3.StatFileIdentity(param.Ctx, readPath)
+		if err != nil {
+			return err
+		}
+		param.Ctx = nil
+		param.FileSize = id.Size
+		param.ParquetLoadIdentities = map[string]fileservice.ObjectIdentity{filePath: id}
+		return nil
+	}
 	st, err := fs.StatFile(param.Ctx, readPath)
 	if err != nil {
 		return err
@@ -3399,13 +3409,33 @@ func readDirEntries(param *tree.ExternParam, prefix, pattern string, last bool, 
 			if !matched {
 				continue
 			}
-			l.PushBack(path.Join(prefix, entry.Name))
+			name := path.Join(prefix, entry.Name)
+			l.PushBack(name)
 			if !entry.IsDir {
 				l2.PushBack(entry.Size)
+				if s3, ok := fs.(*fileservice.S3FS); ok && param.ParquetLoadIdentities != nil {
+					if id, ok := s3.ListedObjectIdentity(entry); ok {
+						param.ParquetLoadIdentities[name] = id
+					}
+				}
 			}
 		}
 	}
 	return nil
+}
+
+// ReadLoadDir collects identities only for this expansion. An incomplete
+// listing falls back to the existing per-file HEAD before any data read.
+func ReadLoadDir(param *tree.ExternParam) ([]string, []int64, error) {
+	if param.ScanType != tree.S3 || param.Format != tree.PARQUET {
+		return ReadDir(param)
+	}
+	param.ParquetLoadIdentities = make(map[string]fileservice.ObjectIdentity)
+	paths, sizes, err := ReadDir(param)
+	if err != nil || len(paths) != len(param.ParquetLoadIdentities) {
+		param.ParquetLoadIdentities = nil
+	}
+	return paths, sizes, err
 }
 
 // ReadDir support "etl:" and "/..." absolute path, NOT support relative path.
