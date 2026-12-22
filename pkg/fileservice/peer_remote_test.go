@@ -126,13 +126,13 @@ func TestVersionedRangeOpen(t *testing.T) {
 			var changed atomic.Bool
 			var heads, gets atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				tag, body := "first", "abcde"
+				tag, body, version := "generation,1", "abcde", "v1"
 				if changed.Load() {
-					tag, body = "second", "uvwxy"
+					tag, body, version = "second", "uvwxy", "v2"
 				}
 				w.Header().Set("Last-Modified", "Mon, 21 Dec 2026 00:00:00 GMT")
 				w.Header().Set("ETag", "\""+tag+"\"")
-				w.Header().Set("X-Amz-Version-Id", "v-"+tag)
+				w.Header().Set("X-Amz-Version-Id", version)
 				if r.URL.Query().Has("versionId") {
 					w.WriteHeader(http.StatusForbidden)
 					return

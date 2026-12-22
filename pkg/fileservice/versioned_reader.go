@@ -60,7 +60,7 @@ func (s *S3FS) versionedReader(ctx context.Context, path Path) (*versionedReader
 		return nil, err
 	}
 	id := res.identity
-	readID, err := id.forCurrentRead()
+	readID, err := s.currentReadIdentity(id)
 	if err != nil {
 		return nil, nil
 	}
