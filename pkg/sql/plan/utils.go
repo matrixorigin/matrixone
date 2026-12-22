@@ -364,6 +364,7 @@ func replaceColRefs(expr *plan.Expr, tag int32, projects []*plan.Expr) *plan.Exp
 	return expr
 }
 
+// Tag -1 matches by position, just like replaceColRefsForSet.
 func replaceColRefsIntroducesVolatile(expr *plan.Expr, tag int32, projects []*plan.Expr) bool {
 	switch exprImpl := expr.Expr.(type) {
 	case *plan.Expr_F:
@@ -374,7 +375,10 @@ func replaceColRefsIntroducesVolatile(expr *plan.Expr, tag int32, projects []*pl
 		}
 	case *plan.Expr_Col:
 		colRef := exprImpl.Col
-		return colRef.RelPos == tag && ContainsVolatileFunction(projects[colRef.ColPos])
+		if tag != -1 && colRef.RelPos != tag {
+			return false
+		}
+		return colRef.ColPos < 0 || int(colRef.ColPos) >= len(projects) || ContainsVolatileFunction(projects[colRef.ColPos])
 	case *plan.Expr_W:
 		if replaceColRefsIntroducesVolatile(exprImpl.W.WindowFunc, tag, projects) {
 			return true

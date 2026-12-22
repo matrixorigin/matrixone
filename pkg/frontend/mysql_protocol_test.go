@@ -5496,8 +5496,8 @@ func Test_appendResultSet4(t *testing.T) {
 					})
 					defer bhStub2.Reset()
 				case defines.MYSQL_TYPE_DECIMAL:
-					bhStub := gostub.Stub(&GetDecimal, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (string, error) {
-						return "", moerr.NewInternalError(context.TODO(), "invalid decimal slice")
+					bhStub := gostub.Stub(&AppendDecimal, func(dst []byte, slices *ColumnSlices, rowIdx uint64, colIdx uint64) ([]byte, error) {
+						return dst, moerr.NewInternalError(context.TODO(), "invalid decimal slice")
 					})
 					defer bhStub.Reset()
 				case defines.MYSQL_TYPE_UUID:
@@ -5700,8 +5700,8 @@ func Test_appendResultSet5(t *testing.T) {
 					})
 					defer bhStub2.Reset()
 				case defines.MYSQL_TYPE_DECIMAL:
-					bhStub := gostub.Stub(&GetDecimal, func(slices *ColumnSlices, rowIdx uint64, colIdx uint64) (string, error) {
-						return "", moerr.NewInternalError(context.TODO(), "invalid decimal slice")
+					bhStub := gostub.Stub(&AppendDecimal, func(dst []byte, slices *ColumnSlices, rowIdx uint64, colIdx uint64) ([]byte, error) {
+						return dst, moerr.NewInternalError(context.TODO(), "invalid decimal slice")
 					})
 					defer bhStub.Reset()
 				case defines.MYSQL_TYPE_UUID:

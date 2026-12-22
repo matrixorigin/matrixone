@@ -32,6 +32,13 @@ var (
 	Int320BatchGenHashStates        = wyhashInt320Batch
 )
 
+// Int64BatchHashExact reports whether Int64BatchHash gives different keys
+// different hashes. The CRC32 hashes keep the high 32 bits of a key and replace
+// the low 32 bits with a CRC of the key, which for the same high bits is an
+// invertible function of the low bits. A table of such hashes, as
+// Int64HashMap is, tells keys apart exactly.
+var Int64BatchHashExact = false
+
 // Hashing algorithm inspired by
 // wyhash: https://github.com/wangyi-fudan/wyhash
 
