@@ -270,7 +270,9 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 			remoteObjects["/bucket/"+name] = []byte(name)
 		}
 		var objectsMu sync.Mutex
+		var storageRequests atomic.Int64
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			storageRequests.Add(1)
 			objectsMu.Lock()
 			defer objectsMu.Unlock()
 			if r.Method == http.MethodDelete {
@@ -362,6 +364,37 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 			require.ErrorContains(t, err, "do not have privilege")
 			require.NoError(t, publicDB.QueryRow("select id from external_auth_control").Scan(&controlID))
 			require.Equal(t, 1, controlID)
+		})
+		t.Run("external table stage resolution error", func(t *testing.T) {
+			const table = dbName + ".external_stage_resolution"
+			mustExec(t, tenant, "create external table "+table+` (id int, label varchar(32))
+				infile{'filepath'='stage://sql_file_access_stage/external-auth.csv','format'='csv',
+				'write_file_pattern'='stage://sql_file_access_stage/external-auth_%U.csv'}
+				fields terminated by ','`)
+			defer mustExec(t, tenant, "drop table "+table)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			const read = "select id, label from " + table
+			before := storageRequests.Load()
+			var id int
+			var label string
+			require.NoError(t, tenant.QueryRowContext(ctx, read).Scan(&id, &label))
+			require.Equal(t, 7, id)
+			require.Equal(t, "seven", label)
+			require.Greater(t, storageRequests.Load(), before, "the enabled Stage must reach the mock storage")
+
+			// Reject a normal path at the resolver by disabling its backing Stage.
+			mustExec(t, tenant, "alter stage sql_file_access_stage set enable = false")
+			defer mustExec(t, tenant, "alter stage sql_file_access_stage set enable = true")
+			for _, stmt := range []string{read, "insert into " + table + " values (8, 'eight')"} {
+				before := storageRequests.Load()
+				_, err := tenant.ExecContext(ctx, stmt)
+				var clientErr *mysql.MySQLError
+				require.ErrorAs(t, err, &clientErr, stmt)
+				require.Equal(t, "invalid configuration: stage sql_file_access_stage is disabled", clientErr.Message, stmt)
+				require.Equal(t, before, storageRequests.Load(), "statement contacted storage: %s", stmt)
+			}
 		})
 		if !t.Run("async source admission and local TEXT CDC", func(t *testing.T) {
 			testAsyncDatalinkSourceAdmission(t, c, admin, server.URL, dir)
