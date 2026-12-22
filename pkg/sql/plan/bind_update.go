@@ -91,6 +91,61 @@ func (builder *QueryBuilder) makeUpdatedClusterByExpr(
 	return BindFuncExprImplByPlanExpr(builder.GetContext(), "serial_full", args)
 }
 
+// Use column order, null-safe equality and already cast values. Re-evaluating
+// SET expressions here would give volatile assignments a second value.
+func (builder *QueryBuilder) updateChangeWeight(table *TableDef, alias string, source *plan.Node,
+	tag int32, oldCols, newCols map[string]int32) (*Expr, error) {
+	ctx := builder.GetContext()
+	var same *Expr
+	for _, col := range table.Cols {
+		key := alias + "." + col.Name
+		old, existed := oldCols[key]
+		next, assigned := newCols[key]
+		if !assigned || !existed || old == next || col.Hidden {
+			continue
+		}
+		args := []*Expr{GetColExpr(source.ProjectList[old].Typ, tag, old),
+			GetColExpr(source.ProjectList[next].Typ, tag, next)}
+		switch types.T(col.Typ.Id) {
+		case types.T_geometry, types.T_geometry32:
+			// SQL equality does not accept geometry. Compare the stored
+			// bytes without changing the value or losing SQL NULL.
+			for i, arg := range args {
+				raw, err := appendCastBeforeExpr(ctx, arg, makeSimplePlan2Type(types.T_blob))
+				if err != nil {
+					return nil, err
+				}
+				args[i] = raw
+			}
+		case types.T_char:
+			for i, arg := range args {
+				trimmed, err := BindFuncExprImplByPlanExpr(ctx, "rtrim", []*Expr{arg})
+				if err != nil {
+					return nil, err
+				}
+				args[i] = trimmed
+			}
+		}
+		equal, err := BindFuncExprImplByPlanExpr(ctx, "<=>", args)
+		if err != nil {
+			return nil, err
+		}
+		if same == nil {
+			same = equal
+		} else {
+			same, err = BindFuncExprImplByPlanExpr(ctx, "and", []*Expr{same, equal})
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if same == nil {
+		return nil, nil
+	}
+	return BindFuncExprImplByPlanExpr(ctx, "if", []*Expr{same,
+		makePlan2Uint64ConstExprWithType(0), makePlan2Uint64ConstExprWithType(1)})
+}
+
 // Check a new physical key while excluding the row whose old key is deleted.
 func (builder *QueryBuilder) appendUpdatedPrimaryKeyDedup(
 	bindCtx *BindContext, tableDef *TableDef, objRef *ObjectRef, input int32,
@@ -679,7 +734,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 				}
 				idxTableNodeID := builder.appendNode(idxScanNode, bindCtx)
 
-				prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+				prefixLengths, err := indexPartTransforms(idxDef)
 				if err != nil {
 					return 0, err
 				}
@@ -726,7 +781,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 					newProjNode.ProjectList = append(newProjNode.ProjectList, newUkExpr)
 				} else {
 					partName := catalog.ResolveAlias(idxDef.Parts[0])
-					if prefixLengths[partName] > 0 {
+					if prefixLengths[partName] != 0 {
 						oldColName2Idx[idxTableDef.Name+"."+catalog.IndexTableIndexColName] = int32(len(newProjNode.ProjectList))
 						oldPartPos, ok := oldColName2Idx[alias+"."+partName]
 						if !ok {
@@ -880,7 +935,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 			} else {
 				args := make([]*plan.Expr, len(idxDef.Parts))
 
-				prefixLengths, err = catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+				prefixLengths, err = indexPartTransforms(idxDef)
 				if err != nil {
 					return 0, err
 				}
@@ -1133,7 +1188,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 			newIdx := oldIdx
 
 			idxDef := tableDef.Indexes[j]
-			prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+			prefixLengths, err := indexPartTransforms(idxDef)
 			if err != nil {
 				return 0, err
 			}
@@ -1245,6 +1300,25 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 		}
 	}
 
+	// Count final stored images before the writer fans out to indexes or S3.
+	// RETURNING owns a matched-row spool whose cardinality must not change.
+	var changeCount *plan.UpdateCountCtx
+	client, ok := builder.compCtx.(interface{ ClientUpdateCounts() bool })
+	// CDC and task leases issue conditional no-op writes over ordinary SQL
+	// connections and use the matched count to check ownership.
+	if ok && client.ClientUpdateCounts() && !stmt.HasReturning() && len(dmlCtx.tableDefs) == 1 &&
+		!strings.EqualFold(dmlCtx.objRefs[0].GetSchemaName(), catalog.MO_CATALOG) &&
+		!strings.EqualFold(dmlCtx.objRefs[0].GetSchemaName(), catalog.MOTaskDB) {
+		weight, err := builder.updateChangeWeight(dmlCtx.tableDefs[0], dmlCtx.aliases[0],
+			selectNode, selectNodeTag, oldColName2Idx, newColName2Idx)
+		if err != nil {
+			return 0, err
+		}
+		if weight != nil {
+			changeCount = &plan.UpdateCountCtx{Column: int32(len(finalProjList))}
+			finalProjList = append(finalProjList, weight)
+		}
+	}
 	finalProjNode.ProjectList = finalProjList
 
 	// Synchronous irregular indexes share the exact final row image with the
@@ -1260,11 +1334,12 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 		// index lock before the final row image is fanned out. Preserve the complete
 		// image because the shared sink and RETURNING consume it positionally.
 		lastNodeID = builder.appendNode(&plan.Node{
-			NodeType:    plan.Node_LOCK_OP,
-			Children:    []int32{lastNodeID},
-			TableDef:    dmlCtx.tableDefs[0],
-			BindingTags: []int32{finalProjTag},
-			LockTargets: lockTargets,
+			NodeType:       plan.Node_LOCK_OP,
+			Children:       []int32{lastNodeID},
+			TableDef:       dmlCtx.tableDefs[0],
+			BindingTags:    []int32{finalProjTag},
+			LockTargets:    lockTargets,
+			UpdateCountCtx: changeCount,
 		}, bindCtx)
 		if builder.preserveLockProjection == nil {
 			builder.preserveLockProjection = make(map[int32]struct{})
@@ -1284,6 +1359,15 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 		if err != nil {
 			return 0, err
 		}
+		if changeCount != nil {
+			// The maintenance branches are added after pruning and address
+			// the locked image positionally. Keep the same column layout at
+			// the shared sink, including the trailing change marker.
+			if builder.preserveSinkProjection == nil {
+				builder.preserveSinkProjection = make(map[int32]struct{})
+			}
+			builder.preserveSinkProjection[builder.qry.Steps[builder.irregularMaintSourceStep]] = struct{}{}
+		}
 		hasInlineIrregularMaintenance = true
 		// Multi-target UPDATE is routed to the legacy planner before this point,
 		// so at most one target can require inline irregular maintenance here.
@@ -1298,12 +1382,19 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 
 	if !hasInlineIrregularMaintenance {
 		lastNodeID = builder.appendNode(&plan.Node{
-			NodeType:    plan.Node_LOCK_OP,
-			Children:    []int32{lastNodeID},
-			TableDef:    dmlCtx.tableDefs[0],
-			BindingTags: []int32{builder.genNewBindTag()},
-			LockTargets: lockTargets,
+			NodeType:       plan.Node_LOCK_OP,
+			Children:       []int32{lastNodeID},
+			TableDef:       dmlCtx.tableDefs[0],
+			BindingTags:    []int32{builder.genNewBindTag()},
+			LockTargets:    lockTargets,
+			UpdateCountCtx: changeCount,
 		}, bindCtx)
+		if changeCount != nil {
+			if builder.preserveLockProjection == nil {
+				builder.preserveLockProjection = make(map[int32]struct{})
+			}
+			builder.preserveLockProjection[lastNodeID] = struct{}{}
+		}
 	}
 	reCheckifNeedLockWholeTable(builder)
 
