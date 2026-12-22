@@ -256,6 +256,10 @@ type Scope struct {
 	// execution-local state and must be cleared before scope reuse.
 	resourceExecutedLocally bool
 
+	// buildFailed is set by MergeRun when a join build of the scope failed, or
+	// one below a pre-scope that it reads.
+	buildFailed bool
+
 	RemoteReceivRegInfos []RemoteReceivRegInfo
 }
 
