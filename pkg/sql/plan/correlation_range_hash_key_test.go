@@ -30,13 +30,14 @@ import (
 func TestRangeReaggregationHashesOnRowID(t *testing.T) {
 	const scalar = `(SELECT COUNT(*) FROM REGION r WHERE r.R_REGIONKEY <= d.N_REGIONKEY)`
 	for _, tc := range []struct {
-		name, sql string
-		keepsPK   bool
+		name, sql  string
+		keepsPK    bool
+		aggregates int
 	}{
-		{"table", `SELECT SUM(LENGTH(d.N_COMMENT) + ` + scalar + `) FROM NATION d`, true},
-		{"CTE", `WITH d AS (SELECT * FROM NATION) SELECT SUM(LENGTH(d.N_COMMENT) + ` + scalar + `) FROM d`, false},
+		{"table", `SELECT SUM(LENGTH(d.N_COMMENT) + ` + scalar + `) FROM NATION d`, true, 1},
+		{"CTE", `WITH d AS (SELECT * FROM NATION) SELECT SUM(LENGTH(d.N_COMMENT) + ` + scalar + `) FROM d`, false, 1},
 		{"two subqueries over a CTE", `WITH d AS (SELECT * FROM NATION) SELECT SUM(LENGTH(d.N_COMMENT) + LENGTH(d.N_NAME)), SUM(` + scalar + `) FROM d WHERE 0 < ` +
-			`(SELECT COUNT(*) FROM REGION r WHERE r.R_REGIONKEY < d.N_NATIONKEY)`, false},
+			`(SELECT COUNT(*) FROM REGION r WHERE r.R_REGIONKEY < d.N_NATIONKEY)`, false, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
@@ -65,7 +66,7 @@ func TestRangeReaggregationHashesOnRowID(t *testing.T) {
 				key := n.GroupBy[n.GroupByHashKey[0]].GetCol()
 				require.True(t, key != nil && hasRowIDName(key.Name), "aggregate %d hashes on %v", n.NodeId, n.GroupBy[n.GroupByHashKey[0]])
 			}
-			require.NotZero(t, grouped, "no aggregate groups by the row ID")
+			require.Equal(t, tc.aggregates, grouped, "aggregates that group by the row ID")
 		})
 	}
 }
