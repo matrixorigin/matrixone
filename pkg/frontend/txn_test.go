@@ -39,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
@@ -458,6 +459,50 @@ func newMockErrSession4(t *testing.T, ctx context.Context, ctrl *gomock.Controll
 	ses.txnHandler.storage = eng
 
 	return ses
+}
+
+func TestSessionReadOnlyProbeTransaction(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	ses := newMockErrSession4(t, ctx, gomock.NewController(t),
+		func(context.Context, timestamp.Timestamp, ...TxnOption) (client.TxnOperator, error) {
+			return newTestTxnOp(), nil
+		})
+	defer ses.Close()
+	handler := ses.GetTxnHandler()
+	for _, tc := range []struct {
+		sql   string
+		probe bool
+	}{
+		{"SELECT @@session.transaction_read_only", true},
+		{"select @@tx_read_only", true},
+		{"select @@global.transaction_read_only", false},
+		{"select @transaction_read_only", false},
+		{"select @@session.transaction_read_only from t", false},
+		{"select @@session.transaction_read_only where exists (select 1 from t)", false},
+		{"select @@session.transaction_read_only, nextval('s')", false},
+		{"select @@session.transaction_read_only into @v", false},
+		{"select @@session.transaction_read_only for update", false},
+		{"select 1", false},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(ctx, tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			ec := &ExecCtx{
+				reqCtx: ctx, ses: ses, stmt: stmt, effectiveTxnStatement: stmt,
+				txnOpt: FeTxnOption{activeTxnAtStartKnown: true},
+			}
+			require.NoError(t, handler.setNextTxnIsolation(ctx, txn.TxnIsolation_SI, false))
+			require.NoError(t, handler.Create(ec))
+			require.NoError(t, handler.Commit(ec))
+			active := handler.InActiveTxn()
+			_, pending := handler.nextTxnIsolationSnapshot()
+			ec.txnOpt.byRollback = true
+			require.NoError(t, handler.Rollback(ec))
+			require.Equal(t, !tc.probe, active)
+			require.Equal(t, tc.probe, pending)
+		})
+	}
 }
 
 func Test_rollbackStatement(t *testing.T) {
