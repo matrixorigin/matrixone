@@ -126,6 +126,28 @@ func TestStatementFenceIntegration(t *testing.T) {
 		require.NoError(t, merge(ctx, row, eof))
 		count(t, row, 1)
 	})
+	t.Run("canceled first waiter then retry", func(t *testing.T) {
+		row := newRow(t, uuid.NewString())
+		tx := hold(t, row)
+		waitCtx, cancelWait := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() { done <- merge(waitCtx, row, eof) }()
+		awaitBlocked(t, row, done)
+		cancelWait()
+		require.Error(t, <-done)
+
+		// The failed first acquisition had no successful lock-table binding.
+		// Its rollback must still remove the waiter and LockService transaction.
+		tableID := strconv.FormatUint((1<<62)+256+uint64(statementFenceShard(row[0])), 10)
+		var waiters int
+		require.NoError(t, db.QueryRowContext(ctx,
+			"SELECT count(*) FROM mo_locks() WHERE table_id = ? AND lock_wait <> ''", tableID).Scan(&waiters))
+		require.Zero(t, waiters)
+
+		require.NoError(t, tx.Commit())
+		require.NoError(t, merge(ctx, row, eof))
+		count(t, row, 1)
+	})
 	t.Run("lost commit response", func(t *testing.T) {
 		row := newRow(t, uuid.NewString())
 		cfg, err := mysql.ParseDSN(dsn)
