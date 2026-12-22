@@ -951,3 +951,48 @@ func TestReplacementMergePanicOwnershipAndReset(t *testing.T) {
 		})
 	}
 }
+
+func TestSortedSpillFitsOnePayload(t *testing.T) {
+	// The staged TEXT fits, but a second copy for merge output would not.
+	mp, err := mpool.NewMPool("single-sorted-spill", 3*mpool.MB, mpool.NoFixed)
+	require.NoError(t, err)
+	defer mpool.DeleteMPool(mp)
+	attrs := []string{"id", "body"}
+	typs := []types.Type{types.T_int32.ToType(), types.T_text.ToType()}
+	input := batch.NewWithSchema(false, attrs, typs)
+	src := testutil.NewProc(t).Mp()
+	defer input.Clean(src)
+	payload := make([]byte, 2*mpool.MB)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	require.NoError(t, vector.AppendFixed(input.Vecs[0], int32(2), false, src))
+	require.NoError(t, vector.AppendBytes(input.Vecs[1], payload, false, src))
+	require.NoError(t, vector.AppendFixed(input.Vecs[0], int32(1), false, src))
+	require.NoError(t, vector.AppendBytes(input.Vecs[1], []byte("first"), false, src))
+	input.SetRowCount(2)
+
+	fs, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	seq := []uint16{0, 1}
+	s := NewSinker(0, attrs, typs, NewFSinkerImplFactory(seq, 0, true, false, 0),
+		mp, fs, WithOffHeap(), WithBufferBytes(3*mpool.MB), WithMemorySizeThreshold(1))
+	defer func() {
+		require.NoError(t, s.Close())
+		require.Zero(t, mp.CurrNB())
+	}()
+	ctx := context.Background()
+	require.NoError(t, s.Write(ctx, input))
+	require.NoError(t, s.Sync(ctx))
+	stats, tail := s.GetResult()
+	require.Empty(t, tail)
+	require.Len(t, stats, 1)
+	reader, err := NewObjectReader(fs, stats[0].ObjectLocation())
+	require.NoError(t, err)
+	got, release, err := reader.LoadColumns(ctx, seq, typs, 0, src)
+	require.NoError(t, err)
+	defer release()
+	require.Equal(t, []int32{1, 2}, vector.MustFixedColNoTypeCheck[int32](got.Vecs[0]))
+	require.Equal(t, "first", got.Vecs[1].GetStringAt(0))
+	require.Equal(t, payload, got.Vecs[1].GetBytesAt(1))
+}
