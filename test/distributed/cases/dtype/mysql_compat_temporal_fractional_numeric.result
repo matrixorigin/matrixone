@@ -1,0 +1,252 @@
+set @meow_32610_saved_sql_mode = @@session.sql_mode;
+set sql_mode = 'STRICT_TRANS_TABLES';
+drop database if exists meow_32610_32672;
+create database meow_32610_32672;
+use meow_32610_32672;
+create table src (a decimal(20,6));
+insert into src values (101010.999999);
+create table tgt (t3 time(3), t0 time);
+insert into tgt (t0) values (235959.5);
+select cast(101010.999999 as time(3)) as explicit_decimal_control;
+➤ explicit_decimal_control[92,14,0]  𝄀
+10:10:11
+select time(101010.999999) as function_decimal_control;
+➤ function_decimal_control[92,17,0]  𝄀
+10:10:10.999999000
+create table tgt2 (a decimal(20,6), t3 time(3), t0 time);
+insert into tgt2 (a) values (101010.999999);
+update tgt2 set t3 = a, t0 = a;
+insert into tgt (t0) select a from src;
+select a, t3, t0 from tgt2;
+➤ a[3,20,6]  ¦  t3[92,14,0]  ¦  t0[92,10,0]  𝄀
+101010.999999  ¦  10:10:11  ¦  10:10:11
+select t3, t0 from tgt order by t0;
+➤ t3[92,14,0]  ¦  t0[92,10,0]  𝄀
+null  ¦  10:10:11  𝄀
+null  ¦  24:00:00
+create table src_d (a double);
+insert into src_d values (101010.999999);
+create table tgt_d (t3 time(3), t0 time);
+create table tgt2_d (a double, t3 time(3), t0 time);
+insert into tgt2_d (a) values (101010.999999);
+update tgt2_d set t3 = a, t0 = a;
+insert into tgt_d (t0) select a from src_d;
+select a, t3, t0 from tgt2_d;
+➤ a[8,53,31]  ¦  t3[92,14,0]  ¦  t0[92,10,0]  𝄀
+101010.999999  ¦  10:10:11  ¦  10:10:11
+select t3, t0 from tgt_d;
+➤ t3[92,14,0]  ¦  t0[92,10,0]  𝄀
+null  ¦  10:10:11
+create table precision_dec (
+id int, a decimal(20,6),
+t0 time(0), t1 time(1), t2 time(2), t3 time(3),
+t4 time(4), t5 time(5), t6 time(6)
+);
+insert into precision_dec (id, a) values
+(1, 101010.999999), (2, -101010.999999), (3, null);
+update precision_dec set t0=a, t1=a, t2=a, t3=a, t4=a, t5=a, t6=a;
+select id, a, t0, t1, t2, t3, t4, t5, t6 from precision_dec order by id;
+➤ id[4,32,0]  ¦  a[3,20,6]  ¦  t0[92,10,0]  ¦  t1[92,12,0]  ¦  t2[92,13,0]  ¦  t3[92,14,0]  ¦  t4[92,15,0]  ¦  t5[92,16,0]  ¦  t6[92,17,0]  𝄀
+1  ¦  101010.999999  ¦  10:10:11  ¦  10:10:11  ¦  10:10:11  ¦  10:10:11  ¦  10:10:11  ¦  10:10:11  ¦  10:10:10.999999000  𝄀
+2  ¦  -101010.999999  ¦  -10:10:11  ¦  -10:10:11  ¦  -10:10:11  ¦  -10:10:11  ¦  -10:10:11  ¦  -10:10:11  ¦  -10:10:10.999999000  𝄀
+3  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null
+create table precision_dec_insert (
+id int, a decimal(20,6),
+t0 time(0), t1 time(1), t2 time(2), t3 time(3),
+t4 time(4), t5 time(5), t6 time(6)
+);
+insert into precision_dec_insert select id, a, a, a, a, a, a, a, a from precision_dec;
+select id, a, t0, t1, t2, t3, t4, t5, t6 from precision_dec_insert order by id;
+➤ id[4,32,0]  ¦  a[3,20,6]  ¦  t0[92,10,0]  ¦  t1[92,12,0]  ¦  t2[92,13,0]  ¦  t3[92,14,0]  ¦  t4[92,15,0]  ¦  t5[92,16,0]  ¦  t6[92,17,0]  𝄀
+1  ¦  101010.999999  ¦  10:10:11  ¦  10:10:11  ¦  10:10:11  ¦  10:10:11  ¦  10:10:11  ¦  10:10:11  ¦  10:10:10.999999000  𝄀
+2  ¦  -101010.999999  ¦  -10:10:11  ¦  -10:10:11  ¦  -10:10:11  ¦  -10:10:11  ¦  -10:10:11  ¦  -10:10:11  ¦  -10:10:10.999999000  𝄀
+3  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null
+create table precision_double (
+id int, a double,
+t0 time(0), t1 time(1), t2 time(2), t3 time(3),
+t4 time(4), t5 time(5), t6 time(6)
+);
+insert into precision_double (id, a) values
+(1, 101010.999999), (2, -101010.999999), (3, null);
+update precision_double set t0=a, t1=a, t2=a, t3=a, t4=a, t5=a, t6=a;
+select id, a, t0, t1, t2, t3, t4, t5, t6 from precision_double order by id;
+➤ id[4,32,0]  ¦  a[8,53,31]  ¦  t0[92,10,0]  ¦  t1[92,12,0]  ¦  t2[92,13,0]  ¦  t3[92,14,0]  ¦  t4[92,15,0]  ¦  t5[92,16,0]  ¦  t6[92,17,0]  𝄀
+1  ¦  101010.999999  ¦  10:10:11  ¦  10:10:11  ¦  10:10:11  ¦  10:10:11  ¦  10:10:11  ¦  10:10:11  ¦  10:10:10.999999000  𝄀
+2  ¦  -101010.999999  ¦  -10:10:11  ¦  -10:10:11  ¦  -10:10:11  ¦  -10:10:11  ¦  -10:10:11  ¦  -10:10:11  ¦  -10:10:10.999999000  𝄀
+3  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null
+create table precision_double_insert (
+id int, a double,
+t0 time(0), t1 time(1), t2 time(2), t3 time(3),
+t4 time(4), t5 time(5), t6 time(6)
+);
+insert into precision_double_insert select id, a, a, a, a, a, a, a, a from precision_double;
+select id, a, t0, t1, t2, t3, t4, t5, t6 from precision_double_insert order by id;
+➤ id[4,32,0]  ¦  a[8,53,31]  ¦  t0[92,10,0]  ¦  t1[92,12,0]  ¦  t2[92,13,0]  ¦  t3[92,14,0]  ¦  t4[92,15,0]  ¦  t5[92,16,0]  ¦  t6[92,17,0]  𝄀
+1  ¦  101010.999999  ¦  10:10:11  ¦  10:10:11  ¦  10:10:11  ¦  10:10:11  ¦  10:10:11  ¦  10:10:11  ¦  10:10:10.999999000  𝄀
+2  ¦  -101010.999999  ¦  -10:10:11  ¦  -10:10:11  ¦  -10:10:11  ¦  -10:10:11  ¦  -10:10:11  ¦  -10:10:11  ¦  -10:10:10.999999000  𝄀
+3  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null
+prepare meow_update_dec from 'update precision_dec set t3=a where id=1';
+execute meow_update_dec;
+deallocate prepare meow_update_dec;
+prepare meow_update_double from 'update precision_double set t3=a where id=1';
+execute meow_update_double;
+deallocate prepare meow_update_double;
+create table assignment_controls (id int, i bigint, d decimal(12,6), ti time(6), td time(6));
+insert into assignment_controls (id, i, d) values
+(1, 101010, 101010.999999), (2, -101010, -101010.999999), (3, null, null);
+update assignment_controls set ti=i, td=d;
+select id, ti, td from assignment_controls order by id;
+➤ id[4,32,0]  ¦  ti[92,17,0]  ¦  td[92,17,0]  𝄀
+1  ¦  10:10:10  ¦  10:10:10.999999000  𝄀
+2  ¦  -10:10:10  ¦  -10:10:10.999999000  𝄀
+3  ¦  null  ¦  null
+select id, t3 from precision_dec where id=1;
+➤ id[4,32,0]  ¦  t3[92,14,0]  𝄀
+1  ¦  10:10:11
+select id, t3 from precision_double where id=1;
+➤ id[4,32,0]  ¦  t3[92,14,0]  𝄀
+1  ¦  10:10:11
+create table invalid_dec (id int, a decimal(20,6), t time(6));
+insert into invalid_dec (id, a) values (1, 101010.999999), (2, 8385960), (3, -101010.999999);
+update invalid_dec set t=a;
+invalid input: invalid time value 8385960.000000
+select id, a, t from invalid_dec order by id;
+➤ id[4,32,0]  ¦  a[3,20,6]  ¦  t[92,17,0]  𝄀
+1  ¦  101010.999999  ¦  null  𝄀
+2  ¦  8385960.000000  ¦  null  𝄀
+3  ¦  -101010.999999  ¦  null
+create table invalid_dec_target (t time(6));
+insert into invalid_dec_target values ('00:00:01');
+insert into invalid_dec_target select a from invalid_dec order by id;
+invalid input: invalid time value 8385960.000000
+select t from invalid_dec_target;
+➤ t[92,17,0]  𝄀
+00:00:01
+create table invalid_double (id int, a double, t time(6));
+insert into invalid_double (id, a) values (1, 101010.999999), (2, 8385960), (3, -101010.999999);
+update invalid_double set t=a;
+invalid input: invalid time value 8385960
+select id, a, t from invalid_double order by id;
+➤ id[4,32,0]  ¦  a[8,53,31]  ¦  t[92,17,0]  𝄀
+1  ¦  101010.999999  ¦  null  𝄀
+2  ¦  8385960.0  ¦  null  𝄀
+3  ¦  -101010.999999  ¦  null
+create table invalid_double_target (t time(6));
+insert into invalid_double_target values ('00:00:01');
+insert into invalid_double_target select a from invalid_double order by id;
+invalid input: invalid time value 8385960
+select t from invalid_double_target;
+➤ t[92,17,0]  𝄀
+00:00:01
+create table boundary_dec (a decimal(20,6), t5 time(5), t6 time(6));
+insert into boundary_dec (a) values (8385959.000000);
+update boundary_dec set t6=a;
+update boundary_dec set a=8385959.999999;
+update boundary_dec set t5=a, t6=a;
+invalid input: invalid time value 8385960.00000
+select a, t5, t6 from boundary_dec;
+➤ a[3,20,6]  ¦  t5[92,16,0]  ¦  t6[92,17,0]  𝄀
+8385959.999999  ¦  null  ¦  838:59:59
+create table boundary_double (a double, t5 time(5), t6 time(6));
+insert into boundary_double (a) values (8385959.000000);
+update boundary_double set t6=a;
+update boundary_double set a=8385959.999999;
+update boundary_double set t5=a, t6=a;
+Data truncation: data out of range: data type time, value '839:00:00.00000'
+select a, t5, t6 from boundary_double;
+➤ a[8,53,31]  ¦  t5[92,16,0]  ¦  t6[92,17,0]  𝄀
+8385959.999999  ¦  null  ¦  838:59:59
+create table cmp_time (a time(6));
+insert into cmp_time values ('11:22:33'), ('11:22:33.123'),
+('-11:22:33'), ('-11:22:33.123456');
+create table cmp_double (b double);
+insert into cmp_double values (112233.123), (-112233.123456);
+create table cmp_decimal (c decimal(20,6));
+insert into cmp_decimal values (112233.123000), (-112233.123456);
+select * from cmp_time, cmp_double where a=b order by a, b;
+➤ a[92,17,0]  ¦  b[8,53,31]  𝄀
+-11:22:33.123456000  ¦  -112233.123456  𝄀
+11:22:33.123000000  ¦  112233.123
+select * from cmp_time, cmp_double where b=a order by a, b;
+➤ a[92,17,0]  ¦  b[8,53,31]  𝄀
+-11:22:33.123456000  ¦  -112233.123456  𝄀
+11:22:33.123000000  ¦  112233.123
+select * from cmp_time join cmp_double on a=b order by a, b;
+➤ a[92,17,0]  ¦  b[8,53,31]  𝄀
+-11:22:33.123456000  ¦  -112233.123456  𝄀
+11:22:33.123000000  ¦  112233.123
+select * from cmp_time join cmp_double on b=a order by a, b;
+➤ a[92,17,0]  ¦  b[8,53,31]  𝄀
+-11:22:33.123456000  ¦  -112233.123456  𝄀
+11:22:33.123000000  ¦  112233.123
+select a from cmp_time where a=112233.123 order by a;
+➤ a[92,17,0]  𝄀
+11:22:33.123000000
+select a from cmp_time where -112233.123456=a order by a;
+➤ a[92,17,0]  𝄀
+-11:22:33.123456000
+prepare meow_compare from 'select * from cmp_time, cmp_double where a=b order by a, b';
+execute meow_compare;
+➤ a[92,17,0]  ¦  b[8,53,31]  𝄀
+-11:22:33.123456000  ¦  -112233.123456  𝄀
+11:22:33.123000000  ¦  112233.123
+deallocate prepare meow_compare;
+select sum(case when a=b then 1 else 0 end) as eq,
+sum(case when a<=>b then 1 else 0 end) as nullsafe_eq,
+sum(case when a!=b then 1 else 0 end) as ne,
+sum(case when a<b then 1 else 0 end) as lt,
+sum(case when a<=b then 1 else 0 end) as le,
+sum(case when a>b then 1 else 0 end) as gt,
+sum(case when a>=b then 1 else 0 end) as ge
+from cmp_time, cmp_double;
+➤ eq[3,38,0]  ¦  nullsafe_eq[3,38,0]  ¦  ne[3,38,0]  ¦  lt[3,38,0]  ¦  le[3,38,0]  ¦  gt[3,38,0]  ¦  ge[3,38,0]  𝄀
+2  ¦  2  ¦  6  ¦  3  ¦  5  ¦  3  ¦  5
+create table cmp_near (b double);
+insert into cmp_near values (112233.123001), (112233.1230001),
+(-112233.123455), (112234), (112233.122999);
+select count(*) as near_miss_matches from cmp_time, cmp_near where a=b;
+➤ near_miss_matches[-5,64,0]  𝄀
+0
+select * from cmp_time, cmp_decimal where a=c order by a, c;
+➤ a[92,17,0]  ¦  c[3,20,6]  𝄀
+-11:22:33.123456000  ¦  -112233.123456  𝄀
+11:22:33.123000000  ¦  112233.123000
+select * from cmp_time, cmp_decimal where c=a order by a, c;
+➤ a[92,17,0]  ¦  c[3,20,6]  𝄀
+-11:22:33.123456000  ¦  -112233.123456  𝄀
+11:22:33.123000000  ¦  112233.123000
+create table cmp_null_time (a time(6));
+insert into cmp_null_time values (null), ('11:22:33.123');
+create table cmp_null_double (b double);
+insert into cmp_null_double values (null), (112233.123);
+select a, b, a=b as eq, a<=>b as nullsafe_eq, a!=b as ne,
+a<b as lt, a<=b as le, a>b as gt, a>=b as ge
+from cmp_null_time, cmp_null_double order by a, b;
+➤ a[92,17,0]  ¦  b[8,53,31]  ¦  eq[-6,8,0]  ¦  nullsafe_eq[-6,8,0]  ¦  ne[-6,8,0]  ¦  lt[-6,8,0]  ¦  le[-6,8,0]  ¦  gt[-6,8,0]  ¦  ge[-6,8,0]  𝄀
+null  ¦  null  ¦  null  ¦  1  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+null  ¦  112233.123  ¦  null  ¦  0  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+11:22:33.123000000  ¦  null  ¦  null  ¦  0  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+11:22:33.123000000  ¦  112233.123  ¦  1  ¦  1  ¦  0  ¦  0  ¦  1  ¦  0  ¦  1
+select a from cmp_time order by a;
+➤ a[92,17,0]  𝄀
+-11:22:33.123456000  𝄀
+-11:22:33  𝄀
+11:22:33  𝄀
+11:22:33.123000000
+select b from cmp_double order by b;
+➤ b[8,53,31]  𝄀
+-112233.123456  𝄀
+112233.123
+select count(*) as time_rows from cmp_time;
+➤ time_rows[-5,64,0]  𝄀
+4
+select count(*) as double_rows from cmp_double;
+➤ double_rows[-5,64,0]  𝄀
+2
+use mysql;
+drop database meow_32610_32672;
+set sql_mode = @meow_32610_saved_sql_mode;
+select count(*) as leftover_database from information_schema.schemata
+where schema_name = 'meow_32610_32672';
+➤ leftover_database[-5,64,0]  𝄀
+0

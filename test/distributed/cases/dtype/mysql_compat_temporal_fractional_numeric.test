@@ -1,0 +1,176 @@
+-- @bvt:parallel
+
+-- MySQL type_temporal_fractional: numeric columns assigned to TIME (#32610)
+-- and TIME/DOUBLE relational comparison (#32672).
+set @meow_32610_saved_sql_mode = @@session.sql_mode;
+set sql_mode = 'STRICT_TRANS_TABLES';
+drop database if exists meow_32610_32672;
+create database meow_32610_32672;
+use meow_32610_32672;
+
+-- Original DECIMAL(20,6) UPDATE and INSERT SELECT, with working controls.
+create table src (a decimal(20,6));
+insert into src values (101010.999999);
+create table tgt (t3 time(3), t0 time);
+insert into tgt (t0) values (235959.5);
+select cast(101010.999999 as time(3)) as explicit_decimal_control;
+select time(101010.999999) as function_decimal_control;
+create table tgt2 (a decimal(20,6), t3 time(3), t0 time);
+insert into tgt2 (a) values (101010.999999);
+update tgt2 set t3 = a, t0 = a;
+insert into tgt (t0) select a from src;
+select a, t3, t0 from tgt2;
+select t3, t0 from tgt order by t0;
+
+-- Original DOUBLE UPDATE and INSERT SELECT.
+create table src_d (a double);
+insert into src_d values (101010.999999);
+create table tgt_d (t3 time(3), t0 time);
+create table tgt2_d (a double, t3 time(3), t0 time);
+insert into tgt2_d (a) values (101010.999999);
+update tgt2_d set t3 = a, t0 = a;
+insert into tgt_d (t0) select a from src_d;
+select a, t3, t0 from tgt2_d;
+select t3, t0 from tgt_d;
+
+-- Every TIME precision, carry, negative values and SQL NULL for both sources.
+create table precision_dec (
+    id int, a decimal(20,6),
+    t0 time(0), t1 time(1), t2 time(2), t3 time(3),
+    t4 time(4), t5 time(5), t6 time(6)
+);
+insert into precision_dec (id, a) values
+    (1, 101010.999999), (2, -101010.999999), (3, null);
+update precision_dec set t0=a, t1=a, t2=a, t3=a, t4=a, t5=a, t6=a;
+select id, a, t0, t1, t2, t3, t4, t5, t6 from precision_dec order by id;
+create table precision_dec_insert (
+    id int, a decimal(20,6),
+    t0 time(0), t1 time(1), t2 time(2), t3 time(3),
+    t4 time(4), t5 time(5), t6 time(6)
+);
+insert into precision_dec_insert select id, a, a, a, a, a, a, a, a from precision_dec;
+select id, a, t0, t1, t2, t3, t4, t5, t6 from precision_dec_insert order by id;
+
+create table precision_double (
+    id int, a double,
+    t0 time(0), t1 time(1), t2 time(2), t3 time(3),
+    t4 time(4), t5 time(5), t6 time(6)
+);
+insert into precision_double (id, a) values
+    (1, 101010.999999), (2, -101010.999999), (3, null);
+update precision_double set t0=a, t1=a, t2=a, t3=a, t4=a, t5=a, t6=a;
+select id, a, t0, t1, t2, t3, t4, t5, t6 from precision_double order by id;
+create table precision_double_insert (
+    id int, a double,
+    t0 time(0), t1 time(1), t2 time(2), t3 time(3),
+    t4 time(4), t5 time(5), t6 time(6)
+);
+insert into precision_double_insert select id, a, a, a, a, a, a, a, a from precision_double;
+select id, a, t0, t1, t2, t3, t4, t5, t6 from precision_double_insert order by id;
+
+-- Prepared assignment and established integer/DECIMAL64 assignment controls.
+prepare meow_update_dec from 'update precision_dec set t3=a where id=1';
+execute meow_update_dec;
+deallocate prepare meow_update_dec;
+prepare meow_update_double from 'update precision_double set t3=a where id=1';
+execute meow_update_double;
+deallocate prepare meow_update_double;
+create table assignment_controls (id int, i bigint, d decimal(12,6), ti time(6), td time(6));
+insert into assignment_controls (id, i, d) values
+    (1, 101010, 101010.999999), (2, -101010, -101010.999999), (3, null, null);
+update assignment_controls set ti=i, td=d;
+select id, ti, td from assignment_controls order by id;
+select id, t3 from precision_dec where id=1;
+select id, t3 from precision_double where id=1;
+
+-- Strict errors must not expose successful rows from a partial UPDATE/INSERT.
+create table invalid_dec (id int, a decimal(20,6), t time(6));
+insert into invalid_dec (id, a) values (1, 101010.999999), (2, 8385960), (3, -101010.999999);
+update invalid_dec set t=a;
+select id, a, t from invalid_dec order by id;
+create table invalid_dec_target (t time(6));
+insert into invalid_dec_target values ('00:00:01');
+insert into invalid_dec_target select a from invalid_dec order by id;
+select t from invalid_dec_target;
+
+create table invalid_double (id int, a double, t time(6));
+insert into invalid_double (id, a) values (1, 101010.999999), (2, 8385960), (3, -101010.999999);
+update invalid_double set t=a;
+select id, a, t from invalid_double order by id;
+create table invalid_double_target (t time(6));
+insert into invalid_double_target values ('00:00:01');
+insert into invalid_double_target select a from invalid_double order by id;
+select t from invalid_double_target;
+
+-- The exact maximum succeeds at TIME(6). Rounded overflow must fail atomically
+-- and preserve the previously committed TIME(6) value.
+create table boundary_dec (a decimal(20,6), t5 time(5), t6 time(6));
+insert into boundary_dec (a) values (8385959.000000);
+update boundary_dec set t6=a;
+update boundary_dec set a=8385959.999999;
+update boundary_dec set t5=a, t6=a;
+select a, t5, t6 from boundary_dec;
+create table boundary_double (a double, t5 time(5), t6 time(6));
+insert into boundary_double (a) values (8385959.000000);
+update boundary_double set t6=a;
+update boundary_double set a=8385959.999999;
+update boundary_double set t5=a, t6=a;
+select a, t5, t6 from boundary_double;
+
+-- Official TIME(6)/DOUBLE positive and negative matches (#32672).
+create table cmp_time (a time(6));
+insert into cmp_time values ('11:22:33'), ('11:22:33.123'),
+    ('-11:22:33'), ('-11:22:33.123456');
+create table cmp_double (b double);
+insert into cmp_double values (112233.123), (-112233.123456);
+create table cmp_decimal (c decimal(20,6));
+insert into cmp_decimal values (112233.123000), (-112233.123456);
+select * from cmp_time, cmp_double where a=b order by a, b;
+select * from cmp_time, cmp_double where b=a order by a, b;
+select * from cmp_time join cmp_double on a=b order by a, b;
+select * from cmp_time join cmp_double on b=a order by a, b;
+select a from cmp_time where a=112233.123 order by a;
+select a from cmp_time where -112233.123456=a order by a;
+prepare meow_compare from 'select * from cmp_time, cmp_double where a=b order by a, b';
+execute meow_compare;
+deallocate prepare meow_compare;
+
+-- All relational operators over the column cross product.
+select sum(case when a=b then 1 else 0 end) as eq,
+       sum(case when a<=>b then 1 else 0 end) as nullsafe_eq,
+       sum(case when a!=b then 1 else 0 end) as ne,
+       sum(case when a<b then 1 else 0 end) as lt,
+       sum(case when a<=b then 1 else 0 end) as le,
+       sum(case when a>b then 1 else 0 end) as gt,
+       sum(case when a>=b then 1 else 0 end) as ge
+from cmp_time, cmp_double;
+
+-- Near misses must not compare equal; DECIMAL and reversed DECIMAL controls
+-- retain their exact comparison domain and results.
+create table cmp_near (b double);
+insert into cmp_near values (112233.123001), (112233.1230001),
+    (-112233.123455), (112234), (112233.122999);
+select count(*) as near_miss_matches from cmp_time, cmp_near where a=b;
+select * from cmp_time, cmp_decimal where a=c order by a, c;
+select * from cmp_time, cmp_decimal where c=a order by a, c;
+
+-- SQL NULL semantics use columns, including NULL-safe equality.
+create table cmp_null_time (a time(6));
+insert into cmp_null_time values (null), ('11:22:33.123');
+create table cmp_null_double (b double);
+insert into cmp_null_double values (null), (112233.123);
+select a, b, a=b as eq, a<=>b as nullsafe_eq, a!=b as ne,
+       a<b as lt, a<=b as le, a>b as gt, a>=b as ge
+from cmp_null_time, cmp_null_double order by a, b;
+
+-- Read-only comparisons do not modify either source.
+select a from cmp_time order by a;
+select b from cmp_double order by b;
+select count(*) as time_rows from cmp_time;
+select count(*) as double_rows from cmp_double;
+
+use mysql;
+drop database meow_32610_32672;
+set sql_mode = @meow_32610_saved_sql_mode;
+select count(*) as leftover_database from information_schema.schemata
+where schema_name = 'meow_32610_32672';
