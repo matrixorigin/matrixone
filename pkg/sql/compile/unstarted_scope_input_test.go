@@ -16,13 +16,12 @@ package compile
 
 import (
 	"context"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
@@ -34,53 +33,56 @@ import (
 
 // A scope that is canceled before it starts must still receive what another
 // step sends to it: that step is not canceled with it, and one of its other
-// readers may need the rest of its rows.
+// readers may need the rest of its rows. The scope itself does not wait for the
+// step, so that a failure is reported, and cancels the step, at once.
 func TestCanceledUnstartedScopeDrainsOtherStep(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	proc := testutil.NewProcess(t)
-	proc.BuildPipelineContext(ctx)
+	failure := moerr.NewInternalErrorNoCtx("failed sibling")
+	for _, cause := range []error{process.ErrPipelineStopped, failure} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			proc := testutil.NewProcess(t)
+			proc.BuildPipelineContext(ctx)
 
-	edge := process.NewPipelineEdge(1, 0)
-	edge.CrossStep = true
-	readerProc := proc.NewContextChildProc(0)
-	readerProc.Reg.MergeReceivers = []*process.WaitRegister{edge}
-	parentProc := proc.NewContextChildProc(1)
-	output := connector.NewArgument().WithReg(parentProc.Reg.MergeReceivers[0])
-	defer output.Release()
-	input := merge.NewArgument()
-	defer input.Release()
-	output.AppendChild(input)
-	// The reader is below the scope that is retired, as below a join.
-	branch := &Scope{Magic: Merge, Proc: proc.NewContextChildProc(0), RootOp: colexec.NewMockOperator(),
-		PreScopes: []*Scope{{Magic: Merge, Proc: readerProc, RootOp: output}}}
-	root := merge.NewArgument()
-	defer root.Release()
-	parent := &Scope{Magic: Merge, Proc: parentProc, RootOp: root, PreScopes: []*Scope{branch}, ConcurrentPreScopes: true}
-	parentProc.Cancel(process.ErrPipelineStopped)
+			edge := process.NewPipelineEdge(1, 0)
+			edge.CrossStep = true
+			readerProc := proc.NewContextChildProc(0)
+			readerProc.Reg.MergeReceivers = []*process.WaitRegister{edge}
+			parentProc := proc.NewContextChildProc(1)
+			output := connector.NewArgument().WithReg(parentProc.Reg.MergeReceivers[0])
+			defer output.Release()
+			input := merge.NewArgument()
+			defer input.Release()
+			output.AppendChild(input)
+			// The reader is below the scope that is retired, as below a join.
+			branch := &Scope{Magic: Merge, Proc: proc.NewContextChildProc(0), RootOp: colexec.NewMockOperator(),
+				PreScopes: []*Scope{{Magic: Merge, Proc: readerProc, RootOp: output}}}
+			root := merge.NewArgument()
+			defer root.Release()
+			parent := &Scope{Magic: Merge, Proc: parentProc, RootOp: root, PreScopes: []*Scope{branch}, ConcurrentPreScopes: true}
+			parentProc.Cancel(cause)
 
-	const batches = 5
-	sent := make(chan int, 1)
-	go func() {
-		n := 0
-		for n < batches && edge.SendDataDirect(ctx, batch.NewWithSize(0), proc.Mp()) {
-			n++
-		}
-		edge.SendEnd()
-		sent <- n
-	}()
-	_ = parent.MergeRun(&Compile{proc: proc})
+			// The step sends nothing before the scope has returned.
+			c := &Compile{proc: proc}
+			err := parent.MergeRun(c)
+			if cause == failure {
+				require.ErrorIs(t, err, failure)
+			}
 
-	select {
-	case n := <-sent:
-		require.Equal(t, batches, n)
-	default:
-		t.Fatal("the scope returned before the other step ended")
+			const batches = 5
+			for range batches {
+				require.True(t, edge.SendDataDirect(ctx, batch.NewWithSize(0), proc.Mp()))
+			}
+			edge.SendEnd()
+			c.crossStepDrains.Wait()
+			require.Empty(t, edge.Ch2)
+		})
 	}
 }
 
-// A failed step may never end its edges. The drain must not wait for it.
-func TestCrossStepDrainStopsForFailedStep(t *testing.T) {
+// A step that panicked never ends its edges. The drain must not wait for it
+// once all steps have returned.
+func TestCrossStepDrainStopsAfterAllSteps(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	proc.BuildPipelineContext(context.Background())
 	input := merge.NewArgument()
@@ -88,24 +90,23 @@ func TestCrossStepDrainStopsForFailedStep(t *testing.T) {
 	reader := &Scope{Proc: proc.NewContextChildProc(1), RootOp: input}
 	reader.Proc.Reg.MergeReceivers[0].CrossStep = true
 
-	var failed atomic.Bool
-	var drains sync.WaitGroup
-	reader.drainCrossStepInputs(&drains, failed.Load)
+	c := &Compile{proc: proc}
+	c.drainCrossStepInputs(reader)
 	done := make(chan struct{})
 	go func() {
-		drains.Wait()
+		c.crossStepDrains.Wait()
 		close(done)
 	}()
 	select {
 	case <-done:
-		t.Fatal("the drain ended before the step ended or failed")
+		t.Fatal("the drain ended before the step ended or returned")
 	case <-time.After(50 * time.Millisecond):
 	}
-	failed.Store(true)
+	c.stepsReturned.Store(true)
 	select {
 	case <-done:
 	case <-time.After(20 * time.Second):
-		t.Fatal("the drain waits for a failed step")
+		t.Fatal("the drain waits for a step that returned")
 	}
 }
 

@@ -1118,7 +1118,7 @@ func (c *Compile) runOnce() (quiesced bool, err error) {
 		}
 	}
 
-	c.stepFailed.Store(false)
+	c.stepsReturned.Store(false)
 
 	// Publish every dispatch receiver that will execute on this CN before any
 	// scope goroutine starts. Remote consumers can otherwise notify while a
@@ -1184,7 +1184,6 @@ func (c *Compile) runOnce() (quiesced bool, err error) {
 			// cancel this query if the first error occurs.
 			if e != nil && resultToThrowOut.err == nil {
 
-				c.stepFailed.Store(true)
 				// cancel all scope tree.
 				for j := range c.scopes {
 					if c.scopes[j].Proc != nil {
@@ -1195,6 +1194,8 @@ func (c *Compile) runOnce() (quiesced bool, err error) {
 			resultToThrowOut = c.preferPrimaryScopeResult(resultToThrowOut, result)
 		}
 		close(errC)
+		c.stepsReturned.Store(true)
+		c.crossStepDrains.Wait()
 
 		if resultToThrowOut.err != nil {
 			return quiesced, resultToThrowOut.err

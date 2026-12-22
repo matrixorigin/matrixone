@@ -418,9 +418,11 @@ type Compile struct {
 
 	nodeRegs map[[2]int32]*process.WaitRegister
 	stepRegs map[int32][][2]int32
-	// stepFailed is set once a step of the running query failed. Such a step may
-	// never end the edges on which it sends to other steps.
-	stepFailed atomic.Bool
+	// crossStepDrains counts the drains started for scopes that were retired
+	// before they started, and stepsReturned tells them that no step of the query
+	// runs any more. See drainCrossStepInputs.
+	crossStepDrains sync.WaitGroup
+	stepsReturned   atomic.Bool
 
 	materializedSinkScanNodes map[int32][]int32
 	sequencePublications      map[int32]bool

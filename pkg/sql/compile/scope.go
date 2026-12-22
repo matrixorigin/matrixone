@@ -601,12 +601,8 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 	}
 
 	// Merge Run normally.
-	// Registered first, so that this wait comes after the cleanup below, which
-	// can still retire lazy branches.
-	var drains sync.WaitGroup
-	defer drains.Wait()
 	retireUnstarted := func(scope *Scope, cause error) error {
-		scope.drainCrossStepInputs(&drains, func() bool { return c.stepFailed.Load() })
+		c.drainCrossStepInputs(scope)
 		return cleanScopeTreeWithStartFail(scope, cause, c.isPrepare)
 	}
 	var wg sync.WaitGroup
@@ -916,7 +912,8 @@ func cleanScopeTreeWithStartFail(sp *Scope, fail error, isPrepare bool) error {
 	return fail
 }
 
-// crossStepDrainCheckInterval is how often a drain looks for a failed query.
+// crossStepDrainCheckInterval is how often a drain checks whether a sender can
+// still end.
 const crossStepDrainCheckInterval = time.Second
 
 // drainCrossStepInputs receives and drops what other steps of the query send to
@@ -925,23 +922,21 @@ const crossStepDrainCheckInterval = time.Second
 // full edge. Aborting the edge instead is not an option: a step that sends to
 // all its readers stops for all of them when one aborts.
 //
-// It must be called before the tree is cleaned. The senders can depend on
-// scopes that start later, so the drain runs beside the caller, which waits for
-// drains once its own work is done.
-func (s *Scope) drainCrossStepInputs(drains *sync.WaitGroup, stepFailed func() bool) {
-	inputs := s.crossStepInputs(nil)
+// It must be called before the tree is cleaned. Only runOnce waits for the
+// drain: the scope must report a failure at once, because that is what cancels
+// the senders. A step that panicked leaves its edges open, so the drain gives up
+// once every step has returned.
+func (c *Compile) drainCrossStepInputs(tree *Scope) {
+	inputs := tree.crossStepInputs(nil)
 	if len(inputs) == 0 {
 		return
 	}
-	proc := s.Proc
-	receiver := process.InitPipelineSignalReceiverFromProcess(proc, inputs)
-	drains.Add(1)
+	receiver := process.InitPipelineSignalReceiverFromProcess(tree.Proc, inputs)
+	c.crossStepDrains.Add(1)
 	go func() {
-		defer drains.Done()
-		// A sender can run for any time. Only one that failed, such as by a
-		// panic, may leave its edge open.
+		defer c.crossStepDrains.Done()
 		for !receiver.WaitingEndWithTimeout(crossStepDrainCheckInterval) {
-			if stepFailed() || proc.GetQueryContextError() != nil {
+			if c.stepsReturned.Load() {
 				return
 			}
 		}
