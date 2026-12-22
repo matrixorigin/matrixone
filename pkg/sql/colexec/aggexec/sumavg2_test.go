@@ -2912,3 +2912,43 @@ func TestAvgDecimal128WideSumStateDistinctErrorPropagates(t *testing.T) {
 	require.Equal(t, "99999999999999999999999999999999999.0000",
 		vector.GetFixedAtNoTypeCheck[types.Decimal256](results[0], 0).Format(4))
 }
+
+// The Final of a DECIMAL256 SUM checks each group's range without boxing the
+// value, which would allocate once per group.
+func TestSumDecimal256FinalDoesNotAllocatePerGroup(t *testing.T) {
+	const groups = 4096
+	param := types.New(types.T_decimal128, 25, 2)
+	require.Equal(t, types.T_decimal256, SumReturnType([]types.Type{param}).Oid)
+	mp := mpool.MustNewZero()
+	vec := vector.NewVec(param, mp)
+	defer vec.Free(mp)
+	ids := make([]uint64, groups)
+	for i := range ids {
+		require.NoError(t, vector.AppendFixed(vec, types.Decimal128{B0_63: uint64(i)}, i == 7, mp))
+		ids[i] = uint64(i + 1)
+	}
+	flush := func() *vector.Vector {
+		exec := makeSumAvgExec(mp, true, AggIdOfSum, false, param)
+		defer exec.Free()
+		require.NoError(t, exec.GroupGrow(groups))
+		require.NoError(t, exec.BatchFill(0, ids, []*vector.Vector{vec}))
+		results, err := exec.Flush()
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		return results[0]
+	}
+	result := flush()
+	sums := vector.MustFixedColNoTypeCheck[types.Decimal256](result)
+	for i := range groups {
+		require.Equal(t, i == 7, result.IsNull(uint64(i)))
+		if i != 7 {
+			require.Equal(t, types.Decimal256{B0_63: uint64(i)}, sums[i])
+		}
+	}
+	result.Free(result.MPool())
+	allocs := testing.AllocsPerRun(5, func() {
+		result := flush()
+		result.Free(result.MPool())
+	})
+	require.Less(t, allocs, float64(groups/8))
+}

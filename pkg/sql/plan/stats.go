@@ -537,6 +537,67 @@ func (builder *QueryBuilder) getColNdv(col *plan.ColRef) float64 {
 	return ndv
 }
 
+// sinkScanColNdv returns the NDV of column col of a Sink Scan: the NDV of the
+// column the producer writes at that position. No table owns the scan's
+// binding tag, so getColNdv does not find it, and a group by over a shared
+// result was estimated at one group. It returns -1 when the column cannot be
+// followed, including once column references hold positions instead of tags:
+// the checks below hold only for tags, which start at 1.
+func (builder *QueryBuilder) sinkScanColNdv(col *plan.ColRef) float64 {
+	if builder == nil || builder.qry == nil {
+		return -1
+	}
+	nodes, steps := builder.qry.Nodes, builder.qry.Steps
+	nodeID, ok := builder.tag2NodeID[col.RelPos]
+	if !ok || nodeID < 0 || int(nodeID) >= len(nodes) {
+		return -1
+	}
+	scan := nodes[nodeID]
+	// A producer may read its own result again, as a recursive CTE does.
+	if builder.sinkScanNdvVisiting[nodeID] {
+		return -1
+	}
+	if scan.NodeType != plan.Node_SINK_SCAN || len(scan.SourceStep) != 1 ||
+		col.ColPos < 0 || int(col.ColPos) >= len(scan.ProjectList) {
+		return -1
+	}
+	if own := scan.ProjectList[col.ColPos].GetCol(); own == nil ||
+		own.RelPos != col.RelPos || own.ColPos != col.ColPos {
+		return -1
+	}
+	step := scan.SourceStep[0]
+	if step < 0 || int(step) >= len(steps) || steps[step] < 0 || int(steps[step]) >= len(nodes) {
+		return -1
+	}
+	sink := nodes[steps[step]]
+	if sink.NodeType != plan.Node_SINK || len(sink.Children) != 1 ||
+		int(col.ColPos) >= len(sink.ProjectList) {
+		return -1
+	}
+	// The sink writes its child's output: follow it into the child's
+	// projection, whose expressions reference the producer's tables.
+	out := sink.ProjectList[col.ColPos].GetCol()
+	child := nodes[sink.Children[0]]
+	if out == nil || child.NodeType != plan.Node_PROJECT || len(child.BindingTags) == 0 ||
+		out.RelPos != child.BindingTags[0] || out.ColPos < 0 || int(out.ColPos) >= len(child.ProjectList) {
+		return -1
+	}
+	// Take the NDV only of a column the producer passes through. A computed
+	// value keeps its unknown NDV: the default estimate of a function follows
+	// its first argument (CASE WHEN id = 1 THEN 1 ELSE 0 END would get the NDV
+	// of id), and a promoted CHAR value groups by a hidden PAD SPACE key that
+	// a shuffle on the visible column would not route by.
+	if child.ProjectList[out.ColPos].GetCol() == nil {
+		return -1
+	}
+	if builder.sinkScanNdvVisiting == nil {
+		builder.sinkScanNdvVisiting = make(map[int32]bool)
+	}
+	builder.sinkScanNdvVisiting[nodeID] = true
+	defer delete(builder.sinkScanNdvVisiting, nodeID)
+	return getExprNdv(child.ProjectList[out.ColPos], builder)
+}
+
 // Keep the outer-count estimate on its original set of small integer types.
 func boundNDVByIntegerSpan(ndv float64, keyType types.T, lo, hi float64, includeNull bool) float64 {
 	if keyType == types.T_int64 || keyType == types.T_uint64 {
@@ -706,6 +767,9 @@ func getExprNdv(expr *plan.Expr, builder *QueryBuilder) float64 {
 			exprImpl.Col.RelPos, exprImpl.Col.ColPos,
 		}]; ok && expr.Ndv > 0 {
 			return expr.Ndv
+		}
+		if shared := builder.sinkScanColNdv(exprImpl.Col); shared >= 0 {
+			return shared
 		}
 		return ndv
 	}
@@ -3773,7 +3837,7 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 		if builder.optimizerHints != nil && builder.optimizerHints.disableRightJoin != 0 {
 			node.IsRightJoin = false
 		} else if builder.IsEquiJoin(node) &&
-			(leftBuildRows*1.2 < rightChild.Stats.Outcnt || builder.singleRowOnDupProbes[nodeID]) {
+			(buildsOnLeftInput(leftBuildRows, rightChild.Stats.Outcnt) || builder.singleRowOnDupProbes[nodeID]) {
 			// Build on the offered row even if the stored table still has
 			// empty-table statistics, so its lookup can filter the scan.
 			node.IsRightJoin = true
@@ -3815,6 +3879,13 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 		builder.hasRecursiveScan(builder.qry.Nodes[node.Children[1]]) {
 		node.Children[0], node.Children[1] = node.Children[1], node.Children[0]
 	}
+}
+
+// buildsOnLeftInput is the size rule by which determineBuildAndProbeSide makes
+// a LEFT, SEMI, ANTI or SINGLE equi-join right-sided, building its hash table
+// on the left input.
+func buildsOnLeftInput(leftRows, rightRows float64) bool {
+	return leftRows*1.2 < rightRows
 }
 
 func completeStatsSizeMap(stats *pb.StatsInfo, tableDef *plan.TableDef) (uint64, bool) {
