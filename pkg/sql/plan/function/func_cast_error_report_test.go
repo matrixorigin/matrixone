@@ -24,8 +24,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 )
 
-// An explicit CAST of text to a number turns the error of every row that is not
-// a number into a warning. Reporting each of them made such a CAST about 40 times slower.
+// An explicit CAST of text to a number creates an error for every row that is not
+// a number, and mostly turns it into a warning. It must not report each of them.
 func TestTextCastErrorIsNotReported(t *testing.T) {
 	reported := 0
 	old := errutil.GetReportErrorFunc()

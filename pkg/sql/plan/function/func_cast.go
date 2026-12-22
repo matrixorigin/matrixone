@@ -42,7 +42,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/datalink"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/sql/jsonvalue"
-	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"golang.org/x/exp/constraints"
@@ -7868,15 +7867,12 @@ func CompatibilityModeFromProcess(proc *process.Process) SQLCompatibilityMode {
 	return SQLCompatibilityMySQL
 }
 
-// unreportedCastErrorCtx turns off the error report, which records a stack and
-// writes a row to the error log for every error created.
-var unreportedCastErrorCtx = errutil.ContextWithNoReport(context.Background(), true)
-
 // newUnreportedCastError is the error for text that is not a number. An explicit
-// CAST creates it for every such row and turns it into a warning, so it must be
-// cheap. If it does fail the statement, the statement reports it.
+// CAST creates it for every such row and mostly turns it into a warning. A report
+// records a stack and writes a row to the error log, which is far more work than
+// the CAST. If the error does fail the statement, the statement reports it.
 func newUnreportedCastError(format string, args ...any) error {
-	return moerr.NewInvalidInputf(unreportedCastErrorCtx, format, args...)
+	return moerr.NewInvalidInputf(moerr.NoReportContext(), format, args...)
 }
 
 func parseCastNumericToken(s string) (castNumericToken, error) {
