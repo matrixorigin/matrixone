@@ -3,9 +3,9 @@ create database vecu8db;
 use vecu8db;
 create table u8t(a int, v vecuint8(4));
 desc u8t;
-Field    Type    Null    Key    Default    Extra    Comment
-a    INT(32)    YES        null        
-v    VECUINT8(4)    YES        null        
+Field    Type    Null    Key    Default    Extra
+a    int    YES        null
+v    vecuint8(4)    YES        null
 show create table u8t;
 Table    Create Table
 u8t    CREATE TABLE `u8t` (\n  `a` int DEFAULT NULL,\n  `v` vecuint8(4) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
