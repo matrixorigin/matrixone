@@ -42,6 +42,11 @@ const likesQuery = `select p.id, l.cd, m.id
 // (28.8M rows, primary key (pid, mid)) and message (29.3M rows, primary key
 // id), with statistics like those of LDBC SNB SF10.
 func planLikes(t *testing.T, sql string) *plan.Query {
+	return planLikesWithMessages(t, sql, 29_301_171)
+}
+
+// planLikesWithMessages is planLikes with messageRows rows in message.
+func planLikesWithMessages(t *testing.T, sql string, messageRows float64) *plan.Query {
 	mock := NewEmptyCompilerContext(newPlanTestProcess(t))
 	mock.dbs = map[string]bool{"tpch": true}
 	statsCache := NewStatsCache()
@@ -63,9 +68,9 @@ func planLikes(t *testing.T, sql string) *plan.Query {
 			{Name: catalog.CPrimaryKeyColName, Typ: plan.Type{Id: int32(types.T_varchar), Width: 65535}, Hidden: true}},
 			&plan.PrimaryKeyDef{PkeyColName: catalog.CPrimaryKeyColName, Names: []string{"pid", "mid"}},
 			map[string]float64{"pid": 65_645, "mid": 14_000_000, "cd": 28_000_000, catalog.CPrimaryKeyColName: 28_789_223}},
-		{"message", 29_301_171, []*plan.ColDef{int64Col("id"), int64Col("creator")},
+		{"message", messageRows, []*plan.ColDef{int64Col("id"), int64Col("creator")},
 			&plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
-			map[string]float64{"id": 29_301_171, "creator": 65_645}},
+			map[string]float64{"id": messageRows, "creator": min(messageRows, 65_645)}},
 	} {
 		id := uint64(3001 + i)
 		name2Col := make(map[string]int32, len(table.cols))
@@ -79,7 +84,7 @@ func planLikes(t *testing.T, sql string) *plan.Query {
 		}
 		mock.objects[table.name] = &plan.ObjectRef{Obj: int64(id), ObjName: table.name, SchemaName: "tpch"}
 		statsCache.Set(id, &statsinfo.StatsInfo{TableName: table.name, TableCnt: table.rows,
-			BlockNumber: int64(table.rows / 8192), NdvMap: table.ndv})
+			BlockNumber: int64(math.Ceil(table.rows / 8192)), NdvMap: table.ndv})
 	}
 	ctx := &fixedStatsCompilerContext{statsCacheCompilerContext: &statsCacheCompilerContext{
 		MockCompilerContext: mock, statsCache: statsCache,
@@ -174,6 +179,26 @@ func TestDimensionOfDimensionJoinedAfterSmallParent(t *testing.T) {
 	// likes left filter message: neither table is read in full.
 	require.True(t, probesColumn(likesScan, "pid"), "%v", likesScan.RuntimeFilterProbeList)
 	require.True(t, probesColumn(messageScan, "id"), "%v", messageScan.RuntimeFilterProbeList)
+}
+
+func TestDimensionOfDimensionStaysWhenDeferringSavesNoScan(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		messageRows float64
+	}{
+		// The 28.8M likes are under a tenth of the messages: their keys
+		// already filter the message scan.
+		{"dimension keys filter it", 400_000_000},
+		// 6,000 messages are one block, read whole whatever filters them.
+		{"one block", 6_000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			qry := planLikesWithMessages(t, fmt.Sprintf(likesQuery, ""), tc.messageRows)
+			_, likesJoin := outerScan(t, qry, "likes")
+			_, messageJoin := outerScan(t, qry, "message")
+			require.Same(t, likesJoin, messageJoin, "likes joins message directly")
+		})
+	}
 }
 
 func TestFilteringDimensionOfDimensionStaysInSubtree(t *testing.T) {

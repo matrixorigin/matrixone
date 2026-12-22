@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 )
 
 type joinEdge struct {
@@ -590,6 +591,15 @@ func (builder *QueryBuilder) getJoinGraph(leaves []*plan.Node, conds []*plan.Exp
 // parent first keeps few of the dimension's rows; a sub-dimension that filters
 // nothing then costs less joined afterwards. One that filters is still joined
 // first, since it may reduce the dimension more.
+//
+// What deferring saves is the sub-dimension's scan: the few keys left after
+// the parent filter it, where the dimension's keys would not. So a
+// sub-dimension stays in place when the dimension's keys already filter it
+// (fewer than a tenth of its rows, the bound under which a runtime filter is
+// planned) or when its table fits in one block, which no filter skips. Moved
+// there, it would only lose that filter, or gain nothing (JOB 19b and 29c join
+// char_name to a few cast_info rows; LDBC Interactive 10 joins place, one
+// block, to person).
 func (builder *QueryBuilder) deferUnselectiveDimensions(vertices []*joinVertex, conds []*plan.Expr) {
 	tag2Vert := make(map[int32]int32)
 	for i, vertex := range vertices {
@@ -628,8 +638,10 @@ func (builder *QueryBuilder) deferUnselectiveDimensions(vertices []*joinVertex, 
 			if selectivity < 0 {
 				selectivity = vertices[child].node.Stats.Selectivity
 			}
+			childStats := vertices[child].node.Stats
 			if selectivity >= 0.99 && !findSelectivityInChildren(child, vertices) &&
-				vertices[child].node.Stats.Outcnt > parentRows*10 {
+				childStats.Outcnt > parentRows*10 &&
+				vertex.node.Stats.Outcnt >= childStats.Outcnt/10 && childStats.TableCnt > float64(options.DefaultBlockMaxRows) {
 				vertex.deferred = append(vertex.deferred, child)
 			}
 		}
