@@ -1125,12 +1125,30 @@ func (tc *txnOperator) WriteAndCommit(
 	return
 }
 
+func (tc *txnOperator) waitForCommit(ctx context.Context, sql string) error {
+	if err := tc.sealAndWaitRunningSQLWithSQL(ctx, sql); err != nil {
+		tc.scheduleRollbackAfterRunningSQL(err)
+		return err
+	}
+
+	// A statement can schedule rollback before releasing its SQL token,
+	// even when no local abort was recorded. Yield before touching the workspace.
+	tc.mu.RLock()
+	defer tc.mu.RUnlock()
+	if tc.mu.terminalAction != txnTerminalActionNone {
+		if tc.reset.commitErr != nil {
+			return tc.reset.commitErr
+		}
+		return moerr.NewTxnClosedNoCtx(tc.reset.txnID)
+	}
+	return nil
+}
+
 func (tc *txnOperator) writeAndCommitOwned(
 	ctx context.Context,
 	requests []txn.TxnRequest,
 ) (*rpc.SendResult, error) {
-	if err := tc.sealAndWaitRunningSQLWithSQL(ctx, "<write-and-commit>"); err != nil {
-		tc.scheduleRollbackAfterRunningSQL(err)
+	if err := tc.waitForCommit(ctx, "<write-and-commit>"); err != nil {
 		return nil, err
 	}
 	util.LogTxnWrite(tc.logger, tc.getTxnMeta(false))
@@ -1155,8 +1173,7 @@ func (tc *txnOperator) Commit(ctx context.Context) (err error) {
 
 func (tc *txnOperator) commitOwned(ctx context.Context) (err error) {
 	defer gotrace.StartRegion(ctx, "txn client commit").End()
-	if err := tc.sealAndWaitRunningSQLWithSQL(ctx, "<commit>"); err != nil {
-		tc.scheduleRollbackAfterRunningSQL(err)
+	if err := tc.waitForCommit(ctx, "<commit>"); err != nil {
 		return err
 	}
 

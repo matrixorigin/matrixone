@@ -3249,6 +3249,21 @@ func TestAbortedCommitPreservesSingleRollbackOwnerWithDeferredRollback(t *testin
 	testSingleRollbackOwner(t, (*txnOperator).Commit, true, moerr.ErrCannotCommitOnInvalidCN)
 }
 
+func TestOrphanCommitYieldsToDeferredRollback(t *testing.T) {
+	t.Run("Commit", func(t *testing.T) {
+		testSingleRollbackOwner(t, (*txnOperator).Commit, true, moerr.ErrCannotCommitOrphan)
+	})
+	t.Run("WriteAndCommit", func(t *testing.T) {
+		testSingleRollbackOwner(t, func(op *txnOperator, ctx context.Context) error {
+			resp, err := op.WriteAndCommit(ctx, nil)
+			if resp != nil {
+				resp.Release()
+			}
+			return err
+		}, true, moerr.ErrCannotCommitOrphan)
+	})
+}
+
 func TestPublicRollbackPreservesSingleRollbackOwnerWithDeferredRollback(t *testing.T) {
 	t.Run("deferred first", func(t *testing.T) {
 		testSingleRollbackOwner(t, (*txnOperator).Rollback, true, moerr.ErrTxnClosed)
@@ -3295,8 +3310,13 @@ func testSingleRollbackOwner(t *testing.T, terminal func(*txnOperator, context.C
 		}, time.Second, time.Millisecond)
 
 		reason := moerr.NewCannotCommitOnInvalidCNNoCtx()
-		require.True(t, operator.markAbortedIfGeneration(
-			string(operator.reset.txnID), operator.reset.createAt, reason))
+		if wantErr == moerr.ErrCannotCommitOrphan {
+			// Statement failures can request rollback without a local CN abort.
+			reason = moerr.NewCannotCommitOrphanNoCtx()
+		} else {
+			require.True(t, operator.markAbortedIfGeneration(
+				string(operator.reset.txnID), operator.reset.createAt, reason))
+		}
 
 		if deferredFirst {
 			operator.RollbackAfterRunningSQL(reason)
@@ -3313,7 +3333,7 @@ func testSingleRollbackOwner(t *testing.T, terminal func(*txnOperator, context.C
 			// The public waiter must yield even before deferred cleanup closes the txn.
 			select {
 			case err := <-result:
-				if wantErr == moerr.ErrCannotCommitOnInvalidCN {
+				if wantErr == reason.ErrorCode() {
 					require.ErrorIs(t, err, reason)
 				} else {
 					require.True(t, moerr.IsMoErrCode(err, wantErr))
@@ -3333,6 +3353,11 @@ func testSingleRollbackOwner(t *testing.T, terminal func(*txnOperator, context.C
 			require.NoError(t, <-result)
 		}
 
+		client := tc.(*txnClient)
+		if deferredFirst {
+			_, err = client.RestartTxn(context.Background(), op, timestamp.Timestamp{})
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnClosed))
+		}
 		releaseRollback()
 		require.Eventually(t, func() bool {
 			operator.mu.RLock()
@@ -3341,6 +3366,9 @@ func testSingleRollbackOwner(t *testing.T, terminal func(*txnOperator, context.C
 		}, 2*time.Second, time.Millisecond)
 		require.Zero(t, workspace.commitCount)
 		require.Equal(t, 1, workspace.rollbackCount)
+		restarted, err := client.RestartTxn(context.Background(), op, timestamp.Timestamp{})
+		require.NoError(t, err)
+		require.NoError(t, restarted.Rollback(context.Background()))
 	})
 }
 
