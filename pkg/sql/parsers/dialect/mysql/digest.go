@@ -29,6 +29,7 @@ const (
 	digestInList
 	digestRow
 	digestHintPrefix
+	digestUserHost
 	digestDelimiter
 	digestKeyword
 )
@@ -68,6 +69,15 @@ func (l *Lexer) markDigestToken(pos, id int) {
 	}
 }
 
+func (l *Lexer) markDigestNames(positions ...int) {
+	if l.digestRoles == nil {
+		return
+	}
+	for _, pos := range positions {
+		l.markDigestToken(pos, ID)
+	}
+}
+
 func (l *Lexer) markDigestLiteral(expr tree.Expr, kind digestLiteralKind) {
 	if l.digestRoles == nil {
 		return
@@ -98,7 +108,7 @@ func (r *digestRoles) literalKind(expr tree.Expr) digestLiteralKind {
 			switch e.ValType {
 			case tree.P_int64, tree.P_uint64, tree.P_float64, tree.P_decimal, tree.P_hexnum, tree.P_bit:
 				return digestNumber
-			case tree.P_null, tree.P_char:
+			case tree.P_null, tree.P_char, tree.P_ScoreBinary, tree.P_ScoreBinaryHexnum:
 				return digestValue
 			}
 			return digestNonLiteral
@@ -301,6 +311,10 @@ func appendDigestToken(items []digestToken, id int, text string) []digestToken {
 			items = items[:n-1]
 			text = "ROW " + text
 		}
+	case digestUserHost:
+		// Match the two tokens of @'host', including the truncation boundary.
+		items = append(items, digestToken{'@', "@"})
+		id, text = ID, quoteDigestIdent(text)
 	case AT_ID:
 		text = "@?"
 	case AT_AT_ID:

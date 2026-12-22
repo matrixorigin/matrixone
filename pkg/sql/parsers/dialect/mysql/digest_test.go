@@ -336,6 +336,51 @@ func TestComputeStatementDigestTextEquivalenceProperties(t *testing.T) {
 			sqlA: "SELECT a FROM t IGNORE INDEX (primary, i)",
 			sqlB: "SELECT a FROM t IGNORE INDEX (`primary`, i)",
 		},
+		{
+			name: "binary string IN list",
+			sqlA: "SELECT a IN (_binary 'a') FROM t",
+			sqlB: "SELECT a IN (_binary 'a', _binary 'b') FROM t",
+		},
+		{
+			name: "binary hex IN list",
+			sqlA: "SELECT a IN ((_binary X'61')) FROM t",
+			sqlB: "SELECT a IN (_binary X'61', _binary 0x62) FROM t",
+		},
+		{
+			name: "binary string VALUES rows",
+			sqlA: "INSERT INTO t VALUES (_binary 'a'), (_binary 'b')",
+			sqlB: "INSERT INTO t VALUES (_binary 'a'), (_binary 'b'), (_binary 'c')",
+		},
+		{
+			name: "binary hex VALUES constructors",
+			sqlA: "VALUES ROW(_binary X'61', 1), ROW(_binary X'62', 2)",
+			sqlB: "VALUES ROW(_binary X'61', 1), ROW(_binary X'62', 2), ROW(_binary X'63', 3)",
+		},
+		{
+			name: "role rename",
+			sqlA: "ALTER ROLE 'alice' RENAME TO 'bob'",
+			sqlB: "ALTER ROLE alice RENAME TO `bob`",
+		},
+		{
+			name: "user host quoting",
+			sqlA: "CREATE USER 'alice'@'host1' IDENTIFIED BY 'one'",
+			sqlB: "CREATE USER `alice`@`host1` IDENTIFIED BY 'two'",
+		},
+		{
+			name: "branch snapshot names",
+			sqlA: "DATA BRANCH PICK t INTO u BETWEEN SNAPSHOT 's1' AND 's2'",
+			sqlB: "DATA BRANCH PICK t INTO u BETWEEN SNAPSHOT s1 AND s2",
+		},
+		{
+			name: "branch snapshot names with keys",
+			sqlA: "DATA BRANCH PICK t INTO u BETWEEN SNAPSHOT 's1' AND 's2' KEYS (1)",
+			sqlB: "DATA BRANCH PICK t INTO u BETWEEN SNAPSHOT s1 AND s2 KEYS (2)",
+		},
+		{
+			name: "iceberg snapshot values",
+			sqlA: "SELECT * FROM t FOR ICEBERG SNAPSHOT '123'",
+			sqlB: "SELECT * FROM t FOR ICEBERG SNAPSHOT '456'",
+		},
 	}
 
 	for _, tc := range pairs {
@@ -587,6 +632,31 @@ func TestComputeStatementDigestTextStructuralDistinction(t *testing.T) {
 			sqlA: "WITH v AS (SELECT /*+ NO_INDEX(t) */ 1) SELECT * FROM v",
 			sqlB: "WITH v AS (SELECT 1) SELECT * FROM v",
 		},
+		{
+			name: "binary list with expressions",
+			sqlA: "SELECT a IN (_binary 'a', b, _binary X'62')",
+			sqlB: "SELECT a IN (_binary 'a', _binary X'62', b)",
+		},
+		{
+			name: "binary row width",
+			sqlA: "VALUES ROW(_binary 'a', _binary X'62')",
+			sqlB: "VALUES ROW(_binary 'a')",
+		},
+		{
+			name: "non-numeric binary hex sign",
+			sqlA: "SELECT -_binary X'61'",
+			sqlB: "SELECT _binary X'61'",
+		},
+		{
+			name: "distinct user hosts",
+			sqlA: "DROP USER 'alice'@'host1'",
+			sqlB: "DROP USER 'alice'@'host2'",
+		},
+		{
+			name: "sequence option kind",
+			sqlA: "CREATE SEQUENCE s MINVALUE -1",
+			sqlB: "CREATE SEQUENCE s MAXVALUE -1",
+		},
 	}
 
 	for _, tc := range pairs {
@@ -730,6 +800,26 @@ func TestComputeStatementDigestTextFormattingAndOperators(t *testing.T) {
 			sql:  "CREATE TABLE t (a INT PRIMARY KEY)",
 			want: "CREATE TABLE `t` ( `a` INT PRIMARY KEY )",
 		},
+		{
+			name: "escaped role name",
+			sql:  "CREATE ROLE 'a`b'",
+			want: "CREATE ROLE `a``b`",
+		},
+		{
+			name: "name and password",
+			sql:  "CREATE USER 'alice' IDENTIFIED BY 'alice'",
+			want: "CREATE USER `alice` IDENTIFIED BY ?",
+		},
+		{
+			name: "iceberg option names and values",
+			sql:  "CREATE ICEBERG CATALOG c WITH ('uri'='hidden')",
+			want: "CREATE ICEBERG CATALOG `c` WITH ( `uri` = ? )",
+		},
+		{
+			name: "sequence signs with explicit range",
+			sql:  "CREATE SEQUENCE s MINVALUE -10 MAXVALUE 10 START WITH -1",
+			want: "CREATE SEQUENCE `s` MINVALUE ? MAXVALUE ? START WITH ?",
+		},
 	}
 
 	for _, tc := range cases {
@@ -739,6 +829,51 @@ func TestComputeStatementDigestTextFormattingAndOperators(t *testing.T) {
 			require.False(t, isNull)
 			require.Equal(t, tc.want, got)
 		})
+	}
+}
+
+func TestComputeStatementDigestTextNameAndSequenceOptions(t *testing.T) {
+	digest := func(t *testing.T, sql string) string {
+		t.Helper()
+		got, isNull, err := ComputeStatementDigestText(t.Context(), sql, "", 1024)
+		require.NoError(t, err, sql)
+		require.False(t, isNull)
+		return got
+	}
+
+	for _, tc := range []struct{ prefix, name, suffix string }{
+		{"CREATE ROLE ", "alice", ""},
+		{"SET ROLE ", "lag", ""},
+		{"CREATE ROLE ", "graph", ""},
+		{"CREATE ROLE ", "flush", ""},
+		{"SELECT * FROM t FOR ICEBERG REF ", "branch_a", ""},
+		{"SELECT * FROM t FOR ICEBERG REF ", "graph", ""},
+		{"SELECT * FROM t FOR ICEBERG REF ", "flush", ""},
+		{"SHOW ICEBERG TABLES IN NAMESPACE ", "sales", ""},
+		{"DROP USER ", "alice", ""},
+		{"CREATE ACCOUNT a ADMIN_NAME ", "alice", " IDENTIFIED BY 'secret'"},
+		{"RESTORE CLUSTER {SNAPSHOT = ", "snap_a", "}"},
+		{"SELECT * FROM t {SNAPSHOT = ", "snap_a", "}"},
+		{"CREATE ICEBERG CATALOG c WITH (", "uri", "='hidden')"},
+		{"CREATE MONGODB CONNECTION c WITH (", "hosts", "='hidden')"},
+		{"CREATE EXTERNAL TABLE t (a INT) ENGINE = DATASTREAM WITH (", "server", "='hidden')"},
+	} {
+		t.Run(tc.prefix+tc.name, func(t *testing.T) {
+			normalized := func(name string) string { return digest(t, tc.prefix+name+tc.suffix) }
+			quoted := normalized("'" + tc.name + "'")
+			require.NotEqual(t, quoted, normalized("'bob'"))
+			require.Equal(t, quoted, normalized("`"+tc.name+"`"))
+			require.Equal(t, quoted, normalized(tc.name))
+		})
+	}
+
+	for _, statement := range []string{"CREATE SEQUENCE s ", "ALTER SEQUENCE s "} {
+		for _, option := range []string{"INCREMENT BY", "INCREMENT", "MINVALUE", "MAXVALUE", "START WITH", "START"} {
+			prefix := statement + option
+			t.Run(prefix, func(t *testing.T) {
+				require.Equal(t, digest(t, prefix+" 1"), digest(t, prefix+" -10"))
+			})
+		}
 	}
 }
 
@@ -764,6 +899,16 @@ func TestComputeStatementDigestTextLimitsAndErrors(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, isNull)
 	require.Equal(t, "...", tiny)
+
+	t.Run("user host quoting keeps the same truncation boundary", func(t *testing.T) {
+		const prefix = "DROP USER `alice` @"
+		for _, sql := range []string{"DROP USER 'alice'@'host1'", "DROP USER alice@host1", "DROP USER `alice`@`host1`"} {
+			got, isNull, err := ComputeStatementDigestText(ctx, sql, "", len(prefix))
+			require.NoError(t, err)
+			require.False(t, isNull)
+			require.Equal(t, prefix+" ...", got, sql)
+		}
+	})
 
 	// Invalid statements must fail with parse error
 	invalidCases := []struct {

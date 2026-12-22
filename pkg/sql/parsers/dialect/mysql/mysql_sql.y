@@ -1911,8 +1911,8 @@ restore_snapshot_name:
     {
         $$ = $4.Compare()
     }
-|   '{' SNAPSHOT '=' STRING '}'
-    {
+|   '{' SNAPSHOT '=' STRING '}' {
+        yylex.(*Lexer).markDigestNames($<pos>4)
         $$ = strings.ToLower($4)
     }
 
@@ -5637,8 +5637,8 @@ show_mongodb_connections_stmt:
     }
 
 iceberg_namespace_value:
-    iceberg_option_value
-    {
+    iceberg_option_value {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = $1
     }
 
@@ -10221,8 +10221,8 @@ account_auth_option:
     }
 
 account_admin_name:
-    STRING
-    {
+    STRING {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         var str = $1
         $$ = tree.NewNumVal(str, str, false, tree.P_char)
     }
@@ -10863,8 +10863,7 @@ user_spec_list:
     }
 
 user_spec:
-    user_name user_identified_opt
-    {
+    user_name user_identified_opt {
         var Username = $1.Username
         var Hostname = $1.Hostname
         var AuthOption = $2
@@ -10876,16 +10875,17 @@ user_spec:
     }
 
 user_name:
-    name_string
-    {
+    name_string {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = &tree.UsernameRecord{Username: $1, Hostname: "%"}
     }
-|   name_string '@' name_string
-    {
+|   name_string '@' name_string {
+        yylex.(*Lexer).markDigestNames($<pos>1, $<pos>3)
         $$ = &tree.UsernameRecord{Username: $1, Hostname: $3}
     }
-|   name_string AT_ID
-    {
+|   name_string AT_ID {
+        yylex.(*Lexer).markDigestNames($<pos>1)
+        yylex.(*Lexer).markDigestToken($<pos>2, digestUserHost)
         $$ = &tree.UsernameRecord{Username: $1, Hostname: $2}
     }
 
@@ -10982,40 +10982,40 @@ id_only_bare_name:
 |   BITMAP_OR_AGG
 
 role_name:
-    id_only_bare_name
-	{
+    id_only_bare_name {
+        yylex.(*Lexer).markDigestNames($<pos>1)
 		$$ = tree.NewCStr($1, 1)
     }
-|   FLUSH
-    {
+|   FLUSH {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = tree.NewCStr($1, 1)
     }
 |   QUOTE_ID
 	{
 		$$ = tree.NewCStr($1, 1)
     }
-|   STRING
-	{
+|   STRING {
+        yylex.(*Lexer).markDigestNames($<pos>1)
     	$$ = tree.NewCStr($1, 1)
     }
-|   LAG
-        {
+|   LAG {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = tree.NewCStr("lag", 1)
     }
-|   LEAD
-        {
+|   LEAD {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = tree.NewCStr("lead", 1)
     }
-|   FIRST_VALUE
-        {
+|   FIRST_VALUE {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = tree.NewCStr("first_value", 1)
     }
-|   LAST_VALUE
-        {
+|   LAST_VALUE {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = tree.NewCStr("last_value", 1)
     }
-|   NTH_VALUE
-        {
+|   NTH_VALUE {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = tree.NewCStr("nth_value", 1)
     }
 
@@ -11786,8 +11786,8 @@ branch_stmt:
     	t.ConflictOpt = $12
     	$$ = t
     }
-|   DATA BRANCH PICK table_name INTO table_name BETWEEN SNAPSHOT STRING AND STRING conflict_opt
-    {
+|   DATA BRANCH PICK table_name INTO table_name BETWEEN SNAPSHOT STRING AND STRING conflict_opt {
+        yylex.(*Lexer).markDigestNames($<pos>9, $<pos>11)
     	t := tree.NewDataBranchPick()
     	t.SrcTable = *$4
     	t.DstTable = *$6
@@ -11807,8 +11807,8 @@ branch_stmt:
     	t.ConflictOpt = $13
     	$$ = t
     }
-|   DATA BRANCH PICK table_name INTO table_name BETWEEN SNAPSHOT STRING AND STRING pick_keys_clause conflict_opt
-    {
+|   DATA BRANCH PICK table_name INTO table_name BETWEEN SNAPSHOT STRING AND STRING pick_keys_clause conflict_opt {
+        yylex.(*Lexer).markDigestNames($<pos>9, $<pos>11)
     	t := tree.NewDataBranchPick()
     	t.SrcTable = *$4
     	t.DstTable = *$6
@@ -12342,28 +12342,28 @@ sequence_option:
     {
         $$ = &sequenceOptions{incrementBy: &tree.IncrementByOption{Minus: false, Num: $2}}
     }
-|   INCREMENT BY '-' INTEGRAL
-    {
+|   INCREMENT BY '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>3, digestNumericSign)
         $$ = &sequenceOptions{incrementBy: &tree.IncrementByOption{Minus: true, Num: $4}}
     }
-|   INCREMENT '-' INTEGRAL
-    {
+|   INCREMENT '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>2, digestNumericSign)
         $$ = &sequenceOptions{incrementBy: &tree.IncrementByOption{Minus: true, Num: $3}}
     }
 |   MINVALUE INTEGRAL
     {
         $$ = &sequenceOptions{minValue: &tree.MinValueOption{Minus: false, Num: $2}}
     }
-|   MINVALUE '-' INTEGRAL
-    {
+|   MINVALUE '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>2, digestNumericSign)
         $$ = &sequenceOptions{minValue: &tree.MinValueOption{Minus: true, Num: $3}}
     }
 |   MAXVALUE INTEGRAL
     {
         $$ = &sequenceOptions{maxValue: &tree.MaxValueOption{Minus: false, Num: $2}}
     }
-|   MAXVALUE '-' INTEGRAL
-    {
+|   MAXVALUE '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>2, digestNumericSign)
         $$ = &sequenceOptions{maxValue: &tree.MaxValueOption{Minus: true, Num: $3}}
     }
 |   START WITH INTEGRAL
@@ -12374,12 +12374,12 @@ sequence_option:
     {
         $$ = &sequenceOptions{startWith: &tree.StartWithOption{Minus: false, Num: $2}}
     }
-|   START WITH '-' INTEGRAL
-    {
+|   START WITH '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>3, digestNumericSign)
         $$ = &sequenceOptions{startWith: &tree.StartWithOption{Minus: true, Num: $4}}
     }
-|   START '-' INTEGRAL
-    {
+|   START '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>2, digestNumericSign)
         $$ = &sequenceOptions{startWith: &tree.StartWithOption{Minus: true, Num: $3}}
     }
 |   NO CYCLE
@@ -12436,15 +12436,15 @@ increment_by_opt:
             Num: $2,
         }
     }
-|   INCREMENT BY '-' INTEGRAL
-    {
+|   INCREMENT BY '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>3, digestNumericSign)
         $$ = &tree.IncrementByOption{
             Minus: true,
             Num: $4,
         }
     }
-|   INCREMENT '-' INTEGRAL
-    {
+|   INCREMENT '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>2, digestNumericSign)
         $$ = &tree.IncrementByOption {
             Minus: true,
             Num: $3,
@@ -12461,8 +12461,8 @@ min_value_opt:
             Num: $2,
         }
     }
-|   MINVALUE '-' INTEGRAL
-    {
+|   MINVALUE '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>2, digestNumericSign)
         $$ = &tree.MinValueOption{
             Minus: true,
             Num: $3,
@@ -12479,8 +12479,8 @@ max_value_opt:
             Num: $2,
         }
     }
-|   MAXVALUE '-' INTEGRAL
-    {
+|   MAXVALUE '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>2, digestNumericSign)
         $$ = &tree.MaxValueOption{
             Minus: true,
             Num: $3,
@@ -12520,15 +12520,15 @@ start_with_opt:
             Num: $2,
         }
     }
-|   START WITH '-' INTEGRAL
-    {
+|   START WITH '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>3, digestNumericSign)
         $$ = &tree.StartWithOption{
             Minus: true,
             Num: $4,
         }
     }
-|   START '-' INTEGRAL
-    {
+|   START '-' INTEGRAL {
+        yylex.(*Lexer).markDigestToken($<pos>2, digestNumericSign)
         $$ = &tree.StartWithOption{
             Minus: true,
             Num: $3,
@@ -12934,8 +12934,8 @@ iceberg_option_key:
     {
         $$ = $1.Compare()
     }
-|   STRING
-    {
+|   STRING {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = $1
     }
 
@@ -12985,8 +12985,8 @@ mongodb_option_key:
     {
         $$ = $1.Compare()
     }
-|   STRING
-    {
+|   STRING {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = $1
     }
 
@@ -13108,8 +13108,8 @@ datastream_option_key:
     {
         $$ = $1.Compare()
     }
-|   STRING
-    {
+|   STRING {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = $1
     }
 
@@ -13472,20 +13472,20 @@ iceberg_ref_opt:
     }
 
 iceberg_ref_name:
-    id_only_bare_name
-    {
+    id_only_bare_name {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = $1
     }
-|   FLUSH
-    {
+|   FLUSH {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = $1
     }
 |   QUOTE_ID
     {
         $$ = $1
     }
-|   STRING
-    {
+|   STRING {
+        yylex.(*Lexer).markDigestNames($<pos>1)
         $$ = $1
     }
 
@@ -13509,8 +13509,8 @@ table_snapshot_opt:
             Expr: tree.NewNumVal(str, str, false, tree.P_char),
         }
     }
-|   '{' SNAPSHOT '=' STRING '}'
-    {
+|   '{' SNAPSHOT '=' STRING '}' {
+        yylex.(*Lexer).markDigestNames($<pos>4)
         $$ = &tree.AtTimeStamp{
            Type: tree.ATTIMESTAMPSNAPSHOT,
            SnapshotName: $4,
