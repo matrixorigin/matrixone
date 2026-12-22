@@ -275,6 +275,15 @@ func (l *Lexer) Lex(lval *yySymType) int {
 	lval.pos = l.scanner.Pos
 	l.scanner.LastToken = str
 
+	// Otherwise the parser shifts an implicit alias (SELECT x member FROM t)
+	// as the start of the MEMBER [OF] (...) predicate.
+	if typ == MEMBER {
+		lookahead := *l.scanner
+		if next, _ := lookahead.Scan(); next != OF && next != '(' {
+			typ = ID
+		}
+	}
+
 	// Disambiguate a user-variable target from INTO OUTFILE without
 	// consuming the variable or changing the grammar of nested SELECTs.
 	if typ == INTO {

@@ -17,7 +17,9 @@ package function
 import (
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -51,4 +53,56 @@ func TestJSONMemberOfScalarAndNullSemantics(t *testing.T) {
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{`[17]`, `null`, `null`}, []bool{false, true, false}),
 		},
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 0, 0}, []bool{true, true, false}))
+}
+
+func TestJSONMemberOfYear(t *testing.T) {
+	runJSONMemberOfCase(t, []FunctionTestInput{
+		NewFunctionTestConstInput(types.T_year.ToType(), []types.MoYear{2024}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`[2024]`, `["2024"]`}, nil),
+	}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1, 0}, nil))
+}
+
+func TestJSONMemberOfBinaryDocument(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	left, err := vector.NewConstFixed(types.T_int64.ToType(), int64(1), 1, proc.Mp())
+	require.NoError(t, err)
+	defer left.Free(proc.Mp())
+	result := vector.NewFunctionResultWrapper(types.T_int64.ToType(), proc.Mp())
+	defer result.Free()
+	for _, tc := range []struct {
+		oid                        types.T
+		charset, literal, prepared bool
+	}{
+		{oid: types.T_binary}, {oid: types.T_varbinary}, {oid: types.T_blob},
+		{oid: types.T_varchar, charset: true}, {oid: types.T_varchar, literal: true},
+		{oid: types.T_varchar, prepared: true},
+	} {
+		typ := tc.oid.ToType()
+		if tc.charset {
+			typ.Charset = types.CharsetBinary
+		}
+		right, err := vector.NewConstBytes(typ, []byte("[1]"), 1, proc.Mp())
+		require.NoError(t, err)
+		defer right.Free(proc.Mp())
+		right.SetIsBin(tc.literal)
+		if tc.prepared {
+			right.SetPrepareParamKind(vector.PrepareParamBinaryString)
+		}
+		args := []*vector.Vector{left, right}
+		require.NoError(t, result.PreExtendAndReset(1))
+		require.NoError(t, jsonMemberOf(args, result, proc, 1, &FunctionSelectList{AllNull: true}))
+		require.True(t, result.GetResultVector().IsNull(0))
+		require.NoError(t, result.PreExtendAndReset(1))
+		var invalid *moerr.Error
+		require.ErrorAs(t, jsonMemberOf(args, result, proc, 1, nil), &invalid, "%+v", tc)
+		require.EqualValues(t, 3144, invalid.MySQLCode())
+		require.Equal(t, "22032", invalid.SqlState())
+	}
+}
+
+func TestJSONMemberOfBinaryNulls(t *testing.T) {
+	runJSONMemberOfCase(t, []FunctionTestInput{
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{0, 1}, []bool{true, false}),
+		NewFunctionTestInput(types.T_binary.ToType(), []string{"[1]", ""}, []bool{false, true}),
+	}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 0}, []bool{true, true}))
 }

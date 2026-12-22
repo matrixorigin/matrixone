@@ -5,4 +5,8 @@ select 'a' member of ('["a", "b", "c"]');
 select 1 member of ('[1,2,3]'), 4 member of ('[1,2,3]');
 select '1' member of ('[1, "1"]'), 1 member of ('["1"]');
 select null member of ('[null, 1]'), cast('null' as json) member of ('[null]'), 'x' member of (null), 'null' member of ('[null]');
+select 1 member;
+select cast('2024' as year) member of ('[2024]'), cast('2024' as year) member of ('["2024"]');
+select 1 member of (cast('[1]' as binary(3)));
+select null member of (cast('[1]' as binary(3))) as lhs_null, 1 member of (cast(null as binary(3))) as rhs_null;
 drop database func_json_member_of;

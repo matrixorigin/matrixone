@@ -28,6 +28,10 @@ func TestMemberOfSyntaxAndFormatting(t *testing.T) {
 		input  string
 		output string
 	}{
+		{input: "select 1 member", output: "select 1 as member"},
+		{input: "select x member from t", output: "select x as member from t"},
+		{input: "select x member, y from t", output: "select x as member, y from t"},
+		{input: "select 1 member /* comment */ of ('[1]') member", output: "select 1 member of ('[1]') as member"},
 		{
 			input:  `select 1 member of ('[1]')`,
 			output: `select 1 member of ('[1]')`,

@@ -15,6 +15,7 @@
 package function
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -48,6 +49,10 @@ func jsonMemberValue(proc *process.Process, v *vector.Vector, row int) (bytejson
 	if v.IsConst() {
 		row = 0
 	}
+	// MEMBER OF compares YEAR as a number, unlike JSON_ARRAY's temporal string.
+	if v.GetType().Oid == types.T_year {
+		return bytejson.CreateByteJSON(uint64(vector.GetFixedAtNoTypeCheck[types.MoYear](v, row)))
+	}
 	if v.GetType().Oid.IsMySQLString() && !v.GetPrepareParamKind().IsString() {
 		if v.GetPrepareParamKind() == vector.PrepareParamBoolean {
 			return bytejson.CreateByteJSON(string(v.GetBytesAt(row)) == "1" || string(v.GetBytesAt(row)) == "true")
@@ -69,6 +74,10 @@ func jsonMemberOf(parameters []*vector.Vector, result vector.FunctionResultWrapp
 	rs.UseOptFunctionParamFrame(1)
 	left := parameters[0]
 	right := jsonOverlapOperand{parameter: parameters[1], wrapper: vector.OptGetBytesParamFromWrapper(rs, 0, parameters[1]), functionName: "member of"}
+	typ := right.parameter.GetType()
+	binaryDoc := typ.Oid.IsMySQLString() && (typ.Charset == types.CharsetBinary ||
+		types.CharsetType(typ.Oid) == types.CharsetBinary || right.parameter.GetIsBin() ||
+		right.parameter.GetPrepareParamKind() == vector.PrepareParamBinaryString)
 	for row := uint64(0); row < uint64(length); row++ {
 		skip := selectList != nil && (selectList.IgnoreAllRow() || !selectList.ShouldEvalAllRow() && selectList.Contains(row))
 		if skip || left.IsNull(row) || parameters[1].IsNull(row) {
@@ -76,6 +85,10 @@ func jsonMemberOf(parameters []*vector.Vector, result vector.FunctionResultWrapp
 				return err
 			}
 			continue
+		}
+		// Check the domain before parsing bytes, but only for evaluated non-NULL pairs.
+		if binaryDoc {
+			return moerr.NewInvalidJSONCharset(proc.Ctx, "binary")
 		}
 		doc, null, err := right.documentAt(row, proc)
 		if err != nil {
