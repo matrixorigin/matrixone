@@ -22,6 +22,7 @@ import (
 	"io"
 	"slices"
 	"sort"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
@@ -162,4 +163,37 @@ func readSparseWindow(ctx context.Context, reader io.Reader, spans []s3ReadSpan,
 		spans[i].data, data = data[:size:size], data[size:]
 	}
 	return ctx.Err()
+}
+
+const errBufferedReadStalled = errorStr("fileservice: insufficient progress reading object range")
+
+// A trickle of bytes must not keep the merge leader alive indefinitely.
+// Require 64 KiB per readWriteTimeout or completion. Only the reading goroutine
+// owns the counter. A fired timer cancels just this GET and is never rearmed.
+func watchBufferedRead(r io.Reader, cancel context.CancelCauseFunc) (io.Reader, *time.Timer) {
+	timer := time.AfterFunc(readWriteTimeout, func() { cancel(errBufferedReadStalled) })
+	var progress int
+	return readerFunc(func(p []byte) (int, error) {
+		n, err := r.Read(p)
+		progress += n
+		if progress >= 64<<10 && timer.Stop() {
+			timer.Reset(readWriteTimeout)
+			progress = 0
+		}
+		return n, err
+	}), timer
+}
+
+// Run only before delivery, after all readers from the first attempt close.
+// Restart from the beginning under the same merge leader. Resuming at a byte
+// offset could splice two versions of the object.
+func retryStalledRead(ctx context.Context, read func() error) error {
+	err := read()
+	if err != errBufferedReadStalled {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return read()
 }
