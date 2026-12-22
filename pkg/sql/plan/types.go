@@ -711,6 +711,11 @@ type QueryBuilder struct {
 	// Only records when optimizations actually change the plan structure
 	optimizationHistory []string
 
+	// orderingJoins is set while joins are ordered and rotated. Estimates
+	// that are right on average but compound an input's underestimate are
+	// left out then: see fewKeysJoinRows.
+	orderingJoins bool
+
 	// groupingSetCandidates are internally generated UNION ALL branches whose
 	// common input can be shared after CTE reuse has established any nested
 	// producer boundaries.

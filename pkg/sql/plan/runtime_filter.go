@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"math"
@@ -522,31 +523,64 @@ func runtimeFilterOnCompositeKey(scan *plan.Node, probeExprs []*plan.Expr) bool 
 }
 
 // runtimeFilterKeySlot picks the one join key that filters a scan when the keys
-// together are not its primary key: a column the scan is sorted on first, else
-// the first key that is a column of the scan. It returns -1 if there is none.
+// together are not its primary key: the column the scan is sorted on first. A
+// filter on it skips whole blocks; on any other column it tests every row of
+// the scan, which costs more than it saves when the join's other keys already
+// leave few rows. It returns -1 if no key is that column.
 func runtimeFilterKeySlot(scan *plan.Node, probeExprs []*plan.Expr) int {
 	if scan.TableDef == nil || len(scan.BindingTags) == 0 {
 		return -1
 	}
-	slot := -1
 	for i, expr := range probeExprs {
 		col := expr.GetCol()
-		if col == nil || col.RelPos != scan.BindingTags[0] {
-			continue
-		}
-		if sqlutil.GetSortOrder(scan.TableDef, col.ColPos) == 0 {
+		if col != nil && col.RelPos == scan.BindingTags[0] && sqlutil.GetSortOrder(scan.TableDef, col.ColPos) == 0 {
 			return i
 		}
-		if slot < 0 {
-			slot = i
-		}
 	}
-	return slot
+	return -1
 }
 
 func (builder *QueryBuilder) generateRuntimeFilters(nodeID int32) {
 	point := &pointRuntimeFilterContext{root: nodeID}
 	builder.generateRuntimeFiltersInTree(nodeID, newDeepRuntimeFilterTree(builder.qry, nodeID), point)
+	builder.orderRuntimeFilterProbes()
+}
+
+// orderRuntimeFilterProbes puts the runtime filters of each scan in the order
+// of their expected selectivity, the most selective first. A scan evaluates
+// its row filters in order, each on the rows the ones before it kept, so a
+// weak filter first tests every row that a strong one would have removed.
+// The expected selectivity is the build side's rows over the probe key's
+// distinct values; a filter whose either count is unknown goes last.
+func (builder *QueryBuilder) orderRuntimeFilterProbes() {
+	buildRows := make(map[int32]float64)
+	for _, node := range builder.qry.Nodes {
+		if node == nil || node.Stats == nil || node.Stats.HashmapStats == nil {
+			continue
+		}
+		for _, spec := range node.RuntimeFilterBuildList {
+			buildRows[spec.Tag] = node.Stats.HashmapStats.HashmapSize
+		}
+	}
+	for _, node := range builder.qry.Nodes {
+		if node == nil || node.NodeType != plan.Node_TABLE_SCAN || len(node.RuntimeFilterProbeList) < 2 {
+			continue
+		}
+		selectivity := make(map[*plan.RuntimeFilterSpec]float64, len(node.RuntimeFilterProbeList))
+		for _, spec := range node.RuntimeFilterProbeList {
+			selectivity[spec] = 1
+			rows, ok := buildRows[spec.Tag]
+			if !ok || spec.Expr == nil || rows <= 0 {
+				continue
+			}
+			if ndv := getExprNdv(spec.Expr, builder); ndv > 0 {
+				selectivity[spec] = min(rows/ndv, 1)
+			}
+		}
+		slices.SortStableFunc(node.RuntimeFilterProbeList, func(a, b *plan.RuntimeFilterSpec) int {
+			return cmp.Compare(selectivity[a], selectivity[b])
+		})
+	}
 }
 
 func (builder *QueryBuilder) generateRuntimeFiltersInTree(nodeID int32, deepTree *deepRuntimeFilterTree, point *pointRuntimeFilterContext) {

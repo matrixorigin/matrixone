@@ -16,6 +16,7 @@ package plan
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -184,11 +185,61 @@ func TestFilteringDimensionOfDimensionStaysInSubtree(t *testing.T) {
 	require.Same(t, likesJoin, messageJoin, "likes joins the filtered message directly")
 }
 
-func TestFewKeysBoundNeedsLimitedInput(t *testing.T) {
-	// Without the LIMIT, the likers' count is only an estimate: the join keeps
-	// the general estimate instead of multiplying a possible underestimate.
-	sql := strings.Replace(fmt.Sprintf(likesQuery, ""), " order by cd desc limit 20", "", 1)
-	qry := planLikes(t, sql)
-	_, likesJoin := outerScan(t, qry, "likes")
-	require.Greater(t, likesJoin.Stats.Outcnt, 1e6, "the likes join keeps the general estimate")
+func TestFewKeysBoundSkippedWhileOrderingJoins(t *testing.T) {
+	// 3 build rows against a probe whose join key has 1M distinct values in
+	// 1M rows: each build row matches one probe row.
+	builder := newRuntimeFilterSingleTestBuilder(t, false)
+	builder.qry.StmtType = plan.Query_SELECT
+	join := builder.qry.Nodes[2]
+	join.JoinType = plan.Node_INNER
+	join.OnList[0].GetF().Args[0].Ndv = 1_000_000
+	builder.syntheticNDVCols = map[[2]int32]struct{}{{1, 0}: {}}
+	probe, build := builder.qry.Nodes[0].Stats, builder.qry.Nodes[1].Stats
+	require.Equal(t, float64(3), fewKeysJoinRows(join, builder, probe, build))
+
+	// Join ordering compares subtrees by their counts and keeps the general
+	// estimate, so an underestimated input cannot reorder the joins above it.
+	builder.orderingJoins = true
+	require.True(t, math.IsInf(fewKeysJoinRows(join, builder, probe, build), 1))
+}
+
+func TestSingleKeyRuntimeFilterNeedsLeadingSortKey(t *testing.T) {
+	builder := newRuntimeFilterSingleTestBuilder(t, false)
+	scan, _ := configureRuntimeFilterCompositePK(builder)
+	tag := scan.BindingTags[0]
+	a, b := GetColExpr(scan.TableDef.Cols[0].Typ, tag, 0), GetColExpr(scan.TableDef.Cols[1].Typ, tag, 1)
+	// The keys are b and a, not the whole key (a, b) in order: filter on a,
+	// the column the scan is sorted on first.
+	require.Equal(t, 1, runtimeFilterKeySlot(scan, []*plan.Expr{b, a}))
+	// b alone would test every row of the scan.
+	require.Equal(t, -1, runtimeFilterKeySlot(scan, []*plan.Expr{b, b}))
+}
+
+func TestRuntimeFilterProbesMostSelectiveFirst(t *testing.T) {
+	// The scan reads two keys with 1M distinct values each. One build side
+	// holds 5,000 rows, the other 20: the 20-key filter runs first, and the
+	// 5,000-key filter tests only the rows it keeps.
+	builder := newRuntimeFilterSingleTestBuilder(t, false)
+	scan := builder.qry.Nodes[0]
+	typ := scan.TableDef.Cols[0].Typ
+	tag := scan.BindingTags[0]
+	builder.syntheticNDVCols = map[[2]int32]struct{}{{tag, 0}: {}, {tag, 1}: {}}
+	probe := func(filterTag, colPos int32) *plan.RuntimeFilterSpec {
+		expr := GetColExpr(typ, tag, colPos)
+		expr.Ndv = 1_000_000
+		return &plan.RuntimeFilterSpec{Tag: filterTag, Expr: expr}
+	}
+	weak, strong := probe(1, 1), probe(2, 0)
+	scan.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{weak, strong}
+	for tag, rows := range map[int32]float64{1: 5_000, 2: 20} {
+		builder.qry.Nodes = append(builder.qry.Nodes, &plan.Node{
+			NodeType:               plan.Node_JOIN,
+			NodeId:                 int32(len(builder.qry.Nodes)),
+			Stats:                  &plan.Stats{HashmapStats: &plan.HashMapStats{HashmapSize: rows}},
+			RuntimeFilterBuildList: []*plan.RuntimeFilterSpec{{Tag: tag}},
+		})
+	}
+
+	builder.orderRuntimeFilterProbes()
+	require.Equal(t, []*plan.RuntimeFilterSpec{strong, weak}, scan.RuntimeFilterProbeList)
 }

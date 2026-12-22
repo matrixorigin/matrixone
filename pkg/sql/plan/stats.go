@@ -2261,23 +2261,23 @@ func (builder *QueryBuilder) uniqueKeyRowBound(nodeID int32) float64 {
 // general estimate divides by the smaller input's rows instead, as if its keys
 // covered the larger input's, and keeps nearly all of the larger input.
 //
-// The bound is only as good as the smaller input's row count, so it applies
-// only when a literal LIMIT caps that count. An estimated count can be far too
-// small (a selective filter, a chain of joins), and the bound would carry the
-// error to every join above it.
+// The bound is as good as the smaller input's row count. When that count is an
+// underestimate (a skewed key, a chain of joins), the bound carries the error
+// to every join above it. Join ordering compares whole subtrees by these
+// counts, so it keeps the general estimate: an ordering built on a compounded
+// underestimate can read a large input with no filter at all. The decisions
+// made after ordering (build side, shuffle, runtime filters, aggregation
+// placement) use the bound; each of them reads one join's inputs.
 //
 // DML plans keep the general estimate: index maintenance sizes its own key
 // filters from it.
 func fewKeysJoinRows(node *plan.Node, builder *QueryBuilder, leftStats, rightStats *plan.Stats) float64 {
-	if builder.qry.StmtType != plan.Query_SELECT {
+	if builder.qry.StmtType != plan.Query_SELECT || builder.orderingJoins {
 		return math.Inf(1)
 	}
 	large, small := 0, 1
 	if leftStats.Outcnt < rightStats.Outcnt {
 		large, small = 1, 0
-	}
-	if !limitCapsRows(node.Children[small], builder) {
-		return math.Inf(1)
 	}
 	stats := [2]*plan.Stats{leftStats, rightStats}
 	largeRows, smallRows := stats[large].Outcnt, stats[small].Outcnt
@@ -2301,59 +2301,6 @@ func fewKeysJoinRows(node *plan.Node, builder *QueryBuilder, leftStats, rightSta
 		return math.Inf(1)
 	}
 	return largeRows * smallRows / ndv
-}
-
-// limitCapsRows reports whether a literal LIMIT caps the rows of the subtree
-// at nodeID: the LIMIT is on the subtree's root or below it through nodes that
-// never add rows. An INNER join that reads a table scan by a complete unique
-// key is one: each row of its other input matches at most one scan row.
-func limitCapsRows(nodeID int32, builder *QueryBuilder) bool {
-	for {
-		node := builder.qry.Nodes[nodeID]
-		if node.Limit != nil {
-			if _, ok := literalUint64ForStats(node.Limit, builder); ok {
-				return true
-			}
-		}
-		switch node.NodeType {
-		case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_SORT:
-			if len(node.Children) != 1 {
-				return false
-			}
-			nodeID = node.Children[0]
-		case plan.Node_JOIN:
-			next, ok := uniqueScanJoinInput(node, builder)
-			if !ok {
-				return false
-			}
-			nodeID = next
-		default:
-			return false
-		}
-	}
-}
-
-// uniqueScanJoinInput returns the input of an INNER join whose other input is
-// a table scan read by a complete unique key.
-func uniqueScanJoinInput(node *plan.Node, builder *QueryBuilder) (int32, bool) {
-	if node.JoinType != plan.Node_INNER || len(node.Children) != 2 {
-		return 0, false
-	}
-	keys := make(map[int32][]int32, 2)
-	for _, condition := range node.OnList {
-		if ok, first, second := checkStrictJoinPred(condition); ok {
-			keys[first.RelPos] = append(keys[first.RelPos], first.ColPos)
-			keys[second.RelPos] = append(keys[second.RelPos], second.ColPos)
-		}
-	}
-	for i, childID := range node.Children {
-		scan := builder.qry.Nodes[childID]
-		if scan.NodeType == plan.Node_TABLE_SCAN && scan.TableDef != nil && len(scan.BindingTags) > 0 &&
-			scanUniqueOn(scan, keys[scan.BindingTags[0]]) {
-			return node.Children[1-i], true
-		}
-	}
-	return 0, false
 }
 
 // residualInequalityBuildCapacityBound separates join-order cardinality from the

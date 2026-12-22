@@ -4764,9 +4764,11 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		rootID = builder.pushDownJoinCounts(rootID)
 		rootID = builder.aggPushDown(rootID)
 		builder.rewriteSmallOuterExistentialMarks(rootID)
+		builder.orderingJoins = true
 		ReCalcNodeStats(rootID, builder, true, false, true)
 		rootID = builder.determineJoinOrder(rootID)
 		if err = builder.checkPlanningCanceled(); err != nil {
+			builder.orderingJoins = false
 			return nil, err
 		}
 		builder.foldContradictedScanFilters(rootID)
@@ -4780,6 +4782,8 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 			ReCalcNodeStats(rootID, builder, true, false, true)
 		}
 		rootID = builder.applyAssociativeLaw(rootID)
+		builder.orderingJoins = false
+		ReCalcNodeStats(rootID, builder, true, false, true)
 		builder.determineBuildAndProbeSide(rootID, true)
 		rootID = builder.aggPullup(rootID, rootID)
 		rootID = builder.pushDownGroupedMeasures(rootID)
