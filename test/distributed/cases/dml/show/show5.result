@@ -14,59 +14,59 @@ deptno int unsigned COMMENT '所在部门',
 primary key(empno)
 ) COMMENT='雇员表';
 desc emp;
-Field    Type    Null    Key    Default    Extra    Comment
-empno    INT UNSIGNED(32)    NO    PRI    null    auto_increment    雇员编号
-ename    VARCHAR(15)    YES        null        雇员姓名
-job    VARCHAR(10)    YES        null        雇员职位
-mgr    INT UNSIGNED(32)    YES        null        雇员对应的领导的编号
-hiredate    DATE(0)    YES        null        雇员的雇佣日期
-sal    DECIMAL(7,2)    YES        null        雇员的基本工资
-comm    DECIMAL(7,2)    YES        null        奖金
-deptno    INT UNSIGNED(32)    YES        null        所在部门
+Field    Type    Null    Key    Default    Extra
+empno    int unsigned    NO    PRI    null    auto_increment
+ename    varchar(15)    YES        null
+job    varchar(10)    YES        null
+mgr    int unsigned    YES        null
+hiredate    date    YES        null
+sal    decimal(7,2)    YES        null
+comm    decimal(7,2)    YES        null
+deptno    int unsigned    YES        null
 show columns from emp;
-Field    Type    Null    Key    Default    Extra    Comment
-empno    INT UNSIGNED(32)    NO    PRI    null    auto_increment    雇员编号
-ename    VARCHAR(15)    YES        null        雇员姓名
-job    VARCHAR(10)    YES        null        雇员职位
-mgr    INT UNSIGNED(32)    YES        null        雇员对应的领导的编号
-hiredate    DATE(0)    YES        null        雇员的雇佣日期
-sal    DECIMAL(7,2)    YES        null        雇员的基本工资
-comm    DECIMAL(7,2)    YES        null        奖金
-deptno    INT UNSIGNED(32)    YES        null        所在部门
+Field    Type    Null    Key    Default    Extra
+empno    int unsigned    NO    PRI    null    auto_increment
+ename    varchar(15)    YES        null
+job    varchar(10)    YES        null
+mgr    int unsigned    YES        null
+hiredate    date    YES        null
+sal    decimal(7,2)    YES        null
+comm    decimal(7,2)    YES        null
+deptno    int unsigned    YES        null
 show full columns from emp;
 Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
-empno    INT UNSIGNED(32)    null    NO    PRI    null    auto_increment    select,insert,update,references    雇员编号
-ename    VARCHAR(15)    utf8_bin    YES        null        select,insert,update,references    雇员姓名
-job    VARCHAR(10)    utf8_bin    YES        null        select,insert,update,references    雇员职位
-mgr    INT UNSIGNED(32)    null    YES        null        select,insert,update,references    雇员对应的领导的编号
-hiredate    DATE(0)    null    YES        null        select,insert,update,references    雇员的雇佣日期
-sal    DECIMAL(7,2)    null    YES        null        select,insert,update,references    雇员的基本工资
-comm    DECIMAL(7,2)    null    YES        null        select,insert,update,references    奖金
-deptno    INT UNSIGNED(32)    null    YES        null        select,insert,update,references    所在部门
+empno    int unsigned    null    NO    PRI    null    auto_increment    select,insert,update,references    雇员编号
+ename    varchar(15)    utf8_bin    YES        null        select,insert,update,references    雇员姓名
+job    varchar(10)    utf8_bin    YES        null        select,insert,update,references    雇员职位
+mgr    int unsigned    null    YES        null        select,insert,update,references    雇员对应的领导的编号
+hiredate    date    null    YES        null        select,insert,update,references    雇员的雇佣日期
+sal    decimal(7,2)    null    YES        null        select,insert,update,references    雇员的基本工资
+comm    decimal(7,2)    null    YES        null        select,insert,update,references    奖金
+deptno    int unsigned    null    YES        null        select,insert,update,references    所在部门
 show columns from emp like 'e%';
-Field    Type    Null    Key    Default    Extra    Comment
-empno    INT UNSIGNED(32)    NO    PRI    null    auto_increment    雇员编号
-ename    VARCHAR(15)    YES        null        雇员姓名
+Field    Type    Null    Key    Default    Extra
+empno    int unsigned    NO    PRI    null    auto_increment
+ename    varchar(15)    YES        null
 create view v1 as select empno, ename, job from emp;
 desc v1;
-Field    Type    Null    Key    Default    Extra    Comment
-empno    INT UNSIGNED(32)    NO        null        
-ename    VARCHAR(15)    YES        null        
-job    VARCHAR(10)    YES        null        
+Field    Type    Null    Key    Default    Extra
+empno    int unsigned    NO        null
+ename    varchar(15)    YES        null
+job    varchar(10)    YES        null
 show columns from v1;
-Field    Type    Null    Key    Default    Extra    Comment
-empno    INT UNSIGNED(32)    NO        null        
-ename    VARCHAR(15)    YES        null        
-job    VARCHAR(10)    YES        null        
+Field    Type    Null    Key    Default    Extra
+empno    int unsigned    NO        null
+ename    varchar(15)    YES        null
+job    varchar(10)    YES        null
 show full columns from v1;
 Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
-empno    INT UNSIGNED(32)    null    NO        null        select,insert,update,references    
-ename    VARCHAR(15)    utf8_bin    YES        null        select,insert,update,references
-job    VARCHAR(10)    utf8_bin    YES        null        select,insert,update,references
+empno    int unsigned    null    NO        null        select,insert,update,references
+ename    varchar(15)    utf8_bin    YES        null        select,insert,update,references
+job    varchar(10)    utf8_bin    YES        null        select,insert,update,references
 show columns from v1 like 'e%';
-Field    Type    Null    Key    Default    Extra    Comment
-empno    INT UNSIGNED(32)    NO        null        
-ename    VARCHAR(15)    YES        null        
+Field    Type    Null    Key    Default    Extra
+empno    int unsigned    NO        null
+ename    varchar(15)    YES        null
 CREATE TABLE collations (
 b1 TINYBLOB, b2 BLOB, b3 MEDIUMBLOB, b4 LONGBLOB,
 fixed_bytes BINARY(4), bytes VARBINARY(8), i INT, d DOUBLE,
@@ -83,29 +83,29 @@ t1 TINYTEXT, t2 TEXT, t3 MEDIUMTEXT, t4 LONGTEXT
 ) COLLATE utf8mb4_bin;
 SHOW FULL COLUMNS FROM collations;
 Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
-b1    BLOB(0)    null    YES        null        select,insert,update,references
-b2    BLOB(0)    null    YES        null        select,insert,update,references
-b3    BLOB(0)    null    YES        null        select,insert,update,references
-b4    BLOB(0)    null    YES        null        select,insert,update,references
-fixed_bytes    BINARY(4)    null    YES        null        select,insert,update,references
-bytes    VARBINARY(8)    null    YES        null        select,insert,update,references
-i    INT(32)    null    YES        null        select,insert,update,references
-d    DOUBLE(0)    null    YES        null        select,insert,update,references
-day_col    DATE(0)    null    YES        null        select,insert,update,references
-dt    DATETIME(0)    null    YES        null        select,insert,update,references
-doc    JSON(0)    null    YES        null        select,insert,update,references
-pct%s    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
+b1    blob    null    YES        null        select,insert,update,references
+b2    blob    null    YES        null        select,insert,update,references
+b3    blob    null    YES        null        select,insert,update,references
+b4    blob    null    YES        null        select,insert,update,references
+fixed_bytes    binary(4)    null    YES        null        select,insert,update,references
+bytes    varbinary(8)    null    YES        null        select,insert,update,references
+i    int    null    YES        null        select,insert,update,references
+d    double(0)    null    YES        null        select,insert,update,references
+day_col    date    null    YES        null        select,insert,update,references
+dt    datetime(0)    null    YES        null        select,insert,update,references
+doc    json(0)    null    YES        null        select,insert,update,references
+pct%s    varchar(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
 explicit_general    ENUM('a','b')    utf8mb4_general_ci    YES        null        select,insert,update,references
 explicit_enum_bin    ENUM('a','b')    utf8mb4_bin    YES        null        select,insert,update,references
 explicit_set_general    SET('a','b')    utf8mb4_general_ci    YES        null        select,insert,update,references
 explicit_set    SET('a','b')    utf8mb4_bin    YES        null        select,insert,update,references
-explicit_0900    CHAR(4)    utf8mb4_0900_ai_ci    YES        null        select,insert,update,references
-explicit_general_text    TEXT(0)    utf8mb4_general_ci    YES        null        select,insert,update,references
-explicit_bin    TEXT(0)    utf8mb4_bin    YES        null        select,insert,update,references
-t1    TEXT(0)    utf8mb4_bin    YES        null        select,insert,update,references
-t2    TEXT(0)    utf8mb4_bin    YES        null        select,insert,update,references
-t3    TEXT(0)    utf8mb4_bin    YES        null        select,insert,update,references
-t4    TEXT(0)    utf8mb4_bin    YES        null        select,insert,update,references
+explicit_0900    char(4)    utf8mb4_0900_ai_ci    YES        null        select,insert,update,references
+explicit_general_text    text    utf8mb4_general_ci    YES        null        select,insert,update,references
+explicit_bin    text    utf8mb4_bin    YES        null        select,insert,update,references
+t1    text    utf8mb4_bin    YES        null        select,insert,update,references
+t2    text    utf8mb4_bin    YES        null        select,insert,update,references
+t3    text    utf8mb4_bin    YES        null        select,insert,update,references
+t4    text    utf8mb4_bin    YES        null        select,insert,update,references
 SELECT COLUMN_NAME, CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS
 WHERE TABLE_SCHEMA = 'db9' AND TABLE_NAME = 'collations' AND COLUMN_NAME IN ('pct%s', 'b2')
 ORDER BY COLUMN_NAME;
@@ -118,25 +118,25 @@ Table    Create Table
 inherited_collation    CREATE TABLE `inherited_collation` (\n  `v` varchar(10) DEFAULT NULL,\n  `t` text DEFAULT NULL\n) DEFAULT COLLATE `utf8mb4_unicode_ci`
 SHOW FULL COLUMNS FROM inherited_collation;
 Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
-v    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
-t    TEXT(0)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
+v    varchar(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
+t    text    utf8mb4_unicode_ci    YES        null        select,insert,update,references
 ALTER TABLE inherited_collation ADD COLUMN a VARCHAR(10) COLLATE utf8mb4_general_ci,
 ADD COLUMN u VARCHAR(10) COLLATE utf8mb4_unicode_ci;
 ALTER TABLE inherited_collation MODIFY COLUMN v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci;
 ALTER TABLE inherited_collation RENAME COLUMN u TO u_renamed;
 SHOW FULL COLUMNS FROM inherited_collation;
 Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
-v    VARCHAR(12)    utf8mb4_0900_ai_ci    YES        null        select,insert,update,references
-t    TEXT(0)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
-a    VARCHAR(10)    utf8mb4_general_ci    YES        null        select,insert,update,references
-u_renamed    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
+v    varchar(12)    utf8mb4_0900_ai_ci    YES        null        select,insert,update,references
+t    text    utf8mb4_unicode_ci    YES        null        select,insert,update,references
+a    varchar(10)    utf8mb4_general_ci    YES        null        select,insert,update,references
+u_renamed    varchar(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
 CREATE TABLE copied_collation LIKE inherited_collation;
 SHOW FULL COLUMNS FROM copied_collation;
 Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
-v    VARCHAR(12)    utf8mb4_0900_ai_ci    YES        null        select,insert,update,references
-t    TEXT(0)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
-a    VARCHAR(10)    utf8mb4_general_ci    YES        null        select,insert,update,references
-u_renamed    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
+v    varchar(12)    utf8mb4_0900_ai_ci    YES        null        select,insert,update,references
+t    text    utf8mb4_unicode_ci    YES        null        select,insert,update,references
+a    varchar(10)    utf8mb4_general_ci    YES        null        select,insert,update,references
+u_renamed    varchar(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
 CREATE TABLE inplace_collation (
 c1 VARCHAR(10) COLLATE utf8mb4_bin,
 e ENUM('a') CHARACTER SET utf8mb4,
@@ -147,17 +147,17 @@ INSERT INTO inplace_collation VALUES ('AbC', 'a', 'a', NULL);
 ALTER TABLE inplace_collation RENAME COLUMN c1 TO c2, ALGORITHM=INPLACE;
 SHOW FULL COLUMNS FROM inplace_collation;
 Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
-c2    VARCHAR(10)    utf8mb4_bin    YES        null        select,insert,update,references
+c2    varchar(10)    utf8mb4_bin    YES        null        select,insert,update,references
 e    ENUM('a')    utf8mb4_bin    YES        null        select,insert,update,references
 s    SET('a')    utf8mb4_bin    YES        null        select,insert,update,references
-d    DATALINK(0)    null    YES        null        select,insert,update,references
+d    datalink(0)    null    YES        null        select,insert,update,references
 ALTER TABLE inplace_collation MODIFY COLUMN c2 VARCHAR(10), ALGORITHM=INPLACE;
 SHOW FULL COLUMNS FROM inplace_collation;
 Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
-c2    VARCHAR(10)    utf8mb4_general_ci    YES        null        select,insert,update,references
+c2    varchar(10)    utf8mb4_general_ci    YES        null        select,insert,update,references
 e    ENUM('a')    utf8mb4_bin    YES        null        select,insert,update,references
 s    SET('a')    utf8mb4_bin    YES        null        select,insert,update,references
-d    DATALINK(0)    null    YES        null        select,insert,update,references
+d    datalink(0)    null    YES        null        select,insert,update,references
 SELECT c2 FROM inplace_collation;
 c2
 AbC
@@ -167,8 +167,8 @@ CREATE TABLE ansi_collation ("pct%s" VARCHAR(10) COLLATE utf8mb4_unicode_ci, pla
 SET sql_mode = '';
 SHOW FULL COLUMNS FROM ansi_collation;
 Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
-pct%s    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
-plain    VARCHAR(10)    utf8_bin    YES        null        select,insert,update,references
+pct%s    varchar(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
+plain    varchar(10)    utf8_bin    YES        null        select,insert,update,references
 SHOW CREATE TABLE ansi_collation;
 Table    Create Table
 ansi_collation    CREATE TABLE `ansi_collation` (\n  `pct%s` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,\n  `plain` varchar(10) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
@@ -178,8 +178,8 @@ CREATE TABLE ansi_collation_replay (
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
 SHOW FULL COLUMNS FROM ansi_collation_replay;
 Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
-pct%s    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
-plain    VARCHAR(10)    utf8mb4_bin    YES        null        select,insert,update,references
+pct%s    varchar(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references
+plain    varchar(10)    utf8mb4_bin    YES        null        select,insert,update,references
 SET sql_mode = 'ANSI_QUOTES,NO_BACKSLASH_ESCAPES';
 SET @ansi_comment_ddl = CONCAT('CREATE TABLE ansi_comment ("pct%s" VARCHAR(10) COLLATE utf8mb4_unicode_ci COMMENT ',
 CHAR(39), 'x', CHAR(92), CHAR(39), ')');
@@ -189,11 +189,11 @@ DEALLOCATE PREPARE ansi_comment_stmt;
 SET sql_mode = '';
 SHOW FULL COLUMNS FROM ansi_comment;
 Field    Type    Collation    Null    Key    Default    Extra    Privileges    Comment
-pct%s    VARCHAR(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references    x\
+pct%s    varchar(10)    utf8mb4_unicode_ci    YES        null        select,insert,update,references    x\
 SET sql_mode = @show5_saved_sql_mode;
 CREATE TEMPORARY TABLE temp_floats (`pct%s` DOUBLE, f FLOAT, p FLOAT(16), s DOUBLE(8,2));
 DESC temp_floats;
-Field    Type    Null    Key    Default    Extra    Comment
+Field    Type    Null    Key    Default    Extra
 pct%s    double    YES        null
 f    float    YES        null
 p    float    YES        null

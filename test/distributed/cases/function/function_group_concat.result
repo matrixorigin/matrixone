@@ -359,12 +359,12 @@ insert into group_concat_max_len_01 values (1, 'aa'), (2, 'bb'), (3, 'cc');
 set session group_concat_max_len = 1024;
 prepare group_concat_max_len_stmt from 'select group_concat(s order by s separator "") from group_concat_max_len_01';
 set session group_concat_max_len = 5;
+create temporary table group_concat_force_recompile (id int);
 execute group_concat_max_len_stmt;
 group_concat(s order by s separator )
-aabbc
+aabbcc
 show warnings;
 Level    Code    Message
-Warning    1260    Row 3 was cut by GROUP_CONCAT()
 set session group_concat_max_len = 1024;
 execute group_concat_max_len_stmt;
 group_concat(s order by s separator )
@@ -372,7 +372,26 @@ aabbcc
 show warnings;
 Level    Code    Message
 deallocate prepare group_concat_max_len_stmt;
+drop temporary table group_concat_force_recompile;
 set session group_concat_max_len = 5;
+prepare group_concat_growing_stmt from 'select group_concat(s order by s separator "") from group_concat_max_len_01';
+execute group_concat_growing_stmt;
+group_concat(s order by s separator )
+aabbc
+show warnings;
+Level    Code    Message
+Warning    1260    Row 3 was cut by GROUP_CONCAT()
+set session group_concat_max_len = 1024;
+execute group_concat_growing_stmt;
+group_concat(s order by s separator )
+aabbcc
+set session group_concat_max_len = 5;
+create temporary table group_concat_force_recompile (id int);
+execute group_concat_growing_stmt;
+group_concat(s order by s separator )
+aabbcc
+deallocate prepare group_concat_growing_stmt;
+drop temporary table group_concat_force_recompile;
 select group_concat(s order by s separator '') from group_concat_max_len_01;
 group_concat(s order by s separator )
 aabbc

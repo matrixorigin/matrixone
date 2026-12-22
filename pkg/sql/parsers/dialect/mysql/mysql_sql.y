@@ -631,7 +631,7 @@ func sqlTaskInt64(v any) int64 {
 %type <expr> merge_search_condition_opt
 %type <str> matched_keyword
 %type <statement> transaction_stmt begin_stmt commit_stmt rollback_stmt savepoint_stmt release_savepoint_stmt rollback_to_savepoint_stmt
-%type <statement> explain_stmt explainable_stmt
+%type <statement> explain_stmt explainable_stmt describe_columns_stmt
 %type <statement> set_stmt set_variable_stmt set_password_stmt set_role_stmt set_default_role_stmt set_transaction_stmt set_connection_id_stmt set_logservice_non_voting_replica_num
 %type <statement> lock_stmt lock_table_stmt unlock_table_stmt
 %type <statement> revoke_stmt grant_stmt
@@ -3438,6 +3438,13 @@ unlock_table_stmt:
 
 prepareable_stmt:
     create_stmt
+|   describe_columns_stmt
+|   EXPLAIN ANALYZE select_stmt
+    {
+        $$ = tree.MakeExplainStmt($3, []tree.OptionElem{
+            tree.MakeOptionElem(tree.AnalyzeOption, "NULL"),
+        })
+    }
 |   alter_stmt
 |   insert_stmt
 |   replace_stmt
@@ -3505,15 +3512,23 @@ explainable_stmt:
         $$ = $1
     }
 
-explain_stmt:
+describe_columns_stmt:
     explain_sym unresolved_object_name
     {
         $$ = &tree.ShowColumns{Table: $2}
     }
 |   explain_sym unresolved_object_name column_name
     {
-        $$ = &tree.ShowColumns{Table: $2, ColName: $3}
+        name := $3.ColNameOrigin()
+        $$ = &tree.ShowColumns{Table: $2, ColName: $3, Like: tree.NewComparisonExpr(tree.ILIKE, nil, tree.NewNumVal(name, name, false, tree.P_char))}
     }
+|   explain_sym unresolved_object_name STRING
+    {
+        $$ = &tree.ShowColumns{Table: $2, Like: tree.NewComparisonExpr(tree.ILIKE, nil, tree.NewNumVal($3, $3, false, tree.P_char))}
+    }
+
+explain_stmt:
+    describe_columns_stmt
 |   explain_sym FOR CONNECTION INTEGRAL
     {
         $$ = tree.NewExplainFor("", uint64($4.(int64)))

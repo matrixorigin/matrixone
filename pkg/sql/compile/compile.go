@@ -258,7 +258,7 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 	if c.lockMeta != nil {
 		c.lockMeta.reset(c.proc)
 	}
-	if err := refreshGroupConcatMaxLen(c.scopes, proc); err != nil {
+	if err := refreshGroupConcatMaxLen(c.scopes, proc, c.isPrepare, c.preparedGroupConcatMaxLen); err != nil {
 		return err
 	}
 	rejectZeroTemporal, err := util.RejectZeroTemporalWritePolicy(proc)
@@ -381,6 +381,7 @@ func (c *Compile) clear() {
 	c.remoteFragmentCounts = nil
 	c.remoteExecutionID = uuid.Nil
 	c.isPrepare = false
+	c.preparedGroupConcatMaxLen = 0
 	c.importMemoryPrepared = false
 	c.hasMergeOp = false
 	c.needBlock = false
@@ -640,6 +641,11 @@ func (c *Compile) IsSingleScope(ss []*Scope) bool {
 // SetClientFoundRows supplies the negotiated MySQL counting mode for ODKU.
 func (c *Compile) SetClientFoundRows(found bool) {
 	c.clientFoundRows = found
+}
+
+// SetPreparedGroupConcatMaxLen carries the statement high-water mark into a new physical compile.
+func (c *Compile) SetPreparedGroupConcatMaxLen(maxLen uint64) {
+	c.preparedGroupConcatMaxLen = maxLen
 }
 
 func (c *Compile) SetIsPrepare(isPrepare bool) {
@@ -1419,6 +1425,11 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
 		ss = c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, ss)))
+		if node.NodeType == plan.Node_PROJECT && node.ExtraOptions == plan2.SequencePublication {
+			source := materialized.NewSource(1)
+			source.RequireCompletionOf([]*materialized.Source{source})
+			ss = c.materializeInput(ss, source)
+		}
 		return ss, nil
 	case plan.Node_AGG:
 		ss, err = c.compilePlanScope(step, node.Children[0], nodes)
@@ -4565,7 +4576,7 @@ func (c *Compile) compileUnion(node *plan.Node, left []*Scope, right []*Scope) (
 	left = append(left, right...)
 	rs := c.newMergeScope(left)
 	currentFirstFlag := c.anal.isFirst
-	op := constructGroup(gn, true, c.proc)
+	op := constructGroup(gn, true, c.proc, c.preparedGroupConcatMaxLen)
 	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(op)
 	if len(gn.GroupBy) != len(node.ProjectList) {
@@ -5469,7 +5480,7 @@ func (c *Compile) compileWin(node *plan.Node, ss []*Scope) []*Scope {
 	// Keep the window on one coordinator pipeline. An already serial local
 	// input needs neither a connector nor another merge receiver.
 	ss = c.singleCoordinatorInput(ss)
-	arg := constructWindow(c.proc.Ctx, node, c.proc)
+	arg := constructWindow(c.proc.Ctx, node, c.proc, c.preparedGroupConcatMaxLen)
 	arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
 	ss[0].setRootOperator(arg)
 	c.anal.isFirst = false
@@ -5480,7 +5491,7 @@ func (c *Compile) compileTimeWin(node *plan.Node, ss []*Scope) []*Scope {
 	rs := c.newMergeScope(ss)
 
 	currentFirstFlag := c.anal.isFirst
-	arg := constructTimeWindow(c.proc.Ctx, node, c.proc)
+	arg := constructTimeWindow(c.proc.Ctx, node, c.proc, c.preparedGroupConcatMaxLen)
 	arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(arg)
 	c.anal.isFirst = false
@@ -5634,14 +5645,14 @@ func (c *Compile) compileSample(node *plan.Node, ss []*Scope) []*Scope {
 func (c *Compile) compileTPGroup(node *plan.Node, ss []*Scope, ns []*plan.Node) []*Scope {
 	currentFirstFlag := c.anal.isFirst
 	if ss[0].HasPartialResults {
-		op := constructGroup(node, false, c.proc)
+		op := constructGroup(node, false, c.proc, c.preparedGroupConcatMaxLen)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
 		arg := constructMergeGroup(node, op.Aggs)
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(arg)
 	} else {
-		op := constructGroup(node, true, c.proc)
+		op := constructGroup(node, true, c.proc, c.preparedGroupConcatMaxLen)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
 	}
@@ -5674,7 +5685,7 @@ func (c *Compile) compileMergeGroup(node *plan.Node, ss []*Scope, ns []*plan.Nod
 		mergeToGroup := c.newMergeScope(ss)
 
 		currentFirstFlag := c.anal.isFirst
-		op := constructGroup(node, false, c.proc)
+		op := constructGroup(node, false, c.proc, c.preparedGroupConcatMaxLen)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		mergeToGroup.setRootOperator(op)
 		c.anal.isFirst = false
@@ -5693,7 +5704,7 @@ func (c *Compile) compileMergeGroup(node *plan.Node, ss []*Scope, ns []*plan.Nod
 
 		currentFirstFlag := c.anal.isFirst
 		for i := range ss {
-			op := constructGroup(node, false, c.proc)
+			op := constructGroup(node, false, c.proc, c.preparedGroupConcatMaxLen)
 			op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			ss[i].setRootOperator(op)
 
@@ -5724,7 +5735,7 @@ func (c *Compile) compileOrderedGroupConcat(
 	ss = c.mergeShuffleScopesIfNeeded(ss, false)
 	rs := c.newMergeScope(ss)
 	currentFirstFlag := c.anal.isFirst
-	op := constructGroup(node, true, c.proc)
+	op := constructGroup(node, true, c.proc, c.preparedGroupConcatMaxLen)
 	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(op)
 	c.anal.isFirst = false
@@ -5775,7 +5786,7 @@ func (c *Compile) compileLocalShuffleGroup(node *plan.Node, inputSS []*Scope, no
 	shuffleArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	inputSS[0].setRootOperator(shuffleArg)
 
-	groupOp := constructGroup(node, true, c.proc)
+	groupOp := constructGroup(node, true, c.proc, c.preparedGroupConcatMaxLen)
 	groupOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	inputSS[0].setRootOperator(groupOp)
 
@@ -5787,7 +5798,7 @@ func (c *Compile) compileShuffleGroup(node *plan.Node, inputSS []*Scope, nodes [
 	if node.Stats.HashmapStats.ShuffleMethod == plan.ShuffleMethod_Reuse {
 		currentFirstFlag := c.anal.isFirst
 		for i := range inputSS {
-			op := constructGroup(node, true, c.proc)
+			op := constructGroup(node, true, c.proc, c.preparedGroupConcatMaxLen)
 			op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			inputSS[i].setRootOperator(op)
 		}
@@ -5842,7 +5853,7 @@ func (c *Compile) compileShuffleGroup(node *plan.Node, inputSS []*Scope, nodes [
 
 	currentIsFirst := c.anal.isFirst
 	for i := range shuffleGroups {
-		groupOp := constructGroup(node, true, c.proc)
+		groupOp := constructGroup(node, true, c.proc, c.preparedGroupConcatMaxLen)
 		groupOp.SetAnalyzeControl(c.anal.curNodeIdx, currentIsFirst)
 		shuffleGroups[i].setRootOperator(groupOp)
 	}
@@ -8148,4 +8159,29 @@ func (c *Compile) isCCPRTaskTransaction() bool {
 		}
 	}
 	return false
+}
+
+// materializeInput merges producers into one local, spillable source. The
+// caller defines which producers must finish before its reader may start.
+func (c *Compile) materializeInput(ss []*Scope, source *materialized.Source) []*Scope {
+	if c.materializedSources == nil {
+		c.materializedSources = make(map[int32]*materialized.Source)
+	}
+	// CTE step IDs are below this range. Vector sources use negative IDs.
+	key := int32(len(c.pn.GetQuery().Steps) + len(c.materializedSources))
+	c.materializedSources[key] = source
+	producer := c.newMergeScope(c.groupShuffleBucketsByCNIfNeeded(ss))
+	dispatch := constructDispatchLocal(true, true, false, false, nil)
+	dispatch.MaterializedSource = source
+	dispatch.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	producer.setRootOperator(dispatch)
+	consumer := c.newEmptyMergeScope()
+	consumer.Proc = c.proc.NewNoContextChildProc(0)
+	consumer.PreScopes = []*Scope{producer}
+	reader := merge.NewArgument().WithSinkScan(true)
+	reader.MaterializedSource = source
+	reader.MaterializedReaderID = 0
+	reader.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	consumer.setRootOperator(reader)
+	return []*Scope{consumer}
 }

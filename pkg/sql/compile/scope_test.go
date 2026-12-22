@@ -72,7 +72,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestRefreshGroupConcatMaxLenForPreparedCompileReuse(t *testing.T) {
+func TestRefreshGroupConcatMaxLenForNonPreparedCompileReuse(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	sessionMaxLen := int64(5)
 	proc.SetResolveVariableFunc(func(name string, system, global bool) (interface{}, error) {
@@ -113,14 +113,14 @@ func TestRefreshGroupConcatMaxLenForPreparedCompileReuse(t *testing.T) {
 		{RootOp: windowArg},
 	}
 
-	require.NoError(t, refreshGroupConcatMaxLen(scopes, proc))
+	require.NoError(t, refreshGroupConcatMaxLen(scopes, proc, false, 0))
 	require.Equal(t, aggexec.EncodeGroupConcatConfig("", 5), groupArg.Aggs[0].GetExtraConfig())
 	require.Equal(t, aggexec.EncodeGroupConcatOrderedConfig(orderConfig, 5), groupArg.Aggs[1].GetExtraConfig())
 	require.Equal(t, aggexec.EncodeGroupConcatConfig("|", 5), mergeGroupArg.Aggs[0].GetExtraConfig())
 	require.Equal(t, aggexec.EncodeGroupConcatConfig(",", 5), windowArg.Aggs[0].GetExtraConfig())
 
 	sessionMaxLen = 1024
-	require.NoError(t, refreshGroupConcatMaxLen(scopes, proc))
+	require.NoError(t, refreshGroupConcatMaxLen(scopes, proc, false, 0))
 	require.Equal(t, aggexec.EncodeGroupConcatConfig("", 1024), groupArg.Aggs[0].GetExtraConfig())
 	require.Equal(t, aggexec.EncodeGroupConcatOrderedConfig(orderConfig, 1024), groupArg.Aggs[1].GetExtraConfig())
 	require.Equal(t, aggexec.EncodeGroupConcatConfig("|", 1024), mergeGroupArg.Aggs[0].GetExtraConfig())
@@ -3466,5 +3466,23 @@ func TestCompileODKUArbiterPreservesSingleLocalOwner(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPreparedGroupConcatFloorM4A(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	limit := int64(4)
+	proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) { return limit, nil })
+	arg := group.NewArgument()
+	defer arg.Release()
+	arg.Aggs = []aggexec.AggFuncExecExpression{aggexec.MakeAggFunctionExpression(aggexec.AggIdOfGroupConcat, false, nil, aggexec.EncodeGroupConcatConfig(":", 100))}
+	scopes := []*Scope{{RootOp: arg}}
+	for _, tc := range []struct {
+		session int64
+		want    uint64
+	}{{4, 100}, {150, 150}, {4, 150}} {
+		limit = tc.session
+		require.NoError(t, refreshGroupConcatMaxLen(scopes, proc, true, 0))
+		require.Equal(t, aggexec.EncodeGroupConcatConfig(":", tc.want), arg.Aggs[0].GetExtraConfig())
 	}
 }

@@ -581,7 +581,7 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 		} else if item := b.ctx.aliasMap[col]; item != nil && int(item.idx) < len(b.ctx.projects) {
 			return b.bindSelectAlias(col, item.idx, depth)
 		} else {
-			err = moerr.NewInvalidInputf(localErrCtx, "column %s does not exist", name)
+			err = moerr.NewBadFieldErrorf(localErrCtx, "invalid input: column %s does not exist", name)
 		}
 	} else {
 		binding := b.resolveTableBinding(b.ctx, db, table)
@@ -594,7 +594,7 @@ func (b *baseBinder) resolveColRef(astExpr *tree.UnresolvedName, depth int32, is
 				typ = DeepCopyType(binding.types[colPos])
 				relPos = binding.tag
 			} else {
-				err = moerr.NewInvalidInputf(localErrCtx, "column '%s' does not exist", name)
+				err = moerr.NewBadFieldErrorf(localErrCtx, "invalid input: column '%s' does not exist", name)
 			}
 		} else {
 			err = moerr.NewInvalidInputf(localErrCtx, "missing FROM-clause entry for table '%v'", table)
@@ -3112,6 +3112,17 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 	if err != nil {
 		return nil, err
 	}
+	// Resolving the subject after ENUM conversion keeps plain literals out
+	// of the display cast, which would discard their connection collation.
+	switch name {
+	case "like", "reg_match", "not_reg_match":
+		if len(args) >= 2 && enumPlainTextLiteral(args[0]) && enumPlainTextLiteral(args[1]) &&
+			args[0].Typ.EnumEncoding == 0 && args[1].Typ.EnumEncoding == 0 &&
+			b.connectionStringCollation() == types.CharsetUTF8 {
+			args[0] = DeepCopyExpr(args[0])
+			args[0].Typ.EnumEncoding = uint32(types.CharsetUTF8)
+		}
+	}
 	if err = b.bindOrdinaryVariableStringComparison(name, args); err != nil {
 		return nil, err
 	}
@@ -4953,6 +4964,15 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		}
 
 	case "timediff":
+		// Literal strings have known precision. Leave dynamic strings at the
+		// overload's full precision so later rows cannot lose fractional digits.
+		if len(args) == 2 && args[0].GetLit() != nil && args[1].GetLit() != nil {
+			left, lok := args[0].GetLit().Value.(*plan.Literal_Sval)
+			right, rok := args[1].GetLit().Value.(*plan.Literal_Sval)
+			if lok && rok {
+				returnType.Scale = max(timeDiffLiteralScale(left.Sval), timeDiffLiteralScale(right.Sval))
+			}
+		}
 		if len(argsType) == len(argsCastType) {
 			for i := range argsType {
 				if int(argsType[i].Oid) == int(types.T_time) && int(argsCastType[i].Oid) == int(types.T_datetime) {
@@ -5065,6 +5085,12 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 					args[idx] = userVariableTextRead(args[idx])
 					if argsType[idx].IsNumeric() {
 						(stringCollation{rank: 5}).apply(&typ)
+					} else if idx == 0 && (name == "reg_match" || name == "not_reg_match") {
+						// The regexp matcher reads the subject's collation. A
+						// CHAR/TEXT to VARCHAR cast must carry that metadata.
+						if collation, ok := expressionStringCollation(args[idx]); ok {
+							collation.apply(&typ)
+						}
 					}
 				}
 				if idx == 1 && args[idx].GetP() != nil && argsType[idx].Oid == types.T_text &&
@@ -6858,4 +6884,19 @@ func (b *baseBinder) defaultNumericOuterType() *plan.Type {
 		return &typ
 	}
 	return nil
+}
+
+func timeDiffLiteralScale(value string) int32 {
+	dot := strings.LastIndexByte(value, '.')
+	if dot < 0 {
+		return 0
+	}
+	var scale int32
+	for _, c := range value[dot+1:] {
+		if c < '0' || c > '9' || scale == 6 {
+			break
+		}
+		scale++
+	}
+	return scale
 }

@@ -2526,6 +2526,7 @@ func createPrepareStmtInSession(
 	prepareSchedulingIntent := querySchedulingIntentForStatementWithSQLMode(
 		owner, originSQL, sqlMode)
 	var comp *compile.Compile
+	groupConcatMaxLen := sessionGroupConcatMaxLen(owner)
 	prepareControl := preparePlan.GetDcl().GetPrepare()
 	legacyIDs, err := legacyEmptyResultScanIDs(prepareControl.GetPlan())
 	if err != nil {
@@ -2553,7 +2554,7 @@ func createPrepareStmtInSession(
 		(!prepareSchedulingIntent.Explicit ||
 			schedule.ValidateSchedulingIntent(prepareSchedulingIntent) != "") {
 		//only DQL & DML will pre compile
-		comp, err = createCompile(execCtx, executionSes, executionProc, originSQL, originSQL, &sqlMode, saveStmt, prepareControl.Plan, owner.GetOutputCallback(execCtx), true, nil, nil)
+		comp, err = createCompile(execCtx, executionSes, executionProc, originSQL, originSQL, &sqlMode, saveStmt, prepareControl.Plan, owner.GetOutputCallback(execCtx), true, groupConcatMaxLen, nil, nil)
 		if err != nil {
 			if !moerr.IsMoErrCode(err, moerr.ErrCantCompileForPrepare) {
 				return nil, err
@@ -2571,6 +2572,7 @@ func createPrepareStmtInSession(
 		Name:                  preparePlan.GetDcl().GetPrepare().GetName(),
 		Sql:                   originSQL,
 		compile:               comp,
+		groupConcatMaxLen:     groupConcatMaxLen,
 		PreparePlan:           preparePlan,
 		PrepareStmt:           saveStmt,
 		rebindPublishedView:   protected != nil,

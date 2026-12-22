@@ -412,6 +412,13 @@ func (tcc *TxnCompilerContext) GetDatabaseCreateSql(dbName string, snapshot *pla
 	return database.GetCreateSql(tempCtx), nil
 }
 
+func (tcc *TxnCompilerContext) LoadFileRoot() string {
+	if pu := getPuIfPresent(tcc.GetSession().GetService()); pu != nil && pu.SV != nil {
+		return pu.SV.SecureFilePriv
+	}
+	return ""
+}
+
 func (tcc *TxnCompilerContext) GetConfig(varName string, dbName string, tblName string) (string, error) {
 	switch varName {
 	case "unique_check_on_autoincr":
@@ -1491,4 +1498,11 @@ func (tcc *TxnCompilerContext) BoundEqualityRows(table *plan.TableDef, column *p
 		return 0, 0
 	}
 	return observer.BoundEqualityRows(tcc.GetContext(), th.GetTxn(), tcc.GetProcess(), table, column, filter)
+}
+
+func (tcc *TxnCompilerContext) SessionShowFields() uint64 {
+	if ses, ok := tcc.GetSession().(*Session); ok {
+		return ses.showFields.Load()
+	}
+	return 0
 }
