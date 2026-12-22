@@ -80,3 +80,25 @@ DROP TABLE regexp_subject_collation;
 -- Preserve the explicit comparison collation in both predicate spellings.
 SELECT 'AAB' COLLATE utf8mb4_unicode_ci REGEXP 'a(?=b)' AS op_ci, REGEXP_LIKE('AAB' COLLATE utf8mb4_unicode_ci, 'a(?=b)') AS fn_ci, REGEXP_LIKE('AAB', 'a(?=b)' COLLATE utf8mb4_unicode_ci, 'n') AS flag_ci, REGEXP_LIKE('AAB', 'a(?=b)' COLLATE utf8mb4_unicode_ci, 'c') AS flag_cs;
 SELECT 'Apple' REGEXP (('apple')) COLLATE utf8mb4_unicode_ci AS paren_ci, '中' COLLATE utf8mb4_bin LIKE '_' AS one_character, '中' COLLATE utf8mb4_bin LIKE '__' AS two_characters;
+
+-- #35576: explicit literal collations
+SELECT 'Apple' LIKE 'apple' COLLATE utf8mb4_unicode_ci AS v;
+SELECT 'Apple' = 'apple' COLLATE utf8mb4_unicode_ci AS v;
+SELECT 'Apple' REGEXP 'apple' COLLATE utf8mb4_unicode_ci AS v;
+SELECT 'Apple' LIKE 'apple' COLLATE utf8mb4_bin AS v;
+SELECT 'Apple' = 'apple' COLLATE utf8mb4_bin AS v;
+SELECT 'Apple' REGEXP 'apple' COLLATE utf8mb4_bin AS v;
+
+-- #35577: predicate lookarounds, atomic groups and backreferences
+SELECT 'aab' REGEXP 'a(?=b)' AS v;
+SELECT 'aab' REGEXP 'a(?!c)' AS v;
+SELECT 'aab' REGEXP '(?<=a)b' AS v;
+SELECT 'aab' REGEXP '(?<!c)b' AS v;
+SELECT 'aab' REGEXP '(?>a)b' AS v;
+SELECT 'aab' REGEXP '(a)\\1' AS v;
+SELECT 'aac' REGEXP 'a(?=b)' AS v;
+SELECT 'ac' REGEXP 'a(?!c)' AS v;
+SELECT 'cb' REGEXP '(?<=a)b' AS v;
+SELECT 'cb' REGEXP '(?<!c)b' AS v;
+SELECT 'ac' REGEXP '(?>a)b' AS v;
+SELECT 'ab' REGEXP '(a)\\1' AS v;

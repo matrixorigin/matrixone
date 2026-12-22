@@ -134,3 +134,57 @@ op_ci    fn_ci    flag_ci    flag_cs
 SELECT 'Apple' REGEXP (('apple')) COLLATE utf8mb4_unicode_ci AS paren_ci, '中' COLLATE utf8mb4_bin LIKE '_' AS one_character, '中' COLLATE utf8mb4_bin LIKE '__' AS two_characters;
 paren_ci    one_character    two_characters
 1    1    0
+SELECT 'Apple' LIKE 'apple' COLLATE utf8mb4_unicode_ci AS v;
+v
+1
+SELECT 'Apple' = 'apple' COLLATE utf8mb4_unicode_ci AS v;
+v
+1
+SELECT 'Apple' REGEXP 'apple' COLLATE utf8mb4_unicode_ci AS v;
+v
+1
+SELECT 'Apple' LIKE 'apple' COLLATE utf8mb4_bin AS v;
+v
+0
+SELECT 'Apple' = 'apple' COLLATE utf8mb4_bin AS v;
+v
+0
+SELECT 'Apple' REGEXP 'apple' COLLATE utf8mb4_bin AS v;
+v
+0
+SELECT 'aab' REGEXP 'a(?=b)' AS v;
+v
+1
+SELECT 'aab' REGEXP 'a(?!c)' AS v;
+v
+1
+SELECT 'aab' REGEXP '(?<=a)b' AS v;
+v
+1
+SELECT 'aab' REGEXP '(?<!c)b' AS v;
+v
+1
+SELECT 'aab' REGEXP '(?>a)b' AS v;
+v
+1
+SELECT 'aab' REGEXP '(a)\\1' AS v;
+v
+1
+SELECT 'aac' REGEXP 'a(?=b)' AS v;
+v
+0
+SELECT 'ac' REGEXP 'a(?!c)' AS v;
+v
+0
+SELECT 'cb' REGEXP '(?<=a)b' AS v;
+v
+0
+SELECT 'cb' REGEXP '(?<!c)b' AS v;
+v
+0
+SELECT 'ac' REGEXP '(?>a)b' AS v;
+v
+0
+SELECT 'ab' REGEXP '(a)\\1' AS v;
+v
+0
