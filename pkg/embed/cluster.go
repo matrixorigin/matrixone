@@ -466,6 +466,18 @@ func (c *cluster) createServiceOperators(from int) error {
 		}
 		if c.options.testing {
 			s.Adjust(applyTestingHAKeeperBackendReadTimeout)
+			if s.serviceType == metadata.ServiceType_TN {
+				s.Adjust(func(cfg *ServiceConfig) {
+					// Small local tables typically flush well before the 500ms retry.
+					tn := cfg.TN_please_use_getTNServiceConfig
+					if tn == nil {
+						tn = cfg.TNCompatible
+					}
+					if tn != nil {
+						tn.Ckp.EarlyTableFlushCheck = 50 * time.Millisecond
+					}
+				})
+			}
 		}
 
 		if c.options.preStart != nil {
