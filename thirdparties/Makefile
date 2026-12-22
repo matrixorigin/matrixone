@@ -111,6 +111,8 @@ all: init usearch xxhash jemalloc pbitmap onnxruntime tinycc
 # parallel job starts and buries the error in its output. Only the tools of the
 # requested libraries that Make is going to build are required: an install/
 # restored from a cache or another worktree needs none of them.
+# A downloaded file that is there but outdated is left to the download script,
+# which verifies it and names the missing curl itself.
 # $(CXX) counts only when it was set: otherwise CMake looks for these itself.
 CXX_CANDIDATES=$(if $(filter default undefined,$(origin CXX)),c++ g++ clang++,$(firstword $(CXX)))
 # The prerequisites that make Make rebuild a library, for its rule and the check.
@@ -142,8 +144,7 @@ check-tools:
 	if builds "$(call requested,jemalloc install/lib/libjemalloc.a)" install/lib/libjemalloc.a; then need bzip2; need shasum perl perl; need_cc; fi; \
 	if builds "$(call requested,tinycc install/lib/$(TINYCC_LIB))" install/lib/$(TINYCC_LIB) $(TINYCC_DEPS); then need patch; need shasum perl perl; need_cc; fi; \
 	if builds "$(call requested,pbitmap install/lib/libpbitmap.a)" install/lib/libpbitmap.a $(PBITMAP_DEPS); then need_cc; fi; \
-	if [ -n "$(call requested,onnxruntime)" ] && [ ! -r "$(ONNX_PREBUILT_DIR)/$(ONNX_LIB)" ] && \
-		! echo "$(ONNX_SHA256)  install/lib/$(ONNX_LIB)" | { sha256sum -c - || shasum -a 256 -c -; } >/dev/null 2>&1; then \
+	if [ -n "$(call requested,onnxruntime)" ] && [ ! -f "install/lib/$(ONNX_LIB)" ] && [ ! -f "$(ONNX_PREBUILT_DIR)/$(ONNX_LIB)" ]; then \
 		need "$${MO_DOWNLOAD_CURL_BIN:-curl}" curl curl; \
 	fi; \
 	[ -n "$$missing" ] || exit 0; \
