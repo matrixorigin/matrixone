@@ -425,7 +425,11 @@ func (f *bufferedRangeRead) readAttempt(ctx, closing context.Context, idle *idle
 		}
 	case errors.Is(cause, errRangeOpenTimeout) &&
 		!moerr.IsMoErrCode(err, moerr.ErrFileNotFound) && !errors.Is(err, ErrObjectChanged):
-		err = errRangeOpenTimeout
+		// MinIO can recover the provider code from headers even when
+		// the watchdog interrupts the error body. Keep it for the SDK budget.
+		if !isRetryableMinioRangeError(err) {
+			err = errRangeOpenTimeout
+		}
 	}
 	openErr := err
 	var identity ObjectIdentity
@@ -593,13 +597,14 @@ func (f *bufferedRangeRead) canRetry(ctx, closing context.Context, storage range
 		errors.Is(err, errSourceIdle) || errors.Is(err, ErrObjectChanged) || moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
 		return false
 	}
+	// Bucket location lookups only report status through the provider error.
+	if status == 0 {
+		status, _ = objectStorageStatusCode(err)
+	}
 	// A stalled error body still has a usable HTTP status. Only the
 	// attempt was canceled, so let the provider apply its retry budget.
 	if errors.Is(err, errRangeOpenTimeout) && status < 400 {
 		return false
-	}
-	if status == 0 {
-		status, _ = objectStorageStatusCode(err)
 	}
 	if status > 0 && status < 400 && status != http.StatusPartialContent {
 		return false

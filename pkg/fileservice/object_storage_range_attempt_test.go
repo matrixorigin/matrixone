@@ -858,6 +858,107 @@ func TestBufferedRangeAWSStalledErrorBudget(t *testing.T) {
 	require.False(t, retry(errRangeOpenTimeout, http.StatusServiceUnavailable))
 }
 
+func TestBufferedRangeMinioStalledProviderError(t *testing.T) {
+	const data = "0123456789"
+	for _, tc := range []struct {
+		name   string
+		status int
+		code   string
+	}{
+		{"initial", http.StatusBadRequest, "SlowDown"},
+		{"conditional", http.StatusForbidden, "ExpiredToken"},
+		{"location", http.StatusServiceUnavailable, ""},
+		{"exhausted", http.StatusBadRequest, "SlowDown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, _, _ := newPrefetchRangeFS(t, 0, len(data))
+			clock := newRangeTestClock(fs.server)
+			var waits, calls atomic.Int64
+			fs.server.rangeRecovery.wait = func(ctx context.Context, _ time.Duration) error {
+				waits.Add(1)
+				if heldRoom(fs.server) != 0 {
+					t.Error("retry backoff holds room")
+				}
+				return ctx.Err()
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Has("location") {
+					_, _ = io.WriteString(w, "<LocationConstraint>us-east-1</LocationConstraint>")
+					return
+				}
+				if tc.name == "conditional" {
+					if r.Header.Get("If-Match") == "" {
+						writeRangeHTTP(w, data, 0)
+						_, _ = io.WriteString(w, data[:3])
+						return
+					}
+					writeRangeHTTP(w, data, 3)
+					_, _ = io.WriteString(w, data[3:])
+					return
+				}
+				writeRangeHTTP(w, data, 0)
+				_, _ = io.WriteString(w, data)
+			}))
+			t.Cleanup(srv.Close)
+			transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				n := calls.Add(1)
+				if tc.name == "conditional" {
+					if n == 1 {
+						return http.DefaultTransport.RoundTrip(req)
+					}
+					if req.Header.Get("If-Match") != `"fixture"` || req.Header.Get("Range") != "bytes=3-9" {
+						t.Error("lost conditional range")
+					}
+					n--
+				}
+				if n > 1 && tc.name != "exhausted" {
+					return http.DefaultTransport.RoundTrip(req)
+				}
+				if tc.name == "location" && !req.URL.Query().Has("location") {
+					t.Error("expected bucket location lookup")
+				}
+				header := make(http.Header)
+				header.Set("x-minio-error-code", tc.code)
+				return &http.Response{
+					Request: req, StatusCode: tc.status, Header: header,
+					Body: io.NopCloser(readerFunc(func([]byte) (int, error) {
+						clock.advance(fs.server.rangeRecovery.noBytes)
+						if err := req.Context().Err(); err != nil {
+							return 0, err
+						}
+						t.Error("watchdog did not cancel the stalled request")
+						return 0, io.ErrUnexpectedEOF
+					})),
+				}, nil
+			})
+			raw := rangeHTTPTestSDK(t, "minio", srv, transport).(*MinioSDK)
+			if tc.name == "location" {
+				raw.options.Region = ""
+				require.NoError(t, raw.newClients())
+			}
+			fs.server.raw = raw
+			got := receiveRangeTest(t, startRangeTestRead(t.Context(), fs, 0, int64(len(data))))
+			if tc.name == "exhausted" {
+				var provider minio.ErrorResponse
+				require.ErrorAs(t, got.err, &provider)
+				require.Equal(t, tc.code, provider.Code)
+				require.Equal(t, tc.status, provider.StatusCode)
+				require.EqualValues(t, minio.MaxRetry, calls.Load())
+				require.EqualValues(t, minio.MaxRetry-1, waits.Load())
+			} else {
+				require.NoError(t, got.err)
+				require.Equal(t, data, string(got.data))
+				if tc.name == "initial" {
+					require.EqualValues(t, 2, calls.Load())
+				} else {
+					require.EqualValues(t, 3, calls.Load())
+				}
+			}
+			assertRangeReleased(t, fs)
+		})
+	}
+}
+
 func TestBufferedRangeStalled503Retry(t *testing.T) {
 	const data = "0123456789"
 	for _, backend := range []string{"aws", "cos", "minio", "oss"} {

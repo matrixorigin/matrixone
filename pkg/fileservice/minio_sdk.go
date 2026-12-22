@@ -831,6 +831,15 @@ func minioRangeError(resp *http.Response, location bool) ([]byte, minio.ErrorRes
 	return raw, apiErr, readErr
 }
 
+func minioRetryableResponse(resp minio.ErrorResponse) bool {
+	return minioRetryableStatus[resp.StatusCode] || minioRetryableCodes[resp.Code]
+}
+
+func isRetryableMinioRangeError(err error) bool {
+	var resp minio.ErrorResponse
+	return errors.As(err, &resp) && resp.StatusCode >= 400 && minioRetryableResponse(resp)
+}
+
 func (a *MinioSDK) minioRangeResponseHandler(open *rangeOpen, requestErr *error) func(*http.Request, bool, *http.Response, error) (*http.Response, error) {
 	return func(req *http.Request, target bool, resp *http.Response, err error) (*http.Response, error) {
 		location := !target && req.Method == http.MethodGet && req.URL.Query().Has("location")
@@ -845,7 +854,7 @@ func (a *MinioSDK) minioRangeResponseHandler(open *rangeOpen, requestErr *error)
 				case "AccessDenied", "AuthorizationHeaderMalformed", "InvalidRegion", "NotImplemented":
 					// Let the SDK interpret its location fallbacks.
 				default:
-					if minioRetryableStatus[apiErr.StatusCode] || minioRetryableCodes[apiErr.Code] {
+					if minioRetryableResponse(apiErr) {
 						// Codes supplied by headers survive a truncated body.
 						*requestErr = apiErr
 						open.cancel(apiErr)
@@ -861,7 +870,7 @@ func (a *MinioSDK) minioRangeResponseHandler(open *rangeOpen, requestErr *error)
 			case readErr != nil:
 				err = readErr
 				if !conditionalRangeConflict(apiErr.StatusCode) && apiErr.StatusCode != http.StatusRequestedRangeNotSatisfiable &&
-					(minioRetryableStatus[apiErr.StatusCode] || minioRetryableCodes[apiErr.Code]) {
+					minioRetryableResponse(apiErr) {
 					// A provider status or retryable header code is still
 					// authoritative when the error body is truncated.
 					err = apiErr
