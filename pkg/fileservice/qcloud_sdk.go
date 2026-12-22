@@ -718,6 +718,9 @@ func (*QCloudSDK) rangeRetryable() func(error, int) bool {
 		if status >= 400 && status < 500 && status != http.StatusRequestTimeout && status != http.StatusTooManyRequests {
 			return false
 		}
+		if errors.Is(err, errRangeOpenTimeout) {
+			return status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
+		}
 		return IsRetryableError(err)
 	}
 }

@@ -503,13 +503,12 @@ func TestBufferedRangeTransientHTTP(t *testing.T) {
 		start   = 4
 		end     = 14
 		prefix  = 3
-		etag    = `"fixture"`
 		version = "version+1"
 	)
 	for _, backend := range []string{"aws", "cos", "minio", "oss"} {
 		t.Run(backend, func(t *testing.T) {
 			cases := []string{
-				"open_503", "open_429", "open_reset", "body_eof", "body_version_reset",
+				"open_503", "open_429", "open_reset", "body_eof", "body_empty_tag", "body_unknown_size", "body_version_reset",
 				"body_version_only_reset", "body_version_weak_etag_reset",
 				"body_no_identity", "body_zero_no_identity", "not_found", "forbidden", "bad_request", "truncated_bad_request",
 			}
@@ -534,6 +533,10 @@ func TestBufferedRangeTransientHTTP(t *testing.T) {
 						code = "Fixture"
 					}
 					truncatedWithCode := strings.HasPrefix(name, "open_truncated_")
+					etag := `"fixture"`
+					if name == "body_empty_tag" {
+						etag = `""`
+					}
 					bodyFailure := strings.HasPrefix(name, "body_")
 					versioned := name == "body_version_reset" || name == "body_version_only_reset" || name == "body_version_weak_etag_reset"
 					expectVersionParam := name == "body_version_only_reset" || name == "body_version_weak_etag_reset"
@@ -601,7 +604,11 @@ func TestBufferedRangeTransientHTTP(t *testing.T) {
 							w.Header().Set(versionHeader, version)
 						}
 						w.Header().Set("Last-Modified", time.Unix(1, 0).UTC().Format(http.TimeFormat))
-						w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, end-1, len(data)))
+						total := strconv.Itoa(len(data))
+						if first && name == "body_unknown_size" {
+							total = "*"
+						}
+						w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%s", offset, end-1, total))
 						w.Header().Set("Content-Length", strconv.Itoa(end-offset))
 						w.WriteHeader(http.StatusPartialContent)
 						if first && bodyFailure {
@@ -770,7 +777,7 @@ func TestBufferedRangeRecoveryBoundsSDKErrorBody(t *testing.T) {
 				if n == 2 {
 					w.Header().Set("Content-Type", "application/xml")
 					w.Header().Set("Content-Length", "1024")
-					w.WriteHeader(http.StatusServiceUnavailable)
+					w.WriteHeader(http.StatusForbidden)
 					_, _ = io.WriteString(w, "<Error>")
 				} else {
 					writeRangeHTTP(w, data, 0)
@@ -838,6 +845,58 @@ func TestBufferedRangeRecoveryBoundsSDKErrorBody(t *testing.T) {
 			require.Equal(t, data, string(got.data))
 			require.Equal(t, `"fixture"`, receiveRangeTest(t, requests).Header.Get("If-Match"))
 			require.EqualValues(t, 4, calls.Load())
+			assertRangeReleased(t, fs)
+		})
+	}
+}
+
+func TestBufferedRangeAWSStalledErrorBudget(t *testing.T) {
+	retry := (&AwsSDKv2{}).rangeRetryable()
+	require.False(t, retry(errRangeOpenTimeout, http.StatusForbidden))
+	require.True(t, retry(errRangeOpenTimeout, http.StatusServiceUnavailable))
+	require.True(t, retry(errRangeOpenTimeout, http.StatusServiceUnavailable))
+	require.False(t, retry(errRangeOpenTimeout, http.StatusServiceUnavailable))
+}
+
+func TestBufferedRangeStalled503Retry(t *testing.T) {
+	const data = "0123456789"
+	for _, backend := range []string{"aws", "cos", "minio", "oss"} {
+		t.Run(backend, func(t *testing.T) {
+			var calls atomic.Int64
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					w.Header().Set("Content-Type", "application/xml")
+					w.Header().Set("Content-Length", "1024")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = io.WriteString(w, "<Error>")
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+					return
+				}
+				writeRangeHTTP(w, data, 0)
+				_, _ = io.WriteString(w, data)
+			}))
+			t.Cleanup(srv.Close)
+			physical := &http.Transport{MaxConnsPerHost: 1}
+			t.Cleanup(physical.CloseIdleConnections)
+			reading := make(chan struct{})
+			transport := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				resp, err := physical.RoundTrip(r)
+				if err == nil && resp.StatusCode == http.StatusServiceUnavailable {
+					resp.Body = &signalRangeHTTPBody{ReadCloser: resp.Body, entered: reading}
+				}
+				return resp, err
+			})
+			fs, _, _ := newPrefetchRangeFS(t, 0, len(data))
+			fs.server.raw = rangeHTTPTestSDK(t, backend, srv, transport)
+			clock := newRangeTestClock(fs.server)
+			read := startRangeTestRead(t.Context(), fs, 0, int64(len(data)))
+			receiveRangeTest(t, reading)
+			clock.advance(fs.server.rangeRecovery.noBytes)
+			got := receiveRangeTest(t, read)
+			require.NoError(t, got.err)
+			require.Equal(t, data, string(got.data))
+			require.EqualValues(t, 2, calls.Load())
 			assertRangeReleased(t, fs)
 		})
 	}
@@ -2165,6 +2224,32 @@ func TestBufferedRangeMinioMalformed206MetadataNotRetried(t *testing.T) {
 			require.Empty(t, fs.diskCache.objectFiles("object"))
 		})
 	}
+}
+
+func TestRangeAttemptUnknownTotal(t *testing.T) {
+	resp := rangeAttemptResponse{
+		status: http.StatusPartialContent, contentRange: "bytes 4-13/*", contentLength: 10, etag: `""`,
+	}
+	known := &ObjectIdentity{ETag: `""`, Size: 20}
+	unknown, err := resp.validate(4, 14, known)
+	require.NoError(t, err)
+	require.EqualValues(t, -1, unknown.Size)
+	for _, span := range []string{"bytes 5-14/*", "bytes 4-12/*", "bytes 4-14/*", "bytes 4-13/**"} {
+		resp.contentRange = span
+		resp.contentLength = -1
+		_, err = resp.validate(4, 14, nil)
+		require.Error(t, err, span)
+	}
+	resp.contentRange = "bytes 4-13/*"
+	resp.contentLength = 9
+	_, err = resp.validate(4, 14, nil)
+	require.Error(t, err)
+
+	// A resume cannot shorten the range already promised by a wildcard.
+	resp.contentRange = "bytes 5-12/13"
+	resp.contentLength = 8
+	_, err = resp.validate(5, 14, &unknown)
+	require.ErrorIs(t, err, ErrObjectChanged)
 }
 
 func TestBufferedRangeCaseInsensitiveContentRangeUnit(t *testing.T) {

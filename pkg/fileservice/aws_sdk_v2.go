@@ -812,6 +812,13 @@ func (*AwsSDKv2) rangeRetryable() func(error, int) bool {
 				return false
 			}
 		}
+		if errors.Is(err, errRangeOpenTimeout) {
+			// The watchdog interrupted SDK decoding after the headers arrived.
+			err = &smithyhttp.ResponseError{
+				Response: &smithyhttp.Response{Response: &nethttp.Response{StatusCode: status}},
+				Err:      err,
+			}
+		}
 		if check(err) {
 			return true
 		}

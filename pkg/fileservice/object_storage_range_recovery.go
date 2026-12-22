@@ -159,6 +159,15 @@ func conditionalRangeConflict(status int) bool {
 	return status == http.StatusNotFound || status == http.StatusPreconditionFailed
 }
 
+// A wildcard total (-1) gives no evidence of EOF, so the response must
+// cover the entire requested interval.
+func rangeResponseEnd(end, total int64) int64 {
+	if total < 0 {
+		return end
+	}
+	return min(end, total)
+}
+
 // validate checks the actual range before any bytes become visible. A provider
 // may clip the end to EOF, but cannot return a shorter interval within the object.
 func (r rangeAttemptResponse) validate(start, end int64, expected *ObjectIdentity) (ObjectIdentity, error) {
@@ -173,10 +182,16 @@ func (r rangeAttemptResponse) validate(start, end int64, expected *ObjectIdentit
 	lo, hi, dash := strings.Cut(span, "-")
 	first, firstErr := strconv.ParseUint(lo, 10, 63)
 	last, lastErr := strconv.ParseUint(hi, 10, 63)
-	total, sizeErr := strconv.ParseUint(size, 10, 63)
+	total := int64(-1)
+	var sizeErr error
+	if size != "*" {
+		var n uint64
+		n, sizeErr = strconv.ParseUint(size, 10, 63)
+		total = int64(n)
+	}
 	if !hasUnit || len(unit) != len("bytes") || !strings.EqualFold(unit, "bytes") || !slash || !dash ||
 		firstErr != nil || lastErr != nil || sizeErr != nil ||
-		int64(first) != start || last < first || last >= total {
+		int64(first) != start || last < first || total >= 0 && int64(last) >= total {
 		return ObjectIdentity{}, moerr.NewInternalErrorNoCtxf("fileservice: invalid Content-Range %q for [%d,%d)", r.contentRange, start, end)
 	}
 
@@ -185,13 +200,14 @@ func (r rangeAttemptResponse) validate(start, end int64, expected *ObjectIdentit
 		// A null version can be overwritten when bucket versioning is suspended.
 		version = ""
 	}
-	identity := ObjectIdentity{ETag: r.etag, VersionID: version, Size: int64(total)}
-	if expected != nil && (identity.Size != expected.Size ||
+	identity := ObjectIdentity{ETag: r.etag, VersionID: version, Size: total}
+	if expected != nil && (total >= 0 && expected.Size >= 0 && total != expected.Size ||
+		rangeResponseEnd(end, expected.Size) != rangeResponseEnd(end, total) ||
 		expected.VersionID != identity.VersionID ||
 		expected.ETag != "" && (expected.VersionID == "" || identity.ETag != "") && expected.ETag != identity.ETag) {
 		return ObjectIdentity{}, ErrObjectChanged
 	}
-	if int64(last)+1 != min(end, identity.Size) || r.contentLength >= 0 && r.contentLength != int64(last-first)+1 {
+	if int64(last)+1 != rangeResponseEnd(end, total) || r.contentLength >= 0 && r.contentLength != int64(last-first)+1 {
 		return ObjectIdentity{}, moerr.NewInternalErrorNoCtxf("fileservice: inconsistent Content-Range %q or Content-Length %d for [%d,%d)",
 			r.contentRange, r.contentLength, start, end)
 	}
@@ -199,9 +215,9 @@ func (r rangeAttemptResponse) validate(start, end int64, expected *ObjectIdentit
 }
 
 func strongETag(tag string) bool {
-	// Only one quoted, nonempty entity tag can pin a Conditional GET. In
+	// Only one quoted entity tag (including "") can pin a Conditional GET. In
 	// particular, weak tags, wildcards and comma-separated tag lists cannot.
-	if len(tag) < 3 || tag[0] != '"' || tag[len(tag)-1] != '"' {
+	if len(tag) < 2 || tag[0] != '"' || tag[len(tag)-1] != '"' {
 		return false
 	}
 	for i := 1; i < len(tag)-1; i++ {
@@ -441,6 +457,8 @@ func (f *bufferedRangeRead) readAttempt(ctx, closing context.Context, idle *idle
 	f.retryable = nil
 	if f.expected == nil {
 		f.expected = &identity
+	} else if f.expected.Size < 0 {
+		f.expected.Size = identity.Size
 	}
 	a := &rangeBodyAttempt{
 		o: rr.progress.download, config: &g.rangeRecovery, permits: g.rangeRecoveries,
@@ -456,7 +474,7 @@ func (f *bufferedRangeRead) readAttempt(ctx, closing context.Context, idle *idle
 	activeReads.Inc()
 	defer activeReads.Dec()
 	before := f.written
-	target := int(min(rr.end, identity.Size) - rr.start)
+	target := int(rangeResponseEnd(rr.end, identity.Size) - rr.start)
 	bodyClosed := false
 	closeBody := func() {
 		// Own the permit before calling Close, which may fail unexpectedly.
@@ -572,7 +590,12 @@ func (f *bufferedRangeRead) readAttempt(ctx, closing context.Context, idle *idle
 // enter the retry classifier, even if a diagnostic contains a network error string.
 func (f *bufferedRangeRead) canRetry(ctx, closing context.Context, storage rangeAttemptStorage, err error, status int) bool {
 	if ctx.Err() != nil || closing.Err() != nil || errors.Is(err, context.Canceled) ||
-		errors.Is(err, errSourceIdle) || errors.Is(err, errRangeOpenTimeout) || errors.Is(err, ErrObjectChanged) || moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+		errors.Is(err, errSourceIdle) || errors.Is(err, ErrObjectChanged) || moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+		return false
+	}
+	// A stalled error body still has a usable HTTP status. Only the
+	// attempt was canceled, so let the provider apply its retry budget.
+	if errors.Is(err, errRangeOpenTimeout) && status < 400 {
 		return false
 	}
 	if status == 0 {
