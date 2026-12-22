@@ -1392,13 +1392,16 @@ class Client(BaseMatrixOneClient):
                         )
                         return result_set
                     else:
+                        from ._utils import affected_rows
+
+                        count = affected_rows(result, sql_or_stmt, params)
                         # INSERT/UPDATE/DELETE query
-                        result_set = ResultSet([], [], affected_rows=result.rowcount)
+                        result_set = ResultSet([], [], affected_rows=count)
                         execution_time = time.time() - start_time
                         self.logger.log_query(
                             f"<SQLAlchemy {type(sql_or_stmt).__name__}>",
                             execution_time,
-                            result.rowcount,
+                            count,
                             success=True,
                             log_mode=log_mode,
                         )
