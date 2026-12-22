@@ -197,10 +197,10 @@ amount  ¦  decimal(10,2)  ¦  NO  ¦    ¦  null  ¦    𝄀
 day  ¦  date  ¦  NO  ¦    ¦  null
 select COLUMN_NAME,DATA_TYPE,COLUMN_TYPE,IS_NULLABLE,COLUMN_DEFAULT from information_schema.COLUMNS where TABLE_SCHEMA=database() and TABLE_NAME='bool_metadata' order by ORDINAL_POSITION;
 ➤ COLUMN_NAME[12,-1,0]  ¦  DATA_TYPE[12,-1,0]  ¦  COLUMN_TYPE[12,-1,0]  ¦  IS_NULLABLE[12,-1,0]  ¦  COLUMN_DEFAULT[12,-1,0]  𝄀
-id  ¦  INT  ¦  INT(32)  ¦  NO  ¦  null  𝄀
-flag  ¦  BOOL  ¦  BOOL(0)  ¦  YES  ¦  null  𝄀
-enabled  ¦  BOOL  ¦  BOOL(0)  ¦  NO  ¦  true  𝄀
-disabled  ¦  BOOL  ¦  BOOL(0)  ¦  YES  ¦  false
+id  ¦  int  ¦  INT(32)  ¦  NO  ¦  null  𝄀
+flag  ¦  tinyint  ¦  BOOL(0)  ¦  YES  ¦  null  𝄀
+enabled  ¦  tinyint  ¦  BOOL(0)  ¦  NO  ¦  true  𝄀
+disabled  ¦  tinyint  ¦  BOOL(0)  ¦  YES  ¦  false
 select count(*) as legacy_int_type from information_schema.COLUMNS where TABLE_SCHEMA=database() and TABLE_NAME='bool_metadata' and COLUMN_NAME='id' and COLUMN_TYPE='INT(32)';
 ➤ legacy_int_type[-5,64,0]
 1
