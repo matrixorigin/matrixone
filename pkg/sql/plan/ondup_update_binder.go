@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -110,8 +111,68 @@ func scalarSubqueryExpr(astExpr tree.Expr) (*tree.Subquery, bool) {
 	}
 }
 
+// The optional column aliases follow the INSERT target list, not physical column order.
+type insertRowAlias struct {
+	name    string
+	columns map[string]string
+}
+
+func resolveInsertAlias(ctx context.Context, stmt *tree.Insert, def *plan.TableDef) (*insertRowAlias, error) {
+	a := &insertRowAlias{name: string(stmt.RowAlias.Alias)}
+	if strings.EqualFold(a.name, def.Name) {
+		return nil, moerr.NewInvalidInputf(ctx, "not unique table/alias: '%s'", a.name)
+	}
+	if len(stmt.RowAlias.Cols) == 0 {
+		return a, nil
+	}
+	targets := stmt.Columns
+	if len(targets) == 0 {
+		for _, col := range def.Cols {
+			if !col.Hidden {
+				targets = append(targets, tree.Identifier(col.Name))
+			}
+		}
+	}
+	if len(targets) != len(stmt.RowAlias.Cols) {
+		return nil, moerr.NewInvalidInput(ctx, "insert column alias count does not match the target list")
+	}
+	a.columns = make(map[string]string, len(targets))
+	for i, name := range stmt.RowAlias.Cols {
+		key := strings.ToLower(string(name))
+		if _, dup := a.columns[key]; dup {
+			return nil, moerr.NewErrDupFieldName(ctx, name)
+		}
+		a.columns[key] = strings.ToLower(string(targets[i]))
+	}
+	return a, nil
+}
+
 func (b *OndupUpdateBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isRoot bool) (*plan.Expr, error) {
 	colName := astExpr.ColName()
+	tag := b.scanTag
+	if b.ctx != nil && b.ctx.insertAlias != nil {
+		a := b.ctx.insertAlias
+		qualifier := astExpr.TblName()
+		mapped, exists := a.columns[strings.ToLower(colName)]
+		switch {
+		case strings.EqualFold(qualifier, a.name):
+			if astExpr.NumParts != 2 || (a.columns != nil && !exists) {
+				return nil, moerr.NewInvalidInputf(b.GetContext(), "unknown row alias column '%s'", colName)
+			}
+			if exists {
+				colName = mapped
+			}
+			tag = b.selectTag
+		case qualifier == "" && exists:
+			if _, ambiguous := b.tableDef.Name2ColIndex[colName]; ambiguous {
+				return nil, moerr.NewInvalidInputf(b.GetContext(), "ambiguous column reference '%s'", colName)
+			}
+			tag = b.selectTag
+			colName = mapped
+		case qualifier != "" && !strings.EqualFold(qualifier, b.tableDef.Name):
+			return nil, moerr.NewInvalidInputf(b.GetContext(), "unknown table '%s'", qualifier)
+		}
+	}
 	idx, ok := b.tableDef.Name2ColIndex[colName]
 	if !ok {
 		return nil, moerr.NewInvalidInputf(b.GetContext(), "column '%s' does not exist", astExpr.ColNameOrigin())
@@ -121,7 +182,7 @@ func (b *OndupUpdateBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32
 		Typ: b.tableDef.Cols[idx].Typ,
 		Expr: &plan.Expr_Col{
 			Col: &plan.ColRef{
-				RelPos: b.scanTag,
+				RelPos: tag,
 				ColPos: int32(idx),
 				Name:   colName,
 			},

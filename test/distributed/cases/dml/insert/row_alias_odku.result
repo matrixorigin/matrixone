@@ -1,0 +1,18 @@
+drop database if exists row_alias_odku;
+create database row_alias_odku;
+use row_alias_odku;
+create table t(id int primary key, v int);
+insert into t values (1,10);
+insert into t values (1,20) as new on duplicate key update v=new.v;
+select count(*) from t where id=1 and v=20;
+➤ count(*)[-5,64,0]  𝄀
+1
+insert into t(v,id) values (3,1),(8,2) as r(x,y) on duplicate key update v=t.v+r.x;
+select count(*) from t where (id=1 and v=23) or (id=2 and v=8);
+➤ count(*)[-5,64,0]  𝄀
+2
+insert into t(id,v) values (2,11) as r(i,val) on duplicate key update v=val;
+select count(*) from t where id=2 and v=11;
+➤ count(*)[-5,64,0]  𝄀
+1
+drop database row_alias_odku;

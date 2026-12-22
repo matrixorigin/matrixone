@@ -90,6 +90,14 @@ func (builder *QueryBuilder) bindInsert(stmt *tree.Insert, bindCtx *BindContext)
 	// createQuery from the materialized new-row image. HNSW/CAGRA/IVF-PQ are cron-
 	// maintained and ride the modern path with no inline sub-plan.
 	tableDef := dmlCtx.tableDefs[0]
+	if stmt.RowAlias != nil {
+		alias, aliasErr := resolveInsertAlias(builder.GetContext(), stmt, tableDef)
+		if aliasErr != nil {
+			return 0, aliasErr
+		}
+		bindCtx.insertAlias = alias
+		defer func() { bindCtx.insertAlias = nil }()
+	}
 	dmlCtx.repartitionUnchanged = builder.isUnchangedRepartitionInsert(stmt, tableDef)
 	declaredIndexes := slices.Clone(tableDef.Indexes)
 	if stmt.HasReturning() {

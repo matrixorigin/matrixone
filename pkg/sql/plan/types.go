@@ -528,6 +528,7 @@ type aliasItem struct {
 }
 
 type BindContext struct {
+	insertAlias      *insertRowAlias
 	queryPublication bool
 	binder           Binder
 	publishedView    *publishedViewScope
