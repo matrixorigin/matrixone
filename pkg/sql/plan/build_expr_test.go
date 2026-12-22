@@ -1154,3 +1154,22 @@ func TestDate(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, r.Length())
 }
+
+func TestTimeDiffLiteralScaleM4A(t *testing.T) {
+	for _, tc := range []struct{ left, right, want string }{
+		{"12:00:01", "12:00:00", "00:00:01"},
+		{"12:00:01.12", "12:00:00", "00:00:01.12"},
+		{"12:00:01", "12:00:00.000", "00:00:01.000"},
+	} {
+		pl, err := runOneExprStmt(NewMockOptimizer(false), t, "select cast(timediff('"+tc.left+"','"+tc.right+"') as varchar)")
+		require.NoError(t, err)
+		proc := testutil.NewProc(t)
+		defer proc.Free()
+		executor, err := colexec.NewExpressionExecutor(proc, pl.GetQuery().Nodes[1].ProjectList[0])
+		require.NoError(t, err)
+		defer executor.Free()
+		result, err := executor.Eval(proc, nil, nil)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, result.GetStringAt(0))
+	}
+}

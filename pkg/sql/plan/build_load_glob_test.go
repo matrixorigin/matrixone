@@ -16,6 +16,9 @@ package plan
 
 import (
 	"context"
+	"io"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -154,4 +157,43 @@ func TestEstimateLoadRowsizeSkipsGlobSource(t *testing.T) {
 		},
 	}
 	require.Equal(t, float64(0), estimateLoadRowsizeFromFirstLine(param, 4, 0, ctx))
+}
+
+type configuredLoadRootTestCtx struct {
+	externalStatsTestCtx
+	root string
+}
+
+func (ctx configuredLoadRootTestCtx) LoadFileRoot() string { return ctx.root }
+
+func TestCheckFileExistConfiguredLoadRoot(t *testing.T) {
+	base, proc, ctx := newLoadGlobTestCtx(t)
+	root := t.TempDir()
+	compCtx := configuredLoadRootTestCtx{externalStatsTestCtx: base, root: root}
+	name := filepath.Join(root, "data.csv")
+	data := []byte("1,a\n")
+	require.NoError(t, os.WriteFile(name, data, 0600))
+
+	param := loadGlobParam(proc, name, tree.CSV)
+	resolved, err := checkFileExist(param, compCtx)
+	require.NoError(t, err)
+	require.Equal(t, name, resolved)
+	require.Equal(t, root, param.LoadFileRoot)
+	require.Equal(t, int64(len(data)), param.FileSize)
+
+	param.Ctx = process.SQLFileAccessContext(ctx, proc)
+	fs, readPath, err := GetForETLWithType(param, resolved)
+	require.NoError(t, err)
+	t.Cleanup(func() { fs.Close(ctx) })
+	reader, err := fs.(*fileservice.LocalETLFS).NewReader(ctx, readPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, reader.Close()) })
+	got, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.Equal(t, data, got)
+
+	missing := loadGlobParam(proc, filepath.Join(root, "missing.csv"), tree.CSV)
+	_, err = checkFileExist(missing, compCtx)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+	require.ErrorContains(t, err, "the file does not exist in load flow")
 }

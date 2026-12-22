@@ -99,6 +99,27 @@ func parseFileServiceArguments(path Path, forETL bool) (args ObjectStorageArgume
 	return args, nil
 }
 
+// GetForLoad confines plain local file reads without changing provider admission.
+func GetForLoad(ctx context.Context, fs FileService, raw, root string) (ETLFileService, string, error) {
+	path, err := ParsePath(raw)
+	if err != nil {
+		return nil, "", err
+	}
+	if path.Service != "" || root == "" {
+		return getForETLWithParsedPath(ctx, fs, raw, path)
+	}
+	if _, err = admitSQLFilePath(ctx, path, true); err != nil {
+		return nil, "", err
+	}
+	rel, err := filepath.Rel(root, raw)
+	if err != nil || !filepath.IsAbs(root) || !filepath.IsLocal(rel) || rel == "." {
+		return nil, "", moerr.NewSecureFilePriv(ctx)
+	}
+	// Do not create the user-supplied directory. Reads and metadata checks
+	// are rooted independently, including when the plan is executed later.
+	return &LocalETLFS{name: "etl", rootPath: root, confined: true}, filepath.ToSlash(rel), nil
+}
+
 // GetForETL get or creates a FileService instance for ETL operations
 // if service part of path is empty, a LocalETLFS will be created
 // if service part of path is not empty, a ETLFileService typed instance will be extracted from fs argument
