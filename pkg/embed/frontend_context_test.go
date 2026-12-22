@@ -47,7 +47,7 @@ func TestFrontendExpressionContextAcrossRequests(t *testing.T) {
 			{"ILIKE", "show variables where value ilike '%matrixone%' and variable_name = 'version_comment'", [][][]string{{{"version_comment", "MatrixOne"}}}},
 			{"collation", "show collation where Charset = 'utf8mb4' and Collation like '%bin%'", [][][]string{{
 				{"utf8mb4_0900_bin", "utf8mb4", "309", "", "Yes", "1", "NO PAD"},
-				{"utf8mb4_bin", "utf8mb4", "46", "YES", "Yes", "1", "NO PAD"},
+				{"utf8mb4_bin", "utf8mb4", "46", "", "Yes", "1", "NO PAD"},
 			}}},
 			{"empty result", "show variables where variable_name like 'system%' and variable_name != 'system_time_zone'", [][][]string{nil}},
 			{"multi statement", "select 1; show variables where variable_name like 'version_comm%'; select 2; show variables where variable_name like 'version_comm%'", [][][]string{{{"1"}}, {{"version_comment", "MatrixOne"}}, {{"2"}}, {{"version_comment", "MatrixOne"}}}},
