@@ -26,6 +26,7 @@ import (
 // directly selected columns; it never falls back to the input-table scope.
 type distinctOrderBinder struct {
 	baseBinder
+	projectColBySource map[[2]int32]int32
 }
 
 var errDistinctOrderNotProjected = moerr.NewInternalErrorNoCtx("DISTINCT ORDER BY expression is not available from the projection")
@@ -38,7 +39,44 @@ func newDistinctOrderBinder(projectionBinder *ProjectionBinder) *distinctOrderBi
 	b.builder = projectionBinder.builder
 	b.ctx = projectionBinder.ctx
 	b.impl = b
+	if b.ctx.normalizeGroupingSetDistinct {
+		// A generated grouping-set branch retains its source bindings.
+		// Index only directly selected columns by their bound source identity,
+		// preserving the first projection when the same source is selected twice.
+		b.projectColBySource = make(map[[2]int32]int32, len(b.ctx.projectColByAst))
+		for _, field := range b.ctx.projectByAst {
+			pos, direct := b.ctx.projectColByAst[windowExprAstKey(field.ast)]
+			if !direct || pos != field.pos {
+				continue
+			}
+			key, ok := b.sourceColumnIdentity(field.ast)
+			if !ok {
+				continue
+			}
+			if _, exists := b.projectColBySource[key]; !exists {
+				b.projectColBySource[key] = pos
+			}
+		}
+	}
 	return b
+}
+
+// Resolve a qualified source column in the branch's actual binding scope.
+// In particular, a three-part name must match the database of that binding.
+func (b *distinctOrderBinder) sourceColumnIdentity(expr tree.Expr) ([2]int32, bool) {
+	name, ok := unwrapParenExpr(expr).(*tree.UnresolvedName)
+	if !ok || name.Star || name.NumParts < 2 || name.NumParts > 3 {
+		return [2]int32{}, false
+	}
+	binding := b.ctx.resolveTableBinding(name.DbName(), name.TblName())
+	if binding == nil {
+		return [2]int32{}, false
+	}
+	colPos := binding.FindColumn(name.ColName())
+	if colPos == NotFound || colPos == AmbiguousName {
+		return [2]int32{}, false
+	}
+	return [2]int32{binding.tag, colPos}, true
 }
 
 func (b *distinctOrderBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*plan.Expr, error) {
@@ -80,8 +118,27 @@ func (b *distinctOrderBinder) projectColPosition(astExpr *tree.UnresolvedName, i
 	if err != nil {
 		return 0, err
 	}
+	if b.projectColBySource != nil {
+		if key, ok := b.sourceColumnIdentity(qualified); ok {
+			if pos, selected := b.projectColBySource[key]; selected {
+				return pos, nil
+			}
+			return 0, errDistinctOrderNotProjected
+		}
+	}
 	if pos, ok := b.ctx.projectColByAst[windowExprAstKey(qualified)]; ok {
 		return pos, nil
+	}
+	if b.projectColBySource != nil {
+		// A USING column or a reference to an enclosing scope can lack a
+		// local source identity. Retain comparison-name matching for those
+		// directly selected ASTs while keeping their original spelling intact.
+		for _, field := range b.ctx.projectByAst {
+			if pos, direct := b.ctx.projectColByAst[windowExprAstKey(field.ast)]; direct &&
+				pos == field.pos && orderExprEqual(qualified, field.ast) {
+				return pos, nil
+			}
+		}
 	}
 	return 0, errDistinctOrderNotProjected
 }
@@ -323,6 +380,19 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 			}
 			b.orderAggregates = slots
 			defer func() { b.orderAggregates = nil }()
+		}
+	}
+
+	if b.ctx.normalizeGroupingSetDistinct && !uses {
+		// The branch's group and aggregate lookups retain the SELECT spelling.
+		// When the qualified sort expression matches a selected expression,
+		// bind that AST so case-insensitive identifier comparison cannot lose
+		// the grouped-column identity used by projectByExpr.
+		for _, field := range b.ctx.projectByAst {
+			if orderExprEqual(astExpr, field.ast) {
+				astExpr = field.ast
+				break
+			}
 		}
 	}
 

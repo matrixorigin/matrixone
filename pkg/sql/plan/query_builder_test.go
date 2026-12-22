@@ -6647,6 +6647,69 @@ func TestGroupConcatGroupingSetDistinctSourcePrecedence(t *testing.T) {
 	}
 }
 
+func TestGroupConcatGroupingSetDistinctQualifiedSourceIdentity(t *testing.T) {
+	for _, groupBy := range []string{
+		"GROUP BY d.t.k WITH ROLLUP",
+		"GROUP BY GROUPING SETS ((d.t.k), ())",
+		"GROUP BY CUBE(d.t.k)",
+	} {
+		for _, orderBy := range []string{"k + 1", "t.k + 1", "d.t.k + 1"} {
+			t.Run(groupBy+"/"+orderBy, func(t *testing.T) {
+				mock := newGroupConcatGroupingSetOptimizer()
+				mock.ctxt.dbs["d"] = true
+				mock.ctxt.objects["t"].SchemaName = "d"
+				p, err := runOneStmt(mock, t,
+					"SELECT DISTINCT d.t.k, LENGTH(GROUP_CONCAT(v)) AS n FROM d.t "+
+						groupBy+" ORDER BY "+orderBy)
+				require.NoError(t, err)
+				require.Equal(t, []string{"k", "n"}, p.GetQuery().Headings)
+				requireGroupingSetMaterializedOrder(t, p.GetQuery(), 1, 0, 0, 0)
+			})
+		}
+	}
+
+	for _, tc := range []struct {
+		name, sql, wantErr string
+	}{
+		{"wrong database", "SELECT DISTINCT d.t.k, LENGTH(GROUP_CONCAT(v)) FROM d.t GROUP BY d.t.k WITH ROLLUP ORDER BY other.t.k + 1", "missing FROM-clause entry"},
+		{"wrong table", "SELECT DISTINCT d.t.k, LENGTH(GROUP_CONCAT(v)) FROM d.t GROUP BY d.t.k WITH ROLLUP ORDER BY other_tbl.k + 1", "missing FROM-clause entry"},
+		{"unselected source", "SELECT DISTINCT LENGTH(GROUP_CONCAT(v)) FROM d.t GROUP BY d.t.k WITH ROLLUP ORDER BY d.t.k + 1", "for SELECT DISTINCT, ORDER BY expressions must appear in select list"},
+		{"ambiguous self join", "SELECT DISTINCT t1.k, LENGTH(GROUP_CONCAT(t1.v)) FROM d.t AS t1, d.t AS t2 GROUP BY t1.k WITH ROLLUP ORDER BY k + 1", "ambiguous"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newGroupConcatGroupingSetOptimizer()
+			mock.ctxt.dbs["d"] = true
+			mock.ctxt.objects["t"].SchemaName = "d"
+			_, err := runOneStmt(mock, t, tc.sql)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+func TestGroupConcatGroupingSetDistinctComputedIdentity(t *testing.T) {
+	const selectSQL = "SELECT DISTINCT t.K + 1 AS score, LENGTH(GROUP_CONCAT(v)) AS n FROM t "
+	ordinary, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t,
+		selectSQL+"GROUP BY t.K ORDER BY t.K + 1")
+	require.NoError(t, err)
+	require.EqualValues(t, 0, firstSortColPos(t, ordinary))
+
+	for _, groupBy := range []string{
+		"GROUP BY t.K WITH ROLLUP",
+		"GROUP BY GROUPING SETS ((t.K), ())",
+		"GROUP BY CUBE(t.K)",
+	} {
+		for _, orderBy := range []string{"t.K + 1", "t.k + 1"} {
+			t.Run(groupBy+"/"+orderBy, func(t *testing.T) {
+				p, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t, selectSQL+groupBy+" ORDER BY "+orderBy)
+				require.NoError(t, err)
+				require.Equal(t, ordinary.GetQuery().Headings, p.GetQuery().Headings)
+				require.Equal(t, firstSortColPos(t, ordinary), firstSortColPos(t, p))
+				requireGroupConcatGroupingSetCalls(t, p.GetQuery(), 1)
+			})
+		}
+	}
+}
+
 func requireGroupingSetMaterializedOrder(t *testing.T, query *plan.Query, perBranch, wantRand, keyIndex int, wantPos int32) {
 	t.Helper()
 	requireGroupConcatGroupingSetCalls(t, query, perBranch)

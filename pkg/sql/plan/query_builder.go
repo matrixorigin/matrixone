@@ -4041,21 +4041,12 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		// ORDER BY so ordinary expressions use the same projected-column-only
 		// rules as a non-rewritten SELECT DISTINCT.
 		ctx.isDistinct = distinct
+		var distinctBranchOrderBinder *OrderBinder
 		if groupingOrderResolve != nil && distinct {
-			// The branch's direct-column lookup uses AST keys that retain the
-			// original identifier spelling. Build comparison-name keys for
-			// rebinding ORDER BY against the visible projection.
 			branchCtx := subCtxList[0]
-			columns := make(map[string]int32, len(branchCtx.projectColByAst))
-			for _, field := range branchCtx.projectByAst {
-				if pos, ok := branchCtx.projectColByAst[windowExprAstKey(field.ast)]; ok && pos == field.pos {
-					key := windowExprAstKey(normalizeOrderExprIdentifiers(field.ast))
-					if _, exists := columns[key]; !exists {
-						columns[key] = pos
-					}
-				}
-			}
-			branchCtx.projectColByAst = columns
+			branchProjectionBinder := NewProjectionBinder(builder, branchCtx, NewHavingBinder(builder, branchCtx))
+			distinctBranchOrderBinder = NewOrderBinder(branchProjectionBinder, nil)
+			distinctBranchOrderBinder.visibleProjects = resultLen
 		}
 		orderBinder := NewOrderBinder(projectionBinder, nil)
 		orderBys = make([]*plan.OrderBySpec, 0, len(astOrderBy))
@@ -4162,10 +4153,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				// from source columns, including source columns omitted from the
 				// select list. OrderBinder enforces the original clause precedence.
 				branchCtx := subCtxList[0]
-				branchProjectionBinder := NewProjectionBinder(builder, branchCtx, NewHavingBinder(builder, branchCtx))
-				branchOrderBinder := NewOrderBinder(branchProjectionBinder, nil)
-				branchOrderBinder.visibleProjects = resultLen
-				expr, err = branchOrderBinder.BindExpr(normalizeOrderExprIdentifiers(order.Expr))
+				expr, err = distinctBranchOrderBinder.BindExpr(order.Expr)
 				if err != nil {
 					return 0, err
 				}
