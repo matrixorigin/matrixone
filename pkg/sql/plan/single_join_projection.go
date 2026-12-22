@@ -187,9 +187,12 @@ func (builder *QueryBuilder) canInlineAboveSingleJoin(project *plan.Node, single
 		}
 		updated = append(updated, keys)
 	}
-	if single != nil {
+	if single != nil && len(updated[0]) == 0 {
+		// A value no guard can cover does not keep the PROJECT: it is inlined
+		// unguarded, as without this rewrite, and the PROJECT would only hide the
+		// scan from a runtime filter.
 		for _, expr := range project.ProjectList {
-			if !nullPropagatesFromColumn(expr) && (len(updated[0]) == 0 || !builder.canGuard(expr)) {
+			if !nullPropagatesFromColumn(expr) && builder.canGuard(expr) {
 				return false
 			}
 		}

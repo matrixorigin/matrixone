@@ -45,6 +45,16 @@ from small_lookup s
 order by s.id;
 
 -- @case
+-- @desc: a value no guard covers is inlined as before and keeps the scan as the RF probe (#35522)
+-- @label:bvt
+explain select s.id, st_astext((select st_point(b.v, 2) from big_pk b where b.id = s.lookup_id)) as scalar_v
+from small_lookup s
+order by s.id;
+select s.id, st_astext((select st_point(b.v, 2) from big_pk b where b.id = s.lookup_id)) as scalar_v
+from small_lookup s
+order by s.id;
+
+-- @case
 -- @desc: the order of the join conditions does not cost the RF (#35522)
 -- @label:bvt
 explain select s.id, (select b.v from big_pk b

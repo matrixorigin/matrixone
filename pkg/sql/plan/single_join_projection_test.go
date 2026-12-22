@@ -63,6 +63,10 @@ func TestSingleJoinUnmatchedRowIsNull(t *testing.T) {
 		{"type argument in a key", "(select abs(r.r_regionkey) from tpch.region r where cast_strict(1, r.r_regionkey) = n.n_regionkey) as v", lifted},
 		{"type argument in a value", "(select cast_strict(7, r.r_regionkey) " + table, guarded},
 		{"CHAR result of IF", "(select if(abs(r.r_regionkey) > 0, cast('a' as char(3)), cast('b' as char(3))) " + table, guarded},
+		// No guard keeps a GEOMETRY type: the value is inlined as without this rewrite,
+		// and no PROJECT hides the scan.
+		{"value no guard covers", "(select st_point(coalesce(r.r_regionkey, 7), 2) " + table, plain},
+		{"value no guard covers, NULL without a match", "(select st_point(r.r_regionkey, 2) " + table, plain},
 		{"no condition", "(select coalesce(r.r_name, 'x') from tpch.region r) as v", lifted},
 		{"aggregate below", `(select abs(d.m) from (select r_name, min(r_regionkey) m, max(r_regionkey) k from tpch.region group by r_name) d
 			where abs(d.k) = n.n_regionkey) as v`, lifted},
@@ -123,8 +127,6 @@ func TestSingleJoinUnmatchedRowIsNull(t *testing.T) {
 	}
 }
 
-// CASE turns the CHAR result into VARCHAR, and date_add has no argument whose NULL is
-// known to make it NULL. The value stays below the join, or it would be wrong.
 // A value that could fail is computed above the join, where only matched rows
 // reach it: below it, it would also run for inner rows that no outer row selects.
 // A PROJECT kept below would also hide the scan from a runtime filter.
