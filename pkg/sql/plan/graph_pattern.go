@@ -99,6 +99,9 @@ type graphPatternPlanner struct {
 	domains   map[string]*graphVariableDomain
 	paths     map[string]bool // declared path variables
 	where     tree.Expr       // the graph predicate, without the moved conditions
+	// conditions is the graph predicate split at its ANDs, to which the
+	// start filters refer by position.
+	conditions []tree.Expr
 	// startFilters holds, by the position of its start vertex, the predicates a
 	// path search starts with.
 	startFilters map[int]graphStartFilter
