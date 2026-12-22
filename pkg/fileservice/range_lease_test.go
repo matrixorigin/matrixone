@@ -391,6 +391,9 @@ func TestCurrentReadETag(t *testing.T) {
 		}{
 			{&AwsSDKv2{}, `"generation,1"`},
 			{&MinioSDK{}, "generation,1"},
+			{&AwsSDKv2{}, `"W/generation"`},
+			{&MinioSDK{}, "W/generation"},
+			{&MinioSDK{}, "*"},
 		} {
 			fs := &S3FS{rawStorage: tc.storage}
 			id := ObjectIdentity{VersionID: version, ETag: tc.tag, Size: 5}
@@ -402,6 +405,8 @@ func TestCurrentReadETag(t *testing.T) {
 	for _, tag := range []string{`"a","b"`, `"a", "b"`, "a,b", `"a`, `a"`, `W/"a,b"`, "*", `"a b"`, "\"a\x7fb\""} {
 		require.False(t, singleStrongETag(tag, false), tag)
 	}
+	// MinIO trims the trailing quote of a weak tag but leaves the inner one.
+	require.False(t, singleStrongETag(`W/"generation`, true))
 	// MinIO removes only the outer quotes from a list.
 	require.False(t, singleStrongETag(`a","b`, true))
 }

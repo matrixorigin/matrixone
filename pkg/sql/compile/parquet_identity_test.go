@@ -118,7 +118,16 @@ func TestParquetLoadReusesDiscoveryIdentity(t *testing.T) {
 	for _, provider := range []string{"amazon", "minio"} {
 		t.Run(provider, func(t *testing.T) {
 			var heads, gets atomic.Int32
-			var incomplete, replaced atomic.Bool
+			var incomplete, replaced, weak atomic.Bool
+			tagFor := func(name string) string {
+				if weak.Load() {
+					return `W/"id,` + name + `"`
+				}
+				if name == "b.parquet" {
+					return `"*"`
+				}
+				return `"W/id,` + name + `"`
+			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if !strings.HasSuffix(r.URL.Path, ".parquet") {
 					w.Header().Set("Content-Type", "application/xml")
@@ -126,14 +135,14 @@ func TestParquetLoadReusesDiscoveryIdentity(t *testing.T) {
 					for _, name := range []string{"a.parquet", "b.parquet"} {
 						fmt.Fprintf(w, "<Contents><Key>%s</Key><Size>%d</Size>", name, len(data))
 						if !incomplete.Load() || name == "a.parquet" {
-							fmt.Fprintf(w, `<ETag>"id,%s"</ETag>`, name)
+							fmt.Fprintf(w, "<ETag>%s</ETag>", tagFor(name))
 						}
 						fmt.Fprint(w, "</Contents>")
 					}
 					fmt.Fprint(w, "</ListBucketResult>")
 					return
 				}
-				tag := `"id,` + path.Base(r.URL.Path) + `"`
+				tag := tagFor(path.Base(r.URL.Path))
 				if r.Method == http.MethodHead {
 					heads.Add(1)
 				} else {
@@ -193,6 +202,21 @@ func TestParquetLoadReusesDiscoveryIdentity(t *testing.T) {
 			_, _, err = c.readLoadParquetRowGroupMetadata(node, param, []string{param.Filepath}, []int64{param.FileSize})
 			require.NoError(t, err)
 			require.EqualValues(t, 1, heads.Load())
+
+			// A weak LIST tag needs HEAD. A weak HEAD without a version must
+			// fail before GET, even when the SDK strips the trailing quote.
+			incomplete.Store(false)
+			weak.Store(true)
+			heads.Store(0)
+			gets.Store(0)
+			param.Filepath = "*.parquet"
+			paths, sizes, err = c.getExternalFileListAndSize(node, param)
+			require.NoError(t, err)
+			require.Empty(t, param.ParquetLoadIdentities)
+			_, _, err = c.readLoadParquetRowGroupMetadata(node, param, paths, sizes)
+			require.ErrorContains(t, err, "strong object validator")
+			require.EqualValues(t, 1, heads.Load())
+			require.Zero(t, gets.Load())
 		})
 	}
 }
