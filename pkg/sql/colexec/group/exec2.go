@@ -230,6 +230,24 @@ func (group *Group) hashMode() (mtyp int32, keyWidth int32, nullable bool) {
 	return mtyp, keyWidth, nullable
 }
 
+// A private final group can use the tag-bearing cell without changing
+// PartialHashMode, the merge protocol, or any output vector.
+func (group *Group) useNullableCells() bool {
+	if !group.NeedEval || group.AnyDistinctAgg() || group.ctr.mtyp != HStr || !group.ctr.keyNullable || group.ProducesGroupingSets() ||
+		len(group.GroupByHashKey) != 0 || group.MembershipThreshold != 0 || group.SortRollup || len(group.GroupBy) == 0 {
+		return false
+	}
+	width := 0
+	for _, expr := range group.GroupBy {
+		id := types.T(expr.Typ.Id)
+		if !id.IsInteger() || id.FixedLength() <= 0 || id.FixedLength() > 8-width {
+			return false
+		}
+		width += id.FixedLength()
+	}
+	return true
+}
+
 func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 	needMakeAggArg := true
 	if len(group.ctr.aggArgEvaluate) == len(group.ctr.aggExprs) {
@@ -264,6 +282,7 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 			}
 		}
 		group.ctr.mtyp, group.ctr.keyWidth, group.ctr.keyNullable = group.hashMode()
+		group.ctr.nullableCells = group.useNullableCells()
 
 		// create group by evaluate
 		group.ctr.groupByEvaluate.Free()
@@ -630,6 +649,9 @@ func (ctr *container) previewGroups(start, count int, keys []*vector.Vector, has
 	hr := &ctr.hr
 	if ctr.portableStringGroups {
 		return hashmap.PreviewStringGroups(hr.TxnItr, keys[0], start, count, hashes, hr.Hash.GroupCount(), ctr.existingStringGroup, &hr.insertPlan)
+	}
+	if ctr.nullableCells {
+		return hashmap.PreviewNullableGroups(hr.TxnItr, start, count, keys, hr.Hash.GroupCount(), &hr.insertPlan)
 	}
 	return hr.TxnItr.PreviewInsert(start, count, keys, hr.Hash.GroupCount(), &hr.insertPlan)
 }
@@ -1103,7 +1125,7 @@ func (ctr *container) buildHashTable(ctx context.Context, preAllocated uint64) e
 	if err := ctr.hr.BuildHashTable(
 		ctx, ctr.mp,
 		false,
-		ctr.mtyp == HStr,
+		ctr.mtyp == HStr && !ctr.nullableCells,
 		ctr.keyNullable,
 		preAllocated,
 		directIndex,
@@ -1264,7 +1286,7 @@ func (ctr *container) boundedSpillReloadPreAlloc(bucketRows int64) uint64 {
 	available := uint64(ctr.spillMem - used)
 	estimate := hashtable.EstimateInt64HashMapSize
 	initial := hashtable.Int64HashMapInitialAllocationBytes()
-	if ctr.mtyp == HStr {
+	if ctr.mtyp == HStr && !ctr.nullableCells {
 		estimate = hashtable.EstimateStringHashMapSize
 		initial = hashtable.StringHashMapInitialAllocationBytes()
 	}

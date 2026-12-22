@@ -21,6 +21,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -538,7 +539,7 @@ func freeGroupScratch[T any](ctr *container, values []T) {
 	}
 }
 
-func (ctr *container) computeBucketIndex(hashCodes []uint64, myLv uint64) {
+func (ctr *container) spillRouting(myLv uint64) (uint64, uint) {
 	// Fibonacci hashing: multiply by a level-dependent odd constant and extract
 	// the top bits. This replaces a per-element xxhash call with a single
 	// multiply+shift while still providing good bucket distribution even when the
@@ -554,8 +555,12 @@ func (ctr *container) computeBucketIndex(hashCodes []uint64, myLv uint64) {
 	if bucketCount == spillDistinctNumBuckets {
 		maskBits = spillDistinctMaskBits
 	}
+	return mult, 64 - maskBits
+}
+func (ctr *container) computeBucketIndex(hashCodes []uint64, myLv uint64) {
+	mult, shift := ctr.spillRouting(myLv)
 	for i := range hashCodes {
-		hashCodes[i] = (hashCodes[i] * mult) >> (64 - maskBits)
+		hashCodes[i] = hashCodes[i] * mult >> shift
 	}
 }
 
@@ -821,19 +826,33 @@ func (ctr *container) spillDataToDiskWithInput(proc *process.Process, opAnalyzer
 	if uint64(n) > ctr.spillHashPreAllocSize {
 		ctr.spillHashPreAllocSize = uint64(n)
 	}
-	ctr.spillHashCodes, err = resizeDiscardableGroupScratch(
-		ctr,
-		ctr.spillHashCodes,
-		n,
-		GroupAllocationSiteSpillHashCodes,
-	)
+	// One routing byte per group, plus a batch of 64-bit cursors. The prefix
+	// still backs the serial fallback writer after the counting sort finishes.
+	const _ = uint8(spillMaxNumBuckets - 1)
+	words := n
+	compact := ctr.nullableCells && aggBatchSize+(n+7)/8 < n
+	if compact {
+		words = aggBatchSize + (n+7)/8
+	}
+	ctr.spillHashCodes, err = resizeDiscardableGroupScratch(ctr, ctr.spillHashCodes, words, GroupAllocationSiteSpillHashCodes)
 	if err != nil {
 		return 0, 0, err
 	}
-	hashCodes := ctr.hr.Hash.FillGroupHashes(ctr.spillHashCodes[:n])
-	// our hash code from Hash is NOT random, esp, int32/uint32 will hash to a 32 bit value,
-	// bummer.
-	ctr.computeBucketIndex(hashCodes, uint64(myLv))
+	hashCodes := ctr.spillHashCodes[:words]
+	var route []uint8
+	if compact {
+		route = types.EncodeSlice(hashCodes[aggBatchSize:])[:n]
+		hashCodes = hashCodes[:aggBatchSize:aggBatchSize]
+		mult, shift := ctr.spillRouting(uint64(myLv))
+		ctr.hr.Hash.(*hashmap.IntHashMap).FillNullableGroupBuckets(route, mult, shift)
+	} else {
+		if ctr.nullableCells {
+			hashCodes = ctr.hr.Hash.(*hashmap.IntHashMap).FillNullableGroupHashes(hashCodes)
+		} else {
+			hashCodes = ctr.hr.Hash.FillGroupHashes(hashCodes)
+		}
+		ctr.computeBucketIndex(hashCodes, uint64(myLv))
+	}
 
 	spillfs, err := proc.GetSpillFileService()
 	if err != nil {
@@ -895,7 +914,15 @@ func (ctr *container) spillDataToDiskWithInput(proc *process.Process, opAnalyzer
 		if rc == 0 {
 			continue
 		}
-		batchHC := hashCodes[hcOffset : hcOffset+rc]
+		var batchHC []uint64
+		if route != nil {
+			batchHC = hashCodes[:rc]
+			for i, b := range route[hcOffset : hcOffset+rc] {
+				batchHC[i] = uint64(b)
+			}
+		} else {
+			batchHC = hashCodes[hcOffset : hcOffset+rc]
+		}
 		hcOffset += rc
 
 		var bktFlags []uint8
@@ -914,7 +941,7 @@ func (ctr *container) spillDataToDiskWithInput(proc *process.Process, opAnalyzer
 		// SplitBuckets has consumed this prefix. Records are written serially,
 		// so a single already charged slice can serve all denied bucket writers
 		// without touching the next batch's hashes or growing recovery capacity.
-		consumed := types.EncodeSlice(hashCodes[:hcOffset])
+		consumed := types.EncodeSlice(hashCodes[:min(hcOffset, len(hashCodes))])
 		scratch.data = consumed[:0:min(len(consumed), spillWrBufSize)]
 		writeRows := func(bucket int, rows []int64) error {
 			if err, canceled := vm.CancelCheck(proc); canceled {
@@ -942,6 +969,14 @@ func (ctr *container) spillDataToDiskWithInput(proc *process.Process, opAnalyzer
 					return 0, 0, err
 				}
 			}
+		}
+
+		// FillGroupHashes has copied all bucket IDs. Once every writer has
+		// made its buffer decision, release the index during the remaining I/O.
+		// Releasing it sooner lets optional buffers consume retry capacity.
+		if ctr.hr.Hash != nil && hcOffset < n && !slices.ContainsFunc(ctr.currentSpillBkt,
+			func(b *spillBucket) bool { return b.writer == nil }) {
+			ctr.hr.Free0()
 		}
 
 		// The last bucket has no following loop boundary. Check once more so
