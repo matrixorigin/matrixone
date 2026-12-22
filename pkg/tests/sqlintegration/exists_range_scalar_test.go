@@ -50,6 +50,34 @@ func TestExistsBelowRangeScalar(t *testing.T) {
 		} {
 			execSQLRequire(t, ctx, db, statement)
 		}
+		read := func(query string) string {
+			rows, err := db.QueryContext(ctx, query)
+			require.NoError(t, err, query)
+			defer rows.Close()
+			columns, err := rows.Columns()
+			require.NoError(t, err)
+			got := ""
+			for rows.Next() {
+				values, args := make([]sql.NullInt64, len(columns)), make([]any, len(columns))
+				for i := range values {
+					args[i] = &values[i]
+				}
+				require.NoError(t, rows.Scan(args...))
+				for i, value := range values {
+					if i > 0 {
+						got += ":"
+					}
+					if value.Valid {
+						got += fmt.Sprint(value.Int64)
+					} else {
+						got += "NULL"
+					}
+				}
+				got += " "
+			}
+			require.NoError(t, rows.Err(), query)
+			return got
+		}
 		const scalar = "(select min(i.v) from i where i.k<=g.k)"
 		for _, inner := range []string{"i", "u"} {
 			exists := "exists(select 1 from " + inner + " where " + inner + ".k=g.k)"
@@ -60,30 +88,7 @@ func TestExistsBelowRangeScalar(t *testing.T) {
 				"select g.id from o g where (g.id=3 or " + exists + ") and " + scalar + ">1":                            "1 3 ",
 				"select e, count(*) n from (select " + exists + " e, " + scalar + " m from o g) x where m>1 group by e": "0:2 1:1 ",
 			} {
-				rows, err := db.QueryContext(ctx, query+" order by 1")
-				require.NoError(t, err, query)
-				columns, err := rows.Columns()
-				require.NoError(t, err)
-				got := ""
-				for rows.Next() {
-					values, args := make([]sql.NullInt64, len(columns)), make([]any, len(columns))
-					for i := range values {
-						args[i] = &values[i]
-					}
-					require.NoError(t, rows.Scan(args...))
-					for i, value := range values {
-						if i > 0 {
-							got += ":"
-						}
-						if value.Valid {
-							got += fmt.Sprint(value.Int64)
-						} else {
-							got += "NULL"
-						}
-					}
-					got += " "
-				}
-				require.NoError(t, rows.Close())
+				got := read(query + " order by 1")
 				require.Equal(t, want, got, query)
 			}
 		}
