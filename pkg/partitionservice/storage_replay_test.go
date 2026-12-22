@@ -78,7 +78,7 @@ func TestRepartitionReleasedGeneratedRows(t *testing.T) {
 				built, err := sqlplan.BuildPlan(ctx, create, false)
 				require.NoError(t, err)
 				def := built.GetDdl().GetCreateTable().GetTableDef()
-				def.Createsql = text
+				def.Createsql = built.GetDdl().GetCreateTable().RawSQL
 				return def
 			}
 			const columns = " (id int primary key, g date as (str_to_date(`raw value`, '%Y-%m-%d %j')) stored, `raw value` varchar(64))"
@@ -108,10 +108,13 @@ func TestRepartitionReleasedGeneratedRows(t *testing.T) {
 			replacementSQL := tree.StringWithOpts(replay, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString())
 			replacementSQL = strings.Replace(replacementSQL, "`src`", "`dst`", 1)
 			replacementSQL = strings.Replace(replacementSQL, "partitions 2", "partitions 4", 1)
-			childSQL := partitionservice.PartitionTableCreateSQLForTest(replay, partition.Partition{PartitionTableName: "child"})
 			replacement := build(replacementSQL, opts)
-			child := build(childSQL, opts)
 			replacement.DbName, replacement.TblId = "tpch", 42
+			physical, err := partitionservice.ParsePartitionCreateForTest(t.Context(), replacement, sqlplan.ValidatePartitionGeneratedDeclarations)
+			require.NoError(t, err)
+			defer physical.Free()
+			childSQL := partitionservice.PartitionTableCreateSQLForTest(physical, partition.Partition{PartitionTableName: "child"})
+			child := build(childSQL, partitionservice.PartitionCreateOptionsForTest(physical, executor.StatementOption{}))
 			for _, target := range []*plan.TableDef{replacement, child} {
 				require.Equal(t, source.DefaultCharset, target.DefaultCharset)
 				require.True(t, proto.Equal(sourcePlan, target.Cols[1].GeneratedCol.Expr))
@@ -228,6 +231,7 @@ type visibilityReplayTxnExecutor struct {
 	tableID    uint64
 	invisible  []string
 	statements []string
+	createOpts executor.StatementOption
 	onCreate   func(string, executor.StatementOption)
 }
 
@@ -236,8 +240,11 @@ func (e *visibilityReplayTxnExecutor) Use(string)              {}
 
 func (e *visibilityReplayTxnExecutor) Exec(sql string, opts executor.StatementOption) (executor.Result, error) {
 	e.statements = append(e.statements, sql)
-	if e.onCreate != nil && strings.HasPrefix(strings.ToLower(sql), "create table") {
-		e.onCreate(sql, opts)
+	if strings.HasPrefix(strings.ToLower(sql), "create table") {
+		e.createOpts = opts
+		if e.onCreate != nil {
+			e.onCreate(sql, opts)
+		}
 	}
 	query := fmt.Sprintf("select distinct name from mo_catalog.mo_indexes where table_id = %d and is_visible = 0", e.tableID)
 	if sql != query {
@@ -255,6 +262,121 @@ func (e *visibilityReplayTxnExecutor) Exec(sql string, opts executor.StatementOp
 	}
 	rows.SetRowCount(len(e.invisible))
 	return executor.Result{Batches: []*batch.Batch{rows}, Mp: mp}, nil
+}
+
+// Drive the count planner with catalog text, then bind storage's replacement
+// and child. A submitted CREATE would never contain the released bare keyword.
+func TestRepartitionResizeReplay(t *testing.T) {
+	for _, tc := range []struct {
+		method, cluster string
+		legacy          bool
+	}{
+		{"hash", "v", true},
+		{"linear hash", "`select`, v", false},
+		{"key", "`select`, v", true},
+		{"linear key", "v", false},
+	} {
+		for _, action := range []struct {
+			sql   string
+			count uint64
+		}{{"add partition partitions 2", 6}, {"coalesce partition 1", 3}} {
+			t.Run(tc.method+"/"+action.sql, func(t *testing.T) {
+				ctx := defines.AttachAccountId(t.Context(), 7)
+				planner := repartitionPlanner{CompilerContext: sqlplan.NewMockOptimizer(false).CurrentContext(), ctx: ctx, tables: make(map[string]*plan.TableDef)}
+				parse := func(text string) tree.Statement {
+					t.Helper()
+					stmt, err := mysql.ParseOne(ctx, text, 1)
+					require.NoError(t, err, text)
+					t.Cleanup(stmt.Free)
+					return stmt
+				}
+				build := func(stmt *tree.CreateTable, opts executor.StatementOption) *plan.CreateTable {
+					t.Helper()
+					stmt.InheritedEnumSetTypes = opts.InheritedEnumSetTypes()
+					stmt.InheritedGenerated = opts.InheritedGenerated()
+					stmt.InheritedChecks = opts.InheritedChecks()
+					stmt.InheritedDefaults = opts.InheritedDefaults()
+					stmt.InheritedTableDefault = opts.InheritedTableDefault()
+					built, err := sqlplan.BuildPlan(planner, stmt, false)
+					require.NoError(t, err)
+					return built.GetDdl().GetCreateTable()
+				}
+				const prefix = "create table src (id int, `select` int, g int as (coalesce(`select`, 7)) stored, v int default 8, constraint ck check (id > 0)"
+				suffix := ") comment='keep' partition by " + tc.method + "(id) partitions 4 cluster by (" + tc.cluster + ")"
+				source := build(parse(prefix+", index ix(v)"+suffix).(*tree.CreateTable), executor.StatementOption{}).TableDef
+				source.DbName, source.TblId = "tpch", 41
+				source.Createsql = prefix + ", index stale(id)" + suffix
+				if tc.legacy {
+					source.Createsql = strings.Replace(source.Createsql, "coalesce(`select`", "coalesce(SELECT", 1)
+					source.Cols[2].GeneratedCol.OriginString = "coalesce(SELECT, 7)"
+					_, err := mysql.ParseOne(ctx, source.Createsql, 1)
+					require.Error(t, err)
+				}
+				planner.tables["src"] = source
+				alter := parse("alter table src " + action.sql)
+				built, err := sqlplan.BuildPlan(planner, alter, false)
+				require.NoError(t, err)
+				raw := built.GetDdl().GetAlterTable().RawSQL
+				options := parse(raw).(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionRedefinePartitionClause).PartitionOption
+				require.Equal(t, action.count, options.PartBy.Num)
+				txn := &visibilityReplayTxn{}
+				exec := &visibilityReplayTxnExecutor{t: t, txn: txn, tableID: source.TblId, invisible: []string{"ix"}}
+				store := partitionservice.NewStorage("test", visibilityReplayExecutor{t: t, txn: exec},
+					visibilityReplayEngine{t: t, txn: txn, def: source}, sqlplan.ValidatePartitionGeneratedDeclarations)
+				require.NoError(t, store.Redefine(ctx, source.TblId, options, txn))
+				require.Len(t, exec.statements, 5)
+				require.Contains(t, exec.statements[0], "mo_catalog.mo_indexes")
+				parent := parse(exec.statements[1]).(*tree.CreateTable)
+				require.Equal(t, action.count, parent.PartitionOption.PartBy.Num)
+				require.Len(t, parent.Options, 1)
+				replacement := build(parent, exec.createOpts)
+				check := func(target *plan.TableDef) {
+					t.Helper()
+					require.NotNil(t, target.ClusterBy)
+					require.Equal(t, source.ClusterBy.Name, target.ClusterBy.Name)
+					require.Equal(t, source.Cols[3].Default.OriginString, target.Cols[3].Default.OriginString)
+					require.True(t, proto.Equal(source.Cols[2].GeneratedCol.Expr, target.Cols[2].GeneratedCol.Expr))
+					require.Len(t, target.Checks, 1)
+					require.True(t, proto.Equal(source.Checks[0].Check, target.Checks[0].Check))
+					require.Len(t, target.Indexes, 1)
+					require.Equal(t, "ix", target.Indexes[0].IndexName)
+					require.False(t, target.Indexes[0].Visible)
+				}
+				def := replacement.TableDef
+				check(def)
+				def.DbName, def.TblId = source.DbName, 42
+
+				// Match compile.createTable: only RawSQL crosses this parse.
+				// Service.Create must validate it and derive new child options.
+				fresh := parse(replacement.RawSQL).(*tree.CreateTable)
+				require.Empty(t, fresh.InheritedGenerated)
+				require.Equal(t, action.count, fresh.PartitionOption.PartBy.Num)
+				children := make(map[string]bool)
+				exec.onCreate = func(sql string, opts executor.StatementOption) {
+					child := parse(sql).(*tree.CreateTable)
+					require.Nil(t, child.PartitionOption)
+					require.Contains(t, sql, "keep")
+					require.False(t, opts.InheritedGenerated()["g"].AllowPlaceholder)
+					require.Same(t, def.Cols[2], opts.InheritedGenerated()["g"].ResultColumn)
+					check(build(child, opts).TableDef)
+					children[string(child.Table.ObjectName)] = true
+				}
+				physical := partitionservice.NewStorage("test", visibilityReplayExecutor{t: t, txn: exec},
+					visibilityReplayEngine{t: t, txn: txn, def: def}, sqlplan.ValidatePartitionGeneratedDeclarations)
+				service := partitionservice.NewService(partitionservice.Config{}, physical)
+				require.NoError(t, service.Create(ctx, def.TblId, fresh, txn))
+				require.Len(t, children, int(action.count))
+				if tc.legacy {
+					// The intermediate NULL is valid only with its private marker.
+					unmarked := parse(exec.statements[1]).(*tree.CreateTable)
+					require.ErrorContains(t, service.Create(ctx, def.TblId, unmarked, txn), "cannot prove the saved declaration")
+				}
+				source.Createsql = strings.Replace(source.Createsql, "partitions 4", "partitions invalid", 1)
+				_, err = sqlplan.BuildPlan(planner, parse("alter table src "+action.sql), false)
+				require.Error(t, err)
+			})
+		}
+	}
 }
 
 func TestRepartitionReconcilesCatalogIndexes(t *testing.T) {
