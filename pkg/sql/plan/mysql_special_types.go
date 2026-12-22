@@ -1069,6 +1069,58 @@ func mysqlSpecialOrderTypesCompatible(left, right *plan.Type) bool {
 		left.Charset == right.Charset && left.EnumCollation == right.EnumCollation
 }
 
+// sameMemberNumberings reports whether every column on the left numbers its
+// labels like every column on the right. The columns of one side already agree
+// with each other. In one collation equal labels are transitive, so the longest
+// list then speaks for its side, and a chain of joins reads each list once. In
+// different collations it does not: 'red' and 'Red' agree in general_ci, but
+// only one of them is equal to 'Red' in utf8mb4_bin.
+func sameMemberNumberings(left, right []*plan.Type) bool {
+	if len(left)+len(right) > 2 && oneLabelCollation(left[0], left, right) {
+		left, right = longestMemberList(left), longestMemberList(right)
+	}
+	for _, l := range left {
+		for _, r := range right {
+			if !sameMemberNumbering(l, r) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func oneLabelCollation(first *plan.Type, sides ...[]*plan.Type) bool {
+	for _, side := range sides {
+		for _, typ := range side {
+			if !isEnumOrSetPlanType(typ) || typ.Id != first.Id ||
+				mysqlSpecialLabelCollation(typ) != mysqlSpecialLabelCollation(first) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func longestMemberList(columns []*plan.Type) []*plan.Type {
+	longest, most := 0, -1
+	for i, typ := range columns {
+		if count := mysqlSpecialMemberCount(typ); count > most {
+			longest, most = i, count
+		}
+	}
+	return columns[longest : longest+1]
+}
+
+// mysqlSpecialMemberCount counts the members without decoding them.
+func mysqlSpecialMemberCount(typ *plan.Type) int {
+	if typ.GetEnumEncoding() == types.EnumEncodingFramed {
+		count, _, _ := strings.Cut(typ.Enumvalues, "#")
+		n, _ := strconv.Atoi(count)
+		return n
+	}
+	return strings.Count(typ.Enumvalues, ",") + 1
+}
+
 // sameMemberNumbering reports whether two ENUM or two SET columns number their
 // labels alike: every position that both lists have holds the same label, so one
 // list may only append members to the other. Other pairs of types have no

@@ -15,6 +15,8 @@
 package plan
 
 import (
+	"math/rand"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -57,4 +59,76 @@ func TestSameMemberNumbering(t *testing.T) {
 			require.Equal(t, tc.want, sameMemberNumbering(&tc.right, &tc.left))
 		})
 	}
+}
+
+// The longest list of a side must give the same answer as all its lists.
+func TestSameMemberNumberingsOfMergedColumns(t *testing.T) {
+	var columns []*plan.Type
+	add := func(members []string) {
+		framed, encoding, err := types.EncodeEnumMembers(members)
+		require.NoError(t, err)
+		legacy := strings.Join(members, ",")
+		columns = append(columns,
+			&plan.Type{Id: int32(types.T_enum), Enumvalues: framed, Charset: encoding, EnumCollation: types.EnumCollationGeneralCI},
+			&plan.Type{Id: int32(types.T_enum), Enumvalues: legacy, EnumCollation: types.EnumCollationGeneralCI},
+			&plan.Type{Id: int32(types.T_enum), Enumvalues: framed, Charset: encoding, EnumCollation: types.EnumCollationUTF8Bin},
+			&plan.Type{Id: int32(types.T_uint64), Enumvalues: legacy})
+	}
+	labels := []string{"a", "A", "b", "ab"}
+	for _, first := range labels {
+		add([]string{first})
+		for _, second := range labels {
+			add([]string{first, second})
+			for _, third := range labels {
+				add([]string{first, second, third})
+			}
+		}
+	}
+	allPairs := func(left, right []*plan.Type) bool {
+		for _, l := range left {
+			for _, r := range right {
+				if !sameMemberNumbering(l, r) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	rng := rand.New(rand.NewSource(1))
+	// A side holds only columns that its own joins accepted.
+	side := func(kinds int) []*plan.Type {
+		var arms []*plan.Type
+		size, kind := 1+rng.Intn(4), rng.Intn(4)
+		for tries := 0; len(arms) < size && tries < 200; tries++ {
+			next := columns[rng.Intn(len(columns)/4)*4+(kind+rng.Intn(kinds))%4]
+			if allPairs(arms, []*plan.Type{next}) {
+				arms = append(arms, next)
+			}
+		}
+		return arms
+	}
+	accepted, rejected := 0, 0
+	for i := range 200000 {
+		left, right := side(1+i%4), side(1+i%4)
+		want := allPairs(left, right)
+		require.Equal(t, want, sameMemberNumberings(left, right), "left %v right %v", left, right)
+		if want {
+			accepted++
+		} else {
+			rejected++
+		}
+	}
+	require.Greater(t, accepted, 1000)
+	require.Greater(t, rejected, 1000)
+}
+
+func TestSameMemberNumberingsInMixedCollations(t *testing.T) {
+	enum := func(members string, identity uint32) *plan.Type {
+		return &plan.Type{Id: int32(types.T_enum), Enumvalues: members, EnumCollation: identity}
+	}
+	const ci, bin = types.EnumCollationGeneralCI, types.EnumCollationUTF8Bin
+	left := []*plan.Type{enum("red", ci), enum("Red,blue", ci)}
+	require.True(t, sameMemberNumberings(left, []*plan.Type{enum("RED", ci)}))
+	require.False(t, sameMemberNumberings(left, []*plan.Type{enum("Red", bin)}), "the shorter list differs in utf8mb4_bin")
+	require.True(t, sameMemberNumberings(left[1:], []*plan.Type{enum("Red", bin)}))
 }

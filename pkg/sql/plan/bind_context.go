@@ -723,20 +723,23 @@ func (bc *BindContext) addUsingCol(col string, typ plan.Node_JoinType, left, rig
 func (bc *BindContext) checkUsingMemberLists(col string, left *Binding, leftArms []string, right *Binding, rightArms []string) error {
 	leftBindings := bc.usingArms(left, leftArms)
 	rightBindings := bc.usingArms(right, rightArms)
-	for _, l := range leftBindings {
-		for _, r := range rightBindings {
-			if sameMemberNumbering(l.types[l.colIdByName[col]], r.types[r.colIdByName[col]]) {
-				continue
-			}
-			if _, viewBinding := bc.builder.compCtx.(persistentRelationResolver); viewBinding {
-				return nil
-			}
-			return moerr.NewNotSupportedf(bc.binder.GetContext(),
-				"JOIN USING or NATURAL JOIN on column '%s', whose ENUM or SET lists differ in members or order; use ON %s = %s",
-				col, usingOperandText(col, leftBindings), usingOperandText(col, rightBindings))
-		}
+	if sameMemberNumberings(usingTypes(col, leftBindings), usingTypes(col, rightBindings)) {
+		return nil
 	}
-	return nil
+	if _, viewBinding := bc.builder.compCtx.(persistentRelationResolver); viewBinding {
+		return nil
+	}
+	return moerr.NewNotSupportedf(bc.binder.GetContext(),
+		"JOIN USING or NATURAL JOIN on column '%s', whose ENUM or SET lists differ in members or order; use ON %s = %s",
+		col, usingOperandText(col, leftBindings), usingOperandText(col, rightBindings))
+}
+
+func usingTypes(col string, arms []*Binding) []*plan.Type {
+	columns := make([]*plan.Type, len(arms))
+	for i, arm := range arms {
+		columns[i] = arm.types[arm.colIdByName[col]]
+	}
+	return columns
 }
 
 func (bc *BindContext) usingArms(binding *Binding, tables []string) []*Binding {
