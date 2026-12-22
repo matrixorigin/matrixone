@@ -7102,3 +7102,29 @@ func TestLeftJoinOnCorrelatedScalarMax(t *testing.T) {
 		})
 	}
 }
+
+func TestInsertRowAliasValidation(t *testing.T) {
+	const implicit = "insert into nation values (1,'name',2,'comment') "
+	const explicit = "insert into nation (n_nationkey,n_name,n_regionkey,n_comment) values (1,'name',2,'comment') "
+	cases := []struct {
+		name, sql, want string
+	}{
+		{"table alias collision", implicit + "as nation on duplicate key update n_regionkey=nation.n_regionkey", "not unique table/alias: 'nation'"},
+		{"implicit target order", implicit + "as incoming(a,b,c,d) on duplicate key update n_regionkey=incoming.c", ""},
+		{"alias count", implicit + "as incoming(a,b,c) on duplicate key update n_regionkey=incoming.c", "insert column alias count does not match the target list"},
+		{"duplicate column aliases", explicit + "as incoming(a,b,c,a) on duplicate key update n_regionkey=incoming.c", "Duplicate column name"},
+		{"unknown alias column", explicit + "as incoming(a,b,c,d) on duplicate key update n_regionkey=incoming.n_regionkey", "unknown row alias column 'n_regionkey'"},
+		{"ambiguous column", explicit + "as incoming(a,b,n_regionkey,d) on duplicate key update n_regionkey=n_regionkey", "ambiguous column reference 'n_regionkey'"},
+		{"unknown qualifier", explicit + "as incoming(a,b,c,d) on duplicate key update n_regionkey=other.n_regionkey", "unknown table 'other'"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := runOneStmt(NewMockOptimizer(false), t, tc.sql)
+			if tc.want == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
