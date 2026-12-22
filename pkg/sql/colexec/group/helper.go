@@ -621,6 +621,7 @@ func (ctr *container) writeSpillRecord(
 	bucket int,
 	rows []int64,
 	bktFlags []uint8,
+	scratch *unaccountedSpillBuffer,
 ) (int64, int64, error) {
 	if len(rows) == 0 {
 		return 0, 0, nil
@@ -656,6 +657,18 @@ func (ctr *container) writeSpillRecord(
 		opStats.AddExtraStat("GroupSpillBucketsCreated", 1)
 		if err := ctr.openSpillBucket(proc, spillfs, bkt); err != nil {
 			return 0, 0, err
+		}
+	}
+	// Prefer the bucket's own cross-record buffer. If it was denied, use
+	// only this record's scratch; no reference may outlive serialization.
+	w, _ := bkt.writer.(*groupSpillWriter)
+	if w != nil && w.buffer == nil {
+		if err := w.ensureBuffer(); err != nil {
+			return 0, 0, err
+		}
+		if w.disabled {
+			w.buffer = scratch
+			defer func() { w.buffer = nil }()
 		}
 	}
 	record := spillRecordWriter{target: bkt.writer}
@@ -704,6 +717,11 @@ func (ctr *container) writeSpillRecord(
 	}
 	if err := types.WriteUint64(&record, lastMagic); err != nil {
 		return 0, 0, err
+	}
+	if w != nil && w.disabled {
+		if err := w.Flush(); err != nil {
+			return 0, 0, err
+		}
 	}
 	opStats.AddExtraStat("GroupSpillRecords", 1)
 	bkt.cnt += cnt
@@ -866,6 +884,7 @@ func (ctr *container) spillDataToDiskWithInput(proc *process.Process, opAnalyzer
 	}
 
 	hcOffset := 0
+	var scratch unaccountedSpillBuffer
 	bucketCount := len(ctr.currentSpillBkt)
 	for nthBatch, gb := range ctr.groupByBatches {
 		if err, canceled := vm.CancelCheck(proc); canceled {
@@ -892,13 +911,18 @@ func (ctr *container) spillDataToDiskWithInput(proc *process.Process, opAnalyzer
 		if err := remaplist.SplitBuckets(batchHC, ctr.spillBucketRows, bucketOffsets[:bucketCount+1]); err != nil {
 			return 0, 0, err
 		}
+		// SplitBuckets has consumed this prefix. Records are written serially,
+		// so a single already charged slice can serve all denied bucket writers
+		// without touching the next batch's hashes or growing recovery capacity.
+		consumed := types.EncodeSlice(hashCodes[:hcOffset])
+		scratch.data = consumed[:0:min(len(consumed), spillWrBufSize)]
 		writeRows := func(bucket int, rows []int64) error {
 			if err, canceled := vm.CancelCheck(proc); canceled {
 				return err
 			}
 			written, spilled, err := ctr.writeSpillRecord(
 				proc, spillfs, opStats, gb, nthBatch, bucket,
-				rows, bktFlags,
+				rows, bktFlags, &scratch,
 			)
 			if err != nil {
 				return err

@@ -944,6 +944,52 @@ func TestOptionalSpillBufferDoesNotBorrowRecoveryFloor(t *testing.T) {
 	finalizeGroupTestAllocation(t, g, allocation)
 }
 
+func TestGroupSpillCoalescesWithoutOrdinaryCapacity(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	g := newGroupOp(proc, []*plan.Expr{colExpr(0, types.T_int64)},
+		[]aggexec.AggFuncExecExpression{countStarAgg()})
+	g.SpillMem = 1 << 30
+	a := installGroupTestAllocation(t, g, proc, 32<<20)
+	defer func() {
+		g.Free(proc, false, nil)
+		finalizeGroupTestAllocation(t, g, a)
+	}()
+	require.NoError(t, g.Prepare(proc))
+	keys := make([]int64, aggBatchSize)
+	for i := range keys {
+		keys[i] = int64(i)
+	}
+	input := batch.NewWithSize(1)
+	input.Vecs[0] = testutil.MakeInt64Vector(keys, nil, proc.Mp())
+	input.SetRowCount(len(keys))
+	defer input.Clean(proc.Mp())
+	_, err := g.buildOneBatch(proc, input)
+	require.NoError(t, err)
+
+	// Only the reserved recovery scratch is still usable. Each record of
+	// these short fixed-width rows fits in the consumed hash-code prefix.
+	gen := a.generation
+	s := gen.Snapshot()
+	require.NoError(t, gen.AcquireAllocationCapacity(s.Cap-s.Used))
+	defer gen.ReleaseAllocationCapacity(s.Cap - s.Used)
+	before := gen.Snapshot()
+	written, rows, err := g.ctr.spillDataToDisk(proc, g.OpAnalyzer, nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(len(keys)), rows)
+	after := gen.Snapshot()
+	require.Greater(t, after.RejectCount, before.RejectCount)
+	require.Equal(t, uint64(written), after.SpillDiskUsed)
+	records := g.OpAnalyzer.GetOpStats().ExtraStats["GroupSpillRecords"]
+	require.Positive(t, records)
+	require.Equal(t, uint64(records), after.ReserveCount-before.ReserveCount)
+	for _, bucket := range g.ctr.currentSpillBkt {
+		if w, ok := bucket.writer.(*groupSpillWriter); ok {
+			require.Nil(t, w.buffer, "bucket retained freed spill scratch")
+		}
+	}
+}
+
 func TestGroupReleasesRecoveryFloorBeforeFinalFlush(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
