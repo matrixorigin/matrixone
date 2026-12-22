@@ -236,7 +236,22 @@ func (b *distinctOrderBinder) sourceProjectPosition(qualified tree.Expr, fields 
 	if len(fields) == 0 {
 		return 0, errDistinctOrderNotProjected
 	}
-	if groupPos, grouped := b.ctx.groupByAst[windowExprAstKey(qualified)]; grouped {
+	astKey := windowExprAstKey(qualified)
+	groupPos, grouped := b.ctx.groupByAst[astKey]
+	if !grouped {
+		// Include unselected grouping expressions when resolving equivalent
+		// spellings, since their group slots can be nulled independently.
+		for groupAst, pos := range b.ctx.groupByAst {
+			if !strings.EqualFold(astKey, groupAst) {
+				continue
+			}
+			if grouped && groupPos != pos {
+				return 0, errDistinctOrderNotProjected
+			}
+			groupPos, grouped = pos, true
+		}
+	}
+	if grouped {
 		groupExpr, err := b.groupedColumnRef(groupPos, 0)
 		if err != nil {
 			return 0, err

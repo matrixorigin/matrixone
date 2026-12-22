@@ -6701,6 +6701,11 @@ func TestGroupConcatGroupingSetDistinctQualifiedSourceIdentity(t *testing.T) {
 		{"wrong database", "SELECT DISTINCT d.t.k, LENGTH(GROUP_CONCAT(v)) FROM d.t GROUP BY d.t.k WITH ROLLUP ORDER BY other.t.k + 1", "missing FROM-clause entry"},
 		{"wrong table", "SELECT DISTINCT d.t.k, LENGTH(GROUP_CONCAT(v)) FROM d.t GROUP BY d.t.k WITH ROLLUP ORDER BY other_tbl.k + 1", "missing FROM-clause entry"},
 		{"unselected group slot", "SELECT DISTINCT d.t.k, t.K, LENGTH(GROUP_CONCAT(v)) FROM d.t GROUP BY GROUPING SETS ((1), (2), (t.k)) ORDER BY t.k + 1", "for SELECT DISTINCT, ORDER BY expressions must appear in select list"},
+		{"single unselected exact group slot", "SELECT DISTINCT d.t.k AS selected_k, LENGTH(GROUP_CONCAT(v)) AS n FROM d.t GROUP BY GROUPING SETS ((1), (t.K)) ORDER BY t.K + 1", "for SELECT DISTINCT, ORDER BY expressions must appear in select list"},
+		{"single unselected mixed-case group slot", "SELECT DISTINCT d.t.k AS selected_k, LENGTH(GROUP_CONCAT(v)) AS n FROM d.t GROUP BY GROUPING SETS ((1), (t.K)) ORDER BY t.k + 1", "for SELECT DISTINCT, ORDER BY expressions must appear in select list"},
+		{"multiple projections unselected mixed-case group slot", "SELECT DISTINCT d.t.k, T.k, LENGTH(GROUP_CONCAT(v)) AS n FROM d.t GROUP BY GROUPING SETS ((1), (2), (t.K)) ORDER BY t.k + 1", "for SELECT DISTINCT, ORDER BY expressions must appear in select list"},
+		{"multiple unselected mixed-case group slots", "SELECT DISTINCT d.t.k, LENGTH(GROUP_CONCAT(v)) AS n FROM d.t GROUP BY GROUPING SETS ((1), (t.K), (t.k)) ORDER BY T.k + 1", "for SELECT DISTINCT, ORDER BY expressions must appear in select list"},
+		{"ambiguous mixed-case group slots", "SELECT DISTINCT d.t.k, t.K, LENGTH(GROUP_CONCAT(v)) AS n FROM d.t GROUP BY GROUPING SETS ((1), (2), (t.k)) ORDER BY T.k + 1", "for SELECT DISTINCT, ORDER BY expressions must appear in select list"},
 		{"unselected source", "SELECT DISTINCT LENGTH(GROUP_CONCAT(v)) FROM d.t GROUP BY d.t.k WITH ROLLUP ORDER BY d.t.k + 1", "for SELECT DISTINCT, ORDER BY expressions must appear in select list"},
 		{"ambiguous self join", "SELECT DISTINCT t1.k, LENGTH(GROUP_CONCAT(t1.v)) FROM d.t AS t1, d.t AS t2 GROUP BY t1.k WITH ROLLUP ORDER BY k + 1", "ambiguous"},
 	} {
