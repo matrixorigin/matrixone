@@ -750,18 +750,6 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 			decodeScope.finish()
 		}
 	}()
-	// A merge leader must not wake its waiters until caller-visible cache work
-	// has completed. Cache updates are deferred below, so register this defer
-	// first and let their later defers run before the merge is marked done.
-	// Async disk finalization is intentionally outside this generation: the
-	// foreground read only admits that bounded work, and subsequent disk-cache
-	// readers use their own bounded wait before falling back to object storage.
-	var finishMerge func()
-	defer func() {
-		if finishMerge != nil {
-			finishMerge()
-		}
-	}()
 
 	// Record S3 IO and netwokIO(un memory IO) time Consumption
 	stats := statistic.StatsInfoFromContext(ctx)
@@ -780,6 +768,16 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 	defer func() {
 		LogEvent(ctx, str_read_return)
 		logSlowEvent(ctx, 500*time.Millisecond, slowS3Reads, err)
+	}()
+
+	// Defers run in reverse order. Wake merge waiters after the cache updates
+	// registered below, but before formatting or writing a slow trace. Async
+	// disk finalization remains outside the merge generation.
+	var finishMerge func()
+	defer func() {
+		if finishMerge != nil {
+			finishMerge()
+		}
 	}()
 
 	if len(vector.Entries) == 0 {
