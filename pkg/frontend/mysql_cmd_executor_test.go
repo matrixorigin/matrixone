@@ -3390,7 +3390,14 @@ func Test_mce(t *testing.T) {
 		}).AnyTimes()
 		txnOperator := mock_frontend.NewMockTxnOperator(ctrl)
 		txnOperator.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
-		eng.EXPECT().Database(ctx, gomock.Any(), txnOperator).Return(nil, nil).AnyTimes()
+		eng.EXPECT().Database(gomock.Any(), gomock.Any(), txnOperator).Do(
+			func(stmtCtx context.Context, _ string, _ txnclient.TxnOperator) {
+				accountID, err := defines.GetAccountId(stmtCtx)
+				require.NoError(t, err)
+				require.Equal(t, uint32(sysAccountID), accountID)
+				require.NotNil(t, stmtCtx.Done())
+				require.NoError(t, stmtCtx.Err())
+			}).Return(nil, nil).MinTimes(1)
 
 		txnOperator.EXPECT().Commit(gomock.Any()).Return(nil).AnyTimes()
 		txnOperator.EXPECT().Rollback(gomock.Any()).Return(nil).AnyTimes()
