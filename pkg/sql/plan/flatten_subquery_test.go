@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -2490,6 +2491,44 @@ func TestIndependentDeepNotExists(t *testing.T) {
 			_, err := runOneStmt(NewMockOptimizer(false), t, tc.sql)
 			require.Error(t, err)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNYI), "%v", err)
+		})
+	}
+}
+
+func TestIndependentDeepNotExistsIntegerStrings(t *testing.T) {
+	const sql = `select count(*) from tpch.nation a
+		where a.n_regionkey = 60003 or (a.n_regionkey = 0 and exists (
+			select 1 from tpch.nation2 b where b.n_nationkey = a.n_nationkey and %s
+			and not exists (select 1 from tpch.nation c where c.n_name = a.n_name and %s)
+		))`
+	for _, tc := range []struct {
+		name, middle, inner string
+		reject              bool
+	}{
+		{"middle", "b.r_regionkey = '60003'", "c.n_regionkey = 60003", false},
+		{"inner", "b.r_regionkey = 60003", "c.n_regionkey = '60003'", false},
+		{"both", "b.r_regionkey = '60003'", "c.n_regionkey = '60003'", false},
+		{"commuted_limits", "'9223372036854775807' = b.r_regionkey", "'-9223372036854775808' = c.n_regionkey", false},
+		{"out_of_range", "b.r_regionkey = '9223372036854775808'", "c.n_regionkey = 1", true},
+		{"invalid", "b.r_regionkey = 1", "c.n_regionkey = '1x'", true},
+		{"computed", "b.r_regionkey = 1", "c.n_regionkey = concat('6000', '3')", true},
+		{"explicit", "b.r_regionkey = 1", "c.n_regionkey = cast('1' as bigint)", true},
+		{"mixed", "b.r_regionkey = '1'", "c.n_regionkey = '1' and c.n_nationkey = b.n_nationkey", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := NewMockCompilerContext(false)
+			// Match BIGINT columns built from DDL, including their display metadata.
+			for table, column := range map[string]string{"nation": "n_regionkey", "nation2": "r_regionkey"} {
+				col := setDeepExistenceTestColumnType(t, ctx, table, column, types.T_int64)
+				col.Typ.Width, col.Typ.Scale = 64, -1
+			}
+			result, err := buildOrdinaryDeepExistsPublishedSelect(t, ctx, fmt.Sprintf(sql, tc.middle, tc.inner), false)
+			if tc.reject {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrNYI), "%v", err)
+				return
+			}
+			require.NoError(t, err)
+			assertReachablePlanHasNoCorrelatedExpr(t, result.GetQuery())
 		})
 	}
 }

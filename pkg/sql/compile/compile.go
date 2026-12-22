@@ -5495,16 +5495,22 @@ func (c *Compile) compileTimeWin(node *plan.Node, ss []*Scope) []*Scope {
 	return []*Scope{rs}
 }
 
+func (c *Compile) singleLocalMerge(ss []*Scope) bool {
+	return len(ss) == 1 && ss[0] != nil && ss[0].Magic == Merge && !ss[0].IsRemote &&
+		ss[0].NodeInfo.Mcpu == 1 && sameExecutionNode(ss[0].NodeInfo, toEngineNode(c.currentCNWorker()))
+}
+
 func (c *Compile) compileFill(node *plan.Node, ss []*Scope) []*Scope {
-	rs := c.newMergeScope(ss)
-
-	currentFirstFlag := c.anal.isFirst
+	// TimeWin already produces one ordered stream on the coordinator.
+	// Keep Fill on that stream instead of copying each batch through another merge.
+	if !c.singleLocalMerge(ss) {
+		ss = []*Scope{c.newMergeScope(ss)}
+	}
 	arg := constructFill(node)
-	arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-	rs.setRootOperator(arg)
+	arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+	ss[0].setRootOperator(arg)
 	c.anal.isFirst = false
-
-	return []*Scope{rs}
+	return ss
 }
 
 func (c *Compile) compileOffset(node *plan.Node, ss []*Scope) []*Scope {
@@ -6245,9 +6251,7 @@ func (c *Compile) compileUpdateUnique(node *plan.Node, ss []*Scope) ([]*Scope, e
 	if err != nil {
 		return nil, err
 	}
-	localInput := len(ss) == 1 && ss[0] != nil && ss[0].Magic == Merge && !ss[0].IsRemote &&
-		ss[0].NodeInfo.Mcpu == 1 && sameExecutionNode(ss[0].NodeInfo, toEngineNode(c.currentCNWorker()))
-	if len(keys) > 0 || !localInput {
+	if len(keys) > 0 || !c.singleLocalMerge(ss) {
 		ss = c.mergeShuffleScopesIfNeeded(ss, false)
 		ss = []*Scope{c.newMergeScope(ss)}
 	}

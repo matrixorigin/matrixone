@@ -1931,7 +1931,8 @@ func TestOversizedHandshakeErrorPreservesPacketSequence(t *testing.T) {
 			<-sendDone
 			require.Equal(t, sequenceID+1, header[3])
 			require.Equal(t, byte(0xff), payload[0])
-			require.Equal(t, moerr.ER_SERVER_NET_PACKET_TOO_LARGE, binary.LittleEndian.Uint16(payload[1:3]))
+			require.Equal(t, moerr.ER_NET_PACKET_TOO_LARGE, binary.LittleEndian.Uint16(payload[1:3]))
+			require.Equal(t, "#08S01", string(payload[3:9]))
 		})
 	}
 }

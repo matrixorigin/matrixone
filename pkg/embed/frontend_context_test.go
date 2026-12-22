@@ -91,6 +91,85 @@ func TestFrontendExpressionContextAcrossRequests(t *testing.T) {
 	})
 }
 
+func TestDatabaseContextAcrossStatements(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		const d1 = "database_context_d1"
+		const d2 = "database_context_d2"
+		exec := func(t *testing.T, statement string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, statement)
+			require.NoError(t, err, statement)
+		}
+		for _, name := range []string{d1, d2} {
+			exec(t, "create database "+name)
+			defer func() {
+				cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
+				defer stop()
+				if _, err := db.ExecContext(cleanup, "drop database if exists "+name); err != nil {
+					t.Error(err)
+				}
+			}()
+		}
+
+		const query = "select database(), schema(), database() is null, schema() is null"
+		noDB := sql.NullString{}
+		first := sql.NullString{String: d1, Valid: true}
+		second := sql.NullString{String: d2, Valid: true}
+		check := func(t *testing.T, statement string, want ...sql.NullString) {
+			t.Helper()
+			rows, err := conn.QueryContext(ctx, statement)
+			require.NoError(t, err)
+			defer rows.Close()
+			for i, expected := range want {
+				if i > 0 {
+					require.True(t, rows.NextResultSet(), "missing result set %d", i)
+				}
+				require.True(t, rows.Next())
+				var database, schema sql.NullString
+				var databaseIsNull, schemaIsNull bool
+				require.NoError(t, rows.Scan(&database, &schema, &databaseIsNull, &schemaIsNull))
+				require.Equal(t, expected, database)
+				require.Equal(t, expected, schema)
+				require.Equal(t, !expected.Valid, databaseIsNull)
+				require.Equal(t, !expected.Valid, schemaIsNull)
+				require.False(t, rows.Next())
+				require.NoError(t, rows.Err())
+			}
+			require.False(t, rows.NextResultSet())
+			require.NoError(t, rows.Err())
+		}
+
+		check(t, query, noDB)
+		t.Run("use", func(t *testing.T) {
+			check(t, "use "+d1+"; "+query, first)
+		})
+		t.Run("switch", func(t *testing.T) {
+			check(t, "use "+d1+"; "+query+"; use "+d2+"; "+query, first, second)
+		})
+		t.Run("drop current database", func(t *testing.T) {
+			check(t, "use "+d1+"; drop database "+d1+"; "+query, noDB)
+		})
+		t.Run("separate requests", func(t *testing.T) {
+			check(t, query, noDB)
+			exec(t, "use "+d2)
+			check(t, query, second)
+			exec(t, "drop database "+d2)
+			check(t, query, noDB)
+		})
+	})
+}
+
 func TestPreparedDoStatementContext(t *testing.T) {
 	RunBaseClusterTests(t, func(c Cluster) {
 		cn, err := c.GetCNService(0)

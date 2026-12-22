@@ -287,7 +287,7 @@ func deepExistencePredicates(filters []*Expr, local *Binding, outer *BindContext
 	for _, expr := range filters {
 		if deepExistenceKey(expr, local, outer, depth) {
 			hasKey = true
-		} else if !deepExistenceLocalExpr(expr, local) && !deepExistenceParamComparison(expr, local) {
+		} else if !deepExistenceLocalExpr(expr, local) && !deepExistenceImplicitCastComparison(expr, local) {
 			return false
 		}
 	}
@@ -338,10 +338,10 @@ func deepExistenceLocalRefs(expr *Expr, local *Binding) bool {
 	}
 }
 
-// The comparison binder inserts CAST(? AS T) when T is the column type and
-// the parameter is initially TEXT. Keep this conversion on the original
-// input, where normal parameter typing and conversion errors still apply.
-func deepExistenceParamComparison(expr *Expr, local *Binding) bool {
+// Keep binder-inserted casts on their original inputs. Parameters retain
+// their normal conversion at execution. For a quoted integer, prove the
+// conversion cannot fail even if the split evaluates it for more rows.
+func deepExistenceImplicitCastComparison(expr *Expr, local *Binding) bool {
 	fn := expr.GetF()
 	switch fn.GetFunc().GetObjName() {
 	case "=", "<=>", "<>", "!=", "<", "<=", ">", ">=":
@@ -365,6 +365,23 @@ func deepExistenceParamComparison(expr *Expr, local *Binding) bool {
 	fid, overload := function.DecodeOverloadID(cast.Func.Obj)
 	arg, target := cast.Args[0], cast.Args[1]
 	columnType := makeTypeByPlan2Expr(column)
-	return fid == function.CAST && overload == 0 && arg.GetP() != nil && types.T(arg.Typ.Id) == types.T_text &&
-		target.GetT() != nil && makeTypeByPlan2Expr(target) == columnType && makeTypeByPlan2Expr(value) == columnType
+	castType := makeTypeByPlan2Expr(value)
+	if fid != function.CAST || overload != 0 || target.GetT() == nil || makeTypeByPlan2Expr(target) != castType {
+		return false
+	}
+	if arg.GetP() != nil {
+		return types.T(arg.Typ.Id) == types.T_text && castType == columnType
+	}
+	// Integer range depends on the OID. DDL and implicit casts can carry
+	// different display widths and scales for the same integer type.
+	lit := arg.GetLit()
+	if lit == nil || lit.Isnull || lit.Src != nil || !columnType.Oid.IsInteger() || castType.Oid != columnType.Oid {
+		return false
+	}
+	s, ok := literalStringValue(lit, arg.Typ)
+	if !ok {
+		return false
+	}
+	_, ok = normalizeStringIntegralLiteral(s, columnType.Oid)
+	return ok
 }

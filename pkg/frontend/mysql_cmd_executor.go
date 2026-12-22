@@ -4153,6 +4153,7 @@ func refreshStatementScopedSessionInfo(ses FeSession, proc *process.Process) {
 	// session's TenantInfo, so refresh the trusted names at the same boundary
 	// as the other statement-scoped fields before planning or execution.
 	if ses != nil {
+		proc.Base.SessionInfo.Database = ses.GetDatabaseName()
 		proc.Base.SessionInfo.TimeZone = ses.GetTimeZone()
 		if tenant := ses.GetTenantInfo(); tenant != nil {
 			// Read both names under one lock. Besides avoiding two lock

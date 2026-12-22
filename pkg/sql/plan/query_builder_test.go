@@ -1881,6 +1881,7 @@ func TestQueryBuilder_bindTimeWindow(t *testing.T) {
 		colName       string
 		expectError   bool
 		expectCast    bool
+		expectWEnd    types.T
 		errorContains string
 	}{
 		// Temporal types - should work without casting
@@ -1890,6 +1891,7 @@ func TestQueryBuilder_bindTimeWindow(t *testing.T) {
 			colName:     "ts",
 			expectError: false,
 			expectCast:  false,
+			expectWEnd:  types.T_datetime,
 		},
 		{
 			name:        "DATE type should work",
@@ -1897,6 +1899,7 @@ func TestQueryBuilder_bindTimeWindow(t *testing.T) {
 			colName:     "ts",
 			expectError: false,
 			expectCast:  false,
+			expectWEnd:  types.T_datetime,
 		},
 		{
 			name:        "TIMESTAMP type should work",
@@ -1904,6 +1907,7 @@ func TestQueryBuilder_bindTimeWindow(t *testing.T) {
 			colName:     "ts",
 			expectError: false,
 			expectCast:  false,
+			expectWEnd:  types.T_timestamp,
 		},
 		{
 			name:        "TIME type should work",
@@ -1911,6 +1915,7 @@ func TestQueryBuilder_bindTimeWindow(t *testing.T) {
 			colName:     "ts",
 			expectError: false,
 			expectCast:  false,
+			expectWEnd:  types.T_time,
 		},
 		// String types - should be automatically cast to DATETIME
 		{
@@ -1919,6 +1924,7 @@ func TestQueryBuilder_bindTimeWindow(t *testing.T) {
 			colName:     "ts",
 			expectError: false,
 			expectCast:  true,
+			expectWEnd:  types.T_datetime,
 		},
 		{
 			name:        "CHAR type should be cast to DATETIME",
@@ -1926,6 +1932,7 @@ func TestQueryBuilder_bindTimeWindow(t *testing.T) {
 			colName:     "ts",
 			expectError: false,
 			expectCast:  true,
+			expectWEnd:  types.T_datetime,
 		},
 		{
 			name:        "TEXT type should be cast to DATETIME",
@@ -1933,6 +1940,7 @@ func TestQueryBuilder_bindTimeWindow(t *testing.T) {
 			colName:     "ts",
 			expectError: false,
 			expectCast:  true,
+			expectWEnd:  types.T_datetime,
 		},
 		// Non-temporal types - should return error
 		{
@@ -2040,7 +2048,7 @@ func TestQueryBuilder_bindTimeWindow(t *testing.T) {
 				// Verify wEnd is set when sliding is nil
 				if astTimeWindow.Sliding == nil {
 					require.NotNil(t, wEnd)
-					require.Equal(t, ts.Typ.Id, wEnd.Typ.Id)
+					require.Equal(t, int32(tt.expectWEnd), wEnd.Typ.Id)
 				} else {
 					require.NotNil(t, sliding)
 				}
@@ -2198,6 +2206,39 @@ func TestQueryBuilder_bindTimeWindow_WithFill(t *testing.T) {
 				require.NotNil(t, fillCols)
 			}
 		})
+	}
+}
+
+func TestTimeWindowFillAggregateTypes(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	mock.ctxt.objects["tw"] = &plan.ObjectRef{DbName: "test", ObjName: "tw", Obj: 42}
+	mock.ctxt.tables["tw"] = &plan.TableDef{Name: "tw", Cols: []*plan.ColDef{
+		{Name: "k", Typ: plan.Type{Id: int32(types.T_int32)}},
+		{Name: "ts", Typ: plan.Type{Id: int32(types.T_datetime)}},
+		{Name: "n", Typ: plan.Type{Id: int32(types.T_int64)}},
+		{Name: "label", Typ: plan.Type{Id: int32(types.T_varchar), Width: 16}},
+	}}
+	const prefix = "select k, _wstart, max(n) from tw group by k interval(ts, 1, minute) gapfill(partition) fill(linear) order by "
+	for _, key := range []string{"max(label)", "max(ts)", "max(n), max(label)"} {
+		_, err := runOneStmt(mock, t, prefix+key)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%s: %v", key, err)
+	}
+	for _, key := range []string{"min(n)", "max(n), min(n)"} {
+		q, err := runOneStmt(mock, t, prefix+key)
+		require.NoError(t, err)
+		var fill *plan.Node
+		for _, node := range q.GetQuery().Nodes {
+			if node.NodeType == plan.Node_FILL {
+				fill = node
+			}
+		}
+		require.NotNil(t, fill)
+		require.Len(t, fill.AggList, 2)
+		require.Len(t, fill.FillVal, 2)
+	}
+	for _, mode := range []string{"prev", "next", "value, 'missing'"} {
+		_, err := runOneStmt(mock, t, "select _wstart,max(label) from tw interval(ts,1,minute) gapfill(partition) fill("+mode+")")
+		require.NoError(t, err)
 	}
 }
 
