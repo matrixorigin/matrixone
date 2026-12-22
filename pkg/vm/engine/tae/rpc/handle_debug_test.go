@@ -130,7 +130,6 @@ func TestContextForBackupCheckpoint(t *testing.T) {
 
 func TestTryGetChangedListFromTableIDBatchReadsCompleteIndex(t *testing.T) {
 	h := mockTAEHandle(context.Background(), t, &options.Options{})
-	defer func() { require.NoError(t, h.HandleClose(context.Background())) }()
 
 	end := h.db.TxnMgr.Now()
 	start := types.BuildTS(end.Physical()-time.Hour.Nanoseconds(), 0)
@@ -202,7 +201,6 @@ func TestTableIDRangeIntersectsWindow(t *testing.T) {
 func TestHandleGetChangedTableListCollectChangedUsesIndexWindow(t *testing.T) {
 	ctx := context.Background()
 	h := mockTAEHandle(ctx, t, &options.Options{})
-	defer func() { require.NoError(t, h.HandleClose(ctx)) }()
 
 	historyEnd := h.db.TxnMgr.Now()
 	historyStart := types.BuildTS(historyEnd.Physical()-time.Hour.Nanoseconds(), 0)
@@ -232,7 +230,6 @@ func TestHandleGetChangedTableListLegacyCheckpointReadError(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	t.Cleanup(cancel)
 	h := mockTAEHandle(ctx, t, config.WithLongScanAndCKPOpts(nil))
-	t.Cleanup(func() { require.NoError(t, h.HandleClose(context.Background())) })
 	fs := h.db.Runtime.Fs
 
 	cat := catalog.MockCatalog(nil)
