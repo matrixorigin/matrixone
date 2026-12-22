@@ -2,7 +2,7 @@ drop database if exists ctas_internal_database;
 create database ctas_internal_database;
 select database();
 ➤ database()[12,-1,0]  𝄀
-
+null
 create table ctas_internal_database.no_default as select result as v from generate_series(1,10001) g;
 select count(*), min(v), max(v), sum(v) from ctas_internal_database.no_default;
 ➤ count(*)[-5,64,0]  ¦  min(v)[-5,64,0]  ¦  max(v)[-5,64,0]  ¦  sum(v)[3,38,0]  𝄀
