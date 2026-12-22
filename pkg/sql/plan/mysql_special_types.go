@@ -17,7 +17,6 @@ package plan
 import (
 	"context"
 	"fmt"
-	"math/bits"
 	"strconv"
 	"strings"
 
@@ -1069,41 +1068,30 @@ func mysqlSpecialOrderTypesCompatible(left, right *plan.Type) bool {
 		left.Charset == right.Charset && left.EnumCollation == right.EnumCollation
 }
 
-// sameLabelsForStoredValues reports whether two columns whose stored numbers are
-// equal always show equal labels. Only ENUM and SET columns store such numbers;
-// text compared with one is converted to a number.
-func sameLabelsForStoredValues(left, right *plan.Type) bool {
-	if !isEnumOrSetPlanType(left) {
-		left, right = right, left
-	}
-	if !isEnumOrSetPlanType(left) {
+// sameMemberNumbering reports whether two ENUM or two SET columns number their
+// labels alike: every position that both lists have holds the same label, so one
+// list may only append members to the other. Other pairs of types have no
+// numbering in common and are not judged here.
+func sameMemberNumbering(left, right *plan.Type) bool {
+	bothEnum := isEnumPlanType(left) && isEnumPlanType(right)
+	if !bothEnum && !(isSetPlanType(left) && isSetPlanType(right)) {
 		return true
 	}
-	leftMembers, ok := mysqlSpecialMembers(left)
-	if !ok {
+	if left.Enumvalues == right.Enumvalues && left.GetEnumEncoding() == right.GetEnumEncoding() {
+		return true
+	}
+	leftMembers, leftOK := mysqlSpecialMembers(left)
+	rightMembers, rightOK := mysqlSpecialMembers(right)
+	if !leftOK || !rightOK {
 		// An unreadable list is reported where its labels are read.
 		return true
 	}
-	if !isEnumOrSetPlanType(right) {
-		return !types.T(right.Id).IsMySQLString() || labelsAreStoredNumbers(left, leftMembers)
-	}
-	rightMembers, ok := mysqlSpecialMembers(right)
-	if !ok {
-		return true
-	}
-	switch {
-	case isSetPlanType(left) && isEnumPlanType(right):
-		return sameEnumAndSetLabels(right, rightMembers, left, leftMembers)
-	case isEnumPlanType(left) && isSetPlanType(right):
-		return sameEnumAndSetLabels(left, leftMembers, right, rightMembers)
-	}
-	// One list may only append members to the other.
 	for i := range min(len(leftMembers), len(rightMembers)) {
 		if !sameMySQLSpecialLabel(leftMembers[i], left, rightMembers[i], right) {
 			return false
 		}
 	}
-	return !hasDuplicateEnumLabel(left, leftMembers) && !hasDuplicateEnumLabel(right, rightMembers)
+	return true
 }
 
 func mysqlSpecialMembers(typ *plan.Type) ([]string, bool) {
@@ -1112,56 +1100,6 @@ func mysqlSpecialMembers(typ *plan.Type) ([]string, bool) {
 	}
 	members, err := types.DecodeEnumMembers(typ.Enumvalues, typ.GetEnumEncoding())
 	return members, err == nil
-}
-
-// labelsAreStoredNumbers reports whether every member is spelled as the number
-// that stores it, as in ENUM('1','2').
-func labelsAreStoredNumbers(typ *plan.Type, members []string) bool {
-	for i, member := range members {
-		stored := uint64(i + 1)
-		if isSetPlanType(typ) {
-			stored = 1 << i
-		}
-		if member != strconv.FormatUint(stored, 10) {
-			return false
-		}
-	}
-	return true
-}
-
-// sameEnumAndSetLabels compares every ENUM member with the SET value that is
-// stored as the same number: the third member with the first two SET members.
-func sameEnumAndSetLabels(enumType *plan.Type, enumMembers []string, setType *plan.Type, setMembers []string) bool {
-	for i, label := range enumMembers {
-		bitmap := uint64(i + 1)
-		if bits.Len64(bitmap) > len(setMembers) {
-			break
-		}
-		var labels []string
-		for bit, member := range setMembers {
-			if bitmap&(1<<bit) != 0 {
-				labels = append(labels, member)
-			}
-		}
-		if !sameMySQLSpecialLabel(label, enumType, strings.Join(labels, ","), setType) {
-			return false
-		}
-	}
-	return true
-}
-
-// hasDuplicateEnumLabel finds members that the collation of the column does not
-// tell apart. Only a statement outside strict SQL mode can declare them.
-func hasDuplicateEnumLabel(typ *plan.Type, members []string) bool {
-	if !isEnumPlanType(typ) || typ.EnumCollation == 0 {
-		return false
-	}
-	duplicate := false
-	err := types.EnumMembers(members).WalkDuplicates(typ.EnumCollation, nil, func(string) (bool, error) {
-		duplicate = true
-		return true, nil
-	})
-	return err == nil && duplicate
 }
 
 // sameMySQLSpecialLabel compares two members in the collations of both columns.
