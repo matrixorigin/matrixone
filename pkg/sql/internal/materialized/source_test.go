@@ -893,3 +893,41 @@ func TestSharedMaterializedSourceCopyFailureRollsBackReservation(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 	bat.Clean(inputMP)
 }
+
+func TestBlockingSourcePublishesOnlySuccessfulGenerations(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	source := NewBlockingSource()
+	defer source.Close()
+	bat := batch.NewWithSize(1)
+	defer bat.Clean(mp)
+	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+	require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(42), false, mp))
+	bat.SetRowCount(1)
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, cause := range []error{moerr.NewInternalErrorNoCtx("late failure"), nil} {
+		require.NoError(t, source.Begin(mp))
+		require.NoError(t, source.Append(bat))
+		require.False(t, source.HasRecord(0))
+		got, _, err := source.NextShared(canceled, 0)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, got)
+		source.Finish(cause)
+		got, end, err := source.NextShared(t.Context(), 0)
+		if cause != nil {
+			require.ErrorIs(t, err, cause)
+			require.True(t, end)
+			require.Nil(t, got)
+		} else {
+			require.NoError(t, err)
+			require.False(t, end)
+			require.NotNil(t, got)
+			v := vector.GetFixedAtNoTypeCheck[int64](got.Vecs[0], 0)
+			got.Clean(source.ReaderMP())
+			source.ReleaseBatch(got)
+			require.Equal(t, int64(42), v)
+		}
+		source.ReleaseReader(0)
+	}
+}

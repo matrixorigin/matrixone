@@ -2807,135 +2807,134 @@ func ParseDecimal256FromByte(x string, width, scale int32) (y Decimal256, err er
 	return
 }
 
+// Format returns x, an unscaled value, as text with scale digits after the
+// point.
 func (x Decimal64) Format(scale int32) string {
-	signx := (x >> 63) != 0
-	if signx {
-		x = x.Minus()
-	}
-	// at most 20 digits, the padding to scale, '.', a leading '0' and '-'
-	var stack [64]byte
-	buf := stack[:]
-	if need := 24 + int(max(scale, 0)); need > len(buf) {
-		buf = make([]byte, need)
-	}
-	i := len(buf)
-	for x != 0 {
-		i--
-		buf[i] = byte(x%10) + '0'
-		x /= 10
-		scale--
-		if scale == 0 {
-			i--
-			buf[i] = '.'
-		}
-	}
-	for scale > 0 {
-		i--
-		buf[i] = '0'
-		scale--
-		if scale == 0 {
-			i--
-			buf[i] = '.'
-		}
-	}
-	if scale == 0 {
-		i--
-		buf[i] = '0'
-	}
-	if signx {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
+	var stack [decimalTextStackSize]byte
+	return string(x.AppendFormat(stack[:0], scale))
 }
 
+// AppendFormat appends Format's text to dst.
+func (x Decimal64) AppendFormat(dst []byte, scale int32) []byte {
+	negative := x.Sign()
+	if negative {
+		x = x.Minus()
+	}
+	return appendDecimalText(dst, negative, Decimal256{B0_63: uint64(x)}, scale)
+}
+
+// Format returns x, an unscaled value, as text with scale digits after the
+// point.
 func (x Decimal128) Format(scale int32) string {
-	signx := x.Sign()
-	if signx {
-		x = x.Minus()
-	}
-	// at most 39 digits, the padding to scale, '.', a leading '0' and '-'
-	var stack [80]byte
-	buf := stack[:]
-	if need := 43 + int(max(scale, 0)); need > len(buf) {
-		buf = make([]byte, need)
-	}
-	i := len(buf)
-	// x is the 128-bit magnitude hi:lo; take its decimal digits by exact
-	// division by 10 (what Div128, which rounds, followed by the correction
-	// for a remainder of 5 or more, computed).
-	hi, lo := x.B64_127, x.B0_63
-	for hi != 0 || lo != 0 {
-		var rem uint64
-		hi, rem = hi/10, hi%10
-		lo, rem = bits.Div64(rem, lo, 10)
-		i--
-		buf[i] = byte(rem) + '0'
-		scale--
-		if scale == 0 {
-			i--
-			buf[i] = '.'
-		}
-	}
-	for scale > 0 {
-		i--
-		buf[i] = '0'
-		scale--
-		if scale == 0 {
-			i--
-			buf[i] = '.'
-		}
-	}
-	if scale == 0 {
-		i--
-		buf[i] = '0'
-	}
-	if signx {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
+	var stack [decimalTextStackSize]byte
+	return string(x.AppendFormat(stack[:0], scale))
 }
 
-func (x Decimal256) Format(scale int32) string {
-	signx := x.Sign()
-	if signx {
+// AppendFormat appends Format's text to dst.
+func (x Decimal128) AppendFormat(dst []byte, scale int32) []byte {
+	negative := x.Sign()
+	if negative {
 		x = x.Minus()
 	}
+	return appendDecimalText(dst, negative, Decimal256{B0_63: x.B0_63, B64_127: x.B64_127}, scale)
+}
 
-	const decimal256FormatBufSize = 80
-	var buf [decimal256FormatBufSize]byte
-	i := len(buf)
+// Format returns x, an unscaled value, as text with scale digits after the
+// point.
+func (x Decimal256) Format(scale int32) string {
+	var stack [decimalTextStackSize]byte
+	return string(x.AppendFormat(stack[:0], scale))
+}
 
-	for x.B0_63 != 0 || x.B64_127 != 0 || x.B128_191 != 0 || x.B192_255 != 0 {
-		var remainder uint64
-		x, remainder = div256ByUint64(x, 10)
-		i--
-		buf[i] = byte(remainder) + '0'
-		scale--
-		if scale == 0 {
-			i--
-			buf[i] = '.'
+// AppendFormat appends Format's text to dst.
+func (x Decimal256) AppendFormat(dst []byte, scale int32) []byte {
+	negative := x.Sign()
+	if negative {
+		x = x.Minus()
+	}
+	return appendDecimalText(dst, negative, x, scale)
+}
+
+const (
+	// decimalMaxDigits is the number of digits of 2^256-1.
+	decimalMaxDigits = 78
+	// decimalTextStackSize holds the digits, '-', '.' and a leading '0'.
+	decimalTextStackSize = decimalMaxDigits + 3
+	// A uint64 holds any number of decimalWordDigits digits.
+	decimalWordDigits = 19
+	decimalWordBase   = 10_000_000_000_000_000_000
+)
+
+// decimalDigitPairs is the text of 00 to 99.
+const decimalDigitPairs = "00010203040506070809" +
+	"10111213141516171819" +
+	"20212223242526272829" +
+	"30313233343536373839" +
+	"40414243444546474849" +
+	"50515253545556575859" +
+	"60616263646566676869" +
+	"70717273747576777879" +
+	"80818283848586878889" +
+	"90919293949596979899"
+
+// appendDecimalText appends the text of the magnitude x with scale digits
+// after the point. A negative scale is ignored; zero then has no digits.
+func appendDecimalText(dst []byte, negative bool, x Decimal256, scale int32) []byte {
+	var buf [decimalMaxDigits]byte
+	start := len(buf)
+	// Take the digits of the wide part a word at a time: a division of x costs
+	// the same for 19 digits as for one.
+	for x.B64_127|x.B128_191|x.B192_255 != 0 {
+		var word uint64
+		x, word = div256ByUint64(x, decimalWordBase)
+		end := start - decimalWordDigits
+		for start = writeDigitsBefore(buf[:], start, word); start > end; {
+			start--
+			buf[start] = '0'
 		}
 	}
-	for scale > 0 {
-		i--
-		buf[i] = '0'
-		scale--
-		if scale == 0 {
-			i--
-			buf[i] = '.'
+	start = writeDigitsBefore(buf[:], start, x.B0_63)
+	digits := buf[start:]
+
+	if negative {
+		dst = append(dst, '-')
+	}
+	if scale <= 0 {
+		if scale == 0 && len(digits) == 0 {
+			return append(dst, '0')
 		}
+		return append(dst, digits...)
 	}
-	if scale == 0 {
-		i--
-		buf[i] = '0'
+	whole := len(digits) - int(scale)
+	if whole > 0 {
+		dst = append(dst, digits[:whole]...)
+		dst = append(dst, '.')
+		return append(dst, digits[whole:]...)
 	}
-	if signx {
-		i--
-		buf[i] = '-'
+	dst = append(dst, '0', '.')
+	for ; whole < 0; whole++ {
+		dst = append(dst, '0')
 	}
-	return string(buf[i:])
+	return append(dst, digits...)
+}
+
+// writeDigitsBefore writes the digits of x, none for zero, to end before
+// buf[end] and returns where they start.
+func writeDigitsBefore(buf []byte, end int, x uint64) int {
+	for x >= 100 {
+		pair := x % 100 * 2
+		x /= 100
+		end -= 2
+		copy(buf[end:end+2], decimalDigitPairs[pair:pair+2])
+	}
+	if x >= 10 {
+		end -= 2
+		copy(buf[end:end+2], decimalDigitPairs[x*2:x*2+2])
+	} else if x != 0 {
+		end--
+		buf[end] = byte(x) + '0'
+	}
+	return end
 }
 
 func (x Decimal64) Ceil(scale1, scale2 int32, isConst bool) Decimal64 {

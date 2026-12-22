@@ -262,6 +262,38 @@ Compare differences between branches and merge them:
     # Clean up
     client.branch.delete_table_branch('users_branch')
 
+Picking rows by primary key
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use a client outside an explicit transaction for MERGE and PICK.
+The synchronous and asynchronous pick methods send one DATA BRANCH PICK
+statement. Pass a nonempty iterable of scalar keys. The SDK quotes names
+and literals without reading the schema or converting keys to the column type.
+It rejects null, binary and composite keys. Text containing NUL or both
+a backslash and a dollar sign cannot be represented safely and is rejected.
+
+.. code-block:: python
+
+    client.branch.pick("users_branch", "users", keys=[1, 3])
+
+Use ``await async_client.branch.pick(...)`` with the asynchronous client.
+
+For pandas inputs, the SDK rejects ``NaT`` before sending the statement.
+It preserves the fractional seconds of ``Timestamp`` and ``Timedelta``
+values, including nanoseconds. MatrixOne converts the literal to the
+precision of the source primary key.
+
+.. warning::
+
+   MatrixOne determines which rows match. SKIP keeps existing destination
+   rows by default. With ``on_conflict="accept"``, a conversion can overwrite
+   an unintended row. For example, a DECIMAL key can round to another key,
+   and an ENUM string such as '1' can select the first ordinal. Temporal
+   conversions vary by server version. Native PICK may also silently skip
+   conflicts on FLOAT and DOUBLE keys (MatrixOne issue #35428). Verify keys
+   and results before relying on ACCEPT. A successful statement does not
+   guarantee that every input matched a row.
+
 Point-in-Time Branching
 ~~~~~~~~~~~~~~~~~~~~~~~
 

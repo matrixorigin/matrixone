@@ -50,13 +50,13 @@ func TestSequenceBearingQueryRejectsNonCoordinatorScope(t *testing.T) {
 	qry := &plan.Query{Nodes: []*plan.Node{{ProjectList: []*plan.Expr{sequence}}}}
 	coordinator := engine.Node{Id: "cn-local", Addr: "127.0.0.1:6001"}
 
-	require.NoError(t, validateSequenceScopePlacement(qry, coordinator, []*Scope{{
+	require.NoError(t, validateSequenceScopePlacement(plan2.QueryContainsSequenceFunction(qry), coordinator, []*Scope{{
 		NodeInfo: coordinator,
 		PreScopes: []*Scope{{
 			NodeInfo: engine.Node{Addr: coordinator.Addr, Mcpu: 4},
 		}},
 	}}))
-	require.Error(t, validateSequenceScopePlacement(qry, coordinator, []*Scope{{
+	require.Error(t, validateSequenceScopePlacement(plan2.QueryContainsSequenceFunction(qry), coordinator, []*Scope{{
 		NodeInfo: coordinator,
 		PreScopes: []*Scope{{
 			NodeInfo: engine.Node{Id: "cn-remote", Addr: "127.0.0.1:6002"},
@@ -71,7 +71,7 @@ func TestSequenceFreeQueryDoesNotRequireCoordinatorScopes(t *testing.T) {
 		}},
 	}}}}}
 	coordinator := engine.Node{Id: "cn-local", Addr: "127.0.0.1:6001"}
-	require.NoError(t, validateSequenceScopePlacement(qry, coordinator, []*Scope{{
+	require.NoError(t, validateSequenceScopePlacement(plan2.QueryContainsSequenceFunction(qry), coordinator, []*Scope{{
 		NodeInfo: engine.Node{Id: "cn-remote", Addr: "127.0.0.1:6002"},
 	}}))
 }
