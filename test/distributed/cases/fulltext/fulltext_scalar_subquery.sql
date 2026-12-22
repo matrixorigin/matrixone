@@ -44,4 +44,19 @@ select cid,
        (select count(*) from docs where match(body) against('ready') and docs.id >= cat.cid) as c
 from cat order by cid;
 
+-- #35522: an outer row without a match returns NULL, not the projected constant.
+create table outer_ids(id bigint primary key);
+insert into outer_ids values (1), (4), (5);
+-- @bvt:issue#35522
+select o.id, (select 5 from docs where match(body) against('ready') and docs.id = o.id) as v from outer_ids o order by o.id;
+select o.id, (select if(o.id = 2, docs.id, 0) from docs where match(body) against('ready') and docs.id = o.id) as v from outer_ids o order by o.id;
+-- @bvt:issue
+-- The subtraction overflows for id 2, whose branch is not selected.
+create table scored(id bigint primary key, v bigint, body text, fulltext ft(body));
+insert into scored values (1, 10, 'ready a'), (2, -9223372036854775808, 'ready b');
+insert into outer_ids values (2);
+-- @bvt:issue#35522
+select o.id, (select if(o.id = 1, match(body) against('ready') + (f.v - 1), 7) > 0 from scored f where f.id = o.id) as v from outer_ids o order by o.id;
+-- @bvt:issue
+
 drop database fulltext_scalar_subquery;
