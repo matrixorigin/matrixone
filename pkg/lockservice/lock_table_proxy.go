@@ -213,12 +213,12 @@ func (lp *localLockTableProxy) lock(
 	key := util.UnsafeBytesToString(rows[0])
 	v, ok := lp.mu.holders[key]
 	_, pending := lp.mu.pendingRemoteHolders[key]
-	if pending || (ok && v.detachWaiters != 0) {
+	if pending || (ok && (v.detachWaiters != 0 || v.ownerAttemptRepresentative() != nil)) {
 		// A handoff has fixed its replacement, possibly the last-holder
 		// release. Keep new readers at the owner until it is acknowledged
-		// and any parked detachment has rechecked the cohort. Otherwise a
-		// confirmed direct holder may inherit new cache-only readers while
-		// waiting to promote, or a last-holder release may strand them.
+		// and any parked detachment has rechecked the cohort. A representative
+		// that has attempted a direct grant must also stop admitting cache-only
+		// readers. Its owner grant can precede the local confirmation callback.
 		lp.mu.Unlock()
 		markMixed()
 		lp.lockRemote(ctx, txn, h, bind.Table, rows, options, cb)
@@ -848,6 +848,17 @@ func (lp *localLockTableProxy) releaseLocks(
 		if update.clearPendingRemoteHolder {
 			delete(lp.mu.pendingRemoteHolders, update.row)
 		}
+		// After acknowledgement, independent owner grants can protect the
+		// entire remainder. Retire their redundant registrations while
+		// preserving pending handoffs and parked detachment reservations.
+		if _, pending := lp.mu.pendingRemoteHolders[update.row]; !pending && !lp.mu.closed && v.detachWaiters == 0 {
+			if representative := v.ownerAttemptRepresentative(); representative != nil &&
+				lp.hasDirectOwnerConfirmedLocked(representative, update.row) && v.allDirectOwnerHolders(representative) {
+				v.evict()
+				delete(lp.mu.holders, update.row)
+				delete(lp.mu.currentHolder, update.row)
+			}
+		}
 	}
 	rows.iter(func(key []byte) bool {
 		lp.clearDirectOwnerConfirmedLocked(txn, util.UnsafeBytesToString(key))
@@ -1125,6 +1136,17 @@ func (s *sharedOps) evict() {
 	s.txns = s.txns[:0]
 	s.waiters = s.waiters[:0]
 	clear(s.ownerAttempts)
+}
+
+// The caller holds lp.mu. Include unconfirmed owner attempts because a
+// handoff may be acknowledged while the replacement's direct RPC is in flight.
+func (s *sharedOps) ownerAttemptRepresentative() *activeTxn {
+	for txn := range s.ownerAttempts {
+		if s.proxy.isRemoteHolderLocked(s.key, txn.txnID) {
+			return txn
+		}
+	}
+	return nil
 }
 
 // The caller holds the proxy mutex. Never inspect another transaction's lock

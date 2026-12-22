@@ -1724,16 +1724,25 @@ func TestProxyPromotionAfterHandoffWithCachedPeer(t *testing.T) {
 				}
 				proxy := client.tableGroups.get(0, table).(*localLockTableProxy)
 				local := owner.tableGroups.get(0, table).(*localLockTable)
-				unlock(client, leader)
-				checkLock(t, local, rows[0], [][]byte{peer, follower}, nil, nil)
 				var cohort *sharedOps
 				func() {
 					proxy.mu.RLock()
 					defer proxy.mu.RUnlock()
 					cohort = proxy.mu.holders[string(rows[0])]
-					require.Equal(t, follower, proxy.mu.currentHolder[string(rows[0])])
-					require.Equal(t, 2, proxy.mu.cachedEntries)
+					require.Equal(t, leader, proxy.mu.currentHolder[string(rows[0])])
+					require.Equal(t, 3, proxy.mu.cachedEntries)
 					require.Len(t, proxy.mu.directOwnerConfirmed[string(rows[0])], 2)
+				}()
+				unlock(client, leader)
+				checkLock(t, local, rows[0], [][]byte{peer, follower}, nil, nil)
+				func() {
+					proxy.mu.RLock()
+					defer proxy.mu.RUnlock()
+					require.Empty(t, cohort.txns)
+					require.Empty(t, proxy.mu.holders)
+					require.Empty(t, proxy.mu.currentHolder)
+					require.Zero(t, proxy.mu.cachedEntries)
+					require.Empty(t, proxy.mu.directOwnerConfirmed)
 				}()
 
 				promoted := make(chan error, 1)
@@ -1829,6 +1838,326 @@ func TestProxyPromotionAfterHandoffWithCachedPeer(t *testing.T) {
 	}
 }
 
+func TestProxyLateReadersAfterCompletedHandoff(t *testing.T) {
+	const table = uint64(37)
+	for _, tc := range []struct {
+		name                 string
+		multiple             bool
+		fastFail             bool
+		cancel               bool
+		deadline             bool
+		retained             bool
+		confirmationInFlight bool
+	}{
+		{name: "single-reader"},
+		{name: "multiple-readers", multiple: true},
+		{name: "fast-fail", fastFail: true},
+		{name: "cancellation", cancel: true},
+		{name: "deadline", deadline: true},
+		{name: "direct-representative-with-cache-only-peer", retained: true},
+		{name: "confirmation-in-flight", confirmationInFlight: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runLockServiceTests(t, []string{"owner", "client"}, func(_ *lockTableAllocator, ss []*service) {
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				owner, client := ss[0], ss[1]
+				rows := newTestRows(1)
+				row := rows[0]
+				key := string(row)
+				seed, leader, upgrader, reader, reader2 := newTestTxnID(1), newTestTxnID(2), newTestTxnID(3), newTestTxnID(4), newTestTxnID(5)
+				shared := newTestRowSharedOptions()
+				exclusive := newTestRowExclusiveOptions()
+				unlock := func(s *service, id []byte) {
+					t.Helper()
+					require.NoError(t, s.Unlock(context.Background(), id, timestamp.Timestamp{}))
+				}
+				_, err := owner.Lock(ctx, table, rows, seed, shared)
+				require.NoError(t, err)
+				unlock(owner, seed)
+				first, follower := leader, upgrader
+				if tc.retained {
+					first, follower = upgrader, leader
+				}
+				for _, id := range [][]byte{first, follower} {
+					_, err = client.Lock(ctx, table, rows, id, shared)
+					require.NoError(t, err)
+					defer unlock(client, id)
+				}
+				proxy := client.tableGroups.get(0, table).(*localLockTableProxy)
+				local := owner.tableGroups.get(0, table).(*localLockTable)
+				// A normal representative still serves cache hits without an
+				// owner grant. A cache-only follower cannot promote.
+				checkLock(t, local, row, [][]byte{first}, nil, nil)
+				require.False(t, owner.activeTxnHolder.hasActiveTxn(follower))
+				_, err = client.Lock(ctx, table, rows, follower, exclusive)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+				bypass := shared
+				bypass.BypassLocalProxy = true
+				var finishDirect func()
+				var directErr error
+				if tc.confirmationInFlight {
+					// Stop after the owner grants S and before the client records
+					// it. The handoff can complete while confirmation is pending.
+					require.NoError(t, client.remote.keeper.Close())
+					txn := client.activeTxnHolder.getActiveTxn(upgrader, false, "")
+					require.NotNil(t, txn)
+					entered, release := make(chan struct{}), make(chan struct{})
+					done := make(chan error, 1)
+					txn.Lock()
+					txn.beforeLockAdded = func([]byte, [][]byte) error {
+						close(entered)
+						<-release
+						return nil
+					}
+					txn.Unlock()
+					go func() {
+						_, err := client.Lock(ctx, table, rows, upgrader, bypass)
+						done <- err
+					}()
+					finishDirect = sync.OnceFunc(func() {
+						close(release)
+						directErr = <-done
+						txn.Lock()
+						txn.beforeLockAdded = nil
+						txn.Unlock()
+					})
+					defer finishDirect()
+					select {
+					case <-entered:
+					case <-ctx.Done():
+						t.Fatal("direct grant did not reach its local ledger callback")
+					}
+				} else {
+					_, err = client.Lock(ctx, table, rows, upgrader, bypass)
+					require.NoError(t, err)
+				}
+				requireOwnerLedgerRows(t, owner, table, upgrader, rows)
+				var cohort *sharedOps
+				func() {
+					proxy.mu.RLock()
+					defer proxy.mu.RUnlock()
+					cohort = proxy.mu.holders[key]
+					require.NotNil(t, cohort)
+					require.Equal(t, 2, proxy.mu.cachedEntries)
+				}()
+				if !tc.retained {
+					// Finish the handoff before the newcomer or promotion starts.
+					unlock(client, leader)
+					checkLock(t, local, row, [][]byte{upgrader}, nil, nil)
+					requireOwnerLedgerRows(t, owner, table, upgrader, rows)
+					func() {
+						proxy.mu.RLock()
+						defer proxy.mu.RUnlock()
+						require.Empty(t, proxy.mu.pendingRemoteHolders)
+						require.Empty(t, proxy.mu.handoffDone)
+						require.Zero(t, cohort.detachWaiters)
+						if tc.confirmationInFlight {
+							require.Same(t, cohort, proxy.mu.holders[key])
+							require.Equal(t, upgrader, proxy.mu.currentHolder[key])
+							require.Empty(t, proxy.mu.directOwnerConfirmed)
+						}
+					}()
+				}
+				_, err = client.Lock(ctx, table, rows, reader, shared)
+				require.NoError(t, err)
+				defer unlock(client, reader)
+				// R3 must have independent owner coverage before P asks for X.
+				checkLock(t, local, row, [][]byte{upgrader, reader}, nil, nil)
+				requireOwnerLedgerRows(t, owner, table, reader, rows)
+				if tc.retained {
+					// A confirmed representative may still protect an earlier
+					// cache-only peer. Admission must close without evicting it.
+					func() {
+						proxy.mu.RLock()
+						defer proxy.mu.RUnlock()
+						require.Same(t, cohort, proxy.mu.holders[key])
+						require.Equal(t, 2, proxy.mu.cachedEntries)
+						require.Zero(t, proxy.mu.cachedTxnEntries[string(reader)])
+						require.Equal(t, upgrader, proxy.mu.currentHolder[key])
+					}()
+					require.False(t, owner.activeTxnHolder.hasActiveTxn(leader))
+					unlock(client, leader)
+				}
+				if tc.confirmationInFlight {
+					finishDirect()
+					require.NoError(t, directErr)
+					func() {
+						proxy.mu.RLock()
+						defer proxy.mu.RUnlock()
+						require.Equal(t, 1, proxy.mu.cachedTxnEntries[string(upgrader)])
+						require.Zero(t, proxy.mu.cachedTxnEntries[string(reader)])
+						require.Len(t, proxy.mu.directOwnerConfirmed[key], 1)
+					}()
+				} else {
+					func() {
+						proxy.mu.RLock()
+						defer proxy.mu.RUnlock()
+						require.Empty(t, cohort.txns)
+						require.Zero(t, proxy.mu.cachedTxnEntries[string(upgrader)])
+						require.Empty(t, proxy.mu.directOwnerConfirmed)
+					}()
+				}
+				if tc.multiple {
+					_, err = client.Lock(ctx, table, rows, reader2, shared)
+					require.NoError(t, err)
+					defer unlock(client, reader2)
+					// The second newcomer shares R3's fresh owner grant. Its
+					// coverage must survive R3's subsequent handoff.
+					func() {
+						proxy.mu.RLock()
+						defer proxy.mu.RUnlock()
+						require.Equal(t, reader, proxy.mu.currentHolder[key])
+						require.Equal(t, 1, proxy.mu.cachedTxnEntries[string(reader2)])
+					}()
+				}
+				if tc.fastFail {
+					exclusive.Policy = pb.WaitPolicy_FastFail
+					_, err = client.Lock(ctx, table, rows, upgrader, exclusive)
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "%v", err)
+				} else {
+					var waitCtx context.Context
+					var stop context.CancelFunc
+					if tc.deadline {
+						waitCtx, stop = context.WithTimeout(ctx, time.Second)
+					} else {
+						waitCtx, stop = context.WithCancel(ctx)
+					}
+					promoted := make(chan error, 1)
+					go func() {
+						defer close(promoted)
+						_, err := client.Lock(waitCtx, table, rows, upgrader, exclusive)
+						promoted <- err
+					}()
+					defer func() {
+						stop()
+						for range promoted {
+						}
+					}()
+					waitAtOwner := func(holder []byte) {
+						t.Helper()
+						var earlyErr error
+						var returned bool
+						require.Eventually(t, func() bool {
+							select {
+							case earlyErr = <-promoted:
+								returned = true
+								return true
+							default:
+							}
+							local.mu.RLock()
+							defer local.mu.RUnlock()
+							lock, ok := local.mu.store.Get(row)
+							return ok && lock.waiters.size() == 1
+						}, 3*time.Second, time.Millisecond)
+						require.NoError(t, earlyErr)
+						require.False(t, returned, "promotion returned while a shared reader remained")
+						local.mu.RLock()
+						defer local.mu.RUnlock()
+						lock, ok := local.mu.store.Get(row)
+						require.True(t, ok)
+						require.True(t, lock.isShared())
+						require.Equal(t, 2, lock.holders.size())
+						require.True(t, lock.holders.contains(upgrader))
+						require.True(t, lock.holders.contains(holder))
+						lock.waiters.iter(func(w *waiter) bool {
+							require.Equal(t, upgrader, w.txn.TxnID)
+							return true
+						})
+					}
+					waitAtOwner(reader)
+					if tc.cancel {
+						stop()
+					} else if !tc.deadline {
+						unlock(client, reader)
+						if tc.multiple {
+							requireOwnerLedgerRows(t, owner, table, reader2, rows)
+							waitAtOwner(reader2)
+							unlock(client, reader2)
+						}
+					}
+					select {
+					case err = <-promoted:
+					case <-ctx.Done():
+						t.Fatal("promotion did not return")
+					}
+					switch {
+					case tc.cancel:
+						require.ErrorIs(t, err, context.Canceled)
+					case tc.deadline:
+						require.ErrorIs(t, err, context.DeadlineExceeded)
+					default:
+						require.NoError(t, err)
+						checkLock(t, local, row, [][]byte{upgrader}, nil, nil)
+						require.NoError(t, local.getLock(ctx, row, pb.WaitTxn{}, func(lock Lock) {
+							require.False(t, lock.isShared())
+						}))
+					}
+				}
+				if tc.fastFail || tc.cancel || tc.deadline {
+					// A failed promotion must leave both shared grants intact.
+					func() {
+						local.mu.RLock()
+						defer local.mu.RUnlock()
+						lock, ok := local.mu.store.Get(row)
+						require.True(t, ok)
+						require.True(t, lock.isShared())
+						require.Equal(t, 2, lock.holders.size())
+						require.True(t, lock.holders.contains(upgrader))
+						require.True(t, lock.holders.contains(reader))
+					}()
+				}
+				requireOwnerLedgerRows(t, owner, table, upgrader, rows)
+				func() {
+					txn := client.activeTxnHolder.getActiveTxn(upgrader, false, "")
+					require.NotNil(t, txn)
+					txn.Lock()
+					defer txn.Unlock()
+					require.Zero(t, txn.handoffWaiters)
+					require.Zero(t, txn.remoteInFlight)
+				}()
+				unlock(client, upgrader)
+				unlock(client, reader)
+				for _, id := range [][]byte{leader, upgrader, reader, reader2} {
+					require.False(t, client.activeTxnHolder.hasActiveTxn(id))
+					require.False(t, owner.activeTxnHolder.hasActiveTxn(id))
+				}
+				func() {
+					local.mu.RLock()
+					defer local.mu.RUnlock()
+					require.Zero(t, local.mu.store.Len())
+				}()
+				func() {
+					proxy.mu.RLock()
+					defer proxy.mu.RUnlock()
+					require.Empty(t, proxy.mu.holders)
+					require.Empty(t, proxy.mu.currentHolder)
+					require.Empty(t, proxy.mu.pendingRemoteHolders)
+					require.Empty(t, proxy.mu.handoffDone)
+					require.Empty(t, proxy.mu.directOwnerConfirmed)
+					require.Empty(t, proxy.mu.cachedTxnEntries)
+					require.Zero(t, proxy.mu.cachedEntries)
+					require.False(t, proxy.mu.releaseBusy)
+					require.Nil(t, proxy.mu.releaseDone)
+				}()
+			}, func(s *service) {
+				if s.cfg.ServiceID == "client" {
+					s.cfg.EnableRemoteLocalProxy = true
+					// The two-service fixture has no frontend transaction iterator.
+					// Report its live transactions to the owner's orphan checker.
+					s.cfg.TxnIterFunc = func(visit func([]byte) bool) {
+						for _, id := range s.activeTxnHolder.getAllTxnID() {
+							if !visit(id) {
+								return
+							}
+						}
+					}
+				}
+			})
+		})
+	}
+}
+
 func TestProxyConcurrentDirectConfirmationAndPromotion(t *testing.T) {
 	const table = uint64(32)
 	rows := newTestRows(1, 2, 3, 4, 5, 6, 7, 8)
@@ -1837,7 +2166,7 @@ func TestProxyConcurrentDirectConfirmationAndPromotion(t *testing.T) {
 		defer cancel()
 		owner, client := ss[0], ss[1]
 		client.cfg.EnableRemoteLocalProxy = true
-		leader, peer, representative := newTestTxnID(1), newTestTxnID(2), newTestTxnID(3)
+		representative, peer := newTestTxnID(1), newTestTxnID(2)
 		other := newTestTxnID(5)
 		shared := newTestRowSharedOptions()
 		bypass := shared
@@ -1849,18 +2178,19 @@ func TestProxyConcurrentDirectConfirmationAndPromotion(t *testing.T) {
 		_, err := owner.Lock(ctx, table, rows, other, shared)
 		require.NoError(t, err)
 		unlock(owner, other)
-		for _, id := range [][]byte{leader, peer, representative} {
+		for _, id := range [][]byte{representative, peer} {
 			for _, row := range rows {
 				_, err = client.Lock(ctx, table, [][]byte{row}, id, shared)
 				require.NoError(t, err)
 			}
 			defer unlock(client, id)
 		}
-		for _, id := range [][]byte{peer, representative} {
+		// Confirm the representative while a cache-only peer still needs it,
+		// then confirm that peer so promotion can detach the live cohort.
+		for _, id := range [][]byte{representative, peer} {
 			_, err = client.Lock(ctx, table, rows, id, bypass)
 			require.NoError(t, err)
 		}
-		unlock(client, leader)
 		proxy := client.tableGroups.get(0, table).(*localLockTableProxy)
 		local := owner.tableGroups.get(0, table).(*localLockTable)
 		cohorts := make([]*sharedOps, 0, len(rows))
