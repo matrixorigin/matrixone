@@ -514,3 +514,66 @@ func TestSnapshotSharedReadPreservesExactKeysAcrossLockBatches(t *testing.T) {
 	require.NoError(t, tx.Commit())
 	require.NoError(t, probe("shared_read_z"))
 }
+
+// A peer already holds a shared table-name lock. Another peer transaction
+// must queue at the owner behind COPY ALTER, even with local proxying enabled.
+func TestCopyAlterQueuesRemoteMetadataReaders(t *testing.T) {
+	cluster := startAccountLockCluster(t, 1, lockservice.Config{}, lockservice.Config{EnableRemoteLocalProxy: true})
+	owner, ownerCN := openAccountLockSQL(t, cluster, 0)
+	var requests sync.WaitGroup
+	defer requests.Wait()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	for _, sql := range []string{"create database mdl", "create table mdl.t(id int primary key, v int)", "insert into mdl.t values (1,0),(2,0)"} {
+		_, err := owner.ExecContext(ctx, sql)
+		require.NoError(t, err)
+	}
+	ls := lockservice.GetLockServiceByServiceID(ownerCN)
+	bind, err := ls.GetLockTableBind(0, catalog.MO_TABLES_ID)
+	require.NoError(t, err)
+	require.Equal(t, ls.GetServiceID(), bind.ServiceID)
+	require.NoError(t, cluster.StartNewCNService(1))
+	peer, peerCN := openAccountLockSQL(t, cluster, 1)
+	require.True(t, lockservice.GetLockServiceByServiceID(peerCN).GetConfig().EnableRemoteLocalProxy)
+	waitAccountLockCommit(t, cluster, 0, 1)
+	tx, err := peer.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, "update mdl.t set v=v+1 where id=1")
+	require.NoError(t, err)
+
+	waiters := func() int {
+		count := 0
+		ls.IterLocks(func(table uint64, _ [][]byte, l lockservice.Lock) bool {
+			if table == catalog.MO_TABLES_ID && l.GetLockMode() == lock.LockMode_Shared {
+				n := 0
+				l.IterWaiters(func(lock.WaitTxn) bool { n++; return false })
+				count = max(count, n)
+			}
+			return true
+		})
+		return count
+	}
+	start := func(db *sql.DB, sql string) <-chan error {
+		done := make(chan error, 1)
+		requests.Go(func() {
+			_, err := db.ExecContext(ctx, sql)
+			done <- err
+		})
+		return done
+	}
+	ddl := start(owner, "alter table mdl.t add column extra int default 7, algorithm=copy")
+	require.Eventually(t, func() bool { return waiters() == 1 }, 15*time.Second, 10*time.Millisecond)
+	later := start(peer, "update mdl.t set v=v+1 where id=2")
+	// A completed update before the first holder releases is a failure.
+	require.Eventually(t, func() bool { return waiters() == 2 || len(later) != 0 }, 15*time.Second, 10*time.Millisecond)
+	require.Equal(t, 2, waiters())
+	require.NoError(t, tx.Commit())
+	require.NoError(t, <-ddl)
+	require.NoError(t, <-later)
+	waitAccountLockCommit(t, cluster, 1, 0)
+	var sum, defaults int
+	require.NoError(t, owner.QueryRowContext(ctx, "select sum(v),sum(extra) from mdl.t").Scan(&sum, &defaults))
+	require.Equal(t, 2, sum)
+	require.Equal(t, 14, defaults)
+}

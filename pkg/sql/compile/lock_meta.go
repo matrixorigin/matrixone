@@ -115,7 +115,11 @@ func (l *LockMeta) doLock(e engine.Engine, proc *process.Process) error {
 	// A borrowed view, reused only after each synchronous lock call returns.
 	b := &batch.Batch{Vecs: make([]*vector.Vector, 1)}
 	b.SetVector(0, l.lockTableVec)
-	if err = l.lockMetaRows(e, proc, l.table_rel, b, accountId, l.table_table_id, exactRows); err != nil {
+	// Shared table-name locks must reach the owner individually. Otherwise
+	// a steady stream of proxy followers can keep a single remote holder
+	// alive indefinitely. Exact readers also queue behind waiting DDL at
+	// the owner, while a transaction revisiting its own key can proceed.
+	if err = l.lockMetaRows(e, proc, l.table_rel, b, accountId, l.table_table_id, true); err != nil {
 		return err
 	}
 	b.SetVector(0, l.lockDbVec)
