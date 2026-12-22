@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/intersectall"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/loopjoin"
@@ -232,6 +233,10 @@ func runProbeErrorScope(t *testing.T, tc probeErrorCase) error {
 	}
 	root.PreScopes = append(root.PreScopes, leaf(build))
 	root.setRootOperator(newProbeErrorJoin(tc.hash))
+	return mergeRunProbeErrorScope(t, c, root, ctx, tc.kill)
+}
+
+func mergeRunProbeErrorScope(t *testing.T, c *Compile, root *Scope, ctx context.Context, kill bool) error {
 	c.scopes = []*Scope{root}
 	c.hasMergeOp = true
 
@@ -241,7 +246,7 @@ func runProbeErrorScope(t *testing.T, tc probeErrorCase) error {
 	_, err := c.beginAllocationAccountAttempt()
 	require.NoError(t, err)
 	runErr := root.MergeRun(c)
-	if !tc.kill {
+	if !kill {
 		require.NoError(t, ctx.Err(), "the run must end by itself")
 	}
 	c.FreeOperator()
@@ -283,6 +288,116 @@ func TestProbeErrorWaitsForJoinBuild(t *testing.T) {
 	}
 }
 
+// failingBuildOperator is a build that tells its join about its failure before
+// its own scope ends, as a hash build does.
+type failingBuildOperator struct {
+	*colexec.MockOperator
+	err error
+	tag int32
+}
+
+func (op *failingBuildOperator) Call(proc *process.Process) (vm.CallResult, error) {
+	message.FinalizeJoinMapBuildError(proc.GetMessageBoard(), op.tag, false, 0, op.err)
+	<-proc.Ctx.Done() // the join cancels the scope first
+	return vm.CancelResult, op.err
+}
+
+// The outer join of this query reads a partial aggregate over an inner join. An
+// empty outer build drops a failure of the inner probe, but one of the inner
+// build fails the query, whether both joins run in one scope or in two.
+func TestProbeErrorKeepsInnerBuildError(t *testing.T) {
+	const innerTag = probeErrorJoinTag + 1
+	bad := moerr.NewInvalidArgNoCtx("cast to int", "bad")
+	run := func(t *testing.T, twoScopes, buildFails, nonEmpty bool) error {
+		c := newLazyUnionAllTestCompile(t)
+		defer c.proc.Free()
+		c.MessageBoard = message.NewMessageBoard()
+		c.proc.SetMessageBoard(c.MessageBoard)
+		defer c.MessageBoard.CloseAndDrain()
+		ctx, cancel := context.WithTimeout(c.proc.GetTopContext(), 30*time.Second)
+		defer cancel()
+
+		leaf := func(op vm.Operator) *Scope {
+			return &Scope{Magic: Normal, NodeInfo: engine.Node{Mcpu: 1}, Proc: c.proc.NewNoContextChildProc(0), RootOp: op}
+		}
+		mergeScope := func(pre *Scope) *Scope {
+			s := &Scope{Magic: Merge, NodeInfo: engine.Node{Mcpu: 1}, Proc: c.proc.NewNoContextChildProc(1), PreScopes: []*Scope{pre}}
+			pre.setRootOperator(connector.NewArgument().WithReg(s.Proc.Reg.MergeReceivers[0]))
+			s.setRootOperator(merge.NewArgument())
+			return s
+		}
+
+		var inner *Scope
+		if buildFails {
+			inner = mergeScope(leaf(&endlessProbeOperator{MockOperator: colexec.NewMockOperator()}))
+			inner.PreScopes = append(inner.PreScopes,
+				leaf(&failingBuildOperator{MockOperator: colexec.NewMockOperator(), err: bad, tag: innerTag}))
+		} else {
+			// This build ends only because the failure of the probe cancels it.
+			inner = mergeScope(leaf(&failingProbeOperator{MockOperator: colexec.NewMockOperator(), err: bad}))
+			inner.PreScopes = append(inner.PreScopes, leaf(&endlessProbeOperator{MockOperator: colexec.NewMockOperator()}))
+		}
+		join := newProbeErrorJoin(true).(*hashjoin.HashJoin)
+		join.JoinMapTag = innerTag
+		if !buildFails {
+			join.JoinType = plan.Node_LEFT // it reads its probe in any case
+		}
+		inner.setRootOperator(join)
+
+		outer := inner
+		build := &lateBuildOperator{MockOperator: colexec.NewMockOperator(), nonEmpty: nonEmpty}
+		if twoScopes {
+			outer = mergeScope(inner)
+			build.edge = outer.Proc.Reg.MergeReceivers[0]
+		}
+		outer.PreScopes = append(outer.PreScopes, leaf(build))
+		outer.setRootOperator(newProbeErrorJoin(false))
+		return mergeRunProbeErrorScope(t, c, outer, ctx, false)
+	}
+	for _, nonEmpty := range []bool{false, true} {
+		for _, twoScopes := range []bool{false, true} {
+			err := run(t, twoScopes, true, nonEmpty)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidArg), "two scopes %v, build with rows %v: %v", twoScopes, nonEmpty, err)
+		}
+	}
+	require.NoError(t, run(t, true, false, false), "a canceled inner build is not a failed one")
+	require.ErrorIs(t, run(t, true, false, true), bad)
+}
+
+func TestScopeFailedInBuild(t *testing.T) {
+	c := newLazyUnionAllTestCompile(t)
+	defer c.proc.Free()
+	bad := moerr.NewInvalidArgNoCtx("cast to int", "bad")
+	s := &Scope{Magic: Remote, NodeInfo: engine.Node{Addr: "cn1:6001"}, Proc: c.proc.NewNoContextChildProc(1)}
+	s.Proc.BuildPipelineContext(context.Background())
+	regs := s.Proc.Reg.MergeReceivers
+	feeder := &Scope{RootOp: connector.NewArgument().WithReg(regs[0])}
+	shuffle := &Scope{RootOp: &dispatch.Dispatch{LocalRegs: regs}}
+	other := &Scope{RootOp: &dispatch.Dispatch{LocalRegs: []*process.WaitRegister{{}}}}
+	build := &Scope{RootOp: colexec.NewMockOperator()}
+
+	s.PreScopes = []*Scope{feeder, shuffle}
+	require.False(t, s.failedInBuild("cn2:6001"), "a remote scope without a build")
+	for _, pre := range []*Scope{build, other} {
+		s.PreScopes = []*Scope{feeder, pre}
+		require.True(t, s.failedInBuild("cn2:6001"), "a remote CN does not say what failed")
+		require.False(t, s.failedInBuild("cn1:6001"))
+		require.True(t, s.isBuildFailure(pre, bad, ""))
+	}
+	s.PreScopes = []*Scope{{RootOp: feeder.RootOp, Proc: s.Proc, PreScopes: []*Scope{build}}}
+	require.True(t, s.failedInBuild("cn2:6001"), "a build below a pre-scope")
+
+	require.False(t, s.isBuildFailure(feeder, bad, ""))
+	require.False(t, s.isBuildFailure(shuffle, bad, ""))
+	require.False(t, s.isBuildFailure(build, nil, ""))
+	feeder.buildFailed = true
+	require.True(t, s.isBuildFailure(feeder, bad, ""))
+	s.Proc.Cancel(bad)
+	require.False(t, s.isBuildFailure(build, bad, ""), "the build was canceled")
+	require.True(t, s.isBuildFailure(build, moerr.NewInvalidArgNoCtx("cast to int", "bad"), ""))
+	require.True(t, s.isBuildFailure(feeder, bad, ""))
+}
+
 func TestNewProbeErrors(t *testing.T) {
 	c := newLazyUnionAllTestCompile(t)
 	defer c.proc.Free()
@@ -299,7 +414,7 @@ func TestNewProbeErrors(t *testing.T) {
 	bad := moerr.NewInvalidArgNoCtx("cast to int", "bad")
 
 	s := scope(merge.NewArgument().WithPartial(0, 2), newProbeErrorJoin(true))
-	p := newProbeErrors(s)
+	p := newProbeErrors(s, "")
 	require.NotNil(t, p)
 	regs := s.Proc.Reg.MergeReceivers
 	require.True(t, p.hold(feeding(regs[1]), bad))
@@ -318,29 +433,29 @@ func TestNewProbeErrors(t *testing.T) {
 	} {
 		// The scope that reads the sink is not the one that fails.
 		s.PreScopes = []*Scope{feeding(regs[1]), {RootOp: tc.source}}
-		require.Equal(t, tc.held, newProbeErrors(s) != nil, "%T", tc.source)
+		require.Equal(t, tc.held, newProbeErrors(s, "") != nil, "%T", tc.source)
 		s.PreScopes = []*Scope{feeding(regs[1]), {PreScopes: s.PreScopes[1:]}}
-		require.Equal(t, tc.held, newProbeErrors(s) != nil, "%T below a pre-scope", tc.source)
+		require.Equal(t, tc.held, newProbeErrors(s, "") != nil, "%T below a pre-scope", tc.source)
 	}
 	s.PreScopes = nil
 
-	require.Nil(t, newProbeErrors(scope(merge.NewArgument())), "no join")
+	require.Nil(t, newProbeErrors(scope(merge.NewArgument()), ""), "no join")
 	left, mark, shuffled := newProbeErrorJoin(true).(*hashjoin.HashJoin), newProbeErrorJoin(true).(*hashjoin.HashJoin), newProbeErrorJoin(true).(*hashjoin.HashJoin)
 	left.JoinType, mark.JoinType, shuffled.IsShuffle = plan.Node_LEFT, plan.Node_MARK, true
 	loopLeft := newProbeErrorJoin(false).(*loopjoin.LoopJoin)
 	loopLeft.JoinType = plan.Node_LEFT
 	for _, join := range []vm.Operator{left, mark, shuffled, loopLeft} {
-		require.Nil(t, newProbeErrors(scope(merge.NewArgument(), join)), "this join always reads its probe")
+		require.Nil(t, newProbeErrors(scope(merge.NewArgument(), join), ""), "this join always reads its probe")
 	}
-	require.NotNil(t, newProbeErrors(scope(merge.NewArgument(), left, newProbeErrorJoin(true))), "the upper join can skip")
-	require.Nil(t, newProbeErrors(scope(colexec.NewMockOperator(), newProbeErrorJoin(true))), "no receivers")
+	require.NotNil(t, newProbeErrors(scope(merge.NewArgument(), left, newProbeErrorJoin(true)), ""), "the upper join can skip")
+	require.Nil(t, newProbeErrors(scope(colexec.NewMockOperator(), newProbeErrorJoin(true)), ""), "no receivers")
 	asof := newProbeErrorJoin(true).(*hashjoin.HashJoin)
 	asof.JoinType, asof.AsofBuildLeft = plan.Node_ASOF_LEFT, true
-	require.NotNil(t, newProbeErrors(scope(merge.NewArgument(), asof)), "an ASOF join that builds on its left input can skip")
+	require.NotNil(t, newProbeErrors(scope(merge.NewArgument(), asof), ""), "an ASOF join that builds on its left input can skip")
 	s.LazyPreScopes = true
-	require.Nil(t, newProbeErrors(s))
+	require.Nil(t, newProbeErrors(s, ""))
 	s.LazyPreScopes, s.NodeInfo.Mcpu = false, 2
-	require.Nil(t, newProbeErrors(s), "clones of the join run, not the join")
+	require.Nil(t, newProbeErrors(s, ""), "clones of the join run, not the join")
 
 	for _, err := range []error{
 		context.Canceled,
@@ -378,7 +493,7 @@ func TestProbeErrorsNestedJoins(t *testing.T) {
 		s.setRootOperator(inner)
 		s.setRootOperator(outer)
 		s.Proc.BuildPipelineContext(context.Background())
-		p := newProbeErrors(s)
+		p := newProbeErrors(s, "")
 		require.Len(t, p.joins, 2)
 		pre := &Scope{RootOp: connector.NewArgument().WithReg(s.Proc.Reg.MergeReceivers[0])}
 		require.True(t, p.hold(pre, bad))

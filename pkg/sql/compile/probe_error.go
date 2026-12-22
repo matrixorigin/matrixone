@@ -15,11 +15,13 @@
 package compile
 
 import (
+	"context"
 	"slices"
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergecte"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergerecursive"
@@ -42,9 +44,12 @@ type probeSkipper interface {
 // build would skip them. So a join that skips its probe drops the failure, and
 // one that reads it cancels the scope with the failure at once. Only errors
 // about values are held: a canceled query, a memory limit, I/O or a retry
-// cancels the scope without waiting for the join.
+// cancels the scope without waiting for the join. The same holds for the failure
+// of a build below the pre-scope: one worker starts all builds of its scope at
+// once and reports their failures even if another join skips its probe.
 type probeErrors struct {
 	joins  []probeSkipper
+	addr   string                          // of this CN
 	edges  map[*process.WaitRegister][]int // the joins above each receiver
 	cancel func(error) error
 
@@ -69,13 +74,13 @@ type heldProbeError struct {
 // newProbeErrors returns nil when no join of the scope can skip an input of the
 // scope, or when an error must not wait. Call it before the pre-scopes start, and
 // release after the scope's run.
-func newProbeErrors(s *Scope) *probeErrors {
+func newProbeErrors(s *Scope, addr string) *probeErrors {
 	// A scope with clones runs copies of its operators, and a lazy scope starts
 	// its branches itself.
 	if s.RootOp == nil || s.Proc == nil || s.LazyPreScopes || s.NodeInfo.Mcpu > 1 {
 		return nil
 	}
-	p := &probeErrors{cancel: s.cancelMergeSiblingsOnError}
+	p := &probeErrors{addr: addr, cancel: s.cancelMergeSiblingsOnError}
 	p.collect(s.RootOp, s.Proc.Reg.MergeReceivers, nil)
 	// Checked for all pre-scopes together: a shuffle feeder that reads the sink
 	// hangs below one of the scopes that it feeds.
@@ -130,7 +135,7 @@ func (p *probeErrors) addEdges(receivers []*process.WaitRegister, joins []int) {
 // hold reports whether the failure of pre must not cancel the scope now: a join
 // above it has skipped its probe or can still do so.
 func (p *probeErrors) hold(pre *Scope, err error) bool {
-	if p == nil || !isValueError(err) {
+	if p == nil || !isValueError(err) || pre.failedInBuild(p.addr) {
 		return false
 	}
 	conn, ok := pre.RootOp.(*connector.Connector)
@@ -181,7 +186,7 @@ func (p *probeErrors) decide(join int, skipped bool) {
 
 // resolve drops the failure of a pre-scope if a join above it skipped its probe.
 func (p *probeErrors) resolve(result scopeRunResult) scopeRunResult {
-	if p == nil || result.scope == nil || !isValueError(result.err) {
+	if p == nil || result.scope == nil || !isValueError(result.err) || result.scope.failedInBuild(p.addr) {
 		return result
 	}
 	if conn, ok := result.scope.RootOp.(*connector.Connector); ok && len(p.edges[conn.Reg]) > 0 {
@@ -192,6 +197,49 @@ func (p *probeErrors) resolve(result scopeRunResult) scopeRunResult {
 		}
 	}
 	return result
+}
+
+// isBuildFailure reports whether err, the value error of the pre-scope pre, comes
+// from a join build. Call it before err cancels s.
+func (s *Scope) isBuildFailure(pre *Scope, err error, addr string) bool {
+	if !isValueError(err) {
+		return false
+	}
+	if s.readsFrom(pre) {
+		return pre.failedInBuild(addr)
+	}
+	// A build that another failure canceled returns the cause itself. One that
+	// failed may have told its join first, which cancels s with a copy of err.
+	return err != context.Cause(s.Proc.Ctx)
+}
+
+// failedInBuild reports whether the failure of s can come from a join build in
+// its tree. A remote CN reports only the error, so there any build counts.
+func (s *Scope) failedInBuild(addr string) bool {
+	return s.buildFailed || s.Magic == Remote && !s.ipAddrMatch(addr) && s.hasBuild()
+}
+
+func (s *Scope) hasBuild() bool {
+	return slices.ContainsFunc(s.PreScopes, func(pre *Scope) bool {
+		return !s.readsFrom(pre) || pre.hasBuild()
+	})
+}
+
+// readsFrom reports whether the operators of s read the output of pre. With one
+// worker they would run in one scope. The other pre-scopes are builds.
+func (s *Scope) readsFrom(pre *Scope) bool {
+	if s.Proc == nil {
+		return false
+	}
+	switch root := pre.RootOp.(type) {
+	case *connector.Connector:
+		return slices.Contains(s.Proc.Reg.MergeReceivers, root.Reg)
+	case *dispatch.Dispatch:
+		return slices.ContainsFunc(root.LocalRegs, func(reg *process.WaitRegister) bool {
+			return slices.Contains(s.Proc.Reg.MergeReceivers, reg)
+		})
+	}
+	return false
 }
 
 // readsLiveSink reports whether s reads a sink that streams to its readers. The
