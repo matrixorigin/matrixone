@@ -6686,6 +6686,113 @@ func TestGroupConcatGroupingSetDistinctQualifiedSourceIdentity(t *testing.T) {
 	}
 }
 
+func TestGroupConcatGroupingSetDistinctUsingIdentity(t *testing.T) {
+	newOptimizer := func() *MockOptimizer {
+		mock := newGroupConcatGroupingSetOptimizer()
+		mock.ctxt.dbs["d"] = true
+		for i, name := range []string{"u1", "u2", "u3"} {
+			id := uint64(9010 + i)
+			table := &TableDef{
+				TblId:     id,
+				Name:      name,
+				TableType: catalog.SystemOrdinaryRel,
+				Pkey:      &plan.PrimaryKeyDef{},
+				Cols: []*ColDef{
+					{Name: "id", ColId: 0, Typ: plan.Type{Id: int32(types.T_int32), NotNullable: true}},
+				},
+			}
+			if name == "u1" {
+				table.Cols = append(table.Cols, &ColDef{Name: "v", ColId: 1, Typ: plan.Type{Id: int32(types.T_varchar), Width: 25}})
+			}
+			mock.ctxt.tables[name] = table
+			mock.ctxt.objects[name] = &ObjectRef{Obj: int64(id), ObjName: name, SchemaName: "d"}
+		}
+		return mock
+	}
+
+	const fullJoin = "d.u1 FULL OUTER JOIN d.u2 USING (id)"
+	const aggregate = "LENGTH(GROUP_CONCAT(u1.v)) AS n"
+	for _, tc := range []struct {
+		name, selectList, from, groupBy, orderBy string
+		headings                                 []string
+		wantPos                                  int32
+	}{
+		{"rollup", "id, " + aggregate, fullJoin, "1 WITH ROLLUP", "id + 1", []string{"id", "n"}, 0},
+		{"grouping sets", "id, " + aggregate, fullJoin, "GROUPING SETS ((1), ())", "id + 1", []string{"id", "n"}, 0},
+		{"cube", "id, " + aggregate, fullJoin, "CUBE(1)", "id + 1", []string{"id", "n"}, 0},
+		{"renamed", "id AS mid, " + aggregate, fullJoin, "1 WITH ROLLUP", "id + 1", []string{"mid", "n"}, 0},
+		{"nested", "id, " + aggregate, fullJoin + " FULL OUTER JOIN d.u3 USING (id)", "1 WITH ROLLUP", "id + 1", []string{"id", "n"}, 0},
+		{"star", "*, " + aggregate, fullJoin, "GROUPING SETS ((1, 2), ())", "id + 1", []string{"id", "v", "n"}, 0},
+		{"both selected merged", "id, u1.id AS left_id, " + aggregate, fullJoin, "GROUPING SETS ((1, 2), ())", "id + 1", []string{"id", "left_id", "n"}, 0},
+		{"both selected qualified", "id, u1.id AS left_id, " + aggregate, fullJoin, "GROUPING SETS ((1, 2), ())", "u1.id + 1", []string{"id", "left_id", "n"}, 1},
+		{"inner", "id, " + aggregate, "d.u1 INNER JOIN d.u2 USING (id)", "1 WITH ROLLUP", "id + 1", []string{"id", "n"}, 0},
+		{"left", "id, " + aggregate, "d.u1 LEFT JOIN d.u2 USING (id)", "1 WITH ROLLUP", "id + 1", []string{"id", "n"}, 0},
+		{"right", "id, " + aggregate, "d.u1 RIGHT JOIN d.u2 USING (id)", "1 WITH ROLLUP", "id + 1", []string{"id", "n"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := runOneStmt(newOptimizer(), t, "SELECT DISTINCT "+tc.selectList+" FROM "+
+				tc.from+" GROUP BY "+tc.groupBy+" ORDER BY "+tc.orderBy)
+			require.NoError(t, err)
+			require.Equal(t, tc.headings, p.GetQuery().Headings)
+			requireGroupingSetMaterializedOrder(t, p.GetQuery(), 1, 0, 0, tc.wantPos)
+		})
+	}
+
+	const distinctErr = "for SELECT DISTINCT, ORDER BY expressions must appear in select list"
+	for _, tc := range []struct {
+		name, selectList, from, groupBy, orderBy, wantErr string
+	}{
+		{"unselected merged", "u1.id, " + aggregate, fullJoin, "1 WITH ROLLUP", "id + 1", distinctErr},
+		{"unselected left", "id, " + aggregate, fullJoin, "1 WITH ROLLUP", "u1.id + 1", distinctErr},
+		{"unselected right", "id, " + aggregate, fullJoin, "1 WITH ROLLUP", "u2.id + 1", distinctErr},
+		{"wrong database", "id, " + aggregate, fullJoin, "1 WITH ROLLUP", "other.u1.id + 1", "missing FROM-clause entry"},
+		{"wrong table", "id, " + aggregate, fullJoin, "1 WITH ROLLUP", "other.id + 1", "missing FROM-clause entry"},
+		{"ambiguous", "u1.id, " + aggregate, "d.u1 JOIN d.u2 ON u1.id = u2.id", "1 WITH ROLLUP", "id + 1", "ambiguous"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := runOneStmt(newOptimizer(), t, "SELECT DISTINCT "+tc.selectList+" FROM "+
+				tc.from+" GROUP BY "+tc.groupBy+" ORDER BY "+tc.orderBy)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+func TestGroupingSetDistinctOuterSourceIdentity(t *testing.T) {
+	builder, outer := genBuilderAndCtx()
+	inner := NewBindContext(builder, outer)
+	binder := &distinctOrderBinder{baseBinder: baseBinder{ctx: inner}}
+
+	for _, parts := range [][]string{{"a"}, {"bind_select", "a"}, {"select_test", "bind_select", "a"}} {
+		names := make([]*tree.CStr, len(parts))
+		for i, part := range parts {
+			names[i] = tree.NewCStr(part, 1)
+		}
+		key, ok := binder.sourceColumnIdentity(tree.NewUnresolvedName(names...))
+		require.True(t, ok, parts)
+		require.Equal(t, [2]int32{outer.bindings[0].tag, 0}, key)
+	}
+
+	// A nearer binding takes precedence over the outer column.
+	local := *outer.bindings[0]
+	local.tag = 2
+	inner.bindingByTable[local.table] = &local
+	inner.bindingByCol["a"] = &local
+	for _, expr := range []tree.Expr{
+		tree.NewUnresolvedColName("a"),
+		tree.NewUnresolvedName(tree.NewCStr(local.table, 1), tree.NewCStr("a", 1)),
+		tree.NewUnresolvedName(tree.NewCStr(local.db, 1), tree.NewCStr(local.table, 1), tree.NewCStr("a", 1)),
+	} {
+		key, ok := binder.sourceColumnIdentity(expr)
+		require.True(t, ok)
+		require.Equal(t, [2]int32{local.tag, 0}, key)
+	}
+	inner.bindingByCol["a"] = nil
+	_, ok := binder.sourceColumnIdentity(tree.NewUnresolvedColName("a"))
+	require.False(t, ok)
+	_, ok = binder.sourceColumnIdentity(tree.NewUnresolvedName(tree.NewCStr("wrong_db", 1), tree.NewCStr(local.table, 1), tree.NewCStr("a", 1)))
+	require.False(t, ok)
+}
+
 func TestGroupConcatGroupingSetDistinctComputedIdentity(t *testing.T) {
 	const selectSQL = "SELECT DISTINCT t.K + 1 AS score, LENGTH(GROUP_CONCAT(v)) AS n FROM t "
 	ordinary, err := runOneStmt(newGroupConcatGroupingSetOptimizer(), t,

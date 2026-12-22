@@ -15,6 +15,9 @@
 package plan
 
 import (
+	"strconv"
+	"strings"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -26,7 +29,8 @@ import (
 // directly selected columns; it never falls back to the input-table scope.
 type distinctOrderBinder struct {
 	baseBinder
-	projectColBySource map[[2]int32]int32
+	projectColBySource         map[[2]int32]int32
+	projectMergedUsingBySource map[string]int32
 }
 
 var errDistinctOrderNotProjected = moerr.NewInternalErrorNoCtx("DISTINCT ORDER BY expression is not available from the projection")
@@ -41,10 +45,17 @@ func newDistinctOrderBinder(projectionBinder *ProjectionBinder) *distinctOrderBi
 	b.impl = b
 	if b.ctx.normalizeGroupingSetDistinct {
 		// A generated grouping-set branch retains its source bindings.
-		// Index only directly selected columns by their bound source identity,
-		// preserving the first projection when the same source is selected twice.
+		// Index directly selected columns and merged USING columns by their
+		// bound source identities, preserving the first projection of each.
 		b.projectColBySource = make(map[[2]int32]int32, len(b.ctx.projectColByAst))
+		b.projectMergedUsingBySource = make(map[string]int32)
 		for _, field := range b.ctx.projectByAst {
+			if key, ok := b.mergedUsingColumnIdentity(field.ast); ok {
+				if _, exists := b.projectMergedUsingBySource[key]; !exists {
+					b.projectMergedUsingBySource[key] = field.pos
+				}
+				continue
+			}
 			pos, direct := b.ctx.projectColByAst[windowExprAstKey(field.ast)]
 			if !direct || pos != field.pos {
 				continue
@@ -61,22 +72,84 @@ func newDistinctOrderBinder(projectionBinder *ProjectionBinder) *distinctOrderBi
 	return b
 }
 
-// Resolve a qualified source column in the branch's actual binding scope.
-// In particular, a three-part name must match the database of that binding.
+// Resolve a source column in the nearest matching binding scope. Explicit
+// database qualifiers must match the database of the resolved binding.
 func (b *distinctOrderBinder) sourceColumnIdentity(expr tree.Expr) ([2]int32, bool) {
 	name, ok := unwrapParenExpr(expr).(*tree.UnresolvedName)
-	if !ok || name.Star || name.NumParts < 2 || name.NumParts > 3 {
+	if !ok || name.Star || name.NumParts < 1 || name.NumParts > 3 {
 		return [2]int32{}, false
 	}
-	binding := b.ctx.resolveTableBinding(name.DbName(), name.TblName())
-	if binding == nil {
-		return [2]int32{}, false
+	col := name.ColName()
+	for ctx := b.ctx; ctx != nil; ctx = ctx.parent {
+		var binding *Binding
+		if name.NumParts == 1 {
+			var found bool
+			binding, found = ctx.bindingByCol[col]
+			if !found {
+				continue
+			}
+			if binding == nil || len(ctx.outerUsingCols[col]) >= 2 {
+				return [2]int32{}, false
+			}
+		} else {
+			binding = ctx.resolveTableBinding(name.DbName(), name.TblName())
+			if binding == nil {
+				continue
+			}
+		}
+		colPos := binding.FindColumn(col)
+		if colPos == AmbiguousName {
+			return [2]int32{}, false
+		}
+		if colPos != NotFound {
+			return [2]int32{binding.tag, colPos}, true
+		}
 	}
-	colPos := binding.FindColumn(name.ColName())
-	if colPos == NotFound || colPos == AmbiguousName {
-		return [2]int32{}, false
+	return [2]int32{}, false
+}
+
+// Qualification and star expansion represent a merged FULL OUTER JOIN USING
+// column as COALESCE over the ordered contributing tables. Recognize only that
+// shape, validating every arm against the actual USING column's bindings.
+func (b *distinctOrderBinder) mergedUsingColumnIdentity(expr tree.Expr) (string, bool) {
+	fn, ok := unwrapParenExpr(expr).(*tree.FuncExpr)
+	if !ok || len(fn.Exprs) < 2 || fn.Type != tree.FUNC_TYPE_DEFAULT ||
+		fn.WindowSpec != nil || len(fn.OrderBy) != 0 {
+		return "", false
 	}
-	return [2]int32{binding.tag, colPos}, true
+	name, ok := fn.Func.FunctionReference.(*tree.UnresolvedName)
+	if !ok || name.NumParts != 1 || !strings.EqualFold(name.ColName(), "coalesce") {
+		return "", false
+	}
+	first, ok := unwrapParenExpr(fn.Exprs[0]).(*tree.UnresolvedName)
+	if !ok {
+		return "", false
+	}
+	col := first.ColName()
+	arms := b.ctx.outerUsingCols[col]
+	if len(arms) != len(fn.Exprs) || b.ctx.bindingByCol[col] == nil {
+		return "", false
+	}
+
+	// Two decimal int32 values and two delimiters fit in 24 bytes per arm.
+	key := make([]byte, 0, len(arms)*24)
+	for i, table := range arms {
+		binding := b.ctx.resolveTableBinding("", table)
+		if binding == nil {
+			return "", false
+		}
+		colPos := binding.FindColumn(col)
+		arm, ok := b.sourceColumnIdentity(fn.Exprs[i])
+		if !ok || arm != [2]int32{binding.tag, colPos} {
+			return "", false
+		}
+		// Delimit each pair and preserve its order, including nested USING arms.
+		key = strconv.AppendInt(key, int64(arm[0]), 10)
+		key = append(key, ':')
+		key = strconv.AppendInt(key, int64(arm[1]), 10)
+		key = append(key, ';')
+	}
+	return string(key), true
 }
 
 func (b *distinctOrderBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*plan.Expr, error) {
@@ -119,6 +192,12 @@ func (b *distinctOrderBinder) projectColPosition(astExpr *tree.UnresolvedName, i
 		return 0, err
 	}
 	if b.projectColBySource != nil {
+		if key, ok := b.mergedUsingColumnIdentity(qualified); ok {
+			if pos, selected := b.projectMergedUsingBySource[key]; selected {
+				return pos, nil
+			}
+			return 0, errDistinctOrderNotProjected
+		}
 		if key, ok := b.sourceColumnIdentity(qualified); ok {
 			if pos, selected := b.projectColBySource[key]; selected {
 				return pos, nil
@@ -130,9 +209,8 @@ func (b *distinctOrderBinder) projectColPosition(astExpr *tree.UnresolvedName, i
 		return pos, nil
 	}
 	if b.projectColBySource != nil {
-		// A USING column or a reference to an enclosing scope can lack a
-		// local source identity. Retain comparison-name matching for those
-		// directly selected ASTs while keeping their original spelling intact.
+		// Retain comparison-name matching for directly selected ASTs that
+		// cannot be resolved to a source identity.
 		for _, field := range b.ctx.projectByAst {
 			if pos, direct := b.ctx.projectColByAst[windowExprAstKey(field.ast)]; direct &&
 				pos == field.pos && orderExprEqual(qualified, field.ast) {
