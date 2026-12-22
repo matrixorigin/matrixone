@@ -25,6 +25,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -307,4 +308,33 @@ func TestPageCacheAdviceFullDropsOverflow(t *testing.T) {
 	release()
 	waitAdvice(t, given, func(a givenAdvice) bool { return here(a) && a.offset == pageCacheAdviceMax },
 		"worker did not drain the queued advice")
+}
+
+// The first read must not leave a permanent goroutine behind. Use a private
+// queue so earlier tests cannot hide a worker that survives the first burst.
+func TestPageCacheAdviceWorkerRetiresAndRestarts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := pageCacheQueue{ch: make(chan pageCacheAdvice, pageCacheAdviceMax)}
+		for range 2 {
+			for range pageCacheAdviceMax {
+				go q.enqueue(pageCacheAdvice{})
+			}
+			synctest.Wait()
+			require.Empty(t, q.ch)
+			require.False(t, q.running.Load())
+		}
+	})
+}
+
+func TestPageCacheAdviceEnqueueDuringRetirement(t *testing.T) {
+	q := pageCacheQueue{ch: make(chan pageCacheAdvice, 1)}
+	// The worker saw an empty queue. Enqueue before it gives up ownership,
+	// so the producer sees an active worker and will not start another.
+	q.running.Store(true)
+	q.enqueue(pageCacheAdvice{path: "late"})
+	require.True(t, q.releaseAndReclaim())
+	require.True(t, q.running.Load())
+	require.Equal(t, "late", (<-q.ch).path)
+	require.False(t, q.releaseAndReclaim())
+	require.False(t, q.running.Load())
 }

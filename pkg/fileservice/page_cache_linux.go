@@ -18,7 +18,6 @@ package fileservice
 
 import (
 	"os"
-	"sync"
 	"sync/atomic"
 	"syscall"
 
@@ -55,10 +54,12 @@ func pageCacheFileIDOf(st *syscall.Stat_t) pageCacheFileID {
 		mtimeSec: int64(st.Mtim.Sec), mtimeNsec: int64(st.Mtim.Nsec)}
 }
 
-var pageCacheAdviceQueue struct {
-	once sync.Once
-	ch   chan pageCacheAdvice
+type pageCacheQueue struct {
+	ch      chan pageCacheAdvice
+	running atomic.Bool
 }
+
+var pageCacheAdviceQueue = pageCacheQueue{ch: make(chan pageCacheAdvice, pageCacheAdviceMax)}
 
 // pageCacheAdvise gives the advice for fd. Tests replace it.
 var pageCacheAdvise atomic.Pointer[func(fd int, offset, length int64)]
@@ -102,17 +103,8 @@ func fadviseDontNeedPublished(path string, staged os.FileInfo, offset int64, len
 	}
 }
 
-func pageCacheAdviceChan() chan pageCacheAdvice {
-	q := &pageCacheAdviceQueue
-	q.once.Do(func() {
-		q.ch = make(chan pageCacheAdvice, pageCacheAdviceMax)
-		go givePageCacheAdvice(q.ch)
-	})
-	return q.ch
-}
-
 func pageCacheAdviceFull() bool {
-	ch := pageCacheAdviceChan()
+	ch := pageCacheAdviceQueue.ch
 	return len(ch) == cap(ch)
 }
 
@@ -121,25 +113,49 @@ func queuePageCacheAdvice(path string, info os.FileInfo, offset, length int64) {
 	if !ok {
 		return
 	}
+	pageCacheAdviceQueue.enqueue(pageCacheAdvice{path: path, id: pageCacheFileIDOf(st), offset: offset, length: length})
+}
+
+func (q *pageCacheQueue) enqueue(a pageCacheAdvice) {
 	select {
-	case pageCacheAdviceChan() <- pageCacheAdvice{path: path, id: pageCacheFileIDOf(st), offset: offset, length: length}:
+	case q.ch <- a:
+		if !q.running.Load() && q.running.CompareAndSwap(false, true) {
+			go q.drain()
+		}
 	default:
 	}
 }
 
-// givePageCacheAdvice gives the advice queued on ch, each for the file its path names
-// when it is given, if that is the regular file it was queued for. The open does not block
-// on a FIFO at the path.
-func givePageCacheAdvice(ch <-chan pageCacheAdvice) {
-	for a := range ch {
-		fd, err := unix.Open(a.path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
-		if err != nil {
-			continue
+func (q *pageCacheQueue) drain() {
+	for {
+		select {
+		case a := <-q.ch:
+			a.give()
+		default:
+			if !q.releaseAndReclaim() {
+				return
+			}
 		}
-		var st syscall.Stat_t
-		if syscall.Fstat(fd, &st) == nil && st.Mode&syscall.S_IFMT == syscall.S_IFREG && pageCacheFileIDOf(&st) == a.id {
-			(*pageCacheAdvise.Load())(fd, a.offset, a.length)
-		}
-		_ = unix.Close(fd)
 	}
+}
+
+// A producer can enqueue after the last receive but before we release
+// ownership. Recheck after releasing so either we reclaim that work or
+// another worker already owns it.
+func (q *pageCacheQueue) releaseAndReclaim() bool {
+	q.running.Store(false)
+	return len(q.ch) != 0 && q.running.CompareAndSwap(false, true)
+}
+
+// Reopen without blocking on a FIFO and verify the file before giving advice.
+func (a pageCacheAdvice) give() {
+	fd, err := unix.Open(a.path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return
+	}
+	var st syscall.Stat_t
+	if syscall.Fstat(fd, &st) == nil && st.Mode&syscall.S_IFMT == syscall.S_IFREG && pageCacheFileIDOf(&st) == a.id {
+		(*pageCacheAdvise.Load())(fd, a.offset, a.length)
+	}
+	_ = unix.Close(fd)
 }
