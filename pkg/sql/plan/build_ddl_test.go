@@ -3194,3 +3194,40 @@ func TestFormatCatalogUsesReleasedSlots(t *testing.T) {
 		require.True(t, found)
 	}
 }
+
+func TestFormatCatalogIntegerExecution(t *testing.T) {
+	ctx := NewMockCompilerContext(false)
+	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
+		"create table t(a bigint unsigned, s varchar(30), g varchar(40) generated always as (format(a,0)) stored, h varchar(40) generated always as (format(a,2,'de_DE')) stored, v varchar(40) generated always as (format(s,0)) stored)", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	built, err := BuildPlan(ctx, stmt, false)
+	require.NoError(t, err)
+	data, err := built.Marshal()
+	require.NoError(t, err)
+	var restored plan.Plan
+	require.NoError(t, restored.Unmarshal(data))
+	table := restored.GetDdl().GetCreateTable().GetTableDef()
+	for _, tc := range []struct {
+		name             string
+		stored, executed int32
+	}{{"g", 0, 2}, {"h", 1, 3}, {"v", 0, 0}} {
+		expr := FindColumn(table.Cols, tc.name).GeneratedCol.Expr
+		found := false
+		require.NoError(t, visitPlanExprTree(expr, func(node *Expr) error {
+			fn := node.GetF()
+			id, slot := function.DecodeOverloadID(fn.GetFunc().GetObj())
+			if id == function.FORMAT {
+				found = true
+				require.Equal(t, tc.stored, slot)
+				fid, actual := function.DecodeOverloadID(function.ExecutionOverloadID(fn))
+				require.Equal(t, id, fid)
+				require.Equal(t, tc.executed, actual)
+				_, stored := function.DecodeOverloadID(fn.GetFunc().GetObj())
+				require.Equal(t, tc.stored, stored)
+			}
+			return nil
+		}))
+		require.True(t, found)
+	}
+}

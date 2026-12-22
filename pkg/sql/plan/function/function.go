@@ -474,6 +474,26 @@ func encodeOverloadID(fid, overloadId int32) (overloadID int64) {
 	return
 }
 
+// ExecutionOverloadID preserves integer precision in released FORMAT
+// expressions. The catalog stores slots 0/1 with an implicit VARCHAR cast.
+// Its source still identifies integer values even after a stopped upgrade.
+// Select the layout-compatible exact evaluator without changing the stored
+// expression. Text arguments and explicit casts keep string semantics.
+func ExecutionOverloadID(fn *plan.Function) int64 {
+	id := fn.GetFunc().GetObj()
+	fid, slot := DecodeOverloadID(id)
+	if fid != FORMAT || (slot != 0 && slot != 1) || len(fn.Args) != int(slot)+2 {
+		return id
+	}
+	cast := fn.Args[0].GetF()
+	if cast == nil || cast.GetFunc().GetObj() != encodeOverloadID(CAST, 0) ||
+		len(cast.Args) != 2 || cast.Args[0] == nil || fn.Args[0].Typ.Id != int32(types.T_varchar) ||
+		!types.T(cast.Args[0].Typ.Id).IsInteger() {
+		return id
+	}
+	return encodeOverloadID(FORMAT, slot+2)
+}
+
 func DecodeOverloadID(overloadID int64) (fid int32, oIndex int32) {
 	base := overloadID
 	oIndex = int32(overloadID)

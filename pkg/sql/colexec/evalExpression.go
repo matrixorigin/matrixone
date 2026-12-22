@@ -209,7 +209,7 @@ func NewExpressionExecutorWithAllocation(
 		return executor, nil
 
 	case *plan.Expr_F:
-		overloadID := t.F.GetFunc().GetObj()
+		overloadID := function.ExecutionOverloadID(t.F)
 		overload, err := function.GetFunctionById(proc.Ctx, overloadID)
 		if err != nil {
 			return nil, err
@@ -1749,7 +1749,7 @@ func GetExprZoneMap(
 		zms[expr.AuxId] = meta.MustGetColumn(uint16(columnMap[int(t.Col.ColPos)])).ZoneMap()
 
 	case *plan.Expr_F:
-		id := t.F.GetFunc().GetObj()
+		id := function.ExecutionOverloadID(t.F)
 		if overload, errGetFunc := function.GetFunctionById(ctx, id); errGetFunc != nil {
 			zms[expr.AuxId].Reset()
 

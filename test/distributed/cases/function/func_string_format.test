@@ -378,3 +378,17 @@ SELECT a, g, v, FORMAT(d, 0) AS direct_format FROM format_catalog_28508;
 UPDATE format_catalog_28508 SET d = 3.5 WHERE a = 1;
 SELECT a, g, v, FORMAT(d, 0) AS direct_format FROM format_catalog_28508;
 DROP TABLE format_catalog_28508;
+
+-- Preserve integers across the double precision boundary on insert and recompute.
+DROP TABLE IF EXISTS format_stored_35624;
+CREATE TABLE format_stored_35624(
+    id INT PRIMARY KEY,
+    a BIGINT,
+    g VARCHAR(40) GENERATED ALWAYS AS (FORMAT(a, 0)) STORED,
+    h VARCHAR(40) GENERATED ALWAYS AS (FORMAT(a, 2, 'de_DE')) STORED
+);
+INSERT INTO format_stored_35624(id, a) VALUES (1, 9007199254740991), (2, 9007199254740992), (3, 9007199254740993), (4, -9007199254740993);
+SELECT id, a, g, FORMAT(a, 0) AS direct_format, h FROM format_stored_35624 ORDER BY id;
+UPDATE format_stored_35624 SET a = 9007199254740995 WHERE id = 3;
+SELECT id, a, g, FORMAT(a, 0) AS direct_format, h FROM format_stored_35624 ORDER BY id;
+DROP TABLE format_stored_35624;
