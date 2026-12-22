@@ -23,14 +23,17 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 	"github.com/stretchr/testify/require"
 )
 
@@ -280,6 +283,62 @@ func TestGetChangedListFromCheckpointsPropagatesDataReadError(t *testing.T) {
 		func([]uint64, uint64, types.TS, types.TS) bool { return false },
 	)
 	require.ErrorContains(t, err, "checkpoint data read failure")
+}
+
+func TestHandleDiskCleanerStartGC(t *testing.T) {
+	ioutil.Start("")
+	for _, tc := range []struct {
+		name     string
+		disabled bool
+	}{{"enabled", false}, {"disabled", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := &options.Options{GCCfg: &options.GCCfg{DisableGC: tc.disabled}}
+			engine, err := db.Open(t.Context(), t.TempDir(), opts)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, engine.Close()) }()
+			h := &Handle{db: engine}
+			diskJob := func() *tasks.CancelableJob { return engine.CronJobs.GetJob(db.CronJobs_Name_GCDisk) }
+			checkpointJob := engine.CronJobs.GetJob(db.CronJobs_Name_GCCheckpoint)
+			require.NotNil(t, checkpointJob)
+			runCommand := func(op string) error {
+				t.Helper()
+				resp := &api.TNStringResponse{}
+				done := make(chan error, 1)
+				go func() {
+					cb, err := h.HandleDiskCleaner(t.Context(), txn.TxnMeta{}, &cmd_util.DiskCleaner{Op: op}, resp)
+					if cb != nil {
+						cb()
+					}
+					done <- err
+				}()
+				select {
+				case err := <-done:
+					if err == nil {
+						require.Equal(t, "OK", resp.ReturnStr)
+					}
+					return err
+				case <-time.After(5 * time.Second):
+					t.Fatalf("%s did not complete", op)
+					return nil
+				}
+			}
+			require.Equal(t, !tc.disabled, diskJob() != nil)
+			require.NoError(t, runCommand(cmd_util.StopGC))
+			require.Nil(t, diskJob())
+			require.NoError(t, runCommand(cmd_util.StartGC))
+			if tc.disabled {
+				require.NoError(t, runCommand(cmd_util.StartGC))
+				require.Nil(t, diskJob())
+			} else {
+				job := diskJob()
+				require.NotNil(t, job)
+				require.ErrorIs(t, runCommand(cmd_util.StartGC), tasks.DuplicateJobErr)
+				require.Same(t, job, diskJob())
+			}
+			require.Same(t, checkpointJob, engine.CronJobs.GetJob(db.CronJobs_Name_GCCheckpoint))
+			require.NoError(t, db.CheckCronJobs(engine, db.DBTxnMode_Write))
+		})
+	}
 }
 
 func TestHandleDiskCleaner_AddCheckerTTL(t *testing.T) {
