@@ -1406,8 +1406,14 @@ read_disk_cache:
 			forceMinimalRangeRead = true
 		}
 	}
-	// An exact read reads its entries apart when one range around them holds other bytes.
-	if vector.Policy.Any(ColumnPrefetch, ExactRead) && !forcePerEntryRangeRead && vector.sparse() {
+	// An exact read reads its entries apart when one range around them holds other bytes,
+	// or when an active BoundedColumnPrefetch read mixes distinct per-column bounds.
+	splitDistinctBounds := vector.Policy.Any(ColumnPrefetch) &&
+		vector.Policy.Any(BoundedColumnPrefetch) &&
+		!vector.Policy.Any(ExactRead) &&
+		vector.hasDistinctPrefetchBounds()
+	if vector.Policy.Any(ColumnPrefetch, ExactRead) && !forcePerEntryRangeRead &&
+		(vector.sparse() || splitDistinctBounds) {
 		forcePerEntryRangeRead = true
 	}
 	// An exact read takes the bytes fills of its cache read from them, and a stream reads
@@ -1929,7 +1935,17 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 	if !readFullObject && min != nil && max != nil && (sources.window || sources.fetch) {
 		fills := fillRead{filePath: path.File, policy: vector.Policy, index: vector.indexTier, src: src, joined: vector.joined}
 		if sources.window {
-			if unit, ok := s.diskCache.prefetchUnit(vector); ok {
+			if unit, bounds, ok := s.diskCache.boundedPrefetchWindow(vector, *min, *max); ok {
+				fills.unit, fills.bounded, fills.bounds, fills.caches = unit, true, bounds, true
+				content, reads, ok, _, err := s.diskCache.readFills(ctx, fills, vector.Entries, *min, *max)
+				if err != nil {
+					return sparseErr(err)
+				}
+				prefetchReads = reads
+				if ok {
+					prefetchContent = content
+				}
+			} else if unit, ok := s.diskCache.prefetchUnit(vector); ok {
 				fills.unit, fills.caches = unit, true
 				content, reads, ok, _, err := s.diskCache.readFills(ctx, fills, vector.Entries, *min, *max)
 				if err != nil {
@@ -1943,7 +1959,7 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 		}
 		if prefetchContent == nil && sources.fetch {
 			// The read caches its entries unless the fills cache their bytes.
-			fills.unit = 0
+			fills.unit, fills.bounded, fills.bounds = 0, false, PrefetchRange{}
 			if sources.tier != diskTier {
 				fills.policy |= SkipDiskCacheWrites
 			}
