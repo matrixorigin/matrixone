@@ -97,15 +97,19 @@ func checkReadyCatalog(current, target versions.Version) error {
 // still own all transitions between versions.
 func (s *service) checkStartupCatalog(ctx context.Context) error {
 	target := s.getFinalVersionHandle().Metadata()
+	// Healthy restarts and ordinary upgrades stay read-only. Recheck any
+	// gaps under the version lock before doing DDL, since a peer may have
+	// finished the repair between discovery and lock acquisition.
+	lockVersion := false
 	for after := int32(-1); ; {
 		next := after
+		needRepair := false
 		err := s.exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
 			exists, err := versions.IsFrameworkTablesCreated(txn)
 			if err != nil || !exists {
 				return err
 			}
-			// Serialize with other starting CNs and the normal upgrade check.
-			if s.upgrade.repairReadyTenants {
+			if lockVersion {
 				if err := txn.LockTable(catalog.MOVersionTable); err != nil {
 					return err
 				}
@@ -125,6 +129,10 @@ func (s *service) checkStartupCatalog(ctx context.Context) error {
 			if err != nil || len(ids) == 0 {
 				return err
 			}
+			if s.upgrade.repairReadyTenants && !lockVersion {
+				needRepair = true
+				return nil
+			}
 			s.logger.Warn("found tenants missing information_schema upgrades", zap.Int32s("tenants", ids), zap.Bool("automatic-repair", s.upgrade.repairReadyTenants))
 			if s.upgrade.repairReadyTenants {
 				for _, id := range ids {
@@ -138,8 +146,25 @@ func (s *service) checkStartupCatalog(ctx context.Context) error {
 			}
 			return nil
 		}, executor.Options{}.WithDatabase(catalog.MO_CATALOG).WithMinCommittedTS(s.now()).WithWaitCommittedLogApplied().WithTimeZone(time.Local))
-		if err != nil || next <= after {
+		var txnErr *moerr.Error
+		if errors.As(err, &txnErr) && (moerr.IsMoErrCode(txnErr, moerr.ErrTxnNeedRetry) ||
+			moerr.IsMoErrCode(txnErr, moerr.ErrTxnNeedRetryWithDefChanged)) {
+			// Concurrent CN startup can invalidate the RC snapshot while
+			// acquiring mo_version. Retry this batch with a fresh transaction.
+			if err := waitBootstrapRetry(ctx); err != nil {
+				return err
+			}
+			continue
+		}
+		if err != nil {
 			return err
+		}
+		if needRepair {
+			lockVersion = true
+			continue
+		}
+		if next <= after {
+			return nil
 		}
 		after = next
 	}

@@ -1194,6 +1194,7 @@ func TestBootstrapRejectsNewerReadyCatalog(t *testing.T) {
 		pool := mpool.MustNewZero()
 		defer func() { require.Zero(t, pool.CurrNB()) }()
 		var latest versions.Version
+		checks := 0
 		exec := executor.NewMemExecutor(func(sql string) (executor.Result, error) {
 			switch {
 			case sql == "show databases":
@@ -1203,6 +1204,10 @@ func TestBootstrapRejectsNewerReadyCatalog(t *testing.T) {
 			case strings.Contains(sql, "relname = 'mo_version'"):
 				return newBootstrapStringResult("mo_version"), nil
 			case strings.HasPrefix(sql, "select a.account_id"):
+				checks++
+				if checks == 1 {
+					return executor.Result{}, errors.Join(moerr.NewTxnNeedRetry(t.Context()), errors.New("rollback"))
+				}
 				return executor.Result{}, nil
 			case strings.Contains(sql, "from mo_version order by"):
 				res := executor.NewMemResult([]types.Type{types.T_varchar.ToType(), types.T_uint32.ToType(), types.T_int32.ToType()}, pool)
@@ -1219,6 +1224,7 @@ func TestBootstrapRejectsNewerReadyCatalog(t *testing.T) {
 		defer svc.Close()
 		latest = versions.Version{Version: svc.GetFinalVersion(), VersionOffset: uint32(svc.GetFinalVersionOffset()), State: versions.StateReady}
 		require.NoError(t, svc.Bootstrap(t.Context()))
+		require.Equal(t, 2, checks)
 		latest.VersionOffset++
 		err := svc.Bootstrap(t.Context())
 		require.ErrorContains(t, err, "newer catalog")
