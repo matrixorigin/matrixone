@@ -487,6 +487,10 @@ func buildShowTables(stmt *tree.ShowTables, ctx CompilerContext) (*Plan, error) 
 	}
 
 	sql += showSubscriptionTablePredicate(sub)
+	if sub != nil {
+		// mo-dump treats every SHOW TABLES row in a subscription as an ordinary table.
+		sql += fmt.Sprintf(" and relkind != '%s'", catalog.SystemSequenceRel)
+	}
 
 	// Order by relname
 	sql += fmt.Sprintf(" ORDER BY %s", catalog.SystemRelAttr_Name)
