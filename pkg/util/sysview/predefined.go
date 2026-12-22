@@ -188,8 +188,8 @@ func ColumnCollationSQL(encodedType string, includeLegacy bool) string {
 // InformationSchemaColumnsDDL and InformationSchemaColumnsUTF8MB4DDL frozen (#31489).
 func InformationSchemaColumnsDeclaredMetadataDDL() string {
 	return strings.NewReplacer(
-		"case internal_column_character_set(mc.atttyp) WHEN 0 then 'utf8' ", "case internal_column_character_set(mc.atttyp, mt.extra_info) WHEN 1001 then 'latin1' WHEN 0 then 'utf8' ",
-		"case internal_column_character_set(mc.atttyp) WHEN 0 then 'utf8_bin' ", "case internal_column_character_set(mc.atttyp, mt.extra_info) WHEN 1001 then 'latin1_swedish_ci' WHEN 0 then 'utf8_bin' ",
+		"case internal_column_character_set(mc.atttyp) WHEN 0 then 'utf8' ", "case internal_column_character_set(mc.atttyp, mt.extra_info, mt.rel_createsql, mc.attname) WHEN 1002 then 'utf8mb4' WHEN 1001 then 'latin1' WHEN 0 then 'utf8' ",
+		"case internal_column_character_set(mc.atttyp) WHEN 0 then 'utf8_bin' ", "case internal_column_character_set(mc.atttyp, mt.extra_info, mt.rel_createsql, mc.attname) WHEN 1002 then 'utf8mb4_0900_ai_ci' WHEN 1001 then 'latin1_swedish_ci' WHEN 0 then 'utf8_bin' ",
 		"and mc.att_relname!=", "and mc.att_is_hidden = 0 and mc.att_relname!=",
 		"internal_char_length(mc.atttyp) AS CHARACTER_MAXIMUM_LENGTH,",
 		"internal_char_length(mc.atttyp, mc.attr_enum) AS CHARACTER_MAXIMUM_LENGTH,",
@@ -209,8 +209,8 @@ var (
  SELECT 'def' AS CONSTRAINT_CATALOG, db_name AS CONSTRAINT_SCHEMA,
  constraint_name AS CONSTRAINT_NAME, 'def' AS TABLE_CATALOG,
  db_name AS TABLE_SCHEMA, table_name AS TABLE_NAME, column_name AS COLUMN_NAME,
- row_number() over (partition by db_id,table_id,constraint_name order by column_id) AS ORDINAL_POSITION,
- row_number() over (partition by db_id,table_id,constraint_name order by column_id) AS POSITION_IN_UNIQUE_CONSTRAINT,
+ row_number() over (partition by db_name,table_name,constraint_name order by column_id) AS ORDINAL_POSITION,
+ row_number() over (partition by db_name,table_name,constraint_name order by column_id) AS POSITION_IN_UNIQUE_CONSTRAINT,
  refer_db_name AS REFERENCED_TABLE_SCHEMA, refer_table_name AS REFERENCED_TABLE_NAME,
  refer_column_name AS REFERENCED_COLUMN_NAME FROM mo_catalog.mo_foreign_keys`
 

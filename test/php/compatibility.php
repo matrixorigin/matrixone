@@ -31,17 +31,57 @@ $name = 'php_compat_' . bin2hex(random_bytes(8));
 $db->exec("CREATE DATABASE $name");
 try {
     $db->exec("USE $name");
+    $db->exec("SET SESSION sql_mode='ANSI_QUOTES'");
+    $db->exec('CREATE TABLE "seeded" (id INT AUTO_INCREMENT PRIMARY KEY) AUTO_INCREMENT=500');
+    $ddl = $db->query("SHOW CREATE TABLE seeded")->fetchColumn(1);
+    checkValue(1, preg_match('/AUTO_INCREMENT\s*=\s*500\b/i', $ddl), 'ANSI_QUOTES seed');
+    $db->exec("SET SESSION sql_mode='STRICT_TRANS_TABLES'");
+    $db->exec("CREATE TABLE sales(region VARCHAR(10), units INT)");
+    reject($db, "SELECT region, SUM(units) FROM sales GROUP BY 2", '42000', 1056);
+    checkValue([], $db->query("SELECT region, SUM(units) FROM sales GROUP BY 1")->fetchAll(), 'valid ordinal');
+
+    $db->exec("CREATE TABLE nullable_col(id INT PRIMARY KEY, v INT DEFAULT 7, other INT)");
+    $db->exec("INSERT INTO nullable_col(id) VALUES (1)");
+    $db->exec("ALTER TABLE nullable_col ALTER COLUMN v DROP DEFAULT");
+    $ddl = $db->query("SHOW CREATE TABLE nullable_col")->fetchColumn(1);
+    checkValue(0, preg_match('/`v`[^,]*DEFAULT/i', $ddl), 'dropped default in SHOW CREATE');
+    reject($db, "INSERT INTO nullable_col(id) VALUES (2)", 'HY000', 1364);
+    reject($db, "INSERT INTO nullable_col(id,v) VALUES (2,DEFAULT)", 'HY000', 1364);
+    $db->exec("INSERT INTO nullable_col(id,v) VALUES (3,NULL)");
+    $db->exec("ALTER TABLE nullable_col ALTER COLUMN v SET DEFAULT 9");
+    $db->exec("INSERT INTO nullable_col(id) VALUES (4)");
+    checkValue([[1,7,null],[3,null,null],[4,9,null]],
+        $db->query("SELECT * FROM nullable_col ORDER BY id")->fetchAll(), 'nullable defaults');
+
+    $other = $name . '_other';
+    $db->exec("CREATE DATABASE $other");
+    try {
+        foreach ([$name, $other] as $schema) {
+            $db->exec("USE $schema");
+            $db->exec("CREATE TABLE parent_fk(id INT PRIMARY KEY)");
+            $db->exec("CREATE TABLE child_fk(id INT PRIMARY KEY, p INT,
+                CONSTRAINT fk_parent FOREIGN KEY(p) REFERENCES parent_fk(id))");
+        }
+        checkValue([['1','1'],['1','1']], $db->query("SELECT CAST(ordinal_position AS CHAR),
+            CAST(position_in_unique_constraint AS CHAR) FROM information_schema.key_column_usage
+            WHERE table_schema IN ('$name','$other') AND table_name='child_fk'
+            AND constraint_name='fk_parent'")->fetchAll(), 'schema-local FK positions');
+    } finally {
+        $db->exec("USE $name");
+        $db->exec("DROP DATABASE $other");
+    }
+    $db->exec("SET SESSION sql_mode=DEFAULT");
     $db->exec("CREATE TABLE par(i INT AUTO_INCREMENT PRIMARY KEY, s VARCHAR(24),
                utf8_s VARCHAR(24) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin,
-               utf8_ci VARCHAR(24) COLLATE utf8mb4_general_ci)
+               utf8_ci VARCHAR(24) COLLATE utf8mb4_general_ci, utf8_ai VARCHAR(20) COLLATE utf8mb4_0900_ai_ci)
                AUTO_INCREMENT=500 DEFAULT CHARSET=latin1");
     $db->exec("INSERT INTO par(s) VALUES ('one'), ('two')");
     $ddl = $db->query("SHOW CREATE TABLE par")->fetchColumn(1);
     checkValue(1, preg_match('/AUTO_INCREMENT\s*=\s*502\b/i', $ddl), 'next id');
     checkValue([['s', 'latin1', 'latin1_swedish_ci'], ['utf8_s', 'utf8mb4', 'utf8mb4_bin'],
-                 ['utf8_ci', 'utf8mb4', 'utf8mb4_general_ci']],
+                 ['utf8_ci', 'utf8mb4', 'utf8mb4_general_ci'], ['utf8_ai','utf8mb4','utf8mb4_0900_ai_ci']],
         $db->query("SELECT column_name,character_set_name,collation_name FROM information_schema.columns
-        WHERE table_schema=database() AND table_name='par' AND column_name IN ('s','utf8_s','utf8_ci')
+        WHERE table_schema=database() AND table_name='par' AND column_name IN ('s','utf8_s','utf8_ci','utf8_ai')
         ORDER BY ordinal_position")->fetchAll(), 'inherited and explicit column charset');
 
     $db->exec("CREATE TABLE ai_mixed(IdNew INT AUTO_INCREMENT PRIMARY KEY, val INT) AUTO_INCREMENT=500");

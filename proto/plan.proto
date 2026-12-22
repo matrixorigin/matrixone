@@ -355,6 +355,7 @@ message Default {
 
   // XXX: Deprecated and to be removed soon.
   bool null_ability = 3;
+  bool default_dropped = 4;
 }
 
 message OnUpdate {

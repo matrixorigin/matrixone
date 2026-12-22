@@ -783,6 +783,7 @@ type WhereBinder struct {
 }
 
 type GroupBinder struct {
+	groupByOrdinal bool
 	baseBinder
 	selectList        tree.SelectExprs
 	projectionExprPos int32

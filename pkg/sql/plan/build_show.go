@@ -296,8 +296,8 @@ func declaredAutoIncrement(ctx context.Context, ddl string) bool {
 	if ddl == "" {
 		return false
 	}
-	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, ddl, 1)
-	if err != nil {
+	stmt := parsers.ParseCatalogDDL(ctx, ddl)
+	if stmt == nil {
 		return false
 	}
 	defer stmt.Free()

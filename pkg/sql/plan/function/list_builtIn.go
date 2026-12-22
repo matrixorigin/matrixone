@@ -13323,6 +13323,7 @@ var supportedOthersBuiltIns = []FuncNew{
 				},
 			},
 			{overloadId: 1, volatile: true, args: []types.T{types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return builtInInternalCharacterSet }},
+			{overloadId: 2, volatile: true, args: []types.T{types.T_varchar, types.T_varchar, types.T_varchar, types.T_varchar}, retType: func([]types.Type) types.Type { return types.T_int64.ToType() }, newOp: func() executeLogicOfOverload { return builtInInternalCharacterSet }},
 		},
 	},
 

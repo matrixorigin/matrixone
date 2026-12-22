@@ -1453,3 +1453,9 @@ func TestCreateLikeOmitsForeignKeysAndTruncatePreservesThem(t *testing.T) {
 		})
 	}
 }
+
+func TestDeclaredAutoIncrementSQLModes(t *testing.T) {
+	ctx := context.Background()
+	require.True(t, declaredAutoIncrement(ctx, `CREATE TABLE "seeded" (id INT AUTO_INCREMENT PRIMARY KEY) AUTO_INCREMENT=500`))
+	require.False(t, declaredAutoIncrement(ctx, `CREATE TABLE "seeded" (id INT AUTO_INCREMENT PRIMARY KEY) COMMENT='AUTO_INCREMENT=500'`))
+}

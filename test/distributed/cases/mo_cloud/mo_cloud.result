@@ -232,8 +232,8 @@ key_column_usage  ¦  CREATE VIEW information_schema.KEY_COLUMN_USAGE AS
  SELECT 'def' AS CONSTRAINT_CATALOG, db_name AS CONSTRAINT_SCHEMA,
  constraint_name AS CONSTRAINT_NAME, 'def' AS TABLE_CATALOG,
  db_name AS TABLE_SCHEMA, table_name AS TABLE_NAME, column_name AS COLUMN_NAME,
- row_number() over (partition by db_id,table_id,constraint_name order by column_id) AS ORDINAL_POSITION,
- row_number() over (partition by db_id,table_id,constraint_name order by column_id) AS POSITION_IN_UNIQUE_CONSTRAINT,
+ row_number() over (partition by db_name,table_name,constraint_name order by column_id) AS ORDINAL_POSITION,
+ row_number() over (partition by db_name,table_name,constraint_name order by column_id) AS POSITION_IN_UNIQUE_CONSTRAINT,
  refer_db_name AS REFERENCED_TABLE_SCHEMA, refer_table_name AS REFERENCED_TABLE_NAME,
  refer_column_name AS REFERENCED_COLUMN_NAME FROM mo_catalog.mo_foreign_keys  ¦  utf8mb4  ¦  utf8mb4_general_ci
 SHOW CREATE TABLE information_schema.keywords;

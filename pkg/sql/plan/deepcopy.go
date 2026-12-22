@@ -399,9 +399,10 @@ func DeepCopyDefault(def *plan.Default) *plan.Default {
 		return nil
 	}
 	return &plan.Default{
-		NullAbility:  def.NullAbility,
-		Expr:         DeepCopyExpr(def.Expr),
-		OriginString: def.OriginString,
+		NullAbility:    def.NullAbility,
+		DefaultDropped: def.DefaultDropped,
+		Expr:           DeepCopyExpr(def.Expr),
+		OriginString:   def.OriginString,
 	}
 }
 

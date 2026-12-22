@@ -43,8 +43,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/export/table"
@@ -994,7 +996,45 @@ func builtInInternalDatetimeScale(parameters []*vector.Vector, result vector.Fun
 	return nil
 }
 
+// Scale zero is shared by inherited columns and explicit utf8mb4_0900_ai_ci.
+// Consult the original DDL only when the table fallback would hide the latter.
+func declaredUTF8Defaults(ddl string) map[string]bool {
+	if !strings.Contains(strings.ToLower(ddl), "utf8mb4_0900_ai_ci") {
+		return nil
+	}
+	stmt := parsers.ParseCatalogDDL(context.Background(), ddl)
+	if stmt == nil {
+		return nil
+	}
+	defer stmt.Free()
+	ct, ok := stmt.(*tree.CreateTable)
+	if !ok {
+		return nil
+	}
+	cols := make(map[string]bool)
+	for _, def := range ct.Defs {
+		if c, ok := def.(*tree.ColumnTableDef); ok {
+			for _, attr := range c.Attributes {
+				if a, ok := attr.(*tree.AttributeCollate); ok && strings.EqualFold(a.Collate, "utf8mb4_0900_ai_ci") {
+					cols[strings.ToLower(c.Name.ColName())] = true
+				}
+			}
+		}
+	}
+	return cols
+}
 func builtInInternalCharacterSet(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+	var extraInfo, ddl, name vector.FunctionParameterWrapper[types.Varlena]
+	var lastDDL string
+	var explicit map[string]bool
+	if len(parameters) >= 2 {
+		extraInfo = vector.GenerateFunctionStrParameter(parameters[1])
+	}
+	if len(parameters) == 4 {
+		ddl = vector.GenerateFunctionStrParameter(parameters[2])
+		name = vector.GenerateFunctionStrParameter(parameters[3])
+	}
+
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	rs := vector.MustFunctionResult[int64](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -1019,8 +1059,8 @@ func builtInInternalCharacterSet(parameters []*vector.Vector, result vector.Func
 			if typ.Oid == types.T_varchar || typ.Oid == types.T_char ||
 				typ.Oid == types.T_blob || typ.Oid == types.T_text || typ.Oid == types.T_datalink {
 				selector := int64(typ.Scale)
-				if selector == 0 && len(parameters) == 2 && (typ.Oid == types.T_char || typ.Oid == types.T_varchar || typ.Oid == types.T_text) {
-					raw, isNull := vector.GenerateFunctionStrParameter(parameters[1]).GetStrValue(i)
+				if selector == 0 && extraInfo != nil && (typ.Oid == types.T_char || typ.Oid == types.T_varchar || typ.Oid == types.T_text) {
+					raw, isNull := extraInfo.GetStrValue(i)
 					var extra api.SchemaExtra
 					if !isNull && len(raw) > 0 && extra.Unmarshal(raw) == nil && extra.EnumUnsupportedDefault != nil && strings.EqualFold(extra.EnumUnsupportedDefault.Charset, "latin1") {
 						// Only inherit the table charset when the column has no
@@ -1029,6 +1069,17 @@ func builtInInternalCharacterSet(parameters []*vector.Vector, result vector.Func
 							selector = int64(types.CharsetUTF8)
 						} else {
 							selector = 1001
+							if ddl != nil {
+								sql, _ := ddl.GetStrValue(i)
+								if string(sql) != lastDDL {
+									lastDDL = string(sql)
+									explicit = declaredUTF8Defaults(lastDDL)
+								}
+								col, _ := name.GetStrValue(i)
+								if explicit[strings.ToLower(string(col))] {
+									selector = 1002
+								}
+							}
 						}
 					}
 				}
