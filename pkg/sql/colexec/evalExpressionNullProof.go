@@ -79,12 +79,15 @@ func (expr *FunctionExpressionExecutor) booleanProducesNoNulls() bool {
 }
 
 func numericComparisonDomain(parameters []*vector.Vector) bool {
-	oid := parameters[0].GetType().Oid
-	if oid != parameters[1].GetType().Oid {
+	return numericComparisonTypeDomain([]types.Type{*parameters[0].GetType(), *parameters[1].GetType()})
+}
+
+func numericComparisonTypeDomain(parameters []types.Type) bool {
+	if len(parameters) != 2 || parameters[0].Oid != parameters[1].Oid {
 		return false
 	}
 	// typeswitch:partial only native float32/64 comparison kernels are audited here.
-	switch oid {
+	switch parameters[0].Oid {
 	case types.T_int8, types.T_int16, types.T_int32, types.T_int64,
 		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
 		types.T_float32, types.T_float64, types.T_decimal64, types.T_decimal128, types.T_decimal256:

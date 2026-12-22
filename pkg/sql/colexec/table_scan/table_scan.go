@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -189,6 +190,9 @@ func (tableScan *TableScan) Call(proc *process.Process) (vm.CallResult, error) {
 		}
 		if tableScan.PreferSmallExtentReads {
 			newCtx = fileservice.WithSmallExtentReads(newCtx)
+		}
+		if tableScan.DictOutput {
+			newCtx = objectio.WithDictOutput(newCtx)
 		}
 		isEnd, err := tableScan.readBatch(newCtx, proc)
 		if err != nil {

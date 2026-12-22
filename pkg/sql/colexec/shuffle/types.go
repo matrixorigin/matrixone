@@ -265,6 +265,12 @@ func (shuffle *Shuffle) Reset(proc *process.Process, pipelineFailed bool, err er
 		shuffle.ctr.shufflePool.abort(proc.Mp())
 	}
 	if !shuffle.DrainAllBuckets {
+		// A successful early stop can reset a fixed bucket before Prepare.
+		// Retire its reader and writer through the same pool accounting as
+		// a prepared clone. Other buckets may still start and need their rows.
+		if !shuffle.ctr.held && shuffle.ctr.shufflePool != nil && !pipelineFailed && err == nil {
+			shuffle.ctr.held = shuffle.ctr.shufflePool.hold()
+		}
 		if shuffle.ctr.held {
 			shuffle.ackDirectBatch()
 			if shuffle.ctr.buf != nil && shuffle.ctr.bufFromPool && shuffle.ctr.shufflePool != nil {
@@ -369,6 +375,9 @@ func (shuffle *Shuffle) closeLocalConsumer(proc *process.Process) {
 }
 
 func (shuffle *Shuffle) stopLocalProducer(failed bool, err error) {
+	if !shuffle.ctr.producerStarted {
+		shuffle.stopWritingOnce()
+	}
 	if shuffle.ctr.producerProc == nil {
 		return
 	}
@@ -380,8 +389,6 @@ func (shuffle *Shuffle) stopLocalProducer(failed bool, err error) {
 	}
 	if shuffle.ctr.producerStarted && shuffle.ctr.producerDone != nil {
 		<-shuffle.ctr.producerDone
-	} else if shuffle.ctr.held {
-		shuffle.stopWritingOnce()
 	}
 	shuffle.ctr.producerProc.Cancel(nil)
 }
