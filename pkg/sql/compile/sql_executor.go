@@ -436,11 +436,6 @@ func (exec *txnExecutor) exec(
 	if exec.opts.ExistsTxn() && ownerTxn != nil && ownerTxn.Txn().IsPessimistic() && rollbackOwner == nil {
 		return executor.Result{}, moerr.NewInternalError(exec.ctx, "borrowed pessimistic executor lacks deferred rollback ownership")
 	}
-	rollbackIfFatal := func(err error) {
-		if rollbackOwner != nil && moerr.MustRollbackTxn(err) {
-			rollbackOwner.RollbackAfterRunningSQL(err)
-		}
-	}
 	var sqlToken uint64
 	var statementCtx context.Context
 	var cancel context.CancelCauseFunc
@@ -448,10 +443,9 @@ func (exec *txnExecutor) exec(
 	if ownerTxn != nil {
 		statementCtx, cancel = context.WithCancelCause(exec.ctx)
 		var err error
-		sqlToken, err = client.TryEnterRunSqlWithTokenAndSQLCause(ownerTxn, cancel, sql)
+		sqlToken, err = client.EnterExecutorSQL(ownerTxn, cancel, sql)
 		if err != nil {
 			cancel(err)
-			rollbackIfFatal(err)
 			return executor.Result{}, err
 		}
 		originalCtx := exec.ctx
@@ -476,16 +470,22 @@ func (exec *txnExecutor) exec(
 				}
 			}
 		}
+		if ownerTxn != nil {
+			fatal := moerr.MustRollbackTxn(retErr)
+			if fatal && rollbackOwner != nil {
+				rollbackOwner.RollbackAfterRunningSQL(retErr)
+			}
+			cause := client.ExitRunSQLWithCause(ownerTxn, sqlToken, !fatal)
+			if !fatal && moerr.MustRollbackTxn(cause) && moerr.FindTxnUnknown(retErr) == nil {
+				retErr = cause
+			}
+		}
 		if retErr != nil {
 			for _, bat := range batches {
 				bat.Clean(exec.s.mp)
 			}
 			batches = nil
 			execResult = executor.Result{}
-		}
-		rollbackIfFatal(retErr)
-		if ownerTxn != nil {
-			ownerTxn.ExitRunSqlWithToken(sqlToken)
 		}
 	}()
 

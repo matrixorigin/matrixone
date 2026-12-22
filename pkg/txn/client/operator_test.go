@@ -3211,3 +3211,151 @@ func TestDeferredRollbackCapabilitySealsAndDrainsExistingOwner(t *testing.T) {
 		require.Equal(t, txn.TxnMethod_Rollback, sender.getLastRequests()[0].Method)
 	})
 }
+
+type fencedCommitWorkspace struct {
+	trackingWorkspace
+	started chan struct{}
+	release chan struct{}
+}
+
+func (w *fencedCommitWorkspace) Commit(ctx context.Context) ([]txn.TxnRequest, error) {
+	close(w.started)
+	select {
+	case <-w.release:
+		return w.trackingWorkspace.Commit(ctx)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestExecutorFenceDuringWorkspaceCommit(t *testing.T) {
+	for _, method := range []string{"Commit", "WriteAndCommit"} {
+		t.Run(method, func(t *testing.T) {
+			runOperatorTests(t, func(ctx context.Context, tc *txnOperator, _ *testTxnSender) {
+				ws := &fencedCommitWorkspace{started: make(chan struct{}), release: make(chan struct{})}
+				tc.AddWorkspace(ws)
+				done := make(chan error, 1)
+				go func() {
+					if method == "Commit" {
+						done <- tc.Commit(ctx)
+						return
+					}
+					resp, err := tc.WriteAndCommit(ctx, nil)
+					if resp != nil {
+						resp.Release()
+					}
+					done <- err
+				}()
+				select {
+				case <-ws.started:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				reason := moerr.NewCannotCommitOnInvalidCNNoCtx()
+				require.True(t, tc.markAbortedIfGeneration(string(tc.reset.txnID), tc.reset.createAt, reason))
+				_, err := EnterExecutorSQL(tc, nil, "rejected")
+				require.ErrorIs(t, err, reason)
+				tc.mu.RLock()
+				action := tc.mu.terminalAction
+				tc.mu.RUnlock()
+				close(ws.release)
+				require.ErrorIs(t, <-done, reason)
+				require.Equal(t, txnTerminalActionNone, action)
+				require.Equal(t, 1, ws.rollbackCount)
+				require.Zero(t, ws.finalizeCount)
+			})
+		})
+	}
+}
+
+func TestExecutorFenceRejectionAcrossRestart(t *testing.T) {
+	RunTxnTests(func(c TxnClient, _ rpc.TxnSender) {
+		ctx := t.Context()
+		op, err := c.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		tc := op.(*txnOperator)
+		reason := moerr.NewCannotCommitOnInvalidCNNoCtx()
+		require.True(t, tc.markAbortedIfGeneration(string(tc.reset.txnID), tc.reset.createAt, reason))
+		// The rejection callback runs after observing the old fence, before
+		// the executor can claim cleanup. Reuse the operator in that gap.
+		_, err = EnterExecutorSQL(tc, func(error) {
+			require.NoError(t, tc.Rollback(ctx))
+			restarted, err := c.(*txnClient).RestartTxn(ctx, tc, timestamp.Timestamp{})
+			require.NoError(t, err)
+			require.Same(t, tc, restarted)
+		}, "old")
+		require.ErrorIs(t, err, reason)
+		token, err := EnterExecutorSQL(tc, nil, "new")
+		require.NoError(t, err)
+		tc.ExitRunSqlWithToken(token)
+		require.NoError(t, tc.Rollback(ctx))
+	})
+}
+
+func TestExecutorFenceBeforeCancelDelivery(t *testing.T) {
+	runOperatorTests(t, func(ctx context.Context, tc *txnOperator, _ *testTxnSender) {
+		ws := &trackingWorkspace{}
+		tc.AddWorkspace(ws)
+		sqlCtx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		token, err := EnterExecutorSQL(tc, func(cause error) {
+			select {
+			case <-started:
+			default:
+				close(started)
+				<-release
+			}
+			cancel(cause)
+		}, "running")
+		require.NoError(t, err)
+		reason := moerr.NewCannotCommitOnInvalidCNNoCtx()
+		done := make(chan bool, 1)
+		go func() {
+			done <- tc.markAbortedIfGeneration(string(tc.reset.txnID), tc.reset.createAt, reason)
+		}()
+		select {
+		case <-started:
+		case <-ctx.Done():
+			close(release)
+			t.Fatal(ctx.Err())
+		}
+		_, err = EnterExecutorSQL(tc, nil, "rejected")
+		cause := context.Cause(sqlCtx)
+		exitCause := ExitRunSQLWithCause(tc, token, false)
+		close(release)
+		require.True(t, <-done)
+		require.ErrorIs(t, err, reason)
+		require.ErrorIs(t, cause, reason)
+		require.ErrorIs(t, exitCause, reason)
+		require.Eventually(t, func() bool {
+			tc.mu.RLock()
+			defer tc.mu.RUnlock()
+			return tc.mu.terminalOutcome == txnTerminalOutcomeSucceeded
+		}, time.Second, time.Millisecond)
+		require.Equal(t, 1, ws.rollbackCount)
+	})
+}
+
+func TestExecutorFenceCleansIdleWorkspace(t *testing.T) {
+	runOperatorTests(t, func(ctx context.Context, tc *txnOperator, _ *testTxnSender) {
+		ws := &trackingWorkspace{}
+		tc.AddWorkspace(ws)
+		token, err := EnterExecutorSQL(tc, nil, "write")
+		require.NoError(t, err)
+		require.NoError(t, ExitRunSQLWithCause(tc, token, true))
+		reason := moerr.NewCannotCommitOnInvalidCNNoCtx()
+		require.True(t, tc.markAbortedIfGeneration(string(tc.reset.txnID), tc.reset.createAt, reason))
+		for range 2 {
+			_, err = EnterExecutorSQL(tc, nil, "rejected")
+			require.ErrorIs(t, err, reason)
+		}
+		require.Eventually(t, func() bool {
+			tc.mu.RLock()
+			defer tc.mu.RUnlock()
+			return tc.mu.terminalOutcome == txnTerminalOutcomeSucceeded
+		}, time.Second, time.Millisecond)
+		require.Equal(t, 1, ws.rollbackCount)
+	})
+}

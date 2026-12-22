@@ -853,11 +853,14 @@ func enterFrontendRunSQL(ses *Session, execCtx *ExecCtx) (func() error, error) {
 	execCtx.reqCtx = statementCtx
 	return func() error {
 		execCtx.reqCtx = parent
-		txnOp.ExitRunSqlWithToken(token)
+		cause := client.ExitRunSQLWithCause(txnOp, token, false)
 		if token != 0 {
 			ses.popRunSQLToken()
 		}
-		cancel(nil)
+		cancel(cause)
+		if cause != nil {
+			return cause
+		}
 		return context.Cause(statementCtx)
 	}, nil
 }

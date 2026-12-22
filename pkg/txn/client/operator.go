@@ -271,7 +271,6 @@ type txnOperator struct {
 	timestampWaiter     TimestampWaiter
 	terminalCall        atomic.Uint32
 	catalogReadRevision atomic.Uint64
-	abortErrAtomic      atomic.Pointer[txnAbortError]
 
 	mu struct {
 		sync.RWMutex
@@ -340,6 +339,13 @@ type txnAbortError struct {
 	err error
 }
 
+func (a *txnAbortError) cause() error {
+	if a == nil {
+		return nil
+	}
+	return a.err
+}
+
 // commitDeadlineFallback bounds only TN admission for callers that do not
 // provide a context deadline. It does not alter the caller context or cancel a
 // normal Commit. The finite value lets unknown-commit fencing be collected
@@ -358,6 +364,7 @@ type runSQLTracker struct {
 	cond         *sync.Cond
 	sealed       atomic.Bool
 	onDrained    func()
+	abort        atomic.Pointer[txnAbortError] // unique to this generation, published with the admission seal
 }
 
 // closeAwareTimestampWaiter is an optional fast path for waiters that can
@@ -423,6 +430,7 @@ func (t *runSQLTracker) reset(sealed bool) {
 	t.exitCount = 0
 	t.sealed.Store(sealed)
 	t.onDrained = nil
+	t.abort.Store(nil)
 	// Keep cond, no need to recreate
 }
 
@@ -441,34 +449,22 @@ func (t *runSQLTracker) enterTokenWithSQL(cancel context.CancelFunc, sql string)
 	if cancel != nil {
 		cancelCause = func(error) { cancel() }
 	}
-	return t.enterTokenWithSQLCause(cancelCause, sql)
+	token, _ := t.enterTokenWithSQLCause(cancelCause, sql)
+	return token
 }
 
-func (t *runSQLTracker) enterTokenWithSQLCause(cancel func(error), sql string) uint64 {
-	if t.sealed.Load() {
-		if cancel != nil {
-			cancel(nil)
-		}
-		return 0
-	}
+func (t *runSQLTracker) enterTokenWithSQLCause(cancel func(error), sql string) (uint64, *txnAbortError) {
 	t.mu.Lock()
 	t.ensureInitLocked()
-	if t.sealed.Load() {
+	// Never wrap token IDs. Capture the rejection before invoking caller code,
+	// which can outlive this generation because no token was registered.
+	if t.sealed.Load() || t.nextID == ^uint64(0) {
+		abort := t.abort.Load()
 		t.mu.Unlock()
 		if cancel != nil {
-			cancel(nil)
+			cancel(abort.cause())
 		}
-		return 0
-	}
-	if t.nextID == ^uint64(0) {
-		// Never wrap and reuse an operator-lifetime identity. Exhaustion is
-		// practically unreachable, but failing closed preserves generation
-		// isolation for stale tokens.
-		t.mu.Unlock()
-		if cancel != nil {
-			cancel(nil)
-		}
-		return 0
+		return 0, abort
 	}
 	t.nextID++
 	token := t.nextID
@@ -480,19 +476,20 @@ func (t *runSQLTracker) enterTokenWithSQLCause(cancel func(error), sql string) u
 	t.enterCount++
 	t.notifyLocked()
 	t.mu.Unlock()
-	return token
+	return token, nil
 }
 
-func (t *runSQLTracker) exitToken(token uint64) {
+func (t *runSQLTracker) exitToken(token uint64) *txnAbortError {
 	if token == 0 {
-		return
+		return nil
 	}
 	t.mu.Lock()
 	t.ensureInitLocked()
 	if _, ok := t.activeTokens[token]; !ok {
 		t.mu.Unlock()
-		return
+		return nil
 	}
+	abort := t.abort.Load()
 	t.exitCount++
 	delete(t.activeTokens, token)
 	var callback func()
@@ -506,6 +503,7 @@ func (t *runSQLTracker) exitToken(token uint64) {
 	if callback != nil {
 		go callback()
 	}
+	return abort
 }
 
 func (t *runSQLTracker) active() bool {
@@ -542,42 +540,41 @@ func (t *runSQLTracker) sealAndRunWhenDrained(fn func()) {
 	}
 	if len(t.activeTokens) == 0 {
 		t.mu.Unlock()
-		for _, cancel := range cancels {
-			cancel(nil)
-		}
 		go fn()
 		return
 	}
 	t.onDrained = fn
+	cause := t.abort.Load().cause()
 	t.mu.Unlock()
 	for _, cancel := range cancels {
-		cancel(nil)
+		cancel(cause)
 	}
 }
 
 func (t *runSQLTracker) sealAndCancelAllExcept(skipToken uint64) {
-	cancels := t.sealAndCollectCancelsExcept(skipToken)
+	cancels, cause := t.sealAndCollectCancelsExcept(skipToken, nil)
 	for _, cancel := range cancels {
-		cancel(nil)
+		cancel(cause)
 	}
 }
 
-// sealAndCollectCancelsExcept seals SQL admission and returns the cancellation
-// functions. The caller invokes them after releasing tc.mu.
-func (t *runSQLTracker) sealAndCollectCancelsExcept(skipToken uint64) []func(error) {
+// Publish the first fence and seal admission atomically with respect to exit.
+// Invoke the returned callbacks outside both the tracker and operator locks.
+func (t *runSQLTracker) sealAndCollectCancelsExcept(skipToken uint64, reason error) ([]func(error), error) {
 	t.mu.Lock()
 	t.sealed.Store(true)
+	if reason != nil && t.abort.Load() == nil {
+		t.abort.Store(&txnAbortError{err: reason})
+	}
+	cause := t.abort.Load().cause()
 	cancels := make([]func(error), 0, len(t.activeTokens))
 	for token, info := range t.activeTokens {
-		if token == skipToken {
-			continue
-		}
-		if info.cancel != nil {
+		if token != skipToken && info.cancel != nil {
 			cancels = append(cancels, info.cancel)
 		}
 	}
 	t.mu.Unlock()
-	return cancels
+	return cancels, cause
 }
 
 func (t *runSQLTracker) seal() {
@@ -609,10 +606,11 @@ func (t *runSQLTracker) cancelAllExcept(keepToken uint64, skipToken uint64) {
 		}
 		cancels = append(cancels, info.cancel)
 	}
+	cause := t.abort.Load().cause()
 	t.mu.Unlock()
 
 	for _, cancel := range cancels {
-		cancel(nil)
+		cancel(cause)
 	}
 }
 
@@ -806,7 +804,6 @@ func (tc *txnOperator) initProtectedFields(sealTerminalCall bool) {
 	tc.mu.flag = 0
 	tc.mu.abortErr = nil
 	tc.mu.locallyAborted = false
-	tc.abortErrAtomic.Store(nil)
 	tc.mu.txn = txn.TxnMeta{}
 	tc.mu.lastLockTableBindCheck = time.Time{}
 	tc.mu.lockTableBindChanged = false
@@ -2237,16 +2234,34 @@ func (tc *txnOperator) RollbackAfterRunningSQL(err error) {
 }
 
 func (tc *txnOperator) scheduleRollbackAfterRunningSQL(waitErr error) {
+	tc.scheduleRollback(waitErr, nil)
+}
+
+// Without a live token, only the idle generation that rejected this SQL may
+// be claimed. A public terminal owner already drains SQL and handles aborts.
+func (tc *txnOperator) scheduleRollback(waitErr error, rejected *txnAbortError) {
+	if rejected != nil && tc.terminalCall.Load() != uint32(txnTerminalCallIdle) {
+		return
+	}
 	tc.mu.Lock()
 	if tc.mu.closed || tc.mu.terminalAction != txnTerminalActionNone {
+		tc.mu.Unlock()
+		return
+	}
+	if rejected != nil && tc.reset.runSQLTracker.abort.Load() != rejected {
+		tc.mu.Unlock()
+		return
+	}
+	// Token holders may transfer ownership from a waiting terminal call.
+	// A tokenless rejection must win the idle gate itself.
+	claimed := tc.terminalCall.CompareAndSwap(uint32(txnTerminalCallIdle), uint32(txnTerminalCallSealed))
+	if rejected != nil && !claimed {
 		tc.mu.Unlock()
 		return
 	}
 	tc.mu.terminalAction = txnTerminalActionRollbackAfterRunningSQL
 	tc.mu.terminalOutcome = txnTerminalOutcomePending
 	tc.reset.commitErr = waitErr
-	// Keep an active waiter visible to RestartTxn until its final defer.
-	tc.terminalCall.CompareAndSwap(uint32(txnTerminalCallIdle), uint32(txnTerminalCallSealed))
 	tc.mu.Unlock()
 
 	tc.reset.runSQLTracker.sealAndRunWhenDrained(func() {
@@ -2364,25 +2379,56 @@ func (tc *txnOperator) EnterRunSqlWithTokenAndSQL(cancel context.CancelFunc, sql
 }
 
 func (tc *txnOperator) TryEnterRunSqlWithTokenAndSQL(cancel context.CancelFunc, sql string) (uint64, error) {
-	token := tc.reset.runSQLTracker.enterTokenWithSQL(cancel, sql)
-	if token == 0 {
-		if err := tc.abortErr(); err != nil {
-			return 0, err
-		}
-		return 0, moerr.NewTxnClosedNoCtx(nil)
+	var cancelCause context.CancelCauseFunc
+	if cancel != nil {
+		cancelCause = func(error) { cancel() }
 	}
-	return token, nil
+	return tc.TryEnterRunSqlWithTokenAndSQLCause(cancelCause, sql)
 }
 
 func (tc *txnOperator) TryEnterRunSqlWithTokenAndSQLCause(cancel context.CancelCauseFunc, sql string) (uint64, error) {
-	token := tc.reset.runSQLTracker.enterTokenWithSQLCause(cancel, sql)
-	if token == 0 {
-		if err := tc.abortErr(); err != nil {
-			return 0, err
-		}
+	return tc.tryEnterSQL(cancel, sql, false)
+}
+
+func (tc *txnOperator) tryEnterSQL(cancel context.CancelCauseFunc, sql string, rollbackOnFence bool) (uint64, error) {
+	token, abort := tc.reset.runSQLTracker.enterTokenWithSQLCause(cancel, sql)
+	if token != 0 {
+		return token, nil
+	}
+	if abort == nil {
 		return 0, moerr.NewTxnClosedNoCtx(nil)
 	}
-	return token, nil
+	if rollbackOnFence && moerr.MustRollbackTxn(abort.err) {
+		tc.scheduleRollback(abort.err, abort)
+	}
+	return 0, abort.err
+}
+
+// EnterExecutorSQL applies the internal executor's fatal-error policy even
+// when admission fails before the executor can install its statement defer.
+func EnterExecutorSQL(op TxnOperator, cancel context.CancelCauseFunc, sql string) (uint64, error) {
+	if tc, ok := op.(*txnOperator); ok {
+		return tc.tryEnterSQL(cancel, sql, true)
+	}
+	token, err := TryEnterRunSqlWithTokenAndSQLCause(op, cancel, sql)
+	if owner, ok := op.(DeferredTxnRollback); ok && moerr.MustRollbackTxn(err) {
+		owner.RollbackAfterRunningSQL(err)
+	}
+	return token, err
+}
+
+// ExitRunSQLWithCause observes a fence even if its callback is still pending
+// when the statement releases the last token.
+func ExitRunSQLWithCause(op TxnOperator, token uint64, rollbackOnFence bool) error {
+	if tc, ok := op.(*txnOperator); ok {
+		abort := tc.reset.runSQLTracker.exitToken(token)
+		if rollbackOnFence && abort != nil && moerr.MustRollbackTxn(abort.err) {
+			tc.scheduleRollback(abort.err, abort)
+		}
+		return abort.cause()
+	}
+	op.ExitRunSqlWithToken(token)
+	return nil
 }
 
 func (tc *txnOperator) ExitRunSqlWithToken(token uint64) {
@@ -2646,15 +2692,11 @@ func (tc *txnOperator) markAbortedIfGeneration(
 	tc.mu.locallyAborted = true
 	if tc.mu.abortErr == nil {
 		tc.mu.abortErr = reason
-		if reason != nil {
-			candidate := &txnAbortError{err: reason}
-			tc.abortErrAtomic.CompareAndSwap(nil, candidate)
-		}
 	}
-	cancels := tc.reset.runSQLTracker.sealAndCollectCancelsExcept(0)
+	cancels, cause := tc.reset.runSQLTracker.sealAndCollectCancelsExcept(0, tc.mu.abortErr)
 	tc.mu.Unlock()
 	for _, cancel := range cancels {
-		cancel(reason)
+		cancel(cause)
 	}
 	return true
 }
@@ -2671,11 +2713,7 @@ func (tc *txnOperator) abortErrLocked() error {
 }
 
 func (tc *txnOperator) abortErr() error {
-	observation := tc.abortErrAtomic.Load()
-	if observation == nil {
-		return nil
-	}
-	return observation.err
+	return tc.reset.runSQLTracker.abort.Load().cause()
 }
 
 func (tc *txnOperator) setWaitActive(v bool) {
