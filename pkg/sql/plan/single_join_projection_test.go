@@ -16,9 +16,9 @@ package plan
 
 import (
 	"fmt"
-	"slices"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
@@ -62,6 +62,7 @@ func TestSingleJoinUnmatchedRowIsNull(t *testing.T) {
 		// The second argument of a cast only gives a type, so its NULL proves nothing.
 		{"type argument in a key", "(select abs(r.r_regionkey) from tpch.region r where cast_strict(1, r.r_regionkey) = n.n_regionkey) as v", lifted},
 		{"type argument in a value", "(select cast_strict(7, r.r_regionkey) " + table, guarded},
+		{"CHAR result of IF", "(select if(abs(r.r_regionkey) > 0, cast('a' as char(3)), cast('b' as char(3))) " + table, guarded},
 		{"no condition", "(select coalesce(r.r_name, 'x') from tpch.region r) as v", lifted},
 		{"aggregate below", `(select abs(d.m) from (select r_name, min(r_regionkey) m, max(r_regionkey) k from tpch.region group by r_name) d
 			where abs(d.k) = n.n_regionkey) as v`, lifted},
@@ -111,7 +112,7 @@ func TestSingleJoinUnmatchedRowIsNull(t *testing.T) {
 				require.NotEqual(t, "case", value.GetF().Func.ObjName)
 				return
 			}
-			require.Equal(t, "case", value.GetF().Func.ObjName)
+			require.True(t, isGuardedValue(value), "the value is guarded")
 			require.False(t, value.Typ.NotNullable)
 			matched := value.GetF().Args[0].GetF()
 			require.Equal(t, "isnotnull", matched.Func.ObjName)
@@ -126,16 +127,18 @@ func TestSingleJoinUnmatchedRowIsNull(t *testing.T) {
 // known to make it NULL. The value stays below the join, or it would be wrong.
 // A value that could fail is computed above the join, where only matched rows
 // reach it: below it, it would also run for inner rows that no outer row selects.
+// A PROJECT kept below would also hide the scan from a runtime filter.
 func TestSingleJoinComputesValuesAboveTheJoin(t *testing.T) {
 	for _, test := range []struct {
 		name, value string
 		guarded     bool
 	}{
-		// CASE would turn the CHAR result into VARCHAR, so the interval is guarded.
+		// CASE would turn these CHAR results into VARCHAR: IF with a CHAR NULL guards
+		// the whole value, so no argument runs for an unmatched row.
 		{"CHAR date arithmetic", "date_add(cast('2024-01-01' as char(10)), interval abs(r.r_regionkey) day)", true},
 		{"CHAR date arithmetic, NULL-tolerant", "date_sub(cast('2024-01-01' as char(10)), interval coalesce(r.r_regionkey - 1, 1) day)", true},
-		// Nothing here can be guarded: it keeps its value for an unmatched row, as before.
-		{"CHAR result of IF", "if(abs(r.r_regionkey) > 0, cast('a' as char(3)), cast('b' as char(3)))", false},
+		{"CHAR date arithmetic, fallible interval", "date_add(cast('2024-01-01' as char(10)), interval abs(coalesce(r.r_regionkey, -9223372036854775807) - 1) day)", true},
+		{"CHAR result of IF", "if(abs(r.r_regionkey) > 0, cast('a' as char(3)), cast('b' as char(3)))", true},
 	} {
 		for _, op := range []string{"=", "<=>"} {
 			t.Run(test.name+" "+op, func(t *testing.T) {
@@ -146,21 +149,20 @@ func TestSingleJoinComputesValuesAboveTheJoin(t *testing.T) {
 				root := query.Nodes[query.Steps[len(query.Steps)-1]]
 				value := root.ProjectList[0]
 				require.NotNil(t, value.GetF(), "the value is computed below the join")
-				require.Equal(t, test.guarded, containsMatchGuard(value))
+				require.Equal(t, test.guarded, isGuardedValue(value), "the whole value is guarded")
+				require.Equal(t, int32(types.T_char), value.Typ.Id, "the guard keeps the CHAR type")
 			})
 		}
 	}
 }
 
-func containsMatchGuard(expr *plan.Expr) bool {
+func isGuardedValue(expr *plan.Expr) bool {
 	fn := expr.GetF()
 	if fn == nil {
 		return false
 	}
-	if fid, _ := function.DecodeOverloadID(fn.Func.GetObj()); fid == function.CASE && isMatchGuard(fn) {
-		return true
-	}
-	return slices.ContainsFunc(fn.Args, containsMatchGuard)
+	fid, _ := function.DecodeOverloadID(fn.Func.GetObj())
+	return (fid == function.CASE || fid == function.IFF) && isMatchGuard(fn)
 }
 
 // A right-sided SINGLE join has its children swapped when the last pass runs, so

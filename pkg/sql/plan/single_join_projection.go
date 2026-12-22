@@ -36,10 +36,9 @@ import (
 // expressions read, the computed join keys and, if there is no key, a TRUE that
 // marks a match.
 //
-// A value that no CASE can guard, such as a CHAR result of a function not known
-// to propagate NULL, is still computed above the join, unguarded: an unmatched
-// row then gets what it got before this rewrite, but no inner row that no outer
-// row selects is evaluated.
+// A value that can be guarded neither as a whole nor through an argument is still
+// computed above the join, unguarded: an unmatched row then gets what it got
+// before this rewrite, but no inner row that no outer row selects is evaluated.
 
 // singleJoinNulls describes the SINGLE joins whose NULL-extended side holds a node.
 type singleJoinNulls struct {
@@ -137,7 +136,7 @@ func nullPropagatesFromColumn(expr *plan.Expr) bool {
 			return !slices.ContainsFunc(impl.F.Args, func(arg *plan.Expr) bool {
 				return !nullPropagatesFromColumn(arg)
 			})
-		case function.CASE:
+		case function.CASE, function.IFF:
 			return isMatchGuard(impl.F)
 		}
 		return slices.ContainsFunc(nullPropagatingArgs(impl.F), nullPropagatesFromColumn)
@@ -145,7 +144,8 @@ func nullPropagatesFromColumn(expr *plan.Expr) bool {
 	return false
 }
 
-// isMatchGuard reports whether fn is CASE WHEN column IS NOT NULL THEN ... END.
+// isMatchGuard reports whether fn is CASE WHEN column IS NOT NULL THEN ... END, or
+// the same as IF(column IS NOT NULL, ..., NULL).
 func isMatchGuard(fn *plan.Function) bool {
 	if len(fn.Args) != 3 {
 		return false
@@ -314,7 +314,8 @@ func (builder *QueryBuilder) canGuard(expr *plan.Expr) bool {
 
 // nullUnlessMatched returns expr, or NULL if matched is false: CASE WHEN matched
 // THEN expr END. If CASE would change the type of expr, as it does for CHAR, it
-// guards an argument whose NULL makes expr NULL. It returns nil if there is none.
+// uses IF with a NULL of that type, and failing that guards an argument whose NULL
+// makes expr NULL. It returns nil if there is none.
 func (builder *QueryBuilder) nullUnlessMatched(expr, matched *plan.Expr) *plan.Expr {
 	guarded, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "case",
 		[]*plan.Expr{DeepCopyExpr(matched), DeepCopyExpr(expr), makePlan2NullConstExprWithType()})
@@ -322,6 +323,17 @@ func (builder *QueryBuilder) nullUnlessMatched(expr, matched *plan.Expr) *plan.E
 		guarded.Typ = expr.Typ
 		guarded.Typ.NotNullable = false
 		return guarded
+	}
+	// IF with a NULL of the same type keeps a type that CASE does not, such as CHAR.
+	nullType := expr.Typ
+	nullType.NotNullable = false
+	if missing, err := makePlan2CastExpr(builder.GetContext(), makePlan2NullConstExprWithType(), nullType); err == nil {
+		guarded, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "if",
+			[]*plan.Expr{DeepCopyExpr(matched), DeepCopyExpr(expr), missing})
+		if err == nil && sameValueType(guarded.Typ, expr.Typ) {
+			guarded.Typ = nullType
+			return guarded
+		}
 	}
 
 	fn := expr.GetF()
