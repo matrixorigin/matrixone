@@ -601,6 +601,14 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 	}
 
 	// Merge Run normally.
+	// Registered first, so that this wait comes after the cleanup below, which
+	// can still retire lazy branches.
+	var drains sync.WaitGroup
+	defer drains.Wait()
+	retireUnstarted := func(scope *Scope, cause error) error {
+		scope.drainCrossStepInputs(&drains, func() bool { return c.stepFailed.Load() })
+		return cleanScopeTreeWithStartFail(scope, cause, c.isPrepare)
+	}
 	var wg sync.WaitGroup
 	preScopeResultReceiveChan := make(chan scopeRunResult, len(s.PreScopes))
 	startedPreScopeCount := 0
@@ -639,7 +647,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 			// the unsubmitted scope through the ordinary start-failure cleanup so
 			// that receiver has a terminal signal to drain.
 			claimedPreScopes[i] = true
-			cause = cleanScopeTreeWithStartFail(scope, cause, c.isPrepare)
+			cause = retireUnstarted(scope, cause)
 			if completions != nil {
 				completions[i].finish(newScopeRunResult(cause, scope))
 			}
@@ -653,7 +661,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 		// Ordinary branches were initialized serially by Compile.Run. Repeating
 		// initialization here would rebuild DOP clones' filters concurrently.
 		if initErr := s.initLazyPreScope(scope, c); initErr != nil {
-			initErr = cleanScopeTreeWithStartFail(scope, initErr, c.isPrepare)
+			initErr = retireUnstarted(scope, initErr)
 			s.cancelMergeSiblingsOnError(initErr)
 			publishPreScopeResult(i, newScopeRunResult(initErr, scope))
 			return initErr
@@ -674,7 +682,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 					err = scope.RemoteRun(c)
 				default:
 					err = moerr.NewInternalErrorf(c.proc.Ctx, "unexpected scope Magic %d", scope.Magic)
-					err = cleanScopeTreeWithStartFail(scope, err, c.isPrepare)
+					err = retireUnstarted(scope, err)
 				}
 				if s.isBuildFailure(scope, err, c.addr) {
 					buildFailed.Store(true)
@@ -688,7 +696,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 		// build routine failed.
 		if submitPreScope != nil {
 			wg.Done() // this is necessary, because the submitPreScope may panic.
-			submitPreScope = cleanScopeTreeWithStartFail(scope, submitPreScope, c.isPrepare)
+			submitPreScope = retireUnstarted(scope, submitPreScope)
 			s.cancelMergeSiblingsOnError(submitPreScope)
 			publishPreScopeResult(i, newScopeRunResult(submitPreScope, scope))
 		}
@@ -699,12 +707,12 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 	if s.LazyPreScopes {
 		if len(s.PreScopes) < 2 || len(s.RemoteReceivRegInfos) != 0 {
 			err = moerr.NewInternalErrorNoCtx("invalid lazy union all scope topology")
-			err = cleanScopeTreeWithStartFail(s, err, c.isPrepare)
+			err = retireUnstarted(s, err)
 			return err
 		}
 		clearStarter, deferFirst, installErr := installSequentialBranchStarter(s.RootOp, startPreScope, waitPreScope)
 		if installErr != nil {
-			installErr = cleanScopeTreeWithStartFail(s, installErr, c.isPrepare)
+			installErr = retireUnstarted(s, installErr)
 			return installErr
 		}
 		defer clearStarter()
@@ -716,7 +724,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 			for i := range claimedPreScopes {
 				if !claimedPreScopes[i] {
 					claimedPreScopes[i] = true
-					cleanupErr := cleanScopeTreeWithStartFail(s.PreScopes[i], cause, c.isPrepare)
+					cleanupErr := retireUnstarted(s.PreScopes[i], cause)
 					if err == nil && cleanupErr != nil && !process.IsPipelineCancellationError(cleanupErr) {
 						err = cleanupErr
 					}
@@ -906,6 +914,69 @@ func cleanScopeTreeWithStartFail(sp *Scope, fail error, isPrepare bool) error {
 	p := pipeline.New(0, nil, sp.RootOp)
 	p.Cleanup(sp.Proc, fail != nil, isPrepare, fail)
 	return fail
+}
+
+// crossStepDrainCheckInterval is how often a drain looks for a failed query.
+const crossStepDrainCheckInterval = time.Second
+
+// drainCrossStepInputs receives and drops what other steps of the query send to
+// a scope tree that was never submitted, until they end. A sender in another
+// step does not see that this tree was canceled and would block for good on a
+// full edge. Aborting the edge instead is not an option: a step that sends to
+// all its readers stops for all of them when one aborts.
+//
+// It must be called before the tree is cleaned. The senders can depend on
+// scopes that start later, so the drain runs beside the caller, which waits for
+// drains once its own work is done.
+func (s *Scope) drainCrossStepInputs(drains *sync.WaitGroup, stepFailed func() bool) {
+	inputs := s.crossStepInputs(nil)
+	if len(inputs) == 0 {
+		return
+	}
+	proc := s.Proc
+	receiver := process.InitPipelineSignalReceiverFromProcess(proc, inputs)
+	drains.Add(1)
+	go func() {
+		defer drains.Done()
+		// A sender can run for any time. Only one that failed, such as by a
+		// panic, may leave its edge open.
+		for !receiver.WaitingEndWithTimeout(crossStepDrainCheckInterval) {
+			if stepFailed() || proc.GetQueryContextError() != nil {
+				return
+			}
+		}
+	}()
+}
+
+// crossStepInputs appends the edges on which other steps send to the scope
+// tree. A reader of a materialized source has such an edge too, but nothing is
+// sent on it: its Merge releases the source instead.
+func (s *Scope) crossStepInputs(inputs []*process.WaitRegister) []*process.WaitRegister {
+	if s == nil {
+		return inputs
+	}
+	for _, pre := range s.PreScopes {
+		inputs = pre.crossStepInputs(inputs)
+	}
+	if s.Proc == nil {
+		return inputs
+	}
+	materialized := false
+	_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
+		if m, ok := op.(*merge.Merge); ok && m.MaterializedSource != nil {
+			materialized = true
+		}
+		return nil
+	})
+	if materialized {
+		return inputs
+	}
+	for _, reg := range s.Proc.Reg.MergeReceivers {
+		if reg != nil && reg.CrossStep {
+			inputs = append(inputs, reg)
+		}
+	}
+	return inputs
 }
 
 // An owned local exchange sits immediately below its Dispatch. Resolve its

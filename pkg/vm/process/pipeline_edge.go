@@ -55,6 +55,12 @@ type PipelineEdge struct {
 	// not a data signal property.
 	OrderedStream bool
 
+	// CrossStep marks an edge between two steps of a query, such as from a
+	// recursive CTE to one of its readers. Canceling the reader's scope does not
+	// reach the sender, so the reader has to receive until the sender ends. Like
+	// OrderedStream it is topology metadata.
+	CrossStep bool
+
 	// --- terminal state ---
 	done chan struct{}
 	abrt chan struct{}
@@ -123,6 +129,7 @@ done:
 	e.Ch2 = make(chan PipelineSignal, channelBufferSize)
 	e.NilBatchCnt = nilBatchCnt
 	e.OrderedStream = false
+	e.CrossStep = false
 	e.resetCapacityNotification()
 	e.resetTerminalStateLocked()
 }

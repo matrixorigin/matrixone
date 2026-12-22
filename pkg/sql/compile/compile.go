@@ -1118,6 +1118,8 @@ func (c *Compile) runOnce() (quiesced bool, err error) {
 		}
 	}
 
+	c.stepFailed.Store(false)
+
 	// Publish every dispatch receiver that will execute on this CN before any
 	// scope goroutine starts. Remote consumers can otherwise notify while a
 	// local source is still blocked before vm.Prepare reaches its Dispatch.
@@ -1182,6 +1184,7 @@ func (c *Compile) runOnce() (quiesced bool, err error) {
 			// cancel this query if the first error occurs.
 			if e != nil && resultToThrowOut.err == nil {
 
+				c.stepFailed.Store(true)
 				// cancel all scope tree.
 				for j := range c.scopes {
 					if c.scopes[j].Proc != nil {
@@ -1651,6 +1654,7 @@ func (c *Compile) compileSinkScan(qry *plan.Query, nodeId int32) error {
 			} else {
 				edge = process.NewPipelineEdge(1, 0)
 			}
+			edge.CrossStep = true
 			c.appendStepRegs(s, nodeId, edge)
 			if n.NodeType == plan.Node_SINK_SCAN && len(n.SourceStep) == 1 &&
 				c.isMaterializedCTEStep(qry, s) {
