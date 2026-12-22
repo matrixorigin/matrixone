@@ -8,12 +8,19 @@ select nextval('rn');
 create sequence rn_first as bigint increment by 1 start with 1 no cycle;
 set autocommit = 0;
 alter table rn_first rename to rn_first_new;
+-- @regex("^not supported: ALTER TABLE RENAME in an active transaction$", true)
 not supported: ALTER TABLE RENAME in an active transaction
 select nextval('rn_first');
 ➤ nextval(rn_first)[12,65535,0]  𝄀
 1
 rollback;
 set autocommit = 1;
+create temporary table rn_first (id int);
+set autocommit = 0;
+alter table rn_first rename to shadow_new;
+rollback;
+set autocommit = 1;
+drop temporary table rn_first;
 drop database if exists issue34973_prepare_a;
 drop database if exists issue34973_prepare_b;
 create database issue34973_prepare_a;
@@ -24,8 +31,8 @@ prepare prepared_sequence_rename from 'alter table prepared_name rename to prepa
 use issue34973_prepare_b;
 create table prepared_name (id int);
 set autocommit = 0;
--- @regex("^not supported: ALTER TABLE RENAME in an active transaction$", true)
 execute prepared_sequence_rename;
+-- @regex("^not supported: ALTER TABLE RENAME in an active transaction$", true)
 not supported: ALTER TABLE RENAME in an active transaction
 rollback;
 set autocommit = 1;
@@ -48,6 +55,17 @@ use issue34973_prepare_a;
 select * from prepared_ordinary_new;
 id
 drop table prepared_ordinary_new;
+use issue34973_prepare_b;
+prepare qualified_rename from 'alter table issue34973_prepare_a.prepared_name rename to qualified_new';
+begin;
+execute qualified_rename;
+not supported: ALTER TABLE RENAME in an active transaction
+rollback;
+deallocate prepare qualified_rename;
+begin;
+execute missing_stmt;
+invalid state prepared statement 'missing_stmt' does not exist
+rollback;
 drop database issue34973_prepare_a;
 drop database issue34973_prepare_b;
 use issue34973_seq_rename;

@@ -5520,7 +5520,7 @@ func authenticateCanExecuteStatementAndPlan(reqCtx context.Context, ses *Session
 	return stats, nil
 }
 
-func bindSessionDatabaseForStatement(ses FeSession, defaultDatabase string) func() {
+func bindSessionDatabaseForStatement(ses *Session, defaultDatabase string) func() {
 	if defaultDatabase == "" || defaultDatabase == ses.GetDatabaseName() {
 		return func() {}
 	}
@@ -5528,9 +5528,10 @@ func bindSessionDatabaseForStatement(ses FeSession, defaultDatabase string) func
 	compilerCtx := ses.GetTxnCompileCtx()
 	currentCompilerDatabase := compilerCtx.GetDatabase()
 	ses.SetDatabaseName(defaultDatabase)
-	compilerCtx.SetDatabase(defaultDatabase)
 	return func() {
 		ses.SetDatabaseName(currentDatabase)
+		// Replanning can bind the compiler to a prepared statement's database
+		// independently of the active session database.
 		compilerCtx.SetDatabase(currentCompilerDatabase)
 	}
 }
@@ -6275,9 +6276,8 @@ func executeStmtWithWorkspace(ses FeSession,
 		return err
 	}
 
-	// Read autocommit before transaction admission. With autocommit disabled,
-	// the first statement creates the transaction below, so it has no active
-	// transaction yet at the admission point.
+	//in session migration, the txn forced to be autocommit.
+	//then the txn can be committed.
 	if execCtx.inMigration {
 		autocommit = true
 	} else {
@@ -6287,18 +6287,6 @@ func executeStmtWithWorkspace(ses FeSession,
 		}
 	}
 
-	if ses.GetTxnHandler().InActiveTxn() || !autocommit {
-		restoreDatabase := bindSessionDatabaseForStatement(ses, effectiveDefaultDatabase)
-		err = canExecuteStatementInUncommittedTransaction(execCtx.reqCtx, ses, effectiveStmt)
-		restoreDatabase()
-		if err != nil {
-			logStatementStatus(execCtx.reqCtx, ses, effectiveStmt, fail, err)
-			return err
-		}
-	}
-
-	//in session migration, the txn forced to be autocommit.
-	//then the txn can be committed.
 	execCtx.txnOpt.autoCommit = autocommit
 	err = ses.GetTxnHandler().Create(execCtx)
 	if err != nil {
@@ -6327,6 +6315,15 @@ func executeStmtWithWorkspace(ses FeSession,
 	err = disttae.CheckTxnIsValid(txnOp)
 	if err != nil {
 		return err
+	}
+	// The first rename with autocommit off needs the new transaction's
+	// snapshot and session temporary aliases. Active transactions were
+	// already checked in doComQuery before entering the workspace.
+	if rename, ok := effectiveStmt.(*tree.AlterTable); ok && !autocommit &&
+		!execCtx.txnOpt.activeTxnAtStart {
+		if err = checkSequenceRename(execCtx.reqCtx, ses, rename, effectiveDefaultDatabase); err != nil {
+			return err
+		}
 	}
 	// A statement that started without an active transaction could only run
 	// the name check at the earlier admission point. Resolve existing target
@@ -7423,15 +7420,17 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 			                     <- has active transaction
 		*/
 		if ses.GetTxnHandler().InActiveTxn() {
-			restoreDatabase := bindSessionDatabaseForStatement(
-				ses, execCtx.effectiveTxnDefaultDatabase,
-			)
-			err = canExecuteStatementInUncommittedTransaction(
-				execCtx.reqCtx, ses, execCtx.effectiveTxnStatement,
-			)
-			restoreDatabase()
+			if resolveErr != nil {
+				logStatementStatus(execCtx.reqCtx, ses, stmt, fail, resolveErr)
+				return resolveErr
+			}
+			if alter, ok := effectiveStmt.(*tree.AlterTable); ok {
+				err = checkSequenceRename(execCtx.reqCtx, ses, alter, effectiveDefaultDatabase)
+			} else {
+				err = canExecuteStatementInUncommittedTransaction(execCtx.reqCtx, ses, effectiveStmt)
+			}
 			if err != nil {
-				logStatementStatus(execCtx.reqCtx, ses, execCtx.effectiveTxnStatement, fail, err)
+				logStatementStatus(execCtx.reqCtx, ses, stmt, fail, err)
 				return err
 			}
 		}

@@ -17,6 +17,12 @@ set autocommit = 1;
 
 -- Prepared statements must use the database captured at PREPARE time, not the
 -- database active when EXECUTE starts.
+create temporary table rn_first (id int);
+set autocommit = 0;
+alter table rn_first rename to shadow_new;
+rollback;
+set autocommit = 1;
+drop temporary table rn_first;
 drop database if exists issue34973_prepare_a;
 drop database if exists issue34973_prepare_b;
 create database issue34973_prepare_a;
@@ -48,6 +54,15 @@ deallocate prepare prepared_ordinary_rename;
 use issue34973_prepare_a;
 select * from prepared_ordinary_new;
 drop table prepared_ordinary_new;
+use issue34973_prepare_b;
+prepare qualified_rename from 'alter table issue34973_prepare_a.prepared_name rename to qualified_new';
+begin;
+execute qualified_rename;
+rollback;
+deallocate prepare qualified_rename;
+begin;
+execute missing_stmt;
+rollback;
 drop database issue34973_prepare_a;
 drop database issue34973_prepare_b;
 use issue34973_seq_rename;
