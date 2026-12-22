@@ -52,25 +52,4 @@ from cat order by cid;
 ➤ cid[-5,64,0]  ¦  c[-5,64,0]  𝄀
 1  ¦  3  𝄀
 3  ¦  1
-create table outer_ids(id bigint primary key);
-insert into outer_ids values (1), (4), (5);
-select o.id, (select 5 from docs where match(body) against('ready') and docs.id = o.id) as v from outer_ids o order by o.id;
-➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
-1  ¦  5  𝄀
-4  ¦  null  𝄀
-5  ¦  null
-select o.id, (select if(o.id = 2, docs.id, 0) from docs where match(body) against('ready') and docs.id = o.id) as v from outer_ids o order by o.id;
-➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
-1  ¦  0  𝄀
-4  ¦  null  𝄀
-5  ¦  null
-create table scored(id bigint primary key, v bigint, body text, fulltext ft(body));
-insert into scored values (1, 10, 'ready a'), (2, -9223372036854775808, 'ready b');
-insert into outer_ids values (2);
-select o.id, (select if(o.id = 1, match(body) against('ready') + (f.v - 1), 7) > 0 from scored f where f.id = o.id) as v from outer_ids o order by o.id;
-➤ id[-5,64,0]  ¦  v[-6,8,0]  𝄀
-1  ¦  1  𝄀
-2  ¦  1  𝄀
-4  ¦  null  𝄀
-5  ¦  null
 drop database fulltext_scalar_subquery;

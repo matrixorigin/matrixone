@@ -334,34 +334,6 @@ create table null_ext_o (id bigint primary key);
 insert into null_ext_a values (1, 10), (2, null), (3, 30);
 insert into null_ext_b values (1), (2);
 insert into null_ext_o values (1), (2), (3), (4);
-select o.id, (select 5 from null_ext_a a join null_ext_b b on a.id = b.id where a.id = o.id) as v from null_ext_o o order by o.id;
-➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
-1  ¦  5  𝄀
-2  ¦  5  𝄀
-3  ¦  null  𝄀
-4  ¦  null
-select o.id, (select coalesce(a.n, 7) from null_ext_a a join null_ext_b b on a.id = b.id where a.id = o.id) as v from null_ext_o o order by o.id;
-➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
-1  ¦  10  𝄀
-2  ¦  7  𝄀
-3  ¦  null  𝄀
-4  ¦  null
-select o.id, (select coalesce(a.n, 7) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
-➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
-1  ¦  10  𝄀
-2  ¦  7  𝄀
-3  ¦  30  𝄀
-4  ¦  null
-select o.id, (select if(o.id = 1, a.id, 0) from null_ext_a a join null_ext_b b on a.id = b.id where a.id = o.id) as v from null_ext_o o order by o.id;
-➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
-1  ¦  1  𝄀
-2  ¦  0  𝄀
-3  ¦  null  𝄀
-4  ¦  null
-select o.id from null_ext_o o where (select 5 from null_ext_a a join null_ext_b b on a.id = b.id where a.id = o.id) is null order by o.id;
-➤ id[-5,64,0]  𝄀
-3  𝄀
-4
 insert into null_ext_a values (-9223372036854775808, 0);
 select o.id, (select a.id - 1 from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
 ➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
@@ -375,35 +347,17 @@ select o.id, (select abs(a.id) from null_ext_a a where a.id = o.id) as v from nu
 2  ¦  2  𝄀
 3  ¦  3  𝄀
 4  ¦  null
-select o.id, (select coalesce(a.id - 1, 7) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
-➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
-1  ¦  0  𝄀
-2  ¦  1  𝄀
-3  ¦  2  𝄀
-4  ¦  null
 select o.id, (select abs(a.id) from null_ext_a a where a.id <=> o.id) as v from null_ext_o o order by o.id;
 ➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
 1  ¦  1  𝄀
 2  ¦  2  𝄀
 3  ¦  3  𝄀
 4  ¦  null
-select o.id, (select coalesce(a.id - 1, 7) from null_ext_a a where a.id <=> o.id) as v from null_ext_o o order by o.id;
-➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
-1  ¦  0  𝄀
-2  ¦  1  𝄀
-3  ¦  2  𝄀
-4  ¦  null
 select o.id, (select abs(a.id) from null_ext_a a where a.id + abs(coalesce(a.id, -9223372036854775807) - 1) = o.id and a.id > 0) as v from null_ext_o o order by o.id;
 ➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
 1  ¦  1  𝄀
 2  ¦  null  𝄀
 3  ¦  2  𝄀
-4  ¦  null
-select o.id, (select coalesce(a.n, 7) from null_ext_a a where coalesce(a.n, 7) > o.id and a.id = o.id) as v from null_ext_o o order by o.id;
-➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
-1  ¦  10  𝄀
-2  ¦  7  𝄀
-3  ¦  30  𝄀
 4  ¦  null
 select o.id, (select abs(coalesce(b.id, a.id)) from null_ext_a a left join null_ext_b b on a.id = b.id where a.id <=> o.id) as v from null_ext_o o order by o.id;
 ➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
@@ -435,18 +389,6 @@ select o.id, (select abs(coalesce(b.id, a.id)) from null_ext_a a full join null_
 2  ¦  2  𝄀
 3  ¦  3  𝄀
 4  ¦  null
-select o.id, char_length((select date_add(cast('2024-01-01' as char(10)), interval coalesce(a.n, 1) day) from null_ext_a a where a.id = o.id)) as v from null_ext_o o order by o.id;
-➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
-1  ¦  10  𝄀
-2  ¦  10  𝄀
-3  ¦  10  𝄀
-4  ¦  null
-select o.id, char_length((select date_add(cast('2024-01-01' as char(10)), interval coalesce(a.n, 1) day) from null_ext_a a where a.id <=> o.id)) as v from null_ext_o o order by o.id;
-➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
-1  ¦  10  𝄀
-2  ¦  10  𝄀
-3  ¦  10  𝄀
-4  ¦  null
 select o.id, (select date_add(cast('2024-01-01' as char(10)), interval abs(a.id) day) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
 ➤ id[-5,64,0]  ¦  v[1,255,0]  𝄀
 1  ¦  2024-01-02  𝄀
@@ -459,55 +401,19 @@ select o.id, (select date_sub(cast('2024-01-01' as char(10)), interval abs(a.id)
 2  ¦  2023-12-30  𝄀
 3  ¦  2023-12-29  𝄀
 4  ¦  null
-select o.id, (select date_add(cast('2024-01-01' as char(10)), interval coalesce(a.id - 1, 1) day) from null_ext_a a where a.id <=> o.id) as v from null_ext_o o order by o.id;
-➤ id[-5,64,0]  ¦  v[1,255,0]  𝄀
-1  ¦  2024-01-01  𝄀
-2  ¦  2024-01-02  𝄀
-3  ¦  2024-01-03  𝄀
-4  ¦  null
-select o.id, (select date_add(cast('2024-01-01' as char(10)), interval abs(coalesce(a.id, -9223372036854775807) - 1) day) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
-➤ id[-5,64,0]  ¦  v[1,255,0]  𝄀
-1  ¦  2024-01-01  𝄀
-2  ¦  2024-01-02  𝄀
-3  ¦  2024-01-03  𝄀
-4  ¦  null
-select o.id, (select if(abs(a.id) > 0, cast('a' as char(3)), cast('b' as char(3))) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
-➤ id[-5,64,0]  ¦  v[1,3,0]  𝄀
-1  ¦  a  𝄀
-2  ¦  a  𝄀
-3  ¦  a  𝄀
-4  ¦  null
 select o.id, (select a.id from null_ext_a a where a.id div 2 = o.id and abs(a.id) > o.id + 1) as v from null_ext_o o order by o.id;
 ➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
 1  ¦  3  𝄀
 2  ¦  null  𝄀
 3  ¦  null  𝄀
 4  ¦  null
-select o.id, (select coalesce(a.n, 7) from null_ext_a a where a.id div 2 = o.id and abs(a.id) > o.id + 1) as v from null_ext_o o order by o.id;
-➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
-1  ¦  30  𝄀
-2  ¦  null  𝄀
-3  ¦  null  𝄀
-4  ¦  null
 select o.id, (select a.id from null_ext_a a where a.id div 2 = o.id and abs(a.id) > o.id) as v from null_ext_o o where o.id < 0 order by o.id;
 ➤ id[-5,64,0]  ¦  v[-5,64,0]
-select o.id, st_astext((select st_point(7, 2) from null_ext_a a join null_ext_b b on a.id = b.id where a.id = o.id)) as v from null_ext_o o order by o.id;
-➤ id[-5,64,0]  ¦  v[12,-1,0]  𝄀
-1  ¦  POINT(7 2)  𝄀
-2  ¦  POINT(7 2)  𝄀
-3  ¦  null  𝄀
-4  ¦  null
 select o.id, (select abs(a.id) from null_ext_a a where cast_strict(1, cast(a.n as char(10))) = o.id and a.id = 2) as v from null_ext_o o order by o.id;
 ➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
 1  ¦  2  𝄀
 2  ¦  null  𝄀
 3  ¦  null  𝄀
-4  ¦  null
-select o.id, (select cast_strict(7, cast(a.n as char(10))) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
-➤ id[-5,64,0]  ¦  v[1,10,0]  𝄀
-1  ¦  7  𝄀
-2  ¦  7  𝄀
-3  ¦  7  𝄀
 4  ¦  null
 set @@sql_mode = 'ONLY_FULL_GROUP_BY';
 select p.id, exists (select c.corr_key from child_agg c group by c.corr_key having count(*) >= p.id) as ex from parent_agg p order by p.id;

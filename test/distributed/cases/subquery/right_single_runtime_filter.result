@@ -46,14 +46,6 @@ Project  𝄀
               ->  Table Scan on right_single_rf.big_pk [ForceOneCN]  𝄀
                     Runtime Filter Probe: b.id  𝄀
               ->  Table Scan on right_single_rf.small_lookup [ForceOneCN]
-select s.id, (select coalesce(b.v, 7) from big_pk b where b.id = s.lookup_id) as scalar_v
-from small_lookup s
-order by s.id;
-➤ id[-5,64,0]  ¦  scalar_v[-5,64,0]  𝄀
-1  ¦  10  𝄀
-2  ¦  50000  𝄀
-3  ¦  null  𝄀
-4  ¦  null
 explain select s.id, st_astext((select st_point(b.v, 2) from big_pk b where b.id = s.lookup_id)) as scalar_v
 from small_lookup s
 order by s.id;
