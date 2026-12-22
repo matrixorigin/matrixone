@@ -51,6 +51,9 @@ type MockCompilerContext struct {
 	// ctx default: nil
 	ctx context.Context
 
+	// defaultDatabase is nil unless a test overrides the default "tpch".
+	defaultDatabase *string
+
 	// Add function fields for test overrides
 	GetAccountNameFunc       func() string
 	GetAccountIdFunc         func() (uint32, error)
@@ -1842,7 +1845,14 @@ func (m *MockCompilerContext) GetDatabaseCreateSql(dbName string, snapshot *Snap
 }
 
 func (m *MockCompilerContext) DefaultDatabase() string {
+	if m.defaultDatabase != nil {
+		return *m.defaultDatabase
+	}
 	return "tpch"
+}
+
+func (m *MockCompilerContext) SetDefaultDatabase(database string) {
+	m.defaultDatabase = &database
 }
 
 func (m *MockCompilerContext) GetRootSql() string {
