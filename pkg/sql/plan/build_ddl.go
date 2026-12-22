@@ -9574,9 +9574,15 @@ func BindForwardForeignKey(ctx context.Context, constraintName string,
 	for i, def := range fkDefs {
 		fkData.ColsReferred.Cols[i] = def.ReferCol
 	}
+	// Validate with normalized parent identity while retaining display spelling; Def remains shared for the selected IDs/index.
+	validationData := fkData
+	validationData.ColsReferred = &plan.FkColName{Cols: make([]string, len(fkDefs))}
+	for i, def := range fkDefs {
+		validationData.ColsReferred.Cols[i] = strings.ToLower(def.ReferCol)
+	}
 
 	// 3. check fk valid or not
-	if err := checkForeignKeyColumns(ctx, &fkData, parentTableDef); err != nil {
+	if err := checkForeignKeyColumns(ctx, &validationData, parentTableDef); err != nil {
 		return nil, err
 	}
 	// #30282 forward-binding parity: an unresolved declaration admitted under

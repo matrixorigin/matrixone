@@ -137,6 +137,55 @@ select * from fw_lower order by id;
 drop table fw_upper;
 drop table fw_lower;
 drop table fw_parent;
+create table rp_parent(id int primary key, MiX int unique);
+create table rp_child(id int primary key, pid int,
+constraint fk_rp foreign key(pid) references rp_parent(MiX));
+alter table rp_parent rename column MiX to MIX, algorithm=inplace;
+set foreign_key_checks=0;
+drop table rp_parent;
+set foreign_key_checks=1;
+create table rp_parent(id int primary key, MIX int unique);
+select constraint_name,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_rp';
+➤ constraint_name[12,5000,0]  ¦  column_name[12,256,0]  ¦  refer_column_name[12,256,0]  𝄀
+fk_rp  ¦  pid  ¦  MIX
+show create table rp_child;
+➤ Table[12,8,0]  ¦  Create Table[12,208,0]  𝄀
+rp_child  ¦  CREATE TABLE `rp_child` (
+  `id` int NOT NULL,
+  `pid` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `fk_rp` FOREIGN KEY (`pid`) REFERENCES `rp_parent` (`MIX`) ON DELETE NO ACTION ON UPDATE NO ACTION
+)
+insert into rp_parent values(1,10),(2,20);
+insert into rp_child values(1,10);
+insert into rp_child values(2,999);
+Cannot add or update a child row: a foreign key constraint fails
+delete from rp_parent where id=1;
+Cannot delete or update a parent row: a foreign key constraint fails
+alter table rp_parent rename column MIX to mix, algorithm=inplace;
+set foreign_key_checks=0;
+drop table rp_parent;
+set foreign_key_checks=1;
+create table rp_parent(id int primary key, mix int unique);
+select constraint_name,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_rp';
+➤ constraint_name[12,5000,0]  ¦  column_name[12,256,0]  ¦  refer_column_name[12,256,0]  𝄀
+fk_rp  ¦  pid  ¦  mix
+insert into rp_parent values(1,10),(2,20);
+insert into rp_child values(3,20);
+insert into rp_child values(4,999);
+Cannot add or update a child row: a foreign key constraint fails
+delete from rp_parent where id=2;
+Cannot delete or update a parent row: a foreign key constraint fails
+select * from rp_child order by id;
+➤ id[4,32,0]  ¦  pid[4,32,0]  𝄀
+1  ¦  10  𝄀
+3  ¦  20
+drop table rp_child;
+drop table rp_parent;
 create table rb_p(id int primary key, V int unique);
 create table rb_c(id int primary key, V int, orphan int,
 constraint fk_rb_keep foreign key(V) references rb_p(V));

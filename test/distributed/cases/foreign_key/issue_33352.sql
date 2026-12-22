@@ -113,6 +113,43 @@ drop table fw_upper;
 drop table fw_lower;
 drop table fw_parent;
 
+-- Case-only parent renames survive DROP and recreation with incoming references.
+create table rp_parent(id int primary key, MiX int unique);
+create table rp_child(id int primary key, pid int,
+    constraint fk_rp foreign key(pid) references rp_parent(MiX));
+alter table rp_parent rename column MiX to MIX, algorithm=inplace;
+set foreign_key_checks=0;
+drop table rp_parent;
+set foreign_key_checks=1;
+create table rp_parent(id int primary key, MIX int unique);
+select constraint_name,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_rp';
+show create table rp_child;
+insert into rp_parent values(1,10),(2,20);
+insert into rp_child values(1,10);
+--ERROR 1452 (23000): Cannot add or update a child row: a foreign key constraint fails
+insert into rp_child values(2,999);
+--ERROR 1451 (23000): Cannot delete or update a parent row: a foreign key constraint fails
+delete from rp_parent where id=1;
+alter table rp_parent rename column MIX to mix, algorithm=inplace;
+set foreign_key_checks=0;
+drop table rp_parent;
+set foreign_key_checks=1;
+create table rp_parent(id int primary key, mix int unique);
+select constraint_name,column_name,refer_column_name
+from mo_catalog.mo_foreign_keys
+where db_name='issue_33352' and constraint_name='fk_rp';
+insert into rp_parent values(1,10),(2,20);
+insert into rp_child values(3,20);
+--ERROR 1452 (23000): Cannot add or update a child row: a foreign key constraint fails
+insert into rp_child values(4,999);
+--ERROR 1451 (23000): Cannot delete or update a parent row: a foreign key constraint fails
+delete from rp_parent where id=2;
+select * from rp_child order by id;
+drop table rp_child;
+drop table rp_parent;
+
 -- A failed COPY rolls back the rename, the new constraint, and prior FK metadata.
 create table rb_p(id int primary key, V int unique);
 create table rb_c(id int primary key, V int, orphan int,
