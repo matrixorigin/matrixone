@@ -112,6 +112,24 @@ SELECT DEFAULT(expr_col) FROM t_def_func;
 SELECT DEFAULT(ts_expr_col) FROM t_def_func;
 SELECT DEFAULT(ts_col), DEFAULT(ts_nn_col) FROM t_def_func LIMIT 1;
 
+# PRIMARY KEY makes each part non-nullable before generated expressions bind.
+--error 1364
+CREATE TABLE t_gen_pk (a INT, g INT GENERATED ALWAYS AS (DEFAULT(a)) STORED, PRIMARY KEY (a));
+--error 1364
+CREATE TABLE t_gen_pk_pair (a INT, b INT, g INT GENERATED ALWAYS AS (DEFAULT(a)) STORED, PRIMARY KEY (a,b));
+CREATE TABLE t_gen_pk_defaults (a INT AUTO_INCREMENT, b INT DEFAULT 7, c INT,
+    ga INT AS (DEFAULT(a)) STORED, gb INT AS (DEFAULT(b)) STORED, gc INT AS (DEFAULT(c)) STORED, PRIMARY KEY (a,b));
+INSERT INTO t_gen_pk_defaults (a,b,c) VALUES (9,2,3);
+SELECT a,b,c,ga,gb,gc,DEFAULT(a),DEFAULT(b),DEFAULT(c) FROM t_gen_pk_defaults;
+DROP TABLE t_gen_pk_defaults;
+
+CREATE TABLE t_gen_pk_alter (a INT, b INT, g INT AS (DEFAULT(b)) STORED);
+INSERT INTO t_gen_pk_alter (a,b) VALUES (1,2);
+--error 1364
+ALTER TABLE t_gen_pk_alter ADD PRIMARY KEY (a,b);
+SELECT a,b,g,DEFAULT(b) FROM t_gen_pk_alter;
+DROP TABLE t_gen_pk_alter;
+
 # Generated column referencing DEFAULT(col) and rebinding/recomputing STORED rows on ALTER TABLE
 CREATE TABLE t_gen_def (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (a + DEFAULT(a)) STORED, INDEX idx_g (g));
 INSERT INTO t_gen_def (a) VALUES (1);

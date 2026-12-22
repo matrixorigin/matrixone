@@ -394,8 +394,7 @@ func buildColumnAndConstraint(
 	if targetTableDef.Pkey != nil {
 		for _, partCol := range targetTableDef.Pkey.Names {
 			if partCol == newColName {
-				newCol.Default.NullAbility = false
-				newCol.NotNull = true
+				markPrimaryKeyNotNull(newCol)
 				break
 			}
 		}

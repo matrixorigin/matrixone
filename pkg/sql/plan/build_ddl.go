@@ -3892,6 +3892,13 @@ func createsExternalTable(stmt *tree.CreateTable) bool {
 		stmt.DataStreamParam != nil || stmt.ForeignParam != nil || stmt.KafkaParam != nil
 }
 
+// PRIMARY KEY implies NOT NULL for each part, including columns without
+// an explicit NOT NULL attribute. DEFAULT(col) reads the Default metadata.
+func markPrimaryKeyNotNull(col *ColDef) {
+	col.NotNull = true
+	col.Default.NullAbility = false
+}
+
 func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *plan.CreateTable, asSelectCols []*ColDef, isPrepareStmt bool) error {
 	columnLimit := TableColumnCountLimit
 	columnLimit = max(columnLimit, defines.AlterCopyColumnLimit(ctx.GetContext(), createTable.Database, string(stmt.Table.ObjectName)))
@@ -4510,6 +4517,26 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		return err
 	}
 
+	if stmt.IsAsSelect {
+		// Explicit CTAS columns can replace SELECT slots. Register them
+		// before resolving key names, but remap expressions after binding.
+		for _, col := range asSelectCols {
+			if err := validateCreateColumnName(ctx.GetContext(), col.Name, col.GetOriginCaseName()); err != nil {
+				return err
+			}
+			colMap[col.Name] = col
+			createTable.TableDef.Cols = append(createTable.TableDef.Cols, col)
+		}
+	}
+
+	// Generated expressions can fold DEFAULT(col) to a constant. Apply the
+	// key constraint before that happens, even for forward references.
+	for _, name := range primaryKeys {
+		if col := colMap[name]; col != nil {
+			markPrimaryKeyNotNull(col)
+		}
+	}
+
 	for _, pg := range pendingGenCols {
 		var boundGenCol *plan.GeneratedCol
 		var err error
@@ -4543,14 +4570,6 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	}
 
 	if stmt.IsAsSelect {
-		// add as select cols
-		for _, col := range asSelectCols {
-			if err := validateCreateColumnName(ctx.GetContext(), col.Name, col.GetOriginCaseName()); err != nil {
-				return err
-			}
-			colMap[col.Name] = col
-			createTable.TableDef.Cols = append(createTable.TableDef.Cols, col)
-		}
 		remapCTASColumnExprsToTableOrder(
 			createTable.TableDef.Cols,
 			allColDefs,
@@ -4802,10 +4821,6 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				CompPkeyCol: colDef,
 			}
 			createTable.TableDef.Pkey = pkeyDef
-		}
-		for _, primaryKey := range primaryKeys {
-			colMap[primaryKey].Default.NullAbility = false
-			colMap[primaryKey].NotNull = true
 		}
 	} else {
 		// If table does not have a explicit primary key in the ddl statement, a new hidden primary key column will be add,

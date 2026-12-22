@@ -170,6 +170,25 @@ DEFAULT function cannot be used with default value expressions
 SELECT DEFAULT(ts_col), DEFAULT(ts_nn_col) FROM t_def_func LIMIT 1;
 ➤ default(`ts_col`)[93,19,0]  ¦  default(`ts_nn_col`)[93,19,0]  𝄀
 null  ¦  0000-00-00 00:00:00
+CREATE TABLE t_gen_pk (a INT, g INT GENERATED ALWAYS AS (DEFAULT(a)) STORED, PRIMARY KEY (a));
+Field 'a' doesn't have a default value
+CREATE TABLE t_gen_pk_pair (a INT, b INT, g INT GENERATED ALWAYS AS (DEFAULT(a)) STORED, PRIMARY KEY (a,b));
+Field 'a' doesn't have a default value
+CREATE TABLE t_gen_pk_defaults (a INT AUTO_INCREMENT, b INT DEFAULT 7, c INT,
+ga INT AS (DEFAULT(a)) STORED, gb INT AS (DEFAULT(b)) STORED, gc INT AS (DEFAULT(c)) STORED, PRIMARY KEY (a,b));
+INSERT INTO t_gen_pk_defaults (a,b,c) VALUES (9,2,3);
+SELECT a,b,c,ga,gb,gc,DEFAULT(a),DEFAULT(b),DEFAULT(c) FROM t_gen_pk_defaults;
+➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  ¦  ga[4,32,0]  ¦  gb[4,32,0]  ¦  gc[4,32,0]  ¦  default(`a`)[4,32,0]  ¦  default(`b`)[4,32,0]  ¦  default(`c`)[4,32,0]  𝄀
+9  ¦  2  ¦  3  ¦  0  ¦  7  ¦  null  ¦  0  ¦  7  ¦  null
+DROP TABLE t_gen_pk_defaults;
+CREATE TABLE t_gen_pk_alter (a INT, b INT, g INT AS (DEFAULT(b)) STORED);
+INSERT INTO t_gen_pk_alter (a,b) VALUES (1,2);
+ALTER TABLE t_gen_pk_alter ADD PRIMARY KEY (a,b);
+Field 'b' doesn't have a default value
+SELECT a,b,g,DEFAULT(b) FROM t_gen_pk_alter;
+➤ a[4,32,0]  ¦  b[4,32,0]  ¦  g[4,32,0]  ¦  default(`b`)[4,32,0]  𝄀
+1  ¦  2  ¦  null  ¦  null
+DROP TABLE t_gen_pk_alter;
 CREATE TABLE t_gen_def (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (a + DEFAULT(a)) STORED, INDEX idx_g (g));
 INSERT INTO t_gen_def (a) VALUES (1);
 SELECT a, g FROM t_gen_def;

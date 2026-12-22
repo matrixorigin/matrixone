@@ -78,6 +78,9 @@ func AddColumn(
 		}
 	}
 
+	if newCol.Primary {
+		markPrimaryKeyNotNull(newCol)
+	}
 	return newCol.Primary, nil
 }
 

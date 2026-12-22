@@ -1140,6 +1140,63 @@ func TestDefaultFunctionQuotedColumnOriginAndAlterDefault(t *testing.T) {
 	}
 }
 
+func TestGeneratedDefaultPrimaryKeyNullability(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	for _, tc := range []struct{ name, sql string }{
+		{"table key", "CREATE TABLE t (a INT, g INT AS (DEFAULT(a)) STORED, PRIMARY KEY(a))"},
+		{"inline key", "CREATE TABLE t (a INT PRIMARY KEY, g INT AS (DEFAULT(a)) STORED)"},
+		{"composite key", "CREATE TABLE t (a INT, b INT, g INT AS (DEFAULT(a)) STORED, PRIMARY KEY(a,b))"},
+		{"forward reference", "CREATE TABLE t (g INT AS (DEFAULT(b)) VIRTUAL, a INT, b INT, PRIMARY KEY(a,b))"},
+		{"CTAS replacement", "CREATE TABLE t (a INT, g INT AS (DEFAULT(a)) STORED, PRIMARY KEY(a)) AS SELECT 1 AS a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := buildSingleStmt(mock, t, tc.sql)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForField), "%s: %v", tc.sql, err)
+		})
+	}
+
+	t.Run("adding a composite key rechecks generated defaults", func(t *testing.T) {
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE pk_src (a INT, b INT, g INT AS (DEFAULT(b)) STORED)")
+		_, err := buildSingleStmt(mock, t, "ALTER TABLE pk_src ADD PRIMARY KEY(a,b)")
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForField), "%v", err)
+	})
+
+	t.Run("adding the key and generated column together", func(t *testing.T) {
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE pk_new (x INT)")
+		for _, clauses := range []string{
+			"ADD a INT PRIMARY KEY, ADD g INT AS (DEFAULT(a)) STORED",
+			"ADD a INT, ADD PRIMARY KEY(x,a), ADD g INT AS (DEFAULT(a)) STORED",
+			"ADD a INT, ADD g INT AS (DEFAULT(a)) STORED, ADD PRIMARY KEY(x,a)",
+		} {
+			_, err := buildSingleStmt(mock, t, "ALTER TABLE pk_new "+clauses)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForField), "%s: %v", clauses, err)
+		}
+	})
+
+	t.Run("literal, auto increment and nullable non-key", func(t *testing.T) {
+		p, err := buildSingleStmt(mock, t, `CREATE TABLE t (
+			a INT AUTO_INCREMENT, b INT DEFAULT 7, c INT,
+			ga INT AS (DEFAULT(a)) STORED,
+			gb INT AS (DEFAULT(b)) STORED,
+			gc INT AS (DEFAULT(c)) STORED,
+			PRIMARY KEY(a,b))`)
+		require.NoError(t, err)
+		cols := p.GetDdl().GetCreateTable().GetTableDef().Cols
+		for _, name := range []string{"a", "b"} {
+			col := FindColumn(cols, name)
+			require.True(t, col.NotNull)
+			require.False(t, col.Default.NullAbility)
+		}
+		for name, want := range map[string]int32{"ga": 0, "gb": 7} {
+			lit := FindColumn(cols, name).GeneratedCol.Expr.GetLit()
+			require.NotNil(t, lit)
+			require.False(t, lit.Isnull)
+			require.Equal(t, want, lit.GetI32Val())
+		}
+		require.True(t, FindColumn(cols, "gc").GeneratedCol.Expr.GetLit().GetIsnull())
+	})
+}
+
 func TestDefaultFuncEnumSetGeneratedColumnAndAlterCopy(t *testing.T) {
 	mock := NewMockOptimizer(false, newPlanTestProcess(t))
 
