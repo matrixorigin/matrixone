@@ -1218,6 +1218,43 @@ func TestInSubqueryJoinShapePreservesThreeValuedSemantics(t *testing.T) {
 	}
 }
 
+func TestScalarUnionProjectsAfterCorrelation(t *testing.T) {
+	for _, op := range []string{"union all", "union"} {
+		for _, comparison := range []string{"<", "="} {
+			t.Run(op+comparison, func(t *testing.T) {
+				arm := "select cast(r.r_name as signed) from tpch.region r where r.r_regionkey" + comparison + "n.n_regionkey"
+				sql := "select (" + arm + " " + op + " " + arm + " and r.r_regionkey>100) from tpch.nation n where n.n_regionkey=2"
+				logical, err := runOneStmt(NewMockOptimizer(true), t, sql)
+				require.NoError(t, err)
+				query := logical.GetQuery()
+				foundSet := false
+				for id := range reachablePlanNodes(query) {
+					node := query.Nodes[id]
+					if !isSetOperation(node.NodeType) {
+						continue
+					}
+					foundSet = true
+					for _, child := range node.Children {
+						// Each arm must depend on the outer input before it
+						// produces values, even for an equality correlation.
+						arm := &plan.Query{Nodes: query.Nodes, Steps: []int32{child}}
+						hasDomain := false
+						for input := range reachablePlanNodes(arm) {
+							scan := query.Nodes[input]
+							if scan.NodeType == plan.Node_TABLE_SCAN && scan.GetTableDef().GetName() == "nation" {
+								hasDomain = true
+								break
+							}
+						}
+						require.True(t, hasDomain, "arm %d evaluates CAST without outer parameters", child)
+					}
+				}
+				require.True(t, foundSet)
+			})
+		}
+	}
+}
+
 func TestIndependentUnionMembershipDoesNotReplicateOuterScan(t *testing.T) {
 	for _, op := range []string{"union all", "union"} {
 		t.Run(op, func(t *testing.T) {
