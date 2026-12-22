@@ -17,6 +17,7 @@ package hashtable
 import (
 	"bytes"
 	"io"
+	"slices"
 	"sync/atomic"
 	"unsafe"
 
@@ -45,6 +46,8 @@ type StringHashMap struct {
 
 	version uint64
 	admit   ResizeAdmission
+	// loadScale, when above 1, see SetLoadScale.
+	loadScale uint64
 
 	// hugePages maps cell blocks that fill whole huge pages on them; see
 	// UseHugePages.
@@ -186,6 +189,7 @@ func (ht *StringHashMap) InitWithAllocation(
 	ht.hugePages = false
 	ht.blockCellCntBits = kInitialCellCntBits
 	ht.elemCnt = 0
+	ht.loadScale = 0
 	ht.cellCnt = kInitialCellCnt
 	ht.version = 0
 	ht.cellCntMask = kInitialCellCnt - 1
@@ -256,7 +260,23 @@ func (ht *StringHashMap) InsertHashStates(zValues []int64, states [][3]uint64, v
 	if rows == 0 {
 		return nil
 	}
-	if err := ht.ResizeOnDemand(uint64(rows)); err != nil {
+	additional := uint64(rows)
+	if ht.loadScale > 1 && len(states) <= missingProbeRows &&
+		scaledResizeNeeded(ht.elemCnt, additional, ht.cellCnt, strCellSize, ht.loadScale) {
+		// One of several tables is not the only one near its load limit:
+		// it grows only for the keys it lacks.
+		var missing [missingProbeRows][3]uint64
+		n := 0
+		for i := range states {
+			if (zValues == nil || zValues[i] != 0) && ht.findCell(&states[i]).Mapped == 0 {
+				missing[n] = states[i]
+				n++
+			}
+		}
+		slices.SortFunc(missing[:n], compareStates)
+		additional = uint64(len(slices.Compact(missing[:n])))
+	}
+	if err := ht.ResizeOnDemand(additional); err != nil {
 		return err
 	}
 	ht.insertStates(zValues, states, values)
@@ -560,7 +580,7 @@ func (ht *StringHashMap) rehashInPlace(oldCellCnt uint64) {
 }
 
 func (ht *StringHashMap) ResizeOnDemand(n uint64) error {
-	if !resizeNeeded(ht.elemCnt, n, ht.cellCnt, strCellSize) {
+	if !scaledResizeNeeded(ht.elemCnt, n, ht.cellCnt, strCellSize, ht.loadScale) {
 		return nil
 	}
 	return ht.resizeOnDemand(n)
@@ -576,10 +596,17 @@ func (ht *StringHashMap) SetResizeAdmission(admit ResizeAdmission) { ht.admit = 
 
 // PlanResize computes growth accounting without allocating or changing the map.
 func (ht *StringHashMap) PlanResize(n uint64) ResizePlan {
-	return newResizePlan(ht.elemCnt, n, ht.cellCnt, ht.blockCellCnt(),
+	return newScaledResizePlan(ht.elemCnt, n, ht.cellCnt, ht.blockCellCnt(),
 		uint64(len(ht.cells)), strCellSize,
-		maxStrCellCntPerBlock, ht.version)
+		maxStrCellCntPerBlock, ht.version, ht.loadScale)
 }
+
+// SetLoadScale makes the table one of scale tables that share their keys
+// evenly: it fills its cells as a table scale times its size would, and its
+// blocks are a scale-th the size, so that together they take as many cells
+// as one table of all their keys, and grow with the same peak. It must be set
+// before the table grows; scale is a power of two.
+func (ht *StringHashMap) SetLoadScale(scale uint64) { ht.loadScale = scale }
 
 // ResizeWithPlan applies a previously computed plan transactionally.
 func (ht *StringHashMap) ResizeWithPlan(plan ResizePlan) error {

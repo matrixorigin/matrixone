@@ -582,28 +582,26 @@ func (slices *ColumnSlices) GetInt64(r uint64, i uint64) (int64, error) {
 	}
 }
 
-var GetDecimal = func(slices *ColumnSlices, r uint64, i uint64) (string, error) {
-	return slices.GetDecimal(r, i)
+// AppendDecimal appends the text of a decimal cell to dst.
+var AppendDecimal = func(dst []byte, slices *ColumnSlices, r uint64, i uint64) ([]byte, error) {
+	return slices.AppendDecimal(dst, r, i)
 }
 
-func (slices *ColumnSlices) GetDecimal(r uint64, i uint64) (string, error) {
+func (slices *ColumnSlices) AppendDecimal(dst []byte, r uint64, i uint64) ([]byte, error) {
 	if slices.IsConst(i) {
 		r = 0
 	}
 	sliceIdx := slices.GetSliceIdx(i)
-	vec := slices.GetVector(i)
-	switch vec.GetType().Oid {
+	typ := slices.GetVector(i).GetType()
+	switch typ.Oid {
 	case types.T_decimal64:
-		scale := vec.GetType().Scale
-		return slices.arrDecimal64[sliceIdx][r].Format(scale), nil
+		return slices.arrDecimal64[sliceIdx][r].AppendFormat(dst, typ.Scale), nil
 	case types.T_decimal128:
-		scale := vec.GetType().Scale
-		return slices.arrDecimal128[sliceIdx][r].Format(scale), nil
+		return slices.arrDecimal128[sliceIdx][r].AppendFormat(dst, typ.Scale), nil
 	case types.T_decimal256:
-		scale := vec.GetType().Scale
-		return slices.arrDecimal256[sliceIdx][r].Format(scale), nil
+		return slices.arrDecimal256[sliceIdx][r].AppendFormat(dst, typ.Scale), nil
 	default:
-		return "", moerr.NewInternalError(slices.ctx, "invalid decimal slice")
+		return dst, moerr.NewInternalError(slices.ctx, "invalid decimal slice")
 	}
 }
 
