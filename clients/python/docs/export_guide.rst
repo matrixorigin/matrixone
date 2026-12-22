@@ -261,8 +261,7 @@ Customize CSV export with pandas-compatible parameters:
    # Custom line terminator (pandas: lineterminator parameter)
    client.export.to_csv('/tmp/data.csv', query, lineterminator='\r\n')
    
-   # Note: header=True is not yet supported by MatrixOne
-   # client.export.to_csv('/tmp/data.csv', query, header=True)  # Will warn
+   client.export.to_csv('/tmp/data.csv', query, header=True)
    
    client.disconnect()
 
@@ -461,7 +460,7 @@ MatrixOne Limitations
 Current limitations to be aware of:
 
 * **No Simultaneous sep and quotechar**: MatrixOne doesn't support using both ``sep`` and ``quotechar`` at the same time. The SDK will use ``sep`` if both are provided.
-* **No Header Option**: ``header=True`` is not yet supported by MatrixOne's ``INTO OUTFILE``. The SDK will warn if you use it.
+* **CSV headers**: Set ``header=True`` to include column names. The default is ``False``.
 * **Single-Character Separators**: MatrixOne may only support single-character separators. The SDK will warn if you use multi-character ``sep``.
 
 See Also
