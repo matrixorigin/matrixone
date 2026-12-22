@@ -26,6 +26,7 @@ import (
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -151,6 +152,33 @@ func TestFailureCancelsStepOfStoppedReader(t *testing.T) {
 	require.ErrorContains(t, mergeRunInTime(t, c, root), "failed branch")
 	require.ErrorContains(t, context.Cause(step.Proc.Ctx), "failed branch")
 	c.scopes = []*Scope{root}
+	freeLazyUnionAllTestScope(c, root)
+}
+
+// A step that panics still ends the edges of its readers, so the scope that was
+// stopped before its reader started returns, and the query reports the panic.
+func TestPanickedStepEndsStoppedReader(t *testing.T) {
+	c := newLazyUnionAllTestCompile(t)
+	edge := process.NewPipelineEdge(1, 0)
+	root := c.compileUnionAll(&planpb.Node{}, []*Scope{newLazyUnionAllLeaf(c, colexec.NewMockOperator())},
+		[]*Scope{sinkReader(c, edge)}, true)[0]
+	step := newLazyUnionAllLeaf(c, colexec.NewMockOperator().
+		WithBatchs([]*batch.Batch{newLazyUnionAllInt8Batch(c, 1)}).
+		WithBatchCallback(func(int) { panic("failed step") }))
+	send := dispatch.NewArgument()
+	send.FuncId = dispatch.SendToAllLocalFunc
+	send.LocalRegs = []*process.WaitRegister{edge}
+	step.setRootOperator(send)
+	c.scopes = []*Scope{step, root}
+	c.InitPipelineContextToExecuteQuery()
+	root.Proc.Cancel(process.ErrPipelineStopped)
+
+	failed := make(chan error, 1)
+	go func() { failed <- step.MergeRun(c) }()
+	_ = mergeRunInTime(t, c, root)
+	require.ErrorContains(t, <-failed, "failed step")
+	step.FreeOperator(c)
+	step.release()
 	freeLazyUnionAllTestScope(c, root)
 }
 
