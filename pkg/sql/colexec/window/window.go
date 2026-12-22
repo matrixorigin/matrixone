@@ -58,6 +58,14 @@ var (
 	ewmKeySize = int(unsafe.Sizeof(ewm.KeyVal{}))
 )
 
+// The Go header sizes a kept OVER () total chunk is charged for: its batch,
+// and per column a vector plus the slot that points at it. They live here for
+// the same reason as the EWM factors above.
+const (
+	batchHeaderSize  = uint64(unsafe.Sizeof(batch.Batch{}))
+	vectorHeaderSize = uint64(unsafe.Sizeof(vector.Vector{}) + unsafe.Sizeof((*vector.Vector)(nil)))
+)
+
 // A Window call can spend a long time inside one frame evaluation, especially
 // for running frames whose aggregate work is quadratic in the partition size.
 // Keep the cancellation polling overhead bounded while still allowing KILL
@@ -388,7 +396,11 @@ func (window *Window) Call(proc *process.Process) (callResult vm.CallResult, cal
 				if result.Batch.IsEmpty() {
 					continue
 				}
-				err = ctr.appendInput(proc, result.Batch)
+				if window.Total != nil {
+					err = ctr.appendTotalInput(window, proc, result.Batch)
+				} else {
+					err = ctr.appendInput(proc, result.Batch)
+				}
 				if err != nil {
 					return result, err
 				}
@@ -397,11 +409,18 @@ func (window *Window) Call(proc *process.Process) (callResult vm.CallResult, cal
 			if err = ctr.shareTotals(window, proc); err != nil {
 				return vm.NewCallResult(), err
 			}
-			ctr.emitOffset = 0
-			ctr.status = emit
-			if ctr.bat == nil || ctr.bat.IsEmpty() {
-				ctr.status = done
+			ctr.status = emitTotal
+		case emitTotal:
+			result := vm.NewCallResult()
+			if result.Batch, err = ctr.emitTotal(proc, analyzer); err != nil {
+				return result, err
 			}
+			if result.Batch == nil {
+				ctr.status = done
+				continue
+			}
+			result.Status = vm.ExecNext
+			return result, nil
 		case receive:
 			result, err := vm.ChildrenCall(window.GetChildren(0), proc, analyzer)
 			if err != nil {
@@ -2858,9 +2877,16 @@ func (ctr *container) evalAggVector(bat *batch.Batch, proc *process.Process) (er
 			if err != nil {
 				return err
 			}
-			if ctr.aggVecs[i].Vec[j] != nil {
-				ctr.aggVecs[i].Vec[j].CleanOnlyData()
-				if err = ctr.aggVecs[i].Vec[j].UnionBatch(vec, 0, vec.Length(), nil, vecMP); err != nil {
+			// CleanOnlyData keeps a CONSTANT vector constant, and a union into
+			// it would read every row as its first: keep only a FLAT one.
+			kept := ctr.aggVecs[i].Vec[j]
+			if kept != nil && kept.IsConst() {
+				ctr.allocation.FreeVector(proc, kept)
+				ctr.aggVecs[i].Vec[j], kept = nil, nil
+			}
+			if kept != nil {
+				kept.CleanOnlyData()
+				if err = kept.UnionBatch(vec, 0, vec.Length(), nil, vecMP); err != nil {
 					return err
 				}
 			} else {

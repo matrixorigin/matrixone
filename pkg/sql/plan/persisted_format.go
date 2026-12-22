@@ -31,7 +31,12 @@ import (
 func (b *baseBinder) bindPersistedExpr(ast tree.Expr, depth int32, isRoot bool) (*planpb.Expr, error) {
 	previous := b.persistedFormatCompatibility
 	b.persistedFormatCompatibility = true
-	defer func() { b.persistedFormatCompatibility = previous }()
+	previousCtx := b.sysCtx
+	b.sysCtx = function.WithStoredUnaryOperandBinding(previousCtx)
+	defer func() {
+		b.persistedFormatCompatibility = previous
+		b.sysCtx = previousCtx
+	}()
 	return b.impl.BindExpr(ast, depth, isRoot)
 }
 
