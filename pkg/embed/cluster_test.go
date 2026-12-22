@@ -844,6 +844,42 @@ func TestWithTestingBoundsHeartbeatRecoveryInsideStoreLiveness(t *testing.T) {
 	}
 }
 
+func TestTableFlushCheckOnlyForTestClusters(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []Option
+		want time.Duration
+	}{
+		{"normal", nil, 0},
+		{"testing", []Option{WithTesting()}, 50 * time.Millisecond},
+		{"override", []Option{WithTesting(), WithPreStart(func(s ServiceOperator) {
+			if s.ServiceType() == metadata.ServiceType_TN {
+				s.Adjust(func(cfg *ServiceConfig) {
+					cfg.TN_please_use_getTNServiceConfig.Ckp.EarlyTableFlushCheck = 0
+				})
+			}
+		})}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := NewCluster(append(tc.opts, WithDataPath(t.TempDir()))...)
+			if c != nil {
+				t.Cleanup(func() { require.NoError(t, c.Close()) })
+			}
+			require.NoError(t, err)
+			var found bool
+			c.ForeachServices(func(s ServiceOperator) bool {
+				if s.ServiceType() == metadata.ServiceType_TN {
+					cfg := s.GetServiceConfig()
+					require.Equal(t, tc.want, cfg.getTNServiceConfig().Ckp.EarlyTableFlushCheck)
+					found = true
+				}
+				return true
+			})
+			require.True(t, found)
+		})
+	}
+}
+
 func TestTestingHAKeeperBackendReadTimeoutPreservesExplicitValue(t *testing.T) {
 	const explicit = 7 * time.Second
 	cfg := newServiceConfig()
