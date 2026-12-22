@@ -270,7 +270,6 @@ type txnOperator struct {
 	lockService         lockservice.LockService
 	timestampWaiter     TimestampWaiter
 	terminalCall        atomic.Uint32
-	closingUnderLock    atomic.Bool
 	catalogReadRevision atomic.Uint64
 
 	mu struct {
@@ -1280,9 +1279,7 @@ func (tc *txnOperator) rollbackOwned(ctx context.Context) (err error) {
 	}
 
 	tc.mu.Lock()
-	tc.closingUnderLock.Store(true)
 	defer tc.mu.Unlock()
-	defer tc.closingUnderLock.Store(false)
 
 	if tc.mu.closed {
 		return workspaceErr
@@ -1574,12 +1571,10 @@ func (tc *txnOperator) doWrite(
 			}()
 		}
 		tc.mu.Lock()
-		tc.closingUnderLock.Store(true)
 		// Keep unlock in its own defer. closeLocked invokes callbacks while the
 		// mutex is held; if one panics or calls runtime.Goexit, later statements
 		// in that callback-owning defer would not run.
 		defer tc.mu.Unlock()
-		defer tc.closingUnderLock.Store(false)
 		defer func() {
 			// Set the guard before closeLocked. A later Rollback
 			// must not delete objects when the Commit result is unknown and TN

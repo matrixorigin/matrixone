@@ -236,10 +236,10 @@ type activeTxnGeneration struct {
 
 func (g activeTxnGeneration) tryMarkAborted(reason error) (marked, retry bool) {
 	if !g.op.mu.TryLock() {
-		// Commit and rollback hold mu through the terminal RPC and close.
-		// A blocking lock would only observe a closed or reused generation.
-		// All other contention must be retried before releasing admission.
-		return false, !g.op.closingUnderLock.Load()
+		// Visit other statements first, but keep Resume behind every busy
+		// generation. A commit holding mu may still be awaiting TN admission
+		// and needs the invalid-service fence to remain in effect.
+		return false, true
 	}
 	return g.op.markAbortedAndUnlock(g.txnID, g.createAt, reason), false
 }

@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
@@ -3483,57 +3484,115 @@ func TestAbortScanRetriesBusyGeneration(t *testing.T) {
 	})
 }
 
-func TestAbortScanBypassesPendingCommit(t *testing.T) {
-	RunTxnTests(func(tc TxnClient, sender rpc.TxnSender) {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		pending, err := tc.New(ctx, timestamp.Timestamp{})
-		require.NoError(t, err)
-		running, err := tc.New(ctx, timestamp.Timestamp{})
-		require.NoError(t, err)
-		defer running.Rollback(ctx)
-		query, stop := context.WithCancelCause(ctx)
-		defer stop(nil)
-		token, err := TryEnterRunSqlWithTokenAndSQLCause(running, stop, "select sleep(30)")
-		require.NoError(t, err)
-		defer running.ExitRunSqlWithToken(token)
+func TestAbortScanFencesPendingCommitBeforeResume(t *testing.T) {
+	for _, method := range []string{"Commit", "WriteAndCommit"} {
+		t.Run(method, func(t *testing.T) {
+			runtime.SetupServiceBasedRuntime("", runtime.DefaultRuntime())
+			lockservice.RunLockServicesForTest(zapcore.ErrorLevel, []string{"abort-origin", "abort-owner"}, time.Hour,
+				func(allocator lockservice.LockTableAllocator, services []lockservice.LockService) {
+					origin := services[0]
+					serviceID := origin.GetServiceID()
+					bind := allocator.Get(services[1].GetServiceID(), 0, 1, 1, lock.Sharding_None)
+					require.True(t, bind.Valid)
+					binds := []lock.LockTable{bind}
+					sender := newTestTxnSender()
+					client := NewTxnClient("", sender, WithLockService(origin)).(*txnClient)
+					defer client.Close()
+					client.Resume()
+					ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+					defer cancel()
+					pending, err := client.New(ctx, timestamp.Timestamp{})
+					require.NoError(t, err)
+					if method == "Commit" {
+						resp, err := pending.Write(ctx, []txn.TxnRequest{newTNRequest(1, 1)})
+						require.NoError(t, err)
+						if resp != nil {
+							resp.Release()
+						}
+					}
+					running, err := client.New(ctx, timestamp.Timestamp{})
+					require.NoError(t, err)
+					defer running.Rollback(ctx)
+					query, stop := context.WithCancelCause(ctx)
+					defer stop(nil)
+					token, err := TryEnterRunSqlWithTokenAndSQLCause(running, stop, "select sleep(30)")
+					require.NoError(t, err)
+					defer running.ExitRunSqlWithToken(token)
 
-		sent, release := make(chan struct{}), make(chan struct{})
-		sender.(*testTxnSender).setManual(func(result *rpc.SendResult, err error) (*rpc.SendResult, error) {
-			close(sent)
-			<-release
-			return result, err
+					// Pause the first commit immediately before TN admission. Only admitted
+					// writes enter the simulated store, using the real remote table binding.
+					sent, release := make(chan struct{}), make(chan struct{})
+					var visible [][]byte
+					sender.setManual(func(result *rpc.SendResult, err error) (*rpc.SendResult, error) {
+						last := result.Responses[len(result.Responses)-1]
+						if last.Method != txn.TxnMethod_Commit {
+							return result, err
+						}
+						select {
+						case <-sent:
+						default:
+							close(sent)
+							select {
+							case <-release:
+							case <-ctx.Done():
+								return nil, ctx.Err()
+							}
+						}
+						id := last.Txn.ID
+						invalid, err := allocator.Valid(serviceID, id, binds)
+						if err != nil {
+							return nil, err
+						}
+						if len(invalid) > 0 {
+							return nil, fmt.Errorf("unexpected invalid binding: %v", invalid)
+						}
+						defer allocator.FinishCommit(serviceID, id, binds)
+						visible = append(visible, id)
+						return result, nil
+					})
+					done := make(chan error, 1)
+					releaseCommit := sync.OnceFunc(func() { close(release) })
+					defer releaseCommit()
+					go func() {
+						if method == "Commit" {
+							done <- pending.Commit(ctx)
+							return
+						}
+						resp, err := pending.WriteAndCommit(ctx, []txn.TxnRequest{newTNRequest(1, 1)})
+						if resp != nil {
+							resp.Release()
+						}
+						done <- err
+					}()
+					select {
+					case <-sent:
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+					}
+					allocator.AddInvalidService(serviceID)
+					client.markAllActiveTxnAborted()
+					select {
+					case <-query.Done():
+					case <-time.After(time.Second):
+						t.Fatal("pending commit blocked SQL cancellation")
+					}
+					require.True(t, moerr.IsMoErrCode(context.Cause(query), moerr.ErrCannotCommitOnInvalidCN))
+					assert.Never(t, func() bool { return !allocator.HasInvalidService(serviceID) }, 50*time.Millisecond, time.Millisecond)
+					releaseCommit()
+					require.True(t, moerr.IsMoErrCode(<-done, moerr.ErrCannotCommitOnInvalidCN))
+					require.Eventually(t, func() bool { return !allocator.HasInvalidService(serviceID) }, time.Second, time.Millisecond)
+					fresh, err := client.New(ctx, timestamp.Timestamp{})
+					require.NoError(t, err)
+					freshID := fresh.Txn().ID
+					resp, err := fresh.WriteAndCommit(ctx, []txn.TxnRequest{newTNRequest(1, 1)})
+					require.NoError(t, err)
+					if resp != nil {
+						resp.Release()
+					}
+					require.Equal(t, [][]byte{freshID}, visible)
+				}, nil)
 		})
-		done := make(chan error, 1)
-		go func() {
-			resp, err := pending.WriteAndCommit(ctx, []txn.TxnRequest{newTNRequest(1, 1)})
-			if resp != nil {
-				resp.Release()
-			}
-			done <- err
-		}()
-		defer func() {
-			close(release)
-			require.NoError(t, <-done)
-		}()
-		select {
-		case <-sent:
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		}
-
-		service := &blockingResumeLockService{entered: make(chan struct{}), release: make(chan struct{})}
-		close(service.release)
-		client := tc.(*txnClient)
-		client.lockService = service
-		client.markAllActiveTxnAborted()
-		select {
-		case <-service.entered:
-			require.True(t, moerr.IsMoErrCode(context.Cause(query), moerr.ErrCannotCommitOnInvalidCN))
-		case <-time.After(time.Second):
-			t.Fatal("pending commit blocked abort scan and admission")
-		}
-	})
+	}
 }
 
 func TestFencedInternalCommitBeforeAdmission(t *testing.T) {
