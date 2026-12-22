@@ -540,8 +540,8 @@ func (s *service) unlockTransactionWithContext(
 		return ErrLockTimeout
 	}
 	defer logUnlockTxn(s.logger, txn)()
-	if mode == resolverCleanup && txn.remoteInFlight != 0 {
-		txn.closing.Store(true)
+	if mode == resolverCleanup && txn.hasPendingRemoteWork() {
+		txn.beginClosingLocked()
 		return ErrLockTimeout
 	}
 	if err := txn.joinRemoteLocksLocked(ctx); err != nil {
@@ -628,7 +628,7 @@ func (s *service) unlockRemoteTable(ctx context.Context, bind pb.LockTable, req 
 			reuse.Free(txn, nil)
 		}
 	}()
-	txn.closing.Store(true)
+	txn.beginClosingLocked()
 	h := txn.lockHolders[bind.Group]
 	if h == nil {
 		return nil

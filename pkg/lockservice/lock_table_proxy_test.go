@@ -3358,7 +3358,7 @@ func TestProxyPromotionDuringPendingHandoff(t *testing.T) {
 							return false
 						}
 						defer txn.Unlock()
-						return txn.remoteInFlight == 1
+						return txn.handoffWaiters == 1 && txn.remoteInFlight == 0
 					}, 3*time.Second, time.Millisecond)
 					require.Zero(t, gate.exclusiveCalls.Load())
 					checkPending()
@@ -3415,6 +3415,7 @@ func TestProxyPromotionDuringPendingHandoff(t *testing.T) {
 					func() {
 						txn.Lock()
 						defer txn.Unlock()
+						require.Zero(t, txn.handoffWaiters)
 						require.Zero(t, txn.remoteInFlight)
 					}()
 				}
@@ -3458,6 +3459,273 @@ func TestProxyPromotionDuringPendingHandoff(t *testing.T) {
 					}
 				}
 				unlock(client, upgrader)
+				for _, row := range rows {
+					checkLock(t, local, row, nil, nil, nil)
+				}
+				func() {
+					proxy.mu.RLock()
+					defer proxy.mu.RUnlock()
+					require.Empty(t, proxy.mu.handoffDone)
+					require.Empty(t, proxy.mu.pendingRemoteHolders)
+					require.Empty(t, proxy.mu.holders)
+					require.Empty(t, proxy.mu.currentHolder)
+					require.Empty(t, proxy.mu.directOwnerConfirmed)
+					require.Empty(t, proxy.mu.cachedTxnEntries)
+					require.Zero(t, proxy.mu.cachedEntries)
+				}()
+			})
+		})
+	}
+}
+
+func TestProxyConcurrentPromotionsDuringPendingHandoff(t *testing.T) {
+	const table = uint64(36)
+	for _, tc := range []struct {
+		name        string
+		independent bool
+		overlap     bool
+		cancel      bool
+		abort       bool
+		closeTxn    bool
+	}{
+		{name: "split"},
+		{name: "split-cancel", cancel: true},
+		{name: "independent", independent: true},
+		{name: "overlap", independent: true, overlap: true},
+		{name: "overlap-cancel", independent: true, overlap: true, cancel: true},
+		{name: "overlap-abort", independent: true, overlap: true, abort: true},
+		{name: "overlap-unlock", independent: true, overlap: true, closeTxn: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runLockServiceTests(t, []string{"owner", "client"}, func(_ *lockTableAllocator, ss []*service) {
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				owner, client := ss[0], ss[1]
+				client.cfg.EnableRemoteLocalProxy = true
+				rows := newTestRows(1, 2, 3)
+				leader, upgrader, other := newTestTxnID(1), newTestTxnID(2), newTestTxnID(3)
+				shared := newTestRowSharedOptions()
+				exclusive := newTestRowExclusiveOptions()
+				unlock := func(s *service, id []byte) {
+					t.Helper()
+					require.NoError(t, s.unlockWithContext(ctx, id, timestamp.Timestamp{}))
+				}
+				_, err := owner.Lock(ctx, table, rows, other, shared)
+				require.NoError(t, err)
+				unlock(owner, other)
+
+				defer unlock(client, leader)
+				for _, row := range rows[:2] {
+					_, err := client.Lock(ctx, table, [][]byte{row}, leader, shared)
+					require.NoError(t, err)
+				}
+				defer unlock(client, upgrader)
+				for _, row := range rows {
+					_, err := client.Lock(ctx, table, [][]byte{row}, upgrader, shared)
+					require.NoError(t, err)
+				}
+
+				// Make A and B redundant followers, and C a confirmed sole
+				// representative. The first bypass keeps the mixed route.
+				bypass := shared
+				bypass.BypassLocalProxy = true
+				_, err = client.Lock(ctx, table, rows[:2], upgrader, bypass)
+				require.NoError(t, err)
+				_, err = client.Lock(ctx, table, rows[2:], upgrader, bypass)
+				require.NoError(t, err)
+				if tc.overlap {
+					// Keep the real sibling promotion RPC in flight until A has
+					// left the handoff wait and subscribed to the RPC's completion.
+					_, err = owner.Lock(ctx, table, rows[2:], other, shared)
+					require.NoError(t, err)
+					defer unlock(owner, other)
+				}
+
+				proxy := client.tableGroups.get(0, table).(*localLockTableProxy)
+				local := owner.tableGroups.get(0, table).(*localLockTable)
+				txn := client.activeTxnHolder.getActiveTxn(upgrader, false, "")
+				require.NotNil(t, txn)
+				func() {
+					proxy.mu.RLock()
+					defer proxy.mu.RUnlock()
+					for _, row := range rows {
+						require.True(t, proxy.hasDirectOwnerConfirmedLocked(txn, string(row)))
+					}
+				}()
+
+				require.NoError(t, client.remote.keeper.Close())
+				remote := proxy.remote
+				gate := &pausedProxyHandoffTable{
+					lockTable: remote,
+					entered:   make(chan struct{}),
+					release:   make(chan struct{}),
+				}
+				proxy.remote = gate
+				resume := sync.OnceFunc(func() { close(gate.release) })
+				waitCtx, stop := context.WithCancel(ctx)
+				var workers sync.WaitGroup
+				defer func() {
+					stop()
+					resume()
+					workers.Wait()
+					proxy.remote = remote
+				}()
+				start := func(fn func() error) <-chan error {
+					done := make(chan error, 1)
+					workers.Go(func() { done <- fn() })
+					return done
+				}
+				result := func(ch <-chan error) error {
+					t.Helper()
+					select {
+					case err := <-ch:
+						return err
+					case <-ctx.Done():
+						t.Fatal("operation did not return")
+						return ctx.Err()
+					}
+				}
+				waitPins := func(passive, active int, waitingForRPC bool) {
+					t.Helper()
+					require.Eventually(t, func() bool {
+						if !txn.TryLock() {
+							return false
+						}
+						defer txn.Unlock()
+						return txn.handoffWaiters == passive && txn.remoteInFlight == active &&
+							(txn.remoteIdle != nil) == waitingForRPC &&
+							(passive != 0 || txn.handoffStop == nil) &&
+							(passive != 0 || active != 0 || txn.remoteDrained == nil)
+					}, 3*time.Second, time.Millisecond)
+				}
+				checkMode := func(row []byte, mode pb.LockMode) {
+					t.Helper()
+					checkLock(t, local, row, [][]byte{upgrader}, nil, nil)
+					require.NoError(t, local.getLock(ctx, row, pb.WaitTxn{}, func(lock Lock) {
+						require.Equal(t, 1, lock.holders.size())
+						require.Equal(t, mode == pb.LockMode_Shared, lock.isShared())
+					}))
+				}
+
+				released := start(func() error {
+					return client.unlockUnknownCommit(waitCtx, leader, timestamp.Timestamp{})
+				})
+				select {
+				case <-gate.entered:
+				case <-ctx.Done():
+					t.Fatal("release never reached the handoff RPC")
+				}
+				func() {
+					proxy.mu.RLock()
+					defer proxy.mu.RUnlock()
+					require.Len(t, proxy.mu.handoffDone, 2)
+					require.Len(t, proxy.mu.pendingRemoteHolders, 2)
+				}()
+
+				aCtx, cancelA := context.WithCancel(waitCtx)
+				defer cancelA()
+				a := start(func() error {
+					_, err := client.Lock(aCtx, table, rows[:1], upgrader, exclusive)
+					return err
+				})
+				waitPins(1, 0, false)
+				require.Zero(t, gate.exclusiveCalls.Load())
+
+				secondRow := rows[1:2]
+				if tc.independent {
+					secondRow = rows[2:]
+				}
+				bCtx, cancelB := context.WithCancel(waitCtx)
+				defer cancelB()
+				b := start(func() error {
+					_, err := client.Lock(bCtx, table, secondRow, upgrader, exclusive)
+					return err
+				})
+
+				switch {
+				case tc.overlap:
+					require.NoError(t, waitLocalWaiters(local, rows[2], 1))
+					waitPins(1, 1, false)
+					require.EqualValues(t, 1, gate.exclusiveCalls.Load())
+				case tc.independent:
+					require.NoError(t, result(b))
+					checkMode(rows[2], pb.LockMode_Exclusive)
+					waitPins(1, 0, false)
+					require.EqualValues(t, 1, gate.exclusiveCalls.Load())
+				default:
+					waitPins(2, 0, false)
+					require.Zero(t, gate.exclusiveCalls.Load())
+					if tc.cancel {
+						cancelB()
+						require.ErrorIs(t, result(b), context.Canceled)
+						waitPins(1, 0, false)
+						require.Zero(t, gate.exclusiveCalls.Load())
+					}
+				}
+				// A and (when applicable) B still have their active handoffs.
+				func() {
+					proxy.mu.RLock()
+					defer proxy.mu.RUnlock()
+					require.Len(t, proxy.mu.handoffDone, 2)
+					require.Len(t, proxy.mu.pendingRemoteHolders, 2)
+				}()
+
+				resume()
+				require.NoError(t, result(released))
+				if tc.overlap {
+					waitPins(1, 1, true)
+					require.EqualValues(t, 1, gate.exclusiveCalls.Load())
+					switch {
+					case tc.cancel:
+						cancelA()
+						require.ErrorIs(t, result(a), context.Canceled)
+					case tc.abort:
+						client.abortDeadlockTxn(pb.WaitTxn{TxnID: upgrader}, ErrDeadLockDetected)
+						require.ErrorIs(t, result(a), ErrDeadLockDetected)
+					case tc.closeTxn:
+						closed := start(func() error {
+							return client.unlockWithContext(waitCtx, upgrader, timestamp.Timestamp{})
+						})
+						require.ErrorIs(t, result(a), ErrTxnNotFound)
+						// The closing transaction must still join the real owner
+						// RPC. Its completion can safely record the grant.
+						waitPins(0, 1, true)
+						unlock(owner, other)
+						require.ErrorIs(t, result(b), ErrTxnNotFound)
+						require.NoError(t, result(closed))
+					}
+					if !tc.closeTxn {
+						if tc.cancel || tc.abort {
+							waitPins(0, 1, true)
+						}
+						unlock(owner, other)
+						require.NoError(t, result(b))
+						checkMode(rows[2], pb.LockMode_Exclusive)
+					}
+				}
+				if !tc.closeTxn && !(tc.overlap && (tc.cancel || tc.abort)) {
+					require.NoError(t, result(a))
+					checkMode(rows[0], pb.LockMode_Exclusive)
+				}
+				if !tc.independent && !tc.cancel {
+					require.NoError(t, result(b))
+					checkMode(rows[1], pb.LockMode_Exclusive)
+				}
+				expectedCalls := int32(2)
+				if tc.cancel || tc.abort || tc.closeTxn {
+					expectedCalls = 1
+				}
+				require.Equal(t, expectedCalls, gate.exclusiveCalls.Load())
+				if !tc.closeTxn {
+					waitPins(0, 0, false)
+					if tc.overlap && (tc.cancel || tc.abort) {
+						checkMode(rows[0], pb.LockMode_Shared)
+					}
+					if !tc.independent && tc.cancel {
+						checkMode(rows[1], pb.LockMode_Shared)
+					}
+					unlock(client, upgrader)
+				}
 				for _, row := range rows {
 					checkLock(t, local, row, nil, nil, nil)
 				}

@@ -83,6 +83,10 @@ type activeTxn struct {
 	proxyWaits     []*sharedOps
 	remoteInFlight int
 	remoteIdle     chan struct{}
+	// Passive promotion waits pin the generation without changing its grants.
+	handoffWaiters int
+	handoffStop    chan struct{}
+	remoteDrained  chan struct{}
 	remoteCutoffs  map[*remoteLockTable]int64
 
 	// test-only hook: called before lockAdded; return non-nil to abort
@@ -745,14 +749,14 @@ func (txn *activeTxn) removeClosedLockTable(
 // The caller holds txn.Lock. A closer that races a sent request keeps this
 // generation registered and waits for the callback to finish recording it.
 func (txn *activeTxn) joinRemoteLocksLocked(ctx context.Context) error {
-	txn.closing.Store(true)
-	if txn.remoteInFlight == 0 {
+	txn.beginClosingLocked()
+	if !txn.hasPendingRemoteWork() {
 		return nil
 	}
-	if txn.remoteIdle == nil {
-		txn.remoteIdle = make(chan struct{})
+	if txn.remoteDrained == nil {
+		txn.remoteDrained = make(chan struct{})
 	}
-	idle := txn.remoteIdle
+	idle := txn.remoteDrained
 	txn.Unlock()
 	var err error
 	select {
@@ -762,6 +766,60 @@ func (txn *activeTxn) joinRemoteLocksLocked(ctx context.Context) error {
 	}
 	txn.Lock()
 	return err
+}
+
+// All of these counters and channels are protected by txn.Lock.
+func (txn *activeTxn) hasPendingRemoteWork() bool {
+	return txn.remoteInFlight != 0 || txn.handoffWaiters != 0
+}
+
+func (txn *activeTxn) beginClosingLocked() {
+	txn.closing.Store(true)
+	txn.stopHandoffWaitsLocked()
+}
+
+func (txn *activeTxn) markDeadlockLocked() {
+	txn.deadlockFound = true
+	txn.stopHandoffWaitsLocked()
+}
+
+func (txn *activeTxn) stopHandoffWaitsLocked() {
+	if txn.handoffStop != nil {
+		close(txn.handoffStop)
+		txn.handoffStop = nil
+	}
+}
+
+func (txn *activeTxn) pinHandoffWaitLocked() <-chan struct{} {
+	if txn.handoffStop == nil {
+		txn.handoffStop = make(chan struct{})
+	}
+	txn.handoffWaiters++
+	return txn.handoffStop
+}
+
+func (txn *activeTxn) finishHandoffWaitLocked() {
+	txn.handoffWaiters--
+	if txn.handoffWaiters == 0 {
+		txn.handoffStop = nil
+	}
+	txn.notifyRemoteDrainedLocked()
+}
+
+// Only grant-producing work participates in this notification. A promotion
+// waiting on it keeps its separate lifetime pin until it reacquires txn.Lock.
+func (txn *activeTxn) remoteIdleLocked() <-chan struct{} {
+	if txn.remoteIdle == nil {
+		txn.remoteIdle = make(chan struct{})
+	}
+	return txn.remoteIdle
+}
+
+func (txn *activeTxn) notifyRemoteDrainedLocked() {
+	if !txn.hasPendingRemoteWork() && txn.remoteDrained != nil {
+		close(txn.remoteDrained)
+		txn.remoteDrained = nil
+	}
 }
 
 func (txn *activeTxn) retainRemoteCleanup(remote *remoteLockTable, cutoff int64) {
@@ -777,6 +835,7 @@ func (txn *activeTxn) finishRemoteLock() {
 		close(txn.remoteIdle)
 		txn.remoteIdle = nil
 	}
+	txn.notifyRemoteDrainedLocked()
 }
 
 func (txn *activeTxn) reset() {
@@ -822,7 +881,7 @@ func (txn *activeTxn) abort(
 		return
 	}
 
-	txn.deadlockFound = true
+	txn.markDeadlockLocked()
 	d.txnAborted(txn.txnID)
 	if len(txn.blockedWaiters) == 0 {
 		return
@@ -866,11 +925,11 @@ func (txn *activeTxn) fenceByBindChangedLocked(bind pb.LockTable, logger *log.MO
 	return true
 }
 
-// remoteInFlight pins the transaction for both RPCs and proxy waiters.
-// Each RPC reports its own outcome, while all waiters on a shared request
-// observe the same rejection. No other table may account for a pending wait.
+// Each RPC reports its own outcome, while all followers of a shared request
+// observe the same rejection. Passive promotion waits cannot prove rejection
+// of a pending grant on this table.
 func (txn *activeTxn) onlyPendingRemoteLocks(intent lockTableIntent) bool {
-	if txn.remoteInFlight == 0 || txn.remoteInFlight != int(intent.attempts)+len(txn.proxyWaits) || intent.remoteTable() == nil {
+	if txn.handoffWaiters != 0 || txn.remoteInFlight == 0 || txn.remoteInFlight != int(intent.attempts)+len(txn.proxyWaits) || intent.remoteTable() == nil {
 		return false
 	}
 	for _, batch := range txn.proxyWaits {
@@ -883,6 +942,7 @@ func (txn *activeTxn) onlyPendingRemoteLocks(intent lockTableIntent) bool {
 
 func (txn *activeTxn) markBindChangedLocked(logger *log.MOLogger) {
 	txn.markFenced()
+	txn.stopHandoffWaitsLocked()
 	if len(txn.blockedWaiters) > 0 {
 		err := moerr.NewLockTableBindChangedForFencedTxnNoCtx()
 		for _, w := range txn.blockedWaiters {

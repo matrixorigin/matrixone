@@ -157,7 +157,7 @@ func (l Lock) tryHold(
 			// A point owner can wait for the other readers without giving up
 			// its existing lock. Two holders attempting this would deadlock.
 			if pending := l.waitingPromotion(); pending != nil && !pending.isTxn(c.txn.txnID) {
-				c.txn.deadlockFound = true
+				c.txn.markDeadlockLocked()
 				return false, false, ErrDeadLockDetected
 			}
 			if c.w != nil {

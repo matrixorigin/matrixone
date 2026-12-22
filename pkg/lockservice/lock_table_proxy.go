@@ -53,6 +53,7 @@ type localLockTableProxy struct {
 		cachedTxnEntries map[string]int
 		cachedEntries    int
 		closed           bool
+		retired          chan struct{} // lazily allocated by promotion waiters
 		// directOwnerConfirmed is proxy-owned confirmation state. Every access
 		// is protected by lp.mu, so detachment never reads another transaction's
 		// lock ledger.
@@ -409,9 +410,6 @@ func (lp *localLockTableProxy) detachCachedGrants(
 		if lp.mu.closed {
 			return false, ErrLockTableBindChanged
 		}
-		if txn.remoteInFlight != 0 {
-			return false, nil
-		}
 		detached, pending := lp.tryDetachCachedGrantsLocked(txn, h.tableKeys[table], requested, options)
 		if pending == nil {
 			return detached, nil
@@ -427,15 +425,21 @@ func (lp *localLockTableProxy) detachCachedGrants(
 		// Pin the transaction while allowing a bind refresh to fence it.
 		// Re-read its ledger on each pass, since another request may change
 		// the keys while this transaction mutex is released.
+		if lp.mu.retired == nil {
+			lp.mu.retired = make(chan struct{})
+		}
+		retired := lp.mu.retired
+		stop := txn.pinHandoffWaitLocked()
 		lp.mu.Unlock()
-		txn.remoteInFlight++
 		txn.Unlock()
 		select {
 		case <-pending:
+		case <-retired:
+		case <-stop:
 		case <-waitCtx.Done():
 		}
 		txn.Lock()
-		txn.finishRemoteLock()
+		txn.finishHandoffWaitLocked()
 		lp.mu.Lock()
 		if err := waitCtx.Err(); err != nil {
 			return false, lockWaitContextError(waitCtx, err)
@@ -461,8 +465,18 @@ func (lp *localLockTableProxy) tryDetachCachedGrantsLocked(
 	requested [][]byte,
 	options LockOptions,
 ) (bool, <-chan struct{}) {
+	// FastFail and shared point bypasses retain their immediate refusal
+	// when another request may still be publishing grants.
+	if txn.remoteInFlight != 0 &&
+		(options.Policy == pb.WaitPolicy_FastFail ||
+			(options.Mode == pb.LockMode_Shared && options.Granularity != pb.Granularity_Range)) {
+		return false, nil
+	}
+
 	if keys == nil {
-		return true, nil
+		// With no recorded grant, an outstanding request may still
+		// publish the first cached entry. Preserve the original refusal.
+		return txn.remoteInFlight == 0, nil
 	}
 
 	rows := keys.slice()
@@ -516,6 +530,11 @@ func (lp *localLockTableProxy) tryDetachCachedGrantsLocked(
 	}
 	if waitFor != nil {
 		return false, waitFor
+	}
+	// A sibling may still publish grants. Wait before evicting any cached
+	// entries, then revalidate the whole selection under both mutexes.
+	if txn.remoteInFlight != 0 {
+		return false, txn.remoteIdleLocked()
 	}
 	for _, key := range detached {
 		if v := lp.mu.holders[key]; v != nil {
@@ -862,6 +881,10 @@ func (lp *localLockTableProxy) close(reason closeReason) {
 	// original proxy, but retire the transaction membership index with the
 	// table. No later route decision may observe stale cache entries.
 	lp.mu.closed = true
+	if lp.mu.retired != nil {
+		close(lp.mu.retired)
+		lp.mu.retired = nil
+	}
 	lp.finishHandoffsLocked()
 	clear(lp.mu.cachedTxnEntries)
 	lp.mu.cachedEntries = 0
