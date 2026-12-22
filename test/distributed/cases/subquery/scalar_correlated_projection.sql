@@ -199,9 +199,13 @@ select o.id, char_length((select cast(abs(a.id) as char(20)) from null_ext_a a w
 select o.id, (select abs(d.m) from (select n, min(id) as m from null_ext_a group by n) d where abs(d.n) = o.id * 10) as v from null_ext_o o order by o.id;
 select o.id, (select abs(d.m) from (select n, min(id) as m from null_ext_a group by n) d where coalesce(d.n, 20) = o.id * 10) as v from null_ext_o o order by o.id;
 select o.id, (select abs(coalesce(b.id, a.id)) from null_ext_a a full join null_ext_b b on a.id = b.id where a.id <=> o.id) as v from null_ext_o o order by o.id;
--- A CHAR result that no CASE can guard.
+-- A CHAR result: CASE would make it VARCHAR, so the interval is guarded.
 select o.id, char_length((select date_add(cast('2024-01-01' as char(10)), interval coalesce(a.n, 1) day) from null_ext_a a where a.id = o.id)) as v from null_ext_o o order by o.id;
 select o.id, char_length((select date_add(cast('2024-01-01' as char(10)), interval coalesce(a.n, 1) day) from null_ext_a a where a.id <=> o.id)) as v from null_ext_o o order by o.id;
+-- Only matched rows reach it: abs() and - 1 overflow on the smallest id.
+select o.id, (select date_add(cast('2024-01-01' as char(10)), interval abs(a.id) day) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
+select o.id, (select date_sub(cast('2024-01-01' as char(10)), interval abs(a.id) day) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
+select o.id, (select date_add(cast('2024-01-01' as char(10)), interval coalesce(a.id - 1, 1) day) from null_ext_a a where a.id <=> o.id) as v from null_ext_o o order by o.id;
 -- The second argument only gives the type: its NULL (id 2) must not look like a missing row.
 select o.id, (select abs(a.id) from null_ext_a a where cast_strict(1, cast(a.n as char(10))) = o.id and a.id = 2) as v from null_ext_o o order by o.id;
 select o.id, (select cast_strict(7, cast(a.n as char(10))) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;

@@ -35,6 +35,11 @@ import (
 // Without such a column, the PROJECT stays, but it only passes on what the
 // expressions read, the computed join keys and, if there is no key, a TRUE that
 // marks a match.
+//
+// A value that no CASE can guard, such as a CHAR result of a function not known
+// to propagate NULL, is still computed above the join, unguarded: an unmatched
+// row then gets what it got before this rewrite, but no inner row that no outer
+// row selects is evaluated.
 
 // singleJoinNulls describes the SINGLE joins whose NULL-extended side holds a node.
 type singleJoinNulls struct {
@@ -88,13 +93,20 @@ func joinHiddenChild(join *plan.Node) int {
 
 // nullPropagatingArgs returns the arguments of fn whose NULL alone makes fn NULL.
 func nullPropagatingArgs(fn *plan.Function) []*plan.Expr {
-	if !nullPropagatesThroughDeepScalarConsumer(fn.Func) {
-		return nil
-	}
 	switch fid, _ := function.DecodeOverloadID(fn.Func.GetObj()); fid {
+	case function.DATE_ADD, function.DATE_SUB:
+		// Every overload returns NULL for a NULL date or interval. The third
+		// argument is the unit, a constant.
+		if len(fn.Args) == 3 {
+			return fn.Args[:2]
+		}
+		return nil
 	case function.CAST, function.CAST_STRICT:
 		// The second argument only gives the target type. Its value is not read.
 		return fn.Args[:1]
+	}
+	if !nullPropagatesThroughDeepScalarConsumer(fn.Func) {
+		return nil
 	}
 	return fn.Args
 }
@@ -224,8 +236,11 @@ func (builder *QueryBuilder) liftAboveSingleJoin(project *plan.Node, single *sin
 		if expr.GetF() == nil || colRefCnt[ref] == 0 || isKey(i) {
 			continue
 		}
+		// A value that no CASE can guard is lifted too, unguarded as before this
+		// rewrite: below the join it would run, and could fail, for inner rows no
+		// outer row selects.
 		cols, ok := appendColumns(nil, expr)
-		if !ok || !nullPropagatesFromColumn(expr) && !builder.canGuard(expr) {
+		if !ok {
 			continue
 		}
 		for _, col := range cols {
@@ -292,7 +307,7 @@ func (builder *QueryBuilder) guardSingleJoinValues(values map[[2]int32]*plan.Exp
 }
 
 // canGuard reports whether nullUnlessMatched can guard expr. A value that cannot be
-// guarded has to stay below the join.
+// guarded keeps the PROJECT below the join, but is still computed above it.
 func (builder *QueryBuilder) canGuard(expr *plan.Expr) bool {
 	return builder.nullUnlessMatched(expr, newSubqueryBoolConst(true)) != nil
 }

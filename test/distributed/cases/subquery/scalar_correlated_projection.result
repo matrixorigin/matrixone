@@ -447,6 +447,24 @@ select o.id, char_length((select date_add(cast('2024-01-01' as char(10)), interv
 2  ¦  10  𝄀
 3  ¦  10  𝄀
 4  ¦  null
+select o.id, (select date_add(cast('2024-01-01' as char(10)), interval abs(a.id) day) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
+➤ id[-5,64,0]  ¦  v[1,255,0]  𝄀
+1  ¦  2024-01-02  𝄀
+2  ¦  2024-01-03  𝄀
+3  ¦  2024-01-04  𝄀
+4  ¦  null
+select o.id, (select date_sub(cast('2024-01-01' as char(10)), interval abs(a.id) day) from null_ext_a a where a.id = o.id) as v from null_ext_o o order by o.id;
+➤ id[-5,64,0]  ¦  v[1,255,0]  𝄀
+1  ¦  2023-12-31  𝄀
+2  ¦  2023-12-30  𝄀
+3  ¦  2023-12-29  𝄀
+4  ¦  null
+select o.id, (select date_add(cast('2024-01-01' as char(10)), interval coalesce(a.id - 1, 1) day) from null_ext_a a where a.id <=> o.id) as v from null_ext_o o order by o.id;
+➤ id[-5,64,0]  ¦  v[1,255,0]  𝄀
+1  ¦  2024-01-01  𝄀
+2  ¦  2024-01-02  𝄀
+3  ¦  2024-01-03  𝄀
+4  ¦  null
 select o.id, (select abs(a.id) from null_ext_a a where cast_strict(1, cast(a.n as char(10))) = o.id and a.id = 2) as v from null_ext_o o order by o.id;
 ➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
 1  ¦  2  𝄀

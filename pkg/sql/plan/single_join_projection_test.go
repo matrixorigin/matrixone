@@ -16,9 +16,11 @@ package plan
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
 
@@ -122,18 +124,43 @@ func TestSingleJoinUnmatchedRowIsNull(t *testing.T) {
 
 // CASE turns the CHAR result into VARCHAR, and date_add has no argument whose NULL is
 // known to make it NULL. The value stays below the join, or it would be wrong.
-func TestSingleJoinKeepsUnguardableValueBelow(t *testing.T) {
-	for _, op := range []string{"=", "<=>"} {
-		t.Run(op, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
-				select (select date_add(cast('2024-01-01' as char(10)), interval coalesce(r.r_regionkey, 1) day)
-					from tpch.region r where r.r_regionkey `+op+` n.n_regionkey) from tpch.nation n`)
-			require.NoError(t, err)
-			query := logicPlan.GetQuery()
-			root := query.Nodes[query.Steps[len(query.Steps)-1]]
-			require.NotNil(t, root.ProjectList[0].GetCol(), "the value is computed above the join without a guard")
-		})
+// A value that could fail is computed above the join, where only matched rows
+// reach it: below it, it would also run for inner rows that no outer row selects.
+func TestSingleJoinComputesValuesAboveTheJoin(t *testing.T) {
+	for _, test := range []struct {
+		name, value string
+		guarded     bool
+	}{
+		// CASE would turn the CHAR result into VARCHAR, so the interval is guarded.
+		{"CHAR date arithmetic", "date_add(cast('2024-01-01' as char(10)), interval abs(r.r_regionkey) day)", true},
+		{"CHAR date arithmetic, NULL-tolerant", "date_sub(cast('2024-01-01' as char(10)), interval coalesce(r.r_regionkey - 1, 1) day)", true},
+		// Nothing here can be guarded: it keeps its value for an unmatched row, as before.
+		{"CHAR result of IF", "if(abs(r.r_regionkey) > 0, cast('a' as char(3)), cast('b' as char(3)))", false},
+	} {
+		for _, op := range []string{"=", "<=>"} {
+			t.Run(test.name+" "+op, func(t *testing.T) {
+				logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+					"select (select "+test.value+" from tpch.region r where r.r_regionkey "+op+" n.n_regionkey) from tpch.nation n")
+				require.NoError(t, err)
+				query := logicPlan.GetQuery()
+				root := query.Nodes[query.Steps[len(query.Steps)-1]]
+				value := root.ProjectList[0]
+				require.NotNil(t, value.GetF(), "the value is computed below the join")
+				require.Equal(t, test.guarded, containsMatchGuard(value))
+			})
+		}
 	}
+}
+
+func containsMatchGuard(expr *plan.Expr) bool {
+	fn := expr.GetF()
+	if fn == nil {
+		return false
+	}
+	if fid, _ := function.DecodeOverloadID(fn.Func.GetObj()); fid == function.CASE && isMatchGuard(fn) {
+		return true
+	}
+	return slices.ContainsFunc(fn.Args, containsMatchGuard)
 }
 
 // A right-sided SINGLE join has its children swapped when the last pass runs, so
