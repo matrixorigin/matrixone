@@ -814,4 +814,22 @@ insert into t_dt_sub_fresh(id,dt) values (1,'2024-01-01 00:00:01.2'),(2,'2024-01
 select count(*) as mismatches from t_dt_sub c join t_dt_sub_fresh f using(id) where not (c.g <=> f.g);
 ➤ mismatches[-5,64,0]  𝄀
 0
+create table t_gidx(id int primary key, amount int);
+insert into t_gidx values(1,4);
+alter table t_gidx add doubled int generated always as (amount*2) virtual;
+alter table t_gidx add bill int generated always as (doubled+1) stored, add index by_bill(bill);
+alter table t_gidx drop column doubled;
+invalid input: Cannot modify column 'doubled': generated column 'bill' depends on it
+select id,bill from t_gidx force index(by_bill) where bill=9;
+➤ id[4,32,0]  ¦  bill[4,32,0]  𝄀
+1  ¦  9
+update t_gidx set amount=6 where id=1;
+select id,bill from t_gidx force index(by_bill) where bill=13;
+➤ id[4,32,0]  ¦  bill[4,32,0]  𝄀
+1  ¦  13
+create unique index ux_expr on t_gidx ((abs(amount)));
+not supported: unique expression indexes
+select id,bill from t_gidx;
+➤ id[4,32,0]  ¦  bill[4,32,0]  𝄀
+1  ¦  13
 drop database test_generated_col;
