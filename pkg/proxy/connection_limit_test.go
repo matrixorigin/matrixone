@@ -345,7 +345,7 @@ func TestRewriteProxyError(t *testing.T) {
 	t.Run("packet too large", func(t *testing.T) {
 		err := fmt.Errorf("wrapped: %w", frontend.ErrPacketTooLarge)
 		code, state, message := rewriteProxyError(err)
-		definition := moerr.MysqlErrorMsgRefer[moerr.ER_SERVER_NET_PACKET_TOO_LARGE]
+		definition := moerr.MysqlErrorMsgRefer[moerr.ER_NET_PACKET_TOO_LARGE]
 		require.Equal(t, definition.ErrorCode, code)
 		require.Equal(t, definition.SqlStates[0], state)
 		require.Equal(t, definition.ErrorMsgOrFormat, message)
