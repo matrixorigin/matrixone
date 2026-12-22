@@ -296,10 +296,7 @@ func ReplacePipelineCtx(proc *Process, ctx context.Context, cancel context.Cance
 func (proc *Process) GetQueryContextError() error {
 	base := proc.ExecutionContextBase()
 	if base.queryContext != nil && base.queryContext.Err() != nil {
-		if cause := context.Cause(base.queryContext); cause != nil {
-			return cause
-		}
-		return base.queryContext.Err()
+		return PipelineContextError(base.queryContext)
 	}
 	if base.outerContext != nil && base.outerContext.Err() != nil {
 		return base.outerContext.Err()

@@ -1005,6 +1005,35 @@ func (op *deferredRollbackTxn) TryEnterRunSqlWithTokenAndSQL(context.CancelFunc,
 }
 func (op *deferredRollbackTxn) ExitRunSqlWithToken(uint64) {}
 
+type rejectedAdmissionTxn struct {
+	deferredRollbackTxn
+	rejection error
+}
+
+func (op *rejectedAdmissionTxn) TryEnterRunSqlWithTokenAndSQLCause(context.CancelCauseFunc, string) (uint64, error) {
+	return 0, op.rejection
+}
+
+func (*rejectedAdmissionTxn) ExitRunSqlWithToken(uint64) {
+	panic("rejected SQL has no token to release")
+}
+
+func TestBorrowedExecutorRollbackOnRejectedAdmission(t *testing.T) {
+	for _, rejection := range []error{moerr.NewCannotCommitOnInvalidCNNoCtx(), moerr.NewTxnClosedNoCtx(nil)} {
+		mock := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
+		mock.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Pessimistic}).AnyTimes()
+		owner := &rejectedAdmissionTxn{deferredRollbackTxn: deferredRollbackTxn{TxnOperator: mock}, rejection: rejection}
+		exec := &txnExecutor{ctx: context.Background(), opts: executor.Options{}.WithTxn(owner).WithKeepTxnAlive()}
+		_, err := exec.Exec("select 1", executor.StatementOption{})
+		require.ErrorIs(t, err, rejection)
+		if moerr.IsMoErrCode(rejection, moerr.ErrCannotCommitOnInvalidCN) {
+			require.ErrorIs(t, owner.sealed, rejection)
+		} else {
+			require.NoError(t, owner.sealed)
+		}
+	}
+}
+
 func TestBorrowedExecutorSealsFatalErrorBeforeCallbackCanSuppressIt(t *testing.T) {
 	for _, fatal := range []bool{false, true} {
 		t.Run(map[bool]string{false: "statement error", true: "joined fatal error"}[fatal], func(t *testing.T) {

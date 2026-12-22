@@ -19,6 +19,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"runtime/pprof"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -978,7 +979,6 @@ func TestIssue35405LockserviceFencingIsolation(t *testing.T) {
 		_, err = allocator.Valid(lockSID, orphan, nil)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrCannotCommitOrphan))
 
-		longStarted := make(chan struct{})
 		longResult := make(chan error, 1)
 		go func() {
 			longResult <- exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
@@ -986,17 +986,23 @@ func TestIssue35405LockserviceFencingIsolation(t *testing.T) {
 				// verify workspace and lock cleanup after fence interruption.
 				res, err := txn.Exec("insert into t35405 values (0, 0)", executor.StatementOption{})
 				if err != nil {
-					close(longStarted)
 					return err
 				}
 				res.Close()
-				close(longStarted)
 				res, err = txn.Exec("select sleep(30)", executor.StatementOption{})
 				res.Close()
 				return err
 			}, executor.Options{}.WithDatabase(db))
 		}()
-		<-longStarted
+		// This embedded cluster runs in process. Observe the blocking function
+		// itself so a rejection at SQL admission cannot satisfy the test.
+		require.Eventually(t, func() bool {
+			var stacks bytes.Buffer
+			if err := pprof.Lookup("goroutine").WriteTo(&stacks, 2); err != nil {
+				return false
+			}
+			return bytes.Contains(stacks.Bytes(), []byte("/pkg/sql/plan/function.sleepSeconds("))
+		}, 15*time.Second, 100*time.Millisecond, "sleep did not enter execution")
 
 		allocator.AddInvalidService(lockSID)
 		require.True(t, allocator.HasInvalidService(lockSID))

@@ -128,6 +128,56 @@ func (op *legacyZeroRunSQLTxnOperator) ExitRunSqlWithToken(token uint64) {
 	op.exited <- token
 }
 
+type fencedFrontendTxn struct {
+	client.TxnOperator
+	exits        int
+	cancel       context.CancelCauseFunc
+	fenceOnEntry error
+}
+
+func (op *fencedFrontendTxn) TryEnterRunSqlWithTokenAndSQLCause(cancel context.CancelCauseFunc, _ string) (uint64, error) {
+	op.cancel = cancel
+	return 1, nil
+}
+
+func (op *fencedFrontendTxn) ExitRunSqlWithToken(uint64) {
+	op.exits++
+}
+
+func (op *fencedFrontendTxn) SetFootPrints(id int, enter bool) {
+	if id == FPExecInFrontEnd && enter {
+		op.cancel(op.fenceOnEntry)
+	}
+}
+
+func TestEnterFrontendRunSQLPropagatesFence(t *testing.T) {
+	parent := context.Background()
+	op := &fencedFrontendTxn{}
+	ses := &Session{}
+	ses.txnHandler = InitTxnHandler("", nil, parent, op)
+	defer ses.txnHandler.txnCtxCancel()
+	execCtx := &ExecCtx{reqCtx: parent, sqlOfStmt: "dump table t"}
+	finish, err := enterFrontendRunSQL(ses, execCtx)
+	require.NoError(t, err)
+	fence := moerr.NewCannotCommitOnInvalidCNNoCtx()
+	op.cancel(fence)
+	require.ErrorIs(t, context.Cause(execCtx.reqCtx), fence)
+	require.ErrorIs(t, finish(), fence)
+	require.Equal(t, parent, execCtx.reqCtx)
+	require.NoError(t, parent.Err())
+	require.Empty(t, ses.runSQLTokens)
+
+	// Even a handler returning success must report the fence to finalization.
+	require.Equal(t, 1, op.exits)
+	op.fenceOnEntry = fence
+	execCtx.stmt = &tree.FlushPrivileges{}
+	_, err = execInFrontend(ses, execCtx)
+	require.Equal(t, 2, op.exits)
+	require.ErrorIs(t, err, fence)
+	require.Equal(t, parent, execCtx.reqCtx)
+	require.Empty(t, ses.runSQLTokens)
+}
+
 func TestEnterFrontendRunSQLRejectsSealedTransaction(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ctx := context.Background()

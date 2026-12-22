@@ -432,9 +432,13 @@ func (exec *txnExecutor) exec(
 	// Seal before returning to an owned or borrowed callback, even if it
 	// suppresses this error. Cleanup waits on the existing SQL-drain owner.
 	ownerTxn := exec.opts.Txn()
-	if exec.opts.ExistsTxn() && ownerTxn != nil && ownerTxn.Txn().IsPessimistic() {
-		if _, ok := ownerTxn.(client.DeferredTxnRollback); !ok {
-			return executor.Result{}, moerr.NewInternalError(exec.ctx, "borrowed pessimistic executor lacks deferred rollback ownership")
+	rollbackOwner, _ := ownerTxn.(client.DeferredTxnRollback)
+	if exec.opts.ExistsTxn() && ownerTxn != nil && ownerTxn.Txn().IsPessimistic() && rollbackOwner == nil {
+		return executor.Result{}, moerr.NewInternalError(exec.ctx, "borrowed pessimistic executor lacks deferred rollback ownership")
+	}
+	rollbackIfFatal := func(err error) {
+		if rollbackOwner != nil && moerr.MustRollbackTxn(err) {
+			rollbackOwner.RollbackAfterRunningSQL(err)
 		}
 	}
 	var sqlToken uint64
@@ -447,6 +451,7 @@ func (exec *txnExecutor) exec(
 		sqlToken, err = client.TryEnterRunSqlWithTokenAndSQLCause(ownerTxn, cancel, sql)
 		if err != nil {
 			cancel(err)
+			rollbackIfFatal(err)
 			return executor.Result{}, err
 		}
 		originalCtx := exec.ctx
@@ -478,11 +483,7 @@ func (exec *txnExecutor) exec(
 			batches = nil
 			execResult = executor.Result{}
 		}
-		if moerr.MustRollbackTxn(retErr) && ownerTxn != nil {
-			if owner, ok := ownerTxn.(client.DeferredTxnRollback); ok {
-				owner.RollbackAfterRunningSQL(retErr)
-			}
-		}
+		rollbackIfFatal(retErr)
 		if ownerTxn != nil {
 			ownerTxn.ExitRunSqlWithToken(sqlToken)
 		}
