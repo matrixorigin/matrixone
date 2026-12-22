@@ -75,7 +75,11 @@ func TestBuildSQLJSONPlanHasCoreShapeAndFiniteStats(t *testing.T) {
 	require.Len(t, matrixone["edges"], 1)
 
 	table := decoded["query_block"].(map[string]any)["table"].(map[string]any)
-	require.Equal(t, "db.t", table["table_name"])
+	require.Equal(t, "t", table["table_name"])
+	require.Equal(t, "ALL", table["access_type"])
+	require.NotContains(t, table, "key")
+	scanNode := matrixone["nodes"].([]any)[1].(map[string]any)
+	require.Equal(t, "db.t", scanNode["table_name"])
 	require.NotContains(t, string(data), "NaN")
 	require.NotContains(t, string(data), "Inf")
 	statsAfter := query.Nodes[0].Stats
@@ -181,9 +185,13 @@ func TestBuildSQLJSONPlanDoesNotTreatQualifiedPhysicalNameAsAlias(t *testing.T) 
 		QueryBlock struct {
 			Table *sqlJSONTable `json:"table"`
 		} `json:"query_block"`
+		MatrixOne struct {
+			Nodes []sqlJSONNode `json:"nodes"`
+		} `json:"matrixone"`
 	}
 	require.NoError(t, json.Unmarshal(data, &decoded))
-	require.Equal(t, "db.source", decoded.QueryBlock.Table.TableName)
+	require.Equal(t, "source", decoded.QueryBlock.Table.TableName)
+	require.Equal(t, "db.source", decoded.MatrixOne.Nodes[0].TableName)
 }
 
 func TestBuildSQLJSONPlanPreservesCommonNodeSemantics(t *testing.T) {
@@ -818,7 +826,7 @@ func TestBuildSQLJSONPlanCoversOperatorDetails(t *testing.T) {
 	require.Equal(t, []string{"30", "31"}, byID["22"].Expressions)
 	require.Len(t, byID["23"].Assignments, 2)
 	require.Equal(t, "db.target", byID["24"].TableName)
-	require.Equal(t, "db.target", decoded.QueryBlock.Table.TableName)
+	require.Equal(t, "target", decoded.QueryBlock.Table.TableName)
 }
 
 func TestBuildSQLJSONPlanPreservesVectorIndexPayload(t *testing.T) {

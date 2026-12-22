@@ -401,6 +401,35 @@ func (builder *QueryBuilder) removeAliasDots(tag int32, cols []*plan.ColDef) {
 	}
 }
 
+// qualifiedColumnTableName removes the known column suffix, which may itself
+// contain dots. Bound column names are normalized to lower case.
+func qualifiedColumnTableName(name, column string) string {
+	if table, ok := strings.CutSuffix(name, "."+column); ok {
+		return table
+	}
+	if table, ok := strings.CutSuffix(name, "."+strings.ToLower(column)); ok {
+		return table
+	}
+	return ""
+}
+
+func (builder *QueryBuilder) scanProjectColRef(node *plan.Node, globalRef [2]int32, colPos int32) *plan.ColRef {
+	ref := &plan.ColRef{
+		RelPos: 0,
+		ColPos: colPos,
+		Name:   builder.nameByColRef[globalRef],
+	}
+	// Covering-index rewrites retain the source binding in the display name.
+	// Publish it for every projected column, including a row-count carrier.
+	if node.IndexScanInfo.IsIndexScan {
+		tableName := qualifiedColumnTableName(ref.Name, node.TableDef.Cols[colPos].Name)
+		if !strings.EqualFold(tableName, node.TableDef.Name) {
+			ref.TblName = tableName
+		}
+	}
+	return ref
+}
+
 func (builder *QueryBuilder) remapSingleColRef(col *plan.ColRef, colMap map[[2]int32][2]int32, remapInfo *RemapInfo) error {
 	mapID := [2]int32{col.RelPos, col.ColPos}
 	if mappedCol, ok := colMap[mapID]; ok {
@@ -2036,14 +2065,8 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			remapping.addColRef(internalRemapping.localToGlobal[i])
 
 			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-						Name:   builder.nameByColRef[internalRemapping.localToGlobal[i]],
-					},
-				},
+				Typ:  col.Typ,
+				Expr: &plan.Expr_Col{Col: builder.scanProjectColRef(node, internalRemapping.localToGlobal[i], int32(i))},
 			})
 		}
 
@@ -2069,14 +2092,8 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		if remapping.preserveRowCount && len(node.ProjectList) == 0 && len(node.TableDef.Cols) > 0 {
 			remapping.addColRef(internalRemapping.localToGlobal[0])
 			node.ProjectList = append(node.ProjectList, &plan.Expr{
-				Typ: node.TableDef.Cols[0].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-						Name:   builder.nameByColRef[internalRemapping.localToGlobal[0]],
-					},
-				},
+				Typ:  node.TableDef.Cols[0].Typ,
+				Expr: &plan.Expr_Col{Col: builder.scanProjectColRef(node, internalRemapping.localToGlobal[0], 0)},
 			})
 		}
 

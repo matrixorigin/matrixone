@@ -6048,9 +6048,32 @@ func makeRegularIndexOnlyScan(source *plan.Node, index *IndexDef, scan *plan.Nod
 	return scan
 }
 
+// nameRegularIndexOnlyScan retains the source binding in EXPLAIN column
+// names. The hidden table definition and object references remain physical.
+func (builder *QueryBuilder) nameRegularIndexOnlyScan(source, scan *plan.Node) {
+	tag := scan.BindingTags[0]
+	sourceTag := source.BindingTags[0]
+	var tableName string
+	if ctx := builder.ctxByNode[source.NodeId]; ctx != nil {
+		if binding := ctx.bindingByTag[sourceTag]; binding != nil {
+			tableName = binding.table
+		}
+	}
+	if tableName == "" && len(source.TableDef.Cols) > 0 {
+		tableName = qualifiedColumnTableName(builder.nameByColRef[[2]int32{sourceTag, 0}], source.TableDef.Cols[0].Name)
+	}
+	if tableName == "" {
+		builder.addNameByColRef(tag, scan.TableDef)
+		return
+	}
+	for i, col := range scan.TableDef.Cols {
+		builder.nameByColRef[[2]int32{tag, int32(i)}] = tableName + "." + col.Name
+	}
+}
+
 // appendRegularIndexOnlyScan publishes an already constructed scan.
 func (builder *QueryBuilder) appendRegularIndexOnlyScan(source, scan *plan.Node) int32 {
-	builder.addNameByColRef(scan.BindingTags[0], scan.TableDef)
+	builder.nameRegularIndexOnlyScan(source, scan)
 	id := builder.appendNode(scan, builder.ctxByNode[source.NodeId])
 	builder.inheritIndexHints(id, source.NodeId)
 	forceScanNodeStatsTP(id, builder)
