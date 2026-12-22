@@ -16,8 +16,6 @@ package plan
 
 import (
 	"maps"
-	"slices"
-	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
@@ -53,8 +51,7 @@ func (builder *QueryBuilder) rewriteSmallOuterExistentialMarks(rootID int32) boo
 		return false
 	}
 	marks := make(map[[2]int32]*plan.Expr)
-	distinct := sync.OnceValue(func() bool { return !builder.hasFixedLeftJoin(rootID) })
-	builder.collectSmallOuterExistentialMarks(rootID, marks, distinct)
+	builder.collectSmallOuterExistentialMarks(rootID, marks)
 	if len(marks) == 0 {
 		return false
 	}
@@ -86,31 +83,20 @@ func (builder *QueryBuilder) replaceExistentialMarks(nodeID int32, marks map[[2]
 	return kept
 }
 
-// hasFixedLeftJoin reports whether the plan keeps a LEFT join. Without an
-// equality it never becomes a RIGHT join, and no runtime filter crosses an
-// aggregate in a plan with a LEFT join (deepRuntimeFilterTreeNode).
-func (builder *QueryBuilder) hasFixedLeftJoin(nodeID int32) bool {
-	node := builder.qry.Nodes[nodeID]
-	if node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_LEFT && !builder.IsEquiJoin(node) {
-		return true
-	}
-	return slices.ContainsFunc(node.Children, builder.hasFixedLeftJoin)
-}
-
-func (builder *QueryBuilder) collectSmallOuterExistentialMarks(nodeID int32, marks map[[2]int32]*plan.Expr, distinct func() bool) {
+func (builder *QueryBuilder) collectSmallOuterExistentialMarks(nodeID int32, marks map[[2]int32]*plan.Expr) {
 	node := builder.qry.Nodes[nodeID]
 	for _, child := range node.Children {
-		builder.collectSmallOuterExistentialMarks(child, marks, distinct)
+		builder.collectSmallOuterExistentialMarks(child, marks)
 	}
-	if markTag, mark := builder.existentialMarkToLeftJoin(node, distinct); mark != nil {
+	if markTag, mark := builder.existentialMarkToLeftJoin(node); mark != nil {
 		marks[[2]int32{markTag, 0}] = mark
 	}
 }
 
 // existentialMarkToLeftJoin rewrites one MARK join in place and returns its
 // mark tag and the expression that replaces the mark, or nil when the join
-// does not qualify. Without distinct, only the primary key qualifies.
-func (builder *QueryBuilder) existentialMarkToLeftJoin(node *plan.Node, distinct func() bool) (int32, *plan.Expr) {
+// does not qualify.
+func (builder *QueryBuilder) existentialMarkToLeftJoin(node *plan.Node) (int32, *plan.Expr) {
 	if node.NodeType != plan.Node_JOIN || node.JoinType != plan.Node_MARK || !node.MarkExistenceOnly ||
 		len(node.Children) != 2 || len(node.BindingTags) != 1 || len(node.OnList) == 0 {
 		return 0, nil
@@ -202,9 +188,6 @@ func (builder *QueryBuilder) existentialMarkToLeftJoin(node *plan.Node, distinct
 		}
 	}
 	if !unique && len(groupBy) != 1 {
-		return 0, nil
-	}
-	if !unique && !distinct() {
 		return 0, nil
 	}
 

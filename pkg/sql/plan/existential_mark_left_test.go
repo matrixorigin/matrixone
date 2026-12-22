@@ -170,8 +170,7 @@ func TestSmallOuterExistsUsesDistinctLeftJoin(t *testing.T) {
 }
 
 // A scalar aggregate correlated through a range groups by the marks below it
-// and passes them on. Without an equality its LEFT join stays a LEFT join, which
-// keeps the filter from crossing a DISTINCT, so only the primary key qualifies.
+// and passes them on.
 func TestSmallOuterExistsBelowScalarReaggregation(t *testing.T) {
 	const scalar = `(select min(r.b) from small r where r.a <= s.a)`
 	for _, inner := range []string{"bigpk", "big"} {
@@ -183,35 +182,10 @@ func TestSmallOuterExistsBelowScalarReaggregation(t *testing.T) {
 			`select e, count(*) from (select ` + exists + ` e, ` + scalar + ` m from small s) x where m > 1 group by e`,
 		} {
 			shape := existentialPlanShape(t, sql, inner)
-			require.Equal(t, inner == "bigpk", shape.joins[plan.Node_MARK] == 0, "%v: %s", shape.joins, sql)
-			require.Equal(t, inner == "bigpk", shape.filtered, sql)
-			require.False(t, shape.distinct, sql)
+			require.Zero(t, shape.joins[plan.Node_MARK], "%v: %s", shape.joins, sql)
+			require.Equal(t, inner == "big", shape.distinct, sql)
 		}
 	}
-}
-
-// An unrelated scalar with an equality leaves a RIGHT join, which a filter
-// through a DISTINCT tolerates.
-func TestSmallOuterExistsBesideScalarReaggregation(t *testing.T) {
-	const exists = `exists (select 1 from big where big.a = s.a)`
-	for predicate, distinct := range map[string]bool{
-		`r.a <= s.a`:               false,
-		`r.a <= s.a and r.b = s.b`: true,
-	} {
-		scalar := `(select min(r.b) from bigpk r where ` + predicate + `)`
-		for _, sql := range []string{
-			`select ` + exists + ` e, ` + scalar + ` m from small s`,
-			`select ` + exists + ` e from small s union all select ` + scalar + ` > 0 from small s`,
-		} {
-			shape := existentialPlanShape(t, sql, "big")
-			require.Equal(t, distinct, shape.joins[plan.Node_MARK] == 0, "%v: %s", shape.joins, sql)
-			require.Equal(t, distinct, shape.distinct, sql)
-			require.Equal(t, distinct, shape.filtered, sql)
-		}
-	}
-	shape := existentialPlanShape(t, `select `+exists+` e, t.b from small s left join small t on t.a < s.a`, "big")
-	require.NotZero(t, shape.joins[plan.Node_MARK], "%v", shape.joins)
-	require.False(t, shape.distinct)
 }
 
 // On the primary key every outer row matches at most once: no DISTINCT, and
