@@ -184,3 +184,27 @@ func TestValidateUTReportRequiresPackageCompletion(t *testing.T) {
 		t.Fatalf("completed package rejected: status=%d %s", status, output)
 	}
 }
+
+func TestValidateUTReportSurvivesDecoderLimits(t *testing.T) {
+	const start = `{"Action":"run","Package":"example.test","Test":"TestLater"}` + "\n"
+	const fail = `{"Action":"fail","Package":"example.test","Test":"TestLater"}` + "\n"
+	report := start + strings.Repeat("[", 10000) + "\n" +
+		`{"n":` + strings.Repeat("9", 5000) + "\n" + fail
+	for _, strict := range []bool{false, true} {
+		output, status := runUTReportValidator(t, report, strict)
+		if (strict && status != 1) || (!strict && status != 0) ||
+			!strings.Contains(output, "test_terminals=1") ||
+			!strings.Contains(output, "malformed=2 incomplete=0") ||
+			!strings.Contains(output, "report contains 2 malformed JSON") {
+			t.Fatalf("strict=%t status=%d: %s", strict, status, output)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "report.json")
+	if err := os.WriteFile(path, []byte(report), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	output, err := exec.Command("python3", "validate_ut_report.py", "--emit-analyzer-input", path).CombinedOutput()
+	if err != nil || string(output) != start+fail {
+		t.Fatalf("analyzer input: %v %q", err, output)
+	}
+}

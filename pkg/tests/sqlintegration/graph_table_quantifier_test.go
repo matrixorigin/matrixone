@@ -464,3 +464,75 @@ func TestGraphTableAnyShortestNarrowFirstEdge(t *testing.T) {
 		}
 	})
 }
+
+// An edge may point to a vertex that does not exist. No path ends there or
+// passes through it, and the search does not fail at cte_max_recursion_depth
+// because of it.
+func TestGraphTableAnyShortestDanglingEdge(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		conn := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		defer cleanupSQLIntegration(t, cn, "drop database if exists pgq_dangling")
+		pgExec(t, ctx, conn, "create database pgq_dangling", "use pgq_dangling",
+			"create table v (id int primary key, up int)", "insert into v values (1, 2), (2, 99), (3, null)",
+			"create table e (id int primary key, src int, dst int)",
+			// 99 does not exist, but has an edge to 3.
+			"insert into e values (1, 1, 2), (2, 2, 99), (3, 99, 3)",
+			"create property graph g vertex tables (v as v key (id) label v properties (id)) edge tables (e as e key (id) "+
+				"source key (src) references v (id) destination key (dst) references v (id) label e no properties)",
+			// The same edges in the rows of the vertices.
+			"create property graph same vertex tables (v as v key (id) label v properties (id)) edge tables (v as e key (id) "+
+				"source key (id) references v (id) destination key (up) references v (id) label e no properties)")
+		for _, graph := range []string{"g", "same"} {
+			search := func(quantifier string) []string {
+				return graphRows(t, ctx, conn, "select * from graph_table("+graph+" match p = any shortest (a where a.id = 1)-[is e]->"+quantifier+
+					"(b) columns (b.id as b, path_length(p) as n)) order by b")
+			}
+			for _, depth := range []string{"1000", "1"} {
+				pgExec(t, ctx, conn, "set cte_max_recursion_depth = "+depth)
+				require.Equal(t, []string{"1|0", "2|1"}, search("*"), graph+" at depth "+depth)
+				require.Equal(t, []string{"2|1"}, search("+"), graph+" at depth "+depth)
+			}
+		}
+		// With a direct edge 2->3, the path to 3 has two edges, not three.
+		pgExec(t, ctx, conn, "set cte_max_recursion_depth = 1000", "insert into e values (4, 2, 3)")
+		require.Equal(t, []string{"1|0", "2|1", "3|2"}, graphRows(t, ctx, conn,
+			"select * from graph_table(g match p = any shortest (a where a.id = 1)-[is e]->*(b) columns (b.id as b, path_length(p) as n)) order by b"))
+	})
+}
+
+// cte_max_recursion_depth limits recursive CTEs, not ANY SHORTEST searches:
+// they end when no round reaches a new vertex.
+func TestGraphTableAnyShortestBeyondRecursionDepth(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		conn := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		defer cleanupSQLIntegration(t, cn, "drop database if exists pgq_long_chain")
+		// A chain of eight edges, and a cycle back to its start.
+		pgExec(t, ctx, conn, "create database pgq_long_chain", "use pgq_long_chain",
+			"create table v (id int primary key)", "insert into v select result from generate_series(1, 9) g",
+			"create table e (id int primary key, src int, dst int)", "insert into e select result, result, result + 1 from generate_series(1, 8) g",
+			"insert into e values (9, 9, 1)",
+			"create property graph g vertex tables (v as v key (id) label v properties (id)) edge tables (e as e key (id) "+
+				"source key (src) references v (id) destination key (dst) references v (id) label e no properties)",
+			"set cte_max_recursion_depth = 5")
+		for quantifier, want := range map[string]string{"*": "9|8", "+": "9|9", "{2,}": "9|10", "{10,}": "9|18", "{1,50}": "9|9"} {
+			require.Equal(t, []string{want}, graphRows(t, ctx, conn, "select count(*), max(n) from graph_table(g match p = any shortest (a where a.id = 1)-[is e]->"+
+				quantifier+"(b) columns (path_length(p) as n)) x"), quantifier)
+		}
+		require.Equal(t, []string{"81|4"}, graphRows(t, ctx, conn, "select count(*), max(n) from graph_table(g match p = any shortest (a)-[is e]-*(b) columns (path_length(p) as n)) x"))
+		// The same search written as a recursive CTE still stops at the limit.
+		for _, query := range []string{
+			"with recursive r(id, n) as (select 1, 0 union all select e.dst, r.n + 1 from r join e on e.src = r.id where r.n < 8) select count(*) from r",
+			"with recursive r(id) as (select 1 union select e.dst from r join e on e.src = r.id) select count(*) from r",
+		} {
+			require.ErrorContains(t, graphQueryError(ctx, conn, query), "recursive level out of range", query)
+		}
+	})
+}
