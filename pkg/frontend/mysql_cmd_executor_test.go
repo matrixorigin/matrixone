@@ -5902,6 +5902,7 @@ func TestRefreshStatementScopedSessionInfo(t *testing.T) {
 	ses.SetTenantInfo(killTestIdentity("sys", 0, "root", 0, "moadmin"))
 	refreshStatementScopedSessionInfo(ses, proc)
 	require.Equal(t, "sys", proc.Base.SessionInfo.Account)
+	require.Same(t, ses.GetTimeZone(), proc.Base.SessionInfo.TimeZone)
 	require.Equal(t, "root", proc.Base.SessionInfo.User)
 	require.Equal(t, "moadmin", proc.Base.SessionInfo.Role)
 	// Statements within one request reuse proc, including prepared EXECUTE.
@@ -5918,8 +5919,11 @@ func TestRefreshStatementScopedSessionInfo(t *testing.T) {
 	require.Empty(t, proc.Base.SessionInfo.Role)
 
 	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "ANSI_QUOTES"))
+	updatedTimeZone := time.FixedZone("UTC+8", 8*60*60)
+	ses.timeZone = updatedTimeZone
 	refreshStatementScopedSessionInfo(ses, proc)
 	require.False(t, proc.Base.SessionInfo.MatrixOneNativeMode)
+	require.Same(t, updatedTimeZone, proc.Base.SessionInfo.TimeZone)
 	require.Equal(t, uint64(1), proc.Base.SessionInfo.AutoIncrementIncrement)
 	require.Equal(t, uint64(1), proc.Base.SessionInfo.AutoIncrementOffset)
 
