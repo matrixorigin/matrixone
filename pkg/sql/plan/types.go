@@ -610,6 +610,7 @@ type BindContext struct {
 	mysqlSpecialRawProjectPositions map[int32]int32
 
 	groupByAst      map[string]int32
+	groupAstByPos   map[int32]tree.Expr // registered group expressions by output position
 	groupByParamAst map[string]int32
 	aggregateByAst  map[string]int32
 	sampleByAst     map[string]int32

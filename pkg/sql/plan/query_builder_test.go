@@ -6719,6 +6719,56 @@ func TestGroupConcatGroupingSetDistinctQualifiedSourceIdentity(t *testing.T) {
 	}
 }
 
+type groupingSetCaseSensitiveContext struct {
+	*MockCompilerContext
+}
+
+func (*groupingSetCaseSensitiveContext) GetLowerCaseTableNames() int64 { return 0 }
+
+func TestGroupConcatGroupingSetDistinctCaseSensitiveAliases(t *testing.T) {
+	const sql = "SELECT DISTINCT a.K AS selected_k, LENGTH(GROUP_CONCAT(a.v)) AS n " +
+		"FROM t AS a CROSS JOIN t AS A GROUP BY GROUPING SETS ((1), (A.k)) ORDER BY "
+	for _, tc := range []struct {
+		orderBy string
+		wantErr bool
+	}{
+		{"a.k + 1", false},
+		{"a.K + 1", false},
+		{"A.K + 1", true},
+	} {
+		t.Run(tc.orderBy, func(t *testing.T) {
+			mock := newGroupConcatGroupingSetOptimizer()
+			ctx := &groupingSetCaseSensitiveContext{MockCompilerContext: &mock.ctxt}
+			stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql+tc.orderBy, ctx.GetLowerCaseTableNames())
+			require.NoError(t, err)
+			p, err := BuildPlan(ctx, stmt, false)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, []string{"selected_k", "n"}, p.GetQuery().Headings)
+			requireGroupingSetMaterializedOrder(t, p.GetQuery(), 1, 0, 0, 0)
+		})
+	}
+}
+
+func TestGroupConcatGroupingSetDistinctIdentifierComparison(t *testing.T) {
+	mock := newGroupConcatGroupingSetOptimizer()
+	const longS = "\u017f"
+	mock.ctxt.tables["t"].Cols[0].Name = "s"
+	mock.ctxt.tables["t"].Cols = append(mock.ctxt.tables["t"].Cols,
+		&ColDef{Name: longS, ColId: 2, Typ: plan.Type{Id: int32(types.T_int32), NotNullable: true}})
+
+	// SQL identifier comparison distinguishes long s from ASCII s.
+	p, err := runOneStmt(mock, t,
+		"SELECT DISTINCT t.s AS selected_s, LENGTH(GROUP_CONCAT(v)) AS n FROM t "+
+			"GROUP BY GROUPING SETS ((1), (t.`"+longS+"`)) ORDER BY S + 1")
+	require.NoError(t, err)
+	require.Equal(t, []string{"selected_s", "n"}, p.GetQuery().Headings)
+	requireGroupingSetMaterializedOrder(t, p.GetQuery(), 1, 0, 0, 0)
+}
+
 func TestGroupConcatGroupingSetDistinctUsingIdentity(t *testing.T) {
 	newOptimizer := func() *MockOptimizer {
 		mock := newGroupConcatGroupingSetOptimizer()

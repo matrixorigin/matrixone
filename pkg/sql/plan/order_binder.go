@@ -241,8 +241,8 @@ func (b *distinctOrderBinder) sourceProjectPosition(qualified tree.Expr, fields 
 	if !grouped {
 		// Include unselected grouping expressions when resolving equivalent
 		// spellings, since their group slots can be nulled independently.
-		for groupAst, pos := range b.ctx.groupByAst {
-			if !strings.EqualFold(astKey, groupAst) {
+		for pos, groupAst := range b.ctx.groupAstByPos {
+			if !orderExprEqual(qualified, groupAst) {
 				continue
 			}
 			if grouped && groupPos != pos {
