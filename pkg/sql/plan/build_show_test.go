@@ -1307,7 +1307,7 @@ func TestShowAndTruncatePreserveDeclaredTextCollations(t *testing.T) {
 		built, err := BuildPlan(mock.CurrentContext(), stmt, false)
 		require.NoError(t, err)
 		def := built.GetDdl().GetCreateTable().GetTableDef()
-		def.Createsql = canonicalCreateTableSQL(stmt.(*tree.CreateTable))
+		def.Createsql = stmt.(*tree.CreateTable).ReplaySQL()
 		return def
 	}
 	source := build("create table source_t (a varchar(10) collate utf8mb4_spanish_ci, b varchar(10) collate utf8mb4_general_ci)")
