@@ -601,11 +601,13 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 	}
 
 	// Merge Run normally.
+	// A lazy branch can be retired by the goroutine that runs its union.
+	var drains atomic.Bool
+	defer func() { s.drainsOtherStep = drains.Load() }()
 	retireUnstarted := func(scope *Scope, cause error) error {
-		// A failure cancels the other steps as soon as this scope has returned it.
-		// Draining before that would let them run on, and fail first.
-		if process.IsPipelineCancellationError(cause) {
-			c.drainCrossStepInputs(scope)
+		// A failure cancels the other steps, which need no drain then.
+		if process.IsPipelineCancellationError(cause) && c.drainCrossStepInputs(scope) {
+			drains.Store(true)
 		}
 		return cleanScopeTreeWithStartFail(scope, cause, c.isPrepare)
 	}
@@ -929,11 +931,11 @@ const crossStepDrainCheckInterval = time.Second
 // It must be called before the tree is cleaned. Only runOnce waits for the
 // drain: a failure found later in this step must not wait for the senders. A
 // step that panicked leaves its edges open, so the drain gives up once every
-// step has returned.
-func (c *Compile) drainCrossStepInputs(tree *Scope) {
+// step has returned. It reports whether there is anything to drain.
+func (c *Compile) drainCrossStepInputs(tree *Scope) bool {
 	inputs := tree.crossStepInputs(nil)
 	if len(inputs) == 0 {
-		return
+		return false
 	}
 	receiver := process.InitPipelineSignalReceiverFromProcess(tree.Proc, inputs)
 	c.crossStepDrains.Add(1)
@@ -948,6 +950,13 @@ func (c *Compile) drainCrossStepInputs(tree *Scope) {
 			}
 		}
 	}()
+	return true
+}
+
+// drainsOtherSteps reports whether the last run of the scope tree drains another
+// step.
+func (s *Scope) drainsOtherSteps() bool {
+	return s != nil && (s.drainsOtherStep || slices.ContainsFunc(s.PreScopes, (*Scope).drainsOtherSteps))
 }
 
 // crossStepInputs appends the edges on which other steps send to the scope

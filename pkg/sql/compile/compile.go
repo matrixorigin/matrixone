@@ -871,6 +871,21 @@ func (c *Compile) preferPrimaryScopeResult(current, candidate scopeRunResult) sc
 	return candidate
 }
 
+// preferDrainingStep arbitrates between the errors of two steps. A step that
+// drains another one lets it run on, and it can then fail and report first. The
+// error of the draining step is still the one of the query: without the drain
+// the other step would not have come that far.
+func (c *Compile) preferDrainingStep(current, candidate scopeRunResult) scopeRunResult {
+	if current.err != nil && candidate.err != nil &&
+		candidate.scope.drainsOtherSteps() && !current.scope.drainsOtherSteps() &&
+		!c.isRetryErr(current.err) && c.proc.GetQueryContextError() == nil &&
+		!process.IsPipelineCancellationError(process.UnwrapPipelineFailure(candidate.err)) &&
+		!errors.Is(candidate.err, process.ErrPipelineEndSignalDeliveryFailed) {
+		return candidate
+	}
+	return c.preferPrimaryScopeResult(current, candidate)
+}
+
 func (c *Compile) canRetry(err error) bool {
 	if c.disableRetry || c.proc.IncrStatementDisabled() {
 		return false
@@ -1191,7 +1206,7 @@ func (c *Compile) runOnce() (quiesced bool, err error) {
 					}
 				}
 			}
-			resultToThrowOut = c.preferPrimaryScopeResult(resultToThrowOut, result)
+			resultToThrowOut = c.preferDrainingStep(resultToThrowOut, result)
 		}
 		close(errC)
 		c.stepsReturned.Store(true)

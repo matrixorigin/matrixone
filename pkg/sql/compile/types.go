@@ -198,6 +198,10 @@ type Scope struct {
 	// IsRemote means the pipeline is remote
 	IsRemote bool
 
+	// drainsOtherStep is set by a run of this scope that retired a pre-scope and
+	// drains what another step sends to it. See preferDrainingStep.
+	drainsOtherStep bool
+
 	// IsLoad means the pipeline is load
 	IsLoad bool
 

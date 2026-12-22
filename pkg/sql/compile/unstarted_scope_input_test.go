@@ -19,10 +19,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
@@ -74,6 +77,7 @@ func TestCanceledUnstartedScopeDrainsOtherStep(t *testing.T) {
 			}
 
 			const batches = 5
+			require.True(t, parent.drainsOtherSteps())
 			for range batches {
 				require.True(t, edge.SendDataDirect(ctx, batch.NewWithSize(0), proc.Mp()))
 			}
@@ -131,4 +135,29 @@ func TestCrossStepInputs(t *testing.T) {
 	inputs := root.crossStepInputs(nil)
 	require.Len(t, inputs, 1)
 	require.Same(t, step.Proc.Reg.MergeReceivers[0], inputs[0])
+}
+
+// The other step can fail first only because it is drained. The query reports
+// the failure of the step that drains it, whichever comes first.
+func TestPreferDrainingStep(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	txnOperator := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
+	txnOperator.EXPECT().Txn().Return(txn.TxnMeta{Isolation: txn.TxnIsolation_RC}).AnyTimes()
+	proc.Base.TxnOperator = txnOperator
+	c := &Compile{proc: proc}
+	reader := scopeRunResult{err: moerr.NewInternalErrorNoCtx("reader"),
+		scope: &Scope{PreScopes: []*Scope{{drainsOtherStep: true}}}}
+	other := scopeRunResult{err: moerr.NewInternalErrorNoCtx("other"), scope: &Scope{}}
+	require.Equal(t, reader, c.preferDrainingStep(other, reader))
+	require.Equal(t, reader, c.preferDrainingStep(reader, other))
+
+	// Without a drain, or if the reader only saw the cancellation, the first
+	// failure stays.
+	plain := scopeRunResult{err: reader.err, scope: &Scope{}}
+	require.Equal(t, other, c.preferDrainingStep(other, plain))
+	canceled := scopeRunResult{err: context.Canceled, scope: reader.scope}
+	require.Equal(t, other, c.preferDrainingStep(other, canceled))
+	retry := scopeRunResult{err: moerr.NewTxnNeedRetryNoCtx(), scope: &Scope{}}
+	require.Equal(t, retry, c.preferDrainingStep(retry, reader))
+	require.Equal(t, reader, c.preferDrainingStep(scopeRunResult{scope: &Scope{}}, reader))
 }
