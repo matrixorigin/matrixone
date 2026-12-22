@@ -41,9 +41,9 @@ Before building MatrixOne, ensure you have the following installed:
    - Pre-installed on macOS. On Debian/Ubuntu, run `sudo apt install patch curl perl`. On Fedora/RHEL, run `sudo dnf install patch curl perl-Digest-SHA`.
    - Verify: `command -v patch curl shasum`
 
-`make build` checks the tools needed for the third-party libraries (6 to 8 and the
-C/C++ compiler) before it compiles them, and lists every missing one. To run only
-that check, use `make -C thirdparties check-tools`.
+`make build` checks the tools needed for the third-party libraries (6 to 8) before
+it compiles them, and lists every missing one. To run only that check, use
+`make -C thirdparties check-tools`.
 
 ---
 

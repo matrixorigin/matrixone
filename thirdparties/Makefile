@@ -113,53 +113,42 @@ all: init usearch xxhash jemalloc pbitmap onnxruntime tinycc
 # restored from a cache or another worktree needs none of them.
 # A downloaded file that is there but outdated is left to the download script,
 # which verifies it and names the missing curl itself.
-# The compilers that can build usearch: CMake looks for one itself unless CC or
-# CXX is set. A quoted command is not checked.
-command=$(if $(findstring ",$(1))$(findstring ',$(1))$(findstring \,$(1)),,$(firstword $(1)))
-CC_CANDIDATES=$(if $(filter default undefined,$(origin CC)),cc gcc clang,$(call command,$(CC)))
-CXX_CANDIDATES=$(if $(filter default undefined,$(origin CXX)),c++ g++ clang++,$(call command,$(CXX)))
+# The compiler is not checked: CC and CXX can be any command, and CMake looks for
+# one in more places than PATH.
 # The prerequisites that make Make rebuild a library, for its rule and the check.
 USEARCH_DEPS=install/include/fp16.h install/include/stringzilla/stringzilla.h
-PBITMAP_DEPS=$(PBITMAP_TAR)
 TINYCC_DEPS=$(TINYCC_TAR) tinycc-xcall.patch
 # $(call requested,names): not empty if this run was asked for one of the names.
 requested=$(filter all check-tools $(1),$(or $(MAKECMDGOALS),all))
 check-tools:
-	@missing=; brew=; apt=; \
-	have() { for c in "$$@"; do command -v "$$c" >/dev/null 2>&1 && return 0; done; return 1; }; \
-	add() { \
-		case " $$missing " in *" $$1 "*) return 0 ;; esac; \
-		missing="$${missing:+$$missing }$$1"; brew="$$brew$${2:+ $$2}"; \
-		case " $$apt " in *" $$3 "*) ;; *) apt="$$apt $$3" ;; esac; \
+	@missing=; packages=; \
+	need() { \
+		command -v "$$1" >/dev/null 2>&1 && return; \
+		case " $$missing " in *" $$1 "*) return ;; esac; \
+		missing="$$missing $$1"; packages="$$packages $${2:-$$1}"; \
 	}; \
-	need() { have "$$1" || add "$$1" "$${2-$$1}" "$${3-$$1}"; }; \
-	need_compiler() { [ $$# -eq 0 ] || have "$$@" || add "$$1" "" build-essential; }; \
 	builds() { \
 		[ -n "$$1" ] || return 1; \
 		lib=$$2; shift 2; [ -e "$$lib" ] || return 0; \
 		for dep in "$$@"; do [ -e "$$dep" ] && [ ! "$$dep" -nt "$$lib" ] || return 0; done; \
 		return 1; \
 	}; \
-	if builds "$(call requested,usearch install/include/usearch.h)" install/include/usearch.h $(USEARCH_DEPS); then \
-		need cmake; need_compiler $(CC_CANDIDATES); need_compiler $(CXX_CANDIDATES); \
-	fi; \
+	if builds "$(call requested,usearch install/include/usearch.h)" install/include/usearch.h $(USEARCH_DEPS); then need cmake; fi; \
 	if builds "$(call requested,jemalloc install/lib/libjemalloc.a)" install/lib/libjemalloc.a; then \
 		case "$$(tar --version 2>/dev/null)" in bsdtar*) ;; *) need bzip2 ;; esac; \
-		need shasum perl perl; need_compiler $(call command,$(CC)); \
+		need shasum perl; \
 	fi; \
-	if builds "$(call requested,tinycc install/lib/$(TINYCC_LIB))" install/lib/$(TINYCC_LIB) $(TINYCC_DEPS); then need patch; need shasum perl perl; need_compiler $(call command,$(CC)); fi; \
-	if builds "$(call requested,pbitmap install/lib/libpbitmap.a)" install/lib/libpbitmap.a $(PBITMAP_DEPS); then need_compiler $(call command,$(CC)); fi; \
+	if builds "$(call requested,tinycc install/lib/$(TINYCC_LIB))" install/lib/$(TINYCC_LIB) $(TINYCC_DEPS); then need patch; need shasum perl; fi; \
 	if [ -n "$(call requested,onnxruntime)" ] && [ ! -f "install/lib/$(ONNX_LIB)" ] && [ ! -f "$(ONNX_PREBUILT_DIR)/$(ONNX_LIB)" ]; then \
-		need "$${MO_DOWNLOAD_CURL_BIN:-curl}" curl curl; \
+		need "$${MO_DOWNLOAD_CURL_BIN:-curl}" curl; \
 	fi; \
 	[ -n "$$missing" ] || exit 0; \
 	{ \
-		echo "missing build tools: $$missing"; \
+		echo "missing build tools:$$missing"; \
 		if [ "$(UNAME_S)" = darwin ]; then \
-			[ -z "$$brew" ] || echo "  install with: brew install$$brew"; \
-			case "$$apt " in *" build-essential "*) echo "  install the compiler with: xcode-select --install" ;; esac; \
+			echo "  install with: brew install$$packages"; \
 		else \
-			echo "  on Debian/Ubuntu, install with: sudo apt install$$apt"; \
+			echo "  on Debian/Ubuntu, install with: sudo apt install$$packages"; \
 		fi; \
 		echo '  see "Prerequisites" in BUILD.md'; \
 	} >&2; \
@@ -241,7 +230,7 @@ endif
 # -march=armv8-a on arm64.
 pbitmap: install/lib/libpbitmap.a
 
-install/lib/libpbitmap.a: $(PBITMAP_DEPS) | init
+install/lib/libpbitmap.a: $(PBITMAP_TAR) | init
 	rm -rf $(PBITMAP_DIR)
 	mkdir -p $(PBITMAP_DIR)
 	tar xzf $(PBITMAP_TAR) -C $(PBITMAP_DIR) --strip-components=1
