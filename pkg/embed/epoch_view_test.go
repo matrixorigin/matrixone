@@ -262,8 +262,8 @@ func TestUnixTimestampViewUpgrade(t *testing.T) {
 			nullability := make(map[string]string)
 			for rows.Next() {
 				var field, typ, nullable string
-				var key, def, extra, comment any
-				require.NoError(t, rows.Scan(&field, &typ, &nullable, &key, &def, &extra, &comment))
+				var key, def, extra any
+				require.NoError(t, rows.Scan(&field, &typ, &nullable, &key, &def, &extra))
 				nullability[field] = nullable
 			}
 			require.NoError(t, rows.Err())
@@ -335,14 +335,14 @@ func checkIntegralEpochColumns(t *testing.T, ctx context.Context, conn *sql.Conn
 	defer rows.Close()
 	for _, want := range []string{"x", "y", "z", "u"} {
 		var field, typ string
-		var nullable, key, def, extra, comment any
+		var nullable, key, def, extra any
 		require.True(t, rows.Next(), name)
-		require.NoError(t, rows.Scan(&field, &typ, &nullable, &key, &def, &extra, &comment))
+		require.NoError(t, rows.Scan(&field, &typ, &nullable, &key, &def, &extra))
 		require.Equal(t, want, field)
 		if field == "u" {
-			require.Contains(t, typ, "BIGINT")
+			require.Equal(t, "bigint", typ, name)
 		} else {
-			require.Equal(t, "DATETIME(0)", typ, name)
+			require.Equal(t, "datetime(0)", typ, name)
 		}
 	}
 	require.False(t, rows.Next())
