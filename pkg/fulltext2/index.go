@@ -613,42 +613,73 @@ func (gs *globalStats) avgdl(seg *Segment) float64 {
 // crossover; below it serial wins.
 const ceilPrepassMinSegPerWorker = 8
 
-// fanOut visits segments in the supplied order.
-func fanOut(order []int, workers int, visit func(worker, si int)) {
-	fanOutSegments(len(order), workers, func(w, i int) { visit(w, order[i]) })
+type fanOutOpt struct {
+	n       int
+	capture bool
 }
 
-// fanOutSegments claims ordinals in order using at most workers goroutines.
-// Each callback receives a stable worker ID in [0, workers). All visits are
-// attempted even after a panic, and the first panic is re-raised on the caller.
-func fanOutSegments(nseg, workers int, fn func(worker, si int)) {
-	var next atomic.Int64
-	var wg sync.WaitGroup
+// fanOut visits segments in order (or 0..opt.n-1 when order is nil) using at
+// most workers goroutines. Each callback receives a stable worker ID in
+// [0, workers). All visits are attempted even after a panic, and the first
+// panic is re-raised on the caller unless capture is set.
+func fanOut(order []int, workers int, visit func(worker, si int), opts ...fanOutOpt) any {
+	n := len(order)
+	capture := false
+	if len(opts) != 0 {
+		if order == nil {
+			n = opts[0].n
+		}
+		capture = opts[0].capture
+	}
+	if workers <= 0 || n <= 0 {
+		return nil
+	}
 	var once sync.Once
 	var panicked any
-	run := func(worker, si int) {
+	run := func(worker, i int) {
 		defer func() {
 			if r := recover(); r != nil {
 				once.Do(func() { panicked = r })
 			}
 		}()
-		fn(worker, si)
+		si := i
+		if order != nil {
+			si = order[i]
+		}
+		visit(worker, si)
 	}
-	for worker := range min(workers, nseg) {
-		wg.Go(func() {
-			for {
-				i := int(next.Add(1) - 1)
-				if i >= nseg {
-					return
+	if workers == 1 || n == 1 {
+		for i := range n {
+			run(0, i)
+		}
+	} else {
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		for worker := range min(workers, n) {
+			wg.Go(func() {
+				for {
+					i := int(next.Add(1) - 1)
+					if i >= n {
+						return
+					}
+					run(worker, i)
 				}
-				run(worker, i)
-			}
-		})
+			})
+		}
+		wg.Wait()
 	}
-	wg.Wait()
+	if capture {
+		return panicked
+	}
 	if panicked != nil {
 		panic(panicked)
 	}
+	return nil
+}
+
+// fanOutSegments claims ordinals 0..nseg-1 using at most workers goroutines.
+func fanOutSegments(nseg, workers int, fn func(worker, si int)) {
+	fanOut(nil, workers, fn, fanOutOpt{n: nseg})
 }
 
 func (idx *Index) wandPrepass(q BoolQuery, algo ScoreAlgo, gs *globalStats, workers int) (order []int, ceil []float32) {

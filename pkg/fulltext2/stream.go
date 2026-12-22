@@ -434,26 +434,25 @@ func (idx *Index) streamSegments(sink *streamSink, workers int, visit func(s *st
 	consumed := make(chan struct{})
 	go func() {
 		defer close(consumed)
-		defer func() {
-			if p := recover(); p != nil {
-				emitPanic = p
-				stopAll()
-				// Emit may have already recycled the batch it received.
-				// The queue still owns every batch that never reached emit.
-				for out := range batches {
+		emitPanic = fanOut(nil, 1, func(_, _ int) {
+			for out := range batches {
+				if emitErr != nil || streamCanceled(idx.streamDone) {
 					PutColumnBuffer(out.Keys)
+					continue
+				}
+				if e := sink.emit(out); e != nil {
+					emitErr = e
+					PutColumnBuffer(out.Keys)
+					stopAll()
 				}
 			}
-		}()
-		for out := range batches {
-			if emitErr != nil || streamCanceled(idx.streamDone) {
+		}, fanOutOpt{n: 1, capture: true})
+		if emitPanic != nil {
+			stopAll()
+			// Emit may have already recycled the batch it received.
+			// The queue still owns every batch that never reached emit.
+			for out := range batches {
 				PutColumnBuffer(out.Keys)
-				continue
-			}
-			if e := sink.emit(out); e != nil {
-				emitErr = e
-				PutColumnBuffer(out.Keys)
-				stopAll()
 			}
 		}
 	}()
