@@ -1761,6 +1761,11 @@ func (builder *QueryBuilder) bindOnDuplicateAssignments(
 		if assignment == nil || len(assignment.Names) != 1 {
 			return nil, nil, nil, moerr.NewInvalidInput(builder.GetContext(), "invalid ON DUPLICATE KEY UPDATE assignment")
 		}
+		if bindCtx != nil && bindCtx.insertAlias != nil {
+			if err := binder.checkTargetQualifier(assignment.Names[0]); err != nil {
+				return nil, nil, nil, err
+			}
+		}
 		colName := assignment.Names[0].ColName()
 		index, ok := tableDef.Name2ColIndex[colName]
 		if !ok || index < 0 || int(index) >= len(tableDef.Cols) {

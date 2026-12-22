@@ -1,7 +1,7 @@
 drop database if exists row_alias_odku;
 create database row_alias_odku;
 use row_alias_odku;
-create table t(id int primary key, v int);
+create table t(id int primary key, v int default 7);
 insert into t values (1,10);
 insert into t values (1,20) as new on duplicate key update v=new.v;
 select count(*) from t where id=1 and v=20;
@@ -13,6 +13,26 @@ select count(*) from t where (id=1 and v=23) or (id=2 and v=8);
 2
 insert into t(id,v) values (2,11) as r(i,val) on duplicate key update v=val;
 select count(*) from t where id=2 and v=11;
+➤ count(*)[-5,64,0]  𝄀
+1
+insert into t values (3,20);
+insert into t(id) values (3) as n on duplicate key update v=n.v+1;
+invalid input: unknown row alias column 'v'
+insert into t set id=3 as n on duplicate key update v=n.v+1;
+invalid input: unknown row alias column 'v'
+insert into t values (3,5) as n on duplicate key update v=v+n.v;
+invalid input: ambiguous column reference 'v'
+insert into t values (3,5) as n on duplicate key update n.v=n.v+1;
+invalid input: unknown table 'n'
+select count(*) from t where id=3 and v=20;
+➤ count(*)[-5,64,0]  𝄀
+1
+insert into t values (3,5) as n on duplicate key update v=t.v+n.v;
+select count(*) from t where id=3 and v=25;
+➤ count(*)[-5,64,0]  𝄀
+1
+insert into t(id,v) values (3,default) as n on duplicate key update v=n.v+1;
+select count(*) from t where id=3 and v=8;
 ➤ count(*)[-5,64,0]  𝄀
 1
 drop database row_alias_odku;

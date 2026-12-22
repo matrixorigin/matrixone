@@ -122,22 +122,25 @@ func resolveInsertAlias(ctx context.Context, stmt *tree.Insert, def *plan.TableD
 	if strings.EqualFold(a.name, def.Name) {
 		return nil, moerr.NewInvalidInputf(ctx, "not unique table/alias: '%s'", a.name)
 	}
-	if len(stmt.RowAlias.Cols) == 0 {
-		return a, nil
-	}
+	// SET is normalized to an explicit target list by the parser. Do not
+	// expose omitted columns just because the projection supplies defaults.
 	targets := stmt.Columns
-	if len(targets) == 0 {
+	if targets == nil {
 		for _, col := range def.Cols {
-			if !col.Hidden {
+			if !col.Hidden && col.GeneratedCol == nil {
 				targets = append(targets, tree.Identifier(col.Name))
 			}
 		}
 	}
-	if len(targets) != len(stmt.RowAlias.Cols) {
+	names := stmt.RowAlias.Cols
+	if len(names) == 0 {
+		names = targets
+	}
+	if len(targets) != len(names) {
 		return nil, moerr.NewInvalidInput(ctx, "insert column alias count does not match the target list")
 	}
 	a.columns = make(map[string]string, len(targets))
-	for i, name := range stmt.RowAlias.Cols {
+	for i, name := range names {
 		key := strings.ToLower(string(name))
 		if _, dup := a.columns[key]; dup {
 			return nil, moerr.NewErrDupFieldName(ctx, name)
@@ -145,6 +148,18 @@ func resolveInsertAlias(ctx context.Context, stmt *tree.Insert, def *plan.TableD
 		a.columns[key] = strings.ToLower(string(targets[i]))
 	}
 	return a, nil
+}
+
+// Only the destination table can qualify an assignment target or an old-row
+// reference. The incoming row alias is visible solely in RHS expressions.
+func (b *OndupUpdateBinder) checkTargetQualifier(ref *tree.UnresolvedName) error {
+	if db := ref.DbName(); db != "" && !strings.EqualFold(db, b.tableDef.DbName) {
+		return moerr.NewInvalidInputf(b.GetContext(), "unknown table '%s.%s'", db, ref.TblName())
+	}
+	if table := ref.TblName(); table != "" && !strings.EqualFold(table, b.tableDef.Name) {
+		return moerr.NewInvalidInputf(b.GetContext(), "unknown table '%s'", table)
+	}
+	return nil
 }
 
 func (b *OndupUpdateBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isRoot bool) (*plan.Expr, error) {
@@ -156,12 +171,10 @@ func (b *OndupUpdateBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32
 		mapped, exists := a.columns[strings.ToLower(colName)]
 		switch {
 		case strings.EqualFold(qualifier, a.name):
-			if astExpr.NumParts != 2 || (a.columns != nil && !exists) {
+			if astExpr.NumParts != 2 || !exists {
 				return nil, moerr.NewInvalidInputf(b.GetContext(), "unknown row alias column '%s'", colName)
 			}
-			if exists {
-				colName = mapped
-			}
+			colName = mapped
 			tag = b.selectTag
 		case qualifier == "" && exists:
 			if _, ambiguous := b.tableDef.Name2ColIndex[colName]; ambiguous {
@@ -169,8 +182,10 @@ func (b *OndupUpdateBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32
 			}
 			tag = b.selectTag
 			colName = mapped
-		case qualifier != "" && !strings.EqualFold(qualifier, b.tableDef.Name):
-			return nil, moerr.NewInvalidInputf(b.GetContext(), "unknown table '%s'", qualifier)
+		default:
+			if err := b.checkTargetQualifier(astExpr); err != nil {
+				return nil, err
+			}
 		}
 	}
 	idx, ok := b.tableDef.Name2ColIndex[colName]
