@@ -5190,9 +5190,27 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		}
 	}
 
+	var rowFilter *plan.Expr
+	if havingBinder != nil && havingBinder.rowAlias != nil {
+		pos := havingBinder.rowAlias.idx
+		if len(ctx.aggregates) != 0 || len(ctx.windows) != 0 || ctx.sampleFunc.hasSampleFunc {
+			return 0, moerr.NewUngroupedColumn(builder.GetContext(), ctx.headings[pos], false)
+		}
+		// Refer to the projected slot rather than evaluating the alias twice.
+		value := GetColExpr(ctx.projects[pos].Typ, ctx.projectTag, pos)
+		if types.T(value.Typ.Id).IsDecimal() {
+			// Preserve small nonzero values without a floating-point conversion.
+			rowFilter, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "!=", []*plan.Expr{value, makePlan2Int64ConstExprWithType(0)})
+		} else {
+			rowFilter, err = makePlan2CastExpr(builder.GetContext(), value, plan.Type{Id: int32(types.T_bool)})
+		}
+		if err != nil {
+			return
+		}
+	}
 	resultSourceTag := ctx.projectTag
 	preProjectionOrderBys, deferScalarProjection := builder.canDeferCorrelatedScalarSetProjection(
-		ctx, nodeID, resultLen, len(boundHavingList) != 0, notCacheable, boundOrderBys,
+		ctx, nodeID, resultLen, len(boundHavingList) != 0 || rowFilter != nil, notCacheable, boundOrderBys,
 		boundCountExpr, boundOffsetExpr, rankOption,
 	)
 	if deferScalarProjection {
@@ -5237,6 +5255,10 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		if singleton {
 			project.ProjectList = project.ProjectList[:resultLen]
 			ctx.projects = project.ProjectList
+		}
+
+		if rowFilter != nil {
+			nodeID = builder.appendWhereNode(ctx, nodeID, []*plan.Expr{rowFilter}, notCacheable)
 		}
 
 		// append DISTINCT node
@@ -7126,7 +7148,9 @@ func (builder *QueryBuilder) bindSelectClause(
 	// bind HAVING clause
 	havingBinder = NewHavingBinder(builder, ctx)
 	if clause.Having != nil {
-		if boundHavingList, err = builder.bindHaving(ctx, clause.Having, havingBinder); err != nil {
+		if alias := rowHavingAlias(ctx, clause, selectList, astTimeWindow != nil); alias != nil {
+			havingBinder.rowAlias = alias
+		} else if boundHavingList, err = builder.bindHaving(ctx, clause.Having, havingBinder); err != nil {
 			return
 		}
 	}
@@ -7657,6 +7681,45 @@ func (builder *QueryBuilder) bindGroupBy(
 		}
 	}
 	return
+}
+
+// A bare HAVING alias in a non-aggregate SELECT refers to the projected
+// value. Keep source-column precedence and leave grouping and window
+// validation to the usual HAVING binder.
+func rowHavingAlias(ctx *BindContext, clause *tree.SelectClause, selects tree.SelectExprs, timeWindow bool) *aliasItem {
+	if clause.GroupBy != nil || timeWindow || ctx.bindingRecurStmt() || ctx.queryPublication || ctx.existenceOnly || clause.Having.RollupHaving {
+		return nil
+	}
+	name, ok := unwrapParenExpr(clause.Having.Expr).(*tree.UnresolvedName)
+	if !ok || name.NumParts != 1 || name.Star {
+		return nil
+	}
+	key := name.ColName()
+	if _, source := ctx.bindingByCol[key]; source || ctx.aliasFrequency[key] != 1 {
+		return nil
+	}
+	alias := ctx.aliasMap[key]
+	if alias == nil || alias.astExpr == nil {
+		return nil
+	}
+	for _, item := range selects {
+		eligible := true
+		walkGroupingSetOrderByExpr(item.Expr, func(e tree.Expr) bool {
+			switch v := e.(type) {
+			case *tree.Subquery:
+				eligible = false
+			case *tree.FuncExpr:
+				if v.WindowSpec != nil || rollupWindowFuncMustBeMaterialized(v) {
+					eligible = false
+				}
+			}
+			return eligible
+		})
+		if !eligible {
+			return nil
+		}
+	}
+	return alias
 }
 
 func (builder *QueryBuilder) bindHaving(
