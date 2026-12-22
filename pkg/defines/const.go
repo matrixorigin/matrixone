@@ -55,7 +55,8 @@ const (
 	MORPCVersion12     int64 = 12 // current roles identity and closure
 	MORPCVersion13     int64 = 13 // VECF64 IVF result and internal ranking overloads
 	MORPCVersion14     int64 = 14 // cached backend session reauthentication
-	MORPCLatestVersion       = MORPCVersion14
+	MORPCVersion15     int64 = 15 // CN vector index freshness control
+	MORPCLatestVersion       = MORPCVersion15
 )
 
 // DefaultLockWaitTimeoutSeconds is shared by the frontend default and by

@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
@@ -678,8 +679,46 @@ type VectorIndexCache struct {
 	shutdownErr    error          // protected by lifecycleMu
 	cleanups       sync.WaitGroup // admission is protected by lifecycleMu
 	recoveries     int            // active recovery cleanups, protected by lifecycleMu
+	freshnessNs    atomic.Int64   // zero uses the default every-fourth-tick sweep
 	hkTicks        int            // HouseKeeping tick counter, gates the IsStale sweep cadence
 	staleChecking  atomic.Bool    // single-flight guard for the async freshness sweep
+}
+
+func init() {
+	moruntime.RegisterVectorIndexStaleCheckIntervalSetter(func(d time.Duration) {
+		Cache.SetStaleCheckInterval(d)
+	})
+}
+
+// SetStaleCheckInterval changes the sweep cadence without changing the entry TTL.
+// Serialize with serve and shutdown so a concurrent first use cannot lose a reset.
+func (c *VectorIndexCache) SetStaleCheckInterval(d time.Duration) {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	if c.exited.Load() {
+		return
+	}
+	if d <= 0 {
+		d = 0
+	} else if d < time.Second {
+		d = time.Second
+	}
+	c.freshnessNs.Store(int64(d))
+	if c.started.Load() {
+		c.ticker.Reset(c.tickInterval())
+	}
+}
+
+func (c *VectorIndexCache) tickInterval() time.Duration {
+	if d := c.freshnessNs.Load(); d > 0 {
+		return time.Duration(d)
+	}
+	return c.TickerInterval
+}
+
+func (c *VectorIndexCache) shouldCheckStale() bool {
+	c.hkTicks++
+	return c.freshnessNs.Load() > 0 || c.hkTicks%stalenessCheckEveryNTicks == 0
 }
 
 func NewVectorIndexCache() *VectorIndexCache {
@@ -760,7 +799,7 @@ func (c *VectorIndexCache) serve() {
 	}
 
 	// try clean up the temp directory. set tempdir to /tmp/hnsw
-	c.ticker = time.NewTicker(c.TickerInterval)
+	c.ticker = time.NewTicker(c.tickInterval())
 	c.sigc = make(chan os.Signal, 3)
 	signal.Notify(c.sigc, syscall.SIGTERM, syscall.SIGINT, os.Interrupt)
 
@@ -782,8 +821,7 @@ func (c *VectorIndexCache) serve() {
 				// delete expired index (fast, no SQL) — always runs synchronously so TTL
 				// reclamation and shutdown never wait on a freshness read.
 				c.HouseKeeping()
-				c.hkTicks++
-				if c.hkTicks%stalenessCheckEveryNTicks == 0 && c.staleChecking.CompareAndSwap(false, true) {
+				if c.shouldCheckStale() && c.staleChecking.CompareAndSwap(false, true) {
 					go func() {
 						defer c.staleChecking.Store(false)
 						c.checkStale()
